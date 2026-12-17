@@ -317,7 +317,9 @@ enum
 	LT2_IMAGE_SKY_CLOUD_NOISE = 111,   /* 512x512 RGBA8 64^3 Nubis Perlin-Worley 3D noise slice atlas */
 	LT2_IMAGE_SKY_CLOUDS_HIST = 112,   /* half-res RGBA16F previous-frame temporal cloud history */
 	LT2_IMAGE_PT_VOLUME = 113,         /* full-res RGBA16F pre-DLSS-RR stochastic volumetric fog (rgb, T) */
-	LT2_IMAGES = 114
+	LT2_IMAGE_SURFACE_SIM = 114,       /* 512x513 RGBA16F persistent grass bend/flatten & snow track clipmap */
+	LT2_IMAGE_WATER_SIM = 115,         /* 512x513 RGBA16F interactive 2D wave-equation heightfield & caustics */
+	LT2_IMAGES = 116
 };
 /* the buffer slots: 0 the frame lane's, then each lane's own */
 enum
@@ -748,6 +750,18 @@ int xgpu_vulkan_lt2_pt_volume_draw(struct xgpu_vulkan_lt2_frame *frame, int has_
 struct xgpu_vulkan_image *xgpu_vulkan_lt2_pt_volume_image(void);
 int xgpu_vulkan_lt2_pt_volume_drawn(void);
 void xgpu_vulkan_lt2_fog_sim_shutdown(void);
+/* Unified GPU Surface Interaction Clipmaps (lt/lt2_surface_sim.comp, lt/lt2_water_sim.comp):
+ * - Surface Trail Clipmap (LT2_IMAGE_SURFACE_SIM = 114, 512x513 RGBA16F, 40x40 wu):
+ *   grass bend/flatten on grass maps (mode 1), persistent snow track/rim on snow maps (mode 2).
+ *   0.00 ms & 0 VRAM on indoor maps. Controlled by HALO_SURFACE_SIM (default ON unless "0").
+ * - Water Wave Clipmap (LT2_IMAGE_WATER_SIM = 115, 512x513 RGBA16F, 40x40 wu):
+ *   2D damped wave equation with rayQueryEXT shore reflection & refractive caustic focusing.
+ *   0.00 ms & 0 VRAM on non-water maps. Controlled by HALO_WATER_SIM (default ON unless "0"). */
+int xgpu_vulkan_lt2_surface_sim_step(struct xgpu_vulkan_lt2_frame *frame);
+void xgpu_vulkan_lt2_surface_sim_shutdown(void);
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_surface_sim_image(void);
+void xgpu_vulkan_lt2_surface_sim_meta(float origin_xy[2], float *out_inv_extent, float *out_active);
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_water_sim_image(void);
 /* optional scene color storage target for fused pure-PT compose inside lt2_pt_wf_reuse.comp */
 void xgpu_vulkan_lt2_compose_target(struct xgpu_vulkan_image *into, int clear);
 int xgpu_vulkan_lt2_composed_inline(void);

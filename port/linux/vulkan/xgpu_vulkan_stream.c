@@ -76,6 +76,7 @@ its swapchain.
 #include "xgpu_vulkan_dlss.h"
 #include "xgpu_vulkan_framegen.h"
 #include "xgpu_vulkan_stream.h"
+#include "xgpu_vulkan_sim_world.h"
 #include "xgpu_vulkan_scenery.h"
 #include "xgpu_vulkan_terrain.h"
 #include "xgpu_vulkan_surface_synth.h"
@@ -9942,6 +9943,9 @@ static void stream_world_ao_mesh(void *context, const struct xgpu_stream_world_a
 		xgpu_vulkan_lt_sky_atmo_set(record->size ? host_pointer(record->data) : NULL);
 	else if (record->kind == XGPU_WORLD_AO_MESH_BLOOD_DECALS)
 		xgpu_vulkan_lt2_blood_decals_set(record->size ? host_pointer(record->data) : NULL, record->count);
+	else if (record->kind == XGPU_WORLD_AO_MESH_SIM_AGENTS)
+		xgpu_vulkan_sim_world_set(record->size ?
+			(const struct xgpu_world_rt_sim_agent *)host_pointer(record->data) : NULL, record->count);
 	else
 	{
 		if (record->id == 0 && record->count == 0)
@@ -9953,6 +9957,7 @@ static void stream_world_ao_mesh(void *context, const struct xgpu_stream_world_a
 			xgpu_vulkan_lt2_vol_effects_set(NULL, 0);
 			xgpu_vulkan_lt_sky_atmo_set(NULL);
 			xgpu_vulkan_lt2_blood_decals_set(NULL, 0);
+			xgpu_vulkan_sim_world_clear();
 			if (record->kind == XGPU_WORLD_AO_MESH_TRIANGLES)
 				pt_cluster_pvs_reset();
 		}

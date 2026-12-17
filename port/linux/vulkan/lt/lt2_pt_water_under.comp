@@ -20,6 +20,7 @@
 #include "pt_display.glsl"
 #include "lt2_pt_sharc.glsl"
 #include "lt2_water_wakes.glsl"
+#include "lt2_surface_sim.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -731,6 +732,21 @@ void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
         }
     }
 
+    // Blend live 2D damped wave-equation ripples, surf foam & refractive caustic convergence
+    // from LT2_IMAGE_WATER_SIM (Warthog surf splashes, Ghost troughs, grenade craters, shore bounces).
+    float water_sim_caustic = 0.0;
+    {
+        vec2 sim_grad;
+        float sim_foam, sim_focus;
+        if (lt2_water_sim_sample(p_water, sim_grad, sim_foam, sim_focus))
+        {
+            wake_grad_xy += sim_grad * 1.15;
+            wake_warp += sim_grad * 0.26;
+            wake_foam = min(wake_foam + sim_foam * 0.85, 1.85);
+            water_sim_caustic = sim_focus;
+        }
+    }
+
     // Combine rippled water normal with wake + swell perturbation for Snell sunlight caustics.
     vec3 n_water = n_water_base;
     float swell_t = pass.time.x * 2.1;
@@ -839,6 +855,15 @@ void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
                 caustic_p += n_water.xy * clamp(vert_depth * 0.16, 0.0, 0.22);
 
             vec3 c_rgb = water_caustics_rgb(caustic_p, vert_depth, pass.time.x);
+            // Physical wave-equation refractive caustic focusing projected from Snell entry point p_entry.xy
+            float sim_focus_entry = max(water_sim_caustic * 0.55, lt2_water_sim_caustic(p_entry.xy, p_water.z));
+            if (sim_focus_entry > 0.01)
+            {
+                // Chromatic refractive convergence: warm golden-cyan focus dancing with live ripples
+                float disp_w = clamp(vert_depth * 0.26, 0.04, 0.16);
+                vec3 focus_col = vec3(1.0 + disp_w, 1.02, 1.0 - 0.65 * disp_w);
+                c_rgb = c_rgb * (1.0 + 0.85 * sim_focus_entry) + focus_col * (0.62 * sim_focus_entry);
+            }
 
             if (max(c_rgb.r, max(c_rgb.g, c_rgb.b)) > 0.05)
             {

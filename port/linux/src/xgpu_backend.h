@@ -363,6 +363,9 @@ void xgpu_backend_world_rt_vol_effects(const void *effects, unsigned int count);
 /* world-space path-traced PBR fluid blood decals (xgpu_stream.h's
 WORLD_AO_MESH _BLOOD_DECALS: up to XGPU_WORLD_RT_BLOOD_DECALS records) */
 void xgpu_backend_world_rt_blood_decals(const void *decals, unsigned int count);
+/* ground-truth per-frame physics feed from Halo's live object table
+(xgpu_stream.h's WORLD_AO_MESH _SIM_AGENTS: up to XGPU_WORLD_RT_SIM_AGENTS) */
+void xgpu_backend_world_rt_sim_agents(const void *agents, unsigned int count);
 /* (palette: the device's palette, which a palettized texture's texels
 index (the game's one, the vector palette of its P8 bump maps:
 rasterizer_xbox.c sets it on every stage); NULL none) */

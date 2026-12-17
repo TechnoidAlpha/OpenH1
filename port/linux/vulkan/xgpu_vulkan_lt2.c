@@ -1654,6 +1654,7 @@ void xgpu_vulkan_lt2_kernels_stop(void)
 	xgpu_vulkan_lt2_vol_effects_shutdown();
 	xgpu_vulkan_lt2_blood_decals_shutdown();
 	xgpu_vulkan_lt2_fog_sim_shutdown();
+	xgpu_vulkan_lt2_surface_sim_shutdown();
 	xgpu_vulkan_lt_sky_atmo_shutdown();
 	xgpu_vulkan_acoustic_shutdown();
 	xgpu_vulkan_lt2_primary_shutdown();
@@ -6114,6 +6115,9 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		/* SOTA Interactive 3D Volumetric Floor Fog: 0.00 ms on non-planar maps,
 		runs before air/volume/compose so froxel lighting and compose share live 3D density. */
 		(void)xgpu_vulkan_lt2_fog_sim_step(&frame);
+		/* Unified GPU Surface Interaction Clipmaps (Grass/Snow trails + 2D Wave-Equation Water):
+		0.00 ms & 0 VRAM when unused; runs before PT shading & water reflection/underwater passes. */
+		(void)xgpu_vulkan_lt2_surface_sim_step(&frame);
 		if (air_deferred)
 			xgpu_vulkan_lt2_lights_draw_deferred(&frame);
 		else

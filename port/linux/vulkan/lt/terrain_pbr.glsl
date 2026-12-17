@@ -22,6 +22,10 @@
 #ifndef TERRAIN_PBR_GLSL
 #define TERRAIN_PBR_GLSL
 
+#ifdef LT2_COMMON_GLSL
+#include "lt2_surface_sim.glsl"
+#endif
+
 #ifndef PT_MAT_SCENERY_FAMILY_TERRAIN
 #define PT_MAT_SCENERY_FAMILY_TERRAIN 5u
 #endif
@@ -1211,6 +1215,33 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         vec3 snow_col = albedo * snow_mod * snow_cav;
         snow_col *= mix(vec3(1.01, 1.01, 1.02), vec3(0.95, 0.98, 1.04), packed * 0.55);
         snow_col += vec3(0.045, 0.055, 0.070) * glint;
+
+#ifdef LT2_COMMON_GLSL
+        // Persistent GPU Snow Tracks, Warthog Tire Ruts, Scorpion Treads & Blast Craters
+        // (strictly guarded by LT2_COMMON_GLSL so material_draw.frag never touches lt2_float[]).
+        if (quality >= 1)
+        {
+            float trk_depth, trk_rim, trk_sheen;
+            vec2 trk_grad;
+            if (lt2_surface_sim_snow(p.xy, trk_depth, trk_rim, trk_sheen, trk_grad))
+            {
+                float trk_fade = 1.0 - smoothstep(14.0, 22.0, dist_m * TERR_M_TO_WU);
+                float d_eff = clamp(trk_depth * trk_fade, 0.0, 1.0);
+                float r_eff = clamp(trk_rim * trk_fade, 0.0, 1.0);
+                float s_eff = clamp(trk_sheen * trk_fade, 0.0, 1.0);
+
+                // Darkened cool-blue compacted snow trough shadow AO (0.68..0.82)
+                snow_col *= mix(vec3(1.0), vec3(0.68, 0.74, 0.84), d_eff);
+                // Brightened pushed-up powder rim ridge around track perimeter
+                snow_col *= mix(1.0, 1.09, r_eff * (1.0 - 0.65 * d_eff));
+                // Packed-snow specular glisten inside compressed track trough
+                packed = clamp(packed + 0.52 * s_eff, 0.0, 1.0);
+                // Crisp track-wall & rim normal perturbation (flattening sastrugi inside trough)
+                slope = mix(slope, slope * 0.45, d_eff * 0.75) + trk_grad * (0.48 * trk_fade);
+                max_slope = max(max_slope, 0.72);
+            }
+        }
+#endif
 
         res_col = snow_col;
         res_slope = slope;

@@ -15,6 +15,7 @@
 #include "sky.glsl"
 #include "lt2_effects.glsl"
 #include "lt2_water_wakes.glsl"
+#include "lt2_surface_sim.glsl"
 #include "lt2_weather_surface.glsl"
 #define RWF_TRACE_ONLY
 #include "lt2_reflect_wf_common.glsl"
@@ -175,6 +176,40 @@ vec3 water_wake_perturb_dir(vec3 p_water, vec3 l_base, vec3 eye, float depth_dam
     return normalize(l_wake);
 }
 
+vec3 water_wave_sim_perturb_dir(vec3 p_water, vec3 l_base, vec3 eye, float depth_damp)
+{
+    if (depth_damp <= 1.0e-4)
+        return l_base;
+    vec2 grad_xy;
+    float foam, caustic;
+    if (!lt2_water_sim_sample(p_water, grad_xy, foam, caustic))
+        return l_base;
+    float g2 = dot(grad_xy, grad_xy);
+    if (g2 <= 1.0e-8)
+        return l_base;
+    vec3 to_water = p_water - eye;
+    float t2 = dot(to_water, to_water);
+    if (!(t2 > 1.0e-6))
+        return l_base;
+    float dist = sqrt(t2);
+    vec3 view_dir = to_water / dist;
+    float ndv = abs(view_dir.z);
+    float sim_damp = depth_damp * smoothstep(0.05, 0.24, ndv) * (1.0 - smoothstep(10.0, 22.0, dist));
+    if (sim_damp <= 1.0e-4)
+        return l_base;
+    vec3 n_raw = l_base - view_dir;
+    if (dot(n_raw, n_raw) <= 1.0e-6)
+        return l_base;
+    vec3 n_base = normalize(n_raw);
+    vec3 n_wave = n_base - vec3(grad_xy * (0.38 * sim_damp), 0.0);
+    n_wave.z = max(n_wave.z, 0.16);
+    n_wave = normalize(n_wave);
+    vec3 l_wave = reflect(view_dir, n_wave);
+    if (l_base.z > 0.0)
+        l_wave.z = max(l_wave.z, 0.012);
+    return normalize(l_wave);
+}
+
 vec3 water_rain_perturb_dir(vec3 p_water, vec3 l_base, vec3 eye)
 {
     if (pass.weather_params.x < 0.5 || pass.weather_params.x > 1.5 || pass.weather_roof.w <= 0.0)
@@ -297,6 +332,7 @@ void main()
     ivec2 layer_size = textureSize(lt2_uint[LT2_REFLECT_GLASS_LAYER], 0);
     ivec2 inputs_size = textureSize(lt2_uint[LT2_IMAGE_FULL_INPUTS], 0);
     bool has_wakes = WATER_SPEC_WAKES && lt2_water_wakes_count() > 0u;
+    bool has_water_sim = lt2_water_sim_active();
     bool has_rain = WATER_SPEC_RAIN && pass.weather_params.x > 0.5 && pass.weather_params.x < 1.5 && pass.weather_roof.w > 0.0;
 
     vec3 point = vec3(0.0), along = vec3(0.0);
@@ -361,6 +397,8 @@ void main()
                     vec3 l_base = lt2_unfold(unpackSnorm2x16(blk_w_cache[slot]));
                     if (has_wakes)
                         l_base = water_wake_perturb_dir(p_px, l_base, eye, blk_depth_damp);
+                    if (has_water_sim)
+                        l_base = water_wave_sim_perturb_dir(p_px, l_base, eye, blk_depth_damp);
                     if (has_rain)
                         l_base = water_rain_perturb_dir(p_px, l_base, eye);
                     l_base = water_damp_grazing_dir(p_px, l_base, eye);

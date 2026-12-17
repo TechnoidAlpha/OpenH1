@@ -36,14 +36,52 @@ leaves it out (the grid's fog alone, the comparison).
 */
 
 #include "xgpu_vulkan_lt2.h"
+#include "xgpu_vulkan_lt2_materials.h"
 #include "xgpu_vulkan_lt.h"
+#include "xgpu_vulkan_scenery.h"
+#include "xgpu_vulkan_terrain.h"
 #include "host.h"
 #include "xgpu.h"
 
+#include <ctype.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(__has_include) && __has_include("xgpu_vulkan_sim_world.h")
+#include "xgpu_vulkan_sim_world.h"
+#else
+/* Exact ABI contract matching xgpu_vulkan_sim_world.h (Phase 1A). */
+#ifndef XGPU_WORLD_RT_SIM_AGENTS
+#define XGPU_WORLD_RT_SIM_AGENTS 64u
+enum
+{
+	XGPU_WORLD_RT_SIM_AGENT_FOOT = 0u,
+	XGPU_WORLD_RT_SIM_AGENT_WHEEL = 1u,
+	XGPU_WORLD_RT_SIM_AGENT_HOVER_JET = 2u,
+	XGPU_WORLD_RT_SIM_AGENT_CHASSIS = 3u,
+	XGPU_WORLD_RT_SIM_AGENT_BLAST = 4u,
+	XGPU_WORLD_RT_SIM_AGENT_PROJECTILE = 5u,
+};
+#define XGPU_WORLD_RT_SIM_AGENT_FLAG_GROUNDED     (1u << 0)
+#define XGPU_WORLD_RT_SIM_AGENT_FLAG_LOCAL_PLAYER (1u << 1)
+#define XGPU_WORLD_RT_SIM_AGENT_FLAG_IN_WATER     (1u << 2)
+struct xgpu_world_rt_sim_agent
+{
+	float pos[3];
+	float radius;
+	float vel[3];
+	float strength;
+	uint32_t kind;
+	uint32_t flags;
+	float height;
+	float param;
+};
+#endif
+extern uint32_t xgpu_vulkan_sim_world_get(struct xgpu_world_rt_sim_agent *out, uint32_t max_out);
+#endif
+_Static_assert(sizeof(struct xgpu_world_rt_sim_agent) == 48, "xgpu_world_rt_sim_agent 48 bytes");
 
 /* (lt/lt2_volume.glsl's) */
 #define VOLUME_GRID (LT2_IMAGE_OWN_VOLUME + 0)
@@ -61,9 +99,25 @@ leaves it out (the grid's fog alone, the comparison).
 #define FOG_SIM_INJECTORS_MAX 48
 #define FOG_SIM_TRACK_PROXIES 64
 #define FOG_SIM_TRACK_LIGHTS 32
+/* Unified GPU Surface Interaction Clipmaps (lt/lt2_surface_sim.comp, lt/lt2_water_sim.comp) */
+#define SURFACE_SIM_N 512u
+#define SURFACE_SIM_TEX_H 513u
+#define SURFACE_SIM_EXTENT_XY 40.0f
+#define SURFACE_SIM_CELL_XY 0.078125f
+#define SURFACE_SIM_INV_EXTENT 0.025f
+#define SURFACE_SIM_WAVE_C 1.55f
 /* the phase function's g: a subtle forward lobe so looking toward the sun
 keeps natural atmospheric bloom without bleaching outdoor valleys milky beige */
 #define VOLUME_G 0.15f
+
+struct surface_sim_own
+{
+	float origin_dt[4];
+	float prev_origin[4];
+	float params[4];
+	uint32_t meta[4];
+};
+_Static_assert(sizeof(struct surface_sim_own) == 64, "lt2_surface_sim/water_sim LT2_OWN 64 bytes");
 
 struct fog_sim_own
 {
@@ -157,6 +211,26 @@ static struct
 	int proxy_prev_count;
 	struct fog_sim_track light_prev[FOG_SIM_TRACK_LIGHTS];
 	int light_prev_count;
+	/* Unified GPU Surface Interaction Clipmaps (Grass/Snow trails + 2D Wave-Equation Water) */
+	int surface_sim_on, water_sim_on;
+	uint32_t surface_map_gen;
+	int surface_map_mode; /* 0 = off, 1 = grass, 2 = snow */
+	int surface_map_has_water;
+	int surface_sim_active, surface_sim_valid, surface_sim_parity, surface_sim_said;
+	uint32_t surface_sim_frames;
+	struct xgpu_vulkan_image *surface_sim[2];
+	float surface_sim_origin[2];
+	float surface_sim_time;
+	int water_sim_active, water_sim_valid, water_sim_parity, water_sim_said;
+	uint32_t water_sim_frames;
+	struct xgpu_vulkan_image *water_sim[2];
+	float water_sim_origin[2];
+	float water_sim_z;
+	int water_sim_z_valid;
+	float water_sim_time;
+	struct xgpu_vulkan_buffer *sim_agents_buf;
+	float surface_prev_eye[3];
+	int surface_prev_eye_valid;
 } volume;
 
 static void volume_settings(void)
@@ -165,6 +239,8 @@ static void volume_settings(void)
 	const char *sun = getenv("HALO_LT2_VOLUME_SUN"), *spots = getenv("HALO_PT_VOLUME_SPOTS");
 	const char *vscale = getenv("HALO_LT2_VOLUME_SCALE");
 	const char *ifog = getenv("HALO_INTERACTIVE_FOG");
+	const char *ssim = getenv("HALO_SURFACE_SIM");
+	const char *wsim = getenv("HALO_WATER_SIM");
 
 	static unsigned seen;
 
@@ -179,6 +255,8 @@ static void volume_settings(void)
 	volume.sun_on = !(sun && sun[0] == '0');
 	volume.spots_on = !(spots && spots[0] == '0');
 	volume.fog_sim_on = !(ifog && ifog[0] == '0');
+	volume.surface_sim_on = !(ssim && ssim[0] == '0');
+	volume.water_sim_on = !(wsim && wsim[0] == '0');
 	volume.vol_scale = (vscale && *vscale) ? atoi(vscale) : 0;
 	if (volume.vol_scale != 1 && volume.vol_scale != 2 && volume.vol_scale != 4)
 		volume.vol_scale = 0;
@@ -559,6 +637,10 @@ void xgpu_vulkan_lt2_volume_prebind(struct xgpu_vulkan_lt2_frame *frame)
 		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_FOG_SIM, volume.fog_sim[volume.fog_sim_parity]);
 	if (volume.pt_volume_drawn && volume.pt_volume)
 		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_PT_VOLUME, volume.pt_volume);
+	if (volume.surface_sim_active && volume.surface_sim_valid && volume.surface_sim[volume.surface_sim_parity])
+		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_SURFACE_SIM, volume.surface_sim[volume.surface_sim_parity]);
+	if (volume.water_sim_active && volume.water_sim_valid && volume.water_sim[volume.water_sim_parity])
+		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_WATER_SIM, volume.water_sim[volume.water_sim_parity]);
 }
 
 static void fog_sim_free_resources(void)
@@ -661,9 +743,106 @@ static int fog_sim_gather_injectors(const struct xgpu_vulkan_lt2_frame *frame,
 	float z_min = origin[2] - 1.5f;
 	float z_max = origin[2] + ext_z + 1.8f;
 	float inv_dt = 1.0f / (dt > 1.0e-3f ? dt : (1.0f / 60.0f));
+	struct xgpu_world_rt_sim_agent sim_agents[XGPU_WORLD_RT_SIM_AGENTS];
+	uint32_t sim_count = xgpu_vulkan_sim_world_get(sim_agents, XGPU_WORLD_RT_SIM_AGENTS);
 	int count = 0;
+	int have_local_player = 0;
 
-	/* 1. Local player body & feet wake (exact camera eye minus 0.55 wu down into floor fog). */
+	/* 0. Exact physics-driven agents from unified sim_world (Phase 1A):
+	 *    boots, Warthog wheels, Ghost/Wraith hover-jets, hulls, blasts, projectiles. */
+	if (sim_count > 0u)
+	{
+		uint32_t i;
+
+		for (i = 0u; i < sim_count && count < FOG_SIM_INJECTORS_MAX; i++)
+		{
+			const struct xgpu_world_rt_sim_agent *a = &sim_agents[i];
+			float r = fog_sim_clampf(a->radius > 0.1f ? a->radius : 0.45f, 0.18f, 6.5f);
+			float dx = a->pos[0] - center_x;
+			float dy = a->pos[1] - center_y;
+			float max_h = 0.5f * ext_xy + r + 2.0f;
+			float speed2, speed, str;
+			float vel[3];
+
+			if (dx * dx + dy * dy > max_h * max_h)
+				continue;
+			if (a->pos[2] < z_min - r || a->pos[2] > z_max + r)
+				continue;
+
+			if ((a->flags & XGPU_WORLD_RT_SIM_AGENT_FLAG_LOCAL_PLAYER) != 0u)
+				have_local_player = 1;
+
+			vel[0] = a->vel[0];
+			vel[1] = a->vel[1];
+			vel[2] = a->vel[2];
+			speed2 = vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2];
+			if (speed2 > 22.0f * 22.0f)
+			{
+				float sc = 22.0f / sqrtf(speed2);
+				vel[0] *= sc;
+				vel[1] *= sc;
+				vel[2] *= sc;
+				speed2 = 22.0f * 22.0f;
+			}
+			speed = sqrtf(speed2);
+			str = fog_sim_clampf(a->strength > 0.0f ? a->strength : 1.0f, 0.25f, 2.2f);
+
+			if (a->kind == XGPU_WORLD_RT_SIM_AGENT_BLAST)
+			{
+				float br = fog_sim_clampf(r, 1.2f, 6.5f);
+				float v_blast = fog_sim_clampf(10.0f + 8.0f * str + 1.5f * br, 7.0f, 22.0f);
+				float zero_vel[3] = { 0.0f, 0.0f, 0.0f };
+
+				count = fog_sim_add_injector(out, count, a->pos, br, zero_vel, v_blast,
+					1.0f, 4.4f + 0.80f * br, 0.96f, 1.50f);
+				if (count < FOG_SIM_INJECTORS_MAX)
+					count = fog_sim_add_injector(out, count, a->pos, br * 0.88f, zero_vel,
+						2.6f * str, 3.0f, 2.5f * str, 0.0f, 0.0f);
+			}
+			else if (a->kind == XGPU_WORLD_RT_SIM_AGENT_HOVER_JET)
+			{
+				/* Ghost / Wraith anti-grav downwash carves dramatic billowing fog trenches. */
+				float hr = fog_sim_clampf(r * 1.35f, 0.85f, 2.4f);
+				float jet_vel[3] = { vel[0], vel[1], vel[2] - 2.4f };
+
+				count = fog_sim_add_injector(out, count, a->pos, hr, jet_vel,
+					fog_sim_clampf(str * 1.40f, 1.1f, 2.2f), 0.0f, 1.85f, 0.98f, 1.35f);
+			}
+			else if (a->kind == XGPU_WORLD_RT_SIM_AGENT_WHEEL)
+			{
+				float wr = fog_sim_clampf(r * 1.55f, 0.42f, 1.10f);
+
+				count = fog_sim_add_injector(out, count, a->pos, wr, vel,
+					fog_sim_clampf(str * 1.15f, 0.90f, 1.65f), 0.0f, 1.25f, 0.92f, 0.95f);
+			}
+			else if (a->kind == XGPU_WORLD_RT_SIM_AGENT_PROJECTILE)
+			{
+				float pr = fog_sim_clampf(r * 1.45f, 0.42f, 1.05f);
+
+				count = fog_sim_add_injector(out, count, a->pos, pr, vel,
+					fog_sim_clampf(str * 1.20f, 0.90f, 1.80f), 2.0f, 0.72f, 0.78f, 0.40f);
+			}
+			else if (a->kind == XGPU_WORLD_RT_SIM_AGENT_CHASSIS)
+			{
+				float cr = fog_sim_clampf(r, 0.48f, 2.3f);
+
+				count = fog_sim_add_injector(out, count, a->pos, cr, vel,
+					fog_sim_clampf(str, 0.95f, 1.55f), 0.0f, 1.10f, 0.88f, 0.85f);
+			}
+			else
+			{
+				/* FOOT: Spartan / Elite / Grunt boots parting floor mist */
+				float fr = fog_sim_clampf(r * 1.45f, 0.40f, 0.88f);
+				float cav = speed > 0.25f ? 0.94f : 0.48f;
+
+				count = fog_sim_add_injector(out, count, a->pos, fr, vel, str,
+					0.0f, 0.90f, cav, 0.80f);
+			}
+		}
+	}
+
+	/* 1. Local player body & feet wake (exact camera eye minus 0.55 wu down into floor fog).
+	 *    Always track prev_eye cleanly; inject when sim_world did not already provide local player. */
 	{
 		float pvel[3] = { 0.0f, 0.0f, 0.0f };
 		float ppos[3] = { eye[0], eye[1], eye[2] - 0.55f };
@@ -696,7 +875,7 @@ static int fog_sim_gather_injectors(const struct xgpu_vulkan_lt2_frame *frame,
 		volume.fog_sim_prev_eye[2] = eye[2];
 		volume.fog_sim_prev_eye_valid = 1;
 
-		if (ppos[2] >= z_min && ppos[2] <= z_max)
+		if (!have_local_player && ppos[2] >= z_min && ppos[2] <= z_max)
 		{
 			float moving = speed2 > 0.08f ? 1.0f : 0.0f;
 			float body_r = moving > 0.5f ? 0.72f : 0.55f;
@@ -752,7 +931,8 @@ static int fog_sim_gather_injectors(const struct xgpu_vulkan_lt2_frame *frame,
 		}
 	}
 
-	/* 3. Moving actors & vehicles from live world AO dynamic proxies (with host velocity tracking). */
+	/* 3. Moving actors & vehicles fallback from live world AO dynamic proxies when sim_world has none. */
+	if (sim_count == 0u)
 	{
 		const struct xgpu_world_ao_block *ao = xgpu_vulkan_world_ao_current();
 		struct fog_sim_track next_proxies[FOG_SIM_TRACK_PROXIES];
@@ -897,7 +1077,8 @@ static int fog_sim_gather_injectors(const struct xgpu_vulkan_lt2_frame *frame,
 			memcpy(volume.proxy_prev, next_proxies, (size_t)next_count * sizeof(next_proxies[0]));
 	}
 
-	/* 4. Live plasma bolts / projectiles & transient bright explosive flashes from lane D lights. */
+	/* 4. Live plasma bolts / projectiles & transient bright explosive flashes fallback from lane D lights. */
+	if (sim_count == 0u)
 	{
 		struct xgpu_vulkan_lt2_fog_light lights[FOG_SIM_TRACK_LIGHTS];
 		struct fog_sim_track next_lights[FOG_SIM_TRACK_LIGHTS];
@@ -1344,6 +1525,8 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 void xgpu_vulkan_lt2_volume_prepare(void)
 {
 	xgpu_vulkan_lt2_kernel_prepare("lt2_fog_sim.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_surface_sim.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_water_sim.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_pt_volume.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_volume_grid.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_volume_sun.comp@1");
@@ -1388,4 +1571,605 @@ void xgpu_vulkan_lt2_volume_set_corners(const int32_t corners[4])
 	data[3] = volume_float_to_f16((float)corners[3]);
 	xgpu_vulkan_image_upload(volume.grid, 0, 0, 0, XGPU_LT_GRID_ROWS - 1, 0, 1, 1, 1, data, sizeof(data),
 		sizeof(data));
+}
+
+/* ---------- Unified GPU Surface Interaction Clipmaps (Grass/Snow trails + 2D Wave-Equation Water) */
+
+static void surface_sim_free_surface_resources(void)
+{
+	int k;
+
+	for (k = 0; k < 2; k++)
+	{
+		if (volume.surface_sim[k])
+		{
+			xgpu_vulkan_lt2_image_free(volume.surface_sim[k]);
+			volume.surface_sim[k] = NULL;
+		}
+	}
+	volume.surface_sim_active = 0;
+	volume.surface_sim_valid = 0;
+	volume.surface_sim_parity = 0;
+}
+
+static void surface_sim_free_water_resources(void)
+{
+	int k;
+
+	for (k = 0; k < 2; k++)
+	{
+		if (volume.water_sim[k])
+		{
+			xgpu_vulkan_lt2_image_free(volume.water_sim[k]);
+			volume.water_sim[k] = NULL;
+		}
+	}
+	volume.water_sim_active = 0;
+	volume.water_sim_valid = 0;
+	volume.water_sim_parity = 0;
+	volume.water_sim_z_valid = 0;
+}
+
+void xgpu_vulkan_lt2_surface_sim_shutdown(void)
+{
+	surface_sim_free_surface_resources();
+	surface_sim_free_water_resources();
+	if (volume.sim_agents_buf)
+	{
+		xgpu_vulkan_lt2_buffer_free(volume.sim_agents_buf);
+		volume.sim_agents_buf = NULL;
+	}
+	volume.surface_sim_said = 0;
+	volume.water_sim_said = 0;
+	volume.surface_prev_eye_valid = 0;
+	volume.surface_map_gen = 0u;
+	volume.surface_map_mode = 0;
+	volume.surface_map_has_water = 0;
+}
+
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_surface_sim_image(void)
+{
+	return (volume.surface_sim_active && volume.surface_sim_valid) ?
+		volume.surface_sim[volume.surface_sim_parity] : NULL;
+}
+
+void xgpu_vulkan_lt2_surface_sim_meta(float origin_xy[2], float *out_inv_extent, float *out_active)
+{
+	if (origin_xy)
+	{
+		origin_xy[0] = volume.surface_sim_origin[0];
+		origin_xy[1] = volume.surface_sim_origin[1];
+	}
+	if (out_inv_extent)
+		*out_inv_extent = SURFACE_SIM_INV_EXTENT;
+	if (out_active)
+		*out_active = (volume.surface_sim_active && volume.surface_sim_valid) ?
+			(float)volume.surface_map_mode : 0.0f;
+}
+
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_water_sim_image(void)
+{
+	return (volume.water_sim_active && volume.water_sim_valid) ?
+		volume.water_sim[volume.water_sim_parity] : NULL;
+}
+
+static int surface_sim_name_is_water(const char *name)
+{
+	char folded[256];
+	size_t i = 0;
+
+	if (!name || !name[0])
+		return 0;
+	for (; name[i] && i + 1u < sizeof(folded); i++)
+	{
+		char c = name[i];
+		folded[i] = (c == '\\') ? '/' : (char)tolower((unsigned char)c);
+	}
+	folded[i] = '\0';
+
+	if (strstr(folded, "sky") || strstr(folded, "waterfall") || strstr(folded, "water_fall") ||
+		strstr(folded, "water simple") || strstr(folded, "water_simple") || strstr(folded, "water_edge") ||
+		strstr(folded, "pipe") || strstr(folded, "steam") || strstr(folded, "decal") ||
+		strstr(folded, "effect") || strstr(folded, "weapons/") || strstr(folded, "vehicles/") ||
+		strstr(folded, "scenery/") || strstr(folded, "ui/"))
+		return 0;
+
+	return (strstr(folded, "water") != NULL || strstr(folded, "ocean") != NULL ||
+		strstr(folded, "creek") != NULL || strstr(folded, "river") != NULL ||
+		strstr(folded, "pond") != NULL || strstr(folded, "puddle") != NULL);
+}
+
+static void surface_sim_detect_map(void)
+{
+	uint32_t gen = xgpu_vulkan_lt2_materials_scenery_gen();
+	uint32_t clutter_biome = 0u;
+	int clutter_ok = xgpu_vulkan_terrain_clutter_ready(&clutter_biome);
+	uint32_t m;
+	int grass_hits = 0, snow_hits = 0, has_water = 0;
+	int new_mode = 0;
+
+	if (gen != 0u && gen == volume.surface_map_gen && (!clutter_ok || volume.surface_map_mode != 0))
+		return;
+
+	for (m = 0u; m < XGPU_WORLD_RT_MATERIALS; m++)
+	{
+		uint32_t profile = 0u;
+		uint32_t fam = xgpu_vulkan_lt2_material_scenery(m, &profile);
+		const char *name;
+
+		if (fam == XGPU_SCENERY_FAMILY_TERRAIN)
+		{
+			if (profile == XGPU_SCENERY_ROCK_SNOW)
+				snow_hits++;
+			else if (profile == XGPU_SCENERY_ROCK_DESERT || profile == XGPU_SCENERY_ROCK_FOREST ||
+				profile == XGPU_SCENERY_ROCK_BEACH)
+				grass_hits++;
+		}
+		if (!has_water)
+		{
+			name = xgpu_vulkan_lt2_material_name(m);
+			if (name && name[0] && surface_sim_name_is_water(name))
+				has_water = 1;
+		}
+	}
+
+	if (clutter_ok)
+	{
+		if (clutter_biome == XGPU_SCENERY_ROCK_SNOW)
+			snow_hits += 4;
+		else if (clutter_biome == XGPU_SCENERY_ROCK_DESERT || clutter_biome == XGPU_SCENERY_ROCK_FOREST ||
+			clutter_biome == XGPU_SCENERY_ROCK_BEACH)
+			grass_hits += 4;
+	}
+
+	if (snow_hits > grass_hits)
+		new_mode = 2; /* Snow */
+	else if (grass_hits > 0)
+		new_mode = 1; /* Grass */
+
+	if (new_mode != volume.surface_map_mode)
+	{
+		volume.surface_sim_valid = 0;
+		volume.surface_sim_said = 0;
+	}
+	if (has_water != volume.surface_map_has_water)
+	{
+		volume.water_sim_valid = 0;
+		volume.water_sim_z_valid = 0;
+		volume.water_sim_said = 0;
+	}
+	volume.surface_map_mode = new_mode;
+	volume.surface_map_has_water = has_water;
+	volume.surface_map_gen = gen;
+}
+
+static uint32_t surface_sim_gather_agents(const struct xgpu_vulkan_lt2_frame *frame, float dt,
+	struct xgpu_world_rt_sim_agent *out, int *out_has_in_water, float *out_water_z)
+{
+	const float *eye = frame->pass->camera[0];
+	float inv_dt = 1.0f / (dt > 1.0e-3f ? dt : (1.0f / 60.0f));
+	uint32_t count = xgpu_vulkan_sim_world_get(out, XGPU_WORLD_RT_SIM_AGENTS);
+	int has_in_water = 0;
+	float best_w_dist2 = 1.0e18f;
+	float best_w_z = 0.0f;
+	float eye_vel[3] = { 0.0f, 0.0f, 0.0f };
+	uint32_t i;
+
+	if (volume.surface_prev_eye_valid && !frame->cut)
+	{
+		float dx = eye[0] - volume.surface_prev_eye[0];
+		float dy = eye[1] - volume.surface_prev_eye[1];
+		float dz = eye[2] - volume.surface_prev_eye[2];
+		float d2 = dx * dx + dy * dy + dz * dz;
+
+		if (d2 < 3.0f * 3.0f)
+		{
+			float s2;
+
+			eye_vel[0] = dx * inv_dt;
+			eye_vel[1] = dy * inv_dt;
+			eye_vel[2] = dz * inv_dt;
+			s2 = eye_vel[0] * eye_vel[0] + eye_vel[1] * eye_vel[1] + eye_vel[2] * eye_vel[2];
+			if (s2 > 16.0f * 16.0f)
+			{
+				float sc = 16.0f / sqrtf(s2);
+				eye_vel[0] *= sc;
+				eye_vel[1] *= sc;
+				eye_vel[2] *= sc;
+			}
+		}
+	}
+	volume.surface_prev_eye[0] = eye[0];
+	volume.surface_prev_eye[1] = eye[1];
+	volume.surface_prev_eye[2] = eye[2];
+	volume.surface_prev_eye_valid = 1;
+
+	/* Scan live sim_world agents for IN_WATER contact height */
+	for (i = 0u; i < count; i++)
+	{
+		if ((out[i].flags & XGPU_WORLD_RT_SIM_AGENT_FLAG_IN_WATER) != 0u)
+		{
+			float dx = out[i].pos[0] - eye[0];
+			float dy = out[i].pos[1] - eye[1];
+			float d2 = dx * dx + dy * dy;
+			float wz = out[i].pos[2];
+
+			if (out[i].kind == XGPU_WORLD_RT_SIM_AGENT_HOVER_JET && out[i].height > 0.0f)
+				wz -= out[i].height;
+			if (!has_in_water || d2 < best_w_dist2)
+			{
+				has_in_water = 1;
+				best_w_dist2 = d2;
+				best_w_z = wz;
+			}
+		}
+	}
+
+	/* Fallback when sim_world has 0 agents (e.g. legacy replays): synthesize local player & blasts */
+	if (count == 0u)
+	{
+		struct xgpu_world_rt_sim_agent *a = &out[count++];
+		memset(a, 0, sizeof(*a));
+		a->pos[0] = eye[0];
+		a->pos[1] = eye[1];
+		a->pos[2] = eye[2] - 0.58f;
+		a->radius = 0.28f;
+		a->vel[0] = eye_vel[0];
+		a->vel[1] = eye_vel[1];
+		a->vel[2] = eye_vel[2];
+		a->strength = 1.0f;
+		a->kind = XGPU_WORLD_RT_SIM_AGENT_FOOT;
+		a->flags = XGPU_WORLD_RT_SIM_AGENT_FLAG_GROUNDED | XGPU_WORLD_RT_SIM_AGENT_FLAG_LOCAL_PLAYER;
+		a->height = 0.0f;
+		a->param = 0.0f;
+	}
+
+	/* Append fresh explosions from xgpu_vulkan_lt2_blasts_get if not already in sim_world */
+	if (count < XGPU_WORLD_RT_SIM_AGENTS)
+	{
+		struct xgpu_world_rt_blast blasts[XGPU_WORLD_RT_BLASTS];
+		uint32_t bcount = xgpu_vulkan_lt2_blasts_get(blasts);
+
+		for (i = 0u; i < bcount && count < XGPU_WORLD_RT_SIM_AGENTS; i++)
+		{
+			float dur = blasts[i].duration > 0.15f ? blasts[i].duration : 0.65f;
+			float norm_age = blasts[i].age / dur;
+			int dup = 0;
+			uint32_t j;
+
+			if (norm_age < 0.0f || norm_age > 0.45f)
+				continue;
+			for (j = 0u; j < count; j++)
+			{
+				if (out[j].kind == XGPU_WORLD_RT_SIM_AGENT_BLAST)
+				{
+					float dx = out[j].pos[0] - blasts[i].pos[0];
+					float dy = out[j].pos[1] - blasts[i].pos[1];
+					if (dx * dx + dy * dy < 1.5f * 1.5f)
+					{
+						dup = 1;
+						break;
+					}
+				}
+			}
+			if (!dup)
+			{
+				struct xgpu_world_rt_sim_agent *a = &out[count++];
+				memset(a, 0, sizeof(*a));
+				a->pos[0] = blasts[i].pos[0];
+				a->pos[1] = blasts[i].pos[1];
+				a->pos[2] = blasts[i].pos[2];
+				a->radius = fog_sim_clampf(blasts[i].radius > 0.4f ? blasts[i].radius : 2.0f, 1.0f, 4.5f);
+				a->strength = fog_sim_clampf(1.4f * (1.0f - norm_age / 0.45f), 0.2f, 1.8f);
+				a->kind = XGPU_WORLD_RT_SIM_AGENT_BLAST;
+				a->flags = XGPU_WORLD_RT_SIM_AGENT_FLAG_GROUNDED;
+				a->param = norm_age;
+			}
+		}
+	}
+
+	if (out_has_in_water)
+		*out_has_in_water = has_in_water;
+	if (out_water_z)
+		*out_water_z = best_w_z;
+	return count;
+}
+
+int xgpu_vulkan_lt2_surface_sim_step(struct xgpu_vulkan_lt2_frame *frame)
+{
+	struct xgpu_world_rt_sim_agent agents[XGPU_WORLD_RT_SIM_AGENTS];
+	uint32_t agent_count = 0u;
+	int has_in_water = 0;
+	float in_water_z = 0.0f;
+	int want_surface, want_water;
+	float dt;
+	int ran = 0;
+
+	volume_settings();
+	if (!frame || !frame->pass || !xgpu_vulkan_lt2_bake_lattice() || xgpu_vulkan_lt2_bake_holding())
+	{
+		if (frame)
+		{
+			xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_SURFACE_SIM, NULL);
+			xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_WATER_SIM, NULL);
+		}
+		volume.surface_sim_active = 0;
+		volume.water_sim_active = 0;
+		return 0;
+	}
+
+	dt = fog_sim_clampf(frame->delta > 0.0f ? frame->delta : (1.0f / 60.0f), 1.0f / 240.0f, 1.0f / 20.0f);
+	surface_sim_detect_map();
+
+	want_surface = volume.surface_sim_on && (volume.surface_map_mode == 1 || volume.surface_map_mode == 2);
+	want_water = volume.water_sim_on && volume.surface_map_has_water;
+
+	if (want_surface || want_water)
+		agent_count = surface_sim_gather_agents(frame, dt, agents, &has_in_water, &in_water_z);
+	else if (volume.water_sim_on)
+	{
+		/* Even if a custom map has an unrecognized water shader name, activate dynamically if an agent enters water. */
+		agent_count = surface_sim_gather_agents(frame, dt, agents, &has_in_water, &in_water_z);
+		if (has_in_water)
+		{
+			volume.surface_map_has_water = 1;
+			want_water = 1;
+		}
+	}
+
+	if (!want_surface)
+	{
+		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_SURFACE_SIM, NULL);
+		if (volume.surface_sim[0] || volume.surface_sim[1])
+			surface_sim_free_surface_resources();
+		volume.surface_sim_active = 0;
+	}
+	if (!want_water)
+	{
+		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_WATER_SIM, NULL);
+		if (volume.water_sim[0] || volume.water_sim[1])
+			surface_sim_free_water_resources();
+		volume.water_sim_active = 0;
+	}
+	if (!want_surface && !want_water)
+	{
+		if (volume.sim_agents_buf)
+		{
+			xgpu_vulkan_lt2_buffer_free(volume.sim_agents_buf);
+			volume.sim_agents_buf = NULL;
+		}
+		return 0;
+	}
+
+	/* Upload shared 48-byte physics agent list once for both clipmaps (16 + N * 48 bytes). */
+	if (!volume.sim_agents_buf)
+		volume.sim_agents_buf = xgpu_vulkan_lt2_buffer(16u + XGPU_WORLD_RT_SIM_AGENTS * (uint32_t)sizeof(agents[0]));
+	if (!volume.sim_agents_buf)
+	{
+		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_SURFACE_SIM, NULL);
+		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_WATER_SIM, NULL);
+		volume.surface_sim_active = 0;
+		volume.water_sim_active = 0;
+		return 0;
+	}
+	{
+		uint8_t upload_buf[16 + XGPU_WORLD_RT_SIM_AGENTS * sizeof(struct xgpu_world_rt_sim_agent)];
+		uint32_t hdr[4] = { agent_count, 0u, 0u, 0u };
+
+		memcpy(upload_buf, hdr, sizeof(hdr));
+		if (agent_count > 0u)
+			memcpy(upload_buf + 16, agents, (size_t)agent_count * sizeof(agents[0]));
+		xgpu_vulkan_lt2_buffer_write(frame, volume.sim_agents_buf, 0, upload_buf,
+			16u + agent_count * (uint32_t)sizeof(agents[0]));
+		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_FRAME, volume.sim_agents_buf);
+	}
+
+	/* 1. Persistent Surface Trail Clipmap (Grass Bend/Flatten or Snow Tracks/Rims) */
+	if (want_surface)
+	{
+		if (!volume.surface_sim[0] || !volume.surface_sim[1])
+		{
+			xgpu_vulkan_image_async_hint(1);
+			volume.surface_sim[0] = xgpu_vulkan_lt2_image(volume.surface_sim[0], XGPU_VULKAN_FORMAT_RGBA16F,
+				SURFACE_SIM_N, SURFACE_SIM_TEX_H);
+			volume.surface_sim[1] = xgpu_vulkan_lt2_image(volume.surface_sim[1], XGPU_VULKAN_FORMAT_RGBA16F,
+				SURFACE_SIM_N, SURFACE_SIM_TEX_H);
+			xgpu_vulkan_image_async_hint(0);
+			volume.surface_sim_valid = 0;
+		}
+		if (volume.surface_sim[0] && volume.surface_sim[1])
+		{
+			const float *eye = frame->pass->camera[0];
+			float orig_x = floorf(eye[0] / SURFACE_SIM_CELL_XY + 0.5f) * SURFACE_SIM_CELL_XY - 0.5f * SURFACE_SIM_EXTENT_XY;
+			float orig_y = floorf(eye[1] / SURFACE_SIM_CELL_XY + 0.5f) * SURFACE_SIM_CELL_XY - 0.5f * SURFACE_SIM_EXTENT_XY;
+			int reset = !volume.surface_sim_valid || frame->cut;
+			struct surface_sim_own own;
+			int next = volume.surface_sim_parity ^ 1;
+			int written[1] = { LT2_IMAGE_SURFACE_SIM };
+			uint32_t groups[3] = { SURFACE_SIM_N / 8u, SURFACE_SIM_N / 8u, 1u };
+
+			if (!reset)
+			{
+				float dx = orig_x - volume.surface_sim_origin[0];
+				float dy = orig_y - volume.surface_sim_origin[1];
+				if (dx * dx + dy * dy > 28.0f * 28.0f)
+					reset = 1;
+			}
+			if (reset)
+			{
+				volume.surface_sim_origin[0] = orig_x;
+				volume.surface_sim_origin[1] = orig_y;
+			}
+			volume.surface_sim_time += dt;
+
+			memset(&own, 0, sizeof(own));
+			own.origin_dt[0] = orig_x;
+			own.origin_dt[1] = orig_y;
+			own.origin_dt[2] = eye[2];
+			own.origin_dt[3] = dt;
+			own.prev_origin[0] = volume.surface_sim_origin[0];
+			own.prev_origin[1] = volume.surface_sim_origin[1];
+			own.prev_origin[2] = volume.surface_sim_time;
+			own.prev_origin[3] = SURFACE_SIM_CELL_XY;
+			own.params[0] = SURFACE_SIM_INV_EXTENT;
+			own.params[1] = SURFACE_SIM_EXTENT_XY;
+			own.params[2] = (float)volume.surface_map_mode;
+			own.params[3] = 0.0f;
+			own.meta[0] = agent_count;
+			own.meta[1] = reset ? 1u : 0u;
+			own.meta[2] = volume.surface_sim_frames++;
+			own.meta[3] = (uint32_t)volume.surface_map_mode;
+
+			xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_VOLUME,
+				reset ? NULL : volume.surface_sim[volume.surface_sim_parity]);
+			xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_SURFACE_SIM, volume.surface_sim[next]);
+			if (xgpu_vulkan_lt2_dispatch(frame, "lt2_surface_sim.comp", groups, &own, sizeof(own), written, 1))
+			{
+				volume.surface_sim_parity = next;
+				volume.surface_sim_origin[0] = orig_x;
+				volume.surface_sim_origin[1] = orig_y;
+				volume.surface_sim_valid = 1;
+				volume.surface_sim_active = 1;
+				ran = 1;
+				if (!volume.surface_sim_said)
+				{
+					host_logf(HOST_LOG_INFO, "vulkan: lt2: persistent surface interaction clipmap active (%s, %ux%u RGBA16F, %.1fx%.1f wu)",
+						volume.surface_map_mode == 2 ? "snow tracks" : "grass trails",
+						SURFACE_SIM_N, SURFACE_SIM_N, SURFACE_SIM_EXTENT_XY, SURFACE_SIM_EXTENT_XY);
+					volume.surface_sim_said = 1;
+				}
+			}
+			else
+			{
+				xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_SURFACE_SIM, NULL);
+				volume.surface_sim_active = 0;
+			}
+			xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_VOLUME, NULL);
+		}
+	}
+
+	/* 2. Interactive 2D Damped Wave-Equation Water & Seafloor Caustics Clipmap */
+	if (want_water)
+	{
+		if (!volume.water_sim[0] || !volume.water_sim[1])
+		{
+			xgpu_vulkan_image_async_hint(1);
+			volume.water_sim[0] = xgpu_vulkan_lt2_image(volume.water_sim[0], XGPU_VULKAN_FORMAT_RGBA16F,
+				SURFACE_SIM_N, SURFACE_SIM_TEX_H);
+			volume.water_sim[1] = xgpu_vulkan_lt2_image(volume.water_sim[1], XGPU_VULKAN_FORMAT_RGBA16F,
+				SURFACE_SIM_N, SURFACE_SIM_TEX_H);
+			xgpu_vulkan_image_async_hint(0);
+			volume.water_sim_valid = 0;
+		}
+		if (volume.water_sim[0] && volume.water_sim[1])
+		{
+			const float *eye = frame->pass->camera[0];
+			float orig_x = floorf(eye[0] / SURFACE_SIM_CELL_XY + 0.5f) * SURFACE_SIM_CELL_XY - 0.5f * SURFACE_SIM_EXTENT_XY;
+			float orig_y = floorf(eye[1] / SURFACE_SIM_CELL_XY + 0.5f) * SURFACE_SIM_CELL_XY - 0.5f * SURFACE_SIM_EXTENT_XY;
+			int reset = !volume.water_sim_valid || frame->cut;
+			float water_z = volume.water_sim_z;
+			int substeps = (dt > 0.018f) ? 2 : 1;
+			float sub_dt = dt / (float)substeps;
+			uint32_t groups[3] = { SURFACE_SIM_N / 8u, SURFACE_SIM_N / 8u, 1u };
+			int written[1] = { LT2_IMAGE_WATER_SIM };
+			int s, ok = 1;
+
+			if (has_in_water)
+			{
+				if (volume.water_sim_z_valid && fabsf(in_water_z - volume.water_sim_z) > 1.8f)
+					reset = 1;
+				water_z = in_water_z;
+				volume.water_sim_z = water_z;
+				volume.water_sim_z_valid = 1;
+			}
+			else if (!volume.water_sim_z_valid)
+			{
+				float fog[4][4];
+				float z_est = eye[2] - 0.65f;
+
+				if (xgpu_vulkan_lt_fog_now(eye, fog))
+				{
+					float plen = sqrtf(fog[0][0] * fog[0][0] + fog[0][1] * fog[0][1] + fog[0][2] * fog[0][2]);
+					if (plen > 0.5f && fabsf(fog[0][2] / plen) > 0.5f && fog[2][1] > 1.0e-4f)
+					{
+						float z_pl = (fog[0][3] - fog[0][0] * eye[0] - fog[0][1] * eye[1]) / fog[0][2];
+						if (z_pl >= eye[2] - 12.0f && z_pl <= eye[2] + 3.0f)
+							z_est = z_pl;
+					}
+				}
+				water_z = z_est;
+				volume.water_sim_z = water_z;
+			}
+
+			if (!reset)
+			{
+				float dx = orig_x - volume.water_sim_origin[0];
+				float dy = orig_y - volume.water_sim_origin[1];
+				if (dx * dx + dy * dy > 28.0f * 28.0f)
+					reset = 1;
+			}
+			if (reset)
+			{
+				volume.water_sim_origin[0] = orig_x;
+				volume.water_sim_origin[1] = orig_y;
+			}
+
+			for (s = 0; s < substeps && ok; s++)
+			{
+				struct surface_sim_own own;
+				int next = volume.water_sim_parity ^ 1;
+				int step_reset = (s == 0) ? reset : 0;
+
+				volume.water_sim_time += sub_dt;
+				memset(&own, 0, sizeof(own));
+				own.origin_dt[0] = orig_x;
+				own.origin_dt[1] = orig_y;
+				own.origin_dt[2] = water_z;
+				own.origin_dt[3] = sub_dt;
+				own.prev_origin[0] = (s == 0) ? volume.water_sim_origin[0] : orig_x;
+				own.prev_origin[1] = (s == 0) ? volume.water_sim_origin[1] : orig_y;
+				own.prev_origin[2] = volume.water_sim_time;
+				own.prev_origin[3] = SURFACE_SIM_CELL_XY;
+				own.params[0] = SURFACE_SIM_INV_EXTENT;
+				own.params[1] = SURFACE_SIM_EXTENT_XY;
+				own.params[2] = SURFACE_SIM_WAVE_C;
+				own.params[3] = 0.0f;
+				own.meta[0] = agent_count;
+				own.meta[1] = step_reset ? 1u : 0u;
+				own.meta[2] = volume.water_sim_frames++;
+				own.meta[3] = (s == 0) ? 1u : 0u; /* inject agents on substep 0 */
+
+				xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_VOLUME,
+					step_reset ? NULL : volume.water_sim[volume.water_sim_parity]);
+				xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_WATER_SIM, volume.water_sim[next]);
+				ok = xgpu_vulkan_lt2_dispatch(frame, "lt2_water_sim.comp", groups, &own, sizeof(own), written, 1);
+				if (ok)
+					volume.water_sim_parity = next;
+			}
+
+			xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_VOLUME, NULL);
+			if (ok)
+			{
+				volume.water_sim_origin[0] = orig_x;
+				volume.water_sim_origin[1] = orig_y;
+				volume.water_sim_valid = 1;
+				volume.water_sim_active = 1;
+				ran = 1;
+				if (!volume.water_sim_said)
+				{
+					host_logf(HOST_LOG_INFO, "vulkan: lt2: interactive 2D wave-equation water & caustics clipmap active (%ux%u RGBA16F, %.1fx%.1f wu, water_z=%.2f)",
+						SURFACE_SIM_N, SURFACE_SIM_N, SURFACE_SIM_EXTENT_XY, SURFACE_SIM_EXTENT_XY, water_z);
+					volume.water_sim_said = 1;
+				}
+			}
+			else
+			{
+				xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_WATER_SIM, NULL);
+				volume.water_sim_active = 0;
+			}
+		}
+	}
+
+	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_FRAME, NULL);
+	return ran;
 }

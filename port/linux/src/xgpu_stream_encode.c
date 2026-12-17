@@ -1547,6 +1547,28 @@ void xgpu_backend_world_rt_blood_decals(const void *decals, unsigned int count)
 	record_body->pad[0] = record_body->pad[1] = 0;
 }
 
+void xgpu_backend_world_rt_sim_agents(const void *agents, unsigned int count)
+{
+	struct xgpu_stream_world_ao_mesh *record_body;
+	unsigned char *place;
+	uint32_t size;
+
+	if (!stream.open)
+		return;
+	if (count > XGPU_WORLD_RT_SIM_AGENTS)
+		count = XGPU_WORLD_RT_SIM_AGENTS;
+	if (count && !agents)
+		count = 0;
+	size = (uint32_t)(count * sizeof(struct xgpu_world_rt_sim_agent));
+	record_body = record_data(XGPU_STREAM_WORLD_AO_MESH, sizeof(*record_body), size ? carried_one(size) : 0, &place);
+	record_body->id = 0;
+	record_body->count = count;
+	record_body->size = size;
+	record_body->data = size ? carry_one(&place, agents, size) : 0;
+	record_body->kind = XGPU_WORLD_AO_MESH_SIM_AGENTS;
+	record_body->pad[0] = record_body->pad[1] = 0;
+}
+
 void xgpu_backend_world_rt_cluster_pvs(const void *data, unsigned long size)
 {
 	struct xgpu_stream_world_ao_mesh *record_body;

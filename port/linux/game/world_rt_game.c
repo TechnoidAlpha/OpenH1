@@ -30,6 +30,10 @@ render-only.
 #include "scenario/scenario.h"
 #include "shaders/shader_definitions.h"
 #include "objects/objects.h"
+#include "units/bipeds.h"
+#include "units/biped_definitions.h"
+#include "units/vehicles.h"
+#include "items/projectiles.h"
 #include "devices/devices.h"
 #include "scenario/scenario_definitions.h"
 #include "game/game.h"
@@ -90,6 +94,8 @@ void mod_materials_maps(long base_map_tag_index, unsigned int *normal_map, unsig
 unsigned long xgpu_image_serial(unsigned int image);
 /* (port/linux/src/d3d8_device.c) */
 unsigned long halo_world_rt_vb_id(void const *vb_data);
+/* (port/linux/src/xgpu_stream_encode.c) */
+void xgpu_backend_world_rt_sim_agents(const void *agents, unsigned int count);
 
 /* ---------- constants */
 
@@ -4658,6 +4664,17 @@ static void blast_params_for(unsigned int kind, float cutoff_radius, float damag
 	*out_duration = dur;
 }
 
+static unsigned int sim_agents_sent_count;
+
+static void world_rt_source_sim_agents_reset(void)
+{
+	if (sim_agents_sent_count > 0u)
+	{
+		xgpu_backend_world_rt_sim_agents(NULL, 0u);
+		sim_agents_sent_count = 0u;
+	}
+}
+
 void world_rt_source_blasts_reset(void)
 {
 	memset(rt_blasts, 0, sizeof(rt_blasts));
@@ -4668,6 +4685,7 @@ void world_rt_source_blasts_reset(void)
 	rt_blast_last_identifier = -1;
 	rt_blast_test_age = 0.18f;
 	rt_blast_test_loop = 0u;
+	world_rt_source_sim_agents_reset();
 }
 
 void halo_world_rt_blast(float x, float y, float z, float cutoff_radius, float damage_upper,
@@ -4786,6 +4804,659 @@ static void blast_parse_test_env(void)
 		rt_blast_test_mode = (int)WORLD_RT_BLAST_FIRE;
 }
 
+/* ---------- ground-truth per-frame physics agent feed (XGPU_WORLD_AO_MESH_SIM_AGENTS) */
+
+#define SIM_BIPED_RANGE_SQ (35.0f * 35.0f)
+#define SIM_VEHICLE_RANGE_SQ (45.0f * 45.0f)
+#define SIM_PROJECTILE_RANGE_SQ (30.0f * 30.0f)
+#define SIM_BLAST_RANGE_SQ (90.0f * 90.0f)
+#define SIM_MAX_BIPEDS 32u
+#define SIM_MAX_VEHICLES 6u
+#define SIM_MAX_PROJECTILES 12u
+#define SIM_MAX_BLASTS 16u
+
+enum
+{
+	SIM_VEH_GENERIC = 0,
+	SIM_VEH_WARTHOG = 1,
+	SIM_VEH_SCORPION = 2,
+	SIM_VEH_GHOST = 3,
+	SIM_VEH_WRAITH = 4,
+	SIM_VEH_BANSHEE = 5,
+	SIM_VEH_DROPSHIP = 6
+};
+
+struct sim_agent_candidate
+{
+	struct xgpu_world_rt_sim_agent agent;
+	float dist_sq;
+};
+
+struct sim_veh_candidate
+{
+	struct xgpu_world_rt_sim_agent agents[5];
+	unsigned int count;
+	float dist_sq;
+};
+
+static int sim_classify_vehicle(char const *name)
+{
+	if (!name || !*name)
+		return SIM_VEH_GENERIC;
+	if (blast_stristr(name, "warthog") || blast_stristr(name, "rwarthog"))
+		return SIM_VEH_WARTHOG;
+	if (blast_stristr(name, "scorpion"))
+		return SIM_VEH_SCORPION;
+	if (blast_stristr(name, "ghost"))
+		return SIM_VEH_GHOST;
+	if (blast_stristr(name, "wraith"))
+		return SIM_VEH_WRAITH;
+	if (blast_stristr(name, "banshee"))
+		return SIM_VEH_BANSHEE;
+	if (blast_stristr(name, "pelican") || blast_stristr(name, "dropship"))
+		return SIM_VEH_DROPSHIP;
+	return SIM_VEH_GENERIC;
+}
+
+static int sim_classify_projectile(char const *name, float *out_radius, float *out_strength)
+{
+	if (!name || !*name)
+		return 0;
+	if (blast_stristr(name, "rocket") || blast_stristr(name, "wraith") ||
+		blast_stristr(name, "mortar") || blast_stristr(name, "tank") ||
+		blast_stristr(name, "shell"))
+	{
+		*out_radius = 0.55f;
+		*out_strength = 1.6f;
+		return 1;
+	}
+	if (blast_stristr(name, "fuel_rod") || blast_stristr(name, "fuel rod") ||
+		blast_stristr(name, "plasma_cannon") || blast_stristr(name, "hunter"))
+	{
+		*out_radius = 0.50f;
+		*out_strength = 1.5f;
+		return 1;
+	}
+	if (blast_stristr(name, "charged") || blast_stristr(name, "overcharge"))
+	{
+		*out_radius = 0.45f;
+		*out_strength = 1.35f;
+		return 1;
+	}
+	if (blast_stristr(name, "plasma") || blast_stristr(name, "bolt") ||
+		blast_stristr(name, "banshee") || blast_stristr(name, "ghost") ||
+		blast_stristr(name, "turret") || blast_stristr(name, "flame") ||
+		blast_stristr(name, "fire"))
+	{
+		*out_radius = 0.35f;
+		*out_strength = 1.1f;
+		return 1;
+	}
+	if (blast_stristr(name, "needle"))
+	{
+		*out_radius = 0.25f;
+		*out_strength = 0.85f;
+		return 1;
+	}
+	if (blast_stristr(name, "grenade"))
+	{
+		*out_radius = 0.30f;
+		*out_strength = 1.0f;
+		return 1;
+	}
+	if (blast_stristr(name, "bullet") || blast_stristr(name, "pellet"))
+		return 0;
+	*out_radius = 0.30f;
+	*out_strength = 0.9f;
+	return 1;
+}
+
+static void sim_insert_agent_sorted(struct sim_agent_candidate *arr, unsigned int *count,
+	unsigned int capacity, struct xgpu_world_rt_sim_agent const *agent, float dist_sq)
+{
+	unsigned int n = *count;
+	unsigned int pos;
+
+	if (capacity == 0u)
+		return;
+	if (n >= capacity && dist_sq >= arr[n - 1u].dist_sq)
+		return;
+	if (n < capacity)
+	{
+		pos = n;
+		*count = n + 1u;
+	}
+	else
+	{
+		pos = capacity - 1u;
+	}
+	while (pos > 0u && dist_sq < arr[pos - 1u].dist_sq)
+	{
+		arr[pos] = arr[pos - 1u];
+		pos--;
+	}
+	arr[pos].agent = *agent;
+	arr[pos].dist_sq = dist_sq;
+}
+
+static void sim_insert_veh_sorted(struct sim_veh_candidate *arr, unsigned int *count,
+	unsigned int capacity, struct sim_veh_candidate const *cand)
+{
+	unsigned int n = *count;
+	unsigned int pos;
+
+	if (capacity == 0u || cand->count == 0u)
+		return;
+	if (n >= capacity && cand->dist_sq >= arr[n - 1u].dist_sq)
+		return;
+	if (n < capacity)
+	{
+		pos = n;
+		*count = n + 1u;
+	}
+	else
+	{
+		pos = capacity - 1u;
+	}
+	while (pos > 0u && cand->dist_sq < arr[pos - 1u].dist_sq)
+	{
+		arr[pos] = arr[pos - 1u];
+		pos--;
+	}
+	arr[pos] = *cand;
+}
+
+static void sim_make_agent(struct xgpu_world_rt_sim_agent *a, float px, float py, float pz,
+	float radius, float vx, float vy, float vz, float strength, uint32_t kind, uint32_t flags,
+	float height, float param)
+{
+	a->pos[0] = px;
+	a->pos[1] = py;
+	a->pos[2] = pz;
+	a->radius = radius;
+	a->vel[0] = vx;
+	a->vel[1] = vy;
+	a->vel[2] = vz;
+	a->strength = strength;
+	a->kind = kind;
+	a->flags = flags;
+	a->height = height;
+	a->param = param;
+}
+
+static void world_rt_source_sim_agents_emit(struct world_rt_blast const *blasts, unsigned int blast_count)
+{
+	struct xgpu_world_rt_sim_agent out[XGPU_WORLD_RT_SIM_AGENTS];
+	struct sim_agent_candidate bipeds[SIM_MAX_BIPEDS];
+	struct sim_veh_candidate vehicles[SIM_MAX_VEHICLES];
+	struct sim_agent_candidate projs[SIM_MAX_PROJECTILES];
+	struct sim_agent_candidate blast_cands[SIM_MAX_BLASTS];
+	struct xgpu_world_rt_sim_agent local_biped_agent;
+	int has_local_biped = 0;
+	unsigned int biped_count = 0u, veh_count = 0u, proj_count = 0u, blast_cand_count = 0u;
+	unsigned int out_count = 0u, i, j, reserve_proj, reserve_biped, veh_limit, biped_emitted;
+	float eye[3];
+	long local_unit = NONE;
+	long local_vehicle = NONE;
+	struct object_iterator iterator;
+	struct object_datum *obj;
+
+	if (!global_structure_bsp_get() || !object_header_data || !object_header_data->valid)
+	{
+		world_rt_source_sim_agents_reset();
+		return;
+	}
+
+	eye[0] = render.camera.position.x;
+	eye[1] = render.camera.position.y;
+	eye[2] = render.camera.position.z;
+	if (!isfinite(eye[0] + eye[1] + eye[2]))
+		return;
+
+	/* Identify local player's unit (and vehicle if seated) */
+	{
+		short lp = render.local_player_index;
+		long player_idx;
+
+		if (lp < 0 || lp >= MAXIMUM_LOCAL_PLAYERS)
+			lp = 0;
+		player_idx = local_player_get_player_index(lp);
+		if (player_idx != NONE)
+		{
+			struct player_datum const *player = player_try_and_get(player_idx);
+			if (player && player->unit_index != NONE)
+			{
+				struct object_datum const *uobj = object_try_and_get(player->unit_index);
+				local_unit = player->unit_index;
+				if (uobj && uobj->object.parent_object_index != NONE)
+					local_vehicle = object_get_ultimate_parent(local_unit);
+			}
+		}
+	}
+
+	/* 1-3. Walk live bipeds, vehicles, and projectiles in one pass */
+	object_iterator_new(&iterator,
+		_object_mask_biped | _object_mask_vehicle | _object_mask_projectile, 0);
+	while ((obj = (struct object_datum *)object_iterator_next(&iterator)) != NULL)
+	{
+		real_point3d pos;
+		float dx, dy, dz, dist_sq;
+		float vx, vy, vz;
+		short type;
+
+		if (obj->object.parent_object_index != NONE || obj->object.location.cluster_index == NONE)
+			continue;
+		if (TEST_FLAG(obj->object.flags, _object_outside_of_map_bit))
+			continue;
+
+		pos = obj->object.position;
+		if (!isfinite(pos.x + pos.y + pos.z))
+			continue;
+		dx = pos.x - eye[0];
+		dy = pos.y - eye[1];
+		dz = pos.z - eye[2];
+		dist_sq = dx * dx + dy * dy + dz * dz;
+
+		vx = obj->object.translational_velocity.i * 30.0f;
+		vy = obj->object.translational_velocity.j * 30.0f;
+		vz = obj->object.translational_velocity.k * 30.0f;
+		if (!isfinite(vx + vy + vz))
+		{
+			vx = 0.0f;
+			vy = 0.0f;
+			vz = 0.0f;
+		}
+
+		type = obj->object.type;
+		if (type == _object_type_biped)
+		{
+			struct biped_datum const *biped = (struct biped_datum const *)obj;
+			struct biped_definition const *bdef = NULL;
+			struct xgpu_world_rt_sim_agent a;
+			int is_local = (local_unit != NONE && iterator.index == local_unit);
+			int flying = 0, grounded = 0;
+			float radius = 0.28f, strength = 1.0f, crouch = 0.0f, wd;
+			uint32_t flags = 0u;
+
+			if (!is_local)
+			{
+				if (dist_sq > SIM_BIPED_RANGE_SQ)
+					continue;
+				if (TEST_FLAG(obj->object.flags, _object_invisible_bit))
+					continue;
+				if (TEST_FLAG(obj->object.damage_flags, _object_dead_bit) &&
+					TEST_FLAG(obj->object.flags, _object_at_rest_bit))
+					continue;
+			}
+			if (obj->definition_index != NONE &&
+				tag_index_is_group(obj->definition_index, BIPED_DEFINITION_TAG))
+			{
+				bdef = biped_definition_get(obj->definition_index);
+			}
+			if (bdef)
+			{
+				if (bdef->biped.collision_radius > 0.0f)
+				{
+					radius = bdef->biped.collision_radius;
+					if (radius > 0.32f)
+						strength = 1.35f;
+					if (radius < 0.24f)
+						radius = 0.24f;
+					else if (radius > 0.34f)
+						radius = 0.34f;
+				}
+				if (TEST_FLAG(bdef->biped.flags, _biped_pill_centered_at_origin_bit))
+					pos.z -= bdef->biped.collision_radius;
+				if (TEST_FLAG(bdef->biped.flags, _biped_flying_bit))
+					flying = 1;
+			}
+			grounded = flying
+				? (TEST_FLAG(obj->object.flags, _object_on_ground_bit) ? 1 : 0)
+				: (!TEST_FLAG(biped->biped.flags, _biped_airborne_bit) ? 1 : 0);
+			if (grounded)
+				flags |= XGPU_WORLD_RT_SIM_AGENT_FLAG_GROUNDED;
+			if (is_local)
+				flags |= XGPU_WORLD_RT_SIM_AGENT_FLAG_LOCAL_PLAYER;
+			wd = scenario_location_water_depth(&obj->object.location, &pos);
+			if (wd > 0.0f && wd < 1.8f)
+				flags |= XGPU_WORLD_RT_SIM_AGENT_FLAG_IN_WATER;
+			crouch = biped->biped.crouch;
+			if (!isfinite(crouch) || crouch < 0.0f)
+				crouch = 0.0f;
+			else if (crouch > 1.0f)
+				crouch = 1.0f;
+
+			sim_make_agent(&a, pos.x, pos.y, pos.z, radius, vx, vy, vz, strength,
+				XGPU_WORLD_RT_SIM_AGENT_FOOT, flags, grounded ? 0.0f : 0.6f, crouch);
+			if (is_local)
+			{
+				local_biped_agent = a;
+				has_local_biped = 1;
+			}
+			else
+			{
+				sim_insert_agent_sorted(bipeds, &biped_count, SIM_MAX_BIPEDS, &a, dist_sq);
+			}
+		}
+		else if (type == _object_type_vehicle)
+		{
+			struct sim_veh_candidate vc;
+			real_vector3d fwd = obj->object.forward;
+			real_vector3d up_in = obj->object.up;
+			real_vector3d left, up;
+			float flen, llen, ulen;
+			int is_local_veh = (local_vehicle != NONE && iterator.index == local_vehicle);
+			int veh_grounded = TEST_FLAG(obj->object.flags, _object_on_ground_bit) ? 1 : 0;
+			int vclass;
+			char const *tname;
+			uint32_t base_flags = is_local_veh ? XGPU_WORLD_RT_SIM_AGENT_FLAG_LOCAL_PLAYER : 0u;
+			float center_wd;
+			uint32_t chassis_flags;
+
+			if (!is_local_veh)
+			{
+				if (dist_sq > SIM_VEHICLE_RANGE_SQ)
+					continue;
+				if (TEST_FLAG(obj->object.flags, _object_invisible_bit))
+					continue;
+			}
+
+			/* Orthonormal chassis basis (forward, left, up) */
+			flen = sqrtf(fwd.i * fwd.i + fwd.j * fwd.j + fwd.k * fwd.k);
+			if (flen > 1.0e-4f)
+			{
+				fwd.i /= flen;
+				fwd.j /= flen;
+				fwd.k /= flen;
+			}
+			else
+			{
+				fwd.i = 1.0f;
+				fwd.j = 0.0f;
+				fwd.k = 0.0f;
+			}
+			left.i = up_in.j * fwd.k - up_in.k * fwd.j;
+			left.j = up_in.k * fwd.i - up_in.i * fwd.k;
+			left.k = up_in.i * fwd.j - up_in.j * fwd.i;
+			llen = sqrtf(left.i * left.i + left.j * left.j + left.k * left.k);
+			if (llen > 1.0e-4f)
+			{
+				left.i /= llen;
+				left.j /= llen;
+				left.k /= llen;
+			}
+			else
+			{
+				float hlen = sqrtf(fwd.i * fwd.i + fwd.j * fwd.j);
+				if (hlen > 1.0e-4f)
+				{
+					left.i = -fwd.j / hlen;
+					left.j = fwd.i / hlen;
+					left.k = 0.0f;
+				}
+				else
+				{
+					left.i = 0.0f;
+					left.j = 1.0f;
+					left.k = 0.0f;
+				}
+			}
+			up.i = fwd.j * left.k - fwd.k * left.j;
+			up.j = fwd.k * left.i - fwd.i * left.k;
+			up.k = fwd.i * left.j - fwd.j * left.i;
+			ulen = sqrtf(up.i * up.i + up.j * up.j + up.k * up.k);
+			if (ulen > 1.0e-4f)
+			{
+				up.i /= ulen;
+				up.j /= ulen;
+				up.k /= ulen;
+			}
+			else
+			{
+				up.i = 0.0f;
+				up.j = 0.0f;
+				up.k = 1.0f;
+			}
+
+			tname = obj->definition_index != NONE ? tag_get_name(obj->definition_index) : NULL;
+			vclass = sim_classify_vehicle(tname);
+			vc.count = 0u;
+			vc.dist_sq = is_local_veh ? -1.0f : dist_sq;
+
+			center_wd = scenario_location_water_depth(&obj->object.location, &pos);
+			chassis_flags = base_flags | (veh_grounded ? XGPU_WORLD_RT_SIM_AGENT_FLAG_GROUNDED : 0u);
+			if (center_wd > -0.55f && center_wd < 2.5f)
+				chassis_flags |= XGPU_WORLD_RT_SIM_AGENT_FLAG_IN_WATER;
+
+			if (vclass == SIM_VEH_WARTHOG)
+			{
+				static const float wf[4] = { 0.82f, 0.82f, -0.82f, -0.82f };
+				static const float wl[4] = { 0.56f, -0.56f, 0.56f, -0.56f };
+				int wi;
+				int wheels_down = (veh_grounded && up.k > 0.25f) ? 1 : 0;
+
+				for (wi = 0; wi < 4; wi++)
+				{
+					real_point3d wp;
+					float wd;
+					uint32_t wflags = base_flags | (wheels_down ? XGPU_WORLD_RT_SIM_AGENT_FLAG_GROUNDED : 0u);
+
+					wp.x = pos.x + wf[wi] * fwd.i + wl[wi] * left.i - 0.44f * up.i;
+					wp.y = pos.y + wf[wi] * fwd.j + wl[wi] * left.j - 0.44f * up.j;
+					wp.z = pos.z + wf[wi] * fwd.k + wl[wi] * left.k - 0.44f * up.k;
+					wd = scenario_location_water_depth(&obj->object.location, &wp);
+					if (wd > 0.0f && wd < 2.2f)
+						wflags |= XGPU_WORLD_RT_SIM_AGENT_FLAG_IN_WATER;
+					sim_make_agent(&vc.agents[vc.count++], wp.x, wp.y, wp.z, 0.30f, vx, vy, vz, 1.4f,
+						XGPU_WORLD_RT_SIM_AGENT_WHEEL, wflags, wheels_down ? 0.0f : 0.6f, 0.0f);
+				}
+				sim_make_agent(&vc.agents[vc.count++], pos.x, pos.y, pos.z, 1.15f, vx, vy, vz, 1.6f,
+					XGPU_WORLD_RT_SIM_AGENT_CHASSIS, chassis_flags, 0.44f, 0.0f);
+			}
+			else if (vclass == SIM_VEH_SCORPION)
+			{
+				static const float tf[4] = { 1.25f, 1.25f, -1.25f, -1.25f };
+				static const float tl[4] = { 0.92f, -0.92f, 0.92f, -0.92f };
+				int wi;
+				int treads_down = (veh_grounded && up.k > 0.25f) ? 1 : 0;
+
+				for (wi = 0; wi < 4; wi++)
+				{
+					real_point3d wp;
+					float wd;
+					uint32_t wflags = base_flags | (treads_down ? XGPU_WORLD_RT_SIM_AGENT_FLAG_GROUNDED : 0u);
+
+					wp.x = pos.x + tf[wi] * fwd.i + tl[wi] * left.i - 0.50f * up.i;
+					wp.y = pos.y + tf[wi] * fwd.j + tl[wi] * left.j - 0.50f * up.j;
+					wp.z = pos.z + tf[wi] * fwd.k + tl[wi] * left.k - 0.50f * up.k;
+					wd = scenario_location_water_depth(&obj->object.location, &wp);
+					if (wd > 0.0f && wd < 2.5f)
+						wflags |= XGPU_WORLD_RT_SIM_AGENT_FLAG_IN_WATER;
+					sim_make_agent(&vc.agents[vc.count++], wp.x, wp.y, wp.z, 0.55f, vx, vy, vz, 2.2f,
+						XGPU_WORLD_RT_SIM_AGENT_WHEEL, wflags, treads_down ? 0.0f : 0.6f, 0.0f);
+				}
+				sim_make_agent(&vc.agents[vc.count++], pos.x, pos.y, pos.z, 1.80f, vx, vy, vz, 2.6f,
+					XGPU_WORLD_RT_SIM_AGENT_CHASSIS, chassis_flags, 0.50f, 0.0f);
+			}
+			else if (vclass == SIM_VEH_GHOST)
+			{
+				real_point3d jp;
+				float jwd;
+				uint32_t jflags = base_flags | (veh_grounded ? XGPU_WORLD_RT_SIM_AGENT_FLAG_GROUNDED : 0u);
+
+				jp.x = pos.x + 0.15f * fwd.i - 0.15f * up.i;
+				jp.y = pos.y + 0.15f * fwd.j - 0.15f * up.j;
+				jp.z = pos.z + 0.15f * fwd.k - 0.15f * up.k;
+				jwd = scenario_location_water_depth(&obj->object.location, &jp);
+				if (jwd > -1.6f && jwd < 2.2f)
+					jflags |= XGPU_WORLD_RT_SIM_AGENT_FLAG_IN_WATER;
+				sim_make_agent(&vc.agents[vc.count++], jp.x, jp.y, jp.z, 0.95f, vx, vy, vz, 1.8f,
+					XGPU_WORLD_RT_SIM_AGENT_HOVER_JET, jflags, 1.6f, 1.0f);
+				sim_make_agent(&vc.agents[vc.count++], pos.x, pos.y, pos.z, 0.95f, vx, vy, vz, 1.4f,
+					XGPU_WORLD_RT_SIM_AGENT_CHASSIS, chassis_flags, 0.45f, 0.0f);
+			}
+			else if (vclass == SIM_VEH_WRAITH)
+			{
+				real_point3d jp;
+				float jwd;
+				uint32_t jflags = base_flags | (veh_grounded ? XGPU_WORLD_RT_SIM_AGENT_FLAG_GROUNDED : 0u);
+
+				jp.x = pos.x - 0.20f * up.i;
+				jp.y = pos.y - 0.20f * up.j;
+				jp.z = pos.z - 0.20f * up.k;
+				jwd = scenario_location_water_depth(&obj->object.location, &jp);
+				if (jwd > -2.2f && jwd < 2.5f)
+					jflags |= XGPU_WORLD_RT_SIM_AGENT_FLAG_IN_WATER;
+				sim_make_agent(&vc.agents[vc.count++], jp.x, jp.y, jp.z, 1.85f, vx, vy, vz, 2.8f,
+					XGPU_WORLD_RT_SIM_AGENT_HOVER_JET, jflags, 2.2f, 1.3f);
+				sim_make_agent(&vc.agents[vc.count++], pos.x, pos.y, pos.z, 1.90f, vx, vy, vz, 2.8f,
+					XGPU_WORLD_RT_SIM_AGENT_CHASSIS, chassis_flags, 0.70f, 0.0f);
+			}
+			else if (vclass == SIM_VEH_BANSHEE)
+			{
+				real_point3d jp;
+				float jwd;
+				uint32_t jflags = base_flags | (veh_grounded ? XGPU_WORLD_RT_SIM_AGENT_FLAG_GROUNDED : 0u);
+
+				jp.x = pos.x - 0.25f * up.i;
+				jp.y = pos.y - 0.25f * up.j;
+				jp.z = pos.z - 0.25f * up.k;
+				jwd = scenario_location_water_depth(&obj->object.location, &jp);
+				if (jwd > -3.5f && jwd < 2.5f)
+					jflags |= XGPU_WORLD_RT_SIM_AGENT_FLAG_IN_WATER;
+				sim_make_agent(&vc.agents[vc.count++], jp.x, jp.y, jp.z, 1.40f, vx, vy, vz, 2.2f,
+					XGPU_WORLD_RT_SIM_AGENT_HOVER_JET, jflags, 3.5f, 1.1f);
+				sim_make_agent(&vc.agents[vc.count++], pos.x, pos.y, pos.z, 1.25f, vx, vy, vz, 1.6f,
+					XGPU_WORLD_RT_SIM_AGENT_CHASSIS, chassis_flags, 0.50f, 0.0f);
+			}
+			else if (vclass == SIM_VEH_DROPSHIP)
+			{
+				real_point3d jp;
+				float jwd;
+				uint32_t jflags = base_flags | (veh_grounded ? XGPU_WORLD_RT_SIM_AGENT_FLAG_GROUNDED : 0u);
+
+				jp.x = pos.x - 0.60f * up.i;
+				jp.y = pos.y - 0.60f * up.j;
+				jp.z = pos.z - 0.60f * up.k;
+				jwd = scenario_location_water_depth(&obj->object.location, &jp);
+				if (jwd > -5.0f && jwd < 3.0f)
+					jflags |= XGPU_WORLD_RT_SIM_AGENT_FLAG_IN_WATER;
+				sim_make_agent(&vc.agents[vc.count++], jp.x, jp.y, jp.z, 2.40f, vx, vy, vz, 3.2f,
+					XGPU_WORLD_RT_SIM_AGENT_HOVER_JET, jflags, 5.0f, 1.5f);
+				sim_make_agent(&vc.agents[vc.count++], pos.x, pos.y, pos.z, 2.50f, vx, vy, vz, 3.0f,
+					XGPU_WORLD_RT_SIM_AGENT_CHASSIS, chassis_flags, 1.00f, 0.0f);
+			}
+			else
+			{
+				float cr = obj->object.bounding_sphere_radius * 0.65f;
+				if (!isfinite(cr) || cr < 0.75f)
+					cr = 0.75f;
+				else if (cr > 2.20f)
+					cr = 2.20f;
+				sim_make_agent(&vc.agents[vc.count++], pos.x, pos.y, pos.z, cr, vx, vy, vz, 1.5f,
+					XGPU_WORLD_RT_SIM_AGENT_CHASSIS, chassis_flags, 0.45f, 0.0f);
+			}
+
+			sim_insert_veh_sorted(vehicles, &veh_count, SIM_MAX_VEHICLES, &vc);
+		}
+		else if (type == _object_type_projectile)
+		{
+			char const *tname;
+			float radius = 0.30f, strength = 0.9f, wd;
+			uint32_t pflags = 0u;
+			struct xgpu_world_rt_sim_agent a;
+
+			if (dist_sq > SIM_PROJECTILE_RANGE_SQ)
+				continue;
+			if (TEST_FLAG(obj->object.flags, _object_invisible_bit))
+				continue;
+			tname = obj->definition_index != NONE ? tag_get_name(obj->definition_index) : NULL;
+			if (!sim_classify_projectile(tname, &radius, &strength))
+				continue;
+			if (TEST_FLAG(obj->object.flags, _object_on_ground_bit))
+				pflags |= XGPU_WORLD_RT_SIM_AGENT_FLAG_GROUNDED;
+			wd = scenario_location_water_depth(&obj->object.location, &pos);
+			if (wd > 0.0f && wd < 2.0f)
+				pflags |= XGPU_WORLD_RT_SIM_AGENT_FLAG_IN_WATER;
+			sim_make_agent(&a, pos.x, pos.y, pos.z, radius, vx, vy, vz, strength,
+				XGPU_WORLD_RT_SIM_AGENT_PROJECTILE, pflags, 0.0f, 0.0f);
+			sim_insert_agent_sorted(projs, &proj_count, SIM_MAX_PROJECTILES, &a, dist_sq);
+		}
+	}
+
+	/* 4. Mirror live volumetric blasts into unified BLAST agents */
+	if (blasts && blast_count > 0u)
+	{
+		for (i = 0u; i < blast_count; i++)
+		{
+			float bdx, bdy, bdz, bdist_sq, norm_age, bstrength;
+			struct xgpu_world_rt_sim_agent a;
+
+			if (!isfinite(blasts[i].pos[0] + blasts[i].pos[1] + blasts[i].pos[2]))
+				continue;
+			bdx = blasts[i].pos[0] - eye[0];
+			bdy = blasts[i].pos[1] - eye[1];
+			bdz = blasts[i].pos[2] - eye[2];
+			bdist_sq = bdx * bdx + bdy * bdy + bdz * bdz;
+			if (bdist_sq > SIM_BLAST_RANGE_SQ)
+				continue;
+			norm_age = blasts[i].duration > 1.0e-3f ? (blasts[i].age / blasts[i].duration) : 1.0f;
+			if (norm_age < 0.0f)
+				norm_age = 0.0f;
+			else if (norm_age > 1.0f)
+				norm_age = 1.0f;
+			switch (blasts[i].kind)
+			{
+				case WORLD_RT_BLAST_VEHICLE: bstrength = 4.0f; break;
+				case WORLD_RT_BLAST_WRAITH: bstrength = 3.6f; break;
+				case WORLD_RT_BLAST_FUEL_ROD: bstrength = 3.2f; break;
+				case WORLD_RT_BLAST_PLASMA: bstrength = 2.8f; break;
+				case WORLD_RT_BLAST_NEEDLER: bstrength = 2.5f; break;
+				default: bstrength = 3.0f; break;
+			}
+			sim_make_agent(&a, blasts[i].pos[0], blasts[i].pos[1], blasts[i].pos[2],
+				blasts[i].radius, 0.0f, 0.0f, 0.0f, bstrength,
+				XGPU_WORLD_RT_SIM_AGENT_BLAST, 0u, 0.0f, norm_age);
+			sim_insert_agent_sorted(blast_cands, &blast_cand_count, SIM_MAX_BLASTS, &a, bdist_sq);
+		}
+	}
+
+	/* Pack prioritized feed up to XGPU_WORLD_RT_SIM_AGENTS (64) */
+	if (has_local_biped && out_count < XGPU_WORLD_RT_SIM_AGENTS)
+		out[out_count++] = local_biped_agent;
+
+	for (i = 0u; i < blast_cand_count && out_count < XGPU_WORLD_RT_SIM_AGENTS && i < 12u; i++)
+		out[out_count++] = blast_cands[i].agent;
+
+	reserve_proj = proj_count < SIM_MAX_PROJECTILES ? proj_count : SIM_MAX_PROJECTILES;
+	reserve_biped = biped_count < 8u ? biped_count : 8u;
+	veh_limit = XGPU_WORLD_RT_SIM_AGENTS > (reserve_proj + reserve_biped) ?
+		(XGPU_WORLD_RT_SIM_AGENTS - reserve_proj - reserve_biped) : 0u;
+	for (i = 0u; i < veh_count; i++)
+	{
+		if (out_count + vehicles[i].count > veh_limit)
+			break;
+		for (j = 0u; j < vehicles[i].count; j++)
+			out[out_count++] = vehicles[i].agents[j];
+	}
+
+	biped_emitted = 0u;
+	while (biped_emitted < biped_count && out_count + reserve_proj < XGPU_WORLD_RT_SIM_AGENTS)
+		out[out_count++] = bipeds[biped_emitted++].agent;
+
+	for (i = 0u; i < proj_count && out_count < XGPU_WORLD_RT_SIM_AGENTS; i++)
+		out[out_count++] = projs[i].agent;
+
+	while (biped_emitted < biped_count && out_count < XGPU_WORLD_RT_SIM_AGENTS)
+		out[out_count++] = bipeds[biped_emitted++].agent;
+
+	if (out_count > 0u || sim_agents_sent_count > 0u)
+	{
+		xgpu_backend_world_rt_sim_agents(out_count ? out : NULL, out_count);
+		sim_agents_sent_count = out_count;
+	}
+}
+
 unsigned int world_rt_source_blasts(struct world_rt_blast *blasts, unsigned int maximum)
 {
 	double now;
@@ -4797,7 +5468,7 @@ unsigned int world_rt_source_blasts(struct world_rt_blast *blasts, unsigned int 
 		world_rt_source_blasts_reset();
 	if (!global_structure_bsp_get() || !object_header_data || !object_header_data->valid)
 	{
-		if (rt_blast_count)
+		if (rt_blast_count || sim_agents_sent_count)
 			world_rt_source_blasts_reset();
 		return 0;
 	}
@@ -4908,6 +5579,7 @@ unsigned int world_rt_source_blasts(struct world_rt_blast *blasts, unsigned int 
 		blasts[slot].seed = 0x517cc1b7u + rt_blast_test_loop * 193u;
 	}
 
+	world_rt_source_sim_agents_emit(blasts, copy_count);
 	return copy_count;
 }
 

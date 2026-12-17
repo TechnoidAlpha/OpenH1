@@ -2512,6 +2512,35 @@ struct xgpu_world_rt_blood_decal
 	float intensity;
 	float slab_depth;
 };
+/* (_SIM_AGENTS, id 0): ground-truth per-frame physics feed from Halo's live
+object table (biped feet, vehicle wheels/treads, hover thrusters, vehicle
+chassis, blasts, live projectiles: struct xgpu_world_rt_sim_agent, 48 bytes =
+3 * vec4, std430; up to XGPU_WORLD_RT_SIM_AGENTS per frame) */
+#define XGPU_WORLD_AO_MESH_SIM_AGENTS 21u
+#define XGPU_WORLD_RT_SIM_AGENTS 64u
+enum
+{
+	XGPU_WORLD_RT_SIM_AGENT_FOOT = 0u,        /* Biped feet/body contact */
+	XGPU_WORLD_RT_SIM_AGENT_WHEEL = 1u,       /* Vehicle tire / Scorpion tread ground contact */
+	XGPU_WORLD_RT_SIM_AGENT_HOVER_JET = 2u,   /* Ghost / Wraith / Banshee hover thrust cone */
+	XGPU_WORLD_RT_SIM_AGENT_CHASSIS = 3u,     /* Vehicle body displacement sphere */
+	XGPU_WORLD_RT_SIM_AGENT_BLAST = 4u,       /* Explosion shockwave / crater impulse */
+	XGPU_WORLD_RT_SIM_AGENT_PROJECTILE = 5u,  /* Live plasma bolt / rocket / fuel rod streak */
+};
+#define XGPU_WORLD_RT_SIM_AGENT_FLAG_GROUNDED     (1u << 0)
+#define XGPU_WORLD_RT_SIM_AGENT_FLAG_LOCAL_PLAYER (1u << 1)
+#define XGPU_WORLD_RT_SIM_AGENT_FLAG_IN_WATER     (1u << 2)
+struct xgpu_world_rt_sim_agent
+{
+	float pos[3];        /* world position (wu) */
+	float radius;        /* contact / influence radius (wu) */
+	float vel[3];        /* exact world velocity (wu/s) */
+	float strength;      /* physical weight / impulse (0..4) */
+	uint32_t kind;       /* XGPU_WORLD_RT_SIM_AGENT_* */
+	uint32_t flags;      /* XGPU_WORLD_RT_SIM_AGENT_FLAG_* */
+	float height;        /* height above ground or hover-jet cone reach (wu) */
+	float param;         /* extra param: blast norm_age [0..1] or hover downforce */
+};
 /* (an instance's: its nodes can never move, from its tags: the structure,
 or scenery, sound scenery or a light fixture attached to nothing, with no
 animation graph, in no device group, not named by the scripts
@@ -2964,6 +2993,7 @@ XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_glow, XGPU_WORLD_RT_GLOW_WORDS * 4u
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_blast, 32);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_vol_effect, 80);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_sky_atmo, 128);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_sim_agent, 48);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_ao_instance, 64);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_ao_instance_move, 64);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_world_ao_instances, 16);
