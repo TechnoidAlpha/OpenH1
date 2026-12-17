@@ -38,14 +38,9 @@ void cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 d
 }
 
 #include "material.glsl"
-#include "scenery_rock.glsl"
-#include "scenery_flora.glsl"
-#include "vehicle_warthog.glsl"
-#include "vehicle_pelican.glsl"
-#include "vehicle_scorpion.glsl"
-#include "actor_jackal.glsl"
-#include "scenery_covenant.glsl"
-#include "vehicle_ghost.glsl"
+#define SCENERY_DISPATCH_COMPUTE_SAFE
+#define SCENERY_DISPATCH_SECONDARY
+#include "scenery_dispatch.glsl"
 
 layout(location = 0) rayPayloadInEXT SerPayload payload;
 hitAttributeEXT vec2 attribs;
@@ -156,176 +151,22 @@ void main()
     v.roughness = pt_roughness(material, m.roughness, m.authored_roughness);
     v.foliage = wf_is_foliage_material(material);
 
-    int rock_prof;
-    uint mdl_sc_fam = lt2_material_scenery_family(material, rock_prof);
-    if (mdl_sc_fam == PT_MAT_SCENERY_FAMILY_ROCK)
-    {
-        int rock_q = (specular_path && wide < 0.035) ? 2 : 1;
-        vec3 rock_diff, rock_n, rock_f0, rock_f90;
-        float rock_r;
-        scenery_rock_eval(rock_q, v.p, v.face, gl_WorldRayOriginEXT, v.diffuse, max(wide, 1.0e-5), 1.0e6, rock_prof,
-            rock_diff, rock_n, rock_r, rock_f0, rock_f90);
-        v.diffuse = rock_diff;
-        v.n = dot(rock_n, v.v) <= 0.0 ? v.face : rock_n;
-        v.f0 = rock_f0;
-        v.f90 = rock_f90;
-        v.roughness = rock_r;
-    }
-    else if (mdl_sc_fam == PT_MAT_SCENERY_FAMILY_FLORA_BARK)
-    {
-        int fl_q = (specular_path && wide < 0.035) ? 2 : 1;
-        vec3 fl_diff, fl_n, fl_f0, fl_f90;
-        float fl_r;
-        flora_bark_eval(fl_q, rock_prof, v.p, v.face, v.n, gl_WorldRayOriginEXT, v.diffuse, max(wide, 1.0e-5),
-            fl_diff, fl_n, fl_r, fl_f0, fl_f90);
-        v.diffuse = fl_diff;
-        v.n = dot(fl_n, v.v) <= 0.0 ? v.face : fl_n;
-        v.f0 = fl_f0;
-        v.f90 = fl_f90;
-        v.roughness = fl_r;
-    }
-    else if (mdl_sc_fam == PT_MAT_SCENERY_FAMILY_FLORA_LEAF)
-    {
-        int fl_q = (specular_path && wide < 0.035) ? 2 : 1;
-        vec3 fl_diff, fl_n, fl_f0, fl_f90;
-        float fl_r, fl_tr;
-        flora_leaf_eval(fl_q, rock_prof, v.p, v.face, v.n, gl_WorldRayOriginEXT, v.diffuse, max(wide, 1.0e-5),
-            fl_diff, fl_n, fl_r, fl_f0, fl_f90, fl_tr);
-        v.diffuse = fl_diff;
-        v.n = dot(fl_n, v.v) <= 0.0 ? v.face : fl_n;
-        v.f0 = fl_f0;
-        v.f90 = fl_f90;
-        v.roughness = fl_r;
-        v.foliage = v.foliage || (fl_tr > 0.05);
-    }
-    else if (mdl_sc_fam == PT_MAT_SCENERY_FAMILY_WARTHOG)
-    {
-        mat3 l2w = mat3(gl_ObjectToWorldEXT);
-        vec3 p_bind = transpose(l2w) * (v.p - gl_ObjectToWorldEXT[3]) + vec3(0.0, 0.0, 0.42);
-        vec3 wh_diff, wh_em, wh_n, wh_f0, wh_f90;
-        float wh_r;
-        warthog_pbr_eval_ex(rock_prof, p_bind, true, l2w, st,
-            v.face, v.n, tbn[0], tbn[1],
-            v.diffuse, v.roughness, v.f0, v.f90, m.emission, m.mask, 0.0, max(wide, 1.0e-5),
-            wh_diff, wh_n, wh_r, wh_f0, wh_f90, wh_em);
-        v.diffuse = wh_diff;
-        v.n = dot(wh_n, v.v) <= 0.0 ? v.face : wh_n;
-        v.f0 = wh_f0;
-        v.f90 = wh_f90;
-        v.roughness = wh_r;
-        m.emission = wh_em;
-    }
-    else if (mdl_sc_fam == PT_MAT_SCENERY_FAMILY_PELICAN)
-    {
-        int pel_q = (specular_path && wide < 0.035) ? 2 : 1;
-        mat3 pel_l2w = mat3(gl_ObjectToWorldEXT);
-        mat3 pel_w2l = inverse(pel_l2w);
-        vec3 pel_lp = pel_w2l * (v.p - gl_ObjectToWorldEXT[3]);
-        vec3 pel_ln = normalize(pel_w2l * v.face);
-        vec3 pel_multi = vec3(clamp(m.mask, 0.0, 1.0), any(greaterThan(m.emission, vec3(0.01))) ? 1.0 : 0.0, 1.0);
-        vec3 pel_diff, pel_em, pel_n, pel_f0, pel_f90;
-        float pel_r;
-        pelican_pbr_eval(rock_prof, true, pel_lp, pel_ln, pel_l2w,
-            v.face, tbn[0], tbn[1], st, abs(dx) + abs(dy), max(wide, 1.0e-5),
-            v.diffuse, pel_multi, 1.0, m.emission, pel_q,
-            pel_diff, pel_em, pel_n, pel_r, pel_f0, pel_f90);
-        v.diffuse = pel_diff;
-        v.n = dot(pel_n, v.v) <= 0.0 ? v.face : pel_n;
-        v.f0 = pel_f0;
-        v.f90 = pel_f90;
-        v.roughness = pel_r;
-        m.emission = pel_em;
-    }
-    else if (mdl_sc_fam == PT_MAT_SCENERY_FAMILY_SCORPION)
-    {
-        uint ev_at = HIT_EVALS + material * 32u;
-        float bu = uintBitsToFloat(table.words[ev_at + 10u]);
-        float bv = uintBitsToFloat(table.words[ev_at + 11u]);
-        vec2 uv0 = st * vec2(abs(bu) > 1.0e-4 ? bu : 1.0, abs(bv) > 1.0e-4 ? bv : 1.0);
-        mat3 R = mat3(gl_ObjectToWorldEXT);
-        float s2 = max(dot(R[0], R[0]), 1.0e-10);
-        mat3 inv_R = transpose(R) * (1.0 / s2);
-        vec3 p_obj = inv_R * (v.p - gl_ObjectToWorldEXT[3]);
-        vec3 ng_obj = normalize(inv_R * v.face);
-        vec3 b0_srgb = clamp(m.texture_result, vec3(0.0), vec3(1.0));
-        vec3 multi_est = vec3(clamp(m.mask, 0.0, 1.0), max(m.illumination.r, max(m.illumination.g, m.illumination.b)), 0.0);
-        float sc_bevel = scorpion_edge_bevel(vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0), v.n, v.face);
-        int sc_q = (specular_path && wide < 0.035) ? 2 : 1;
-        vec3 sc_diff, sc_em, sc_n, sc_f0, sc_f90;
-        float sc_r;
-        scorpion_pbr_eval(sc_q, rock_prof, true, p_obj, ng_obj, R,
-            v.n, tbn[0], tbn[1], uv0, b0_srgb, multi_est, m.emission, sc_bevel,
-            sc_diff, sc_em, sc_n, sc_r, sc_f0, sc_f90);
-        v.diffuse = sc_diff;
-        v.n = dot(sc_n, v.v) <= 0.0 ? v.face : sc_n;
-        v.f0 = sc_f0;
-        v.f90 = sc_f90;
-        v.roughness = sc_r;
-        m.emission = sc_em;
-    }
-    else if (mdl_sc_fam == PT_MAT_SCENERY_FAMILY_JACKAL)
+    int sc_prof;
+    uint mdl_sc_fam = lt2_material_scenery_family(material, sc_prof);
+    if (mdl_sc_fam != PT_MAT_SCENERY_FAMILY_NONE)
     {
         uint ev_at = HIT_EVALS + material * 32u;
         float bu = uintBitsToFloat(table.words[ev_at + 10u]);
         float bv = uintBitsToFloat(table.words[ev_at + 11u]);
         vec2 base_scale = vec2(abs(bu) > 1.0e-4 ? bu : 1.0, abs(bv) > 1.0e-4 ? bv : 1.0);
-        int jk_q = (specular_path && wide < 0.035) ? 2 : 1;
-        vec3 jk_b0_srgb = pow(max(v.diffuse, vec3(0.0)), vec3(1.0 / 2.2));
-        vec3 jk_mp = vec3(clamp(m.mask, 0.0, 1.0), any(greaterThan(m.emission, vec3(0.01))) ? 0.65 : 0.0, 0.0);
-        vec3 jk_diff, jk_em, jk_n, jk_f0, jk_f90;
-        float jk_r;
-        jackal_pbr_eval(rock_prof, jk_q, st * base_scale, dx * base_scale, dy * base_scale,
-            jk_b0_srgb, jk_mp, m.emission, v.face, v.n, tbn[0], tbn[1],
-            jk_diff, jk_em, jk_n, jk_r, jk_f0, jk_f90);
-        v.diffuse = jk_diff;
-        m.emission = jk_em;
-        v.n = dot(jk_n, v.v) <= 0.0 ? v.face : jk_n;
-        v.f0 = jk_f0;
-        v.f90 = jk_f90;
-        v.roughness = jk_r;
-    }
-    else if (mdl_sc_fam == PT_MAT_SCENERY_FAMILY_COV_SCENERY && rock_prof >= GHOST_PROFILE_BASE)
-    {
-        int gh_q = (specular_path && wide < 0.035) ? 2 : 1;
-        uint ev_at = HIT_EVALS + material * 32u;
-        float bu = uintBitsToFloat(table.words[ev_at + 10u]);
-        float bv = uintBitsToFloat(table.words[ev_at + 11u]);
-        vec2 base_scale = vec2(abs(bu) > 1.0e-4 ? bu : 1.0, abs(bv) > 1.0e-4 ? bv : 1.0);
-        vec3 gh_b0_srgb = clamp(m.texture_result, vec3(0.0), vec3(1.0));
-        vec3 gh_multi = vec3(clamp(m.mask, 0.0, 1.0), max(m.illumination.r, max(m.illumination.g, m.illumination.b)), 0.0);
-        vec3 gh_diff, gh_em, gh_n, gh_f0, gh_f90;
-        float gh_r;
-        ghost_pbr_eval(gh_q, rock_prof, st * base_scale, dx * base_scale, dy * base_scale,
-            gh_b0_srgb, gh_multi, m.emission, v.face, v.n, v.v, tbn[0], tbn[1],
-            gh_diff, gh_em, gh_n, gh_r, gh_f0, gh_f90);
-        v.diffuse = gh_diff;
-        m.emission = gh_em;
-        v.n = dot(gh_n, v.v) <= 0.0 ? v.face : gh_n;
-        v.f0 = gh_f0;
-        v.f90 = gh_f90;
-        v.roughness = gh_r;
-    }
-    else if (mdl_sc_fam == PT_MAT_SCENERY_FAMILY_COV_SCENERY)
-    {
-        int cov_q = (specular_path && wide < 0.035) ? 2 : 1;
-        uint ev_at = HIT_EVALS + material * 32u;
-        float bu = uintBitsToFloat(table.words[ev_at + 10u]);
-        float bv = uintBitsToFloat(table.words[ev_at + 11u]);
-        vec2 base_scale = vec2(abs(bu) > 1.0e-4 ? bu : 1.0, abs(bv) > 1.0e-4 ? bv : 1.0);
-        vec3 obj_p = cov_world_to_local(gl_ObjectToWorldEXT, v.p);
-        vec3 cov_diff, cov_em, cov_n, cov_f0, cov_f90;
-        float cov_r;
-        cov_scenery_pbr_eval(cov_q, rock_prof, v.p, obj_p, true,
+        scenery_dispatch_secondary(
+            mdl_sc_fam, sc_prof, specular_path, wide,
+            gl_ObjectToWorldEXT, gl_WorldRayOriginEXT, tbn,
             st * base_scale, dx * base_scale, dy * base_scale,
-            v.diffuse, m.emission, v.face, v.n, gl_WorldRayOriginEXT,
-            tbn[0], tbn[1], max(wide, 1.0e-5),
-            cov_diff, cov_em, cov_n, cov_r, cov_f0, cov_f90);
-        v.diffuse = cov_diff;
-        m.emission = cov_em;
-        v.n = dot(cov_n, v.v) <= 0.0 ? v.face : cov_n;
-        v.f0 = cov_f0;
-        v.f90 = cov_f90;
-        v.roughness = cov_r;
+            m.texture_result, m.illumination, m.mask,
+            v.p, v.face, v.v,
+            v.diffuse, m.emission, v.n,
+            v.roughness, v.f0, v.f90, v.foliage);
     }
 
     if (is_still_scenery && !sharc_eligible && !delta && cone.y >= 0.09 && v.roughness >= 0.75 &&

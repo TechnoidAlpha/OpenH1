@@ -435,6 +435,67 @@ uint32_t xgpu_vulkan_scenery_classify_shader(const char *name, uint32_t map_biom
 		if (strcmp(leaf, "ghost hull diffuse shine") == 0)
 			{ if (out_profile) *out_profile = XGPU_SCENERY_GHOST_DIFFUSE_SHINE; return XGPU_SCENERY_FAMILY_GHOST; }
 	}
+	if (strncmp(folded, "powerups/", 9) == 0)
+	{
+		if (!scenery_env_enabled("HALO_SCENERY_PICKUPS"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (strcmp(folded, "powerups/healthpack/shaders/healthpack") == 0 ||
+			strcmp(folded, "powerups/health pack/shaders/healthpack") == 0 ||
+			strcmp(folded, "powerups/health pack/shaders/health pack") == 0)
+			{ if (out_profile) *out_profile = XGPU_SCENERY_PICKUP_HEALTH_PACK; return XGPU_SCENERY_FAMILY_PICKUPS; }
+		/* Retail Bungie swap: "over shield" tag = Active Camouflage (blue pyramid);
+		 * "active camoflage" tag = Overshield (red/coral cube). */
+		if (strcmp(folded, "powerups/over shield/shaders/over shield") == 0)
+			{ if (out_profile) *out_profile = XGPU_SCENERY_PICKUP_CAMO_CORE; return XGPU_SCENERY_FAMILY_PICKUPS; }
+		if (strcmp(folded, "powerups/over shield/shaders/powerup glass") == 0)
+			{ if (out_profile) *out_profile = XGPU_SCENERY_PICKUP_CAMO_GLASS; return XGPU_SCENERY_FAMILY_PICKUPS; }
+		if (strcmp(folded, "powerups/active camoflage/shaders/active camoflage") == 0 ||
+			strcmp(folded, "powerups/active camouflage/shaders/active camouflage") == 0)
+			{ if (out_profile) *out_profile = XGPU_SCENERY_PICKUP_SHIELD_CORE; return XGPU_SCENERY_FAMILY_PICKUPS; }
+		if (strcmp(folded, "powerups/active camoflage/shaders/powerup glass") == 0 ||
+			strcmp(folded, "powerups/active camouflage/shaders/powerup glass") == 0)
+			{ if (out_profile) *out_profile = XGPU_SCENERY_PICKUP_SHIELD_GLASS; return XGPU_SCENERY_FAMILY_PICKUPS; }
+		if (strcmp(folded, "powerups/active camoflage/shaders/powerup edge") == 0 ||
+			strcmp(folded, "powerups/active camouflage/shaders/powerup edge") == 0 ||
+			strcmp(folded, "powerups/over shield/shaders/powerup edge") == 0)
+			{ if (out_profile) *out_profile = XGPU_SCENERY_PICKUP_SHIELD_EDGE; return XGPU_SCENERY_FAMILY_PICKUPS; }
+	}
+	if (strncmp(folded, "vehicles/banshee/shaders/", 25) == 0)
+	{
+		const char *leaf = folded + 25;
+
+		if (!scenery_env_enabled("HALO_VEHICLE_BANSHEE_R3"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (strcmp(leaf, "banshee") == 0)
+			{ if (out_profile) *out_profile = XGPU_SCENERY_BANSHEE_HULL; return XGPU_SCENERY_FAMILY_BANSHEE; }
+		if (strcmp(leaf, "banshee_burned") == 0)
+			{ if (out_profile) *out_profile = XGPU_SCENERY_BANSHEE_BURNED; return XGPU_SCENERY_FAMILY_BANSHEE; }
+	}
+	if (strncmp(folded, "vehicles/wraith/shaders/", 24) == 0)
+	{
+		const char *leaf = folded + 24;
+
+		if (!scenery_env_enabled("HALO_VEHICLE_WRAITH_R4"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (strcmp(leaf, "wraith shiny") == 0)
+			{ if (out_profile) *out_profile = XGPU_SCENERY_WRAITH_SHINY; return XGPU_SCENERY_FAMILY_WRAITH; }
+		if (strcmp(leaf, "wraith diffuse") == 0)
+			{ if (out_profile) *out_profile = XGPU_SCENERY_WRAITH_DIFFUSE; return XGPU_SCENERY_FAMILY_WRAITH; }
+	}
+	if (strncmp(folded, "vehicles/c gun turret/shaders/", 30) == 0 ||
+		strncmp(folded, "vehicles/c_gun_turret/shaders/", 30) == 0)
+	{
+		const char *leaf = folded + 30;
+
+		if (!scenery_env_enabled("HALO_VEHICLE_SHADE_R5"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (strcmp(leaf, "gun turret base") == 0 || strcmp(leaf, "gun_turret_base") == 0)
+			{ if (out_profile) *out_profile = XGPU_SCENERY_SHADE_BASE; return XGPU_SCENERY_FAMILY_SHADE; }
+		if (strcmp(leaf, "gun turret weapon") == 0 || strcmp(leaf, "gun_turret_weapon") == 0)
+			{ if (out_profile) *out_profile = XGPU_SCENERY_SHADE_WEAPON; return XGPU_SCENERY_FAMILY_SHADE; }
+		if (strcmp(leaf, "beam tendril") == 0 || strcmp(leaf, "beam_tendril") == 0)
+			{ if (out_profile) *out_profile = XGPU_SCENERY_SHADE_BEAM; return XGPU_SCENERY_FAMILY_SHADE; }
+	}
 	if (strncmp(folded, "characters/jackal/shaders/", 26) == 0)
 	{
 		const char *leaf = folded + 26;

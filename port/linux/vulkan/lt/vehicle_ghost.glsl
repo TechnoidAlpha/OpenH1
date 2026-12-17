@@ -14,20 +14,21 @@
 //   - lt/lt2_pt_ser_model.rchit     (Mode 1/2 RT SER secondary)
 //
 // Family & Profile Contract:
-// Because PT_MAT_SCENERY_FAMILY_MASK is 4-bit (0..15) and all 15 family slots
-// are occupied, Ghost R7 shares the Covenant family slot
-// PT_MAT_SCENERY_FAMILY_COV_SCENERY (15u) at profile offset >= 8:
-//   8  (GHOST_PROFILE_HULL)          : vehicles/ghost/shaders/ghost hull metal
-//   9  (GHOST_PROFILE_SELF_ILLUM)    : vehicles/ghost/shaders/ghost self illuminated
-//   10 (GHOST_PROFILE_DIFFUSE_SHINE) : vehicles/ghost/shaders/ghost hull diffuse shine
+// Assigned family ID: PT_MAT_SCENERY_FAMILY_GHOST = 16u (XGPU_SCENERY_FAMILY_GHOST)
+//   0 (GHOST_PROFILE_HULL)          : vehicles/ghost/shaders/ghost hull metal
+//   1 (GHOST_PROFILE_SELF_ILLUM)    : vehicles/ghost/shaders/ghost self illuminated
+//   2 (GHOST_PROFILE_DIFFUSE_SHINE) : vehicles/ghost/shaders/ghost hull diffuse shine
 
 #ifndef VEHICLE_GHOST_GLSL
 #define VEHICLE_GHOST_GLSL
 
-#define GHOST_PROFILE_BASE          8
-#define GHOST_PROFILE_HULL          8
-#define GHOST_PROFILE_SELF_ILLUM    9
-#define GHOST_PROFILE_DIFFUSE_SHINE 10
+#ifndef PT_MAT_SCENERY_FAMILY_GHOST
+#define PT_MAT_SCENERY_FAMILY_GHOST 16u
+#endif
+
+#define GHOST_PROFILE_HULL          0
+#define GHOST_PROFILE_SELF_ILLUM    1
+#define GHOST_PROFILE_DIFFUSE_SHINE 2
 
 float ghost_sat(float x)
 {
@@ -497,7 +498,7 @@ float ghost_zone_height_sample(int zone_id, vec2 px, float grey, float gloss)
 // Parameters:
 //   quality     : 2 = primary / sharp specular (full relief slopes + micro-grain),
 //                 1 = secondary diffuse/rough bounce (fast analytic PBR, no extra FD taps)
-//   profile     : GHOST_PROFILE_HULL (8), GHOST_PROFILE_SELF_ILLUM (9), GHOST_PROFILE_DIFFUSE_SHINE (10)
+//   profile     : GHOST_PROFILE_HULL (0), GHOST_PROFILE_SELF_ILLUM (1), GHOST_PROFILE_DIFFUSE_SHINE (2)
 //   uv0         : base atlas UV (raw * base_map_scale)
 //   dux0, duy0  : UV screen-space differentials (for saddle micro-grain anti-aliasing)
 //   b0_srgb     : stock Xbox vehicles/ghost/bitmaps/ghost diffuse (sRGB [0,1])

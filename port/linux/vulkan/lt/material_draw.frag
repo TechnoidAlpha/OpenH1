@@ -187,17 +187,13 @@ vec4 klass;
 #define MATERIAL_NO_FOG ((uint(draw.material_view.w + 0.5) & MATERIAL_FLAG_NO_FOG) != 0u)
 #include "material.glsl"
 #if defined(MODEL) && defined(PT_NATIVE)
-#include "scenery_rock.glsl"
-#include "scenery_flora.glsl"
-#include "fp_weapon_finish.glsl"
-#include "fp_launcher_finish.glsl"
-#include "vehicle_warthog.glsl"
-#include "vehicle_pelican.glsl"
-#include "vehicle_scorpion.glsl"
-#include "actor_jackal.glsl"
-#include "scenery_covenant.glsl"
-#include "vehicle_ghost.glsl"
+#define SCENERY_DISPATCH_FRAGMENT
+#include "scenery_dispatch.glsl"
 #elif !defined(MODEL) && defined(PT_NATIVE)
+#define PT_MAT_SCENERY_FAMILY_SHIFT  16u
+#define PT_MAT_SCENERY_FAMILY_MASK   255u
+#define PT_MAT_SCENERY_PROFILE_SHIFT 24u
+#define PT_MAT_SCENERY_PROFILE_MASK  15u
 #include "terrain_pbr.glsl"
 #endif
 
@@ -998,238 +994,74 @@ void main()
     if ((flags & MATERIAL_FLAG_INPUTS) != 0u)
     {
         uint pt_flags = floatBitsToUint(draw.model_lights[0].w);
-        uint sc_fam = (pt_flags >> 16u) & 15u;
-        int sc_prof = int((pt_flags >> 20u) & 15u);
+        uint sc_fam = (pt_flags >> PT_MAT_SCENERY_FAMILY_SHIFT) & PT_MAT_SCENERY_FAMILY_MASK;
+        int sc_prof = int((pt_flags >> PT_MAT_SCENERY_PROFILE_SHIFT) & PT_MAT_SCENERY_PROFILE_MASK);
         uint owner_u = uint(int(draw.world_ao.z));
         bool is_fp = (owner_u & 0xFFFFu) == 65535u;
-        if (sc_fam == 1u)
+        bool sc_handled = false;
+        if (sc_fam != PT_MAT_SCENERY_FAMILY_NONE)
         {
-            float px = max(length(dFdx(world_position)), length(dFdy(world_position)));
+            vec3 dpx = dFdx(world_position), dpy = dFdy(world_position);
+            vec2 dux = dFdx(uv), duy = dFdy(uv);
+            vec3 dnx = dFdx(pt_mdl_face), dny = dFdy(pt_mdl_face);
             vec4 gplane = draw.model_lights[1];
-            float ground_h = world_position.z - (dot(gplane.xy, world_position.xy) + gplane.z);
-            vec3 rock_diff, rock_n, rock_f0, rock_f90;
-            float rock_r;
-            scenery_rock_eval(2, world_position, pt_mdl_face, world_block.grid0.xyz,
-                max(raw_model_diffuse, vec3(0.0)), px, ground_h, sc_prof,
-                rock_diff, rock_n, rock_r, rock_f0, rock_f90);
-            diffuse_albedo = vec4(rock_diff, any(greaterThan(m.emission, vec3(0.0))) ? 1.0 : 0.75);
-            pt_native_pack_outputs(pt_mdl_face, rock_n, rock_r, rock_f0, rock_f90,
-                owner_u, pt_mdl_gz_key, draw.world_ao.w != 0.0, false, 0.0, motion_word());
+            ScenerySurfaceIn sc_in;
+            sc_in.sc_fam = sc_fam;
+            sc_in.sc_prof = sc_prof;
+            sc_in.quality = 2;
+            sc_in.has_derivs = true;
+            sc_in.has_local = false;
+            sc_in.has_local_geo = false;
+            sc_in.has_orm = has_orm;
+            sc_in.has_synth_pbr = has_synth_pbr;
+            sc_in.is_fp = is_fp;
+            sc_in.is_secondary = false;
+            sc_in.foliage_in = false;
+            sc_in.world_pos = world_position;
+            sc_in.local_pos = vec3(0.0);
+            sc_in.local_geo_n = pt_mdl_face;
+            sc_in.to_world = mat4x3(1.0);
+            sc_in.face_n = pt_mdl_face;
+            sc_in.flat_n = pt_mdl_face;
+            sc_in.shaded_n = pt_mdl_shaded;
+            sc_in.eye_pos = world_block.grid0.xyz;
+            sc_in.view_dir = normalize(world_block.grid0.xyz - world_position);
+            sc_in.tbn_t = vec3(1.0, 0.0, 0.0);
+            sc_in.tbn_b = vec3(0.0, 1.0, 0.0);
+            sc_in.dpx = dpx;
+            sc_in.dpy = dpy;
+            sc_in.dnx = dnx;
+            sc_in.dny = dny;
+            sc_in.uv = uv;
+            sc_in.dux = dux;
+            sc_in.duy = duy;
+            sc_in.px = max(length(dpx), length(dpy));
+            sc_in.ground_h = world_position.z - (dot(gplane.xy, world_position.xy) + gplane.z);
+            sc_in.b0 = b0;
+            sc_in.b2 = b2;
+            sc_in.orm = orm_tex;
+            sc_in.raw_diffuse = max(raw_model_diffuse, vec3(0.0));
+            sc_in.diffuse = m.diffuse;
+            sc_in.specular = m.specular;
+            sc_in.grazing = m.grazing;
+            sc_in.emission = m.emission;
+            sc_in.roughness = pt_mdl_rough_raw;
+            sc_in.b2_mask = b2.r;
+            sc_in.b2_detail = b2.b;
+            sc_in.ill_rgb = vec3(0.0);
+
+            ScenerySurfaceOut sc_out;
+            if (scenery_dispatch_model(sc_in, sc_out))
+            {
+                diffuse_albedo = vec4(sc_out.diffuse, any(greaterThan(sc_out.emission, vec3(0.0))) ? 1.0 : 0.75);
+                emission = vec4(sc_out.emission, 1.0);
+                pt_native_pack_outputs(pt_mdl_face, sc_out.normal, sc_out.roughness, sc_out.f0, sc_out.f90,
+                    owner_u, pt_mdl_gz_key, draw.world_ao.w != 0.0, sc_out.foliage,
+                    sc_out.disable_toksvig ? 0.0 : pt_toksvig_add_a2(sc_out.normal), motion_word());
+                sc_handled = true;
+            }
         }
-        else if (sc_fam == 2u)
-        {
-            vec4 sg_orm = has_orm ? orm_tex : vec4(1.0, 0.47, 0.0, 0.0);
-            vec3 fp_diff, fp_em, fp_n, fp_f0, fp_f90;
-            float fp_r;
-            fpw_apply_shotgun(uv, b0, b2, sg_orm, pt_mdl_face, pt_mdl_shaded, world_position,
-                fp_diff, fp_em, fp_n, fp_r, fp_f0, fp_f90);
-            diffuse_albedo = vec4(fp_diff, any(greaterThan(fp_em, vec3(0.0))) ? 1.0 : 0.75);
-            emission = vec4(fp_em, 1.0);
-            pt_native_pack_outputs(pt_mdl_face, fp_n, fp_r, fp_f0, fp_f90,
-                owner_u, pt_mdl_gz_key, draw.world_ao.w != 0.0, false,
-                pt_toksvig_add_a2(fp_n), motion_word());
-        }
-        else if (sc_fam == 3u && is_fp)
-        {
-            vec3 soft_b0 = textureLod(stage0, uv, 2.35).rgb;
-            vec4 pi_orm = has_orm ? orm_tex : vec4(1.0, 0.52, 0.0, 0.0);
-            vec3 fp_diff, fp_em, fp_n, fp_f0, fp_f90;
-            float fp_r;
-            fpw_apply_pistol(sc_prof == 1, uv, b0, soft_b0, pi_orm, pt_mdl_face, pt_mdl_shaded, world_position,
-                fp_diff, fp_em, fp_n, fp_r, fp_f0, fp_f90);
-            diffuse_albedo = vec4(fp_diff, any(greaterThan(fp_em, vec3(0.0))) ? 1.0 : 0.75);
-            emission = vec4(fp_em, 1.0);
-            pt_native_pack_outputs(pt_mdl_face, fp_n, fp_r, fp_f0, fp_f90,
-                owner_u, pt_mdl_gz_key, draw.world_ao.w != 0.0, false,
-                pt_toksvig_add_a2(fp_n), motion_word());
-        }
-        else if (sc_fam == 4u && is_fp)
-        {
-            vec3 soft_b0 = textureLod(stage0, uv, 2.0).rgb;
-            vec3 fp_diff, fp_n, fp_f0, fp_f90;
-            float fp_r;
-            fpw_apply_glove_rubber(uv, b0, soft_b0, raw_model_diffuse, pt_mdl_face, world_position,
-                fp_diff, fp_n, fp_r, fp_f0, fp_f90);
-            diffuse_albedo = vec4(fp_diff, any(greaterThan(m.emission, vec3(0.0))) ? 1.0 : 0.75);
-            pt_native_pack_outputs(pt_mdl_face, fp_n, fp_r, fp_f0, fp_f90,
-                owner_u, pt_mdl_gz_key, draw.world_ao.w != 0.0, false,
-                pt_toksvig_add_a2(fp_n), motion_word());
-        }
-        else if (sc_fam == 6u)
-        {
-            vec3 dpx = dFdx(world_position), dpy = dFdy(world_position);
-            vec2 dux = dFdx(uv), duy = dFdy(uv);
-            vec3 dnx = dFdx(pt_mdl_face), dny = dFdy(pt_mdl_face);
-            vec3 grad_u, grad_v;
-            fpw_frag_tangent_grads(pt_mdl_face, dpx, dpy, dux, duy, grad_u, grad_v);
-            float curv_studio = fpw_frag_curv_studio(dpx, dpy, dnx, dny);
-            float fg_wear = (!has_synth_pbr && has_orm) ? orm_tex.b : 0.0;
-            vec3 fg_diff, fg_n, fg_f0, fg_f90;
-            float fg_r;
-            fpw_apply_frag_grenade(sc_prof, uv, max(raw_model_diffuse, vec3(0.0)), fg_wear,
-                pt_mdl_face, grad_u, grad_v, curv_studio,
-                fg_diff, fg_n, fg_r, fg_f0, fg_f90);
-            diffuse_albedo = vec4(fg_diff, any(greaterThan(m.emission, vec3(0.0))) ? 1.0 : 0.75);
-            pt_native_pack_outputs(pt_mdl_face, fg_n, fg_r, fg_f0, fg_f90,
-                owner_u, pt_mdl_gz_key, draw.world_ao.w != 0.0, false,
-                pt_toksvig_add_a2(fg_n), motion_word());
-        }
-        else if (sc_fam == 8u)
-        {
-            float px = max(length(dFdx(world_position)), length(dFdy(world_position)));
-            vec3 fl_diff, fl_n, fl_f0, fl_f90;
-            float fl_r;
-            flora_bark_eval(2, sc_prof, world_position, pt_mdl_face, pt_mdl_shaded,
-                world_block.grid0.xyz, max(raw_model_diffuse, vec3(0.0)), px,
-                fl_diff, fl_n, fl_r, fl_f0, fl_f90);
-            diffuse_albedo = vec4(fl_diff, any(greaterThan(m.emission, vec3(0.0))) ? 1.0 : 0.75);
-            pt_native_pack_outputs(pt_mdl_face, fl_n, fl_r, fl_f0, fl_f90,
-                owner_u, pt_mdl_gz_key, draw.world_ao.w != 0.0, false, 0.0, motion_word());
-        }
-        else if (sc_fam == 9u)
-        {
-            float px = max(length(dFdx(world_position)), length(dFdy(world_position)));
-            vec3 fl_diff, fl_n, fl_f0, fl_f90;
-            float fl_r, fl_tr;
-            flora_leaf_eval(2, sc_prof, world_position, pt_mdl_face, pt_mdl_shaded,
-                world_block.grid0.xyz, max(raw_model_diffuse, vec3(0.0)), px,
-                fl_diff, fl_n, fl_r, fl_f0, fl_f90, fl_tr);
-            diffuse_albedo = vec4(fl_diff, any(greaterThan(m.emission, vec3(0.0))) ? 1.0 : 0.75);
-            pt_native_pack_outputs(pt_mdl_face, fl_n, fl_r, fl_f0, fl_f90,
-                owner_u, pt_mdl_gz_key, draw.world_ao.w != 0.0, fl_tr > 0.05, 0.0, motion_word());
-        }
-        else if (sc_fam == 10u)
-        {
-            vec3 dpx = dFdx(world_position), dpy = dFdy(world_position);
-            vec2 dux = dFdx(uv), duy = dFdy(uv);
-            vec3 grad_u, grad_v;
-            fpl_tangent_grads(pt_mdl_face, dpx, dpy, dux, duy, grad_u, grad_v);
-            float rl_ao = (!has_synth_pbr && has_orm) ? orm_tex.r : 1.0;
-            vec3 rl_diff, rl_em, rl_n, rl_f0, rl_f90;
-            float rl_r;
-            fpl_apply_launcher(sc_prof, uv, dux, duy, b0.rgb, rl_ao, m.emission,
-                pt_mdl_face, grad_u, grad_v, 1,
-                rl_diff, rl_em, rl_n, rl_r, rl_f0, rl_f90);
-            diffuse_albedo = vec4(rl_diff, any(greaterThan(rl_em, vec3(0.0))) ? 1.0 : 0.75);
-            emission = vec4(rl_em, 1.0);
-            pt_native_pack_outputs(pt_mdl_face, rl_n, rl_r, rl_f0, rl_f90,
-                owner_u, pt_mdl_gz_key, draw.world_ao.w != 0.0, false,
-                pt_toksvig_add_a2(rl_n), motion_word());
-        }
-        else if (sc_fam == 11u)
-        {
-            vec3 dpx = dFdx(world_position), dpy = dFdy(world_position);
-            vec2 dux = dFdx(uv), duy = dFdy(uv);
-            float px = max(length(dpx), length(dpy));
-            vec3 wh_T, wh_B;
-            wh_tangent_from_derivs(pt_mdl_face, dpx, dpy, dux, duy, wh_T, wh_B);
-            vec3 wh_diff, wh_em, wh_n, wh_f0, wh_f90;
-            float wh_r;
-            warthog_pbr_eval_ex(sc_prof, vec3(0.0), false, mat3(1.0), uv,
-                pt_mdl_face, pt_mdl_shaded, wh_T, wh_B,
-                max(raw_model_diffuse, vec3(0.0)), pt_mdl_rough_raw,
-                m.specular, m.grazing, m.emission, b2.r, b2.b, px,
-                wh_diff, wh_n, wh_r, wh_f0, wh_f90, wh_em);
-            diffuse_albedo = vec4(wh_diff, any(greaterThan(wh_em, vec3(0.0))) ? 1.0 : 0.75);
-            emission = vec4(wh_em, 1.0);
-            pt_native_pack_outputs(pt_mdl_face, wh_n, wh_r, wh_f0, wh_f90,
-                owner_u, pt_mdl_gz_key, draw.world_ao.w != 0.0, false,
-                pt_toksvig_add_a2(wh_n), motion_word());
-        }
-        else if (sc_fam == 12u)
-        {
-            vec3 dpx = dFdx(world_position), dpy = dFdy(world_position);
-            vec2 dux = dFdx(uv), duy = dFdy(uv);
-            vec3 pel_t, pel_b;
-            pelican_tangent_frame(pt_mdl_face, dpx, dpy, dux, duy, pel_t, pel_b);
-            float pel_ao = (!has_synth_pbr && has_orm) ? orm_tex.r : 1.0;
-            vec3 pel_diff, pel_em, pel_n, pel_f0, pel_f90;
-            float pel_r;
-            pelican_pbr_eval(sc_prof, false, vec3(0.0), vec3(0.0), mat3(1.0),
-                pt_mdl_face, pel_t, pel_b, uv, abs(dux) + abs(duy),
-                max(length(dpx), length(dpy)), max(raw_model_diffuse, vec3(0.0)),
-                b2.rgb, pel_ao, m.emission, 2,
-                pel_diff, pel_em, pel_n, pel_r, pel_f0, pel_f90);
-            diffuse_albedo = vec4(pel_diff, any(greaterThan(pel_em, vec3(0.0))) ? 1.0 : 0.75);
-            emission = vec4(pel_em, 1.0);
-            pt_native_pack_outputs(pt_mdl_face, pel_n, pel_r, pel_f0, pel_f90,
-                owner_u, pt_mdl_gz_key, draw.world_ao.w != 0.0, false,
-                pt_toksvig_add_a2(pel_n), motion_word());
-        }
-        else if (sc_fam == 13u)
-        {
-            vec3 dpx = dFdx(world_position), dpy = dFdy(world_position);
-            vec2 dux = dFdx(uv), duy = dFdy(uv);
-            vec3 dnx = dFdx(pt_mdl_face), dny = dFdy(pt_mdl_face);
-            vec3 sc_T, sc_B;
-            scorpion_tangent_basis(pt_mdl_face, dpx, dpy, dux, duy, sc_T, sc_B);
-            float sc_bevel = scorpion_edge_bevel(dpx, dpy, dnx, dny, pt_mdl_face, pt_mdl_face);
-            vec3 sc_diff, sc_em, sc_n, sc_f0, sc_f90;
-            float sc_r;
-            scorpion_pbr_eval(2, sc_prof, false, world_position, pt_mdl_face, mat3(1.0),
-                pt_mdl_face, sc_T, sc_B, uv, b0.rgb, b2.rgb, m.emission, sc_bevel,
-                sc_diff, sc_em, sc_n, sc_r, sc_f0, sc_f90);
-            diffuse_albedo = vec4(sc_diff, any(greaterThan(sc_em, vec3(0.0))) ? 1.0 : 0.75);
-            emission = vec4(sc_em, 1.0);
-            pt_native_pack_outputs(pt_mdl_face, sc_n, sc_r, sc_f0, sc_f90,
-                owner_u, pt_mdl_gz_key, draw.world_ao.w != 0.0, false,
-                pt_toksvig_add_a2(sc_n), motion_word());
-        }
-        else if (sc_fam == 14u)
-        {
-            vec3 dpx = dFdx(world_position), dpy = dFdy(world_position);
-            vec2 dux = dFdx(uv), duy = dFdy(uv);
-            vec3 grad_u, grad_v;
-            jackal_tangent_grads(pt_mdl_face, dpx, dpy, dux, duy, grad_u, grad_v);
-            vec3 jk_diff, jk_em, jk_n, jk_f0, jk_f90;
-            float jk_r;
-            jackal_pbr_eval(sc_prof, 2, uv, dux, duy, b0.rgb, b2.rgb, m.emission,
-                pt_mdl_face, pt_mdl_shaded, grad_u, grad_v,
-                jk_diff, jk_em, jk_n, jk_r, jk_f0, jk_f90);
-            diffuse_albedo = vec4(jk_diff, any(greaterThan(jk_em, vec3(0.0))) ? 1.0 : 0.75);
-            emission = vec4(jk_em, 1.0);
-            pt_native_pack_outputs(pt_mdl_face, jk_n, jk_r, jk_f0, jk_f90,
-                owner_u, pt_mdl_gz_key, draw.world_ao.w != 0.0, false,
-                pt_toksvig_add_a2(jk_n), motion_word());
-        }
-        else if (sc_fam == 15u && sc_prof >= GHOST_PROFILE_BASE)
-        {
-            vec3 dpx = dFdx(world_position), dpy = dFdy(world_position);
-            vec2 dux = dFdx(uv), duy = dFdy(uv);
-            vec3 gh_T, gh_B;
-            ghost_tangent_basis(pt_mdl_face, dpx, dpy, dux, duy, gh_T, gh_B);
-            vec3 gh_V = normalize(world_block.grid0.xyz - world_position);
-            vec3 gh_diff, gh_em, gh_n, gh_f0, gh_f90;
-            float gh_r;
-            ghost_pbr_eval(2, sc_prof, uv, dux, duy, b0.rgb, b2.rgb, m.emission,
-                pt_mdl_face, pt_mdl_shaded, gh_V, gh_T, gh_B,
-                gh_diff, gh_em, gh_n, gh_r, gh_f0, gh_f90);
-            diffuse_albedo = vec4(gh_diff, any(greaterThan(gh_em, vec3(0.0))) ? 1.0 : 0.75);
-            emission = vec4(gh_em, 1.0);
-            pt_native_pack_outputs(pt_mdl_face, gh_n, gh_r, gh_f0, gh_f90,
-                owner_u, pt_mdl_gz_key, draw.world_ao.w != 0.0, false,
-                pt_toksvig_add_a2(gh_n), motion_word());
-        }
-        else if (sc_fam == 15u)
-        {
-            vec3 dpx = dFdx(world_position), dpy = dFdy(world_position);
-            vec2 dux = dFdx(uv), duy = dFdy(uv);
-            float px = max(length(dpx), length(dpy));
-            vec3 grad_u, grad_v;
-            cov_tangent_grads(pt_mdl_face, dpx, dpy, dux, duy, grad_u, grad_v);
-            vec3 cov_diff, cov_em, cov_n, cov_f0, cov_f90;
-            float cov_r;
-            cov_scenery_pbr_eval(2, sc_prof, world_position, world_position, false,
-                uv, dux, duy, max(raw_model_diffuse, vec3(0.0)), m.emission,
-                pt_mdl_face, pt_mdl_shaded, world_block.grid0.xyz, grad_u, grad_v, px,
-                cov_diff, cov_em, cov_n, cov_r, cov_f0, cov_f90);
-            diffuse_albedo = vec4(cov_diff, any(greaterThan(cov_em, vec3(0.0))) ? 1.0 : 0.75);
-            emission = vec4(cov_em, 1.0);
-            pt_native_pack_outputs(pt_mdl_face, cov_n, cov_r, cov_f0, cov_f90,
-                owner_u, pt_mdl_gz_key, draw.world_ao.w != 0.0, false,
-                pt_toksvig_add_a2(cov_n), motion_word());
-        }
-        else
+        if (!sc_handled)
         {
         uint mat_idx = index - 1u;
         uint ev_at = HIT_EVALS + mat_idx * 32u;
@@ -1456,7 +1288,7 @@ void main()
     float pt_env_rough_raw = 1.0;
     float pt_env_toksvig_a2 = 0.0;
     uint sc_flags = floatBitsToUint(draw.model_lights[0].w);
-    uint sc_fam = (sc_flags >> 16u) & 15u;
+    uint sc_fam = (sc_flags >> PT_MAT_SCENERY_FAMILY_SHIFT) & PT_MAT_SCENERY_FAMILY_MASK;
     bool is_terrain_pbr = (sc_fam == PT_MAT_SCENERY_FAMILY_TERRAIN) && (env_surface.z > 0.45);
     bool is_cliff_pbr = (sc_fam == PT_MAT_SCENERY_FAMILY_CLIFF);
 #endif
@@ -1580,7 +1412,7 @@ void main()
 #ifdef PT_NATIVE
     if (is_terrain_pbr)
     {
-        int terr_biome = int((sc_flags >> 20u) & 15u);
+        int terr_biome = int((sc_flags >> PT_MAT_SCENERY_PROFILE_SHIFT) & PT_MAT_SCENERY_PROFILE_MASK);
         float px = max(length(dpx), length(dpy));
         vec4 base_s0 = textureGrad(stage0, c.st[COORD_BASE], c.dx[COORD_BASE], c.dy[COORD_BASE]);
         float blend_a = (env_bits & 48u) != 0u ? base_s0.a : 1.0;
@@ -1603,7 +1435,7 @@ void main()
     }
     else if (is_cliff_pbr)
     {
-        int cliff_prof = int((sc_flags >> 20u) & 15u);
+        int cliff_prof = int((sc_flags >> PT_MAT_SCENERY_PROFILE_SHIFT) & PT_MAT_SCENERY_PROFILE_MASK);
         float px = max(length(dpx), length(dpy));
         vec3 cliff_diff, cliff_n, cliff_f0, cliff_f90;
         float cliff_rough;

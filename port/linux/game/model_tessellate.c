@@ -55,6 +55,10 @@ tires and Scorpion 3D track cleats are preserved untouched):
 #include "scenery_jackal.h"
 #include "scenery_covenant.h"
 #include "scenery_ghost.h"
+#include "scenery_pickups.h"
+#include "scenery_banshee.h"
+#include "scenery_wraith.h"
+#include "scenery_shade.h"
 
 #include <float.h>
 #include <math.h>
@@ -80,17 +84,6 @@ int warthog_tires_3d_part_modified(void const *part);
 enum
 {
 	_mtess_part_stripped_bit = 0,
-	_mtess_target_none = 0,
-	_mtess_target_fp_weapon = 1,
-	_mtess_target_vehicle = 2,
-	_mtess_target_fp_hard_surface = 3,
-	_mtess_target_scenery_rock = 4,
-	_mtess_target_frag_grenade = 5,
-	_mtess_target_scenery_flora = 6,
-	_mtess_target_scenery_covenant = 7,
-	_mtess_target_pelican = 8,
-	_mtess_target_actor_jackal = 9,
-	_mtess_target_scenery_ghost = 10,
 	_mtess_frag_role_none = 0,
 	_mtess_frag_role_body = 1,
 	_mtess_frag_role_upper = 2,
@@ -100,7 +93,11 @@ enum
 	_mtess_normal_profile_pistol_fp = 2,
 	_mtess_normal_profile_launcher_body = 3,
 	_mtess_normal_profile_launcher_tubes = 4,
-	MTESS_MAX_BACKUPS = 2048,
+	MTESS_FPHS_ORGANIC_BIT = 0x100,
+	MTESS_VEH_ROLE_NONE = 0,
+	MTESS_VEH_ROLE_WARTHOG_HULL = 1,
+	MTESS_VEH_ROLE_SCORPION_HULL_REFLECTIVE = 2,
+	MTESS_MAX_BACKUPS = 4096,
 	MTESS_K3_MAX_TRIS = 650,
 	MTESS_MAX_ORIG_TRIS = 4000,
 	MTESS_MAX_SUBDIV_TRIS = 32000,
@@ -195,6 +192,183 @@ struct mtess_vert_edge
 	unsigned short u_hi;
 	long first_vert;
 };
+
+/* ---------- table-driven study registry */
+
+struct mtess_global_stats
+{
+	long smoothed_parts;
+	long beveled_parts;
+	long total_beveled_edges;
+	long smoothed_models;
+	long total_old_tris;
+	long total_new_tris;
+	long scorpion_parts;
+	long scorpion_old_tris;
+	long scorpion_new_tris;
+	long shotgun_profile_verts;
+	long pistol_profile_verts;
+	long launcher_profile_verts;
+};
+
+struct mtess_study_stats
+{
+	long parts;
+	long models;
+	long old_tris;
+	long new_tris;
+	int last_variant;
+};
+
+struct mtess_model_ctx
+{
+	char const *raw_name;
+	char folded_name[256];
+	struct model const *model;
+	struct mtess_global_stats *global;
+	int model_variant;
+	float uv_su;
+	float uv_sv;
+	int shader_role[MAXIMUM_SHADERS_PER_MODEL];
+	boolean shader_skip[MAXIMUM_SHADERS_PER_MODEL];
+	boolean model_touched;
+	boolean model_had_smoothed;
+	float *frag_lod0_upper_pos;
+	unsigned short *frag_lod0_upper_tris;
+	long frag_lod0_upper_vcount;
+	long frag_lod0_upper_tcount;
+};
+
+enum
+{
+	MTESS_STUDY_FLAG_ALLOW_TRANSPARENT = (1u << 0),
+	MTESS_STUDY_FLAG_ALLOW_DECAL       = (1u << 1),
+	MTESS_STUDY_FLAG_SKIP_BY_NAME      = (1u << 2),
+	MTESS_STUDY_FLAG_HIGHEST_LOD_ONLY  = (1u << 3),
+	MTESS_STUDY_FLAG_CUSTOM_LOG        = (1u << 4),
+};
+
+typedef int (*mtess_enabled_fn)(void);
+typedef boolean (*mtess_match_model_fn)(char const *raw_name, char const *folded_name, int *out_variant);
+typedef int (*mtess_classify_shader_fn)(
+	struct mtess_model_ctx const *ctx,
+	char const *shader_name,
+	boolean is_transparent,
+	boolean is_decal,
+	boolean *out_skip);
+typedef boolean (*mtess_refine_part_fn)(
+	struct mtess_model_ctx *ctx,
+	struct mtess_model_geometry_part *part,
+	int shader_role,
+	long lod_slot,
+	struct mtess_study_stats *stats);
+
+struct mtess_study_desc
+{
+	char const *name;
+	char const *log_label;
+	char const *prefix;
+	int min_lod;
+	int max_lod;
+	unsigned int flags;
+	mtess_enabled_fn is_enabled;
+	mtess_match_model_fn match_model;
+	mtess_classify_shader_fn classify_shader;
+	mtess_refine_part_fn refine_part;
+};
+
+static int scenery_rocks_enabled(void);
+static int frag_grenade_r2_enabled(void);
+static boolean mtess_match_fp_weapon(char const *raw_name, char const *folded_name, int *out_variant);
+static boolean mtess_match_fp_hard_surface(char const *raw_name, char const *folded_name, int *out_variant);
+static boolean mtess_match_scenery_rock(char const *raw_name, char const *folded_name, int *out_variant);
+static boolean mtess_match_scenery_flora(char const *raw_name, char const *folded_name, int *out_variant);
+static boolean mtess_match_scenery_covenant(char const *raw_name, char const *folded_name, int *out_variant);
+static boolean mtess_match_pelican(char const *raw_name, char const *folded_name, int *out_variant);
+static boolean mtess_match_jackal(char const *raw_name, char const *folded_name, int *out_variant);
+static boolean mtess_match_ghost(char const *raw_name, char const *folded_name, int *out_variant);
+static boolean mtess_match_pickups(char const *raw_name, char const *folded_name, int *out_variant);
+static boolean mtess_match_banshee(char const *raw_name, char const *folded_name, int *out_variant);
+static boolean mtess_match_wraith(char const *raw_name, char const *folded_name, int *out_variant);
+static boolean mtess_match_shade(char const *raw_name, char const *folded_name, int *out_variant);
+static boolean mtess_match_frag_grenade(char const *raw_name, char const *folded_name, int *out_variant);
+static boolean mtess_match_vehicle(char const *raw_name, char const *folded_name, int *out_variant);
+static int mtess_shader_fp_hard_surface(struct mtess_model_ctx const *ctx, char const *shader_name, boolean is_transparent, boolean is_decal, boolean *out_skip);
+static int mtess_shader_scenery_flora(struct mtess_model_ctx const *ctx, char const *shader_name, boolean is_transparent, boolean is_decal, boolean *out_skip);
+static int mtess_shader_scenery_covenant(struct mtess_model_ctx const *ctx, char const *shader_name, boolean is_transparent, boolean is_decal, boolean *out_skip);
+static int mtess_shader_pelican(struct mtess_model_ctx const *ctx, char const *shader_name, boolean is_transparent, boolean is_decal, boolean *out_skip);
+static int mtess_shader_jackal(struct mtess_model_ctx const *ctx, char const *shader_name, boolean is_transparent, boolean is_decal, boolean *out_skip);
+static int mtess_shader_ghost(struct mtess_model_ctx const *ctx, char const *shader_name, boolean is_transparent, boolean is_decal, boolean *out_skip);
+static int mtess_shader_pickups(struct mtess_model_ctx const *ctx, char const *shader_name, boolean is_transparent, boolean is_decal, boolean *out_skip);
+static int mtess_shader_banshee(struct mtess_model_ctx const *ctx, char const *shader_name, boolean is_transparent, boolean is_decal, boolean *out_skip);
+static int mtess_shader_wraith(struct mtess_model_ctx const *ctx, char const *shader_name, boolean is_transparent, boolean is_decal, boolean *out_skip);
+static int mtess_shader_shade(struct mtess_model_ctx const *ctx, char const *shader_name, boolean is_transparent, boolean is_decal, boolean *out_skip);
+static int mtess_shader_frag_grenade(struct mtess_model_ctx const *ctx, char const *shader_name, boolean is_transparent, boolean is_decal, boolean *out_skip);
+static int mtess_shader_vehicle(struct mtess_model_ctx const *ctx, char const *shader_name, boolean is_transparent, boolean is_decal, boolean *out_skip);
+static boolean mtess_refine_pn_part(struct mtess_model_ctx *ctx, struct mtess_model_geometry_part *part, int shader_role, long lod_slot, struct mtess_study_stats *stats);
+static boolean mtess_refine_fp_hard_surface(struct mtess_model_ctx *ctx, struct mtess_model_geometry_part *part, int shader_role, long lod_slot, struct mtess_study_stats *stats);
+static boolean mtess_refine_scenery_rock(struct mtess_model_ctx *ctx, struct mtess_model_geometry_part *part, int shader_role, long lod_slot, struct mtess_study_stats *stats);
+static boolean mtess_refine_scenery_flora(struct mtess_model_ctx *ctx, struct mtess_model_geometry_part *part, int shader_role, long lod_slot, struct mtess_study_stats *stats);
+static boolean mtess_refine_scenery_covenant(struct mtess_model_ctx *ctx, struct mtess_model_geometry_part *part, int shader_role, long lod_slot, struct mtess_study_stats *stats);
+static boolean mtess_refine_pelican(struct mtess_model_ctx *ctx, struct mtess_model_geometry_part *part, int shader_role, long lod_slot, struct mtess_study_stats *stats);
+static boolean mtess_refine_jackal(struct mtess_model_ctx *ctx, struct mtess_model_geometry_part *part, int shader_role, long lod_slot, struct mtess_study_stats *stats);
+static boolean mtess_refine_ghost(struct mtess_model_ctx *ctx, struct mtess_model_geometry_part *part, int shader_role, long lod_slot, struct mtess_study_stats *stats);
+static boolean mtess_refine_pickups(struct mtess_model_ctx *ctx, struct mtess_model_geometry_part *part, int shader_role, long lod_slot, struct mtess_study_stats *stats);
+static boolean mtess_refine_banshee(struct mtess_model_ctx *ctx, struct mtess_model_geometry_part *part, int shader_role, long lod_slot, struct mtess_study_stats *stats);
+static boolean mtess_refine_wraith(struct mtess_model_ctx *ctx, struct mtess_model_geometry_part *part, int shader_role, long lod_slot, struct mtess_study_stats *stats);
+static boolean mtess_refine_shade(struct mtess_model_ctx *ctx, struct mtess_model_geometry_part *part, int shader_role, long lod_slot, struct mtess_study_stats *stats);
+static boolean mtess_refine_frag_grenade(struct mtess_model_ctx *ctx, struct mtess_model_geometry_part *part, int shader_role, long lod_slot, struct mtess_study_stats *stats);
+static boolean mtess_refine_vehicle(struct mtess_model_ctx *ctx, struct mtess_model_geometry_part *part, int shader_role, long lod_slot, struct mtess_study_stats *stats);
+
+/* Ordered study table: specific vehicle/prop studies precede the generic vehicle fallback.
+Adding a new Astra geometry study is a single row here + its 3-line callbacks below. */
+static struct mtess_study_desc const g_mtess_studies[] =
+{
+	{ "fp_weapon", NULL, "weapons/", 3, 4,
+	  MTESS_STUDY_FLAG_SKIP_BY_NAME | MTESS_STUDY_FLAG_CUSTOM_LOG,
+	  NULL, mtess_match_fp_weapon, NULL, mtess_refine_pn_part },
+	{ "fp_hard_surface", NULL, NULL, 3, 4,
+	  MTESS_STUDY_FLAG_SKIP_BY_NAME | MTESS_STUDY_FLAG_CUSTOM_LOG,
+	  NULL, mtess_match_fp_hard_surface, mtess_shader_fp_hard_surface, mtess_refine_fp_hard_surface },
+	{ "scenery_rock", "boulder", NULL, 0, 4,
+	  MTESS_STUDY_FLAG_HIGHEST_LOD_ONLY | MTESS_STUDY_FLAG_CUSTOM_LOG,
+	  scenery_rocks_enabled, mtess_match_scenery_rock, NULL, mtess_refine_scenery_rock },
+	{ "scenery_flora", "flora", NULL, 0, 4,
+	  MTESS_STUDY_FLAG_ALLOW_TRANSPARENT | MTESS_STUDY_FLAG_HIGHEST_LOD_ONLY | MTESS_STUDY_FLAG_CUSTOM_LOG,
+	  scenery_flora_enabled, mtess_match_scenery_flora, mtess_shader_scenery_flora, mtess_refine_scenery_flora },
+	{ "scenery_covenant", "Covenant scenery R3", NULL, 0, 4,
+	  MTESS_STUDY_FLAG_HIGHEST_LOD_ONLY,
+	  scenery_covenant_enabled, mtess_match_scenery_covenant, mtess_shader_scenery_covenant, mtess_refine_scenery_covenant },
+	{ "scenery_pelican", "Pelican R6", NULL, 3, 4,
+	  MTESS_STUDY_FLAG_HIGHEST_LOD_ONLY,
+	  scenery_pelican_enabled, mtess_match_pelican, mtess_shader_pelican, mtess_refine_pelican },
+	{ "scenery_jackal", "Jackal R4", "characters/jackal/", 4, 4,
+	  MTESS_STUDY_FLAG_ALLOW_TRANSPARENT | MTESS_STUDY_FLAG_ALLOW_DECAL | MTESS_STUDY_FLAG_HIGHEST_LOD_ONLY,
+	  scenery_jackal_r4_enabled, mtess_match_jackal, mtess_shader_jackal, mtess_refine_jackal },
+	{ "scenery_ghost", "Ghost R7", "vehicles/ghost/", 3, 4,
+	  0u,
+	  scenery_ghost_r7_enabled, mtess_match_ghost, mtess_shader_ghost, mtess_refine_ghost },
+	{ "scenery_pickups", "pickups R3", "powerups/", 3, 4,
+	  MTESS_STUDY_FLAG_ALLOW_TRANSPARENT,
+	  scenery_pickups_enabled, mtess_match_pickups, mtess_shader_pickups, mtess_refine_pickups },
+	{ "scenery_banshee", "Banshee R3", "vehicles/banshee/", 3, 4,
+	  0u,
+	  scenery_banshee_r3_enabled, mtess_match_banshee, mtess_shader_banshee, mtess_refine_banshee },
+	{ "scenery_wraith", "Wraith R4", "vehicles/wraith/", 3, 4,
+	  0u,
+	  scenery_wraith_r4_enabled, mtess_match_wraith, mtess_shader_wraith, mtess_refine_wraith },
+	{ "scenery_shade", "Shade Turret R5", NULL, 3, 4,
+	  0u,
+	  scenery_shade_r5_enabled, mtess_match_shade, mtess_shader_shade, mtess_refine_shade },
+	{ "scenery_frag", "frag grenade R2", "weapons/frag grenade/", 3, 4,
+	  MTESS_STUDY_FLAG_ALLOW_TRANSPARENT | MTESS_STUDY_FLAG_ALLOW_DECAL | MTESS_STUDY_FLAG_CUSTOM_LOG,
+	  frag_grenade_r2_enabled, mtess_match_frag_grenade, mtess_shader_frag_grenade, mtess_refine_frag_grenade },
+	{ "vehicle", NULL, "vehicles/", 3, 4,
+	  MTESS_STUDY_FLAG_SKIP_BY_NAME | MTESS_STUDY_FLAG_CUSTOM_LOG,
+	  NULL, mtess_match_vehicle, mtess_shader_vehicle, mtess_refine_vehicle },
+};
+
+#define MTESS_STUDY_COUNT (sizeof(g_mtess_studies) / sizeof(g_mtess_studies[0]))
 
 /* ---------- globals */
 
@@ -344,36 +518,46 @@ static boolean fp_normal_profiles_enabled(void)
 	return TRUE;
 }
 
-static boolean scenery_rocks_enabled(void)
+static int scenery_rocks_enabled(void)
 {
 	char const *env = getenv("HALO_SCENERY_ROCKS");
 
 	if (env && strcmp(env, "0") == 0)
-		return FALSE;
-	return TRUE;
+		return 0;
+	return 1;
 }
 
-static boolean frag_grenade_r2_enabled(void)
+static int frag_grenade_r2_enabled(void)
 {
 	char const *env = getenv("HALO_FRAG_GRENADE_R2");
 
 	if (env && strcmp(env, "0") == 0)
-		return FALSE;
-	return TRUE;
+		return 0;
+	return 1;
 }
 
-static int classify_target_model(char const *name)
+static boolean mtess_match_fp_weapon(char const *raw_name, char const *folded_name, int *out_variant)
 {
-	/* Organic/curved Covenant 1P weapons get PN-triangle subdivision;
-	hard-surface UNSC 1P weapons & FP hands get topology-driven selective
-	silhouette beveling (flat panels stay dead-flat, sharp convex edges
-	get smooth circular fillets shared identically by raster & RT BLAS). */
 	static char const *const fp_weapons[] =
 	{
 		"weapons/plasma rifle/fp/fp",
 		"weapons/plasma pistol/fp/fp",
 		"weapons/needler/fp/fp",
 	};
+	size_t i;
+
+	(void)raw_name;
+	(void)out_variant;
+	for (i = 0; i < sizeof(fp_weapons) / sizeof(fp_weapons[0]); i++)
+	{
+		if (strcmp(folded_name, fp_weapons[i]) == 0)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+static boolean mtess_match_fp_hard_surface(char const *raw_name, char const *folded_name, int *out_variant)
+{
 	static char const *const fp_hard_surface[] =
 	{
 		"weapons/assault rifle/fp/fp",
@@ -383,6 +567,131 @@ static int classify_target_model(char const *name)
 		"weapons/rocket launcher/fp/fp",
 		"characters/cyborg/fp/fp",
 	};
+	size_t i;
+
+	(void)raw_name;
+	(void)out_variant;
+	if (fp_bevel_enabled())
+	{
+		for (i = 0; i < sizeof(fp_hard_surface) / sizeof(fp_hard_surface[0]); i++)
+		{
+			if (strcmp(folded_name, fp_hard_surface[i]) == 0)
+				return TRUE;
+		}
+	}
+	else if (fp_normal_profiles_enabled() || scenery_launcher_r5_enabled())
+	{
+		if (fp_normal_profiles_enabled() &&
+			(strcmp(folded_name, "weapons/shotgun/fp/fp") == 0 ||
+			 strcmp(folded_name, "weapons/pistol/fp/fp") == 0))
+		{
+			return TRUE;
+		}
+		if (scenery_launcher_r5_enabled() && scenery_launcher_is_fp_model(folded_name))
+			return TRUE;
+	}
+	return FALSE;
+}
+
+static boolean mtess_match_scenery_rock(char const *raw_name, char const *folded_name, int *out_variant)
+{
+	if (strncmp(folded_name, "scenery/rocks/", 14) == 0 ||
+		strstr(folded_name, "/scenery/rocks/") != NULL)
+	{
+		if (out_variant)
+			*out_variant = scenery_rock_detect_profile(raw_name);
+		return TRUE;
+	}
+	return FALSE;
+}
+
+static boolean mtess_match_scenery_flora(char const *raw_name, char const *folded_name, int *out_variant)
+{
+	int species = scenery_flora_classify_model(raw_name);
+
+	(void)folded_name;
+	if (species >= 0)
+	{
+		if (out_variant)
+			*out_variant = species;
+		return TRUE;
+	}
+	return FALSE;
+}
+
+static boolean mtess_match_scenery_covenant(char const *raw_name, char const *folded_name, int *out_variant)
+{
+	int prop = scenery_covenant_classify_model(raw_name);
+
+	(void)folded_name;
+	if (prop >= 0)
+	{
+		if (out_variant)
+			*out_variant = prop;
+		return TRUE;
+	}
+	return FALSE;
+}
+
+static boolean mtess_match_pelican(char const *raw_name, char const *folded_name, int *out_variant)
+{
+	(void)raw_name;
+	(void)out_variant;
+	return scenery_pelican_is_model(folded_name) ? TRUE : FALSE;
+}
+
+static boolean mtess_match_jackal(char const *raw_name, char const *folded_name, int *out_variant)
+{
+	(void)raw_name;
+	(void)out_variant;
+	return scenery_jackal_is_model(folded_name) ? TRUE : FALSE;
+}
+
+static boolean mtess_match_ghost(char const *raw_name, char const *folded_name, int *out_variant)
+{
+	(void)raw_name;
+	(void)out_variant;
+	return scenery_ghost_is_model(folded_name) ? TRUE : FALSE;
+}
+
+static boolean mtess_match_pickups(char const *raw_name, char const *folded_name, int *out_variant)
+{
+	(void)raw_name;
+	(void)out_variant;
+	return scenery_pickups_is_model(folded_name) ? TRUE : FALSE;
+}
+
+static boolean mtess_match_banshee(char const *raw_name, char const *folded_name, int *out_variant)
+{
+	(void)raw_name;
+	(void)out_variant;
+	return scenery_banshee_is_model(folded_name) ? TRUE : FALSE;
+}
+
+static boolean mtess_match_wraith(char const *raw_name, char const *folded_name, int *out_variant)
+{
+	(void)raw_name;
+	(void)out_variant;
+	return scenery_wraith_is_model(folded_name) ? TRUE : FALSE;
+}
+
+static boolean mtess_match_shade(char const *raw_name, char const *folded_name, int *out_variant)
+{
+	(void)raw_name;
+	(void)out_variant;
+	return scenery_shade_is_model(folded_name) ? TRUE : FALSE;
+}
+
+static boolean mtess_match_frag_grenade(char const *raw_name, char const *folded_name, int *out_variant)
+{
+	(void)raw_name;
+	(void)out_variant;
+	return (strcmp(folded_name, "weapons/frag grenade/frag grenade") == 0 ||
+		strcmp(folded_name, "weapons/frag grenade/fp/fp") == 0) ? TRUE : FALSE;
+}
+
+static boolean mtess_match_vehicle(char const *raw_name, char const *folded_name, int *out_variant)
+{
 	static char const *const vehicle_prefixes[] =
 	{
 		"vehicles/ghost/",
@@ -394,96 +703,283 @@ static int classify_target_model(char const *name)
 		"vehicles/rwarthog/",
 		"vehicles/scorpion/",
 	};
-	char folded[256];
+	boolean matched = FALSE;
 	size_t i;
 
-	if (!name || !name[0])
-		return _mtess_target_none;
-
-	fold_tag_name(name, folded, sizeof(folded));
-
-	for (i = 0; i < sizeof(fp_weapons) / sizeof(fp_weapons[0]); i++)
-	{
-		if (strcmp(folded, fp_weapons[i]) == 0)
-			return _mtess_target_fp_weapon;
-	}
-
-	if (fp_bevel_enabled())
-	{
-		for (i = 0; i < sizeof(fp_hard_surface) / sizeof(fp_hard_surface[0]); i++)
-		{
-			if (strcmp(folded, fp_hard_surface[i]) == 0)
-				return _mtess_target_fp_hard_surface;
-		}
-	}
-	else if (fp_normal_profiles_enabled() || scenery_launcher_r5_enabled())
-	{
-		if (fp_normal_profiles_enabled() &&
-			(strcmp(folded, "weapons/shotgun/fp/fp") == 0 ||
-			 strcmp(folded, "weapons/pistol/fp/fp") == 0))
-		{
-			return _mtess_target_fp_hard_surface;
-		}
-		if (scenery_launcher_r5_enabled() && scenery_launcher_is_fp_model(folded))
-		{
-			return _mtess_target_fp_hard_surface;
-		}
-	}
-
-	if (scenery_rocks_enabled() &&
-		(strncmp(folded, "scenery/rocks/", 14) == 0 ||
-		 strstr(folded, "/scenery/rocks/") != NULL))
-	{
-		return _mtess_target_scenery_rock;
-	}
-
-	if (scenery_flora_enabled() && scenery_flora_classify_model(name) >= 0)
-	{
-		return _mtess_target_scenery_flora;
-	}
-
-	if (scenery_covenant_enabled() && scenery_covenant_classify_model(name) >= 0)
-	{
-		return _mtess_target_scenery_covenant;
-	}
-
-	if (scenery_pelican_enabled() && scenery_pelican_is_model(folded))
-	{
-		return _mtess_target_pelican;
-	}
-
-	if (scenery_jackal_r4_enabled() && scenery_jackal_is_model(folded))
-	{
-		return _mtess_target_actor_jackal;
-	}
-
-	if (scenery_ghost_r7_enabled() && scenery_ghost_is_model(folded))
-	{
-		return _mtess_target_scenery_ghost;
-	}
-
-	if (frag_grenade_r2_enabled() &&
-		(strcmp(folded, "weapons/frag grenade/frag grenade") == 0 ||
-		 strcmp(folded, "weapons/frag grenade/fp/fp") == 0))
-	{
-		return _mtess_target_frag_grenade;
-	}
-
-	if (strstr(folded, "/effects/") != NULL || strstr(folded, "/projectiles/") != NULL)
-		return _mtess_target_none;
-
+	if (strstr(folded_name, "/effects/") != NULL || strstr(folded_name, "/projectiles/") != NULL)
+		return FALSE;
 	for (i = 0; i < sizeof(vehicle_prefixes) / sizeof(vehicle_prefixes[0]); i++)
 	{
 		size_t plen = strlen(vehicle_prefixes[i]);
 
-		if (strncmp(folded, vehicle_prefixes[i], plen) == 0)
-			return _mtess_target_vehicle;
+		if (strncmp(folded_name, vehicle_prefixes[i], plen) == 0)
+		{
+			matched = TRUE;
+			break;
+		}
 	}
+	if (!matched && strncmp(folded_name, "vehicles/", 9) == 0 && strstr(folded_name, "rwarthog") != NULL)
+		matched = TRUE;
+	if (!matched)
+		return FALSE;
+	if (out_variant)
+	{
+		int flags = 0;
 
-	if (strncmp(folded, "vehicles/", 9) == 0 && strstr(folded, "rwarthog") != NULL)
-		return _mtess_target_vehicle;
+		if (scenery_warthog_r8_geo_enabled() && scenery_warthog_is_model(raw_name))
+			flags |= 1;
+		if (scenery_scorpion_r4_enabled() && scenery_scorpion_is_model(raw_name))
+			flags |= 2;
+		*out_variant = flags;
+	}
+	return TRUE;
+}
 
-	return _mtess_target_none;
+static int mtess_shader_fp_hard_surface(
+	struct mtess_model_ctx const *ctx,
+	char const *shader_name,
+	boolean is_transparent,
+	boolean is_decal,
+	boolean *out_skip)
+{
+	char folded_s[256];
+	int role = _mtess_normal_profile_none;
+
+	(void)is_transparent;
+	(void)is_decal;
+	(void)out_skip;
+	if (!shader_name)
+		return role;
+	fold_tag_name(shader_name, folded_s, sizeof(folded_s));
+	if (strstr(folded_s, "rubber") != NULL)
+		role |= MTESS_FPHS_ORGANIC_BIT;
+	if (fp_normal_profiles_enabled())
+	{
+		if (strcmp(ctx->folded_name, "weapons/shotgun/fp/fp") == 0 &&
+			strstr(folded_s, "shotgun gun") != NULL)
+		{
+			role = (role & MTESS_FPHS_ORGANIC_BIT) | _mtess_normal_profile_shotgun_fp;
+		}
+		else if (strcmp(ctx->folded_name, "weapons/pistol/fp/fp") == 0 &&
+			(strstr(folded_s, "silver") != NULL || strstr(folded_s, "black") != NULL))
+		{
+			role = (role & MTESS_FPHS_ORGANIC_BIT) | _mtess_normal_profile_pistol_fp;
+		}
+	}
+	if (scenery_launcher_r5_enabled() && scenery_launcher_is_fp_model(ctx->folded_name))
+	{
+		int lpart = scenery_launcher_classify_shader(shader_name);
+
+		if (lpart == SCENERY_LAUNCHER_PART_BODY)
+			role = (role & MTESS_FPHS_ORGANIC_BIT) | _mtess_normal_profile_launcher_body;
+		else if (lpart == SCENERY_LAUNCHER_PART_TUBES)
+			role = (role & MTESS_FPHS_ORGANIC_BIT) | _mtess_normal_profile_launcher_tubes;
+	}
+	return role;
+}
+
+static int mtess_shader_scenery_flora(
+	struct mtess_model_ctx const *ctx,
+	char const *shader_name,
+	boolean is_transparent,
+	boolean is_decal,
+	boolean *out_skip)
+{
+	int role = scenery_flora_classify_part(ctx->model_variant, shader_name);
+
+	(void)is_transparent;
+	(void)is_decal;
+	if (role == SCENERY_FLORA_PART_NONE)
+		*out_skip = TRUE;
+	return role;
+}
+
+static int mtess_shader_scenery_covenant(
+	struct mtess_model_ctx const *ctx,
+	char const *shader_name,
+	boolean is_transparent,
+	boolean is_decal,
+	boolean *out_skip)
+{
+	int role = scenery_covenant_classify_part(ctx->model_variant, shader_name);
+
+	(void)is_transparent;
+	(void)is_decal;
+	if (role == SCENERY_COVENANT_PART_NONE)
+		*out_skip = TRUE;
+	return role;
+}
+
+static int mtess_shader_pelican(
+	struct mtess_model_ctx const *ctx,
+	char const *shader_name,
+	boolean is_transparent,
+	boolean is_decal,
+	boolean *out_skip)
+{
+	int prole = scenery_pelican_classify_shader(shader_name);
+
+	(void)ctx;
+	(void)is_transparent;
+	(void)is_decal;
+	if (prole != SCENERY_PELICAN_PART_HULL &&
+		prole != SCENERY_PELICAN_PART_BAY &&
+		prole != SCENERY_PELICAN_PART_BAY_SEAT_NET)
+	{
+		*out_skip = TRUE;
+	}
+	return prole;
+}
+
+static int mtess_shader_jackal(
+	struct mtess_model_ctx const *ctx,
+	char const *shader_name,
+	boolean is_transparent,
+	boolean is_decal,
+	boolean *out_skip)
+{
+	int jrole = scenery_jackal_classify_shader(shader_name);
+
+	(void)ctx;
+	if ((is_transparent || is_decal) && jrole != SCENERY_JACKAL_PART_SHIELD)
+		*out_skip = TRUE;
+	if (jrole != SCENERY_JACKAL_PART_HEAD &&
+		jrole != SCENERY_JACKAL_PART_EYES &&
+		jrole != SCENERY_JACKAL_PART_ARMS &&
+		jrole != SCENERY_JACKAL_PART_SHIELD)
+	{
+		*out_skip = TRUE;
+	}
+	return jrole;
+}
+
+static int mtess_shader_ghost(
+	struct mtess_model_ctx const *ctx,
+	char const *shader_name,
+	boolean is_transparent,
+	boolean is_decal,
+	boolean *out_skip)
+{
+	int grole = scenery_ghost_classify_shader(shader_name);
+
+	(void)ctx;
+	(void)is_transparent;
+	(void)is_decal;
+	if (grole == SCENERY_GHOST_PART_NONE)
+		*out_skip = TRUE;
+	return grole;
+}
+
+static int mtess_shader_pickups(
+	struct mtess_model_ctx const *ctx,
+	char const *shader_name,
+	boolean is_transparent,
+	boolean is_decal,
+	boolean *out_skip)
+{
+	int prole = scenery_pickups_part_kind(ctx->folded_name, shader_name);
+
+	(void)is_transparent;
+	(void)is_decal;
+	if (prole == SCENERY_PICKUP_PART_NONE)
+		*out_skip = TRUE;
+	return prole;
+}
+
+static int mtess_shader_banshee(
+	struct mtess_model_ctx const *ctx,
+	char const *shader_name,
+	boolean is_transparent,
+	boolean is_decal,
+	boolean *out_skip)
+{
+	int brole = scenery_banshee_classify_shader(shader_name);
+
+	(void)ctx;
+	(void)is_transparent;
+	(void)is_decal;
+	if (brole == SCENERY_BANSHEE_PART_NONE)
+		*out_skip = TRUE;
+	return brole;
+}
+
+static int mtess_shader_wraith(
+	struct mtess_model_ctx const *ctx,
+	char const *shader_name,
+	boolean is_transparent,
+	boolean is_decal,
+	boolean *out_skip)
+{
+	int wrole = scenery_wraith_classify_shader(shader_name);
+
+	(void)ctx;
+	(void)is_transparent;
+	(void)is_decal;
+	if (wrole == SCENERY_WRAITH_PART_NONE)
+		*out_skip = TRUE;
+	return wrole;
+}
+
+static int mtess_shader_shade(
+	struct mtess_model_ctx const *ctx,
+	char const *shader_name,
+	boolean is_transparent,
+	boolean is_decal,
+	boolean *out_skip)
+{
+	int srole = scenery_shade_classify_shader(shader_name);
+
+	(void)ctx;
+	(void)is_transparent;
+	(void)is_decal;
+	if (srole == SCENERY_SHADE_PART_NONE || srole == SCENERY_SHADE_PART_BEAM)
+		*out_skip = TRUE;
+	return srole;
+}
+
+static int mtess_shader_frag_grenade(
+	struct mtess_model_ctx const *ctx,
+	char const *shader_name,
+	boolean is_transparent,
+	boolean is_decal,
+	boolean *out_skip)
+{
+	char folded_s[256];
+
+	(void)ctx;
+	(void)is_transparent;
+	(void)is_decal;
+	fold_tag_name(shader_name, folded_s, sizeof(folded_s));
+	if (strcmp(folded_s, "weapons/frag grenade/shaders/frag metal") == 0)
+		return _mtess_frag_role_body;
+	if (strcmp(folded_s, "weapons/frag grenade/shaders/frag plastic") == 0)
+		return _mtess_frag_role_upper;
+	if (strcmp(folded_s, "weapons/frag grenade/shaders/frag decal") == 0)
+		return _mtess_frag_role_decal;
+	*out_skip = TRUE;
+	return _mtess_frag_role_none;
+}
+
+static int mtess_shader_vehicle(
+	struct mtess_model_ctx const *ctx,
+	char const *shader_name,
+	boolean is_transparent,
+	boolean is_decal,
+	boolean *out_skip)
+{
+	(void)is_transparent;
+	(void)is_decal;
+	(void)out_skip;
+	if (!shader_name)
+		return MTESS_VEH_ROLE_NONE;
+	if ((ctx->model_variant & 2) &&
+		scenery_scorpion_classify_shader(shader_name) == SCENERY_SCORPION_PART_HULL_REFLECTIVE)
+	{
+		return MTESS_VEH_ROLE_SCORPION_HULL_REFLECTIVE;
+	}
+	if ((ctx->model_variant & 1) && scenery_warthog_is_hull_shader(shader_name))
+		return MTESS_VEH_ROLE_WARTHOG_HULL;
+	return MTESS_VEH_ROLE_NONE;
 }
 
 static boolean shader_name_should_skip(char const *name)
@@ -5270,12 +5766,22 @@ static boolean process_scenery_scorpion_part(
 	return ok;
 }
 
-static boolean process_scenery_ghost_part(
+typedef int (*mtess_part_refine_cb)(
+	struct model_vertex_uncompressed const *in_verts, long in_vcount,
+	unsigned short const *in_tris, long in_tcount,
+	float uv_scale_u, float uv_scale_v,
+	int part_role, int lod_slot,
+	struct model_vertex_uncompressed **out_verts, long *out_vcount,
+	unsigned short **out_tris, long *out_tcount);
+
+static boolean process_scenery_standard_part(
 	struct mtess_model_geometry_part *part,
 	int part_role,
 	int lod_slot,
 	float uv_su,
 	float uv_sv,
+	char const *label,
+	mtess_part_refine_cb cb,
 	long *out_old_tris,
 	long *out_new_tris)
 {
@@ -5287,10 +5793,10 @@ static boolean process_scenery_ghost_part(
 
 	if (!mtess_unpack_part_uncompressed(part, &orig_verts, &orig_vcount, &orig_tris, &orig_tcount, &orig_vtype))
 		return FALSE;
-	if (scenery_ghost_refine_part(orig_verts, orig_vcount, orig_tris, orig_tcount,
+	if (cb(orig_verts, orig_vcount, orig_tris, orig_tcount,
 			uv_su, uv_sv, part_role, lod_slot, &ref_verts, &ref_vcount, &ref_tris, &ref_tcount))
 	{
-		if (mtess_replace_part_buffers(part, orig_vtype, ref_verts, ref_vcount, ref_tris, ref_tcount, "scenery_ghost"))
+		if (mtess_replace_part_buffers(part, orig_vtype, ref_verts, ref_vcount, ref_tris, ref_tcount, label))
 		{
 			if (out_old_tris) *out_old_tris = orig_tcount;
 			if (out_new_tris) *out_new_tris = ref_tcount;
@@ -5302,6 +5808,19 @@ static boolean process_scenery_ghost_part(
 	safe_free(orig_tris);
 	safe_free(orig_verts);
 	return ok;
+}
+
+static boolean process_scenery_ghost_part(
+	struct mtess_model_geometry_part *part,
+	int part_role,
+	int lod_slot,
+	float uv_su,
+	float uv_sv,
+	long *out_old_tris,
+	long *out_new_tris)
+{
+	return process_scenery_standard_part(part, part_role, lod_slot, uv_su, uv_sv,
+		"scenery_ghost", scenery_ghost_refine_part, out_old_tris, out_new_tris);
 }
 
 static boolean process_scenery_jackal_part(
@@ -5512,105 +6031,414 @@ cleanup:
 	return ok;
 }
 
+/* ---------- registry refinement callbacks */
+
+static boolean mtess_refine_pn_part(
+	struct mtess_model_ctx *ctx,
+	struct mtess_model_geometry_part *part,
+	int shader_role,
+	long lod_slot,
+	struct mtess_study_stats *stats)
+{
+	long old_tris = 0, new_tris = 0;
+
+	(void)shader_role;
+	(void)stats;
+	if (!process_model_part(part, FALSE, lod_slot, &old_tris, &new_tris))
+		return FALSE;
+	ctx->global->smoothed_parts++;
+	ctx->global->total_old_tris += old_tris;
+	ctx->global->total_new_tris += new_tris;
+	ctx->model_had_smoothed = TRUE;
+	return TRUE;
+}
+
+static boolean mtess_refine_fp_hard_surface(
+	struct mtess_model_ctx *ctx,
+	struct mtess_model_geometry_part *part,
+	int shader_role,
+	long lod_slot,
+	struct mtess_study_stats *stats)
+{
+	long old_tris = 0, new_tris = 0;
+
+	(void)stats;
+	if ((shader_role & MTESS_FPHS_ORGANIC_BIT) != 0)
+	{
+		if (!process_model_part(part, FALSE, lod_slot, &old_tris, &new_tris))
+			return FALSE;
+		ctx->global->smoothed_parts++;
+		ctx->global->total_old_tris += old_tris;
+		ctx->global->total_new_tris += new_tris;
+		ctx->model_had_smoothed = TRUE;
+		return TRUE;
+	}
+	else
+	{
+		long part_bevel_edges = 0;
+		long part_profile_verts = 0;
+		int nprof = shader_role & 0xFF;
+
+		if (!process_hard_surface_bevel_part(part, nprof,
+				&old_tris, &new_tris, &part_bevel_edges, &part_profile_verts))
+		{
+			return FALSE;
+		}
+		ctx->global->beveled_parts++;
+		ctx->global->total_beveled_edges += part_bevel_edges;
+		ctx->global->total_old_tris += old_tris;
+		ctx->global->total_new_tris += new_tris;
+		if (nprof == _mtess_normal_profile_shotgun_fp)
+			ctx->global->shotgun_profile_verts += part_profile_verts;
+		else if (nprof == _mtess_normal_profile_pistol_fp)
+			ctx->global->pistol_profile_verts += part_profile_verts;
+		else if (nprof == _mtess_normal_profile_launcher_body ||
+			nprof == _mtess_normal_profile_launcher_tubes)
+		{
+			ctx->global->launcher_profile_verts += part_profile_verts;
+		}
+		ctx->model_had_smoothed = TRUE;
+		return TRUE;
+	}
+}
+
+static boolean mtess_refine_scenery_rock(
+	struct mtess_model_ctx *ctx,
+	struct mtess_model_geometry_part *part,
+	int shader_role,
+	long lod_slot,
+	struct mtess_study_stats *stats)
+{
+	long old_tris = 0, new_tris = 0;
+
+	(void)shader_role;
+	(void)lod_slot;
+	if (!process_scenery_rock_part(part, ctx->model_variant, &old_tris, &new_tris))
+		return FALSE;
+	stats->parts++;
+	stats->old_tris += old_tris;
+	stats->new_tris += new_tris;
+	stats->last_variant = ctx->model_variant;
+	ctx->model_touched = TRUE;
+	return TRUE;
+}
+
+static boolean mtess_refine_scenery_flora(
+	struct mtess_model_ctx *ctx,
+	struct mtess_model_geometry_part *part,
+	int shader_role,
+	long lod_slot,
+	struct mtess_study_stats *stats)
+{
+	long old_tris = 0, new_tris = 0;
+
+	(void)lod_slot;
+	if (!process_scenery_flora_part(part, ctx->model_variant, shader_role,
+			ctx->uv_su, ctx->uv_sv, &old_tris, &new_tris))
+	{
+		return FALSE;
+	}
+	stats->parts++;
+	stats->old_tris += old_tris;
+	stats->new_tris += new_tris;
+	ctx->model_touched = TRUE;
+	return TRUE;
+}
+
+static boolean mtess_refine_scenery_covenant(
+	struct mtess_model_ctx *ctx,
+	struct mtess_model_geometry_part *part,
+	int shader_role,
+	long lod_slot,
+	struct mtess_study_stats *stats)
+{
+	long old_tris = 0, new_tris = 0;
+
+	(void)lod_slot;
+	if (shader_role == SCENERY_COVENANT_PART_NONE)
+		return FALSE;
+	if (!process_scenery_covenant_part(part, ctx->model_variant, shader_role,
+			ctx->uv_su, ctx->uv_sv, &old_tris, &new_tris))
+	{
+		return FALSE;
+	}
+	stats->parts++;
+	stats->old_tris += old_tris;
+	stats->new_tris += new_tris;
+	ctx->model_touched = TRUE;
+	return TRUE;
+}
+
+static boolean mtess_refine_pelican(
+	struct mtess_model_ctx *ctx,
+	struct mtess_model_geometry_part *part,
+	int shader_role,
+	long lod_slot,
+	struct mtess_study_stats *stats)
+{
+	long old_tris = 0, new_tris = 0;
+
+	(void)lod_slot;
+	if (!process_scenery_pelican_part(part, shader_role, &old_tris, &new_tris))
+		return FALSE;
+	stats->parts++;
+	stats->old_tris += old_tris;
+	stats->new_tris += new_tris;
+	ctx->model_touched = TRUE;
+	return TRUE;
+}
+
+static boolean mtess_refine_jackal(
+	struct mtess_model_ctx *ctx,
+	struct mtess_model_geometry_part *part,
+	int shader_role,
+	long lod_slot,
+	struct mtess_study_stats *stats)
+{
+	long old_tris = 0, new_tris = 0;
+
+	(void)lod_slot;
+	if (!process_scenery_jackal_part(part, shader_role, ctx->uv_su, ctx->uv_sv, &old_tris, &new_tris))
+		return FALSE;
+	stats->parts++;
+	stats->old_tris += old_tris;
+	stats->new_tris += new_tris;
+	ctx->model_touched = TRUE;
+	return TRUE;
+}
+
+static boolean mtess_refine_ghost(
+	struct mtess_model_ctx *ctx,
+	struct mtess_model_geometry_part *part,
+	int shader_role,
+	long lod_slot,
+	struct mtess_study_stats *stats)
+{
+	long old_tris = 0, new_tris = 0;
+
+	if (!process_scenery_ghost_part(part, shader_role, (int)lod_slot,
+			ctx->uv_su, ctx->uv_sv, &old_tris, &new_tris))
+	{
+		return FALSE;
+	}
+	stats->parts++;
+	stats->old_tris += old_tris;
+	stats->new_tris += new_tris;
+	ctx->model_touched = TRUE;
+	return TRUE;
+}
+
+static boolean mtess_refine_pickups(
+	struct mtess_model_ctx *ctx,
+	struct mtess_model_geometry_part *part,
+	int shader_role,
+	long lod_slot,
+	struct mtess_study_stats *stats)
+{
+	long old_tris = 0, new_tris = 0;
+
+	if (!process_scenery_standard_part(part, shader_role, (int)lod_slot,
+			ctx->uv_su, ctx->uv_sv, "scenery_pickups", scenery_pickups_refine_mesh,
+			&old_tris, &new_tris))
+	{
+		return FALSE;
+	}
+	stats->parts++;
+	stats->old_tris += old_tris;
+	stats->new_tris += new_tris;
+	ctx->model_touched = TRUE;
+	return TRUE;
+}
+
+static boolean mtess_refine_banshee(
+	struct mtess_model_ctx *ctx,
+	struct mtess_model_geometry_part *part,
+	int shader_role,
+	long lod_slot,
+	struct mtess_study_stats *stats)
+{
+	long old_tris = 0, new_tris = 0;
+
+	if (!process_scenery_standard_part(part, shader_role, (int)lod_slot,
+			ctx->uv_su, ctx->uv_sv, "scenery_banshee", scenery_banshee_refine_part,
+			&old_tris, &new_tris))
+	{
+		return FALSE;
+	}
+	stats->parts++;
+	stats->old_tris += old_tris;
+	stats->new_tris += new_tris;
+	ctx->model_touched = TRUE;
+	return TRUE;
+}
+
+static boolean mtess_refine_wraith(
+	struct mtess_model_ctx *ctx,
+	struct mtess_model_geometry_part *part,
+	int shader_role,
+	long lod_slot,
+	struct mtess_study_stats *stats)
+{
+	long old_tris = 0, new_tris = 0;
+
+	if (!process_scenery_standard_part(part, shader_role, (int)lod_slot,
+			ctx->uv_su, ctx->uv_sv, "scenery_wraith", scenery_wraith_refine_part,
+			&old_tris, &new_tris))
+	{
+		return FALSE;
+	}
+	stats->parts++;
+	stats->old_tris += old_tris;
+	stats->new_tris += new_tris;
+	ctx->model_touched = TRUE;
+	return TRUE;
+}
+
+static boolean mtess_refine_shade(
+	struct mtess_model_ctx *ctx,
+	struct mtess_model_geometry_part *part,
+	int shader_role,
+	long lod_slot,
+	struct mtess_study_stats *stats)
+{
+	long old_tris = 0, new_tris = 0;
+
+	if (!process_scenery_standard_part(part, shader_role, (int)lod_slot,
+			ctx->uv_su, ctx->uv_sv, "scenery_shade", scenery_shade_refine_part,
+			&old_tris, &new_tris))
+	{
+		return FALSE;
+	}
+	stats->parts++;
+	stats->old_tris += old_tris;
+	stats->new_tris += new_tris;
+	ctx->model_touched = TRUE;
+	return TRUE;
+}
+
+static boolean mtess_refine_frag_grenade(
+	struct mtess_model_ctx *ctx,
+	struct mtess_model_geometry_part *part,
+	int shader_role,
+	long lod_slot,
+	struct mtess_study_stats *stats)
+{
+	long old_tris = 0, new_tris = 0;
+
+	if (shader_role == _mtess_frag_role_upper && lod_slot == 4 && !ctx->frag_lod0_upper_pos)
+	{
+		short tmp_nodes[2];
+		real tmp_weights[2];
+
+		frag_unpack_part_geometry(part,
+			&ctx->frag_lod0_upper_pos, &ctx->frag_lod0_upper_vcount,
+			&ctx->frag_lod0_upper_tris, &ctx->frag_lod0_upper_tcount,
+			tmp_nodes, tmp_weights);
+	}
+	if (shader_role == _mtess_frag_role_none)
+		return FALSE;
+	if (!process_frag_grenade_part(part, shader_role, lod_slot,
+			ctx->frag_lod0_upper_pos, ctx->frag_lod0_upper_vcount,
+			ctx->frag_lod0_upper_tris, ctx->frag_lod0_upper_tcount,
+			&old_tris, &new_tris))
+	{
+		return FALSE;
+	}
+	stats->parts++;
+	stats->old_tris += old_tris;
+	stats->new_tris += new_tris;
+	ctx->model_touched = TRUE;
+	return TRUE;
+}
+
+static boolean mtess_refine_vehicle(
+	struct mtess_model_ctx *ctx,
+	struct mtess_model_geometry_part *part,
+	int shader_role,
+	long lod_slot,
+	struct mtess_study_stats *stats)
+{
+	long old_tris = 0, new_tris = 0;
+
+	(void)stats;
+	if (shader_role == MTESS_VEH_ROLE_SCORPION_HULL_REFLECTIVE)
+	{
+		if (!process_scenery_scorpion_part(part, SCENERY_SCORPION_PART_HULL_REFLECTIVE,
+				(int)lod_slot, ctx->uv_su, ctx->uv_sv, &old_tris, &new_tris))
+		{
+			return FALSE;
+		}
+		ctx->global->scorpion_parts++;
+		ctx->global->scorpion_old_tris += old_tris;
+		ctx->global->scorpion_new_tris += new_tris;
+		return TRUE;
+	}
+	if (!process_model_part(part, shader_role == MTESS_VEH_ROLE_WARTHOG_HULL, lod_slot, &old_tris, &new_tris))
+		return FALSE;
+	ctx->global->smoothed_parts++;
+	ctx->global->total_old_tris += old_tris;
+	ctx->global->total_new_tris += new_tris;
+	ctx->model_had_smoothed = TRUE;
+	return TRUE;
+}
+
 /* ---------- public code */
 
 void model_tessellate_tags_loaded(void)
 {
+	struct mtess_global_stats global_stats;
+	struct mtess_study_stats study_stats[MTESS_STUDY_COUNT];
 	long tag_idx;
-	long smoothed_parts = 0;
-	long beveled_parts = 0;
-	long total_beveled_edges = 0;
-	long smoothed_models = 0;
-	long total_old_tris = 0;
-	long total_new_tris = 0;
-	long rock_parts = 0;
-	long rock_models = 0;
-	long rock_old_tris = 0;
-	long rock_new_tris = 0;
-	int last_rock_profile = SCENERY_ROCK_PROFILE_FOREST;
-	long flora_parts = 0;
-	long flora_models = 0;
-	long flora_old_tris = 0;
-	long flora_new_tris = 0;
-	long frag_parts = 0;
-	long frag_old_tris = 0;
-	long frag_new_tris = 0;
-	long cov_parts = 0;
-	long cov_old_tris = 0;
-	long cov_new_tris = 0;
-	long pelican_parts = 0;
-	long pelican_old_tris = 0;
-	long pelican_new_tris = 0;
-	long scorpion_parts = 0;
-	long scorpion_old_tris = 0;
-	long scorpion_new_tris = 0;
-	long jackal_parts = 0;
-	long jackal_old_tris = 0;
-	long jackal_new_tris = 0;
-	long ghost_parts = 0;
-	long ghost_old_tris = 0;
-	long ghost_new_tris = 0;
-	long shotgun_profile_verts = 0;
-	long pistol_profile_verts = 0;
-	long launcher_profile_verts = 0;
+	size_t si;
 
 	if (!model_tessellation_enabled())
 		return;
 	if (!global_d3d_device || !global_tag_instances || global_tag_count <= 0)
 		return;
 
+	memset(&global_stats, 0, sizeof(global_stats));
+	memset(study_stats, 0, sizeof(study_stats));
+	for (si = 0; si < MTESS_STUDY_COUNT; si++)
+	{
+		if (strcmp(g_mtess_studies[si].name, "scenery_rock") == 0)
+			study_stats[si].last_variant = SCENERY_ROCK_PROFILE_FOREST;
+	}
+
 	for (tag_idx = 0; tag_idx < global_tag_count; tag_idx++)
 	{
 		struct cache_file_tag_instance const *inst = &global_tag_instances[tag_idx];
+		struct mtess_study_desc const *study = NULL;
+		struct mtess_model_ctx ctx;
 		struct model *model;
-		boolean shader_skip[MAXIMUM_SHADERS_PER_MODEL];
-		boolean shader_organic[MAXIMUM_SHADERS_PER_MODEL];
-		int shader_normal_profile[MAXIMUM_SHADERS_PER_MODEL];
-		int shader_frag_role[MAXIMUM_SHADERS_PER_MODEL];
-		int shader_flora_role[MAXIMUM_SHADERS_PER_MODEL];
-		int shader_cov_role[MAXIMUM_SHADERS_PER_MODEL];
-		int shader_pelican_role[MAXIMUM_SHADERS_PER_MODEL];
-		int shader_scorpion_role[MAXIMUM_SHADERS_PER_MODEL];
-		int shader_jackal_role[MAXIMUM_SHADERS_PER_MODEL];
-		int shader_ghost_role[MAXIMUM_SHADERS_PER_MODEL];
-		boolean shader_warthog_hull[MAXIMUM_SHADERS_PER_MODEL];
-		char folded_model[256];
-		boolean model_had_smoothed = FALSE;
-		boolean model_had_rock = FALSE;
-		boolean model_had_flora = FALSE;
-		int target_kind;
-		int rock_profile = SCENERY_ROCK_PROFILE_FOREST;
-		int flora_species = SCENERY_FLORA_SPECIES_NONE;
-		int cov_prop = SCENERY_COVENANT_PROP_NONE;
-		boolean is_warthog_r8_model = FALSE;
-		boolean is_scorpion_r4_model = FALSE;
-		float *frag_lod0_upper_pos = NULL;
-		unsigned short *frag_lod0_upper_tris = NULL;
-		long frag_lod0_upper_vcount = 0;
-		long frag_lod0_upper_tcount = 0;
+		size_t study_idx = MTESS_STUDY_COUNT;
 		long s_idx, r_idx;
 
 		if (g_backup_count >= MTESS_MAX_BACKUPS)
 			break;
-		if (inst->group_tag != MODELS_GROUP_TAG || !inst->base_address)
+		if (inst->group_tag != MODELS_GROUP_TAG || !inst->base_address || !inst->name || !inst->name[0])
 			continue;
 
-		target_kind = classify_target_model(inst->name);
-		if (target_kind == _mtess_target_none)
-			continue;
+		memset(&ctx, 0, sizeof(ctx));
+		ctx.raw_name = inst->name;
+		ctx.global = &global_stats;
+		fold_tag_name(inst->name, ctx.folded_name, sizeof(ctx.folded_name));
 
-		fold_tag_name(inst->name, folded_model, sizeof(folded_model));
-		if (target_kind == _mtess_target_scenery_rock)
-			rock_profile = scenery_rock_detect_profile(inst->name);
-		else if (target_kind == _mtess_target_scenery_flora)
-			flora_species = scenery_flora_classify_model(inst->name);
-		else if (target_kind == _mtess_target_scenery_covenant)
-			cov_prop = scenery_covenant_classify_model(inst->name);
-		else if (target_kind == _mtess_target_vehicle)
+		for (si = 0; si < MTESS_STUDY_COUNT; si++)
 		{
-			is_warthog_r8_model = (scenery_warthog_r8_geo_enabled() && scenery_warthog_is_model(inst->name)) ? TRUE : FALSE;
-			is_scorpion_r4_model = (scenery_scorpion_r4_enabled() && scenery_scorpion_is_model(inst->name)) ? TRUE : FALSE;
+			struct mtess_study_desc const *cand = &g_mtess_studies[si];
+
+			if (cand->is_enabled && !cand->is_enabled())
+				continue;
+			if (cand->prefix && strncmp(ctx.folded_name, cand->prefix, strlen(cand->prefix)) != 0)
+				continue;
+			if (cand->match_model && !cand->match_model(ctx.raw_name, ctx.folded_name, &ctx.model_variant))
+				continue;
+			study = cand;
+			study_idx = si;
+			break;
 		}
+		if (!study)
+			continue;
 
 		model = (struct model *)inst->base_address;
 		if (model->shaders.count <= 0 || model->shaders.count > MAXIMUM_SHADERS_PER_MODEL || !model->shaders.address ||
@@ -5619,27 +6447,25 @@ void model_tessellate_tags_loaded(void)
 		{
 			continue;
 		}
+		ctx.model = model;
+		ctx.uv_su = (model->base_map_scale.i > 1e-6f || model->base_map_scale.i < -1e-6f)
+			? (float)model->base_map_scale.i : 1.0f;
+		ctx.uv_sv = (model->base_map_scale.j > 1e-6f || model->base_map_scale.j < -1e-6f)
+			? (float)model->base_map_scale.j : 1.0f;
 
 		for (s_idx = 0; s_idx < model->shaders.count; s_idx++)
 		{
 			struct mtess_model_shader_reference const *sref =
 				TAG_BLOCK_GET_ELEMENT(&model->shaders, s_idx, struct mtess_model_shader_reference);
 			char const *sname = NULL;
+			boolean is_transparent = FALSE;
+			boolean is_decal = FALSE;
 
-			shader_skip[s_idx] = FALSE;
-			shader_organic[s_idx] = FALSE;
-			shader_normal_profile[s_idx] = _mtess_normal_profile_none;
-			shader_frag_role[s_idx] = _mtess_frag_role_none;
-			shader_flora_role[s_idx] = SCENERY_FLORA_PART_NONE;
-			shader_cov_role[s_idx] = SCENERY_COVENANT_PART_NONE;
-			shader_pelican_role[s_idx] = SCENERY_PELICAN_PART_NONE;
-			shader_scorpion_role[s_idx] = SCENERY_SCORPION_PART_NONE;
-			shader_jackal_role[s_idx] = SCENERY_JACKAL_PART_NONE;
-			shader_ghost_role[s_idx] = SCENERY_GHOST_PART_NONE;
-			shader_warthog_hull[s_idx] = FALSE;
+			ctx.shader_skip[s_idx] = FALSE;
+			ctx.shader_role[s_idx] = 0;
 			if (!sref)
 			{
-				shader_skip[s_idx] = TRUE;
+				ctx.shader_skip[s_idx] = TRUE;
 				continue;
 			}
 			if (sref->shader.index != NONE && tag_index_is_group(sref->shader.index, SHADER_DEFINITION_TAG))
@@ -5647,22 +6473,15 @@ void model_tessellate_tags_loaded(void)
 				struct shader *shader = shader_definition_get(sref->shader.index);
 
 				sname = tag_get_name(sref->shader.index);
-				if (target_kind != _mtess_target_frag_grenade &&
-					target_kind != _mtess_target_scenery_flora &&
-					target_kind != _mtess_target_actor_jackal &&
-					shader && (shader_type_is_transparent(shader->base.type) || shader_is_decal(shader)))
+				if (shader)
 				{
-					shader_skip[s_idx] = TRUE;
-				}
-				else if (target_kind == _mtess_target_actor_jackal && shader &&
-					(shader_type_is_transparent(shader->base.type) || shader_is_decal(shader)) &&
-					scenery_jackal_classify_shader(sname) != SCENERY_JACKAL_PART_SHIELD)
-				{
-					shader_skip[s_idx] = TRUE;
-				}
-				else if (target_kind == _mtess_target_scenery_flora && shader && shader_is_decal(shader))
-				{
-					shader_skip[s_idx] = TRUE;
+					is_transparent = shader_type_is_transparent(shader->base.type);
+					is_decal = shader_is_decal(shader);
+					if ((is_transparent && !(study->flags & MTESS_STUDY_FLAG_ALLOW_TRANSPARENT)) ||
+						(is_decal && !(study->flags & MTESS_STUDY_FLAG_ALLOW_DECAL)))
+					{
+						ctx.shader_skip[s_idx] = TRUE;
+					}
 				}
 			}
 			else if (sref->shader.name)
@@ -5670,126 +6489,20 @@ void model_tessellate_tags_loaded(void)
 				sname = sref->shader.name;
 			}
 
-			if (target_kind == _mtess_target_frag_grenade)
-			{
-				char folded_s[256];
-
-				fold_tag_name(sname, folded_s, sizeof(folded_s));
-				if (strcmp(folded_s, "weapons/frag grenade/shaders/frag metal") == 0)
-					shader_frag_role[s_idx] = _mtess_frag_role_body;
-				else if (strcmp(folded_s, "weapons/frag grenade/shaders/frag plastic") == 0)
-					shader_frag_role[s_idx] = _mtess_frag_role_upper;
-				else if (strcmp(folded_s, "weapons/frag grenade/shaders/frag decal") == 0)
-					shader_frag_role[s_idx] = _mtess_frag_role_decal;
-				else
-					shader_skip[s_idx] = TRUE;
-			}
-
-			if (target_kind == _mtess_target_scenery_flora)
-			{
-				shader_flora_role[s_idx] = scenery_flora_classify_part(flora_species, sname);
-				if (shader_flora_role[s_idx] == SCENERY_FLORA_PART_NONE)
-					shader_skip[s_idx] = TRUE;
-			}
-
-			if (target_kind == _mtess_target_scenery_covenant)
-			{
-				shader_cov_role[s_idx] = scenery_covenant_classify_part(cov_prop, sname);
-				if (shader_cov_role[s_idx] == SCENERY_COVENANT_PART_NONE)
-					shader_skip[s_idx] = TRUE;
-			}
-
-			if (target_kind == _mtess_target_pelican)
-			{
-				int prole = scenery_pelican_classify_shader(sname);
-
-				shader_pelican_role[s_idx] = prole;
-				if (prole != SCENERY_PELICAN_PART_HULL &&
-					prole != SCENERY_PELICAN_PART_BAY &&
-					prole != SCENERY_PELICAN_PART_BAY_SEAT_NET)
-				{
-					shader_skip[s_idx] = TRUE;
-				}
-			}
-
-			if (target_kind == _mtess_target_actor_jackal)
-			{
-				int jrole = scenery_jackal_classify_shader(sname);
-
-				shader_jackal_role[s_idx] = jrole;
-				if (jrole != SCENERY_JACKAL_PART_HEAD &&
-					jrole != SCENERY_JACKAL_PART_EYES &&
-					jrole != SCENERY_JACKAL_PART_ARMS &&
-					jrole != SCENERY_JACKAL_PART_SHIELD)
-				{
-					shader_skip[s_idx] = TRUE;
-				}
-			}
-
-			if (target_kind == _mtess_target_scenery_ghost)
-			{
-				int grole = scenery_ghost_classify_shader(sname);
-
-				shader_ghost_role[s_idx] = grole;
-				if (grole == SCENERY_GHOST_PART_NONE)
-					shader_skip[s_idx] = TRUE;
-			}
-
-			if (target_kind == _mtess_target_vehicle && sname)
-			{
-				if (is_warthog_r8_model && scenery_warthog_is_hull_shader(sname))
-					shader_warthog_hull[s_idx] = TRUE;
-				if (is_scorpion_r4_model)
-					shader_scorpion_role[s_idx] = scenery_scorpion_classify_shader(sname);
-			}
-
-			if (!shader_skip[s_idx] && sname &&
-				target_kind != _mtess_target_scenery_rock &&
-				target_kind != _mtess_target_scenery_flora &&
-				target_kind != _mtess_target_scenery_covenant &&
-				target_kind != _mtess_target_pelican &&
-				target_kind != _mtess_target_actor_jackal &&
-				target_kind != _mtess_target_scenery_ghost &&
-				target_kind != _mtess_target_frag_grenade &&
+			if (!ctx.shader_skip[s_idx] && sname &&
+				(study->flags & MTESS_STUDY_FLAG_SKIP_BY_NAME) &&
 				shader_name_should_skip(sname))
 			{
-				shader_skip[s_idx] = TRUE;
+				ctx.shader_skip[s_idx] = TRUE;
 			}
 
-			if (!shader_skip[s_idx] && sname && target_kind == _mtess_target_fp_hard_surface)
+			if (!ctx.shader_skip[s_idx] && study->classify_shader)
 			{
-				char folded_s[256];
-
-				fold_tag_name(sname, folded_s, sizeof(folded_s));
-				if (strstr(folded_s, "rubber") != NULL)
-					shader_organic[s_idx] = TRUE;
-
-				if (fp_normal_profiles_enabled())
-				{
-					if (strcmp(folded_model, "weapons/shotgun/fp/fp") == 0 &&
-						strstr(folded_s, "shotgun gun") != NULL)
-					{
-						shader_normal_profile[s_idx] = _mtess_normal_profile_shotgun_fp;
-					}
-					else if (strcmp(folded_model, "weapons/pistol/fp/fp") == 0 &&
-						(strstr(folded_s, "silver") != NULL || strstr(folded_s, "black") != NULL))
-					{
-						shader_normal_profile[s_idx] = _mtess_normal_profile_pistol_fp;
-					}
-				}
-				if (scenery_launcher_r5_enabled() && scenery_launcher_is_fp_model(folded_model))
-				{
-					int lpart = scenery_launcher_classify_shader(sname);
-
-					if (lpart == SCENERY_LAUNCHER_PART_BODY)
-						shader_normal_profile[s_idx] = _mtess_normal_profile_launcher_body;
-					else if (lpart == SCENERY_LAUNCHER_PART_TUBES)
-						shader_normal_profile[s_idx] = _mtess_normal_profile_launcher_tubes;
-				}
+				ctx.shader_role[s_idx] = study->classify_shader(
+					&ctx, sname, is_transparent, is_decal, &ctx.shader_skip[s_idx]);
 			}
 		}
 
-		/* Inspect high-detail geometries (super-high [4] for rocks, [4] and [3] for weapons/vehicles) */
 		for (r_idx = 0; r_idx < model->regions.count; r_idx++)
 		{
 			struct model_region const *region = TAG_BLOCK_GET_ELEMENT(&model->regions, r_idx, struct model_region);
@@ -5802,14 +6515,10 @@ void model_tessellate_tags_loaded(void)
 				struct model_region_permutation const *perm =
 					TAG_BLOCK_GET_ELEMENT(&region->permutations, perm_idx, struct model_region_permutation);
 				long lod_slot;
-				long min_lod = (target_kind == _mtess_target_scenery_rock ||
-					target_kind == _mtess_target_scenery_flora ||
-					target_kind == _mtess_target_scenery_covenant) ? 0 :
-					(target_kind == _mtess_target_actor_jackal ? 4 : 3);
 
 				if (!perm)
 					continue;
-				for (lod_slot = 4; lod_slot >= min_lod; lod_slot--)
+				for (lod_slot = (long)study->max_lod; lod_slot >= (long)study->min_lod; lod_slot--)
 				{
 					short geom_idx = perm->geometry_indices[lod_slot];
 					struct mtess_model_geometry *geom;
@@ -5827,13 +6536,12 @@ void model_tessellate_tags_loaded(void)
 					{
 						struct mtess_model_geometry_part *part =
 							TAG_BLOCK_GET_ELEMENT(&geom->parts, part_idx, struct mtess_model_geometry_part);
-						long old_tris = 0, new_tris = 0;
 
 						if (g_backup_count >= MTESS_MAX_BACKUPS)
 							break;
 						if (!part || !VALID_INDEX(part->shader_index, model->shaders.count))
 							continue;
-						if (shader_skip[part->shader_index])
+						if (ctx.shader_skip[part->shader_index])
 							continue;
 						if (part_already_backed_up(part))
 							continue;
@@ -5857,233 +6565,69 @@ void model_tessellate_tags_loaded(void)
 							continue;
 						}
 
-						if (target_kind == _mtess_target_frag_grenade)
-						{
-							int frole = shader_frag_role[part->shader_index];
-
-							if (frole == _mtess_frag_role_upper && lod_slot == 4 && !frag_lod0_upper_pos)
-							{
-								short tmp_nodes[2];
-								real tmp_weights[2];
-
-								frag_unpack_part_geometry(part,
-									&frag_lod0_upper_pos, &frag_lod0_upper_vcount,
-									&frag_lod0_upper_tris, &frag_lod0_upper_tcount,
-									tmp_nodes, tmp_weights);
-							}
-							if (frole != _mtess_frag_role_none &&
-								process_frag_grenade_part(part, frole, lod_slot,
-									frag_lod0_upper_pos, frag_lod0_upper_vcount,
-									frag_lod0_upper_tris, frag_lod0_upper_tcount,
-									&old_tris, &new_tris))
-							{
-								frag_parts++;
-								frag_old_tris += old_tris;
-								frag_new_tris += new_tris;
-							}
-						}
-						else if (target_kind == _mtess_target_scenery_flora)
-						{
-							float uv_su = (model->base_map_scale.i > 1e-6f || model->base_map_scale.i < -1e-6f)
-								? (float)model->base_map_scale.i : 1.0f;
-							float uv_sv = (model->base_map_scale.j > 1e-6f || model->base_map_scale.j < -1e-6f)
-								? (float)model->base_map_scale.j : 1.0f;
-
-							if (process_scenery_flora_part(part, flora_species,
-									shader_flora_role[part->shader_index], uv_su, uv_sv, &old_tris, &new_tris))
-							{
-								flora_parts++;
-								flora_old_tris += old_tris;
-								flora_new_tris += new_tris;
-								model_had_flora = TRUE;
-							}
-						}
-						else if (target_kind == _mtess_target_scenery_rock)
-						{
-							if (process_scenery_rock_part(part, rock_profile, &old_tris, &new_tris))
-							{
-								rock_parts++;
-								rock_old_tris += old_tris;
-								rock_new_tris += new_tris;
-								last_rock_profile = rock_profile;
-								model_had_rock = TRUE;
-							}
-						}
-						else if (target_kind == _mtess_target_fp_hard_surface && !shader_organic[part->shader_index])
-						{
-							long part_bevel_edges = 0;
-							long part_profile_verts = 0;
-							int nprof = shader_normal_profile[part->shader_index];
-
-							if (process_hard_surface_bevel_part(part, nprof,
-									&old_tris, &new_tris, &part_bevel_edges, &part_profile_verts))
-							{
-								beveled_parts++;
-								total_beveled_edges += part_bevel_edges;
-								total_old_tris += old_tris;
-								total_new_tris += new_tris;
-								if (nprof == _mtess_normal_profile_shotgun_fp)
-									shotgun_profile_verts += part_profile_verts;
-								else if (nprof == _mtess_normal_profile_pistol_fp)
-									pistol_profile_verts += part_profile_verts;
-								else if (nprof == _mtess_normal_profile_launcher_body ||
-									nprof == _mtess_normal_profile_launcher_tubes)
-									launcher_profile_verts += part_profile_verts;
-								model_had_smoothed = TRUE;
-							}
-						}
-						else if (target_kind == _mtess_target_scenery_covenant)
-						{
-							float uv_su = (model->base_map_scale.i > 1e-6f || model->base_map_scale.i < -1e-6f)
-								? (float)model->base_map_scale.i : 1.0f;
-							float uv_sv = (model->base_map_scale.j > 1e-6f || model->base_map_scale.j < -1e-6f)
-								? (float)model->base_map_scale.j : 1.0f;
-
-							if (shader_cov_role[part->shader_index] != SCENERY_COVENANT_PART_NONE &&
-								process_scenery_covenant_part(part, cov_prop,
-									shader_cov_role[part->shader_index], uv_su, uv_sv, &old_tris, &new_tris))
-							{
-								cov_parts++;
-								cov_old_tris += old_tris;
-								cov_new_tris += new_tris;
-							}
-						}
-						else if (target_kind == _mtess_target_pelican)
-						{
-							if (process_scenery_pelican_part(part, shader_pelican_role[part->shader_index],
-									&old_tris, &new_tris))
-							{
-								pelican_parts++;
-								pelican_old_tris += old_tris;
-								pelican_new_tris += new_tris;
-							}
-						}
-						else if (target_kind == _mtess_target_actor_jackal)
-						{
-							float uv_su = (model->base_map_scale.i > 1e-6f || model->base_map_scale.i < -1e-6f)
-								? (float)model->base_map_scale.i : 1.0f;
-							float uv_sv = (model->base_map_scale.j > 1e-6f || model->base_map_scale.j < -1e-6f)
-								? (float)model->base_map_scale.j : 1.0f;
-
-							if (process_scenery_jackal_part(part, shader_jackal_role[part->shader_index],
-									uv_su, uv_sv, &old_tris, &new_tris))
-							{
-								jackal_parts++;
-								jackal_old_tris += old_tris;
-								jackal_new_tris += new_tris;
-							}
-						}
-						else if (target_kind == _mtess_target_scenery_ghost)
-						{
-							float uv_su = (model->base_map_scale.i > 1e-6f || model->base_map_scale.i < -1e-6f)
-								? (float)model->base_map_scale.i : 1.0f;
-							float uv_sv = (model->base_map_scale.j > 1e-6f || model->base_map_scale.j < -1e-6f)
-								? (float)model->base_map_scale.j : 1.0f;
-
-							if (process_scenery_ghost_part(part, shader_ghost_role[part->shader_index],
-									(int)lod_slot, uv_su, uv_sv, &old_tris, &new_tris))
-							{
-								ghost_parts++;
-								ghost_old_tris += old_tris;
-								ghost_new_tris += new_tris;
-							}
-						}
-						else if (target_kind == _mtess_target_vehicle &&
-							shader_scorpion_role[part->shader_index] == SCENERY_SCORPION_PART_HULL_REFLECTIVE)
-						{
-							float uv_su = (model->base_map_scale.i > 1e-6f || model->base_map_scale.i < -1e-6f)
-								? (float)model->base_map_scale.i : 1.0f;
-							float uv_sv = (model->base_map_scale.j > 1e-6f || model->base_map_scale.j < -1e-6f)
-								? (float)model->base_map_scale.j : 1.0f;
-
-							if (process_scenery_scorpion_part(part, shader_scorpion_role[part->shader_index],
-									(int)lod_slot, uv_su, uv_sv, &old_tris, &new_tris))
-							{
-								scorpion_parts++;
-								scorpion_old_tris += old_tris;
-								scorpion_new_tris += new_tris;
-							}
-						}
-						else if (process_model_part(part, shader_warthog_hull[part->shader_index], lod_slot, &old_tris, &new_tris))
-						{
-							smoothed_parts++;
-							total_old_tris += old_tris;
-							total_new_tris += new_tris;
-							model_had_smoothed = TRUE;
-						}
+						study->refine_part(&ctx, part, ctx.shader_role[part->shader_index],
+							lod_slot, &study_stats[study_idx]);
 					}
 
-					/* For boulders, flora, Covenant props, Pelican, and Jackal, refine highest valid LOD per permutation */
-					if (target_kind == _mtess_target_scenery_rock ||
-						target_kind == _mtess_target_scenery_flora ||
-						target_kind == _mtess_target_scenery_covenant ||
-						target_kind == _mtess_target_pelican ||
-						target_kind == _mtess_target_actor_jackal)
+					if (study->flags & MTESS_STUDY_FLAG_HIGHEST_LOD_ONLY)
 						break;
 				}
 			}
 		}
 
-		safe_free(frag_lod0_upper_tris);
-		safe_free(frag_lod0_upper_pos);
+		safe_free(ctx.frag_lod0_upper_tris);
+		safe_free(ctx.frag_lod0_upper_pos);
 
-		if (model_had_smoothed)
-			smoothed_models++;
-		if (model_had_rock)
-			rock_models++;
-		if (model_had_flora)
-			flora_models++;
+		if (ctx.model_had_smoothed)
+			global_stats.smoothed_models++;
+		if (ctx.model_touched)
+			study_stats[study_idx].models++;
 	}
 
-	if (smoothed_parts > 0 || beveled_parts > 0)
+	if (global_stats.smoothed_parts > 0 || global_stats.beveled_parts > 0)
 	{
 		platform_log("model_tessellate: smoothed %ld parts, beveled %ld FP hard-surface parts (%ld convex edges) across %ld models (%ld -> %ld tris)",
-			smoothed_parts, beveled_parts, total_beveled_edges, smoothed_models, total_old_tris, total_new_tris);
+			global_stats.smoothed_parts, global_stats.beveled_parts, global_stats.total_beveled_edges,
+			global_stats.smoothed_models, global_stats.total_old_tris, global_stats.total_new_tris);
 	}
-	if (shotgun_profile_verts > 0 || pistol_profile_verts > 0 || launcher_profile_verts > 0)
+	if (global_stats.shotgun_profile_verts > 0 || global_stats.pistol_profile_verts > 0 || global_stats.launcher_profile_verts > 0)
 	{
 		platform_log("model_tessellate: FP rest-space profiles refined %ld shotgun, %ld pistol, %ld launcher R5 verts",
-			shotgun_profile_verts, pistol_profile_verts, launcher_profile_verts);
+			global_stats.shotgun_profile_verts, global_stats.pistol_profile_verts, global_stats.launcher_profile_verts);
 	}
-	if (rock_parts > 0)
+	for (si = 0; si < MTESS_STUDY_COUNT; si++)
 	{
-		platform_log("scenery_rock: refined %ld boulder parts across %ld models [%s] (%ld -> %ld tris)",
-			rock_parts, rock_models, scenery_rock_profile_name(last_rock_profile), rock_old_tris, rock_new_tris);
+		struct mtess_study_desc const *study = &g_mtess_studies[si];
+		struct mtess_study_stats const *st = &study_stats[si];
+
+		if (st->parts <= 0)
+			continue;
+		if (strcmp(study->name, "scenery_rock") == 0)
+		{
+			platform_log("scenery_rock: refined %ld boulder parts across %ld models [%s] (%ld -> %ld tris)",
+				st->parts, st->models, scenery_rock_profile_name(st->last_variant), st->old_tris, st->new_tris);
+		}
+		else if (strcmp(study->name, "scenery_flora") == 0)
+		{
+			platform_log("scenery_flora: refined %ld flora parts across %ld models (%ld -> %ld tris)",
+				st->parts, st->models, st->old_tris, st->new_tris);
+		}
+		else if (strcmp(study->name, "scenery_frag") == 0)
+		{
+			platform_log("scenery_frag: rebuilt %ld frag grenade R2 parts (%ld -> %ld tris)",
+				st->parts, st->old_tris, st->new_tris);
+		}
+		else if (!(study->flags & MTESS_STUDY_FLAG_CUSTOM_LOG))
+		{
+			platform_log("%s: refined %ld %s parts (%ld -> %ld tris)",
+				study->name, st->parts, study->log_label ? study->log_label : study->name,
+				st->old_tris, st->new_tris);
+		}
 	}
-	if (flora_parts > 0)
-	{
-		platform_log("scenery_flora: refined %ld flora parts across %ld models (%ld -> %ld tris)",
-			flora_parts, flora_models, flora_old_tris, flora_new_tris);
-	}
-	if (frag_parts > 0)
-	{
-		platform_log("scenery_frag: rebuilt %ld frag grenade R2 parts (%ld -> %ld tris)",
-			frag_parts, frag_old_tris, frag_new_tris);
-	}
-	if (cov_parts > 0)
-	{
-		platform_log("scenery_covenant: refined %ld Covenant scenery R3 parts (%ld -> %ld tris)",
-			cov_parts, cov_old_tris, cov_new_tris);
-	}
-	if (pelican_parts > 0)
-	{
-		platform_log("scenery_pelican: refined %ld Pelican R6 parts (%ld -> %ld tris)",
-			pelican_parts, pelican_old_tris, pelican_new_tris);
-	}
-	if (scorpion_parts > 0)
+	if (global_stats.scorpion_parts > 0)
 	{
 		platform_log("scenery_scorpion: refined %ld Scorpion R4 hull parts (%ld -> %ld tris)",
-			scorpion_parts, scorpion_old_tris, scorpion_new_tris);
-	}
-	if (jackal_parts > 0)
-	{
-		platform_log("scenery_jackal: refined %ld Jackal R4 parts (%ld -> %ld tris)",
-			jackal_parts, jackal_old_tris, jackal_new_tris);
-	}
-	if (ghost_parts > 0)
-	{
-		platform_log("scenery_ghost: refined %ld Ghost R7 parts (%ld -> %ld tris)",
-			ghost_parts, ghost_old_tris, ghost_new_tris);
+			global_stats.scorpion_parts, global_stats.scorpion_old_tris, global_stats.scorpion_new_tris);
 	}
 }
 

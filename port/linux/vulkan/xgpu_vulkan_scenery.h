@@ -11,7 +11,15 @@ finishes (lt/fp_weapon_finish.glsl).
 
 #include <stdint.h>
 
-/* Shared bit contract in PT_MAT_WORD_FLAGS (bits 10..17) and material_draw.frag pt_flags (bits 16..23) */
+/* Shared bit contract in PT_MAT_WORD_FLAGS (bits 16..27) and material_draw.frag pt_flags (bits 16..27):
+ *   bits 16..23: scenery family ID (8 bits, 0..255)
+ *   bits 24..27: scenery profile   (4 bits, 0..15)
+ *   bits 28..31: reserved (0, keeping IEEE 754 float exponent <= 0x1F in draw.model_lights[0].w) */
+#define XGPU_SCENERY_FAMILY_SHIFT        16u
+#define XGPU_SCENERY_FAMILY_MASK         255u
+#define XGPU_SCENERY_PROFILE_SHIFT       24u
+#define XGPU_SCENERY_PROFILE_MASK        15u
+
 #define XGPU_SCENERY_FAMILY_NONE         0u
 #define XGPU_SCENERY_FAMILY_ROCK         1u
 #define XGPU_SCENERY_FAMILY_FP_SHOTGUN   2u
@@ -28,9 +36,13 @@ finishes (lt/fp_weapon_finish.glsl).
 #define XGPU_SCENERY_FAMILY_SCORPION     13u
 #define XGPU_SCENERY_FAMILY_JACKAL       14u
 #define XGPU_SCENERY_FAMILY_COV_SCENERY  15u
-/* PT_MAT_SCENERY_FAMILY_MASK is 4-bit (0..15) in PT_MAT_WORD_FLAGS & pt_flags,
- * so Type-32 Ghost R7 shares the Covenant family slot (15u) at profile >= 8u. */
-#define XGPU_SCENERY_FAMILY_GHOST        XGPU_SCENERY_FAMILY_COV_SCENERY
+#define XGPU_SCENERY_FAMILY_GHOST        16u
+#define XGPU_SCENERY_FAMILY_PICKUPS      17u
+#define XGPU_SCENERY_FAMILY_BANSHEE      18u
+#define XGPU_SCENERY_FAMILY_WRAITH       19u
+#define XGPU_SCENERY_FAMILY_SHADE        20u
+#define XGPU_SCENERY_FAMILY_SPIRIT       21u
+#define XGPU_SCENERY_FAMILY_BUMBLEBEE    22u
 
 /* Rock biome profiles (matching lt/scenery_rock.glsl) */
 #define XGPU_SCENERY_ROCK_BEACH          0u
@@ -104,11 +116,32 @@ finishes (lt/fp_weapon_finish.glsl).
 #define XGPU_SCENERY_COV_FIELD_SHIELD       6u
 #define XGPU_SCENERY_COV_METAL              7u
 
-/* Type-32 RAV Covenant Ghost R7 profiles (family 15u, matching lt/vehicle_ghost.glsl) */
-#define XGPU_SCENERY_GHOST_PROFILE_BASE     8u
-#define XGPU_SCENERY_GHOST_HULL             8u
-#define XGPU_SCENERY_GHOST_SELF_ILLUM       9u
-#define XGPU_SCENERY_GHOST_DIFFUSE_SHINE    10u
+/* Type-32 RAV Covenant Ghost R7 profiles (family 16u, matching lt/vehicle_ghost.glsl) */
+#define XGPU_SCENERY_GHOST_HULL             0u
+#define XGPU_SCENERY_GHOST_SELF_ILLUM       1u
+#define XGPU_SCENERY_GHOST_DIFFUSE_SHINE    2u
+
+/* Pickups: Health Pack R3 + Active Camouflage + Overshield (family 17u, lt/scenery_pickups.glsl) */
+#define XGPU_SCENERY_PICKUP_HEALTH_PACK     0u
+#define XGPU_SCENERY_PICKUP_CAMO_CORE       1u
+#define XGPU_SCENERY_PICKUP_CAMO_GLASS      2u
+#define XGPU_SCENERY_PICKUP_CAMO_EDGE       3u
+#define XGPU_SCENERY_PICKUP_SHIELD_CORE     4u
+#define XGPU_SCENERY_PICKUP_SHIELD_GLASS    5u
+#define XGPU_SCENERY_PICKUP_SHIELD_EDGE     6u
+
+/* Type-26 GSA Covenant Banshee R3 profiles (family 18u, lt/vehicle_banshee.glsl) */
+#define XGPU_SCENERY_BANSHEE_HULL           0u
+#define XGPU_SCENERY_BANSHEE_BURNED         7u
+
+/* Type-25 Covenant Wraith R4 profiles (family 19u, lt/vehicle_wraith.glsl) */
+#define XGPU_SCENERY_WRAITH_SHINY           0u
+#define XGPU_SCENERY_WRAITH_DIFFUSE         1u
+
+/* Type-26 ASG Covenant Shade Turret R5 profiles (family 20u, lt/vehicle_shade.glsl) */
+#define XGPU_SCENERY_SHADE_BASE             0u
+#define XGPU_SCENERY_SHADE_WEAPON           1u
+#define XGPU_SCENERY_SHADE_BEAM             2u
 
 /* Standalone double-precision port of tools/rock_study/contact.py::contact().
  * rock_tris_xyz:   rock_tri_count * 9 floats (world-space triangles)

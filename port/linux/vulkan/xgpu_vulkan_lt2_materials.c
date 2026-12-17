@@ -94,10 +94,10 @@ must match lt/lt2_material.glsl's PT_MAT_WORD_* and PT_MAT_FLAG_* exactly) */
 #define PT_MAT_FLAG_HAS_CUBE_TINT       (1u << 7u)
 #define PT_MAT_FLAG_HAS_SPEC_TINT       (1u << 8u)
 #define PT_MAT_FLAG_IS_CONDUCTOR        (1u << 9u)
-#define PT_MAT_SCENERY_FAMILY_SHIFT     10u
-#define PT_MAT_SCENERY_FAMILY_MASK      15u
-#define PT_MAT_SCENERY_PROFILE_SHIFT    14u
-#define PT_MAT_SCENERY_PROFILE_MASK     15u
+#define PT_MAT_SCENERY_FAMILY_SHIFT     XGPU_SCENERY_FAMILY_SHIFT
+#define PT_MAT_SCENERY_FAMILY_MASK      XGPU_SCENERY_FAMILY_MASK
+#define PT_MAT_SCENERY_PROFILE_SHIFT    XGPU_SCENERY_PROFILE_SHIFT
+#define PT_MAT_SCENERY_PROFILE_MASK     XGPU_SCENERY_PROFILE_MASK
 
 /* (HIT_EVALS class/flag bits, matching lt/lt2_pt_material.glsl) */
 #define PT_MAT_EVAL_CLASS_ENVIRONMENT    1u
@@ -149,7 +149,7 @@ static struct
 	uint64_t cube_version[XGPU_WORLD_RT_TEXTURES];
 	float cube_r[XGPU_WORLD_RT_TEXTURES];
 	uint32_t cube_tint[XGPU_WORLD_RT_TEXTURES];
-	/* Scenery / FP weapon family & profile classification (bits 10..15 of PT_MAT_WORD_FLAGS) */
+	/* Scenery / FP weapon family & profile classification (bits 16..27 of PT_MAT_WORD_FLAGS) */
 	uint8_t scenery_family[MATERIALS_MOST];
 	uint8_t scenery_profile[MATERIALS_MOST];
 	uint32_t map_biome;
