@@ -3655,15 +3655,32 @@ static int uniforms_update(const struct stream_pipeline *entry, int upload_const
 	uint32_t blood_decal_code = 0;
 	/* (the constant depth bias, reversed depth's: the pipeline's and the
 	dynamic state's; for non-biased blended LESSEQUAL non-depth-writing draws,
-	add a 2-ULP D24 tie-breaker so coplanar transparent strips/overlays do not
-	Z-fight on D32_SFLOAT reversed-Z where Xbox's D24_UNORM quantized equal) */
-	float depth_bias = XGPU_VULKAN_REVERSED_DEPTH && stream.definition ?
-		(stream.definition->key.depth_bias ?
-			xgpu_reversed_depth_bias(1, stream.dynamic.depth_bias[1]) :
-			(!stream.definition->key.depth_write && stream.definition->key.depth_test &&
-				stream.definition->key.depth_function == XGPU_COMPARE_LESS_EQUAL &&
-				(stream.definition->key.blend || XGPU_HDR_SHADER_BLENDS(stream.definition->key.pixel.hdr)) ?
-				xgpu_reversed_depth_bias(1, -2.0f) : 0.0f)) : 0.0f;
+	add a tie-breaker so coplanar decals & transparent strips do not Z-fight or
+	trigger 8x8 coarse-Z tile rejection against Mode 2 VisBuf depth where
+	lt2_visbuf.vert's CPU vk_rows rounds by a few ULPs from D3D8 projection) */
+	float depth_bias = 0.0f;
+	if (XGPU_VULKAN_REVERSED_DEPTH && stream.definition)
+	{
+		int visbuf_primary = xgpu_vulkan_lt2_primary_mode() != 0;
+		float raw_bias = stream.definition->key.depth_bias ? stream.dynamic.depth_bias[1] : 0.0f;
+
+		if (decal.drawing && visbuf_primary)
+		{
+			if (raw_bias > -64.0f)
+				raw_bias = -64.0f;
+			depth_bias = xgpu_reversed_depth_bias(1, raw_bias);
+		}
+		else if (stream.definition->key.depth_bias)
+		{
+			depth_bias = xgpu_reversed_depth_bias(1, raw_bias);
+		}
+		else if (!stream.definition->key.depth_write && stream.definition->key.depth_test &&
+			stream.definition->key.depth_function == XGPU_COMPARE_LESS_EQUAL &&
+			(stream.definition->key.blend || XGPU_HDR_SHADER_BLENDS(stream.definition->key.pixel.hdr)))
+		{
+			depth_bias = xgpu_reversed_depth_bias(1, visbuf_primary ? -32.0f : -2.0f);
+		}
+	}
 
 	if (is_sky_draw && stream.uniforms.material[0] >= 16384.0f &&
 		(((uint32_t)(stream.uniforms.material[0] + 0.5f)) & 0x4000u) != 0u)
