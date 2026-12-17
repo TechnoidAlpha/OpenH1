@@ -50,6 +50,8 @@ A pod's crate and effects are every machine's own, at the same ticks.
 
 #include <math.h>
 
+void platform_log(char const *format, ...);
+
 /* ---------- the loot table */
 
 struct royale_loot_kind_definition
