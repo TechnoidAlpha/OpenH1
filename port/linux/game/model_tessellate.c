@@ -54,6 +54,7 @@ tires and Scorpion 3D track cleats are preserved untouched):
 #include "scenery_scorpion.h"
 #include "scenery_jackal.h"
 #include "scenery_covenant.h"
+#include "scenery_ghost.h"
 
 #include <float.h>
 #include <math.h>
@@ -89,6 +90,7 @@ enum
 	_mtess_target_scenery_covenant = 7,
 	_mtess_target_pelican = 8,
 	_mtess_target_actor_jackal = 9,
+	_mtess_target_scenery_ghost = 10,
 	_mtess_frag_role_none = 0,
 	_mtess_frag_role_body = 1,
 	_mtess_frag_role_upper = 2,
@@ -453,6 +455,11 @@ static int classify_target_model(char const *name)
 	if (scenery_jackal_r4_enabled() && scenery_jackal_is_model(folded))
 	{
 		return _mtess_target_actor_jackal;
+	}
+
+	if (scenery_ghost_r7_enabled() && scenery_ghost_is_model(folded))
+	{
+		return _mtess_target_scenery_ghost;
 	}
 
 	if (frag_grenade_r2_enabled() &&
@@ -5263,6 +5270,40 @@ static boolean process_scenery_scorpion_part(
 	return ok;
 }
 
+static boolean process_scenery_ghost_part(
+	struct mtess_model_geometry_part *part,
+	int part_role,
+	int lod_slot,
+	float uv_su,
+	float uv_sv,
+	long *out_old_tris,
+	long *out_new_tris)
+{
+	struct model_vertex_uncompressed *orig_verts = NULL, *ref_verts = NULL;
+	unsigned short *orig_tris = NULL, *ref_tris = NULL;
+	long orig_vcount = 0, orig_tcount = 0, ref_vcount = 0, ref_tcount = 0;
+	short orig_vtype = 0;
+	boolean ok = FALSE;
+
+	if (!mtess_unpack_part_uncompressed(part, &orig_verts, &orig_vcount, &orig_tris, &orig_tcount, &orig_vtype))
+		return FALSE;
+	if (scenery_ghost_refine_part(orig_verts, orig_vcount, orig_tris, orig_tcount,
+			uv_su, uv_sv, part_role, lod_slot, &ref_verts, &ref_vcount, &ref_tris, &ref_tcount))
+	{
+		if (mtess_replace_part_buffers(part, orig_vtype, ref_verts, ref_vcount, ref_tris, ref_tcount, "scenery_ghost"))
+		{
+			if (out_old_tris) *out_old_tris = orig_tcount;
+			if (out_new_tris) *out_new_tris = ref_tcount;
+			ok = TRUE;
+		}
+	}
+	safe_free(ref_tris);
+	safe_free(ref_verts);
+	safe_free(orig_tris);
+	safe_free(orig_verts);
+	return ok;
+}
+
 static boolean process_scenery_jackal_part(
 	struct mtess_model_geometry_part *part,
 	int part_role,
@@ -5506,6 +5547,9 @@ void model_tessellate_tags_loaded(void)
 	long jackal_parts = 0;
 	long jackal_old_tris = 0;
 	long jackal_new_tris = 0;
+	long ghost_parts = 0;
+	long ghost_old_tris = 0;
+	long ghost_new_tris = 0;
 	long shotgun_profile_verts = 0;
 	long pistol_profile_verts = 0;
 	long launcher_profile_verts = 0;
@@ -5528,6 +5572,7 @@ void model_tessellate_tags_loaded(void)
 		int shader_pelican_role[MAXIMUM_SHADERS_PER_MODEL];
 		int shader_scorpion_role[MAXIMUM_SHADERS_PER_MODEL];
 		int shader_jackal_role[MAXIMUM_SHADERS_PER_MODEL];
+		int shader_ghost_role[MAXIMUM_SHADERS_PER_MODEL];
 		boolean shader_warthog_hull[MAXIMUM_SHADERS_PER_MODEL];
 		char folded_model[256];
 		boolean model_had_smoothed = FALSE;
@@ -5590,6 +5635,7 @@ void model_tessellate_tags_loaded(void)
 			shader_pelican_role[s_idx] = SCENERY_PELICAN_PART_NONE;
 			shader_scorpion_role[s_idx] = SCENERY_SCORPION_PART_NONE;
 			shader_jackal_role[s_idx] = SCENERY_JACKAL_PART_NONE;
+			shader_ghost_role[s_idx] = SCENERY_GHOST_PART_NONE;
 			shader_warthog_hull[s_idx] = FALSE;
 			if (!sref)
 			{
@@ -5680,6 +5726,15 @@ void model_tessellate_tags_loaded(void)
 				}
 			}
 
+			if (target_kind == _mtess_target_scenery_ghost)
+			{
+				int grole = scenery_ghost_classify_shader(sname);
+
+				shader_ghost_role[s_idx] = grole;
+				if (grole == SCENERY_GHOST_PART_NONE)
+					shader_skip[s_idx] = TRUE;
+			}
+
 			if (target_kind == _mtess_target_vehicle && sname)
 			{
 				if (is_warthog_r8_model && scenery_warthog_is_hull_shader(sname))
@@ -5694,6 +5749,7 @@ void model_tessellate_tags_loaded(void)
 				target_kind != _mtess_target_scenery_covenant &&
 				target_kind != _mtess_target_pelican &&
 				target_kind != _mtess_target_actor_jackal &&
+				target_kind != _mtess_target_scenery_ghost &&
 				target_kind != _mtess_target_frag_grenade &&
 				shader_name_should_skip(sname))
 			{
@@ -5917,6 +5973,21 @@ void model_tessellate_tags_loaded(void)
 								jackal_new_tris += new_tris;
 							}
 						}
+						else if (target_kind == _mtess_target_scenery_ghost)
+						{
+							float uv_su = (model->base_map_scale.i > 1e-6f || model->base_map_scale.i < -1e-6f)
+								? (float)model->base_map_scale.i : 1.0f;
+							float uv_sv = (model->base_map_scale.j > 1e-6f || model->base_map_scale.j < -1e-6f)
+								? (float)model->base_map_scale.j : 1.0f;
+
+							if (process_scenery_ghost_part(part, shader_ghost_role[part->shader_index],
+									(int)lod_slot, uv_su, uv_sv, &old_tris, &new_tris))
+							{
+								ghost_parts++;
+								ghost_old_tris += old_tris;
+								ghost_new_tris += new_tris;
+							}
+						}
 						else if (target_kind == _mtess_target_vehicle &&
 							shader_scorpion_role[part->shader_index] == SCENERY_SCORPION_PART_HULL_REFLECTIVE)
 						{
@@ -6008,6 +6079,11 @@ void model_tessellate_tags_loaded(void)
 	{
 		platform_log("scenery_jackal: refined %ld Jackal R4 parts (%ld -> %ld tris)",
 			jackal_parts, jackal_old_tris, jackal_new_tris);
+	}
+	if (ghost_parts > 0)
+	{
+		platform_log("scenery_ghost: refined %ld Ghost R7 parts (%ld -> %ld tris)",
+			ghost_parts, ghost_old_tris, ghost_new_tris);
 	}
 }
 

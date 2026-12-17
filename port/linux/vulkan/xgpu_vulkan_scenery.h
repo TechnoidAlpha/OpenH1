@@ -28,6 +28,9 @@ finishes (lt/fp_weapon_finish.glsl).
 #define XGPU_SCENERY_FAMILY_SCORPION     13u
 #define XGPU_SCENERY_FAMILY_JACKAL       14u
 #define XGPU_SCENERY_FAMILY_COV_SCENERY  15u
+/* PT_MAT_SCENERY_FAMILY_MASK is 4-bit (0..15) in PT_MAT_WORD_FLAGS & pt_flags,
+ * so Type-32 Ghost R7 shares the Covenant family slot (15u) at profile >= 8u. */
+#define XGPU_SCENERY_FAMILY_GHOST        XGPU_SCENERY_FAMILY_COV_SCENERY
 
 /* Rock biome profiles (matching lt/scenery_rock.glsl) */
 #define XGPU_SCENERY_ROCK_BEACH          0u
@@ -100,6 +103,12 @@ finishes (lt/fp_weapon_finish.glsl).
 #define XGPU_SCENERY_COV_FIELD_SHELL        5u
 #define XGPU_SCENERY_COV_FIELD_SHIELD       6u
 #define XGPU_SCENERY_COV_METAL              7u
+
+/* Type-32 RAV Covenant Ghost R7 profiles (family 15u, matching lt/vehicle_ghost.glsl) */
+#define XGPU_SCENERY_GHOST_PROFILE_BASE     8u
+#define XGPU_SCENERY_GHOST_HULL             8u
+#define XGPU_SCENERY_GHOST_SELF_ILLUM       9u
+#define XGPU_SCENERY_GHOST_DIFFUSE_SHINE    10u
 
 /* Standalone double-precision port of tools/rock_study/contact.py::contact().
  * rock_tris_xyz:   rock_tri_count * 9 floats (world-space triangles)

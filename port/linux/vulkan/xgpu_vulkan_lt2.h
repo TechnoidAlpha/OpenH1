@@ -316,6 +316,7 @@ enum
 	LT2_IMAGE_SKY_ENV_RAW = 110,       /* 1024x1024 RGBA16F raw captured celestials+scenery octahedral map */
 	LT2_IMAGE_SKY_CLOUD_NOISE = 111,   /* 512x512 RGBA8 64^3 Nubis Perlin-Worley 3D noise slice atlas */
 	LT2_IMAGE_SKY_CLOUDS_HIST = 112,   /* half-res RGBA16F previous-frame temporal cloud history */
+	LT2_IMAGE_PT_VOLUME = 113,         /* full-res RGBA16F pre-DLSS-RR stochastic volumetric fog (rgb, T) */
 	LT2_IMAGES = 114
 };
 /* the buffer slots: 0 the frame lane's, then each lane's own */
@@ -743,6 +744,9 @@ world-locked 128x128x16 RGBA16F fluid/density simulation active on planar-fog ma
 (HALO_INTERACTIVE_FOG, default ON unless "0"; 0.00 ms on non-planar maps). */
 int xgpu_vulkan_lt2_fog_sim_step(struct xgpu_vulkan_lt2_frame *frame);
 struct xgpu_vulkan_image *xgpu_vulkan_lt2_fog_sim_image(void);
+int xgpu_vulkan_lt2_pt_volume_draw(struct xgpu_vulkan_lt2_frame *frame, int has_sharc);
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_pt_volume_image(void);
+int xgpu_vulkan_lt2_pt_volume_drawn(void);
 void xgpu_vulkan_lt2_fog_sim_shutdown(void);
 /* optional scene color storage target for fused pure-PT compose inside lt2_pt_wf_reuse.comp */
 void xgpu_vulkan_lt2_compose_target(struct xgpu_vulkan_image *into, int clear);

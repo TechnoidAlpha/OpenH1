@@ -422,6 +422,19 @@ uint32_t xgpu_vulkan_scenery_classify_shader(const char *name, uint32_t map_biom
 			strcmp(folded, "vehicles/scorpion/shaders/treads") == 0)
 			{ if (out_profile) *out_profile = XGPU_SCENERY_SCORPION_TREAD; return XGPU_SCENERY_FAMILY_SCORPION; }
 	}
+	if (strncmp(folded, "vehicles/ghost/shaders/", 23) == 0)
+	{
+		const char *leaf = folded + 23;
+
+		if (!scenery_env_enabled("HALO_VEHICLE_GHOST_R7"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (strcmp(leaf, "ghost hull metal") == 0)
+			{ if (out_profile) *out_profile = XGPU_SCENERY_GHOST_HULL; return XGPU_SCENERY_FAMILY_GHOST; }
+		if (strcmp(leaf, "ghost self illuminated") == 0)
+			{ if (out_profile) *out_profile = XGPU_SCENERY_GHOST_SELF_ILLUM; return XGPU_SCENERY_FAMILY_GHOST; }
+		if (strcmp(leaf, "ghost hull diffuse shine") == 0)
+			{ if (out_profile) *out_profile = XGPU_SCENERY_GHOST_DIFFUSE_SHINE; return XGPU_SCENERY_FAMILY_GHOST; }
+	}
 	if (strncmp(folded, "characters/jackal/shaders/", 26) == 0)
 	{
 		const char *leaf = folded + 26;

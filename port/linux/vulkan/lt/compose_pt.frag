@@ -11,7 +11,6 @@
 #include "camera.glsl"
 #include "fog.glsl"
 #include "pt_display.glsl"
-#include "lt2_fog_sim.glsl"
 
 layout(set = 0, binding = 1, std140) uniform Pass
 {
@@ -32,7 +31,7 @@ layout(set = 1, binding = 6) uniform sampler2D decals;
 
 layout(set = 3, binding = 10) uniform sampler2D lt2_read_light;
 layout(set = 3, binding = 12) uniform sampler2D lt_grid;
-layout(set = 3, binding = 22) uniform sampler2D lt2_read_fog_sim;
+layout(set = 3, binding = 22) uniform sampler2D lt2_read_pt_volume;
 layout(set = 3, binding = 23) uniform sampler2D lt2_read_air;
 layout(set = 3, binding = 24) uniform sampler2D lt2_read_meta;
 
@@ -105,17 +104,18 @@ vec3 pt_fogged_linear(ivec2 pixel, uvec4 words, vec3 linear, vec3 air)
     vec4 open_dom = texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL + 3, last), 0);
     vec3 atm_col = texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL + 5, last), 0).rgb;
     vec3 pln_col = texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL + 6, last), 0).rgb;
-    if (fog.planar.y > 1.0e-5 && textureSize(lt2_read_fog_sim, 0).y == FOG_SIM_TEX_H)
+    ivec2 vol_sz = textureSize(lt2_read_pt_volume, 0);
+    if (fog.planar.y > 1.0e-5 && vol_sz.x > 1)
     {
-        vec3 fog_ratio = pt_fog_light_ratio(z);
-        float T_pln;
-        vec3 S_pln;
-        fog_sim_integrate_s2d(lt2_read_fog_sim, lt_grid, gl_FragCoord.xy, eye, p, z,
-            fog.plane, fog.atmospheric, fog.planar.xy, pln_col, open_dom.rgb, fog_ratio, T_pln, S_pln);
+        vec4 pt_vol = texelFetch(lt2_read_pt_volume, clamp(pixel, ivec2(0), vol_sz - 1), 0);
+        float T_pln = clamp(pt_vol.a, 0.0, 1.0);
+        vec3 S_pln = max(pt_vol.rgb, vec3(0.0));
         float f_a = fog_coverage(fog, eye, p, z).x;
         float e_a = fog_eye_share(fog, eye, open_dom.w);
         float transmittance = (1.0 - f_a) * T_pln;
-        vec3 S_atm = atm_col * (f_a * (1.0 - (1.0 - e_a) * (1.0 - T_pln))) * fog_ratio;
+        vec3 S_atm = f_a > 1.0e-5
+            ? (atm_col * (f_a * (1.0 - (1.0 - e_a) * (1.0 - T_pln))) * pt_fog_light_ratio(z))
+            : vec3(0.0);
         vec3 scattered = max(S_atm + S_pln * (1.0 - e_a * f_a) + air, vec3(0.0));
         return transmittance * seen + scattered;
     }

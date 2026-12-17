@@ -67,6 +67,8 @@
 #define PT_MAT_SCENERY_FAMILY_SCORPION  13u
 #define PT_MAT_SCENERY_FAMILY_JACKAL    14u
 #define PT_MAT_SCENERY_FAMILY_COV_SCENERY 15u
+#define PT_MAT_SCENERY_FAMILY_GHOST     15u
+#define PT_MAT_SCENERY_GHOST_PROFILE_BASE 8
 
 bool lt2_material_specular_tint(uint material, out vec3 tint)
 {

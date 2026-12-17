@@ -60,15 +60,13 @@ vec4 lt2_volume_at(ivec2 pixel)
         scattered += w.x * w.y * w.z * texelFetch(lt2_float[LT2_VOLUME_GRID],
             ivec2(2 * LT2_VOLUME_W + c.x, c.z * LT2_VOLUME_H + c.y), 0).rgb;
     }
-    if (fog.planar.y > 1.0e-5 && lt2_fog_sim_active())
+    if (fog.planar.y > 1.0e-5 && lt2_pt_volume_active())
     {
+        vec4 pt_vol = lt2_fetch(LT2_IMAGE_PT_VOLUME, pixel);
+        float T_pln = clamp(pt_vol.a, 0.0, 1.0);
+        vec3 S_pln = max(pt_vol.rgb, vec3(0.0));
         vec4 open_dom = texelFetch(lt2_float[LT2_VOLUME_GRID], ivec2(LT2_VOLUME_FOG_TEXEL + 3, last), 0);
         vec3 atm_col = texelFetch(lt2_float[LT2_VOLUME_GRID], ivec2(LT2_VOLUME_FOG_TEXEL + 5, last), 0).rgb;
-        vec3 pln_col = texelFetch(lt2_float[LT2_VOLUME_GRID], ivec2(LT2_VOLUME_FOG_TEXEL + 6, last), 0).rgb;
-        float T_pln;
-        vec3 S_pln;
-        lt2_fog_sim_integrate(LT2_VOLUME_GRID, pixel, eye, p, z, fog.plane, fog.atmospheric, fog.planar.xy,
-            pln_col, open_dom.rgb, max(scattered, vec3(0.0)), T_pln, S_pln);
         float f_a = fog_coverage(fog, eye, p, z).x;
         float e_a = fog_eye_share(fog, eye, open_dom.w);
         float T_tot = (1.0 - f_a) * T_pln;

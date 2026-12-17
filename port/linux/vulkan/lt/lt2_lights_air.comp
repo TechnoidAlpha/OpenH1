@@ -40,7 +40,6 @@
 #include "lt2_lights.glsl"
 #include "lt2_direct.glsl"
 #include "lt2_movers.glsl"
-#include "lt2_fog_sim.glsl"
 
 layout(local_size_x = 64) in;
 
@@ -1064,15 +1063,6 @@ void main()
     float lamps_dyn = 0.0;
     if (SPEC_HAS_DYNAMIC)
     {
-        bool fog_sim_on = lt2_fog_sim_active();
-        float fog_sim_rho = 0.0;
-        if (fog_sim_on && z < 26.0)
-        {
-            FogSimMeta fm = lt2_fog_sim_load_meta(LT2_IMAGE_FOG_SIM);
-            if (fm.active_strength > 0.5)
-                fog_sim_rho = lt2_fog_sim_density(fm, p);
-        }
-        int fog_dyn_shadowed = 0;
         float far_dyn_fade = 1.0 - smoothstep(14.0, 42.0, z);
         uvec2 range = (far_dyn_fade > 1.0e-4 || z < 24.0) ? lt2_lights_at(p) : uvec2(0u);
         if (range.y > 0u)
@@ -1098,22 +1088,15 @@ void main()
             vec3 d = to * inversesqrt(d2);
             vec3 power = lt2_light_unshadowed(l, m, from, p, d, d);
             if (!is_fp_light)
-                power *= (fog_sim_rho > 0.08) ? max(far_dyn_fade, 0.75) : far_dyn_fade;
+                power *= far_dyn_fade;
             // In pure PT, shadow the player's flashlight in the air grid so snow/smoke behind
-            // walls and pillars does not catch the flashlight beam. Also shadow bright nearby
-            // combat lights (grenade explosions, plasma blasts) inside active interactive floor
-            // fog so swirling cloud walls receive true occluded volumetric light.
-            float p_lum = lt2_luminance(power);
-            bool shadow_fp = (SPEC_PURE_PT || (own.air.y & 1u) != 0u) && is_fp_light && p_lum > 0.005;
-            bool shadow_fog_blast = !shadow_fp && fog_sim_rho > 0.08 && fog_dyn_shadowed < 2 &&
-                p_lum > 0.12 && d2 < 324.0;
-            if (shadow_fp || shadow_fog_blast)
+            // walls and pillars does not catch the flashlight beam.
+            if ((SPEC_PURE_PT || (own.air.y & 1u) != 0u) && is_fp_light &&
+                lt2_luminance(power) > 0.005)
             {
                 float dist = sqrt(d2);
                 if (dist > 0.1)
                     power *= lt2_through(p, d, dist - 0.05, LT2_MASK_SHADOW, uvec3(LT2_SKIP_NONE));
-                if (shadow_fog_blast)
-                    fog_dyn_shadowed++;
             }
             air_add(e0_dyn, e1_dyn, power, d);
             lamps_dyn += 0.25 * lt2_luminance(max(power, vec3(0.0)));

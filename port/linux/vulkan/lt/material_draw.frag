@@ -196,6 +196,7 @@ vec4 klass;
 #include "vehicle_scorpion.glsl"
 #include "actor_jackal.glsl"
 #include "scenery_covenant.glsl"
+#include "vehicle_ghost.glsl"
 #elif !defined(MODEL) && defined(PT_NATIVE)
 #include "terrain_pbr.glsl"
 #endif
@@ -1190,6 +1191,24 @@ void main()
             pt_native_pack_outputs(pt_mdl_face, jk_n, jk_r, jk_f0, jk_f90,
                 owner_u, pt_mdl_gz_key, draw.world_ao.w != 0.0, false,
                 pt_toksvig_add_a2(jk_n), motion_word());
+        }
+        else if (sc_fam == 15u && sc_prof >= GHOST_PROFILE_BASE)
+        {
+            vec3 dpx = dFdx(world_position), dpy = dFdy(world_position);
+            vec2 dux = dFdx(uv), duy = dFdy(uv);
+            vec3 gh_T, gh_B;
+            ghost_tangent_basis(pt_mdl_face, dpx, dpy, dux, duy, gh_T, gh_B);
+            vec3 gh_V = normalize(world_block.grid0.xyz - world_position);
+            vec3 gh_diff, gh_em, gh_n, gh_f0, gh_f90;
+            float gh_r;
+            ghost_pbr_eval(2, sc_prof, uv, dux, duy, b0.rgb, b2.rgb, m.emission,
+                pt_mdl_face, pt_mdl_shaded, gh_V, gh_T, gh_B,
+                gh_diff, gh_em, gh_n, gh_r, gh_f0, gh_f90);
+            diffuse_albedo = vec4(gh_diff, any(greaterThan(gh_em, vec3(0.0))) ? 1.0 : 0.75);
+            emission = vec4(gh_em, 1.0);
+            pt_native_pack_outputs(pt_mdl_face, gh_n, gh_r, gh_f0, gh_f90,
+                owner_u, pt_mdl_gz_key, draw.world_ao.w != 0.0, false,
+                pt_toksvig_add_a2(gh_n), motion_word());
         }
         else if (sc_fam == 15u)
         {

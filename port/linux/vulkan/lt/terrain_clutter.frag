@@ -138,18 +138,47 @@ void main()
 
     if (is_grass)
     {
-        // Curved grass blades & dry straw: per-vertex color already encodes root-to-tip ramp
-        // and Astra grass.py dry straw tinting; keep vibrant backlit chlorophyll sheen (0.44..0.54)
-        // and slightly more matte dry straw without ever crushing roots dark.
+        // Curved grass blades & Astra straw-strawland sun-cured dry straw:
+        //   v_uv.x          = root-to-tip height t [0..1]
+        //   v_uv.y          = per-blade Astra grass.py dry straw weight [0..1]
+        //   v_color_kind.a  = per-instance border / moisture / boulder-collar dryness [0..1]
         float h = clamp(v_uv.x, 0.0, 1.0);
-        float dry_f = clamp(max(v_uv.y, v_color_kind.a * 0.55), 0.0, 1.0);
-        float tip_lift = mix(0.96, 1.15, smoothstep(0.12, 0.95, h));
-        vec3 sun_tint = mix(vec3(0.96, 1.00, 0.92), vec3(1.06, 1.04, 0.90), h);
-        albedo = clamp(albedo * tip_lift * sun_tint, vec3(0.014), vec3(0.94));
+        float blade_dry = clamp(v_uv.y, 0.0, 1.0);
+        float inst_dry = clamp(v_color_kind.a, 0.0, 1.0);
+
+        // Smoothly cure remaining green blades inside dry borders / boulder collars toward
+        // Astra's sun-bleached golden straw (sRGB [0.885, 0.717, 0.366] -> linear [0.45, 0.288, 0.068])
+        // without double-tinting blades already cured in the prototype.
+        float extra_dry = max(0.0, inst_dry - blade_dry) * smoothstep(0.06, 0.85, inst_dry);
+        float cure_w = clamp(extra_dry * mix(0.54, 1.0, h), 0.0, 0.90);
+        if (cure_w > 0.001)
+        {
+            float st_var = clutter_noise3(v_world_pos * 18.0);
+            float st_hue = clutter_noise3(v_world_pos * 42.0 + vec3(7.3, -4.1, 2.9));
+            float st_val = 0.86 + 0.24 * (0.5 + 0.5 * st_var);
+            vec3 straw_col = (vec3(0.45, 0.288, 0.068) + st_hue * vec3(0.042, 0.046, 0.028)) * st_val;
+            straw_col *= mix(0.42, 1.24, h);
+            albedo = mix(albedo, straw_col, cure_w);
+        }
+
+        float dry_total = clamp(max(blade_dry, inst_dry * 0.92), 0.0, 1.0);
+        float tip_lift = mix(
+            mix(0.96, 1.15, smoothstep(0.12, 0.95, h)),
+            mix(0.94, 1.08, smoothstep(0.12, 0.95, h)),
+            dry_total);
+        // Live blades keep vibrant emerald backlit chlorophyll glow; dry straw shifts warmer/ochre so
+        // thin-blade backlit sun scattering (pt_di_core.glsl) reads as warm golden amber, never neon green.
+        vec3 live_tint = mix(vec3(0.96, 1.00, 0.92), vec3(1.06, 1.04, 0.90), h);
+        vec3 dry_tint = mix(vec3(1.03, 0.94, 0.82), vec3(1.10, 0.97, 0.80), h);
+        vec3 sun_tint = mix(live_tint, dry_tint, dry_total);
+        albedo = clamp(albedo * tip_lift * sun_tint, vec3(0.014), vec3(0.92));
+
+        // Waxy live chlorophyll (0.44..0.54) vs drier fibrous matte sun-cured straw (0.66..0.76)
         float green_r = mix(0.54, 0.44, h);
-        roughness = mix(green_r, 0.62, dry_f * 0.55);
-        f0 = vec3(0.030);
-        f90 = vec3(0.36);
+        float straw_r = mix(0.76, 0.66, h);
+        roughness = mix(green_r, straw_r, dry_total);
+        f0 = vec3(mix(0.030, 0.020, dry_total));
+        f90 = vec3(mix(0.38, 0.28, dry_total));
     }
     else if (is_shell)
     {

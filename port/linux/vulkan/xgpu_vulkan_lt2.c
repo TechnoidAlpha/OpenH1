@@ -5458,6 +5458,10 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			lt2.prev_volume_sun = lt2.light_read.reads[7] != NULL;
 		}
 
+		/* Pre-DLSS-RR stochastic volumetric floor fog path tracer (lt2_pt_volume.comp):
+		 * 0.00 ms no-op on non-planar maps; writes (S, T) to LT2_IMAGE_PT_VOLUME before compose. */
+		(void)xgpu_vulkan_lt2_pt_volume_draw(frame, use_sharc && pt.sharc != NULL);
+
 		/* Keep the independent temporal reservoirs for the next frame. Feeding
 		 * spatial winners back counts copies of the same path as new samples. */
 		if (use_half_resolve)
@@ -6275,7 +6279,9 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 							sizeof(param2), sizeof(param2));
 				}
 			}
-			lt2.light_read.reads[6] = xgpu_vulkan_lt2_fog_sim_image();
+			if (!xgpu_vulkan_lt2_pt_volume_drawn())
+				(void)xgpu_vulkan_lt2_pt_volume_draw(&frame, pt.sharc_valid && pt.sharc != NULL);
+			lt2.light_read.reads[6] = xgpu_vulkan_lt2_pt_volume_image();
 			if (pt.logged_width != frame.width || pt.logged_height != frame.height ||
 				pt.logged_full_width != frame.full_width || pt.logged_full_height != frame.full_height)
 			{
@@ -6321,7 +6327,6 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 				lt2_air_kept_internal.images[LT2_IMAGE_PREVIOUS_INPUTS] = internal.images[LT2_IMAGE_PREVIOUS_INPUTS];
 				lt2_air_kept_internal.images[LT2_IMAGE_LIGHTS] = internal.images[LT2_IMAGE_LIGHTS];
 				lt2_air_kept_internal.images[LT2_IMAGE_OWN_LIGHTS] = internal.images[LT2_IMAGE_OWN_LIGHTS];
-				lt2_air_kept_internal.images[LT2_IMAGE_FOG_SIM] = internal.images[LT2_IMAGE_FOG_SIM];
 				lt2_air_kept_internal.buffers[LT2_BUFFER_OWN_LIGHTS + 2] = internal.buffers[LT2_BUFFER_OWN_LIGHTS + 2];
 				lt2_air_kept_internal.buffers[LT2_BUFFER_OWN_EFFECTS + 0] = internal.buffers[LT2_BUFFER_OWN_EFFECTS + 0];
 				lt2_air_kept_internal.buffers[LT2_BUFFER_OWN_EFFECTS + 1] = internal.buffers[LT2_BUFFER_OWN_EFFECTS + 1];

@@ -438,36 +438,49 @@ vec4 terr_beach_chips(vec2 xy_wu, float freq, float cover, float px, int seed, o
     return vec4(h_out, mineral, edge, hit);
 }
 
-// Smooth handoff between foreground 3D grass carpet (0-20m) and mid-far meadow hills (16-34m+)
+// Smooth handoff between foreground 3D grass carpet (0-20m) and mid-far meadow hills (22-44m+).
+// grass_biome: 0 = BEACH (b30 coastal turf), 1 = DESERT (Blood Gulch straw-strawland hills), 2 = FOREST (a30 lush emerald).
 void terr_eval_grass_carpet(vec2 p_m, vec2 pl_m, vec2 rq_wu, vec2 pom_ray_m,
                             float dist_m, float px, float px_m, float slope_fade, float view_fade,
-                            vec3 albedo, float grass_w, float soil_cavity, bool is_coastal,
+                            vec3 albedo, float grass_w, float soil_cavity, int grass_biome,
                             out vec3 out_col, out vec2 out_slope, out float out_rough,
                             out vec3 out_f0, out vec3 out_f90)
 {
+    bool is_desert = (grass_biome == 1);
+    bool is_forest = (grass_biome == 2);
+
     float vigor = clamp(0.49 + 0.58 * terr_val2(pl_m * vec2(2.20, 1.38))
                       + 0.34 * terr_val2(pl_m * 4.92)
                       + 0.18 * terr_val2(pl_m * 13.4), 0.0, 1.0);
-    float patch_dry = 0.62 * (0.5 + 0.5 * terr_val2(rq_wu * 2.94))
-                    + 0.38 * (0.5 + 0.5 * terr_val2(rq_wu * 11.9));
+    // Exact rotated-lattice dry patch field aligned 1:1 with xgpu_vulkan_terrain.c (0.68 & 2.45 wu^-1)
+    float patch_dry = 0.62 * (0.5 + 0.5 * terr_val2(rq_wu * 0.68))
+                    + 0.38 * (0.5 + 0.5 * terr_val2(rq_wu * 2.45));
+    float border_dry = 1.0 - smoothstep(0.08, 0.50, grass_w);
+    float soil_arid = smoothstep(0.62, 1.42, albedo.r / max(0.015, albedo.g));
 
     // Align handoff with unified hierarchical 3D grass (Tier 1 fades 15..24m, Tier 0 grows/shrinks 33.5..47.2m)
     // so rich dark humus sits under dense near carpet and brightens seamlessly into sunlit macro meadow hills.
     float far_turf = smoothstep(22.0, 44.0, dist_m);
 
     // 1. Foreground rich deep earthy olive root-thatch soil under 3D grass blades
+    //    (shifts seamlessly to warm sun-cured straw litter underneath Blood Gulch dry-border blades)
     vec3 fg_col = albedo;
     vec2 fg_slope = vec2(0.0);
     float fg_rough = 0.89;
     if (far_turf < 0.999)
     {
         float root_mottle = terr_val2(pl_m * 14.0) * 0.55 + terr_val2((TERR_SPIN * p_m) * 34.0) * 0.45;
-        vec3 humus_scale = is_coastal ? vec3(0.44, 0.58, 0.34) : vec3(0.48, 0.62, 0.35);
-        vec3 moss_earth = is_coastal ? vec3(0.034, 0.052, 0.022) : vec3(0.042, 0.056, 0.022);
+        vec3 humus_scale = is_desert ? vec3(0.48, 0.62, 0.35) : (is_forest ? vec3(0.40, 0.60, 0.30) : vec3(0.44, 0.58, 0.34));
+        vec3 moss_earth = is_desert ? vec3(0.042, 0.056, 0.022) : (is_forest ? vec3(0.028, 0.054, 0.018) : vec3(0.034, 0.052, 0.022));
         vec3 humus = mix(albedo * humus_scale, moss_earth, clamp(0.28 + 0.24 * vigor, 0.0, 0.56));
         float root_ao = clamp(0.76 + 0.22 * root_mottle, 0.54, 1.02) * mix(0.76, 1.0, soil_cavity);
-        float straw_fleck = smoothstep(0.32, 0.78, terr_val2(pl_m * vec2(22.0, 58.0))) * (1.0 - vigor) * 0.26;
-        fg_col = mix(humus * root_ao, vec3(0.22, 0.145, 0.042) * root_ao, straw_fleck);
+        float fg_dry = is_desert
+            ? clamp(border_dry * (0.62 + 0.38 * patch_dry) + (1.0 - vigor) * 0.32 * patch_dry, 0.0, 0.90)
+            : (is_forest ? 0.05 * (1.0 - vigor) : border_dry * 0.35);
+        float straw_fleck = smoothstep(0.28, 0.76, terr_val2(pl_m * vec2(22.0, 58.0))) *
+                            clamp((1.0 - vigor) * 0.26 + fg_dry * 0.42, 0.0, 0.65);
+        fg_col = mix(humus * root_ao, vec3(0.27, 0.178, 0.052) * root_ao, straw_fleck);
+        fg_col = mix(fg_col, vec3(0.24, 0.162, 0.050) * root_ao, fg_dry * 0.44);
 
         vec3 r_f1 = terr_field2_cubic(pl_m * TERR_M_TO_WU, 24.0, px);
         vec3 r_f2 = terr_field2_vec(pl_m * TERR_M_TO_WU, vec2(68.0, 155.0), px);
@@ -475,7 +488,8 @@ void terr_eval_grass_carpet(vec2 p_m, vec2 pl_m, vec2 rq_wu, vec2 pom_ray_m,
         fg_rough = clamp(0.88 - 0.04 * root_mottle, 0.82, 0.94);
     }
 
-    // 2. Mid-to-far lush olive-emerald & golden-straw meadow hills (zero nested POM beyond 18m)
+    // 2. Mid-to-far directional meadow hills aligned with Astra straw-strawland-0-159-0.webp
+    //    (zero nested POM beyond 18m; zero value/hue jump across 22..44m 3D blade handoff!)
     vec3 far_col = fg_col;
     vec2 far_slope = fg_slope;
     float far_rough = 0.74;
@@ -534,42 +548,53 @@ void terr_eval_grass_carpet(vec2 p_m, vec2 pl_m, vec2 rq_wu, vec2 pom_ray_m,
         float thatch_ao = clamp(mix(0.60, 1.20, smoothstep(0.18, 0.84, h_c))
                               * clamp(0.92 + 0.50 * (h_c - h_base), 0.72, 1.08), 0.48, 1.22);
 
-        // Analytical blade/clump grain + 2 world-space macro meadow wave bands surviving out to ~250m
-        // so distant Blood Gulch green hills look rich, textured, and wind-swept (earth6grass-0-0.webp).
+        // Analytical blade/clump grain + directional swept grass-stroke macro bands surviving out to ~250m
+        // so distant sunlit hills match straw-strawland-0-159-0.webp's directional meadow texture.
         vec2 pt_wu = pt_m * TERR_M_TO_WU;
         vec2 plt_wu = TERR_LAND_ROT * pt_wu;
-        vec3 g_macro = terr_field2_cubic(plt_wu, 1.8, px);
-        vec3 g_swell = terr_field2_vec(TERR_SPIN * pt_wu, vec2(4.2, 6.8), px);
-        vec3 g_clump = terr_field2_cubic(plt_wu, 12.0, px);
-        vec3 g_tuft  = terr_field2_vec(plt_wu, vec2(24.0, 52.0), px);
-        vec3 g_blade = terr_field2_vec(TERR_SPIN * pt_wu, vec2(140.0, 52.0), px);
-        far_slope += transpose(TERR_LAND_ROT) * (g_macro.yz * 0.11 + g_clump.yz * 0.11 + g_tuft.yz * vec2(0.09, 0.15))
-                   + transpose(TERR_SPIN) * (g_swell.yz * vec2(0.10, 0.12) + g_blade.yz * vec2(0.11, 0.055));
+        vec2 prt_wu = TERR_SPIN * pt_wu;
+        vec3 g_macro  = terr_field2_cubic(plt_wu, 1.8, px);
+        vec3 g_swell  = terr_field2_vec(prt_wu, vec2(4.2, 6.8), px);
+        vec3 g_stroke = terr_field2_vec(plt_wu, vec2(5.8, 19.5), px);
+        vec3 g_cross  = terr_field2_vec(prt_wu, vec2(17.5, 6.4), px);
+        vec3 g_clump  = terr_field2_cubic(plt_wu, 12.0, px);
+        vec3 g_tuft   = terr_field2_vec(plt_wu, vec2(24.0, 52.0), px);
+        vec3 g_blade  = terr_field2_vec(prt_wu, vec2(140.0, 52.0), px);
+        float dir_stroke = 0.62 * g_stroke.x + 0.38 * g_cross.x;
+        far_slope += transpose(TERR_LAND_ROT) * (g_macro.yz * 0.11 + g_stroke.yz * vec2(0.06, 0.12)
+                   + g_clump.yz * 0.10 + g_tuft.yz * vec2(0.09, 0.15))
+                   + transpose(TERR_SPIN) * (g_swell.yz * vec2(0.10, 0.12) + g_cross.yz * vec2(0.10, 0.05)
+                   + g_blade.yz * vec2(0.11, 0.055));
 
-        // Linear meadow olive-emerald + warm golden-tan dry straw tips
-        float dry_scale = is_coastal ? 0.58 : 1.0;
-        float dry_patch = smoothstep(0.14, 0.84, (1.0 - vigor) * 0.68 + 0.28 * (1.0 - grass_w)
-                                   + 0.40 * (patch_dry - 0.5) + 0.24 * g_macro.x + 0.22 * g_clump.x) * dry_scale;
-        float straw_tip = smoothstep(0.42, 0.85, h_c + 0.18 * g_swell.x + 0.20 * g_tuft.x + 0.16 * g_blade.x)
-                        * (0.24 + 0.76 * dry_patch);
+        // Biome-isolated straw-edged dry-border hue (Blood Gulch golden straw; a30 stays lush alpine emerald)
+        float dry_scale = is_desert ? 1.0 : (is_forest ? 0.16 : 0.48);
+        float border_scale = is_desert ? 0.88 : (is_forest ? 0.10 : 0.42);
+        float dry_patch = smoothstep(0.16, 0.84, (1.0 - vigor) * 0.56 + 0.44 * (patch_dry - 0.5)
+                                   + 0.22 * soil_arid + 0.24 * g_macro.x + 0.20 * g_clump.x) * dry_scale;
+        float border_straw = border_dry * (0.55 + 0.45 * patch_dry + 0.18 * soil_arid) * border_scale;
+        float straw_tip = smoothstep(0.38, 0.84, h_c + 0.16 * g_swell.x + 0.22 * dir_stroke
+                                   + 0.18 * g_tuft.x + 0.14 * g_blade.x)
+                        * clamp(0.20 * dry_scale + 0.72 * max(dry_patch, border_straw), 0.0, 1.0);
 
-        vec3 green_lo = is_coastal ? vec3(0.60, 1.14, 0.48) : vec3(0.56, 1.16, 0.36);
-        vec3 green_hi = is_coastal ? vec3(0.84, 1.24, 0.56) : vec3(0.82, 1.30, 0.42);
-        vec3 green_turf = albedo * mix(green_lo, green_hi, clamp(vigor + 0.18 * g_macro.x, 0.0, 1.0));
-        vec3 meadow_floor = is_coastal ? vec3(0.058, 0.135, 0.036) : vec3(0.070, 0.142, 0.026);
+        vec3 green_lo = is_forest ? vec3(0.50, 1.20, 0.40) : (is_desert ? vec3(0.56, 1.15, 0.35) : vec3(0.60, 1.14, 0.48));
+        vec3 green_hi = is_forest ? vec3(0.76, 1.32, 0.48) : (is_desert ? vec3(0.82, 1.28, 0.40) : vec3(0.84, 1.24, 0.56));
+        vec3 green_turf = albedo * mix(green_lo, green_hi, clamp(vigor + 0.18 * g_macro.x + 0.08 * dir_stroke, 0.0, 1.0));
+        vec3 meadow_floor = is_forest ? vec3(0.048, 0.145, 0.030) : (is_desert ? vec3(0.068, 0.140, 0.025) : vec3(0.058, 0.135, 0.036));
         green_turf = mix(green_turf, max(green_turf, meadow_floor), 0.34 * grass_w);
 
-        vec3 straw_tint = vec3(0.45, 0.29, 0.072) * (0.86 + 0.22 * g_swell.x + 0.24 * g_tuft.x + 0.16 * g_blade.x);
-        far_col = mix(green_turf, straw_tint, clamp(dry_patch * 0.30 + straw_tip * 0.48, 0.0, 0.74));
-        far_col *= thatch_ao * clamp(1.0 + 0.12 * g_macro.x + 0.12 * g_swell.x + 0.12 * g_tuft.x + 0.09 * g_blade.x, 0.72, 1.32);
-        far_rough = clamp(mix(0.84, 0.58, h_c) - 0.06 * straw_tip - 0.04 * max(g_swell.x, 0.0), 0.54, 0.88);
+        // Astra grass.py sun-cured golden straw (linearized [0.885, 0.717, 0.366] matched to 3D straw blades)
+        vec3 straw_tint = vec3(0.46, 0.30, 0.072) * (0.86 + 0.20 * g_swell.x + 0.22 * dir_stroke + 0.18 * g_tuft.x + 0.14 * g_blade.x);
+        float straw_w_far = clamp(max(border_straw * 0.86, dry_patch * 0.32 + straw_tip * 0.50), 0.0, 0.86);
+        far_col = mix(green_turf, straw_tint, straw_w_far);
+        far_col *= thatch_ao * clamp(1.0 + 0.12 * g_macro.x + 0.11 * g_swell.x + 0.11 * dir_stroke + 0.10 * g_tuft.x + 0.08 * g_blade.x, 0.70, 1.34);
+        far_rough = clamp(mix(mix(0.84, 0.60, h_c), 0.76, straw_w_far * 0.65) - 0.04 * max(g_swell.x, 0.0), 0.56, 0.88);
     }
 
     out_col = mix(fg_col, far_col, far_turf);
     out_slope = mix(fg_slope, far_slope, far_turf);
     out_rough = mix(fg_rough, far_rough, far_turf);
-    out_f0 = vec3(mix(0.020, 0.025 + 0.006 * h_turf_c, far_turf));
-    out_f90 = vec3(mix(0.32, 0.48, far_turf));
+    out_f0 = vec3(mix(0.020, 0.024 + 0.005 * h_turf_c, far_turf));
+    out_f90 = vec3(mix(0.32, 0.44, far_turf));
 }
 
 // Project analytical XY slope onto base_n, blend back to base_n on steep faces,
@@ -646,7 +671,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         }
         else if (biome == 1)
         {
-            // DESERT: single-step macro height cavity + warm terracotta dirt / olive grass coherence
+            // DESERT: single-step macro height cavity + warm terracotta dirt / straw-fringed olive grass
             float grass_dom = smoothstep(0.012, 0.09, albedo.g - max(albedo.r, albedo.b) * 0.90);
             float grass_w = clamp(max(1.0 - a_clamped, grass_dom), 0.0, 1.0);
             float vein1, base1;
@@ -654,10 +679,12 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
             float cav1 = clamp(0.92 + 0.65 * (h1 - base1), 0.72, 1.06) * mix(1.0, 0.86, vein1);
             vec3 dirt_c = col * cav1;
             vec3 grass_c = col * mix(vec3(0.54, 0.72, 0.38), vec3(0.66, 1.16, 0.42), smoothstep(18.0, 38.0, dist_m));
+            float border_straw1 = (1.0 - smoothstep(0.08, 0.50, grass_w)) * 0.58;
+            grass_c = mix(grass_c, vec3(0.40, 0.26, 0.065), border_straw1);
             col = mix(dirt_c, grass_c, grass_w);
-            r = mix(0.86, 0.78, grass_w);
-            f0 = vec3(mix(0.020, 0.024, grass_w));
-            f90 = vec3(mix(0.36, 0.35, grass_w));
+            r = mix(0.86, mix(0.78, 0.76, border_straw1), grass_w);
+            f0 = vec3(mix(0.020, 0.023, grass_w));
+            f90 = vec3(mix(0.36, 0.34, grass_w));
         }
         else if (biome == 2)
         {
@@ -847,7 +874,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         if (grass_w > 0.001)
         {
             terr_eval_grass_carpet(p_m, TERR_LAND_ROT * p_m, TERR_SPIN * p.xy, pom_ray_m,
-                dist_m, px, px_m, slope_fade, view_fade, albedo, grass_w, h_cavity, true,
+                dist_m, px, px_m, slope_fade, view_fade, albedo, grass_w, h_cavity, 0,
                 grass_col, grass_slope, grass_rough, grass_f0, grass_f90);
         }
 
@@ -1015,7 +1042,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         if (grass_w > 0.001)
         {
             terr_eval_grass_carpet(p_m, pl_m, TERR_SPIN * p.xy, pom_ray_m,
-                dist_m, px, px_m, slope_fade, view_fade, albedo, grass_w, h_cavity, false,
+                dist_m, px, px_m, slope_fade, view_fade, albedo, grass_w, h_cavity, 1,
                 grass_col, grass_slope, grass_rough, grass_f0, grass_f90);
         }
 
@@ -1105,7 +1132,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         if (moss_w > 0.001)
         {
             terr_eval_grass_carpet(p_m, TERR_LAND_ROT * p_m, TERR_SPIN * p.xy, pom_ray_m,
-                dist_m, px, px_m, slope_fade, view_fade, albedo, moss_w, h_cavity, true,
+                dist_m, px, px_m, slope_fade, view_fade, albedo, moss_w, h_cavity, 2,
                 moss_col, moss_slope, moss_rough, moss_f0, moss_f90);
         }
 

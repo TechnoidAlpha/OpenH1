@@ -24,6 +24,7 @@
 #include "vehicle_scorpion.glsl"
 #include "actor_jackal.glsl"
 #include "scenery_covenant.glsl"
+#include "vehicle_ghost.glsl"
 
 #ifndef SCENE_MESH_TRI_COUNT
 #define SCENE_MESH_TRI_COUNT 1u
@@ -81,6 +82,7 @@
 #define PT_MAT_SCENERY_FAMILY_SCORPION 13u
 #define PT_MAT_SCENERY_FAMILY_JACKAL 14u
 #define PT_MAT_SCENERY_FAMILY_COV_SCENERY 15u
+#define PT_MAT_SCENERY_FAMILY_GHOST 15u
 
 // Exact PT-native G-buffer constants from lt/material_draw.frag (#ifdef PT_NATIVE)
 #define PRIMARY_PT_MAT_REFLECT_CONDUCTOR 0.2
@@ -1059,6 +1061,21 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
                 vec2 uv0 = st * base_scale;
                 vec2 dux0 = duv_dx * base_scale;
                 vec2 duy0 = duv_dy * base_scale;
+                if (sc_prof >= GHOST_PROFILE_BASE)
+                {
+                    vec3 gh_T, gh_B;
+                    ghost_tangent_basis(geo_n, dpx, dpy, dux0, duy0, gh_T, gh_B);
+                    vec3 gh_V = normalize(eye - p_curr);
+                    vec3 gh_diff, gh_em, gh_n, gh_f0, gh_f90;
+                    float gh_r;
+                    ghost_pbr_eval(2, sc_prof, uv0, dux0, duy0, mr.b0.rgb, mr.b2.rgb, m.emission,
+                        geo_n, normalize(mr.shaded), gh_V, gh_T, gh_B,
+                        gh_diff, gh_em, gh_n, gh_r, gh_f0, gh_f90);
+                    primary_pt_native_store(pixel, geo_n, gh_n, gh_r, gh_f0, gh_f90,
+                        gh_diff, gh_em, out_owner, pt_mdl_gz_key, two_sided, false,
+                        model_toksvig_a2, motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold);
+                    return;
+                }
                 float px = max(length(dpx), length(dpy));
                 vec3 grad_u, grad_v;
                 cov_tangent_grads(geo_n, dpx, dpy, dux0, duy0, grad_u, grad_v);
