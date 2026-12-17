@@ -105,7 +105,7 @@ takes it for a newer version and does not join. Raise it with any change to
 what a Standard game's machines send each other, and with every raise of
 HALO_PORT_NETWORK_VERSION: HALO_PORT_STANDARD_BASE_VERSION is the network
 version it was last raised for, and the build fails until they agree. */
-#define HALO_PORT_STANDARD_NETWORK_VERSION 44
+#define HALO_PORT_STANDARD_NETWORK_VERSION 45
 /* (1: the rate agreed; 2: the players' sub-steps sent, network_substeps.c;
 3: OpenCE players in the game, network_standard.c's mixed games; 4: a
 player moved to the other team by the host, network_host_controls.c; 5:
@@ -223,7 +223,12 @@ older host's; 44: a Glassed gametype's last options byte is glassed_left_out,
 a flag for its vehicles and one for its Covenant; with the Covenant's clear
 every machine opens the AI's gate and puts each player on team 10 + slot, and
 the host places three squads of b30's Covenant at the drop (glassed_ai.c); an
-older machine keeps the gate shut and the slot teams.
+older machine keeps the gate shut and the slot teams; 45: a Glassed gametype's
+glassed_left_out gains a flag for its Marines; with it clear (and the
+Covenant's) the host places b30's Marines at the crashed Pelican, and a
+Glassed game's Royale network state carries, after the config's hash, a byte
+for the Marines' fight and 15 for the players they have turned on
+(glassed_ai.c); an older machine would read the state wrong.
 Legacy games, and what an OpenCE machine sees, are unchanged) */
 #define HALO_PORT_STANDARD_BASE_VERSION 44
 #define HALO_PORT_STANDARD_VERSION_BIT 0x8000
