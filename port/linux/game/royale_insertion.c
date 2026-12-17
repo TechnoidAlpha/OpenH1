@@ -41,7 +41,6 @@ Who does what:
 
 #include "halo_port_limits.h"
 #include "royale.h"
-#include "royale_beam.h"
 #include "royale_insertion.h"
 
 #include <math.h>
@@ -1882,9 +1881,9 @@ void royale_insertion_redeploy(long player_index)
 	insertion_drop_over(player_index, unit_index, &point);
 }
 
-/* (a beacon's ride) the seconds from its call to its rider's landing, and
-some: the ride itself takes about 10.5 */
-#define ROYALE_INSERTION_BEACON_RIDE_SECONDS 15.0f
+/* (a beacon's ride) the seconds from its call to its rider's landing (the
+ride itself takes about 10.5), and the time to get clear of the fire after */
+#define ROYALE_INSERTION_BEACON_RIDE_SECONDS 30.0f
 
 void royale_insertion_ride(long player_index, short reason, short beacon)
 {
@@ -1924,28 +1923,22 @@ void royale_insertion_ride(long player_index, short reason, short beacon)
 		}
 	}
 	/* (a beacon the fire will be at, or within a redeploy's margin of, by
-	the time the ride lands or soon after: the fire now that near it, or a
-	surge that reaches that near running or already warned of (starting
-	within the surge warning's time, or ROYALE_INSERTION_BEACON_RIDE_SECONDS
-	if longer). The ride would drop its rider in the fire, or just ahead of a
-	surge no one outruns, so it goes where a gulag winner's would; a surge
-	not yet warned of leaves the beacon's ride as it is) */
+	ROYALE_INSERTION_BEACON_RIDE_SECONDS after the call: the landing and the
+	time to get clear. The fire only moves forward, so a beacon clear then was
+	clear all the ride. The ride would drop its rider in the fire, or just
+	ahead of a surge no one outruns, so it goes where a gulag winner's would; a
+	surge further off leaves the beacon's ride as it is) */
 	if (over_beacon)
 	{
-		struct royale_beam_hud_state beam;
 		real now = royale_beam_margin(&beacon_point, FALSE);
-		real target = royale_beam_margin(&beacon_point, TRUE);
-		long ticks_to_move = royale_beam_ticks_to_move();
-		real window = ROYALE_INSERTION_BEACON_RIDE_SECONDS;
+		real later = royale_beam_margin_ahead(&beacon_point,
+			(long)(ROYALE_INSERTION_BEACON_RIDE_SECONDS * TICKS_PER_SECOND));
 
-		if (royale_beam_hud_state(&beacon_point, &beam) && beam.warning_seconds > window)
-			window = beam.warning_seconds;
-		if (now < ROYALE_INSERTION_REDEPLOY_MARGIN || (target < ROYALE_INSERTION_REDEPLOY_MARGIN &&
-			ticks_to_move <= (long)(window * TICKS_PER_SECOND)))
+		if (now < ROYALE_INSERTION_REDEPLOY_MARGIN || later < ROYALE_INSERTION_REDEPLOY_MARGIN)
 		{
-			platform_log("royale insertion: slot %ld's ride passes over beacon %d (the fire %.1f from it, %.1f at the "
-				"surge's end, %ld ticks to it), match tick %ld", DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index), beacon, now,
-				target, ticks_to_move, royale_match_time());
+			platform_log("royale insertion: slot %ld's ride passes over beacon %d (the fire %.1f from it, %.1f in %.0f s), "
+				"match tick %ld", DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index), beacon, now, later,
+				ROYALE_INSERTION_BEACON_RIDE_SECONDS, royale_match_time());
 			over_beacon = FALSE;
 		}
 	}
