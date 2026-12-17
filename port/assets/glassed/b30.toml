@@ -819,3 +819,16 @@ loot = [-32.00, 47.00, 6.89]
 [[covenant]]
 encounter = "beach_slab"
 loot = [-31.50, -56.00, 2.26]
+
+# the Marines: b30's own 4 at the crashed Pelican (an armoured squad with assault rifles), placed at the drop as the
+# Covenant are, on the Marines' team (glassed_ai.c), unless the gametype's MARINES or COVENANT is off. With them on,
+# every match draws the squad they fight (covenant) as one of its 3. The two sides hold their fire until a player
+# on the ground comes within start_radius of the two groups' middle (the Covenant's farthest spots are about 17
+# from it, so 30 is about 13 past them), then fight for the rest of the match; a hit by either side's AI on the
+# other's does ai_damage of its damage, so the fight lasts and the players decide it. A player who hurts a Marine
+# turns the Marines on that player alone, for the rest of the match
+[[marines]]
+encounter = "downed_marine"
+covenant = "downed"
+start_radius = 30.0
+ai_damage = 0.25

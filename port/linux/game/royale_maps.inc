@@ -1507,6 +1507,19 @@ static struct
 		"# south-west beach, the slab: 2 Jackals, by a common spot\n"
 		"[[covenant]]\n"
 		"encounter = \"beach_slab\"\n"
-		"loot = [-31.50, -56.00, 2.26]\n" },
+		"loot = [-31.50, -56.00, 2.26]\n"
+		"\n"
+		"# the Marines: b30's own 4 at the crashed Pelican (an armoured squad with assault rifles), placed at the drop as the\n"
+		"# Covenant are, on the Marines' team (glassed_ai.c), unless the gametype's MARINES or COVENANT is off. With them on,\n"
+		"# every match draws the squad they fight (covenant) as one of its 3. The two sides hold their fire until a player\n"
+		"# on the ground comes within start_radius of the two groups' middle (the Covenant's farthest spots are about 17\n"
+		"# from it, so 30 is about 13 past them), then fight for the rest of the match; a hit by either side's AI on the\n"
+		"# other's does ai_damage of its damage, so the fight lasts and the players decide it. A player who hurts a Marine\n"
+		"# turns the Marines on that player alone, for the rest of the match\n"
+		"[[marines]]\n"
+		"encounter = \"downed_marine\"\n"
+		"covenant = \"downed\"\n"
+		"start_radius = 30.0\n"
+		"ai_damage = 0.25\n" },
 	{ NULL, NULL },
 };

@@ -84,6 +84,16 @@ are):
 	                              #   and the loot spot it guards, one of the
 	                              #   file's [[loot]] spots; exactly these two
 	                              #   keys, each once
+
+	[[marines]]                   # a group of Marines: one at most, one of the
+	encounter = "downed_marine"   #   level's encounters by name (as a squad's,
+	covenant = "downed"           #   and none of them), the squad of the file's
+	start_radius = 40.0           #   [[covenant]] it fights, how near (world
+	ai_damage = 0.25              #   units, over 0 and up to 200) a player on
+	                              #   the ground starts that fight, and the
+	                              #   share (0 to 1) of its damage an AI's hit
+	                              #   on the other side does; exactly these four
+	                              #   keys, each once
 */
 
 #include "cseries.h"
@@ -121,7 +131,8 @@ enum
 	/* (Glassed's, read only with its keys) */
 	_section_beacon,
 	_section_vehicle,
-	_section_covenant
+	_section_covenant,
+	_section_marines
 };
 
 /* (Glassed's) a vehicle's keys, a flag each: each once, and no other */
@@ -138,6 +149,19 @@ enum
 	_covenant_key_encounter = 0,
 	_covenant_key_loot
 };
+
+/* (Glassed's) the Marines' keys, a flag each: each once, and no other */
+enum
+{
+	_marines_key_encounter = 0,
+	_marines_key_covenant,
+	_marines_key_start_radius,
+	_marines_key_ai_damage,
+	NUMBER_OF_MARINES_KEYS
+};
+
+/* (Glassed's) the farthest a fight's start may reach, world units */
+#define ROYALE_CONFIG_MARINES_RADIUS_LIMIT 200.0f
 
 struct royale_config_value
 {
@@ -595,6 +619,49 @@ static boolean royale_config_set_covenant(
 	}
 }
 
+/* (Glassed's) the Marines' key and its value: FALSE for a key they have
+not, a key given twice, or a value of the wrong kind (a name as a Covenant
+squad's; the radius over 0 and up to 200, the damage's share 0 to 1) */
+static boolean royale_config_set_marines(
+	struct royale_glassed_marines *marines,
+	char const *key,
+	short *keys,
+	struct royale_config_value const *value)
+{
+	short bit = !strcmp(key, "encounter") ? _marines_key_encounter : !strcmp(key, "covenant") ? _marines_key_covenant :
+		!strcmp(key, "start_radius") ? _marines_key_start_radius : !strcmp(key, "ai_damage") ? _marines_key_ai_damage :
+		NONE;
+	char *name;
+	short length;
+
+	if (bit == NONE || (*keys & FLAG(bit)) != 0)
+		return FALSE;
+	*keys |= FLAG(bit);
+	if (bit == _marines_key_start_radius)
+	{
+		return royale_config_number(value, &marines->start_radius) && marines->start_radius > 0.0f &&
+			marines->start_radius <= ROYALE_CONFIG_MARINES_RADIUS_LIMIT;
+	}
+	if (bit == _marines_key_ai_damage)
+		return royale_config_number(value, &marines->ai_damage) && marines->ai_damage >= 0.0f && marines->ai_damage <= 1.0f;
+	name = bit == _marines_key_encounter ? marines->encounter : marines->covenant;
+	if (!value->is_string || value->count != 1 || !value->strings[0][0])
+		return FALSE;
+	for (length = 0; value->strings[0][length]; length++)
+	{
+		char character = value->strings[0][length];
+
+		if (character != '_' && !(character >= 'a' && character <= 'z') && !(character >= 'A' && character <= 'Z') &&
+			!(character >= '0' && character <= '9'))
+		{
+			return FALSE;
+		}
+		name[length] = character;
+	}
+	name[length] = 0;
+	return TRUE;
+}
+
 /* a point inside a box (its faces too) */
 static boolean royale_config_point_inside(
 	struct royale_bounds const *bounds,
@@ -611,13 +678,15 @@ each beacon has a place (beacon_placed) inside the play bounds, each vehicle
 has its three keys (vehicle_keys) and stands inside the play bounds, outside
 the gulag's box and every blocked box, and each Covenant squad has its two
 keys (covenant_keys), an encounter no other lists, and a loot spot of the
-file's */
+file's, and the Marines have their four keys (marines_keys), an encounter no
+squad lists, and a squad of the file's to fight */
 static boolean royale_config_glassed_valid(
 	struct royale_map_config const *config,
 	struct royale_glassed_config const *glassed,
 	boolean const *beacon_placed,
 	short const *vehicle_keys,
-	short const *covenant_keys)
+	short const *covenant_keys,
+	short const *marines_keys)
 {
 	real middle_x = 0.5f * (glassed->land_minimum[0] + glassed->land_maximum[0]);
 	real middle_y = 0.5f * (glassed->land_minimum[1] + glassed->land_maximum[1]);
@@ -706,6 +775,24 @@ static boolean royale_config_glassed_valid(
 		if (!guarded)
 			return FALSE;
 	}
+	for (index = 0; index < glassed->marines_count; index++)
+	{
+		struct royale_glassed_marines const *marines = &glassed->marines[index];
+		short other;
+		boolean fought = FALSE;
+
+		if (marines_keys[index] != FLAG(NUMBER_OF_MARINES_KEYS) - 1)
+			return FALSE;
+		for (other = 0; other < glassed->covenant_count; other++)
+		{
+			if (!strcmp(glassed->covenant[other].encounter, marines->encounter))
+				return FALSE;
+			if (!strcmp(glassed->covenant[other].encounter, marines->covenant))
+				fought = TRUE;
+		}
+		if (!fought)
+			return FALSE;
+	}
 	return glassed->gulag_closes_at_surge <= surges;
 }
 
@@ -783,6 +870,7 @@ static boolean royale_config_parse_text(
 	boolean beacon_placed[ROYALE_GLASSED_MAXIMUM_BEACONS] = { FALSE };
 	short vehicle_keys[ROYALE_GLASSED_MAXIMUM_VEHICLES] = { 0 };
 	short covenant_keys[ROYALE_GLASSED_MAXIMUM_COVENANT] = { 0 };
+	short marines_keys[ROYALE_GLASSED_MAXIMUM_MARINES] = { 0 };
 
 	csmemset(config, 0, sizeof(*config));
 	if (glassed)
@@ -834,6 +922,15 @@ static boolean royale_config_parse_text(
 					goto fail;
 				glassed->covenant_count++;
 				section = _section_covenant;
+				continue;
+			}
+			/* (Glassed's Marines, the same) */
+			if (array && glassed && !strcmp(name, "marines"))
+			{
+				if (glassed->marines_count >= ROYALE_GLASSED_MAXIMUM_MARINES)
+					goto fail;
+				glassed->marines_count++;
+				section = _section_marines;
 				continue;
 			}
 			section = royale_config_section(config, name, array);
@@ -899,12 +996,19 @@ static boolean royale_config_parse_text(
 				if (!royale_config_set_covenant(&glassed->covenant[covenant], key, &covenant_keys[covenant], &value))
 					goto fail;
 			}
+			else if (section == _section_marines)
+			{
+				short marines = glassed->marines_count - 1;
+
+				if (!royale_config_set_marines(&glassed->marines[marines], key, &marines_keys[marines], &value))
+					goto fail;
+			}
 			else if (section != _section_unknown && !royale_config_set(config, section, key, &value))
 				goto fail;
 		}
 	}
 	if (!royale_config_valid(config) || (glassed && !royale_config_glassed_valid(config, glassed, beacon_placed,
-		vehicle_keys, covenant_keys)))
+		vehicle_keys, covenant_keys, marines_keys)))
 	{
 		platform_log("royale: map config: a value out of range");
 		csmemset(config, 0, sizeof(*config));
@@ -1047,9 +1151,12 @@ unsigned long royale_glassed_config_hash(
 	same) */
 	unsigned long vehicle_size = glassed->vehicle_count > 0 ?
 		(unsigned long)offsetof(struct royale_glassed_config, covenant_count) : 0;
-	/* (then the Covenant's squads, last, only when the file has some,
-	vehicles or not: the same) */
-	unsigned long covenant_size = glassed->covenant_count > 0 ? (unsigned long)sizeof(*glassed) : 0;
+	/* (then the Covenant's squads, only when the file has some, vehicles or
+	not: the same) */
+	unsigned long covenant_size = glassed->covenant_count > 0 ?
+		(unsigned long)offsetof(struct royale_glassed_config, marines_count) : 0;
+	/* (then the Marines, last, only when the file has some: the same) */
+	unsigned long marines_size = glassed->marines_count > 0 ? (unsigned long)sizeof(*glassed) : 0;
 	unsigned long index;
 	unsigned long vehicle_index;
 
@@ -1062,6 +1169,8 @@ unsigned long royale_glassed_config_hash(
 		hash = ((hash ^ bytes[vehicle_index]) * 16777619UL) & 0xFFFFFFFFUL;
 	}
 	for (index = (unsigned long)offsetof(struct royale_glassed_config, covenant_count); index < covenant_size; index++)
+		hash = ((hash ^ bytes[index]) * 16777619UL) & 0xFFFFFFFFUL;
+	for (index = (unsigned long)offsetof(struct royale_glassed_config, marines_count); index < marines_size; index++)
 		hash = ((hash ^ bytes[index]) * 16777619UL) & 0xFFFFFFFFUL;
 	return hash;
 }

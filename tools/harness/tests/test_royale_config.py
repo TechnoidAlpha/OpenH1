@@ -6,7 +6,9 @@ as master's; Glassed's beacons (up to eight, each placed inside the play bounds)
 and Glassed's shipped b30, which has none, hashes as before they were read (up to its vehicles' spots, which
 test_royale_vehicles.py takes); its Covenant's squads (up to sixteen, each an encounter by name and a loot spot of the
 file's it guards) read, Royale's reader skipping them, and the file before them hashes as it shipped with its
-vehicles."""
+vehicles; its Marines (one table: an encounter by name, the squad of the file's they fight, the fight's start radius
+and the AI's share of damage) read, Royale's reader skipping them, and the file before them hashes as it shipped with
+its squads."""
 
 import re
 import sys
@@ -18,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, enum_with, mutated, read, run, structure  # noqa: E402
 
 CASES = ["good", "not-finite", "bounds", "structure-bsp", "speed-duration", "glassed-file", "glassed-keys",
-         "royale-hash", "beacons", "glassed-hash", "covenant", "covenant-hash"]
+         "royale-hash", "beacons", "glassed-hash", "covenant", "covenant-hash", "marines", "marines-hash"]
 
 # a check taken out, the case that must catch it, and (where given) the check's message it must fail at
 NEGATIVE_CONTROLS = {
@@ -73,9 +75,9 @@ NEGATIVE_CONTROLS = {
     # the beacons never hashed: a file's beacons moved, the hash not
     "beacons-unhashed": (("unsigned long size = glassed->beacon_count > 0 ?", "unsigned long size = FALSE ?"),
                          "glassed-hash"),
-    # (the Covenant's squads) never read
+    # (the Covenant's squads) never read: the shipped Marines then fight no squad of the file's, which refuses it
     "covenant-skipped": (('if (array && glassed && !strcmp(name, "covenant"))', "if (FALSE)"), "covenant",
-                         "the shipped squads read as"),
+                         "the shipped b30 refused"),
     # a seventeenth squad taken, its table skipped (nothing written past the sixteen)
     "seventeenth-squad-read": (("if (glassed->covenant_count >= ROYALE_GLASSED_MAXIMUM_COVENANT)\n\t\t\t\t\tgoto fail;",
                                 "if (glassed->covenant_count >= ROYALE_GLASSED_MAXIMUM_COVENANT)\n\t\t\t\t{\n"
@@ -102,23 +104,59 @@ NEGATIVE_CONTROLS = {
     "unguarded-read": (("\t\tif (!guarded)\n\t\t\treturn FALSE;\n", ""), "covenant", "a squad's loot moved east read"),
     "loot-height-ignored": ((" && spot->z == covenant->loot.z)", ")"), "covenant", "a squad's loot moved up read"),
     # the squads hashed when there are none: 6c's shipped b30 hashes otherwise
-    "covenant-hashed-always": (("glassed->covenant_count > 0 ? (unsigned long)sizeof(*glassed) : 0",
-                                "TRUE ? (unsigned long)sizeof(*glassed) : 0"), "covenant-hash",
-                               "Glassed's b30 before its squads hashes to"),
+    "covenant-hashed-always": (("glassed->covenant_count > 0 ?\n\t\t(unsigned long)offsetof(struct royale_glassed_config, "
+                                "marines_count) : 0", "TRUE ?\n\t\t(unsigned long)offsetof(struct royale_glassed_config, "
+                                "marines_count) : 0"), "covenant-hash", "Glassed's b30 before its squads hashes to"),
     # the squads never hashed
-    "covenant-unhashed": (("glassed->covenant_count > 0 ? (unsigned long)sizeof(*glassed) : 0",
-                           "FALSE ? (unsigned long)sizeof(*glassed) : 0"), "covenant-hash", "a squad left out of the hash"),
+    "covenant-unhashed": (("glassed->covenant_count > 0 ?\n\t\t(unsigned long)offsetof(struct royale_glassed_config, "
+                           "marines_count) : 0", "FALSE ?\n\t\t(unsigned long)offsetof(struct royale_glassed_config, "
+                           "marines_count) : 0"), "covenant-hash", "a squad left out of the hash"),
     # the vehicles' part of the hash run on over the squads' (as before they were read): 6c's file hashes otherwise
     "vehicles-hashed-past": (("(unsigned long)offsetof(struct royale_glassed_config, covenant_count) : 0;",
                               "(unsigned long)sizeof(*glassed) : 0;"), "covenant-hash",
                              "Glassed's b30 before its squads hashes to"),
+    # (the Marines) never read
+    "marines-skipped": (('if (array && glassed && !strcmp(name, "marines"))', "if (FALSE)"), "marines",
+                        "the shipped Marines read as"),
+    # a second table taken, its keys skipped
+    "second-marines-read": (("if (glassed->marines_count >= ROYALE_GLASSED_MAXIMUM_MARINES)\n\t\t\t\t\tgoto fail;",
+                             "if (glassed->marines_count >= ROYALE_GLASSED_MAXIMUM_MARINES)\n\t\t\t\t{\n"
+                             "\t\t\t\t\tsection = _section_unknown;\n\t\t\t\t\tcontinue;\n\t\t\t\t}"),
+                            "marines", "a second table read"),
+    # the Marines short of a key let through
+    "marines-keys-unchecked": (("\t\tif (marines_keys[index] != FLAG(NUMBER_OF_MARINES_KEYS) - 1)\n\t\t\treturn FALSE;\n",
+                                ""), "marines", "Marines with no encounter read"),
+    # a key given twice let through
+    "marines-key-twice-read": (("if (bit == NONE || (*keys & FLAG(bit)) != 0)", "if (bit == NONE)"), "marines", "a radius given twice read"),
+    # a squad the file does not list let through as the one fought
+    "marines-unfought-read": (("\t\tif (!fought)\n\t\t\treturn FALSE;\n", ""), "marines",
+                              "a squad the file does not list read"),
+    # Marines on a squad's own encounter let through (one encounter on two teams)
+    "marines-on-squad-read": (("\t\t\tif (!strcmp(glassed->covenant[other].encounter, marines->encounter))\n"
+                               "\t\t\t\treturn FALSE;\n", ""), "marines", "Marines on a squad's encounter read"),
+    # the radius's bounds loosened
+    "radius-zero-read": (("marines->start_radius > 0.0f", "marines->start_radius >= 0.0f"), "marines",
+                         "a radius of 0 read"),
+    "radius-unbounded": (("marines->start_radius <= ROYALE_CONFIG_MARINES_RADIUS_LIMIT", "TRUE"), "marines",
+                         "a radius past 200 read"),
+    # the damage's share past the whole let through
+    "damage-unbounded": (("marines->ai_damage <= 1.0f", "TRUE"), "marines", "a damage past the whole read"),
+    # the Marines hashed when there are none: 7c's shipped b30 hashes otherwise
+    "marines-hashed-always": (("glassed->marines_count > 0 ? (unsigned long)sizeof(*glassed) : 0",
+                               "TRUE ? (unsigned long)sizeof(*glassed) : 0"), "marines-hash",
+                              "Glassed's b30 before its Marines hashes to"),
+    # the Marines never hashed
+    "marines-unhashed": (("glassed->marines_count > 0 ? (unsigned long)sizeof(*glassed) : 0",
+                          "FALSE ? (unsigned long)sizeof(*glassed) : 0"), "marines-hash",
+                         "the Marines left out of the hash"),
 }
 
 LIMITS = ["ROYALE_MAXIMUM_FLIGHT_PATHS", "ROYALE_MAXIMUM_BEAM_STAGES", "ROYALE_MAXIMUM_LOOT_SPOTS",
           "ROYALE_MAXIMUM_POD_SPOTS", "ROYALE_MAXIMUM_BLOCKED_ENTRANCES", "ROYALE_GLASSED_MAXIMUM_BEACONS",
-          "ROYALE_GLASSED_MAXIMUM_VEHICLES", "ROYALE_GLASSED_MAXIMUM_COVENANT", "ROYALE_GLASSED_ENCOUNTER_NAME_LENGTH"]
+          "ROYALE_GLASSED_MAXIMUM_VEHICLES", "ROYALE_GLASSED_MAXIMUM_COVENANT", "ROYALE_GLASSED_ENCOUNTER_NAME_LENGTH",
+          "ROYALE_GLASSED_MAXIMUM_MARINES"]
 STRUCTURES = ["royale_bounds", "royale_flight_path", "royale_beam_stage", "royale_loot_spot", "royale_glassed_vehicle",
-              "royale_glassed_covenant",
+              "royale_glassed_covenant", "royale_glassed_marines",
               "royale_glassed_config", "royale_blocked_entrance", "royale_gulag_arena", "royale_map_config"]
 
 
