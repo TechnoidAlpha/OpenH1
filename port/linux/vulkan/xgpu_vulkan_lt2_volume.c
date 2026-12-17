@@ -1203,6 +1203,15 @@ int xgpu_vulkan_lt2_fog_sim_step(struct xgpu_vulkan_lt2_frame *frame)
 	{
 		plane_len = sqrtf(fog[0][0] * fog[0][0] + fog[0][1] * fog[0][1] + fog[0][2] * fog[0][2]);
 		has_planar = (fog[2][1] > 1.0e-4f) && (fog[2][0] > 1.0e-4f) && (fog[1][3] > 1.0e-4f) && (plane_len > 0.5f);
+		/* On b30 (beach biome), the planar fog plane at z=0 (depth ~0.35) is the ocean's
+		 * underwater absorption plane handled by lt2_pt_water_under.comp, not air floor fog. */
+		if (has_planar)
+		{
+			uint32_t cb = UINT32_MAX;
+			if (xgpu_vulkan_terrain_clutter_ready(&cb) && cb == XGPU_SCENERY_ROCK_BEACH &&
+				fabsf(fog[0][3] / plane_len) < 0.15f && fog[1][3] < 0.45f)
+				has_planar = 0;
+		}
 	}
 	if (!has_planar)
 	{
