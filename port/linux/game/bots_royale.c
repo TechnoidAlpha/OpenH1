@@ -91,6 +91,9 @@ struct bots_royale_bot
 	short dropped_count;
 	real dropped_target;
 	unsigned char dropped[(ROYALE_MAXIMUM_LOOT_SPOTS + 7) / 8];
+	/* (Glassed's beacons) what last kept it from a call for its mate out,
+	or that it went to call: logged as it changes (NULL: no mate out) */
+	char const *beacon_told;
 };
 
 static struct
@@ -787,6 +790,22 @@ void bots_royale_goal(long bot_index, long player_index, real_point3d const *pos
 	}
 	goal->decision = bots_royale_decide(&view);
 	goal->in_fight = bots_royale_decision_in_fight(goal->decision);
+	if (view.mate_out || bot->beacon_told)
+	{
+		char const *told = !view.mate_out ? NULL :
+			goal->decision == _bots_royale_decide_beacon ? "goes to call at a beacon" :
+			!view.beacon_lit ? "no lit beacon clear of the fire" :
+			view.fighting ? "fighting" :
+			view.seconds_since_enemy < BOTS_ROYALE_REVIVE_CALM_SECONDS ? "not calm" : "another rule first";
+
+		if (told != bot->beacon_told)
+		{
+			bot->beacon_told = told;
+			platform_log("royale bots: player %ld, its mate out: %s (decision %d), at %.1fs",
+				bots_royale_slot(player_index), told ? told : "no longer", (int)goal->decision,
+				bots_royale_seconds(royale_match_time()));
+		}
+	}
 	switch (goal->decision)
 	{
 	case _bots_royale_decide_flee_beam:
