@@ -29,24 +29,22 @@ struct xgpu_scenery_rock_footprint
 uint32_t xgpu_vulkan_scenery_get_rocks(struct xgpu_scenery_rock_footprint *out, uint32_t max_out);
 #endif
 
-/* Reserved RT mesh and material slots for 3D micro-clutter */
-#define XGPU_TERRAIN_CLUTTER_MESH_BASE   4080u
-#define XGPU_TERRAIN_CLUTTER_MAX_CHUNKS  16u
-#define XGPU_TERRAIN_CLUTTER_MAT_BASE    4080u
-#define XGPU_TERRAIN_CLUTTER_MAT_COUNT   4u
-#define XGPU_TERRAIN_CLUTTER_MAT_PEBBLE  4080u
-#define XGPU_TERRAIN_CLUTTER_MAT_SHELL   4081u
-#define XGPU_TERRAIN_CLUTTER_MAT_GRASS   4082u
-#define XGPU_TERRAIN_CLUTTER_MAT_SCREE   4083u
+/* Reserved RT mesh and material slots for TLAS-instanced 3D micro-clutter prototypes */
+#define XGPU_TERRAIN_CLUTTER_MESH_BASE     4080u
+#define XGPU_TERRAIN_CLUTTER_PROTO_COUNT   12u
+#define XGPU_TERRAIN_CLUTTER_MAX_INSTANCES 4608u
+#define XGPU_TERRAIN_CLUTTER_INST_WORDS    16u
+#define XGPU_TERRAIN_CLUTTER_MAX_CHUNKS    16u
+#define XGPU_TERRAIN_CLUTTER_MAT_BASE      4080u
+#define XGPU_TERRAIN_CLUTTER_MAT_COUNT     4u
+#define XGPU_TERRAIN_CLUTTER_MAT_PEBBLE    4080u
+#define XGPU_TERRAIN_CLUTTER_MAT_SHELL     4081u
+#define XGPU_TERRAIN_CLUTTER_MAT_GRASS     4082u
+#define XGPU_TERRAIN_CLUTTER_MAT_SCREE     4083u
 
-/* Camera-centered 4x4 world-space tiled streaming clutter ring parameters */
-#define XGPU_TERRAIN_CLUTTER_TILE_SIZE   2.5f   /* ~7.5m per tile -> 4x4 ring covers 10x10 wu (~30m x 30m) */
-#define XGPU_TERRAIN_CLUTTER_TILE_TRIS   4096u  /* strict per-tile triangle ceiling */
-#define XGPU_TERRAIN_CLUTTER_TILE_VERTS  6144u  /* strict per-tile vertex ceiling */
-#define XGPU_TERRAIN_CLUTTER_BLOCK_WORDS \
-	(XGPU_TERRAIN_CLUTTER_TILE_TRIS * 3u + XGPU_TERRAIN_CLUTTER_TILE_VERTS * 6u + \
-	 (XGPU_TERRAIN_CLUTTER_TILE_TRIS + 1u) / 2u + XGPU_TERRAIN_CLUTTER_TILE_VERTS * 3u + \
-	 XGPU_TERRAIN_CLUTTER_TILE_TRIS)
+/* Spatial ground grid cell size (world units) for O(1) instance placement */
+#define XGPU_TERRAIN_CLUTTER_GRID_CELL     1.10f
+#define XGPU_TERRAIN_CLUTTER_ANCHOR_HYST   4.50f
 
 #define XGPU_TERRAIN_MAX_GROUPS          64u
 #define XGPU_TERRAIN_MAX_ROCKS           512u
@@ -118,11 +116,17 @@ struct xgpu_terrain_clutter_output
 	uint32_t total_tris;
 };
 
-struct xgpu_terrain_clutter_slot_update
+/* Compact 64-byte (16-word) GPU/CPU instanced clutter placement record:
+ *   words 0..11: rigid uniform-scale rotation matrix (s * R) row-major 3x4
+ *   word  12:    packed_tint RGBA8 unorm (rgb * 2.0 = linear tint multiplier, a = straw/dust weight)
+ *   word  13:    proto_flags (bits 0..7 = proto_id 0..11, bit 8 = outer mid-range zone)
+ *   words 14..15: padding for 64-byte alignment */
+struct xgpu_terrain_clutter_instance
 {
-	uint32_t slot;
-	int32_t tile_x, tile_y;
-	struct xgpu_terrain_clutter_chunk_mesh mesh;
+	float xform[3][4];
+	uint32_t packed_tint;
+	uint32_t proto_flags;
+	uint32_t pad[2];
 };
 
 /* Pure C core algorithms (available in standalone tests and host builds) */
@@ -133,11 +137,30 @@ int xgpu_terrain_subdivide_and_displace(const struct xgpu_terrain_mesh_input *in
 	struct xgpu_terrain_mesh_output *out);
 void xgpu_terrain_mesh_output_free(struct xgpu_terrain_mesh_output *out);
 
+/* Build all 12 local-space BLAS prototypes (0..3 grass carpet, 4..5 tall meadow + seed-heads,
+ * 6..9 weathered desert scree/gravel clusters, 10..11 coastal pebble & shell clusters). */
+int xgpu_terrain_build_prototypes(uint32_t biome,
+	struct xgpu_terrain_clutter_chunk_mesh out_protos[XGPU_TERRAIN_CLUTTER_PROTO_COUNT]);
+void xgpu_terrain_prototypes_free(
+	struct xgpu_terrain_clutter_chunk_mesh protos[XGPU_TERRAIN_CLUTTER_PROTO_COUNT]);
+
 int xgpu_terrain_generate_clutter(const struct xgpu_terrain_mesh_output *bsp,
 	const char *const *material_names, uint32_t biome,
 	const struct xgpu_scenery_rock_footprint *rocks, uint32_t rock_count,
 	uint32_t max_total_tris, struct xgpu_terrain_clutter_output *out);
 void xgpu_terrain_clutter_output_free(struct xgpu_terrain_clutter_output *out);
+
+#ifdef XGPU_TERRAIN_STANDALONE
+/* Standalone verification helper: builds ground spatial grid from bsp and runs the exact
+ * production two-zone instance scatterer around (eye, cam_fwd). */
+uint32_t xgpu_terrain_standalone_scatter(const struct xgpu_terrain_mesh_output *bsp,
+	const char *const *material_names, uint32_t biome,
+	const struct xgpu_scenery_rock_footprint *rocks, uint32_t rock_count,
+	const float eye[3], const float cam_fwd[3],
+	struct xgpu_terrain_clutter_instance *out_insts, uint32_t max_insts,
+	uint32_t out_proto_first[XGPU_TERRAIN_CLUTTER_PROTO_COUNT],
+	uint32_t out_proto_count[XGPU_TERRAIN_CLUTTER_PROTO_COUNT]);
+#endif
 
 #ifndef XGPU_TERRAIN_STANDALONE
 
@@ -151,8 +174,8 @@ struct xgpu_terrain_draw_group
 	uint32_t max_vertex_index; /* bsp vertex_count - 1 */
 };
 
-/* Mode 0 clutter chunk draw metadata (HitTable word offsets + bounding sphere) */
-struct xgpu_terrain_clutter_draw
+/* Mode 0 instanced clutter prototype draw metadata (12 shared BLAS prototypes) */
+struct xgpu_terrain_clutter_proto_draw
 {
 	uint32_t mesh_id;
 	uint32_t corners_word;
@@ -160,8 +183,9 @@ struct xgpu_terrain_clutter_draw
 	uint32_t attributes_word;
 	uint32_t materials_word;
 	uint32_t tri_count;
-	float centre[3];
-	float radius;
+	uint32_t first_inst;
+	uint32_t inst_count;
+	float local_radius;
 };
 
 /* Feature switches (HALO_SCENERY_TERRAIN, HALO_SCENERY_CLUTTER; default ON unless "0") */
@@ -175,36 +199,34 @@ void xgpu_vulkan_terrain_reset(void);
 void xgpu_vulkan_terrain_capture_bsp(uint32_t bsp_id, uint32_t orig_corners_at, uint32_t orig_tri_count,
 	const uint32_t *hit_words, uint32_t hit_used, uint32_t hit_mesh_base, uint32_t clusters_at);
 
-/* Returns 1 if BSP subdivision/displacement + clutter should run now for (bsp_id, rock_count). */
+/* Returns 1 if BSP subdivision/displacement should run now for (bsp_id, rock_count, mat_gen). */
 int xgpu_vulkan_terrain_needs_build(uint32_t bsp_id, uint32_t rock_count, uint32_t mat_gen);
 
-/* Build displaced BSP + clutter from the cached pristine BSP and current grounded rocks.
- * Returns 1 if displaced BSP (out_bsp) was produced; out_clutter may have chunk_count == 0. */
+/* Build displaced BSP and ground spatial index from cached pristine BSP and grounded rocks. */
 int xgpu_vulkan_terrain_build(uint32_t bsp_id, uint32_t mat_gen,
 	struct xgpu_terrain_mesh_output *out_bsp,
 	struct xgpu_terrain_clutter_output *out_clutter,
 	uint32_t *out_biome);
 
-/* Register uploaded displaced BSP HitTable offsets and build canonical shader groups
- * (allocates flat corner indices via alloc_hit_words/write_hit_words callbacks). */
+/* Register uploaded displaced BSP HitTable offsets and build canonical shader groups. */
 void xgpu_vulkan_terrain_publish_bsp(uint32_t bsp_id, const struct xgpu_terrain_mesh_output *bsp,
 	uint32_t bsp_corners_word, uint32_t bsp_positions_word, uint32_t bsp_attributes_word,
 	uint32_t (*alloc_hit_words)(uint32_t count, void *ctx),
 	void (*write_hit_words)(uint32_t at, const void *words, uint32_t count, void *ctx),
 	void *ctx);
 
-/* Register uploaded clutter chunk HitTable offsets for Mode 0 rasterization. */
-void xgpu_vulkan_terrain_publish_clutter(const struct xgpu_terrain_clutter_draw *chunks,
-	uint32_t count, uint32_t biome);
+/* Register an uploaded BLAS prototype's HitTable word offsets (proto_id 0..11). */
+void xgpu_vulkan_terrain_publish_proto(uint32_t proto_id,
+	const struct xgpu_terrain_clutter_proto_draw *draw, uint32_t biome);
 
-/* Update a single streaming clutter ring slot [0..XGPU_TERRAIN_CLUTTER_MAX_CHUNKS-1] for Mode 0 rasterization
- * (pass draw == NULL to clear the slot to empty). */
-void xgpu_vulkan_terrain_publish_clutter_slot(uint32_t slot,
-	const struct xgpu_terrain_clutter_draw *draw, uint32_t biome);
+/* Publish the active HitTable instance buffer base word and contiguous per-prototype ranges. */
+void xgpu_vulkan_terrain_publish_instances(uint32_t inst_base_word,
+	const uint32_t proto_first[XGPU_TERRAIN_CLUTTER_PROTO_COUNT],
+	const uint32_t proto_count[XGPU_TERRAIN_CLUTTER_PROTO_COUNT],
+	uint32_t total_insts, uint32_t biome);
 
-/* Camera-tracked 4x4 world-space tiled clutter ring (called each frame by xgpu_vulkan_rt.c).
- * Returns 1 if the ground spatial index is ready and clutter is enabled. */
-int xgpu_vulkan_terrain_ring_ready(uint32_t *out_biome);
+/* Returns 1 if the ground spatial index is ready and clutter is enabled. */
+int xgpu_vulkan_terrain_clutter_ready(uint32_t *out_biome);
 
 /* Returns up to max_out ground material indices whose stage0 base map has not been supplied yet. */
 uint32_t xgpu_vulkan_terrain_missing_base_mats(uint16_t *out_mats, uint32_t max_out);
@@ -214,22 +236,20 @@ uint32_t xgpu_vulkan_terrain_missing_base_mats(uint16_t *out_mats, uint32_t max_
 void xgpu_vulkan_terrain_set_base_tex(uint16_t mat, const uint8_t *rgba,
 	uint32_t width, uint32_t height, int has_blend_a);
 
-/* Advance the 4x4 camera-centered clutter ring by at most max_updates tiles (0.0 ms when camera stays
- * in the same tile and all 16 slots are built). Returns number of updated slots written to out_updates. */
-uint32_t xgpu_vulkan_terrain_ring_step(const float eye[3], uint32_t max_updates,
-	struct xgpu_terrain_clutter_slot_update *out_updates);
-
-/* Mark a slot unbuilt so the next frame retries it (e.g. if GPU ring pool blocks are temporarily in flight). */
-void xgpu_vulkan_terrain_ring_defer_slot(uint32_t slot);
-
-void xgpu_vulkan_terrain_slot_update_free(struct xgpu_terrain_clutter_slot_update *upd);
+/* Recompute instanced clutter placement ONLY when player moves > 4.5 wu from last anchor
+ * (or on initial BSP/base-tex load). Returns 1 if out_insts was updated, 0 on steady-state 0.00ms fast path. */
+int xgpu_vulkan_terrain_update_instances(const float eye[3], const float cam_fwd[3],
+	struct xgpu_terrain_clutter_instance *out_insts, uint32_t max_insts,
+	uint32_t *out_count,
+	uint32_t out_proto_first[XGPU_TERRAIN_CLUTTER_PROTO_COUNT],
+	uint32_t out_proto_count[XGPU_TERRAIN_CLUTTER_PROTO_COUNT]);
 
 /* Mode 0 query: returns terrain shader group index [0..XGPU_TERRAIN_MAX_GROUPS-1] or -1 if not displaced terrain. */
 int xgpu_vulkan_terrain_group_for_material(uint32_t material_index, struct xgpu_terrain_draw_group *out);
 
-/* Mode 0 query: returns active clutter chunk list for rendering before PREPASS_END. */
-uint32_t xgpu_vulkan_terrain_clutter_chunks(const struct xgpu_terrain_clutter_draw **out_chunks,
-	uint32_t *out_biome);
+/* Mode 0 query: returns 12 prototype draw descriptors + active instance HitTable word offset. */
+uint32_t xgpu_vulkan_terrain_clutter_protos(const struct xgpu_terrain_clutter_proto_draw **out_protos,
+	uint32_t *out_inst_base_word, uint32_t *out_biome);
 
 /* Fill reserved clutter material entries (4080..4083) for RT HIT_MATERIALS, HIT_EVALS, and PT_MAT buffer. */
 void xgpu_vulkan_terrain_clutter_material_defs(uint32_t biome,

@@ -12019,24 +12019,23 @@ static void pt_deferred_flush(void)
 	targets_bind();
 }
 
-/* Layer 3: Mode 0 hardware raster draw of chunked 3D opaque micro-clutter (pebbles, shells,
- * scree, and tapered grass tufts) while the 4-MRT PT-native prepass is still open. */
+/* Layer 3: Mode 0 hardware-instanced raster draw of 12 shared 3D opaque micro-clutter prototypes
+ * (grass carpet, tall seed-head tufts, weathered desert scree/gravel, coastal shells) while the
+ * 4-MRT PT-native prepass is still open. Emits at most 12 instanced draws total! */
 static void xgpu_vulkan_terrain_draw_clutter(const struct xgpu_world_ao_pass *pass)
 {
-	const struct xgpu_terrain_clutter_draw *chunks = NULL;
-	uint32_t biome = 0u, count, c, pt_flags;
+	const struct xgpu_terrain_clutter_proto_draw *protos = NULL;
+	uint32_t inst_base_word = 0u, biome = 0u, count, p, pt_flags;
 	struct xgpu_vulkan_pipeline_description pipe;
 	VkPipeline vk_pipe;
-	float eye[3], fwd[3], right[3], up[3];
-	float fwd_len, right_len, up_len, tan_x = 0.0f, tan_y = 0.0f, sec_x = 1.0f, sec_y = 1.0f;
-	int have_frustum = 0;
 
+	(void)pass;
 	if (!xgpu_vulkan_terrain_clutter_enabled() || !material.bound || !prepass.pt_native ||
 		!material.replaces || pt_primary_active() || (material.check > 0) ||
 		!material.clutter_cam_valid || !material.vertex_clutter || !material.fragment_clutter)
 		return;
-	count = xgpu_vulkan_terrain_clutter_chunks(&chunks, &biome);
-	if (!count || !chunks)
+	count = xgpu_vulkan_terrain_clutter_protos(&protos, &inst_base_word, &biome);
+	if (!count || !protos || !inst_base_word)
 		return;
 
 	memset(&pipe, 0, sizeof(pipe));
@@ -12061,55 +12060,17 @@ static void xgpu_vulkan_terrain_draw_clutter(const struct xgpu_world_ao_pass *pa
 	if (!vk_pipe)
 		return;
 
-	eye[0] = pass->camera[0][0];
-	eye[1] = pass->camera[0][1];
-	eye[2] = pass->camera[0][2];
-	fwd[0] = pass->camera[1][0]; fwd[1] = pass->camera[1][1]; fwd[2] = pass->camera[1][2];
-	right[0] = pass->camera[2][0]; right[1] = pass->camera[2][1]; right[2] = pass->camera[2][2];
-	up[0] = pass->camera[3][0]; up[1] = pass->camera[3][1]; up[2] = pass->camera[3][2];
-	fwd_len = sqrtf(fwd[0] * fwd[0] + fwd[1] * fwd[1] + fwd[2] * fwd[2]);
-	right_len = sqrtf(right[0] * right[0] + right[1] * right[1] + right[2] * right[2]);
-	up_len = sqrtf(up[0] * up[0] + up[1] * up[1] + up[2] * up[2]);
-	if (fwd_len > 1.0e-4f && right_len > 1.0e-4f && up_len > 1.0e-4f)
-	{
-		fwd[0] /= fwd_len; fwd[1] /= fwd_len; fwd[2] /= fwd_len;
-		right[0] /= right_len; right[1] /= right_len; right[2] /= right_len;
-		up[0] /= up_len; up[1] /= up_len; up[2] /= up_len;
-		tan_x = (right_len / fwd_len) * 1.08f;
-		tan_y = (up_len / fwd_len) * 1.08f;
-		sec_x = sqrtf(1.0f + tan_x * tan_x);
-		sec_y = sqrtf(1.0f + tan_y * tan_y);
-		have_frustum = 1;
-	}
-
 	pt_flags = xgpu_vulkan_lt2_pt_native_flags();
-	for (c = 0u; c < count; c++)
+	for (p = 0u; p < count; p++)
 	{
-		const struct xgpu_terrain_clutter_draw *ch = &chunks[c];
-		float vx = ch->centre[0] - eye[0];
-		float vy = ch->centre[1] - eye[1];
-		float vz = ch->centre[2] - eye[2];
-		float dist = sqrtf(vx * vx + vy * vy + vz * vz);
+		const struct xgpu_terrain_clutter_proto_draw *pr = &protos[p];
 		struct xgpu_vulkan_draw draw;
 		struct terrain_clutter_constants *cc;
 		void *u_dst;
 		int attempt;
 
-		if (!ch->tri_count || dist - ch->radius > 36.0f)
+		if (!pr->tri_count || !pr->inst_count)
 			continue;
-		if (have_frustum)
-		{
-			float zp = vx * fwd[0] + vy * fwd[1] + vz * fwd[2];
-			if (zp + ch->radius < 0.0f)
-				continue;
-			if (zp > 0.0f)
-			{
-				float xp = fabsf(vx * right[0] + vy * right[1] + vz * right[2]);
-				float yp = fabsf(vx * up[0] + vy * up[1] + vz * up[2]);
-				if (xp > zp * tan_x + ch->radius * sec_x || yp > zp * tan_y + ch->radius * sec_y)
-					continue;
-			}
-		}
 
 		for (attempt = 0; attempt < 2; attempt++)
 		{
@@ -12126,14 +12087,14 @@ static void xgpu_vulkan_terrain_draw_clutter(const struct xgpu_world_ao_pass *pa
 			memcpy(cc->prev_proj, material.clutter_prev_proj, sizeof(cc->prev_proj));
 			memcpy(cc->sc_scale, material.clutter_sc_scale, sizeof(cc->sc_scale));
 			memcpy(cc->sc_offset, material.clutter_sc_offset, sizeof(cc->sc_offset));
-			cc->chunk_meta[0] = ch->corners_word;
-			cc->chunk_meta[1] = ch->positions_word;
-			cc->chunk_meta[2] = ch->attributes_word;
-			cc->chunk_meta[3] = ch->materials_word;
+			cc->chunk_meta[0] = pr->corners_word;
+			cc->chunk_meta[1] = pr->positions_word;
+			cc->chunk_meta[2] = pr->attributes_word;
+			cc->chunk_meta[3] = pr->materials_word;
 			cc->extra[0] = pt_flags;
 			cc->extra[1] = biome;
-			cc->extra[2] = ch->tri_count;
-			cc->extra[3] = 0u;
+			cc->extra[2] = pr->tri_count;
+			cc->extra[3] = inst_base_word;
 			{
 				struct xgpu_spirv_uniforms *u = (struct xgpu_spirv_uniforms *)u_dst;
 				memset(u, 0, sizeof(*u));
@@ -12148,7 +12109,9 @@ static void xgpu_vulkan_terrain_draw_clutter(const struct xgpu_world_ao_pass *pa
 			draw.dynamic = &material.clutter_dynamic;
 			draw.ambient_occlusion = 1;
 			draw.writes_depth = 1;
-			draw.count = ch->tri_count * 3u;
+			draw.count = pr->tri_count * 3u;
+			draw.instance_count = pr->inst_count;
+			draw.first_instance = pr->first_inst;
 			draw.kind[0] = 0xf9;
 			xgpu_vulkan_draw(&draw);
 			material.drawn = 1;

@@ -130,6 +130,15 @@ void main()
     v.v = -dir;
     v.n = dot(n, v.v) <= 0.0 ? v.face : n;
     v.diffuse = max(m.diffuse, vec3(0.0));
+    if (material >= 4080u && material <= 4083u)
+    {
+        uint packed_tint = table.words[inst_at + SCENE_INSTANCE_CLUSTER];
+        if (packed_tint != 0u && packed_tint != 0xFFFFFFFFu)
+        {
+            vec4 tint = unpackUnorm4x8(packed_tint);
+            v.diffuse *= (tint.rgb * 2.0);
+        }
+    }
     v.owner = uint(c.custom);
     v.instance = h_instance;
     v.cone = vec2(wide, 0.0);

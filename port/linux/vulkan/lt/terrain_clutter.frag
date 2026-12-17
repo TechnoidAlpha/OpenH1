@@ -120,21 +120,24 @@ void main()
 
     if (is_grass)
     {
-        // Curved grass blades & dry straw: per-vertex color already encodes root-to-tip ramp (0.47..1.38)
-        // and straw.py dry tinting; add subtle sunlit tip lift and crisp matte-satin chlorophyll roughness (0.58).
+        // Curved grass blades & dry straw: per-vertex color already encodes root-to-tip ramp
+        // and Astra grass.py dry straw tinting; keep vibrant backlit chlorophyll sheen (0.44..0.54)
+        // and slightly more matte dry straw without ever crushing roots dark.
         float h = clamp(v_uv.x, 0.0, 1.0);
-        float tip_lift = mix(0.94, 1.12, smoothstep(0.15, 0.95, h));
-        vec3 sun_tint = mix(vec3(0.95, 0.98, 0.92), vec3(1.06, 1.04, 0.90), h);
-        albedo = clamp(albedo * tip_lift * sun_tint, vec3(0.008), vec3(0.92));
-        roughness = mix(0.62, 0.55, h);
-        f0 = vec3(0.028);
-        f90 = vec3(0.32);
+        float dry_f = clamp(max(v_uv.y, v_color_kind.a * 0.55), 0.0, 1.0);
+        float tip_lift = mix(0.96, 1.15, smoothstep(0.12, 0.95, h));
+        vec3 sun_tint = mix(vec3(0.96, 1.00, 0.92), vec3(1.06, 1.04, 0.90), h);
+        albedo = clamp(albedo * tip_lift * sun_tint, vec3(0.014), vec3(0.94));
+        float green_r = mix(0.54, 0.44, h);
+        roughness = mix(green_r, 0.62, dry_f * 0.55);
+        f0 = vec3(0.030);
+        f90 = vec3(0.36);
     }
     else if (is_shell)
     {
         // Sun-bleached scalloped shell chip with subtle pearlescent sheen
-        float sheen = 0.88 + 0.16 * clamp(v_uv.x, 0.0, 1.0);
-        albedo = clamp(albedo * sheen, vec3(0.02), vec3(0.92));
+        float sheen = 0.90 + 0.16 * clamp(v_uv.x, 0.0, 1.0);
+        albedo = clamp(albedo * sheen, vec3(0.04), vec3(0.94));
         roughness = 0.46;
         f0 = vec3(0.045);
         f90 = vec3(0.72);
@@ -142,28 +145,31 @@ void main()
     else
     {
         // Weathered mineral scree stones & pebbles (earth.comp h.id == 1u):
-        // 3D world-space mineral micro-grain, subtle quartz flecks & dusty embedded base collar.
+        // Bright warm sunlit sandstone/limestone top faces with dusty collar & quartz micro-flecks.
         const mat3 STONE_ROT = mat3(0.36, 0.48, -0.80, -0.80, 0.60, 0.0, 0.48, 0.64, 0.60);
         vec3 sp = STONE_ROT * v_world_pos;
-        float dist_aa = 1.0 - smoothstep(3.5, 9.0, depth);
+        float dist_aa = 1.0 - smoothstep(4.0, 12.0, depth);
         float broad = clutter_noise3(sp * 145.0) * dist_aa;
         float fleck = clutter_noise3(sp * 420.0 + vec3(11.7, -5.3, 8.1)) * dist_aa;
         float h = clamp(v_uv.x, 0.0, 1.0);
-        float exposed = smoothstep(0.05, 0.34, h + 0.06 * broad);
+        float exposed = smoothstep(0.04, 0.30, h + 0.05 * broad);
+        float up_dust = smoothstep(0.35, 0.92, raw_face.z);
         float quartz = smoothstep(0.38, 0.86, fleck + 0.35 * broad) * dist_aa;
         float bedding = dot(v_world_pos, vec3(75.0, -178.0, 645.0)) + 0.72 * broad;
-        float vein = pow(max(cos(bedding), 0.0), 8.0) * (1.0 - smoothstep(1.2, 4.5, depth));
+        float vein = pow(max(cos(bedding), 0.0), 8.0) * (1.0 - smoothstep(1.4, 5.0, depth));
 
-        // Mineral grain & exposed cap vs dusty soil-tucked foot (earth.comp lines 112-119)
-        vec3 rock_col = albedo * vec3(0.96, 1.02, 1.08) * (0.97 + 0.14 * broad + 0.15 * fleck + 0.14 * vein + 0.24 * quartz);
-        vec3 dusty_col = albedo * vec3(1.14, 1.09, 1.02) + vec3(0.028, 0.016, 0.008);
+        // Preserve warm sun-bleached canyon rock brightness (no dark crushing) + pale dusty top film
+        float dust_w = clamp(v_color_kind.a, 0.0, 0.65);
+        vec3 rock_col = albedo * (1.00 + 0.09 * broad + 0.10 * fleck + 0.10 * vein + 0.18 * quartz);
+        vec3 dusty_col = albedo * vec3(1.12, 1.08, 1.03) + vec3(0.032, 0.024, 0.015);
         albedo = mix(dusty_col, rock_col, exposed);
-        albedo = clamp(albedo, vec3(0.015), is_scree ? vec3(0.62) : vec3(0.84));
+        albedo = mix(albedo, dusty_col, up_dust * (is_scree ? 0.12 : clamp(0.22 + 0.28 * dust_w, 0.22, 0.44)));
+        albedo = clamp(albedo, vec3(0.030), is_scree ? vec3(0.68) : vec3(0.92));
 
-        float base_r = is_scree ? 0.77 : 0.74;
-        roughness = mix(0.86, clamp(base_r + 0.065 * broad - 0.075 * quartz - 0.045 * vein, 0.68, 0.82), exposed);
-        f0 = vec3(mix(0.022, 0.032 + 0.006 * quartz, exposed));
-        f90 = vec3(is_scree ? 0.28 : 0.36);
+        float base_r = is_scree ? 0.84 : 0.82;
+        roughness = mix(0.88, clamp(base_r + 0.045 * broad - 0.045 * quartz - 0.030 * vein, 0.78, 0.88), exposed);
+        f0 = vec3(mix(0.024, 0.032 + 0.005 * quartz, exposed));
+        f90 = vec3(is_scree ? 0.28 : 0.34);
     }
 
     bool playable = (v_pt_flags & 1u) != 0u;

@@ -11589,13 +11589,14 @@ static void draw_body(const struct xgpu_vulkan_draw *draw)
 			}
 		}
 		else
-			vkCmdDrawIndexed(commands, draw->count, 1, draw->first_index, draw->vertex_offset, 0);
+			vkCmdDrawIndexed(commands, draw->count, draw->instance_count ? draw->instance_count : 1u,
+				draw->first_index, draw->vertex_offset, draw->first_instance);
 	}
 	else
 	{
 		draw_times_draw(commands, draw, 0);
 		timing_draw_mark(commands, 0);
-		vkCmdDraw(commands, draw->count, 1, 0, 0);
+		vkCmdDraw(commands, draw->count, draw->instance_count ? draw->instance_count : 1u, 0, draw->first_instance);
 	}
 	draw_times_draw(commands, draw, 1);
 	timing_draw_mark(commands, 1);

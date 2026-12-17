@@ -1,7 +1,8 @@
 #version 460
 
-// Layer 3: Mode 0 hardware raster vertex shader for deterministic chunked 3D opaque micro-clutter
-// (pebbles, shells, scree, and tapered curved grass tufts). Pulls geometry directly from HitTable
+// Layer 3: Mode 0 hardware instanced raster vertex shader for TLAS-instanced 3D opaque micro-clutter
+// prototypes (lush meadow grass carpet, tall seed-head tufts, weathered desert scree/gravel, coastal shells).
+// Pulls prototype vertices + per-instance rigid (s * R) transform & packed_tint directly from HitTable
 // (set 4, binding 0) so rasterized primary geometry matches RT acceleration structures bit-for-bit.
 
 layout(set = 0, binding = 0, std140) uniform ClutterConstants
@@ -11,7 +12,7 @@ layout(set = 0, binding = 0, std140) uniform ClutterConstants
     vec4 sc_scale;          // screen conversion scale
     vec4 sc_offset;         // screen conversion offset
     uvec4 chunk_meta;       // x = corners_word, y = positions_word, z = attributes_word, w = materials_word
-    uvec4 extra;            // x = pt_flags, y = biome, z = tri_count, w = 0
+    uvec4 extra;            // x = pt_flags, y = biome, z = tri_count, w = inst_base_word
 } cc;
 
 layout(set = 0, binding = 1, std140) uniform Draw
@@ -71,7 +72,7 @@ void main()
     uint p_at = cc.chunk_meta.y + vidx * 3u;
     uint a_at = cc.chunk_meta.z + vidx * 6u;
 
-    vec3 wpos = vec3(
+    vec3 lpos = vec3(
         uintBitsToFloat(table.words[p_at + 0u]),
         uintBitsToFloat(table.words[p_at + 1u]),
         uintBitsToFloat(table.words[p_at + 2u]));
@@ -79,9 +80,42 @@ void main()
     vec2 uv = vec2(
         uintBitsToFloat(table.words[a_at + 0u]),
         uintBitsToFloat(table.words[a_at + 1u]));
-    vec3 wnorm = unfold_oct16(table.words[a_at + 2u]);
+    vec3 lnorm = unfold_oct16(table.words[a_at + 2u]);
     vec2 tint_rg = unpackUnorm2x16(table.words[a_at + 4u]);
     vec2 tint_bk = unpackUnorm2x16(table.words[a_at + 5u]);
+
+    // Hardware-instanced rigid transform (s * R, row-major 3x4) & per-instance packed_tint from HitTable
+    vec3 wpos = lpos;
+    vec3 wnorm = lnorm;
+    vec3 mod_rgb = vec3(tint_rg.x, tint_rg.y, tint_bk.x);
+    float inst_alpha = tint_bk.y;
+    if (cc.extra.w != 0u)
+    {
+        uint inst_at = cc.extra.w + uint(gl_InstanceIndex) * 16u;
+        vec4 r0 = uintBitsToFloat(uvec4(
+            table.words[inst_at + 0u], table.words[inst_at + 1u],
+            table.words[inst_at + 2u], table.words[inst_at + 3u]));
+        vec4 r1 = uintBitsToFloat(uvec4(
+            table.words[inst_at + 4u], table.words[inst_at + 5u],
+            table.words[inst_at + 6u], table.words[inst_at + 7u]));
+        vec4 r2 = uintBitsToFloat(uvec4(
+            table.words[inst_at + 8u], table.words[inst_at + 9u],
+            table.words[inst_at + 10u], table.words[inst_at + 11u]));
+        vec4 lp4 = vec4(lpos, 1.0);
+        wpos = vec3(dot(r0, lp4), dot(r1, lp4), dot(r2, lp4));
+
+        // Rigid uniform-scale rotation preserves normals under mat3(xform) * lnorm followed by normalize
+        vec3 wn = vec3(dot(r0.xyz, lnorm), dot(r1.xyz, lnorm), dot(r2.xyz, lnorm));
+        wnorm = dot(wn, wn) > 1.0e-12 ? normalize(wn) : vec3(0.0, 0.0, 1.0);
+
+        uint packed_tint = table.words[inst_at + 12u];
+        if (packed_tint != 0u && packed_tint != 0xFFFFFFFFu)
+        {
+            vec4 inst_tint = unpackUnorm4x8(packed_tint);
+            mod_rgb *= (inst_tint.rgb * 2.0);
+            inst_alpha = inst_tint.a;
+        }
+    }
 
     uint mword = table.words[cc.chunk_meta.w + (prim >> 1u)];
     uint mat_id = (mword >> ((prim & 1u) << 4u)) & 0xFFFFu;
@@ -109,7 +143,7 @@ void main()
 
     v_world_pos = wpos;
     v_world_normal = wnorm;
-    v_color_kind = vec4(tint_rg.x, tint_rg.y, tint_bk.x, tint_bk.y);
+    v_color_kind = vec4(mod_rgb, inst_alpha);
     v_uv = uv;
     v_mat_id = mat_id;
     v_pt_flags = cc.extra.x;

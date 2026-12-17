@@ -32,10 +32,10 @@
 //   SCENE_MESH      per mesh id (one copy, written as the mesh is made)
 //   SCENE_INSTANCE  per built instance of each scene's copy, the copies one after another
 
-// the most instances a scene holds (xgpu_stream.h's XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM), texture slots
-// (XGPU_WORLD_RT_TEXTURES) and meshes (XGPU_STREAM_WORLD_AO_MESHES): the stream's formats', asserted by
-// xgpu_vulkan_rt.c
-#define SCENE_INSTANCES_MOST 4096u
+// the most built instances a scene holds (game given instances <= XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM plus
+// instanced Layer 3 terrain clutter prototypes), texture slots (XGPU_WORLD_RT_TEXTURES) and meshes
+// (XGPU_STREAM_WORLD_AO_MESHES): asserted by xgpu_vulkan_rt.c
+#define SCENE_INSTANCES_MOST 8192u
 #define SCENE_TEXTURE_SLOTS 512u
 #define SCENE_MESHES 4096u
 

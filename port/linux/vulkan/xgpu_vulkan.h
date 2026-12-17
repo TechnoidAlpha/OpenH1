@@ -891,6 +891,7 @@ struct xgpu_vulkan_draw
 	struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES];
 	uint32_t count, first_index;
 	int32_t vertex_offset;
+	uint32_t instance_count, first_instance;
 };
 
 #define XGPU_VULKAN_DRAW_GAME 0x80

@@ -583,6 +583,15 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
             }
             return;
         }
+        if (material >= 4080u && material <= 4083u)
+        {
+            uint packed_tint = table.words[inst_at + SCENE_INSTANCE_CLUSTER];
+            if (packed_tint != 0u && packed_tint != 0xFFFFFFFFu)
+            {
+                vec4 tint = unpackUnorm4x8(packed_tint);
+                m.diffuse *= (tint.rgb * 2.0);
+            }
+        }
         vec3 env_shaded = m.normal;
         float env_toksvig_a2 = 0.0;
         float env_bump_var = 0.0;
@@ -736,8 +745,9 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
             }
             uint gz_key = (index != 0u && index < PRIMARY_GUIDES_MATERIAL_AUTHORED)
                 ? (PRIMARY_GUIDES_MATERIAL_MARK | index) : 0u;
+            bool is_clutter_foliage = (material == 4082u);
             primary_pt_native_store(pixel, geo_n, normalize(env_shaded), final_r, f0, f90,
-                m.diffuse, m.emission, out_owner, gz_key, two_sided, false, env_toksvig_a2,
+                m.diffuse, m.emission, out_owner, gz_key, two_sided, is_clutter_foliage, env_toksvig_a2,
                 is_bsp ? 0u : motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold);
             return;
         }
