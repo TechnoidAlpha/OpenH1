@@ -8,7 +8,8 @@ spots, which test_royale_vehicles.py takes); its Covenant's squads (up to sixtee
 file's it guards) read, Royale's reader skipping them, and the file before them hashes as it shipped with its
 vehicles; its Marines (one table: an encounter by name, the squad of the file's they fight, the fight's start radius
 and the AI's share of damage) read, Royale's reader skipping them, and the file before them hashes as it shipped with
-its squads."""
+its squads; its boss (one table: an encounter by name, no squad's or the Marines', and the prize's loot tier) read,
+Royale's reader skipping it, and the file before it hashes as it shipped with its Marines."""
 
 import re
 import sys
@@ -20,7 +21,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, enum_with, mutated, read, run, structure  # noqa: E402
 
 CASES = ["good", "not-finite", "bounds", "structure-bsp", "speed-duration", "glassed-file", "glassed-keys",
-         "royale-hash", "beacons", "glassed-hash", "covenant", "covenant-hash", "marines", "marines-hash"]
+         "royale-hash", "beacons", "glassed-hash", "covenant", "covenant-hash", "marines", "marines-hash",
+         "boss", "boss-hash"]
 
 # a check taken out, the case that must catch it, and (where given) the check's message it must fail at
 NEGATIVE_CONTROLS = {
@@ -142,21 +144,42 @@ NEGATIVE_CONTROLS = {
     # the damage's share past the whole let through
     "damage-unbounded": (("marines->ai_damage <= 1.0f", "TRUE"), "marines", "a damage past the whole read"),
     # the Marines hashed when there are none: 7c's shipped b30 hashes otherwise
-    "marines-hashed-always": (("glassed->marines_count > 0 ? (unsigned long)sizeof(*glassed) : 0",
-                               "TRUE ? (unsigned long)sizeof(*glassed) : 0"), "marines-hash",
+    "marines-hashed-always": (("glassed->marines_count > 0 ?\n\t\t(unsigned long)offsetof(struct royale_glassed_config, boss_count) : 0",
+                               "TRUE ?\n\t\t(unsigned long)offsetof(struct royale_glassed_config, boss_count) : 0"), "marines-hash",
                               "Glassed's b30 before its Marines hashes to"),
     # the Marines never hashed
-    "marines-unhashed": (("glassed->marines_count > 0 ? (unsigned long)sizeof(*glassed) : 0",
-                          "FALSE ? (unsigned long)sizeof(*glassed) : 0"), "marines-hash",
+    "marines-unhashed": (("glassed->marines_count > 0 ?\n\t\t(unsigned long)offsetof(struct royale_glassed_config, boss_count) : 0",
+                          "FALSE ?\n\t\t(unsigned long)offsetof(struct royale_glassed_config, boss_count) : 0"), "marines-hash",
                          "the Marines left out of the hash"),
+    # (the boss) skipped, a second one read, its keys unchecked, a key twice, on a squad's or the Marines' encounter
+    "boss-skipped": (('if (array && glassed && !strcmp(name, "boss"))', "if (FALSE)"), "boss"),
+    "second-boss-read": (("if (glassed->boss_count >= ROYALE_GLASSED_MAXIMUM_BOSSES)\n\t\t\t\t\tgoto fail;",
+                          "if (glassed->boss_count >= ROYALE_GLASSED_MAXIMUM_BOSSES)\n\t\t\t\t{\n"
+                          "\t\t\t\t\tsection = _section_boss;\n\t\t\t\t\tcontinue;\n\t\t\t\t}"),
+                         "boss", "a second boss read"),
+    "boss-keys-unchecked": (("\t\tif (boss_keys[index] != FLAG(NUMBER_OF_BOSS_KEYS) - 1)\n\t\t\treturn FALSE;\n", ""),
+                            "boss", "a boss with no prize read"),
+    "boss-key-twice-read": (("if (bit == NONE || (*keys & FLAG(bit)) != 0)\n\t\treturn FALSE;\n\t*keys |= FLAG(bit);\n"
+                             "\tif (bit == _boss_key_prize)",
+                             "if (bit == NONE)\n\t\treturn FALSE;\n\t*keys |= FLAG(bit);\n\tif (bit == _boss_key_prize)"),
+                            "boss", "a prize given twice read"),
+    "boss-on-squad-read": (("\t\t\tif (!strcmp(glassed->covenant[other].encounter, boss->encounter))\n\t\t\t\treturn FALSE;\n",
+                            ""), "boss", "a boss on a squad's encounter read"),
+    "boss-on-marines-read": (("\t\t\tif (!strcmp(glassed->marines[other].encounter, boss->encounter))\n\t\t\t\treturn FALSE;\n",
+                              ""), "boss", "a boss on the Marines' encounter read"),
+    "boss-hashed-always": (("glassed->boss_count > 0 ? (unsigned long)sizeof(*glassed) : 0",
+                            "TRUE ? (unsigned long)sizeof(*glassed) : 0"), "boss-hash",
+                           "Glassed's b30 before its boss hashes to"),
+    "boss-unhashed": (("glassed->boss_count > 0 ? (unsigned long)sizeof(*glassed) : 0",
+                       "FALSE ? (unsigned long)sizeof(*glassed) : 0"), "boss-hash", "the boss left out of the hash"),
 }
 
 LIMITS = ["ROYALE_MAXIMUM_FLIGHT_PATHS", "ROYALE_MAXIMUM_BEAM_STAGES", "ROYALE_MAXIMUM_LOOT_SPOTS",
           "ROYALE_MAXIMUM_POD_SPOTS", "ROYALE_MAXIMUM_BLOCKED_ENTRANCES", "ROYALE_GLASSED_MAXIMUM_BEACONS",
           "ROYALE_GLASSED_MAXIMUM_VEHICLES", "ROYALE_GLASSED_MAXIMUM_COVENANT", "ROYALE_GLASSED_ENCOUNTER_NAME_LENGTH",
-          "ROYALE_GLASSED_MAXIMUM_MARINES"]
+          "ROYALE_GLASSED_MAXIMUM_MARINES", "ROYALE_GLASSED_MAXIMUM_BOSSES"]
 STRUCTURES = ["royale_bounds", "royale_flight_path", "royale_beam_stage", "royale_loot_spot", "royale_glassed_vehicle",
-              "royale_glassed_covenant", "royale_glassed_marines",
+              "royale_glassed_covenant", "royale_glassed_marines", "royale_glassed_boss",
               "royale_glassed_config", "royale_blocked_entrance", "royale_gulag_arena", "royale_map_config"]
 
 

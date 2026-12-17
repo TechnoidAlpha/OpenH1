@@ -94,6 +94,13 @@ are):
 	                              #   share (0 to 1) of its damage an AI's hit
 	                              #   on the other side does; exactly these four
 	                              #   keys, each once
+
+	[[boss]]                      # the boss: one at most, one of the level's
+	encounter = "valley_lid"      #   encounters by name (as a squad's, and no
+	prize = "legendary"           #   squad's or the Marines'), and the tier of
+	                              #   the loot item placed at its body when all
+	                              #   its units are dead (as a loot spot's);
+	                              #   exactly these two keys, each once
 */
 
 #include "cseries.h"
@@ -132,7 +139,8 @@ enum
 	_section_beacon,
 	_section_vehicle,
 	_section_covenant,
-	_section_marines
+	_section_marines,
+	_section_boss
 };
 
 /* (Glassed's) a vehicle's keys, a flag each: each once, and no other */
@@ -159,6 +167,19 @@ enum
 	_marines_key_ai_damage,
 	NUMBER_OF_MARINES_KEYS
 };
+
+/* (Glassed's) the boss's keys, a flag each: each once, and no other */
+enum
+{
+	_boss_key_encounter = 0,
+	_boss_key_prize,
+	NUMBER_OF_BOSS_KEYS
+};
+
+/* (Glassed's) the boss's count sits straight after the Marines', with no
+gap, so a file with no boss hashes over the bytes it did before */
+typedef char royale_config_boss_after_marines[offsetof(struct royale_glassed_config, boss_count) ==
+	offsetof(struct royale_glassed_config, marines) + sizeof(((struct royale_glassed_config *)0)->marines) ? 1 : -1];
 
 /* (Glassed's) the farthest a fight's start may reach, world units */
 #define ROYALE_CONFIG_MARINES_RADIUS_LIMIT 200.0f
@@ -662,6 +683,43 @@ static boolean royale_config_set_marines(
 	return TRUE;
 }
 
+/* (Glassed's) the boss's key and its value: FALSE for a key it has not, a
+key given twice, or a value of the wrong kind (a name as a Covenant squad's,
+a tier as a loot spot's) */
+static boolean royale_config_set_boss(
+	struct royale_glassed_boss *boss,
+	char const *key,
+	short *keys,
+	struct royale_config_value const *value)
+{
+	short bit = !strcmp(key, "encounter") ? _boss_key_encounter : !strcmp(key, "prize") ? _boss_key_prize : NONE;
+	short length;
+
+	if (bit == NONE || (*keys & FLAG(bit)) != 0)
+		return FALSE;
+	*keys |= FLAG(bit);
+	if (bit == _boss_key_prize)
+	{
+		boss->prize_tier = royale_config_tier(value);
+		return boss->prize_tier != NONE;
+	}
+	if (!value->is_string || value->count != 1 || !value->strings[0][0])
+		return FALSE;
+	for (length = 0; value->strings[0][length]; length++)
+	{
+		char character = value->strings[0][length];
+
+		if (character != '_' && !(character >= 'a' && character <= 'z') && !(character >= 'A' && character <= 'Z') &&
+			!(character >= '0' && character <= '9'))
+		{
+			return FALSE;
+		}
+		boss->encounter[length] = character;
+	}
+	boss->encounter[length] = 0;
+	return TRUE;
+}
+
 /* a point inside a box (its faces too) */
 static boolean royale_config_point_inside(
 	struct royale_bounds const *bounds,
@@ -679,14 +737,16 @@ has its three keys (vehicle_keys) and stands inside the play bounds, outside
 the gulag's box and every blocked box, and each Covenant squad has its two
 keys (covenant_keys), an encounter no other lists, and a loot spot of the
 file's, and the Marines have their four keys (marines_keys), an encounter no
-squad lists, and a squad of the file's to fight */
+squad lists, and a squad of the file's to fight, and the boss its two keys
+(boss_keys) and an encounter no squad and not the Marines list */
 static boolean royale_config_glassed_valid(
 	struct royale_map_config const *config,
 	struct royale_glassed_config const *glassed,
 	boolean const *beacon_placed,
 	short const *vehicle_keys,
 	short const *covenant_keys,
-	short const *marines_keys)
+	short const *marines_keys,
+	short const *boss_keys)
 {
 	real middle_x = 0.5f * (glassed->land_minimum[0] + glassed->land_maximum[0]);
 	real middle_y = 0.5f * (glassed->land_minimum[1] + glassed->land_maximum[1]);
@@ -793,6 +853,24 @@ static boolean royale_config_glassed_valid(
 		if (!fought)
 			return FALSE;
 	}
+	for (index = 0; index < glassed->boss_count; index++)
+	{
+		struct royale_glassed_boss const *boss = &glassed->boss[index];
+		short other;
+
+		if (boss_keys[index] != FLAG(NUMBER_OF_BOSS_KEYS) - 1)
+			return FALSE;
+		for (other = 0; other < glassed->covenant_count; other++)
+		{
+			if (!strcmp(glassed->covenant[other].encounter, boss->encounter))
+				return FALSE;
+		}
+		for (other = 0; other < glassed->marines_count; other++)
+		{
+			if (!strcmp(glassed->marines[other].encounter, boss->encounter))
+				return FALSE;
+		}
+	}
 	return glassed->gulag_closes_at_surge <= surges;
 }
 
@@ -871,6 +949,7 @@ static boolean royale_config_parse_text(
 	short vehicle_keys[ROYALE_GLASSED_MAXIMUM_VEHICLES] = { 0 };
 	short covenant_keys[ROYALE_GLASSED_MAXIMUM_COVENANT] = { 0 };
 	short marines_keys[ROYALE_GLASSED_MAXIMUM_MARINES] = { 0 };
+	short boss_keys[ROYALE_GLASSED_MAXIMUM_BOSSES] = { 0 };
 
 	csmemset(config, 0, sizeof(*config));
 	if (glassed)
@@ -931,6 +1010,15 @@ static boolean royale_config_parse_text(
 					goto fail;
 				glassed->marines_count++;
 				section = _section_marines;
+				continue;
+			}
+			/* (Glassed's boss, the same) */
+			if (array && glassed && !strcmp(name, "boss"))
+			{
+				if (glassed->boss_count >= ROYALE_GLASSED_MAXIMUM_BOSSES)
+					goto fail;
+				glassed->boss_count++;
+				section = _section_boss;
 				continue;
 			}
 			section = royale_config_section(config, name, array);
@@ -1003,12 +1091,19 @@ static boolean royale_config_parse_text(
 				if (!royale_config_set_marines(&glassed->marines[marines], key, &marines_keys[marines], &value))
 					goto fail;
 			}
+			else if (section == _section_boss)
+			{
+				short boss = glassed->boss_count - 1;
+
+				if (!royale_config_set_boss(&glassed->boss[boss], key, &boss_keys[boss], &value))
+					goto fail;
+			}
 			else if (section != _section_unknown && !royale_config_set(config, section, key, &value))
 				goto fail;
 		}
 	}
 	if (!royale_config_valid(config) || (glassed && !royale_config_glassed_valid(config, glassed, beacon_placed,
-		vehicle_keys, covenant_keys, marines_keys)))
+		vehicle_keys, covenant_keys, marines_keys, boss_keys)))
 	{
 		platform_log("royale: map config: a value out of range");
 		csmemset(config, 0, sizeof(*config));
@@ -1155,8 +1250,11 @@ unsigned long royale_glassed_config_hash(
 	not: the same) */
 	unsigned long covenant_size = glassed->covenant_count > 0 ?
 		(unsigned long)offsetof(struct royale_glassed_config, marines_count) : 0;
-	/* (then the Marines, last, only when the file has some: the same) */
-	unsigned long marines_size = glassed->marines_count > 0 ? (unsigned long)sizeof(*glassed) : 0;
+	/* (then the Marines, only when the file has some: the same) */
+	unsigned long marines_size = glassed->marines_count > 0 ?
+		(unsigned long)offsetof(struct royale_glassed_config, boss_count) : 0;
+	/* (then the boss, last, only when the file has one: the same) */
+	unsigned long boss_size = glassed->boss_count > 0 ? (unsigned long)sizeof(*glassed) : 0;
 	unsigned long index;
 	unsigned long vehicle_index;
 
@@ -1171,6 +1269,8 @@ unsigned long royale_glassed_config_hash(
 	for (index = (unsigned long)offsetof(struct royale_glassed_config, covenant_count); index < covenant_size; index++)
 		hash = ((hash ^ bytes[index]) * 16777619UL) & 0xFFFFFFFFUL;
 	for (index = (unsigned long)offsetof(struct royale_glassed_config, marines_count); index < marines_size; index++)
+		hash = ((hash ^ bytes[index]) * 16777619UL) & 0xFFFFFFFFUL;
+	for (index = (unsigned long)offsetof(struct royale_glassed_config, boss_count); index < boss_size; index++)
 		hash = ((hash ^ bytes[index]) * 16777619UL) & 0xFFFFFFFFUL;
 	return hash;
 }

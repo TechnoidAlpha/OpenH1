@@ -226,6 +226,43 @@ static boolean marines_read(char const *lines)
 	return glassed_reads_marines(extra);
 }
 
+/* Glassed's b30 as it shipped with its Marines, before its boss: a file
+with no boss must hash so still */
+#define GLASSED_B30_MARINES_HASH 0x4e7c7322UL
+
+/* the boss's two keys, as the shipped file has them */
+#define BOSS_ENCOUNTER "encounter = \"valley_lid\"\n"
+#define BOSS_PRIZE "prize = \"legendary\"\n"
+
+/* Glassed's shipped b30 up to its boss (beacons and all, as it shipped
+before it), with extra appended */
+static char const *b30_before_boss(char const *extra)
+{
+	static char text[64 * 1024];
+	char const *base = b30_text(TRUE);
+	char const *boss = base ? strstr(base, "\n[[boss]]") : NULL;
+	int length = boss ? (int)(boss - base + 1) : 0;
+
+	CHECK(boss && (size_t)length + strlen(extra) < sizeof(text), "no Glassed b30, or no boss in it");
+	snprintf(text, sizeof(text), "%.*s%s", length, base, extra);
+	return text;
+}
+
+static boolean glassed_reads_boss(char const *extra)
+{
+	return royale_map_config_parse_glassed(b30_before_boss(extra), &beacon_config, &beacon_keys);
+}
+
+/* one boss table: whether the file reads with it after the shipped file's
+Marines */
+static boolean boss_read(char const *lines)
+{
+	static char extra[1024];
+
+	snprintf(extra, sizeof(extra), "\n[[boss]]\n%s", lines);
+	return glassed_reads_boss(extra);
+}
+
 int main(int argc, char **argv)
 {
 	const char *case_name = argc > 1 ? argv[1] : "";
@@ -642,6 +679,69 @@ int main(int argc, char **argv)
 			"another squad refused");
 		CHECK(royale_glassed_config_hash(royale_map_config_hash(&beacon_config), &beacon_keys) != one,
 			"another squad fought hashes the same");
+		return 0;
+	}
+	/* the boss: one table at most, an encounter by name (as a squad's, no
+	squad's and not the Marines'), and the prize's tier (as a loot spot's);
+	exactly these two keys, each once. Any other refuses the file */
+	CASE("boss")
+	{
+		CHECK(royale_map_config_parse_glassed(b30_text(TRUE), &beacon_config, &beacon_keys),
+			"the shipped b30 refused");
+		CHECK(beacon_keys.boss_count == 1 && !strcmp(beacon_keys.boss[0].encounter, "valley_lid") &&
+			beacon_keys.boss[0].prize_tier == ROYALE_LOOT_LEGENDARY, "the shipped boss read as %d %s %d",
+			beacon_keys.boss_count, beacon_keys.boss[0].encounter, beacon_keys.boss[0].prize_tier);
+		CHECK(beacon_keys.covenant_count == 5 && beacon_keys.marines_count == 1,
+			"the shipped squads and Marines read otherwise beside the boss");
+		CHECK(glassed_reads_boss("") && beacon_keys.boss_count == 0, "the file before its boss read with %d",
+			beacon_keys.boss_count);
+		CHECK(boss_read("encounter = \"some_Boss_2\"\nprize = 1\n") && beacon_keys.boss_count == 1 &&
+			!strcmp(beacon_keys.boss[0].encounter, "some_Boss_2") && beacon_keys.boss[0].prize_tier == ROYALE_LOOT_RARE,
+			"a good table refused or read otherwise");
+		CHECK(boss_read(BOSS_ENCOUNTER "prize = \"common\"\n") && beacon_keys.boss[0].prize_tier == ROYALE_LOOT_COMMON,
+			"a common prize refused");
+		CHECK(!glassed_reads_boss("\n[[boss]]\n" BOSS_ENCOUNTER BOSS_PRIZE "\n[[boss]]\n"
+			"encounter = \"shaftB_wide\"\n" BOSS_PRIZE), "a second boss read");
+		CHECK(!boss_read(BOSS_PRIZE), "a boss with no encounter read");
+		CHECK(!boss_read(BOSS_ENCOUNTER), "a boss with no prize read");
+		CHECK(!boss_read(BOSS_ENCOUNTER BOSS_PRIZE BOSS_PRIZE), "a prize given twice read");
+		CHECK(!boss_read(BOSS_ENCOUNTER BOSS_PRIZE "count = 2\n"), "the boss's unknown key read");
+		CHECK(!boss_read(BOSS_ENCOUNTER "prize = \"mythic\"\n"), "a prize of no tier read");
+		CHECK(!boss_read(BOSS_ENCOUNTER "prize = 4\n"), "a prize past the tiers read");
+		CHECK(!boss_read("encounter = \"downed\"\n" BOSS_PRIZE), "a boss on a squad's encounter read");
+		CHECK(!boss_read("encounter = \"downed_marine\"\n" BOSS_PRIZE), "a boss on the Marines' encounter read");
+		CHECK(!boss_read("encounter = \"valley-lid\"\n" BOSS_PRIZE), "a name with a dash read");
+		CHECK(!boss_read("encounter = \"\"\n" BOSS_PRIZE), "an empty name read");
+		CHECK(!boss_read("encounter = 14\n" BOSS_PRIZE), "an encounter of a number read");
+		{
+			static struct royale_map_config with;
+
+			CHECK(royale_map_config_parse(b30_text(TRUE), &with) &&
+				royale_map_config_parse(b30_before_boss(""), &config) && !memcmp(&with, &config, sizeof(config)),
+				"the shipped boss changed the map config Royale's reader makes");
+		}
+		return 0;
+	}
+	/* Glassed's b30 before its boss hashes as it shipped with its Marines;
+	the boss, and each of its keys, move its hash */
+	CASE("boss-hash")
+	{
+		unsigned long plain;
+		unsigned long one;
+
+		CHECK(glassed_reads_boss(""), "Glassed's b30 before its boss refused");
+		plain = royale_glassed_config_hash(royale_map_config_hash(&beacon_config), &beacon_keys);
+		CHECK(plain == GLASSED_B30_MARINES_HASH, "Glassed's b30 before its boss hashes to %08lx, not %08lx", plain,
+			(unsigned long)GLASSED_B30_MARINES_HASH);
+		CHECK(boss_read(BOSS_ENCOUNTER BOSS_PRIZE), "the boss refused");
+		one = royale_glassed_config_hash(royale_map_config_hash(&beacon_config), &beacon_keys);
+		CHECK(one != plain, "the boss left out of the hash");
+		CHECK(boss_read(BOSS_ENCOUNTER "prize = \"epic\"\n"), "another prize refused");
+		CHECK(royale_glassed_config_hash(royale_map_config_hash(&beacon_config), &beacon_keys) != one,
+			"another prize hashes the same");
+		CHECK(boss_read("encounter = \"shaftB_wide\"\n" BOSS_PRIZE), "another encounter refused");
+		CHECK(royale_glassed_config_hash(royale_map_config_hash(&beacon_config), &beacon_keys) != one,
+			"another encounter hashes the same");
 		return 0;
 	}
 	fprintf(stderr, "no case %s\n", case_name);
