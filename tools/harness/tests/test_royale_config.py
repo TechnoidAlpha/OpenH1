@@ -129,7 +129,10 @@ NEGATIVE_CONTROLS = {
     "marines-keys-unchecked": (("\t\tif (marines_keys[index] != FLAG(NUMBER_OF_MARINES_KEYS) - 1)\n\t\t\treturn FALSE;\n",
                                 ""), "marines", "Marines with no encounter read"),
     # a key given twice let through
-    "marines-key-twice-read": (("if (bit == NONE || (*keys & FLAG(bit)) != 0)", "if (bit == NONE)"), "marines", "a radius given twice read"),
+    "marines-key-twice-read": (("if (bit == NONE || (*keys & FLAG(bit)) != 0)\n\t\treturn FALSE;\n\t*keys |= FLAG(bit);\n"
+                               "\tif (bit == _marines_key_start_radius)",
+                               "if (bit == NONE)\n\t\treturn FALSE;\n\t*keys |= FLAG(bit);\n\tif (bit == _marines_key_start_radius)"),
+                              "marines", "a radius given twice read"),
     # a squad the file does not list let through as the one fought
     "marines-unfought-read": (("\t\tif (!fought)\n\t\t\treturn FALSE;\n", ""), "marines",
                               "a squad the file does not list read"),
@@ -155,10 +158,10 @@ NEGATIVE_CONTROLS = {
     "boss-skipped": (('if (array && glassed && !strcmp(name, "boss"))', "if (FALSE)"), "boss"),
     "second-boss-read": (("if (glassed->boss_count >= ROYALE_GLASSED_MAXIMUM_BOSSES)\n\t\t\t\t\tgoto fail;",
                           "if (glassed->boss_count >= ROYALE_GLASSED_MAXIMUM_BOSSES)\n\t\t\t\t{\n"
-                          "\t\t\t\t\tsection = _section_boss;\n\t\t\t\t\tcontinue;\n\t\t\t\t}"),
+                          "\t\t\t\t\tsection = _section_unknown;\n\t\t\t\t\tcontinue;\n\t\t\t\t}"),
                          "boss", "a second boss read"),
     "boss-keys-unchecked": (("\t\tif (boss_keys[index] != FLAG(NUMBER_OF_BOSS_KEYS) - 1)\n\t\t\treturn FALSE;\n", ""),
-                            "boss", "a boss with no prize read"),
+                            "boss", "a boss with no encounter read"),
     "boss-key-twice-read": (("if (bit == NONE || (*keys & FLAG(bit)) != 0)\n\t\treturn FALSE;\n\t*keys |= FLAG(bit);\n"
                              "\tif (bit == _boss_key_prize)",
                              "if (bit == NONE)\n\t\treturn FALSE;\n\t*keys |= FLAG(bit);\n\tif (bit == _boss_key_prize)"),
