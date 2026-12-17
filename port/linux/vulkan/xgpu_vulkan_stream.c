@@ -674,7 +674,9 @@ static struct
 	int drawn_set;
 	float drawn_conversion[2][4], drawn_scale[4], drawn_offset[4], drawn_screen_offset;
 	int32_t drawn_viewport[4];
-	/* Stage 3 primary-ray / visbuf world camera state */
+	/* Stage 3 primary-ray / visbuf world + FP camera state */
+	float begin_camera[4][4];
+	int begin_camera_valid;
 	float world_depth_line[2];
 	float world_depth_range[2];
 	float world_to_clip[4][4];
@@ -682,6 +684,15 @@ static struct
 	int32_t prev_world_viewport[4];
 	int world_camera_captured;
 	int prev_world_camera_valid;
+	float fp_world_to_clip[4][4];
+	float fp_prev_world_to_clip[4][4];
+	float fp_depth_range[2];
+	int32_t prev_fp_viewport[4];
+	int fp_camera_captured;
+	int fp_prev_camera_valid;
+	int fp_d3d8_drawn;
+	int primary_drawn;
+	uint32_t structure_mesh;
 	/* Wave 64: prepass.inputs & prepass.guides aliased onto Wavefront PT's di_surf & wf_mat */
 	int inputs_aliased;
 	int pt_native;
@@ -6227,6 +6238,7 @@ static void sky_deferred_end(void);
 static void decal_run_end(void);
 static void stream_gbuffer_prepare_host_geometry(void);
 static void stream_gbuffer_flush_host_geometry(const struct xgpu_world_ao_pass *pass);
+static void stream_pt_primary_flush(const struct xgpu_world_ao_pass *end_pass);
 
 static void sky_deferred_begin(void)
 {
@@ -6252,6 +6264,11 @@ static void sky_deferred_begin(void)
 		coalesced_draw_flush();
 		stream.bound_mode = -1;
 	}
+	/* Wave 3A: in Mode 2 (VisBuf), execute World+FP VisBuf, Primary Shade, and GPU-indirect
+	 * 3D terrain clutter BEFORE deferred sky begins so sky gets 80-95% Hardware Early-Z rejection! */
+	if (prepass.active && xgpu_vulkan_lt2_primary_mode() == 2 && pt_primary_active() &&
+		!prepass.primary_drawn && prepass.world_camera_captured && prepass.begin_camera_valid)
+		stream_pt_primary_flush(NULL);
 	depth_img = target_image(stream.depth);
 	sky.deferred = 1;
 	sky.early_z = prepass.direct_depth && !stream.preparing && depth_img &&
@@ -6449,8 +6466,9 @@ static void draw_input(const struct draw_input *input)
 		prepass.drawn_set = 1;
 
 		/* Stage 3 primary-ray / visbuf mode: skip world BSP and opaque model
-		rasterization (captured world camera drives primary rays / visbuf at
-		PREPASS_END); first-person viewmodels continue rasterizing normally. */
+		rasterization (captured world camera drives primary rays / visbuf before
+		deferred sky or at PREPASS_END); in Mode 2 (VisBuf), also capture FP
+		camera/depth range and bypass opaque D3D8 FP weapon rasterization. */
 		if (pt_primary_active() && MATERIAL_TAGGED())
 		{
 			int kind = MATERIAL_KIND();
@@ -6489,6 +6507,36 @@ static void draw_input(const struct draw_input *input)
 					return;
 				}
 			}
+			else if (kind == MATERIAL_KIND_FIRST_PERSON && xgpu_vulkan_lt2_primary_mode() == 2 &&
+				material_model_drawn(stream.definition))
+			{
+				if (!prepass.fp_camera_captured && draw_depth_line(stream.first_person_line))
+				{
+					memcpy(prepass.fp_world_to_clip, stream.constants[XGPU_VERTEX_CONSTANT_BIAS - 96],
+						sizeof(prepass.fp_world_to_clip));
+					prepass.fp_depth_range[0] = stream.dynamic.depth_range[0];
+					prepass.fp_depth_range[1] = stream.dynamic.depth_range[1];
+					prepass.fp_camera_captured = 1;
+					if (stream.depth)
+						stream.first_person_depth = stream.depth;
+				}
+				if (prepass.fp_camera_captured && !prepass.fp_d3d8_drawn)
+				{
+					model_drawn_note(3);
+					if (prepass.direct_depth)
+					{
+						int can_skip = !debug_switch("HALO_LT_MASKING_DRAWN", &material.masking_drawn) &&
+							skip_fp_motion_replay() &&
+							(!motion.on || (skip_model_motion_replay() &&
+								material.prepass_motion_ready == motion.on &&
+								motion_resolve_lt2_shader() != VK_NULL_HANDLE));
+
+						if (!can_skip)
+							prepass.replay_needed++;
+					}
+					return;
+				}
+			}
 		}
 
 		/* (the material draws in the twins' place: a surface's lightmap pass
@@ -6503,6 +6551,8 @@ static void draw_input(const struct draw_input *input)
 		{
 			material.recorded = 0;
 			(void)material_draw(input);
+			if (MATERIAL_KIND() == MATERIAL_KIND_FIRST_PERSON && material.recorded)
+				prepass.fp_d3d8_drawn = 1;
 			model_drawn_note(material.recorded);
 			if (prepass.direct_depth)
 			{
@@ -10086,6 +10136,8 @@ static void stream_world_ao_mesh(void *context, const struct xgpu_stream_world_a
 		if (record->id == 0 && record->count == 0)
 		{
 			prepass.prev_world_camera_valid = 0;
+			prepass.fp_prev_camera_valid = 0;
+			prepass.structure_mesh = 0u;
 			xgpu_vulkan_lt2_reflect_water_wakes(NULL, 0);
 			xgpu_vulkan_lt2_weather_set(NULL);
 			xgpu_vulkan_lt2_blasts_set(NULL, 0);
@@ -10102,11 +10154,34 @@ static void stream_world_ao_mesh(void *context, const struct xgpu_stream_world_a
 
 static void stream_world_ao_instances(void *context, const struct xgpu_stream_world_ao_instances *record)
 {
+	static const float identity[3][4] = {
+		{ 1.0f, 0.0f, 0.0f, 0.0f },
+		{ 0.0f, 1.0f, 0.0f, 0.0f },
+		{ 0.0f, 0.0f, 1.0f, 0.0f }
+	};
+	const struct xgpu_world_ao_instance *insts = record->size ? host_pointer(record->data) : NULL;
+	uint32_t i, found = 0u;
+
 	(void)context;
 	glass_batch_flush();
 	coalesced_draw_flush();
 	lights_restart();
-	xgpu_vulkan_rt_instances(record->size ? host_pointer(record->data) : NULL, record->count);
+	if (insts)
+	{
+		for (i = 0; i < record->count; i++)
+		{
+			if (insts[i].kind == XGPU_WORLD_AO_INSTANCE_STRUCTURE &&
+				!(insts[i].pad & XGPU_WORLD_AO_INSTANCE_GLASS) &&
+				insts[i].mesh > 0u && insts[i].mesh < XGPU_STREAM_WORLD_AO_MESHES &&
+				!memcmp(insts[i].transform, identity, sizeof(identity)))
+			{
+				found = insts[i].mesh;
+				break;
+			}
+		}
+	}
+	prepass.structure_mesh = found;
+	xgpu_vulkan_rt_instances(insts, record->count);
 }
 
 static void stream_world_rt_keyframes(void *context, const struct xgpu_stream_world_rt_keyframes *record)
@@ -12363,6 +12438,168 @@ static void stream_gbuffer_flush_host_geometry(const struct xgpu_world_ao_pass *
 	xgpu_vulkan_terrain_draw_clutter(pass);
 }
 
+static void stream_pt_build_fp_camera(float out[4][4], const float world_cam[4][4],
+	const float world_clip[4][4], const float fp_clip[4][4])
+{
+	float t = world_cam[2][3];
+	float r2, d2, mr, md;
+	int k;
+
+	if (!(t > 0.0f))
+	{
+		/* Derive FP tangent scale t_fp = tan(fp_fov/2) / tan(world_fov/2) = ||world_row1_perp|| / ||fp_row1_perp||
+		 * so Mode 2 early flush (before PREPASS_END delivers viewmodel_projection_tangent_scale) is exact. */
+		float w3_2 = world_clip[3][0] * world_clip[3][0] + world_clip[3][1] * world_clip[3][1] +
+			world_clip[3][2] * world_clip[3][2];
+		float f3_2 = fp_clip[3][0] * fp_clip[3][0] + fp_clip[3][1] * fp_clip[3][1] +
+			fp_clip[3][2] * fp_clip[3][2];
+		float w13 = w3_2 > 1.0e-12f ? (world_clip[1][0] * world_clip[3][0] + world_clip[1][1] * world_clip[3][1] +
+			world_clip[1][2] * world_clip[3][2]) / w3_2 : 0.0f;
+		float f13 = f3_2 > 1.0e-12f ? (fp_clip[1][0] * fp_clip[3][0] + fp_clip[1][1] * fp_clip[3][1] +
+			fp_clip[1][2] * fp_clip[3][2]) / f3_2 : 0.0f;
+		float wp2 = 0.0f, fp2 = 0.0f;
+
+		for (k = 0; k < 3; k++)
+		{
+			float wp = world_clip[1][k] - w13 * world_clip[3][k];
+			float fp = fp_clip[1][k] - f13 * fp_clip[3][k];
+			wp2 += wp * wp;
+			fp2 += fp * fp;
+		}
+		t = (wp2 > 1.0e-12f && fp2 > 1.0e-12f) ? sqrtf(wp2 / fp2) : 1.0f;
+		if (!(t > 0.05f && t < 10.0f))
+			t = 1.0f;
+	}
+	memcpy(out, world_cam, sizeof(float[4][4]));
+	r2 = world_cam[2][0] * world_cam[2][0] + world_cam[2][1] * world_cam[2][1] + world_cam[2][2] * world_cam[2][2];
+	d2 = world_cam[3][0] * world_cam[3][0] + world_cam[3][1] * world_cam[3][1] + world_cam[3][2] * world_cam[3][2];
+	mr = r2 > 1.0e-12f ? (world_cam[1][0] * world_cam[2][0] + world_cam[1][1] * world_cam[2][1] +
+		world_cam[1][2] * world_cam[2][2]) / r2 : 0.0f;
+	md = d2 > 1.0e-12f ? (world_cam[1][0] * world_cam[3][0] + world_cam[1][1] * world_cam[3][1] +
+		world_cam[1][2] * world_cam[3][2]) / d2 : 0.0f;
+	for (k = 0; k < 3; k++)
+	{
+		float off = world_cam[2][k] * mr + world_cam[3][k] * md;
+		out[1][k] = world_cam[1][k] - off + off * t;
+		out[2][k] = world_cam[2][k] * t;
+		out[3][k] = world_cam[3][k] * t;
+	}
+	out[2][3] = t;
+}
+
+static void stream_pt_primary_flush(const struct xgpu_world_ao_pass *end_pass)
+{
+	struct xgpu_world_ao_pass pass_use;
+	struct xgpu_vulkan_image *depth_img;
+	struct xgpu_vulkan_lt2_primary_params p;
+	int prev_same_viewport, fp_valid, fp_prev_same;
+	int axis;
+
+	if (prepass.primary_drawn || !pt_primary_active() || !prepass.world_camera_captured)
+		return;
+	if (end_pass)
+	{
+		pass_use = *end_pass;
+	}
+	else
+	{
+		if (!prepass.begin_camera_valid)
+			return;
+		memset(&pass_use, 0, sizeof(pass_use));
+		memcpy(pass_use.camera, prepass.begin_camera, sizeof(pass_use.camera));
+		if (prepass.drawn_set && prepass.drawn_viewport[2] > 0 && prepass.drawn_viewport[3] > 0)
+		{
+			pass_use.corners[0] = prepass.drawn_viewport[0];
+			pass_use.corners[1] = prepass.drawn_viewport[1];
+			pass_use.corners[2] = prepass.drawn_viewport[0] + prepass.drawn_viewport[2];
+			pass_use.corners[3] = prepass.drawn_viewport[1] + prepass.drawn_viewport[3];
+		}
+		else
+		{
+			pass_use.corners[0] = 0;
+			pass_use.corners[1] = 0;
+			pass_use.corners[2] = (int32_t)prepass.width;
+			pass_use.corners[3] = (int32_t)prepass.height;
+		}
+		if (prepass.drawn_set)
+		{
+			float drawn[4];
+
+			xgpu_vulkan_lt_drawn(pass_use.corners, (const float (*)[4])prepass.drawn_conversion,
+				prepass.drawn_scale, prepass.drawn_offset, prepass.drawn_screen_offset,
+				prepass.drawn_viewport, drawn);
+			/* Use xgpu_vulkan_lt_drawn_camera (NOT xgpu_vulkan_lt_drawn_pass) so PREPASS_END's
+			 * lt_drawn_before history state is never double-advanced! */
+			xgpu_vulkan_lt_drawn_camera(pass_use.camera, drawn);
+		}
+		xgpu_vulkan_rt_set_camera(pass_use.camera);
+	}
+
+	depth_img = prepass_depth_image();
+	if (end_pass)
+		targets_bind();
+	if (!depth_img || !material.targets[0] || (!prepass.pt_native && !material.targets[1]) ||
+		!material.targets[2] || !prepass.inputs || !prepass.guides || !xgpu_vulkan_rt_build())
+		return;
+
+	prev_same_viewport = prepass.prev_world_camera_valid &&
+		!memcmp(prepass.prev_world_viewport, prepass.drawn_viewport, sizeof(prepass.prev_world_viewport));
+	fp_valid = (xgpu_vulkan_lt2_primary_mode() == 2) && prepass.fp_camera_captured && !prepass.fp_d3d8_drawn;
+	fp_prev_same = fp_valid && prepass.fp_prev_camera_valid &&
+		!memcmp(prepass.prev_fp_viewport, prepass.drawn_viewport, sizeof(prepass.prev_fp_viewport));
+
+	memset(&p, 0, sizeof(p));
+	p.pass = &pass_use;
+	p.depth = depth_img;
+	p.diffuse = material.targets[0];
+	p.specular = material.targets[1];
+	p.emission = material.targets[2];
+	p.inputs = prepass.inputs;
+	p.guides = prepass.guides;
+	memcpy(p.world_depth_line, prepass.world_depth_line, sizeof(p.world_depth_line));
+	memcpy(p.world_depth_range, prepass.world_depth_range, sizeof(p.world_depth_range));
+	memcpy(p.world_to_clip, prepass.world_to_clip, sizeof(p.world_to_clip));
+	memcpy(p.prev_world_to_clip, prev_same_viewport ? prepass.prev_world_to_clip : prepass.world_to_clip,
+		sizeof(p.prev_world_to_clip));
+	if (fp_valid)
+	{
+		stream_pt_build_fp_camera(p.fp_camera, pass_use.camera, prepass.world_to_clip, prepass.fp_world_to_clip);
+		memcpy(p.fp_world_to_clip, prepass.fp_world_to_clip, sizeof(p.fp_world_to_clip));
+		memcpy(p.fp_prev_world_to_clip, fp_prev_same ? prepass.fp_prev_world_to_clip : prepass.fp_world_to_clip,
+			sizeof(p.fp_prev_world_to_clip));
+		memcpy(p.fp_depth_range, prepass.fp_depth_range, sizeof(p.fp_depth_range));
+		p.fp_valid = 1;
+		p.fp_prev_valid = fp_prev_same;
+	}
+	for (axis = 0; axis < 4; axis++)
+		p.viewport[axis] = (float)prepass.drawn_viewport[axis];
+	memcpy(p.rectangle, pass_use.corners, sizeof(p.rectangle));
+	p.structure_mesh = prepass.structure_mesh;
+	p.prev_valid = prev_same_viewport;
+	p.pt_native = prepass.pt_native;
+
+	if (xgpu_vulkan_lt2_primary_draw(&p))
+	{
+		material.drawn = 1;
+		prepass.primary_drawn = 1;
+		if (p.pt_native && xgpu_vulkan_lt2_primary_mode() == 2)
+			material.clutter_drawn = 1;
+	}
+	memcpy(prepass.prev_world_to_clip, prepass.world_to_clip, sizeof(prepass.prev_world_to_clip));
+	memcpy(prepass.prev_world_viewport, prepass.drawn_viewport, sizeof(prepass.prev_world_viewport));
+	prepass.prev_world_camera_valid = 1;
+	if (fp_valid)
+	{
+		memcpy(prepass.fp_prev_world_to_clip, prepass.fp_world_to_clip, sizeof(prepass.fp_prev_world_to_clip));
+		memcpy(prepass.prev_fp_viewport, prepass.drawn_viewport, sizeof(prepass.prev_fp_viewport));
+		prepass.fp_prev_camera_valid = 1;
+	}
+	else
+	{
+		prepass.fp_prev_camera_valid = 0;
+	}
+}
+
 static void stream_world_ao_prepass(void *context, const struct xgpu_stream_world_ao_prepass *record)
 {
 	struct stream_target *target = target_get(record->target);
@@ -12557,8 +12794,24 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 					return;
 			}
 			if (prepass.width != target->width || prepass.height != target->height || !pt_primary_active())
+			{
 				prepass.prev_world_camera_valid = 0;
+				prepass.fp_prev_camera_valid = 0;
+			}
+			if (record->pass.camera[1][0] != 0.0f || record->pass.camera[1][1] != 0.0f ||
+				record->pass.camera[1][2] != 0.0f)
+			{
+				memcpy(prepass.begin_camera, record->pass.camera, sizeof(prepass.begin_camera));
+				prepass.begin_camera_valid = 1;
+			}
+			else
+			{
+				prepass.begin_camera_valid = 0;
+			}
 			prepass.world_camera_captured = 0;
+			prepass.fp_camera_captured = 0;
+			prepass.fp_d3d8_drawn = 0;
+			prepass.primary_drawn = 0;
 			prepass.width = target->width;
 			prepass.height = target->height;
 			prepass.begin_color = stream.color;
@@ -12692,43 +12945,8 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 		}
 		xgpu_vulkan_rt_set_camera(xgpu_vulkan_lt_mode() ? lt_pass.camera : record->pass.camera);
 
-		if (pt_primary_active() && prepass.world_camera_captured)
-		{
-			struct xgpu_vulkan_image *depth_img = prepass_depth_image();
-
-			targets_bind();
-			if (depth_img && material.targets[0] && (prepass.pt_native || material.targets[1]) && material.targets[2] &&
-				prepass.inputs && prepass.guides && xgpu_vulkan_rt_build())
-			{
-				struct xgpu_vulkan_lt2_primary_params p;
-				int prev_same_viewport = prepass.prev_world_camera_valid &&
-					!memcmp(prepass.prev_world_viewport, prepass.drawn_viewport, sizeof(prepass.prev_world_viewport));
-
-				memset(&p, 0, sizeof(p));
-				p.pass = &lt_pass;
-				p.depth = depth_img;
-				p.diffuse = material.targets[0];
-				p.specular = material.targets[1];
-				p.emission = material.targets[2];
-				p.inputs = prepass.inputs;
-				p.guides = prepass.guides;
-				memcpy(p.world_depth_line, prepass.world_depth_line, sizeof(p.world_depth_line));
-				memcpy(p.world_depth_range, prepass.world_depth_range, sizeof(p.world_depth_range));
-				memcpy(p.world_to_clip, prepass.world_to_clip, sizeof(p.world_to_clip));
-				memcpy(p.prev_world_to_clip, prev_same_viewport ? prepass.prev_world_to_clip : prepass.world_to_clip,
-					sizeof(p.prev_world_to_clip));
-				for (axis = 0; axis < 4; axis++)
-					p.viewport[axis] = (float)prepass.drawn_viewport[axis];
-				memcpy(p.rectangle, lt_pass.corners, sizeof(p.rectangle));
-				p.prev_valid = prev_same_viewport;
-				p.pt_native = prepass.pt_native;
-				if (xgpu_vulkan_lt2_primary_draw(&p))
-					material.drawn = 1;
-				memcpy(prepass.prev_world_to_clip, prepass.world_to_clip, sizeof(prepass.prev_world_to_clip));
-				memcpy(prepass.prev_world_viewport, prepass.drawn_viewport, sizeof(prepass.prev_world_viewport));
-				prepass.prev_world_camera_valid = 1;
-			}
-		}
+		if (pt_primary_active() && prepass.world_camera_captured && !prepass.primary_drawn)
+			stream_pt_primary_flush(&lt_pass);
 
 		if (!xgpu_vulkan_lt_mode())
 			prepass_draw_occlusion(&record->pass);

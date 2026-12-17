@@ -99,9 +99,11 @@
 #define SCENE_INSTANCE_PREV_TRANSFORM 0u
 // word 12: previous-frame skinned output word offset plus 1 in hit_skinned_prev (set 1, binding 3), or 0 if rigid
 #define SCENE_INSTANCE_PREV_SKINNED 12u
-// word 13: previous-frame flags (SCENE_INSTANCE_PREV_*_BIT)
+// word 13: previous-frame flags (bit 0: SCENE_INSTANCE_PREV_VALID_BIT; bits 16..31: rock_index + 1u when
+// SCENE_INSTANCE_ROCK_BIT is set, 0 = none)
 #define SCENE_INSTANCE_PREV_FLAGS 13u
-// word 14: mesh id | (kind << 16), where kind is 0=structure, 1=model, 2=first_person, 3=glow/non-primary
+// word 14: mesh id | (kind << 16), where kind is 0=structure, 1=model, 2=first_person, 3=glow/non-primary,
+// 4=player_1p_legs
 #define SCENE_INSTANCE_PREV_MESH_KIND 14u
 // word 15: owner custom index, matching inputs.w
 #define SCENE_INSTANCE_PREV_OWNER 15u
@@ -109,6 +111,8 @@
 #define SCENE_INSTANCE_PREV_RESERVED1 SCENE_INSTANCE_PREV_OWNER
 // bit 0: instance matched a previous-frame entry by SCENE_INSTANCE_OBJECT (0 on first frame, where prev == curr)
 #define SCENE_INSTANCE_PREV_VALID_BIT 1u
+// bits 16..31 of SCENE_INSTANCE_PREV_FLAGS: rock_index + 1u when SCENE_INSTANCE_ROCK_BIT is set (0 = none)
+#define SCENE_INSTANCE_PREV_ROCK_SHIFT 16u
 
 // its flags:
 // (engine-still) its nodes can never move, from the tags: structure; scenery, sound scenery or a light fixture with
@@ -130,6 +134,13 @@
 // (engine-still, bit 16) non-skinned rigid object safe for world-space SHaRC caching this frame
 // (stationary since previous frame, or large non-rotating architectural machine translating slowly)
 #define SCENE_INSTANCE_SHARC_BIT (1u << 16)
+// (gpu-feed, bits 20-22) per-instance culling & rock-collar metadata:
+// bit 20: mesh has at least one two-sided material
+#define SCENE_INSTANCE_TWO_SIDED_BIT (1u << 20)
+// bit 21: 3x3 object-to-world transform has negative determinant (mirrored winding)
+#define SCENE_INSTANCE_NEG_DET_BIT   (1u << 21)
+// bit 22: grounded rock scenery instance; upper 16 bits of SCENE_INSTANCE_PREV_FLAGS carry (rock_index + 1u)
+#define SCENE_INSTANCE_ROCK_BIT      (1u << 22)
 // (16-31 reserved for the owners above in this order: engine-still 16-19, gpu-feed 20-23,
 // bindless 24-27)
 

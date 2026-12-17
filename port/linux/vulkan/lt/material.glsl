@@ -38,6 +38,7 @@ bool material_secondary_diffuse = false;
 #define EVAL_SELF_ILLUMINATION_UNFILTERED (1u << 13)
 #define EVAL_SPECULAR_EXTRA_SHINY (1u << 17)
 #define EVAL_REFLECTION (1u << 19)
+#define EVAL_ANIMATED (1u << 20)
 // (R3: the shader's reflection a dynamic mirror (its reflection flags' dynamic mirror bit, with a brightness): a
 // perfect specular surface, roughness 0, its reflection the traced one in the place of classic's second view, its
 // strength the reflection pass's as for any reflection (the mirror pass's mirror_color from the same constants, by the
@@ -668,10 +669,12 @@ Material material_model_at(uint at, uint bits, vec4 t0, vec4 t1, vec4 t2, vec4 c
 // camera-distance fade of the cube (reflection_falloff/cutoff) is a level of detail of the
 // cube's, not the material's, and is left out.
 
-// (the hit table's instance colours, xgpu_spirv.h's XGPU_SPIRV_RT_HIT_INSTANCES: at instances_at (the current
+// (the hit table's instance colours, xgpu_vulkan_rt.c's RT_HIT_INSTANCES: at instances_at (the current
 // scene's copy, xgpu_vulkan_rt_instances_at), by the built instance's id its entries' first and count, then from
-// HIT_INSTANCE_ENTRIES the entries (material, self-illumination colour, change colour))
-#define HIT_INSTANCE_ENTRIES (2u * 4096u)
+// HIT_INSTANCE_ENTRIES the entries (material, self-illumination colour, change colour); widened to 8192 to match
+// SCENE_INSTANCES_MOST)
+#define HIT_INSTANCE_MAX 8192u
+#define HIT_INSTANCE_ENTRIES (2u * HIT_INSTANCE_MAX)
 
 // the self-illumination and change colours an instance's object's draw of the material takes now (D3DCOLOR's rgb,
 // as the combiners read them); false where it has none (si 0, cc white: an object with no such shader, or none given)
@@ -679,7 +682,7 @@ bool instance_colours(uint instances_at, uint instance, uint material, out vec3 
 {
     si = vec3(0.0);
     cc = vec3(1.0);
-    if (instances_at == 0u || instance >= 4096u)
+    if (instances_at == 0u || instance >= HIT_INSTANCE_MAX)
         return false;
     uint first = table.words[instances_at + 2u * instance], count = table.words[instances_at + 2u * instance + 1u];
     for (uint k = 0u; k < count; k++)
@@ -695,10 +698,42 @@ bool instance_colours(uint instances_at, uint instance, uint material, out vec3 
     return false;
 }
 
+// Marker stored in HIT_EVAL_FRAMES word 5 (plasma) for EVAL_CLASS_MODEL when words 3-4 hold (cos, sin) float bits
+// of shader_model.texture_animation rotation (world_rt_game.c's world_rt_source_material_frame).
+#define EVAL_MODEL_UV_ROT_MAGIC 0x4D555631u
+
+// Applies per-frame animated UV transform from HIT_EVAL_FRAMES to base UV (and rotates derivatives when rotated)
+// for both EVAL_CLASS_ENVIRONMENT (scroll) and EVAL_CLASS_MODEL (scroll + 2D rotation around r_center).
+vec2 eval_uv_frame(uint material, vec2 st, inout vec2 dx, inout vec2 dy, uint frame_at)
+{
+    if (frame_at == 0u)
+        return st;
+    uint bits = table.words[HIT_EVALS + material * 32u + 1u];
+    if ((bits & EVAL_ANIMATED) == 0u)
+        return st;
+    uint frame = frame_at + material * 8u;
+#ifdef MATERIAL_STILL_FRAME
+    if ((table.words[frame + 6u] >> 24) == 0xFFu)
+        return st;
+#endif
+    vec2 off = vec2(uintBitsToFloat(table.words[frame + 1u]), uintBitsToFloat(table.words[frame + 2u]));
+    if ((bits & 15u) == EVAL_CLASS_MODEL && table.words[frame + 5u] == EVAL_MODEL_UV_ROT_MAGIC)
+    {
+        float c = uintBitsToFloat(table.words[frame + 3u]);
+        float s = uintBitsToFloat(table.words[frame + 4u]);
+        dx = vec2(c * dx.x - s * dx.y, s * dx.x + c * dx.y);
+        dy = vec2(c * dy.x - s * dy.y, s * dy.x + c * dy.y);
+        return vec2(c * st.x - s * st.y, s * st.x + c * st.y) + off;
+    }
+    return st + off;
+}
+
 // a model material at base map coordinates st (the mesh's, as the draw's vertex program takes them) with their
 // derivatives across the footprint; tbn the surface's frame; view_axis the view's (a ray's direction); si, cc the
-// object's colours (instance_colours). Unknown where the material is not a model's
-Material material_model(uint material, vec2 st, vec2 dx, vec2 dy, mat3 tbn, vec3 view_axis, vec3 si, vec3 cc)
+// object's colours (instance_colours); frame_at the animated frame table word (0 for static). Unknown where the
+// material is not a model's
+Material material_model(uint material, vec2 st, vec2 dx, vec2 dy, mat3 tbn, vec3 view_axis, vec3 si, vec3 cc,
+    uint frame_at)
 {
     Material m;
     m.known = false;
@@ -709,16 +744,25 @@ Material material_model(uint material, vec2 st, vec2 dx, vec2 dy, mat3 tbn, vec3
         return m;
     vec2 base_scale = vec2(uintBitsToFloat(table.words[at + 10u]), uintBitsToFloat(table.words[at + 11u]));
     vec2 detail_scale = vec2(uintBitsToFloat(table.words[at + 12u]), uintBitsToFloat(table.words[at + 13u]));
-    vec4 t0 = eval_texel(table.words[at + 2u], st * base_scale, dx * base_scale, dy * base_scale, false);
+    vec2 base_st = st * base_scale, base_dx = dx * base_scale, base_dy = dy * base_scale;
+    vec2 det_st = st * detail_scale, det_dx = dx * detail_scale, det_dy = dy * detail_scale;
+    if (frame_at != 0u && (bits & EVAL_ANIMATED) != 0u)
+    {
+        base_st = eval_uv_frame(material, base_st, base_dx, base_dy, frame_at);
+        det_st = base_st * detail_scale;
+        det_dx = base_dx * detail_scale;
+        det_dy = base_dy * detail_scale;
+    }
+    vec4 t0 = eval_texel(table.words[at + 2u], base_st, base_dx, base_dy, false);
 #ifdef MATERIAL_SECONDARY_FAST
     bool skip_model_detail = material_secondary_diffuse &&
         (bits & EVAL_ENVIRONMENT_ON_MODEL) == 0u && ((bits >> 6) & 3u) != 1u;
     vec4 t1 = skip_model_detail ? vec4(0.5) :
-        eval_texel(table.words[at + 3u], st * detail_scale, dx * detail_scale, dy * detail_scale, false);
+        eval_texel(table.words[at + 3u], det_st, det_dx, det_dy, false);
 #else
-    vec4 t1 = eval_texel(table.words[at + 3u], st * detail_scale, dx * detail_scale, dy * detail_scale, false);
+    vec4 t1 = eval_texel(table.words[at + 3u], det_st, det_dx, det_dy, false);
 #endif
-    vec4 t2 = eval_texel_mask(table.words[at + 4u], st * base_scale, dx * base_scale, dy * base_scale, false);
+    vec4 t2 = eval_texel_mask(table.words[at + 4u], base_st, base_dx, base_dy, false);
     float f = reg(dot(normalize(tbn[2]), -view_axis));
     vec4 perpendicular = vec4(eval_color(table.words[at + 22u]).rgb, uintBitsToFloat(table.words[at + 24u]));
     vec4 parallel = vec4(eval_color(table.words[at + 23u]).rgb, uintBitsToFloat(table.words[at + 25u]));
@@ -736,7 +780,7 @@ Material material_model(uint material, vec2 st, vec2 dx, vec2 dy, mat3 tbn, vec3
     if (normal_slot != 0u)
 #endif
     {
-        vec3 rgb = eval_texel_normal(normal_slot, st * base_scale, dx * base_scale, dy * base_scale, false).rgb;
+        vec3 rgb = eval_texel_normal(normal_slot, base_st, base_dx, base_dy, false).rgb;
         vec3 t = (rgb * 255.0 - 128.0) / 127.0;
         vec3 perturbed = tbn[0] * t.x - tbn[1] * t.y + tbn[2] * max(t.z, 0.001);
         if (dot(perturbed, perturbed) > 1.0e-8)
@@ -744,13 +788,18 @@ Material material_model(uint material, vec2 st, vec2 dx, vec2 dy, mat3 tbn, vec3
     }
     if (orm_slot != 0u)
     {
-        vec4 orm_tex = eval_texel_orm(orm_slot, st * base_scale, dx * base_scale, dy * base_scale, false);
+        vec4 orm_tex = eval_texel_orm(orm_slot, base_st, base_dx, base_dy, false);
         m.roughness = orm_tex.g;
         m.authored_roughness = true;
         if (MATERIAL_PT)
             material_pt_apply_orm(orm_tex, m);
     }
     return m;
+}
+
+Material material_model(uint material, vec2 st, vec2 dx, vec2 dy, mat3 tbn, vec3 view_axis, vec3 si, vec3 cc)
+{
+    return material_model(material, st, dx, dy, tbn, view_axis, si, cc, 0u);
 }
 
 // ... at base map coordinates uv (the vertex's, unscaled) and their derivatives (environment_coords)
@@ -951,7 +1000,7 @@ Material material_hit_cone_any(rayQueryEXT q, vec3 d, float wide, vec3 view_axis
     {
         vec3 si, cc;
         instance_colours(instances_at, uint(rayQueryGetIntersectionInstanceIdEXT(q, true)), material, si, cc);
-        return material_model(material, st, dx, dy, tbn, d, si, cc);
+        return material_model(material, st, dx, dy, tbn, d, si, cc, frame_at);
     }
     return material_environment(material, st, dx, dy, tbn, view_axis, frame_at);
 }

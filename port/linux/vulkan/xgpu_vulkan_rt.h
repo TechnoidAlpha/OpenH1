@@ -88,8 +88,17 @@ int xgpu_vulkan_rt_skinned_part_offset(uint32_t key, uint32_t vb_id,
 check as xgpu_vulkan_rt_store_metadata_only), 0 otherwise (e.g. ui.map). */
 int xgpu_vulkan_rt_has_structure(void);
 
+/* Active structure BSP mesh ID (0 if RT is not ready or no structure mesh is loaded). */
+uint32_t xgpu_vulkan_rt_structure_mesh(void);
+
 /* Built instance count in the active RT scene copy (0 if none built). */
 uint32_t xgpu_vulkan_rt_built_instance_count(void);
+
+/* Word offset of the active scene copy's rock ground-plane table in HitTable
+(up to XGPU_TERRAIN_MAX_ROCKS entries of 4 floats {dz/dx, dz/dy, z0, valid},
+indexed by ((SCENE_INSTANCE_PREV_FLAGS >> 16) - 1) when SCENE_INSTANCE_ROCK_BIT
+is set). Returns 0 if RT is not ready or no scene copy is built. */
+uint32_t xgpu_vulkan_rt_rock_planes_word(void);
 
 /* 1 if the BSP/model eval record has EVAL_ALPHA_TESTED (bit 10) set (or RT not ready). */
 int xgpu_vulkan_rt_material_alpha_tested(uint32_t material);

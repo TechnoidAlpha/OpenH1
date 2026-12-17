@@ -1177,6 +1177,8 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 		flags |= PBR_MAT_FOLIAGE;
 	if (domain == PBR_DOMAIN_SOSO)
 		flags |= PBR_MAT_INSTANCE_TINT;
+	if ((eval_bits & XGPU_WORLD_RT_EVAL_BIT_ANIMATED) != 0u)
+		flags |= PBR_MAT_HAS_TEX_ANIM;
 	if (has_mat && (mat_flags & XGPU_WORLD_RT_MATERIAL_TRANSPARENT) != 0u)
 		trans_mode = (ev->self_illumination >> XGPU_WORLD_RT_TRANSMISSION_MODE_SHIFT) & PBR_HDR_TRANS_MODE_MASK;
 

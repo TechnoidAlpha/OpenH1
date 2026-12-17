@@ -59,6 +59,9 @@ render-only.
 #include "cache/texture_cache.h"
 #include "game/game_globals.h"
 #include "items/weapon_definitions.h"
+#include "items/weapons.h"
+#include "models/model_animation_definitions.h"
+#include "view_fov.h"
 #include "rasterizer/common/rasterizer_common.h"
 #include "mods.h"
 #include "rasterizer/rasterizer.h"
@@ -96,6 +99,8 @@ unsigned long xgpu_image_serial(unsigned int image);
 unsigned long halo_world_rt_vb_id(void const *vb_data);
 /* (port/linux/src/xgpu_stream_encode.c) */
 void xgpu_backend_world_rt_sim_agents(const void *agents, unsigned int count);
+/* (source/game/players.c) */
+extern boolean local_player_is_first_person(short local_player_index);
 
 /* ---------- constants */
 
@@ -2813,12 +2818,199 @@ static void first_person_carry(float const then[3][3], float const now[3][3], fl
 		out[k] = now[0][k] * local[0] + now[1][k] * local[1] + now[2][k] * local[2];
 }
 
+/* Recovered animation_graph->nodes entry layout (matching first_person_weapons.c). */
+struct world_rt_animation_graph_node
+{
+	char name[TAG_STRING_LENGTH + 1];
+	byte reserved[0x20];
+};
+typedef char verify_world_rt_animation_graph_node_size[
+	sizeof(struct world_rt_animation_graph_node) == 0x40 ? 1 : -1];
+
+static struct
+{
+	int inited;
+	int valid;
+	long model;
+	long animation_graph;
+	short node_count;
+	short remap[WORLD_RT_NODES];
+} first_person_remap[2];
+
+static int first_person_remap_get(int which, long model_index, long anim_graph_index, short *out_count)
+{
+	struct model const *model;
+	struct animation_graph const *anim_graph;
+	short model_nodes, graph_nodes, model_node_index, node_index;
+	int valid;
+
+	if (which < 0 || which > 1 || model_index == NONE || anim_graph_index == NONE)
+		return 0;
+	if (first_person_remap[which].inited &&
+		first_person_remap[which].model == model_index &&
+		first_person_remap[which].animation_graph == anim_graph_index)
+	{
+		*out_count = first_person_remap[which].node_count;
+		return first_person_remap[which].valid;
+	}
+	model = model_definition_get(model_index);
+	anim_graph = animation_graph_definition_get(anim_graph_index);
+	first_person_remap[which].inited = 1;
+	first_person_remap[which].valid = 0;
+	first_person_remap[which].model = model_index;
+	first_person_remap[which].animation_graph = anim_graph_index;
+	first_person_remap[which].node_count = 0;
+	if (!model || !model->nodes.address || !anim_graph || !anim_graph->nodes.address)
+		return 0;
+	model_nodes = (short)MIN(model->nodes.count, WORLD_RT_NODES);
+	graph_nodes = (short)MIN(anim_graph->nodes.count, MAXIMUM_NODES_PER_ANIMATION);
+	valid = model_nodes > 0 && graph_nodes > 0;
+	for (model_node_index = 0; model_node_index < model_nodes; model_node_index++)
+	{
+		struct model_node const *model_node = TAG_BLOCK_GET_ELEMENT(
+			&model->nodes, model_node_index, struct model_node);
+		short mapped = NONE;
+
+		for (node_index = 0; node_index < graph_nodes; node_index++)
+		{
+			struct world_rt_animation_graph_node const *graph_node = TAG_BLOCK_GET_ELEMENT(
+				&anim_graph->nodes, node_index, struct world_rt_animation_graph_node);
+
+			if (!strcmp(model_node->name, graph_node->name))
+			{
+				mapped = node_index;
+				break;
+			}
+		}
+		first_person_remap[which].remap[model_node_index] = mapped;
+		if (mapped == NONE)
+			valid = 0;
+	}
+	first_person_remap[which].node_count = model_nodes;
+	first_person_remap[which].valid = valid;
+	*out_count = model_nodes;
+	return valid;
+}
+
+#ifndef HALO_VR
+/* Zero-lag live sampling of local player 0's current-frame first-person weapon (which=0)
+and hands (which=1) node matrices directly from first_person_weapon_render_update()'s fresh
+node_matrices[] before world_ao_window_begin() runs, eliminating the 1-frame animation lag
+of first_person_drawn[] (which is only recorded later during first_person_weapon_draw()). */
+static short first_person_live_sample(int which, long *out_model, long *out_unit,
+	struct world_proxies_frame *frames, short maximum, int *suppress_fallback)
+{
+	long player_index, unit_index, weapon_index, anim_graph_index, model_index;
+	struct unit_datum const *unit;
+	struct weapon_datum const *weapon;
+	struct weapon_definition const *weapon_definition;
+	struct animation_graph const *anim_graph;
+	struct real_matrix4x3 const *graph_nodes;
+	short node_count, count, node_index;
+
+	*suppress_fallback = 0;
+	if (which < 0 || which > 1 || render.local_player_index != 0)
+		return 0;
+	if (!viewmodel_is_visible())
+	{
+		*suppress_fallback = 1;
+		return 0;
+	}
+	player_index = local_player_get_player_index(0);
+	if (player_index == NONE)
+		return 0;
+	unit_index = player_get(player_index)->unit_index;
+	if (unit_index == NONE)
+		return 0;
+	unit = unit_try_and_get(unit_index);
+	if (!unit)
+		return 0;
+	if (!local_player_is_first_person(0) || unit->unit.current_zoom_level != NONE)
+	{
+		*suppress_fallback = 1;
+		return 0;
+	}
+	weapon_index = unit_inventory_get_weapon(unit_index, unit->unit.current_weapon_index);
+	if (weapon_index == NONE || first_person_weapon_get_local_index(weapon_index) != 0)
+		return 0;
+	weapon = weapon_try_and_get(weapon_index);
+	if (!weapon)
+		return 0;
+	weapon_definition = weapon_definition_get(weapon->definition_index);
+	if (!weapon_definition)
+		return 0;
+	anim_graph_index = weapon_definition->weapon.interface_definition.first_person_animations.index;
+	if (anim_graph_index == NONE)
+		return 0;
+	if (which == 0)
+	{
+		model_index = weapon_definition->weapon.interface_definition.first_person_model.index;
+	}
+	else
+	{
+		struct game_globals const *globals = scenario_get_game_globals();
+		struct game_globals_first_person_interface const *fp_iface;
+
+		if (!globals || globals->first_person_interface.count <= 0 || !globals->first_person_interface.address)
+			return 0;
+		fp_iface = TAG_BLOCK_GET_ELEMENT(&globals->first_person_interface, 0,
+			struct game_globals_first_person_interface);
+		model_index = fp_iface->hands.index;
+	}
+	if (model_index == NONE)
+	{
+		*suppress_fallback = 1;
+		return 0;
+	}
+	anim_graph = animation_graph_definition_get(anim_graph_index);
+	if (!anim_graph || anim_graph->nodes.count <= 0)
+		return 0;
+	if (!first_person_remap_get(which, model_index, anim_graph_index, &node_count) || node_count <= 0)
+		return 0;
+	graph_nodes = first_person_weapon_get_node_matrix(0, 0);
+	if (!graph_nodes)
+		return 0;
+	count = MIN(node_count, maximum);
+	for (node_index = 0; node_index < count; node_index++)
+	{
+		short graph_node_index = first_person_remap[which].remap[node_index];
+		struct real_matrix4x3 const *matrix;
+		struct world_proxies_frame *frame = &frames[node_index];
+		int axis;
+
+		if (graph_node_index < 0 || graph_node_index >= anim_graph->nodes.count ||
+			graph_node_index >= MAXIMUM_NODES_PER_ANIMATION)
+			return 0;
+		matrix = &graph_nodes[graph_node_index];
+		for (axis = 0; axis < 3; axis++)
+		{
+			frame->axes[0][axis] = matrix->scale * (&matrix->forward.i)[axis];
+			frame->axes[1][axis] = matrix->scale * (&matrix->left.i)[axis];
+			frame->axes[2][axis] = matrix->scale * (&matrix->up.i)[axis];
+			frame->position[axis] = (&matrix->position.x)[axis];
+		}
+	}
+	*out_model = model_index;
+	*out_unit = unit_index;
+	return count;
+}
+#endif
+
 short world_rt_source_first_person(int which, long *model, long *unit, struct world_proxies_frame *frames, short maximum)
 {
 	short count;
 	float then[3][3], now[3][3];
+#ifndef HALO_VR
+	int suppress_fallback = 0;
 
-	/* (the first local player's, drawn since world_rt_source_first_person_next) */
+	count = first_person_live_sample(which, model, unit, frames, maximum, &suppress_fallback);
+	if (count > 0)
+		return count;
+	if (suppress_fallback)
+		return 0;
+#endif
+	/* (fallback: dead-spectate / VR / edge cases — the first local player's,
+	drawn since world_rt_source_first_person_next) */
 	if (which < 0 || which > 1 || first_person_drawn[0][which].frame != first_person_frame ||
 		!first_person_drawn[0][which].node_count)
 		return 0;
@@ -2864,6 +3056,7 @@ void world_rt_source_first_person_next(void)
 void world_rt_source_first_person_forget(void)
 {
 	memset(first_person_drawn, 0, sizeof(first_person_drawn));
+	memset(first_person_remap, 0, sizeof(first_person_remap));
 	first_person_frame++;
 }
 
@@ -3335,6 +3528,28 @@ static void world_rt_eval_map(long bitmap_group, short type, short usage, short 
 	}
 }
 
+/* Returns 1 if shader_model's texture_animation (at offset 0xFC) has valid, finite,
+non-zero UV scroll/rotation channels that should be evaluated per frame. */
+static int world_rt_shader_model_has_texture_animation(struct shader_texture_animation const *anim)
+{
+	if (!anim)
+		return 0;
+	if (anim->u_source < 0 || anim->u_source >= NUMBER_OF_OBJECT_FUNCTION_REFERENCES ||
+		anim->v_source < 0 || anim->v_source >= NUMBER_OF_OBJECT_FUNCTION_REFERENCES ||
+		anim->r_source < 0 || anim->r_source >= NUMBER_OF_OBJECT_FUNCTION_REFERENCES)
+		return 0;
+	if (anim->u_function < 0 || anim->u_function >= NUMBER_OF_TRANSITION_FUNCTIONS ||
+		anim->v_function < 0 || anim->v_function >= NUMBER_OF_TRANSITION_FUNCTIONS ||
+		anim->r_function < 0 || anim->r_function >= NUMBER_OF_TRANSITION_FUNCTIONS)
+		return 0;
+	if (!isfinite(anim->u_period) || !isfinite(anim->u_phase) || !isfinite(anim->u_scale) ||
+		!isfinite(anim->v_period) || !isfinite(anim->v_phase) || !isfinite(anim->v_scale) ||
+		!isfinite(anim->r_period) || !isfinite(anim->r_phase) || !isfinite(anim->r_scale) ||
+		!isfinite(anim->r_center.x) || !isfinite(anim->r_center.y))
+		return 0;
+	return anim->u_scale != 0.0f || anim->v_scale != 0.0f || anim->r_scale != 0.0f;
+}
+
 int world_rt_source_material_eval(long shader_index, short permutation, int as_model, struct world_rt_source_eval *eval)
 {
 	struct shader const *shader = shader_index != NONE && tag_index_is_group(shader_index, SHADER_DEFINITION_TAG) ?
@@ -3379,6 +3594,8 @@ int world_rt_source_material_eval(long shader_index, short permutation, int as_m
 			return 0;
 		record->class_bits = 2u /* XGPU_WORLD_RT_EVAL_CLASS_MODEL */ | ((unsigned int)function << 6) |
 			((unsigned int)mask << 8) | (TEST_FLAG(flags, 0) ? 1u << 12 : 0u) | (TEST_FLAG(flags, 4) ? 1u << 13 : 0u);
+		if (world_rt_shader_model_has_texture_animation((struct shader_texture_animation const *)(tag + 0xFC)))
+			record->class_bits |= 1u << 20; /* XGPU_WORLD_RT_EVAL_BIT_ANIMATED */
 		/* (and for a ray's hit, which has no draw: the maps as the draw
 		binds them, the scales and the reflection's constants of the tag,
 		xgpu_stream.h's model class) */
@@ -3667,6 +3884,27 @@ int world_rt_source_material_frame(long shader_index, double game_time, struct w
 
 	memset(frame, 0, sizeof(*frame));
 	frame->index = index;
+	if (shader && shader->base.type == _world_rt_shader_type_model)
+	{
+		struct shader_texture_animation const *anim =
+			(struct shader_texture_animation const *)((byte const *)shader + 0xFC);
+		real_vector4d u_xform, v_xform;
+		float cos_v, sin_v;
+
+		if (!world_rt_shader_model_has_texture_animation(anim))
+			return 0;
+		shader_texture_animation_evaluate(anim, NULL, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f,
+			time, &u_xform, &v_xform);
+		frame->offset[0] = u_xform.n[3];
+		frame->offset[1] = v_xform.n[3];
+		cos_v = u_xform.n[0];
+		sin_v = v_xform.n[0];
+		memcpy(&frame->primary, &cos_v, sizeof(cos_v));
+		memcpy(&frame->secondary, &sin_v, sizeof(sin_v));
+		frame->plasma = 0x4D555631u; /* 'MUV1': EVAL_MODEL_UV_ROT_MAGIC */
+		frame->pad[0] = WORLD_RT_FRAME_STILL;
+		return 1;
+	}
 	if (!shader || shader->base.type != _world_rt_shader_type_environment)
 		return 0;
 	/* (the still values given, none animating yet: WORLD_RT_FRAME_STILL) */

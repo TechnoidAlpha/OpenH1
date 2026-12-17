@@ -148,9 +148,10 @@ scenes are: the GPU may still read a frame before's) */
 #define RT_EVAL_FRAMES 8u
 /* (the instances' colours, a copy for each scene, RT_SCENES: by the
 scene's built instance, its entries' first word and count, then the
-entries: xgpu_stream.h's XGPU_WORLD_AO_MESH_INSTANCE_COLOURS, rt_scene_colours) */
+entries: xgpu_stream.h's XGPU_WORLD_AO_MESH_INSTANCE_COLOURS, rt_scene_colours;
+widened to SCENE_INSTANCES_MOST = 8192 to match built instance capacity) */
 #define RT_HIT_INSTANCES (RT_HIT_EVAL_FRAME + RT_EVAL_FRAMES * XGPU_WORLD_RT_MATERIALS * 8u)
-#define RT_INSTANCE_WORDS (2u * XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM + 3u * XGPU_WORLD_RT_INSTANCE_COLOUR_ENTRIES)
+#define RT_INSTANCE_WORDS (2u * SCENE_INSTANCES_MOST + 3u * XGPU_WORLD_RT_INSTANCE_COLOUR_ENTRIES)
 /* (the light tree's model emitters' instances this frame, a copy for each
 scene: RT_EMITTER_SLOT_WORDS a slot of the emitters' list, its instance's
 transform (row-major 3x4), its built instance's id, a skinned one's
@@ -167,13 +168,24 @@ words 14 and 15 its glows' first word and count, the old light tree's
 tree_glow, xgpu_vulkan_rt_emitter_slots_at) */
 #define RT_GLOW_COPY (XGPU_WORLD_RT_GLOWS * XGPU_WORLD_RT_GLOW_WORDS)
 #define RT_HIT_GLOWS (RT_HIT_EMITTER_SLOTS + RT_SCENES * RT_EMITTER_SLOTS * RT_EMITTER_SLOT_WORDS)
+/* (grounded rock scenery ground-contact planes, one copy per scene: up to
+XGPU_TERRAIN_MAX_ROCKS entries of 4 floats {dz/dx, dz/dy, z0, valid}, indexed
+by ((SCENE_INSTANCE_PREV_FLAGS >> 16) - 1) when SCENE_INSTANCE_ROCK_BIT is set;
+xgpu_vulkan_rt_rock_planes_word) */
+#define RT_ROCK_PLANE_COPY (XGPU_TERRAIN_MAX_ROCKS * 4u)
+#define RT_HIT_ROCK_PLANES (RT_HIT_GLOWS + RT_EVAL_FRAMES * RT_GLOW_COPY)
 /* (then the scene's records, lt/scene_records.glsl's: each built instance's (a copy
 for each scene), each texture slot's and each mesh's; ~/dev/rt2-scene-records.md) */
-#define RT_HIT_SCENE (RT_HIT_GLOWS + RT_EVAL_FRAMES * RT_GLOW_COPY)
+#define RT_HIT_SCENE (RT_HIT_ROCK_PLANES + RT_SCENES * RT_ROCK_PLANE_COPY)
 _Static_assert(XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM <= SCENE_INSTANCES_MOST &&
+	SCENE_INSTANCES_MOST == 8192u &&
 	XGPU_WORLD_RT_TEXTURES == SCENE_TEXTURE_SLOTS &&
 	XGPU_STREAM_WORLD_AO_MESHES == SCENE_MESHES &&
-	XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM <= SCENE_INSTANCE_GLOW_INDEX_MASK + 1u,
+	XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM <= SCENE_INSTANCE_GLOW_INDEX_MASK + 1u &&
+	RT_HIT_INSTANCES < RT_HIT_EMITTER_SLOTS &&
+	RT_HIT_EMITTER_SLOTS < RT_HIT_GLOWS &&
+	RT_HIT_GLOWS < RT_HIT_ROCK_PLANES &&
+	RT_HIT_ROCK_PLANES < RT_HIT_SCENE,
 	"lt/scene_records.glsl's layout is the hit table's");
 #define RT_HIT_DATA (RT_HIT_SCENE + SCENE_RECORDS_WORDS(RT_SCENES))
 /* (the emitters' lists made in turn: one is made again only once the GPU
@@ -387,6 +399,8 @@ struct rt_mesh
 	materials, positions, UVs): computed lazily on first demand from hit_words */
 	uint64_t content_hash[2];
 	int content_hash_valid;
+	/* 1 if any triangle of this mesh references a material with XGPU_WORLD_RT_MATERIAL_TWO_SIDED */
+	uint8_t has_two_sided;
 };
 
 /* a skinned object (its key's): its mesh, its structure (refit from the
@@ -2194,6 +2208,18 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 		rt_texture_mark_usage(materials[index].bump_map, RT_TEX_USE_NORMAL);
 		rt_push_material_to_pbr(&materials[index]);
 	}
+	/* Track whether any triangle of this mesh uses a two-sided material (SCENE_INSTANCE_TWO_SIDED_BIT) */
+	for (index = 0; index < triangle_count; index++)
+	{
+		uint32_t mat_id = triangle_materials[index];
+
+		if (mat_id < XGPU_WORLD_RT_MATERIALS &&
+			(rt.materials_kept[mat_id].flags & XGPU_WORLD_RT_MATERIAL_TWO_SIDED) != 0u)
+		{
+			mesh->has_two_sided = 1u;
+			break;
+		}
+	}
 	/* (its alpha-tested triangles' micromap, made once their maps are
 	found: their map coordinates and materials kept till then) */
 	if (rt.micromaps && header->opaque_count < triangle_count)
@@ -3623,9 +3649,23 @@ int xgpu_vulkan_rt_has_structure(void)
 	return rt.ready && rt_store_structure() != 0;
 }
 
+uint32_t xgpu_vulkan_rt_structure_mesh(void)
+{
+	if (!rt.ready)
+		return 0u;
+	return rt.store_mesh ? rt.store_mesh : rt_store_structure();
+}
+
 uint32_t xgpu_vulkan_rt_built_instance_count(void)
 {
 	return rt.ready && rt.current >= 0 && rt.current < RT_SCENES ? rt.scenes[rt.current].count : 0u;
+}
+
+uint32_t xgpu_vulkan_rt_rock_planes_word(void)
+{
+	if (!rt.ready || rt.current < 0 || rt.current >= RT_SCENES)
+		return 0u;
+	return RT_HIT_ROCK_PLANES + (uint32_t)rt.current * RT_ROCK_PLANE_COPY;
 }
 
 /* the bake audit's (xgpu_vulkan_lt2_bake.c's lt2_bake_audit_dump,
@@ -6116,7 +6156,7 @@ int xgpu_vulkan_rt_store_object_glow_key(uint32_t mesh_id, uint32_t material, ui
 		rt_store_hash_words(app_key, words + 10u, 22u);
 		for (map = 0; map < 3u; map++)
 			rt_store_hash_u64(app_key, slot_hash ? slot_hash(rt.eval_slots[material][map]) : 0ull);
-		if (instances_at && built_id < XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM &&
+		if (instances_at && built_id < SCENE_INSTANCES_MOST &&
 			instances_at + 2u * built_id + 1u < rt.hit_capacity)
 		{
 			uint32_t first = rt.hit_words[instances_at + 2u * built_id];
@@ -6125,7 +6165,7 @@ int xgpu_vulkan_rt_store_object_glow_key(uint32_t mesh_id, uint32_t material, ui
 
 			for (k = 0; k < cnt; k++)
 			{
-				uint32_t entry = instances_at + 2u * XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM + 3u * (first + k);
+				uint32_t entry = instances_at + 2u * SCENE_INSTANCES_MOST + 3u * (first + k);
 
 				if (entry + 2u >= rt.hit_capacity)
 					break;
@@ -10581,6 +10621,9 @@ static void rt_scene_records(const struct rt_scene *scene)
 {
 	uint32_t which = (uint32_t)(scene - rt.scenes), at = SCENE_INSTANCE_AT + which * SCENE_INSTANCE_COPY, index;
 	uint32_t prev_base = at + SCENE_INSTANCE_PREV_LOCAL_OFFSET;
+	uint32_t rock_planes_base = RT_HIT_ROCK_PLANES + which * RT_ROCK_PLANE_COPY;
+	uint32_t rock_keys[XGPU_TERRAIN_MAX_ROCKS];
+	uint32_t rock_plane_count = 0u;
 	uint32_t record[SCENE_INSTANCE_WORDS], prev_record[SCENE_INSTANCE_PREV_WORDS];
 	uint64_t serial = xgpu_vulkan_serial();
 	struct rt_prev_inst *prev_table, *curr_table;
@@ -10626,6 +10669,18 @@ static void rt_scene_records(const struct rt_scene *scene)
 		as rt_meshes_build lays them out) */
 		if (mesh && mesh->count && (!mesh->indexed || mesh->opaque_count == mesh->count))
 			record[SCENE_INSTANCE_FLAGS] |= SCENE_INSTANCE_OPAQUE_BIT;
+		if (mesh && mesh->has_two_sided)
+			record[SCENE_INSTANCE_FLAGS] |= SCENE_INSTANCE_TWO_SIDED_BIT;
+		{
+			const float (*xf)[4] = rt.given[index].transform;
+			float cx = xf[0][1] * xf[1][2] - xf[0][2] * xf[1][1];
+			float cy = xf[0][2] * xf[1][0] - xf[0][0] * xf[1][2];
+			float cz = xf[0][0] * xf[1][1] - xf[0][1] * xf[1][0];
+			float det = cx * xf[2][0] + cy * xf[2][1] + cz * xf[2][2];
+
+			if (det < 0.0f)
+				record[SCENE_INSTANCE_FLAGS] |= SCENE_INSTANCE_NEG_DET_BIT;
+		}
 		record[SCENE_INSTANCE_CLUSTER] = 0xFFFFFFFFu;
 		/* (a skinned object's, built: its posed vertices in the skinning's
 		output, which its structure was refit from; its mesh's own in the hit
@@ -10703,6 +10758,44 @@ static void rt_scene_records(const struct rt_scene *scene)
 				}
 			}
 		}
+		/* Solve/lookup rock ground-contact plane before writing SCENE_INSTANCE / SCENE_INSTANCE_PREV
+		so rock instances carry SCENE_INSTANCE_ROCK_BIT and ((rock_idx + 1u) << 16) on frame 0. */
+		if (record[SCENE_INSTANCE_SKINNED] == 0u && mesh && mesh->indexed && !mesh->skinned &&
+			record[SCENE_INSTANCE_OBJECT] != 0xFFFFFFFFu && record[SCENE_INSTANCE_OBJECT] != 0u)
+		{
+			float rock_plane[4];
+
+			xgpu_vulkan_scenery_instance(rt.hit_words, rt.hit_used, RT_HIT_MESH,
+				record[SCENE_INSTANCE_OBJECT], rt.given[index].mesh, mesh->count,
+				rt.given[index].transform);
+			if (xgpu_vulkan_scenery_ground_plane(record[SCENE_INSTANCE_OBJECT], rock_plane))
+			{
+				uint32_t r = rock_plane_count, k;
+
+				for (k = 0u; k < rock_plane_count; k++)
+				{
+					if (rock_keys[k] == record[SCENE_INSTANCE_OBJECT])
+					{
+						r = k;
+						break;
+					}
+				}
+				if (r == rock_plane_count && rock_plane_count < XGPU_TERRAIN_MAX_ROCKS)
+				{
+					uint32_t rp_at = rock_planes_base + r * 4u;
+
+					rock_keys[r] = record[SCENE_INSTANCE_OBJECT];
+					rock_plane_count++;
+					if (memcmp(rt.hit_words + rp_at, rock_plane, sizeof(rock_plane)))
+						rt_hit_write(rp_at, rock_plane, 4u);
+				}
+				if (r < XGPU_TERRAIN_MAX_ROCKS)
+				{
+					record[SCENE_INSTANCE_FLAGS] |= SCENE_INSTANCE_ROCK_BIT;
+					prev_record[SCENE_INSTANCE_PREV_FLAGS] |= ((r + 1u) << SCENE_INSTANCE_PREV_ROCK_SHIFT);
+				}
+			}
+		}
 		/* (written only where it changed: the scene's copy holds what its
 		last build wrote, the CPU's mirror of it the same words; a still
 		object's record stays, never sent over the bus again) */
@@ -10714,8 +10807,10 @@ static void rt_scene_records(const struct rt_scene *scene)
 				(given_kind == XGPU_WORLD_AO_INSTANCE_STRUCTURE || given_kind == XGPU_WORLD_AO_INSTANCE_OBJECT);
 			uint32_t kind_code;
 
-			if (is_glass || given_kind == XGPU_WORLD_AO_INSTANCE_GLOW ||
-				given_kind == XGPU_WORLD_AO_INSTANCE_PLAYER || given_kind == XGPU_WORLD_AO_INSTANCE_INACTIVE)
+			if (given_kind == XGPU_WORLD_AO_INSTANCE_PLAYER)
+				kind_code = 4u;
+			else if (is_glass || given_kind == XGPU_WORLD_AO_INSTANCE_GLOW ||
+				given_kind == XGPU_WORLD_AO_INSTANCE_INACTIVE)
 				kind_code = 3u;
 			else if (given_kind == XGPU_WORLD_AO_INSTANCE_STRUCTURE)
 				kind_code = 0u;
@@ -10729,13 +10824,6 @@ static void rt_scene_records(const struct rt_scene *scene)
 		}
 		if (memcmp(rt.hit_words + prev_base + built * SCENE_INSTANCE_PREV_WORDS, prev_record, sizeof(prev_record)))
 			rt_hit_write(prev_base + built * SCENE_INSTANCE_PREV_WORDS, prev_record, SCENE_INSTANCE_PREV_WORDS);
-		if (record[SCENE_INSTANCE_SKINNED] == 0u && mesh && mesh->indexed && !mesh->skinned &&
-			record[SCENE_INSTANCE_OBJECT] != 0xFFFFFFFFu && record[SCENE_INSTANCE_OBJECT] != 0u)
-		{
-			xgpu_vulkan_scenery_instance(rt.hit_words, rt.hit_used, RT_HIT_MESH,
-				record[SCENE_INSTANCE_OBJECT], rt.given[index].mesh, mesh->count,
-				rt.given[index].transform);
-		}
 	}
 	xgpu_vulkan_scenery_scene_end();
 	{
@@ -10762,6 +10850,16 @@ static void rt_scene_records(const struct rt_scene *scene)
 				memcpy(record + SCENE_INSTANCE_TRANSFORM, ci->xform, 12u * 4u);
 				record[SCENE_INSTANCE_OBJECT] = 0xFFFFFFFFu;
 				record[SCENE_INSTANCE_FLAGS] = SCENE_INSTANCE_STILL_BIT | SCENE_INSTANCE_OPAQUE_BIT;
+				if (mid < XGPU_STREAM_WORLD_AO_MESHES && rt.meshes[mid] && rt.meshes[mid]->has_two_sided)
+					record[SCENE_INSTANCE_FLAGS] |= SCENE_INSTANCE_TWO_SIDED_BIT;
+				{
+					float cx = ci->xform[0][1] * ci->xform[1][2] - ci->xform[0][2] * ci->xform[1][1];
+					float cy = ci->xform[0][2] * ci->xform[1][0] - ci->xform[0][0] * ci->xform[1][2];
+					float cz = ci->xform[0][0] * ci->xform[1][1] - ci->xform[0][1] * ci->xform[1][0];
+
+					if (cx * ci->xform[2][0] + cy * ci->xform[2][1] + cz * ci->xform[2][2] < 0.0f)
+						record[SCENE_INSTANCE_FLAGS] |= SCENE_INSTANCE_NEG_DET_BIT;
+				}
 				record[SCENE_INSTANCE_CLUSTER] = ci->packed_tint;
 				record[SCENE_INSTANCE_SKINNED] = 0u;
 				rt_hit_write(at + built * SCENE_INSTANCE_WORDS, record, SCENE_INSTANCE_WORDS);
@@ -12077,7 +12175,7 @@ static uint32_t rt_scene_colours_begin(uint32_t which)
 	if (!good)
 		rt.colour_count = 0;
 	else if (entries)
-		rt_hit_write(at + 2u * XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM, rt.colours + pairs, 3u * entries);
+		rt_hit_write(at + 2u * SCENE_INSTANCES_MOST, rt.colours + pairs, 3u * entries);
 	return at;
 }
 
@@ -12085,7 +12183,7 @@ static void rt_scene_colour(uint32_t at, uint32_t given, uint32_t built)
 {
 	static const uint32_t none[2];
 
-	if (!rt.hit_words || built >= XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM)
+	if (!rt.hit_words || built >= SCENE_INSTANCES_MOST)
 		return;
 	rt_hit_write(at + 2u * built, rt.colour_count ? rt.colours + 2u * given : none, 2);
 }
@@ -12115,7 +12213,7 @@ static void rt_scene_colours(const struct rt_scene *scene)
 		static const uint32_t none[2] = { 0u, 0u };
 		uint32_t built = rt.clutter_built[index];
 
-		if (rt.hit_words && built < XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM)
+		if (rt.hit_words && built < SCENE_INSTANCES_MOST)
 			rt_hit_write(at + 2u * built, none, 2);
 	}
 	memcpy(rt.scenes[which].colours_key, key, sizeof(key));

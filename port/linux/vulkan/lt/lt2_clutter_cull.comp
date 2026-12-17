@@ -1,0 +1,109 @@
+#version 460
+
+// LT2_CLUTTER_CULL.COMP
+//
+// Wave 3D: Mode 2 (HALO_PT_VISBUF=1) GPU-indirect frustum + radius culler for 3D terrain micro-clutter.
+// Runs 64 threads per workgroup over total_insts (up to XGPU_TERRAIN_CLUTTER_MAX_INSTANCES = 8192).
+// Tests each instance's world position against its tier's R_ZERO radius and the 6 camera frustum planes,
+// then atomically compacts surviving instance indices directly into each prototype's pre-reserved slice
+// [proto_first[p] .. proto_first[p] + proto_count[p]) in VisibleIndices (zero prefix-sum pass!).
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std140) uniform ClutterMode2UBO
+{
+    vec4 world_to_clip[4];       // Vulkan clip-space projection rows (Y-down, TAA jitter, reversed-Z)
+    vec4 prev_world_to_clip[4];  // previous frame world->clip rows
+    vec4 frustum[6];             // 6 inward-pointing normalized frustum planes
+    vec4 cam_eye_time;           // xyz = live camera eye (world), w = monotonic wind time (seconds)
+    vec4 bend_spheres[4];        // xyz = world center (boots/vehicles/hover jets), w = radius (0 = off)
+    vec4 fade_params;            // x = biome wind amplitude, yzw = reserved
+    uvec4 trail_meta;            // x = HitTable per-instance packed trail base word (0 = inactive)
+    uvec4 proto_meta[12];        // {corners_word, positions_word, attributes_word, materials_word}
+    uvec4 proto_extra[12];       // {tri_count, proto_first, proto_count, floatBitsToUint(local_radius)}
+    uvec4 global_meta;           // {inst_base_word, total_insts, biome, pt_flags}
+} cc;
+
+struct DrawIndirectCmd
+{
+    uint vertexCount;
+    uint instanceCount;
+    uint firstVertex;
+    uint firstInstance;
+};
+
+layout(set = 0, binding = 1, std430) buffer IndirectCmds
+{
+    DrawIndirectCmd cmds[12];
+} indirect_buf;
+
+layout(set = 0, binding = 2, std430) writeonly buffer VisibleIndices
+{
+    uint indices[];
+} visible_buf;
+
+layout(set = 1, binding = 0, std430) readonly buffer HitTable
+{
+    uint words[];
+} table;
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    uint inst_base = cc.global_meta.x;
+    uint total_insts = cc.global_meta.y;
+    if (i >= total_insts || inst_base == 0u)
+        return;
+
+    uint inst_at = inst_base + i * 16u;
+    uint proto_flags = table.words[inst_at + 13u];
+    uint proto_id = proto_flags & 0xFFu;
+    uint tier = (proto_flags >> 8u) & 3u;
+    if (proto_id >= 12u)
+        return;
+
+    uint tri_count = cc.proto_extra[proto_id].x;
+    uint proto_first = cc.proto_extra[proto_id].y;
+    uint proto_count = cc.proto_extra[proto_id].z;
+    if (tri_count == 0u || proto_count == 0u)
+        return;
+
+    vec4 r0 = uintBitsToFloat(uvec4(
+        table.words[inst_at + 0u], table.words[inst_at + 1u],
+        table.words[inst_at + 2u], table.words[inst_at + 3u]));
+    vec4 r1 = uintBitsToFloat(uvec4(
+        table.words[inst_at + 4u], table.words[inst_at + 5u],
+        table.words[inst_at + 6u], table.words[inst_at + 7u]));
+    vec4 r2 = uintBitsToFloat(uvec4(
+        table.words[inst_at + 8u], table.words[inst_at + 9u],
+        table.words[inst_at + 10u], table.words[inst_at + 11u]));
+
+    vec3 inst_pos = vec3(r0.w, r1.w, r2.w);
+
+    // 1. Radius cull synced 1:1 with xgpu_vulkan_terrain.h R_*_ZERO thresholds:
+    //    Tier 0: 21.00 wu (~64.0m), Tier 1: 15.50 wu (~47.2m),
+    //    Tier 2:  7.60 wu (~23.2m), Tier 3: 11.50 wu (~35.1m)
+    float r_zero = (tier == 0u) ? 21.00 :
+                   (tier == 1u) ? 15.50 :
+                   (tier == 2u) ?  7.60 : 11.50;
+    float cam_d = length(inst_pos.xy - cc.cam_eye_time.xy);
+    if (cam_d >= r_zero)
+        return;
+
+    // 2. Frustum cull: conservative bounding sphere (local_radius * max_scale + 0.35 wu margin
+    //    covers vertical blade height, travelling wind sway, and lateral trail bend).
+    float max_scale = max(length(r0.xyz), max(length(r1.xyz), length(r2.xyz)));
+    float local_radius = max(uintBitsToFloat(cc.proto_extra[proto_id].w), 0.0);
+    float world_radius = local_radius * max(max_scale, 1.0e-4) + 0.35;
+    for (int f = 0; f < 6; f++)
+    {
+        vec4 plane = cc.frustum[f];
+        if (dot(plane.xyz, inst_pos) + plane.w < -world_radius)
+            return;
+    }
+
+    // 3. Atomic compaction directly into prototype's pre-reserved slice in VisibleIndices
+    uint local_slot = atomicAdd(indirect_buf.cmds[proto_id].instanceCount, 1u);
+    if (local_slot < proto_count)
+        visible_buf.indices[proto_first + local_slot] = i;
+}

@@ -1,9 +1,12 @@
 // LT2_VISBUF_CULL.COMP
 //
-// #4 GPU-Driven Compact VisBuf: 64-thread compute pass over built_instance_count.
-// Skips first-person/glow instances (kind >= 2) and empty meshes, tests each instance's
-// transformed world-space bounding sphere against the 6 camera frustum planes, and
-// atomically emits VkDrawIndirectCommand entries + draw_count for vkCmdDrawIndirectCount.
+// Wave 3A: GPU-Driven 4-Stream Compact VisBuf Culling:
+//   Stream 0 (WORLD_OPAQUE_BSP):   BSP opaque 1-sided tris with det > 0 (HW CW cull + Early-Z)
+//   Stream 1 (WORLD_OPAQUE_MODEL): Model opaque 1-sided tris with det > 0 (HW CCW cull + Early-Z)
+//   Stream 2 (WORLD_CUTOUT_2S):    Alpha-tested, two-sided, mixed tail, or neg-det world instances
+//   Stream 3 (FP_WEAPON):          First-person weapon & arms (kind == 2, skips world frustum cull)
+// Emits compact VkDrawIndirectCommand entries into indirect_buf at fixed stream_id * SCENE_INSTANCES_MOST
+// offsets and updates draw_count_buf.counts[4] for 4 vkCmdDrawIndirectCount calls.
 
 #version 460
 #extension GL_GOOGLE_include_directive : require
@@ -19,6 +22,9 @@
 #define SCENE_INSTANCE_PREV_MESH_KIND 14u
 #define SCENE_INSTANCE_PREV_OWNER 15u
 #endif
+#ifndef SCENE_INSTANCE_TWO_SIDED_BIT
+#define SCENE_INSTANCE_TWO_SIDED_BIT (1u << 20)
+#endif
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -33,6 +39,10 @@ layout(set = 0, binding = 0, std140) uniform PrimaryUniforms
     vec4 frustum[6];
     vec4 depth_motion;
     uvec4 counts;
+    vec4 fp_camera[4];
+    vec4 fp_world_to_clip[4];
+    vec4 fp_prev_world_to_clip[4];
+    vec4 fp_depth_range;
 } primary_u;
 
 layout(set = 0, binding = 11, std430) writeonly buffer IndirectCommands
@@ -42,13 +52,26 @@ layout(set = 0, binding = 11, std430) writeonly buffer IndirectCommands
 
 layout(set = 0, binding = 12, std430) buffer DrawCount
 {
-    uint count;
+    uint counts[4];
 } draw_count_buf;
 
 layout(set = 1, binding = 0, std430) readonly buffer HitTable
 {
     uint words[];
 } table;
+
+void emit_draw(uint stream_id, uint first_vertex, uint vertex_count, uint built_id)
+{
+    uint slot = atomicAdd(draw_count_buf.counts[stream_id], 1u);
+    if (slot < SCENE_INSTANCES_MOST)
+    {
+        uint base = (stream_id * SCENE_INSTANCES_MOST + slot) * 4u;
+        indirect_buf.cmds[base + 0u] = vertex_count;
+        indirect_buf.cmds[base + 1u] = 1u;
+        indirect_buf.cmds[base + 2u] = first_vertex;
+        indirect_buf.cmds[base + 3u] = built_id;
+    }
+}
 
 void main()
 {
@@ -63,13 +86,26 @@ void main()
     uint mesh_kind = table.words[prev_at + SCENE_INSTANCE_PREV_MESH_KIND];
     uint mesh = mesh_kind & 0xFFFFu;
     uint kind = mesh_kind >> 16u;
-    if (kind >= 2u || mesh == 0u || mesh >= SCENE_MESHES)
+    // Skip glow/glass/player/inactive (kind == 3) and invalid meshes
+    if (kind == 3u || kind > 4u || mesh == 0u || mesh >= SCENE_MESHES)
         return;
 
     uint mesh_rec = primary_u.scene_at.x + SCENE_MESH_OFFSET + mesh * SCENE_MESH_WORDS;
     uint tri_count = table.words[mesh_rec + SCENE_MESH_TRI_COUNT];
     if (tri_count == 0u)
         return;
+
+    // Stream 3: first-person weapon & arms (uses FP projection, never world-frustum culled)
+    if (kind == 2u)
+    {
+        emit_draw(3u, 0u, tri_count * 3u, built_id);
+        return;
+    }
+
+    uint xf = inst_at + SCENE_INSTANCE_TRANSFORM;
+    vec4 r0 = uintBitsToFloat(uvec4(table.words[xf + 0u], table.words[xf + 1u], table.words[xf + 2u], table.words[xf + 3u]));
+    vec4 r1 = uintBitsToFloat(uvec4(table.words[xf + 4u], table.words[xf + 5u], table.words[xf + 6u], table.words[xf + 7u]));
+    vec4 r2 = uintBitsToFloat(uvec4(table.words[xf + 8u], table.words[xf + 9u], table.words[xf + 10u], table.words[xf + 11u]));
 
     vec2 b_xy = unpackHalf2x16(table.words[mesh_rec + SCENE_MESH_BOUNDS_XY]);
     vec2 b_zr = unpackHalf2x16(table.words[mesh_rec + SCENE_MESH_BOUNDS_ZR]);
@@ -78,11 +114,6 @@ void main()
 
     if (local_radius > 0.0)
     {
-        uint xf = inst_at + SCENE_INSTANCE_TRANSFORM;
-        vec4 r0 = uintBitsToFloat(uvec4(table.words[xf + 0u], table.words[xf + 1u], table.words[xf + 2u], table.words[xf + 3u]));
-        vec4 r1 = uintBitsToFloat(uvec4(table.words[xf + 4u], table.words[xf + 5u], table.words[xf + 6u], table.words[xf + 7u]));
-        vec4 r2 = uintBitsToFloat(uvec4(table.words[xf + 8u], table.words[xf + 9u], table.words[xf + 10u], table.words[xf + 11u]));
-
         vec4 lc4 = vec4(local_center, 1.0);
         vec3 world_center = vec3(dot(r0, lc4), dot(r1, lc4), dot(r2, lc4));
         float max_scale = max(length(r0.xyz), max(length(r1.xyz), length(r2.xyz)));
@@ -98,13 +129,31 @@ void main()
         }
     }
 
-    uint slot = atomicAdd(draw_count_buf.count, 1u);
-    if (slot < SCENE_INSTANCES_MOST)
+    uint inst_flags = table.words[inst_at + SCENE_INSTANCE_FLAGS];
+    bool is_opaque = (inst_flags & SCENE_INSTANCE_OPAQUE_BIT) != 0u;
+    bool is_two_sided = (inst_flags & SCENE_INSTANCE_TWO_SIDED_BIT) != 0u;
+    float det = dot(cross(r0.xyz, r1.xyz), r2.xyz);
+
+    uint structure_mesh = primary_u.counts.w != 0u ? primary_u.counts.w : table.words[1u];
+    bool is_bsp = (structure_mesh != 0u) ? (mesh == structure_mesh) : (kind == 0u);
+    uint opaque_stream = is_bsp ? 0u : 1u;
+
+    if (!is_two_sided && det > 0.0)
     {
-        uint base = slot * 4u;
-        indirect_buf.cmds[base + 0u] = tri_count * 3u;
-        indirect_buf.cmds[base + 1u] = 1u;
-        indirect_buf.cmds[base + 2u] = 0u;
-        indirect_buf.cmds[base + 3u] = built_id;
+        if (is_opaque)
+        {
+            emit_draw(opaque_stream, 0u, tri_count * 3u, built_id);
+            return;
+        }
+        uint opaque_count = min(table.words[(mesh << 2u) + 3u], tri_count);
+        if (opaque_count > 0u)
+        {
+            emit_draw(opaque_stream, 0u, opaque_count * 3u, built_id);
+            if (opaque_count < tri_count)
+                emit_draw(2u, opaque_count * 3u, (tri_count - opaque_count) * 3u, built_id);
+            return;
+        }
     }
+
+    emit_draw(2u, 0u, tri_count * 3u, built_id);
 }

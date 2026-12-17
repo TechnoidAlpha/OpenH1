@@ -1,40 +1,62 @@
 // FP_WEAPON_FINISH.GLSL
 //
-// First-person weapon & knitted glove procedural PBR finishes for PT-native
-// G-buffer emission (lt/material_draw.frag under #ifdef MODEL && #ifdef PT_NATIVE):
+// First-person weapon & knitted glove procedural PBR finishes shared identically across:
+//   - lt/material_draw.frag         (Mode 0 raster primary; fragment wrappers via dFdx/dFdy)
+//   - lt/pt_eval_surface.glsl       (Mode 1/2 VisBuf/RT primary compute; explicit derivatives)
+// Finishes:
 //   - M90 Shotgun R3 finish (VOZ79 / 8-gauge matte paper decal, tritium sights, parkerized steel)
 //   - M6D Pistol R24b physically pure PT finish (anodized satin slide, flutes, graphite arch cap,
 //     knurled barrel ring, recessed amber tritium sights, firing-pin block — zero baked cubemap-in-emission)
 //   - Cyborg FP knitted backing + raised rubber pads glove finish
+//   - M9 HE-DP Frag Grenade R2 finish (vector SDF stencil & forged steel)
 
 #ifndef FP_WEAPON_FINISH_GLSL
 #define FP_WEAPON_FINISH_GLSL
 
-#ifndef FPW_COMPUTE_SAFE
-vec3 fpw_bump_height(vec3 n, float h, vec3 world_pos)
+// ---------- Compute-safe analytical derivative & SDF helpers (zero dFdx/dFdy/fwidth)
+
+vec3 fpw_bump_slope(vec3 n, float dh_dx, float dh_dy, vec3 a, vec3 b)
 {
-    vec3 a = dFdx(world_pos), b = dFdy(world_pos);
     vec3 s = cross(b, n), t = cross(n, a);
     float jac = dot(a, s);
-    vec3 slope = sign(jac) * (s * dFdx(h) + t * dFdy(h)) / max(abs(jac), 1.0e-13);
+    if (abs(jac) <= 1.0e-13)
+        return normalize(n);
+    vec3 slope = sign(jac) * (s * dh_dx + t * dh_dy) / max(abs(jac), 1.0e-13);
     return normalize(n - slope * min(1.0, 0.36 / max(length(slope), 1.0e-7)));
 }
 
-float fpw_fiber(vec2 uv)
+vec2 fpw_fw2(vec2 dc_x, vec2 dc_y)
 {
-    vec2 c = uv * vec2(1540.0, 1430.0);
-    vec2 f = fwidth(c);
+    return abs(dc_x) + abs(dc_y);
+}
+
+float fpw_fw1(float dc_x, float dc_y)
+{
+    return abs(dc_x) + abs(dc_y);
+}
+
+float fpw_sdf_fw(vec2 dq_x, vec2 dq_y)
+{
+    return 0.70710678 * length(abs(dq_x) + abs(dq_y));
+}
+
+float fpw_fiber_ex(vec2 uv, vec2 dux, vec2 duy)
+{
+    const vec2 sc = vec2(1540.0, 1430.0);
+    vec2 c = uv * sc;
+    vec2 f = fpw_fw2(dux * sc, duy * sc);
     vec2 weave = sin(6.283185 * c) * (1.0 - smoothstep(vec2(0.23), vec2(0.58), f));
     return 0.5 * (weave.x + weave.y);
 }
 
-float fpw_grain_at(vec2 uv)
+float fpw_grain_at_ex(vec2 uv, vec2 dux, vec2 duy)
 {
     vec2 p = uv * 1890.0, q = floor(p), st = fract(p);
     vec4 h = fract(sin(dot(q, vec2(37.0, 317.0)) + vec4(0.0, 37.0, 317.0, 354.0)) * 1642.76);
     vec2 t = st * st * (3.0 - 2.0 * st);
+    vec2 fw = fpw_fw2(dux * 1890.0, duy * 1890.0);
     return (mix(mix(h.x, h.y, t.x), mix(h.z, h.w, t.x), t.y) - 0.5) *
-        (1.0 - smoothstep(0.57, 1.9, length(fwidth(p))));
+        (1.0 - smoothstep(0.57, 1.9, length(fw)));
 }
 
 float fpw_join_dist(vec2 p, vec2 a, vec2 b)
@@ -49,53 +71,22 @@ float fpw_rect(vec2 q, vec2 b, float r)
     return length(max(z, vec2(0.0))) + min(max(z.x, z.y), 0.0) - r;
 }
 
-float fpw_stroke(float d, float width)
+float fpw_stroke_fw(float d, float width, float fw)
 {
-    float aa = max(0.05, 0.6 * fwidth(d));
+    float aa = max(0.05, 0.6 * fw);
     return 1.0 - smoothstep(width - aa, width + aa, abs(d));
 }
 
-float fpw_inside(float d)
+float fpw_inside_fw(float d, float fw)
 {
-    float aa = max(0.06, 0.57 * fwidth(d));
+    float aa = max(0.06, 0.57 * fw);
     return 1.0 - smoothstep(-aa, aa, d);
 }
 
-// M90 Shotgun R3 finish (exact port of shotgun-finish/finish.glsl).
-// b0: stage0 sRGB base texel, b2: stage2 multipurpose (steel = b2.r),
-// orm_tex: (ao, rough_in, wear_in, _).
-void fpw_apply_shotgun(vec2 uv, vec4 b0, vec4 b2, vec4 orm_tex,
-                       vec3 face_n, vec3 mapped_n, vec3 world_pos,
-                       out vec3 out_diffuse, out vec3 out_emission, out vec3 out_shaded,
-                       out float out_roughness, out vec3 out_f0, out vec3 out_f90)
-{
-    vec2 p = fract(uv) * 512.0;
-    vec3 normal = face_n;
-    vec3 mapped = mapped_n;
-    vec4 base = b0;
-    float grain = fpw_grain_at(uv);
-    // Directional grain stays in UV space and fades with pixel footprint.
-    float brush = fpw_grain_at(uv * vec2(0.097, 0.64)) * 0.66
-                + fpw_grain_at(uv * vec2(0.28, 1.07)) * 0.34;
-    float wipe = fpw_grain_at(uv * vec2(0.026, 0.049));
-    float ao = orm_tex.r;
-    float steel = b2.r;
-    float wear = smoothstep(0.015, 0.49, orm_tex.b);
-    float pad = fpw_inside(fpw_rect(p - vec2(415.0, 458.0), vec2(86.0, 51.0), 14.0));
-    float cap = fpw_inside(fpw_rect(p - vec2(199.0, 65.0), vec2(75.0, 27.0), 2.0));
-    float strip = fpw_inside(fpw_rect(p - vec2(254.0, 14.0), vec2(254.0, 13.0), 1.0));
-    float aqua = smoothstep(0.09, 0.29, base.b - base.r) * smoothstep(0.22, 0.46, base.g);
-    // Both cyan islands are solid color. Taper the tint under a quiet clear edge.
-    vec2 gl = (p - vec2(13.45, 101.7)) / vec2(6.25, 2.52);
-    float windowMask = fpw_inside(fpw_rect(gl, vec2(1.0), 0.14));
-    vec2 span = clamp(gl, -1.0, 1.0);
-    float dome = windowMask * max(0.0, 1.0 - span.x * span.x) * max(0.0, 1.0 - span.y * span.y);
-    float glint = exp(-22.0 * pow(abs(span.y + 0.38 + 0.18 * span.x), 2.0)) * windowMask;
-    float amber = fpw_inside(length(p - vec2(285.0, 427.0)) - 8.0) * smoothstep(0.08, 0.42, base.r - base.b);
+// ---------- M90 Shotgun R3 finish (compute-safe core + fragment wrapper)
 
-    // Follow the original painted label, with separate satin ink and rim.
-    float d = fpw_rect(p - vec2(20.5, 453.5), vec2(18.45, 54.5), 8.0);
-    float label = fpw_inside(d);
+float fpw_shotgun_label_ink(vec2 p, float detailAA, float p_fw, float label, out float outline)
+{
     // Distances measured in texels of the source decal. Keep the 2:1 emblem, dots
     // and five-character block registered to the same UVs across all poses.
     vec2 q = p - vec2(20.5, 460.5);
@@ -113,10 +104,9 @@ void fpw_apply_shotgun(vec2 uv, vec4 b0, vec4 b2, vec4 orm_tex,
     textD = min(textD, min(fpw_join_dist(g, vec2(11.45, -0.31), vec2(11.45, 1.68)),
                            fpw_join_dist(g, vec2(11.45, 1.68), vec2(8.69, 1.95))));
     art = min(art, textD - 0.59);
-    float detailAA = clamp(0.49 * length(fwidth(p)), 0.135, 2.0);
     float printMask = 1.0 - smoothstep(-detailAA, detailAA, art);
-    float outline = 1.0 - smoothstep(1.09 - detailAA, 1.09 + detailAA, art);
-    float fine = fpw_inside(fpw_rect(q - vec2(0.0, 17.9), vec2(11.0, 4.0), 1.0));
+    outline = 1.0 - smoothstep(1.09 - detailAA, 1.09 + detailAA, art);
+    float fine = fpw_inside_fw(fpw_rect(q - vec2(0.0, 17.9), vec2(11.0, 4.0), 1.0), p_fw);
 
     // Trace the small lowercase inscription ("8-gauge" / "gauge" glyphs).
     vec2 z = (q - vec2(0.0, 17.42)) * vec2(1.0, 0.81);
@@ -141,7 +131,96 @@ void fpw_apply_shotgun(vec2 uv, vec4 b0, vec4 b2, vec4 orm_tex,
     float micro = 1.0 - smoothstep(0.49 - 0.78 * detailAA, 0.49 + 0.78 * detailAA, smallD);
     float ink = mix(printMask, micro, fine) * label;
     outline = max(outline, fine * (1.0 - smoothstep(0.85, 1.46, smallD)));
+    return ink;
+}
 
+float fpw_shotgun_height_at(vec2 p, vec2 uv, vec2 dux, vec2 duy,
+                            float p_fw, float py_fw, float win_fw,
+                            float detailAA, float metal, float pad, float aqua)
+{
+    float d = fpw_rect(p - vec2(20.5, 453.5), vec2(18.45, 54.5), 8.0);
+    float label = fpw_inside_fw(d, p_fw);
+    float lip = fpw_stroke_fw(d + 0.68, 0.43, p_fw);
+    float border = fpw_stroke_fw(d - 1.0, 0.61, p_fw);
+    float ink = 0.0;
+    if (label > 0.001)
+    {
+        float unused_outline;
+        ink = fpw_shotgun_label_ink(p, detailAA, p_fw, label, unused_outline);
+    }
+    float strip = fpw_inside_fw(fpw_rect(p - vec2(254.0, 14.0), vec2(254.0, 13.0), 1.0), p_fw);
+    float line = fpw_stroke_fw(abs(p.y - 14.0) - 10.1, 0.32, py_fw) * strip;
+    float panel = fpw_rect(p - vec2(201.0, 66.0), vec2(74.0, 28.0), 3.0);
+    float socket = fpw_rect(p - vec2(384.5, 214.5), vec2(36.5, 9.5), 7.0);
+    float chamfer = fpw_stroke_fw(socket - 1.37, 0.4, p_fw);
+    float cut = max(fpw_stroke_fw(panel + 0.91, 0.37, p_fw), fpw_stroke_fw(socket - 0.35, 0.41, p_fw));
+    float plate = fpw_inside_fw(panel, p_fw) * (1.0 - label);
+    float grain = fpw_grain_at_ex(uv, dux, duy);
+    float brush = fpw_grain_at_ex(uv * vec2(0.097, 0.64), dux * vec2(0.097, 0.64), duy * vec2(0.097, 0.64)) * 0.66
+                + fpw_grain_at_ex(uv * vec2(0.28, 1.07), dux * vec2(0.28, 1.07), duy * vec2(0.28, 1.07)) * 0.34;
+    float scuff = fpw_grain_at_ex((uv + uv.yx * vec2(0.135, 0.022)) * vec2(0.11, 0.44),
+                                  (dux + dux.yx * vec2(0.135, 0.022)) * vec2(0.11, 0.44),
+                                  (duy + duy.yx * vec2(0.135, 0.022)) * vec2(0.11, 0.44));
+    vec2 gl = (p - vec2(13.45, 101.7)) / vec2(6.25, 2.52);
+    float windowMask = fpw_inside_fw(fpw_rect(gl, vec2(1.0), 0.14), win_fw);
+    vec2 span = clamp(gl, -1.0, 1.0);
+    float dome = windowMask * max(0.0, 1.0 - span.x * span.x) * max(0.0, 1.0 - span.y * span.y);
+
+    return 0.000037 * label + 0.000019 * lip - 0.000041 * border - 0.000008 * ink
+         + 0.000034 * line + 0.000073 * chamfer - 0.000066 * cut
+         + 0.000013 * scuff * plate + 0.000019 * brush * metal + 0.000005 * grain * (1.0 + pad)
+         + 0.000091 * dome * aqua;
+}
+
+// M90 Shotgun R3 finish (exact port of shotgun-finish/finish.glsl; compute-safe).
+// b0: stage0 sRGB base texel, b2: stage2 multipurpose (steel = b2.r),
+// orm_tex: (ao, rough_in, wear_in, _).
+void fpw_apply_shotgun_ex(vec2 uv, vec2 dux, vec2 duy, vec3 dpx, vec3 dpy,
+                          vec4 b0, vec4 b2, vec4 orm_tex,
+                          vec3 face_n, vec3 mapped_n,
+                          out vec3 out_diffuse, out vec3 out_emission, out vec3 out_shaded,
+                          out float out_roughness, out vec3 out_f0, out vec3 out_f90)
+{
+    vec2 p = fract(uv) * 512.0;
+    vec2 dp_x = dux * 512.0;
+    vec2 dp_y = duy * 512.0;
+    float p_fw = fpw_sdf_fw(dp_x, dp_y);
+    float py_fw = fpw_fw1(dp_x.y, dp_y.y);
+    float win_fw = fpw_sdf_fw(dp_x / vec2(6.25, 2.52), dp_y / vec2(6.25, 2.52));
+
+    vec3 normal = face_n;
+    vec3 mapped = mapped_n;
+    vec4 base = b0;
+    float grain = fpw_grain_at_ex(uv, dux, duy);
+    // Directional grain stays in UV space and fades with pixel footprint.
+    float brush = fpw_grain_at_ex(uv * vec2(0.097, 0.64), dux * vec2(0.097, 0.64), duy * vec2(0.097, 0.64)) * 0.66
+                + fpw_grain_at_ex(uv * vec2(0.28, 1.07), dux * vec2(0.28, 1.07), duy * vec2(0.28, 1.07)) * 0.34;
+    float wipe = fpw_grain_at_ex(uv * vec2(0.026, 0.049), dux * vec2(0.026, 0.049), duy * vec2(0.026, 0.049));
+    float ao = orm_tex.r;
+    float steel = b2.r;
+    float wear = smoothstep(0.015, 0.49, orm_tex.b);
+    float pad = fpw_inside_fw(fpw_rect(p - vec2(415.0, 458.0), vec2(86.0, 51.0), 14.0), p_fw);
+    float cap = fpw_inside_fw(fpw_rect(p - vec2(199.0, 65.0), vec2(75.0, 27.0), 2.0), p_fw);
+    float strip = fpw_inside_fw(fpw_rect(p - vec2(254.0, 14.0), vec2(254.0, 13.0), 1.0), p_fw);
+    float aqua = smoothstep(0.09, 0.29, base.b - base.r) * smoothstep(0.22, 0.46, base.g);
+    // Both cyan islands are solid color. Taper the tint under a quiet clear edge.
+    vec2 gl = (p - vec2(13.45, 101.7)) / vec2(6.25, 2.52);
+    float windowMask = fpw_inside_fw(fpw_rect(gl, vec2(1.0), 0.14), win_fw);
+    vec2 span = clamp(gl, -1.0, 1.0);
+    float dome = windowMask * max(0.0, 1.0 - span.x * span.x) * max(0.0, 1.0 - span.y * span.y);
+    float glint = exp(-22.0 * pow(abs(span.y + 0.38 + 0.18 * span.x), 2.0)) * windowMask;
+    float amber = fpw_inside_fw(length(p - vec2(285.0, 427.0)) - 8.0, p_fw) * smoothstep(0.08, 0.42, base.r - base.b);
+
+    // Follow the original painted label, with separate satin ink and rim.
+    float d = fpw_rect(p - vec2(20.5, 453.5), vec2(18.45, 54.5), 8.0);
+    float label = fpw_inside_fw(d, p_fw);
+    float detailAA = clamp(0.49 * length(fpw_fw2(dp_x, dp_y)), 0.135, 2.0);
+    float outline = 0.0;
+    float ink = 0.0;
+    if (label > 0.001)
+        ink = fpw_shotgun_label_ink(p, detailAA, p_fw, label, outline);
+
+    vec2 q = p - vec2(20.5, 460.5);
     float stain = 1.0 - 0.46 * exp(-dot((q + vec2(0.0, 33.0)) / vec2(7.2, 10.5),
                                         (q + vec2(0.0, 33.0)) / vec2(7.2, 10.5)));
     vec3 paper = vec3(0.717, 0.717, 0.70) * stain * (1.0 + 0.019 * grain + 0.044 * wipe);
@@ -150,27 +229,27 @@ void fpw_apply_shotgun(vec2 uv, vec4 b0, vec4 b2, vec4 orm_tex,
     base.rgb = mix(base.rgb, paper, label);
 
     ao = mix(ao, 1.0, label);
-    float lip = fpw_stroke(d + 0.68, 0.43);
-    float border = fpw_stroke(d - 1.0, 0.61);
-    float line = fpw_stroke(abs(p.y - 14.0) - 10.1, 0.32) * strip;
+    float lip = fpw_stroke_fw(d + 0.68, 0.43, p_fw);
+    float border = fpw_stroke_fw(d - 1.0, 0.61, p_fw);
+    float line = fpw_stroke_fw(abs(p.y - 14.0) - 10.1, 0.32, py_fw) * strip;
     // Trace the boundaries of the existing darker glaze and inset on the atlas.
     float panel = fpw_rect(p - vec2(201.0, 66.0), vec2(74.0, 28.0), 3.0);
     float socket = fpw_rect(p - vec2(384.5, 214.5), vec2(36.5, 9.5), 7.0);
-    float chamfer = fpw_stroke(socket - 1.37, 0.4);
-    float cut = max(fpw_stroke(panel + 0.91, 0.37), fpw_stroke(socket - 0.35, 0.41));
+    float chamfer = fpw_stroke_fw(socket - 1.37, 0.4, p_fw);
+    float cut = max(fpw_stroke_fw(panel + 0.91, 0.37, p_fw), fpw_stroke_fw(socket - 0.35, 0.41, p_fw));
     float bevel = 1.0 - smoothstep(0.0, 2.4, abs(panel + 1.08));
-    float rub = bevel * smoothstep(-0.16, 0.255, 0.73 * wipe + 0.43 * fpw_grain_at(uv * 0.17));
+    float rub = bevel * smoothstep(-0.16, 0.255, 0.73 * wipe + 0.43 * fpw_grain_at_ex(uv * 0.17, dux * 0.17, duy * 0.17));
     float edge = clamp(0.26 * rub + 0.77 * wear + 0.86 * lip + 0.47 * line + 0.72 * chamfer, 0.0, 1.0);
     float metal = clamp(0.09 + 0.68 * steel + 0.33 * cap + 0.12 * strip + 0.62 * edge, 0.0, 1.0);
     metal *= 1.0 - 0.94 * max(pad, label);
     // The light stripe and the adjacent gradient are painted into the source.
-    float crown = fpw_inside(fpw_rect(p - vec2(400.0, 88.0), vec2(89.0, 10.0), 1.0));
-    float side = fpw_inside(fpw_rect(p - vec2(327.0, 239.0), vec2(156.0, 17.0), 1.0));
+    float crown = fpw_inside_fw(fpw_rect(p - vec2(400.0, 88.0), vec2(89.0, 10.0), 1.0), p_fw);
+    float side = fpw_inside_fw(fpw_rect(p - vec2(327.0, 239.0), vec2(156.0, 17.0), 1.0), p_fw);
     float slope = max(crown, side);
     float pigment = smoothstep(0.16, 0.55, base.g) * slope;
-    float black = max(pad, fpw_inside(fpw_rect(p - vec2(412.0, 468.0), vec2(92.0, 60.0), 11.0)));
-    black = max(black, fpw_inside(fpw_rect(p - vec2(105.0, 455.0), vec2(54.0, 54.0), 6.0)));
-    float trim = fpw_inside(fpw_rect(p - vec2(259.0, 199.0), vec2(143.0, 53.0), 5.0)) *
+    float black = max(pad, fpw_inside_fw(fpw_rect(p - vec2(412.0, 468.0), vec2(92.0, 60.0), 11.0), p_fw));
+    black = max(black, fpw_inside_fw(fpw_rect(p - vec2(105.0, 455.0), vec2(54.0, 54.0), 6.0), p_fw));
+    float trim = fpw_inside_fw(fpw_rect(p - vec2(259.0, 199.0), vec2(143.0, 53.0), 5.0), p_fw) *
                  (1.0 - smoothstep(0.19, 0.37, base.g)) * (1.0 - aqua);
     metal = mix(metal, 0.335 + 0.14 * wear, pigment);
     metal = mix(metal, 0.09, black);
@@ -196,9 +275,11 @@ void fpw_apply_shotgun(vec2 uv, vec4 b0, vec4 b2, vec4 orm_tex,
             + vec3(0.27, 0.074, 0.013) * amber;
 
     float rough = 0.485 + 0.76 * (orm_tex.g - 0.47) - 0.092 * metal + 0.132 * brush + 0.095 * wipe;
-    float plate = fpw_inside(panel) * (1.0 - label);
-    float scuff = fpw_grain_at((uv + uv.yx * vec2(0.135, 0.022)) * vec2(0.11, 0.44));
-    float patina = fpw_grain_at(uv * 0.014);
+    float plate = fpw_inside_fw(panel, p_fw) * (1.0 - label);
+    float scuff = fpw_grain_at_ex((uv + uv.yx * vec2(0.135, 0.022)) * vec2(0.11, 0.44),
+                                  (dux + dux.yx * vec2(0.135, 0.022)) * vec2(0.11, 0.44),
+                                  (duy + duy.yx * vec2(0.135, 0.022)) * vec2(0.11, 0.44));
+    float patina = fpw_grain_at_ex(uv * 0.014, dux * 0.014, duy * 0.014);
     rough = mix(rough, 0.424 + 0.055 * patina + 0.073 * scuff + 0.04 * brush - 0.053 * rub, plate);
     diff *= 1.0 + plate * (0.125 * scuff + 0.08 * patina);
     diff += vec3(0.015, 0.019, 0.023) * rub;
@@ -209,11 +290,14 @@ void fpw_apply_shotgun(vec2 uv, vec4 b0, vec4 b2, vec4 orm_tex,
     rough = mix(rough, 0.23, max(aqua, amber));
     rough = clamp(rough - 0.075 * edge + 0.035 * border, 0.22, 0.76);
 
-    float height = 0.000037 * label + 0.000019 * lip - 0.000041 * border - 0.000008 * ink
-                 + 0.000034 * line + 0.000073 * chamfer - 0.000066 * cut
-                 + 0.000013 * scuff * plate + 0.000019 * brush * metal + 0.000005 * grain * (1.0 + pad);
+    float h0 = 0.000037 * label + 0.000019 * lip - 0.000041 * border - 0.000008 * ink
+             + 0.000034 * line + 0.000073 * chamfer - 0.000066 * cut
+             + 0.000013 * scuff * plate + 0.000019 * brush * metal + 0.000005 * grain * (1.0 + pad)
+             + 0.000091 * dome * aqua;
+    float hx = fpw_shotgun_height_at(p + dp_x, uv + dux, dux, duy, p_fw, py_fw, win_fw, detailAA, metal, pad, aqua);
+    float hy = fpw_shotgun_height_at(p + dp_y, uv + duy, dux, duy, p_fw, py_fw, win_fw, detailAA, metal, pad, aqua);
     mapped = normalize(mix(mapped, normal, max(0.53 * slope, 0.92 * label)));
-    mapped = fpw_bump_height(mapped, height + 0.000091 * dome * aqua, world_pos);
+    mapped = fpw_bump_slope(mapped, hx - h0, hy - h0, dpx, dpy);
 
     // Matte paint stays diffuse even on a reflective backing.
     graz = mix(graz, vec3(0.155, 0.161, 0.168) * (1.0 - 0.64 * ink), label);
@@ -227,26 +311,73 @@ void fpw_apply_shotgun(vec2 uv, vec4 b0, vec4 b2, vec4 orm_tex,
     out_f90 = clamp(graz, 0.0, 1.0);
 }
 
-// M6D Pistol R24b finish (physically pure real-time PT port of study24/edge/finish.glsl).
+// ---------- M6D Pistol R24b finish (compute-safe core + fragment wrapper)
+
+float fpw_pistol_stripe_h(vec2 p, float p_fw)
+{
+    float hole = length(p - vec2(203.4, 29.1));
+    return 0.000057 * fpw_stroke_fw(hole - 3.4, 0.34, p_fw) -
+           0.000086 * fpw_inside_fw(hole - 3.0, p_fw);
+}
+
+float fpw_pistol_cap_h(vec2 p, vec2 uv, vec2 dux, vec2 duy, float p_fw, float py_fw)
+{
+    float edge = fpw_stroke_fw(p.y - 433.0, 0.54, py_fw);
+    float cut = fpw_rect(p - vec2(372.66, 475.42), vec2(15.35, 8.23), 2.2);
+    float pocket = fpw_inside_fw(cut, p_fw);
+    float channel = fpw_stroke_fw(cut, 0.42, p_fw);
+    vec2 disk = vec2(abs(p.x - 373.96) - 11.65, p.y - 416.95);
+    float bore = 1.0 - smoothstep(3.96, 4.62, length(disk));
+    float grain = fpw_grain_at_ex(uv, dux, duy);
+    return -0.000085 * pocket - 0.000035 * channel - 0.000024 * edge - 0.000071 * bore + 0.000005 * grain;
+}
+
+float fpw_pistol_knurl_h(vec2 p, float py_fw, float attenuation)
+{
+    float z = (p.y - 155.0) / 20.0;
+    float band = smoothstep(0.19, 0.28, z) * (1.0 - smoothstep(0.72, 0.81, z));
+    float phase = (p.x - 155.3) * (20.0 / 118.0);
+    float ridge = cos(phase * 6.2831853) * attenuation;
+    float rim = fpw_stroke_fw(p.y - 172.7, 0.65, py_fw) + 0.58 * fpw_stroke_fw(p.y - 157.3, 0.49, py_fw);
+    float cut = fpw_stroke_fw(p.y - 170.8, 0.36, py_fw) + 0.6 * fpw_stroke_fw(p.y - 159.25, 0.36, py_fw);
+    return 0.000022 * ridge * band + 0.000030 * rim - 0.000045 * cut;
+}
+
+float fpw_pistol_amber_h(vec2 p)
+{
+    float radius = length((p - vec2(445.66, 497.72)) / 6.12);
+    float lip = smoothstep(0.77, 0.965, radius);
+    return -0.000125 * (1.0 - lip);
+}
+
+// M6D Pistol R24b finish (physically pure real-time PT port of study24/edge/finish.glsl; compute-safe).
 // Zero baked cubemap-in-emission hacks: emission is strictly physical (amber tritium sights
 // and subtle red firing-pin block), while real GGX F0/F90/roughness let the path tracer
 // reflect the actual sky, ground, plasma, and indoor lights.
-void fpw_apply_pistol(bool is_dark, vec2 uv, vec4 b0, vec3 soft_b0, vec4 orm_tex,
-                      vec3 face_n, vec3 mapped_n, vec3 world_pos,
-                      out vec3 out_diffuse, out vec3 out_emission, out vec3 out_shaded,
-                      out float out_roughness, out vec3 out_f0, out vec3 out_f90)
+void fpw_apply_pistol_ex(bool is_dark, vec2 uv, vec2 dux, vec2 duy, vec3 dpx, vec3 dpy,
+                         vec4 b0, vec3 soft_b0, vec4 orm_tex,
+                         vec3 face_n, vec3 mapped_n,
+                         out vec3 out_diffuse, out vec3 out_emission, out vec3 out_shaded,
+                         out float out_roughness, out vec3 out_f0, out vec3 out_f90)
 {
     vec2 p = fract(uv) * 512.0;
+    vec2 dp_x = dux * 512.0;
+    vec2 dp_y = duy * 512.0;
+    float p_fw = fpw_sdf_fw(dp_x, dp_y);
+    float px_fw = fpw_fw1(dp_x.x, dp_y.x);
+    float py_fw = fpw_fw1(dp_x.y, dp_y.y);
+
     vec3 n = face_n;
     vec3 mapped = mapped_n;
     float ao = orm_tex.r;
     float wear = orm_tex.b;
-    float grain = fpw_grain_at(uv);
+    float grain = fpw_grain_at_ex(uv, dux, duy);
     vec3 clean = mix(b0.rgb, soft_b0, 0.61);
     float y = dot(clean, vec3(0.26, 0.63, 0.11));
-    float grip = fpw_inside(fpw_rect(p - vec2(133.0, 395.0), vec2(81.0, 60.0), 7.0));
+    float grip = fpw_inside_fw(fpw_rect(p - vec2(133.0, 395.0), vec2(81.0, 60.0), 7.0), p_fw);
     float dark = is_dark ? 1.0 : 0.0;
-    float weave = fpw_fiber(mat2(0.707, 0.707, -0.707, 0.707) * uv);
+    const mat2 rot45 = mat2(0.707, 0.707, -0.707, 0.707);
+    float weave = fpw_fiber_ex(rot45 * uv, rot45 * dux, rot45 * duy);
     vec3 paint = pow(max(clean, vec3(0.0)), vec3(2.2));
 
     vec3 em = vec3(0.0);
@@ -272,7 +403,7 @@ void fpw_apply_pistol(bool is_dark, vec2 uv, vec4 b0, vec3 soft_b0, vec4 orm_tex
         float detail = dot(b0.rgb - soft_b0, vec3(0.25, 0.60, 0.15));
         float pigment = clamp(0.518 + 0.176 * (y - 0.62) + 0.046 * detail + 0.011 * grain, 0.18, 0.73);
         pigment *= 1.0 - 0.062 * smoothstep(0.13, 0.52, abs(p.y - 407.0) / 110.0) * float(nose);
-        float pocket = fpw_inside(length(p - vec2(203.3, 29.0)) - 4.4);
+        float pocket = fpw_inside_fw(length(p - vec2(203.3, 29.0)) - 4.4, p_fw);
         pigment *= 1.0 - 0.75 * pocket;
         float shade = smoothstep(0.065, 0.47, y);
         float notch = 1.0 - shade;
@@ -290,10 +421,13 @@ void fpw_apply_pistol(bool is_dark, vec2 uv, vec4 b0, vec3 soft_b0, vec4 orm_tex
     {
         float hole = length(p - vec2(203.4, 29.1));
         diff = (0.024 + 0.29 * y * y) * vec3(0.85, 0.89, 1.15) * ao;
-        diff *= 1.0 - 0.94 * fpw_inside(hole - 3.1);
-        diff += 0.087 * fpw_stroke(hole - 3.6, 0.37);
-        mapped = fpw_bump_height(mapped, 0.000057 * fpw_stroke(hole - 3.4, 0.34) -
-                                         0.000086 * fpw_inside(hole - 3.0), world_pos);
+        diff *= 1.0 - 0.94 * fpw_inside_fw(hole - 3.1, p_fw);
+        diff += 0.087 * fpw_stroke_fw(hole - 3.6, 0.37, p_fw);
+        float h0 = 0.000057 * fpw_stroke_fw(hole - 3.4, 0.34, p_fw) -
+                   0.000086 * fpw_inside_fw(hole - 3.0, p_fw);
+        float hx = fpw_pistol_stripe_h(p + dp_x, p_fw);
+        float hy = fpw_pistol_stripe_h(p + dp_y, p_fw);
+        mapped = fpw_bump_slope(mapped, hx - h0, hy - h0, dpx, dpy);
         spec = vec3(0.028, 0.031, 0.036) * ao;
         graz = vec3(0.28, 0.30, 0.34) * ao;
         rough = 0.48 - 0.055 * wear;
@@ -305,12 +439,12 @@ void fpw_apply_pistol(bool is_dark, vec2 uv, vec4 b0, vec3 soft_b0, vec4 orm_tex
         float gap = abs(u);
         float cavity = (1.0 - smoothstep(1.5, 3.48, gap)) * smoothstep(64.0, 71.0, p.y) *
                        (1.0 - smoothstep(104.0, 110.0, p.y));
-        float lip = fpw_stroke(gap - 3.56, 0.46) * (1.0 - smoothstep(104.0, 110.0, p.y)) *
+        float lip = fpw_stroke_fw(gap - 3.56, 0.46, px_fw) * (1.0 - smoothstep(104.0, 110.0, p.y)) *
                     smoothstep(64.0, 71.0, p.y);
         float edgeFall = smoothstep(65.0, 71.0, p.y) * (1.0 - smoothstep(103.0, 110.0, p.y));
         float scuff = clamp(0.70 + 0.47 * grain + 0.23 * wear, 0.0, 1.0);
-        float catchLight = fpw_stroke(u + 3.45, 0.51) * edgeFall * scuff;
-        float low = fpw_stroke(u - 2.04, 0.85) * edgeFall;
+        float catchLight = fpw_stroke_fw(u + 3.45, 0.51, px_fw) * edgeFall * scuff;
+        float low = fpw_stroke_fw(u - 2.04, 0.85, px_fw) * edgeFall;
         float upper = 1.0 - smoothstep(69.0, 105.0, p.y);
         float wall = exp(-0.578 * (u + 2.85) * (u + 2.85)) * edgeFall;
         float heel = exp(-0.45 * (u - 3.23) * (u - 3.23)) * edgeFall;
@@ -329,17 +463,18 @@ void fpw_apply_pistol(bool is_dark, vec2 uv, vec4 b0, vec3 soft_b0, vec4 orm_tex
         // Rear graphite panel with superellipse curved arch inset & bore sockets.
         vec2 q = vec2(abs(p.x - 372.66), p.y);
         float upper = 1.0 - smoothstep(431.1, 434.5, p.y);
-        float edge = fpw_stroke(p.y - 433.0, 0.54);
+        float edge = fpw_stroke_fw(p.y - 433.0, 0.54, py_fw);
         vec2 axis = vec2(q.x / 33.2592, max(474.8 - q.y, 0.0) / 31.6192);
         float sd = 33.2592 * (pow(pow(max(axis.x, 1.0e-6), 2.13) + pow(max(axis.y, 1.0e-6), 2.13), 1.0 / 2.13) - 1.0);
-        float width = max(0.15, 0.58 * fwidth(sd));
+        float sd_fw = fpw_sdf_fw(dp_x, dp_y * (33.2592 / 31.6192));
+        float width = max(0.15, 0.58 * sd_fw);
         float recessed = 1.0 - smoothstep(-width, width, sd);
         float shadow = 1.0 - smoothstep(0.10, 1.5, abs(sd + 0.12));
         float roll = exp(-1.65 * (sd - 0.69) * (sd - 0.69));
         float cut = fpw_rect(p - vec2(372.66, 475.42), vec2(15.35, 8.23), 2.2);
-        float pocket = fpw_inside(cut);
-        float channel = fpw_stroke(cut, 0.42);
-        float rim = fpw_stroke(cut - 0.85, 0.31) * smoothstep(469.0, 484.0, p.y);
+        float pocket = fpw_inside_fw(cut, p_fw);
+        float channel = fpw_stroke_fw(cut, 0.42, p_fw);
+        float rim = fpw_stroke_fw(cut - 0.85, 0.31, p_fw) * smoothstep(469.0, 484.0, p.y);
         vec2 disk = vec2(abs(p.x - 373.96) - 11.65, p.y - 416.95);
         float radius = length(disk);
         float bore = 1.0 - smoothstep(3.96, 4.62, radius);
@@ -347,13 +482,15 @@ void fpw_apply_pistol(bool is_dark, vec2 uv, vec4 b0, vec3 soft_b0, vec4 orm_tex
                     (1.0 - 0.39 * pocket - 0.36 * channel) *
                     (1.0 - 0.7 * edge) * (1.0 - 0.75 * bore);
         vec3 graphite = mix(vec3(0.032, 0.032, 0.040), vec3(0.117, 0.121, 0.151), upper);
-        float enamel = 1.0 + 0.047 * grain + 0.024 * fpw_grain_at(uv * 0.22);
+        float enamel = 1.0 + 0.047 * grain + 0.024 * fpw_grain_at_ex(uv * 0.22, dux * 0.22, duy * 0.22);
         diff = graphite * occ * enamel + vec3(0.022, 0.024, 0.028) * (rim + 0.45 * roll);
         spec = vec3(0.030, 0.033, 0.040) * occ + vec3(0.024) * rim;
         graz = vec3(0.26, 0.28, 0.34) * occ;
         rough = 0.485 + 0.06 * recessed + 0.032 * grain - 0.05 * rim;
-        mapped = fpw_bump_height(n, -0.000085 * pocket - 0.000035 * channel -
-                                    0.000024 * edge - 0.000071 * bore + 0.000005 * grain, world_pos);
+        float h0 = -0.000085 * pocket - 0.000035 * channel - 0.000024 * edge - 0.000071 * bore + 0.000005 * grain;
+        float hx = fpw_pistol_cap_h(p + dp_x, uv + dux, dux, duy, p_fw, py_fw);
+        float hy = fpw_pistol_cap_h(p + dp_y, uv + duy, dux, duy, p_fw, py_fw);
+        mapped = fpw_bump_slope(n, hx - h0, hy - h0, dpx, dpy);
     }
 
     if (!is_dark && p.x > 154.0 && p.x < 274.0 && p.y > 154.0 && p.y < 176.0)
@@ -362,17 +499,20 @@ void fpw_apply_pistol(bool is_dark, vec2 uv, vec4 b0, vec3 soft_b0, vec4 orm_tex
         float z = (p.y - 155.0) / 20.0;
         float band = smoothstep(0.19, 0.28, z) * (1.0 - smoothstep(0.72, 0.81, z));
         float phase = (p.x - 155.3) * (20.0 / 118.0);
-        float attenuation = 1.0 - smoothstep(0.32, 0.95, fwidth(phase));
+        float attenuation = 1.0 - smoothstep(0.32, 0.95, px_fw * (20.0 / 118.0));
         float ridge = cos(phase * 6.2831853) * attenuation;
         float bright = smoothstep(0.13, 0.58, b0.r);
-        float rim = fpw_stroke(p.y - 172.7, 0.65) + 0.58 * fpw_stroke(p.y - 157.3, 0.49);
-        float cut = fpw_stroke(p.y - 170.8, 0.36) + 0.6 * fpw_stroke(p.y - 159.25, 0.36);
+        float rim = fpw_stroke_fw(p.y - 172.7, 0.65, py_fw) + 0.58 * fpw_stroke_fw(p.y - 157.3, 0.49, py_fw);
+        float cut = fpw_stroke_fw(p.y - 170.8, 0.36, py_fw) + 0.6 * fpw_stroke_fw(p.y - 159.25, 0.36, py_fw);
         float finish = 0.041 + 0.036 * ridge * band + 0.027 * bright + 0.111 * rim;
         diff = vec3(0.84, 0.93, 1.05) * finish * (1.0 - 0.53 * cut);
         spec = vec3(0.18, 0.20, 0.24) * (0.85 + 0.66 * rim + 0.22 * ridge * band) * (1.0 - 0.50 * cut);
         graz = vec3(0.72, 0.76, 0.84) * (1.0 - 0.40 * cut);
         rough = 0.38 - 0.105 * rim - 0.04 * ridge * band;
-        mapped = fpw_bump_height(n, 0.000022 * ridge * band + 0.000030 * rim - 0.000045 * cut, world_pos);
+        float h0 = 0.000022 * ridge * band + 0.000030 * rim - 0.000045 * cut;
+        float hx = fpw_pistol_knurl_h(p + dp_x, py_fw, attenuation);
+        float hy = fpw_pistol_knurl_h(p + dp_y, py_fw, attenuation);
+        mapped = fpw_bump_slope(n, hx - h0, hy - h0, dpx, dpy);
     }
 
     if (p.x > 205.6 && p.x < 351.8 && p.y >= 62.0 && p.y < 112.6)
@@ -406,7 +546,10 @@ void fpw_apply_pistol(bool is_dark, vec2 uv, vec4 b0, vec3 soft_b0, vec4 orm_tex
         spec = vec3(0.005, 0.004, 0.003);
         graz = vec3(0.06);
         rough = 0.62;
-        mapped = fpw_bump_height(n, -0.000125 * (1.0 - lip), world_pos);
+        float h0 = -0.000125 * (1.0 - lip);
+        float hx = fpw_pistol_amber_h(p + dp_x);
+        float hy = fpw_pistol_amber_h(p + dp_y);
+        mapped = fpw_bump_slope(n, hx - h0, hy - h0, dpx, dpy);
     }
 
     float red = smoothstep(0.05, 0.4, clean.r - clean.b);
@@ -439,36 +582,119 @@ void fpw_apply_pistol(bool is_dark, vec2 uv, vec4 b0, vec3 soft_b0, vec4 orm_tex
     out_f90 = clamp(graz, 0.0, 1.0);
 }
 
-// Cyborg FP knitted backing + raised rubber pads glove finish (exact port of shotgun-finish/textile.glsl).
-void fpw_apply_glove_rubber(vec2 uv, vec4 b0, vec3 soft_b0, vec3 orig_diffuse,
-                            vec3 face_n, vec3 world_pos,
-                            out vec3 out_diffuse, out vec3 out_shaded,
-                            out float out_roughness, out vec3 out_f0, out vec3 out_f90)
+// ---------- Cyborg FP knitted backing + raised rubber pads glove finish (compute-safe core)
+
+float fpw_glove_rib(vec2 cell, vec2 attenuation)
+{
+    vec2 stitch = cos(6.283185 * (cell + vec2(0.17, 0.15) * sin(3.14159265 * cell.yx))) * attenuation;
+    return 0.46 * stitch.x + 0.54 * stitch.y;
+}
+
+void fpw_apply_glove_rubber_ex(vec2 uv, vec2 dux, vec2 duy, vec3 dpx, vec3 dpy, vec2 dseam_dxy,
+                               vec4 b0, vec3 soft_b0, vec3 orig_diffuse, vec3 face_n,
+                               out vec3 out_diffuse, out vec3 out_shaded,
+                               out float out_roughness, out vec3 out_f0, out vec3 out_f90)
 {
     vec3 clean = clamp(b0.rgb + 0.65 * (b0.rgb - soft_b0), 0.0, 1.0);
     float y = dot(clean, vec3(0.25, 0.60, 0.15));
-    float grain = fpw_grain_at(uv);
+    float grain = fpw_grain_at_ex(uv, dux, duy);
     float seam = dot(b0.rgb - soft_b0, vec3(0.25, 0.60, 0.15));
     float ridge = smoothstep(0.02, 0.16, seam);
     vec2 p = fract(uv) * 512.0;
+    vec2 dp_x = dux * 512.0;
+    vec2 dp_y = duy * 512.0;
 
     // Knitted dark backing, raised rubber pads, and highlights on the folds.
     // Filter the two angled rows separately so distant fibers converge to gray.
-    vec2 cell = mat2(0.83, -0.56, 0.56, 0.83) * p * vec2(1.031, 0.86);
-    vec2 attenuation = 1.0 - smoothstep(vec2(0.18), vec2(0.53), fwidth(cell));
-    vec2 stitch = cos(6.283185 * (cell + vec2(0.17, 0.15) * sin(3.14159265 * cell.yx))) * attenuation;
-    float rib = 0.46 * stitch.x + 0.54 * stitch.y;
-    float fuzz = fpw_grain_at(uv * 0.27);
+    const mat2 rot_g = mat2(0.83, -0.56, 0.56, 0.83);
+    const vec2 sc_g = vec2(1.031, 0.86);
+    vec2 cell = (rot_g * p) * sc_g;
+    vec2 dcell_x = (rot_g * dp_x) * sc_g;
+    vec2 dcell_y = (rot_g * dp_y) * sc_g;
+    vec2 attenuation = 1.0 - smoothstep(vec2(0.18), vec2(0.53), fpw_fw2(dcell_x, dcell_y));
+    float rib = fpw_glove_rib(cell, attenuation);
+    float fuzz = fpw_grain_at_ex(uv * 0.27, dux * 0.27, duy * 0.27);
     float rubberPad = smoothstep(0.095, 0.27, y + 0.025 * fuzz);
     vec3 charcoal = mix(vec3(0.011, 0.015, 0.021), vec3(0.075, 0.086, 0.096), smoothstep(0.0, 0.35, y));
     vec3 dye = charcoal + 0.42 * max(orig_diffuse, vec3(0.0)) + 0.12 * clean * clean;
     float micro = mix(rib, 0.53 * grain, rubberPad);
 
+    float rib_x = fpw_glove_rib(cell + dcell_x, attenuation);
+    float rib_y = fpw_glove_rib(cell + dcell_y, attenuation);
+    float grain_x = fpw_grain_at_ex(uv + dux, dux, duy);
+    float grain_y = fpw_grain_at_ex(uv + duy, dux, duy);
+    float fuzz_x = fpw_grain_at_ex((uv + dux) * 0.27, dux * 0.27, duy * 0.27);
+    float fuzz_y = fpw_grain_at_ex((uv + duy) * 0.27, dux * 0.27, duy * 0.27);
+    float micro_x = mix(rib_x, 0.53 * grain_x, rubberPad);
+    float micro_y = mix(rib_y, 0.53 * grain_y, rubberPad);
+    float dh_dx = 0.00049 * dseam_dxy.x + 0.000025 * (micro_x - micro) + 0.000023 * (fuzz_x - fuzz);
+    float dh_dy = 0.00049 * dseam_dxy.y + 0.000025 * (micro_y - micro) + 0.000023 * (fuzz_y - fuzz);
+
     out_diffuse = max(dye * (1.0 + 0.18 * micro + 0.205 * fuzz + 0.20 * ridge + 0.065 * grain), vec3(0.0));
     out_f0 = mix(vec3(0.014, 0.018, 0.022), vec3(0.027, 0.029, 0.033), rubberPad);
     out_f90 = mix(vec3(0.21, 0.27, 0.32), vec3(0.13, 0.15, 0.18), rubberPad);
-    out_shaded = fpw_bump_height(face_n, 0.00049 * seam + 0.000025 * micro + 0.000023 * fuzz, world_pos);
+    out_shaded = fpw_bump_slope(face_n, dh_dx, dh_dy, dpx, dpy);
     out_roughness = clamp(0.707 - 0.124 * rubberPad - 0.079 * ridge + 0.044 * fuzz, 0.085, 0.94);
+}
+
+#ifndef FPW_COMPUTE_SAFE
+// ---------- Fragment-shader compatibility wrappers (material_draw.frag)
+
+vec3 fpw_bump_height(vec3 n, float h, vec3 world_pos)
+{
+    return fpw_bump_slope(n, dFdx(h), dFdy(h), dFdx(world_pos), dFdy(world_pos));
+}
+
+float fpw_fiber(vec2 uv)
+{
+    return fpw_fiber_ex(uv, dFdx(uv), dFdy(uv));
+}
+
+float fpw_grain_at(vec2 uv)
+{
+    return fpw_grain_at_ex(uv, dFdx(uv), dFdy(uv));
+}
+
+float fpw_stroke(float d, float width)
+{
+    return fpw_stroke_fw(d, width, fwidth(d));
+}
+
+float fpw_inside(float d)
+{
+    return fpw_inside_fw(d, fwidth(d));
+}
+
+void fpw_apply_shotgun(vec2 uv, vec4 b0, vec4 b2, vec4 orm_tex,
+                       vec3 face_n, vec3 mapped_n, vec3 world_pos,
+                       out vec3 out_diffuse, out vec3 out_emission, out vec3 out_shaded,
+                       out float out_roughness, out vec3 out_f0, out vec3 out_f90)
+{
+    fpw_apply_shotgun_ex(uv, dFdx(uv), dFdy(uv), dFdx(world_pos), dFdy(world_pos),
+        b0, b2, orm_tex, face_n, mapped_n,
+        out_diffuse, out_emission, out_shaded, out_roughness, out_f0, out_f90);
+}
+
+void fpw_apply_pistol(bool is_dark, vec2 uv, vec4 b0, vec3 soft_b0, vec4 orm_tex,
+                      vec3 face_n, vec3 mapped_n, vec3 world_pos,
+                      out vec3 out_diffuse, out vec3 out_emission, out vec3 out_shaded,
+                      out float out_roughness, out vec3 out_f0, out vec3 out_f90)
+{
+    fpw_apply_pistol_ex(is_dark, uv, dFdx(uv), dFdy(uv), dFdx(world_pos), dFdy(world_pos),
+        b0, soft_b0, orm_tex, face_n, mapped_n,
+        out_diffuse, out_emission, out_shaded, out_roughness, out_f0, out_f90);
+}
+
+void fpw_apply_glove_rubber(vec2 uv, vec4 b0, vec3 soft_b0, vec3 orig_diffuse,
+                            vec3 face_n, vec3 world_pos,
+                            out vec3 out_diffuse, out vec3 out_shaded,
+                            out float out_roughness, out vec3 out_f0, out vec3 out_f90)
+{
+    float seam = dot(b0.rgb - soft_b0, vec3(0.25, 0.60, 0.15));
+    vec2 dseam_dxy = vec2(dFdx(seam), dFdy(seam));
+    fpw_apply_glove_rubber_ex(uv, dFdx(uv), dFdy(uv), dFdx(world_pos), dFdy(world_pos), dseam_dxy,
+        b0, soft_b0, orig_diffuse, face_n,
+        out_diffuse, out_shaded, out_roughness, out_f0, out_f90);
 }
 #endif // !FPW_COMPUTE_SAFE
 

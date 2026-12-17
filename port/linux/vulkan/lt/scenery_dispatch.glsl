@@ -170,6 +170,10 @@ struct ScenerySurfaceIn
     float b2_mask;        // multipurpose R / specular mask
     float b2_detail;      // multipurpose B / detail mask
     vec3 ill_rgb;         // classic self-illumination RGB (for secondary multi_est)
+#ifndef SCENERY_DISPATCH_FRAGMENT
+    bool has_albedo;      // true when albedo_slot is valid in hit_textures[] (compute mode)
+    uint albedo_slot;     // bindless hit_textures[] slot for LOD/gradient taps (pistol/glove)
+#endif
 };
 
 struct ScenerySurfaceOut
@@ -205,31 +209,58 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
         o.disable_toksvig = true;
         return true;
     }
-#ifdef SCENERY_DISPATCH_FRAGMENT
+#ifndef SCENERY_DISPATCH_SECONDARY
     else if (s.sc_fam == PT_MAT_SCENERY_FAMILY_FP_SHOTGUN)
     {
         vec4 sg_orm = s.has_orm ? s.orm : vec4(1.0, 0.47, 0.0, 0.0);
-        fpw_apply_shotgun(s.uv, s.b0, s.b2, sg_orm, s.face_n, s.shaded_n, s.world_pos,
+        fpw_apply_shotgun_ex(s.uv, s.dux, s.duy, s.dpx, s.dpy,
+            s.b0, s.b2, sg_orm, s.face_n, s.shaded_n,
             o.diffuse, o.emission, o.normal, o.roughness, o.f0, o.f90);
         return true;
     }
     else if (s.sc_fam == PT_MAT_SCENERY_FAMILY_FP_PISTOL && s.is_fp)
     {
+#ifdef SCENERY_DISPATCH_FRAGMENT
         vec3 soft_b0 = textureLod(stage0, s.uv, 2.35).rgb;
+#else
+        vec3 soft_b0 = s.has_albedo
+            ? textureLod(hit_textures[nonuniformEXT(min(s.albedo_slot, HIT_TEXTURES - 1u))], s.uv, 2.35).rgb
+            : s.b0.rgb;
+#endif
         vec4 pi_orm = s.has_orm ? s.orm : vec4(1.0, 0.52, 0.0, 0.0);
-        fpw_apply_pistol(s.sc_prof == 1, s.uv, s.b0, soft_b0, pi_orm, s.face_n, s.shaded_n, s.world_pos,
+        fpw_apply_pistol_ex(s.sc_prof == 1, s.uv, s.dux, s.duy, s.dpx, s.dpy,
+            s.b0, soft_b0, pi_orm, s.face_n, s.shaded_n,
             o.diffuse, o.emission, o.normal, o.roughness, o.f0, o.f90);
         return true;
     }
     else if (s.sc_fam == PT_MAT_SCENERY_FAMILY_FP_GLOVE && s.is_fp)
     {
+#ifdef SCENERY_DISPATCH_FRAGMENT
         vec3 soft_b0 = textureLod(stage0, s.uv, 2.0).rgb;
         fpw_apply_glove_rubber(s.uv, s.b0, soft_b0, s.raw_diffuse, s.face_n, s.world_pos,
             o.diffuse, o.normal, o.roughness, o.f0, o.f90);
+#else
+        vec3 soft_b0 = s.b0.rgb;
+        vec2 dseam_dxy = vec2(0.0);
+        if (s.has_albedo)
+        {
+            uint slot = min(s.albedo_slot, HIT_TEXTURES - 1u);
+            soft_b0 = textureLod(hit_textures[nonuniformEXT(slot)], s.uv, 2.0).rgb;
+            float seam0 = dot(s.b0.rgb - soft_b0, vec3(0.25, 0.60, 0.15));
+            vec3 b0_x = textureGrad(hit_textures[nonuniformEXT(slot)], s.uv + s.dux, s.dux, s.duy).rgb;
+            vec3 b0_y = textureGrad(hit_textures[nonuniformEXT(slot)], s.uv + s.duy, s.dux, s.duy).rgb;
+            vec3 sb_x = textureLod(hit_textures[nonuniformEXT(slot)], s.uv + s.dux, 2.0).rgb;
+            vec3 sb_y = textureLod(hit_textures[nonuniformEXT(slot)], s.uv + s.duy, 2.0).rgb;
+            dseam_dxy = vec2(
+                dot(b0_x - sb_x, vec3(0.25, 0.60, 0.15)) - seam0,
+                dot(b0_y - sb_y, vec3(0.25, 0.60, 0.15)) - seam0);
+        }
+        fpw_apply_glove_rubber_ex(s.uv, s.dux, s.duy, s.dpx, s.dpy, dseam_dxy,
+            s.b0, soft_b0, s.raw_diffuse, s.face_n,
+            o.diffuse, o.normal, o.roughness, o.f0, o.f90);
+#endif
         return true;
     }
-#endif
-#ifndef SCENERY_DISPATCH_SECONDARY
     else if (s.sc_fam == PT_MAT_SCENERY_FAMILY_FRAG_GRENADE)
     {
         vec3 grad_u, grad_v;
@@ -629,6 +660,10 @@ void scenery_dispatch_secondary(
     s.b2_mask = mask;
     s.b2_detail = 0.0;
     s.ill_rgb = illumination;
+#ifndef SCENERY_DISPATCH_FRAGMENT
+    s.has_albedo = false;
+    s.albedo_slot = 0u;
+#endif
 
     ScenerySurfaceOut o;
     if (scenery_dispatch_model(s, o))

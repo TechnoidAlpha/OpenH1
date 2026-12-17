@@ -32,7 +32,7 @@ uint32_t xgpu_vulkan_scenery_get_rocks(struct xgpu_scenery_rock_footprint *out, 
 /* Reserved RT mesh and material slots for TLAS-instanced 3D micro-clutter prototypes */
 #define XGPU_TERRAIN_CLUTTER_MESH_BASE     4080u
 #define XGPU_TERRAIN_CLUTTER_PROTO_COUNT   12u
-#define XGPU_TERRAIN_CLUTTER_MAX_INSTANCES 6144u
+#define XGPU_TERRAIN_CLUTTER_MAX_INSTANCES 8192u
 #define XGPU_TERRAIN_CLUTTER_INST_WORDS    16u
 #define XGPU_TERRAIN_CLUTTER_MAX_CHUNKS    16u
 #define XGPU_TERRAIN_CLUTTER_MAT_BASE      4080u
@@ -56,15 +56,15 @@ uint32_t xgpu_vulkan_scenery_get_rocks(struct xgpu_scenery_rock_footprint *out, 
 
 /* Mathematically pop-free radial distances (world units; 1 wu = 3.048m):
  *   R_SCATTER > R_ZERO + ANCHOR_HYST (1.60) for every tier -> 0% pop-in guaranteed!
- *   Tier 0 (checkerboard 50% of lattice, larger patches) forms a continuous carpet to ~53m;
- *   Tier 1 gently enriches density across a wide 40.8m -> 21.3m ramp well ahead of headlights. */
+ *   Tier 0 (checkerboard 50% of lattice, larger patches) forms a continuous carpet to ~64m (full to ~46m);
+ *   Tier 1 gently enriches density across a wide 47.2m -> 29.0m ramp well ahead of headlights. */
 #define XGPU_TERRAIN_CLUTTER_GRASS_STEP        0.45f
-#define XGPU_TERRAIN_CLUTTER_R_OUTER_SCATTER   19.20f
-#define XGPU_TERRAIN_CLUTTER_R_OUTER_ZERO      17.40f
-#define XGPU_TERRAIN_CLUTTER_R_OUTER_FULL      11.50f
-#define XGPU_TERRAIN_CLUTTER_R_INNER_SCATTER   15.20f
-#define XGPU_TERRAIN_CLUTTER_R_INNER_ZERO      13.40f
-#define XGPU_TERRAIN_CLUTTER_R_INNER_FULL       7.00f
+#define XGPU_TERRAIN_CLUTTER_R_OUTER_SCATTER   23.00f
+#define XGPU_TERRAIN_CLUTTER_R_OUTER_ZERO      21.00f
+#define XGPU_TERRAIN_CLUTTER_R_OUTER_FULL      15.00f
+#define XGPU_TERRAIN_CLUTTER_R_INNER_SCATTER   17.50f
+#define XGPU_TERRAIN_CLUTTER_R_INNER_ZERO      15.50f
+#define XGPU_TERRAIN_CLUTTER_R_INNER_FULL       9.50f
 #define XGPU_TERRAIN_CLUTTER_R_STONE_SCATTER    9.50f
 #define XGPU_TERRAIN_CLUTTER_R_STONE_ZERO       7.60f
 #define XGPU_TERRAIN_CLUTTER_R_STONE_FULL       5.00f
@@ -287,6 +287,28 @@ int xgpu_vulkan_terrain_group_for_material(uint32_t material_index, struct xgpu_
 /* Mode 0 query: returns 12 prototype draw descriptors + active instance HitTable word offset. */
 uint32_t xgpu_vulkan_terrain_clutter_protos(const struct xgpu_terrain_clutter_proto_draw **out_protos,
 	uint32_t *out_inst_base_word, uint32_t *out_biome);
+
+/* Mode 2 (HALO_PT_VISBUF=1) D3D8-free GPU-indirect clutter pass (sibling pass before Sky) */
+struct xgpu_vulkan_image;
+struct xgpu_terrain_clutter_mode2_params
+{
+	void *cmd;                         /* VkCommandBuffer */
+	struct xgpu_vulkan_image *depth;
+	struct xgpu_vulkan_image *diffuse;
+	struct xgpu_vulkan_image *emission;
+	struct xgpu_vulkan_image *inputs;
+	struct xgpu_vulkan_image *guides;
+	float world_to_clip[4][4];
+	float prev_world_to_clip[4][4];
+	float frustum[6][4];
+	float cam_eye[3];
+	float viewport[4];
+	int32_t rectangle[4];
+	int prev_valid;
+};
+
+int xgpu_vulkan_terrain_clutter_draw_mode2(const struct xgpu_terrain_clutter_mode2_params *params);
+void xgpu_vulkan_terrain_clutter_mode2_shutdown(void);
 
 /* Fill reserved clutter material entries (4080..4083) for RT HIT_MATERIALS, HIT_EVALS, and PT_MAT buffer. */
 void xgpu_vulkan_terrain_clutter_material_defs(uint32_t biome,

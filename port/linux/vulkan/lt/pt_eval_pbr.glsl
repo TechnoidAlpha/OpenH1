@@ -18,7 +18,8 @@
 //   PBR_EVAL_NO_TERRAIN    : omit terrain_pbr.glsl
 //   PBR_EVAL_NO_SCENERY    : omit scenery_dispatch.glsl
 //   PBR_EVAL_NO_RELIEF     : omit material_relief.glsl (secondary model shaders)
-//   SCENERY_DISPATCH_FRAGMENT : fragment shader mode (enables FP shotgun/pistol/glove & dFdxFine Toksvig)
+//   PBR_EVAL_FAST_TIER     : slim fast-tier compute variant (skips scenery_dispatch, terrain/cliff, relief, fp_weapon)
+//   SCENERY_DISPATCH_FRAGMENT : fragment shader mode (enables dFdxFine Toksvig & stage0 taps)
 
 #ifndef PT_EVAL_PBR_GLSL
 #define PT_EVAL_PBR_GLSL
@@ -324,6 +325,18 @@ PbrMatCold pbr_mat_load_cold(uint mat_id)
 #define PT_MAT_SCENERY_FAMILY_CLIFF   7u
 #endif
 
+#ifdef PBR_EVAL_FAST_TIER
+#ifndef PBR_EVAL_NO_TERRAIN
+#define PBR_EVAL_NO_TERRAIN
+#endif
+#ifndef PBR_EVAL_NO_SCENERY
+#define PBR_EVAL_NO_SCENERY
+#endif
+#ifndef PBR_EVAL_NO_RELIEF
+#define PBR_EVAL_NO_RELIEF
+#endif
+#endif
+
 #if !defined(PBR_EVAL_NO_TERRAIN) && !defined(PBR_EVAL_MODEL_ONLY)
 #include "terrain_pbr.glsl"
 #endif
@@ -372,6 +385,7 @@ struct PbrEvalContext
     vec3 dny;              // d(geo_n)/dy
     float cone_width;      // world footprint: max(length(dpx), length(dpy)) in primary, wide in secondary
     float ground_h;        // height above rock ground-contact plane (1.0e6 if unavailable)
+    vec4 rock_ground_plane; // rock ground-contact plane N.P + d (vec4(0.0) = none)
     uint frame_at;         // per-frame animated material table base in hit table (pass.owners.y / scene_at.z)
     uint instance_tint;    // packed RGBA8 instance tint (SCENE_INSTANCE_CLUSTER for clutter, 0 if none)
     vec3 inst_si;          // model instance self-illumination color (gamma RGB)
@@ -408,6 +422,7 @@ PbrEvalContext pbr_eval_context_init()
     ctx.dny = vec3(0.0);
     ctx.cone_width = 1.0e-5;
     ctx.ground_h = 1.0e6;
+    ctx.rock_ground_plane = vec4(0.0);
     ctx.frame_at = 0u;
     ctx.instance_tint = 0u;
     ctx.inst_si = vec3(0.0);
@@ -1046,6 +1061,22 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
         vec2 uv0  = ctx.uv_is_prescaled ? ctx.st : (ctx.st * base_scale);
         vec2 dux0 = ctx.uv_is_prescaled ? ctx.dst_dx : (ctx.dst_dx * base_scale);
         vec2 duy0 = ctx.uv_is_prescaled ? ctx.dst_dy : (ctx.dst_dy * base_scale);
+        if ((hot.flags & PBR_MAT_HAS_TEX_ANIM) != 0u && !ctx.uv_pre_animated && ctx.frame_at != 0u)
+        {
+            uint frame = ctx.frame_at + ctx.mat_id * 8u;
+            vec2 off = vec2(uintBitsToFloat(table.words[frame + 1u]), uintBitsToFloat(table.words[frame + 2u]));
+            if (table.words[frame + 5u] == 0x4D555631u)
+            {
+                float c_r = uintBitsToFloat(table.words[frame + 3u]);
+                float s_r = uintBitsToFloat(table.words[frame + 4u]);
+                vec2 p = uv0 - vec2(0.5);
+                uv0 = vec2(p.x * c_r - p.y * s_r, p.x * s_r + p.y * c_r) + vec2(0.5) + off;
+                dux0 = vec2(dux0.x * c_r - dux0.y * s_r, dux0.x * s_r + dux0.y * c_r);
+                duy0 = vec2(duy0.x * c_r - duy0.y * s_r, duy0.x * s_r + duy0.y * c_r);
+            }
+            else
+                uv0 += off;
+        }
         vec2 uv1  = ctx.uv_is_prescaled ? (ctx.st * detail_ratio) : (ctx.st * detail_scale);
         vec2 dux1 = ctx.uv_is_prescaled ? (ctx.dst_dx * detail_ratio) : (ctx.dst_dx * detail_scale);
         vec2 duy1 = ctx.uv_is_prescaled ? (ctx.dst_dy * detail_ratio) : (ctx.dst_dy * detail_scale);
@@ -1217,6 +1248,15 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             float dy2 = dot(dny, dny);
             toksvig_a2 = (!isnan(dx2) && !isnan(dy2) && !isinf(dx2) && !isinf(dy2))
                 ? clamp(0.25 * (dx2 + dy2), 0.0, 0.24) : 0.0;
+            if (has_relief && !has_normal)
+            {
+                float uv_fp = max(length(dux0), length(duy0));
+                float rel_w = clamp(max(smoothstep(0.0015, 0.018, uv_fp),
+                                        smoothstep(0.003, 0.035, ctx.cone_width)), 0.0, 1.0);
+                vec3 rel_dn = shaded - ctx.geo_n;
+                float rel_a2 = toksvig_a2 + 0.35 * dot(rel_dn, rel_dn) * rel_w;
+                toksvig_a2 = (!isnan(rel_a2) && !isinf(rel_a2)) ? clamp(rel_a2, 0.0, 0.24) : toksvig_a2;
+            }
 #endif
         }
 
@@ -1235,7 +1275,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             sc_in.has_local_geo = ctx.has_local_geo;
             sc_in.has_orm = has_orm;
             sc_in.has_synth_pbr = orm_is_synth;
-            sc_in.is_fp = ctx.is_fp;
+            sc_in.is_fp = ctx.is_primary && ctx.is_fp;
             sc_in.is_secondary = false;
             sc_in.foliage_in = surf.foliage;
             sc_in.world_pos = ctx.world_pos;
@@ -1257,7 +1297,13 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             sc_in.dux = dux0;
             sc_in.duy = duy0;
             sc_in.px = max(ctx.cone_width, 1.0e-5);
-            sc_in.ground_h = ctx.ground_h;
+            float sc_ground_h = ctx.ground_h;
+            if (ctx.rock_ground_plane.w != 0.0 ||
+                dot(ctx.rock_ground_plane.xyz, ctx.rock_ground_plane.xyz) > 0.5)
+            {
+                sc_ground_h = dot(ctx.world_pos, ctx.rock_ground_plane.xyz) + ctx.rock_ground_plane.w;
+            }
+            sc_in.ground_h = sc_ground_h;
             sc_in.b0 = b0;
             sc_in.b2 = b2;
             sc_in.orm = orm_tex;
@@ -1270,6 +1316,10 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             sc_in.b2_mask = b2.r;
             sc_in.b2_detail = b2.b;
             sc_in.ill_rgb = glow;
+#ifndef SCENERY_DISPATCH_FRAGMENT
+            sc_in.has_albedo = has_albedo;
+            sc_in.albedo_slot = hot.albedo_slot;
+#endif
 
             ScenerySurfaceOut sc_out;
             if (scenery_dispatch_model(sc_in, sc_out))
@@ -1284,11 +1334,22 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
                 surf.f90 = clamp(sc_out.f90, vec3(0.0), vec3(1.0));
                 surf.foliage = sc_out.foliage;
                 surf.disable_toksvig = sc_out.disable_toksvig;
+                float sc_toksvig = 0.0;
+                if (!sc_out.disable_toksvig && ctx.is_primary && ctx.has_derivs)
+                {
 #ifdef SCENERY_DISPATCH_FRAGMENT
-                surf.toksvig_a2 = sc_out.disable_toksvig ? 0.0 : pbr_toksvig_quad(sc_n);
+                    sc_toksvig = pbr_toksvig_quad(sc_n);
 #else
-                surf.toksvig_a2 = sc_out.disable_toksvig ? 0.0 : toksvig_a2;
+                    float uv_fp = max(length(dux0), length(duy0));
+                    float proc_w = clamp(max(smoothstep(0.0015, 0.018, uv_fp),
+                                             smoothstep(0.003, 0.035, ctx.cone_width)), 0.0, 1.0);
+                    vec3 proc_dn = sc_n - ctx.geo_n;
+                    float proc_a2 = 0.35 * dot(proc_dn, proc_dn) * proc_w;
+                    float combined = max(toksvig_a2, proc_a2) + 0.25 * min(toksvig_a2, proc_a2);
+                    sc_toksvig = (!isnan(combined) && !isinf(combined)) ? clamp(combined, 0.0, 0.24) : 0.0;
 #endif
+                }
+                surf.toksvig_a2 = sc_toksvig;
                 return surf;
             }
         }

@@ -117,9 +117,9 @@ void main()
         float cam_d = length(inst_pos.xy - cc.cam_eye_time.xy);
         float grow;
         if (tier == 0u)
-            grow = smoothstep(17.40, 11.50, cam_d);      // Tier 0: Coarse persistent grass (53.0m -> 35.1m)
+            grow = smoothstep(21.00, 15.00, cam_d);      // Tier 0: Coarse persistent grass (64.0m -> 45.7m)
         else if (tier == 1u)
-            grow = smoothstep(13.40, 7.00, cam_d);       // Tier 1: Fine infill grass (40.8m -> 21.3m)
+            grow = smoothstep(15.50, 9.50, cam_d);       // Tier 1: Fine infill grass (47.2m -> 29.0m)
         else if (tier == 2u)
             grow = smoothstep(7.60, 5.00, cam_d);        // Tier 2: Fine stones / shells (23.2m -> 15.2m)
         else

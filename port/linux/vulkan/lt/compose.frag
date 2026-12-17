@@ -252,7 +252,8 @@ vec3 fogged_linear(ivec2 pixel, uvec4 words, vec3 linear, vec3 air)
 //   there, so the layers' whole coverage N falls on it, R 1), its colour the medium's at the far clip (fog_medium).
 //   With the ray-traced lighting the layers are the medium's (xgpu_vulkan_stream.c's fog_screen_take) and the game
 //   draws none of them: without this, where nothing is drawn the screen was missing
-vec4 fog_undrawn(ivec2 pixel, vec3 sky_air, bool pt_mode, bool rr_target, float exposure, out bool clear_applied)
+vec4 fog_undrawn(ivec2 pixel, vec3 sky_air, bool pt_mode, bool rr_target, bool linear_hdr, float exposure,
+    out bool clear_applied)
 {
     clear_applied = false;
     if (textureSize(lt_grid, 0).x < 3 * GRID_WIDTH)
@@ -272,9 +273,19 @@ vec4 fog_undrawn(ivec2 pixel, vec3 sky_air, bool pt_mode, bool rr_target, float 
         // canyon sky behind cliffs cancels coarse 24px froxel stairsteps cleanly.
         vec3 atm_col = texelFetch(lt_grid, ivec2(GRID_FOG_TEXEL + 5, last), 0).rgb;
         vec3 clear_lin = max(atm_col * fog_light_ratio(far) + sky_air, vec3(0.0));
-        if (pt_mode)
-            clear_lin = pt_shoulder(clear_lin * exposure, rr_target);
-        over = vec4(pow(max(clear_lin, vec3(0.0)), vec3(1.0 / 2.2)), 1.0);
+        if (linear_hdr)
+        {
+            clear_lin *= exposure;
+            if (any(isnan(clear_lin)) || any(isinf(clear_lin)))
+                clear_lin = vec3(0.0);
+            over = vec4(clamp(clear_lin, vec3(0.0), vec3(512.0)), 1.0);
+        }
+        else
+        {
+            if (pt_mode)
+                clear_lin = pt_shoulder(clear_lin * exposure, rr_target);
+            over = vec4(pow(max(clear_lin, vec3(0.0)), vec3(1.0 / 2.2)), 1.0);
+        }
     }
     if (screened)
     {
@@ -282,8 +293,17 @@ vec4 fog_undrawn(ivec2 pixel, vec3 sky_air, bool pt_mode, bool rr_target, float 
         vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
         float noise = fog_screen_noise(screen, size);
         vec4 cells = fog_cells(far, 3);
-        // (premultiplied: the screen's colour by its coverage over what is under it, the clear's colour if taken)
-        over = vec4(noise * fog_medium(cells.gba, cells.r) + (1.0 - noise) * over.rgb, noise + (1.0 - noise) * over.a);
+        if (linear_hdr)
+        {
+            vec3 screen_lin = max(cells.gba, vec3(0.0)) / max(cells.r, 1.0e-6);
+            over = vec4(clamp(noise * screen_lin + (1.0 - noise) * over.rgb, vec3(0.0), vec3(512.0)),
+                noise + (1.0 - noise) * over.a);
+        }
+        else
+        {
+            // (premultiplied: the screen's colour by its coverage over what is under it, the clear's colour if taken)
+            over = vec4(noise * fog_medium(cells.gba, cells.r) + (1.0 - noise) * over.rgb, noise + (1.0 - noise) * over.a);
+        }
     }
     return over;
 }
@@ -325,6 +345,9 @@ vec3 compose_apply_dither(vec3 rgb, vec2 pixel)
 void main()
 {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
+    uint mode_flags = uint(max(pass.fog_screen_count.w, 0.0) + 0.5);
+    bool linear_hdr = (mode_flags & 1u) != 0u;
+    bool no_spec_half = (mode_flags & 2u) != 0u;
     vec4 decal = vec4(0.0);
     if (pass.sizes.x == 1)
     {
@@ -357,7 +380,7 @@ void main()
         }
         bool clear_applied = false;
         vec4 over = pass.sizes.x == 1 ? vec4(0.0) :
-            fog_undrawn(pixel, sky_air, pt_mode, rr_target, sky_exposure, clear_applied);
+            fog_undrawn(pixel, sky_air, pt_mode, rr_target, linear_hdr, sky_exposure, clear_applied);
         if (have_sky_read && !clear_applied)
         {
             vec3 sky_beams = lt2_read_sky_beams(sky_read, pixel);
@@ -367,6 +390,15 @@ void main()
                 // Smoothly taper microscopic glow tails before gamma encoding so additive blending
                 // onto dark drawn skyboxes (e.g. b40 chasm) never blows up faint edges via pow(x, 1/2.2).
                 beam *= smoothstep(0.0, 0.012, lt2_read_luminance(beam));
+                if (linear_hdr)
+                {
+                    vec3 out_lin = over.rgb + beam;
+                    if (any(isnan(out_lin)) || any(isinf(out_lin)))
+                        out_lin = vec3(0.0);
+                    over.rgb = clamp(out_lin, vec3(0.0), vec3(512.0));
+                    result = over;
+                    return;
+                }
                 if (pt_mode)
                     beam = pt_shoulder(beam, rr_target);
                 vec3 over_lin = over.a > 0.0 ? pow(max(over.rgb, vec3(0.0)), vec3(2.2)) : vec3(0.0);
@@ -379,7 +411,7 @@ void main()
         }
         if (!(over.a > 0.0))
             discard;
-        if (!rr_target)
+        if (!rr_target && !linear_hdr)
             over.rgb = compose_apply_dither(over.rgb, gl_FragCoord.xy);
         result = over;
         return;
@@ -401,6 +433,13 @@ void main()
             vec3 em = texelFetch(emission, pixel, 0).rgb;
             vec3 base_lit = (sp.a < MODEL_STILL_BELOW ? pow(max(sp.rgb, vec3(0.0)), vec3(2.2)) : vec3(1.0)) * albedo.rgb;
             vec3 seen = fogged_linear(pixel, words, base_lit + max(em, vec3(0.0)), vec3(0.0));
+            if (linear_hdr)
+            {
+                if (any(isnan(seen)) || any(isinf(seen)))
+                    seen = vec3(0.0);
+                result = vec4(clamp(seen, vec3(0.0), vec3(512.0)), 1.0);
+                return;
+            }
             vec3 out_rgb = pow(max(seen, vec3(0.0)), vec3(1.0 / 2.2));
             if ((read.flags & LT2_READ_PT_RR) == 0u)
                 out_rgb = compose_apply_dither(out_rgb, gl_FragCoord.xy);
@@ -420,21 +459,36 @@ void main()
         // retain internal lens/bezel tonal separation instead of flattening into solid clipped islands.
         vec3 em = max(emitted, vec3(0.0));
         float em_peak = max(em.r, max(em.g, em.b));
-        if (em_peak > 1.2)
+        if (linear_hdr)
+        {
+            if (em_peak > 8.0)
+            {
+                float em_mapped = 8.0 + 24.0 * (em_peak - 8.0) / ((em_peak - 8.0) + 24.0);
+                em *= em_mapped / em_peak;
+            }
+        }
+        else if (em_peak > 1.2)
         {
             float em_mapped = 1.2 + 1.35 * log(1.0 + (em_peak - 1.2) / 1.35);
             em *= em_mapped / em_peak;
         }
-        vec3 radiance = lit + max(reflected_light.rgb, vec3(0.0)) + em;
+        vec3 pt_refl = no_spec_half ? vec3(0.0) : max(reflected_light.rgb, vec3(0.0));
+        vec3 radiance = lit + pt_refl + em;
         // Procedural path-traced wet blood puddle clearcoat & meniscus catchlight (lt/decal_blood.frag):
         // Driven purely by real path-traced room lighting (zero glow in darkness).
         if (pass.sizes.x == 1 && decal.a > 16.0)
         {
             float wet = clamp((decal.a - 16.0) * (1.0 / 240.0), 0.0, 1.0);
-            vec3 pt_refl = max(reflected_light.rgb, vec3(0.0));
             radiance += pt_refl * (0.20 * wet + 0.16 * wet * wet);
         }
         vec3 seen = fogged_linear(pixel, words, radiance, air) * read.exposure;
+        if (linear_hdr)
+        {
+            if (any(isnan(seen)) || any(isinf(seen)))
+                seen = vec3(0.0);
+            result = vec4(clamp(seen, vec3(0.0), vec3(512.0)), 1.0);
+            return;
+        }
         bool rr_target = (read.flags & LT2_READ_PT_RR) != 0u;
         seen = pt_shoulder(seen, rr_target);
         vec3 out_rgb = pow(max(seen, vec3(0.0)), vec3(1.0 / 2.2));

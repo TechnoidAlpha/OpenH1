@@ -24,9 +24,16 @@ struct xgpu_vulkan_lt2_primary_params
 	float world_depth_range[2];
 	float world_to_clip[4][4];
 	float prev_world_to_clip[4][4];
+	float fp_camera[4][4];
+	float fp_world_to_clip[4][4];
+	float fp_prev_world_to_clip[4][4];
+	float fp_depth_range[2];
 	float viewport[4];
 	int32_t rectangle[4];
+	uint32_t structure_mesh;
 	int prev_valid;
+	int fp_valid;
+	int fp_prev_valid;
 	int pt_native;
 };
 

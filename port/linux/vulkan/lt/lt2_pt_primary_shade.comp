@@ -27,6 +27,10 @@ layout(set = 0, binding = 0, std140) uniform PrimaryUniforms
     vec4 frustum[6];
     vec4 depth_motion;
     uvec4 counts;
+    vec4 fp_camera[4];
+    vec4 fp_world_to_clip[4];
+    vec4 fp_prev_world_to_clip[4];
+    vec4 fp_depth_range;
 } primary_u;
 
 layout(set = 0, binding = 2, rgba32ui) uniform writeonly uimage2D out_inputs;
@@ -93,5 +97,10 @@ void main()
     if (vis.x == 0u)
         return;
 
-    pt_eval_surface(pixel, vis.x - 1u, vis.y);
+    uint raw_id = vis.x & 0x7FFFFFFFu;
+    if (raw_id == 0u)
+        return;
+    bool is_fp = (vis.x & 0x80000000u) != 0u;
+    uint built_id = raw_id - 1u;
+    pt_eval_surface(pixel, built_id, vis.y, is_fp);
 }

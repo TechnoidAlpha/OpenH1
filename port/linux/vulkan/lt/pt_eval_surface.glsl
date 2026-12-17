@@ -23,6 +23,9 @@
 #define SCENE_INSTANCE_PREV_MESH_KIND 14u
 #define SCENE_INSTANCE_PREV_OWNER 15u
 #endif
+#ifndef SCENE_INSTANCE_ROCK_BIT
+#define SCENE_INSTANCE_ROCK_BIT (1u << 22)
+#endif
 
 #define PRIMARY_HIT_MESHES 4096u
 #define PRIMARY_SKINNED_WORDS 6u
@@ -85,9 +88,11 @@ uint primary_pt_pack_u10_rgb(vec3 c)
 // Exact bit-for-bit match to material_draw.frag's pt_native_pack_outputs + diffuse/emission stores.
 void primary_pt_native_store(ivec2 pixel, vec3 raw_face, vec3 raw_n, float roughness, vec3 f0, vec3 f90,
     vec3 diffuse, vec3 emission, uint owner, uint gz_key, bool two_sided, bool foliage,
-    float toksvig_a2, uint motion_w, vec3 p_curr, vec3 eye, bool playable, bool rough_spec_fold_on)
+    float toksvig_a2, uint motion_w, vec3 p_curr, vec3 eye, bool playable, bool rough_spec_fold_on,
+    bool is_fp_hit)
 {
-    bool is_fp = (owner & 0xFFFFu) == 65535u;
+    bool is_fp = is_fp_hit || ((owner & 0xFFFFu) == 65535u);
+    uint store_owner = (is_fp && (owner & 0xFFFFu) != 65535u) ? ((owner & 0xFFFF0000u) | 65535u) : owner;
     vec3 to_cam = eye - p_curr;
     float depth = length(to_cam);
     vec3 V = to_cam / max(depth, 1.0e-6);
@@ -117,7 +122,7 @@ void primary_pt_native_store(ivec2 pixel, vec3 raw_face, vec3 raw_n, float rough
     bool rough_fold = glossy_s && !mirror_s && !is_fp && rough_spec_fold_on && playable &&
         roughness >= 0.65 && f0_peak < 0.25;
     bool spec_el = glossy_s && !mirror_s && !rough_fold && roughness >= 0.045;
-    bool has_mat = (owner != 0u) || glossy_s || foliage;
+    bool has_mat = (store_owner != 0u) || glossy_s || foliage;
 
     uint mat_tag = ((gz_key ^ (gz_key >> 7u)) & 0x1Fu) |
         (has_mat ? PRIMARY_PT_SURF_FLAG_HAS_MAT : 0u) |
@@ -131,7 +136,7 @@ void primary_pt_native_store(ivec2 pixel, vec3 raw_face, vec3 raw_n, float rough
         primary_octahedral(raw_face),
         mat_tag | (rough8 << 7u) | ts_bit | (b16 << 16u),
         floatBitsToUint(depth),
-        owner));
+        store_owner));
     if (has_mat)
     {
         uint nx = primary_octahedral(n);
@@ -146,11 +151,13 @@ void primary_pt_native_store(ivec2 pixel, vec3 raw_face, vec3 raw_n, float rough
         imageStore(out_emission, pixel, vec4(emission, 1.0));
 }
 
-vec3 primary_pixel_ray(vec2 px)
+vec3 primary_pixel_ray(vec2 px, bool use_fp_cam)
 {
     vec2 low = vec2(primary_u.corners.xy);
     vec2 sz = max(vec2(primary_u.corners.zw) - low, vec2(1.0));
     vec2 screen = (px - low) * 2.0 / sz - 1.0;
+    if (use_fp_cam)
+        return normalize(camera_ray(primary_u.fp_camera[1].xyz, primary_u.fp_camera[2].xyz, primary_u.fp_camera[3].xyz, screen, 1.0));
     return normalize(camera_ray(primary_u.camera[1].xyz, primary_u.camera[2].xyz, primary_u.camera[3].xyz, screen, 1.0));
 }
 
@@ -165,22 +172,34 @@ mat4x3 primary_load_xform(uint word_at)
     return mat4x3(vec3(r0.x, r1.x, r2.x), vec3(r0.y, r1.y, r2.y), vec3(r0.z, r1.z, r2.z), vec3(r0.w, r1.w, r2.w));
 }
 
-uint primary_motion_word(vec3 p_curr, vec3 p_prev)
+uint primary_motion_word(vec3 p_curr, vec3 p_prev, bool use_fp_cam)
 {
     if (primary_u.counts.y == 0u)
         return 0u;
     vec4 p4_c = vec4(p_curr, 1.0);
     vec4 p4_p = vec4(p_prev, 1.0);
-    vec4 clip_c = vec4(
-        dot(primary_u.world_to_clip[0], p4_c),
-        dot(primary_u.world_to_clip[1], p4_c),
-        dot(primary_u.world_to_clip[2], p4_c),
-        dot(primary_u.world_to_clip[3], p4_c));
-    vec4 clip_p = vec4(
-        dot(primary_u.prev_world_to_clip[0], p4_p),
-        dot(primary_u.prev_world_to_clip[1], p4_p),
-        dot(primary_u.prev_world_to_clip[2], p4_p),
-        dot(primary_u.prev_world_to_clip[3], p4_p));
+    vec4 clip_c = use_fp_cam
+        ? vec4(
+            dot(primary_u.fp_world_to_clip[0], p4_c),
+            dot(primary_u.fp_world_to_clip[1], p4_c),
+            dot(primary_u.fp_world_to_clip[2], p4_c),
+            dot(primary_u.fp_world_to_clip[3], p4_c))
+        : vec4(
+            dot(primary_u.world_to_clip[0], p4_c),
+            dot(primary_u.world_to_clip[1], p4_c),
+            dot(primary_u.world_to_clip[2], p4_c),
+            dot(primary_u.world_to_clip[3], p4_c));
+    vec4 clip_p = use_fp_cam
+        ? vec4(
+            dot(primary_u.fp_prev_world_to_clip[0], p4_p),
+            dot(primary_u.fp_prev_world_to_clip[1], p4_p),
+            dot(primary_u.fp_prev_world_to_clip[2], p4_p),
+            dot(primary_u.fp_prev_world_to_clip[3], p4_p))
+        : vec4(
+            dot(primary_u.prev_world_to_clip[0], p4_p),
+            dot(primary_u.prev_world_to_clip[1], p4_p),
+            dot(primary_u.prev_world_to_clip[2], p4_p),
+            dot(primary_u.prev_world_to_clip[3], p4_p));
     if (!(clip_c.w > 0.0 && clip_p.w > 0.0))
         return 0u;
     vec2 now = clip_c.xy / clip_c.w;
@@ -190,7 +209,7 @@ uint primary_motion_word(vec3 p_curr, vec3 p_prev)
     return max(sz.x, sz.y) <= 1.0 ? (packSnorm2x16(moved) ^ PRIMARY_GUIDES_MOTION_FLIP) : 0u;
 }
 
-void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
+void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
 {
     if (built_id >= SCENE_INSTANCES_MOST)
         return;
@@ -272,10 +291,12 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
     }
 
     // Exact ray-triangle intersection + analytical Igehy/Schied ray differentials for +X and +Y pixels
-    vec3 eye = primary_u.camera[0].xyz;
-    vec3 ray_dir = primary_pixel_ray(vec2(pixel) + 0.5);
-    vec3 ray_dx = primary_pixel_ray(vec2(pixel) + vec2(1.5, 0.5));
-    vec3 ray_dy = primary_pixel_ray(vec2(pixel) + vec2(0.5, 1.5));
+    bool use_fp_cam = is_fp && (((primary_u.counts.z & 16u) != 0u) || (primary_u.fp_depth_range.z > 0.5)) &&
+        (dot(primary_u.fp_camera[1].xyz, primary_u.fp_camera[1].xyz) > 1.0e-6);
+    vec3 eye = use_fp_cam ? primary_u.fp_camera[0].xyz : primary_u.camera[0].xyz;
+    vec3 ray_dir = primary_pixel_ray(vec2(pixel) + 0.5, use_fp_cam);
+    vec3 ray_dx = primary_pixel_ray(vec2(pixel) + vec2(1.5, 0.5), use_fp_cam);
+    vec3 ray_dy = primary_pixel_ray(vec2(pixel) + vec2(0.5, 1.5), use_fp_cam);
 
     vec3 e1 = world_pos[1] - world_pos[0];
     vec3 e2 = world_pos[2] - world_pos[0];
@@ -408,10 +429,13 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
     bool pt_playable = (primary_u.counts.z & 4u) != 0u;
     bool pt_rough_spec_fold = (primary_u.counts.z & 8u) != 0u;
     uint structure_mesh = primary_u.counts.w;
-    bool is_bsp = (structure_mesh != 0u) ? (mesh == structure_mesh)
-        : (kind == 0u && pbr_domain == PBR_DOMAIN_SENV);
+    bool is_bsp = !is_fp && ((structure_mesh != 0u) ? (mesh == structure_mesh)
+        : (kind == 0u && pbr_domain == PBR_DOMAIN_SENV));
     uint out_owner = is_bsp ? 0u : owner;
-    uint motion_w = (pt_native && is_bsp) ? 0u : primary_motion_word(p_curr, p_prev);
+    bool fp_hit = is_fp || ((out_owner & 0xFFFFu) == 65535u);
+    if (fp_hit && (out_owner & 0xFFFFu) != 65535u)
+        out_owner = (out_owner & 0xFFFF0000u) | 65535u;
+    uint motion_w = (pt_native && is_bsp) ? 0u : primary_motion_word(p_curr, p_prev, use_fp_cam);
     uint index = material + 1u;
 
     vec3 to_eye = eye - p_curr;
@@ -421,7 +445,7 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
     PbrEvalContext ctx = pbr_eval_context_init();
     ctx.mat_id = material;
     ctx.is_primary = true;
-    ctx.is_fp = (out_owner & 0xFFFFu) == 65535u;
+    ctx.is_fp = fp_hit;
     ctx.has_derivs = true;
     ctx.has_local = true;
     ctx.has_local_geo = true;
@@ -444,6 +468,25 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
     ctx.cone_width = max(length(dpx), length(dpy));
     ctx.frame_at = primary_u.scene_at.z;
     ctx.instance_tint = table.words[inst_at + SCENE_INSTANCE_CLUSTER];
+    uint inst_flags = table.words[inst_at + SCENE_INSTANCE_FLAGS];
+    if ((inst_flags & SCENE_INSTANCE_ROCK_BIT) != 0u &&
+        primary_u.scene_at.x > (10u * 2048u) && primary_u.scene_at.y < 10u)
+    {
+        uint rock_idx_p1 = table.words[prev_at + SCENE_INSTANCE_PREV_FLAGS] >> 16u;
+        if (rock_idx_p1 != 0u && rock_idx_p1 <= 512u)
+        {
+            // RT_HIT_ROCK_PLANES precedes RT_HIT_SCENE (scene_at.x) by RT_SCENES (10) * RT_ROCK_PLANE_COPY (512 * 4).
+            uint rock_planes_base = primary_u.scene_at.x - (10u - primary_u.scene_at.y) * 2048u;
+            uint rp_at = rock_planes_base + (rock_idx_p1 - 1u) * 4u;
+            vec4 gplane = uintBitsToFloat(uvec4(
+                table.words[rp_at + 0u],
+                table.words[rp_at + 1u],
+                table.words[rp_at + 2u],
+                table.words[rp_at + 3u]));
+            if (gplane.w > 0.5)
+                ctx.rock_ground_plane = vec4(-gplane.x, -gplane.y, 1.0, -gplane.z);
+        }
+    }
     if (pbr_domain == PBR_DOMAIN_SOSO || pbr_domain == PBR_DOMAIN_SENV_ON_MODEL)
     {
         vec3 si, cc;
@@ -460,7 +503,7 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
         {
             primary_pt_native_store(pixel, geo_n, geo_n, 1.0, vec3(0.0), vec3(0.0),
                 vec3(0.0), vec3(0.0), out_owner, 0u, false, false, 0.0,
-                motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold);
+                motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold, fp_hit);
             return;
         }
         uint gz_key = (index != 0u && index < PRIMARY_GUIDES_MATERIAL_AUTHORED)
@@ -469,7 +512,7 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
         float toksvig = surf.disable_toksvig ? 0.0 : surf.toksvig_a2;
         primary_pt_native_store(pixel, geo_n, surf.normal, surf.roughness, surf.f0, surf.f90,
             surf.diffuse, surf.emission, out_owner, gz_key, surf.two_sided, surf.foliage,
-            toksvig, motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold);
+            toksvig, motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold, fp_hit);
         return;
     }
 

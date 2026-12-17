@@ -17,9 +17,13 @@ pebbles, shells, scree, and tapered grass tufts (Layer 3).
 
 #ifndef XGPU_TERRAIN_STANDALONE
 #include "xgpu_stream.h"
+#include "xgpu_vulkan.h"
+#include "xgpu_vulkan_rt.h"
+#include "xgpu_vulkan_lt.h"
 #include "xgpu_vulkan_lt2.h"
 #include "xgpu_vulkan_lt2_materials.h"
 #include "host.h"
+#include "host_load_trace.h"
 #endif
 
 #ifndef M_PI
@@ -4659,9 +4663,9 @@ _Static_assert((int)(XGPU_TERRAIN_CLUTTER_R_SCREE_SCATTER * 100.0f) - (int)(XGPU
  *   Pure radial disks (NO cam_fwd wedge distortion -> turning camera NEVER pops side grass!).
  *   ONE unified grass lattice (STEP = 0.45 wu):
  *     - Tier 0 (Coarse Persistent Meadow: checkerboard ((gx^gy)&1)==0, 50% of cells, ~0.64 wu spacing):
- *         scattered to R_OUTER_SCATTER = 19.20 wu (~58.5m); GPU grows 0->1 across 17.40..11.50 wu.
+ *         scattered to R_OUTER_SCATTER = 23.00 wu (~70.1m); GPU grows 0->1 across 21.00..15.00 wu.
  *     - Tier 1 (Fine Infill: remaining 50% of cells):
- *         scattered to R_INNER_SCATTER = 15.20 wu (~46.3m); GPU grows 0->1 across 13.40..7.00 wu.
+ *         scattered to R_INNER_SCATTER = 17.50 wu (~53.3m); GPU grows 0->1 across 15.50..9.50 wu.
  *   ONE unified stone/scree lattice (STEP_STONE = 0.56..0.72 wu):
  *     - Tier 2 (Fine Stones/Shells): scattered to 9.50 wu; GPU grows 0->1 across 7.60..5.00 wu.
  *     - Tier 3 (Coarse Scree, even-even on desert/volcanic/snow): scattered to 13.50 wu; GPU grows 11.50..7.80 wu.
@@ -4805,7 +4809,7 @@ static uint32_t terrain_scatter_instances_core(struct terrain_grid_state *gs,
 			near_rocks[near_count++] = r;
 	}
 
-	/* ---- PASS 1A: Inner Grass Disk (d <= R_INNER = 15.20 wu: ALL Tier 0 + Tier 1 cells) ---- */
+	/* ---- PASS 1A: Inner Grass Disk (d <= R_INNER = 17.50 wu: ALL Tier 0 + Tier 1 cells) ---- */
 	if (has_grass)
 	{
 		const float STEP = XGPU_TERRAIN_CLUTTER_GRASS_STEP;
@@ -4894,7 +4898,7 @@ static uint32_t terrain_scatter_instances_core(struct terrain_grid_state *gs,
 		}
 	}
 
-	/* ---- PASS 2A: Outer Annulus Coarse Grass (R_INNER < d <= R_OUTER = 19.20 wu, checkerboard ((gx^gy)&1)==0) ---- */
+	/* ---- PASS 2A: Outer Annulus Coarse Grass (R_INNER < d <= R_OUTER = 23.00 wu, checkerboard ((gx^gy)&1)==0) ---- */
 	if (has_grass && raw_count < limit)
 	{
 		const float STEP = XGPU_TERRAIN_CLUTTER_GRASS_STEP;
@@ -5811,6 +5815,861 @@ void xgpu_vulkan_terrain_clutter_material_defs(uint32_t biome,
 		pt[14] = terrain_f32_bits(1.0f);
 		memcpy(out_pt_mat_words[k], pt, sizeof(pt));
 	}
+}
+
+/* ---------- Wave 3D: Mode 2 (HALO_PT_VISBUF=1) D3D8-free GPU-indirect clutter pass */
+
+#define CLUTTER_M2_POOLS         8
+#define CLUTTER_M2_POOL_SETS     16
+#define CLUTTER_M2_DS_VIEWS      8
+#define CLUTTER_M2_DROPPED_MOST  16
+#define CLUTTER_M2_RING          4u
+#define CLUTTER_M2_INDIRECT_STRIDE 256u
+#define CLUTTER_M2_VISIBLE_STRIDE  (XGPU_TERRAIN_CLUTTER_MAX_INSTANCES * (uint32_t)sizeof(uint32_t))
+
+#define CLUTTER_M2_FUNCTIONS(F) \
+	F(vkCreateDescriptorSetLayout) F(vkDestroyDescriptorSetLayout) \
+	F(vkCreatePipelineLayout) F(vkDestroyPipelineLayout) \
+	F(vkCreateDescriptorPool) F(vkDestroyDescriptorPool) F(vkResetDescriptorPool) \
+	F(vkAllocateDescriptorSets) F(vkUpdateDescriptorSets) \
+	F(vkCreateComputePipelines) F(vkCreateGraphicsPipelines) F(vkDestroyPipeline) \
+	F(vkCreateImageView) F(vkDestroyImageView) \
+	F(vkCmdBindPipeline) F(vkCmdBindDescriptorSets) \
+	F(vkCmdDispatch) F(vkCmdUpdateBuffer) F(vkCmdPipelineBarrier) \
+	F(vkCmdBeginRendering) F(vkCmdEndRendering) \
+	F(vkCmdSetViewport) F(vkCmdSetScissor) F(vkCmdDrawIndirect)
+
+/* Matches ClutterMode2UBO (std140) in lt2_clutter_cull.comp, lt2_clutter_draw.{vert,frag} */
+struct clutter_mode2_ubo
+{
+	float world_to_clip[4][4];
+	float prev_world_to_clip[4][4];
+	float frustum[6][4];
+	float cam_eye_time[4];
+	float bend_spheres[4][4];
+	float fade_params[4];
+	uint32_t trail_meta[4];
+	uint32_t proto_meta[XGPU_TERRAIN_CLUTTER_PROTO_COUNT][4];
+	uint32_t proto_extra[XGPU_TERRAIN_CLUTTER_PROTO_COUNT][4];
+	uint32_t global_meta[4];
+};
+_Static_assert(sizeof(struct clutter_mode2_ubo) == 46u * 16u, "clutter_mode2_ubo 736 bytes");
+
+static struct
+{
+	int made, failed;
+	VkDevice device;
+	VkPipelineCache cache;
+#define X(name) PFN_##name name;
+	CLUTTER_M2_FUNCTIONS(X)
+#undef X
+
+	VkDescriptorSetLayout set_layout;
+	VkPipelineLayout pipeline_layout;
+	VkDescriptorPool pools[CLUTTER_M2_POOLS];
+	uint64_t pool_used[CLUTTER_M2_POOLS];
+	uint32_t pool_alloc[CLUTTER_M2_POOLS];
+	int pool_cur;
+
+	unsigned reloads_seen;
+	VkPipeline pipe_cull;
+	VkPipeline pipe_draw;
+	VkFormat pipe_formats[5]; /* diffuse, emission, inputs, guides, depth */
+
+	struct
+	{
+		VkPipeline pipeline;
+		uint64_t serial;
+	} dropped[CLUTTER_M2_DROPPED_MOST];
+	int dropped_count;
+
+	struct
+	{
+		uint64_t stamp;
+		VkImage image;
+		VkFormat format;
+		VkImageView view;
+		uint64_t used;
+	} ds_views[CLUTTER_M2_DS_VIEWS];
+
+	struct xgpu_vulkan_buffer *indirect_buf;
+	struct xgpu_vulkan_buffer *visible_buf;
+	double time_origin;
+} g_clutter_m2;
+
+static int clutter_m2_frames_fixed(void)
+{
+	static int fixed = -1;
+
+	if (fixed < 0)
+	{
+		const char *seconds = getenv("HALO_FRAME_TIME");
+		fixed = (seconds && atof(seconds) > 0.0) ? 1 : 0;
+	}
+	return fixed;
+}
+
+static void clutter_m2_drop_pipeline(VkPipeline *pipe)
+{
+	if (!*pipe)
+		return;
+	if (g_clutter_m2.dropped_count < CLUTTER_M2_DROPPED_MOST)
+	{
+		g_clutter_m2.dropped[g_clutter_m2.dropped_count].pipeline = *pipe;
+		g_clutter_m2.dropped[g_clutter_m2.dropped_count].serial = xgpu_vulkan_serial();
+		g_clutter_m2.dropped_count++;
+	}
+	else if (g_clutter_m2.vkDestroyPipeline)
+	{
+		g_clutter_m2.vkDestroyPipeline(g_clutter_m2.device, *pipe, NULL);
+	}
+	*pipe = VK_NULL_HANDLE;
+}
+
+static void clutter_m2_reap_dropped(void)
+{
+	uint64_t completed = xgpu_vulkan_completed();
+	int k, kept = 0;
+
+	for (k = 0; k < g_clutter_m2.dropped_count; k++)
+	{
+		if (g_clutter_m2.dropped[k].serial <= completed && g_clutter_m2.vkDestroyPipeline)
+			g_clutter_m2.vkDestroyPipeline(g_clutter_m2.device, g_clutter_m2.dropped[k].pipeline, NULL);
+		else
+			g_clutter_m2.dropped[kept++] = g_clutter_m2.dropped[k];
+	}
+	g_clutter_m2.dropped_count = kept;
+}
+
+static void clutter_m2_check_reloads(void)
+{
+	unsigned reloads = xgpu_vulkan_lt_shaders_reloads();
+	int k;
+
+	clutter_m2_reap_dropped();
+	if (reloads == g_clutter_m2.reloads_seen)
+		return;
+	g_clutter_m2.reloads_seen = reloads;
+	clutter_m2_drop_pipeline(&g_clutter_m2.pipe_cull);
+	clutter_m2_drop_pipeline(&g_clutter_m2.pipe_draw);
+	for (k = 0; k < 5; k++)
+		g_clutter_m2.pipe_formats[k] = VK_FORMAT_UNDEFINED;
+}
+
+static int clutter_m2_init(void)
+{
+	struct xgpu_vulkan_fsr_device dev;
+	VkDescriptorSetLayoutBinding bindings[3];
+	VkDescriptorSetLayoutCreateInfo set_info;
+	VkDescriptorSetLayout layouts[2];
+	VkPipelineLayoutCreateInfo pipe_layout_info;
+	VkDescriptorPoolSize pool_sizes[2];
+	VkDescriptorPoolCreateInfo pool_info;
+	int k;
+
+	if (g_clutter_m2.made || g_clutter_m2.failed)
+		return g_clutter_m2.made;
+	g_clutter_m2.failed = 1;
+	xgpu_vulkan_lt2_device(&dev);
+	if (!dev.device || !dev.get_device_proc_addr || !xgpu_vulkan_rt_hit_layout())
+		return 0;
+	g_clutter_m2.device = dev.device;
+	g_clutter_m2.cache = dev.cache;
+#define X(name) g_clutter_m2.name = (PFN_##name)dev.get_device_proc_addr(dev.device, #name); if (!g_clutter_m2.name) return 0;
+	CLUTTER_M2_FUNCTIONS(X)
+#undef X
+
+	memset(bindings, 0, sizeof(bindings));
+	/* 0: ClutterMode2UBO */
+	bindings[0].binding = 0;
+	bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+	bindings[0].descriptorCount = 1;
+	bindings[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+	/* 1: IndirectCmds SSBO (12 x VkDrawIndirectCommand) */
+	bindings[1].binding = 1;
+	bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	bindings[1].descriptorCount = 1;
+	bindings[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	/* 2: VisibleIndices SSBO (compacted surviving instance IDs) */
+	bindings[2].binding = 2;
+	bindings[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	bindings[2].descriptorCount = 1;
+	bindings[2].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_VERTEX_BIT;
+
+	memset(&set_info, 0, sizeof(set_info));
+	set_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+	set_info.bindingCount = 3;
+	set_info.pBindings = bindings;
+	if (g_clutter_m2.vkCreateDescriptorSetLayout(g_clutter_m2.device, &set_info, NULL, &g_clutter_m2.set_layout) != VK_SUCCESS)
+		return 0;
+
+	layouts[0] = g_clutter_m2.set_layout;
+	layouts[1] = xgpu_vulkan_rt_hit_layout();
+	memset(&pipe_layout_info, 0, sizeof(pipe_layout_info));
+	pipe_layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+	pipe_layout_info.setLayoutCount = 2;
+	pipe_layout_info.pSetLayouts = layouts;
+	if (g_clutter_m2.vkCreatePipelineLayout(g_clutter_m2.device, &pipe_layout_info, NULL, &g_clutter_m2.pipeline_layout) != VK_SUCCESS)
+		return 0;
+
+	pool_sizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+	pool_sizes[0].descriptorCount = CLUTTER_M2_POOL_SETS;
+	pool_sizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	pool_sizes[1].descriptorCount = CLUTTER_M2_POOL_SETS * 2u;
+	memset(&pool_info, 0, sizeof(pool_info));
+	pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+	pool_info.maxSets = CLUTTER_M2_POOL_SETS;
+	pool_info.poolSizeCount = 2;
+	pool_info.pPoolSizes = pool_sizes;
+	for (k = 0; k < CLUTTER_M2_POOLS; k++)
+	{
+		if (g_clutter_m2.vkCreateDescriptorPool(g_clutter_m2.device, &pool_info, NULL, &g_clutter_m2.pools[k]) != VK_SUCCESS)
+			return 0;
+	}
+
+	g_clutter_m2.indirect_buf = xgpu_vulkan_buffer_create_device(CLUTTER_M2_RING * CLUTTER_M2_INDIRECT_STRIDE);
+	g_clutter_m2.visible_buf = xgpu_vulkan_buffer_create_device(CLUTTER_M2_RING * CLUTTER_M2_VISIBLE_STRIDE);
+	if (!g_clutter_m2.indirect_buf || !g_clutter_m2.visible_buf)
+		return 0;
+
+	g_clutter_m2.reloads_seen = xgpu_vulkan_lt_shaders_reloads();
+	for (k = 0; k < 5; k++)
+		g_clutter_m2.pipe_formats[k] = VK_FORMAT_UNDEFINED;
+	g_clutter_m2.failed = 0;
+	g_clutter_m2.made = 1;
+	return 1;
+}
+
+static VkPipeline clutter_m2_make_cull_pipeline(void)
+{
+	VkShaderModule mod = xgpu_vulkan_lt2_kernel("lt2_clutter_cull.comp");
+	VkComputePipelineCreateInfo info;
+	VkPipeline pipe = VK_NULL_HANDLE;
+
+	if (!mod)
+	{
+		host_logf(HOST_LOG_WARN, "vulkan: terrain clutter mode2: missing shader lt2_clutter_cull.comp");
+		return VK_NULL_HANDLE;
+	}
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+	info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+	info.stage.module = mod;
+	info.stage.pName = "main";
+	info.layout = g_clutter_m2.pipeline_layout;
+	if (g_clutter_m2.vkCreateComputePipelines(g_clutter_m2.device, g_clutter_m2.cache, 1, &info, NULL, &pipe) != VK_SUCCESS)
+	{
+		host_logf(HOST_LOG_WARN, "vulkan: terrain clutter mode2: failed to build cull compute pipeline");
+		return VK_NULL_HANDLE;
+	}
+	xgpu_vulkan_pipeline_cache_grew(1);
+	return pipe;
+}
+
+static VkPipeline clutter_m2_make_draw_pipeline(const VkFormat fmts[5])
+{
+	VkShaderModule vs = xgpu_vulkan_lt2_kernel("lt2_clutter_draw.vert");
+	VkShaderModule fs = xgpu_vulkan_lt2_kernel("lt2_clutter_draw.frag");
+	VkPipelineShaderStageCreateInfo stages[2];
+	VkPipelineVertexInputStateCreateInfo vi;
+	VkPipelineInputAssemblyStateCreateInfo ia;
+	VkPipelineViewportStateCreateInfo vp;
+	VkPipelineRasterizationStateCreateInfo rs;
+	VkPipelineMultisampleStateCreateInfo ms;
+	VkPipelineDepthStencilStateCreateInfo ds;
+	VkPipelineColorBlendAttachmentState cb_atts[4];
+	VkPipelineColorBlendStateCreateInfo cb;
+	VkDynamicState dyn_states[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+	VkPipelineDynamicStateCreateInfo dyn;
+	VkPipelineRenderingCreateInfo rend;
+	VkGraphicsPipelineCreateInfo info;
+	VkPipeline pipe = VK_NULL_HANDLE;
+	int k;
+
+	if (!vs || !fs)
+	{
+		host_logf(HOST_LOG_WARN, "vulkan: terrain clutter mode2: missing lt2_clutter_draw.{vert,frag}");
+		return VK_NULL_HANDLE;
+	}
+	for (k = 0; k < 5; k++)
+		if (fmts[k] == VK_FORMAT_UNDEFINED)
+			return VK_NULL_HANDLE;
+
+	memset(stages, 0, sizeof(stages));
+	stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+	stages[0].module = vs;
+	stages[0].pName = "main";
+	stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+	stages[1].module = fs;
+	stages[1].pName = "main";
+
+	memset(&vi, 0, sizeof(vi));
+	vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+
+	memset(&ia, 0, sizeof(ia));
+	ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+	ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+	memset(&vp, 0, sizeof(vp));
+	vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+	vp.viewportCount = 1;
+	vp.scissorCount = 1;
+
+	memset(&rs, 0, sizeof(rs));
+	rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+	rs.polygonMode = VK_POLYGON_MODE_FILL;
+	rs.cullMode = VK_CULL_MODE_NONE; /* two-sided for 3D grass blades */
+	rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+	rs.lineWidth = 1.0f;
+
+	memset(&ms, 0, sizeof(ms));
+	ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+	ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+	memset(&ds, 0, sizeof(ds));
+	ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+	ds.depthTestEnable = VK_TRUE;
+	ds.depthWriteEnable = VK_TRUE;
+	ds.depthCompareOp = XGPU_VULKAN_REVERSED_DEPTH ? VK_COMPARE_OP_GREATER_OR_EQUAL : VK_COMPARE_OP_LESS_OR_EQUAL;
+	/* Stencil bit 0 == 1 marks FP weapon pixels: clutter must never overwrite FP weapon! */
+	ds.stencilTestEnable = VK_TRUE;
+	ds.front.failOp = VK_STENCIL_OP_KEEP;
+	ds.front.passOp = VK_STENCIL_OP_KEEP;
+	ds.front.depthFailOp = VK_STENCIL_OP_KEEP;
+	ds.front.compareOp = VK_COMPARE_OP_EQUAL;
+	ds.front.compareMask = 1u;
+	ds.front.writeMask = 0u;
+	ds.front.reference = 0u;
+	ds.back = ds.front;
+
+	memset(cb_atts, 0, sizeof(cb_atts));
+	for (k = 0; k < 4; k++)
+	{
+		cb_atts[k].blendEnable = VK_FALSE;
+		cb_atts[k].colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+			VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+	}
+	memset(&cb, 0, sizeof(cb));
+	cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+	cb.attachmentCount = 4;
+	cb.pAttachments = cb_atts;
+
+	memset(&dyn, 0, sizeof(dyn));
+	dyn.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+	dyn.dynamicStateCount = 2;
+	dyn.pDynamicStates = dyn_states;
+
+	memset(&rend, 0, sizeof(rend));
+	rend.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+	rend.colorAttachmentCount = 4;
+	rend.pColorAttachmentFormats = &fmts[0];
+	rend.depthAttachmentFormat = fmts[4];
+	rend.stencilAttachmentFormat = fmts[4];
+
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+	info.pNext = &rend;
+	info.stageCount = 2;
+	info.pStages = stages;
+	info.pVertexInputState = &vi;
+	info.pInputAssemblyState = &ia;
+	info.pViewportState = &vp;
+	info.pRasterizationState = &rs;
+	info.pMultisampleState = &ms;
+	info.pDepthStencilState = &ds;
+	info.pColorBlendState = &cb;
+	info.pDynamicState = &dyn;
+	info.layout = g_clutter_m2.pipeline_layout;
+
+	if (g_clutter_m2.vkCreateGraphicsPipelines(g_clutter_m2.device, g_clutter_m2.cache, 1, &info, NULL, &pipe) != VK_SUCCESS)
+	{
+		host_logf(HOST_LOG_WARN, "vulkan: terrain clutter mode2: failed to build draw graphics pipeline");
+		return VK_NULL_HANDLE;
+	}
+	xgpu_vulkan_pipeline_cache_grew(1);
+	return pipe;
+}
+
+static VkImageView clutter_m2_depth_stencil_view(struct xgpu_vulkan_image *depth)
+{
+	uint64_t stamp = xgpu_vulkan_image_content(depth);
+	VkImage image = xgpu_vulkan_image_handle(depth);
+	VkFormat format = xgpu_vulkan_image_format(depth);
+	uint64_t serial = xgpu_vulkan_serial();
+	uint64_t completed = xgpu_vulkan_completed();
+	VkImageViewCreateInfo info;
+	int k, free_slot = -1;
+
+	if (!stamp || !image || format == VK_FORMAT_UNDEFINED)
+		return VK_NULL_HANDLE;
+	for (k = 0; k < CLUTTER_M2_DS_VIEWS; k++)
+	{
+		if (g_clutter_m2.ds_views[k].view && g_clutter_m2.ds_views[k].stamp == stamp &&
+			g_clutter_m2.ds_views[k].image == image && g_clutter_m2.ds_views[k].format == format)
+		{
+			g_clutter_m2.ds_views[k].used = serial;
+			return g_clutter_m2.ds_views[k].view;
+		}
+		if (free_slot < 0 && (!g_clutter_m2.ds_views[k].view || g_clutter_m2.ds_views[k].used <= completed))
+			free_slot = k;
+	}
+	if (free_slot < 0)
+		return VK_NULL_HANDLE;
+	if (g_clutter_m2.ds_views[free_slot].view)
+	{
+		g_clutter_m2.vkDestroyImageView(g_clutter_m2.device, g_clutter_m2.ds_views[free_slot].view, NULL);
+		g_clutter_m2.ds_views[free_slot].view = VK_NULL_HANDLE;
+	}
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+	info.image = image;
+	info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+	info.format = format;
+	info.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+	info.subresourceRange.baseMipLevel = 0;
+	info.subresourceRange.levelCount = 1;
+	info.subresourceRange.baseArrayLayer = 0;
+	info.subresourceRange.layerCount = 1;
+	if (g_clutter_m2.vkCreateImageView(g_clutter_m2.device, &info, NULL, &g_clutter_m2.ds_views[free_slot].view) != VK_SUCCESS)
+		return VK_NULL_HANDLE;
+	g_clutter_m2.ds_views[free_slot].stamp = stamp;
+	g_clutter_m2.ds_views[free_slot].image = image;
+	g_clutter_m2.ds_views[free_slot].format = format;
+	g_clutter_m2.ds_views[free_slot].used = serial;
+	return g_clutter_m2.ds_views[free_slot].view;
+}
+
+static VkDescriptorSet clutter_m2_alloc_set(void)
+{
+	uint64_t serial = xgpu_vulkan_serial();
+	uint64_t completed = xgpu_vulkan_completed();
+	VkDescriptorSetAllocateInfo alloc;
+	VkDescriptorSet set = VK_NULL_HANDLE;
+	int k;
+
+	if (g_clutter_m2.pool_used[g_clutter_m2.pool_cur] == serial &&
+		g_clutter_m2.pool_alloc[g_clutter_m2.pool_cur] < CLUTTER_M2_POOL_SETS)
+	{
+		memset(&alloc, 0, sizeof(alloc));
+		alloc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+		alloc.descriptorPool = g_clutter_m2.pools[g_clutter_m2.pool_cur];
+		alloc.descriptorSetCount = 1;
+		alloc.pSetLayouts = &g_clutter_m2.set_layout;
+		if (g_clutter_m2.vkAllocateDescriptorSets(g_clutter_m2.device, &alloc, &set) == VK_SUCCESS)
+		{
+			g_clutter_m2.pool_alloc[g_clutter_m2.pool_cur]++;
+			return set;
+		}
+	}
+
+	for (k = 0; k < CLUTTER_M2_POOLS; k++)
+	{
+		int idx = (g_clutter_m2.pool_cur + 1 + k) % CLUTTER_M2_POOLS;
+
+		if (g_clutter_m2.pool_used[idx] <= completed)
+		{
+			g_clutter_m2.vkResetDescriptorPool(g_clutter_m2.device, g_clutter_m2.pools[idx], 0);
+			g_clutter_m2.pool_alloc[idx] = 0;
+			g_clutter_m2.pool_cur = idx;
+			break;
+		}
+	}
+	memset(&alloc, 0, sizeof(alloc));
+	alloc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+	alloc.descriptorPool = g_clutter_m2.pools[g_clutter_m2.pool_cur];
+	alloc.descriptorSetCount = 1;
+	alloc.pSetLayouts = &g_clutter_m2.set_layout;
+	if (g_clutter_m2.vkAllocateDescriptorSets(g_clutter_m2.device, &alloc, &set) != VK_SUCCESS)
+		return VK_NULL_HANDLE;
+	g_clutter_m2.pool_used[g_clutter_m2.pool_cur] = serial;
+	g_clutter_m2.pool_alloc[g_clutter_m2.pool_cur]++;
+	return set;
+}
+
+static void clutter_m2_barrier(VkCommandBuffer cmd, VkPipelineStageFlags src_stage, VkAccessFlags src_access,
+	VkPipelineStageFlags dst_stage, VkAccessFlags dst_access)
+{
+	VkMemoryBarrier mb;
+
+	memset(&mb, 0, sizeof(mb));
+	mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	mb.srcAccessMask = src_access;
+	mb.dstAccessMask = dst_access;
+	g_clutter_m2.vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, 1, &mb, 0, NULL, 0, NULL);
+}
+
+int xgpu_vulkan_terrain_clutter_draw_mode2(const struct xgpu_terrain_clutter_mode2_params *params)
+{
+	const struct xgpu_vulkan_image_description *in_desc;
+	VkDescriptorSet hit_set, set0;
+	VkFormat fmts[5];
+	VkImageView ds_view;
+	VkCommandBuffer cmd;
+	VkBuffer indirect_vk, visible_vk;
+	VkDeviceSize indirect_off, visible_off;
+	struct xgpu_vulkan_range u_range;
+	struct clutter_mode2_ubo *u;
+	VkDescriptorBufferInfo buf_info[3];
+	VkWriteDescriptorSet writes[3];
+	VkDescriptorSet sets[2];
+	VkDrawIndirectCommand init_cmds[XGPU_TERRAIN_CLUTTER_PROTO_COUNT];
+	VkRenderingAttachmentInfo color_atts[4];
+	VkRenderingAttachmentInfo depth_att, stencil_att;
+	VkRenderingInfo rend;
+	VkViewport vp;
+	VkRect2D scissor;
+	float live_eye[3], bend_spheres[4][4], wind_time = 0.0f, wind_amp = 0.0f;
+	uint32_t total_insts, p, width, height, rect_w, rect_h, slot, any_active = 0u;
+	int32_t x0, y0, x1, y1;
+	int own_cmd = 0, use_param_eye;
+
+	if (!xgpu_vulkan_terrain_clutter_enabled() || !params ||
+		!params->depth || !params->diffuse || !params->emission || !params->inputs || !params->guides)
+		return 0;
+	if (!g_terrain.inst_base_word || g_terrain.inst_total_count == 0u)
+		return 0;
+	for (p = 0u; p < XGPU_TERRAIN_CLUTTER_PROTO_COUNT; p++)
+	{
+		if (g_terrain.protos[p].tri_count > 0u && g_terrain.protos[p].inst_count > 0u)
+		{
+			any_active = 1u;
+			break;
+		}
+	}
+	if (!any_active)
+		return 0;
+
+	hit_set = xgpu_vulkan_rt_hit_set();
+	if (!hit_set || !clutter_m2_init())
+		return 0;
+
+	in_desc = xgpu_vulkan_image_description(params->inputs);
+	if (!in_desc || in_desc->width == 0u || in_desc->height == 0u)
+		return 0;
+	width = in_desc->width;
+	height = in_desc->height;
+
+	if (params->rectangle[2] > params->rectangle[0] && params->rectangle[3] > params->rectangle[1])
+	{
+		x0 = params->rectangle[0] < 0 ? 0 : params->rectangle[0];
+		y0 = params->rectangle[1] < 0 ? 0 : params->rectangle[1];
+		x1 = params->rectangle[2] > (int32_t)width ? (int32_t)width : params->rectangle[2];
+		y1 = params->rectangle[3] > (int32_t)height ? (int32_t)height : params->rectangle[3];
+	}
+	else
+	{
+		x0 = 0;
+		y0 = 0;
+		x1 = (int32_t)width;
+		y1 = (int32_t)height;
+	}
+	if (x1 <= x0 || y1 <= y0)
+		return 0;
+	rect_w = (uint32_t)(x1 - x0);
+	rect_h = (uint32_t)(y1 - y0);
+
+	fmts[0] = xgpu_vulkan_image_format(params->diffuse);
+	fmts[1] = xgpu_vulkan_image_format(params->emission);
+	fmts[2] = xgpu_vulkan_image_format(params->inputs);
+	fmts[3] = xgpu_vulkan_image_format(params->guides);
+	fmts[4] = xgpu_vulkan_image_format(params->depth);
+	ds_view = clutter_m2_depth_stencil_view(params->depth);
+	if (!ds_view)
+		return 0;
+
+	clutter_m2_check_reloads();
+	if (!g_clutter_m2.pipe_cull)
+		g_clutter_m2.pipe_cull = clutter_m2_make_cull_pipeline();
+	if (!g_clutter_m2.pipe_draw || memcmp(g_clutter_m2.pipe_formats, fmts, sizeof(fmts)) != 0)
+	{
+		clutter_m2_drop_pipeline(&g_clutter_m2.pipe_draw);
+		g_clutter_m2.pipe_draw = clutter_m2_make_draw_pipeline(fmts);
+		if (g_clutter_m2.pipe_draw)
+			memcpy(g_clutter_m2.pipe_formats, fmts, sizeof(fmts));
+		else
+			memset(g_clutter_m2.pipe_formats, 0, sizeof(g_clutter_m2.pipe_formats));
+	}
+	if (!g_clutter_m2.pipe_cull || !g_clutter_m2.pipe_draw)
+		return 0;
+
+	total_insts = g_terrain.inst_total_count;
+	if (total_insts > XGPU_TERRAIN_CLUTTER_MAX_INSTANCES)
+		total_insts = XGPU_TERRAIN_CLUTTER_MAX_INSTANCES;
+
+	u = (struct clutter_mode2_ubo *)xgpu_vulkan_upload((uint32_t)sizeof(*u), 256u, &u_range);
+	if (!u)
+		return 0;
+	memset(u, 0, sizeof(*u));
+	memcpy(u->world_to_clip, params->world_to_clip, sizeof(u->world_to_clip));
+	memcpy(u->prev_world_to_clip, params->prev_valid ? params->prev_world_to_clip : params->world_to_clip,
+		sizeof(u->prev_world_to_clip));
+	memcpy(u->frustum, params->frustum, sizeof(u->frustum));
+
+	xgpu_vulkan_rt_clutter_frame_info(live_eye, bend_spheres);
+	use_param_eye = isfinite(params->cam_eye[0]) && isfinite(params->cam_eye[1]) && isfinite(params->cam_eye[2]) &&
+		(params->cam_eye[0] != 0.0f || params->cam_eye[1] != 0.0f || params->cam_eye[2] != 0.0f);
+	if (!clutter_m2_frames_fixed())
+	{
+		double now = host_load_trace_clock(CLOCK_MONOTONIC);
+		if (g_clutter_m2.time_origin <= 0.0)
+			g_clutter_m2.time_origin = now;
+		wind_time = (float)fmod(now - g_clutter_m2.time_origin, 6283.18530718);
+	}
+	u->cam_eye_time[0] = use_param_eye ? params->cam_eye[0] : live_eye[0];
+	u->cam_eye_time[1] = use_param_eye ? params->cam_eye[1] : live_eye[1];
+	u->cam_eye_time[2] = use_param_eye ? params->cam_eye[2] : live_eye[2];
+	u->cam_eye_time[3] = wind_time;
+	memcpy(u->bend_spheres, bend_spheres, sizeof(u->bend_spheres));
+
+	if (g_terrain.biome == XGPU_SCENERY_ROCK_BEACH)
+		wind_amp = 1.18f;
+	else if (g_terrain.biome == XGPU_SCENERY_ROCK_DESERT)
+		wind_amp = 1.00f;
+	else if (g_terrain.biome == XGPU_SCENERY_ROCK_FOREST)
+		wind_amp = 0.85f;
+	else
+		wind_amp = 0.0f;
+	u->fade_params[0] = wind_amp;
+	u->trail_meta[0] = xgpu_vulkan_rt_clutter_trail_word();
+
+	for (p = 0u; p < XGPU_TERRAIN_CLUTTER_PROTO_COUNT; p++)
+	{
+		const struct xgpu_terrain_clutter_proto_draw *pr = &g_terrain.protos[p];
+		u->proto_meta[p][0] = pr->corners_word;
+		u->proto_meta[p][1] = pr->positions_word;
+		u->proto_meta[p][2] = pr->attributes_word;
+		u->proto_meta[p][3] = pr->materials_word;
+		u->proto_extra[p][0] = pr->tri_count;
+		u->proto_extra[p][1] = pr->first_inst;
+		u->proto_extra[p][2] = pr->inst_count;
+		u->proto_extra[p][3] = terrain_f32_bits(pr->local_radius);
+
+		init_cmds[p].vertexCount = pr->tri_count * 3u;
+		init_cmds[p].instanceCount = 0u;
+		init_cmds[p].firstVertex = 0u;
+		init_cmds[p].firstInstance = pr->first_inst;
+	}
+	u->global_meta[0] = g_terrain.inst_base_word;
+	u->global_meta[1] = total_insts;
+	u->global_meta[2] = g_terrain.biome;
+	u->global_meta[3] = xgpu_vulkan_lt2_pt_native_flags();
+
+	set0 = clutter_m2_alloc_set();
+	if (!set0)
+		return 0;
+
+	slot = (uint32_t)(xgpu_vulkan_serial() & (CLUTTER_M2_RING - 1u));
+	indirect_vk = xgpu_vulkan_buffer_handle(g_clutter_m2.indirect_buf);
+	visible_vk = xgpu_vulkan_buffer_handle(g_clutter_m2.visible_buf);
+	indirect_off = (VkDeviceSize)slot * CLUTTER_M2_INDIRECT_STRIDE;
+	visible_off = (VkDeviceSize)slot * CLUTTER_M2_VISIBLE_STRIDE;
+
+	buf_info[0].buffer = u_range.buffer;
+	buf_info[0].offset = u_range.offset;
+	buf_info[0].range = sizeof(struct clutter_mode2_ubo);
+	buf_info[1].buffer = indirect_vk;
+	buf_info[1].offset = indirect_off;
+	buf_info[1].range = sizeof(init_cmds);
+	buf_info[2].buffer = visible_vk;
+	buf_info[2].offset = visible_off;
+	buf_info[2].range = CLUTTER_M2_VISIBLE_STRIDE;
+
+	memset(writes, 0, sizeof(writes));
+	writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	writes[0].dstSet = set0;
+	writes[0].dstBinding = 0;
+	writes[0].descriptorCount = 1;
+	writes[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+	writes[0].pBufferInfo = &buf_info[0];
+	writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	writes[1].dstSet = set0;
+	writes[1].dstBinding = 1;
+	writes[1].descriptorCount = 1;
+	writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	writes[1].pBufferInfo = &buf_info[1];
+	writes[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	writes[2].dstSet = set0;
+	writes[2].dstBinding = 2;
+	writes[2].descriptorCount = 1;
+	writes[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	writes[2].pBufferInfo = &buf_info[2];
+	g_clutter_m2.vkUpdateDescriptorSets(g_clutter_m2.device, 3, writes, 0, NULL);
+
+	if (params->cmd)
+	{
+		cmd = (VkCommandBuffer)params->cmd;
+	}
+	else
+	{
+		struct xgpu_vulkan_image *written[5] = {
+			params->diffuse, params->emission, params->inputs, params->guides, params->depth
+		};
+		xgpu_vulkan_outside_kernel("lt2_clutter_mode2");
+		cmd = xgpu_vulkan_outside_begin(written, 5u, written, 5u);
+		if (!cmd)
+		{
+			xgpu_vulkan_outside_kernel(NULL);
+			return 0;
+		}
+		own_cmd = 1;
+	}
+
+	sets[0] = set0;
+	sets[1] = hit_set;
+
+	/* 1. Initialize the 12 VkDrawIndirectCommand records (instanceCount = 0, firstInstance = proto_first[p]) */
+	clutter_m2_barrier(cmd,
+		VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT,
+		VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT,
+		VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+	g_clutter_m2.vkCmdUpdateBuffer(cmd, indirect_vk, indirect_off, sizeof(init_cmds), init_cmds);
+	clutter_m2_barrier(cmd,
+		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+
+	/* 2. GPU radius + frustum cull and direct per-prototype compaction */
+	g_clutter_m2.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_clutter_m2.pipe_cull);
+	g_clutter_m2.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_clutter_m2.pipeline_layout,
+		0, 2, sets, 0, NULL);
+	g_clutter_m2.vkCmdDispatch(cmd, (total_insts + 63u) / 64u, 1u, 1u);
+
+	/* Sync cull outputs + preceding compute G-buffer writes (e.g. lt2_pt_primary_shade.comp) into dynamic rendering */
+	clutter_m2_barrier(cmd,
+		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+		VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+			VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+		VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT |
+			VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+			VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT);
+
+	/* 3. Dynamic rendering into existing 4-MRT G-buffer + depth/stencil (stencil == 0 preserves FP weapon) */
+	memset(color_atts, 0, sizeof(color_atts));
+	for (p = 0u; p < 4u; p++)
+	{
+		color_atts[p].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+		color_atts[p].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+		color_atts[p].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+		color_atts[p].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	}
+	color_atts[0].imageView = xgpu_vulkan_image_view(params->diffuse);
+	color_atts[1].imageView = xgpu_vulkan_image_view(params->emission);
+	color_atts[2].imageView = xgpu_vulkan_image_view(params->inputs);
+	color_atts[3].imageView = xgpu_vulkan_image_view(params->guides);
+
+	memset(&depth_att, 0, sizeof(depth_att));
+	depth_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+	depth_att.imageView = ds_view;
+	depth_att.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+	depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+	depth_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	stencil_att = depth_att;
+
+	memset(&rend, 0, sizeof(rend));
+	rend.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+	rend.renderArea.offset.x = x0;
+	rend.renderArea.offset.y = y0;
+	rend.renderArea.extent.width = rect_w;
+	rend.renderArea.extent.height = rect_h;
+	rend.layerCount = 1;
+	rend.colorAttachmentCount = 4;
+	rend.pColorAttachments = color_atts;
+	rend.pDepthAttachment = &depth_att;
+	rend.pStencilAttachment = &stencil_att;
+
+	if (params->viewport[2] > 0.0f && params->viewport[3] > 0.0f)
+	{
+		vp.x = params->viewport[0];
+		vp.y = params->viewport[1];
+		vp.width = params->viewport[2];
+		vp.height = params->viewport[3];
+	}
+	else
+	{
+		vp.x = (float)x0;
+		vp.y = (float)y0;
+		vp.width = (float)rect_w;
+		vp.height = (float)rect_h;
+	}
+	vp.minDepth = 0.0f;
+	vp.maxDepth = 1.0f;
+	scissor = rend.renderArea;
+
+	g_clutter_m2.vkCmdBeginRendering(cmd, &rend);
+	g_clutter_m2.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_clutter_m2.pipe_draw);
+	g_clutter_m2.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, g_clutter_m2.pipeline_layout,
+		0, 2, sets, 0, NULL);
+	g_clutter_m2.vkCmdSetViewport(cmd, 0, 1, &vp);
+	g_clutter_m2.vkCmdSetScissor(cmd, 0, 1, &scissor);
+	g_clutter_m2.vkCmdDrawIndirect(cmd, indirect_vk, indirect_off,
+		XGPU_TERRAIN_CLUTTER_PROTO_COUNT, (uint32_t)sizeof(VkDrawIndirectCommand));
+	g_clutter_m2.vkCmdEndRendering(cmd);
+
+	if (own_cmd)
+	{
+		xgpu_vulkan_outside_end(cmd);
+		xgpu_vulkan_outside_kernel(NULL);
+	}
+	else
+	{
+		clutter_m2_barrier(cmd,
+			VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+			VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+				VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT,
+			VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+				VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+	}
+	return 1;
+}
+
+void xgpu_vulkan_terrain_clutter_mode2_shutdown(void)
+{
+	int k;
+
+	if (g_clutter_m2.indirect_buf)
+	{
+		xgpu_vulkan_lt2_buffer_free(g_clutter_m2.indirect_buf);
+		g_clutter_m2.indirect_buf = NULL;
+	}
+	if (g_clutter_m2.visible_buf)
+	{
+		xgpu_vulkan_lt2_buffer_free(g_clutter_m2.visible_buf);
+		g_clutter_m2.visible_buf = NULL;
+	}
+	if (g_clutter_m2.device)
+	{
+		if (g_clutter_m2.vkDestroyPipeline)
+		{
+			if (g_clutter_m2.pipe_cull)
+				g_clutter_m2.vkDestroyPipeline(g_clutter_m2.device, g_clutter_m2.pipe_cull, NULL);
+			if (g_clutter_m2.pipe_draw)
+				g_clutter_m2.vkDestroyPipeline(g_clutter_m2.device, g_clutter_m2.pipe_draw, NULL);
+			for (k = 0; k < g_clutter_m2.dropped_count; k++)
+				if (g_clutter_m2.dropped[k].pipeline)
+					g_clutter_m2.vkDestroyPipeline(g_clutter_m2.device, g_clutter_m2.dropped[k].pipeline, NULL);
+		}
+		if (g_clutter_m2.vkDestroyImageView)
+		{
+			for (k = 0; k < CLUTTER_M2_DS_VIEWS; k++)
+				if (g_clutter_m2.ds_views[k].view)
+					g_clutter_m2.vkDestroyImageView(g_clutter_m2.device, g_clutter_m2.ds_views[k].view, NULL);
+		}
+		if (g_clutter_m2.vkDestroyDescriptorPool)
+		{
+			for (k = 0; k < CLUTTER_M2_POOLS; k++)
+				if (g_clutter_m2.pools[k])
+					g_clutter_m2.vkDestroyDescriptorPool(g_clutter_m2.device, g_clutter_m2.pools[k], NULL);
+		}
+		if (g_clutter_m2.pipeline_layout && g_clutter_m2.vkDestroyPipelineLayout)
+			g_clutter_m2.vkDestroyPipelineLayout(g_clutter_m2.device, g_clutter_m2.pipeline_layout, NULL);
+		if (g_clutter_m2.set_layout && g_clutter_m2.vkDestroyDescriptorSetLayout)
+			g_clutter_m2.vkDestroyDescriptorSetLayout(g_clutter_m2.device, g_clutter_m2.set_layout, NULL);
+	}
+	memset(&g_clutter_m2, 0, sizeof(g_clutter_m2));
 }
 
 #endif /* !XGPU_TERRAIN_STANDALONE */

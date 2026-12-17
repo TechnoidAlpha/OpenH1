@@ -98,6 +98,8 @@ void xgpu_vulkan_lt_compose_clear(int clear);
 void xgpu_vulkan_lt_compose_target(struct xgpu_vulkan_image *into, int clear);
 int xgpu_vulkan_lt_composed_inline(void);
 int xgpu_vulkan_lt_has_fog_screen(void);
+int xgpu_vulkan_lt2_pt_linear_hdr(void);
+int xgpu_vulkan_lt2_pt_spec_half_unwritten(void);
 int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const int32_t rectangle[4],
 	const struct xgpu_world_ao_pass *pass, struct xgpu_vulkan_image *inputs, struct xgpu_vulkan_image *decals,
 	int decals_alone);
@@ -125,6 +127,7 @@ struct xgpu_vulkan_lt_fog_screen
 	float layers, fans, pad[2];
 };
 void xgpu_vulkan_lt_fog_screen(const struct xgpu_vulkan_lt_fog_screen *screen);
+int xgpu_vulkan_lt_get_fog_screen(struct xgpu_vulkan_lt_fog_screen *out);
 /* the window's fog (xgpu_vulkan_lt_fog.c; lt/fog.glsl): its fog constants as
 the game set them (rasterizer_xbox.c's _rasterizer_window_fog: the vertex
 constants -88 to -85), given before each frame's light; and its atmospheric

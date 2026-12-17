@@ -24,6 +24,8 @@ layout(push_constant) uniform VisBufPush
     mat4 world_to_clip;
     uint scene_instance_base;
     uint scene_prev_base;
+    uint flags;          // bit 0 = is_fp, bit 1 = opaque_only
+    uint structure_mesh; // BSP structure mesh id (0 = fallback to table.words[1])
 } pc;
 
 layout(set = 1, binding = 0, std430) readonly buffer HitTable
@@ -46,6 +48,8 @@ void main()
     uint built_id = uint(gl_InstanceIndex);
     uint vert_idx = uint(gl_VertexIndex);
     uint prim_id = vert_idx / 3u;
+    bool is_fp = (pc.flags & 1u) != 0u;
+    bool opaque_only = (pc.flags & 2u) != 0u;
 
     uint inst_at = pc.scene_instance_base + built_id * SCENE_INSTANCE_WORDS;
     uint prev_at = pc.scene_prev_base + built_id * SCENE_INSTANCE_PREV_WORDS;
@@ -60,30 +64,39 @@ void main()
     uint tri_count = (attributes_at - corners_at) / 3u;
 
     uint mat_id = 0u;
-    uint m_flags = VISBUF_MAT_TRANSPARENT;
-    if (prim_id < tri_count)
+    if (!opaque_only)
     {
-        uint mat_word = table.words[materials_at + (prim_id >> 1u)];
-        mat_id = (mat_word >> ((prim_id & 1u) << 4u)) & 0xFFFFu;
-        if (mat_id < 4096u)
-            m_flags = table.words[HIT_MATERIALS + (mat_id << 4u) + 2u];
-    }
+        uint m_flags = VISBUF_MAT_TRANSPARENT;
+        if (prim_id < tri_count)
+        {
+            uint mat_word = table.words[materials_at + (prim_id >> 1u)];
+            mat_id = (mat_word >> ((prim_id & 1u) << 4u)) & 0xFFFFu;
+            if (mat_id < 4096u)
+                m_flags = table.words[HIT_MATERIALS + (mat_id << 4u) + 2u];
+        }
 
-    v_instance = built_id;
-    v_prim_id = prim_id;
-    v_mat_kind = mat_id | (kind << 16u);
-    v_uv = vec2(0.0);
-
-    // Cull transparent triangles (glass/water) in vertex stage so primary VisBuf stays opaque-only.
-    if ((m_flags & VISBUF_MAT_TRANSPARENT) != 0u)
-    {
-        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-        return;
+        // Cull transparent triangles (glass/water) in vertex stage so primary VisBuf stays opaque-only.
+        if ((m_flags & VISBUF_MAT_TRANSPARENT) != 0u)
+        {
+            v_instance = 0u;
+            v_prim_id = 0u;
+            v_mat_kind = 0u;
+            v_uv = vec2(0.0);
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            return;
+        }
     }
 
     uint corner_v = table.words[corners_at + vert_idx];
-    uint attr_v = attributes_at + corner_v * 6u;
-    v_uv = vec2(uintBitsToFloat(table.words[attr_v + 0u]), uintBitsToFloat(table.words[attr_v + 1u]));
+    if (!opaque_only)
+    {
+        uint attr_v = attributes_at + corner_v * 6u;
+        v_uv = vec2(uintBitsToFloat(table.words[attr_v + 0u]), uintBitsToFloat(table.words[attr_v + 1u]));
+    }
+    else
+    {
+        v_uv = vec2(0.0);
+    }
 
     uint skinned = table.words[inst_at + SCENE_INSTANCE_SKINNED];
     vec3 local_pos;
@@ -105,6 +118,15 @@ void main()
     vec4 r2 = uintBitsToFloat(uvec4(table.words[xf + 8u], table.words[xf + 9u], table.words[xf + 10u], table.words[xf + 11u]));
     vec4 lp4 = vec4(local_pos, 1.0);
     vec3 world_pos = vec3(dot(r0, lp4), dot(r1, lp4), dot(r2, lp4));
+
+    uint structure_mesh = pc.structure_mesh != 0u ? pc.structure_mesh : table.words[1u];
+    bool is_bsp = (structure_mesh != 0u) ? (mesh == structure_mesh) : (kind == 0u);
+    bool neg_det = !opaque_only && (dot(cross(r0.xyz, r1.xyz), r2.xyz) < 0.0);
+
+    // Locked contract with Wave 3B: world = built_id + 1, FP = (built_id + 1) | 0x80000000u
+    v_instance = (built_id + 1u) | (is_fp ? 0x80000000u : 0u);
+    v_prim_id = prim_id;
+    v_mat_kind = mat_id | ((kind & 0xFFu) << 16u) | (neg_det ? (1u << 24u) : 0u) | (is_bsp ? (1u << 25u) : 0u);
 
     gl_Position = pc.world_to_clip * vec4(world_pos, 1.0);
 }

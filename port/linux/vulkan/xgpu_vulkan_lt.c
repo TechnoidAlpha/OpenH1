@@ -718,6 +718,15 @@ int xgpu_vulkan_lt_has_fog_screen(void)
 	return lt.fog_screen.layers > 0.0f && lt.fog_screen.fans > 0.0f;
 }
 
+int xgpu_vulkan_lt_get_fog_screen(struct xgpu_vulkan_lt_fog_screen *out)
+{
+	if (lt.fog_screen.layers <= 0.0f || lt.fog_screen.fans <= 0.0f)
+		return 0;
+	if (out)
+		*out = lt.fog_screen;
+	return 1;
+}
+
 int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const int32_t rectangle[4],
 	const struct xgpu_world_ao_pass *pass, struct xgpu_vulkan_image *inputs, struct xgpu_vulkan_image *decals,
 	int decals_alone)
@@ -789,8 +798,11 @@ int xgpu_vulkan_lt_compose(struct xgpu_vulkan_image *into, uint8_t format, const
 	params.fog_screen_count[1] = lt.fog_screen.fans;
 	/* (z 1: the pixels it does not light are the window's clear, no sky
 	drawn over it: xgpu_vulkan_lt_compose_clear, lt/compose.frag's
-	fog_undrawn) */
+	fog_undrawn; w bitmask: bit 0 = pure linear HDR target, bit 1 =
+	LT2_IMAGE_FINAL right half unwritten by inline fused compose) */
 	params.fog_screen_count[2] = lt.undrawn_clear ? 1.0f : 0.0f;
+	params.fog_screen_count[3] = (float)((xgpu_vulkan_lt2_pt_linear_hdr() ? 1u : 0u) |
+		(xgpu_vulkan_lt2_pt_spec_half_unwritten() ? 2u : 0u));
 	lt_triangle_draw(into, rectangle, pass, &params, pipe, textures, 7, 'C');
 	/* (fog-screen fallback: compose.frag only samples decals when sizes.x == 1;
 	apply pre-PT decal light / wet blood clearcoat over decal pixels alone) */

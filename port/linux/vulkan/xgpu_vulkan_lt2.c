@@ -366,7 +366,7 @@ static struct
 		wf_interleaved_this_frame;
 	uint32_t wf_half_max_rays, wf_checker_seed;
 	struct xgpu_vulkan_image *compose_into;
-	int compose_clear, composed_in_lt2;
+	int compose_clear, composed_in_lt2, linear_hdr_this_frame, spec_half_unwritten;
 	int feedback_valid;
 	uint64_t feedback_frame, feedback_generation;
 	int32_t feedback_corners[4];
@@ -700,6 +700,16 @@ void xgpu_vulkan_lt2_compose_target(struct xgpu_vulkan_image *into, int clear)
 int xgpu_vulkan_lt2_composed_inline(void)
 {
 	return pt.composed_in_lt2;
+}
+
+int xgpu_vulkan_lt2_pt_linear_hdr(void)
+{
+	return pt.linear_hdr_this_frame;
+}
+
+int xgpu_vulkan_lt2_pt_spec_half_unwritten(void)
+{
+	return pt.spec_half_unwritten;
 }
 
 static struct xgpu_vulkan_image *pt_decal_light;
@@ -3550,6 +3560,7 @@ void xgpu_vulkan_lt2_prepare(void)
 		sources_only, lt2.ser_ready);
 	xgpu_vulkan_lt2_lights_prepare();
 	xgpu_vulkan_lt2_volume_prepare();
+	xgpu_vulkan_lt2_kernel_prepare("lt2_fog_screen.comp");
 	xgpu_vulkan_lt2_effects_prepare();
 	xgpu_vulkan_lt_sky_atmo_prepare();
 	xgpu_vulkan_lt2_vis_prepare();
@@ -4295,7 +4306,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			env_fused = (!v || !*v || strcmp(v, "0") != 0) ? 1 : 0;
 		}
 		if (env_fused && pt.compose_into && xgpu_vulkan_image_storage(pt.compose_into) &&
-			frame->scale == 1 && !hl_view && !xgpu_vulkan_lt_has_fog_screen())
+			frame->scale == 1 && !hl_view)
 		{
 			const struct xgpu_vulkan_image_description *cd = xgpu_vulkan_image_description(pt.compose_into);
 
@@ -4553,7 +4564,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	if (fuse_rr_guides)
 		wf.read[1] |= 16; /* LT2_READ_PT_RR */
 	if (use_quad_di && !rr && pt.compose_into && xgpu_vulkan_image_storage(pt.compose_into) &&
-		frame->scale == 1 && !xgpu_vulkan_lt_has_fog_screen())
+		frame->scale == 1)
 	{
 		const struct xgpu_vulkan_image_description *cd = xgpu_vulkan_image_description(pt.compose_into);
 
@@ -5406,6 +5417,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			{
 				xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_COMPOSE_OUT, NULL);
 				pt.composed_in_lt2 = 1;
+				pt.spec_half_unwritten = 1;
 			}
 		}
 		pt.gi_valid = use_restir_gi;
@@ -5856,6 +5868,8 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	pt.wf_ran_this_frame = 0;
 	pt.wf_interleaved_this_frame = 0;
 	pt.composed_in_lt2 = 0;
+	pt.linear_hdr_this_frame = 0;
+	pt.spec_half_unwritten = 0;
 	lt2.drawn_frames++;
 	if (lt2.upscaler_recent > 0)
 		lt2.upscaler_recent--;
@@ -5883,7 +5897,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 			int rr_r11_final = 0;
 
 			xgpu_vulkan_capabilities(&caps);
-			rr_r11_final = pt_rr && pt.compose_into && !xgpu_vulkan_lt_has_fog_screen() &&
+			rr_r11_final = pt_rr && pt.compose_into &&
 				caps.r11g11b10f_material;
 			uint8_t final_format = (path_traced && !photo_accum && !pt.reference) ?
 				(rr_r11_final ? XGPU_VULKAN_FORMAT_R11G11B10F : XGPU_VULKAN_FORMAT_RGBA16F) :
@@ -5912,7 +5926,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		 * sky_already_linear) before lt2_sky_compose and wavefront compose execute. */
 		if (pt_rr && wf_rr_guides && pt.wavefront && !pt.reference && !photo_accum && pt.bounces == 1 &&
 			frame.scale == 1 && pt.samples <= 3 &&
-			xgpu_vulkan_lt2_bake_lattice() && !xgpu_vulkan_lt_has_fog_screen() &&
+			xgpu_vulkan_lt2_bake_lattice() &&
 			pt.compose_into && xgpu_vulkan_image_storage(pt.compose_into) &&
 			xgpu_vulkan_image_format(pt.compose_into) == VK_FORMAT_R16G16B16A16_SFLOAT &&
 			pt_linear_hdr_env_on())
@@ -6168,8 +6182,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 				resolved = xgpu_vulkan_pt_mean(&frame, lt2.final);
 			else if (!rr || (!rr_guides_done && !pt_pack_rr_guides(&frame, args.read[1])))
 			{
-				struct xgpu_vulkan_image *resolve_compose = (!xgpu_vulkan_lt_has_fog_screen() &&
-					!pt.composed_in_lt2) ? pt.compose_into : NULL;
+				struct xgpu_vulkan_image *resolve_compose = !pt.composed_in_lt2 ? pt.compose_into : NULL;
 				int resolve_composed = 0;
 
 				resolved = xgpu_vulkan_pt_resolve(&frame, lt2.final, resolve_compose, pt.compose_clear,
@@ -6180,6 +6193,58 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 					pt.wf_half_max_rays, &resolve_composed);
 				if (resolve_composed)
 					pt.composed_in_lt2 = 1;
+			}
+			pt.linear_hdr_this_frame = (pt_linear_hdr && pt.composed_in_lt2 && !resolved) ? 1 : 0;
+			/* Apply Halo's multi-layer fog_screen (b30 interior, c10, c40, chillout) directly onto
+			 * LT2_IMAGE_COMPOSE_OUT so fog_screen maps stay 100% on the fast fused Wavefront PT +
+			 * SER + Pure Linear HDR + DLSS-RR path without falling back to pruned kernels. */
+			{
+				struct xgpu_vulkan_lt_fog_screen fs;
+
+				if (pt.composed_in_lt2 && pt.compose_into && xgpu_vulkan_image_storage(pt.compose_into) &&
+					xgpu_vulkan_lt_get_fog_screen(&fs))
+				{
+					struct
+					{
+						float t0[4][4];
+						float t1[4][4];
+					} fs_own;
+					uint32_t fs_flags = (pt.linear_hdr_this_frame ? 1u : 0u) |
+						(rr && !resolved ? 2u : 0u);
+					uint32_t fs_groups[3];
+					int fs_written = LT2_IMAGE_COMPOSE_OUT;
+					int layer;
+
+					memset(&fs_own, 0, sizeof(fs_own));
+					for (layer = 0; layer < 4; layer++)
+					{
+						float cr = fs.colours[layer][0] < 0.0f ? 0.0f : fs.colours[layer][0] > 1.0f ? 1.0f : fs.colours[layer][0];
+						float cg = fs.colours[layer][1] < 0.0f ? 0.0f : fs.colours[layer][1] > 1.0f ? 1.0f : fs.colours[layer][1];
+						float cb = fs.colours[layer][2] < 0.0f ? 0.0f : fs.colours[layer][2] > 1.0f ? 1.0f : fs.colours[layer][2];
+						uint32_t col_pk = ((uint32_t)(cr * 255.0f + 0.5f) & 0xffu) |
+							(((uint32_t)(cg * 255.0f + 0.5f) & 0xffu) << 8u) |
+							(((uint32_t)(cb * 255.0f + 0.5f) & 0xffu) << 16u);
+
+						fs_own.t0[layer][0] = fs.transforms[layer][0][0];
+						fs_own.t0[layer][1] = fs.transforms[layer][0][1];
+						fs_own.t0[layer][2] = fs.transforms[layer][0][3];
+						fs_own.t0[layer][3] = fs.transforms[layer][1][0];
+						fs_own.t1[layer][0] = fs.transforms[layer][1][1];
+						fs_own.t1[layer][1] = fs.transforms[layer][1][3];
+						memcpy(&fs_own.t1[layer][2], &col_pk, sizeof(col_pk));
+					}
+					fs_own.t1[0][3] = fs.layers;
+					fs_own.t1[1][3] = fs.fans;
+					memcpy(&fs_own.t1[2][3], &fs_flags, sizeof(fs_flags));
+					fs_own.t1[3][3] = 1.0f;
+					fs_groups[0] = (uint32_t)(frame.full_rectangle[2] - frame.full_rectangle[0] + 7) / 8u;
+					fs_groups[1] = (uint32_t)(frame.full_rectangle[3] - frame.full_rectangle[1] + 7) / 8u;
+					fs_groups[2] = 1u;
+					xgpu_vulkan_lt2_set_image(&frame, LT2_IMAGE_COMPOSE_OUT, pt.compose_into);
+					(void)xgpu_vulkan_lt2_dispatch(&frame, "lt2_fog_screen.comp", fs_groups,
+						&fs_own, sizeof(fs_own), &fs_written, 1);
+					xgpu_vulkan_lt2_set_image(&frame, LT2_IMAGE_COMPOSE_OUT, NULL);
+				}
 			}
 			if (resolved)
 				lt2.light_read.light = resolved;
