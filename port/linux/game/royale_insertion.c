@@ -41,6 +41,7 @@ Who does what:
 
 #include "halo_port_limits.h"
 #include "royale.h"
+#include "royale_beam.h"
 #include "royale_insertion.h"
 
 #include <math.h>
@@ -1923,18 +1924,24 @@ void royale_insertion_ride(long player_index, short reason, short beacon)
 		}
 	}
 	/* (a beacon the fire will be at, or within a redeploy's margin of, by
-	the time the ride lands: the fire now that near it, or a surge running or
-	starting within ROYALE_INSERTION_BEACON_RIDE_SECONDS that reaches that
-	near. The ride would drop its rider in the fire, so it goes where a gulag
-	winner's would; a surge still far off leaves the beacon's ride as it is) */
+	the time the ride lands or soon after: the fire now that near it, or a
+	surge that reaches that near running or already warned of (starting
+	within the surge warning's time, or ROYALE_INSERTION_BEACON_RIDE_SECONDS
+	if longer). The ride would drop its rider in the fire, or just ahead of a
+	surge no one outruns, so it goes where a gulag winner's would; a surge
+	not yet warned of leaves the beacon's ride as it is) */
 	if (over_beacon)
 	{
+		struct royale_beam_hud_state beam;
 		real now = royale_beam_margin(&beacon_point, FALSE);
 		real target = royale_beam_margin(&beacon_point, TRUE);
 		long ticks_to_move = royale_beam_ticks_to_move();
+		real window = ROYALE_INSERTION_BEACON_RIDE_SECONDS;
 
+		if (royale_beam_hud_state(&beacon_point, &beam) && beam.warning_seconds > window)
+			window = beam.warning_seconds;
 		if (now < ROYALE_INSERTION_REDEPLOY_MARGIN || (target < ROYALE_INSERTION_REDEPLOY_MARGIN &&
-			ticks_to_move <= (long)(ROYALE_INSERTION_BEACON_RIDE_SECONDS * TICKS_PER_SECOND)))
+			ticks_to_move <= (long)(window * TICKS_PER_SECOND)))
 		{
 			platform_log("royale insertion: slot %ld's ride passes over beacon %d (the fire %.1f from it, %.1f at the "
 				"surge's end, %ld ticks to it), match tick %ld", DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index), beacon, now,
