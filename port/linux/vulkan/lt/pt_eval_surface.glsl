@@ -668,13 +668,15 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id)
             {
                 int terr_biome = int((pm.flags >> PT_MAT_SCENERY_PROFILE_SHIFT) & PT_MAT_SCENERY_PROFILE_MASK);
                 float px = max(length(dpx), length(dpy));
-                float blend_a = (ev_bits & 48u) != 0u
-                    ? eval_texel(table.words[ev_at + 2u], c.st[COORD_BASE], c.dx[COORD_BASE], c.dy[COORD_BASE], false).a
-                    : 1.0;
+                vec4 base_s0 = eval_texel(table.words[ev_at + 2u], c.st[COORD_BASE], c.dx[COORD_BASE], c.dy[COORD_BASE], false);
+                float blend_a = (ev_bits & 48u) != 0u ? base_s0.a : 1.0;
+                vec3 terr_src = max(m.diffuse, vec3(0.0));
+                if ((ev_bits & 48u) != 0u)
+                    terr_src = mix(terr_src, max(base_s0.rgb, vec3(0.0)), terr_biome == 1 ? 0.78 : 0.45);
                 vec3 terr_diff, terr_n, terr_f0, terr_f90;
                 float terr_rough;
-                terrain_pbr_eval(2, terr_biome, p_curr, geo_n, env_shaded, eye,
-                    max(m.diffuse, vec3(0.0)), blend_a, px,
+                terrain_pbr_eval(2, terr_biome, p_curr, geo_n, geo_n, eye,
+                    terr_src, blend_a, px,
                     terr_diff, terr_n, terr_rough, terr_f0, terr_f90);
                 uint gz_key = (index != 0u && index < PRIMARY_GUIDES_MATERIAL_AUTHORED)
                     ? (PRIMARY_GUIDES_MATERIAL_MARK | index) : 0u;

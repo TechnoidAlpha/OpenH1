@@ -172,7 +172,7 @@ int xgpu_vulkan_terrain_build(uint32_t bsp_id, uint32_t mat_gen,
 /* Register uploaded displaced BSP HitTable offsets and build canonical shader groups
  * (allocates flat corner indices via alloc_hit_words/write_hit_words callbacks). */
 void xgpu_vulkan_terrain_publish_bsp(uint32_t bsp_id, const struct xgpu_terrain_mesh_output *bsp,
-	uint32_t bsp_positions_word, uint32_t bsp_attributes_word,
+	uint32_t bsp_corners_word, uint32_t bsp_positions_word, uint32_t bsp_attributes_word,
 	uint32_t (*alloc_hit_words)(uint32_t count, void *ctx),
 	void (*write_hit_words)(uint32_t at, const void *words, uint32_t count, void *ctx),
 	void *ctx);

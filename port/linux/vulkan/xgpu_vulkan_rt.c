@@ -12181,7 +12181,7 @@ static void rt_terrain_apply_if_needed(void)
 	}
 
 	/* Publish canonical terrain shader groups for Mode 0 vertex-pull draw */
-	xgpu_vulkan_terrain_publish_bsp(bsp_id, &bsp_out, pos_at, attrs_at,
+	xgpu_vulkan_terrain_publish_bsp(bsp_id, &bsp_out, corners_at, pos_at, attrs_at,
 		rt_terrain_alloc_words_cb, rt_terrain_write_words_cb, NULL);
 
 	/* Upload Layer 3 chunked 3D micro-clutter meshes (4080..4095) & materials (4080..4083) */

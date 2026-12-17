@@ -1419,13 +1419,18 @@ void main()
     {
         int terr_biome = int((sc_flags >> 20u) & 7u);
         float px = max(length(dpx), length(dpy));
-        float blend_a = (env_bits & 48u) != 0u
-            ? textureGrad(stage0, c.st[COORD_BASE], c.dx[COORD_BASE], c.dy[COORD_BASE]).a
-            : 1.0;
+        vec4 base_s0 = textureGrad(stage0, c.st[COORD_BASE], c.dx[COORD_BASE], c.dy[COORD_BASE]);
+        float blend_a = (env_bits & 48u) != 0u ? base_s0.a : 1.0;
+        // Suppress Halo's noisy 2001 128x128 detail_ground popcorn so our 4K analytical biome PBR
+        // + 3D clutter provide crisp micro-detail while preserving the map's authored macro tones.
+        vec3 base_macro = max(base_s0.rgb, vec3(0.0));
+        vec3 terr_src = max(m.diffuse, vec3(0.0));
+        if ((env_bits & 48u) != 0u)
+            terr_src = mix(terr_src, base_macro, terr_biome == 1 ? 0.78 : 0.45);
         vec3 terr_diff, terr_n, terr_f0, terr_f90;
         float terr_rough;
-        terrain_pbr_eval(2, terr_biome, world_position, env_surface, env_shaded,
-            world_block.grid0.xyz, max(m.diffuse, vec3(0.0)), blend_a, px,
+        terrain_pbr_eval(2, terr_biome, world_position, env_surface, env_surface,
+            world_block.grid0.xyz, terr_src, blend_a, px,
             terr_diff, terr_n, terr_rough, terr_f0, terr_f90);
         diffuse_albedo = vec4(terr_diff, any(greaterThan(m.emission, vec3(0.0))) ? 1.0 : 0.75);
         uint gz_key = (index != 0u && index < GUIDES_MATERIAL_AUTHORED) ? (GUIDES_MATERIAL_MARK | index) : 0u;

@@ -2287,11 +2287,13 @@ static struct
 
 	/* Last built key */
 	int built;
+	int built_with_rocks;
 	uint32_t built_bsp_id;
 	uint32_t built_corners_at;
 	uint32_t built_tri_count;
 	uint32_t built_rock_count;
 	uint32_t built_mat_gen;
+	uint32_t published_corners_at;
 	uint32_t biome;
 
 	/* Mode 0 displaced terrain canonical shader groups */
@@ -2327,11 +2329,13 @@ void xgpu_vulkan_terrain_reset(void)
 {
 	terrain_free_pristine();
 	g_terrain.built = 0;
+	g_terrain.built_with_rocks = 0;
 	g_terrain.built_bsp_id = 0u;
 	g_terrain.built_corners_at = 0u;
 	g_terrain.built_tri_count = 0u;
 	g_terrain.built_rock_count = 0u;
 	g_terrain.built_mat_gen = 0u;
+	g_terrain.published_corners_at = 0u;
 	g_terrain.biome = XGPU_SCENERY_ROCK_BEACH;
 	g_terrain.group_count = 0u;
 	g_terrain.clutter_count = 0u;
@@ -2348,8 +2352,9 @@ void xgpu_vulkan_terrain_capture_bsp(uint32_t bsp_id, uint32_t orig_corners_at, 
 
 	if (!bsp_id || !orig_corners_at || !orig_tri_count || !hit_words)
 		return;
-	if (g_terrain.orig_bsp_id == bsp_id && g_terrain.orig_corners_at == orig_corners_at &&
-		g_terrain.orig_tri_count == orig_tri_count && g_terrain.orig_positions != NULL)
+	if (g_terrain.orig_bsp_id == bsp_id && g_terrain.orig_positions != NULL &&
+		(g_terrain.orig_corners_at == orig_corners_at ||
+		 (g_terrain.published_corners_at != 0u && g_terrain.published_corners_at == orig_corners_at)))
 		return;
 
 	if (hit_mesh_base + bsp_id * 4u + 4u > hit_used)
@@ -2407,6 +2412,8 @@ void xgpu_vulkan_terrain_capture_bsp(uint32_t bsp_id, uint32_t orig_corners_at, 
 	g_terrain.orig_tri_count = orig_tri_count;
 	g_terrain.orig_opaque_count = opaque_count <= orig_tri_count ? opaque_count : orig_tri_count;
 	g_terrain.built = 0;
+	g_terrain.built_with_rocks = 0;
+	g_terrain.published_corners_at = 0u;
 	memset(g_terrain.mat_to_group, -1, sizeof(g_terrain.mat_to_group));
 	g_terrain.group_count = 0u;
 	g_terrain.clutter_count = 0u;
@@ -2423,8 +2430,9 @@ int xgpu_vulkan_terrain_needs_build(uint32_t bsp_id, uint32_t rock_count, uint32
 	if (g_terrain.built_bsp_id != bsp_id ||
 		g_terrain.built_corners_at != g_terrain.orig_corners_at ||
 		g_terrain.built_tri_count != g_terrain.orig_tri_count ||
-		g_terrain.built_rock_count != rock_count ||
 		g_terrain.built_mat_gen != mat_gen)
+		return 1;
+	if (!g_terrain.built_with_rocks && rock_count > 0u)
 		return 1;
 	return 0;
 }
@@ -2465,6 +2473,7 @@ int xgpu_vulkan_terrain_build(uint32_t bsp_id, uint32_t mat_gen,
 
 	/* Record build key even if no ground triangles exist so we never retry every frame */
 	g_terrain.built = 1;
+	g_terrain.built_with_rocks = (rock_count > 0u) ? 1 : 0;
 	g_terrain.built_bsp_id = bsp_id;
 	g_terrain.built_corners_at = g_terrain.orig_corners_at;
 	g_terrain.built_tri_count = g_terrain.orig_tri_count;
@@ -2522,7 +2531,7 @@ int xgpu_vulkan_terrain_build(uint32_t bsp_id, uint32_t mat_gen,
 }
 
 void xgpu_vulkan_terrain_publish_bsp(uint32_t bsp_id, const struct xgpu_terrain_mesh_output *bsp,
-	uint32_t bsp_positions_word, uint32_t bsp_attributes_word,
+	uint32_t bsp_corners_word, uint32_t bsp_positions_word, uint32_t bsp_attributes_word,
 	uint32_t (*alloc_hit_words)(uint32_t count, void *ctx),
 	void (*write_hit_words)(uint32_t at, const void *words, uint32_t count, void *ctx),
 	void *ctx)
@@ -2535,6 +2544,7 @@ void xgpu_vulkan_terrain_publish_bsp(uint32_t bsp_id, const struct xgpu_terrain_
 	uint32_t *flat_indices = NULL;
 
 	(void)bsp_id;
+	g_terrain.published_corners_at = bsp_corners_word;
 	memset(g_terrain.groups, 0, sizeof(g_terrain.groups));
 	memset(g_terrain.mat_to_group, -1, sizeof(g_terrain.mat_to_group));
 	g_terrain.group_count = 0u;
