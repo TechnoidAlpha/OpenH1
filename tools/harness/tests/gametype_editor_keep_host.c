@@ -5,7 +5,7 @@ The new host screens keep what the gametype editor keeps
 (gametype_editor_keep.c): Host Server Setup's rows (host_server_setup_menu.inc's
 host_setup_rows_build, host_setup_cell and host_setup_step_row) on a Glassed
 or Duel gametype show its mode's name and leave it as it is, an offered mode
-still steps, and Glassed's rules tab has its SQUADS, GULAG and VEHICLES rows; Host
+still steps, and Glassed's rules tab has its SQUADS, GULAG, VEHICLES and COVENANT rows; Host
 Gametype Select's detail (host_gametype_select_menu.inc's
 pc_menu_host_gt_value) says Glassed's squads. test_gametype_editor_keep_host.py
 takes the code (under_test_types.inc, under_test.inc).
@@ -56,7 +56,7 @@ struct game_variant_options
 	byte royale_revive;
 	byte royale_gulag;
 	byte glassed_squad;
-	byte glassed_no_vehicles;
+	byte glassed_left_out;
 };
 
 #define OPTIONS_FIELD(field) (short)offsetof(struct game_variant_options, field)
@@ -352,17 +352,49 @@ int main(int argc, char **argv)
 		CHECK(vehicles == row_labelled("GULAG") + 1, "VEHICLES not below GULAG");
 		CHECK(!strcmp(value_of(vehicles), "ON"), "vehicles on shown as %s", value_of(vehicles));
 		host_setup_step_row(NULL, vehicles, 1, FALSE);
-		CHECK(test_options.glassed_no_vehicles == 1, "right did not turn vehicles off (%d)",
-			test_options.glassed_no_vehicles);
+		CHECK(test_options.glassed_left_out == FLAG(_glassed_left_out_vehicles_bit),
+			"right did not turn vehicles off (%d)", test_options.glassed_left_out);
 		CHECK(!strcmp(value_of(vehicles), "OFF"), "vehicles off shown as %s", value_of(vehicles));
 		host_setup_step_row(NULL, vehicles, 1, FALSE);
-		CHECK(test_options.glassed_no_vehicles == 0, "right again did not turn vehicles on (%d)",
-			test_options.glassed_no_vehicles);
+		CHECK(test_options.glassed_left_out == 0, "right again did not turn vehicles on (%d)",
+			test_options.glassed_left_out);
 		CHECK(!strcmp(value_of(vehicles), "ON"), "vehicles on again shown as %s", value_of(vehicles));
 		CHECK(test_options.mode == _game_mode_glassed && test_options.glassed_squad == 0 && test_options.royale_gulag,
 			"the VEHICLES row changed another option");
 		gametype(_game_mode_royale, 0);
 		CHECK(row_labelled("VEHICLES") == NONE, "Royale given Glassed's VEHICLES row");
+		return 0;
+	}
+	/* Glassed's COVENANT row, below VEHICLES: ON on its flag's 0, a press
+	turns it OFF (its own flag alone, the vehicles' left as they are) and
+	another ON again */
+	CASE("glassed-covenant")
+	{
+		short covenant, vehicles;
+
+		royale_on = FALSE;
+		gametype(_game_mode_glassed, 0);
+		covenant = row_labelled("COVENANT");
+		vehicles = row_labelled("VEHICLES");
+		CHECK(covenant != NONE, "Glassed's rules tab without COVENANT");
+		CHECK(covenant == vehicles + 1, "COVENANT not below VEHICLES");
+		CHECK(!strcmp(value_of(covenant), "ON"), "the Covenant on shown as %s", value_of(covenant));
+		host_setup_step_row(NULL, covenant, 1, FALSE);
+		CHECK(test_options.glassed_left_out == FLAG(_glassed_left_out_covenant_bit),
+			"right did not turn the Covenant off alone (%d)", test_options.glassed_left_out);
+		CHECK(!strcmp(value_of(covenant), "OFF") && !strcmp(value_of(vehicles), "ON"),
+			"the Covenant off shown as %s, the vehicles as %s", value_of(covenant), value_of(vehicles));
+		host_setup_step_row(NULL, vehicles, 1, FALSE);
+		CHECK(test_options.glassed_left_out == (FLAG(_glassed_left_out_covenant_bit) |
+			FLAG(_glassed_left_out_vehicles_bit)), "both off not both flags (%d)", test_options.glassed_left_out);
+		host_setup_step_row(NULL, covenant, 1, FALSE);
+		CHECK(test_options.glassed_left_out == FLAG(_glassed_left_out_vehicles_bit),
+			"right again did not turn the Covenant on, the vehicles kept off (%d)", test_options.glassed_left_out);
+		CHECK(!strcmp(value_of(covenant), "ON"), "the Covenant on again shown as %s", value_of(covenant));
+		CHECK(test_options.mode == _game_mode_glassed && test_options.glassed_squad == 0 && test_options.royale_gulag,
+			"the COVENANT row changed another option");
+		gametype(_game_mode_royale, 0);
+		CHECK(row_labelled("COVENANT") == NONE, "Royale given Glassed's COVENANT row");
 		return 0;
 	}
 	CASE("offered")

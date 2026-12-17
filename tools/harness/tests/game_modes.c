@@ -99,7 +99,7 @@ int main(int argc,char **argv)
    options.infection_skull_damage==200&&options.infection_respawn_time==5,"Infection's defaults");
   CHECK(options.infection_countdown==0,"a countdown of 0 is one");
   CHECK(options.glassed_squad==0,"Glassed's squads of two kept as 0 (%d)",options.glassed_squad);
-  CHECK(options.glassed_no_vehicles==FALSE,"Glassed's vehicles on kept as 0 (%d)",options.glassed_no_vehicles);
+  CHECK(options.glassed_left_out==0,"Glassed leaving out nothing kept as 0 (%d)",options.glassed_left_out);
  } else CASE("options_default") {
   memset(&options,0xAA,sizeof(options));
   game_modes_options_default(&options);
@@ -107,7 +107,7 @@ int main(int argc,char **argv)
   CHECK(options.infection_countdown==10&&options.infection_zombie_shields&&options.gun_game_melee_demotes,
    "a countdown, zombies' shields, melee demotes");
   CHECK(options.time_limit==(short)0xAAAA,"the game type's own options left alone");
-  CHECK(options.glassed_no_vehicles==FALSE,"Glassed's vehicles not on by default (%d)",options.glassed_no_vehicles);
+  CHECK(options.glassed_left_out==0,"Glassed's vehicles and Covenant not on by default (%d)",options.glassed_left_out);
   game_modes_options_sanitize(&options);
   CHECK(options.infection_countdown==10&&options.infection_zombie_speed==150,"the defaults are in range");
   CHECK(options.glassed_squad==0,"Glassed's default squad not 0 (%d)",options.glassed_squad);
@@ -148,8 +148,8 @@ int main(int argc,char **argv)
    options.infection_respawn_time==5&&options.infection_countdown==10,"out of range: the defaults");
   CHECK(options.glassed_squad==0,"a squad of 255: Glassed's default, 0 (%d)",options.glassed_squad);
   CHECK(options.gun_game_order==_gun_game_order_strongest_first,"an unknown order");
-  CHECK(options.glassed_no_vehicles==FALSE,"a vehicles byte of 255: Glassed's default, 0 (%d)",
-   options.glassed_no_vehicles);
+  CHECK(options.glassed_left_out==(FLAG(_glassed_left_out_vehicles_bit)|FLAG(_glassed_left_out_covenant_bit)),
+   "a left-out byte of 255: its two flags alone (%d)",options.glassed_left_out);
  } else CASE("sanitize_keeps") {
   memset(&options,0,sizeof(options));
   options.mode=_game_mode_infection;options.infection_initial_zombies=16;options.infection_zombie_speed=200;
@@ -162,8 +162,12 @@ int main(int argc,char **argv)
   CHECK(options.glassed_squad==1,"Glassed's solos kept (%d)",options.glassed_squad);
   options.glassed_squad=2;game_modes_options_sanitize(&options);
   CHECK(options.glassed_squad==0,"Glassed's squads of two kept as 0 (%d)",options.glassed_squad);
-  options.glassed_no_vehicles=TRUE;game_modes_options_sanitize(&options);
-  CHECK(options.glassed_no_vehicles==TRUE,"Glassed's no vehicles kept (%d)",options.glassed_no_vehicles);
+  options.glassed_left_out=FLAG(_glassed_left_out_vehicles_bit);game_modes_options_sanitize(&options);
+  CHECK(options.glassed_left_out==FLAG(_glassed_left_out_vehicles_bit),"Glassed's no vehicles kept (%d)",
+   options.glassed_left_out);
+  options.glassed_left_out=FLAG(_glassed_left_out_covenant_bit);game_modes_options_sanitize(&options);
+  CHECK(options.glassed_left_out==FLAG(_glassed_left_out_covenant_bit),"Glassed's no Covenant kept (%d)",
+   options.glassed_left_out);
  } else CASE("variant_mode") {
   struct game_variant variant;
   memset(&variant,0,sizeof(variant));memset(&options,0,sizeof(options));
@@ -360,8 +364,8 @@ int main(int argc,char **argv)
    CHECK(options.mode==ways[way].mode,"Royale %d Glassed %d: place %d (%ls) built mode %d",royale_on,glassed_on,
     ways[way].place,game_modes_gametype_name(ways[way].place),options.mode);
    if(options.mode==_game_mode_glassed||options.mode==_game_mode_royale)
-    CHECK(!variant.universal_variant.teams&&options.glassed_squad==0&&options.glassed_no_vehicles==FALSE,
-     "free for all, squads of two, Glassed's vehicles");
+    CHECK(!variant.universal_variant.teams&&options.glassed_squad==0&&options.glassed_left_out==0,
+     "free for all, squads of two, Glassed's vehicles and Covenant");
   }
  } else CASE("duel_build") {
   /* Duel's built-in gametype at its place in the list, whichever others are

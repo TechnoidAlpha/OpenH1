@@ -128,6 +128,45 @@ static boolean glassed_reads_beacons(char const *extra)
 	return royale_map_config_parse_glassed(text, &beacon_config, &beacon_keys);
 }
 
+/* Glassed's b30 as it shipped with its vehicles' spots and before its
+Covenant's squads, e61e0c24d's: hashed so; a file with no squad must hash so
+still */
+#define GLASSED_B30_VEHICLES_HASH 0x9DA160B8UL
+
+/* the encounter and loot lines of one squad guarding a rare loot spot of the
+shipped b30 */
+#define SQUAD_LOOT "loot = [52.50, 47.50, 6.03]\n"
+
+/* Glassed's shipped b30 up to its Covenant's squads, with extra appended:
+the text (b30_before_squads), and whether it reads with Glassed's keys (into
+beacon_config and beacon_keys) */
+static char const *b30_before_squads(char const *extra)
+{
+	static char text[64 * 1024];
+	char const *base = b30_text(TRUE);
+	char const *squads = base ? strstr(base, "\n[[covenant]]") : NULL;
+	int length = squads ? (int)(squads - base + 1) : 0;
+
+	CHECK(squads && (size_t)length + strlen(extra) < sizeof(text), "no Glassed b30, or no squads in it");
+	snprintf(text, sizeof(text), "%.*s%s", length, base, extra);
+	return text;
+}
+
+static boolean glassed_reads_covenant(char const *extra)
+{
+	return royale_map_config_parse_glassed(b30_before_squads(extra), &beacon_config, &beacon_keys);
+}
+
+/* one squad's table: whether the file reads with it after the shipped
+file's vehicles */
+static boolean squad_reads(char const *lines)
+{
+	static char extra[1024];
+
+	snprintf(extra, sizeof(extra), "\n[[covenant]]\n%s", lines);
+	return glassed_reads_covenant(extra);
+}
+
 int main(int argc, char **argv)
 {
 	const char *case_name = argc > 1 ? argv[1] : "";
@@ -367,6 +406,88 @@ int main(int argc, char **argv)
 		CHECK(glassed_reads_beacons("\n[[beacon]]\nposition = [-56.5, 43.5, 1.0]\n"), "a beacon moved refused");
 		CHECK(royale_glassed_config_hash(royale_map_config_hash(&beacon_config), &beacon_keys) != one,
 			"a beacon moved hashes the same");
+		return 0;
+	}
+	/* the Covenant's squads: up to sixteen, each an encounter by name (up
+	to 31 letters, digits and _, no other squad's) and the loot spot it guards,
+	one of the file's; exactly these two keys, each once. Any other refuses
+	the file */
+	CASE("covenant")
+	{
+		static char sixteen[8192];
+		static char seventeen[8192];
+		short index;
+
+		CHECK(royale_map_config_parse_glassed(b30_text(TRUE), &beacon_config, &beacon_keys),
+			"the shipped b30 refused");
+		CHECK(beacon_keys.covenant_count == 5, "the shipped squads read as %d", beacon_keys.covenant_count);
+		CHECK(!strcmp(beacon_keys.covenant[0].encounter, "beach_crack") && beacon_keys.covenant[0].loot.x == 52.5f &&
+			beacon_keys.covenant[0].loot.y == 47.5f && beacon_keys.covenant[0].loot.z == 6.03f &&
+			!strcmp(beacon_keys.covenant[4].encounter, "beach_slab"), "the shipped squads read otherwise");
+		CHECK(glassed_reads_covenant("") && beacon_keys.covenant_count == 0, "the file before its squads read with %d",
+			beacon_keys.covenant_count);
+		CHECK(squad_reads("encounter = \"a_Squad_2\"\n" SQUAD_LOOT) && beacon_keys.covenant_count == 1 &&
+			!strcmp(beacon_keys.covenant[0].encounter, "a_Squad_2"), "a good squad refused or read otherwise");
+		CHECK(squad_reads("encounter = \"abcdefghijklmnopqrstuvwxyz01234\"\n" SQUAD_LOOT),
+			"a 31-letter name refused");
+		sixteen[0] = 0;
+		for (index = 0; index < 16; index++)
+		{
+			snprintf(sixteen + strlen(sixteen), sizeof(sixteen) - strlen(sixteen),
+				"\n[[covenant]]\nencounter = \"squad_%d\"\n" SQUAD_LOOT, index);
+		}
+		snprintf(seventeen, sizeof(seventeen), "%s\n[[covenant]]\nencounter = \"squad_16\"\n" SQUAD_LOOT, sixteen);
+		CHECK(glassed_reads_covenant(sixteen) && beacon_keys.covenant_count == 16 &&
+			!strcmp(beacon_keys.covenant[15].encounter, "squad_15"), "sixteen squads refused or read otherwise");
+		CHECK(!glassed_reads_covenant(seventeen), "a seventeenth squad read");
+		CHECK(!squad_reads(SQUAD_LOOT), "a squad with no encounter read");
+		CHECK(!squad_reads("encounter = \"a\"\n"), "a squad with no loot read");
+		CHECK(!squad_reads("encounter = \"a\"\nencounter = \"b\"\n" SQUAD_LOOT), "an encounter given twice read");
+		CHECK(!squad_reads("encounter = \"a\"\n" SQUAD_LOOT SQUAD_LOOT), "a loot given twice read");
+		CHECK(!squad_reads("encounter = \"a\"\n" SQUAD_LOOT "count = 3\n"), "a squad's unknown key read");
+		CHECK(!squad_reads("encounter = \"\"\n" SQUAD_LOOT), "an empty name read");
+		CHECK(!squad_reads("encounter = \"beach-crack\"\n" SQUAD_LOOT), "a name with a dash read");
+		CHECK(!squad_reads("encounter = \"beach crack\"\n" SQUAD_LOOT), "a name with a space read");
+		CHECK(squad_reads("encounter = \"abcdefghijklmnopqrstuvwxyz012345\"\n" SQUAD_LOOT) &&
+			!strcmp(beacon_keys.covenant[0].encounter, "abcdefghijklmnopqrstuvwxyz01234"),
+			"a 32-letter name refused, or read other than cut to 31 as every string");
+		CHECK(!squad_reads("encounter = 3\n" SQUAD_LOOT), "a name of a number read");
+		CHECK(!squad_reads("encounter = [\"a\", \"b\"]\n" SQUAD_LOOT), "a name of two strings read");
+		CHECK(!squad_reads("encounter = \"a\"\nloot = [52.50, 47.50]\n"), "a loot of two numbers read");
+		CHECK(!glassed_reads_covenant("\n[[covenant]]\nencounter = \"a\"\n" SQUAD_LOOT
+			"\n[[covenant]]\nencounter = \"a\"\nloot = [32.00, 31.00, 18.44]\n"), "an encounter listed twice read");
+		CHECK(!squad_reads("encounter = \"a\"\nloot = [52.60, 47.50, 6.03]\n"), "a squad's loot moved east read");
+		CHECK(!squad_reads("encounter = \"a\"\nloot = [52.50, 47.60, 6.03]\n"), "a squad's loot moved north read");
+		CHECK(!squad_reads("encounter = \"a\"\nloot = [52.50, 47.50, 6.13]\n"), "a squad's loot moved up read");
+		{
+			static struct royale_map_config with;
+
+			CHECK(royale_map_config_parse(b30_text(TRUE), &with) &&
+				royale_map_config_parse(b30_before_squads(""), &config) && !memcmp(&with, &config, sizeof(config)),
+				"the shipped squads changed the map config Royale's reader makes");
+		}
+		return 0;
+	}
+	/* Glassed's b30 before its squads hashes as it shipped with its vehicles;
+	a file's squads, their names and the loot they guard, move its hash */
+	CASE("covenant-hash")
+	{
+		unsigned long plain;
+		unsigned long one;
+
+		CHECK(glassed_reads_covenant(""), "Glassed's b30 before its squads refused");
+		plain = royale_glassed_config_hash(royale_map_config_hash(&beacon_config), &beacon_keys);
+		CHECK(plain == GLASSED_B30_VEHICLES_HASH, "Glassed's b30 before its squads hashes to %08lx, not %08lx", plain,
+			(unsigned long)GLASSED_B30_VEHICLES_HASH);
+		CHECK(squad_reads("encounter = \"beach_crack\"\n" SQUAD_LOOT), "a squad refused");
+		one = royale_glassed_config_hash(royale_map_config_hash(&beacon_config), &beacon_keys);
+		CHECK(one != plain, "a squad left out of the hash");
+		CHECK(squad_reads("encounter = \"beach_cracks\"\n" SQUAD_LOOT), "a squad renamed refused");
+		CHECK(royale_glassed_config_hash(royale_map_config_hash(&beacon_config), &beacon_keys) != one,
+			"a squad renamed hashes the same");
+		CHECK(squad_reads("encounter = \"beach_crack\"\nloot = [32.00, 31.00, 18.44]\n"), "a squad's other loot refused");
+		CHECK(royale_glassed_config_hash(royale_map_config_hash(&beacon_config), &beacon_keys) != one,
+			"a squad guarding other loot hashes the same");
 		return 0;
 	}
 	fprintf(stderr, "no case %s\n", case_name);

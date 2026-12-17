@@ -1,7 +1,7 @@
 """The new host screens keep what the gametype editor keeps (gametype_editor_keep): on Host Server Setup
 (host_server_setup_menu.inc) a Glassed or Duel gametype's SPECIAL MODE row shows its mode's name, and its left, right
 and A leave the mode as it is (menu_functions.c's gametype_option_kept_name), while an offered mode still steps;
-Glassed's rules tab has its SQUADS, GULAG and VEHICLES rows (VEHICLES ON on its byte's 0); and Host Gametype Select (host_gametype_select_menu.inc) says
+Glassed's rules tab has its SQUADS, GULAG, VEHICLES and COVENANT rows (each ON on its flag's 0); and Host Gametype Select (host_gametype_select_menu.inc) says
 Glassed's squads as the gametype's rules do."""
 
 import re
@@ -17,7 +17,7 @@ FUNCTIONS = "port/linux/game/menu_functions.c"
 SETUP = "port/linux/game/host_server_setup_menu.inc"
 SELECT = "port/linux/game/host_gametype_select_menu.inc"
 
-CASES = ["glassed-mode", "duel-mode", "glassed-rows", "glassed-vehicles", "offered", "select"]
+CASES = ["glassed-mode", "duel-mode", "glassed-rows", "glassed-vehicles", "glassed-covenant", "offered", "select"]
 
 # a fault in the code, and the case that must catch it
 NEGATIVE_CONTROLS = {
@@ -46,13 +46,32 @@ NEGATIVE_CONTROLS = {
     # the vehicles' byte said as the gulag's: 0, the default, shown OFF
     "vehicles-said-backwards": (SETUP, ('!strcmp(s, "vehicle_riding_spinner"))\n\t\tsnprintf(out, size, "%s", val ? '
                                         '"ON" : "OFF");\n\telse if (!strcmp(s, "shields_spinner") || '
-                                        '!strcmp(s, "gl_vehicles_spinner"))',
+                                        '!strcmp(s, "gl_vehicles_spinner") || !strcmp(s, "gl_covenant_spinner"))',
                                         '!strcmp(s, "vehicle_riding_spinner") || !strcmp(s, "gl_vehicles_spinner"))\n'
                                         '\t\tsnprintf(out, size, "%s", val ? "ON" : "OFF");\n'
-                                        '\telse if (!strcmp(s, "shields_spinner"))'), "glassed-vehicles"),
+                                        '\telse if (!strcmp(s, "shields_spinner") || !strcmp(s, "gl_covenant_spinner"))'),
+                                "glassed-vehicles"),
+    # the COVENANT row said the wrong way round, as above
+    "covenant-said-backwards": (SETUP, ('!strcmp(s, "vehicle_riding_spinner"))\n\t\tsnprintf(out, size, "%s", val ? '
+                                        '"ON" : "OFF");\n\telse if (!strcmp(s, "shields_spinner") || '
+                                        '!strcmp(s, "gl_vehicles_spinner") || !strcmp(s, "gl_covenant_spinner"))',
+                                        '!strcmp(s, "vehicle_riding_spinner") || !strcmp(s, "gl_covenant_spinner"))\n'
+                                        '\t\tsnprintf(out, size, "%s", val ? "ON" : "OFF");\n'
+                                        '\telse if (!strcmp(s, "shields_spinner") || !strcmp(s, "gl_vehicles_spinner"))'),
+                                "glassed-covenant"),
     # the row's values the wrong way round: a press leaves the byte as it is
-    "vehicles-stuck": (FUNCTIONS, ('OPTIONS_FIELD(glassed_no_vehicles), 0, 2, { TRUE, FALSE }',
-                                   'OPTIONS_FIELD(glassed_no_vehicles), 0, 2, { FALSE, FALSE }'), "glassed-vehicles"),
+    "vehicles-stuck": (FUNCTIONS, ('FLAG(_glassed_left_out_vehicles_bit),\n\t\t2, { TRUE, FALSE }',
+                                   'FLAG(_glassed_left_out_vehicles_bit),\n\t\t2, { FALSE, FALSE }'), "glassed-vehicles"),
+    # Glassed's rules tab without its COVENANT row
+    "no-covenant-row": (SETUP, ('\t\t\thost_setup_row_add(HOST_SETUP_ROW_OPTION, "COVENANT", "gl_covenant_spinner",\n'
+                                '\t\t\t\t"Put three squads of the campaign\'s Covenant on the island, guarding loot, drawn '
+                                'for each match.", 0, 0);\n', ""), "glassed-covenant"),
+    # the Covenant's row on the vehicles' flag: a press turns the vehicles off
+    "covenant-on-vehicles": (FUNCTIONS, ('FLAG(_glassed_left_out_covenant_bit),\n\t\t2,',
+                                         'FLAG(_glassed_left_out_vehicles_bit),\n\t\t2,'), "glassed-covenant"),
+    # a flag's row set as a whole byte: a press clears the other flag
+    "flag-as-byte": (FUNCTIONS, ('\t\t\to[option->offset] |= (byte)option->argument;',
+                                 '\t\t\to[option->offset] = (byte)option->argument;'), "glassed-covenant"),
     # the gametype list's Glassed read as free for all
     "select-free-for-all": (SELECT, ("\t\t\telse if (game_modes_variant_mode(&variant, &options) == _game_mode_glassed)\n"
                                      "\t\t\t\tteam_text = gametype_glassed_squads_text(options.glassed_squad);\n", ""),
@@ -60,7 +79,7 @@ NEGATIVE_CONTROLS = {
 }
 
 # the options the rows read: the game's own entries of menu_functions.c's gametype_options
-OPTIONS = ("oce_mode", "oce_hardcore", "br_bleed", "br_revive", "br_gulag", "gl_squad", "gl_vehicles")
+OPTIONS = ("oce_mode", "oce_hardcore", "br_bleed", "br_revive", "br_gulag", "gl_squad", "gl_vehicles", "gl_covenant")
 
 
 def source(relative):
@@ -77,6 +96,7 @@ def generated(fault=None):
         enum_with(engine, "_loadout_custom"),
         enum_with(engine, "NUMBER_OF_VARIANT_VEHICLES"),
         enum_with(engine, "_game_mode_glassed"),
+        enum_with(engine, "_glassed_left_out_vehicles_bit"),
         enum_with(functions, "_option_option_byte"),
         structure(functions, "gametype_option"),
         re.search(r"^#define WIDGET_NAME_LENGTH .*$", functions, re.M).group(0),

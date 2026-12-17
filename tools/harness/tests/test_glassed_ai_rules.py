@@ -1,8 +1,10 @@
-"""The real glassed_ai_* readers (port/linux/game/glassed_ai_rules.c): the AI test's two settings, strict. none opens
-the gate and places nothing; an encounter's name is 1 to 31 letters, digits and _, its delay whole seconds 0 to 120
+"""The real glassed_ai_* readers (port/linux/game/glassed_ai_rules.c): the AI test's two settings, strict. off keeps the
+AI off; none opens the gate and places nothing; an encounter's name is 1 to 31 letters, digits and _, its delay whole seconds 0 to 120
 (5 if left out); the kill is whole seconds 1 to 300; a trailing colon, a unit, a sign, a space, an empty or overlong
-name and a value out of range are refused, with nothing filled. While the test is on a player's team is 10 + slot,
-for slots 0 to 117 alone."""
+name and a value out of range are refused, with nothing filled. While the AI is on a player's team is 10 + slot,
+for slots 0 to 117 alone. The match's squads of the Covenant: three of those listed, none twice, each as likely, by
+the match's seed alone, the game's shared random untouched. A bot fights only a living unit no player has on the
+Covenant's team, and only with the Covenant on."""
 
 import re
 import sys
@@ -13,10 +15,12 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, function, mutated, read, run  # noqa: E402
 
-CASES = ["names", "strict", "bounds", "none", "kill", "kill_bounds", "teams", "team_slots"]
+CASES = ["names", "strict", "bounds", "none", "kill", "kill_bounds", "teams", "team_slots", "off", "squads_draw",
+         "bot_fight"]
 
 # the interface the cases call, and the helpers it calls
-FUNCTIONS = ["glassed_ai_test_parse", "glassed_ai_kill_parse", "glassed_ai_player_team"]
+FUNCTIONS = ["glassed_ai_test_parse", "glassed_ai_kill_parse", "glassed_ai_player_team", "glassed_ai_squads_draw",
+             "glassed_ai_bot_may_fight"]
 HELPERS = ["glassed_ai_rules_name_character", "glassed_ai_rules_seconds"]
 
 # a fault in each rule, the case that must catch it, and the message of the check it must fail at
@@ -40,6 +44,29 @@ NEGATIVE_CONTROLS = {
                      "slot 0 on team 10"),
     # the slots past 117 let through, so a team passes 127
     "slots-unbounded": (("slot >= GLASSED_AI_TEAM_SLOTS", "slot >= 128"), "team_slots", "slot 118 refused"),
+    # off read as an encounter called "off"
+    "off-a-name": (("if (value[0] == 'o' && value[1] == 'f' && value[2] == 'f' && !value[3])", "if (FALSE)"), "off",
+                   "off turns the AI off"),
+    # the match's seed not taken: every match draws the same squads
+    "squads-unseeded": (("unsigned long squads_seed = seed ^ 0x636F766EUL;", "unsigned long squads_seed = 0x636F766EUL;"),
+                        "squads_draw", "every seed draws alike"),
+    # drawn from the game's shared random numbers: every later draw of the game's moves
+    "squads-shared-random": (("seed_random_range(&squads_seed,", "seed_random_range(get_global_random_seed_address(),"),
+                             "squads_draw", "the game's shared random moved"),
+    # a squad drawn not taken out (the last open one taken out instead): drawn twice
+    "squads-twice": (("open[pick] = open[--open_count];", "--open_count;"), "squads_draw", "twice"),
+    # the last open squad never drawn (a range one short)
+    "squads-last-never": (("seed_random_range(&squads_seed, 0, open_count)",
+                           "seed_random_range(&squads_seed, 0, open_count - 1)"), "squads_draw", "never drawn as"),
+    # one more drawn than wanted
+    "squads-too-many": (("count < wanted &&", "count <= wanted &&"), "squads_draw", "drew 4 of five"),
+    # squads not listed opened: a draw past the file's
+    "squads-past-listed": (("open_count < listed && ", ""), "squads_draw", "of five"),
+    # the bots' rule loosened, one part at a time
+    "bot-covenant-off": (("return covenant && ", "return "), "bot_fight", "fought with the Covenant off"),
+    "bot-fights-dead": (("!dead && ", ""), "bot_fight", "a dead unit fought"),
+    "bot-fights-players": (("player_index == NONE && ", ""), "bot_fight", "a player's unit fought"),
+    "bot-fights-any-team": ((" && team == GLASSED_AI_TEAM_COVENANT", ""), "bot_fight", "a unit of team 13 fought"),
 }
 
 
@@ -49,7 +76,11 @@ def generated(fault=None):
     code = "\n".join(function(source, name) for name in HELPERS + FUNCTIONS)
     if fault:
         code = mutated(code, *fault)
-    return (("under_test.inc", header + "\n" + code),)
+    # (the draw: the game's seeded random, as royale_vehicles.c's draw takes it (test_royale_loot.py checks its constants))
+    random = read("source/math/random_math.c")
+    random = "\n".join(("enum { RANDOM_A = 1664525L, RANDOM_C = 1013904223L };", function(random, "seed_random"),
+                        function(random, "seed_random_range")))
+    return (("under_test.inc", header + "\n" + random + "\n" + code),)
 
 
 def test_every_function_called_by_a_case():

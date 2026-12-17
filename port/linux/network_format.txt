@@ -55,7 +55,7 @@ define DISTRIBUTED_ANGULAR_VELOCITY_SCALE 4096.0f
 define DISTRIBUTED_TIME_WINDOW_TICKS DISTRIBUTED_TICK_WINDOW_TICKS
 define DISTRIBUTED_UNIT_SCALE 32767.0f
 define DISTRIBUTED_VELOCITY_SCALE 1024.0f
-define HALO_PORT_STANDARD_NETWORK_VERSION 43
+define HALO_PORT_STANDARD_NETWORK_VERSION 44
 define MCC_ADMISSION_DEADLINE 120000u
 define MCC_ADMISSION_GRACE 15000u
 define MCC_ADMISSION_HEARD 20000u
@@ -439,7 +439,7 @@ struct distributed_voice_down e3751d692f16
 struct distributed_voice_up 3d74ee44e4cb
 struct distributed_votekick_request bc673b3da126
 struct distributed_votekick_status 72507e56a9cf
-struct game_variant_options b40041535100
+struct game_variant_options 97072c77dfa5
 struct mcc_admission_identity ba88dfe0091d
 struct mcc_admission_message 0a2136c026a5
 struct mcc_load_message 587f305ba598

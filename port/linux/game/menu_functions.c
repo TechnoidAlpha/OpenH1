@@ -8527,12 +8527,17 @@ static void gametype_rules_text(long profile_index, wchar_t *text, short size)
 		usnprintf(text, size - 1, L"%s\r\nSquads of two\r\nThe last squad alive wins", kind);
 		break;
 	case _game_mode_glassed:
-		if (options.glassed_squad == 1)
-			usnprintf(text, size - 1, L"%s\r\nSolos%s\r\nThe last player alive wins", kind,
-				options.glassed_no_vehicles ? L", no vehicles" : L"");
-		else
-			usnprintf(text, size - 1, L"%s\r\nSquads of two%s\r\nThe last squad alive wins", kind,
-				options.glassed_no_vehicles ? L", no vehicles" : L"");
+		{
+			boolean no_vehicles = TEST_FLAG(options.glassed_left_out, _glassed_left_out_vehicles_bit) != 0;
+			boolean no_covenant = TEST_FLAG(options.glassed_left_out, _glassed_left_out_covenant_bit) != 0;
+			wchar_t const *left_out = no_vehicles && no_covenant ? L", no vehicles or Covenant" :
+				no_vehicles ? L", no vehicles" : no_covenant ? L", no Covenant" : L"";
+
+			if (options.glassed_squad == 1)
+				usnprintf(text, size - 1, L"%s\r\nSolos%s\r\nThe last player alive wins", kind, left_out);
+			else
+				usnprintf(text, size - 1, L"%s\r\nSquads of two%s\r\nThe last squad alive wins", kind, left_out);
+		}
 		break;
 	case _game_mode_duel:
 		usnprintf(text, size - 1, L"%s\r\nFree for all\r\nWinner stays on", kind);
@@ -15999,6 +16004,7 @@ enum
 	_option_health,		/* the variant's health, tenths */
 	_option_short,		/* a short of the options */
 	_option_option_byte,	/* a byte of the options */
+	_option_option_flag,	/* a bit of a byte of the options (argument), set by value 1 */
 	_option_radar,		/* the options' radar players, and the variant's flag */
 	_option_setting,	/* the host's own (config.toml): Server Setup's copy only, its setting and values the
 				   model's (gametype_option_setting) */
@@ -16042,9 +16048,12 @@ static struct gametype_option const gametype_options[] =
 	/* (Glassed's squads, two or solos: the new host screens' alone,
 	host_server_setup_menu.inc) */
 	{ "gl_squad_spinner", _option_option_byte, OPTIONS_FIELD(glassed_squad), 0, 2, { 0, 1 } },
-	/* (Glassed's vehicles, OFF or ON: ON is the byte's 0; the new host
-	screens' alone too) */
-	{ "gl_vehicles_spinner", _option_option_byte, OPTIONS_FIELD(glassed_no_vehicles), 0, 2, { TRUE, FALSE } },
+	/* (Glassed's vehicles and Covenant, each OFF or ON: ON is its flag's 0;
+	the new host screens' alone too) */
+	{ "gl_vehicles_spinner", _option_option_flag, OPTIONS_FIELD(glassed_left_out), FLAG(_glassed_left_out_vehicles_bit),
+		2, { TRUE, FALSE } },
+	{ "gl_covenant_spinner", _option_option_flag, OPTIONS_FIELD(glassed_left_out), FLAG(_glassed_left_out_covenant_bit),
+		2, { TRUE, FALSE } },
 	/* player options */
 	{ "number_of_lives_spinner", _option_long, VARIANT_FIELD(universal_variant.lives), 0, 4, { 0, 1, 3, 5 } },
 	{ "maximum_health_spinner", _option_health, 0, 0, 6, { 5, 10, 15, 20, 30, 40 } },
@@ -16255,6 +16264,7 @@ static long gametype_option_value(struct gametype_option const *option, struct g
 	case _option_health: return (long)(variant->universal_variant.health * 10.0f + 0.5f);
 	case _option_short: return *(short *)(o + option->offset);
 	case _option_option_byte: return o[option->offset];
+	case _option_option_flag: return (o[option->offset] & option->argument) != 0;
 	case _option_byte_value: return v[option->offset];
 	case _option_radar: return options->radar_players;
 	}
@@ -16280,6 +16290,12 @@ static void gametype_option_value_set(struct gametype_option const *option, long
 	case _option_health: variant->universal_variant.health = (real)value / 10.0f; break;
 	case _option_short: *(short *)(o + option->offset) = (short)value; break;
 	case _option_option_byte: o[option->offset] = (byte)value; break;
+	case _option_option_flag:
+		if (value)
+			o[option->offset] |= (byte)option->argument;
+		else
+			o[option->offset] &= (byte)~option->argument;
+		break;
 	case _option_byte_value: v[option->offset] = (byte)value; break;
 	case _option_radar:
 		/* (and the Xbox's flag: other players on the tracker or not) */

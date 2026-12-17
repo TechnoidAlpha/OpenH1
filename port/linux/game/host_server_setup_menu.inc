@@ -353,6 +353,8 @@ static void host_setup_rows_build(void)
 				"Give eliminated players a 1v1 second chance in the Gulag.", 0, 0);
 			host_setup_row_add(HOST_SETUP_ROW_OPTION, "VEHICLES", "gl_vehicles_spinner",
 				"Put three Warthogs and three Ghosts on the island, at spots drawn for each match.", 0, 0);
+			host_setup_row_add(HOST_SETUP_ROW_OPTION, "COVENANT", "gl_covenant_spinner",
+				"Put three squads of the campaign's Covenant on the island, guarding loot, drawn for each match.", 0, 0);
 		}
 		break;
 
@@ -494,7 +496,7 @@ static void host_setup_option_text(struct gametype_option const *option, short i
 		!strcmp(s, "autobalance_spinner") || !strcmp(s, "force_team_spawns_spinner") ||
 		!strcmp(s, "kills_score_spinner") || !strcmp(s, "vehicle_riding_spinner"))
 		snprintf(out, size, "%s", val ? "ON" : "OFF");
-	else if (!strcmp(s, "shields_spinner") || !strcmp(s, "gl_vehicles_spinner"))
+	else if (!strcmp(s, "shields_spinner") || !strcmp(s, "gl_vehicles_spinner") || !strcmp(s, "gl_covenant_spinner"))
 		snprintf(out, size, "%s", val ? "OFF" : "ON");
 	else if (!strcmp(s, "map_weapons_spinner"))
 		snprintf(out, size, "%s", val ? "NONE" : "NORMAL");

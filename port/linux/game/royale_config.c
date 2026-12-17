@@ -77,6 +77,13 @@ are):
 	yaw = 2.50                    #   "warthog", "ghost" or ["warthog", "ghost"];
 	                              #   exactly these three keys, each once (the
 	                              #   yaw in radians, -pi to pi)
+
+	[[covenant]]                  # a squad of the Covenant: up to sixteen, each
+	encounter = "beach_crack"     #   one of the level's encounters by name (up to
+	loot = [x, y, z]              #   31 letters, digits and _, each listed once)
+	                              #   and the loot spot it guards, one of the
+	                              #   file's [[loot]] spots; exactly these two
+	                              #   keys, each once
 */
 
 #include "cseries.h"
@@ -113,7 +120,8 @@ enum
 	_section_unknown,
 	/* (Glassed's, read only with its keys) */
 	_section_beacon,
-	_section_vehicle
+	_section_vehicle,
+	_section_covenant
 };
 
 /* (Glassed's) a vehicle's keys, a flag each: each once, and no other */
@@ -122,6 +130,13 @@ enum
 	_vehicle_key_kind = 0,
 	_vehicle_key_position,
 	_vehicle_key_yaw
+};
+
+/* (Glassed's) a Covenant squad's keys, a flag each: each once, and no other */
+enum
+{
+	_covenant_key_encounter = 0,
+	_covenant_key_loot
 };
 
 struct royale_config_value
@@ -541,6 +556,45 @@ static boolean royale_config_set_vehicle(
 	return FALSE;
 }
 
+/* (Glassed's) a Covenant squad's key and its value: FALSE for a key it has
+not, a key given twice, or a value of the wrong kind (the encounter's name
+letters, digits and _, at least one; a longer one than 31 is cut to 31 as
+every string of the file) */
+static boolean royale_config_set_covenant(
+	struct royale_glassed_covenant *covenant,
+	char const *key,
+	short *keys,
+	struct royale_config_value const *value)
+{
+	short bit = !strcmp(key, "encounter") ? _covenant_key_encounter : !strcmp(key, "loot") ? _covenant_key_loot : NONE;
+
+	if (bit == NONE || TEST_FLAG(*keys, bit))
+		return FALSE;
+	*keys |= FLAG(bit);
+	if (bit == _covenant_key_loot)
+		return royale_config_point(value, &covenant->loot);
+	{
+		char const *name = value->strings[0];
+		short length;
+
+		if (!value->is_string || value->count != 1 || !name[0])
+			return FALSE;
+		for (length = 0; name[length]; length++)
+		{
+			char character = name[length];
+
+			if (!((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
+				(character >= '0' && character <= '9') || character == '_'))
+			{
+				return FALSE;
+			}
+			covenant->encounter[length] = character;
+		}
+		covenant->encounter[length] = 0;
+		return TRUE;
+	}
+}
+
 /* a point inside a box (its faces too) */
 static boolean royale_config_point_inside(
 	struct royale_bounds const *bounds,
@@ -555,12 +609,15 @@ the land's box is the right way up and its cut corners each leave its middle
 on it, each surge is a stage the file has, the gulag closes at a surge it has,
 each beacon has a place (beacon_placed) inside the play bounds, each vehicle
 has its three keys (vehicle_keys) and stands inside the play bounds, outside
-the gulag's box and every blocked box */
+the gulag's box and every blocked box, and each Covenant squad has its two
+keys (covenant_keys), an encounter no other lists, and a loot spot of the
+file's */
 static boolean royale_config_glassed_valid(
 	struct royale_map_config const *config,
 	struct royale_glassed_config const *glassed,
 	boolean const *beacon_placed,
-	short const *vehicle_keys)
+	short const *vehicle_keys,
+	short const *covenant_keys)
 {
 	real middle_x = 0.5f * (glassed->land_minimum[0] + glassed->land_maximum[0]);
 	real middle_y = 0.5f * (glassed->land_minimum[1] + glassed->land_maximum[1]);
@@ -625,6 +682,29 @@ static boolean royale_config_glassed_valid(
 			if (royale_config_point_inside(&config->blocked_entrances[box].bounds, &vehicle->position))
 				return FALSE;
 		}
+	}
+	for (index = 0; index < glassed->covenant_count; index++)
+	{
+		struct royale_glassed_covenant const *covenant = &glassed->covenant[index];
+		short other;
+		boolean guarded = FALSE;
+
+		if (covenant_keys[index] != (FLAG(_covenant_key_encounter) | FLAG(_covenant_key_loot)))
+			return FALSE;
+		for (other = 0; other < index; other++)
+		{
+			if (!strcmp(glassed->covenant[other].encounter, covenant->encounter))
+				return FALSE;
+		}
+		for (other = 0; other < config->loot_spot_count; other++)
+		{
+			real_point3d const *spot = &config->loot_spots[other].position;
+
+			if (spot->x == covenant->loot.x && spot->y == covenant->loot.y && spot->z == covenant->loot.z)
+				guarded = TRUE;
+		}
+		if (!guarded)
+			return FALSE;
 	}
 	return glassed->gulag_closes_at_surge <= surges;
 }
@@ -702,6 +782,7 @@ static boolean royale_config_parse_text(
 	long line_number = 0;
 	boolean beacon_placed[ROYALE_GLASSED_MAXIMUM_BEACONS] = { FALSE };
 	short vehicle_keys[ROYALE_GLASSED_MAXIMUM_VEHICLES] = { 0 };
+	short covenant_keys[ROYALE_GLASSED_MAXIMUM_COVENANT] = { 0 };
 
 	csmemset(config, 0, sizeof(*config));
 	if (glassed)
@@ -744,6 +825,15 @@ static boolean royale_config_parse_text(
 					goto fail;
 				glassed->vehicle_count++;
 				section = _section_vehicle;
+				continue;
+			}
+			/* (Glassed's Covenant, as its vehicles) */
+			if (array && glassed && !strcmp(name, "covenant"))
+			{
+				if (glassed->covenant_count >= ROYALE_GLASSED_MAXIMUM_COVENANT)
+					goto fail;
+				glassed->covenant_count++;
+				section = _section_covenant;
 				continue;
 			}
 			section = royale_config_section(config, name, array);
@@ -801,12 +891,20 @@ static boolean royale_config_parse_text(
 					goto fail;
 				vehicle_keys[vehicle] |= FLAG(bit);
 			}
+			else if (section == _section_covenant)
+			{
+				short covenant = glassed->covenant_count - 1;
+
+				/* (strictly, as the vehicles) */
+				if (!royale_config_set_covenant(&glassed->covenant[covenant], key, &covenant_keys[covenant], &value))
+					goto fail;
+			}
 			else if (section != _section_unknown && !royale_config_set(config, section, key, &value))
 				goto fail;
 		}
 	}
 	if (!royale_config_valid(config) || (glassed && !royale_config_glassed_valid(config, glassed, beacon_placed,
-		vehicle_keys)))
+		vehicle_keys, covenant_keys)))
 	{
 		platform_log("royale: map config: a value out of range");
 		csmemset(config, 0, sizeof(*config));
@@ -945,9 +1043,13 @@ unsigned long royale_glassed_config_hash(
 	none hashes as it did before they were read, so no hash moved with them) */
 	unsigned long size = glassed->beacon_count > 0 ? (unsigned long)offsetof(struct royale_glassed_config, vehicle_count) :
 		(unsigned long)offsetof(struct royale_glassed_config, beacon_count);
-	/* (then the vehicles, last, only when the file has some, beacons or not:
-	the same) */
-	unsigned long vehicle_size = glassed->vehicle_count > 0 ? (unsigned long)sizeof(*glassed) : 0;
+	/* (then the vehicles, only when the file has some, beacons or not: the
+	same) */
+	unsigned long vehicle_size = glassed->vehicle_count > 0 ?
+		(unsigned long)offsetof(struct royale_glassed_config, covenant_count) : 0;
+	/* (then the Covenant's squads, last, only when the file has some,
+	vehicles or not: the same) */
+	unsigned long covenant_size = glassed->covenant_count > 0 ? (unsigned long)sizeof(*glassed) : 0;
 	unsigned long index;
 	unsigned long vehicle_index;
 
@@ -959,5 +1061,7 @@ unsigned long royale_glassed_config_hash(
 	{
 		hash = ((hash ^ bytes[vehicle_index]) * 16777619UL) & 0xFFFFFFFFUL;
 	}
+	for (index = (unsigned long)offsetof(struct royale_glassed_config, covenant_count); index < covenant_size; index++)
+		hash = ((hash ^ bytes[index]) * 16777619UL) & 0xFFFFFFFFUL;
 	return hash;
 }

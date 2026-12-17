@@ -144,6 +144,11 @@ boolean royale_squad_drew(short squad);
 /* (Glassed's) the vehicles' spots a file may give, and so the most vehicles
 a match has (a limit of the reader's and the lane's only) */
 #define ROYALE_GLASSED_MAXIMUM_VEHICLES 16
+/* (Glassed's) the Covenant's squads a file may list (a limit of the
+reader's and the AI's only), and the most letters of an encounter's name
+(the scenario's tag string's) */
+#define ROYALE_GLASSED_MAXIMUM_COVENANT 16
+#define ROYALE_GLASSED_ENCOUNTER_NAME_LENGTH 31
 
 enum royale_side
 {
@@ -254,6 +259,16 @@ enum royale_glassed_vehicle_kind
 	NUMBER_OF_ROYALE_GLASSED_VEHICLE_KINDS
 };
 
+/* (Glassed's) a squad of the Covenant the island file lists: one of the
+level's own encounters, by name, which the host places whole at its own
+starting spots when the match's draw takes it (glassed_ai.c), and the loot
+spot it guards (one of the file's) */
+struct royale_glassed_covenant
+{
+	char encounter[ROYALE_GLASSED_ENCOUNTER_NAME_LENGTH + 1];
+	real_point3d loot;
+};
+
 /* (Glassed's) a spot the island file gives a vehicle: the host draws the
 match's vehicles' spots from them and makes each at INSERTION's start
 (royale_vehicles.c) */
@@ -272,8 +287,9 @@ stages that are surges, the surge whose start closes the gulag, the land
 (a box round the island's shore with its corners cut: the ring's reach is
 measured over it, and its safe points kept on it), and how long before a
 surge its warning starts; the beacons, the places a squadmate out of the
-fight may be called back to (none yet: nothing calls one); and the
-vehicles' spots, from which the host draws each match's (royale_vehicles.c) */
+fight may be called back to (none yet: nothing calls one); the vehicles'
+spots, from which the host draws each match's (royale_vehicles.c); and the
+Covenant's squads, from which the host draws each match's (glassed_ai.c) */
 struct royale_glassed_config
 {
 	short beam_shape; /* enum royale_beam_shape */
@@ -291,10 +307,14 @@ struct royale_glassed_config
 	royale_glassed_config_hash) */
 	short beacon_count;
 	real_point3d beacons[ROYALE_GLASSED_MAXIMUM_BEACONS];
-	/* (straight after the beacons, and last: a file with none hashes as
-	before they were read. Nothing goes after them unless the hash learns it) */
+	/* (straight after the beacons: a file with none hashes as before they
+	were read) */
 	short vehicle_count;
 	struct royale_glassed_vehicle vehicles[ROYALE_GLASSED_MAXIMUM_VEHICLES];
+	/* (straight after the vehicles, and last: a file with none hashes as
+	before they were read. Nothing goes after them unless the hash learns it) */
+	short covenant_count;
+	struct royale_glassed_covenant covenant[ROYALE_GLASSED_MAXIMUM_COVENANT];
 };
 
 /* the config of the map being played (NULL when not a Royale game) */
@@ -379,7 +399,7 @@ void royale_scale_start(struct royale_map_config const *config);
 void royale_scale_tick(void);
 
 /* (Glassed's) its vehicles, drawn from the island file's spots, unless the
-gametype's option (glassed_no_vehicles) or a test's switch
+gametype's option (glassed_left_out's vehicles' flag) or a test's switch
 (HALO_ROYALE_VEHICLES) says none (royale_vehicles.c) */
 void royale_vehicles_start(struct royale_map_config const *config);
 void royale_vehicles_tick(void);

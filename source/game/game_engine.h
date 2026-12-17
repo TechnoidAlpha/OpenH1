@@ -253,6 +253,15 @@ enum
 	NUMBER_OF_GUN_GAME_ORDERS
 };
 
+/* port: what a Glassed game leaves out (glassed_left_out), a flag each: its
+vehicles (royale_vehicles.c), its Covenant (glassed_ai.c) */
+enum
+{
+	_glassed_left_out_vehicles_bit = 0,
+	_glassed_left_out_covenant_bit,
+	NUMBER_OF_GLASSED_LEFT_OUT_BITS
+};
+
 /* (the starting equipment, generic or the map's, is the variant's own:
 _game_variant_generic_starting_equipment_bit) */
 struct game_variant_options
@@ -309,10 +318,11 @@ struct game_variant_options
 	/* port: Glassed (royale.c): 1 for squads of one, 0 for two (the byte
 	older builds send). Taken from reserved, which they zero and ignore */
 	byte glassed_squad;
-	/* port: Glassed (royale_vehicles.c): 1 for no vehicles, 0 for its
-	vehicles (the byte older builds send). The last reserved byte, which they
+	/* port: Glassed: what it leaves out, a flag each (_glassed_left_out_*:
+	its vehicles, royale_vehicles.c; its Covenant, glassed_ai.c); 0, the byte
+	older builds send, leaves out nothing. The last reserved byte, which they
 	zero and ignore */
-	boolean glassed_no_vehicles;
+	byte glassed_left_out;
 };
 
 typedef char verify_game_variant_options_size[sizeof(struct game_variant_options) == 0x2C ? 1 : -1];
