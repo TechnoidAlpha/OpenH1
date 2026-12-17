@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run, structure  # noqa: E402
 
 CASES = ["hold", "move", "end", "depth", "damage", "side", "line-questions", "ring-status", "ring-point",
-         "ring-questions", "ring-arc", "gulag-no-fire", "land-reach", "land-sweep", "land-refuge", "hud-away"]
+         "ring-questions", "ring-arc", "gulag-no-fire", "land-reach", "land-sweep", "land-refuge", "hud-away", "margin-ahead"]
 
 # the code taken apart, and the case that must catch each fault
 NEGATIVE_CONTROLS = {
@@ -90,6 +90,15 @@ NEGATIVE_CONTROLS = {
     "gulag-burns": (("return state == ROYALE_PLAYER_ALIVE || state == ROYALE_PLAYER_DOWNED;",
                      "return state == ROYALE_PLAYER_ALIVE || state == ROYALE_PLAYER_DOWNED || state == ROYALE_PLAYER_GULAG;"),
                     "gulag-no-fire"),
+    # (the margin ahead) counted from the match's start, not PLAY's
+    "ahead-from-match-start": (("ticks += MAX(royale_match_time() - play_start, 0);", "ticks += MAX(royale_match_time(), 0);"),
+                               "margin-ahead"),
+    # only the ticks ahead, not the time already played
+    "ahead-time-played-dropped": (("ticks += MAX(royale_match_time() - play_start, 0);", ""), "margin-ahead"),
+    # the front now, not then
+    "ahead-front-now": (("return royale_beam_margin_at(&royale_beam.geometry, status.front, point->x, point->y);",
+                         "return royale_beam_margin_at(&royale_beam.geometry, royale_beam.status.front, point->x, point->y);"),
+                        "margin-ahead"),
 }
 
 
@@ -127,9 +136,12 @@ def generated(fault=None):
         function(source, "royale_beam_state_burns"),
         function(source, "royale_beam_hud_away"),
     ])
-    if fault:
+    ahead = function(source, "royale_beam_margin_ahead")
+    if fault and fault[0] in ahead:
+        ahead = mutated(ahead, *fault)
+    elif fault:
         code = mutated(code, *fault)
-    return (("under_test.inc", code),)
+    return (("under_test.inc", code), ("under_test_ahead.inc", ahead))
 
 
 @pytest.mark.parametrize("case", CASES)

@@ -19,7 +19,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, enum_with, mutated, read, run, structure  # noqa: E402
 
-CASES = ["good", "not-finite", "bounds", "structure-bsp", "speed-duration", "glassed-file", "glassed-keys",
+CASES = ["good", "not-finite", "bounds", "structure-bsp", "speed-duration", "stage-order", "glassed-file", "glassed-keys",
          "royale-hash", "beacons", "glassed-hash", "covenant", "covenant-hash", "marines", "marines-hash"]
 
 # a check taken out, the case that must catch it, and (where given) the check's message it must fail at
@@ -30,6 +30,9 @@ NEGATIVE_CONTROLS = {
     "any-bsp-read": (("number != (real)(short)number || number < 0.0f ||", ""), "structure-bsp"),
     "zero-speed-read": (("&path->speed) && path->speed > 0.0f;", "&path->speed);"), "speed-duration"),
     "zero-duration-read": (("if (!(stage->duration > 0.0f) || ", "if ("), "speed-duration"),
+    # the fire let go back, within a stage or between two
+    "fire-goes-back-read": (("if (stage->end < stage->start || (index > 0 && stage->start < config->beam_stages[index - 1].end))",
+                             "if (FALSE)"), "stage-order"),
     # a Glassed game given Royale's file
     "mode-ignored": (("\tif (royale_glassed())\n\t{\n\t\tfor", "\tif (FALSE)\n\t{\n\t\tfor"), "glassed-file"),
     # (Glassed's keys) never read

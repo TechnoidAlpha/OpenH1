@@ -7,7 +7,9 @@ moves its front from its start to its end over its duration; the last
 stage's end stays), and how much damage it does; royale_beam_depth_at, how
 far a point is behind the front (out of the bounds counts as behind); and
 royale_beam_choose_side, the side drawn from the game's seed among the
-config's. test_royale_beam.py takes the code (under_test.inc).
+config's; and royale_beam_margin_ahead, the margin some ticks from now, on
+the game's clock and beam stood in for below. test_royale_beam.py takes the
+code (under_test.inc, under_test_ahead.inc).
 */
 
 #include "harness.h"
@@ -81,6 +83,41 @@ static struct royale_beam_geometry b30_ring(real share)
 }
 
 /* a grid of the land's points, a step apart (count of them) */
+/* royale_beam_margin_ahead's world: the beam's state, the PLAY phase's
+start and the match's time (ticks), and the margin now as the game asks it */
+static struct
+{
+	boolean running;
+	struct royale_beam_geometry geometry;
+	short stage_count;
+	struct royale_beam_stage stages[ROYALE_MAXIMUM_BEAM_STAGES];
+	long surges;
+	real ticks_per_second;
+	struct royale_beam_status status;
+} royale_beam;
+static long play_start_time = NONE;
+static long match_time;
+
+static long royale_play_start_time(void)
+{
+	return play_start_time;
+}
+
+static long royale_match_time(void)
+{
+	return match_time;
+}
+
+static real royale_beam_margin(real_point3d const *point, boolean target)
+{
+	(void)target;
+	if (!royale_beam.running)
+		return BOTS_ROYALE_NO_BEAM;
+	return royale_beam_margin_at(&royale_beam.geometry, royale_beam.status.front, point->x, point->y);
+}
+
+#include "under_test_ahead.inc"
+
 static short land_grid(struct bots_royale_land const *land, real step, real_point2d *points, short most)
 {
 	short count = 0;
@@ -643,6 +680,55 @@ int main(int argc, char **argv)
 		CHECK(!royale_beam_state_burns(ROYALE_PLAYER_IN_PELICAN) && !royale_beam_state_burns(ROYALE_PLAYER_FALLING) &&
 			!royale_beam_state_burns(ROYALE_PLAYER_SPECTATING) && !royale_beam_state_burns(ROYALE_PLAYER_ELIMINATED) &&
 			!royale_beam_state_burns(ROYALE_PLAYER_NONE), "a player off the island burns");
+		return 0;
+	}
+	/* the margin some ticks from now: where the stages put the front then,
+	counted from the PLAY phase's start; now with no ticks or before PLAY;
+	none with no beam */
+	CASE("margin-ahead")
+	{
+		real_point3d point = { 20.0f, -10.0f, 0.0f };
+		struct royale_beam_status then;
+		real now, later, expected;
+		short index;
+
+		/* (b30's ring at 30 ticks a second, PLAY from 30 s in, now 2:20 into
+		it: 30 s on is 2:50, after the first surge) */
+		royale_beam.running = TRUE;
+		royale_beam.geometry = b30_ring(0.3f);
+		royale_beam.stage_count = NUMBEROF(ring_stages);
+		for (index = 0; index < royale_beam.stage_count; index++)
+			royale_beam.stages[index] = ring_stages[index];
+		royale_beam.surges = RING_SURGES;
+		royale_beam.ticks_per_second = 30.0f;
+		play_start_time = 900;
+		match_time = 900 + 140 * 30;
+		royale_beam_ring_status_at(ring_stages, royale_beam.stage_count, RING_SURGES, 30.0f, 140 * 30, &royale_beam.status);
+		now = royale_beam_margin(&point, FALSE);
+		CHECK(near(royale_beam_margin_ahead(&point, 0), now), "no ticks ahead is not now");
+		later = royale_beam_margin_ahead(&point, 30 * 30);
+		royale_beam_ring_status_at(ring_stages, royale_beam.stage_count, RING_SURGES, 30.0f, 170 * 30, &then);
+		expected = royale_beam_margin_at(&royale_beam.geometry, then.front, point.x, point.y);
+		CHECK(near(later, expected), "30 s on, the margin %f, not %f", later, expected);
+		CHECK(later < now - 10.0f, "the surge 30 s on unseen (now %f, then %f)", now, later);
+		/* (a line: the same, with Royale's own stages; 20 s into PLAY, its
+		front halfway through the first move) */
+		royale_beam.geometry.shape = ROYALE_BEAM_LINE;
+		royale_beam.geometry.side = 0;
+		royale_beam.stage_count = NUMBEROF(stages);
+		for (index = 0; index < royale_beam.stage_count; index++)
+			royale_beam.stages[index] = stages[index];
+		royale_beam.surges = 0;
+		match_time = 900;
+		expected = royale_beam_margin_at(&royale_beam.geometry, 0.25f, point.x, point.y);
+		CHECK(near(royale_beam_margin_ahead(&point, 20 * 30), expected), "a line's margin 20 s on %f, not %f",
+			royale_beam_margin_ahead(&point, 20 * 30), expected);
+		/* (before PLAY: now; no beam: none) */
+		royale_beam.status.front = 0.1f;
+		play_start_time = NONE;
+		CHECK(near(royale_beam_margin_ahead(&point, 900), royale_beam_margin(&point, FALSE)), "before PLAY, not now");
+		royale_beam.running = FALSE;
+		CHECK(royale_beam_margin_ahead(&point, 900) == BOTS_ROYALE_NO_BEAM, "no beam, a margin");
 		return 0;
 	}
 	fprintf(stderr, "no case %s\n", case_name);
