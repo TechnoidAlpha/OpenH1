@@ -25,6 +25,7 @@ struct xgpu_vulkan_image;
 #define REBLUR_FLAG_COMPOSE_AIR    (1u << 17u)  /* 131072u: apply volumetric sun-in-air */
 #define REBLUR_FLAG_INTERLEAVED    (1u << 18u)  /* 262144u: 2*W x H interleaved diffuse/specular PT_IMG_LIGHT_NOW */
 #define REBLUR_PHASE_SHIFT         20u          /* bits 20..21: quad/checker phase */
+#define REBLUR_FLAG_NO_FAST        (1u << 26u)  /* HALO_REBLUR_ADAPTIVE=0: disable adaptive tap-skipping */
 
 /* Specialization constant (constant_id = 0) for lt2_pt_reblur_temporal.comp */
 #define REBLUR_TEMPORAL_MODE_FULL    0u
