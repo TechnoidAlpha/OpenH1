@@ -2232,8 +2232,8 @@ static boolean process_model_part(
 			vec3_ensure_unit(&dst->tangent, 1.0f, 0.0f, 0.0f);
 			vec3_ensure_unit(&dst->binormal, 0.0f, 1.0f, 0.0f);
 
-			dst->texcoord.x = ((real)src[i].texcoord.x * 2.0f + 1.0f) * (1.0f / 65535.0f);
-			dst->texcoord.y = ((real)src[i].texcoord.y * 2.0f + 1.0f) * (1.0f / 65535.0f);
+			dst->texcoord.x = ((real)src[i].texcoord.x * 2.0f + 1.0f) / 65535.0f;
+			dst->texcoord.y = ((real)src[i].texcoord.y * 2.0f + 1.0f) / 65535.0f;
 			dst->nodes[0] = (short)(src[i].nodes[0] / 3);
 			dst->nodes[1] = (short)(src[i].nodes[1] / 3);
 			dst->node_weights[0] = clamp01((real)src[i].node_weight * (1.0f / 32767.0f));
@@ -3397,8 +3397,8 @@ static boolean process_hard_surface_bevel_part(
 			vec3_ensure_unit(&dst->normal, 0.0f, 0.0f, 1.0f);
 			vec3_ensure_unit(&dst->tangent, 1.0f, 0.0f, 0.0f);
 			vec3_ensure_unit(&dst->binormal, 0.0f, 1.0f, 0.0f);
-			dst->texcoord.x = ((real)src[i].texcoord.x * 2.0f + 1.0f) * (1.0f / 65535.0f);
-			dst->texcoord.y = ((real)src[i].texcoord.y * 2.0f + 1.0f) * (1.0f / 65535.0f);
+			dst->texcoord.x = ((real)src[i].texcoord.x * 2.0f + 1.0f) / 65535.0f;
+			dst->texcoord.y = ((real)src[i].texcoord.y * 2.0f + 1.0f) / 65535.0f;
 			dst->nodes[0] = (short)(src[i].nodes[0] / 3);
 			dst->nodes[1] = (short)(src[i].nodes[1] / 3);
 			dst->node_weights[0] = clamp01((real)src[i].node_weight * (1.0f / 32767.0f));
@@ -4323,8 +4323,8 @@ static boolean process_scenery_rock_part(
 			vec3_ensure_unit(&dst->normal, 0.0f, 0.0f, 1.0f);
 			vec3_ensure_unit(&dst->tangent, 1.0f, 0.0f, 0.0f);
 			vec3_ensure_unit(&dst->binormal, 0.0f, 1.0f, 0.0f);
-			dst->texcoord.x = ((real)src[i].texcoord.x * 2.0f + 1.0f) * (1.0f / 65535.0f);
-			dst->texcoord.y = ((real)src[i].texcoord.y * 2.0f + 1.0f) * (1.0f / 65535.0f);
+			dst->texcoord.x = ((real)src[i].texcoord.x * 2.0f + 1.0f) / 65535.0f;
+			dst->texcoord.y = ((real)src[i].texcoord.y * 2.0f + 1.0f) / 65535.0f;
 			dst->nodes[0] = (short)(src[i].nodes[0] / 3);
 			dst->nodes[1] = (short)(src[i].nodes[1] / 3);
 			dst->node_weights[0] = clamp01((real)src[i].node_weight * (1.0f / 32767.0f));
@@ -5161,8 +5161,8 @@ static boolean process_scenery_flora_part(
 			vec3_ensure_unit(&dst->normal, 0.0f, 0.0f, 1.0f);
 			vec3_ensure_unit(&dst->tangent, 1.0f, 0.0f, 0.0f);
 			vec3_ensure_unit(&dst->binormal, 0.0f, 1.0f, 0.0f);
-			dst->texcoord.x = ((real)src[i].texcoord.x * 2.0f + 1.0f) * (1.0f / 65535.0f);
-			dst->texcoord.y = ((real)src[i].texcoord.y * 2.0f + 1.0f) * (1.0f / 65535.0f);
+			dst->texcoord.x = ((real)src[i].texcoord.x * 2.0f + 1.0f) / 65535.0f;
+			dst->texcoord.y = ((real)src[i].texcoord.y * 2.0f + 1.0f) / 65535.0f;
 			dst->nodes[0] = (short)(src[i].nodes[0] / 3);
 			dst->nodes[1] = (short)(src[i].nodes[1] / 3);
 			dst->node_weights[0] = clamp01((real)src[i].node_weight * (1.0f / 32767.0f));
@@ -5526,8 +5526,8 @@ static boolean mtess_unpack_part_uncompressed(
 			vec3_ensure_unit(&dst->normal, 0.0f, 0.0f, 1.0f);
 			vec3_ensure_unit(&dst->tangent, 1.0f, 0.0f, 0.0f);
 			vec3_ensure_unit(&dst->binormal, 0.0f, 1.0f, 0.0f);
-			dst->texcoord.x = ((real)src[i].texcoord.x * 2.0f + 1.0f) * (1.0f / 65535.0f);
-			dst->texcoord.y = ((real)src[i].texcoord.y * 2.0f + 1.0f) * (1.0f / 65535.0f);
+			dst->texcoord.x = ((real)src[i].texcoord.x * 2.0f + 1.0f) / 65535.0f;
+			dst->texcoord.y = ((real)src[i].texcoord.y * 2.0f + 1.0f) / 65535.0f;
 			dst->nodes[0] = (short)(src[i].nodes[0] / 3);
 			dst->nodes[1] = (short)(src[i].nodes[1] / 3);
 			dst->node_weights[0] = clamp01((real)src[i].node_weight * (1.0f / 32767.0f));
@@ -6563,9 +6563,9 @@ static void mtess_apply_chief_r15(struct model *model, char const *model_name)
 	if (!model || !model_name || !actor_chief_geo_enabled())
 		return;
 
-	/* Campaign/singleplayer only: preserve retail multiplayer bloodgulch cyborg untouched */
+	/* Campaign/singleplayer only: preserve retail multiplayer & UI cyborg untouched */
 	scnr = mtess_get_loaded_scenario();
-	if (!scnr || scnr->type == _scenario_type_multiplayer)
+	if (!scnr || scnr->type != _scenario_type_solo)
 		return;
 
 	fold_tag_name(model_name, folded, sizeof(folded));
@@ -6632,7 +6632,10 @@ static void mtess_apply_chief_r15(struct model *model, char const *model_name)
 	far_lod_on = actor_chief_far_lod_enabled();
 	if (!actor_chief_build_all(&input, far_lod_on, tiers))
 	{
-		platform_log("actor_chief_r15: skipped %s (fingerprint or skeleton mismatch; keeping stock)", model_name);
+		platform_log("actor_chief_r15: skipped %s (fingerprint or skeleton mismatch; tcount=%ld sha=%02x%02x%02x%02x; keeping stock)",
+			model_name, input.geo0_armor.tcount,
+			(unsigned)input.geo0_armor.uv_sha256[0], (unsigned)input.geo0_armor.uv_sha256[1],
+			(unsigned)input.geo0_armor.uv_sha256[2], (unsigned)input.geo0_armor.uv_sha256[3]);
 		goto cleanup;
 	}
 
