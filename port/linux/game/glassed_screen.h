@@ -67,7 +67,8 @@ enum glassed_screen_fire
 struct glassed_screen_marker
 {
 	short kind; /* enum glassed_screen_marker_kind */
-	short index; /* the beacon's, the pod's, the boss unit's; a squad member's slot */
+	short index; /* the beacon's, the pod's, the boss unit's (0 the first Hunter, as glassed_ai.c counts them,
+		a dead one's passed over); a squad member's slot */
 	real u;
 	real v;
 	real facing; /* (you) radians, the world's: 0 east, a quarter turn north */

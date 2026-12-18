@@ -55,6 +55,12 @@ plain values: tools/harness/tests/test_glassed_screen.py. */
 
 void platform_log(char const *format, ...);
 
+/* (every pod of the loot's plan and every beacon of the island's has its
+place in the model) */
+_Static_assert(GLASSED_SCREEN_MAXIMUM_PODS >= ROYALE_LOOT_POD_COUNT, "the model's pods are fewer than the loot's");
+_Static_assert(GLASSED_SCREEN_MAXIMUM_BEACONS >= ROYALE_GLASSED_MAXIMUM_BEACONS,
+	"the model's beacons are fewer than the island's");
+
 /* the model's log line, this often (match seconds), the first local player's */
 #define GLASSED_SCREEN_LOG_SECONDS 30
 /* the arrow over the pod's spot (world units) */
@@ -609,13 +615,14 @@ boolean glassed_screen_model_build(
 	input.ticks_per_second = TICKS_PER_SECOND;
 	{
 		real_point3d places[GLASSED_SCREEN_MAXIMUM_HUNTERS];
+		boolean living[GLASSED_SCREEN_MAXIMUM_HUNTERS];
 
-		input.hunter_count = glassed_ai_boss_places(places, GLASSED_SCREEN_MAXIMUM_HUNTERS);
+		input.hunter_count = glassed_ai_boss_places(places, living, GLASSED_SCREEN_MAXIMUM_HUNTERS);
 		for (index = 0; index < input.hunter_count; index++)
 		{
 			input.hunter_x[index] = places[index].x;
 			input.hunter_y[index] = places[index].y;
-			input.hunter_living[index] = TRUE;
+			input.hunter_living[index] = living[index];
 		}
 	}
 	glassed_screen_model_make(&input, model);
