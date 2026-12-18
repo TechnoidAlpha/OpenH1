@@ -9,7 +9,10 @@ to the last point it stood inside; one inside is remembered as that point.
 And Glassed's sealed door (royale_map_near_door): its line for a player
 standing in the world (ALIVE or DOWNED) within reach outside a glowing side,
 over its span and at a height inside the box, or inside the box, and for no
-one else. test_royale_map_keep.py takes the code (generated.inc).
+one else; held 2 s after, never in the gulag, watching or out
+(royale_map_door_line_holds); told only to the machine's own players
+(royale_map_local_player). test_royale_map_keep.py takes the code
+(generated.inc).
 */
 
 #include "harness.h"
@@ -141,6 +144,38 @@ static void case_door(void)
 	CHECK(!royale_map_near_door(&box, 0, ROYALE_PLAYER_ALIVE, &point), "%s", "a box with no glow told");
 }
 
+/* (the sealed door's line) held 2 s (60 ticks) after the player was last at
+the door, only while they stand in the world (ALIVE or DOWNED): never for one
+never there, nor in the gulag, watching, out or aboard */
+static void case_door_line(void)
+{
+	long const hold = 60;
+
+	CHECK(!royale_map_door_line_holds(ROYALE_PLAYER_ALIVE, NONE, 10, hold), "%s", "a player never at the door told");
+	CHECK(royale_map_door_line_holds(ROYALE_PLAYER_ALIVE, 1000, 1000, hold), "%s", "a player at the door not told");
+	CHECK(royale_map_door_line_holds(ROYALE_PLAYER_DOWNED, 1000, 1030, hold), "%s", "a downed player 1 s after not told");
+	CHECK(royale_map_door_line_holds(ROYALE_PLAYER_ALIVE, 1000, 1060, hold), "%s", "the line gone before 2 s");
+	CHECK(!royale_map_door_line_holds(ROYALE_PLAYER_ALIVE, 1000, 1061, hold), "%s", "the line held past 2 s");
+	CHECK(!royale_map_door_line_holds(ROYALE_PLAYER_GULAG, 1000, 1010, hold), "%s", "a gulag fighter's line held");
+	CHECK(!royale_map_door_line_holds(ROYALE_PLAYER_SPECTATING, 1000, 1010, hold), "%s", "a spectator's line held");
+	CHECK(!royale_map_door_line_holds(ROYALE_PLAYER_ELIMINATED, 1000, 1010, hold), "%s", "an eliminated player's line held");
+	CHECK(!royale_map_door_line_holds(ROYALE_PLAYER_IN_PELICAN, 1000, 1010, hold), "%s", "a player aboard told");
+	CHECK(!royale_map_door_line_holds(ROYALE_PLAYER_FALLING, 1000, 1010, hold), "%s", "a falling player told");
+}
+
+/* (the sealed door's line) told only to this machine's own players: which
+local player a player is, NONE for another machine's */
+static void case_door_local(void)
+{
+	long const one[4] = { 0x10002, NONE, NONE, NONE };
+	long const two[4] = { 0x10002, 0x20003, NONE, NONE };
+
+	CHECK(royale_map_local_player(0x10002, one, 4) == 0, "%s", "this machine's player not found");
+	CHECK(royale_map_local_player(0x20003, one, 4) == NONE, "%s", "another machine's player told");
+	CHECK(royale_map_local_player(0x20003, two, 4) == 1, "%s", "the second local player not found");
+	CHECK(royale_map_local_player(0x30004, two, 4) == NONE, "%s", "a third machine's player told");
+}
+
 static void case_bounds(void)
 {
 	boolean safe_valid = FALSE;
@@ -180,6 +215,10 @@ int main(int argc, char **argv)
 		case_bounds();
 	else if (!strcmp(name, "door"))
 		case_door();
+	else if (!strcmp(name, "door-line"))
+		case_door_line();
+	else if (!strcmp(name, "door-local"))
+		case_door_local();
 	else
 	{
 		fprintf(stderr, "no case %s\n", name);

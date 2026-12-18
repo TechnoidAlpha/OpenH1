@@ -342,6 +342,30 @@ static boolean royale_map_near_door(struct royale_bounds const *box, long sides,
 			box->minimum.x - point->x <= ROYALE_MAP_DOOR_REACH);
 }
 
+/* (Glassed's) a sealed door's line still shown to a player: standing in the
+world (ALIVE or DOWNED: never in the gulag, watching, out or aboard) and at
+the door (door_tick, NONE never) within hold_ticks of now */
+static boolean royale_map_door_line_holds(short state, long door_tick, long now, long hold_ticks)
+{
+	return door_tick != NONE && (state == ROYALE_PLAYER_ALIVE || state == ROYALE_PLAYER_DOWNED) &&
+		now - door_tick <= hold_ticks;
+}
+
+/* which of this machine's local players (their player indexes, count of
+them) a player is, NONE for another machine's: a door's line is told only to
+a machine's own players */
+static short royale_map_local_player(long player_index, long const *local_players, short count)
+{
+	short local;
+
+	for (local = 0; local < count; local++)
+	{
+		if (local_players[local] == player_index)
+			return local;
+	}
+	return NONE;
+}
+
 /* (Glassed's) a player at a sealed door with a line, before they are kept
 (so one inside its box, about to be pushed out, counts): the tick kept; a
 local player's line logged as it shows and as it goes */
@@ -352,6 +376,7 @@ static void royale_map_door_player(long player_index, struct player_datum const 
 	long slot = DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index);
 	short state = (short)royale_player_state(player_index);
 	real_point3d origin = { 0.0f, 0.0f, 0.0f };
+	long local_players[MAXIMUM_NUMBER_OF_LOCAL_PLAYERS];
 	short local;
 	short index;
 	boolean shown;
@@ -376,11 +401,9 @@ static void royale_map_door_player(long player_index, struct player_datum const 
 		}
 	}
 	for (local = 0; local < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS; local++)
-	{
-		if (local_player_get_player_index(local) == player_index)
-			break;
-	}
-	if (local == MAXIMUM_NUMBER_OF_LOCAL_PLAYERS)
+		local_players[local] = local_player_get_player_index(local);
+	local = royale_map_local_player(player_index, local_players, MAXIMUM_NUMBER_OF_LOCAL_PLAYERS);
+	if (local == NONE)
 		return;
 	shown = royale_map_door_line(player_index) != NULL;
 	if (shown != royale_map.door_shown[slot])
@@ -626,18 +649,10 @@ char const *royale_map_door_line(long player_index)
 {
 	struct royale_glassed_config const *glassed = royale_glassed_config_get();
 	long slot = DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index);
-	enum royale_player_state state;
 
 	if (!glassed || !royale_map.config || player_index == NONE || !VALID_INDEX(slot, ROYALE_MAXIMUM_PLAYERS) ||
-		royale_map.door_tick[slot] == NONE)
-	{
-		return NULL;
-	}
-	/* (never for a player out of the world since: in the gulag, watching, out
-	or aboard) */
-	state = royale_player_state(player_index);
-	if ((state != ROYALE_PLAYER_ALIVE && state != ROYALE_PLAYER_DOWNED) ||
-		royale_match_time() - royale_map.door_tick[slot] > royale_seconds_to_ticks((real)ROYALE_MAP_DOOR_LINE_SECONDS))
+		!royale_map_door_line_holds((short)royale_player_state(player_index), royale_map.door_tick[slot],
+			royale_match_time(), royale_seconds_to_ticks((real)ROYALE_MAP_DOOR_LINE_SECONDS)))
 	{
 		return NULL;
 	}
