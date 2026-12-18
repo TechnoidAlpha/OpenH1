@@ -448,6 +448,7 @@ struct PbrSurface
     vec3 normal;
     float roughness;
     float toksvig_a2;
+    float aux_weight;    // foliage: foliage_trans [0.0..0.50]; non-foliage: skin_sss [0.0..1.0] (Wave 12B)
     bool two_sided;
     bool foliage;
     bool authored_rough;
@@ -639,6 +640,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
     surf.normal = ctx.geo_n;
     surf.roughness = 1.0;
     surf.toksvig_a2 = 0.0;
+    surf.aux_weight = 0.0;
     surf.two_sided = false;
     surf.foliage = false;
     surf.authored_rough = false;
@@ -652,7 +654,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
     surf.domain = hot.domain;
     surf.flags = hot.flags;
     surf.two_sided = (hot.flags & PBR_MAT_TWO_SIDED) != 0u;
-    surf.foliage = (hot.flags & PBR_MAT_FOLIAGE) != 0u;
+    surf.foliage = ((hot.flags & PBR_MAT_FOLIAGE) != 0u) || (hot.surf == PBR_SURF_FOLIAGE_THIN);
 
     // ===== 1. PBR_DOMAIN_CLUTTER (zero texture fetches, zero Cold CL1 load, zero hardcoded 4080..4083) =====
     if (hot.domain == PBR_DOMAIN_CLUTTER)
@@ -683,6 +685,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
         surf.normal = n;
         surf.roughness = rough;
         surf.toksvig_a2 = 0.0;
+        surf.aux_weight = surf.foliage ? 0.24 : 0.0;
         surf.disable_toksvig = true;
         return surf;
     }
@@ -704,8 +707,8 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
         bool has_illum   = (hot.flags & PBR_MAT_HAS_ILLUM_MAP) != 0u;
         bool has_rad     = (hot.flags & PBR_MAT_HAS_RADIOSITY_EMIT) != 0u;
 
-        // Lazy Cache Line 1 load only when any UV scale / plasma / emit_rad field is actually used
-        bool need_cold = has_detail || has_detail2 || has_micro || has_normal || bump_is_spec || has_illum || has_rad;
+        // Lazy Cache Line 1 load only when any UV scale / plasma / emit_rad / foliage_trans field is actually used
+        bool need_cold = has_detail || has_detail2 || has_micro || has_normal || bump_is_spec || has_illum || has_rad || surf.foliage;
         PbrMatCold cold;
         if (need_cold)
             cold = pbr_mat_load_cold(ctx.mat_id);
@@ -861,6 +864,8 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             surf.f0 = clamp(terr_f0, vec3(0.0), vec3(1.0));
             surf.f90 = clamp(terr_f90, vec3(0.0), vec3(1.0));
             surf.toksvig_a2 = 0.0;
+            surf.aux_weight = 0.0;
+            surf.foliage = false;
             surf.disable_toksvig = true;
             return surf;
         }
@@ -930,6 +935,8 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             surf.f0 = clamp(cliff_f0, vec3(0.0), vec3(1.0));
             surf.f90 = clamp(cliff_f90, vec3(0.0), vec3(1.0));
             surf.toksvig_a2 = 0.0;
+            surf.aux_weight = 0.0;
+            surf.foliage = false;
             surf.disable_toksvig = true;
             return surf;
         }
@@ -1038,6 +1045,9 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
         surf.normal = final_n;
         surf.roughness = clamp(final_r, 0.0, 1.0);
         surf.toksvig_a2 = toksvig_a2;
+        surf.aux_weight = surf.foliage
+            ? ((cold.clearcoat_or_trans > 0.001) ? clamp(cold.clearcoat_or_trans, 0.0, 0.50) : 0.16)
+            : 0.0;
         return surf;
     }
 
@@ -1267,6 +1277,9 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
         }
 
         surf.authored_rough = has_orm;
+        float mat_foliage_trans = surf.foliage
+            ? ((cold.clearcoat_or_trans > 0.001) ? clamp(cold.clearcoat_or_trans, 0.0, 0.50) : 0.16)
+            : 0.0;
 
         // Astra procedural study dispatch with TRUE raw b0, b2, orm (zero fake b2 hacks!)
 #ifdef SCENERY_DISPATCH_GLSL
@@ -1284,6 +1297,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             sc_in.is_fp = ctx.is_primary && ctx.is_fp;
             sc_in.is_secondary = false;
             sc_in.foliage_in = surf.foliage;
+            sc_in.foliage_trans_in = mat_foliage_trans;
             sc_in.world_pos = ctx.world_pos;
             sc_in.local_pos = ctx.local_pos;
             sc_in.local_geo_n = ctx.local_geo_n;
@@ -1339,6 +1353,9 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
                 surf.f0 = clamp(sc_out.f0, vec3(0.0), vec3(1.0));
                 surf.f90 = clamp(sc_out.f90, vec3(0.0), vec3(1.0));
                 surf.foliage = sc_out.foliage;
+                surf.aux_weight = sc_out.foliage
+                    ? clamp(sc_out.foliage_trans, 0.0, 0.50)
+                    : clamp(sc_out.skin_sss, 0.0, 1.0);
                 surf.disable_toksvig = sc_out.disable_toksvig;
                 float sc_toksvig = 0.0;
                 if (!sc_out.disable_toksvig && ctx.is_primary && ctx.has_derivs)
@@ -1468,6 +1485,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
         surf.normal = final_n;
         surf.roughness = clamp(final_r, 0.0, 1.0);
         surf.toksvig_a2 = toksvig_a2;
+        surf.aux_weight = mat_foliage_trans;
         return surf;
     }
 #endif // !PBR_EVAL_BSP_ONLY
@@ -1488,6 +1506,12 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
         surf.f90 = pbr_default_grazing(f0);
         surf.normal = ctx.geo_n;
         surf.roughness = rough;
+        if (surf.foliage)
+        {
+            PbrMatCold cold_fb = pbr_mat_load_cold(ctx.mat_id);
+            surf.aux_weight = (cold_fb.clearcoat_or_trans > 0.001)
+                ? clamp(cold_fb.clearcoat_or_trans, 0.0, 0.50) : 0.16;
+        }
         return surf;
     }
 }

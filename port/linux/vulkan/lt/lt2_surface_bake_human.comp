@@ -16,11 +16,12 @@
 //   binding 0 (out_normal, RGBA16F): DX tangent-space normal encoded as (n * 127 + 128) / 255
 //       matching pt_eval_pbr.glsl::pbr_decode_dx_normal_tbn (T * t.x - B * t.y + N * t.z),
 //       so slope_tb (along +T, +B) packs as normalize(vec3(slope_tb.x, -slope_tb.y, 1.0)).
-//       Alpha stores normalized micro-height [0, 1].
+//       Alpha stores continuous skin SSS coverage [0, 1] (mip-filtered by lt2_surface_mip_toksvig.comp;
+//       0.0 on eyes/teeth/hair/gloves/cloth/visor/armor, continuous [0, 1] on face/ears/hands).
 //   binding 1 (out_orm, RGBA8):
 //       R = cavity/seam/crevice AO [0, 1]
-//       G = mip-0 linear GGX roughness [0, 1]
-//       B = metallic / conductor weight [0, 1]
+//       G = mip-0 linear GGX roughness [0, 1] (0.48 center on skin zones per Astra §3)
+//       B = metallic / conductor weight [0, 1] (0.0 dielectric on skin zones)
 //       A = albedo multiplier packed as (mul - 0.25) / 1.50 (0.5 => 1.0x neutral, skin/CC safe)
 #version 460
 
@@ -45,6 +46,15 @@ layout(push_constant) uniform Push
 #define HUMAN_PROF_FIELD_HAT     6u
 #define HUMAN_PROF_CREW_BODY     7u
 #define HUMAN_PROF_PILOT_BODY    8u
+#define HUMAN_PROF_FACE          9u
+#define HUMAN_PROF_EYES          10u
+#define HUMAN_PROF_TEETH         11u
+
+// Explicit Human Skin UV Zone IDs (Astra Asset Handoff Spec §3; mirrors actor_human.glsl)
+#define HUMAN_SKIN_ZONE_NONE     0u // eyes, teeth, hair, gloves, cloth, visor, armor, boots, straps
+#define HUMAN_SKIN_ZONE_FACE     1u // dedicated face atlases & Pilot face island
+#define HUMAN_SKIN_ZONE_EARS     2u // ear regions of face/head atlases
+#define HUMAN_SKIN_ZONE_HANDS    3u // exposed hands, palms & forearms (marine_arms, field_body, crew_body)
 
 // ---------- Deterministic UV-space noise & SDF helpers (exact match to actor_human.glsl)
 
@@ -167,19 +177,115 @@ vec2 retail_sobel_slope(vec2 uv, vec2 texel)
     return vec2(-dx, dy) * 0.25;
 }
 
-// ---------- Zone evaluators (mirroring actor_human.glsl R6 / Crew-R4 / Pilot-R4)
+// Continuous skin-tone chromaticity & luminance safeguard (mirrors actor_human.glsl):
+// Preserves all human skin tones (fair, tan, olive, and dark brown Sgt. Johnson) while
+// cleanly excluding hair, eyebrows, eye sclera/pupils, teeth, dark lip seams, and straps.
+float hb_skin_chroma_weight(vec3 base_srgb, bool is_face_atlas)
+{
+    vec3 c = clamp(base_srgb, vec3(0.0), vec3(1.0));
+    float cmax = max(c.r, max(c.g, c.b));
+    float cmin = min(c.r, min(c.g, c.b));
+    float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    float sat = (cmax > 1.0e-4) ? ((cmax - cmin) / cmax) : 0.0;
+    float r_over_g = (c.r - c.g) / max(cmax, 0.05);
+    float r_over_b = (c.r - c.b) / max(cmax, 0.05);
+    float warm_rg = smoothstep(-0.02, 0.055, r_over_g);
+    float warm_rb = smoothstep(0.03, 0.14, r_over_b);
+    float not_white_gray = smoothstep(0.06, 0.16, sat);
+    float luma_lo = is_face_atlas ? 0.075 : 0.045;
+    float luma_hi = is_face_atlas ? 0.155 : 0.095;
+    float not_dark = smoothstep(luma_lo, luma_hi, luma);
+    float not_sclera = 1.0 - smoothstep(0.72, 0.88, luma) * (1.0 - smoothstep(0.10, 0.24, r_over_b));
+    return clamp(warm_rg * warm_rb * not_white_gray * not_dark * not_sclera, 0.0, 1.0);
+}
 
-void bake_skin(vec3 raw_diff, float age, float grit, vec3 pores_g, vec3 fiber_g,
+// Explicit UV-zone continuous skin coverage [0, 1] + zone ID (mirrors actor_human.glsl bit-for-bit).
+float hb_skin_zone_mask(uint part_profile, vec2 uv, vec3 base_srgb, out uint zone_id)
+{
+    zone_id = HUMAN_SKIN_ZONE_NONE;
+    vec2 aUV = fract(uv);
+
+    if (part_profile == HUMAN_PROF_FACE)
+    {
+        bool is_ear = (aUV.x < 0.16 || aUV.x > 0.84) && (aUV.y > 0.22 && aUV.y < 0.72);
+        zone_id = is_ear ? HUMAN_SKIN_ZONE_EARS : HUMAN_SKIN_ZONE_FACE;
+        return hb_skin_chroma_weight(base_srgb, true);
+    }
+    if (part_profile == HUMAN_PROF_MARINE_ARMS)
+    {
+        vec2 q = aUV * vec2(256.0, 512.0);
+        if (q.x < 133.0 && q.y > 280.0 && q.y < 369.0)
+        {
+            zone_id = HUMAN_SKIN_ZONE_HANDS;
+            float feather = (1.0 - smoothstep(130.5, 133.0, q.x))
+                          * smoothstep(280.0, 282.5, q.y)
+                          * (1.0 - smoothstep(366.5, 369.0, q.y));
+            return feather * hb_skin_chroma_weight(base_srgb, false);
+        }
+        return 0.0;
+    }
+    if (part_profile == HUMAN_PROF_FIELD_BODY)
+    {
+        vec2 q = aUV * vec2(512.0, 256.0);
+        if (q.x < 184.0 && q.y < 92.0)
+        {
+            zone_id = HUMAN_SKIN_ZONE_HANDS;
+            float feather = (1.0 - smoothstep(181.5, 184.0, q.x))
+                          * (1.0 - smoothstep(89.5, 92.0, q.y));
+            return feather * hb_skin_chroma_weight(base_srgb, false);
+        }
+        return 0.0;
+    }
+    if (part_profile == HUMAN_PROF_CREW_BODY)
+    {
+        vec2 q = aUV * vec2(512.0, 256.0);
+        if (q.x < 69.0 && q.y < 90.0)
+        {
+            zone_id = HUMAN_SKIN_ZONE_HANDS;
+            float feather = (1.0 - smoothstep(66.5, 69.0, q.x))
+                          * (1.0 - smoothstep(87.5, 90.0, q.y));
+            return feather * hb_skin_chroma_weight(base_srgb, false);
+        }
+        return 0.0;
+    }
+    if (part_profile == HUMAN_PROF_PILOT_BODY)
+    {
+        vec2 q = aUV * vec2(512.0, 512.0);
+        bool is_collar_rib = ((q.x >= 108.0 && q.x < 154.0 && q.y >= 356.0 && q.y < 415.0)
+                           || (q.x >= 214.0 && q.x < 316.0 && q.y >= 186.0 && q.y < 249.0)
+                           || (q.x >= 223.0 && q.x < 254.0 && q.y >= 248.0 && q.y < 274.0));
+        if (q.x > 240.0 && q.y < 222.0 && !is_collar_rib)
+        {
+            bool is_ear = (q.x < 285.0 || q.x > 468.0) && (q.y > 55.0 && q.y < 160.0);
+            zone_id = is_ear ? HUMAN_SKIN_ZONE_EARS : HUMAN_SKIN_ZONE_FACE;
+            float in_box = smoothstep(240.0, 242.5, q.x) * (1.0 - smoothstep(219.5, 222.0, q.y));
+            float d_collar = max(max(214.0 - q.x, q.x - 316.0), max(186.0 - q.y, q.y - 249.0));
+            float out_collar = smoothstep(0.0, 2.5, d_collar);
+            return in_box * out_collar * hb_skin_chroma_weight(base_srgb, true);
+        }
+        return 0.0;
+    }
+    return 0.0;
+}
+
+// ---------- Zone evaluators (mirroring actor_human.glsl R6 / Crew-R4 / Pilot-R4 + Astra §3 Skin)
+
+void bake_skin(vec3 raw_diff, float skin_cov, float age, float grit, vec3 pores_g, vec3 fiber_g,
                out float ao, out float rough, out float metal, out float alb_mod, out vec2 slope_tb, out float h01)
 {
-    // 100% skin-tone preserving (identical mod for Sgt. Johnson, olive, fair Marines & Pilot)
-    float flush = 0.055 * age + 0.048 * grit;
+    // 100% skin-tone preserving (identical mod for Sgt. Johnson, olive, fair Marines & Pilot).
+    // Astra §3 starting physical skin parameters: dielectric (metal = 0.0), roughness = 0.48.
+    // Smoothly transitions non-skin atlas features (hair/eyebrows/straps) to matte neutral.
+    float sc = clamp(skin_cov, 0.0, 1.0);
+    float flush = (0.032 * age + 0.028 * grit) * sc;
+    float skin_r = clamp(0.48 + 0.025 * grit + 0.015 * age, 0.44, 0.54);
+    float hair_r = clamp(0.68 + 0.040 * grit, 0.58, 0.78);
     ao = 1.0;
-    rough = clamp(0.535 + 0.042 * grit + 0.025 * age, 0.44, 0.68);
+    rough = mix(hair_r, skin_r, sc);
     metal = 0.0;
-    alb_mod = clamp(1.0 + flush, 0.88, 1.14);
-    slope_tb = pores_g.yz * 0.022 + fiber_g.yz * 0.014;
-    h01 = clamp(0.5 + 0.06 * pores_g.x + 0.04 * fiber_g.x, 0.0, 1.0);
+    alb_mod = clamp(1.0 + flush, 0.92, 1.08);
+    slope_tb = (pores_g.yz * 0.022 + fiber_g.yz * 0.014) * mix(0.65, 1.0, sc);
+    h01 = sc;
 }
 
 void bake_boot(vec2 q, bool is_sole, vec3 raw_diff, float age, float grit, float breakup, vec3 fiber_g,
@@ -307,9 +413,11 @@ void main()
     else if (part_profile == HUMAN_PROF_MARINE_HUD) chart_sz = vec2(64.0, 64.0);
     else if (part_profile == HUMAN_PROF_MARINE_ARMS) chart_sz = vec2(256.0, 512.0);
     else if (part_profile == HUMAN_PROF_FIELD_HAT) chart_sz = vec2(256.0, 256.0);
-    else if (part_profile == HUMAN_PROF_PILOT_BODY) chart_sz = vec2(512.0, 512.0);
+    else if (part_profile == HUMAN_PROF_PILOT_BODY || part_profile == HUMAN_PROF_FACE) chart_sz = vec2(512.0, 512.0);
 
     vec2 q = uv * chart_sz;
+    uint skin_zone = HUMAN_SKIN_ZONE_NONE;
+    float skin_cov = hb_skin_zone_mask(part_profile, uv, base_srgb, skin_zone);
 
     float macro_age = hb_vnoise(uv * 7.5 + vec2(2.3, 5.7));
     float age       = hb_vnoise(uv * 22.0 + vec2(11.4, 3.1));
@@ -399,7 +507,7 @@ void main()
         bool is_suit = (!is_skin && q.x < 126.0 && q.y < 283.0);
         if (is_skin)
         {
-            bake_skin(raw_diff, age, grit, pores_g, fiber_g, ao, rough, metal, alb_mod, slope_tb, h01);
+            bake_skin(raw_diff, skin_cov, age, grit, pores_g, fiber_g, ao, rough, metal, alb_mod, slope_tb, h01);
             sobel_w = 0.12;
         }
         else if (is_suit)
@@ -602,7 +710,7 @@ void main()
 
         if (is_skin)
         {
-            bake_skin(raw_diff, age, grit, pores_g, fiber_g, ao, rough, metal, alb_mod, slope_tb, h01);
+            bake_skin(raw_diff, skin_cov, age, grit, pores_g, fiber_g, ao, rough, metal, alb_mod, slope_tb, h01);
             sobel_w = 0.12;
         }
         else if (is_boot)
@@ -715,7 +823,7 @@ void main()
 
         if (is_palm)
         {
-            bake_skin(raw_diff, age, grit, pores_g, fiber_g, ao, rough, metal, alb_mod, slope_tb, h01);
+            bake_skin(raw_diff, skin_cov, age, grit, pores_g, fiber_g, ao, rough, metal, alb_mod, slope_tb, h01);
             sobel_w = 0.12;
         }
         else if (is_boot)
@@ -842,7 +950,7 @@ void main()
 
         if (is_face)
         {
-            bake_skin(raw_diff, age, grit, pores_g, fiber_g, ao, rough, metal, alb_mod, slope_tb, h01);
+            bake_skin(raw_diff, skin_cov, age, grit, pores_g, fiber_g, ao, rough, metal, alb_mod, slope_tb, h01);
             sobel_w = 0.12;
         }
         else if (is_visor)
@@ -980,9 +1088,19 @@ void main()
         }
     }
 
+    // =========================================================================
+    // PROFILE 9: DEDICATED HUMAN FACE ATLAS (512x512; face/ears separated from hair/eyebrows/straps)
+    // =========================================================================
+    else if (part_profile == HUMAN_PROF_FACE)
+    {
+        bake_skin(raw_diff, skin_cov, age, grit, pores_g, fiber_g, ao, rough, metal, alb_mod, slope_tb, h01);
+        sobel_w = 0.12;
+    }
+
     slope_tb += sobel_tb * sobel_w;
 
-    imageStore(out_normal, px, pack_dx_normal_height(slope_tb, 0.82, h01));
+    // Pack continuous skin SSS coverage [0, 1] into out_normal.a (mip-filtered by lt2_surface_mip_toksvig.comp)
+    imageStore(out_normal, px, pack_dx_normal_height(slope_tb, 0.82, skin_cov));
     imageStore(out_orm, px, vec4(clamp(ao, 0.08, 1.0),
                                  clamp(rough, 0.06, 0.95),
                                  clamp(metal, 0.0, 1.0),

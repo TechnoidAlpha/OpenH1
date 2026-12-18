@@ -24,6 +24,7 @@
 #include "lt2_pt_wf_common.glsl"
 #include "lt2_pt_wf_budget.glsl"
 #include "lt2_pt_wf_compose.glsl"
+#include "lt2_pt_skin_sss.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -1408,6 +1409,18 @@ void main()
         }
     }
 
+    // Wave 12B: Zero-VRAM LDS Bilateral Burley Diffusion for Human Skin SSS (diffuse radiance
+    // only; specular 100% untouched; 0.00 ms fast skip on non-skin workgroups; uniform control flow).
+    vec4 albedo = vec4(0.0);
+    float my_skin = 0.0;
+    if (in_rect && present && (compose_out || (v.owner != 0u && !v.foliage)))
+    {
+        albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, pixel);
+        my_skin = sss_decode_skin_mask(albedo, v.foliage);
+    }
+    diffuse = sss_apply_tile(pixel, local_xy, lid, in_rect && present,
+        my_skin, albedo, diffuse, gi_irrad_final, depth0, v.owner, v.n, true);
+
     if (!in_rect)
         return;
 
@@ -1436,7 +1449,6 @@ void main()
         imageStore(lt2_float_out[LT2_IMAGE_FINAL], spec_px, vec4(specular, rr_guides ? 1.0 : clamp(v.roughness, 0.0, 1.0)));
     if (compose_out)
     {
-        vec4 albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, pixel);
         if (albedo.a < 0.5)
             wf_compose_sky(pixel, compose_clear, compose_air, rr_guides);
         else

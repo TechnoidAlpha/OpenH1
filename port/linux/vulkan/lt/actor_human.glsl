@@ -51,6 +51,12 @@
 #define HUMAN_PROF_EYES          10
 #define HUMAN_PROF_TEETH         11
 
+// Explicit Human Skin UV Zone IDs (Astra Asset Handoff Spec §3; mirrors lt2_surface_bake_human.comp)
+#define HUMAN_SKIN_ZONE_NONE     0u // eyes, teeth, hair, gloves, cloth, visor, armor, boots, straps
+#define HUMAN_SKIN_ZONE_FACE     1u // dedicated face atlases & Pilot face island
+#define HUMAN_SKIN_ZONE_EARS     2u // ear regions of face/head atlases
+#define HUMAN_SKIN_ZONE_HANDS    3u // exposed hands, palms & forearms (marine_arms, field_body, crew_body)
+
 // Compute-safe tangent-plane UV gradients (world units^-1 per UV unit).
 void human_tangent_grads(vec3 face_n, vec3 dpx, vec3 dpy, vec2 dux, vec2 duy,
                          out vec3 grad_u, out vec3 grad_v)
@@ -171,7 +177,129 @@ float hum_seg_dist(vec2 p, vec2 a, vec2 b)
     return length(p - a - u * t);
 }
 
-// Fold R6/R4 clearcoat, cloth Charlie nap/fuzz, and soft warm skin grazing into
+// Continuous skin-tone chromaticity & luminance safeguard (mirrors lt2_surface_bake_human.comp):
+// Preserves all human skin tones (fair, tan, olive, and dark brown Sgt. Johnson) while
+// cleanly excluding hair, eyebrows, eye sclera/pupils, teeth, dark lip seams, and straps.
+float hum_skin_chroma_weight(vec3 base_srgb, bool is_face_atlas)
+{
+    vec3 c = clamp(base_srgb, vec3(0.0), vec3(1.0));
+    float cmax = max(c.r, max(c.g, c.b));
+    float cmin = min(c.r, min(c.g, c.b));
+    float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    float sat = (cmax > 1.0e-4) ? ((cmax - cmin) / cmax) : 0.0;
+    float r_over_g = (c.r - c.g) / max(cmax, 0.05);
+    float r_over_b = (c.r - c.b) / max(cmax, 0.05);
+    float warm_rg = smoothstep(-0.02, 0.055, r_over_g);
+    float warm_rb = smoothstep(0.03, 0.14, r_over_b);
+    float not_white_gray = smoothstep(0.06, 0.16, sat);
+    float luma_lo = is_face_atlas ? 0.075 : 0.045;
+    float luma_hi = is_face_atlas ? 0.155 : 0.095;
+    float not_dark = smoothstep(luma_lo, luma_hi, luma);
+    float not_sclera = 1.0 - smoothstep(0.72, 0.88, luma) * (1.0 - smoothstep(0.10, 0.24, r_over_b));
+    return clamp(warm_rg * warm_rb * not_white_gray * not_dark * not_sclera, 0.0, 1.0);
+}
+
+// Explicit UV-zone ID classifier separating face, ears, and hands from non-skin zones.
+uint human_skin_zone_id(int part_profile, vec2 uv)
+{
+    vec2 aUV = fract(uv);
+    if (part_profile == HUMAN_PROF_FACE)
+    {
+        bool is_ear = (aUV.x < 0.16 || aUV.x > 0.84) && (aUV.y > 0.22 && aUV.y < 0.72);
+        return is_ear ? HUMAN_SKIN_ZONE_EARS : HUMAN_SKIN_ZONE_FACE;
+    }
+    if (part_profile == HUMAN_PROF_MARINE_ARMS)
+    {
+        vec2 q = aUV * vec2(256.0, 512.0);
+        return (q.x < 133.0 && q.y > 280.0 && q.y < 369.0) ? HUMAN_SKIN_ZONE_HANDS : HUMAN_SKIN_ZONE_NONE;
+    }
+    if (part_profile == HUMAN_PROF_FIELD_BODY)
+    {
+        vec2 q = aUV * vec2(512.0, 256.0);
+        return (q.x < 184.0 && q.y < 92.0) ? HUMAN_SKIN_ZONE_HANDS : HUMAN_SKIN_ZONE_NONE;
+    }
+    if (part_profile == HUMAN_PROF_CREW_BODY)
+    {
+        vec2 q = aUV * vec2(512.0, 256.0);
+        return (q.x < 69.0 && q.y < 90.0) ? HUMAN_SKIN_ZONE_HANDS : HUMAN_SKIN_ZONE_NONE;
+    }
+    if (part_profile == HUMAN_PROF_PILOT_BODY)
+    {
+        vec2 q = aUV * vec2(512.0, 512.0);
+        bool is_collar_rib = ((q.x >= 108.0 && q.x < 154.0 && q.y >= 356.0 && q.y < 415.0)
+                           || (q.x >= 214.0 && q.x < 316.0 && q.y >= 186.0 && q.y < 249.0)
+                           || (q.x >= 223.0 && q.x < 254.0 && q.y >= 248.0 && q.y < 274.0));
+        if (q.x > 240.0 && q.y < 222.0 && !is_collar_rib)
+        {
+            bool is_ear = (q.x < 285.0 || q.x > 468.0) && (q.y > 55.0 && q.y < 160.0);
+            return is_ear ? HUMAN_SKIN_ZONE_EARS : HUMAN_SKIN_ZONE_FACE;
+        }
+    }
+    return HUMAN_SKIN_ZONE_NONE;
+}
+
+// Continuous human skin SSS coverage [0, 1] using explicit UV zones + anti-aliased boundary
+// feathering + chromaticity/luminance exclusion of hair, eyebrows, eyes, teeth, visor, gloves,
+// cloth, and armor. Identical to lt2_surface_bake_human.comp::hb_skin_zone_mask().
+float human_skin_sss_mask(int part_profile, vec2 uv, vec3 base_srgb)
+{
+    vec2 aUV = fract(uv);
+    if (part_profile == HUMAN_PROF_FACE)
+        return hum_skin_chroma_weight(base_srgb, true);
+
+    if (part_profile == HUMAN_PROF_MARINE_ARMS)
+    {
+        vec2 q = aUV * vec2(256.0, 512.0);
+        if (q.x < 133.0 && q.y > 280.0 && q.y < 369.0)
+        {
+            float feather = (1.0 - smoothstep(130.5, 133.0, q.x))
+                          * smoothstep(280.0, 282.5, q.y)
+                          * (1.0 - smoothstep(366.5, 369.0, q.y));
+            return feather * hum_skin_chroma_weight(base_srgb, false);
+        }
+        return 0.0;
+    }
+    if (part_profile == HUMAN_PROF_FIELD_BODY)
+    {
+        vec2 q = aUV * vec2(512.0, 256.0);
+        if (q.x < 184.0 && q.y < 92.0)
+        {
+            float feather = (1.0 - smoothstep(181.5, 184.0, q.x))
+                          * (1.0 - smoothstep(89.5, 92.0, q.y));
+            return feather * hum_skin_chroma_weight(base_srgb, false);
+        }
+        return 0.0;
+    }
+    if (part_profile == HUMAN_PROF_CREW_BODY)
+    {
+        vec2 q = aUV * vec2(512.0, 256.0);
+        if (q.x < 69.0 && q.y < 90.0)
+        {
+            float feather = (1.0 - smoothstep(66.5, 69.0, q.x))
+                          * (1.0 - smoothstep(87.5, 90.0, q.y));
+            return feather * hum_skin_chroma_weight(base_srgb, false);
+        }
+        return 0.0;
+    }
+    if (part_profile == HUMAN_PROF_PILOT_BODY)
+    {
+        vec2 q = aUV * vec2(512.0, 512.0);
+        bool is_collar_rib = ((q.x >= 108.0 && q.x < 154.0 && q.y >= 356.0 && q.y < 415.0)
+                           || (q.x >= 214.0 && q.x < 316.0 && q.y >= 186.0 && q.y < 249.0)
+                           || (q.x >= 223.0 && q.x < 254.0 && q.y >= 248.0 && q.y < 274.0));
+        if (q.x > 240.0 && q.y < 222.0 && !is_collar_rib)
+        {
+            float in_box = smoothstep(240.0, 242.5, q.x) * (1.0 - smoothstep(219.5, 222.0, q.y));
+            float d_collar = max(max(214.0 - q.x, q.x - 316.0), max(186.0 - q.y, q.y - 249.0));
+            float out_collar = smoothstep(0.0, 2.5, d_collar);
+            return in_box * out_collar * hum_skin_chroma_weight(base_srgb, true);
+        }
+        return 0.0;
+    }
+    return 0.0;
+}
+
+// Fold R6/R4 clearcoat, cloth Charlie nap/fuzz, and clean dielectric skin Fresnel into
 // Halo PT-native single-lobe GGX (rough, f0, f90).
 void hum_fold_surface(float coat, float nap, float skin_lobe,
                       inout float rough, inout vec3 f0, inout vec3 f90)
@@ -191,9 +319,10 @@ void hum_fold_surface(float coat, float nap, float skin_lobe,
     }
     if (skin_lobe > 0.001)
     {
-        // Soft warm subsurface grazing roll-off (matches r6/shader.py skinLobe).
+        // Physical skin SSS is evaluated in diffuse radiance (lt2_pt_skin_sss.glsl):
+        // conserve combined specular energy with clean dielectric Fresnel (F0 = 0.028, F90 = 1.0).
         float sw = clamp(skin_lobe, 0.0, 1.0);
-        f90 = mix(f90, vec3(0.76, 0.56, 0.44), sw * 0.65);
+        f90 = mix(f90, vec3(1.0), sw);
     }
 }
 
@@ -210,20 +339,26 @@ vec3 hum_anchor_albedo(vec3 study_lin, vec3 raw_diff, float raw_preserve)
     return mix(lifted * mod_l, raw_diff, clamp(raw_preserve, 0.0, 1.0));
 }
 
-// Shared satin human skin evaluator (hands, forearms, faces — 100% preserves retail tone).
-void hum_eval_skin(vec3 raw_diff, float age, float grit, vec3 pores_g, vec3 fiber_g,
+// Shared physical human skin evaluator (face, ears, hands — 100% preserves retail tone).
+// Astra Asset Handoff Spec §3 starting physical values:
+//   - dielectric F0 = 0.028, F90 = 1.0 (energy-conserving dielectric Fresnel)
+//   - perceptual roughness centered at 0.48 ([0.44, 0.54] gentle pore/age variation)
+//   - non-skin features inside face charts (hair/eyebrows/straps) smoothly keep matte neutral PBR
+void hum_eval_skin(vec3 raw_diff, float skin_cov, float age, float grit, vec3 pores_g, vec3 fiber_g,
                    int quality,
                    out vec3 albedo, out float rough, out vec3 f0, out float skin_lobe, out vec2 slope_tb)
 {
     // Preserve 100% of Halo's retail skin pigment (Sgt. Johnson, fair/tan/olive Marines, Crewmen, Pilot).
+    float sc = clamp(skin_cov, 0.0, 1.0);
     vec3 skin_base = max(raw_diff, vec3(0.012, 0.006, 0.004));
-    float flush = 0.055 * age + 0.048 * grit;
-    albedo = skin_base * (1.0 + flush);
-    albedo += vec3(0.008, 0.002, 0.001) * clamp(flush + 0.04, 0.0, 0.12);
-    rough = clamp(0.535 + 0.042 * grit + 0.025 * age, 0.44, 0.68);
-    f0 = vec3(0.028, 0.027, 0.026);
-    skin_lobe = 0.56;
-    slope_tb = (quality >= 2) ? (pores_g.yz * 0.024 + fiber_g.yz * 0.016) : vec2(0.0);
+    float flush = (0.032 * age + 0.028 * grit) * sc;
+    albedo = mix(raw_diff, skin_base * (1.0 + flush), sc);
+    float skin_r = clamp(0.48 + 0.025 * grit + 0.015 * age, 0.44, 0.54);
+    float non_skin_r = clamp(0.68 + 0.040 * grit, 0.58, 0.78);
+    rough = mix(non_skin_r, skin_r, sc);
+    f0 = mix(vec3(0.032), vec3(0.028), sc);
+    skin_lobe = sc;
+    slope_tb = (quality >= 2) ? ((pores_g.yz * 0.024 + fiber_g.yz * 0.016) * mix(0.65, 1.0, sc)) : vec2(0.0);
 }
 
 // Shared combat / flight boot evaluator (UV-space outsole vs scuffed blue-black leather upper).
@@ -333,6 +468,8 @@ void hum_eval_armor(vec2 q, vec2 fw_q, vec3 coat_col, vec3 raw_diff,
 }
 
 // ---------- Main unified UNSC Human R6 / Crew-R4 / Pilot-R4 PBR entry point
+// Returns continuous skin SSS coverage [0, 1] in `out_skin_sss` (0.0 on eyes, teeth, hair,
+// gloves, cloth, visor, armor; continuous [0, 1] on face, ears, and hands).
 void human_pbr_eval(
     int part_profile,
     int quality,
@@ -340,8 +477,10 @@ void human_pbr_eval(
     vec3 raw_diffuse, vec3 base_srgb, vec3 mp_mask, vec3 in_emission,
     vec3 face_n, vec3 base_n, vec3 grad_u, vec3 grad_v,
     out vec3 out_diffuse, out vec3 out_emission, out vec3 out_normal,
-    out float out_roughness, out vec3 out_f0, out vec3 out_f90)
+    out float out_roughness, out vec3 out_f0, out vec3 out_f90,
+    out float out_skin_sss)
 {
+    out_skin_sss = 0.0;
     vec3 fn = (dot(face_n, face_n) > 1.0e-8) ? normalize(face_n) : vec3(0.0, 0.0, 1.0);
     vec3 n = (dot(base_n, base_n) > 1.0e-8) ? normalize(base_n) : fn;
     if (dot(n, fn) < 0.0)
@@ -362,6 +501,7 @@ void human_pbr_eval(
         out_roughness = 0.14;
         out_f0 = vec3(0.042);
         out_f90 = vec3(0.96);
+        out_skin_sss = 0.0;
         return;
     }
     if (part_profile == HUMAN_PROF_TEETH)
@@ -372,12 +512,14 @@ void human_pbr_eval(
         out_roughness = 0.24;
         out_f0 = vec3(0.045);
         out_f90 = vec3(0.92);
+        out_skin_sss = 0.0;
         return;
     }
     if (part_profile == HUMAN_PROF_FACE)
     {
         vec2 fq = aUV * 512.0;
         vec2 fw_q = fw_uv * 512.0;
+        float skin_cov = human_skin_sss_mask(HUMAN_PROF_FACE, aUV, base_srgb);
         float age = hum_vnoise(fq * 0.035 + vec2(4.1, 9.3), fw_q * 0.035);
         float grit = hum_vnoise(fq * 0.35 + vec2(17.2, 3.8), fw_q * 0.35);
         vec3 pores_g = (quality >= 2) ? hum_vnoise_g(fq * 1.45 + vec2(29.1, 11.4), fw_q * 1.45) : vec3(0.0);
@@ -385,8 +527,8 @@ void human_pbr_eval(
         vec3 albedo, f0;
         float rough, skin_lobe;
         vec2 slope_tb;
-        hum_eval_skin(raw_diff, age, grit, pores_g, fiber_g, quality, albedo, rough, f0, skin_lobe, slope_tb);
-        vec3 f90 = vec3(0.80);
+        hum_eval_skin(raw_diff, skin_cov, age, grit, pores_g, fiber_g, quality, albedo, rough, f0, skin_lobe, slope_tb);
+        vec3 f90 = vec3(0.84);
         hum_fold_surface(0.0, 0.0, skin_lobe, rough, f0, f90);
         vec3 out_n = n;
         if (quality >= 2 && dot(slope_tb, slope_tb) > 1.0e-8)
@@ -407,6 +549,7 @@ void human_pbr_eval(
         out_roughness = clamp(rough, 0.08, 0.96);
         out_f0 = clamp(f0, vec3(0.0), vec3(1.0));
         out_f90 = clamp(f90, vec3(0.0), vec3(1.0));
+        out_skin_sss = skin_cov;
         return;
     }
 
@@ -543,7 +686,9 @@ void human_pbr_eval(
 
         if (is_skin)
         {
-            hum_eval_skin(raw_diff, age, grit, pores_g, fiber_g, quality, albedo, rough, f0, skin_lobe, slope_tb);
+            float skin_cov = human_skin_sss_mask(HUMAN_PROF_MARINE_ARMS, aUV, base_srgb);
+            hum_eval_skin(raw_diff, skin_cov, age, grit, pores_g, fiber_g, quality, albedo, rough, f0, skin_lobe, slope_tb);
+            out_skin_sss = skin_cov;
         }
         else if (is_suit)
         {
@@ -759,7 +904,9 @@ void human_pbr_eval(
 
         if (is_skin)
         {
-            hum_eval_skin(raw_diff, age, grit, pores_g, fiber_g, quality, albedo, rough, f0, skin_lobe, slope_tb);
+            float skin_cov = human_skin_sss_mask(HUMAN_PROF_FIELD_BODY, aUV, base_srgb);
+            hum_eval_skin(raw_diff, skin_cov, age, grit, pores_g, fiber_g, quality, albedo, rough, f0, skin_lobe, slope_tb);
+            out_skin_sss = skin_cov;
         }
         else if (is_boot)
         {
@@ -895,7 +1042,9 @@ void human_pbr_eval(
 
         if (is_palm)
         {
-            hum_eval_skin(raw_diff, age, grit, pores_g, fiber_g, quality, albedo, rough, f0, skin_lobe, slope_tb);
+            float skin_cov = human_skin_sss_mask(HUMAN_PROF_CREW_BODY, aUV, base_srgb);
+            hum_eval_skin(raw_diff, skin_cov, age, grit, pores_g, fiber_g, quality, albedo, rough, f0, skin_lobe, slope_tb);
+            out_skin_sss = skin_cov;
         }
         else if (is_boot)
         {
@@ -1049,7 +1198,9 @@ void human_pbr_eval(
 
         if (is_face)
         {
-            hum_eval_skin(raw_diff, age, grit, pores_g, fiber_g, quality, albedo, rough, f0, skin_lobe, slope_tb);
+            float skin_cov = human_skin_sss_mask(HUMAN_PROF_PILOT_BODY, aUV, base_srgb);
+            hum_eval_skin(raw_diff, skin_cov, age, grit, pores_g, fiber_g, quality, albedo, rough, f0, skin_lobe, slope_tb);
+            out_skin_sss = skin_cov;
         }
         else if (is_visor)
         {
@@ -1235,6 +1386,24 @@ void human_pbr_eval(
     out_f90 = clamp(f90, vec3(0.0), vec3(1.0));
 }
 
+// Backward-compatible 19-parameter overload (discards out_skin_sss).
+void human_pbr_eval(
+    int part_profile,
+    int quality,
+    vec2 uv, vec2 duv_dx, vec2 duv_dy,
+    vec3 raw_diffuse, vec3 base_srgb, vec3 mp_mask, vec3 in_emission,
+    vec3 face_n, vec3 base_n, vec3 grad_u, vec3 grad_v,
+    out vec3 out_diffuse, out vec3 out_emission, out vec3 out_normal,
+    out float out_roughness, out vec3 out_f0, out vec3 out_f90)
+{
+    float unused_skin_sss;
+    human_pbr_eval(part_profile, quality, uv, duv_dx, duv_dy,
+        raw_diffuse, base_srgb, mp_mask, in_emission,
+        face_n, base_n, grad_u, grad_v,
+        out_diffuse, out_emission, out_normal,
+        out_roughness, out_f0, out_f90, unused_skin_sss);
+}
+
 // ---------- Pillar #1B Fast Baked-Texture Path (2-tap Toksvig-filtered ORM + Normal)
 // Consumes Track 4 load-time baked Human normal/ORM maps (lt2_surface_bake_human.comp +
 // lt2_surface_mip_toksvig.comp). Keeps close-up micro-weave & pores crisp at < 6 m in
@@ -1262,19 +1431,21 @@ vec2 human_closeup_micro_slope(int part_profile, vec2 aUV, vec2 fw_uv, float clo
 }
 
 void human_pbr_eval_from_maps(
-    vec4 baked_orm, vec3 baked_n_world,
+    vec4 baked_orm, vec3 baked_n_world, float baked_skin_cov,
     int part_profile, int quality, float cam_dist,
     vec2 uv, vec2 duv_dx, vec2 duv_dy,
     vec3 raw_diffuse, vec3 in_emission,
     vec3 face_n, vec3 grad_u, vec3 grad_v,
     out vec3 out_diffuse, out vec3 out_emission, out vec3 out_normal,
-    out float out_roughness, out vec3 out_f0, out vec3 out_f90)
+    out float out_roughness, out vec3 out_f0, out vec3 out_f90,
+    out float out_skin_sss)
 {
     vec3 fn = (dot(face_n, face_n) > 1.0e-8) ? normalize(face_n) : vec3(0.0, 0.0, 1.0);
     vec3 n = (dot(baked_n_world, baked_n_world) > 1.0e-8) ? normalize(baked_n_world) : fn;
     if (dot(n, fn) < 0.0)
         n = fn;
 
+    float skin_cov = clamp(baked_skin_cov, 0.0, 1.0);
     float ao = clamp(baked_orm.r, 0.08, 1.0);
     float rough = clamp(baked_orm.g, 0.06, 0.95);
     float metal = clamp(baked_orm.b, 0.0, 1.0);
@@ -1286,6 +1457,12 @@ void human_pbr_eval_from_maps(
     float smooth_diel = 1.0 - smoothstep(0.16, 0.50, rough);
     vec3 diel_f0 = mix(vec3(0.020, 0.022, 0.025), vec3(0.036, 0.040, 0.044), smooth_diel);
     vec3 diel_f90 = mix(vec3(0.14, 0.15, 0.17), vec3(0.92, 0.94, 0.96), smooth_diel);
+    // Astra §3 physical skin dielectric Fresnel (F0 = 0.028, F90 = 1.0, specular energy conserved)
+    if (skin_cov > 0.001)
+    {
+        diel_f0 = mix(diel_f0, vec3(0.028), skin_cov);
+        diel_f90 = mix(diel_f90, vec3(1.0), skin_cov);
+    }
     float base_max = max(base_col.r, max(base_col.g, base_col.b));
     float base_min = min(base_col.r, min(base_col.g, base_col.b));
     float chroma = base_max - base_min;
@@ -1326,6 +1503,23 @@ void human_pbr_eval_from_maps(
     out_roughness = rough;
     out_f0 = clamp(mix(diel_f0, metal_f0, metal * metal) * spec_ao, vec3(0.0), vec3(1.0));
     out_f90 = clamp(mix(diel_f90, metal_graz, metal_w) * graz_ao, vec3(0.0), vec3(1.0));
+    out_skin_sss = skin_cov;
+}
+
+void human_pbr_eval_from_maps(
+    vec4 baked_orm, vec3 baked_n_world,
+    int part_profile, int quality, float cam_dist,
+    vec2 uv, vec2 duv_dx, vec2 duv_dy,
+    vec3 raw_diffuse, vec3 in_emission,
+    vec3 face_n, vec3 grad_u, vec3 grad_v,
+    out vec3 out_diffuse, out vec3 out_emission, out vec3 out_normal,
+    out float out_roughness, out vec3 out_f0, out vec3 out_f90)
+{
+    float skin_cov = human_skin_sss_mask(part_profile, uv, pow(clamp(raw_diffuse, vec3(0.0), vec3(1.0)), vec3(1.0 / 2.2)));
+    float unused_skin_sss;
+    human_pbr_eval_from_maps(baked_orm, baked_n_world, skin_cov, part_profile, quality, cam_dist,
+        uv, duv_dx, duv_dy, raw_diffuse, in_emission, face_n, grad_u, grad_v,
+        out_diffuse, out_emission, out_normal, out_roughness, out_f0, out_f90, unused_skin_sss);
 }
 
 #ifdef HIT_TEXTURES
@@ -1336,23 +1530,41 @@ bool human_pbr_eval_baked(
     vec3 raw_diffuse, vec3 in_emission,
     vec3 face_n, vec3 grad_u, vec3 grad_v, mat3 tbn,
     out vec3 out_diffuse, out vec3 out_emission, out vec3 out_normal,
-    out float out_roughness, out vec3 out_f0, out vec3 out_f90)
+    out float out_roughness, out vec3 out_f0, out vec3 out_f90,
+    out float out_skin_sss)
 {
+    out_skin_sss = 0.0;
     if (norm_slot == 0u || orm_slot == 0u || norm_slot >= HIT_TEXTURES || orm_slot >= HIT_TEXTURES)
         return false;
     vec4 baked_orm = textureGrad(hit_textures[nonuniformEXT(orm_slot)], uv, duv_dx, duv_dy);
+    vec4 n_tex = textureGrad(hit_textures[nonuniformEXT(norm_slot)], uv, duv_dx, duv_dy);
+    float baked_skin_cov = clamp(n_tex.a, 0.0, 1.0);
     vec3 baked_n = face_n;
     if (quality >= 2 || cam_dist < 18.0)
     {
-        vec3 n_rgb = textureGrad(hit_textures[nonuniformEXT(norm_slot)], uv, duv_dx, duv_dy).rgb;
-        vec3 t = (n_rgb * 255.0 - vec3(128.0)) / vec3(127.0);
+        vec3 t = (n_tex.rgb * 255.0 - vec3(128.0)) / vec3(127.0);
         vec3 p = tbn[0] * t.x - tbn[1] * t.y + tbn[2] * max(t.z, 0.001);
         baked_n = dot(p, p) > 1.0e-8 ? normalize(p) : face_n;
     }
-    human_pbr_eval_from_maps(baked_orm, baked_n, part_profile, quality, cam_dist,
+    human_pbr_eval_from_maps(baked_orm, baked_n, baked_skin_cov, part_profile, quality, cam_dist,
         uv, duv_dx, duv_dy, raw_diffuse, in_emission, face_n, grad_u, grad_v,
-        out_diffuse, out_emission, out_normal, out_roughness, out_f0, out_f90);
+        out_diffuse, out_emission, out_normal, out_roughness, out_f0, out_f90, out_skin_sss);
     return true;
+}
+
+bool human_pbr_eval_baked(
+    uint norm_slot, uint orm_slot,
+    int part_profile, int quality, float cam_dist,
+    vec2 uv, vec2 duv_dx, vec2 duv_dy,
+    vec3 raw_diffuse, vec3 in_emission,
+    vec3 face_n, vec3 grad_u, vec3 grad_v, mat3 tbn,
+    out vec3 out_diffuse, out vec3 out_emission, out vec3 out_normal,
+    out float out_roughness, out vec3 out_f0, out vec3 out_f90)
+{
+    float unused_skin_sss;
+    return human_pbr_eval_baked(norm_slot, orm_slot, part_profile, quality, cam_dist,
+        uv, duv_dx, duv_dy, raw_diffuse, in_emission, face_n, grad_u, grad_v, tbn,
+        out_diffuse, out_emission, out_normal, out_roughness, out_f0, out_f90, unused_skin_sss);
 }
 #endif
 

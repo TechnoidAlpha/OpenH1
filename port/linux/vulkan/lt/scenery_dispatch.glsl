@@ -246,7 +246,8 @@ struct ScenerySurfaceIn
     bool has_synth_pbr;   // true when Track 4 synth PBR maps are bound
     bool is_fp;           // true for first-person weapon viewmodels
     bool is_secondary;    // true in RT secondary hit shading (wf_shade_model / ser_model)
-    bool foliage_in;      // incoming foliage flag (OR'd with flora leaf translucency)
+    bool foliage_in;      // incoming foliage flag (leaf tissue only)
+    float foliage_trans_in; // incoming Astra species transmitted diffuse share [0.0..0.50] (0.0 for non-foliage)
     vec3 world_pos;
     vec3 local_pos;
     vec3 local_geo_n;
@@ -294,6 +295,8 @@ struct ScenerySurfaceOut
     vec3 f0;
     vec3 f90;
     bool foliage;
+    float foliage_trans;  // energy-conserving transmitted diffuse share [0.0..0.50] (0.0 for non-foliage)
+    float skin_sss;       // continuous human skin SSS coverage [0.0..1.0] (0.0 for non-skin)
     bool disable_toksvig;
 };
 
@@ -321,7 +324,11 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
     o.roughness = s.roughness;
     o.f0 = s.specular;
     o.f90 = s.grazing;
-    o.foliage = s.foliage_in;
+    // Only leaf tissue (PT_MAT_SCENERY_FAMILY_FLORA_LEAF) emits foliage transmission;
+    // bark, stems, trunks, rocks, weapons, vehicles, and actors stay strictly opaque.
+    o.foliage = false;
+    o.foliage_trans = 0.0;
+    o.skin_sss = 0.0;
     o.disable_toksvig = false;
 
 #ifdef SCENERY_DISPATCH_HAS_TERRAIN
@@ -338,6 +345,8 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
         flora_bark_eval(s.quality, s.sc_prof, s.world_pos, s.face_n, s.shaded_n,
             s.eye_pos, s.raw_diffuse, s.px,
             o.diffuse, o.normal, o.roughness, o.f0, o.f90);
+        o.foliage = false;
+        o.foliage_trans = 0.0;
         o.disable_toksvig = true;
         return true;
     }
@@ -347,7 +356,17 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
         flora_leaf_eval(s.quality, s.sc_prof, s.world_pos, s.face_n, s.shaded_n,
             s.eye_pos, s.raw_diffuse, s.px,
             o.diffuse, o.normal, o.roughness, o.f0, o.f90, fl_tr);
-        o.foliage = s.foliage_in || (fl_tr > 0.05);
+        // Preserve flora_leaf_eval's per-texel tissue/snow-powder attenuation [0..1] while
+        // anchoring nominal species transmission to Astra's exact energy-conserving shares
+        // from PbrMatCold.clearcoat_or_trans (0.24 grass, 0.16 shrub/fern/leafy, 0.12 palm, 0.06 pine).
+        float legacy_base = (s.sc_prof == 3) ? 0.14 : 0.32;
+        float tissue_mod = clamp(fl_tr / legacy_base, 0.0, 1.0);
+        float species_trans = (s.foliage_trans_in > 0.001)
+            ? clamp(s.foliage_trans_in, 0.0, 0.50)
+            : ((s.sc_prof == 3) ? 0.06 : 0.16);
+        float eff_trans = clamp(species_trans * tissue_mod, 0.0, 0.50);
+        o.foliage = eff_trans > 0.005;
+        o.foliage_trans = o.foliage ? eff_trans : 0.0;
         o.disable_toksvig = true;
         return true;
     }
@@ -484,7 +503,7 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
         human_pbr_eval(s.sc_prof, s.quality, s.uv, s.dux, s.duy,
             s.raw_diffuse, hm_b0, hm_b2, s.emission,
             s.face_n, s.shaded_n, grad_u, grad_v,
-            o.diffuse, o.emission, o.normal, o.roughness, o.f0, o.f90);
+            o.diffuse, o.emission, o.normal, o.roughness, o.f0, o.f90, o.skin_sss);
         return true;
     }
 #endif
@@ -785,6 +804,7 @@ void scenery_dispatch_secondary(
     s.is_fp = false;
     s.is_secondary = true;
     s.foliage_in = foliage;
+    s.foliage_trans_in = foliage ? 0.16 : 0.0;
     s.world_pos = world_pos;
     s.local_pos = vec3(0.0);
     s.local_geo_n = face_n;

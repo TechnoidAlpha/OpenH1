@@ -10,6 +10,8 @@
 //     and updating LT2_IMAGE_FINAL's left half. Spatial winners never become temporal inputs.
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #define WF_HAVE_FP16 1
 #define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
@@ -24,6 +26,7 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 
 #include "lt2_pt_wf_compose.glsl"
+#include "lt2_pt_skin_sss.glsl"
 
 // Each accepted tap contributes one pairwise MIS estimate. Split the
 // center's sample count over the requested taps, then average the accepted
@@ -78,83 +81,111 @@ void main()
 
     bool playable = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
     uvec2 swz_wg = wf_swizzle_wg(gl_WorkGroupID.xy, gl_NumWorkGroups.xy);
-    ivec2 pixel = ivec2(swz_wg * gl_WorkGroupSize.xy + gl_LocalInvocationID.xy) + pass.rectangle.xy;
-    if (any(greaterThanEqual(pixel, pass.rectangle.zw)))
-        return;
+    ivec2 local_xy = ivec2(gl_LocalInvocationID.xy);
+    uint lid = gl_LocalInvocationIndex;
+    ivec2 pixel = ivec2(swz_wg * gl_WorkGroupSize.xy) + local_xy + pass.rectangle.xy;
+    bool in_rect = all(lessThan(pixel, pass.rectangle.zw));
 
-    uvec4 spec_pos_raw = uvec4(0u);
-    bool spec_elig = false;
-    bool gi_elig = false;
-    if (spec_on)
-    {
-        spec_pos_raw = lt2_fetch_uint(WF_IMG_SPEC_RES_POS_CURR, pixel);
-        spec_elig = (spec_pos_raw.w & WF_RES_ELIGIBLE_BIT) != 0u;
-    }
-    if (gi_on)
-    {
-        uvec4 gi_meta = lt2_fetch_uint(WF_IMG_GI_RES_POS_CURR, pixel);
-        gi_elig = (gi_meta.w & WF_RES_ELIGIBLE_BIT) != 0u;
-    }
-    if (!spec_elig && !gi_elig)
-    {
-        if (compose_out)
-        {
-            vec4 albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, pixel);
-            uvec4 words = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, pixel);
-            if (albedo.a < 0.5 || words.z == 0u)
-                wf_compose_sky(pixel, compose_clear, compose_air, rr_target);
-            else
-            {
-                vec3 d_rgb = lt2_fetch(LT2_IMAGE_FINAL, pixel).rgb;
-                vec3 s_rgb = lt2_fetch(LT2_IMAGE_FINAL, pixel + ivec2(pass.size.x, 0)).rgb;
-                wf_compose_opaque(pixel, words, albedo.rgb, d_rgb, s_rgb, compose_air, rr_target);
-            }
-        }
-        return;
-    }
-
-    PtVertex v;
+    bool present = false;
     uvec4 words = uvec4(0u), guide = uvec4(0u), surf0 = uvec4(0u);
-    if (!wf_primary_vertex_cached(pixel, v, words, guide, surf0))
-    {
-        if (compose_out)
-            wf_compose_sky(pixel, compose_clear, compose_air, rr_target);
-        return;
-    }
-    float depth0 = uintBitsToFloat(words.z);
-    bool center_fp = lt2_first_person(v.owner);
-    float max_rel_dz = 0.0;
-
-    // Neighbor depth gradient computed ONCE for both Glossy and GI adaptive search radii.
-    if (pixel.x + 1 < pass.rectangle.z)
-    {
-        uvec4 sx = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, pixel + ivec2(1, 0));
-        float dx_d = uintBitsToFloat(sx.z);
-        if (dx_d > 0.0 && sx.w == v.owner)
-            max_rel_dz = max(max_rel_dz, abs(dx_d - depth0) / max(depth0, 0.001));
-        else
-            max_rel_dz = 1.0;
-    }
-    if (pixel.y + 1 < pass.rectangle.w)
-    {
-        uvec4 sy = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, pixel + ivec2(0, 1));
-        float dy_d = uintBitsToFloat(sy.z);
-        if (dy_d > 0.0 && sy.w == v.owner)
-            max_rel_dz = max(max_rel_dz, abs(dy_d - depth0) / max(depth0, 0.001));
-        else
-            max_rel_dz = 1.0;
-    }
-
-    float r2_rot = fract(0.7548776662 * float(pixel.x) + 0.5698402910 * float(pixel.y) +
-        0.6180339887 * float(own.seed.x & 1023u));
-    float base_angle = r2_rot * (2.0 * LT2_BAKE_PI);
-
+    float depth0 = 0.0;
+    vec3 sss_n = vec3(0.0, 0.0, 1.0);
+    uint sss_owner = 0u;
+    bool sss_foliage = false;
+    vec4 albedo = vec4(0.0);
+    bool have_albedo = false;
+    vec3 composed_diff = vec3(0.0);
+    vec3 gi_irrad_added = vec3(0.0);
+    float final_d_a = 0.0;
+    bool write_final_d = false;
     f16vec3 spec_fp_out = f16vec3(0.0);
     bool have_spec_fp = false;
-    float hit_dist = 0.0;
 
-    // ---------- Pass 1: ReSTIR Glossy Spatial Reuse + Visibility Validation
-    if (spec_elig)
+    if (in_rect)
+    {
+        uvec4 spec_pos_raw = uvec4(0u);
+        bool spec_elig = false;
+        bool gi_elig = false;
+        if (spec_on)
+        {
+            spec_pos_raw = lt2_fetch_uint(WF_IMG_SPEC_RES_POS_CURR, pixel);
+            spec_elig = (spec_pos_raw.w & WF_RES_ELIGIBLE_BIT) != 0u;
+        }
+        if (gi_on)
+        {
+            uvec4 gi_meta = lt2_fetch_uint(WF_IMG_GI_RES_POS_CURR, pixel);
+            gi_elig = (gi_meta.w & WF_RES_ELIGIBLE_BIT) != 0u;
+        }
+
+        if (!spec_elig && !gi_elig)
+        {
+            surf0 = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, pixel);
+            words = surf0;
+            depth0 = uintBitsToFloat(surf0.z);
+            if (surf0.z != 0u && depth0 > 0.0 && !isnan(depth0) && !isinf(depth0))
+            {
+                present = true;
+                sss_owner = surf0.w;
+                sss_n = wf_unpack_bump16(surf0.y >> 16u);
+                if ((surf0.y & WF_SURF_FLAG_HAS_MAT) != 0u)
+                    sss_foliage = (lt2_fetch_uint(WF_IMG_PT_MAT, pixel).y & (1u << 30u)) != 0u;
+                if (compose_out || (sss_owner != 0u && !sss_foliage))
+                {
+                    albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, pixel);
+                    have_albedo = true;
+                }
+                if (have_albedo && albedo.a < 0.5)
+                {
+                    present = false;
+                }
+                else if (compose_out || (have_albedo && sss_decode_skin_mask(albedo, sss_foliage) > 0.001))
+                {
+                    vec4 fd = lt2_fetch(LT2_IMAGE_FINAL, pixel);
+                    composed_diff = max(fd.rgb, vec3(0.0));
+                    final_d_a = fd.a;
+                }
+            }
+        }
+        else
+        {
+            PtVertex v;
+            if (wf_primary_vertex_cached(pixel, v, words, guide, surf0))
+            {
+                present = true;
+                depth0 = uintBitsToFloat(words.z);
+                sss_n = v.n;
+                sss_owner = v.owner;
+                sss_foliage = v.foliage;
+                bool center_fp = lt2_first_person(v.owner);
+                float max_rel_dz = 0.0;
+
+                // Neighbor depth gradient computed ONCE for both Glossy and GI adaptive search radii.
+                if (pixel.x + 1 < pass.rectangle.z)
+                {
+                    uvec4 sx = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, pixel + ivec2(1, 0));
+                    float dx_d = uintBitsToFloat(sx.z);
+                    if (dx_d > 0.0 && sx.w == v.owner)
+                        max_rel_dz = max(max_rel_dz, abs(dx_d - depth0) / max(depth0, 0.001));
+                    else
+                        max_rel_dz = 1.0;
+                }
+                if (pixel.y + 1 < pass.rectangle.w)
+                {
+                    uvec4 sy = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, pixel + ivec2(0, 1));
+                    float dy_d = uintBitsToFloat(sy.z);
+                    if (dy_d > 0.0 && sy.w == v.owner)
+                        max_rel_dz = max(max_rel_dz, abs(dy_d - depth0) / max(depth0, 0.001));
+                    else
+                        max_rel_dz = 1.0;
+                }
+
+                float r2_rot = fract(0.7548776662 * float(pixel.x) + 0.5698402910 * float(pixel.y) +
+                    0.6180339887 * float(own.seed.x & 1023u));
+                float base_angle = r2_rot * (2.0 * LT2_BAKE_PI);
+                float hit_dist = 0.0;
+
+                // ---------- Pass 1: ReSTIR Glossy Spatial Reuse + Visibility Validation
+                if (spec_elig)
     {
         vec4 c_pos;
         vec3 c_ns_f, c_L_f;
@@ -418,29 +449,14 @@ void main()
         else if (hit_dist > 0.0 && !gi_elig && (own.seed.w & WF_FLAG_RR) != 0u)
         {
             vec4 d = lt2_fetch(LT2_IMAGE_FINAL, pixel);
-            imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(d.rgb, hit_dist / LT2_PT_RR_HIT_SCALE));
+            composed_diff = max(d.rgb, vec3(0.0));
+            final_d_a = hit_dist / LT2_PT_RR_HIT_SCALE;
+            write_final_d = true;
         }
-    }
-
-    if (!gi_elig)
-    {
-        if (compose_out)
-        {
-            vec4 albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, pixel);
-            if (albedo.a < 0.5)
-                wf_compose_sky(pixel, compose_clear, compose_air, rr_target);
-            else
-            {
-                vec3 d_rgb = lt2_fetch(LT2_IMAGE_FINAL, pixel).rgb;
-                vec3 s_rgb = have_spec_fp ? vec3(spec_fp_out) : lt2_fetch(LT2_IMAGE_FINAL, pixel + ivec2(pass.size.x, 0)).rgb;
-                wf_compose_opaque(pixel, words, albedo.rgb, d_rgb, s_rgb, compose_air, rr_target);
-            }
-        }
-        return;
     }
 
     // ---------- Pass 2: ReSTIR GI Spatial Reuse + Visibility Validation
-    vec3 composed_diff = vec3(0.0);
+    if (gi_elig)
     {
         vec4 c_pos;
         vec3 c_ns_f, c_L_f;
@@ -676,18 +692,54 @@ void main()
         if (hit_dist > 0.0 && (own.seed.w & (WF_FLAG_RR | WF_FLAG_RR_GUIDES)) == WF_FLAG_RR)
             final_d.a = hit_dist / LT2_PT_RR_HIT_SCALE;
         composed_diff = max(diffuse, vec3(0.0));
-        imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(composed_diff, final_d.a));
+        gi_irrad_added = gi_irrad;
+        final_d_a = final_d.a;
+        write_final_d = true;
     }
+
+                if (compose_out || (sss_owner != 0u && !sss_foliage))
+                {
+                    albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, pixel);
+                    have_albedo = true;
+                }
+                if (!gi_elig && !write_final_d &&
+                    (compose_out || (have_albedo && sss_decode_skin_mask(albedo, sss_foliage) > 0.001)))
+                {
+                    vec4 fd = lt2_fetch(LT2_IMAGE_FINAL, pixel);
+                    composed_diff = max(fd.rgb, vec3(0.0));
+                    final_d_a = fd.a;
+                }
+            }
+        }
+    }
+
+    // Wave 12B: Zero-VRAM LDS Bilateral Burley Diffusion for Human Skin SSS (diffuse radiance
+    // only; specular 100% untouched; 0.00 ms fast skip on non-skin workgroups; uniform control flow).
+    float my_skin = (in_rect && present && have_albedo) ? sss_decode_skin_mask(albedo, sss_foliage) : 0.0;
+    bool border_prim_rad = (own.seed.w & WF_FLAG_PRIM_RAD) != 0u;
+    vec3 sss_diff = sss_apply_tile(pixel, local_xy, lid, in_rect && present,
+        my_skin, albedo, composed_diff, gi_irrad_added, depth0, sss_owner, sss_n, border_prim_rad);
+    if (my_skin > 0.001)
+    {
+        composed_diff = sss_diff;
+        write_final_d = true;
+    }
+
+    if (!in_rect)
+        return;
+
+    if (write_final_d && present)
+        imageStore(lt2_float_out[LT2_IMAGE_FINAL], pixel, vec4(composed_diff, final_d_a));
 
     if (compose_out)
     {
-        vec4 albedo = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, pixel);
-        if (albedo.a < 0.5)
+        if (!present || albedo.a < 0.5)
             wf_compose_sky(pixel, compose_clear, compose_air, rr_target);
         else
         {
             vec3 s_rgb = have_spec_fp ? vec3(spec_fp_out) : lt2_fetch(LT2_IMAGE_FINAL, pixel + ivec2(pass.size.x, 0)).rgb;
-            wf_compose_opaque(pixel, words, albedo.rgb, composed_diff, s_rgb, compose_air, rr_target);
+            bool has_em = albedo.a > 0.875;
+            wf_compose_opaque_em(pixel, words, albedo.rgb, composed_diff, s_rgb, compose_air, rr_target, has_em);
         }
     }
 }
