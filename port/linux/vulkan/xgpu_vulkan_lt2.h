@@ -646,7 +646,7 @@ struct xgpu_vulkan_lt2_light
 	float axis[4];       /* a spot's or panel's axis; w the shape (LT2_LIGHT_*) */
 	float extent[4];     /* the emitter's size (a disk's radius, a panel's halves) */
 };
-enum { LT2_LIGHT_POINT, LT2_LIGHT_SPOT, LT2_LIGHT_PANEL, LT2_LIGHT_SUN, LT2_LIGHT_LINE };
+enum { LT2_LIGHT_POINT, LT2_LIGHT_SPOT, LT2_LIGHT_PANEL, LT2_LIGHT_SUN, LT2_LIGHT_LINE, LT2_LIGHT_RECTANGLE, LT2_LIGHT_CAPSULE };
 int xgpu_vulkan_lt2_lights_still(const struct xgpu_vulkan_lt2_light **lights);
 /* whether the still set is whole: no light of the last list waiting for its
 gel's texture to come into the scene (lane C's bake begins once it is,

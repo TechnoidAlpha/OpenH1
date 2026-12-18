@@ -45,6 +45,15 @@ struct Lt2Light
 // a long glow (a beam, a column: xgpu_vulkan_lt2_lights_grid.c's lt2_lamps): its power spread evenly along a segment,
 // its middle +- extent.z along axis, no gel. Its range (position.w) from the segment, as every distance of it is
 #define LT2_LIGHT_LINE 4
+// physical finite-area emitters (docs/asset-handoff-spec.md §5):
+// - RECTANGLE: forward (axis.xyz) = unit emission normal, m.left = long axis, m.up = short axis,
+//   extent.x = half_width, extent.z = strip_half_len (extent.y == 0, no gel),
+//   extent.w / colour.w = optional inner / outer cone cosines (-1 none).
+// - CAPSULE: m.left = long axis, axis.xyz = optional emission normal (0 omnidirectional),
+//   m.up = short axis, extent.x = tube radius, extent.z = strip_half_len (extent.y == 0),
+//   extent.w / colour.w = optional inner / outer cone cosines (-1 none).
+#define LT2_LIGHT_RECTANGLE 5
+#define LT2_LIGHT_CAPSULE 6
 
 // the rest of a light's row (texels 4 to 7)
 struct Lt2LightMore
@@ -84,6 +93,8 @@ struct Lt2LightMore
 // (bit 4096u is LT2_LIGHT_FLAG_STILL_COPY in lt2_pt.comp / lt2_pt_wf_common.glsl)
 // (sky directional light with a lens_flare tag in Halo's .sky: XGPU_LT_LIGHT_SUN_FLARE)
 #define LT2_LIGHT_FLAG_SUN_FLARE 8192u
+// (xgpu_vulkan_lt2_lights_grid.h's LT2_LIGHT_AREA_MRP: optional Karis MRP GGX comparison mode, HALO_PT_AREA_MRP=1)
+#define LT2_LIGHT_FLAG_AREA_MRP 16384u
 #include "lt2_light_gain.h"
 
 // (xgpu_vulkan_lt2_lights_grid.h's: the still lights' rows after the suns', as many as there are, the changing
@@ -365,6 +376,27 @@ vec3 lt2_light_nearest(Lt2Light l, vec3 p)
     return l.position.xyz + l.axis.xyz * clamp(dot(p - l.position.xyz, l.axis.xyz), -l.extent.z, l.extent.z);
 }
 
+// exact nearest point on any finite-area emitter (rectangle, capsule, line) using its full frame
+vec3 lt2_light_nearest(Lt2Light l, Lt2LightMore m, vec3 p)
+{
+    int shape = int(l.axis.w + 0.5);
+    if (shape == LT2_LIGHT_LINE)
+        return l.position.xyz + l.axis.xyz * clamp(dot(p - l.position.xyz, l.axis.xyz), -l.extent.z, l.extent.z);
+    if (shape == LT2_LIGHT_RECTANGLE)
+    {
+        vec3 d = p - l.position.xyz;
+        float sx = clamp(dot(d, m.left), -max(l.extent.z, 0.0), max(l.extent.z, 0.0));
+        float sy = clamp(dot(d, m.up), -max(l.extent.x, 0.0), max(l.extent.x, 0.0));
+        return l.position.xyz + m.left * sx + m.up * sy;
+    }
+    if (shape == LT2_LIGHT_CAPSULE)
+    {
+        float sx = clamp(dot(p - l.position.xyz, m.left), -max(l.extent.z, 0.0), max(l.extent.z, 0.0));
+        return l.position.xyz + m.left * sx;
+    }
+    return l.position.xyz;
+}
+
 // the distance squared from the emitter (a line's segment, any other's middle) to the box low..high: the two nearest
 // points by turns (each convex: a middle's exact at once, a segment's within a hair after three)
 float lt2_light_box_d2(Lt2Light l, vec3 low, vec3 high)
@@ -486,15 +518,44 @@ vec3 lt2_light_centre(Lt2Light l, Lt2LightMore m, bool first_person)
         m.gel_origin : l.position.xyz;
 }
 
-// a point of the emitter's disk for xi in [0, 1)^2 (0.5, 0.5: its middle), about centre: a point light's disk faces p,
-// a spot's and a panel's face their axis (the old pass's)
+// a point on the emitter's finite area for xi in [0, 1)^2 (0.5, 0.5: its middle), about centre:
+// - RECTANGLE: uniform sample over [-half_len, +half_len] x [-half_width, +half_width] in (m.left, m.up)
+// - CAPSULE: uniform point along segment [-half_len, +half_len] along m.left + perpendicular tube radius offset facing p
+// - POINT / LINE: concentric disk facing p
+// - SPOT (disk) / PANEL: concentric disk of radius extent.x in (m.left, m.up)
 vec3 lt2_light_point(Lt2Light l, Lt2LightMore m, vec3 centre, vec3 p, vec2 xi)
 {
+    int shape = int(l.axis.w + 0.5);
+    if (shape == LT2_LIGHT_RECTANGLE)
+    {
+        float sx = (xi.x * 2.0 - 1.0) * max(l.extent.z, 0.0);
+        float sy = (xi.y * 2.0 - 1.0) * max(l.extent.x, 0.0);
+        return centre + m.left * sx + m.up * sy;
+    }
+    if (shape == LT2_LIGHT_CAPSULE)
+    {
+        float half_len = max(l.extent.z, 0.0);
+        float rad = max(l.extent.x, 0.0);
+        vec3 q_seg = centre + m.left * ((xi.x * 2.0 - 1.0) * half_len);
+        if (!(rad > 0.0))
+            return q_seg;
+        vec3 to_p = p - q_seg;
+        vec3 perp = to_p - m.left * dot(to_p, m.left);
+        float p2 = dot(perp, perp);
+        vec3 radial = p2 > 1.0e-12 ? (perp * inversesqrt(p2)) : m.up;
+        vec3 tangent = cross(m.left, radial);
+        float t2 = dot(tangent, tangent);
+        tangent = t2 > 1.0e-12 ? (tangent * inversesqrt(t2)) : m.up;
+        float u_rad = fract(xi.y * 1.61803399 + xi.x * 0.75487767);
+        float ang = (xi.y * 2.0 - 1.0) * 1.57079633;
+        float r_off = rad * sqrt(u_rad);
+        return q_seg + radial * (r_off * cos(ang)) + tangent * (r_off * sin(ang));
+    }
     vec2 disk = lt2_concentric(xi) * l.extent.x;
     // (a line's: its disk about its segment's point nearest p)
-    if (int(l.axis.w + 0.5) == LT2_LIGHT_LINE)
+    if (shape == LT2_LIGHT_LINE)
         centre += l.axis.xyz * clamp(dot(p - centre, l.axis.xyz), -l.extent.z, l.extent.z);
-    if (int(l.axis.w) == LT2_LIGHT_POINT || int(l.axis.w + 0.5) == LT2_LIGHT_LINE)
+    if (shape == LT2_LIGHT_POINT || shape == LT2_LIGHT_LINE)
     {
         vec3 to_p = p - centre;
         float len2 = dot(to_p, to_p);
@@ -547,6 +608,33 @@ vec3 lt2_light_unshadowed(Lt2Light l, Lt2LightMore m, vec3 q, vec3 p, vec3 n, ve
         if (e <= 0.0)
             return vec3(0.0);
         profile = e * r2 / max(r2 + d2, 1.0e-8);
+    }
+    else if (shape == LT2_LIGHT_RECTANGLE)
+    {
+        // Flux-normalized 1-sample Monte Carlo area estimator for total linear RGB power:
+        // uniform PDF 1/A cancels emitter area A = 4*half_len*half_width so resizing the
+        // rectangle preserves total integrated flux while shaping shadows & highlights.
+        // Tiny near-field singularity guard r_min = 0.015 (r_min^2 = 0.000225).
+        if (e <= 0.0)
+            return vec3(0.0);
+        float cone = l.colour.w > -0.99 ? lt2_cone_ramp(e, l.extent.w, l.colour.w) : 1.0;
+        profile = cone * e / (d2 + 0.000225);
+    }
+    else if (shape == LT2_LIGHT_CAPSULE)
+    {
+        // Flux-normalized 1-sample estimator along finite capsule segment + tube cross-section:
+        // uniform segment PDF 1/(2*half_len) cancels segment length so total flux is invariant.
+        float r2_cap = max(r2, 0.0004);
+        if (dot(l.axis.xyz, l.axis.xyz) > 0.5 && l.colour.w > -0.99)
+        {
+            if (e <= 0.0)
+                return vec3(0.0);
+            profile = lt2_cone_ramp(e, l.extent.w, l.colour.w) * e / (d2 + r2_cap);
+        }
+        else
+        {
+            profile = 1.0 / (d2 + r2_cap);
+        }
     }
     else
     {

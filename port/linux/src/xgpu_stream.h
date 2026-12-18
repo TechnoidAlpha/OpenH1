@@ -1913,6 +1913,21 @@ enum
 	plays as it did); a host before it, which only an older replay of a
 	newer recording would be, keeps these records in the list as lights */
 	XGPU_LT_LIGHT_STILL_SET,
+	/* Finite-area dynamic emitters (docs/asset-handoff-spec.md §5):
+	- XGPU_LT_LIGHT_RECTANGLE: rectangular emitter of full size (2*half_len x 2*half_width):
+	  forward = unit emission normal, left = unit long axis, up = unit short axis (left x forward),
+	  emitter_radius = half_width, gel_width (when gel_slot < 0) = strip_half_len (0.5 * full_length),
+	  cone_inner / cone_outer = optional directional beam cosines (-1 none),
+	  power = total linear RGB flux (flux-normalized across emitter area).
+	- XGPU_LT_LIGHT_CAPSULE: cylindrical/capsule emitter of length 2*half_len and tube radius:
+	  left = unit long axis, forward = optional unit emission normal (zero for omnidirectional),
+	  up = unit short axis, emitter_radius = tube radius,
+	  gel_width (when gel_slot < 0) = strip_half_len (0.5 * full_length),
+	  cone_inner / cone_outer = optional directional beam cosines (-1 none),
+	  power = total linear RGB flux (flux-normalized across emitter area).
+	Added without raising XGPU_STREAM_VERSION or changing sizeof(struct xgpu_stream_lt_light) (148 bytes). */
+	XGPU_LT_LIGHT_RECTANGLE,
+	XGPU_LT_LIGHT_CAPSULE,
 };
 /* a still set's size past which a share's head is not believed (a
 sanity bound on a damaged stream, not a cap: the set is every still light

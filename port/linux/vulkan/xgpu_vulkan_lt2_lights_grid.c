@@ -210,13 +210,20 @@ static void lt2_changed(struct lt2_lights *lights, const float low[3], const flo
 static void lt2_changed_light(struct lt2_lights *lights, const float t[4][4])
 {
 	float low[3], high[3], range = t[0][3];
-	int axis;
+	int axis, shape = (int)t[2][3];
 
-	if ((int)t[2][3] == LT2_SHAPE_SUN || !(range > 0.0f) || range > LT2_RANGE_MOST)
-		range = (int)t[2][3] == LT2_SHAPE_SUN ? 1.0e6f : LT2_RANGE_MOST;
+	if (shape == LT2_SHAPE_SUN || !(range > 0.0f) || range > LT2_RANGE_MOST)
+		range = shape == LT2_SHAPE_SUN ? 1.0e6f : LT2_RANGE_MOST;
+	if (shape == LT2_SHAPE_RECTANGLE || shape == LT2_SHAPE_CAPSULE || shape == LT2_SHAPE_LINE)
+	{
+		if (t[3][0] > 0.0f)
+			range += t[3][0];
+		if (t[3][2] > 0.0f)
+			range += t[3][2];
+	}
 	for (axis = 0; axis < 3; axis++)
 	{
-		float middle = (int)t[2][3] == LT2_SHAPE_SUN ? 0.0f : t[0][axis];
+		float middle = shape == LT2_SHAPE_SUN ? 0.0f : t[0][axis];
 
 		low[axis] = middle - range;
 		high[axis] = middle + range;
@@ -250,6 +257,23 @@ static int lt2_sky_stand_in(const struct xgpu_stream_lt_light *light)
 /* (matches lt/lt2_lights.glsl's LT2_LIGHT_FLAG_SUN_FLARE; sits above
 xgpu_vulkan_lt2_lights_grid.h's LT2_LIGHT_STILL_COPY = 4096) */
 #define LT2_LIGHT_FLAG_SUN_FLARE 8192u
+
+/* Optional Karis MRP GGX specular comparison toggle (HALO_PT_AREA_MRP=1, default 0 =
+unbiased finite-area sampling); refreshed once per frame in lt2_lights_frame. */
+static int lt2_area_mrp_flag = 0;
+
+static int lt2_area_mrp_enabled(void)
+{
+	const char *env = getenv("HALO_PT_AREA_MRP");
+
+	return env && *env && strcmp(env, "0") != 0 && strcmp(env, "false") != 0 && strcmp(env, "off") != 0;
+}
+
+static int lt2_is_local_light_kind(uint32_t kind)
+{
+	return kind == XGPU_LT_LIGHT_POINT || kind == XGPU_LT_LIGHT_SPOT || kind == XGPU_LT_LIGHT_PANEL ||
+		kind == XGPU_LT_LIGHT_RECTANGLE || kind == XGPU_LT_LIGHT_CAPSULE;
+}
 
 static uint32_t lt2_flags(const struct xgpu_stream_lt_light *light)
 {
@@ -298,15 +322,20 @@ static float lt2_classic_scale(const struct xgpu_stream_lt_light *light)
 	return 1.0f / light->power_scale;
 }
 
-/* a point, spot or panel record's texels (gel: its gel cube's entry plus 1,
+/* a point, spot, panel, rectangle or capsule record's texels (gel: its gel cube's entry plus 1,
 0 none; cookie_width: the flashlight's cookie's half width, the dynamic
 lights' cells', 0 none); as lt_table's row */
 static void lt2_from_record(const struct xgpu_stream_lt_light *light, int gel, float cookie_width, int path_traced, uint32_t extra,
 	float t[8][4])
 {
-	int shape = light->kind == XGPU_LT_LIGHT_SPOT ? LT2_SHAPE_SPOT : light->kind == XGPU_LT_LIGHT_PANEL ?
-		LT2_SHAPE_PANEL : LT2_SHAPE_POINT;
+	int shape = light->kind == XGPU_LT_LIGHT_SPOT ? LT2_SHAPE_SPOT :
+		light->kind == XGPU_LT_LIGHT_PANEL ? LT2_SHAPE_PANEL :
+		light->kind == XGPU_LT_LIGHT_RECTANGLE ? LT2_SHAPE_RECTANGLE :
+		light->kind == XGPU_LT_LIGHT_CAPSULE ? LT2_SHAPE_CAPSULE :
+		LT2_SHAPE_POINT;
+	int has_cone = shape == LT2_SHAPE_SPOT || shape == LT2_SHAPE_RECTANGLE || shape == LT2_SHAPE_CAPSULE;
 	float gel_code = 0.0f, gel_width = 0.0f;
+	uint32_t flags = lt2_flags(light) | extra;
 
 	if (light->gel_slot >= XGPU_LT_GEL_TEXTURE && gel > 0)
 	{
@@ -324,9 +353,17 @@ static void lt2_from_record(const struct xgpu_stream_lt_light *light, int gel, f
 		gel_code = -1.0f;
 		gel_width = light->gel_width > 0.0f ? light->gel_width : cookie_width;
 	}
+	else if (shape == LT2_SHAPE_RECTANGLE || shape == LT2_SHAPE_CAPSULE)
+	{
+		/* When gel_slot < 0 (no gel), gel_width carries strip_half_len (0.5 * full_length)
+		into t[3][2] (l.extent.z); gel_code stays 0 so has_gel is always false. */
+		gel_width = light->gel_width > 0.0f ? light->gel_width : 0.0f;
+		if (lt2_area_mrp_flag)
+			flags |= LT2_LIGHT_AREA_MRP;
+	}
 	memset(t, 0, sizeof(float) * 8 * 4);
 	lt2_set(t[0], light->emitter[0], light->emitter[1], light->emitter[2], light->range > 0.0f ? light->range : 0.0f);
-	lt2_set(t[1], light->power[0], light->power[1], light->power[2], shape == LT2_SHAPE_SPOT ? light->cone_outer : -1.0f);
+	lt2_set(t[1], light->power[0], light->power[1], light->power[2], has_cone ? light->cone_outer : -1.0f);
 	if (path_traced && (light->flags & XGPU_LT_LIGHT_FIXTURE_PLACEMENT))
 	{
 		float r = light->fixture_power_r, g = light->fixture_power_g, b = light->fixture_power_b;
@@ -335,8 +372,8 @@ static void lt2_from_record(const struct xgpu_stream_lt_light *light, int gel, f
 		t[0][3] = lt_fixture_reach(fmaxf(r, fmaxf(g, b)));
 	}
 	lt2_set(t[2], light->forward[0], light->forward[1], light->forward[2], (float)shape);
-	lt2_set(t[3], light->emitter_radius, gel_code, gel_width, shape == LT2_SHAPE_SPOT ? light->cone_inner : -1.0f);
-	lt2_set(t[4], light->up[0], light->up[1], light->up[2], lt2_bits_float(lt2_flags(light) | extra));
+	lt2_set(t[3], light->emitter_radius, gel_code, gel_width, has_cone ? light->cone_inner : -1.0f);
+	lt2_set(t[4], light->up[0], light->up[1], light->up[2], lt2_bits_float(flags));
 	lt2_set(t[5], light->left[0], light->left[1], light->left[2],
 		(light->flags & (XGPU_LT_LIGHT_PROJECTILE | XGPU_LT_LIGHT_NOT_OWN_OBJECT)) &&
 		(light->owner || light->object != 0xffffffffu) ?
@@ -425,32 +462,69 @@ static int lt2_sphere_cone(const float s[3], float r, const float a[3], const fl
 }
 
 /* a light's reach for the grid: its range from the farthest point of its
-disk (the old pass's window is the distance from the disk's point it samples) */
+disk/rectangle/capsule (the old pass's window is the distance from the emitter point it samples) */
 static float lt2_reach(const float t[8][4])
 {
 	float range = t[0][3];
+	int shape = (int)t[2][3];
+	float pad = t[3][0] > 0.0f ? t[3][0] : 0.0f;
 
-	return (range > 0.0f && range <= LT2_RANGE_MOST ? range : LT2_RANGE_MOST) + (t[3][0] > 0.0f ? t[3][0] : 0.0f);
+	if (shape == LT2_SHAPE_RECTANGLE || shape == LT2_SHAPE_CAPSULE)
+		pad += t[3][2] > 0.0f ? t[3][2] : 0.0f;
+	return (range > 0.0f && range <= LT2_RANGE_MOST ? range : LT2_RANGE_MOST) + pad;
 }
 
 /* the emitter's point nearest p: a line's on its segment (its middle +-
-t[3][2] along t[2]), any other light's its middle (lt/lt2_lights.glsl's
-lt2_light_nearest) */
+t[3][2] along t[2]), a rectangle's clamped onto [-half_len, +half_len] x
+[-half_width, +half_width] along (t[5], t[4]), a capsule's clamped onto
+[-half_len, +half_len] along t[5], any other light's its middle
+(lt/lt2_lights.glsl's lt2_light_nearest) */
 static void lt2_nearest(const float t[8][4], const float p[3], float out[3])
 {
-	float along = 0.0f, h = t[3][2];
-	int axis;
+	int shape = (int)t[2][3], axis;
+	float h = t[3][2] > 0.0f ? t[3][2] : 0.0f;
 
-	if ((int)t[2][3] != LT2_SHAPE_LINE)
+	if (shape == LT2_SHAPE_LINE)
 	{
-		memcpy(out, t[0], 3 * sizeof(float));
+		float along = 0.0f;
+
+		for (axis = 0; axis < 3; axis++)
+			along += (p[axis] - t[0][axis]) * t[2][axis];
+		along = along < -h ? -h : along > h ? h : along;
+		for (axis = 0; axis < 3; axis++)
+			out[axis] = t[0][axis] + along * t[2][axis];
 		return;
 	}
-	for (axis = 0; axis < 3; axis++)
-		along += (p[axis] - t[0][axis]) * t[2][axis];
-	along = along < -h ? -h : along > h ? h : along;
-	for (axis = 0; axis < 3; axis++)
-		out[axis] = t[0][axis] + along * t[2][axis];
+	if (shape == LT2_SHAPE_RECTANGLE)
+	{
+		float hw = t[3][0] > 0.0f ? t[3][0] : 0.0f;
+		float sx = 0.0f, sy = 0.0f;
+
+		for (axis = 0; axis < 3; axis++)
+		{
+			float d = p[axis] - t[0][axis];
+
+			sx += d * t[5][axis];
+			sy += d * t[4][axis];
+		}
+		sx = sx < -h ? -h : sx > h ? h : sx;
+		sy = sy < -hw ? -hw : sy > hw ? hw : sy;
+		for (axis = 0; axis < 3; axis++)
+			out[axis] = t[0][axis] + sx * t[5][axis] + sy * t[4][axis];
+		return;
+	}
+	if (shape == LT2_SHAPE_CAPSULE)
+	{
+		float sx = 0.0f;
+
+		for (axis = 0; axis < 3; axis++)
+			sx += (p[axis] - t[0][axis]) * t[5][axis];
+		sx = sx < -h ? -h : sx > h ? h : sx;
+		for (axis = 0; axis < 3; axis++)
+			out[axis] = t[0][axis] + sx * t[5][axis];
+		return;
+	}
+	memcpy(out, t[0], 3 * sizeof(float));
 }
 
 /* whether a light can reach the cell c, and its strength at the cell's box */
@@ -459,6 +533,7 @@ static int lt2_reaches(const float t[8][4], const int c[3], float *strength)
 	static const float cell_radius = 0.8660254037844386f * (LT2_CELL + 2.0f * LT2_CELL_MARGIN);
 	float low[3], high[3], d2, r = lt2_reach(t), profile, window, x2;
 	int shape = (int)t[2][3];
+	int extended = shape == LT2_SHAPE_LINE || shape == LT2_SHAPE_RECTANGLE || shape == LT2_SHAPE_CAPSULE;
 	float floor2 = t[3][0] * t[3][0];
 	uint32_t flags;
 
@@ -468,10 +543,10 @@ static int lt2_reaches(const float t[8][4], const int c[3], float *strength)
 	high[1] = (float)(c[1] + 1) * LT2_CELL + LT2_CELL_MARGIN;
 	low[2] = (float)c[2] * LT2_CELL - LT2_CELL_MARGIN;
 	high[2] = (float)(c[2] + 1) * LT2_CELL + LT2_CELL_MARGIN;
-	/* Fast-path non-line lights: closest point on the AABB to t[0] is a direct
-	clamp with no iterative segment projection. Keep the 4-iter loop only for
-	LT2_SHAPE_LINE (matching lt/lt2_lights.glsl's lt2_light_box_d2). */
-	if (shape != LT2_SHAPE_LINE)
+	/* Fast-path non-extended lights: closest point on the AABB to t[0] is a direct
+	clamp with no iterative projection. Use the 4-iter loop for LT2_SHAPE_LINE,
+	LT2_SHAPE_RECTANGLE, and LT2_SHAPE_CAPSULE (matching lt2_light_nearest). */
+	if (!extended)
 	{
 		float px = t[0][0], py = t[0][1], pz = t[0][2];
 		float dx = px < low[0] ? low[0] - px : px > high[0] ? px - high[0] : 0.0f;
@@ -498,14 +573,15 @@ static int lt2_reaches(const float t[8][4], const int c[3], float *strength)
 	}
 	if (d2 >= r * r)
 		return 0;
-	/* (a spot's cone, a panel's front, from its emitter's middle, the cell's
-	sphere grown by the emitter's disk; a gel's pyramid from its origin. A
+	/* (a spot's cone, a panel's/rectangle's/directional capsule's front, from its emitter's middle,
+	the cell's sphere grown by the emitter's bounding radius; a gel's pyramid from its origin. A
 	flashlight's cone from its gel's origin too: the view's flashlight lights
 	the weapon in hand from behind the eye, lt2_lights.glsl's
 	lt2_light_centre, and the weapon is partly behind its lamp) */
 	/* (a spot with a gel: the gel's pyramid alone, below, as the game draws it
 	on the structure, its gel the shape and no cone, lt/lt2_direct_classic.glsl) */
-	if (shape == LT2_SHAPE_SPOT || shape == LT2_SHAPE_PANEL || (t[3][2] > 0.0f && t[3][1] != 0.0f))
+	if (shape == LT2_SHAPE_SPOT || shape == LT2_SHAPE_PANEL || shape == LT2_SHAPE_RECTANGLE ||
+		shape == LT2_SHAPE_CAPSULE || (t[3][2] > 0.0f && t[3][1] != 0.0f))
 	{
 		float middle[3];
 
@@ -520,6 +596,30 @@ static int lt2_reaches(const float t[8][4], const int c[3], float *strength)
 			if (!lt2_sphere_cone(middle, cell_radius + t[3][0], t[0], t[2], cosine) &&
 				!((flags & LT2_LIGHT_FLASHLIGHT) && lt2_sphere_cone(middle, cell_radius, t[6], t[2], cosine)))
 				return 0;
+		}
+		else if (shape == LT2_SHAPE_RECTANGLE)
+		{
+			float hl = t[3][2] > 0.0f ? t[3][2] : 0.0f;
+			float hw = t[3][0] > 0.0f ? t[3][0] : 0.0f;
+			float bound_r = sqrtf(hl * hl + hw * hw);
+			float cosine = t[1][3] > 0.0f ? t[1][3] : 0.0f;
+
+			if (!lt2_sphere_cone(middle, cell_radius + bound_r, t[0], t[2], cosine))
+				return 0;
+		}
+		else if (shape == LT2_SHAPE_CAPSULE)
+		{
+			float axis2 = t[2][0] * t[2][0] + t[2][1] * t[2][1] + t[2][2] * t[2][2];
+
+			if (axis2 > 0.25f && t[1][3] > -0.99f)
+			{
+				float hl = t[3][2] > 0.0f ? t[3][2] : 0.0f;
+				float rad = t[3][0] > 0.0f ? t[3][0] : 0.0f;
+				float cosine = t[1][3] > 0.0f ? t[1][3] : 0.0f;
+
+				if (!lt2_sphere_cone(middle, cell_radius + hl + rad, t[0], t[2], cosine))
+					return 0;
+			}
 		}
 		if (t[3][2] > 0.0f && t[3][1] != 0.0f &&
 			!lt2_sphere_cone(middle, cell_radius, t[6], t[2], 1.0f / sqrtf(1.0f + 2.0f * t[3][2] * t[3][2])))
@@ -544,14 +644,21 @@ static int lt2_reaches(const float t[8][4], const int c[3], float *strength)
 static int lt2_box(const float t[8][4], int box[2][3])
 {
 	float r = lt2_reach(t) + LT2_CELL_MARGIN;
-	int axis, line = (int)t[2][3] == LT2_SHAPE_LINE;
+	int axis, shape = (int)t[2][3];
 
-	if ((int)t[2][3] == LT2_SHAPE_SUN)
+	if (shape == LT2_SHAPE_SUN)
 		return 0;
 	for (axis = 0; axis < 3; axis++)
 	{
-		/* (a line's: its segment's ends' box, grown by its reach) */
-		float along = line ? fabsf(t[2][axis]) * t[3][2] : 0.0f;
+		float along = 0.0f;
+
+		if (shape == LT2_SHAPE_LINE)
+			along = fabsf(t[2][axis]) * (t[3][2] > 0.0f ? t[3][2] : 0.0f);
+		else if (shape == LT2_SHAPE_RECTANGLE)
+			along = fabsf(t[5][axis]) * (t[3][2] > 0.0f ? t[3][2] : 0.0f) +
+				fabsf(t[4][axis]) * (t[3][0] > 0.0f ? t[3][0] : 0.0f);
+		else if (shape == LT2_SHAPE_CAPSULE)
+			along = fabsf(t[5][axis]) * (t[3][2] > 0.0f ? t[3][2] : 0.0f);
 
 		if (!(t[0][axis] == t[0][axis]) || !(along == along))
 			return 0;
@@ -1187,7 +1294,7 @@ game classed still, or a fixture's light the lightmap holds
 (lt2_lightmap_fixture) */
 static int lt2_still_kind(const struct xgpu_stream_lt_light *light, uint32_t bits, int from_set)
 {
-	if (light->kind != XGPU_LT_LIGHT_POINT && light->kind != XGPU_LT_LIGHT_SPOT && light->kind != XGPU_LT_LIGHT_PANEL)
+	if (!lt2_is_local_light_kind(light->kind))
 		return 0;
 	return (from_set ? (light->flags & XGPU_LT_LIGHT_STILL) != 0 : (bits & SCENE_LIGHT_STILL) != 0) ||
 		lt2_lightmap_fixture(light);
@@ -1231,8 +1338,7 @@ static void lt2_still_take(struct lt2_lights *lights, const struct lt2_lights_in
 		uint32_t bits = input->bits[index];
 		int at;
 
-		if (light->kind != XGPU_LT_LIGHT_POINT && light->kind != XGPU_LT_LIGHT_SPOT &&
-			light->kind != XGPU_LT_LIGHT_PANEL)
+		if (!lt2_is_local_light_kind(light->kind))
 			continue;
 		if (input->path_traced)
 		{
@@ -1647,8 +1753,7 @@ static int lt2_changing(struct lt2_lights *lights, const struct lt2_lights_input
 
 			if (matched && matched[k])
 				continue;
-			if (r->kind != XGPU_LT_LIGHT_POINT && r->kind != XGPU_LT_LIGHT_SPOT &&
-				r->kind != XGPU_LT_LIGHT_PANEL)
+			if (!lt2_is_local_light_kind(r->kind))
 				continue;
 			if ((r->flags & XGPU_LT_LIGHT_SURVEYED) || (r->id[1] >> 24) == XGPU_LT_LIGHT_SOURCE_EFFECT)
 				continue;
@@ -2410,6 +2515,7 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 
 	if (!lights->rows && !lt2_slots_room(lights, LT2_LIGHTS_FIRST))
 		return;
+	lt2_area_mrp_flag = lt2_area_mrp_enabled();
 	/* (the work space for every light the frame can have: the block's rows,
 	the glows' and lamps' groups, the list's own records; none cut by a
 	count) */
@@ -2561,9 +2667,25 @@ void lt2_lights_frame(struct lt2_lights *lights, const struct lt2_lights_input *
 
 				margin_used += sqrtf(dax * dax + day * day + daz * daz) * h + fabsf(light->t[3][2] - s->grid_t[3][2]);
 			}
+			else if (new_shape == LT2_SHAPE_RECTANGLE || new_shape == LT2_SHAPE_CAPSULE)
+			{
+				float dlx = light->t[5][0] - s->grid_t[5][0];
+				float dly = light->t[5][1] - s->grid_t[5][1];
+				float dlz = light->t[5][2] - s->grid_t[5][2];
+				float dux = light->t[4][0] - s->grid_t[4][0];
+				float duy = light->t[4][1] - s->grid_t[4][1];
+				float duz = light->t[4][2] - s->grid_t[4][2];
+				float h = light->t[3][2] > s->grid_t[3][2] ? light->t[3][2] : s->grid_t[3][2];
+				float hw = light->t[3][0] > s->grid_t[3][0] ? light->t[3][0] : s->grid_t[3][0];
+
+				margin_used += sqrtf(dlx * dlx + dly * dly + dlz * dlz) * h + fabsf(light->t[3][2] - s->grid_t[3][2]);
+				if (new_shape == LT2_SHAPE_RECTANGLE)
+					margin_used += sqrtf(dux * dux + duy * duy + duz * duz) * hw + fabsf(light->t[3][0] - s->grid_t[3][0]);
+			}
 			if (margin_used > LT2_GRID_POS_DEADBAND || reach_shrink > 0.5f)
 				place = 1;
-			else if (new_shape == LT2_SHAPE_SPOT || new_shape == LT2_SHAPE_PANEL || new_has_gel)
+			else if (new_shape == LT2_SHAPE_SPOT || new_shape == LT2_SHAPE_PANEL ||
+				new_shape == LT2_SHAPE_RECTANGLE || new_shape == LT2_SHAPE_CAPSULE || new_has_gel)
 			{
 				float dax = light->t[2][0] - s->grid_t[2][0];
 				float day = light->t[2][1] - s->grid_t[2][1];

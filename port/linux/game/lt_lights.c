@@ -3847,6 +3847,22 @@ list sampled by ReSTIR DI and ReGIR.
 HALO_LT_ATTACHED_EMITTERS: 0 disables; HALO_LT_ATTACHED_EMITTERS_LOG=1 logs
 active attached emitters once a second. */
 
+/* Must match xgpu_stream.h's enum values (added after XGPU_LT_LIGHT_STILL_SET = 7). */
+#ifndef XGPU_LT_LIGHT_RECTANGLE
+#define XGPU_LT_LIGHT_RECTANGLE 8u
+#endif
+#ifndef XGPU_LT_LIGHT_CAPSULE
+#define XGPU_LT_LIGHT_CAPSULE 9u
+#endif
+
+enum lt_attached_shape
+{
+	LT_ATTACHED_SHAPE_POINT = 0,
+	LT_ATTACHED_SHAPE_DISK = 1,
+	LT_ATTACHED_SHAPE_RECTANGLE = 2,
+	LT_ATTACHED_SHAPE_CAPSULE = 3,
+};
+
 enum
 {
 	LT_ATTACHED_FLAG_SKIP_DEAD = 1u << 0,
@@ -3856,17 +3872,25 @@ enum
 	LT_ATTACHED_FLAG_ALLOW_SCENERY = 1u << 4,
 };
 
+/* Standardized physical node-attached emitter descriptor (docs/asset-handoff-spec.md §5):
+- shape: point, disk, rectangle, or capsule.
+- emission_normal (forward) is kept explicitly separate from long_axis (left).
+- full_length and full_width are FULL dimensions in world units (converted once at
+  ingestion to strip_half_len = 0.5 * full_length and half_width = 0.5 * full_width);
+  radius is the sphere/disk/capsule tube radius in world units.
+- power_rgb is total linear RGB flux (flux-normalized across emitter area). */
 struct lt_attached_emitter
 {
 	char const *model_match;
 	char const *node_name;
+	enum lt_attached_shape shape;
 	float local_pos[3];
-	float local_dir[3];
-	float local_tangent[3];
+	float emission_normal[3];
+	float long_axis[3];
+	float full_length;
+	float full_width;
 	float radius;
-	float strip_half_len;
-	float rgb[3];
-	float power;
+	float power_rgb[3];
 	float reach;
 	float cone_cos_inner;
 	float cone_cos_outer;
@@ -3879,47 +3903,49 @@ struct lt_attached_emitter
 	 LT_ATTACHED_FLAG_EXCLUDE_CRASHED | LT_ATTACHED_FLAG_ALLOW_SCENERY)
 
 /* Pelican R6 interior cabin lights (exact bind-pose model coordinates verified
-against retail vehicles\pelican\pelican mesh and Astra's pelican-study/r6/lighting.glsl:
-10 recessed troop-bay ceiling strips, 5 port / 5 starboard at x = 0.617 + 0.4*i,
-y = +-0.509, z = 1.315 pointing downward and inward along (0, -sign(y)*0.2754, -0.9613),
-plus 1 subtle cockpit dome/avionics wash at (4.22, 0.0, 1.36) inside the canopy volume). */
+against retail vehicles\pelican\pelican mesh and docs/asset-handoff-spec.md §5:
+10 recessed troop-bay ceiling rectangles of full size 0.142 x 0.084 WU along local X/Y,
+5 starboard / 5 port at [0.617 + 0.4*i, +-0.509, 1.315] (i = 0..4), emission normal
+[0, -sign(y)*0.2754, -0.9613], long axis [1, 0, 0], total linear RGB power
+{0.125, 0.117, 0.1045}; plus 1 separate cockpit disk wash at [4.22, 0.0, 1.36]
+inside the canopy volume, total linear RGB power {0.0387, 0.0432, 0.0405}). */
 static struct lt_attached_emitter const lt_attached_emitters[] = {
-	/* Starboard troop-bay recessed cabin light strips (y = -0.509, inward +Y / -Z) */
-	{ "vehicles\\pelican\\pelican", NULL,
+	/* Starboard troop-bay recessed cabin light rectangles (y = -0.509, inward +Y / -Z) */
+	{ "vehicles\\pelican\\pelican", NULL, LT_ATTACHED_SHAPE_RECTANGLE,
 		{ 0.617f, -0.509f, 1.315f }, { 0.0f, 0.2754f, -0.9613f }, { 1.0f, 0.0f, 0.0f },
-		0.055f, 0.071f, { 1.0f, 0.936f, 0.836f }, 0.125f, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
-	{ "vehicles\\pelican\\pelican", NULL,
+		0.142f, 0.084f, 0.0f, { 0.125f, 0.117f, 0.1045f }, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
+	{ "vehicles\\pelican\\pelican", NULL, LT_ATTACHED_SHAPE_RECTANGLE,
 		{ 1.017f, -0.509f, 1.315f }, { 0.0f, 0.2754f, -0.9613f }, { 1.0f, 0.0f, 0.0f },
-		0.055f, 0.071f, { 1.0f, 0.936f, 0.836f }, 0.125f, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
-	{ "vehicles\\pelican\\pelican", NULL,
+		0.142f, 0.084f, 0.0f, { 0.125f, 0.117f, 0.1045f }, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
+	{ "vehicles\\pelican\\pelican", NULL, LT_ATTACHED_SHAPE_RECTANGLE,
 		{ 1.417f, -0.509f, 1.315f }, { 0.0f, 0.2754f, -0.9613f }, { 1.0f, 0.0f, 0.0f },
-		0.055f, 0.071f, { 1.0f, 0.936f, 0.836f }, 0.125f, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
-	{ "vehicles\\pelican\\pelican", NULL,
+		0.142f, 0.084f, 0.0f, { 0.125f, 0.117f, 0.1045f }, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
+	{ "vehicles\\pelican\\pelican", NULL, LT_ATTACHED_SHAPE_RECTANGLE,
 		{ 1.817f, -0.509f, 1.315f }, { 0.0f, 0.2754f, -0.9613f }, { 1.0f, 0.0f, 0.0f },
-		0.055f, 0.071f, { 1.0f, 0.936f, 0.836f }, 0.125f, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
-	{ "vehicles\\pelican\\pelican", NULL,
+		0.142f, 0.084f, 0.0f, { 0.125f, 0.117f, 0.1045f }, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
+	{ "vehicles\\pelican\\pelican", NULL, LT_ATTACHED_SHAPE_RECTANGLE,
 		{ 2.217f, -0.509f, 1.315f }, { 0.0f, 0.2754f, -0.9613f }, { 1.0f, 0.0f, 0.0f },
-		0.055f, 0.071f, { 1.0f, 0.936f, 0.836f }, 0.125f, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
-	/* Port troop-bay recessed cabin light strips (y = +0.509, inward -Y / -Z) */
-	{ "vehicles\\pelican\\pelican", NULL,
+		0.142f, 0.084f, 0.0f, { 0.125f, 0.117f, 0.1045f }, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
+	/* Port troop-bay recessed cabin light rectangles (y = +0.509, inward -Y / -Z) */
+	{ "vehicles\\pelican\\pelican", NULL, LT_ATTACHED_SHAPE_RECTANGLE,
 		{ 0.617f, 0.509f, 1.315f }, { 0.0f, -0.2754f, -0.9613f }, { 1.0f, 0.0f, 0.0f },
-		0.055f, 0.071f, { 1.0f, 0.936f, 0.836f }, 0.125f, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
-	{ "vehicles\\pelican\\pelican", NULL,
+		0.142f, 0.084f, 0.0f, { 0.125f, 0.117f, 0.1045f }, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
+	{ "vehicles\\pelican\\pelican", NULL, LT_ATTACHED_SHAPE_RECTANGLE,
 		{ 1.017f, 0.509f, 1.315f }, { 0.0f, -0.2754f, -0.9613f }, { 1.0f, 0.0f, 0.0f },
-		0.055f, 0.071f, { 1.0f, 0.936f, 0.836f }, 0.125f, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
-	{ "vehicles\\pelican\\pelican", NULL,
+		0.142f, 0.084f, 0.0f, { 0.125f, 0.117f, 0.1045f }, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
+	{ "vehicles\\pelican\\pelican", NULL, LT_ATTACHED_SHAPE_RECTANGLE,
 		{ 1.417f, 0.509f, 1.315f }, { 0.0f, -0.2754f, -0.9613f }, { 1.0f, 0.0f, 0.0f },
-		0.055f, 0.071f, { 1.0f, 0.936f, 0.836f }, 0.125f, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
-	{ "vehicles\\pelican\\pelican", NULL,
+		0.142f, 0.084f, 0.0f, { 0.125f, 0.117f, 0.1045f }, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
+	{ "vehicles\\pelican\\pelican", NULL, LT_ATTACHED_SHAPE_RECTANGLE,
 		{ 1.817f, 0.509f, 1.315f }, { 0.0f, -0.2754f, -0.9613f }, { 1.0f, 0.0f, 0.0f },
-		0.055f, 0.071f, { 1.0f, 0.936f, 0.836f }, 0.125f, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
-	{ "vehicles\\pelican\\pelican", NULL,
+		0.142f, 0.084f, 0.0f, { 0.125f, 0.117f, 0.1045f }, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
+	{ "vehicles\\pelican\\pelican", NULL, LT_ATTACHED_SHAPE_RECTANGLE,
 		{ 2.217f, 0.509f, 1.315f }, { 0.0f, -0.2754f, -0.9613f }, { 1.0f, 0.0f, 0.0f },
-		0.055f, 0.071f, { 1.0f, 0.936f, 0.836f }, 0.125f, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
-	/* Cockpit overhead dome / avionics console wash inside canopy aperture */
-	{ "vehicles\\pelican\\pelican", NULL,
+		0.142f, 0.084f, 0.0f, { 0.125f, 0.117f, 0.1045f }, 5.0f, 0.25f, 0.0f, 0.025f, LT_PELICAN_BAY_FLAGS },
+	/* Separate cockpit overhead dome / avionics console disk wash inside canopy volume */
+	{ "vehicles\\pelican\\pelican", NULL, LT_ATTACHED_SHAPE_DISK,
 		{ 4.22f, 0.0f, 1.36f }, { 0.35f, 0.0f, -0.9367f }, { 0.0f, 1.0f, 0.0f },
-		0.045f, 0.0f, { 0.86f, 0.96f, 0.90f }, 0.045f, 2.4f, 0.35f, 0.05f, 0.020f, LT_PELICAN_BAY_FLAGS },
+		0.0f, 0.0f, 0.045f, { 0.0387f, 0.0432f, 0.0405f }, 2.4f, 0.35f, 0.05f, 0.020f, LT_PELICAN_BAY_FLAGS },
 };
 
 #define LT_ATTACHED_EMITTER_COUNT ((int)(sizeof(lt_attached_emitters) / sizeof(lt_attached_emitters[0])))
@@ -4261,8 +4287,9 @@ static int lt_attached_emitters_append(int count)
 			struct lt_attached_emitter const *em = &lt_attached_emitters[table_idx];
 			short node_index = def_entry->node_indices[m];
 			real_point3d local_pos, world_pos;
-			real_vector3d local_dir, world_dir, local_tan, world_tan, left, up;
-			float scale, tan_len2, dot_td;
+			real_vector3d local_dir, world_dir, local_long, world_long, left, up;
+			float scale, dir_len2, long_len2, dot_ld, peak_power, inv_peak;
+			boolean has_dir;
 			struct xgpu_stream_lt_light *out;
 
 			if (is_scenery && !(em->flags & LT_ATTACHED_FLAG_ALLOW_SCENERY))
@@ -4292,19 +4319,130 @@ static int lt_attached_emitters_append(int count)
 			local_pos.x = em->local_pos[0];
 			local_pos.y = em->local_pos[1];
 			local_pos.z = em->local_pos[2];
-			local_dir.i = em->local_dir[0];
-			local_dir.j = em->local_dir[1];
-			local_dir.k = em->local_dir[2];
 			matrix4x3_transform_point(&world_from_model, &local_pos, &world_pos);
-			matrix4x3_transform_vector(&world_from_model, &local_dir, &world_dir);
-			if (!(normalize3d(&world_dir) > 1.0e-5f))
-				continue;
 			scale = world_from_model.scale > 0.0f ? world_from_model.scale : 1.0f;
 			if (scale < 0.1f)
 				scale = 0.1f;
 			else if (scale > 4.0f)
 				scale = 4.0f;
-			if (em->hull_clear_offset > 0.0f)
+
+			dir_len2 = em->emission_normal[0] * em->emission_normal[0] +
+				em->emission_normal[1] * em->emission_normal[1] +
+				em->emission_normal[2] * em->emission_normal[2];
+			long_len2 = em->long_axis[0] * em->long_axis[0] +
+				em->long_axis[1] * em->long_axis[1] +
+				em->long_axis[2] * em->long_axis[2];
+			has_dir = FALSE;
+			world_dir.i = world_dir.j = world_dir.k = 0.0f;
+			left.i = 1.0f; left.j = 0.0f; left.k = 0.0f;
+			up.i = 0.0f; up.j = 1.0f; up.k = 0.0f;
+
+			if (dir_len2 > 1.0e-6f)
+			{
+				local_dir.i = em->emission_normal[0];
+				local_dir.j = em->emission_normal[1];
+				local_dir.k = em->emission_normal[2];
+				matrix4x3_transform_vector(&world_from_model, &local_dir, &world_dir);
+				if (normalize3d(&world_dir) > 1.0e-5f)
+					has_dir = TRUE;
+			}
+			if (em->shape == LT_ATTACHED_SHAPE_CAPSULE)
+			{
+				/* Capsule: long_axis (left) is primary; emission_normal (forward) is optional. */
+				if (!(long_len2 > 1.0e-6f))
+					continue;
+				local_long.i = em->long_axis[0];
+				local_long.j = em->long_axis[1];
+				local_long.k = em->long_axis[2];
+				matrix4x3_transform_vector(&world_from_model, &local_long, &left);
+				if (!(normalize3d(&left) > 1.0e-5f))
+					continue;
+				if (has_dir)
+				{
+					dot_ld = dot_product3d(&world_dir, &left);
+					world_dir.i -= left.i * dot_ld;
+					world_dir.j -= left.j * dot_ld;
+					world_dir.k -= left.k * dot_ld;
+					if (!(normalize3d(&world_dir) > 1.0e-5f))
+					{
+						world_dir.i = world_dir.j = world_dir.k = 0.0f;
+						has_dir = FALSE;
+					}
+				}
+				if (has_dir)
+				{
+					cross_product3d(&left, &world_dir, &up);
+					if (!(normalize3d(&up) > 1.0e-5f))
+						continue;
+				}
+				else
+				{
+					real_vector3d ref;
+
+					if (fabsf(left.k) < 0.9f)
+					{
+						ref.i = 0.0f;
+						ref.j = 0.0f;
+						ref.k = 1.0f;
+					}
+					else
+					{
+						ref.i = 1.0f;
+						ref.j = 0.0f;
+						ref.k = 0.0f;
+					}
+					cross_product3d(&left, &ref, &up);
+					if (!(normalize3d(&up) > 1.0e-5f))
+						continue;
+				}
+			}
+			else if (em->shape == LT_ATTACHED_SHAPE_DISK || em->shape == LT_ATTACHED_SHAPE_RECTANGLE)
+			{
+				/* Directional finite-area emitters (disk / rectangle): emission_normal (forward)
+				and long_axis (left) are orthonormalized with up = left x forward. */
+				if (!has_dir)
+					continue;
+				if (long_len2 > 1.0e-6f)
+				{
+					local_long.i = em->long_axis[0];
+					local_long.j = em->long_axis[1];
+					local_long.k = em->long_axis[2];
+					matrix4x3_transform_vector(&world_from_model, &local_long, &world_long);
+					dot_ld = dot_product3d(&world_long, &world_dir);
+					left.i = world_long.i - world_dir.i * dot_ld;
+					left.j = world_long.j - world_dir.j * dot_ld;
+					left.k = world_long.k - world_dir.k * dot_ld;
+				}
+				else
+				{
+					left.i = left.j = left.k = 0.0f;
+				}
+				if (!(normalize3d(&left) > 1.0e-5f))
+				{
+					real_vector3d ref;
+
+					if (fabsf(world_dir.k) < 0.9f)
+					{
+						ref.i = 0.0f;
+						ref.j = 0.0f;
+						ref.k = 1.0f;
+					}
+					else
+					{
+						ref.i = 1.0f;
+						ref.j = 0.0f;
+						ref.k = 0.0f;
+					}
+					cross_product3d(&world_dir, &ref, &left);
+					if (!(normalize3d(&left) > 1.0e-5f))
+						continue;
+				}
+				cross_product3d(&left, &world_dir, &up);
+				if (!(normalize3d(&up) > 1.0e-5f))
+					continue;
+			}
+
+			if (em->hull_clear_offset > 0.0f && has_dir)
 			{
 				float lift = em->hull_clear_offset * scale;
 
@@ -4314,58 +4452,15 @@ static int lt_attached_emitters_append(int count)
 			}
 			if (!lt_attached_finite(world_pos.x) || !lt_attached_finite(world_pos.y) ||
 				!lt_attached_finite(world_pos.z) || !lt_attached_finite(world_dir.i) ||
-				!lt_attached_finite(world_dir.j) || !lt_attached_finite(world_dir.k))
-				continue;
-
-			/* Orthonormal (forward, left, up) disk frame: prefer transformed local_tangent
-			aligned with strip axis so soft-shadow disk sits cleanly in the cove plane. */
-			tan_len2 = em->local_tangent[0] * em->local_tangent[0] +
-				em->local_tangent[1] * em->local_tangent[1] +
-				em->local_tangent[2] * em->local_tangent[2];
-			if (tan_len2 > 1.0e-6f)
-			{
-				local_tan.i = em->local_tangent[0];
-				local_tan.j = em->local_tangent[1];
-				local_tan.k = em->local_tangent[2];
-				matrix4x3_transform_vector(&world_from_model, &local_tan, &world_tan);
-				dot_td = dot_product3d(&world_tan, &world_dir);
-				left.i = world_tan.i - world_dir.i * dot_td;
-				left.j = world_tan.j - world_dir.j * dot_td;
-				left.k = world_tan.k - world_dir.k * dot_td;
-			}
-			else
-			{
-				left.i = left.j = left.k = 0.0f;
-			}
-			if (!(normalize3d(&left) > 1.0e-5f))
-			{
-				real_vector3d ref;
-
-				if (fabsf(world_dir.k) < 0.9f)
-				{
-					ref.i = 0.0f;
-					ref.j = 0.0f;
-					ref.k = 1.0f;
-				}
-				else
-				{
-					ref.i = 1.0f;
-					ref.j = 0.0f;
-					ref.k = 0.0f;
-				}
-				cross_product3d(&world_dir, &ref, &left);
-				if (!(normalize3d(&left) > 1.0e-5f))
-					continue;
-			}
-			cross_product3d(&left, &world_dir, &up);
-			if (!(normalize3d(&up) > 1.0e-5f))
+				!lt_attached_finite(world_dir.j) || !lt_attached_finite(world_dir.k) ||
+				!lt_attached_finite(left.i) || !lt_attached_finite(left.j) || !lt_attached_finite(left.k) ||
+				!lt_attached_finite(up.i) || !lt_attached_finite(up.j) || !lt_attached_finite(up.k))
 				continue;
 
 			out = &lt.lights[count++];
 			memset(out, 0, sizeof(*out));
 			out->id[0] = (unsigned int)object_index;
 			out->id[1] = ((unsigned int)XGPU_LT_LIGHT_SOURCE_ATTACHED << 24) | (table_idx & 0xffffffu);
-			out->kind = em->cone_cos_outer > -1.0f ? XGPU_LT_LIGHT_SPOT : XGPU_LT_LIGHT_POINT;
 			out->flags = sky | ((em->flags & LT_ATTACHED_FLAG_NO_SPECULAR) ? XGPU_LT_LIGHT_NO_SPECULAR : 0u);
 			/* Keep object/owner unset so the vehicle's own interior surfaces receive light
 			and its opaque hull, bulkheads, and benches cast watertight physical shadows. */
@@ -4376,7 +4471,6 @@ static int lt_attached_emitters_append(int count)
 			out->position[0] = out->emitter[0] = world_pos.x;
 			out->position[1] = out->emitter[1] = world_pos.y;
 			out->position[2] = out->emitter[2] = world_pos.z;
-			out->emitter_radius = em->radius * scale;
 			out->forward[0] = world_dir.i;
 			out->forward[1] = world_dir.j;
 			out->forward[2] = world_dir.k;
@@ -4387,15 +4481,54 @@ static int lt_attached_emitters_append(int count)
 			out->left[1] = left.j;
 			out->left[2] = left.k;
 			out->range = em->reach * scale;
-			out->cone_inner = out->kind == XGPU_LT_LIGHT_SPOT ? em->cone_cos_inner : -1.0f;
-			out->cone_outer = out->kind == XGPU_LT_LIGHT_SPOT ? em->cone_cos_outer : -1.0f;
+
+			/* Convert full dimensions (WU) to half-extents once here. */
+			if (em->shape == LT_ATTACHED_SHAPE_RECTANGLE)
+			{
+				out->kind = XGPU_LT_LIGHT_RECTANGLE;
+				out->emitter_radius = 0.5f * em->full_width * scale;
+				out->gel_width = 0.5f * em->full_length * scale;
+				out->cone_inner = em->cone_cos_inner;
+				out->cone_outer = em->cone_cos_outer;
+			}
+			else if (em->shape == LT_ATTACHED_SHAPE_CAPSULE)
+			{
+				out->kind = XGPU_LT_LIGHT_CAPSULE;
+				out->emitter_radius = em->radius * scale;
+				out->gel_width = 0.5f * em->full_length * scale;
+				out->cone_inner = has_dir ? em->cone_cos_inner : -1.0f;
+				out->cone_outer = has_dir ? em->cone_cos_outer : -1.0f;
+			}
+			else if (em->shape == LT_ATTACHED_SHAPE_DISK)
+			{
+				out->kind = XGPU_LT_LIGHT_SPOT;
+				out->emitter_radius = em->radius * scale;
+				out->gel_width = 0.0f;
+				out->cone_inner = em->cone_cos_inner;
+				out->cone_outer = em->cone_cos_outer;
+			}
+			else
+			{
+				out->kind = XGPU_LT_LIGHT_POINT;
+				out->emitter_radius = em->radius * scale;
+				out->gel_width = 0.0f;
+				out->cone_inner = -1.0f;
+				out->cone_outer = -1.0f;
+			}
+
 			out->power_scale = 0.0f;
-			out->power[0] = em->rgb[0] * em->power;
-			out->power[1] = em->rgb[1] * em->power;
-			out->power[2] = em->rgb[2] * em->power;
-			out->color[0] = em->rgb[0];
-			out->color[1] = em->rgb[1];
-			out->color[2] = em->rgb[2];
+			out->power[0] = em->power_rgb[0];
+			out->power[1] = em->power_rgb[1];
+			out->power[2] = em->power_rgb[2];
+			peak_power = em->power_rgb[0];
+			if (em->power_rgb[1] > peak_power)
+				peak_power = em->power_rgb[1];
+			if (em->power_rgb[2] > peak_power)
+				peak_power = em->power_rgb[2];
+			inv_peak = peak_power > 0.0f ? 1.0f / peak_power : 0.0f;
+			out->color[0] = em->power_rgb[0] * inv_peak;
+			out->color[1] = em->power_rgb[1] * inv_peak;
+			out->color[2] = em->power_rgb[2] * inv_peak;
 			emitted++;
 		}
 	}

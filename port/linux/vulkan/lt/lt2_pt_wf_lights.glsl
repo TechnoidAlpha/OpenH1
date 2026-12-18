@@ -1503,7 +1503,74 @@ float pt_lamp_target_ris(PtVertex v, vec3 f, vec3 y, uint lamp)
 #ifdef WF_NO_PRIMARY_VIS
 #include "scene_records.glsl"
 #endif
-// Evaluate close-range-safe unshadowed irradiance for a changing light (point/spot/panel/line).
+// Optional Karis (2013) representative-point GGX toggle (HALO_PT_AREA_MRP=1, default 0 =
+// unbiased finite-area sampling). Bit 29 of own.seed.w is free (bits 0..24 WF_FLAG_*,
+// 25..27 PT_FLAG_*, 28 SER_OWN_FLAG_BOUNCE2); also triggered per-light via LT2_LIGHT_FLAG_AREA_MRP.
+#ifndef WF_FLAG_AREA_MRP
+#define WF_FLAG_AREA_MRP (1u << 29u)
+#endif
+
+// Karis (2013) representative-point GGX specular for finite rectangle / capsule emitters
+// with roughness-energy normalization (alpha / alpha_prime)^2. Used ONLY when HALO_PT_AREA_MRP=1
+// for highlight-stability A/B comparison; default path uses unbiased finite-area sample q.
+vec3 wf_area_mrp_specular(PtVertex vs, Lt2Light l, Lt2LightMore m, int shape, vec3 fallback_l_dir)
+{
+    vec3 R = reflect(-vs.v, vs.n);
+    vec3 to_mrp = vec3(0.0);
+    float r_area = 0.0;
+    if (shape == LT2_LIGHT_RECTANGLE)
+    {
+        vec3 c = l.position.xyz;
+        vec3 ln = l.axis.xyz;
+        float hx = max(l.extent.z, 0.0);
+        float hy = max(l.extent.x, 0.0);
+        float denom = dot(R, ln);
+        vec3 plane_pt;
+        if (abs(denom) > 1.0e-5)
+        {
+            float t_plane = dot(c - vs.p, ln) / denom;
+            plane_pt = t_plane > 0.0 ? (vs.p + R * t_plane) : (vs.p + R * length(c - vs.p));
+        }
+        else
+        {
+            plane_pt = vs.p + R * length(c - vs.p);
+        }
+        vec3 rel = plane_pt - c;
+        vec3 q_mrp = c + m.left * clamp(dot(rel, m.left), -hx, hx) + m.up * clamp(dot(rel, m.up), -hy, hy);
+        to_mrp = q_mrp - vs.p;
+        r_area = sqrt(max(4.0 * hx * hy * (1.0 / 3.14159265), 0.0));
+    }
+    else
+    {
+        float hl = max(l.extent.z, 0.0);
+        float rad = max(l.extent.x, 0.0);
+        vec3 L0 = (l.position.xyz - m.left * hl) - vs.p;
+        vec3 Ld = m.left * (2.0 * hl);
+        float rl0 = dot(R, L0), rld = dot(R, Ld), l0ld = dot(L0, Ld), ld2 = dot(Ld, Ld);
+        float t_seg = ld2 > 1.0e-12 ? clamp((rl0 * rld - l0ld) / max(ld2 - rld * rld, 1.0e-6), 0.0, 1.0) : 0.5;
+        vec3 L_seg = L0 + Ld * t_seg;
+        vec3 ctr = dot(L_seg, R) * R - L_seg;
+        float ctr_len = length(ctr);
+        to_mrp = L_seg + (ctr_len > 1.0e-6 ? ctr * clamp(rad / ctr_len, 0.0, 1.0) : vec3(0.0));
+        r_area = rad;
+    }
+    float d2_mrp = dot(to_mrp, to_mrp);
+    if (!(d2_mrp > 1.0e-12))
+        return pt_specular(vs, fallback_l_dir);
+    float dist_mrp = sqrt(d2_mrp);
+    vec3 l_mrp = to_mrp / dist_mrp;
+    if (dot(vs.n, l_mrp) <= 0.0 || dot(vs.face, l_mrp) <= 0.0 ||
+        (shape == LT2_LIGHT_RECTANGLE && dot(l.axis.xyz, -l_mrp) <= 0.0))
+        return pt_specular(vs, fallback_l_dir);
+    float alpha = max(vs.roughness * vs.roughness, 0.001);
+    float alpha_prime = clamp(alpha + r_area / max(2.0 * dist_mrp, 1.0e-4), 0.001, 1.0);
+    float ratio = alpha / alpha_prime;
+    PtVertex vs_mrp = vs;
+    vs_mrp.roughness = sqrt(alpha_prime);
+    return pt_specular(vs_mrp, l_mrp) * (ratio * ratio);
+}
+
+// Evaluate close-range-safe unshadowed irradiance for a changing light (point/spot/panel/line/rectangle/capsule).
 // Guards lt2_light_point against zero-length normalize NaNs, smoothly softens micro-normal
 // bump-map terminators under point-blank combat lights (spherical/line angular spread), and
 // applies a smooth C1 soft-knee above 16.0 so ultra-close blasts never flatten into binary
@@ -1517,7 +1584,7 @@ vec3 wf_eval_changing_irradiance(PtVertex v, Lt2Light l, Lt2LightMore m, vec2 u_
         (m.flags & LT2_LIGHT_FLAG_FIRST_PERSON) != 0u &&
         (m.flags & LT2_LIGHT_FLAG_FLASHLIGHT) == 0u;
 
-    vec3 nearest = lt2_light_nearest(l, v.p);
+    vec3 nearest = lt2_light_nearest(l, m, v.p);
     vec3 to_c = nearest - v.p;
     float dc2 = dot(to_c, to_c);
     vec3 centre = l.position.xyz;
@@ -1605,7 +1672,8 @@ bool wf_eval_changing_light(PtVertex v, vec3 origin, uint row, float sample_weig
 {
     Lt2Light l = lt2_light_record(row);
     Lt2LightMore m = lt2_light_more(row);
-    if (int(l.axis.w + 0.5) == LT2_LIGHT_SUN || (m.unlit != 0u && m.unlit == v.owner) ||
+    int shape = int(l.axis.w + 0.5);
+    if (shape == LT2_LIGHT_SUN || (m.unlit != 0u && m.unlit == v.owner) ||
         (m.flags & LT2_LIGHT_FLAG_STILL_COPY) != 0u)
         return false;
     // Fast range-sphere reject before emitter lookup and light sampling.
@@ -1613,7 +1681,8 @@ bool wf_eval_changing_light(PtVertex v, vec3 origin, uint row, float sample_weig
     {
         vec3 dl = v.p - l.position.xyz;
         float max_r = l.position.w + max(l.extent.x, 0.0) +
-            (int(l.axis.w + 0.5) == LT2_LIGHT_LINE ? max(l.extent.z, 0.0) : 0.0);
+            ((shape == LT2_LIGHT_LINE || shape == LT2_LIGHT_RECTANGLE || shape == LT2_LIGHT_CAPSULE) ?
+                max(l.extent.z, 0.0) : 0.0);
         if (dot(dl, dl) >= max_r * max_r)
             return false;
     }
@@ -1645,7 +1714,8 @@ bool wf_eval_changing_light(PtVertex v, vec3 origin, uint row, float sample_weig
     bool fp_self_light = lt2_first_person(v.owner) &&
         (m.flags & LT2_LIGHT_FLAG_FIRST_PERSON) != 0u &&
         (m.flags & LT2_LIGHT_FLAG_FLASHLIGHT) == 0u;
-    float reach = (m.emitter != 0u || carried || projectile) ? d : d - max(l.extent.x, 0.0);
+    bool finite_area = (shape == LT2_LIGHT_RECTANGLE || shape == LT2_LIGHT_CAPSULE);
+    float reach = (m.emitter != 0u || carried || projectile || finite_area) ? d : d - max(l.extent.x, 0.0);
     if (reach > 0.0)
     {
         uint saved_mask = wf_ray_mask;
@@ -1678,7 +1748,10 @@ bool wf_eval_changing_light(PtVertex v, vec3 origin, uint row, float sample_weig
                 vs.roughness = max(v.roughness, 0.25);
             else if (sampled && sample_weight > 1.0 && (own.seed.w & WF_FLAG_PLAYABLE) != 0u && v.roughness > 0.0)
                 vs.roughness = max(v.roughness, lt2_first_person(v.owner) ? 0.12 : 0.18);
-            dynamic_s = e * pt_specular(vs, l_dir) * (emitter_spec * nl_ratio);
+            bool use_mrp = finite_area &&
+                (((own.seed.w & WF_FLAG_AREA_MRP) != 0u) || ((m.flags & LT2_LIGHT_FLAG_AREA_MRP) != 0u));
+            vec3 spec_brdf = use_mrp ? wf_area_mrp_specular(vs, l, m, shape, l_dir) : pt_specular(vs, l_dir);
+            dynamic_s = e * spec_brdf * (emitter_spec * nl_ratio);
         }
     }
     if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
@@ -1736,14 +1809,16 @@ float wf_changing_light_est(PtVertex v, PtVertex vs, bool glossy_est, uint row)
         return 0.0;
     vec4 t3 = texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(3, r), 0);
     float rad = max(t3.x, 0.0);
+    bool has_len = (shape == LT2_LIGHT_LINE || shape == LT2_LIGHT_RECTANGLE || shape == LT2_LIGHT_CAPSULE);
+    float half_len = has_len ? max(t3.z, 0.0) : 0.0;
     if (t0.w > 0.0)
     {
         vec3 dl = v.p - t0.xyz;
-        float max_r = t0.w + rad + (shape == LT2_LIGHT_LINE ? max(t3.z, 0.0) : 0.0);
+        float max_r = t0.w + rad + half_len;
         if (dot(dl, dl) >= max_r * max_r)
             return 0.0;
     }
-    if (shape != LT2_LIGHT_LINE && dot(v.face, t0.xyz - v.p) <= -rad)
+    if (shape != LT2_LIGHT_LINE && dot(v.face, t0.xyz - v.p) <= -(rad + half_len))
         return 0.0;
     Lt2LightMore m = lt2_light_more(row);
     if ((m.unlit != 0u && m.unlit == v.owner) || (m.flags & LT2_LIGHT_FLAG_STILL_COPY) != 0u)
@@ -1766,7 +1841,7 @@ float wf_changing_light_est(PtVertex v, PtVertex vs, bool glossy_est, uint row)
 #endif
     vec4 t1 = texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(1, r), 0);
     Lt2Light l = Lt2Light(t0, t1, t2, t3);
-    vec3 q0 = lt2_light_nearest(l, v.p);
+    vec3 q0 = lt2_light_nearest(l, m, v.p);
     if (dot(v.face, q0 - v.p) <= 0.0 && l.extent.x > 0.0)
         q0 += v.face * l.extent.x;
     vec3 e0 = lt2_light_unshadowed(l, m, q0, v.p, v.face, v.n);

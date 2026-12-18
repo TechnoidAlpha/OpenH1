@@ -139,7 +139,7 @@ while still lighting an entire Halo room/corridor without cutoff) */
 #define LT2_CHANGED_MOST 128
 
 /* the shapes (xgpu_vulkan_lt2.h's LT2_LIGHT_POINT ...) */
-enum { LT2_SHAPE_POINT, LT2_SHAPE_SPOT, LT2_SHAPE_PANEL, LT2_SHAPE_SUN, LT2_SHAPE_LINE };
+enum { LT2_SHAPE_POINT, LT2_SHAPE_SPOT, LT2_SHAPE_PANEL, LT2_SHAPE_SUN, LT2_SHAPE_LINE, LT2_SHAPE_RECTANGLE, LT2_SHAPE_CAPSULE };
 /* texel 4's w */
 enum
 {
@@ -158,6 +158,7 @@ enum
 	LT2_LIGHT_HEADLIGHT = 2048,  /* a vehicle's headlight, the list's XGPU_LT_LIGHT_HEADLIGHT (its gain:
 	                                lt/lt2_lights.glsl's LT2_HEADLIGHT_GAIN) */
 	LT2_LIGHT_STILL_COPY = 4096, /* a fixture also present in the still source list */
+	LT2_LIGHT_AREA_MRP = 16384,  /* optional Karis MRP GGX comparison mode (HALO_PT_AREA_MRP=1, default 0) */
 	LT2_LIGHT_INSTANCES = 1024   /* an object's glow named by its emitter: texel 5's w its glowing instance's id
 	                                plus one (the ray-traced scene's; 0 none, its emitters a GLOW instance's no
 	                                ray meets), which its shadow rays pass and it leaves unlit, not its owner's
@@ -194,6 +195,10 @@ static inline float lt2_grid_floor2(int shape, float radius, uint32_t flags)
 	}
 	if (shape == LT2_SHAPE_PANEL)
 		return r2 > 1.0e-4f ? r2 : 1.0e-4f;
+	if (shape == LT2_SHAPE_RECTANGLE)
+		return 2.25e-4f;
+	if (shape == LT2_SHAPE_CAPSULE)
+		return r2 > 4.0e-4f ? r2 : 4.0e-4f;
 	if (flags & LT2_LIGHT_PROJECTILE)
 	{
 		if (r2 < (float)LT2_PROJECTILE_MIN_RADIUS2)

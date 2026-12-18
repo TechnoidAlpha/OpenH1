@@ -656,12 +656,15 @@ bool wf_unified_eval_changing(PtVertex v, uint row, uint exclude_flashlight, vec
     if (t0.w > 0.0)
     {
         vec3 dl = v.p - t0.xyz;
+        bool has_half_len = (shape == LT2_LIGHT_LINE || shape == LT2_LIGHT_RECTANGLE || shape == LT2_LIGHT_CAPSULE);
         float max_r = t0.w + max(t3.x, 0.0) +
-            (shape == LT2_LIGHT_LINE ? max(t3.z, 0.0) : 0.0);
+            (has_half_len ? max(t3.z, 0.0) : 0.0);
         if (dot(dl, dl) >= max_r * max_r)
             return false;
     }
-    if (shape != LT2_LIGHT_LINE && dot(v.face, t0.xyz - v.p) + max(t3.x, 0.15) <= 0.0)
+    if (shape != LT2_LIGHT_LINE && shape != LT2_LIGHT_CAPSULE &&
+        dot(v.face, t0.xyz - v.p) + max(t3.x, 0.15) +
+            (shape == LT2_LIGHT_RECTANGLE ? max(t3.z, 0.0) : 0.0) <= 0.0)
         return false;
     Lt2LightMore m = lt2_light_more(row);
     if ((m.unlit != 0u && m.unlit == v.owner) || (m.flags & LT2_LIGHT_FLAG_STILL_COPY) != 0u)
@@ -695,11 +698,27 @@ bool wf_unified_eval_changing(PtVertex v, uint row, uint exclude_flashlight, vec
     vec3 l_dir = to_l * inversesqrt(d2);
     bool allow_spec = (m.flags & LT2_LIGHT_FLAG_NO_SPECULAR) == 0u && (!pt_mirror(v) || m.emitter == 0u);
     diffuse = e * pt_diffuse_share(v, l_dir);
+    if (v.foliage)
+        diffuse *= (1.0 - clamp(v.foliage_trans, 0.0, 0.50));
     if (any(isnan(diffuse)) || any(isinf(diffuse)))
         diffuse = vec3(0.0);
     diffuse = max(diffuse, vec3(0.0));
-    specular = allow_spec ? e * wf_unified_specular(v, l_dir, WF_DI_CLASS_CHANGING, false, m.emitter != 0u)
-                          : vec3(0.0);
+    bool use_area_mrp = allow_spec &&
+        (shape == LT2_LIGHT_RECTANGLE || shape == LT2_LIGHT_CAPSULE) &&
+        (((m.flags & LT2_LIGHT_FLAG_AREA_MRP) != 0u) || ((own.seed.w & WF_FLAG_AREA_MRP) != 0u));
+    if (use_area_mrp)
+    {
+        float fl = max(dot(v.face, l_dir), 0.0);
+        float nl = max(dot(v.n, l_dir), 0.0);
+        float lit = mix(fl, nl, smoothstep(0.02, 0.35, fl));
+        float nl_ratio = min(nl / max(lit, 1.0e-6), 1.0);
+        specular = e * wf_area_mrp_specular(v, l, m, shape, l_dir) * nl_ratio;
+    }
+    else
+    {
+        specular = allow_spec ? e * wf_unified_specular(v, l_dir, WF_DI_CLASS_CHANGING, false, m.emitter != 0u)
+                              : vec3(0.0);
+    }
     if (any(isnan(specular)) || any(isinf(specular)))
         specular = vec3(0.0);
     specular = max(specular, vec3(0.0));
@@ -716,7 +735,8 @@ bool wf_unified_eval_changing(PtVertex v, uint row, uint exclude_flashlight, vec
 
     ev.y_or_dir = q;
     ev.target = t;
-    ev.reach = (m.emitter != 0u || carried || projectile) ? -1.0 : max(l.extent.x, 0.0);
+    ev.reach = (m.emitter != 0u || carried || projectile ||
+        shape == LT2_LIGHT_RECTANGLE || shape == LT2_LIGHT_CAPSULE) ? -1.0 : max(l.extent.x, 0.0);
     ev.skip = carried ? uvec3(0u) : uvec3(m.owner, m.carrier, fp_self_light ? v.owner : 0u);
     ev.emitter = carried ? (WF_EMITTER_OBJECT | m.carrier) : m.emitter;
     ev.flags = (glowing || projectile ? WF_UEV_FLAG_TRANSIENT : 0u) |
