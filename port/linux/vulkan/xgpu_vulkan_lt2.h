@@ -769,6 +769,66 @@ int xgpu_vulkan_lt2_composed_inline(void);
 /* optional PT decal light storage target (PT_IMG_DECAL_LIGHT / PT_FLAG_DECAL_LIGHT) */
 void xgpu_vulkan_lt2_set_decal_light(struct xgpu_vulkan_image *decal_light);
 struct xgpu_vulkan_image *xgpu_vulkan_lt2_decal_light(void);
+/* Wave 24A: Multi-Stage Async Compute Batch Scheduler (xgpu_vulkan_submit.c).
+ * Batches eligible independent async work into ONE vk.async_queue submission per overlap window:
+ *   PREPASS (Window 1): AS scene + lt2_lights_grid + lt2_lights_glow + lt2_weather_roof
+ *                       overlapping Mode 2 VisBuf raster + 7-bucket primary shading.
+ *   POST    (Window 2): lt2_lights_air* + sharc_resolve + regir_build overlapping DLSS-RR / FSR 4.
+ * Controlled by HALO_VULKAN_ASYNC_SCHED (default ON = 1; "0" disables Window 1 while preserving
+ * Wave 18A's Window 2 lights_air / sharc / regir overlap). */
+#ifndef XGPU_VULKAN_ASYNC_STAGE_PREPASS
+#define XGPU_VULKAN_ASYNC_STAGE_PREPASS 0
+#define XGPU_VULKAN_ASYNC_STAGE_POST 1
+#define XGPU_VULKAN_ASYNC_STAGES 2
+#define XGPU_VULKAN_ASYNC_STAGE_JOBS_MAX 8
+
+typedef void (*xgpu_vulkan_async_record_fn)(VkCommandBuffer acmd, void *ctx);
+typedef void (*xgpu_vulkan_async_finish_fn)(uint64_t async_serial, void *ctx);
+#endif
+
+int xgpu_vulkan_async_sched_enabled(void);
+uint64_t xgpu_vulkan_async_completed(void);
+int xgpu_vulkan_async_queue_families(uint32_t *out_gfx, uint32_t *out_async);
+int xgpu_vulkan_async_stage_arm(int stage);
+int xgpu_vulkan_async_stage_armed(int stage);
+uint64_t xgpu_vulkan_async_stage_in_flight(int stage);
+int xgpu_vulkan_async_stage_add_job(int stage, const char *name,
+	xgpu_vulkan_async_record_fn record_fn, xgpu_vulkan_async_record_fn release_fn,
+	xgpu_vulkan_async_finish_fn finish_fn, xgpu_vulkan_async_finish_fn acquire_fn, void *ctx);
+uint64_t xgpu_vulkan_async_stage_kick(int stage, VkPipelineStageFlags async_wait_stages);
+void xgpu_vulkan_async_stage_wait(int stage, VkPipelineStageFlags dst_stage, int flush_overlapped_gfx);
+void xgpu_vulkan_async_stage_cancel(int stage);
+
+/* Whether xgpu_vulkan_rt_build() already built/queued this frame's TLAS during Prepass Window 1. */
+int xgpu_vulkan_rt_prepass_scene_current(void);
+
+/* Window 1 (Prepass/VisBuf overlap) LT2 hooks: prepare lights_grid + lights_glow + weather_roof
+ * into XGPU_VULKAN_ASYNC_STAGE_PREPASS before Mode 2 VisBuf, wait right before PT compute,
+ * and cancel any un-kicked snapshot on early exit. */
+struct xgpu_vulkan_lt2_lights_prepass_job
+{
+	int has_grid;
+	uint32_t grid_groups[3];
+	int32_t grid_origin_count[4];
+	uint32_t grid_flags_cap[4];
+	struct xgpu_vulkan_buffer *grid_meta;
+	struct xgpu_vulkan_buffer *lists_buf;
+	int has_glow;
+	uint32_t glow_groups[3];
+	uint32_t glow_own[4];
+	struct xgpu_vulkan_buffer *glow_buf;
+	int glow_turn_index;
+	int glow_count;
+};
+int xgpu_vulkan_lt2_lights_prepass_prepare(struct xgpu_vulkan_lt2_frame *frame,
+	struct xgpu_vulkan_lt2_lights_prepass_job *out);
+void xgpu_vulkan_lt2_lights_prepass_finish(uint64_t async_serial,
+	const struct xgpu_vulkan_lt2_lights_prepass_job *job);
+void xgpu_vulkan_lt2_prepass_async_prepare(const struct xgpu_world_ao_pass *pass,
+	const unsigned char *cells, const struct xgpu_dynamic_lights_block *block);
+void xgpu_vulkan_lt2_prepass_async_wait(void);
+void xgpu_vulkan_lt2_prepass_async_cancel(void);
+
 /* DLSS-RR async compute overlap for volumetric air (lt2_lights_air_mark + lt2_lights_air):
 kick right before DLSS RR (overlapping RT Cores with Tensor Cores), wait at next frame's
 PREPASS_BEGIN (zero stall), cancel at frame_end if DLSS did not run this frame. */

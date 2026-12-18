@@ -560,6 +560,28 @@ struct vk_state
 	int async_image_hint;
 	int async_images_concurrent;
 	int async_buffer_hint;
+	/* multi-stage async compute batch scheduler (Wave 24A) */
+	int async_sched_env;
+	int async_sched_logged;
+	struct
+	{
+		int armed;
+		uint32_t job_count;
+		uint32_t in_flight_count;
+		uint64_t in_flight_serial;
+		struct
+		{
+			const char *name;
+			void (*record_fn)(VkCommandBuffer acmd, void *ctx);
+			void (*release_fn)(VkCommandBuffer acmd, void *ctx);
+			void (*finish_fn)(uint64_t async_serial, void *ctx);
+			void (*acquire_fn)(uint64_t async_serial, void *ctx);
+			void *ctx;
+		} jobs[8], in_flight[8];
+	} async_stages[2];
+	uint64_t async_sched_batches[2];
+	uint64_t async_sched_jobs[2];
+	uint64_t async_sched_stats_frame;
 	/* VK_KHR_ray_tracing_pipeline SBT properties when capabilities.ray_tracing_ser */
 	uint32_t ser_handle_size, ser_base_align, ser_handle_align;
 	/* Vulkan 1.2 descriptor indexing bindless UPDATE_AFTER_BIND enabled */
@@ -1505,6 +1527,29 @@ XGPU_VK_HIDDEN int xgpu_vk_format_has(VkFormat format, int buffer, VkFormatFeatu
 #define format_has(...) xgpu_vk_format_has(__VA_ARGS__)
 XGPU_VK_HIDDEN uint32_t xgpu_vk_schema_hash_u32(uint32_t h, uint32_t v);
 #define schema_hash_u32(...) xgpu_vk_schema_hash_u32(__VA_ARGS__)
+
+#ifndef XGPU_VULKAN_ASYNC_STAGE_PREPASS
+#define XGPU_VULKAN_ASYNC_STAGE_PREPASS 0
+#define XGPU_VULKAN_ASYNC_STAGE_POST 1
+#define XGPU_VULKAN_ASYNC_STAGES 2
+#define XGPU_VULKAN_ASYNC_STAGE_JOBS_MAX 8
+
+typedef void (*xgpu_vulkan_async_record_fn)(VkCommandBuffer acmd, void *ctx);
+typedef void (*xgpu_vulkan_async_finish_fn)(uint64_t async_serial, void *ctx);
+#endif
+
+int xgpu_vulkan_async_sched_enabled(void);
+uint64_t xgpu_vulkan_async_completed(void);
+int xgpu_vulkan_async_queue_families(uint32_t *out_gfx, uint32_t *out_async);
+int xgpu_vulkan_async_stage_arm(int stage);
+int xgpu_vulkan_async_stage_armed(int stage);
+uint64_t xgpu_vulkan_async_stage_in_flight(int stage);
+int xgpu_vulkan_async_stage_add_job(int stage, const char *name,
+	xgpu_vulkan_async_record_fn record_fn, xgpu_vulkan_async_record_fn release_fn,
+	xgpu_vulkan_async_finish_fn finish_fn, xgpu_vulkan_async_finish_fn acquire_fn, void *ctx);
+uint64_t xgpu_vulkan_async_stage_kick(int stage, VkPipelineStageFlags async_wait_stages);
+void xgpu_vulkan_async_stage_wait(int stage, VkPipelineStageFlags dst_stage, int flush_overlapped_gfx);
+void xgpu_vulkan_async_stage_cancel(int stage);
 
 #define pass_end() xgpu_vk_pass_end_from(__func__)
 #define main_commands() xgpu_vk_main_commands_from(__func__)

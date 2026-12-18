@@ -1545,6 +1545,15 @@ XGPU_VK_HIDDEN void async_compute_destroy(void)
 {
 	uint32_t index;
 
+	if (vk.direct_stats_env || vk.async_sched_batches[0] || vk.async_sched_batches[1])
+	{
+		if (vk.direct_stats_env)
+			host_logf(HOST_LOG_INFO, "vulkan: stats: async_sched total prepass_batches=%llu (%llu jobs) post_batches=%llu (%llu jobs)",
+				(unsigned long long)vk.async_sched_batches[XGPU_VULKAN_ASYNC_STAGE_PREPASS],
+				(unsigned long long)vk.async_sched_jobs[XGPU_VULKAN_ASYNC_STAGE_PREPASS],
+				(unsigned long long)vk.async_sched_batches[XGPU_VULKAN_ASYNC_STAGE_POST],
+				(unsigned long long)vk.async_sched_jobs[XGPU_VULKAN_ASYNC_STAGE_POST]);
+	}
 	if (vk.device)
 	{
 		for (index = 0; index < SLOTS; index++)
@@ -1567,6 +1576,12 @@ XGPU_VK_HIDDEN void async_compute_destroy(void)
 	vk.async_slot = 0;
 	vk.async_wait_serial = 0;
 	vk.async_wait_stage = 0;
+	memset(vk.async_stages, 0, sizeof(vk.async_stages));
+	memset(vk.async_sched_batches, 0, sizeof(vk.async_sched_batches));
+	memset(vk.async_sched_jobs, 0, sizeof(vk.async_sched_jobs));
+	vk.async_sched_stats_frame = 0;
+	vk.async_sched_env = 0;
+	vk.async_sched_logged = 0;
 }
 
 static void async_serial_wait(uint64_t serial)
@@ -1742,16 +1757,22 @@ VkCommandBuffer xgpu_vulkan_async_compute_begin(void)
 	return vk.async_cmds[slot];
 }
 
-uint64_t xgpu_vulkan_async_compute_submit(VkCommandBuffer cmd, uint64_t wait_graphics_serial)
+static uint64_t async_compute_submit_ex(VkCommandBuffer cmd, uint64_t wait_graphics_serial,
+	VkPipelineStageFlags wait_stage)
 {
 	VkSubmitInfo info;
 	VkTimelineSemaphoreSubmitInfo timeline;
-	VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
 	uint64_t serial;
 	uint32_t index;
 
 	if (!cmd || !xgpu_vulkan_async_compute_available())
 		return 0;
+	if (!wait_stage)
+		wait_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+	if (!vk.capabilities.ray_queries)
+		wait_stage &= ~(VkPipelineStageFlags)VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+	if (!wait_stage)
+		wait_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
 	if (!check(vkEndCommandBuffer(cmd), "vkEndCommandBuffer(async)"))
 		return 0;
 	serial = ++vk.async_serial;
@@ -1796,15 +1817,242 @@ uint64_t xgpu_vulkan_async_compute_submit(VkCommandBuffer cmd, uint64_t wait_gra
 	return serial;
 }
 
+uint64_t xgpu_vulkan_async_compute_submit(VkCommandBuffer cmd, uint64_t wait_graphics_serial)
+{
+	return async_compute_submit_ex(cmd, wait_graphics_serial, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+}
+
 void xgpu_vulkan_async_compute_wait_main(uint64_t async_serial, VkPipelineStageFlags dst_stage)
 {
 	if (!async_serial || !xgpu_vulkan_async_compute_available())
 		return;
+	if (!vk.capabilities.ray_queries)
+		dst_stage &= ~(VkPipelineStageFlags)VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+	if (!vk.capabilities.ray_tracing_ser)
+		dst_stage &= ~(VkPipelineStageFlags)VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR;
 	if (!dst_stage)
 		dst_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 	if (async_serial > vk.async_wait_serial)
 		vk.async_wait_serial = async_serial;
 	vk.async_wait_stage |= dst_stage;
+}
+
+int xgpu_vulkan_async_sched_enabled(void)
+{
+	if (!xgpu_vulkan_async_compute_available())
+		return 0;
+	if (!vk.async_sched_env)
+	{
+		const char *env = getenv("HALO_VULKAN_ASYNC_SCHED");
+
+		vk.async_sched_env = (env && env[0] == '0' && env[1] == '\0') ? -1 : 1;
+		if (!vk.async_sched_logged)
+		{
+			if (vk.async_sched_env > 0)
+				host_logf(HOST_LOG_INFO, "vulkan: async compute scheduler active "
+					"(prepass_batch=as_scene+lights_grid+lights_glow+weather_roof, "
+					"post_batch=lights_air+sharc_resolve+regir_build)");
+			else
+				host_logf(HOST_LOG_INFO, "vulkan: async compute scheduler prepass disabled via "
+					"HALO_VULKAN_ASYNC_SCHED=0 (prepass_batch=off, "
+					"post_batch=lights_air+sharc_resolve+regir_build)");
+			vk.async_sched_logged = 1;
+		}
+	}
+	return vk.async_sched_env > 0;
+}
+
+uint64_t xgpu_vulkan_async_completed(void)
+{
+	return async_completed_serial();
+}
+
+int xgpu_vulkan_async_queue_families(uint32_t *out_gfx, uint32_t *out_async)
+{
+	if (!xgpu_vulkan_async_compute_available())
+		return 0;
+	if (out_gfx)
+		*out_gfx = vk.queue_family;
+	if (out_async)
+		*out_async = vk.async_family;
+	return 1;
+}
+
+int xgpu_vulkan_async_stage_arm(int stage)
+{
+	if (stage < 0 || stage >= XGPU_VULKAN_ASYNC_STAGES || !xgpu_vulkan_async_compute_available())
+		return 0;
+	if (vk.async_stages[stage].job_count > 0)
+		xgpu_vulkan_async_stage_cancel(stage);
+	vk.async_stages[stage].armed = 1;
+	vk.async_stages[stage].job_count = 0;
+	return 1;
+}
+
+int xgpu_vulkan_async_stage_armed(int stage)
+{
+	if (stage < 0 || stage >= XGPU_VULKAN_ASYNC_STAGES)
+		return 0;
+	return vk.async_stages[stage].armed != 0;
+}
+
+uint64_t xgpu_vulkan_async_stage_in_flight(int stage)
+{
+	if (stage < 0 || stage >= XGPU_VULKAN_ASYNC_STAGES)
+		return 0;
+	return vk.async_stages[stage].in_flight_serial;
+}
+
+int xgpu_vulkan_async_stage_add_job(int stage, const char *name,
+	xgpu_vulkan_async_record_fn record_fn, xgpu_vulkan_async_record_fn release_fn,
+	xgpu_vulkan_async_finish_fn finish_fn, xgpu_vulkan_async_finish_fn acquire_fn, void *ctx)
+{
+	uint32_t idx;
+
+	if (stage < 0 || stage >= XGPU_VULKAN_ASYNC_STAGES || !vk.async_stages[stage].armed)
+		return 0;
+	idx = vk.async_stages[stage].job_count;
+	if (idx >= XGPU_VULKAN_ASYNC_STAGE_JOBS_MAX)
+		return 0;
+	vk.async_stages[stage].jobs[idx].name = name;
+	vk.async_stages[stage].jobs[idx].record_fn = record_fn;
+	vk.async_stages[stage].jobs[idx].release_fn = release_fn;
+	vk.async_stages[stage].jobs[idx].finish_fn = finish_fn;
+	vk.async_stages[stage].jobs[idx].acquire_fn = acquire_fn;
+	vk.async_stages[stage].jobs[idx].ctx = ctx;
+	vk.async_stages[stage].job_count = idx + 1u;
+	return 1;
+}
+
+void xgpu_vulkan_async_stage_cancel(int stage)
+{
+	uint32_t i, count;
+	struct
+	{
+		xgpu_vulkan_async_finish_fn finish_fn;
+		void *ctx;
+	} pending[XGPU_VULKAN_ASYNC_STAGE_JOBS_MAX];
+
+	if (stage < 0 || stage >= XGPU_VULKAN_ASYNC_STAGES)
+		return;
+	count = vk.async_stages[stage].job_count;
+	for (i = 0; i < count && i < XGPU_VULKAN_ASYNC_STAGE_JOBS_MAX; i++)
+	{
+		pending[i].finish_fn = vk.async_stages[stage].jobs[i].finish_fn;
+		pending[i].ctx = vk.async_stages[stage].jobs[i].ctx;
+	}
+	vk.async_stages[stage].armed = 0;
+	vk.async_stages[stage].job_count = 0;
+	for (i = 0; i < count; i++)
+	{
+		if (pending[i].finish_fn)
+			pending[i].finish_fn(0, pending[i].ctx);
+	}
+}
+
+uint64_t xgpu_vulkan_async_stage_kick(int stage, VkPipelineStageFlags async_wait_stages)
+{
+	VkCommandBuffer acmd;
+	uint64_t g_serial, async_serial = 0;
+	uint32_t i, count;
+
+	if (stage < 0 || stage >= XGPU_VULKAN_ASYNC_STAGES)
+		return 0;
+	count = vk.async_stages[stage].job_count;
+	if (!vk.async_stages[stage].armed || !count)
+	{
+		vk.async_stages[stage].armed = 0;
+		vk.async_stages[stage].job_count = 0;
+		return 0;
+	}
+	/* Defensively drain any stale in-flight batch on the same stage before replacing it. */
+	if (vk.async_stages[stage].in_flight_serial)
+		xgpu_vulkan_async_stage_wait(stage, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0);
+	/* Flush prior graphics work (e.g. G1: uploads, rt_skin, QFOT releases, layout transitions)
+	 * so ONE async command buffer submission waits on a concrete graphics timeline value. */
+	g_serial = xgpu_vulkan_fence();
+	acmd = xgpu_vulkan_async_compute_begin();
+	if (!acmd)
+	{
+		xgpu_vulkan_async_stage_cancel(stage);
+		return 0;
+	}
+	for (i = 0; i < count; i++)
+	{
+		if (vk.async_stages[stage].jobs[i].record_fn)
+			vk.async_stages[stage].jobs[i].record_fn(acmd, vk.async_stages[stage].jobs[i].ctx);
+	}
+	for (i = 0; i < count; i++)
+	{
+		if (vk.async_stages[stage].jobs[i].release_fn)
+			vk.async_stages[stage].jobs[i].release_fn(acmd, vk.async_stages[stage].jobs[i].ctx);
+	}
+	async_serial = async_compute_submit_ex(acmd, g_serial, async_wait_stages);
+	if (!async_serial)
+	{
+		xgpu_vulkan_async_stage_cancel(stage);
+		return 0;
+	}
+	memcpy(vk.async_stages[stage].in_flight, vk.async_stages[stage].jobs,
+		(size_t)count * sizeof(vk.async_stages[stage].jobs[0]));
+	vk.async_stages[stage].in_flight_count = count;
+	vk.async_stages[stage].in_flight_serial = async_serial;
+	vk.async_stages[stage].armed = 0;
+	vk.async_stages[stage].job_count = 0;
+	for (i = 0; i < count; i++)
+	{
+		if (vk.async_stages[stage].in_flight[i].finish_fn)
+			vk.async_stages[stage].in_flight[i].finish_fn(async_serial, vk.async_stages[stage].in_flight[i].ctx);
+	}
+	vk.async_sched_batches[stage]++;
+	vk.async_sched_jobs[stage] += count;
+	if (!vk.async_sched_logged)
+		(void)xgpu_vulkan_async_sched_enabled();
+	if (vk.direct_stats_env && vk.frame >= vk.async_sched_stats_frame + 600u)
+	{
+		vk.async_sched_stats_frame = vk.frame;
+		host_logf(HOST_LOG_INFO, "vulkan: stats: async_sched prepass_batches=%llu (%llu jobs) post_batches=%llu (%llu jobs)",
+			(unsigned long long)vk.async_sched_batches[XGPU_VULKAN_ASYNC_STAGE_PREPASS],
+			(unsigned long long)vk.async_sched_jobs[XGPU_VULKAN_ASYNC_STAGE_PREPASS],
+			(unsigned long long)vk.async_sched_batches[XGPU_VULKAN_ASYNC_STAGE_POST],
+			(unsigned long long)vk.async_sched_jobs[XGPU_VULKAN_ASYNC_STAGE_POST]);
+	}
+	return async_serial;
+}
+
+void xgpu_vulkan_async_stage_wait(int stage, VkPipelineStageFlags dst_stage, int flush_overlapped_gfx)
+{
+	uint64_t serial;
+	uint32_t i, count;
+	struct
+	{
+		xgpu_vulkan_async_finish_fn acquire_fn;
+		void *ctx;
+	} pending[XGPU_VULKAN_ASYNC_STAGE_JOBS_MAX];
+
+	if (stage < 0 || stage >= XGPU_VULKAN_ASYNC_STAGES)
+		return;
+	serial = vk.async_stages[stage].in_flight_serial;
+	if (!serial)
+		return;
+	count = vk.async_stages[stage].in_flight_count;
+	for (i = 0; i < count && i < XGPU_VULKAN_ASYNC_STAGE_JOBS_MAX; i++)
+	{
+		pending[i].acquire_fn = vk.async_stages[stage].in_flight[i].acquire_fn;
+		pending[i].ctx = vk.async_stages[stage].in_flight[i].ctx;
+	}
+	vk.async_stages[stage].in_flight_serial = 0;
+	vk.async_stages[stage].in_flight_count = 0;
+	/* Submit overlapped graphics work (e.g. G2 VisBuf) WITHOUT waiting on this async batch,
+	 * then attach the timeline semaphore wait to the consumer graphics batch (G3) that follows. */
+	if (flush_overlapped_gfx && vk.recording)
+		(void)xgpu_vulkan_fence();
+	xgpu_vulkan_async_compute_wait_main(serial, dst_stage);
+	for (i = 0; i < count; i++)
+	{
+		if (pending[i].acquire_fn)
+			pending[i].acquire_fn(serial, pending[i].ctx);
+	}
 }
 
 /* Wait until graphics serial `fence` AND any async compute work submitted at or before

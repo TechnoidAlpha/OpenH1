@@ -1623,11 +1623,35 @@ void vkstream_pt_primary_flush(const struct xgpu_world_ao_pass *end_pass)
 	if (end_pass)
 		vkstream_targets_bind();
 	if (!depth_img || !vkstream_material->targets[0] || !vkstream_material->targets[2] ||
-		!vkstream_prepass.inputs || !vkstream_prepass.guides || !xgpu_vulkan_rt_build())
+		!vkstream_prepass.inputs || !vkstream_prepass.guides)
 		return;
 
 	prev_same_viewport = vkstream_prepass.prev_world_camera_valid &&
 		!memcmp(vkstream_prepass.prev_world_viewport, vkstream_prepass.drawn_viewport, sizeof(vkstream_prepass.prev_world_viewport));
+	{
+		/* Wave 24A (Window 1: Prepass/VisBuf overlap): in Mode 2 VisBuf, none of the raster/shade
+		 * shaders read the TLAS, light grid, glow summaries, or weather roof. Batch AS scene +
+		 * lt2_lights_grid + lt2_lights_glow + lt2_weather_roof into ONE vk.async_queue submission
+		 * before Mode 2 VisBuf starts on vk.queue, and wait right before PT compute in lt2_draw(). */
+		int prepass_async = (xgpu_vulkan_lt2_primary_mode() == 2) && xgpu_vulkan_async_sched_enabled();
+
+		if (prepass_async)
+			prepass_async = xgpu_vulkan_async_stage_arm(XGPU_VULKAN_ASYNC_STAGE_PREPASS);
+		if (!xgpu_vulkan_rt_build())
+		{
+			if (prepass_async)
+				xgpu_vulkan_lt2_prepass_async_cancel();
+			return;
+		}
+		if (prepass_async)
+		{
+			if (prev_same_viewport && vkstream_lights_cells)
+				xgpu_vulkan_lt2_prepass_async_prepare(&pass_use, vkstream_lights_cells, &vkstream_lights_block);
+			(void)xgpu_vulkan_async_stage_kick(XGPU_VULKAN_ASYNC_STAGE_PREPASS,
+				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+				VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR);
+		}
+	}
 	fp_valid = (xgpu_vulkan_lt2_primary_mode() == 2) && vkstream_prepass.fp_camera_captured && !vkstream_prepass.fp_d3d8_drawn;
 	fp_prev_same = fp_valid && vkstream_prepass.fp_prev_camera_valid &&
 		!memcmp(vkstream_prepass.prev_fp_viewport, vkstream_prepass.drawn_viewport, sizeof(vkstream_prepass.prev_fp_viewport));
@@ -1724,8 +1748,11 @@ void vkstream_world_ao_prepass(void *context, const struct xgpu_stream_world_ao_
 		vkstream_hud_batch_frame_reset();
 		vkstream_pt_prepass_depth_clear_flush(0);
 
-		/* Cancel any un-kicked air snapshot (e.g. menu/native transition) and wait for prior
-		 * frame's async volumetric air pass before clearing prepass.inputs or rebuilding TLAS. */
+		/* Cancel any un-kicked prepass/post snapshots (e.g. menu/native transition) and wait for
+		 * prior frame's async volumetric air pass (or any lingering prepass async batch) before
+		 * clearing prepass.inputs or rebuilding TLAS. */
+		xgpu_vulkan_lt2_prepass_async_cancel();
+		xgpu_vulkan_lt2_prepass_async_wait();
 		xgpu_vulkan_lt2_air_async_cancel();
 		xgpu_vulkan_lt2_air_async_wait_prepass();
 

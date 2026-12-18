@@ -243,13 +243,11 @@ static struct
 	int upscaler_recent;
 	int weather_visor_env;
 	struct xgpu_vulkan_image *weather_roof;
-	/* dedicated async compute queue overlap state (weather roof & air grid) */
-	uint64_t weather_roof_async_serial;
-	struct lt2_async_set_ref weather_roof_async_set;
-	uint64_t air_async_serial;
+	/* multi-stage async compute overlap state (Window 1 prepass & Window 2 post) */
 	int air_async_has_air;
-	struct lt2_async_set_ref air_async_set;
-	int async_logged;
+	uint64_t prepass_weather_frame;
+	float prepass_weather_ox, prepass_weather_oy, prepass_weather_cam_z;
+	float prev_time_delta;
 	int prev_volume_sun;
 	/* NVIDIA Hardware SER (VK_KHR_ray_tracing_pipeline + VK_NV_ray_tracing_invocation_reorder) */
 	VkShaderStageFlags push_stages;
@@ -269,8 +267,7 @@ static struct
 #endif
 } lt2 = {
 	.whole_frames = LT2_WHOLE_NONE_HELD,
-	.weather_roof_async_set = { -1, -1, -1 },
-	.air_async_set = { -1, -1, -1 },
+	.prepass_weather_frame = UINT64_MAX,
 };
 
 static void lt2_cache_forget(void);
@@ -2150,6 +2147,16 @@ static void lt2_buffers_touch_and_pin(const struct lt2_internal *internal, struc
 	}
 }
 
+static void lt2_async_set_mark_buffers(const struct lt2_async_set_ref *ref, uint64_t async_serial)
+{
+	uint32_t i;
+
+	if (!ref || !async_serial)
+		return;
+	for (i = 0; i < ref->pinned_count; i++)
+		xgpu_vulkan_buffer_mark_async(ref->pinned_buffers[i], async_serial);
+}
+
 static void lt2_async_set_release(struct lt2_async_set_ref *ref, uint64_t serial)
 {
 	uint32_t i;
@@ -3361,10 +3368,11 @@ int xgpu_vulkan_lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_wor
 		lt2.cycle_frames++;
 	}
 
-	/* Ensure any pending weather-roof async work is synchronized before returning.
-	 * DLSS-RR async air is intentionally NOT waited here: it kicks right before
-	 * xgpu_vulkan_dlss_upscale() and waits at the next frame's PREPASS_BEGIN. */
-	lt2_weather_roof_wait(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+	/* Ensure any pending Window 1 prepass async work is synchronized before returning
+	 * (in case lt2_draw returned early). Window 2 POST async work (lights_air + sharc + regir)
+	 * is intentionally NOT waited here: it kicks right before DLSS-RR / FSR 4 and waits at the
+	 * next frame's PREPASS_BEGIN (or before PT compute if buffer-only). */
+	xgpu_vulkan_lt2_prepass_async_wait();
 	/* (the frame's piece of outside work ended: the draws after it wait for
 	it, its full barrier) */
 	lt2_section_close();

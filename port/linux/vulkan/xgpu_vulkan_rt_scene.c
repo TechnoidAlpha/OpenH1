@@ -823,6 +823,11 @@ static void rt_scene_records(const struct rt_scene *scene)
 
 /* (a map let go of: its objects' demotions, its facts and its lightmap
 pages' sizes with it) */
+static uint64_t rt_scene_async_serial[RT_SCENES];
+static uint64_t rt_prepass_built_frame = UINT64_MAX;
+static uint64_t rt_prepass_built_instances_serial;
+static uint64_t rt_prepass_built_meshes_serial;
+
 void rt_facts_forget(void)
 {
 	static const uint32_t none[SCENE_TEXTURE_SLOTS * SCENE_TEXTURE_WORDS];
@@ -838,6 +843,8 @@ void rt_facts_forget(void)
 	rt.facts_known = 0;
 	rt.facts_next_count = -1;
 	rt_facts_said = 0;
+	memset(rt_scene_async_serial, 0, sizeof(rt_scene_async_serial));
+	rt_prepass_built_frame = UINT64_MAX;
 	if (rt.prev_inst[0])
 		memset(rt.prev_inst[0], 0, RT_PREV_INST_HASH * sizeof(*rt.prev_inst[0]));
 	if (rt.prev_inst[1])
@@ -1522,15 +1529,17 @@ int rt_instance_of(const struct xgpu_world_ao_instance *given, VkAccelerationStr
 /* a scene's instances built into its structure, in the commands; or,
 from (not NULL), its structure refit from from's, whose instances were
 the same but for their transforms (and their structures' contents: a
-skinned object's refit), as rt_scene_refits found */
-static void rt_scene_build(VkCommandBuffer commands, struct rt_scene *scene, uint32_t count, const struct rt_scene *from,
-	VkDeviceAddress instances_address)
+skinned object's refit), as rt_scene_refits found. When is_async is nonzero,
+only compute-queue-valid pipeline stages are used in the post-build barrier. */
+static void rt_scene_build_ex(VkCommandBuffer commands, struct rt_scene *scene, uint32_t count,
+	const struct rt_scene *from, VkDeviceAddress instances_address, int is_async)
 {
 	VkAccelerationStructureGeometryKHR geometry;
 	VkAccelerationStructureBuildGeometryInfoKHR info;
 	VkAccelerationStructureBuildRangeInfoKHR range;
 	const VkAccelerationStructureBuildRangeInfoKHR *ranges = &range;
 	VkMemoryBarrier barrier;
+	VkPipelineStageFlags dst_stages;
 
 	memset(&geometry, 0, sizeof(geometry));
 	geometry.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
@@ -1556,13 +1565,19 @@ static void rt_scene_build(VkCommandBuffer commands, struct rt_scene *scene, uin
 	barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
 	barrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
 	barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
-	rt.barrier(commands, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-		VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
-		VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
-		rt_ser_stage_bit(),
+	dst_stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+	if (!is_async)
+		dst_stages |= VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | rt_ser_stage_bit();
+	rt.barrier(commands, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, dst_stages,
 		0, 1, &barrier, 0, NULL, 0, NULL);
 	scene->built = 1;
 	scene->count = count;
+}
+
+static void rt_scene_build(VkCommandBuffer commands, struct rt_scene *scene, uint32_t count, const struct rt_scene *from,
+	VkDeviceAddress instances_address)
+{
+	rt_scene_build_ex(commands, scene, count, from, instances_address, 0);
 }
 
 /* a built instance's world bounding sphere: its mesh's, by its transform
@@ -1889,14 +1904,19 @@ void rt_instances_records(uint32_t count)
 	}
 }
 
-/* the scene's instances (count) written by the pass, in the commands,
-before their builds read them: the moves (every given instance's
-transform where rt.transforms_whole) scattered
-into the kept transforms, then each built instance from its record and its
-given instance's transform. The scene's upload (no work not yet done reads
-it: its scene's) holds the pass's words, the records (written again only
-where it holds others) and the moves. 0: none written (no room) */
-static int rt_instances_write(VkCommandBuffer commands, struct rt_scene *scene, uint32_t count, int moved_only)
+/* Prepared state for GPU instance-writer dispatch (either synchronous on graphics
+or batched onto vk.async_queue during Window 1 Prepass/VisBuf overlap). */
+struct rt_instances_dispatch
+{
+	uint32_t which;
+	uint32_t moves;
+	uint32_t count;
+	int patch_only;
+	int needed;
+};
+
+static int rt_instances_prepare(struct rt_scene *scene, uint32_t count, int moved_only,
+	struct rt_instances_dispatch *disp)
 {
 	uint32_t which = (uint32_t)(scene - rt.scenes);
 	int patch_only = moved_only && !rt.transforms_whole && rt.gpu_instances_valid;
@@ -1906,8 +1926,12 @@ static int rt_instances_write(VkCommandBuffer commands, struct rt_scene *scene, 
 	VkDeviceSize bytes = ((VkDeviceSize)moves_at + (VkDeviceSize)moves_cap * RT_MOVE_WORDS) * 4u;
 	VkDescriptorBufferInfo buffers[RT_INSTANCES_BUFFERS];
 	VkWriteDescriptorSet write;
-	VkMemoryBarrier barrier;
 
+	memset(disp, 0, sizeof(*disp));
+	disp->which = which;
+	disp->moves = moves;
+	disp->count = count;
+	disp->patch_only = patch_only;
 	/* (steady-state frame with no moved transforms and persistent device-local
 	rt.gpu_instances already populated—or empty build with nothing to write:
 	zero upload, zero compute dispatch, zero compute barriers needed) */
@@ -1999,6 +2023,16 @@ static int rt_instances_write(VkCommandBuffer commands, struct rt_scene *scene, 
 		scene->instances_bound[1] = rt.transforms.buffer;
 		scene->instances_bound[2] = rt.gpu_instances.buffer;
 	}
+	disp->needed = 1;
+	return 1;
+}
+
+static void rt_instances_record(VkCommandBuffer commands, const struct rt_instances_dispatch *disp)
+{
+	VkMemoryBarrier barrier;
+
+	if (!disp || !disp->needed)
+		return;
 	/* (the kept transforms and persistent device-local instance buffer: no
 	earlier compute pass writes or TLAS build reads still in flight) */
 	memset(&barrier, 0, sizeof(barrier));
@@ -2008,13 +2042,13 @@ static int rt_instances_write(VkCommandBuffer commands, struct rt_scene *scene, 
 	rt.barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
 		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, NULL, 0, NULL);
 	rt.bind_sets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, rt.instances_pipeline_layout, 0, 1,
-		&rt.instances_sets[which], 0, NULL);
-	if (moves)
+		&rt.instances_sets[disp->which], 0, NULL);
+	if (disp->moves)
 	{
 		rt.bind_pipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, rt.instances_pipelines[1]);
-		rt.dispatch(commands, (moves + 63u) / 64u, 1, 1);
+		rt.dispatch(commands, (disp->moves + 63u) / 64u, 1, 1);
 		/* (in full mode, moved transforms must be visible before MODE 0 reads them) */
-		if (!patch_only && count)
+		if (!disp->patch_only && disp->count)
 		{
 			barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
 			barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
@@ -2022,10 +2056,10 @@ static int rt_instances_write(VkCommandBuffer commands, struct rt_scene *scene, 
 				NULL, 0, NULL);
 		}
 	}
-	if (!patch_only && count)
+	if (!disp->patch_only && disp->count)
 	{
 		rt.bind_pipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, rt.instances_pipelines[0]);
-		rt.dispatch(commands, (count + 63u) / 64u, 1, 1);
+		rt.dispatch(commands, (disp->count + 63u) / 64u, 1, 1);
 	}
 	/* (written before the builds read them: an instance buffer is a
 	build's input, read as a shader's) */
@@ -2033,7 +2067,6 @@ static int rt_instances_write(VkCommandBuffer commands, struct rt_scene *scene, 
 	barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
 	rt.barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, 0, 1,
 		&barrier, 0, NULL, 0, NULL);
-	return 1;
 }
 
 /* a build that made no scene: the next one's state made again, its
@@ -2142,6 +2175,143 @@ static void rt_scene_colours(const struct rt_scene *scene)
 	memcpy(rt.scenes[which].colours_key, key, sizeof(key));
 }
 
+/* Wave 24A: Window 1 (Prepass/VisBuf overlap) async TLAS + instances.comp job state. */
+struct rt_scene_async_job
+{
+	struct rt_scene *scene;
+	const struct rt_scene *from;
+	uint32_t which;
+	int from_which;
+	uint32_t count;
+	VkDeviceAddress instances_address;
+	int gpu;
+	struct rt_instances_dispatch disp;
+	VkBuffer qfot_bufs[6];
+	uint32_t qfot_count;
+	uint32_t gfx_family, async_family;
+};
+
+static struct rt_scene_async_job rt_scene_job;
+
+static void rt_async_qfot_add(struct rt_scene_async_job *job, VkBuffer buf)
+{
+	uint32_t i;
+
+	if (!buf || job->qfot_count >= 6u)
+		return;
+	for (i = 0; i < job->qfot_count; i++)
+	{
+		if (job->qfot_bufs[i] == buf)
+			return;
+	}
+	job->qfot_bufs[job->qfot_count++] = buf;
+}
+
+static void rt_async_qfot_emit(VkCommandBuffer cmd, const VkBuffer *bufs, uint32_t count,
+	uint32_t src_family, uint32_t dst_family,
+	VkPipelineStageFlags src_stage, VkAccessFlags src_access,
+	VkPipelineStageFlags dst_stage, VkAccessFlags dst_access)
+{
+	VkBufferMemoryBarrier barriers[6];
+	uint32_t i, n = 0;
+
+	if (!cmd || !count || src_family == dst_family)
+		return;
+	for (i = 0; i < count && n < 6u; i++)
+	{
+		if (!bufs[i])
+			continue;
+		memset(&barriers[n], 0, sizeof(barriers[n]));
+		barriers[n].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+		barriers[n].srcAccessMask = src_access;
+		barriers[n].dstAccessMask = dst_access;
+		barriers[n].srcQueueFamilyIndex = src_family;
+		barriers[n].dstQueueFamilyIndex = dst_family;
+		barriers[n].buffer = bufs[i];
+		barriers[n].offset = 0;
+		barriers[n].size = VK_WHOLE_SIZE;
+		n++;
+	}
+	if (n)
+		rt.barrier(cmd, src_stage, dst_stage, 0, 0, NULL, n, barriers, 0, NULL);
+}
+
+static void rt_scene_async_record(VkCommandBuffer acmd, void *ctx)
+{
+	struct rt_scene_async_job *job = ctx;
+
+	rt_async_qfot_emit(acmd, job->qfot_bufs, job->qfot_count,
+		job->gfx_family, job->async_family,
+		VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0,
+		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+		VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+		VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
+	if (job->gpu)
+		rt_instances_record(acmd, &job->disp);
+	rt_scene_build_ex(acmd, job->scene, job->count, job->from, job->instances_address, 1);
+}
+
+static void rt_scene_async_release(VkCommandBuffer acmd, void *ctx)
+{
+	struct rt_scene_async_job *job = ctx;
+
+	/* Runs at the end of A1 AFTER all Window 1 jobs (including lt2_weather_roof.comp)
+	 * have finished reading the TLAS, releasing ownership back to the graphics family. */
+	rt_async_qfot_emit(acmd, job->qfot_bufs, job->qfot_count,
+		job->async_family, job->gfx_family,
+		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+		VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+		VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0);
+}
+
+static void rt_scene_async_finish(uint64_t async_serial, void *ctx)
+{
+	struct rt_scene_async_job *job = ctx;
+
+	if (async_serial)
+	{
+		if (job->which < RT_SCENES)
+			rt_scene_async_serial[job->which] = async_serial;
+		if (job->from_which >= 0 && job->from_which < RT_SCENES)
+			rt_scene_async_serial[job->from_which] = async_serial;
+		return;
+	}
+	/* Async submit failed or was cancelled: fall back to synchronous build on graphics. */
+	rt_prepass_built_frame = UINT64_MAX;
+	{
+		VkCommandBuffer cmd = xgpu_vulkan_early_commands();
+
+		if (job->gpu)
+			rt_instances_record(cmd, &job->disp);
+		rt_scene_build_ex(cmd, job->scene, job->count, job->from, job->instances_address, 0);
+	}
+}
+
+static void rt_scene_async_acquire(uint64_t async_serial, void *ctx)
+{
+	struct rt_scene_async_job *job = ctx;
+	VkCommandBuffer cmd;
+
+	(void)async_serial;
+	cmd = xgpu_vulkan_early_commands();
+	rt_async_qfot_emit(cmd, job->qfot_bufs, job->qfot_count,
+		job->async_family, job->gfx_family,
+		VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0,
+		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+		VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | rt_ser_stage_bit(),
+		VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+		VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR);
+}
+
+int xgpu_vulkan_rt_prepass_scene_current(void)
+{
+	return rt.ready && rt.current >= 0 &&
+		rt_prepass_built_frame == xgpu_vulkan_frame_number() &&
+		rt_prepass_built_instances_serial == rt.instances_serial &&
+		rt_prepass_built_meshes_serial == rt.meshes_serial &&
+		!rt.pending;
+}
+
 /* this build's scene (count instances: rt.instances_now's where the CPU
 writes them, or the GPU's from the records and the kept transforms),
 refit from from where it may be; 0 if none could be made */
@@ -2149,18 +2319,27 @@ int rt_scene_make(VkCommandBuffer commands, uint64_t serial, uint32_t count, con
 	int moved_only)
 {
 	struct rt_scene *scene = NULL;
+	struct rt_instances_dispatch inst_disp;
 	VkAccelerationStructureInstanceKHR *swap;
 	VkDeviceAddress instances_address;
-	uint64_t done;
-	uint32_t index;
-	int which;
+	uint64_t done, async_done;
+	uint32_t index, gfx_family = 0, async_family = 0;
+	int which, defer_async = 0;
+
+	/* Never touch rt.scenes / rt.transforms / rt.gpu_instances while a previous
+	 * PREPASS async TLAS build is still in flight. */
+	if (xgpu_vulkan_async_stage_in_flight(XGPU_VULKAN_ASYNC_STAGE_PREPASS))
+		xgpu_vulkan_async_stage_wait(XGPU_VULKAN_ASYNC_STAGE_PREPASS,
+			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, 0);
 
 	/* (a scene no work recorded so far reads, the GPU done with it; the
 	oldest waited for where none is) */
 	done = xgpu_vulkan_completed();
+	async_done = xgpu_vulkan_async_completed();
 	for (which = 0; which < RT_SCENES && !scene; which++)
 	{
-		if (rt.scenes[which].used < serial && rt.scenes[which].used <= done)
+		if (rt.scenes[which].used < serial && rt.scenes[which].used <= done &&
+			rt_scene_async_serial[which] <= async_done)
 			scene = &rt.scenes[which];
 	}
 	if (!scene)
@@ -2195,11 +2374,12 @@ int rt_scene_make(VkCommandBuffer commands, uint64_t serial, uint32_t count, con
 	unless it was made again, or another as large) */
 	if (from && (scene == from ? !scene->built : scene->capacity < from->capacity))
 		from = NULL;
+	memset(&inst_disp, 0, sizeof(inst_disp));
 	/* the instances: the persistent device-local buffer written on the GPU, or
 	a host-visible fallback buffer written here */
 	if (gpu)
 	{
-		if (!rt_instances_write(commands, scene, count, moved_only))
+		if (!rt_instances_prepare(scene, count, moved_only, &inst_disp))
 			return 0;
 		instances_address = rt.gpu_instances.address;
 	}
@@ -2213,7 +2393,59 @@ int rt_scene_make(VkCommandBuffer commands, uint64_t serial, uint32_t count, con
 	rt_scene_colours(scene);
 	if (rt.objects_opaque)
 		rt_scene_records(scene);
-	rt_scene_build(commands, scene, count, from, instances_address);
+	if (xgpu_vulkan_async_stage_armed(XGPU_VULKAN_ASYNC_STAGE_PREPASS) &&
+		xgpu_vulkan_async_queue_families(&gfx_family, &async_family))
+	{
+		memset(&rt_scene_job, 0, sizeof(rt_scene_job));
+		rt_scene_job.scene = scene;
+		rt_scene_job.from = from;
+		rt_scene_job.which = (uint32_t)(scene - rt.scenes);
+		rt_scene_job.from_which = from ? (int)(from - rt.scenes) : -1;
+		rt_scene_job.count = count;
+		rt_scene_job.instances_address = instances_address;
+		rt_scene_job.gpu = gpu;
+		rt_scene_job.disp = inst_disp;
+		rt_scene_job.gfx_family = gfx_family;
+		rt_scene_job.async_family = async_family;
+		rt_async_qfot_add(&rt_scene_job, scene->storage.buffer);
+		if (from && from != scene)
+			rt_async_qfot_add(&rt_scene_job, from->storage.buffer);
+		if (gpu)
+		{
+			rt_async_qfot_add(&rt_scene_job, rt.transforms.buffer);
+			rt_async_qfot_add(&rt_scene_job, rt.gpu_instances.buffer);
+			if (inst_disp.needed)
+				rt_async_qfot_add(&rt_scene_job, scene->upload.buffer);
+		}
+		else
+		{
+			rt_async_qfot_add(&rt_scene_job, scene->instances.buffer);
+		}
+		if (xgpu_vulkan_async_stage_add_job(XGPU_VULKAN_ASYNC_STAGE_PREPASS, "as_scene",
+			rt_scene_async_record, rt_scene_async_release, rt_scene_async_finish,
+			rt_scene_async_acquire, &rt_scene_job))
+		{
+			rt_async_qfot_emit(commands, rt_scene_job.qfot_bufs, rt_scene_job.qfot_count,
+				gfx_family, async_family,
+				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+				VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | rt_ser_stage_bit(),
+				VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR,
+				VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0);
+			scene->built = 1;
+			scene->count = count;
+			rt_prepass_built_frame = xgpu_vulkan_frame_number();
+			rt_prepass_built_instances_serial = rt.instances_serial;
+			rt_prepass_built_meshes_serial = rt.meshes_serial;
+			defer_async = 1;
+		}
+	}
+	if (!defer_async)
+	{
+		if (gpu)
+			rt_instances_record(commands, &inst_disp);
+		rt_scene_build(commands, scene, count, from, instances_address);
+		rt_prepass_built_frame = UINT64_MAX;
+	}
 	scene->used = serial;
 	/* (a refit's source is read by this submission's build too: not made
 	again before it is done, as a scene the passes read is not. Its last
