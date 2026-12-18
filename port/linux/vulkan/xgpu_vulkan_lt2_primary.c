@@ -1629,7 +1629,11 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 		prim_dispatch_shade(cmd, sets, tiles_x, tiles_y, heavy_indirect_offset);
 
 		/* 4. Mode 2 GPU-indirect 3D terrain micro-clutter directly into PT-native G-buffer + depth
-		 * (before deferred sky so horizon grass also contributes to Early-Z sky rejection) */
+		 * (before deferred sky so horizon grass also contributes to Early-Z sky rejection).
+		 * Wave 15C: Skip barrier + clutter pass completely when BSP PVS proves zero clutter visible. */
+		if (xgpu_vulkan_terrain_clutter_enabled() &&
+			(!xgpu_vulkan_terrain_clutter_gpu_cull_enabled() ||
+			 xgpu_vulkan_terrain_clutter_pvs_visible(params->pass->camera[0])))
 		{
 			struct xgpu_terrain_clutter_mode2_params clutter;
 
@@ -1664,6 +1668,7 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 			clutter.rectangle[2] = x1;
 			clutter.rectangle[3] = y1;
 			clutter.prev_valid = params->prev_valid;
+			clutter.inputs_depth_valid = 1;
 			(void)xgpu_vulkan_terrain_clutter_draw_mode2(&clutter);
 		}
 	}

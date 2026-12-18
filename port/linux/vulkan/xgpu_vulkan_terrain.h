@@ -148,7 +148,8 @@ struct xgpu_terrain_clutter_output
  *   words 0..11: rigid uniform-scale rotation matrix (s * R) row-major 3x4
  *   word  12:    packed_tint RGBA8 unorm (rgb * 2.0 = linear tint multiplier, a = straw/dust weight)
  *   word  13:    proto_flags (bits 0..7 = proto_id 0..11, bits 8..9 = hierarchical tier 0..3)
- *   words 14..15: padding for 64-byte alignment */
+ *   word  14:    optional 1-based BSP cluster ID (0 = unset / GPU-scattered; > 0 = cluster_id + 1)
+ *   word  15:    padding for 64-byte alignment */
 struct xgpu_terrain_clutter_instance
 {
 	float xform[3][4];
@@ -216,11 +217,17 @@ struct xgpu_terrain_clutter_proto_draw
 	float local_radius;
 };
 
-/* Feature switches (HALO_SCENERY_TERRAIN, HALO_SCENERY_CLUTTER, HALO_SCENERY_CLUTTER_GPU_SCATTER;
- * all default ON unless "0") */
+/* Feature switches (HALO_SCENERY_TERRAIN, HALO_SCENERY_CLUTTER, HALO_SCENERY_CLUTTER_GPU_SCATTER,
+ * HALO_CLUTTER_GPU_CULL; all default ON unless "0") */
 int xgpu_vulkan_terrain_enabled(void);
 int xgpu_vulkan_terrain_clutter_enabled(void);
 int xgpu_vulkan_terrain_clutter_gpu_scatter_enabled(void);
+int xgpu_vulkan_terrain_clutter_gpu_cull_enabled(void);
+
+/* Returns 1 if any clutter-eligible BSP ground cluster is potentially visible from eye[3]
+ * (or if PVS/cluster data is unavailable — conservative fallback). Returns 0 when BSP PVS
+ * proves zero clutter can be seen from eye[3] (e.g., deep inside indoor tunnels). */
+int xgpu_vulkan_terrain_clutter_pvs_visible(const float eye[3]);
 
 /* Reset cached pristine BSP, displaced groups, and clutter metadata on map/mesh release. */
 void xgpu_vulkan_terrain_reset(void);
@@ -333,6 +340,7 @@ struct xgpu_terrain_clutter_mode2_params
 	float viewport[4];
 	int32_t rectangle[4];
 	int prev_valid;
+	int inputs_depth_valid;            /* non-zero when params->inputs already holds current-frame opaque depth */
 };
 
 int xgpu_vulkan_terrain_clutter_draw_mode2(const struct xgpu_terrain_clutter_mode2_params *params);

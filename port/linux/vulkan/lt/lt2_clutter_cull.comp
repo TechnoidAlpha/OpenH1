@@ -1,14 +1,19 @@
 #version 460
+#extension GL_EXT_samplerless_texture_functions : require
 
 // LT2_CLUTTER_CULL.COMP
 //
-// Wave 3D: Mode 2 (HALO_PT_VISBUF=1) GPU-indirect frustum + radius culler for 3D terrain micro-clutter.
+// Wave 3D + Wave 15C: Mode 2 (HALO_PT_VISBUF=1) GPU-indirect radius, frustum, BSP PVS cluster,
+// and current-frame exact opaque depth occlusion culler for 3D terrain micro-clutter.
 // Runs 64 threads per workgroup over total_insts (up to XGPU_TERRAIN_CLUTTER_MAX_INSTANCES = 8192).
-// Tests each instance's world position against its tier's R_ZERO radius and the 6 camera frustum planes,
-// then atomically compacts surviving instance indices directly into each prototype's pre-reserved slice
+// Compacts surviving instance indices directly into each prototype's pre-reserved slice
 // [proto_first[p] .. proto_first[p] + proto_count[p]) in VisibleIndices (zero prefix-sum pass!).
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+const uint CULL_FLAG_PVS_ACTIVE   = 1u << 0u;
+const uint CULL_FLAG_SKY_CULLED   = 1u << 1u;
+const uint CULL_FLAG_DEPTH_OCCL   = 1u << 2u;
 
 layout(set = 0, binding = 0, std140) uniform ClutterMode2UBO
 {
@@ -17,11 +22,18 @@ layout(set = 0, binding = 0, std140) uniform ClutterMode2UBO
     vec4 frustum[6];             // 6 inward-pointing normalized frustum planes
     vec4 cam_eye_time;           // xyz = live camera eye (world), w = monotonic wind time (seconds)
     vec4 bend_spheres[4];        // xyz = world center (boots/vehicles/hover jets), w = radius (0 = off)
-    vec4 fade_params;            // x = biome wind amplitude, yzw = reserved
+    vec4 fade_params;            // x = biome wind amplitude, y = prev wind time (s), zw = TAA jitter
     uvec4 trail_meta;            // x = HitTable per-instance packed trail base word (0 = inactive)
     uvec4 proto_meta[12];        // {corners_word, positions_word, attributes_word, materials_word}
     uvec4 proto_extra[12];       // {tri_count, proto_first, proto_count, floatBitsToUint(local_radius)}
     uvec4 global_meta;           // {inst_base_word, total_insts, biome, pt_flags}
+    // Wave 15C: appended after byte 736 (lt2_clutter_draw.{vert,frag} prefix stays 100% bit-exact)
+    vec4 cull_viewport;          // {vp.x, vp.y, vp.width, vp.height}
+    ivec4 cull_rect;             // {x0, y0, x1, y1} active render rectangle in pixels
+    vec4 cull_grid_origin;       // {grid_min_x, grid_min_y, grid_inv_cell_sz, 0.0}
+    uvec4 cull_grid_dims;        // {grid_w, grid_h, tri_ids_offset, ground_tri_count}
+    uvec4 cull_meta;             // {cull_flags, pvs_cluster_count, 0, 0}
+    uvec4 pvs_mask[4];           // exact 512-bit BSP cluster PVS bitmask (16 x uint32)
 } cc;
 
 struct DrawIndirectCmd
@@ -42,10 +54,85 @@ layout(set = 0, binding = 2, std430) writeonly buffer VisibleIndices
     uint indices[];
 } visible_buf;
 
+// Current-frame G-buffer inputs (LT2_IMAGE_FULL_INPUTS, RGBA32UI) already populated by prim_dispatch_shade():
+//   words.z = floatBitsToUint(linear_hit_distance) (0u = sky/miss)
+//   words.w = owner ((owner & 0xFFFFu) == 0xFFFFu => first-person weapon)
+layout(set = 0, binding = 3) uniform utexture2D in_inputs;
+
+// Immutable per-BSP ground triangles (5 x vec4 per tri; v4.w = uintBitsToFloat(bsp_cluster_id))
+layout(set = 0, binding = 4, std430) readonly buffer GroundTris
+{
+    vec4 data[];
+} ground_tris;
+
+// Immutable per-BSP 2D CSR spatial index for recovering GPU-scattered instance BSP cluster IDs
+layout(set = 0, binding = 5, std430) readonly buffer GridData
+{
+    uint words[];
+} grid_data;
+
 layout(set = 1, binding = 0, std430) readonly buffer HitTable
 {
     uint words[];
 } table;
+
+uint lookup_ground_cluster(vec3 pos)
+{
+    uint gw = cc.cull_grid_dims.x;
+    uint gh = cc.cull_grid_dims.y;
+    uint tri_ids_off = cc.cull_grid_dims.z;
+    uint tri_count = cc.cull_grid_dims.w;
+    if (tri_count == 0u || gw == 0u || gh == 0u)
+        return 0xFFFFu;
+
+    int cx = int(floor((pos.x - cc.cull_grid_origin.x) * cc.cull_grid_origin.z));
+    int cy = int(floor((pos.y - cc.cull_grid_origin.y) * cc.cull_grid_origin.z));
+    if (cx < 0 || cy < 0 || cx >= int(gw) || cy >= int(gh))
+        return 0xFFFFu;
+
+    uint ci = uint(cy) * gw + uint(cx);
+    uint start = grid_data.words[ci];
+    uint end = grid_data.words[ci + 1u];
+
+    bool found = false;
+    float best_dz = 1.0e30;
+    uint best_cluster = 0xFFFFu;
+    for (uint k = start; k < end; k++)
+    {
+        uint ti = grid_data.words[tri_ids_off + k];
+        if (ti >= tri_count)
+            continue;
+        uint base = ti * 5u;
+        vec4 v0 = ground_tris.data[base + 0u];
+        vec4 v3 = ground_tris.data[base + 3u];
+        vec4 v4 = ground_tris.data[base + 4u];
+
+        float rx = pos.x - v0.x;
+        float ry = pos.y - v0.y;
+        float bu = rx * v4.z - ry * v4.y;
+        if (bu < -1.0e-4 || bu > 1.0001)
+            continue;
+        float bv = v3.w * ry - v4.x * rx;
+        if (bv < -1.0e-4 || bu + bv > 1.0001)
+            continue;
+
+        vec4 v1 = ground_tris.data[base + 1u];
+        uint mat_flags = floatBitsToUint(v1.w);
+        uint cl = floatBitsToUint(v4.w) & 0xFFFFu;
+        if ((mat_flags & (1u << 17u)) == 0u)
+            return cl;
+
+        float z = v0.z + bu * v0.w + bv * v1.z;
+        float dz = abs(z - pos.z);
+        if (!found || dz < best_dz)
+        {
+            found = true;
+            best_dz = dz;
+            best_cluster = cl;
+        }
+    }
+    return best_cluster;
+}
 
 void main()
 {
@@ -60,6 +147,12 @@ void main()
     uint proto_id = proto_flags & 0xFFu;
     uint tier = (proto_flags >> 8u) & 3u;
     if (proto_id >= 12u)
+        return;
+
+    uint cull_flags = cc.cull_meta.x;
+
+    // 0. Indoor sky-PVS rejection: when zero sky clusters are in PVS, zero outdoor grass enters VisBuf.
+    if ((cull_flags & CULL_FLAG_SKY_CULLED) != 0u && proto_id < 6u)
         return;
 
     uint tri_count = cc.proto_extra[proto_id].x;
@@ -90,19 +183,147 @@ void main()
     if (cam_d >= r_zero)
         return;
 
-    // 2. Frustum cull: conservative bounding sphere (local_radius * max_scale + 0.35 wu margin
-    //    covers vertical blade height, travelling wind sway, and lateral trail bend).
+    // 2. Frustum cull: conservative bounding sphere centered at clump mid-height along ground normal
+    //    (local_radius * max_scale + 0.35 wu margin covers blade height, wind sway, and trail lean).
     float max_scale = max(length(r0.xyz), max(length(r1.xyz), length(r2.xyz)));
+    float safe_scale = max(max_scale, 1.0e-4);
     float local_radius = max(uintBitsToFloat(cc.proto_extra[proto_id].w), 0.0);
-    float world_radius = local_radius * max(max_scale, 1.0e-4) + 0.35;
+    vec3 up_dir = vec3(r0.z, r1.z, r2.z) / safe_scale;
+    float up_len = length(up_dir);
+    up_dir = (up_len > 1.0e-4) ? (up_dir / up_len) : vec3(0.0, 0.0, 1.0);
+    vec3 box_center = inst_pos + up_dir * (local_radius * safe_scale);
+    float world_radius = local_radius * safe_scale + 0.35;
     for (int f = 0; f < 6; f++)
     {
         vec4 plane = cc.frustum[f];
-        if (dot(plane.xyz, inst_pos) + plane.w < -world_radius)
+        if (dot(plane.xyz, box_center) + plane.w < -world_radius)
             return;
     }
 
-    // 3. Atomic compaction directly into prototype's pre-reserved slice in VisibleIndices
+    // 3. Wave 15C: Exact 512-bit BSP PVS cluster filter (kills outdoor grass behind/above tunnels).
+    //    Unknown/untagged cluster (0xFFFF) or cluster >= pvs_cluster_count is conservatively kept.
+    if ((cull_flags & CULL_FLAG_PVS_ACTIVE) != 0u)
+    {
+        uint pvs_clusters = min(cc.cull_meta.y, 512u);
+        uint cl_raw = table.words[inst_at + 14u];
+        uint cl = (cl_raw != 0u) ? (cl_raw - 1u) : lookup_ground_cluster(inst_pos);
+        if (cl < pvs_clusters)
+        {
+            uint w = cl >> 5u;
+            uint word = cc.pvs_mask[w >> 2u][w & 3u];
+            if ((word & (1u << (cl & 31u))) == 0u)
+                return;
+        }
+    }
+
+    // 4. Wave 15C: Current-frame exact opaque depth occlusion cull against LT2_IMAGE_FULL_INPUTS
+    //    (already populated by prim_dispatch_shade for opaque BSP + models + cutout — zero 1-frame lag!).
+    if ((cull_flags & CULL_FLAG_DEPTH_OCCL) != 0u)
+    {
+        float r_box = local_radius * safe_scale + 0.18;
+        float dist_center = length(box_center - cc.cam_eye_time.xyz);
+        // Strict lower bound on Euclidean distance from eye to closest point of the world AABB
+        float min_clump_dist = dist_center - r_box * 1.73205;
+
+        // Near-field safeguard: never occlusion-cull tufts within 1.25 wu (~3.8m) of the camera.
+        if (min_clump_dist > 1.25)
+        {
+            bool all_in_front = true;
+            vec2 pmin = vec2( 1.0e30);
+            vec2 pmax = vec2(-1.0e30);
+            vec2 vp_xy = cc.cull_viewport.xy;
+            vec2 vp_wh = cc.cull_viewport.zw;
+
+            for (int ci = 0; ci < 8; ci++)
+            {
+                vec3 corner = box_center + vec3(
+                    ((ci & 1) != 0) ? r_box : -r_box,
+                    ((ci & 2) != 0) ? r_box : -r_box,
+                    ((ci & 4) != 0) ? r_box : -r_box);
+                vec4 clip = vec4(
+                    dot(cc.world_to_clip[0].xyz, corner) + cc.world_to_clip[0].w,
+                    dot(cc.world_to_clip[1].xyz, corner) + cc.world_to_clip[1].w,
+                    dot(cc.world_to_clip[2].xyz, corner) + cc.world_to_clip[2].w,
+                    dot(cc.world_to_clip[3].xyz, corner) + cc.world_to_clip[3].w);
+                if (!(clip.w > 0.05))
+                {
+                    all_in_front = false;
+                    break;
+                }
+                vec2 ndc = clip.xy / clip.w;
+                vec2 px = vp_xy + (ndc * 0.5 + 0.5) * vp_wh;
+                pmin = min(pmin, px);
+                pmax = max(pmax, px);
+            }
+
+            if (all_in_front && vp_wh.x > 0.0 && vp_wh.y > 0.0)
+            {
+                vec2 r_lo = vec2(cc.cull_rect.xy);
+                vec2 r_hi = vec2(cc.cull_rect.zw);
+
+                // Tight active-viewport reject (2px margin)
+                if (pmax.x + 2.0 < r_lo.x || pmin.x - 2.0 >= r_hi.x ||
+                    pmax.y + 2.0 < r_lo.y || pmin.y - 2.0 >= r_hi.y)
+                    return;
+
+                // Expand by 2px silhouette border and clamp to active render rect
+                vec2 cmin = clamp(pmin - 2.0, r_lo, r_hi - 1.0);
+                vec2 cmax = clamp(pmax + 2.0, r_lo, r_hi - 1.0);
+                vec2 span = cmax - cmin;
+
+                // Huge-footprint safeguard: never sparsely occlusion-cull clumps > 30% of viewport
+                if (span.x <= vp_wh.x * 0.30 && span.y <= vp_wh.y * 0.30)
+                {
+                    // Generous conservative depth safety bias (0.25 wu ~ 0.76m + 1.5% distance)
+                    float test_dist = min_clump_dist - (0.25 + 0.015 * dist_center);
+                    if (test_dist > 0.15)
+                    {
+                        ivec2 r_min_i = cc.cull_rect.xy;
+                        ivec2 r_max_i = cc.cull_rect.zw - ivec2(1);
+                        ivec2 imin = clamp(ivec2(floor(cmin)), r_min_i, r_max_i);
+                        ivec2 imax = clamp(ivec2(floor(cmax)), r_min_i, r_max_i);
+                        ivec2 imid = (imin + imax) >> 1;
+
+                        // 9-tap conservative 3x3 probe (center first for 1-tap early-out on visible grass,
+                        // then 4 corners + 4 edge midpoints to preserve silhouettes and ridge crests).
+                        ivec2 taps[9] = ivec2[9](
+                            imid,
+                            ivec2(imin.x, imin.y),
+                            ivec2(imax.x, imin.y),
+                            ivec2(imin.x, imax.y),
+                            ivec2(imax.x, imax.y),
+                            ivec2(imid.x, imin.y),
+                            ivec2(imid.x, imax.y),
+                            ivec2(imin.x, imid.y),
+                            ivec2(imax.x, imid.y)
+                        );
+
+                        bool occluded = true;
+                        for (int t = 0; t < 9; t++)
+                        {
+                            uvec4 w = texelFetch(in_inputs, taps[t], 0);
+                            // Sky/miss (w.z == 0) or First-Person weapon (owner == 0xFFFF): never occlude!
+                            if (w.z == 0u || (w.w & 0xFFFFu) == 0xFFFFu)
+                            {
+                                occluded = false;
+                                break;
+                            }
+                            float occ_d = uintBitsToFloat(w.z);
+                            if (isnan(occ_d) || !(occ_d > 0.0) || occ_d >= test_dist)
+                            {
+                                occluded = false;
+                                break;
+                            }
+                        }
+                        if (occluded)
+                            return;
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Atomic compaction directly into prototype's pre-reserved slice in VisibleIndices
     uint local_slot = atomicAdd(indirect_buf.cmds[proto_id].instanceCount, 1u);
     if (local_slot < proto_count)
         visible_buf.indices[proto_first + local_slot] = i;

@@ -1067,6 +1067,18 @@ static void rt_terrain_update_clutter(void)
 		rt.clutter_trail_active_word = 0u;
 	}
 
+	/* Wave 15C: Skip indoor clutter scatter/trails completely when BSP PVS proves zero ground
+	 * clutter clusters are visible from eye (e.g. deep inside b30/a30/c40 indoor tunnels).
+	 * Preserves anchor state so stepping back out to a portal immediately resumes scattering. */
+	if (xgpu_vulkan_terrain_clutter_gpu_cull_enabled() &&
+		!xgpu_vulkan_terrain_clutter_pvs_visible(rt.eye))
+	{
+		if (rt.clutter_inst_hit_base[rt.clutter_inst_hit_parity])
+			rt.clutter_inst_hit_serial[rt.clutter_inst_hit_parity] = serial;
+		rt.clutter_built_count = 0u;
+		return;
+	}
+
 	/* Wave 4C: GPU-driven scatter & persistent trail pass directly into HitTable (0.00 ms CPU scatter,
 	 * zero staging upload, zero CPU-GPU wait). Falls back cleanly to CPU scatter if disabled/unavailable. */
 	if (xgpu_vulkan_terrain_clutter_gpu_scatter_enabled() && rt.hit_buffer.buffer)

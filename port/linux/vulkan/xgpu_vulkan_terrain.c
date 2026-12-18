@@ -22,6 +22,7 @@ pebbles, shells, scree, and tapered grass tufts (Layer 3).
 #include "xgpu_vulkan_lt.h"
 #include "xgpu_vulkan_lt2.h"
 #include "xgpu_vulkan_lt2_materials.h"
+#include "pt/pt_cluster_pvs.h"
 #include "host.h"
 #include "host_load_trace.h"
 #endif
@@ -3632,6 +3633,8 @@ struct terrain_cell_cache_tag
 	uint8_t pad[3];
 };
 
+#define TERRAIN_PVS_MASK_WORDS 16u
+
 struct terrain_ground_tri
 {
 	float p0[3];
@@ -3642,6 +3645,7 @@ struct terrain_ground_tri
 	float e1x_inv, e1y_inv, e2x_inv, e2y_inv;
 	float x0, x1, y0, y1;
 	uint16_t mat;
+	uint16_t cluster;
 	uint8_t is_grass_name;
 	uint8_t has_overhang;
 };
@@ -3676,6 +3680,9 @@ struct terrain_grid_state
 	uint32_t base_tex_count;
 	int8_t mat_to_base_tex[4096];
 	uint8_t mat_used_ground[4096];
+	uint32_t ground_cluster_mask[TERRAIN_PVS_MASK_WORDS];
+	int has_ground_clusters;
+	int has_untagged_ground;
 	uint32_t biome;
 };
 
@@ -3725,6 +3732,9 @@ static void terrain_grid_free(struct terrain_grid_state *gs)
 	gs->base_tex_count = 0u;
 	memset(gs->mat_to_base_tex, -1, sizeof(gs->mat_to_base_tex));
 	memset(gs->mat_used_ground, 0, sizeof(gs->mat_used_ground));
+	memset(gs->ground_cluster_mask, 0, sizeof(gs->ground_cluster_mask));
+	gs->has_ground_clusters = 0;
+	gs->has_untagged_ground = 0;
 }
 
 /* Build 2D uniform CSR spatial index over displaced walkable ground triangles (runs once per BSP). */
@@ -3841,6 +3851,16 @@ static void terrain_grid_build(struct terrain_grid_state *gs, const struct xgpu_
 				gt->y1 = fmaxf(p0[1], fmaxf(p1[1], p2[1]));
 				mat = bsp->tri_materials[t];
 				gt->mat = mat;
+				gt->cluster = bsp->tri_clusters ? bsp->tri_clusters[t] : 0xFFFFu;
+				if (gt->cluster < TERRAIN_PVS_MASK_WORDS * 32u)
+				{
+					gs->ground_cluster_mask[gt->cluster >> 5u] |= (1u << (gt->cluster & 31u));
+					gs->has_ground_clusters = 1;
+				}
+				else
+				{
+					gs->has_untagged_ground = 1;
+				}
 				gt->is_grass_name = (mat < 4096u && mat_names && mat_names[mat] &&
 					(clutter_shader_has_word(mat_names[mat], "grass") ||
 					 clutter_shader_has_word(mat_names[mat], "moss"))) ? 1u : 0u;
@@ -4547,7 +4567,7 @@ static int terrain_emit_grass_cell(const struct terrain_grid_state *gs,
 	terrain_build_rigid_xform(pos, gt->fn, yaw, scale, inst->xform);
 	inst->packed_tint = terrain_compute_grass_tint(soil_lin, biome, proto_id, straw_w, r_pal, r_luma);
 	inst->proto_flags = proto_id | (tier << 8u);
-	inst->pad[0] = 0u;
+	inst->pad[0] = (uint32_t)gt->cluster + 1u;
 	inst->pad[1] = 0u;
 	return 1;
 }
@@ -4647,7 +4667,7 @@ static int terrain_emit_stone_cell(const struct terrain_grid_state *gs,
 	terrain_build_rigid_xform(pos, gt->fn, yaw, scale, inst->xform);
 	inst->packed_tint = terrain_compute_stone_tint(soil_lin, biome, wash, r_luma);
 	inst->proto_flags = proto_id | (tier << 8u);
-	inst->pad[0] = 0u;
+	inst->pad[0] = (uint32_t)gt->cluster + 1u;
 	inst->pad[1] = 0u;
 	return 1;
 }
@@ -5100,6 +5120,16 @@ int xgpu_vulkan_terrain_clutter_gpu_scatter_enabled(void)
 	return xgpu_vulkan_terrain_clutter_enabled() &&
 		terrain_env_enabled("HALO_SCENERY_CLUTTER_GPU_SCATTER");
 }
+
+int xgpu_vulkan_terrain_clutter_gpu_cull_enabled(void)
+{
+	return terrain_env_enabled("HALO_CLUTTER_GPU_CULL");
+}
+
+_Static_assert(TERRAIN_PVS_MASK_WORDS == PT_PVS_MASK_WORDS, "terrain PVS mask width matches pt_cluster_pvs");
+
+static int clutter_gpu_get_grid_buffers(VkBuffer *out_tris_vk, VkBuffer *out_grid_vk,
+	uint32_t *out_tri_ids_off, uint32_t *out_tri_count);
 
 static void clutter_gpu_mark_grid_dirty(void);
 static void clutter_gpu_mark_base_tex_dirty(void);
@@ -5857,7 +5887,8 @@ void xgpu_vulkan_terrain_clutter_material_defs(uint32_t biome,
 	F(vkCmdBeginRendering) F(vkCmdEndRendering) \
 	F(vkCmdSetViewport) F(vkCmdSetScissor) F(vkCmdDrawIndirect)
 
-/* Matches ClutterMode2UBO (std140) in lt2_clutter_cull.comp, lt2_clutter_draw.{vert,frag} */
+/* Matches ClutterMode2UBO (std140) in lt2_clutter_cull.comp (55 vec4 = 880 bytes);
+ * first 46 vec4 (736 bytes) stay bit-identical for lt2_clutter_draw.{vert,frag}. */
 struct clutter_mode2_ubo
 {
 	float world_to_clip[4][4];
@@ -5870,8 +5901,97 @@ struct clutter_mode2_ubo
 	uint32_t proto_meta[XGPU_TERRAIN_CLUTTER_PROTO_COUNT][4];
 	uint32_t proto_extra[XGPU_TERRAIN_CLUTTER_PROTO_COUNT][4];
 	uint32_t global_meta[4];
+	/* Wave 15C: GPU PVS cluster + current-frame depth occlusion culling (lt2_clutter_cull.comp only) */
+	float cull_viewport[4];
+	int32_t cull_rect[4];
+	float cull_grid_origin[4];
+	uint32_t cull_grid_dims[4];
+	uint32_t cull_meta[4];
+	uint32_t pvs_mask[TERRAIN_PVS_MASK_WORDS];
 };
-_Static_assert(sizeof(struct clutter_mode2_ubo) == 46u * 16u, "clutter_mode2_ubo 736 bytes");
+_Static_assert(sizeof(struct clutter_mode2_ubo) == 55u * 16u, "clutter_mode2_ubo 880 bytes");
+
+#define CLUTTER_M2_CULL_FLAG_PVS_ACTIVE (1u << 0u)
+#define CLUTTER_M2_CULL_FLAG_SKY_CULLED (1u << 1u)
+#define CLUTTER_M2_CULL_FLAG_DEPTH_OCCL (1u << 2u)
+
+/* Query live camera BSP PVS visibility for clutter.
+ * Returns 1 if clutter may be visible (including all conservative fallbacks when PVS is
+ * unavailable/invalid/outside BSP), or 0 when PVS proves zero clutter can be seen from eye. */
+static int terrain_query_camera_pvs(const float eye[3], uint32_t out_mask[TERRAIN_PVS_MASK_WORDS],
+	uint32_t *out_cluster_count, int *out_pvs_active, int *out_sky_culled)
+{
+	uint32_t mask[TERRAIN_PVS_MASK_WORDS];
+	uint32_t w, pvs_count = 0u;
+	int pvs_active = 0, sky_culled = 0;
+
+	for (w = 0u; w < TERRAIN_PVS_MASK_WORDS; w++)
+		mask[w] = 0xFFFFFFFFu;
+
+	if (xgpu_vulkan_terrain_clutter_gpu_cull_enabled())
+	{
+		sky_culled = xgpu_vulkan_lt2_sky_pvs_culled() ? 1 : 0;
+
+		if (eye && isfinite(eye[0]) && isfinite(eye[1]) && isfinite(eye[2]) && pt_cluster_pvs_ready())
+		{
+			int cam_cl = pt_cluster_at_point(eye);
+			if (cam_cl >= 0)
+			{
+				uint32_t any_bit = 0u;
+				pt_cluster_pvs_mask_for_cluster(cam_cl, mask);
+				for (w = 0u; w < TERRAIN_PVS_MASK_WORDS; w++)
+					any_bit |= mask[w];
+				if (any_bit != 0u)
+				{
+					pvs_count = pt_cluster_pvs_count();
+					if (pvs_count > TERRAIN_PVS_MASK_WORDS * 32u)
+						pvs_count = TERRAIN_PVS_MASK_WORDS * 32u;
+					if (pvs_count > 0u)
+						pvs_active = 1;
+				}
+				else
+				{
+					for (w = 0u; w < TERRAIN_PVS_MASK_WORDS; w++)
+						mask[w] = 0xFFFFFFFFu;
+				}
+			}
+		}
+	}
+
+	if (out_mask)
+		memcpy(out_mask, mask, sizeof(mask));
+	if (out_cluster_count)
+		*out_cluster_count = pvs_count;
+	if (out_pvs_active)
+		*out_pvs_active = pvs_active;
+	if (out_sky_culled)
+		*out_sky_culled = sky_culled;
+
+	if (!xgpu_vulkan_terrain_clutter_gpu_cull_enabled())
+		return 1;
+
+	/* Exact BSP ground-cluster PVS rejection: zero overlap with walkable ground clusters -> skip all */
+	if (pvs_active && g_terrain.built && g_terrain.grid.has_ground_clusters &&
+		!g_terrain.grid.has_untagged_ground)
+	{
+		uint32_t overlap = 0u;
+		for (w = 0u; w < TERRAIN_PVS_MASK_WORDS; w++)
+			overlap |= (mask[w] & g_terrain.grid.ground_cluster_mask[w]);
+		if (overlap == 0u)
+			return 0;
+	}
+
+	/* Deep indoor cluster with zero sky visibility: beach biome only spawns outdoor grass & shells */
+	if (sky_culled && g_terrain.built && g_terrain.biome == XGPU_SCENERY_ROCK_BEACH)
+		return 0;
+
+	return 1;
+}
+
+int xgpu_vulkan_terrain_clutter_pvs_visible(const float eye[3])
+{
+	return terrain_query_camera_pvs(eye, NULL, NULL, NULL, NULL);
+}
 
 static struct
 {
@@ -5912,6 +6032,7 @@ static struct
 
 	struct xgpu_vulkan_buffer *indirect_buf;
 	struct xgpu_vulkan_buffer *visible_buf;
+	struct xgpu_vulkan_buffer *dummy_buf;
 	double time_origin;
 	float prev_wind_time;
 	int prev_wind_valid;
@@ -5979,11 +6100,11 @@ static void clutter_m2_check_reloads(void)
 static int clutter_m2_init(void)
 {
 	struct xgpu_vulkan_fsr_device dev;
-	VkDescriptorSetLayoutBinding bindings[3];
+	VkDescriptorSetLayoutBinding bindings[6];
 	VkDescriptorSetLayoutCreateInfo set_info;
 	VkDescriptorSetLayout layouts[2];
 	VkPipelineLayoutCreateInfo pipe_layout_info;
-	VkDescriptorPoolSize pool_sizes[2];
+	VkDescriptorPoolSize pool_sizes[3];
 	VkDescriptorPoolCreateInfo pool_info;
 	int k;
 
@@ -6015,10 +6136,25 @@ static int clutter_m2_init(void)
 	bindings[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	bindings[2].descriptorCount = 1;
 	bindings[2].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_VERTEX_BIT;
+	/* 3: Current-frame G-buffer inputs (LT2_IMAGE_FULL_INPUTS, RGBA32UI) for depth occlusion cull */
+	bindings[3].binding = 3;
+	bindings[3].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+	bindings[3].descriptorCount = 1;
+	bindings[3].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	/* 4: GroundTris SSBO (per-BSP ground triangles with cluster ID in v4.w) */
+	bindings[4].binding = 4;
+	bindings[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	bindings[4].descriptorCount = 1;
+	bindings[4].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	/* 5: GridData SSBO (2D CSR spatial index for GPU-scattered cluster lookup) */
+	bindings[5].binding = 5;
+	bindings[5].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	bindings[5].descriptorCount = 1;
+	bindings[5].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
 
 	memset(&set_info, 0, sizeof(set_info));
 	set_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-	set_info.bindingCount = 3;
+	set_info.bindingCount = 6;
 	set_info.pBindings = bindings;
 	if (g_clutter_m2.vkCreateDescriptorSetLayout(g_clutter_m2.device, &set_info, NULL, &g_clutter_m2.set_layout) != VK_SUCCESS)
 		return 0;
@@ -6035,11 +6171,13 @@ static int clutter_m2_init(void)
 	pool_sizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
 	pool_sizes[0].descriptorCount = CLUTTER_M2_POOL_SETS;
 	pool_sizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-	pool_sizes[1].descriptorCount = CLUTTER_M2_POOL_SETS * 2u;
+	pool_sizes[1].descriptorCount = CLUTTER_M2_POOL_SETS * 4u;
+	pool_sizes[2].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+	pool_sizes[2].descriptorCount = CLUTTER_M2_POOL_SETS;
 	memset(&pool_info, 0, sizeof(pool_info));
 	pool_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
 	pool_info.maxSets = CLUTTER_M2_POOL_SETS;
-	pool_info.poolSizeCount = 2;
+	pool_info.poolSizeCount = 3;
 	pool_info.pPoolSizes = pool_sizes;
 	for (k = 0; k < CLUTTER_M2_POOLS; k++)
 	{
@@ -6049,7 +6187,8 @@ static int clutter_m2_init(void)
 
 	g_clutter_m2.indirect_buf = xgpu_vulkan_buffer_create_device(CLUTTER_M2_RING * CLUTTER_M2_INDIRECT_STRIDE);
 	g_clutter_m2.visible_buf = xgpu_vulkan_buffer_create_device(CLUTTER_M2_RING * CLUTTER_M2_VISIBLE_STRIDE);
-	if (!g_clutter_m2.indirect_buf || !g_clutter_m2.visible_buf)
+	g_clutter_m2.dummy_buf = xgpu_vulkan_buffer_create_device(256u);
+	if (!g_clutter_m2.indirect_buf || !g_clutter_m2.visible_buf || !g_clutter_m2.dummy_buf)
 		return 0;
 
 	g_clutter_m2.reloads_seen = xgpu_vulkan_lt_shaders_reloads();
@@ -6328,12 +6467,13 @@ int xgpu_vulkan_terrain_clutter_draw_mode2(const struct xgpu_terrain_clutter_mod
 	VkFormat fmts[5];
 	VkImageView ds_view;
 	VkCommandBuffer cmd;
-	VkBuffer indirect_vk, visible_vk;
+	VkBuffer indirect_vk, visible_vk, tris_vk = VK_NULL_HANDLE, grid_vk = VK_NULL_HANDLE, dummy_vk;
 	VkDeviceSize indirect_off, visible_off;
 	struct xgpu_vulkan_range u_range;
 	struct clutter_mode2_ubo *u;
-	VkDescriptorBufferInfo buf_info[3];
-	VkWriteDescriptorSet writes[3];
+	VkDescriptorBufferInfo buf_info[5];
+	VkDescriptorImageInfo inputs_img_info;
+	VkWriteDescriptorSet writes[6];
 	VkDescriptorSet sets[2];
 	VkDrawIndirectCommand init_cmds[XGPU_TERRAIN_CLUTTER_PROTO_COUNT];
 	VkRenderingAttachmentInfo color_atts[4];
@@ -6341,19 +6481,36 @@ int xgpu_vulkan_terrain_clutter_draw_mode2(const struct xgpu_terrain_clutter_mod
 	VkRenderingInfo rend;
 	VkViewport vp;
 	VkRect2D scissor;
-	float live_eye[3], bend_spheres[4][4], wind_time = 0.0f, prev_wind_time = 0.0f, wind_amp = 0.0f;
+	float live_eye[3], eye_use[3], bend_spheres[4][4], wind_time = 0.0f, prev_wind_time = 0.0f, wind_amp = 0.0f;
 	float off_x = 0.0f, off_y = 0.0f;
+	uint32_t pvs_mask[TERRAIN_PVS_MASK_WORDS];
+	uint32_t pvs_cluster_count = 0u, cull_flags = 0u, grid_tri_ids_off = 0u, grid_tri_count = 0u;
 	uint32_t total_insts, p, width, height, rect_w, rect_h, slot, any_active = 0u;
 	int32_t x0, y0, x1, y1;
 	int own_cmd = 0, use_param_eye, motion_valid = 0;
+	int gpu_cull_on = 0, pvs_active = 0, sky_culled = 0, have_gpu_grid = 0;
 
 	if (!xgpu_vulkan_terrain_clutter_enabled() || !params ||
 		!params->depth || !params->diffuse || !params->emission || !params->inputs || !params->guides)
 		return 0;
 	if (!g_terrain.inst_base_word || g_terrain.inst_total_count == 0u)
 		return 0;
+
+	xgpu_vulkan_rt_clutter_frame_info(live_eye, bend_spheres);
+	use_param_eye = isfinite(params->cam_eye[0]) && isfinite(params->cam_eye[1]) && isfinite(params->cam_eye[2]) &&
+		(params->cam_eye[0] != 0.0f || params->cam_eye[1] != 0.0f || params->cam_eye[2] != 0.0f);
+	eye_use[0] = use_param_eye ? params->cam_eye[0] : live_eye[0];
+	eye_use[1] = use_param_eye ? params->cam_eye[1] : live_eye[1];
+	eye_use[2] = use_param_eye ? params->cam_eye[2] : live_eye[2];
+
+	gpu_cull_on = xgpu_vulkan_terrain_clutter_gpu_cull_enabled();
+	if (!terrain_query_camera_pvs(eye_use, pvs_mask, &pvs_cluster_count, &pvs_active, &sky_culled))
+		return 0;
+
 	for (p = 0u; p < XGPU_TERRAIN_CLUTTER_PROTO_COUNT; p++)
 	{
+		if (gpu_cull_on && sky_culled && p < 6u)
+			continue;
 		if (g_terrain.protos[p].tri_count > 0u && g_terrain.protos[p].inst_count > 0u)
 		{
 			any_active = 1u;
@@ -6429,9 +6586,23 @@ int xgpu_vulkan_terrain_clutter_draw_mode2(const struct xgpu_terrain_clutter_mod
 		sizeof(u->prev_world_to_clip));
 	memcpy(u->frustum, params->frustum, sizeof(u->frustum));
 
-	xgpu_vulkan_rt_clutter_frame_info(live_eye, bend_spheres);
-	use_param_eye = isfinite(params->cam_eye[0]) && isfinite(params->cam_eye[1]) && isfinite(params->cam_eye[2]) &&
-		(params->cam_eye[0] != 0.0f || params->cam_eye[1] != 0.0f || params->cam_eye[2] != 0.0f);
+	if (params->viewport[2] > 0.0f && params->viewport[3] > 0.0f)
+	{
+		vp.x = params->viewport[0];
+		vp.y = params->viewport[1];
+		vp.width = params->viewport[2];
+		vp.height = params->viewport[3];
+	}
+	else
+	{
+		vp.x = (float)x0;
+		vp.y = (float)y0;
+		vp.width = (float)rect_w;
+		vp.height = (float)rect_h;
+	}
+	vp.minDepth = 0.0f;
+	vp.maxDepth = 1.0f;
+
 	if (!clutter_m2_frames_fixed())
 	{
 		double now = host_load_trace_clock(CLOCK_MONOTONIC);
@@ -6470,9 +6641,9 @@ int xgpu_vulkan_terrain_clutter_draw_mode2(const struct xgpu_terrain_clutter_mod
 	}
 	g_clutter_m2.prev_wind_time = wind_time;
 	g_clutter_m2.prev_wind_valid = 1;
-	u->cam_eye_time[0] = use_param_eye ? params->cam_eye[0] : live_eye[0];
-	u->cam_eye_time[1] = use_param_eye ? params->cam_eye[1] : live_eye[1];
-	u->cam_eye_time[2] = use_param_eye ? params->cam_eye[2] : live_eye[2];
+	u->cam_eye_time[0] = eye_use[0];
+	u->cam_eye_time[1] = eye_use[1];
+	u->cam_eye_time[2] = eye_use[2];
 	u->cam_eye_time[3] = wind_time;
 	memcpy(u->bend_spheres, bend_spheres, sizeof(u->bend_spheres));
 
@@ -6513,6 +6684,42 @@ int xgpu_vulkan_terrain_clutter_draw_mode2(const struct xgpu_terrain_clutter_mod
 	u->global_meta[2] = g_terrain.biome;
 	u->global_meta[3] = xgpu_vulkan_lt2_pt_native_flags();
 
+	/* Wave 15C: populate GPU PVS + current-frame depth occlusion culling parameters */
+	u->cull_viewport[0] = vp.x;
+	u->cull_viewport[1] = vp.y;
+	u->cull_viewport[2] = vp.width;
+	u->cull_viewport[3] = vp.height;
+	u->cull_rect[0] = x0;
+	u->cull_rect[1] = y0;
+	u->cull_rect[2] = x1;
+	u->cull_rect[3] = y1;
+	have_gpu_grid = clutter_gpu_get_grid_buffers(&tris_vk, &grid_vk, &grid_tri_ids_off, &grid_tri_count);
+	if (have_gpu_grid && g_terrain.grid.grid_w > 0u && g_terrain.grid.grid_h > 0u)
+	{
+		u->cull_grid_origin[0] = g_terrain.grid.grid_min_x;
+		u->cull_grid_origin[1] = g_terrain.grid.grid_min_y;
+		u->cull_grid_origin[2] = g_terrain.grid.grid_inv_cell_sz;
+		u->cull_grid_origin[3] = 0.0f;
+		u->cull_grid_dims[0] = g_terrain.grid.grid_w;
+		u->cull_grid_dims[1] = g_terrain.grid.grid_h;
+		u->cull_grid_dims[2] = grid_tri_ids_off;
+		u->cull_grid_dims[3] = grid_tri_count;
+	}
+	if (gpu_cull_on)
+	{
+		if (pvs_active)
+			cull_flags |= CLUTTER_M2_CULL_FLAG_PVS_ACTIVE;
+		if (sky_culled)
+			cull_flags |= CLUTTER_M2_CULL_FLAG_SKY_CULLED;
+		if (params->inputs_depth_valid && xgpu_vulkan_image_view(params->inputs))
+			cull_flags |= CLUTTER_M2_CULL_FLAG_DEPTH_OCCL;
+	}
+	u->cull_meta[0] = cull_flags;
+	u->cull_meta[1] = pvs_cluster_count;
+	u->cull_meta[2] = 0u;
+	u->cull_meta[3] = 0u;
+	memcpy(u->pvs_mask, pvs_mask, sizeof(u->pvs_mask));
+
 	set0 = clutter_m2_alloc_set();
 	if (!set0)
 		return 0;
@@ -6520,9 +6727,11 @@ int xgpu_vulkan_terrain_clutter_draw_mode2(const struct xgpu_terrain_clutter_mod
 	slot = (uint32_t)(xgpu_vulkan_serial() & (CLUTTER_M2_RING - 1u));
 	indirect_vk = xgpu_vulkan_buffer_handle(g_clutter_m2.indirect_buf);
 	visible_vk = xgpu_vulkan_buffer_handle(g_clutter_m2.visible_buf);
+	dummy_vk = xgpu_vulkan_buffer_handle(g_clutter_m2.dummy_buf);
 	indirect_off = (VkDeviceSize)slot * CLUTTER_M2_INDIRECT_STRIDE;
 	visible_off = (VkDeviceSize)slot * CLUTTER_M2_VISIBLE_STRIDE;
 
+	memset(buf_info, 0, sizeof(buf_info));
 	buf_info[0].buffer = u_range.buffer;
 	buf_info[0].offset = u_range.offset;
 	buf_info[0].range = sizeof(struct clutter_mode2_ubo);
@@ -6532,6 +6741,16 @@ int xgpu_vulkan_terrain_clutter_draw_mode2(const struct xgpu_terrain_clutter_mod
 	buf_info[2].buffer = visible_vk;
 	buf_info[2].offset = visible_off;
 	buf_info[2].range = CLUTTER_M2_VISIBLE_STRIDE;
+	buf_info[3].buffer = have_gpu_grid ? tris_vk : dummy_vk;
+	buf_info[3].offset = 0;
+	buf_info[3].range = VK_WHOLE_SIZE;
+	buf_info[4].buffer = have_gpu_grid ? grid_vk : dummy_vk;
+	buf_info[4].offset = 0;
+	buf_info[4].range = VK_WHOLE_SIZE;
+
+	memset(&inputs_img_info, 0, sizeof(inputs_img_info));
+	inputs_img_info.imageView = xgpu_vulkan_image_view(params->inputs);
+	inputs_img_info.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 
 	memset(writes, 0, sizeof(writes));
 	writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -6552,7 +6771,25 @@ int xgpu_vulkan_terrain_clutter_draw_mode2(const struct xgpu_terrain_clutter_mod
 	writes[2].descriptorCount = 1;
 	writes[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	writes[2].pBufferInfo = &buf_info[2];
-	g_clutter_m2.vkUpdateDescriptorSets(g_clutter_m2.device, 3, writes, 0, NULL);
+	writes[3].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	writes[3].dstSet = set0;
+	writes[3].dstBinding = 3;
+	writes[3].descriptorCount = 1;
+	writes[3].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+	writes[3].pImageInfo = &inputs_img_info;
+	writes[4].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	writes[4].dstSet = set0;
+	writes[4].dstBinding = 4;
+	writes[4].descriptorCount = 1;
+	writes[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	writes[4].pBufferInfo = &buf_info[3];
+	writes[5].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	writes[5].dstSet = set0;
+	writes[5].dstBinding = 5;
+	writes[5].descriptorCount = 1;
+	writes[5].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	writes[5].pBufferInfo = &buf_info[4];
+	g_clutter_m2.vkUpdateDescriptorSets(g_clutter_m2.device, 6, writes, 0, NULL);
 
 	if (params->cmd)
 	{
@@ -6636,22 +6873,6 @@ int xgpu_vulkan_terrain_clutter_draw_mode2(const struct xgpu_terrain_clutter_mod
 	rend.pDepthAttachment = &depth_att;
 	rend.pStencilAttachment = &stencil_att;
 
-	if (params->viewport[2] > 0.0f && params->viewport[3] > 0.0f)
-	{
-		vp.x = params->viewport[0];
-		vp.y = params->viewport[1];
-		vp.width = params->viewport[2];
-		vp.height = params->viewport[3];
-	}
-	else
-	{
-		vp.x = (float)x0;
-		vp.y = (float)y0;
-		vp.width = (float)rect_w;
-		vp.height = (float)rect_h;
-	}
-	vp.minDepth = 0.0f;
-	vp.maxDepth = 1.0f;
 	scissor = rend.renderArea;
 
 	g_clutter_m2.vkCmdBeginRendering(cmd, &rend);
@@ -6696,6 +6917,11 @@ void xgpu_vulkan_terrain_clutter_mode2_shutdown(void)
 	{
 		xgpu_vulkan_lt2_buffer_free(g_clutter_m2.visible_buf);
 		g_clutter_m2.visible_buf = NULL;
+	}
+	if (g_clutter_m2.dummy_buf)
+	{
+		xgpu_vulkan_lt2_buffer_free(g_clutter_m2.dummy_buf);
+		g_clutter_m2.dummy_buf = NULL;
 	}
 	if (g_clutter_m2.device)
 	{
@@ -6814,6 +7040,23 @@ static struct
 	int ever_scattered;
 	uint64_t last_hit_ssbo_gen;
 } g_clutter_gpu;
+
+static int clutter_gpu_get_grid_buffers(VkBuffer *out_tris_vk, VkBuffer *out_grid_vk,
+	uint32_t *out_tri_ids_off, uint32_t *out_tri_count)
+{
+	if (g_clutter_gpu.gpu_grid_dirty || !g_clutter_gpu.ground_tris_buf || !g_clutter_gpu.grid_buf ||
+		g_clutter_gpu.uploaded_tri_count == 0u)
+		return 0;
+	if (out_tris_vk)
+		*out_tris_vk = xgpu_vulkan_buffer_handle(g_clutter_gpu.ground_tris_buf);
+	if (out_grid_vk)
+		*out_grid_vk = xgpu_vulkan_buffer_handle(g_clutter_gpu.grid_buf);
+	if (out_tri_ids_off)
+		*out_tri_ids_off = g_clutter_gpu.grid_tri_ids_off;
+	if (out_tri_count)
+		*out_tri_count = g_clutter_gpu.uploaded_tri_count;
+	return 1;
+}
 
 static void clutter_gpu_mark_grid_dirty(void)
 {
@@ -7176,10 +7419,13 @@ static int clutter_gpu_upload_static_grid(const struct terrain_grid_state *gs)
 		dst[14] = gt->fn[2];
 		dst[15] = gt->e1x_inv;
 
-		dst[16] = gt->e1y_inv;
-		dst[17] = gt->e2x_inv;
-		dst[18] = gt->e2y_inv;
-		dst[19] = 0.0f;
+		{
+			uint32_t cluster_u32 = (uint32_t)gt->cluster;
+			dst[16] = gt->e1y_inv;
+			dst[17] = gt->e2x_inv;
+			dst[18] = gt->e2y_inv;
+			memcpy(&dst[19], &cluster_u32, sizeof(cluster_u32));
+		}
 	}
 
 	memcpy(grid_pack, gs->grid_offsets, (size_t)offsets_count * sizeof(uint32_t));
