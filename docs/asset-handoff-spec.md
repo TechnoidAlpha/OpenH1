@@ -82,3 +82,52 @@ Each approved, gameplay-ready asset ships a compact `handoff.json` (or structure
   - Material isolation (`lt2_albedo`, `lt2_specular`, `lt2_material`)
   - Grazing light sweep (`PT_INSPECTION_POWER` / directional grazing angle)
   - Motion & crowd silhouette check + RTX 4090 performance telemetry.
+
+---
+
+## 7. Build-Time Handoff Compiler (`.h1h`) & Live Runtime Override (`HALO_HANDOFF_DIR`)
+
+`tools/compile_handoff.py` validates every `handoff.json` against this specification and compiles it into either a deterministic little-endian binary manifest (`.h1h`) or a C11 static table header (`port/linux/vulkan/rt_handoff_builtin.inc`) consumed by `port/linux/vulkan/rt_handoff_manifest.{h,c}`.
+
+### Compiler CLI
+
+```sh
+# Strict schema validation (CI / Astra pre-handoff gate; non-zero exit on error)
+python3 tools/compile_handoff.py build/handoff/chief-r15/handoff.json --check
+
+# Compile one or more handoff.json files into a deterministic .h1h binary manifest
+python3 tools/compile_handoff.py build/handoff/chief-r15/handoff.json --out-bin chief-r15.h1h
+
+# Inspect a compiled .h1h manifest (verifies magic, version, section bounds, and CRC-32)
+python3 tools/compile_handoff.py --dump chief-r15.h1h
+
+# Regenerate the compiled built-in table for approved Wave 17D / Chief R15 assets
+python3 tools/compile_handoff.py --emit-builtin port/linux/vulkan/rt_handoff_builtin.inc
+```
+
+### Binary Format ABI (`.h1h`, Magic `"H1HM"`, Version `1`)
+
+All records are little-endian fixed-size POD structs with explicit padding and compile-time `_Static_assert` ABI parity in `port/linux/vulkan/rt_handoff_manifest.h`:
+
+| Section | C Struct | Size | Contents |
+| --- | --- | --- | --- |
+| Header | `rt_handoff_file_header` | 64 B | Magic `"H1HM"`, version (`1`), byte offsets/counts for all 5 tables, IEEE 802.3 CRC-32 over payload |
+| Assets | `rt_handoff_asset_record` | 960 B | Identity (`asset_id`, folded `tag_path`, shader prefixes, `recipe_kind`, category, campaign/skinned/far flags, gates), `rt_handoff_bake_spec` (64 B), and 4 `rt_handoff_lod_tier` entries (4 × 96 B: triangle budgets, stock thresholds, PN caps, error/min-area, recipe params, retail UV SHA-256) |
+| Materials | `rt_handoff_material_record` | 320 B | Folded `shader_tag`, `zone_name`, flags, linear `albedo_tint`, perceptual roughness & metalness ranges, `F0_rgb`, `grazing_rgb`, coat/sheen/IOR, foliage `transmission_share`, skin `sss_blend` + `sss_diffusion_mm`, linear `emission_rgb`, gutter UV center |
+| Emitters | `rt_handoff_emitter_record` | 128 B | `bone_name`, shape (`point`/`disk`/`rectangle`/`capsule`), local `center`, unit `long_axis` & `emission_normal`, pre-halved `half_length`/`half_width`, `radius`, clearance, reach, cone cosines, linear RGB power |
+| Attachments | `rt_handoff_attachment_record` | 192 B | `name`, `bone_name`, rigid/transmissive flags, per-tier triangle budgets, 4×3 bind-to-bone transform, IOR, roughness, linear tint |
+| UV Rects | `rt_handoff_uv_rect_record` | 64 B | `zone_name`, priority, chart/study IDs, half-open texel bounds `[u_min, v_min, u_max, v_max)` |
+
+### Live-Test Workflow (`HALO_HANDOFF_DIR`)
+
+At host startup (or first material / mesh-refinement query), `rt_handoff_manifest` loads the compiled built-in table (`rt_handoff_builtin.inc`) and then scans `HALO_HANDOFF_DIR` (if set in the environment) for `*.h1h` files in lexicographical order:
+
+```sh
+mkdir -p /tmp/handoff_live
+python3 tools/compile_handoff.py my_study/handoff.json --out-bin /tmp/handoff_live/01_override.h1h
+HALO_HANDOFF_DIR=/tmp/handoff_live ./build/linux_x86_64/halo
+```
+
+- Any `.h1h` asset whose folded `tag_path` matches a built-in asset overrides it cleanly in place (updating `rt_mesh_refine.c` LOD budgets / `far_enabled` / tier parameters and `xgpu_vulkan_lt2_materials.c` canonical `PbrMaterial` overrides without recompiling C or GLSL).
+- Assets with new `tag_path` entries are appended to the active registry automatically.
+- Corrupt, truncated, wrong-version, or CRC-mismatched `.h1h` files are rejected with a warning log while keeping built-in defaults intact.

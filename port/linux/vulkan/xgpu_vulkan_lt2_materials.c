@@ -33,6 +33,7 @@ aside.
 #include "xgpu_vulkan_scenery.h"
 #include "xgpu_vulkan_surface_synth.h"
 #include "xgpu_vulkan_asset_manifest.h"
+#include "rt_handoff_manifest.h"
 #include "xgpu_vulkan_rt.h"
 #include "host.h"
 
@@ -1148,6 +1149,7 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 	float alpha_cutoff = 127.0f / 255.0f;
 	float emit_rad[3] = { 0.0f, 0.0f, 0.0f };
 	float radiosity_power = 0.0f;
+	const struct rt_handoff_material_record *handoff_mat = NULL;
 	uint32_t spec_tint = 0u, cube_tint = 0u;
 	uint32_t plasma_on = 0u, plasma_off = 0u;
 
@@ -1288,26 +1290,58 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 	if (is_woody && astra_fam == XGPU_SCENERY_FAMILY_FLORA_LEAF)
 		astra_fam = XGPU_SCENERY_FAMILY_FLORA_BARK;
 
-	/* Master Chief R15 campaign-only optical overrides for secondary RT parity (PBR_EVAL_NO_SCENERY)
-	 * while keeping shared port/assets/rt/materials.toml defaults untouched for multiplayer maps. */
-	if (astra_fam == XGPU_SCENERY_FAMILY_CHIEF)
+	/* Data-driven Astra handoff material overrides (compiled built-in table + HALO_HANDOFF_DIR).
+	 * Applies roughness, F0/conductor/specular tint, metalness, coat, emission, and relief flags
+	 * cleanly on top of Canonical PBR without hand-editing C/GLSL per study. */
+	handoff_mat = folded_name[0] != '\0' ? rt_handoff_find_material(folded_name, materials.is_campaign) : NULL;
+	if (handoff_mat)
 	{
-		if (astra_prof == XGPU_SCENERY_CHIEF_VISOR)
+		uint32_t hf = handoff_mat->flags;
+
+		if ((hf & RT_HANDOFF_MAT_HAS_ROUGHNESS) != 0u)
 		{
-			/* Opaque reflective gold: rough=0.254, F0=(0.76, 0.465, 0.062), zero emission */
-			flags |= PBR_MAT_HAS_CURATED_ROUGH | PBR_MAT_HAS_CURATED_REFL |
-				PBR_MAT_IS_CONDUCTOR | PBR_MAT_HAS_SPEC_TINT;
-			flags &= ~PBR_MAT_HAS_RELIEF;
-			curated_rough = 0.254f;
-			curated_refl = 0.76f;
-			spec_tint = 255u | (156u << 8u) | (21u << 16u) | (255u << 24u);
-			emit_rad[0] = emit_rad[1] = emit_rad[2] = 0.0f;
+			flags |= PBR_MAT_HAS_CURATED_ROUGH;
+			curated_rough = materials_clampf(handoff_mat->roughness_min, 0.0f, 1.0f);
 		}
-		else if (astra_prof == XGPU_SCENERY_CHIEF_ARMOR)
+		if ((hf & RT_HANDOFF_MAT_HAS_F0) != 0u)
 		{
-			/* Track 4 2048x2048 bake + actor_chief.glsl own relief; disable legacy POM */
-			flags &= ~PBR_MAT_HAS_RELIEF;
+			float fr = materials_clampf(handoff_mat->f0_rgb[0], 0.0f, 1.0f);
+			float fg = materials_clampf(handoff_mat->f0_rgb[1], 0.0f, 1.0f);
+			float fb = materials_clampf(handoff_mat->f0_rgb[2], 0.0f, 1.0f);
+			float fmax = fmaxf(fr, fmaxf(fg, fb));
+
+			flags |= PBR_MAT_HAS_CURATED_REFL;
+			curated_refl = fmax;
+			if ((hf & RT_HANDOFF_MAT_IS_CONDUCTOR) != 0u || fmax >= MATERIALS_CONDUCTOR_THRESHOLD)
+				flags |= PBR_MAT_IS_CONDUCTOR;
+			if (fmax > 1e-4f && (fabsf(fr - fg) > 1e-3f || fabsf(fg - fb) > 1e-3f || fabsf(fr - fb) > 1e-3f))
+			{
+				uint32_t tr = (uint32_t)lroundf(materials_clampf(fr / fmax, 0.0f, 1.0f) * 255.0f);
+				uint32_t tg = (uint32_t)lroundf(materials_clampf(fg / fmax, 0.0f, 1.0f) * 255.0f);
+				uint32_t tb = (uint32_t)lroundf(materials_clampf(fb / fmax, 0.0f, 1.0f) * 255.0f);
+
+				spec_tint = (tr & 255u) | ((tg & 255u) << 8u) | ((tb & 255u) << 16u) | (255u << 24u);
+				flags |= PBR_MAT_HAS_SPEC_TINT;
+			}
 		}
+		if ((hf & RT_HANDOFF_MAT_HAS_METALNESS) != 0u && handoff_mat->metalness_min >= 0.5f)
+			flags |= PBR_MAT_IS_CONDUCTOR;
+		if ((hf & RT_HANDOFF_MAT_IS_CONDUCTOR) != 0u)
+			flags |= PBR_MAT_IS_CONDUCTOR;
+		if ((hf & RT_HANDOFF_MAT_HAS_COAT) != 0u && (hf & RT_HANDOFF_MAT_FOLIAGE) == 0u)
+			body = materials_clampf(handoff_mat->coat, 0.0f, 1.0f);
+		if ((hf & RT_HANDOFF_MAT_HAS_EMISSION) != 0u)
+		{
+			emit_rad[0] = fmaxf(handoff_mat->emission_rgb[0], 0.0f);
+			emit_rad[1] = fmaxf(handoff_mat->emission_rgb[1], 0.0f);
+			emit_rad[2] = fmaxf(handoff_mat->emission_rgb[2], 0.0f);
+		}
+		if ((hf & RT_HANDOFF_MAT_TWO_SIDED) != 0u)
+			flags |= PBR_MAT_TWO_SIDED;
+		if ((hf & RT_HANDOFF_MAT_ALPHA_TESTED) != 0u)
+			flags |= PBR_MAT_ALPHA_TESTED;
+		if ((hf & RT_HANDOFF_MAT_DISABLE_LEGACY_RELIEF) != 0u)
+			flags &= ~PBR_MAT_HAS_RELIEF;
 	}
 
 	/* Subtype, combiner, UV scales, colors, F0, base roughness, and texture slot routing */
@@ -1628,8 +1662,15 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 
 	/* Foliage thin-sheet species classification (leaf tissue only; stems/bark/trunks/logs/branches
 	 * stay strictly opaque PBR_SURF_OPAQUE with clearcoat_or_trans = 0.0). */
-	if (!is_woody && (flags & (PBR_MAT_IS_DYNAMIC_MIRROR | PBR_MAT_HAS_RADIOSITY_EMIT)) == 0u)
+	if (handoff_mat && (handoff_mat->flags & RT_HANDOFF_MAT_FOLIAGE) != 0u &&
+		(handoff_mat->flags & RT_HANDOFF_MAT_HAS_TRANSMISSION) != 0u)
+	{
+		foliage_trans = materials_clampf(handoff_mat->transmission_share, 0.0f, 1.0f);
+	}
+	else if (!is_woody && (flags & (PBR_MAT_IS_DYNAMIC_MIRROR | PBR_MAT_HAS_RADIOSITY_EMIT)) == 0u)
+	{
 		foliage_trans = pbr_foliage_species_trans(folded_name, astra_fam, domain, two_sided_alpha_model);
+	}
 	if (foliage_trans > 0.0f)
 	{
 		flags |= PBR_MAT_FOLIAGE;
@@ -1642,10 +1683,27 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 			body = 0.0f;
 	}
 
+	/* Phase B handoff overrides that take precedence over domain defaults */
+	if (handoff_mat)
+	{
+		if ((handoff_mat->flags & RT_HANDOFF_MAT_HAS_ALBEDO_TINT) != 0u)
+		{
+			base_tint_lin[0] = fmaxf(handoff_mat->albedo_tint[0], 0.0f);
+			base_tint_lin[1] = fmaxf(handoff_mat->albedo_tint[1], 0.0f);
+			base_tint_lin[2] = fmaxf(handoff_mat->albedo_tint[2], 0.0f);
+		}
+		if ((handoff_mat->flags & RT_HANDOFF_MAT_HAS_IOR) != 0u && handoff_mat->ior >= 1.0f)
+			ior = handoff_mat->ior;
+		if ((handoff_mat->flags & RT_HANDOFF_MAT_HAS_EMISSION) != 0u &&
+			emit_rad[0] <= 0.0f && emit_rad[1] <= 0.0f && emit_rad[2] <= 0.0f)
+			flags &= ~PBR_MAT_HAS_RADIOSITY_EMIT;
+	}
+
 	/* Surface classification */
 	if (domain == PBR_DOMAIN_SWAT)
 		surf = PBR_SURF_WATER;
-	else if (domain == PBR_DOMAIN_SGLA)
+	else if (domain == PBR_DOMAIN_SGLA ||
+		(handoff_mat && (handoff_mat->flags & RT_HANDOFF_MAT_GLASS_DIELECTRIC) != 0u))
 		surf = PBR_SURF_GLASS_DIELECTRIC;
 	else if ((flags & PBR_MAT_IS_DYNAMIC_MIRROR) != 0u)
 		surf = PBR_SURF_MIRROR;
@@ -1931,6 +1989,7 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 	if (!record)
 		return;
 	materials_read();
+	rt_handoff_init();
 	materials_validate_asset_manifest_once();
 	/* (none: the map's names let go of, and their overrides) */
 	if (!record->count)
@@ -2296,4 +2355,5 @@ void xgpu_vulkan_lt2_materials_shutdown(void)
 	materials.evals_serial = 0;
 	materials.pbr_dirty = 1;
 	materials.pbr_buffer_dirty = 0;
+	rt_handoff_shutdown();
 }

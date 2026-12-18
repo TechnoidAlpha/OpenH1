@@ -18,11 +18,61 @@ Architecture:
 */
 
 #include "rt_mesh_refine.h"
+#include "rt_handoff_manifest.h"
 
 #include <float.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if !defined(HALO_VULKAN) && !defined(RT_HANDOFF_LINKED)
+/* Standalone build (e.g. tools/test_rt_mesh_refine.py compiling rt_mesh_refine.c
+ * without rt_handoff_manifest.c): query the compiled built-in table directly. */
+#include "rt_handoff_builtin.inc"
+
+static int rtm_ho_eq_ci(const char *a, const char *b)
+{
+	if (!a || !b) return 0;
+	while (*a && *b)
+	{
+		unsigned char ca = (unsigned char)*a++;
+		unsigned char cb = (unsigned char)*b++;
+		if (ca == '\\') ca = '/';
+		if (cb == '\\') cb = '/';
+		if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca - 'A' + 'a');
+		if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb - 'A' + 'a');
+		if (ca != cb) return 0;
+	}
+	return *a == '\0' && *b == '\0';
+}
+
+static const struct rt_handoff_asset_record *rtm_handoff_find_by_tag(const char *tag_path)
+{
+	for (uint32_t i = 0u; i < RT_HANDOFF_BUILTIN_ASSET_COUNT; i++)
+		if (rtm_ho_eq_ci(g_rt_handoff_builtin_assets[i].tag_path, tag_path))
+			return &g_rt_handoff_builtin_assets[i];
+	return NULL;
+}
+
+static const struct rt_handoff_asset_record *rtm_handoff_find_by_recipe(uint32_t recipe_kind)
+{
+	if (recipe_kind == 0u) return NULL;
+	for (uint32_t i = 0u; i < RT_HANDOFF_BUILTIN_ASSET_COUNT; i++)
+		if (g_rt_handoff_builtin_assets[i].recipe_kind == recipe_kind)
+			return &g_rt_handoff_builtin_assets[i];
+	return NULL;
+}
+#else
+static const struct rt_handoff_asset_record *rtm_handoff_find_by_tag(const char *tag_path)
+{
+	return rt_handoff_find_by_tag(tag_path);
+}
+
+static const struct rt_handoff_asset_record *rtm_handoff_find_by_recipe(uint32_t recipe_kind)
+{
+	return rt_handoff_find_by_recipe(recipe_kind);
+}
+#endif
 
 #define RT_REFINE_PI 3.14159265358979323846
 
@@ -1824,10 +1874,39 @@ int rt_mesh_refine_chief_enabled(void)
 	return (env && strcmp(env, "0") == 0) ? 0 : 1;
 }
 
+static void chief_tier_config_for(int tier, struct chief_tier_config *out)
+{
+	*out = g_chief_tier_configs[tier];
+	if (tier < 0 || tier >= RT_CHIEF_TIER_COUNT)
+		return;
+	const struct rt_handoff_asset_record *ha = rtm_handoff_find_by_tag("characters/cyborg/cyborg");
+	if (ha)
+	{
+		const struct rt_handoff_lod_tier *lt = &ha->lods[tier];
+		if (lt->param_waist > 0.0f || lt->param_collar > 0.0f)
+		{
+			out->waist   = (double)lt->param_waist;
+			out->collar  = (double)lt->param_collar;
+			out->joint   = (double)lt->param_joint;
+			out->crown   = (double)lt->param_crown;
+			out->intakes = (double)lt->param_intakes;
+		}
+	}
+}
+
 int rt_mesh_refine_chief_far_lod_enabled(void)
 {
 	const char *env = getenv("HALO_ACTOR_CHIEF_FAR_LOD");
-	return (env && strcmp(env, "1") == 0) ? 1 : 0;
+	if (env && env[0])
+		return strcmp(env, "1") == 0 ? 1 : 0;
+	const struct rt_handoff_asset_record *ha = rtm_handoff_find_by_tag("characters/cyborg/cyborg");
+	if (ha)
+	{
+		if ((ha->flags & RT_HANDOFF_ASSET_FAR_ENABLED) != 0u ||
+			(ha->lods[RT_CHIEF_TIER_FAR].flags & RT_HANDOFF_LOD_ENABLED) != 0u)
+			return 1;
+	}
+	return 0;
 }
 
 int rt_chief_material_uv(int material_id, float *out_u, float *out_v)
@@ -2920,7 +2999,9 @@ static int chief_build_shell(
 	int tier,
 	struct chief_shell_d *out)
 {
-	const struct chief_tier_config *cfg = &g_chief_tier_configs[tier];
+	struct chief_tier_config cfg_val;
+	chief_tier_config_for(tier, &cfg_val);
+	const struct chief_tier_config *cfg = &cfg_val;
 	struct rt_refine_vert_d *src_verts = NULL;
 	uint32_t *src_faces = NULL;
 	uint8_t  *src_tags = NULL;
@@ -8386,6 +8467,25 @@ const struct rt_refine_recipe_info *rt_mesh_refine_recipe_info(int recipe_id)
 	return &g_rt_refine_recipes[recipe_id];
 }
 
+const struct rt_handoff_asset_record *rt_mesh_refine_handoff_for_recipe(int recipe_id)
+{
+	const struct rt_refine_recipe_info *info = rt_mesh_refine_recipe_info(recipe_id);
+	if (!info) return NULL;
+	const struct rt_handoff_asset_record *ha = rtm_handoff_find_by_tag(info->model_tag);
+	if (!ha)
+		ha = rtm_handoff_find_by_recipe((uint32_t)recipe_id);
+	return ha;
+}
+
+static int rtm_recipe_is_campaign_only(int recipe_id)
+{
+	const struct rt_handoff_asset_record *ha = rt_mesh_refine_handoff_for_recipe(recipe_id);
+	if (ha)
+		return (ha->flags & RT_HANDOFF_ASSET_CAMPAIGN_ONLY) != 0u;
+	const struct rt_refine_recipe_info *info = rt_mesh_refine_recipe_info(recipe_id);
+	return info ? info->campaign_only : 0;
+}
+
 int rt_mesh_refine_recipe_enabled(int recipe_id)
 {
 	const struct rt_refine_recipe_info *info = rt_mesh_refine_recipe_info(recipe_id);
@@ -8463,10 +8563,28 @@ int rt_mesh_refine_match_recipe(const struct rt_refine_skinned_input *in)
 	return RT_RECIPE_NONE;
 }
 
-/* Classify stock triangle count into Near (0), Mid (1), Crowd (2), or -1 (keep stock Far) */
+/* Classify stock triangle count into Near (0), Mid (1), Crowd (2), or -1 (keep stock Far).
+ * Queries rt_handoff_manifest for compiled per-tier stock_min_tris thresholds so handoff.json
+ * and HALO_HANDOFF_DIR overrides drive LOD budgets directly without editing C. */
 static int rtm_classify_recipe_tier(int recipe_id, const struct rt_refine_skinned_input *in)
 {
 	uint32_t tc = in->triangle_count;
+	const struct rt_handoff_asset_record *ha = rt_mesh_refine_handoff_for_recipe(recipe_id);
+	if (ha)
+	{
+		if ((ha->lods[RT_REFINE_TIER_NEAR].flags & RT_HANDOFF_LOD_ENABLED) != 0u &&
+			tc >= ha->lods[RT_REFINE_TIER_NEAR].stock_min_tris)
+			return RT_REFINE_TIER_NEAR;
+		if ((ha->lods[RT_REFINE_TIER_MID].flags & RT_HANDOFF_LOD_ENABLED) != 0u &&
+			tc >= ha->lods[RT_REFINE_TIER_MID].stock_min_tris)
+			return RT_REFINE_TIER_MID;
+		if ((ha->lods[RT_REFINE_TIER_CROWD].flags & RT_HANDOFF_LOD_ENABLED) != 0u &&
+			tc >= ha->lods[RT_REFINE_TIER_CROWD].stock_min_tris)
+			return RT_REFINE_TIER_CROWD;
+		if ((ha->flags & RT_HANDOFF_ASSET_FALLBACK_CROWD) != 0u)
+			return RT_REFINE_TIER_CROWD;
+		return -1;
+	}
 	switch (recipe_id)
 	{
 	case RT_RECIPE_MARINE_ARMORED:
@@ -8519,6 +8637,9 @@ int rt_mesh_refine_build_recipe(
 	if (!info || recipe_id == RT_RECIPE_CHIEF_R15)
 		return 0;
 
+	const struct rt_handoff_asset_record *ha = rt_mesh_refine_handoff_for_recipe(recipe_id);
+	const struct rt_handoff_lod_tier *ha_lod =
+		(ha && tier >= 0 && tier < (int)RT_HANDOFF_LOD_TIERS) ? &ha->lods[tier] : NULL;
 	uint32_t opaque_in = (in->opaque_count <= in->triangle_count) ? in->opaque_count : in->triangle_count;
 	int is_skinned = (in->skin_words != NULL && in->node_count > 0u && in->node_count <= 64u);
 	if (info->requires_skinned && !is_skinned)
@@ -8576,16 +8697,18 @@ int rt_mesh_refine_build_recipe(
 			{
 				if (is_opaque && !rtm_shader_skip_generic(sname))
 				{
-					int pn_mode = (tier <= 0) ? 2 : ((tier == 1) ? 1 : 0);
-					ref_ok = rtm_subpart_pn_refine(&sp, pn_mode, 16000u);
+					int pn_mode = ha_lod ? (int)ha_lod->pn_subdiv_mode : ((tier <= 0) ? 2 : ((tier == 1) ? 1 : 0));
+					uint32_t pn_max = (ha_lod && ha_lod->pn_max_tris > 0u) ? ha_lod->pn_max_tris : 16000u;
+					ref_ok = rtm_subpart_pn_refine(&sp, pn_mode, pn_max);
 				}
 			}
 			else if (recipe_id == RT_RECIPE_PILOT)
 			{
 				if (is_opaque && !rtm_shader_skip_generic(sname) && rtm_env_default_on("HALO_MODEL_TESSELLATION"))
 				{
-					int pn_mode = (tier <= 0) ? 2 : ((tier == 1) ? 1 : 0);
-					ref_ok = rtm_subpart_pn_refine(&sp, pn_mode, 16000u);
+					int pn_mode = ha_lod ? (int)ha_lod->pn_subdiv_mode : ((tier <= 0) ? 2 : ((tier == 1) ? 1 : 0));
+					uint32_t pn_max = (ha_lod && ha_lod->pn_max_tris > 0u) ? ha_lod->pn_max_tris : 16000u;
+					ref_ok = rtm_subpart_pn_refine(&sp, pn_mode, pn_max);
 				}
 			}
 			else if (recipe_id == RT_RECIPE_JACKAL)
@@ -8597,8 +8720,10 @@ int rt_mesh_refine_build_recipe(
 				{
 					ref_ok = rtm_jackal_refine_opaque(&sp, jrole);
 					/* On Near tier, also smoothly subdivide curved head/arms for monotonic Near > Mid > Crowd */
-					if (ref_ok && tier <= 0 && (jrole == RTM_JACKAL_HEAD || jrole == RTM_JACKAL_ARMS))
-						ref_ok = rtm_subpart_pn_refine(&sp, 1, 12000u);
+					int pn_mode = ha_lod ? (int)ha_lod->pn_subdiv_mode : ((tier <= 0) ? 1 : 0);
+					uint32_t pn_max = (ha_lod && ha_lod->pn_max_tris > 0u) ? ha_lod->pn_max_tris : 12000u;
+					if (ref_ok && pn_mode > 0 && (jrole == RTM_JACKAL_HEAD || jrole == RTM_JACKAL_ARMS))
+						ref_ok = rtm_subpart_pn_refine(&sp, pn_mode, pn_max);
 				}
 			}
 			else if (recipe_id == RT_RECIPE_WARTHOG)
@@ -8607,8 +8732,9 @@ int rt_mesh_refine_build_recipe(
 					ref_ok = rtm_warthog_refine_hull(&sp, tier);
 				else if (is_opaque && !rtm_shader_skip_generic(sname) && rtm_env_default_on("HALO_MODEL_TESSELLATION"))
 				{
-					int pn_mode = (tier <= 0) ? 2 : ((tier == 1) ? 1 : 0);
-					ref_ok = rtm_subpart_pn_refine(&sp, pn_mode, 12000u);
+					int pn_mode = ha_lod ? (int)ha_lod->pn_subdiv_mode : ((tier <= 0) ? 2 : ((tier == 1) ? 1 : 0));
+					uint32_t pn_max = (ha_lod && ha_lod->pn_max_tris > 0u) ? ha_lod->pn_max_tris : 12000u;
+					ref_ok = rtm_subpart_pn_refine(&sp, pn_mode, pn_max);
 				}
 			}
 			else if (recipe_id == RT_RECIPE_PELICAN)
@@ -8868,8 +8994,7 @@ int rt_mesh_refine_try_skinned(
 		int rid = rt_mesh_refine_match_recipe(in);
 		if (rid <= RT_RECIPE_CHIEF_R15 || !rt_mesh_refine_recipe_enabled(rid))
 			return 0;
-		const struct rt_refine_recipe_info *info = rt_mesh_refine_recipe_info(rid);
-		if (info && info->campaign_only && in->is_campaign_map != 1)
+		if (rtm_recipe_is_campaign_only(rid) && in->is_campaign_map != 1)
 			return 0;
 		int tier = rtm_classify_recipe_tier(rid, in);
 		if (tier < 0)
@@ -8979,8 +9104,7 @@ int rt_mesh_refine_flush_pending(
 		int rid = rt_mesh_refine_match_recipe(&rin);
 		if (rid > RT_RECIPE_CHIEF_R15 && rt_mesh_refine_recipe_enabled(rid))
 		{
-			const struct rt_refine_recipe_info *info = rt_mesh_refine_recipe_info(rid);
-			if (info && (!info->campaign_only || is_campaign_map == 1))
+			if (!rtm_recipe_is_campaign_only(rid) || is_campaign_map == 1)
 			{
 				int tier = rtm_classify_recipe_tier(rid, &rin);
 				if (tier >= 0 && rt_mesh_refine_build_recipe(rid, tier, &rin, &out_upgrades[cnt]))

@@ -342,8 +342,11 @@ struct rt_refine_recipe_info
 	int         campaign_only;
 };
 
+struct rt_handoff_asset_record;
+
 int rt_mesh_refine_recipe_count(void);
 const struct rt_refine_recipe_info *rt_mesh_refine_recipe_info(int recipe_id);
+const struct rt_handoff_asset_record *rt_mesh_refine_handoff_for_recipe(int recipe_id);
 int rt_mesh_refine_recipe_enabled(int recipe_id);
 
 typedef const char *(*rt_refine_material_name_fn)(uint32_t mat_id, void *user);
