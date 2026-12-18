@@ -70,6 +70,7 @@ top, pulsing slowly, a little brighter while this machine's player is near.
 #include "units/units.h"
 #include "royale.h"
 #include "royale_beam.h"
+#include "royale_map.h"
 #include "bots_royale_rules.h"
 
 #include <math.h>
@@ -1836,7 +1837,9 @@ as the fire's strips are (its texture along the wall, drifting slowly),
 faint Halo blue, pulsing once every two seconds (on the match's clock, which
 runs from INSERTION on), a little brighter while this machine's player is
 within ROYALE_BEAM_DOOR_NEAR of the box. Drawn while a player may stand on
-the island and the boxes hold (INSERTION, PLAY, ENDGAME), in Glassed alone */
+the island and the boxes hold (INSERTION, PLAY, ENDGAME), in Glassed alone,
+on its campaign level as the line is told (royale_map_mode): an island file
+for another map with a glow draws no wall without its line */
 static void royale_beam_render_doors(
 	void)
 {
@@ -1850,8 +1853,8 @@ static void royale_beam_render_doors(
 	short door;
 	short side;
 
-	if (!royale_active() || !config || !glassed || glassed->door_count == 0 || royale_beam.contrail == NONE ||
-		!(royale_beam.ticks_per_second > 0.0f) ||
+	if (!royale_active() || !royale_map_mode() || !config || !glassed || glassed->door_count == 0 ||
+		royale_beam.contrail == NONE || !(royale_beam.ticks_per_second > 0.0f) ||
 		(phase != ROYALE_PHASE_INSERTION && phase != ROYALE_PHASE_PLAY && phase != ROYALE_PHASE_ENDGAME))
 	{
 		return;
