@@ -3751,7 +3751,16 @@ void xgpu_vulkan_lt2_prepare(void)
 	xgpu_vulkan_lt2_kernel_prepare("lt2_fog_screen.comp");
 	xgpu_vulkan_lt2_effects_prepare();
 	xgpu_vulkan_lt_sky_atmo_prepare();
-	xgpu_vulkan_lt2_vis_prepare();
+	/* Live wavefront PT at scale == 1 skips lt2_vis.comp completely (uses VisBuf /
+	   Light BVH instead); defer lt2_vis.comp to lazy on-demand compile if the user
+	   ever enters Photo / Reference / scale > 1 / Hybrid mode. */
+	{
+		const char *scale_env = getenv("HALO_LT2_SCALE");
+		int scale_one = !scale_env || !*scale_env || atoi(scale_env) <= 1;
+
+		if (!(sources_only && pt.wavefront && !pt.reference && pt.bounces == 1 && pt.samples <= 3 && scale_one))
+			xgpu_vulkan_lt2_vis_prepare();
+	}
 	xgpu_vulkan_lt2_bake_prepare();
 	if (!sources_only)
 	{

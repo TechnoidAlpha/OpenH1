@@ -378,6 +378,10 @@ compose's failure then said) */
 lattice) before it lets go with none (a level of none, the menus' ring's;
 lt2's kernels still being made: its bake then begins as the level plays) */
 #define LT2_BAKE_HOLD_SCENE_FRAMES 30
+/* source-lit wavefront PT has no static bake: wait only long enough for a real
+BSP's structure to appear on frames 1-4 without stalling ui.map / menu maps for
+30 frames */
+#define LT2_BAKE_HOLD_SCENE_FRAMES_PT 4
 /* the cache's file: its magic and the pack image's width */
 #define LT2_BAKE_MAGIC "LT2BAKE3"
 #define LT2_BAKE_PACK_WIDTH 2048u
@@ -556,6 +560,8 @@ static struct
 	int shown, seed;
 	/* the bake */
 	int state, ready, list_mode, save_pending, present, sources_only, have_lattice;
+	const char *sources_how;
+	int sources_settled_logged;
 	/* (xgpu_vulkan_lt2_bake_serial: one more each bake made whole) */
 	uint32_t serial;
 	/* the readiness and serial the frame's kernels see (the uniforms' row,
@@ -1454,6 +1460,7 @@ static void lt2_bake_glows_try_preload(void)
 	{
 		bake.glows_made = bake.made;
 		bake.glows_measured = 1;
+		bake.sources_how = "memory cache";
 		bake.glow_serial = 0;
 		bake.inputs = 0;
 		host_logf(HOST_LOG_INFO, "vulkan: lt2 glows: loaded %u structure glow measurements from memory cache",
@@ -1465,6 +1472,7 @@ static void lt2_bake_glows_try_preload(void)
 		lt2_bake_glows_mem_save(cache_key, cache_flags);
 		bake.glows_made = bake.made;
 		bake.glows_measured = 1;
+		bake.sources_how = "disk cache";
 		bake.glow_serial = 0;
 		bake.inputs = 0;
 		host_logf(HOST_LOG_INFO, "vulkan: lt2 glows: loaded %u structure glow measurements from disk cache",
@@ -1527,6 +1535,7 @@ static void lt2_bake_glows(struct xgpu_vulkan_lt2_frame *frame)
 			else
 			{
 				bake.glows_measured = 1;
+				bake.sources_how = "no glows";
 				host_logf(HOST_LOG_INFO, "vulkan: lt2 glows: the BSP has no self-illuminated or additive triangles");
 			}
 			return;
@@ -1586,6 +1595,7 @@ static void lt2_bake_glows(struct xgpu_vulkan_lt2_frame *frame)
 		if (lt2_bake_glows_mem_load(cache_key, cache_flags))
 		{
 			bake.glows_measured = 1;
+			bake.sources_how = "memory cache";
 			bake.inputs = 0;
 			host_logf(HOST_LOG_INFO, "vulkan: lt2 glows: loaded %u structure glow measurements from memory cache",
 				(unsigned)bake.glow_count);
@@ -1596,6 +1606,7 @@ static void lt2_bake_glows(struct xgpu_vulkan_lt2_frame *frame)
 		{
 			lt2_bake_glows_mem_save(cache_key, cache_flags);
 			bake.glows_measured = 1;
+			bake.sources_how = "disk cache";
 			bake.inputs = 0;
 			host_logf(HOST_LOG_INFO, "vulkan: lt2 glows: loaded %u structure glow measurements from disk cache",
 				(unsigned)bake.glow_count);
@@ -1615,6 +1626,7 @@ static void lt2_bake_glows(struct xgpu_vulkan_lt2_frame *frame)
 		if (!words || !still_words)
 		{
 			bake.glows_measured = 1;
+			bake.sources_how = "fallback";
 			return;
 		}
 		words[0] = (uint32_t)bake.glow_senv;
@@ -1762,6 +1774,7 @@ static void lt2_bake_glows(struct xgpu_vulkan_lt2_frame *frame)
 				(double)bake.glow_emission);
 	}
 	bake.glows_measured = 1;
+	bake.sources_how = "measured";
 	/* Persist measured BSP structure glows in memory LRU and disk cache for instant repeat loads. */
 	if (bake.glow_count > 0)
 	{
@@ -5789,7 +5802,37 @@ static int lt2_bake_near(struct xgpu_vulkan_lt2_frame *frame)
 		return 0;
 	if (bake.near_made == bake.near_wanted)
 		return 1;
-	if (bake.near_room < bake.triangles || !lt2_bake_run(frame, "lt2_bake_near.comp", 0u, bake.triangles, 0u, 0u,
+	/* Live wavefront PT allocates bake.lamps without the per-triangle
+	LT2_BAKE_NEAR tail; grow on demand if Photo / Reference / megakernel
+	mode ever requests per-triangle near lists. */
+	if (bake.near_room < bake.triangles)
+	{
+		uint32_t room = bake.triangles + bake.triangles / 4u;
+		uint32_t bytes = (LT2_BAKE_LAMP_WORDS + room * LT2_BAKE_NEAR) * (uint32_t)sizeof(uint32_t);
+		struct xgpu_vulkan_buffer *lamps;
+
+		if (!bake.lamps || !bake.lamps_bytes)
+			return 0;
+		xgpu_vulkan_buffer_async_hint(1);
+		lamps = xgpu_vulkan_lt2_buffer(bytes);
+		xgpu_vulkan_buffer_async_hint(0);
+		if (!lamps)
+			return 0;
+		if (!xgpu_vulkan_lt2_copy(frame, bake.lamps, lamps, bake.lamps_bytes))
+		{
+			xgpu_vulkan_lt2_buffer_free(lamps);
+			return 0;
+		}
+		xgpu_vulkan_lt2_buffer_free(bake.lamps);
+		xgpu_vulkan_lt2_buffer_free(bake.lamps_shown);
+		bake.lamps = lamps;
+		bake.lamps_shown = NULL;
+		bake.lamps_bytes = bytes;
+		bake.shown_held = 0;
+		bake.near_room = room;
+		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 1, bake.lamps);
+	}
+	if (!lt2_bake_run(frame, "lt2_bake_near.comp", 0u, bake.triangles, 0u, 0u,
 		LT2_WRITES_BUFFER(LT2_BUFFER_OWN_STILL + 1)))
 		return 0;
 	bake.near_made = bake.near_wanted;
@@ -6013,6 +6056,32 @@ static int lt2_bake_texel_buffers(uint32_t texels)
 	return 1;
 }
 
+static uint64_t lt2_bake_now(void);
+
+static void lt2_bake_sources_settle(void)
+{
+	if (!bake.sources_only || !xgpu_vulkan_pt_wavefront() || !bake.present)
+		return;
+	if (!bake.glows_measured || !bake.lamps_uploaded || !bake.inputs)
+		return;
+	if (bake.state != LT2_BAKE_WHOLE)
+	{
+		bake.state = LT2_BAKE_WHOLE;
+		bake.ready = 1;
+	}
+	if (!bake.sources_settled_logged)
+	{
+		double elapsed_ms = bake.audit_lattice > 0.0 ?
+			((double)lt2_bake_now() * 1.0e-9 - bake.audit_lattice) * 1000.0 : 0.0;
+
+		if (elapsed_ms < 0.0)
+			elapsed_ms = 0.0;
+		host_logf(HOST_LOG_INFO, "vulkan: source-lit PT: emitters ready in %.1f ms (%u lamps, %s)",
+			elapsed_ms, bake.lamp_count, bake.sources_how ? bake.sources_how : "measured");
+		bake.sources_settled_logged = 1;
+	}
+}
+
 /* Stop an in-flight solve before publishing live sources. Hybrid will load
 or solve the current scene when requested again. Keep the measured glow
 geometry and rebuild the lamp list with the new mode's source powers. */
@@ -6025,6 +6094,8 @@ static void lt2_bake_mode(int sources_only)
 	lt2_bake_read_stop();
 	bake.state = bake.made ? LT2_BAKE_WAITING : LT2_BAKE_NONE;
 	bake.ready = bake.shown = bake.shown_held = bake.seed = bake.differ = 0;
+	bake.sources_how = NULL;
+	bake.sources_settled_logged = 0;
 	bake.list_mode = bake.refreeze = bake.save_pending = bake.audit_pending = 0;
 	bake.boxes_count = bake.boxes_all = 0;
 	bake.holding = bake.letting = bake.hold_whole = bake.hold_scene_waits = 0;
@@ -6039,7 +6110,17 @@ static void lt2_bake_mode(int sources_only)
 		xgpu_vulkan_lt2_buffer_free(bake.lamps_shown);
 		bake.texels = bake.texels_shown = bake.list = bake.lamps_shown = NULL;
 		bake.room = 0;
-		host_logf(HOST_LOG_INFO, "vulkan: source-lit PT: preparing live emitters and per-triangle lamp proposals");
+		if (xgpu_vulkan_pt_wavefront() && bake.near_room > 0)
+		{
+			xgpu_vulkan_lt2_buffer_free(bake.lamps);
+			bake.lamps = NULL;
+			bake.lamps_bytes = 0;
+			bake.near_room = 0;
+			bake.lamps_uploaded = bake.lamp_written = 0;
+		}
+		host_logf(HOST_LOG_INFO, xgpu_vulkan_pt_wavefront() ?
+			"vulkan: source-lit PT: preparing live emitters" :
+			"vulkan: source-lit PT: preparing live emitters and per-triangle lamp proposals");
 	}
 }
 
@@ -6097,10 +6178,14 @@ void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 		bake.count = texels;
 		bake.state = LT2_BAKE_WAITING;
 		if (bake.glows_made != made)
+		{
 			bake.glows_measured = 0;
+			bake.sources_how = NULL;
+		}
 		if (bake.object_glows_made != made)
 			bake.object_glows_measured = 0;
 		bake.ready = 0;
+		bake.sources_settled_logged = 0;
 		bake.waited = bake.steady = 0.0f;
 		bake.waited_frames = 0;
 		bake.inputs = 0;
@@ -6124,27 +6209,35 @@ void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 		bake.grid_generation++; /* New occluders even with identical lamps. */
 	}
 	/* (the lamps' buffer's room for the triangles' near lamps, made again
-	for more triangles, a quarter more: its lamps written again) */
-	if (!bake.lamps || bake.near_room < bake.triangles)
+	for more triangles, a quarter more: its lamps written again. Live
+	wavefront PT reads only lamp records [0 .. LT2_BAKE_LAMP_WORDS - 1]
+	and bake.lamp_bvh, never the per-triangle LT2_BAKE_NEAR tail; skip
+	that 128 B/tri allocation and grow on demand if Hybrid or megakernel
+	PT ever needs lt2_bake_near.) */
 	{
-		uint32_t room = bake.triangles + bake.triangles / 4u;
-		uint32_t bytes = (LT2_BAKE_LAMP_WORDS + room * LT2_BAKE_NEAR) * (uint32_t)sizeof(uint32_t);
-		struct xgpu_vulkan_buffer *lamps;
+		int skip_near = bake.sources_only && xgpu_vulkan_pt_wavefront();
 
-		xgpu_vulkan_buffer_async_hint(1);
-		lamps = xgpu_vulkan_lt2_buffer(bytes);
-		xgpu_vulkan_buffer_async_hint(0);
+		if (!bake.lamps || (!skip_near && bake.near_room < bake.triangles))
+		{
+			uint32_t room = skip_near ? 0u : (bake.triangles + bake.triangles / 4u);
+			uint32_t bytes = (LT2_BAKE_LAMP_WORDS + room * LT2_BAKE_NEAR) * (uint32_t)sizeof(uint32_t);
+			struct xgpu_vulkan_buffer *lamps;
 
-		if (!lamps)
-			return;
-		xgpu_vulkan_lt2_buffer_free(bake.lamps);
-		xgpu_vulkan_lt2_buffer_free(bake.lamps_shown);
-		bake.lamps = lamps;
-		bake.lamps_shown = NULL;
-		bake.lamps_bytes = bytes;
-		bake.shown_held = 0;
-		bake.near_room = room;
-		bake.lamps_uploaded = bake.lamp_written = 0;
+			xgpu_vulkan_buffer_async_hint(1);
+			lamps = xgpu_vulkan_lt2_buffer(bytes);
+			xgpu_vulkan_buffer_async_hint(0);
+
+			if (!lamps)
+				return;
+			xgpu_vulkan_lt2_buffer_free(bake.lamps);
+			xgpu_vulkan_lt2_buffer_free(bake.lamps_shown);
+			bake.lamps = lamps;
+			bake.lamps_shown = NULL;
+			bake.lamps_bytes = bytes;
+			bake.shown_held = 0;
+			bake.near_room = room;
+			bake.lamps_uploaded = bake.lamp_written = 0;
+		}
 	}
 	if (!bake.sources_only && !bake.lamps_shown)
 	{
@@ -6219,8 +6312,8 @@ void xgpu_vulkan_lt2_bake_begin(struct xgpu_vulkan_lt2_frame *frame)
 		if (memcmp(before, bake.lights, sizeof(before)))
 		{
 			bake.steady = 0.0f;
-			if (((bake.state == LT2_BAKE_STARTING || bake.state == LT2_BAKE_BAKING) && !bake.list_mode) ||
-				(bake.state == LT2_BAKE_WHOLE && bake.waited < LT2_BAKE_DIFFER_SECONDS))
+			if (!bake.sources_only && (((bake.state == LT2_BAKE_STARTING || bake.state == LT2_BAKE_BAKING) &&
+				!bake.list_mode) || (bake.state == LT2_BAKE_WHOLE && bake.waited < LT2_BAKE_DIFFER_SECONDS)))
 			{
 				host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: the still lights changed: begun again (emitters %u to %u "
 					"triangles, set %u to %u%s; the structure's self-lit %u to %u%s; lane D's %u to %u%s; suns and sky "
@@ -6308,6 +6401,7 @@ a buffer a submission has read is renamed by a write, a whole copy) */
 	if (bake.sources_only)
 	{
 		bake.present = bake.state != LT2_BAKE_NONE;
+		lt2_bake_sources_settle();
 		return;
 	}
 	/* (a reload's bake kernel drawn from now (the replay's rt_reload,
@@ -6451,6 +6545,7 @@ int xgpu_vulkan_lt2_pt_sources_draw(struct xgpu_vulkan_lt2_frame *frame, int nee
 	{
 		lt2_bake_glows(frame);
 		lt2_bake_object_glows(frame);
+		lt2_bake_sources_settle();
 	}
 	if (!need_near)
 	{
@@ -6628,9 +6723,13 @@ int xgpu_vulkan_lt2_bake_ready(void)
 static int lt2_sources_ready(void)
 {
 	/* A completed measurement clears inputs. The following begin publishes
-	its lamps, and the draw builds near lists for that generation. */
+	its lamps, and (outside live wavefront PT) the draw builds near lists
+	for that generation. Live wavefront PT reads bake.lamps + lamp_bvh
+	uploaded in bake_begin and never needs an extra held frame waiting for
+	lt2_bake_near. */
 	return bake.present && bake.lamps_uploaded && bake.inputs &&
-		bake.near_made == bake.near_wanted && bake.glows_measured && bake.object_glows_measured &&
+		(xgpu_vulkan_pt_wavefront() || bake.near_made == bake.near_wanted) &&
+		bake.glows_measured && bake.object_glows_measured &&
 		lt2_bake_inputs_whole();
 }
 
@@ -6701,7 +6800,9 @@ static int lt2_bake_hold_light(uint64_t now)
 		return 0;
 	host_logf(HOST_LOG_WARN, "vulkan: lt2 bake: the light not whole after %.0f s of letting the hold go (%u frames "
 		"drawn whole, the reflections' scales %s): let go", LT2_BAKE_HOLD_LIGHT_SECONDS,
-		xgpu_vulkan_lt2_whole_frames(), xgpu_vulkan_lt2_reflect_scale_pending() ? "still being made" : "made");
+		xgpu_vulkan_lt2_whole_frames(),
+		bake.sources_only ? "skipped (source-lit PT)" :
+		(xgpu_vulkan_lt2_reflect_scale_pending() ? "still being made" : "made"));
 	bake.light_waited = 0;
 	return 1;
 }
@@ -6748,11 +6849,15 @@ uint32_t xgpu_vulkan_lt2_bake_hold(int screen)
 	structure): nothing to hold for) */
 	if (!bake.present || bake.state == LT2_BAKE_NONE)
 	{
-		if (++bake.hold_scene_waits <= LT2_BAKE_HOLD_SCENE_FRAMES)
+		int pt_wf = (bake.sources_only || (xgpu_vulkan_pt_sources_only() && !bake.audit_dir[0])) &&
+			xgpu_vulkan_pt_wavefront();
+		int scene_limit = pt_wf ? LT2_BAKE_HOLD_SCENE_FRAMES_PT : LT2_BAKE_HOLD_SCENE_FRAMES;
+
+		if (++bake.hold_scene_waits <= scene_limit)
 			return XGPU_STREAM_BAKE_HOLD_HELD;
 		if (bake.holding && screen)
 			host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: no structure to bake in %d frames: the loading screen let go",
-				LT2_BAKE_HOLD_SCENE_FRAMES);
+				scene_limit);
 		bake.hold_scene_waits = 0;
 		bake.holding = 0;
 		return 0u;
@@ -6829,9 +6934,16 @@ uint32_t xgpu_vulkan_lt2_bake_hold(int screen)
 	if ((uint64_t)(elapsed / 2.0) != bake.hold_said)
 	{
 		bake.hold_said = (uint64_t)(elapsed / 2.0);
-		host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: held %.0f s: %.0f%% made (pass %u of %u%s), %.0f texel samples a "
-			"frame at %.3f ms of GPU time a million, about %.0f s left", elapsed, done * 100.0, bake.pass, bake.samples,
-			bake.state == LT2_BAKE_BAKING ? "" : ", not baking", (double)bake.slice, bake.ms_per_million, left);
+		if (bake.sources_only)
+			host_logf(HOST_LOG_INFO, "vulkan: source-lit PT: held %.0f s waiting for emitters "
+				"(glows %s, object glows %s, inputs %s)", elapsed,
+				bake.glows_measured ? "ready" : "measuring",
+				bake.object_glows_measured ? "ready" : "measuring",
+				lt2_bake_inputs_whole() ? "ready" : "waiting");
+		else
+			host_logf(HOST_LOG_INFO, "vulkan: lt2 bake: held %.0f s: %.0f%% made (pass %u of %u%s), %.0f texel samples a "
+				"frame at %.3f ms of GPU time a million, about %.0f s left", elapsed, done * 100.0, bake.pass, bake.samples,
+				bake.state == LT2_BAKE_BAKING ? "" : ", not baking", (double)bake.slice, bake.ms_per_million, left);
 	}
 	permille = (uint32_t)(done * 1000.0);
 	seconds = left < 65535.0 ? (uint32_t)(left + 0.5) : 65535u;
