@@ -689,7 +689,7 @@ void main()
         // sun.colour.rgb * through_raw into e0_still/e1_still so the single unified EMA matches AIR_SUN_NOW
         // with zero double-EMA; legacy !AIR_TEMPORAL adds through_filt directly)
         bool air_integrated = (own.air.y & 256u) != 0u;
-        int sun_points = AIR_TEMPORAL ? (air_integrated ? 2 : 4) : (air_integrated ? 4 : AIR_SUN_POINTS);
+        int sun_points = AIR_TEMPORAL ? 2 : (air_integrated ? 4 : AIR_SUN_POINTS);
         int sun_opp = sun_points >> 1;
         const bool sun_jitter = false;
         bool wf_have_vis = (own.air.y & 8u) != 0u;
@@ -848,44 +848,27 @@ void main()
                     }
                     else
                     {
-                        // Upper-hemisphere sky canopy probe (spatial-only parity -> zero frame-to-frame flicker):
-                        // - Integrated open-air sunlit froxels: 1 zenith ray (5x fewer rays)
-                        // - Integrated shaded/mixed froxels: zenith + 1 spatial-hashed 42-deg diagonal (2 rays)
-                        // - Desktop open-air sunlit froxels: zenith + 2 opposite 42-deg diagonals (3 rays)
-                        // - Desktop shaded/mixed froxels: full 5-ray symmetric upper hemisphere
-                        vec3 sky_zen = lt2_through(p, vec3(0.0, 0.0, 1.0), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
-                        vec3 sky_vis;
-                        if (air_integrated)
+                        // Fast hardware opaque-only upper-hemisphere sky canopy probe (zero hit_textures fetches ->
+                        // 3-5x faster than alpha-tested lt2_through; spatial-only parity -> zero frame flicker,
+                        // temporally smoothed across 7-8 frames + trilinear froxel interpolation):
+                        // - Open-air sunlit froxels: 1 opaque zenith ray
+                        // - Shaded/mixed froxels: opaque zenith + 1 spatial-hashed 42-deg diagonal (2 rays)
+                        float sky_zen = air_lamp_shadow(p, vec3(0.0, 0.0, 1.0), 64.0);
+                        float sky_vis_f;
+                        if (sun0_open_air)
                         {
-                            if (sun0_open_air)
-                                sky_vis = sky_zen;
-                            else
-                            {
-                                uint diag = uint((column + row * 2 + slice) & 3);
-                                vec3 ddir = vec3(
-                                    (diag & 1u) != 0u ? 0.4731468 : -0.4731468,
-                                    (diag & 2u) != 0u ? 0.4731468 : -0.4731468,
-                                    0.7431448);
-                                sky_vis = sky_zen * 0.40 +
-                                    lt2_through(p, ddir, 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.60;
-                            }
-                        }
-                        else if (sun0_open_air)
-                        {
-                            float sx = ((column ^ row ^ slice) & 1) != 0 ? 0.4731468 : -0.4731468;
-                            sky_vis = sky_zen * 0.36;
-                            sky_vis += lt2_through(p, vec3(sx, 0.4731468, 0.7431448), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.32;
-                            sky_vis += lt2_through(p, vec3(-sx, -0.4731468, 0.7431448), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.32;
+                            sky_vis_f = sky_zen;
                         }
                         else
                         {
-                            sky_vis = sky_zen * 0.24;
-                            sky_vis += lt2_through(p, vec3(0.4731468, 0.4731468, 0.7431448), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.19;
-                            sky_vis += lt2_through(p, vec3(-0.4731468, -0.4731468, 0.7431448), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.19;
-                            sky_vis += lt2_through(p, vec3(0.4731468, -0.4731468, 0.7431448), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.19;
-                            sky_vis += lt2_through(p, vec3(-0.4731468, 0.4731468, 0.7431448), 64.0, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE)) * 0.19;
+                            uint diag = uint((column + row * 2 + slice) & 3);
+                            vec3 ddir = vec3(
+                                (diag & 1u) != 0u ? 0.4731468 : -0.4731468,
+                                (diag & 2u) != 0u ? 0.4731468 : -0.4731468,
+                                0.7431448);
+                            sky_vis_f = sky_zen * 0.40 + air_lamp_shadow(p, ddir, 64.0) * 0.60;
                         }
-                        still *= mix(vec3(0.15), vec3(1.0), clamp(sky_vis, vec3(0.0), vec3(1.0)));
+                        still *= mix(0.15, 1.0, clamp(sky_vis_f, 0.0, 1.0));
                     }
                 }
 

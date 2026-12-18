@@ -156,8 +156,20 @@ void main()
             float ray_z = length_ray * z;
 
             // Surface clamp only when history needs reprojection OR a dynamic light actually reaches
-            // this froxel's cell (saves ~7M scattered G-Buffer fetches/frame on carry-forward froxels).
-            if (!hist_ok || (SPEC_HAS_DYNAMIC && z < 42.0 && lt2_lights_at(p).y > 0u))
+            // this froxel's cell. When stationary with valid history, a 1-tap center G-buffer fetch
+            // suffices for dynamic light distance (saves ~1M scattered fetches/frame).
+            if (hist_ok && SPEC_HAS_DYNAMIC && z < 42.0 && lt2_lights_at(p).y > 0u)
+            {
+                ivec2 at_c = clamp(ivec2(low + (screen + 1.0) * 0.5 * size), pass.corners.xy, pass.corners.zw - 1);
+                uvec4 wc = lt2_fetch_uint(LT2_IMAGE_INPUTS, at_c);
+                if (wc.z != 0u && !lt2_first_person(wc.w))
+                {
+                    float dc = uintBitsToFloat(wc.z);
+                    if (dc > 0.0 && ray_z > dc)
+                        p = eye + unit * max(dc - (0.05 + 0.002 * dc), 0.0);
+                }
+            }
+            else if (!hist_ok)
             {
                 float farthest = 0.0;
                 int present_cnt = 0;

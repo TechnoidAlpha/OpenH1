@@ -27,7 +27,7 @@
 #define LT2_OWN uvec4 jobs;
 #include "lt2_common.glsl"
 
-layout(local_size_x = 64) in;
+layout(local_size_x = 256) in;
 
 #define GLOW_WORDS lt2_buffers[LT2_BUFFER_OWN_LIGHTS + 1].words
 #define GLOW_JOB_WORDS 20u
@@ -58,7 +58,7 @@ void cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 d
 
 // ---------- the sums
 
-shared vec4 sums[64][5];
+shared vec4 sums[256][5];
 
 void main()
 {
@@ -86,7 +86,7 @@ void main()
         c.instance = HIT_INSTANCE_UNKNOWN;
         c.barycentrics = vec2(1.0 / 3.0);
         c.to_world = to_world;
-        for (uint triangle = thread; triangle < triangles; triangle += 64u)
+        for (uint triangle = thread; triangle < triangles; triangle += 256u)
         {
             uint material;
             vec2 st, uv[3];
@@ -128,9 +128,10 @@ void main()
             }
             if (wanted == GLOW_ALL && glow_at == 0xFFFFFFFFu)
                 continue;
-            for (uint sample_ = 0u; sample_ < GLOW_SAMPLES; sample_++)
+            uint n_samples = a < 0.004 ? 1u : (a < 0.03 ? 4u : GLOW_SAMPLES);
+            for (uint sample_ = 0u; sample_ < n_samples; sample_++)
             {
-                vec2 q = glow_point(sample_);
+                vec2 q = n_samples == 1u ? vec2(1.0 / 3.0, 1.0 / 3.0) : glow_point(sample_);
                 vec2 at = (1.0 - q.x - q.y) * uv[0] + q.x * uv[1] + q.y * uv[2];
                 if (wanted == GLOW_ALL)
                     radiance += pow(glow_run(glow_at, at, dx, dy), vec3(2.2));
@@ -141,7 +142,7 @@ void main()
                         radiance += max(m.emission, vec3(0.0));
                 }
             }
-            radiance /= float(GLOW_SAMPLES);
+            radiance /= float(n_samples);
             // Boost additive combat glow meshes (flaring energy shields, Jackal shields, plasma grenades,
             // overcharged orbs) so shield hits and plasma arcs cast vivid colored bounce onto nearby surfaces.
             radiance *= lt2_material_emission_scale(material) * (wanted == GLOW_ALL ? 1.45 : 1.0);
@@ -170,7 +171,7 @@ void main()
     sums[thread][3] = vec4(square, 0.0);
     sums[thread][4] = vec4(cross_, 0.0);
     barrier();
-    for (uint half_ = 32u; half_ > 0u; half_ >>= 1)
+    for (uint half_ = 128u; half_ > 0u; half_ >>= 1)
     {
         if (thread < half_)
             for (int k = 0; k < 5; k++)

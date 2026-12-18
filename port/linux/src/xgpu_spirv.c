@@ -6882,7 +6882,7 @@ static void decal_outputs(struct module *m, int mode, unsigned int result, unsig
 {
 	unsigned int colour = xyz(m, result), alpha = extract(m, result, 3);
 	unsigned int one = constant_float(m, 1.0f), zero = constant_float(m, 0.0f);
-	unsigned int none = constant_splat(m, 3, 0.0f), drew = constant_v4(m, 0.0f, 0.0f, 0.0f, 1.0f);
+	unsigned int none = constant_splat(m, 3, 0.0f), drew = constant_v4(m, 0.0f, 0.0f, 0.0f, 0.01f);
 	unsigned int gamma = constant_splat(m, 3, 2.2f);
 	unsigned int linear = ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, colour, 0.0f), gamma);
 	unsigned int factor, mask;
@@ -6901,7 +6901,18 @@ static void decal_outputs(struct module *m, int mode, unsigned int result, unsig
 		}
 		else if (mode == XGPU_SPIRV_DECAL_DOUBLE_MULTIPLY)
 		{
-			factor = fmul(m, 3, colour, constant_splat(m, 3, 2.0f));
+			/* Deadband +/-0.045 around neutral 1.0 (2 * 0.5) so DXT RGB565
+			quantized grey borders (15/31=0.484, 16/31=0.516, 128/255=0.502)
+			evaluate to exact multiplicative identity 1.0 (zero dark/bright
+			rectangular quad boxes), and softly cap brightening above 1.0 so
+			stacked rapid-fire plasma scorches never bleach diffuse albedo to
+			white while preserving full carbonized darkening below 1.0. */
+			unsigned int raw2 = fmul(m, 3, colour, constant_splat(m, 3, 2.0f));
+			unsigned int pos = fmax_scalar(m, 3, fsub(m, 3, raw2, constant_splat(m, 3, 1.045f)), 0.0f);
+			unsigned int neg = fmax_scalar(m, 3, fsub(m, 3, constant_splat(m, 3, 0.955f), raw2), 0.0f);
+			unsigned int boost = fmul(m, 3, pos, constant_splat(m, 3, 0.06f));
+			unsigned int darken = fmul(m, 3, neg, constant_splat(m, 3, 1.0f / 0.955f));
+			factor = fclamp(m, 3, fsub(m, 3, fadd(m, 3, constant_splat(m, 3, 1.0f), boost), darken), 0.0f, 1.06f);
 			mask = fmul(m, 1, alpha, constant_float(m, 2.0f));
 		}
 		else
@@ -6934,7 +6945,7 @@ static void decal_outputs(struct module *m, int mode, unsigned int result, unsig
 		store(m, decal[0], vec4_of(m, none, mode == XGPU_SPIRV_DECAL_PREMULTIPLIED_LIGHT ? alpha : zero));
 		store(m, decal[1], constant_v4(m, 0.0f, 0.0f, 0.0f, 0.0f));
 		store(m, decal[2], vec4_of(m, mode == XGPU_SPIRV_DECAL_LIGHT_SUBTRACT ?
-			fsub(m, 3, none, linear) : linear, one));
+			fsub(m, 3, none, linear) : linear, constant_float(m, 0.01f)));
 		return;
 	}
 	/* (the specular left: unwritten) */

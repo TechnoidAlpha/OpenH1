@@ -21,6 +21,7 @@ object's node matrices, read inside the frame's render_interpolation pose
 #include "objects/object_types.h"
 #include "physics/collision_bsp_definitions.h"
 #include "physics/collision_model_definitions.h"
+#include "rasterizer/rasterizer_console_vars.h"
 #include "render/render.h"
 #include "render/render_debug.h"
 #include "scenario/scenario.h"
@@ -107,13 +108,43 @@ static long object_holder(long object_index)
 	return object->object.parent_object_index;
 }
 
+/* active-camouflaged units and their held/attached child objects (weapons,
+flags) are rendered transparently via rasterizer_xbox_active_camouflage.c;
+keep them out of the opaque VisBuf/RT scene so they never Z-fight with
+active-camo refraction or cast opaque shadows while cloaked. */
+static boolean object_camouflaged(long object_index)
+{
+	long current = object_index;
+	int depth;
+
+	if (!rasterizer_debug_options.active_camouflage_enabled)
+		return FALSE;
+	for (depth = 0; current != NONE && depth < 16; depth++)
+	{
+		struct object_datum *object = (struct object_datum *)object_try_and_get(current);
+
+		if (!object)
+			break;
+		if (TEST_FLAG(_object_mask_unit, object->object.type))
+		{
+			real super_amount;
+
+			if (render_interpolation_unit_camouflage(current, &super_amount) > 0.0f)
+				return TRUE;
+		}
+		current = object->object.parent_object_index;
+	}
+	return FALSE;
+}
+
 /* an object that occludes: drawn, not a projectile or a sound (a held
 weapon or equipment too: object_holder says which) */
 static boolean object_occludes(long object_index)
 {
 	struct object_datum *object = (struct object_datum *)object_try_and_get(object_index);
 
-	if (!object || TEST_FLAG(object->object.flags, _object_invisible_bit))
+	if (!object || TEST_FLAG(object->object.flags, _object_invisible_bit) ||
+		object_camouflaged(object_index))
 		return FALSE;
 	return object->object.type != _object_type_projectile && object->object.type != _object_type_sound_scenery;
 }

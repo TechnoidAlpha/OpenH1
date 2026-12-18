@@ -189,10 +189,10 @@ each glowing instance once in about count / LT2_GLOW_REFRESH frames, not
 every one every frame (0.58 ms a frame on an RTX 4090 at a50's firefight,
 47 glowing objects) */
 #define LT2_GLOW_KEPT 512
-#define LT2_GLOW_REFRESH 4
-/* animated/unsettled glows refresh every frame (within LT2_GLOW_REFRESH/frame budget)
+#define LT2_GLOW_REFRESH 2
+/* animated/unsettled glows refresh at 30 Hz (every 4th frame at 120 fps, matching Halo's 30 Hz sim)
 while settled glows (unchanged across 2+ GPU re-sums) refresh at a slower cadence */
-#define LT2_GLOW_ANIM_INTERVAL 1u
+#define LT2_GLOW_ANIM_INTERVAL 4u
 #define LT2_GLOW_SETTLED_INTERVAL 240u
 struct lt2_glow_turn
 {
@@ -1688,11 +1688,11 @@ static int lt2d_air_prepare(struct xgpu_vulkan_lt2_frame *frame, struct lt2_air_
 				}
 				else
 				{
-					/* Discrete RT GPUs: cap temporal cadence at 4 frames (2 frames during moderate pan)
-					for crisp moving-vehicle and shadow-boundary response. */
-					if (pf < 0.25f)
+					/* Discrete RT GPUs: cap temporal cadence at 4 frames (2 frames during moderate
+					 * vehicle driving / Pelican motion, full 1-frame refresh only on rapid whip). */
+					if (pf < 0.30f)
 						stride = 4u;
-					else if (pf < 0.45f)
+					else if (pf < 0.65f)
 						stride = 2u;
 					else
 						stride = 1u;

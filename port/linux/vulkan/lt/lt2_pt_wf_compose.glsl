@@ -278,7 +278,14 @@ void wf_compose_opaque_at_em(ivec2 pixel, uvec4 words, vec3 point_in, bool have_
     }
     vec3 pt_diff = max(diffuse, vec3(0.0));
     vec3 pt_refl = max(specular, vec3(0.0));
-    vec3 diff_with_decal = dl.a > 0.0 ? max(diffuse + dl.rgb, vec3(0.0)) : pt_diff;
+    vec3 dl_rgb = dl.rgb;
+    float dl_peak = max(dl_rgb.r, max(dl_rgb.g, dl_rgb.b));
+    if (dl_peak > 2.5)
+    {
+        float dl_mapped = 2.5 + 3.5 * (dl_peak - 2.5) / ((dl_peak - 2.5) + 3.5);
+        dl_rgb *= dl_mapped / dl_peak;
+    }
+    vec3 diff_with_decal = dl.a > 0.0 ? max(diffuse + dl_rgb, vec3(0.0)) : pt_diff;
     vec3 radiance = diff_with_decal * diff_albedo + pt_refl + em;
     if (dl.a > 16.0)
     {

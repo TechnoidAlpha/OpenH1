@@ -3232,6 +3232,16 @@ static short first_person_live_sample(int which, long *out_model, long *out_unit
 		*suppress_fallback = 1;
 		return 0;
 	}
+	if (rasterizer_debug_options.active_camouflage_enabled)
+	{
+		real super_amount;
+
+		if (render_interpolation_unit_camouflage(unit_index, &super_amount) > 0.0f)
+		{
+			*suppress_fallback = 1;
+			return 0;
+		}
+	}
 	weapon_index = unit_inventory_get_weapon(unit_index, unit->unit.current_weapon_index);
 	if (weapon_index == NONE || first_person_weapon_get_local_index(weapon_index) != 0)
 		return 0;
@@ -3316,6 +3326,13 @@ short world_rt_source_first_person(int which, long *model, long *unit, struct wo
 	if (which < 0 || which > 1 || first_person_drawn[0][which].frame != first_person_frame ||
 		!first_person_drawn[0][which].node_count)
 		return 0;
+	if (rasterizer_debug_options.active_camouflage_enabled && first_person_drawn[0][which].unit != NONE)
+	{
+		real super_amount;
+
+		if (render_interpolation_unit_camouflage(first_person_drawn[0][which].unit, &super_amount) > 0.0f)
+			return 0;
+	}
 	count = MIN(first_person_drawn[0][which].node_count, maximum);
 	*model = first_person_drawn[0][which].model;
 	*unit = first_person_drawn[0][which].unit;
