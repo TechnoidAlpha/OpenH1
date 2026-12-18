@@ -2052,6 +2052,9 @@ static void royale_beam_render_fire(
 void royale_beam_render(
 	void)
 {
+	/* (Royale's alone: the render calls it in every game) */
+	if (!royale_active())
+		return;
 	royale_beam_render_fire();
 	/* (Glassed's sealed doors: after the fire, so the two do not fight) */
 	royale_beam_render_doors();
