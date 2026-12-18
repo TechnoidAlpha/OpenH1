@@ -74,6 +74,10 @@ maxComputeWorkGroupCount[0], 65535 groups) */
 /* (xgpu_vulkan_lt2_reflect_scale.c's) */
 void xgpu_vulkan_lt2_reflect_scale_frame(struct xgpu_vulkan_lt2_frame *frame);
 void xgpu_vulkan_lt2_reflect_scale_prepare(void);
+/* (xgpu_vulkan_lt2_wavefront.inc's Wave 15B Unified Hardware SER Water Reflections) */
+int xgpu_vulkan_lt2_ser_water_dispatch(struct xgpu_vulkan_lt2_frame *frame,
+	const int32_t (*rectangles)[4], uint32_t rectangle_count,
+	uint32_t block, int clear_layer, int has_wakes, int has_rain);
 
 static struct
 {
@@ -112,7 +116,7 @@ static struct
 	int32_t glass_hist_vp[4];
 	int32_t glass_dirty_rect[2][4];
 	float glass_prev_camera[4][4];
-	int said_glass, said_glass_own, said_glass_temporal, said_water, said_water_under;
+	int said_glass, said_glass_own, said_glass_temporal, said_water, said_water_ser, said_water_under;
 	uint32_t said_traced_glass;
 } reflect;
 
@@ -646,6 +650,20 @@ extra_ratio (screen) in place and returns a 1x1 zero image so the draw's own
 reflection stage adds nothing (eliminating lt2_reflect_glass_add.comp and all
 empty-pixel writes to glass_light). For anchored glass/model reflections, runs
 lt2_reflect_glass_anchor.comp into glass_ratio in the same LT2 section. */
+static int lt2_ser_water_on(void)
+{
+	static int on;
+	static unsigned seen;
+
+	if (xgpu_vulkan_lt2_settings_fresh(&seen))
+	{
+		const char *v = getenv("HALO_PT_SER_WATER");
+
+		on = !v || atoi(v) != 0;
+	}
+	return on;
+}
+
 static int lt2_wf_reflect_on(void)
 {
 	static int on;
@@ -787,7 +805,7 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 	uint32_t groups[3], r, dispatched = 0, wf_max_rays = 0;
 	int32_t own[12], vp[4], glass_clear_rect[4];
 	int written[6], ok = 1, is_glass_kernel, is_water_kernel, clear_layer;
-	int use_wf_glass = 0, use_wf_water = 0, wf_scratch_bound = 0;
+	int use_wf_glass = 0, use_wf_water = 0, use_ser_water = 0, wf_scratch_bound = 0;
 	int use_temporal_glass = 0, glass_hist_valid = 0, need_clear_hist = 0;
 	uint32_t glass_curr_idx = 0, glass_prev_idx = 0, glass_parity = 0;
 	struct xgpu_vulkan_buffer *wf_counts = NULL, *wf_rays = NULL, *wf_hits = NULL;
@@ -831,7 +849,12 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 	}
 	is_glass_kernel = !strcmp(kernel, "lt2_reflect_glass.comp");
 	is_water_kernel = !strncmp(kernel, "lt2_reflect_water.comp", 22);
-	if (reflect.kept_pt_mode > 0 && lt2_wf_reflect_on() &&
+	if (is_water_kernel && !own_glass && !anchored && reflect.kept_pt_mode > 0 && lt2_ser_water_on() &&
+		total_rect_pixels > 0u)
+	{
+		use_ser_water = 1;
+	}
+	else if (reflect.kept_pt_mode > 0 && lt2_wf_reflect_on() &&
 		xgpu_vulkan_lt2_pt_wf_scratch(&wf_counts, &wf_rays, &wf_hits, &wf_max_rays) &&
 		total_rect_pixels > 0u)
 	{
@@ -937,7 +960,50 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 	bit 1 signals LT2_BUFFER_OWN_DIRECT holds wavefront sky/sun visibility counts;
 	bit 3 temporal glass checkerboard, bit 4 parity, bit 5 history valid,
 	bit 8 skips analytic direct-light grid lookups when zero non-geometry lights exist) */
-	if (use_wf_glass || use_wf_water)
+	if (use_ser_water)
+	{
+		if (xgpu_vulkan_lt2_ser_water_dispatch(&reflect.kept, rectangles, rectangle_count, block,
+			clear_layer, reflect.water_wake_count > 0u, xgpu_vulkan_lt2_weather_kind() == 1))
+		{
+			dispatched = 1;
+			ok = 1;
+			if (!reflect.said_water_ser)
+			{
+				reflect.said_water_ser = 1;
+				host_logf(HOST_LOG_INFO, "vulkan: lt2: unified Hardware SER water reflections active (%ux%u block, Canonical PBR + SHaRC)",
+					block, block);
+			}
+		}
+		else
+		{
+			use_ser_water = 0;
+			/* Fall back cleanly to compute water (wavefront water when scratch fits, else lt2_reflect_water.comp). */
+			if (lt2_wf_reflect_on() &&
+				xgpu_vulkan_lt2_pt_wf_scratch(&wf_counts, &wf_rays, &wf_hits, &wf_max_rays) &&
+				block == 2u && total_rect_pixels <= (uint64_t)wf_max_rays)
+			{
+				const char *spec = strchr(kernel, '@');
+				uint32_t wspec = spec ? (uint32_t)strtoul(spec + 1, NULL, 16) : 1u;
+				struct xgpu_vulkan_capabilities r_caps;
+
+				xgpu_vulkan_capabilities(&r_caps);
+				use_wf_water = 1;
+				dispatch_kernel = pt_kernel_key(PT_K_REFLECT_WATER_TRACE, wspec, water_trace_key,
+					sizeof(water_trace_key));
+				own[5] = clear_layer | 2 | (!r_caps.pt_recommended ? 4 : 0);
+				own[6] = (int32_t)wf_max_rays;
+				xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_DIRECT + 0, wf_counts);
+				xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_DIRECT + 1, wf_rays);
+				xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_DIRECT + 2, wf_hits);
+				wf_scratch_bound = 1;
+			}
+		}
+	}
+	if (use_ser_water)
+	{
+		/* Dispatched via Hardware SER ray-tracing pipeline above. */
+	}
+	else if (use_wf_glass || use_wf_water)
 	{
 		struct xgpu_vulkan_capabilities r_caps;
 		int glass_full_1x1 = 0;
@@ -995,7 +1061,50 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 		xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_RATIO, reflect.glass_ratio);
 	else if (extra_ratio)
 		xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_RATIO, extra_ratio);
-	if (use_wf_glass || use_wf_water)
+	if (use_ser_water)
+	{
+		if (xgpu_vulkan_lt2_ser_water_dispatch(&reflect.kept, rectangles, rectangle_count, block,
+			clear_layer, reflect.water_wake_count > 0u, xgpu_vulkan_lt2_weather_kind() == 1))
+		{
+			dispatched = 1;
+			ok = 1;
+			if (!reflect.said_water_ser)
+			{
+				reflect.said_water_ser = 1;
+				host_logf(HOST_LOG_INFO, "vulkan: lt2: unified Hardware SER water reflections active (%ux%u block, Canonical PBR + SHaRC)",
+					block, block);
+			}
+		}
+		else
+		{
+			use_ser_water = 0;
+			/* Fall back cleanly to compute water (wavefront water when scratch fits, else lt2_reflect_water.comp). */
+			if (lt2_wf_reflect_on() &&
+				xgpu_vulkan_lt2_pt_wf_scratch(&wf_counts, &wf_rays, &wf_hits, &wf_max_rays) &&
+				block == 2u && total_rect_pixels <= (uint64_t)wf_max_rays)
+			{
+				const char *spec = strchr(kernel, '@');
+				uint32_t wspec = spec ? (uint32_t)strtoul(spec + 1, NULL, 16) : 1u;
+				struct xgpu_vulkan_capabilities r_caps;
+
+				xgpu_vulkan_capabilities(&r_caps);
+				use_wf_water = 1;
+				dispatch_kernel = pt_kernel_key(PT_K_REFLECT_WATER_TRACE, wspec, water_trace_key,
+					sizeof(water_trace_key));
+				own[5] = clear_layer | 2 | (!r_caps.pt_recommended ? 4 : 0);
+				own[6] = (int32_t)wf_max_rays;
+				xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_DIRECT + 0, wf_counts);
+				xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_DIRECT + 1, wf_rays);
+				xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_DIRECT + 2, wf_hits);
+				wf_scratch_bound = 1;
+			}
+		}
+	}
+	if (use_ser_water)
+	{
+		/* Dispatched via Hardware SER ray-tracing pipeline above. */
+	}
+	else if (use_wf_glass || use_wf_water)
 	{
 		int trace_wc = 0;
 		int clear_dispatched = 0;
