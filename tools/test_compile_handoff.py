@@ -53,11 +53,35 @@ int main(int argc, char **argv)
 	const char *override_dir = argv[3];
 	const char *corrupt_h1h = argv[4];
 
-	/* 1. Verify built-in compiled manifest table (8 Wave 17D + 9 Wave 21B FP viewmodel assets = 17) */
+	/* 1. Verify built-in compiled manifest table (8 Wave 17D + 9 Wave 21B FP + 11 Wave 22A generic = 28) */
 	unsetenv("HALO_HANDOFF_DIR");
 	rt_handoff_reload();
-	if (rt_handoff_asset_count() != 17u)
-		return fail("expected 17 built-in approved assets");
+	if (rt_handoff_asset_count() != 28u)
+		return fail("expected 28 built-in approved assets");
+
+	/* Spot-check Wave 22A declarative generic assets */
+	const struct rt_handoff_asset_record *gen_ghost = rt_handoff_find_by_tag("vehicles/ghost/ghost");
+	if (!gen_ghost || gen_ghost->recipe_kind != (uint32_t)RT_RECIPE_GENERIC_PN ||
+		gen_ghost->lods[0].pn_subdiv_mode != 2u)
+		return fail("built-in vehicle-ghost-r7 lookup mismatch");
+	const struct rt_handoff_asset_record *gen_scorp = rt_handoff_find_by_tag("vehicles/scorpion/scorpion");
+	if (!gen_scorp || gen_scorp->recipe_kind != (uint32_t)RT_RECIPE_GENERIC_BEVEL ||
+		gen_scorp->lods[0].pn_subdiv_mode != 4u)
+		return fail("built-in vehicle-scorpion-r4 lookup mismatch");
+	const struct rt_handoff_asset_record *gen_rock = rt_handoff_find_by_tag("scenery/rocks/");
+	if (!gen_rock || gen_rock->recipe_kind != (uint32_t)RT_RECIPE_GENERIC_RELIEF ||
+		!approx(gen_rock->lods[0].max_error_wu, 0.014f, 1e-5f))
+		return fail("built-in scenery-rock-r1 lookup mismatch");
+	const struct rt_handoff_asset_record *gen_flora = rt_handoff_find_by_tag("scenery/trees/");
+	if (!gen_flora || gen_flora->recipe_kind != (uint32_t)RT_RECIPE_GENERIC_PN ||
+		strcmp(gen_flora->shader_prefix_alt, "scenery/plants/") != 0)
+		return fail("built-in scenery-flora-r1 lookup mismatch");
+	const struct rt_handoff_asset_record *gen_pick = rt_handoff_find_by_tag("powerups/");
+	if (!gen_pick || gen_pick->recipe_kind != (uint32_t)RT_RECIPE_GENERIC_BEVEL)
+		return fail("built-in scenery-pickups-r3 lookup mismatch");
+	const struct rt_handoff_asset_record *gen_frag = rt_handoff_find_by_tag("weapons/frag grenade/frag grenade");
+	if (!gen_frag || gen_frag->recipe_kind != (uint32_t)RT_RECIPE_GENERIC_PN)
+		return fail("built-in weapon-frag-grenade-r2 lookup mismatch");
 
 	/* Spot-check Wave 21B built-in FP viewmodels */
 	const struct rt_handoff_asset_record *fp_ar = rt_handoff_find_by_tag("weapons/assault rifle/fp/fp");
@@ -136,7 +160,7 @@ int main(int argc, char **argv)
 	/* 2. Corrupt .h1h file MUST be rejected cleanly without breaking built-ins */
 	if (rt_handoff_load_file(corrupt_h1h) >= 0)
 		return fail("corrupt .h1h file was accepted");
-	if (rt_handoff_asset_count() != 17u)
+	if (rt_handoff_asset_count() != 28u)
 		return fail("corrupt load mutated active asset count");
 
 	/* 3. Round-trip load of real compiled chief-r15/handoff.json (.h1h) */
@@ -162,8 +186,8 @@ int main(int argc, char **argv)
 	/* 4. Load rich custom .h1h (foliage transmission, skin SSS, capsule emitter, attachment) */
 	if (rt_handoff_load_file(custom_h1h) != 1)
 		return fail("failed to load custom_rich.h1h");
-	if (rt_handoff_asset_count() != 18u)
-		return fail("expected 18 active assets after adding new asset");
+	if (rt_handoff_asset_count() != 29u)
+		return fail("expected 29 active assets after adding new asset");
 	const struct rt_handoff_material_record *leaf_mat =
 		rt_handoff_find_material("scenery/trees/shaders/fern_leaf", 0);
 	if (!leaf_mat || (leaf_mat->flags & RT_HANDOFF_MAT_FOLIAGE) == 0u ||

@@ -428,6 +428,39 @@ static const char *rt_refine_mat_name_cb(uint32_t mat_id, void *user)
 	return xgpu_vulkan_lt2_material_name(mat_id);
 }
 
+struct rt_refine_mat_flags_ctx
+{
+	const struct xgpu_world_rt_material *incoming;
+	uint32_t incoming_count;
+};
+
+static int rt_refine_mat_flags_cb(uint32_t mat_id, uint32_t *out_kind, uint32_t *out_flags, void *user)
+{
+	const struct rt_refine_mat_flags_ctx *ctx = (const struct rt_refine_mat_flags_ctx *)user;
+
+	if (ctx && ctx->incoming)
+	{
+		uint32_t i;
+
+		for (i = 0u; i < ctx->incoming_count; i++)
+		{
+			if (ctx->incoming[i].index == mat_id)
+			{
+				if (out_kind) *out_kind = ctx->incoming[i].kind;
+				if (out_flags) *out_flags = ctx->incoming[i].flags;
+				return 1;
+			}
+		}
+	}
+	if (mat_id < XGPU_WORLD_RT_MATERIALS && rt.hit_materials[mat_id])
+	{
+		if (out_kind) *out_kind = rt.materials_kept[mat_id].kind;
+		if (out_flags) *out_flags = rt.materials_kept[mat_id].flags;
+		return 1;
+	}
+	return 0;
+}
+
 static int rt_refine_campaign_status(void)
 {
 	const char *names[XGPU_WORLD_RT_MATERIALS];
@@ -771,9 +804,18 @@ static int rt_mesh_upload_refined(const struct rt_refine_upgrade *u, int replace
 	free(skin_words);
 	free(face_normals);
 	free(mats_resolved);
-	host_logf(HOST_LOG_INFO, "vulkan: rt_mesh_refine: upgraded %s LOD %d (%u -> %u tris, %s FP32 host, opaque=%u)",
-		u->recipe_name ? u->recipe_name : "mesh", u->lod, u->old_tris, u->new_tris,
-		u->skinned ? "skinned" : "rigid", opaque_count);
+	if (u->node_index >= 0)
+	{
+		host_logf(HOST_LOG_INFO, "vulkan: rt_mesh_refine: upgraded %s LOD %d node %d (%u -> %u tris, %s FP32 host, opaque=%u)",
+			u->recipe_name ? u->recipe_name : "mesh", u->lod, u->node_index, u->old_tris, u->new_tris,
+			u->skinned ? "skinned" : "rigid", opaque_count);
+	}
+	else
+	{
+		host_logf(HOST_LOG_INFO, "vulkan: rt_mesh_refine: upgraded %s LOD %d (%u -> %u tris, %s FP32 host, opaque=%u)",
+			u->recipe_name ? u->recipe_name : "mesh", u->lod, u->old_tris, u->new_tris,
+			u->skinned ? "skinned" : "rigid", opaque_count);
+	}
 	return 1;
 }
 
@@ -787,12 +829,13 @@ void rt_mesh_refine_apply_pending(void)
 	camp = rt_refine_campaign_status();
 	if (camp < 0)
 		return;
-	while (rt_mesh_refine_has_pending() && batches < 256)
+	while (rt_mesh_refine_has_pending() && batches < 1024)
 	{
 		int count = 0, k;
 
 		memset(upgrades, 0, sizeof(upgrades));
-		if (!rt_mesh_refine_flush_pending(camp, rt_refine_mat_name_cb, NULL, upgrades, &count))
+		if (!rt_mesh_refine_flush_pending_ex(camp, rt_refine_mat_name_cb, NULL,
+				rt_refine_mat_flags_cb, NULL, upgrades, &count))
 			break;
 		for (k = 0; k < count; k++)
 		{
@@ -898,10 +941,12 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 			}
 		}
 		/* 64-bit host FP32 procedural mesh refinement (Chief R15, Marines, Crewman,
-		 * Pilot + R4 visor, Jackal R4, Warthog R8, Pelican R6) */
+		 * Pilot + R4 visor, Jackal R4, Warthog R8, Pelican R6, FP viewmodels, and
+		 * declarative generic vehicles/scenery/pickups/frag) */
 		if (rt_mesh_refine_enabled())
 		{
 			struct rt_refine_skinned_input rin;
+			struct rt_refine_mat_flags_ctx fctx;
 			struct rt_refine_upgrade cur_up;
 			struct rt_refine_upgrade retro_up[RT_CHIEF_MAX_RETRO];
 			int has_cur = 0, retro_count = 0, rk;
@@ -909,6 +954,8 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 			memset(&rin, 0, sizeof(rin));
 			memset(&cur_up, 0, sizeof(cur_up));
 			memset(retro_up, 0, sizeof(retro_up));
+			fctx.incoming = materials;
+			fctx.incoming_count = header->material_count;
 			rin.mesh_id = id;
 			rin.vertex_count = vertex_count;
 			rin.triangle_count = triangle_count;
@@ -921,11 +968,31 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 			rin.inverses = skinned ? inverses : NULL;
 			rin.rt_attributes = attributes;
 			rin.material_name_fn = rt_refine_mat_name_cb;
+			rin.material_flags_fn = rt_refine_mat_flags_cb;
+			rin.material_flags_user = &fctx;
 			rin.is_campaign_map = rt_refine_campaign_status();
+			rin.node_index = -1;
+			rin.lod_tier = -1;
+			if ((header->pad[0] >> 16) == 0x5732u)
+			{
+				uint32_t raw_tier = (header->pad[0] >> 12) & 0xFu;
+				uint32_t raw_node = header->pad[0] & 0x3FFu;
+
+				rin.has_mesh_meta = 1;
+				rin.lod_tier = (raw_tier < 15u) ? (int)raw_tier : -1;
+				rin.node_index = (raw_node == 0x3FFu) ? -1 : (int)raw_node;
+				rin.whole_model_tris = header->pad[1];
+				rin.model_tag_hash = header->pad[2];
+				rin.whole_node_count = header->pad[3] & 0xFFFFu;
+				rin.is_fp_model = (int)((header->pad[3] >> 16) & 1u);
+			}
 
 			if (rt_mesh_refine_try_skinned(&rin, &cur_up, &has_cur, retro_up, &retro_count))
 			{
-				rt_register_mesh_materials(materials, header->material_count);
+				if (!rt.hit_words)
+					(void)rt_hit_room(0);
+				if (rt.hit_words)
+					rt_register_mesh_materials(materials, header->material_count);
 				for (rk = 0; rk < retro_count; rk++)
 				{
 					(void)rt_mesh_upload_refined(&retro_up[rk], 1);

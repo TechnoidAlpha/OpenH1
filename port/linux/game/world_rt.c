@@ -2352,7 +2352,68 @@ whole, in its model's space, turned to face as its normals do, with each
 vertex's nodes and weight after it, then its nodes' count and default
 inverses, with which the renderer poses its objects from their nodes'
 frames (halo_world_rt_skinned_mesh). Its triangles (0 none) */
-static long world_rt_definition_skinned(struct world_rt_source_mesh *mesh, float (*inverses)[3][4],
+#ifndef HARNESS_H
+extern int world_rt_source_detail_lod_tier(long definition, short detail);
+extern char const *world_rt_source_model_name(long definition);
+extern int world_rt_source_is_fp_model(long definition);
+#endif
+
+static unsigned int world_rt_tag_hash_folded(char const *name)
+{
+	unsigned int h = 2166136261u;
+
+	if (!name)
+		return 0u;
+	while (*name)
+	{
+		unsigned char c = (unsigned char)*name++;
+
+		if (c == '\\')
+			c = '/';
+		else if (c >= 'A' && c <= 'Z')
+			c = (unsigned char)(c - 'A' + 'a');
+		h ^= (unsigned int)c;
+		h *= 16777619u;
+	}
+	return h;
+}
+
+static void world_rt_header_stamp_meta(struct world_rt_mesh_header *header, long definition, short detail,
+	int skinned, int node_index, unsigned int whole_tris, unsigned int whole_nodes)
+{
+	int lod_tier = 0;
+	int is_fp = 0;
+	char const *model_name = NULL;
+	unsigned int tag_hash = 0u;
+	unsigned int node_bits;
+
+	if (!header)
+		return;
+#ifndef HARNESS_H
+	lod_tier = world_rt_source_detail_lod_tier(definition, detail);
+	model_name = world_rt_source_model_name(definition);
+	is_fp = world_rt_source_is_fp_model(definition);
+#else
+	(void)definition;
+	(void)detail;
+#endif
+	if (lod_tier < 0)
+		lod_tier = 0;
+	if (lod_tier > 14)
+		lod_tier = 14;
+	if (model_name && model_name[0])
+		tag_hash = world_rt_tag_hash_folded(model_name);
+	node_bits = (node_index >= 0 && node_index < 1023) ? (unsigned int)node_index : 0x3FFu;
+	/* Backward-compatible metadata in reserved pad[4] (0x5732 = "W2" magic;
+	 * old .rt2 recordings have pad[0..3] == 0). */
+	header->pad[0] = (0x5732u << 16) | (((unsigned int)lod_tier & 0xFu) << 12) |
+		((skinned ? 2u : 1u) << 10) | node_bits;
+	header->pad[1] = whole_tris;
+	header->pad[2] = tag_hash;
+	header->pad[3] = (whole_nodes & 0xFFFFu) | ((is_fp ? 1u : 0u) << 16);
+}
+
+static long world_rt_definition_skinned(long definition, struct world_rt_source_mesh *mesh, float (*inverses)[3][4],
 	struct world_rt_definition *entry)
 {
 	unsigned long size, id, skin_size = (unsigned long)mesh->vertex_count * 8 + 4 +
@@ -2366,6 +2427,8 @@ static long world_rt_definition_skinned(struct world_rt_source_mesh *mesh, float
 	size = world_rt_blob(mesh);
 	if (!size)
 		return 0;
+	world_rt_header_stamp_meta((struct world_rt_mesh_header *)world_rt.blob, definition, entry->detail,
+		1, -1, (unsigned int)mesh->triangle_count, (unsigned int)entry->node_count);
 	if (size + skin_size > world_rt.blob_capacity)
 	{
 		grown = realloc(world_rt.blob, size + skin_size);
@@ -2702,7 +2765,7 @@ static long world_rt_definition_render(long definition, struct world_rt_definiti
 	emitters, read from its skinning as each object of it is posed) */
 	if (world_rt_blended(mesh.vertices, mesh.vertex_count))
 	{
-		made = world_rt_definition_skinned(&mesh, inverses, entry);
+		made = world_rt_definition_skinned(definition, &mesh, inverses, entry);
 		goto done;
 	}
 	for (triangle = 0; triangle < mesh.triangle_count; triangle++)
@@ -2761,6 +2824,9 @@ static long world_rt_definition_render(long definition, struct world_rt_definiti
 			world_rt_mesh_discard(owned);
 			continue;
 		}
+		world_rt_header_stamp_meta((struct world_rt_mesh_header *)(owned ? owned : world_rt.blob),
+			definition, entry->detail, 0, (int)node_index,
+			(unsigned int)mesh.triangle_count, (unsigned int)entry->node_count);
 		world_rt_mesh_submit(id, owned, size);
 		world_rt.count_triangles += part.triangle_count;
 		entry->meshes[node_index] = (unsigned short)id;

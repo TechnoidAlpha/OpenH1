@@ -88,6 +88,9 @@ RECIPE_KINDS = {
     "fp_shotgun": 15,
     "fp_rocket_launcher": 16,
     "fp_cyborg_hands": 17,
+    "generic_pn": 18,
+    "generic_bevel": 19,
+    "generic_relief": 20,
 }
 RECIPE_TO_STR = {
     0: "none",
@@ -108,6 +111,9 @@ RECIPE_TO_STR = {
     15: "fp_shotgun",
     16: "fp_rocket_launcher",
     17: "fp_cyborg_hands",
+    18: "generic_pn",
+    19: "generic_bevel",
+    20: "generic_relief",
 }
 
 ASSET_CAMPAIGN_ONLY = 1 << 0
@@ -1348,21 +1354,25 @@ def compile_handoff_dict(
                 else:
                     errors.append(f"{ctx}.stock_min_tris: must be non-negative integer")
 
-            if "pn_subdiv_mode" in entry:
-                pv = entry["pn_subdiv_mode"]
-                if _is_int(pv) and 0 <= pv <= 3:
-                    spec.pn_subdiv_mode = int(pv)
-                else:
-                    errors.append(f"{ctx}.pn_subdiv_mode: must be 0..3")
+            for pk in ("pn_subdiv_mode", "subdiv_k"):
+                if pk in entry:
+                    pv = entry[pk]
+                    if _is_int(pv) and 0 <= pv <= 4:
+                        spec.pn_subdiv_mode = int(pv)
+                    else:
+                        errors.append(f"{ctx}.{pk}: must be 0..4")
+                    break
 
-            if "pn_max_tris" in entry:
-                pm = entry["pn_max_tris"]
-                if _is_int(pm) and pm >= 0:
-                    spec.pn_max_tris = int(pm)
-                else:
-                    errors.append(f"{ctx}.pn_max_tris: must be non-negative integer")
+            for pmk in ("pn_max_tris", "max_tris"):
+                if pmk in entry:
+                    pm = entry[pmk]
+                    if _is_int(pm) and pm >= 0:
+                        spec.pn_max_tris = int(pm)
+                    else:
+                        errors.append(f"{ctx}.{pmk}: must be non-negative integer")
+                    break
 
-            for ek in ("max_error_wu", "waist_p95_wu"):
+            for ek in ("max_error_wu", "waist_p95_wu", "bevel_width", "relief_amp"):
                 if ek in entry:
                     ev = entry[ek]
                     if _is_number(ev) and float(ev) >= 0.0:
@@ -2689,6 +2699,307 @@ def builtin_handoff_specs() -> List[Tuple[str, Dict[str, Any]]]:
                     "near": {"enabled": True, "target_tris": 11686, "stock_min_tris": 1200, "pn_subdiv_mode": 2, "pn_max_tris": 12000},
                     "mid": {"enabled": True, "target_tris": 3682, "stock_min_tris": 600, "pn_subdiv_mode": 1, "pn_max_tris": 12000},
                     "crowd": {"enabled": True, "target_tris": 1612, "stock_min_tris": 0, "pn_subdiv_mode": 0, "pn_max_tris": 12000},
+                    "far": {"enabled": False, "test_only": True, "target_tris": 0, "stock_min_tris": 0},
+                },
+            },
+            "dynamic_emitters": [],
+        }),
+        # ---------- Wave 22A: Declarative Generic Mesh Operators (Retiring remaining model_tessellate.c) ----------
+        ("builtin:vehicle-ghost-r7", {
+            "manifest": {
+                "slug": "vehicle-ghost-r7",
+                "asset": "vehicles/ghost/ghost",
+                "revision": "R7",
+                "category": "vehicle",
+                "recipe_kind": "generic_pn",
+                "campaign_only": False,
+                "requires_skinned": False,
+                "fallback_crowd": True,
+                "shader_prefix": "vehicles/ghost/shaders/",
+                "env_toggle": "HALO_VEHICLE_GHOST_R7",
+                "gates": {"materials": True, "geometry_refinement": True, "lod_tiers": True},
+            },
+            "uv": {"atlas_px": [512, 512]},
+            "materials": {"zones": {}},
+            "geometry": {
+                "essential": ["crease-preserving FP32 PN subdivision on Type-32 RAV Ghost chassis and side hubs"],
+                "lods": {
+                    "near": {"enabled": True, "target_tris": 12000, "stock_min_tris": 1200, "pn_subdiv_mode": 2, "pn_max_tris": 14000, "crease_angle_deg": 42.0},
+                    "mid": {"enabled": True, "target_tris": 6000, "stock_min_tris": 400, "pn_subdiv_mode": 1, "pn_max_tris": 8000, "crease_angle_deg": 42.0},
+                    "crowd": {"enabled": True, "target_tris": 2000, "stock_min_tris": 0, "pn_subdiv_mode": 0, "pn_max_tris": 4000, "crease_angle_deg": 42.0},
+                    "far": {"enabled": False, "test_only": True, "target_tris": 0, "stock_min_tris": 0},
+                },
+            },
+            "dynamic_emitters": [],
+        }),
+        ("builtin:vehicle-banshee-r3", {
+            "manifest": {
+                "slug": "vehicle-banshee-r3",
+                "asset": "vehicles/banshee/banshee",
+                "revision": "R3",
+                "category": "vehicle",
+                "recipe_kind": "generic_pn",
+                "campaign_only": False,
+                "requires_skinned": False,
+                "fallback_crowd": True,
+                "shader_prefix": "vehicles/banshee/shaders/",
+                "env_toggle": "HALO_VEHICLE_BANSHEE_R3",
+                "gates": {"materials": True, "geometry_refinement": True, "lod_tiers": True},
+            },
+            "uv": {"atlas_px": [512, 512]},
+            "materials": {"zones": {}},
+            "geometry": {
+                "essential": ["crease-preserving FP32 PN subdivision on Type-26 GSA Banshee fuselage, canopy, and wings"],
+                "lods": {
+                    "near": {"enabled": True, "target_tris": 12000, "stock_min_tris": 1000, "pn_subdiv_mode": 2, "pn_max_tris": 14000, "crease_angle_deg": 45.0},
+                    "mid": {"enabled": True, "target_tris": 6000, "stock_min_tris": 350, "pn_subdiv_mode": 1, "pn_max_tris": 8000, "crease_angle_deg": 45.0},
+                    "crowd": {"enabled": True, "target_tris": 2000, "stock_min_tris": 0, "pn_subdiv_mode": 0, "pn_max_tris": 4000, "crease_angle_deg": 45.0},
+                    "far": {"enabled": False, "test_only": True, "target_tris": 0, "stock_min_tris": 0},
+                },
+            },
+            "dynamic_emitters": [],
+        }),
+        ("builtin:vehicle-wraith-r4", {
+            "manifest": {
+                "slug": "vehicle-wraith-r4",
+                "asset": "vehicles/wraith/wraith",
+                "revision": "R4",
+                "category": "vehicle",
+                "recipe_kind": "generic_pn",
+                "campaign_only": False,
+                "requires_skinned": False,
+                "fallback_crowd": True,
+                "shader_prefix": "vehicles/wraith/shaders/",
+                "env_toggle": "HALO_VEHICLE_WRAITH_R4",
+                "gates": {"materials": True, "geometry_refinement": True, "lod_tiers": True},
+            },
+            "uv": {"atlas_px": [512, 512]},
+            "materials": {"zones": {}},
+            "geometry": {
+                "essential": ["crease-preserving FP32 PN subdivision on Type-25 Wraith mortar tank carapace"],
+                "lods": {
+                    "near": {"enabled": True, "target_tris": 12000, "stock_min_tris": 1000, "pn_subdiv_mode": 2, "pn_max_tris": 14000, "crease_angle_deg": 45.0},
+                    "mid": {"enabled": True, "target_tris": 6000, "stock_min_tris": 350, "pn_subdiv_mode": 1, "pn_max_tris": 8000, "crease_angle_deg": 45.0},
+                    "crowd": {"enabled": True, "target_tris": 2000, "stock_min_tris": 0, "pn_subdiv_mode": 0, "pn_max_tris": 4000, "crease_angle_deg": 45.0},
+                    "far": {"enabled": False, "test_only": True, "target_tris": 0, "stock_min_tris": 0},
+                },
+            },
+            "dynamic_emitters": [],
+        }),
+        ("builtin:vehicle-shade-r5", {
+            "manifest": {
+                "slug": "vehicle-shade-r5",
+                "asset": "vehicles/c gun turret/c gun turret",
+                "revision": "R5",
+                "category": "vehicle",
+                "recipe_kind": "generic_pn",
+                "campaign_only": False,
+                "requires_skinned": False,
+                "fallback_crowd": True,
+                "shader_prefix": "vehicles/c gun turret/shaders/",
+                "shader_prefix_alt": "vehicles/c_gun_turret/shaders/",
+                "env_toggle": "HALO_VEHICLE_SHADE_R5",
+                "gates": {"materials": True, "geometry_refinement": True, "lod_tiers": True},
+            },
+            "uv": {"atlas_px": [512, 512]},
+            "materials": {"zones": {}},
+            "geometry": {
+                "essential": ["crease-preserving FP32 PN subdivision on Covenant Shade turret pedestal and weapon housing"],
+                "lods": {
+                    "near": {"enabled": True, "target_tris": 10000, "stock_min_tris": 600, "pn_subdiv_mode": 2, "pn_max_tris": 12000, "crease_angle_deg": 45.0},
+                    "mid": {"enabled": True, "target_tris": 5000, "stock_min_tris": 200, "pn_subdiv_mode": 1, "pn_max_tris": 6000, "crease_angle_deg": 45.0},
+                    "crowd": {"enabled": True, "target_tris": 1500, "stock_min_tris": 0, "pn_subdiv_mode": 0, "pn_max_tris": 3000, "crease_angle_deg": 45.0},
+                    "far": {"enabled": False, "test_only": True, "target_tris": 0, "stock_min_tris": 0},
+                },
+            },
+            "dynamic_emitters": [],
+        }),
+        ("builtin:vehicle-scorpion-r4", {
+            "manifest": {
+                "slug": "vehicle-scorpion-r4",
+                "asset": "vehicles/scorpion/scorpion",
+                "revision": "R4",
+                "category": "vehicle",
+                "recipe_kind": "generic_bevel",
+                "campaign_only": False,
+                "requires_skinned": False,
+                "fallback_crowd": True,
+                "shader_prefix": "vehicles/scorpion/shaders/",
+                "env_toggle": "HALO_VEHICLE_SCORPION_R4",
+                "gates": {"materials": True, "geometry_refinement": True, "lod_tiers": True},
+            },
+            "uv": {"atlas_px": [512, 512]},
+            "materials": {"zones": {}},
+            "geometry": {
+                "essential": ["hard-surface FP32 convex edge beveling on M808B Scorpion hull and turret armor plates"],
+                "lods": {
+                    "near": {"enabled": True, "target_tris": 12000, "stock_min_tris": 1000, "pn_subdiv_mode": 4, "pn_max_tris": 14000, "crease_angle_deg": 35.0, "max_error_wu": 0.008},
+                    "mid": {"enabled": True, "target_tris": 6000, "stock_min_tris": 350, "pn_subdiv_mode": 2, "pn_max_tris": 8000, "crease_angle_deg": 35.0, "max_error_wu": 0.008},
+                    "crowd": {"enabled": True, "target_tris": 2000, "stock_min_tris": 0, "pn_subdiv_mode": 0, "pn_max_tris": 4000, "crease_angle_deg": 35.0, "max_error_wu": 0.0},
+                    "far": {"enabled": False, "test_only": True, "target_tris": 0, "stock_min_tris": 0},
+                },
+            },
+            "dynamic_emitters": [],
+        }),
+        ("builtin:vehicle-c-dropship-r1", {
+            "manifest": {
+                "slug": "vehicle-c-dropship-r1",
+                "asset": "vehicles/c_dropship/c_dropship",
+                "revision": "R1",
+                "category": "vehicle",
+                "recipe_kind": "generic_pn",
+                "campaign_only": False,
+                "requires_skinned": False,
+                "fallback_crowd": True,
+                "shader_prefix": "vehicles/c_dropship/shaders/",
+                "env_toggle": "HALO_MODEL_TESSELLATION",
+                "gates": {"materials": True, "geometry_refinement": True, "lod_tiers": True},
+            },
+            "uv": {"atlas_px": [512, 512]},
+            "materials": {"zones": {}},
+            "geometry": {
+                "essential": ["crease-preserving FP32 PN subdivision on Spirit Covenant dropship forks and hull"],
+                "lods": {
+                    "near": {"enabled": True, "target_tris": 12000, "stock_min_tris": 600, "pn_subdiv_mode": 2, "pn_max_tris": 14000, "crease_angle_deg": 45.0},
+                    "mid": {"enabled": True, "target_tris": 6000, "stock_min_tris": 200, "pn_subdiv_mode": 1, "pn_max_tris": 8000, "crease_angle_deg": 45.0},
+                    "crowd": {"enabled": True, "target_tris": 2000, "stock_min_tris": 0, "pn_subdiv_mode": 0, "pn_max_tris": 4000, "crease_angle_deg": 45.0},
+                    "far": {"enabled": False, "test_only": True, "target_tris": 0, "stock_min_tris": 0},
+                },
+            },
+            "dynamic_emitters": [],
+        }),
+        ("builtin:scenery-rock-r1", {
+            "manifest": {
+                "slug": "scenery-rock-r1",
+                "asset": "scenery/rocks/",
+                "revision": "R1",
+                "category": "scenery",
+                "recipe_kind": "generic_relief",
+                "campaign_only": False,
+                "requires_skinned": False,
+                "fallback_crowd": True,
+                "shader_prefix": "scenery/rocks/",
+                "env_toggle": "HALO_SCENERY_ROCKS",
+                "gates": {"materials": True, "geometry_refinement": True, "lod_tiers": True},
+            },
+            "uv": {"atlas_px": [512, 512]},
+            "materials": {"zones": {}},
+            "geometry": {
+                "essential": ["watertight FP32 PN subdivision plus deterministic strata surface relief on boulders and rocks"],
+                "lods": {
+                    "near": {"enabled": True, "target_tris": 8000, "stock_min_tris": 80, "pn_subdiv_mode": 2, "pn_max_tris": 12000, "crease_angle_deg": 55.0, "max_error_wu": 0.014},
+                    "mid": {"enabled": True, "target_tris": 4000, "stock_min_tris": 32, "pn_subdiv_mode": 1, "pn_max_tris": 6000, "crease_angle_deg": 55.0, "max_error_wu": 0.008},
+                    "crowd": {"enabled": True, "target_tris": 1200, "stock_min_tris": 0, "pn_subdiv_mode": 0, "pn_max_tris": 2000, "crease_angle_deg": 55.0, "max_error_wu": 0.0},
+                    "far": {"enabled": False, "test_only": True, "target_tris": 0, "stock_min_tris": 0},
+                },
+            },
+            "dynamic_emitters": [],
+        }),
+        ("builtin:scenery-flora-r1", {
+            "manifest": {
+                "slug": "scenery-flora-r1",
+                "asset": "scenery/trees/",
+                "revision": "R1",
+                "category": "scenery",
+                "recipe_kind": "generic_pn",
+                "campaign_only": False,
+                "requires_skinned": False,
+                "fallback_crowd": True,
+                "shader_prefix": "scenery/trees/",
+                "shader_prefix_alt": "scenery/plants/",
+                "env_toggle": "HALO_SCENERY_FLORA",
+                "gates": {"materials": True, "geometry_refinement": True, "lod_tiers": True},
+            },
+            "uv": {"atlas_px": [512, 512]},
+            "materials": {"zones": {}},
+            "geometry": {
+                "essential": ["curved FP32 PN subdivision on tree trunks and stems while keeping alpha-tested foliage cards intact"],
+                "lods": {
+                    "near": {"enabled": True, "target_tris": 6000, "stock_min_tris": 60, "pn_subdiv_mode": 2, "pn_max_tris": 10000, "crease_angle_deg": 50.0},
+                    "mid": {"enabled": True, "target_tris": 3000, "stock_min_tris": 24, "pn_subdiv_mode": 1, "pn_max_tris": 5000, "crease_angle_deg": 50.0},
+                    "crowd": {"enabled": True, "target_tris": 1000, "stock_min_tris": 0, "pn_subdiv_mode": 0, "pn_max_tris": 2000, "crease_angle_deg": 50.0},
+                    "far": {"enabled": False, "test_only": True, "target_tris": 0, "stock_min_tris": 0},
+                },
+            },
+            "dynamic_emitters": [],
+        }),
+        ("builtin:scenery-covenant-r3", {
+            "manifest": {
+                "slug": "scenery-covenant-r3",
+                "asset": "scenery/c_storage/",
+                "revision": "R3",
+                "category": "scenery",
+                "recipe_kind": "generic_bevel",
+                "campaign_only": False,
+                "requires_skinned": False,
+                "fallback_crowd": True,
+                "shader_prefix": "scenery/c_",
+                "shader_prefix_alt": "levels/b40/scenery/b40_metal_wide/shaders/",
+                "env_toggle": "HALO_SCENERY_COVENANT",
+                "gates": {"materials": True, "geometry_refinement": True, "lod_tiers": True},
+            },
+            "uv": {"atlas_px": [512, 512]},
+            "materials": {"zones": {}},
+            "geometry": {
+                "essential": ["hard-surface FP32 convex edge beveling on Covenant supply crates, uplinks, barriers, and field generators"],
+                "lods": {
+                    "near": {"enabled": True, "target_tris": 8000, "stock_min_tris": 60, "pn_subdiv_mode": 4, "pn_max_tris": 10000, "crease_angle_deg": 35.0, "max_error_wu": 0.005},
+                    "mid": {"enabled": True, "target_tris": 4000, "stock_min_tris": 24, "pn_subdiv_mode": 2, "pn_max_tris": 5000, "crease_angle_deg": 35.0, "max_error_wu": 0.005},
+                    "crowd": {"enabled": True, "target_tris": 1200, "stock_min_tris": 0, "pn_subdiv_mode": 0, "pn_max_tris": 2000, "crease_angle_deg": 35.0, "max_error_wu": 0.0},
+                    "far": {"enabled": False, "test_only": True, "target_tris": 0, "stock_min_tris": 0},
+                },
+            },
+            "dynamic_emitters": [],
+        }),
+        ("builtin:scenery-pickups-r3", {
+            "manifest": {
+                "slug": "scenery-pickups-r3",
+                "asset": "powerups/",
+                "revision": "R3",
+                "category": "scenery",
+                "recipe_kind": "generic_bevel",
+                "campaign_only": False,
+                "requires_skinned": False,
+                "fallback_crowd": True,
+                "shader_prefix": "powerups/",
+                "env_toggle": "HALO_SCENERY_PICKUPS",
+                "gates": {"materials": True, "geometry_refinement": True, "lod_tiers": True},
+            },
+            "uv": {"atlas_px": [512, 512]},
+            "materials": {"zones": {}},
+            "geometry": {
+                "essential": ["hard-surface FP32 convex edge beveling on healthpacks, ammo cases, and powerup frames"],
+                "lods": {
+                    "near": {"enabled": True, "target_tris": 6000, "stock_min_tris": 40, "pn_subdiv_mode": 4, "pn_max_tris": 8000, "crease_angle_deg": 32.0, "max_error_wu": 0.003},
+                    "mid": {"enabled": True, "target_tris": 3000, "stock_min_tris": 16, "pn_subdiv_mode": 2, "pn_max_tris": 4000, "crease_angle_deg": 32.0, "max_error_wu": 0.003},
+                    "crowd": {"enabled": True, "target_tris": 1000, "stock_min_tris": 0, "pn_subdiv_mode": 0, "pn_max_tris": 2000, "crease_angle_deg": 32.0, "max_error_wu": 0.0},
+                    "far": {"enabled": False, "test_only": True, "target_tris": 0, "stock_min_tris": 0},
+                },
+            },
+            "dynamic_emitters": [],
+        }),
+        ("builtin:weapon-frag-grenade-r2", {
+            "manifest": {
+                "slug": "weapon-frag-grenade-r2",
+                "asset": "weapons/frag grenade/frag grenade",
+                "revision": "R2",
+                "category": "weapon",
+                "recipe_kind": "generic_pn",
+                "campaign_only": False,
+                "requires_skinned": False,
+                "fallback_crowd": True,
+                "shader_prefix": "weapons/frag grenade/shaders/",
+                "env_toggle": "HALO_FRAG_GRENADE_R2",
+                "gates": {"materials": True, "geometry_refinement": True, "lod_tiers": True},
+            },
+            "uv": {"atlas_px": [512, 512]},
+            "materials": {"zones": {}},
+            "geometry": {
+                "essential": ["crease-preserving FP32 PN subdivision on M9 HE-DP fragmentation grenade cast-iron body and fuze"],
+                "lods": {
+                    "near": {"enabled": True, "target_tris": 6000, "stock_min_tris": 100, "pn_subdiv_mode": 2, "pn_max_tris": 8000, "crease_angle_deg": 45.0},
+                    "mid": {"enabled": True, "target_tris": 3000, "stock_min_tris": 40, "pn_subdiv_mode": 1, "pn_max_tris": 4000, "crease_angle_deg": 45.0},
+                    "crowd": {"enabled": True, "target_tris": 800, "stock_min_tris": 0, "pn_subdiv_mode": 0, "pn_max_tris": 2000, "crease_angle_deg": 45.0},
                     "far": {"enabled": False, "test_only": True, "target_tris": 0, "stock_min_tris": 0},
                 },
             },

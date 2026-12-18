@@ -2322,6 +2322,62 @@ short world_rt_source_detail_most(long definition, long object_index)
 	return world_rt_detail_at(definition, object_index, 1.0e9f);
 }
 
+/* Wave 22A: Exact distinct LOD tier rank (0=Near/highest, 1=Mid, 2=Crowd,
+ * 3=Far, 4=SuperLow) for (definition, detail), independent of per-node
+ * splitting or triangle-count heuristics. */
+int world_rt_source_detail_lod_tier(long definition, short detail)
+{
+	struct model const *model = definition_model(definition);
+	short choice, base, rules, seen[5];
+	int lvl, seen_count = 0, s;
+
+	if (!model || !model->regions.address || !model->geometries.address)
+		return 0;
+	choice = (short)(detail / WORLD_RT_DETAIL_STRIDE);
+	base = (short)(detail % WORLD_RT_DETAIL_STRIDE);
+	rules = (short)(base / _world_rt_model_detail_levels);
+	for (lvl = _world_rt_model_detail_levels - 1; lvl >= 0; lvl--)
+	{
+		short cand = (short)(lvl + _world_rt_model_detail_levels * rules + WORLD_RT_DETAIL_STRIDE * choice);
+		int dup = 0;
+
+		if (model_detail_same(model, definition, detail, cand))
+			return seen_count;
+		for (s = 0; s < seen_count; s++)
+		{
+			if (model_detail_same(model, definition, cand, seen[s]))
+			{
+				dup = 1;
+				break;
+			}
+		}
+		if (!dup && seen_count < 5)
+			seen[seen_count++] = cand;
+	}
+	return seen_count < 4 ? seen_count : 4;
+}
+
+/* Wave 22A: Underlying model ('mode') tag path for a definition (object or FP model). */
+char const *world_rt_source_model_name(long definition)
+{
+	struct object_definition const *object_definition;
+
+	if (definition == NONE)
+		return NULL;
+	if (definition_is_model(definition))
+		return tag_get_name(definition);
+	object_definition = definition_object(definition);
+	if (object_definition && definition_is_model(object_definition->object.model.index))
+		return tag_get_name(object_definition->object.model.index);
+	return tag_get_name(definition);
+}
+
+/* Wave 22A: 1 if definition is registered directly as a model tag (FP hands/weapons). */
+int world_rt_source_is_fp_model(long definition)
+{
+	return definition_is_model(definition) ? 1 : 0;
+}
+
 short world_rt_source_details(long definition, short *details, short maximum)
 {
 	struct model const *model = definition_model(definition);

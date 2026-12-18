@@ -1145,9 +1145,9 @@ static void verify_upgrade_invariants(const char *label, const struct rt_refine_
 int main(void)
 {
 	/* 1. Registry sanity */
-	if (rt_mesh_refine_recipe_count() != 17)
+	if (rt_mesh_refine_recipe_count() != 20)
 	{
-		fprintf(stderr, "FAIL: expected 17 recipes, got %d\n", rt_mesh_refine_recipe_count());
+		fprintf(stderr, "FAIL: expected 20 recipes, got %d\n", rt_mesh_refine_recipe_count());
 		return 1;
 	}
 	for (int rid = 1; rid < RT_RECIPE_COUNT; rid++)
@@ -2065,8 +2065,535 @@ def test_rt_mesh_refine_fp_viewmodels():
         print(f"  ALL {len(data)} real retail FP viewmodels PASSED 100%!")
 
 
+WAVE22A_HARNESS_C = r"""
+#include "rt_mesh_refine.h"
+#include "rt_handoff_manifest.h"
+
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void w22_read_exact(FILE *fp, void *buf, size_t n)
+{
+	if (fread(buf, 1, n, fp) != n)
+	{
+		fprintf(stderr, "short read\n");
+		exit(2);
+	}
+}
+
+struct w22_mat_ctx
+{
+	uint32_t count;
+	char     names[64][128];
+	uint32_t kinds[64];
+	uint32_t flags[64];
+};
+
+static const char *w22_name_cb(uint32_t id, void *user)
+{
+	const struct w22_mat_ctx *c = (const struct w22_mat_ctx *)user;
+	return (id < c->count) ? c->names[id] : "";
+}
+
+static int w22_flags_cb(uint32_t id, uint32_t *out_kind, uint32_t *out_flags, void *user)
+{
+	const struct w22_mat_ctx *c = (const struct w22_mat_ctx *)user;
+	if (id >= c->count) return 0;
+	if (out_kind) *out_kind = c->kinds[id];
+	if (out_flags) *out_flags = c->flags[id];
+	return 1;
+}
+
+static double w22_verify_mesh(const char *label, const struct rt_refine_mesh *m, uint32_t max_nodes, int skinned)
+{
+	double max_nerr = 0.0;
+	if (m->vcount == 0u || m->tcount == 0u)
+	{
+		fprintf(stderr, "FAIL %s: empty mesh\n", label);
+		exit(60);
+	}
+	for (uint32_t i = 0; i < m->vcount; i++)
+	{
+		for (int d = 0; d < 3; d++)
+			if (!isfinite(m->pos[i * 3u + d]) || fabsf(m->pos[i * 3u + d]) > 1e5f)
+			{
+				fprintf(stderr, "FAIL %s: non-finite pos v=%u\n", label, i);
+				exit(61);
+			}
+		double nx = m->nrm[i*3u+0u], ny = m->nrm[i*3u+1u], nz = m->nrm[i*3u+2u];
+		double tx = m->tan[i*3u+0u], ty = m->tan[i*3u+1u], tz = m->tan[i*3u+2u];
+		double bx = m->bin[i*3u+0u], by = m->bin[i*3u+1u], bz = m->bin[i*3u+2u];
+		double nl = sqrt(nx*nx + ny*ny + nz*nz);
+		double tl = sqrt(tx*tx + ty*ty + tz*tz);
+		double bl = sqrt(bx*bx + by*by + bz*bz);
+		double nerr = fabs(nl - 1.0);
+		if (nerr > max_nerr) max_nerr = nerr;
+		if (nerr >= 1e-6 || fabs(tl - 1.0) >= 1e-5 || fabs(bl - 1.0) >= 1e-5 || fabs(nx*tx+ny*ty+nz*tz) > 1e-5)
+		{
+			fprintf(stderr, "FAIL %s v=%u: bad TBN nl=%.8f tl=%.8f bl=%.8f\n", label, i, nl, tl, bl);
+			exit(62);
+		}
+		if (skinned)
+		{
+			if (m->nodes2[i*2u+0u] >= max_nodes || m->nodes2[i*2u+1u] >= max_nodes)
+			{
+				fprintf(stderr, "FAIL %s v=%u: bad skin bone\n", label, i);
+				exit(63);
+			}
+		}
+	}
+	for (uint32_t t = 0; t < m->tcount; t++)
+	{
+		uint32_t i0 = m->tris[t*3u+0u], i1 = m->tris[t*3u+1u], i2 = m->tris[t*3u+2u];
+		if (i0 >= m->vcount || i1 >= m->vcount || i2 >= m->vcount)
+		{
+			fprintf(stderr, "FAIL %s tri %u OOB\n", label, t);
+			exit(64);
+		}
+		double e1[3] = { m->pos[i1*3+0]-m->pos[i0*3+0], m->pos[i1*3+1]-m->pos[i0*3+1], m->pos[i1*3+2]-m->pos[i0*3+2] };
+		double e2[3] = { m->pos[i2*3+0]-m->pos[i0*3+0], m->pos[i2*3+1]-m->pos[i0*3+1], m->pos[i2*3+2]-m->pos[i0*3+2] };
+		double g[3]  = { e1[1]*e2[2]-e1[2]*e2[1], e1[2]*e2[0]-e1[0]*e2[2], e1[0]*e2[1]-e1[1]*e2[0] };
+		double na[3] = {
+			(double)m->nrm[i0*3+0]+m->nrm[i1*3+0]+m->nrm[i2*3+0],
+			(double)m->nrm[i0*3+1]+m->nrm[i1*3+1]+m->nrm[i2*3+1],
+			(double)m->nrm[i0*3+2]+m->nrm[i1*3+2]+m->nrm[i2*3+2]
+		};
+		if (g[0]*na[0] + g[1]*na[1] + g[2]*na[2] < -1e-11)
+		{
+			fprintf(stderr, "FAIL %s tri %u inward winding\n", label, t);
+			exit(65);
+		}
+	}
+	return max_nerr;
+}
+
+int main(int argc, char **argv)
+{
+	if (argc < 2) return 1;
+	FILE *fp = fopen(argv[1], "rb");
+	if (!fp) return 1;
+
+	uint32_t nmodels = 0u;
+	w22_read_exact(fp, &nmodels, 4u);
+	printf("{\n");
+
+	for (uint32_t mi = 0u; mi < nmodels; mi++)
+	{
+		char label[64], tag_path[128];
+		uint32_t vcnt, tcnt, opcnt, ncnt, whole_tris, is_skinned, is_fp, nsh;
+		int32_t node_index, lod_tier;
+		w22_read_exact(fp, label, 64u);
+		w22_read_exact(fp, tag_path, 128u);
+		w22_read_exact(fp, &vcnt, 4u);
+		w22_read_exact(fp, &tcnt, 4u);
+		w22_read_exact(fp, &opcnt, 4u);
+		w22_read_exact(fp, &ncnt, 4u);
+		w22_read_exact(fp, &whole_tris, 4u);
+		w22_read_exact(fp, &node_index, 4u);
+		w22_read_exact(fp, &lod_tier, 4u);
+		w22_read_exact(fp, &is_skinned, 4u);
+		w22_read_exact(fp, &is_fp, 4u);
+		w22_read_exact(fp, &nsh, 4u);
+
+		struct w22_mat_ctx mctx;
+		memset(&mctx, 0, sizeof(mctx));
+		mctx.count = nsh;
+		for (uint32_t s = 0u; s < nsh; s++)
+		{
+			w22_read_exact(fp, mctx.names[s], 128u);
+			w22_read_exact(fp, &mctx.kinds[s], 4u);
+			w22_read_exact(fp, &mctx.flags[s], 4u);
+		}
+
+		float *pos = (float *)malloc((size_t)vcnt * 3u * sizeof(float));
+		float *nrm = (float *)malloc((size_t)vcnt * 3u * sizeof(float));
+		float *tan = (float *)malloc((size_t)vcnt * 3u * sizeof(float));
+		float *bin = (float *)malloc((size_t)vcnt * 3u * sizeof(float));
+		float *uv  = (float *)malloc((size_t)vcnt * 2u * sizeof(float));
+		uint32_t *skin = is_skinned ? (uint32_t *)malloc((size_t)vcnt * 2u * sizeof(uint32_t)) : NULL;
+		float *inv = is_skinned ? (float *)malloc((size_t)ncnt * 12u * sizeof(float)) : NULL;
+		uint32_t *tris = (uint32_t *)malloc((size_t)tcnt * 3u * sizeof(uint32_t));
+		uint16_t *mats = (uint16_t *)malloc((size_t)tcnt * sizeof(uint16_t));
+
+		w22_read_exact(fp, pos, (size_t)vcnt * 3u * sizeof(float));
+		w22_read_exact(fp, nrm, (size_t)vcnt * 3u * sizeof(float));
+		w22_read_exact(fp, tan, (size_t)vcnt * 3u * sizeof(float));
+		w22_read_exact(fp, bin, (size_t)vcnt * 3u * sizeof(float));
+		w22_read_exact(fp, uv,  (size_t)vcnt * 2u * sizeof(float));
+		if (is_skinned)
+		{
+			w22_read_exact(fp, skin, (size_t)vcnt * 2u * sizeof(uint32_t));
+			w22_read_exact(fp, inv,  (size_t)ncnt * 12u * sizeof(float));
+		}
+		w22_read_exact(fp, tris, (size_t)tcnt * 3u * sizeof(uint32_t));
+		w22_read_exact(fp, mats, (size_t)tcnt * sizeof(uint16_t));
+
+		struct rt_refine_skinned_input in;
+		memset(&in, 0, sizeof(in));
+		in.mesh_id = 3000u + mi;
+		in.vertex_count = vcnt;
+		in.triangle_count = tcnt;
+		in.opaque_count = opcnt; /* Intentionally 0 for real world_rt_game.c soso meshes! */
+		in.node_count = is_skinned ? ncnt : 0u;
+		in.positions = pos;
+		in.indices = tris;
+		in.tri_materials = mats;
+		in.skin_words = skin;
+		in.inverses = inv;
+		in.uv = uv;
+		in.nrm = nrm;
+		in.tan = tan;
+		in.bin = bin;
+		in.material_name_fn = w22_name_cb;
+		in.material_name_user = &mctx;
+		in.material_flags_fn = w22_flags_cb;
+		in.material_flags_user = &mctx;
+		in.is_campaign_map = 1;
+		in.has_mesh_meta = 1;
+		in.lod_tier = lod_tier;
+		in.node_index = node_index;
+		in.whole_model_tris = whole_tris;
+		in.model_tag_hash = rt_mesh_refine_tag_hash(tag_path);
+		in.whole_node_count = ncnt;
+		in.is_fp_model = (int)is_fp;
+
+		rt_mesh_refine_reset();
+		struct rt_refine_upgrade cur, retro[RT_CHIEF_MAX_RETRO];
+		int has_cur = 0, rcnt = 0;
+		memset(&cur, 0, sizeof(cur));
+		memset(retro, 0, sizeof(retro));
+		int got = rt_mesh_refine_try_skinned(&in, &cur, &has_cur, retro, &rcnt);
+		double max_nerr = 0.0;
+		int out_lod = -1, out_node = -1, out_rid = 0;
+		uint32_t out_tris = 0u, out_op = 0u;
+		const char *out_name = "none";
+		if (got && has_cur)
+		{
+			max_nerr = w22_verify_mesh(label, &cur.mesh, is_skinned ? ncnt : 1u, (int)is_skinned);
+			out_lod = cur.lod;
+			out_node = cur.node_index;
+			out_rid = cur.recipe_id;
+			out_tris = cur.new_tris;
+			out_op = cur.opaque_count;
+			out_name = cur.recipe_name ? cur.recipe_name : "none";
+			rt_refine_upgrade_free(&cur);
+		}
+		for (int rk = 0; rk < rcnt; rk++) rt_refine_upgrade_free(&retro[rk]);
+
+		/* Also check Mid (tier=1) and Crowd (tier=2) when Near matched */
+		uint32_t mid_tris = 0u, crowd_tris = 0u;
+		if (got && has_cur && lod_tier == 0)
+		{
+			in.lod_tier = 1;
+			rt_mesh_refine_reset();
+			has_cur = 0; rcnt = 0;
+			if (rt_mesh_refine_try_skinned(&in, &cur, &has_cur, retro, &rcnt) && has_cur)
+			{
+				w22_verify_mesh(label, &cur.mesh, is_skinned ? ncnt : 1u, (int)is_skinned);
+				mid_tris = cur.new_tris;
+				rt_refine_upgrade_free(&cur);
+			}
+			in.lod_tier = 2;
+			rt_mesh_refine_reset();
+			has_cur = 0; rcnt = 0;
+			if (rt_mesh_refine_try_skinned(&in, &cur, &has_cur, retro, &rcnt) && has_cur)
+			{
+				w22_verify_mesh(label, &cur.mesh, is_skinned ? ncnt : 1u, (int)is_skinned);
+				crowd_tris = cur.new_tris;
+				rt_refine_upgrade_free(&cur);
+			}
+		}
+
+		printf("  \"%s\": {\"matched\": %d, \"recipe_id\": %d, \"name\": \"%s\", \"lod\": %d, \"node\": %d, "
+		       "\"stock\": %u, \"in_opaque\": %u, \"near\": %u, \"near_opaque\": %u, "
+		       "\"mid\": %u, \"crowd\": %u, \"max_nrm_err\": %.9e}%s\n",
+		       label, (got && has_cur) ? 1 : 0, out_rid, out_name, out_lod, out_node,
+		       tcnt, opcnt, out_tris, out_op, mid_tris, crowd_tris, max_nerr,
+		       (mi + 1u < nmodels) ? "," : "");
+
+		free(pos); free(nrm); free(tan); free(bin); free(uv);
+		free(skin); free(inv); free(tris); free(mats);
+	}
+	printf("}\n");
+	fclose(fp);
+	return 0;
+}
+"""
+
+
+def _extract_wave22a_blobs(maps_dir: Path, out_bin: Path):
+    """Extract real retail meshes with REAL world_rt_game.c opaque_count=0 (not_alpha_tested=0)
+    and exact per-node rigid splits (including Pelican per-node sub-meshes, Marine Armored,
+    FP vs 3P Assault Rifle, Covenant vehicles, rocks, flora, Covenant props, pickups, frag)."""
+    sys.path.insert(0, str(REF_ROOT / "tools"))
+    from mcc_texture_remap import TAG_BASE, XboxMap
+
+    def unpack_111110(raw, col):
+        p = raw[:, col:col + 4].copy().view("<u4")[:, 0].astype(np.int64)
+        x, y, z = p & 0x7FF, (p >> 11) & 0x7FF, (p >> 22) & 0x3FF
+        x = np.where(x >= 0x400, x - 0x800, x)
+        y = np.where(y >= 0x400, y - 0x800, y)
+        z = np.where(z >= 0x200, z - 0x400, z)
+        v = np.stack([x / 1023.0, y / 1023.0, z / 511.0], 1).astype(np.float32)
+        v /= np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-6)
+        return v
+
+    # (map_file, label, tag_path, is_skinned, is_fp, lod_slot, node_filter)
+    specs = [
+        # Per-node rigid Pelican sub-meshes: node 0 (hull/bay/seats) AND node 3 (the exact Wave 21 415-tri wing pod!)
+        ("a30.map", "pelican_node0_lod0",      "vehicles/pelican/pelican",                            False, False, 4, 0),
+        ("b30.map", "pelican_node3_415_lod0",  "vehicles/pelican/pelican",                            False, False, 4, 3),
+        # Skinned Marine Armored LOD 0 with opaque_count=0 (exact live world_rt_game.c)
+        ("a30.map", "marine_armored_lod0",     "characters/marine_armored/marine_armored",            True,  False, 4, None),
+        # FP Assault Rifle (is_fp=1) MUST match & refine even with opaque_count=0;
+        # 3P Assault Rifle (is_fp=0) MUST NOT falsely match RT_RECIPE_FP_ASSAULT_RIFLE!
+        ("a30.map", "fp_ar_opaque0",           "weapons/assault rifle/fp/fp",                         False, True,  4, 0),
+        ("a30.map", "tp_ar_rejected",          "weapons/assault rifle/assault rifle",                 False, False, 4, 0),
+        # Declarative generic manifest operators on real retail models (all with opaque_count=0!)
+        ("a30.map", "generic_banshee",         "vehicles/banshee/banshee",                            False, False, 4, 0),
+        ("a30.map", "generic_c_dropship",      "vehicles/c_dropship/c_dropship",                      False, False, 4, 0),
+        ("b30.map", "generic_ghost",           "vehicles/ghost/ghost",                                False, False, 4, 0),
+        ("a30.map", "generic_rock_granite",    "scenery/rocks/boulder_granite_large/boulder_granite_large", False, False, 4, None),
+        ("a30.map", "generic_flora_pine",      "scenery/trees/tree_pine_tall/tree_pine_tall",         False, False, 4, None),
+        ("b30.map", "generic_cov_storage",     "scenery/c_storage/c_storage",                         False, False, 4, None),
+        ("a30.map", "generic_healthpack",      "powerups/healthpack/healthpack",                      False, False, 4, None),
+        ("a30.map", "generic_frag_grenade",    "weapons/frag grenade/frag grenade",                   False, False, 4, None),
+    ]
+
+    map_cache = {}
+    blobs = []
+    for mfile, label, tag_path, is_skinned, is_fp, lod_slot, node_filter in specs:
+        mp = maps_dir / mfile
+        if not mp.exists():
+            continue
+        if mfile not in map_cache:
+            map_cache[mfile] = XboxMap(mp)
+        m = map_cache[mfile]
+        idx = m.find("mode", tag_path)
+        addr = m.instances[idx][2]
+        su, sv = m.at(addr, "2f", 0x30)
+        su = su if su != 0.0 else 1.0
+        sv = sv if sv != 0.0 else 1.0
+        bones = m.block(addr, 0xB8, 0x9C)
+        regions = m.block(addr, 0xC4, 0x4C)
+        geos = m.block(addr, 0xD0, 0x30)
+        shaders = m.block(addr, 0xDC, 0x20)
+
+        snames, skinds, sflags = [], [], []
+        for s in shaders:
+            tidx = m.at(s, "I", 12)[0]
+            grp, sn, saddr = m.instances[tidx & 0xFFFF]
+            stype = m.at(saddr, "h", 0x24)[0]
+            sf = m.at(saddr, "H", 0x28)[0]
+            snames.append(sn)
+            skinds.append(int(stype))
+            # Mirror world_rt_game.c exact material flags
+            wfl = 0
+            if stype == 4:
+                if sf & 2:
+                    wfl |= 2  # TWO_SIDED
+                if not (sf & 4):
+                    wfl |= 1  # ALPHA_TESTED (not_alpha_tested == 0)
+            else:
+                wfl |= 4  # TRANSPARENT
+            sflags.append(wfl)
+
+        inv3x4 = np.zeros((len(bones), 3, 4), dtype="<f4")
+        bind = np.array([m.at(b, "12f", 0x6C) for b in bones], dtype=np.float64).reshape(-1, 4, 3)
+        for bi in range(len(bones)):
+            for row in range(3):
+                inv3x4[bi, row, :3] = bind[bi, :3, row]
+                inv3x4[bi, row, 3] = bind[bi, 3, row]
+
+        all_pos, all_nrm, all_tan, all_bin, all_uv, all_skin = [], [], [], [], [], []
+        node_tris, node_mats = [], []
+        whole_tris = 0
+        vbase = 0
+        for reg in regions:
+            perms = m.block(reg, 0x40, 0x58)
+            if not perms:
+                continue
+            gi = m.at(perms[0], "5h", 0x40)[lod_slot]
+            if not (0 <= gi < len(geos)):
+                continue
+            parts = m.block(geos[gi], 0x24, 0x68)
+            for p in parts:
+                si = m.at(p, "h", 4)[0]
+                if skinds[si] != 4:
+                    continue  # world_rt_game.c omits transparent non-cutouts from model_mesh
+                vtype, _, vcnt = m.at(p, "hHi", 0x44 + 0x10)
+                ttype, _, icnt = m.at(p, "hHi", 0x44)
+                vhw, = m.at(p, "I", 0x44 + 0x10 + 0x10)
+                ihw, = m.at(p, "I", 0x44 + 0xC)
+                if vtype != 5 or vcnt < 3:
+                    continue
+                vaddr = (m.at(vhw, "I", 4)[0] | 0x80000000) - TAG_BASE
+                iaddr = (m.at(ihw, "I", 4)[0] | 0x80000000) - TAG_BASE
+                raw = np.frombuffer(m.tags, np.uint8, vcnt * 32, vaddr).reshape(-1, 32)
+                xyz = raw[:, 0:12].copy().view("<f4")
+                nrm = unpack_111110(raw, 12)
+                bnm = unpack_111110(raw, 16)
+                tng = unpack_111110(raw, 20)
+                tc = raw[:, 24:28].copy().view("<i2").astype(np.float32)
+                uv = (tc / 32767.0 * np.array([su, sv], dtype=np.float32)).astype("<f4")
+                n0 = (raw[:, 28] // 3).astype(np.uint32)
+                n1 = (raw[:, 29] // 3).astype(np.uint32)
+                w0 = np.clip(raw[:, 30:32].copy().view("<i2")[:, 0] / 32767.0, 0.0, 1.0).astype("<f4")
+                skin_w = np.zeros((vcnt, 2), dtype="<u4")
+                skin_w[:, 0] = (n0 & 0xFF) | ((n1 & 0xFF) << 8)
+                skin_w[:, 1] = w0.view("<u4")
+
+                raw_idx = np.frombuffer(m.tags, "<u2", icnt + 2 if ttype != 0 else icnt * 3, iaddr).astype(np.int64)
+                step = 1 if ttype != 0 else 3
+                for i in range(0, len(raw_idx) - 2, step):
+                    a, b, c = int(raw_idx[i]), int(raw_idx[i + 1]), int(raw_idx[i + 2])
+                    if a == b or b == c or a == c or max(a, b, c) >= vcnt:
+                        continue
+                    whole_tris += 1
+                    if node_filter is not None and int(n0[a]) != node_filter:
+                        continue
+                    cb, cc = (c, b) if (ttype != 0 and (i & 1)) else (b, c)
+                    e1, e2 = xyz[cb] - xyz[a], xyz[cc] - xyz[a]
+                    if np.dot(np.cross(e1, e2), nrm[a] + nrm[cb] + nrm[cc]) < 0.0:
+                        tri = (vbase + a, vbase + cc, vbase + cb)
+                    else:
+                        tri = (vbase + a, vbase + cb, vbase + cc)
+                    node_tris.append(tri)
+                    node_mats.append(si)
+
+                all_pos.append(xyz); all_nrm.append(nrm); all_tan.append(tng); all_bin.append(bnm)
+                all_uv.append(uv); all_skin.append(skin_w)
+                vbase += vcnt
+
+        if not node_tris:
+            continue
+        pos_a = np.concatenate(all_pos, 0).astype("<f4")
+        nrm_a = np.concatenate(all_nrm, 0).astype("<f4")
+        tan_a = np.concatenate(all_tan, 0).astype("<f4")
+        bin_a = np.concatenate(all_bin, 0).astype("<f4")
+        uv_a  = np.concatenate(all_uv,  0).astype("<f4")
+        sk_a  = np.concatenate(all_skin, 0).astype("<u4")
+        tris_a = np.array(node_tris, dtype="<u4")
+        mats_a = np.array(node_mats, dtype="<u2")
+
+        b = bytearray()
+        b += label.encode("ascii").ljust(64, b"\x00")[:64]
+        b += tag_path.encode("ascii").ljust(128, b"\x00")[:128]
+        # opaque_count = 0 (exact real world_rt_game.c condition!)
+        b += struct.pack("<IIIIIiiIII", len(pos_a), len(tris_a), 0, len(bones), whole_tris,
+                         node_filter if node_filter is not None else -1, 0,
+                         1 if is_skinned else 0, 1 if is_fp else 0, len(snames))
+        for sn, sk, sf in zip(snames, skinds, sflags):
+            b += sn.encode("ascii").ljust(128, b"\x00")[:128]
+            b += struct.pack("<II", sk, sf)
+        b += pos_a.tobytes() + nrm_a.tobytes() + tan_a.tobytes() + bin_a.tobytes() + uv_a.tobytes()
+        if is_skinned:
+            b += sk_a.tobytes() + inv3x4.tobytes()
+        b += tris_a.tobytes() + mats_a.tobytes()
+        blobs.append(bytes(b))
+
+    with open(out_bin, "wb") as f:
+        f.write(struct.pack("<I", len(blobs)))
+        for bl in blobs:
+            f.write(bl)
+
+
+def test_rt_mesh_refine_wave22a_per_node_and_generic():
+    maps_dir = REF_ROOT / "assets/maps"
+    if not (maps_dir / "a30.map").exists():
+        import pytest
+        pytest.skip("a30.map not available")
+
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        hc = td_path / "w22a.c"
+        hc.write_text(WAVE22A_HARNESS_C, encoding="utf-8")
+        exe = td_path / "w22a"
+        data_bin = td_path / "w22a_models.bin"
+        _extract_wave22a_blobs(maps_dir, data_bin)
+
+        cc = os.environ.get("CC", "cc")
+        cmd = [
+            cc, "-std=gnu11", "-O2", "-ffp-contract=off",
+            "-Wall", "-Wextra", "-Werror", "-DRT_HANDOFF_LINKED=1",
+            f"-I{ROOT / 'port/linux/vulkan'}",
+            str(hc),
+            str(ROOT / "port/linux/vulkan/rt_handoff_manifest.c"),
+            str(ROOT / "port/linux/vulkan/rt_mesh_refine.c"),
+            "-lm", "-o", str(exe),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        assert res.returncode == 0, f"Wave 22A harness compile failed:\n{res.stderr}"
+
+        run = subprocess.run([str(exe), str(data_bin)], capture_output=True, text=True)
+        assert run.returncode == 0, f"Wave 22A harness failed (rc={run.returncode}):\n{run.stderr}\n{run.stdout}"
+        data = json.loads(run.stdout)
+        print(f"Wave 22A exact metadata + opaque=0 + declarative generic operator verification ({len(data)} models):")
+        for name, r in data.items():
+            print(
+                f"  {name:24s}: matched={r['matched']} [{r['name']:22s}] lod={r['lod']} node={r['node']} "
+                f"stock={r['stock']:4d}(in_op={r['in_opaque']}) -> Near={r['near']:5d}(op={r['near_opaque']:5d}) "
+                f"Mid={r['mid']:5d} Crowd={r['crowd']:4d} nerr={r['max_nrm_err']:.2e}"
+            )
+
+        # 1. Pelican per-node rigid sub-meshes with in_opaque=0 MUST classify as LOD 0, refine > stock, and have opaque > 0!
+        pel = data["pelican_node0_lod0"]
+        assert pel["matched"] == 1 and pel["lod"] == 0 and pel["node"] == 0, f"Pelican node0 misclassified: {pel}"
+        assert pel["near"] > pel["stock"], f"Pelican node0 passed through unrefined ({pel['stock']} -> {pel['near']})!"
+        assert pel["near_opaque"] > 0, f"Pelican node0 still logged opaque=0!"
+        assert pel["near_opaque"] < pel["near"], "Pelican bay_cargo_net/pelican_bay cutouts must remain alpha-tested!"
+        if "pelican_node3_415_lod0" in data:
+            p3 = data["pelican_node3_415_lod0"]
+            assert p3["matched"] == 1 and p3["lod"] == 0 and p3["node"] == 3, f"Pelican node3 misclassified: {p3}"
+            assert p3["near"] > p3["mid"] > p3["crowd"], f"Pelican node3 non-monotonic: {p3}"
+            assert p3["near_opaque"] == p3["near"] and p3["near_opaque"] > 0, f"Pelican node3 opaque mismatch: {p3}"
+
+        # 2. Marine Armored with in_opaque=0 MUST refine at LOD 0 and report opaque > 0 (while keeping helmet alpha-tested)!
+        mar = data["marine_armored_lod0"]
+        assert mar["matched"] == 1 and mar["lod"] == 0, f"Marine Armored misclassified: {mar}"
+        assert mar["near"] > mar["mid"] > mar["crowd"], f"Marine Armored non-monotonic: {mar}"
+        assert mar["near_opaque"] > 0, f"Marine Armored still logged opaque=0!"
+
+        # 3. FP Assault Rifle with in_opaque=0 MUST match & refine; 3P Assault Rifle MUST NOT match FP recipe!
+        fpar = data["fp_ar_opaque0"]
+        assert fpar["matched"] == 1 and fpar["name"] == "fp_assault_rifle" and fpar["near"] > fpar["stock"], f"FP AR failed: {fpar}"
+        assert fpar["near_opaque"] > 0, f"FP AR opaque=0!"
+        tpar = data["tp_ar_rejected"]
+        assert tpar["matched"] == 0, f"3P AR falsely matched FP recipe: {tpar}"
+
+        # 4. Declarative generic operators on real retail models (all arriving with opaque_count=0!)
+        for key, expected_name in (
+            ("generic_banshee",      "vehicle-banshee-r3"),
+            ("generic_c_dropship",   "vehicle-c-dropship-r1"),
+            ("generic_rock_granite", "scenery-rock-r1"),
+            ("generic_flora_pine",   "scenery-flora-r1"),
+            ("generic_healthpack",   "scenery-pickups-r3"),
+            ("generic_frag_grenade", "weapon-frag-grenade-r2"),
+        ):
+            r = data[key]
+            assert r["matched"] == 1 and r["name"] == expected_name, f"{key} mismatch: {r}"
+            assert r["lod"] == 0, f"{key} wrong LOD: {r}"
+            assert r["near"] > r["stock"], f"{key} did not refine: {r}"
+            assert r["near_opaque"] > 0, f"{key} has opaque=0: {r}"
+            assert r["max_nrm_err"] < 1e-6, f"{key} normal error too high: {r}"
+        # Flora pine leaves must stay alpha-tested while trunk is opaque!
+        pine = data["generic_flora_pine"]
+        assert pine["near_opaque"] < pine["near"], f"Pine foliage cutout was not kept alpha-tested: {pine}"
+        if "generic_ghost" in data:
+            gh = data["generic_ghost"]
+            assert gh["matched"] == 1 and gh["name"] == "vehicle-ghost-r7" and gh["near"] > gh["stock"] and gh["near_opaque"] > 0
+        if "generic_cov_storage" in data:
+            cs = data["generic_cov_storage"]
+            assert cs["matched"] == 1 and cs["name"] == "scenery-covenant-r3" and cs["near"] > cs["stock"] and cs["near_opaque"] > 0
+        print("  ALL Wave 22A per-node + opaque=0 + declarative generic operator tests PASSED 100%!")
+
+
 if __name__ == "__main__":
     test_rt_mesh_refine()
     test_rt_mesh_refine_recipes()
     test_rt_mesh_refine_real_a30_models()
     test_rt_mesh_refine_fp_viewmodels()
+    test_rt_mesh_refine_wave22a_per_node_and_generic()

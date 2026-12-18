@@ -338,7 +338,10 @@ enum
 	RT_RECIPE_FP_SHOTGUN         = 15,
 	RT_RECIPE_FP_ROCKET_LAUNCHER = 16,
 	RT_RECIPE_FP_CYBORG_HANDS    = 17,
-	RT_RECIPE_COUNT              = 18,
+	RT_RECIPE_GENERIC_PN         = 18, /* Declarative manifest-driven PN subdivision */
+	RT_RECIPE_GENERIC_BEVEL      = 19, /* Declarative manifest-driven hard-surface bevel */
+	RT_RECIPE_GENERIC_RELIEF     = 20, /* Declarative manifest-driven PN + deterministic relief */
+	RT_RECIPE_COUNT              = 21,
 
 	/* Sentinel material ID emitted for Pilot R4 smoked optical visor glass;
 	 * xgpu_vulkan_rt.c resolves this to a host-registered transparent glass slot. */
@@ -365,6 +368,7 @@ const struct rt_handoff_asset_record *rt_mesh_refine_handoff_for_recipe(int reci
 int rt_mesh_refine_recipe_enabled(int recipe_id);
 
 typedef const char *(*rt_refine_material_name_fn)(uint32_t mat_id, void *user);
+typedef int (*rt_refine_material_flags_fn)(uint32_t mat_id, uint32_t *out_kind, uint32_t *out_flags, void *user);
 
 struct rt_refine_skinned_input
 {
@@ -387,6 +391,18 @@ struct rt_refine_skinned_input
 	rt_refine_material_name_fn material_name_fn;
 	void           *material_name_user;
 	int             is_campaign_map; /* 1=campaign, 0=non-campaign, -1=not yet known */
+	rt_refine_material_flags_fn material_flags_fn;
+	void           *material_flags_user;
+	/* Wave 22A: Exact (model_tag, node_index, lod_tier) metadata from world_rt.c
+	 * header->pad[0..3] (magic 0x5732). When has_mesh_meta == 0 (legacy .rt2 or
+	 * standalone tests), falls back to shader-prefix & triangle-count heuristics. */
+	int             has_mesh_meta;
+	int             lod_tier;        /* 0=Near, 1=Mid, 2=Crowd, 3=Far, 4=SuperLow, -1=unknown */
+	int             node_index;      /* >= 0 rigid node index, -1 whole-model/skinned */
+	uint32_t        whole_model_tris;/* Whole-model triangle count before per-node split */
+	uint32_t        model_tag_hash;  /* Folded lowercase '/' FNV-1a 32-bit hash of mode tag */
+	uint32_t        whole_node_count;/* Whole-model node count */
+	int             is_fp_model;     /* 1 if FP model tag (e.g. weapons/pistol/fp/fp, cyborg/fp/fp) */
 };
 
 struct rt_refine_upgrade
@@ -395,6 +411,7 @@ struct rt_refine_upgrade
 	int                   recipe_id;
 	const char           *recipe_name;
 	int                   lod;
+	int                   node_index;
 	int                   skinned;
 	int                   needs_pilot_visor_glass_mat;
 	uint32_t              old_tris;
@@ -408,18 +425,35 @@ struct rt_refine_upgrade
 
 void rt_refine_upgrade_free(struct rt_refine_upgrade *u);
 
+/* Compute folded lowercase '/' FNV-1a 32-bit tag hash (matches world_rt.c). */
+uint32_t rt_mesh_refine_tag_hash(const char *tag_path);
+
 /* Clear all per-map cached retail snapshots and pending LOD slots.
  * Call from xgpu_vulkan_rt.c:rt_meshes_release(). */
 void rt_mesh_refine_reset(void);
 
-/* Match an incoming mesh against the recipe registry using its material names.
+/* Match an incoming mesh against the recipe registry & declarative handoff manifest.
  * Returns RT_RECIPE_* (or RT_RECIPE_NONE if unmatched or names unavailable). */
 int rt_mesh_refine_match_recipe(const struct rt_refine_skinned_input *in);
+
+/* Match an incoming mesh to its declarative rt_handoff_asset_record (if any) and
+ * recipe ID. Works for both bespoke recipes and manifest-driven generic ops. */
+const struct rt_handoff_asset_record *rt_mesh_refine_match_asset(
+	const struct rt_refine_skinned_input *in,
+	int *out_recipe_id);
 
 /* Build one explicit recipe at an explicit LOD tier (RT_REFINE_TIER_NEAR/MID/CROWD)
  * into *out (full FP32, CCW outward). Used by both host ingestion and unit tests. */
 int rt_mesh_refine_build_recipe(
 	int recipe_id,
+	int tier,
+	const struct rt_refine_skinned_input *in,
+	struct rt_refine_upgrade *out);
+
+/* Build one declarative manifest asset (generic PN / Bevel / Relief or bespoke)
+ * at an explicit LOD tier into *out (full FP32, CCW outward). */
+int rt_mesh_refine_build_asset(
+	const struct rt_handoff_asset_record *asset,
 	int tier,
 	const struct rt_refine_skinned_input *in,
 	struct rt_refine_upgrade *out);
@@ -451,6 +485,15 @@ int rt_mesh_refine_flush_pending(
 	int is_campaign_map,
 	rt_refine_material_name_fn material_name_fn,
 	void *material_name_user,
+	struct rt_refine_upgrade out_upgrades[RT_CHIEF_MAX_RETRO],
+	int *out_count);
+
+int rt_mesh_refine_flush_pending_ex(
+	int is_campaign_map,
+	rt_refine_material_name_fn material_name_fn,
+	void *material_name_user,
+	rt_refine_material_flags_fn material_flags_fn,
+	void *material_flags_user,
 	struct rt_refine_upgrade out_upgrades[RT_CHIEF_MAX_RETRO],
 	int *out_count);
 

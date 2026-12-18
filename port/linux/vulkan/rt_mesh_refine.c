@@ -46,6 +46,17 @@ static int rtm_ho_eq_ci(const char *a, const char *b)
 	return *a == '\0' && *b == '\0';
 }
 
+static uint32_t rtm_handoff_asset_count(void)
+{
+	return RT_HANDOFF_BUILTIN_ASSET_COUNT;
+}
+
+static const struct rt_handoff_asset_record *rtm_handoff_asset_at(uint32_t index)
+{
+	if (index >= RT_HANDOFF_BUILTIN_ASSET_COUNT) return NULL;
+	return &g_rt_handoff_builtin_assets[index];
+}
+
 static const struct rt_handoff_asset_record *rtm_handoff_find_by_tag(const char *tag_path)
 {
 	for (uint32_t i = 0u; i < RT_HANDOFF_BUILTIN_ASSET_COUNT; i++)
@@ -63,6 +74,16 @@ static const struct rt_handoff_asset_record *rtm_handoff_find_by_recipe(uint32_t
 	return NULL;
 }
 #else
+static uint32_t rtm_handoff_asset_count(void)
+{
+	return rt_handoff_asset_count();
+}
+
+static const struct rt_handoff_asset_record *rtm_handoff_asset_at(uint32_t index)
+{
+	return rt_handoff_asset_at(index);
+}
+
 static const struct rt_handoff_asset_record *rtm_handoff_find_by_tag(const char *tag_path)
 {
 	return rt_handoff_find_by_tag(tag_path);
@@ -6168,6 +6189,7 @@ static int rtm_pn_smooth_fan_normal(
 	const uint32_t *w_idx,
 	const double *face_area_n,
 	const double *face_unit_n,
+	double crease_cos,
 	double out_n[3])
 {
 	double acc[3] = { 0.0, 0.0, 0.0 };
@@ -6176,7 +6198,7 @@ static int rtm_pn_smooth_fan_normal(
 	{
 		uint32_t t = w_idx[i];
 		const double *un = &face_unit_n[t * 3u];
-		if (t == seed0 || t == seed1 || v3_dot(un, n_ref) >= RTM_PN_CREASE_COS)
+		if (t == seed0 || t == seed1 || v3_dot(un, n_ref) >= crease_cos)
 		{
 			acc[0] += face_area_n[t * 3u + 0u];
 			acc[1] += face_area_n[t * 3u + 1u];
@@ -6189,8 +6211,8 @@ static int rtm_pn_smooth_fan_normal(
 	return 1;
 }
 
-/* Recompute crease-aware (< 25 deg) area-weighted smooth FP32 normals & orthonormal TBN */
-static int rtm_subpart_recompute_normals(struct rtm_subpart_d *sp, double winding_sign)
+/* Recompute crease-aware area-weighted smooth FP32 normals & orthonormal TBN */
+static int rtm_subpart_recompute_normals_ex(struct rtm_subpart_d *sp, double winding_sign, double crease_cos)
 {
 	uint32_t vc = sp->vcount, tc = sp->tcount;
 	if (vc < 3u || tc < 1u) return 1;
@@ -6255,7 +6277,7 @@ static int rtm_subpart_recompute_normals(struct rtm_subpart_d *sp, double windin
 		{
 			uint32_t t = widx[k];
 			const double *un = &fun[t * 3u];
-			if (v3_dot(un, old_n) >= RTM_PN_CREASE_COS)
+			if (v3_dot(un, old_n) >= crease_cos)
 			{
 				acc[0] += fan[t * 3u + 0u];
 				acc[1] += fan[t * 3u + 1u];
@@ -6333,10 +6355,12 @@ static void rtm_interp_vert_bary(
 }
 
 /* mode: 0 = Crowd (1x FP32 polish), 1 = Mid (selective curved PN bisection),
- *       2 = Near (K=2 damped Vlachos PN), 3 = Hero (K=3 damped Vlachos PN) */
-static int rtm_subpart_pn_refine(struct rtm_subpart_d *sp, int mode, uint32_t max_tris)
+ *       2 = Near (K=2 damped Vlachos PN), 3 = Hero (K=3 damped Vlachos PN)
+ * crease_cos <= -1.0 uses default RTM_PN_CREASE_COS (cos 25 deg). */
+static int rtm_subpart_pn_refine_ex(struct rtm_subpart_d *sp, int mode, uint32_t max_tris, double crease_cos)
 {
 	uint32_t vc = sp->vcount, tc = sp->tcount;
+	double ccos = (crease_cos > -1.0) ? crease_cos : RTM_PN_CREASE_COS;
 	if (vc < 3u || tc < 1u) return 1;
 
 	/* Calibrate winding sign against vertex normals */
@@ -6356,7 +6380,7 @@ static int rtm_subpart_pn_refine(struct rtm_subpart_d *sp, int mode, uint32_t ma
 	double winding_sign = (w_acc < 0.0) ? -1.0 : 1.0;
 
 	if (mode <= 0)
-		return rtm_subpart_recompute_normals(sp, winding_sign);
+		return rtm_subpart_recompute_normals_ex(sp, winding_sign, ccos);
 
 	uint32_t *vw = (uint32_t *)malloc((size_t)vc * sizeof(uint32_t));
 	double *wpos = (double *)malloc((size_t)vc * 3u * sizeof(double));
@@ -6438,7 +6462,7 @@ static int rtm_subpart_pn_refine(struct rtm_subpart_d *sp, int mode, uint32_t ma
 		if (e->adj_count != 2u || e->tri0 == UINT32_MAX || e->tri1 == UINT32_MAX)
 			continue;
 		double dot_fn = v3_dot(&fun[e->tri0 * 3u], &fun[e->tri1 * 3u]);
-		if (dot_fn < RTM_PN_CREASE_COS)
+		if (dot_fn < ccos)
 			continue;
 		if (tbones[e->tri0][0] != tbones[e->tri1][0] ||
 			tbones[e->tri0][1] != tbones[e->tri1][1] ||
@@ -6453,8 +6477,8 @@ static int rtm_subpart_pn_refine(struct rtm_subpart_d *sp, int mode, uint32_t ma
 		};
 		if (v3_unit(n_ref) <= 1e-10) continue;
 		double n_lo[3], n_hi[3];
-		if (!rtm_pn_smooth_fan_normal(e->w_lo, e->tri0, e->tri1, n_ref, woff, widx, fan, fun, n_lo) ||
-			!rtm_pn_smooth_fan_normal(e->w_hi, e->tri0, e->tri1, n_ref, woff, widx, fan, fun, n_hi))
+		if (!rtm_pn_smooth_fan_normal(e->w_lo, e->tri0, e->tri1, n_ref, woff, widx, fan, fun, ccos, n_lo) ||
+			!rtm_pn_smooth_fan_normal(e->w_hi, e->tri0, e->tri1, n_ref, woff, widx, fan, fun, ccos, n_hi))
 			continue;
 
 		double dv[3];
@@ -6483,7 +6507,7 @@ static int rtm_subpart_pn_refine(struct rtm_subpart_d *sp, int mode, uint32_t ma
 	{
 		free(vw); free(wpos); free(wbone); free(fan); free(fun); free(tbones);
 		free(woff); free(widx); free(wcur); free(edges);
-		return rtm_subpart_recompute_normals(sp, winding_sign);
+		return rtm_subpart_recompute_normals_ex(sp, winding_sign, ccos);
 	}
 
 	int ok = 1;
@@ -6602,7 +6626,7 @@ static int rtm_subpart_pn_refine(struct rtm_subpart_d *sp, int mode, uint32_t ma
 		{
 			free(vw); free(wpos); free(wbone); free(fan); free(fun); free(tbones);
 			free(woff); free(widx); free(wcur); free(edges);
-			return rtm_subpart_recompute_normals(sp, winding_sign);
+			return rtm_subpart_recompute_normals_ex(sp, winding_sign, ccos);
 		}
 		uint32_t out_t = tc * (uint32_t)(K * K);
 		uint32_t est_v = vc + tc * (uint32_t)(3 * (K - 1) + ((K - 1) * (K - 2)) / 2);
@@ -6765,10 +6789,15 @@ pn_done:
 	{
 		rtm_subpart_free(sp);
 		*sp = dst;
-		return rtm_subpart_recompute_normals(sp, winding_sign);
+		return rtm_subpart_recompute_normals_ex(sp, winding_sign, ccos);
 	}
 	rtm_subpart_free(&dst);
 	return ok;
+}
+
+static int rtm_subpart_pn_refine(struct rtm_subpart_d *sp, int mode, uint32_t max_tris)
+{
+	return rtm_subpart_pn_refine_ex(sp, mode, max_tris, -2.0);
 }
 
 /* ---------- Pilot R4 Curved Smoked Visor & Elastomer Seal Attachment ---------- */
@@ -9201,17 +9230,25 @@ static void rtm_fp_apply_profile_dispatch(
 /* 64-bit double-precision hard-surface convex-edge beveling + rest-space profile refinement.
  * target_k == 0: 1x geometry + rest-space normal/curvature profile + orthonormal FP32 TBN.
  * target_k >= 2: selective circular-arc convex-edge beveling (K=2..4) with 16-pass watertight
- *                anti-fold group backoff + rest-space profile. */
-static int rtm_subpart_hard_surface_bevel(
+ *                anti-fold group backoff + rest-space profile.
+ * bevel_width_wu <= 0 uses FP weapon default (0.00135 wu); crease_cos <= -1 uses default (0.974). */
+static int rtm_subpart_hard_surface_bevel_ex(
 	struct rtm_subpart_d *sp,
 	int target_k,
 	uint32_t max_tris,
-	int normal_profile)
+	int normal_profile,
+	double bevel_width_wu,
+	double crease_cos,
+	int check_fp_env)
 {
 	uint32_t vc = sp->vcount, tc = sp->tcount;
+	double rad_cap = (bevel_width_wu > 1e-6) ? bevel_width_wu : 0.00135;
+	double shift_cap = (bevel_width_wu > 1e-6) ? (bevel_width_wu * 0.54) : 0.00072;
+	double band_cap = (bevel_width_wu > 1e-6) ? (bevel_width_wu * 1.30) : 0.00175;
+	double max_dot_fn = (crease_cos > -1.0) ? crease_cos : 0.974;
 	if (vc < 3u || tc < 1u) return 1;
 
-	if (target_k < 2 || !rtm_env_default_on("HALO_FP_BEVEL"))
+	if (target_k < 2 || (check_fp_env && !rtm_env_default_on("HALO_FP_BEVEL")))
 	{
 		rtm_fp_apply_profile_dispatch(sp->verts, vc, sp->tris, tc, NULL, tc, normal_profile);
 		return 1;
@@ -9298,7 +9335,7 @@ static int rtm_subpart_hard_surface_bevel(
 		if (v3_dot(fn0, fn0) < 0.5 || v3_dot(fn1, fn1) < 0.5)
 			continue;
 		double dot_fn = v3_dot(fn0, fn1);
-		if (dot_fn < -0.49 || dot_fn > 0.974)
+		if (dot_fn < -0.49 || dot_fn > max_dot_fn)
 			continue;
 
 		const double *pa = &wpos[e->w_lo * 3u];
@@ -9328,14 +9365,14 @@ static int rtm_subpart_hard_surface_bevel(
 		if (v3_unit(middle) <= 1e-8)
 			continue;
 
-		double rad = 0.00135;
+		double rad = rad_cap;
 		if (0.18 * alt < rad) rad = 0.18 * alt;
 		if (0.11 * elen < rad) rad = 0.11 * elen;
 		double half_cos = sqrt(0.5 * (1.0 + dot_fn));
 		if (half_cos < 0.15) half_cos = 0.15;
 		double sagitta = rad * (1.0 / half_cos - 1.0);
-		double shift_mag = (sagitta < 0.00072) ? sagitta : 0.00072;
-		double band = 0.00175;
+		double shift_mag = (sagitta < shift_cap) ? sagitta : shift_cap;
+		double band = band_cap;
 		if (0.36 * alt < band) band = 0.36 * alt;
 		if (band < 0.00014) band = 0.00014;
 
@@ -9647,6 +9684,112 @@ static int rtm_subpart_hard_surface_bevel(
 	return 1;
 }
 
+static int rtm_subpart_hard_surface_bevel(
+	struct rtm_subpart_d *sp,
+	int target_k,
+	uint32_t max_tris,
+	int normal_profile)
+{
+	return rtm_subpart_hard_surface_bevel_ex(sp, target_k, max_tris, normal_profile, 0.0, -2.0, 1);
+}
+
+/* Declarative generic relief operator (RT_RECIPE_GENERIC_RELIEF, e.g. rocks/boulders):
+ * 1) Crease-aware FP32 PN subdivision (driven by manifest pn_subdiv_mode/crease_angle_deg/pn_max_tris)
+ * 2) Deterministic 3-octave strata/chisel surface relief along welded normals, with open-border
+ *    pinning and 48-step orientation-preserving area backoff + smooth TBN re-orthogonalization. */
+static int rtm_subpart_generic_relief(
+	struct rtm_subpart_d *sp,
+	int mode,
+	uint32_t max_tris,
+	double crease_cos,
+	double relief_amp_wu)
+{
+	if (!rtm_subpart_pn_refine_ex(sp, mode, max_tris, crease_cos))
+		return 0;
+	if (mode <= 0 || relief_amp_wu <= 1e-6 || sp->vcount < 3u || sp->tcount < 1u)
+		return 1;
+
+	uint32_t vc = sp->vcount, tc = sp->tcount;
+	uint32_t *vw = (uint32_t *)malloc((size_t)vc * sizeof(uint32_t));
+	double *wpos = (double *)malloc((size_t)vc * 3u * sizeof(double));
+	int16_t *wbone = (int16_t *)malloc((size_t)vc * sizeof(int16_t));
+	if (!vw || !wpos || !wbone) { free(vw); free(wpos); free(wbone); return 1; }
+	int64_t nw = rtm_weld_pos_bone(sp->verts, vc, 2.5e-4, 1, vw, wpos, wbone);
+	if (nw <= 0) { free(vw); free(wpos); free(wbone); return 1; }
+
+	double *wnrm = (double *)calloc((size_t)nw * 3u, sizeof(double));
+	double *wmin_edge = (double *)malloc((size_t)nw * sizeof(double));
+	double *step_xyz = (double *)calloc((size_t)nw * 3u, sizeof(double));
+	uint8_t *open_w = (uint8_t *)calloc((size_t)nw, 1u);
+	struct rtm_jkl_edge *edges = (struct rtm_jkl_edge *)malloc((size_t)tc * 3u * sizeof(*edges));
+	if (!wnrm || !wmin_edge || !step_xyz || !open_w || !edges)
+	{
+		free(vw); free(wpos); free(wbone);
+		free(wnrm); free(wmin_edge); free(step_xyz); free(open_w); free(edges);
+		return 1;
+	}
+	for (int64_t w = 0; w < nw; w++) wmin_edge[w] = 1e6;
+
+	for (uint32_t i = 0; i < vc; i++)
+	{
+		uint32_t w = vw[i];
+		for (int d = 0; d < 3; d++) wnrm[w * 3u + d] += sp->verts[i].n[d];
+	}
+	uint32_t ec = 0u;
+	for (uint32_t t = 0; t < tc; t++)
+	{
+		uint32_t ws[3] = { vw[sp->tris[t * 3u + 0u]], vw[sp->tris[t * 3u + 1u]], vw[sp->tris[t * 3u + 2u]] };
+		for (int k = 0; k < 3; k++)
+		{
+			uint32_t a = ws[k], b = ws[(k + 1) % 3];
+			if (a == b) continue;
+			double dv[3];
+			v3_sub(&wpos[b * 3u], &wpos[a * 3u], dv);
+			double el = v3_len(dv);
+			if (el > 1e-6)
+			{
+				if (el < wmin_edge[a]) wmin_edge[a] = el;
+				if (el < wmin_edge[b]) wmin_edge[b] = el;
+			}
+			edges[ec].a = (a < b) ? a : b;
+			edges[ec].b = (a < b) ? b : a;
+			ec++;
+		}
+	}
+	qsort(edges, ec, sizeof(*edges), rtm_cmp_jkl_edge);
+	for (uint32_t idx = 0; idx < ec; )
+	{
+		uint32_t run = 1u;
+		while (idx + run < ec && edges[idx + run].a == edges[idx].a && edges[idx + run].b == edges[idx].b)
+			run++;
+		if (run != 2u) { open_w[edges[idx].a] = 1u; open_w[edges[idx].b] = 1u; }
+		idx += run;
+	}
+
+	for (int64_t w = 0; w < nw; w++)
+	{
+		if (open_w[w]) continue;
+		double *n = &wnrm[w * 3];
+		if (v3_unit(n) <= 1e-8) continue;
+		double x = wpos[w * 3 + 0], y = wpos[w * 3 + 1], z = wpos[w * 3 + 2];
+		/* Deterministic multi-octave rock strata + fracture ridges in bind/node WU */
+		double strata = sin(z * 11.5 + 0.65 * sin(x * 4.3 + y * 3.7));
+		double chisel = cos(x * 7.1 - y * 6.4 + z * 2.9) * sin(y * 8.3 + x * 3.1 - z * 4.1);
+		double fine   = sin(x * 19.7 + y * 17.3 - z * 15.1);
+		double h = 0.50 * strata + 0.35 * chisel + 0.15 * fine;
+		double max_disp = relief_amp_wu;
+		if (wmin_edge[w] < 1e5 && 0.28 * wmin_edge[w] < max_disp)
+			max_disp = 0.28 * wmin_edge[w];
+		double disp = h * max_disp;
+		for (int d = 0; d < 3; d++)
+			step_xyz[w * 3 + d] = n[d] * disp;
+	}
+	rtm_pel_apply_disp_and_normals(sp, vw, nw, step_xyz, 0.18, 0.72);
+	free(vw); free(wpos); free(wbone);
+	free(wnrm); free(wmin_edge); free(step_xyz); free(open_w); free(edges);
+	return 1;
+}
+
 /* ---------- Data-Driven Recipe Registry & Unified Builder ---------- */
 
 static const struct rt_refine_recipe_info g_rt_refine_recipes[RT_RECIPE_COUNT] =
@@ -9668,12 +9811,36 @@ static const struct rt_refine_recipe_info g_rt_refine_recipes[RT_RECIPE_COUNT] =
 	{ RT_RECIPE_FP_PISTOL,          "fp_pistol",          "weapons/pistol/fp/fp",                    "weapons/pistol/fp/shaders/",                     NULL,                                 "HALO_FP_BEVEL",           0, 0 },
 	{ RT_RECIPE_FP_SHOTGUN,         "fp_shotgun",         "weapons/shotgun/fp/fp",                   "weapons/shotgun/shaders/shotgun ",               NULL,                                 "HALO_FP_BEVEL",           0, 0 },
 	{ RT_RECIPE_FP_ROCKET_LAUNCHER, "fp_rocket_launcher", "weapons/rocket launcher/fp/fp",           "weapons/rocket launcher/shaders/rocket launcher ",NULL,                                "HALO_FP_BEVEL",           0, 0 },
-	{ RT_RECIPE_FP_CYBORG_HANDS,    "fp_cyborg_hands",    "characters/cyborg/fp/fp",                 "characters/cyborg/fp/shaders/",                  NULL,                                 "HALO_FP_BEVEL",           1, 0 }
+	{ RT_RECIPE_FP_CYBORG_HANDS,    "fp_cyborg_hands",    "characters/cyborg/fp/fp",                 "characters/cyborg/fp/shaders/",                  NULL,                                 "HALO_FP_BEVEL",           1, 0 },
+	{ RT_RECIPE_GENERIC_PN,         "generic_pn",         "",                                        "",                                               NULL,                                 "HALO_MODEL_TESSELLATION", 0, 0 },
+	{ RT_RECIPE_GENERIC_BEVEL,      "generic_bevel",      "",                                        "",                                               NULL,                                 "HALO_MODEL_TESSELLATION", 0, 0 },
+	{ RT_RECIPE_GENERIC_RELIEF,     "generic_relief",     "",                                        "",                                               NULL,                                 "HALO_MODEL_TESSELLATION", 0, 0 }
 };
+
+uint32_t rt_mesh_refine_tag_hash(const char *tag_path)
+{
+	uint32_t h = 2166136261u;
+	if (!tag_path || !tag_path[0])
+		return 0u;
+	while (*tag_path)
+	{
+		unsigned char c = (unsigned char)*tag_path++;
+		if (c == '\\') c = '/';
+		else if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+		h ^= (uint32_t)c;
+		h *= 16777619u;
+	}
+	return h;
+}
 
 static int rtm_recipe_is_fp_weapon(int rid)
 {
 	return (rid >= RT_RECIPE_FP_SNIPER && rid <= RT_RECIPE_FP_ROCKET_LAUNCHER);
+}
+
+static int rtm_recipe_is_generic(int rid)
+{
+	return (rid == RT_RECIPE_GENERIC_PN || rid == RT_RECIPE_GENERIC_BEVEL || rid == RT_RECIPE_GENERIC_RELIEF);
 }
 
 int rt_mesh_refine_recipe_count(void)
@@ -9692,15 +9859,16 @@ const struct rt_handoff_asset_record *rt_mesh_refine_handoff_for_recipe(int reci
 {
 	const struct rt_refine_recipe_info *info = rt_mesh_refine_recipe_info(recipe_id);
 	if (!info) return NULL;
-	const struct rt_handoff_asset_record *ha = rtm_handoff_find_by_tag(info->model_tag);
-	if (!ha)
-		ha = rtm_handoff_find_by_recipe((uint32_t)recipe_id);
-	return ha;
+	if (info->model_tag && info->model_tag[0])
+	{
+		const struct rt_handoff_asset_record *ha = rtm_handoff_find_by_tag(info->model_tag);
+		if (ha) return ha;
+	}
+	return rtm_handoff_find_by_recipe((uint32_t)recipe_id);
 }
 
-static int rtm_recipe_is_campaign_only(int recipe_id)
+static int rtm_asset_is_campaign_only(const struct rt_handoff_asset_record *ha, int recipe_id)
 {
-	const struct rt_handoff_asset_record *ha = rt_mesh_refine_handoff_for_recipe(recipe_id);
 	if (ha)
 		return (ha->flags & RT_HANDOFF_ASSET_CAMPAIGN_ONLY) != 0u;
 	const struct rt_refine_recipe_info *info = rt_mesh_refine_recipe_info(recipe_id);
@@ -9725,6 +9893,18 @@ int rt_mesh_refine_recipe_enabled(int recipe_id)
 	return rtm_env_default_on(info->env_toggle);
 }
 
+static int rtm_asset_enabled(const struct rt_handoff_asset_record *ha, int recipe_id)
+{
+	if (!rt_mesh_refine_enabled()) return 0;
+	if (rtm_recipe_is_generic(recipe_id))
+	{
+		if (ha && ha->env_toggle[0])
+			return rtm_env_default_on(ha->env_toggle);
+		return rtm_env_default_on("HALO_MODEL_TESSELLATION");
+	}
+	return rt_mesh_refine_recipe_enabled(recipe_id);
+}
+
 static int rtm_shader_skip_generic(const char *sname)
 {
 	static const char *const skip_words[] = {
@@ -9738,6 +9918,96 @@ static int rtm_shader_skip_generic(const char *sname)
 	for (size_t i = 0; i < sizeof(skip_words) / sizeof(skip_words[0]); i++)
 		if (strstr(folded, skip_words[i])) return 1;
 	return 0;
+}
+
+static int rtm_shader_skip_generic_decl(const char *sname)
+{
+	static const char *const extra_skip[] = {
+		"damaged", "burned", "destroyed", "beam", "tractor", "shield"
+	};
+	if (rtm_shader_skip_generic(sname)) return 1;
+	char folded[256];
+	rtm_fold_path(sname, folded, sizeof(folded));
+	for (size_t i = 0; i < sizeof(extra_skip) / sizeof(extra_skip[0]); i++)
+		if (strstr(folded, extra_skip[i])) return 1;
+	return 0;
+}
+
+/* Empirically verified across all 24 retail Halo CE maps: shaders whose DXT1/3/5
+ * base_map actually contains alpha-test cutout blocks (must remain in geometry 1
+ * [opaque_count .. tri_count) so RT rays & OMM evaluate alpha-test cleanly). */
+static int rtm_shader_needs_alpha_test(const char *sname)
+{
+	static const char *const cutout_words[] = {
+		"teeth", "spikes", "tentacles", "damaged", "marine_helmet", "_hud",
+		"jackal head", "jackal eyes", "bay_cargo_net", "bay_floor", "pelican_bay",
+		"chain gun", "leaves", "leaf", "bough", "pine tree", "snowpine_leaf",
+		"plant ", "plant_yellow", "broadleaf", "fern", "vines", "bush", "lilypad",
+		"stump", "ammo", "powerup ", "decal", "c_metal", "rack mount", "halo_closeup",
+		"glass", "window", "windshield", "glow", "lights", "frag light", "lens",
+		"flare", "screen", "display", "numbers", "compass", "icons", "reticle",
+		"meter", "shield", "beam", "thruster", "blur", "belt"
+	};
+	if (!sname || !sname[0]) return 1;
+	char folded[256];
+	rtm_fold_path(sname, folded, sizeof(folded));
+	for (size_t i = 0; i < sizeof(cutout_words) / sizeof(cutout_words[0]); i++)
+		if (strstr(folded, cutout_words[i])) return 1;
+	return 0;
+}
+
+/* Classify whether a material subpart is truly transparent (sgla/schi/sotr/smet)
+ * and whether it belongs in the fast opaque bucket [0 .. out->opaque_count). */
+static void rtm_classify_subpart_opacity(
+	const struct rt_refine_skinned_input *in,
+	uint16_t mat_id,
+	const char *sname,
+	int orig_opaque,
+	int *out_is_transparent,
+	int *out_dst_opaque)
+{
+	if (orig_opaque)
+	{
+		*out_is_transparent = 0;
+		*out_dst_opaque = 1;
+		return;
+	}
+	if (in->material_flags_fn)
+	{
+		uint32_t kind = 0u, flags = 0u;
+		if (in->material_flags_fn((uint32_t)mat_id, &kind, &flags, in->material_flags_user))
+		{
+			/* XGPU_WORLD_RT_MATERIAL_TRANSPARENT = 4u, TWO_SIDED = 2u, ALPHA_TESTED = 1u;
+			 * kind: 3=senv, 4=soso, 5=sotr, 6=schi, 7=swat, 8=sgla, 9=smet */
+			if ((flags & 4u) != 0u || kind >= 5u)
+			{
+				*out_is_transparent = 1;
+				*out_dst_opaque = 0;
+				return;
+			}
+			*out_is_transparent = 0;
+			if (((flags & 2u) != 0u && (flags & 1u) != 0u) || rtm_shader_needs_alpha_test(sname))
+				*out_dst_opaque = 0;
+			else
+				*out_dst_opaque = 1;
+			return;
+		}
+	}
+	/* Standalone callers without material_flags_fn:
+	 * - When opaque_count == 0 (real world_rt_game.c soso where not_alpha_tested == 0),
+	 *   treat non-transparent soso parts as solid and promote non-cutouts to opaque.
+	 * - When opaque_count > 0 (synthetic harnesses that pre-split opaque vs transparent),
+	 *   preserve the caller's [opaque_count .. triangle_count) partition untouched. */
+	if (in->opaque_count == 0u)
+	{
+		*out_is_transparent = 0;
+		*out_dst_opaque = rtm_shader_needs_alpha_test(sname) ? 0 : 1;
+	}
+	else
+	{
+		*out_is_transparent = 1;
+		*out_dst_opaque = 0;
+	}
 }
 
 static uint32_t rtm_collect_distinct_mats(
@@ -9759,36 +10029,93 @@ static uint32_t rtm_collect_distinct_mats(
 	return n;
 }
 
-int rt_mesh_refine_match_recipe(const struct rt_refine_skinned_input *in)
+const struct rt_handoff_asset_record *rt_mesh_refine_match_asset(
+	const struct rt_refine_skinned_input *in,
+	int *out_recipe_id)
 {
-	if (!in || !in->tri_materials || !in->triangle_count || !in->material_name_fn)
-		return RT_RECIPE_NONE;
-	uint32_t opaque_in = (in->opaque_count <= in->triangle_count) ? in->opaque_count : in->triangle_count;
-	uint16_t mats[64], op_mats[64];
-	uint32_t nmat = rtm_collect_distinct_mats(in->tri_materials, 0u, in->triangle_count, mats);
-	uint32_t nop_mat = rtm_collect_distinct_mats(in->tri_materials, 0u, opaque_in, op_mats);
+	if (out_recipe_id) *out_recipe_id = RT_RECIPE_NONE;
+	if (!in || !in->tri_materials || !in->triangle_count)
+		return NULL;
+
 	int is_skinned = (in->skin_words != NULL && in->node_count > 0u);
 
-	/* Check most specific prefixes first (marine_armored before marine_field!) */
-	for (int rid = RT_RECIPE_MARINE_ARMORED; rid < RT_RECIPE_COUNT; rid++)
+	/* 1. Exact model_tag_hash match (Wave 22A world_rt.c header metadata) */
+	if (in->has_mesh_meta && in->model_tag_hash != 0u)
+	{
+		for (int rid = RT_RECIPE_MARINE_ARMORED; rid < RT_RECIPE_GENERIC_PN; rid++)
+		{
+			const struct rt_refine_recipe_info *info = &g_rt_refine_recipes[rid];
+			if (!info->model_tag || !info->model_tag[0]) continue;
+			if (rt_mesh_refine_tag_hash(info->model_tag) != in->model_tag_hash)
+				continue;
+			int is_fp_wep = rtm_recipe_is_fp_weapon(rid);
+			if (!is_fp_wep)
+			{
+				if (info->requires_skinned && !is_skinned) continue;
+				if (!info->requires_skinned && is_skinned) continue;
+			}
+			if (out_recipe_id) *out_recipe_id = rid;
+			return rt_mesh_refine_handoff_for_recipe(rid);
+		}
+		uint32_t acnt = rtm_handoff_asset_count();
+		for (uint32_t ai = 0u; ai < acnt; ai++)
+		{
+			const struct rt_handoff_asset_record *ha = rtm_handoff_asset_at(ai);
+			if (!ha || !rtm_recipe_is_generic((int)ha->recipe_kind)) continue;
+			size_t tlen = strlen(ha->tag_path);
+			if (tlen == 0u || ha->tag_path[tlen - 1u] == '/') continue;
+			if (rt_mesh_refine_tag_hash(ha->tag_path) == in->model_tag_hash)
+			{
+				if ((ha->flags & RT_HANDOFF_ASSET_REQUIRES_SKINNED) != 0u && !is_skinned)
+					continue;
+				if (out_recipe_id) *out_recipe_id = (int)ha->recipe_kind;
+				return ha;
+			}
+		}
+	}
+
+	if (!in->material_name_fn)
+		return NULL;
+
+	/* Collect distinct non-transparent materials across the ENTIRE mesh
+	 * (do NOT restrict to [0 .. opaque_count), because Halo soso models have
+	 * not_alpha_tested == 0 and arrive with opaque_count == 0!). */
+	uint16_t mats[64], solid_mats[64];
+	uint32_t nmat = rtm_collect_distinct_mats(in->tri_materials, 0u, in->triangle_count, mats);
+	uint32_t nsolid = 0u;
+	uint32_t opaque_in = (in->opaque_count <= in->triangle_count) ? in->opaque_count : in->triangle_count;
+	for (uint32_t k = 0u; k < nmat; k++)
+	{
+		uint16_t m = mats[k];
+		int orig_op = 0;
+		for (uint32_t t = 0u; t < opaque_in; t++)
+			if (in->tri_materials[t] == m) { orig_op = 1; break; }
+		const char *nm = in->material_name_fn((uint32_t)m, in->material_name_user);
+		int is_trans = 0, dst_op = 0;
+		rtm_classify_subpart_opacity(in, m, nm, orig_op, &is_trans, &dst_op);
+		if (!is_trans && nsolid < 64u)
+			solid_mats[nsolid++] = m;
+	}
+
+	/* 2. Bespoke recipe shader-prefix match (specific prefixes first!) */
+	for (int rid = RT_RECIPE_MARINE_ARMORED; rid < RT_RECIPE_GENERIC_PN; rid++)
 	{
 		const struct rt_refine_recipe_info *info = &g_rt_refine_recipes[rid];
 		int is_fp_wep = rtm_recipe_is_fp_weapon(rid);
 		if (is_fp_wep)
 		{
-			/* FP weapons arrive per-node rigid from world_rt.c, or whole-model skinned in tests.
-			 * Require at least one opaque triangle so transparent-only HUD/display nodes and
-			 * flying Needler crystal projectiles (opaque_count == 0) are never matched. */
-			if (nop_mat == 0u) continue;
+			/* When exact metadata is present, never match 3P world weapon pickups as FP */
+			if (in->has_mesh_meta && !in->is_fp_model) continue;
+			if (nsolid == 0u) continue;
 		}
 		else
 		{
 			if (info->requires_skinned && !is_skinned) continue;
 			if (!info->requires_skinned && is_skinned) continue;
 		}
-		const uint16_t *scan_mats = is_fp_wep ? op_mats : mats;
-		uint32_t scan_cnt = is_fp_wep ? nop_mat : nmat;
-		for (uint32_t k = 0; k < scan_cnt; k++)
+		const uint16_t *scan_mats = is_fp_wep ? solid_mats : mats;
+		uint32_t scan_cnt = is_fp_wep ? nsolid : nmat;
+		for (uint32_t k = 0u; k < scan_cnt; k++)
 		{
 			const char *nm = in->material_name_fn((uint32_t)scan_mats[k], in->material_name_user);
 			if (!nm || !nm[0]) continue;
@@ -9799,24 +10126,83 @@ int rt_mesh_refine_match_recipe(const struct rt_refine_skinned_input *in)
 					continue;
 				if (is_fp_wep)
 				{
-					/* Exclude 3P low-detail LOD card shaders so distant pickups stay stock */
-					if (rtm_str_contains_ci(nm, " lod") || rtm_str_contains_ci(nm, "_card"))
+					/* Exclude 3P low-detail LOD card shaders & pure HUD/display nodes */
+					if (rtm_str_contains_ci(nm, " lod") || rtm_str_contains_ci(nm, "_card") ||
+						rtm_str_contains_ci(nm, "numbers") || rtm_str_contains_ci(nm, "compass") ||
+						rtm_str_contains_ci(nm, "reticle") || rtm_str_contains_ci(nm, "icons"))
 						continue;
 				}
-				return rid;
+				if (out_recipe_id) *out_recipe_id = rid;
+				return rt_mesh_refine_handoff_for_recipe(rid);
 			}
 		}
 	}
-	return RT_RECIPE_NONE;
+
+	/* 3. Declarative generic manifest assets (Covenant vehicles, Scorpion, rocks, flora, props, pickups, frag) */
+	uint32_t acnt = rtm_handoff_asset_count();
+	for (uint32_t ai = 0u; ai < acnt; ai++)
+	{
+		const struct rt_handoff_asset_record *ha = rtm_handoff_asset_at(ai);
+		if (!ha || !rtm_recipe_is_generic((int)ha->recipe_kind)) continue;
+		if ((ha->flags & RT_HANDOFF_ASSET_REQUIRES_SKINNED) != 0u && !is_skinned)
+			continue;
+		if (!ha->shader_prefix[0] && !ha->shader_prefix_alt[0])
+			continue;
+		for (uint32_t k = 0u; k < nsolid; k++)
+		{
+			const char *nm = in->material_name_fn((uint32_t)solid_mats[k], in->material_name_user);
+			if (!nm || !nm[0]) continue;
+			if (rtm_str_contains_ci(nm, "/effects/") || rtm_str_contains_ci(nm, "/projectiles/"))
+				continue;
+			if ((ha->shader_prefix[0] && rtm_str_prefix_ci(nm, ha->shader_prefix)) ||
+				(ha->shader_prefix_alt[0] && rtm_str_prefix_ci(nm, ha->shader_prefix_alt)))
+			{
+				if (out_recipe_id) *out_recipe_id = (int)ha->recipe_kind;
+				return ha;
+			}
+		}
+	}
+	return NULL;
 }
 
-/* Classify stock triangle count into Near (0), Mid (1), Crowd (2), or -1 (keep stock Far).
- * Queries rt_handoff_manifest for compiled per-tier stock_min_tris thresholds so handoff.json
- * and HALO_HANDOFF_DIR overrides drive LOD budgets directly without editing C. */
-static int rtm_classify_recipe_tier(int recipe_id, const struct rt_refine_skinned_input *in)
+int rt_mesh_refine_match_recipe(const struct rt_refine_skinned_input *in)
 {
-	uint32_t tc = in->triangle_count;
-	const struct rt_handoff_asset_record *ha = rt_mesh_refine_handoff_for_recipe(recipe_id);
+	int rid = RT_RECIPE_NONE;
+	(void)rt_mesh_refine_match_asset(in, &rid);
+	return rid;
+}
+
+/* Classify incoming mesh into Near (0), Mid (1), Crowd (2), or -1 (keep stock Far).
+ * Wave 22A: Uses exact world_rt.c lod_tier when header metadata is present (immune to
+ * per-node rigid sub-mesh splitting!), and whole_model_tris / triangle_count fallback
+ * for legacy .rt2 streams and standalone tests. */
+static int rtm_classify_asset_tier(
+	const struct rt_handoff_asset_record *ha,
+	int recipe_id,
+	const struct rt_refine_skinned_input *in)
+{
+	if (in->has_mesh_meta && in->lod_tier >= 0)
+	{
+		int lt = in->lod_tier;
+		if (ha)
+		{
+			if (lt == 0 && (ha->lods[RT_REFINE_TIER_NEAR].flags & RT_HANDOFF_LOD_ENABLED) != 0u)
+				return RT_REFINE_TIER_NEAR;
+			if (lt <= 1 && (ha->lods[RT_REFINE_TIER_MID].flags & RT_HANDOFF_LOD_ENABLED) != 0u)
+				return RT_REFINE_TIER_MID;
+			if (lt <= 2 && (ha->lods[RT_REFINE_TIER_CROWD].flags & RT_HANDOFF_LOD_ENABLED) != 0u)
+				return RT_REFINE_TIER_CROWD;
+			if ((ha->flags & RT_HANDOFF_ASSET_FALLBACK_CROWD) != 0u)
+				return RT_REFINE_TIER_CROWD;
+			return -1;
+		}
+		if (lt <= 2) return lt;
+		return -1;
+	}
+
+	uint32_t tc = (in->whole_model_tris > in->triangle_count) ? in->whole_model_tris : in->triangle_count;
+	if (!ha && !rtm_recipe_is_generic(recipe_id))
+		ha = rt_mesh_refine_handoff_for_recipe(recipe_id);
 	if (ha)
 	{
 		if ((ha->lods[RT_REFINE_TIER_NEAR].flags & RT_HANDOFF_LOD_ENABLED) != 0u &&
@@ -9863,7 +10249,6 @@ static int rtm_classify_recipe_tier(int recipe_id, const struct rt_refine_skinne
 		return RT_REFINE_TIER_CROWD;
 	case RT_RECIPE_PELICAN:
 		if (tc >= 2600u) return RT_REFINE_TIER_NEAR;
-		if (tc >= 1100u) return RT_REFINE_TIER_MID;
 		if (tc >= 250u)  return RT_REFINE_TIER_MID;
 		return RT_REFINE_TIER_CROWD;
 	case RT_RECIPE_FP_SNIPER:
@@ -9903,12 +10288,23 @@ static int rtm_classify_recipe_tier(int recipe_id, const struct rt_refine_skinne
 		if (tc >= 600u)  return RT_REFINE_TIER_MID;
 		return RT_REFINE_TIER_CROWD;
 	default:
-		return -1;
+		return RT_REFINE_TIER_NEAR;
 	}
 }
 
-int rt_mesh_refine_build_recipe(
+struct rtm_subpart_entry
+{
+	uint16_t mat_id;
+	uint32_t tb;
+	uint32_t te;
+	int      orig_opaque;
+	int      is_transparent;
+	int      dst_opaque;
+};
+
+static int rtm_build_recipe_internal(
 	int recipe_id,
+	const struct rt_handoff_asset_record *ha,
 	int tier,
 	const struct rt_refine_skinned_input *in,
 	struct rt_refine_upgrade *out)
@@ -9920,20 +10316,23 @@ int rt_mesh_refine_build_recipe(
 	if (!info || recipe_id == RT_RECIPE_CHIEF_R15)
 		return 0;
 
-	const struct rt_handoff_asset_record *ha = rt_mesh_refine_handoff_for_recipe(recipe_id);
+	if (!ha && !rtm_recipe_is_generic(recipe_id))
+		ha = rt_mesh_refine_handoff_for_recipe(recipe_id);
 	const struct rt_handoff_lod_tier *ha_lod =
 		(ha && tier >= 0 && tier < (int)RT_HANDOFF_LOD_TIERS) ? &ha->lods[tier] : NULL;
 	uint32_t opaque_in = (in->opaque_count <= in->triangle_count) ? in->opaque_count : in->triangle_count;
 	int is_skinned = (in->skin_words != NULL && in->node_count > 0u && in->node_count <= 64u);
-	if (info->requires_skinned && !is_skinned)
+	int requires_skinned = ha ? ((ha->flags & RT_HANDOFF_ASSET_REQUIRES_SKINNED) != 0u) : info->requires_skinned;
+	if (requires_skinned && !is_skinned)
 		return 0;
 
 	memset(out, 0, sizeof(*out));
 	rt_refine_mesh_init(&out->mesh);
 	out->mesh_id = in->mesh_id;
 	out->recipe_id = recipe_id;
-	out->recipe_name = info->name;
+	out->recipe_name = (ha && ha->asset_id[0] && rtm_recipe_is_generic(recipe_id)) ? ha->asset_id : info->name;
 	out->lod = tier;
+	out->node_index = in->has_mesh_meta ? in->node_index : -1;
 	out->skinned = is_skinned;
 	out->old_tris = in->triangle_count;
 	out->min_area_ratio = 1.0;
@@ -9943,21 +10342,46 @@ int rt_mesh_refine_build_recipe(
 		memcpy(out->inverses, in->inverses, (size_t)in->node_count * 12u * sizeof(float));
 	}
 
+	/* Gather all distinct (mat_id, orig_opaque) subparts and classify destination
+	 * opacity bucket (opaque vs alpha-tested/transparent) independently of Halo's
+	 * default not_alpha_tested==0 flag on solid shader_model tags. */
+	struct rtm_subpart_entry entries[128];
+	uint32_t entry_count = 0u;
+	for (int src_pass = 0; src_pass < 2; src_pass++)
+	{
+		uint32_t tb = (src_pass == 0) ? 0u : opaque_in;
+		uint32_t te = (src_pass == 0) ? opaque_in : in->triangle_count;
+		if (tb >= te) continue;
+		uint16_t mats[64];
+		uint32_t nmat = rtm_collect_distinct_mats(in->tri_materials, tb, te, mats);
+		for (uint32_t mi = 0u; mi < nmat && entry_count < 128u; mi++)
+		{
+			uint16_t mat_id = mats[mi];
+			const char *sname = in->material_name_fn ? in->material_name_fn((uint32_t)mat_id, in->material_name_user) : "";
+			if (!sname) sname = "";
+			struct rtm_subpart_entry *e = &entries[entry_count++];
+			e->mat_id = mat_id;
+			e->tb = tb;
+			e->te = te;
+			e->orig_opaque = (src_pass == 0);
+			rtm_classify_subpart_opacity(in, mat_id, sname, e->orig_opaque, &e->is_transparent, &e->dst_opaque);
+		}
+	}
+
 	uint16_t pilot_body_mat = 0xFFFFu;
 	int pilot_already_has_visor_glass = 0;
 
-	/* Pass 0: opaque triangles [0 .. opaque_in), Pass 1: non-opaque [opaque_in .. triangle_count) */
-	for (int pass = 0; pass < 2; pass++)
+	/* Output Pass 0: opaque subparts -> record out->opaque_count
+	 * Output Pass 1: alpha-tested cutouts & transparent subparts */
+	for (int dst_pass = 0; dst_pass < 2; dst_pass++)
 	{
-		uint32_t tb = (pass == 0) ? 0u : opaque_in;
-		uint32_t te = (pass == 0) ? opaque_in : in->triangle_count;
-		int is_opaque = (pass == 0);
-		uint16_t mats[64];
-		uint32_t nmat = rtm_collect_distinct_mats(in->tri_materials, tb, te, mats);
-
-		for (uint32_t mi = 0; mi < nmat; mi++)
+		int want_opaque = (dst_pass == 0);
+		for (uint32_t ei = 0u; ei < entry_count; ei++)
 		{
-			uint16_t mat_id = mats[mi];
+			const struct rtm_subpart_entry *e = &entries[ei];
+			if (e->dst_opaque != want_opaque)
+				continue;
+			uint16_t mat_id = e->mat_id;
 			const char *sname = in->material_name_fn ? in->material_name_fn((uint32_t)mat_id, in->material_name_user) : "";
 			if (!sname) sname = "";
 
@@ -9970,15 +10394,17 @@ int rt_mesh_refine_build_recipe(
 			}
 
 			struct rtm_subpart_d sp;
-			if (!rtm_extract_subpart_range(in, tb, te, mat_id, is_opaque, &sp))
+			if (!rtm_extract_subpart_range(in, e->tb, e->te, mat_id, e->dst_opaque, &sp))
 				continue;
 
+			int solid_surface = !e->is_transparent;
 			int ref_ok = 1;
+
 			if (recipe_id == RT_RECIPE_MARINE_ARMORED ||
 				recipe_id == RT_RECIPE_MARINE_FIELD ||
 				recipe_id == RT_RECIPE_CREWMAN)
 			{
-				if (is_opaque && !rtm_shader_skip_generic(sname))
+				if (solid_surface && !rtm_shader_skip_generic(sname))
 				{
 					int pn_mode = ha_lod ? (int)ha_lod->pn_subdiv_mode : ((tier <= 0) ? 2 : ((tier == 1) ? 1 : 0));
 					uint32_t pn_max = (ha_lod && ha_lod->pn_max_tris > 0u) ? ha_lod->pn_max_tris : 16000u;
@@ -9987,7 +10413,7 @@ int rt_mesh_refine_build_recipe(
 			}
 			else if (recipe_id == RT_RECIPE_PILOT)
 			{
-				if (is_opaque && !rtm_shader_skip_generic(sname) && rtm_env_default_on("HALO_MODEL_TESSELLATION"))
+				if (solid_surface && !rtm_shader_skip_generic(sname) && rtm_env_default_on("HALO_MODEL_TESSELLATION"))
 				{
 					int pn_mode = ha_lod ? (int)ha_lod->pn_subdiv_mode : ((tier <= 0) ? 2 : ((tier == 1) ? 1 : 0));
 					uint32_t pn_max = (ha_lod && ha_lod->pn_max_tris > 0u) ? ha_lod->pn_max_tris : 16000u;
@@ -10002,7 +10428,6 @@ int rt_mesh_refine_build_recipe(
 				else if (jrole == RTM_JACKAL_HEAD || jrole == RTM_JACKAL_EYES || jrole == RTM_JACKAL_ARMS)
 				{
 					ref_ok = rtm_jackal_refine_opaque(&sp, jrole);
-					/* On Near tier, also smoothly subdivide curved head/arms for monotonic Near > Mid > Crowd */
 					int pn_mode = ha_lod ? (int)ha_lod->pn_subdiv_mode : ((tier <= 0) ? 1 : 0);
 					uint32_t pn_max = (ha_lod && ha_lod->pn_max_tris > 0u) ? ha_lod->pn_max_tris : 12000u;
 					if (ref_ok && pn_mode > 0 && (jrole == RTM_JACKAL_HEAD || jrole == RTM_JACKAL_ARMS))
@@ -10011,9 +10436,9 @@ int rt_mesh_refine_build_recipe(
 			}
 			else if (recipe_id == RT_RECIPE_WARTHOG)
 			{
-				if (is_opaque && rtm_str_contains_ci(sname, "warthog") && rtm_str_contains_ci(sname, "hull"))
+				if (solid_surface && rtm_str_contains_ci(sname, "warthog") && rtm_str_contains_ci(sname, "hull"))
 					ref_ok = rtm_warthog_refine_hull(&sp, tier);
-				else if (is_opaque && !rtm_shader_skip_generic(sname) && rtm_env_default_on("HALO_MODEL_TESSELLATION"))
+				else if (solid_surface && !rtm_shader_skip_generic(sname) && rtm_env_default_on("HALO_MODEL_TESSELLATION"))
 				{
 					int pn_mode = ha_lod ? (int)ha_lod->pn_subdiv_mode : ((tier <= 0) ? 2 : ((tier == 1) ? 1 : 0));
 					uint32_t pn_max = (ha_lod && ha_lod->pn_max_tris > 0u) ? ha_lod->pn_max_tris : 12000u;
@@ -10023,14 +10448,14 @@ int rt_mesh_refine_build_recipe(
 			else if (recipe_id == RT_RECIPE_PELICAN)
 			{
 				int prole = rtm_pelican_classify_shader(sname);
-				if (is_opaque && prole != RTM_PEL_NONE)
+				if (solid_surface && prole != RTM_PEL_NONE)
 					ref_ok = rtm_pelican_refine_subpart(&sp, prole, tier);
 			}
 			else if (recipe_id == RT_RECIPE_FP_PLASMA_RIFLE ||
 				recipe_id == RT_RECIPE_FP_PLASMA_PISTOL ||
 				recipe_id == RT_RECIPE_FP_NEEDLER)
 			{
-				if (is_opaque && !rtm_shader_skip_generic(sname) &&
+				if (solid_surface && !rtm_shader_skip_generic(sname) &&
 					!rtm_str_contains_ci(sname, "gauge") &&
 					rtm_env_default_on("HALO_MODEL_TESSELLATION"))
 				{
@@ -10045,7 +10470,7 @@ int rt_mesh_refine_build_recipe(
 				recipe_id == RT_RECIPE_FP_SNIPER ||
 				recipe_id == RT_RECIPE_FP_ROCKET_LAUNCHER)
 			{
-				if (is_opaque && !rtm_shader_skip_generic(sname) && !rtm_str_contains_ci(sname, "gauge"))
+				if (solid_surface && !rtm_shader_skip_generic(sname) && !rtm_str_contains_ci(sname, "gauge"))
 				{
 					int bev_k = (tier <= 0) ? 4 : ((tier == 1) ? 2 : 0);
 					uint32_t max_t = (ha_lod && ha_lod->pn_max_tris > 0u) ? ha_lod->pn_max_tris : 11000u;
@@ -10067,7 +10492,7 @@ int rt_mesh_refine_build_recipe(
 			}
 			else if (recipe_id == RT_RECIPE_FP_CYBORG_HANDS)
 			{
-				if (is_opaque && !rtm_shader_skip_generic(sname))
+				if (solid_surface && !rtm_shader_skip_generic(sname))
 				{
 					if (rtm_str_contains_ci(sname, "rubber"))
 					{
@@ -10086,6 +10511,39 @@ int rt_mesh_refine_build_recipe(
 					}
 				}
 			}
+			else if (rtm_recipe_is_generic(recipe_id))
+			{
+				/* Declarative generic mesh operator driven directly by rt_handoff_manifest:
+				 * skips transparent parts, damaged/decal/tread shaders, and alpha-tested foliage cards. */
+				int is_foliage_card = (ha && ha->category == RT_HANDOFF_CAT_SCENERY && !e->dst_opaque);
+				if (solid_surface && !is_foliage_card && !rtm_shader_skip_generic_decl(sname))
+				{
+					double crease_cos = (ha_lod && ha_lod->crease_angle_deg > 0.0f)
+						? cos((double)ha_lod->crease_angle_deg * RT_REFINE_PI / 180.0) : -2.0;
+					uint32_t max_t = (ha_lod && ha_lod->pn_max_tris > 0u) ? ha_lod->pn_max_tris : 12000u;
+					double width_or_amp = (ha_lod && ha_lod->max_error_wu > 0.0f)
+						? (double)ha_lod->max_error_wu : 0.0;
+					if (recipe_id == RT_RECIPE_GENERIC_PN)
+					{
+						int pn_mode = ha_lod ? (int)ha_lod->pn_subdiv_mode : ((tier <= 0) ? 2 : ((tier == 1) ? 1 : 0));
+						ref_ok = rtm_subpart_pn_refine_ex(&sp, pn_mode, max_t, crease_cos);
+					}
+					else if (recipe_id == RT_RECIPE_GENERIC_BEVEL)
+					{
+						int bev_k = ha_lod ? (int)ha_lod->pn_subdiv_mode : ((tier <= 0) ? 4 : ((tier == 1) ? 2 : 0));
+						if (bev_k < 2)
+							ref_ok = rtm_subpart_pn_refine_ex(&sp, 0, 0u, crease_cos);
+						else
+							ref_ok = rtm_subpart_hard_surface_bevel_ex(&sp, bev_k, max_t, RTM_FP_PROF_NONE,
+								width_or_amp, crease_cos, 0);
+					}
+					else if (recipe_id == RT_RECIPE_GENERIC_RELIEF)
+					{
+						int pn_mode = ha_lod ? (int)ha_lod->pn_subdiv_mode : ((tier <= 0) ? 2 : ((tier == 1) ? 1 : 0));
+						ref_ok = rtm_subpart_generic_relief(&sp, pn_mode, max_t, crease_cos, width_or_amp);
+					}
+				}
+			}
 
 			if (!ref_ok || !rtm_append_subpart_to_mesh(&out->mesh, &sp, RT_REFINE_WINDING_CCW))
 			{
@@ -10097,7 +10555,7 @@ int rt_mesh_refine_build_recipe(
 		}
 
 		/* Append opaque Pilot R4 visor elastomer rim BEFORE recording opaque_count */
-		if (pass == 0 && recipe_id == RT_RECIPE_PILOT &&
+		if (dst_pass == 0 && recipe_id == RT_RECIPE_PILOT &&
 			rtm_env_default_on("HALO_MODEL_ATTACHMENTS") &&
 			pilot_body_mat != 0xFFFFu && !pilot_already_has_visor_glass)
 		{
@@ -10112,11 +10570,11 @@ int rt_mesh_refine_build_recipe(
 			}
 		}
 
-		if (pass == 0)
+		if (dst_pass == 0)
 			out->opaque_count = out->mesh.tcount;
 
 		/* Append transparent Pilot R4 smoked optical glass pane AFTER opaque_count */
-		if (pass == 1 && recipe_id == RT_RECIPE_PILOT &&
+		if (dst_pass == 1 && recipe_id == RT_RECIPE_PILOT &&
 			rtm_env_default_on("HALO_MODEL_ATTACHMENTS") &&
 			pilot_body_mat != 0xFFFFu && !pilot_already_has_visor_glass)
 		{
@@ -10143,6 +10601,25 @@ int rt_mesh_refine_build_recipe(
 	return 1;
 }
 
+int rt_mesh_refine_build_recipe(
+	int recipe_id,
+	int tier,
+	const struct rt_refine_skinned_input *in,
+	struct rt_refine_upgrade *out)
+{
+	return rtm_build_recipe_internal(recipe_id, NULL, tier, in, out);
+}
+
+int rt_mesh_refine_build_asset(
+	const struct rt_handoff_asset_record *asset,
+	int tier,
+	const struct rt_refine_skinned_input *in,
+	struct rt_refine_upgrade *out)
+{
+	if (!asset) return 0;
+	return rtm_build_recipe_internal((int)asset->recipe_kind, asset, tier, in, out);
+}
+
 /* ---------- Preload Pending Snapshot Queue (before lt2_material_names_send) ---------- */
 
 struct rtm_pending_mesh
@@ -10153,6 +10630,13 @@ struct rtm_pending_mesh
 	uint32_t                   opaque_count;
 	uint32_t                   node_count;
 	int                        skinned;
+	int                        has_mesh_meta;
+	int                        lod_tier;
+	int                        node_index;
+	uint32_t                   whole_model_tris;
+	uint32_t                   model_tag_hash;
+	uint32_t                   whole_node_count;
+	int                        is_fp_model;
 	float                     *positions;
 	uint32_t                  *indices;
 	uint16_t                  *tri_materials;
@@ -10193,18 +10677,19 @@ static void rtm_pending_clear(void)
 static int rtm_pending_enqueue(const struct rt_refine_skinned_input *in)
 {
 	/* Cap preload queue cleanly so huge custom maps never balloon memory */
-	if (g_rtm_pending.count >= 1024u)
+	if (g_rtm_pending.count >= 4096u)
 		return 0;
 	int is_skinned = (in->skin_words != NULL && in->node_count > 0u && in->node_count <= 64u);
 	if (is_skinned)
 	{
-		if (in->triangle_count < 16u || in->triangle_count > 20000u)
+		if (in->triangle_count < 4u || in->triangle_count > 20000u)
 			return 0;
 	}
 	else
 	{
-		/* Rigid model candidate (e.g. Pelican, FP weapon nodes): skip BSPs using tri cap + lightmap_uv == 0 check */
-		if (in->triangle_count < 16u || in->triangle_count > 12000u)
+		/* Rigid model candidate (vehicles, scenery, pickups, FP weapon nodes):
+		 * skip BSPs using tri cap + lightmap_uv == 0 check. */
+		if (in->triangle_count < 4u || in->triangle_count > 12000u)
 			return 0;
 		if (in->rt_attributes)
 		{
@@ -10232,6 +10717,13 @@ static int rtm_pending_enqueue(const struct rt_refine_skinned_input *in)
 	pm->opaque_count = in->opaque_count;
 	pm->node_count = is_skinned ? in->node_count : 0u;
 	pm->skinned = is_skinned;
+	pm->has_mesh_meta = in->has_mesh_meta;
+	pm->lod_tier = in->lod_tier;
+	pm->node_index = in->node_index;
+	pm->whole_model_tris = in->whole_model_tris;
+	pm->model_tag_hash = in->model_tag_hash;
+	pm->whole_node_count = in->whole_node_count;
+	pm->is_fp_model = in->is_fp_model;
 
 	pm->positions = (float *)malloc((size_t)in->vertex_count * 3u * sizeof(float));
 	pm->indices = (uint32_t *)malloc((size_t)in->triangle_count * 3u * sizeof(uint32_t));
@@ -10331,18 +10823,19 @@ int rt_mesh_refine_try_skinned(
 	if (chief_claimed)
 		return chief_got;
 
-	/* 2. Data-driven Recipe Registry path (Marines, Crewman, Pilot+Visor, Jackal, Warthog, Pelican) */
+	/* 2. Data-driven Recipe Registry & Declarative Generic Manifest path */
 	if (rtm_input_has_any_mat_name(in))
 	{
-		int rid = rt_mesh_refine_match_recipe(in);
-		if (rid <= RT_RECIPE_CHIEF_R15 || !rt_mesh_refine_recipe_enabled(rid))
+		int rid = RT_RECIPE_NONE;
+		const struct rt_handoff_asset_record *ha = rt_mesh_refine_match_asset(in, &rid);
+		if (rid <= RT_RECIPE_CHIEF_R15 || !rtm_asset_enabled(ha, rid))
 			return 0;
-		if (rtm_recipe_is_campaign_only(rid) && in->is_campaign_map != 1)
+		if (rtm_asset_is_campaign_only(ha, rid) && in->is_campaign_map != 1)
 			return 0;
-		int tier = rtm_classify_recipe_tier(rid, in);
+		int tier = rtm_classify_asset_tier(ha, rid, in);
 		if (tier < 0)
 			return 0;
-		if (rt_mesh_refine_build_recipe(rid, tier, in, out_current))
+		if (rtm_build_recipe_internal(rid, ha, tier, in, out_current))
 		{
 			*out_has_current = 1;
 			return 1;
@@ -10373,10 +10866,12 @@ int rt_mesh_refine_has_pending(void)
 	return (g_rtm_pending.cursor < g_rtm_pending.count) ? 1 : 0;
 }
 
-int rt_mesh_refine_flush_pending(
+int rt_mesh_refine_flush_pending_ex(
 	int is_campaign_map,
 	rt_refine_material_name_fn material_name_fn,
 	void *material_name_user,
+	rt_refine_material_flags_fn material_flags_fn,
+	void *material_flags_user,
 	struct rt_refine_upgrade out_upgrades[RT_CHIEF_MAX_RETRO],
 	int *out_count)
 {
@@ -10419,7 +10914,7 @@ int rt_mesh_refine_flush_pending(
 		}
 	}
 
-	/* 2. Flush generic recipe pending snapshots (works on both campaign & MP maps!) */
+	/* 2. Flush bespoke & declarative generic recipe pending snapshots */
 	while (cnt < RT_CHIEF_MAX_RETRO && g_rtm_pending.cursor < g_rtm_pending.count)
 	{
 		struct rtm_pending_mesh *pm = &g_rtm_pending.items[g_rtm_pending.cursor++];
@@ -10442,15 +10937,25 @@ int rt_mesh_refine_flush_pending(
 		rin.bin = pm->bin;
 		rin.material_name_fn = material_name_fn;
 		rin.material_name_user = material_name_user;
+		rin.material_flags_fn = material_flags_fn;
+		rin.material_flags_user = material_flags_user;
 		rin.is_campaign_map = is_campaign_map;
+		rin.has_mesh_meta = pm->has_mesh_meta;
+		rin.lod_tier = pm->lod_tier;
+		rin.node_index = pm->node_index;
+		rin.whole_model_tris = pm->whole_model_tris;
+		rin.model_tag_hash = pm->model_tag_hash;
+		rin.whole_node_count = pm->whole_node_count;
+		rin.is_fp_model = pm->is_fp_model;
 
-		int rid = rt_mesh_refine_match_recipe(&rin);
-		if (rid > RT_RECIPE_CHIEF_R15 && rt_mesh_refine_recipe_enabled(rid))
+		int rid = RT_RECIPE_NONE;
+		const struct rt_handoff_asset_record *ha = rt_mesh_refine_match_asset(&rin, &rid);
+		if (rid > RT_RECIPE_CHIEF_R15 && rtm_asset_enabled(ha, rid))
 		{
-			if (!rtm_recipe_is_campaign_only(rid) || is_campaign_map == 1)
+			if (!rtm_asset_is_campaign_only(ha, rid) || is_campaign_map == 1)
 			{
-				int tier = rtm_classify_recipe_tier(rid, &rin);
-				if (tier >= 0 && rt_mesh_refine_build_recipe(rid, tier, &rin, &out_upgrades[cnt]))
+				int tier = rtm_classify_asset_tier(ha, rid, &rin);
+				if (tier >= 0 && rtm_build_recipe_internal(rid, ha, tier, &rin, &out_upgrades[cnt]))
 					cnt++;
 			}
 		}
@@ -10462,4 +10967,15 @@ int rt_mesh_refine_flush_pending(
 
 	*out_count = cnt;
 	return cnt > 0 ? 1 : 0;
+}
+
+int rt_mesh_refine_flush_pending(
+	int is_campaign_map,
+	rt_refine_material_name_fn material_name_fn,
+	void *material_name_user,
+	struct rt_refine_upgrade out_upgrades[RT_CHIEF_MAX_RETRO],
+	int *out_count)
+{
+	return rt_mesh_refine_flush_pending_ex(is_campaign_map, material_name_fn, material_name_user,
+		NULL, NULL, out_upgrades, out_count);
 }

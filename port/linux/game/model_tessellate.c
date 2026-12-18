@@ -618,6 +618,9 @@ static boolean mtess_match_fp_hard_surface(char const *raw_name, char const *fol
 
 static boolean mtess_match_scenery_rock(char const *raw_name, char const *folded_name, int *out_variant)
 {
+	/* Wave 22A: Migrated to 64-bit Vulkan host FP32 declarative generic relief */
+	if (mtess_host_refine_active())
+		return FALSE;
 	if (strncmp(folded_name, "scenery/rocks/", 14) == 0 ||
 		strstr(folded_name, "/scenery/rocks/") != NULL)
 	{
@@ -630,9 +633,13 @@ static boolean mtess_match_scenery_rock(char const *raw_name, char const *folded
 
 static boolean mtess_match_scenery_flora(char const *raw_name, char const *folded_name, int *out_variant)
 {
-	int species = scenery_flora_classify_model(raw_name);
+	int species;
 
 	(void)folded_name;
+	/* Wave 22A: Migrated to 64-bit Vulkan host FP32 declarative generic PN */
+	if (mtess_host_refine_active())
+		return FALSE;
+	species = scenery_flora_classify_model(raw_name);
 	if (species >= 0)
 	{
 		if (out_variant)
@@ -644,9 +651,13 @@ static boolean mtess_match_scenery_flora(char const *raw_name, char const *folde
 
 static boolean mtess_match_scenery_covenant(char const *raw_name, char const *folded_name, int *out_variant)
 {
-	int prop = scenery_covenant_classify_model(raw_name);
+	int prop;
 
 	(void)folded_name;
+	/* Wave 22A: Migrated to 64-bit Vulkan host FP32 declarative generic bevel */
+	if (mtess_host_refine_active())
+		return FALSE;
+	prop = scenery_covenant_classify_model(raw_name);
 	if (prop >= 0)
 	{
 		if (out_variant)
@@ -680,6 +691,9 @@ static boolean mtess_match_ghost(char const *raw_name, char const *folded_name, 
 {
 	(void)raw_name;
 	(void)out_variant;
+	/* Wave 22A: Migrated to 64-bit Vulkan host FP32 declarative generic PN */
+	if (mtess_host_refine_active())
+		return FALSE;
 	return scenery_ghost_is_model(folded_name) ? TRUE : FALSE;
 }
 
@@ -687,6 +701,9 @@ static boolean mtess_match_pickups(char const *raw_name, char const *folded_name
 {
 	(void)raw_name;
 	(void)out_variant;
+	/* Wave 22A: Migrated to 64-bit Vulkan host FP32 declarative generic bevel */
+	if (mtess_host_refine_active())
+		return FALSE;
 	return scenery_pickups_is_model(folded_name) ? TRUE : FALSE;
 }
 
@@ -694,6 +711,9 @@ static boolean mtess_match_banshee(char const *raw_name, char const *folded_name
 {
 	(void)raw_name;
 	(void)out_variant;
+	/* Wave 22A: Migrated to 64-bit Vulkan host FP32 declarative generic PN */
+	if (mtess_host_refine_active())
+		return FALSE;
 	return scenery_banshee_is_model(folded_name) ? TRUE : FALSE;
 }
 
@@ -701,6 +721,9 @@ static boolean mtess_match_wraith(char const *raw_name, char const *folded_name,
 {
 	(void)raw_name;
 	(void)out_variant;
+	/* Wave 22A: Migrated to 64-bit Vulkan host FP32 declarative generic PN */
+	if (mtess_host_refine_active())
+		return FALSE;
 	return scenery_wraith_is_model(folded_name) ? TRUE : FALSE;
 }
 
@@ -708,6 +731,9 @@ static boolean mtess_match_shade(char const *raw_name, char const *folded_name, 
 {
 	(void)raw_name;
 	(void)out_variant;
+	/* Wave 22A: Migrated to 64-bit Vulkan host FP32 declarative generic PN */
+	if (mtess_host_refine_active())
+		return FALSE;
 	return scenery_shade_is_model(folded_name) ? TRUE : FALSE;
 }
 
@@ -715,6 +741,9 @@ static boolean mtess_match_frag_grenade(char const *raw_name, char const *folded
 {
 	(void)raw_name;
 	(void)out_variant;
+	/* Wave 22A: Migrated to 64-bit Vulkan host FP32 declarative generic PN */
+	if (mtess_host_refine_active())
+		return FALSE;
 	return (strcmp(folded_name, "weapons/frag grenade/frag grenade") == 0 ||
 		strcmp(folded_name, "weapons/frag grenade/fp/fp") == 0) ? TRUE : FALSE;
 }
@@ -737,17 +766,10 @@ static boolean mtess_match_vehicle(char const *raw_name, char const *folded_name
 
 	if (strstr(folded_name, "/effects/") != NULL || strstr(folded_name, "/projectiles/") != NULL)
 		return FALSE;
-	/* Warthog R8 and Pelican R6 are refined on the 64-bit Vulkan host (rt_mesh_refine.c) */
+	/* Wave 22A: All vehicles (Warthog, Pelican, Ghost, Banshee, Wraith, Shade, Scorpion,
+	 * c_dropship) are refined on the 64-bit Vulkan host (rt_mesh_refine.c). */
 	if (mtess_host_refine_active())
-	{
-		if (scenery_warthog_is_model(raw_name) ||
-			scenery_pelican_is_model(folded_name) ||
-			strncmp(folded_name, "vehicles/pelican/", 17) == 0 ||
-			(strncmp(folded_name, "vehicles/", 9) == 0 && strstr(folded_name, "rwarthog") != NULL))
-		{
-			return FALSE;
-		}
-	}
+		return FALSE;
 	for (i = 0; i < sizeof(vehicle_prefixes) / sizeof(vehicle_prefixes[0]); i++)
 	{
 		size_t plen = strlen(vehicle_prefixes[i]);
@@ -6753,6 +6775,8 @@ void model_tessellate_tags_loaded(void)
 	long tag_idx;
 	size_t si;
 
+	if (mtess_host_refine_active())
+		return;
 	if (!tess_on && !attach_on)
 		return;
 	if (!global_d3d_device || !global_tag_instances || global_tag_count <= 0)
