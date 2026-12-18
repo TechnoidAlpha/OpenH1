@@ -6563,6 +6563,14 @@ static void mtess_apply_chief_r15(struct model *model, char const *model_name)
 	if (!model || !model_name || !actor_chief_geo_enabled())
 		return;
 
+#ifdef HALO_VULKAN
+	{
+		char const *host_env = getenv("HALO_HOST_MESH_REFINE");
+		if (!host_env || strcmp(host_env, "0") != 0)
+			return;
+	}
+#endif
+
 	/* Campaign/singleplayer only: preserve retail multiplayer & UI cyborg untouched */
 	scnr = mtess_get_loaded_scenario();
 	if (!scnr || scnr->type != _scenario_type_solo)

@@ -89,6 +89,7 @@ Render thread alone, as the core.
 #include "xgpu_vulkan_lt2_materials.h"
 #include "xgpu_vulkan_scenery.h"
 #include "xgpu_vulkan_terrain.h"
+#include "rt_mesh_refine.h"
 #include "xgpu_vulkan_sim_world.h"
 #include "xgpu_vulkan_textures.h"
 #include "host.h"
@@ -403,6 +404,8 @@ struct rt_mesh
 	int content_hash_valid;
 	/* 1 if any triangle of this mesh references a material with XGPU_WORLD_RT_MATERIAL_TWO_SIDED */
 	uint8_t has_two_sided;
+	/* 1 if geometry was replaced on the 64-bit host by rt_mesh_refine (Classic D3D8 vb_id parts do not match) */
+	uint8_t host_refined;
 };
 
 /* a skinned object (its key's): its mesh, its structure (refit from the
@@ -916,7 +919,8 @@ static void rt_store_hash_words(uint64_t hash[2], const uint32_t *words, uint32_
 static void rt_emitters_gpu_again(void);
 static void rt_store_forget(void);
 static int rt_skinned_mesh_keep(struct rt_mesh *mesh, const float *positions, const uint32_t *indices,
-	const uint32_t *skin, const struct xgpu_world_rt_vertex *attributes, const float *inverses, uint32_t node_count);
+	const uint32_t *skin, const struct xgpu_world_rt_vertex *attributes,
+	const float *fp32_normals, const float *fp32_tangents, const float *inverses, uint32_t node_count);
 static uint32_t rt_half(float value);
 
 static int rt_memory_type(uint32_t bits, VkMemoryPropertyFlags wanted)
@@ -1496,6 +1500,7 @@ static void rt_meshes_release(void)
 	rt_store_forget();
 	xgpu_vulkan_scenery_reset();
 	xgpu_vulkan_terrain_reset();
+	rt_mesh_refine_reset();
 	rt.clutter_inst_count = 0u;
 	rt.clutter_built_count = 0u;
 	rt.clutter_inst_hit_base[0] = 0u;
@@ -1972,6 +1977,313 @@ static int rt_material_checked(const struct xgpu_world_rt_material *material)
 		material->orm_map < XGPU_WORLD_RT_TEXTURES && material->lightmap < XGPU_WORLD_RT_TEXTURES;
 }
 
+static uint32_t rt_fold_oct16(const float v[3])
+{
+	float nx = v[0], ny = v[1], nz = v[2];
+	float s = fabsf(nx) + fabsf(ny) + fabsf(nz);
+	float ox = 0.0f, oy = 0.0f;
+
+	if (s > 1.0e-12f)
+	{
+		ox = nx / s;
+		oy = ny / s;
+		if (nz < 0.0f)
+		{
+			float tx = (1.0f - fabsf(oy)) * (ox >= 0.0f ? 1.0f : -1.0f);
+			float ty = (1.0f - fabsf(ox)) * (oy >= 0.0f ? 1.0f : -1.0f);
+
+			ox = tx;
+			oy = ty;
+		}
+		if (ox < -1.0f) ox = -1.0f;
+		if (ox > 1.0f) ox = 1.0f;
+		if (oy < -1.0f) oy = -1.0f;
+		if (oy > 1.0f) oy = 1.0f;
+	}
+	return ((uint32_t)(uint16_t)(int16_t)lrintf(ox * 32767.0f)) |
+		(((uint32_t)(uint16_t)(int16_t)lrintf(oy * 32767.0f)) << 16);
+}
+
+static const char *rt_refine_mat_name_cb(uint32_t mat_id, void *user)
+{
+	(void)user;
+	return xgpu_vulkan_lt2_material_name(mat_id);
+}
+
+static int rt_refine_campaign_status(void)
+{
+	const char *names[XGPU_WORLD_RT_MATERIALS];
+	uint32_t k;
+	int any_level = 0;
+
+	for (k = 0; k < XGPU_WORLD_RT_MATERIALS; k++)
+	{
+		const char *nm = xgpu_vulkan_lt2_material_name(k);
+
+		names[k] = (nm && nm[0]) ? nm : NULL;
+		if (names[k] && !any_level &&
+			(names[k][0] == 'l' || names[k][0] == 'L') &&
+			(names[k][1] == 'e' || names[k][1] == 'E') &&
+			(names[k][2] == 'v' || names[k][2] == 'V') &&
+			(names[k][3] == 'e' || names[k][3] == 'E') &&
+			(names[k][4] == 'l' || names[k][4] == 'L') &&
+			(names[k][5] == 's' || names[k][5] == 'S') &&
+			(names[k][6] == '/' || names[k][6] == '\\'))
+		{
+			any_level = 1;
+		}
+	}
+	if (!any_level)
+		return -1;
+	return xgpu_vulkan_scenery_is_campaign_map(names, XGPU_WORLD_RT_MATERIALS) ? 1 : 0;
+}
+
+static void rt_register_mesh_materials(const struct xgpu_world_rt_material *materials, uint32_t material_count)
+{
+	uint32_t index;
+
+	for (index = 0; index < material_count; index++)
+	{
+		if (rt.hit_materials[materials[index].index])
+			continue;
+		rt.hit_materials[materials[index].index] = 1;
+		rt_hit_write(RT_HIT_MATERIAL + materials[index].index * 16u, &materials[index], 16);
+		rt.materials_kept[materials[index].index] = materials[index];
+		rt_texture_mark_usage(materials[index].base_map, RT_TEX_USE_COLOR);
+		rt_texture_mark_usage(materials[index].detail_map, RT_TEX_USE_COLOR);
+		rt_texture_mark_usage(materials[index].alpha_map, RT_TEX_USE_COLOR);
+		rt_texture_mark_usage(materials[index].orm_map, RT_TEX_USE_COLOR);
+		rt_texture_mark_usage(materials[index].lightmap, RT_TEX_USE_COLOR);
+		rt_texture_mark_usage(materials[index].multipurpose_map, RT_TEX_USE_MASK);
+		rt_texture_mark_usage(materials[index].normal_map, RT_TEX_USE_NORMAL);
+		rt_texture_mark_usage(materials[index].bump_map, RT_TEX_USE_NORMAL);
+		rt_push_material_to_pbr(&materials[index]);
+	}
+}
+
+static int rt_mesh_upload_refined(const struct rt_refine_upgrade *u, int replace_existing)
+{
+	const struct rt_refine_mesh *rm = &u->mesh;
+	uint32_t id = u->mesh_id;
+	uint32_t vertex_count = rm->vcount;
+	uint32_t triangle_count = rm->tcount;
+	uint32_t corners_at, attributes_at, materials_at, record[4], index, t;
+	struct xgpu_world_rt_vertex *attrs = NULL;
+	uint32_t *skin_words = NULL;
+	uint32_t *face_normals = NULL;
+	struct rt_mesh *mesh = NULL;
+
+	if (!rt.ready || !id || id >= XGPU_STREAM_WORLD_AO_MESHES ||
+		!vertex_count || vertex_count > XGPU_WORLD_RT_VERTICES ||
+		!triangle_count || triangle_count > XGPU_STREAM_WORLD_AO_MESH_TRIANGLES)
+		return 0;
+
+	if (replace_existing)
+	{
+		struct rt_mesh *old = rt.meshes[id];
+
+		if (!old || !old->skinned)
+			return 0;
+		/* Never replace a mesh that already has live GPU-skinned instances bound */
+		for (index = 0; index < rt.skinned_count; index++)
+		{
+			if (rt.skinned[index] && rt.skinned[index]->mesh == id)
+				return 0;
+		}
+		if (old->structure)
+			rt_garbage_add_named(old->own.buffer ? &old->own : NULL, old->structure);
+		if (old->corners.buffer)
+			rt_garbage_add(&old->corners, VK_NULL_HANDLE);
+		rt_omm_free(old);
+		free(old->triangles);
+		free(old->inverses);
+		free(old->parts);
+		free(old->emitter_materials);
+		free(old);
+		rt.meshes[id] = NULL;
+		rt.meshes_serial++;
+	}
+	else if (rt.meshes[id])
+	{
+		return 0;
+	}
+
+	attrs = calloc(vertex_count, sizeof(*attrs));
+	skin_words = malloc((size_t)vertex_count * 2u * sizeof(uint32_t));
+	face_normals = malloc((size_t)triangle_count * sizeof(uint32_t));
+	mesh = calloc(1, sizeof(*mesh));
+	if (!attrs || !skin_words || !face_normals || !mesh)
+	{
+		free(attrs);
+		free(skin_words);
+		free(face_normals);
+		free(mesh);
+		return 0;
+	}
+
+	/* Pack full FP32 UVs and FP32-derived oct16 normals/tangents with preserved handedness */
+	for (index = 0; index < vertex_count; index++)
+	{
+		const float *n = rm->nrm + index * 3u;
+		const float *tv = rm->tan + index * 3u;
+		const float *b = rm->bin + index * 3u;
+		float cx = n[1] * tv[2] - n[2] * tv[1];
+		float cy = n[2] * tv[0] - n[0] * tv[2];
+		float cz = n[0] * tv[1] - n[1] * tv[0];
+		uint32_t wbits = 0u;
+		float w0 = rm->weights2[index * 2u + 0u];
+
+		attrs[index].uv[0] = rm->uv[index * 2u + 0u];
+		attrs[index].uv[1] = rm->uv[index * 2u + 1u];
+		attrs[index].normal = rt_fold_oct16(n);
+		attrs[index].tangent = rt_fold_oct16(tv);
+		attrs[index].lightmap_uv = 0u;
+		attrs[index].flags = (cx * b[0] + cy * b[1] + cz * b[2] < 0.0f) ?
+			XGPU_WORLD_RT_VERTEX_BITANGENT_NEGATIVE : 0u;
+
+		memcpy(&wbits, &w0, 4u);
+		skin_words[index * 2u + 0u] = ((uint32_t)rm->nodes2[index * 2u + 0u] & 0xFFu) |
+			(((uint32_t)rm->nodes2[index * 2u + 1u] & 0xFFu) << 8);
+		skin_words[index * 2u + 1u] = wbits;
+	}
+
+	/* Precompute per-triangle oct16 face normals directly from FP32 positions + FP32 normals */
+	for (t = 0; t < triangle_count; t++)
+	{
+		uint32_t i0 = rm->tris[t * 3u + 0u];
+		uint32_t i1 = rm->tris[t * 3u + 1u];
+		uint32_t i2 = rm->tris[t * 3u + 2u];
+		const float *p0 = rm->pos + i0 * 3u;
+		const float *p1 = rm->pos + i1 * 3u;
+		const float *p2 = rm->pos + i2 * 3u;
+		const float *n0 = rm->nrm + i0 * 3u;
+		float e1x = p1[0] - p0[0], e1y = p1[1] - p0[1], e1z = p1[2] - p0[2];
+		float e2x = p2[0] - p0[0], e2y = p2[1] - p0[1], e2z = p2[2] - p0[2];
+		float fx = e1y * e2z - e1z * e2y;
+		float fy = e1z * e2x - e1x * e2z;
+		float fz = e1x * e2y - e1y * e2x;
+		float f2 = fx * fx + fy * fy + fz * fz;
+
+		if (f2 > 1.0e-20f)
+		{
+			float inv = 1.0f / sqrtf(f2);
+			float fn[3] = { fx * inv, fy * inv, fz * inv };
+
+			if (fn[0] * n0[0] + fn[1] * n0[1] + fn[2] * n0[2] < 0.0f)
+			{
+				fn[0] = -fn[0];
+				fn[1] = -fn[1];
+				fn[2] = -fn[2];
+			}
+			face_normals[t] = rt_fold_oct16(fn);
+		}
+		else
+		{
+			face_normals[t] = attrs[i0].normal;
+		}
+	}
+
+	corners_at = rt_hit_room(triangle_count * 3u + vertex_count * 6u + (triangle_count + 1u) / 2u +
+		vertex_count * 3u + triangle_count);
+	if (!corners_at)
+	{
+		free(attrs);
+		free(skin_words);
+		free(face_normals);
+		free(mesh);
+		return 0;
+	}
+
+	rt_mesh_bounds(mesh, rm->pos, vertex_count);
+	mesh->indexed = 1;
+	mesh->count = triangle_count;
+	mesh->vertex_count = vertex_count;
+	mesh->opaque_count = triangle_count;
+	mesh->host_refined = 1u;
+
+	attributes_at = corners_at + triangle_count * 3u;
+	materials_at = attributes_at + vertex_count * 6u;
+	rt_hit_write(corners_at, rm->tris, triangle_count * 3u);
+	rt_hit_write(attributes_at, attrs, vertex_count * 6u);
+	rt_hit_write(materials_at, rm->mats, triangle_count / 2u);
+	if (triangle_count & 1u)
+	{
+		uint32_t last = rm->mats[triangle_count - 1u];
+
+		rt_hit_write(materials_at + triangle_count / 2u, &last, 1);
+	}
+	rt_hit_write(materials_at + (triangle_count + 1u) / 2u, rm->pos, vertex_count * 3u);
+	rt_hit_write(materials_at + (triangle_count + 1u) / 2u + vertex_count * 3u, face_normals, triangle_count);
+
+	record[0] = corners_at;
+	record[1] = attributes_at;
+	record[2] = materials_at;
+	record[3] = triangle_count;
+	rt_hit_write(RT_HIT_MESH + id * 4u, record, 4);
+	{
+		uint32_t scene_mesh[SCENE_MESH_WORDS];
+		float centre_err = (fabsf(mesh->centre[0]) + fabsf(mesh->centre[1]) + fabsf(mesh->centre[2])) * 0.0005f;
+		float radius_ceil = mesh->radius * 1.02f + 0.05f + centre_err;
+
+		scene_mesh[SCENE_MESH_CLUSTERS] = 0u;
+		scene_mesh[SCENE_MESH_TRI_COUNT] = triangle_count;
+		scene_mesh[SCENE_MESH_BOUNDS_XY] = rt_half(mesh->centre[0]) | (rt_half(mesh->centre[1]) << 16);
+		scene_mesh[SCENE_MESH_BOUNDS_ZR] = rt_half(mesh->centre[2]) | (rt_half(radius_ceil) << 16);
+		rt_hit_write(SCENE_MESH_AT + id * SCENE_MESH_WORDS, scene_mesh, SCENE_MESH_WORDS);
+	}
+
+	if (!rt_skinned_mesh_keep(mesh, rm->pos, rm->tris, skin_words, attrs, rm->nrm, rm->tan, u->inverses, u->node_count))
+	{
+		free(attrs);
+		free(skin_words);
+		free(face_normals);
+		free(mesh);
+		return 0;
+	}
+
+	for (index = 0; index < triangle_count; index++)
+	{
+		uint32_t mat_id = rm->mats[index];
+
+		if (mat_id < XGPU_WORLD_RT_MATERIALS &&
+			(rt.materials_kept[mat_id].flags & XGPU_WORLD_RT_MATERIAL_TWO_SIDED) != 0u)
+		{
+			mesh->has_two_sided = 1u;
+			break;
+		}
+	}
+
+	rt.meshes[id] = mesh;
+	rt.meshes_serial++;
+	free(attrs);
+	free(skin_words);
+	free(face_normals);
+	host_logf(HOST_LOG_INFO, "vulkan: rt_mesh_refine: upgraded Chief R15 LOD %d (%u -> %u tris, FP32 host, min_area=%.3f)",
+		u->lod, u->old_tris, u->new_tris, u->min_area_ratio);
+	return 1;
+}
+
+static void rt_mesh_refine_apply_pending(void)
+{
+	struct rt_refine_upgrade upgrades[RT_CHIEF_MAX_RETRO];
+	int camp, count = 0, k;
+
+	if (!rt.ready || !rt_mesh_refine_has_pending())
+		return;
+	camp = rt_refine_campaign_status();
+	if (camp < 0)
+		return;
+	memset(upgrades, 0, sizeof(upgrades));
+	if (rt_mesh_refine_flush_pending(camp, rt_refine_mat_name_cb, NULL, upgrades, &count))
+	{
+		for (k = 0; k < count; k++)
+		{
+			(void)rt_mesh_upload_refined(&upgrades[k], 1);
+			rt_refine_upgrade_free(&upgrades[k]);
+		}
+	}
+}
+
 void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, int skinned)
 {
 	const struct xgpu_world_rt_mesh *header = data;
@@ -2062,6 +2374,49 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 			if ((skin[index * 2u] & 0xFFFFu) != skin[index * 2u] || (skin[index * 2u] & 0xFFu) >= XGPU_WORLD_RT_POSE_NODES ||
 				(skin[index * 2u] >> 8) >= XGPU_WORLD_RT_POSE_NODES || !(weight >= 0.0f && weight <= 1.0f))
 				return;
+		}
+		/* 64-bit host FP32 procedural mesh refinement (e.g. Master Chief R15) */
+		if (rt_mesh_refine_enabled())
+		{
+			struct rt_refine_skinned_input rin;
+			struct rt_refine_upgrade cur_up;
+			struct rt_refine_upgrade retro_up[RT_CHIEF_MAX_RETRO];
+			int has_cur = 0, retro_count = 0, rk;
+
+			memset(&rin, 0, sizeof(rin));
+			memset(&cur_up, 0, sizeof(cur_up));
+			memset(retro_up, 0, sizeof(retro_up));
+			rin.mesh_id = id;
+			rin.vertex_count = vertex_count;
+			rin.triangle_count = triangle_count;
+			rin.opaque_count = header->opaque_count;
+			rin.node_count = node_count;
+			rin.positions = positions;
+			rin.indices = indices;
+			rin.tri_materials = triangle_materials;
+			rin.skin_words = skin;
+			rin.inverses = inverses;
+			rin.rt_attributes = attributes;
+			rin.material_name_fn = rt_refine_mat_name_cb;
+			rin.is_campaign_map = rt_refine_campaign_status();
+
+			if (rt_mesh_refine_try_skinned(&rin, &cur_up, &has_cur, retro_up, &retro_count))
+			{
+				rt_register_mesh_materials(materials, header->material_count);
+				for (rk = 0; rk < retro_count; rk++)
+				{
+					(void)rt_mesh_upload_refined(&retro_up[rk], 1);
+					rt_refine_upgrade_free(&retro_up[rk]);
+				}
+				if (has_cur)
+				{
+					int uploaded = rt_mesh_upload_refined(&cur_up, 0);
+
+					rt_refine_upgrade_free(&cur_up);
+					if (uploaded)
+						return;
+				}
+			}
 		}
 	}
 	mesh = calloc(1, sizeof(*mesh));
@@ -2187,29 +2542,13 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 	/* (a skinned one: its rest vertices for the skinning, its corners kept
 	for its objects' builds; no structure of its own) */
 	if (skinned && !rt_skinned_mesh_keep(mesh, positions, indices, (const uint32_t *)(materials + header->material_count),
-		attributes, inverses, node_count))
+		attributes, NULL, NULL, inverses, node_count))
 	{
 		free(mesh);
 		return;
 	}
 	/* (a material once a map: the GPU may be reading it) */
-	for (index = 0; index < header->material_count; index++)
-	{
-		if (rt.hit_materials[materials[index].index])
-			continue;
-		rt.hit_materials[materials[index].index] = 1;
-		rt_hit_write(RT_HIT_MATERIAL + materials[index].index * 16u, &materials[index], 16);
-		rt.materials_kept[materials[index].index] = materials[index];
-		rt_texture_mark_usage(materials[index].base_map, RT_TEX_USE_COLOR);
-		rt_texture_mark_usage(materials[index].detail_map, RT_TEX_USE_COLOR);
-		rt_texture_mark_usage(materials[index].alpha_map, RT_TEX_USE_COLOR);
-		rt_texture_mark_usage(materials[index].orm_map, RT_TEX_USE_COLOR);
-		rt_texture_mark_usage(materials[index].lightmap, RT_TEX_USE_COLOR);
-		rt_texture_mark_usage(materials[index].multipurpose_map, RT_TEX_USE_MASK);
-		rt_texture_mark_usage(materials[index].normal_map, RT_TEX_USE_NORMAL);
-		rt_texture_mark_usage(materials[index].bump_map, RT_TEX_USE_NORMAL);
-		rt_push_material_to_pbr(&materials[index]);
-	}
+	rt_register_mesh_materials(materials, header->material_count);
 	/* Track whether any triangle of this mesh uses a two-sided material (SCENE_INSTANCE_TWO_SIDED_BIT) */
 	for (index = 0; index < triangle_count; index++)
 	{
@@ -6121,7 +6460,8 @@ tangent: xgpu_spirv.h's XGPU_SPIRV_RT_SKIN_REST_WORDS) into the rest buffer,
 its corners into a buffer of their own, its nodes' default inverses kept
 (FALSE: no room) */
 static int rt_skinned_mesh_keep(struct rt_mesh *mesh, const float *positions, const uint32_t *indices,
-	const uint32_t *skin, const struct xgpu_world_rt_vertex *attributes, const float *inverses, uint32_t node_count)
+	const uint32_t *skin, const struct xgpu_world_rt_vertex *attributes,
+	const float *fp32_normals, const float *fp32_tangents, const float *inverses, uint32_t node_count)
 {
 	uint32_t index, done = 0;
 
@@ -6170,9 +6510,18 @@ static int rt_skinned_mesh_keep(struct rt_mesh *mesh, const float *positions, co
 			rest[3] = skin[v * 2u];
 			rest[4] = skin[v * 2u + 1u];
 			/* (its normal and tangent as halves, nx ny, nz tx, ty tz: what the
-			skinning turns, lt/hit_skinned.glsl's reading) */
-			rt_unfold(attributes[v].normal, axes);
-			rt_unfold(attributes[v].tangent, axes + 3);
+			skinning turns, lt/hit_skinned.glsl's reading; direct from FP32 when
+			supplied by rt_mesh_refine, else unfolded from oct16 attributes) */
+			if (fp32_normals && fp32_tangents)
+			{
+				memcpy(axes, &fp32_normals[v * 3u], 12);
+				memcpy(axes + 3, &fp32_tangents[v * 3u], 12);
+			}
+			else
+			{
+				rt_unfold(attributes[v].normal, axes);
+				rt_unfold(attributes[v].tangent, axes + 3);
+			}
 			rest[5] = rt_half(axes[0]) | rt_half(axes[1]) << 16;
 			rest[6] = rt_half(axes[2]) | rt_half(axes[3]) << 16;
 			rest[7] = rt_half(axes[4]) | rt_half(axes[5]) << 16;
@@ -6198,6 +6547,7 @@ void xgpu_vulkan_rt_poses(const struct xgpu_world_rt_pose *poses, uint32_t count
 
 	if (!rt.ready || !poses)
 		return;
+	rt_mesh_refine_apply_pending();
 	if (count > XGPU_WORLD_RT_POSES)
 		count = XGPU_WORLD_RT_POSES;
 	for (pose_index = 0; pose_index < count; pose_index++)
@@ -9693,6 +10043,7 @@ void xgpu_vulkan_rt_instances(const struct xgpu_world_ao_instance *instances, ui
 
 	if (!rt.ready)
 		return;
+	rt_mesh_refine_apply_pending();
 	if (count > rt.given_capacity)
 	{
 		struct xgpu_world_ao_instance *grown = realloc(rt.given, count * sizeof(*grown));
@@ -11452,7 +11803,7 @@ void xgpu_vulkan_rt_skinned_parts(uint32_t id, const struct xgpu_world_rt_skinne
 	if (!rt.ready || !id || id >= XGPU_STREAM_WORLD_AO_MESHES || !parts || !count)
 		return;
 	mesh = rt.meshes[id];
-	if (!mesh || !mesh->skinned)
+	if (!mesh || !mesh->skinned || mesh->host_refined)
 		return;
 	if (count > XGPU_WORLD_RT_SKINNED_PARTS_MAX)
 		count = XGPU_WORLD_RT_SKINNED_PARTS_MAX;
