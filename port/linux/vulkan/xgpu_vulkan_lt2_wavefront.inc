@@ -1316,6 +1316,22 @@ static void pt_sun_vis_capture(struct xgpu_vulkan_lt2_frame *frame)
 	}
 }
 
+/* Wave 24B: Inline DI shadow visibility inside lt2_pt_wf_di_fused_decoupled.comp on
+ * AMD RDNA Wave32 when Hardware SER DI-unified is inactive (HALO_PT_AMD_INLINE_DI_VIS=1/0). */
+static int pt_amd_inline_di_vis_enabled(void)
+{
+	static unsigned gen;
+	static int cached = -1;
+
+	if (xgpu_vulkan_lt2_settings_fresh(&gen) || cached < 0)
+	{
+		const char *env = getenv("HALO_PT_AMD_INLINE_DI_VIS");
+
+		cached = (env && *env) ? (strcmp(env, "0") != 0) : xgpu_vulkan_prefer_wave32();
+	}
+	return cached;
+}
+
 /* Evaluate direct candidates across the frame, then process horizontal
 stripes through direct shading and bounce generation, trace, concurrent
 BSP/model shading and temporal combine. Spatial reuse runs once after
@@ -1366,7 +1382,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	int writes_sharc[1];
 	int di_raygen_wc = 4, trace_wc = 4;
 	int fuse_compose_ready = 0, use_fused_resolve = 0, use_fused_decoupled_di = 0,
-		split_bounce = 0, half_res_buf = 0, use_half_resolve = 0;
+		use_inline_di_vis = 0, split_bounce = 0, half_res_buf = 0, use_half_resolve = 0;
 	int use_checker_di = 0, use_quad_di = 0, sun_probe_this_frame = 0;
 
 	if (rr_guides_done)
@@ -1629,6 +1645,8 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		 * Gated by HALO_PT_DI_FUSED (default ON = 1; 0 reverts to 3-pass split DI). */
 		use_fused_decoupled_di = pt.di_fused_on && pt.unified_di_on && stripe_h >= rect_h && !pt.probe_xy &&
 			(base->read[1] & 32) == 0;
+		use_inline_di_vis = use_fused_decoupled_di && !use_ser_di_unified && use_fused_resolve &&
+			!rr && pt_amd_inline_di_vis_enabled();
 		split_bounce = pt.unified_di_on && use_fused_decoupled_di;
 	}
 
@@ -1708,9 +1726,12 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	if (pt.unified_di_on)
 	{
 		writes_di_raygen[di_raygen_wc++] = img_res_curr;
-		writes_di_raygen[di_raygen_wc++] = LT2_WRITES_BUFFER(slot_hits);
-		writes_di_raygen[di_raygen_wc++] = LT2_WRITES_BUFFER(slot_results);
-		writes_di_raygen[di_raygen_wc++] = LT2_WRITES_BUFFER(slot_model_meta);
+		if (!use_inline_di_vis)
+		{
+			writes_di_raygen[di_raygen_wc++] = LT2_WRITES_BUFFER(slot_hits);
+			writes_di_raygen[di_raygen_wc++] = LT2_WRITES_BUFFER(slot_results);
+			writes_di_raygen[di_raygen_wc++] = LT2_WRITES_BUFFER(slot_model_meta);
+		}
 	}
 	writes_di_vis[0] = use_fused_resolve ? img_prim_rad : LT2_IMAGE_FINAL;
 	writes_di_vis[1] = img_res_curr;
@@ -2237,12 +2258,13 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 
 				/* Clear words[276..281] (24 bytes): di_vis indirect command + job/ray counts +
 				 * word[281] unified SER launch width = max(total_rays, total_vis_jobs). */
-				if (use_di_vis && !lt2_fill(frame, slot_counts, 276u * 4u, 24u, 0, NULL))
+				if (use_di_vis && !use_inline_di_vis && !lt2_fill(frame, slot_counts, 276u * 4u, 24u, 0, NULL))
 					return 0;
 				if (use_fused_decoupled_di)
 				{
 					uint32_t fused_dec_spec = (fuse_rr_guides ? 1u : 0u) |
 						(use_fused_resolve ? 2u : 0u) |
+						(use_inline_di_vis ? 4u : 0u) |
 						(rr ? 8u : 0u) |
 						(xgpu_vulkan_lt2_lights_changing_count() > 0 ? 16u : 0u) |
 						(use_regir ? 32u : 0u) |
@@ -2270,7 +2292,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 				if (!xgpu_vulkan_lt2_dispatch(frame, di_shade_kernel,
 					raygen_groups, &wf, sizeof(wf), writes_di_raygen, di_raygen_wc))
 					return 0;
-				if (use_di_vis && !use_ser_di_unified &&
+				if (use_di_vis && !use_ser_di_unified && !use_inline_di_vis &&
 					!xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_pt_wf_di_vis.comp",
 						slot_counts, 276u * 4u, &wf, sizeof(wf), writes_di_vis, di_vis_wc))
 					return 0;
@@ -2301,8 +2323,9 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 						bounce_groups[2] = 1u;
 					}
 					/* When standalone di_vis ran, overlap bounce_raygen concurrently with zero
-					 * barrier; when di_vis is fused into SER, wait on di_fused_decoupled's hints. */
-					if (use_ser_di_unified)
+					 * barrier; when di_vis is fused into SER or inline in di_fused_decoupled,
+					 * wait on di_fused_decoupled's hints & half_surf writes. */
+					if (use_ser_di_unified || use_inline_di_vis)
 					{
 						if (!xgpu_vulkan_lt2_dispatch(frame, bounce_kernel,
 							bounce_groups, &wf, sizeof(wf), writes_bounce, bounce_wc))
@@ -2605,7 +2628,8 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			(pt.wf_stripe_hits > pt.wf_stripe_rays ?
 				(uint64_t)(pt.wf_stripe_hits - pt.wf_stripe_rays) * PT_WF_HIT_BYTES : 0u);
 		host_logf(HOST_LOG_INFO, "vulkan: PT wavefront pipeline active (%s%s%s%s + %s%u-row%s, %.1f MiB queues, %s, %s%s%s%s)",
-			use_fused_decoupled_di ? "Fused ReSTIR DI" : "Unified ReSTIR DI",
+			use_inline_di_vis ? "Fused ReSTIR DI (inline vis)" :
+			(use_fused_decoupled_di ? "Fused ReSTIR DI" : "Unified ReSTIR DI"),
 			use_restir_gi ? " + ReSTIR GI" : "", use_restir_spec ? " + ReSTIR Glossy" : "",
 			(pt.restir_pt_on && (use_restir_gi || use_restir_spec)) ? " [ReSTIR PT]" : "",
 			stripe_h >= rect_h ? "single full-frame " : "", stripe_h,

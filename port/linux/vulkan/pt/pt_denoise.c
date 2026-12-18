@@ -55,6 +55,20 @@ int pt_denoise_enabled(void)
 	return cached;
 }
 
+static int pt_denoise_adaptive_enabled(void)
+{
+	static unsigned gen;
+	static int cached = 1;
+	const char *env;
+
+	if (xgpu_vulkan_lt2_settings_fresh(&gen))
+	{
+		env = getenv("HALO_REBLUR_ADAPTIVE");
+		cached = (env && strcmp(env, "0") == 0) ? 0 : 1;
+	}
+	return cached;
+}
+
 static int pt_denoise_pass_count(uint32_t frame_width, int pt_recommended)
 {
 	static unsigned gen;
@@ -79,6 +93,10 @@ static int pt_denoise_pass_count(uint32_t frame_width, int pt_recommended)
 		return env_override;
 	if (!pt_recommended && frame_width <= 1280u)
 		return 2;
+	/* Wave 24B: Clean 3-pass {1, 3, 7} odd-parity A-Trous schedule on wave32/iGPU
+	 * (HALO_REBLUR_PASSES=4 forces 4-pass {1, 3, 5, 7} for A/B verification). */
+	if (!pt_recommended || xgpu_vulkan_prefer_wave32())
+		return 3;
 	return 4;
 }
 
@@ -165,6 +183,8 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	checker_phase = (uint32_t)((wf_surf >> 8) & 3) << REBLUR_PHASE_SHIFT;
 
 	mode_flags = REBLUR_FLAG_WF_SURF;
+	if (!pt_denoise_adaptive_enabled())
+		mode_flags |= REBLUR_FLAG_NO_FAST;
 	if (spec_wf >= 15)
 	{
 		mode_flags |= REBLUR_FLAG_QUAD_DI | REBLUR_FLAG_HALF_UP;

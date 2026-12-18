@@ -329,8 +329,6 @@ void main()
     float var_s_out = 0.0;
     uint center_owner = 0u;
     vec4 albedo = vec4(0.0);
-    vec3 ray_world = vec3(0.0);
-    bool have_ray_world = false;
     bool do_sky_compose = !present;
 
     if (present)
@@ -480,27 +478,30 @@ void main()
             }
         }
 
-        // Converged ultra-low-variance adaptive tap skip (HALO_REBLUR_FAST):
-        // Wide passes (step >= 5, and stricter step == 3) skip neighbor GUIDE/DIFF/SPEC/VAR
-        // fetches when temporal history is converged and variance is below perceptual JND (<2.8%),
+        // Wave 24B: Converged history-length & variance-guided adaptive tap skip
+        // (HALO_REBLUR_ADAPTIVE=1 default ON; own.seed.w bit 26 REBLUR_FLAG_NO_FAST disables).
+        // Wide passes (step >= 5 after 9x9 Pass 0+1, and stricter step >= 2) skip neighbor
+        // GUIDE/DIFF/SPEC/VAR fetches when temporal history is converged and variance is low,
         // preserving sharp details and eliminating redundant VRAM bandwidth & SFU math.
         bool skip_wide = false;
 #if HALO_REBLUR_FAST
         bool fast_on = (own.seed.w & REBLUR_FLAG_NO_FAST) == 0u;
         if (!SPEC_STEP1_LDS && fast_on)
         {
-            if (step_size >= 5 && len_d >= 12.0)
+            if (step_size >= 5 && len_d >= 10.0)
+            {
+                float td = 0.045 * y_p_d + 0.0015;
+                bool d_ok = var_d_filt <= (td * td);
+                float ts = 0.050 * y_p_s + 0.0020;
+                bool s_ok = !filter_spec || (len_s >= 8.0 && var_s_filt <= (ts * ts));
+                skip_wide = d_ok && s_ok;
+            }
+            else if (step_size >= 2 && len_d >= 14.0)
             {
                 float td = 0.028 * y_p_d + 0.0008;
                 bool d_ok = var_d_filt <= (td * td);
-                bool s_ok = !filter_spec || (len_s >= 10.0 && var_s_filt <= ((0.032 * y_p_s + 0.0012) * (0.032 * y_p_s + 0.0012)));
-                skip_wide = d_ok && s_ok;
-            }
-            else if (step_size == 3 && len_d >= 16.0)
-            {
-                float td = 0.020 * y_p_d + 0.0005;
-                bool d_ok = var_d_filt <= (td * td);
-                bool s_ok = !filter_spec || (len_s >= 14.0 && var_s_filt <= ((0.025 * y_p_s + 0.0010) * (0.025 * y_p_s + 0.0010)));
+                float ts = 0.032 * y_p_s + 0.0012;
+                bool s_ok = !filter_spec || (len_s >= 12.0 && var_s_filt <= (ts * ts));
                 skip_wide = d_ok && s_ok;
             }
         }
@@ -516,7 +517,7 @@ void main()
         float sum_ws = w_center;
         float sum_vs = (w_center * w_center) * center_var_s;
 
-        if (!skip_wide)
+        if (!subgroupAll(skip_wide) && !skip_wide)
         {
             // Wide passes: all 4 cross/rotated-cross offsets derive from a single SGPR vector o0:
             //   t=0: o0, t=1: -o0, t=2: (-o0.y, o0.x), t=3: (o0.y, -o0.x).
@@ -572,11 +573,6 @@ void main()
                 two_r0_dx = 2.0 * dot(r0, dr_dx);
                 two_r0_dy = 2.0 * dot(r0, dr_dy);
                 plane_c = f_dot_r0 * inv_r0 * depth;
-                if (SPEC_FINAL_COMPOSE && fuse_compose)
-                {
-                    ray_world = r0 * inv_r0;
-                    have_ray_world = true;
-                }
             }
 
             float inv_plane_sigma_ln2 = REBLUR_LOG2E / max(0.015 * depth * float(step_size), 1.0e-4);
@@ -615,11 +611,12 @@ void main()
                 int base_idx = (ly + 1) * 10 + (lx + 1);
                 bool skip_diag = false;
 #if HALO_REBLUR_FAST
-                if (fast_on && len_d >= 12.0)
+                if (fast_on && len_d >= 10.0)
                 {
-                    float td = 0.030 * y_p_d + 0.0008;
+                    float td = 0.038 * y_p_d + 0.0010;
                     bool d_ok = var_d_filt <= (td * td);
-                    bool s_ok = !filter_spec || (len_s >= 10.0 && var_s_filt <= ((0.035 * y_p_s + 0.0012) * (0.035 * y_p_s + 0.0012)));
+                    float ts = 0.042 * y_p_s + 0.0014;
+                    bool s_ok = !filter_spec || (len_s >= 10.0 && var_s_filt <= (ts * ts));
                     skip_diag = d_ok && s_ok;
                 }
 #endif
@@ -828,9 +825,10 @@ void main()
         if (SPEC_FINAL_COMPOSE)
         {
             // Re-modulate denoised specular irradiance by Karis EnvBRDF albedo (wf_spec_env_albedo)
-            // on glossy pixels BEFORE writing PT_IMG_LIGHT_NOW and before fused compose; matte pixels
-            // skip WF_IMG_DI_SURF_CURR and WF_IMG_PT_MAT completely.
-            if (subgroupAny(px_has_spec) && px_has_spec)
+            // on glossy pixels with non-zero specular BEFORE writing PT_IMG_LIGHT_NOW and fused
+            // compose; matte and dark-spec pixels skip WF_IMG_DI_SURF_CURR and WF_IMG_PT_MAT (32 B/px).
+            bool need_remod = px_has_spec && any(greaterThan(spec_out, vec3(0.0)));
+            if (subgroupAny(need_remod) && need_remod)
             {
                 uvec4 surf_m = SPEC_STEP1_LDS ? surf : lt2_fetch_uint(WF_IMG_DI_SURF_CURR, p);
                 spec_out *= reblur_spec_env_albedo(p, surf_m);
@@ -872,8 +870,7 @@ void main()
         {
             uvec4 words = uvec4(0u, LT2_INPUT_PRESENT, depth_bits, center_owner);
             bool compose_air = (own.seed.w & REBLUR_FLAG_COMPOSE_AIR) != 0u;
-            vec3 point = pass.camera[0].xyz + (have_ray_world ? ray_world : lt2_pixel_ray(p, center_owner)) * depth;
-            wf_compose_opaque_at_em(p, words, point, true, albedo.rgb, diff_out, spec_out,
+            wf_compose_opaque_at_em(p, words, vec3(0.0), false, albedo.rgb, diff_out, spec_out,
                 compose_air, false, albedo.a > 0.875);
         }
     }

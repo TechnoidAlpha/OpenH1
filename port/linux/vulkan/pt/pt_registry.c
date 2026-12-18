@@ -71,10 +71,10 @@ static const struct pt_kernel_desc pt_kernel_table[PT_KERNEL_COUNT] =
 		"lt2_pt_wf_di_fused_decoupled.comp",
 		PT_KF_WAVE32 | PT_KF_SPECIALIZED,
 		{
-			0x0u, 0x2u, 0x3u, 0x10u, 0x12u, 0x13u,
-			0x20u, 0x22u, 0x23u, 0x30u, 0x32u, 0x33u,
-			0x40u, 0x42u, 0x43u, 0x50u, 0x52u, 0x53u,
-			0x60u, 0x62u, 0x63u, 0x70u, 0x72u, 0x73u,
+			0x0u, 0x2u, 0x6u, 0x10u, 0x12u, 0x16u,
+			0x20u, 0x22u, 0x26u, 0x30u, 0x32u, 0x36u,
+			0x40u, 0x42u, 0x46u, 0x50u, 0x52u, 0x56u,
+			0x60u, 0x62u, 0x66u, 0x70u, 0x72u, 0x76u,
 			0xbu, 0x1bu, 0x2bu, 0x3bu,
 			0x4bu, 0x5bu, 0x6bu, 0x7bu
 		},
@@ -638,11 +638,11 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 	static const uint32_t shade_dec_base_split[4] = { 0x0u, 0x1u, 0x10u, 0x11u };
 	static const uint32_t shade_dec_rr_fused[4] = { 0xau, 0xbu, 0x1au, 0x1bu };
 	static const uint32_t shade_dec_rr_split[4] = { 0x8u, 0x9u, 0x18u, 0x19u };
-	static const uint32_t fused_dec_base[24] = {
-		0x0u, 0x2u, 0x3u, 0x10u, 0x12u, 0x13u,
-		0x20u, 0x22u, 0x23u, 0x30u, 0x32u, 0x33u,
-		0x40u, 0x42u, 0x43u, 0x50u, 0x52u, 0x53u,
-		0x60u, 0x62u, 0x63u, 0x70u, 0x72u, 0x73u
+	static const uint32_t fused_dec_base[16] = {
+		0x0u, 0x2u, 0x10u, 0x12u,
+		0x20u, 0x22u, 0x30u, 0x32u,
+		0x40u, 0x42u, 0x50u, 0x52u,
+		0x60u, 0x62u, 0x70u, 0x72u
 	};
 	static const uint32_t fused_dec_base_fused[8] = {
 		0x2u, 0x12u, 0x22u, 0x32u,
@@ -650,6 +650,13 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 	};
 	static const uint32_t fused_dec_base_fused_noregir[4] = {
 		0x2u, 0x12u, 0x42u, 0x52u
+	};
+	static const uint32_t fused_dec_base_inline[8] = {
+		0x6u, 0x16u, 0x26u, 0x36u,
+		0x46u, 0x56u, 0x66u, 0x76u
+	};
+	static const uint32_t fused_dec_base_inline_noregir[4] = {
+		0x6u, 0x16u, 0x46u, 0x56u
 	};
 	static const uint32_t fused_dec_rr[8] = {
 		0xbu, 0x1bu, 0x2bu, 0x3bu,
@@ -696,9 +703,15 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 			const char *env_checker_di = getenv("HALO_PT_CHECKER_DI");
 			const char *env_reblur = getenv("HALO_PT_REBLUR");
 			const char *env_reblur_passes = getenv("HALO_REBLUR_PASSES");
+			const char *env_inline_vis = getenv("HALO_PT_AMD_INLINE_DI_VIS");
+			const char *env_ser_di = getenv("HALO_PT_SER_DI_UNIFIED");
 			int fused_dec_on = (!env_fused_dec || !*env_fused_dec) ? (fused_di || prefer_wave32) :
 				(strcmp(env_fused_dec, "0") != 0);
 			int fused_resolve_on = !(env_fused_res && !strcmp(env_fused_res, "0"));
+			int ser_di_unified_on = ser_ready && !(env_ser_di && !strcmp(env_ser_di, "0"));
+			int inline_di_vis_on = fused_dec_on && !ser_di_unified_on && fused_resolve_on && !rr_capable &&
+				((env_inline_vis && *env_inline_vis) ? (strcmp(env_inline_vis, "0") != 0) :
+				xgpu_vulkan_prefer_wave32());
 			int restir_explicit = (env_restir_gi && *env_restir_gi && strcmp(env_restir_gi, "0") != 0) ||
 				(env_restir_spec && *env_restir_spec && strcmp(env_restir_spec, "0") != 0);
 			/* Under DLSS-RR, ReSTIR GI/Spec default off unless explicitly overridden
@@ -809,22 +822,29 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 				}
 				else if (fused_resolve_on)
 				{
+					const uint32_t *specs8 = inline_di_vis_on ? fused_dec_base_inline : fused_dec_base_fused;
+					const uint32_t *specs4 = inline_di_vis_on ? fused_dec_base_inline_noregir :
+						fused_dec_base_fused_noregir;
+
 					if (live_mode2 && !regir_on)
 					{
-						pt_prepare_specs(PT_K_WF_DI_FUSED_DECOUPLED, fused_dec_base_fused_noregir, 4);
+						pt_prepare_specs(PT_K_WF_DI_FUSED_DECOUPLED, specs4, 4);
 						pt_prep_skipped += 4;
 					}
 					else
-						pt_prepare_specs(PT_K_WF_DI_FUSED_DECOUPLED, fused_dec_base_fused, 8);
+						pt_prepare_specs(PT_K_WF_DI_FUSED_DECOUPLED, specs8, 8);
 				}
 				else
-					pt_prepare_specs(PT_K_WF_DI_FUSED_DECOUPLED, fused_dec_base, 24);
+					pt_prepare_specs(PT_K_WF_DI_FUSED_DECOUPLED, fused_dec_base, 16);
 			}
 			else
 			{
-				pt_prep_skipped += rr_capable ? 8 : (fused_resolve_on ? 8 : 24);
+				pt_prep_skipped += rr_capable ? 8 : (fused_resolve_on ? 8 : 16);
 			}
-			pt_prepare_one(PT_K_WF_DI_VIS);
+			if (!live_mode2 || (!inline_di_vis_on && !ser_di_unified_on))
+				pt_prepare_one(PT_K_WF_DI_VIS);
+			else
+				pt_prep_skipped++;
 			/* World-space lamp grid is only dispatched when HALO_PT_LAMP_BVH=0 (fallback);
 			 * skip eager startup compile when Lamp BVH is enabled (default ON). */
 			if (!lamp_bvh_on)
@@ -917,12 +937,17 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 				}
 				if (live_mode2 && reblur_on)
 				{
+					struct xgpu_vulkan_capabilities reblur_caps;
+					int auto_3pass;
+
+					xgpu_vulkan_capabilities(&reblur_caps);
+					auto_3pass = (!reblur_caps.pt_recommended || xgpu_vulkan_prefer_wave32());
 					if (reblur_passes == 2)
 					{
 						pt_prepare_specs(PT_K_REBLUR_ATROUS, reblur_atrous_2pass, 2);
 						pt_prep_skipped += 4;
 					}
-					else if (reblur_passes == 3)
+					else if (reblur_passes == 3 || (reblur_passes == 0 && auto_3pass))
 					{
 						pt_prepare_specs(PT_K_REBLUR_ATROUS, reblur_atrous_3pass, 3);
 						pt_prep_skipped += 3;
