@@ -266,7 +266,10 @@ static int lt2_ser_ensure(void)
 	env_split_sbt = getenv("HALO_PT_SER_SPLIT_SBT");
 	env_no_inline_mb = getenv("HALO_PT_SER_NO_INLINE_MB");
 	want_split_sbt = !(env_split_sbt && !strcmp(env_split_sbt, "0"));
-	ser_no_inline_mb_on = !(env_no_inline_mb && !strcmp(env_no_inline_mb, "0"));
+	/* A/B verified on RTX 4090: Split-SBT lean diffuse hit groups win on both b30 and
+	   bloodgulch, whereas offloading full-rchit inline mb_ray into hObj2 wakes Phase 2
+	   on outdoor diffuse warps (+0.10 ms on bloodgulch), so keep NO_INLINE_MB opt-in. */
+	ser_no_inline_mb_on = (env_no_inline_mb && strcmp(env_no_inline_mb, "1") == 0);
 	xgpu_vulkan_rt_pipeline_properties(&handle_size, &base_align, &handle_align);
 	if (!handle_size || !base_align || !handle_align || handle_size > 64u)
 		return 0;
