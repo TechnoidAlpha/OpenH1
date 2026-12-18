@@ -27,6 +27,7 @@ Features:
 #include "interface/interface.h"
 #include "interface/ui_widget.h"
 #include "main/console.h"
+#include "objects/objects.h"
 #include "physics/collisions.h"
 #include "rasterizer/rasterizer.h"
 #include "render/render.h"
@@ -34,6 +35,7 @@ Features:
 #include "sound/sound_manager.h"
 #include "text/draw_string.h"
 #include "text/font_group.h"
+#include "units/units.h"
 #include "demo.h"
 #include "lt_lights.h"
 #include "networking/network_game_globals.h"
@@ -49,6 +51,7 @@ Features:
 
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* ---------- external platform / renderer hooks */
@@ -232,6 +235,38 @@ static struct
 	0, 0, 0, 0, 0, 0, 0, 0, 0,
 	0ULL, 0ULL, { 0 },
 	FALSE, 0.0f, 0.0f
+};
+
+/* Deterministic 3rd-person orbit camera (HALO_PHOTO_ORBIT="dist,yaw,pitch,z[,yaw_rate]") */
+static struct
+{
+	boolean parsed;
+	boolean configured;
+	boolean active;
+	boolean logged;
+	float dist;
+	float yaw_deg;
+	float pitch_deg;
+	float z_offset;
+	float yaw_rate_deg;
+	float yaw_offset_deg;
+	unsigned long long last_ns;
+} photo_orbit = {
+	FALSE, FALSE, FALSE, FALSE,
+	1.35f, 0.0f, 5.0f, 0.48f, 0.0f, 0.0f, 0ULL
+};
+
+/* Deterministic N-actor benchmark spawner (HALO_BENCH_ACTORS="N[,spacing]") */
+static struct
+{
+	boolean parsed;
+	boolean configured;
+	boolean spawned;
+	int target_total;
+	float spacing;
+	long spawn_tick;
+} bench_actors = {
+	FALSE, FALSE, FALSE, 0, 1.1f, 0L
 };
 
 /* ---------- helpers */
@@ -511,6 +546,357 @@ static unsigned int photo_mode_dof_flags(void)
 	return flags;
 }
 
+/* ---------- opt-in deterministic orbit camera & N-actor benchmark hooks */
+
+static long photo_local_player_unit(boolean require_on_foot_biped)
+{
+	long player_index;
+	struct player_datum *player;
+	struct unit_datum *unit;
+
+	if (local_player_count() < 1)
+		return NONE;
+	player_index = local_player_get_player_index(0);
+	if (player_index == NONE)
+		return NONE;
+	player = player_try_and_get(player_index);
+	if (!player || player->unit_index == NONE)
+		return NONE;
+	unit = unit_try_and_get(player->unit_index);
+	if (!unit)
+		return NONE;
+	if (require_on_foot_biped &&
+		(unit->object.type != _object_type_biped || unit->object.parent_object_index != NONE))
+		return NONE;
+	return player->unit_index;
+}
+
+static void photo_unit_horizontal_basis(long unit_index, real_point3d *origin,
+	real_vector3d *forward, real_vector3d *right)
+{
+	real_vector3d raw_fwd;
+	float len;
+
+	object_get_origin(unit_index, origin);
+	object_get_orientation(unit_index, &raw_fwd, NULL);
+	len = (float)sqrt((double)raw_fwd.i * (double)raw_fwd.i + (double)raw_fwd.j * (double)raw_fwd.j);
+	if (len > 1.0e-5f)
+	{
+		forward->i = raw_fwd.i / len;
+		forward->j = raw_fwd.j / len;
+		forward->k = 0.0f;
+	}
+	else
+	{
+		forward->i = 1.0f;
+		forward->j = 0.0f;
+		forward->k = 0.0f;
+	}
+	/* Halo world basis (Z-up): forward x (0,0,1) = right */
+	right->i = forward->j;
+	right->j = -forward->i;
+	right->k = 0.0f;
+}
+
+static void photo_debug_hooks_parse_env(void)
+{
+	if (!photo_orbit.parsed)
+	{
+		char const *env = getenv("HALO_PHOTO_ORBIT");
+
+		photo_orbit.parsed = TRUE;
+		if (env && env[0] != '\0')
+		{
+			double d = 0.0, y = 0.0, p = 0.0, z = 0.0, yr = 0.0;
+			int n = sscanf(env, "%lf , %lf , %lf , %lf , %lf", &d, &y, &p, &z, &yr);
+
+			if (n >= 4)
+			{
+				photo_orbit.configured = TRUE;
+				photo_orbit.dist = photo_clamp((float)d, 0.05f, 100.0f);
+				photo_orbit.yaw_deg = (float)y;
+				photo_orbit.pitch_deg = photo_clamp((float)p, -89.0f, 89.0f);
+				photo_orbit.z_offset = (float)z;
+				photo_orbit.yaw_rate_deg = (n >= 5) ? (float)yr : 0.0f;
+			}
+		}
+	}
+	if (!bench_actors.parsed)
+	{
+		char const *env = getenv("HALO_BENCH_ACTORS");
+
+		bench_actors.parsed = TRUE;
+		if (env && env[0] != '\0')
+		{
+			int count = 0;
+			double spacing = 1.1;
+			int n = sscanf(env, "%d , %lf", &count, &spacing);
+
+			if (n >= 1 && count > 0)
+			{
+				if (count > 64)
+					count = 64;
+				bench_actors.configured = TRUE;
+				bench_actors.target_total = count;
+				bench_actors.spacing = (n >= 2) ? photo_clamp((float)spacing, 0.25f, 10.0f) : 1.1f;
+			}
+		}
+	}
+}
+
+static void photo_orbit_reset(void)
+{
+	photo_orbit.active = FALSE;
+	photo_orbit.logged = FALSE;
+	photo_orbit.yaw_offset_deg = 0.0f;
+	photo_orbit.last_ns = 0ULL;
+}
+
+static void photo_orbit_update(void)
+{
+	long unit_index;
+	unsigned long long now_ns;
+
+	if (!photo_orbit.configured)
+		return;
+	if (!game_time_initialized() || !game_in_progress() || main_menu_is_active())
+	{
+		photo_orbit_reset();
+		return;
+	}
+	if (photo.active || !photo_mode_available() || cinematic_in_progress() || ui_widgets_active())
+	{
+		photo_orbit.active = FALSE;
+		photo_orbit.last_ns = 0ULL;
+		return;
+	}
+	unit_index = photo_local_player_unit(FALSE);
+	if (unit_index == NONE)
+	{
+		photo_orbit.active = FALSE;
+		photo_orbit.last_ns = 0ULL;
+		return;
+	}
+	photo_orbit.active = TRUE;
+	now_ns = SDL_GetTicksNS();
+	if (photo_orbit.last_ns != 0ULL && photo_orbit.yaw_rate_deg != 0.0f)
+	{
+		float dt = photo_clamp((float)((double)(now_ns - photo_orbit.last_ns) * 1.0e-9), 0.0f, 0.05f);
+
+		photo_orbit.yaw_offset_deg += photo_orbit.yaw_rate_deg * dt;
+	}
+	photo_orbit.last_ns = now_ns;
+	if (!photo_orbit.logged)
+	{
+		photo_orbit.logged = TRUE;
+		if (photo_orbit.yaw_rate_deg != 0.0f)
+		{
+			platform_log("photo_orbit: active dist=%.2f yaw=%.1f pitch=%.1f z=%.2f yaw_rate=%.1f",
+				(double)photo_orbit.dist, (double)photo_orbit.yaw_deg,
+				(double)photo_orbit.pitch_deg, (double)photo_orbit.z_offset,
+				(double)photo_orbit.yaw_rate_deg);
+		}
+		else
+		{
+			platform_log("photo_orbit: active dist=%.2f yaw=%.1f pitch=%.1f z=%.2f",
+				(double)photo_orbit.dist, (double)photo_orbit.yaw_deg,
+				(double)photo_orbit.pitch_deg, (double)photo_orbit.z_offset);
+		}
+	}
+}
+
+static void photo_orbit_apply_camera(struct render_window *window)
+{
+	long unit_index;
+	real_point3d origin, target;
+	real_vector3d unit_fwd, unit_right, horiz, radial;
+	double yaw_rad, pitch_rad;
+	float cy, sy, cp, sp;
+
+	if (!photo_orbit.active || !window)
+		return;
+	unit_index = photo_local_player_unit(FALSE);
+	if (unit_index == NONE)
+		return;
+	photo_unit_horizontal_basis(unit_index, &origin, &unit_fwd, &unit_right);
+	target.x = origin.x;
+	target.y = origin.y;
+	target.z = origin.z + photo_orbit.z_offset;
+
+	yaw_rad = (double)(photo_orbit.yaw_deg + photo_orbit.yaw_offset_deg) * (double)PHOTO_DEG_TO_RAD;
+	pitch_rad = (double)photo_orbit.pitch_deg * (double)PHOTO_DEG_TO_RAD;
+	cy = (float)cos(yaw_rad);
+	sy = (float)sin(yaw_rad);
+	cp = (float)cos(pitch_rad);
+	sp = (float)sin(pitch_rad);
+
+	/* yaw=0: front (+unit_fwd), yaw=90: right profile (+unit_right), yaw=180: back (-unit_fwd) */
+	horiz.i = unit_fwd.i * cy + unit_right.i * sy;
+	horiz.j = unit_fwd.j * cy + unit_right.j * sy;
+	horiz.k = 0.0f;
+
+	radial.i = horiz.i * cp;
+	radial.j = horiz.j * cp;
+	radial.k = sp;
+
+	window->rasterizer_camera.position.x = target.x + radial.i * photo_orbit.dist;
+	window->rasterizer_camera.position.y = target.y + radial.j * photo_orbit.dist;
+	window->rasterizer_camera.position.z = target.z + radial.k * photo_orbit.dist;
+
+	window->rasterizer_camera.forward.i = -radial.i;
+	window->rasterizer_camera.forward.j = -radial.j;
+	window->rasterizer_camera.forward.k = -radial.k;
+
+	/* Level camera up vector orthogonal to forward: dot(forward, up) == 0 */
+	window->rasterizer_camera.up.i = -horiz.i * sp;
+	window->rasterizer_camera.up.j = -horiz.j * sp;
+	window->rasterizer_camera.up.k = cp;
+}
+
+static float bench_actors_sample_ground_z(float x, float y, float base_z)
+{
+	unsigned long flags =
+		FLAG(_collision_test_front_facing_surfaces_bit) |
+		FLAG(_collision_test_ignore_invisible_surfaces_bit) |
+		FLAG(_collision_test_structure_bit);
+	real_point3d start;
+	real_vector3d ray;
+	struct collision_result hit;
+
+	/* Low cast first (+0.8 WU above feet) to stay below indoor ceilings. */
+	start.x = x;
+	start.y = y;
+	start.z = base_z + 0.8f;
+	ray.i = 0.0f;
+	ray.j = 0.0f;
+	ray.k = -6.0f;
+	if (collision_test_vector(flags, &start, &ray, NONE, &hit) && hit.t > 0.0f && hit.t <= 1.0f)
+		return hit.point.z + 0.05f;
+
+	/* Higher cast (+4.0 WU) for rising outdoor terrain hills. */
+	start.z = base_z + 4.0f;
+	ray.k = -12.0f;
+	if (collision_test_vector(flags, &start, &ray, NONE, &hit) && hit.t > 0.0f && hit.t <= 1.0f)
+		return hit.point.z + 0.05f;
+
+	return base_z + 0.05f;
+}
+
+static void bench_actors_update(void)
+{
+	long unit_index;
+	struct unit_datum *player_unit;
+	long definition_index;
+	short owner_team;
+	real_rgb_color change_colors[NUMBER_OF_OBJECT_CHANGE_COLORS];
+	real_point3d origin, known_good;
+	real_vector3d unit_fwd, unit_right, actor_fwd;
+	int extra_target, rows, cols, spawned_count, idx, color_i;
+	float depth_span;
+
+	if (!bench_actors.configured)
+		return;
+	if (!game_time_initialized() || !game_in_progress() || main_menu_is_active())
+	{
+		bench_actors.spawned = FALSE;
+		return;
+	}
+	if (bench_actors.spawned)
+	{
+		if (game_time_get() < bench_actors.spawn_tick)
+			bench_actors.spawned = FALSE;
+		else
+			return;
+	}
+	if (halo_server_mode() || bink_playback_in_progress() || cinematic_in_progress())
+		return;
+	unit_index = photo_local_player_unit(TRUE);
+	if (unit_index == NONE)
+		return;
+	player_unit = unit_try_and_get(unit_index);
+	if (!player_unit || player_unit->definition_index == NONE)
+		return;
+
+	definition_index = player_unit->definition_index;
+	owner_team = player_unit->object.owner_team_index;
+	for (color_i = 0; color_i < NUMBER_OF_OBJECT_CHANGE_COLORS; color_i++)
+		change_colors[color_i] = player_unit->object.base_change_colors[color_i];
+	photo_unit_horizontal_basis(unit_index, &origin, &unit_fwd, &unit_right);
+	known_good.x = origin.x;
+	known_good.y = origin.y;
+	known_good.z = origin.z + 0.5f;
+
+	/* Actors stand in front of player, facing back toward player/camera. */
+	actor_fwd.i = -unit_fwd.i;
+	actor_fwd.j = -unit_fwd.j;
+	actor_fwd.k = 0.0f;
+
+	extra_target = bench_actors.target_total - 1;
+	rows = (extra_target >= 25) ? 5 : (extra_target >= 12) ? 4 : (extra_target >= 6) ? 3 :
+		(extra_target >= 2) ? 2 : 1;
+	cols = extra_target > 0 ? ((extra_target + rows - 1) / rows) : 0;
+	/* Spread across 2.0..18.0 WU at default spacing 1.1 WU so Near/Mid/Crowd LODs are all exercised. */
+	depth_span = 16.0f * (bench_actors.spacing / 1.1f);
+	if (depth_span < (float)(rows > 1 ? rows - 1 : 1) * bench_actors.spacing)
+		depth_span = (float)(rows > 1 ? rows - 1 : 1) * bench_actors.spacing;
+
+	spawned_count = 0;
+	for (idx = 0; idx < extra_target; idx++)
+	{
+		int r = idx / cols;
+		int c = idx % cols;
+		int row_cols = (r == rows - 1) ? (extra_target - r * cols) : cols;
+		float lateral = ((float)c - 0.5f * (float)(row_cols - 1)) * bench_actors.spacing;
+		float depth = (rows > 1) ? (2.0f + ((float)r / (float)(rows - 1)) * depth_span) : 2.0f;
+		struct object_placement_data data;
+		long obj_index;
+
+		object_placement_data_new(&data, definition_index, NONE);
+		data.flags = FLAG(_new_object_never_automatically_delete_bit);
+		data.owner_team_index = owner_team;
+		data.position.x = origin.x + unit_fwd.i * depth + unit_right.i * lateral;
+		data.position.y = origin.y + unit_fwd.j * depth + unit_right.j * lateral;
+		data.position.z = bench_actors_sample_ground_z(data.position.x, data.position.y, origin.z);
+		data.forward = actor_fwd;
+		data.up.i = 0.0f;
+		data.up.j = 0.0f;
+		data.up.k = 1.0f;
+		for (color_i = 0; color_i < NUMBER_OF_OBJECT_CHANGE_COLORS; color_i++)
+			data.change_colors[color_i] = change_colors[color_i];
+
+		obj_index = object_new(&data);
+		if (obj_index != NONE)
+		{
+			struct unit_datum *spawned = unit_try_and_get(obj_index);
+
+			if (spawned)
+			{
+				if (spawned->object.location.cluster_index == NONE)
+					object_force_inside_bsp(obj_index, &known_good);
+				object_set_automatic_deactivation(obj_index, FALSE);
+				object_activate(obj_index);
+				SET_FLAG(spawned->object.flags, _object_cannot_be_garbage_bit, TRUE);
+				SET_FLAG(spawned->object.damage_flags, _object_cannot_take_damage_bit, TRUE);
+				SET_FLAG(spawned->unit.flags, _unit_ignored_by_actors_bit, TRUE);
+				SET_FLAG(spawned->unit.flags, _unit_impervious_bit, TRUE);
+				SET_FLAG(spawned->unit.flags, _unit_no_falling_damage_bit, TRUE);
+				spawned->unit.desired_facing_vector = actor_fwd;
+				spawned->unit.desired_aiming_vector = actor_fwd;
+				spawned->unit.aiming_vector = actor_fwd;
+				spawned->unit.desired_looking_vector = actor_fwd;
+				spawned->unit.looking_vector = actor_fwd;
+			}
+			spawned_count++;
+		}
+	}
+
+	bench_actors.spawned = TRUE;
+	bench_actors.spawn_tick = game_time_get();
+	platform_log("bench_actors: spawned %d/%d actors of definition 0x%08lx around (%.2f, %.2f, %.2f)",
+		spawned_count, extra_target, (unsigned long)definition_index,
+		(double)origin.x, (double)origin.y, (double)origin.z);
+}
+
 /* ---------- public API */
 
 int photo_mode_available(void)
@@ -538,7 +924,7 @@ int photo_mode_available(void)
 
 int photo_mode_active(void)
 {
-	return photo.active ? 1 : 0;
+	return (photo.active || photo_orbit.active) ? 1 : 0;
 }
 
 int photo_mode_pt_native(void)
@@ -629,7 +1015,7 @@ void photo_mode_enter(void)
 		photo.entered_pt ? "path_traced" : "classic", photo.bounces);
 }
 
-void photo_mode_exit(void)
+static void photo_mode_exit_manual(void)
 {
 	if (!photo.active)
 		return;
@@ -653,6 +1039,13 @@ void photo_mode_exit(void)
 	platform_log("photo_mode: exited");
 }
 
+void photo_mode_exit(void)
+{
+	photo_orbit_reset();
+	bench_actors.spawned = FALSE;
+	photo_mode_exit_manual();
+}
+
 void photo_mode_update(void)
 {
 	struct halo_photo_mode_input in;
@@ -662,6 +1055,10 @@ void photo_mode_update(void)
 	boolean camera_moved, bounces_changed, dof_changed;
 	unsigned int dof_flags;
 	char saved_name[128];
+
+	photo_debug_hooks_parse_env();
+	bench_actors_update();
+	photo_orbit_update();
 
 	halo_photo_mode_input(&in);
 
@@ -716,7 +1113,7 @@ void photo_mode_update(void)
 	{
 		photo.prev_toggle = in.toggle;
 		photo.prev_exit = in.exit_key;
-		photo_mode_exit();
+		photo_mode_exit_manual();
 		return;
 	}
 
@@ -889,8 +1286,14 @@ void photo_mode_apply_camera(struct render_window *window)
 	rectangle2d const *vb;
 	float width, height, aspect, vfov;
 
-	if (!photo.active || !window)
+	if (!window)
 		return;
+	if (!photo.active)
+	{
+		if (photo_orbit.active)
+			photo_orbit_apply_camera(window);
+		return;
+	}
 	vb = &window->rasterizer_camera.viewport_bounds;
 	width = (float)(vb->x1 - vb->x0);
 	height = (float)(vb->y1 - vb->y0);

@@ -4,6 +4,10 @@ PHOTO_MODE.H
 Path Tracing Photo Mode (campaign solo & demo playback only; cleanly disabled
 in online multiplayer, online co-op, split-screen, dedicated server, VR, main
 menu, and Bink movies).
+
+Also hosts opt-in automated capture / benchmark hooks (no-op unless set):
+- HALO_PHOTO_ORBIT="dist,yaw_deg,pitch_deg,z_offset[,yaw_rate_deg_per_sec]"
+- HALO_BENCH_ACTORS="N[,spacing]"
 */
 
 #ifndef __HALO_LINUX_PHOTO_MODE_H
