@@ -707,8 +707,14 @@ static void render_window(
 		}
 		/* port: the material pass (structure_render.h) where the walk is
 		the pre-pass's too (the backend draws its draws in the pre-pass
-		alone, never as the surfaces') */
-		if (world_ao_walked)
+		alone, never as the surfaces'); Wave 21C: skip redundant D3D8 BSP
+		material submission when Mode 2 VisBuf PT owns world primary visibility */
+		if (world_ao_walked &&
+			(render_world_ao_again || render_marks_on || render_enumerating ||
+			rasterizer_debug_options.drawing_mode != 0 /* _rasterizer_drawing_mode_normal */ ||
+			rasterizer_debug_options.statistics_mode == 2 /* _rasterizer_statistics_mode_enabled */ ||
+			!world_ao_rt_scene_ready() || !world_rt_skip_prepass_lightmaps() ||
+			!halo_world_rt_pt_skip_d3d8_bsp()))
 			profile_scope(render_window_structure_render_materials_section, structure_render_materials();)
 		/* port: Wave 15A — draw deferred visible sky now against the populated opaque depth
 		buffer (Early-Z at depth == 1.0) before world_ao_prepass_end() runs LT2/PT compose */

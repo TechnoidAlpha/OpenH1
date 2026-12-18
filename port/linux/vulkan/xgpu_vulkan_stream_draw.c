@@ -8,12 +8,32 @@ reflection batching, water refraction, and deferred decals.
 
 #include "xgpu_vulkan_stream_internal.h"
 
+#define XGPU_VK_HINT_COLOR_DONT_CARE   (1u << 0)
+#define XGPU_VK_HINT_DEPTH_DONT_CARE   (1u << 1)
+#define XGPU_VK_HINT_STENCIL_DONT_CARE (1u << 2)
+#define XGPU_VK_HINT_DEPTH_READ_ONLY   (1u << 3)
+#define XGPU_VK_HINT_DEPTH_DISCARD     (1u << 4)
+#define XGPU_VK_HINT_CLEAR_EXTRA_2     (1u << 5)
+#define XGPU_VK_HINT_EXTRA_1_NONE      (1u << 6)
+#define XGPU_VK_HINT_STENCIL_NONE      (1u << 7)
+
+#define WATER_CATEGORY 19u
+#define HUD_CATEGORY   27u
+
+extern void xgpu_vulkan_pass_next_hint(uint32_t hints);
+extern int vkstream_pt_collapse_d3d8(void);
+extern void vkstream_pt_prepass_depth_clear_flush(int needed);
+extern int vkstream_post_3d_view;
+
 static void draw_walk(const struct draw_input *input);
 static int sky_capture_would_skip(void);
 static struct xgpu_vulkan_image *refraction_screen_copy_rect(struct xgpu_vulkan_image *src,
 	const struct xgpu_vulkan_image_description *size, const int32_t rectangle[4]);
 static void pt_camo_batch_flush(void);
 static int pt_plasma_shield_try_draw(const struct draw_input *input);
+static int hud_batch_enqueue(const struct draw_input *input);
+static void hud_batch_aux_check_feedback(void);
+void vkstream_hud_batch_flush(void);
 
 
 /* (M3) a draw of the structure's passes whose light the compose applies
@@ -397,6 +417,7 @@ void vkstream_sky_deferred_begin(void)
 	if (vkstream_prepass.active && xgpu_vulkan_lt2_primary_mode() == 2 && vkstream_pt_primary_active() &&
 		!vkstream_prepass.primary_drawn && vkstream_prepass.world_camera_captured && vkstream_prepass.begin_camera_valid)
 		vkstream_pt_primary_flush(NULL);
+	vkstream_pt_prepass_depth_clear_flush(1);
 	depth_img = vkstream_target_image(vkstream_s->depth);
 	vkstream_sky.deferred = 1;
 	vkstream_sky.early_z = vkstream_prepass.direct_depth && !vkstream_s->preparing && depth_img &&
@@ -549,6 +570,8 @@ static void draw_input(const struct draw_input *input)
 						vkstream_s->bound_color, vkstream_s->bound_depth, vkstream_sky.category);
 				vkstream_sky.layer_target = want_layer;
 				vkstream_targets_bind();
+				if (vkstream_pt_collapse_d3d8() && vkstream_sky.early_z)
+					xgpu_vulkan_pass_next_hint(XGPU_VK_HINT_DEPTH_READ_ONLY);
 				/* Lazy per-layer clear on the already-bound (layer, depth) targets so
 				   LOAD_OP_CLEAR fuses directly into the sky draw pass (saves 2 empty
 				   clear passes + 2 4K RGBA16F loads/frame, and skips unused layers). */
@@ -1165,6 +1188,8 @@ static int glass_trace(const struct draw_input *input)
 				vkstream_pt_pass_trace_mark("pre_glass_trace", vkstream_s->bound_color, vkstream_s->bound_depth, vkstream_sky.category);
 			vkstream_s->bound_mode = -1;
 			xgpu_vulkan_set_target_views(vkstream_glass.layer, depth->image, 0, 1);
+			if (vkstream_pt_collapse_d3d8())
+				xgpu_vulkan_pass_next_hint(XGPU_VK_HINT_DEPTH_READ_ONLY);
 			/* (cleared whole once a submission: after, lt2's kernel clears each
 			texel it takes, and a draw writes the layer nowhere else) */
 			if (!keeps_clean || !vkstream_glass.clean || vkstream_glass.clean_serial != xgpu_vulkan_serial())
@@ -1598,6 +1623,8 @@ void vkstream_glass_batch_flush(void)
 		vkstream_s->bound_base = 0;
 		vkstream_s->bound_views = 1;
 		xgpu_vulkan_set_target_views(vkstream_glass.layer, depth_image, 0, 1);
+		if (vkstream_pt_collapse_d3d8())
+			xgpu_vulkan_pass_next_hint(XGPU_VK_HINT_DEPTH_READ_ONLY);
 		if (!keeps_clean || !vkstream_glass.clean || vkstream_glass.clean_serial != xgpu_vulkan_serial())
 			xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS,
 				zero, 1.0f, 0);
@@ -1625,16 +1652,19 @@ void vkstream_glass_batch_flush(void)
 		/* Phase 2: ONE single LT2 reflection section over disjoint cluster rects (or union batch_rect). */
 		if (any_layer)
 		{
-			int can_in_place = kind == XGPU_RT_REFLECTION_GLASS &&
+			int water_under = kind == XGPU_RT_REFLECTION_WATER && xgpu_vulkan_pt_on() &&
+				xgpu_vulkan_lt2_water_under_on();
+			int can_in_place = (kind == XGPU_RT_REFLECTION_GLASS || water_under) &&
 				size->samples <= 1 && size->depth_or_layers <= 1 && xgpu_vulkan_image_storage(color);
 			struct xgpu_vulkan_image *screen = can_in_place ? color :
-				(kind == XGPU_RT_REFLECTION_GLASS && size->samples <= 1 && size->depth_or_layers <= 1 ?
+				((kind == XGPU_RT_REFLECTION_GLASS || water_under) &&
+					size->samples <= 1 && size->depth_or_layers <= 1 ?
 					vkstream_traced_screen(size) : NULL);
 			int32_t clusters[GLASS_BATCH_MAX][4];
 			int32_t pad = (screen && kind == XGPU_RT_REFLECTION_GLASS) ? 4 : 16;
 			uint32_t rect_count = 1u, c;
 
-			if (count > 1u)
+			if (count > 1u && kind != XGPU_RT_REFLECTION_WATER)
 			{
 				uint32_t cn = glass_batch_cluster_rects(glass_batch.entries, count, pad, clusters);
 				uint64_t union_area = (uint64_t)(batch_rect[2] - batch_rect[0]) *
@@ -1671,6 +1701,22 @@ void vkstream_glass_batch_flush(void)
 					}
 				}
 				vkstream_refraction.copied_from = NULL;
+			}
+			else if (screen && water_under)
+			{
+				struct xgpu_vulkan_image *refract_src = NULL;
+
+				if (!can_in_place)
+					xgpu_vulkan_image_copy_rectangle(color, 0, screen, batch_rect);
+				refract_src = refraction_screen_copy_rect(screen, size, batch_rect);
+				light = xgpu_vulkan_lt2_reflect_water_pt(vkstream_glass.layer, batch_rect, screen, refract_src);
+				if (light && !can_in_place)
+					xgpu_vulkan_image_copy_rectangle(screen, 0, color, batch_rect);
+				vkstream_refraction.copied_from = NULL;
+			}
+			else if (kind == XGPU_RT_REFLECTION_WATER)
+			{
+				light = xgpu_vulkan_lt2_reflect_water(vkstream_glass.layer, batch_rect);
 			}
 			else
 			{
@@ -1787,6 +1833,22 @@ static int glass_batch_can_append(uint32_t kind, struct xgpu_vulkan_image *color
 	4-6 redundant full-screen lt2_reflect_glass.comp dispatches when Halo omits per-pane scissors. */
 	if (kind == XGPU_RT_REFLECTION_GLASS)
 		return 1;
+	/* Wave 21C: batch coplanar disjoint BSP water clusters sharing the same water
+	   shader, bumpmap target, reflection cubemap, ripple constants, and plane tint
+	   into a single glass.layer pass + single water_under/reflect_water_pt dispatch. */
+	if (kind == XGPU_RT_REFLECTION_WATER)
+	{
+		const struct glass_batch_entry *first = &glass_batch.entries[0];
+
+		return vkstream_s->pipeline_id == first->pipeline_id &&
+			vkstream_s->stages[0].stage.source == first->stages[0].stage.source &&
+			vkstream_s->stages[0].stage.target == first->stages[0].stage.target &&
+			!memcmp(&vkstream_s->stages[3].stage, &first->stages[3].stage, sizeof(first->stages[3].stage)) &&
+			!memcmp(vkstream_s->constants[XGPU_VERTEX_CONSTANT_BIAS - 84],
+				first->constants[XGPU_VERTEX_CONSTANT_BIAS - 84],
+				3 * sizeof(first->constants[0])) &&
+			!memcmp(vkstream_s->uniforms.ps_c0[0], first->uniforms.ps_c0[0], sizeof(first->uniforms.ps_c0[0]));
+	}
 	for (i = 0; i < glass_batch.count; i++)
 	{
 		const struct glass_batch_entry *prev = &glass_batch.entries[i];
@@ -1829,19 +1891,25 @@ static int glass_batch_enqueue(const struct draw_input *input)
 		return 0;
 	key = &vkstream_s->definition->key;
 	kind = XGPU_RT_REFLECTION_OF(key->pixel.texture_modes);
-	if (kind != XGPU_RT_REFLECTION_GLASS && kind != XGPU_RT_REFLECTION_MODEL)
+	if (kind != XGPU_RT_REFLECTION_GLASS && kind != XGPU_RT_REFLECTION_MODEL &&
+		!(kind == XGPU_RT_REFLECTION_WATER && vkstream_pt_collapse_d3d8() &&
+			vkstream_pt_primary_active() && vkstream_sky.category == WATER_CATEGORY))
 		return 0;
-	/* Never batch draws that modify depth or stencil (Phase 1 disables depth/stencil writes). */
-	if (key->depth_test && key->depth_write)
+	/* Never batch draws that modify depth or stencil (Phase 1 disables depth/stencil writes),
+	   except coplanar disjoint water clusters whose base_map already wrote depth or whose
+	   Phase 3 forward draw writes depth in exact order. */
+	if (kind != XGPU_RT_REFLECTION_WATER && key->depth_test && key->depth_write)
 		return 0;
 	if (key->stencil_test && key->stencil_write_mask &&
 		(key->stencil_fail != XGPU_STENCIL_KEEP || key->stencil_depth_fail != XGPU_STENCIL_KEEP ||
 		key->stencil_pass != XGPU_STENCIL_KEEP))
 		return 0;
-	/* Never batch draws that sample a render target (e.g. feedback copy of color). */
+	/* Never batch draws that sample a render target (e.g. feedback copy of color),
+	   except water's bumpmap render target (stage != current color). */
 	for (s = 0; s < XGPU_STREAM_TEXTURE_STAGES; s++)
 	{
-		if (vkstream_s->stages[s].stage.source == _source_target)
+		if (vkstream_s->stages[s].stage.source == _source_target &&
+			!(kind == XGPU_RT_REFLECTION_WATER && vkstream_s->stages[s].stage.target != vkstream_s->color))
 			return 0;
 	}
 	color = vkstream_target_image(vkstream_s->color);
@@ -2028,7 +2096,8 @@ static int glass_batch_interleave(const struct draw_input *input)
 
 	if (!glass_batch.count ||
 		(glass_batch.kind != XGPU_RT_REFLECTION_GLASS &&
-			!(pt_native && glass_batch.kind == XGPU_RT_REFLECTION_MODEL)) ||
+			!(pt_native && glass_batch.kind == XGPU_RT_REFLECTION_MODEL) &&
+			!(vkstream_pt_collapse_d3d8() && glass_batch.kind == XGPU_RT_REFLECTION_WATER)) ||
 		vkstream_s->preparing || glass_draw() || !vkstream_s->pipeline_id ||
 		vkstream_s->pipeline_id >= XGPU_STREAM_PIPELINES || !vkstream_s->definition || !input->count)
 		return 0;
@@ -2038,8 +2107,6 @@ static int glass_batch_interleave(const struct draw_input *input)
 		glass_batch.category != vkstream_sky.category || glass_batch.motion_objects != vkstream_motion.objects)
 		return 0;
 	key = &vkstream_s->definition->key;
-	if (!key->blend || (key->depth_test && key->depth_write))
-		return 0;
 	if (key->stencil_test && key->stencil_write_mask &&
 		(key->stencil_fail != XGPU_STENCIL_KEEP || key->stencil_depth_fail != XGPU_STENCIL_KEEP ||
 		key->stencil_pass != XGPU_STENCIL_KEEP))
@@ -2050,15 +2117,31 @@ static int glass_batch_interleave(const struct draw_input *input)
 	depth = vkstream_target_get(vkstream_s->depth);
 	if (!color || !depth || color != glass_batch.color_image || depth->image != glass_batch.depth_image)
 		return 0;
+	for (s = 0; s < XGPU_STREAM_TEXTURE_STAGES; s++)
+	{
+		if (vkstream_s->stages[s].stage.source == _source_target)
+			return 0;
+	}
+	if (glass_batch.kind == XGPU_RT_REFLECTION_WATER)
+	{
+		/* Coplanar water cluster pre-passes (base_map_alpha writing screen.a and
+		   base_map_color tinting seabed via ZERO/SRC_COLOR): draw immediately into
+		   the already-open (color, depth) pass before Phase 2 copies screen & traces water! */
+		if (vkstream_sky.category == WATER_CATEGORY && key->depth_test && !key->stencil_test &&
+			((!key->blend && key->color_mask == 8u) ||
+			 (key->blend && key->blend_operation == XGPU_BLEND_ADD &&
+			  key->blend_source == XGPU_BLEND_ZERO &&
+			  key->blend_destination == XGPU_BLEND_SOURCE_COLOR &&
+			  key->color_mask == 7u)))
+			return 2;
+		return 0;
+	}
+	if (!key->blend || (key->depth_test && key->depth_write))
+		return 0;
 	if (vkstream_s->pipelines[vkstream_s->pipeline_id].effect)
 	{
 		if (!pt_native || !depth->depth_copy || depth->depth_copied_from != depth->image ||
 			depth->depth_copied != depth->depth_writes)
-			return 0;
-	}
-	for (s = 0; s < XGPU_STREAM_TEXTURE_STAGES; s++)
-	{
-		if (vkstream_s->stages[s].stage.source == _source_target)
 			return 0;
 	}
 	/* Tint pass (DST_COLOR / ZERO or Halo's shader_transparent_glass ZERO / SRC_COLOR)
@@ -2761,6 +2844,8 @@ static void pt_camo_batch_flush(void)
 		vkstream_s->bound_base = 0;
 		vkstream_s->bound_views = 1;
 		xgpu_vulkan_set_target_views(vkstream_glass.layer, depth_image, 0, 1);
+		if (vkstream_pt_collapse_d3d8())
+			xgpu_vulkan_pass_next_hint(XGPU_VK_HINT_DEPTH_READ_ONLY);
 		if (!keeps_clean || !vkstream_glass.clean || vkstream_glass.clean_serial != xgpu_vulkan_serial())
 			xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS,
 				zero, 1.0f, 0);
@@ -3079,6 +3164,422 @@ static int pt_camo_batch_allows_pass1(void)
 	if (key->depth_test && key->depth_write && !key->blend)
 		return 1;
 	return 0;
+}
+
+/* ---------- Wave 21C: Post-3D HUD Pass Coalescing
+
+Halo draws the 2D HUD in 3 render passes:
+  Pass 1: weapon/unit HUD onto (back_buffer, depth_buffer)
+  Pass 2: 64x64 motion sensor blips onto aux target 4 (no depth, independent of Pass 1)
+  Pass 3: motion sensor composite + remaining HUD onto (back_buffer, depth_buffer)
+
+Queueing Pass 1 draws in hud_batch allows Pass 2 (64x64 motion sensor) to run first,
+then Pass 1 replays onto (back_buffer, depth_buffer) with XGPU_VK_HINT_DEPTH_DISCARD
+(LOAD_OP_DONT_CARE + STORE_OP_DONT_CARE on unused post-3D depth/stencil) and leaves the
+pass open so Pass 3 appends directly into the same single 4K render pass. */
+
+#define HUD_BATCH_MAX         256u
+#define HUD_BATCH_ARENA_LIMIT (4u << 20)
+
+static struct
+{
+	struct glass_batch_entry *entries;
+	struct glass_batch_saved *saved;
+	uint32_t count;
+	uint32_t color_id, depth_id, samples, views, base;
+	int hud_group;
+	struct xgpu_vulkan_image *color_image, *depth_image;
+	uint32_t category;
+	int motion_objects;
+	int in_aux;
+	int aux_drawn;
+	int flushing;
+	uint32_t aux_target_id;
+	unsigned char *arena;
+	uint32_t arena_used, arena_capacity;
+} hud_batch;
+
+static int hud_batch_arena_push(const void *data, uint32_t bytes, uint32_t *offset_out)
+{
+	uint32_t aligned = (hud_batch.arena_used + 15u) & ~15u;
+	uint32_t needed;
+
+	if (!bytes)
+	{
+		*offset_out = aligned;
+		return 1;
+	}
+	if (bytes > HUD_BATCH_ARENA_LIMIT || aligned > HUD_BATCH_ARENA_LIMIT - bytes)
+		return 0;
+	needed = aligned + bytes;
+	if (needed > hud_batch.arena_capacity)
+	{
+		uint32_t cap = hud_batch.arena_capacity ? hud_batch.arena_capacity : 65536u;
+		unsigned char *grown;
+
+		while (cap < needed)
+		{
+			if (cap >= HUD_BATCH_ARENA_LIMIT)
+			{
+				cap = HUD_BATCH_ARENA_LIMIT;
+				break;
+			}
+			cap *= 2u;
+		}
+		if (cap < needed)
+			return 0;
+		grown = realloc(hud_batch.arena, cap);
+		if (!grown)
+			return 0;
+		hud_batch.arena = grown;
+		hud_batch.arena_capacity = cap;
+	}
+	memcpy(hud_batch.arena + aligned, data, bytes);
+	hud_batch.arena_used = needed;
+	*offset_out = aligned;
+	return 1;
+}
+
+static void hud_batch_make_input(struct glass_batch_entry *entry, struct draw_input *input)
+{
+	uint32_t s;
+
+	memset(input, 0, sizeof(*input));
+	for (s = 0; s < 16u; s++)
+	{
+		if (entry->stream_has_data[s])
+			entry->sources[s].data = hud_batch.arena + entry->stream_data_offset[s];
+	}
+	input->attributes = entry->attributes;
+	input->strides = entry->strides;
+	input->present = entry->present;
+	input->sources = entry->sources;
+	input->values = (const float (*)[4])entry->values;
+	input->integers = entry->integers;
+	input->primitive = entry->primitive;
+	input->count = entry->count;
+	input->indices = entry->has_indices ? (const uint16_t *)(hud_batch.arena + entry->indices_offset) : NULL;
+	input->index_range = entry->index_range;
+	input->vertex_offset = entry->vertex_offset;
+}
+
+void vkstream_hud_batch_frame_reset(void)
+{
+	hud_batch.in_aux = 0;
+	hud_batch.aux_drawn = 0;
+	hud_batch.aux_target_id = 0;
+}
+
+void vkstream_hud_batch_flush(void)
+{
+	uint32_t count = hud_batch.count;
+	struct glass_batch_saved *saved = hud_batch.saved;
+	const struct glass_batch_entry *prev_applied = NULL;
+	uint32_t i;
+	int keep_bound;
+
+	if (!count || hud_batch.flushing)
+		return;
+	hud_batch.flushing = 1;
+	hud_batch.count = 0;
+	hud_batch.in_aux = 0;
+	hud_batch.aux_target_id = 0;
+
+	saved->pipeline_id = vkstream_s->pipeline_id;
+	saved->definition = vkstream_s->definition;
+	saved->pipeline = vkstream_s->pipeline;
+	saved->dynamic = vkstream_s->dynamic;
+	saved->uniforms = vkstream_s->uniforms;
+	saved->uniforms_serial = vkstream_s->uniforms_serial;
+	saved->uniforms_set = vkstream_s->uniforms_set;
+	saved->uniforms_dirty = vkstream_s->uniforms_dirty;
+	saved->uniforms_dirty_mask = vkstream_s->uniforms_dirty_mask;
+	memcpy(saved->constants, vkstream_s->constants, sizeof(saved->constants));
+	memcpy(saved->stages, vkstream_s->stages, sizeof(saved->stages));
+	memcpy(saved->border, vkstream_s->border, sizeof(saved->border));
+	memcpy(saved->textures, vkstream_s->textures, sizeof(saved->textures));
+	saved->textures_dirty = vkstream_s->textures_dirty;
+	saved->feedback_bound = vkstream_s->feedback_bound;
+	saved->textures_serial = vkstream_s->textures_serial;
+	saved->color = vkstream_s->color;
+	saved->depth = vkstream_s->depth;
+	saved->samples = vkstream_s->samples;
+	saved->views = vkstream_s->views;
+	saved->base = vkstream_s->base;
+	saved->hud_group = vkstream_s->hud_group;
+	saved->sky_category = vkstream_sky.category;
+	saved->motion_objects = vkstream_motion.objects;
+
+	vkstream_s->color = hud_batch.color_id;
+	vkstream_s->depth = hud_batch.depth_id;
+	vkstream_s->samples = hud_batch.samples;
+	vkstream_s->views = hud_batch.views;
+	vkstream_s->base = hud_batch.base;
+	vkstream_s->hud_group = hud_batch.hud_group;
+	vkstream_sky.category = hud_batch.category;
+	vkstream_motion.objects = hud_batch.motion_objects;
+
+	vkstream_coalesced_draw_flush();
+	vkstream_s->bound_mode = -1;
+	vkstream_targets_bind();
+	if (vkstream_pt_collapse_d3d8() && vkstream_post_3d_view && hud_batch.depth_image)
+		xgpu_vulkan_pass_next_hint(XGPU_VK_HINT_DEPTH_DISCARD);
+
+	for (i = 0; i < count; i++)
+	{
+		struct draw_input input;
+
+		glass_batch_apply(&hud_batch.entries[i], prev_applied);
+		prev_applied = &hud_batch.entries[i];
+		hud_batch_make_input(&hud_batch.entries[i], &input);
+		(void)vkstream_draw_pipeline(&input, 0);
+	}
+	vkstream_coalesced_draw_flush();
+
+	keep_bound = saved->color == hud_batch.color_id && saved->depth == hud_batch.depth_id &&
+		saved->samples == hud_batch.samples && saved->views == hud_batch.views &&
+		saved->base == hud_batch.base && saved->hud_group == hud_batch.hud_group;
+
+	vkstream_s->pipeline_id = saved->pipeline_id;
+	vkstream_s->definition = saved->definition;
+	vkstream_s->pipeline = saved->pipeline;
+	vkstream_s->dynamic = saved->dynamic;
+	vkstream_s->uniforms = saved->uniforms;
+	vkstream_s->uniforms_serial = saved->uniforms_serial;
+	vkstream_s->uniforms_set = saved->uniforms_set;
+	vkstream_s->uniforms_dirty = 1;
+	vkstream_s->uniforms_dirty_mask = UNIFORMS_DIRTY_ALL;
+	memcpy(vkstream_s->constants, saved->constants, sizeof(vkstream_s->constants));
+	vkstream_s->constants_changed[0] = vkstream_s->constants_changed[1] = vkstream_s->constants_changed[2] = ~(uint64_t)0;
+	vkstream_s->constants_both_uploaded = 0;
+	vkstream_s->effect_valid = 0;
+	vkstream_s->uniforms_effect = 0;
+	memcpy(vkstream_s->stages, saved->stages, sizeof(vkstream_s->stages));
+	memcpy(vkstream_s->border, saved->border, sizeof(vkstream_s->border));
+	memcpy(vkstream_s->textures, saved->textures, sizeof(vkstream_s->textures));
+	vkstream_s->feedback_bound = saved->feedback_bound;
+	vkstream_s->textures_dirty = vkstream_s->textures_serial != saved->textures_serial ? TEXTURES_ALL : saved->textures_dirty;
+	vkstream_s->textures_serial = saved->textures_serial;
+	vkstream_s->color = saved->color;
+	vkstream_s->depth = saved->depth;
+	vkstream_s->samples = saved->samples;
+	vkstream_s->views = saved->views;
+	vkstream_s->base = saved->base;
+	vkstream_s->hud_group = saved->hud_group;
+	vkstream_sky.category = saved->sky_category;
+	vkstream_motion.objects = saved->motion_objects;
+	if (!keep_bound)
+		vkstream_s->bound_mode = -1;
+	hud_batch.arena_used = 0;
+	hud_batch.flushing = 0;
+}
+
+/* Called at the top of targets_bind() (outside stream_set_targets so standalone
+   unit tests stay untouched). Returns 1 if returning from the aux motion-sensor
+   target back to the main HUD target and vkstream_hud_batch_flush() already
+   bound and opened the coalesced HUD pass. */
+int vkstream_hud_batch_on_targets_bind(void)
+{
+	if (!hud_batch.count || hud_batch.flushing)
+		return 0;
+	if (vkstream_s->preparing || vkstream_prepass.active)
+	{
+		vkstream_hud_batch_flush();
+		return 0;
+	}
+	if (!hud_batch.in_aux)
+	{
+		if (vkstream_s->color == hud_batch.color_id && vkstream_s->depth == hud_batch.depth_id &&
+			vkstream_s->samples == hud_batch.samples && vkstream_s->views == hud_batch.views &&
+			vkstream_s->base == hud_batch.base && vkstream_s->hud_group == hud_batch.hud_group)
+			return 0;
+		if (!hud_batch.aux_drawn && vkstream_s->color != 0 && vkstream_s->color != hud_batch.color_id &&
+			vkstream_s->depth == 0 && vkstream_s->samples <= 1u && vkstream_s->views <= 1u)
+		{
+			struct stream_target *t = vkstream_target_get(vkstream_s->color);
+
+			if (t && !t->depth && t->image && t->width <= 256u && t->height <= 256u)
+			{
+				hud_batch.in_aux = 1;
+				hud_batch.aux_target_id = vkstream_s->color;
+				return 0;
+			}
+		}
+		vkstream_hud_batch_flush();
+		return 0;
+	}
+	if (vkstream_s->color == hud_batch.aux_target_id && vkstream_s->depth == 0)
+		return 0;
+	hud_batch.in_aux = 0;
+	hud_batch.aux_target_id = 0;
+	hud_batch.aux_drawn = 1;
+	if (vkstream_s->color == hud_batch.color_id && vkstream_s->depth == hud_batch.depth_id &&
+		vkstream_s->samples == hud_batch.samples && vkstream_s->views == hud_batch.views &&
+		vkstream_s->base == hud_batch.base && vkstream_s->hud_group == hud_batch.hud_group)
+	{
+		vkstream_hud_batch_flush();
+		return 1;
+	}
+	vkstream_hud_batch_flush();
+	return 0;
+}
+
+void vkstream_hud_batch_on_clear(uint32_t color_id, uint32_t depth_id)
+{
+	if (!hud_batch.count)
+		return;
+	if (hud_batch.in_aux && color_id == hud_batch.aux_target_id && depth_id == 0)
+		return;
+	vkstream_hud_batch_flush();
+}
+
+static void hud_batch_aux_check_feedback(void)
+{
+	uint32_t s;
+
+	if (!hud_batch.count || !hud_batch.in_aux)
+		return;
+	for (s = 0; s < XGPU_STREAM_TEXTURE_STAGES; s++)
+	{
+		if (vkstream_s->stages[s].stage.source == _source_target &&
+			vkstream_s->stages[s].stage.target == hud_batch.color_id)
+		{
+			vkstream_hud_batch_flush();
+			return;
+		}
+	}
+}
+
+static int hud_batch_enqueue(const struct draw_input *input)
+{
+	const struct xgpu_stream_pipeline_key *key;
+	struct stream_target *color_t, *depth_t;
+	struct glass_batch_entry *entry;
+	uint32_t saved_arena, s;
+
+	if (!vkstream_pt_collapse_d3d8() || !vkstream_post_3d_view || !xgpu_vulkan_pt_on() ||
+		vkstream_s->preparing || vkstream_prepass.active || vkstream_s->pt_linear_3d ||
+		vkstream_sky.category != HUD_CATEGORY || hud_batch.aux_drawn || hud_batch.in_aux ||
+		vkstream_s->samples > 1u || vkstream_s->views > 1u ||
+		!vkstream_s->pipeline_id || vkstream_s->pipeline_id >= XGPU_STREAM_PIPELINES ||
+		!vkstream_s->definition || !input->count)
+		return 0;
+	key = &vkstream_s->definition->key;
+	if (key->depth_test || key->depth_write || key->stencil_test)
+		return 0;
+	for (s = 0; s < XGPU_STREAM_TEXTURE_STAGES; s++)
+	{
+		if (vkstream_s->stages[s].stage.source == _source_target)
+			return 0;
+	}
+	color_t = vkstream_target_get(vkstream_s->color);
+	depth_t = vkstream_target_get(vkstream_s->depth);
+	if (!color_t || color_t->depth || !color_t->image || color_t->multisampled ||
+		(vkstream_s->depth && (!depth_t || !depth_t->image)))
+		return 0;
+	if (!hud_batch.entries)
+	{
+		hud_batch.entries = calloc(HUD_BATCH_MAX, sizeof(*hud_batch.entries));
+		hud_batch.saved = calloc(1, sizeof(*hud_batch.saved));
+		if (!hud_batch.entries || !hud_batch.saved)
+		{
+			free(hud_batch.entries);
+			free(hud_batch.saved);
+			hud_batch.entries = NULL;
+			hud_batch.saved = NULL;
+			return 0;
+		}
+	}
+	if (hud_batch.count && (hud_batch.count >= HUD_BATCH_MAX ||
+		hud_batch.color_id != vkstream_s->color || hud_batch.depth_id != vkstream_s->depth ||
+		hud_batch.color_image != color_t->image ||
+		hud_batch.depth_image != (depth_t ? depth_t->image : NULL) ||
+		hud_batch.samples != vkstream_s->samples || hud_batch.views != vkstream_s->views ||
+		hud_batch.base != vkstream_s->base || hud_batch.hud_group != vkstream_s->hud_group ||
+		hud_batch.category != vkstream_sky.category || hud_batch.motion_objects != vkstream_motion.objects))
+	{
+		vkstream_hud_batch_flush();
+		return 0;
+	}
+	vkstream_textures_bind();
+	if (vkstream_s->feedback_bound)
+		return 0;
+
+	saved_arena = hud_batch.arena_used;
+	entry = &hud_batch.entries[hud_batch.count];
+	entry->pipeline_id = vkstream_s->pipeline_id;
+	entry->definition = vkstream_s->definition;
+	entry->pipeline = vkstream_s->pipeline;
+	entry->dynamic = vkstream_s->dynamic;
+	entry->uniforms = vkstream_s->uniforms;
+	entry->uniforms_serial = vkstream_s->uniforms_serial;
+	entry->has_previous_constants = 0;
+	memcpy(entry->constants, vkstream_s->constants,
+		(size_t)XGPU_STREAM_PREVIOUS_CONSTANTS * sizeof(vkstream_s->constants[0]));
+	memcpy(entry->stages, vkstream_s->stages, sizeof(entry->stages));
+	memcpy(entry->border, vkstream_s->border, sizeof(entry->border));
+	memcpy(entry->textures, vkstream_s->textures, sizeof(entry->textures));
+	entry->textures_serial = vkstream_s->textures_serial;
+	memcpy(entry->attributes, input->attributes, sizeof(entry->attributes));
+	memcpy(entry->strides, input->strides, sizeof(entry->strides));
+	entry->present = input->present;
+	memcpy(entry->values, input->values, sizeof(entry->values));
+	entry->integers = input->integers;
+	entry->primitive = input->primitive;
+	entry->count = input->count;
+	entry->index_range = input->index_range;
+	entry->vertex_offset = input->vertex_offset;
+	entry->has_indices = 0;
+	entry->indices_offset = 0;
+	if (input->indices)
+	{
+		uint64_t index_bytes = (uint64_t)input->count * sizeof(uint16_t);
+
+		if (index_bytes > HUD_BATCH_ARENA_LIMIT ||
+			!hud_batch_arena_push(input->indices, (uint32_t)index_bytes, &entry->indices_offset))
+		{
+			hud_batch.arena_used = saved_arena;
+			vkstream_hud_batch_flush();
+			return 0;
+		}
+		entry->has_indices = 1;
+	}
+	for (s = 0; s < 16u; s++)
+	{
+		entry->sources[s] = input->sources[s];
+		entry->stream_has_data[s] = 0;
+		entry->stream_data_offset[s] = 0;
+		if ((input->present & (1u << s)) && !input->sources[s].segment &&
+			input->sources[s].data && input->sources[s].bytes)
+		{
+			if (!hud_batch_arena_push(input->sources[s].data, input->sources[s].bytes, &entry->stream_data_offset[s]))
+			{
+				hud_batch.arena_used = saved_arena;
+				vkstream_hud_batch_flush();
+				return 0;
+			}
+			entry->stream_has_data[s] = 1;
+			entry->sources[s].data = NULL;
+			entry->sources[s].uploaded = 0;
+		}
+	}
+	memset(entry->rectangle, 0, sizeof(entry->rectangle));
+	entry->is_glass = 0;
+	if (!hud_batch.count)
+	{
+		hud_batch.color_id = vkstream_s->color;
+		hud_batch.depth_id = vkstream_s->depth;
+		hud_batch.samples = vkstream_s->samples;
+		hud_batch.views = vkstream_s->views;
+		hud_batch.base = vkstream_s->base;
+		hud_batch.hud_group = vkstream_s->hud_group;
+		hud_batch.color_image = color_t->image;
+		hud_batch.depth_image = depth_t ? depth_t->image : NULL;
+		hud_batch.category = vkstream_sky.category;
+		hud_batch.motion_objects = vkstream_motion.objects;
+	}
+	hud_batch.count++;
+	return 1;
 }
 
 /* Pre-warm depth_copy ONCE at TRACED_GLASS_CATEGORY entry when already allocated & stale
@@ -3531,7 +4032,7 @@ int vkstream_decal_draw(const struct draw_input *input)
 	if (!color || color->image != vkstream_decal->color || !depth || !depth->image || vkstream_s->samples > 1 || vkstream_s->views > 1)
 		return 0;
 	vkstream_glass_batch_flush();
-	if (!vkstream_decal->cleared)
+	if (!vkstream_decal->cleared && !vkstream_pt_collapse_d3d8())
 	{
 		static const float zero[4];
 		int32_t whole[1][4] = { { 0, 0, (int32_t)vkstream_prepass.width, (int32_t)vkstream_prepass.height } };
@@ -3568,6 +4069,17 @@ int vkstream_decal_draw(const struct draw_input *input)
 	extras[2] = vkstream_decal->light;
 	xgpu_vulkan_set_extra_targets(extras, 3, vkstream_material->targets[0]);
 	xgpu_vulkan_set_target_views(vkstream_material->targets[0], depth->image, 0, 1);
+	if (vkstream_pt_collapse_d3d8())
+	{
+		/* Wave 21C: fuse decal->light LOAD_OP_CLEAR directly into the 4-MRT decal pass
+		   (eliminates the empty decal_light_clear pass + 1x 4K load), mark depth+stencil
+		   storeOp=NONE (decals never write depth/stencil), and mark unwritten dummy extras[1]
+		   storeOp=NONE in PT-native mode. */
+		xgpu_vulkan_pass_next_hint(
+			(!vkstream_decal->cleared ? XGPU_VK_HINT_CLEAR_EXTRA_2 : 0u) |
+			XGPU_VK_HINT_DEPTH_READ_ONLY |
+			(vkstream_prepass.pt_native ? XGPU_VK_HINT_EXTRA_1_NONE : 0u));
+	}
 	vkstream_decal->depth = depth->image;
 	if (!decal_variant_draw(input, under, mode))
 	{
@@ -3582,6 +4094,7 @@ int vkstream_decal_draw(const struct draw_input *input)
 	{
 		/* (the targets left bound for the next decal, a run of them one pass:
 		decal_run_end, or targets_bind binding any others, ends it) */
+		vkstream_decal->cleared = 1;
 		vkstream_decal->pending = 1;
 		vkstream_decal->run = 1;
 	}
@@ -3922,13 +4435,30 @@ static void draw_walk(const struct draw_input *input)
 			vkstream_glass_batch_flush();
 			if (pt_plasma_shield_try_draw(input))
 				return;
+			if (hud_batch.in_aux)
+				hud_batch_aux_check_feedback();
+			else if (hud_batch_enqueue(input))
+				return;
+			else if (hud_batch.count)
+				vkstream_hud_batch_flush();
 			if (!glass_trace(input))
+			{
+				if (vkstream_pt_collapse_d3d8() && vkstream_post_3d_view && xgpu_vulkan_pt_on() &&
+					vkstream_sky.category == HUD_CATEGORY && !vkstream_s->pt_linear_3d &&
+					vkstream_s->depth && definition && !definition->key.depth_test &&
+					!definition->key.depth_write && !definition->key.stencil_test)
+				{
+					vkstream_targets_bind();
+					xgpu_vulkan_pass_next_hint(XGPU_VK_HINT_DEPTH_DISCARD);
+				}
 				vkstream_draw_pipeline(input, 0);
+			}
 		}
 		vkstream_prepass_twin_prepare(input);
 		return;
 	}
 	vkstream_glass_batch_flush();
+	vkstream_hud_batch_flush();
 	/* (a map prepared: the world's pipeline made as the others, and its
 	twin; its stand-in only where its shaders cannot be made; with the light
 	pass, a model's material and colourless ones too: compose_prepare) */

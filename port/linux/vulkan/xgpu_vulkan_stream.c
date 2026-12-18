@@ -137,6 +137,20 @@ struct vkstream_pending_clear_state vkstream_pending_clear;
 struct vkstream_pt_pass_trace_state vkstream_pass_trace;
 int vkstream_lt2_held_frame;
 int vkstream_fog_screen_depth_cleared;
+int vkstream_post_3d_view;
+
+#define XGPU_VK_HINT_DEPTH_DONT_CARE   (1u << 1)
+#define XGPU_VK_HINT_STENCIL_DONT_CARE (1u << 2)
+#define XGPU_VK_HINT_STENCIL_NONE      (1u << 7)
+#define HUD_CATEGORY                   27u
+
+extern void xgpu_vulkan_pass_next_hint(uint32_t hints);
+extern int vkstream_pt_collapse_d3d8(void);
+extern void vkstream_pt_prepass_depth_clear_flush(int needed);
+extern void vkstream_hud_batch_flush(void);
+extern void vkstream_hud_batch_frame_reset(void);
+extern int vkstream_hud_batch_on_targets_bind(void);
+extern void vkstream_hud_batch_on_clear(uint32_t color_id, uint32_t depth_id);
 
 /* Local shims preserving verbatim test-inspected call sites in stream_set_targets */
 static void prepass_prepare(void) { vkstream_prepass_prepare(); }
@@ -521,8 +535,20 @@ static int depth_copy_make_ex(struct xgpu_vulkan_image *from, struct xgpu_vulkan
 		vkstream_pt_pass_trace_mark("pre_depth_copy", stream.bound_color, stream.bound_depth, vkstream_sky.category);
 	stream.bound_mode = -1;
 	xgpu_vulkan_set_target_views(NULL, into, 0, 1);
-	xgpu_vulkan_clear((const int32_t (*)[4])whole, 1,
-		XGPU_VULKAN_CLEAR_DEPTH | (clear_stencil ? XGPU_VULKAN_CLEAR_STENCIL : 0u), zero, 1.0f, 0);
+	if (vkstream_pt_collapse_d3d8())
+	{
+		/* Fullscreen COMPARE_ALWAYS depth overwrite: LOAD_OP_DONT_CARE avoids the
+		   redundant depth+stencil clear; STENCIL_NONE preserves stencil when !clear_stencil
+		   and skips stencil writeback in both cases. */
+		xgpu_vulkan_pass_next_hint(XGPU_VK_HINT_DEPTH_DONT_CARE |
+			(clear_stencil ? XGPU_VK_HINT_STENCIL_DONT_CARE : 0u) |
+			XGPU_VK_HINT_STENCIL_NONE);
+	}
+	else
+	{
+		xgpu_vulkan_clear((const int32_t (*)[4])whole, 1,
+			XGPU_VULKAN_CLEAR_DEPTH | (clear_stencil ? XGPU_VULKAN_CLEAR_STENCIL : 0u), zero, 1.0f, 0);
+	}
 	xgpu_vulkan_draw(&draw);
 	if (vkstream_pass_trace.active)
 		vkstream_pt_pass_trace_mark("depth_copy_make", NULL, into, vkstream_sky.category);
@@ -714,8 +740,24 @@ int vkstream_depth_upsample_make(struct xgpu_vulkan_image *from, struct xgpu_vul
 		int whole_dst = dst_rect[0] <= 0 && dst_rect[1] <= 0 &&
 			dst_rect[2] >= (int32_t)destination->width && dst_rect[3] >= (int32_t)destination->height;
 
-		xgpu_vulkan_clear((const int32_t (*)[4])clear_rect, 1,
-			XGPU_VULKAN_CLEAR_STENCIL | (whole_dst ? XGPU_VULKAN_CLEAR_DEPTH : 0u), zero, 1.0f, 0);
+		if (vkstream_pt_collapse_d3d8() && whole_dst)
+		{
+			if (copy_stencil)
+			{
+				xgpu_vulkan_pass_next_hint(XGPU_VK_HINT_DEPTH_DONT_CARE);
+				xgpu_vulkan_clear((const int32_t (*)[4])clear_rect, 1, XGPU_VULKAN_CLEAR_STENCIL, zero, 1.0f, 0);
+			}
+			else
+			{
+				xgpu_vulkan_pass_next_hint(XGPU_VK_HINT_DEPTH_DONT_CARE | XGPU_VK_HINT_STENCIL_DONT_CARE |
+					XGPU_VK_HINT_STENCIL_NONE);
+			}
+		}
+		else
+		{
+			xgpu_vulkan_clear((const int32_t (*)[4])clear_rect, 1,
+				XGPU_VULKAN_CLEAR_STENCIL | (whole_dst ? XGPU_VULKAN_CLEAR_DEPTH : 0u), zero, 1.0f, 0);
+		}
 	}
 	draw.pipeline = depth_pipe;
 	draw.uniforms = depth_range;
@@ -952,6 +994,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_stream_target(uint32_t number)
 	struct stream_target *target = target_get(number);
 
 	glass_batch_flush();
+	vkstream_hud_batch_flush();
 	coalesced_draw_flush();
 	target_resolve(target);
 	return target ? target->image : NULL;
@@ -963,6 +1006,7 @@ unsigned char *xgpu_vulkan_stream_read(uint32_t number, uint32_t *width, uint32_
 	unsigned char *pixels;
 
 	glass_batch_flush();
+	vkstream_hud_batch_flush();
 	coalesced_draw_flush();
 	if (!target || target->depth)
 		return NULL;
@@ -983,6 +1027,7 @@ uint16_t *xgpu_vulkan_stream_read_halves(uint32_t number, uint32_t *width, uint3
 	struct stream_target *target = target_get(number);
 	uint16_t *halves = NULL;
 
+	vkstream_hud_batch_flush();
 	coalesced_draw_flush();
 	if (!target || target->depth || target->format != XGPU_VULKAN_FORMAT_RGBA16F)
 		return NULL;
@@ -1021,6 +1066,7 @@ uint32_t vkstream_ids_target;
 
 int xgpu_vulkan_stream_ids_begin(uint32_t number, uint32_t depth)
 {
+	vkstream_hud_batch_flush();
 	coalesced_draw_flush();
 	vkstream_ids_target = number;
 	return xgpu_vulkan_inspect_begin(depth);
@@ -1030,6 +1076,7 @@ void xgpu_vulkan_stream_ids_draw(uint32_t index)
 {
 	struct stream_target *target = target_get(vkstream_ids_target);
 
+	vkstream_hud_batch_flush();
 	coalesced_draw_flush();
 	xgpu_vulkan_inspect_next(index, target ? target->image : NULL, target ? target->multisampled : NULL);
 }
@@ -1038,12 +1085,14 @@ uint32_t *xgpu_vulkan_stream_ids_read(uint32_t number, uint32_t *width, uint32_t
 {
 	struct stream_target *target = target_get(number);
 
+	vkstream_hud_batch_flush();
 	coalesced_draw_flush();
 	return target ? xgpu_vulkan_inspect_read(target->image, width, height) : NULL;
 }
 
 void xgpu_vulkan_stream_ids_end(void)
 {
+	vkstream_hud_batch_flush();
 	coalesced_draw_flush();
 	vkstream_ids_target = 0;
 	xgpu_vulkan_inspect_end();
@@ -1054,6 +1103,7 @@ void xgpu_vulkan_stream_set_vr_target(uint32_t number, struct xgpu_vulkan_image 
 	const struct xgpu_vulkan_image_description *description;
 	struct stream_target *target;
 
+	vkstream_hud_batch_flush();
 	coalesced_draw_flush();
 	if (!image || !number)
 		return;
@@ -1105,6 +1155,7 @@ static void stream_target_delete(void *context, uint32_t target)
 {
 	(void)context;
 	glass_batch_flush();
+	vkstream_hud_batch_flush();
 	coalesced_draw_flush();
 	stream.bound_mode = -1;
 	target_forget(target);
@@ -1119,6 +1170,7 @@ static void stream_target_multisample(void *context, const struct xgpu_stream_ta
 	if (!target || target->samples == samples)
 		return;
 	glass_batch_flush();
+	vkstream_hud_batch_flush();
 	coalesced_draw_flush();
 	if (vkstream_pending_clear.active && (vkstream_pending_clear.color_id == record->target || vkstream_pending_clear.depth_id == record->target))
 		vkstream_pending_clear_flush(1, 1, 0);
@@ -1137,6 +1189,7 @@ static void stream_target_resolve(void *context, uint32_t number)
 {
 	(void)context;
 	glass_batch_flush();
+	vkstream_hud_batch_flush();
 	coalesced_draw_flush();
 	if (vkstream_pending_clear.active && (vkstream_pending_clear.color_id == number || vkstream_pending_clear.depth_id == number))
 		vkstream_pending_clear_flush(1, 1, 0);
@@ -1151,8 +1204,15 @@ static void stream_target_resolve(void *context, uint32_t number)
 record says so */
 static void targets_bind(void)
 {
-	struct stream_target *color = target_get(stream.color), *depth = target_get(stream.depth);
-	struct xgpu_vulkan_image *color_image = color ? color->image : NULL, *depth_image = depth ? depth->image : NULL;
+	struct stream_target *color, *depth;
+	struct xgpu_vulkan_image *color_image, *depth_image;
+
+	if (vkstream_hud_batch_on_targets_bind())
+		return;
+	color = target_get(stream.color);
+	depth = target_get(stream.depth);
+	color_image = color ? color->image : NULL;
+	depth_image = depth ? depth->image : NULL;
 
 	/* (a run of decals left bound, no decal being drawn: whatever binds the
 	targets now draws, clears or reads others, so the run ends) */
@@ -1496,6 +1556,10 @@ static void stream_clear(void *context, const struct xgpu_stream_clear *record)
 		return;
 	}
 	glass_batch_flush();
+	vkstream_hud_batch_on_clear(stream.color,
+		(parts & (XGPU_VULKAN_CLEAR_DEPTH | XGPU_VULKAN_CLEAR_STENCIL)) ? stream.depth : 0u);
+	if (parts & (XGPU_VULKAN_CLEAR_DEPTH | XGPU_VULKAN_CLEAR_STENCIL))
+		vkstream_post_3d_view = 0;
 	coalesced_draw_flush();
 	if (vkstream_pending_clear.active)
 		vkstream_pending_clear_flush(1, 1, 0);
@@ -1624,6 +1688,7 @@ static void stream_clear_target(void *context, const struct xgpu_stream_clear_ta
 	if (!target)
 		return;
 	glass_batch_flush();
+	vkstream_hud_batch_on_clear(record->target, 0u);
 	coalesced_draw_flush();
 	if (vkstream_pending_clear.active && (vkstream_pending_clear.color_id == record->target || vkstream_pending_clear.depth_id == record->target))
 	{
@@ -1665,6 +1730,7 @@ static int stream_read_target(void *context, const struct xgpu_stream_read_targe
 
 	(void)context;
 	glass_batch_flush();
+	vkstream_hud_batch_flush();
 	coalesced_draw_flush();
 	if (vkstream_pending_clear.active && vkstream_pending_clear.color_id == record->target)
 		vkstream_pending_clear_flush(1, 0, 0);
@@ -1700,6 +1766,7 @@ static int stream_read_target_halves(void *context, uint32_t number, uint32_t wi
 
 	(void)context;
 	glass_batch_flush();
+	vkstream_hud_batch_flush();
 	coalesced_draw_flush();
 	if (vkstream_pending_clear.active && vkstream_pending_clear.color_id == number)
 		vkstream_pending_clear_flush(1, 0, 0);
@@ -1739,6 +1806,7 @@ static struct host_render_later_pixels *stream_read_target_later(void *context, 
 
 	(void)context;
 	glass_batch_flush();
+	vkstream_hud_batch_flush();
 	coalesced_draw_flush();
 	if (vkstream_pending_clear.active && vkstream_pending_clear.color_id == number)
 		vkstream_pending_clear_flush(1, 0, 0);
@@ -2394,6 +2462,7 @@ static void stream_anti_alias(void *context, const struct xgpu_stream_anti_alias
 
 	(void)context;
 	glass_batch_flush();
+	vkstream_hud_batch_flush();
 	coalesced_draw_flush();
 	if (vkstream_pending_clear.active && vkstream_pending_clear.color_id == record->target)
 		vkstream_pending_clear_flush(1, 0, 0);
@@ -2433,6 +2502,7 @@ static void stream_panini(void *context, const struct xgpu_stream_panini *record
 
 	(void)context;
 	glass_batch_flush();
+	vkstream_hud_batch_flush();
 	coalesced_draw_flush();
 	if (vkstream_pending_clear.active && vkstream_pending_clear.color_id == record->target)
 		vkstream_pending_clear_flush(1, 0, 0);
@@ -2755,6 +2825,8 @@ static void stream_category(void *context, uint32_t category)
 	(void)context;
 	if (category != vkstream_sky.category || category == TRACED_GLASS_CATEGORY)
 		glass_batch_flush();
+	if (category != HUD_CATEGORY && category != XGPU_STREAM_CATEGORY_NONE)
+		vkstream_hud_batch_flush();
 	coalesced_draw_flush();
 	/* (the decals' categories ended: compose once after all decal layers, skipping
 	XGPU_STREAM_CATEGORY_NONE between decal layers; flush before traced_glass so glass
@@ -2844,6 +2916,7 @@ static void stream_tone_map(void *context, const struct xgpu_stream_tone_map *re
 
 	(void)context;
 	glass_batch_flush();
+	vkstream_hud_batch_flush();
 	coalesced_draw_flush();
 	pt_deferred_flush();
 	if (vkstream_pending_clear.active)
@@ -2932,6 +3005,7 @@ static void stream_tone_map(void *context, const struct xgpu_stream_tone_map *re
 	/* Quarantine post-tonemap draws (sniper scope, night vision, HUD, reticle, menus, Bink) in sRGB. */
 	stream.pt_linear_3d = 0;
 	target->pt_linear = 0;
+	vkstream_post_3d_view = 1;
 	/* (display.frame_generation's frame before its HUD: the tone mapped
 	view once its lens flares are added over it, XGPU_MOTION_NONE_VIEW_DRAWN) */
 	/* (the stream's targets again: the same, so that the pass goes on) */
@@ -3048,6 +3122,7 @@ static void stream_present(void *context, uint32_t back_buffer)
 {
 	(void)context;
 	glass_batch_flush();
+	vkstream_hud_batch_flush();
 	coalesced_draw_flush();
 	stream.back_buffer = host_render_stream_loading_holds() ? 0 : back_buffer;
 }
@@ -3060,6 +3135,10 @@ static void stream_frame_end(void *context)
 	(void)context;
 	xgpu_vulkan_lt2_air_async_cancel();
 	glass_batch_flush();
+	vkstream_hud_batch_flush();
+	vkstream_hud_batch_frame_reset();
+	vkstream_pt_prepass_depth_clear_flush(0);
+	vkstream_post_3d_view = 0;
 	coalesced_draw_flush();
 	pt_deferred_flush();
 	if (vkstream_pending_clear.active)
@@ -3319,6 +3398,7 @@ static void stream_prepare(void *context)
 
 	(void)context;
 	glass_batch_flush();
+	vkstream_hud_batch_flush();
 	coalesced_draw_flush();
 	stream.trace_pipeline_descriptions = host_load_trace_enabled() && detail && *detail && strcmp(detail, "0");
 	/* (called only from the preparation's waits for its compilers and lt2's
@@ -3350,6 +3430,7 @@ static uint32_t stream_prepared(void *context)
 
 	(void)context;
 	glass_batch_flush();
+	vkstream_hud_batch_flush();
 	coalesced_draw_flush();
 	xgpu_vulkan_preparation_service(NULL);
 	/* the effects' thicknesses its draws asked for (baked meanwhile, beside
