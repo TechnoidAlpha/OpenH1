@@ -82,10 +82,10 @@ static const struct pt_kernel_desc pt_kernel_table[PT_KERNEL_COUNT] =
 	},
 	{
 		PT_K_WF_DI_FUSED,
-		"lt2_pt_wf_di_fused.comp",
-		PT_KF_WAVE32 | PT_KF_SPECIALIZED,
-		{ 0x32u, 0x33u, 0x3bu },
-		3
+		NULL, /* retired: superseded by PT_K_WF_DI_FUSED_DECOUPLED */
+		PT_KF_NONE,
+		{ 0u },
+		0
 	},
 	{
 		PT_K_LAMP_GRID,
@@ -405,7 +405,7 @@ static const struct pt_kernel_desc pt_kernel_table[PT_KERNEL_COUNT] =
 
 const struct pt_kernel_desc *pt_kernel_desc_get(enum pt_kernel_id id)
 {
-	if ((int)id < 0 || (int)id >= (int)PT_KERNEL_COUNT)
+	if ((int)id < 0 || (int)id >= (int)PT_KERNEL_COUNT || !pt_kernel_table[(int)id].base_name)
 		return NULL;
 	return &pt_kernel_table[(int)id];
 }
@@ -450,7 +450,7 @@ int pt_kernel_wants_wave32(const char *base_name)
 		return 0;
 	for (i = 0; i < (int)PT_KERNEL_COUNT; i++)
 	{
-		if (!strcmp(pt_kernel_table[i].base_name, base_name))
+		if (pt_kernel_table[i].base_name && !strcmp(pt_kernel_table[i].base_name, base_name))
 			return (pt_kernel_table[i].flags & PT_KF_WAVE32) != 0u;
 	}
 	return 0;
@@ -538,10 +538,10 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 		0x4bu, 0x5bu, 0x6bu, 0x7bu
 	};
 	static const uint32_t resolve_rr_specs[2] = { 0x1u, 0x3u };
-	static const uint32_t fused_di_base[2] = { 0x32u, 0x33u };
 	static const uint32_t air_pt_specs[8] = { 0x1u, 0x3u, 0x5u, 0x7u, 0x9u, 0xbu, 0xdu, 0xfu };
 	static const uint32_t air_hybrid_specs[8] = { 0x0u, 0x2u, 0x4u, 0x6u, 0x8u, 0xau, 0xcu, 0xeu };
 
+	(void)fused_di;
 	if (!sources_only)
 		pt_prepare_one(PT_K_FINAL);
 
@@ -572,10 +572,6 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 			else
 				pt_prepare_specs(PT_K_WF_DI_UNIFIED, di_unified_base, 6);
 			pt_prepare_one(PT_K_WF_REGIR_BUILD);
-			/* PT_K_WF_DI_SHADE_UNIFIED is unreachable when !fused_di
-			 * because use_di_vis is always 1 (xgpu_vulkan_lt2.c). */
-			if (fused_di)
-				pt_prepare_one(PT_K_WF_DI_SHADE_UNIFIED);
 			/* ui.map (no-lattice skybox) always dispatches shade_dec@0 to write the
 			 * 9-texel PT default-light parameter row; keep @0 prepared for zero menu stall. */
 			if (rr_capable || fused_resolve_on)
@@ -590,8 +586,8 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 				pt_prepare_specs(PT_K_WF_DI_SHADE_UNIFIED_DECOUPLED,
 					fused_resolve_on ? shade_dec_base_fused : shade_dec_base_split, 4);
 			}
-			/* split_bounce (PT_K_WF_BOUNCE_RAYGEN) is only dispatched when fused_dec_on && !fused_di. */
-			if (fused_dec_on && !fused_di)
+			/* split_bounce (PT_K_WF_BOUNCE_RAYGEN) is only dispatched when fused_dec_on. */
+			if (fused_dec_on)
 			{
 				uint32_t bounce_spec = (fused_resolve_on ? 1u : 0u) | (rr_capable ? 4u : 0u);
 
@@ -609,13 +605,6 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 					pt_prepare_specs(PT_K_WF_DI_FUSED_DECOUPLED, fused_dec_base, 24);
 			}
 			pt_prepare_one(PT_K_WF_DI_VIS);
-			if (fused_di)
-			{
-				if (rr_capable)
-					pt_prepare_spec(PT_K_WF_DI_FUSED, 0x3bu);
-				else
-					pt_prepare_specs(PT_K_WF_DI_FUSED, fused_di_base, 2);
-			}
 			pt_prepare_one(PT_K_LAMP_GRID);
 			/* When hardware SER is ready, bounce traversal and BSP/model shading run in
 			 * the SER RT pipeline; skip the heavy compute bounce fallback shaders. */

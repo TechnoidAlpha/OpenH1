@@ -321,9 +321,9 @@ bool di_bvh_imp_below(uint root_idx, vec3 p, vec3 face, float thresh)
     return (il + ir) < thresh;
 }
 
-// 2x1 checkerboard off-parity partner G-buffer transcode + half-res anchor + DLSS-RR guides.
+// 2x1 checkerboard off-parity partner half-res anchor + DLSS-RR guides.
 void di_unpack_checker_partner(uvec2 swz_gid, int px_y, int px_par, int y_limit,
-    bool active_in_bounds, bool checker, bool quad_di, bool pt_native, bool use_grid, bool rr_guides)
+    bool active_in_bounds, bool checker, bool quad_di, bool rr_guides)
 {
     if (!checker || quad_di)
         return;
@@ -333,86 +333,40 @@ void di_unpack_checker_partner(uvec2 swz_gid, int px_y, int px_par, int y_limit,
     bool partner_half = !active_in_bounds && ((px_y - pass.rectangle.y) & 1) == 0 &&
         (own.seed.w & WF_FLAG_HALF_RES_BUF) != 0u;
     ivec2 partner_hp = ivec2(int(swz_gid.x), (px_y - pass.rectangle.y) >> 1);
-    if (pt_native)
+    if (partner_half || rr_guides)
     {
-        if (partner_half || rr_guides)
+        uvec4 s_off = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, partner);
+        bool p_ok = s_off.z != 0u && all(greaterThanEqual(partner, pass.corners.xy)) &&
+            all(lessThan(partner, pass.corners.zw));
+        if (partner_half)
+            imageStore(lt2_uint_out[WF_IMG_HALF_SURF_CURR], partner_hp, p_ok ? s_off : uvec4(0u));
+        if (rr_guides)
         {
-            uvec4 s_off = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, partner);
-            bool p_ok = s_off.z != 0u && all(greaterThanEqual(partner, pass.corners.xy)) &&
-                all(lessThan(partner, pass.corners.zw));
-            if (partner_half)
-                imageStore(lt2_uint_out[WF_IMG_HALF_SURF_CURR], partner_hp, p_ok ? s_off : uvec4(0u));
-            if (rr_guides)
+            if (!p_ok)
             {
-                if (!p_ok)
+                di_write_rr_guides_empty(partner);
+            }
+            else if (s_off.w == 0u && (s_off.y & WF_SURF_FLAG_HAS_MAT) == 0u)
+            {
+                vec3 vp_unused;
+                bool have_unused;
+                di_write_rr_guides_matte(partner, s_off, wf_surf_roughness(s_off),
+                    uintBitsToFloat(s_off.z), vp_unused, have_unused);
+            }
+            else
+            {
+                PtVertex vp_off;
+                uvec4 wt_off, gt_off;
+                if (wf_primary_vertex_from_surf(partner, s_off, vp_off, wt_off, gt_off))
                 {
-                    di_write_rr_guides_empty(partner);
-                }
-                else if (s_off.w == 0u && (s_off.y & WF_SURF_FLAG_HAS_MAT) == 0u)
-                {
-                    vec3 vp_unused;
-                    bool have_unused;
-                    di_write_rr_guides_matte(partner, s_off, wf_surf_roughness(s_off),
-                        uintBitsToFloat(s_off.z), vp_unused, have_unused);
+                    vp_off.roughness = wf_surf_roughness(s_off);
+                    di_write_rr_guides_full(partner, vp_off);
                 }
                 else
                 {
-                    PtVertex vp_off;
-                    uvec4 wt_off, gt_off;
-                    if (wf_primary_vertex_from_surf(partner, s_off, vp_off, wt_off, gt_off))
-                    {
-                        vp_off.roughness = wf_surf_roughness(s_off);
-                        di_write_rr_guides_full(partner, vp_off);
-                    }
-                    else
-                    {
-                        di_write_rr_guides_empty(partner);
-                    }
+                    di_write_rr_guides_empty(partner);
                 }
             }
-        }
-        return;
-    }
-
-    uvec4 w_off = lt2_fetch_uint(LT2_IMAGE_INPUTS, partner);
-    if ((w_off.y & LT2_INPUT_PRESENT) == 0u ||
-        any(lessThan(partner, pass.corners.xy)) ||
-        any(greaterThanEqual(partner, pass.corners.zw)))
-    {
-        imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], partner, uvec4(0u));
-        if (partner_half)
-            imageStore(lt2_uint_out[WF_IMG_HALF_SURF_CURR], partner_hp, uvec4(0u));
-        return;
-    }
-    uvec4 g_off = lt2_fetch_uint(LT2_IMAGE_GUIDES, partner);
-    uint k_off = g_off.z & 0x3fffu;
-    bool hk_off = (g_off.z & 0x8000u) != 0u && k_off != 0u;
-    uint mat_off = hk_off ? (k_off - 1u) : LT2_MATERIALS_MOST;
-    if (w_off.w == 0u && hk_off && (g_off.y & (1u << 30u)) != 0u &&
-        pass.weather_params.z == 0.0)
-    {
-        uvec4 s_off = wf_pack_world_bsp_partner_surf(partner, w_off, g_off, mat_off);
-        imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], partner, s_off);
-        if (partner_half)
-            imageStore(lt2_uint_out[WF_IMG_HALF_SURF_CURR], partner_hp, s_off);
-    }
-    else
-    {
-        PtVertex vp_off;
-        if (!wf_primary_vertex_from_words(partner, w_off, g_off, !use_grid, vp_off))
-        {
-            imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], partner, uvec4(0u));
-            if (partner_half)
-                imageStore(lt2_uint_out[WF_IMG_HALF_SURF_CURR], partner_hp, uvec4(0u));
-        }
-        else
-        {
-            uvec4 s_off = wf_surf_pack(w_off, g_off, vp_off);
-            imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], partner, s_off);
-            if (partner_half)
-                imageStore(lt2_uint_out[WF_IMG_HALF_SURF_CURR], partner_hp, s_off);
-            if ((s_off.y & WF_SURF_FLAG_HAS_MAT) != 0u && w_off.w != 0u)
-                imageStore(lt2_uint_out[WF_IMG_PT_MAT], partner, wf_pt_mat_pack(vp_off, w_off, g_off));
         }
     }
 }
@@ -422,7 +376,7 @@ void di_unpack_checker_partner(uvec2 swz_gid, int px_y, int px_par, int y_limit,
 // When spec_vis_mask is true (only possible with PT_DI_HAS_VIS_MASK), no thread returns
 // early before the tile visibility barrier.
 bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
-    bool checker, bool quad_di, bool pt_native, bool use_grid,
+    bool checker, bool quad_di, bool use_grid,
     bool spec_rr_guides, bool spec_vis_mask, bool spec_regir, bool spec_has_sun,
     out uvec4 surf_out, out uvec2 res_out)
 {
@@ -457,7 +411,7 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
     uvec2 prev_res_c = uvec2(WF_DI_PACK_NONE, 0u);
     float expected_c = 0.0;
 
-    if (in_bounds && pt_native)
+    if (in_bounds)
     {
         surf = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, pixel);
         bool px_present = surf.z != 0u &&
@@ -545,108 +499,6 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
                     guide_w = g_tmp.w;
                     present = true;
                 }
-            }
-        }
-    }
-    else if (in_bounds)
-    {
-        uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel);
-        bool px_present = (words.y & LT2_INPUT_PRESENT) != 0u &&
-            all(greaterThanEqual(pixel, pass.corners.xy)) &&
-            all(lessThan(pixel, pass.corners.zw));
-        if (!px_present)
-        {
-            imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], pixel, uvec4(0u));
-            if (is_half_anchor)
-                imageStore(lt2_uint_out[WF_IMG_HALF_SURF_CURR], half_px, uvec4(0u));
-            if (rr_guides)
-                di_write_rr_guides_empty(pixel);
-            if (!spec_vis_mask)
-                return false;
-        }
-        else
-        {
-            uvec4 guide = lt2_fetch_uint(LT2_IMAGE_GUIDES, pixel);
-            uint k_act = guide.z & 0x3fffu;
-            bool hk_act = (guide.z & 0x8000u) != 0u && k_act != 0u;
-            uint mat_act = hk_act ? (k_act - 1u) : LT2_MATERIALS_MOST;
-            bool matte_bsp = !spec_vis_mask && use_grid && words.w == 0u && hk_act &&
-                (guide.y & (1u << 30u)) != 0u && (guide.z & 0xFF000000u) == 0u &&
-                pass.weather_params.z == 0.0 &&
-                (mat_act >= LT2_MATERIALS_MOST ||
-                 (LT2_PBR_WORD(mat_act, 1u) & LT2_PBR_CURATED_BRDF_MASK) == 0u);
-            if (matte_bsp)
-            {
-                uint mtag = (guide.z ^ (guide.z >> 7u)) & 0x1Fu;
-                uint r8 = (guide.z >> 16u) & 0xFFu;
-                uint ts = (words.y & LT2_INPUT_CARDS) != 0u ? 0x8000u : 0u;
-                uint b16 = packSnorm4x8(vec4(unpackSnorm2x16(guide.x), 0.0, 0.0)) & 0xFFFFu;
-                surf = uvec4(words.x, mtag | (r8 << 7u) | ts | (b16 << 16u), words.z, 0u);
-                imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], pixel, surf);
-                if (is_half_anchor)
-                    imageStore(lt2_uint_out[WF_IMG_HALF_SURF_CURR], half_px, surf);
-                float depth_m = uintBitsToFloat(words.z);
-                float rough_m = float(r8) * (1.0 / 255.0);
-                vec3 vp_m = vec3(0.0);
-                bool have_vp_m = false;
-                if (rr_guides)
-                {
-                    di_write_rr_guides_matte(pixel, surf, rough_m, depth_m, vp_m, have_vp_m);
-                    wrote_rr = true;
-                }
-                uvec2 fast_res;
-                if (di_try_static_fast_skip(pixel, surf, depth_m, rough_m, b16, count, total,
-                        ver_cadence, checker, quad_di, vp_m, have_vp_m,
-                        prev_cached, prev_ok_c, have_pr_c, prev_c, prev_hc, prev_surf_c, prev_res_c,
-                        expected_c, fast_res))
-                {
-                    surf_out = surf;
-                    res_out = fast_res;
-                    return true;
-                }
-                vec3 ray_m = lt2_pixel_ray(pixel, 0u);
-                v.p = have_vp_m ? vp_m : (pass.camera[0].xyz + ray_m * depth_m);
-                v.v = -ray_m;
-                v.face = lt2_unfold(unpackSnorm2x16(words.x));
-                v.n = lt2_unfold(unpackSnorm2x16(guide.x));
-                if (dot(v.n, v.n) < 0.5 || dot(v.n, v.face) < 0.0) v.n = v.face;
-                float fv = dot(v.face, v.v);
-                if (fv < 0.0) v.face = ts != 0u ? -v.face : normalize(v.face + v.v * (0.02 - fv));
-                float nv = dot(v.n, v.v);
-                if (nv <= 0.0) v.n = normalize(v.n + v.v * (0.02 - nv));
-                if (dot(v.n, v.face) <= 0.0) v.n = v.face;
-                v.owner = 0u;
-                v.instance = 0xffffffffu;
-                v.triangle = LT2_BAKE_NO_TRIANGLE;
-                v.roughness = rough_m;
-                v.f0 = vec3(0.0);
-                v.f90 = vec3(0.0);
-                v.diffuse = vec3(1.0);
-                v.foliage = false;
-                v.cone = vec2(0.0);
-                guide_w = 0u;
-                present = true;
-            }
-            else if (!wf_primary_vertex_from_words(pixel, words, guide, !use_grid, v))
-            {
-                imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], pixel, uvec4(0u));
-                if (is_half_anchor)
-                    imageStore(lt2_uint_out[WF_IMG_HALF_SURF_CURR], half_px, uvec4(0u));
-                if (rr_guides)
-                    di_write_rr_guides_empty(pixel);
-                if (!spec_vis_mask)
-                    return false;
-            }
-            else
-            {
-                surf = wf_surf_pack(words, guide, v);
-                guide_w = guide.w;
-                imageStore(lt2_uint_out[WF_IMG_DI_SURF_CURR], pixel, surf);
-                if (is_half_anchor)
-                    imageStore(lt2_uint_out[WF_IMG_HALF_SURF_CURR], half_px, surf);
-                if ((surf.y & WF_SURF_FLAG_HAS_MAT) != 0u)
-                    imageStore(lt2_uint_out[WF_IMG_PT_MAT], pixel, wf_pt_mat_pack(v, words, guide));
-                present = true;
             }
         }
     }

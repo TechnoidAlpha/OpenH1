@@ -28,7 +28,6 @@ EXPECTED_WAVE32 = {
     "lt2_pt_wf_di_shade_unified.comp",
     "lt2_pt_wf_di_shade_unified_decoupled.comp",
     "lt2_pt_wf_di_vis.comp",
-    "lt2_pt_wf_di_fused.comp",
     "lt2_pt_wf_di_fused_decoupled.comp",
     "lt2_pt_wf_resolve_rr.comp",
     "lt2_pt_resolve.comp",
@@ -156,8 +155,8 @@ def test_pt_slots_polyglot_and_bounds():
     m_g_img = re.search(r"#define\s+LT2_IMAGES\s+(\d+)", lt2_glsl_text)
     m_g_buf = re.search(r"#define\s+LT2_BUFFERS\s+(\d+)", lt2_glsl_text)
     assert m_h_img and m_h_buf and m_g_img and m_g_buf
-    assert int(m_h_img.group(1)) == 104 and int(m_g_img.group(1)) == 104
-    assert int(m_h_buf.group(1)) == 24 and int(m_g_buf.group(1)) == 24
+    assert int(m_h_img.group(1)) == 116 and int(m_g_img.group(1)) == 116
+    assert int(m_h_buf.group(1)) == 28 and int(m_g_buf.group(1)) == 28
 
     pt_imgs = {
         name: int(val)
@@ -274,30 +273,41 @@ def test_pt_registry_c89_compile_and_runtime(tmp_path):
             assert(!strcmp(k, "lt2_pt_wf_di_unified.comp@7f"));
             assert(warn_count == 1);
 
-            /* Worst-case preparation count must stay well below LT2_KERNELS_MOST */
+            /* Retired PT_K_WF_DI_FUSED returns NULL without shifting subsequent IDs */
+            assert(pt_kernel_desc_get(PT_K_WF_DI_FUSED) == NULL);
+            assert(pt_kernel_desc_get(PT_K_LAMP_GRID) != NULL);
+            assert(pt_kernel_desc_get(PT_K_LAMP_GRID)->id == PT_K_LAMP_GRID);
+            assert(pt_kernel_desc_get(PT_K_SCALE_SNAP) != NULL);
+            assert(pt_kernel_desc_get(PT_K_SCALE_SNAP)->id == PT_K_SCALE_SNAP);
+            assert(pt_kernel_wants_wave32("lt2_pt_wf_di_fused.comp") == 0);
+
+            /* Non-RR + RR worst-case union stays well below LT2_KERNELS_MOST */
             prepared_count = 0;
-            pt_registry_prepare(1, 1, 1, 1, 1, 1, 1, 1, 0);
+            pt_registry_prepare(1, 1, 0, 1, 1, 0, 1, 1, 0, 0);
+            pt_registry_prepare(1, 1, 1, 1, 1, 0, 1, 1, 0, 0);
             assert(prepared_count > 60);
             assert(prepared_count < {limit});
 
-            /* Key fixes verified present */
+            /* Key fixes verified present and dead legacy fused DI absent */
+            assert(!has_key("lt2_pt_wf_di_fused.comp@32"));
+            assert(!has_key("lt2_pt_wf_di_fused.comp@3b"));
             assert(has_key("lt2_pt_wf_di_unified.comp@0"));
             assert(has_key("lt2_pt_wf_di_unified.comp@1"));
             assert(has_key("lt2_pt_wf_di_unified.comp@c"));
             assert(has_key("lt2_pt_wf_di_unified.comp@d"));
             assert(has_key("lt2_pt_wf_di_shade_unified_decoupled.comp@0"));
             assert(has_key("lt2_pt_wf_di_shade_unified_decoupled.comp@1b"));
-            assert(has_key("lt2_pt_wf_di_fused_decoupled.comp@33"));
-            assert(has_key("lt2_pt_wf_di_fused_decoupled.comp@73"));
+            assert(has_key("lt2_pt_wf_di_fused_decoupled.comp@32"));
+            assert(has_key("lt2_pt_wf_di_fused_decoupled.comp@72"));
             assert(has_key("lt2_pt_wf_di_fused_decoupled.comp@3b"));
             assert(has_key("lt2_pt_wf_di_fused_decoupled.comp@7b"));
-            assert(has_key("lt2_pt_reblur_temporal.comp"));
+            assert(has_key("lt2_pt_reblur_temporal.comp@0"));
             assert(has_key("lt2_pt_reblur_atrous.comp@0"));
             assert(has_key("lt2_pt_reblur_atrous.comp@1"));
             assert(has_key("lt2_pt_wf_shade_bsp.comp@0"));
             assert(has_key("lt2_pt_wf_shade_model.comp@1"));
             assert(has_key("lt2_pt_wf_resolve_rr.comp@0"));
-            assert(has_key("lt2_pt_wf_resolve_rr.comp@3"));
+            assert(has_key("lt2_pt_wf_compose_rr.comp"));
             assert(has_key("lt2_reflect_glass.comp@5"));
             assert(has_key("lt2_reflect_water.comp@7"));
             assert(has_key("lt2_reflect_water_trace.comp@7"));

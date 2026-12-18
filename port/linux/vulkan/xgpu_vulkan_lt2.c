@@ -305,7 +305,7 @@ static struct
 	int enabled, reference, rr, bounces, samples, no_materials, replay_views;
 	int wavefront, wavefront_logged, sharc_on, sharc_valid, restir_gi_on, restir_gi_explicit, gi_valid,
 		restir_spec_on, restir_spec_explicit, spec_valid,
-		light_cdf_on, ray_sort_on, rough_spec_fold_on, unified_di_on, fused_resolve_on, fused_di_on,
+		light_cdf_on, ray_sort_on, rough_spec_fold_on, unified_di_on, fused_resolve_on,
 		checker_di_on, rr_checker_di_on, quad_di_on, clean_guides_on, lamp_grid_valid, lamp_grid_slice;
 	uint32_t spec_max_m;
 	int lamp_grid_c0_valid, lamp_grid_c0_building, lamp_grid_c0_slice, lamp_grid_c0_slot, lamp_grid_fast;
@@ -497,16 +497,12 @@ int xgpu_vulkan_pt_on(void)
 		pt.unified_di_on = pt.wavefront;
 		{
 			const char *fused_resolve = getenv("HALO_PT_FUSED_RESOLVE");
-			const char *fused_di = getenv("HALO_PT_FUSED_DI");
 			const char *checker_di = getenv("HALO_PT_CHECKER_DI");
 			const char *rr_checker_di = getenv("HALO_PT_RR_CHECKER_DI");
 			const char *quad_di = getenv("HALO_PT_QUAD_DI");
 			const char *clean_guides = getenv("HALO_PT_RR_CLEAN_GUIDES");
 			pt.fused_resolve_on = pt.wavefront && !(fused_resolve && !strcmp(fused_resolve, "0"));
-			/* Keep fused DI opt-in (HALO_PT_FUSED_DI=1): Wave 41 A/B proved split di_unified +
-			 * di_shade_unified beats fused DI by 1.34-1.71 ms on RTX 4090 due to Ada VGPR occupancy. */
-			pt.fused_di_on = pt.wavefront && pt.unified_di_on && fused_di && !strcmp(fused_di, "1");
-			pt.checker_di_on = pt.wavefront && pt.unified_di_on && !pt.fused_di_on &&
+			pt.checker_di_on = pt.wavefront && pt.unified_di_on &&
 				!(checker_di && !strcmp(checker_di, "0"));
 			/* DLSS-RR 2x1 checkerboard DI:
 			 *   -1 = auto (OFF on discrete RT GPUs so DLSS 4.5 RR receives clean full-res
@@ -3748,7 +3744,7 @@ void xgpu_vulkan_lt2_prepare(void)
 	if (pt_on && pt.wavefront && lt2_make())
 		(void)lt2_ser_ensure();
 	pt_registry_prepare(pt_on, pt.wavefront, rr_capable, xgpu_vulkan_prefer_wave32(),
-		pt.ray_sort_on, pt.fused_di_on, pt.restir_gi_on || pt.restir_spec_on, pt.sharc_on,
+		pt.ray_sort_on, 0, pt.restir_gi_on || pt.restir_spec_on, pt.sharc_on,
 		sources_only, lt2.ser_ready);
 	xgpu_vulkan_lt2_lights_prepare();
 	xgpu_vulkan_lt2_volume_prepare();
@@ -4072,11 +4068,11 @@ static int pt_wavefront_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int r
 	/* Step 1 quality-first DLSS-RR contract: disable 2x1 checkerboard DI by default on
 	 * discrete RT GPUs (caps.pt_recommended) so DLSS 4.5 Transformer receives spatially
 	 * independent full-res DI, sun shadows, and bounce rays matching full-res RR guides. */
-	rr_checker_di = rr && pt.fused_resolve_on && pt.unified_di_on && pt.checker_di_on && !pt.fused_di_on &&
+	rr_checker_di = rr && pt.fused_resolve_on && pt.unified_di_on && pt.checker_di_on &&
 		!photo_mode.active && !pt.reference && frame->scale == 1 && !pt.probe_xy &&
 		xgpu_vulkan_lt2_pt_native_gbuffer() &&
 		(pt.rr_checker_di_on > 0 || (pt.rr_checker_di_on < 0 && !caps.pt_recommended));
-	checker_di = (half_res || rr_checker_di) && pt.checker_di_on && !pt.fused_di_on;
+	checker_di = (half_res || rr_checker_di) && pt.checker_di_on;
 	quad_di = half_res && checker_di && xgpu_vulkan_lt2_pt_native_gbuffer() &&
 		(pt.quad_di_on > 0 || (pt.quad_di_on < 0 && !caps.pt_recommended));
 	res_w = half_res ? (frame->width + 1u) / 2u : frame->width;
@@ -4450,7 +4446,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	int writes_reuse[14];
 	int writes_sharc[1];
 	int di_raygen_wc = 4, trace_wc = 4;
-	int fuse_compose_ready = 0, use_fused_resolve = 0, use_fused_di = 0, use_fused_decoupled_di = 0,
+	int fuse_compose_ready = 0, use_fused_resolve = 0, use_fused_decoupled_di = 0,
 		split_bounce = 0, half_res_buf = 0, use_half_resolve = 0;
 	int use_checker_di = 0, use_quad_di = 0, sun_probe_this_frame = 0;
 
@@ -4509,9 +4505,8 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	use_fused_resolve = pt.fused_resolve_on && pt.unified_di_on && stripe_h >= rect_h &&
 		(!rr || (fuse_rr_guides && fuse_compose_ready));
 	use_half_resolve = half_res_buf && use_fused_resolve && (use_restir_gi || use_restir_spec);
-	use_fused_di = pt.fused_di_on && pt.unified_di_on && stripe_h >= rect_h && !pt.probe_xy;
 	use_checker_di = (use_half_resolve || (rr && use_fused_resolve && !use_restir_gi && !use_restir_spec)) &&
-		pt.checker_di_on && !use_fused_di && pt.di_checker;
+		pt.checker_di_on && pt.di_checker;
 	use_quad_di = use_half_resolve && use_checker_di && pt.di_quad;
 	/* Wave 67 / Beta 2: Size transient wavefront SSBOs tightly to the active DI/raygen grid.
 	 * - 2x2 rotating-quad mode (quad_di): wf_pmap_index() compacts PIXEL_MAP to (half_w * half_h)
@@ -4543,7 +4538,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	}
 	else
 	{
-		uint32_t fspp = (pt.unified_di_on && !use_fused_di && spp < 2u) ? 2u : spp;
+		uint32_t fspp = (pt.unified_di_on && spp < 2u) ? 2u : spp;
 
 		di_pixels = rect_w * stripe_h;
 		stripe_pixels = di_pixels;
@@ -4721,11 +4716,11 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			env_fused_dec = (!v || !*v) ? (xgpu_vulkan_prefer_wave32() ? 1 : 0) : (strcmp(v, "0") != 0 ? 1 : 0);
 		}
 		use_fused_decoupled_di = env_fused_dec && pt.unified_di_on && stripe_h >= rect_h && !pt.probe_xy &&
-			!use_fused_di && use_lamp_bvh && (base->read[1] & 32) == 0;
+			use_lamp_bvh && (base->read[1] & 32) == 0;
 		/* Wave Next-A: Split bounce raygen + di_vis overlap wins -0.12 ms on RDNA fused
 		 * decoupled DI (half-res quad_di fits in 32 MB MALL), while Ada keeps bounce raygen
 		 * fused in di_shade_unified_decoupled to avoid a second 4K G-buffer read. */
-		split_bounce = pt.unified_di_on && !use_fused_di && use_fused_decoupled_di;
+		split_bounce = pt.unified_di_on && use_fused_decoupled_di;
 	}
 
 	memset(&wf, 0, sizeof(wf));
@@ -4799,7 +4794,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		writes_bounce[bounce_wc++] = img_gi_res_pos_curr;
 	if (use_restir_spec)
 		writes_bounce[bounce_wc++] = img_spec_res_pos_curr;
-	if (pt.unified_di_on && !use_fused_di)
+	if (pt.unified_di_on)
 	{
 		writes_di_raygen[di_raygen_wc++] = img_res_curr;
 		writes_di_raygen[di_raygen_wc++] = LT2_WRITES_BUFFER(slot_hits);
@@ -4809,10 +4804,8 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	writes_di_vis[0] = use_fused_resolve ? img_prim_rad : LT2_IMAGE_FINAL;
 	writes_di_vis[1] = img_res_curr;
 	writes_di_vis[2] = LT2_WRITES_BUFFER(slot_counts);
-	if (use_fused_di || use_fused_decoupled_di)
+	if (use_fused_decoupled_di)
 	{
-		if (use_fused_di)
-			writes_di_raygen[di_raygen_wc++] = img_res_curr;
 		if (half_res_buf)
 			writes_di_raygen[di_raygen_wc++] = img_half_surf_curr;
 		if (fuse_rr_guides)
@@ -5042,7 +5035,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		int have_cell_pvs = 0, have_vis_prev = 0;
 		int vis_prev_idx = pt.regir_vis_parity;
 		uint32_t shift0 = 0u, shift1 = 0u;
-		int use_di_vis_early = pt.unified_di_on && !use_fused_di;
+		int use_di_vis_early = pt.unified_di_on;
 
 		regir_c0_grid[0] = (int32_t)floorf(eye[0] / c0_cell);
 		regir_c0_grid[1] = (int32_t)floorf(eye[1] / c0_cell);
@@ -5256,7 +5249,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			};
 			const char *di_kernel = pt_kernel_key(PT_K_WF_DI_UNIFIED, di_spec, di_key, sizeof(di_key));
 
-			if (!use_fused_di && !use_fused_decoupled_di && !xgpu_vulkan_lt2_dispatch(frame, di_kernel,
+			if (!use_fused_decoupled_di && !xgpu_vulkan_lt2_dispatch(frame, di_kernel,
 				di_groups, &wf, sizeof(wf), writes_di, di_wc))
 				return 0;
 		}
@@ -5327,22 +5320,11 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 				/* Wave 75: Always use zero-rayQueryEXT decoupled DI shading + compacted indirect
 				 * lt2_pt_wf_di_vis.comp (which already handles both lamp and sun shadow rays),
 				 * eliminating monolithic BVH/IR3 register spills on sunlit outdoor/transition frames. */
-				int use_di_vis = pt.unified_di_on && !use_fused_di;
+				int use_di_vis = pt.unified_di_on;
 
 				if (use_di_vis && !lt2_fill(frame, slot_counts, 276u * 4u, 20u, 0, NULL))
 					return 0;
-				if (use_fused_di)
-				{
-					uint32_t fused_spec = ((xgpu_vulkan_lt2_lights_sun_count() > 0 && !xgpu_vulkan_lt2_sky_pvs_culled()) ? 1u : 0u) |
-						(use_fused_resolve ? 2u : 0u) |
-						(use_ray_sort ? 4u : 0u) |
-						(rr ? 8u : 0u) |
-						(xgpu_vulkan_lt2_lights_changing_count() > 0 ? 16u : 0u) |
-						(use_regir ? 32u : 0u);
-
-					di_shade_kernel = pt_kernel_key(PT_K_WF_DI_FUSED, fused_spec, di_shade_key, sizeof(di_shade_key));
-				}
-				else if (use_fused_decoupled_di)
+				if (use_fused_decoupled_di)
 				{
 					uint32_t fused_dec_spec = (fuse_rr_guides ? 1u : 0u) |
 						(use_fused_resolve ? 2u : 0u) |
