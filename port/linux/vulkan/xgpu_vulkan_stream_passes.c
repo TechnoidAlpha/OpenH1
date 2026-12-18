@@ -8,6 +8,13 @@ motion vectors & upscaling.
 
 #include "xgpu_vulkan_stream_internal.h"
 
+#define XGPU_VK_HINT_COLOR_DONT_CARE (1u << 0)
+
+extern void xgpu_vulkan_pass_next_hint(uint32_t hints);
+extern int vkstream_pt_collapse_d3d8(void);
+extern void vkstream_hud_batch_flush(void);
+extern int vkstream_post_3d_view;
+
 
 /* ---------- the enhanced dynamic lights (display.dynamic_lights; xgpu.h)
 
@@ -900,6 +907,7 @@ void vkstream_rt_shadows(void *context, const struct xgpu_stream_rt_shadows *rec
 
 	(void)context;
 	vkstream_glass_batch_flush();
+	vkstream_hud_batch_flush();
 	vkstream_coalesced_draw_flush();
 	if (!vkstream_s->capabilities.ray_queries)
 		return;
@@ -1238,6 +1246,14 @@ static void motion_pass_draw(VkShaderModule pixel_shader, struct xgpu_vulkan_ima
 	vkstream_coalesced_draw_flush();
 	vkstream_s->bound_mode = -1;
 	xgpu_vulkan_set_target_views(into, NULL, 0, 1);
+	if (vkstream_pt_collapse_d3d8() && color_mask == 15)
+	{
+		const struct xgpu_vulkan_image_description *desc = xgpu_vulkan_image_description(into);
+
+		if (desc && rectangle[0] <= 0 && rectangle[1] <= 0 &&
+			rectangle[2] >= (int32_t)desc->width && rectangle[3] >= (int32_t)desc->height)
+			xgpu_vulkan_pass_next_hint(XGPU_VK_HINT_COLOR_DONT_CARE);
+	}
 	xgpu_vulkan_draw(&draw);
 }
 
@@ -1291,6 +1307,7 @@ void vkstream_cmd_motion(void *context, const struct xgpu_stream_motion *record)
 
 	(void)context;
 	vkstream_glass_batch_flush();
+	vkstream_hud_batch_flush();
 	vkstream_coalesced_draw_flush();
 	/* (display.render_scale's stretch: no motion's) */
 	memcpy(&upscale, &record->pass, sizeof(upscale));
@@ -1336,6 +1353,8 @@ void vkstream_cmd_motion(void *context, const struct xgpu_stream_motion *record)
 		vkstream_s->pt_linear_3d = 0;
 		if (target)
 			target->pt_linear = 0;
+		if (!vkstream_s->preparing)
+			vkstream_post_3d_view = 1;
 		return;
 	}
 	/* (the previous frame's registers this frame's, from the first: the

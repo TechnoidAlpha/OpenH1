@@ -380,15 +380,20 @@ static void pass_segment_begin(const VkRenderingInfo *rendering)
 		inheritance.colorAttachmentCount = 1;
 		inheritance.pColorAttachmentFormats = color_formats;
 		attachment_use(index, 0, vk.color, 1,
-			color->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR && attachment_whole(vk.color, &rendering->renderArea));
+			(color->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR || color->loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE) &&
+			attachment_whole(vk.color, &rendering->renderArea));
 		/* (the extra attachments, display.temporal_aa's motion first, loaded
 		and stored) */
 		for (extra = 0; extra + 1 < rendering->colorAttachmentCount; extra++)
 		{
+			const VkRenderingAttachmentInfo *ex = &rendering->pColorAttachments[1 + extra];
+
 			segment->extras[extra].image = vk.extras[extra];
-			segment->extras[extra].info = rendering->pColorAttachments[1 + extra];
+			segment->extras[extra].info = *ex;
 			color_formats[1 + extra] = vk.extras[extra]->format;
-			attachment_use(index, 2 + (int)extra, vk.extras[extra], 1, 0);
+			attachment_use(index, 2 + (int)extra, vk.extras[extra], 1,
+				(ex->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR || ex->loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE) &&
+				attachment_whole(vk.extras[extra], &rendering->renderArea));
 		}
 		segment->extra_count = extra;
 		inheritance.colorAttachmentCount = 1 + extra;
@@ -396,14 +401,16 @@ static void pass_segment_begin(const VkRenderingInfo *rendering)
 	if (rendering->pDepthAttachment)
 	{
 		int whole = attachment_whole(vk.depth, &rendering->renderArea);
+		int d_clear = rendering->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+			rendering->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+		int s_clear = rendering->pStencilAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+			rendering->pStencilAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE;
 
 		segment->depth.image = vk.depth;
 		segment->depth.info = *rendering->pDepthAttachment;
 		segment->depth.stencil_load = rendering->pStencilAttachment->loadOp;
 		inheritance.depthAttachmentFormat = inheritance.stencilAttachmentFormat = vk.depth->format;
-		attachment_use(index, 1, vk.depth, 3, !whole ? 0 :
-			(rendering->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) |
-			(rendering->pStencilAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) << 1);
+		attachment_use(index, 1, vk.depth, 3, !whole ? 0 : (d_clear | (s_clear << 1)));
 	}
 	aside_pass(index, segment);
 	segment->commands = vk.soft_passes ? soft_begin() : secondary_begin(&inheritance);
@@ -540,17 +547,122 @@ static void pass_clear_end(void)
 	vk.pass_clear.active = 0;
 }
 
+/* Wave 21C: one-shot attachment load/store hints consumed by the next pass_begin()
+and cleared on target switches so hints can never leak across unrelated passes. */
+enum
+{
+	XGPU_VK_HINT_COLOR_DONT_CARE   = 1u << 0,
+	XGPU_VK_HINT_DEPTH_DONT_CARE   = 1u << 1,
+	XGPU_VK_HINT_STENCIL_DONT_CARE = 1u << 2,
+	XGPU_VK_HINT_DEPTH_READ_ONLY   = 1u << 3,
+	XGPU_VK_HINT_DEPTH_DISCARD     = 1u << 4,
+	XGPU_VK_HINT_CLEAR_EXTRA_2     = 1u << 5,
+	XGPU_VK_HINT_EXTRA_1_NONE      = 1u << 6,
+	XGPU_VK_HINT_STENCIL_NONE      = 1u << 7,
+};
+
+static uint32_t next_pass_hints;
+
+void xgpu_vulkan_pass_next_hint(uint32_t hints)
+{
+	if (!vk.pass_active)
+		next_pass_hints |= hints;
+}
+
+void xgpu_vulkan_clear_color_image_direct(struct xgpu_vulkan_image *image, const float color[4])
+{
+	VkCommandBuffer commands;
+	VkClearColorValue clear_val;
+	VkImageSubresourceRange range;
+	uint32_t layers;
+
+	if (!image || !(image->aspect & VK_IMAGE_ASPECT_COLOR_BIT))
+		return;
+	memset(&clear_val, 0, sizeof(clear_val));
+	if (color)
+	{
+		if (image->description.format == XGPU_VULKAN_FORMAT_RGBA32_UINT ||
+			image->description.format == XGPU_VULKAN_FORMAT_RG32_UINT)
+		{
+			clear_val.uint32[0] = (uint32_t)color[0];
+			clear_val.uint32[1] = (uint32_t)color[1];
+			clear_val.uint32[2] = (uint32_t)color[2];
+			clear_val.uint32[3] = (uint32_t)color[3];
+		}
+		else
+		{
+			memcpy(clear_val.float32, color, sizeof(clear_val.float32));
+		}
+	}
+	layers = image->description.type == XGPU_VULKAN_IMAGE_2D_ARRAY && image->description.depth_or_layers ?
+		image->description.depth_or_layers : 1u;
+	memset(&range, 0, sizeof(range));
+	range.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	range.baseMipLevel = 0;
+	range.levelCount = image->description.levels ? image->description.levels : 1u;
+	range.baseArrayLayer = 0;
+	range.layerCount = layers;
+	commands = main_commands();
+	image->used = vk.serial;
+	image_use(image);
+	barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+	vkCmdClearColorImage(commands, image->image, VK_IMAGE_LAYOUT_GENERAL, &clear_val, 1, &range);
+	barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+		VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+}
+
+void xgpu_vulkan_clear_depth_image_direct(struct xgpu_vulkan_image *image, int clear_depth, float depth,
+	int clear_stencil, uint32_t stencil)
+{
+	VkCommandBuffer commands;
+	VkClearDepthStencilValue clear_val;
+	VkImageSubresourceRange range;
+	VkImageAspectFlags aspect;
+	uint32_t layers;
+
+	if (!image || (!clear_depth && !clear_stencil))
+		return;
+	aspect = ((clear_depth ? VK_IMAGE_ASPECT_DEPTH_BIT : 0u) |
+		(clear_stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u)) & image->aspect;
+	if (!aspect)
+		return;
+	if (XGPU_VULKAN_REVERSED_DEPTH)
+		depth = 1.0f - depth;
+	clear_val.depth = depth;
+	clear_val.stencil = stencil & 0xffu;
+	layers = image->description.type == XGPU_VULKAN_IMAGE_2D_ARRAY && image->description.depth_or_layers ?
+		image->description.depth_or_layers : 1u;
+	memset(&range, 0, sizeof(range));
+	range.aspectMask = aspect;
+	range.baseMipLevel = 0;
+	range.levelCount = image->description.levels ? image->description.levels : 1u;
+	range.baseArrayLayer = 0;
+	range.layerCount = layers;
+	commands = main_commands();
+	image->used = vk.serial;
+	image_use(image);
+	barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+	vkCmdClearDepthStencilImage(commands, image->image, VK_IMAGE_LAYOUT_GENERAL, &clear_val, 1, &range);
+	barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+		VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+}
+
 /* the pass drawing into the bound targets, begun */
 static int pass_begin(uint32_t clear_parts, const float clear_color[4], float clear_depth, uint32_t clear_stencil)
 {
 	VkRenderingAttachmentInfo colors[1 + XGPU_VULKAN_EXTRA_TARGETS], depth, stencil;
 	VkRenderingInfo rendering;
 	struct xgpu_vulkan_image *size_of = vk.color ? vk.color : vk.depth;
+	uint32_t hints;
 
 	if (vk.pass_active)
 		return 1;
 	if (!size_of)
 		return 0;
+	hints = next_pass_hints;
+	next_pass_hints = 0;
 	recording_begin();
 	/* (a piece of outside work kept open by its maker ended first: its
 	barrier before the pass, as the pass's draws may read what it wrote) */
@@ -575,7 +687,8 @@ static int pass_begin(uint32_t clear_parts, const float clear_color[4], float cl
 		colors[0].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 		if (!colors[0].imageView)
 			return 0;
-		colors[0].loadOp = (clear_parts & XGPU_VULKAN_CLEAR_COLOR) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+		colors[0].loadOp = (clear_parts & XGPU_VULKAN_CLEAR_COLOR) ? VK_ATTACHMENT_LOAD_OP_CLEAR :
+			((hints & XGPU_VK_HINT_COLOR_DONT_CARE) ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD);
 		if (clear_parts & XGPU_VULKAN_CLEAR_COLOR)
 			memcpy(colors[0].clearValue.color.float32, clear_color, sizeof(colors[0].clearValue.color.float32));
 		colors[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -598,11 +711,14 @@ static int pass_begin(uint32_t clear_parts, const float clear_color[4], float cl
 				info->imageView = attachment_view(vk.extras[extra], 0, 1);
 				info->imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 				int skip_this = (clear_parts & XGPU_VULKAN_CLEAR_SKIP_LAST_EXTRA) && extra + 1 == vk.extra_count;
-				info->loadOp = ((clear_parts & XGPU_VULKAN_CLEAR_EXTRAS) && !skip_this) ? VK_ATTACHMENT_LOAD_OP_CLEAR :
+				int clear_extra_2 = (extra == 2) && (hints & XGPU_VK_HINT_CLEAR_EXTRA_2);
+				info->loadOp = (((clear_parts & XGPU_VULKAN_CLEAR_EXTRAS) && !skip_this) || clear_extra_2) ?
+					VK_ATTACHMENT_LOAD_OP_CLEAR :
 					(skip_this ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD);
 				if ((clear_parts & XGPU_VULKAN_CLEAR_EXTRAS) && !skip_this)
 					memcpy(info->clearValue.color.float32, clear_color, sizeof(info->clearValue.color.float32));
-				info->storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+				info->storeOp = (extra == 1 && (hints & XGPU_VK_HINT_EXTRA_1_NONE)) ?
+					VK_ATTACHMENT_STORE_OP_NONE : VK_ATTACHMENT_STORE_OP_STORE;
 				if (!info->imageView)
 					break;
 				vk.extras[extra]->used = vk.serial;
@@ -627,16 +743,32 @@ static int pass_begin(uint32_t clear_parts, const float clear_color[4], float cl
 		depth.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 		if (!depth.imageView)
 			return 0;
-		depth.loadOp = (clear_parts & XGPU_VULKAN_CLEAR_DEPTH) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
 		depth.clearValue.depthStencil.depth = clear_depth;
 		depth.clearValue.depthStencil.stencil = clear_stencil & 0xff;
-		depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-		/* (a pass that samples its depth writes none of it: nothing to
-		store, which a tiler would write back to memory again) */
-		if (vk.pass_reads_depth)
-			depth.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
-		stencil = depth;
-		stencil.loadOp = (clear_parts & XGPU_VULKAN_CLEAR_STENCIL) ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+		if (hints & XGPU_VK_HINT_DEPTH_DISCARD)
+		{
+			depth.loadOp = (clear_parts & XGPU_VULKAN_CLEAR_DEPTH) ?
+				VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+			depth.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+			stencil = depth;
+			stencil.loadOp = (clear_parts & XGPU_VULKAN_CLEAR_STENCIL) ?
+				VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+		}
+		else
+		{
+			depth.loadOp = (clear_parts & XGPU_VULKAN_CLEAR_DEPTH) ? VK_ATTACHMENT_LOAD_OP_CLEAR :
+				((hints & XGPU_VK_HINT_DEPTH_DONT_CARE) ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD);
+			depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+			/* (a pass that samples its depth or only tests it writes none of it:
+			nothing to store, which a tiler would write back to memory again) */
+			if (vk.pass_reads_depth || (hints & XGPU_VK_HINT_DEPTH_READ_ONLY))
+				depth.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+			stencil = depth;
+			stencil.loadOp = (clear_parts & XGPU_VULKAN_CLEAR_STENCIL) ? VK_ATTACHMENT_LOAD_OP_CLEAR :
+				((hints & XGPU_VK_HINT_STENCIL_DONT_CARE) ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD);
+			if (hints & (XGPU_VK_HINT_DEPTH_READ_ONLY | XGPU_VK_HINT_STENCIL_NONE))
+				stencil.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+		}
 		/* (a stencil alone: XGPU_VULKAN_FORMAT_S8) */
 		rendering.pDepthAttachment = vk.depth->aspect & VK_IMAGE_ASPECT_DEPTH_BIT ? &depth : NULL;
 		rendering.pStencilAttachment = &stencil;
@@ -753,6 +885,7 @@ void xgpu_vulkan_set_target_views(struct xgpu_vulkan_image *color, struct xgpu_v
 	if (color == vk.color && depth == vk.depth && layer == vk.layer && views == vk.views)
 		return;
 	pass_end();
+	next_pass_hints = 0;
 	vk.color = color;
 	vk.depth = depth;
 	vk.layer = layer;
@@ -776,6 +909,7 @@ void xgpu_vulkan_set_extra_targets(struct xgpu_vulkan_image *const *extras, uint
 		return;
 	if (vk.pass_active && (vk.pass_motion || (count && vk.color == color)))
 		pass_end();
+	next_pass_hints = 0;
 	memset(vk.extras, 0, sizeof(vk.extras));
 	if (count)
 		memcpy(vk.extras, extras, count * sizeof(*extras));

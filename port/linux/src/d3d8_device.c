@@ -10294,6 +10294,75 @@ int halo_world_rt_pt_skip_d3d8_models(void)
 #endif
 }
 
+int halo_world_rt_pt_skip_d3d8_bsp(void)
+{
+#if !defined(HALO_VULKAN) || defined(HALO_VR)
+	return 0;
+#else
+	static int env_allowed = -1;
+	struct render_target_entry *color;
+
+	if (env_allowed < 0)
+	{
+		const char *collapse = getenv("HALO_PT_COLLAPSE_D3D8");
+		const char *pt = getenv("HALO_PT");
+		const char *visbuf = getenv("HALO_PT_VISBUF");
+		const char *primary = getenv("HALO_PT_PRIMARY_RAYS");
+		const char *reference = getenv("HALO_PT_REFERENCE");
+		const char *wavefront = getenv("HALO_PT_WAVEFRONT");
+		const char *unified_di = getenv("HALO_PT_UNIFIED_DI");
+		const char *prep_all = getenv("HALO_PT_PREP_ALL_PIPELINES");
+		const char *mat_check = getenv("HALO_LT_MATERIAL_CHECK");
+		const char *bounces_env = getenv("HALO_PT_BOUNCES");
+		const char *spp_env = getenv("HALO_PT_SPP");
+		const char *no_replay = getenv("HALO_WORLD_AO_NO_REPLAY");
+		int bounces = 1;
+		int spp = 0;
+
+		if (bounces_env && *bounces_env)
+		{
+			char *end = NULL;
+			long v = strtol(bounces_env, &end, 10);
+
+			if (end && !*end)
+				bounces = v < 1 ? 1 : v > 8 ? 8 : (int)v;
+		}
+		if (spp_env && *spp_env && strcmp(spp_env, "auto") != 0)
+		{
+			char *end = NULL;
+			long v = strtol(spp_env, &end, 10);
+
+			if (end && !*end)
+				spp = v < 1 ? 1 : v > 16 ? 16 : (int)v;
+			else
+				spp = 1;
+		}
+		env_allowed = !(collapse && *collapse && atoi(collapse) == 0) &&
+			!(pt && strcmp(pt, "0") == 0) &&
+			!(visbuf && strcmp(visbuf, "0") == 0) &&
+			!(primary && strcmp(primary, "1") == 0 && !(visbuf && strcmp(visbuf, "1") == 0)) &&
+			!(reference && strcmp(reference, "1") == 0) &&
+			!(wavefront && *wavefront && atoi(wavefront) == 0) &&
+			!(unified_di && *unified_di && atoi(unified_di) == 0) &&
+			!(prep_all && *prep_all && atoi(prep_all) != 0) &&
+			!(mat_check && *mat_check && atoi(mat_check) > 0) &&
+			bounces == 1 && spp <= 3 &&
+			no_replay == NULL;
+	}
+	if (!env_allowed || !pt_fast_path_on() || !device.gl_ready || preparation.active || journal_recording ||
+		journal_playing || xgpu_manifest_recording() || device.immediate_active || sky_planet_active ||
+		photo_mode_pt_native() || !world_rt_material_pass_on() || !compose_lights() ||
+		!halo_world_ao_prepass_found())
+		return 0;
+	color = render_target_get(device.render_target);
+	if (!color || color->target.samples > 1 || color->target.layers > 1)
+		return 0;
+	return (world_ao.prepass ?
+		xgpu_backend_compose_walk_leaves_out(color->target.number) :
+		xgpu_backend_compose_leaves_out(color->target.number)) ? 1 : 0;
+#endif
+}
+
 int halo_world_rt_pt_skip_d3d8_water(void)
 {
 #if !defined(HALO_VULKAN) || defined(HALO_VR)
@@ -10368,6 +10437,17 @@ int halo_world_ao_prepass_begin(void)
 		{
 			memset(&begin_pass.corners, 0, sizeof(begin_pass) - sizeof(begin_pass.camera));
 			pass_ptr = &begin_pass;
+		}
+		if (world_ao.walk && halo_world_rt_pt_skip_d3d8_bsp())
+		{
+			struct xgpu_pipeline_key scratch;
+			struct xgpu_dynamic_state dynamic;
+
+			memset(&scratch, 0, sizeof(scratch));
+			memset(&dynamic, 0, sizeof(dynamic));
+			pipeline_state_describe(TRUE, &scratch, &dynamic);
+			draw_uniforms_update((const float (*)[4])draw_uniforms.texture_scale);
+			xgpu_backend_draw_state(&dynamic, &draw_uniforms, draw_uniforms_serial);
 		}
 		if (world_ao.walk)
 			(void)xgpu_backend_world_ao_walk(XGPU_WORLD_AO_PREPASS_BEGIN, target->target.number, pass_ptr);

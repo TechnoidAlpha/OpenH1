@@ -8,6 +8,59 @@ PT flushes, sky planet baking, and PT linear transparent pipeline cache.
 
 #include "xgpu_vulkan_stream_internal.h"
 
+extern void xgpu_vulkan_clear_color_image_direct(struct xgpu_vulkan_image *image, const float color[4]);
+extern void xgpu_vulkan_clear_depth_image_direct(struct xgpu_vulkan_image *image, int clear_depth, float depth,
+	int clear_stencil, uint32_t stencil);
+extern void vkstream_hud_batch_flush(void);
+extern void vkstream_hud_batch_frame_reset(void);
+extern int vkstream_post_3d_view;
+
+/* Wave 21C: HALO_PT_COLLAPSE_D3D8 (default ON = 1; 0 restores exact prior
+   D3D8 pass/draw/clear behavior for instant A/B verification). */
+int vkstream_pt_collapse_d3d8(void)
+{
+	static int enabled = -1;
+
+	if (enabled < 0)
+	{
+		const char *env = getenv("HALO_PT_COLLAPSE_D3D8");
+
+		enabled = (!env || !*env || atoi(env) != 0) ? 1 : 0;
+	}
+	return enabled;
+}
+
+/* Deferred Mode 2 VisBuf prepass depth+stencil clear: when VisBuf owns the
+   fullscreen depth+stencil LOAD_OP_CLEAR (fp_active && full_rect), this clear
+   is discarded cleanly with zero render passes; otherwise it flushes via
+   vkCmdClearDepthStencilImage (still zero render passes) before any consumer
+   reads or writes depth. */
+static struct
+{
+	int pending;
+	struct xgpu_vulkan_image *image;
+	int clear_depth;
+	int clear_stencil;
+	float depth_value;
+	uint32_t stencil_value;
+} prepass_depth_clear;
+
+void vkstream_pt_prepass_depth_clear_flush(int needed)
+{
+	if (!prepass_depth_clear.pending)
+		return;
+	if (needed && prepass_depth_clear.image)
+	{
+		xgpu_vulkan_clear_depth_image_direct(prepass_depth_clear.image,
+			prepass_depth_clear.clear_depth, prepass_depth_clear.depth_value,
+			prepass_depth_clear.clear_stencil, prepass_depth_clear.stencil_value);
+	}
+	prepass_depth_clear.pending = 0;
+	prepass_depth_clear.image = NULL;
+	prepass_depth_clear.clear_depth = 0;
+	prepass_depth_clear.clear_stencil = 0;
+}
+
 
 int vkstream_pt_linear_tables(void)
 {
@@ -500,6 +553,8 @@ void vkstream_material_bind(int into)
 	int32_t whole[1][4];
 	int k, fog_needed;
 
+	if (into)
+		vkstream_pt_prepass_depth_clear_flush(1);
 	if (into == vkstream_material->bound)
 		return;
 	fog_needed = vkstream_material_fog_needed();
@@ -994,6 +1049,7 @@ void vkstream_prepass_draw(const struct draw_input *input)
 		if (!made)
 			return;
 	}
+	vkstream_pt_prepass_depth_clear_flush(1);
 	vkstream_prepass.motion_drawing = motion;
 	vkstream_s->definition = &vkstream_prepass.definitions[id];
 	/* (an occluder's: strictly nearer) */
@@ -1605,11 +1661,25 @@ void vkstream_pt_primary_flush(const struct xgpu_world_ao_pass *end_pass)
 	p.structure_mesh = vkstream_prepass.structure_mesh;
 	p.prev_valid = prev_same_viewport;
 
-	if (xgpu_vulkan_lt2_primary_draw(&p))
 	{
-		vkstream_material->drawn = 1;
-		vkstream_material->cleared = 1;
-		vkstream_prepass.primary_drawn = 1;
+		int visbuf_clears_depth = (xgpu_vulkan_lt2_primary_mode() == 2) && fp_valid &&
+			pass_use.corners[0] <= 0 && pass_use.corners[1] <= 0 &&
+			pass_use.corners[2] >= (int32_t)vkstream_prepass.width &&
+			pass_use.corners[3] >= (int32_t)vkstream_prepass.height;
+
+		if (!visbuf_clears_depth)
+			vkstream_pt_prepass_depth_clear_flush(1);
+		if (xgpu_vulkan_lt2_primary_draw(&p))
+		{
+			vkstream_pt_prepass_depth_clear_flush(0);
+			vkstream_material->drawn = 1;
+			vkstream_material->cleared = 1;
+			vkstream_prepass.primary_drawn = 1;
+		}
+		else
+		{
+			vkstream_pt_prepass_depth_clear_flush(1);
+		}
 	}
 	memcpy(vkstream_prepass.prev_world_to_clip, vkstream_prepass.world_to_clip, sizeof(vkstream_prepass.prev_world_to_clip));
 	memcpy(vkstream_prepass.prev_world_viewport, vkstream_prepass.drawn_viewport, sizeof(vkstream_prepass.prev_world_viewport));
@@ -1648,6 +1718,11 @@ void vkstream_world_ao_prepass(void *context, const struct xgpu_stream_world_ao_
 	{
 		static const float zero[4];
 		int32_t whole[1][4];
+
+		vkstream_post_3d_view = 0;
+		vkstream_hud_batch_flush();
+		vkstream_hud_batch_frame_reset();
+		vkstream_pt_prepass_depth_clear_flush(0);
 
 		/* Cancel any un-kicked air snapshot (e.g. menu/native transition) and wait for prior
 		 * frame's async volumetric air pass before clearing prepass.inputs or rebuilding TLAS. */
@@ -1903,11 +1978,56 @@ void vkstream_world_ao_prepass(void *context, const struct xgpu_stream_world_ao_
 					 * diffuse + emission on demand in material_bind(1). */
 					xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
 					xgpu_vulkan_set_target_views(vkstream_prepass.inputs, depth_img, 0, 1);
-					xgpu_vulkan_clear((const int32_t (*)[4])whole, 1,
-						XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS |
-						(vkstream_prepass.primed_depth && !cleared ? 0 : XGPU_VULKAN_CLEAR_DEPTH) |
-						(vkstream_prepass.direct_depth && !cleared ? 0 : XGPU_VULKAN_CLEAR_STENCIL),
-						zero, value, 0);
+					if (vkstream_pt_collapse_d3d8())
+					{
+						int clear_d = !(vkstream_prepass.primed_depth && !cleared);
+						int clear_s = !(vkstream_prepass.direct_depth && !cleared);
+
+						/* Capture the world camera & viewport right at PREPASS_BEGIN from the
+						 * window-begin constants & draw_state so Mode 2 VisBuf PT runs cleanly
+						 * even when the guest skips all D3D8 structure_render_materials() draws. */
+						if (vkstream_s->uniforms_set && vkstream_s->dynamic.viewport[2] > 0 &&
+							vkstream_s->dynamic.viewport[3] > 0 &&
+							vkstream_draw_depth_line(vkstream_prepass.world_depth_line))
+						{
+							memcpy(vkstream_prepass.drawn_conversion, vkstream_s->constants[SCREEN_CONVERSION],
+								sizeof(vkstream_prepass.drawn_conversion));
+							memcpy(vkstream_prepass.drawn_scale, vkstream_s->uniforms.viewport_scale,
+								sizeof(vkstream_prepass.drawn_scale));
+							memcpy(vkstream_prepass.drawn_offset, vkstream_s->uniforms.viewport_offset,
+								sizeof(vkstream_prepass.drawn_offset));
+							vkstream_prepass.drawn_screen_offset = vkstream_s->uniforms.screen_offset;
+							memcpy(vkstream_prepass.drawn_viewport, vkstream_s->dynamic.viewport,
+								sizeof(vkstream_prepass.drawn_viewport));
+							vkstream_prepass.drawn_set = 1;
+							memcpy(vkstream_prepass.world_to_clip, vkstream_s->constants[XGPU_VERTEX_CONSTANT_BIAS - 96],
+								sizeof(vkstream_prepass.world_to_clip));
+							vkstream_prepass.world_depth_range[0] = vkstream_s->dynamic.depth_range[0];
+							vkstream_prepass.world_depth_range[1] = vkstream_s->dynamic.depth_range[1];
+							vkstream_prepass.world_camera_captured = 1;
+						}
+						/* Clear prepass.inputs with vkCmdClearColorImage (zero render passes)
+						 * and defer depth+stencil clear until VisBuf (which clears via LOAD_OP_CLEAR
+						 * when fp_active && full_rect) or the first depth consumer. */
+						xgpu_vulkan_clear_color_image_direct(vkstream_prepass.inputs, zero);
+						if ((clear_d || clear_s) && depth_img)
+						{
+							prepass_depth_clear.pending = 1;
+							prepass_depth_clear.image = depth_img;
+							prepass_depth_clear.clear_depth = clear_d;
+							prepass_depth_clear.clear_stencil = clear_s;
+							prepass_depth_clear.depth_value = value;
+							prepass_depth_clear.stencil_value = 0u;
+						}
+					}
+					else
+					{
+						xgpu_vulkan_clear((const int32_t (*)[4])whole, 1,
+							XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS |
+							(vkstream_prepass.primed_depth && !cleared ? 0 : XGPU_VULKAN_CLEAR_DEPTH) |
+							(vkstream_prepass.direct_depth && !cleared ? 0 : XGPU_VULKAN_CLEAR_STENCIL),
+							zero, value, 0);
+					}
 					vkstream_material->bound = 0;
 					vkstream_material->cleared = 0;
 					vkstream_pass_trace.prepass_mrt_clears_saved += 2u;
@@ -2008,6 +2128,7 @@ void vkstream_world_ao_prepass(void *context, const struct xgpu_stream_world_ao_
 
 		if (vkstream_pt_primary_active() && vkstream_prepass.world_camera_captured && !vkstream_prepass.primary_drawn)
 			vkstream_pt_primary_flush(&lt_pass);
+		vkstream_pt_prepass_depth_clear_flush(1);
 
 		if (!xgpu_vulkan_lt_mode())
 			prepass_draw_occlusion(&record->pass);
@@ -2091,9 +2212,16 @@ void vkstream_world_ao_prepass(void *context, const struct xgpu_stream_world_ao_
 					static const float zero[4];
 					int32_t whole[1][4] = { { 0, 0, (int32_t)vkstream_prepass.width, (int32_t)vkstream_prepass.height } };
 
-					xgpu_vulkan_set_target_views(vkstream_decal->light, NULL, 0, 1);
-					xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR |
-						XGPU_VULKAN_CLEAR_CHANNELS, zero, 1.0f, 0);
+					if (vkstream_pt_collapse_d3d8())
+					{
+						xgpu_vulkan_clear_color_image_direct(vkstream_decal->light, zero);
+					}
+					else
+					{
+						xgpu_vulkan_set_target_views(vkstream_decal->light, NULL, 0, 1);
+						xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR |
+							XGPU_VULKAN_CLEAR_CHANNELS, zero, 1.0f, 0);
+					}
 				}
 				vkstream_decal->cleared = 0;
 				vkstream_decal->pending = 0;
@@ -2229,9 +2357,16 @@ void vkstream_world_ao_prepass(void *context, const struct xgpu_stream_world_ao_
 					static const float zero[4];
 					int32_t whole[1][4] = { { 0, 0, (int32_t)vkstream_prepass.width, (int32_t)vkstream_prepass.height } };
 
-					xgpu_vulkan_set_target_views(vkstream_decal->light, NULL, 0, 1);
-					xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR |
-						XGPU_VULKAN_CLEAR_CHANNELS, zero, 1.0f, 0);
+					if (vkstream_pt_collapse_d3d8())
+					{
+						xgpu_vulkan_clear_color_image_direct(vkstream_decal->light, zero);
+					}
+					else
+					{
+						xgpu_vulkan_set_target_views(vkstream_decal->light, NULL, 0, 1);
+						xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR |
+							XGPU_VULKAN_CLEAR_CHANNELS, zero, 1.0f, 0);
+					}
 				}
 				vkstream_decal->cleared = 0;
 				vkstream_decal->color = color->image;
@@ -2274,6 +2409,7 @@ void vkstream_world_ao_prepass(void *context, const struct xgpu_stream_world_ao_
 		return;
 	}
 	/* (_NONE: the surfaces read 1) */
+	vkstream_pt_prepass_depth_clear_flush(0);
 	vkstream_pt_deferred_flush();
 	vkstream_prepass.primed_depth = 0;
 	vkstream_prepass.direct_depth = 0;

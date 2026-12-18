@@ -723,6 +723,11 @@ submission can be evicted while preserving active-camo, transparent/decal
 parts, modifier shields, mirrors, Photo Mode, and first-person weapons
 (port/linux/src/d3d8_device.c; kill-switch HALO_PT_SKIP_D3D8_MODELS=0) */
 int halo_world_rt_pt_skip_d3d8_models(void);
+/* whether Mode 2 VisBuf PT owns primary opaque BSP structure visibility
+(lt2_visbuf) for the current primary window, so redundant D3D8
+structure_render_materials() submission can be evicted at the guest
+(port/linux/src/d3d8_device.c; kill-switch HALO_PT_COLLAPSE_D3D8=0) */
+int halo_world_rt_pt_skip_d3d8_bsp(void);
 /* whether pure PT physical water optics (lt2_pt_water_under.comp +
 lt2_pt_ser_water.rgen) own underwater Snell refraction and far-horizon
 atmospheric extinction for the current primary window, so redundant legacy
