@@ -45,6 +45,10 @@
 #ifndef PT_FLAG_REGIR_VIS
 #define PT_FLAG_REGIR_VIS        (1u << 26u)
 #endif
+// Wave 18B: Secondary-Vertex ReGIR light-grid sampling (own.seed.w bit 31, HALO_PT_SECONDARY_REGIR)
+#define WF_FLAG_SECONDARY_REGIR  (1u << 31u)
+// Wave 18B: Path-Space ReSTIR PT shift-mapped spatiotemporal reuse (own.read.w bit 4, HALO_PT_RESTIR_PT)
+#define WF_READ_FLAG_RESTIR_PT   16
 
 // ---------- Unified ReSTIR DI reservoir classes & flags (WF_IMG_DI_RES_{CURR,PREV})
 #define WF_DI_CLASS_NONE         0u

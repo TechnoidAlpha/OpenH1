@@ -577,7 +577,7 @@ void sec_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_weigh
                             {
                                 ivec2 ray_pixel = ivec2(int(packed_flags & 0x3FFFu), int((packed_flags >> 14u) & 0x3FFFu));
                                 imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_POS], wf_res_coord(ray_pixel),
-                                    wf_res_pack_pos(vec4(v.p, max(hit_t, 1.0e-4)), v.face, 1u, 0.0, true));
+                                    wf_res_pack_pos(vec4(v.p, max(hit_t, 1.0e-4)), v.face, 1u, v.roughness, true));
                             }
                             payload.wt_th = ser_pack_wt_th(b2_local_thru, vec3(rt_h) * vec3(rad_h));
                             payload.nearest_glass = uintBitsToFloat(wf_pack_rgb9e5(vec3(rt_h) * vec3(sharc_rad_h)));
@@ -596,11 +596,15 @@ void sec_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_weigh
                             : max(glossy ? (v.roughness * v.roughness) : wf_cone_spread(1.0 / LT2_BAKE_PI),
                                 ray_cone_y * 1.5);
                         payload.seed_h = h;
+                        uint x2_r8 = uint(clamp(round(v.roughness * 255.0), 0.0, 255.0));
+                        bool x2_glossy_flag = glossy_surface && v.roughness < 0.35;
                         payload.ser_flags = SER_PAY_FLAG_BOUNCE2_NEXT |
                             (glossy ? SER_PAY_FLAG_B2_GLOSSY : 0u) |
                             (term_delta ? SER_PAY_FLAG_B2_DELTA : 0u) |
                             (defer_init ? SER_PAY_FLAG_B2_DEFER_INIT : 0u) |
                             (do_sharc_acc ? SER_PAY_FLAG_B2_SHARC_ACC : 0u) |
+                            (defer_init && x2_glossy_flag ? SER_PAY_FLAG_X2_GLOSSY : 0u) |
+                            (defer_init ? (x2_r8 << SER_PAY_X2_ROUGH_SHIFT) : 0u) |
                             ((defer_init || do_sharc_acc) ? (wf_pack_bump16(v.face) << 16u) : 0u);
                         return;
                     }
@@ -816,7 +820,11 @@ void sec_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_weigh
     {
         ivec2 ray_pixel = ivec2(int(packed_flags & 0x3FFFu), int((packed_flags >> 14u) & 0x3FFFu));
         float ht = max(hit_t, 1.0e-4);
-        wf_gi_store_init(ray_pixel, (-v.v) * ht, ht, out_rt * rad, v.face);
+        uint pt_meta = ((own.read.w & WF_READ_FLAG_RESTIR_PT) != 0)
+            ? wf_pt_pack_meta(v.roughness, glossy_surface && v.roughness < 0.35,
+                want_glossy_b2_inline, want_multibounce || want_glossy_b2_inline)
+            : 0u;
+        wf_gi_store_init_pt(ray_pixel, (-v.v) * ht, ht, out_rt * rad, v.face, pt_meta);
     }
     else if (spec_capture)
     {
@@ -826,7 +834,7 @@ void sec_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_weigh
         wf_spec_split(out_rt * rad, out_rt * sharc_rad, playable ? 8.0 : 32.0, reusable, local);
         ivec2 rc = wf_res_coord(ray_pixel);
         imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_POS], rc,
-            wf_res_pack_pos(vec4(v.p, max(hit_t, 1.0e-4)), v.face, 1u, 0.0, true));
+            wf_res_pack_pos(vec4(v.p, max(hit_t, 1.0e-4)), v.face, 1u, v.roughness, true));
         imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_RAD], rc,
             uvec4(wf_pack_rgb9e5(reusable), wf_pack_rgb9e5(local), 0u, 0u));
 #else

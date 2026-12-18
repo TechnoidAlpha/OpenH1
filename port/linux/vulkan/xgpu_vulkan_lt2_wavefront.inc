@@ -225,6 +225,8 @@ static int pt_model_cubes(struct xgpu_vulkan_lt2_frame *frame)
 #define SER_HIT_MESHES 4096u
 #define SER_OWN_FLAG_BOUNCE2          (1u << 28u)
 #define SER_OWN_FLAG_SPEC_MULTIBOUNCE (1u << 30u)
+#define WF_FLAG_SECONDARY_REGIR       (1u << 31u)
+#define WF_READ_FLAG_RESTIR_PT        16
 
 #if defined(VK_KHR_ray_tracing_pipeline) && defined(VK_NV_ray_tracing_invocation_reorder)
 static PFN_vkCmdTraceRaysKHR ser_vkCmdTraceRaysKHR;
@@ -670,9 +672,10 @@ int xgpu_vulkan_lt2_ser_water_dispatch(struct xgpu_vulkan_lt2_frame *frame,
 	xgpu_vulkan_lt2_effects_used(frame->effects);
 
 	/* WF_FLAG_PLAYABLE (1) | WF_FLAG_SHARC (32) | WF_FLAG_LAMP_GRID (128) |
-	 * WF_FLAG_LIGHT_CDF (4096) | WF_FLAG_AREA_MRP (1<<29). */
+	 * WF_FLAG_LIGHT_CDF (4096) | WF_FLAG_AREA_MRP (1<<29) | WF_FLAG_SECONDARY_REGIR (1<<31). */
 	wf_flags = 1u | (use_sharc ? 32u : 0u) | (use_lamp_grid ? 128u : 0u) |
-		(pt.light_cdf_on ? 4096u : 0u) | (1u << 29u);
+		(pt.light_cdf_on ? 4096u : 0u) | (1u << 29u) |
+		((pt.secondary_regir_on && regir_buf) ? WF_FLAG_SECONDARY_REGIR : 0u);
 	memset(own, 0, sizeof(own));
 	own[0] = (uint32_t)xgpu_vulkan_frame_number();
 	own[1] = (clear_layer ? 1u : 0u) | (has_wakes ? 2u : 0u) | (has_rain ? 4u : 0u);
@@ -813,7 +816,8 @@ int xgpu_vulkan_lt2_ser_glass_dispatch(struct xgpu_vulkan_lt2_frame *frame,
 	xgpu_vulkan_lt2_effects_used(frame->effects);
 
 	wf_flags = 1u | (use_sharc ? 32u : 0u) | (use_lamp_grid ? 128u : 0u) |
-		(pt.light_cdf_on ? 4096u : 0u) | (1u << 29u);
+		(pt.light_cdf_on ? 4096u : 0u) | (1u << 29u) |
+		((pt.secondary_regir_on && regir_buf) ? WF_FLAG_SECONDARY_REGIR : 0u);
 	gflags = (clear_layer ? 1u : 0u) | (own_glass ? 2u : 0u) | (anchored ? 4u : 0u) |
 		(allow_direct_lights ? 8u : 0u) | (is_traced ? 16u : 0u) |
 		(((uint32_t)(pt_mode & 0xF)) << 8u);
@@ -1112,7 +1116,7 @@ static int pt_wavefront_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int r
 			pt.di_half_res = 0;
 		}
 	}
-	if (pt.restir_gi_on && (!rr || pt.restir_gi_explicit))
+	if (pt.restir_gi_on && (!rr || pt.restir_gi_explicit || pt.restir_pt_explicit))
 	{
 		int gi_ok = 1;
 
@@ -1131,7 +1135,7 @@ static int pt_wavefront_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int r
 		else
 			pt.gi_valid = 0;
 	}
-	if (pt.restir_spec_on && (!rr || pt.restir_spec_explicit))
+	if (pt.restir_spec_on && (!rr || pt.restir_spec_explicit || pt.restir_pt_explicit))
 	{
 		int spec_ok = 1;
 
@@ -1661,8 +1665,9 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		}
 	}
 	wf.read[2] = use_secondary ? pt.secondary_candidates : 4;
-	wf.read[3] = !use_secondary ? 0 : sec_budget ? 4 :
-		((sec_history ? 2 : 0) | (pt.secondary_mode == PT_SECONDARY_GUIDED));
+	wf.read[3] = (!use_secondary ? 0 : sec_budget ? 4 :
+		((sec_history ? 2 : 0) | (pt.secondary_mode == PT_SECONDARY_GUIDED))) |
+		(pt.restir_pt_on ? WF_READ_FLAG_RESTIR_PT : 0);
 
 	int di_wc = 0;
 	writes_di[di_wc++] = img_res_temp;
@@ -2125,6 +2130,8 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	}
 	else
 		pt.regir_async_ready = 0;
+	if (use_regir && pt.secondary_regir_on)
+		wf.seed[3] |= WF_FLAG_SECONDARY_REGIR;
 	/* Do NOT overlap volumetric air with Wavefront PT (both hammer RT Cores + TLAS L2):
 	 * air runs either via 1-frame reprojected DLSS-RR async compute (overlapped with Tensor
 	 * Cores) or inline right before lt2_pt_wf_reuse.comp. */
@@ -2584,13 +2591,15 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		uint64_t wf_bytes = pt_wf_queue_bytes(pt.wf_stripe_pixels, pt.wf_stripe_rays, use_ray_sort) +
 			(pt.wf_stripe_hits > pt.wf_stripe_rays ?
 				(uint64_t)(pt.wf_stripe_hits - pt.wf_stripe_rays) * PT_WF_HIT_BYTES : 0u);
-		host_logf(HOST_LOG_INFO, "vulkan: PT wavefront pipeline active (%s%s%s + %s%u-row%s, %.1f MiB queues, %s, %s%s%s)",
+		host_logf(HOST_LOG_INFO, "vulkan: PT wavefront pipeline active (%s%s%s%s + %s%u-row%s, %.1f MiB queues, %s, %s%s%s%s)",
 			use_fused_decoupled_di ? "Fused ReSTIR DI" : "Unified ReSTIR DI",
 			use_restir_gi ? " + ReSTIR GI" : "", use_restir_spec ? " + ReSTIR Glossy" : "",
+			(pt.restir_pt_on && (use_restir_gi || use_restir_spec)) ? " [ReSTIR PT]" : "",
 			stripe_h >= rect_h ? "single full-frame " : "", stripe_h,
 			stripe_h >= rect_h ? " stripe" : " stripes",
 			(double)wf_bytes / (1024.0 * 1024.0), use_ray_sort ? "128-bin ray sort" : "8 ray buckets",
-			rr ? "RR" : "local resolve", use_secondary ? ", secondary guided" : "", use_sharc ? ", SHaRC" : "");
+			rr ? "RR" : "local resolve", use_secondary ? ", secondary guided" : "",
+			(use_regir && pt.secondary_regir_on) ? ", Sec-ReGIR" : "", use_sharc ? ", SHaRC" : "");
 		pt.wavefront_logged = 1;
 	}
 	return 1;

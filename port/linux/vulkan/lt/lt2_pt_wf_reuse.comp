@@ -80,6 +80,7 @@ void main()
         return;
 
     bool playable = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
+    bool restir_pt = (own.read.w & WF_READ_FLAG_RESTIR_PT) != 0;
     uvec2 swz_wg = wf_swizzle_wg(gl_WorkGroupID.xy, gl_NumWorkGroups.xy);
     ivec2 local_xy = ivec2(gl_LocalInvocationID.xy);
     uint lid = gl_LocalInvocationIndex;
@@ -218,7 +219,9 @@ void main()
         uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x53505350u)).x;
 
         bool spec_disoccluded = (c_M < 4u) || !(c_p_hat > 0.0) || !(c_W > 0.0);
-        int spec_taps = (playable && rr_active) ? (spec_disoccluded ? 1 : 0) : 3;
+        int spec_taps = restir_pt
+            ? ((playable && rr_active) ? (spec_disoccluded ? 2 : 0) : (spec_disoccluded ? 4 : 3))
+            : ((playable && rr_active) ? (spec_disoccluded ? 1 : 0) : 3);
         float center_count = spec_taps > 0 ? (float(c_M) / float(spec_taps)) : float(c_M);
         float center_share = 0.0;
         float pairs = 0.0;
@@ -258,7 +261,8 @@ void main()
             if (abs(dq - depth0) > (center_fp ? 0.05 : 0.03) * max(depth0, 0.001))
                 continue;
             float rrough = wf_surf_roughness(sq);
-            if (abs(rrough - v.roughness) > 0.12)
+            if (restir_pt ? !wf_pt_lobe_compatible(surf0, v.roughness, sq, rrough, true)
+                          : (abs(rrough - v.roughness) > 0.12))
                 continue;
 
             vec3 nq = lt2_unfold(unpackSnorm4x8(sq.y >> 16u).xy);
@@ -304,7 +308,10 @@ void main()
             if (c_W > 0.0)
             {
                 float other = wf_spec_target(vq, c_pos, vec3(c_ns), vec3(c_L), unused_wi);
-                float J = other > 0.0 ? wf_spec_jacobian(v.p, pq, c_pos, vec3(c_ns)) : 0.0;
+                float J = other > 0.0
+                    ? (restir_pt ? wf_pt_spec_jacobian(v.p, pq, c_pos, vec3(c_ns))
+                                 : wf_spec_jacobian(v.p, pq, c_pos, vec3(c_ns)))
+                    : 0.0;
                 center_share += wf_pair_share(center_count * c_p_hat, float(rM) * other * J);
             }
 
@@ -316,7 +323,8 @@ void main()
             float target = wf_spec_target(v, rpos, rns, rL, unused_wi);
             if (!(target > 0.0))
                 continue;
-            float J = wf_spec_jacobian(pq, v.p, rpos, rns);
+            float J = restir_pt ? wf_pt_spec_jacobian(pq, v.p, rpos, rns)
+                                : wf_spec_jacobian(pq, v.p, rpos, rns);
             if (!(J > 0.0))
                 continue;
             float source_target = wf_spec_target(vq, rpos, rns, rL, unused_wi);
@@ -386,11 +394,12 @@ void main()
             {
                 bool need_vis = wf_needs_visibility(picked_neighbor, true, spec_pos_raw.w);
                 bool vis_ok = true;
+                vec3 vis_through = vec3(1.0);
                 if (need_vis)
                 {
                     wf_ray_mask = wf_path_mask(v.owner);
-                    vec3 through = wf_visible(origin, ray_dir, t_max, v.cone);
-                    vis_ok = wf_luminance(through) > 0.0;
+                    vis_through = wf_visible(origin, ray_dir, t_max, v.cone);
+                    vis_ok = wf_luminance(vis_through) > 0.0;
                 }
                 // Match wf_spec_target()'s roughness floor so low-roughness GGX peaks stay bounded.
                 PtVertex vs = v;
@@ -400,7 +409,7 @@ void main()
                 if (vis_ok)
                 {
                     float cos_v = max(dot(v.n, wi), 0.0);
-                    spec_rad = vec3(sel_L) * pt_specular(vs, wi) * cos_v * sel_W;
+                    spec_rad = vec3(sel_L) * (restir_pt ? vis_through : vec3(1.0)) * pt_specular(vs, wi) * cos_v * sel_W;
                     hit_dist = disparity_sum > 0.0 ? min(w_sum / disparity_sum, 65000.0)
                         : min(1.0 / wf_reflected_disparity(v.p, sel_pos), 65000.0);
                 }
@@ -465,17 +474,23 @@ void main()
         bool c_elig_unused;
         uvec4 gi_pos_raw = lt2_fetch_uint(WF_IMG_GI_RES_POS_CURR, pixel);
         wf_gi_unpack(gi_pos_raw, v.p, c_pos, c_ns_f, c_M, c_elig_unused, c_L_f, c_W);
+        uint c_pt_meta = restir_pt ? wf_gi_unpack_meta(gi_pos_raw) : 0u;
         f16vec3 c_ns = wf_to_f16_nrm(c_ns_f);
         f16vec3 c_L = wf_to_f16_rad(c_L_f);
 
         vec3 c_wi = vec3(0.0);
-        float c_p_hat = (c_W > 0.0 && c_pos.w != 0.0) ? wf_gi_target(v.p, v.n, v.face, c_pos, vec3(c_ns), vec3(c_L), c_wi) : 0.0;
+        float c_p_hat = (c_W > 0.0 && c_pos.w != 0.0)
+            ? (restir_pt ? wf_pt_gi_target(v, c_pos, vec3(c_ns), vec3(c_L), c_wi)
+                         : wf_gi_target(v.p, v.n, v.face, c_pos, vec3(c_ns), vec3(c_L), c_wi))
+            : 0.0;
         if (!(c_p_hat > 0.0))
             c_W = 0.0;
 
         bool gi_rr = playable && ((own.seed.w & WF_FLAG_RR) != 0u);
         bool gi_disoccluded = (c_M < 4u) || !(c_p_hat > 0.0) || !(c_W > 0.0);
-        int gi_taps = gi_rr ? (gi_disoccluded ? 2 : 0) : 3;
+        int gi_taps = restir_pt
+            ? (gi_rr ? (gi_disoccluded ? 3 : 0) : (gi_disoccluded ? 4 : 3))
+            : (gi_rr ? (gi_disoccluded ? 2 : 0) : 3);
         float search_radius = gi_rr
             ? mix(6.0, 2.5, smoothstep(0.015, 0.08, max_rel_dz))
             : mix(16.0, 4.0, smoothstep(0.015, 0.08, max_rel_dz));
@@ -516,6 +531,9 @@ void main()
                 continue;
             if (abs(dq - depth0) > 0.03 * max(depth0, 0.001))
                 continue;
+            float q_rough = wf_surf_roughness(sq);
+            if (restir_pt && !wf_pt_lobe_compatible(surf0, v.roughness, sq, q_rough, false))
+                continue;
 
             vec3 nq = lt2_unfold(unpackSnorm4x8(sq.y >> 16u).xy);
             if (dot(v.n, nq) < 0.90)
@@ -535,28 +553,65 @@ void main()
             uint rM;
             float rW;
             bool relig;
-            wf_gi_unpack(lt2_fetch_uint(WF_IMG_GI_RES_POS_CURR, q), pq, rpos, rns, rM, relig, rL, rW);
+            uvec4 r_raw = lt2_fetch_uint(WF_IMG_GI_RES_POS_CURR, q);
+            wf_gi_unpack(r_raw, pq, rpos, rns, rM, relig, rL, rW);
             if (!relig || rM == 0u)
                 continue;
+            uint r_pt_meta = restir_pt ? wf_gi_unpack_meta(r_raw) : 0u;
+
+            PtVertex vq = v;
+            if (restir_pt)
+            {
+                vq.p = pq;
+                vq.v = normalize(pass.camera[0].xyz - pq);
+                vq.face = fq;
+                vq.n = nq;
+                vq.roughness = q_rough;
+                if ((sq.y & WF_SURF_FLAG_HAS_MAT) == 0u)
+                {
+                    vq.f0 = vec3(0.0);
+                    vq.f90 = vec3(0.0);
+                }
+                else if (((sq.y ^ surf0.y) & 0x7Fu) != 0u)
+                {
+                    uvec4 mq = lt2_fetch_uint(WF_IMG_PT_MAT, q);
+                    if ((mq.y & (1u << 31u)) != 0u)
+                    {
+                        vq.f0 = wf_unpack_u10_rgb(mq.y);
+                        vq.f90 = wf_unpack_u10_rgb(mq.z);
+                    }
+                }
+            }
 
             pairs += 1.0;
             vec3 unused_wi;
             if (c_W > 0.0)
             {
-                float other = wf_gi_target(pq, nq, fq, c_pos, vec3(c_ns), vec3(c_L), unused_wi);
-                float J = other > 0.0 ? wf_gi_jacobian(v.p, pq, c_pos, vec3(c_ns)) : 0.0;
+                float other = restir_pt
+                    ? wf_pt_gi_target(vq, c_pos, vec3(c_ns), vec3(c_L), unused_wi)
+                    : wf_gi_target(pq, nq, fq, c_pos, vec3(c_ns), vec3(c_L), unused_wi);
+                float J = other > 0.0
+                    ? (restir_pt ? wf_pt_gi_jacobian(v.p, pq, c_pos, vec3(c_ns), c_pt_meta)
+                                 : wf_gi_jacobian(v.p, pq, c_pos, vec3(c_ns)))
+                    : 0.0;
                 center_share += wf_pair_share(center_count * c_p_hat, float(rM) * other * J);
             }
 
             if (rpos.w == 0.0)
                 continue;
-            float target = wf_gi_target(v.p, v.n, v.face, rpos, rns, rL, unused_wi);
+            float target = restir_pt
+                ? wf_pt_gi_target(v, rpos, rns, rL, unused_wi)
+                : wf_gi_target(v.p, v.n, v.face, rpos, rns, rL, unused_wi);
             if (!(target > 0.0))
                 continue;
-            float J = wf_gi_jacobian(pq, v.p, rpos, rns);
+            float J = restir_pt
+                ? wf_pt_gi_jacobian(pq, v.p, rpos, rns, r_pt_meta)
+                : wf_gi_jacobian(pq, v.p, rpos, rns);
             if (!(J > 0.0))
                 continue;
-            float source_target = wf_gi_target(pq, nq, fq, rpos, rns, rL, unused_wi);
+            float source_target = restir_pt
+                ? wf_pt_gi_target(vq, rpos, rns, rL, unused_wi)
+                : wf_gi_target(pq, nq, fq, rpos, rns, rL, unused_wi);
             float wi = wf_pair_weight(rW, target, J, source_target, rM, center_count);
             if (!(wi > 0.0) || isinf(wi))
                 continue;
@@ -622,18 +677,19 @@ void main()
             {
                 bool need_vis = wf_needs_visibility(picked_neighbor, false, gi_pos_raw.w);
                 bool vis_ok = true;
+                vec3 vis_through = vec3(1.0);
                 if (need_vis)
                 {
                     wf_ray_mask = wf_path_mask(v.owner);
-                    vec3 through = wf_visible(origin, ray_dir, t_max, v.cone);
-                    vis_ok = wf_luminance(through) > 0.0;
+                    vis_through = wf_visible(origin, ray_dir, t_max, v.cone);
+                    vis_ok = wf_luminance(vis_through) > 0.0;
                 }
                 WF_RECORD(pixel, 11u, vec4(picked_neighbor ? source_pixel : pixel, sel_W, sel_p_hat));
                 WF_RECORD(pixel, 12u, vec4(need_vis, vis_ok, pairs, wf_luminance(vec3(sel_L))));
                 if (vis_ok)
                 {
                     float cos_v = max(dot(v.n, wi), 0.0);
-                    gi_raw = vec3(sel_L) * cos_v * sel_W;
+                    gi_raw = vec3(sel_L) * (restir_pt ? vis_through : vec3(1.0)) * cos_v * sel_W;
                     gi_irrad = gi_raw * pt_diffuse_share(v, wi);
                     if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
                     {
