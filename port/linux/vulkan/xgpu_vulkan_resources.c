@@ -235,6 +235,40 @@ int xgpu_vulkan_bar_type(VkDeviceSize bytes)
 		vk.bar_type : -1;
 }
 
+/* memory type index for zero-copy direct-mapped dynamic buffers
+(DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT, integrated UMA >= 256 MiB or
+discrete ReBAR >= 1 GiB) compatible with bits and within VK_EXT_memory_budget;
+-1 if unavailable, disabled, or past budget */
+static int direct_upload_type_for(uint32_t bits, VkDeviceSize bytes)
+{
+	int type = vk.direct_upload_type;
+
+	if (type < 0 || !(bits & (1u << (uint32_t)type)))
+		return -1;
+	if (vk.memory_budget && bytes > 0 && vkGetPhysicalDeviceMemoryProperties2)
+	{
+		VkPhysicalDeviceMemoryBudgetPropertiesEXT budget;
+		VkPhysicalDeviceMemoryProperties2 properties;
+		uint32_t heap = vk.memory_properties.memoryTypes[type].heapIndex;
+
+		memset(&budget, 0, sizeof(budget));
+		budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+		memset(&properties, 0, sizeof(properties));
+		properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+		properties.pNext = &budget;
+		vkGetPhysicalDeviceMemoryProperties2(vk.physical, &properties);
+		if (budget.heapUsage[heap] >= budget.heapBudget[heap] ||
+			bytes > budget.heapBudget[heap] - budget.heapUsage[heap])
+			return -1;
+	}
+	return type;
+}
+
+int xgpu_vulkan_direct_upload_type(VkDeviceSize bytes)
+{
+	return direct_upload_type_for(~0u, bytes);
+}
+
 XGPU_VK_HIDDEN int buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int host, VkBuffer *buffer,
 	struct allocation *memory, void **mapped, VkMemoryPropertyFlags *out_flags)
 {
@@ -266,6 +300,47 @@ XGPU_VK_HIDDEN int buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int 
 	if (!check(vkCreateBuffer(vk.device, &info, NULL, buffer), "vkCreateBuffer"))
 		return 0;
 	vkGetBufferMemoryRequirements(vk.device, *buffer, &requirements);
+	memset(memory, 0, sizeof(*memory));
+	/* Zero-copy direct-mapped dynamic buffer: must land in vk.direct_upload_type
+	   (DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT) within heap budget; on any
+	   failure clean up WITHOUT calling xgpu_vulkan_fail() so the caller falls back
+	   transparently to DEVICE_LOCAL + staging. */
+	if (host == BUFFER_DYNAMIC_DIRECT)
+	{
+		VkMemoryAllocateInfo allocate;
+
+		type = direct_upload_type_for(requirements.memoryTypeBits, requirements.size);
+		if (type < 0 || !mapped)
+		{
+			vkDestroyBuffer(vk.device, *buffer, NULL);
+			*buffer = VK_NULL_HANDLE;
+			return 0;
+		}
+		memset(&allocate, 0, sizeof(allocate));
+		allocate.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+		allocate.allocationSize = requirements.size;
+		allocate.memoryTypeIndex = (uint32_t)type;
+		if (vkAllocateMemory(vk.device, &allocate, NULL, &memory->memory) != VK_SUCCESS)
+		{
+			memory->memory = VK_NULL_HANDLE;
+			vkDestroyBuffer(vk.device, *buffer, NULL);
+			*buffer = VK_NULL_HANDLE;
+			return 0;
+		}
+		memory->size = requirements.size;
+		if (vkBindBufferMemory(vk.device, *buffer, memory->memory, 0) != VK_SUCCESS ||
+			vkMapMemory(vk.device, memory->memory, 0, VK_WHOLE_SIZE, 0, mapped) != VK_SUCCESS)
+		{
+			vkDestroyBuffer(vk.device, *buffer, NULL);
+			memory_release(memory);
+			*buffer = VK_NULL_HANDLE;
+			*mapped = NULL;
+			return 0;
+		}
+		if (out_flags && (uint32_t)type < vk.memory_properties.memoryTypeCount)
+			*out_flags = vk.memory_properties.memoryTypes[type].propertyFlags;
+		return 1;
+	}
 	/* (memory the CPU reads from is the host's cached memory where the
 	device has it: uncached, write-combined memory, which the CPU writes
 	quickly, it reads a few hundred MB a second at most, and a 4K frame of
@@ -276,7 +351,6 @@ XGPU_VK_HIDDEN int buffer_make(VkDeviceSize size, VkBufferUsageFlags usage, int 
 	/* (the ring and the mirror in bar memory, read by the GPU from its own
 	memory rather than across the bus; where it cannot be mapped, in the
 	host's memory as before) */
-	memset(memory, 0, sizeof(*memory));
 	if (type < 0 && (type = bar_type_for(requirements.memoryTypeBits, host)) >= 0)
 	{
 		VkMemoryAllocateInfo allocate;
@@ -2265,6 +2339,8 @@ struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_device(uint32_t size)
 void xgpu_vulkan_buffer_destroy(struct xgpu_vulkan_buffer *buffer)
 {
 	struct garbage item;
+	uint64_t max_async = 0;
+	uint32_t s;
 
 	if (!buffer)
 		return;
@@ -2274,12 +2350,21 @@ void xgpu_vulkan_buffer_destroy(struct xgpu_vulkan_buffer *buffer)
 		xgpu_vulkan_world_ao_touch();
 	}
 	xgpu_vulkan_lt2_cache_forget();
+	if (buffer->direct_dynamic)
+	{
+		for (s = 0; s < buffer->dynamic_slots; s++)
+		{
+			if (buffer->dynamic_slot_async[s] > max_async)
+				max_async = buffer->dynamic_slot_async[s];
+		}
+	}
 	/* (freed once the GPU has passed the submission being recorded: every
 	one that named it is that one or before; a renamed buffer's earlier
 	ones are its spares', let go of as spares are) */
 	memset(&item, 0, sizeof(item));
 	item.kind = _garbage_buffer;
 	item.serial = vk.serial;
+	item.async_serial = max_async;
 	item.buffer = buffer->buffer;
 	item.memory = buffer->memory;
 	garbage_add(&item);
@@ -2293,11 +2378,355 @@ struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_mirror(uint32_t size)
 	return buffer_create(size, BUFFER_MIRROR);
 }
 
-/* (small dynamic buffers in ReBAR where available, falling back cleanly to
-BUFFER_HOST on non-ReBAR GPUs) */
+/* (small dynamic buffers in direct UMA / ReBAR memory where available,
+falling back cleanly to BUFFER_MIRROR or BUFFER_HOST otherwise) */
 struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_bar_dynamic(uint32_t size)
 {
+	if (vk.direct_upload_type >= 0)
+	{
+		struct xgpu_vulkan_buffer *buffer = buffer_create(size, BUFFER_DYNAMIC_DIRECT);
+
+		if (buffer)
+			return buffer;
+	}
 	return buffer_create(size, vk.bar_type >= 0 && (vk.bar_uploads & BAR_MIRROR) ? BUFFER_MIRROR : BUFFER_HOST);
+}
+
+/* ---------- XGPU_VULKAN_BUFFER_DYNAMIC_DIRECT */
+
+static void direct_stats_record(uint32_t bytes, int avoided_staging)
+{
+	vk.direct_uploads++;
+	vk.direct_upload_bytes += bytes;
+	if (avoided_staging)
+	{
+		vk.direct_staging_avoided++;
+		vk.direct_staging_avoided_bytes += bytes;
+	}
+	if (vk.direct_stats_env && vk.frame >= vk.direct_stats_frame + 600u)
+	{
+		vk.direct_stats_frame = vk.frame;
+		host_logf(HOST_LOG_INFO, "vulkan: direct dynamic buffers: direct uploads: %llu (%.2f MB), "
+			"staging copies avoided: %llu (%.2f MB)",
+			(unsigned long long)vk.direct_uploads, (double)vk.direct_upload_bytes / (1024.0 * 1024.0),
+			(unsigned long long)vk.direct_staging_avoided,
+			(double)vk.direct_staging_avoided_bytes / (1024.0 * 1024.0));
+	}
+}
+
+static uint32_t dynamic_stride_for(uint32_t size)
+{
+	VkDeviceSize align = 256u;
+	VkDeviceSize ubo_align = vk.properties.limits.minUniformBufferOffsetAlignment;
+	VkDeviceSize ssbo_align = vk.properties.limits.minStorageBufferOffsetAlignment;
+	VkDeviceSize stride;
+
+	if (ubo_align > align)
+		align = ubo_align;
+	if (ssbo_align > align)
+		align = ssbo_align;
+	stride = ((VkDeviceSize)size + align - 1u) & ~(align - 1u);
+	if (!stride || stride > (VkDeviceSize)UINT32_MAX)
+		return 0;
+	return (uint32_t)stride;
+}
+
+static uint64_t async_completed_poll(void)
+{
+	uint64_t value = vk.async_completed;
+
+	if (vk.async_queue && vk.async_timeline && vk.async_serial > vk.async_completed &&
+		vkGetSemaphoreCounterValue &&
+		vkGetSemaphoreCounterValue(vk.device, vk.async_timeline, &value) == VK_SUCCESS &&
+		value > vk.async_completed)
+		vk.async_completed = value;
+	return vk.async_completed;
+}
+
+static void async_wait_serial(uint64_t target)
+{
+	VkSemaphoreWaitInfo info;
+
+	if (!target || target <= async_completed_poll() || !vk.async_timeline || !vkWaitSemaphores)
+		return;
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+	info.semaphoreCount = 1;
+	info.pSemaphores = &vk.async_timeline;
+	info.pValues = &target;
+	(void)check(vkWaitSemaphores(vk.device, &info, SERIAL_STALL_NS), "vkWaitSemaphores(async-direct)");
+	(void)async_completed_poll();
+}
+
+static int dynamic_slot_free(const struct xgpu_vulkan_buffer *buffer, uint32_t slot,
+	uint64_t serial, uint64_t done, uint64_t async_done)
+{
+	uint64_t used = buffer->dynamic_slot_used[slot];
+	uint64_t async_used = buffer->dynamic_slot_async[slot];
+
+	if (buffer->dynamic_slot_pinned[slot])
+		return 0;
+	if (used && (used >= serial || used > done))
+		return 0;
+	if (async_used && async_used > async_done)
+		return 0;
+	return 1;
+}
+
+static uint32_t dynamic_slot_acquire(struct xgpu_vulkan_buffer *buffer, int reuse_open)
+{
+	uint32_t slots = buffer->dynamic_slots;
+	uint64_t serial = vk.serial;
+	uint64_t done = vk.completed;
+	uint64_t async_done = vk.async_completed;
+	uint32_t s;
+	int best = -1;
+
+	/* Multi-region writes in the same frame before GPU binds the slot share the open slot. */
+	if (reuse_open && buffer->dynamic_open &&
+		dynamic_slot_free(buffer, buffer->dynamic_active, serial, done, async_done))
+		return buffer->dynamic_active;
+
+	/* Pass 1: fast check against cached timeline counters (zero driver calls). */
+	for (s = 0; s < slots; s++)
+	{
+		if (dynamic_slot_free(buffer, s, serial, done, async_done))
+		{
+			buffer->dynamic_active = (uint8_t)s;
+			buffer->dynamic_open = 1;
+			return s;
+		}
+	}
+
+	/* Pass 2: refresh graphics + async timeline counters once and re-check. */
+	done = completed_serial();
+	async_done = async_completed_poll();
+	for (s = 0; s < slots; s++)
+	{
+		if (dynamic_slot_free(buffer, s, serial, done, async_done))
+		{
+			buffer->dynamic_active = (uint8_t)s;
+			buffer->dynamic_open = 1;
+			return s;
+		}
+	}
+
+	/* Pass 3: wait for the oldest unpinned slot from an earlier submission. */
+	for (s = 0; s < slots; s++)
+	{
+		if (buffer->dynamic_slot_pinned[s])
+			continue;
+		if (buffer->dynamic_slot_used[s] < serial)
+		{
+			if (best < 0 || buffer->dynamic_slot_used[s] < buffer->dynamic_slot_used[best] ||
+				(buffer->dynamic_slot_used[s] == buffer->dynamic_slot_used[best] &&
+				buffer->dynamic_slot_async[s] < buffer->dynamic_slot_async[best]))
+				best = (int)s;
+		}
+	}
+	if (best >= 0)
+	{
+		if (buffer->dynamic_slot_used[best] > done)
+			xgpu_vulkan_wait(buffer->dynamic_slot_used[best]);
+		if (buffer->dynamic_slot_async[best] > async_completed_poll())
+			async_wait_serial(buffer->dynamic_slot_async[best]);
+		buffer->dynamic_active = (uint8_t)best;
+		buffer->dynamic_open = 1;
+		return (uint32_t)best;
+	}
+
+	/* Pass 4: every unpinned slot was already bound in the current unsubmitted
+	   recording — submit and wait so slots can be safely recycled. */
+	xgpu_vulkan_wait(xgpu_vulkan_fence());
+	done = completed_serial();
+	async_done = async_completed_poll();
+	for (s = 0; s < slots; s++)
+	{
+		if (dynamic_slot_free(buffer, s, vk.serial, done, async_done))
+		{
+			buffer->dynamic_active = (uint8_t)s;
+			buffer->dynamic_open = 1;
+			return s;
+		}
+	}
+	if (vk.async_serial > async_done)
+		async_wait_serial(vk.async_serial);
+	buffer->dynamic_active = 0;
+	buffer->dynamic_open = 1;
+	return 0;
+}
+
+struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_dynamic(uint32_t size, VkBufferUsageFlags usage)
+{
+	struct xgpu_vulkan_buffer *buffer;
+	VkMemoryPropertyFlags flags = 0;
+	VkBufferUsageFlags effective_usage;
+	uint32_t stride, slots;
+
+	if (!size)
+		return NULL;
+	effective_usage = usage ? usage : (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+	effective_usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+	if ((effective_usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) &&
+		vk.properties.limits.maxStorageBufferRange &&
+		size > vk.properties.limits.maxStorageBufferRange)
+		return NULL;
+	buffer = calloc(1, sizeof(*buffer));
+	if (!buffer)
+		return NULL;
+
+	slots = size <= 4096u ? XGPU_VULKAN_DYNAMIC_SLOTS_MAX : XGPU_VULKAN_DYNAMIC_SLOTS_DEFAULT;
+	stride = dynamic_stride_for(size);
+	if (vk.direct_upload_type >= 0 && stride &&
+		(VkDeviceSize)stride * (VkDeviceSize)slots <= (VkDeviceSize)UINT32_MAX &&
+		buffer_make((VkDeviceSize)stride * (VkDeviceSize)slots, effective_usage, BUFFER_DYNAMIC_DIRECT,
+			&buffer->buffer, &buffer->memory, &buffer->mapped, &flags))
+	{
+		buffer->host = BUFFER_DYNAMIC_DIRECT;
+		buffer->host_coherent = (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+		buffer->host_cached = (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
+		buffer->usage = effective_usage;
+		buffer->size = size;
+		buffer->direct_dynamic = 1;
+		buffer->dynamic_slots = (uint8_t)slots;
+		buffer->dynamic_stride = stride;
+		buffer->dynamic_active = 0;
+		buffer->dynamic_open = 0;
+		/* Sequential write-only zero init (safe on WC ReBAR: zero CPU reads) */
+		memset(buffer->mapped, 0, (size_t)stride * (size_t)slots);
+		return buffer;
+	}
+
+	/* Transparent fallback on non-ReBAR GPUs, HALO_VULKAN_DIRECT_UPLOAD=0, or
+	   tight BAR budget: single-slot DEVICE_LOCAL buffer uploaded via staging. */
+	if (!buffer_make(size, effective_usage, BUFFER_DEVICE, &buffer->buffer, &buffer->memory,
+		&buffer->mapped, &flags))
+	{
+		free(buffer);
+		return NULL;
+	}
+	buffer->host = BUFFER_DEVICE;
+	buffer->host_coherent = (flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+	buffer->host_cached = (flags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
+	buffer->usage = effective_usage;
+	buffer->size = size;
+	buffer->direct_dynamic = 0;
+	buffer->dynamic_slots = 1;
+	buffer->dynamic_stride = size;
+	buffer->dynamic_active = 0;
+	buffer->dynamic_open = 0;
+	return buffer;
+}
+
+int xgpu_vulkan_buffer_is_direct(const struct xgpu_vulkan_buffer *buffer)
+{
+	return buffer && buffer->direct_dynamic && buffer->mapped != NULL;
+}
+
+uint32_t xgpu_vulkan_buffer_offset(const struct xgpu_vulkan_buffer *buffer)
+{
+	if (!buffer || !buffer->direct_dynamic)
+		return 0u;
+	return (uint32_t)buffer->dynamic_active * buffer->dynamic_stride;
+}
+
+void *xgpu_vulkan_buffer_map_direct(struct xgpu_vulkan_buffer *buffer, uint32_t size, uint32_t *out_offset)
+{
+	uint32_t slot, offset;
+
+	if (!buffer || !buffer->direct_dynamic || !buffer->mapped || !size || size > buffer->size)
+		return NULL;
+	slot = dynamic_slot_acquire(buffer, 0);
+	offset = slot * buffer->dynamic_stride;
+	if (out_offset)
+		*out_offset = offset;
+	direct_stats_record(size, 1);
+	return (unsigned char *)buffer->mapped + offset;
+}
+
+int xgpu_vulkan_buffer_dynamic_upload(struct xgpu_vulkan_buffer *buffer, uint32_t offset, const void *data,
+	uint32_t size)
+{
+	if (!size)
+		return 1;
+	if (!buffer || !data || (uint64_t)offset + size > buffer->size)
+		return 0;
+	if (buffer->direct_dynamic && buffer->mapped)
+	{
+		uint32_t slot = dynamic_slot_acquire(buffer, offset > 0 || buffer->dynamic_open);
+		size_t dst_off = (size_t)slot * (size_t)buffer->dynamic_stride + (size_t)offset;
+
+		/* Write-only sequential memcpy into persistent-mapped DEVICE_LOCAL | HOST_VISIBLE memory */
+		memcpy((unsigned char *)buffer->mapped + dst_off, data, size);
+		direct_stats_record(size, 1);
+		return 1;
+	}
+	xgpu_vulkan_buffer_write(buffer, offset, data, size, 0);
+	return 1;
+}
+
+int xgpu_vulkan_buffer_descriptor(struct xgpu_vulkan_buffer *buffer, VkDescriptorBufferInfo *info)
+{
+	if (!buffer || !info)
+		return 0;
+	buffer->used = vk.serial;
+	info->buffer = buffer->buffer;
+	if (buffer->direct_dynamic)
+	{
+		uint32_t slot = buffer->dynamic_active;
+
+		buffer->dynamic_slot_used[slot] = vk.serial;
+		buffer->dynamic_open = 0;
+		info->offset = (VkDeviceSize)slot * (VkDeviceSize)buffer->dynamic_stride;
+		info->range = buffer->size;
+	}
+	else
+	{
+		info->offset = 0;
+		info->range = VK_WHOLE_SIZE;
+	}
+	return 1;
+}
+
+void xgpu_vulkan_buffer_mark_async(struct xgpu_vulkan_buffer *buffer, uint64_t async_serial)
+{
+	uint32_t slot;
+
+	if (!buffer || !buffer->direct_dynamic || !async_serial)
+		return;
+	slot = buffer->dynamic_active;
+	if (async_serial > buffer->dynamic_slot_async[slot])
+		buffer->dynamic_slot_async[slot] = async_serial;
+	buffer->dynamic_open = 0;
+}
+
+int xgpu_vulkan_buffer_pin_offset(struct xgpu_vulkan_buffer *buffer, VkDeviceSize offset, uint32_t *out_slot)
+{
+	uint32_t slot;
+
+	if (!buffer || !buffer->direct_dynamic || !buffer->dynamic_stride)
+		return 0;
+	slot = (uint32_t)(offset / (VkDeviceSize)buffer->dynamic_stride);
+	if (slot >= buffer->dynamic_slots)
+		return 0;
+	if (buffer->dynamic_slot_pinned[slot] < 255u)
+		buffer->dynamic_slot_pinned[slot]++;
+	buffer->dynamic_open = 0;
+	if (out_slot)
+		*out_slot = slot;
+	return 1;
+}
+
+void xgpu_vulkan_buffer_unpin_slot(struct xgpu_vulkan_buffer *buffer, uint32_t slot, uint64_t serial)
+{
+	if (!buffer || !buffer->direct_dynamic || slot >= buffer->dynamic_slots)
+		return;
+	if (buffer->dynamic_slot_pinned[slot] > 0)
+		buffer->dynamic_slot_pinned[slot]--;
+	if (serial > buffer->dynamic_slot_used[slot])
+		buffer->dynamic_slot_used[slot] = serial;
+	if (vk.async_queue && vk.async_serial > buffer->dynamic_slot_async[slot])
+		buffer->dynamic_slot_async[slot] = vk.async_serial;
 }
 
 VkBuffer xgpu_vulkan_buffer_handle(struct xgpu_vulkan_buffer *buffer)
@@ -2306,6 +2735,11 @@ VkBuffer xgpu_vulkan_buffer_handle(struct xgpu_vulkan_buffer *buffer)
 		return VK_NULL_HANDLE;
 	/* (read by the work being recorded: writes into it are ordered after) */
 	buffer->used = vk.serial;
+	if (buffer->direct_dynamic)
+	{
+		buffer->dynamic_slot_used[buffer->dynamic_active] = vk.serial;
+		buffer->dynamic_open = 0;
+	}
 	return buffer->buffer;
 }
 
@@ -2317,6 +2751,8 @@ const void *xgpu_vulkan_buffer_contents(const struct xgpu_vulkan_buffer *buffer)
 	that renamed it begins: waited for) */
 	if (!serial_passed(buffer->renamed))
 		xgpu_vulkan_wait(vk.recording && buffer->renamed == vk.serial ? xgpu_vulkan_fence() : buffer->renamed);
+	if (buffer->direct_dynamic && buffer->mapped)
+		return (const unsigned char *)buffer->mapped + (size_t)buffer->dynamic_active * (size_t)buffer->dynamic_stride;
 	return buffer->mapped;
 }
 
@@ -2447,15 +2883,27 @@ static int buffer_cpu_direct_safe(const struct xgpu_vulkan_buffer *buffer)
 		return 0;
 	if (vk.async_queue && vk.async_serial > vk.async_completed)
 	{
-		uint64_t value = vk.async_completed;
-
-		if (vk.async_timeline && vkGetSemaphoreCounterValue &&
-			vkGetSemaphoreCounterValue(vk.device, vk.async_timeline, &value) == VK_SUCCESS &&
-			value > vk.async_completed)
-			vk.async_completed = value;
-		if (vk.async_serial > vk.async_completed)
+		if (vk.async_serial > async_completed_poll())
 			return 0;
 	}
+	return 1;
+}
+
+int xgpu_vulkan_buffer_write_direct_idle(struct xgpu_vulkan_buffer *buffer, uint32_t offset, const void *data,
+	uint32_t size)
+{
+	if (!size)
+		return 1;
+	if (!buffer || !data || (uint64_t)offset + size > buffer->size)
+		return 0;
+	if (vk.direct_upload_type < 0)
+		return 0;
+	if (buffer->direct_dynamic)
+		return xgpu_vulkan_buffer_dynamic_upload(buffer, offset, data, size);
+	if (!buffer_cpu_direct_safe(buffer))
+		return 0;
+	memcpy((unsigned char *)buffer->mapped + offset, data, size);
+	direct_stats_record(size, 1);
 	return 1;
 }
 
@@ -2477,14 +2925,36 @@ int xgpu_vulkan_buffer_write_ordered_batch(struct xgpu_vulkan_buffer *buffer,
 		if (!regions[i].bytes || (uint64_t)regions[i].offset + regions[i].size > buffer->size)
 			return 0;
 	}
+	if (buffer->direct_dynamic && buffer->mapped)
+	{
+		uint32_t slot = dynamic_slot_acquire(buffer, buffer->dynamic_open);
+		unsigned char *dst = (unsigned char *)buffer->mapped + (size_t)slot * (size_t)buffer->dynamic_stride;
+		uint32_t total = 0;
+
+		for (i = 0; i < count; i++)
+		{
+			if (!regions[i].size)
+				continue;
+			memcpy(dst + regions[i].offset, regions[i].bytes, regions[i].size);
+			total += regions[i].size;
+		}
+		if (total)
+			direct_stats_record(total, 1);
+		return 1;
+	}
 	if (buffer_cpu_direct_safe(buffer))
 	{
+		uint32_t total = 0;
+
 		for (i = 0; i < count; i++)
 		{
 			if (!regions[i].size)
 				continue;
 			memcpy((unsigned char *)buffer->mapped + regions[i].offset, regions[i].bytes, regions[i].size);
+			total += regions[i].size;
 		}
+		if (total && buffer->host == BUFFER_DYNAMIC_DIRECT)
+			direct_stats_record(total, 1);
 		return 1;
 	}
 	i = 0;
@@ -2569,9 +3039,16 @@ void xgpu_vulkan_buffer_write(struct xgpu_vulkan_buffer *buffer, uint32_t offset
 
 	if (!buffer || !size || (uint64_t)offset + size > buffer->size)
 		return;
+	if (buffer->direct_dynamic)
+	{
+		(void)xgpu_vulkan_buffer_dynamic_upload(buffer, offset, data, size);
+		return;
+	}
 	if (buffer_cpu_direct_safe(buffer))
 	{
 		memcpy((unsigned char *)buffer->mapped + offset, data, size);
+		if (buffer->host == BUFFER_DYNAMIC_DIRECT)
+			direct_stats_record(size, 1);
 		return;
 	}
 	if (buffer->host == BUFFER_DEVICE)
@@ -2615,7 +3092,11 @@ void xgpu_vulkan_buffer_write(struct xgpu_vulkan_buffer *buffer, uint32_t offset
 	{
 		memcpy((unsigned char *)buffer->mapped + offset, data, size);
 		if (serial_passed(buffer->renamed))
+		{
+			if (buffer->host == BUFFER_DYNAMIC_DIRECT)
+				direct_stats_record(size, 1);
 			return;
+		}
 	}
 	staging = xgpu_vulkan_upload(size, 16, &range);
 	if (!staging)

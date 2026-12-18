@@ -765,6 +765,26 @@ struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_mirror(uint32_t size);
 /* a small dynamic buffer in ReBAR (HOST_VISIBLE | DEVICE_LOCAL | HOST_COHERENT)
 when available, falling back cleanly to BUFFER_HOST on non-ReBAR GPUs */
 struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_bar_dynamic(uint32_t size);
+/* first-class zero-copy multi-buffered dynamic buffer (DEVICE_LOCAL | HOST_VISIBLE |
+HOST_COHERENT on integrated UMA >= 256 MiB and discrete ReBAR >= 1 GiB, unless
+HALO_VULKAN_DIRECT_UPLOAD=0): eliminates staging ring copies, vkCmdCopyBuffer,
+and TRANSFER -> COMPUTE barriers; transparently falls back to DEVICE_LOCAL +
+staging on non-ReBAR GPUs with zero caller-side branches.
+IMPORTANT: direct-mapped pointers may be write-combined (WC) ReBAR VRAM —
+callers MUST perform write-only sequential writes and NEVER read back on CPU. */
+#define XGPU_VULKAN_BUFFER_DYNAMIC_DIRECT 1u
+struct xgpu_vulkan_buffer *xgpu_vulkan_buffer_create_dynamic(uint32_t size, VkBufferUsageFlags usage);
+int xgpu_vulkan_buffer_is_direct(const struct xgpu_vulkan_buffer *buffer);
+void *xgpu_vulkan_buffer_map_direct(struct xgpu_vulkan_buffer *buffer, uint32_t size, uint32_t *out_offset);
+int xgpu_vulkan_buffer_dynamic_upload(struct xgpu_vulkan_buffer *buffer, uint32_t offset, const void *data,
+	uint32_t size);
+int xgpu_vulkan_buffer_write_direct_idle(struct xgpu_vulkan_buffer *buffer, uint32_t offset, const void *data,
+	uint32_t size);
+int xgpu_vulkan_buffer_descriptor(struct xgpu_vulkan_buffer *buffer, VkDescriptorBufferInfo *info);
+uint32_t xgpu_vulkan_buffer_offset(const struct xgpu_vulkan_buffer *buffer);
+void xgpu_vulkan_buffer_mark_async(struct xgpu_vulkan_buffer *buffer, uint64_t async_serial);
+int xgpu_vulkan_buffer_pin_offset(struct xgpu_vulkan_buffer *buffer, VkDeviceSize offset, uint32_t *out_slot);
+void xgpu_vulkan_buffer_unpin_slot(struct xgpu_vulkan_buffer *buffer, uint32_t slot, uint64_t serial);
 /* its handle, for a draw recorded now (which then reads it) */
 VkBuffer xgpu_vulkan_buffer_handle(struct xgpu_vulkan_buffer *buffer);
 /* its bytes, as the CPU last wrote them */
@@ -1328,6 +1348,9 @@ every frame: the device's own memory the CPU writes through the BAR (a
 resizable BAR's, its heap's budget having room), -1 where there is none
 (the host's memory) */
 int xgpu_vulkan_bar_type(VkDeviceSize bytes);
+/* memory type index for zero-copy direct-mapped dynamic buffers (integrated UMA
+>= 256 MiB or discrete ReBAR >= 1 GiB, within VK_EXT_memory_budget), or -1 */
+int xgpu_vulkan_direct_upload_type(VkDeviceSize bytes);
 void xgpu_vulkan_rt_destroy(void);
 /* display.temporal_aa "fsr" (xgpu_vulkan_fsr.c): the device it makes its
 images, pipelines and sets on, and the pipeline cache */

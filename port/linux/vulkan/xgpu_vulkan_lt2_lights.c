@@ -2125,7 +2125,8 @@ static int lt2d_gpu_grid_dispatch(struct xgpu_vulkan_lt2_frame *frame)
 	int sparse = lt2_lights.path_traced;
 
 	if (!lt2d.gpu_grid_meta)
-		lt2d.gpu_grid_meta = xgpu_vulkan_lt2_buffer(sizeof(packed) + sizeof(work));
+		lt2d.gpu_grid_meta = xgpu_vulkan_buffer_create_dynamic(sizeof(packed) + sizeof(work),
+			VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
 	if (!lt2d.gpu_grid_meta || !lt2d.lists || lt2d.lists_words < LT2_GPU_GRID_LISTS_WORDS)
 		return 0;
 
