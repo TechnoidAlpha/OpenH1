@@ -6,7 +6,7 @@ lands), its point off the map from the seed, its questions from each side and a 
 fire kept off the gulag's players; its reach over the land (a box with its corners cut), the land sweep on b30 (land ahead
 of the fire at each surge, all round), its refuge always on the land and the nearest safe point, and the HUD's way out
 past the farther of the creep and the surge. And Glassed's sealed door: its glow's columns kept on the passage's floor,
-a pocket over it left out."""
+a pocket over it left out, and its strip broken only where a column was left out."""
 
 import re
 import sys
@@ -19,7 +19,7 @@ from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run
 
 CASES = ["hold", "move", "end", "depth", "damage", "side", "line-questions", "ring-status", "ring-point",
          "ring-questions", "ring-arc", "gulag-no-fire", "land-reach", "land-sweep", "land-refuge", "hud-away", "margin-ahead",
-         "door-keep"]
+         "door-keep", "door-apart"]
 
 # the code taken apart, and the case that must catch each fault
 NEGATIVE_CONTROLS = {
@@ -106,6 +106,13 @@ NEGATIVE_CONTROLS = {
     # the side's lowest floor taken from a column with no headroom
     "door-lowest-any": (("if (tops[column] - floors[column] >= ROYALE_BEAM_DOOR_HEADROOM && (!any || floors[column] < lowest))",
                          "if (!any || floors[column] < lowest)"), "door-keep"),
+    # the strip's break by the usual spacing, not the side's own: a long side drawn as nothing
+    "door-apart-fixed-spacing": (("return fabsf(along) > 1.5f * spacing;", "return fabsf(along) > 1.5f * 0.25f;"),
+                                 "door-apart"),
+    # the break measured across the side too: a column further out breaks the strip
+    "door-apart-across": (("return fabsf(along) > 1.5f * spacing;",
+                           "return fabsf(b->x - a->x) + fabsf(b->y - a->y) > 1.5f * spacing;"),
+                          "door-apart"),
 }
 
 
@@ -144,6 +151,7 @@ def generated(fault=None):
         function(source, "royale_beam_hud_away"),
         *re.findall(r"^#define ROYALE_BEAM_DOOR_(?:HEADROOM|FLOOR_SLACK) .*$", source, re.M),
         function(source, "royale_beam_door_keep"),
+        function(source, "royale_beam_door_apart"),
     ])
     ahead = function(source, "royale_beam_margin_ahead")
     if fault and fault[0] in ahead:

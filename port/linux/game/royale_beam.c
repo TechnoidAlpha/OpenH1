@@ -669,6 +669,11 @@ stand, and how near this machine's player brightens the wall (world units) */
 top a step at a time, the first with a player's headroom over it; and kept
 only within a slack of its side's lowest floor, the passage's */
 #define ROYALE_BEAM_DOOR_STEP 0.5f
+/* (and where the rock's face stands a little out from the side, over the
+passage's low stretch: a column looked for further out, a step at a time,
+within the line's reach) */
+#define ROYALE_BEAM_DOOR_OUTSIDE_STEP 0.25f
+#define ROYALE_BEAM_DOOR_OUTSIDE_MOST 0.55f
 #define ROYALE_BEAM_DOOR_HEADROOM 0.5f
 #define ROYALE_BEAM_DOOR_FLOOR_SLACK 0.2f
 
@@ -1755,9 +1760,25 @@ static short royale_beam_door_keep(
 	return total;
 }
 
+/* (Glassed's sealed doors) two kept columns of a side apart, so its strip is
+broken between them: further than one and a half of the side's spacing
+along the side (a column left out between them). Measured along the side
+alone: a column found further out from it is no break */
+static boolean royale_beam_door_apart(
+	short side,
+	real_point2d const *a,
+	real_point2d const *b,
+	real spacing)
+{
+	real along = side == ROYALE_SIDE_NORTH || side == ROYALE_SIDE_SOUTH ? b->x - a->x : b->y - a->y;
+
+	return fabsf(along) > 1.5f * spacing;
+}
+
 /* (Glassed's sealed doors) where each glowing side's wall stands, found once
-a game from the structure: at each column just outside the side, its floor
-and the wall's top (royale_beam_door_column), then those kept on the
+a game from the structure: at each column just outside the side (or a step
+or two further out, where the rock's face stands out from the side), its
+floor and the wall's top (royale_beam_door_column), then those kept on the
 passage's floor (royale_beam_door_keep): the rock, the solid parts of a side
 and a pocket over the passage are left out */
 static void royale_beam_find_doors(
@@ -1796,12 +1817,20 @@ static void royale_beam_find_doors(
 			for (column = 0; column < count; column++)
 			{
 				real along = start + length * (real)column / (real)(count - 1);
+				real outside;
+				boolean found = FALSE;
 
-				points[column].x = side == ROYALE_SIDE_EAST ? box->maximum.x + ROYALE_BEAM_DOOR_OUTSIDE :
-					side == ROYALE_SIDE_WEST ? box->minimum.x - ROYALE_BEAM_DOOR_OUTSIDE : along;
-				points[column].y = side == ROYALE_SIDE_NORTH ? box->maximum.y + ROYALE_BEAM_DOOR_OUTSIDE :
-					side == ROYALE_SIDE_SOUTH ? box->minimum.y - ROYALE_BEAM_DOOR_OUTSIDE : along;
-				if (!royale_beam_door_column(box, points[column].x, points[column].y, &floors[column], &tops[column]))
+				for (outside = ROYALE_BEAM_DOOR_OUTSIDE; !found && outside <= ROYALE_BEAM_DOOR_OUTSIDE_MOST + 0.01f;
+					outside += ROYALE_BEAM_DOOR_OUTSIDE_STEP)
+				{
+					points[column].x = side == ROYALE_SIDE_EAST ? box->maximum.x + outside :
+						side == ROYALE_SIDE_WEST ? box->minimum.x - outside : along;
+					points[column].y = side == ROYALE_SIDE_NORTH ? box->maximum.y + outside :
+						side == ROYALE_SIDE_SOUTH ? box->minimum.y - outside : along;
+					found = royale_beam_door_column(box, points[column].x, points[column].y, &floors[column],
+						&tops[column]);
+				}
+				if (!found)
 					floors[column] = tops[column] = box->minimum.z;
 			}
 			royale_beam_doors.spacing[door][side] = length / (real)(count - 1);
@@ -1900,12 +1929,10 @@ static void royale_beam_render_doors(
 				real_point2d const *point = &royale_beam_doors.points[door][side][column];
 				real_point3d p0, p1;
 
-				/* (a strip broken where columns were left out: those kept
-				stand the side's spacing apart along it) */
+				/* (a strip broken where columns were left out) */
 				if (column == columns || (strip.pairs > 0 &&
-					fabsf(point->x - royale_beam_doors.points[door][side][column - 1].x) +
-					fabsf(point->y - royale_beam_doors.points[door][side][column - 1].y) >
-					1.5f * royale_beam_doors.spacing[door][side]))
+					royale_beam_door_apart(side, &royale_beam_doors.points[door][side][column - 1], point,
+						royale_beam_doors.spacing[door][side])))
 				{
 					royale_beam_strip_draw(&strip);
 					csmemset(&strip, 0, sizeof(strip));

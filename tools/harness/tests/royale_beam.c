@@ -767,6 +767,27 @@ int main(int argc, char **argv)
 		CHECK(royale_beam_door_keep(floors + 6, tops + 6, 3, kept) == 0, "%s", "a side with no floor kept a column");
 		return 0;
 	}
+	CASE("door-apart")
+	{
+		/* (Glassed's sealed door) the glow's strip broken only where a
+		column was left out between two kept: by the side's own spacing (a
+		40-unit side's 96 columns stand 0.42 apart), along the side alone (a
+		column found 0.25 further out, over b30's low stretch, no break) */
+		real_point2d a = { -8.50f, 30.55f };
+		real_point2d b = { -8.25f, 30.80f };
+		real_point2d c = { -7.75f, 30.80f };
+		real_point2d far_a = { 0.0f, 10.0f };
+		real_point2d far_b = { 0.0f, 10.42f };
+		real_point2d far_c = { 0.0f, 11.26f };
+
+		CHECK(!royale_beam_door_apart(ROYALE_SIDE_NORTH, &a, &b, 0.25f), "%s", "a column further out broke the strip");
+		CHECK(royale_beam_door_apart(ROYALE_SIDE_NORTH, &b, &c, 0.25f), "%s", "a column left out did not break the strip");
+		CHECK(!royale_beam_door_apart(ROYALE_SIDE_WEST, &far_a, &far_b, 40.0f / 95.0f), "%s",
+			"a long side's next column broke the strip");
+		CHECK(royale_beam_door_apart(ROYALE_SIDE_WEST, &far_b, &far_c, 40.0f / 95.0f), "%s",
+			"a long side's column left out did not break the strip");
+		return 0;
+	}
 	fprintf(stderr, "no case %s\n", case_name);
 	return 2;
 }
