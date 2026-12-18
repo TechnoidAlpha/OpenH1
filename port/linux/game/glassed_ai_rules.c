@@ -297,9 +297,75 @@ boolean glassed_ai_sight_tell(
 	real distance,
 	real radius,
 	boolean clear,
-	boolean acknowledged)
+	boolean acknowledged,
+	boolean in_front,
+	real camouflage)
 {
-	return enemy && on_ground && distance >= 0.0f && distance <= radius && clear && !acknowledged;
+	return enemy && on_ground && distance >= 0.0f && distance <= radius && clear && !acknowledged && in_front &&
+		camouflage <= GLASSED_AI_SIGHT_CAMOUFLAGE;
+}
+
+short glassed_ai_boxes_out(
+	real const (*boxes)[6],
+	short count,
+	real *x,
+	real *y,
+	real z)
+{
+	short moves = 0;
+
+	while (moves <= count)
+	{
+		short index;
+
+		for (index = 0; index < count; index++)
+		{
+			real const *box = boxes[index];
+
+			if (*x >= box[0] && *x <= box[3] && *y >= box[1] && *y <= box[4] && z >= box[2] && z <= box[5])
+				break;
+		}
+		if (index >= count)
+			return moves;
+		if (moves == count)
+			return NONE;
+		{
+			real const *box = boxes[index];
+			real sides[4];
+			short side;
+			short nearest = 0;
+
+			sides[0] = *x - box[0];
+			sides[1] = box[3] - *x;
+			sides[2] = *y - box[1];
+			sides[3] = box[4] - *y;
+			for (side = 1; side < 4; side++)
+			{
+				if (sides[side] < sides[nearest])
+					nearest = side;
+			}
+			switch (nearest)
+			{
+				case 0: *x = box[0] - 1.0f; break;
+				case 1: *x = box[3] + 1.0f; break;
+				case 2: *y = box[1] - 1.0f; break;
+				default: *y = box[4] + 1.0f; break;
+			}
+		}
+		moves++;
+	}
+	return NONE;
+}
+
+boolean glassed_ai_sight_in_front(
+	real look_i,
+	real look_j,
+	real to_i,
+	real to_j)
+{
+	if ((look_i == 0.0f && look_j == 0.0f) || (to_i == 0.0f && to_j == 0.0f))
+		return FALSE;
+	return look_i * to_i + look_j * to_j > 0.0f;
 }
 
 boolean glassed_ai_boss_test_parse(

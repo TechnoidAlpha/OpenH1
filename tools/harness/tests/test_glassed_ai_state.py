@@ -1,0 +1,64 @@
+"""The real wire state of Glassed's AI (port/linux/game/glassed_ai.c): the fight, the provoked slots and the boss read
+back as written, NONE as NONE; a killer in any player slot read; a short buffer, a fall or fight other than 0 or 1, or a
+killer past the players refused, nothing taken."""
+
+import re
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from harness import CHECK_FAILED, build, function, mutated, read, run  # noqa: E402
+
+CASES = ["round-trip", "killer-slots", "refused"]
+
+# the code taken apart, and the case that must catch each fault
+NEGATIVE_CONTROLS = {
+    # the killer bounded by the AI's teams: a player past them cuts every client off
+    "killer-team-bound": (("boss[1] > ROYALE_MAXIMUM_PLAYERS)", "boss[1] > GLASSED_AI_TEAM_SLOTS)"), "killer-slots"),
+    # the killer read off by one
+    "killer-off-by-one": (("boss[1] == 0 ? NONE : (long)boss[1] - 1", "boss[1] == 0 ? NONE : (long)boss[1]"), "round-trip"),
+    # a unit past the boss's count sent as it stands
+    "units-past-count": (("index < glassed_ai.boss_count ? glassed_ai.boss_unit[index] : NONE",
+                          "glassed_ai.boss_unit[index]"), "round-trip"),
+    # a short state read
+    "short-read": (("if (size < 1 + GLASSED_AI_PROVOKED_BYTES + GLASSED_AI_BOSS_STATE_BYTES || buffer[0] > 1",
+                    "if (buffer[0] > 1"), "refused"),
+    # NONE written as something else
+    "none-lost": (("return bits == 0xFFFFFFFFUL ? NONE : (long)bits;", "return (long)(bits & 0x7FFFFFFFUL);"), "round-trip"),
+}
+
+
+def define(source, name):
+    return re.search(r"^#define " + name + r"\b.*$", source, re.M).group(0)
+
+
+def generated(fault=None):
+    source = read("port/linux/game/glassed_ai.c")
+    header = "\n".join([
+        read("port/linux/game/glassed_ai_rules.h"),
+        define(read("port/linux/include/halo_port_limits.h"), "HALO_PORT_MAXIMUM_NETWORK_PLAYERS"),
+        define(read("port/linux/game/royale.h"), "ROYALE_MAXIMUM_PLAYERS"),
+        define(source, "GLASSED_AI_BOSS_UNITS"),
+        define(source, "GLASSED_AI_BOSS_STATE_BYTES"),
+    ])
+    code = "\n".join(function(source, name) for name in ["glassed_ai_write_four", "glassed_ai_read_four",
+                                                         "glassed_ai_write_network_state", "glassed_ai_read_network_state"])
+    if fault:
+        code = mutated(code, *fault)
+    return (("under_test_header.inc", header), ("under_test.inc", code))
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_case(case):
+    status, output = run(build("glassed_ai_state", generated()), case)
+    assert status == 0, output
+
+
+@pytest.mark.parametrize("control", NEGATIVE_CONTROLS)
+def test_negative_control(control):
+    fault, case = NEGATIVE_CONTROLS[control]
+    status, output = run(build("glassed_ai_state", generated(fault)), case)
+    assert status == CHECK_FAILED, \
+        f"glassed_ai_state with a fault ({control}) passed '{case}': the test cannot see it"

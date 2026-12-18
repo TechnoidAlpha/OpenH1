@@ -23,14 +23,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, function, mutated, read, run  # noqa: E402
 
 CASES = ["names", "strict", "bounds", "none", "kill", "kill_bounds", "teams", "team_slots", "off", "squads_draw",
-         "bot_fight", "squads_forced", "bot_marines", "marines_enemy", "marines_damage", "marines_start", "marines_test", "sight_test", "sight_tell",
+         "bot_fight", "squads_forced", "bot_marines", "marines_enemy", "marines_damage", "marines_start", "marines_test", "sight_test", "sight_tell", "sight_in_front", "boxes_out",
          "boss_test", "boss_prize", "boss_feed", "boss_killer", "drops"]
 
 # the interface the cases call, and the helpers it calls
 FUNCTIONS = ["glassed_ai_test_parse", "glassed_ai_kill_parse", "glassed_ai_player_team", "glassed_ai_squads_draw",
              "glassed_ai_bot_may_fight", "glassed_ai_provoked", "glassed_ai_marines_enemy", "glassed_ai_marines_damage",
              "glassed_ai_marines_start", "glassed_ai_marines_test_parse",
-             "glassed_ai_sight_test_parse", "glassed_ai_sight_tell",
+             "glassed_ai_sight_test_parse", "glassed_ai_sight_tell", "glassed_ai_sight_in_front", "glassed_ai_boxes_out",
              "glassed_ai_boss_test_parse", "glassed_ai_boss_prize_due", "glassed_ai_boss_feed_due", "glassed_ai_boss_killer",
              "glassed_ai_drop_rounds", "glassed_ai_drop_age", "glassed_ai_drop_grenades"]
 HELPERS = ["glassed_ai_rules_name_character", "glassed_ai_rules_seconds", "glassed_ai_rules_field"]
@@ -131,6 +131,23 @@ NEGATIVE_CONTROLS = {
     "sight-taken-out": (("return enemy && on_ground && distance >= 0.0f", "return FALSE && enemy && on_ground && distance >= 0.0f"),
                         "sight_tell", "a player in plain view not told of"),
     # the Covenant told of a friend
+    # the Covenant's sight behind a guard's back
+    "sight-all-round": (("!acknowledged && in_front &&", "!acknowledged &&"), "sight_tell", "a player behind the guard told of"),
+    # the Covenant's sight through active camouflage
+    "sight-through-camouflage": (("in_front &&\n\t\tcamouflage <= GLASSED_AI_SIGHT_CAMOUFLAGE;", "in_front;"), "sight_tell",
+                                 "a camouflaged player told of"),
+    # in front all round: a player behind counted as in front
+    "in-front-all-round": (("return look_i * to_i + look_j * to_j > 0.0f;", "return TRUE;"), "sight_in_front",
+                           "a player square to the side in front"),
+    # (the prize out of the boxes) once only: a body pushed into a second box left there
+    "boxes-out-once": (("\t\tmoves++;\n\t}\n\treturn NONE;", "\t\treturn (short)(moves + 1);\n\t}\n\treturn NONE;"), "boxes_out",
+                       "a body put into a second box not put out of it too"),
+    # put out past the far side, through the box
+    "boxes-out-far-side": (("case 0: *x = box[0] - 1.0f; break;", "case 0: *x = box[3] + 1.0f; break;"), "boxes_out",
+                           "a body by the west side put out at"),
+    # the box's height forgotten: a body above it moved
+    "boxes-out-no-height": (("*y <= box[4] && z >= box[2] && z <= box[5]", "*y <= box[4]"), "boxes_out",
+                            "a body above the box moved"),
     "sight-tells-friends": (("return enemy && on_ground", "return on_ground"), "sight_tell", "a friend told of"),
     # the boss test's second 0 taken: a stand at second -1
     "boss-test-second-zero": ((" || *value ||\n\t\ttest.second < 1)", " || *value)"), "boss_test", "second 0 taken"),

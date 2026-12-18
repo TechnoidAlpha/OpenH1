@@ -403,14 +403,60 @@ int main(int argc, char **argv)
 	}
 	else CASE("sight_tell")
 	{
-		CHECK(glassed_ai_sight_tell(TRUE, TRUE, 10.0f, 20.0f, TRUE, FALSE), "a player in plain view not told of");
-		CHECK(glassed_ai_sight_tell(TRUE, TRUE, 20.0f, 20.0f, TRUE, FALSE), "a player at the radius not told of");
-		CHECK(!glassed_ai_sight_tell(TRUE, TRUE, 10.0f, 20.0f, FALSE, FALSE), "a player behind cover told of");
-		CHECK(!glassed_ai_sight_tell(TRUE, TRUE, 20.5f, 20.0f, TRUE, FALSE), "a player past the radius told of");
-		CHECK(!glassed_ai_sight_tell(TRUE, TRUE, 10.0f, 20.0f, TRUE, TRUE), "a player already acknowledged told of again");
-		CHECK(!glassed_ai_sight_tell(FALSE, TRUE, 10.0f, 20.0f, TRUE, FALSE), "a friend told of");
-		CHECK(!glassed_ai_sight_tell(TRUE, FALSE, 10.0f, 20.0f, TRUE, FALSE), "a player not on the ground told of");
-		CHECK(!glassed_ai_sight_tell(TRUE, TRUE, -1.0f, 20.0f, TRUE, FALSE), "no distance told of");
+		CHECK(glassed_ai_sight_tell(TRUE, TRUE, 10.0f, 20.0f, TRUE, FALSE, TRUE, 0.0f), "a player in plain view not told of");
+		CHECK(glassed_ai_sight_tell(TRUE, TRUE, 20.0f, 20.0f, TRUE, FALSE, TRUE, 0.0f), "a player at the radius not told of");
+		CHECK(!glassed_ai_sight_tell(TRUE, TRUE, 10.0f, 20.0f, FALSE, FALSE, TRUE, 0.0f), "a player behind cover told of");
+		CHECK(!glassed_ai_sight_tell(TRUE, TRUE, 20.5f, 20.0f, TRUE, FALSE, TRUE, 0.0f), "a player past the radius told of");
+		CHECK(!glassed_ai_sight_tell(TRUE, TRUE, 10.0f, 20.0f, TRUE, TRUE, TRUE, 0.0f), "a player already acknowledged told of again");
+		CHECK(!glassed_ai_sight_tell(FALSE, TRUE, 10.0f, 20.0f, TRUE, FALSE, TRUE, 0.0f), "a friend told of");
+		CHECK(!glassed_ai_sight_tell(TRUE, FALSE, 10.0f, 20.0f, TRUE, FALSE, TRUE, 0.0f), "a player not on the ground told of");
+		CHECK(!glassed_ai_sight_tell(TRUE, TRUE, -1.0f, 20.0f, TRUE, FALSE, TRUE, 0.0f), "no distance told of");
+		CHECK(!glassed_ai_sight_tell(TRUE, TRUE, 10.0f, 20.0f, TRUE, FALSE, FALSE, 0.0f), "a player behind the guard told of");
+		CHECK(!glassed_ai_sight_tell(TRUE, TRUE, 10.0f, 20.0f, TRUE, FALSE, TRUE, 1.0f), "a camouflaged player told of");
+		CHECK(glassed_ai_sight_tell(TRUE, TRUE, 10.0f, 20.0f, TRUE, FALSE, TRUE, 0.5f),
+			"a player at the camouflage line not told of");
+		CHECK(!glassed_ai_sight_tell(TRUE, TRUE, 10.0f, 20.0f, TRUE, FALSE, TRUE, 0.51f),
+			"a player past the camouflage line told of");
+	}
+	else CASE("sight_in_front")
+	{
+		CHECK(glassed_ai_sight_in_front(1.0f, 0.0f, 5.0f, 0.0f), "a player straight ahead not in front");
+		CHECK(glassed_ai_sight_in_front(1.0f, 0.0f, 1.0f, 4.0f), "a player ahead to one side not in front");
+		CHECK(glassed_ai_sight_in_front(0.0f, -1.0f, -2.0f, -0.5f), "a player ahead, looking south, not in front");
+		CHECK(!glassed_ai_sight_in_front(1.0f, 0.0f, 0.0f, 3.0f), "a player square to the side in front");
+		CHECK(!glassed_ai_sight_in_front(1.0f, 0.0f, -5.0f, 0.1f), "a player behind in front");
+		CHECK(!glassed_ai_sight_in_front(0.0f, 0.0f, 5.0f, 0.0f), "no looking way, in front");
+		CHECK(!glassed_ai_sight_in_front(1.0f, 0.0f, 0.0f, 0.0f), "no way to the player, in front");
+	}
+	else CASE("boxes_out")
+	{
+		/* (a box 0 to 10 each way; a thin one west of it, from y 4.8; one
+		west of it that sends a point straight back) */
+		static real const boxes[3][6] =
+		{
+			{ 0.0f, 0.0f, 0.0f, 10.0f, 10.0f, 10.0f },
+			{ -6.0f, 4.8f, 0.0f, -0.5f, 30.0f, 10.0f },
+			{ -6.0f, -20.0f, 0.0f, -0.5f, 30.0f, 10.0f },
+		};
+		real x = 2.0f, y = 1.0f;
+
+		CHECK(glassed_ai_boxes_out(boxes, 1, &x, &y, 1.0f) == 1 && x == 2.0f && y == -1.0f,
+			"a body by the south side put out at (%f, %f)", x, y);
+		x = 1.5f, y = 5.0f;
+		CHECK(glassed_ai_boxes_out(boxes, 1, &x, &y, 1.0f) == 1 && x == -1.0f && y == 5.0f,
+			"a body by the west side put out at (%f, %f)", x, y);
+		x = 9.5f, y = 5.0f;
+		CHECK(glassed_ai_boxes_out(boxes, 1, &x, &y, 1.0f) == 1 && x == 11.0f, "a body by the east side put out at %f", x);
+		x = 2.0f, y = 5.0f;
+		CHECK(glassed_ai_boxes_out(boxes, 2, &x, &y, 1.0f) == 2 && x == -1.0f && y > 3.79f && y < 3.81f,
+			"a body put into a second box not put out of it too (%f, %f)", x, y);
+		x = 2.0f, y = 5.0f;
+		CHECK(glassed_ai_boxes_out(boxes + 1, 2, &x, &y, 1.0f) == 0 && x == 2.0f && y == 5.0f, "a body in no box moved");
+		x = 2.0f, y = 5.0f;
+		CHECK(glassed_ai_boxes_out(boxes, 1, &x, &y, 12.0f) == 0 && x == 2.0f, "a body above the box moved");
+		x = 2.0f, y = 5.0f;
+		CHECK(glassed_ai_boxes_out(boxes, 3, &x, &y, 1.0f) == NONE, "a body boxed in on every side said to be out");
+		CHECK(glassed_ai_boxes_out(boxes, 0, &x, &y, 1.0f) == 0, "no boxes, a move");
 	}
 	else CASE("boss_test")
 	{
