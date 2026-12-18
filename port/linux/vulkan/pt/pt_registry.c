@@ -497,28 +497,143 @@ static void pt_prepare_all_specs(enum pt_kernel_id id)
 	pt_prepare_specs(id, desc->prep_specs, desc->prep_spec_count);
 }
 
+static int pt_prep_skipped;
+static int pt_prep_mode_valid;
+static int pt_prep_pt_on;
+static int pt_prep_wavefront;
+static int pt_prep_sources_only;
+static int pt_prep_ser_ready;
+
+int pt_registry_last_skipped(void)
+{
+	return pt_prep_skipped;
+}
+
+static void pt_registry_prepare_glass_for(int pt_on, int wavefront, int sources_only, int ser_ready, int count_skips)
+{
+	int live_mode2 = pt_on && wavefront && sources_only;
+
+	if (!live_mode2)
+	{
+		pt_prepare_all_specs(PT_K_REFLECT_GLASS);
+		pt_prepare_one(PT_K_REFLECT_GLASS_TRACE);
+		pt_prepare_one(PT_K_REFLECT_GLASS_SHADE_BSP);
+		pt_prepare_one(PT_K_REFLECT_GLASS_SHADE_MODEL);
+		pt_prepare_one(PT_K_REFLECT_GLASS_RESOLVE);
+		pt_prepare_one(PT_K_REFLECT_GLASS_ANCHOR);
+		pt_prepare_one(PT_K_GLASS);
+		pt_prepare_one(PT_K_GLASS_TRACE);
+		pt_prepare_all_specs(PT_K_REFLECT_WATER);
+		pt_prepare_all_specs(PT_K_REFLECT_WATER_TRACE);
+		pt_prepare_one(PT_K_REFLECT_WATER_SHADE_BSP);
+		pt_prepare_one(PT_K_REFLECT_WATER_SHADE_MODEL);
+		pt_prepare_one(PT_K_WATER_UNDER);
+		return;
+	}
+	{
+		const char *env_ser_water = getenv("HALO_PT_SER_WATER");
+		const char *env_ser_glass = getenv("HALO_PT_SER_GLASS");
+		const char *env_wf_reflect = getenv("HALO_LT2_WF_REFLECT");
+		const char *env_glass_block = getenv("HALO_LT2_GLASS_BLOCK");
+		int ser_water_on = ser_ready && (!env_ser_water || atoi(env_ser_water) != 0);
+		int ser_glass_mode = ser_ready ? ((!env_ser_glass || !*env_ser_glass) ? 1 : atoi(env_ser_glass)) : 0;
+		int wf_reflect_on = !env_wf_reflect || atoi(env_wf_reflect) != 0;
+		int glass_block_one = !env_glass_block || !*env_glass_block || atoi(env_glass_block) <= 1;
+		int skipped = 0;
+
+		/* Forward glass monolithic fallback (lt2_reflect_glass.comp):
+		 * block is always 1x1 unless HALO_LT2_GLASS_BLOCK > 1 (skip @0, @2, @4);
+		 * own_glass=1 (@3) routes to wavefront glass (or SER when mode >= 2);
+		 * unanchored mirror (@1) routes to SER when ser_glass_mode != 0. */
+		if (glass_block_one)
+		{
+			skipped += 3;
+			if (!ser_glass_mode)
+				pt_prepare_spec(PT_K_REFLECT_GLASS, 0x1u);
+			else
+				skipped++;
+			if (!wf_reflect_on && ser_glass_mode < 2)
+				pt_prepare_spec(PT_K_REFLECT_GLASS, 0x3u);
+			else
+				skipped++;
+			pt_prepare_spec(PT_K_REFLECT_GLASS, 0x5u);
+		}
+		else
+		{
+			pt_prepare_all_specs(PT_K_REFLECT_GLASS);
+		}
+		/* Sparse forward glass uses compute wavefront unless HALO_PT_SER_GLASS >= 2. */
+		if (ser_glass_mode >= 2)
+		{
+			skipped += 3;
+		}
+		else
+		{
+			pt_prepare_one(PT_K_REFLECT_GLASS_TRACE);
+			pt_prepare_one(PT_K_REFLECT_GLASS_SHADE_BSP);
+			pt_prepare_one(PT_K_REFLECT_GLASS_SHADE_MODEL);
+		}
+		pt_prepare_one(PT_K_REFLECT_GLASS_RESOLVE);
+		pt_prepare_one(PT_K_REFLECT_GLASS_ANCHOR);
+		/* Breakable glass panes/shards: SER replaces both compute kernels;
+		 * non-SER wavefront replaces monolithic lt2_glass.comp. */
+		if (ser_glass_mode != 0)
+		{
+			skipped += 2;
+		}
+		else if (wf_reflect_on)
+		{
+			skipped += 1;
+			pt_prepare_one(PT_K_GLASS_TRACE);
+		}
+		else
+		{
+			pt_prepare_one(PT_K_GLASS);
+			pt_prepare_one(PT_K_GLASS_TRACE);
+		}
+		/* Water reflections: SER replaces all 14 compute water kernels;
+		 * non-SER wavefront replaces the 8 monolithic lt2_reflect_water.comp specs. */
+		if (ser_water_on)
+		{
+			skipped += 14;
+		}
+		else if (wf_reflect_on)
+		{
+			skipped += 8;
+			pt_prepare_all_specs(PT_K_REFLECT_WATER_TRACE);
+			pt_prepare_one(PT_K_REFLECT_WATER_SHADE_BSP);
+			pt_prepare_one(PT_K_REFLECT_WATER_SHADE_MODEL);
+		}
+		else
+		{
+			pt_prepare_all_specs(PT_K_REFLECT_WATER);
+			pt_prepare_all_specs(PT_K_REFLECT_WATER_TRACE);
+			pt_prepare_one(PT_K_REFLECT_WATER_SHADE_BSP);
+			pt_prepare_one(PT_K_REFLECT_WATER_SHADE_MODEL);
+		}
+		pt_prepare_one(PT_K_WATER_UNDER);
+		if (count_skips)
+			pt_prep_skipped += skipped;
+	}
+}
+
 void pt_registry_prepare_glass(void)
 {
-	pt_prepare_all_specs(PT_K_REFLECT_GLASS);
-	pt_prepare_one(PT_K_REFLECT_GLASS_TRACE);
-	pt_prepare_one(PT_K_REFLECT_GLASS_SHADE_BSP);
-	pt_prepare_one(PT_K_REFLECT_GLASS_SHADE_MODEL);
-	pt_prepare_one(PT_K_REFLECT_GLASS_RESOLVE);
-	pt_prepare_one(PT_K_REFLECT_GLASS_ANCHOR);
-	pt_prepare_one(PT_K_GLASS);
-	pt_prepare_one(PT_K_GLASS_TRACE);
-	pt_prepare_all_specs(PT_K_REFLECT_WATER);
-	pt_prepare_all_specs(PT_K_REFLECT_WATER_TRACE);
-	pt_prepare_one(PT_K_REFLECT_WATER_SHADE_BSP);
-	pt_prepare_one(PT_K_REFLECT_WATER_SHADE_MODEL);
-	pt_prepare_one(PT_K_WATER_UNDER);
+	if (pt_prep_mode_valid)
+		pt_registry_prepare_glass_for(pt_prep_pt_on, pt_prep_wavefront, pt_prep_sources_only, pt_prep_ser_ready, 0);
+	else
+		pt_registry_prepare_glass_for(0, 0, 0, 0, 0);
 }
 
 void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wave32,
 	int ray_sort, int fused_di, int restir_gi_or_spec, int sharc, int sources_only, int ser_ready)
 {
 	static const uint32_t di_unified_base[6] = { 0x0u, 0x2u, 0x4u, 0x8u, 0xau, 0xcu };
+	static const uint32_t di_unified_base_regir[4] = { 0x0u, 0x4u, 0x8u, 0xcu };
+	static const uint32_t di_unified_base_noregir[4] = { 0x0u, 0x2u, 0x8u, 0xau };
 	static const uint32_t di_unified_rr[6] = { 0x1u, 0x3u, 0x5u, 0x9u, 0xbu, 0xdu };
+	static const uint32_t di_unified_rr_regir[4] = { 0x1u, 0x5u, 0x9u, 0xdu };
+	static const uint32_t di_unified_rr_noregir[4] = { 0x1u, 0x3u, 0x9u, 0xbu };
 	static const uint32_t shade_dec_base_fused[4] = { 0x2u, 0x3u, 0x12u, 0x13u };
 	static const uint32_t shade_dec_base_split[4] = { 0x0u, 0x1u, 0x10u, 0x11u };
 	static const uint32_t shade_dec_rr_fused[4] = { 0xau, 0xbu, 0x1au, 0x1bu };
@@ -533,29 +648,55 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 		0x2u, 0x12u, 0x22u, 0x32u,
 		0x42u, 0x52u, 0x62u, 0x72u
 	};
+	static const uint32_t fused_dec_base_fused_noregir[4] = {
+		0x2u, 0x12u, 0x42u, 0x52u
+	};
 	static const uint32_t fused_dec_rr[8] = {
 		0xbu, 0x1bu, 0x2bu, 0x3bu,
 		0x4bu, 0x5bu, 0x6bu, 0x7bu
 	};
+	static const uint32_t fused_dec_rr_noregir[4] = {
+		0xbu, 0x1bu, 0x4bu, 0x5bu
+	};
 	static const uint32_t resolve_rr_specs[2] = { 0x1u, 0x3u };
+	static const uint32_t reblur_temporal_half[2] = { 0x2u, 0x3u };
+	static const uint32_t reblur_atrous_4pass[4] = { 0x0u, 0x1u, 0x2u, 0x4u };
+	static const uint32_t reblur_atrous_3pass[3] = { 0x0u, 0x2u, 0x5u };
+	static const uint32_t reblur_atrous_2pass[2] = { 0x1u, 0x2u };
 	static const uint32_t air_pt_specs[8] = { 0x1u, 0x3u, 0x5u, 0x7u, 0x9u, 0xbu, 0xdu, 0xfu };
 	static const uint32_t air_hybrid_specs[8] = { 0x0u, 0x2u, 0x4u, 0x6u, 0x8u, 0xau, 0xcu, 0xeu };
+	const char *scale_env = getenv("HALO_LT2_SCALE");
+	int scale_one = !scale_env || !*scale_env || atoi(scale_env) <= 1;
+	int live_mode2 = pt_on && wavefront && sources_only;
 
-	(void)fused_di;
+	pt_prep_skipped = 0;
+	pt_prep_mode_valid = 1;
+	pt_prep_pt_on = pt_on;
+	pt_prep_wavefront = wavefront;
+	pt_prep_sources_only = sources_only;
+	pt_prep_ser_ready = ser_ready;
+
 	if (!sources_only)
 		pt_prepare_one(PT_K_FINAL);
+	else
+		pt_prep_skipped++;
 
 	if (pt_on)
 	{
 		pt_prepare_one(PT_K_REFLECT_CUBE_MEAN);
 		if (wavefront)
 		{
-			const char *env_fused_dec = getenv("HALO_PT_FUSED_DECOUPLED");
+			const char *env_di_fused = getenv("HALO_PT_DI_FUSED");
+			const char *env_fused_dec = (env_di_fused && *env_di_fused) ? env_di_fused : getenv("HALO_PT_FUSED_DECOUPLED");
 			const char *env_fused_res = getenv("HALO_PT_FUSED_RESOLVE");
 			const char *env_restir_gi = getenv("HALO_PT_RESTIR_GI");
 			const char *env_restir_spec = getenv("HALO_PT_RESTIR_SPEC");
 			const char *env_lamp_bvh = getenv("HALO_PT_LAMP_BVH");
-			int fused_dec_on = (!env_fused_dec || !*env_fused_dec) ? prefer_wave32 :
+			const char *env_regir = getenv("HALO_PT_REGIR");
+			const char *env_checker_di = getenv("HALO_PT_CHECKER_DI");
+			const char *env_reblur = getenv("HALO_PT_REBLUR");
+			const char *env_reblur_passes = getenv("HALO_REBLUR_PASSES");
+			int fused_dec_on = (!env_fused_dec || !*env_fused_dec) ? (fused_di || prefer_wave32) :
 				(strcmp(env_fused_dec, "0") != 0);
 			int fused_resolve_on = !(env_fused_res && !strcmp(env_fused_res, "0"));
 			int restir_explicit = (env_restir_gi && *env_restir_gi && strcmp(env_restir_gi, "0") != 0) ||
@@ -565,28 +706,79 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 			int restir_active = restir_gi_or_spec && (!rr_capable || restir_explicit);
 			int sort_active = ray_sort && !ser_ready;
 			int lamp_bvh_on = !(env_lamp_bvh && !strcmp(env_lamp_bvh, "0"));
+			int regir_on = !env_regir || atoi(env_regir) != 0;
+			int checker_di_on = !(env_checker_di && !strcmp(env_checker_di, "0"));
+			int reblur_on = !(env_reblur && !strcmp(env_reblur, "0"));
+			int reblur_passes = 0;
 
-			/* When DLSS-RR is active, defer non-RR variants to lazy on-demand
-			 * compilation so runtime DLSS-RR <-> SMAA toggles still work without
-			 * burning cold-boot shader compile time. */
-			if (rr_capable)
-				pt_prepare_specs(PT_K_WF_DI_UNIFIED, di_unified_rr, 6);
-			else
-				pt_prepare_specs(PT_K_WF_DI_UNIFIED, di_unified_base, 6);
-			pt_prepare_one(PT_K_WF_REGIR_BUILD);
-			/* ui.map (no-lattice skybox) always dispatches shade_dec@0 to write the
-			 * 9-texel PT default-light parameter row; keep @0 prepared for zero menu stall. */
-			if (rr_capable || fused_resolve_on)
-				pt_prepare_spec(PT_K_WF_DI_SHADE_UNIFIED_DECOUPLED, 0x0u);
-			if (rr_capable)
+			if (!env_reblur_passes || !*env_reblur_passes)
+				env_reblur_passes = getenv("HALO_PT_REBLUR_PASSES");
+			if (env_reblur_passes && *env_reblur_passes)
+				reblur_passes = atoi(env_reblur_passes);
+
+			/* Split DI (di_unified + di_shade_unified_decoupled) is bypassed in live Mode-2 PT
+			 * whenever fused decoupled DI is active (AMD default); keep only shade_dec@0 for
+			 * ui.map's no-lattice skybox parameter row. Lazy compile still covers runtime toggles. */
+			if (live_mode2 && fused_dec_on)
 			{
-				pt_prepare_specs(PT_K_WF_DI_SHADE_UNIFIED_DECOUPLED,
-					fused_resolve_on ? shade_dec_rr_fused : shade_dec_rr_split, 4);
+				pt_prep_skipped += 12; /* all PT_K_WF_DI_UNIFIED specs */
+			}
+			else if (rr_capable)
+			{
+				if (live_mode2)
+				{
+					pt_prepare_specs(PT_K_WF_DI_UNIFIED,
+						regir_on ? di_unified_rr_regir : di_unified_rr_noregir, 4);
+					pt_prep_skipped += 8;
+				}
+				else
+				{
+					pt_prepare_specs(PT_K_WF_DI_UNIFIED, di_unified_rr, 6);
+					pt_prep_skipped += 6;
+				}
 			}
 			else
 			{
-				pt_prepare_specs(PT_K_WF_DI_SHADE_UNIFIED_DECOUPLED,
-					fused_resolve_on ? shade_dec_base_fused : shade_dec_base_split, 4);
+				if (live_mode2)
+				{
+					pt_prepare_specs(PT_K_WF_DI_UNIFIED,
+						regir_on ? di_unified_base_regir : di_unified_base_noregir, 4);
+					pt_prep_skipped += 8;
+				}
+				else
+				{
+					pt_prepare_specs(PT_K_WF_DI_UNIFIED, di_unified_base, 6);
+					pt_prep_skipped += 6;
+				}
+			}
+
+			if (!live_mode2 || regir_on)
+				pt_prepare_one(PT_K_WF_REGIR_BUILD);
+			else
+				pt_prep_skipped++;
+
+			/* ui.map (no-lattice skybox) always dispatches shade_dec@0 to write the
+			 * 9-texel PT default-light parameter row; keep @0 prepared for zero menu stall. */
+			if (live_mode2 && fused_dec_on)
+			{
+				pt_prepare_spec(PT_K_WF_DI_SHADE_UNIFIED_DECOUPLED, 0x0u);
+				pt_prep_skipped += 4;
+			}
+			else
+			{
+				if (rr_capable || fused_resolve_on)
+					pt_prepare_spec(PT_K_WF_DI_SHADE_UNIFIED_DECOUPLED, 0x0u);
+				if (rr_capable)
+				{
+					pt_prepare_specs(PT_K_WF_DI_SHADE_UNIFIED_DECOUPLED,
+						fused_resolve_on ? shade_dec_rr_fused : shade_dec_rr_split, 4);
+				}
+				else
+				{
+					pt_prepare_specs(PT_K_WF_DI_SHADE_UNIFIED_DECOUPLED,
+						fused_resolve_on ? shade_dec_base_fused : shade_dec_base_split, 4);
+				}
+				pt_prep_skipped += 4; /* opposite RR/non-RR set deferred */
 			}
 			/* split_bounce (PT_K_WF_BOUNCE_RAYGEN) is only dispatched when fused_dec_on. */
 			if (fused_dec_on)
@@ -596,21 +788,49 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 				pt_prepare_spec(PT_K_WF_BOUNCE_RAYGEN, bounce_spec);
 				if (sort_active)
 					pt_prepare_spec(PT_K_WF_BOUNCE_RAYGEN, bounce_spec | 2u);
+				else
+					pt_prep_skipped++;
+			}
+			else
+			{
+				pt_prep_skipped++;
 			}
 			if (fused_dec_on)
 			{
 				if (rr_capable)
-					pt_prepare_specs(PT_K_WF_DI_FUSED_DECOUPLED, fused_dec_rr, 8);
+				{
+					if (live_mode2 && !regir_on)
+					{
+						pt_prepare_specs(PT_K_WF_DI_FUSED_DECOUPLED, fused_dec_rr_noregir, 4);
+						pt_prep_skipped += 4;
+					}
+					else
+						pt_prepare_specs(PT_K_WF_DI_FUSED_DECOUPLED, fused_dec_rr, 8);
+				}
 				else if (fused_resolve_on)
-					pt_prepare_specs(PT_K_WF_DI_FUSED_DECOUPLED, fused_dec_base_fused, 8);
+				{
+					if (live_mode2 && !regir_on)
+					{
+						pt_prepare_specs(PT_K_WF_DI_FUSED_DECOUPLED, fused_dec_base_fused_noregir, 4);
+						pt_prep_skipped += 4;
+					}
+					else
+						pt_prepare_specs(PT_K_WF_DI_FUSED_DECOUPLED, fused_dec_base_fused, 8);
+				}
 				else
 					pt_prepare_specs(PT_K_WF_DI_FUSED_DECOUPLED, fused_dec_base, 24);
+			}
+			else
+			{
+				pt_prep_skipped += rr_capable ? 8 : (fused_resolve_on ? 8 : 24);
 			}
 			pt_prepare_one(PT_K_WF_DI_VIS);
 			/* World-space lamp grid is only dispatched when HALO_PT_LAMP_BVH=0 (fallback);
 			 * skip eager startup compile when Lamp BVH is enabled (default ON). */
 			if (!lamp_bvh_on)
 				pt_prepare_one(PT_K_LAMP_GRID);
+			else
+				pt_prep_skipped++;
 			/* When hardware SER is ready, bounce traversal and BSP/model shading run in
 			 * the SER RT pipeline; skip the heavy compute bounce fallback shaders. */
 			if (!ser_ready)
@@ -622,69 +842,155 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 					pt_prepare_one(PT_K_WF_SORT_PREFIX);
 					pt_prepare_one(PT_K_WF_SORT_SCATTER);
 				}
+				else
+				{
+					pt_prep_skipped += 2;
+				}
 				xgpu_vulkan_capabilities(&caps);
 				pt_prepare_one(caps.ray_tracing_position_fetch ? PT_K_WF_TRACE_POSFETCH : PT_K_WF_TRACE);
+				pt_prep_skipped++; /* alternate trace/posfetch */
 				pt_prepare_all_specs(PT_K_WF_SHADE_BSP);
 				pt_prepare_all_specs(PT_K_WF_SHADE_MODEL);
+			}
+			else
+			{
+				pt_prep_skipped += 11; /* sort x2 + trace + shade_bsp x4 + shade_model x4 */
 			}
 			if (!fused_resolve_on)
 			{
 				pt_prepare_one(PT_K_WF_COMBINE);
 				if (restir_active)
 					pt_prepare_one(PT_K_WF_REUSE);
+				else
+					pt_prep_skipped++;
 			}
 			else
 			{
+				pt_prep_skipped += 2; /* combine + reuse */
 				if (!restir_active)
+				{
 					pt_prepare_one(PT_K_WF_COMPOSE_RR);
+					pt_prep_skipped += 4; /* resolve_rr + half_resolve + half_vis */
+				}
 				else if (rr_capable)
+				{
 					pt_prepare_specs(PT_K_WF_RESOLVE_RR, resolve_rr_specs, 2);
+					pt_prep_skipped += 3; /* compose_rr + half_resolve + half_vis */
+				}
 				else
 				{
-					pt_prepare_spec(PT_K_WF_RESOLVE_RR, 0x0u);
+					if (!live_mode2 || !scale_one)
+						pt_prepare_spec(PT_K_WF_RESOLVE_RR, 0x0u);
+					else
+						pt_prep_skipped++;
 					pt_prepare_one(PT_K_WF_HALF_RESOLVE);
 					pt_prepare_one(PT_K_WF_HALF_VIS);
+					pt_prep_skipped++; /* compose_rr */
 				}
 			}
 			if (sharc)
 				pt_prepare_one(PT_K_SHARC_RESOLVE);
+			else
+				pt_prep_skipped++;
+			/* Local denoiser (ReBLUR) and fallback resolve are bypassed while DLSS-RR is active;
+			 * under AMD/non-RR with ReBLUR active (default ON), legacy resolve_quad/resolve are
+			 * bypassed and only active ReBLUR temporal/atrous specializations are needed. */
+			if (!rr_capable)
+			{
+				if (!live_mode2 || !reblur_on)
+				{
+					pt_prepare_one(PT_K_RESOLVE_QUAD);
+					pt_prepare_all_specs(PT_K_RESOLVE);
+				}
+				else
+				{
+					pt_prep_skipped += 5;
+				}
+				if (live_mode2 && reblur_on && fused_resolve_on && restir_active && checker_di_on && scale_one)
+				{
+					pt_prepare_specs(PT_K_REBLUR_TEMPORAL, reblur_temporal_half, 2);
+					pt_prep_skipped += 2;
+				}
+				else
+				{
+					pt_prepare_all_specs(PT_K_REBLUR_TEMPORAL);
+				}
+				if (live_mode2 && reblur_on)
+				{
+					if (reblur_passes == 2)
+					{
+						pt_prepare_specs(PT_K_REBLUR_ATROUS, reblur_atrous_2pass, 2);
+						pt_prep_skipped += 4;
+					}
+					else if (reblur_passes == 3)
+					{
+						pt_prepare_specs(PT_K_REBLUR_ATROUS, reblur_atrous_3pass, 3);
+						pt_prep_skipped += 3;
+					}
+					else
+					{
+						pt_prepare_specs(PT_K_REBLUR_ATROUS, reblur_atrous_4pass, 4);
+						pt_prep_skipped += 2;
+					}
+				}
+				else
+				{
+					pt_prepare_all_specs(PT_K_REBLUR_ATROUS);
+				}
+				pt_prep_skipped++; /* PT_K_GUIDES */
+			}
+			else
+			{
+				pt_prep_skipped += 15; /* resolve_quad + resolve x4 + reblur_temporal x4 + reblur_atrous x6 */
+				/* In live Mode-2 PT at scale == 1 with fused resolve, RR guides are emitted
+				 * directly inside DI (fuse_rr_guides); defer standalone lt2_pt_guides.comp. */
+				if (!live_mode2 || !scale_one || !fused_resolve_on)
+					pt_prepare_one(PT_K_GUIDES);
+				else
+					pt_prep_skipped++;
+			}
+			pt_prep_skipped++; /* PT_K_PT (photo/reference) */
 		}
 		else
 		{
 			pt_prepare_one(PT_K_PT);
+			if (!rr_capable)
+			{
+				pt_prepare_one(PT_K_RESOLVE_QUAD);
+				pt_prepare_all_specs(PT_K_RESOLVE);
+				pt_prepare_all_specs(PT_K_REBLUR_TEMPORAL);
+				pt_prepare_all_specs(PT_K_REBLUR_ATROUS);
+			}
+			else
+			{
+				pt_prepare_one(PT_K_GUIDES);
+			}
 		}
-		/* Local denoiser (ReBLUR) and fallback resolve are bypassed while DLSS-RR is active;
-		 * defer them to lazy on-demand compilation if DLSS-RR is toggled off at runtime. */
-		if (!rr_capable)
-		{
-			pt_prepare_one(PT_K_RESOLVE_QUAD);
-			pt_prepare_all_specs(PT_K_RESOLVE);
-			pt_prepare_all_specs(PT_K_REBLUR_TEMPORAL);
-			pt_prepare_all_specs(PT_K_REBLUR_ATROUS);
-		}
-		if (rr_capable)
-			pt_prepare_one(PT_K_GUIDES);
 	}
 
 	/* Air, scale, and glass/water reflections */
-	pt_prepare_one(PT_K_MEAN);
+	if (!live_mode2)
+		pt_prepare_one(PT_K_MEAN);
+	else
+		pt_prep_skipped++;
 	pt_prepare_one(PT_K_LIGHTS_AIR_MARK);
 	pt_prepare_all_specs(PT_K_LIGHTS_AIR_CARRY);
 	pt_prepare_specs(PT_K_LIGHTS_AIR, air_pt_specs, 8);
 	if (!sources_only)
 		pt_prepare_specs(PT_K_LIGHTS_AIR, air_hybrid_specs, 8);
+	else
+		pt_prep_skipped += 8;
 	/* Live wavefront PT at scale == 1 never dispatches scale_down / scale_snap;
 	 * skip eager startup compile unless HALO_LT2_SCALE > 1 or non-PT/non-wavefront mode
 	 * (lazy compilation still handles any runtime override). */
+	if (!(live_mode2 && scale_one))
 	{
-		const char *scale_env = getenv("HALO_LT2_SCALE");
-		int scale_one = !scale_env || !*scale_env || atoi(scale_env) <= 1;
-
-		if (!(pt_on && wavefront && sources_only && scale_one))
-		{
-			pt_prepare_one(PT_K_SCALE_DOWN);
-			pt_prepare_one(PT_K_SCALE_SNAP);
-		}
+		pt_prepare_one(PT_K_SCALE_DOWN);
+		pt_prepare_one(PT_K_SCALE_SNAP);
 	}
-	pt_registry_prepare_glass();
+	else
+	{
+		pt_prep_skipped += 2;
+	}
+	pt_registry_prepare_glass_for(pt_on, wavefront, sources_only, ser_ready, 1);
 }

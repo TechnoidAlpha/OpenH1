@@ -153,7 +153,7 @@ load, or a setting that makes other pipelines in play: four of a Ryzen
 bounds the driver's memory of the compiles at once. (A pipeline cache
 needs no lock of ours: Vulkan synchronizes one not made externally
 synchronized.) */
-#define PIPELINE_WORKERS_MOST 16
+#define PIPELINE_WORKERS_MOST 24
 /* HALO_VK_PIPELINE_STATS=1 (a diagnostic): the driver's own statistics of
 each light-transport kernel's pipeline as it is made (registers, spills,
 instruction counts: VK_KHR_pipeline_executable_properties), one log line an
@@ -311,14 +311,18 @@ vkMergePipelineCaches and vkGetPipelineCacheData hold an exclusive write lock
 (satisfies VUID-vkMergePipelineCaches-dstCache-parameter). */
 #ifdef _WIN32
 static SRWLOCK pipeline_cache_lock = SRWLOCK_INIT;
+#ifdef __HALO_LINUX_XGPU_VULKAN_H
 XGPU_VK_HIDDEN void pipeline_cache_rdlock(void) { AcquireSRWLockShared(&pipeline_cache_lock); }
 XGPU_VK_HIDDEN void pipeline_cache_rdunlock(void) { ReleaseSRWLockShared(&pipeline_cache_lock); }
+#endif
 static void pipeline_cache_wrlock(void) { AcquireSRWLockExclusive(&pipeline_cache_lock); }
 static void pipeline_cache_wrunlock(void) { ReleaseSRWLockExclusive(&pipeline_cache_lock); }
 #else
 static pthread_rwlock_t pipeline_cache_rwlock = PTHREAD_RWLOCK_INITIALIZER;
+#ifdef __HALO_LINUX_XGPU_VULKAN_H
 XGPU_VK_HIDDEN void pipeline_cache_rdlock(void) { pthread_rwlock_rdlock(&pipeline_cache_rwlock); }
 XGPU_VK_HIDDEN void pipeline_cache_rdunlock(void) { pthread_rwlock_unlock(&pipeline_cache_rwlock); }
+#endif
 static void pipeline_cache_wrlock(void) { pthread_rwlock_wrlock(&pipeline_cache_rwlock); }
 static void pipeline_cache_wrunlock(void) { pthread_rwlock_unlock(&pipeline_cache_rwlock); }
 #endif
@@ -442,43 +446,17 @@ static void *pipeline_compile_worker(void *argument)
 	return NULL;
 }
 
-static void host_pass_pipeline_register(VkPipeline pipeline)
-{
-	uint32_t i;
-
-	if (pipeline == VK_NULL_HANDLE)
-		return;
-	for (i = 0; i < vk.host_pass_pipeline_count; i++)
-		if (vk.host_pass_pipelines[i] == pipeline)
-			return;
-	if (vk.host_pass_pipeline_count == vk.host_pass_pipeline_capacity)
-	{
-		uint32_t next_cap = vk.host_pass_pipeline_capacity ? vk.host_pass_pipeline_capacity * 2u : 8u;
-		VkPipeline *grown = realloc(vk.host_pass_pipelines, (size_t)next_cap * sizeof(*grown));
-
-		if (!grown)
-			return;
-		vk.host_pass_pipelines = grown;
-		vk.host_pass_pipeline_capacity = next_cap;
-	}
-	vk.host_pass_pipelines[vk.host_pass_pipeline_count++] = pipeline;
-}
-
-XGPU_VK_HIDDEN uint8_t pipeline_layout_kind_of(VkPipeline pipeline)
-{
-	uint32_t i;
-
-	for (i = 0; i < vk.host_pass_pipeline_count; i++)
-		if (vk.host_pass_pipelines[i] == pipeline)
-			return XGPU_VULKAN_LAYOUT_HOST_PASS;
-	return XGPU_VULKAN_LAYOUT_GAME;
-}
+#ifdef __HALO_LINUX_XGPU_VULKAN_H
+static void host_pass_pipeline_register(VkPipeline pipeline);
+#endif
 
 static void pipeline_publish(struct pipeline_entry *entry, VkPipeline pipeline, VkResult result, double elapsed)
 {
 	entry->pipeline = check(result, "vkCreateGraphicsPipelines") ? pipeline : VK_NULL_HANDLE;
+#ifdef __HALO_LINUX_XGPU_VULKAN_H
 	if (entry->pipeline != VK_NULL_HANDLE && entry->description.layout_kind == XGPU_VULKAN_LAYOUT_HOST_PASS)
 		host_pass_pipeline_register(entry->pipeline);
+#endif
 	entry->pending = 0;
 	vk.pipelines_made++;
 	vk.statistics.pipelines_made++;
@@ -625,10 +603,31 @@ static void pipeline_compilers_start(void)
 	if (!pipeline_compiler.started)
 	{
 		long processors = sysconf(_SC_NPROCESSORS_ONLN);
-		int workers = processors > 2 ? (int)processors - 2 : 1;
+		const char *env = getenv("HALO_VULKAN_COMPILE_THREADS");
+		int workers = processors > 0 ? (int)processors : 1;
+		pthread_attr_t attr;
+		int attr_ok;
 
+		if (env && *env)
+		{
+			int override = atoi(env);
+
+			if (override > 0)
+				workers = override;
+		}
+		if (workers < 1)
+			workers = 1;
 		if (workers > PIPELINE_WORKERS_MOST)
 			workers = PIPELINE_WORKERS_MOST;
+		attr_ok = pthread_attr_init(&attr) == 0;
+		if (attr_ok)
+		{
+#ifdef HALO_ANDROID
+			(void)pthread_attr_setstacksize(&attr, 2u << 20);
+#else
+			(void)pthread_attr_setstacksize(&attr, 4u << 20);
+#endif
+		}
 		pipeline_compiler.stop = 0;
 		while (pipeline_compiler.started < workers)
 		{
@@ -636,7 +635,7 @@ static void pipeline_compilers_start(void)
 
 			pipeline_compiler.worker_caches[slot] = pipeline_worker_cache_make();
 			pipeline_compiler.worker_dirty[slot] = 0;
-			if (pthread_create(&pipeline_compiler.threads[slot], NULL, pipeline_compile_worker,
+			if (pthread_create(&pipeline_compiler.threads[slot], attr_ok ? &attr : NULL, pipeline_compile_worker,
 				(void *)(intptr_t)slot) != 0)
 			{
 				if (pipeline_compiler.worker_caches[slot] && vk.device && vkDestroyPipelineCache)
@@ -646,6 +645,8 @@ static void pipeline_compilers_start(void)
 			}
 			pipeline_compiler.started++;
 		}
+		if (attr_ok)
+			pthread_attr_destroy(&attr);
 		host_logf(HOST_LOG_INFO, "vulkan: %d pipeline compilers", pipeline_compiler.started);
 	}
 }
@@ -725,6 +726,38 @@ XGPU_VK_HIDDEN void pipeline_compiler_stop(void)
 		pipeline_compiler.worker_caches[index] = VK_NULL_HANDLE;
 		pipeline_compiler.worker_dirty[index] = 0;
 	}
+}
+
+static void host_pass_pipeline_register(VkPipeline pipeline)
+{
+	uint32_t i;
+
+	if (pipeline == VK_NULL_HANDLE)
+		return;
+	for (i = 0; i < vk.host_pass_pipeline_count; i++)
+		if (vk.host_pass_pipelines[i] == pipeline)
+			return;
+	if (vk.host_pass_pipeline_count == vk.host_pass_pipeline_capacity)
+	{
+		uint32_t next_cap = vk.host_pass_pipeline_capacity ? vk.host_pass_pipeline_capacity * 2u : 8u;
+		VkPipeline *grown = realloc(vk.host_pass_pipelines, (size_t)next_cap * sizeof(*grown));
+
+		if (!grown)
+			return;
+		vk.host_pass_pipelines = grown;
+		vk.host_pass_pipeline_capacity = next_cap;
+	}
+	vk.host_pass_pipelines[vk.host_pass_pipeline_count++] = pipeline;
+}
+
+XGPU_VK_HIDDEN uint8_t pipeline_layout_kind_of(VkPipeline pipeline)
+{
+	uint32_t i;
+
+	for (i = 0; i < vk.host_pass_pipeline_count; i++)
+		if (vk.host_pass_pipelines[i] == pipeline)
+			return XGPU_VULKAN_LAYOUT_HOST_PASS;
+	return XGPU_VULKAN_LAYOUT_GAME;
 }
 
 int xgpu_vulkan_pipeline_stats_on(void)

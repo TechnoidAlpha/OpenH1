@@ -1698,7 +1698,8 @@ static uint8_t pt_linear_mode_for_draw(int sky_planet)
 	else if (!vkstream_s->pt_linear_3d)
 		return XGPU_SPIRV_LINEAR_NONE;
 	if (vkstream_prepass.drawing || vkstream_material->drawing || vkstream_material->check_drawing || vkstream_decal->drawing ||
-		vkstream_glass.drawing || vkstream_sky.capturing || sky_planet || !vkstream_s->definition)
+		vkstream_glass.drawing || vkstream_sky.capturing || vkstream_material->masking || sky_planet ||
+		vkstream_sky.category == SKY_CATEGORY || vkstream_sky.category == SKY_LIGHT_CATEGORY || !vkstream_s->definition)
 		return XGPU_SPIRV_LINEAR_NONE;
 	color_target = vkstream_target_get(vkstream_s->color);
 	if (!color_target || color_target->depth || !color_target->image)
@@ -1809,22 +1810,23 @@ int vkstream_draw_pipeline(const struct draw_input *input, int apart)
 		vkstream_s->uniforms.material[0] >= 16384.0f &&
 		(((uint32_t)(vkstream_s->uniforms.material[0] + 0.5f)) & 0x4000u) != 0u &&
 		vkstream_sky_planet_ready();
-	/* Wave 4E: prepare Pure Linear HDR 3D transparent pipeline variants during map
-	enumeration so forward transparents, particles, grenades and shields never miss in play. */
+	/* Wave 4E / 21A: prepare Pure Linear HDR 3D transparent pipeline variants during map
+	enumeration so forward transparents, particles, grenades, shields and screen effects never
+	miss in play. Do not gate on xgpu_vulkan_rt_has_structure(): on fresh map loads
+	render_prepared_replay() runs before frame 1 uploads the new map's BSP structure. */
 	if (vkstream_s->preparing && !vkstream_pt_linear.prepare_variant && !vkstream_motion.prepare_variant &&
 		!vkstream_prepass.drawing && !vkstream_material->drawing && !vkstream_material->check_drawing &&
 		!vkstream_decal->drawing && !vkstream_glass.drawing && !vkstream_sky.capturing && !vkstream_sky.early_z &&
 		!vkstream_sky.layer_preparing && !vkstream_material->masking && !sky_planet &&
 		vkstream_sky.category != SKY_CATEGORY && vkstream_sky.category != SKY_LIGHT_CATEGORY &&
-		xgpu_vulkan_pt_on() && xgpu_vulkan_rt_has_structure() && !(vkstream_material->check > 0))
+		xgpu_vulkan_lt_mode() && xgpu_vulkan_pt_on() && !(vkstream_material->check > 0))
 	{
 		struct stream_target *ct = vkstream_target_get(vkstream_s->color);
 		int can_linear = 0;
 
 		if (ct && !ct->depth && ct->image)
 		{
-			if (ct->format == XGPU_VULKAN_FORMAT_RGBA16F &&
-				vkstream_s->pipeline.depth_format != XGPU_VULKAN_FORMAT_NONE)
+			if (ct->format == XGPU_VULKAN_FORMAT_RGBA16F)
 				can_linear = 1;
 			else
 			{
@@ -2145,6 +2147,11 @@ int vkstream_draw_pipeline(const struct draw_input *input, int apart)
 	pipeline.color_read = pipeline.color_format == XGPU_VULKAN_FORMAT_RGBA16F && vkstream_s->capabilities.color_read &&
 		XGPU_HDR_SHADER_BLENDS(vkstream_s->definition->key.pixel.hdr);
 	pipeline.color_store = pipeline.color_read && entry->interlocked;
+	/* pipeline_build_cached() ignores sky_layer_alpha whenever color_read is set;
+	 * keep the pipeline key canonical so HDR shader-blended sky draws (e.g. hdr 0x811)
+	 * never miss map preparation when physical sky atmosphere activates on frame 1. */
+	if (pipeline.color_read)
+		pipeline.sky_layer_alpha = 0;
 	/* Layer 3 Phase 1: linearize 2x double-multiply (DST_COLOR / SRC_COLOR) via
 	 * src = pow(2*c, 2.2) with hardware blend ZERO / SRC_COLOR -> dst * pow(2*c, 2.2). */
 	if (pt_linear_mode == XGPU_SPIRV_LINEAR_DOUBLE_MUL && !pipeline.color_read && pipeline.blend &&
@@ -2330,6 +2337,18 @@ int vkstream_draw_pipeline(const struct draw_input *input, int apart)
 		if (vkstream_s->preparing)
 		{
 			(void)xgpu_vulkan_pipeline_prepare(&pipeline);
+			/* Physical sky atmosphere activates on frame 1 (after map preparation),
+			 * toggling sky_layer_alpha on sky_capture and sky layer passes; prepare
+			 * the alternate sky_layer_alpha state upfront for zero frame-1 misses. */
+			if (!pipeline.color_read && xgpu_vulkan_lt_mode() &&
+				(vkstream_sky.capturing || vkstream_sky.category == SKY_CATEGORY ||
+				vkstream_sky.category == SKY_LIGHT_CATEGORY))
+			{
+				struct xgpu_vulkan_pipeline_description atmo_pipe = pipeline;
+
+				atmo_pipe.sky_layer_alpha = (uint8_t)(!pipeline.sky_layer_alpha);
+				(void)xgpu_vulkan_pipeline_prepare(&atmo_pipe);
+			}
 			if (sky_planet && vkstream_sky.planet_sample_fragment && pipeline.pixel_shader != vkstream_sky.planet_sample_fragment)
 			{
 				struct xgpu_vulkan_pipeline_description sample_pipe = pipeline;

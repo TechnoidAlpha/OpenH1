@@ -1143,12 +1143,13 @@ unsigned xgpu_vulkan_lt2_kernels_stamp(const char *const *sources, int count)
 
 /* a map's preparation's kernels being made on threads of their own
 (xgpu_vulkan_lt2_kernel_prepare, below) */
-#define LT2_PREPARE_THREADS_MOST 8
+#define LT2_PREPARE_THREADS_MOST 24
 static struct
 {
 	int batching;
 	int kernels[LT2_KERNELS_MOST];
 	int count;
+	int skipped;
 	int next, done, stop;
 	/* (threads started and not yet joined; 1 while they make the batch) */
 	int running;
@@ -1558,11 +1559,22 @@ static void *lt2_prepare_worker(void *argument)
 static void lt2_prepare_batch_start(void)
 {
 	long processors = sysconf(_SC_NPROCESSORS_ONLN);
-	int wanted = processors > 1 ? (int)processors - 1 : 1;
-	int slot;
+	const char *env = getenv("HALO_VULKAN_COMPILE_THREADS");
+	int wanted = processors > 0 ? (int)processors : 1;
+	int slot, attr_ok;
+	pthread_attr_t attr;
 
 	if (!lt2_prepare_batch.count)
 		return;
+	if (env && *env)
+	{
+		int override = atoi(env);
+
+		if (override > 0)
+			wanted = override;
+	}
+	if (wanted < 1)
+		wanted = 1;
 	if (wanted > LT2_PREPARE_THREADS_MOST)
 		wanted = LT2_PREPARE_THREADS_MOST;
 	if (wanted > lt2_prepare_batch.count)
@@ -1575,13 +1587,24 @@ static void lt2_prepare_batch_start(void)
 	memset(lt2_prepare_batch.worker_dirty, 0, sizeof(lt2_prepare_batch.worker_dirty));
 	for (slot = 0; slot < wanted; slot++)
 		lt2_prepare_batch.worker_caches[slot] = xgpu_vulkan_worker_cache_make();
+	attr_ok = pthread_attr_init(&attr) == 0;
+	if (attr_ok)
+	{
+#ifdef HALO_ANDROID
+		(void)pthread_attr_setstacksize(&attr, 2u << 20);
+#else
+		(void)pthread_attr_setstacksize(&attr, 4u << 20);
+#endif
+	}
 	__atomic_store_n(&lt2_prepare_batch.running, 1, __ATOMIC_RELEASE);
 	while (lt2_prepare_batch.started < wanted &&
-		pthread_create(&lt2_prepare_batch.threads[lt2_prepare_batch.started], NULL, lt2_prepare_worker,
-			(void *)(intptr_t)lt2_prepare_batch.started) == 0)
+		pthread_create(&lt2_prepare_batch.threads[lt2_prepare_batch.started], attr_ok ? &attr : NULL,
+			lt2_prepare_worker, (void *)(intptr_t)lt2_prepare_batch.started) == 0)
 	{
 		lt2_prepare_batch.started++;
 	}
+	if (attr_ok)
+		pthread_attr_destroy(&attr);
 	/* (no thread: made here, as before) */
 	if (!lt2_prepare_batch.started)
 		(void)lt2_prepare_worker((void *)(intptr_t)0);
@@ -1662,11 +1685,22 @@ static int lt2_prepare_batch_finish(int wait)
 		}
 	}
 	clock_gettime(CLOCK_MONOTONIC, &now);
-	host_logf(HOST_LOG_INFO, "vulkan: lt2: %d of %d kernels made in %.2f s on %d threads%s", made,
-		lt2_prepare_batch.count, (double)(now.tv_sec - lt2_prepare_batch.began.tv_sec) +
-		(double)(now.tv_nsec - lt2_prepare_batch.began.tv_nsec) / 1.0e9,
-		threads ? threads : 1,
-		lt2_prepare_batch.stop ? " (stopped)" : wait ? "" : ", lt2 drawn from now");
+	if (lt2_prepare_batch.skipped > 0)
+	{
+		host_logf(HOST_LOG_INFO, "vulkan: lt2: %d of %d kernels made in %.2f s on %d threads (skipped %d inactive)%s",
+			made, lt2_prepare_batch.count, (double)(now.tv_sec - lt2_prepare_batch.began.tv_sec) +
+			(double)(now.tv_nsec - lt2_prepare_batch.began.tv_nsec) / 1.0e9,
+			threads ? threads : 1, lt2_prepare_batch.skipped,
+			lt2_prepare_batch.stop ? " (stopped)" : wait ? "" : ", lt2 drawn from now");
+	}
+	else
+	{
+		host_logf(HOST_LOG_INFO, "vulkan: lt2: %d of %d kernels made in %.2f s on %d threads%s", made,
+			lt2_prepare_batch.count, (double)(now.tv_sec - lt2_prepare_batch.began.tv_sec) +
+			(double)(now.tv_nsec - lt2_prepare_batch.began.tv_nsec) / 1.0e9,
+			threads ? threads : 1,
+			lt2_prepare_batch.stop ? " (stopped)" : wait ? "" : ", lt2 drawn from now");
+	}
 	/* (the pipeline cache's next save writes them: a map's preparation's, which
 	saves only where pipelines are new, and the exit's) */
 	xgpu_vulkan_pipeline_cache_grew((unsigned)made);
@@ -1677,6 +1711,7 @@ static int lt2_prepare_batch_finish(int wait)
 			if (!lt2.kernels[lt2_prepare_batch.kernels[k]].pipeline)
 				(void)lt2_kernel_index(lt2.kernels[lt2_prepare_batch.kernels[k]].source, 1);
 	lt2_prepare_batch.count = 0;
+	lt2_prepare_batch.skipped = 0;
 	/* (and saved now, once: a game the system ends before its next save, or
 	without a clean exit, keeps them) */
 	if (!lt2_prepare_batch.stop && made)
@@ -3107,6 +3142,8 @@ static uint32_t pt_wf_stripe_height(uint32_t width, uint32_t height, uint32_t sp
 
 /* ---------- the frame */
 
+extern int pt_registry_last_skipped(void);
+
 void xgpu_vulkan_lt2_prepare(void)
 {
 	int pt_on, sources_only, rr_capable;
@@ -3118,6 +3155,7 @@ void xgpu_vulkan_lt2_prepare(void)
 	(void)lt2_prepare_batch_finish(1);
 	lt2_prepare_batch.batching = 1;
 	lt2_prepare_batch.count = 0;
+	lt2_prepare_batch.skipped = 0;
 	pt_on = xgpu_vulkan_pt_on();
 	sources_only = xgpu_vulkan_pt_sources_only();
 	rr_capable = pt.rr && xgpu_vulkan_dlss_rr_available();
@@ -3126,8 +3164,9 @@ void xgpu_vulkan_lt2_prepare(void)
 	if (pt_on && pt.wavefront && lt2_make())
 		(void)lt2_ser_ensure();
 	pt_registry_prepare(pt_on, pt.wavefront, rr_capable, pt.di_fused_on,
-		pt.ray_sort_on, 0, pt.restir_gi_on || pt.restir_spec_on, pt.sharc_on,
+		pt.ray_sort_on, pt.di_fused_on, pt.restir_gi_on || pt.restir_spec_on, pt.sharc_on,
 		sources_only, lt2.ser_ready);
+	lt2_prepare_batch.skipped = pt_registry_last_skipped();
 	xgpu_vulkan_lt2_lights_prepare();
 	xgpu_vulkan_lt2_volume_prepare();
 	xgpu_vulkan_lt2_kernel_prepare("lt2_fog_screen.comp");
@@ -3142,6 +3181,8 @@ void xgpu_vulkan_lt2_prepare(void)
 
 		if (!(sources_only && pt.wavefront && !pt.reference && pt.bounces == 1 && pt.samples <= 3 && scale_one))
 			xgpu_vulkan_lt2_vis_prepare();
+		else
+			lt2_prepare_batch.skipped++;
 	}
 	xgpu_vulkan_lt2_bake_prepare();
 	if (!sources_only)
