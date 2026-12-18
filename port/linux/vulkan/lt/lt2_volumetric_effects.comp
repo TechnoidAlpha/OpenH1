@@ -39,6 +39,7 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #define VOL_FLAG_FIRST_PERSON   0x100u
 #define VOL_FLAG_TURBULENT      0x200u
 #define VOL_FLAG_ADDITIVE       0x400u
+#define VOL_FLAG_SHELL_WRAP     0x800u
 
 shared vec3  s_tile_dir;
 shared float s_tile_tan;
@@ -589,14 +590,19 @@ void main()
             float aa_energy = r_raw / r_aa;
             bool is_tapered_cone = (kind == VOL_KIND_CAPSULE) &&
                 (max(e.r0, e.r1) > min(e.r0, e.r1) * 1.85) && (max(e.r0, e.r1) > 0.18);
+            bool shell_wrap = (kind == VOL_KIND_CAPSULE) && !is_tapered_cone &&
+                ((e.kind_flags & VOL_FLAG_SHELL_WRAP) != 0u);
+            float shell_off = shell_wrap ? clamp(e.param, 0.0, 0.20) : 0.0;
+            float t_occ = t - shell_off;
             float r_halo = is_tapered_cone ? (r_aa * 1.25) : (r_aa * 3.2);
 
-            if (dist2 >= r_halo * r_halo || t <= 0.02 || t - r_halo >= t_clip)
+            if (dist2 >= r_halo * r_halo || t <= 0.02 || t_occ - r_halo >= t_clip)
                 continue;
             // Strict opaque/seabed occlusion for compact emissive cores & halos: prevents plasma bolts/orbs
             // behind underwater seabeds, cliffs, or walls from bleeding through while keeping underwater
-            // effects in front of the seabed (viewed through transparent water) 100% visible.
-            if (!is_tapered_cone && t >= t_clip + max(r_raw * 0.15, 0.02))
+            // effects in front of the seabed (viewed through transparent water) 100% visible, and allowing
+            // shell-wrapped emitters (e.g. plasma grenades) to glow cleanly over their own opaque casing.
+            if (!is_tapered_cone && t_occ >= t_clip + max(r_raw * 0.15, 0.02))
                 continue;
 
             float alpha = mix(e.alpha0, e.alpha1, s);
@@ -614,7 +620,7 @@ void main()
             }
             float half_chord = sqrt(max(r_halo * r_halo - dist2, 0.0));
             float t0 = max(t - half_chord, 0.02);
-            float t1 = min(t + half_chord, t_clip);
+            float t1 = min(t + half_chord, t_clip + shell_off);
             if (t1 <= t0)
                 continue;
 
@@ -640,10 +646,10 @@ void main()
                 // and restrained core desaturation preserves vivid purple/green/cyan plasma hue.
                 float c_half = sqrt(max(r_aa * r_aa * 1.44 - dist2, 0.0));
                 float ct0 = max(t - c_half, 0.02);
-                float ct1 = min(t + c_half, t_clip);
+                float ct1 = min(t + c_half, t_clip + shell_off);
                 float core_chord = c_half > 1.0e-4 ? clamp((ct1 - ct0) / (2.0 * c_half), 0.0, 1.0) : depth_vis;
-                float core_front = smoothstep(-r_raw * 0.10, max(r_raw * 0.35, 0.03), t_clip - t);
-                float halo_front = smoothstep(-r_raw * 0.12, max(r_aa * 0.65, 0.05), t_clip - t);
+                float core_front = smoothstep(-r_raw * 0.10, max(r_raw * 0.35, 0.03), t_clip - t_occ);
+                float halo_front = smoothstep(-r_raw * 0.12, max(r_aa * 0.50, 0.04), t_clip - t_occ);
                 float q2 = dist2 / (r_aa * r_aa);
                 float core = exp(-q2 * 2.15) * core_chord * core_front;
                 float halo = (0.40 * exp(-q2 * 0.44) + 0.10 / (1.0 + q2 * 0.90))

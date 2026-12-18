@@ -3,10 +3,13 @@
 // Pass 2 of Half-Resolution Volumetric Explosions (dispatched at native resolution
 // over blasts_rect right after lt2_volumetric_blasts.comp in half-res mode):
 //   - Performs a crisp 2x2 depth-aware bilateral upsample of LT2_BLAST_HALF
-//     (RGBA16F: rgb = tone-shaped linear-HDR blast emission+smoke, a = transmittance T)
-//     using exact scene linear depth from LT2_IMAGE_FULL_INPUTS.
-//   - Strictly separates first-person weapon pixels (t_surf == 0.28) from world geometry
-//     so foreground rocket launchers / rifles never pick up explosion halo bleed.
+//     (RGBA16F: rgb = HDR pyroclastic emission+smoke, a = transmittance T) using
+//     exact scene linear depth from LT2_IMAGE_FULL_INPUTS.
+//   - Nearest-depth silhouette fallback (zero halo bleed across vehicles/ground/poles).
+//   - Strictly separates first-person weapon pixels (t_surf == 0.28) from world geometry.
+//   - Applies depth-coherent, strictly min/max-clamped RCAS-style contrast restoration
+//     to both emission and transmittance so half-res billowing cauliflower silhouettes and
+//     incandescent ember crevices recover crisp native-resolution detail with zero ringing.
 //   - Composites onto LT2_BLAST_TARGET (LT2_IMAGE_OWN_EFFECTS + 1) in linear HDR.
 #version 460
 #extension GL_GOOGLE_include_directive : require
@@ -30,7 +33,15 @@ float blast_depth_at(ivec2 in_px, out bool is_fp)
     if (is_fp)
         return 0.28;
     float d = uintBitsToFloat(w.z);
-    return (isnan(d) || d < 0.0) ? 1.0e6 : d;
+    return (isnan(d) || isinf(d) || d < 0.0) ? 1.0e6 : d;
+}
+
+vec4 blast_half_fetch(ivec2 hc)
+{
+    vec4 v = texelFetch(lt2_float[LT2_BLAST_HALF], hc, 0);
+    if (any(isnan(v)) || any(isinf(v)))
+        return vec4(0.0, 0.0, 0.0, 1.0);
+    return vec4(max(v.rgb, vec3(0.0)), clamp(v.a, 0.0, 1.0));
 }
 
 void main()
@@ -51,6 +62,22 @@ void main()
     ivec2 h0 = ivec2(floor(h_pos));
     vec2 f = clamp(h_pos - vec2(h0), vec2(0.0), vec2(1.0));
 
+    // Fetch 2x2 half-res footprint first; early-out before full-res depth/target reads on empty air.
+    ivec2 hc00 = clamp(h0 + ivec2(0, 0), ivec2(0), half_max);
+    ivec2 hc10 = clamp(h0 + ivec2(1, 0), ivec2(0), half_max);
+    ivec2 hc01 = clamp(h0 + ivec2(0, 1), ivec2(0), half_max);
+    ivec2 hc11 = clamp(h0 + ivec2(1, 1), ivec2(0), half_max);
+
+    vec4 v00 = blast_half_fetch(hc00);
+    vec4 v10 = blast_half_fetch(hc10);
+    vec4 v01 = blast_half_fetch(hc01);
+    vec4 v11 = blast_half_fetch(hc11);
+
+    float min_T = min(min(v00.a, v10.a), min(v01.a, v11.a));
+    vec3 max_rgb = max(max(v00.rgb, v10.rgb), max(v01.rgb, v11.rgb));
+    if (min_T > 0.9998 && !any(greaterThan(max_rgb, vec3(1.0e-5))))
+        return;
+
     ivec2 in_min = own.inputs_rect.xy;
     ivec2 in_max = max(own.inputs_rect.zw - 1, in_min);
     vec2 in_size = vec2(max(own.inputs_rect.zw - own.inputs_rect.xy, ivec2(1)));
@@ -58,49 +85,90 @@ void main()
     bool fp_hi;
     float d_hi = blast_depth_at(in_hi, fp_hi);
 
-    vec4 sum_bilat = vec4(0.0);
-    float w_bilat = 0.0;
-    vec4 sum_bilin = vec4(0.0);
-
-    float denom = 0.08 * min(d_hi, 50.0) + 0.08;
+    float denom = 0.065 * min(d_hi, 50.0) + 0.06;
     float inv_denom = 1.0 / denom;
 
-    for (int dy = 0; dy <= 1; ++dy)
+    ivec2 hcs[4] = ivec2[4](hc00, hc10, hc01, hc11);
+    vec4  vals[4] = vec4[4](v00, v10, v01, v11);
+    float wbs[4] = float[4](
+        (1.0 - f.x) * (1.0 - f.y),
+        f.x * (1.0 - f.y),
+        (1.0 - f.x) * f.y,
+        f.x * f.y);
+
+    vec4 sum_bilat = vec4(0.0);
+    float w_bilat = 0.0;
+    float min_wd = 1.0;
+
+    // Nearest-depth fallback avoids blurry bilinear bleed across sharp vehicle/geometry silhouettes.
+    vec4 best_sample = vec4(0.0, 0.0, 0.0, 1.0);
+    float best_derr = 1.0e30;
+    bool best_valid = false;
+
+    for (int i = 0; i < 4; ++i)
     {
-        float wy = dy == 0 ? (1.0 - f.y) : f.y;
-        for (int dx = 0; dx <= 1; ++dx)
+        vec2 huv = (vec2(hcs[i]) + 0.5) / vec2(half_size);
+        ivec2 in_lo = clamp(ivec2(vec2(in_min) + huv * in_size), in_min, in_max);
+        bool fp_lo;
+        float d_lo = blast_depth_at(in_lo, fp_lo);
+
+        float wd;
+        if (fp_hi != fp_lo)
         {
-            float wx = dx == 0 ? (1.0 - f.x) : f.x;
-            float wb = wx * wy;
-            ivec2 hc = clamp(h0 + ivec2(dx, dy), ivec2(0), half_max);
-            vec4 sample_v = texelFetch(lt2_float[LT2_BLAST_HALF], hc, 0);
-            if (any(isnan(sample_v)) || any(isinf(sample_v)))
-                sample_v = vec4(0.0, 0.0, 0.0, 1.0);
-            sum_bilin += sample_v * wb;
-
-            vec2 huv = (vec2(hc) + 0.5) / vec2(half_size);
-            ivec2 in_lo = clamp(ivec2(vec2(in_min) + huv * in_size), in_min, in_max);
-            bool fp_lo;
-            float d_lo = blast_depth_at(in_lo, fp_lo);
-
-            float wd;
-            if (fp_hi != fp_lo)
-                wd = 0.0;
-            else if (d_hi > 1.0e5 && d_lo > 1.0e5)
-                wd = 1.0;
-            else
-            {
-                float rel = (d_hi - d_lo) * inv_denom;
-                wd = exp(-min(rel * rel, 32.0));
-            }
-            float w = wb * wd;
-            sum_bilat += sample_v * w;
-            w_bilat += w;
+            wd = 0.0;
         }
+        else if (d_hi > 1.0e5 && d_lo > 1.0e5)
+        {
+            wd = 1.0;
+            if (!best_valid)
+            {
+                best_valid = true;
+                best_derr = 0.0;
+                best_sample = vals[i];
+            }
+        }
+        else
+        {
+            float derr = abs(d_hi - d_lo);
+            float rel = derr * inv_denom;
+            wd = exp(-min(rel * rel, 32.0));
+            if (derr < best_derr)
+            {
+                best_derr = derr;
+                best_sample = vals[i];
+                best_valid = true;
+            }
+        }
+        min_wd = min(min_wd, wd);
+        float w = wbs[i] * wd;
+        sum_bilat += vals[i] * w;
+        w_bilat += w;
     }
 
-    vec4 up = w_bilat > 1.0e-4 ? (sum_bilat / w_bilat) : (fp_hi ? vec4(0.0, 0.0, 0.0, 1.0) : sum_bilin);
-    vec3 blast_hdr = max(up.rgb, vec3(0.0));
+    vec4 up = w_bilat > 1.0e-4 ? (sum_bilat / w_bilat) : (best_valid ? best_sample : vec4(0.0, 0.0, 0.0, 1.0));
+
+    // Depth-coherent clamped RCAS-style contrast restoration:
+    // Tightens bilinear half-res softening on billowing cauliflower silhouettes & hot ember
+    // fissures while automatically fading out along hard foreground geometry depth edges.
+    float depth_coherent = smoothstep(0.25, 0.85, min_wd);
+    if (depth_coherent > 0.01)
+    {
+        ivec2 hc_c = clamp(ivec2(floor(uv * vec2(half_size))), ivec2(0), half_max);
+        vec4 s_n = blast_half_fetch(clamp(hc_c + ivec2( 0, -1), ivec2(0), half_max));
+        vec4 s_s = blast_half_fetch(clamp(hc_c + ivec2( 0,  1), ivec2(0), half_max));
+        vec4 s_w = blast_half_fetch(clamp(hc_c + ivec2(-1,  0), ivec2(0), half_max));
+        vec4 s_e = blast_half_fetch(clamp(hc_c + ivec2( 1,  0), ivec2(0), half_max));
+
+        vec4 avg_cross = 0.25 * (s_n + s_s + s_w + s_e);
+        vec4 lo_b = min(up, min(min(s_n, s_s), min(s_w, s_e)));
+        vec4 hi_b = max(up, max(max(s_n, s_s), max(s_w, s_e)));
+
+        // Strictly clamped to local [min, max] -> mathematically zero overshoot/ringing halos.
+        float sharp_amt = 0.46 * depth_coherent;
+        up = clamp(up + (up - avg_cross) * sharp_amt, lo_b, hi_b);
+    }
+
+    vec3 blast_hdr = clamp(up.rgb, vec3(0.0), vec3(24.0));
     float T = clamp(up.a, 0.0, 1.0);
 
     if (T > 0.9999 && !any(greaterThan(blast_hdr, vec3(1.0e-5))))

@@ -7052,6 +7052,8 @@ unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, un
 				real_vector3d forward;
 				real_vector3d up;
 				real radius;
+				long parent_light_index;
+				short attachment_marker_index;
 			};
 			struct vol_light_def_hdr
 			{
@@ -7071,11 +7073,15 @@ unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, un
 				struct object_definition const *pdef;
 				struct vol_light_def_hdr const *ldef;
 				char const *tname;
+				float lpos[3];
 				float dx, dy, dz, dist_sq, near_fade;
 				float phys_r, obj_scale, r_halo, r_core;
-				float cr, cg, cb, cmax;
+				float cr, cg, cb, cmax, intensity_mod;
+				float hr, hg, hb;
 				float halo_gain, core_gain, halo_alpha, core_alpha;
-				int is_needle, is_grenade;
+				float shell_off;
+				unsigned int shell_flag;
+				int is_needle, is_grenade, has_model;
 				struct world_rt_vol_effect *dst;
 
 				if (ld->definition_index == NONE || ld->object_index == NONE)
@@ -7085,8 +7091,29 @@ unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, un
 					continue;
 				if (TEST_FLAG(pobj->object.flags, _object_invisible_bit))
 					continue;
-				if (pobj->object.first_widget_index != NONE)
-					continue;
+				/* Skip only projectiles that already emitted a light_volume (mgs2) widget in
+				 * section 1; do not skip projectiles that carry non-mgs2 widgets (lightning/glow). */
+				if (pobj->object.first_widget_index != NONE && widget_data && widget_data->valid)
+				{
+					long pw = pobj->object.first_widget_index;
+					int has_lv = 0;
+
+					while (pw != NONE)
+					{
+						struct widget_datum const *wchk = (struct widget_datum const *)datum_try_and_get(widget_data, pw);
+
+						if (!wchk)
+							break;
+						if (wchk->type == _widget_type_light_volume && wchk->type_datum_index != NONE)
+						{
+							has_lv = 1;
+							break;
+						}
+						pw = wchk->next_widget_index;
+					}
+					if (has_lv)
+						continue;
+				}
 				/* Exclude projectiles attached to the local first-person player unit (e.g., stuck
 				 * plasma grenades or needles on Chief's hidden 3P body) or any invisible parent. */
 				if (fp_unit != NONE && vol_object_attached_to_unit(ld->object_index, pobj, fp_unit))
@@ -7103,9 +7130,38 @@ unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, un
 				ldef = (struct vol_light_def_hdr const *)tag_get(0x6C696768ul, ld->definition_index);
 				if (!ldef || ldef->lens_flare.index == NONE)
 					continue;
-				dx = ld->position.x - eye[0];
-				dy = ld->position.y - eye[1];
-				dz = ld->position.z - eye[2];
+
+				/* Resolve smooth frame-interpolated marker/object position (matching object_lights.c)
+				 * so flying plasma grenades and bolts never lag behind their interpolated 3D mesh. */
+				lpos[0] = ld->position.x;
+				lpos[1] = ld->position.y;
+				lpos[2] = ld->position.z;
+				if (ld->parent_light_index == NONE)
+				{
+					struct object_marker lmarker;
+					char const *mname = object_get_attachment_marker_name(
+						ld->object_index, ld->attachment_marker_index);
+
+					if (mname && object_get_marker_by_name(ld->object_index, mname, &lmarker, 1) > 0)
+					{
+						lpos[0] = lmarker.matrix.position.x;
+						lpos[1] = lmarker.matrix.position.y;
+						lpos[2] = lmarker.matrix.position.z;
+					}
+					else
+					{
+						real_point3d interp_pos;
+
+						render_interpolation_object_origin(ld->object_index, &interp_pos);
+						lpos[0] = interp_pos.x;
+						lpos[1] = interp_pos.y;
+						lpos[2] = interp_pos.z;
+					}
+				}
+
+				dx = lpos[0] - eye[0];
+				dy = lpos[1] - eye[1];
+				dz = lpos[2] - eye[2];
 				dist_sq = dx * dx + dy * dy + dz * dz;
 				if (!isfinite(dist_sq) || dist_sq > 160.0f * 160.0f || dist_sq <= 0.35f * 0.35f)
 					continue;
@@ -7118,18 +7174,24 @@ unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, un
 				cmax = cr > cg ? (cr > cb ? cr : cb) : (cg > cb ? cg : cb);
 				if (cmax < 0.02f)
 					continue;
-				/* Linearize vibrant projectile plasma hue */
+				/* Preserve animated light brightness modulation while linearizing saturated plasma hue */
+				intensity_mod = vol_clampf(0.50f + 0.50f * cmax, 0.50f, 1.0f);
 				cr = powf(vol_clampf(cr / cmax, 0.0f, 1.0f), 1.8f);
 				cg = powf(vol_clampf(cg / cmax, 0.0f, 1.0f), 1.8f);
 				cb = powf(vol_clampf(cb / cmax, 0.0f, 1.0f), 1.8f);
+				hr = cr;
+				hg = cg;
+				hb = cb;
 
 				/* Derive physical orb size from projectile geometry/tag class (NOT 2D screen-space
-				 * lens_flare_radius). Note lt2_volumetric_effects.comp expands non-cone capsules by
-				 * 3.2x for soft radial falloff, so r_halo here is the crisp plasma aura radius. */
+				 * lens_flare_radius), conserving HDR radiant flux when tightening radius and
+				 * flagging shell-wrapped emitters (e.g., plasma grenades) so their own opaque
+				 * metallic shell never self-occludes the incandescent plasma core or front aura. */
 				pdef = pobj->definition_index != NONE ?
 					object_definition_get(pobj->definition_index) : NULL;
 				tname = pobj->definition_index != NONE ?
 					tag_get_name(pobj->definition_index) : NULL;
+				has_model = (pdef && pdef->object.model.index != NONE) ? 1 : 0;
 				obj_scale = (isfinite(pobj->object.scale) && pobj->object.scale > 0.05f &&
 					pobj->object.scale < 4.0f) ? pobj->object.scale : 1.0f;
 				phys_r = (pdef && isfinite(pdef->object.bounding_radius) &&
@@ -7143,61 +7205,83 @@ unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, un
 					blast_stristr(tname, "shard") || blast_stristr(tname, "spike") ||
 					blast_stristr(tname, "bullet") || blast_stristr(tname, "pellet"))) ? 1 : 0;
 				is_grenade = (!is_needle && tname && blast_stristr(tname, "grenade")) ? 1 : 0;
+				shell_off = 0.0f;
+				shell_flag = 0u;
 
 				if (is_needle || (!is_grenade && phys_r < 0.05f))
 				{
 					/* Razor-tight pinpoint ember for tiny needle/shard/fast projectiles */
 					r_halo = vol_clampf(is_needle ? 0.028f * obj_scale : phys_r * 0.72f, 0.024f, 0.036f);
 					r_core = vol_clampf(r_halo * 0.42f, 0.010f, 0.014f);
-					halo_gain = 1.50f;
-					core_gain = 4.20f;
-					halo_alpha = 0.50f * near_fade;
+					halo_gain = 1.80f;
+					core_gain = 4.80f;
+					halo_alpha = 0.55f * near_fade;
 					core_alpha = 0.90f * near_fade;
+					if (has_model)
+					{
+						shell_off = vol_clampf(phys_r * 1.35f, 0.035f, 0.060f);
+						shell_flag = 0x800u; /* VOL_FLAG_SHELL_WRAP */
+					}
 				}
 				else if (is_grenade)
 				{
-					/* Iconic plasma grenade: ~5-7 cm glowing core + ~16-22 cm turbulent cyan aura
-					 * with subtle pulse from ld->radius (1.0..2.0 wu) as detonation approaches. */
-					float pulse = vol_clampf(ld->radius > 0.1f ? (0.88f + 0.12f * ld->radius) : 1.0f,
-						0.92f, 1.16f);
-					r_halo = vol_clampf(0.062f * obj_scale * pulse, 0.055f, 0.078f);
-					r_core = vol_clampf(r_halo * 0.34f, 0.018f, 0.026f);
-					halo_gain = 2.00f;
-					core_gain = 5.40f;
-					halo_alpha = 0.60f * near_fade;
-					core_alpha = 0.95f * near_fade;
+					/* Iconic plasma grenade: blazing white-cyan core wrapping the metallic casing
+					 * plus swirling electric-blue turbulent plasma flame corona pulsing with ld->radius. */
+					float pulse = vol_clampf(ld->radius > 0.1f ? (0.84f + 0.18f * ld->radius) : 1.0f,
+						0.90f, 1.24f);
+					r_halo = vol_clampf(0.098f * obj_scale * pulse, 0.088f, 0.132f);
+					r_core = vol_clampf(r_halo * 0.38f, 0.032f, 0.050f);
+					halo_gain = 4.60f * pulse * intensity_mod;
+					core_gain = 11.50f * pulse * intensity_mod;
+					halo_alpha = 0.78f * near_fade;
+					core_alpha = 0.96f * near_fade;
+					shell_off = vol_clampf(phys_r * 1.45f, 0.085f, 0.135f);
+					shell_flag = 0x800u; /* VOL_FLAG_SHELL_WRAP */
+					/* Deepen outer corona toward authentic electric cobalt-cyan while core stays hot white-cyan */
+					if (cb >= 0.70f && cg >= 0.70f && cr < 0.65f)
+					{
+						hr = cr * 0.45f;
+						hg = cg * 0.78f;
+						hb = cb * 1.15f;
+					}
 				}
 				else
 				{
-					/* Medium plasma bolts / turret bolts / generic light-flare projectiles */
-					r_halo = vol_clampf(phys_r * 0.48f, 0.055f, 0.076f);
-					r_core = vol_clampf(r_halo * 0.34f, 0.018f, 0.025f);
-					halo_gain = 1.90f;
-					core_gain = 5.00f;
-					halo_alpha = 0.58f * near_fade;
-					core_alpha = 0.92f * near_fade;
+					/* Medium/heavy plasma bolts, turret bolts, fuel rods: compact physical orb
+					 * with flux-conserved HDR radiance for vivid reflections & optical bloom. */
+					r_halo = vol_clampf(phys_r * 0.58f, 0.062f, 0.095f);
+					r_core = vol_clampf(r_halo * 0.36f, 0.022f, 0.034f);
+					halo_gain = 3.80f * intensity_mod;
+					core_gain = 9.50f * intensity_mod;
+					halo_alpha = 0.70f * near_fade;
+					core_alpha = 0.95f * near_fade;
+					if (has_model)
+					{
+						shell_off = vol_clampf(phys_r * 1.35f, 0.050f, 0.100f);
+						shell_flag = 0x800u; /* VOL_FLAG_SHELL_WRAP */
+					}
 				}
 
 				/* Outer turbulent plasma aura */
 				dst = &effects[out_count++];
-				dst->p0[0] = ld->position.x; dst->p0[1] = ld->position.y; dst->p0[2] = ld->position.z;
-				dst->p1[0] = ld->position.x; dst->p1[1] = ld->position.y; dst->p1[2] = ld->position.z;
+				dst->p0[0] = lpos[0]; dst->p0[1] = lpos[1]; dst->p0[2] = lpos[2];
+				dst->p1[0] = lpos[0]; dst->p1[1] = lpos[1]; dst->p1[2] = lpos[2];
 				dst->r0 = r_halo;
 				dst->r1 = r_halo;
-				dst->color0[0] = cr * halo_gain; dst->color0[1] = cg * halo_gain; dst->color0[2] = cb * halo_gain;
+				dst->color0[0] = hr * halo_gain; dst->color0[1] = hg * halo_gain; dst->color0[2] = hb * halo_gain;
 				dst->color1[0] = dst->color0[0]; dst->color1[1] = dst->color0[1]; dst->color1[2] = dst->color0[2];
 				dst->alpha0 = halo_alpha;
 				dst->alpha1 = halo_alpha;
 				dst->kind_flags = WORLD_RT_VOL_EFFECT_CAPSULE | WORLD_RT_VOL_EFFECT_FLAG_ADDITIVE |
-					WORLD_RT_VOL_EFFECT_FLAG_TURBULENT;
+					WORLD_RT_VOL_EFFECT_FLAG_TURBULENT | shell_flag;
 				dst->seed = ((unsigned int)ld->object_index * 2654435761u) ^ 0x504C4153u;
 				dst->phase = phase;
-				dst->param = 1.0f;
+				dst->param = shell_flag ? shell_off : 1.0f;
 
 				/* Inner incandescent white-tinted plasma core (drives clean optical HDR bloom) */
 				dst = &effects[out_count++];
-				dst->p0[0] = ld->position.x; dst->p0[1] = ld->position.y; dst->p0[2] = ld->position.z;
-				dst->p1[0] = ld->position.x; dst->p1[1] = ld->position.y; dst->p1[2] = ld->position.z;
+				dst->p0[0] = lpos[0]; dst->p0[1] = lpos[1]; dst->p0[2] = lpos[2];
+				dst->p1[0] = lpos[0]; dst->p1[1] = lpos[1]; dst->p1[2] = lpos[2];
 				dst->r0 = r_core;
 				dst->r1 = r_core;
 				dst->color0[0] = (0.45f + 0.55f * cr) * core_gain;
@@ -7208,10 +7292,10 @@ unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, un
 				dst->color1[2] = dst->color0[2];
 				dst->alpha0 = core_alpha;
 				dst->alpha1 = core_alpha;
-				dst->kind_flags = WORLD_RT_VOL_EFFECT_CAPSULE | WORLD_RT_VOL_EFFECT_FLAG_ADDITIVE;
+				dst->kind_flags = WORLD_RT_VOL_EFFECT_CAPSULE | WORLD_RT_VOL_EFFECT_FLAG_ADDITIVE | shell_flag;
 				dst->seed = ((unsigned int)ld->object_index * 2246822519u) ^ 0x434F5245u;
 				dst->phase = phase;
-				dst->param = 1.0f;
+				dst->param = shell_flag ? shell_off : 1.0f;
 			}
 		}
 	}

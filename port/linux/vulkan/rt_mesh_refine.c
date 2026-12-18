@@ -1323,15 +1323,19 @@ int rt_mesh_pose_guard(
 	uint32_t *af_idx       = (uint32_t *)malloc((size_t)active_count * 3u * sizeof(uint32_t));
 	double   *orig_areas   = (double *)malloc((size_t)num_poses * (size_t)active_count * 3u * sizeof(double));
 	double   *orig_norms   = (double *)malloc((size_t)num_poses * (size_t)active_count * sizeof(double));
+	double   *rot_areas    = (double *)malloc((size_t)num_poses * (size_t)active_count * 3u * sizeof(double));
+	double   *rot_norms    = (double *)malloc((size_t)num_poses * (size_t)active_count * sizeof(double));
+	double   *orig_rot_rat = (double *)malloc((size_t)num_poses * (size_t)active_count * sizeof(double));
 	double   *posed_tmp    = (double *)malloc((size_t)vcount * 3u * sizeof(double));
 	uint8_t  *bad_pos_mark = (uint8_t *)malloc((size_t)npos);
 	double   *bad_pts      = (double *)malloc((size_t)npos * 3u * sizeof(double));
 	if (!vert_remap || !used_verts || !af_idx || !orig_areas || !orig_norms ||
+		!rot_areas || !rot_norms || !orig_rot_rat ||
 		!posed_tmp || !bad_pos_mark || !bad_pts)
 	{
 		free(vert_remap); free(used_verts); free(af_idx);
-		free(orig_areas); free(orig_norms); free(posed_tmp);
-		free(bad_pos_mark); free(bad_pts); free(active_faces);
+		free(orig_areas); free(orig_norms); free(rot_areas); free(rot_norms); free(orig_rot_rat);
+		free(posed_tmp); free(bad_pos_mark); free(bad_pts); free(active_faces);
 		return 0;
 	}
 
@@ -1363,7 +1367,8 @@ int rt_mesh_pose_guard(
 		}
 		for (uint32_t i = 0; i < active_count; i++)
 		{
-			double a[3];
+			double a[3], a_bind[3], a_rot[3], m[3][3];
+			uint32_t f = active_faces[i];
 			size_t base = (size_t)p * (size_t)active_count + (size_t)i;
 			v3_tri_area(&posed_tmp[af_idx[i * 3u + 0u] * 3u],
 			            &posed_tmp[af_idx[i * 3u + 1u] * 3u],
@@ -1372,6 +1377,30 @@ int rt_mesh_pose_guard(
 			orig_areas[base * 3u + 1u] = a[1];
 			orig_areas[base * 3u + 2u] = a[2];
 			orig_norms[base] = v3_dot(a, a);
+
+			/* Also compute rotated bind-surface area vector so displacement
+			 * cannot introduce a fold relative to the rotated bind orientation. */
+			v3_tri_area(verts[faces[f * 3u + 0u]].p,
+			            verts[faces[f * 3u + 1u]].p,
+			            verts[faces[f * 3u + 2u]].p, a_bind);
+			memset(m, 0, sizeof(m));
+			for (int c = 0; c < 3; c++)
+			{
+				const struct rt_refine_vert_d *vc = &verts[faces[f * 3u + (uint32_t)c]];
+				double w0 = vc->w0, w1 = vc->w1;
+				int n0 = vc->n0, n1 = vc->n1;
+				if (n1 < 0 || w1 <= 0.0) { w0 = 1.0; w1 = 0.0; n1 = n0; }
+				for (int r = 0; r < 3; r++)
+					for (int col = 0; col < 3; col++)
+						m[r][col] += (1.0 / 3.0) * (w0 * pm[n0][r][col] + w1 * pm[n1][r][col]);
+			}
+			for (int r = 0; r < 3; r++)
+				a_rot[r] = m[r][0] * a_bind[0] + m[r][1] * a_bind[1] + m[r][2] * a_bind[2];
+			rot_areas[base * 3u + 0u] = a_rot[0];
+			rot_areas[base * 3u + 1u] = a_rot[1];
+			rot_areas[base * 3u + 2u] = a_rot[2];
+			rot_norms[base] = v3_dot(a_rot, a_rot);
+			orig_rot_rat[base] = (rot_norms[base] > 1e-18) ? (v3_dot(a, a_rot) / rot_norms[base]) : 0.0;
 		}
 	}
 
@@ -1410,7 +1439,19 @@ int rt_mesh_pose_guard(
 				double ratio = v3_dot(a, &orig_areas[base * 3u]) / nrm;
 				if (ratio < iter_min_ratio)
 					iter_min_ratio = ratio;
-				if (ratio < min_ratio_target)
+				int is_bad = (ratio < min_ratio_target);
+				if (rot_norms[base] > 1e-18 && orig_rot_rat[base] > 0.0)
+				{
+					double rot_ratio = v3_dot(a, &rot_areas[base * 3u]) / rot_norms[base];
+					if (rot_ratio <= 0.0 ||
+						(orig_rot_rat[base] >= min_ratio_target && rot_ratio < min_ratio_target))
+					{
+						is_bad = 1;
+						if (rot_ratio < iter_min_ratio)
+							iter_min_ratio = rot_ratio;
+					}
+				}
+				if (is_bad)
 				{
 					uint32_t f = active_faces[i];
 					bad_pos_mark[weld_faces[f * 3u + 0u]] = 1u;
@@ -1438,8 +1479,8 @@ int rt_mesh_pose_guard(
 		if (!rtm_kdtree_build(&bad_kd, bad_pts, bad_pt_count, 3))
 		{
 			free(vert_remap); free(used_verts); free(af_idx);
-			free(orig_areas); free(orig_norms); free(posed_tmp);
-			free(bad_pos_mark); free(bad_pts); free(active_faces);
+			free(orig_areas); free(orig_norms); free(rot_areas); free(rot_norms); free(orig_rot_rat);
+			free(posed_tmp); free(bad_pos_mark); free(bad_pts); free(active_faces);
 			return 0;
 		}
 		for (uint32_t i = 0; i < npos; i++)
@@ -1463,8 +1504,8 @@ int rt_mesh_pose_guard(
 	}
 
 	free(vert_remap); free(used_verts); free(af_idx);
-	free(orig_areas); free(orig_norms); free(posed_tmp);
-	free(bad_pos_mark); free(bad_pts); free(active_faces);
+	free(orig_areas); free(orig_norms); free(rot_areas); free(rot_norms); free(orig_rot_rat);
+	free(posed_tmp); free(bad_pos_mark); free(bad_pts); free(active_faces);
 	if (out_min_ratio)
 		*out_min_ratio = min_ratio;
 	return 1;
@@ -2066,8 +2107,10 @@ static void chief_apply_synthetic_step(
 	chief_mat4 q;
 	mat3_euler_xyz(rx, ry, rz, rot);
 	mat4_about_pivot(rot, pivots[pivot_node], q);
+	/* Compose child local bend under its parent transform (T_child = T_parent * Q_local)
+	 * so parent and child map the shared joint pivot to the exact same 3D world point. */
 	for (int i = 0; i < group_count; i++)
-		mat4_mul(q, pose_mats[group[i]], pose_mats[group[i]]);
+		mat4_mul(pose_mats[group[i]], q, pose_mats[group[i]]);
 }
 
 static void chief_build_fit_skin_pose(chief_mat4 skin[RT_CHIEF_NODE_COUNT])
@@ -5512,7 +5555,7 @@ static int chief_build_upgrade_for_lod(int lod, int far_lod_on, int map_scope, s
 	out->node_count = RT_CHIEF_NODE_COUNT;
 	memcpy(out->inverses, sl->inverses, sizeof(sl->inverses));
 	snprintf(out->refine_log, sizeof(out->refine_log),
-		"rt_refine: tag=characters/cyborg/cyborg variant=%s provider=chief_r15 v%u tier=%s match=1 batches=2 rigid_tris=0 skinned_tris=%u fallback=none",
+		"rt_refine: tag=characters/cyborg/cyborg variant=%s provider=chief_r15 v%u tier=%s source=retail_procedural match=1 batches=2 rigid_tris=0 skinned_tris=%u fallback=none",
 		(map_scope == 2) ? "multiplayer" : "campaign",
 		ha ? ha->recipe_version : 15u,
 		(target_tier >= 0 && target_tier < 4) ? k_tier_names[target_tier] : "near",
@@ -10479,29 +10522,105 @@ static const float k_sniper_node_inv[4][3][4] = {
 	  { 0.0f, 0.0f, 1.0f, -0.0262140f } }
 };
 
+#define RTM_FP_MAX_NODES 7
+
+enum
+{
+	RTM_FP_SOURCE_AUTO   = 0, /* default: study ONLY when HALO_HANDOFF_STUDY_DIR explicitly set, else retail_procedural */
+	RTM_FP_SOURCE_RETAIL = 1, /* force native retail_procedural from collected .map buffers */
+	RTM_FP_SOURCE_STUDY  = 2  /* force study_oracle (fail cleanly to stock retail if missing) */
+};
+
+struct rtm_fp_retail_part_accum
+{
+	uint32_t  node_mask;
+	float    *pos;
+	float    *nrm;
+	float    *uv;
+	uint16_t *nodes2;
+	float    *weights2;
+	uint32_t *tris;
+	uint32_t  vcount;
+	uint32_t  tcount;
+	uint32_t  vcap;
+	uint32_t  tcap;
+	uint16_t  material_id;
+};
+
+struct rtm_fp_node_slot
+{
+	int                                   seen;
+	int                                   upgraded;
+	int                                   node_index;
+	uint32_t                              mesh_id;
+	int                                   recipe_id;
+	int                                   quality;
+	uint32_t                              old_tris;
+	const struct rt_handoff_asset_record *ha;
+	int                                   part_present[2];
+	uint16_t                              part_mat_id[2];
+	int                                   part_opaque[2];
+	struct rtm_subpart_d                 *extra_subparts;
+	uint32_t                              extra_count;
+};
+
+struct rtm_fp_weapon_cache
+{
+	int                             built;
+	int                             ok;
+	int                             quality;
+	int                             used_study;
+	struct rt_refine_mesh           mesh;
+	struct rt_recipe_surface_meta   meta;
+	struct rtm_fp_retail_part_accum parts[2];
+	struct rtm_fp_node_slot         slots[RTM_FP_MAX_NODES];
+};
+
 static struct
 {
-	int                           pistol_tried;
-	int                           pistol_ok;
-	int                           pistol_quality;
-	struct rt_refine_mesh         pistol_mesh;
-	struct rt_recipe_surface_meta pistol_meta;
-	struct rt_pistol_r42_result   pistol_res;
-
-	int                           sniper_tried;
-	int                           sniper_ok;
-	int                           sniper_quality;
-	struct rt_refine_mesh         sniper_mesh;
-	struct rt_recipe_surface_meta sniper_meta;
-	struct rt_sniper_r9_result    sniper_res;
+	struct rtm_fp_weapon_cache  pistol;
+	struct rt_pistol_r42_result pistol_res;
+	struct rtm_fp_weapon_cache  sniper;
+	struct rt_sniper_r9_result  sniper_res;
 } g_fp_cache;
+
+static void rtm_fp_retail_part_free(struct rtm_fp_retail_part_accum *pa)
+{
+	if (!pa) return;
+	free(pa->pos);
+	free(pa->nrm);
+	free(pa->uv);
+	free(pa->nodes2);
+	free(pa->weights2);
+	free(pa->tris);
+	memset(pa, 0, sizeof(*pa));
+}
+
+static void rtm_fp_slot_free(struct rtm_fp_node_slot *sl)
+{
+	if (!sl) return;
+	for (uint32_t i = 0u; i < sl->extra_count; i++)
+		rtm_subpart_free(&sl->extra_subparts[i]);
+	free(sl->extra_subparts);
+	memset(sl, 0, sizeof(*sl));
+}
+
+static void rtm_fp_weapon_cache_free(struct rtm_fp_weapon_cache *wc)
+{
+	if (!wc) return;
+	rt_refine_mesh_free(&wc->mesh);
+	rt_recipe_surface_meta_free(&wc->meta);
+	rtm_fp_retail_part_free(&wc->parts[0]);
+	rtm_fp_retail_part_free(&wc->parts[1]);
+	for (int i = 0; i < RTM_FP_MAX_NODES; i++)
+		rtm_fp_slot_free(&wc->slots[i]);
+	memset(wc, 0, sizeof(*wc));
+}
 
 static void rtm_fp_cache_reset(void)
 {
-	rt_refine_mesh_free(&g_fp_cache.pistol_mesh);
-	rt_recipe_surface_meta_free(&g_fp_cache.pistol_meta);
-	rt_refine_mesh_free(&g_fp_cache.sniper_mesh);
-	rt_recipe_surface_meta_free(&g_fp_cache.sniper_meta);
+	rtm_fp_weapon_cache_free(&g_fp_cache.pistol);
+	rtm_fp_weapon_cache_free(&g_fp_cache.sniper);
 	memset(&g_fp_cache, 0, sizeof(g_fp_cache));
 }
 
@@ -10517,6 +10636,19 @@ static int rtm_fp_selected_quality(const struct rt_handoff_asset_record *ha)
 	if (ha && ha->quality_policy == RT_HANDOFF_QUALITY_FIXED_COMPACT)
 		return RT_RECIPE_QUALITY_COMPACT;
 	return RT_RECIPE_QUALITY_NEAR;
+}
+
+static int rtm_fp_source_mode(void)
+{
+	const char *env = getenv("HALO_FP_SOURCE");
+	if (env && env[0])
+	{
+		if (rtm_str_contains_ci(env, "retail"))
+			return RTM_FP_SOURCE_RETAIL;
+		if (rtm_str_contains_ci(env, "study"))
+			return RTM_FP_SOURCE_STUDY;
+	}
+	return RTM_FP_SOURCE_AUTO;
 }
 
 static int rtm_fp_dir_has_meshes(const char *dir)
@@ -10535,14 +10667,25 @@ static int rtm_fp_dir_has_meshes(const char *dir)
 	return 1;
 }
 
+/* Study meshes are explicit developer oracle references ONLY.
+ * Default clean-install behavior (HALO_HANDOFF_STUDY_DIR unset, HALO_FP_SOURCE=auto)
+ * returns 0 so the native C11 retail-only builder runs 100% from retail .map buffers.
+ * Never silently pick up sibling checkouts or HOME installations unless explicitly
+ * opted in via HALO_HANDOFF_STUDY_DIR, HALO_FP_ALLOW_STUDY_CACHE=1, or HALO_FP_SOURCE=study. */
 static int rtm_fp_find_study_dir(int is_pistol, int quality, char *out_dir, size_t cap)
 {
 	const char *qname = (quality == RT_RECIPE_QUALITY_COMPACT) ? "compact" : "near";
 	const char *sub_ar = is_pistol ? "pistol-r25/opt42" : "sniper-study/opt";
 	const char *sub_ho = is_pistol ? "pistol-r42" : "sniper-r9";
+	int mode = rtm_fp_source_mode();
 	const char *env_dir = getenv("HALO_HANDOFF_STUDY_DIR");
-	const char *data_root = getenv("HALO_DATA_ROOT");
-	const char *home = getenv("HOME");
+	const char *allow_cache = getenv("HALO_FP_ALLOW_STUDY_CACHE");
+	int allow_fallback_dirs = (mode == RTM_FP_SOURCE_STUDY) ||
+		(allow_cache && strcmp(allow_cache, "1") == 0);
+
+	out_dir[0] = '\0';
+	if (mode == RTM_FP_SOURCE_RETAIL)
+		return 0;
 
 	if (env_dir && env_dir[0])
 	{
@@ -10550,7 +10693,20 @@ static int rtm_fp_find_study_dir(int is_pistol, int quality, char *out_dir, size
 		if (rtm_fp_dir_has_meshes(out_dir)) return 1;
 		snprintf(out_dir, cap, "%s/%s/%s", env_dir, sub_ho, qname);
 		if (rtm_fp_dir_has_meshes(out_dir)) return 1;
+		snprintf(out_dir, cap, "%s/%s", env_dir, qname);
+		if (rtm_fp_dir_has_meshes(out_dir)) return 1;
+		snprintf(out_dir, cap, "%s", env_dir);
+		if (rtm_fp_dir_has_meshes(out_dir)) return 1;
 	}
+
+	if (!allow_fallback_dirs)
+	{
+		out_dir[0] = '\0';
+		return 0;
+	}
+
+	const char *data_root = getenv("HALO_DATA_ROOT");
+	const char *home = getenv("HOME");
 	if (data_root && data_root[0])
 	{
 		snprintf(out_dir, cap, "%s/handoff/%s/%s", data_root, sub_ho, qname);
@@ -10645,7 +10801,118 @@ static void rtm_fp_xform_vec(const float m[3][4], const float v[3], int is_point
 	out[0] = x; out[1] = y; out[2] = z;
 }
 
-/* Append all triangles from cached bind-space study mesh matching (node_index, part_id),
+/* Exact orthonormal rigid inverse of m (bind -> node-local): maps node-local -> bind space
+ * via R^T * (p - t) for points and R^T * n (renormalized) for unit vectors. */
+static void rtm_fp_unxform_vec(const float m[3][4], const float v[3], int is_point, float out[3])
+{
+	float vx = is_point ? (v[0] - m[0][3]) : v[0];
+	float vy = is_point ? (v[1] - m[1][3]) : v[1];
+	float vz = is_point ? (v[2] - m[2][3]) : v[2];
+	float x = m[0][0] * vx + m[1][0] * vy + m[2][0] * vz;
+	float y = m[0][1] * vx + m[1][1] * vy + m[2][1] * vz;
+	float z = m[0][2] * vx + m[1][2] * vy + m[2][2] * vz;
+	if (!is_point)
+	{
+		float len = sqrtf(x * x + y * y + z * z);
+		if (len > 1e-7f) { x /= len; y /= len; z /= len; }
+	}
+	out[0] = x; out[1] = y; out[2] = z;
+}
+
+static int rtm_fp_retail_part_append_node(
+	struct rtm_fp_retail_part_accum *pa,
+	const struct rtm_subpart_d *sp,
+	int node_index,
+	uint16_t runtime_mat_id,
+	const float inv_mat[3][4])
+{
+	if (!pa || !sp || node_index < 0 || node_index >= RTM_FP_MAX_NODES)
+		return 0;
+	if ((pa->node_mask & (1u << (uint32_t)node_index)) != 0u)
+		return 1;
+
+	uint32_t need_v = pa->vcount + sp->vcount;
+	uint32_t need_t = pa->tcount + sp->tcount;
+	if (need_v > pa->vcap)
+	{
+		uint32_t ncap = pa->vcap ? pa->vcap * 2u : 256u;
+		while (ncap < need_v) ncap *= 2u;
+		float *npos = (float *)realloc(pa->pos, (size_t)ncap * 3u * sizeof(float));
+		float *nnrm = (float *)realloc(pa->nrm, (size_t)ncap * 3u * sizeof(float));
+		float *nuv  = (float *)realloc(pa->uv, (size_t)ncap * 2u * sizeof(float));
+		uint16_t *nnd = (uint16_t *)realloc(pa->nodes2, (size_t)ncap * 2u * sizeof(uint16_t));
+		float *nwt  = (float *)realloc(pa->weights2, (size_t)ncap * 2u * sizeof(float));
+		if (npos) pa->pos = npos;
+		if (nnrm) pa->nrm = nnrm;
+		if (nuv)  pa->uv = nuv;
+		if (nnd)  pa->nodes2 = nnd;
+		if (nwt)  pa->weights2 = nwt;
+		if (!npos || !nnrm || !nuv || !nnd || !nwt)
+			return 0;
+		pa->vcap = ncap;
+	}
+	if (need_t > pa->tcap)
+	{
+		uint32_t ncap = pa->tcap ? pa->tcap * 2u : 256u;
+		while (ncap < need_t) ncap *= 2u;
+		uint32_t *ntris = (uint32_t *)realloc(pa->tris, (size_t)ncap * 3u * sizeof(uint32_t));
+		if (!ntris)
+			return 0;
+		pa->tris = ntris;
+		pa->tcap = ncap;
+	}
+
+	uint32_t vbase = pa->vcount;
+	uint32_t tbase = pa->tcount;
+	for (uint32_t i = 0u; i < sp->vcount; i++)
+	{
+		float lp[3] = { (float)sp->verts[i].p[0], (float)sp->verts[i].p[1], (float)sp->verts[i].p[2] };
+		float ln[3] = { (float)sp->verts[i].n[0], (float)sp->verts[i].n[1], (float)sp->verts[i].n[2] };
+		uint32_t dst_v = vbase + i;
+		rtm_fp_unxform_vec(inv_mat, lp, 1, pa->pos + 3u * dst_v);
+		rtm_fp_unxform_vec(inv_mat, ln, 0, pa->nrm + 3u * dst_v);
+		pa->uv[2u * dst_v + 0u] = (float)sp->verts[i].uv[0];
+		pa->uv[2u * dst_v + 1u] = (float)sp->verts[i].uv[1];
+		pa->nodes2[2u * dst_v + 0u] = (uint16_t)node_index;
+		pa->nodes2[2u * dst_v + 1u] = 0u;
+		pa->weights2[2u * dst_v + 0u] = 1.0f;
+		pa->weights2[2u * dst_v + 1u] = 0.0f;
+	}
+	for (uint32_t t = 0u; t < sp->tcount; t++)
+	{
+		uint32_t dst_t = tbase + t;
+		pa->tris[3u * dst_t + 0u] = vbase + sp->tris[3u * t + 0u];
+		pa->tris[3u * dst_t + 1u] = vbase + sp->tris[3u * t + 1u];
+		pa->tris[3u * dst_t + 2u] = vbase + sp->tris[3u * t + 2u];
+	}
+	pa->vcount = need_v;
+	pa->tcount = need_t;
+	if (pa->material_id == 0u)
+		pa->material_id = runtime_mat_id;
+	pa->node_mask |= (1u << (uint32_t)node_index);
+	return 1;
+}
+
+static int rtm_fp_retail_parts_complete(const struct rtm_fp_weapon_cache *wc, int is_pistol)
+{
+	if (is_pistol)
+	{
+		/* Part 0: nodes 0,1,2,3,4,6 (0x5F); Part 1: nodes 0,1,2 (0x07). */
+		return ((wc->parts[0].node_mask & 0x5Fu) == 0x5Fu &&
+		        (wc->parts[1].node_mask & 0x07u) == 0x07u &&
+		        wc->parts[0].vcount == RT_RECIPE_PISTOL_R42_RETAIL_PART0_VERTS &&
+		        wc->parts[0].tcount == RT_RECIPE_PISTOL_R42_RETAIL_PART0_TRIS &&
+		        wc->parts[1].vcount == RT_RECIPE_PISTOL_R42_RETAIL_PART1_VERTS &&
+		        wc->parts[1].tcount == RT_RECIPE_PISTOL_R42_RETAIL_PART1_TRIS) ? 1 : 0;
+	}
+	/* Sniper Part 0: nodes 0,1,2,3 (0x0F); Part 1 (retail part 2): nodes 0,1 (0x03). */
+	return ((wc->parts[0].node_mask & 0x0Fu) == 0x0Fu &&
+	        (wc->parts[1].node_mask & 0x03u) == 0x03u &&
+	        wc->parts[0].tcount == RT_RECIPE_SNIPER_R9_RETAIL_PART0_TRIS &&
+	        wc->parts[1].tcount == RT_RECIPE_SNIPER_R9_RETAIL_PART2_TRIS) ? 1 : 0;
+}
+
+/* Append all triangles from cached bind-space mesh matching (node_index, part_id),
  * transforming into node-local space using inv_mat and stamping runtime material_id. */
 static int rtm_fp_append_node_part_from_cache(
 	const struct rt_refine_mesh *src,
@@ -10735,72 +11002,264 @@ static int rtm_fp_append_node_part_from_cache(
 	return ok;
 }
 
-static int rtm_fp_ensure_pistol_study_cache(int quality)
+/* Returns: 1 = cache ready, 0 = failed/unavailable, -1 = waiting for remaining retail nodes. */
+static int rtm_fp_ensure_weapon_cache(int is_pistol, int quality, const char **out_fallback_reason)
 {
-	if (g_fp_cache.pistol_tried && g_fp_cache.pistol_quality == quality)
-		return g_fp_cache.pistol_ok;
+	struct rtm_fp_weapon_cache *wc = is_pistol ? &g_fp_cache.pistol : &g_fp_cache.sniper;
+	if (out_fallback_reason) *out_fallback_reason = "none";
 
-	rt_refine_mesh_free(&g_fp_cache.pistol_mesh);
-	rt_recipe_surface_meta_free(&g_fp_cache.pistol_meta);
-	memset(&g_fp_cache.pistol_res, 0, sizeof(g_fp_cache.pistol_res));
-	g_fp_cache.pistol_tried = 1;
-	g_fp_cache.pistol_ok = 0;
-	g_fp_cache.pistol_quality = quality;
+	if (wc->built && wc->quality == quality)
+	{
+		if (!wc->ok && out_fallback_reason)
+			*out_fallback_reason = "recipe_build_failed";
+		return wc->ok;
+	}
 
 	char study_dir[512];
-	if (!rtm_fp_find_study_dir(1, quality, study_dir, sizeof(study_dir)))
+	int have_study = rtm_fp_find_study_dir(is_pistol, quality, study_dir, sizeof(study_dir));
+	int src_mode = rtm_fp_source_mode();
+
+	if (src_mode == RTM_FP_SOURCE_STUDY && !have_study)
+	{
+		if (out_fallback_reason) *out_fallback_reason = "study_dir_missing";
 		return 0;
+	}
 
-	struct rt_pistol_r42_input pin;
-	memset(&pin, 0, sizeof(pin));
-	pin.parts[0].vcount = RT_RECIPE_PISTOL_R42_RETAIL_PART0_VERTS;
-	pin.parts[0].tcount = RT_RECIPE_PISTOL_R42_RETAIL_PART0_TRIS;
-	pin.parts[0].has_canonical_uv_sha256 = 1;
-	memcpy(pin.parts[0].canonical_uv_sha256, k_pistol_whole_uv_sha256[0], 32u);
-	pin.parts[1].vcount = RT_RECIPE_PISTOL_R42_RETAIL_PART1_VERTS;
-	pin.parts[1].tcount = RT_RECIPE_PISTOL_R42_RETAIL_PART1_TRIS;
-	pin.parts[1].has_canonical_uv_sha256 = 1;
-	memcpy(pin.parts[1].canonical_uv_sha256, k_pistol_whole_uv_sha256[1], 32u);
-	pin.study_tier_dir = study_dir;
-	pin.winding_mode = RT_REFINE_WINDING_CCW;
+	if (!have_study)
+	{
+		if (!rtm_fp_retail_parts_complete(wc, is_pistol))
+		{
+			if (out_fallback_reason) *out_fallback_reason = "deferred_waiting_nodes";
+			return -1;
+		}
+	}
 
-	g_fp_cache.pistol_ok = rt_recipe_pistol_r42_build(
-		&pin, quality, &g_fp_cache.pistol_mesh, &g_fp_cache.pistol_meta, &g_fp_cache.pistol_res);
-	return g_fp_cache.pistol_ok;
+	rt_refine_mesh_free(&wc->mesh);
+	rt_recipe_surface_meta_free(&wc->meta);
+	wc->built = 1;
+	wc->ok = 0;
+	wc->quality = quality;
+	wc->used_study = have_study ? 1 : 0;
+
+	if (is_pistol)
+	{
+		memset(&g_fp_cache.pistol_res, 0, sizeof(g_fp_cache.pistol_res));
+		struct rt_pistol_r42_input pin;
+		memset(&pin, 0, sizeof(pin));
+		for (int pk = 0; pk < 2; pk++)
+		{
+			struct rt_recipe_retail_part *dst = &pin.parts[pk];
+			const struct rtm_fp_retail_part_accum *acc = &wc->parts[pk];
+			if (!have_study)
+			{
+				dst->pos = acc->pos;
+				dst->nrm = acc->nrm;
+				dst->uv = acc->uv;
+				dst->nodes2 = acc->nodes2;
+				dst->weights2 = acc->weights2;
+				dst->tris = acc->tris;
+				dst->vcount = acc->vcount;
+				dst->tcount = acc->tcount;
+				dst->material_id = acc->material_id;
+				dst->recover_xbox_snorm16 = 1;
+			}
+			else
+			{
+				dst->vcount = (pk == 0) ? RT_RECIPE_PISTOL_R42_RETAIL_PART0_VERTS : RT_RECIPE_PISTOL_R42_RETAIL_PART1_VERTS;
+				dst->tcount = (pk == 0) ? RT_RECIPE_PISTOL_R42_RETAIL_PART0_TRIS : RT_RECIPE_PISTOL_R42_RETAIL_PART1_TRIS;
+			}
+			/* Every node-part already passed cryptographic per-node UV SHA-256 verification. */
+			dst->has_canonical_uv_sha256 = 1;
+			memcpy(dst->canonical_uv_sha256, k_pistol_whole_uv_sha256[pk], 32u);
+		}
+		pin.study_tier_dir = have_study ? study_dir : NULL;
+		pin.winding_mode = RT_REFINE_WINDING_CCW;
+		wc->ok = rt_recipe_pistol_r42_build(
+			&pin, quality, &wc->mesh, &wc->meta, &g_fp_cache.pistol_res);
+	}
+	else
+	{
+		memset(&g_fp_cache.sniper_res, 0, sizeof(g_fp_cache.sniper_res));
+		struct rt_sniper_r9_input sinp;
+		memset(&sinp, 0, sizeof(sinp));
+		for (int pk = 0; pk < 2; pk++)
+		{
+			struct rt_recipe_retail_part *dst = (pk == 0) ? &sinp.retail_part0 : &sinp.retail_part2;
+			const struct rtm_fp_retail_part_accum *acc = &wc->parts[pk];
+			if (!have_study)
+			{
+				dst->pos = acc->pos;
+				dst->nrm = acc->nrm;
+				dst->uv = acc->uv;
+				dst->nodes2 = acc->nodes2;
+				dst->weights2 = acc->weights2;
+				dst->tris = acc->tris;
+				dst->vcount = acc->vcount;
+				dst->tcount = acc->tcount;
+				dst->material_id = acc->material_id;
+				dst->recover_xbox_snorm16 = 1;
+			}
+			else
+			{
+				dst->vcount = (pk == 0) ? 1952u : 292u;
+				dst->tcount = (pk == 0) ? RT_RECIPE_SNIPER_R9_RETAIL_PART0_TRIS : RT_RECIPE_SNIPER_R9_RETAIL_PART2_TRIS;
+			}
+			dst->has_canonical_uv_sha256 = 1;
+			memcpy(dst->canonical_uv_sha256, k_sniper_whole_uv_sha256[pk], 32u);
+		}
+		sinp.study_tier_dir = have_study ? study_dir : NULL;
+		sinp.winding_mode = RT_REFINE_WINDING_CCW;
+		wc->ok = rt_recipe_sniper_r9_build(
+			&sinp, quality, &wc->mesh, &wc->meta, &g_fp_cache.sniper_res);
+	}
+
+	if (!wc->ok && out_fallback_reason)
+		*out_fallback_reason = "recipe_build_failed";
+	return wc->ok;
 }
 
-static int rtm_fp_ensure_sniper_study_cache(int quality)
+static int rtm_fp_emit_upgrade_from_slot(
+	struct rtm_fp_weapon_cache *wc,
+	int is_pistol,
+	struct rtm_fp_node_slot *sl,
+	struct rt_refine_upgrade *out)
 {
-	if (g_fp_cache.sniper_tried && g_fp_cache.sniper_quality == quality)
-		return g_fp_cache.sniper_ok;
-
-	rt_refine_mesh_free(&g_fp_cache.sniper_mesh);
-	rt_recipe_surface_meta_free(&g_fp_cache.sniper_meta);
-	memset(&g_fp_cache.sniper_res, 0, sizeof(g_fp_cache.sniper_res));
-	g_fp_cache.sniper_tried = 1;
-	g_fp_cache.sniper_ok = 0;
-	g_fp_cache.sniper_quality = quality;
-
-	char study_dir[512];
-	if (!rtm_fp_find_study_dir(0, quality, study_dir, sizeof(study_dir)))
+	if (!wc || !wc->built || !wc->ok || !sl || !sl->seen || !out)
 		return 0;
 
-	struct rt_sniper_r9_input sinp;
-	memset(&sinp, 0, sizeof(sinp));
-	sinp.retail_part0.vcount = 1952u;
-	sinp.retail_part0.tcount = RT_RECIPE_SNIPER_R9_RETAIL_PART0_TRIS;
-	sinp.retail_part0.has_canonical_uv_sha256 = 1;
-	memcpy(sinp.retail_part0.canonical_uv_sha256, k_sniper_whole_uv_sha256[0], 32u);
-	sinp.retail_part2.vcount = 292u;
-	sinp.retail_part2.tcount = RT_RECIPE_SNIPER_R9_RETAIL_PART2_TRIS;
-	sinp.retail_part2.has_canonical_uv_sha256 = 1;
-	memcpy(sinp.retail_part2.canonical_uv_sha256, k_sniper_whole_uv_sha256[1], 32u);
-	sinp.study_tier_dir = study_dir;
-	sinp.winding_mode = RT_REFINE_WINDING_CCW;
+	int nd = sl->node_index;
+	const float (*inv_mat)[4] = is_pistol ? k_pistol_node_inv[nd] : k_sniper_node_inv[nd];
 
-	g_fp_cache.sniper_ok = rt_recipe_sniper_r9_build(
-		&sinp, quality, &g_fp_cache.sniper_mesh, &g_fp_cache.sniper_meta, &g_fp_cache.sniper_res);
-	return g_fp_cache.sniper_ok;
+	memset(out, 0, sizeof(*out));
+	rt_refine_mesh_init(&out->mesh);
+	out->mesh_id = sl->mesh_id;
+	out->recipe_id = sl->recipe_id;
+	out->recipe_name = is_pistol ? "pistol_r42" : "sniper_r9";
+	out->lod = (sl->quality == RT_RECIPE_QUALITY_COMPACT) ? (int)RT_HANDOFF_TIER_COMPACT : 0;
+	out->node_index = nd;
+	out->skinned = 0;
+	out->old_tris = sl->old_tris;
+	out->min_area_ratio = 1.0;
+
+	uint32_t replaced_batches = 0u;
+	uint32_t replaced_tris = 0u;
+	for (int dst_pass = 0; dst_pass < 2; dst_pass++)
+	{
+		int want_opaque = (dst_pass == 0);
+		for (int pk = 0; pk < 2; pk++)
+		{
+			if (!sl->part_present[pk] || sl->part_opaque[pk] != want_opaque)
+				continue;
+			uint32_t btris = 0u;
+			if (!rtm_fp_append_node_part_from_cache(&wc->mesh, &wc->meta, nd,
+					(uint16_t)pk, sl->part_mat_id[pk], inv_mat, &out->mesh, &btris))
+			{
+				rt_refine_upgrade_free(out);
+				return 0;
+			}
+			if (btris > 0u)
+			{
+				replaced_batches++;
+				replaced_tris += btris;
+			}
+		}
+		for (uint32_t ei = 0u; ei < sl->extra_count; ei++)
+		{
+			if (sl->extra_subparts[ei].is_opaque != want_opaque)
+				continue;
+			if (!rtm_append_subpart_to_mesh(&out->mesh, &sl->extra_subparts[ei], RT_REFINE_WINDING_CCW))
+			{
+				rt_refine_upgrade_free(out);
+				return 0;
+			}
+		}
+		if (dst_pass == 0)
+			out->opaque_count = out->mesh.tcount;
+	}
+
+	if (out->mesh.tcount == 0u || replaced_tris == 0u)
+	{
+		rt_refine_upgrade_free(out);
+		return 0;
+	}
+
+	out->new_tris = out->mesh.tcount;
+	sl->upgraded = 1;
+	snprintf(out->refine_log, sizeof(out->refine_log),
+		"rt_refine: tag=%s variant=first_person provider=%s v%u tier=%s source=%s node=%d match=1 batches=%u rigid_tris=%u skinned_tris=0 fallback=none",
+		sl->ha ? sl->ha->tag_path : (is_pistol ? "weapons/pistol/fp/fp" : "weapons/sniper rifle/fp/fp"),
+		is_pistol ? "pistol_r42" : "sniper_r9",
+		sl->ha ? sl->ha->recipe_version : (is_pistol ? 42u : 9u),
+		(sl->quality == RT_RECIPE_QUALITY_COMPACT) ? "compact" : "near",
+		wc->used_study ? "study_oracle" : "retail_procedural",
+		nd, replaced_batches, out->mesh.tcount);
+	return 1;
+}
+
+static int rtm_fp_has_pending_slots(void)
+{
+	struct rtm_fp_weapon_cache *wcs[2] = { &g_fp_cache.pistol, &g_fp_cache.sniper };
+	for (int wi = 0; wi < 2; wi++)
+	{
+		if (!wcs[wi]->built || !wcs[wi]->ok)
+			continue;
+		for (int nd = 0; nd < RTM_FP_MAX_NODES; nd++)
+			if (wcs[wi]->slots[nd].seen && !wcs[wi]->slots[nd].upgraded)
+				return 1;
+	}
+	return 0;
+}
+
+static int rtm_fp_drain_pending_upgrades(
+	struct rt_refine_upgrade *out_upgrades,
+	int *io_count,
+	int max_count)
+{
+	if (!out_upgrades || !io_count)
+		return 0;
+	struct rtm_fp_weapon_cache *wcs[2] = { &g_fp_cache.pistol, &g_fp_cache.sniper };
+	int is_pistols[2] = { 1, 0 };
+	int added = 0;
+
+	for (int wi = 0; wi < 2 && *io_count < max_count; wi++)
+	{
+		if (!wcs[wi]->built || !wcs[wi]->ok)
+			continue;
+		for (int nd = 0; nd < RTM_FP_MAX_NODES && *io_count < max_count; nd++)
+		{
+			struct rtm_fp_node_slot *sl = &wcs[wi]->slots[nd];
+			if (!sl->seen || sl->upgraded)
+				continue;
+			if (rtm_fp_emit_upgrade_from_slot(wcs[wi], is_pistols[wi], sl, &out_upgrades[*io_count]))
+			{
+				(*io_count)++;
+				added++;
+			}
+			else
+			{
+				sl->upgraded = 1;
+			}
+		}
+	}
+	return added;
+}
+
+static void rtm_fp_log_fallback(
+	const struct rt_handoff_asset_record *ha,
+	int is_pistol,
+	int quality,
+	int nd,
+	const char *reason,
+	struct rt_refine_upgrade *out)
+{
+	if (!out) return;
+	snprintf(out->refine_log, sizeof(out->refine_log),
+		"rt_refine: tag=%s variant=first_person provider=%s v%u tier=%s source=retail_stock node=%d match=0 batches=0 rigid_tris=0 skinned_tris=0 fallback=%s",
+		ha ? ha->tag_path : (is_pistol ? "weapons/pistol/fp/fp" : "weapons/sniper rifle/fp/fp"),
+		is_pistol ? "pistol_r42" : "sniper_r9",
+		ha ? ha->recipe_version : (is_pistol ? 42u : 9u),
+		(quality == RT_RECIPE_QUALITY_COMPACT) ? "compact" : "near",
+		nd, reason ? reason : "retail_mismatch");
 }
 
 /* Native provider dispatch for authored FP weapons (RT_HANDOFF_RECIPE_PISTOL_R42 v42
@@ -10817,25 +11276,41 @@ static int rtm_build_authored_fp_weapon_node(
 	int is_sniper = (ha->recipe_kind == RT_HANDOFF_RECIPE_SNIPER_R9);
 	if (!is_pistol && !is_sniper)
 		return 0;
+	int quality = rtm_fp_selected_quality(ha);
 	if (!in->has_mesh_meta || in->node_index < 0 || !in->is_fp_model)
+	{
+		rtm_fp_log_fallback(ha, is_pistol, quality, in->has_mesh_meta ? in->node_index : -1, "missing_fp_meta", out);
 		return 0;
+	}
 
 	int nd = in->node_index;
 	if (is_pistol)
 	{
 		/* Pistol R42 replaces nodes 0,1,2,3,4,6 only; node 5 (frame bullet) stays retail. */
-		if (nd < 0 || nd > 6 || nd == RT_RECIPE_PISTOL_R42_BULLET_NODE)
+		if (nd == RT_RECIPE_PISTOL_R42_BULLET_NODE)
+		{
+			rtm_fp_log_fallback(ha, is_pistol, quality, nd, "bullet_node_retail", out);
 			return 0;
+		}
+		if (nd < 0 || nd > 6)
+		{
+			rtm_fp_log_fallback(ha, is_pistol, quality, nd, "invalid_node", out);
+			return 0;
+		}
 	}
 	else
 	{
 		if (nd < 0 || nd >= 4)
+		{
+			rtm_fp_log_fallback(ha, is_pistol, quality, nd, "invalid_node", out);
 			return 0;
+		}
 	}
 
 	/* Classify & cryptographically verify incoming retail subparts on this node */
 	int part_entry_idx[2] = { -1, -1 };
 	uint16_t part_mat_id[2] = { 0u, 0u };
+	int part_opaque[2] = { 1, 1 };
 	for (uint32_t ei = 0u; ei < entry_count; ei++)
 	{
 		const char *sname = in->material_name_fn ? in->material_name_fn((uint32_t)entries[ei].mat_id, in->material_name_user) : "";
@@ -10846,11 +11321,13 @@ static int rtm_build_authored_fp_weapon_node(
 			{
 				part_entry_idx[0] = (int)ei;
 				part_mat_id[0] = entries[ei].mat_id;
+				part_opaque[0] = entries[ei].dst_opaque;
 			}
 			else if (rtm_str_contains_ci(sname, "pistol/fp/shaders/black") || rtm_str_contains_ci(sname, "pistol\\fp\\shaders\\black"))
 			{
 				part_entry_idx[1] = (int)ei;
 				part_mat_id[1] = entries[ei].mat_id;
+				part_opaque[1] = entries[ei].dst_opaque;
 			}
 		}
 		else
@@ -10859,115 +11336,138 @@ static int rtm_build_authored_fp_weapon_node(
 			{
 				part_entry_idx[0] = (int)ei;
 				part_mat_id[0] = entries[ei].mat_id;
+				part_opaque[0] = entries[ei].dst_opaque;
 			}
 			else if (rtm_str_contains_ci(sname, "sniper rifle grip"))
 			{
 				part_entry_idx[1] = (int)ei;
 				part_mat_id[1] = entries[ei].mat_id;
+				part_opaque[1] = entries[ei].dst_opaque;
 			}
 		}
 	}
 	if (part_entry_idx[0] < 0 && part_entry_idx[1] < 0)
+	{
+		rtm_fp_log_fallback(ha, is_pistol, quality, nd, "no_matched_subpart", out);
 		return 0;
+	}
 
-	/* Verify per-node cryptographic canonical UV SHA-256 on every matched subpart */
+	/* Verify per-node cryptographic canonical UV SHA-256 on every matched subpart
+	 * before accumulating any vertices/triangles into the bind-space collector. */
+	struct rtm_subpart_d verified_sp[2];
+	memset(verified_sp, 0, sizeof(verified_sp));
 	for (int pk = 0; pk < 2; pk++)
 	{
 		if (part_entry_idx[pk] < 0) continue;
 		const struct rtm_subpart_entry *e = &entries[part_entry_idx[pk]];
-		struct rtm_subpart_d sp;
-		if (!rtm_extract_subpart_range(in, e->tb, e->te, e->mat_id, e->dst_opaque, &sp))
+		if (!rtm_extract_subpart_range(in, e->tb, e->te, e->mat_id, e->dst_opaque, &verified_sp[pk]))
+		{
+			rtm_subpart_free(&verified_sp[0]);
+			rtm_subpart_free(&verified_sp[1]);
+			rtm_fp_log_fallback(ha, is_pistol, quality, nd, "extract_failed", out);
 			return 0;
+		}
 		int fp_ok = is_pistol
-			? rtm_fp_verify_subpart_sha(&sp, k_pistol_r42_node_fps,
+			? rtm_fp_verify_subpart_sha(&verified_sp[pk], k_pistol_r42_node_fps,
 				sizeof(k_pistol_r42_node_fps) / sizeof(k_pistol_r42_node_fps[0]), nd, (uint16_t)pk)
-			: rtm_fp_verify_subpart_sha(&sp, k_sniper_r9_node_fps,
+			: rtm_fp_verify_subpart_sha(&verified_sp[pk], k_sniper_r9_node_fps,
 				sizeof(k_sniper_r9_node_fps) / sizeof(k_sniper_r9_node_fps[0]), nd, (uint16_t)pk);
-		rtm_subpart_free(&sp);
 		if (!fp_ok)
+		{
+			rtm_subpart_free(&verified_sp[0]);
+			rtm_subpart_free(&verified_sp[1]);
+			rtm_fp_log_fallback(ha, is_pistol, quality, nd, "retail_mismatch", out);
 			return 0;
+		}
 	}
 
-	int quality = rtm_fp_selected_quality(ha);
-	int have_study = is_pistol
-		? rtm_fp_ensure_pistol_study_cache(quality)
-		: rtm_fp_ensure_sniper_study_cache(quality);
-	if (!have_study)
-		return 0;
-
-	const struct rt_refine_mesh *src_mesh = is_pistol ? &g_fp_cache.pistol_mesh : &g_fp_cache.sniper_mesh;
-	const struct rt_recipe_surface_meta *src_meta = is_pistol ? &g_fp_cache.pistol_meta : &g_fp_cache.sniper_meta;
+	struct rtm_fp_weapon_cache *wc = is_pistol ? &g_fp_cache.pistol : &g_fp_cache.sniper;
 	const float (*inv_mat)[4] = is_pistol ? k_pistol_node_inv[nd] : k_sniper_node_inv[nd];
 
-	uint32_t replaced_batches = 0u;
-	uint32_t replaced_tris = 0u;
-	for (int dst_pass = 0; dst_pass < 2; dst_pass++)
+	/* Accumulate validated retail geometry back into canonical bind space */
+	for (int pk = 0; pk < 2; pk++)
 	{
-		int want_opaque = (dst_pass == 0);
+		if (part_entry_idx[pk] < 0) continue;
+		if (!rtm_fp_retail_part_append_node(&wc->parts[pk], &verified_sp[pk], nd, part_mat_id[pk], inv_mat))
+		{
+			rtm_subpart_free(&verified_sp[0]);
+			rtm_subpart_free(&verified_sp[1]);
+			rtm_fp_log_fallback(ha, is_pistol, quality, nd, "accum_oom", out);
+			return 0;
+		}
+	}
+	rtm_subpart_free(&verified_sp[0]);
+	rtm_subpart_free(&verified_sp[1]);
+
+	/* Record this rigid node slot (preserving any non-replaced subparts such as
+	 * Sniper decals / live waveform display for retroactive or immediate emission). */
+	struct rtm_fp_node_slot *sl = &wc->slots[nd];
+	rtm_fp_slot_free(sl);
+	sl->seen = 1;
+	sl->upgraded = 0;
+	sl->node_index = nd;
+	sl->mesh_id = in->mesh_id;
+	sl->recipe_id = is_pistol ? RT_RECIPE_FP_PISTOL : RT_RECIPE_FP_SNIPER;
+	sl->quality = quality;
+	sl->old_tris = in->triangle_count;
+	sl->ha = ha;
+	for (int pk = 0; pk < 2; pk++)
+	{
+		sl->part_present[pk] = (part_entry_idx[pk] >= 0) ? 1 : 0;
+		sl->part_mat_id[pk] = part_mat_id[pk];
+		sl->part_opaque[pk] = part_opaque[pk];
+	}
+	uint32_t extra_need = 0u;
+	for (uint32_t ei = 0u; ei < entry_count; ei++)
+		if ((int)ei != part_entry_idx[0] && (int)ei != part_entry_idx[1])
+			extra_need++;
+	if (extra_need > 0u)
+	{
+		sl->extra_subparts = (struct rtm_subpart_d *)calloc(extra_need, sizeof(struct rtm_subpart_d));
+		if (!sl->extra_subparts)
+		{
+			rtm_fp_slot_free(sl);
+			rtm_fp_log_fallback(ha, is_pistol, quality, nd, "slot_oom", out);
+			return 0;
+		}
+		uint32_t ek = 0u;
 		for (uint32_t ei = 0u; ei < entry_count; ei++)
 		{
-			const struct rtm_subpart_entry *e = &entries[ei];
-			if (e->dst_opaque != want_opaque)
+			if ((int)ei == part_entry_idx[0] || (int)ei == part_entry_idx[1])
 				continue;
-			int matched_pk = -1;
-			if ((int)ei == part_entry_idx[0]) matched_pk = 0;
-			else if ((int)ei == part_entry_idx[1]) matched_pk = 1;
-
-			if (matched_pk >= 0)
-			{
-				uint32_t btris = 0u;
-				if (!rtm_fp_append_node_part_from_cache(src_mesh, src_meta, nd,
-						(uint16_t)matched_pk, part_mat_id[matched_pk], inv_mat, &out->mesh, &btris))
-				{
-					rt_refine_upgrade_free(out);
-					return 0;
-				}
-				if (btris > 0u)
-				{
-					replaced_batches++;
-					replaced_tris += btris;
-				}
-			}
-			else
-			{
-				/* Preserve non-replaced subparts untouched (e.g. Sniper decals / display) */
-				struct rtm_subpart_d sp;
-				if (!rtm_extract_subpart_range(in, e->tb, e->te, e->mat_id, e->dst_opaque, &sp))
-					continue;
-				if (!rtm_append_subpart_to_mesh(&out->mesh, &sp, RT_REFINE_WINDING_CCW))
-				{
-					rtm_subpart_free(&sp);
-					rt_refine_upgrade_free(out);
-					return 0;
-				}
-				rtm_subpart_free(&sp);
-			}
+			const struct rtm_subpart_entry *e = &entries[ei];
+			if (rtm_extract_subpart_range(in, e->tb, e->te, e->mat_id, e->dst_opaque, &sl->extra_subparts[ek]))
+				ek++;
 		}
-		if (dst_pass == 0)
-			out->opaque_count = out->mesh.tcount;
+		sl->extra_count = ek;
 	}
 
-	if (out->mesh.tcount == 0u || replaced_tris == 0u)
+	const char *fb_reason = "none";
+	int ready = rtm_fp_ensure_weapon_cache(is_pistol, quality, &fb_reason);
+	if (ready <= 0)
 	{
-		rt_refine_upgrade_free(out);
+		/* ready == -1: deferred cleanly until remaining rigid nodes arrive;
+		 * ready == 0: explicit study-missing or recipe build failure -> stock retail. */
+		rtm_fp_log_fallback(ha, is_pistol, quality, nd, fb_reason, out);
 		return 0;
 	}
 
-	out->recipe_name = is_pistol ? "pistol_r42" : "sniper_r9";
-	out->lod = (quality == RT_RECIPE_QUALITY_COMPACT) ? (int)RT_HANDOFF_TIER_COMPACT : 0;
-	out->new_tris = out->mesh.tcount;
-	snprintf(out->refine_log, sizeof(out->refine_log),
-		"rt_refine: tag=%s variant=first_person provider=%s v%u tier=%s node=%d match=1 batches=%u rigid_tris=%u skinned_tris=0 fallback=none",
-		ha->tag_path,
-		is_pistol ? "pistol_r42" : "sniper_r9",
-		ha->recipe_version,
-		(quality == RT_RECIPE_QUALITY_COMPACT) ? "compact" : "near",
-		nd, replaced_batches, out->mesh.tcount);
+	if (!rtm_fp_emit_upgrade_from_slot(wc, is_pistol, sl, out))
+	{
+		rtm_fp_log_fallback(ha, is_pistol, quality, nd, "emit_failed", out);
+		return 0;
+	}
 	return 1;
 }
 
 #else
 static void rtm_fp_cache_reset(void) {}
+static int rtm_fp_has_pending_slots(void) { return 0; }
+static int rtm_fp_drain_pending_upgrades(struct rt_refine_upgrade *out_upgrades, int *io_count, int max_count)
+{
+	(void)out_upgrades; (void)io_count; (void)max_count;
+	return 0;
+}
 #endif
 
 static int rtm_build_recipe_internal(
@@ -11047,7 +11547,10 @@ static int rtm_build_recipe_internal(
 		{
 			if (!rtm_build_authored_fp_weapon_node(ha, in, entries, entry_count, out))
 			{
+				char saved_log[sizeof(out->refine_log)];
+				memcpy(saved_log, out->refine_log, sizeof(saved_log));
 				rt_refine_upgrade_free(out);
+				memcpy(out->refine_log, saved_log, sizeof(saved_log));
 				return 0;
 			}
 			return 1;
@@ -11527,6 +12030,9 @@ int rt_mesh_refine_try_skinned(
 		if (rtm_build_recipe_internal(rid, ha, tier, in, out_current))
 		{
 			*out_has_current = 1;
+			int rcnt = 0;
+			(void)rtm_fp_drain_pending_upgrades(out_retro, &rcnt, RT_CHIEF_MAX_RETRO);
+			*out_retro_count = rcnt;
 			return 1;
 		}
 		return 0;
@@ -11551,6 +12057,8 @@ static int chief_has_pending_slots(void)
 int rt_mesh_refine_has_pending(void)
 {
 	if (chief_has_pending_slots())
+		return 1;
+	if (rtm_fp_has_pending_slots())
 		return 1;
 	return (g_rtm_pending.cursor < g_rtm_pending.count) ? 1 : 0;
 }
@@ -11603,7 +12111,11 @@ int rt_mesh_refine_flush_pending_ex(
 		}
 	}
 
-	/* 2. Flush bespoke & declarative generic recipe pending snapshots */
+	/* 2. Flush any ready authored FP weapon rigid-node slots */
+	if (cnt < RT_CHIEF_MAX_RETRO && rtm_fp_has_pending_slots())
+		(void)rtm_fp_drain_pending_upgrades(out_upgrades, &cnt, RT_CHIEF_MAX_RETRO);
+
+	/* 3. Flush bespoke & declarative generic recipe pending snapshots */
 	while (cnt < RT_CHIEF_MAX_RETRO && g_rtm_pending.cursor < g_rtm_pending.count)
 	{
 		struct rtm_pending_mesh *pm = &g_rtm_pending.items[g_rtm_pending.cursor++];
@@ -11649,7 +12161,12 @@ int rt_mesh_refine_flush_pending_ex(
 			}
 		}
 		rtm_pending_item_free(pm);
+		if (cnt < RT_CHIEF_MAX_RETRO && rtm_fp_has_pending_slots())
+			(void)rtm_fp_drain_pending_upgrades(out_upgrades, &cnt, RT_CHIEF_MAX_RETRO);
 	}
+
+	if (cnt < RT_CHIEF_MAX_RETRO && rtm_fp_has_pending_slots())
+		(void)rtm_fp_drain_pending_upgrades(out_upgrades, &cnt, RT_CHIEF_MAX_RETRO);
 
 	if (g_rtm_pending.cursor >= g_rtm_pending.count)
 		rtm_pending_clear();

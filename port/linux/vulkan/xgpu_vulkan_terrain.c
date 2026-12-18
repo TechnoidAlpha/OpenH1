@@ -5684,6 +5684,80 @@ int xgpu_vulkan_terrain_clutter_ready(uint32_t *out_biome)
 		g_terrain.grid.ground_tri_count > 0u && g_terrain.grid.grid_offsets != NULL) ? 1 : 0;
 }
 
+int xgpu_vulkan_terrain_has_ground_grid(void)
+{
+	return (g_terrain.built && g_terrain.grid.ground_tri_count > 0u &&
+		g_terrain.grid.grid_offsets != NULL && g_terrain.grid.grid_w > 0u &&
+		g_terrain.grid.grid_h > 0u) ? 1 : 0;
+}
+
+/* Query exact displaced terrain surface Z at world (px, py) closest to retail BSP
+ * reference z_ref within vertical tolerance max_dz. Returns 1 when a walkable displaced
+ * ground triangle matches (writing *out_z and optional *out_nz), 0 otherwise. */
+int xgpu_vulkan_terrain_drape_point(float px, float py, float z_ref, float max_dz,
+	float *out_z, float *out_nz)
+{
+	const struct terrain_grid_state *gs = &g_terrain.grid;
+	int32_t cx, cy;
+	uint32_t ci, start, end, k;
+	int found = 0;
+	float best_abs_dz = max_dz;
+	float best_z = z_ref;
+	float best_nz = 1.0f;
+
+	if (!g_terrain.built || !gs->ground_tri_count || !gs->grid_offsets || !gs->grid_w || !gs->grid_h)
+		return 0;
+	cx = (int32_t)floorf((px - gs->grid_min_x) * gs->grid_inv_cell_sz);
+	cy = (int32_t)floorf((py - gs->grid_min_y) * gs->grid_inv_cell_sz);
+	if (cx < 0 || cy < 0 || cx >= (int32_t)gs->grid_w || cy >= (int32_t)gs->grid_h)
+		return 0;
+	ci = (uint32_t)cy * gs->grid_w + (uint32_t)cx;
+	start = gs->grid_offsets[ci];
+	end = gs->grid_offsets[ci + 1u];
+
+	for (k = start; k < end; k++)
+	{
+		const struct terrain_ground_tri *gt = &gs->ground_tris[gs->grid_tri_ids[k]];
+		float rx, ry, bu, bv, z, adz;
+
+		if (px < gt->x0 - 1.0e-4f || px > gt->x1 + 1.0e-4f ||
+			py < gt->y0 - 1.0e-4f || py > gt->y1 + 1.0e-4f)
+			continue;
+		rx = px - gt->p0[0];
+		ry = py - gt->p0[1];
+		bu = rx * gt->e2y_inv - ry * gt->e2x_inv;
+		if (bu < -1.0e-4f || bu > 1.0001f)
+			continue;
+		bv = gt->e1x_inv * ry - gt->e1y_inv * rx;
+		if (bv < -1.0e-4f || bu + bv > 1.0001f)
+			continue;
+		if (bu < 0.0f) bu = 0.0f;
+		if (bv < 0.0f) bv = 0.0f;
+		if (bu + bv > 1.0f)
+		{
+			float inv_s = 1.0f / (bu + bv);
+			bu *= inv_s;
+			bv *= inv_s;
+		}
+		z = gt->p0[2] + bu * gt->dz1 + bv * gt->dz2;
+		adz = fabsf(z - z_ref);
+		if (adz <= best_abs_dz)
+		{
+			best_abs_dz = adz;
+			best_z = z;
+			best_nz = gt->fn[2];
+			found = 1;
+		}
+	}
+	if (!found)
+		return 0;
+	if (out_z)
+		*out_z = best_z;
+	if (out_nz)
+		*out_nz = best_nz;
+	return 1;
+}
+
 uint32_t xgpu_vulkan_terrain_missing_base_mats(uint16_t *out_mats, uint32_t max_out)
 {
 	uint32_t m, n = 0u;

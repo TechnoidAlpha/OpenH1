@@ -1030,10 +1030,11 @@ static int rr_upscale(const struct xgpu_vulkan_fsr_frame *view, const struct dls
 	{
 		if (pure_linear_hdr)
 		{
-			/* Pure linear HDR: sanitize NaN/Inf and smoothly soft-cap extreme stacked pre-DLSS
-			 * additive transparents (>16.0 -> 32.0) into dlss.rr.decoded (mode 3 | (use_bias ? 4 : 0))
-			 * to prevent DLSS 4 Transformer axial row/column cross-hatching, while diffing post-transparent
-			 * linear view->color against pt->pre_transp into 1-channel R8 bias_mask when use_bias is active. */
+			/* Pure linear HDR: sanitize NaN/Inf, soft-cap guide-less stacked pre-DLSS additive
+			 * transparent excess proportionally to diffuse_albedo (preventing AutoExposure/albedo
+			 * demodulation overflow and axial cross-hatching on Needler impacts & 1P shields over
+			 * dark metal), and soft-shoulder opaque HDR (>8.0 -> 12.0) into dlss.rr.decoded while
+			 * emitting the 1-channel R8 reactive bias_mask when use_bias is active. */
 			rr_transfer(commands, sets[0], xgpu_vulkan_image_view(view->color), xgpu_vulkan_image_view(pt->diffuse_albedo),
 				dlss.rr.decoded.view, use_bias ? xgpu_vulkan_image_view(pt->pre_transp) : VK_NULL_HANDLE,
 				use_bias ? dlss.rr.bias_mask.view : VK_NULL_HANDLE, render->width, render->height,

@@ -991,21 +991,75 @@ void xgpu_vulkan_lt2_lights_begin(struct xgpu_vulkan_lt2_frame *frame)
 		if (count != input.listed)
 			input.bits = NULL;
 	}
-	/* In PT mode (physical 1/d^2 lighting, no classic T(d/range) curve), expand
-	non-panel/non-fixture/non-still dynamic light ranges to their physical 1e-3
-	cutoff up to LT2_RANGE_MOST while keeping power and power_scale untouched. */
+	/* In PT mode (physical 1/d^2 lighting, no classic T(d/range) curve):
+	1. Conserve radiant flux for non-first-person flying projectile lights whose 2001 Xbox
+	   ligh radii (1.0-2.0 wu) produce tiny raw power (0.034-0.135) and are excluded from
+	   LT2_GLOWING_GAIN (4.5x) in lt2_lights.glsl. Smoothly taper extra boost near the eye
+	   [0.35, 0.75] wu so FP-fired bolts never blow out near the camera.
+	2. Expand non-panel/non-fixture/non-still dynamic light ranges to their physical 1e-3
+	   cutoff up to LT2_RANGE_MOST (or LT2_DYNAMIC_RANGE_MOST). */
 	if (input.path_traced && input.list && input.listed > 0 &&
 		lt2d_grow((void **)&lt2d.list_copy, &lt2d.list_copy_capacity, input.listed, sizeof(lt2d.list_copy[0]), 256))
 	{
+		const float *cam = frame->pass ? frame->pass->camera[0] : NULL;
+
 		memcpy(lt2d.list_copy, input.list, (size_t)input.listed * sizeof(lt2d.list_copy[0]));
 		for (index = 0; index < input.listed; index++)
 		{
 			struct xgpu_stream_lt_light *r = &lt2d.list_copy[index];
 			uint32_t src = r->id[1] >> 24;
+			int is_proj_point = r->kind == XGPU_LT_LIGHT_POINT &&
+				(r->flags & XGPU_LT_LIGHT_PROJECTILE) &&
+				!(r->flags & (XGPU_LT_LIGHT_FIRST_PERSON | XGPU_LT_LIGHT_STILL));
+
+			if (is_proj_point)
+			{
+				float peak = fmaxf(r->power[0], fmaxf(r->power[1], r->power[2]));
+
+				if (peak > 0.0f)
+				{
+					float base_gain = 1.0f;
+					float eye_t = 1.0f;
+
+					if (src == XGPU_LT_LIGHT_SOURCE_GAME || src == XGPU_LT_LIGHT_SOURCE_COPY)
+						base_gain = 6.5f / (1.0f + 0.45f * peak);
+					else if (src == XGPU_LT_LIGHT_SOURCE_EFFECT)
+						base_gain = 2.5f / (1.0f + 0.50f * peak);
+					else if (src >= XGPU_LT_LIGHT_SOURCE_OWN_FIRST && src < XGPU_LT_LIGHT_SOURCE_GAME)
+						base_gain = 1.85f / (1.0f + 0.60f * peak);
+
+					if (cam && base_gain > 1.0f)
+					{
+						float dx = r->position[0] - cam[0];
+						float dy = r->position[1] - cam[1];
+						float dz = r->position[2] - cam[2];
+						float d_eye = sqrtf(dx * dx + dy * dy + dz * dz);
+
+						if (d_eye <= 0.35f)
+							eye_t = 0.0f;
+						else if (d_eye < 0.75f)
+						{
+							float t = (d_eye - 0.35f) / (0.75f - 0.35f);
+							eye_t = t * t * (3.0f - 2.0f * t);
+						}
+					}
+					if (base_gain > 1.0f)
+					{
+						float gain = 1.0f + (base_gain - 1.0f) * eye_t;
+
+						r->power[0] *= gain;
+						r->power[1] *= gain;
+						r->power[2] *= gain;
+						if (r->power_scale > 0.0f)
+							r->power_scale *= gain;
+					}
+				}
+			}
 
 			if ((r->kind == XGPU_LT_LIGHT_POINT || r->kind == XGPU_LT_LIGHT_SPOT) &&
-				src != XGPU_LT_LIGHT_SOURCE_FIXTURE && src != XGPU_LT_LIGHT_SOURCE_EFFECT &&
-				src != XGPU_LT_LIGHT_SOURCE_SUN && !(r->flags & XGPU_LT_LIGHT_STILL) && r->range > 0.0f)
+				src != XGPU_LT_LIGHT_SOURCE_FIXTURE && src != XGPU_LT_LIGHT_SOURCE_SUN &&
+				(src != XGPU_LT_LIGHT_SOURCE_EFFECT || is_proj_point) &&
+				!(r->flags & XGPU_LT_LIGHT_STILL) && r->range > 0.0f)
 			{
 				float peak = fmaxf(r->power[0], fmaxf(r->power[1], r->power[2]));
 
@@ -2805,7 +2859,7 @@ int xgpu_vulkan_lt2_lights_changing_point_glows(const float eye[3], const float 
 		entry.outer_cos = -1.0f;
 		entry.inner_cos = -1.0f;
 		entry.radius = light[3][0] > 0.05f ? light[3][0] : 0.12f;
-		entry.density_scale = is_fp ? 0.30f : is_proj ? 1.00f : 0.55f;
+		entry.density_scale = is_fp ? 0.25f : is_proj ? 0.38f : 0.55f;
 		entry.t_near = is_fp ? 0.55f : 0.0f;
 		entry.meta = ((uint32_t)row & 0xFFFFu) | 0x40000u | (is_fp ? 0x20000u : 0u) | (is_proj ? 0x80000u : 0u);
 		if (count < capacity)

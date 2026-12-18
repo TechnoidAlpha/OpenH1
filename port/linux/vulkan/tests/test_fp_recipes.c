@@ -4,14 +4,18 @@ TEST_FP_RECIPES.C
 Standalone C11 fixture verification test for:
   - rt_recipe_pistol_r42.{h,c} (FP Pistol R42, recipe_version = 42)
   - rt_recipe_sniper_r9.{h,c}  (FP Sniper R9,  recipe_version = 9)
+  - rt_mesh_refine.c clean-install per-node retail collector & Chief R15 knee pose guard
 
 Compiles with:
-  clang -std=gnu11 -O2 -Wall -Wextra -Werror=declaration-after-statement \
-        -Iport/linux/vulkan port/linux/vulkan/tests/test_fp_recipes.c \
+  clang -std=gnu11 -ffp-contract=off -O2 -Wall -Wextra -Werror=declaration-after-statement \
+        -DRT_FP_RECIPES_LINKED -Iport/linux/vulkan \
+        port/linux/vulkan/tests/test_fp_recipes.c \
         port/linux/vulkan/rt_recipe_pistol_r42.c \
         port/linux/vulkan/rt_recipe_sniper_r9.c \
         port/linux/vulkan/rt_mesh_refine.c -lm -o /tmp/test_fp_recipes
 */
+
+#define _POSIX_C_SOURCE 200809L
 
 #include "rt_recipe_pistol_r42.h"
 #include "rt_recipe_sniper_r9.h"
@@ -22,6 +26,8 @@ Compiles with:
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #define CHECK(cond) do { \
 	if (!(cond)) { \
@@ -1181,20 +1187,1009 @@ static void test_sniper_r9_provider(const struct xbox_map *map)
 	printf("[PASS] Sniper R9 provider: Near 49,897 / Compact 36,279, 6 batches / 4 nodes, side window + waveform meta verified, mismatch->0\n");
 }
 
+/* ---------- Clean-install empty-HOME per-node rigid collector verification ---------- */
+
+static const float k_test_pistol_node_inv[7][3][4] = {
+	{ {  1.0000000f,  0.0000000f,  0.0000000f,  0.0007260f },
+	  {  0.0000000f,  1.0000000f,  0.0000000f,  0.0000000f },
+	  {  0.0000000f,  0.0000000f,  1.0000000f,  0.0012760f } },
+	{ {  0.9832549f,  0.0000000f, -0.1822355f,  0.0004820f },
+	  {  0.0000000f,  1.0000000f,  0.0000000f,  0.0000000f },
+	  {  0.1822355f,  0.0000000f,  0.9832549f,  0.0013870f } },
+	{ {  1.0000000f,  0.0000000f,  0.0000000f,  0.0143750f },
+	  {  0.0000000f,  1.0000000f,  0.0000000f,  0.0000000f },
+	  {  0.0000000f,  0.0000000f,  1.0000000f, -0.0273130f } },
+	{ { -1.0000000f,  0.0000000f,  0.0000000f,  0.0036610f },
+	  {  0.0000000f,  0.0000000f,  1.0000000f, -0.0165910f },
+	  {  0.0000000f,  1.0000000f,  0.0000000f, -0.0054210f } },
+	{ {  1.0000000f,  0.0000000f,  0.0000000f, -0.0166750f },
+	  {  0.0000000f,  1.0000000f,  0.0000000f,  0.0028750f },
+	  {  0.0000000f,  0.0000000f,  1.0000000f, -0.0131560f } },
+	{ {  0.0000000f, -1.0000000f,  0.0000000f,  0.0000000f },
+	  {  0.0000000f,  0.0000000f,  1.0000000f, -0.0287640f },
+	  { -1.0000000f,  0.0000000f,  0.0000000f,  0.0158010f } },
+	{ {  1.0000000f,  0.0000000f,  0.0000000f,  0.0284120f },
+	  {  0.0000000f,  1.0000000f,  0.0000000f,  0.0000000f },
+	  {  0.0000000f,  0.0000000f,  1.0000000f, -0.0258070f } }
+};
+
+static const float k_test_sniper_node_inv[4][3][4] = {
+	{ { 1.0f, 0.0f, 0.0f, -0.0557400f },
+	  { 0.0f, 1.0f, 0.0f,  0.0000000f },
+	  { 0.0f, 0.0f, 1.0f, -0.0372400f } },
+	{ { 1.0f, 0.0f, 0.0f, -0.0636860f },
+	  { 0.0f, 1.0f, 0.0f,  0.0000000f },
+	  { 0.0f, 0.0f, 1.0f,  0.0151260f } },
+	{ { 1.0f, 0.0f, 0.0f, -0.0345240f },
+	  { 0.0f, 1.0f, 0.0f, -0.0128580f },
+	  { 0.0f, 0.0f, 1.0f, -0.0423020f } },
+	{ { 1.0f, 0.0f, 0.0f, -0.0612270f },
+	  { 0.0f, 1.0f, 0.0f,  0.0000000f },
+	  { 0.0f, 0.0f, 1.0f, -0.0262140f } }
+};
+
+static void test_xform3x4(const float m[3][4], const float v[3], int is_pt, float out[3])
+{
+	float x = m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2] + (is_pt ? m[0][3] : 0.0f);
+	float y = m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2] + (is_pt ? m[1][3] : 0.0f);
+	float z = m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2] + (is_pt ? m[2][3] : 0.0f);
+	if (!is_pt)
+	{
+		float l = sqrtf(x * x + y * y + z * z);
+		if (l > 1e-7f) { x /= l; y /= l; z /= l; }
+	}
+	out[0] = x; out[1] = y; out[2] = z;
+}
+
+static uint32_t test_fnv1a_tag_hash(const char *path)
+{
+	uint32_t h = 2166136261u;
+	while (*path)
+	{
+		unsigned char c = (unsigned char)*path++;
+		if (c == '\\') c = '/';
+		if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+		h ^= (uint32_t)c;
+		h *= 16777619u;
+	}
+	return h;
+}
+
+static const char *test_fp_mat_name_cb(uint32_t mat_id, void *user)
+{
+	(void)user;
+	switch (mat_id)
+	{
+	case 10u: return "weapons/pistol/fp/shaders/silver";
+	case 11u: return "weapons/pistol/fp/shaders/black";
+	case 12u: return "weapons/pistol/fp/shaders/bullet";
+	case 20u: return "weapons/sniper rifle/shaders/sniper rifle metal";
+	case 21u: return "weapons/sniper rifle/shaders/sniper rifle grip";
+	case 22u: return "weapons/sniper rifle/shaders/sniper rifle display";
+	default:  return "";
+	}
+}
+
+struct test_node_upload
+{
+	float    *pos;
+	float    *nrm;
+	float    *uv;
+	uint32_t *tris;
+	uint16_t *mats;
+	uint32_t  vcount;
+	uint32_t  tcount;
+};
+
+static void test_node_upload_free(struct test_node_upload *u)
+{
+	free(u->pos); free(u->nrm); free(u->uv);
+	free(u->tris); free(u->mats);
+	memset(u, 0, sizeof(*u));
+}
+
+/* Build one per-node rigid upload (matching world_rt.c:2779-2834) from bind-space retail parts */
+static void test_build_rigid_node_upload(
+	const struct loaded_retail_part *p0, uint16_t mat0,
+	const struct loaded_retail_part *p1, uint16_t mat1,
+	int node_index,
+	const float inv_mat[3][4],
+	int add_dummy_extra_tri,
+	uint16_t extra_mat,
+	struct test_node_upload *out)
+{
+	const struct loaded_retail_part *parts[2];
+	uint16_t mats[2];
+	uint32_t max_v = 3u, max_t = 1u;
+	uint32_t vc = 0u, tc = 0u;
+	int pk;
+
+	memset(out, 0, sizeof(*out));
+	parts[0] = p0; mats[0] = mat0;
+	parts[1] = p1; mats[1] = mat1;
+	for (pk = 0; pk < 2; pk++)
+	{
+		if (parts[pk] != NULL)
+		{
+			max_v += parts[pk]->vcount;
+			max_t += parts[pk]->tcount;
+		}
+	}
+	out->pos = (float *)malloc((size_t)max_v * 3u * sizeof(float));
+	out->nrm = (float *)malloc((size_t)max_v * 3u * sizeof(float));
+	out->uv = (float *)malloc((size_t)max_v * 2u * sizeof(float));
+	out->tris = (uint32_t *)malloc((size_t)max_t * 3u * sizeof(uint32_t));
+	out->mats = (uint16_t *)malloc((size_t)max_t * sizeof(uint16_t));
+	CHECK(out->pos && out->nrm && out->uv && out->tris && out->mats);
+
+	for (pk = 0; pk < 2; pk++)
+	{
+		const struct loaded_retail_part *rp = parts[pk];
+		int64_t *remap;
+		uint32_t i, t;
+		if (rp == NULL) continue;
+		remap = (int64_t *)malloc((size_t)rp->vcount * sizeof(int64_t));
+		CHECK(remap != NULL);
+		for (i = 0u; i < rp->vcount; i++) remap[i] = -1;
+		for (t = 0u; t < rp->tcount; t++)
+		{
+			uint32_t i0 = rp->tris[3u * t];
+			int c;
+			if ((int)rp->nodes2[2u * i0] != node_index)
+				continue;
+			for (c = 0; c < 3; c++)
+			{
+				uint32_t vi = rp->tris[3u * t + (uint32_t)c];
+				if (remap[vi] < 0)
+				{
+					remap[vi] = (int64_t)vc;
+					test_xform3x4(inv_mat, rp->pos + 3u * vi, 1, out->pos + 3u * vc);
+					test_xform3x4(inv_mat, rp->nrm + 3u * vi, 0, out->nrm + 3u * vc);
+					out->uv[2u * vc + 0u] = rp->uv[2u * vi + 0u];
+					out->uv[2u * vc + 1u] = rp->uv[2u * vi + 1u];
+					vc++;
+				}
+				out->tris[3u * tc + (uint32_t)c] = (uint32_t)remap[vi];
+			}
+			out->mats[tc] = mats[pk];
+			tc++;
+		}
+		free(remap);
+	}
+
+	if (add_dummy_extra_tri)
+	{
+		uint32_t b = vc;
+		out->pos[3u * (b + 0u) + 0u] = 0.0f;  out->pos[3u * (b + 0u) + 1u] = 0.0f;  out->pos[3u * (b + 0u) + 2u] = 0.0f;
+		out->pos[3u * (b + 1u) + 0u] = 0.01f; out->pos[3u * (b + 1u) + 1u] = 0.0f;  out->pos[3u * (b + 1u) + 2u] = 0.0f;
+		out->pos[3u * (b + 2u) + 0u] = 0.0f;  out->pos[3u * (b + 2u) + 1u] = 0.01f; out->pos[3u * (b + 2u) + 2u] = 0.0f;
+		out->nrm[3u * (b + 0u) + 0u] = 0.0f;  out->nrm[3u * (b + 0u) + 1u] = 0.0f;  out->nrm[3u * (b + 0u) + 2u] = 1.0f;
+		out->nrm[3u * (b + 1u) + 0u] = 0.0f;  out->nrm[3u * (b + 1u) + 1u] = 0.0f;  out->nrm[3u * (b + 1u) + 2u] = 1.0f;
+		out->nrm[3u * (b + 2u) + 0u] = 0.0f;  out->nrm[3u * (b + 2u) + 1u] = 0.0f;  out->nrm[3u * (b + 2u) + 2u] = 1.0f;
+		out->uv[2u * (b + 0u) + 0u] = 0.1f;   out->uv[2u * (b + 0u) + 1u] = 0.1f;
+		out->uv[2u * (b + 1u) + 0u] = 0.2f;   out->uv[2u * (b + 1u) + 1u] = 0.1f;
+		out->uv[2u * (b + 2u) + 0u] = 0.1f;   out->uv[2u * (b + 2u) + 1u] = 0.2f;
+		out->tris[3u * tc + 0u] = b + 0u;
+		out->tris[3u * tc + 1u] = b + 1u;
+		out->tris[3u * tc + 2u] = b + 2u;
+		out->mats[tc] = extra_mat;
+		vc += 3u;
+		tc += 1u;
+	}
+
+	out->vcount = vc;
+	out->tcount = tc;
+}
+
+static void test_fp_clean_install_per_node_collector(const struct xbox_map *map)
+{
+	char empty_home[] = "/tmp/test_fp_empty_home_XXXXXX";
+	char *saved_home_dup = NULL;
+	const char *old_home = getenv("HOME");
+	uint32_t pistol_mode = xbox_find_mode(map, "weapons\\pistol\\fp\\fp");
+	uint32_t sniper_mode = xbox_find_mode(map, "weapons\\sniper rifle\\fp\\fp");
+	struct loaded_retail_part pp0, pp1, sp0, sp2;
+	int q;
+
+	CHECK(pistol_mode != 0u && sniper_mode != 0u);
+	xbox_extract_part(map, pistol_mode, 0u, &pp0);
+	xbox_extract_part(map, pistol_mode, 1u, &pp1);
+	xbox_extract_part(map, sniper_mode, 0u, &sp0);
+	xbox_extract_part(map, sniper_mode, 2u, &sp2);
+
+	if (old_home != NULL)
+		saved_home_dup = strdup(old_home);
+	CHECK(mkdtemp(empty_home) != NULL);
+	CHECK(setenv("HOME", empty_home, 1) == 0);
+	unsetenv("HALO_HANDOFF_STUDY_DIR");
+	unsetenv("HALO_DATA_ROOT");
+	unsetenv("HALO_FP_ALLOW_STUDY_CACHE");
+	unsetenv("HALO_FP_SOURCE");
+
+	for (q = 0; q < 2; q++)
+	{
+		const char *qstr = (q == 0) ? "near" : "compact";
+		uint32_t pistol_seen_mask = 0u, sniper_seen_mask = 0u;
+		uint32_t pistol_total_tris = 0u, sniper_total_tris = 0u;
+		uint32_t sniper_node0_display_tris = 0u;
+		uint32_t exp_pistol_tris, exp_sniper_tris;
+		int nd;
+
+		CHECK(setenv("HALO_FP_WEAPON_QUALITY", qstr, 1) == 0);
+		rt_mesh_refine_reset();
+
+		/* Compute exact retail-procedural reference triangle totals */
+		{
+			struct rt_pistol_r42_input pin;
+			struct rt_refine_mesh pm;
+			struct rt_recipe_surface_meta pmeta;
+			struct rt_pistol_r42_result pres;
+			struct rt_sniper_r9_input sinp;
+			struct rt_refine_mesh sm;
+			struct rt_recipe_surface_meta smeta;
+			struct rt_sniper_r9_result sres;
+
+			memset(&pin, 0, sizeof(pin));
+			pin.parts[0] = to_retail_desc(&pp0, 10u);
+			pin.parts[1] = to_retail_desc(&pp1, 11u);
+			pin.winding_mode = RT_REFINE_WINDING_CCW;
+			CHECK(rt_recipe_pistol_r42_build(&pin, q, &pm, &pmeta, &pres) == 1);
+			exp_pistol_tris = pm.tcount;
+			rt_refine_mesh_free(&pm);
+			rt_recipe_surface_meta_free(&pmeta);
+
+			memset(&sinp, 0, sizeof(sinp));
+			sinp.retail_part0 = to_retail_desc(&sp0, 20u);
+			sinp.retail_part2 = to_retail_desc(&sp2, 21u);
+			sinp.winding_mode = RT_REFINE_WINDING_CCW;
+			CHECK(rt_recipe_sniper_r9_build(&sinp, q, &sm, &smeta, &sres) == 1);
+			exp_sniper_tris = sm.tcount;
+			rt_refine_mesh_free(&sm);
+			rt_recipe_surface_meta_free(&smeta);
+		}
+
+		/* 1. Feed Pistol nodes 0..6 (including node 5 frame bullet) in node-local space */
+		for (nd = 0; nd < 7; nd++)
+		{
+			struct test_node_upload up;
+			struct rt_refine_skinned_input rin;
+			struct rt_refine_upgrade cur, retro[RT_CHIEF_MAX_RETRO];
+			int has_cur = 0, retro_cnt = 0, got, rk;
+
+			test_build_rigid_node_upload(&pp0, 10u, &pp1, 11u, nd, k_test_pistol_node_inv[nd],
+				(nd == 5) ? 1 : 0, 12u, &up);
+			CHECK(up.tcount > 0u);
+
+			memset(&rin, 0, sizeof(rin));
+			rin.mesh_id = (uint32_t)(100 + nd);
+			rin.vertex_count = up.vcount;
+			rin.triangle_count = up.tcount;
+			rin.opaque_count = up.tcount;
+			rin.positions = up.pos;
+			rin.indices = up.tris;
+			rin.tri_materials = up.mats;
+			rin.uv = up.uv;
+			rin.nrm = up.nrm;
+			rin.material_name_fn = test_fp_mat_name_cb;
+			rin.is_campaign_map = 2;
+			rin.has_mesh_meta = 1;
+			rin.lod_tier = 0;
+			rin.node_index = nd;
+			rin.whole_model_tris = pp0.tcount + pp1.tcount;
+			rin.model_tag_hash = test_fnv1a_tag_hash("weapons/pistol/fp/fp");
+			rin.whole_node_count = 7u;
+			rin.is_fp_model = 1;
+
+			memset(&cur, 0, sizeof(cur));
+			memset(retro, 0, sizeof(retro));
+			got = rt_mesh_refine_try_skinned(&rin, &cur, &has_cur, retro, &retro_cnt);
+			if (nd == 5)
+			{
+				/* Node 5 (frame bullet) MUST remain untouched retail (NO_GENERIC_BEVEL) */
+				CHECK(got == 0 && has_cur == 0 && retro_cnt == 0);
+				CHECK(strstr(cur.refine_log, "fallback=bullet_node_retail") != NULL);
+			}
+			else if (nd < 6)
+			{
+				CHECK(got == 0 && has_cur == 0 && retro_cnt == 0);
+				CHECK(strstr(cur.refine_log, "fallback=deferred_waiting_nodes") != NULL);
+			}
+			else
+			{
+				CHECK(got == 1 && has_cur == 1);
+				CHECK(cur.node_index == 6);
+				CHECK(strstr(cur.refine_log, "source=retail_procedural") != NULL);
+				CHECK(strstr(cur.refine_log, "fallback=none") != NULL);
+				CHECK(strstr(cur.refine_log, qstr) != NULL);
+				pistol_seen_mask |= (1u << (uint32_t)cur.node_index);
+				pistol_total_tris += cur.mesh.tcount;
+				rt_refine_upgrade_free(&cur);
+
+				for (rk = 0; rk < retro_cnt; rk++)
+				{
+					CHECK(strstr(retro[rk].refine_log, "source=retail_procedural") != NULL);
+					CHECK(strstr(retro[rk].refine_log, "fallback=none") != NULL);
+					pistol_seen_mask |= (1u << (uint32_t)retro[rk].node_index);
+					pistol_total_tris += retro[rk].mesh.tcount;
+					rt_refine_upgrade_free(&retro[rk]);
+				}
+			}
+			test_node_upload_free(&up);
+		}
+
+		/* Drain any remaining pending Pistol slot (node 4 when RT_CHIEF_MAX_RETRO == 4) */
+		while (rt_mesh_refine_has_pending())
+		{
+			struct rt_refine_upgrade ups[RT_CHIEF_MAX_RETRO];
+			int cnt = 0, k;
+			memset(ups, 0, sizeof(ups));
+			CHECK(rt_mesh_refine_flush_pending_ex(2, test_fp_mat_name_cb, NULL, NULL, NULL, ups, &cnt) == 1);
+			CHECK(cnt > 0);
+			for (k = 0; k < cnt; k++)
+			{
+				CHECK(strstr(ups[k].refine_log, "source=retail_procedural") != NULL);
+				CHECK(strstr(ups[k].refine_log, "fallback=none") != NULL);
+				pistol_seen_mask |= (1u << (uint32_t)ups[k].node_index);
+				pistol_total_tris += ups[k].mesh.tcount;
+				rt_refine_upgrade_free(&ups[k]);
+			}
+		}
+		CHECK(pistol_seen_mask == 0x5Fu); /* nodes 0,1,2,3,4,6; NEVER node 5! */
+		CHECK(pistol_total_tris == exp_pistol_tris);
+
+		/* 2. Feed Sniper nodes 0..3 (plus preserved non-replaced display subpart on node 0) */
+		for (nd = 0; nd < 4; nd++)
+		{
+			struct test_node_upload up;
+			struct rt_refine_skinned_input rin;
+			struct rt_refine_upgrade cur, retro[RT_CHIEF_MAX_RETRO];
+			int has_cur = 0, retro_cnt = 0, got, rk;
+
+			test_build_rigid_node_upload(&sp0, 20u, &sp2, 21u, nd, k_test_sniper_node_inv[nd],
+				(nd == 0) ? 1 : 0, 22u, &up);
+			CHECK(up.tcount > 0u);
+
+			memset(&rin, 0, sizeof(rin));
+			rin.mesh_id = (uint32_t)(200 + nd);
+			rin.vertex_count = up.vcount;
+			rin.triangle_count = up.tcount;
+			rin.opaque_count = up.tcount;
+			rin.positions = up.pos;
+			rin.indices = up.tris;
+			rin.tri_materials = up.mats;
+			rin.uv = up.uv;
+			rin.nrm = up.nrm;
+			rin.material_name_fn = test_fp_mat_name_cb;
+			rin.is_campaign_map = 2;
+			rin.has_mesh_meta = 1;
+			rin.lod_tier = 0;
+			rin.node_index = nd;
+			rin.whole_model_tris = sp0.tcount + sp2.tcount;
+			rin.model_tag_hash = test_fnv1a_tag_hash("weapons/sniper rifle/fp/fp");
+			rin.whole_node_count = 4u;
+			rin.is_fp_model = 1;
+
+			memset(&cur, 0, sizeof(cur));
+			memset(retro, 0, sizeof(retro));
+			got = rt_mesh_refine_try_skinned(&rin, &cur, &has_cur, retro, &retro_cnt);
+			if (nd < 3)
+			{
+				CHECK(got == 0 && has_cur == 0 && retro_cnt == 0);
+				CHECK(strstr(cur.refine_log, "fallback=deferred_waiting_nodes") != NULL);
+			}
+			else
+			{
+				CHECK(got == 1 && has_cur == 1 && retro_cnt == 3);
+				CHECK(cur.node_index == 3);
+				CHECK(strstr(cur.refine_log, "source=retail_procedural") != NULL);
+				CHECK(strstr(cur.refine_log, "fallback=none") != NULL);
+				sniper_seen_mask |= (1u << (uint32_t)cur.node_index);
+				sniper_total_tris += cur.mesh.tcount;
+				rt_refine_upgrade_free(&cur);
+
+				for (rk = 0; rk < retro_cnt; rk++)
+				{
+					uint32_t ti;
+					CHECK(strstr(retro[rk].refine_log, "source=retail_procedural") != NULL);
+					CHECK(strstr(retro[rk].refine_log, "fallback=none") != NULL);
+					if (retro[rk].node_index == 0)
+					{
+						for (ti = 0u; ti < retro[rk].mesh.tcount; ti++)
+							if (retro[rk].mesh.mats[ti] == 22u)
+								sniper_node0_display_tris++;
+					}
+					sniper_seen_mask |= (1u << (uint32_t)retro[rk].node_index);
+					sniper_total_tris += retro[rk].mesh.tcount;
+					rt_refine_upgrade_free(&retro[rk]);
+				}
+			}
+			test_node_upload_free(&up);
+		}
+		CHECK(!rt_mesh_refine_has_pending());
+		CHECK(sniper_seen_mask == 0x0Fu);
+		CHECK(sniper_node0_display_tris == 1u);
+		CHECK(sniper_total_tris == exp_sniper_tris + 1u);
+
+		printf("  [OK] clean-install %-7s: pistol_r42=%u tris (6 nodes, bullet untouched), sniper_r9=%u tris (4 nodes, display preserved)\n",
+		       qstr, pistol_total_tris, exp_sniper_tris);
+	}
+
+	/* 3. Tampered UV rejection -> clean retail fallback (return 0, NO_GENERIC_BEVEL) */
+	{
+		struct test_node_upload up;
+		struct rt_refine_skinned_input rin;
+		struct rt_refine_upgrade cur, retro[RT_CHIEF_MAX_RETRO];
+		int has_cur = 0, retro_cnt = 0;
+
+		unsetenv("HALO_FP_WEAPON_QUALITY");
+		rt_mesh_refine_reset();
+		test_build_rigid_node_upload(&pp0, 10u, &pp1, 11u, 0, k_test_pistol_node_inv[0], 0, 0u, &up);
+		up.uv[0] += 0.02f; /* tamper UV */
+		memset(&rin, 0, sizeof(rin));
+		rin.mesh_id = 300u;
+		rin.vertex_count = up.vcount;
+		rin.triangle_count = up.tcount;
+		rin.opaque_count = up.tcount;
+		rin.positions = up.pos;
+		rin.indices = up.tris;
+		rin.tri_materials = up.mats;
+		rin.uv = up.uv;
+		rin.nrm = up.nrm;
+		rin.material_name_fn = test_fp_mat_name_cb;
+		rin.is_campaign_map = 2;
+		rin.has_mesh_meta = 1;
+		rin.lod_tier = 0;
+		rin.node_index = 0;
+		rin.whole_model_tris = pp0.tcount + pp1.tcount;
+		rin.model_tag_hash = test_fnv1a_tag_hash("weapons/pistol/fp/fp");
+		rin.whole_node_count = 7u;
+		rin.is_fp_model = 1;
+		memset(&cur, 0, sizeof(cur));
+		memset(retro, 0, sizeof(retro));
+		CHECK(rt_mesh_refine_try_skinned(&rin, &cur, &has_cur, retro, &retro_cnt) == 0);
+		CHECK(has_cur == 0 && retro_cnt == 0 && cur.mesh.tcount == 0u);
+		CHECK(strstr(cur.refine_log, "fallback=retail_mismatch") != NULL);
+		test_node_upload_free(&up);
+
+		/* Tampered Sniper node 0 UV -> fallback=retail_mismatch */
+		test_build_rigid_node_upload(&sp0, 20u, &sp2, 21u, 0, k_test_sniper_node_inv[0], 0, 0u, &up);
+		up.uv[1] -= 0.02f;
+		memset(&rin, 0, sizeof(rin));
+		rin.mesh_id = 301u;
+		rin.vertex_count = up.vcount;
+		rin.triangle_count = up.tcount;
+		rin.opaque_count = up.tcount;
+		rin.positions = up.pos;
+		rin.indices = up.tris;
+		rin.tri_materials = up.mats;
+		rin.uv = up.uv;
+		rin.nrm = up.nrm;
+		rin.material_name_fn = test_fp_mat_name_cb;
+		rin.is_campaign_map = 2;
+		rin.has_mesh_meta = 1;
+		rin.lod_tier = 0;
+		rin.node_index = 0;
+		rin.whole_model_tris = sp0.tcount + sp2.tcount;
+		rin.model_tag_hash = test_fnv1a_tag_hash("weapons/sniper rifle/fp/fp");
+		rin.whole_node_count = 4u;
+		rin.is_fp_model = 1;
+		memset(&cur, 0, sizeof(cur));
+		memset(retro, 0, sizeof(retro));
+		CHECK(rt_mesh_refine_try_skinned(&rin, &cur, &has_cur, retro, &retro_cnt) == 0);
+		CHECK(has_cur == 0 && retro_cnt == 0 && cur.mesh.tcount == 0u);
+		CHECK(strstr(cur.refine_log, "fallback=retail_mismatch") != NULL);
+		test_node_upload_free(&up);
+
+		/* Explicit HALO_FP_SOURCE=study with no study dir -> fallback=study_dir_missing */
+		CHECK(setenv("HALO_FP_SOURCE", "study", 1) == 0);
+		rt_mesh_refine_reset();
+		test_build_rigid_node_upload(&pp0, 10u, &pp1, 11u, 0, k_test_pistol_node_inv[0], 0, 0u, &up);
+		memset(&rin, 0, sizeof(rin));
+		rin.mesh_id = 302u;
+		rin.vertex_count = up.vcount;
+		rin.triangle_count = up.tcount;
+		rin.opaque_count = up.tcount;
+		rin.positions = up.pos;
+		rin.indices = up.tris;
+		rin.tri_materials = up.mats;
+		rin.uv = up.uv;
+		rin.nrm = up.nrm;
+		rin.material_name_fn = test_fp_mat_name_cb;
+		rin.is_campaign_map = 2;
+		rin.has_mesh_meta = 1;
+		rin.lod_tier = 0;
+		rin.node_index = 0;
+		rin.whole_model_tris = pp0.tcount + pp1.tcount;
+		rin.model_tag_hash = test_fnv1a_tag_hash("weapons/pistol/fp/fp");
+		rin.whole_node_count = 7u;
+		rin.is_fp_model = 1;
+		memset(&cur, 0, sizeof(cur));
+		memset(retro, 0, sizeof(retro));
+		CHECK(rt_mesh_refine_try_skinned(&rin, &cur, &has_cur, retro, &retro_cnt) == 0);
+		CHECK(strstr(cur.refine_log, "fallback=study_dir_missing") != NULL);
+		test_node_upload_free(&up);
+		unsetenv("HALO_FP_SOURCE");
+
+		/* Explicit developer oracle: HALO_HANDOFF_STUDY_DIR -> source=study_oracle,
+		 * and HALO_FP_SOURCE=retail overrides it back to source=retail_procedural. */
+		{
+			FILE *chk = fopen("/home/paulhontz/dev/goath1/build/ar-study/v2/pistol-r25/opt42/near/0.mesh", "rb");
+			if (chk != NULL)
+			{
+				fclose(chk);
+				CHECK(setenv("HALO_HANDOFF_STUDY_DIR", "/home/paulhontz/dev/goath1/build/ar-study/v2", 1) == 0);
+				rt_mesh_refine_reset();
+				test_build_rigid_node_upload(&pp0, 10u, &pp1, 11u, 0, k_test_pistol_node_inv[0], 0, 0u, &up);
+				memset(&rin, 0, sizeof(rin));
+				rin.mesh_id = 303u;
+				rin.vertex_count = up.vcount;
+				rin.triangle_count = up.tcount;
+				rin.opaque_count = up.tcount;
+				rin.positions = up.pos;
+				rin.indices = up.tris;
+				rin.tri_materials = up.mats;
+				rin.uv = up.uv;
+				rin.nrm = up.nrm;
+				rin.material_name_fn = test_fp_mat_name_cb;
+				rin.is_campaign_map = 2;
+				rin.has_mesh_meta = 1;
+				rin.lod_tier = 0;
+				rin.node_index = 0;
+				rin.whole_model_tris = pp0.tcount + pp1.tcount;
+				rin.model_tag_hash = test_fnv1a_tag_hash("weapons/pistol/fp/fp");
+				rin.whole_node_count = 7u;
+				rin.is_fp_model = 1;
+				memset(&cur, 0, sizeof(cur));
+				memset(retro, 0, sizeof(retro));
+				CHECK(rt_mesh_refine_try_skinned(&rin, &cur, &has_cur, retro, &retro_cnt) == 1);
+				CHECK(has_cur == 1);
+				CHECK(strstr(cur.refine_log, "source=study_oracle") != NULL);
+				CHECK(strstr(cur.refine_log, "fallback=none") != NULL);
+				rt_refine_upgrade_free(&cur);
+
+				/* HALO_FP_SOURCE=retail overrides HALO_HANDOFF_STUDY_DIR back to retail collector */
+				CHECK(setenv("HALO_FP_SOURCE", "retail", 1) == 0);
+				rt_mesh_refine_reset();
+				memset(&cur, 0, sizeof(cur));
+				memset(retro, 0, sizeof(retro));
+				CHECK(rt_mesh_refine_try_skinned(&rin, &cur, &has_cur, retro, &retro_cnt) == 0);
+				CHECK(strstr(cur.refine_log, "fallback=deferred_waiting_nodes") != NULL);
+				test_node_upload_free(&up);
+				unsetenv("HALO_FP_SOURCE");
+				unsetenv("HALO_HANDOFF_STUDY_DIR");
+			}
+		}
+	}
+
+	rt_mesh_refine_reset();
+	unsetenv("HALO_FP_WEAPON_QUALITY");
+	rmdir(empty_home);
+	if (saved_home_dup != NULL)
+	{
+		setenv("HOME", saved_home_dup, 1);
+		free(saved_home_dup);
+	}
+	loaded_retail_part_free(&pp0);
+	loaded_retail_part_free(&pp1);
+	loaded_retail_part_free(&sp0);
+	loaded_retail_part_free(&sp2);
+	printf("[PASS] Clean-install empty-HOME per-node retail collector: Pistol R42 + Sniper R9 (Near & Compact, retail_procedural, mismatch->0)\n");
+}
+
+/* ---------- Chief R15 hierarchical knee pose-guard & pivot verification ---------- */
+
+static void test_mat4_eye(double m[4][4])
+{
+	int r, c;
+	for (r = 0; r < 4; r++)
+		for (c = 0; c < 4; c++)
+			m[r][c] = (r == c) ? 1.0 : 0.0;
+}
+
+static void test_mat4_mul(const double a[4][4], const double b[4][4], double out[4][4])
+{
+	double tmp[4][4];
+	int r, c, k;
+	for (r = 0; r < 4; r++)
+		for (c = 0; c < 4; c++)
+		{
+			double s = 0.0;
+			for (k = 0; k < 4; k++)
+				s += a[r][k] * b[k][c];
+			tmp[r][c] = s;
+		}
+	memcpy(out, tmp, sizeof(tmp));
+}
+
+static void test_mat4_rot_about(double rx_deg, double ry_deg, double rz_deg, const double p[3], double out[4][4])
+{
+	const double pi = 3.14159265358979323846;
+	double rx = rx_deg * (pi / 180.0);
+	double ry = ry_deg * (pi / 180.0);
+	double rz = rz_deg * (pi / 180.0);
+	double cx = cos(rx), sx = sin(rx), cy = cos(ry), sy = sin(ry), cz = cos(rz), sz = sin(rz);
+	double r[3][3];
+	int i, j;
+
+	r[0][0] = cz * cy;  r[0][1] = cz * sy * sx - sz * cx; r[0][2] = cz * sy * cx + sz * sx;
+	r[1][0] = sz * cy;  r[1][1] = sz * sy * sx + cz * cx; r[1][2] = sz * sy * cx - cz * sx;
+	r[2][0] = -sy;      r[2][1] = cy * sx;                r[2][2] = cy * cx;
+
+	test_mat4_eye(out);
+	for (i = 0; i < 3; i++)
+	{
+		double rp = r[i][0] * p[0] + r[i][1] * p[1] + r[i][2] * p[2];
+		for (j = 0; j < 3; j++)
+			out[i][j] = r[i][j];
+		out[i][3] = p[i] - rp;
+	}
+}
+
+static void test_mat4_pt(const double m[4][4], const double p[3], double out[3])
+{
+	int r;
+	for (r = 0; r < 3; r++)
+		out[r] = m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2] + m[r][3];
+}
+
+struct loaded_skinned_part
+{
+	float    *pos;
+	float    *nrm;
+	float    *tan;
+	float    *bin;
+	float    *uv;
+	uint16_t *nodes2;
+	float    *weights2;
+	uint32_t *tris;
+	uint32_t  vcount;
+	uint32_t  tcount;
+};
+
+static void loaded_skinned_part_free(struct loaded_skinned_part *p)
+{
+	free(p->pos); free(p->nrm); free(p->tan); free(p->bin);
+	free(p->uv); free(p->nodes2); free(p->weights2); free(p->tris);
+	memset(p, 0, sizeof(*p));
+}
+
+static void xbox_extract_cyborg_part(
+	const struct xbox_map *m,
+	uint32_t mode_addr,
+	uint32_t geo_index,
+	int16_t target_shader_idx,
+	struct loaded_skinned_part *out)
+{
+	const uint32_t TAG_BASE = 0x803a6000u;
+	uint32_t geos_ptr = rd_u32(m->tags + (mode_addr - TAG_BASE) + 0xd0u + 4u);
+	uint32_t geo = geos_ptr + geo_index * 0x30u;
+	uint32_t pcnt = rd_u32(m->tags + (geo - TAG_BASE) + 0x24u);
+	uint32_t pptr = rd_u32(m->tags + (geo - TAG_BASE) + 0x24u + 4u);
+	uint32_t part_addr = 0u;
+	uint32_t pi, nv, ni, vb_hdr, ib_hdr, vb_addr, ib_addr, i, nt = 0u;
+	const uint8_t *vb, *ib;
+
+	memset(out, 0, sizeof(*out));
+	for (pi = 0u; pi < pcnt; pi++)
+	{
+		uint32_t pa = pptr + pi * 0x68u;
+		int16_t sidx = rd_i16(m->tags + (pa - TAG_BASE) + 4u);
+		if (sidx == target_shader_idx)
+		{
+			part_addr = pa;
+			break;
+		}
+	}
+	CHECK(part_addr != 0u);
+	nv = rd_u32(m->tags + (part_addr - TAG_BASE) + 0x58u);
+	ni = rd_u32(m->tags + (part_addr - TAG_BASE) + 0x48u) + 2u;
+	vb_hdr = rd_u32(m->tags + (part_addr - TAG_BASE) + 0x64u);
+	ib_hdr = rd_u32(m->tags + (part_addr - TAG_BASE) + 0x50u);
+	vb_addr = rd_u32(m->tags + (vb_hdr - TAG_BASE) + 4u) | 0x80000000u;
+	ib_addr = rd_u32(m->tags + (ib_hdr - TAG_BASE) + 4u) | 0x80000000u;
+	vb = m->tags + (vb_addr - TAG_BASE);
+	ib = m->tags + (ib_addr - TAG_BASE);
+
+	out->vcount = nv;
+	out->pos = (float *)malloc((size_t)nv * 3u * sizeof(float));
+	out->nrm = (float *)malloc((size_t)nv * 3u * sizeof(float));
+	out->tan = (float *)malloc((size_t)nv * 3u * sizeof(float));
+	out->bin = (float *)malloc((size_t)nv * 3u * sizeof(float));
+	out->uv = (float *)malloc((size_t)nv * 2u * sizeof(float));
+	out->nodes2 = (uint16_t *)malloc((size_t)nv * 2u * sizeof(uint16_t));
+	out->weights2 = (float *)malloc((size_t)nv * 2u * sizeof(float));
+	out->tris = (uint32_t *)malloc((size_t)ni * 3u * sizeof(uint32_t));
+	CHECK(out->pos && out->nrm && out->tan && out->bin && out->uv && out->nodes2 && out->weights2 && out->tris);
+
+	for (i = 0u; i < nv; i++)
+	{
+		const uint8_t *v = vb + (size_t)i * 32u;
+		double w0;
+		out->pos[3u * i + 0u] = rd_f32(v + 0u);
+		out->pos[3u * i + 1u] = rd_f32(v + 4u);
+		out->pos[3u * i + 2u] = rd_f32(v + 8u);
+		unpack_11_11_10(rd_u32(v + 12u), out->nrm + 3u * i);
+		unpack_11_11_10(rd_u32(v + 16u), out->bin + 3u * i);
+		unpack_11_11_10(rd_u32(v + 20u), out->tan + 3u * i);
+		out->uv[2u * i + 0u] = ((float)rd_i16(v + 24u) * 2.0f + 1.0f) / 65535.0f;
+		out->uv[2u * i + 1u] = ((float)rd_i16(v + 26u) * 2.0f + 1.0f) / 65535.0f;
+		out->nodes2[2u * i + 0u] = (uint16_t)(v[28] / 3u);
+		out->nodes2[2u * i + 1u] = (uint16_t)(v[29] / 3u);
+		w0 = (double)rd_i16(v + 30u) / 32767.0;
+		if (w0 < 0.0) w0 = 0.0;
+		if (w0 > 1.0) w0 = 1.0;
+		out->weights2[2u * i + 0u] = (float)w0;
+		out->weights2[2u * i + 1u] = (float)(1.0 - w0);
+	}
+
+	for (i = 0u; i + 2u < ni; i++)
+	{
+		uint32_t a = rd_u16(ib + (size_t)i * 2u);
+		uint32_t b = rd_u16(ib + (size_t)(i + 1u) * 2u);
+		uint32_t c = rd_u16(ib + (size_t)(i + 2u) * 2u);
+		if (a == b || b == c || c == a)
+			continue;
+		if ((i & 1u) != 0u)
+		{
+			uint32_t tmp = b; b = c; c = tmp;
+		}
+		out->tris[3u * nt + 0u] = a;
+		out->tris[3u * nt + 1u] = b;
+		out->tris[3u * nt + 2u] = c;
+		nt++;
+	}
+	out->tcount = nt;
+}
+
+static struct rt_chief_part_fp32 to_chief_part(const struct loaded_skinned_part *p, int with_sha)
+{
+	struct rt_chief_part_fp32 d;
+	memset(&d, 0, sizeof(d));
+	d.pos = p->pos;
+	d.nrm = p->nrm;
+	d.tan = p->tan;
+	d.bin = p->bin;
+	d.uv = p->uv;
+	d.nodes2 = p->nodes2;
+	d.weights2 = p->weights2;
+	d.tris = p->tris;
+	d.vcount = p->vcount;
+	d.tcount = p->tcount;
+	if (with_sha)
+	{
+		rt_mesh_uv_sha256_canonical(p->uv, p->vcount, p->tris, p->tcount, 512.0f, 0, d.uv_sha256);
+		d.has_uv_sha256 = 1;
+		d.is_canonical_sha = 1;
+	}
+	return d;
+}
+
+static void test_chief_r15_knee_pose_guard(const struct xbox_map *map)
+{
+	static const uint32_t exp_tris[4] = { 38232u, 18184u, 7814u, 1678u };
+	const uint32_t TAG_BASE = 0x803a6000u;
+	uint32_t mode = xbox_find_mode(map, "characters\\cyborg\\cyborg");
+	uint32_t ncnt, nptr, b;
+	struct loaded_skinned_part g0a, g0v, g2a, g2v;
+	struct rt_chief_source src;
+	double dpiv[RT_CHIEF_NODE_COUNT][3];
+	int ti;
+
+	CHECK(mode != 0u);
+	ncnt = rd_u32(map->tags + (mode - TAG_BASE) + 0xb8u);
+	nptr = rd_u32(map->tags + (mode - TAG_BASE) + 0xb8u + 4u);
+	CHECK(ncnt == RT_CHIEF_NODE_COUNT);
+
+	memset(&src, 0, sizeof(src));
+	src.node_count = RT_CHIEF_NODE_COUNT;
+	src.uv_scale_u = rd_f32(map->tags + (mode - TAG_BASE) + 0x30u);
+	src.uv_scale_v = rd_f32(map->tags + (mode - TAG_BASE) + 0x34u);
+	if (src.uv_scale_u == 0.0f) src.uv_scale_u = 1.0f;
+	if (src.uv_scale_v == 0.0f) src.uv_scale_v = 1.0f;
+
+	for (b = 0u; b < RT_CHIEF_NODE_COUNT; b++)
+	{
+		const uint8_t *nb = map->tags + (nptr - TAG_BASE) + (size_t)b * 0x9cu + 0x6cu;
+		double bind[4][3];
+		int r, c;
+		for (r = 0; r < 4; r++)
+			for (c = 0; c < 3; c++)
+				bind[r][c] = (double)rd_f32(nb + (size_t)(r * 3 + c) * 4u);
+		for (c = 0; c < 3; c++)
+		{
+			double piv = -(bind[3][0] * bind[c][0] + bind[3][1] * bind[c][1] + bind[3][2] * bind[c][2]);
+			src.node_pivots[b][c] = (float)piv;
+			dpiv[b][c] = piv;
+		}
+	}
+
+	/* Verify hierarchical pose composition maps shared knee & elbow pivots identically (< 1e-6 WU) */
+	{
+		int si;
+		double max_knee_err = 0.0, max_elbow_err = 0.0;
+		for (si = 0; si < 2; si++)
+		{
+			double side = (si == 0) ? -1.0 : 1.0;
+			double m_lleg[4][4], m_rleg[4][4], m_lcalf[4][4], m_rcalf[4][4];
+			double m_larm[4][4], m_lfore[4][4], q[4][4];
+			double p_th[3], p_cf[3], p_ua[3], p_fa[3], err;
+
+			test_mat4_rot_about(0.0, side * 36.0, 0.0, dpiv[1], m_lleg);
+			test_mat4_rot_about(0.0, -side * 36.0, 0.0, dpiv[2], m_rleg);
+			test_mat4_rot_about(0.0, 48.0, 0.0, dpiv[4], q);
+			test_mat4_mul(m_lleg, q, m_lcalf);
+			test_mat4_rot_about(0.0, 48.0, 0.0, dpiv[5], q);
+			test_mat4_mul(m_rleg, q, m_rcalf);
+
+			test_mat4_pt(m_lleg, dpiv[4], p_th);
+			test_mat4_pt(m_lcalf, dpiv[4], p_cf);
+			err = sqrt((p_th[0] - p_cf[0]) * (p_th[0] - p_cf[0]) +
+			           (p_th[1] - p_cf[1]) * (p_th[1] - p_cf[1]) +
+			           (p_th[2] - p_cf[2]) * (p_th[2] - p_cf[2]));
+			if (err > max_knee_err) max_knee_err = err;
+
+			test_mat4_pt(m_rleg, dpiv[5], p_th);
+			test_mat4_pt(m_rcalf, dpiv[5], p_cf);
+			err = sqrt((p_th[0] - p_cf[0]) * (p_th[0] - p_cf[0]) +
+			           (p_th[1] - p_cf[1]) * (p_th[1] - p_cf[1]) +
+			           (p_th[2] - p_cf[2]) * (p_th[2] - p_cf[2]));
+			if (err > max_knee_err) max_knee_err = err;
+
+			test_mat4_rot_about(0.0, -30.0, side * 15.0, dpiv[13], m_larm);
+			test_mat4_rot_about(0.0, -48.0, 0.0, dpiv[15], q);
+			test_mat4_mul(m_larm, q, m_lfore);
+			test_mat4_pt(m_larm, dpiv[15], p_ua);
+			test_mat4_pt(m_lfore, dpiv[15], p_fa);
+			err = sqrt((p_ua[0] - p_fa[0]) * (p_ua[0] - p_fa[0]) +
+			           (p_ua[1] - p_fa[1]) * (p_ua[1] - p_fa[1]) +
+			           (p_ua[2] - p_fa[2]) * (p_ua[2] - p_fa[2]));
+			if (err > max_elbow_err) max_elbow_err = err;
+		}
+		CHECK(max_knee_err < 1e-6 && max_elbow_err < 1e-6);
+		printf("  [OK] chief_hierarchical_pivots: max_knee_err=%.2e WU, max_elbow_err=%.2e WU\n",
+		       max_knee_err, max_elbow_err);
+	}
+
+	xbox_extract_cyborg_part(map, mode, 0u, 2, &g0a);
+	xbox_extract_cyborg_part(map, mode, 0u, 3, &g0v);
+	xbox_extract_cyborg_part(map, mode, 2u, 2, &g2a);
+	xbox_extract_cyborg_part(map, mode, 2u, 3, &g2v);
+	src.geo0_armor = to_chief_part(&g0a, 1);
+	src.geo0_visor = to_chief_part(&g0v, 0);
+	src.geo2_armor = to_chief_part(&g2a, 0);
+	src.geo2_visor = to_chief_part(&g2v, 0);
+
+	for (ti = 0; ti < 4; ti++)
+	{
+		struct rt_refine_mesh m;
+		struct rt_chief_tier_stats st;
+		uint32_t knee_folds = 0u;
+		uint32_t knee_tris = 0u;
+
+		rt_refine_mesh_init(&m);
+		memset(&st, 0, sizeof(st));
+		CHECK(rt_chief_build_tier_mesh(&src, ti, 102u, 103u, &m, &st) == 1);
+		CHECK(st.total_tris == exp_tris[ti]);
+		CHECK(m.tcount == exp_tris[ti]);
+		CHECK(st.min_area_ratio >= 0.12);
+
+		/* Independently check all rear-knee shell triangles under poses 4 & 8 (48 deg hierarchical bend) */
+		if (ti <= 2)
+		{
+			int si;
+			for (si = 0; si < 2; si++)
+			{
+				double side = (si == 0) ? -1.0 : 1.0;
+				double pm[RT_CHIEF_NODE_COUNT][4][4];
+				double q[4][4];
+				uint32_t nb_i, f;
+				for (nb_i = 0u; nb_i < RT_CHIEF_NODE_COUNT; nb_i++)
+					test_mat4_eye(pm[nb_i]);
+				test_mat4_rot_about(0.0, side * 36.0, 0.0, dpiv[1], pm[1]);
+				memcpy(pm[4], pm[1], sizeof(q));
+				memcpy(pm[8], pm[1], sizeof(q));
+				test_mat4_rot_about(0.0, -side * 36.0, 0.0, dpiv[2], pm[2]);
+				memcpy(pm[5], pm[2], sizeof(q));
+				memcpy(pm[11], pm[2], sizeof(q));
+				test_mat4_rot_about(0.0, 48.0, 0.0, dpiv[4], q);
+				test_mat4_mul(pm[4], q, pm[4]);
+				test_mat4_mul(pm[8], q, pm[8]);
+				test_mat4_rot_about(0.0, 48.0, 0.0, dpiv[5], q);
+				test_mat4_mul(pm[5], q, pm[5]);
+				test_mat4_mul(pm[11], q, pm[11]);
+
+				for (f = 0u; f < st.shell_tris; f++)
+				{
+					uint32_t idx[3];
+					double bp[3][3], pp[3][3], e1[3], e2[3], a_bind[3], a_posed[3], a_rot[3];
+					double avgm[3][3], cx;
+					int c, r, col, is_knee = 1;
+
+					idx[0] = m.tris[3u * f + 0u];
+					idx[1] = m.tris[3u * f + 1u];
+					idx[2] = m.tris[3u * f + 2u];
+					for (c = 0; c < 3; c++)
+					{
+						uint16_t n0 = m.nodes2[2u * idx[c] + 0u];
+						uint16_t n1 = m.nodes2[2u * idx[c] + 1u];
+						float w1 = m.weights2[2u * idx[c] + 1u];
+						int ok0 = (n0 == 1u || n0 == 2u || n0 == 4u || n0 == 5u);
+						int ok1 = (w1 <= 0.0f) || (n1 == 1u || n1 == 2u || n1 == 4u || n1 == 5u);
+						if (!ok0 || !ok1) { is_knee = 0; break; }
+					}
+					if (!is_knee) continue;
+					cx = ((double)m.pos[3u * idx[0]] + (double)m.pos[3u * idx[1]] + (double)m.pos[3u * idx[2]]) / 3.0;
+					if (cx >= -0.030) continue;
+					/* Restrict to knee-joint Z band (0.17..0.28 WU) */
+					{
+						double cz = ((double)m.pos[3u * idx[0] + 2u] + (double)m.pos[3u * idx[1] + 2u] + (double)m.pos[3u * idx[2] + 2u]) / 3.0;
+						if (cz < 0.17 || cz > 0.28) continue;
+					}
+					knee_tris++;
+					memset(avgm, 0, sizeof(avgm));
+					for (c = 0; c < 3; c++)
+					{
+						uint32_t vi = idx[c];
+						uint16_t n0 = m.nodes2[2u * vi + 0u];
+						uint16_t n1 = m.nodes2[2u * vi + 1u];
+						double w0 = (double)m.weights2[2u * vi + 0u];
+						double w1 = (double)m.weights2[2u * vi + 1u];
+						double cm[3][4];
+						for (r = 0; r < 3; r++)
+						{
+							bp[c][r] = (double)m.pos[3u * vi + (uint32_t)r];
+							for (col = 0; col < 4; col++)
+								cm[r][col] = w0 * pm[n0][r][col] + w1 * pm[n1][r][col];
+							for (col = 0; col < 3; col++)
+								avgm[r][col] += (1.0 / 3.0) * cm[r][col];
+						}
+						for (r = 0; r < 3; r++)
+							pp[c][r] = cm[r][0] * bp[c][0] + cm[r][1] * bp[c][1] + cm[r][2] * bp[c][2] + cm[r][3];
+					}
+					for (r = 0; r < 3; r++) { e1[r] = bp[1][r] - bp[0][r]; e2[r] = bp[2][r] - bp[0][r]; }
+					a_bind[0] = e1[1] * e2[2] - e1[2] * e2[1];
+					a_bind[1] = e1[2] * e2[0] - e1[0] * e2[2];
+					a_bind[2] = e1[0] * e2[1] - e1[1] * e2[0];
+					for (r = 0; r < 3; r++) { e1[r] = pp[1][r] - pp[0][r]; e2[r] = pp[2][r] - pp[0][r]; }
+					a_posed[0] = e1[1] * e2[2] - e1[2] * e2[1];
+					a_posed[1] = e1[2] * e2[0] - e1[0] * e2[2];
+					a_posed[2] = e1[0] * e2[1] - e1[1] * e2[0];
+					for (r = 0; r < 3; r++)
+						a_rot[r] = avgm[r][0] * a_bind[0] + avgm[r][1] * a_bind[1] + avgm[r][2] * a_bind[2];
+					if (a_posed[0] * a_rot[0] + a_posed[1] * a_rot[1] + a_posed[2] * a_rot[2] <= 0.0)
+						knee_folds++;
+				}
+			}
+			CHECK(knee_folds == 0u);
+		}
+		printf("  [OK] chief_r15_tier_%d: tris=%u min_area_ratio=%.6f rear_knee_checked=%u knee_folds=%u\n",
+		       ti, st.total_tris, st.min_area_ratio, knee_tris, knee_folds);
+		rt_refine_mesh_free(&m);
+	}
+
+	loaded_skinned_part_free(&g0a);
+	loaded_skinned_part_free(&g0v);
+	loaded_skinned_part_free(&g2a);
+	loaded_skinned_part_free(&g2v);
+	printf("[PASS] Chief R15 hierarchical synthetic pose guard: all 4 tiers exact tris, min_area_ratio >= 0.12, 0 rear-knee folds\n");
+}
+
 int main(void)
 {
 	struct xbox_map map;
 	const char *map_path = "/home/paulhontz/dev/goath1/assets/maps/bloodgulch.map";
 
-	printf("=== FP Recipe Provider Verification (Pistol R42 & Sniper R9) ===\n");
+	printf("=== FP Recipe Provider & Chief Pose-Guard Verification ===\n");
 	test_pistol_atlas_roundtrip();
 	test_sniper_atlas_roundtrip();
 
 	CHECK(xbox_map_load(map_path, &map));
 	test_pistol_r42_provider(&map);
 	test_sniper_r9_provider(&map);
+	test_fp_clean_install_per_node_collector(&map);
+	test_chief_r15_knee_pose_guard(&map);
 	xbox_map_free(&map);
 
-	printf("=== ALL FP RECIPE VERIFICATION CHECKS PASSED ===\n");
+	printf("=== ALL FP RECIPE & CHIEF POSE-GUARD VERIFICATION CHECKS PASSED ===\n");
 	return 0;
 }

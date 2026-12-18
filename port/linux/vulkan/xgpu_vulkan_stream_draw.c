@@ -24,6 +24,9 @@ extern void xgpu_vulkan_pass_next_hint(uint32_t hints);
 extern int vkstream_pt_collapse_d3d8(void);
 extern void vkstream_pt_prepass_depth_clear_flush(int needed);
 extern int vkstream_post_3d_view;
+extern int xgpu_vulkan_terrain_has_ground_grid(void);
+extern int xgpu_vulkan_terrain_drape_point(float px, float py, float z_ref, float max_dz,
+	float *out_z, float *out_nz);
 
 static void draw_walk(const struct draw_input *input);
 static int sky_capture_would_skip(void);
@@ -34,6 +37,8 @@ static int pt_plasma_shield_try_draw(const struct draw_input *input);
 static int hud_batch_enqueue(const struct draw_input *input);
 static void hud_batch_aux_check_feedback(void);
 void vkstream_hud_batch_flush(void);
+static int decal_drape_terrain(const struct draw_input *in, struct draw_input *out,
+	struct vertex_source *out_source);
 
 
 /* (M3) a draw of the structure's passes whose light the compose applies
@@ -881,7 +886,17 @@ static void draw_input(const struct draw_input *input)
 		(vkstream_s->pipeline.color_mask != 0 || vkstream_s->pipeline.depth_write != 0))
 		vkstream_pt_deferred_flush();
 	compose_unlit();
-	draw_walk(input);
+	if (!vkstream_s->preparing && vkstream_decal_categories(vkstream_sky.category) &&
+		vkstream_sky.category != DECAL_CATEGORY_TEXTURES)
+	{
+		struct draw_input draped_input;
+		struct vertex_source draped_source;
+		const struct draw_input *draw_in = decal_drape_terrain(input, &draped_input, &draped_source) ?
+			&draped_input : input;
+		draw_walk(draw_in);
+	}
+	else
+		draw_walk(input);
 	if (vkstream_sky.category == SKY_CATEGORY || vkstream_sky.category == SKY_LIGHT_CATEGORY)
 		vkstream_glass_batch_flush();
 	vkstream_sky_capture(input);
@@ -4195,6 +4210,215 @@ static int decal_variant_draw(const struct draw_input *input, int under, int mod
 	return decal_variant_draw_kind(input, under, mode, use_blood);
 }
 
+/* Conformally subdivide and drape walkable-ground retail BSP decal triangles onto the
+ * host-subdivided, vertically displaced terrain mesh (xgpu_vulkan_terrain.c).
+ * Halo's decal builder (source/effects/decals.c) projects decals onto the undisplaced
+ * retail collision BSP; on displaced terrain such as b30 beach (dunes up to +0.16 wu /
+ * +0.055 wu rock sand-collars), flat retail decal quads intersect the displaced terrain
+ * triangles in the VisBuf depth buffer along razor-sharp straight triangle edges.
+ * Wall/cliff decals (|fn.z| <= 0.50) and decals off the displaced ground grid are left
+ * untouched so nothing floats through walls, ceilings, or bridges. */
+static float *decal_drape_scratch = NULL;
+static size_t decal_drape_scratch_cap = 0;
+
+static int decal_drape_reserve(size_t floats_needed)
+{
+	size_t cap;
+	float *grown;
+
+	if (floats_needed <= decal_drape_scratch_cap)
+		return 1;
+	cap = decal_drape_scratch_cap ? decal_drape_scratch_cap : 16384u;
+	while (cap < floats_needed)
+		cap *= 2u;
+	grown = realloc(decal_drape_scratch, cap * sizeof(float));
+	if (!grown)
+		return 0;
+	decal_drape_scratch = grown;
+	decal_drape_scratch_cap = cap;
+	return 1;
+}
+
+static int decal_drape_terrain(const struct draw_input *in, struct draw_input *out,
+	struct vertex_source *out_source)
+{
+	const float *src_floats;
+	uint32_t stride, nfloats, src_verts, tri_count, t, out_verts = 0u;
+	uint32_t max_out_verts = 65536u;
+	float base_step;
+	int any_draped = 0;
+
+	if (!in || vkstream_s->preparing || !xgpu_vulkan_terrain_has_ground_grid())
+		return 0;
+	if (in->primitive != _primitive_triangles || in->count < 3u || (in->count % 3u) != 0u)
+		return 0;
+	if (in->present != 1u || in->index_buffer != NULL || in->vertex_offset != 0 ||
+		!in->sources || in->sources[0].segment != NULL || !in->sources[0].data)
+		return 0;
+	if (!in->attributes || !in->strides ||
+		in->attributes[0].format != VK_FORMAT_R32G32B32A32_SFLOAT ||
+		in->attributes[0].binding != 0u || in->attributes[0].offset != 0u)
+		return 0;
+	stride = in->strides[0];
+	if (stride < 16u || (stride % 16u) != 0u || stride > 128u)
+		return 0;
+	nfloats = stride / (uint32_t)sizeof(float);
+	src_verts = (uint32_t)(in->sources[0].bytes / stride);
+	if (src_verts < 3u)
+		return 0;
+	src_floats = (const float *)in->sources[0].data;
+	tri_count = in->count / 3u;
+	/* Adapt sub-edge density cleanly if a huge batch arrives so output stays bounded. */
+	base_step = tri_count > 256u ? 0.30f : (tri_count > 96u ? 0.22f : 0.16f);
+
+	for (t = 0u; t < tri_count; t++)
+	{
+		uint32_t i0 = in->indices ? (uint32_t)in->indices[t * 3u + 0u] : (t * 3u + 0u);
+		uint32_t i1 = in->indices ? (uint32_t)in->indices[t * 3u + 1u] : (t * 3u + 1u);
+		uint32_t i2 = in->indices ? (uint32_t)in->indices[t * 3u + 2u] : (t * 3u + 2u);
+		const float *v0, *v1, *v2;
+		float e1x, e1y, e1z, e2x, e2y, e2z, fx, fy, fz, flen;
+		float gz0, gnz0, gz1, gnz1, gz2, gnz2, gzc, gnzc;
+		int h0 = 0, h1 = 0, h2 = 0, hc = 0, drape_tri = 0;
+
+		if (i0 >= src_verts || i1 >= src_verts || i2 >= src_verts)
+			continue;
+		v0 = src_floats + (size_t)i0 * nfloats;
+		v1 = src_floats + (size_t)i1 * nfloats;
+		v2 = src_floats + (size_t)i2 * nfloats;
+
+		e1x = v1[0] - v0[0]; e1y = v1[1] - v0[1]; e1z = v1[2] - v0[2];
+		e2x = v2[0] - v0[0]; e2y = v2[1] - v0[1]; e2z = v2[2] - v0[2];
+		fx = e1y * e2z - e1z * e2y;
+		fy = e1z * e2x - e1x * e2z;
+		fz = e1x * e2y - e1y * e2x;
+		flen = sqrtf(fx * fx + fy * fy + fz * fz);
+
+		/* Only drape walkable-ground triangles (|fn.z| > 0.50); keep vertical walls untouched. */
+		if (flen > 1.0e-8f && fabsf(fz) > 0.50f * flen)
+		{
+			float cx = (v0[0] + v1[0] + v2[0]) * (1.0f / 3.0f);
+			float cy = (v0[1] + v1[1] + v2[1]) * (1.0f / 3.0f);
+			float cz = (v0[2] + v1[2] + v2[2]) * (1.0f / 3.0f);
+
+			h0 = xgpu_vulkan_terrain_drape_point(v0[0], v0[1], v0[2], 0.32f, &gz0, &gnz0);
+			h1 = xgpu_vulkan_terrain_drape_point(v1[0], v1[1], v1[2], 0.32f, &gz1, &gnz1);
+			h2 = xgpu_vulkan_terrain_drape_point(v2[0], v2[1], v2[2], 0.32f, &gz2, &gnz2);
+			hc = xgpu_vulkan_terrain_drape_point(cx, cy, cz, 0.32f, &gzc, &gnzc);
+			if (h0 || h1 || h2 || hc)
+				drape_tri = 1;
+		}
+
+		if (!drape_tri)
+		{
+			if (out_verts + 3u > max_out_verts || !decal_drape_reserve((size_t)(out_verts + 3u) * nfloats))
+				return 0;
+			memcpy(decal_drape_scratch + (size_t)out_verts * nfloats, v0, stride);
+			memcpy(decal_drape_scratch + (size_t)(out_verts + 1u) * nfloats, v1, stride);
+			memcpy(decal_drape_scratch + (size_t)(out_verts + 2u) * nfloats, v2, stride);
+			out_verts += 3u;
+			continue;
+		}
+
+		any_draped = 1;
+		{
+			float d01 = sqrtf(e1x * e1x + e1y * e1y);
+			float d02 = sqrtf(e2x * e2x + e2y * e2y);
+			float e3x = v2[0] - v1[0], e3y = v2[1] - v1[1];
+			float d12 = sqrtf(e3x * e3x + e3y * e3y);
+			float max_e = fmaxf(d01, fmaxf(d02, d12));
+			uint32_t N = (uint32_t)ceilf(max_e / base_step);
+			uint32_t add_verts;
+
+			if (N < 1u) N = 1u;
+			if (N > 12u) N = 12u;
+			while (N > 1u && out_verts + N * N * 3u > max_out_verts)
+				N--;
+			add_verts = N * N * 3u;
+			if (out_verts + add_verts > max_out_verts ||
+				!decal_drape_reserve((size_t)(out_verts + add_verts) * nfloats))
+				return 0;
+
+			if (N == 1u)
+			{
+				float *d0 = decal_drape_scratch + (size_t)out_verts * nfloats;
+				float *d1 = d0 + nfloats;
+				float *d2 = d1 + nfloats;
+
+				memcpy(d0, v0, stride);
+				memcpy(d1, v1, stride);
+				memcpy(d2, v2, stride);
+				if (h0) d0[2] = gz0 + 0.0045f / fmaxf(gnz0, 0.55f);
+				if (h1) d1[2] = gz1 + 0.0045f / fmaxf(gnz1, 0.55f);
+				if (h2) d2[2] = gz2 + 0.0045f / fmaxf(gnz2, 0.55f);
+				out_verts += 3u;
+			}
+			else
+			{
+				/* (N+1)*(N+2)/2 <= 91 vertices for N <= 12, nfloats <= 32 */
+				float grid[91][32];
+				uint32_t row_off[14];
+				uint32_t r, c, f, idx = 0u;
+				float inv_n = 1.0f / (float)N;
+
+				for (r = 0u; r <= N; r++)
+				{
+					row_off[r] = idx;
+					for (c = 0u; c <= N - r; c++)
+					{
+						float w1 = (float)c * inv_n;
+						float w2 = (float)r * inv_n;
+						float w0 = 1.0f - w1 - w2;
+						float *p = grid[idx++];
+						float gz, gnz;
+
+						for (f = 0u; f < nfloats; f++)
+							p[f] = w0 * v0[f] + w1 * v1[f] + w2 * v2[f];
+						if (xgpu_vulkan_terrain_drape_point(p[0], p[1], p[2], 0.32f, &gz, &gnz))
+							p[2] = gz + 0.0045f / fmaxf(gnz, 0.55f);
+					}
+				}
+				for (r = 0u; r < N; r++)
+				{
+					for (c = 0u; c < N - r; c++)
+					{
+						uint32_t a = row_off[r] + c;
+						uint32_t b = row_off[r] + c + 1u;
+						uint32_t cv = row_off[r + 1u] + c;
+						float *dst = decal_drape_scratch + (size_t)out_verts * nfloats;
+
+						memcpy(dst, grid[a], stride);
+						memcpy(dst + nfloats, grid[b], stride);
+						memcpy(dst + (size_t)2u * nfloats, grid[cv], stride);
+						out_verts += 3u;
+
+						if (c + 1u < N - r)
+						{
+							uint32_t d = row_off[r + 1u] + c + 1u;
+							dst = decal_drape_scratch + (size_t)out_verts * nfloats;
+							memcpy(dst, grid[b], stride);
+							memcpy(dst + nfloats, grid[d], stride);
+							memcpy(dst + (size_t)2u * nfloats, grid[cv], stride);
+							out_verts += 3u;
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if (!any_draped || !out_verts)
+		return 0;
+	*out = *in;
+	memset(out_source, 0, sizeof(*out_source));
+	out_source->data = decal_drape_scratch;
+	out_source->bytes = (size_t)out_verts * stride;
+	out->sources = out_source;
+	out->indices = NULL;
+	out->count = out_verts;
+	return 1;
+}
+
 /* a draw of the level's decals in a view the compose lit: drawn into the
 material pass's targets (the struct decal above); TRUE where it was, the
 draw then done. A map prepared with the light pass: a decal shader's
@@ -4285,22 +4509,29 @@ int vkstream_decal_draw(const struct draw_input *input)
 			(vkstream_prepass.pt_native ? XGPU_VK_HINT_EXTRA_1_NONE : 0u));
 	}
 	vkstream_decal->depth = depth->image;
-	if (!decal_variant_draw(input, under, mode))
 	{
-		xgpu_vulkan_fail("deferred decals: a decal's variant could not be made (pipeline %u)",
-			(unsigned)vkstream_s->pipeline_id);
-		vkstream_decal->depth = NULL;
-		vkstream_decal->run = 0;
-		xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
-		vkstream_targets_bind();
-	}
-	else
-	{
-		/* (the targets left bound for the next decal, a run of them one pass:
-		decal_run_end, or targets_bind binding any others, ends it) */
-		vkstream_decal->cleared = 1;
-		vkstream_decal->pending = 1;
-		vkstream_decal->run = 1;
+		struct draw_input draped_input;
+		struct vertex_source draped_source;
+		const struct draw_input *draw_in = decal_drape_terrain(input, &draped_input, &draped_source) ?
+			&draped_input : input;
+
+		if (!decal_variant_draw(draw_in, under, mode))
+		{
+			xgpu_vulkan_fail("deferred decals: a decal's variant could not be made (pipeline %u)",
+				(unsigned)vkstream_s->pipeline_id);
+			vkstream_decal->depth = NULL;
+			vkstream_decal->run = 0;
+			xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
+			vkstream_targets_bind();
+		}
+		else
+		{
+			/* (the targets left bound for the next decal, a run of them one pass:
+			decal_run_end, or targets_bind binding any others, ends it) */
+			vkstream_decal->cleared = 1;
+			vkstream_decal->pending = 1;
+			vkstream_decal->run = 1;
+		}
 	}
 	if (!vkstream_decal->said)
 	{
