@@ -26,7 +26,9 @@ CONTROLS = {
 
 
 def generated(fault=None):
-    source = read(SOURCE)
+    source = (read(SOURCE) + "\n" +
+              read("port/linux/vulkan/xgpu_vulkan_lt2_emitters.inc") + "\n" +
+              read("port/linux/vulkan/xgpu_vulkan_lt2_hybrid_legacy.inc"))
     header = read("port/linux/vulkan/xgpu_vulkan_lt2.h")
     decls = "".join(re.findall(r"^#define LT2_BAKE_(?:SUNS|SKY_AT|SKY_MOST|LAMPS_AT|LAMPS_MOST|LAMP_STILL)\b[^\n]*\n",
                                source, re.M))

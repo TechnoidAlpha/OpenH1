@@ -10,7 +10,9 @@ from harness import CHECK_FAILED, build, function, mutated, read, run  # noqa: E
 
 
 def program(fault=None):
-    source = read("port/linux/vulkan/xgpu_vulkan_lt2_bake.c")
+    source = (read("port/linux/vulkan/xgpu_vulkan_lt2_bake.c") + "\n" +
+              read("port/linux/vulkan/xgpu_vulkan_lt2_emitters.inc") + "\n" +
+              read("port/linux/vulkan/xgpu_vulkan_lt2_hybrid_legacy.inc"))
     code = "\n".join(function(source, name) for name in (
         "lt2_bake_alpha_words", "lt2_bake_alpha_texels", "lt2_bake_texel_buffers", "lt2_bake_mode",
         "lt2_bake_glow_run", "lt2_bake_glow_busy", "lt2_bake_lights_bound", "lt2_bake_near",
