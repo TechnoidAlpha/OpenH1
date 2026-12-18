@@ -815,14 +815,14 @@ int main(int argc, char **argv)
 			"%s", "the shipped b30 refused");
 		CHECK(beacon_keys.door_count == 1 && beacon_keys.doors[0].box == 0 &&
 			!strcmp(beacon_keys.doors[0].line, "GULAG SEALED"), "the shipped door read as %d box %d \"%s\"",
-			beacon_keys.door_count, beacon_keys.doors[0].box, beacon_keys.doors[0].line);
+			(int)beacon_keys.door_count, beacon_keys.doors[0].box, beacon_keys.doors[0].line);
 		CHECK(beacon_keys.doors[0].sides == DOOR_SIDES, "the shipped door's sides read as %lx, not %lx (a side no "
 			"player reaches drawn, or one a player reaches left dark)", (unsigned long)beacon_keys.doors[0].sides,
 			(unsigned long)DOOR_SIDES);
 		CHECK(beacon_keys.boss_count == 1 && beacon_keys.covenant_count == 5 && beacon_keys.marines_count == 1,
 			"%s", "the shipped boss, squads and Marines read otherwise beside the door");
 		CHECK(glassed_reads_doors("") && beacon_keys.door_count == 0, "the file without its door read with %d",
-			beacon_keys.door_count);
+			(int)beacon_keys.door_count);
 		CHECK(glassed_reads_doors("glow = [\"south\"]\n") && beacon_keys.door_count == 1 &&
 			beacon_keys.doors[0].sides == FLAG(ROYALE_SIDE_SOUTH) && !beacon_keys.doors[0].line[0],
 			"%s", "a glow alone refused or read otherwise");
