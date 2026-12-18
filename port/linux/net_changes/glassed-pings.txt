@@ -1,4 +1,0 @@
-a Glassed game's pings are played though it has no teams: the host takes a
-squad player's ping and sends it on to the machines of that player's squad
-(network_markers.c's markers_available and markers_sees, glassed_screen.c),
-never to another squad's or a gulag fighter's; an older machine refuses them
