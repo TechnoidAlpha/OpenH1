@@ -29,6 +29,11 @@ What is seen and heard (each machine's own, nothing simulated):
 - a low hum, louder nearer the front;
 - the HUD: "GLASSING IN 0:30" while it holds, "MOVE" and an arrow toward
   safety near or behind the front, and the screen's edge warning.
+
+(Glassed's) The island file's sealed doors (blocked boxes it marks) are drawn
+here too, after the fire, with its material: a faint Halo-blue wall over each
+side the file names, from the floor outside it to the ceiling or the box's
+top, pulsing slowly, a little brighter while this machine's player is near.
 */
 
 #include "cseries.h"
@@ -653,6 +658,25 @@ static struct
 	unsigned long effect_seed;
 } royale_beam;
 
+/* (Glassed's sealed doors) each glowing side's columns, at most
+ROYALE_BEAM_SEAM_POINTS a spacing apart, how far outside the side they
+stand, and how near this machine's player brightens the wall (world units) */
+#define ROYALE_BEAM_DOOR_SPACING 0.25f
+#define ROYALE_BEAM_DOOR_OUTSIDE 0.05f
+#define ROYALE_BEAM_DOOR_NEAR 2.0f
+
+/* (Glassed's sealed doors) each machine's own, found once a game
+(royale_beam_find_doors): each side's columns kept, where each stands, and
+its wall's floor and top */
+static struct
+{
+	boolean found;
+	short columns[ROYALE_GLASSED_MAXIMUM_DOORS][NUMBER_OF_ROYALE_SIDES];
+	real_point2d points[ROYALE_GLASSED_MAXIMUM_DOORS][NUMBER_OF_ROYALE_SIDES][ROYALE_BEAM_SEAM_POINTS];
+	real floors[ROYALE_GLASSED_MAXIMUM_DOORS][NUMBER_OF_ROYALE_SIDES][ROYALE_BEAM_SEAM_POINTS];
+	real tops[ROYALE_GLASSED_MAXIMUM_DOORS][NUMBER_OF_ROYALE_SIDES][ROYALE_BEAM_SEAM_POINTS];
+} royale_beam_doors;
+
 static long royale_beam_first_tag(
 	long group,
 	char const *const *names,
@@ -729,6 +753,7 @@ void royale_beam_start(
 	short index;
 
 	csmemset(&royale_beam, 0, sizeof(royale_beam));
+	csmemset(&royale_beam_doors, 0, sizeof(royale_beam_doors));
 	royale_beam.play_start = NONE;
 	royale_beam.hum = NONE;
 	for (index = 0; index < ROYALE_MAXIMUM_PLAYERS; index++)
@@ -1643,6 +1668,181 @@ static void royale_beam_draw_column(
 	}
 }
 
+/* (Glassed's sealed doors) where each glowing side's wall stands, found once
+a game from the structure: at each column just outside the side, the floor
+(the first front-facing surface down from the box's top) and the wall's top
+(the ceiling over that floor, or the box's top). A column with no floor
+within the box's height, or under a ceiling lower than a player, has no
+wall: the rock and the solid parts of a side are left out */
+static void royale_beam_find_doors(
+	struct royale_map_config const *config,
+	struct royale_glassed_config const *glassed)
+{
+	unsigned long flags = FLAG(_collision_test_structure_bit) | FLAG(_collision_test_front_facing_surfaces_bit);
+	short door;
+	short side;
+
+	csmemset(&royale_beam_doors, 0, sizeof(royale_beam_doors));
+	royale_beam_doors.found = TRUE;
+	for (door = 0; door < glassed->door_count; door++)
+	{
+		struct royale_glassed_door const *marks = &glassed->doors[door];
+		struct royale_bounds const *box;
+
+		if (!VALID_INDEX(marks->box, config->blocked_entrance_count))
+			continue;
+		box = &config->blocked_entrances[marks->box].bounds;
+		for (side = 0; side < NUMBER_OF_ROYALE_SIDES; side++)
+		{
+			/* (north and south run along x, east and west along y) */
+			boolean along_x = side == ROYALE_SIDE_NORTH || side == ROYALE_SIDE_SOUTH;
+			real start = along_x ? box->minimum.x : box->minimum.y;
+			real length = along_x ? box->maximum.x - box->minimum.x : box->maximum.y - box->minimum.y;
+			short count = (short)MIN(ROYALE_BEAM_SEAM_POINTS, (long)(length / ROYALE_BEAM_DOOR_SPACING) + 1);
+			short kept = 0;
+			short column;
+
+			if (!TEST_FLAG(marks->sides, side) || count < 2)
+				continue;
+			for (column = 0; column < count; column++)
+			{
+				real along = start + length * (real)column / (real)(count - 1);
+				struct collision_result collision;
+				real_point3d from;
+				real_vector3d way;
+				real floor;
+				real top = box->maximum.z;
+
+				from.x = side == ROYALE_SIDE_EAST ? box->maximum.x + ROYALE_BEAM_DOOR_OUTSIDE :
+					side == ROYALE_SIDE_WEST ? box->minimum.x - ROYALE_BEAM_DOOR_OUTSIDE : along;
+				from.y = side == ROYALE_SIDE_NORTH ? box->maximum.y + ROYALE_BEAM_DOOR_OUTSIDE :
+					side == ROYALE_SIDE_SOUTH ? box->minimum.y - ROYALE_BEAM_DOOR_OUTSIDE : along;
+				from.z = box->maximum.z;
+				way.i = 0.0f;
+				way.j = 0.0f;
+				way.k = box->minimum.z - box->maximum.z;
+				if (!collision_test_vector(flags, &from, &way, NONE, &collision))
+					continue;
+				floor = collision.point.z;
+				from.z = floor + 0.05f;
+				way.k = box->maximum.z - from.z;
+				if (way.k > 0.0f && collision_test_vector(flags, &from, &way, NONE, &collision))
+					top = collision.point.z;
+				if (top - floor < 0.5f)
+					continue;
+				royale_beam_doors.points[door][side][kept].x = from.x;
+				royale_beam_doors.points[door][side][kept].y = from.y;
+				royale_beam_doors.floors[door][side][kept] = floor;
+				royale_beam_doors.tops[door][side][kept] = top;
+				kept++;
+			}
+			royale_beam_doors.columns[door][side] = kept;
+			platform_log("royale door: door %d's side %d: %d of %d columns walled, from (%.2f %.2f) to (%.2f %.2f)",
+				(int)door, (int)side, (int)kept, (int)count, kept ? royale_beam_doors.points[door][side][0].x : 0.0f,
+				kept ? royale_beam_doors.points[door][side][0].y : 0.0f,
+				kept ? royale_beam_doors.points[door][side][kept - 1].x : 0.0f,
+				kept ? royale_beam_doors.points[door][side][kept - 1].y : 0.0f);
+			for (column = 0; column < kept; column++)
+			{
+				platform_log("royale door: door %d's side %d at (%.2f %.2f): floor %.2f, top %.2f", (int)door, (int)side,
+					royale_beam_doors.points[door][side][column].x, royale_beam_doors.points[door][side][column].y,
+					royale_beam_doors.floors[door][side][column], royale_beam_doors.tops[door][side][column]);
+			}
+		}
+	}
+}
+
+/* (Glassed's sealed doors) the glow: on each side the island file names, a
+wall from the floor outside it to its top, through the contrail's material
+as the fire's strips are (its texture along the wall, drifting slowly),
+faint Halo blue, pulsing once every two seconds, a little brighter while
+this machine's player is within ROYALE_BEAM_DOOR_NEAR of the box. Drawn
+while a player may stand on the island and the boxes hold (INSERTION, PLAY,
+ENDGAME), in Glassed alone */
+static void royale_beam_render_doors(
+	void)
+{
+	static struct royale_beam_strip strip;
+	struct royale_map_config const *config = royale_map_config_get();
+	struct royale_glassed_config const *glassed = royale_glassed_config_get();
+	enum royale_phase phase = royale_phase();
+	real seconds;
+	real_point3d eye;
+	boolean have_eye = FALSE;
+	short door;
+	short side;
+
+	if (!royale_active() || !config || !glassed || glassed->door_count == 0 || royale_beam.contrail == NONE ||
+		!(royale_beam.ticks_per_second > 0.0f) ||
+		(phase != ROYALE_PHASE_INSERTION && phase != ROYALE_PHASE_PLAY && phase != ROYALE_PHASE_ENDGAME))
+	{
+		return;
+	}
+	if (!royale_beam_doors.found)
+		royale_beam_find_doors(config, glassed);
+	seconds = (real)royale_beam.ticks / royale_beam.ticks_per_second;
+	{
+		long player_index = local_player_get_player_index(render.local_player_index);
+		struct player_datum *player = player_index != NONE ? player_try_and_get(player_index) : NULL;
+
+		if (player && player->unit_index != NONE && object_header_try_and_get(player->unit_index))
+		{
+			object_get_origin(player->unit_index, &eye);
+			have_eye = TRUE;
+		}
+	}
+	for (door = 0; door < glassed->door_count; door++)
+	{
+		struct royale_bounds const *box;
+		real strength = 0.27f + 0.08f * sinf(seconds * ROYALE_BEAM_PI);
+
+		if (!VALID_INDEX(glassed->doors[door].box, config->blocked_entrance_count))
+			continue;
+		box = &config->blocked_entrances[glassed->doors[door].box].bounds;
+		if (have_eye)
+		{
+			real dx = eye.x < box->minimum.x ? box->minimum.x - eye.x : eye.x > box->maximum.x ? eye.x - box->maximum.x : 0.0f;
+			real dy = eye.y < box->minimum.y ? box->minimum.y - eye.y : eye.y > box->maximum.y ? eye.y - box->maximum.y : 0.0f;
+			real dz = eye.z < box->minimum.z ? box->minimum.z - eye.z : eye.z > box->maximum.z ? eye.z - box->maximum.z : 0.0f;
+
+			if (dx * dx + dy * dy + dz * dz <= ROYALE_BEAM_DOOR_NEAR * ROYALE_BEAM_DOOR_NEAR)
+				strength += 0.12f;
+		}
+		for (side = 0; side < NUMBER_OF_ROYALE_SIDES; side++)
+		{
+			short columns = royale_beam_doors.columns[door][side];
+			short column;
+
+			csmemset(&strip, 0, sizeof(strip));
+			for (column = 0; column <= columns; column++)
+			{
+				real_point2d const *point = &royale_beam_doors.points[door][side][column];
+				real_point3d p0, p1;
+
+				/* (a strip broken where columns were left out: those kept
+				stand a spacing apart along the side) */
+				if (column == columns || (strip.pairs > 0 &&
+					fabsf(point->x - royale_beam_doors.points[door][side][column - 1].x) +
+					fabsf(point->y - royale_beam_doors.points[door][side][column - 1].y) > 1.5f * ROYALE_BEAM_DOOR_SPACING))
+				{
+					royale_beam_strip_draw(&strip);
+					csmemset(&strip, 0, sizeof(strip));
+					if (column == columns)
+						break;
+				}
+				p0.x = p1.x = point->x;
+				p0.y = p1.y = point->y;
+				p0.z = royale_beam_doors.floors[door][side][column] - 0.05f;
+				p1.z = royale_beam_doors.tops[door][side][column];
+				/* (the texture's length along the wall, a stretch every 3
+				units, drifting) */
+				royale_beam_strip_add(&strip, &p0, &p1, (point->x + point->y) / 3.0f + seconds * 0.12f,
+					royale_beam_pixel(0.35f, 0.75f, 1.0f, strength), royale_beam_pixel(0.35f, 0.75f, 1.0f, strength * 0.7f));
+			}
+		}
+	}
+}
+
 /* a ring's drawing (Glassed's): the beam itself, one huge column on its
 point off the map from the drop on; and once the fire reaches the island, the
 columns, the haze, the seam and the wall along its arc where it crosses the
@@ -1743,7 +1943,8 @@ static void royale_beam_render_ring(
 	}
 }
 
-void royale_beam_render(
+/* the fire's drawing, Royale's or a ring's */
+static void royale_beam_render_fire(
 	void)
 {
 	static struct royale_beam_strip strip;
@@ -1846,6 +2047,14 @@ void royale_beam_render(
 		}
 		royale_beam_strip_draw(&strip);
 	}
+}
+
+void royale_beam_render(
+	void)
+{
+	royale_beam_render_fire();
+	/* (Glassed's sealed doors: after the fire, so the two do not fight) */
+	royale_beam_render_doors();
 }
 
 /* ---- the HUD */
@@ -1980,6 +2189,7 @@ void royale_beam_reset(
 	void)
 {
 	csmemset(&royale_beam, 0, sizeof(royale_beam));
+	csmemset(&royale_beam_doors, 0, sizeof(royale_beam_doors));
 	royale_beam.play_start = NONE;
 	royale_beam.contrail = NONE;
 	royale_beam.fire_effect = NONE;

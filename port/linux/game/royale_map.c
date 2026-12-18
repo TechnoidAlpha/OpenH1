@@ -29,6 +29,17 @@ the water (below the bounds' bottom) is put back where they last stood
 inside. Players in a Pelican, falling, in the gulag or out of the game are
 left to their own lanes. Every rule is simulation: the same on every
 machine, from the game's state alone.
+
+(Glassed's) A blocked box the island file draws as a sealed door
+(royale_beam.c draws its glow) tells a player standing at one of its glowing
+sides, or pushed out of it, its line on their own screen: each machine its
+own players', from the same state; nothing is sent.
+
+HALO_GLASSED_DOOR_TEST=<second> (a test's, the host's): from that match
+second, each player on the ground in turn (slot order, 15 seconds apart) is
+walked into the first sealed door from outside its west side, a second at
+each spot: 2 outside, 0.5 outside, 0.4 inside (pushed out), then left 2.5
+outside. Each machine logs its own players' line as it shows and goes.
 */
 
 #include "cseries.h"
@@ -42,9 +53,11 @@ machine, from the game's state alone.
 #include "scenario/scenario.h"
 #include "scenario/scenario_definitions.h"
 #include "tag_files/tag_groups.h"
+#include "networking/network_game_globals.h"
 #include "royale.h"
 #include "royale_map.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 /* ---------- constants */
@@ -67,6 +80,12 @@ flags at 4) */
 /* how far past a blocked entrance's side a player is put, and how far below
 the bounds' bottom a player still stands (wading at the water's edge) */
 #define ROYALE_MAP_PUSH_MARGIN 0.25f
+
+/* (Glassed's) how far outside a sealed door's glowing side a player is told
+its line */
+#define ROYALE_MAP_DOOR_REACH 0.75f
+
+void platform_log(char const *format, ...);
 
 /* the vehicles of the campaign's cutscenes and scripts, by their tags'
 names' last part */
@@ -103,6 +122,15 @@ static struct
 	struct royale_map_config const *config;
 	boolean safe_valid[ROYALE_MAXIMUM_PLAYERS];
 	real_point3d safe_point[ROYALE_MAXIMUM_PLAYERS];
+	/* (Glassed's) the match tick each player last stood at a sealed door
+	(NONE: never) and which door, and whether a local player's line shows
+	(logged as it shows and as it goes) */
+	long door_tick[ROYALE_MAXIMUM_PLAYERS];
+	short door_index[ROYALE_MAXIMUM_PLAYERS];
+	boolean door_shown[ROYALE_MAXIMUM_PLAYERS];
+	/* (the door test) its match second, NONE off; the players walked so far */
+	long door_test_second;
+	short door_test_walked;
 } royale_map;
 
 /* ---------- private code */
@@ -288,12 +316,151 @@ static short royale_map_keep_point(struct royale_map_config const *config, real_
 	return _royale_map_kept_inside;
 }
 
+/* (Glassed's) a player at a sealed door: standing in the world (ALIVE or
+DOWNED), at a height inside the box, and inside it (about to be pushed out)
+or within ROYALE_MAP_DOOR_REACH outside one of its glowing sides (flag per
+enum royale_side), over that side's span */
+static boolean royale_map_near_door(struct royale_bounds const *box, long sides, short state,
+	real_point3d const *point)
+{
+	boolean along_x = point->x >= box->minimum.x && point->x <= box->maximum.x;
+	boolean along_y = point->y >= box->minimum.y && point->y <= box->maximum.y;
+
+	if ((state != ROYALE_PLAYER_ALIVE && state != ROYALE_PLAYER_DOWNED) || !sides ||
+		point->z < box->minimum.z || point->z > box->maximum.z)
+	{
+		return FALSE;
+	}
+	if (along_x && along_y)
+		return TRUE;
+	return (along_x && TEST_FLAG(sides, ROYALE_SIDE_NORTH) && point->y > box->maximum.y &&
+			point->y - box->maximum.y <= ROYALE_MAP_DOOR_REACH) ||
+		(along_y && TEST_FLAG(sides, ROYALE_SIDE_EAST) && point->x > box->maximum.x &&
+			point->x - box->maximum.x <= ROYALE_MAP_DOOR_REACH) ||
+		(along_x && TEST_FLAG(sides, ROYALE_SIDE_SOUTH) && point->y < box->minimum.y &&
+			box->minimum.y - point->y <= ROYALE_MAP_DOOR_REACH) ||
+		(along_y && TEST_FLAG(sides, ROYALE_SIDE_WEST) && point->x < box->minimum.x &&
+			box->minimum.x - point->x <= ROYALE_MAP_DOOR_REACH);
+}
+
+/* (Glassed's) a player at a sealed door with a line, before they are kept
+(so one inside its box, about to be pushed out, counts): the tick kept; a
+local player's line logged as it shows and as it goes */
+static void royale_map_door_player(long player_index, struct player_datum const *player)
+{
+	struct royale_glassed_config const *glassed = royale_glassed_config_get();
+	struct royale_map_config const *config = royale_map.config;
+	long slot = DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index);
+	short state = (short)royale_player_state(player_index);
+	real_point3d origin = { 0.0f, 0.0f, 0.0f };
+	short local;
+	short index;
+	boolean shown;
+
+	if (!glassed || glassed->door_count == 0 || !VALID_INDEX(slot, ROYALE_MAXIMUM_PLAYERS))
+		return;
+	if (player->unit_index != NONE && (state == ROYALE_PLAYER_ALIVE || state == ROYALE_PLAYER_DOWNED))
+	{
+		/* (a player in a vehicle: the vehicle, as they are kept) */
+		object_get_origin(object_get_ultimate_parent(player->unit_index), &origin);
+		for (index = 0; index < glassed->door_count; index++)
+		{
+			struct royale_glassed_door const *door = &glassed->doors[index];
+
+			if (door->line[0] && VALID_INDEX(door->box, config->blocked_entrance_count) &&
+				royale_map_near_door(&config->blocked_entrances[door->box].bounds, door->sides, state, &origin))
+			{
+				royale_map.door_tick[slot] = royale_match_time();
+				royale_map.door_index[slot] = index;
+				break;
+			}
+		}
+	}
+	for (local = 0; local < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS; local++)
+	{
+		if (local_player_get_player_index(local) == player_index)
+			break;
+	}
+	if (local == MAXIMUM_NUMBER_OF_LOCAL_PLAYERS)
+		return;
+	shown = royale_map_door_line(player_index) != NULL;
+	if (shown != royale_map.door_shown[slot])
+	{
+		royale_map.door_shown[slot] = shown;
+		if (shown)
+		{
+			platform_log("royale door: t%ld \"%s\" shown to local player %d (slot %ld) at (%.2f %.2f %.2f)",
+				royale_match_time(), glassed->doors[royale_map.door_index[slot]].line, (int)local, slot,
+				origin.x, origin.y, origin.z);
+		}
+		else
+			platform_log("royale door: t%ld the line gone for local player %d (slot %ld)", royale_match_time(), (int)local, slot);
+	}
+}
+
 static void royale_map_move(long object_index, real_point3d const *point)
 {
 	struct object_datum *object = object_get(object_index);
 
 	object_set_position(object_index, point, NULL, NULL);
 	object->object.translational_velocity = *global_zero_vector3d;
+}
+
+/* (the door test, the host's) the player in turn walked: 2 outside the first
+door's west side, 0.5 outside, 0.4 inside, then left 2.5 outside, a second
+at each, a unit above the box's foot (the passage's floor, b30's 12.75, is
+1.25 above it: they drop onto it). The players stood so far are counted */
+static void royale_map_door_test(void)
+{
+	struct royale_glassed_config const *glassed = royale_glassed_config_get();
+	struct royale_bounds const *box;
+	struct data_iterator iterator;
+	struct player_datum *player;
+	long elapsed;
+	long second;
+	short turn;
+	short step;
+
+	if (royale_map.door_test_second == NONE || !glassed || glassed->door_count == 0 ||
+		network_game_distributed_client() ||
+		!VALID_INDEX(glassed->doors[0].box, royale_map.config->blocked_entrance_count))
+	{
+		return;
+	}
+	elapsed = royale_match_time() - royale_seconds_to_ticks((real)royale_map.door_test_second);
+	second = royale_seconds_to_ticks(1.0f);
+	if (elapsed < 0 || elapsed % second != 0)
+		return;
+	turn = (short)(elapsed / royale_seconds_to_ticks(15.0f));
+	step = (short)((elapsed - turn * royale_seconds_to_ticks(15.0f)) / second);
+	if (step > 3)
+		return;
+	box = &royale_map.config->blocked_entrances[glassed->doors[0].box].bounds;
+	data_iterator_new(&iterator, player_data);
+	while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
+	{
+		static real const outside[4] = { 2.0f, 0.5f, -0.4f, 2.5f };
+		real_point3d point;
+
+		if ((short)DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.datum_index) != turn)
+			continue;
+		if (player->unit_index == NONE || royale_player_state(iterator.datum_index) != ROYALE_PLAYER_ALIVE ||
+			!royale_insertion_on_ground(iterator.datum_index))
+		{
+			if (step == 0)
+				platform_log("royale door test: t%ld player %d not on the ground: not walked", royale_match_time(), (int)turn);
+			return;
+		}
+		point.x = box->minimum.x - outside[step];
+		point.y = box->maximum.y - 1.0f;
+		point.z = box->minimum.z + 1.0f + 1.25f;
+		royale_map_move(object_get_ultimate_parent(player->unit_index), &point);
+		royale_map.door_test_walked = (short)(turn + 1);
+		platform_log("royale door test: t%ld player %d stood at (%.2f %.2f %.2f), %.1f %s the door's west side",
+			royale_match_time(), (int)turn, point.x, point.y, point.z, outside[step] < 0.0f ? -outside[step] : outside[step],
+			outside[step] < 0.0f ? "inside" : "outside");
+		return;
+	}
 }
 
 static void royale_map_keep_player(long player_index, struct player_datum const *player)
@@ -397,8 +564,33 @@ void royale_map_restore(void)
 
 void royale_map_start(struct royale_map_config const *config)
 {
+	short slot;
+
 	royale_map.config = config;
 	csmemset(royale_map.safe_valid, 0, sizeof(royale_map.safe_valid));
+	for (slot = 0; slot < ROYALE_MAXIMUM_PLAYERS; slot++)
+		royale_map.door_tick[slot] = NONE;
+	csmemset(royale_map.door_shown, 0, sizeof(royale_map.door_shown));
+	royale_map.door_test_second = NONE;
+	royale_map.door_test_walked = 0;
+	if (royale_glassed())
+	{
+		char const *value = royale_test_setting("HALO_GLASSED_DOOR_TEST");
+		char *end;
+		long second = value && *value ? strtol(value, &end, 10) : NONE;
+
+		if (value && *value)
+		{
+			if (*end || second < 0 || second > 3600)
+				platform_log("royale door test: \"%s\" is not a match second (0 to 3600): off", value);
+			else
+			{
+				royale_map.door_test_second = second;
+				platform_log("royale door test: each player on the ground walked into the first door from match second %ld, "
+					"15 s apart", second);
+			}
+		}
+	}
 }
 
 void royale_map_tick(void)
@@ -409,14 +601,46 @@ void royale_map_tick(void)
 	if (!royale_map.config || !royale_map_mode())
 		return;
 	data_iterator_new(&iterator, player_data);
+	royale_map_door_test();
 	while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
+	{
+		royale_map_door_player(iterator.datum_index, player);
 		royale_map_keep_player(iterator.datum_index, player);
+	}
+}
+
+char const *royale_map_door_line(long player_index)
+{
+	struct royale_glassed_config const *glassed = royale_glassed_config_get();
+	long slot = DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index);
+	enum royale_player_state state;
+
+	if (!glassed || !royale_map.config || player_index == NONE || !VALID_INDEX(slot, ROYALE_MAXIMUM_PLAYERS) ||
+		royale_map.door_tick[slot] == NONE)
+	{
+		return NULL;
+	}
+	/* (never for a player out of the world since: in the gulag, watching, out
+	or aboard) */
+	state = royale_player_state(player_index);
+	if ((state != ROYALE_PLAYER_ALIVE && state != ROYALE_PLAYER_DOWNED) ||
+		royale_match_time() - royale_map.door_tick[slot] > royale_seconds_to_ticks((real)ROYALE_MAP_DOOR_LINE_SECONDS))
+	{
+		return NULL;
+	}
+	return glassed->doors[royale_map.door_index[slot]].line;
 }
 
 /* (royale.h) the game's part: no config, no safe points (the level's tags
 are royale_map_restore's) */
 void royale_map_reset(void)
 {
+	short slot;
+
 	royale_map.config = NULL;
 	csmemset(royale_map.safe_valid, 0, sizeof(royale_map.safe_valid));
+	for (slot = 0; slot < ROYALE_MAXIMUM_PLAYERS; slot++)
+		royale_map.door_tick[slot] = NONE;
+	csmemset(royale_map.door_shown, 0, sizeof(royale_map.door_shown));
+	royale_map.door_test_second = NONE;
 }
