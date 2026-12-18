@@ -12,7 +12,7 @@
 //   words  0..3 : pos.xyz, reach
 //   words  4..7 : axis.xyz, meta (bits 0..9 slot, 10..12 shape, 13..14 prop_kind, 15 has_gel, 16 is_flashlight)
 //   words  8..11: lum, floor2, inv_range2, rad
-//   word  12    : aux (line_h for LINE, gel_cos for has_gel, cone_cos for SPOT without gel, else 0)
+//   word  12    : aux (half_len for LINE/RECTANGLE/CAPSULE, gel_cos for has_gel, cone_cos for SPOT without gel, else 0)
 //   words 13..15: packed int16 cell AABB (min | (max << 16)) for x, y, z
 // With flags_cap.w set, active_count * 16 words are followed by one 5:5:4
 // brick index per dispatched group, including the previous lights' vacated bricks.
@@ -27,6 +27,13 @@
 #include "lt2_lights.glsl"
 
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+#ifndef LT2_LIGHT_RECTANGLE
+#define LT2_LIGHT_RECTANGLE 5
+#endif
+#ifndef LT2_LIGHT_CAPSULE
+#define LT2_LIGHT_CAPSULE 6
+#endif
 
 #define LT2_GRID_META_BUFFER (LT2_BUFFER_OWN_LIGHTS + 0)
 #define MAX_ACTIVE_LIGHTS 1024u
@@ -54,6 +61,29 @@ bool grid_sphere_cone(vec3 s, float r, vec3 a, vec3 f, float cosine)
     float sb = r / d;
     float cb = sqrt(max(1.0 - sb * sb, 0.0));
     return ct >= cb || ct * cb + st * sb >= cosine;
+}
+
+float grid_sphere_max_cos(vec3 s, float r, vec3 a, vec3 f)
+{
+    vec3 v = s - a;
+    float d2 = dot(v, v);
+    if (d2 <= r * r)
+        return 1.0;
+    float d = sqrt(d2);
+    float ct = clamp(dot(v, f) / d, -1.0, 1.0);
+    float st = sqrt(max(1.0 - ct * ct, 0.0));
+    float sb = r / d;
+    float cb = sqrt(max(1.0 - sb * sb, 0.0));
+    return ct >= cb ? 1.0 : clamp(ct * cb + st * sb, -1.0, 1.0);
+}
+
+float grid_cone_ramp(float e, float inner_cos, float outer_cos)
+{
+    if (outer_cos <= -1.0)
+        return 1.0;
+    if (inner_cos <= outer_cos)
+        return e > outer_cos ? 1.0 : 0.0;
+    return clamp((e - outer_cos) / (inner_cos - outer_cos), 0.0, 1.0);
 }
 
 void grid_insert_candidate(uint tid, inout uint count, uint packed, float strength)
@@ -126,7 +156,10 @@ void main()
             lt2_buffers[LT2_GRID_META_BUFFER].words[base + 3u]));
         uint meta = lt2_buffers[LT2_GRID_META_BUFFER].words[base + 7u];
         uint shape = (meta >> 10u) & 7u;
-        if (shape != uint(LT2_LIGHT_LINE))
+        bool extended = (shape == uint(LT2_LIGHT_LINE) ||
+            shape == uint(LT2_LIGHT_RECTANGLE) ||
+            shape == uint(LT2_LIGHT_CAPSULE));
+        if (!extended)
         {
             vec3 q = clamp(pos_reach.xyz, brick_low, brick_high);
             vec3 dv = pos_reach.xyz - q;
@@ -142,7 +175,7 @@ void main()
             ivec3 smax_c = smin_c + ivec3(1);
             if (any(lessThan(smax_c, bmin)) || any(greaterThan(smin_c, bmax)))
                 continue;
-            if (shape != uint(LT2_LIGHT_LINE))
+            if (!extended)
             {
                 vec3 slow = vec3(smin_c) * LT2_CELL - LT2_CELL_MARGIN;
                 vec3 shigh = vec3(smax_c + 1) * LT2_CELL + LT2_CELL_MARGIN;
@@ -218,24 +251,64 @@ void main()
         bool is_flashlight = ((meta >> 16u) & 1u) != 0u;
         float aux = uintBitsToFloat(lt2_buffers[LT2_GRID_META_BUFFER].words[base + 12u]);
 
+        int row = int(LT2_LIGHT_ROW_CHANGING + slot);
         float d2;
-        if (shape != uint(LT2_LIGHT_LINE))
+        vec3 q_near = pos_reach.xyz;
+        if (shape == uint(LT2_LIGHT_LINE))
         {
-            vec3 q = clamp(pos_reach.xyz, low, high);
-            vec3 dv = pos_reach.xyz - q;
-            d2 = dot(dv, dv);
-        }
-        else
-        {
+            float hl = max(aux, 0.0);
             vec3 b = middle;
             vec3 q = pos_reach.xyz;
             for (int turn = 0; turn < 4; turn++)
             {
-                float along = clamp(dot(b - pos_reach.xyz, axis), -aux, aux);
+                float along = clamp(dot(b - pos_reach.xyz, axis), -hl, hl);
                 q = pos_reach.xyz + axis * along;
                 b = clamp(q, low, high);
             }
+            q_near = q;
             vec3 dv = q - b;
+            d2 = dot(dv, dv);
+        }
+        else if (shape == uint(LT2_LIGHT_RECTANGLE))
+        {
+            float hl = max(aux, 0.0);
+            float hw = max(uintBitsToFloat(lt2_buffers[LT2_GRID_META_BUFFER].words[base + 11u]), 0.0);
+            vec3 rect_up = texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(4, row), 0).xyz;
+            vec3 rect_left = texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(5, row), 0).xyz;
+            vec3 b = middle;
+            vec3 q = pos_reach.xyz;
+            for (int turn = 0; turn < 4; turn++)
+            {
+                vec3 d = b - pos_reach.xyz;
+                float sx = clamp(dot(d, rect_left), -hl, hl);
+                float sy = clamp(dot(d, rect_up), -hw, hw);
+                q = pos_reach.xyz + rect_left * sx + rect_up * sy;
+                b = clamp(q, low, high);
+            }
+            q_near = q;
+            vec3 dv = q - b;
+            d2 = dot(dv, dv);
+        }
+        else if (shape == uint(LT2_LIGHT_CAPSULE))
+        {
+            float hl = max(aux, 0.0);
+            vec3 cap_left = texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(5, row), 0).xyz;
+            vec3 b = middle;
+            vec3 q = pos_reach.xyz;
+            for (int turn = 0; turn < 4; turn++)
+            {
+                float sx = clamp(dot(b - pos_reach.xyz, cap_left), -hl, hl);
+                q = pos_reach.xyz + cap_left * sx;
+                b = clamp(q, low, high);
+            }
+            q_near = q;
+            vec3 dv = q - b;
+            d2 = dot(dv, dv);
+        }
+        else
+        {
+            vec3 q = clamp(pos_reach.xyz, low, high);
+            vec3 dv = pos_reach.xyz - q;
             d2 = dot(dv, dv);
         }
         if (d2 >= pos_reach.w * pos_reach.w)
@@ -247,24 +320,62 @@ void main()
             lt2_buffers[LT2_GRID_META_BUFFER].words[base + 10u],
             lt2_buffers[LT2_GRID_META_BUFFER].words[base + 11u]));
 
-        if (shape == uint(LT2_LIGHT_SPOT) || shape == uint(LT2_LIGHT_PANEL) || has_gel)
+        float dir_profile = 1.0;
+        if (shape == uint(LT2_LIGHT_SPOT) || shape == uint(LT2_LIGHT_PANEL) ||
+            shape == uint(LT2_LIGHT_RECTANGLE) || shape == uint(LT2_LIGHT_CAPSULE) || has_gel)
         {
-            vec3 gel_origin = pos_reach.xyz;
-            if (has_gel || is_flashlight)
-                gel_origin = texelFetch(lt2_float[LT2_IMAGE_LIGHTS],
-                    ivec2(6, int(LT2_LIGHT_ROW_CHANGING + slot)), 0).xyz;
             if ((shape == uint(LT2_LIGHT_SPOT) && !has_gel) || shape == uint(LT2_LIGHT_PANEL))
             {
+                vec3 gel_origin = is_flashlight ?
+                    texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(6, row), 0).xyz : pos_reach.xyz;
                 float cosine = (shape == uint(LT2_LIGHT_SPOT)) ? aux : 0.0;
                 if (!grid_sphere_cone(middle, CELL_RADIUS + lfir.w, pos_reach.xyz, axis, cosine) &&
                     !(is_flashlight && grid_sphere_cone(middle, CELL_RADIUS, gel_origin, axis, cosine)))
                     continue;
             }
-            if (has_gel && !grid_sphere_cone(middle, CELL_RADIUS, gel_origin, axis, aux))
-                continue;
+            else if (shape == uint(LT2_LIGHT_RECTANGLE))
+            {
+                float hl = max(aux, 0.0);
+                float hw = max(lfir.w, 0.0);
+                float bound_r = sqrt(hl * hl + hw * hw);
+                float outer_cos = texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(1, row), 0).w;
+                float inner_cos = texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(3, row), 0).w;
+                float cosine = outer_cos > 0.0 ? outer_cos : 0.0;
+                if (!grid_sphere_cone(middle, CELL_RADIUS + bound_r, pos_reach.xyz, axis, cosine))
+                    continue;
+                float e_max = max(grid_sphere_max_cos(middle, CELL_RADIUS, q_near, axis), 0.0);
+                float cone = outer_cos > -0.99 ? grid_cone_ramp(e_max, inner_cos, outer_cos) : 1.0;
+                dir_profile = cone * e_max;
+            }
+            else if (shape == uint(LT2_LIGHT_CAPSULE))
+            {
+                if (dot(axis, axis) > 0.5)
+                {
+                    float outer_cos = texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(1, row), 0).w;
+                    if (outer_cos > -0.99)
+                    {
+                        float hl = max(aux, 0.0);
+                        float rad = max(lfir.w, 0.0);
+                        float inner_cos = texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(3, row), 0).w;
+                        float cosine = outer_cos > 0.0 ? outer_cos : 0.0;
+                        if (!grid_sphere_cone(middle, CELL_RADIUS + hl + rad, pos_reach.xyz, axis, cosine))
+                            continue;
+                        float e_max = max(grid_sphere_max_cos(middle, CELL_RADIUS + rad, q_near, axis), 0.0);
+                        dir_profile = grid_cone_ramp(e_max, inner_cos, outer_cos) * e_max;
+                    }
+                }
+            }
+            if (has_gel)
+            {
+                vec3 gel_origin = texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(6, row), 0).xyz;
+                if (!grid_sphere_cone(middle, CELL_RADIUS, gel_origin, axis, aux))
+                    continue;
+            }
         }
 
-        float profile = 1.0 / max(d2, lfir.y);
+        float profile = (shape == uint(LT2_LIGHT_RECTANGLE) || shape == uint(LT2_LIGHT_CAPSULE))
+            ? (dir_profile / (d2 + lfir.y))
+            : (1.0 / max(d2, lfir.y));
         float x2 = d2 * lfir.z;
         float win = 1.0 - x2 * x2;
         win = win > 0.0 ? win * win : 0.0;

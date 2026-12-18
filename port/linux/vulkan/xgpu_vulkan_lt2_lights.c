@@ -117,7 +117,8 @@ extern uint64_t xgpu_vulkan_lt2_dispatch_air_async(struct xgpu_vulkan_lt2_frame 
 
 _Static_assert(sizeof(struct xgpu_vulkan_lt2_light) == 4 * 4 * sizeof(float), "a light's record: 4 texels");
 _Static_assert(LT2_SHAPE_POINT == LT2_LIGHT_POINT && LT2_SHAPE_SPOT == LT2_LIGHT_SPOT &&
-	LT2_SHAPE_PANEL == LT2_LIGHT_PANEL && LT2_SHAPE_SUN == LT2_LIGHT_SUN && LT2_SHAPE_LINE == LT2_LIGHT_LINE,
+	LT2_SHAPE_PANEL == LT2_LIGHT_PANEL && LT2_SHAPE_SUN == LT2_LIGHT_SUN && LT2_SHAPE_LINE == LT2_LIGHT_LINE &&
+	LT2_SHAPE_RECTANGLE == LT2_LIGHT_RECTANGLE && LT2_SHAPE_CAPSULE == LT2_LIGHT_CAPSULE,
 	"the shapes");
 _Static_assert(LT2_COOKIE_SIZE == XGPU_DYNAMIC_LIGHTS_FLASHLIGHT_COOKIE_SIZE, "the cookie's size");
 _Static_assert(LT2_FALLOFF_VALUES == XGPU_DYNAMIC_LIGHTS_FLASHLIGHT_FALLOFF, "the falloff's values");
@@ -2085,15 +2086,26 @@ static int lt2d_gpu_grid_dispatch(struct xgpu_vulkan_lt2_frame *frame)
 		if (!s->used || !s->boxed)
 			continue;
 		t = (const float (*)[4])lt2_lights.rows[lt2_lights.changing_row + slot];
-		range = t[0][3];
-		reach = (range > 0.0f && range <= LT2_RANGE_MOST ? range : LT2_RANGE_MOST) +
-			(t[3][0] > 0.0f ? t[3][0] : 0.0f);
-		floor2 = t[3][0] * t[3][0];
-		if (floor2 < 0.01f)
-			floor2 = 0.01f;
 		shape = (int)t[2][3];
-		has_gel = t[3][2] > 0.0f && t[3][1] != 0.0f;
+		range = t[0][3];
+		{
+			float pad = t[3][0] > 0.0f ? t[3][0] : 0.0f;
+
+			if (shape == LT2_SHAPE_RECTANGLE || shape == LT2_SHAPE_CAPSULE)
+				pad += t[3][2] > 0.0f ? t[3][2] : 0.0f;
+			reach = (range > 0.0f && range <= LT2_RANGE_MOST ? range : LT2_RANGE_MOST) + pad;
+		}
 		memcpy(&flags, &t[4][3], sizeof(flags));
+		if (shape == LT2_SHAPE_RECTANGLE || shape == LT2_SHAPE_CAPSULE)
+			floor2 = lt2_grid_floor2(shape, t[3][0], flags);
+		else
+		{
+			floor2 = t[3][0] * t[3][0];
+			if (floor2 < 0.01f)
+				floor2 = 0.01f;
+		}
+		has_gel = shape != LT2_SHAPE_LINE && shape != LT2_SHAPE_RECTANGLE && shape != LT2_SHAPE_CAPSULE &&
+			t[3][2] > 0.0f && t[3][1] != 0.0f;
 		is_flashlight = (flags & LT2_LIGHT_FLASHLIGHT) != 0u;
 		if ((flags & LT2_LIGHT_STILL_COPY) || shape == LT2_SHAPE_SUN)
 			prop_kind = 1u;
@@ -2102,8 +2114,8 @@ static int lt2d_gpu_grid_dispatch(struct xgpu_vulkan_lt2_frame *frame)
 		else
 			prop_kind = 0u;
 
-		if (shape == LT2_SHAPE_LINE)
-			aux = t[3][2];
+		if (shape == LT2_SHAPE_LINE || shape == LT2_SHAPE_RECTANGLE || shape == LT2_SHAPE_CAPSULE)
+			aux = t[3][2] > 0.0f ? t[3][2] : 0.0f;
 		else if (has_gel)
 			aux = 1.0f / sqrtf(1.0f + 2.0f * t[3][2] * t[3][2]);
 		else if (shape == LT2_SHAPE_SPOT)
