@@ -565,6 +565,9 @@ static boolean mtess_match_fp_weapon(char const *raw_name, char const *folded_na
 
 	(void)raw_name;
 	(void)out_variant;
+	/* Migrated to 64-bit Vulkan host FP32 pipeline (rt_mesh_refine.c: RT_RECIPE_FP_*) */
+	if (mtess_host_refine_active())
+		return FALSE;
 	for (i = 0; i < sizeof(fp_weapons) / sizeof(fp_weapons[0]); i++)
 	{
 		if (strcmp(folded_name, fp_weapons[i]) == 0)
@@ -588,6 +591,9 @@ static boolean mtess_match_fp_hard_surface(char const *raw_name, char const *fol
 
 	(void)raw_name;
 	(void)out_variant;
+	/* Migrated to 64-bit Vulkan host FP32 pipeline (rt_mesh_refine.c: RT_RECIPE_FP_*) */
+	if (mtess_host_refine_active())
+		return FALSE;
 	if (fp_bevel_enabled())
 	{
 		for (i = 0; i < sizeof(fp_hard_surface) / sizeof(fp_hard_surface[0]); i++)

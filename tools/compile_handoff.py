@@ -79,6 +79,15 @@ RECIPE_KINDS = {
     "pelican": 8,
     "sniper_r9": 9,
     "sniper": 9,
+    "fp_sniper": 9,
+    "fp_plasma_rifle": 10,
+    "fp_plasma_pistol": 11,
+    "fp_needler": 12,
+    "fp_assault_rifle": 13,
+    "fp_pistol": 14,
+    "fp_shotgun": 15,
+    "fp_rocket_launcher": 16,
+    "fp_cyborg_hands": 17,
 }
 RECIPE_TO_STR = {
     0: "none",
@@ -91,6 +100,14 @@ RECIPE_TO_STR = {
     7: "warthog_r8",
     8: "pelican_r6",
     9: "sniper_r9",
+    10: "fp_plasma_rifle",
+    11: "fp_plasma_pistol",
+    12: "fp_needler",
+    13: "fp_assault_rifle",
+    14: "fp_pistol",
+    15: "fp_shotgun",
+    16: "fp_rocket_launcher",
+    17: "fp_cyborg_hands",
 }
 
 ASSET_CAMPAIGN_ONLY = 1 << 0
@@ -638,6 +655,8 @@ def _infer_category(tag_path: str) -> int:
 
 def _infer_recipe_kind(asset_id: str, tag_path: str) -> int:
     s = f"{asset_id} {tag_path}".lower()
+    if "cyborg/fp" in s or "fp_cyborg_hands" in s or "cyborg-fp" in s:
+        return RECIPE_KINDS["fp_cyborg_hands"]
     if "cyborg" in s or "chief" in s:
         return RECIPE_KINDS["chief_r15"]
     if "marine_armored" in s or "marine armored" in s:
@@ -656,6 +675,20 @@ def _infer_recipe_kind(asset_id: str, tag_path: str) -> int:
         return RECIPE_KINDS["pelican_r6"]
     if "sniper" in s:
         return RECIPE_KINDS["sniper_r9"]
+    if "plasma rifle" in s or "plasma_rifle" in s or "plasma-rifle" in s:
+        return RECIPE_KINDS["fp_plasma_rifle"]
+    if "plasma pistol" in s or "plasma_pistol" in s or "plasma-pistol" in s:
+        return RECIPE_KINDS["fp_plasma_pistol"]
+    if "needler" in s:
+        return RECIPE_KINDS["fp_needler"]
+    if "assault rifle" in s or "assault_rifle" in s or "assault-rifle" in s:
+        return RECIPE_KINDS["fp_assault_rifle"]
+    if "pistol" in s:
+        return RECIPE_KINDS["fp_pistol"]
+    if "shotgun" in s:
+        return RECIPE_KINDS["fp_shotgun"]
+    if "rocket launcher" in s or "rocket_launcher" in s or "rocket-launcher" in s:
+        return RECIPE_KINDS["fp_rocket_launcher"]
     return 0
 
 
@@ -2416,6 +2449,250 @@ def builtin_handoff_specs() -> List[Tuple[str, Dict[str, Any]]]:
                 },
             },
             "dynamic_emitters": pelican_emitters,
+        }),
+        # ---------- Wave 21B: First-Person Viewmodels (Covenant PN, UNSC Bevel+Profiles, Cyborg Hands) ----------
+        ("builtin:fp-sniper-r1", {
+            "manifest": {
+                "slug": "fp-sniper-r1",
+                "asset": "weapons/sniper rifle/fp/fp",
+                "revision": "R1",
+                "category": "weapon",
+                "recipe_kind": "fp_sniper",
+                "campaign_only": False,
+                "requires_skinned": False,
+                "fallback_crowd": True,
+                "shader_prefix": "weapons/sniper rifle/shaders/",
+                "env_toggle": "HALO_FP_BEVEL",
+                "gates": {"materials": True, "geometry_refinement": True, "lod_tiers": True},
+            },
+            "uv": {"atlas_px": [512, 512]},
+            "materials": {"zones": {}},
+            "geometry": {
+                "essential": ["hard-surface convex edge beveling on receiver, barrel, and scope"],
+                "lods": {
+                    "near": {"enabled": True, "target_tris": 11492, "stock_min_tris": 1500, "pn_subdiv_mode": 0, "pn_max_tris": 11000},
+                    "mid": {"enabled": True, "target_tris": 8748, "stock_min_tris": 80, "pn_subdiv_mode": 0, "pn_max_tris": 11000},
+                    "crowd": {"enabled": True, "target_tris": 2236, "stock_min_tris": 0, "pn_subdiv_mode": 0, "pn_max_tris": 11000},
+                    "far": {"enabled": False, "test_only": True, "target_tris": 0, "stock_min_tris": 0},
+                },
+            },
+            "dynamic_emitters": [],
+        }),
+        ("builtin:fp-plasma-rifle-r1", {
+            "manifest": {
+                "slug": "fp-plasma-rifle-r1",
+                "asset": "weapons/plasma rifle/fp/fp",
+                "revision": "R1",
+                "category": "weapon",
+                "recipe_kind": "fp_plasma_rifle",
+                "campaign_only": False,
+                "requires_skinned": False,
+                "fallback_crowd": True,
+                "shader_prefix": "weapons/plasma rifle/fp/shaders/",
+                "env_toggle": "HALO_MODEL_TESSELLATION",
+                "gates": {"materials": True, "geometry_refinement": True, "lod_tiers": True},
+            },
+            "uv": {"atlas_px": [512, 512]},
+            "materials": {"zones": {}},
+            "geometry": {
+                "essential": ["crease-preserving double-precision PN subdivision on Covenant carapace"],
+                "lods": {
+                    "near": {"enabled": True, "target_tris": 12869, "stock_min_tris": 1200, "pn_subdiv_mode": 3, "pn_max_tris": 12000},
+                    "mid": {"enabled": True, "target_tris": 5965, "stock_min_tris": 400, "pn_subdiv_mode": 1, "pn_max_tris": 12000},
+                    "crowd": {"enabled": True, "target_tris": 2259, "stock_min_tris": 0, "pn_subdiv_mode": 0, "pn_max_tris": 12000},
+                    "far": {"enabled": False, "test_only": True, "target_tris": 0, "stock_min_tris": 0},
+                },
+            },
+            "dynamic_emitters": [],
+        }),
+        ("builtin:fp-plasma-pistol-r1", {
+            "manifest": {
+                "slug": "fp-plasma-pistol-r1",
+                "asset": "weapons/plasma pistol/fp/fp",
+                "revision": "R1",
+                "category": "weapon",
+                "recipe_kind": "fp_plasma_pistol",
+                "campaign_only": False,
+                "requires_skinned": False,
+                "fallback_crowd": True,
+                "shader_prefix": "weapons/plasma pistol/shaders/pp ",
+                "env_toggle": "HALO_MODEL_TESSELLATION",
+                "gates": {"materials": True, "geometry_refinement": True, "lod_tiers": True},
+            },
+            "uv": {"atlas_px": [512, 512]},
+            "materials": {"zones": {}},
+            "geometry": {
+                "essential": ["crease-preserving double-precision PN subdivision on Covenant shell"],
+                "lods": {
+                    "near": {"enabled": True, "target_tris": 9254, "stock_min_tris": 850, "pn_subdiv_mode": 3, "pn_max_tris": 12000},
+                    "mid": {"enabled": True, "target_tris": 2400, "stock_min_tris": 120, "pn_subdiv_mode": 1, "pn_max_tris": 12000},
+                    "crowd": {"enabled": True, "target_tris": 1030, "stock_min_tris": 0, "pn_subdiv_mode": 0, "pn_max_tris": 12000},
+                    "far": {"enabled": False, "test_only": True, "target_tris": 0, "stock_min_tris": 0},
+                },
+            },
+            "dynamic_emitters": [],
+        }),
+        ("builtin:fp-needler-r1", {
+            "manifest": {
+                "slug": "fp-needler-r1",
+                "asset": "weapons/needler/fp/fp",
+                "revision": "R1",
+                "category": "weapon",
+                "recipe_kind": "fp_needler",
+                "campaign_only": False,
+                "requires_skinned": False,
+                "fallback_crowd": True,
+                "shader_prefix": "weapons/needler/shaders/needler ",
+                "env_toggle": "HALO_MODEL_TESSELLATION",
+                "gates": {"materials": True, "geometry_refinement": True, "lod_tiers": True},
+            },
+            "uv": {"atlas_px": [512, 512]},
+            "materials": {"zones": {}},
+            "geometry": {
+                "essential": ["crease-preserving PN subdivision on Needler housing while keeping transparent crystal needles crisp"],
+                "lods": {
+                    "near": {"enabled": True, "target_tris": 13406, "stock_min_tris": 1100, "pn_subdiv_mode": 3, "pn_max_tris": 12000},
+                    "mid": {"enabled": True, "target_tris": 3714, "stock_min_tris": 400, "pn_subdiv_mode": 1, "pn_max_tris": 12000},
+                    "crowd": {"enabled": True, "target_tris": 1774, "stock_min_tris": 0, "pn_subdiv_mode": 0, "pn_max_tris": 12000},
+                    "far": {"enabled": False, "test_only": True, "target_tris": 0, "stock_min_tris": 0},
+                },
+            },
+            "dynamic_emitters": [],
+        }),
+        ("builtin:fp-assault-rifle-r1", {
+            "manifest": {
+                "slug": "fp-assault-rifle-r1",
+                "asset": "weapons/assault rifle/fp/fp",
+                "revision": "R1",
+                "category": "weapon",
+                "recipe_kind": "fp_assault_rifle",
+                "campaign_only": False,
+                "requires_skinned": False,
+                "fallback_crowd": True,
+                "shader_prefix": "weapons/assault rifle/fp/shaders/",
+                "env_toggle": "HALO_FP_BEVEL",
+                "gates": {"materials": True, "geometry_refinement": True, "lod_tiers": True},
+            },
+            "uv": {"atlas_px": [512, 512]},
+            "materials": {"zones": {}},
+            "geometry": {
+                "essential": ["hard-surface convex edge beveling on MA5B receiver and shroud; preserves illuminated ammo display/compass"],
+                "lods": {
+                    "near": {"enabled": True, "target_tris": 16060, "stock_min_tris": 1200, "pn_subdiv_mode": 0, "pn_max_tris": 11000},
+                    "mid": {"enabled": True, "target_tris": 7331, "stock_min_tris": 80, "pn_subdiv_mode": 0, "pn_max_tris": 11000},
+                    "crowd": {"enabled": True, "target_tris": 1964, "stock_min_tris": 0, "pn_subdiv_mode": 0, "pn_max_tris": 11000},
+                    "far": {"enabled": False, "test_only": True, "target_tris": 0, "stock_min_tris": 0},
+                },
+            },
+            "dynamic_emitters": [],
+        }),
+        ("builtin:fp-pistol-r5", {
+            "manifest": {
+                "slug": "fp-pistol-r5",
+                "asset": "weapons/pistol/fp/fp",
+                "revision": "R5",
+                "category": "weapon",
+                "recipe_kind": "fp_pistol",
+                "campaign_only": False,
+                "requires_skinned": False,
+                "fallback_crowd": True,
+                "shader_prefix": "weapons/pistol/fp/shaders/",
+                "env_toggle": "HALO_FP_BEVEL",
+                "gates": {"materials": True, "geometry_refinement": True, "lod_tiers": True},
+            },
+            "uv": {"atlas_px": [512, 512]},
+            "materials": {"zones": {}},
+            "geometry": {
+                "essential": ["hard-surface convex edge beveling plus FP32 rest-space front slide crown and rear graphite arch normal profiles"],
+                "lods": {
+                    "near": {"enabled": True, "target_tris": 14978, "stock_min_tris": 700, "pn_subdiv_mode": 0, "pn_max_tris": 11000},
+                    "mid": {"enabled": True, "target_tris": 5851, "stock_min_tris": 100, "pn_subdiv_mode": 0, "pn_max_tris": 11000},
+                    "crowd": {"enabled": True, "target_tris": 1558, "stock_min_tris": 0, "pn_subdiv_mode": 0, "pn_max_tris": 11000},
+                    "far": {"enabled": False, "test_only": True, "target_tris": 0, "stock_min_tris": 0},
+                },
+            },
+            "dynamic_emitters": [],
+        }),
+        ("builtin:fp-shotgun-r5", {
+            "manifest": {
+                "slug": "fp-shotgun-r5",
+                "asset": "weapons/shotgun/fp/fp",
+                "revision": "R5",
+                "category": "weapon",
+                "recipe_kind": "fp_shotgun",
+                "campaign_only": False,
+                "requires_skinned": False,
+                "fallback_crowd": True,
+                "shader_prefix": "weapons/shotgun/shaders/shotgun ",
+                "env_toggle": "HALO_FP_BEVEL",
+                "gates": {"materials": True, "geometry_refinement": True, "lod_tiers": True},
+            },
+            "uv": {"atlas_px": [512, 512]},
+            "materials": {"zones": {}},
+            "geometry": {
+                "essential": ["hard-surface convex edge beveling plus FP32 rest-space smooth receiver normal profile"],
+                "lods": {
+                    "near": {"enabled": True, "target_tris": 13816, "stock_min_tris": 700, "pn_subdiv_mode": 0, "pn_max_tris": 14000},
+                    "mid": {"enabled": True, "target_tris": 5835, "stock_min_tris": 110, "pn_subdiv_mode": 0, "pn_max_tris": 14000},
+                    "crowd": {"enabled": True, "target_tris": 1516, "stock_min_tris": 0, "pn_subdiv_mode": 0, "pn_max_tris": 14000},
+                    "far": {"enabled": False, "test_only": True, "target_tris": 0, "stock_min_tris": 0},
+                },
+            },
+            "dynamic_emitters": [],
+        }),
+        ("builtin:fp-rocket-launcher-r5", {
+            "manifest": {
+                "slug": "fp-rocket-launcher-r5",
+                "asset": "weapons/rocket launcher/fp/fp",
+                "revision": "R5",
+                "category": "weapon",
+                "recipe_kind": "fp_rocket_launcher",
+                "campaign_only": False,
+                "requires_skinned": False,
+                "fallback_crowd": True,
+                "shader_prefix": "weapons/rocket launcher/shaders/rocket launcher ",
+                "env_toggle": "HALO_FP_BEVEL",
+                "gates": {"materials": True, "geometry_refinement": True, "lod_tiers": True},
+            },
+            "uv": {"atlas_px": [512, 512]},
+            "materials": {"zones": {}},
+            "geometry": {
+                "essential": ["hard-surface convex edge beveling plus SPNKr R5 cylindrical shell, turned lips, display inset, and twin barrel arcs"],
+                "lods": {
+                    "near": {"enabled": True, "target_tris": 21180, "stock_min_tris": 900, "pn_subdiv_mode": 0, "pn_max_tris": 11000},
+                    "mid": {"enabled": True, "target_tris": 8520, "stock_min_tris": 100, "pn_subdiv_mode": 0, "pn_max_tris": 11000},
+                    "crowd": {"enabled": True, "target_tris": 2176, "stock_min_tris": 0, "pn_subdiv_mode": 0, "pn_max_tris": 11000},
+                    "far": {"enabled": False, "test_only": True, "target_tris": 0, "stock_min_tris": 0},
+                },
+            },
+            "dynamic_emitters": [],
+        }),
+        ("builtin:fp-cyborg-hands-r1", {
+            "manifest": {
+                "slug": "fp-cyborg-hands-r1",
+                "asset": "characters/cyborg/fp/fp",
+                "revision": "R1",
+                "category": "actor",
+                "recipe_kind": "fp_cyborg_hands",
+                "campaign_only": False,
+                "requires_skinned": True,
+                "fallback_crowd": True,
+                "shader_prefix": "characters/cyborg/fp/shaders/",
+                "env_toggle": "HALO_FP_BEVEL",
+                "gates": {"materials": True, "geometry_refinement": True, "lod_tiers": True},
+            },
+            "uv": {"atlas_px": [512, 512]},
+            "materials": {"zones": {}},
+            "geometry": {
+                "essential": ["organic PN subdivision on rubber undersuit gloves and hard-surface beveling on MJOLNIR hand plates across 37 bones"],
+                "lods": {
+                    "near": {"enabled": True, "target_tris": 11686, "stock_min_tris": 1200, "pn_subdiv_mode": 2, "pn_max_tris": 12000},
+                    "mid": {"enabled": True, "target_tris": 3682, "stock_min_tris": 600, "pn_subdiv_mode": 1, "pn_max_tris": 12000},
+                    "crowd": {"enabled": True, "target_tris": 1612, "stock_min_tris": 0, "pn_subdiv_mode": 0, "pn_max_tris": 12000},
+                    "far": {"enabled": False, "test_only": True, "target_tris": 0, "stock_min_tris": 0},
+                },
+            },
+            "dynamic_emitters": [],
         }),
     ]
 

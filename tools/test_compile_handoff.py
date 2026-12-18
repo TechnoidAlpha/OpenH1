@@ -53,11 +53,27 @@ int main(int argc, char **argv)
 	const char *override_dir = argv[3];
 	const char *corrupt_h1h = argv[4];
 
-	/* 1. Verify built-in compiled manifest table (8 Wave 17D assets) */
+	/* 1. Verify built-in compiled manifest table (8 Wave 17D + 9 Wave 21B FP viewmodel assets = 17) */
 	unsetenv("HALO_HANDOFF_DIR");
 	rt_handoff_reload();
-	if (rt_handoff_asset_count() != 8u)
-		return fail("expected 8 built-in approved assets");
+	if (rt_handoff_asset_count() != 17u)
+		return fail("expected 17 built-in approved assets");
+
+	/* Spot-check Wave 21B built-in FP viewmodels */
+	const struct rt_handoff_asset_record *fp_ar = rt_handoff_find_by_tag("weapons/assault rifle/fp/fp");
+	if (!fp_ar || fp_ar->recipe_kind != (uint32_t)RT_RECIPE_FP_ASSAULT_RIFLE ||
+		fp_ar->category != RT_HANDOFF_CAT_WEAPON)
+		return fail("built-in fp-assault-rifle lookup mismatch");
+	const struct rt_handoff_asset_record *fp_hands = rt_handoff_find_by_recipe((uint32_t)RT_RECIPE_FP_CYBORG_HANDS);
+	if (!fp_hands || strcmp(fp_hands->tag_path, "characters/cyborg/fp/fp") != 0 ||
+		(fp_hands->flags & RT_HANDOFF_ASSET_REQUIRES_SKINNED) == 0u)
+		return fail("built-in fp-cyborg-hands lookup mismatch");
+	const struct rt_handoff_asset_record *fp_pr = rt_handoff_find_by_recipe((uint32_t)RT_RECIPE_FP_PLASMA_RIFLE);
+	if (!fp_pr || fp_pr->lods[0].pn_subdiv_mode != 3u)
+		return fail("built-in fp-plasma-rifle lookup mismatch");
+	const struct rt_handoff_asset_record *fp_rl = rt_handoff_find_by_recipe((uint32_t)RT_RECIPE_FP_ROCKET_LAUNCHER);
+	if (!fp_rl || fp_rl->lods[0].target_tris != 21180u)
+		return fail("built-in fp-rocket-launcher lookup mismatch");
 
 	const struct rt_handoff_asset_record *chief = rt_handoff_find_by_tag("CHARACTERS\\CYBORG\\CYBORG");
 	if (!chief)
@@ -120,7 +136,7 @@ int main(int argc, char **argv)
 	/* 2. Corrupt .h1h file MUST be rejected cleanly without breaking built-ins */
 	if (rt_handoff_load_file(corrupt_h1h) >= 0)
 		return fail("corrupt .h1h file was accepted");
-	if (rt_handoff_asset_count() != 8u)
+	if (rt_handoff_asset_count() != 17u)
 		return fail("corrupt load mutated active asset count");
 
 	/* 3. Round-trip load of real compiled chief-r15/handoff.json (.h1h) */
@@ -146,8 +162,8 @@ int main(int argc, char **argv)
 	/* 4. Load rich custom .h1h (foliage transmission, skin SSS, capsule emitter, attachment) */
 	if (rt_handoff_load_file(custom_h1h) != 1)
 		return fail("failed to load custom_rich.h1h");
-	if (rt_handoff_asset_count() != 9u)
-		return fail("expected 9 active assets after adding new asset");
+	if (rt_handoff_asset_count() != 18u)
+		return fail("expected 18 active assets after adding new asset");
 	const struct rt_handoff_material_record *leaf_mat =
 		rt_handoff_find_material("scenery/trees/shaders/fern_leaf", 0);
 	if (!leaf_mat || (leaf_mat->flags & RT_HANDOFF_MAT_FOLIAGE) == 0u ||

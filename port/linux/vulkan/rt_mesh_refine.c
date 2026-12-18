@@ -8440,20 +8440,1241 @@ static int rtm_pelican_refine_subpart(struct rtm_subpart_d *sp, int role, int ti
 	return 1;
 }
 
+/* ---------- 64-bit Double-Precision FP Hard-Surface Bevel & Rest-Space Profiles ---------- */
+
+enum
+{
+	RTM_FP_PROF_NONE           = 0,
+	RTM_FP_PROF_SHOTGUN        = 1,
+	RTM_FP_PROF_PISTOL         = 2,
+	RTM_FP_PROF_LAUNCHER_BODY  = 3,
+	RTM_FP_PROF_LAUNCHER_TUBES = 4
+};
+
+struct rtm_bev_edge
+{
+	uint32_t w_lo;
+	uint32_t w_hi;
+	uint32_t adj_count;
+	uint32_t tri[2];
+	uint32_t opp_weld[2];
+	int      is_beveled;
+	double   shift[3];
+	double   middle[3];
+	double   band;
+};
+
+static void rtm_bev_edge_insert(
+	struct rtm_bev_edge *tab,
+	uint64_t mask,
+	uint32_t wa,
+	uint32_t wb,
+	uint32_t w_opp,
+	uint32_t tri_idx)
+{
+	if (wa == wb) return;
+	uint32_t lo = (wa < wb) ? wa : wb;
+	uint32_t hi = (wa < wb) ? wb : wa;
+	uint64_t slot = rtm_hash_u64_pair(lo, hi) & mask;
+	for (;;)
+	{
+		struct rtm_bev_edge *e = &tab[slot];
+		if (e->adj_count == 0u)
+		{
+			e->w_lo = lo;
+			e->w_hi = hi;
+			e->adj_count = 1u;
+			e->tri[0] = tri_idx;
+			e->opp_weld[0] = w_opp;
+			e->tri[1] = UINT32_MAX;
+			e->opp_weld[1] = UINT32_MAX;
+			return;
+		}
+		if (e->w_lo == lo && e->w_hi == hi)
+		{
+			if (e->adj_count == 1u)
+			{
+				e->tri[1] = tri_idx;
+				e->opp_weld[1] = w_opp;
+			}
+			e->adj_count++;
+			return;
+		}
+		slot = (slot + 1u) & mask;
+	}
+}
+
+static const struct rtm_bev_edge *rtm_bev_edge_find(
+	const struct rtm_bev_edge *tab,
+	uint64_t mask,
+	uint32_t wa,
+	uint32_t wb)
+{
+	if (wa == wb) return NULL;
+	uint32_t lo = (wa < wb) ? wa : wb;
+	uint32_t hi = (wa < wb) ? wb : wa;
+	uint64_t slot = rtm_hash_u64_pair(lo, hi) & mask;
+	for (;;)
+	{
+		const struct rtm_bev_edge *e = &tab[slot];
+		if (e->adj_count == 0u) return NULL;
+		if (e->w_lo == lo && e->w_hi == hi) return e;
+		slot = (slot + 1u) & mask;
+	}
+}
+
+static double rtm_point_to_line_alt(const double p_opp[3], const double p_a[3], const double p_b[3])
+{
+	double ab[3], ap[3], cr[3];
+	v3_sub(p_b, p_a, ab);
+	if (v3_unit(ab) <= 1e-10) return 0.0;
+	v3_sub(p_opp, p_a, ap);
+	v3_cross(ab, ap, cr);
+	return v3_len(cr);
+}
+
+static double rtm_bevel_edge_param(int k, int step_k, int bev_a, int bev_b)
+{
+	if (k <= 0) return 0.0;
+	if (k >= step_k) return 1.0;
+	double t = (double)k / (double)step_k;
+	if (bev_a && bev_b)
+	{
+		if (t <= 0.5) return 0.5 * pow(2.0 * t, 2.1);
+		return 1.0 - 0.5 * pow(2.0 * (1.0 - t), 2.1);
+	}
+	if (bev_a) return pow(t, 2.2);
+	if (bev_b) return 1.0 - pow(1.0 - t, 2.2);
+	return t;
+}
+
+static void rtm_eval_bevel_subvert(
+	const struct rt_refine_vert_d *va,
+	const struct rt_refine_vert_d *vb,
+	const struct rt_refine_vert_d *vc,
+	const uint32_t tri_w[3],
+	const struct rtm_bev_edge *const tri_edges[3],
+	const double tri_alts[3],
+	const uint32_t *v_bev_count,
+	const double *v_corner_shift,
+	const double *v_corner_mid,
+	const double *v_band_min,
+	int max_nodes,
+	double w0, double w1, double w2,
+	struct rt_refine_vert_d *out_v,
+	double out_base_p[3])
+{
+	double weights[3] = { w0, w1, w2 };
+	const struct rt_refine_vert_d *corners[3] = { va, vb, vc };
+	double base_p[3], disp[3] = { 0.0, 0.0, 0.0 }, nrm[3], tan_v[3], bin_v[3];
+	int corner_idx = -1, zero_idx = -1, zero_count = 0;
+
+	for (int d = 0; d < 3; d++)
+	{
+		base_p[d] = w0 * va->p[d] + w1 * vb->p[d] + w2 * vc->p[d];
+		nrm[d]    = w0 * va->n[d] + w1 * vb->n[d] + w2 * vc->n[d];
+		tan_v[d]  = w0 * va->t[d] + w1 * vb->t[d] + w2 * vc->t[d];
+		bin_v[d]  = w0 * va->b[d] + w1 * vb->b[d] + w2 * vc->b[d];
+	}
+	memcpy(out_base_p, base_p, sizeof(base_p));
+	if (v3_unit(nrm) <= 1e-12) { nrm[0] = 0.0; nrm[1] = 0.0; nrm[2] = 1.0; }
+
+	for (int k = 0; k < 3; k++)
+	{
+		if (weights[k] >= 1.0 - 1e-9) corner_idx = k;
+		if (weights[k] <= 1e-9) { zero_idx = k; zero_count++; }
+	}
+
+	if (corner_idx >= 0)
+	{
+		uint32_t wc = tri_w[corner_idx];
+		if (v_bev_count[wc] > 0u)
+		{
+			memcpy(disp, &v_corner_shift[wc * 3u], sizeof(disp));
+			memcpy(nrm,  &v_corner_mid[wc * 3u], sizeof(nrm));
+			if (v3_unit(nrm) <= 1e-12) { nrm[0] = 0.0; nrm[1] = 0.0; nrm[2] = 1.0; }
+		}
+	}
+	else if (zero_count == 1)
+	{
+		int i0 = (zero_idx + 1) % 3;
+		int i1 = (zero_idx + 2) % 3;
+		uint32_t wa = tri_w[i0], wb = tri_w[i1];
+		double t = rtm_clamp(weights[i1], 0.0, 1.0);
+		const struct rtm_bev_edge *e = tri_edges[i0];
+		if (e && e->is_beveled)
+		{
+			double ea = pow(1.0 - t, 3.0);
+			double eb = pow(t, 3.0);
+			double em = 1.0 - ea - eb;
+			if (em < 0.0) em = 0.0;
+			for (int d = 0; d < 3; d++)
+			{
+				disp[d] = ea * v_corner_shift[wa * 3u + d] + eb * v_corner_shift[wb * 3u + d] + em * e->shift[d];
+				nrm[d]  = ea * v_corner_mid[wa * 3u + d]   + eb * v_corner_mid[wb * 3u + d]   + em * e->middle[d];
+			}
+			if (v3_unit(nrm) <= 1e-12) { nrm[0] = 0.0; nrm[1] = 0.0; nrm[2] = 1.0; }
+		}
+		else
+		{
+			double dv[3];
+			v3_sub(corners[i1]->p, corners[i0]->p, dv);
+			double elen = v3_len(dv);
+			if (v_bev_count[wa] > 0u && v_band_min[wa] > 1e-7)
+			{
+				double u = rtm_clamp(1.0 - (t * elen) / v_band_min[wa], 0.0, 1.0);
+				double fa = pow(u, 1.6);
+				double fa2 = fa * fa;
+				for (int d = 0; d < 3; d++)
+				{
+					disp[d] += v_corner_shift[wa * 3u + d] * fa2;
+					nrm[d]  += (v_corner_mid[wa * 3u + d] - nrm[d]) * fa;
+				}
+				if (v3_unit(nrm) <= 1e-12) { nrm[0] = 0.0; nrm[1] = 0.0; nrm[2] = 1.0; }
+			}
+			if (v_bev_count[wb] > 0u && v_band_min[wb] > 1e-7)
+			{
+				double u = rtm_clamp(1.0 - ((1.0 - t) * elen) / v_band_min[wb], 0.0, 1.0);
+				double fb = pow(u, 1.6);
+				double fb2 = fb * fb;
+				for (int d = 0; d < 3; d++)
+				{
+					disp[d] += v_corner_shift[wb * 3u + d] * fb2;
+					nrm[d]  += (v_corner_mid[wb * 3u + d] - nrm[d]) * fb;
+				}
+				if (v3_unit(nrm) <= 1e-12) { nrm[0] = 0.0; nrm[1] = 0.0; nrm[2] = 1.0; }
+			}
+		}
+	}
+	else
+	{
+		for (int k = 0; k < 3; k++)
+		{
+			const struct rtm_bev_edge *e = tri_edges[k];
+			int opp = (k + 2) % 3;
+			if (e && e->is_beveled && e->band > 1e-7)
+			{
+				double dist = weights[opp] * tri_alts[k];
+				double u = rtm_clamp(1.0 - dist / e->band, 0.0, 1.0);
+				double fade = pow(u, 1.6);
+				double fade2 = fade * fade;
+				for (int d = 0; d < 3; d++)
+				{
+					disp[d] += e->shift[d] * fade2;
+					nrm[d]  += (e->middle[d] - nrm[d]) * fade;
+				}
+				if (v3_unit(nrm) <= 1e-12) { nrm[0] = 0.0; nrm[1] = 0.0; nrm[2] = 1.0; }
+			}
+		}
+	}
+
+	for (int d = 0; d < 3; d++)
+	{
+		out_v->p[d] = base_p[d] + disp[d];
+		out_v->n[d] = nrm[d];
+		out_v->t[d] = tan_v[d];
+		out_v->b[d] = bin_v[d];
+	}
+	out_v->uv[0] = w0 * va->uv[0] + w1 * vb->uv[0] + w2 * vc->uv[0];
+	out_v->uv[1] = w0 * va->uv[1] + w1 * vb->uv[1] + w2 * vc->uv[1];
+	rtm_skin_bary_top2(va, vb, vc, w0, w1, w2, max_nodes, &out_v->n0, &out_v->w0, &out_v->n1, &out_v->w1);
+	rtm_vert_reorth_tbn(out_v, NULL);
+}
+
+/* ---------- FP Rest-Space Smooth Normal Profiles (Shotgun FP & Pistol FP) ---------- */
+
+static double rtm_pistol_arch_dist(double y, double z)
+{
+	double ay = fabs(y) / 5.07;
+	double az = (z - 23.47) / 4.82;
+	if (az < 0.0) az = 0.0;
+	double py = (ay > 0.0) ? pow(ay, 2.13) : 0.0;
+	double pz = (az > 0.0) ? pow(az, 2.13) : 0.0;
+	if (py + pz <= 0.0) return -5.07;
+	return 5.07 * (pow(py + pz, 1.0 / 2.13) - 1.0);
+}
+
+static double rtm_pistol_arch_shape(double y, double z, double span)
+{
+	double tilt = z - 26.33;
+	double slope = 0.5 * (tilt + sqrt(tilt * tilt + 0.38 * 0.38));
+	return -37.23 + 0.296 * slope
+		+ 0.127 * (1.0 - rtm_smooth_range(-span, span, rtm_pistol_arch_dist(y, z)));
+}
+
+static uint32_t rtm_fp_apply_normal_profile(
+	struct rt_refine_vert_d *verts,
+	uint32_t vcount,
+	uint32_t orig_tcount,
+	int profile)
+{
+	uint32_t smoothed = 0u;
+	if (!verts || !vcount || profile == RTM_FP_PROF_NONE)
+		return 0u;
+
+	if (profile == RTM_FP_PROF_SHOTGUN)
+	{
+		/* Whole FP shotgun gun (1386 tris) or rigid node[0] (728 tris, identity bind transform) */
+		if (orig_tcount != 1386u && orig_tcount != 728u)
+			return 0u;
+		for (uint32_t i = 0; i < vcount; i++)
+		{
+			struct rt_refine_vert_d *v = &verts[i];
+			double x = v->p[0] * 1000.0;
+			double y = v->p[1] * 1000.0;
+			double z = v->p[2] * 1000.0;
+			double ramp = rtm_smooth_range(-92.0, -95.5, x)
+				* rtm_smooth_range(-193.0, -148.0, x)
+				* rtm_smooth_range(8.5, 13.5, z);
+			if (ramp <= 0.0) continue;
+
+			double h = rtm_smooth_range(-94.5, -99.7, x);
+			double tilt = 0.34 * sin(h * RT_REFINE_PI) - 0.038 * h;
+			double angle = (0.092 + 0.035 * h) * y
+				+ 0.73 * rtm_sign(y) * rtm_smooth_range(2.1, 6.5, fabs(y));
+			double ca = cos(angle), sa = sin(angle);
+			double g[3] = { tilt * ca, sa, ca };
+			if (v3_unit(g) <= 1e-8) continue;
+
+			double old_n[3] = { v->n[0], v->n[1], v->n[2] };
+			double weight = ramp * rtm_smooth_range(0.05, 0.46, v3_dot(g, old_n));
+			if (weight <= 0.0) continue;
+
+			double b[3] = {
+				old_n[0] + weight * (g[0] - old_n[0]),
+				old_n[1] + weight * (g[1] - old_n[1]),
+				old_n[2] + weight * (g[2] - old_n[2])
+			};
+			if (v3_unit(b) <= 1e-8) continue;
+			if (v3_dot(old_n, b) > 0.35)
+			{
+				memcpy(v->n, b, sizeof(b));
+				rtm_vert_reorth_tbn(v, old_n);
+				smoothed++;
+			}
+		}
+	}
+	else if (profile == RTM_FP_PROF_PISTOL)
+	{
+		/* Exact bind-space translation recovery for whole FP pistol (1156/276),
+		 * rigid node[0] frame (766 tris, R=I), and rigid node[2] slide (272 tris, R=I). */
+		double off_x = 0.0, off_y = 0.0, off_z = 0.0;
+		if (orig_tcount == 1156u || orig_tcount == 276u)
+		{
+			off_x = 0.0; off_y = 0.0; off_z = 0.0;
+		}
+		else if (orig_tcount == 766u)
+		{
+			off_x = 0.000726240; off_y = 0.0; off_z = 0.001276220;
+		}
+		else if (orig_tcount == 272u)
+		{
+			off_x = 0.014374999; off_y = 0.0; off_z = -0.027312500;
+		}
+		else
+		{
+			return 0u;
+		}
+
+		for (uint32_t i = 0; i < vcount; i++)
+		{
+			struct rt_refine_vert_d *v = &verts[i];
+			double x = (v->p[0] - off_x) * 1000.0;
+			double y = (v->p[1] - off_y) * 1000.0;
+			double z = (v->p[2] - off_z) * 1000.0;
+			double u = rtm_fract(v->uv[0]) * 512.0;
+			double tv = rtm_fract(v->uv[1]) * 512.0;
+			double old_n[3] = { v->n[0], v->n[1], v->n[2] };
+
+			if (u > 427.0 && tv > 322.0 && tv < 482.0 && z > 25.1 && x > 14.0)
+			{
+				double w = fabs(y);
+				double bend = (0.105 * w
+					+ 0.636 * rtm_smooth_range(1.54, 4.29, w)
+					+ 0.315 * rtm_smooth_range(4.35, 6.9, w)) * rtm_sign(y);
+				double tilt = -0.49
+					+ 0.5 * rtm_smooth_range(17.0, 33.0, x)
+					+ 0.26 * rtm_smooth_range(37.0, 44.0, x);
+				double cb = cos(bend);
+				double g[3] = { sin(tilt) * cb, sin(bend), cos(tilt) * cb };
+				if (v3_unit(g) > 1e-8 && v3_dot(g, old_n) > 0.5)
+				{
+					memcpy(v->n, g, sizeof(g));
+					rtm_vert_reorth_tbn(v, old_n);
+					smoothed++;
+				}
+			}
+			else if (u > 315.5 && u < 427.0 && tv > 404.0 && x < -34.0)
+			{
+				double d = rtm_pistol_arch_dist(y, z);
+				double shade = (1.0 - rtm_smooth_range(0.54, 1.43, d))
+					* (1.0 - rtm_smooth_range(28.5, 29.72, z));
+				if (shade > 0.0)
+				{
+					double eps = 0.003;
+					double sy = (rtm_pistol_arch_shape(y + eps, z, 0.21) - rtm_pistol_arch_shape(y - eps, z, 0.21)) / (2.0 * eps);
+					double sz = (rtm_pistol_arch_shape(y, z + eps, 0.21) - rtm_pistol_arch_shape(y, z - eps, 0.21)) / (2.0 * eps);
+					double g[3] = { -1.0, sy, sz };
+					if (v3_unit(g) > 1e-12)
+					{
+						double b[3] = {
+							old_n[0] + shade * (g[0] - old_n[0]),
+							old_n[1] + shade * (g[1] - old_n[1]),
+							old_n[2] + shade * (g[2] - old_n[2])
+						};
+						if (v3_unit(b) > 1e-8 && v3_dot(b, old_n) > 0.5)
+						{
+							memcpy(v->n, b, sizeof(b));
+							rtm_vert_reorth_tbn(v, old_n);
+							smoothed++;
+						}
+					}
+				}
+			}
+		}
+	}
+
+	return smoothed;
+}
+
+/* ---------- 64-bit Double-Precision SPNKr Rocket Launcher R5 Contour & Normal Profile ---------- */
+
+static int rtm_launcher_is_body_vis_tri(uint32_t ot, int is_node3)
+{
+	if (is_node3)
+	{
+		return (ot >= 6u && ot < 38u) || (ot >= 52u && ot < 68u) || (ot >= 74u && ot < 450u);
+	}
+	static const uint32_t ranges[9][2] = {
+		{ 304u, 320u }, { 589u, 605u }, { 789u, 897u },
+		{ 455u, 471u }, { 717u, 789u }, { 897u, 951u },
+		{ 320u, 336u }, { 645u, 717u }, { 951u, 1005u }
+	};
+	for (size_t i = 0; i < 9u; i++)
+		if (ot >= ranges[i][0] && ot < ranges[i][1])
+			return 1;
+	return 0;
+}
+
+static uint32_t rtm_fp_apply_launcher_r5(
+	struct rt_refine_vert_d *verts,
+	uint32_t vcount,
+	const uint32_t *tris,
+	uint32_t tcount,
+	const uint32_t *tri_orig,
+	uint32_t orig_tcount,
+	int profile)
+{
+	if (!verts || vcount < 3u || !tris || tcount == 0u)
+		return 0u;
+	if (!rtm_env_default_on("HALO_FP_LAUNCHER_R5"))
+		return 0u;
+
+	/* Detect delivery space: whole-model bind space (1008 body / 824 tubes) OR
+	 * world_rt.c rigid per-node space (node[3]: 450 body / 544 tubes, node[0]: 386 body). */
+	int is_body = (profile == RTM_FP_PROF_LAUNCHER_BODY);
+	int is_tubes = (profile == RTM_FP_PROF_LAUNCHER_TUBES);
+	if (!is_body && !is_tubes)
+		return 0u;
+
+	int is_node3 = 0, is_node0 = 0;
+	double R[3][3] = {
+		{ 1.0, 0.0, 0.0 },
+		{ 0.0, 1.0, 0.0 },
+		{ 0.0, 0.0, 1.0 }
+	};
+	double T[3] = { 0.0, 0.0, 0.0 };
+
+	if (is_body)
+	{
+		if (orig_tcount == 1008u) { /* whole-model bind space */ }
+		else if (orig_tcount == 450u)
+		{
+			is_node3 = 1;
+			R[1][1] =  0.642788112; R[1][2] =  0.766044021;
+			R[2][1] = -0.766044021; R[2][2] =  0.642788112;
+			T[0] = 0.0; T[1] = -0.047831789; T[2] = -0.040135689;
+		}
+		else if (orig_tcount == 386u)
+		{
+			is_node0 = 1;
+			T[0] = 0.112499997; T[1] = 0.0; T[2] = -0.027500000;
+		}
+		else
+		{
+			return 0u;
+		}
+	}
+	else
+	{
+		if (orig_tcount == 824u) { /* whole-model bind space */ }
+		else if (orig_tcount == 544u)
+		{
+			is_node3 = 1;
+			R[1][1] =  0.642788112; R[1][2] =  0.766044021;
+			R[2][1] = -0.766044021; R[2][2] =  0.642788112;
+			T[0] = 0.0; T[1] = -0.047831789; T[2] = -0.040135689;
+		}
+		else
+		{
+			return 0u;
+		}
+	}
+
+	/* Recover bind-space positions & normals (mm) and verify stock bounds */
+	double *orig_p = (double *)malloc((size_t)vcount * 3u * sizeof(double));
+	double *orig_n = (double *)malloc((size_t)vcount * 3u * sizeof(double));
+	double *offset = (double *)calloc((size_t)vcount * 3u, sizeof(double));
+	double *new_n  = (double *)malloc((size_t)vcount * 3u * sizeof(double));
+	uint8_t *vtag  = (uint8_t *)calloc((size_t)vcount, 1u);
+	double *before_area = (double *)malloc((size_t)tcount * 3u * sizeof(double));
+	double *cand_p = (double *)malloc((size_t)vcount * 3u * sizeof(double));
+	if (!orig_p || !orig_n || !offset || !new_n || !vtag || !before_area || !cand_p)
+	{
+		free(orig_p); free(orig_n); free(offset); free(new_n);
+		free(vtag); free(before_area); free(cand_p);
+		return 0u;
+	}
+
+	double min_x = DBL_MAX, max_x = -DBL_MAX, min_y = DBL_MAX, max_y = -DBL_MAX, min_z = DBL_MAX, max_z = -DBL_MAX;
+	for (uint32_t i = 0; i < vcount; i++)
+	{
+		double dx = verts[i].p[0] - T[0];
+		double dy = verts[i].p[1] - T[1];
+		double dz = verts[i].p[2] - T[2];
+		double bx = (R[0][0]*dx + R[1][0]*dy + R[2][0]*dz) * 1000.0;
+		double by = (R[0][1]*dx + R[1][1]*dy + R[2][1]*dz) * 1000.0;
+		double bz = (R[0][2]*dx + R[1][2]*dy + R[2][2]*dz) * 1000.0;
+		double nx = R[0][0]*verts[i].n[0] + R[1][0]*verts[i].n[1] + R[2][0]*verts[i].n[2];
+		double ny = R[0][1]*verts[i].n[0] + R[1][1]*verts[i].n[1] + R[2][1]*verts[i].n[2];
+		double nz = R[0][2]*verts[i].n[0] + R[1][2]*verts[i].n[1] + R[2][2]*verts[i].n[2];
+		double bn[3] = { nx, ny, nz };
+		if (v3_unit(bn) <= 1e-10) { bn[0] = 0.0; bn[1] = 0.0; bn[2] = 1.0; }
+		orig_p[i*3u+0u] = bx; orig_p[i*3u+1u] = by; orig_p[i*3u+2u] = bz;
+		orig_n[i*3u+0u] = bn[0]; orig_n[i*3u+1u] = bn[1]; orig_n[i*3u+2u] = bn[2];
+		if (bx < min_x) min_x = bx;
+		if (bx > max_x) max_x = bx;
+		if (by < min_y) min_y = by;
+		if (by > max_y) max_y = by;
+		if (bz < min_z) min_z = bz;
+		if (bz > max_z) max_z = bz;
+	}
+
+	/* Verify recovered bind-space stock bounds (prevents any accidental mismatch) */
+	int bounds_ok = 1;
+	if (is_body)
+	{
+		if (min_x < -310.0 || max_x > 65.0 || min_y < -60.0 || max_y > 60.0 || min_z < 5.0 || max_z > 130.0)
+			bounds_ok = 0;
+	}
+	else
+	{
+		if (min_x < -285.0 || max_x > 195.0 || min_y < -50.0 || max_y > 50.0 || min_z < 5.0 || max_z > 130.0)
+			bounds_ok = 0;
+	}
+	if (!bounds_ok)
+	{
+		free(orig_p); free(orig_n); free(offset); free(new_n);
+		free(vtag); free(before_area); free(cand_p);
+		return 0u;
+	}
+
+	for (uint32_t t = 0; t < tcount; t++)
+	{
+		uint32_t i0 = tris[t*3u+0u], i1 = tris[t*3u+1u], i2 = tris[t*3u+2u];
+		uint32_t ot = tri_orig ? tri_orig[t] : t;
+		if (is_body && !is_node0)
+		{
+			if (rtm_launcher_is_body_vis_tri(ot, is_node3))
+				vtag[i0] = vtag[i1] = vtag[i2] = 1u;
+		}
+		else if (is_tubes)
+		{
+			uint32_t b1_lo = is_node3 ? 76u  : 336u;
+			uint32_t b1_hi = is_node3 ? 100u : 360u;
+			uint32_t b2_lo = is_node3 ? 100u : 360u;
+			uint32_t b2_hi = is_node3 ? 124u : 384u;
+			if (ot >= b1_lo && ot < b1_hi)      vtag[i0] = vtag[i1] = vtag[i2] = 1u;
+			else if (ot >= b2_lo && ot < b2_hi) vtag[i0] = vtag[i1] = vtag[i2] = 2u;
+		}
+	}
+
+	double cos_pi_18 = cos(RT_REFINE_PI / 18.0);
+	for (uint32_t i = 0; i < vcount; i++)
+	{
+		double x = orig_p[i*3u+0u], y = orig_p[i*3u+1u], z = orig_p[i*3u+2u];
+		double nx = orig_n[i*3u+0u], ny = orig_n[i*3u+1u], nz = orig_n[i*3u+2u];
+		double ox = 0.0, oy = 0.0, oz = 0.0;
+		double nn[3] = { nx, ny, nz };
+		double dz = z - 62.43;
+		double r = sqrt(y * y + dz * dz);
+		double a = atan2(dz, y);
+		double gy = cos(a), gz = sin(a);
+
+		if (is_body)
+		{
+			double vis = (vtag[i] != 0u) ? 1.0 : 0.0;
+			if (vis > 0.0)
+			{
+				double strength =
+					rtm_smooth_range(26.7, 28.6, r) * rtm_smooth_range(31.0, 29.1, r)
+					* rtm_smooth_range(-41.8, -45.14, x) * rtm_smooth_range(-104.0, -99.0, x);
+				strength +=
+					rtm_smooth_range(26.0, 28.5, r) * rtm_smooth_range(30.4, 29.1, r)
+					* rtm_smooth_range(-238.0, -233.0, x) * rtm_smooth_range(-181.0, -187.0, x);
+				double outer = rtm_smooth_range(23.5, 27.4, r) * rtm_smooth_range(30.4, 29.1, r)
+					* rtm_smooth_range(9.0, 17.0, fabs(y))
+					* (rtm_smooth_range(-41.8, -45.14, x) + rtm_smooth_range(-23.1, -20.0, x));
+				if (outer > strength) strength = outer;
+
+				double theta = rtm_pos_mod(a + RT_REFINE_PI, RT_REFINE_PI / 9.0) - RT_REFINE_PI / 18.0;
+				double dr = r * (cos(theta) / cos_pi_18 - 1.0);
+				oy += gy * (dr * strength);
+				oz += gz * (dr * strength);
+
+				double dot_gn = gy * ny + gz * nz;
+				double weight = rtm_smooth_range(0.71, 0.95, dot_gn) * strength;
+				double gv[3] = { nx * 0.60, gy, gz };
+				v3_unit(gv);
+				nn[0] = nx + weight * (gv[0] - nx);
+				nn[1] = ny + weight * (gv[1] - ny);
+				nn[2] = nz + weight * (gv[2] - nz);
+				v3_unit(nn);
+
+				double dist = (x < -32.0) ? (-45.13 - x) : (x + 19.77);
+				double direction = (x < -32.0) ? 1.0 : -1.0;
+				double support = rtm_smooth_range(25.5, 27.4, r) * rtm_smooth_range(30.0, 29.0, r)
+					* rtm_smooth_range(-3.25, -2.1, dist) * rtm_smooth_range(1.2, 0.0, dist);
+				double t_roll = (dist + 1.55) / 1.23;
+				double roll = exp(-(t_roll * t_roll));
+				oy -= gy * (0.31 * support * roll);
+				oz -= gz * (0.31 * support * roll);
+				nn[0] += direction * support * 0.38 * (dist + 1.55) * roll;
+				v3_unit(nn);
+			}
+			if (x > -14.6 && x < -7.8 && z > 34.39 && z < 39.35 && y > 25.4)
+			{
+				double u512 = verts[i].uv[0] * 512.0;
+				double v512 = verts[i].uv[1] * 512.0;
+				double qx = fabs(u512 - 354.5) - 12.0;
+				double qy = fabs(v512 - 488.5) - 8.8;
+				double qmax = (qx > qy) ? qx : qy;
+				double cx = (qx > 0.0) ? qx : 0.0;
+				double cy = (qy > 0.0) ? qy : 0.0;
+				double d = ((qmax < 0.0) ? qmax : 0.0) + sqrt(cx * cx + cy * cy) - 2.6;
+				oy -= 0.083 * rtm_smooth_range(2.0, -2.0, d);
+			}
+		}
+		else
+		{
+			if (vtag[i] == 1u || vtag[i] == 2u)
+			{
+				double cy = (vtag[i] == 1u) ? -13.40450 : 13.24836;
+				double cz = (vtag[i] == 1u) ?  63.61134 : 60.81002;
+				double fwd = (x + 256.04583) / 420.0;
+				double ax_y = cy + 0.14576 * fwd;
+				double ax_z = cz - 0.01505 * fwd;
+				double rv[3] = { 0.0, y - ax_y, z - ax_z };
+				v3_unit(rv);
+				ox = 0.0;
+				oy = ax_y + rv[1] * 13.23377 - y;
+				oz = ax_z + rv[2] * 13.23377 - z;
+				memcpy(nn, rv, sizeof(nn));
+			}
+			double rib = (x < -23.0 && x > -41.85 && r > 28.38 && z < 92.0) ? 1.0 : 0.0;
+			double weight = rib * rtm_smooth_range(0.77, 0.94, ny * gy + nz * gz);
+			if (weight > 0.0)
+			{
+				nn[0] += weight * (0.0 - nn[0]) * 0.78;
+				nn[1] += weight * (gy  - nn[1]) * 0.78;
+				nn[2] += weight * (gz  - nn[2]) * 0.78;
+				v3_unit(nn);
+			}
+			double section = rtm_smooth_range(-41.78, -40.4, x) * rtm_smooth_range(-23.14, -24.55, x)
+				* rtm_smooth_range(27.5, 28.55, r) * rtm_smooth_range(29.1, 28.7, r);
+			double phase = rtm_pos_mod(a, RT_REFINE_PI / 18.0) - RT_REFINE_PI / 36.0;
+			double bevel = rtm_smooth_range(0.016, 0.041, fabs(phase)) * section;
+			if (bevel > 0.0)
+			{
+				oy -= gy * (0.105 * bevel);
+				oz -= gz * (0.105 * bevel);
+				double sgn_p = rtm_sign(phase);
+				nn[1] += 0.23 * sgn_p * bevel * (-gz);
+				nn[2] += 0.23 * sgn_p * bevel * ( gy);
+				v3_unit(nn);
+			}
+		}
+
+		offset[i*3u+0u] = ox; offset[i*3u+1u] = oy; offset[i*3u+2u] = oz;
+		new_n[i*3u+0u] = nn[0]; new_n[i*3u+1u] = nn[1]; new_n[i*3u+2u] = nn[2];
+	}
+
+	/* 7-step orientation-preserving area backoff in bind space */
+	for (uint32_t t = 0; t < tcount; t++)
+	{
+		uint32_t ia = tris[t*3u+0u], ib = tris[t*3u+1u], ic = tris[t*3u+2u];
+		v3_tri_area(&orig_p[ia*3u], &orig_p[ib*3u], &orig_p[ic*3u], &before_area[t*3u]);
+	}
+	static const double backoff_muls[7] = { 1.0, 0.92, 0.82, 0.65, 0.5, 0.35, 0.2 };
+	double chosen_mul = 0.0;
+	for (int m = 0; m < 7; m++)
+	{
+		double mul = backoff_muls[m];
+		int all_ok = 1;
+		for (uint32_t i = 0; i < vcount; i++)
+		{
+			cand_p[i*3u+0u] = orig_p[i*3u+0u] + mul * offset[i*3u+0u];
+			cand_p[i*3u+1u] = orig_p[i*3u+1u] + mul * offset[i*3u+1u];
+			cand_p[i*3u+2u] = orig_p[i*3u+2u] + mul * offset[i*3u+2u];
+		}
+		for (uint32_t t = 0; t < tcount; t++)
+		{
+			uint32_t ia = tris[t*3u+0u], ib = tris[t*3u+1u], ic = tris[t*3u+2u];
+			double c_area[3];
+			v3_tri_area(&cand_p[ia*3u], &cand_p[ib*3u], &cand_p[ic*3u], c_area);
+			const double *ba = &before_area[t*3u];
+			double b2 = v3_dot(ba, ba);
+			if (v3_dot(c_area, ba) < 0.15 * b2)
+			{
+				all_ok = 0;
+				break;
+			}
+		}
+		if (all_ok) { chosen_mul = mul; break; }
+	}
+
+	uint32_t modified = 0u;
+	for (uint32_t i = 0; i < vcount; i++)
+	{
+		double off2 = offset[i*3u+0u]*offset[i*3u+0u] + offset[i*3u+1u]*offset[i*3u+1u] + offset[i*3u+2u]*offset[i*3u+2u];
+		double dn2 = (new_n[i*3u+0u] - orig_n[i*3u+0u])*(new_n[i*3u+0u] - orig_n[i*3u+0u])
+			+ (new_n[i*3u+1u] - orig_n[i*3u+1u])*(new_n[i*3u+1u] - orig_n[i*3u+1u])
+			+ (new_n[i*3u+2u] - orig_n[i*3u+2u])*(new_n[i*3u+2u] - orig_n[i*3u+2u]);
+		int pos_chg = (chosen_mul > 0.0 && off2 > 1e-12);
+		int nrm_chg = (dn2 > 1e-10);
+		if (pos_chg)
+		{
+			double bx = cand_p[i*3u+0u] * 0.001;
+			double by = cand_p[i*3u+1u] * 0.001;
+			double bz = cand_p[i*3u+2u] * 0.001;
+			verts[i].p[0] = R[0][0]*bx + R[0][1]*by + R[0][2]*bz + T[0];
+			verts[i].p[1] = R[1][0]*bx + R[1][1]*by + R[1][2]*bz + T[1];
+			verts[i].p[2] = R[2][0]*bx + R[2][1]*by + R[2][2]*bz + T[2];
+		}
+		if (nrm_chg)
+		{
+			double old_local_n[3] = { verts[i].n[0], verts[i].n[1], verts[i].n[2] };
+			double bnx = new_n[i*3u+0u], bny = new_n[i*3u+1u], bnz = new_n[i*3u+2u];
+			verts[i].n[0] = R[0][0]*bnx + R[0][1]*bny + R[0][2]*bnz;
+			verts[i].n[1] = R[1][0]*bnx + R[1][1]*bny + R[1][2]*bnz;
+			verts[i].n[2] = R[2][0]*bnx + R[2][1]*bny + R[2][2]*bnz;
+			rtm_vert_reorth_tbn(&verts[i], old_local_n);
+		}
+		if (pos_chg || nrm_chg) modified++;
+	}
+
+	free(orig_p); free(orig_n); free(offset); free(new_n);
+	free(vtag); free(before_area); free(cand_p);
+	return modified;
+}
+
+static void rtm_fp_apply_profile_dispatch(
+	struct rt_refine_vert_d *verts,
+	uint32_t vcount,
+	const uint32_t *tris,
+	uint32_t tcount,
+	const uint32_t *tri_orig,
+	uint32_t orig_tcount,
+	int profile)
+{
+	if (profile == RTM_FP_PROF_LAUNCHER_BODY || profile == RTM_FP_PROF_LAUNCHER_TUBES)
+	{
+		(void)rtm_fp_apply_launcher_r5(verts, vcount, tris, tcount, tri_orig, orig_tcount, profile);
+	}
+	else if (profile == RTM_FP_PROF_SHOTGUN || profile == RTM_FP_PROF_PISTOL)
+	{
+		if (rtm_env_default_on("HALO_FP_NORMAL_PROFILES"))
+			(void)rtm_fp_apply_normal_profile(verts, vcount, orig_tcount, profile);
+	}
+}
+
+/* 64-bit double-precision hard-surface convex-edge beveling + rest-space profile refinement.
+ * target_k == 0: 1x geometry + rest-space normal/curvature profile + orthonormal FP32 TBN.
+ * target_k >= 2: selective circular-arc convex-edge beveling (K=2..4) with 16-pass watertight
+ *                anti-fold group backoff + rest-space profile. */
+static int rtm_subpart_hard_surface_bevel(
+	struct rtm_subpart_d *sp,
+	int target_k,
+	uint32_t max_tris,
+	int normal_profile)
+{
+	uint32_t vc = sp->vcount, tc = sp->tcount;
+	if (vc < 3u || tc < 1u) return 1;
+
+	if (target_k < 2 || !rtm_env_default_on("HALO_FP_BEVEL"))
+	{
+		rtm_fp_apply_profile_dispatch(sp->verts, vc, sp->tris, tc, NULL, tc, normal_profile);
+		return 1;
+	}
+
+	/* Calibrate outward winding sign against authored vertex normals */
+	double w_acc = 0.0;
+	for (uint32_t t = 0; t < tc; t++)
+	{
+		uint32_t i0 = sp->tris[t*3u+0u], i1 = sp->tris[t*3u+1u], i2 = sp->tris[t*3u+2u];
+		double g[3];
+		double na[3] = {
+			sp->verts[i0].n[0] + sp->verts[i1].n[0] + sp->verts[i2].n[0],
+			sp->verts[i0].n[1] + sp->verts[i1].n[1] + sp->verts[i2].n[1],
+			sp->verts[i0].n[2] + sp->verts[i1].n[2] + sp->verts[i2].n[2]
+		};
+		v3_tri_area(sp->verts[i0].p, sp->verts[i1].p, sp->verts[i2].p, g);
+		w_acc += v3_dot(g, na);
+	}
+	double winding_sign = (w_acc < 0.0) ? -1.0 : 1.0;
+
+	/* Weld strictly by (position, dominant_bone) across UV & hard-normal seams */
+	uint32_t *vw = (uint32_t *)malloc((size_t)vc * sizeof(uint32_t));
+	double *wpos = (double *)malloc((size_t)vc * 3u * sizeof(double));
+	int16_t *wbone = (int16_t *)malloc((size_t)vc * sizeof(int16_t));
+	if (!vw || !wpos || !wbone) { free(vw); free(wpos); free(wbone); return 0; }
+	int64_t nw = rtm_weld_pos_bone(sp->verts, vc, 1.0e-4, 1, vw, wpos, wbone);
+	if (nw <= 0) { free(vw); free(wpos); free(wbone); return 0; }
+
+	uint64_t ecap = 64u;
+	while (ecap < (uint64_t)tc * 8u) ecap <<= 1;
+	uint64_t emask = ecap - 1u;
+
+	double *fun = (double *)malloc((size_t)tc * 3u * sizeof(double));
+	int16_t (*tbones)[3] = (int16_t (*)[3])malloc((size_t)tc * 3u * sizeof(int16_t));
+	struct rtm_bev_edge *edges = (struct rtm_bev_edge *)calloc((size_t)ecap, sizeof(*edges));
+	uint32_t *v_bev_count = (uint32_t *)calloc((size_t)nw, sizeof(uint32_t));
+	double *v_corner_shift = (double *)calloc((size_t)nw * 3u, sizeof(double));
+	double *v_corner_mid = (double *)calloc((size_t)nw * 3u, sizeof(double));
+	double *v_band_min = (double *)malloc((size_t)nw * sizeof(double));
+	if (!fun || !tbones || !edges || !v_bev_count || !v_corner_shift || !v_corner_mid || !v_band_min)
+	{
+		free(vw); free(wpos); free(wbone); free(fun); free(tbones); free(edges);
+		free(v_bev_count); free(v_corner_shift); free(v_corner_mid); free(v_band_min);
+		return 0;
+	}
+	for (int64_t w = 0; w < nw; w++) v_band_min[w] = 1.0;
+
+	for (uint32_t t = 0; t < tc; t++)
+	{
+		uint32_t wa = vw[sp->tris[t*3u+0u]];
+		uint32_t wb = vw[sp->tris[t*3u+1u]];
+		uint32_t wc = vw[sp->tris[t*3u+2u]];
+		tbones[t][0] = wbone[wa]; tbones[t][1] = wbone[wb]; tbones[t][2] = wbone[wc];
+		rtm_sort3_i16(tbones[t]);
+		if (wa == wb || wb == wc || wa == wc)
+		{
+			fun[t*3u+0u] = fun[t*3u+1u] = fun[t*3u+2u] = 0.0;
+			continue;
+		}
+		double fn[3];
+		v3_tri_area(&wpos[wa*3u], &wpos[wb*3u], &wpos[wc*3u], fn);
+		fn[0] *= winding_sign; fn[1] *= winding_sign; fn[2] *= winding_sign;
+		if (v3_unit(fn) <= 1e-10) { fn[0] = fn[1] = fn[2] = 0.0; }
+		fun[t*3u+0u] = fn[0]; fun[t*3u+1u] = fn[1]; fun[t*3u+2u] = fn[2];
+		rtm_bev_edge_insert(edges, emask, wa, wb, wc, t);
+		rtm_bev_edge_insert(edges, emask, wb, wc, wa, t);
+		rtm_bev_edge_insert(edges, emask, wc, wa, wb, t);
+	}
+
+	uint32_t beveled_edges = 0u;
+	for (uint64_t s = 0; s < ecap; s++)
+	{
+		struct rtm_bev_edge *e = &edges[s];
+		if (e->adj_count != 2u || e->tri[0] == UINT32_MAX || e->tri[1] == UINT32_MAX)
+			continue;
+		if (tbones[e->tri[0]][0] != tbones[e->tri[1]][0] ||
+			tbones[e->tri[0]][1] != tbones[e->tri[1]][1] ||
+			tbones[e->tri[0]][2] != tbones[e->tri[1]][2])
+			continue;
+
+		const double *fn0 = &fun[e->tri[0] * 3u];
+		const double *fn1 = &fun[e->tri[1] * 3u];
+		if (v3_dot(fn0, fn0) < 0.5 || v3_dot(fn1, fn1) < 0.5)
+			continue;
+		double dot_fn = v3_dot(fn0, fn1);
+		if (dot_fn < -0.49 || dot_fn > 0.974)
+			continue;
+
+		const double *pa = &wpos[e->w_lo * 3u];
+		const double *pb = &wpos[e->w_hi * 3u];
+		const double *pc0 = &wpos[e->opp_weld[0] * 3u];
+		const double *pc1 = &wpos[e->opp_weld[1] * 3u];
+
+		double dc0[3], dc1[3];
+		v3_sub(pc0, pa, dc0);
+		v3_sub(pc1, pa, dc1);
+		if (v3_dot(fn1, dc0) >= -1e-6 || v3_dot(fn0, dc1) >= -1e-6)
+			continue;
+
+		double alt0 = rtm_point_to_line_alt(pc0, pa, pb);
+		double alt1 = rtm_point_to_line_alt(pc1, pa, pb);
+		double alt = (alt0 < alt1) ? alt0 : alt1;
+		if (alt < 0.00018)
+			continue;
+
+		double dv[3];
+		v3_sub(pb, pa, dv);
+		double elen = v3_len(dv);
+		if (elen < 1e-6)
+			continue;
+
+		double middle[3] = { fn0[0] + fn1[0], fn0[1] + fn1[1], fn0[2] + fn1[2] };
+		if (v3_unit(middle) <= 1e-8)
+			continue;
+
+		double rad = 0.00135;
+		if (0.18 * alt < rad) rad = 0.18 * alt;
+		if (0.11 * elen < rad) rad = 0.11 * elen;
+		double half_cos = sqrt(0.5 * (1.0 + dot_fn));
+		if (half_cos < 0.15) half_cos = 0.15;
+		double sagitta = rad * (1.0 / half_cos - 1.0);
+		double shift_mag = (sagitta < 0.00072) ? sagitta : 0.00072;
+		double band = 0.00175;
+		if (0.36 * alt < band) band = 0.36 * alt;
+		if (band < 0.00014) band = 0.00014;
+
+		e->is_beveled = 1;
+		memcpy(e->middle, middle, sizeof(middle));
+		e->shift[0] = -middle[0] * shift_mag;
+		e->shift[1] = -middle[1] * shift_mag;
+		e->shift[2] = -middle[2] * shift_mag;
+		e->band = band;
+		beveled_edges++;
+
+		uint32_t ends[2] = { e->w_lo, e->w_hi };
+		for (int ei = 0; ei < 2; ei++)
+		{
+			uint32_t we = ends[ei];
+			v_bev_count[we]++;
+			for (int d = 0; d < 3; d++)
+			{
+				v_corner_shift[we * 3u + d] += e->shift[d];
+				v_corner_mid[we * 3u + d]   += middle[d];
+			}
+			if (band < v_band_min[we]) v_band_min[we] = band;
+		}
+	}
+
+	if (beveled_edges == 0u)
+	{
+		free(vw); free(wpos); free(wbone); free(fun); free(tbones); free(edges);
+		free(v_bev_count); free(v_corner_shift); free(v_corner_mid); free(v_band_min);
+		rtm_fp_apply_profile_dispatch(sp->verts, vc, sp->tris, tc, NULL, tc, normal_profile);
+		return 1;
+	}
+
+	for (int64_t w = 0; w < nw; w++)
+	{
+		if (v_bev_count[w] > 0u)
+		{
+			double inv_c = 1.0 / (double)v_bev_count[w];
+			for (int d = 0; d < 3; d++) v_corner_shift[w * 3 + d] *= inv_c;
+			if (v3_unit(&v_corner_mid[w * 3]) <= 1e-10)
+			{
+				v_corner_mid[w * 3 + 0] = 0.0;
+				v_corner_mid[w * 3 + 1] = 0.0;
+				v_corner_mid[w * 3 + 2] = 1.0;
+			}
+		}
+	}
+
+	/* Choose adaptive selective K within per-part triangle budget */
+	int step_k = (tc <= 1300u) ? 4 : ((tc <= 2500u) ? 3 : 2);
+	if (target_k < step_k) step_k = target_k;
+	uint32_t sub_vcount = 0u, sub_tcount = 0u;
+	while (step_k >= 2)
+	{
+		uint64_t est_v = 0u, est_t = 0u;
+		for (uint32_t t = 0; t < tc; t++)
+		{
+			int bc = (v_bev_count[vw[sp->tris[t*3u+0u]]] > 0u ? 1 : 0)
+				+ (v_bev_count[vw[sp->tris[t*3u+1u]]] > 0u ? 1 : 0)
+				+ (v_bev_count[vw[sp->tris[t*3u+2u]]] > 0u ? 1 : 0);
+			if (bc == 0)      { est_v += 3u; est_t += 1u; }
+			else if (bc == 1) { est_v += (uint64_t)(2 * step_k + 1); est_t += (uint64_t)(2 * step_k - 1); }
+			else              { est_v += (uint64_t)(((step_k + 1) * (step_k + 2)) / 2); est_t += (uint64_t)(step_k * step_k); }
+		}
+		if (max_tris == 0u || est_t <= (uint64_t)max_tris)
+		{
+			sub_vcount = (uint32_t)est_v;
+			sub_tcount = (uint32_t)est_t;
+			break;
+		}
+		step_k--;
+	}
+
+	if (step_k < 2 || !sub_vcount || !sub_tcount)
+	{
+		free(vw); free(wpos); free(wbone); free(fun); free(tbones); free(edges);
+		free(v_bev_count); free(v_corner_shift); free(v_corner_mid); free(v_band_min);
+		rtm_fp_apply_profile_dispatch(sp->verts, vc, sp->tris, tc, NULL, tc, normal_profile);
+		return 1;
+	}
+
+	struct rtm_subpart_d dst;
+	memset(&dst, 0, sizeof(dst));
+	dst.mat_id = sp->mat_id;
+	dst.is_opaque = sp->is_opaque;
+	dst.max_nodes = sp->max_nodes;
+
+	double *sub_base_pos = (double *)malloc((size_t)sub_vcount * 3u * sizeof(double));
+	double *sub_delta = (double *)malloc((size_t)sub_vcount * 3u * sizeof(double));
+	uint32_t *sub_tri_orig = (uint32_t *)malloc((size_t)sub_tcount * sizeof(uint32_t));
+	if (!sub_base_pos || !sub_delta || !sub_tri_orig || !rtm_subpart_reserve(&dst, sub_vcount, sub_tcount))
+	{
+		rtm_subpart_free(&dst);
+		free(sub_base_pos); free(sub_delta); free(sub_tri_orig);
+		free(vw); free(wpos); free(wbone); free(fun); free(tbones); free(edges);
+		free(v_bev_count); free(v_corner_shift); free(v_corner_mid); free(v_band_min);
+		return 0;
+	}
+
+	uint32_t v_cur = 0u, t_cur = 0u;
+	for (uint32_t t = 0; t < tc; t++)
+	{
+		uint32_t raw_idx[3] = { sp->tris[t*3u+0u], sp->tris[t*3u+1u], sp->tris[t*3u+2u] };
+		int bc = (v_bev_count[vw[raw_idx[0]]] > 0u ? 1 : 0)
+			+ (v_bev_count[vw[raw_idx[1]]] > 0u ? 1 : 0)
+			+ (v_bev_count[vw[raw_idx[2]]] > 0u ? 1 : 0);
+		int rot = 0;
+		if (bc == 1)
+		{
+			if (v_bev_count[vw[raw_idx[1]]] > 0u) rot = 1;
+			else if (v_bev_count[vw[raw_idx[2]]] > 0u) rot = 2;
+		}
+		uint32_t ia = raw_idx[rot];
+		uint32_t ib = raw_idx[(rot + 1) % 3];
+		uint32_t ic = raw_idx[(rot + 2) % 3];
+		const struct rt_refine_vert_d *va = &sp->verts[ia];
+		const struct rt_refine_vert_d *vb = &sp->verts[ib];
+		const struct rt_refine_vert_d *vc_v = &sp->verts[ic];
+		uint32_t tri_w[3] = { vw[ia], vw[ib], vw[ic] };
+		int bev[3] = { v_bev_count[tri_w[0]] > 0u, v_bev_count[tri_w[1]] > 0u, v_bev_count[tri_w[2]] > 0u };
+
+		if (bc == 0)
+		{
+			uint32_t bv = v_cur;
+			dst.verts[v_cur] = *va;   memcpy(&sub_base_pos[v_cur * 3u], va->p, 24u);   v_cur++;
+			dst.verts[v_cur] = *vb;   memcpy(&sub_base_pos[v_cur * 3u], vb->p, 24u);   v_cur++;
+			dst.verts[v_cur] = *vc_v; memcpy(&sub_base_pos[v_cur * 3u], vc_v->p, 24u); v_cur++;
+			dst.tris[t_cur*3u+0u] = bv;
+			dst.tris[t_cur*3u+1u] = bv + 1u;
+			dst.tris[t_cur*3u+2u] = bv + 2u;
+			sub_tri_orig[t_cur++] = t;
+			continue;
+		}
+
+		const struct rtm_bev_edge *tri_edges[3] = {
+			rtm_bev_edge_find(edges, emask, tri_w[0], tri_w[1]),
+			rtm_bev_edge_find(edges, emask, tri_w[1], tri_w[2]),
+			rtm_bev_edge_find(edges, emask, tri_w[2], tri_w[0])
+		};
+		double tri_alts[3] = {
+			rtm_point_to_line_alt(vc_v->p, va->p, vb->p),
+			rtm_point_to_line_alt(va->p, vb->p, vc_v->p),
+			rtm_point_to_line_alt(vb->p, vc_v->p, va->p)
+		};
+
+		if (bc == 1)
+		{
+			uint32_t v_apex = v_cur;
+			uint32_t ab_v[8], ac_v[8];
+			rtm_eval_bevel_subvert(va, vb, vc_v, tri_w, tri_edges, tri_alts,
+				v_bev_count, v_corner_shift, v_corner_mid, v_band_min, sp->max_nodes,
+				1.0, 0.0, 0.0, &dst.verts[v_cur], &sub_base_pos[v_cur * 3u]);
+			v_cur++;
+			for (int k = 1; k <= step_k; k++)
+			{
+				double s = rtm_bevel_edge_param(k, step_k, 1, 0);
+				ab_v[k] = v_cur;
+				rtm_eval_bevel_subvert(va, vb, vc_v, tri_w, tri_edges, tri_alts,
+					v_bev_count, v_corner_shift, v_corner_mid, v_band_min, sp->max_nodes,
+					1.0 - s, s, 0.0, &dst.verts[v_cur], &sub_base_pos[v_cur * 3u]);
+				v_cur++;
+				ac_v[k] = v_cur;
+				rtm_eval_bevel_subvert(va, vb, vc_v, tri_w, tri_edges, tri_alts,
+					v_bev_count, v_corner_shift, v_corner_mid, v_band_min, sp->max_nodes,
+					1.0 - s, 0.0, s, &dst.verts[v_cur], &sub_base_pos[v_cur * 3u]);
+				v_cur++;
+			}
+			dst.tris[t_cur*3u+0u] = v_apex; dst.tris[t_cur*3u+1u] = ab_v[1]; dst.tris[t_cur*3u+2u] = ac_v[1];
+			sub_tri_orig[t_cur++] = t;
+			for (int k = 1; k < step_k; k++)
+			{
+				dst.tris[t_cur*3u+0u] = ab_v[k]; dst.tris[t_cur*3u+1u] = ab_v[k+1]; dst.tris[t_cur*3u+2u] = ac_v[k+1];
+				sub_tri_orig[t_cur++] = t;
+				dst.tris[t_cur*3u+0u] = ab_v[k]; dst.tris[t_cur*3u+1u] = ac_v[k+1]; dst.tris[t_cur*3u+2u] = ac_v[k];
+				sub_tri_orig[t_cur++] = t;
+			}
+		}
+		else
+		{
+			uint32_t grid[6][6];
+			for (int iy = 0; iy <= step_k; iy++)
+			{
+				for (int ix = 0; ix <= step_k - iy; ix++)
+				{
+					int iz = step_k - ix - iy;
+					double w0, w1, w2;
+					if (iz == 0)
+					{
+						double s = rtm_bevel_edge_param(iy, step_k, bev[0], bev[1]);
+						w0 = 1.0 - s; w1 = s; w2 = 0.0;
+					}
+					else if (iy == 0)
+					{
+						double s = rtm_bevel_edge_param(iz, step_k, bev[0], bev[2]);
+						w0 = 1.0 - s; w1 = 0.0; w2 = s;
+					}
+					else if (ix == 0)
+					{
+						double s = rtm_bevel_edge_param(iz, step_k, bev[1], bev[2]);
+						w0 = 0.0; w1 = 1.0 - s; w2 = s;
+					}
+					else
+					{
+						double q0 = pow((double)ix / (double)step_k, 1.6);
+						double q1 = pow((double)iy / (double)step_k, 1.6);
+						double q2 = pow((double)iz / (double)step_k, 1.6);
+						double qs = q0 + q1 + q2;
+						w0 = q0 / qs; w1 = q1 / qs; w2 = q2 / qs;
+					}
+					grid[iy][ix] = v_cur;
+					rtm_eval_bevel_subvert(va, vb, vc_v, tri_w, tri_edges, tri_alts,
+						v_bev_count, v_corner_shift, v_corner_mid, v_band_min, sp->max_nodes,
+						w0, w1, w2, &dst.verts[v_cur], &sub_base_pos[v_cur * 3u]);
+					v_cur++;
+				}
+			}
+			for (int iy = 0; iy < step_k; iy++)
+			{
+				for (int ix = 0; ix < step_k - iy; ix++)
+				{
+					dst.tris[t_cur*3u+0u] = grid[iy][ix + 1];
+					dst.tris[t_cur*3u+1u] = grid[iy + 1][ix];
+					dst.tris[t_cur*3u+2u] = grid[iy][ix];
+					sub_tri_orig[t_cur++] = t;
+					if (ix + iy + 1 < step_k)
+					{
+						dst.tris[t_cur*3u+0u] = grid[iy][ix + 1];
+						dst.tris[t_cur*3u+1u] = grid[iy + 1][ix + 1];
+						dst.tris[t_cur*3u+2u] = grid[iy + 1][ix];
+						sub_tri_orig[t_cur++] = t;
+					}
+				}
+			}
+		}
+	}
+	dst.vcount = v_cur;
+	dst.tcount = t_cur;
+
+	/* Watertight group anti-fold backoff (16 passes, zero inverted/folded triangles) */
+	for (uint32_t i = 0; i < dst.vcount; i++)
+	{
+		for (int d = 0; d < 3; d++)
+		{
+			sub_delta[i*3u+d] = dst.verts[i].p[d] - sub_base_pos[i*3u+d];
+			dst.verts[i].p[d] = sub_base_pos[i*3u+d];
+		}
+	}
+	uint32_t *sub_group = (uint32_t *)malloc((size_t)dst.vcount * sizeof(uint32_t));
+	double *sub_gpos = (double *)malloc((size_t)dst.vcount * 3u * sizeof(double));
+	int16_t *sub_gbone = (int16_t *)malloc((size_t)dst.vcount * sizeof(int16_t));
+	if (sub_group && sub_gpos && sub_gbone)
+	{
+		int64_t ng = rtm_weld_pos_bone(dst.verts, dst.vcount, 1.0e-4, 1, sub_group, sub_gpos, sub_gbone);
+		double *gscale = (ng > 0) ? (double *)malloc((size_t)ng * sizeof(double)) : NULL;
+		for (uint32_t i = 0; i < dst.vcount; i++)
+			for (int d = 0; d < 3; d++)
+				dst.verts[i].p[d] = sub_base_pos[i*3u+d] + sub_delta[i*3u+d];
+		if (gscale)
+		{
+			for (int64_t g = 0; g < ng; g++) gscale[g] = 1.0;
+			for (int step = 0; step < 16; step++)
+			{
+				int any_bad = 0;
+				for (uint32_t t = 0; t < dst.tcount; t++)
+				{
+					uint32_t i0 = dst.tris[t*3u+0u], i1 = dst.tris[t*3u+1u], i2 = dst.tris[t*3u+2u];
+					const double *fn = &fun[sub_tri_orig[t] * 3u];
+					double bcr[3], cr[3];
+					v3_tri_area(&sub_base_pos[i0*3u], &sub_base_pos[i1*3u], &sub_base_pos[i2*3u], bcr);
+					v3_tri_area(dst.verts[i0].p, dst.verts[i1].p, dst.verts[i2].p, cr);
+					double base_area = v3_dot(bcr, fn) * winding_sign;
+					double cur_area  = v3_dot(cr, fn) * winding_sign;
+					if (base_area > 1e-12 && cur_area < base_area * 0.24)
+					{
+						gscale[sub_group[i0]] *= 0.45;
+						gscale[sub_group[i1]] *= 0.45;
+						gscale[sub_group[i2]] *= 0.45;
+						any_bad = 1;
+					}
+				}
+				if (!any_bad) break;
+				for (uint32_t i = 0; i < dst.vcount; i++)
+				{
+					double sc = gscale[sub_group[i]];
+					for (int d = 0; d < 3; d++)
+						dst.verts[i].p[d] = sub_base_pos[i*3u+d] + sub_delta[i*3u+d] * sc;
+				}
+			}
+			free(gscale);
+		}
+	}
+	else
+	{
+		for (uint32_t i = 0; i < dst.vcount; i++)
+			for (int d = 0; d < 3; d++)
+				dst.verts[i].p[d] = sub_base_pos[i*3u+d] + sub_delta[i*3u+d];
+	}
+	free(sub_group); free(sub_gpos); free(sub_gbone);
+
+	/* Apply rest-space smooth normal/curvature profile on the refined FP32 mesh */
+	rtm_fp_apply_profile_dispatch(dst.verts, dst.vcount, dst.tris, dst.tcount, sub_tri_orig, tc, normal_profile);
+
+	free(sub_base_pos); free(sub_delta); free(sub_tri_orig);
+	free(vw); free(wpos); free(wbone); free(fun); free(tbones); free(edges);
+	free(v_bev_count); free(v_corner_shift); free(v_corner_mid); free(v_band_min);
+
+	rtm_subpart_free(sp);
+	*sp = dst;
+	return 1;
+}
+
 /* ---------- Data-Driven Recipe Registry & Unified Builder ---------- */
 
 static const struct rt_refine_recipe_info g_rt_refine_recipes[RT_RECIPE_COUNT] =
 {
-	{ RT_RECIPE_NONE,           "none",           "",                                       "",                                    NULL,                                  NULL,                      0, 0 },
-	{ RT_RECIPE_CHIEF_R15,      "chief_r15",      "characters/cyborg/cyborg",               "characters/cyborg/shaders/",          NULL,                                  "HALO_ACTOR_CHIEF_GEO",    1, 1 },
-	{ RT_RECIPE_MARINE_ARMORED, "marine_armored", "characters/marine_armored/marine_armored","characters/marine_armored/shaders/", "characters/marine armored/shaders/",  "HALO_MODEL_TESSELLATION", 1, 0 },
-	{ RT_RECIPE_MARINE_FIELD,   "marine_field",   "characters/marine/marine",               "characters/marine/shaders/marine_",   NULL,                                  "HALO_MODEL_TESSELLATION", 1, 0 },
-	{ RT_RECIPE_CREWMAN,        "crewman",        "characters/crewman/crewman",             "characters/crewman/shaders/",         NULL,                                  "HALO_MODEL_TESSELLATION", 1, 0 },
-	{ RT_RECIPE_PILOT,          "pilot_r4",       "characters/pilot/pilot",                 "characters/pilot/shaders/",           NULL,                                  "HALO_MODEL_ATTACHMENTS",  1, 0 },
-	{ RT_RECIPE_JACKAL,         "jackal_r4",      "characters/jackal/jackal",               "characters/jackal/shaders/",          NULL,                                  "HALO_ACTOR_JACKAL_R4",    1, 0 },
-	{ RT_RECIPE_WARTHOG,        "warthog_r8",     "vehicles/warthog/warthog",               "vehicles/warthog/shaders/",           "vehicles/rwarthog/shaders/",          "HALO_WARTHOG_R8_GEO",     1, 0 },
-	{ RT_RECIPE_PELICAN,        "pelican_r6",     "vehicles/pelican/pelican",               "vehicles/pelican/shaders/",           NULL,                                  "HALO_VEHICLE_PELICAN",    0, 0 }
+	{ RT_RECIPE_NONE,               "none",               "",                                        "",                                               NULL,                                 NULL,                      0, 0 },
+	{ RT_RECIPE_CHIEF_R15,          "chief_r15",          "characters/cyborg/cyborg",                "characters/cyborg/shaders/",                     NULL,                                 "HALO_ACTOR_CHIEF_GEO",    1, 1 },
+	{ RT_RECIPE_MARINE_ARMORED,     "marine_armored",     "characters/marine_armored/marine_armored","characters/marine_armored/shaders/",             "characters/marine armored/shaders/", "HALO_MODEL_TESSELLATION", 1, 0 },
+	{ RT_RECIPE_MARINE_FIELD,       "marine_field",       "characters/marine/marine",                "characters/marine/shaders/marine_",              NULL,                                 "HALO_MODEL_TESSELLATION", 1, 0 },
+	{ RT_RECIPE_CREWMAN,            "crewman",            "characters/crewman/crewman",              "characters/crewman/shaders/",                    NULL,                                 "HALO_MODEL_TESSELLATION", 1, 0 },
+	{ RT_RECIPE_PILOT,              "pilot_r4",           "characters/pilot/pilot",                  "characters/pilot/shaders/",                      NULL,                                 "HALO_MODEL_ATTACHMENTS",  1, 0 },
+	{ RT_RECIPE_JACKAL,             "jackal_r4",          "characters/jackal/jackal",                "characters/jackal/shaders/",                     NULL,                                 "HALO_ACTOR_JACKAL_R4",    1, 0 },
+	{ RT_RECIPE_WARTHOG,            "warthog_r8",         "vehicles/warthog/warthog",                "vehicles/warthog/shaders/",                      "vehicles/rwarthog/shaders/",         "HALO_WARTHOG_R8_GEO",     1, 0 },
+	{ RT_RECIPE_PELICAN,            "pelican_r6",         "vehicles/pelican/pelican",                "vehicles/pelican/shaders/",                      NULL,                                 "HALO_VEHICLE_PELICAN",    0, 0 },
+	{ RT_RECIPE_FP_SNIPER,          "fp_sniper",          "weapons/sniper rifle/fp/fp",              "weapons/sniper rifle/shaders/",                  NULL,                                 "HALO_FP_BEVEL",           0, 0 },
+	{ RT_RECIPE_FP_PLASMA_RIFLE,    "fp_plasma_rifle",    "weapons/plasma rifle/fp/fp",              "weapons/plasma rifle/fp/shaders/",               NULL,                                 "HALO_MODEL_TESSELLATION", 0, 0 },
+	{ RT_RECIPE_FP_PLASMA_PISTOL,   "fp_plasma_pistol",   "weapons/plasma pistol/fp/fp",             "weapons/plasma pistol/shaders/pp ",              NULL,                                 "HALO_MODEL_TESSELLATION", 0, 0 },
+	{ RT_RECIPE_FP_NEEDLER,         "fp_needler",         "weapons/needler/fp/fp",                   "weapons/needler/shaders/needler ",               NULL,                                 "HALO_MODEL_TESSELLATION", 0, 0 },
+	{ RT_RECIPE_FP_ASSAULT_RIFLE,   "fp_assault_rifle",   "weapons/assault rifle/fp/fp",             "weapons/assault rifle/fp/shaders/",              NULL,                                 "HALO_FP_BEVEL",           0, 0 },
+	{ RT_RECIPE_FP_PISTOL,          "fp_pistol",          "weapons/pistol/fp/fp",                    "weapons/pistol/fp/shaders/",                     NULL,                                 "HALO_FP_BEVEL",           0, 0 },
+	{ RT_RECIPE_FP_SHOTGUN,         "fp_shotgun",         "weapons/shotgun/fp/fp",                   "weapons/shotgun/shaders/shotgun ",               NULL,                                 "HALO_FP_BEVEL",           0, 0 },
+	{ RT_RECIPE_FP_ROCKET_LAUNCHER, "fp_rocket_launcher", "weapons/rocket launcher/fp/fp",           "weapons/rocket launcher/shaders/rocket launcher ",NULL,                                "HALO_FP_BEVEL",           0, 0 },
+	{ RT_RECIPE_FP_CYBORG_HANDS,    "fp_cyborg_hands",    "characters/cyborg/fp/fp",                 "characters/cyborg/fp/shaders/",                  NULL,                                 "HALO_FP_BEVEL",           1, 0 }
 };
+
+static int rtm_recipe_is_fp_weapon(int rid)
+{
+	return (rid >= RT_RECIPE_FP_SNIPER && rid <= RT_RECIPE_FP_ROCKET_LAUNCHER);
+}
 
 int rt_mesh_refine_recipe_count(void)
 {
@@ -8495,6 +9716,12 @@ int rt_mesh_refine_recipe_enabled(int recipe_id)
 		return rtm_env_default_on("HALO_WARTHOG_R8_GEO") || rtm_env_default_on("HALO_MODEL_TESSELLATION");
 	if (recipe_id == RT_RECIPE_PILOT)
 		return rtm_env_default_on("HALO_MODEL_ATTACHMENTS") || rtm_env_default_on("HALO_MODEL_TESSELLATION");
+	if (recipe_id == RT_RECIPE_FP_PISTOL || recipe_id == RT_RECIPE_FP_SHOTGUN)
+		return rtm_env_default_on("HALO_FP_BEVEL") || rtm_env_default_on("HALO_FP_NORMAL_PROFILES");
+	if (recipe_id == RT_RECIPE_FP_ROCKET_LAUNCHER)
+		return rtm_env_default_on("HALO_FP_BEVEL") || rtm_env_default_on("HALO_FP_LAUNCHER_R5");
+	if (recipe_id == RT_RECIPE_FP_CYBORG_HANDS)
+		return rtm_env_default_on("HALO_FP_BEVEL") || rtm_env_default_on("HALO_MODEL_TESSELLATION");
 	return rtm_env_default_on(info->env_toggle);
 }
 
@@ -8536,26 +9763,46 @@ int rt_mesh_refine_match_recipe(const struct rt_refine_skinned_input *in)
 {
 	if (!in || !in->tri_materials || !in->triangle_count || !in->material_name_fn)
 		return RT_RECIPE_NONE;
-	uint16_t mats[64];
+	uint32_t opaque_in = (in->opaque_count <= in->triangle_count) ? in->opaque_count : in->triangle_count;
+	uint16_t mats[64], op_mats[64];
 	uint32_t nmat = rtm_collect_distinct_mats(in->tri_materials, 0u, in->triangle_count, mats);
+	uint32_t nop_mat = rtm_collect_distinct_mats(in->tri_materials, 0u, opaque_in, op_mats);
 	int is_skinned = (in->skin_words != NULL && in->node_count > 0u);
 
 	/* Check most specific prefixes first (marine_armored before marine_field!) */
 	for (int rid = RT_RECIPE_MARINE_ARMORED; rid < RT_RECIPE_COUNT; rid++)
 	{
 		const struct rt_refine_recipe_info *info = &g_rt_refine_recipes[rid];
-		if (info->requires_skinned && !is_skinned) continue;
-		if (!info->requires_skinned && is_skinned) continue;
-		for (uint32_t k = 0; k < nmat; k++)
+		int is_fp_wep = rtm_recipe_is_fp_weapon(rid);
+		if (is_fp_wep)
 		{
-			const char *nm = in->material_name_fn((uint32_t)mats[k], in->material_name_user);
+			/* FP weapons arrive per-node rigid from world_rt.c, or whole-model skinned in tests.
+			 * Require at least one opaque triangle so transparent-only HUD/display nodes and
+			 * flying Needler crystal projectiles (opaque_count == 0) are never matched. */
+			if (nop_mat == 0u) continue;
+		}
+		else
+		{
+			if (info->requires_skinned && !is_skinned) continue;
+			if (!info->requires_skinned && is_skinned) continue;
+		}
+		const uint16_t *scan_mats = is_fp_wep ? op_mats : mats;
+		uint32_t scan_cnt = is_fp_wep ? nop_mat : nmat;
+		for (uint32_t k = 0; k < scan_cnt; k++)
+		{
+			const char *nm = in->material_name_fn((uint32_t)scan_mats[k], in->material_name_user);
 			if (!nm || !nm[0]) continue;
 			if (rtm_str_prefix_ci(nm, info->shader_prefix) ||
 				(info->shader_prefix_alt && rtm_str_prefix_ci(nm, info->shader_prefix_alt)))
 			{
-				/* Exclude effects / projectiles / fp weapons */
 				if (rtm_str_contains_ci(nm, "/effects/") || rtm_str_contains_ci(nm, "/projectiles/"))
 					continue;
+				if (is_fp_wep)
+				{
+					/* Exclude 3P low-detail LOD card shaders so distant pickups stay stock */
+					if (rtm_str_contains_ci(nm, " lod") || rtm_str_contains_ci(nm, "_card"))
+						continue;
+				}
 				return rid;
 			}
 		}
@@ -8618,6 +9865,42 @@ static int rtm_classify_recipe_tier(int recipe_id, const struct rt_refine_skinne
 		if (tc >= 2600u) return RT_REFINE_TIER_NEAR;
 		if (tc >= 1100u) return RT_REFINE_TIER_MID;
 		if (tc >= 250u)  return RT_REFINE_TIER_MID;
+		return RT_REFINE_TIER_CROWD;
+	case RT_RECIPE_FP_SNIPER:
+		if (tc >= 1500u) return RT_REFINE_TIER_NEAR;
+		if (tc >= 80u)   return RT_REFINE_TIER_MID;
+		return RT_REFINE_TIER_CROWD;
+	case RT_RECIPE_FP_PLASMA_RIFLE:
+		if (tc >= 1200u) return RT_REFINE_TIER_NEAR;
+		if (tc >= 400u)  return RT_REFINE_TIER_MID;
+		return RT_REFINE_TIER_CROWD;
+	case RT_RECIPE_FP_PLASMA_PISTOL:
+		if (tc >= 850u)  return RT_REFINE_TIER_NEAR;
+		if (tc >= 120u)  return RT_REFINE_TIER_MID;
+		return RT_REFINE_TIER_CROWD;
+	case RT_RECIPE_FP_NEEDLER:
+		if (tc >= 1100u) return RT_REFINE_TIER_NEAR;
+		if (tc >= 400u)  return RT_REFINE_TIER_MID;
+		return RT_REFINE_TIER_CROWD;
+	case RT_RECIPE_FP_ASSAULT_RIFLE:
+		if (tc >= 1200u) return RT_REFINE_TIER_NEAR;
+		if (tc >= 80u)   return RT_REFINE_TIER_MID;
+		return RT_REFINE_TIER_CROWD;
+	case RT_RECIPE_FP_PISTOL:
+		if (tc >= 700u)  return RT_REFINE_TIER_NEAR;
+		if (tc >= 100u)  return RT_REFINE_TIER_MID;
+		return RT_REFINE_TIER_CROWD;
+	case RT_RECIPE_FP_SHOTGUN:
+		if (tc >= 700u)  return RT_REFINE_TIER_NEAR;
+		if (tc >= 110u)  return RT_REFINE_TIER_MID;
+		return RT_REFINE_TIER_CROWD;
+	case RT_RECIPE_FP_ROCKET_LAUNCHER:
+		if (tc >= 900u)  return RT_REFINE_TIER_NEAR;
+		if (tc >= 100u)  return RT_REFINE_TIER_MID;
+		return RT_REFINE_TIER_CROWD;
+	case RT_RECIPE_FP_CYBORG_HANDS:
+		if (tc >= 1200u) return RT_REFINE_TIER_NEAR;
+		if (tc >= 600u)  return RT_REFINE_TIER_MID;
 		return RT_REFINE_TIER_CROWD;
 	default:
 		return -1;
@@ -8743,6 +10026,66 @@ int rt_mesh_refine_build_recipe(
 				if (is_opaque && prole != RTM_PEL_NONE)
 					ref_ok = rtm_pelican_refine_subpart(&sp, prole, tier);
 			}
+			else if (recipe_id == RT_RECIPE_FP_PLASMA_RIFLE ||
+				recipe_id == RT_RECIPE_FP_PLASMA_PISTOL ||
+				recipe_id == RT_RECIPE_FP_NEEDLER)
+			{
+				if (is_opaque && !rtm_shader_skip_generic(sname) &&
+					!rtm_str_contains_ci(sname, "gauge") &&
+					rtm_env_default_on("HALO_MODEL_TESSELLATION"))
+				{
+					int pn_mode = ha_lod ? (int)ha_lod->pn_subdiv_mode : ((tier <= 0) ? 3 : ((tier == 1) ? 1 : 0));
+					uint32_t pn_max = (ha_lod && ha_lod->pn_max_tris > 0u) ? ha_lod->pn_max_tris : 12000u;
+					ref_ok = rtm_subpart_pn_refine(&sp, pn_mode, pn_max);
+				}
+			}
+			else if (recipe_id == RT_RECIPE_FP_ASSAULT_RIFLE ||
+				recipe_id == RT_RECIPE_FP_PISTOL ||
+				recipe_id == RT_RECIPE_FP_SHOTGUN ||
+				recipe_id == RT_RECIPE_FP_SNIPER ||
+				recipe_id == RT_RECIPE_FP_ROCKET_LAUNCHER)
+			{
+				if (is_opaque && !rtm_shader_skip_generic(sname) && !rtm_str_contains_ci(sname, "gauge"))
+				{
+					int bev_k = (tier <= 0) ? 4 : ((tier == 1) ? 2 : 0);
+					uint32_t max_t = (ha_lod && ha_lod->pn_max_tris > 0u) ? ha_lod->pn_max_tris : 11000u;
+					int nprof = RTM_FP_PROF_NONE;
+					if (recipe_id == RT_RECIPE_FP_SHOTGUN && rtm_str_contains_ci(sname, "shotgun gun"))
+						nprof = RTM_FP_PROF_SHOTGUN;
+					else if (recipe_id == RT_RECIPE_FP_PISTOL &&
+						(rtm_str_contains_ci(sname, "silver") || rtm_str_contains_ci(sname, "black")))
+						nprof = RTM_FP_PROF_PISTOL;
+					else if (recipe_id == RT_RECIPE_FP_ROCKET_LAUNCHER)
+					{
+						if (rtm_str_contains_ci(sname, "rocket launcher body"))
+							nprof = RTM_FP_PROF_LAUNCHER_BODY;
+						else if (rtm_str_contains_ci(sname, "rocket launcher tubes"))
+							nprof = RTM_FP_PROF_LAUNCHER_TUBES;
+					}
+					ref_ok = rtm_subpart_hard_surface_bevel(&sp, bev_k, max_t, nprof);
+				}
+			}
+			else if (recipe_id == RT_RECIPE_FP_CYBORG_HANDS)
+			{
+				if (is_opaque && !rtm_shader_skip_generic(sname))
+				{
+					if (rtm_str_contains_ci(sname, "rubber"))
+					{
+						if (rtm_env_default_on("HALO_MODEL_TESSELLATION"))
+						{
+							int pn_mode = ha_lod ? (int)ha_lod->pn_subdiv_mode : ((tier <= 0) ? 2 : ((tier == 1) ? 1 : 0));
+							uint32_t pn_max = (ha_lod && ha_lod->pn_max_tris > 0u) ? ha_lod->pn_max_tris : 12000u;
+							ref_ok = rtm_subpart_pn_refine(&sp, pn_mode, pn_max);
+						}
+					}
+					else
+					{
+						int bev_k = (tier <= 0) ? 4 : ((tier == 1) ? 2 : 0);
+						uint32_t max_t = (ha_lod && ha_lod->pn_max_tris > 0u) ? ha_lod->pn_max_tris : 12000u;
+						ref_ok = rtm_subpart_hard_surface_bevel(&sp, bev_k, max_t, RTM_FP_PROF_NONE);
+					}
+				}
+			}
 
 			if (!ref_ok || !rtm_append_subpart_to_mesh(&out->mesh, &sp, RT_REFINE_WINDING_CCW))
 			{
@@ -8850,7 +10193,7 @@ static void rtm_pending_clear(void)
 static int rtm_pending_enqueue(const struct rt_refine_skinned_input *in)
 {
 	/* Cap preload queue cleanly so huge custom maps never balloon memory */
-	if (g_rtm_pending.count >= 512u)
+	if (g_rtm_pending.count >= 1024u)
 		return 0;
 	int is_skinned = (in->skin_words != NULL && in->node_count > 0u && in->node_count <= 64u);
 	if (is_skinned)
@@ -8860,8 +10203,8 @@ static int rtm_pending_enqueue(const struct rt_refine_skinned_input *in)
 	}
 	else
 	{
-		/* Rigid model candidate (e.g. Pelican): skip BSPs using tri cap + lightmap_uv == 0 check */
-		if (in->triangle_count < 100u || in->triangle_count > 12000u)
+		/* Rigid model candidate (e.g. Pelican, FP weapon nodes): skip BSPs using tri cap + lightmap_uv == 0 check */
+		if (in->triangle_count < 16u || in->triangle_count > 12000u)
 			return 0;
 		if (in->rt_attributes)
 		{
