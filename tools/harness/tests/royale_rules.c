@@ -837,6 +837,20 @@ static void case_lone_squad(void)
 			royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
 		CHECK(rules.phase != ROYALE_RULES_PHASE_LOBBY && tick >= glassed.lobby_ticks,
 			"the first player in: phase %d after %ld ticks", rules.phase, tick);
+		/* (the last player out of a lobby part run: held again from that
+		tick, its start moved up to the clock) */
+		royale_rules_reset(&rules);
+		royale_rules_join(&rules, 0);
+		for (tick = 0; tick < glassed.lobby_ticks / 2; tick++)
+			royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+		royale_rules_leave(&rules, &glassed, 0, gulag);
+		before = rules.match_time;
+		for (tick = 0; tick < 3; tick++)
+			royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+		CHECK(rules.phase == ROYALE_RULES_PHASE_LOBBY && rules.phase_time == 0 && rules.match_time == before &&
+			rules.phase_start == rules.match_time && before > 0,
+			"the lobby left empty: phase %d, its time %ld, start %ld of %ld (from %ld)", rules.phase, rules.phase_time,
+			rules.phase_start, rules.match_time, before);
 		royale = glassed;
 		royale.draws = FALSE;
 		royale_rules_reset(&rules);
