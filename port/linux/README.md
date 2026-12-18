@@ -1667,7 +1667,7 @@ the setting for one start of the game. It has priority over the file.
 | `network.voice_kbps` | `24` | `HALO_NET_VOICE_KBPS` | When you host: the voice quality in the lobby and in a game, in kilobits per second, `8` to `64`. |
 | `network.voice_proximity` | `15.0` | `HALO_NET_VOICE_PROXIMITY` | When you host: the distance in world units (1 unit is approximately 3 metres) at which players are near, for voice chat. `5` to `100`. |
 | `network.chat_channels` | `"all"` | `HALO_NET_CHAT_CHANNELS` | The text chat's channel each local player chose last (by Y, a team or vehicle chat button, Tab, or D-pad Up and Down on the on-screen keyboard), which T (`controls.chat`) and a controller's D-pad Up open the chat on: a word for each player in turn, separated by commas, `"all"`, `"team"` or `"vehicle"` (as `"team,all"`). A team's opens to all the players in a game without teams, a vehicle's to the team (or all) on foot. The chat writes it. Refer to "Text chat". |
-| `network.pings` | `true` | `HALO_NET_PINGS` | When you host (or play on one computer): let the players ping (`controls.ping`; a controller's D-pad Right), in co-op and in games with teams. PINGS in Server Setup > Teamplay Options (in co-op, Voice and Voting) writes its choice here. Refer to "Pings". |
+| `network.pings` | `true` | `HALO_NET_PINGS` | When you host (or play on one computer): let the players ping (`controls.ping`; a controller's D-pad Right), in co-op, in games with teams and in Glassed (for its squads). PINGS in Server Setup > Teamplay Options (in co-op, Voice and Voting) writes its choice here. Refer to "Pings". |
 | `network.text_chat` | `"on"` | `HALO_NET_TEXT_CHAT` | When you host: the text chat. `"on"`, lines with links refused; `"links"`, links allowed; `"off"`, no chat (in either case). Listed in the server browser or not. TEXT CHAT in Server Setup > Teamplay Options (in co-op, Voice and Voting) writes its choice here. Refer to "Text chat". |
 | `network.lobby_text_chat` | `true` | `HALO_NET_LOBBY_TEXT_CHAT` | When you host: `true`, the lobby has its text chat, before and after a game, where every player reads every other (OpenH1's players: OpenCE's lobby has none), its links as `network.text_chat` says. Host Controls' LOBBY TEXT CHAT writes it. Refer to "Text chat". |
 | `network.host_playlist` | `""` | `HALO_NET_HOST_PLAYLIST` | When you host: the games played one after another, each after the last one's scores: `map[:gametype[+rule=value...]]`, separated by commas, as a dedicated server's `server.rotation` (`docs/dedicated_server.md`). Host Controls' PLAYLIST and MAPS write it, and the console's `host_playlist`. Empty: you pick each game. Refer to "Host Controls". |
@@ -3565,13 +3565,19 @@ your view sees plays the menus' cursor sound. You can ping 3 times at once,
 then once each 1.2 seconds.
 
 Pings are played in co-op and in multiplayer games with teams, by your
-team, online or in split screen; a game without teams has none, and neither
-has one player alone on a computer (whose D-pad Right strafes as ever).
+team, online or in split screen; a game without teams has none, but a
+Glassed game (`game.glassed`) has them for its squads: your squad sees your
+pings, no other squad does, and a gulag fighter neither sees them nor sends
+any. In Glassed a gulag fighter, a spectator and a player out cannot ping,
+and their D-pad Right strafes as ever. One player alone on a computer has
+no pings either (their D-pad Right strafes as ever).
 In a network game the host sends them on (`port/linux/NETCODE.md`, "Pings"),
 in OpenH1 games only: a Legacy game has none, and an OpenCE player of a
 mixed game neither sends nor sees them. The host chooses with PINGS in Server
 Setup > Teamplay Options (in co-op, Voice and Voting; `network.pings`, on by
-default).
+default). The switch is there for a Glassed game too, though it has no
+teams: Teamplay Options with the classic menus, and the VOICE & CHAT tab
+with the new ones, are shown in every game but co-op whatever its teams.
 
 A player you mute on the scoreboard (Mute voice, chat and pings, refer to
 "Text chat") has their pings neither shown nor heard on your computer, and

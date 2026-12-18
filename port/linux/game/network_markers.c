@@ -477,7 +477,8 @@ static long markers_player_index(
 }
 
 /* whether the viewer sees the pinger's pings: their own; every player in
-the campaign; a team's in a game with teams */
+the campaign; a team's in a game with teams; port: in a Glassed game (no
+teams), a squad's, neither in the gulag (glassed_screen.c) */
 static boolean markers_sees(
 	struct player_datum const *pinger,
 	struct player_datum const *viewer)
