@@ -35,8 +35,8 @@ machine, from the game's state alone.
 sides, or pushed out of it, its line on their own screen: each machine its
 own players', from the same state; nothing is sent.
 
-HALO_GLASSED_DOOR_TEST=<second> (a test's, the host's): from that match
-second, each player on the ground in turn (slot order, 15 seconds apart) is
+HALO_GLASSED_DOOR_TEST=<second> (a test's, each machine walking its own
+players): from that match second, each player on the ground in turn (slot order, 15 seconds apart) is
 walked into the first sealed door from outside its west side, a second at
 each spot: 2 outside, 0.5 outside, 0.4 inside (pushed out), then left 2.5
 outside (a player not on the ground at their turn: the walks wait a second). Each machine logs its own players' line as it shows and goes.
@@ -53,7 +53,6 @@ outside (a player not on the ground at their turn: the walks wait a second). Eac
 #include "scenario/scenario.h"
 #include "scenario/scenario_definitions.h"
 #include "tag_files/tag_groups.h"
-#include "networking/network_game_globals.h"
 #include "royale.h"
 #include "royale_map.h"
 
@@ -406,7 +405,8 @@ static void royale_map_move(long object_index, real_point3d const *point)
 	object->object.translational_velocity = *global_zero_vector3d;
 }
 
-/* (the door test, the host's) the player in turn walked: 2 outside the first
+/* (the door test, each machine's for its own players: a client's own unit
+moves where its machine puts it) the player in turn walked: 2 outside the first
 door's west side, 0.5 outside, 0.4 inside, then left 2.5 outside, a second
 at each, a unit above the box's foot (the passage's floor, b30's 12.75, is
 1.25 above it: they drop onto it). The players stood so far are counted */
@@ -420,9 +420,9 @@ static void royale_map_door_test(void)
 	long second;
 	short turn;
 	short step;
+	short local;
 
 	if (royale_map.door_test_second == NONE || !glassed || glassed->door_count == 0 ||
-		network_game_distributed_client() ||
 		!VALID_INDEX(glassed->doors[0].box, royale_map.config->blocked_entrance_count))
 	{
 		return;
@@ -444,6 +444,13 @@ static void royale_map_door_test(void)
 
 		if ((short)DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.datum_index) != turn)
 			continue;
+		for (local = 0; local < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS; local++)
+		{
+			if (local_player_get_player_index(local) == iterator.datum_index)
+				break;
+		}
+		if (local == MAXIMUM_NUMBER_OF_LOCAL_PLAYERS)
+			return;
 		/* (a player not on the ground at their turn's start: the walks wait a
 		second, theirs and the later players') */
 		if (player->unit_index == NONE || royale_player_state(iterator.datum_index) != ROYALE_PLAYER_ALIVE ||
