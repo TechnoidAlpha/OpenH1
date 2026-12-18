@@ -12,6 +12,8 @@ static void draw_walk(const struct draw_input *input);
 static int sky_capture_would_skip(void);
 static struct xgpu_vulkan_image *refraction_screen_copy_rect(struct xgpu_vulkan_image *src,
 	const struct xgpu_vulkan_image_description *size, const int32_t rectangle[4]);
+static void pt_camo_batch_flush(void);
+static int pt_plasma_shield_try_draw(const struct draw_input *input);
 
 
 /* (M3) a draw of the structure's passes whose light the compose applies
@@ -1517,7 +1519,7 @@ static void glass_batch_make_input(struct glass_batch_entry *entry, struct draw_
 
 void vkstream_glass_batch_flush(void)
 {
-	uint32_t count = glass_batch.count;
+	uint32_t count;
 	uint32_t kind = glass_batch.kind;
 	struct xgpu_vulkan_image *color = glass_batch.color_image;
 	struct xgpu_vulkan_image *depth_image = glass_batch.depth_image;
@@ -1529,6 +1531,8 @@ void vkstream_glass_batch_flush(void)
 	int keeps_clean, any_layer = 0, own_glass_done = 0;
 	uint32_t i;
 
+	pt_camo_batch_flush();
+	count = glass_batch.count;
 	if (!count)
 		return;
 	if (vkstream_pending_clear.active)
@@ -1716,6 +1720,8 @@ void vkstream_glass_batch_flush(void)
 				glass_batch_apply(&glass_batch.entries[i], prev_applied);
 				prev_applied = &glass_batch.entries[i];
 				glass_batch_make_input(&glass_batch.entries[i], &input);
+				if (!glass_batch.entries[i].is_glass && pt_plasma_shield_try_draw(&input))
+					continue;
 				(void)vkstream_draw_pipeline(&input, 0);
 			}
 			vkstream_coalesced_draw_flush();
@@ -2018,7 +2024,11 @@ static int glass_batch_interleave(const struct draw_input *input)
 	struct stream_target *depth;
 	uint32_t saved_arena, s;
 
-	if (!glass_batch.count || glass_batch.kind != XGPU_RT_REFLECTION_GLASS ||
+	int pt_native = vkstream_pt_native_transparents_on();
+
+	if (!glass_batch.count ||
+		(glass_batch.kind != XGPU_RT_REFLECTION_GLASS &&
+			!(pt_native && glass_batch.kind == XGPU_RT_REFLECTION_MODEL)) ||
 		vkstream_s->preparing || glass_draw() || !vkstream_s->pipeline_id ||
 		vkstream_s->pipeline_id >= XGPU_STREAM_PIPELINES || !vkstream_s->definition || !input->count)
 		return 0;
@@ -2036,21 +2046,26 @@ static int glass_batch_interleave(const struct draw_input *input)
 		return 0;
 	if (XGPU_RT_REFLECTION_OF(key->pixel.texture_modes) != 0u)
 		return 0;
-	if (vkstream_s->pipelines[vkstream_s->pipeline_id].effect)
+	color = vkstream_target_image(vkstream_s->color);
+	depth = vkstream_target_get(vkstream_s->depth);
+	if (!color || !depth || color != glass_batch.color_image || depth->image != glass_batch.depth_image)
 		return 0;
+	if (vkstream_s->pipelines[vkstream_s->pipeline_id].effect)
+	{
+		if (!pt_native || !depth->depth_copy || depth->depth_copied_from != depth->image ||
+			depth->depth_copied != depth->depth_writes)
+			return 0;
+	}
 	for (s = 0; s < XGPU_STREAM_TEXTURE_STAGES; s++)
 	{
 		if (vkstream_s->stages[s].stage.source == _source_target)
 			return 0;
 	}
-	color = vkstream_target_image(vkstream_s->color);
-	depth = vkstream_target_get(vkstream_s->depth);
-	if (!color || !depth || color != glass_batch.color_image || depth->image != glass_batch.depth_image)
-		return 0;
 	/* Tint pass (DST_COLOR / ZERO or Halo's shader_transparent_glass ZERO / SRC_COLOR)
 	darkens the background before reflection: draw immediately onto the already-bound
 	color target without flushing glass_batch so Phase 3 never multiplies away Phase 2 reflections. */
-	if (key->blend_operation == XGPU_BLEND_ADD &&
+	if (glass_batch.kind == XGPU_RT_REFLECTION_GLASS &&
+		key->blend_operation == XGPU_BLEND_ADD &&
 		((key->blend_source == XGPU_BLEND_DESTINATION_COLOR && key->blend_destination == XGPU_BLEND_ZERO) ||
 		(key->blend_source == XGPU_BLEND_ZERO && key->blend_destination == XGPU_BLEND_SOURCE_COLOR)))
 		return 2;
@@ -2128,6 +2143,959 @@ static int glass_batch_interleave(const struct draw_input *input)
 	return 1;
 }
 
+/* ---------- Wave 20B: PT-Native Transparents, Energy Shields & Active Camo Refraction
+
+Gated by HALO_PT_NATIVE_TRANSPARENTS (default ON = 1; 0 restores exact legacy D3D8 path):
+  1. Active Camouflage:
+     - Intercepts Halo's legacy 320x240 BGRA8 secondary-target copy pass
+       (rasterizer_active_camouflage_cache_primary_render_target), replacing 2 render-pass
+       breaks + 8-bit sRGB clipping with a full-res linear HDR RGBA16F snapshot into
+       vkstream_refraction.screen (reusing existing VRAM, skipped when target unchanged).
+     - Batches all cloaked unit parts into ONE (vkstream_glass.layer, depth) capture pass
+       using lt2_pt_camo_layer.frag (depth-tested EQUAL against window depth, never touching
+       opaque VisBuf IDs, zero 1px striping) + ONE compute dispatch of lt2_pt_transparents.comp
+       for chromatic linear-HDR refraction, Schlick Fresnel + PT sky specular rim, depth-aware
+       foreground protection, and pre-upscale DLSS-RR/ReBLUR reactive mask updates.
+  2. Energy Shields (shader_transparent_plasma):
+     - Renders Spartan/Elite personal shields, overshields, Jackal plasma shields, and 1P
+       shield flares directly inside the single linear HDR (color, depth) pass via
+       lt2_pt_shield.frag with full floating-point dual-3D-noise contour interference,
+       linear HDR Fresnel rim boost, and HDR bloom coupling (zero extra render-pass breaks).
+  3. Single-pass coalescing:
+     - Pre-warms depth_copy ONCE at TRACED_GLASS_CATEGORY entry when already allocated and
+       stale so soft particles / z-sprites never split the linear HDR (color, depth) pass. */
+
+#define PT_CAMO_TEXTURE_MODES ((uint32_t)(XGPU_TEXTURE_CUBEMAP | (XGPU_TEXTURE_DOT_PRODUCT << 5) | (XGPU_TEXTURE_DOT_ST << 10)))
+#define PT_PLASMA_TEXTURE_MODES ((uint32_t)(XGPU_TEXTURE_PROJECT3D | (XGPU_TEXTURE_PROJECT3D << 5)))
+
+static struct
+{
+	VkShaderModule camo_frag, shield_frag;
+	unsigned generation, reloads;
+	int camo_failed, shield_failed;
+	struct stream_pipeline *entries;
+	struct xgpu_stream_pipeline_define *definitions;
+	int said_shield;
+} pt_transp;
+
+static struct
+{
+	struct glass_batch_entry *entries;
+	struct glass_batch_saved *saved;
+	unsigned char *arena;
+	uint32_t arena_used, arena_capacity;
+	uint32_t count;
+	uint32_t color_id, depth_id, samples, views, base;
+	int hud_group;
+	struct xgpu_vulkan_image *color_image, *depth_image;
+	uint32_t category;
+	int motion_objects;
+	int32_t rect[4], viewport[4];
+	/* Linear HDR background snapshot captured when intercepting active_camouflage cache blit */
+	uint32_t bg_target;
+	struct xgpu_vulkan_image *bg_image;
+	unsigned long bg_frame;
+} pt_camo_batch;
+
+static void pt_transp_refresh_shaders(void)
+{
+	unsigned gen = xgpu_vulkan_lt_kernels_generation();
+	unsigned reloads = xgpu_vulkan_lt_shaders_reloads();
+
+	if (pt_transp.generation != gen || pt_transp.reloads != reloads)
+	{
+		pt_transp.camo_frag = VK_NULL_HANDLE;
+		pt_transp.shield_frag = VK_NULL_HANDLE;
+		pt_transp.camo_failed = 0;
+		pt_transp.shield_failed = 0;
+		pt_transp.generation = gen;
+		pt_transp.reloads = reloads;
+	}
+}
+
+static VkShaderModule pt_transp_camo_frag(void)
+{
+	pt_transp_refresh_shaders();
+	if (pt_transp.camo_failed)
+		return VK_NULL_HANDLE;
+	if (pt_transp.camo_frag == VK_NULL_HANDLE)
+	{
+		pt_transp.camo_frag = xgpu_vulkan_lt2_kernel("lt2_pt_camo_layer.frag");
+		if (pt_transp.camo_frag == VK_NULL_HANDLE)
+			pt_transp.camo_failed = 1;
+	}
+	return pt_transp.camo_frag;
+}
+
+static VkShaderModule pt_transp_shield_frag(void)
+{
+	pt_transp_refresh_shaders();
+	if (pt_transp.shield_failed)
+		return VK_NULL_HANDLE;
+	if (pt_transp.shield_frag == VK_NULL_HANDLE)
+	{
+		pt_transp.shield_frag = xgpu_vulkan_lt2_kernel("lt2_pt_shield.frag");
+		if (pt_transp.shield_frag == VK_NULL_HANDLE)
+			pt_transp.shield_failed = 1;
+	}
+	return pt_transp.shield_frag;
+}
+
+static int pt_transp_ensure_tables(void)
+{
+	if (pt_transp.entries)
+		return 1;
+	pt_transp.entries = calloc(XGPU_STREAM_PIPELINES, sizeof(*pt_transp.entries));
+	pt_transp.definitions = calloc(XGPU_STREAM_PIPELINES, sizeof(*pt_transp.definitions));
+	if (pt_transp.entries && pt_transp.definitions)
+		return 1;
+	free(pt_transp.entries);
+	free(pt_transp.definitions);
+	pt_transp.entries = NULL;
+	pt_transp.definitions = NULL;
+	return 0;
+}
+
+static uint8_t pt_prim_class(uint32_t primitive)
+{
+	return primitive == _primitive_points ? XGPU_VULKAN_CLASS_POINTS :
+		primitive <= _primitive_line_strip ? XGPU_VULKAN_CLASS_LINES : XGPU_VULKAN_CLASS_TRIANGLES;
+}
+
+static uint8_t pt_prim_topology(uint32_t primitive)
+{
+	switch (primitive)
+	{
+	case _primitive_points: return XGPU_VULKAN_TOPOLOGY_POINTS;
+	case _primitive_lines: case _primitive_line_loop: return XGPU_VULKAN_TOPOLOGY_LINES;
+	case _primitive_line_strip: return XGPU_VULKAN_TOPOLOGY_LINE_STRIP;
+	case _primitive_triangle_strip: return XGPU_VULKAN_TOPOLOGY_TRIANGLE_STRIP;
+	case _primitive_triangle_fan: return XGPU_VULKAN_TOPOLOGY_TRIANGLE_FAN;
+	default: return XGPU_VULKAN_TOPOLOGY_TRIANGLES;
+	}
+}
+
+static int pt_source_range(struct vertex_source *source, struct xgpu_vulkan_range *range)
+{
+	if (source->segment)
+	{
+		range->buffer = xgpu_vulkan_buffer_handle(source->segment);
+		range->offset = source->offset;
+		return range->buffer != VK_NULL_HANDLE;
+	}
+	if (xgpu_vulkan_stream_ring_range(source->data, source->bytes, 16, range))
+		return 1;
+	if (source->uploaded != xgpu_vulkan_serial())
+	{
+		void *to;
+
+		if (!source->data || !source->bytes)
+			return 0;
+		to = vkstream_stream_upload(source->bytes, 16, &source->range);
+		if (!to)
+			return 0;
+		memcpy(to, source->data, source->bytes);
+		source->uploaded = xgpu_vulkan_serial();
+	}
+	*range = source->range;
+	return 1;
+}
+
+static int pt_indices_upload(const struct draw_input *input, struct xgpu_vulkan_draw *draw)
+{
+	uint16_t *to;
+	uint32_t index, count = input->count;
+
+	if (input->primitive == _primitive_line_loop)
+	{
+		if (count < 2 || count > 65536)
+			return 0;
+		to = vkstream_stream_upload(count * 2u * sizeof(*to), 16, &draw->indices);
+		if (!to)
+			return 0;
+		for (index = 0; index < count; index++)
+		{
+			to[index * 2u] = input->indices ? input->indices[index] : (uint16_t)index;
+			to[index * 2u + 1u] = input->indices ? input->indices[(index + 1u) % count] :
+				(uint16_t)((index + 1u) % count);
+		}
+		draw->count = count * 2u;
+		return 1;
+	}
+	if (input->index_range.buffer)
+	{
+		draw->indices = input->index_range;
+		return 1;
+	}
+	if (!input->indices)
+		return 1;
+	if (xgpu_vulkan_stream_ring_range(input->indices, count * 2u, 2, &draw->indices))
+		return 1;
+	to = vkstream_stream_upload(count * 2u, 16, &draw->indices);
+	if (!to)
+		return 0;
+	memcpy(to, input->indices, count * 2u);
+	return 1;
+}
+
+/* Record a draw using Halo's exact compiled vertex shader paired with a custom PT-native
+fragment shader (lt2_pt_camo_layer.frag or lt2_pt_shield.frag). */
+static int pt_custom_frag_draw(const struct draw_input *input, VkShaderModule frag_module, int is_camo_layer)
+{
+	uint32_t id = vkstream_s->pipeline_id;
+	struct stream_pipeline *entry;
+	struct variant variant;
+	struct xgpu_vulkan_pipeline_description pipeline;
+	struct xgpu_vulkan_draw draw;
+	uint32_t index, attempt;
+
+	if (!id || id >= XGPU_STREAM_PIPELINES || !vkstream_s->definition || !input->count ||
+		frag_module == VK_NULL_HANDLE || !pt_transp_ensure_tables())
+		return 0;
+	if (memcmp(&pt_transp.definitions[id], vkstream_s->definition, sizeof(*vkstream_s->definition)))
+	{
+		pt_transp.definitions[id] = *vkstream_s->definition;
+		memset(&pt_transp.entries[id], 0, sizeof(pt_transp.entries[id]));
+	}
+	entry = &pt_transp.entries[id];
+	memset(&variant, 0, sizeof(variant));
+	variant.integer_attributes = vkstream_s->definition->key.immediate ? 0 : input->integers;
+	if (!vkstream_pipeline_shaders(entry, vkstream_s->definition, &variant) ||
+		entry->vertex_shader == VK_NULL_HANDLE)
+		return 0;
+
+	pipeline = vkstream_s->pipeline;
+	pipeline.vertex_shader = entry->vertex_shader;
+	pipeline.pixel_shader = frag_module;
+	pipeline.primitive_class = pt_prim_class(input->primitive);
+	pipeline.samples = 1;
+	pipeline.view_mask = 0;
+	pipeline.color_read = 0;
+	pipeline.color_store = 0;
+	pipeline.motion_format = 0;
+	pipeline.motion_mask = 0;
+	memset(pipeline.extra_formats, 0, sizeof(pipeline.extra_formats));
+	pipeline.extra_blended = 0;
+	pipeline.extra_added = 0;
+	pipeline.extra_unwritten = 0;
+	if (is_camo_layer)
+	{
+		pipeline.color_format = XGPU_VULKAN_FORMAT_RGBA32_UINT;
+		pipeline.blend = 0;
+		pipeline.color_mask = 15;
+		pipeline.depth_format = XGPU_VULKAN_FORMAT_D24S8;
+		pipeline.depth_write = 0;
+		pipeline.stencil_write_mask = 0;
+	}
+	else
+	{
+		pipeline.color_format = XGPU_VULKAN_FORMAT_RGBA16F;
+		pipeline.depth_format = vkstream_target_image(vkstream_s->depth) ? XGPU_VULKAN_FORMAT_D24S8 :
+			XGPU_VULKAN_FORMAT_NONE;
+	}
+
+	memset(&draw, 0, sizeof(draw));
+	for (index = 0; index < 16u; index++)
+	{
+		const struct xgpu_vulkan_attribute *attribute = &input->attributes[index];
+
+		if (!(entry->inputs & (1u << index)))
+			continue;
+		if (attribute->format != VK_FORMAT_UNDEFINED)
+		{
+			pipeline.attributes[index] = *attribute;
+			pipeline.strides[attribute->binding] = input->strides[attribute->binding];
+			draw.bindings |= 1u << attribute->binding;
+		}
+		else
+		{
+			pipeline.attributes[index].format = (vkstream_s->definition->key.packed_attributes & (1u << index)) &&
+				!vkstream_s->definition->key.immediate ? VK_FORMAT_R32_UINT : VK_FORMAT_R32G32B32A32_SFLOAT;
+			pipeline.attributes[index].binding = XGPU_VULKAN_BINDING_CONSTANT;
+			pipeline.attributes[index].offset = (uint16_t)(index * 16u);
+			pipeline.strides[XGPU_VULKAN_BINDING_CONSTANT] = 0;
+			draw.bindings |= 1u << XGPU_VULKAN_BINDING_CONSTANT;
+		}
+	}
+	for (index = 0; index < 16u; index++)
+	{
+		if ((draw.bindings & (1u << index)) && !(input->present & (1u << index)))
+			return 0;
+	}
+	draw.pipeline = xgpu_vulkan_pipeline(&pipeline);
+	if (!draw.pipeline)
+		return 0;
+
+	draw.topology = pt_prim_topology(input->primitive);
+	draw.count = input->count;
+	draw.vertex_offset = input->vertex_offset;
+	for (attempt = 0; attempt < 3u; attempt++)
+	{
+		uint64_t serial;
+		struct xgpu_spirv_uniforms *u_dst;
+		void *c_dst;
+
+		vkstream_textures_bind();
+		serial = xgpu_vulkan_serial();
+		u_dst = vkstream_stream_upload(UNIFORMS_RANGE, 256, &draw.uniforms);
+		if (!u_dst)
+			continue;
+		memset(u_dst, 0, sizeof(*u_dst));
+		memcpy(u_dst->viewport_scale, vkstream_s->uniforms.viewport_scale, sizeof(u_dst->viewport_scale));
+		memcpy(u_dst->viewport_offset, vkstream_s->uniforms.viewport_offset, sizeof(u_dst->viewport_offset));
+		u_dst->point_size = vkstream_s->uniforms.point_size;
+		u_dst->screen_offset = vkstream_s->uniforms.screen_offset;
+		u_dst->alpha_reference = vkstream_s->uniforms.alpha_reference;
+		memcpy(u_dst->ps_c0, vkstream_s->uniforms.ps_c0, sizeof(u_dst->ps_c0));
+		memcpy(u_dst->ps_c1, vkstream_s->uniforms.ps_c1, sizeof(u_dst->ps_c1));
+		memcpy(u_dst->ps_final_c0, vkstream_s->uniforms.ps_final_c0, sizeof(u_dst->ps_final_c0));
+		memcpy(u_dst->ps_final_c1, vkstream_s->uniforms.ps_final_c1, sizeof(u_dst->ps_final_c1));
+		memcpy(u_dst->fog_color, vkstream_s->uniforms.fog_color, sizeof(u_dst->fog_color));
+		memcpy(u_dst->fog_parameters, vkstream_s->uniforms.fog_parameters, sizeof(u_dst->fog_parameters));
+		memcpy(u_dst->texture_scale, vkstream_s->uniforms.texture_scale, sizeof(u_dst->texture_scale));
+		u_dst->depth_bias = vkstream_s->depth_bias;
+		memcpy(u_dst->material, vkstream_s->uniforms.material, sizeof(u_dst->material));
+		if (is_camo_layer)
+		{
+			/* combiner_state[34] (D3DRS_PSRGBINPUTS0): when _active_camouflage_tint_edge_density_bit
+			is set, input A is (T0.a | UNSIGNED_INVERT) = 0x38, else V0 = 0x04. */
+			uint32_t rgb0 = vkstream_s->definition->key.pixel.combiner_state[34];
+
+			u_dst->material[0] = ((rgb0 >> 24) != 0x04u) ? 1.0f : 0.0f;
+			u_dst->material[7] = vkstream_s->uniforms.ps_final_c0[3];
+		}
+
+		c_dst = vkstream_stream_upload(CONSTANTS_RANGE, 256, &draw.constants);
+		if (!c_dst)
+			continue;
+		memcpy(c_dst, vkstream_s->constants, CONSTANTS_RANGE);
+
+		for (index = 0; index < 16u; index++)
+		{
+			if ((draw.bindings & (1u << index)) && !pt_source_range(&input->sources[index], &draw.vertices[index]))
+				return 0;
+		}
+		if (draw.bindings & (1u << XGPU_VULKAN_BINDING_CONSTANT))
+		{
+			void *to = vkstream_stream_upload(16u * 16u, 16, &draw.vertices[XGPU_VULKAN_BINDING_CONSTANT]);
+
+			if (!to)
+				return 0;
+			memcpy(to, input->values, 16u * 16u);
+		}
+		if (!pt_indices_upload(input, &draw))
+			return 0;
+		if (serial == xgpu_vulkan_serial())
+			break;
+	}
+	if (attempt == 3u)
+		return 0;
+
+	memcpy(draw.textures, vkstream_s->textures, sizeof(draw.textures));
+	draw.dynamic = &vkstream_s->dynamic;
+	draw.kind[3] = (uint8_t)(XGPU_VULKAN_DRAW_GAME | (pipeline.blend ? 2 : 0));
+
+	vkstream_coalesced_draw_flush();
+	xgpu_vulkan_draw(&draw);
+	return 1;
+}
+
+/* Detect and render shader_transparent_plasma (Spartan/Elite shields, overshield,
+Jackal plasma shields, 1P viewmodel shield flares) via lt2_pt_shield.frag in true linear HDR. */
+static int pt_plasma_shield_try_draw(const struct draw_input *input)
+{
+	const struct xgpu_stream_pipeline_key *key;
+	struct stream_target *color_target;
+	VkShaderModule frag;
+
+	if (!vkstream_pt_native_transparents_on() || !vkstream_s->definition || !input->count ||
+		vkstream_prepass.active || vkstream_material->drawing || vkstream_decal->drawing || vkstream_glass.drawing)
+		return 0;
+	key = &vkstream_s->definition->key;
+	if ((key->pixel.texture_modes & XGPU_TEXTURE_MODES_STAGES) != PT_PLASMA_TEXTURE_MODES)
+		return 0;
+	if (key->pixel.combiner_state[53] != 0x104u ||
+		key->pixel.combiner_state[34] != 0x1920B820u ||
+		key->pixel.combiner_state[8] != 0x0C0F0000u)
+		return 0;
+	if (!key->blend || key->blend_operation != XGPU_BLEND_ADD ||
+		key->blend_source != XGPU_BLEND_SOURCE_ALPHA || key->blend_destination != XGPU_BLEND_ONE)
+		return 0;
+	color_target = vkstream_target_get(vkstream_s->color);
+	if (!color_target || color_target->depth || !color_target->image ||
+		color_target->format != XGPU_VULKAN_FORMAT_RGBA16F || !color_target->pt_linear)
+		return 0;
+	vkstream_textures_bind();
+	if (vkstream_s->textures[0].kind != XGPU_VULKAN_IMAGE_3D ||
+		vkstream_s->textures[1].kind != XGPU_VULKAN_IMAGE_3D)
+		return 0;
+	frag = pt_transp_shield_frag();
+	if (frag == VK_NULL_HANDLE)
+		return 0;
+	if (vkstream_pending_clear.active)
+		vkstream_pending_clear_flush(1, 1, 0);
+	vkstream_targets_bind();
+	if (!pt_custom_frag_draw(input, frag, 0))
+		return 0;
+	color_target->written++;
+	vkstream_pass_trace.shield_pt_draws++;
+	if (!pt_transp.said_shield)
+	{
+		pt_transp.said_shield = 1;
+		host_logf(HOST_LOG_INFO, "vulkan: lt2: PT-native linear-HDR energy shields & plasma barriers active");
+	}
+	return 1;
+}
+
+static int pt_camo_batch_arena_push(const void *data, uint32_t bytes, uint32_t *offset_out)
+{
+	uint32_t aligned = (pt_camo_batch.arena_used + 15u) & ~15u;
+	uint32_t needed;
+
+	if (!bytes)
+	{
+		*offset_out = aligned;
+		return 1;
+	}
+	if (bytes > GLASS_BATCH_ARENA_LIMIT || aligned > GLASS_BATCH_ARENA_LIMIT - bytes)
+		return 0;
+	needed = aligned + bytes;
+	if (needed > pt_camo_batch.arena_capacity)
+	{
+		uint32_t cap = pt_camo_batch.arena_capacity ? pt_camo_batch.arena_capacity : 65536u;
+		unsigned char *grown;
+
+		while (cap < needed)
+		{
+			if (cap >= GLASS_BATCH_ARENA_LIMIT)
+			{
+				cap = GLASS_BATCH_ARENA_LIMIT;
+				break;
+			}
+			cap *= 2u;
+		}
+		if (cap < needed)
+			return 0;
+		grown = realloc(pt_camo_batch.arena, cap);
+		if (!grown)
+			return 0;
+		pt_camo_batch.arena = grown;
+		pt_camo_batch.arena_capacity = cap;
+	}
+	memcpy(pt_camo_batch.arena + aligned, data, bytes);
+	pt_camo_batch.arena_used = needed;
+	*offset_out = aligned;
+	return 1;
+}
+
+static void pt_camo_batch_make_input(struct glass_batch_entry *entry, struct draw_input *input)
+{
+	uint32_t s;
+
+	memset(input, 0, sizeof(*input));
+	for (s = 0; s < 16u; s++)
+	{
+		if (entry->stream_has_data[s])
+			entry->sources[s].data = pt_camo_batch.arena + entry->stream_data_offset[s];
+	}
+	input->attributes = entry->attributes;
+	input->strides = entry->strides;
+	input->present = entry->present;
+	input->sources = entry->sources;
+	input->values = (const float (*)[4])entry->values;
+	input->integers = entry->integers;
+	input->primitive = entry->primitive;
+	input->count = entry->count;
+	input->indices = entry->has_indices ? (const uint16_t *)(pt_camo_batch.arena + entry->indices_offset) : NULL;
+	input->index_range = entry->index_range;
+	input->vertex_offset = entry->vertex_offset;
+}
+
+/* Intercept Halo's legacy 320x240 BGRA8 active-camo secondary-target copy pass and
+capture a true full-res linear HDR RGBA16F snapshot into vkstream_refraction.screen instead. */
+static int pt_camo_cache_blit_take(const struct draw_input *input)
+{
+	const struct xgpu_stream_pipeline_key *key;
+	struct stream_target *dst, *src;
+	const struct xgpu_vulkan_image_description *size;
+
+	if (!vkstream_pt_native_transparents_on() || vkstream_sky.category != TRACED_GLASS_CATEGORY ||
+		!vkstream_s->definition || !xgpu_vulkan_lt2_reflect_glass_ready())
+		return 0;
+	if (input->primitive != _primitive_triangle_fan || input->count != 4u)
+		return 0;
+	key = &vkstream_s->definition->key;
+	if (key->blend || key->depth_test ||
+		(key->pixel.texture_modes & XGPU_TEXTURE_MODES_STAGES) != XGPU_TEXTURE_PROJECT2D)
+		return 0;
+	dst = vkstream_target_get(vkstream_s->color);
+	if (!dst || dst->depth || !dst->image || dst->format == XGPU_VULKAN_FORMAT_RGBA16F ||
+		dst->width > 320u || dst->height > 240u)
+		return 0;
+	if (vkstream_s->stages[0].stage.source != _source_target)
+		return 0;
+	src = vkstream_target_get(vkstream_s->stages[0].stage.target);
+	if (!src || src->depth || !src->image || src->format != XGPU_VULKAN_FORMAT_RGBA16F || !src->pt_linear)
+		return 0;
+	if (pt_transp_camo_frag() == VK_NULL_HANDLE)
+		return 0;
+
+	/* Flush any queued camo or glass from prior units onto primary before snapshotting. */
+	vkstream_glass_batch_flush();
+	vkstream_coalesced_draw_flush();
+	if (vkstream_pending_clear.active && vkstream_pending_clear.color_image == src->image)
+		vkstream_pending_clear_flush(1, 0, 0);
+	if (xgpu_vulkan_dlss_rr_linear_pending())
+		xgpu_vulkan_dlss_rr_flush_linear(src->image);
+
+	size = xgpu_vulkan_image_description(src->image);
+	if (!vkstream_refraction.screen ||
+		xgpu_vulkan_image_description(vkstream_refraction.screen)->width != size->width ||
+		xgpu_vulkan_image_description(vkstream_refraction.screen)->height != size->height ||
+		xgpu_vulkan_image_description(vkstream_refraction.screen)->format != size->format)
+	{
+		struct xgpu_vulkan_image_description desc;
+
+		xgpu_vulkan_image_destroy(vkstream_refraction.screen);
+		vkstream_refraction.copied_from = NULL;
+		memset(&desc, 0, sizeof(desc));
+		desc.type = XGPU_VULKAN_IMAGE_2D;
+		desc.format = size->format;
+		desc.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_COPIED;
+		desc.width = size->width;
+		desc.height = size->height;
+		desc.depth_or_layers = 1;
+		desc.levels = 1;
+		vkstream_refraction.screen = xgpu_vulkan_image_create(&desc);
+		if (!vkstream_refraction.screen)
+			return 0;
+	}
+	if (vkstream_refraction.copied_from != src->image ||
+		vkstream_refraction.copied_serial != xgpu_vulkan_serial() ||
+		vkstream_refraction.copied_written != src->written)
+	{
+		xgpu_vulkan_image_copy(src->image, 0, 0, vkstream_refraction.screen, 0, 0);
+		vkstream_refraction.copied_from = src->image;
+		vkstream_refraction.copied_serial = xgpu_vulkan_serial();
+		vkstream_refraction.copied_written = src->written;
+	}
+	pt_camo_batch.bg_target = vkstream_s->stages[0].stage.target;
+	pt_camo_batch.bg_image = vkstream_refraction.screen;
+	pt_camo_batch.bg_frame = vkstream_sky.frame;
+	vkstream_pass_trace.camo_blits_skipped++;
+	return 1;
+}
+
+static void pt_camo_batch_flush(void)
+{
+	uint32_t count = pt_camo_batch.count;
+	struct xgpu_vulkan_image *color = pt_camo_batch.color_image;
+	struct xgpu_vulkan_image *depth_image = pt_camo_batch.depth_image;
+	const struct xgpu_vulkan_image_description *size;
+	struct glass_batch_saved *saved = pt_camo_batch.saved;
+	VkShaderModule frag;
+	static const float zero[4];
+	int32_t whole[1][4], batch_rect[4], batch_viewport[4];
+	int keeps_clean, any_layer = 0;
+	uint32_t i;
+
+	if (!count)
+		return;
+	pt_camo_batch.count = 0;
+	if (vkstream_pending_clear.active)
+		vkstream_pending_clear_flush(1, 1, 0);
+	memcpy(batch_rect, pt_camo_batch.rect, sizeof(batch_rect));
+	memcpy(batch_viewport, pt_camo_batch.viewport, sizeof(batch_viewport));
+	frag = pt_transp_camo_frag();
+
+	saved->pipeline_id = vkstream_s->pipeline_id;
+	saved->definition = vkstream_s->definition;
+	saved->pipeline = vkstream_s->pipeline;
+	saved->dynamic = vkstream_s->dynamic;
+	saved->uniforms = vkstream_s->uniforms;
+	saved->uniforms_serial = vkstream_s->uniforms_serial;
+	saved->uniforms_set = vkstream_s->uniforms_set;
+	saved->uniforms_dirty = vkstream_s->uniforms_dirty;
+	saved->uniforms_dirty_mask = vkstream_s->uniforms_dirty_mask;
+	memcpy(saved->constants, vkstream_s->constants, sizeof(saved->constants));
+	memcpy(saved->stages, vkstream_s->stages, sizeof(saved->stages));
+	memcpy(saved->border, vkstream_s->border, sizeof(saved->border));
+	memcpy(saved->textures, vkstream_s->textures, sizeof(saved->textures));
+	saved->textures_dirty = vkstream_s->textures_dirty;
+	saved->feedback_bound = vkstream_s->feedback_bound;
+	saved->textures_serial = vkstream_s->textures_serial;
+	saved->color = vkstream_s->color;
+	saved->depth = vkstream_s->depth;
+	saved->samples = vkstream_s->samples;
+	saved->views = vkstream_s->views;
+	saved->base = vkstream_s->base;
+	saved->hud_group = vkstream_s->hud_group;
+	saved->sky_category = vkstream_sky.category;
+	saved->motion_objects = vkstream_motion.objects;
+
+	vkstream_s->color = pt_camo_batch.color_id;
+	vkstream_s->depth = pt_camo_batch.depth_id;
+	vkstream_s->samples = pt_camo_batch.samples;
+	vkstream_s->views = pt_camo_batch.views;
+	vkstream_s->base = pt_camo_batch.base;
+	vkstream_s->hud_group = pt_camo_batch.hud_group;
+	vkstream_sky.category = pt_camo_batch.category;
+	vkstream_motion.objects = pt_camo_batch.motion_objects;
+
+	size = xgpu_vulkan_image_description(color);
+	whole[0][0] = whole[0][1] = 0;
+	whole[0][2] = (int32_t)size->width;
+	whole[0][3] = (int32_t)size->height;
+	keeps_clean = vkstream_glass.layer && xgpu_vulkan_image_storage(vkstream_glass.layer);
+
+	if (frag != VK_NULL_HANDLE && vkstream_glass.layer &&
+		batch_rect[2] > batch_rect[0] && batch_rect[3] > batch_rect[1])
+	{
+		vkstream_coalesced_draw_flush();
+		if (vkstream_pass_trace.active)
+			vkstream_pt_pass_trace_mark("pre_pt_camo_batch", vkstream_s->bound_color, vkstream_s->bound_depth,
+				vkstream_sky.category);
+		vkstream_s->bound_mode = 3;
+		vkstream_s->bound_color = vkstream_glass.layer;
+		vkstream_s->bound_depth = depth_image;
+		vkstream_s->bound_base = 0;
+		vkstream_s->bound_views = 1;
+		xgpu_vulkan_set_target_views(vkstream_glass.layer, depth_image, 0, 1);
+		if (!keeps_clean || !vkstream_glass.clean || vkstream_glass.clean_serial != xgpu_vulkan_serial())
+			xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS,
+				zero, 1.0f, 0);
+		vkstream_glass.clean = 0;
+		{
+			const struct glass_batch_entry *prev_applied = NULL;
+
+			for (i = 0; i < count; i++)
+			{
+				struct draw_input input;
+
+				glass_batch_apply(&pt_camo_batch.entries[i], prev_applied);
+				prev_applied = &pt_camo_batch.entries[i];
+				pt_camo_batch_make_input(&pt_camo_batch.entries[i], &input);
+				if (pt_custom_frag_draw(&input, frag, 1))
+					any_layer = 1;
+			}
+		}
+		vkstream_coalesced_draw_flush();
+		if (vkstream_pass_trace.active)
+			vkstream_pt_pass_trace_mark("pt_camo_layer", vkstream_glass.layer, depth_image, pt_camo_batch.category);
+
+		if (any_layer)
+		{
+			int can_in_place = size->samples <= 1 && size->depth_or_layers <= 1 && xgpu_vulkan_image_storage(color);
+			struct xgpu_vulkan_image *screen = can_in_place ? color : vkstream_traced_screen(size);
+			struct xgpu_vulkan_image *bg_src = (pt_camo_batch.bg_image &&
+				pt_camo_batch.bg_image == vkstream_refraction.screen &&
+				pt_camo_batch.bg_target == pt_camo_batch.color_id &&
+				pt_camo_batch.bg_frame == vkstream_sky.frame) ? pt_camo_batch.bg_image : NULL;
+			int32_t clusters[GLASS_BATCH_MAX][4];
+			uint32_t rect_count = 1u, c;
+
+			if (count > 1u)
+			{
+				uint32_t cn = glass_batch_cluster_rects(pt_camo_batch.entries, count, 8, clusters);
+				uint64_t union_area = (uint64_t)(batch_rect[2] - batch_rect[0]) *
+					(uint64_t)(batch_rect[3] - batch_rect[1]);
+				uint64_t sum_area = 0;
+
+				for (c = 0; c < cn; c++)
+					sum_area += (uint64_t)(clusters[c][2] - clusters[c][0]) *
+						(uint64_t)(clusters[c][3] - clusters[c][1]);
+				if (cn > 1u && sum_area * 4u < union_area * 3u)
+					rect_count = cn;
+			}
+			if (rect_count == 1u)
+				memcpy(clusters[0], batch_rect, sizeof(clusters[0]));
+
+			if (screen)
+			{
+				if (xgpu_vulkan_dlss_rr_linear_pending())
+					xgpu_vulkan_dlss_rr_flush_linear(color);
+				if (!can_in_place)
+				{
+					for (c = 0; c < rect_count; c++)
+						xgpu_vulkan_image_copy_rectangle(color, 0, screen, clusters[c]);
+				}
+				if (!bg_src)
+					bg_src = refraction_screen_copy_rect(screen, size, batch_rect);
+				if (xgpu_vulkan_lt2_pt_camo_rects(vkstream_glass.layer, (const int32_t (*)[4])clusters,
+					rect_count, batch_viewport, screen, bg_src))
+				{
+					if (!can_in_place)
+					{
+						for (c = 0; c < rect_count; c++)
+							xgpu_vulkan_image_copy_rectangle(screen, 0, color, clusters[c]);
+					}
+					if (vkstream_target_get(pt_camo_batch.color_id))
+						vkstream_target_get(pt_camo_batch.color_id)->written++;
+					vkstream_glass.clean = keeps_clean;
+					vkstream_glass.clean_serial = xgpu_vulkan_serial();
+					vkstream_refraction.copied_from = NULL;
+					vkstream_pass_trace.camo_pt_draws += count;
+				}
+			}
+		}
+	}
+
+	vkstream_s->pipeline_id = saved->pipeline_id;
+	vkstream_s->definition = saved->definition;
+	vkstream_s->pipeline = saved->pipeline;
+	vkstream_s->dynamic = saved->dynamic;
+	vkstream_s->uniforms = saved->uniforms;
+	vkstream_s->uniforms_serial = saved->uniforms_serial;
+	vkstream_s->uniforms_set = saved->uniforms_set;
+	vkstream_s->uniforms_dirty = 1;
+	vkstream_s->uniforms_dirty_mask = UNIFORMS_DIRTY_ALL;
+	memcpy(vkstream_s->constants, saved->constants, sizeof(vkstream_s->constants));
+	vkstream_s->constants_changed[0] = vkstream_s->constants_changed[1] = vkstream_s->constants_changed[2] = ~(uint64_t)0;
+	vkstream_s->constants_both_uploaded = 0;
+	vkstream_s->effect_valid = 0;
+	vkstream_s->uniforms_effect = 0;
+	memcpy(vkstream_s->stages, saved->stages, sizeof(vkstream_s->stages));
+	memcpy(vkstream_s->border, saved->border, sizeof(vkstream_s->border));
+	memcpy(vkstream_s->textures, saved->textures, sizeof(vkstream_s->textures));
+	vkstream_s->feedback_bound = saved->feedback_bound;
+	vkstream_s->textures_dirty = vkstream_s->textures_serial != saved->textures_serial ? TEXTURES_ALL : saved->textures_dirty;
+	vkstream_s->textures_serial = saved->textures_serial;
+	vkstream_s->color = saved->color;
+	vkstream_s->depth = saved->depth;
+	vkstream_s->samples = saved->samples;
+	vkstream_s->views = saved->views;
+	vkstream_s->base = saved->base;
+	vkstream_s->hud_group = saved->hud_group;
+	vkstream_sky.category = saved->sky_category;
+	vkstream_motion.objects = saved->motion_objects;
+	vkstream_s->bound_mode = -1;
+	vkstream_targets_bind();
+	pt_camo_batch.arena_used = 0;
+}
+
+static int pt_camo_batch_enqueue(const struct draw_input *input)
+{
+	const struct xgpu_stream_pipeline_key *key;
+	struct stream_target *color_target, *depth;
+	const struct xgpu_vulkan_image_description *size;
+	struct glass_batch_entry *entry;
+	int32_t rectangle[4], viewport[4];
+	uint32_t saved_arena, s;
+	int axis;
+
+	if (!vkstream_pt_native_transparents_on() || !vkstream_s->pipeline_id ||
+		vkstream_s->pipeline_id >= XGPU_STREAM_PIPELINES || !vkstream_s->definition ||
+		!input->count || !xgpu_vulkan_lt2_reflect_glass_ready())
+		return 0;
+	key = &vkstream_s->definition->key;
+	if ((key->pixel.texture_modes & XGPU_TEXTURE_MODES_STAGES) != PT_CAMO_TEXTURE_MODES)
+		return 0;
+	if (vkstream_s->stages[2].stage.source != _source_target)
+		return 0;
+	color_target = vkstream_target_get(vkstream_s->color);
+	depth = vkstream_target_get(vkstream_s->depth);
+	if (!color_target || color_target->depth || !color_target->image ||
+		color_target->format != XGPU_VULKAN_FORMAT_RGBA16F || !color_target->pt_linear ||
+		!depth || !depth->depth || !depth->image || depth->multisampled)
+		return 0;
+	if (pt_transp_camo_frag() == VK_NULL_HANDLE)
+		return 0;
+	vkstream_textures_bind();
+	if (vkstream_s->textures[0].kind != XGPU_VULKAN_IMAGE_CUBE)
+		return 0;
+
+	size = xgpu_vulkan_image_description(color_target->image);
+	for (axis = 0; axis < 2; axis++)
+	{
+		int32_t extent = (int32_t)(axis ? size->height : size->width);
+
+		rectangle[axis] = vkstream_glass.corners[axis] < 0 ? 0 :
+			vkstream_glass.corners[axis] > extent ? extent : vkstream_glass.corners[axis];
+		rectangle[axis + 2] = vkstream_glass.corners[axis + 2] < rectangle[axis] ? rectangle[axis] :
+			vkstream_glass.corners[axis + 2] > extent ? extent : vkstream_glass.corners[axis + 2];
+	}
+	memcpy(viewport, rectangle, sizeof(viewport));
+	if (vkstream_s->dynamic.scissor[2] > 0 && vkstream_s->dynamic.scissor[3] > 0)
+	{
+		int32_t bound[4];
+
+		bound[0] = vkstream_s->dynamic.scissor[0];
+		bound[1] = vkstream_s->dynamic.scissor[1];
+		bound[2] = vkstream_s->dynamic.scissor[0] + vkstream_s->dynamic.scissor[2];
+		bound[3] = vkstream_s->dynamic.scissor[1] + vkstream_s->dynamic.scissor[3];
+		for (axis = 0; axis < 2; axis++)
+		{
+			if (bound[axis] > rectangle[axis])
+				rectangle[axis] = bound[axis];
+			if (bound[axis + 2] < rectangle[axis + 2])
+				rectangle[axis + 2] = bound[axis + 2];
+		}
+	}
+	if (rectangle[2] <= rectangle[0] || rectangle[3] <= rectangle[1])
+		return 0;
+
+	/* glass_batch shares vkstream_glass.layer: flush any pending glass before queuing camo. */
+	if (glass_batch.count)
+		vkstream_glass_batch_flush();
+	if (!pt_camo_batch.entries)
+	{
+		pt_camo_batch.entries = calloc(GLASS_BATCH_MAX, sizeof(*pt_camo_batch.entries));
+		pt_camo_batch.saved = calloc(1, sizeof(*pt_camo_batch.saved));
+		if (!pt_camo_batch.entries || !pt_camo_batch.saved)
+		{
+			free(pt_camo_batch.entries);
+			free(pt_camo_batch.saved);
+			pt_camo_batch.entries = NULL;
+			pt_camo_batch.saved = NULL;
+			return 0;
+		}
+	}
+	if (pt_camo_batch.count && (pt_camo_batch.count >= GLASS_BATCH_MAX ||
+		pt_camo_batch.color_id != vkstream_s->color || pt_camo_batch.depth_id != vkstream_s->depth ||
+		pt_camo_batch.color_image != color_target->image || pt_camo_batch.depth_image != depth->image ||
+		pt_camo_batch.category != vkstream_sky.category || pt_camo_batch.motion_objects != vkstream_motion.objects))
+		pt_camo_batch_flush();
+	if (!vkstream_glass.layer || xgpu_vulkan_image_description(vkstream_glass.layer)->width != size->width ||
+		xgpu_vulkan_image_description(vkstream_glass.layer)->height != size->height)
+	{
+		vkstream_glass.layer = glass_layer_image(vkstream_glass.layer, size->width, size->height);
+		vkstream_glass.clean = 0;
+	}
+	if (!vkstream_glass.layer)
+		return 0;
+
+	saved_arena = pt_camo_batch.arena_used;
+	entry = &pt_camo_batch.entries[pt_camo_batch.count];
+	entry->pipeline_id = vkstream_s->pipeline_id;
+	entry->definition = vkstream_s->definition;
+	entry->pipeline = vkstream_s->pipeline;
+	entry->dynamic = vkstream_s->dynamic;
+	entry->uniforms = vkstream_s->uniforms;
+	entry->uniforms_serial = vkstream_s->uniforms_serial;
+	entry->has_previous_constants = (uint8_t)(vkstream_motion.on != 0);
+	memcpy(entry->constants, vkstream_s->constants, entry->has_previous_constants ? sizeof(vkstream_s->constants) :
+		(size_t)XGPU_STREAM_PREVIOUS_CONSTANTS * sizeof(vkstream_s->constants[0]));
+	memcpy(entry->stages, vkstream_s->stages, sizeof(entry->stages));
+	memcpy(entry->border, vkstream_s->border, sizeof(entry->border));
+	memcpy(entry->textures, vkstream_s->textures, sizeof(entry->textures));
+	entry->textures_serial = vkstream_s->textures_serial;
+	memcpy(entry->attributes, input->attributes, sizeof(entry->attributes));
+	memcpy(entry->strides, input->strides, sizeof(entry->strides));
+	entry->present = input->present;
+	memcpy(entry->values, input->values, sizeof(entry->values));
+	entry->integers = input->integers;
+	entry->primitive = input->primitive;
+	entry->count = input->count;
+	entry->index_range = input->index_range;
+	entry->vertex_offset = input->vertex_offset;
+	entry->has_indices = 0;
+	entry->indices_offset = 0;
+	if (input->indices)
+	{
+		uint64_t index_bytes = (uint64_t)input->count * sizeof(uint16_t);
+
+		if (index_bytes > GLASS_BATCH_ARENA_LIMIT ||
+			!pt_camo_batch_arena_push(input->indices, (uint32_t)index_bytes, &entry->indices_offset))
+		{
+			pt_camo_batch.arena_used = saved_arena;
+			if (pt_camo_batch.count)
+			{
+				pt_camo_batch_flush();
+				return pt_camo_batch_enqueue(input);
+			}
+			return 0;
+		}
+		entry->has_indices = 1;
+	}
+	for (s = 0; s < 16u; s++)
+	{
+		entry->sources[s] = input->sources[s];
+		entry->stream_has_data[s] = 0;
+		entry->stream_data_offset[s] = 0;
+		if ((input->present & (1u << s)) && !input->sources[s].segment &&
+			input->sources[s].data && input->sources[s].bytes)
+		{
+			if (!pt_camo_batch_arena_push(input->sources[s].data, input->sources[s].bytes, &entry->stream_data_offset[s]))
+			{
+				pt_camo_batch.arena_used = saved_arena;
+				if (pt_camo_batch.count)
+				{
+					pt_camo_batch_flush();
+					return pt_camo_batch_enqueue(input);
+				}
+				return 0;
+			}
+			entry->stream_has_data[s] = 1;
+			entry->sources[s].data = NULL;
+			entry->sources[s].uploaded = 0;
+		}
+	}
+	memcpy(entry->rectangle, rectangle, sizeof(entry->rectangle));
+	entry->is_glass = 1;
+
+	if (!pt_camo_batch.count)
+	{
+		pt_camo_batch.color_id = vkstream_s->color;
+		pt_camo_batch.depth_id = vkstream_s->depth;
+		pt_camo_batch.samples = vkstream_s->samples;
+		pt_camo_batch.views = vkstream_s->views;
+		pt_camo_batch.base = vkstream_s->base;
+		pt_camo_batch.hud_group = vkstream_s->hud_group;
+		pt_camo_batch.color_image = color_target->image;
+		pt_camo_batch.depth_image = depth->image;
+		pt_camo_batch.category = vkstream_sky.category;
+		pt_camo_batch.motion_objects = vkstream_motion.objects;
+		memcpy(pt_camo_batch.rect, rectangle, sizeof(pt_camo_batch.rect));
+		memcpy(pt_camo_batch.viewport, viewport, sizeof(pt_camo_batch.viewport));
+	}
+	else
+	{
+		if (rectangle[0] < pt_camo_batch.rect[0])
+			pt_camo_batch.rect[0] = rectangle[0];
+		if (rectangle[1] < pt_camo_batch.rect[1])
+			pt_camo_batch.rect[1] = rectangle[1];
+		if (rectangle[2] > pt_camo_batch.rect[2])
+			pt_camo_batch.rect[2] = rectangle[2];
+		if (rectangle[3] > pt_camo_batch.rect[3])
+			pt_camo_batch.rect[3] = rectangle[3];
+	}
+	pt_camo_batch.count++;
+	return 1;
+}
+
+/* Allow multi-part active-camo Pass 1 draws (depth-only when intensity==1.0, or opaque base
+model when 0<intensity<1.0) to stay in the already-open (color, depth) pass without splitting
+pt_camo_batch across every single sub-mesh of a cloaked unit. */
+static int pt_camo_batch_allows_pass1(void)
+{
+	const struct xgpu_stream_pipeline_key *key;
+
+	if (!pt_camo_batch.count || !vkstream_s->definition)
+		return 0;
+	if (pt_camo_batch.color_id != vkstream_s->color || pt_camo_batch.depth_id != vkstream_s->depth ||
+		pt_camo_batch.category != vkstream_sky.category)
+		return 0;
+	key = &vkstream_s->definition->key;
+	if (key->depth_test && key->depth_write && !key->blend)
+		return 1;
+	return 0;
+}
+
+/* Pre-warm depth_copy ONCE at TRACED_GLASS_CATEGORY entry when already allocated & stale
+so soft particles / z-sprites never split the single linear-HDR (color, depth) pass mid-way. */
+static void pt_transparents_prewarm_depth_copy(void)
+{
+	struct stream_target *depth;
+
+	if (!vkstream_pt_native_transparents_on())
+		return;
+	depth = vkstream_target_get(vkstream_s->depth);
+	if (depth && depth->depth && depth->image && !depth->multisampled &&
+		depth->depth_copy &&
+		(depth->depth_copied_from != depth->image || depth->depth_copied != depth->depth_writes))
+		(void)vkstream_target_depth_sampled(depth);
+}
+
 /* the traced glass (the struct traced above), as the view's queued
 transparents begin: the glass over what the view has drawn, in the
 window's colour, before the transparents in front of it are drawn over it */
@@ -2139,6 +3107,7 @@ void vkstream_traced_glass(void)
 	int axis;
 
 	vkstream_glass_batch_flush();
+	pt_transparents_prewarm_depth_copy();
 
 	if (vkstream_s->preparing || !xgpu_vulkan_lt_mode() || !vkstream_s->capabilities.ray_queries || vkstream_s->samples > 1 ||
 		vkstream_s->views > 1 || !xgpu_vulkan_lt2_reflect_glass_ready() || !xgpu_vulkan_rt_glass_count())
@@ -2928,6 +3897,18 @@ static void draw_walk(const struct draw_input *input)
 		{
 			int interleave;
 
+			if (pt_camo_cache_blit_take(input))
+				return;
+			if (pt_camo_batch_enqueue(input))
+				return;
+			if (pt_camo_batch_allows_pass1())
+			{
+				vkstream_draw_pipeline(input, 0);
+				return;
+			}
+			if (pt_camo_batch.count)
+				pt_camo_batch_flush();
+
 			if (glass_batch_enqueue(input))
 				return;
 			interleave = glass_batch_interleave(input);
@@ -2939,6 +3920,8 @@ static void draw_walk(const struct draw_input *input)
 				return;
 			}
 			vkstream_glass_batch_flush();
+			if (pt_plasma_shield_try_draw(input))
+				return;
 			if (!glass_trace(input))
 				vkstream_draw_pipeline(input, 0);
 		}

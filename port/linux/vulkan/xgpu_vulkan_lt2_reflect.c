@@ -100,7 +100,7 @@ static struct
 	struct xgpu_vulkan_lt2_frame kept;
 	struct xgpu_vulkan_lt2_common kept_common;
 	uint64_t kept_serial, kept_frame, last_used_frame;
-	int kept_valid, kept_pt_mode, kept_camera_valid, kept_glass_direct_lights;
+	int kept_valid, kept_pt_mode, kept_post_rr, kept_camera_valid, kept_glass_direct_lights;
 	float kept_jitter_ndc[2];
 	float kept_camera[4][4];
 	struct xgpu_vulkan_image *glass_light, *glass_ratio, *glass_zero;
@@ -113,7 +113,7 @@ static struct
 	int32_t glass_dirty_rect[2][4];
 	float glass_prev_camera[4][4];
 	int said_glass, said_glass_own, said_glass_ser, said_glass_temporal, said_water, said_water_ser, said_water_under;
-	int said_traced_glass_ser;
+	int said_traced_glass_ser, said_pt_camo;
 	uint32_t said_traced_glass;
 } reflect;
 
@@ -499,6 +499,7 @@ void xgpu_vulkan_lt2_reflect_keep(struct xgpu_vulkan_lt2_frame *frame, int pt_mo
 	reflect.kept_frame = xgpu_vulkan_frame_number();
 	reflect.kept_valid = 1;
 	reflect.kept_pt_mode = pt_mode;
+	reflect.kept_post_rr = 0;
 	reflect.kept_glass_direct_lights = lt2_reflect_has_glass_direct_lights(frame);
 	reflect.kept_jitter_ndc[0] = reflect.kept_jitter_ndc[1] = 0.0f;
 	if (frame->pass)
@@ -517,6 +518,7 @@ void xgpu_vulkan_lt2_reflect_post_rr(const float jitter[2], uint32_t render_w, u
 	/* pt_mode 3 (pure linear HDR end-to-end) remains 3 post-RR; legacy pre-RR mode 2 steps to 1. */
 	if (reflect.kept_pt_mode == 2)
 		reflect.kept_pt_mode = 1;
+	reflect.kept_post_rr = 1;
 	reflect.kept_jitter_ndc[0] = jitter && render_w ? 2.0f * jitter[0] / (float)render_w : 0.0f;
 	reflect.kept_jitter_ndc[1] = jitter && render_h ? 2.0f * jitter[1] / (float)render_h : 0.0f;
 }
@@ -525,6 +527,7 @@ void xgpu_vulkan_lt2_reflect_prepare_glass(void)
 {
 	pt_registry_prepare_glass();
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_glass_resolve.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_pt_transparents.comp");
 }
 
 void xgpu_vulkan_lt2_reflect_prepare(void)
@@ -1860,4 +1863,90 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_water_pt(struct xgpu_vulkan_im
 		return light;
 	}
 	return xgpu_vulkan_lt2_reflect_water(layer, rectangle);
+}
+
+/* ---------- Wave 20B: PT-Native Active Camouflage Linear-HDR Optical Refraction */
+
+int xgpu_vulkan_lt2_pt_camo_rects(struct xgpu_vulkan_image *layer, const int32_t (*rectangles)[4],
+	uint32_t rectangle_count, const int32_t viewport[4], struct xgpu_vulkan_image *screen,
+	struct xgpu_vulkan_image *bg_snapshot);
+
+int xgpu_vulkan_lt2_pt_camo_rects(struct xgpu_vulkan_image *layer, const int32_t (*rectangles)[4],
+	uint32_t rectangle_count, const int32_t viewport[4], struct xgpu_vulkan_image *screen,
+	struct xgpu_vulkan_image *bg_snapshot)
+{
+	uint32_t r, dispatched = 0;
+	int ok = 1;
+	int clear_layer, has_bg, write_reactive;
+	int written[3];
+	int written_count = 0;
+	struct
+	{
+		int32_t rectangle[4];
+		int32_t viewport[4];
+		uint32_t flags[4];
+	} own;
+
+	if (!layer || !rectangles || !rectangle_count || !viewport || !screen ||
+		!xgpu_vulkan_image_storage(screen) || !xgpu_vulkan_lt2_reflect_glass_ready())
+		return 0;
+	if (reflect.kept_pt_mode > 0)
+	{
+		struct xgpu_vulkan_buffer *lamps = xgpu_vulkan_lt2_bake_lamps();
+
+		if (lamps)
+			xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_STILL + 1, lamps);
+	}
+	clear_layer = xgpu_vulkan_image_storage(layer) ? 1 : 0;
+	has_bg = bg_snapshot != NULL ? 1 : 0;
+	write_reactive = !reflect.kept_post_rr ? 1 : 0;
+
+	written[written_count++] = LT2_REFLECT_GLASS_RATIO;
+	if (clear_layer)
+		written[written_count++] = LT2_REFLECT_GLASS_LAYER;
+	if (write_reactive)
+		written[written_count++] = LT2_IMAGE_OWN_DIRECT + 6;
+
+	memset(&own, 0, sizeof(own));
+	memcpy(own.viewport, viewport, sizeof(own.viewport));
+	own.flags[0] = (reflect.kept_pt_mode > 0 ? 1u : 0u) |
+		(clear_layer ? 2u : 0u) |
+		(has_bg ? 4u : 0u);
+	own.flags[1] = write_reactive ? 1u : 0u;
+
+	xgpu_vulkan_pass_owner("LT2");
+	xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LAYER, layer);
+	xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_TRACED, bg_snapshot);
+	xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_RATIO, screen);
+
+	for (r = 0; r < rectangle_count && ok; r++)
+	{
+		uint32_t groups[3];
+
+		if (rectangles[r][2] <= rectangles[r][0] || rectangles[r][3] <= rectangles[r][1])
+			continue;
+		memcpy(own.rectangle, rectangles[r], sizeof(own.rectangle));
+		groups[0] = ((uint32_t)(rectangles[r][2] - rectangles[r][0]) + 7u) / 8u;
+		groups[1] = ((uint32_t)(rectangles[r][3] - rectangles[r][1]) + 7u) / 8u;
+		groups[2] = 1u;
+		ok = dispatched ?
+			xgpu_vulkan_lt2_dispatch_nobarrier(&reflect.kept, "lt2_pt_transparents.comp", groups,
+				&own, sizeof(own), written, written_count) :
+			xgpu_vulkan_lt2_dispatch(&reflect.kept, "lt2_pt_transparents.comp", groups,
+				&own, sizeof(own), written, written_count);
+		dispatched++;
+	}
+
+	xgpu_vulkan_lt2_section_end();
+	xgpu_vulkan_pass_owner(NULL);
+	xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LAYER, NULL);
+	xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_TRACED, NULL);
+	xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_RATIO, NULL);
+
+	if (ok && dispatched && !reflect.said_pt_camo)
+	{
+		reflect.said_pt_camo = 1;
+		host_logf(HOST_LOG_INFO, "vulkan: lt2: PT-native linear-HDR active-camo refraction & Schlick Fresnel active");
+	}
+	return ok && dispatched;
 }

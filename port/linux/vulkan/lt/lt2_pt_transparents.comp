@@ -1,0 +1,219 @@
+// LT2_PT_TRANSPARENTS.COMP
+//
+// Wave 20B: PT-Native Active Camouflage Linear-HDR Optical Refraction & Composite.
+// Consumes the active-camo G-buffer layer (LT2_TRANSP_LAYER, written by
+// lt2_pt_camo_layer.frag over the window depth buffer with zero opaque VisBuf
+// corruption and zero 1px striping) and composites physical active-camouflage
+// optics directly onto the true full-res linear HDR PT scene (LT2_TRANSP_SCREEN):
+//   1. True full-res linear HDR background refraction (replaces 320x240 8-bit sRGB blit)
+//      with subtle 3-channel RGB chromatic dispersion along the distortion vector.
+//   2. Depth-aware foreground occluder protection against LT2_IMAGE_FULL_INPUTS so
+//      closer walls/pillars/weapons never bleed into cloaked silhouettes.
+//   3. Physical Schlick Fresnel grazing rim + PT sky/environment specular sheen
+//      (LT2_IMAGE_SKY_MIP / lt2_sky_tag + local HDR ambient bounce).
+//   4. Linearized authored camo tint (standard & hyper-stealth) & smooth partial-cloak
+//      blending over the linear HDR base model when 0 < intensity < 1.0.
+//   5. Optional reactive mask update (LT2_TRANSP_REACTIVE -> WF_IMG_PRE_TRANSP) when
+//      running pre-upscale so DLSS-RR / ReBLUR never ghost cloaked units.
+//   6. In-place clearing of consumed layer texels to uvec4(0) for zero-overhead reuse.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#define LT2_OWN ivec4 rectangle; ivec4 viewport; uvec4 flags;
+#include "lt2_common.glsl"
+#include "sky.glsl"
+#include "lt2_sky_tag.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#define LT2_TRANSP_LAYER    (LT2_IMAGE_OWN_REFLECT + 1)
+#define LT2_TRANSP_BG       (LT2_IMAGE_OWN_REFLECT + 4)
+#define LT2_TRANSP_REACTIVE (LT2_IMAGE_OWN_DIRECT + 6)
+#define LT2_TRANSP_SCREEN   (LT2_IMAGE_OWN_REFLECT + 6)
+
+vec3 camo_sanitize(vec3 c)
+{
+    return vec3(
+        (isnan(c.r) || isinf(c.r)) ? 0.0 : clamp(c.r, 0.0, 512.0),
+        (isnan(c.g) || isinf(c.g)) ? 0.0 : clamp(c.g, 0.0, 512.0),
+        (isnan(c.b) || isinf(c.b)) ? 0.0 : clamp(c.b, 0.0, 512.0));
+}
+
+vec3 camo_sample_sky(vec3 dir)
+{
+    vec3 d = normalize(dir);
+    if (textureSize(lt2_float[LT2_IMAGE_SKY_MIP], 0).x >= 256)
+    {
+        vec3 s = textureLod(sampler2D(lt2_float[LT2_IMAGE_SKY_MIP], lt2_linear),
+            sky_square(d), 2.5).rgb;
+        return camo_sanitize(s);
+    }
+    if (textureSize(lt2_float[LT2_IMAGE_SKY], 0).x == 2 * SKY_SIZE)
+    {
+        vec2 q = sky_square(d) * float(SKY_SIZE) - 0.5;
+        ivec2 i = clamp(ivec2(floor(q)), ivec2(0), ivec2(SKY_SIZE - 1));
+        vec3 s = texelFetch(lt2_float[LT2_IMAGE_SKY], i, 0).rgb;
+        return camo_sanitize(s);
+    }
+    return camo_sanitize(lt2_sky_tag(d));
+}
+
+// Fetch linear HDR background pixel at viewport-normalized UV [0..1]^2.
+vec3 camo_sample_bg(vec2 vp_uv, ivec2 bg_size, vec2 vp_min, vec2 vp_ext, bool is_linear, bool has_bg)
+{
+    vec2 px_f = vp_min + clamp(vp_uv, vec2(0.0), vec2(1.0)) * vp_ext;
+    vec2 tex_uv = clamp(px_f / max(vec2(bg_size), vec2(1.0)),
+        vec2(0.5) / max(vec2(bg_size), vec2(1.0)),
+        vec2(1.0) - vec2(0.5) / max(vec2(bg_size), vec2(1.0)));
+    vec3 raw;
+    if (has_bg)
+        raw = textureLod(sampler2D(lt2_float[LT2_TRANSP_BG], lt2_linear), tex_uv, 0.0).rgb;
+    else
+        raw = texelFetch(lt2_float[LT2_TRANSP_SCREEN], clamp(ivec2(floor(px_f)), ivec2(0), bg_size - 1), 0).rgb;
+    raw = camo_sanitize(raw);
+    return is_linear ? raw : pow(raw, vec3(2.2));
+}
+
+// Query opaque VisBuf depth at viewport-normalized UV (0.0 if sky / unavailable).
+float camo_opaque_depth(vec2 vp_uv, ivec2 full_sz, out bool is_fp)
+{
+    is_fp = false;
+    if (full_sz.x <= 1 || full_sz.y <= 1)
+        return 0.0;
+    ivec2 g_px = clamp(ivec2(floor(clamp(vp_uv, vec2(0.0), vec2(1.0)) * vec2(full_sz))),
+        ivec2(0), full_sz - 1);
+    uvec4 cw = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, g_px);
+    if (cw.z == 0u)
+        return 0.0;
+    is_fp = lt2_first_person(cw.w);
+    float d = uintBitsToFloat(cw.z);
+    return (isnan(d) || isinf(d) || !(d > 0.0)) ? 0.0 : d;
+}
+
+void main()
+{
+    ivec2 pixel = own.rectangle.xy + ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= own.rectangle.z || pixel.y >= own.rectangle.w)
+        return;
+
+    uvec4 packed = texelFetch(lt2_uint[LT2_TRANSP_LAYER], pixel, 0);
+    if (packed.y == 0u)
+        return;
+
+    bool is_linear = (own.flags.x & 1u) != 0u;
+    bool clear_layer = (own.flags.x & 2u) != 0u;
+    bool has_bg = (own.flags.x & 4u) != 0u;
+    bool write_reactive = (own.flags.y & 1u) != 0u;
+
+    if (clear_layer)
+        imageStore(lt2_uint_out[LT2_TRANSP_LAYER], pixel, uvec4(0u));
+
+    vec2 ref_uv = unpackHalf2x16(packed.x);
+    vec2 fi = unpackHalf2x16(packed.y);
+    vec4 tint_w = unpackUnorm4x8(packed.z);
+    vec2 n_view = unpackHalf2x16(packed.w);
+
+    float fresnel_edge = clamp(fi.x, 0.0, 1.0);
+    float intensity = clamp(fi.y, 0.0, 1.0);
+    if (!(intensity > 0.0))
+        return;
+
+    ivec2 screen_sz = textureSize(lt2_float[LT2_TRANSP_SCREEN], 0);
+    ivec2 bg_sz = has_bg ? textureSize(lt2_float[LT2_TRANSP_BG], 0) : screen_sz;
+    vec2 vp_min = vec2(own.viewport.xy);
+    vec2 vp_ext = max(vec2(own.viewport.zw - own.viewport.xy), vec2(1.0));
+    vec2 cur_uv = (vec2(pixel) + 0.5 - vp_min) / vp_ext;
+
+    // Clamped physical screen-space refraction offset from Halo's distortion cubemap.
+    vec2 delta_uv = ref_uv - cur_uv;
+    if (any(isnan(delta_uv)) || any(isinf(delta_uv)))
+        delta_uv = vec2(0.0);
+    delta_uv = clamp(delta_uv, vec2(-0.16), vec2(0.16));
+
+    // Depth-aware foreground protection: prevent closer opaque foreground walls/weapons
+    // from bleeding into the cloaked silhouette when refracting near object borders.
+    ivec2 full_sz = textureSize(lt2_uint[LT2_IMAGE_FULL_INPUTS], 0);
+    bool cur_fp = false, ref_fp = false;
+    float cur_bg_d = camo_opaque_depth(cur_uv, full_sz, cur_fp);
+    float ref_bg_d = camo_opaque_depth(cur_uv + delta_uv, full_sz, ref_fp);
+    if (!cur_fp && ref_fp)
+    {
+        delta_uv *= 0.15;
+    }
+    else if (cur_bg_d > 0.0 && ref_bg_d > 0.0 && ref_bg_d < cur_bg_d * 0.62)
+    {
+        // Refracted sample landed on a significantly closer foreground occluder: damp back smoothly.
+        float safe = smoothstep(0.30, 0.62, ref_bg_d / max(cur_bg_d, 1.0e-4));
+        delta_uv *= mix(0.20, 1.0, safe);
+    }
+
+    // 3-channel physical chromatic dispersion along delta_uv (red bends slightly less, blue slightly more)
+    // in true full-resolution linear HDR without 8-bit sRGB clipping or 320x240 downsampling.
+    vec2 disp = delta_uv * (0.045 * (0.4 + 0.6 * fresnel_edge));
+    vec3 refr_r = camo_sample_bg(cur_uv + delta_uv - disp, bg_sz, vp_min, vp_ext, is_linear, has_bg);
+    vec3 refr_g = camo_sample_bg(cur_uv + delta_uv,        bg_sz, vp_min, vp_ext, is_linear, has_bg);
+    vec3 refr_b = camo_sample_bg(cur_uv + delta_uv + disp, bg_sz, vp_min, vp_ext, is_linear, has_bg);
+    vec3 refracted_hdr = vec3(refr_r.r, refr_g.g, refr_b.b);
+
+    // Physical Schlick Fresnel edge rim + PT sky/environment grazing specular reflection.
+    // Reconstruct world-space view ray from pass.camera and perturb by view-space camo normal.
+    vec2 screen_ndc = cur_uv * 2.0 - 1.0;
+    vec3 view_ray = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen_ndc, 1.0));
+    vec3 cam_r = normalize(pass.camera[2].xyz);
+    vec3 cam_d = normalize(pass.camera[3].xyz);
+    vec3 surf_n = normalize(-view_ray + cam_r * (n_view.x * 0.85) - cam_d * (n_view.y * 0.85));
+    vec3 refl_dir = reflect(view_ray, surf_n);
+
+    float fresnel_pow = pow(fresnel_edge, 3.2);
+    float schlick = 0.025 + 0.34 * fresnel_pow;
+    vec3 sky_env = camo_sample_sky(refl_dir);
+    // Modulate sky specular by local refracted scene brightness so indoor cloaked units
+    // don't glow with bright outdoor sky reflections inside dark corridors.
+    float bg_lum = sky_luminance(refracted_hdr);
+    float env_cap = clamp(bg_lum * 0.65 + 0.08, 0.08, 2.5);
+    float sky_lum = sky_luminance(sky_env);
+    vec3 env_spec = (sky_lum > env_cap) ? (sky_env * (env_cap / max(sky_lum, 1.0e-5))) : sky_env;
+    // Blend with cool refracted local ambient bounce for authentic metamaterial rim sheen indoors & out.
+    vec3 local_bounce = refracted_hdr * 0.35 + vec3(0.015, 0.025, 0.038) * clamp(bg_lum + 0.25, 0.25, 2.0);
+    vec3 spec_hdr = mix(local_bounce, env_spec, 0.55) * (schlick * intensity);
+
+    // Linearized Halo authored active-camo tint (preserves standard vs hyper-stealth art direction).
+    vec3 tint_lin = pow(clamp(tint_w.rgb, 0.0, 1.0), vec3(2.2));
+    vec3 transmittance = mix(vec3(1.0), tint_lin, clamp(tint_w.a, 0.0, 1.0));
+    // Energy-conserving refraction transmission + grazing specular sheen.
+    vec3 camo_hdr = refracted_hdr * transmittance * (1.0 - 0.28 * schlick) + spec_hdr;
+
+    // Composite into linear HDR screen target (full cloak replaces, partial cloak blends over base model).
+    vec4 cur_scr = texelFetch(lt2_float[LT2_TRANSP_SCREEN], pixel, 0);
+    vec3 out_hdr;
+    if (intensity < 0.995)
+    {
+        vec3 base_raw = camo_sanitize(cur_scr.rgb);
+        vec3 base_lin = is_linear ? base_raw : pow(base_raw, vec3(2.2));
+        out_hdr = mix(base_lin, camo_hdr, intensity);
+    }
+    else
+    {
+        out_hdr = camo_hdr;
+    }
+
+    out_hdr = camo_sanitize(out_hdr);
+    vec3 out_enc = is_linear ? out_hdr : pow(max(out_hdr, vec3(0.0)), vec3(1.0 / 2.2));
+    imageStore(lt2_float_out[LT2_TRANSP_SCREEN], pixel, vec4(out_enc, cur_scr.a));
+
+    // Reactive mask output for pre-upscale DLSS-RR / ReBLUR so cloaked Spartans never ghost.
+    if (write_reactive)
+    {
+        ivec2 r_sz = textureSize(lt2_float[LT2_TRANSP_REACTIVE], 0);
+        if (r_sz.x > 1 && r_sz.y > 1)
+        {
+            ivec2 r_px = (r_sz == screen_sz) ? pixel :
+                clamp(ivec2(floor(cur_uv * vec2(r_sz))), ivec2(0), r_sz - 1);
+            float prev_bias = texelFetch(lt2_float[LT2_TRANSP_REACTIVE], r_px, 0).r;
+            if (isnan(prev_bias) || isinf(prev_bias))
+                prev_bias = 0.0;
+            float camo_bias = clamp(0.65 * intensity + 0.35 * fresnel_edge, 0.0, 1.0);
+            float merged = max(prev_bias, camo_bias);
+            imageStore(lt2_float_out[LT2_TRANSP_REACTIVE], r_px, vec4(merged, 0.0, 0.0, merged));
+        }
+    }
+}
