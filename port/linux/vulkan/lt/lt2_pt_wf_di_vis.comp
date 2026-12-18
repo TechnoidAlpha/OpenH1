@@ -176,6 +176,17 @@ void main()
             if (any(isnan(through)) || any(isinf(through)))
                 through = vec3(0.0);
             through = max(through, vec3(0.0));
+            if (inline_sun)
+            {
+                if (wf_luminance(through) > 0.0)
+                {
+                    saw_sun = true;
+                    vec3 add_d = ld * through;
+                    if (!any(isnan(add_d)) && !any(isinf(add_d)))
+                        diffuse = max(add_d, vec3(0.0));
+                }
+                break;
+            }
             vec3 add_d = ld * through;
             vec3 add_s = ls * through;
             if (any(isnan(add_d)) || any(isinf(add_d))) add_d = vec3(0.0);

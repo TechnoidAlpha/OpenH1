@@ -227,6 +227,7 @@ static int pt_model_cubes(struct xgpu_vulkan_lt2_frame *frame)
 #define SER_OWN_FLAG_SPEC_MULTIBOUNCE (1u << 30u)
 #define WF_FLAG_SECONDARY_REGIR       (1u << 31u)
 #define WF_READ_FLAG_RESTIR_PT        16
+#define WF_READ_FLAG_SER_DI_UNIFIED   32
 
 #if defined(VK_KHR_ray_tracing_pipeline) && defined(VK_NV_ray_tracing_invocation_reorder)
 static PFN_vkCmdTraceRaysKHR ser_vkCmdTraceRaysKHR;
@@ -450,8 +451,9 @@ static int lt2_ser_ensure(void)
 	lt2.ser_ready = 1;
 	ser_water_ready = have_water;
 	ser_glass_ready = have_glass;
-	host_logf(HOST_LOG_INFO, "vulkan: lt2: Multi-stage Hardware SER pipeline active (rgen+water+glass+rahit+bsp/model.rchit, hit stride %u, spec multi-bounce %s, full 2-bounce %s, SER water %s, SER glass %s)",
+	host_logf(HOST_LOG_INFO, "vulkan: lt2: Multi-stage Hardware SER pipeline active (rgen+water+glass+rahit+bsp/model.rchit, hit stride %u, spec multi-bounce %s, full 2-bounce %s, SER DI unified %s, SER water %s, SER glass %s)",
 		hit_stride, pt.spec_multibounce_on ? "on" : "off", pt.ser_bounce2_on ? "on" : "off",
+		pt.ser_di_unified_on ? "on" : "off",
 		ser_water_ready ? "on" : "off", ser_glass_ready ? "on" : "off");
 	return 1;
 #else
@@ -501,7 +503,7 @@ static int lt2_ser_sync_bsp_sbt(VkCommandBuffer commands, const struct xgpu_vulk
 #endif
 
 static int lt2_dispatch_ser_bounce(struct xgpu_vulkan_lt2_frame *frame, int counts_slot,
-	const void *own, size_t own_bytes)
+	uint32_t count_word, const void *own, size_t own_bytes)
 {
 #if defined(VK_KHR_ray_tracing_pipeline) && defined(VK_NV_ray_tracing_invocation_reorder)
 	struct lt2_internal *internal = frame ? frame->internal : NULL;
@@ -532,7 +534,7 @@ static int lt2_dispatch_ser_bounce(struct xgpu_vulkan_lt2_frame *frame, int coun
 	lt2.section_kernel = "lt2_pt_ser_bounce.rgen";
 	(void)lt2_ser_sync_bsp_sbt(commands, frame);
 	xgpu_vulkan_lt2_effects_used(frame->effects);
-	copy.srcOffset = 12;
+	copy.srcOffset = (VkDeviceSize)count_word * 4u;
 	copy.dstOffset = 0;
 	copy.size = 4;
 	lt2.vkCmdCopyBuffer(commands, counts_handle, lt2.ser_indirect_buf, 1, &copy);
@@ -561,6 +563,7 @@ static int lt2_dispatch_ser_bounce(struct xgpu_vulkan_lt2_frame *frame, int coun
 #else
 	(void)frame;
 	(void)counts_slot;
+	(void)count_word;
 	(void)own;
 	(void)own_bytes;
 	return 0;
@@ -1516,6 +1519,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		pt.wf_stripe_hits = hits_cap;
 	}
 	int use_ser = lt2_ser_ensure();
+	int use_ser_di_unified = use_ser && pt.ser_di_unified_on && pt.unified_di_on && !pt.probe_xy;
 	if (!use_ser && pt.ray_sort_on)
 	{
 		if (!pt.wf_ray_order || pt.wf_ray_order_rays < max_rays ||
@@ -1667,7 +1671,8 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	wf.read[2] = use_secondary ? pt.secondary_candidates : 4;
 	wf.read[3] = (!use_secondary ? 0 : sec_budget ? 4 :
 		((sec_history ? 2 : 0) | (pt.secondary_mode == PT_SECONDARY_GUIDED))) |
-		(pt.restir_pt_on ? WF_READ_FLAG_RESTIR_PT : 0);
+		(pt.restir_pt_on ? WF_READ_FLAG_RESTIR_PT : 0) |
+		(use_ser_di_unified ? WF_READ_FLAG_SER_DI_UNIFIED : 0);
 
 	int di_wc = 0;
 	writes_di[di_wc++] = img_res_temp;
@@ -2230,7 +2235,9 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 				 * eliminating monolithic BVH/IR3 register spills on sunlit outdoor/transition frames. */
 				int use_di_vis = pt.unified_di_on;
 
-				if (use_di_vis && !lt2_fill(frame, slot_counts, 276u * 4u, 20u, 0, NULL))
+				/* Clear words[276..281] (24 bytes): di_vis indirect command + job/ray counts +
+				 * word[281] unified SER launch width = max(total_rays, total_vis_jobs). */
+				if (use_di_vis && !lt2_fill(frame, slot_counts, 276u * 4u, 24u, 0, NULL))
 					return 0;
 				if (use_fused_decoupled_di)
 				{
@@ -2263,7 +2270,7 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 				if (!xgpu_vulkan_lt2_dispatch(frame, di_shade_kernel,
 					raygen_groups, &wf, sizeof(wf), writes_di_raygen, di_raygen_wc))
 					return 0;
-				if (use_di_vis &&
+				if (use_di_vis && !use_ser_di_unified &&
 					!xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_pt_wf_di_vis.comp",
 						slot_counts, 276u * 4u, &wf, sizeof(wf), writes_di_vis, di_vis_wc))
 					return 0;
@@ -2293,10 +2300,15 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 						bounce_groups[1] = raygen_groups[1];
 						bounce_groups[2] = 1u;
 					}
-					/* Stage 1C (di_vis) and Stage 2A (bounce_raygen) touch strictly disjoint
-					 * buffers, images, and WF_BUF_COUNTS words; overlap RT-core shadow traversal
-					 * concurrently with ALU bounce raygen with zero barrier between them. */
-					if (!xgpu_vulkan_lt2_dispatch_nobarrier(frame, bounce_kernel,
+					/* When standalone di_vis ran, overlap bounce_raygen concurrently with zero
+					 * barrier; when di_vis is fused into SER, wait on di_fused_decoupled's hints. */
+					if (use_ser_di_unified)
+					{
+						if (!xgpu_vulkan_lt2_dispatch(frame, bounce_kernel,
+							bounce_groups, &wf, sizeof(wf), writes_bounce, bounce_wc))
+							return 0;
+					}
+					else if (!xgpu_vulkan_lt2_dispatch_nobarrier(frame, bounce_kernel,
 						bounce_groups, &wf, sizeof(wf), writes_bounce, bounce_wc))
 						return 0;
 				}
@@ -2308,7 +2320,8 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 					wf_ser.seed[3] |= SER_OWN_FLAG_BOUNCE2;
 				if (pt.spec_multibounce_on)
 					wf_ser.seed[3] |= SER_OWN_FLAG_SPEC_MULTIBOUNCE;
-				if (!lt2_dispatch_ser_bounce(frame, slot_counts, &wf_ser, sizeof(wf_ser)))
+				if (!lt2_dispatch_ser_bounce(frame, slot_counts, use_ser_di_unified ? 281u : 3u,
+					&wf_ser, sizeof(wf_ser)))
 					return 0;
 			}
 			else

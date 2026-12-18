@@ -191,7 +191,7 @@ void main()
                     di_hist_M = hint & 0x1Fu;
                     gi_defer_px = (hint & 0x20u) != 0u;
                 }
-                origin = wf_primary_origin(v.p, v.face, v.owner);
+                origin = wf_primary_origin_from_ray(v.p, v.v, uintBitsToFloat(surf0.z), v.face, v.owner);
                 di_emit_bounce_rays(v, origin, pixel, checker, quad_di, restir_gi, restir_spec, ray_sort,
                     false, gi_defer_px, di_hist_M,
                     ray_count, samples, ray_bucket, is_fp_pixel, gi_eligible, spec_eligible,
@@ -254,4 +254,11 @@ void main()
     di_compact_and_write_rays(lid, in_stripe, pixel, saw_sky, skip_pmap, ray_sort, SPEC_PRIM_RAD,
         origin, ray_count, samples, ray_bucket, is_fp_pixel, gi_eligible, spec_eligible,
         rough_spec_fold, zero_spec_draw, r0, r1, r2, r0_w1, r1_w1, r2_w1);
+    if ((own.read.w & WF_READ_FLAG_SER_DI_UNIFIED) != 0 && lid == 0u)
+    {
+        uint last_b = ray_sort ? 0u : (WF_RAY_BUCKETS - 1u);
+        uint wg_end = min(s_bucket_base[last_b] + s_bucket_count[last_b], own.wf.z);
+        if (wg_end > 0u)
+            atomicMax(lt2_buffers[WF_BUF_COUNTS].words[281], wg_end);
+    }
 }

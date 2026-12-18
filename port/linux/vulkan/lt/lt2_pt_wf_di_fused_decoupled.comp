@@ -53,9 +53,21 @@ layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0xFFFFFFFFu;
 shared uvec4 s_di_surf[64];
 shared uvec2 s_di_res[64];
 
+// Wave 22B: Stage 1A only tests 3-state initial candidate visibility (0=blocked, 1=clear,
+// 2=glass -> deferred to Stage 1C / SER Phase 0). Redirecting wf_visible() to wf_visible_check()
+// strips glass texture fetches, RGB tint, and pow(2.2) from the fused Wave32 kernel.
+vec3 di_stage1a_visible_3state(vec3 o, vec3 d, float t)
+{
+    uint st = wf_visible_check(o, d, t);
+    return st == 1u ? vec3(1.0) : (st == 2u ? vec3(0.5) : vec3(0.0));
+}
+#define wf_visible(o, d, t, c) di_stage1a_visible_3state((o), (d), (t))
 #define PT_DI_NEED_STAGE1A
 #define PT_DI_NEED_STAGE1B
 #include "pt_di_core.glsl"
+#undef wf_visible
+#define WF_NEED_SER_DI_EMIT
+#include "lt2_pt_wf_di_helpers.glsl"
 
 void main()
 {
@@ -220,10 +232,11 @@ void main()
             }
 
             vec3 origin = wf_primary_origin_from_ray(v.p, v.v, uintBitsToFloat(surf0.z), v.face, v.owner);
-            di_emit_decoupled_vis(v, origin, pixel, di_px, swz_wg, count,
+            bool ser_di_unified = (own.read.w & WF_READ_FLAG_SER_DI_UNIFIED) != 0;
+            di_emit_decoupled_vis_v2(v, origin, pixel, di_px, swz_wg, count,
                 chosen_cls, chosen_idx, chosen_u_pack, chosen_src, W_final, static_di_est,
                 M_out, di_hist_M, own_verified_clear, empty_cell, SPEC_HAS_SUN, SPEC_PRIM_RAD, SPEC_HAS_CHANGING,
-                transient);
+                ser_di_unified, transient);
         }
 
         if (!SPEC_RR || (own.seed.w & WF_FLAG_RESTIR_GI) != 0u)
