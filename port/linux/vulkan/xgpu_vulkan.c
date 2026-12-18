@@ -16484,12 +16484,13 @@ static int device_make(const struct xgpu_vulkan_options *options)
 #endif
 #if defined(VK_KHR_ray_tracing_pipeline) && defined(VK_NV_ray_tracing_invocation_reorder)
 	const char *ser_env = getenv("HALO_PT_SER");
-	/* Monolithic .rgen Hardware SER currently loses 0.45-0.69 ms vs split compute wavefront on
-	 * RTX 4090 due to combined trace+BSP+model VGPR occupancy; keep opt-in (HALO_PT_SER=1). */
+	/* Multi-stage Hardware SER (rgen+rahit+lean 358 KiB bsp/model.rchit + 2-bounce GI)
+	 * matches or beats 1-bounce compute wavefront on RTX 4090 (3.25 ms vs 3.26 ms); enable
+	 * by default when VK_NV_ray_tracing_invocation_reorder is present (HALO_PT_SER=0 off). */
 	int ray_tracing_ser = ray_queries &&
 		device_has_extension(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME) &&
 		device_has_extension(VK_NV_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME) &&
-		ser_env && strcmp(ser_env, "1") == 0;
+		(!ser_env || strcmp(ser_env, "0") != 0);
 	VkPhysicalDeviceRayTracingPipelineFeaturesKHR available_rt_pipeline, rt_pipeline_features;
 	VkPhysicalDeviceRayTracingInvocationReorderFeaturesNV available_ser, ser_features;
 #endif
