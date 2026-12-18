@@ -1048,6 +1048,51 @@ struct xgpu_vulkan_image *vkstream_traced_screen(const struct xgpu_vulkan_image_
 	return vkstream_traced.screen && xgpu_vulkan_image_storage(vkstream_traced.screen) ? vkstream_traced.screen : NULL;
 }
 
+/* Compute-writable screen acquisition for glass/water/camo/traced-glass passes:
+   - DRAW_SCREEN_IN_PLACE: target->image already has STORAGE_BIT (zero copy-in/copy-back).
+   - DRAW_SCREEN_PING_PONG: full-rect, unborrowed, non-pt_linear target with
+     HALO_VULKAN_ZERO_COPY_SWAP=1 -> acquires storage-capable target->ping_pong so
+     caller copies in once (and may read original color as refract/bg_src), then
+     commits via vkstream_target_ping_pong_commit() with zero copy-back.
+   - DRAW_SCREEN_SCRATCH: partial-rect / borrowed / pt_linear / swap disabled ->
+     falls back to vkstream_traced_screen() with bounded copy-in + copy-back. */
+enum
+{
+	DRAW_SCREEN_IN_PLACE = 0,
+	DRAW_SCREEN_PING_PONG = 1,
+	DRAW_SCREEN_SCRATCH = 2
+};
+
+static struct xgpu_vulkan_image *draw_compute_screen_acquire(struct stream_target *color_target,
+	struct xgpu_vulkan_image *color, const struct xgpu_vulkan_image_description *size,
+	const int32_t full_candidate_rect[4], int *out_mode)
+{
+	struct xgpu_vulkan_image *scratch;
+
+	if (out_mode)
+		*out_mode = DRAW_SCREEN_IN_PLACE;
+	if (!color || !size || size->samples > 1 || size->depth_or_layers > 1)
+		return NULL;
+	if (xgpu_vulkan_image_storage(color))
+		return color;
+	if (color_target && color_target->image == color && full_candidate_rect &&
+		vkstream_target_can_ping_pong(color_target, full_candidate_rect, 0))
+	{
+		struct xgpu_vulkan_image *pp = vkstream_target_ping_pong_acquire(color_target);
+
+		if (pp && xgpu_vulkan_image_storage(pp))
+		{
+			if (out_mode)
+				*out_mode = DRAW_SCREEN_PING_PONG;
+			return pp;
+		}
+	}
+	scratch = vkstream_traced_screen(size);
+	if (scratch && out_mode)
+		*out_mode = DRAW_SCREEN_SCRATCH;
+	return scratch;
+}
+
 /* lt_reflection_texel reads alpha 2 as a multiplier on the authored cube.
 Its fetch clamps to the image extent, so one texel serves the whole pane. */
 static struct xgpu_vulkan_image *glass_fallback(uint32_t kind)
@@ -1106,7 +1151,7 @@ when glass's own reflection was already composited in place and the caller's
 forward additive draw is a mathematical no-op. */
 static int glass_trace(const struct draw_input *input)
 {
-	struct stream_target *depth;
+	struct stream_target *color_target, *depth;
 	struct xgpu_vulkan_image *color;
 	const struct xgpu_vulkan_image_description *size;
 	static const float zero[4];
@@ -1124,7 +1169,8 @@ static int glass_trace(const struct draw_input *input)
 	if (vkstream_pending_clear.active)
 		vkstream_pending_clear_flush(1, 1, 0);
 	kind = XGPU_RT_REFLECTION_OF(vkstream_s->definition->key.pixel.texture_modes);
-	color = vkstream_target_image(vkstream_s->color);
+	color_target = vkstream_target_get(vkstream_s->color);
+	color = color_target ? color_target->image : NULL;
 	depth = vkstream_target_get(vkstream_s->depth);
 	if (!color || !depth || !depth->image || depth->multisampled || vkstream_s->samples > 1 || vkstream_s->views > 1 ||
 		!xgpu_vulkan_lt2_reflect_glass_ready())
@@ -1205,11 +1251,9 @@ static int glass_trace(const struct draw_input *input)
 			{
 				int water_under = kind == XGPU_RT_REFLECTION_WATER && xgpu_vulkan_pt_on() &&
 					xgpu_vulkan_lt2_water_under_on();
-				int can_in_place = (kind == XGPU_RT_REFLECTION_GLASS || water_under) &&
-					size->samples <= 1 && size->depth_or_layers <= 1 && xgpu_vulkan_image_storage(color);
-				struct xgpu_vulkan_image *screen = can_in_place ? color :
-					((kind == XGPU_RT_REFLECTION_GLASS || water_under) &&
-						size->samples <= 1 && size->depth_or_layers <= 1 ? vkstream_traced_screen(size) : NULL);
+				int screen_mode = DRAW_SCREEN_IN_PLACE;
+				struct xgpu_vulkan_image *screen = (kind == XGPU_RT_REFLECTION_GLASS || water_under) ?
+					draw_compute_screen_acquire(color_target, color, size, rectangle, &screen_mode) : NULL;
 
 				vkstream_coalesced_draw_flush();
 				if (vkstream_pass_trace.active)
@@ -1220,7 +1264,8 @@ static int glass_trace(const struct draw_input *input)
 				none: xgpu_vulkan_lt2_reflect_glass_own; water in pure PT:
 				physical underwater Beer-Lambert absorption + sunlit caustics
 				applied right before water reflections are traced; runs in-place
-				on color when color has STORAGE_BIT to save 2x 4K RGBA16F copies) */
+				on color when color has STORAGE_BIT, or commits via zero-copy
+				target ping-pong swap on full-rect targets without STORAGE_BIT) */
 				if (screen && kind == XGPU_RT_REFLECTION_GLASS)
 				{
 					int32_t one[1][4];
@@ -1228,14 +1273,21 @@ static int glass_trace(const struct draw_input *input)
 					memcpy(one[0], rectangle, sizeof(one[0]));
 					if (xgpu_vulkan_dlss_rr_linear_pending())
 						xgpu_vulkan_dlss_rr_flush_linear(color);
-					if (!can_in_place)
+					if (screen_mode != DRAW_SCREEN_IN_PLACE)
 						xgpu_vulkan_image_copy_rectangle(color, 0, screen, rectangle);
 					light = xgpu_vulkan_lt2_reflect_glass_own_rects(vkstream_glass.layer, (const int32_t (*)[4])one, 1u,
 						viewport, screen);
 					if (light)
 					{
 						own_glass_done = 1;
-						if (!can_in_place)
+						if (screen_mode == DRAW_SCREEN_PING_PONG)
+						{
+							if (vkstream_target_ping_pong_commit(color_target))
+								color = color_target->image;
+							else
+								xgpu_vulkan_image_copy_rectangle(screen, 0, color, rectangle);
+						}
+						else if (screen_mode == DRAW_SCREEN_SCRATCH)
 							xgpu_vulkan_image_copy_rectangle(screen, 0, color, rectangle);
 					}
 					vkstream_refraction.copied_from = NULL;
@@ -1244,12 +1296,30 @@ static int glass_trace(const struct draw_input *input)
 				{
 					struct xgpu_vulkan_image *refract_src = NULL;
 
-					if (!can_in_place)
+					if (screen_mode == DRAW_SCREEN_PING_PONG)
+					{
 						xgpu_vulkan_image_copy_rectangle(color, 0, screen, rectangle);
-					refract_src = refraction_screen_copy_rect(screen, size, rectangle);
+						refract_src = color;
+					}
+					else
+					{
+						if (screen_mode == DRAW_SCREEN_SCRATCH)
+							xgpu_vulkan_image_copy_rectangle(color, 0, screen, rectangle);
+						refract_src = refraction_screen_copy_rect(color, size, rectangle);
+					}
 					light = xgpu_vulkan_lt2_reflect_water_pt(vkstream_glass.layer, rectangle, screen, refract_src);
-					if (light && !can_in_place)
-						xgpu_vulkan_image_copy_rectangle(screen, 0, color, rectangle);
+					if (light)
+					{
+						if (screen_mode == DRAW_SCREEN_PING_PONG)
+						{
+							if (vkstream_target_ping_pong_commit(color_target))
+								color = color_target->image;
+							else
+								xgpu_vulkan_image_copy_rectangle(screen, 0, color, rectangle);
+						}
+						else if (screen_mode == DRAW_SCREEN_SCRATCH)
+							xgpu_vulkan_image_copy_rectangle(screen, 0, color, rectangle);
+					}
 					vkstream_refraction.copied_from = NULL;
 				}
 				else if (kind == XGPU_RT_REFLECTION_WATER)
@@ -1546,20 +1616,29 @@ void vkstream_glass_batch_flush(void)
 {
 	uint32_t count;
 	uint32_t kind = glass_batch.kind;
-	struct xgpu_vulkan_image *color = glass_batch.color_image;
+	struct stream_target *color_target;
+	struct xgpu_vulkan_image *color, *old_color = NULL;
 	struct xgpu_vulkan_image *depth_image = glass_batch.depth_image;
 	struct xgpu_vulkan_image *light = NULL;
 	const struct xgpu_vulkan_image_description *size;
 	struct glass_batch_saved *saved = glass_batch.saved;
 	static const float zero[4];
 	int32_t whole[1][4], batch_rect[4], batch_viewport[4];
-	int keeps_clean, any_layer = 0, own_glass_done = 0;
+	int keeps_clean, any_layer = 0, own_glass_done = 0, target_swapped = 0;
 	uint32_t i;
 
 	pt_camo_batch_flush();
 	count = glass_batch.count;
 	if (!count)
 		return;
+	color_target = vkstream_target_get(glass_batch.color_id);
+	color = color_target && color_target->image ? color_target->image : glass_batch.color_image;
+	if (!color)
+	{
+		glass_batch.count = 0;
+		glass_batch.arena_used = 0;
+		return;
+	}
 	if (vkstream_pending_clear.active)
 		vkstream_pending_clear_flush(1, 1, 0);
 	glass_batch.count = 0;
@@ -1654,14 +1733,10 @@ void vkstream_glass_batch_flush(void)
 		{
 			int water_under = kind == XGPU_RT_REFLECTION_WATER && xgpu_vulkan_pt_on() &&
 				xgpu_vulkan_lt2_water_under_on();
-			int can_in_place = (kind == XGPU_RT_REFLECTION_GLASS || water_under) &&
-				size->samples <= 1 && size->depth_or_layers <= 1 && xgpu_vulkan_image_storage(color);
-			struct xgpu_vulkan_image *screen = can_in_place ? color :
-				((kind == XGPU_RT_REFLECTION_GLASS || water_under) &&
-					size->samples <= 1 && size->depth_or_layers <= 1 ?
-					vkstream_traced_screen(size) : NULL);
+			int screen_mode = DRAW_SCREEN_IN_PLACE;
+			struct xgpu_vulkan_image *screen = NULL;
 			int32_t clusters[GLASS_BATCH_MAX][4];
-			int32_t pad = (screen && kind == XGPU_RT_REFLECTION_GLASS) ? 4 : 16;
+			int32_t pad = (kind == XGPU_RT_REFLECTION_GLASS && size->samples <= 1 && size->depth_or_layers <= 1) ? 4 : 16;
 			uint32_t rect_count = 1u, c;
 
 			if (count > 1u && kind != XGPU_RT_REFLECTION_WATER)
@@ -1680,11 +1755,21 @@ void vkstream_glass_batch_flush(void)
 			if (rect_count == 1u)
 				memcpy(clusters[0], batch_rect, sizeof(clusters[0]));
 
+			if (kind == XGPU_RT_REFLECTION_GLASS || water_under)
+			{
+				const int32_t *full_candidate = water_under ? batch_rect :
+					(rect_count == 1u ? clusters[0] : NULL);
+
+				screen = draw_compute_screen_acquire(color_target, color, size, full_candidate, &screen_mode);
+			}
+
 			if (screen && kind == XGPU_RT_REFLECTION_GLASS)
 			{
 				if (xgpu_vulkan_dlss_rr_linear_pending())
 					xgpu_vulkan_dlss_rr_flush_linear(color);
-				if (!can_in_place)
+				if (screen_mode == DRAW_SCREEN_PING_PONG)
+					xgpu_vulkan_image_copy_rectangle(color, 0, screen, clusters[0]);
+				else if (screen_mode == DRAW_SCREEN_SCRATCH)
 				{
 					for (c = 0; c < rect_count; c++)
 						xgpu_vulkan_image_copy_rectangle(color, 0, screen, clusters[c]);
@@ -1694,7 +1779,18 @@ void vkstream_glass_batch_flush(void)
 				if (light)
 				{
 					own_glass_done = 1;
-					if (!can_in_place)
+					if (screen_mode == DRAW_SCREEN_PING_PONG)
+					{
+						if (vkstream_target_ping_pong_commit(color_target))
+						{
+							old_color = color;
+							color = color_target->image;
+							target_swapped = 1;
+						}
+						else
+							xgpu_vulkan_image_copy_rectangle(screen, 0, color, clusters[0]);
+					}
+					else if (screen_mode == DRAW_SCREEN_SCRATCH)
 					{
 						for (c = 0; c < rect_count; c++)
 							xgpu_vulkan_image_copy_rectangle(screen, 0, color, clusters[c]);
@@ -1706,12 +1802,34 @@ void vkstream_glass_batch_flush(void)
 			{
 				struct xgpu_vulkan_image *refract_src = NULL;
 
-				if (!can_in_place)
+				if (screen_mode == DRAW_SCREEN_PING_PONG)
+				{
 					xgpu_vulkan_image_copy_rectangle(color, 0, screen, batch_rect);
-				refract_src = refraction_screen_copy_rect(screen, size, batch_rect);
+					refract_src = color;
+				}
+				else
+				{
+					if (screen_mode == DRAW_SCREEN_SCRATCH)
+						xgpu_vulkan_image_copy_rectangle(color, 0, screen, batch_rect);
+					refract_src = refraction_screen_copy_rect(color, size, batch_rect);
+				}
 				light = xgpu_vulkan_lt2_reflect_water_pt(vkstream_glass.layer, batch_rect, screen, refract_src);
-				if (light && !can_in_place)
-					xgpu_vulkan_image_copy_rectangle(screen, 0, color, batch_rect);
+				if (light)
+				{
+					if (screen_mode == DRAW_SCREEN_PING_PONG)
+					{
+						if (vkstream_target_ping_pong_commit(color_target))
+						{
+							old_color = color;
+							color = color_target->image;
+							target_swapped = 1;
+						}
+						else
+							xgpu_vulkan_image_copy_rectangle(screen, 0, color, batch_rect);
+					}
+					else if (screen_mode == DRAW_SCREEN_SCRATCH)
+						xgpu_vulkan_image_copy_rectangle(screen, 0, color, batch_rect);
+				}
 				vkstream_refraction.copied_from = NULL;
 			}
 			else if (kind == XGPU_RT_REFLECTION_WATER)
@@ -1796,6 +1914,17 @@ void vkstream_glass_batch_flush(void)
 	memcpy(vkstream_s->textures, saved->textures, sizeof(vkstream_s->textures));
 	vkstream_s->feedback_bound = saved->feedback_bound;
 	vkstream_s->textures_dirty = vkstream_s->textures_serial != saved->textures_serial ? TEXTURES_ALL : saved->textures_dirty;
+	if (target_swapped)
+	{
+		uint32_t s;
+
+		for (s = 0; s < XGPU_VULKAN_TEXTURES; s++)
+		{
+			if (vkstream_s->textures[s].image == old_color)
+				vkstream_s->textures[s].image = color;
+		}
+		vkstream_s->textures_dirty = TEXTURES_ALL;
+	}
 	vkstream_s->textures_serial = saved->textures_serial;
 	vkstream_s->color = saved->color;
 	vkstream_s->depth = saved->depth;
@@ -2772,19 +2901,26 @@ static int pt_camo_cache_blit_take(const struct draw_input *input)
 static void pt_camo_batch_flush(void)
 {
 	uint32_t count = pt_camo_batch.count;
-	struct xgpu_vulkan_image *color = pt_camo_batch.color_image;
+	struct stream_target *color_target = vkstream_target_get(pt_camo_batch.color_id);
+	struct xgpu_vulkan_image *color = color_target && color_target->image ? color_target->image : pt_camo_batch.color_image;
+	struct xgpu_vulkan_image *old_color = NULL;
 	struct xgpu_vulkan_image *depth_image = pt_camo_batch.depth_image;
 	const struct xgpu_vulkan_image_description *size;
 	struct glass_batch_saved *saved = pt_camo_batch.saved;
 	VkShaderModule frag;
 	static const float zero[4];
 	int32_t whole[1][4], batch_rect[4], batch_viewport[4];
-	int keeps_clean, any_layer = 0;
+	int keeps_clean, any_layer = 0, target_swapped = 0;
 	uint32_t i;
 
 	if (!count)
 		return;
 	pt_camo_batch.count = 0;
+	if (!color)
+	{
+		pt_camo_batch.arena_used = 0;
+		return;
+	}
 	if (vkstream_pending_clear.active)
 		vkstream_pending_clear_flush(1, 1, 0);
 	memcpy(batch_rect, pt_camo_batch.rect, sizeof(batch_rect));
@@ -2870,8 +3006,8 @@ static void pt_camo_batch_flush(void)
 
 		if (any_layer)
 		{
-			int can_in_place = size->samples <= 1 && size->depth_or_layers <= 1 && xgpu_vulkan_image_storage(color);
-			struct xgpu_vulkan_image *screen = can_in_place ? color : vkstream_traced_screen(size);
+			int screen_mode = DRAW_SCREEN_IN_PLACE;
+			struct xgpu_vulkan_image *screen;
 			struct xgpu_vulkan_image *bg_src = (pt_camo_batch.bg_image &&
 				pt_camo_batch.bg_image == vkstream_refraction.screen &&
 				pt_camo_batch.bg_target == pt_camo_batch.color_id &&
@@ -2895,27 +3031,49 @@ static void pt_camo_batch_flush(void)
 			if (rect_count == 1u)
 				memcpy(clusters[0], batch_rect, sizeof(clusters[0]));
 
+			screen = draw_compute_screen_acquire(color_target, color, size,
+				rect_count == 1u ? clusters[0] : NULL, &screen_mode);
 			if (screen)
 			{
 				if (xgpu_vulkan_dlss_rr_linear_pending())
 					xgpu_vulkan_dlss_rr_flush_linear(color);
-				if (!can_in_place)
+				if (screen_mode == DRAW_SCREEN_PING_PONG)
 				{
-					for (c = 0; c < rect_count; c++)
-						xgpu_vulkan_image_copy_rectangle(color, 0, screen, clusters[c]);
+					xgpu_vulkan_image_copy_rectangle(color, 0, screen, clusters[0]);
+					if (!bg_src)
+						bg_src = color;
 				}
-				if (!bg_src)
-					bg_src = refraction_screen_copy_rect(screen, size, batch_rect);
+				else
+				{
+					if (screen_mode == DRAW_SCREEN_SCRATCH)
+					{
+						for (c = 0; c < rect_count; c++)
+							xgpu_vulkan_image_copy_rectangle(color, 0, screen, clusters[c]);
+					}
+					if (!bg_src)
+						bg_src = refraction_screen_copy_rect(color, size, batch_rect);
+				}
 				if (xgpu_vulkan_lt2_pt_camo_rects(vkstream_glass.layer, (const int32_t (*)[4])clusters,
 					rect_count, batch_viewport, screen, bg_src))
 				{
-					if (!can_in_place)
+					if (screen_mode == DRAW_SCREEN_PING_PONG)
+					{
+						if (vkstream_target_ping_pong_commit(color_target))
+						{
+							old_color = color;
+							color = color_target->image;
+							target_swapped = 1;
+						}
+						else
+							xgpu_vulkan_image_copy_rectangle(screen, 0, color, clusters[0]);
+					}
+					else if (screen_mode == DRAW_SCREEN_SCRATCH)
 					{
 						for (c = 0; c < rect_count; c++)
 							xgpu_vulkan_image_copy_rectangle(screen, 0, color, clusters[c]);
 					}
-					if (vkstream_target_get(pt_camo_batch.color_id))
-						vkstream_target_get(pt_camo_batch.color_id)->written++;
+					if (color_target)
+						color_target->written++;
 					vkstream_glass.clean = keeps_clean;
 					vkstream_glass.clean_serial = xgpu_vulkan_serial();
 					vkstream_refraction.copied_from = NULL;
@@ -2944,6 +3102,17 @@ static void pt_camo_batch_flush(void)
 	memcpy(vkstream_s->textures, saved->textures, sizeof(vkstream_s->textures));
 	vkstream_s->feedback_bound = saved->feedback_bound;
 	vkstream_s->textures_dirty = vkstream_s->textures_serial != saved->textures_serial ? TEXTURES_ALL : saved->textures_dirty;
+	if (target_swapped)
+	{
+		uint32_t s;
+
+		for (s = 0; s < XGPU_VULKAN_TEXTURES; s++)
+		{
+			if (vkstream_s->textures[s].image == old_color)
+				vkstream_s->textures[s].image = color;
+		}
+		vkstream_s->textures_dirty = TEXTURES_ALL;
+	}
 	vkstream_s->textures_serial = saved->textures_serial;
 	vkstream_s->color = saved->color;
 	vkstream_s->depth = saved->depth;
@@ -3602,6 +3771,7 @@ transparents begin: the glass over what the view has drawn, in the
 window's colour, before the transparents in front of it are drawn over it */
 void vkstream_traced_glass(void)
 {
+	struct stream_target *color_target;
 	struct xgpu_vulkan_image *color;
 	const struct xgpu_vulkan_image_description *size;
 	int32_t rectangle[4];
@@ -3613,15 +3783,27 @@ void vkstream_traced_glass(void)
 	if (vkstream_s->preparing || !xgpu_vulkan_lt_mode() || !vkstream_s->capabilities.ray_queries || vkstream_s->samples > 1 ||
 		vkstream_s->views > 1 || !xgpu_vulkan_lt2_reflect_glass_ready() || !xgpu_vulkan_rt_glass_count())
 		return;
-	color = vkstream_target_image(vkstream_s->color);
+	color_target = vkstream_target_get(vkstream_s->color);
+	color = color_target ? color_target->image : NULL;
 	if (!color)
 		return;
 	size = xgpu_vulkan_image_description(color);
 	if (size->samples > 1 || size->depth_or_layers > 1)
 		return;
+	/* (the pre-pass's window corners, within the window) */
+	for (axis = 0; axis < 2; axis++)
 	{
-		int can_in_place = xgpu_vulkan_image_storage(color);
-		struct xgpu_vulkan_image *screen = can_in_place ? color : vkstream_traced_screen(size);
+		int32_t extent = (int32_t)(axis ? size->height : size->width);
+
+		rectangle[axis] = vkstream_glass.corners[axis] < 0 ? 0 : vkstream_glass.corners[axis] > extent ? extent : vkstream_glass.corners[axis];
+		rectangle[axis + 2] = vkstream_glass.corners[axis + 2] < rectangle[axis] ? rectangle[axis] :
+			vkstream_glass.corners[axis + 2] > extent ? extent : vkstream_glass.corners[axis + 2];
+	}
+	if (rectangle[2] <= rectangle[0] || rectangle[3] <= rectangle[1])
+		return;
+	{
+		int screen_mode = DRAW_SCREEN_IN_PLACE;
+		struct xgpu_vulkan_image *screen = draw_compute_screen_acquire(color_target, color, size, rectangle, &screen_mode);
 
 		if (!screen)
 		{
@@ -3631,27 +3813,21 @@ void vkstream_traced_glass(void)
 			vkstream_traced.said = 1;
 			return;
 		}
-		/* (the pre-pass's window corners, within the window) */
-		for (axis = 0; axis < 2; axis++)
-		{
-			int32_t extent = (int32_t)(axis ? size->height : size->width);
-
-			rectangle[axis] = vkstream_glass.corners[axis] < 0 ? 0 : vkstream_glass.corners[axis] > extent ? extent : vkstream_glass.corners[axis];
-			rectangle[axis + 2] = vkstream_glass.corners[axis + 2] < rectangle[axis] ? rectangle[axis] :
-				vkstream_glass.corners[axis + 2] > extent ? extent : vkstream_glass.corners[axis + 2];
-		}
-		if (rectangle[2] <= rectangle[0] || rectangle[3] <= rectangle[1])
-			return;
 		vkstream_coalesced_draw_flush();
 		if (vkstream_pending_clear.active && vkstream_pending_clear.color_image == color)
 			vkstream_pending_clear_flush(1, 0, 0);
 		if (xgpu_vulkan_dlss_rr_linear_pending())
 			xgpu_vulkan_dlss_rr_flush_linear(color);
-		if (!can_in_place)
+		if (screen_mode != DRAW_SCREEN_IN_PLACE)
 			xgpu_vulkan_image_copy_rectangle(color, 0, screen, rectangle);
 		if (xgpu_vulkan_lt2_reflect_traced_glass(screen, rectangle, vkstream_glass.corners))
 		{
-			if (!can_in_place)
+			if (screen_mode == DRAW_SCREEN_PING_PONG)
+			{
+				if (!vkstream_target_ping_pong_commit(color_target))
+					xgpu_vulkan_image_copy_rectangle(screen, 0, color, rectangle);
+			}
+			else if (screen_mode == DRAW_SCREEN_SCRATCH)
 				xgpu_vulkan_image_copy_rectangle(screen, 0, color, rectangle);
 			vkstream_refraction.copied_from = NULL;
 			if (vkstream_traced.said != 2)

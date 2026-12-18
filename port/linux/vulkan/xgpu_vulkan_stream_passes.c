@@ -1337,12 +1337,28 @@ void vkstream_cmd_motion(void *context, const struct xgpu_stream_motion *record)
 					xgpu_vulkan_lt2_sun_flare(target->image, full_rect);
 				else
 				{
-					struct xgpu_vulkan_image *scratch = vkstream_traced_screen(desc);
-					if (scratch)
+					struct xgpu_vulkan_image *dst = vkstream_target_can_ping_pong(target, full_rect, 1) ?
+						vkstream_target_ping_pong_acquire(target) : NULL;
+
+					if (dst && xgpu_vulkan_image_storage(dst))
 					{
-						xgpu_vulkan_image_copy_rectangle(target->image, 0, scratch, full_rect);
-						if (xgpu_vulkan_lt2_sun_flare(scratch, full_rect))
-							xgpu_vulkan_image_copy_rectangle(scratch, 0, target->image, full_rect);
+						xgpu_vulkan_image_copy_rectangle(target->image, 0, dst, full_rect);
+						if (xgpu_vulkan_lt2_sun_flare(dst, full_rect))
+						{
+							if (!vkstream_target_ping_pong_commit(target))
+								xgpu_vulkan_image_copy_rectangle(dst, 0, target->image, full_rect);
+						}
+					}
+					else
+					{
+						struct xgpu_vulkan_image *scratch = vkstream_traced_screen(desc);
+
+						if (scratch)
+						{
+							xgpu_vulkan_image_copy_rectangle(target->image, 0, scratch, full_rect);
+							if (xgpu_vulkan_lt2_sun_flare(scratch, full_rect))
+								xgpu_vulkan_image_copy_rectangle(scratch, 0, target->image, full_rect);
+						}
 					}
 				}
 				xgpu_vulkan_dlss_rr_flush_linear(target->image);

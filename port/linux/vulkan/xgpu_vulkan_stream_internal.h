@@ -127,6 +127,11 @@ pre-pass, and the frame's last pass (its composition, encoding, present) */
 struct stream_target
 {
 	struct xgpu_vulkan_image *image;
+	/* Lazy format/extent/usage/sample-matched sibling image for zero-copy
+	full-rect ping-pong swaps (vkstream_target_ping_pong_acquire /
+	vkstream_target_ping_pong_commit), destroyed cleanly on target deletion,
+	recreation, or borrow. */
+	struct xgpu_vulkan_image *ping_pong;
 	/* its multisampled attachment (samples > 1), drawn into since it was
 	last resolved into image, or last resolved with its samples kept
 	(target_resolve_kept: image the mean of their codes, not of their
@@ -418,6 +423,9 @@ struct vkstream_state
 	/* the depth targets' copies made for the draws that sample them
 	(target_depth_sampled), for the statistics */
 	uint32_t depth_copies;
+	/* Wave 23A: zero-copy stream_target ping-pong swaps (HALO_VULKAN_ZERO_COPY_SWAP, default 1) */
+	uint32_t target_swaps;
+	uint64_t target_swaps_total;
 	/* display.ambient_occlusion "world": each pipeline's definition as last
 	bound, and its stand-in (0 none: PIPELINE_STAND_IN), which draws until
 	its own is made (prepared only where its own cannot be); the pipelines whose
@@ -983,7 +991,7 @@ struct vkstream_pt_pass_trace_state
 	uint32_t target_frame, frame_count;
 	struct xgpu_vulkan_statistics frame_start, last;
 	uint32_t deferred_clears, discarded_clears, sky_clears_saved;
-	uint32_t glass_passes_skipped, depth_snap_swaps, prepass_mrt_clears_saved;
+	uint32_t glass_passes_skipped, depth_snap_swaps, prepass_mrt_clears_saved, target_swaps;
 	uint32_t camo_blits_skipped, camo_pt_draws, shield_pt_draws;
 	uint32_t count;
 	struct
@@ -1043,6 +1051,12 @@ extern struct xgpu_dynamic_lights_block vkstream_lights_block;
 /* ---------- xgpu_vulkan_stream.c (core targets, textures, depth copies) */
 
 int vkstream_draw_coalesce_enabled(void);
+int vkstream_zero_copy_swap_enabled(void);
+int vkstream_target_rect_full(const struct stream_target *target, const int32_t rect[4]);
+int vkstream_target_can_ping_pong(const struct stream_target *target, const int32_t rect[4], int allow_pt_linear);
+struct xgpu_vulkan_image *vkstream_target_ping_pong_acquire(struct stream_target *target);
+int vkstream_target_swap(struct stream_target *target, struct xgpu_vulkan_image *new_image);
+int vkstream_target_ping_pong_commit(struct stream_target *target);
 void *vkstream_stream_upload(uint32_t size, uint32_t alignment, struct xgpu_vulkan_range *range);
 struct xgpu_vulkan_image *vkstream_target_image(uint32_t number);
 void vkstream_pending_clear_flush(int do_color, int do_depth, int on_current_targets);

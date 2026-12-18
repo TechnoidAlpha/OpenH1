@@ -173,6 +173,19 @@ int vkstream_draw_coalesce_enabled(void)
 	return enabled;
 }
 
+int vkstream_zero_copy_swap_enabled(void)
+{
+	static int enabled = -1;
+
+	if (enabled < 0)
+	{
+		const char *env = getenv("HALO_VULKAN_ZERO_COPY_SWAP");
+
+		enabled = !env || !*env || strcmp(env, "0") != 0;
+	}
+	return enabled;
+}
+
 static void coalesced_draw_flush(void)
 {
 	if (!vkstream_coalesced.active)
@@ -204,6 +217,146 @@ struct xgpu_vulkan_image *vkstream_target_image(uint32_t number)
 	struct stream_target *target = target_get(number);
 
 	return target ? target->image : NULL;
+}
+
+/* ---------- first-class zero-copy stream_target ping-pong primitive */
+
+int vkstream_target_rect_full(const struct stream_target *target, const int32_t rect[4])
+{
+	if (!target || !target->image || !rect)
+		return 0;
+	return rect[0] <= 0 && rect[1] <= 0 &&
+		rect[2] >= (int32_t)target->width && rect[3] >= (int32_t)target->height;
+}
+
+int vkstream_target_can_ping_pong(const struct stream_target *target, const int32_t rect[4], int allow_pt_linear)
+{
+	const struct xgpu_vulkan_image_description *desc;
+
+	if (!vkstream_zero_copy_swap_enabled() || !target || !target->image)
+		return 0;
+	if (target->borrowed || target->depth || target->multisampled || target->samples > 1 || target->layers > 1)
+		return 0;
+	if (!target->width || !target->height)
+		return 0;
+	if (target->pt_linear && !allow_pt_linear)
+		return 0;
+	if (rect && !vkstream_target_rect_full(target, rect))
+		return 0;
+	desc = xgpu_vulkan_image_description(target->image);
+	if (!desc || desc->type != XGPU_VULKAN_IMAGE_2D || desc->samples > 1 || desc->depth_or_layers > 1)
+		return 0;
+	return 1;
+}
+
+struct xgpu_vulkan_image *vkstream_target_ping_pong_acquire(struct stream_target *target)
+{
+	const struct xgpu_vulkan_image_description *src;
+	struct xgpu_vulkan_image_description desc;
+
+	if (!vkstream_target_can_ping_pong(target, NULL, 1))
+		return NULL;
+	src = xgpu_vulkan_image_description(target->image);
+	if (!src || !src->width || !src->height)
+		return NULL;
+	desc = *src;
+	/* Match all target capabilities and add STORAGE_BIT (when supported by format)
+	   so swapped-in targets can run subsequent compute passes directly in place. */
+	desc.usage |= XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET | XGPU_VULKAN_USAGE_COMPUTE;
+	if (target->ping_pong)
+	{
+		const struct xgpu_vulkan_image_description *pp = xgpu_vulkan_image_description(target->ping_pong);
+
+		if (!pp || pp->type != desc.type || pp->format != desc.format ||
+			pp->width != desc.width || pp->height != desc.height ||
+			pp->depth_or_layers != desc.depth_or_layers || pp->levels != desc.levels ||
+			pp->samples != desc.samples || pp->usage != desc.usage)
+		{
+			xgpu_vulkan_image_destroy(target->ping_pong);
+			target->ping_pong = NULL;
+		}
+	}
+	if (!target->ping_pong)
+		target->ping_pong = xgpu_vulkan_image_create(&desc);
+	return target->ping_pong;
+}
+
+static void target_image_replaced(struct stream_target *target, struct xgpu_vulkan_image *old_image,
+	struct xgpu_vulkan_image *new_image)
+{
+	uint32_t s;
+
+	if (!old_image || old_image == new_image)
+		return;
+	if (stream.bound_color == old_image)
+	{
+		stream.bound_color = new_image;
+		stream.bound_mode = -1;
+	}
+	for (s = 0; s < XGPU_VULKAN_TEXTURES; s++)
+	{
+		if (stream.textures[s].image == old_image)
+			stream.textures[s].image = new_image;
+	}
+	stream.textures_dirty = TEXTURES_ALL;
+	if (stream.feedback_target && target_get(stream.feedback_target) == target)
+		stream.feedback_target = 0;
+	if (vkstream_pending_clear.active && vkstream_pending_clear.color_image == old_image)
+		vkstream_pending_clear.color_image = new_image;
+	if (vkstream_refraction.copied_from == old_image)
+		vkstream_refraction.copied_from = NULL;
+	if (vkstream_motion.drawn_target_image == old_image)
+	{
+		vkstream_motion.drawn_target_image = new_image;
+		if (vkstream_motion.drawn_written && vkstream_motion.drawn)
+			xgpu_vulkan_set_motion_target(vkstream_motion.drawn, new_image);
+	}
+	if (decal.color == old_image)
+		decal.color = new_image;
+	if (material.pt_snap.color_image == old_image)
+		material.pt_snap.color_image = new_image;
+}
+
+int vkstream_target_swap(struct stream_target *target, struct xgpu_vulkan_image *new_image)
+{
+	struct xgpu_vulkan_image *old_image;
+	const struct xgpu_vulkan_image_description *old_desc, *new_desc;
+
+	if (!vkstream_target_can_ping_pong(target, NULL, 1) || !new_image)
+		return 0;
+	if (new_image == target->image)
+		return 1;
+	old_image = target->image;
+	old_desc = xgpu_vulkan_image_description(old_image);
+	new_desc = xgpu_vulkan_image_description(new_image);
+	if (!old_desc || !new_desc || new_desc->type != XGPU_VULKAN_IMAGE_2D ||
+		new_desc->format != old_desc->format || new_desc->width != target->width ||
+		new_desc->height != target->height || new_desc->samples > 1 ||
+		new_desc->depth_or_layers > 1)
+		return 0;
+	coalesced_draw_flush();
+	if (target->ping_pong == new_image)
+		target->ping_pong = old_image;
+	else
+	{
+		xgpu_vulkan_image_destroy(target->ping_pong);
+		target->ping_pong = old_image;
+	}
+	target->image = new_image;
+	target->written++;
+	target_image_replaced(target, old_image, new_image);
+	stream.target_swaps++;
+	stream.target_swaps_total++;
+	if (vkstream_pass_trace.active)
+		vkstream_pass_trace.target_swaps++;
+	return 1;
+}
+
+int vkstream_target_ping_pong_commit(struct stream_target *target)
+{
+	if (!target || !target->ping_pong)
+		return 0;
+	return vkstream_target_swap(target, target->ping_pong);
 }
 
 
@@ -299,6 +452,7 @@ static void pt_pass_trace_begin_frame(void)
 		vkstream_pass_trace.glass_passes_skipped = 0;
 		vkstream_pass_trace.depth_snap_swaps = 0;
 		vkstream_pass_trace.prepass_mrt_clears_saved = 0;
+		vkstream_pass_trace.target_swaps = 0;
 		vkstream_pass_trace.active = 1;
 	}
 }
@@ -354,7 +508,7 @@ static void pt_pass_trace_end_frame(void)
 	host_logf(HOST_LOG_INFO,
 		"vulkan: pt_pass_trace frame=%u (primary_mode=%d pt_native=%d): "
 		"passes=%u draws=%u clears=%u loads=%u att_clears=%u "
-		"[opt: deferred_clr=%u discarded_clr=%u sky_clr_fused=%u glass_p3_skip=%u depth_swap=%u prepass_mrt_skip=%u]",
+		"[opt: deferred_clr=%u discarded_clr=%u sky_clr_fused=%u glass_p3_skip=%u depth_swap=%u prepass_mrt_skip=%u target_swap=%u]",
 		vkstream_pass_trace.frame_count, xgpu_vulkan_lt2_primary_mode(), vkstream_prepass.pt_native,
 		end.passes - vkstream_pass_trace.frame_start.passes,
 		end.draws - vkstream_pass_trace.frame_start.draws,
@@ -363,7 +517,8 @@ static void pt_pass_trace_end_frame(void)
 		end.attachment_clears - vkstream_pass_trace.frame_start.attachment_clears,
 		vkstream_pass_trace.deferred_clears, vkstream_pass_trace.discarded_clears,
 		vkstream_pass_trace.sky_clears_saved, vkstream_pass_trace.glass_passes_skipped,
-		vkstream_pass_trace.depth_snap_swaps, vkstream_pass_trace.prepass_mrt_clears_saved);
+		vkstream_pass_trace.depth_snap_swaps, vkstream_pass_trace.prepass_mrt_clears_saved,
+		vkstream_pass_trace.target_swaps);
 	for (i = 0; i < vkstream_pass_trace.count; i++)
 	{
 		host_logf(HOST_LOG_INFO,
@@ -909,6 +1064,7 @@ static void target_forget(uint32_t number)
 	}
 	if (!target->borrowed)
 		xgpu_vulkan_image_destroy(target->image);
+	xgpu_vulkan_image_destroy(target->ping_pong);
 	xgpu_vulkan_image_destroy(target->multisampled);
 	xgpu_vulkan_image_destroy(target->depth_copy);
 	free(target);
@@ -1129,6 +1285,11 @@ void xgpu_vulkan_stream_set_vr_target(uint32_t number, struct xgpu_vulkan_image 
 			xgpu_vulkan_image_destroy(target->image);
 		target->image = image;
 	}
+	if (target->ping_pong)
+	{
+		xgpu_vulkan_image_destroy(target->ping_pong);
+		target->ping_pong = NULL;
+	}
 	target->borrowed = 1;
 	target->width = description->width;
 	target->height = description->height;
@@ -1179,6 +1340,11 @@ static void stream_target_multisample(void *context, const struct xgpu_stream_ta
 	front end changes it between frames, which clear the screen's targets
 	before they draw) */
 	target_resolve(target);
+	if (samples > 0 && target->ping_pong)
+	{
+		xgpu_vulkan_image_destroy(target->ping_pong);
+		target->ping_pong = NULL;
+	}
 	xgpu_vulkan_image_destroy(target->multisampled);
 	target->multisampled = samples ? target_image_make(target, samples) : NULL;
 	target->samples = target->multisampled ? samples : 0;
@@ -2430,12 +2596,12 @@ static struct xgpu_vulkan_image **target_movable(struct stream_target *target)
 	return target->borrowed ? NULL : &target->image;
 }
 
-/* after a post pass: where the target's image is another than it was, the
-textures looked up again */
-static void target_moved(const struct stream_target *target, const struct xgpu_vulkan_image *was)
+/* after a post pass: where the target's image is another than it was, refresh
+all cached stream image pointers and texture bindings coherently */
+static void target_moved(struct stream_target *target, struct xgpu_vulkan_image *was)
 {
-	if (target->image != was)
-		stream.textures_dirty = TEXTURES_ALL;
+	if (target && target->image != was)
+		target_image_replaced(target, was, target->image);
 }
 
 static void stream_anti_aliasing_prepare(void *context, uint32_t smaa)
@@ -2985,13 +3151,31 @@ static void stream_tone_map(void *context, const struct xgpu_stream_tone_map *re
 				xgpu_vulkan_lt2_sun_flare_hdr(color_image, record->corners, tm_hdr, paper_nits, &sun_tone_mapped);
 			else
 			{
-				const struct xgpu_vulkan_image_description *desc = xgpu_vulkan_image_description(color_image);
-				struct xgpu_vulkan_image *scratch = vkstream_traced_screen(desc);
-				if (scratch)
+				struct xgpu_vulkan_image *dst = vkstream_target_can_ping_pong(target, record->corners, 1) ?
+					vkstream_target_ping_pong_acquire(target) : NULL;
+
+				if (dst && xgpu_vulkan_image_storage(dst))
 				{
-					xgpu_vulkan_image_copy_rectangle(color_image, 0, scratch, record->corners);
-					if (xgpu_vulkan_lt2_sun_flare_hdr(scratch, record->corners, tm_hdr, paper_nits, &sun_tone_mapped))
-						xgpu_vulkan_image_copy_rectangle(scratch, 0, color_image, record->corners);
+					xgpu_vulkan_image_copy_rectangle(color_image, 0, dst, record->corners);
+					if (xgpu_vulkan_lt2_sun_flare_hdr(dst, record->corners, tm_hdr, paper_nits, &sun_tone_mapped))
+					{
+						if (vkstream_target_ping_pong_commit(target))
+							color_image = target->image;
+						else
+							xgpu_vulkan_image_copy_rectangle(dst, 0, color_image, record->corners);
+					}
+				}
+				else
+				{
+					const struct xgpu_vulkan_image_description *desc = xgpu_vulkan_image_description(color_image);
+					struct xgpu_vulkan_image *scratch = vkstream_traced_screen(desc);
+
+					if (scratch)
+					{
+						xgpu_vulkan_image_copy_rectangle(color_image, 0, scratch, record->corners);
+						if (xgpu_vulkan_lt2_sun_flare_hdr(scratch, record->corners, tm_hdr, paper_nits, &sun_tone_mapped))
+							xgpu_vulkan_image_copy_rectangle(scratch, 0, color_image, record->corners);
+					}
 				}
 			}
 		}
@@ -3256,9 +3440,10 @@ static void stream_frame_end(void *context)
 				textures.thickness_landing_seconds * 1000.0,
 				statistics.gpu_frames ? statistics.gpu_milliseconds / statistics.gpu_frames : 0.0,
 				statistics.frames_timed ? statistics.frame_seconds * 1000.0 / statistics.frames_timed : 0.0);
-			host_logf(HOST_LOG_INFO, "vulkan: %u frames: %u depth copies for the draws that sample it", 600u,
-				stream.depth_copies);
+			host_logf(HOST_LOG_INFO, "vulkan: %u frames: %u depth copies for the draws that sample it; zero-copy target swaps: %u (%llu total)",
+				600u, stream.depth_copies, stream.target_swaps, (unsigned long long)stream.target_swaps_total);
 			stream.depth_copies = 0;
+			stream.target_swaps = 0;
 		}
 	}
 	/* (each stage's texture looked for at least once a frame, so that the
@@ -3280,6 +3465,7 @@ static void stream_open(void *context, void *ring, uint32_t ring_size, volatile 
 	memset(&vkstream_pending_clear, 0, sizeof(vkstream_pending_clear));
 	pt_pass_trace_reset_map();
 	stream.bound_mode = -1;
+	stream.target_swaps = 0;
 	vkstream_refraction.copied_from = NULL;
 	vkstream_prepass.prev_world_camera_valid = 0;
 	stream.ring = ring;
