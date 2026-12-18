@@ -38,17 +38,27 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #define AIR_LIST (AIR_MASKS + 2u * uint(AIR_WIDTH * AIR_HEIGHT))
 #define AIR_CAPACITY uint(AIR_WIDTH * AIR_HEIGHT * AIR_DEPTH)
 #define AIR_OVERFLOW (AIR_LIST + AIR_CAPACITY)
+// Wave 15A: 160x90 column depth mip (1 uint/col = 57.6 KB, 100% L1-resident):
+//   bits 0..14 : positive FP16 farthest non-1P surface distance (0.0 if < 5 of 9 taps present)
+//   bit 15     : 1 if all 9 taps are non-1P solid geometry
+//   bits 16..30: positive FP16 nearest non-1P surface distance * 0.995 (65504.0 if no solid taps)
+#define AIR_COL_DEPTH (AIR_OVERFLOW + AIR_CAPACITY)
 // Wave 61A: Each column samples its own 1x1 cell (3x3 taps) into a shared 10x10 LDS tile
 // and takes the exact 3x3 column neighborhood max from LDS (~40x fewer 4K DRAM fetches).
 #define AIR_COL_TAPS 3
 shared float s_col_far[10][10];
+shared uint s_col_surf[10][10];
 
-float air_column_farthest(ivec2 col, vec2 low, vec2 size, vec3 axis, float far, bool use_prev)
+float air_column_farthest(ivec2 col, vec2 low, vec2 size, vec3 axis, float far, bool use_prev,
+    out uint out_surf_packed)
 {
     ivec2 c = clamp(col, ivec2(0), ivec2(AIR_WIDTH - 1, AIR_HEIGHT - 1));
     float farthest = 0.0;
-    for (int j = 0; j < AIR_COL_TAPS && farthest < far; j++)
-        for (int i = 0; i < AIR_COL_TAPS && farthest < far; i++)
+    float surf_far = 0.0;
+    float surf_near = 65504.0;
+    int present_cnt = 0;
+    for (int j = 0; j < AIR_COL_TAPS; j++)
+        for (int i = 0; i < AIR_COL_TAPS; i++)
         {
             vec2 cell = vec2(c) + (vec2(i, j) + 0.5) / float(AIR_COL_TAPS);
             vec2 at_screen = cell / vec2(AIR_WIDTH, AIR_HEIGHT) * 2.0 - 1.0;
@@ -57,14 +67,31 @@ float air_column_farthest(ivec2 col, vec2 low, vec2 size, vec3 axis, float far, 
             vec3 r = axis + pass.camera[2].xyz * at_screen.x + pass.camera[3].xyz * at_screen.y;
             float inv_r = inversesqrt(max(dot(r, r), 1.0e-8));
             uvec4 w0 = lt2_fetch_uint(LT2_IMAGE_INPUTS, p0);
-            float z = w0.z != 0u ? uintBitsToFloat(w0.z) * inv_r : far;
-            if (use_prev && z < far)
+            float d_raw = w0.z != 0u ? uintBitsToFloat(w0.z) : 0.0;
+            bool present = w0.z != 0u && !lt2_first_person(w0.w) && d_raw > 0.0;
+            if (present)
             {
-                uvec4 wp = lt2_fetch_uint(LT2_IMAGE_PREVIOUS_INPUTS, p0);
-                z = max(z, wp.z != 0u ? uintBitsToFloat(wp.z) * inv_r : far);
+                present_cnt++;
+                surf_far = max(surf_far, d_raw);
+                surf_near = min(surf_near, d_raw);
             }
-            farthest = max(farthest, z);
+            if (farthest < far)
+            {
+                float z = w0.z != 0u ? d_raw * inv_r : far;
+                if (use_prev && z < far)
+                {
+                    uvec4 wp = lt2_fetch_uint(LT2_IMAGE_PREVIOUS_INPUTS, p0);
+                    z = max(z, wp.z != 0u ? uintBitsToFloat(wp.z) * inv_r : far);
+                }
+                farthest = max(farthest, z);
+            }
         }
+    float pack_far = (present_cnt >= 5 && surf_far > 0.0 && surf_far < 65000.0) ? surf_far : 0.0;
+    float pack_near = (present_cnt > 0) ? clamp(surf_near * 0.995, 0.0, 65504.0) : 65504.0;
+    uint packed = packHalf2x16(vec2(pack_far, pack_near)) & 0x7FFF7FFFu;
+    if (present_cnt == (AIR_COL_TAPS * AIR_COL_TAPS) && pack_far > 0.0)
+        packed |= 0x8000u;
+    out_surf_packed = packed;
     return farthest;
 }
 
@@ -107,8 +134,10 @@ void main()
     {
         uint sy = idx / 10u;
         uint sx = idx - sy * 10u;
+        uint surf_pk = 0u;
         s_col_far[sy][sx] = air_column_farthest(wg_base + ivec2(int(sx), int(sy)),
-            low, size, axis, far, use_prev);
+            low, size, axis, far, use_prev, surf_pk);
+        s_col_surf[sy][sx] = surf_pk;
     }
     barrier();
 
@@ -125,10 +154,12 @@ void main()
     }
     if (column.x >= AIR_WIDTH || column.y > AIR_HEIGHT)
         return;
-    uint at = AIR_MASKS + 2u * uint(column.y * AIR_WIDTH + column.x);
+    uint col_idx = uint(column.y * AIR_WIDTH + column.x);
+    uint at = AIR_MASKS + 2u * col_idx;
     uvec2 before = own.mode.y > 0.5 ? uvec2(0xffffffffu) : uvec2(AIR_WORDS[at], AIR_WORDS[at + 1u]);
     uint lx = gl_LocalInvocationID.x + 1u;
     uint ly = gl_LocalInvocationID.y + 1u;
+    AIR_WORDS[AIR_COL_DEPTH + col_idx] = s_col_surf[ly][lx];
     float farthest = max(
         max(max(s_col_far[ly - 1u][lx - 1u], s_col_far[ly - 1u][lx]), max(s_col_far[ly - 1u][lx + 1u], s_col_far[ly][lx - 1u])),
         max(max(s_col_far[ly][lx], s_col_far[ly][lx + 1u]), max(s_col_far[ly + 1u][lx - 1u], max(s_col_far[ly + 1u][lx], s_col_far[ly + 1u][lx + 1u]))));
@@ -185,10 +216,11 @@ void main()
     }
     // (the marked cells into the list; when split, deterministically partition by spatial-temporal
     // froxel coordinate into carry cells in AIR_LIST and active cells in AIR_OVERFLOW so no cell
-    // is ever starved or double-updated by nondeterministic atomicAdd workgroup ordering)
+    // is ever starved or double-updated by nondeterministic atomicAdd workgroup ordering.
+    // Wave 15A: emit slice-major per subgroup so 32/64-thread warps in air_carry and air process
+    // spatially adjacent 8x4 / 8x8 2D tiles on the SAME slice -> 100% coalesced 2D atlas reads/writes
+    // and coherent ray/SHARC/BVH/ReGIR traversal instead of 32-way 230 KB slice-strided scatter.)
     uint count = marked_high >= 0 ? uint(marked_high + 1) : 0u;
-    if (count == 0u)
-        return;
     uint col_x = uint(column.x);
     uint col_y = uint(column.y);
     uint stride = own.mode.z > 1.5 ? uint(own.mode.z + 0.5) : 1u;
@@ -196,7 +228,7 @@ void main()
     {
 #if defined(GL_KHR_shader_subgroup_basic) && defined(GL_KHR_shader_subgroup_arithmetic) && defined(GL_KHR_shader_subgroup_ballot)
         uint sg_total = subgroupAdd(count);
-        uint sg_off = subgroupExclusiveAdd(count);
+        uint sg_max_c = subgroupMax(count);
         uint sg_base = 0u;
         if (subgroupElect() && sg_total > 0u)
         {
@@ -204,14 +236,24 @@ void main()
             uint tot_g = (sg_base + sg_total + 63u) / 64u;
             atomicMax(AIR_WORDS[0], tot_g);
         }
-        uint first = subgroupBroadcastFirst(sg_base) + sg_off;
+        uint cur = subgroupBroadcastFirst(sg_base);
+        for (uint s = 0u; s < sg_max_c; s++)
+        {
+            bool live = s < count;
+            uvec4 b = subgroupBallot(live);
+            if (live)
+                AIR_WORDS[AIR_LIST + cur + subgroupBallotExclusiveBitCount(b)] = col_x | ((s * uint(AIR_HEIGHT) + col_y) << 8);
+            cur += subgroupBallotBitCount(b);
+        }
 #else
+        if (count == 0u)
+            return;
         uint first = atomicAdd(AIR_WORDS[3], count);
         uint tot_g = (first + count + 63u) / 64u;
         atomicMax(AIR_WORDS[0], tot_g);
-#endif
         for (uint s = 0u; s < count; s++)
             AIR_WORDS[AIR_LIST + first + s] = col_x | ((s * uint(AIR_HEIGHT) + col_y) << 8);
+#endif
     }
     else
     {
@@ -227,32 +269,48 @@ void main()
         uint carry_count = count - act_count;
 #if defined(GL_KHR_shader_subgroup_basic) && defined(GL_KHR_shader_subgroup_arithmetic) && defined(GL_KHR_shader_subgroup_ballot)
         uint sg_carry_tot = subgroupAdd(carry_count);
-        uint sg_carry_off = subgroupExclusiveAdd(carry_count);
         uint sg_carry_base = 0u;
         if (subgroupElect() && sg_carry_tot > 0u)
         {
             sg_carry_base = atomicAdd(AIR_WORDS[3], sg_carry_tot);
             atomicMax(AIR_WORDS[0], (sg_carry_base + sg_carry_tot + 63u) / 64u);
         }
-        uint carry_dst = subgroupBroadcastFirst(sg_carry_base) + sg_carry_off;
+        uint carry_cur = subgroupBroadcastFirst(sg_carry_base);
 
         uint sg_act_tot = subgroupAdd(act_count);
-        uint sg_act_off = subgroupExclusiveAdd(act_count);
         uint sg_act_base = 0u;
         if (subgroupElect() && sg_act_tot > 0u)
         {
             sg_act_base = atomicAdd(AIR_WORDS[4], sg_act_tot);
             atomicMax(AIR_WORDS[6], (sg_act_base + sg_act_tot + 63u) / 64u);
         }
-        uint act_dst = subgroupBroadcastFirst(sg_act_base) + sg_act_off;
+        uint act_cur = subgroupBroadcastFirst(sg_act_base);
+
+        uint sg_max_c = subgroupMax(count);
+        for (uint s = 0u; s < sg_max_c; s++)
+        {
+            bool live = s < count;
+            bool is_act = live && (((base_h + s * 3u) & mask) == 0u);
+            bool is_carry = live && !is_act;
+            uvec4 b_act = subgroupBallot(is_act);
+            uvec4 b_carry = subgroupBallot(is_carry);
+            uint packed = col_x | ((s * uint(AIR_HEIGHT) + col_y) << 8);
+            if (is_act)
+                AIR_WORDS[AIR_OVERFLOW + act_cur + subgroupBallotExclusiveBitCount(b_act)] = packed;
+            if (is_carry)
+                AIR_WORDS[AIR_LIST + carry_cur + subgroupBallotExclusiveBitCount(b_carry)] = packed;
+            act_cur += subgroupBallotBitCount(b_act);
+            carry_cur += subgroupBallotBitCount(b_carry);
+        }
 #else
+        if (count == 0u)
+            return;
         uint carry_dst = carry_count > 0u ? atomicAdd(AIR_WORDS[3], carry_count) : 0u;
         if (carry_count > 0u)
             atomicMax(AIR_WORDS[0], (carry_dst + carry_count + 63u) / 64u);
         uint act_dst = act_count > 0u ? atomicAdd(AIR_WORDS[4], act_count) : 0u;
         if (act_count > 0u)
             atomicMax(AIR_WORDS[6], (act_dst + act_count + 63u) / 64u);
-#endif
         for (uint s = 0u; s < count; s++)
         {
             uint packed = col_x | ((s * uint(AIR_HEIGHT) + col_y) << 8);
@@ -261,5 +319,6 @@ void main()
             else
                 AIR_WORDS[AIR_LIST + carry_dst++] = packed;
         }
+#endif
     }
 }

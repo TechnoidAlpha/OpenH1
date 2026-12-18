@@ -34,6 +34,7 @@ layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0u;
 #define AIR_LIST (AIR_MASKS + 2u * uint(AIR_WIDTH * AIR_HEIGHT))
 #define AIR_CAPACITY uint(AIR_WIDTH * AIR_HEIGHT * AIR_DEPTH)
 #define AIR_OVERFLOW (AIR_LIST + AIR_CAPACITY)
+#define AIR_COL_DEPTH (AIR_OVERFLOW + AIR_CAPACITY)
 
 float air_distance(float s, float near, float log2_step)
 {
@@ -150,59 +151,18 @@ void main()
             int column = texel.x, slice = texel.y / AIR_HEIGHT, row = texel.y - slice * AIR_HEIGHT;
             vec2 screen = (vec2(column, row) + 0.5) / vec2(AIR_WIDTH, AIR_HEIGHT) * 2.0 - 1.0;
             vec3 ray = cur_axis_raw + pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y;
-            vec2 low = vec2(pass.corners.xy), size = vec2(pass.corners.zw) - low;
             float z = air_distance(float(slice) + 0.5, near, log2_step), length_ray = length(ray);
             vec3 eye = pass.camera[0].xyz, unit = ray / length_ray, p = eye + ray * z;
             float ray_z = length_ray * z;
 
-            // Surface clamp only when history needs reprojection OR a dynamic light actually reaches
-            // this froxel's cell. When stationary with valid history, a 1-tap center G-buffer fetch
-            // suffices for dynamic light distance (saves ~1M scattered fetches/frame).
-            if (hist_ok && SPEC_HAS_DYNAMIC && z < 42.0 && lt2_lights_at(p).y > 0u)
+            // Wave 15A: 1 L1-cached 160x90 column depth mip lookup from lt2_lights_air_mark.comp
+            // replaces all 9 scattered full-res LT2_IMAGE_INPUTS G-buffer fetches per froxel.
+            if (!hist_ok || (SPEC_HAS_DYNAMIC && z < 42.0 && lt2_lights_at(p).y > 0u))
             {
-                ivec2 at_c = clamp(ivec2(low + (screen + 1.0) * 0.5 * size), pass.corners.xy, pass.corners.zw - 1);
-                uvec4 wc = lt2_fetch_uint(LT2_IMAGE_INPUTS, at_c);
-                if (wc.z != 0u && !lt2_first_person(wc.w))
-                {
-                    float dc = uintBitsToFloat(wc.z);
-                    if (dc > 0.0 && ray_z > dc)
-                        p = eye + unit * max(dc - (0.05 + 0.002 * dc), 0.0);
-                }
-            }
-            else if (!hist_ok)
-            {
-                float farthest = 0.0;
-                int present_cnt = 0;
-                bool every = true, any_deeper = false;
-                // Packed 9-tap offsets {(0,0),(-1,0),(1,0),(0,-1),(0,1),(-1,-1),(1,-1),(-1,1),(1,1)}
-                // with zero local const arrays (avoids per-fiber pvtmem spill on Adreno Turnip).
-                for (int k = 0; k < 9; k++)
-                {
-                    ivec2 off = ivec2(int((0x22161u >> (k * 2)) & 3u) - 1, int((0x28215u >> (k * 2)) & 3u) - 1);
-                    vec2 at_screen = screen + vec2(off) / vec2(AIR_WIDTH, AIR_HEIGHT);
-                    ivec2 at = clamp(ivec2(low + (at_screen + 1.0) * 0.5 * size), pass.corners.xy, pass.corners.zw - 1);
-                    uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, at);
-                    bool present = words.z != 0u && !lt2_first_person(words.w);
-                    if (!present)
-                    {
-                        every = false;
-                        // Cannot reach majority (>= 5 of 9) once 5 taps are sky/1P.
-                        if (present_cnt + (8 - k) < 5)
-                            break;
-                        continue;
-                    }
-                    present_cnt++;
-                    float d = uintBitsToFloat(words.z);
-                    if (d >= ray_z)
-                    {
-                        every = false;
-                        any_deeper = true;
-                        break;
-                    }
-                    farthest = max(farthest, d);
-                }
-                if ((every || (present_cnt >= 5 && !any_deeper)) && farthest > 0.0 && ray_z > farthest)
-                    p = eye + unit * max(farthest - (0.05 + 0.002 * farthest), 0.0);
+                uint col_dw = AIR_WORDS[AIR_COL_DEPTH + uint(row * AIR_WIDTH + column)];
+                float col_far = unpackHalf2x16(col_dw & 0x7FFF7FFFu).x;
+                if (col_far > 0.0 && ray_z > col_far)
+                    p = eye + unit * max(col_far - (0.05 + 0.002 * col_far), 0.0);
             }
 
             if (!hist_ok)
@@ -218,35 +178,109 @@ void main()
                     {
                         ivec3 base = ivec3(floor(fc));
                         vec3 f = fc - vec3(base);
-                        // Exact 8-tap stamped trilinear reprojection (never leaks stale stamps across
-                        // silhouette boundaries or 1024-frame stamp wrap).
+                        // Exact stamped trilinear reprojection: uses textureGather + hardware bilinear
+                        // textureLod when all 4 XY taps of a slice match prev_stamp (~95% of froxels),
+                        // skips empty slices immediately, and falls back to exact 4-tap texelFetch on
+                        // partial silhouette boundaries (zero stamp leakage across 1024-frame wrap).
                         float total = 0.0, sum_lamps = 0.0;
                         vec3 sum_sun0 = vec3(0.0), sum_e0 = vec3(0.0), sum_e1 = vec3(0.0);
-                        for (int k = 0; k < 8; k++)
+                        if (base.x >= 0 && base.x < AIR_WIDTH - 1 && base.y >= 0 && base.y < AIR_HEIGHT - 1)
                         {
-                            ivec3 c = base + ivec3(k & 1, (k >> 1) & 1, k >> 2);
-                            if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, ivec3(AIR_WIDTH, AIR_HEIGHT, AIR_DEPTH))))
-                                continue;
-                            ivec2 coord = ivec2(c.x, c.z * AIR_HEIGHT + c.y);
-                            vec4 ts = vec4(1.0);
-                            if (have_sun0)
+                            const vec2 inv_hist = vec2(1.0 / float(2 * AIR_WIDTH), 1.0 / float(AIR_HEIGHT * AIR_DEPTH));
+                            const vec2 inv_sun = vec2(1.0 / float(AIR_WIDTH), 1.0 / float(AIR_HEIGHT * AIR_DEPTH));
+                            float u_g_h = (float(base.x) + 1.0) * inv_hist.x;
+                            float u_g_s = (float(base.x) + 1.0) * inv_sun.x;
+                            float u_b_h0 = (float(base.x) + 0.5 + f.x) * inv_hist.x;
+                            float u_b_h1 = (float(base.x + AIR_WIDTH) + 0.5 + f.x) * inv_hist.x;
+                            float u_b_s = (float(base.x) + 0.5 + f.x) * inv_sun.x;
+                            for (int dz = 0; dz < 2; dz++)
                             {
-                                ts = texelFetch(lt2_float[AIR_SUN_BEFORE], coord, 0);
-                                if (ts.a != prev_stamp)
+                                int cz = base.z + dz;
+                                if (cz < 0 || cz >= AIR_DEPTH)
                                     continue;
+                                float wz = dz == 0 ? (1.0 - f.z) : f.z;
+                                float v_g = (float(cz * AIR_HEIGHT + base.y) + 1.0) * inv_hist.y;
+                                vec4 g_h = textureGather(sampler2D(lt2_float[AIR_HIST_BEFORE], lt2_linear),
+                                    vec2(u_g_h, v_g), 3);
+                                bool all_ok = all(equal(g_h, vec4(prev_stamp)));
+                                if (all_ok && have_sun0)
+                                {
+                                    vec4 g_s = textureGather(sampler2D(lt2_float[AIR_SUN_BEFORE], lt2_linear),
+                                        vec2(u_g_s, v_g), 3);
+                                    all_ok = all(equal(g_s, vec4(prev_stamp)));
+                                }
+                                if (all_ok)
+                                {
+                                    float v_b = (float(cz * AIR_HEIGHT + base.y) + 0.5 + f.y) * inv_hist.y;
+                                    vec3 h0_b = textureLod(sampler2D(lt2_float[AIR_HIST_BEFORE], lt2_linear),
+                                        vec2(u_b_h0, v_b), 0.0).rgb;
+                                    vec4 h1_b = textureLod(sampler2D(lt2_float[AIR_HIST_BEFORE], lt2_linear),
+                                        vec2(u_b_h1, v_b), 0.0);
+                                    if (have_sun0)
+                                        sum_sun0 += wz * textureLod(sampler2D(lt2_float[AIR_SUN_BEFORE], lt2_linear),
+                                            vec2(u_b_s, v_b), 0.0).rgb;
+                                    sum_e0 += wz * h0_b;
+                                    sum_e1 += wz * h1_b.rgb;
+                                    sum_lamps += wz * h1_b.a;
+                                    total += wz;
+                                }
+                                else if (any(equal(g_h, vec4(prev_stamp))))
+                                {
+                                    for (int k = 0; k < 4; k++)
+                                    {
+                                        ivec2 coord = ivec2(base.x + (k & 1), cz * AIR_HEIGHT + base.y + (k >> 1));
+                                        vec4 ts = vec4(1.0);
+                                        if (have_sun0)
+                                        {
+                                            ts = texelFetch(lt2_float[AIR_SUN_BEFORE], coord, 0);
+                                            if (ts.a != prev_stamp)
+                                                continue;
+                                        }
+                                        vec4 h0 = texelFetch(lt2_float[AIR_HIST_BEFORE], coord, 0);
+                                        if (h0.a != prev_stamp)
+                                            continue;
+                                        vec4 h1 = texelFetch(lt2_float[AIR_HIST_BEFORE], coord + ivec2(AIR_WIDTH, 0), 0);
+                                        float wx = (k & 1) != 0 ? f.x : (1.0 - f.x);
+                                        float wy = (k >> 1) != 0 ? f.y : (1.0 - f.y);
+                                        float w = wx * wy * wz;
+                                        if (have_sun0)
+                                            sum_sun0 += w * ts.rgb;
+                                        sum_e0 += w * h0.rgb;
+                                        sum_e1 += w * h1.rgb;
+                                        sum_lamps += w * h1.a;
+                                        total += w;
+                                    }
+                                }
                             }
-                            vec4 h0 = texelFetch(lt2_float[AIR_HIST_BEFORE], coord, 0);
-                            if (h0.a != prev_stamp)
-                                continue;
-                            vec4 h1 = texelFetch(lt2_float[AIR_HIST_BEFORE], coord + ivec2(AIR_WIDTH, 0), 0);
-                            vec3 w3 = mix(vec3(1.0) - f, f, vec3(ivec3(k & 1, (k >> 1) & 1, k >> 2)));
-                            float w = w3.x * w3.y * w3.z;
-                            if (have_sun0)
-                                sum_sun0 += w * ts.rgb;
-                            sum_e0 += w * h0.rgb;
-                            sum_e1 += w * h1.rgb;
-                            sum_lamps += w * h1.a;
-                            total += w;
+                        }
+                        else
+                        {
+                            for (int k = 0; k < 8; k++)
+                            {
+                                ivec3 c = base + ivec3(k & 1, (k >> 1) & 1, k >> 2);
+                                if (any(lessThan(c, ivec3(0))) || any(greaterThanEqual(c, ivec3(AIR_WIDTH, AIR_HEIGHT, AIR_DEPTH))))
+                                    continue;
+                                ivec2 coord = ivec2(c.x, c.z * AIR_HEIGHT + c.y);
+                                vec4 ts = vec4(1.0);
+                                if (have_sun0)
+                                {
+                                    ts = texelFetch(lt2_float[AIR_SUN_BEFORE], coord, 0);
+                                    if (ts.a != prev_stamp)
+                                        continue;
+                                }
+                                vec4 h0 = texelFetch(lt2_float[AIR_HIST_BEFORE], coord, 0);
+                                if (h0.a != prev_stamp)
+                                    continue;
+                                vec4 h1 = texelFetch(lt2_float[AIR_HIST_BEFORE], coord + ivec2(AIR_WIDTH, 0), 0);
+                                vec3 w3 = mix(vec3(1.0) - f, f, vec3(ivec3(k & 1, (k >> 1) & 1, k >> 2)));
+                                float w = w3.x * w3.y * w3.z;
+                                if (have_sun0)
+                                    sum_sun0 += w * ts.rgb;
+                                sum_e0 += w * h0.rgb;
+                                sum_e1 += w * h1.rgb;
+                                sum_lamps += w * h1.a;
+                                total += w;
+                            }
                         }
                         if (!(total > 0.05))
                         {

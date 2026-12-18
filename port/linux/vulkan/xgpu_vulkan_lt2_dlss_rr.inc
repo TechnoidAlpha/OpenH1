@@ -214,6 +214,23 @@ static void lt2_record_pt_async_post(VkCommandBuffer acmd, VkDescriptorSet sets[
 	}
 }
 
+struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_pt_sharc(void)
+{
+	return (pt.sharc_on && pt.sharc_valid && pt.sharc) ? pt.sharc : NULL;
+}
+
+struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_pt_wf_vis_counts(struct xgpu_vulkan_lt2_frame *frame)
+{
+	struct lt2_internal *in = frame ? frame->internal : NULL;
+
+	if (!pt.wavefront || !pt.wf_counts)
+		return NULL;
+	if (pt.wf_ran_this_frame ||
+		(in && in->buffers[LT2_BUFFER_OWN_DIRECT + 0] == pt.wf_counts))
+		return pt.wf_counts;
+	return NULL;
+}
+
 uint64_t xgpu_vulkan_lt2_dispatch_air_async(struct xgpu_vulkan_lt2_frame *frame,
 	const char *mark_kernel, const char *carry_kernel, const char *air_kernel, int buffer_slot,
 	const uint32_t mark_groups[3], const void *mark_own, size_t mark_own_bytes,
@@ -243,6 +260,11 @@ uint64_t xgpu_vulkan_lt2_dispatch_air_async(struct xgpu_vulkan_lt2_frame *frame,
 	k_air = lt2_kernel_index(air_kernel, 1);
 	if (k_mark < 0 || k_air < 0 || (carry_kernel && carry_kernel[0] && k_carry < 0))
 		return 0;
+	/* Ensure every image bound for async air (including newly created ping-pong air[0/1],
+	 * history images, and inputs) is transitioned to VK_IMAGE_LAYOUT_GENERAL on the graphics
+	 * queue before signaling g_serial for vk.async_queue. */
+	(void)lt2_section(frame, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, 0u);
 	/* Flush prior graphics work (lights upload, GPU grid, lamp grid, new air image/buffer
 	 * init transitions) so the async queue waits on a submitted graphics serial. */
 	lt2_section_close();
@@ -316,9 +338,10 @@ uint64_t xgpu_vulkan_lt2_dispatch_air_async(struct xgpu_vulkan_lt2_frame *frame,
 		lt2.vkCmdPushConstants(acmd, lt2.pipeline_layout, lt2.push_stages, 0,
 			(uint32_t)air_own_bytes, air_own);
 	lt2.vkCmdDispatchIndirect(acmd, air_buf_handle, k_carry >= 0 ? 24u : 0u);
-	/* Execution barrier before lt2_record_pt_async_post so lt2_pt_regir_build.comp never
-	 * overwrites pt.regir while lt2_lights_air.comp is reading it. */
-	if (pt.regir_async_pending)
+	/* Execution barrier before lt2_record_pt_async_post so lt2_pt_regir_build.comp and
+	 * lt2_pt_sharc_resolve.comp never overwrite pt.regir / pt.sharc while lt2_lights_air.comp
+	 * is reading them. */
+	if (pt.regir_async_pending || pt.sharc_async_pending)
 	{
 		barrier.srcAccessMask = 0;
 		barrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -1129,7 +1152,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 				lt2_air_kept_internal.buffers[LT2_BUFFER_OWN_EFFECTS + 0] = internal.buffers[LT2_BUFFER_OWN_EFFECTS + 0];
 				lt2_air_kept_internal.buffers[LT2_BUFFER_OWN_EFFECTS + 1] = internal.buffers[LT2_BUFFER_OWN_EFFECTS + 1];
 				lt2_air_kept_internal.buffers[LT2_BUFFER_PBR_MATERIALS] = internal.buffers[LT2_BUFFER_PBR_MATERIALS];
-				if (pt.sharc_async_pending && pt.sharc)
+				if ((pt.sharc_async_pending || (pt.sharc_on && pt.sharc_valid)) && pt.sharc)
 					lt2_air_kept_internal.buffers[LT2_BUFFER_OWN_STILL + 0] = pt.sharc;
 				if (pt.regir_on && pt.regir)
 					lt2_air_kept_internal.buffers[LT2_BUFFER_PT_SECONDARY_READ] = pt.regir;
