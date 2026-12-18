@@ -226,7 +226,8 @@ void main()
                 transient);
         }
 
-        di_write_bounce_hint(pixel, SPEC_RR, di_hist_M, gi_defer_px, transient);
+        if (!SPEC_RR || (own.seed.w & WF_FLAG_RESTIR_GI) != 0u)
+            di_write_bounce_hint(pixel, SPEC_RR, di_hist_M, gi_defer_px, transient);
     }
 
     di_record_saw_sky(saw_sky);

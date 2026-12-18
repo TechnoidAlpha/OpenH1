@@ -295,16 +295,17 @@ void sec_direct_suns_and_changing(PtVertex v, vec3 origin, bool specular_path, b
     }
 }
 
-// Wave 8D + Wave 10C secondary shading: Kulla-Conty / Turquin multiscatter GGX energy compensation
-// + true 2-bounce Russian-roulette-gated NVIDIA Hardware SER diffuse + glossy GI continuation
-// for hardware-reordered SER BSP hits (Forerunner brushed metal corridors, PoA steel halls, caves).
+// Wave 8D + Wave 10C + Wave 17A secondary shading: Kulla-Conty / Turquin multiscatter GGX
+// + roughness-gated (<0.25) true 2nd-bounce Hardware SER specular/glossy continuation
+// (HALO_PT_SPEC_MULTIBOUNCE) with rough diffuse hits terminating cleanly into SHaRC.
 void sec_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_weight, vec3 ray_through,
-    uint ray_idx, uint packed_flags, inout uint h, bool delta, bool sharc_eligible, bool spec_capture, float hit_t,
-    float ray_cone_y, bool is_bounce2)
+    uint ray_idx, uint packed_flags, inout uint h, bool delta, bool sharc_eligible, bool b2_can_sharc,
+    bool spec_capture, float hit_t, float ray_cone_y, bool is_bounce2)
 {
     bool specular_path = (packed_flags & WF_RAY_FLAG_SPECULAR) != 0u;
     bool playable = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
-    bool ser_b2_on = !is_bounce2 && (own.seed.w & SER_OWN_FLAG_BOUNCE2) != 0u;
+    bool full_ser_b2_on = !is_bounce2 && (own.seed.w & SER_OWN_FLAG_BOUNCE2) != 0u;
+    bool spec_mb_on = !is_bounce2 && (own.seed.w & SER_OWN_FLAG_SPEC_MULTIBOUNCE) != 0u;
     float em_w = delta ? 1.0 : (specular_path ? (1.0 - smoothstep(0.03, 0.12, sqrt(max(ray_cone_y, 0.0)))) : 0.0);
     f16vec3 pw_h = wf_to_f16_rad(primary_weight);
     f16vec3 rt_h = wf_to_f16_rad(ray_through);
@@ -317,9 +318,9 @@ void sec_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_weigh
     float f0_peak = max(orig_f0.r, max(orig_f0.g, orig_f0.b));
     bool glossy_surface = any(greaterThan(max(orig_f0, orig_f90), vec3(0.0)));
     bool pure_mirror = glossy_surface && all(equal(min(orig_f0, orig_f90), vec3(1.0)));
+    float sec_nv = clamp(dot(v.n, v.v), 0.0, 1.0);
     if (glossy_surface && !pure_mirror && v.roughness > 0.02)
     {
-        float sec_nv = clamp(dot(v.n, v.v), 0.0, 1.0);
         vec4 rk = v.roughness * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
         float ak = min(rk.x * rk.x, exp2(-9.28 * sec_nv)) * rk.x + rk.y;
         vec2 abk = vec2(-1.04, 1.04) * ak + rk.zw;
@@ -329,8 +330,15 @@ void sec_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_weigh
         v.f90 = orig_f90 * f_ms;
     }
 
+    vec3 sec_fresnel = glossy_surface ? pt_fresnel(v, sec_nv) : vec3(0.0);
+    float fresnel_peak = max(sec_fresnel.r, max(sec_fresnel.g, sec_fresnel.b));
+    vec3 spec_thru_est = vec3(pw_h) * vec3(rt_h) * sec_fresnel;
+    float spec_thru_peak = max(spec_thru_est.r, max(spec_thru_est.g, spec_thru_est.b));
+    bool smooth_spec_b2 = spec_mb_on && glossy_surface && v.roughness < 0.25 &&
+        fresnel_peak >= 0.035 && spec_thru_peak >= 0.012;
+
     bool is_glossy_conductor = f0_peak >= 0.20 && v.roughness < 0.45;
-    if (specular_path && is_glossy_conductor)
+    if ((specular_path && is_glossy_conductor) || smooth_spec_b2)
         sharc_eligible = false;
 
     vec3 origin = v.p + v.face * wf_lift(v.p);
@@ -370,9 +378,11 @@ void sec_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_weigh
     vec3 sharc_albedo = v.diffuse + orig_f0 * (0.45 * rough_metal_w);
     f16vec3 sharc_rad_h = wf_to_f16_rad(sharc_albedo * diffuse);
 
-    // At bounce 2, check SHaRC for bounce 3+ + sky (replaces diffuse portion only to avoid double-counting).
+    // At bounce 2, terminate diffuse GI cleanly into SHaRC on static BSP / still scenery
+    // (including narrow glossy bounce-2 rays hitting shaded walls — replaces diffuse portion only
+    // to avoid double-counting while preserving direct specular & emission).
     bool b2_sharc_hit = false;
-    if (is_bounce2 && sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u && hit_t >= 0.06)
+    if (is_bounce2 && b2_can_sharc && !v.foliage && (own.seed.w & WF_FLAG_SHARC) != 0u && hit_t >= 0.06)
     {
         vec3 qp2 = sharc_jitter_pos(v.p, v.face, pass.camera[0].xyz, wf_random_pair(h));
         vec3 cached2;
@@ -385,12 +395,27 @@ void sec_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_weigh
         }
     }
 
-    float spec_e = max(v.f0.r, max(v.f0.g, v.f0.b));
+    float spec_e = max(fresnel_peak, max(v.f0.r, max(v.f0.g, v.f0.b)));
     float diff_e = max(v.diffuse.r, max(v.diffuse.g, v.diffuse.b));
-    bool want_ser_b2 = ser_b2_on && (spec_e + diff_e) >= 0.005;
+    bool want_spec_ser_b2 = smooth_spec_b2 && !full_ser_b2_on;
+    bool want_ser_b2 = want_spec_ser_b2 || (full_ser_b2_on && (spec_e + diff_e) >= 0.005);
     float b2_peak = 0.0;
 
-    bool want_sky = !ser_b2_on && !b2_sharc_hit && lt2_sky_tag_count() > 0u &&
+    // On smooth painted/dielectric surfaces taking the dedicated specular bounce-2 path,
+    // terminate any diffuse lobe cleanly into SHaRC without double-counting direct diffuse.
+    if (want_spec_ser_b2 && b2_can_sharc && !v.foliage && diff_e >= 0.008 &&
+        (own.seed.w & WF_FLAG_SHARC) != 0u && hit_t >= 0.06)
+    {
+        vec3 qp_d = sharc_jitter_pos(v.p, v.face, pass.camera[0].xyz, wf_random_pair(h));
+        vec3 cached_d;
+        if (sharc_query(qp_d, v.face, pass.camera[0].xyz, cached_d))
+        {
+            rad_h = wf_to_f16_rad(vec3(em_h) + specular + cached_d);
+            sharc_rad_h = wf_to_f16_rad(cached_d);
+        }
+    }
+
+    bool want_sky = !want_ser_b2 && !b2_sharc_hit && lt2_sky_tag_count() > 0u &&
         (lt2_buffers[WF_BUF_COUNTS].words[12] != 0u || !playable);
     float dyn_sky_rr = 1.0;
     if (want_sky && !sharc_eligible && !specular_path && !is_glossy_conductor && playable && hit_t > 1.5)
@@ -401,7 +426,7 @@ void sec_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_weigh
             dyn_sky_rr = 2.0;
     }
     bool want_multibounce = false;
-    if (!ser_b2_on && !is_bounce2 && sharc_eligible && !(want_glossy_b2 && is_glossy_conductor) &&
+    if (!want_ser_b2 && !is_bounce2 && sharc_eligible && !(want_glossy_b2 && is_glossy_conductor) &&
         (own.seed.w & WF_FLAG_SHARC) != 0u)
     {
         float mb_albedo = max(sharc_albedo.r, max(sharc_albedo.g, sharc_albedo.b));
@@ -410,13 +435,20 @@ void sec_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_weigh
             : 1.0;
         want_multibounce = mb_p >= 1.0 || (mb_p > 0.0 && wf_random(h) < mb_p);
     }
-    bool want_glossy_b2_inline = !ser_b2_on && !is_bounce2 && want_glossy_b2;
+    bool want_glossy_b2_inline = !want_ser_b2 && !is_bounce2 && want_glossy_b2;
     if (want_ser_b2 || want_sky || want_multibounce || want_glossy_b2_inline)
     {
         float f_lobe = clamp(f0_peak, 0.0, 1.0);
         float chance;
         bool glossy;
-        if (want_ser_b2)
+        if (want_spec_ser_b2)
+        {
+            // Dedicated roughness-gated (<0.25) specular continuation: deterministic chance = 1.0
+            // (diffuse indirect already terminated into SHaRC above — zero 1/chance variance).
+            chance = 1.0;
+            glossy = true;
+        }
+        else if (want_ser_b2)
         {
             if (!glossy_surface || (!pure_mirror && v.roughness >= 0.85 && spec_e < 0.08))
             {
@@ -453,7 +485,9 @@ void sec_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_weigh
         }
         bool term_delta = glossy && pt_mirror(v);
         bool fol_transmit = false;
-        vec3 b_origin = origin;
+        vec3 b_origin = want_spec_ser_b2
+            ? (wf_offset(v.p, v.face) + v.face * (v.owner == 0u ? 0.0005 : 0.0012))
+            : origin;
         vec3 hemi_face = v.face;
         vec3 b_ray, b_w = vec3(1.0);
         if (glossy)
@@ -503,17 +537,21 @@ void sec_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_weigh
         }
         if (want_ser_b2)
         {
-            if (dot(hemi_face, b_ray) > 0.0 && any(greaterThan(b_w, vec3(0.0))))
+            if (dot(hemi_face, b_ray) > 0.0 && any(greaterThan(b_w, vec3(0.0))) &&
+                !any(isnan(b_w)) && !any(isinf(b_w)))
             {
                 vec3 raw_thru = vec3(pw_h) * vec3(rt_h) * b_w;
                 b2_peak = max(raw_thru.r, max(raw_thru.g, raw_thru.b));
-                if (b2_peak >= 0.008)
+                float b2_min = want_spec_ser_b2 ? 0.012 : 0.008;
+                if (b2_peak >= b2_min && !isnan(b2_peak) && !isinf(b2_peak))
                 {
-                    float p_rr = clamp(b2_peak, 0.15, 0.85);
-                    if (wf_random(h) < p_rr)
+                    float p_rr = want_spec_ser_b2
+                        ? clamp(b2_peak * 2.0, 0.20, 1.0)
+                        : clamp(b2_peak, 0.15, 0.85);
+                    if (p_rr >= 1.0 || wf_random(h) < p_rr)
                     {
                         float inv_rr = 1.0 / p_rr;
-                        float thru_cap = glossy ? 3.5 : 2.5;
+                        float thru_cap = glossy ? 4.0 : 2.5;
                         vec3 b2_thru = min(raw_thru * inv_rr, vec3(thru_cap));
                         vec3 b2_local_thru = min(vec3(rt_h) * b_w * inv_rr, vec3(thru_cap));
                         vec3 b2_sharc_w = min(b_w * inv_rr, vec3(2.5));
@@ -543,9 +581,9 @@ void sec_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_weigh
                         payload.b2_origin = b_origin;
                         payload.b2_dir_oct = packSnorm2x16(wf_oct_encode(b_ray));
                         payload.cone_x = v.cone.x;
-                        payload.cone_y = term_delta ? (ray_cone_y * 1.8)
+                        payload.cone_y = term_delta ? (ray_cone_y * 1.5)
                             : max(glossy ? (v.roughness * v.roughness) : wf_cone_spread(1.0 / LT2_BAKE_PI),
-                                ray_cone_y * 1.8);
+                                ray_cone_y * 1.5);
                         payload.seed_h = h;
                         payload.ser_flags = SER_PAY_FLAG_BOUNCE2_NEXT |
                             (glossy ? SER_PAY_FLAG_B2_GLOSSY : 0u) |
@@ -724,10 +762,14 @@ void sec_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_weigh
         bool b2_defer_init = (b2_sf & SER_PAY_FLAG_B2_DEFER_INIT) != 0u;
         bool b2_sharc_acc = (b2_sf & SER_PAY_FLAG_B2_SHARC_ACC) != 0u;
         float b2_cap = playable ? (b2_glossy ? 10.0 : 6.0) : 24.0;
-        vec3 rad_th = out_rt * rad;
+        vec3 rad_th = max(out_rt * rad, vec3(0.0));
+        if (any(isnan(rad_th)) || any(isinf(rad_th)))
+            rad_th = vec3(0.0);
         if (!b2_defer_init)
         {
-            vec3 contrib = out_pw * rad_th;
+            vec3 contrib = max(out_pw * rad_th, vec3(0.0));
+            if (any(isnan(contrib)) || any(isinf(contrib)))
+                contrib = vec3(0.0);
             float c_lum = wf_luminance(contrib);
             if (c_lum > b2_cap)
                 contrib *= b2_cap / c_lum;
@@ -740,7 +782,7 @@ void sec_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_weigh
     payload.ser_flags = 0u;
     if (sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u)
     {
-        if (!ser_b2_on || b2_peak < 0.008)
+        if (!want_ser_b2 || b2_peak < 0.008)
         {
             float s_lum = wf_luminance(sharc_rad);
             vec3 s_clamped = s_lum > 8.0 ? sharc_rad * (8.0 / s_lum) : sharc_rad;
@@ -931,5 +973,5 @@ void main()
     if (!is_bounce2 && (own.seed.w & WF_FLAG_SECONDARY_GUIDED) != 0u)
         pt_vote_random = pcg4d(uvec4(ray_idx, own.seed.x, ray_idx, 0x564f5445u)).yz;
     sec_shade_vertex_pbr(v, surf.emission, weight_f, through_f,
-        ray_idx, packed_flags, h, delta, sharc_eligible, spec_capture, hit_t, cone.y, is_bounce2);
+        ray_idx, packed_flags, h, delta, sharc_eligible, true, spec_capture, hit_t, cone.y, is_bounce2);
 }

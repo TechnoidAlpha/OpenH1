@@ -357,16 +357,18 @@ void main()
                     uint ev_bits = table.words[ev_at + 1u];
                     uint ev_class = ev_bits & 15u;
                     bool wide_blur = wide >= 1.5 * cell_sz;
+                    bool spec_mb = (own.seed.w & SER_OWN_FLAG_SPEC_MULTIBOUNCE) != 0u;
+                    bool allow_wide_refl = wide_blur && !spec_mb;
                     bool is_foliage_mat = mat_id < LT2_MATERIALS_MOST &&
                         ((LT2_PBR_WORD(mat_id, 1u) & LT2_PBR_FLAG_FOLIAGE) != 0u);
                     bool can_cache = (!is_foliage_mat || wide_blur) && (ev_class == EVAL_CLASS_ENVIRONMENT
                         ? ((ev_bits & (EVAL_DYNAMIC_MIRROR | EVAL_SELF_ILLUMINATION)) == 0u &&
                             !(uintBitsToFloat(table.words[ev_at + 31u]) > 0.0) &&
-                            (wide_blur || ((ev_bits & EVAL_REFLECTION) == 0u &&
+                            (allow_wide_refl || ((ev_bits & EVAL_REFLECTION) == 0u &&
                                 !(uintBitsToFloat(table.words[ev_at + 24u]) > 0.0))))
                         : (ev_class == EVAL_CLASS_MODEL &&
                             !(uintBitsToFloat(table.words[ev_at + 31u]) > 0.0) &&
-                            (wide_blur || (!(uintBitsToFloat(table.words[ev_at + 24u]) > 0.0) &&
+                            (allow_wide_refl || (!(uintBitsToFloat(table.words[ev_at + 24u]) > 0.0) &&
                                 !(uintBitsToFloat(table.words[ev_at + 25u]) > 0.0)))));
                     if (can_cache)
                     {
@@ -418,9 +420,10 @@ void main()
     reorderThreadNV(hObj, ser_hint, 6u);
     hitObjectExecuteShaderNV(hObj, 0);
 
-    // Wave 10C: True 2-Bounce NVIDIA Hardware SER (Russian-roulette-gated diffuse + glossy bounce 2
-    // inside the same RayGen dispatch — zero extra dispatches, zero extra VRAM buffers).
-    if ((own.seed.w & SER_OWN_FLAG_BOUNCE2) != 0u)
+    // Wave 10C + Wave 17A: True 2-Bounce NVIDIA Hardware SER (roughness-gated < 0.25
+    // specular/glossy chains via HALO_PT_SPEC_MULTIBOUNCE, or full diffuse+glossy via
+    // HALO_PT_SER_BOUNCE2 — inside the same RayGen dispatch, zero extra dispatches/VRAM).
+    if ((own.seed.w & (SER_OWN_FLAG_BOUNCE2 | SER_OWN_FLAG_SPEC_MULTIBOUNCE)) != 0u)
     {
         uint b2_flags = payload.ser_flags;
         bool have_b2 = (b2_flags & SER_PAY_FLAG_BOUNCE2_NEXT) != 0u;
@@ -455,6 +458,16 @@ void main()
                 b1_face = wf_unpack_bump16(b2_flags >> 16u);
             }
 
+            if (any(isnan(b2_origin)) || any(isinf(b2_origin)) ||
+                any(isnan(b2_dir)) || any(isinf(b2_dir)) || dot(b2_dir, b2_dir) < 0.5 ||
+                any(isnan(b2_thru)) || any(isinf(b2_thru)) || !any(greaterThan(b2_thru, vec3(0.0))))
+            {
+                b2_resolved = true;
+                hitObjectRecordEmptyNV(hObj2);
+            }
+            else
+            {
+            b2_dir = normalize(b2_dir);
             payload.nearest_glass = uintBitsToFloat(0x7f800000u);
             hitObjectTraceRayNV(hObj2, scene, 0u, wf_ray_mask, 0u, 0u, 0u,
                 b2_origin, 0.0, b2_dir, LT2_BAKE_REACH, 0);
@@ -474,7 +487,9 @@ void main()
                     sky2 = wf_sample_captured_sky(b2_dir, b2_delta, b2_cone.y, sky2);
                 else
                     sky2 = wf_diffuse_sky(b2_dir, sky2);
-                vec3 contrib = b2_thru * h2_through * sky2;
+                vec3 contrib = max(b2_thru * h2_through * sky2, vec3(0.0));
+                if (any(isnan(contrib)) || any(isinf(contrib)))
+                    contrib = vec3(0.0);
                 float lum2 = wf_luminance(contrib);
                 if (lum2 > cap2)
                     contrib *= cap2 / lum2;
@@ -484,7 +499,9 @@ void main()
                     b2_add = contrib;
                 if (b2_sharc_acc)
                 {
-                    vec3 s2 = (b2_defer_init ? b2_thru : b2_aux) * h2_through * sky2;
+                    vec3 s2 = max((b2_defer_init ? b2_thru : b2_aux) * h2_through * sky2, vec3(0.0));
+                    if (any(isnan(s2)) || any(isinf(s2)))
+                        s2 = vec3(0.0);
                     float sl2 = wf_luminance(s2);
                     if (sl2 > 6.0)
                         s2 *= 6.0 / sl2;
@@ -523,7 +540,7 @@ void main()
                 bool b2_cached = false;
 
                 bool try_sharc2 = (is_bsp2 || is_still2) && !b2_delta &&
-                    (!b2_glossy || b2_cone.y >= 0.20) &&
+                    (!b2_glossy || b2_cone.y >= 0.04) &&
                     (own.seed.w & WF_FLAG_SHARC) != 0u && attrs2 != 0u;
 
                 if ((is_bsp2 || try_sharc2) && attrs2 != 0u)
@@ -564,7 +581,24 @@ void main()
                     if (!b2_backface && try_sharc2 && hit2_t >= 0.06)
                     {
                         vec3 hit2_p = b2_origin + b2_dir * hit2_t;
-                        if (!b2_glossy || lt2_lights_at(hit2_p).y == 0u)
+                        bool b2_sharc_ok = !b2_glossy;
+                        if (b2_glossy && lt2_lights_at(hit2_p).y == 0u)
+                        {
+                            float cell2 = sharc_cell_size(hit2_p, pass.camera[0].xyz);
+                            if (hit2_t > cell2 && (b2_cone.x + b2_cone.y * hit2_t) >= cell2)
+                            {
+                                uint m2w = table.words[table.words[rec2 + 2u] + (prim2 >> 1u)];
+                                uint m2 = (m2w >> ((prim2 & 1u) << 4u)) & 0xFFFFu;
+                                uint ev2 = HIT_EVALS + m2 * 32u;
+                                uint eb2 = table.words[ev2 + 1u];
+                                bool em2 = ((eb2 & EVAL_SELF_ILLUMINATION) != 0u) ||
+                                    (uintBitsToFloat(table.words[ev2 + 31u]) > 0.0);
+                                bool refl2 = ((eb2 & (EVAL_DYNAMIC_MIRROR | EVAL_REFLECTION)) != 0u) ||
+                                    (uintBitsToFloat(table.words[ev2 + 24u]) > 0.0);
+                                b2_sharc_ok = !em2 && !refl2;
+                            }
+                        }
+                        if (b2_sharc_ok)
                         {
                             uint jseed2 = b2_seed ^ 0x42325348u;
                             vec3 qp2 = sharc_jitter_pos(hit2_p, face2, pass.camera[0].xyz, wf_random_pair(jseed2));
@@ -572,7 +606,9 @@ void main()
                             if (sharc_query(qp2, face2, pass.camera[0].xyz, cached2) ||
                                 (!b2_glossy && sharc_query_lod(hit2_p, face2, pass.camera[0].xyz, 1, cached2)))
                             {
-                                vec3 contrib = b2_thru * h2_through * cached2;
+                                vec3 contrib = max(b2_thru * h2_through * cached2, vec3(0.0));
+                                if (any(isnan(contrib)) || any(isinf(contrib)))
+                                    contrib = vec3(0.0);
                                 float lum2 = wf_luminance(contrib);
                                 if (lum2 > cap2)
                                     contrib *= cap2 / lum2;
@@ -582,7 +618,9 @@ void main()
                                     b2_add = contrib;
                                 if (b2_sharc_acc)
                                 {
-                                    vec3 s2 = (b2_defer_init ? b2_thru : b2_aux) * h2_through * cached2;
+                                    vec3 s2 = max((b2_defer_init ? b2_thru : b2_aux) * h2_through * cached2, vec3(0.0));
+                                    if (any(isnan(s2)) || any(isinf(s2)))
+                                        s2 = vec3(0.0);
                                     float sl2 = wf_luminance(s2);
                                     if (sl2 > 6.0)
                                         s2 *= 6.0 / sl2;
@@ -622,6 +660,7 @@ void main()
                     payload.b2_origin = vec3(0.0);
                 }
             }
+            }
         }
         else
         {
@@ -638,11 +677,16 @@ void main()
         if (have_b2 && (b2_defer_init || b2_sharc_acc))
         {
             vec3 hit2_rad_th = b2_resolved ? vec3(0.0) : payload.b2_origin;
+            if (any(isnan(hit2_rad_th)) || any(isinf(hit2_rad_th)))
+                hit2_rad_th = vec3(0.0);
+            hit2_rad_th = max(hit2_rad_th, vec3(0.0));
             if (b2_defer_init)
             {
                 if (!b2_resolved)
                 {
-                    vec3 contrib = b2_thru * hit2_rad_th;
+                    vec3 contrib = max(b2_thru * hit2_rad_th, vec3(0.0));
+                    if (any(isnan(contrib)) || any(isinf(contrib)))
+                        contrib = vec3(0.0);
                     float cap2 = playable ? (b2_glossy ? 10.0 : 6.0) : 24.0;
                     float lum2 = wf_luminance(contrib);
                     if (lum2 > cap2)

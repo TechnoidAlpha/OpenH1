@@ -881,6 +881,16 @@ mirror ray's light added. 1 drawn, 0 not (no lt2 frame in this submission,
 no glass in the scene, the kernel not made) */
 int xgpu_vulkan_lt2_reflect_traced_glass(struct xgpu_vulkan_image *screen, const int32_t rectangle[4],
 	const int32_t corners[4]);
+/* Unified Hardware SER Water & Glass Reflections (lt2.ser_pipeline Stages 5 & 6) */
+int xgpu_vulkan_lt2_ser_water_ready(void);
+int xgpu_vulkan_lt2_ser_glass_ready(void);
+int xgpu_vulkan_lt2_ser_water_dispatch(struct xgpu_vulkan_lt2_frame *frame,
+	const int32_t (*rectangles)[4], uint32_t rectangle_count,
+	uint32_t block, int clear_layer, int has_wakes, int has_rain);
+int xgpu_vulkan_lt2_ser_glass_dispatch(struct xgpu_vulkan_lt2_frame *frame,
+	const int32_t (*rectangles)[4], uint32_t rectangle_count, const int32_t viewport[4],
+	uint32_t block, int clear_layer, int own_glass, int anchored, int allow_direct_lights,
+	int is_traced, int pt_mode, const float jitter_ndc[2]);
 /* Host scenery / FP weapon classification (xgpu_vulkan_lt2_materials.c): returns XGPU_SCENERY_FAMILY_* and optional profile. */
 uint32_t xgpu_vulkan_lt2_material_scenery(uint32_t material, uint32_t *out_profile);
 /* Monotonic generation counter incremented whenever scenery material classifications refresh. */

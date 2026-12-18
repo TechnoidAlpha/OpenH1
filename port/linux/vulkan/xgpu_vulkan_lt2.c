@@ -323,6 +323,7 @@ static struct
 		restir_spec_on, restir_spec_explicit, spec_valid,
 		light_cdf_on, ray_sort_on, rough_spec_fold_on, unified_di_on, fused_resolve_on,
 		checker_di_on, rr_checker_di_on, quad_di_on, clean_guides_on, ser_bounce2_on,
+		spec_multibounce_on, di_fused_on,
 		lamp_grid_valid, lamp_grid_slice;
 	uint32_t spec_max_m;
 	int lamp_grid_c0_valid, lamp_grid_c0_building, lamp_grid_c0_slice, lamp_grid_c0_slot, lamp_grid_fast;
@@ -519,6 +520,10 @@ int xgpu_vulkan_pt_on(void)
 			const char *quad_di = getenv("HALO_PT_QUAD_DI");
 			const char *clean_guides = getenv("HALO_PT_RR_CLEAN_GUIDES");
 			const char *ser_bounce2 = getenv("HALO_PT_SER_BOUNCE2");
+			const char *spec_mb = getenv("HALO_PT_SPEC_MULTIBOUNCE");
+			const char *di_fused = getenv("HALO_PT_DI_FUSED");
+			if (!di_fused || !*di_fused)
+				di_fused = getenv("HALO_PT_FUSED_DECOUPLED");
 			pt.fused_resolve_on = pt.wavefront && !(fused_resolve && !strcmp(fused_resolve, "0"));
 			pt.checker_di_on = pt.wavefront && pt.unified_di_on &&
 				!(checker_di && !strcmp(checker_di, "0"));
@@ -535,7 +540,16 @@ int xgpu_vulkan_pt_on(void)
 			 *    1 = force on, 0 = off. */
 			pt.quad_di_on = (!quad_di || !*quad_di) ? -1 : (strcmp(quad_di, "0") != 0 ? 1 : 0);
 			pt.clean_guides_on = !(clean_guides && !strcmp(clean_guides, "0"));
-			pt.ser_bounce2_on = pt.wavefront && !(ser_bounce2 && !strcmp(ser_bounce2, "0"));
+			/* Wave 17A: Roughness-gated (<0.25) specular/glossy 2nd bounce (default ON = 1;
+			 * 0 reverts to 1-bounce + SHaRC). Legacy full diffuse+glossy SER bounce 2 is
+			 * opt-in via HALO_PT_SER_BOUNCE2=1 so rough diffuse hits terminate into SHaRC. */
+			pt.spec_multibounce_on = pt.wavefront && !(spec_mb && !strcmp(spec_mb, "0"));
+			pt.ser_bounce2_on = pt.wavefront && ser_bounce2 && !strcmp(ser_bounce2, "1");
+			/* Wave 17A: Fused zero-RT DI + 1.5 KB LDS spatial reuse + overlapped di_vis ||
+			 * bounce_raygen on ALL GPUs (NVIDIA DLSS-RR + AMD RDNA); HALO_PT_DI_FUSED=0
+			 * reverts to 3-pass split di_unified + di_shade_unified_decoupled + di_vis. */
+			pt.di_fused_on = pt.wavefront && pt.unified_di_on &&
+				!(di_fused && !strcmp(di_fused, "0"));
 			pt.spec_max_m = (uint32_t)pt_count("HALO_PT_SPEC_MAX_M", 12, 1, 30);
 		}
 		if (!pt.ray_sort_on)
@@ -3100,7 +3114,7 @@ void xgpu_vulkan_lt2_prepare(void)
 	   bounce shaders (shade_model x4, shade_bsp x4, trace_posfetch) are not compiled. */
 	if (pt_on && pt.wavefront && lt2_make())
 		(void)lt2_ser_ensure();
-	pt_registry_prepare(pt_on, pt.wavefront, rr_capable, xgpu_vulkan_prefer_wave32(),
+	pt_registry_prepare(pt_on, pt.wavefront, rr_capable, pt.di_fused_on,
 		pt.ray_sort_on, 0, pt.restir_gi_on || pt.restir_spec_on, pt.sharc_on,
 		sources_only, lt2.ser_ready);
 	xgpu_vulkan_lt2_lights_prepare();

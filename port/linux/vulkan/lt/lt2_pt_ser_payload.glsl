@@ -3,8 +3,9 @@
 #ifndef LT2_PT_SER_PAYLOAD_GLSL
 #define LT2_PT_SER_PAYLOAD_GLSL
 
-// Confirmed free bit in own.seed.w (bits 0..24 WF_FLAG_*, bits 25..27 PT_FLAG_*):
-#define SER_OWN_FLAG_BOUNCE2       (1u << 28u)
+// Confirmed free bits in own.seed.w (bits 0..24 WF_FLAG_*, bits 25..27 PT_FLAG_*, bit 29 WF_FLAG_AREA_MRP):
+#define SER_OWN_FLAG_BOUNCE2          (1u << 28u) // legacy full diffuse+glossy 2-bounce SER (HALO_PT_SER_BOUNCE2=1)
+#define SER_OWN_FLAG_SPEC_MULTIBOUNCE (1u << 30u) // Wave 17A: roughness-gated (<0.25) specular/glossy 2nd bounce (HALO_PT_SPEC_MULTIBOUNCE)
 
 // ser_flags bit layout:
 //   bits  0..5  : bounce-2 control flags
