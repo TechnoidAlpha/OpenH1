@@ -47,7 +47,7 @@ aside.
 
 /* Compile-time consistency checks between xgpu_vulkan_scenery.h, xgpu_pbr_material_abi.h,
  * and the unified Astra asset study manifest (xgpu_vulkan_asset_manifest.h). */
-_Static_assert(XGPU_ASSET_FAMILY_MAX == XGPU_SCENERY_FAMILY_HUMAN,
+_Static_assert(XGPU_ASSET_FAMILY_MAX == XGPU_SCENERY_FAMILY_CHIEF,
 	"XGPU_ASSET_FAMILY_MAX must track the highest XGPU_SCENERY_FAMILY_* ID");
 _Static_assert(XGPU_ASSET_FAMILY_MAX <= PBR_HDR_ASTRA_FAM_MASK,
 	"All Astra scenery family IDs must fit in PbrMaterial header astra_fam (8 bits)");
@@ -64,7 +64,8 @@ _Static_assert(XGPU_SCENERY_FAMILY_FRAG_GRENADE == XGPU_ASSET_MANIFEST_FAM_FRAG_
 	XGPU_SCENERY_FAMILY_BANSHEE == XGPU_ASSET_MANIFEST_FAM_BANSHEE &&
 	XGPU_SCENERY_FAMILY_WRAITH == XGPU_ASSET_MANIFEST_FAM_WRAITH &&
 	XGPU_SCENERY_FAMILY_SHADE == XGPU_ASSET_MANIFEST_FAM_SHADE &&
-	XGPU_SCENERY_FAMILY_HUMAN == XGPU_ASSET_MANIFEST_FAM_HUMAN,
+	XGPU_SCENERY_FAMILY_HUMAN == XGPU_ASSET_MANIFEST_FAM_HUMAN &&
+	XGPU_SCENERY_FAMILY_CHIEF == XGPU_ASSET_MANIFEST_FAM_CHIEF,
 	"Scenery family IDs in xgpu_vulkan_scenery.h must match xgpu_vulkan_asset_manifest.h");
 _Static_assert(XGPU_SCENERY_HUMAN_MARINE_HELMET == XGPU_ASSET_MANIFEST_HUMAN_PROF_MARINE_HELMET &&
 	XGPU_SCENERY_HUMAN_MARINE_ARMS == XGPU_ASSET_MANIFEST_HUMAN_PROF_MARINE_ARMS &&
@@ -75,10 +76,10 @@ _Static_assert(XGPU_SCENERY_HUMAN_MARINE_HELMET == XGPU_ASSET_MANIFEST_HUMAN_PRO
 	XGPU_SCENERY_HUMAN_CREW_BODY == XGPU_ASSET_MANIFEST_HUMAN_PROF_CREW_BODY &&
 	XGPU_SCENERY_HUMAN_PILOT_BODY == XGPU_ASSET_MANIFEST_HUMAN_PROF_PILOT_BODY,
 	"Human UV-chart profile IDs in xgpu_vulkan_scenery.h must match xgpu_vulkan_asset_manifest.h");
-_Static_assert(XGPU_ASSET_STUDY_MANIFEST_COUNT == 15u,
-	"expected 15 integrated Astra studies in xgpu_vulkan_asset_manifest.h");
+_Static_assert(XGPU_ASSET_STUDY_MANIFEST_COUNT == 16u,
+	"expected 16 integrated Astra studies in xgpu_vulkan_asset_manifest.h");
 _Static_assert(
-	(XGPU_ASSET_BAKE_MANIFEST_COUNT + XGPU_ASSET_HUMAN_PROFILE_MANIFEST_COUNT) *
+	(XGPU_ASSET_BAKE_MANIFEST_COUNT + XGPU_ASSET_HUMAN_PROFILE_MANIFEST_COUNT + XGPU_ASSET_CHIEF_BAKE_COUNT) *
 		XGPU_ASSET_TRACK4_SLOTS_PER_BAKE <= XGPU_ASSET_TRACK4_BINDLESS_BUDGET,
 	"Unified asset manifest Track 4 slots must fit within the 384-slot host bindless budget");
 
@@ -159,6 +160,7 @@ static struct
 	uint8_t scenery_family[MATERIALS_MOST];
 	uint8_t scenery_profile[MATERIALS_MOST];
 	uint32_t map_biome;
+	int is_campaign;
 	uint32_t scenery_gen;
 	uint64_t evals_serial;
 	int pbr_dirty;
@@ -1286,6 +1288,28 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 	if (is_woody && astra_fam == XGPU_SCENERY_FAMILY_FLORA_LEAF)
 		astra_fam = XGPU_SCENERY_FAMILY_FLORA_BARK;
 
+	/* Master Chief R15 campaign-only optical overrides for secondary RT parity (PBR_EVAL_NO_SCENERY)
+	 * while keeping shared port/assets/rt/materials.toml defaults untouched for multiplayer maps. */
+	if (astra_fam == XGPU_SCENERY_FAMILY_CHIEF)
+	{
+		if (astra_prof == XGPU_SCENERY_CHIEF_VISOR)
+		{
+			/* Opaque reflective gold: rough=0.254, F0=(0.76, 0.465, 0.062), zero emission */
+			flags |= PBR_MAT_HAS_CURATED_ROUGH | PBR_MAT_HAS_CURATED_REFL |
+				PBR_MAT_IS_CONDUCTOR | PBR_MAT_HAS_SPEC_TINT;
+			flags &= ~PBR_MAT_HAS_RELIEF;
+			curated_rough = 0.254f;
+			curated_refl = 0.76f;
+			spec_tint = 255u | (156u << 8u) | (21u << 16u) | (255u << 24u);
+			emit_rad[0] = emit_rad[1] = emit_rad[2] = 0.0f;
+		}
+		else if (astra_prof == XGPU_SCENERY_CHIEF_ARMOR)
+		{
+			/* Track 4 2048x2048 bake + actor_chief.glsl own relief; disable legacy POM */
+			flags &= ~PBR_MAT_HAS_RELIEF;
+		}
+	}
+
 	/* Subtype, combiner, UV scales, colors, F0, base roughness, and texture slot routing */
 	out.uv_scale_0[0] = out.uv_scale_0[1] = 1.0f;
 	out.uv_scale_1[0] = out.uv_scale_1[1] = 1.0f;
@@ -1762,9 +1786,10 @@ static void materials_validate_asset_manifest_once(void)
 			warnings++;
 		}
 	}
-	total_bake_slots = (XGPU_ASSET_BAKE_MANIFEST_COUNT + XGPU_ASSET_HUMAN_PROFILE_MANIFEST_COUNT) *
-		XGPU_ASSET_TRACK4_SLOTS_PER_BAKE;
-	if (study_reserved_slots != XGPU_ASSET_HUMAN_PROFILE_MANIFEST_COUNT * XGPU_ASSET_TRACK4_SLOTS_PER_BAKE ||
+	total_bake_slots = (XGPU_ASSET_BAKE_MANIFEST_COUNT + XGPU_ASSET_HUMAN_PROFILE_MANIFEST_COUNT +
+		XGPU_ASSET_CHIEF_BAKE_COUNT) * XGPU_ASSET_TRACK4_SLOTS_PER_BAKE;
+	if (study_reserved_slots != (XGPU_ASSET_HUMAN_PROFILE_MANIFEST_COUNT + XGPU_ASSET_CHIEF_BAKE_COUNT) *
+			XGPU_ASSET_TRACK4_SLOTS_PER_BAKE ||
 		total_bake_slots > XGPU_ASSET_TRACK4_BINDLESS_BUDGET)
 	{
 		host_logf(HOST_LOG_WARN,
@@ -1925,6 +1950,7 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 		memset(materials.scenery_family, 0, sizeof(materials.scenery_family));
 		memset(materials.scenery_profile, 0, sizeof(materials.scenery_profile));
 		materials.map_biome = UINT32_MAX;
+		materials.is_campaign = 0;
 		materials.scenery_gen++;
 		xgpu_vulkan_lt2_materials_reset();
 		return;
@@ -1970,19 +1996,21 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 		low = material < low ? material : low;
 		high = material > high ? material : high;
 	}
-	/* Re-detect map biome across all loaded names (multiple batches may arrive)
+	/* Re-detect map biome & campaign scope across all loaded names (multiple batches may arrive)
 	and refresh canonical PbrMaterial Astra header bits on all classified materials. */
 	{
 		uint32_t new_biome = xgpu_vulkan_scenery_detect_map_biome((const char *const *)materials.names, MATERIALS_MOST);
-		int scenery_changed = (new_biome != materials.map_biome);
+		int new_campaign = xgpu_vulkan_scenery_is_campaign_map((const char *const *)materials.names, MATERIALS_MOST);
+		int scenery_changed = (new_biome != materials.map_biome || new_campaign != materials.is_campaign);
 
 		materials.map_biome = new_biome;
+		materials.is_campaign = new_campaign;
 		for (k = 0; k < MATERIALS_MOST; k++)
 		{
 			uint8_t fam = 0u, prof = 0u;
 
 			if (materials.names[k])
-				xgpu_vulkan_scenery_classify_shader_u8(materials.names[k], new_biome, &fam, &prof);
+				xgpu_vulkan_scenery_classify_shader_ex_u8(materials.names[k], new_biome, new_campaign, &fam, &prof);
 			if (materials.scenery_family[k] != fam || materials.scenery_profile[k] != prof)
 			{
 				materials.scenery_family[k] = fam;

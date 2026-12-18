@@ -98,6 +98,7 @@ int xgpu_vulkan_surface_synth_resolve(const char *material_name,
 	struct xgpu_surface_synth_result *out);
 
 #define XGPU_SURFACE_SYNTH_HUMAN_BAKE_SIZE 1024u
+#define XGPU_SURFACE_SYNTH_CHIEF_BAKE_SIZE 2048u
 
 /* Advance the LRU frame counter and run bounded load-time Human and FP weapon/hand
  * PBR baking with Toksvig mips once per scenery_gen (called once per frame on the

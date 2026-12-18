@@ -330,6 +330,9 @@ PbrMatCold pbr_mat_load_cold(uint mat_id)
 #ifndef PT_MAT_SCENERY_FAMILY_CLIFF
 #define PT_MAT_SCENERY_FAMILY_CLIFF   7u
 #endif
+#ifndef PT_MAT_SCENERY_FAMILY_CHIEF
+#define PT_MAT_SCENERY_FAMILY_CHIEF   24u
+#endif
 
 #ifdef PBR_EVAL_FAST_TIER
 #ifndef PBR_EVAL_NO_TERRAIN
@@ -371,6 +374,7 @@ struct PbrEvalContext
     bool has_derivs;       // true when dpx/dpy/dnx/dny are valid screen-space differentials
     bool has_local;        // true when to_world transform is valid
     bool has_local_geo;    // true when local_pos & local_geo_n are directly interpolated
+    bool has_bind_pos;     // true when true bind-pose vertex position bind_pos is available
     bool uv_pre_animated;  // true if st already includes texture animation offset (e.g. Mode 0 raster senv)
     bool uv_is_prescaled;  // true if st/dst_dx/dst_dy are already multiplied by base_scale (e.g. Mode 0 raster model)
     vec2 st;
@@ -378,6 +382,7 @@ struct PbrEvalContext
     vec2 dst_dy;
     vec3 world_pos;
     vec3 local_pos;
+    vec3 bind_pos;         // true rest/bind-pose vertex position (model space, WU)
     vec3 local_geo_n;
     mat4x3 to_world;
     vec3 geo_n;            // interpolated geometric normal (unit, world space)
@@ -408,6 +413,7 @@ PbrEvalContext pbr_eval_context_init()
     ctx.has_derivs = false;
     ctx.has_local = false;
     ctx.has_local_geo = false;
+    ctx.has_bind_pos = false;
     ctx.uv_pre_animated = false;
     ctx.uv_is_prescaled = false;
     ctx.st = vec2(0.0);
@@ -415,6 +421,7 @@ PbrEvalContext pbr_eval_context_init()
     ctx.dst_dy = vec2(0.0);
     ctx.world_pos = vec3(0.0);
     ctx.local_pos = vec3(0.0);
+    ctx.bind_pos = vec3(0.0);
     ctx.local_geo_n = vec3(0.0, 0.0, 1.0);
     ctx.to_world = mat4x3(1.0);
     ctx.geo_n = vec3(0.0, 0.0, 1.0);
@@ -1101,6 +1108,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
         vec4 b1 = (det_fn == 1u) ? vec4(1.0) : vec4(0.5, 0.5, 0.5, 1.0);
         vec4 b2 = vec4(0.0);
         vec4 orm_tex = vec4(1.0, 0.0, 0.0, 0.0);
+        float norm_a = 0.5;
         vec3 shaded = ctx.geo_n;
         float cavity = 1.0;
         float pom_depth = cold.pom_depth;
@@ -1109,6 +1117,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
 
 #ifdef MATERIAL_RELIEF_GLSL
         bool want_relief = ctx.is_primary && ctx.has_derivs && !env_on_model &&
+            (hot.astra_fam != PT_MAT_SCENERY_FAMILY_CHIEF) &&
             ((hot.flags & (PBR_MAT_HAS_RELIEF | PBR_MAT_RUBBER_METAL)) != 0u);
         if (want_relief)
         {
@@ -1147,7 +1156,9 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             }
             if (has_normal && !secondary_diffuse)
             {
-                vec3 n_rgb = pbr_texel(hot.normal_slot, uv0, dux0, duy0, false).rgb;
+                vec4 n_tex = pbr_texel(hot.normal_slot, uv0, dux0, duy0, false);
+                norm_a = n_tex.a;
+                vec3 n_rgb = n_tex.rgb;
                 shaded = ctx.has_derivs
                     ? pbr_decode_dx_normal_derivs(n_rgb, ctx.geo_n, ctx.dpx, ctx.dpy, dux0, duy0, ctx.tbn)
                     : pbr_decode_dx_normal_tbn(n_rgb, ctx.tbn, ctx.geo_n);
@@ -1292,6 +1303,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             sc_in.has_derivs = ctx.has_derivs;
             sc_in.has_local = ctx.has_local;
             sc_in.has_local_geo = ctx.has_local_geo;
+            sc_in.has_bind_pos = ctx.has_bind_pos;
             sc_in.has_orm = has_orm;
             sc_in.has_synth_pbr = orm_is_synth;
             sc_in.is_fp = ctx.is_primary && ctx.is_fp;
@@ -1300,6 +1312,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             sc_in.foliage_trans_in = mat_foliage_trans;
             sc_in.world_pos = ctx.world_pos;
             sc_in.local_pos = ctx.local_pos;
+            sc_in.bind_pos = ctx.has_bind_pos ? ctx.bind_pos : ctx.local_pos;
             sc_in.local_geo_n = ctx.local_geo_n;
             sc_in.to_world = ctx.to_world;
             sc_in.face_n = ctx.geo_n;
@@ -1327,6 +1340,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             sc_in.b0 = b0;
             sc_in.b2 = b2;
             sc_in.orm = orm_tex;
+            sc_in.norm_a = norm_a;
             sc_in.raw_diffuse = max(raw_model_diffuse, vec3(0.0));
             sc_in.diffuse = max(diffuse, vec3(0.0));
             sc_in.specular = specular;

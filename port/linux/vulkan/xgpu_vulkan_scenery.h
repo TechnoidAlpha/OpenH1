@@ -47,6 +47,7 @@ finishes (lt/fp_weapon_finish.glsl).
 #define XGPU_SCENERY_FAMILY_SPIRIT       21u
 #define XGPU_SCENERY_FAMILY_BUMBLEBEE    22u
 #define XGPU_SCENERY_FAMILY_HUMAN        23u
+#define XGPU_SCENERY_FAMILY_CHIEF        24u
 
 /* Rock biome profiles (matching lt/scenery_rock.glsl) */
 #define XGPU_SCENERY_ROCK_BEACH          0u
@@ -161,6 +162,10 @@ finishes (lt/fp_weapon_finish.glsl).
 #define XGPU_SCENERY_HUMAN_EYES             10u
 #define XGPU_SCENERY_HUMAN_TEETH            11u
 
+/* Master Chief R15 campaign profiles (family 24u, lt/actor_chief.glsl) */
+#define XGPU_SCENERY_CHIEF_ARMOR            0u
+#define XGPU_SCENERY_CHIEF_VISOR            1u
+
 /* Standalone double-precision port of tools/rock_study/contact.py::contact().
  * rock_tris_xyz:   rock_tri_count * 9 floats (world-space triangles)
  * ground_tris_xyz: ground_tri_count * 9 floats (nearby terrain triangles)
@@ -177,14 +182,27 @@ int xgpu_vulkan_scenery_fit_rock_contact(
  * Returns biome profile 0..4, or UINT32_MAX if unknown / Custom Edition. */
 uint32_t xgpu_vulkan_scenery_detect_map_biome(const char *const *names, uint32_t count);
 
+/* Return 1 iff loaded shader names belong to a retail campaign map:
+ * at least one shader starts with levels/{a10,a30,a50,b30,b40,c10,c20,c40,d20,d40}/
+ * and zero start with levels/test/ or levels/ui/. */
+int xgpu_vulkan_scenery_is_campaign_map(const char *const *names, uint32_t count);
+
 /* Classify a single shader tag path given detected map_biome (0..4 or UINT32_MAX).
  * Returns XGPU_SCENERY_FAMILY_* (0..255) and writes full 8-bit profile (0..255) to *out_profile if non-NULL. */
 uint32_t xgpu_vulkan_scenery_classify_shader(const char *name, uint32_t map_biome, uint32_t *out_profile);
+
+/* Campaign-aware shader classification (gates campaign-only studies such as Master Chief R15
+ * so multiplayer maps sharing characters/cyborg/shaders/{armor,visor} stay untouched). */
+uint32_t xgpu_vulkan_scenery_classify_shader_ex(const char *name, uint32_t map_biome,
+	int is_campaign, uint32_t *out_profile);
 
 /* Classify a single shader tag path into full 8-bit family (0..255) and profile (0..255)
  * ready for canonical 128B PbrMaterial header packing (PBR_HDR_ASTRA_FAM / PBR_HDR_ASTRA_PROF). */
 void xgpu_vulkan_scenery_classify_shader_u8(const char *name, uint32_t map_biome,
 	uint8_t *out_family, uint8_t *out_profile);
+
+void xgpu_vulkan_scenery_classify_shader_ex_u8(const char *name, uint32_t map_biome,
+	int is_campaign, uint8_t *out_family, uint8_t *out_profile);
 
 /* Return 1 if shader name is a walkable ground/terrain shader for rock contact. */
 int xgpu_vulkan_scenery_is_ground_shader(const char *name);

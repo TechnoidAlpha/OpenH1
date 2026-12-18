@@ -248,7 +248,7 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
     mat4x3 to_world = primary_load_xform(inst_at + SCENE_INSTANCE_TRANSFORM);
     mat4x3 prev_to_world = primary_load_xform(prev_at + SCENE_INSTANCE_PREV_TRANSFORM);
 
-    vec3 world_pos[3], prev_world_pos[3], local_pos[3];
+    vec3 world_pos[3], prev_world_pos[3], local_pos[3], bind_pos[3];
     vec3 local_n[3], local_t[3];
     vec2 uv[3];
     float flip = 1.0;
@@ -261,6 +261,8 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
         if ((table.words[attr_at + 5u] & 1u) != 0u)
             flip = -1.0;
 
+        uint p_at = positions + idx * 3u;
+        vec3 bpos = uintBitsToFloat(uvec3(table.words[p_at + 0u], table.words[p_at + 1u], table.words[p_at + 2u]));
         vec3 lpos;
         if (skinned != 0u)
         {
@@ -274,11 +276,11 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
         }
         else
         {
-            uint p_at = positions + idx * 3u;
-            lpos = uintBitsToFloat(uvec3(table.words[p_at + 0u], table.words[p_at + 1u], table.words[p_at + 2u]));
+            lpos = bpos;
             local_n[c] = primary_unfold(unpackSnorm2x16(table.words[attr_at + 2u]));
             local_t[c] = primary_unfold(unpackSnorm2x16(table.words[attr_at + 3u]));
         }
+        bind_pos[c] = bpos;
         local_pos[c] = lpos;
         world_pos[c] = to_world * vec4(lpos, 1.0);
 
@@ -415,6 +417,7 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
     mat3 tbn = mat3(T, B, geo_n);
 
     vec3 p_local = w.x * local_pos[0] + w.y * local_pos[1] + w.z * local_pos[2];
+    vec3 p_bind = w.x * bind_pos[0] + w.y * bind_pos[1] + w.z * bind_pos[2];
     vec3 ng_raw = cross(local_pos[1] - local_pos[0], local_pos[2] - local_pos[0]);
     vec3 ng_obj = dot(ng_raw, ng_raw) > 1.0e-18 ? normalize(ng_raw) : vec3(0.0, 0.0, 1.0);
     vec3 flat_w = area > 1.0e-24 ? normalize(plane) : geo_n;
@@ -449,11 +452,13 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
     ctx.has_derivs = true;
     ctx.has_local = true;
     ctx.has_local_geo = true;
+    ctx.has_bind_pos = true;
     ctx.st = st;
     ctx.dst_dx = duv_dx;
     ctx.dst_dy = duv_dy;
     ctx.world_pos = p_curr;
     ctx.local_pos = p_local;
+    ctx.bind_pos = p_bind;
     ctx.local_geo_n = ng_obj;
     ctx.to_world = to_world;
     ctx.geo_n = geo_n;

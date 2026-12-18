@@ -1508,7 +1508,7 @@ roughness = 0.03
 reflectance = 0.96
 specular_tint = [1.0, 0.74, 0.24]
 body = 1
-reason = "MJOLNIR Mark V vacuum-deposited gold mirror visor: razor-sharp physical gold conductor reflection"
+reason = "MJOLNIR Mark V vacuum-deposited gold mirror visor (shared MP default; campaign maps use Master Chief R15 opaque gold rough=0.254 F0=(0.76,0.465,0.062) zero-emission profile)"
 
 ["characters/cyborg/shaders/armor"]
 roughness = 0.34
@@ -1517,7 +1517,7 @@ body = 1
 parallax = 0.005
 relief_bump = 0.72
 relief_ao = 0.42
-reason = "MJOLNIR Mark V Spartan armor plating (retail b40/c40/MP tag path): satin metallic combat armor with panel relief"
+reason = "MJOLNIR Mark V Spartan armor plating (shared MP default; campaign maps use Master Chief R15 Track 4 2048x2048 bake + actor_chief.glsl)"
 
 ["characters/cyborg/fp/shaders/armor hands"]
 roughness = 0.34

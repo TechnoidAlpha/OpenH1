@@ -113,6 +113,51 @@ uint32_t xgpu_vulkan_scenery_detect_map_biome(const char *const *names, uint32_t
 	return best_rule < rule_count ? rules[best_rule].biome : UINT32_MAX;
 }
 
+int xgpu_vulkan_scenery_is_campaign_map(const char *const *names, uint32_t count)
+{
+	static const char *const campaign_prefixes[] = {
+		"levels/a10/",
+		"levels/a30/",
+		"levels/a50/",
+		"levels/b30/",
+		"levels/b40/",
+		"levels/c10/",
+		"levels/c20/",
+		"levels/c40/",
+		"levels/d20/",
+		"levels/d40/",
+	};
+	int has_campaign = 0;
+	uint32_t i;
+	char folded[256];
+
+	if (!names || !count)
+		return 0;
+	for (i = 0u; i < count; i++)
+	{
+		size_t p;
+
+		if (!names[i] || !names[i][0])
+			continue;
+		scenery_fold_copy(names[i], folded, sizeof(folded));
+		if (strncmp(folded, "levels/test/", 12) == 0 ||
+			strncmp(folded, "levels/ui/", 10) == 0)
+			return 0;
+		if (!has_campaign && strncmp(folded, "levels/", 7) == 0)
+		{
+			for (p = 0; p < sizeof(campaign_prefixes) / sizeof(campaign_prefixes[0]); p++)
+			{
+				if (strncmp(folded, campaign_prefixes[p], 11) == 0)
+				{
+					has_campaign = 1;
+					break;
+				}
+			}
+		}
+	}
+	return has_campaign;
+}
+
 static uint32_t scenery_infer_rock_profile(const char *folded)
 {
 	if (strstr(folded, "snow") || strstr(folded, "ice"))
@@ -228,7 +273,8 @@ static int scenery_is_cliff_shader(const char *folded, int *out_is_ice)
 	return 0;
 }
 
-uint32_t xgpu_vulkan_scenery_classify_shader(const char *name, uint32_t map_biome, uint32_t *out_profile)
+uint32_t xgpu_vulkan_scenery_classify_shader_ex(const char *name, uint32_t map_biome,
+	int is_campaign, uint32_t *out_profile)
 {
 	char folded[256];
 	int cliff_ice = 0;
@@ -298,6 +344,29 @@ uint32_t xgpu_vulkan_scenery_classify_shader(const char *name, uint32_t map_biom
 		if (!scenery_env_enabled("HALO_FP_FINISH"))
 			return XGPU_SCENERY_FAMILY_NONE;
 		return XGPU_SCENERY_FAMILY_FP_GLOVE;
+	}
+	/* Master Chief R15: strictly campaign-only (bloodgulch.map & other MP maps share identical
+	 * characters/cyborg/shaders/{armor,visor} tags; light shield, light shield generator, and
+	 * characters/cyborg/fp/shaders/ are strictly excluded). */
+	if (is_campaign && strncmp(folded, "characters/cyborg/shaders/", 26) == 0)
+	{
+		const char *leaf = folded + 26;
+
+		if (!scenery_env_enabled("HALO_ACTOR_CHIEF_R15"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (strcmp(leaf, "armor") == 0)
+		{
+			if (out_profile)
+				*out_profile = XGPU_SCENERY_CHIEF_ARMOR;
+			return XGPU_SCENERY_FAMILY_CHIEF;
+		}
+		if (strcmp(leaf, "visor") == 0)
+		{
+			if (out_profile)
+				*out_profile = XGPU_SCENERY_CHIEF_VISOR;
+			return XGPU_SCENERY_FAMILY_CHIEF;
+		}
+		return XGPU_SCENERY_FAMILY_NONE;
 	}
 	if (strcmp(folded, "weapons/frag grenade/shaders/frag metal") == 0)
 	{
@@ -676,16 +745,27 @@ uint32_t xgpu_vulkan_scenery_classify_shader(const char *name, uint32_t map_biom
 	return XGPU_SCENERY_FAMILY_NONE;
 }
 
-void xgpu_vulkan_scenery_classify_shader_u8(const char *name, uint32_t map_biome,
-	uint8_t *out_family, uint8_t *out_profile)
+uint32_t xgpu_vulkan_scenery_classify_shader(const char *name, uint32_t map_biome, uint32_t *out_profile)
+{
+	return xgpu_vulkan_scenery_classify_shader_ex(name, map_biome, 0, out_profile);
+}
+
+void xgpu_vulkan_scenery_classify_shader_ex_u8(const char *name, uint32_t map_biome,
+	int is_campaign, uint8_t *out_family, uint8_t *out_profile)
 {
 	uint32_t prof = 0u;
-	uint32_t fam = xgpu_vulkan_scenery_classify_shader(name, map_biome, &prof);
+	uint32_t fam = xgpu_vulkan_scenery_classify_shader_ex(name, map_biome, is_campaign, &prof);
 
 	if (out_family)
 		*out_family = (uint8_t)(fam & XGPU_SCENERY_FAMILY_MASK);
 	if (out_profile)
 		*out_profile = (uint8_t)(prof & XGPU_SCENERY_PROFILE_MASK_8BIT);
+}
+
+void xgpu_vulkan_scenery_classify_shader_u8(const char *name, uint32_t map_biome,
+	uint8_t *out_family, uint8_t *out_profile)
+{
+	xgpu_vulkan_scenery_classify_shader_ex_u8(name, map_biome, 0, out_family, out_profile);
 }
 
 int xgpu_vulkan_scenery_is_ground_shader(const char *name)

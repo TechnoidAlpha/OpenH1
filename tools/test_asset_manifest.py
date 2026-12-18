@@ -34,6 +34,7 @@ EXPECTED_STUDIES = {
     "Field Marine R6",
     "Crewman R4",
     "Pilot R4",
+    "Master Chief R15",
 }
 
 EXPECTED_HUMAN_PROFILE_IDS = {0, 2, 3, 4, 5, 6, 7, 8}
@@ -126,6 +127,10 @@ int main(void)
     printf("    \\"recipe_id_min\\": %u,\\n", XGPU_ASSET_RECIPE_ID_MIN);
     printf("    \\"recipe_id_max\\": %u,\\n", XGPU_ASSET_RECIPE_ID_MAX);
     printf("    \\"family_max\\": %u,\\n", XGPU_ASSET_FAMILY_MAX);
+    printf("    \\"family_human\\": %u,\\n", XGPU_SCENERY_FAMILY_HUMAN);
+    printf("    \\"family_chief\\": %u,\\n", XGPU_SCENERY_FAMILY_CHIEF);
+    printf("    \\"chief_bake_count\\": %u,\\n", XGPU_ASSET_CHIEF_BAKE_COUNT);
+    printf("    \\"chief_bake_size\\": %u,\\n", XGPU_SURFACE_SYNTH_CHIEF_BAKE_SIZE);
     printf("    \\"human_profile_max_id\\": %u,\\n", XGPU_ASSET_HUMAN_PROFILE_MAX_ID);
     printf("    \\"human_bake_size\\": %u,\\n", XGPU_SURFACE_SYNTH_HUMAN_BAKE_SIZE);
     printf("    \\"pbr_fam_mask\\": %u,\\n", PBR_HDR_ASTRA_FAM_MASK);
@@ -260,7 +265,7 @@ def test_human_profile_manifest_invariants(manifest_data):
     c = manifest_data["constants"]
     profiles = manifest_data["human_profiles"]
     human_study_names = {
-        s["study_name"] for s in manifest_data["studies"] if s["scenery_family"] == c["family_max"]
+        s["study_name"] for s in manifest_data["studies"] if s["scenery_family"] == c["family_human"]
     }
 
     assert len(profiles) == 8
@@ -290,7 +295,7 @@ def test_study_manifest_invariants(manifest_data):
     c = manifest_data["constants"]
     studies = manifest_data["studies"]
 
-    assert len(studies) == 15
+    assert len(studies) == 16
     assert {s["study_name"] for s in studies} == EXPECTED_STUDIES
 
     seen_slugs = set()
@@ -337,8 +342,20 @@ def test_study_manifest_invariants(manifest_data):
     assert (by_name["Pickups R3"]["flags"] & FLAG_TRANSMISSIVE_ATTACH) != 0
 
     # Human study reserved slots must match the 8 Human UV-chart profiles x 2 slots.
-    human_study_slots = sum(s["bake_slots_reserved"] for s in studies if s["scenery_family"] == c["family_max"])
+    human_study_slots = sum(s["bake_slots_reserved"] for s in studies if s["scenery_family"] == c["family_human"])
     assert human_study_slots == len(manifest_data["human_profiles"]) * c["slots_per_bake"] == 16
+
+    # Master Chief R15 campaign study invariants (family 24, bucket 5 actors_fp, 2048x2048 Track 4 bake = 2 slots).
+    chief = by_name["Master Chief R15"]
+    assert chief["asset_slug"] == "chief-r15"
+    assert chief["scenery_family"] == c["family_chief"] == 24
+    assert chief["shade_bucket"] == 5
+    assert chief["bake_mode"] == 1
+    assert chief["bake_slots_reserved"] == c["chief_bake_count"] * c["slots_per_bake"] == 2
+    assert c["chief_bake_size"] == 2048
+    assert (chief["flags"] & (FLAG_GEOMETRY_REFINED | FLAG_MULTI_LOD | FLAG_BONE_ATTACHMENT | FLAG_BAKED_TOKSVIG)) == (
+        FLAG_GEOMETRY_REFINED | FLAG_MULTI_LOD | FLAG_BONE_ATTACHMENT | FLAG_BAKED_TOKSVIG
+    )
 
 
 def test_track4_bindless_slot_budget(manifest_data):
@@ -356,8 +373,9 @@ def test_track4_bindless_slot_budget(manifest_data):
 
     fp_slots = len(bakes) * c["slots_per_bake"]
     human_slots = len(profiles) * c["slots_per_bake"]
-    total_slots = fp_slots + human_slots
-    assert total_slots == 64
+    chief_slots = c["chief_bake_count"] * c["slots_per_bake"]
+    total_slots = fp_slots + human_slots + chief_slots
+    assert total_slots == 66
     assert total_slots <= c["bindless_budget"], (
         f"Track 4 bindless slot overflow: {total_slots} > {c['bindless_budget']}"
     )

@@ -47,8 +47,9 @@ Onboarding a new Astra study (Chief R9, Elites, Grunts, Flood, Spirit, Bumblebee
 /* Valid ID ranges for automated validation and compile-time checks */
 #define XGPU_ASSET_RECIPE_ID_MIN           ((uint32_t)XGPU_SURFACE_SYNTH_CYBORG_ARMOR_HANDS)
 #define XGPU_ASSET_RECIPE_ID_MAX           ((uint32_t)XGPU_SURFACE_SYNTH_COVENANT_LUMINOUS)
-#define XGPU_ASSET_FAMILY_MAX              XGPU_SCENERY_FAMILY_HUMAN
+#define XGPU_ASSET_FAMILY_MAX              XGPU_SCENERY_FAMILY_CHIEF
 #define XGPU_ASSET_HUMAN_PROFILE_MAX_ID    XGPU_SCENERY_HUMAN_TEETH
+#define XGPU_ASSET_CHIEF_BAKE_COUNT        1u
 
 /* Canonical family & human profile ID snapshots for cross-header _Static_assert checks */
 #define XGPU_ASSET_MANIFEST_FAM_FRAG_GRENADE        6u
@@ -63,6 +64,7 @@ Onboarding a new Astra study (Chief R9, Elites, Grunts, Flood, Spirit, Bumblebee
 #define XGPU_ASSET_MANIFEST_FAM_WRAITH              19u
 #define XGPU_ASSET_MANIFEST_FAM_SHADE               20u
 #define XGPU_ASSET_MANIFEST_FAM_HUMAN               23u
+#define XGPU_ASSET_MANIFEST_FAM_CHIEF               24u
 
 #define XGPU_ASSET_MANIFEST_HUMAN_PROF_MARINE_HELMET 0u
 #define XGPU_ASSET_MANIFEST_HUMAN_PROF_MARINE_ARMS   2u
@@ -348,13 +350,13 @@ static const struct xgpu_asset_human_profile_entry xgpu_asset_human_profile_mani
 #define XGPU_ASSET_HUMAN_PROFILE_MANIFEST_COUNT \
 	((uint32_t)(sizeof(xgpu_asset_human_profile_manifest) / sizeof(xgpu_asset_human_profile_manifest[0])))
 
-/* ---------- 3. Integrated Astra Asset Study Manifest (15 studies) */
+/* ---------- 3. Integrated Astra Asset Study Manifest (16 studies) */
 
 struct xgpu_asset_study_manifest
 {
 	const char *asset_slug;       /* Handoff slug (build/handoff/<asset-slug>/) */
 	const char *study_name;       /* Canonical Astra study & revision label */
-	uint32_t scenery_family;      /* XGPU_SCENERY_FAMILY_* (1..23) */
+	uint32_t scenery_family;      /* XGPU_SCENERY_FAMILY_* (1..24) */
 	uint32_t shade_bucket;        /* enum xgpu_asset_shade_bucket (0..5) */
 	uint32_t bake_mode;           /* enum xgpu_asset_bake_mode */
 	uint32_t flags;               /* Bitmask of XGPU_ASSET_FLAG_* */
@@ -507,6 +509,16 @@ static const struct xgpu_asset_study_manifest xgpu_asset_study_manifest[] = {
 		XGPU_ASSET_FLAG_BAKED_TOKSVIG | XGPU_ASSET_FLAG_BONE_ATTACHMENT |
 			XGPU_ASSET_FLAG_TRANSMISSIVE_ATTACH,
 		2u /* 1 UV-chart profile x 2 slots (normal + ORM) */
+	},
+	{
+		"chief-r15",
+		"Master Chief R15",
+		XGPU_SCENERY_FAMILY_CHIEF,
+		XGPU_ASSET_BUCKET_ACTORS_FP,
+		XGPU_ASSET_BAKE_BAKED_TOKSVIG,
+		XGPU_ASSET_FLAG_GEOMETRY_REFINED | XGPU_ASSET_FLAG_MULTI_LOD |
+			XGPU_ASSET_FLAG_BONE_ATTACHMENT | XGPU_ASSET_FLAG_BAKED_TOKSVIG,
+		2u /* 1 campaign armor 2048x2048 atlas+gutter bake x 2 slots (normal+sd + ORM) */
 	},
 };
 
