@@ -186,7 +186,7 @@ void glassed_screen_pod_fall(long now, short phase, long phase_time, long play_s
 	long *fall_start, long *planned);
 
 /* the call-out's lines each pod has had, and whether this machine has had
-a tick of the match */
+a tick in PLAY or ENDGAME */
 struct glassed_screen_callout
 {
 	boolean seen;
@@ -196,10 +196,12 @@ struct glassed_screen_callout
 
 /* one tick of the call-out (pure): each pod's fall's start and the line due
 for it now (enum glassed_screen_pod_line), the lines had kept. On this
-machine's first tick of the match, a pod that fell before it is passed
-over with no line */
+machine's first tick in PLAY or ENDGAME (a machine that joins late has
+LOBBY's until the host's state comes), a pod already landed (fall_ticks
+after its fall) is passed over with no line */
 void glassed_screen_callout_step(struct glassed_screen_callout *callout, long now, short phase, long phase_time,
-	long play_start, long const *drop_ticks, short pod_count, long warning_ticks, long *fall_start, short *lines);
+	long play_start, long const *drop_ticks, short pod_count, long warning_ticks, long fall_ticks, long *fall_start,
+	short *lines);
 
 /* the line due for a pod at the tick now: its fall's start as the loot has
 it (royale_loot_pod_fall_start: NONE before PLAY, ENDGAME's start if that

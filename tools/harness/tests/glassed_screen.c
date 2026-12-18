@@ -100,6 +100,8 @@ static boolean game_team_is_enemy(short team, short other) { return team != othe
 #include "generated.inc"
 
 #define TICKS 30
+/* a pod's fall (royale_loot.h's ROYALE_LOOT_POD_FALL_SECONDS, 6) */
+#define FALL_TICKS (6 * TICKS)
 static real const land_minimum[2] = { -80.5f, -80.0f };
 static real const land_maximum[2] = { 102.5f, 76.5f };
 
@@ -145,7 +147,7 @@ static void pod_lines(struct clock_step const *steps, long count, long play_star
 		short lines[3];
 
 		glassed_screen_callout_step(&callout, now, phase, steps[step].phase_time, playing ? play_start : NONE,
-			drop_ticks, 3, GLASSED_SCREEN_POD_WARNING_SECONDS * TICKS, fall_start, lines);
+			drop_ticks, 3, GLASSED_SCREEN_POD_WARNING_SECONDS * TICKS, FALL_TICKS, fall_start, lines);
 		for (pod = 0; pod < 3; pod++)
 		{
 			struct pod_result *result = &results[pod];
@@ -509,6 +511,66 @@ int main(int argc, char **argv)
 				"ENDGAME at PLAY's start: pod %d's line at %ld (the crate's %ld), %d warnings", pod, result->fall_tick,
 				result->loot_tick, result->warnings);
 		}
+		return 0;
+	}
+	CASE("callout-late")
+	{
+		/* this machine's first tick in PLAY or ENDGAME: a pod already landed
+		is not called. A client that sees ENDGAME at PLAY's start a tick
+		late (its first tick there 301, phase time 1): all three pods
+		called on that tick, the loot's */
+		long count = 0;
+		long now;
+		short const drops[3] = { 35, 80, 130 };
+		short const late_drops[3] = { 35, 155, 160 };
+		struct pod_result results[3];
+		short pod;
+
+		for (now = 0; now <= 4000; now++)
+		{
+			if (now == 300)
+				continue;
+			steps[count].now = now;
+			steps[count].phase = now < 300 ? ROYALE_PHASE_INSERTION : ROYALE_PHASE_ENDGAME;
+			steps[count].phase_time = now < 300 ? now : now - 300;
+			count++;
+		}
+		pod_lines(steps, count, 300, drops, results);
+		for (pod = 0; pod < 3; pod++)
+		{
+			struct pod_result const *result = &results[pod];
+
+			CHECK(result->fall_tick == 301 && result->loot_tick == 301 && result->falls == 1 && result->warnings == 0,
+				"ENDGAME at PLAY's start, seen a tick late: pod %d's line at %ld (the crate's %ld), %d lines", pod,
+				result->fall_tick, result->loot_tick, result->falls);
+		}
+		/* a machine that joins late: LOBBY's clock (ticks 0 to 60) until the
+		host's state comes, then PLAY's from tick 5000 (PLAY began at 300).
+		Pod 0 (fell at 1350) landed long before: no line. Pod 1 (fell at
+		4950) still falls: its line at once. Pod 2 (falls at 5100): its
+		warning at once (inside the five seconds), its fall's line on time */
+		count = 0;
+		for (now = 0; now <= 60; now++, count++)
+		{
+			steps[count].now = now;
+			steps[count].phase = ROYALE_PHASE_LOBBY;
+			steps[count].phase_time = now;
+		}
+		for (now = 5000; now <= 9000; now++, count++)
+		{
+			steps[count].now = now;
+			steps[count].phase = ROYALE_PHASE_PLAY;
+			steps[count].phase_time = now - 300;
+		}
+		pod_lines(steps, count, 300, late_drops, results);
+		CHECK(results[0].falls == 0 && results[0].warnings == 0,
+			"a late joiner told of a pod landed before they came: %d fall lines (at %ld), %d warnings", results[0].falls,
+			results[0].fall_tick, results[0].warnings);
+		CHECK(results[1].falls == 1 && results[1].fall_tick == 5000 && results[1].warnings == 0,
+			"a late joiner not told of a pod still falling: %d fall lines at %ld", results[1].falls, results[1].fall_tick);
+		CHECK(results[2].warnings == 1 && results[2].warning_tick == 5000 && results[2].falls == 1 &&
+			results[2].fall_tick == 5100, "a late joiner's next pod: %d warnings at %ld, %d fall lines at %ld",
+			results[2].warnings, results[2].warning_tick, results[2].falls, results[2].fall_tick);
 		return 0;
 	}
 	CASE("pod-falls")

@@ -14,7 +14,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, constant, enum_with, function, mutated, read, run, structure  # noqa: E402
 
-CASES = ["map", "fire", "pod-state", "model", "callout-host", "callout-client", "pod-falls", "arrow", "told", "way",
+CASES = ["map", "fire", "pod-state", "model", "callout-host", "callout-client", "callout-late", "pod-falls", "arrow", "told", "way",
          "tags", "squad-others", "squadmate", "enemy", "pings-gate", "pings-sees"]
 
 # a fault, the case that must catch it, and the check's message it must fail at
@@ -50,6 +50,12 @@ NEGATIVE_CONTROLS = {
     "warned-never-latched": (("if (lines[index] != GLASSED_SCREEN_POD_LINE_NONE)\n\t\t\tcallout->warned[index] = TRUE;",
                               "if (lines[index] != GLASSED_SCREEN_POD_LINE_NONE)\n\t\t\t;"), "callout-host",
                              "warnings"),
+    # the first tick's guard set in LOBBY (a late joiner told of pods long landed)
+    "guard-in-lobby": (("callout->seen = callout->seen || playing;", "callout->seen = TRUE;"), "callout-late",
+                       "a late joiner told of a pod landed"),
+    # the guard passing over a pod that has only begun to fall (a late ENDGAME's lines lost)
+    "guard-fallen": (("now >= fall_start[index] + fall_ticks)", "now > fall_start[index])"), "callout-late",
+                     "ENDGAME at PLAY's start, seen a tick late"),
     # ENDGAME's start taken as the tick now, not from the phase's ticks
     "endgame-start-now": (("phase == ROYALE_PHASE_ENDGAME ? now - phase_time : NONE",
                            "phase == ROYALE_PHASE_ENDGAME ? now : NONE"), "pod-falls", "the fall's start in ENDGAME"),

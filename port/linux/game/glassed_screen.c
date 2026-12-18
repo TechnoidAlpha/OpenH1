@@ -308,21 +308,24 @@ void glassed_screen_callout_step(
 	long const *drop_ticks,
 	short pod_count,
 	long warning_ticks,
+	long fall_ticks,
 	long *fall_start,
 	short *lines)
 {
-	boolean first = !callout->seen;
+	boolean playing = phase == ROYALE_PHASE_PLAY || phase == ROYALE_PHASE_ENDGAME;
+	boolean first = playing && !callout->seen;
 	short index;
 
-	callout->seen = TRUE;
+	callout->seen = callout->seen || playing;
 	for (index = 0; index < pod_count && index < GLASSED_SCREEN_MAXIMUM_PODS; index++)
 	{
 		long planned;
 
 		glassed_screen_pod_fall(now, phase, phase_time, play_start, drop_ticks[index], &fall_start[index], &planned);
-		/* (a pod that fell before this machine's first tick of the match:
-		not called) */
-		if (first && fall_start[index] != NONE && now > fall_start[index])
+		/* (a pod already landed at this machine's first tick in PLAY or
+		ENDGAME, as for a machine that joins late: not called; one still
+		falling is, as is one a client's late ENDGAME drops) */
+		if (first && fall_start[index] != NONE && now >= fall_start[index] + fall_ticks)
 		{
 			callout->warned[index] = TRUE;
 			callout->called[index] = TRUE;
@@ -784,7 +787,7 @@ static void glassed_screen_pods_tick(
 		drop_ticks[index] = royale_seconds_to_ticks((real)plan->pods[index].drop_second);
 	glassed_screen_callout_step(&glassed_screen.callout, royale_match_time(), (short)royale_phase(), royale_phase_time(),
 		royale_play_start_time(), drop_ticks, count, royale_seconds_to_ticks((real)GLASSED_SCREEN_POD_WARNING_SECONDS),
-		fall_start, lines);
+		MAX(royale_seconds_to_ticks(ROYALE_LOOT_POD_FALL_SECONDS), 1), fall_start, lines);
 	for (index = 0; index < count; index++)
 	{
 		short spot = plan->pods[index].spot;
