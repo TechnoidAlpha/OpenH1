@@ -17,6 +17,9 @@ upgrades via a data-driven recipe registry keyed by model/shader tag path:
 - Covenant Jackal  ("characters/jackal/jackal", R4 head/eyes/arms + shield)
 - M12 Warthog R8   ("vehicles/warthog/warthog", PN + R8 step relief + wheel)
 - D77-TC Pelican   ("vehicles/pelican/pelican", R6 hull/bay/seats, rigid)
+- FP Viewmodels    (Sniper Rifle, Plasma Rifle, Plasma Pistol, Needler,
+                    Assault Rifle, Pistol + R5 crown/arch, Shotgun + R5 profile,
+                    Rocket Launcher + R5 body/tubes, Cyborg Hands hybrid)
 
 Runtime switches:
 - HALO_HOST_MESH_REFINE    (default ON;  "0" disables host refinement)
@@ -27,6 +30,9 @@ Runtime switches:
 - HALO_ACTOR_JACKAL_R4     (default ON;  "0" disables Jackal R4 geometry)
 - HALO_WARTHOG_R8_GEO      (default ON;  "0" disables Warthog R8 hull relief)
 - HALO_VEHICLE_PELICAN     (default ON;  "0" disables Pelican R6 geometry)
+- HALO_FP_BEVEL            (default ON;  "0" disables FP hard-surface beveling)
+- HALO_FP_NORMAL_PROFILES  (default ON;  "0" disables Shotgun/Pistol FP profiles)
+- HALO_FP_LAUNCHER_R5      (default ON;  "0" disables Rocket Launcher R5 profile)
 */
 
 #ifndef __HALO_VULKAN_RT_MESH_REFINE_H
@@ -314,16 +320,25 @@ enum
 	RT_REFINE_TIER_CROWD = 2,
 	RT_REFINE_TIER_FAR   = 3,
 
-	RT_RECIPE_NONE           = 0,
-	RT_RECIPE_CHIEF_R15      = 1,
-	RT_RECIPE_MARINE_ARMORED = 2,
-	RT_RECIPE_MARINE_FIELD   = 3,
-	RT_RECIPE_CREWMAN        = 4,
-	RT_RECIPE_PILOT          = 5,
-	RT_RECIPE_JACKAL         = 6,
-	RT_RECIPE_WARTHOG        = 7,
-	RT_RECIPE_PELICAN        = 8,
-	RT_RECIPE_COUNT          = 9,
+	RT_RECIPE_NONE               = 0,
+	RT_RECIPE_CHIEF_R15          = 1,
+	RT_RECIPE_MARINE_ARMORED     = 2,
+	RT_RECIPE_MARINE_FIELD       = 3,
+	RT_RECIPE_CREWMAN            = 4,
+	RT_RECIPE_PILOT              = 5,
+	RT_RECIPE_JACKAL             = 6,
+	RT_RECIPE_WARTHOG            = 7,
+	RT_RECIPE_PELICAN            = 8,
+	RT_RECIPE_FP_SNIPER          = 9,
+	RT_RECIPE_FP_PLASMA_RIFLE    = 10,
+	RT_RECIPE_FP_PLASMA_PISTOL   = 11,
+	RT_RECIPE_FP_NEEDLER         = 12,
+	RT_RECIPE_FP_ASSAULT_RIFLE   = 13,
+	RT_RECIPE_FP_PISTOL          = 14,
+	RT_RECIPE_FP_SHOTGUN         = 15,
+	RT_RECIPE_FP_ROCKET_LAUNCHER = 16,
+	RT_RECIPE_FP_CYBORG_HANDS    = 17,
+	RT_RECIPE_COUNT              = 18,
 
 	/* Sentinel material ID emitted for Pilot R4 smoked optical visor glass;
 	 * xgpu_vulkan_rt.c resolves this to a host-registered transparent glass slot. */

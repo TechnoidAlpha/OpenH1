@@ -1145,9 +1145,9 @@ static void verify_upgrade_invariants(const char *label, const struct rt_refine_
 int main(void)
 {
 	/* 1. Registry sanity */
-	if (rt_mesh_refine_recipe_count() != 8)
+	if (rt_mesh_refine_recipe_count() != 17)
 	{
-		fprintf(stderr, "FAIL: expected 8 recipes, got %d\n", rt_mesh_refine_recipe_count());
+		fprintf(stderr, "FAIL: expected 17 recipes, got %d\n", rt_mesh_refine_recipe_count());
 		return 1;
 	}
 	for (int rid = 1; rid < RT_RECIPE_COUNT; rid++)
@@ -1486,6 +1486,84 @@ static void check_mesh(const char *lbl, const struct rt_refine_upgrade *u, uint3
 	}
 }
 
+static void check_mesh_with_err(
+	const char *lbl,
+	const struct rt_refine_upgrade *u,
+	uint32_t max_nodes,
+	uint32_t expected_trans,
+	double *out_max_nrm_err)
+{
+	const struct rt_refine_mesh *m = &u->mesh;
+	double max_err = 0.0;
+	if (!m->vcount || !m->tcount || u->opaque_count > m->tcount)
+	{
+		fprintf(stderr, "FAIL %s bad counts (%u / %u)\n", lbl, u->opaque_count, m->tcount);
+		exit(60);
+	}
+	if ((m->tcount - u->opaque_count) != expected_trans)
+	{
+		fprintf(stderr, "FAIL %s transparent count mismatch: got %u expected %u\n",
+			lbl, m->tcount - u->opaque_count, expected_trans);
+		exit(65);
+	}
+	for (uint32_t i = 0; i < m->vcount; i++)
+	{
+		for (uint32_t d = 0; d < 3u; d++)
+			if (!isfinite(m->pos[i*3u+d])) { fprintf(stderr, "FAIL %s NaN pos\n", lbl); exit(61); }
+		if (!isfinite(m->uv[i*2u+0u]) || !isfinite(m->uv[i*2u+1u]))
+		{
+			fprintf(stderr, "FAIL %s NaN uv\n", lbl);
+			exit(61);
+		}
+		double nx = m->nrm[i*3u+0u], ny = m->nrm[i*3u+1u], nz = m->nrm[i*3u+2u];
+		double tx = m->tan[i*3u+0u], ty = m->tan[i*3u+1u], tz = m->tan[i*3u+2u];
+		double bx = m->bin[i*3u+0u], by = m->bin[i*3u+1u], bz = m->bin[i*3u+2u];
+		double nl = sqrt(nx*nx + ny*ny + nz*nz);
+		double tl = sqrt(tx*tx + ty*ty + tz*tz);
+		double bl = sqrt(bx*bx + by*by + bz*bz);
+		double err = fabs(nl - 1.0);
+		if (err > max_err) max_err = err;
+		if (err >= 1e-6 || fabs(tl - 1.0) >= 1e-5 || fabs(bl - 1.0) >= 1e-5 || fabs(nx*tx + ny*ty + nz*tz) > 1e-5)
+		{
+			fprintf(stderr, "FAIL %s bad TBN v=%u nl=%.9f tl=%.9f bl=%.9f\n", lbl, i, nl, tl, bl);
+			exit(62);
+		}
+		if (u->skinned)
+		{
+			uint16_t n0 = m->nodes2[i*2u+0u], n1 = m->nodes2[i*2u+1u];
+			float w0 = m->weights2[i*2u+0u], w1 = m->weights2[i*2u+1u];
+			if (n0 >= max_nodes || n1 >= max_nodes || w0 < -1e-5f || w1 < -1e-5f || fabsf((w0 + w1) - 1.0f) > 1e-4f)
+			{
+				fprintf(stderr, "FAIL %s bad skin v=%u (%u,%u %.4f,%.4f)\n", lbl, i, n0, n1, w0, w1);
+				exit(63);
+			}
+		}
+	}
+	for (uint32_t t = 0; t < m->tcount; t++)
+	{
+		uint32_t i0 = m->tris[t*3u+0u], i1 = m->tris[t*3u+1u], i2 = m->tris[t*3u+2u];
+		if (i0 >= m->vcount || i1 >= m->vcount || i2 >= m->vcount)
+		{
+			fprintf(stderr, "FAIL %s OOB tri %u\n", lbl, t);
+			exit(64);
+		}
+		double e1[3] = { m->pos[i1*3+0]-m->pos[i0*3+0], m->pos[i1*3+1]-m->pos[i0*3+1], m->pos[i1*3+2]-m->pos[i0*3+2] };
+		double e2[3] = { m->pos[i2*3+0]-m->pos[i0*3+0], m->pos[i2*3+1]-m->pos[i0*3+1], m->pos[i2*3+2]-m->pos[i0*3+2] };
+		double g[3]  = { e1[1]*e2[2]-e1[2]*e2[1], e1[2]*e2[0]-e1[0]*e2[2], e1[0]*e2[1]-e1[1]*e2[0] };
+		double na[3] = {
+			(double)m->nrm[i0*3+0]+m->nrm[i1*3+0]+m->nrm[i2*3+0],
+			(double)m->nrm[i0*3+1]+m->nrm[i1*3+1]+m->nrm[i2*3+1],
+			(double)m->nrm[i0*3+2]+m->nrm[i1*3+2]+m->nrm[i2*3+2]
+		};
+		if (g[0]*na[0] + g[1]*na[1] + g[2]*na[2] < -1e-11)
+		{
+			fprintf(stderr, "FAIL %s tri %u inward winding\n", lbl, t);
+			exit(66);
+		}
+	}
+	if (out_max_nrm_err) *out_max_nrm_err = max_err;
+}
+
 int main(int argc, char **argv)
 {
 	if (argc < 2) return 1;
@@ -1557,7 +1635,10 @@ int main(int argc, char **argv)
 			return 70;
 		}
 		uint32_t tt[3] = { 0, 0, 0 };
+		uint32_t oo[3] = { 0, 0, 0 };
+		double max_ne = 0.0;
 		int pilot_glass = 0;
+		uint32_t stock_trans = tcount - opaque_count;
 		for (int tier = 0; tier < 3; tier++)
 		{
 			struct rt_refine_upgrade u;
@@ -1566,13 +1647,23 @@ int main(int argc, char **argv)
 				fprintf(stderr, "FAIL: real a30 %s tier %d build failed\n", mname, tier);
 				return 71;
 			}
-			check_mesh(mname, &u, node_count ? node_count : 1u);
+			if (rid >= RT_RECIPE_FP_SNIPER && rid <= RT_RECIPE_FP_CYBORG_HANDS)
+			{
+				double ne = 0.0;
+				check_mesh_with_err(mname, &u, node_count ? node_count : 1u, stock_trans, &ne);
+				if (ne > max_ne) max_ne = ne;
+			}
+			else
+			{
+				check_mesh(mname, &u, node_count ? node_count : 1u);
+			}
 			tt[tier] = u.new_tris;
+			oo[tier] = u.opaque_count;
 			if (tier == 0) pilot_glass = u.needs_pilot_visor_glass_mat;
 			rt_refine_upgrade_free(&u);
 		}
-		printf("  \"%s\": {\"recipe\": \"%s\", \"stock\": %u, \"near\": %u, \"mid\": %u, \"crowd\": %u, \"pilot_glass\": %d}%s\n",
-			mname, rt_mesh_refine_recipe_info(rid)->name, tcount, tt[0], tt[1], tt[2], pilot_glass,
+		printf("  \"%s\": {\"recipe\": \"%s\", \"stock\": %u, \"stock_opaque\": %u, \"near\": %u, \"near_opaque\": %u, \"mid\": %u, \"crowd\": %u, \"max_nrm_err\": %.9e, \"pilot_glass\": %d}%s\n",
+			mname, rt_mesh_refine_recipe_info(rid)->name, tcount, opaque_count, tt[0], oo[0], tt[1], tt[2], max_ne, pilot_glass,
 			mi + 1u < num_models ? "," : "");
 
 		free(pos); free(nrm); free(tan); free(bin); free(uv);
@@ -1771,7 +1862,211 @@ def test_rt_mesh_refine_real_a30_models():
         print("  ALL 7 real retail a30.map models PASSED 100%!")
 
 
+def _extract_fp_viewmodel_blobs(maps_dir: Path, out_bin: Path):
+    """Extract real retail FP viewmodels (a30.map + optional c10.map shotgun & b30.map launcher),
+    including both full bind-space models and world_rt.c per-node rigid meshes."""
+    sys.path.insert(0, str(REF_ROOT / "tools"))
+    from mcc_texture_remap import TAG_BASE, XboxMap
+
+    def unpack_111110(raw, col):
+        p = raw[:, col:col + 4].copy().view("<u4")[:, 0].astype(np.int64)
+        x, y, z = p & 0x7FF, (p >> 11) & 0x7FF, (p >> 22) & 0x3FF
+        x = np.where(x >= 0x400, x - 0x800, x)
+        y = np.where(y >= 0x400, y - 0x800, y)
+        z = np.where(z >= 0x200, z - 0x400, z)
+        v = np.stack([x / 1023.0, y / 1023.0, z / 511.0], 1).astype(np.float32)
+        v /= np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-6)
+        return v
+
+    # (map_file, label, tag_path, is_skinned, rigid_node_filter: None = whole model, int = single node transformed into node-local space)
+    specs = [
+        ("a30.map", "fp_assault_rifle",       "weapons/assault rifle/fp/fp",   False, None),
+        ("a30.map", "fp_pistol",              "weapons/pistol/fp/fp",          False, None),
+        ("a30.map", "fp_pistol_node2_slide",  "weapons/pistol/fp/fp",          False, 2),
+        ("a30.map", "fp_sniper",              "weapons/sniper rifle/fp/fp",    False, None),
+        ("a30.map", "fp_plasma_rifle",        "weapons/plasma rifle/fp/fp",    False, None),
+        ("a30.map", "fp_plasma_pistol",       "weapons/plasma pistol/fp/fp",   False, None),
+        ("a30.map", "fp_needler",             "weapons/needler/fp/fp",         False, None),
+        ("a30.map", "fp_cyborg_hands",        "characters/cyborg/fp/fp",       True,  None),
+        ("c10.map", "fp_shotgun",             "weapons/shotgun/fp/fp",         False, None),
+        ("c10.map", "fp_shotgun_node0",       "weapons/shotgun/fp/fp",         False, 0),
+        ("b30.map", "fp_rocket_launcher",     "weapons/rocket launcher/fp/fp", False, None),
+        ("b30.map", "fp_launcher_node3_drum", "weapons/rocket launcher/fp/fp", False, 3),
+    ]
+
+    map_cache = {}
+    blobs = []
+    for mfile, label, tag_path, is_skinned, node_filter in specs:
+        mp = maps_dir / mfile
+        if not mp.exists():
+            continue
+        if mfile not in map_cache:
+            map_cache[mfile] = XboxMap(mp)
+        m = map_cache[mfile]
+        idx = m.find("mode", tag_path)
+        addr = m.instances[idx][2]
+        su, sv = m.at(addr, "2f", 0x30)
+        su = su if su != 0.0 else 1.0
+        sv = sv if sv != 0.0 else 1.0
+        bones = m.block(addr, 0xB8, 0x9C)
+        geos = m.block(addr, 0xD0, 0x30)
+        shaders = m.block(addr, 0xDC, 0x20)
+
+        snames, is_trans = [], []
+        for s in shaders:
+            tidx = m.at(s, "I", 12)[0]
+            grp, sn, _ = m.instances[tidx & 0xFFFF]
+            snames.append(sn)
+            is_trans.append(grp in ("sgla", "schi", "scex", "smet", "sotr", "spla"))
+
+        inv3x4 = np.zeros((len(bones), 3, 4), dtype="<f4")
+        bind = np.array([m.at(b, "12f", 0x6C) for b in bones], dtype=np.float64).reshape(-1, 4, 3)
+        for bi in range(len(bones)):
+            for row in range(3):
+                inv3x4[bi, row, :3] = bind[bi, :3, row]
+                inv3x4[bi, row, 3] = bind[bi, 3, row]
+
+        all_pos, all_nrm, all_tan, all_bin, all_uv, all_skin = [], [], [], [], [], []
+        op_tris, op_mats, tr_tris, tr_mats = [], [], [], []
+        vbase = 0
+        parts = m.block(geos[0], 0x24, 0x68)
+        for p in parts:
+            si = m.at(p, "h", 4)[0]
+            vtype, _, vcnt = m.at(p, "hHi", 0x44 + 0x10)
+            ttype, _, icnt = m.at(p, "hHi", 0x44)
+            vhw, = m.at(p, "I", 0x44 + 0x10 + 0x10)
+            ihw, = m.at(p, "I", 0x44 + 0xC)
+            if vtype != 5 or vcnt < 3:
+                continue
+            vaddr = (m.at(vhw, "I", 4)[0] | 0x80000000) - TAG_BASE
+            iaddr = (m.at(ihw, "I", 4)[0] | 0x80000000) - TAG_BASE
+            raw = np.frombuffer(m.tags, np.uint8, vcnt * 32, vaddr).reshape(-1, 32)
+            xyz = raw[:, 0:12].copy().view("<f4")
+            nrm = unpack_111110(raw, 12)
+            bnm = unpack_111110(raw, 16)
+            tng = unpack_111110(raw, 20)
+            tc = raw[:, 24:28].copy().view("<i2").astype(np.float32)
+            uv = (tc / 32767.0 * np.array([su, sv], dtype=np.float32)).astype("<f4")
+            n0 = (raw[:, 28] // 3).astype(np.uint32)
+            n1 = (raw[:, 29] // 3).astype(np.uint32)
+            w0 = np.clip(raw[:, 30:32].copy().view("<i2")[:, 0] / 32767.0, 0.0, 1.0).astype("<f4")
+            skin_w = np.zeros((vcnt, 2), dtype="<u4")
+            skin_w[:, 0] = (n0 & 0xFF) | ((n1 & 0xFF) << 8)
+            skin_w[:, 1] = w0.view("<u4")
+
+            if node_filter is not None:
+                M = inv3x4[node_filter].astype(np.float64)
+                xyz = (xyz.astype(np.float64) @ M[:, :3].T + M[:, 3]).astype("<f4")
+                nrm = (nrm.astype(np.float64) @ M[:, :3].T).astype("<f4")
+                nrm /= np.maximum(np.linalg.norm(nrm, axis=1, keepdims=True), 1e-6)
+                tng = (tng.astype(np.float64) @ M[:, :3].T).astype("<f4")
+                tng /= np.maximum(np.linalg.norm(tng, axis=1, keepdims=True), 1e-6)
+                bnm = (bnm.astype(np.float64) @ M[:, :3].T).astype("<f4")
+                bnm /= np.maximum(np.linalg.norm(bnm, axis=1, keepdims=True), 1e-6)
+
+            raw_idx = np.frombuffer(m.tags, "<u2", icnt + 2 if ttype != 0 else icnt * 3, iaddr).astype(np.int64)
+            step = 1 if ttype != 0 else 3
+            for i in range(0, len(raw_idx) - 2, step):
+                a, b, c = int(raw_idx[i]), int(raw_idx[i + 1]), int(raw_idx[i + 2])
+                if a == b or b == c or a == c or max(a, b, c) >= vcnt:
+                    continue
+                if node_filter is not None and int(n0[a]) != node_filter:
+                    continue
+                cb, cc = (c, b) if (ttype != 0 and (i & 1)) else (b, c)
+                e1, e2 = xyz[cb] - xyz[a], xyz[cc] - xyz[a]
+                if np.dot(np.cross(e1, e2), nrm[a] + nrm[cb] + nrm[cc]) < 0.0:
+                    tri = (vbase + a, vbase + cc, vbase + cb)
+                else:
+                    tri = (vbase + a, vbase + cb, vbase + cc)
+                if is_trans[si]:
+                    tr_tris.append(tri)
+                    tr_mats.append(si)
+                else:
+                    op_tris.append(tri)
+                    op_mats.append(si)
+
+            all_pos.append(xyz); all_nrm.append(nrm); all_tan.append(tng); all_bin.append(bnm)
+            all_uv.append(uv); all_skin.append(skin_w)
+            vbase += vcnt
+
+        pos_a = np.concatenate(all_pos, 0).astype("<f4")
+        nrm_a = np.concatenate(all_nrm, 0).astype("<f4")
+        tan_a = np.concatenate(all_tan, 0).astype("<f4")
+        bin_a = np.concatenate(all_bin, 0).astype("<f4")
+        uv_a  = np.concatenate(all_uv,  0).astype("<f4")
+        sk_a  = np.concatenate(all_skin, 0).astype("<u4")
+        tris_a = np.array(op_tris + tr_tris, dtype="<u4")
+        mats_a = np.array(op_mats + tr_mats, dtype="<u2")
+
+        b = bytearray()
+        b += label.encode("ascii").ljust(64, b"\x00")[:64]
+        b += struct.pack("<IIIIII", len(pos_a), len(tris_a), len(op_tris), len(bones), 1 if is_skinned else 0, len(snames))
+        for sn in snames:
+            b += sn.encode("ascii").ljust(128, b"\x00")[:128]
+        b += pos_a.tobytes() + nrm_a.tobytes() + tan_a.tobytes() + bin_a.tobytes() + uv_a.tobytes()
+        if is_skinned:
+            b += sk_a.tobytes() + inv3x4.tobytes()
+        b += tris_a.tobytes() + mats_a.tobytes()
+        blobs.append(bytes(b))
+
+    with open(out_bin, "wb") as f:
+        f.write(struct.pack("<I", len(blobs)))
+        for bl in blobs:
+            f.write(bl)
+
+
+def test_rt_mesh_refine_fp_viewmodels():
+    maps_dir = REF_ROOT / "assets/maps"
+    if not (maps_dir / "a30.map").exists():
+        import pytest
+        pytest.skip("a30.map not available")
+
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        hc = td_path / "real_fp.c"
+        hc.write_text(REAL_A30_HARNESS_C, encoding="utf-8")
+        exe = td_path / "real_fp"
+        data_bin = td_path / "fp_models.bin"
+        _extract_fp_viewmodel_blobs(maps_dir, data_bin)
+
+        cc = os.environ.get("CC", "cc")
+        cmd = [
+            cc, "-std=gnu11", "-O2", "-ffp-contract=off",
+            "-Wall", "-Wextra", "-Werror",
+            f"-I{ROOT / 'port/linux/vulkan'}",
+            str(hc),
+            str(ROOT / "port/linux/vulkan/rt_mesh_refine.c"),
+            "-lm", "-o", str(exe),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        assert res.returncode == 0, f"FP viewmodel harness compile failed:\n{res.stderr}"
+
+        run = subprocess.run([str(exe), str(data_bin)], capture_output=True, text=True)
+        assert run.returncode == 0, f"FP viewmodel harness failed (rc={run.returncode}):\n{run.stderr}\n{run.stdout}"
+        data = json.loads(run.stdout)
+        print(f"Real retail FP viewmodel verification ({len(data)} models/nodes across Near/Mid/Crowd):")
+        for name, r in data.items():
+            trans_in = r["stock"] - r["stock_opaque"]
+            trans_out = r["near"] - r["near_opaque"]
+            print(
+                f"  {name:24s} [{r['recipe']:18s}]: stock={r['stock']:4d}(op={r['stock_opaque']:4d}) -> "
+                f"Near={r['near']:5d}(op={r['near_opaque']:5d}) > Mid={r['mid']:5d} > Crowd={r['crowd']:4d} "
+                f"(trans={trans_out}, max_nrm_err={r['max_nrm_err']:.2e})"
+            )
+            assert r["near"] > r["mid"] > r["crowd"], f"Non-monotonic FP LODs for {name}: {r}"
+            assert r["near"] <= 25000, f"FP viewmodel {name} exceeded 25K lightweight cap: {r['near']}"
+            assert trans_out == trans_in, f"FP viewmodel {name} transparent tri count changed: {trans_in} -> {trans_out}"
+            assert r["max_nrm_err"] < 1e-6, f"FP viewmodel {name} normal err >= 1e-6: {r['max_nrm_err']}"
+        for required in (
+            "fp_assault_rifle", "fp_pistol", "fp_pistol_node2_slide", "fp_sniper",
+            "fp_plasma_rifle", "fp_plasma_pistol", "fp_needler", "fp_cyborg_hands",
+        ):
+            assert required in data, f"Missing required a30.map FP viewmodel test: {required}"
+        print(f"  ALL {len(data)} real retail FP viewmodels PASSED 100%!")
+
+
 if __name__ == "__main__":
     test_rt_mesh_refine()
     test_rt_mesh_refine_recipes()
     test_rt_mesh_refine_real_a30_models()
+    test_rt_mesh_refine_fp_viewmodels()
