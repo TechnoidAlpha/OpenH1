@@ -10,10 +10,12 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, constant, enum_with, function, mutated, read, run, structure  # noqa: E402
 
-CASES = ["determinism", "tiers", "available", "pods", "stable", "pod-clock", "kit", "sweep"]
+CASES = ["determinism", "tiers", "available", "pods", "stable", "pod-clock", "kit", "sweep", "prize"]
 
 # a fault each, and the case that must catch it
 NEGATIVE_CONTROLS = {
+    # the boss's prize from all the loot: a health pack now and then
+    "prize-health-pack": (("available & ~FLAG(ROYALE_LOOT_HEALTH_PACK)", "available"), "prize"),
     # an unseeded draw (each plan its own): two machines' plans differ
     "unseeded": (("unsigned long loot_seed = seed ^ 0x6C6F6F74;",
                   "static unsigned long calls; unsigned long loot_seed = seed ^ ++calls;"), "determinism"),
@@ -65,7 +67,7 @@ def generated(fault=None):
         # (the tag groups, four-character constants, are nothing to the plan)
         tables.replace("'weap'", "0").replace("'eqip'", "1"),
         function(loot, "royale_loot_roll_rarity"), function(loot, "royale_loot_roll_kind"),
-        function(loot, "royale_loot_roll"), function(loot, "royale_loot_plan_make"),
+        function(loot, "royale_loot_roll"), function(loot, "royale_loot_prize_kind"), function(loot, "royale_loot_plan_make"),
         enum_with(royale, "ROYALE_PHASE_NONE = -1"), enum_with(royale, "ROYALE_PLAYER_NONE = -1"),
         enum_with(header, "ROYALE_LOOT_KIT_LEAVE = 0"),
         function(loot, "royale_loot_pod_fall_start"), function(loot, "royale_loot_kit_action"),

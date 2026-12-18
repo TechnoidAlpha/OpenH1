@@ -246,6 +246,28 @@ int main(int argc, char **argv)
 		CHECK(!royale_loot_purge_spares(31, placed, 2, held, 3, kits, 1), "a loose kit pistol spared");
 		return 0;
 	}
+	/* the boss's prize: always something, never a health pack, of each tier,
+	and still a power-up now and then (camouflage or the overshield) */
+	CASE("prize")
+	{
+		short tier;
+		long powerups = 0;
+
+		for (tier = 0; tier < NUMBER_OF_ROYALE_LOOT_TIERS; tier++)
+		{
+			for (seed = 0; seed < 400; seed++)
+			{
+				unsigned long prize_seed = seed * 2654435761UL; /* (spread, as a match seed is) */
+				byte kind = royale_loot_prize_kind(&prize_seed, tier, b30);
+
+				CHECK(kind != ROYALE_LOOT_HEALTH_PACK, "tier %d, seed %ld: a health pack as the prize", tier, (long)seed);
+				CHECK(tier == ROYALE_LOOT_COMMON || kind != ROYALE_LOOT_KIND_NONE, "tier %d, seed %ld: no prize", tier, (long)seed);
+				powerups += kind == ROYALE_LOOT_CAMOUFLAGE || kind == ROYALE_LOOT_OVERSHIELD;
+			}
+		}
+		CHECK(powerups > 0, "the prize never a power-up");
+		return 0;
+	}
 	fprintf(stderr, "no case %s\n", case_name);
 	return 2;
 }

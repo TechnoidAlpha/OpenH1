@@ -176,6 +176,16 @@ static byte royale_loot_roll(
 	return rarity == NONE ? ROYALE_LOOT_KIND_NONE : kind;
 }
 
+/* the boss's prize: loot of its tier, weapons and gear only (no health
+pack: beating the boss always gives something worth having) */
+static byte royale_loot_prize_kind(
+	unsigned long *seed,
+	short tier,
+	unsigned long available)
+{
+	return royale_loot_roll(seed, tier, available & ~FLAG(ROYALE_LOOT_HEALTH_PACK));
+}
+
 void royale_loot_plan_make(
 	unsigned long seed,
 	short const *spot_tiers,
@@ -475,7 +485,7 @@ long royale_loot_place_prize(
 	*name = "(none)";
 	if (!royale_loot.started || network_game_distributed_client())
 		return NONE;
-	kind = royale_loot_roll(&seed, tier, royale_loot.available);
+	kind = royale_loot_prize_kind(&seed, tier, royale_loot.available);
 	object_index = royale_loot_place(kind, position);
 	if (object_index != NONE)
 		*name = tag_get_name(royale_loot.definitions[kind]);
