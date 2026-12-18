@@ -1368,6 +1368,13 @@ bool wf_changing_select(PtVertex v, vec3 origin, ivec2 pixel, uvec3 cell_ex, uin
             vec3 d, s;
             if (!wf_unified_eval_changing(v, row, flashlight, wf_sample_pair(pixel, row + 256u), light, d, s))
                 continue;
+            if (v.foliage)
+            {
+                d *= (1.0 - clamp(v.foliage_trans, 0.0, 0.50));
+                light.target = wf_luminance(d + s);
+                if (!(light.target > 0.0))
+                    continue;
+            }
             transient = transient || (light.flags & WF_UEV_FLAG_TRANSIENT) != 0u;
             float w = light.target * inv_pdf;
             if (use_vose)
@@ -1500,8 +1507,9 @@ bool di_eval_sun_ray(PtVertex v, ivec2 pixel, uint s,
     vec3 l_dir = disk_w < 1.0 ? normalize(mix(sun_axis, l_raw, disk_w)) : l_raw;
     float nl = dot(v.n, l_dir);
     float fl = dot(v.face, l_dir);
+    float t_share = v.foliage ? clamp(v.foliage_trans, 0.0, 0.50) : 0.0;
     front_sun = v.foliage ? (fl >= 0.0) : (nl > 0.0 && fl > 0.0);
-    bool back_sun = !front_sun && v.foliage;
+    bool back_sun = !front_sun && v.foliage && (t_share > 0.0);
     if (!(front_sun || back_sun))
         return false;
     vtmax = lt2_sun_reach(sun);
@@ -1512,9 +1520,14 @@ bool di_eval_sun_ray(PtVertex v, ivec2 pixel, uint s,
     vec3 sd;
     if (v.foliage)
     {
-        // Astra earth.comp:140 thin-blade chlorophyll backlit translucency + grazing fill
-        vec3 fol_lobe = vec3(0.225) + max(nl, 0.0) * 0.85 + max(-nl, 0.0) * vec3(0.57, 0.85, 0.39);
-        sd = sun_col * fol_lobe * pt_diffuse_share(v, front_sun ? l_dir : -l_dir);
+        // Astra energy-conserving thin-sheet Lambertian diffuse + transmission (docs/asset-handoff-spec.md §3):
+        // R_share = 1 - T_share, T_share = foliage_trans; zero ambient fill, strictly non-emissive when shadowed,
+        // transmitted hue derived purely from retail linear albedo at compose.
+        float r_share = 1.0 - t_share;
+        if (front_sun)
+            sd = sun_col * (max(nl, 0.0) * r_share) * pt_diffuse_share(v, l_dir);
+        else
+            sd = sun_col * (max(-nl, 0.0) * t_share) * pt_diffuse_share(v, -l_dir);
     }
     else
     {
@@ -1666,7 +1679,8 @@ void di_emit_decoupled_vis(PtVertex v, vec3 origin, ivec2 pixel, ivec2 di_px, uv
             if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && ev.target > 0.0)
                 W_final = min(W_final, min(4.0 * ev.bound, 16.0) / max(ev.target, 1.0e-6));
             vec3 light_e = ev.e * W_final;
-            vec3 ld = light_e * diff_share;
+            float fol_r_share = v.foliage ? (1.0 - clamp(v.foliage_trans, 0.0, 0.50)) : 1.0;
+            vec3 ld = light_e * diff_share * fol_r_share;
             vec3 ls = light_e * spec_brdf;
             if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && v.roughness > 0.06)
             {
@@ -1832,6 +1846,8 @@ void di_emit_decoupled_vis(PtVertex v, vec3 origin, ivec2 pixel, ivec2 di_px, uv
             if (!wf_unified_eval_changing(v, row, is_fl ? 0xffffffffu : my_flashlight,
                     wf_sample_pair(pixel, row + 256u), light, cd, cs))
                 continue;
+            if (v.foliage)
+                cd *= (1.0 - clamp(v.foliage_trans, 0.0, 0.50));
             if (!is_fl)
                 transient = transient || (light.flags & WF_UEV_FLAG_TRANSIENT) != 0u;
             if (is_fl)
@@ -2052,6 +2068,12 @@ void di_emit_bounce_rays(PtVertex v, inout vec3 origin, ivec2 pixel,
                 samples = 2u;
         }
     }
+    float fol_t_share = v.foliage ? clamp(v.foliage_trans, 0.0, 0.50) : 0.0;
+    // Transmissive foliage uses 1 bounce ray per frame so front reflection and back transmission
+    // never conflict on the shared per-pixel ray origin in di_compact_and_write_rays (exact match
+    // across playable and multi-sample/reference modes, since WF_BUF_PIXEL_MAP stores samples=1).
+    if (fol_t_share > 0.0)
+        samples = 1u;
 
     if (own.seed.y > 0u)
     {
@@ -2156,7 +2178,11 @@ void di_emit_bounce_rays(PtVertex v, inout vec3 origin, ivec2 pixel,
             {
                 if (WF_GI_REFRESH != 0 && gi_eligible && !transient && samples == 1u && gi_defer_px)
                     continue;
-                bool transmit = v.foliage && samples == 1u && wf_random(rh) < 0.35;
+                // Energy-conserving thin-sheet diffuse/transmission lobe selection:
+                // back-hemisphere transmission at probability T_share, front reflection at 1 - T_share,
+                // unit diffuse weight on each branch -> exact R_share * L_front + T_share * L_back
+                // with retail linear albedo hue (zero hardcoded tint).
+                bool transmit = (fol_t_share > 0.0) && (wf_random(rh) < fol_t_share);
                 vec3 hemi_n = transmit ? -v.n : v.n;
                 vec3 hemi_face = transmit ? -v.face : v.face;
                 vec2 u_diff = wf_sample_pair(pixel, 1u + i * 2u);
@@ -2167,7 +2193,7 @@ void di_emit_bounce_rays(PtVertex v, inout vec3 origin, ivec2 pixel,
                 {
                     float tl = (v.owner == 0u) ? min(wf_lift(v.p), 0.0012) : wf_lift(v.p);
                     origin = v.p - v.face * tl;
-                    weight = v.diffuse * vec3(0.82, 1.15, 0.58) * pt_diffuse_share(v, -ray) / (1.0 - chance);
+                    weight = v.diffuse * pt_diffuse_share(v, -ray) / (1.0 - chance);
                 }
                 else
                     weight = v.diffuse * pt_diffuse_share(v, ray) / (1.0 - chance);

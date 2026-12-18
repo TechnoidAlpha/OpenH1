@@ -414,6 +414,7 @@ struct PtVertex
     vec3 p, n, face, v, diffuse, f0, f90;
     vec2 cone;
     float roughness;
+    float foliage_trans;
     uint triangle, owner, instance;
     bool foliage;
 };
@@ -559,14 +560,31 @@ bool wf_surf_two_sided(uvec4 surf)
 #ifdef LT2_MATERIAL_GLSL
 #include "lt2_pt_material.glsl"
 
-// Two-sided alpha-tested shader_model surfaces (Halo foliage/leaves: tree_leafy_leaves,
-// tree_leafydense_leaves, ferns) use thin-walled subsurface translucency (~0.35).
+// Authoritative foliage leaf test: prefer canonical PbrMaterial flags (PBR_MAT_VALID | PBR_MAT_FOLIAGE)
+// so stems/bark/trunks/branches stay strictly opaque; fall back to legacy shader_model two-sided alpha-test.
 bool wf_is_foliage_material(uint material)
 {
     if (material >= LT2_MATERIALS_MOST)
         return false;
+    uint pbr_flags = LT2_PBR_WORD(material, 1u);
+    if ((pbr_flags & 1u) != 0u)
+        return (pbr_flags & (1u << 3u)) != 0u;
     uint at = HIT_MATERIALS + (material << 4);
     return table.words[at + 1u] == 4u && (table.words[at + 2u] & 3u) == 3u;
+}
+
+// Decode per-pixel thin-sheet foliage transmitted share from LT2_IMAGE_FULL_DIFFUSE_ALBEDO.a
+// (zero-VRAM G-buffer contract: [0.51..0.75] = 0.75 - 0.48 * foliage_trans; fallback 0.16 on legacy 0.75).
+float wf_decode_foliage_trans(ivec2 pixel)
+{
+    float alb_a = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, pixel).a;
+    if (alb_a >= 0.5 && alb_a <= 0.875)
+    {
+        if (alb_a >= 0.748)
+            return 0.16;
+        return clamp((0.75 - alb_a) / 0.48, 0.0, 0.50);
+    }
+    return 0.16;
 }
 
 // Decode primary camera surface vertex from already-fetched INPUTS + GUIDES words
@@ -662,6 +680,7 @@ bool wf_primary_vertex_from_words(ivec2 pixel, uvec4 words, uvec4 guide, bool ne
             }
         }
         v.foliage = false;
+        v.foliage_trans = 0.0;
     }
     else
     {
@@ -703,6 +722,7 @@ bool wf_primary_vertex_from_words(ivec2 pixel, uvec4 words, uvec4 guide, bool ne
             }
         }
         v.foliage = wf_is_foliage_material(material);
+        v.foliage_trans = v.foliage ? wf_decode_foliage_trans(pixel) : 0.0;
     }
     // Hardware-derivative Toksvig / Kaplanyan-Hill specular AA computed in material_draw.frag
     // via 1-cycle dFdxFine/dFdyFine quad shuffles and packed into words.y[16..23] (bit 31 marker).
@@ -860,6 +880,7 @@ bool wf_primary_vertex_surf_only(ivec2 pixel, uvec4 surf, out PtVertex v, out uv
     v.diffuse = vec3(1.0);
     v.cone = vec2(max(depth * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4), 0.0);
     v.foliage = false;
+    v.foliage_trans = 0.0;
     return true;
 }
 
@@ -919,6 +940,7 @@ bool wf_primary_vertex_from_surf(ivec2 pixel, uvec4 surf, out PtVertex v, out uv
     v.diffuse = vec3(1.0);
     v.cone = vec2(max(depth * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4), 0.0);
     v.foliage = (mat.y & (1u << 30u)) != 0u;
+    v.foliage_trans = v.foliage ? wf_decode_foliage_trans(pixel) : 0.0;
     return true;
 }
 

@@ -272,7 +272,14 @@ void main()
     uint ts_bit = two_sided ? 0x8000u : 0u;
     uint b16 = packSnorm4x8(vec4(octahedral_vec2(n), 0.0, 0.0)) & 0xFFFFu;
 
-    diffuse_albedo = vec4(albedo, 0.75);
+    // Shared zero-VRAM G-buffer encoding (coordinated with pt_eval_surface.glsl & lt2_pt_wf_layout.glsl):
+    //   foliage (3D grass blades, nominal 0.24 transmitted share): 0.75 - 0.48 * 0.24 = 0.6348 in [0.51..0.75]
+    //   opaque clutter (pebbles, shells, scree): 0.75
+    float foliage_trans = is_grass ? 0.24 : 0.0;
+    float diffuse_a = foliage
+        ? clamp(0.75 - 0.48 * clamp(foliage_trans, 0.0, 0.50), 0.51, 0.75)
+        : 0.75;
+    diffuse_albedo = vec4(albedo, diffuse_a);
     emission = vec4(0.0, 0.0, 0.0, 1.0);
     inputs = uvec4(octahedral(raw_face), mat_tag | (rough8 << 7u) | ts_bit | (b16 << 16u),
         floatBitsToUint(depth), out_owner);

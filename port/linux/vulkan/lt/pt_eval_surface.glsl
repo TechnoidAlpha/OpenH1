@@ -65,11 +65,12 @@ uint primary_pt_pack_u10_rgb(vec3 c)
     return q.r | (q.g << 10u) | (q.b << 20u);
 }
 
-// Exact bit-for-bit match to material_draw.frag's pt_native_pack_outputs + diffuse/emission stores.
+// Exact bit-for-bit match to material_draw.frag's pt_native_pack_outputs + diffuse/emission stores,
+// extended with zero-VRAM aux_weight packing in out_diffuse.a (foliage_trans for foliage; skin_sss for Wave 12B).
 void primary_pt_native_store(ivec2 pixel, vec3 raw_face, vec3 raw_n, float roughness, vec3 f0, vec3 f90,
     vec3 diffuse, vec3 emission, uint owner, uint gz_key, bool two_sided, bool foliage,
-    float toksvig_a2, uint motion_w, vec3 p_curr, vec3 eye, bool playable, bool rough_spec_fold_on,
-    bool is_fp_hit)
+    float toksvig_a2, float aux_weight, uint motion_w, vec3 p_curr, vec3 eye, bool playable,
+    bool rough_spec_fold_on, bool is_fp_hit)
 {
     bool is_fp = is_fp_hit || ((owner & 0xFFFFu) == 65535u);
     uint store_owner = (is_fp && (owner & 0xFFFFu) != 65535u) ? ((owner & 0xFFFF0000u) | 65535u) : owner;
@@ -126,7 +127,22 @@ void primary_pt_native_store(ivec2 pixel, vec3 raw_face, vec3 raw_n, float rough
     }
 
     bool has_em = any(greaterThan(emission, vec3(0.0)));
-    imageStore(out_diffuse, pixel, vec4(diffuse, has_em ? 1.0 : 0.75));
+    float diffuse_a;
+    if (has_em)
+    {
+        diffuse_a = 1.0;
+    }
+    else if (foliage)
+    {
+        diffuse_a = clamp(0.75 - 0.48 * clamp(aux_weight, 0.0, 0.50), 0.51, 0.75);
+    }
+    else
+    {
+        diffuse_a = (aux_weight > 0.001)
+            ? clamp(0.74 - 0.22 * clamp(aux_weight, 0.0, 1.0), 0.51, 0.74)
+            : 0.75;
+    }
+    imageStore(out_diffuse, pixel, vec4(diffuse, diffuse_a));
     if (has_em)
         imageStore(out_emission, pixel, vec4(emission, 1.0));
 }
@@ -484,7 +500,7 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
     if (!surf.valid)
     {
         primary_pt_native_store(pixel, geo_n, geo_n, 1.0, vec3(0.0), vec3(0.0),
-            vec3(0.0), vec3(0.0), out_owner, 0u, false, false, 0.0,
+            vec3(0.0), vec3(0.0), out_owner, 0u, false, false, 0.0, 0.0,
             motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold, fp_hit);
         return;
     }
@@ -494,7 +510,7 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
     float toksvig = surf.disable_toksvig ? 0.0 : surf.toksvig_a2;
     primary_pt_native_store(pixel, geo_n, surf.normal, surf.roughness, surf.f0, surf.f90,
         surf.diffuse, surf.emission, out_owner, gz_key, surf.two_sided, surf.foliage,
-        toksvig, motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold, fp_hit);
+        toksvig, surf.aux_weight, motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold, fp_hit);
 }
 
 #endif

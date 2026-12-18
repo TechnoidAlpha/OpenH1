@@ -967,6 +967,153 @@ static uint32_t pbr_strip_default(uint32_t slot, uint32_t def_a, uint32_t def_b)
 	return slot;
 }
 
+static void pbr_fold_name(const char *src, char *dst, size_t dst_size)
+{
+	size_t i = 0;
+
+	if (!dst || !dst_size)
+		return;
+	if (src)
+	{
+		for (; src[i] && i + 1u < dst_size; i++)
+		{
+			char c = src[i];
+			dst[i] = (c == '\\') ? '/' : (char)tolower((unsigned char)c);
+		}
+	}
+	dst[i] = '\0';
+}
+
+/* Strictly opaque woody/stem/trunk/bark/branch/log/root parts never get PBR_SURF_FOLIAGE_THIN
+ * (docs/asset-handoff-spec.md §3: leaf tissue only; alpha coverage remains independent). */
+static int pbr_is_woody_or_stem(const char *folded)
+{
+	const char *slash, *leaf;
+
+	if (!folded || !folded[0])
+		return 0;
+	if (strstr(folded, "fallentrunk") != NULL ||
+		strstr(folded, "_stump") != NULL ||
+		strstr(folded, "/stump") != NULL ||
+		strstr(folded, "tree_desert_dead") != NULL)
+		return 1;
+	slash = strrchr(folded, '/');
+	leaf = slash ? (slash + 1) : folded;
+	if (strstr(leaf, "bark") != NULL ||
+		strstr(leaf, "trunk") != NULL ||
+		strstr(leaf, "stump") != NULL ||
+		strstr(leaf, "stem") != NULL ||
+		strstr(leaf, "wood") != NULL ||
+		strstr(leaf, "branch") != NULL ||
+		strstr(leaf, "root") != NULL)
+		return 1;
+	if (strstr(leaf, "log") != NULL &&
+		strstr(leaf, "logo") == NULL &&
+		strstr(leaf, "holog") == NULL &&
+		strstr(leaf, "halog") == NULL)
+		return 1;
+	return 0;
+}
+
+/* Astra-aligned energy-conserving thin-sheet foliage transmitted diffuse share (docs/asset-handoff-spec.md §3):
+ *   0.24 = grass (procedural grass blades & grass cards)
+ *   0.16 = shrubs / ferns / deciduous broadleaf canopies (tree_leafy*, fern*, bush*, shrub*, broadleaf*)
+ *   0.12 = palm fronds (palm*, frond*)
+ *   0.06 = pine / conifer needles (pine*, conifer*, needle*)
+ *   0.00 = opaque (stems, bark, trunks, logs, branches, roots, non-leaf materials, solid terrain) */
+static float pbr_foliage_species_trans(const char *folded, uint32_t astra_fam,
+	uint32_t domain, int two_sided_alpha_model)
+{
+	const char *scope, *sc_pos, *slash;
+	int is_flora_leaf = (astra_fam == XGPU_SCENERY_FAMILY_FLORA_LEAF);
+
+	if (astra_fam != 0u && !is_flora_leaf)
+		return 0.0f;
+	if (folded && folded[0] && pbr_is_woody_or_stem(folded))
+		return 0.0f;
+	if (domain == PBR_DOMAIN_SWAT || domain == PBR_DOMAIN_SGLA)
+		return 0.0f;
+	if (!folded || !folded[0])
+		return (is_flora_leaf || two_sided_alpha_model) ? 0.16f : 0.0f;
+
+	/* Scope species matching to scenery/... subtree if present, else shader basename,
+	 * so map folder names (e.g. levels/grasslands/...) never pollute classification. */
+	sc_pos = strstr(folded, "scenery/");
+	if (sc_pos)
+		scope = sc_pos;
+	else
+	{
+		slash = strrchr(folded, '/');
+		scope = slash ? (slash + 1) : folded;
+	}
+
+	/* 1. Pine / conifer / needles -> 6% (before generic 'leaf'/'leaves' since Halo CE tags
+	 *    pine foliage as tree_pine_leaves / tree_pine_snow_leaves). */
+	if (strstr(scope, "pine") != NULL ||
+		strstr(scope, "conifer") != NULL ||
+		strstr(scope, "needle") != NULL ||
+		strstr(scope, "spruce") != NULL ||
+		strstr(scope, "cedar") != NULL)
+	{
+		if (is_flora_leaf || two_sided_alpha_model || domain == PBR_DOMAIN_SOSO || domain == PBR_DOMAIN_CUTOUT)
+			return 0.06f;
+	}
+
+	/* 2. Palm fronds -> 12% (before generic 'leaf'/'leaves'). */
+	if (strstr(scope, "palm") != NULL)
+	{
+		if (is_flora_leaf || two_sided_alpha_model || domain == PBR_DOMAIN_SOSO || domain == PBR_DOMAIN_CUTOUT)
+			return 0.12f;
+	}
+
+	/* 3. Grass cards -> 24% (never solid opaque BSP terrain ground). */
+	if ((is_flora_leaf || two_sided_alpha_model || domain != PBR_DOMAIN_SENV) &&
+		(strstr(scope, "grass") != NULL ||
+		 strstr(scope, "reed") != NULL ||
+		 strstr(scope, "sedge") != NULL ||
+		 strstr(scope, "tuft") != NULL ||
+		 strstr(scope, "weed") != NULL))
+		return 0.24f;
+
+	/* 4. Ferns -> 16% (before generic 'frond' so fern_frond stays 0.16). */
+	if (strstr(scope, "fern") != NULL)
+	{
+		if (is_flora_leaf || two_sided_alpha_model || domain == PBR_DOMAIN_SOSO || domain == PBR_DOMAIN_CUTOUT)
+			return 0.16f;
+	}
+
+	/* 5. Non-fern fronds -> 12%. */
+	if (strstr(scope, "frond") != NULL)
+	{
+		if (is_flora_leaf || two_sided_alpha_model || domain == PBR_DOMAIN_SOSO || domain == PBR_DOMAIN_CUTOUT)
+			return 0.12f;
+	}
+
+	/* 6. Shrubs / deciduous broadleaf canopies / leafy foliage -> 16%. */
+	if (is_flora_leaf ||
+		strstr(scope, "tree_leafy") != NULL ||
+		strstr(scope, "leafy") != NULL ||
+		strstr(scope, "broadleaf") != NULL ||
+		strstr(scope, "leaves") != NULL ||
+		strstr(scope, "leaf") != NULL ||
+		strstr(scope, "bush") != NULL ||
+		strstr(scope, "shrub") != NULL ||
+		strstr(scope, "foliage") != NULL ||
+		strstr(scope, "plant") != NULL ||
+		strstr(scope, "vine") != NULL ||
+		strstr(scope, "ivy") != NULL ||
+		strstr(scope, "hedge") != NULL ||
+		strstr(scope, "canopy") != NULL ||
+		strstr(scope, "sapling") != NULL ||
+		strstr(scope, "bramble") != NULL)
+	{
+		if (is_flora_leaf || two_sided_alpha_model || domain == PBR_DOMAIN_SOSO || domain == PBR_DOMAIN_CUTOUT)
+			return 0.16f;
+	}
+
+	return 0.0f;
+}
+
 /* Bake one canonical 128-byte struct xgpu_pbr_material (xgpu_pbr_material_abi.h).
  * Never clobbers synthetic entries (e.g. terrain clutter 4080..4083) and preserves Track 4
  * synth normal/ORM bindless slot attachments across re-bakes. */
@@ -975,8 +1122,10 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 	struct xgpu_pbr_material out;
 	const struct materials_curated *cur;
 	const struct xgpu_pbr_eval_input *ev;
+	char folded_name[256];
 	uint8_t ev_mask;
 	int has_mat, has_eval, legacy_eval_ok = 0;
+	int is_woody = 0, two_sided_alpha_model = 0;
 	uint32_t set, eval_bits = 0u, eval_cls = 0u, mat_kind = 0u, mat_flags = 0u;
 	uint32_t legacy_bits = 0u, legacy_cube = 0u;
 	float legacy_perp_a = 0.0f, legacy_para_a = 0.0f;
@@ -993,7 +1142,7 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 	float base_tint_lin[3] = { 1.0f, 1.0f, 1.0f };
 	float base_roughness = 1.0f, cube_r = 0.0f, ior = 1.5f;
 	float curated_rough = -1.0f, curated_refl = -1.0f;
-	float emission_scale = 1.0f, body = 0.0f, bump_scale = 1.0f;
+	float emission_scale = 1.0f, body = 0.0f, bump_scale = 1.0f, foliage_trans = 0.0f;
 	float alpha_cutoff = 127.0f / 255.0f;
 	float emit_rad[3] = { 0.0f, 0.0f, 0.0f };
 	float radiosity_power = 0.0f;
@@ -1004,6 +1153,7 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 		return;
 
 	memset(&out, 0, sizeof(out));
+	pbr_fold_name(materials.names[mid], folded_name, sizeof(folded_name));
 	cur = &materials.curated[mid];
 	set = cur->set;
 	ev = &materials.pbr_eval[mid];
@@ -1107,10 +1257,11 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 	if ((mat_flags & XGPU_WORLD_RT_MATERIAL_ALPHA_TESTED) != 0u ||
 		(domain == PBR_DOMAIN_SENV && (eval_bits & XGPU_WORLD_RT_EVAL_BIT_ALPHA_TESTED) != 0u))
 		flags |= PBR_MAT_ALPHA_TESTED;
-	if (has_mat && mat_kind == 4u &&
+	two_sided_alpha_model = (has_mat && mat_kind == 4u &&
 		(mat_flags & (XGPU_WORLD_RT_MATERIAL_ALPHA_TESTED | XGPU_WORLD_RT_MATERIAL_TWO_SIDED)) ==
-		(XGPU_WORLD_RT_MATERIAL_ALPHA_TESTED | XGPU_WORLD_RT_MATERIAL_TWO_SIDED))
-		flags |= PBR_MAT_FOLIAGE;
+		(XGPU_WORLD_RT_MATERIAL_ALPHA_TESTED | XGPU_WORLD_RT_MATERIAL_TWO_SIDED)) ||
+		((domain == PBR_DOMAIN_SOSO || domain == PBR_DOMAIN_SENV_ON_MODEL || domain == PBR_DOMAIN_CUTOUT) &&
+		 (flags & (PBR_MAT_ALPHA_TESTED | PBR_MAT_TWO_SIDED)) == (PBR_MAT_ALPHA_TESTED | PBR_MAT_TWO_SIDED));
 	if (domain == PBR_DOMAIN_SOSO)
 		flags |= PBR_MAT_INSTANCE_TINT;
 	if ((eval_bits & XGPU_WORLD_RT_EVAL_BIT_ANIMATED) != 0u)
@@ -1130,6 +1281,10 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 			astra_prof = (uint32_t)materials.scenery_profile[mid] & PBR_HDR_ASTRA_PROF_MASK;
 		}
 	}
+	is_woody = (astra_fam == XGPU_SCENERY_FAMILY_FLORA_BARK) ||
+		(folded_name[0] != '\0' && pbr_is_woody_or_stem(folded_name));
+	if (is_woody && astra_fam == XGPU_SCENERY_FAMILY_FLORA_LEAF)
+		astra_fam = XGPU_SCENERY_FAMILY_FLORA_BARK;
 
 	/* Subtype, combiner, UV scales, colors, F0, base roughness, and texture slot routing */
 	out.uv_scale_0[0] = out.uv_scale_0[1] = 1.0f;
@@ -1447,6 +1602,22 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 		flags |= PBR_MAT_ALLOW_MICRO_ROCK;
 	}
 
+	/* Foliage thin-sheet species classification (leaf tissue only; stems/bark/trunks/logs/branches
+	 * stay strictly opaque PBR_SURF_OPAQUE with clearcoat_or_trans = 0.0). */
+	if (!is_woody && (flags & (PBR_MAT_IS_DYNAMIC_MIRROR | PBR_MAT_HAS_RADIOSITY_EMIT)) == 0u)
+		foliage_trans = pbr_foliage_species_trans(folded_name, astra_fam, domain, two_sided_alpha_model);
+	if (foliage_trans > 0.0f)
+	{
+		flags |= PBR_MAT_FOLIAGE;
+		body = foliage_trans;
+	}
+	else
+	{
+		flags &= ~PBR_MAT_FOLIAGE;
+		if (is_woody)
+			body = 0.0f;
+	}
+
 	/* Surface classification */
 	if (domain == PBR_DOMAIN_SWAT)
 		surf = PBR_SURF_WATER;
@@ -1456,6 +1627,8 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 		surf = PBR_SURF_MIRROR;
 	else if ((flags & PBR_MAT_FOLIAGE) != 0u)
 		surf = PBR_SURF_FOLIAGE_THIN;
+	else if (is_woody)
+		surf = PBR_SURF_OPAQUE;
 	else if ((flags & PBR_MAT_ALPHA_TESTED) != 0u)
 		surf = PBR_SURF_ALPHA_TEST;
 	else if ((flags & PBR_MAT_HAS_RADIOSITY_EMIT) != 0u)
@@ -1983,9 +2156,18 @@ void xgpu_vulkan_lt2_materials_attach_synth(uint32_t mat_id, uint16_t norm_slot,
 
 void xgpu_vulkan_lt2_materials_set_synthetic(uint32_t mat_id, const struct xgpu_pbr_material *mat)
 {
+	struct xgpu_pbr_material patched;
+
 	if (mat_id >= PBR_MATERIALS_MAX || !mat)
 		return;
-	materials.pbr[mat_id] = *mat;
+	patched = *mat;
+	if (((patched.header >> PBR_HDR_SURF_SHIFT) & PBR_HDR_SURF_MASK) == PBR_SURF_FOLIAGE_THIN &&
+		(patched.coat_bump_scale & 0xFFFFu) == 0u)
+	{
+		patched.coat_bump_scale = (patched.coat_bump_scale & 0xFFFF0000u) |
+			(uint32_t)pbr_f32_to_f16(0.24f);
+	}
+	materials.pbr[mat_id] = patched;
 	materials.pbr_synthetic[mat_id] = 1u;
 	materials.pbr_buffer_dirty = 1;
 }
