@@ -416,15 +416,16 @@ int main(void)
 
 
 def test_pipeline_worker_presents_during_compile_and_joins(tmp_path):
-    text = (ROOT / "port/linux/vulkan/xgpu_vulkan.c").read_text()
+    text = (ROOT / "port/linux/vulkan/xgpu_vulkan_pipeline.c").read_text()
+    internal = (ROOT / "port/linux/vulkan/xgpu_vulkan_internal.h").read_text()
     # (up to the end of pipeline_compiler_stop: what follows it, before
     # pipeline_build, is the pipelines' own, which the probe does not use)
     code = text[text.index("/* Preparation queues owned native descriptions."):
-                text.index("\n}\n", text.index("static void pipeline_compiler_stop(")) + 3]
+                text.index("\n}\n", text.index("void pipeline_compiler_stop(")) + 3]
     # (less the pipelines' statistics, HALO_VK_PIPELINE_STATS's diagnostic: the driver's, none here)
     stats = code.index("/* HALO_VK_PIPELINE_STATS=1")
     code = code[:stats] + code[code.index("\n}\n", code.index("static void pipeline_stats_log(")) + 3:]
-    entries = text[text.index("struct pipeline_entry\n"):text.index("struct shader_entry\n")]
+    entries = internal[internal.index("struct pipeline_entry\n"):internal.index("struct shader_entry\n")]
     accessors = text[text.index("static struct pipeline_entry *pipeline_find_apart("):
                      text.index("uint64_t xgpu_vulkan_pipeline_count(")]
     source = r'''
@@ -436,6 +437,7 @@ def test_pipeline_worker_presents_during_compile_and_joins(tmp_path):
 #include <string.h>
 #include <stdlib.h>
 #include <unistd.h>
+#define XGPU_VK_HIDDEN static
 typedef uintptr_t VkPipeline;
 typedef uintptr_t VkPipelineCache;
 typedef uintptr_t VkDevice;

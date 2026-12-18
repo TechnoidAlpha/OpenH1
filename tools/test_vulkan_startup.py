@@ -15,7 +15,7 @@ def test_physical_device_enumeration(tmp_path):
     compiler = shutil.which("clang") or shutil.which("cc")
     if not compiler:
         pytest.skip("needs a C compiler")
-    text = (ROOT / "port/linux/vulkan/xgpu_vulkan.c").read_text()
+    text = (ROOT / "port/linux/vulkan/xgpu_vulkan_device.c").read_text()
     function = text[text.index("static int physical_choose("):
                     text.index("static int device_make(")]
     stream = (ROOT / "port/linux/src/xgpu_stream.h").read_text()
