@@ -622,6 +622,7 @@ void rasterizer_water_draw(
 	short permutation_index;
 	boolean write_depth;
 	boolean draw_depth_only;
+	boolean pt_skip_legacy;
 	real reflection_amount;
 	union
 	{
@@ -645,9 +646,19 @@ void rasterizer_water_draw(
 		draw_depth_only = TEST_FLAG(water->flags, _shader_transparent_water_draw_before_fog_bit) &&
 			!TEST_FLAG(group->geometry_flags, _rasterizer_geometry_no_queue_bit) &&
 			!TEST_FLAG(group->geometry_flags, _rasterizer_geometry_sky_bit);
+		/* port: Wave 17B — when pure PT physical water (lt2_pt_water_under.comp) owns
+		Snell refraction and horizon extinction (HALO_PT_SKIP_D3D8_WATER, default ON),
+		evict redundant fog_beyond_world (which also forced an extra render pass before
+		build_bumpmap and caused 1px dark horizon seams) and guest water_refraction
+		submission (already dropped on host). Preserves build_bumpmap ripples, base_map
+		alpha Fresnel mask, base_map color tint, draw_depth_only, sky water, and
+		HALO_RT_REFLECTION_WATER layer/composite. */
+		pt_skip_legacy = !render_enumerating &&
+			!TEST_FLAG(group->geometry_flags, _rasterizer_geometry_sky_bit) &&
+			halo_world_rt_pt_skip_d3d8_water();
 		/* port: before the water's depth, the planar fog where the world
 		ends under it */
-		if (!TEST_FLAG(group->geometry_flags, _rasterizer_geometry_sky_bit))
+		if (!TEST_FLAG(group->geometry_flags, _rasterizer_geometry_sky_bit) && !pt_skip_legacy)
 			rasterizer_water_fog_beyond_world(group, vertex_type, permutation_index);
 		if (draw_depth_only)
 		{
@@ -712,7 +723,8 @@ void rasterizer_water_draw(
 			/* port: with the ray-traced lighting, the screen under the water
 			bent by its ripples first, before its own passes take their colour
 			over it (rasterizer_water_refraction) */
-			if (!TEST_FLAG(group->geometry_flags, _rasterizer_geometry_sky_bit) && lt_lights_pass_on())
+			if (!TEST_FLAG(group->geometry_flags, _rasterizer_geometry_sky_bit) && lt_lights_pass_on() &&
+				!pt_skip_legacy)
 				rasterizer_water_refraction(group, vertex_type, permutation_index);
 
 			if (TEST_FLAG(water->flags, _shader_transparent_water_base_map_alpha_modulates_reflection_bit))
