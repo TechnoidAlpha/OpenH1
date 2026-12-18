@@ -23,14 +23,15 @@ RESULTS; the host tells each unit's death, each player's death and each
 hit as the test does. Bots fight the units (bots.c, glassed_ai_covenant_units).
 The Covenant's sight (the host's, each second): a squad whose guard has a
 player on the ground within 20 in its clear sight (no wall, rock or scenery
-between their eyes), not yet acknowledged, is told of that player as b30's
+between their eyes), in front of it, not in active camouflage and not yet
+acknowledged, is told of that player as b30's
 scripts tell an encounter: an actor took a player keeping still in plain
 view as unseen and never fired.
 
 The boss (the island file's [[boss]], with the Covenant on): the host
 places its encounter (b30's two Hunters at the valley lid) after the squads
 and the Marines, on the Covenant's team, and follows its units as the
-boss's. Each tick it notes each one's death (its match tick, and the
+boss's (all of them, or it is no boss: they stay as a squad). Each tick it notes each one's death (its match tick, and the
 player whose hit came last, within half a second of it); when every one is
 dead it places, once, one item of Glassed's loot of the file's prize tier
 at the last one's body (royale_loot_place_prize), loot as any other from
@@ -185,7 +186,7 @@ void network_damage_deal_as_report(struct damage_data *damage, long object_index
 /* the most of a refused value a log line shows */
 #define GLASSED_AI_SHOWN_MAXIMUM 40
 /* the units of the placed encounters followed */
-#define GLASSED_AI_MAXIMUM_TRACKED 32
+#define GLASSED_AI_MAXIMUM_TRACKED 64
 /* the match second every machine counts its Covenant's units at */
 #define GLASSED_AI_COUNT_SECOND 60
 /* the followed units' groups: a Covenant squad, the squad the Marines fight,
@@ -1656,8 +1657,8 @@ static struct unit_datum *glassed_ai_living_covenant(
 }
 
 /* (the host's, each match second) the Covenant's sight: a squad whose
-guard has a player on the ground near it in its clear sight, unacknowledged,
-is told of that player as b30's scripts tell an encounter (an actor takes a
+guard has a player on the ground near it in its clear sight, in front of
+it and not camouflaged, unacknowledged, is told of that player as b30's scripts tell an encounter (an actor takes a
 player who keeps still in its sight as unseen until something stirs it, the
 blind spot the Marines' fight had too); a player behind cover is not told
 of. Each squad told of each player once a second at most, with a line */
@@ -1691,6 +1692,7 @@ static void glassed_ai_covenant_sight(
 			struct unit_datum *player_unit;
 			real_point3d origin;
 			real_point3d player_eye;
+			real_vector3d looking;
 			real distance;
 			long prop_index;
 			struct prop_datum *prop;
@@ -1709,8 +1711,11 @@ static void glassed_ai_covenant_sight(
 			acknowledged = prop && prop->state == _prop_state_acknowledged;
 			unit_get_camera_position(player->unit_index, &player_eye);
 			clear = glassed_ai_clear_line(&eye, &player_eye);
+			unit_get_looking_vector(glassed_ai.tracked_unit[tracked], &looking);
 			if (!glassed_ai_sight_tell(game_team_is_enemy(unit->object.owner_team_index, player_unit->object.owner_team_index),
-				TRUE, distance, GLASSED_AI_SIGHT_RADIUS, clear, acknowledged))
+				TRUE, distance, GLASSED_AI_SIGHT_RADIUS, clear, acknowledged,
+				glassed_ai_sight_in_front(looking.i, looking.j, origin.x - unit->object.position.x,
+					origin.y - unit->object.position.y), player_unit->unit.active_camouflage))
 			{
 				continue;
 			}
@@ -1732,26 +1737,36 @@ static void glassed_ai_covenant_sight(
 }
 
 /* (the sight test, the host's) a spot on the ground the test distance from
-the guard, at about its height, in no box, in its plain view (open), or
-seen by no living Covenant unit near it (cover); FALSE for none */
+the guard, at about its height, in no box, in its plain view in front of it
+(open: tried outward from the way it looks, either side in turn), or seen by
+no living Covenant unit near it (cover: tried all round); FALSE for none */
 static boolean glassed_ai_sight_spot(
 	long guard,
 	boolean cover,
 	real_point3d *spot)
 {
 	real_point3d origin;
+	real_vector3d looking;
+	real ahead = 0.0f;
 	short step;
 
 	object_get_origin(guard, &origin);
+	unit_get_looking_vector(guard, &looking);
+	if (looking.i != 0.0f || looking.j != 0.0f)
+		ahead = atan2f(looking.j, looking.i);
 	for (step = 0; step < 36; step++)
 	{
-		real angle = (real)step * (2.0f * _pi / 36.0f);
+		short turn = (short)((step + 1) / 2);
+		real angle = ahead + (real)((step & 1) ? turn : -turn) * (2.0f * _pi / 36.0f);
 		real_point3d point;
 		real_point3d eye;
 		real_point3d guard_eye;
 		boolean seen = FALSE;
 		short tracked;
 
+		/* (open: within 80 degrees of the way it looks) */
+		if (!cover && turn > 8)
+			continue;
 		if (!glassed_ai_ground(origin.x + GLASSED_AI_SIGHT_TEST_DISTANCE * cosf(angle),
 			origin.y + GLASSED_AI_SIGHT_TEST_DISTANCE * sinf(angle), origin.z + 4.0f, &point) ||
 			fabsf(point.z - origin.z) > 3.0f || glassed_ai_in_a_box(&point))
@@ -1904,48 +1919,32 @@ static void glassed_ai_sight_test_second(
 
 static char const *const glassed_ai_tier_names[] = { "common", "rare", "epic", "legendary" };
 
-/* a point inside the gulag's box or a blocked box put out of it, past its
-nearest side by a unit (the boxes keep players out, not the AI's units or
-what they leave) */
-static boolean glassed_ai_out_of_boxes(
+/* a point inside the gulag's box or a blocked box put out of them
+(glassed_ai_boxes_out: the boxes keep players out, not the AI's units or
+what they leave): how many times it moved, NONE if still in one */
+static short glassed_ai_out_of_boxes(
 	real_point3d *point)
 {
 	struct royale_map_config const *config = royale_map_config_get();
+	real boxes[1 + ROYALE_MAXIMUM_BLOCKED_ENTRANCES][6];
+	short count = 0;
 	short index;
 
 	if (!config)
-		return FALSE;
-	for (index = -1; index < config->blocked_entrance_count; index++)
+		return 0;
+	for (index = -1; index < config->blocked_entrance_count && count < (short)NUMBEROF(boxes); index++)
 	{
 		struct royale_bounds const *bounds = index < 0 ? &config->gulag.bounds : &config->blocked_entrances[index].bounds;
-		real sides[4];
-		short side;
-		short nearest = 0;
 
-		if (point->x < bounds->minimum.x || point->x > bounds->maximum.x || point->y < bounds->minimum.y ||
-			point->y > bounds->maximum.y || point->z < bounds->minimum.z || point->z > bounds->maximum.z)
-		{
-			continue;
-		}
-		sides[0] = point->x - bounds->minimum.x;
-		sides[1] = bounds->maximum.x - point->x;
-		sides[2] = point->y - bounds->minimum.y;
-		sides[3] = bounds->maximum.y - point->y;
-		for (side = 1; side < 4; side++)
-		{
-			if (sides[side] < sides[nearest])
-				nearest = side;
-		}
-		switch (nearest)
-		{
-			case 0: point->x = bounds->minimum.x - 1.0f; break;
-			case 1: point->x = bounds->maximum.x + 1.0f; break;
-			case 2: point->y = bounds->minimum.y - 1.0f; break;
-			default: point->y = bounds->maximum.y + 1.0f; break;
-		}
-		return TRUE;
+		boxes[count][0] = bounds->minimum.x;
+		boxes[count][1] = bounds->minimum.y;
+		boxes[count][2] = bounds->minimum.z;
+		boxes[count][3] = bounds->maximum.x;
+		boxes[count][4] = bounds->maximum.y;
+		boxes[count][5] = bounds->maximum.z;
+		count++;
 	}
-	return FALSE;
+	return glassed_ai_boxes_out((real const (*)[6])boxes, count, &point->x, &point->y, point->z);
 }
 
 /* the boss's unit's index in the boss's, NONE for none */
@@ -2007,6 +2006,15 @@ static void glassed_ai_boss_place(
 	if (encounter_index == NONE)
 		return;
 	glassed_ai.placed = TRUE;
+	/* (every actor of the boss followed, or no boss: with one unfollowed
+	the prize would come while it lived) */
+	if (actors > GLASSED_AI_BOSS_UNITS || glassed_ai.tracked_count - followed != actors)
+	{
+		platform_log("glassed ai: the boss %s has %d actors, %d followed (at most %d): they stay as a squad, with no"
+			" prize and no line when they fall", boss->encounter, (int)actors, (int)(glassed_ai.tracked_count - followed),
+			GLASSED_AI_BOSS_UNITS);
+		return;
+	}
 	for (tracked = followed; tracked < glassed_ai.tracked_count && glassed_ai.boss_count < GLASSED_AI_BOSS_UNITS;
 		tracked++)
 	{
@@ -2132,7 +2140,7 @@ static void glassed_ai_boss_tick(
 	real_point3d point;
 	real_point3d ground;
 	char const *name;
-	boolean moved;
+	short moved;
 
 	for (index = 0; index < glassed_ai.boss_count; index++)
 	{
@@ -2164,7 +2172,8 @@ static void glassed_ai_boss_tick(
 	platform_log("glassed ai: t%ld the boss's prize placed: object %ld %s (%s loot) at (%.2f %.2f %.2f)%s, at the body of"
 		" unit %ld", royale_match_time(), glassed_ai_absolute(glassed_ai.prize), name,
 		glassed_ai_tier_names[PIN(glassed_ai.boss_config->prize_tier, 0, (short)NUMBEROF(glassed_ai_tier_names) - 1)],
-		point.x, point.y, point.z, moved ? " (put out of a blocked box)" : "",
+		point.x, point.y, point.z,
+		moved == NONE ? " (STILL in a blocked box)" : moved > 0 ? " (put out of a blocked box)" : "",
 		last == NONE ? NONE : glassed_ai_absolute(glassed_ai.boss_unit[last]));
 }
 
@@ -2677,7 +2686,7 @@ long glassed_ai_read_network_state(
 	short index;
 
 	if (size < 1 + GLASSED_AI_PROVOKED_BYTES + GLASSED_AI_BOSS_STATE_BYTES || buffer[0] > 1 || boss[0] > 1 ||
-		boss[1] > GLASSED_AI_TEAM_SLOTS)
+		boss[1] > ROYALE_MAXIMUM_PLAYERS)
 	{
 		return NONE;
 	}

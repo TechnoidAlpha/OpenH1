@@ -70,6 +70,9 @@ struct glassed_ai_marines_test
 /* the Covenant's sight: how near a player on the ground a guard with a clear
 line to them must be to be told of them (world units) */
 #define GLASSED_AI_SIGHT_RADIUS 20.0f
+/* the Covenant's sight: a player's active camouflage above this is not seen
+(the game's own perception's line) */
+#define GLASSED_AI_SIGHT_CAMOUFLAGE 0.5f
 
 /* HALO_GLASSED_SIGHT_TEST: a player's slot, a match second, and open or
 cover: from that second the host stands that player near a guard of the
@@ -133,10 +136,15 @@ boolean glassed_ai_sight_test_parse(char const *value, struct glassed_ai_sight_t
 /* the Covenant's sight: whether a guard's squad is told of a player (as
 b30's scripts tell an encounter: an actor takes a player who stays still in
 its sight as unseen): only an enemy, on the ground, within the radius, with
-a clear line from the guard's eyes to theirs, whom the guard has not yet
+a clear line from the guard's eyes to theirs, in front of the guard, not
+camouflaged past GLASSED_AI_SIGHT_CAMOUFLAGE, whom the guard has not yet
 acknowledged */
 boolean glassed_ai_sight_tell(boolean enemy, boolean on_ground, real distance, real radius, boolean clear,
-	boolean acknowledged);
+	boolean acknowledged, boolean in_front, real camouflage);
+/* whether a point lies in front of a guard on the ground: the way to it
+(look_i, look_j the guard's looking way, to_i, to_j the way to the point)
+within a right angle either side; FALSE for no way */
+boolean glassed_ai_sight_in_front(real look_i, real look_j, real to_i, real to_j);
 
 /* the boss (the island file's [[boss]]): a player's hit counts as the one
 that killed its last unit when it came this many ticks or fewer before that
@@ -179,5 +187,11 @@ of grenade at most one, as a loot grenade is one */
 short glassed_ai_drop_rounds(short held, short loot);
 real glassed_ai_drop_age(real age);
 short glassed_ai_drop_grenades(short held);
+
+/* the boss's prize at a point inside one of the boxes (each its minimum x,
+y, z then its maximum x, y, z) put out past that box's nearest side by a
+unit, and again while that puts it in another, count times at most: how
+many times it moved (0: in none), NONE if it is still in a box after */
+short glassed_ai_boxes_out(real const (*boxes)[6], short count, real *x, real *y, real z);
 
 #endif
