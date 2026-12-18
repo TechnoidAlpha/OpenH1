@@ -82,11 +82,7 @@ static char const *const glassed_screen_way_names[8] =
 
 static struct
 {
-	/* a tick of this match seen (the first: pods fallen before it are not
-	called again, as for a machine that joins late) */
-	boolean seen;
-	boolean warned[GLASSED_SCREEN_MAXIMUM_PODS];
-	boolean called[GLASSED_SCREEN_MAXIMUM_PODS];
+	struct glassed_screen_callout callout;
 	long logged_at;
 } glassed_screen;
 
@@ -284,6 +280,62 @@ short glassed_screen_pod_line(
 	return GLASSED_SCREEN_POD_LINE_NONE;
 }
 
+void glassed_screen_pod_fall(
+	long now,
+	short phase,
+	long phase_time,
+	long play_start,
+	long drop_ticks,
+	long *fall_start,
+	long *planned)
+{
+	*fall_start = NONE;
+	*planned = NONE;
+	if (phase != ROYALE_PHASE_PLAY && phase != ROYALE_PHASE_ENDGAME)
+		return;
+	/* (ENDGAME's start from its ticks so far, as the loot's) */
+	*fall_start = royale_loot_pod_fall_start(play_start, phase == ROYALE_PHASE_ENDGAME ? now - phase_time : NONE,
+		drop_ticks);
+	*planned = play_start != NONE ? play_start + drop_ticks : NONE;
+}
+
+void glassed_screen_callout_step(
+	struct glassed_screen_callout *callout,
+	long now,
+	short phase,
+	long phase_time,
+	long play_start,
+	long const *drop_ticks,
+	short pod_count,
+	long warning_ticks,
+	long *fall_start,
+	short *lines)
+{
+	boolean first = !callout->seen;
+	short index;
+
+	callout->seen = TRUE;
+	for (index = 0; index < pod_count && index < GLASSED_SCREEN_MAXIMUM_PODS; index++)
+	{
+		long planned;
+
+		glassed_screen_pod_fall(now, phase, phase_time, play_start, drop_ticks[index], &fall_start[index], &planned);
+		/* (a pod that fell before this machine's first tick of the match:
+		not called) */
+		if (first && fall_start[index] != NONE && now > fall_start[index])
+		{
+			callout->warned[index] = TRUE;
+			callout->called[index] = TRUE;
+		}
+		lines[index] = glassed_screen_pod_line(now, fall_start[index], planned, warning_ticks, callout->warned[index],
+			callout->called[index]);
+		if (lines[index] != GLASSED_SCREEN_POD_LINE_NONE)
+			callout->warned[index] = TRUE;
+		if (lines[index] == GLASSED_SCREEN_POD_LINE_FALL)
+			callout->called[index] = TRUE;
+	}
+}
+
 boolean glassed_screen_pod_arrow(
 	long now,
 	long fall_start,
@@ -411,23 +463,17 @@ static void glassed_screen_pod_falls(
 	long *fall_start,
 	long *planned)
 {
-	enum royale_phase phase = royale_phase();
-	long now = royale_match_time();
-	long endgame_start = phase == ROYALE_PHASE_ENDGAME ? now - royale_phase_time() : NONE;
-	long play_start = royale_play_start_time();
 	short index;
 
 	for (index = 0; index < GLASSED_SCREEN_MAXIMUM_PODS; index++)
 	{
-		long drop;
-
 		fall_start[index] = NONE;
 		planned[index] = NONE;
-		if (!plan || index >= plan->pod_count || (phase != ROYALE_PHASE_PLAY && phase != ROYALE_PHASE_ENDGAME))
+		if (!plan || index >= plan->pod_count)
 			continue;
-		drop = royale_seconds_to_ticks((real)plan->pods[index].drop_second);
-		fall_start[index] = royale_loot_pod_fall_start(play_start, endgame_start, drop);
-		planned[index] = play_start != NONE ? play_start + drop : NONE;
+		glassed_screen_pod_fall(royale_match_time(), (short)royale_phase(), royale_phase_time(),
+			royale_play_start_time(), royale_seconds_to_ticks((real)plan->pods[index].drop_second), &fall_start[index],
+			&planned[index]);
 	}
 }
 
@@ -725,37 +771,27 @@ static void glassed_screen_pods_tick(
 {
 	struct royale_map_config const *config = royale_map_config_get();
 	struct royale_loot_plan const *plan = royale_loot_plan_get();
-	long now = royale_match_time();
-	long warning_ticks = royale_seconds_to_ticks((real)GLASSED_SCREEN_POD_WARNING_SECONDS);
+	long drop_ticks[GLASSED_SCREEN_MAXIMUM_PODS];
 	long fall_start[GLASSED_SCREEN_MAXIMUM_PODS];
-	long planned[GLASSED_SCREEN_MAXIMUM_PODS];
-	boolean first = !glassed_screen.seen;
+	short lines[GLASSED_SCREEN_MAXIMUM_PODS];
+	short count;
 	short index;
 
-	glassed_screen.seen = TRUE;
 	if (!config || !plan)
 		return;
-	glassed_screen_pod_falls(plan, fall_start, planned);
-	for (index = 0; index < plan->pod_count && index < GLASSED_SCREEN_MAXIMUM_PODS; index++)
+	count = (short)MIN(plan->pod_count, GLASSED_SCREEN_MAXIMUM_PODS);
+	for (index = 0; index < count; index++)
+		drop_ticks[index] = royale_seconds_to_ticks((real)plan->pods[index].drop_second);
+	glassed_screen_callout_step(&glassed_screen.callout, royale_match_time(), (short)royale_phase(), royale_phase_time(),
+		royale_play_start_time(), drop_ticks, count, royale_seconds_to_ticks((real)GLASSED_SCREEN_POD_WARNING_SECONDS),
+		fall_start, lines);
+	for (index = 0; index < count; index++)
 	{
 		short spot = plan->pods[index].spot;
-		short line;
 
-		/* (a pod that fell before this machine's first tick of the match:
-		not called) */
-		if (first && fall_start[index] != NONE && now > fall_start[index])
-		{
-			glassed_screen.warned[index] = TRUE;
-			glassed_screen.called[index] = TRUE;
-		}
-		line = glassed_screen_pod_line(now, fall_start[index], planned[index], warning_ticks,
-			glassed_screen.warned[index], glassed_screen.called[index]);
-		if (line == GLASSED_SCREEN_POD_LINE_NONE || spot < 0 || spot >= config->pod_spot_count)
+		if (lines[index] == GLASSED_SCREEN_POD_LINE_NONE || spot < 0 || spot >= config->pod_spot_count)
 			continue;
-		glassed_screen.warned[index] = TRUE;
-		if (line == GLASSED_SCREEN_POD_LINE_FALL)
-			glassed_screen.called[index] = TRUE;
-		glassed_screen_pod_tell(index, line, fall_start[index], &config->pod_spots[spot]);
+		glassed_screen_pod_tell(index, lines[index], fall_start[index], &config->pod_spots[spot]);
 	}
 }
 

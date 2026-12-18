@@ -178,6 +178,29 @@ enum glassed_screen_pod_line
 	GLASSED_SCREEN_POD_LINE_FALL
 };
 
+/* a pod's fall's start as the loot works it out (royale_loot_pod_fall_start)
+and the start it was planned for (PLAY's start and its drop), both NONE
+outside PLAY and ENDGAME, from the match clock, the phase (enum
+royale_phase), its ticks so far, PLAY's start and the pod's drop (pure) */
+void glassed_screen_pod_fall(long now, short phase, long phase_time, long play_start, long drop_ticks,
+	long *fall_start, long *planned);
+
+/* the call-out's lines each pod has had, and whether this machine has had
+a tick of the match */
+struct glassed_screen_callout
+{
+	boolean seen;
+	boolean warned[GLASSED_SCREEN_MAXIMUM_PODS];
+	boolean called[GLASSED_SCREEN_MAXIMUM_PODS];
+};
+
+/* one tick of the call-out (pure): each pod's fall's start and the line due
+for it now (enum glassed_screen_pod_line), the lines had kept. On this
+machine's first tick of the match, a pod that fell before it is passed
+over with no line */
+void glassed_screen_callout_step(struct glassed_screen_callout *callout, long now, short phase, long phase_time,
+	long play_start, long const *drop_ticks, short pod_count, long warning_ticks, long *fall_start, short *lines);
+
 /* the line due for a pod at the tick now: its fall's start as the loot has
 it (royale_loot_pod_fall_start: NONE before PLAY, ENDGAME's start if that
 comes first), the start it was planned for (PLAY's start and its drop,

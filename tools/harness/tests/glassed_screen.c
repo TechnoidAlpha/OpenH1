@@ -26,7 +26,7 @@ Royale's). test_glassed_screen.py takes the code (generated.inc).
 /* the fake world of the pings: the game, its connection and its players */
 enum { _game_connection_local = 0, _game_connection_network_client, _game_connection_network_server };
 enum { _marker_config_on_bit = 0 };
-struct player_datum { short identifier; short team_index; };
+struct player_datum { short identifier; short team_index; long unit_index; };
 static struct { boolean in_game; boolean config_known; unsigned char config_flags; } markers_globals;
 static boolean fake_in_progress, fake_engine, fake_teams, fake_royale, fake_glassed;
 static short fake_connection;
@@ -45,6 +45,58 @@ static boolean royale_glassed(void) { return fake_glassed; }
 static short royale_squad_of(long player_index) { return fake_royale ? fake_squad[DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index)] : NONE; }
 static short royale_player_state(long player_index) { return fake_state[DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index)]; }
 
+/* a squad's seats (royale.c's royale_squad_member: NONE where a seat is
+empty) */
+static long fake_seats[8][4];
+static long royale_squad_member(short squad, short seat)
+{
+	return fake_royale && squad >= 0 && squad < 8 && seat >= 0 && seat < 4 ? fake_seats[squad][seat] : NONE;
+}
+
+/* the match clock and the loot's plan (royale.c's, royale_loot.c's) */
+static short fake_phase;
+static long fake_now, fake_phase_time, fake_play_start;
+struct royale_loot_pod_plan { short spot; short drop_second; };
+struct royale_loot_plan { short pod_count; struct royale_loot_pod_plan pods[3]; };
+static short royale_phase(void) { return fake_phase; }
+static long royale_match_time(void) { return fake_now; }
+static long royale_phase_time(void) { return fake_phase_time; }
+static long royale_play_start_time(void) { return fake_play_start; }
+static long royale_seconds_to_ticks(real seconds) { return (long)(seconds * 30.0f + 0.5f); }
+
+/* the objects: units and vehicles, their teams, seats and riders, and the
+players driving them (one structure for an object and a unit) */
+enum { _object_type_biped = 0, _object_type_vehicle };
+#define _object_mask_unit (FLAG(_object_type_biped) | FLAG(_object_type_vehicle))
+struct object_datum
+{
+	struct { short owner_team_index; long first_child_object_index; long next_object_index; } object;
+	struct { long driver_object_index; long gunner_object_index; } unit;
+	short type;
+	boolean used;
+	long player_index;
+};
+#define unit_datum object_datum
+static struct object_datum fake_objects[16];
+static struct object_datum *object_try_and_get(long object_index)
+{
+	return object_index >= 0 && object_index < 16 && fake_objects[object_index].used ? &fake_objects[object_index] : NULL;
+}
+static struct object_datum *unit_try_and_get(long object_index) { return object_try_and_get(object_index); }
+static struct object_datum *object_try_and_get_and_verify_type(long object_index, long mask)
+{
+	struct object_datum *object = object_try_and_get(object_index);
+
+	return object && TEST_FLAG(mask, object->type) ? object : NULL;
+}
+static long player_index_from_unit_index(long unit_index)
+{
+	struct object_datum *object = object_try_and_get(unit_index);
+
+	return object ? object->player_index : NONE;
+}
+static boolean game_team_is_enemy(short team, short other) { return team != other; }
+
 #include "generated.inc"
 
 #define TICKS 30
@@ -56,55 +108,74 @@ static boolean near(real a, real b)
 	return fabsf(a - b) < 1.0e-5f;
 }
 
-/* the loot's crate: the first tick its fall starts (royale_loot.c's
-royale_loot_pods_tick: waits while now < fall_start) */
-struct clock_step { long now; short phase_endgame; long phase_time; };
+/* the clock a machine's call-out runs on: the match tick, the phase and its
+ticks so far */
+struct clock_step { long now; short phase; long phase_time; };
 
-/* a pod's lines over a clock: the first tick of each, how many of each;
-and the loot's first falling tick over the same clock */
-static void pod_lines(struct clock_step const *steps, long count, long play_start, long drop_ticks, long *warning_tick,
-	long *fall_tick, short *warnings, short *falls, long *loot_tick)
+/* each pod's lines over a clock, from the game's own step (three pods, as
+the game has them): the first tick of each line, how many of each; and the
+loot's first falling tick over the same clock (royale_loot.c's
+royale_loot_pods_tick: waits while now < fall_start, ENDGAME's start from
+its phase ticks) */
+struct pod_result { long warning_tick, fall_tick, loot_tick; short warnings, falls; };
+
+static void pod_lines(struct clock_step const *steps, long count, long play_start, short const *drops,
+	struct pod_result *results)
 {
-	boolean warned = FALSE, called = FALSE, loot_fallen = FALSE;
+	struct glassed_screen_callout callout;
+	long drop_ticks[3];
+	boolean loot_fallen[3] = { FALSE, FALSE, FALSE };
+	short pod;
 	long step;
 
-	*warning_tick = *fall_tick = *loot_tick = NONE;
-	*warnings = *falls = 0;
+	memset(&callout, 0, sizeof(callout));
+	for (pod = 0; pod < 3; pod++)
+	{
+		drop_ticks[pod] = drops[pod] * TICKS;
+		results[pod].warning_tick = results[pod].fall_tick = results[pod].loot_tick = NONE;
+		results[pod].warnings = results[pod].falls = 0;
+	}
 	for (step = 0; step < count; step++)
 	{
 		long now = steps[step].now;
-		boolean playing = now >= play_start;
-		long endgame_start = steps[step].phase_endgame ? now - steps[step].phase_time : NONE;
-		long fall_start = playing ? royale_loot_pod_fall_start(play_start, endgame_start, drop_ticks) : NONE;
-		long planned = playing ? play_start + drop_ticks : NONE;
-		short line = glassed_screen_pod_line(now, fall_start, planned, GLASSED_SCREEN_POD_WARNING_SECONDS * TICKS,
-			warned, called);
+		short phase = steps[step].phase;
+		boolean playing = phase == ROYALE_PHASE_PLAY || phase == ROYALE_PHASE_ENDGAME;
+		long endgame_start = phase == ROYALE_PHASE_ENDGAME ? now - steps[step].phase_time : NONE;
+		long fall_start[3];
+		short lines[3];
 
-		if (!loot_fallen && fall_start != NONE && now >= fall_start)
+		glassed_screen_callout_step(&callout, now, phase, steps[step].phase_time, playing ? play_start : NONE,
+			drop_ticks, 3, GLASSED_SCREEN_POD_WARNING_SECONDS * TICKS, fall_start, lines);
+		for (pod = 0; pod < 3; pod++)
 		{
-			loot_fallen = TRUE;
-			*loot_tick = now;
-		}
-		if (line == GLASSED_SCREEN_POD_LINE_WARNING)
-		{
-			warned = TRUE;
-			(*warnings)++;
-			if (*warning_tick == NONE)
-				*warning_tick = now;
-		}
-		else if (line == GLASSED_SCREEN_POD_LINE_FALL)
-		{
-			warned = called = TRUE;
-			(*falls)++;
-			if (*fall_tick == NONE)
-				*fall_tick = now;
+			struct pod_result *result = &results[pod];
+			long loot_fall = playing ? royale_loot_pod_fall_start(play_start, endgame_start, drop_ticks[pod]) : NONE;
+
+			if (!loot_fallen[pod] && loot_fall != NONE && now >= loot_fall)
+			{
+				loot_fallen[pod] = TRUE;
+				result->loot_tick = now;
+			}
+			if (lines[pod] == GLASSED_SCREEN_POD_LINE_WARNING)
+			{
+				result->warnings++;
+				if (result->warning_tick == NONE)
+					result->warning_tick = now;
+			}
+			else if (lines[pod] == GLASSED_SCREEN_POD_LINE_FALL)
+			{
+				result->falls++;
+				if (result->fall_tick == NONE)
+					result->fall_tick = now;
+			}
 		}
 	}
 }
 
 static struct clock_step steps[20000];
 
-static long host_clock(long last)
+/* a host's clock: INSERTION, then PLAY from play_start, a tick at a time */
+static long host_clock(long last, long play_start)
 {
 	long count = 0;
 	long now;
@@ -112,7 +183,8 @@ static long host_clock(long last)
 	for (now = 0; now <= last; now++, count++)
 	{
 		steps[count].now = now;
-		steps[count].phase_endgame = 0;
+		steps[count].phase = now < play_start ? ROYALE_PHASE_INSERTION : ROYALE_PHASE_PLAY;
+		steps[count].phase_time = now < play_start ? now : now - play_start;
 	}
 	return count;
 }
@@ -134,13 +206,33 @@ static void fake_players(void)
 
 	if (!player_data)
 		player_data = game_state_data_new("players", 16, sizeof(struct player_datum));
+	memset(fake_seats, 0xFF, sizeof(fake_seats));
+	memset(fake_objects, 0, sizeof(fake_objects));
 	for (slot = 0; slot < 16; slot++)
 	{
 		player_datum(slot)->identifier = (short)(0x1234 + slot);
 		player_datum(slot)->team_index = (short)slot;
+		player_datum(slot)->unit_index = NONE;
 		fake_squad[slot] = (short)(slot / 2);
 		fake_state[slot] = ROYALE_PLAYER_ALIVE;
+		fake_seats[slot / 2][slot % 2] = player(slot);
 	}
+}
+
+/* an object of the fake world: a player's biped (its team the player's
+own, as Glassed's are), or a vehicle with its driver and gunner */
+static void fake_object(long object_index, short type, short team, long player_index, long driver, long gunner)
+{
+	struct object_datum *object = &fake_objects[object_index];
+
+	object->used = TRUE;
+	object->type = type;
+	object->object.owner_team_index = team;
+	object->object.first_child_object_index = NONE;
+	object->object.next_object_index = NONE;
+	object->unit.driver_object_index = driver;
+	object->unit.gunner_object_index = gunner;
+	object->player_index = player_index;
 }
 
 static void fake_game(boolean glassed, boolean royale, boolean teams)
@@ -340,22 +432,23 @@ int main(int argc, char **argv)
 		/* a host's clock, a tick at a time: PLAY at 300, three pods at 35, 80
 		and 130 seconds; the warning five seconds before each fall, the
 		fall's line on the loot's tick, once each */
-		long count = host_clock(8000);
+		long count = host_clock(8000, 300);
 		short const drops[3] = { 35, 80, 130 };
+		struct pod_result results[3];
 		short pod;
 
+		pod_lines(steps, count, 300, drops, results);
 		for (pod = 0; pod < 3; pod++)
 		{
-			long warning_tick, fall_tick, loot_tick;
-			short warnings, falls;
+			struct pod_result const *result = &results[pod];
 
-			pod_lines(steps, count, 300, drops[pod] * TICKS, &warning_tick, &fall_tick, &warnings, &falls, &loot_tick);
-			CHECK(loot_tick == 300 + drops[pod] * TICKS, "pod %d: the loot's fall at %ld", pod, loot_tick);
-			CHECK(fall_tick == loot_tick, "pod %d: the fall's line at tick %ld, the crate's fall at %ld", pod, fall_tick,
-				loot_tick);
-			CHECK(falls == 1, "pod %d: %d fall lines", pod, falls);
-			CHECK(warnings == 1 && warning_tick == loot_tick - GLASSED_SCREEN_POD_WARNING_SECONDS * TICKS,
-				"pod %d: %d warnings, at %ld", pod, warnings, warning_tick);
+			CHECK(result->loot_tick == 300 + drops[pod] * TICKS, "pod %d: the loot's fall at %ld", pod, result->loot_tick);
+			CHECK(result->fall_tick == result->loot_tick, "pod %d: the fall's line at tick %ld, the crate's fall at %ld",
+				pod, result->fall_tick, result->loot_tick);
+			CHECK(result->falls == 1, "pod %d: %d fall lines", pod, result->falls);
+			CHECK(result->warnings == 1 &&
+				result->warning_tick == result->loot_tick - GLASSED_SCREEN_POD_WARNING_SECONDS * TICKS,
+				"pod %d: %d warnings, at %ld", pod, result->warnings, result->warning_tick);
 		}
 		return 0;
 	}
@@ -368,13 +461,15 @@ int main(int argc, char **argv)
 		long count = 0;
 		long now = 0;
 		short const drops[3] = { 35, 80, 130 };
+		struct pod_result results[3];
 		short pod;
 
 		while (now <= 8000)
 		{
 			steps[count].now = now;
-			steps[count].phase_endgame = now >= 3001;
-			steps[count].phase_time = now - 3000;
+			steps[count].phase = now >= 3001 ? ROYALE_PHASE_ENDGAME : now >= 300 ? ROYALE_PHASE_PLAY :
+				ROYALE_PHASE_INSERTION;
+			steps[count].phase_time = now >= 3001 ? now - 3000 : now >= 300 ? now - 300 : now;
 			count++;
 			if (now % 89 == 0)
 			{
@@ -385,39 +480,83 @@ int main(int argc, char **argv)
 			/* (a tick passed over) */
 			now += now % 97 == 0 ? 2 : 1;
 		}
+		pod_lines(steps, count, 300, drops, results);
 		for (pod = 0; pod < 3; pod++)
 		{
-			long warning_tick, fall_tick, loot_tick;
-			short warnings, falls;
+			struct pod_result const *result = &results[pod];
 
-			pod_lines(steps, count, 300, drops[pod] * TICKS, &warning_tick, &fall_tick, &warnings, &falls, &loot_tick);
-			CHECK(loot_tick != NONE && fall_tick == loot_tick, "pod %d: the fall's line at tick %ld, the crate's fall at %ld",
-				pod, fall_tick, loot_tick);
-			CHECK(falls == 1, "pod %d: %d fall lines", pod, falls);
+			CHECK(result->loot_tick != NONE && result->fall_tick == result->loot_tick,
+				"pod %d: the fall's line at tick %ld, the crate's fall at %ld", pod, result->fall_tick, result->loot_tick);
+			CHECK(result->falls == 1, "pod %d: %d fall lines", pod, result->falls);
 			if (pod < 2)
-				CHECK(warnings == 1 && warning_tick < fall_tick, "pod %d: %d warnings", pod, warnings);
+				CHECK(result->warnings == 1 && result->warning_tick < result->fall_tick, "pod %d: %d warnings", pod,
+					result->warnings);
 			else
-				CHECK(warnings == 0 && fall_tick <= 3002, "pod 2 at ENDGAME: %d warnings, its fall's line at %ld",
-					warnings, fall_tick);
+				CHECK(result->warnings == 0 && result->fall_tick <= 3002,
+					"pod 2 at ENDGAME: %d warnings, its fall's line at %ld", result->warnings, result->fall_tick);
 		}
 		/* a game of two or three squads: ENDGAME at PLAY's start, all three
 		pods on one tick, the loot's, with no warning */
-		count = host_clock(4000);
-		for (now = 0; now < count; now++)
-		{
-			steps[now].phase_endgame = steps[now].now >= 300;
-			steps[now].phase_time = steps[now].now - 300;
-		}
+		count = host_clock(4000, 300);
+		for (now = 300; now < count; now++)
+			steps[now].phase = ROYALE_PHASE_ENDGAME;
+		pod_lines(steps, count, 300, drops, results);
 		for (pod = 0; pod < 3; pod++)
 		{
-			long warning_tick, fall_tick, loot_tick;
-			short warnings, falls;
+			struct pod_result const *result = &results[pod];
 
-			pod_lines(steps, count, 300, drops[pod] * TICKS, &warning_tick, &fall_tick, &warnings, &falls, &loot_tick);
-			CHECK(fall_tick == 300 && loot_tick == 300 && falls == 1 && warnings == 0,
-				"ENDGAME at PLAY's start: pod %d's line at %ld (the crate's %ld), %d warnings", pod, fall_tick, loot_tick,
-				warnings);
+			CHECK(result->fall_tick == 300 && result->loot_tick == 300 && result->falls == 1 && result->warnings == 0,
+				"ENDGAME at PLAY's start: pod %d's line at %ld (the crate's %ld), %d warnings", pod, result->fall_tick,
+				result->loot_tick, result->warnings);
 		}
+		return 0;
+	}
+	CASE("pod-falls")
+	{
+		/* the game's own reading of the clock and the plan
+		(glassed_screen_pod_falls): before PLAY nothing; in PLAY each pod's
+		drop into it; in ENDGAME its start, from the phase's ticks, for a pod
+		still to fall */
+		static struct royale_loot_plan plan;
+		long fall_start[GLASSED_SCREEN_MAXIMUM_PODS];
+		long planned[GLASSED_SCREEN_MAXIMUM_PODS];
+
+		plan.pod_count = 3;
+		plan.pods[0].drop_second = 35;
+		plan.pods[1].drop_second = 80;
+		plan.pods[2].drop_second = 130;
+		fake_phase = ROYALE_PHASE_INSERTION;
+		fake_now = 200;
+		fake_phase_time = 50;
+		fake_play_start = NONE;
+		glassed_screen_pod_falls(&plan, fall_start, planned);
+		CHECK(fall_start[0] == NONE && planned[0] == NONE && fall_start[2] == NONE, "a fall before PLAY: %ld",
+			fall_start[0]);
+		fake_phase = ROYALE_PHASE_PLAY;
+		fake_now = 1000;
+		fake_phase_time = 700;
+		fake_play_start = 300;
+		glassed_screen_pod_falls(&plan, fall_start, planned);
+		CHECK(fall_start[0] == 300 + 35 * TICKS && planned[0] == fall_start[0], "pod 0's fall in PLAY at %ld",
+			fall_start[0]);
+		CHECK(fall_start[1] == 300 + 80 * TICKS && planned[1] == fall_start[1], "pod 1's fall in PLAY at %ld",
+			fall_start[1]);
+		CHECK(fall_start[2] == 300 + 130 * TICKS && planned[2] == fall_start[2], "pod 2's fall in PLAY at %ld",
+			fall_start[2]);
+		/* ENDGAME began at 3000: pods 0 and 1 had fallen by then, pod 2 falls
+		at its start */
+		fake_phase = ROYALE_PHASE_ENDGAME;
+		fake_now = 3010;
+		fake_phase_time = 10;
+		glassed_screen_pod_falls(&plan, fall_start, planned);
+		CHECK(fall_start[0] == 300 + 35 * TICKS && fall_start[1] == 300 + 80 * TICKS,
+			"pods fallen before ENDGAME moved: %ld %ld", fall_start[0], fall_start[1]);
+		CHECK(fall_start[2] == 3000 && planned[2] == 300 + 130 * TICKS,
+			"the fall's start in ENDGAME at %ld (planned %ld)", fall_start[2], planned[2]);
+		/* a plan of two: the third none */
+		plan.pod_count = 2;
+		glassed_screen_pod_falls(&plan, fall_start, planned);
+		CHECK(fall_start[2] == NONE && planned[2] == NONE, "a pod past the plan's: %ld", fall_start[2]);
 		return 0;
 	}
 	CASE("arrow")
@@ -511,6 +650,102 @@ int main(int argc, char **argv)
 			for (index = 0; index < count; index++)
 				CHECK(others[index] != members[slot], "the viewer %ld tagged", members[slot]);
 		}
+		return 0;
+	}
+	CASE("squad-others")
+	{
+		/* the HUD's tags in Glassed (glassed_screen_squad_others, from the
+		game's seats): every member but the viewer, in seat order */
+		long others[4];
+		short count;
+		short index;
+
+		fake_game(TRUE, TRUE, FALSE);
+		count = glassed_screen_squad_others(player(4), others, 4);
+		CHECK(count == 1 && others[0] == player(5), "a squad of two: %d tags, the first %lx", count,
+			count ? others[0] : NONE);
+		count = glassed_screen_squad_others(player(5), others, 4);
+		CHECK(count == 1 && others[0] == player(4), "a squad of two (the other way): %d tags", count);
+		/* a squad of four: players 6, 7, 10 and 11 */
+		fake_seats[3][2] = player(10);
+		fake_seats[3][3] = player(11);
+		fake_squad[10] = fake_squad[11] = 3;
+		count = glassed_screen_squad_others(player(7), others, 4);
+		CHECK(count == 3 && others[0] == player(6) && others[1] == player(10) && others[2] == player(11),
+			"a squad of four: %d tags", count);
+		for (index = 0; index < count; index++)
+			CHECK(others[index] != player(7), "the viewer tagged");
+		CHECK(glassed_screen_squad_others(player(7), others, 2) == 2, "more tags than there is room for");
+		/* Royale's HUD tags royale_squadmate_of's mate, not these */
+		fake_game(FALSE, TRUE, FALSE);
+		CHECK(glassed_screen_squad_others(player(4), others, 4) == 0, "Royale tagged by Glassed's rule");
+		return 0;
+	}
+	CASE("squadmate")
+	{
+		/* a ping's object is a squadmate's (glassed_screen_ping_squadmate):
+		squads of two, players 0 and 1, 2 and 3, each player's team their
+		own as Glassed's; units 1, 2, 3 the bipeds of players 0, 1, 2 */
+		fake_game(TRUE, TRUE, FALSE);
+		fake_object(1, _object_type_biped, 0, player(0), NONE, NONE);
+		fake_object(2, _object_type_biped, 1, player(1), NONE, NONE);
+		fake_object(3, _object_type_biped, 2, player(2), NONE, NONE);
+		/* vehicles: the mate drives 4; on 5 another squad drives, the mate
+		guns; on 6 the mate drives, another squad guns; 7 empty */
+		fake_object(4, _object_type_vehicle, NONE, NONE, 2, NONE);
+		fake_object(5, _object_type_vehicle, NONE, NONE, 3, 2);
+		fake_object(6, _object_type_vehicle, NONE, NONE, 2, 3);
+		fake_object(7, _object_type_vehicle, NONE, NONE, NONE, NONE);
+		CHECK(glassed_screen_ping_squadmate(player(0), 2), "a squadmate's unit not taken for one");
+		CHECK(!glassed_screen_ping_squadmate(player(0), 3), "another squad's unit taken for a squadmate's");
+		CHECK(glassed_screen_ping_squadmate(player(0), 4), "a vehicle a squadmate drives not a squadmate's");
+		CHECK(glassed_screen_ping_squadmate(player(0), 5), "a vehicle a squadmate guns not a squadmate's");
+		CHECK(!glassed_screen_ping_squadmate(player(0), 6), "a vehicle another squad guns taken for a squadmate's");
+		CHECK(!glassed_screen_ping_squadmate(player(0), 7), "an empty vehicle taken for a squadmate's");
+		CHECK(!glassed_screen_ping_squadmate(player(0), NONE), "no object taken for a squadmate's");
+		/* Royale: none (its squads are not Glassed's) */
+		fake_game(FALSE, TRUE, FALSE);
+		fake_object(2, _object_type_biped, 1, player(1), NONE, NONE);
+		CHECK(!glassed_screen_ping_squadmate(player(0), 2), "a Royale squadmate taken by Glassed's rule");
+		return 0;
+	}
+	CASE("enemy")
+	{
+		/* a ping's object an enemy to the viewer (network_markers.c's
+		markers_object_enemy): the world of "squadmate", the viewer player 0
+		on unit 1 */
+		boolean enemy;
+		boolean enemy_player;
+
+		fake_game(TRUE, TRUE, FALSE);
+		player_datum(0)->unit_index = 1;
+		fake_object(1, _object_type_biped, 0, player(0), NONE, NONE);
+		fake_object(2, _object_type_biped, 1, player(1), NONE, NONE);
+		fake_object(3, _object_type_biped, 2, player(2), NONE, NONE);
+		fake_object(4, _object_type_vehicle, NONE, NONE, 2, NONE);
+		fake_object(6, _object_type_vehicle, NONE, NONE, 2, 3);
+		/* (riding: the mate in 4; the mate and the other squad's player in 6) */
+		fake_objects[4].object.first_child_object_index = 2;
+		fake_objects[6].object.first_child_object_index = 2;
+		fake_objects[2].object.next_object_index = NONE;
+		enemy = markers_object_enemy(player_datum(0), 2, &enemy_player);
+		CHECK(!enemy && !enemy_player, "a squadmate on foot an enemy (%d, a player %d)", enemy, enemy_player);
+		enemy = markers_object_enemy(player_datum(0), 3, &enemy_player);
+		CHECK(enemy && enemy_player, "another squad's player not an enemy (%d, a player %d)", enemy, enemy_player);
+		enemy = markers_object_enemy(player_datum(0), 4, &enemy_player);
+		CHECK(!enemy, "a vehicle a squadmate drives an enemy");
+		CHECK(!enemy_player, "a squadmate riding taken for an enemy player");
+		fake_objects[2].object.next_object_index = 3;
+		enemy = markers_object_enemy(player_datum(0), 6, &enemy_player);
+		CHECK(enemy && enemy_player, "a vehicle another squad guns, with them in it, not an enemy's (%d, a player %d)",
+			enemy, enemy_player);
+		/* Royale's: the teams' rule alone, as before */
+		fake_game(FALSE, TRUE, FALSE);
+		player_datum(0)->unit_index = 1;
+		fake_object(1, _object_type_biped, 0, player(0), NONE, NONE);
+		fake_object(2, _object_type_biped, 1, player(1), NONE, NONE);
+		enemy = markers_object_enemy(player_datum(0), 2, &enemy_player);
+		CHECK(enemy && enemy_player, "Royale's teams' rule changed (%d, a player %d)", enemy, enemy_player);
 		return 0;
 	}
 	CASE("pings-gate")

@@ -14,8 +14,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, constant, enum_with, function, mutated, read, run, structure  # noqa: E402
 
-CASES = ["map", "fire", "pod-state", "model", "callout-host", "callout-client", "arrow", "told", "way", "tags",
-         "pings-gate", "pings-sees"]
+CASES = ["map", "fire", "pod-state", "model", "callout-host", "callout-client", "pod-falls", "arrow", "told", "way",
+         "tags", "squad-others", "squadmate", "enemy", "pings-gate", "pings-sees"]
 
 # a fault, the case that must catch it, and the check's message it must fail at
 NEGATIVE_CONTROLS = {
@@ -42,6 +42,21 @@ NEGATIVE_CONTROLS = {
     # ENDGAME ignored: the fall's line at the planned time, not the crate's
     "callout-endgame-ignored": (("if (now >= fall_start)\n", "if (now >= planned)\n"), "callout-client",
                                 "the fall's line at tick"),
+    # the fall's line never latched: it comes again every tick after the fall
+    "called-never-latched": (("if (lines[index] == GLASSED_SCREEN_POD_LINE_FALL)\n\t\t\tcallout->called[index] = TRUE;",
+                              "if (lines[index] == GLASSED_SCREEN_POD_LINE_FALL)\n\t\t\t;"), "callout-host",
+                             "fall lines"),
+    # the warning never latched: it comes again every tick to the fall
+    "warned-never-latched": (("if (lines[index] != GLASSED_SCREEN_POD_LINE_NONE)\n\t\t\tcallout->warned[index] = TRUE;",
+                              "if (lines[index] != GLASSED_SCREEN_POD_LINE_NONE)\n\t\t\t;"), "callout-host",
+                             "warnings"),
+    # ENDGAME's start taken as the tick now, not from the phase's ticks
+    "endgame-start-now": (("phase == ROYALE_PHASE_ENDGAME ? now - phase_time : NONE",
+                           "phase == ROYALE_PHASE_ENDGAME ? now : NONE"), "pod-falls", "the fall's start in ENDGAME"),
+    # every pod's fall read from the first pod's drop
+    "falls-first-drop": (("royale_seconds_to_ticks((real)plan->pods[index].drop_second)",
+                          "royale_seconds_to_ticks((real)plan->pods[0].drop_second)"), "pod-falls",
+                         "pod 1's fall in PLAY"),
     # the call-out shown to a gulag fighter
     "callout-gulag": (("return state == ROYALE_PLAYER_ALIVE ||",
                        "return state == ROYALE_PLAYER_GULAG || state == ROYALE_PLAYER_ALIVE ||"),
@@ -49,6 +64,23 @@ NEGATIVE_CONTROLS = {
     # a tag drawn for the viewer themself
     "tag-viewer": (("if (members[index] == NONE || members[index] == viewer_slot)", "if (members[index] == NONE)"),
                    "tags", "slot"),
+    # the HUD's tags from a viewer it does not know: the viewer tagged
+    "others-viewer": (("found = glassed_screen_tag_slots(glassed_screen_slot(viewer_player_index),",
+                       "found = glassed_screen_tag_slots(NONE,"), "squad-others", "a squad of two"),
+    # any squad's player taken for a squadmate
+    "squadmate-any-squad": (("return player_index != NONE && squad != NONE && royale_squad_of(player_index) == squad;",
+                             "return player_index != NONE && squad != NONE;"), "squadmate",
+                            "another squad's unit taken for a squadmate's"),
+    # a vehicle's driver read, never its gunner
+    "squadmate-driver-only": (("unit_index = unit->unit.gunner_object_index != NONE ? unit->unit.gunner_object_index : "
+                               "unit->unit.driver_object_index;", "unit_index = unit->unit.driver_object_index;"),
+                              "squadmate", "a vehicle a squadmate guns"),
+    # a squadmate's unit an enemy to a ping
+    "enemy-mate": (("if (enemy && glassed_screen_ping_squadmate(markers_player_index(viewer), object_index))",
+                    "if (0)"), "enemy", "a squadmate on foot an enemy"),
+    # a squadmate riding an enemy player to a ping
+    "enemy-mate-riding": ((" &&\n\t\t\t!glassed_screen_ping_squadmate(markers_player_index(viewer), rider_index))",
+                           ")"), "enemy", "a squadmate riding taken for an enemy player"),
     # a ping seen by another squad
     "ping-other-squad": (("if (pinger_squad == NONE || viewer_squad == NONE || pinger_squad != viewer_squad)",
                           "if (pinger_squad == NONE || viewer_squad == NONE)"), "pings-sees",
@@ -80,12 +112,12 @@ def generated(fault=None):
         f"#define ROYALE_RULES_MAXIMUM_SLOTS {constant(rules_header, 'ROYALE_RULES_MAXIMUM_SLOTS')}",
         "#define SLOT_NONE 0xFF",
         "struct royale_rules { struct { byte squad; } slots[ROYALE_RULES_MAXIMUM_SLOTS]; };",
-        enum_with(royale, "ROYALE_PLAYER_NONE = -1"),
+        enum_with(royale, "ROYALE_PLAYER_NONE = -1"), enum_with(royale, "ROYALE_PHASE_NONE = -1"),
         enum_with(header, "GLASSED_SCREEN_MARKER_YOU = 0"), enum_with(header, "GLASSED_SCREEN_BEACON_TAKEN_BIT = 0"),
         enum_with(header, "GLASSED_SCREEN_POD_WAITING = 0"), enum_with(header, "GLASSED_SCREEN_FIRE_NONE = 0"),
         enum_with(header, "GLASSED_SCREEN_POD_LINE_NONE = 0"),
         structure(header, "glassed_screen_marker"), structure(header, "glassed_screen_model"),
-        structure(header, "glassed_screen_input"),
+        structure(header, "glassed_screen_input"), structure(header, "glassed_screen_callout"),
         function(loot, "royale_loot_pod_fall_start"),
         function(rules, "royale_rules_valid_slot"), function(rules, "royale_rules_squadmate"),
         function(screen, "glassed_screen_map_point"), function(screen, "glassed_screen_fire"),
@@ -96,8 +128,12 @@ def generated(fault=None):
         function(screen, "glassed_screen_ping_seen"), function(screen, "glassed_screen_on"),
         function(screen, "glassed_screen_slot"), function(screen, "glassed_screen_pings"),
         function(screen, "glassed_screen_ping_sees"),
+        function(screen, "glassed_screen_pod_fall"), function(screen, "glassed_screen_callout_step"),
+        function(screen, "glassed_screen_pod_falls"), function(screen, "glassed_screen_squad_others"),
+        function(screen, "glassed_screen_ping_squadmate"),
         function(markers, "markers_available"), function(markers, "markers_player_index"),
-        function(markers, "markers_sees")])
+        function(markers, "markers_sees"), function(markers, "markers_unit_team"),
+        function(markers, "markers_object_enemy")])
     # (the harness reads the sources with CRLF as LF)
     if fault:
         code = mutated(code, *fault)
