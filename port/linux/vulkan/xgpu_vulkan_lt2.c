@@ -324,7 +324,7 @@ static struct
 		restir_pt_on, restir_pt_explicit, secondary_regir_on,
 		light_cdf_on, ray_sort_on, rough_spec_fold_on, unified_di_on, fused_resolve_on,
 		checker_di_on, rr_checker_di_on, quad_di_on, clean_guides_on, ser_bounce2_on,
-		spec_multibounce_on, di_fused_on,
+		spec_multibounce_on, di_fused_on, ser_di_unified_on,
 		lamp_grid_valid, lamp_grid_slice;
 	uint32_t spec_max_m;
 	int lamp_grid_c0_valid, lamp_grid_c0_building, lamp_grid_c0_slice, lamp_grid_c0_slot, lamp_grid_fast;
@@ -525,6 +525,7 @@ int xgpu_vulkan_pt_on(void)
 			const char *restir_pt = getenv("HALO_PT_RESTIR_PT");
 			const char *sec_regir = getenv("HALO_PT_SECONDARY_REGIR");
 			const char *di_fused = getenv("HALO_PT_DI_FUSED");
+			const char *ser_di_unified = getenv("HALO_PT_SER_DI_UNIFIED");
 			if (!di_fused || !*di_fused)
 				di_fused = getenv("HALO_PT_FUSED_DECOUPLED");
 			pt.fused_resolve_on = pt.wavefront && !(fused_resolve && !strcmp(fused_resolve, "0"));
@@ -561,6 +562,10 @@ int xgpu_vulkan_pt_on(void)
 			 * higher occupancy and saves ~0.21 ms on 4K DLSS-RR). HALO_PT_DI_FUSED=1/0 overrides. */
 			pt.di_fused_on = pt.wavefront && pt.unified_di_on &&
 				((di_fused && *di_fused) ? (strcmp(di_fused, "0") != 0) : xgpu_vulkan_prefer_wave32());
+			/* Wave 22B: Unified Hardware SER primary DI-visibility + bounce-1 launch (default ON = 1
+			 * on Ada/Blackwell SER; HALO_PT_SER_DI_UNIFIED=0 reverts cleanly to standalone di_vis.comp). */
+			pt.ser_di_unified_on = pt.wavefront && pt.unified_di_on &&
+				!(ser_di_unified && !strcmp(ser_di_unified, "0"));
 			pt.spec_max_m = (uint32_t)pt_count("HALO_PT_SPEC_MAX_M", 12, 1, 30);
 		}
 		if (!pt.ray_sort_on)

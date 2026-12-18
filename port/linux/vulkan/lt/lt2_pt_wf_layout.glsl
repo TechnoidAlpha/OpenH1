@@ -48,7 +48,23 @@
 // Wave 18B: Secondary-Vertex ReGIR light-grid sampling (own.seed.w bit 31, HALO_PT_SECONDARY_REGIR)
 #define WF_FLAG_SECONDARY_REGIR  (1u << 31u)
 // Wave 18B: Path-Space ReSTIR PT shift-mapped spatiotemporal reuse (own.read.w bit 4, HALO_PT_RESTIR_PT)
-#define WF_READ_FLAG_RESTIR_PT   16
+#define WF_READ_FLAG_RESTIR_PT      16
+// Wave 22B: Unified Hardware SER primary DI-visibility + bounce-1 launch (own.read.w bit 5, HALO_PT_SER_DI_UNIFIED)
+// Places DI-vis job headers (4 words/job) at WF_BUF_HITS[0 .. 4*max_jobs-1] and ray records at
+// WF_BUF_HITS[4*max_jobs + (ray_base + i)*6 .. +5] so WF_BUF_RESULTS stays 100% exclusive to bounce SER,
+// eliminating the standalone lt2_pt_wf_di_vis.comp dispatch and inter-pass GPU drain barrier.
+#define WF_READ_FLAG_SER_DI_UNIFIED 32
+
+uint wf_ser_di_hdr_words(uint max_jobs)
+{
+    return max_jobs * 4u;
+}
+
+uint wf_ser_di_ray_cap(uint di_vis_ray_cap, uint max_jobs)
+{
+    uint hdr_slots = (max_jobs * 4u + 5u) / 6u;
+    return di_vis_ray_cap > hdr_slots ? (di_vis_ray_cap - hdr_slots) : 0u;
+}
 
 // ---------- Unified ReSTIR DI reservoir classes & flags (WF_IMG_DI_RES_{CURR,PREV})
 #define WF_DI_CLASS_NONE         0u

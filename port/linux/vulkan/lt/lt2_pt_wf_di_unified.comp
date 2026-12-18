@@ -35,9 +35,19 @@ const bool SPEC_HAS_SUN = (WF_DI_SPEC & 8u) != 0u;
 // 64-bit tile-coherent Light BVH visibility mask (dead-stripped when !SPEC_VIS_MASK).
 shared uvec2 s_tile_vis_mask;
 
+// Wave 22B: Stage 1A only tests 3-state initial candidate visibility (0=blocked, 1=clear,
+// 2=glass -> deferred to Stage 1C / SER Phase 0 for exact tinted transmission). Redirecting
+// wf_visible() to wf_visible_check() strips glass texture fetches, RGB tint, and pow(2.2).
+vec3 di_stage1a_visible_3state(vec3 o, vec3 d, float t)
+{
+    uint st = wf_visible_check(o, d, t);
+    return st == 1u ? vec3(1.0) : (st == 2u ? vec3(0.5) : vec3(0.0));
+}
+#define wf_visible(o, d, t, c) di_stage1a_visible_3state((o), (d), (t))
 #define PT_DI_NEED_STAGE1A
 #define PT_DI_HAS_VIS_MASK
 #include "pt_di_core.glsl"
+#undef wf_visible
 
 void main()
 {
