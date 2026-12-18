@@ -127,9 +127,8 @@ static struct
 	long door_tick[ROYALE_MAXIMUM_PLAYERS];
 	short door_index[ROYALE_MAXIMUM_PLAYERS];
 	boolean door_shown[ROYALE_MAXIMUM_PLAYERS];
-	/* (the door test) its match second, NONE off; the players walked so far */
+	/* (the door test) its match second, NONE off */
 	long door_test_second;
-	short door_test_walked;
 } royale_map;
 
 /* ---------- private code */
@@ -432,7 +431,7 @@ static void royale_map_move(long object_index, real_point3d const *point)
 moves where its machine puts it) the player in turn walked: 2 outside the first
 door's west side, 0.5 outside, 0.4 inside, then left 2.5 outside, a second
 at each, a unit above the box's foot (the passage's floor, b30's 12.75, is
-1.25 above it: they drop onto it). The players stood so far are counted */
+1.25 above it: they drop onto it) */
 static void royale_map_door_test(void)
 {
 	struct royale_glassed_config const *glassed = royale_glassed_config_get();
@@ -491,7 +490,6 @@ static void royale_map_door_test(void)
 		point.y = box->maximum.y - 1.0f;
 		point.z = box->minimum.z + 1.0f + 1.25f;
 		royale_map_move(object_get_ultimate_parent(player->unit_index), &point);
-		royale_map.door_test_walked = (short)(turn + 1);
 		platform_log("royale door test: t%ld player %d stood at (%.2f %.2f %.2f), %.1f %s the door's west side",
 			royale_match_time(), (int)turn, point.x, point.y, point.z, outside[step] < 0.0f ? -outside[step] : outside[step],
 			outside[step] < 0.0f ? "inside" : "outside");
@@ -608,7 +606,6 @@ void royale_map_start(struct royale_map_config const *config)
 		royale_map.door_tick[slot] = NONE;
 	csmemset(royale_map.door_shown, 0, sizeof(royale_map.door_shown));
 	royale_map.door_test_second = NONE;
-	royale_map.door_test_walked = 0;
 	if (royale_glassed())
 	{
 		char const *value = royale_test_setting("HALO_GLASSED_DOOR_TEST");
