@@ -143,7 +143,7 @@ vec3 lt2_final_pose(ivec2 pixel, Lt2Vis v)
         if (rayQueryGetIntersectionTypeEXT(q, false) != gl_RayQueryCandidateIntersectionTriangleEXT)
             continue;
         uint custom = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false));
-        uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u);
+        uint mesh = LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)));
         if (custom == owner || (custom == 0u && mesh != table.words[1u]))
             rayQueryConfirmIntersectionEXT(q);
     }

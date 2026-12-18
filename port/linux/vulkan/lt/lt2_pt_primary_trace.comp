@@ -26,6 +26,8 @@
 #endif
 
 #define HIT_MESHES 4096u
+#define LT2_SBT_STRIDE_SHIFT 2u
+#define LT2_SBT_MESH(sbt) (((sbt) >> LT2_SBT_STRIDE_SHIFT) & (HIT_MESHES - 1u))
 #define HIT_MATERIALS (4096u * 4u)
 #define HIT_TEXTURES 1024u
 #define PRIMARY_INPUT_PRESENT 0x400u
@@ -130,7 +132,7 @@ bool primary_bsp_is_backface(uint mesh, uint prim, uint instance, vec2 bary, vec
 
 bool primary_candidate_passes(rayQueryEXT q, vec3 d, bool cull_bsp_backface)
 {
-    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u);
+    uint mesh = LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)));
     uint record = mesh << 2u;
     uint geom = uint(rayQueryGetIntersectionGeometryIndexEXT(q, false));
     uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) + (geom == 1u ? table.words[record + 3u] : 0u);
@@ -187,7 +189,7 @@ void main()
 
     if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT)
     {
-        uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)) & (HIT_MESHES - 1u);
+        uint mesh = LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)));
         uint record = mesh << 2u;
         uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)) +
             (rayQueryGetIntersectionGeometryIndexEXT(q, true) == 1 ? table.words[record + 3u] : 0u);
@@ -208,7 +210,7 @@ void main()
             }
             if (rayQueryGetIntersectionTypeEXT(q2, true) != gl_RayQueryCommittedIntersectionNoneEXT)
             {
-                mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q2, true)) & (HIT_MESHES - 1u);
+                mesh = LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q2, true)));
                 record = mesh << 2u;
                 prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q2, true)) +
                     (rayQueryGetIntersectionGeometryIndexEXT(q2, true) == 1 ? table.words[record + 3u] : 0u);

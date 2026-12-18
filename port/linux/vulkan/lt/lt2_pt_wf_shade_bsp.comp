@@ -509,8 +509,8 @@ void sec_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_weigh
                 else if (need_mb_ray || need_glossy_b2_ray)
                 {
                     float bt = rayQueryGetIntersectionTEXT(bq, true);
-                    uint bsbt = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(bq, true));
-                    uint bmesh = bsbt & (HIT_MESHES - 1u);
+                    uint bsbt = LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(bq, true)));
+                    uint bmesh = bsbt;
                     uint binst = uint(rayQueryGetIntersectionInstanceIdEXT(bq, true));
                     uint bgeom = uint(rayQueryGetIntersectionGeometryIndexEXT(bq, true));
                     uint bprim_raw = uint(rayQueryGetIntersectionPrimitiveIndexEXT(bq, true));

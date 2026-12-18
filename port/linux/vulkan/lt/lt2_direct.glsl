@@ -195,7 +195,7 @@ void lt2_cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 du1, vec2 du2
 
 uint lt2_candidate_material(rayQueryEXT q)
 {
-    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u);
+    uint mesh = LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)));
     uint record = mesh << 2;
     uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) + table.words[record + 3u];
     uint material_word = table.words[table.words[record + 2u] + (primitive >> 1)];
@@ -217,7 +217,7 @@ vec3 lt2_hit_vec3(uint at)
 #ifdef LT_RQ_PROCEED_FIRST
 vec4 lt2_candidate_texel(rayQueryEXT q, vec3 d, float wide, uint at)
 {
-    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u);
+    uint mesh = LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)));
     uint record = mesh << 2;
     uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) + table.words[record + 3u];
     uint corners = table.words[record] + primitive * 3u, attributes = table.words[record + 1u];
@@ -242,7 +242,7 @@ vec4 lt2_candidate_texel(rayQueryEXT q, vec3 d, float wide, uint at)
 #else
 vec4 lt2_candidate_texel(rayQueryEXT q, vec3 d, float wide, uint at)
 {
-    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u);
+    uint mesh = LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)));
     uint record = mesh << 2;
     uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) + table.words[record + 3u];
     uint corners = table.words[record] + primitive * 3u, attributes = table.words[record + 1u];

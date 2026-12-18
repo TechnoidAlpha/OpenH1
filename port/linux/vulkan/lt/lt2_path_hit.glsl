@@ -53,7 +53,7 @@ vec3 lt2_path_glow(vec3 origin, vec3 d, float t_max, vec2 cone, float nearest_gl
         Committed c;
         c.t = rayQueryGetIntersectionTEXT(q, false);
         c.geometry = rayQueryGetIntersectionGeometryIndexEXT(q, false);
-        c.sbt = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false));
+        c.sbt = LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)));
         c.custom = rayQueryGetIntersectionInstanceCustomIndexEXT(q, false);
         c.instance = uint(rayQueryGetIntersectionInstanceIdEXT(q, false));
         c.primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false));

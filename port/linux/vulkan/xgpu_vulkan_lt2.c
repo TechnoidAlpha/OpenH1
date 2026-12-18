@@ -340,6 +340,11 @@ static struct
 	uint32_t probe_xy;
 	struct xgpu_vulkan_buffer *probe[4];
 	uint64_t probe_serial[4];
+	int stats_on;
+	struct xgpu_vulkan_buffer *stats_rb[4];
+	uint64_t stats_rb_serial[4];
+	uint32_t stats_frame_count;
+	uint64_t stats_accum[16];
 	uint32_t wf_stripe_rows, wf_stripe_pixels, wf_stripe_rays, wf_stripe_hits, wf_ray_order_rays;
 	int wf_stripe_explicit;
 	uint32_t logged_width, logged_height, logged_full_width, logged_full_height;
@@ -531,6 +536,7 @@ int xgpu_vulkan_pt_on(void)
 			const char *sec_regir = getenv("HALO_PT_SECONDARY_REGIR");
 			const char *di_fused = getenv("HALO_PT_DI_FUSED");
 			const char *ser_di_unified = getenv("HALO_PT_SER_DI_UNIFIED");
+			const char *pt_stats = getenv("HALO_PT_STATS");
 			if (!di_fused || !*di_fused)
 				di_fused = getenv("HALO_PT_FUSED_DECOUPLED");
 			pt.fused_resolve_on = pt.wavefront && !(fused_resolve && !strcmp(fused_resolve, "0"));
@@ -567,10 +573,12 @@ int xgpu_vulkan_pt_on(void)
 			 * higher occupancy and saves ~0.21 ms on 4K DLSS-RR). HALO_PT_DI_FUSED=1/0 overrides. */
 			pt.di_fused_on = pt.wavefront && pt.unified_di_on &&
 				((di_fused && *di_fused) ? (strcmp(di_fused, "0") != 0) : xgpu_vulkan_prefer_wave32());
-			/* Wave 22B: Unified Hardware SER primary DI-visibility + bounce-1 launch (default ON = 1
-			 * on Ada/Blackwell SER; HALO_PT_SER_DI_UNIFIED=0 reverts cleanly to standalone di_vis.comp). */
+			/* Standalone lt2_pt_wf_di_vis.comp beats unified SER DI-vis on c40 and keeps
+			 * bounce.rgen's launch width tightly bound to total_rays (and Phase 0 specialized
+			 * out at pipeline creation). Opt-in via HALO_PT_SER_DI_UNIFIED=1. */
 			pt.ser_di_unified_on = pt.wavefront && pt.unified_di_on &&
-				!(ser_di_unified && !strcmp(ser_di_unified, "0"));
+				(ser_di_unified && !strcmp(ser_di_unified, "1"));
+			pt.stats_on = (pt_stats && !strcmp(pt_stats, "1")) ? 1 : 0;
 			pt.spec_max_m = (uint32_t)pt_count("HALO_PT_SPEC_MAX_M", 12, 1, 30);
 		}
 		if (!pt.ray_sort_on)
@@ -632,7 +640,12 @@ int xgpu_vulkan_pt_on(void)
 				pt.vis_rb[k] = NULL;
 				pt.vis_rb_serial[k] = 0;
 				pt.vis_rb_probed[k] = 0;
+				xgpu_vulkan_lt2_buffer_free(pt.stats_rb[k]);
+				pt.stats_rb[k] = NULL;
+				pt.stats_rb_serial[k] = 0;
 			}
+			pt.stats_frame_count = 0;
+			memset(pt.stats_accum, 0, sizeof(pt.stats_accum));
 			pt.sun_absent_frames = 0;
 			pt.sun_absent_this_frame = 0;
 			pt.sun_probe_frame = 0;

@@ -1461,7 +1461,8 @@ int rt_instance_of(const struct xgpu_world_ao_instance *given, VkAccelerationStr
 		}
 		instance->instanceCustomIndex = 0;
 		instance->mask = 0;
-		instance->instanceShaderBindingTableRecordOffset = given->mesh;
+		/* (mesh << 2: 4 interleaved SBT hit slots per mesh so 4-bit sbtRecordOffset selects role 0..3) */
+		instance->instanceShaderBindingTableRecordOffset = given->mesh << 2u;
 		instance->flags = 0;
 		instance->accelerationStructureReference = mesh->address;
 		return 1;
@@ -1504,8 +1505,9 @@ int rt_instance_of(const struct xgpu_world_ao_instance *given, VkAccelerationStr
 	if ((given->pad & XGPU_WORLD_AO_INSTANCE_GLASS) && !mesh->skinned &&
 		(given->kind == XGPU_WORLD_AO_INSTANCE_STRUCTURE || given->kind == XGPU_WORLD_AO_INSTANCE_OBJECT))
 		instance->mask |= XGPU_WORLD_AO_INSTANCE_SHADOWLESS;
-	/* (its mesh, for the hit table: ray queries have no other use for it) */
-	instance->instanceShaderBindingTableRecordOffset = given->mesh;
+	/* (mesh << 2: 4 interleaved SBT hit slots per mesh so 4-bit sbtRecordOffset selects role 0..3;
+	ray queries decode mesh with LT2_SBT_MESH(offset) = (offset >> 2) & 0xFFF) */
+	instance->instanceShaderBindingTableRecordOffset = given->mesh << 2u;
 	/* (the structure's opaque geometry stops a ray at once, its
 	alpha-tested one is a candidate: the meshes' geometries say which. An
 	object's the same with the light-transport pass on, whose queries
@@ -1584,7 +1586,7 @@ static void rt_scene_build(VkCommandBuffer commands, struct rt_scene *scene, uin
 (the radius by its longest axis: a rigid transform's scale) */
 static void rt_instance_sphere(const VkAccelerationStructureInstanceKHR *instance, float sphere[4])
 {
-	const struct rt_mesh *mesh = rt.meshes[instance->instanceShaderBindingTableRecordOffset];
+	const struct rt_mesh *mesh = rt.meshes[instance->instanceShaderBindingTableRecordOffset >> 2u];
 	const float (*matrix)[4] = instance->transform.matrix;
 	float scale = 0.0f;
 	int row, column;

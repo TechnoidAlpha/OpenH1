@@ -7956,7 +7956,7 @@ a ray has no footprint), as GLSL:
 
 bool passes = true;
 if (rayQueryGetIntersectionGeometryIndexEXT(q, false) == 1) {
-  uint mesh = rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false) & 0xFFF;
+  uint mesh = (rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false) >> 2) & 0xFFF;
   uint prim = rayQueryGetIntersectionPrimitiveIndexEXT(q, false) + table[mesh * 4 + 3];
   uint corners = table[mesh * 4] + prim * 3, attributes = table[mesh * 4 + 1];
   uint material = (table[table[mesh * 4 + 2] + prim / 2] >> (prim % 2 * 16)) & 0xFFFF, at = MATERIALS + material * 16;
@@ -8039,8 +8039,9 @@ static unsigned int rt_candidate_commits(struct module *m, struct words *locals,
 	store(m, passes, constant_float(m, 1.0f));
 	selection_begin(m, op2(m, OP_I_EQUAL, m->t_bool, op2(m, OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX, m->t_uint, query,
 		candidate), constant_uint(m, 1)), &merge);
-	mesh = uand(m, op2(m, OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SHADER_BINDING_TABLE_RECORD_OFFSET, m->t_uint, query,
-		candidate), constant_uint(m, XGPU_SPIRV_RT_HIT_MESHES - 1));
+	mesh = uand(m, op2(m, OP_SHIFT_RIGHT_LOGICAL, m->t_uint,
+		op2(m, OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SHADER_BINDING_TABLE_RECORD_OFFSET, m->t_uint, query,
+			candidate), constant_uint(m, 2)), constant_uint(m, XGPU_SPIRV_RT_HIT_MESHES - 1));
 	record = op2(m, OP_SHIFT_LEFT_LOGICAL, m->t_uint, mesh, constant_uint(m, 2));
 	primitive = uadd(m, op2(m, OP_RAY_QUERY_GET_INTERSECTION_PRIMITIVE_INDEX, m->t_uint, query, candidate),
 		rt_hit_word(m, uadd(m, record, constant_uint(m, 3))));
@@ -8223,8 +8224,9 @@ static unsigned int rt_reflection_texel(struct module *m, struct pixel_state *st
 	label_at(m, merge);
 	kind = op2(m, OP_RAY_QUERY_GET_INTERSECTION_TYPE, m->t_uint, query, committed);
 	/* (the hit's mesh, and its attributes: 0 a mesh of triangles alone) */
-	mesh = uand(m, op2(m, OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SHADER_BINDING_TABLE_RECORD_OFFSET, m->t_uint, query,
-		committed), constant_uint(m, XGPU_SPIRV_RT_HIT_MESHES - 1));
+	mesh = uand(m, op2(m, OP_SHIFT_RIGHT_LOGICAL, m->t_uint,
+		op2(m, OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SHADER_BINDING_TABLE_RECORD_OFFSET, m->t_uint, query,
+			committed), constant_uint(m, 2)), constant_uint(m, XGPU_SPIRV_RT_HIT_MESHES - 1));
 	record = op2(m, OP_SHIFT_LEFT_LOGICAL, m->t_uint, mesh, constant_uint(m, 2));
 	selection_begin(m, op2(m, OP_I_NOT_EQUAL, m->t_bool, kind, constant_uint(m, 0)), &hit_merge);
 	attributes = rt_hit_word(m, uadd(m, record, constant_uint(m, 1)));
@@ -9900,8 +9902,9 @@ static void rt_bounce_hit(struct module *m, unsigned int query, unsigned int d, 
 	int corner;
 
 	rt_hits_declare(m);
-	mesh = uand(m, op2(m, OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SHADER_BINDING_TABLE_RECORD_OFFSET, m->t_uint, query,
-		committed), constant_uint(m, XGPU_SPIRV_RT_HIT_MESHES - 1));
+	mesh = uand(m, op2(m, OP_SHIFT_RIGHT_LOGICAL, m->t_uint,
+		op2(m, OP_RAY_QUERY_GET_INTERSECTION_INSTANCE_SHADER_BINDING_TABLE_RECORD_OFFSET, m->t_uint, query,
+			committed), constant_uint(m, 2)), constant_uint(m, XGPU_SPIRV_RT_HIT_MESHES - 1));
 	record = op2(m, OP_SHIFT_LEFT_LOGICAL, m->t_uint, mesh, constant_uint(m, 2));
 	/* (an alpha-tested triangle's index past the opaque ones: geometry 1) */
 	alpha_tested = op2(m, OP_I_EQUAL, m->t_bool, op2(m, OP_RAY_QUERY_GET_INTERSECTION_GEOMETRY_INDEX, m->t_uint, query,

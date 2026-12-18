@@ -226,7 +226,7 @@ void rwf_cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out ve
 
 uint rwf_candidate_material(rayQueryEXT q)
 {
-    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u);
+    uint mesh = LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)));
     uint record = mesh << 2;
     uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) + table.words[record + 3u];
     uint material_word = table.words[table.words[record + 2u] + (primitive >> 1)];
@@ -235,7 +235,7 @@ uint rwf_candidate_material(rayQueryEXT q)
 
 vec4 rwf_candidate_texel(rayQueryEXT q, vec3 d, vec2 cone, uint at)
 {
-    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u);
+    uint mesh = LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)));
     uint record = mesh << 2;
     uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) + table.words[record + 3u];
     uint corners = table.words[record] + primitive * 3u, attributes = table.words[record + 1u];
@@ -293,7 +293,7 @@ bool rwf_candidate_taken(rayQueryEXT q, vec3 d, vec2 cone, out vec3 through)
 
 vec3 rwf_committed_normal(rayQueryEXT q, vec3 d)
 {
-    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)) & (HIT_MESHES - 1u);
+    uint mesh = LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)));
     uint record = mesh << 2;
     uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)) + table.words[record + 3u];
     uint corners = table.words[record] + primitive * 3u, attributes = table.words[record + 1u];
@@ -351,7 +351,7 @@ bool rwf_trace_primary(vec3 origin, vec3 d, uint mask, vec2 cone,
     t_hit = rayQueryGetIntersectionTEXT(q, true);
     primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true));
     instance = uint(rayQueryGetIntersectionInstanceIdEXT(q, true));
-    sbt = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true));
+    sbt = LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)));
     custom = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true));
     geom = uint(rayQueryGetIntersectionGeometryIndexEXT(q, true));
     bary = rayQueryGetIntersectionBarycentricsEXT(q, true);

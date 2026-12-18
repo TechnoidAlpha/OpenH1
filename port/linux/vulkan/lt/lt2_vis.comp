@@ -89,7 +89,7 @@ Lt2VisHit lt2_vis_walk(vec3 eye, vec3 d, float start, float end, uint mask, bool
     LT2_SKIP_WALK(q, all ? 1u : 0u, gl_RayFlagsNoneEXT, mask, eye + d * start, d, end - start)
     {
         if (!lt2_vis_owned(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false)),
-            uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u),
+            LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false))),
             uint(rayQueryGetIntersectionInstanceIdEXT(q, false)), owner))
             continue;
         if (turned != 2u && (rayQueryGetIntersectionFrontFaceEXT(q, false) ? 0u : 1u) == turned)
@@ -101,7 +101,7 @@ Lt2VisHit lt2_vis_walk(vec3 eye, vec3 d, float start, float end, uint mask, bool
         return h;
     h.found = true;
     h.front = rayQueryGetIntersectionFrontFaceEXT(q, true);
-    h.mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)) & (HIT_MESHES - 1u);
+    h.mesh = LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)));
     h.triangle = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)) +
         (rayQueryGetIntersectionGeometryIndexEXT(q, true) == 1 ? table.words[(h.mesh << 2) + 3u] : 0u);
     h.instance = uint(rayQueryGetIntersectionInstanceIdEXT(q, true));

@@ -415,13 +415,13 @@ vec3 water_path_glow(vec3 origin, vec3 d, float t_max, vec2 cone, float nearest_
     {
         float ct = rayQueryGetIntersectionTEXT(q, false);
         int geom = rayQueryGetIntersectionGeometryIndexEXT(q, false);
-        uint sbt = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false));
+        uint sbt = LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)));
         uint instance = uint(rayQueryGetIntersectionInstanceIdEXT(q, false));
         uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false));
         vec2 bary = rayQueryGetIntersectionBarycentricsEXT(q, false);
         mat4x3 to_world = rayQueryGetIntersectionObjectToWorldEXT(q, false);
 
-        uint mesh = sbt & (HIT_MESHES - 1u);
+        uint mesh = sbt;
         uint record = mesh << 2, attributes = table.words[record + 1u];
         if (attributes == 0u)
             continue;
@@ -764,7 +764,7 @@ void main()
         uint h_geom = uint(hitObjectGetGeometryIndexNV(hObj));
         mat4x3 h_to_world = hitObjectGetObjectToWorldNV(hObj);
 
-        uint mesh = h_sbt & (HIT_MESHES - 1u);
+        uint mesh = LT2_SBT_MESH(h_sbt);
         bool is_identity =
             all(equal(h_to_world[0], vec3(1.0, 0.0, 0.0))) &&
             all(equal(h_to_world[1], vec3(0.0, 1.0, 0.0))) &&

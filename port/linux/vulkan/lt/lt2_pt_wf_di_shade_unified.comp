@@ -189,12 +189,17 @@ void main()
                     {
                         uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x53504154u)).x;
                         int n_valid = 0;
-                        vec3 n_pq[2], n_vn[2];
-                        uvec4 n_sn[2];
-                        float n_rn_r[2];
+                        vec3 n_vn[2];
+                        uvec3 n_sn[2];
                         uvec2 n_res[2];
+                        // Wave 27: Converged static world pixels (M0 >= 12) run 1-tap unbiased Bitterli pairwise MIS
+                        // (LDS tap on even parity, wider [2.5..9.0] px tap on odd parity or if Tap 0 missed) to halve
+                        // spatial GGX/lamp re-evaluations on lamp-dense interiors without introducing tile seams.
+                        bool converged_1tap = (v.owner == 0u && M0 >= 12u);
+                        bool prefer_tap1 = converged_1tap && (((own.seed.x ^ uint(pixel.x + pixel.y)) & 1u) != 0u);
 
                         // Tap 0: 0-cycle in-tile LDS neighbor ([-3..3], zero VRAM scatter).
+                        if (!prefer_tap1)
                         {
                             uint rbits = wf_next(h);
                             int dx = int(rbits & 7u) - 3;
@@ -216,14 +221,11 @@ void main()
                             {
                                 uint qid = uint(nxy.y * 8 + nxy.x);
                                 uvec4 sn = s_di_surf[qid];
-                                vec3 pq, view_n;
-                                float rough_n;
-                                if (di_spatial_surf_ok(v, surf0, q, sn, pq, view_n, rough_n))
+                                vec3 view_n;
+                                if (di_spatial_surf_ok(v, surf0, q, sn, view_n))
                                 {
-                                    n_pq[n_valid] = pq;
                                     n_vn[n_valid] = view_n;
-                                    n_sn[n_valid] = sn;
-                                    n_rn_r[n_valid] = rough_n;
+                                    n_sn[n_valid] = sn.xyz;
                                     n_res[n_valid] = s_di_res[qid];
                                     n_valid++;
                                 }
@@ -231,12 +233,7 @@ void main()
                         }
 
                         // Tap 1: wider radius [2.5..9.0] px (LDS-first when in-tile, VRAM fallback for zero tile seams).
-                        // Wave 27: Converged static world pixels (M0 >= 12) run 1-tap unbiased Bitterli pairwise MIS
-                        // (LDS tap already found on even frames, wider tap on odd frames or if Tap 0 missed) to halve
-                        // spatial GGX/lamp re-evaluations on lamp-dense interiors without introducing tile seams.
-                        bool want_tap1 = (n_valid == 0) || !(v.owner == 0u && M0 >= 12u) || (((own.seed.x ^ uint(pixel.x + pixel.y)) & 1u) != 0u);
-                        if (want_tap1 && n_valid > 0 && v.owner == 0u && M0 >= 12u)
-                            n_valid = 0;
+                        bool want_tap1 = !converged_1tap || prefer_tap1 || (n_valid == 0);
                         if (want_tap1)
                         {
                             float angle = wf_random(h) * (2.0 * LT2_BAKE_PI);
@@ -270,14 +267,11 @@ void main()
                                         ? lt2_fetch_uint(WF_IMG_HALF_SURF_CURR, quad_di ? qh : ((q - pass.rectangle.xy) >> 1))
                                         : lt2_fetch_uint(WF_IMG_DI_SURF_CURR, q);
                                 }
-                                vec3 pq, view_n;
-                                float rough_n;
-                                if (di_spatial_surf_ok(v, surf0, q, sn, pq, view_n, rough_n))
+                                vec3 view_n;
+                                if (di_spatial_surf_ok(v, surf0, q, sn, view_n))
                                 {
-                                    n_pq[n_valid] = pq;
                                     n_vn[n_valid] = view_n;
-                                    n_sn[n_valid] = sn;
-                                    n_rn_r[n_valid] = rough_n;
+                                    n_sn[n_valid] = sn.xyz;
                                     n_res[n_valid] = in_lds
                                         ? s_di_res[uint(q_loc.y * 8 + q_loc.x)]
                                         : lt2_fetch_uint(WF_IMG_DI_RES_TEMP, wf_di_coord(q)).xy;
@@ -289,7 +283,7 @@ void main()
                         if (n_valid > 0)
                         {
                             di_spatial_mis_2tap(v, count, M0, valid0, cls0, idx0, u0_pack, W0, target0,
-                                n_valid, n_pq, n_vn, n_sn, n_rn_r, n_res, h, M_out, chosen_cls, chosen_idx,
+                                n_valid, n_vn, n_sn, n_res, h, M_out, chosen_cls, chosen_idx,
                                 chosen_u_pack, chosen_target, chosen_src, W_final);
                         }
                     }

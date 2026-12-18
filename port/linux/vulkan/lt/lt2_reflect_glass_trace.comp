@@ -64,83 +64,119 @@ void main()
 
     // Phase 1: Issue glass_layer fetches BEFORE any imageStore clear to avoid
     // read-after-write aliasing serialization on LT2_REFLECT_GLASS_LAYER.
-    uvec4 lw[4];
-    uint in_mask = 0u;
-    uint q_lim = full_1x1 ? 1u : 4u;
-    if (in_quad_bounds)
-    {
-        for (uint qi = 0u; qi < q_lim; ++qi)
-        {
-            ivec2 qpx = base + ivec2(int(qi & 1u), int(qi >> 1u));
-            if (all(greaterThanEqual(qpx, own.rectangle.xy)) && all(lessThan(qpx, own.rectangle.zw)))
-            {
-                in_mask |= (1u << qi);
-                lw[qi] = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], qpx, 0);
-            }
-            else
-                lw[qi] = uvec4(0u);
-        }
-    }
-
+    // Fast 1x1 path avoids 28 VGPRs of lw[4]/p_sub[4] register pressure across the RT walk.
     uint quad_mask = 0u;
-    uint dirty_mask = 0u;
     vec3 p_sum = vec3(0.0);
     vec3 l_sum = vec3(0.0);
-    vec3 p_first = vec3(0.0);
-    vec3 p_sub[4] = vec3[4](vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));
-    uint sub_valid = 0u;
+    vec3 sub_dp_x = vec3(0.0);
+    vec3 sub_dp_y = vec3(0.0);
+    bool have_sub_dp = false;
     float valid_count = 0.0;
-    float first_tol2 = 0.0;
-    for (uint qi = 0u; in_mask != 0u && qi < q_lim; ++qi)
+    if (full_1x1)
     {
-        if (((in_mask >> qi) & 1u) == 0u)
-            continue;
-        uvec4 w = lw[qi];
-        if ((w.x | w.y | w.z | w.w) == 0u)
-            continue;
-        dirty_mask |= (1u << qi);
-        if ((w.x | w.y | w.z) != 0u)
+        if (in_quad_bounds && all(greaterThanEqual(base, own.rectangle.xy)))
         {
-            vec3 p_px = uintBitsToFloat(w.xyz);
-            if (!any(isnan(p_px)) && !any(isinf(p_px)))
+            uvec4 w = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], base, 0);
+            if ((w.x | w.y | w.z | w.w) != 0u)
             {
-                quad_mask |= (1u << qi);
-                vec3 l_px = lt2_unfold(unpackSnorm2x16(w.w));
-                if (valid_count == 0.0)
+                if (clear_layer)
+                    imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], base, uvec4(0u));
+                if ((w.x | w.y | w.z) != 0u)
                 {
-                    p_first = p_px;
-                    float tol = 0.15 * length(p_px - pass.camera[0].xyz) + 0.10;
-                    first_tol2 = tol * tol;
-                    p_sum = p_px;
-                    l_sum = l_px;
-                    p_sub[qi] = p_px;
-                    sub_valid |= (1u << qi);
-                    valid_count = 1.0;
-                }
-                else
-                {
-                    vec3 dp = p_px - p_first;
-                    if (dot(dp, dp) <= first_tol2)
+                    vec3 p_px = uintBitsToFloat(w.xyz);
+                    if (!any(isnan(p_px)) && !any(isinf(p_px)))
                     {
-                        p_sum += p_px;
-                        l_sum += l_px;
-                        p_sub[qi] = p_px;
-                        sub_valid |= (1u << qi);
-                        valid_count += 1.0;
+                        quad_mask = 1u;
+                        p_sum = p_px;
+                        l_sum = lt2_unfold(unpackSnorm2x16(w.w));
+                        valid_count = 1.0;
                     }
                 }
             }
         }
     }
-    if (clear_layer && dirty_mask != 0u)
+    else
     {
-        for (uint qi = 0u; qi < q_lim; ++qi)
+        uvec4 lw[4];
+        uint in_mask = 0u;
+        if (in_quad_bounds)
         {
-            if (((dirty_mask >> qi) & 1u) != 0u)
+            for (uint qi = 0u; qi < 4u; ++qi)
             {
                 ivec2 qpx = base + ivec2(int(qi & 1u), int(qi >> 1u));
-                imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], qpx, uvec4(0u));
+                if (all(greaterThanEqual(qpx, own.rectangle.xy)) && all(lessThan(qpx, own.rectangle.zw)))
+                {
+                    in_mask |= (1u << qi);
+                    lw[qi] = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], qpx, 0);
+                }
+                else
+                    lw[qi] = uvec4(0u);
             }
+        }
+
+        uint dirty_mask = 0u;
+        vec3 p_first = vec3(0.0);
+        vec3 p_sub[4] = vec3[4](vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));
+        uint sub_valid = 0u;
+        float first_tol2 = 0.0;
+        for (uint qi = 0u; in_mask != 0u && qi < 4u; ++qi)
+        {
+            if (((in_mask >> qi) & 1u) == 0u)
+                continue;
+            uvec4 w = lw[qi];
+            if ((w.x | w.y | w.z | w.w) == 0u)
+                continue;
+            dirty_mask |= (1u << qi);
+            if ((w.x | w.y | w.z) != 0u)
+            {
+                vec3 p_px = uintBitsToFloat(w.xyz);
+                if (!any(isnan(p_px)) && !any(isinf(p_px)))
+                {
+                    quad_mask |= (1u << qi);
+                    vec3 l_px = lt2_unfold(unpackSnorm2x16(w.w));
+                    if (valid_count == 0.0)
+                    {
+                        p_first = p_px;
+                        float tol = 0.15 * length(p_px - pass.camera[0].xyz) + 0.10;
+                        first_tol2 = tol * tol;
+                        p_sum = p_px;
+                        l_sum = l_px;
+                        p_sub[qi] = p_px;
+                        sub_valid |= (1u << qi);
+                        valid_count = 1.0;
+                    }
+                    else
+                    {
+                        vec3 dp = p_px - p_first;
+                        if (dot(dp, dp) <= first_tol2)
+                        {
+                            p_sum += p_px;
+                            l_sum += l_px;
+                            p_sub[qi] = p_px;
+                            sub_valid |= (1u << qi);
+                            valid_count += 1.0;
+                        }
+                    }
+                }
+            }
+        }
+        if (clear_layer && dirty_mask != 0u)
+        {
+            for (uint qi = 0u; qi < 4u; ++qi)
+            {
+                if (((dirty_mask >> qi) & 1u) != 0u)
+                {
+                    ivec2 qpx = base + ivec2(int(qi & 1u), int(qi >> 1u));
+                    imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], qpx, uvec4(0u));
+                }
+            }
+        }
+        if (temporal_glass && ((sub_valid & 3u) == 3u || (sub_valid & 12u) == 12u) &&
+            ((sub_valid & 5u) == 5u || (sub_valid & 10u) == 10u))
+        {
+            sub_dp_x = (sub_valid & 3u) == 3u ? (p_sub[1] - p_sub[0]) : (p_sub[3] - p_sub[2]);
+            sub_dp_y = (sub_valid & 5u) == 5u ? (p_sub[2] - p_sub[0]) : (p_sub[3] - p_sub[1]);
+            have_sub_dp = true;
         }
     }
 
@@ -185,40 +221,78 @@ void main()
     uint w_l = 0u;
     float cut_alpha = 0.0;
 
+    // Subgroup-uniform flat-mirror test for native 1x1 mode: check the 4 immediate cardinal
+    // neighbors first; when every active lane in the warp lies on a smooth/flat pane (e.g.
+    // b40_ctrlmirror floor panels, canopies, visors), skip the remaining 20 taps of the 5x5
+    // etched-glass LDS scan and all macro-plane tangent math with zero warp divergence.
     bool trace_this = active_px;
+    vec3 l_init = vec3(0.0, 0.0, 1.0);
+    float l_init_len = 0.0;
+    vec3 to_p = vec3(0.0);
+    float glass_dist = 0.0;
+    vec3 v = vec3(0.0, 0.0, -1.0);
+    vec3 n_plane = vec3(0.0, 0.0, 1.0);
+    float plane_n_tol = 0.0;
+    float max_3d2 = 0.0;
+    vec3 nbr_l_sum = l_sum;
+    float nbr_count = valid_count;
+    vec3 p_left = vec3(0.0), p_right = vec3(0.0), p_up = vec3(0.0), p_down = vec3(0.0);
+    float w_left = 0.0, w_right = 0.0, w_up = 0.0, w_down = 0.0;
+    bool card_flat = true;
+
     if (trace_this)
     {
-        float l_len = length(l_sum);
-        l = l_len > 1.0e-6 ? (l_sum / l_len) : vec3(0.0, 0.0, 1.0);
+        l_init_len = length(l_sum);
+        l_init = l_init_len > 1.0e-6 ? (l_sum / l_init_len) : vec3(0.0, 0.0, 1.0);
+        to_p = p - pass.camera[0].xyz;
+        glass_dist = length(to_p);
+        v = glass_dist > 1.0e-6 ? (to_p / glass_dist) : vec3(0.0, 0.0, -1.0);
+        vec3 m_plane = l_init - v;
+        n_plane = dot(m_plane, m_plane) > 1.0e-8 ? normalize(m_plane) : -v;
+        plane_n_tol = (temporal_glass ? 0.05 : 0.035) * glass_dist + 0.025;
+        float max_3d = (full_1x1 ? 0.45 : 0.55) * glass_dist + 0.25;
+        max_3d2 = max_3d * max_3d;
+
+        const ivec2 card[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+        for (int ci = 0; ci < 4; ++ci)
+        {
+            ivec2 nc = lid + card[ci];
+            if (nc.x < 0 || nc.x >= 8 || nc.y < 0 || nc.y >= 8)
+                continue;
+            vec4 np = s_qpos[nc.y][nc.x];
+            if (!(np.w > 0.0))
+                continue;
+            vec3 dp = np.xyz - p;
+            if (abs(dot(dp, n_plane)) > plane_n_tol || dot(dp, dp) > max_3d2)
+                continue;
+            vec3 nd = s_qdir[nc.y][nc.x];
+            nbr_l_sum += nd * 0.65;
+            nbr_count += np.w * 0.65;
+            if (full_1x1 && dot(nd, l_init) < 0.9999)
+                card_flat = false;
+            if (ci == 0) { p_left = np.xyz; w_left = 1.0; }
+            else if (ci == 1) { p_right = np.xyz; w_right = 1.0; }
+            else if (ci == 2) { p_up = np.xyz; w_up = 1.0; }
+            else { p_down = np.xyz; w_down = 1.0; }
+        }
+    }
+    bool warp_flat_1x1 = full_1x1 && subgroupAll(card_flat);
+
+    if (trace_this)
+    {
+        l = l_init;
         float width = float(own.viewport.z - own.viewport.x);
         float px_ang = rwf_pixel_angle(width) * (full_1x1 ? 1.0 : 2.0);
-        vec3 to_p = p - pass.camera[0].xyz;
-        float glass_dist = length(to_p);
         float wide = px_ang * glass_dist;
-        vec3 v = glass_dist > 1.0e-6 ? (to_p / glass_dist) : vec3(0.0, 0.0, -1.0);
 
-        // Measure local + neighborhood bump dispersion on the same glass plane using true
-        // plane-distance tolerance (never rejecting UP/DOWN neighbors on grazing glass floors).
-        // In native 1x1 mode, scan a 5x5 LDS footprint (zero extra DRAM reads) to match the
-        // angular support of etched/hex bump grooves and estimate n_macro across +-2 px.
-        vec3 m_plane = l - v;
-        vec3 n_plane = dot(m_plane, m_plane) > 1.0e-8 ? normalize(m_plane) : -v;
-        float resultant = clamp(l_len / valid_count, 0.0, 0.9999);
+        float resultant = clamp(l_init_len / valid_count, 0.0, 0.9999);
         float block_spread = valid_count > 1.0 ? sqrt(max(2.0 * (1.0 - resultant), 0.0)) : 0.0;
-        float plane_n_tol = (temporal_glass ? 0.05 : 0.035) * glass_dist + 0.025;
-        float max_3d = (full_1x1 ? 0.45 : 0.55) * glass_dist + 0.25;
-        float max_3d2 = max_3d * max_3d;
-        vec3 nbr_l_sum = l_sum;
-        float nbr_count = valid_count;
-        vec3 p_left = vec3(0.0), p_right = vec3(0.0), p_up = vec3(0.0), p_down = vec3(0.0);
-        float w_left = 0.0, w_right = 0.0, w_up = 0.0, w_down = 0.0;
         vec3 p_left2 = vec3(0.0), p_right2 = vec3(0.0), p_up2 = vec3(0.0), p_down2 = vec3(0.0);
         float w_left2 = 0.0, w_right2 = 0.0, w_up2 = 0.0, w_down2 = 0.0;
-        if (full_1x1)
+        if (full_1x1 && !warp_flat_1x1)
         {
-            // Smooth separable Gaussian weights across the 5x5 LDS footprint: isotropically filters
-            // P8 quantized etched-glass bump steps into continuous bevels and minimizes weight
-            // asymmetry at 8x8 workgroup boundaries.
+            // Smooth separable Gaussian weights across the remaining 20 taps of the 5x5 LDS
+            // footprint (cardinal +-1 taps were already accumulated above).
             const float w1d[3] = float[3](1.0, 0.65, 0.20);
             for (int dy = -2; dy <= 2; ++dy)
             {
@@ -228,7 +302,7 @@ void main()
                 float wy = w1d[abs(dy)];
                 for (int dx = -2; dx <= 2; ++dx)
                 {
-                    if (dx == 0 && dy == 0)
+                    if ((abs(dx) + abs(dy)) <= 1)
                         continue;
                     int nx = lid.x + dx;
                     if (nx < 0 || nx >= 8)
@@ -244,49 +318,22 @@ void main()
                     nbr_count += np.w * w_tap;
                     if (dy == 0)
                     {
-                        if (dx == -1) { p_left = np.xyz; w_left = 1.0; }
-                        else if (dx == 1) { p_right = np.xyz; w_right = 1.0; }
-                        else if (dx == -2) { p_left2 = np.xyz; w_left2 = 1.0; }
+                        if (dx == -2) { p_left2 = np.xyz; w_left2 = 1.0; }
                         else if (dx == 2) { p_right2 = np.xyz; w_right2 = 1.0; }
                     }
                     else if (dx == 0)
                     {
-                        if (dy == -1) { p_up = np.xyz; w_up = 1.0; }
-                        else if (dy == 1) { p_down = np.xyz; w_down = 1.0; }
-                        else if (dy == -2) { p_up2 = np.xyz; w_up2 = 1.0; }
+                        if (dy == -2) { p_up2 = np.xyz; w_up2 = 1.0; }
                         else if (dy == 2) { p_down2 = np.xyz; w_down2 = 1.0; }
                     }
                 }
             }
         }
-        else
-        {
-            const ivec2 card[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
-            for (int ci = 0; ci < 4; ++ci)
-            {
-                ivec2 nc = lid + card[ci];
-                if (nc.x < 0 || nc.x >= 8 || nc.y < 0 || nc.y >= 8)
-                    continue;
-                vec4 np = s_qpos[nc.y][nc.x];
-                if (!(np.w > 0.0))
-                    continue;
-                vec3 dp = np.xyz - p;
-                if (abs(dot(dp, n_plane)) > plane_n_tol || dot(dp, dp) > max_3d2)
-                    continue;
-                nbr_l_sum += s_qdir[nc.y][nc.x] * 0.65;
-                nbr_count += np.w * 0.65;
-                if (ci == 0) { p_left = np.xyz; w_left = 1.0; }
-                else if (ci == 1) { p_right = np.xyz; w_right = 1.0; }
-                else if (ci == 2) { p_up = np.xyz; w_up = 1.0; }
-                else { p_down = np.xyz; w_down = 1.0; }
-            }
-        }
         float nbr_len = length(nbr_l_sum);
         vec3 nbr_l = nbr_len > 1.0e-6 ? (nbr_l_sum / nbr_len) : l;
-        float nbr_res = nbr_count > 1.0 ? clamp(nbr_len / nbr_count, 0.0, 0.9999) : resultant;
-        float nbr_spread = nbr_count > 1.0 ? sqrt(max(2.0 * (1.0 - nbr_res), 0.0)) : block_spread;
-        float spread = max(block_spread, nbr_spread);
-        float frost = smoothstep(0.015, full_1x1 ? 0.085 : 0.10, spread);
+        float nbr_res = warp_flat_1x1 ? 0.9999 : (nbr_count > 1.0 ? clamp(nbr_len / nbr_count, 0.0, 0.9999) : resultant);
+        float spread = warp_flat_1x1 ? 0.0 : max(block_spread, nbr_count > 1.0 ? sqrt(max(2.0 * (1.0 - nbr_res), 0.0)) : block_spread);
+        float frost = warp_flat_1x1 ? 0.0 : smoothstep(0.015, full_1x1 ? 0.085 : 0.10, spread);
         if (frost > 0.005)
         {
             // Band-limit sub-pixel etched/hex bump grooves toward the exact geometric pane reflection
@@ -300,11 +347,10 @@ void main()
                 l = normalize(blended);
             vec3 dp_x = vec3(0.0), dp_y = vec3(0.0);
             // In temporal checkerboard mode, prefer the 2x2 quad's own sub-pixels (zero parity skew).
-            if (temporal_glass && ((sub_valid & 3u) == 3u || (sub_valid & 12u) == 12u) &&
-                ((sub_valid & 5u) == 5u || (sub_valid & 10u) == 10u))
+            if (have_sub_dp)
             {
-                dp_x = (sub_valid & 3u) == 3u ? (p_sub[1] - p_sub[0]) : (p_sub[3] - p_sub[2]);
-                dp_y = (sub_valid & 5u) == 5u ? (p_sub[2] - p_sub[0]) : (p_sub[3] - p_sub[1]);
+                dp_x = sub_dp_x;
+                dp_y = sub_dp_y;
             }
             else if (full_1x1)
             {

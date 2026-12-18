@@ -366,13 +366,13 @@ vec3 glass_path_glow(vec3 origin, vec3 d, float t_max, vec2 cone, float nearest_
     {
         float ct = rayQueryGetIntersectionTEXT(q, false);
         int geom = rayQueryGetIntersectionGeometryIndexEXT(q, false);
-        uint sbt = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false));
+        uint sbt = LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)));
         uint instance = uint(rayQueryGetIntersectionInstanceIdEXT(q, false));
         uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false));
         vec2 bary = rayQueryGetIntersectionBarycentricsEXT(q, false);
         mat4x3 to_world = rayQueryGetIntersectionObjectToWorldEXT(q, false);
 
-        uint mesh = sbt & (HIT_MESHES - 1u);
+        uint mesh = sbt;
         uint record = mesh << 2, attributes = table.words[record + 1u];
         if (attributes == 0u)
             continue;
@@ -421,7 +421,7 @@ bool glass_traced_candidate_cut(rayQueryEXT q, vec3 d, vec2 cone, out vec3 throu
     cut = false;
     if (rayQueryGetIntersectionGeometryIndexEXT(q, false) != 1)
         return true;
-    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u);
+    uint mesh = LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)));
     uint record = mesh << 2;
     uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) + table.words[record + 3u];
     uint material_word = table.words[table.words[record + 2u] + (primitive >> 1u)];
@@ -477,7 +477,7 @@ bool glass_traced_candidate_cut(rayQueryEXT q, vec3 d, vec2 cone, out vec3 throu
 
 vec3 glass_traced_committed_normal(rayQueryEXT q, vec3 d)
 {
-    uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)) & (HIT_MESHES - 1u);
+    uint mesh = LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)));
     uint record = mesh << 2;
     uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true)) + table.words[record + 3u];
     uint corners = table.words[record] + primitive * 3u;
@@ -769,7 +769,7 @@ void main()
         uint h_geom = uint(hitObjectGetGeometryIndexNV(hObj));
         mat4x3 h_to_world = hitObjectGetObjectToWorldNV(hObj);
 
-        uint mesh = h_sbt & (HIT_MESHES - 1u);
+        uint mesh = LT2_SBT_MESH(h_sbt);
         bool is_identity =
             all(equal(h_to_world[0], vec3(1.0, 0.0, 0.0))) &&
             all(equal(h_to_world[1], vec3(0.0, 1.0, 0.0))) &&

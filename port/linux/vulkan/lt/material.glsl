@@ -826,13 +826,18 @@ struct Committed
     mat4x3 to_world;
 };
 
+#ifndef LT2_SBT_MESH
+#define LT2_SBT_STRIDE_SHIFT 2u
+#define LT2_SBT_MESH(sbt) (((sbt) >> LT2_SBT_STRIDE_SHIFT) & (HIT_MESHES - 1u))
+#endif
+
 Committed hit_committed(rayQueryEXT q)
 {
     Committed c;
     c.t = rayQueryGetIntersectionTEXT(q, true);
     c.custom = rayQueryGetIntersectionInstanceCustomIndexEXT(q, true);
     c.geometry = rayQueryGetIntersectionGeometryIndexEXT(q, true);
-    c.sbt = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true));
+    c.sbt = LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)));
     c.primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true));
     c.instance = uint(rayQueryGetIntersectionInstanceIdEXT(q, true));
     c.barycentrics = rayQueryGetIntersectionBarycentricsEXT(q, true);

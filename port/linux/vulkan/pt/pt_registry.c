@@ -708,7 +708,7 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 			int fused_dec_on = (!env_fused_dec || !*env_fused_dec) ? (fused_di || prefer_wave32) :
 				(strcmp(env_fused_dec, "0") != 0);
 			int fused_resolve_on = !(env_fused_res && !strcmp(env_fused_res, "0"));
-			int ser_di_unified_on = ser_ready && !(env_ser_di && !strcmp(env_ser_di, "0"));
+			int ser_di_unified_on = ser_ready && env_ser_di && !strcmp(env_ser_di, "1");
 			int inline_di_vis_on = fused_dec_on && !ser_di_unified_on && fused_resolve_on && !rr_capable &&
 				((env_inline_vis && *env_inline_vis) ? (strcmp(env_inline_vis, "0") != 0) :
 				xgpu_vulkan_prefer_wave32());

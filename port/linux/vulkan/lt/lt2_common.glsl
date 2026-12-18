@@ -68,6 +68,8 @@ bool lt2_walk_final(rayQueryEXT q, uint walk, uvec3 skip)
 }
 
 #define HIT_MESHES 4096u
+#define LT2_SBT_STRIDE_SHIFT 2u
+#define LT2_SBT_MESH(sbt) (((sbt) >> LT2_SBT_STRIDE_SHIFT) & (HIT_MESHES - 1u))
 #define HIT_MATERIALS (4096u * 4u)
 #define HIT_TEXTURES 1024u
 

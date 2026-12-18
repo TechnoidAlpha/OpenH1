@@ -176,7 +176,7 @@ vec3 air_sun_through(vec3 origin, vec3 d, float z)
         vec4 texel = vec4(1.0);
         if (!transparent || table.words[at + 4u] != 0u)
         {
-            uint mesh = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)) & (HIT_MESHES - 1u);
+            uint mesh = LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)));
             uint record = mesh << 2;
             uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) + table.words[record + 3u];
             uint corners = table.words[record] + primitive * 3u;

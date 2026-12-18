@@ -122,13 +122,13 @@ vec3 wf_path_glow(vec3 origin, vec3 d, float t_max, vec2 cone, float nearest_gla
         {
             float ct = rayQueryGetIntersectionTEXT(q, false);
             int geom = rayQueryGetIntersectionGeometryIndexEXT(q, false);
-            uint sbt = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false));
+            uint sbt = LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)));
             uint instance = uint(rayQueryGetIntersectionInstanceIdEXT(q, false));
             uint prim = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false));
             vec2 bary = rayQueryGetIntersectionBarycentricsEXT(q, false);
             mat4x3 to_world = rayQueryGetIntersectionObjectToWorldEXT(q, false);
 
-            uint mesh = sbt & (HIT_MESHES - 1u);
+            uint mesh = sbt;
             uint record = mesh << 2, attributes = table.words[record + 1u];
             if (attributes == 0u)
                 continue;
@@ -270,7 +270,7 @@ void main()
             {
                 hit_t = rayQueryGetIntersectionTEXT(q, true);
                 h_primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true));
-                h_sbt = uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true));
+                h_sbt = LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, true)));
                 h_instance = uint(rayQueryGetIntersectionInstanceIdEXT(q, true));
                 h_custom = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true));
                 h_geom = uint(rayQueryGetIntersectionGeometryIndexEXT(q, true));

@@ -185,9 +185,8 @@ void main()
                 {
                     uint h = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0x53504154u)).x;
                     int n_valid = 0;
-                    vec3 n_pq[2], n_vn[2];
-                    uvec4 n_sn[2];
-                    float n_rn_r[2];
+                    vec3 n_vn[2];
+                    uvec3 n_sn[2];
                     uvec2 n_res[2];
                     int spatial_taps = (v.owner == 0u && M0 >= 12u) ? 1 : 2;
                     for (int tap = 0; tap < spatial_taps; ++tap)
@@ -212,14 +211,11 @@ void main()
                         {
                             uint qid = uint(nxy.y * 8 + nxy.x);
                             uvec4 sn = s_di_surf[qid];
-                            vec3 pq, view_n;
-                            float rough_n;
-                            if (di_spatial_surf_ok(v, surf0, q, sn, pq, view_n, rough_n))
+                            vec3 view_n;
+                            if (di_spatial_surf_ok(v, surf0, q, sn, view_n))
                             {
-                                n_pq[n_valid] = pq;
                                 n_vn[n_valid] = view_n;
-                                n_sn[n_valid] = sn;
-                                n_rn_r[n_valid] = rough_n;
+                                n_sn[n_valid] = sn.xyz;
                                 n_res[n_valid] = s_di_res[qid];
                                 n_valid++;
                             }
@@ -228,7 +224,7 @@ void main()
                     if (n_valid > 0)
                     {
                         di_spatial_mis_2tap(v, count, M0, valid0, cls0, idx0, u0_pack, W0, target0,
-                            n_valid, n_pq, n_vn, n_sn, n_rn_r, n_res, h, M_out, chosen_cls, chosen_idx,
+                            n_valid, n_vn, n_sn, n_res, h, M_out, chosen_cls, chosen_idx,
                             chosen_u_pack, chosen_target, chosen_src, W_final);
                     }
                 }

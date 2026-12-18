@@ -10,6 +10,12 @@
 #include "lt2_pt_ser_payload.glsl"
 
 #define LT2_MATERIAL_TRANSPARENT 4u
+#define WF_BUF_COUNTS            (LT2_BUFFER_OWN_DIRECT + 0)
+#define WF_FLAG_PT_NATIVE_GBUF   8388608u
+#define WF_READ_FLAG_PT_STATS    512
+#define WF_STATS_BASE            288u
+#define WF_STAT_ANYHIT_CALLS     9u
+#define WF_STAT_ANYHIT_GLASS_IGNORES 10u
 
 layout(location = 0) rayPayloadInEXT SerPayload payload;
 hitAttributeEXT vec2 attribs;
@@ -22,6 +28,9 @@ void main()
 {
     if (gl_GeometryIndexEXT != 1)
         return;
+    bool pt_stats = (own.seed.w & WF_FLAG_PT_NATIVE_GBUF) != 0u && (own.read.w & WF_READ_FLAG_PT_STATS) != 0;
+    if (pt_stats)
+        atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[WF_STATS_BASE + WF_STAT_ANYHIT_CALLS], 1u);
     uint mesh = sbt_data.mesh & (HIT_MESHES - 1u);
     uint record = mesh << 2;
     uint primitive = uint(gl_PrimitiveID) + table.words[record + 3u];
@@ -29,6 +38,8 @@ void main()
     uint at = HIT_MATERIALS + (((material_word >> ((primitive & 1u) << 4u)) & 0xFFFFu) << 4u);
     if ((table.words[at + 2u] & LT2_MATERIAL_TRANSPARENT) != 0u)
     {
+        if (pt_stats)
+            atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[WF_STATS_BASE + WF_STAT_ANYHIT_GLASS_IGNORES], 1u);
         payload.nearest_glass = min(payload.nearest_glass, gl_HitTEXT);
         ignoreIntersectionEXT;
         return;
