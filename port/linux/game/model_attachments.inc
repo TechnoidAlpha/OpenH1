@@ -1047,6 +1047,9 @@ static void mtess_append_bone_attachments(struct model *model, char const *model
 
 		if (strcmp(folded, desc->model_match) != 0)
 			continue;
+		/* Pilot R4 visor attachment migrated to 64-bit Vulkan host FP32 pipeline (rt_mesh_refine.c) */
+		if (mtess_host_refine_active() && strcmp(desc->name, "pilot_r4_visor") == 0)
+			continue;
 		if (desc->part_count <= 0 || desc->part_count > 16)
 			continue;
 

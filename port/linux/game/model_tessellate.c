@@ -497,6 +497,17 @@ static void fold_tag_name(char const *src, char *dst, size_t dst_size)
 	dst[i] = '\0';
 }
 
+static boolean mtess_host_refine_active(void)
+{
+#ifdef HALO_VULKAN
+	char const *host_env = getenv("HALO_HOST_MESH_REFINE");
+
+	return (!host_env || strcmp(host_env, "0") != 0) ? TRUE : FALSE;
+#else
+	return FALSE;
+#endif
+}
+
 static boolean model_tessellation_enabled(void)
 {
 	char const *env = getenv("HALO_MODEL_TESSELLATION");
@@ -643,6 +654,9 @@ static boolean mtess_match_pelican(char const *raw_name, char const *folded_name
 {
 	(void)raw_name;
 	(void)out_variant;
+	/* Migrated to 64-bit Vulkan host FP32 pipeline (rt_mesh_refine.c: RT_RECIPE_PELICAN) */
+	if (mtess_host_refine_active())
+		return FALSE;
 	return scenery_pelican_is_model(folded_name) ? TRUE : FALSE;
 }
 
@@ -650,6 +664,9 @@ static boolean mtess_match_jackal(char const *raw_name, char const *folded_name,
 {
 	(void)raw_name;
 	(void)out_variant;
+	/* Migrated to 64-bit Vulkan host FP32 pipeline (rt_mesh_refine.c: RT_RECIPE_JACKAL) */
+	if (mtess_host_refine_active())
+		return FALSE;
 	return scenery_jackal_is_model(folded_name) ? TRUE : FALSE;
 }
 
@@ -714,6 +731,17 @@ static boolean mtess_match_vehicle(char const *raw_name, char const *folded_name
 
 	if (strstr(folded_name, "/effects/") != NULL || strstr(folded_name, "/projectiles/") != NULL)
 		return FALSE;
+	/* Warthog R8 and Pelican R6 are refined on the 64-bit Vulkan host (rt_mesh_refine.c) */
+	if (mtess_host_refine_active())
+	{
+		if (scenery_warthog_is_model(raw_name) ||
+			scenery_pelican_is_model(folded_name) ||
+			strncmp(folded_name, "vehicles/pelican/", 17) == 0 ||
+			(strncmp(folded_name, "vehicles/", 9) == 0 && strstr(folded_name, "rwarthog") != NULL))
+		{
+			return FALSE;
+		}
+	}
 	for (i = 0; i < sizeof(vehicle_prefixes) / sizeof(vehicle_prefixes[0]); i++)
 	{
 		size_t plen = strlen(vehicle_prefixes[i]);
@@ -6563,13 +6591,8 @@ static void mtess_apply_chief_r15(struct model *model, char const *model_name)
 	if (!model || !model_name || !actor_chief_geo_enabled())
 		return;
 
-#ifdef HALO_VULKAN
-	{
-		char const *host_env = getenv("HALO_HOST_MESH_REFINE");
-		if (!host_env || strcmp(host_env, "0") != 0)
-			return;
-	}
-#endif
+	if (mtess_host_refine_active())
+		return;
 
 	/* Campaign/singleplayer only: preserve retail multiplayer & UI cyborg untouched */
 	scnr = mtess_get_loaded_scenario();
