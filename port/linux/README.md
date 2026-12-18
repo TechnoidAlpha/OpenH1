@@ -3576,8 +3576,9 @@ in OpenH1 games only: a Legacy game has none, and an OpenCE player of a
 mixed game neither sends nor sees them. The host chooses with PINGS in Server
 Setup > Teamplay Options (in co-op, Voice and Voting; `network.pings`, on by
 default). The switch is there for a Glassed game too, though it has no
-teams: Teamplay Options with the classic menus, and the VOICE & CHAT tab
-with the new ones, are shown in every game but co-op whatever its teams.
+teams: the classic menus show Teamplay Options in every game but co-op, and
+the new menus' Server Setup shows its VOICE & CHAT tab in every network
+game, whatever the game's teams.
 
 A player you mute on the scoreboard (Mute voice, chat and pings, refer to
 "Text chat") has their pings neither shown nor heard on your computer, and
