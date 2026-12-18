@@ -115,11 +115,17 @@ NEGATIVE_CONTROLS = {
     "bring-back-standing": (("\tentry->state = ROYALE_RULES_IN_PELICAN;\n\tentry->downed_by = SLOT_NONE;",
                              "\tentry->state = ROYALE_RULES_ALIVE;\n\tentry->downed_by = SLOT_NONE;"), "bring-back"),
     # (Glassed's) a lone squad out and the round left going, as before
-    "lone-squad-goes-on": (("\t\telse if (settings->draws && !alive)", "\t\telse if (FALSE)"), "lone-squad"),
+    "lone-squad-goes-on": (("\t\telse if (settings->draws && !alive && rules->squad_count == 1)", "\t\telse if (FALSE)"),
+                           "lone-squad"),
     # a lone squad's round over while it stands
-    "lone-squad-ends-standing": (("\t\telse if (settings->draws && !alive)", "\t\telse if (settings->draws)"), "lone-squad"),
+    "lone-squad-ends-standing": (("\t\telse if (settings->draws && !alive && rules->squad_count == 1)",
+                                  "\t\telse if (settings->draws && rules->squad_count == 1)"), "lone-squad"),
     # Royale's lone squad ended too
-    "lone-squad-royale-ends": (("\t\telse if (settings->draws && !alive)", "\t\telse if (!alive)"), "lone-squad"),
+    "lone-squad-royale-ends": (("\t\telse if (settings->draws && !alive && rules->squad_count == 1)",
+                                "\t\telse if (!alive && rules->squad_count == 1)"), "lone-squad"),
+    # a game of no squads ended at once (an empty lobby's rounds cycled)
+    "no-squads-ends": (("\t\telse if (settings->draws && !alive && rules->squad_count == 1)",
+                        "\t\telse if (settings->draws && !alive)"), "lone-squad"),
 }
 
 

@@ -815,6 +815,13 @@ static void case_lone_squad(void)
 	squad_dies(&royale, 0);
 	royale_rules_tick(&rules, &royale, revivers, events, 77, gulag);
 	CHECK(rules.phase != ROYALE_RULES_PHASE_RESULTS, "Royale's lone squad out: the round over");
+	/* (a game of no squads, a lobby nobody joined: it goes on, no empty
+	rounds cycled) */
+	start_glassed(&glassed, 0, 1);
+	CHECK(rules.squad_count == 0, "%d squads of no players", rules.squad_count);
+	royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+	royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+	CHECK(rules.phase == ROYALE_RULES_PHASE_PLAY, "a game of no squads: phase %d", rules.phase);
 }
 
 /* (Glassed's) a slot out watching its squadmate brought back aboard: only
