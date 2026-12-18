@@ -59,20 +59,36 @@ static int rt_terrain_guest_readable(uint32_t address, uint32_t size)
 }
 
 /* Lazily decode ground materials' stage0 base textures into CPU RGBA once per map so clutter placement
- * reads Halo's exact dirt-vs-grass alpha mask (e.g. bloodgulch_ground) and local ground RGB tint. */
+ * reads Halo's exact dirt-vs-grass alpha mask (e.g. bloodgulch_ground) and local ground RGB tint.
+ * Deduplicates shared texture slots across ground materials within the current build pass. */
 static void rt_terrain_decode_base_textures(void)
 {
+	struct rt_terrain_decoded_slot
+	{
+		uint32_t slot;
+		uint32_t w;
+		uint32_t h;
+		const uint8_t *rgba;
+		uint8_t *owned;
+		int ok;
+	};
 	uint16_t mats[16];
-	uint32_t count, i;
+	struct rt_terrain_decoded_slot cache[16];
+	uint32_t count, i, cache_count = 0u;
 
 	if (!rt.hit_words)
 		return;
 	count = xgpu_vulkan_terrain_missing_base_mats(mats, 16u);
+	if (!count)
+		return;
+	if (count > 16u)
+		count = 16u;
 	for (i = 0u; i < count; i++)
 	{
 		uint16_t mat = mats[i];
-		uint32_t slot, ev_bits;
+		uint32_t slot, ev_bits, c;
 		const struct xgpu_stream_texture_stage *stage;
+		struct rt_terrain_decoded_slot *cached = NULL;
 		int has_blend_a;
 
 		if (mat >= XGPU_WORLD_RT_MATERIALS)
@@ -80,11 +96,31 @@ static void rt_terrain_decode_base_textures(void)
 		slot = rt.eval_slots[mat][XGPU_WORLD_RT_EVAL_MAP_BASE];
 		if (!slot || slot >= RT_TEXTURE_SLOTS)
 			continue;
+		ev_bits = rt.hit_words[RT_HIT_EVAL + (uint32_t)mat * 32u + 1u];
+		has_blend_a = (ev_bits & 48u) != 0u ? 1 : 0;
+
+		for (c = 0u; c < cache_count; c++)
+		{
+			if (cache[c].slot == slot)
+			{
+				cached = &cache[c];
+				break;
+			}
+		}
+		if (cached)
+		{
+			if (cached->ok)
+				xgpu_vulkan_terrain_set_base_tex(mat, cached->rgba, cached->w, cached->h, has_blend_a);
+			continue;
+		}
+
+		cached = &cache[cache_count++];
+		memset(cached, 0, sizeof(*cached));
+		cached->slot = slot;
+
 		stage = &rt.textures[slot];
 		if (stage->source == XGPU_STREAM_SOURCE_NONE)
 			continue;
-		ev_bits = rt.hit_words[RT_HIT_EVAL + (uint32_t)mat * 32u + 1u];
-		has_blend_a = (ev_bits & 48u) != 0u ? 1 : 0;
 
 		if (stage->source == XGPU_STREAM_SOURCE_TEXTURE)
 		{
@@ -167,7 +203,13 @@ static void rt_terrain_decode_base_textures(void)
 						"vulkan: terrain base tex decoded mat=%u slot=%u %lux%lu blend=%d a=[%u..%u] grass_px=%.1f%%",
 						mat, slot, w, h, has_blend_a, a_min, a_max,
 						px_count ? (100.0 * (double)grass_px / (double)px_count) : 0.0);
-					xgpu_vulkan_terrain_set_base_tex(mat, rgba, (uint32_t)w, (uint32_t)h, has_blend_a);
+					cached->w = (uint32_t)w;
+					cached->h = (uint32_t)h;
+					cached->rgba = rgba;
+					cached->owned = rgba;
+					cached->ok = 1;
+					rgba = NULL;
+					xgpu_vulkan_terrain_set_base_tex(mat, cached->rgba, cached->w, cached->h, has_blend_a);
 				}
 			}
 			free(bgra);
@@ -186,11 +228,17 @@ static void rt_terrain_decode_base_textures(void)
 					host_logf(HOST_LOG_INFO,
 						"vulkan: terrain base img decoded mat=%u slot=%u %ux%u blend=%d",
 						mat, slot, stage->width, stage->height, has_blend_a);
-					xgpu_vulkan_terrain_set_base_tex(mat, src, stage->width, stage->height, has_blend_a);
+					cached->w = stage->width;
+					cached->h = stage->height;
+					cached->rgba = src;
+					cached->ok = 1;
+					xgpu_vulkan_terrain_set_base_tex(mat, cached->rgba, cached->w, cached->h, has_blend_a);
 				}
 			}
 		}
 	}
+	for (i = 0u; i < cache_count; i++)
+		free(cache[i].owned);
 }
 
 static void rt_terrain_upload_clutter_materials(uint32_t biome)

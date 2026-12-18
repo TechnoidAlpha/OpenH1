@@ -15,6 +15,7 @@
 #include "sky.glsl"
 #include "lt2_effects.glsl"
 #include "lt2_water_wakes.glsl"
+#include "lt2_water_common.glsl"
 #include "lt2_surface_sim.glsl"
 #include "lt2_weather_surface.glsl"
 #define RWF_TRACE_ONLY
@@ -53,11 +54,6 @@ vec3 water_sky_horizon_rad(vec3 view_px)
 vec3 water_sky_filtered(vec3 dir, float alpha, float cone_ang)
 {
     return lt2_sky_lobe(dir, max(alpha, cone_ang * 0.5));
-}
-
-vec3 water_clamp_radiance(vec3 rad)
-{
-    return lt2_water_soft_knee(rad, 4.5, 8.0);
 }
 
 void water_depth_metrics(ivec2 px, ivec2 layer_size, ivec2 inputs_size, vec3 p_px, vec3 eye,

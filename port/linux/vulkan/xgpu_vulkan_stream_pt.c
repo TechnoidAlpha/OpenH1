@@ -278,24 +278,39 @@ static int pt_prep_all_pipelines(void)
 	return all;
 }
 
-int vkstream_pt_primary_wanted(void)
+/* Whether the engine is configured and capable of running Mode 1/2 PT primary
+ * ownership (VisBuf / primary-ray native G-buffer), independent of whether
+ * the incoming map's BSP BLAS has been uploaded yet. */
+static int pt_primary_configured(void)
 {
 	return xgpu_vulkan_lt_mode() && xgpu_vulkan_lt2_primary_mode() > 0 &&
 		xgpu_vulkan_pt_on() && vkstream_pt_fast_path_on() &&
-		xgpu_vulkan_rt_has_structure() && xgpu_vulkan_lt2_pt_native_gbuffer_wanted() &&
+		xgpu_vulkan_rt_ready() && vkstream_s->capabilities.ray_queries &&
+		xgpu_vulkan_lt2_pt_native_gbuffer_wanted() &&
 		vkstream_material->replaces && !(vkstream_material->check > 0);
 }
 
+int vkstream_pt_primary_wanted(void)
+{
+	return pt_primary_configured() && xgpu_vulkan_rt_has_structure();
+}
+
+/* Map preparation runs before Frame 1 uploads the incoming map's BSP BLAS, so
+ * xgpu_vulkan_rt_has_structure() is false here. Gate preparation pruning on
+ * PT configuration + RT device capability instead of an already-built BSP.
+ * If the loaded map has no BSP structure (e.g. ui.map) or the user toggles
+ * PT -> Classic/Hybrid at runtime, vkstream_pt_primary_wanted() is false and
+ * any skipped pipeline compiles lazily via xgpu_vulkan_pipeline_ready() with
+ * miss warnings suppressed by (pt_lean_prepared && !vkstream_pt_primary_wanted()). */
 int vkstream_pt_primary_preparing(void)
 {
-	return vkstream_s->preparing && !pt_prep_all_pipelines() && vkstream_pt_primary_wanted();
+	return vkstream_s->preparing && !pt_prep_all_pipelines() && pt_primary_configured();
 }
 
 int vkstream_pt_primary_active(void)
 {
-	return xgpu_vulkan_lt2_primary_mode() > 0 && xgpu_vulkan_pt_on() && vkstream_pt_fast_path_on() &&
-		xgpu_vulkan_rt_has_structure() && xgpu_vulkan_lt2_pt_native_gbuffer() &&
-		vkstream_material->replaces && !(vkstream_material->check > 0);
+	return pt_primary_configured() && xgpu_vulkan_rt_has_structure() &&
+		xgpu_vulkan_lt2_pt_native_gbuffer();
 }
 
 /* (M7) a map prepared with the material pass in the twins' place: a draw
@@ -2166,9 +2181,18 @@ void vkstream_world_ao_prepass(void *context, const struct xgpu_stream_world_ao_
 		if (xgpu_vulkan_lt_mode())
 			xgpu_vulkan_light_shadows_end();
 		else
-			xgpu_vulkan_light_shadows_draw(vkstream_prepass.inputs, &record->pass, vkstream_lights_cells ? (const uint32_t (*)[4])(vkstream_lights_cells +
+		{
+			const uint32_t (*shadowed)[4] = vkstream_lights_cells ? (const uint32_t (*)[4])(vkstream_lights_cells +
 				(XGPU_DYNAMIC_LIGHTS_GRID_X * XGPU_DYNAMIC_LIGHTS_GRID_Y * XGPU_DYNAMIC_LIGHTS_GRID_Z +
-				XGPU_DYNAMIC_LIGHTS_SHADOWED) * 16) : NULL);
+				XGPU_DYNAMIC_LIGHTS_SHADOWED) * 16) : NULL;
+
+			/* If map prep skipped RT shadows under PT lean-prepare and the user
+			 * toggled to Classic at runtime, initialize dynamic light shadow shaders
+			 * and pipelines lazily before drawing. */
+			if (shadowed && shadowed[0][0] && vkstream_s->pt_lean_prepared && vkstream_s->capabilities.ray_queries)
+				xgpu_vulkan_light_shadows_prepare(vkstream_s->capabilities.ray_queries);
+			xgpu_vulkan_light_shadows_draw(vkstream_prepass.inputs, &record->pass, shadowed);
+		}
 		/* (display.rt_bounce: the dynamic lights' bounced light, from the
 		pre-pass's inputs: xgpu_vulkan_gi.c; the ray-traced lighting, the flashlight's
 		traced direct light in its place: xgpu_vulkan_lt.c) */

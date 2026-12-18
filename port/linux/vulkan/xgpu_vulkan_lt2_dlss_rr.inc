@@ -214,11 +214,7 @@ void xgpu_vulkan_lt2_prepass_async_prepare(const struct xgpu_world_ao_pass *pass
 			float ox = floorf((pass->camera[0][0] - 0.5f * extent) / texel_step) * texel_step;
 			float oy = floorf((pass->camera[0][1] - 0.5f * extent) / texel_step) * texel_step;
 
-			if (!lt2.weather_visor_env)
-			{
-				const char *env = getenv("HALO_RT_VISOR_DROPS");
-				lt2.weather_visor_env = (env && env[0] == '0') ? -1 : 1;
-			}
+			lt2.weather_visor_env = pt_config_get()->visor_drops ? 1 : -1;
 			xgpu_vulkan_image_async_hint(1);
 			lt2.weather_roof = xgpu_vulkan_lt2_image(lt2.weather_roof, XGPU_VULKAN_FORMAT_RGBA32F, 256u, 256u);
 			xgpu_vulkan_image_async_hint(0);
@@ -921,11 +917,6 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 			lt2.bsp_exposure_hold--;
 		}
 	}
-	xgpu_vulkan_lt2_direct_begin(&frame);
-	/* The PT air grid uses sky and live lights. Only hybrid fills the
-	probes, so PT must not read a previous hybrid view's atlas. */
-	if (!path_traced)
-		xgpu_vulkan_lt2_movers_begin(&frame);
 	xgpu_vulkan_lt2_reflect_begin(&frame);
 	/* Unified RT weather uniforms & 256x256 wind-aligned roof height map (active only on lattice maps
 	 * when sky is not PVS-culled; skips lt2_weather_roof + wet_albedo completely indoors on c40/b40). */
@@ -936,11 +927,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		float ox = floorf((pass->camera[0][0] - 0.5f * extent) / texel_step) * texel_step;
 		float oy = floorf((pass->camera[0][1] - 0.5f * extent) / texel_step) * texel_step;
 
-		if (!lt2.weather_visor_env)
-		{
-			const char *env = getenv("HALO_RT_VISOR_DROPS");
-			lt2.weather_visor_env = (env && env[0] == '0') ? -1 : 1;
-		}
+		lt2.weather_visor_env = pt_config_get()->visor_drops ? 1 : -1;
 		xgpu_vulkan_image_async_hint(1);
 		lt2.weather_roof = xgpu_vulkan_lt2_image(lt2.weather_roof, XGPU_VULKAN_FORMAT_RGBA32F, 256u, 256u);
 		xgpu_vulkan_image_async_hint(0);
@@ -1168,9 +1155,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		}
 		else
 		{
-			xgpu_vulkan_lt2_direct_draw(&frame);
-			xgpu_vulkan_lt2_movers_draw(&frame);
-			/* (the lit air: after the direct light and the probes it reads) */
+			/* (the lit air) */
 			lt2.volume = xgpu_vulkan_lt2_volume_draw(&frame);
 			lt2_pbr_blood_apply(&frame, pass,
 				inputs && inputs == pt.di_surf[pt.di_parity ^ 1] && internal.images[LT2_IMAGE_FULL_GUIDES] == pt.wf_mat);
@@ -1451,7 +1436,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 			}
 			xgpu_vulkan_lt2_set_buffer(&frame, LT2_BUFFER_EXPOSURE, lt2.exposure);
 			{
-				struct xgpu_vulkan_image *suns = frame.scale > 1 ? xgpu_vulkan_lt2_direct_suns_full(&frame) : NULL;
+				struct xgpu_vulkan_image *suns = NULL;
 				struct xgpu_vulkan_image *mirrors = frame.scale > 1 ? internal.images[LT2_IMAGE_OWN_REFLECT + 3] : NULL;
 				struct xgpu_vulkan_image *air = xgpu_vulkan_lt2_volume_sun();
 				struct
@@ -1463,19 +1448,12 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 					int32_t full_corners[4];
 					int32_t read[4];
 				} own;
-				/* (HALO_LT2_REFLECT_PREVIEW=k: the reflections' light times k, a
-				look's preview, the maintainer's choice of their brightness) */
-				static float preview = -1.0f;
-				static unsigned preview_seen;
+				/* (HALO_LT2_REFLECT_PREVIEW=k and HALO_LT2_STILL_SHINE=white|all via pt_config) */
+				const struct pt_config *cfg = pt_config_get();
 
 				memset(&own, 0, sizeof(own));
-				if (xgpu_vulkan_lt2_settings_fresh(&preview_seen))
-					preview = getenv("HALO_LT2_REFLECT_PREVIEW") ? (float)atof(getenv("HALO_LT2_REFLECT_PREVIEW")) : 1.0f;
-				own.preview[0] = preview > 0.0f ? preview : 1.0f;
-				/* (HALO_LT2_STILL_SHINE=white: the still lamps' highlight by their brightness alone, classic's,
-				for the maintainer's choice; else in the light's own colour) */
-				own.preview[1] = getenv("HALO_LT2_STILL_SHINE") && !strcmp(getenv("HALO_LT2_STILL_SHINE"), "white") ? 1.0f :
-					getenv("HALO_LT2_STILL_SHINE") && !strcmp(getenv("HALO_LT2_STILL_SHINE"), "all") ? 2.0f : 0.0f;
+				own.preview[0] = cfg->reflect_preview;
+				own.preview[1] = cfg->still_shine;
 				memcpy(own.full_corners, pass->corners, sizeof(own.full_corners));
 				own.read[0] = frame.scale;
 				own.read[1] = (mirrors ? 1 : 0) | (suns ? 2 : 0) | (air ? 4 : 0);
@@ -1520,9 +1498,10 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 
 		if (xgpu_vulkan_lt2_settings_fresh(&bounces_seen))
 		{
-			const char *term = getenv("HALO_LT2_REFERENCE_FLASHLIGHT_BOUNCE");
-			flashlight_bounce = term && !strcmp(term, "1");
-			bounces = getenv("HALO_LT2_REFERENCE") ? atoi(getenv("HALO_LT2_REFERENCE")) : 0;
+			const struct pt_config *cfg = pt_config_get();
+
+			flashlight_bounce = cfg->reference_flashlight_bounce;
+			bounces = cfg->lt2_reference_bounces;
 			if (bounces > 0)
 				host_logf(HOST_LOG_INFO, "vulkan: lt2: the reference, %d bounces%s, in the light's place "
 					"(HALO_LT2_REFERENCE)", flashlight_bounce ? 1 : bounces,

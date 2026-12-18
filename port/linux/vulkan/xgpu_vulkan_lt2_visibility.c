@@ -950,11 +950,40 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 		} vol_own;
 		uint32_t vol_groups[3];
 		int vol_written = LT2_IMAGE_OWN_EFFECTS + 1;
+		int32_t in_w = visibility.kept.full_rectangle[2] - visibility.kept.full_rectangle[0];
+		int32_t in_h = visibility.kept.full_rectangle[3] - visibility.kept.full_rectangle[1];
+		int upscaled = in_w > 0 && in_h > 0 && ((uint32_t)in_w != vp_w || (uint32_t)in_h != vp_h);
+		float jitter_ndc[2] = { 0.0f, 0.0f };
 
+		/* Post-RR / post-FSR upscaled output (e.g. 4K target over 1080p/1440p render-res
+		 * LT2_IMAGE_FULL_INPUTS): pass the render pass's exact NDC jitter offset from
+		 * kept_camera so lt2_volumetric_effects.comp dejitters both its depth taps and
+		 * its 3D camera rays to match the unjittered output. Native 1:1 stays exact. */
+		if (upscaled && visibility.kept_camera_valid)
+		{
+			const float *middle = visibility.kept_camera[1];
+			const float *right = visibility.kept_camera[2];
+			const float *down = visibility.kept_camera[3];
+			float r2 = right[0] * right[0] + right[1] * right[1] + right[2] * right[2];
+			float d2 = down[0] * down[0] + down[1] * down[1] + down[2] * down[2];
+			float max_jx = 2.0f / (float)in_w;
+			float max_jy = 2.0f / (float)in_h;
+			float jx = r2 > 1.0e-12f ?
+				-(middle[0] * right[0] + middle[1] * right[1] + middle[2] * right[2]) / r2 : 0.0f;
+			float jy = d2 > 1.0e-12f ?
+				-(middle[0] * down[0] + middle[1] * down[1] + middle[2] * down[2]) / d2 : 0.0f;
+
+			if (jx == jx && fabsf(jx) <= max_jx)
+				jitter_ndc[0] = jx;
+			if (jy == jy && fabsf(jy) <= max_jy)
+				jitter_ndc[1] = jy;
+		}
 		memcpy(vol_own.corners, rect, sizeof(rect));
 		memcpy(vol_own.inputs_rect, visibility.kept.full_rectangle, sizeof(vol_own.inputs_rect));
 		memset(vol_own.params, 0, sizeof(vol_own.params));
-		vol_own.params[0] = linear_target ? 1u : 0u;
+		vol_own.params[0] = (linear_target ? 1u : 0u) | (upscaled ? 2u : 0u);
+		memcpy(&vol_own.params[1], &jitter_ndc[0], sizeof(float));
+		memcpy(&vol_own.params[2], &jitter_ndc[1], sizeof(float));
 		vol_groups[0] = (vp_w + 7u) / 8u;
 		vol_groups[1] = (vp_h + 7u) / 8u;
 		vol_groups[2] = 1u;

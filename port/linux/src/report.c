@@ -944,20 +944,24 @@ void perf_times_recent(unsigned long most, unsigned long milliseconds, struct pe
 /* What held the frames back, from their times (micros) and the work in
 each (work: the GPU's time on it, REPORT_GPU_UNKNOWN where not measured;
 the renderer's thread's, playing its records; the game's waits for the
-renderer and the display, and of those the display's pacing and
-display.max_fps's). Each part's share of the time: the GPU's, its time
-over the measured frames' time; the game's (its thread on the CPU), a
-frame's time less its waits; the renderer's thread's, its time; the
-pacing's, its waits; each over all the frames' time. A frame the game
-waited for the pacing on (REPORT_PACED_FRAME_PERCENT of its time) was held
-back by it: without it the frame would have been shorter, however busy the
-parts were (with vsync's FIFO the game, the renderer's thread and the GPU
+renderer and the display, and of those the display's pacing,
+display.max_fps's, and low-latency VRR / Reflex sleep:
+host_render_stream.c's paced_microseconds). Each part's share of the time:
+the GPU's, its time over the measured frames' time; the game's (its thread
+on the CPU), a frame's time less its waits; the renderer's thread's, its
+time; the pacing's, its waits; each over all the frames' time. A frame the
+game waited for the pacing on (REPORT_PACED_FRAME_PERCENT of its time) was
+held back by it: without it the frame would have been shorter, however busy
+the parts were (with vsync's FIFO the game, the renderer's thread and the GPU
 take their turns, and none is busy all the frame). The verdict: limited by
 vsync or the frame cap if REPORT_PACED_FRAMES_PERCENT of the frames were so
 held and no part is busy for REPORT_BUSY_PERCENT of the time; else the
 busiest of the GPU, the game and the renderer's thread (GPU-bound,
-CPU-bound: the game, or the renderer's thread). No verdict on fewer than
-REPORT_GPU_FEWEST measured frames. */
+CPU-bound: the game, or the renderer's thread). When a part is already
+saturated (busiest >= REPORT_BUSY_PERCENT) while work->paced is non-zero,
+the pacing sleep is low-latency / VRR pacer sleep rather than waiting on
+vsync or a frame cap. No verdict on fewer than REPORT_GPU_FEWEST measured
+frames. */
 void report_gpu_summary(const uint32_t *micros, const struct report_frame_work *work, unsigned long count,
 	char *text, size_t size)
 {
@@ -1024,7 +1028,10 @@ void report_gpu_summary(const uint32_t *micros, const struct report_frame_work *
 		sorted[(measured - 1) * 99 / 100] / 1000.0);
 	REPORT_PRINT("Busy: the GPU %.0f%%, the game %.0f%%, the renderer's thread %.0f%% of the time\n", gpu_share,
 		game_share, render_share);
-	REPORT_PRINT("Waiting for vsync or the frame cap: %.0f%% of the time, on %.0f%% of the frames\n",
+	REPORT_PRINT("%s: %.0f%% of the time, on %.0f%% of the frames\n",
+		(paced_total > 0 && busiest >= REPORT_BUSY_PERCENT) ?
+			"Low-latency / VRR pacer sleep" :
+			"Waiting for vsync or the frame cap",
 		paced_share, paced_frames_share);
 	REPORT_PRINT("Verdict: %s\n", verdict);
 #undef REPORT_PRINT
@@ -1876,6 +1883,34 @@ void report_where_text(const struct report_where *where, char *text, size_t size
 #undef WHERE_PRINT
 }
 
+/* whether display.temporal_aa is active on this backend and therefore
+takes display.anti_aliasing's place (matching d3d8_device.c's
+temporal_upscaling / anti_aliasing_read) */
+static int report_temporal_aa_active(const char **technique_out)
+{
+	const char *temporal = config_string("display.temporal_aa");
+
+	if (!strcmp(temporal, "fsr") && xgpu_backend_capabilities.temporal_upscale)
+	{
+		if (technique_out)
+			*technique_out = "fsr";
+		return 1;
+	}
+	if (!strcmp(temporal, "dlss") && xgpu_backend_capabilities.temporal_dlss)
+	{
+		if (technique_out)
+			*technique_out = "dlss";
+		return 1;
+	}
+	if (!strcmp(temporal, "metalfx") && xgpu_backend_capabilities.temporal_metalfx)
+	{
+		if (technique_out)
+			*technique_out = "metalfx";
+		return 1;
+	}
+	return 0;
+}
+
 /* report.md: a GitHub issue's body (report_send pastes it); a crash's has
 the system and settings alone, this run's time, game and frames being of no
 help (report_crash_summary heads it) */
@@ -1883,6 +1918,7 @@ static char *report_text(const char *name, int crash)
 {
 	static const char *const settings[] = {
 		"display.graphics", "display.mode", "display.resolution", "display.window_size", "display.resolution_scaling",
+		"display.render_scale", "display.temporal_aa",
 		"display.vsync", "display.max_fps", "display.low_latency", "display.anti_aliasing", "display.hdr",
 		"display.refresh_rate", "game.sim_rate", "network.online",
 	};
@@ -1962,7 +1998,16 @@ static char *report_text(const char *name, int crash)
 	for (index = 0; index < sizeof(settings) / sizeof(settings[0]); index++)
 	{
 		if (config_text(settings[index], line, sizeof(line)))
-			REPORT_PRINT("%s = %s\n", settings[index], line);
+		{
+			const char *temporal = NULL;
+
+			if (!strcmp(settings[index], "display.anti_aliasing") && strcmp(line, "off") &&
+				report_temporal_aa_active(&temporal))
+				REPORT_PRINT("%s = %s (inactive: display.temporal_aa \"%s\" antialiases)\n",
+					settings[index], line, temporal);
+			else
+				REPORT_PRINT("%s = %s\n", settings[index], line);
+		}
 	}
 	REPORT_PRINT("```\n");
 	if (crash)
@@ -3285,7 +3330,8 @@ int report_benchmark_write(unsigned long first, unsigned long last, const char *
 {
 	static const char *const settings[] = {
 		"display.graphics", "display.mode", "display.resolution", "display.window_size",
-		"display.resolution_scaling", "display.anti_aliasing", "display.ambient_occlusion", "display.ray_tracing",
+		"display.resolution_scaling", "display.render_scale", "display.temporal_aa",
+		"display.anti_aliasing", "display.ambient_occlusion", "display.ray_tracing",
 		"display.dynamic_lights", "display.vsync", "display.vrr", "display.max_fps", "display.low_latency",
 		"game.sim_rate",
 	};
@@ -3371,7 +3417,16 @@ int report_benchmark_write(unsigned long first, unsigned long last, const char *
 	for (index = 0; index < sizeof(settings) / sizeof(settings[0]); index++)
 	{
 		if (config_text(settings[index], line, sizeof(line)))
-			fprintf(file, "- %s: %s\n", settings[index], line);
+		{
+			const char *temporal = NULL;
+
+			if (!strcmp(settings[index], "display.anti_aliasing") && strcmp(line, "off") &&
+				report_temporal_aa_active(&temporal))
+				fprintf(file, "- %s: %s (inactive: display.temporal_aa \"%s\" antialiases)\n",
+					settings[index], line, temporal);
+			else
+				fprintf(file, "- %s: %s\n", settings[index], line);
+		}
 	}
 	fprintf(file, "\n## Computer\n\n");
 	updater_build_text(line, sizeof(line));

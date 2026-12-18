@@ -6,6 +6,7 @@ glass/water reflections, volumetric air, and support compute kernels.
 */
 
 #include "pt_registry.h"
+#include "pt_config.h"
 #include "xgpu_vulkan_lt2.h"
 #include "host.h"
 
@@ -531,14 +532,11 @@ static void pt_registry_prepare_glass_for(int pt_on, int wavefront, int sources_
 		return;
 	}
 	{
-		const char *env_ser_water = getenv("HALO_PT_SER_WATER");
-		const char *env_ser_glass = getenv("HALO_PT_SER_GLASS");
-		const char *env_wf_reflect = getenv("HALO_LT2_WF_REFLECT");
-		const char *env_glass_block = getenv("HALO_LT2_GLASS_BLOCK");
-		int ser_water_on = ser_ready && (!env_ser_water || atoi(env_ser_water) != 0);
-		int ser_glass_mode = ser_ready ? ((!env_ser_glass || !*env_ser_glass) ? 1 : atoi(env_ser_glass)) : 0;
-		int wf_reflect_on = !env_wf_reflect || atoi(env_wf_reflect) != 0;
-		int glass_block_one = !env_glass_block || !*env_glass_block || atoi(env_glass_block) <= 1;
+		const struct pt_config *cfg = pt_config_get();
+		int ser_water_on = ser_ready && cfg->ser_water;
+		int ser_glass_mode = ser_ready ? cfg->ser_glass : 0;
+		int wf_reflect_on = cfg->wf_reflect;
+		int glass_block_one = cfg->glass_block <= 1;
 		int skipped = 0;
 
 		/* Forward glass monolithic fallback (lt2_reflect_glass.comp):
@@ -672,8 +670,8 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 	static const uint32_t reblur_atrous_2pass[2] = { 0x1u, 0x2u };
 	static const uint32_t air_pt_specs[8] = { 0x1u, 0x3u, 0x5u, 0x7u, 0x9u, 0xbu, 0xdu, 0xfu };
 	static const uint32_t air_hybrid_specs[8] = { 0x0u, 0x2u, 0x4u, 0x6u, 0x8u, 0xau, 0xcu, 0xeu };
-	const char *scale_env = getenv("HALO_LT2_SCALE");
-	int scale_one = !scale_env || !*scale_env || atoi(scale_env) <= 1;
+	const struct pt_config *cfg = pt_config_get();
+	int scale_one = cfg->lt2_scale <= 1;
 	int live_mode2 = pt_on && wavefront && sources_only;
 
 	pt_prep_skipped = 0;
@@ -693,41 +691,21 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 		pt_prepare_one(PT_K_REFLECT_CUBE_MEAN);
 		if (wavefront)
 		{
-			const char *env_di_fused = getenv("HALO_PT_DI_FUSED");
-			const char *env_fused_dec = (env_di_fused && *env_di_fused) ? env_di_fused : getenv("HALO_PT_FUSED_DECOUPLED");
-			const char *env_fused_res = getenv("HALO_PT_FUSED_RESOLVE");
-			const char *env_restir_gi = getenv("HALO_PT_RESTIR_GI");
-			const char *env_restir_spec = getenv("HALO_PT_RESTIR_SPEC");
-			const char *env_lamp_bvh = getenv("HALO_PT_LAMP_BVH");
-			const char *env_regir = getenv("HALO_PT_REGIR");
-			const char *env_checker_di = getenv("HALO_PT_CHECKER_DI");
-			const char *env_reblur = getenv("HALO_PT_REBLUR");
-			const char *env_reblur_passes = getenv("HALO_REBLUR_PASSES");
-			const char *env_inline_vis = getenv("HALO_PT_AMD_INLINE_DI_VIS");
-			const char *env_ser_di = getenv("HALO_PT_SER_DI_UNIFIED");
-			int fused_dec_on = (!env_fused_dec || !*env_fused_dec) ? (fused_di || prefer_wave32) :
-				(strcmp(env_fused_dec, "0") != 0);
-			int fused_resolve_on = !(env_fused_res && !strcmp(env_fused_res, "0"));
-			int ser_di_unified_on = ser_ready && env_ser_di && !strcmp(env_ser_di, "1");
+			int fused_dec_on = cfg->di_fused >= 0 ? cfg->di_fused : (fused_di || prefer_wave32);
+			int fused_resolve_on = cfg->fused_resolve;
+			int ser_di_unified_on = ser_ready && cfg->ser_di_unified;
 			int inline_di_vis_on = fused_dec_on && !ser_di_unified_on && fused_resolve_on && !rr_capable &&
-				((env_inline_vis && *env_inline_vis) ? (strcmp(env_inline_vis, "0") != 0) :
-				xgpu_vulkan_prefer_wave32());
-			int restir_explicit = (env_restir_gi && *env_restir_gi && strcmp(env_restir_gi, "0") != 0) ||
-				(env_restir_spec && *env_restir_spec && strcmp(env_restir_spec, "0") != 0);
+				(cfg->amd_inline_di_vis >= 0 ? cfg->amd_inline_di_vis : xgpu_vulkan_prefer_wave32());
+			int restir_explicit = (cfg->restir_gi == 1) || (cfg->restir_spec == 1);
 			/* Under DLSS-RR, ReSTIR GI/Spec default off unless explicitly overridden
-			 * (xgpu_vulkan_lt2.c:4160, 4179); pure 1-spp STBN + SHaRC feeds compose_rr. */
+			 * (xgpu_vulkan_lt2.c); pure 1-spp STBN + SHaRC feeds compose_rr. */
 			int restir_active = restir_gi_or_spec && (!rr_capable || restir_explicit);
 			int sort_active = ray_sort && !ser_ready;
-			int lamp_bvh_on = !(env_lamp_bvh && !strcmp(env_lamp_bvh, "0"));
-			int regir_on = !env_regir || atoi(env_regir) != 0;
-			int checker_di_on = !(env_checker_di && !strcmp(env_checker_di, "0"));
-			int reblur_on = !(env_reblur && !strcmp(env_reblur, "0"));
-			int reblur_passes = 0;
-
-			if (!env_reblur_passes || !*env_reblur_passes)
-				env_reblur_passes = getenv("HALO_PT_REBLUR_PASSES");
-			if (env_reblur_passes && *env_reblur_passes)
-				reblur_passes = atoi(env_reblur_passes);
+			int lamp_bvh_on = cfg->lamp_bvh;
+			int regir_on = cfg->regir;
+			int checker_di_on = cfg->checker_di;
+			int reblur_on = cfg->reblur;
+			int reblur_passes = cfg->reblur_passes;
 
 			/* Split DI (di_unified + di_shade_unified_decoupled) is bypassed in live Mode-2 PT
 			 * whenever fused decoupled DI is active (AMD default); keep only shade_dec@0 for

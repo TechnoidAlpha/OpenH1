@@ -25,6 +25,7 @@ MODULE LAYOUT (3 files, single translation unit to preserve file-scope static st
 */
 
 #include "xgpu_vulkan_lt2.h"
+#include "pt/pt_config.h"
 #include "pt/pt_registry.h"
 #include "pt/pt_cluster_pvs.h"
 #include "xgpu_vulkan_lt2_visibility.h"
@@ -434,19 +435,11 @@ void xgpu_vulkan_lt2_photo_mode(uint32_t active, uint32_t sample_index, uint32_t
 	photo_mode.flags = flags;
 }
 
-static int pt_count(const char *name, int fallback, int low, int high)
-{
-	const char *value = getenv(name);
-	char *end;
-	long parsed;
-
-	if (!value || !*value)
-		return fallback;
-	parsed = strtol(value, &end, 10);
-	if (*end)
-		return fallback;
-	return parsed < low ? low : parsed > high ? high : (int)parsed;
-}
+_Static_assert((int)PT_SECONDARY_OFF == (int)PT_CFG_SECONDARY_OFF &&
+	(int)PT_SECONDARY_GUIDED == (int)PT_CFG_SECONDARY_GUIDED &&
+	(int)PT_SECONDARY_CONTROL == (int)PT_CFG_SECONDARY_CONTROL &&
+	(int)PT_SECONDARY_BUDGET == (int)PT_CFG_SECONDARY_BUDGET,
+	"pt_secondary_mode matches pt_cfg_secondary_mode");
 
 int xgpu_vulkan_pt_on(void)
 {
@@ -454,38 +447,23 @@ int xgpu_vulkan_pt_on(void)
 
 	if (xgpu_vulkan_lt2_settings_fresh(&seen))
 	{
-		const char *mode = getenv("HALO_PT");
-		const char *reference = getenv("HALO_PT_REFERENCE");
-		const char *rr = getenv("HALO_PT_RR");
-		const char *samples = getenv("HALO_PT_SPP");
-		const char *secondary = getenv("HALO_PT_SECONDARY");
-		const char *sharc = getenv("HALO_PT_SHARC");
-		const char *restir_gi = getenv("HALO_PT_RESTIR_GI");
-		const char *restir_spec = getenv("HALO_PT_RESTIR_SPEC");
-		const char *light_cdf = getenv("HALO_LT2_LIGHT_CDF");
-		const char *ray_sort = getenv("HALO_PT_RAY_SORT");
-		const char *rough_spec_fold = getenv("HALO_PT_ROUGH_SPEC_FOLD");
-		const char *wf_stripe = getenv("HALO_PT_WAVEFRONT_STRIPE");
-		const char *probe = getenv("HALO_PT_PROBE");
-		unsigned probe_x, probe_y;
+		const struct pt_config *cfg;
 		int new_light_cdf;
 
-		pt.enabled = !(mode && !strcmp(mode, "0"));
+		pt_config_init();
+		cfg = pt_config_get();
+		pt.enabled = cfg->pt_enabled;
 		pt.logged_width = 0;
-		pt.reference = reference && !strcmp(reference, "1");
-		pt.rr = pt.enabled && !pt.reference && !(rr && !strcmp(rr, "0"));
+		pt.reference = cfg->reference;
+		pt.rr = pt.enabled && !pt.reference && cfg->rr;
 		pt.secondary_mode = PT_SECONDARY_OFF;
 		pt.secondary_force = 0;
 		if (pt.enabled && !pt.reference)
 		{
-			if (!secondary || !*secondary)
-				pt.secondary_mode = PT_SECONDARY_GUIDED;
-			else if (!strcmp(secondary, "1")) pt.secondary_mode = PT_SECONDARY_GUIDED;
-			else if (!strcmp(secondary, "force")) { pt.secondary_mode = PT_SECONDARY_GUIDED; pt.secondary_force = 1; }
-			else if (!strcmp(secondary, "control")) pt.secondary_mode = PT_SECONDARY_CONTROL;
-			else if (!strcmp(secondary, "budget")) pt.secondary_mode = PT_SECONDARY_BUDGET;
+			pt.secondary_mode = cfg->secondary_mode;
+			pt.secondary_force = cfg->secondary_force;
 		}
-		pt.secondary_candidates = pt_count("HALO_PT_SECONDARY_CANDIDATES", 4, 1, 8);
+		pt.secondary_candidates = cfg->secondary_candidates;
 		if (pt.secondary_mode != PT_SECONDARY_GUIDED && pt.secondary_mode != PT_SECONDARY_CONTROL)
 		{
 			xgpu_vulkan_lt2_buffer_free(pt.secondary_read);
@@ -493,23 +471,22 @@ int xgpu_vulkan_pt_on(void)
 			pt.secondary_read = pt.secondary_write = NULL;
 		}
 		pt.feedback_valid = 0;
-		pt.replay_views = pt_count("HALO_LT2_VIEWS", 0, 0, 1);
-		pt.bounces = pt_count("HALO_PT_BOUNCES", 1, 1, 8);
+		pt.replay_views = cfg->replay_views;
+		pt.bounces = cfg->bounces;
 		/* Zero selects the playable per-material path budget. A reference
 		always uses a fixed count, one unless the caller supplies it. */
-		pt.samples = !pt.reference && (!samples || !strcmp(samples, "auto")) ? 0 :
-			pt_count("HALO_PT_SPP", 1, 1, 16);
+		pt.samples = (!pt.reference && cfg->spp_auto) ? 0 : cfg->spp;
 		pt.wavefront = pt.enabled && !pt.reference && pt.bounces == 1 && pt.samples <= 3;
-		pt.sharc_on = pt.wavefront && !(sharc && !strcmp(sharc, "0"));
+		pt.sharc_on = pt.wavefront && cfg->sharc;
 		/* Under DLSS-RR, ReSTIR GI + Glossy create double temporal accumulation and cost
 		 * +0.7-1.4 ms/frame on RTX 4090. Default both OFF when DLSS-RR is active (pure
 		 * 1-spp STBN + SHaRC straight into DLSS-RR via lt2_pt_wf_compose_rr.comp), while
 		 * keeping them ON for non-RR local denoising and explicit HALO_PT_RESTIR_*=1 overrides. */
-		pt.restir_gi_explicit = restir_gi && *restir_gi ? 1 : 0;
-		pt.restir_spec_explicit = restir_spec && *restir_spec ? 1 : 0;
-		pt.restir_gi_on = pt.wavefront && !(restir_gi && !strcmp(restir_gi, "0"));
-		pt.restir_spec_on = pt.wavefront && !(restir_spec && !strcmp(restir_spec, "0"));
-		new_light_cdf = !(light_cdf && !strcmp(light_cdf, "0"));
+		pt.restir_gi_explicit = cfg->restir_gi >= 0 ? 1 : 0;
+		pt.restir_spec_explicit = cfg->restir_spec >= 0 ? 1 : 0;
+		pt.restir_gi_on = pt.wavefront && cfg->restir_gi != 0;
+		pt.restir_spec_on = pt.wavefront && cfg->restir_spec != 0;
+		new_light_cdf = cfg->light_cdf;
 		if (new_light_cdf != pt.light_cdf_on)
 		{
 			pt.lamp_grid_valid = pt.lamp_grid_slice = 0;
@@ -521,78 +498,57 @@ int xgpu_vulkan_pt_on(void)
 		/* Global 128-bin ray sort is opt-in (HALO_PT_RAY_SORT=1): live 4K A/B showed
 		keeping the 8x8 tile LDS Compute-SER (spatial origin locality + zero extra passes)
 		wins on both c10 (8.48 vs 8.55 ms GPU, +5.6 FPS 1% low) and c40 (8.22 vs 8.25 ms). */
-		pt.ray_sort_on = pt.wavefront && ray_sort && !strcmp(ray_sort, "1");
-		pt.rough_spec_fold_on = pt.wavefront && !(rough_spec_fold && !strcmp(rough_spec_fold, "0"));
+		pt.ray_sort_on = pt.wavefront && cfg->ray_sort;
+		pt.rough_spec_fold_on = pt.wavefront && cfg->rough_spec_fold;
 		pt.unified_di_on = pt.wavefront;
-		{
-			const char *fused_resolve = getenv("HALO_PT_FUSED_RESOLVE");
-			const char *checker_di = getenv("HALO_PT_CHECKER_DI");
-			const char *rr_checker_di = getenv("HALO_PT_RR_CHECKER_DI");
-			const char *quad_di = getenv("HALO_PT_QUAD_DI");
-			const char *clean_guides = getenv("HALO_PT_RR_CLEAN_GUIDES");
-			const char *ser_bounce2 = getenv("HALO_PT_SER_BOUNCE2");
-			const char *spec_mb = getenv("HALO_PT_SPEC_MULTIBOUNCE");
-			const char *restir_pt = getenv("HALO_PT_RESTIR_PT");
-			const char *sec_regir = getenv("HALO_PT_SECONDARY_REGIR");
-			const char *di_fused = getenv("HALO_PT_DI_FUSED");
-			const char *ser_di_unified = getenv("HALO_PT_SER_DI_UNIFIED");
-			const char *pt_stats = getenv("HALO_PT_STATS");
-			if (!di_fused || !*di_fused)
-				di_fused = getenv("HALO_PT_FUSED_DECOUPLED");
-			pt.fused_resolve_on = pt.wavefront && !(fused_resolve && !strcmp(fused_resolve, "0"));
-			pt.checker_di_on = pt.wavefront && pt.unified_di_on &&
-				!(checker_di && !strcmp(checker_di, "0"));
-			/* DLSS-RR 2x1 checkerboard DI:
-			 *   -1 = auto (OFF on discrete RT GPUs so DLSS 4.5 RR receives clean full-res
-			 *              per-pixel DI/sun/bounce without 2x1 correlated bars or shadow-edge
-			 *              neighbor averaging; ON on integrated GPUs where render budget is tight),
-			 *    1 = force on (for A/B comparison), 0 = force off. */
-			pt.rr_checker_di_on = (!rr_checker_di || !*rr_checker_di) ? -1 :
-				(strcmp(rr_checker_di, "0") != 0 ? 1 : 0);
-			/* Wave 65 / Beta 2: 2x2 rotating-quad unified (W/2 x H/2) lighting grid:
-			 *   -1 = auto (0.50 spp checker_di on discrete RT GPUs for crisp native quality;
-			 *              0.25 spp quad_di on integrated/mobile GPUs when >= 1600x900),
-			 *    1 = force on, 0 = off. */
-			pt.quad_di_on = (!quad_di || !*quad_di) ? -1 : (strcmp(quad_di, "0") != 0 ? 1 : 0);
-			pt.clean_guides_on = !(clean_guides && !strcmp(clean_guides, "0"));
-			/* Wave 17A: Roughness-gated (<0.25) specular/glossy 2nd bounce (default ON = 1;
-			 * 0 reverts to 1-bounce + SHaRC). Legacy full diffuse+glossy SER bounce 2 is
-			 * opt-in via HALO_PT_SER_BOUNCE2=1 so rough diffuse hits terminate into SHaRC. */
-			pt.spec_multibounce_on = pt.wavefront && !(spec_mb && !strcmp(spec_mb, "0"));
-			pt.ser_bounce2_on = pt.wavefront && ser_bounce2 && !strcmp(ser_bounce2, "1");
-			/* Wave 18B: Path-Space ReSTIR PT shift-mapped spatiotemporal reuse (default ON = 1;
-			 * 0 reverts to legacy ReSTIR GI/Glossy). Explicit HALO_PT_RESTIR_PT=1 also opts in on DLSS-RR. */
-			pt.restir_pt_explicit = (restir_pt && *restir_pt && strcmp(restir_pt, "0") != 0) ? 1 : 0;
-			pt.restir_pt_on = pt.wavefront && !(restir_pt && !strcmp(restir_pt, "0"));
-			/* Wave 18B: Secondary-Vertex ReGIR light-grid sampling (default ON = 1;
-			 * 0 reverts secondary bounce static-lamp draws to Light BVH / near-grid / CDF). */
-			pt.secondary_regir_on = pt.wavefront && !(sec_regir && !strcmp(sec_regir, "0"));
-			/* Wave 17A: Fused zero-RT DI + 1.5 KB LDS spatial reuse + overlapped di_vis ||
-			 * bounce_raygen defaults ON for AMD wave32 GPUs (where it wins clearly) and OFF
-			 * on NVIDIA Ada/Blackwell (where split di_unified + di_shade_unified_decoupled has
-			 * higher occupancy and saves ~0.21 ms on 4K DLSS-RR). HALO_PT_DI_FUSED=1/0 overrides. */
-			pt.di_fused_on = pt.wavefront && pt.unified_di_on &&
-				((di_fused && *di_fused) ? (strcmp(di_fused, "0") != 0) : xgpu_vulkan_prefer_wave32());
-			/* Standalone lt2_pt_wf_di_vis.comp beats unified SER DI-vis on c40 and keeps
-			 * bounce.rgen's launch width tightly bound to total_rays (and Phase 0 specialized
-			 * out at pipeline creation). Opt-in via HALO_PT_SER_DI_UNIFIED=1. */
-			pt.ser_di_unified_on = pt.wavefront && pt.unified_di_on &&
-				(ser_di_unified && !strcmp(ser_di_unified, "1"));
-			pt.stats_on = (pt_stats && !strcmp(pt_stats, "1")) ? 1 : 0;
-			pt.spec_max_m = (uint32_t)pt_count("HALO_PT_SPEC_MAX_M", 12, 1, 30);
-		}
+		pt.fused_resolve_on = pt.wavefront && cfg->fused_resolve;
+		pt.checker_di_on = pt.wavefront && pt.unified_di_on && cfg->checker_di;
+		/* DLSS-RR 2x1 checkerboard DI:
+		 *   -1 = auto (OFF on discrete RT GPUs so DLSS 4.5 RR receives clean full-res
+		 *              per-pixel DI/sun/bounce without 2x1 correlated bars or shadow-edge
+		 *              neighbor averaging; ON on integrated GPUs where render budget is tight),
+		 *    1 = force on (for A/B comparison), 0 = force off. */
+		pt.rr_checker_di_on = cfg->rr_checker_di;
+		/* Wave 65 / Beta 2: 2x2 rotating-quad unified (W/2 x H/2) lighting grid:
+		 *   -1 = auto (0.50 spp checker_di on discrete RT GPUs for crisp native quality;
+		 *              0.25 spp quad_di on integrated/mobile GPUs when >= 1600x900),
+		 *    1 = force on, 0 = off. */
+		pt.quad_di_on = cfg->quad_di;
+		pt.clean_guides_on = cfg->clean_guides;
+		/* Wave 17A: Roughness-gated (<0.25) specular/glossy 2nd bounce (default ON = 1;
+		 * 0 reverts to 1-bounce + SHaRC). Legacy full diffuse+glossy SER bounce 2 is
+		 * opt-in via HALO_PT_SER_BOUNCE2=1 so rough diffuse hits terminate into SHaRC. */
+		pt.spec_multibounce_on = pt.wavefront && cfg->spec_multibounce;
+		pt.ser_bounce2_on = pt.wavefront && cfg->ser_bounce2;
+		/* Wave 18B: Path-Space ReSTIR PT shift-mapped spatiotemporal reuse (default ON = 1;
+		 * 0 reverts to legacy ReSTIR GI/Glossy). Explicit HALO_PT_RESTIR_PT=1 also opts in on DLSS-RR. */
+		pt.restir_pt_explicit = cfg->restir_pt == 1 ? 1 : 0;
+		pt.restir_pt_on = pt.wavefront && cfg->restir_pt != 0;
+		/* Wave 18B: Secondary-Vertex ReGIR light-grid sampling (default ON = 1;
+		 * 0 reverts secondary bounce static-lamp draws to Light BVH / near-grid / CDF). */
+		pt.secondary_regir_on = pt.wavefront && cfg->secondary_regir;
+		/* Wave 17A: Fused zero-RT DI + 1.5 KB LDS spatial reuse + overlapped di_vis ||
+		 * bounce_raygen defaults ON for AMD wave32 GPUs (where it wins clearly) and OFF
+		 * on NVIDIA Ada/Blackwell (where split di_unified + di_shade_unified_decoupled has
+		 * higher occupancy and saves ~0.21 ms on 4K DLSS-RR). HALO_PT_DI_FUSED=1/0 overrides. */
+		pt.di_fused_on = pt.wavefront && pt.unified_di_on &&
+			(cfg->di_fused >= 0 ? cfg->di_fused : xgpu_vulkan_prefer_wave32());
+		/* Standalone lt2_pt_wf_di_vis.comp beats unified SER DI-vis on c40 and keeps
+		 * bounce.rgen's launch width tightly bound to total_rays (and Phase 0 specialized
+		 * out at pipeline creation). Opt-in via HALO_PT_SER_DI_UNIFIED=1. */
+		pt.ser_di_unified_on = pt.wavefront && pt.unified_di_on && cfg->ser_di_unified;
+		pt.stats_on = cfg->stats;
+		pt.spec_max_m = cfg->spec_max_m;
 		if (!pt.ray_sort_on)
 		{
 			xgpu_vulkan_lt2_buffer_free(pt.wf_ray_order);
 			pt.wf_ray_order = NULL;
 			pt.wf_ray_order_rays = 0;
 		}
-		pt.probe_xy = 0;
-		if (probe && sscanf(probe, "%5u,%5u", &probe_x, &probe_y) == 2 && probe_x < 16384 && probe_y < 16384)
-			pt.probe_xy = 0x80000000u | (probe_y << 16) | probe_x;
-		pt.regir_on = !getenv("HALO_PT_REGIR") || atoi(getenv("HALO_PT_REGIR")) != 0;
-		pt.wf_stripe_explicit = wf_stripe && *wf_stripe ? 1 : 0;
-		pt.wf_stripe_rows = (uint32_t)((pt_count("HALO_PT_WAVEFRONT_STRIPE", 360, 64, 2160) + 7) & ~7);
+		pt.probe_xy = cfg->probe_xy;
+		pt.regir_on = cfg->regir;
+		pt.wf_stripe_explicit = cfg->wf_stripe_explicit;
+		pt.wf_stripe_rows = cfg->wf_stripe_rows;
 		pt.wavefront_logged = 0;
 		pt.di_valid = pt.sharc_valid = pt.gi_valid = pt.spec_valid = 0;
 		if (!pt.restir_gi_on)
@@ -812,20 +768,13 @@ int xgpu_vulkan_lt2_on(void)
 	change, and said with the lighting's turning on) */
 	if (xgpu_vulkan_lt2_settings_fresh(&seen) || on != lt2.on)
 	{
-		const char *view = getenv("HALO_LT2_VIEW");
+		const struct pt_config *cfg = pt_config_get();
 		static const char *const views[] = { "none", "vis", "still", "direct", "movers", "reflect", "lights", "volume",
 			"upsample", "pose" };
-		int k;
 
 		lt2.on = on;
-		lt2.view = 0;
-		lt2.cycle_hold = 0;
-		for (k = 0; view && k < (int)(sizeof(views) / sizeof(views[0])); k++)
-			if (!strcmp(view, views[k]))
-				lt2.view = k;
-		/* (cycle[:<frames held>]: the checkpoints' pictures of every view from one run) */
-		if (view && !strncmp(view, "cycle", 5))
-			lt2.cycle_hold = view[5] == ':' && atoi(view + 6) > 0 ? (unsigned)atoi(view + 6) : 32u;
+		lt2.view = cfg->lt2_view;
+		lt2.cycle_hold = cfg->lt2_cycle_hold;
 		if (lt2.on)
 			host_logf(HOST_LOG_INFO, "vulkan: the ray-traced lighting (lt2)%s%s%s", lt2.view ? ", view " : "",
 				lt2.view ? views[lt2.view] : "", lt2.cycle_hold ? ", every view in turn" : "");
@@ -1052,10 +1001,8 @@ static int lt2_make(void)
 	/* (persistent descriptor sets updated in place via targeted slot diffs when idle;
 	avoids full 381-descriptor rewrites and transient pool churn across all GPUs) */
 	{
-		const char *persist_env = getenv("HALO_LT2_PERSISTENT_DESC");
-
 		lt2.persistent_enabled = 0;
-		if (!(persist_env && !strcmp(persist_env, "0")))
+		if (pt_config_get()->persistent_desc)
 		{
 			VkDescriptorPoolSize sizes[6];
 			VkDescriptorPoolCreateInfo pool_info;
@@ -1586,20 +1533,15 @@ static void *lt2_prepare_worker(void *argument)
 static void lt2_prepare_batch_start(void)
 {
 	long processors = sysconf(_SC_NPROCESSORS_ONLN);
-	const char *env = getenv("HALO_VULKAN_COMPILE_THREADS");
+	int override = pt_config_get()->compile_threads;
 	int wanted = processors > 0 ? (int)processors : 1;
 	int slot, attr_ok;
 	pthread_attr_t attr;
 
 	if (!lt2_prepare_batch.count)
 		return;
-	if (env && *env)
-	{
-		int override = atoi(env);
-
-		if (override > 0)
-			wanted = override;
-	}
+	if (override > 0)
+		wanted = override;
 	if (wanted < 1)
 		wanted = 1;
 	if (wanted > LT2_PREPARE_THREADS_MOST)
@@ -3112,17 +3054,9 @@ int xgpu_vulkan_lt2_buffer_write(struct xgpu_vulkan_lt2_frame *frame, struct xgp
 their own pixel budget. An explicit divisor takes priority for either. */
 static int lt2_scale_for(uint32_t width, uint32_t height, int path_traced)
 {
-	static unsigned seen;
-	static int given;
+	int given = pt_config_get()->lt2_scale;
 	int scale = 1;
 
-	if (xgpu_vulkan_lt2_settings_fresh(&seen))
-	{
-		const char *value = getenv("HALO_LT2_SCALE");
-
-		given = value && *value ? atoi(value) : 0;
-		given = given < 0 ? 0 : given > 4 ? 4 : given;
-	}
 	if (given)
 		return given;
 	if (path_traced)
@@ -3161,11 +3095,7 @@ double xgpu_vulkan_lt2_clock(void)
 	struct timespec now;
 
 	if (lt2_step < 0.0)
-	{
-		const char *given = getenv("HALO_LT2_FRAME_SECONDS");
-
-		lt2_step = given && atof(given) > 0.0 ? atof(given) : 0.0;
-	}
+		lt2_step = pt_config_get()->frame_seconds;
 	if (lt2_step > 0.0)
 		return lt2_stepped;
 	clock_gettime(CLOCK_MONOTONIC, &now);
@@ -3310,8 +3240,7 @@ void xgpu_vulkan_lt2_prepare(void)
 	   Light BVH instead); defer lt2_vis.comp to lazy on-demand compile if the user
 	   ever enters Photo / Reference / scale > 1 / Hybrid mode. */
 	{
-		const char *scale_env = getenv("HALO_LT2_SCALE");
-		int scale_one = !scale_env || !*scale_env || atoi(scale_env) <= 1;
+		int scale_one = pt_config_get()->lt2_scale <= 1;
 
 		if (!(sources_only && pt.wavefront && !pt.reference && pt.bounces == 1 && pt.samples <= 3 && scale_one))
 			xgpu_vulkan_lt2_vis_prepare();
@@ -3321,8 +3250,6 @@ void xgpu_vulkan_lt2_prepare(void)
 	xgpu_vulkan_lt2_bake_prepare();
 	if (!sources_only)
 	{
-		xgpu_vulkan_lt2_direct_prepare();
-		xgpu_vulkan_lt2_movers_prepare();
 		xgpu_vulkan_lt2_reflect_prepare();
 	}
 	else

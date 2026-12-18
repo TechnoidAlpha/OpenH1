@@ -12,22 +12,9 @@
 #include "lt2_common.glsl"
 #include "lt2_reflect.glsl"
 #include "lt2_reflect_wf_common.glsl"
+#include "lt2_water_common.glsl"
 
 layout(local_size_x = 64, local_size_y = 1) in;
-
-vec3 water_clamp_radiance(vec3 rad)
-{
-    rad = max(rad, vec3(0.0));
-    float lum = lt2_luminance(rad);
-    const float knee = 4.5;
-    const float cap = 8.0;
-    if (lum > knee)
-    {
-        float compressed = knee + (cap - knee) * (1.0 - exp(-(lum - knee) / (cap - knee)));
-        rad *= compressed / max(lum, 1.0e-5);
-    }
-    return rad;
-}
 
 void main()
 {

@@ -3,9 +3,8 @@
 // Single unified procedural PBR shader dispatch for all Astra model studies
 // (scenery, FP weapons, vehicles, actors, pickups). Shared identically across:
 //   - lt/material_draw.frag         (Mode 0 raster primary; #define SCENERY_DISPATCH_FRAGMENT)
-//   - lt/pt_eval_surface.glsl       (Mode 1/2 RT primary;   #define SCENERY_DISPATCH_COMPUTE_SAFE)
-//   - lt/lt2_pt_wf_shade_model.comp (Mode 1/2 RT wavefront; #define SCENERY_DISPATCH_COMPUTE_SAFE + SCENERY_DISPATCH_SECONDARY)
-//   - lt/lt2_pt_ser_model.rchit     (Mode 1/2 RT SER;       #define SCENERY_DISPATCH_COMPUTE_SAFE + SCENERY_DISPATCH_SECONDARY)
+//   - lt/pt_eval_pbr.glsl           (Mode 1/2 RT primary & secondary; #define SCENERY_DISPATCH_COMPUTE_SAFE)
+//   - lt/lt2_visbuf_classify.comp   (#define SCENERY_DISPATCH_IDS_ONLY)
 //
 // Adding a new Astra study requires editing ONLY this file (1 #include + 1 else-if branch).
 
@@ -210,10 +209,8 @@ uint scenery_primary_shade_bucket(uint fam, bool has_relief_or_rm, bool is_fp)
 #include "scenery_flora.glsl"
 #endif
 #ifdef SCENERY_DISPATCH_HAS_ACTORS_FP
-#ifndef SCENERY_DISPATCH_SECONDARY
 #include "fp_weapon_finish.glsl"
 #include "fp_launcher_finish.glsl"
-#endif
 #include "actor_jackal.glsl"
 #include "actor_human.glsl"
 #include "actor_chief.glsl"
@@ -379,7 +376,6 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
     }
 #endif
 #ifdef SCENERY_DISPATCH_HAS_ACTORS_FP
-#ifndef SCENERY_DISPATCH_SECONDARY
     if (s.sc_fam == PT_MAT_SCENERY_FAMILY_FP_SHOTGUN)
     {
         vec4 sg_orm = s.has_orm ? s.orm : vec4(1.0, 0.47, 0.0, 0.0);
@@ -469,7 +465,6 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
             o.diffuse, o.emission, o.normal, o.roughness, o.f0, o.f90);
         return true;
     }
-#endif
     if (s.sc_fam == PT_MAT_SCENERY_FAMILY_JACKAL)
     {
         vec3 grad_u, grad_v;
@@ -815,114 +810,6 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
 
     return false;
 }
-
-#ifdef SCENERY_DISPATCH_SECONDARY
-// Convenience adapter shared identically by lt2_pt_wf_shade_model.comp & lt2_pt_ser_model.rchit.
-// Accepts canonical PbrMaterial clearcoat_or_trans (0.24 grass / 0.16 shrub / 0.12 palm / 0.06 pine;
-// 0.0 for woody stems/bark/opaque) and propagates exact species transmitted diffuse share.
-void scenery_dispatch_secondary(
-    uint sc_fam, int sc_prof, bool specular_path, float wide,
-    mat4x3 to_world, vec3 ray_origin, mat3 tbn,
-    vec2 uv_scaled, vec2 dx_scaled, vec2 dy_scaled,
-    vec3 tex_result, vec3 illumination, float mask,
-    vec3 world_pos, vec3 face_n, vec3 view_dir,
-    float foliage_trans_in,
-    inout vec3 diffuse, inout vec3 emission, inout vec3 normal,
-    inout float roughness, inout vec3 f0, inout vec3 f90,
-    inout bool foliage, out float out_foliage_trans)
-{
-    out_foliage_trans = foliage ? clamp(foliage_trans_in, 0.0, 0.50) : 0.0;
-
-    ScenerySurfaceIn s;
-    s.sc_fam = sc_fam;
-    s.sc_prof = sc_prof;
-    s.quality = (specular_path && wide < 0.035) ? 2 : 1;
-    s.has_derivs = false;
-    s.has_local = true;
-    s.has_local_geo = false;
-    s.has_bind_pos = false;
-    s.has_orm = false;
-    s.has_synth_pbr = false;
-    s.is_fp = false;
-    s.is_secondary = true;
-    s.foliage_in = foliage;
-    s.foliage_trans_in = out_foliage_trans;
-    s.world_pos = world_pos;
-    s.local_pos = vec3(0.0);
-    s.bind_pos = vec3(0.0);
-    s.local_geo_n = face_n;
-    s.to_world = to_world;
-    s.face_n = face_n;
-    s.flat_n = face_n;
-    s.shaded_n = normal;
-    s.eye_pos = ray_origin;
-    s.view_dir = view_dir;
-    s.tbn_t = tbn[0];
-    s.tbn_b = tbn[1];
-    s.dpx = vec3(0.0);
-    s.dpy = vec3(0.0);
-    s.dnx = vec3(0.0);
-    s.dny = vec3(0.0);
-    s.uv = uv_scaled;
-    s.dux = dx_scaled;
-    s.duy = dy_scaled;
-    s.px = max(wide, 1.0e-5);
-    s.ground_h = 1.0e6;
-    s.b0 = vec4(tex_result, 1.0);
-    s.b2 = vec4(mask, 0.0, 0.0, 0.0);
-    s.orm = vec4(1.0, 0.0, 0.0, 0.0);
-    s.norm_a = 0.5;
-    s.raw_diffuse = diffuse;
-    s.diffuse = diffuse;
-    s.specular = f0;
-    s.grazing = f90;
-    s.emission = emission;
-    s.roughness = roughness;
-    s.b2_mask = mask;
-    s.b2_detail = 0.0;
-    s.ill_rgb = illumination;
-#ifndef SCENERY_DISPATCH_FRAGMENT
-    s.has_albedo = false;
-    s.albedo_slot = 0u;
-#endif
-
-    ScenerySurfaceOut o;
-    if (scenery_dispatch_model(s, o))
-    {
-        diffuse = o.diffuse;
-        emission = o.emission;
-        normal = dot(o.normal, view_dir) <= 0.0 ? face_n : o.normal;
-        roughness = o.roughness;
-        f0 = o.f0;
-        f90 = o.f90;
-        foliage = o.foliage;
-        out_foliage_trans = o.foliage ? clamp(o.foliage_trans, 0.0, 0.50) : 0.0;
-    }
-}
-
-// Backwards-compatible overload for callers without explicit species foliage_trans.
-void scenery_dispatch_secondary(
-    uint sc_fam, int sc_prof, bool specular_path, float wide,
-    mat4x3 to_world, vec3 ray_origin, mat3 tbn,
-    vec2 uv_scaled, vec2 dx_scaled, vec2 dy_scaled,
-    vec3 tex_result, vec3 illumination, float mask,
-    vec3 world_pos, vec3 face_n, vec3 view_dir,
-    inout vec3 diffuse, inout vec3 emission, inout vec3 normal,
-    inout float roughness, inout vec3 f0, inout vec3 f90, inout bool foliage)
-{
-    float unused_foliage_trans;
-    scenery_dispatch_secondary(
-        sc_fam, sc_prof, specular_path, wide,
-        to_world, ray_origin, tbn,
-        uv_scaled, dx_scaled, dy_scaled,
-        tex_result, illumination, mask,
-        world_pos, face_n, view_dir,
-        foliage ? 0.16 : 0.0,
-        diffuse, emission, normal,
-        roughness, f0, f90,
-        foliage, unused_foliage_trans);
-}
-#endif // SCENERY_DISPATCH_SECONDARY
 
 #endif // SCENERY_DISPATCH_GLSL
 #endif // !SCENERY_DISPATCH_IDS_ONLY

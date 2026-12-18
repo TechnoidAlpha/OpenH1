@@ -1280,6 +1280,8 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
         vec4 b1 = (det_fn == 1u) ? vec4(1.0) : vec4(0.5, 0.5, 0.5, 1.0);
         vec4 b2 = vec4(0.0);
         vec4 orm_tex = vec4(1.0, 0.0, 0.0, 0.0);
+        vec3 norm_rgb = vec3(0.5, 0.5, 1.0);
+        bool has_norm_rgb = false;
         float norm_a = 0.5;
         vec3 shaded = ctx.geo_n;
         float cavity = 1.0;
@@ -1329,6 +1331,8 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             if (has_normal && (!secondary_diffuse || is_chief_mp_armor))
             {
                 vec4 n_tex = pbr_texel(hot.normal_slot, uv0, dux0, duy0, false);
+                norm_rgb = n_tex.rgb;
+                has_norm_rgb = true;
                 norm_a = n_tex.a;
                 if (!secondary_diffuse)
                 {
@@ -1442,7 +1446,8 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             vec3 dny = ctx.dny;
             if (has_normal && dot(dux0, dux0) + dot(duy0, duy0) > 0.0)
             {
-                vec3 n_c = pbr_decode_dx_normal_tbn(pbr_texel(hot.normal_slot, uv0, dux0, duy0, false).rgb, ctx.tbn, ctx.geo_n);
+                vec3 n_c_rgb = has_norm_rgb ? norm_rgb : pbr_texel(hot.normal_slot, uv0, dux0, duy0, false).rgb;
+                vec3 n_c = pbr_decode_dx_normal_tbn(n_c_rgb, ctx.tbn, ctx.geo_n);
                 vec3 n_x = pbr_decode_dx_normal_tbn(pbr_texel(hot.normal_slot, uv0 + dux0, dux0, duy0, false).rgb, ctx.tbn, ctx.geo_n);
                 vec3 n_y = pbr_decode_dx_normal_tbn(pbr_texel(hot.normal_slot, uv0 + duy0, dux0, duy0, false).rgb, ctx.tbn, ctx.geo_n);
                 dnx += (n_x - n_c);

@@ -25,6 +25,7 @@
 #include "lt2_common.glsl"
 #include "lt2_reflect.glsl"
 #include "lt2_water_wakes.glsl"
+#include "lt2_water_common.glsl"
 #include "lt2_surface_sim.glsl"
 #include "lt2_weather_surface.glsl"
 
@@ -76,13 +77,6 @@ vec3 water_sky_horizon_rad(vec3 view_px)
 vec3 water_sky_filtered(vec3 dir, float alpha, float cone_ang)
 {
     return lt2_sky_lobe(dir, max(alpha, cone_ang * 0.5));
-}
-
-// Soft-knee pure linear HDR luminance clamp (NaN/Inf-safe, zero pt_shoulder) so no single
-// block ray explodes into a bright tile spike or destabilizes DLSS-RR.
-vec3 water_clamp_radiance(vec3 rad)
-{
-    return lt2_water_soft_knee(rad, 4.5, 8.0);
 }
 
 // Smooth 2x2 bilinear seabed depth estimate from LT2_IMAGE_FULL_INPUTS:

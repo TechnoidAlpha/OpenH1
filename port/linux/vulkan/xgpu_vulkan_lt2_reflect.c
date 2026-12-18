@@ -71,10 +71,6 @@ light (1) adds about 1/255 or less, and is left out
 maxComputeWorkGroupCount[0], 65535 groups) */
 #define LT2_REFLECT_MOST (65535u * LT2_REFLECT_GROUP)
 
-/* (xgpu_vulkan_lt2_reflect_scale.c's) */
-void xgpu_vulkan_lt2_reflect_scale_frame(struct xgpu_vulkan_lt2_frame *frame);
-void xgpu_vulkan_lt2_reflect_scale_prepare(void);
-
 static struct
 {
 	int read, debug, light_shadows, anchor;
@@ -348,9 +344,6 @@ void xgpu_vulkan_lt2_reflect_draw(struct xgpu_vulkan_lt2_frame *frame)
 		reflect.fresh = 1;
 		reflect.stamp = 0;
 	}
-	/* (the materials' reflection scales: their buffer in its slot, made
-	again a bake at a time: xgpu_vulkan_lt2_reflect_scale.c) */
-	xgpu_vulkan_lt2_reflect_scale_frame(frame);
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_REFLECT, reflect.image);
 	xgpu_vulkan_lt2_set_image(frame, LT2_REFLECT_TRACED, reflect.traced);
 	xgpu_vulkan_lt2_set_image(frame, LT2_REFLECT_AROUND, reflect.around);
@@ -532,7 +525,6 @@ void xgpu_vulkan_lt2_reflect_prepare_glass(void)
 
 void xgpu_vulkan_lt2_reflect_prepare(void)
 {
-	xgpu_vulkan_lt2_reflect_scale_prepare();
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_select.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_trace.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_reflect_anchor.comp");

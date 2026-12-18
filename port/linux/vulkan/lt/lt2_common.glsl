@@ -73,45 +73,12 @@ bool lt2_walk_final(rayQueryEXT q, uint walk, uvec3 skip)
 #define HIT_MATERIALS (4096u * 4u)
 #define HIT_TEXTURES 1024u
 
-// ---------- slots (xgpu_vulkan_lt2.h's LT2_IMAGE_*, LT2_BUFFER_*)
-#define LT2_IMAGE_INPUTS 0
-#define LT2_IMAGE_PREVIOUS_INPUTS 1
-#define LT2_IMAGE_DIFFUSE_ALBEDO 2
-#define LT2_IMAGE_SPECULAR_ALBEDO 3
-#define LT2_IMAGE_EMISSION 4
-#define LT2_IMAGE_SKY 5
-#define LT2_IMAGE_VIS 6
-#define LT2_IMAGE_STILL 7
-#define LT2_IMAGE_LIGHTS 8
-#define LT2_IMAGE_DIRECT 9
-#define LT2_IMAGE_MOVERS 10
-#define LT2_IMAGE_REFLECT 11
-#define LT2_IMAGE_FINAL 12
-#define LT2_IMAGE_GUIDES 13
-#define LT2_IMAGE_STILL_DIRECTION 14
-#define LT2_IMAGE_PROBES 15
-#define LT2_IMAGE_OWN_VIS 16
-#define LT2_IMAGE_META 18
-#define LT2_IMAGE_PT_RR_DEPTH 19
-#define LT2_IMAGE_PT_RR_NORMAL 20
-#define LT2_IMAGE_PT_RR_DIFFUSE 21
-#define LT2_IMAGE_PT_RR_SPECULAR 22
-#define LT2_IMAGE_PT_RR_DISTANCE 23
+// ---------- slots, views, vis kinds, and lane rows (single source of truth shared with xgpu_vulkan_lt2.h)
+#include "lt2_slots_shared.h"
+
 // Scale RR hit distance (0.01..10000 wu) into normal FP16 range (4e-5..39.0)
 // without subnormal loss or FP16 overflow when LT2_IMAGE_FINAL is RGBA16F.
 #define LT2_PT_RR_HIT_SCALE 256.0
-#define LT2_IMAGE_OWN_STILL 24
-#define LT2_IMAGE_OWN_LIGHTS 32
-#define LT2_IMAGE_OWN_DIRECT 40
-#define LT2_IMAGE_OWN_MOVERS 48
-#define LT2_IMAGE_OWN_REFLECT 56
-#define LT2_IMAGE_FULL_INPUTS 64
-#define LT2_IMAGE_FULL_GUIDES 65
-#define LT2_IMAGE_FULL_DIFFUSE_ALBEDO 66
-#define LT2_IMAGE_FULL_SPECULAR_ALBEDO 67
-#define LT2_IMAGE_FULL_EMISSION 68
-#define LT2_IMAGE_LIGHT_LOW 69
-#define LT2_IMAGE_SHINE 70
 // (the suns' highlight's split between lanes H and F: H's reflections take a sun narrower than this, of the first
 // LT2_SUN_SHINE_SUNS; F's direct light every other)
 #define LT2_SUN_SHINE_NARROWEST_SPLIT 0.2
@@ -133,66 +100,6 @@ bool lt2_walk_final(rayQueryEXT q, uint walk, uvec3 skip)
 // over the shaded rock 0.2 linear brighter than Classic's)
 #define LT2_SUN_AIR_REACH 4096.0
 #define LT2_SUN_SHINE_SUNS 2
-#define LT2_IMAGE_VOLUME 71
-#define LT2_IMAGE_OWN_EFFECTS 72
-#define LT2_IMAGE_OWN_VOLUME 80
-#define LT2_IMAGE_WEATHER_ROOF (LT2_IMAGE_OWN_VOLUME + 3)
-#define LT2_IMAGE_COMPOSE_OUT (LT2_IMAGE_OWN_VOLUME + 5)
-#define LT2_IMAGE_BLUE_NOISE (LT2_IMAGE_OWN_VOLUME + 6)
-#define LT2_IMAGE_SKY_MIP 88
-#define LT2_IMAGE_SKY_TRANSMITTANCE 104
-#define LT2_IMAGE_SKY_MULTISCATTER 105
-#define LT2_IMAGE_SKY_VIEW 106
-#define LT2_IMAGE_SKY_CLOUDS 107
-#define LT2_IMAGE_SKY_CELESTIAL 108
-#define LT2_IMAGE_SKY_SCENERY 109
-#define LT2_IMAGE_SKY_ENV_RAW 110
-#define LT2_IMAGE_SKY_CLOUD_NOISE 111
-#define LT2_IMAGE_SKY_CLOUDS_HIST 112
-#define LT2_IMAGE_SURFACE_SIM 114
-#define LT2_IMAGE_WATER_SIM 115
-#define LT2_IMAGES 116
-#define LT2_BUFFER_FRAME 0
-#define LT2_BUFFER_OWN_VIS 1
-#define LT2_BUFFER_OWN_STILL 3
-#define LT2_BUFFER_OWN_LIGHTS 6
-#define LT2_BUFFER_OWN_DIRECT 9
-#define LT2_BUFFER_OWN_MOVERS 12
-#define LT2_BUFFER_OWN_REFLECT 14
-#define LT2_BUFFER_OWN_EFFECTS 16
-#define LT2_BUFFER_EXPOSURE 20
-#define LT2_BUFFER_VOL_EFFECTS 24
-#define LT2_BUFFER_SKY_ATMO 25
-#define LT2_BUFFER_BLOOD_DECALS 26
-#define LT2_BUFFER_PBR_MATERIALS 27
-#define LT2_BUFFERS 28
-
-// (xgpu_vulkan_lt2.h's LT2_VIEW_*, LT2_VIS_*, LT2_LANE_*)
-#define LT2_VIEW_NONE 0
-#define LT2_VIEW_VIS 1
-#define LT2_VIEW_STILL 2
-#define LT2_VIEW_DIRECT 3
-#define LT2_VIEW_MOVERS 4
-#define LT2_VIEW_REFLECT 5
-#define LT2_VIEW_LIGHTS 6
-#define LT2_VIEW_VOLUME 7
-#define LT2_VIEW_UPSAMPLE 8
-#define LT2_VIEW_POSE 9
-#define LT2_VIS_NONE 0xffffffffu
-#define LT2_VIS_KIND_NONE 0u
-#define LT2_VIS_KIND_STRUCTURE 1u
-#define LT2_VIS_KIND_STILL 2u
-#define LT2_VIS_KIND_MOVING 3u
-#define LT2_VIS_KIND_FIRST_PERSON 4u
-#define LT2_LANE_VIS 0
-#define LT2_LANE_STILL 1
-#define LT2_LANE_LIGHTS 2
-#define LT2_LANE_DIRECT 3
-#define LT2_LANE_MOVERS 4
-#define LT2_LANE_REFLECT 5
-#define LT2_LANE_EFFECTS 6
-#define LT2_LANE_VOLUME 7
-#define LT2_LANES 8
 
 // ---------- set 0: lt2's own
 // the frame's uniforms (xgpu_vulkan_lt2.h's struct xgpu_vulkan_lt2_common)

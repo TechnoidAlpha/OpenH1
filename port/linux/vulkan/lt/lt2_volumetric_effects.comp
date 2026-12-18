@@ -350,6 +350,18 @@ bool vol_capsule_hits_cone(vec3 cam_pos, vec3 tile_dir, float tan_tile, float se
     return g_min <= r_cap * sec_tile;
 }
 
+// Decode opaque linear surface distance from LT2_IMAGE_FULL_INPUTS (words.z == 0u is the exact
+// sky sentinel in both PT-Native and Hybrid LT2 layouts).
+float vol_decode_depth(uvec4 words, out bool fp)
+{
+    bool has_surface = words.z != 0u;
+    fp = has_surface && lt2_first_person(words.w);
+    float d = has_surface ? (fp ? 0.28 : uintBitsToFloat(words.z)) : 1.0e6;
+    if (isnan(d) || isinf(d) || !(d > 0.0))
+        d = 1.0e6;
+    return min(d, 1.0e6);
+}
+
 void main()
 {
     uint total_count = min(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[0], VOL_EFFECTS_MAX);
@@ -366,6 +378,8 @@ void main()
     // Pre-fetch per-pixel opaque scene depth from LT2_IMAGE_FULL_INPUTS (seabed/floor/walls,
     // NOT transparent water surfaces) so Stage 0 can reject effects strictly behind the entire
     // 8x8 tile's farthest surface (major c40 indoor + underwater seabed occlusion win).
+    bool upscaled = (own.params.x & 2u) != 0u;
+    vec2 jitter_ndc = upscaled ? uintBitsToFloat(own.params.yz) : vec2(0.0);
     ivec2 pixel = vp_origin + ivec2(gl_GlobalInvocationID.xy);
     bool in_vp = (pixel.x < own.corners.z && pixel.y < own.corners.w);
     vec2 uv = (vec2(pixel - vp_origin) + 0.5) / vp_size;
@@ -375,19 +389,74 @@ void main()
     {
         ivec2 in_min = own.inputs_rect.xy;
         ivec2 in_max = max(own.inputs_rect.zw - 1, in_min);
-        vec2 in_size = vec2(max(own.inputs_rect.zw - own.inputs_rect.xy, ivec2(1)));
-        ivec2 in_px = clamp(ivec2(vec2(in_min) + uv * in_size), in_min, in_max);
-        uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, in_px);
-        // LT2_IMAGE_FULL_INPUTS aliases WF_IMG_DI_SURF in Wave 64 PT-Native G-Buffer mode,
-        // where words.y packs roughness & oct8 normal (bit 10 = LT2_INPUT_PRESENT is bit 3 of
-        // rough8!). In both PT-Native and Hybrid LT2 layouts, words.z == 0u is the exact sky
-        // sentinel (matching lt2_volumetric_blasts.comp, lt2_weather_precip.comp, lt2_glass.comp).
-        bool has_surface = words.z != 0u;
-        is_fp = has_surface && lt2_first_person(words.w);
-        t_surf = has_surface ? (is_fp ? 0.28 : uintBitsToFloat(words.z)) : 1.0e6;
-        if (isnan(t_surf) || isinf(t_surf) || !(t_surf > 0.0))
-            t_surf = 1.0e6;
-        t_surf = min(t_surf, 1.0e6);
+        if (!upscaled)
+        {
+            // Native 1:1 (render_size == output_size): exact single texel fetch.
+            ivec2 in_px = clamp(in_min + (pixel - vp_origin), in_min, in_max);
+            t_surf = vol_decode_depth(lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, in_px), is_fp);
+        }
+        else
+        {
+            // Upscaled output (e.g. 4K post-RR/FSR over render-res jittered LT2_IMAGE_FULL_INPUTS):
+            // shift into the jittered render-res pixel grid (matching post-RR water/glass) and
+            // evaluate the 2x2 bilinear footprint so continuous slopes interpolate smoothly while
+            // silhouette discontinuities select the majority-coverage foreground/background cluster
+            // without frame-to-frame shimmer, bleed-through, or premature clipping.
+            vec2 in_size = vec2(max(own.inputs_rect.zw - own.inputs_rect.xy, ivec2(1)));
+            vec2 jitter_px = 0.5 * jitter_ndc * in_size;
+            vec2 inputs_f = vec2(in_min) + uv * in_size + jitter_px;
+            ivec2 base = clamp(ivec2(floor(inputs_f - 0.5)), in_min, in_max);
+            ivec2 p00 = base;
+            ivec2 p10 = min(base + ivec2(1, 0), in_max);
+            ivec2 p01 = min(base + ivec2(0, 1), in_max);
+            ivec2 p11 = min(base + ivec2(1, 1), in_max);
+            vec2 f = clamp(inputs_f - (vec2(base) + 0.5), vec2(0.0), vec2(1.0));
+            float w00 = (1.0 - f.x) * (1.0 - f.y);
+            float w10 = f.x * (1.0 - f.y);
+            float w01 = (1.0 - f.x) * f.y;
+            float w11 = f.x * f.y;
+
+            bool fp00, fp10, fp01, fp11;
+            float t00 = vol_decode_depth(lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, p00), fp00);
+            float t10 = vol_decode_depth(lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, p10), fp10);
+            float t01 = vol_decode_depth(lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, p01), fp01);
+            float t11 = vol_decode_depth(lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, p11), fp11);
+
+            float t_min = min(min(t00, t10), min(t01, t11));
+            float t_max = max(max(t00, t10), max(t01, t11));
+            bool any_fp = fp00 || fp10 || fp01 || fp11;
+            bool all_fp = fp00 && fp10 && fp01 && fp11;
+            if (!any_fp && (t_max - t_min) <= 0.15 * t_min + 0.05)
+            {
+                t_surf = t00 * w00 + t10 * w10 + t01 * w01 + t11 * w11;
+                is_fp = false;
+            }
+            else if (all_fp)
+            {
+                t_surf = 0.28;
+                is_fp = true;
+            }
+            else
+            {
+                float fg_thresh = t_min + 0.15 * t_min + 0.05;
+                float w_fg = 0.0, t_fg_sum = 0.0, fp_w = 0.0;
+                float w_bg = 0.0, t_bg_sum = 0.0;
+                if (t00 <= fg_thresh) { w_fg += w00; t_fg_sum += t00 * w00; if (fp00) fp_w += w00; } else { w_bg += w00; t_bg_sum += t00 * w00; }
+                if (t10 <= fg_thresh) { w_fg += w10; t_fg_sum += t10 * w10; if (fp10) fp_w += w10; } else { w_bg += w10; t_bg_sum += t10 * w10; }
+                if (t01 <= fg_thresh) { w_fg += w01; t_fg_sum += t01 * w01; if (fp01) fp_w += w01; } else { w_bg += w01; t_bg_sum += t01 * w01; }
+                if (t11 <= fg_thresh) { w_fg += w11; t_fg_sum += t11 * w11; if (fp11) fp_w += w11; } else { w_bg += w11; t_bg_sum += t11 * w11; }
+                if (w_fg >= 0.5)
+                {
+                    t_surf = t_fg_sum / w_fg;
+                    is_fp = (fp_w >= 0.5 * w_fg);
+                }
+                else
+                {
+                    t_surf = w_bg > 1.0e-5 ? (t_bg_sum / w_bg) : t_min;
+                    is_fp = false;
+                }
+            }
+        }
     }
 
     // =========================================================================
@@ -402,10 +471,10 @@ void main()
         vec2 uv01 = (vec2(group_origin - vp_origin) + vec2(-1.0, 9.0)) / vp_size;
         vec2 uv11 = (vec2(group_origin - vp_origin) + vec2(9.0, 9.0)) / vp_size;
 
-        vec3 r00 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv00 * 2.0 - 1.0, 1.0));
-        vec3 r10 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv10 * 2.0 - 1.0, 1.0));
-        vec3 r01 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv01 * 2.0 - 1.0, 1.0));
-        vec3 r11 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv11 * 2.0 - 1.0, 1.0));
+        vec3 r00 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv00 * 2.0 - 1.0 + jitter_ndc, 1.0));
+        vec3 r10 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv10 * 2.0 - 1.0 + jitter_ndc, 1.0));
+        vec3 r01 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv01 * 2.0 - 1.0 + jitter_ndc, 1.0));
+        vec3 r11 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv11 * 2.0 - 1.0 + jitter_ndc, 1.0));
 
         vec3 tdir = normalize(r00 + r10 + r01 + r11);
         float cos_t = max(min(min(dot(tdir, r00), dot(tdir, r10)),
@@ -511,7 +580,7 @@ void main()
     if (!in_vp)
         return;
 
-    vec2 screen = uv * 2.0 - 1.0;
+    vec2 screen = uv * 2.0 - 1.0 + jitter_ndc;
     vec3 ray_dir = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen, 1.0));
 
     vec3 accum_rgb = vec3(0.0);

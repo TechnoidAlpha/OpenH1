@@ -466,7 +466,7 @@ static int lt2_ser_ensure(void)
 	uint8_t handles[8 * 64];
 	void *sbt_mapped = NULL, *ind_mapped = NULL;
 	uint32_t init_cmd[4] = { 0u, 1u, 1u, 0u };
-	const char *env_split_sbt, *env_no_inline_mb;
+	const struct pt_config *cfg;
 	int want_split_sbt, have_split_sbt = 0, have_b2_sbt = 0;
 
 	if (lt2.ser_ready)
@@ -477,10 +477,9 @@ static int lt2_ser_ensure(void)
 	ser_split_sbt_ready = 0;
 	ser_b2_sbt_ready = 0;
 	ser_pipeline_di_unified = 0;
-	env_split_sbt = getenv("HALO_PT_SER_SPLIT_SBT");
-	env_no_inline_mb = getenv("HALO_PT_SER_NO_INLINE_MB");
-	want_split_sbt = !(env_split_sbt && !strcmp(env_split_sbt, "0"));
-	ser_no_inline_mb_on = (env_no_inline_mb && strcmp(env_no_inline_mb, "1") == 0);
+	cfg = pt_config_get();
+	want_split_sbt = cfg->ser_split_sbt;
+	ser_no_inline_mb_on = cfg->ser_no_inline_mb;
 	xgpu_vulkan_rt_pipeline_properties(&handle_size, &base_align, &handle_align);
 	if (!handle_size || !base_align || !handle_align || handle_size > 64u)
 		return 0;
@@ -1751,16 +1750,9 @@ static void pt_sun_vis_capture(struct xgpu_vulkan_lt2_frame *frame)
  * AMD RDNA Wave32 when Hardware SER DI-unified is inactive (HALO_PT_AMD_INLINE_DI_VIS=1/0). */
 static int pt_amd_inline_di_vis_enabled(void)
 {
-	static unsigned gen;
-	static int cached = -1;
+	int override = pt_config_get()->amd_inline_di_vis;
 
-	if (xgpu_vulkan_lt2_settings_fresh(&gen) || cached < 0)
-	{
-		const char *env = getenv("HALO_PT_AMD_INLINE_DI_VIS");
-
-		cached = (env && *env) ? (strcmp(env, "0") != 0) : xgpu_vulkan_prefer_wave32();
-	}
-	return cached;
+	return override >= 0 ? override : xgpu_vulkan_prefer_wave32();
 }
 
 /* Evaluate direct candidates across the frame, then process horizontal
@@ -1848,19 +1840,10 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 	if (!stripe_h)
 		return 0;
 	{
-		static int env_fused = -1;
-		static unsigned env_seen;
-		const char *hl = getenv("HALO_LT2_HIGHLIGHT_VIEW");
-		int hl_view = hl ? atoi(hl) : 0;
+		const struct pt_config *cfg = pt_config_get();
 
-		if (xgpu_vulkan_lt2_settings_fresh(&env_seen))
-		{
-			const char *v = getenv("HALO_PT_FUSED_COMPOSE");
-
-			env_fused = (!v || !*v || strcmp(v, "0") != 0) ? 1 : 0;
-		}
-		if (env_fused && pt.compose_into && xgpu_vulkan_image_storage(pt.compose_into) &&
-			frame->scale == 1 && !hl_view)
+		if (cfg->fused_compose && pt.compose_into && xgpu_vulkan_image_storage(pt.compose_into) &&
+			frame->scale == 1 && !cfg->highlight_view)
 		{
 			const struct xgpu_vulkan_image_description *cd = xgpu_vulkan_image_description(pt.compose_into);
 
@@ -2097,11 +2080,11 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 		(use_quad_di ? 16777216u : 0u) | (pt_decal_light ? PT_FLAG_DECAL_LIGHT : 0u);
 	{
 		struct xgpu_vulkan_capabilities tier_caps;
-		const char *tier_env = getenv("HALO_PT_INTEGRATED_TIER");
+		int tier_override = pt_config_get()->integrated_tier;
 		int integrated_tier;
 
 		xgpu_vulkan_capabilities(&tier_caps);
-		integrated_tier = tier_env ? (atoi(tier_env) != 0) : !tier_caps.pt_recommended;
+		integrated_tier = tier_override >= 0 ? tier_override : !tier_caps.pt_recommended;
 		if (integrated_tier)
 			wf.seed[3] |= PT_FLAG_INTEGRATED_TIER;
 	}

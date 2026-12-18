@@ -1510,18 +1510,16 @@ static double lt2_bake_done(void)
 
 /* whether lt2's light is whole again for a hold to let go: drawn whole
 LT2_BAKE_HOLD_WHOLE_FRAMES frames in a row since the last frame it left
-its lanes out of (none: at once), and lane H's reflection scales made for
-the bake shown, so that the level comes up with its light and its
-reflections' scales, not the sky over an empty world for a frame (a hold's
-frame, whose light lt2 left out: the game shows the frame it drew before
-asking) or a reflections' change a few frames in. Waited for at most
-LT2_BAKE_HOLD_LIGHT_SECONDS, said in the log (lt2 drawing nothing) */
+its lanes out of (none: at once), so that the level comes up with its
+light, not the sky over an empty world for a frame (a hold's frame, whose
+light lt2 left out: the game shows the frame it drew before asking).
+Waited for at most LT2_BAKE_HOLD_LIGHT_SECONDS, said in the log (lt2
+drawing nothing) */
 static int lt2_bake_hold_light(uint64_t now)
 {
 	uint32_t needed = bake.sources_only ? 1u : LT2_BAKE_HOLD_WHOLE_FRAMES;
-	int reflect_ok = bake.sources_only || !xgpu_vulkan_lt2_reflect_scale_pending();
 
-	if (xgpu_vulkan_lt2_whole_frames() >= needed && reflect_ok)
+	if (xgpu_vulkan_lt2_whole_frames() >= needed)
 	{
 		bake.light_waited = 0;
 		return 1;
@@ -1531,10 +1529,7 @@ static int lt2_bake_hold_light(uint64_t now)
 	if ((double)(now - bake.light_waited) * 1.0e-9 < LT2_BAKE_HOLD_LIGHT_SECONDS)
 		return 0;
 	host_logf(HOST_LOG_WARN, "vulkan: lt2 bake: the light not whole after %.0f s of letting the hold go (%u frames "
-		"drawn whole, the reflections' scales %s): let go", LT2_BAKE_HOLD_LIGHT_SECONDS,
-		xgpu_vulkan_lt2_whole_frames(),
-		bake.sources_only ? "skipped (source-lit PT)" :
-		(xgpu_vulkan_lt2_reflect_scale_pending() ? "still being made" : "made"));
+		"drawn whole): let go", LT2_BAKE_HOLD_LIGHT_SECONDS, xgpu_vulkan_lt2_whole_frames());
 	bake.light_waited = 0;
 	return 1;
 }
