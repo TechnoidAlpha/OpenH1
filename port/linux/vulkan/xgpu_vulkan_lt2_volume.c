@@ -1233,15 +1233,13 @@ int xgpu_vulkan_lt2_fog_sim_step(struct xgpu_vulkan_lt2_frame *frame)
 		return 0;
 	}
 
-	/* Allocate double-buffered 512x513 RGBA16F 3D fluid atlas with async-compute sharing hint. */
+	/* Allocate double-buffered 512x513 RGBA16F 3D fluid atlas (EXCLUSIVE: never read on vk.async_queue). */
 	if (!volume.fog_sim[0] || !volume.fog_sim[1])
 	{
-		xgpu_vulkan_image_async_hint(1);
 		volume.fog_sim[0] = xgpu_vulkan_lt2_image(volume.fog_sim[0], XGPU_VULKAN_FORMAT_RGBA16F,
 			FOG_SIM_ATLAS_W, FOG_SIM_TEX_H);
 		volume.fog_sim[1] = xgpu_vulkan_lt2_image(volume.fog_sim[1], XGPU_VULKAN_FORMAT_RGBA16F,
 			FOG_SIM_ATLAS_W, FOG_SIM_TEX_H);
-		xgpu_vulkan_image_async_hint(0);
 		volume.fog_sim_valid = 0;
 	}
 	if (!volume.fog_sim_injectors)
@@ -2039,12 +2037,10 @@ int xgpu_vulkan_lt2_surface_sim_step(struct xgpu_vulkan_lt2_frame *frame)
 	{
 		if (!volume.surface_sim[0] || !volume.surface_sim[1])
 		{
-			xgpu_vulkan_image_async_hint(1);
 			volume.surface_sim[0] = xgpu_vulkan_lt2_image(volume.surface_sim[0], XGPU_VULKAN_FORMAT_RGBA16F,
 				SURFACE_SIM_N, SURFACE_SIM_TEX_H);
 			volume.surface_sim[1] = xgpu_vulkan_lt2_image(volume.surface_sim[1], XGPU_VULKAN_FORMAT_RGBA16F,
 				SURFACE_SIM_N, SURFACE_SIM_TEX_H);
-			xgpu_vulkan_image_async_hint(0);
 			volume.surface_sim_valid = 0;
 		}
 		if (volume.surface_sim[0] && volume.surface_sim[1])
@@ -2123,12 +2119,10 @@ int xgpu_vulkan_lt2_surface_sim_step(struct xgpu_vulkan_lt2_frame *frame)
 	{
 		if (!volume.water_sim[0] || !volume.water_sim[1])
 		{
-			xgpu_vulkan_image_async_hint(1);
 			volume.water_sim[0] = xgpu_vulkan_lt2_image(volume.water_sim[0], XGPU_VULKAN_FORMAT_RGBA16F,
 				SURFACE_SIM_N, SURFACE_SIM_TEX_H);
 			volume.water_sim[1] = xgpu_vulkan_lt2_image(volume.water_sim[1], XGPU_VULKAN_FORMAT_RGBA16F,
 				SURFACE_SIM_N, SURFACE_SIM_TEX_H);
-			xgpu_vulkan_image_async_hint(0);
 			volume.water_sim_valid = 0;
 		}
 		if (volume.water_sim[0] && volume.water_sim[1])

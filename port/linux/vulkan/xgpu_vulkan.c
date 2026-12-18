@@ -1184,6 +1184,7 @@ struct garbage
 {
 	int kind;
 	uint64_t serial;
+	uint64_t async_serial;
 	VkImage image;
 	VkImageView view;
 	VkBuffer buffer;
@@ -1395,6 +1396,8 @@ static struct
 	VkCommandPool async_pools[SLOTS];
 	VkCommandBuffer async_cmds[SLOTS];
 	uint64_t async_serials[SLOTS];
+	/* graphics serial at which each async slot was submitted (for per-fence async waits) */
+	uint64_t async_graphics_serials[SLOTS];
 	uint32_t async_slot;
 	/* pending async timeline wait attached to the next graphics queue submit */
 	uint64_t async_wait_serial;
@@ -2653,6 +2656,36 @@ int xgpu_vulkan_fence_ready(uint64_t fence)
 
 /* ---------- garbage */
 
+/* latest async compute timeline value observed completed (non-blocking poll) */
+static uint64_t async_completed_serial(void)
+{
+	uint64_t value = vk.async_completed;
+
+	if (!vk.async_queue || vk.async_completed >= vk.async_serial ||
+		!vk.async_timeline || !vkGetSemaphoreCounterValue)
+		return vk.async_completed;
+	if (vkGetSemaphoreCounterValue(vk.device, vk.async_timeline, &value) == VK_SUCCESS &&
+		value > vk.async_completed)
+		vk.async_completed = value;
+	return vk.async_completed;
+}
+
+/* highest async compute serial submitted at or before graphics_serial (0 if none in flight) */
+static uint64_t async_serial_up_to(uint64_t graphics_serial)
+{
+	uint64_t needed = 0;
+	uint32_t index;
+
+	if (!vk.async_queue || vk.async_serial <= vk.async_completed)
+		return 0;
+	for (index = 0; index < SLOTS; index++)
+	{
+		if (vk.async_serials[index] > needed && vk.async_graphics_serials[index] <= graphics_serial)
+			needed = vk.async_serials[index];
+	}
+	return needed;
+}
+
 static void garbage_add(const struct garbage *item)
 {
 	if (vk.garbage_count == vk.garbage_capacity)
@@ -2665,7 +2698,9 @@ static void garbage_add(const struct garbage *item)
 		vk.garbage = grown;
 		vk.garbage_capacity = capacity;
 	}
-	vk.garbage[vk.garbage_count++] = *item;
+	vk.garbage[vk.garbage_count] = *item;
+	vk.garbage[vk.garbage_count].async_serial = vk.async_serial;
+	vk.garbage_count++;
 }
 
 static void garbage_free(struct garbage *item)
@@ -2689,11 +2724,12 @@ static void garbage_free(struct garbage *item)
 static void garbage_collect(void)
 {
 	uint64_t done = vk.completed;
+	uint64_t async_done = async_completed_serial();
 	uint32_t index = 0;
 
 	while (index < vk.garbage_count)
 	{
-		if (vk.garbage[index].serial <= done)
+		if (vk.garbage[index].serial <= done && vk.garbage[index].async_serial <= async_done)
 		{
 			garbage_free(&vk.garbage[index]);
 			vk.garbage[index] = vk.garbage[--vk.garbage_count];
@@ -12025,6 +12061,7 @@ uint64_t xgpu_vulkan_fence(void)
 /* the upload ring's bytes the done submissions read, free again */
 static void ring_reclaim(void)
 {
+	uint64_t async_done = async_completed_serial();
 	uint32_t index;
 
 	for (index = 0; index < SLOTS; index++)
@@ -12032,7 +12069,12 @@ static void ring_reclaim(void)
 		struct slot *slot = &vk.slots[index];
 
 		if (slot->serial && slot->serial <= vk.completed && slot->ring_end > vk.ring_free_from)
-			vk.ring_free_from = slot->ring_end;
+		{
+			uint64_t async_needed = async_serial_up_to(slot->serial);
+
+			if (!async_needed || async_needed <= async_done)
+				vk.ring_free_from = slot->ring_end;
+		}
 	}
 }
 
@@ -12049,6 +12091,7 @@ static void async_compute_destroy(void)
 			vk.async_pools[index] = VK_NULL_HANDLE;
 			vk.async_cmds[index] = VK_NULL_HANDLE;
 			vk.async_serials[index] = 0;
+			vk.async_graphics_serials[index] = 0;
 		}
 		if (vk.async_timeline && vkDestroySemaphore)
 			vkDestroySemaphore(vk.device, vk.async_timeline, NULL);
@@ -12223,6 +12266,8 @@ VkCommandBuffer xgpu_vulkan_async_compute_begin(void)
 	slot = vk.async_slot % SLOTS;
 	if (vk.async_serials[slot])
 		async_serial_wait(vk.async_serials[slot]);
+	vk.async_serials[slot] = 0;
+	vk.async_graphics_serials[slot] = 0;
 	if (!check(vkResetCommandPool(vk.device, vk.async_pools[slot], 0), "vkResetCommandPool(async)"))
 		return VK_NULL_HANDLE;
 	memset(&begin, 0, sizeof(begin));
@@ -12270,12 +12315,19 @@ uint64_t xgpu_vulkan_async_compute_submit(VkCommandBuffer cmd, uint64_t wait_gra
 	info.signalSemaphoreCount = 1;
 	info.pSignalSemaphores = &vk.async_timeline;
 	check(vkQueueSubmit(vk.async_queue, 1, &info, VK_NULL_HANDLE), "vkQueueSubmit(async)");
-	for (index = 0; index < SLOTS; index++)
 	{
-		if (vk.async_cmds[index] == cmd)
+		uint64_t g_serial = vk.recording ? vk.serial : (vk.serial > 1 ? vk.serial - 1 : 0);
+
+		if (wait_graphics_serial > g_serial)
+			g_serial = wait_graphics_serial;
+		for (index = 0; index < SLOTS; index++)
 		{
-			vk.async_serials[index] = serial;
-			break;
+			if (vk.async_cmds[index] == cmd)
+			{
+				vk.async_serials[index] = serial;
+				vk.async_graphics_serials[index] = g_serial;
+				break;
+			}
 		}
 	}
 	return serial;
@@ -12292,15 +12344,21 @@ void xgpu_vulkan_async_compute_wait_main(uint64_t async_serial, VkPipelineStageF
 	vk.async_wait_stage |= dst_stage;
 }
 
+/* Wait until graphics serial `fence` AND any async compute work submitted at or before
+ * `fence` have completed. Never drain newer in-flight async work from a later frame
+ * (calling vkQueueWaitIdle(vk.async_queue) here previously stalled frame N-1 retirement
+ * behind frame N's in-flight graphics + async work, causing a ~5.5 ms inter-frame bubble
+ * on AMD RADV). */
 void xgpu_vulkan_wait(uint64_t fence)
 {
+	uint64_t async_needed;
+
 	serial_wait(fence);
-	if (vk.async_queue && vk.async_serial > vk.async_completed && vkQueueWaitIdle)
-	{
-		check(vkQueueWaitIdle(vk.async_queue), "vkQueueWaitIdle(async)");
-		vk.async_completed = vk.async_serial;
-	}
+	async_needed = async_serial_up_to(fence);
+	if (async_needed)
+		async_serial_wait(async_needed);
 	ring_reclaim();
+	garbage_collect();
 }
 
 /* ---------- the window */
@@ -13767,41 +13825,65 @@ static uint64_t present(struct xgpu_vulkan_image *image, int frame, int how)
 			copied = image != frame_image;
 		}
 	}
-	/* Wave 57: Submit all recorded offscreen frame work (game passes, material pass,
-	 * Wavefront PT, DLSS-RR / FSR 4, tone/encode) BEFORE vkAcquireNextImageKHR so the GPU
-	 * starts executing immediately with zero WSI wait_semaphore stall; only the tiny final
-	 * swapchain blit / direct-encode submission waits on `acquired`. */
-	if (vk.recording)
+	/* (with FIFO a wait for the image, or in the present, is the display's
+	pacing, not the thread's work (xgpu_vulkan_pacing_display_blocking);
+	mailbox's and immediate's are not the display's) */
+	fifo = vk.present_mode == VK_PRESENT_MODE_FIFO_KHR || vk.present_mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+	/* Wave 57 / Wave 18A: Under FIFO (vsync) or <4 swapchain images, vkAcquireNextImageKHR
+	 * can block waiting on display scanout, so submit recorded offscreen work before acquire.
+	 * Under MAILBOX / IMMEDIATE with >=4 swapchain images, acquire is non-blocking and
+	 * coalescing the frame into a single submission avoids an extra vkQueueSubmit, command
+	 * pool reset, and full-pipeline ALL_COMMANDS barrier every frame (HALO_VULKAN_SPLIT_ACQUIRE
+	 * overrides: 1 always split, 0 never split). */
 	{
-		uint64_t reflex_id = (uint64_t)host_render_stream_frame_playing();
+		static int split_env = -2;
+		int split_acquire;
 
-		if (!reflex_id)
-			reflex_id = vk.frame + 1ull;
-		vk.reflex_frame_id = reflex_id;
-		vk.reflex_submit_oob = (how & PRESENT_GENERATED) != 0;
-		submit(VK_NULL_HANDLE, VK_NULL_HANDLE);
-		vk.reflex_submit_oob = 0;
+		if (split_env < -1)
+		{
+			const char *asked = getenv("HALO_VULKAN_SPLIT_ACQUIRE");
+
+			split_env = !asked || !*asked ? -1 : atoi(asked) > 0 ? 1 : 0;
+		}
+		split_acquire = split_env >= 0 ? split_env : (fifo || vk.swapchain_image_count < 4);
+		if (split_acquire && vk.recording)
+		{
+			uint64_t reflex_id = (uint64_t)host_render_stream_frame_playing();
+
+			if (!reflex_id)
+				reflex_id = vk.frame + 1ull;
+			vk.reflex_frame_id = reflex_id;
+			vk.reflex_submit_oob = (how & PRESENT_GENERATED) != 0;
+			submit(VK_NULL_HANDLE, VK_NULL_HANDLE);
+			vk.reflex_submit_oob = 0;
+			/* (the slot's semaphore free: the recording begun, which waits for the
+			slot's last submission) */
+			if (trace)
+				host_load_trace("vulkan.present.slot.begin", "");
+			commands = main_commands();
+			if (trace)
+				host_load_trace("vulkan.present.slot.end", "");
+			barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
+				VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+				VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
+		}
+		else
+		{
+			/* (the slot's semaphore free: the recording begun, which waits for the
+			slot's last submission) */
+			if (trace)
+				host_load_trace("vulkan.present.slot.begin", "");
+			commands = main_commands();
+			if (trace)
+				host_load_trace("vulkan.present.slot.end", "");
+		}
 	}
-	/* (the slot's semaphore free: the recording begun, which waits for the
-	slot's last submission) */
-	if (trace)
-		host_load_trace("vulkan.present.slot.begin", "");
-	commands = main_commands();
-	if (trace)
-		host_load_trace("vulkan.present.slot.end", "");
-	barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
-		VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-		VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
 	acquired = vk.acquired[vk.serial % SLOTS];
 	if (trace)
 		host_load_trace("vulkan.acquire.begin", "");
 	/* (in parts, never for good: a swapchain that gives no image for
 	seconds is noted, and display.low_latency's thread stops waiting for its
-	presents, which might be what holds it, xgpu_vulkan_pacing_silence. With
-	FIFO a wait for the image, or in the present, is the display's pacing,
-	not the thread's work (xgpu_vulkan_pacing_display_blocking); mailbox's
-	and immediate's are not the display's) */
-	fifo = vk.present_mode == VK_PRESENT_MODE_FIFO_KHR || vk.present_mode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+	presents, which might be what holds it, xgpu_vulkan_pacing_silence) */
 	if (fifo)
 		xgpu_vulkan_pacing_display_blocking(1);
 	{
@@ -16356,14 +16438,16 @@ static int physical_choose(const struct xgpu_vulkan_options *options)
 	vk.gpu_count = count;
 	vk.queue_family = families_chosen[chosen];
 	{
-		/* Wave 74: Enable async compute with scoped CONCURRENT sharing by default on AMD RDNA
-		   (dedicated ACE queues: 120 FPS on 8060S c40 FSR). On NVIDIA Ada, A/B benchmarks proved
+		/* Wave 74 / Wave 18A: Enable async compute with strictly scoped CONCURRENT sharing by
+		   default on AMD RDNA (dedicated ACE queues). On NVIDIA Ada, A/B benchmarks proved
 		   a second queue + CONCURRENT buffers slow DLSS-RR (+0.31 ms) and Wavefront PT (+0.45 ms)
-		   even when strictly scoped to air overlap, so keep NVIDIA opt-in (HALO_VK_ASYNC_COMPUTE=1). */
+		   even when strictly scoped to air overlap, so keep NVIDIA opt-in (HALO_VK_ASYNC_COMPUTE=1).
+		   HALO_VK_ASYNC_COMPUTE accepts "auto" (or unset = AMD default), "1" (force on), "0" (off). */
 		const char *async_env = getenv("HALO_VK_ASYNC_COMPUTE");
 		int is_amd = properties[chosen].vendorID == 0x1002u;
-		int async_enabled = options->create_device == NULL &&
-			(async_env ? (strcmp(async_env, "1") == 0) : is_amd);
+		int async_wanted = (!async_env || !*async_env || strcmp(async_env, "auto") == 0) ? is_amd :
+			(strcmp(async_env, "1") == 0);
+		int async_enabled = options->create_device == NULL && async_wanted;
 
 		vk.async_images_concurrent = async_enabled;
 		if (async_enabled && async_families[chosen] != UINT32_MAX &&
@@ -17274,6 +17358,7 @@ static int device_make(const struct xgpu_vulkan_options *options)
 				break;
 			}
 			vk.async_serials[async_idx] = 0;
+			vk.async_graphics_serials[async_idx] = 0;
 		}
 		if (async_ok)
 		{
