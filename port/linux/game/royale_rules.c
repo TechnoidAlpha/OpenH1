@@ -13,7 +13,10 @@ Royale's rules as a state machine of plain data (royale_rules.h):
   are ALIVE).
 - PLAY, then ENDGAME once settings->endgame_squads or fewer are alive.
 - RESULTS once one squad is left (or none: the last out wins), then OVER
-  after settings->results_ticks.
+  after settings->results_ticks. A game of one squad goes on, it has no one
+  to beat; with settings->draws (Glassed's) it ends once that squad is out,
+  the fire taking everything, no winner (royale_rules_none_left). A game of
+  no squads goes on.
 
 A lethal hit downs an ALIVE slot (its unit kept, crawling) instead of
 killing it (not with settings->no_downs: Glassed's); downed, it bleeds out over settings->bleed_out_ticks unless a
