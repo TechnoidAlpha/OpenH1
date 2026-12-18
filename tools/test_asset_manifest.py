@@ -41,9 +41,10 @@ EXPECTED_HUMAN_PROFILE_IDS = {0, 2, 3, 4, 5, 6, 7, 8}
 EXPECTED_BUCKET_NAMES = {
     0: "terrain",
     1: "vehicles_unsc",
-    2: "vehicles_cov",
-    3: "props_cov",
-    4: "actors_fp",
+    2: "vehicles_cov_light",
+    3: "vehicles_cov_heavy",
+    4: "props_cov",
+    5: "actors_fp",
 }
 
 EXPECTED_BAKE_MODES = {
@@ -373,9 +374,10 @@ def test_glsl_bucket_and_family_parity(manifest_data):
     assert glsl_buckets == {
         "TERRAIN": "0",
         "VEHICLES_UNSC": "1",
-        "VEHICLES_COV": "2",
-        "PROPS_COV": "3",
-        "ACTORS_FP": "4",
+        "VEHICLES_COV_LIGHT": "2",
+        "VEHICLES_COV_HEAVY": "3",
+        "PROPS_COV": "4",
+        "ACTORS_FP": "5",
     }
 
     c_fams = {

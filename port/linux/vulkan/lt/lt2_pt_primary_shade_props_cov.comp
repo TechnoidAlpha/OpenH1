@@ -1,8 +1,8 @@
 // LT2_PT_PRIMARY_SHADE_PROPS_COV.COMP
 //
-// Pillar #1A: Per-Family Indirect Material-Bucket Primary Compute Shade (Bucket 3: Covenant Scenery & Pickups).
+// Pillar #1A: Per-Family Indirect Material-Bucket Primary Compute Shade (Bucket 4: Covenant Scenery & Pickups).
 //
-// Dispatched via vkCmdDispatchIndirect (heavy_indirect.cmd[3]) strictly over 8x8 tiles queued by
+// Dispatched via vkCmdDispatchIndirect (heavy_indirect.cmd[4]) strictly over 8x8 tiles queued by
 // lt2_pt_primary_shade_fast.comp containing COV_SCENERY or PICKUPS pixels.
 // Compiles ONLY scenery_covenant.glsl and scenery_pickups.glsl (Covenant/UNSC vehicles, terrain,
 // rock, flora, actors, FP weapons, and material_relief.glsl are completely excluded for lean
@@ -20,7 +20,7 @@
 #define PBR_EVAL_NO_TERRAIN
 #define PBR_EVAL_NO_RELIEF
 #define MAX_HEAVY_TILES 262144u
-#define SHADE_BUCKET_INDEX 3u
+#define SHADE_BUCKET_INDEX 4u
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -53,7 +53,7 @@ layout(set = 0, binding = 10, std430) readonly buffer HeavyTileQueue
 } heavy_tiles;
 layout(set = 0, binding = 13, std430) readonly buffer HeavyDispatchIndirect
 {
-    uvec4 cmd[5]; // [k]: x = groupCountX (<= 65535), y = groupCountY, z = 1, w = total tile_count
+    uvec4 cmd[6]; // [k]: x = groupCountX (<= 65535), y = groupCountY, z = 1, w = total tile_count
 } heavy_indirect;
 layout(set = 0, binding = 14, std430) readonly buffer PbrMaterials
 {

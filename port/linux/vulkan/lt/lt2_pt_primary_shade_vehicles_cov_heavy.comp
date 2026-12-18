@@ -1,12 +1,12 @@
-// LT2_PT_PRIMARY_SHADE_VEHICLES_COV.COMP
+// LT2_PT_PRIMARY_SHADE_VEHICLES_COV_HEAVY.COMP
 //
-// Pillar #1A: Per-Family Indirect Material-Bucket Primary Compute Shade (Bucket 2: Covenant Vehicles).
+// Pillar #1A: Per-Family Indirect Material-Bucket Primary Compute Shade (Bucket 3: Heavy Covenant Vehicles).
 //
-// Dispatched via vkCmdDispatchIndirect (heavy_indirect.cmd[2]) strictly over 8x8 tiles queued by
-// lt2_pt_primary_shade_fast.comp containing GHOST, BANSHEE, WRAITH, SHADE, or SPIRIT pixels.
-// Compiles ONLY vehicle_ghost.glsl, vehicle_banshee.glsl, vehicle_wraith.glsl, and vehicle_shade.glsl
-// (Covenant scenery/pickups, UNSC vehicles, terrain, rock, flora, actors, FP weapons, and
-// material_relief.glsl are completely excluded for lean SPIR-V & high occupancy).
+// Dispatched via vkCmdDispatchIndirect (heavy_indirect.cmd[3]) strictly over 8x8 tiles queued by
+// lt2_pt_primary_shade_fast.comp containing WRAITH, SHADE, or SPIRIT pixels.
+// Compiles ONLY vehicle_wraith.glsl and vehicle_shade.glsl (light Covenant vehicles, Covenant
+// scenery/pickups, UNSC vehicles, terrain, rock, flora, actors, FP weapons, and material_relief.glsl
+// are completely excluded for lean SPIR-V & high occupancy).
 
 #version 460
 #extension GL_EXT_nonuniform_qualifier : require
@@ -16,11 +16,11 @@
 #define HIT_TEXTURES 1024u
 #define MATERIAL_NO_HITS
 #define MATERIAL_PT ((primary_u.counts.z & 1u) != 0u)
-#define SCENERY_DISPATCH_ONLY_VEHICLES_COV
+#define SCENERY_DISPATCH_ONLY_VEHICLES_COV_HEAVY
 #define PBR_EVAL_NO_TERRAIN
 #define PBR_EVAL_NO_RELIEF
 #define MAX_HEAVY_TILES 262144u
-#define SHADE_BUCKET_INDEX 2u
+#define SHADE_BUCKET_INDEX 3u
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -53,7 +53,7 @@ layout(set = 0, binding = 10, std430) readonly buffer HeavyTileQueue
 } heavy_tiles;
 layout(set = 0, binding = 13, std430) readonly buffer HeavyDispatchIndirect
 {
-    uvec4 cmd[5]; // [k]: x = groupCountX (<= 65535), y = groupCountY, z = 1, w = total tile_count
+    uvec4 cmd[6]; // [k]: x = groupCountX (<= 65535), y = groupCountY, z = 1, w = total tile_count
 } heavy_indirect;
 layout(set = 0, binding = 14, std430) readonly buffer PbrMaterials
 {

@@ -12,7 +12,7 @@ Contract encoded from docs/asset-handoff-spec.md:
   1. Retail-data-only: all bakes operate strictly over retail Halo CE shader tags & UVs.
   2. Track 4 bindless slot pool: host-managed range [640..1023] = 384 slots (2 slots per baked normal+ORM pair).
   3. Toksvig normal-variance roughness broadening across full mip chains for every load-time bake.
-  4. 2-Tier / 5-Bucket primary compute shade classification matching lt/scenery_dispatch.glsl.
+  4. 2-Tier / 6-Bucket primary compute shade classification matching lt/scenery_dispatch.glsl.
   5. Explicit LOD, parametric bone-attachment, transmissive-glass, and dynamic-emitter gates per study.
 
 Onboarding a new Astra study (Chief R9, Elites, Grunts, Flood, Spirit, Bumblebee):
@@ -78,12 +78,13 @@ Onboarding a new Astra study (Chief R9, Elites, Grunts, Flood, Spirit, Bumblebee
 /* Must match SCENERY_SHADE_BUCKET_* in port/linux/vulkan/lt/scenery_dispatch.glsl */
 enum xgpu_asset_shade_bucket
 {
-	XGPU_ASSET_BUCKET_TERRAIN       = 0u,
-	XGPU_ASSET_BUCKET_VEHICLES_UNSC = 1u,
-	XGPU_ASSET_BUCKET_VEHICLES_COV  = 2u,
-	XGPU_ASSET_BUCKET_PROPS_COV     = 3u,
-	XGPU_ASSET_BUCKET_ACTORS_FP     = 4u,
-	XGPU_ASSET_BUCKET_COUNT         = 5u,
+	XGPU_ASSET_BUCKET_TERRAIN            = 0u,
+	XGPU_ASSET_BUCKET_VEHICLES_UNSC      = 1u,
+	XGPU_ASSET_BUCKET_VEHICLES_COV_LIGHT = 2u,
+	XGPU_ASSET_BUCKET_VEHICLES_COV_HEAVY = 3u,
+	XGPU_ASSET_BUCKET_PROPS_COV          = 4u,
+	XGPU_ASSET_BUCKET_ACTORS_FP          = 5u,
+	XGPU_ASSET_BUCKET_COUNT              = 6u,
 };
 
 enum xgpu_asset_bake_mode
@@ -354,7 +355,7 @@ struct xgpu_asset_study_manifest
 	const char *asset_slug;       /* Handoff slug (build/handoff/<asset-slug>/) */
 	const char *study_name;       /* Canonical Astra study & revision label */
 	uint32_t scenery_family;      /* XGPU_SCENERY_FAMILY_* (1..23) */
-	uint32_t shade_bucket;        /* enum xgpu_asset_shade_bucket (0..4) */
+	uint32_t shade_bucket;        /* enum xgpu_asset_shade_bucket (0..5) */
 	uint32_t bake_mode;           /* enum xgpu_asset_bake_mode */
 	uint32_t flags;               /* Bitmask of XGPU_ASSET_FLAG_* */
 	uint32_t bake_slots_reserved; /* Track 4 bindless slots reserved (2 per baked normal+ORM map) */
@@ -394,12 +395,12 @@ static const struct xgpu_asset_study_manifest xgpu_asset_study_manifest[] = {
 		XGPU_ASSET_FLAG_GEOMETRY_REFINED | XGPU_ASSET_FLAG_MULTI_LOD,
 		0u
 	},
-	/* Covenant Vehicles (bucket: vehicles_cov) */
+	/* Covenant Vehicles (buckets: vehicles_cov_light, vehicles_cov_heavy) */
 	{
 		"ghost-r7",
 		"Ghost R7",
 		XGPU_SCENERY_FAMILY_GHOST,
-		XGPU_ASSET_BUCKET_VEHICLES_COV,
+		XGPU_ASSET_BUCKET_VEHICLES_COV_LIGHT,
 		XGPU_ASSET_BAKE_PROCEDURAL_3D,
 		XGPU_ASSET_FLAG_GEOMETRY_REFINED | XGPU_ASSET_FLAG_MULTI_LOD,
 		0u
@@ -408,7 +409,7 @@ static const struct xgpu_asset_study_manifest xgpu_asset_study_manifest[] = {
 		"banshee-r3",
 		"Banshee R3",
 		XGPU_SCENERY_FAMILY_BANSHEE,
-		XGPU_ASSET_BUCKET_VEHICLES_COV,
+		XGPU_ASSET_BUCKET_VEHICLES_COV_LIGHT,
 		XGPU_ASSET_BAKE_PROCEDURAL_3D,
 		XGPU_ASSET_FLAG_GEOMETRY_REFINED | XGPU_ASSET_FLAG_MULTI_LOD,
 		0u
@@ -417,7 +418,7 @@ static const struct xgpu_asset_study_manifest xgpu_asset_study_manifest[] = {
 		"wraith-r4",
 		"Wraith R4",
 		XGPU_SCENERY_FAMILY_WRAITH,
-		XGPU_ASSET_BUCKET_VEHICLES_COV,
+		XGPU_ASSET_BUCKET_VEHICLES_COV_HEAVY,
 		XGPU_ASSET_BAKE_PROCEDURAL_3D,
 		XGPU_ASSET_FLAG_GEOMETRY_REFINED | XGPU_ASSET_FLAG_MULTI_LOD,
 		0u
@@ -426,7 +427,7 @@ static const struct xgpu_asset_study_manifest xgpu_asset_study_manifest[] = {
 		"shade-r5",
 		"Shade R5",
 		XGPU_SCENERY_FAMILY_SHADE,
-		XGPU_ASSET_BUCKET_VEHICLES_COV,
+		XGPU_ASSET_BUCKET_VEHICLES_COV_HEAVY,
 		XGPU_ASSET_BAKE_PROCEDURAL_3D,
 		XGPU_ASSET_FLAG_GEOMETRY_REFINED | XGPU_ASSET_FLAG_MULTI_LOD,
 		0u
@@ -559,11 +560,12 @@ static inline uint32_t xgpu_asset_manifest_family_bucket(uint32_t scenery_family
 		scenery_family == XGPU_SCENERY_FAMILY_BUMBLEBEE)
 		return (uint32_t)XGPU_ASSET_BUCKET_VEHICLES_UNSC;
 	if (scenery_family == XGPU_SCENERY_FAMILY_GHOST ||
-		scenery_family == XGPU_SCENERY_FAMILY_BANSHEE ||
-		scenery_family == XGPU_SCENERY_FAMILY_WRAITH ||
+		scenery_family == XGPU_SCENERY_FAMILY_BANSHEE)
+		return (uint32_t)XGPU_ASSET_BUCKET_VEHICLES_COV_LIGHT;
+	if (scenery_family == XGPU_SCENERY_FAMILY_WRAITH ||
 		scenery_family == XGPU_SCENERY_FAMILY_SHADE ||
 		scenery_family == XGPU_SCENERY_FAMILY_SPIRIT)
-		return (uint32_t)XGPU_ASSET_BUCKET_VEHICLES_COV;
+		return (uint32_t)XGPU_ASSET_BUCKET_VEHICLES_COV_HEAVY;
 	if (scenery_family == XGPU_SCENERY_FAMILY_COV_SCENERY ||
 		scenery_family == XGPU_SCENERY_FAMILY_PICKUPS)
 		return (uint32_t)XGPU_ASSET_BUCKET_PROPS_COV;
@@ -574,12 +576,13 @@ static inline const char *xgpu_asset_manifest_bucket_name(uint32_t bucket)
 {
 	switch (bucket)
 	{
-	case XGPU_ASSET_BUCKET_TERRAIN:       return "terrain";
-	case XGPU_ASSET_BUCKET_VEHICLES_UNSC: return "vehicles_unsc";
-	case XGPU_ASSET_BUCKET_VEHICLES_COV:  return "vehicles_cov";
-	case XGPU_ASSET_BUCKET_PROPS_COV:     return "props_cov";
-	case XGPU_ASSET_BUCKET_ACTORS_FP:     return "actors_fp";
-	default:                              return "unknown";
+	case XGPU_ASSET_BUCKET_TERRAIN:            return "terrain";
+	case XGPU_ASSET_BUCKET_VEHICLES_UNSC:      return "vehicles_unsc";
+	case XGPU_ASSET_BUCKET_VEHICLES_COV_LIGHT: return "vehicles_cov_light";
+	case XGPU_ASSET_BUCKET_VEHICLES_COV_HEAVY: return "vehicles_cov_heavy";
+	case XGPU_ASSET_BUCKET_PROPS_COV:          return "props_cov";
+	case XGPU_ASSET_BUCKET_ACTORS_FP:          return "actors_fp";
+	default:                                   return "unknown";
 	}
 }
 

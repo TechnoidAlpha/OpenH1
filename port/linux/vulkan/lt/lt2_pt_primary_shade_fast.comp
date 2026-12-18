@@ -9,12 +9,13 @@
 // For each 8x8 tile:
 //   - Plain pixels (SCENERY_SHADE_BUCKET_FAST: non-FP, astra_fam == 0, no PBR_MAT_HAS_RELIEF / PBR_MAT_RUBBER_METAL)
 //     are shaded immediately in this high-occupancy fast pass.
-//   - Heavy pixels set their bucket bit in shared s_heavy_mask (5-bit mask):
+//   - Heavy pixels set their bucket bit in shared s_heavy_mask (6-bit mask):
 //       bit 0 -> Bucket 0 (lt2_pt_primary_shade_terrain.comp: TERRAIN/CLIFF/ROCK/FLORA)
 //       bit 1 -> Bucket 1 (lt2_pt_primary_shade_vehicles_unsc.comp: WARTHOG/PELICAN/SCORPION/BUMBLEBEE)
-//       bit 2 -> Bucket 2 (lt2_pt_primary_shade_vehicles_cov.comp: GHOST/BANSHEE/WRAITH/SHADE/SPIRIT)
-//       bit 3 -> Bucket 3 (lt2_pt_primary_shade_props_cov.comp: COV_SCENERY/PICKUPS)
-//       bit 4 -> Bucket 4 (lt2_pt_primary_shade_actors.comp: FP/actors/relief/catch-all)
+//       bit 2 -> Bucket 2 (lt2_pt_primary_shade_vehicles_cov_light.comp: GHOST/BANSHEE)
+//       bit 3 -> Bucket 3 (lt2_pt_primary_shade_vehicles_cov_heavy.comp: WRAITH/SHADE/SPIRIT)
+//       bit 4 -> Bucket 4 (lt2_pt_primary_shade_props_cov.comp: COV_SCENERY/PICKUPS)
+//       bit 5 -> Bucket 5 (lt2_pt_primary_shade_actors.comp: FP/actors/relief/catch-all)
 //   - Lane 0 appends the packed tile coord (wg.x | (wg.y << 16)) to each active bucket's
 //     slice of HeavyTileQueue and monotonically updates HeavyDispatchIndirect.cmd[k].
 
@@ -60,7 +61,7 @@ layout(set = 0, binding = 10, std430) writeonly buffer HeavyTileQueue
 } heavy_tiles;
 layout(set = 0, binding = 13, std430) buffer HeavyDispatchIndirect
 {
-    uvec4 cmd[5]; // [k]: x = groupCountX (<= 65535), y = groupCountY, z = 1, w = total tile_count
+    uvec4 cmd[6]; // [k]: x = groupCountX (<= 65535), y = groupCountY, z = 1, w = total tile_count
 } heavy_indirect;
 layout(set = 0, binding = 14, std430) readonly buffer PbrMaterials
 {
@@ -177,7 +178,7 @@ void main()
     if (gl_LocalInvocationIndex == 0u && s_heavy_mask != 0u)
     {
         uint packed_wg = (wg.x & 0xFFFFu) | (wg.y << 16u);
-        for (uint k = 0u; k < 5u; k++)
+        for (uint k = 0u; k < 6u; k++)
         {
             if ((s_heavy_mask & (1u << k)) != 0u)
             {
