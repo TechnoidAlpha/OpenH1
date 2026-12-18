@@ -39,7 +39,7 @@ HALO_GLASSED_DOOR_TEST=<second> (a test's, the host's): from that match
 second, each player on the ground in turn (slot order, 15 seconds apart) is
 walked into the first sealed door from outside its west side, a second at
 each spot: 2 outside, 0.5 outside, 0.4 inside (pushed out), then left 2.5
-outside. Each machine logs its own players' line as it shows and goes.
+outside (a player not on the ground at their turn: the walks wait a second). Each machine logs its own players' line as it shows and goes.
 */
 
 #include "cseries.h"
@@ -444,11 +444,17 @@ static void royale_map_door_test(void)
 
 		if ((short)DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.datum_index) != turn)
 			continue;
+		/* (a player not on the ground at their turn's start: the walks wait a
+		second, theirs and the later players') */
 		if (player->unit_index == NONE || royale_player_state(iterator.datum_index) != ROYALE_PLAYER_ALIVE ||
 			!royale_insertion_on_ground(iterator.datum_index))
 		{
 			if (step == 0)
-				platform_log("royale door test: t%ld player %d not on the ground: not walked", royale_match_time(), (int)turn);
+			{
+				royale_map.door_test_second++;
+				platform_log("royale door test: t%ld player %d not on the ground: waits a second", royale_match_time(),
+					(int)turn);
+			}
 			return;
 		}
 		point.x = box->minimum.x - outside[step];
