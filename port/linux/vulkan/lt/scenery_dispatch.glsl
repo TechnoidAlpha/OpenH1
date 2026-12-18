@@ -13,7 +13,8 @@
 //   SCENERY_DISPATCH_IDS_ONLY           : family ID constants + scenery_primary_shade_bucket() only
 //   SCENERY_DISPATCH_ONLY_TERRAIN       : ROCK, FLORA_BARK, FLORA_LEAF only
 //   SCENERY_DISPATCH_ONLY_VEHICLES_UNSC : WARTHOG, PELICAN, SCORPION only
-//   SCENERY_DISPATCH_ONLY_VEHICLES_COV  : GHOST, BANSHEE, WRAITH, SHADE, COV_SCENERY, PICKUPS only
+//   SCENERY_DISPATCH_ONLY_VEHICLES_COV  : GHOST, BANSHEE, WRAITH, SHADE, SPIRIT only
+//   SCENERY_DISPATCH_ONLY_PROPS_COV     : COV_SCENERY, PICKUPS only
 //   SCENERY_DISPATCH_ONLY_ACTORS_FP     : FP_SHOTGUN, FP_PISTOL, FP_GLOVE, FRAG_GRENADE, FP_LAUNCHER,
 //                                         JACKAL, HUMAN only
 // When none of SCENERY_DISPATCH_ONLY_* are defined, all studies compile identically as before.
@@ -113,15 +114,17 @@
 #define SCENERY_SHADE_BUCKET_TERRAIN       0u
 #define SCENERY_SHADE_BUCKET_VEHICLES_UNSC 1u
 #define SCENERY_SHADE_BUCKET_VEHICLES_COV  2u
-#define SCENERY_SHADE_BUCKET_ACTORS_FP     3u
+#define SCENERY_SHADE_BUCKET_PROPS_COV     3u
+#define SCENERY_SHADE_BUCKET_ACTORS_FP     4u
 #define SCENERY_SHADE_BUCKET_FAST          (~0u)
 
 // Primary compute shade bucket classifier (single source of truth shared across
-// lt2_pt_primary_shade_{fast,terrain,vehicles_unsc,vehicles_cov,actors}.comp):
+// lt2_pt_primary_shade_{fast,terrain,vehicles_unsc,vehicles_cov,props_cov,actors}.comp):
 //   0u  = TERRAIN       (TERRAIN, CLIFF, ROCK, FLORA_BARK, FLORA_LEAF)
 //   1u  = VEHICLES_UNSC (WARTHOG, PELICAN, SCORPION, BUMBLEBEE)
-//   2u  = VEHICLES_COV  (GHOST, BANSHEE, WRAITH, SHADE, SPIRIT, COV_SCENERY, PICKUPS)
-//   3u  = ACTORS_FP     (is_fp, FP weapons, FRAG_GRENADE, JACKAL, HUMAN,
+//   2u  = VEHICLES_COV  (GHOST, BANSHEE, WRAITH, SHADE, SPIRIT)
+//   3u  = PROPS_COV     (COV_SCENERY, PICKUPS)
+//   4u  = ACTORS_FP     (is_fp, FP weapons, FRAG_GRENADE, JACKAL, HUMAN,
 //                        relief/rubber-metal, or any future unrecognized astra_fam != 0)
 //   ~0u = FAST          (plain pixel: non-FP, astra_fam == 0, no relief/rubber-metal)
 uint scenery_primary_shade_bucket(uint fam, bool has_relief_or_rm, bool is_fp)
@@ -145,10 +148,11 @@ uint scenery_primary_shade_bucket(uint fam, bool has_relief_or_rm, bool is_fp)
         fam == PT_MAT_SCENERY_FAMILY_BANSHEE ||
         fam == PT_MAT_SCENERY_FAMILY_WRAITH ||
         fam == PT_MAT_SCENERY_FAMILY_SHADE ||
-        fam == PT_MAT_SCENERY_FAMILY_SPIRIT ||
-        fam == PT_MAT_SCENERY_FAMILY_COV_SCENERY ||
-        fam == PT_MAT_SCENERY_FAMILY_PICKUPS)
+        fam == PT_MAT_SCENERY_FAMILY_SPIRIT)
         return SCENERY_SHADE_BUCKET_VEHICLES_COV;
+    if (fam == PT_MAT_SCENERY_FAMILY_COV_SCENERY ||
+        fam == PT_MAT_SCENERY_FAMILY_PICKUPS)
+        return SCENERY_SHADE_BUCKET_PROPS_COV;
     return SCENERY_SHADE_BUCKET_ACTORS_FP;
 }
 
@@ -158,10 +162,11 @@ uint scenery_primary_shade_bucket(uint fam, bool has_relief_or_rm, bool is_fp)
 #ifndef SCENERY_DISPATCH_GLSL
 #define SCENERY_DISPATCH_GLSL
 
-#if !defined(SCENERY_DISPATCH_ONLY_TERRAIN) && !defined(SCENERY_DISPATCH_ONLY_VEHICLES_UNSC) && !defined(SCENERY_DISPATCH_ONLY_VEHICLES_COV) && !defined(SCENERY_DISPATCH_ONLY_ACTORS_FP)
+#if !defined(SCENERY_DISPATCH_ONLY_TERRAIN) && !defined(SCENERY_DISPATCH_ONLY_VEHICLES_UNSC) && !defined(SCENERY_DISPATCH_ONLY_VEHICLES_COV) && !defined(SCENERY_DISPATCH_ONLY_PROPS_COV) && !defined(SCENERY_DISPATCH_ONLY_ACTORS_FP)
 #define SCENERY_DISPATCH_HAS_TERRAIN
 #define SCENERY_DISPATCH_HAS_VEHICLES_UNSC
 #define SCENERY_DISPATCH_HAS_VEHICLES_COV
+#define SCENERY_DISPATCH_HAS_PROPS_COV
 #define SCENERY_DISPATCH_HAS_ACTORS_FP
 #else
 #ifdef SCENERY_DISPATCH_ONLY_TERRAIN
@@ -172,6 +177,9 @@ uint scenery_primary_shade_bucket(uint fam, bool has_relief_or_rm, bool is_fp)
 #endif
 #ifdef SCENERY_DISPATCH_ONLY_VEHICLES_COV
 #define SCENERY_DISPATCH_HAS_VEHICLES_COV
+#endif
+#ifdef SCENERY_DISPATCH_ONLY_PROPS_COV
+#define SCENERY_DISPATCH_HAS_PROPS_COV
 #endif
 #ifdef SCENERY_DISPATCH_ONLY_ACTORS_FP
 #define SCENERY_DISPATCH_HAS_ACTORS_FP
@@ -204,12 +212,14 @@ uint scenery_primary_shade_bucket(uint fam, bool has_relief_or_rm, bool is_fp)
 #include "vehicle_scorpion.glsl"
 #endif
 #ifdef SCENERY_DISPATCH_HAS_VEHICLES_COV
-#include "scenery_covenant.glsl"
 #include "vehicle_ghost.glsl"
-#include "scenery_pickups.glsl"
 #include "vehicle_banshee.glsl"
 #include "vehicle_wraith.glsl"
 #include "vehicle_shade.glsl"
+#endif
+#ifdef SCENERY_DISPATCH_HAS_PROPS_COV
+#include "scenery_covenant.glsl"
+#include "scenery_pickups.glsl"
 #endif
 
 // ---------- Unified input/output structs
@@ -276,6 +286,20 @@ struct ScenerySurfaceOut
     bool foliage;
     bool disable_toksvig;
 };
+
+// Invert rigid/scaled 4x3 instance transform to recover Halo model-space coordinates
+// (decoupled from scenery_covenant.glsl so VEHICLES_COV compiles standalone without PROPS_COV).
+vec3 scenery_dispatch_world_to_local(mat4x3 to_world, vec3 wp)
+{
+    vec3 c0 = to_world[0];
+    vec3 c1 = to_world[1];
+    vec3 c2 = to_world[2];
+    vec3 d = wp - to_world[3];
+    return vec3(
+        dot(d, c0) / max(dot(c0, c0), 1.0e-12),
+        dot(d, c1) / max(dot(c1, c1), 1.0e-12),
+        dot(d, c2) / max(dot(c2, c2), 1.0e-12));
+}
 
 // Evaluates any registered model scenery/vehicle/weapon/actor PBR study.
 // Returns true if s.sc_fam was handled and `o` populated; false to fall through to default model PBR.
@@ -564,25 +588,6 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
     }
 #endif
 #ifdef SCENERY_DISPATCH_HAS_VEHICLES_COV
-    if (s.sc_fam == PT_MAT_SCENERY_FAMILY_COV_SCENERY)
-    {
-        vec3 grad_u, grad_v;
-        if (s.has_derivs)
-        {
-            cov_tangent_grads(s.face_n, s.dpx, s.dpy, s.dux, s.duy, grad_u, grad_v);
-        }
-        else
-        {
-            grad_u = s.tbn_t;
-            grad_v = s.tbn_b;
-        }
-        vec3 obj_p = s.has_local ? cov_world_to_local(s.to_world, s.world_pos) : s.world_pos;
-        cov_scenery_pbr_eval(s.quality, s.sc_prof, s.world_pos, obj_p, s.has_local,
-            s.uv, s.dux, s.duy, s.raw_diffuse, s.emission,
-            s.face_n, s.shaded_n, s.eye_pos, grad_u, grad_v, s.px,
-            o.diffuse, o.emission, o.normal, o.roughness, o.f0, o.f90);
-        return true;
-    }
     if (s.sc_fam == PT_MAT_SCENERY_FAMILY_GHOST)
     {
         vec3 gh_T, gh_B;
@@ -604,26 +609,6 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
             o.diffuse, o.emission, o.normal, o.roughness, o.f0, o.f90);
         return true;
     }
-    if (s.sc_fam == PT_MAT_SCENERY_FAMILY_PICKUPS)
-    {
-        vec3 grad_u, grad_v;
-        if (s.has_derivs)
-        {
-            cov_tangent_grads(s.face_n, s.dpx, s.dpy, s.dux, s.duy, grad_u, grad_v);
-        }
-        else
-        {
-            grad_u = s.tbn_t;
-            grad_v = s.tbn_b;
-        }
-        vec3 obj_p = s.has_local_geo ? s.local_pos
-            : (s.has_local ? cov_world_to_local(s.to_world, s.world_pos) : s.world_pos);
-        pickups_pbr_eval(s.quality, s.sc_prof, s.world_pos, obj_p, s.has_local,
-            s.uv, s.dux, s.duy, s.raw_diffuse, s.emission,
-            s.face_n, s.shaded_n, s.eye_pos, grad_u, grad_v, s.px,
-            o.diffuse, o.emission, o.normal, o.roughness, o.f0, o.f90);
-        return true;
-    }
     if (s.sc_fam == PT_MAT_SCENERY_FAMILY_BANSHEE)
     {
         mat3 bn_l2w = mat3(1.0);
@@ -636,7 +621,7 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
         else if (s.has_local)
         {
             bn_l2w = mat3(s.to_world);
-            bn_lp = cov_world_to_local(s.to_world, s.world_pos);
+            bn_lp = scenery_dispatch_world_to_local(s.to_world, s.world_pos);
         }
         vec3 bn_T, bn_B;
         float bn_bevel;
@@ -694,7 +679,7 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
         else if (s.has_local)
         {
             sh_l2w = mat3(s.to_world);
-            sh_lp = cov_world_to_local(s.to_world, s.world_pos);
+            sh_lp = scenery_dispatch_world_to_local(s.to_world, s.world_pos);
         }
         vec3 sh_T, sh_B;
         float sh_bevel;
@@ -716,6 +701,47 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
         shade_pbr_eval(s.quality, s.sc_prof, s.has_local, sh_lp, sh_l2w,
             s.face_n, s.shaded_n, s.view_dir, sh_T, sh_B, s.uv,
             sh_b0, sh_b2, s.emission, sh_bevel,
+            o.diffuse, o.emission, o.normal, o.roughness, o.f0, o.f90);
+        return true;
+    }
+#endif
+#ifdef SCENERY_DISPATCH_HAS_PROPS_COV
+    if (s.sc_fam == PT_MAT_SCENERY_FAMILY_COV_SCENERY)
+    {
+        vec3 grad_u, grad_v;
+        if (s.has_derivs)
+        {
+            cov_tangent_grads(s.face_n, s.dpx, s.dpy, s.dux, s.duy, grad_u, grad_v);
+        }
+        else
+        {
+            grad_u = s.tbn_t;
+            grad_v = s.tbn_b;
+        }
+        vec3 obj_p = s.has_local ? cov_world_to_local(s.to_world, s.world_pos) : s.world_pos;
+        cov_scenery_pbr_eval(s.quality, s.sc_prof, s.world_pos, obj_p, s.has_local,
+            s.uv, s.dux, s.duy, s.raw_diffuse, s.emission,
+            s.face_n, s.shaded_n, s.eye_pos, grad_u, grad_v, s.px,
+            o.diffuse, o.emission, o.normal, o.roughness, o.f0, o.f90);
+        return true;
+    }
+    if (s.sc_fam == PT_MAT_SCENERY_FAMILY_PICKUPS)
+    {
+        vec3 grad_u, grad_v;
+        if (s.has_derivs)
+        {
+            cov_tangent_grads(s.face_n, s.dpx, s.dpy, s.dux, s.duy, grad_u, grad_v);
+        }
+        else
+        {
+            grad_u = s.tbn_t;
+            grad_v = s.tbn_b;
+        }
+        vec3 obj_p = s.has_local_geo ? s.local_pos
+            : (s.has_local ? cov_world_to_local(s.to_world, s.world_pos) : s.world_pos);
+        pickups_pbr_eval(s.quality, s.sc_prof, s.world_pos, obj_p, s.has_local,
+            s.uv, s.dux, s.duy, s.raw_diffuse, s.emission,
+            s.face_n, s.shaded_n, s.eye_pos, grad_u, grad_v, s.px,
             o.diffuse, o.emission, o.normal, o.roughness, o.f0, o.f90);
         return true;
     }

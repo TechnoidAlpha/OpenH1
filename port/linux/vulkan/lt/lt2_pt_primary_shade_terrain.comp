@@ -51,7 +51,7 @@ layout(set = 0, binding = 10, std430) readonly buffer HeavyTileQueue
 } heavy_tiles;
 layout(set = 0, binding = 13, std430) readonly buffer HeavyDispatchIndirect
 {
-    uvec4 cmd[4]; // [k]: x = groupCountX (<= 65535), y = groupCountY, z = 1, w = total tile_count
+    uvec4 cmd[5]; // [k]: x = groupCountX (<= 65535), y = groupCountY, z = 1, w = total tile_count
 } heavy_indirect;
 layout(set = 0, binding = 14, std430) readonly buffer PbrMaterials
 {

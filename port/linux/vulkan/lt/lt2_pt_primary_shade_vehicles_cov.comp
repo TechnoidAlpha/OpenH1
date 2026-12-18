@@ -1,13 +1,12 @@
 // LT2_PT_PRIMARY_SHADE_VEHICLES_COV.COMP
 //
-// Pillar #1A: Per-Family Indirect Material-Bucket Primary Compute Shade (Bucket 2: Covenant Vehicles/Scenery/Pickups).
+// Pillar #1A: Per-Family Indirect Material-Bucket Primary Compute Shade (Bucket 2: Covenant Vehicles).
 //
 // Dispatched via vkCmdDispatchIndirect (heavy_indirect.cmd[2]) strictly over 8x8 tiles queued by
-// lt2_pt_primary_shade_fast.comp containing GHOST, BANSHEE, WRAITH, SHADE, SPIRIT, COV_SCENERY,
-// or PICKUPS pixels.
-// Compiles ONLY vehicle_ghost.glsl, vehicle_banshee.glsl, vehicle_wraith.glsl, vehicle_shade.glsl,
-// scenery_covenant.glsl, and scenery_pickups.glsl (UNSC vehicles, terrain, rock, flora, actors,
-// FP weapons, and material_relief.glsl are completely excluded for lean SPIR-V & high occupancy).
+// lt2_pt_primary_shade_fast.comp containing GHOST, BANSHEE, WRAITH, SHADE, or SPIRIT pixels.
+// Compiles ONLY vehicle_ghost.glsl, vehicle_banshee.glsl, vehicle_wraith.glsl, and vehicle_shade.glsl
+// (Covenant scenery/pickups, UNSC vehicles, terrain, rock, flora, actors, FP weapons, and
+// material_relief.glsl are completely excluded for lean SPIR-V & high occupancy).
 
 #version 460
 #extension GL_EXT_nonuniform_qualifier : require
@@ -54,7 +53,7 @@ layout(set = 0, binding = 10, std430) readonly buffer HeavyTileQueue
 } heavy_tiles;
 layout(set = 0, binding = 13, std430) readonly buffer HeavyDispatchIndirect
 {
-    uvec4 cmd[4]; // [k]: x = groupCountX (<= 65535), y = groupCountY, z = 1, w = total tile_count
+    uvec4 cmd[5]; // [k]: x = groupCountX (<= 65535), y = groupCountY, z = 1, w = total tile_count
 } heavy_indirect;
 layout(set = 0, binding = 14, std430) readonly buffer PbrMaterials
 {

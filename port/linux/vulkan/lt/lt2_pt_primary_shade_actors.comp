@@ -1,8 +1,8 @@
 // LT2_PT_PRIMARY_SHADE_ACTORS.COMP
 //
-// Pillar #1A: Per-Family Indirect Material-Bucket Primary Compute Shade (Bucket 3: Actors/FP/Relief).
+// Pillar #1A: Per-Family Indirect Material-Bucket Primary Compute Shade (Bucket 4: Actors/FP/Relief).
 //
-// Dispatched via vkCmdDispatchIndirect (heavy_indirect.cmd[3]) strictly over 8x8 tiles queued by
+// Dispatched via vkCmdDispatchIndirect (heavy_indirect.cmd[4]) strictly over 8x8 tiles queued by
 // lt2_pt_primary_shade_fast.comp containing FP viewmodel pixels, FP weapons, FRAG_GRENADE, JACKAL,
 // HUMAN, PBR_MAT_HAS_RELIEF / PBR_MAT_RUBBER_METAL materials, or any future unknown astra_fam != 0.
 // Compiles ONLY fp_weapon_finish.glsl, fp_launcher_finish.glsl, actor_jackal.glsl, actor_human.glsl,
@@ -19,7 +19,7 @@
 #define SCENERY_DISPATCH_ONLY_ACTORS_FP
 #define PBR_EVAL_NO_TERRAIN
 #define MAX_HEAVY_TILES 262144u
-#define SHADE_BUCKET_INDEX 3u
+#define SHADE_BUCKET_INDEX 4u
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -52,7 +52,7 @@ layout(set = 0, binding = 10, std430) readonly buffer HeavyTileQueue
 } heavy_tiles;
 layout(set = 0, binding = 13, std430) readonly buffer HeavyDispatchIndirect
 {
-    uvec4 cmd[4]; // [k]: x = groupCountX (<= 65535), y = groupCountY, z = 1, w = total tile_count
+    uvec4 cmd[5]; // [k]: x = groupCountX (<= 65535), y = groupCountY, z = 1, w = total tile_count
 } heavy_indirect;
 layout(set = 0, binding = 14, std430) readonly buffer PbrMaterials
 {
