@@ -8,13 +8,25 @@ unit normals, orthonormal tangents/binormals, unscaled FP32 UVs, and 32-bit
 triangle indices (no 32K/65535 cap, no Xbox 11-11-10 or int16 round-trip).
 
 Designed as shared infrastructure for all Astra procedural character & vehicle
-upgrades, starting with Master Chief R15 ("characters/cyborg/cyborg", campaign
-maps only).
+upgrades via a data-driven recipe registry keyed by model/shader tag path:
+- Master Chief R15 ("characters/cyborg/cyborg", campaign maps only)
+- Armored Marine   ("characters/marine_armored/marine_armored")
+- Field Marine     ("characters/marine/marine")
+- Crewman          ("characters/crewman/crewman")
+- Pilot + R4 Visor ("characters/pilot/pilot", curved smoked visor + seal)
+- Covenant Jackal  ("characters/jackal/jackal", R4 head/eyes/arms + shield)
+- M12 Warthog R8   ("vehicles/warthog/warthog", PN + R8 step relief + wheel)
+- D77-TC Pelican   ("vehicles/pelican/pelican", R6 hull/bay/seats, rigid)
 
 Runtime switches:
 - HALO_HOST_MESH_REFINE    (default ON;  "0" disables host refinement)
 - HALO_ACTOR_CHIEF_GEO     (default ON;  "0" disables Chief R15 geometry)
 - HALO_ACTOR_CHIEF_FAR_LOD (default OFF; "1" enables Tier 3 Far on geo[3])
+- HALO_MODEL_TESSELLATION  (default ON;  "0" disables PN/general smoothing)
+- HALO_MODEL_ATTACHMENTS   (default ON;  "0" disables Pilot visor attachment)
+- HALO_ACTOR_JACKAL_R4     (default ON;  "0" disables Jackal R4 geometry)
+- HALO_WARTHOG_R8_GEO      (default ON;  "0" disables Warthog R8 hull relief)
+- HALO_VEHICLE_PELICAN     (default ON;  "0" disables Pelican R6 geometry)
 */
 
 #ifndef __HALO_VULKAN_RT_MESH_REFINE_H
@@ -293,7 +305,46 @@ int rt_chief_build_tier_mesh(
 	struct rt_refine_mesh *out_mesh,
 	struct rt_chief_tier_stats *out_stats);
 
-/* ---------- Vulkan RT host skinned-mesh ingestion & map-lifetime cache ---------- */
+/* ---------- Vulkan RT host mesh ingestion, recipe registry & map-lifetime cache ---------- */
+
+enum
+{
+	RT_REFINE_TIER_NEAR  = 0,
+	RT_REFINE_TIER_MID   = 1,
+	RT_REFINE_TIER_CROWD = 2,
+	RT_REFINE_TIER_FAR   = 3,
+
+	RT_RECIPE_NONE           = 0,
+	RT_RECIPE_CHIEF_R15      = 1,
+	RT_RECIPE_MARINE_ARMORED = 2,
+	RT_RECIPE_MARINE_FIELD   = 3,
+	RT_RECIPE_CREWMAN        = 4,
+	RT_RECIPE_PILOT          = 5,
+	RT_RECIPE_JACKAL         = 6,
+	RT_RECIPE_WARTHOG        = 7,
+	RT_RECIPE_PELICAN        = 8,
+	RT_RECIPE_COUNT          = 9,
+
+	/* Sentinel material ID emitted for Pilot R4 smoked optical visor glass;
+	 * xgpu_vulkan_rt.c resolves this to a host-registered transparent glass slot. */
+	RT_REFINE_SYNTH_MAT_PILOT_VISOR_GLASS = 0xFFFEu
+};
+
+struct rt_refine_recipe_info
+{
+	int         id;
+	const char *name;
+	const char *model_tag;
+	const char *shader_prefix;
+	const char *shader_prefix_alt;
+	const char *env_toggle;
+	int         requires_skinned;
+	int         campaign_only;
+};
+
+int rt_mesh_refine_recipe_count(void);
+const struct rt_refine_recipe_info *rt_mesh_refine_recipe_info(int recipe_id);
+int rt_mesh_refine_recipe_enabled(int recipe_id);
 
 typedef const char *(*rt_refine_material_name_fn)(uint32_t mat_id, void *user);
 
@@ -307,8 +358,8 @@ struct rt_refine_skinned_input
 	const float    *positions;     /* 3 * vertex_count (FP32) */
 	const uint32_t *indices;       /* 3 * triangle_count */
 	const uint16_t *tri_materials; /* triangle_count */
-	const uint32_t *skin_words;    /* 2 * vertex_count: [nodes_u16, weight_f32_bits] */
-	const float    *inverses;      /* 12 * node_count (row-major 3x4) */
+	const uint32_t *skin_words;    /* 2 * vertex_count (NULL if rigid non-skinned) */
+	const float    *inverses;      /* 12 * node_count (NULL if rigid non-skinned) */
 	/* Either packed 24-byte xgpu_world_rt_vertex array OR explicit FP32 arrays: */
 	const void     *rt_attributes;
 	const float    *uv;            /* optional if rt_attributes != NULL */
@@ -323,9 +374,14 @@ struct rt_refine_skinned_input
 struct rt_refine_upgrade
 {
 	uint32_t              mesh_id;
+	int                   recipe_id;
+	const char           *recipe_name;
 	int                   lod;
+	int                   skinned;
+	int                   needs_pilot_visor_glass_mat;
 	uint32_t              old_tris;
 	uint32_t              new_tris;
+	uint32_t              opaque_count;
 	double                min_area_ratio;
 	uint32_t              node_count;
 	float                 inverses[64 * 12];
@@ -338,7 +394,19 @@ void rt_refine_upgrade_free(struct rt_refine_upgrade *u);
  * Call from xgpu_vulkan_rt.c:rt_meshes_release(). */
 void rt_mesh_refine_reset(void);
 
-/* Inspect a skinned mesh arriving at xgpu_vulkan_rt_mesh_indexed().
+/* Match an incoming mesh against the recipe registry using its material names.
+ * Returns RT_RECIPE_* (or RT_RECIPE_NONE if unmatched or names unavailable). */
+int rt_mesh_refine_match_recipe(const struct rt_refine_skinned_input *in);
+
+/* Build one explicit recipe at an explicit LOD tier (RT_REFINE_TIER_NEAR/MID/CROWD)
+ * into *out (full FP32, CCW outward). Used by both host ingestion and unit tests. */
+int rt_mesh_refine_build_recipe(
+	int recipe_id,
+	int tier,
+	const struct rt_refine_skinned_input *in,
+	struct rt_refine_upgrade *out);
+
+/* Inspect a skinned or rigid mesh arriving at xgpu_vulkan_rt_mesh_indexed().
  * - If the current mesh is upgraded immediately, writes *out_current and sets
  *   *out_has_current = 1.
  * - If earlier LODs (e.g. geo[3], geo[2], geo[1] uploaded before geo[0]) are now
@@ -351,14 +419,16 @@ int rt_mesh_refine_try_skinned(
 	struct rt_refine_upgrade out_retro[RT_CHIEF_MAX_RETRO],
 	int *out_retro_count);
 
-/* Fast O(1) check whether any cached Chief LODs are waiting for campaign-map
- * material names to flush. */
+/* Fast O(1) check whether any cached meshes are waiting for material names
+ * or campaign status to flush. */
 int rt_mesh_refine_has_pending(void);
 
-/* Flush any cached Chief LODs that arrived before material names were known.
- * Call once campaign status becomes known (is_campaign_map == 1 or 0).
- * If is_campaign_map == 0, discards pending state cleanly.
- * If is_campaign_map == 1, populates out_upgrades[0..*out_count-1] and returns 1. */
+/* Flush up to RT_CHIEF_MAX_RETRO cached meshes that arrived before material names
+ * were known. Call repeatedly while rt_mesh_refine_has_pending() is non-zero once
+ * material names have arrived (is_campaign_map == 1 or 0).
+ * - If is_campaign_map == 0, discards Chief R15 pending slots while still upgrading
+ *   non-campaign-only recipes (e.g. Warthog R8 on MP maps).
+ * - If is_campaign_map == 1, upgrades both Chief R15 and all matched recipes. */
 int rt_mesh_refine_flush_pending(
 	int is_campaign_map,
 	rt_refine_material_name_fn material_name_fn,

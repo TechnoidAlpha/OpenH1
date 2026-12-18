@@ -5277,6 +5277,8 @@ void rt_refine_upgrade_free(struct rt_refine_upgrade *u)
 	memset(u, 0, sizeof(*u));
 }
 
+static void rtm_pending_clear(void);
+
 void rt_mesh_refine_reset(void)
 {
 	chief_owned_part_free(&g_chief_cache.g0_armor);
@@ -5285,6 +5287,7 @@ void rt_mesh_refine_reset(void)
 	chief_owned_part_free(&g_chief_cache.g2_visor);
 	chief_ctx_free(&g_chief_cache.ctx);
 	memset(&g_chief_cache, 0, sizeof(g_chief_cache));
+	rtm_pending_clear();
 }
 
 static int chief_check_material_names(
@@ -5349,9 +5352,14 @@ static int chief_build_upgrade_for_lod(int lod, int far_lod_on, struct rt_refine
 	rt_mesh_set_winding(&out->mesh, RT_REFINE_WINDING_CCW);
 
 	out->mesh_id = sl->mesh_id;
+	out->recipe_id = RT_RECIPE_CHIEF_R15;
+	out->recipe_name = "chief_r15";
 	out->lod = lod;
+	out->skinned = 1;
+	out->needs_pilot_visor_glass_mat = 0;
 	out->old_tris = sl->old_tris;
 	out->new_tris = out->mesh.tcount;
+	out->opaque_count = out->mesh.tcount;
 	out->min_area_ratio = stats.min_area_ratio;
 	out->node_count = RT_CHIEF_NODE_COUNT;
 	memcpy(out->inverses, sl->inverses, sizeof(sl->inverses));
@@ -5406,29 +5414,18 @@ static int chief_classify_lod(
 	return 1;
 }
 
-int rt_mesh_refine_try_skinned(
+static int chief_try_skinned(
 	const struct rt_refine_skinned_input *in,
 	struct rt_refine_upgrade *out_current,
 	int *out_has_current,
 	struct rt_refine_upgrade out_retro[RT_CHIEF_MAX_RETRO],
-	int *out_retro_count)
+	int *out_retro_count,
+	int *out_claimed)
 {
-	if (out_has_current) *out_has_current = 0;
-	if (out_retro_count) *out_retro_count = 0;
-
-	if (!in || !out_current || !out_has_current || !out_retro || !out_retro_count)
+	*out_claimed = 0;
+	if (!rt_mesh_refine_chief_enabled())
 		return 0;
-	if (!rt_mesh_refine_enabled() || !rt_mesh_refine_chief_enabled())
-		return 0;
-	if (g_chief_cache.rejected_non_campaign)
-		return 0;
-	if (in->is_campaign_map == 0)
-	{
-		g_chief_cache.rejected_non_campaign = 1;
-		return 0;
-	}
-	if (in->node_count != RT_CHIEF_NODE_COUNT || !in->inverses || !in->positions ||
-		!in->indices || !in->tri_materials || !in->skin_words)
+	if (in->node_count != RT_CHIEF_NODE_COUNT || !in->inverses || !in->skin_words)
 		return 0;
 
 	/* Fast geometric check: 19 bip01 pivots must match Master Chief within 2 mm */
@@ -5441,6 +5438,15 @@ int rt_mesh_refine_try_skinned(
 	uint16_t armor_mat = 0u, visor_mat = 0u;
 	if (!chief_classify_lod(in, &lod, &armor_mat, &visor_mat))
 		return 0;
+
+	*out_claimed = 1;
+	if (g_chief_cache.rejected_non_campaign)
+		return 0;
+	if (in->is_campaign_map == 0)
+	{
+		g_chief_cache.rejected_non_campaign = 1;
+		return 0;
+	}
 
 	/* Record this LOD slot */
 	struct chief_lod_slot *sl = &g_chief_cache.slots[lod];
@@ -5542,7 +5548,3347 @@ int rt_mesh_refine_try_skinned(
 	return any;
 }
 
-int rt_mesh_refine_has_pending(void)
+/* ============================================================================
+ * PART 4: DATA-DRIVEN RECIPE REGISTRY, 64-BIT PN/ACTOR/VEHICLE REFINERS &
+ *         UNIFIED PRELOAD PENDING CACHE (WAVE 17D)
+ * ============================================================================ */
+
+static int rtm_env_default_on(const char *name)
+{
+	if (!name || !name[0])
+		return 1;
+	const char *env = getenv(name);
+	return !(env && strcmp(env, "0") == 0);
+}
+
+static void rtm_fold_path(const char *src, char *dst, size_t dst_size)
+{
+	size_t i = 0;
+	if (!dst || !dst_size)
+		return;
+	if (src)
+	{
+		for (; src[i] && i + 1u < dst_size; i++)
+		{
+			char c = src[i];
+			if (c == '\\') c = '/';
+			else if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+			dst[i] = c;
+		}
+	}
+	dst[i] = '\0';
+}
+
+static int rtm_str_prefix_ci(const char *str, const char *prefix)
+{
+	if (!str || !prefix || !prefix[0])
+		return 0;
+	for (size_t i = 0; prefix[i]; i++)
+	{
+		char a = str[i], b = prefix[i];
+		if (!a) return 0;
+		if (a == '\\') a = '/';
+		if (b == '\\') b = '/';
+		if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+		if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+		if (a != b) return 0;
+	}
+	return 1;
+}
+
+static inline double rtm_fract(double x)
+{
+	double r = x - floor(x);
+	if (r < 0.0) r += 1.0;
+	if (r >= 1.0) r = 0.0;
+	return r;
+}
+
+static inline double rtm_pos_mod(double x, double m)
+{
+	double r = x - floor(x / m) * m;
+	if (r < 0.0) r += m;
+	else if (r >= m) r -= m;
+	return r;
+}
+
+static inline double rtm_smooth_range(double a, double b, double x)
+{
+	double t = (x - a) / (b - a);
+	if (t <= 0.0) return 0.0;
+	if (t >= 1.0) return 1.0;
+	return t * t * (3.0 - 2.0 * t);
+}
+
+/* ---------- Double-precision per-material subpart container ---------- */
+
+struct rtm_subpart_d
+{
+	struct rt_refine_vert_d *verts;
+	uint32_t                *tris;
+	uint32_t                 vcount;
+	uint32_t                 tcount;
+	uint32_t                 vcap;
+	uint32_t                 tcap;
+	uint16_t                 mat_id;
+	int                      is_opaque;
+	int                      max_nodes;
+};
+
+static void rtm_subpart_free(struct rtm_subpart_d *sp)
+{
+	if (!sp) return;
+	free(sp->verts);
+	free(sp->tris);
+	memset(sp, 0, sizeof(*sp));
+}
+
+static int rtm_subpart_reserve(struct rtm_subpart_d *sp, uint32_t vcap, uint32_t tcap)
+{
+	if (vcap > sp->vcap)
+	{
+		uint32_t cap = sp->vcap ? sp->vcap : 256u;
+		while (cap < vcap)
+		{
+			if (cap > (UINT32_MAX >> 1)) { cap = vcap; break; }
+			cap <<= 1;
+		}
+		struct rt_refine_vert_d *nv = (struct rt_refine_vert_d *)realloc(sp->verts, (size_t)cap * sizeof(*nv));
+		if (!nv) return 0;
+		sp->verts = nv;
+		sp->vcap = cap;
+	}
+	if (tcap > sp->tcap)
+	{
+		uint32_t cap = sp->tcap ? sp->tcap : 256u;
+		while (cap < tcap)
+		{
+			if (cap > (UINT32_MAX >> 1)) { cap = tcap; break; }
+			cap <<= 1;
+		}
+		uint32_t *nt = (uint32_t *)realloc(sp->tris, (size_t)cap * 3u * sizeof(uint32_t));
+		if (!nt) return 0;
+		sp->tris = nt;
+		sp->tcap = cap;
+	}
+	return 1;
+}
+
+static void rtm_vert_reorth_tbn(struct rt_refine_vert_d *v, const double old_n[3])
+{
+	double n[3] = { v->n[0], v->n[1], v->n[2] };
+	double ot[3] = { v->t[0], v->t[1], v->t[2] };
+	double ob[3] = { v->b[0], v->b[1], v->b[2] };
+	double cn[3], t[3], b[3];
+
+	if (v3_unit(n) <= 1e-12)
+	{
+		n[0] = 0.0; n[1] = 0.0; n[2] = 1.0;
+	}
+	v3_cross(old_n ? old_n : n, ot, cn);
+	double hand = (v3_dot(cn, ob) < 0.0) ? -1.0 : 1.0;
+	double dnt = v3_dot(n, ot);
+	t[0] = ot[0] - n[0] * dnt;
+	t[1] = ot[1] - n[1] * dnt;
+	t[2] = ot[2] - n[2] * dnt;
+	if (v3_unit(t) <= 1e-8)
+	{
+		double ref[3] = { fabs(n[0]) < 0.9 ? 1.0 : 0.0, fabs(n[0]) < 0.9 ? 0.0 : 1.0, 0.0 };
+		v3_cross(n, ref, t);
+		if (v3_unit(t) <= 1e-8) { t[0] = 1.0; t[1] = 0.0; t[2] = 0.0; }
+	}
+	v3_cross(n, t, b);
+	b[0] *= hand; b[1] *= hand; b[2] *= hand;
+	if (v3_unit(b) <= 1e-8) { b[0] = 0.0; b[1] = 1.0; b[2] = 0.0; }
+	memcpy(v->n, n, sizeof(n));
+	memcpy(v->t, t, sizeof(t));
+	memcpy(v->b, b, sizeof(b));
+}
+
+static inline int16_t rtm_vert_dom_node(const struct rt_refine_vert_d *v)
+{
+	if (v->n1 >= 0 && v->w1 > v->w0 + 1e-5)
+		return v->n1;
+	if (v->n0 >= 0)
+		return v->n0;
+	return 0;
+}
+
+static int rtm_extract_subpart_range(
+	const struct rt_refine_skinned_input *in,
+	uint32_t tri_begin,
+	uint32_t tri_end,
+	uint16_t target_mat,
+	int is_opaque,
+	struct rtm_subpart_d *out)
+{
+	memset(out, 0, sizeof(*out));
+	out->mat_id = target_mat;
+	out->is_opaque = is_opaque;
+	out->max_nodes = (in->node_count > 0 && in->node_count <= 64u) ? (int)in->node_count : 1;
+
+	uint32_t tcnt = 0u;
+	for (uint32_t t = tri_begin; t < tri_end; t++)
+		if (in->tri_materials[t] == target_mat) tcnt++;
+	if (!tcnt)
+		return 0;
+
+	int64_t *vremap = (int64_t *)malloc((size_t)in->vertex_count * sizeof(int64_t));
+	uint32_t *vlist = (uint32_t *)malloc((size_t)in->vertex_count * sizeof(uint32_t));
+	if (!vremap || !vlist) { free(vremap); free(vlist); return 0; }
+	for (uint32_t i = 0; i < in->vertex_count; i++) vremap[i] = -1;
+
+	if (!rtm_subpart_reserve(out, 256u, tcnt))
+	{
+		free(vremap); free(vlist);
+		return 0;
+	}
+
+	uint32_t vcnt = 0u, wt = 0u;
+	for (uint32_t t = tri_begin; t < tri_end; t++)
+	{
+		if (in->tri_materials[t] != target_mat) continue;
+		for (uint32_t c = 0; c < 3u; c++)
+		{
+			uint32_t vi = in->indices[t * 3u + c];
+			if (vi >= in->vertex_count) { free(vremap); free(vlist); rtm_subpart_free(out); return 0; }
+			if (vremap[vi] < 0)
+			{
+				vremap[vi] = (int64_t)vcnt;
+				vlist[vcnt++] = vi;
+			}
+			out->tris[wt * 3u + c] = (uint32_t)vremap[vi];
+		}
+		wt++;
+	}
+	if (!rtm_subpart_reserve(out, vcnt, tcnt))
+	{
+		free(vremap); free(vlist); rtm_subpart_free(out);
+		return 0;
+	}
+	out->vcount = vcnt;
+	out->tcount = tcnt;
+
+	const struct rtm_packed_rt_vertex *rt_attr = (const struct rtm_packed_rt_vertex *)in->rt_attributes;
+	int skinned = (in->skin_words != NULL && in->node_count > 0u);
+	for (uint32_t li = 0; li < vcnt; li++)
+	{
+		uint32_t vi = vlist[li];
+		struct rt_refine_vert_d *dv = &out->verts[li];
+		dv->p[0] = (double)in->positions[vi * 3u + 0u];
+		dv->p[1] = (double)in->positions[vi * 3u + 1u];
+		dv->p[2] = (double)in->positions[vi * 3u + 2u];
+		if (!isfinite(dv->p[0]) || !isfinite(dv->p[1]) || !isfinite(dv->p[2]))
+		{
+			dv->p[0] = 0.0; dv->p[1] = 0.0; dv->p[2] = 0.0;
+		}
+		if (rt_attr)
+		{
+			float nf[3], tf[3];
+			dv->uv[0] = (double)rt_attr[vi].uv[0];
+			dv->uv[1] = (double)rt_attr[vi].uv[1];
+			rtm_unfold_oct16(rt_attr[vi].normal, nf);
+			rtm_unfold_oct16(rt_attr[vi].tangent, tf);
+			double sign = (rt_attr[vi].flags & 1u) ? -1.0 : 1.0;
+			dv->n[0] = nf[0]; dv->n[1] = nf[1]; dv->n[2] = nf[2];
+			dv->t[0] = tf[0]; dv->t[1] = tf[1]; dv->t[2] = tf[2];
+			v3_cross(dv->n, dv->t, dv->b);
+			dv->b[0] *= sign; dv->b[1] *= sign; dv->b[2] *= sign;
+		}
+		else
+		{
+			dv->uv[0] = in->uv ? (double)in->uv[vi * 2u + 0u] : 0.0;
+			dv->uv[1] = in->uv ? (double)in->uv[vi * 2u + 1u] : 0.0;
+			if (in->nrm) { dv->n[0] = in->nrm[vi * 3u + 0u]; dv->n[1] = in->nrm[vi * 3u + 1u]; dv->n[2] = in->nrm[vi * 3u + 2u]; }
+			else { dv->n[0] = 0.0; dv->n[1] = 0.0; dv->n[2] = 1.0; }
+			if (in->tan) { dv->t[0] = in->tan[vi * 3u + 0u]; dv->t[1] = in->tan[vi * 3u + 1u]; dv->t[2] = in->tan[vi * 3u + 2u]; }
+			else { dv->t[0] = 1.0; dv->t[1] = 0.0; dv->t[2] = 0.0; }
+			if (in->bin) { dv->b[0] = in->bin[vi * 3u + 0u]; dv->b[1] = in->bin[vi * 3u + 1u]; dv->b[2] = in->bin[vi * 3u + 2u]; }
+			else { v3_cross(dv->n, dv->t, dv->b); }
+		}
+		rtm_vert_reorth_tbn(dv, dv->n);
+
+		if (skinned)
+		{
+			uint32_t nw = in->skin_words[vi * 2u + 0u];
+			float w0 = 1.0f;
+			memcpy(&w0, &in->skin_words[vi * 2u + 1u], 4u);
+			if (!isfinite(w0)) w0 = 1.0f;
+			w0 = (float)rtm_clamp((double)w0, 0.0, 1.0);
+			int16_t n0 = (int16_t)(nw & 0xFFu);
+			int16_t n1 = (int16_t)((nw >> 8) & 0xFFu);
+			if (n0 >= (int16_t)in->node_count) n0 = 0;
+			if (n1 >= (int16_t)in->node_count) n1 = n0;
+			rtm_skin_canonicalize(n0, (double)w0, n1, 1.0 - (double)w0, &dv->n0, &dv->w0, &dv->n1, &dv->w1);
+		}
+		else
+		{
+			dv->n0 = 0; dv->n1 = -1; dv->w0 = 1.0; dv->w1 = 0.0;
+		}
+	}
+
+	free(vremap);
+	free(vlist);
+	return 1;
+}
+
+static int rtm_append_subpart_to_mesh(struct rt_refine_mesh *dst, const struct rtm_subpart_d *sp, int winding_mode)
+{
+	if (!dst || !sp || !sp->vcount || !sp->tcount)
+		return 1;
+	uint32_t vbase = dst->vcount;
+	uint32_t tbase = dst->tcount;
+	if (!rt_refine_mesh_reserve(dst, vbase + sp->vcount, tbase + sp->tcount))
+		return 0;
+
+	for (uint32_t i = 0; i < sp->vcount; i++)
+	{
+		const struct rt_refine_vert_d *sv = &sp->verts[i];
+		uint32_t vi = vbase + i;
+		double n[3] = { sv->n[0], sv->n[1], sv->n[2] };
+		double t[3] = { sv->t[0], sv->t[1], sv->t[2] };
+		double b[3] = { sv->b[0], sv->b[1], sv->b[2] };
+		if (v3_unit(n) <= 1e-12) { n[0] = 0.0; n[1] = 0.0; n[2] = 1.0; }
+		double dnt = v3_dot(n, t);
+		t[0] -= n[0] * dnt; t[1] -= n[1] * dnt; t[2] -= n[2] * dnt;
+		if (v3_unit(t) <= 1e-8)
+		{
+			double ref[3] = { fabs(n[0]) < 0.9 ? 1.0 : 0.0, fabs(n[0]) < 0.9 ? 0.0 : 1.0, 0.0 };
+			v3_cross(n, ref, t);
+			v3_unit(t);
+		}
+		double cn[3];
+		v3_cross(n, t, cn);
+		double hand = (v3_dot(cn, b) < 0.0) ? -1.0 : 1.0;
+		b[0] = cn[0] * hand; b[1] = cn[1] * hand; b[2] = cn[2] * hand;
+		v3_unit(b);
+
+		dst->pos[vi * 3u + 0u] = (float)sv->p[0];
+		dst->pos[vi * 3u + 1u] = (float)sv->p[1];
+		dst->pos[vi * 3u + 2u] = (float)sv->p[2];
+		dst->nrm[vi * 3u + 0u] = (float)n[0];
+		dst->nrm[vi * 3u + 1u] = (float)n[1];
+		dst->nrm[vi * 3u + 2u] = (float)n[2];
+		dst->tan[vi * 3u + 0u] = (float)t[0];
+		dst->tan[vi * 3u + 1u] = (float)t[1];
+		dst->tan[vi * 3u + 2u] = (float)t[2];
+		dst->bin[vi * 3u + 0u] = (float)b[0];
+		dst->bin[vi * 3u + 1u] = (float)b[1];
+		dst->bin[vi * 3u + 2u] = (float)b[2];
+		dst->uv[vi * 2u + 0u]  = (float)sv->uv[0];
+		dst->uv[vi * 2u + 1u]  = (float)sv->uv[1];
+
+		uint16_t n0 = (sv->n0 >= 0) ? (uint16_t)sv->n0 : 0u;
+		uint16_t n1 = (sv->n1 >= 0) ? (uint16_t)sv->n1 : n0;
+		float w0 = (float)rtm_clamp(sv->w0, 0.0, 1.0);
+		float w1 = 1.0f - w0;
+		if (sv->n1 < 0) { w0 = 1.0f; w1 = 0.0f; }
+		dst->nodes2[vi * 2u + 0u]   = n0;
+		dst->nodes2[vi * 2u + 1u]   = n1;
+		dst->weights2[vi * 2u + 0u] = w0;
+		dst->weights2[vi * 2u + 1u] = w1;
+	}
+
+	for (uint32_t t = 0; t < sp->tcount; t++)
+	{
+		uint32_t i0 = vbase + sp->tris[t * 3u + 0u];
+		uint32_t i1 = vbase + sp->tris[t * 3u + 1u];
+		uint32_t i2 = vbase + sp->tris[t * 3u + 2u];
+		if (winding_mode == RT_REFINE_WINDING_CW || winding_mode == RT_REFINE_WINDING_CCW)
+		{
+			double p0[3] = { dst->pos[i0 * 3u + 0u], dst->pos[i0 * 3u + 1u], dst->pos[i0 * 3u + 2u] };
+			double p1[3] = { dst->pos[i1 * 3u + 0u], dst->pos[i1 * 3u + 1u], dst->pos[i1 * 3u + 2u] };
+			double p2[3] = { dst->pos[i2 * 3u + 0u], dst->pos[i2 * 3u + 1u], dst->pos[i2 * 3u + 2u] };
+			double g[3];
+			double navg[3] = {
+				(double)dst->nrm[i0 * 3u + 0u] + (double)dst->nrm[i1 * 3u + 0u] + (double)dst->nrm[i2 * 3u + 0u],
+				(double)dst->nrm[i0 * 3u + 1u] + (double)dst->nrm[i1 * 3u + 1u] + (double)dst->nrm[i2 * 3u + 1u],
+				(double)dst->nrm[i0 * 3u + 2u] + (double)dst->nrm[i1 * 3u + 2u] + (double)dst->nrm[i2 * 3u + 2u]
+			};
+			v3_tri_area(p0, p1, p2, g);
+			double d = v3_dot(g, navg);
+			if ((winding_mode == RT_REFINE_WINDING_CW && d > 0.0) ||
+				(winding_mode == RT_REFINE_WINDING_CCW && d < 0.0))
+			{
+				uint32_t tmp = i1; i1 = i2; i2 = tmp;
+			}
+		}
+		uint32_t ti = tbase + t;
+		dst->tris[ti * 3u + 0u] = i0;
+		dst->tris[ti * 3u + 1u] = i1;
+		dst->tris[ti * 3u + 2u] = i2;
+		dst->mats[ti] = sp->mat_id;
+	}
+	dst->vcount = vbase + sp->vcount;
+	dst->tcount = tbase + sp->tcount;
+	return 1;
+}
+
+/* ---------- 64-bit Double-Precision Crease-Preserving PN-Triangle Refiner ---------- */
+
+#define RTM_PN_CREASE_COS    0.9063077870366499 /* cos(25 deg) */
+#define RTM_PN_WELD_EPS      1.0e-4
+#define RTM_PN_EDGE_DAMP     0.55
+#define RTM_PN_CENTER_FACTOR 0.25
+
+static inline uint64_t rtm_hash_u64_pair(uint64_t a, uint64_t b)
+{
+	uint64_t h = (a * 11400714819323198485ULL) ^ (b * 14029467366897019727ULL);
+	h ^= h >> 30;
+	h *= 0xbf58476d1ce4e5b9ULL;
+	h ^= h >> 27;
+	return h;
+}
+
+/* Position welding keyed by (position, dominant_bone) with tolerance eps */
+static int64_t rtm_weld_pos_bone(
+	const struct rt_refine_vert_d *verts,
+	uint32_t vcount,
+	double eps,
+	int match_bone,
+	uint32_t *out_weld,
+	double *out_pos,
+	int16_t *out_bone)
+{
+	double inv_cell = 1.0 / (eps * 2.5);
+	uint64_t hcap = 64u;
+	while (hcap < (uint64_t)vcount * 2u) hcap <<= 1;
+	uint64_t mask = hcap - 1u;
+	int64_t *head = (int64_t *)malloc((size_t)hcap * sizeof(int64_t));
+	int64_t *next = (int64_t *)malloc((size_t)vcount * sizeof(int64_t));
+	if (!head || !next) { free(head); free(next); return -1; }
+	for (uint64_t i = 0; i < hcap; i++) head[i] = -1;
+
+	int64_t nw = 0;
+	for (uint32_t i = 0; i < vcount; i++)
+	{
+		double px = verts[i].p[0], py = verts[i].p[1], pz = verts[i].p[2];
+		int16_t bone = match_bone ? rtm_vert_dom_node(&verts[i]) : 0;
+		int64_t kx = (int64_t)floor(px * inv_cell);
+		int64_t ky = (int64_t)floor(py * inv_cell);
+		int64_t kz = (int64_t)floor(pz * inv_cell);
+		int64_t found = -1;
+
+		for (int dx = -1; dx <= 1 && found < 0; dx++)
+		{
+			for (int dy = -1; dy <= 1 && found < 0; dy++)
+			{
+				for (int dz = -1; dz <= 1 && found < 0; dz++)
+				{
+					uint64_t slot = (rtm_hash_pos_key(kx + dx, ky + dy, kz + dz) ^ ((uint64_t)(uint16_t)bone * 2654435761ULL)) & mask;
+					int64_t cur = head[slot];
+					while (cur >= 0)
+					{
+						if ((!match_bone || out_bone[cur] == bone) &&
+							fabs(out_pos[cur * 3 + 0] - px) <= eps &&
+							fabs(out_pos[cur * 3 + 1] - py) <= eps &&
+							fabs(out_pos[cur * 3 + 2] - pz) <= eps)
+						{
+							found = cur;
+							break;
+						}
+						cur = next[cur];
+					}
+				}
+			}
+		}
+		if (found >= 0)
+		{
+			out_weld[i] = (uint32_t)found;
+		}
+		else
+		{
+			uint64_t slot = (rtm_hash_pos_key(kx, ky, kz) ^ ((uint64_t)(uint16_t)bone * 2654435761ULL)) & mask;
+			out_pos[nw * 3 + 0] = px;
+			out_pos[nw * 3 + 1] = py;
+			out_pos[nw * 3 + 2] = pz;
+			out_bone[nw] = bone;
+			out_weld[i] = (uint32_t)nw;
+			next[nw] = head[slot];
+			head[slot] = nw;
+			nw++;
+		}
+	}
+	free(head);
+	free(next);
+	return nw;
+}
+
+struct rtm_pn_edge
+{
+	uint32_t w_lo;
+	uint32_t w_hi;
+	uint32_t adj_count;
+	uint32_t tri0;
+	uint32_t tri1;
+	int      is_crease;
+	int      want_mid_split;
+	double   b_lo[3];
+	double   b_hi[3];
+};
+
+static void rtm_pn_edge_add(struct rtm_pn_edge *tab, uint64_t mask, uint32_t wa, uint32_t wb, uint32_t tri)
+{
+	if (wa == wb) return;
+	uint32_t lo = (wa < wb) ? wa : wb;
+	uint32_t hi = (wa < wb) ? wb : wa;
+	uint64_t slot = rtm_hash_u64_pair(lo, hi) & mask;
+	for (;;)
+	{
+		if (tab[slot].adj_count == 0u)
+		{
+			tab[slot].w_lo = lo;
+			tab[slot].w_hi = hi;
+			tab[slot].adj_count = 1u;
+			tab[slot].tri0 = tri;
+			tab[slot].tri1 = UINT32_MAX;
+			return;
+		}
+		if (tab[slot].w_lo == lo && tab[slot].w_hi == hi)
+		{
+			if (tab[slot].adj_count == 1u)
+				tab[slot].tri1 = tri;
+			tab[slot].adj_count++;
+			return;
+		}
+		slot = (slot + 1u) & mask;
+	}
+}
+
+static const struct rtm_pn_edge *rtm_pn_edge_find(const struct rtm_pn_edge *tab, uint64_t mask, uint32_t wa, uint32_t wb)
+{
+	if (wa == wb) return NULL;
+	uint32_t lo = (wa < wb) ? wa : wb;
+	uint32_t hi = (wa < wb) ? wb : wa;
+	uint64_t slot = rtm_hash_u64_pair(lo, hi) & mask;
+	for (;;)
+	{
+		if (tab[slot].adj_count == 0u)
+			return NULL;
+		if (tab[slot].w_lo == lo && tab[slot].w_hi == hi)
+			return &tab[slot];
+		slot = (slot + 1u) & mask;
+	}
+}
+
+static void rtm_sort3_i16(int16_t b[3])
+{
+	if (b[0] > b[1]) { int16_t t = b[0]; b[0] = b[1]; b[1] = t; }
+	if (b[1] > b[2]) { int16_t t = b[1]; b[1] = b[2]; b[2] = t; }
+	if (b[0] > b[1]) { int16_t t = b[0]; b[0] = b[1]; b[1] = t; }
+}
+
+static int rtm_pn_smooth_fan_normal(
+	uint32_t weld_id,
+	uint32_t seed0,
+	uint32_t seed1,
+	const double n_ref[3],
+	const uint32_t *w_off,
+	const uint32_t *w_idx,
+	const double *face_area_n,
+	const double *face_unit_n,
+	double out_n[3])
+{
+	double acc[3] = { 0.0, 0.0, 0.0 };
+	uint32_t begin = w_off[weld_id], end = w_off[weld_id + 1u];
+	for (uint32_t i = begin; i < end; i++)
+	{
+		uint32_t t = w_idx[i];
+		const double *un = &face_unit_n[t * 3u];
+		if (t == seed0 || t == seed1 || v3_dot(un, n_ref) >= RTM_PN_CREASE_COS)
+		{
+			acc[0] += face_area_n[t * 3u + 0u];
+			acc[1] += face_area_n[t * 3u + 1u];
+			acc[2] += face_area_n[t * 3u + 2u];
+		}
+	}
+	if (v3_unit(acc) <= 1e-10)
+		return 0;
+	memcpy(out_n, acc, sizeof(acc));
+	return 1;
+}
+
+/* Recompute crease-aware (< 25 deg) area-weighted smooth FP32 normals & orthonormal TBN */
+static int rtm_subpart_recompute_normals(struct rtm_subpart_d *sp, double winding_sign)
+{
+	uint32_t vc = sp->vcount, tc = sp->tcount;
+	if (vc < 3u || tc < 1u) return 1;
+
+	uint32_t *vw = (uint32_t *)malloc((size_t)vc * sizeof(uint32_t));
+	double *wpos = (double *)malloc((size_t)vc * 3u * sizeof(double));
+	int16_t *wbone = (int16_t *)malloc((size_t)vc * sizeof(int16_t));
+	double *fan = (double *)malloc((size_t)tc * 3u * sizeof(double));
+	double *fun = (double *)malloc((size_t)tc * 3u * sizeof(double));
+	if (!vw || !wpos || !wbone || !fan || !fun)
+	{
+		free(vw); free(wpos); free(wbone); free(fan); free(fun);
+		return 0;
+	}
+	int64_t nw = rtm_weld_pos_bone(sp->verts, vc, RTM_PN_WELD_EPS, 1, vw, wpos, wbone);
+	if (nw <= 0)
+	{
+		free(vw); free(wpos); free(wbone); free(fan); free(fun);
+		return 0;
+	}
+	uint32_t *woff = (uint32_t *)calloc((size_t)nw + 1u, sizeof(uint32_t));
+	uint32_t *widx = (uint32_t *)malloc((size_t)tc * 3u * sizeof(uint32_t));
+	uint32_t *wcur = (uint32_t *)malloc((size_t)nw * sizeof(uint32_t));
+	if (!woff || !widx || !wcur)
+	{
+		free(vw); free(wpos); free(wbone); free(fan); free(fun);
+		free(woff); free(widx); free(wcur);
+		return 0;
+	}
+	for (uint32_t t = 0; t < tc; t++)
+	{
+		uint32_t i0 = sp->tris[t * 3u + 0u];
+		uint32_t i1 = sp->tris[t * 3u + 1u];
+		uint32_t i2 = sp->tris[t * 3u + 2u];
+		double g[3];
+		v3_tri_area(sp->verts[i0].p, sp->verts[i1].p, sp->verts[i2].p, g);
+		g[0] *= winding_sign; g[1] *= winding_sign; g[2] *= winding_sign;
+		fan[t * 3u + 0u] = g[0]; fan[t * 3u + 1u] = g[1]; fan[t * 3u + 2u] = g[2];
+		double u[3] = { g[0], g[1], g[2] };
+		if (v3_unit(u) <= 1e-12) { u[0] = 0.0; u[1] = 0.0; u[2] = 0.0; }
+		fun[t * 3u + 0u] = u[0]; fun[t * 3u + 1u] = u[1]; fun[t * 3u + 2u] = u[2];
+		woff[vw[i0] + 1u]++;
+		woff[vw[i1] + 1u]++;
+		woff[vw[i2] + 1u]++;
+	}
+	for (int64_t w = 0; w < nw; w++) woff[w + 1] += woff[w];
+	memcpy(wcur, woff, (size_t)nw * sizeof(uint32_t));
+	for (uint32_t t = 0; t < tc; t++)
+	{
+		widx[wcur[vw[sp->tris[t * 3u + 0u]]]++] = t;
+		widx[wcur[vw[sp->tris[t * 3u + 1u]]]++] = t;
+		widx[wcur[vw[sp->tris[t * 3u + 2u]]]++] = t;
+	}
+
+	for (uint32_t i = 0; i < vc; i++)
+	{
+		struct rt_refine_vert_d *v = &sp->verts[i];
+		double old_n[3] = { v->n[0], v->n[1], v->n[2] };
+		double acc[3] = { 0.0, 0.0, 0.0 };
+		uint32_t w = vw[i];
+		for (uint32_t k = woff[w]; k < woff[w + 1u]; k++)
+		{
+			uint32_t t = widx[k];
+			const double *un = &fun[t * 3u];
+			if (v3_dot(un, old_n) >= RTM_PN_CREASE_COS)
+			{
+				acc[0] += fan[t * 3u + 0u];
+				acc[1] += fan[t * 3u + 1u];
+				acc[2] += fan[t * 3u + 2u];
+			}
+		}
+		if (v3_unit(acc) > 1e-10)
+		{
+			v->n[0] = acc[0]; v->n[1] = acc[1]; v->n[2] = acc[2];
+		}
+		rtm_vert_reorth_tbn(v, old_n);
+	}
+
+	free(vw); free(wpos); free(wbone); free(fan); free(fun);
+	free(woff); free(widx); free(wcur);
+	return 1;
+}
+
+struct rtm_mid_slot
+{
+	uint32_t v_lo;
+	uint32_t v_hi;
+	uint32_t first_vert;
+};
+
+static uint32_t rtm_mid_lookup_or_insert(
+	struct rtm_mid_slot *tab,
+	uint64_t mask,
+	uint32_t va,
+	uint32_t vb,
+	uint32_t new_first,
+	int *out_inserted)
+{
+	uint32_t lo = (va < vb) ? va : vb;
+	uint32_t hi = (va < vb) ? vb : va;
+	uint64_t slot = rtm_hash_u64_pair(lo, hi) & mask;
+	for (;;)
+	{
+		if (tab[slot].first_vert == UINT32_MAX)
+		{
+			tab[slot].v_lo = lo;
+			tab[slot].v_hi = hi;
+			tab[slot].first_vert = new_first;
+			*out_inserted = 1;
+			return new_first;
+		}
+		if (tab[slot].v_lo == lo && tab[slot].v_hi == hi)
+		{
+			*out_inserted = 0;
+			return tab[slot].first_vert;
+		}
+		slot = (slot + 1u) & mask;
+	}
+}
+
+static void rtm_interp_vert_bary(
+	const struct rt_refine_vert_d *va,
+	const struct rt_refine_vert_d *vb,
+	const struct rt_refine_vert_d *vc,
+	double u, double v, double w,
+	int max_nodes,
+	struct rt_refine_vert_d *out)
+{
+	out->uv[0] = u * va->uv[0] + v * vb->uv[0] + w * vc->uv[0];
+	out->uv[1] = u * va->uv[1] + v * vb->uv[1] + w * vc->uv[1];
+	for (int d = 0; d < 3; d++)
+	{
+		out->n[d] = u * va->n[d] + v * vb->n[d] + w * vc->n[d];
+		out->t[d] = u * va->t[d] + v * vb->t[d] + w * vc->t[d];
+		out->b[d] = u * va->b[d] + v * vb->b[d] + w * vc->b[d];
+	}
+	if (v3_unit(out->n) <= 1e-12) memcpy(out->n, va->n, sizeof(out->n));
+	rtm_vert_reorth_tbn(out, out->n);
+	rtm_skin_bary_top2(va, vb, vc, u, v, w, max_nodes, &out->n0, &out->w0, &out->n1, &out->w1);
+}
+
+/* mode: 0 = Crowd (1x FP32 polish), 1 = Mid (selective curved PN bisection),
+ *       2 = Near (K=2 damped Vlachos PN), 3 = Hero (K=3 damped Vlachos PN) */
+static int rtm_subpart_pn_refine(struct rtm_subpart_d *sp, int mode, uint32_t max_tris)
+{
+	uint32_t vc = sp->vcount, tc = sp->tcount;
+	if (vc < 3u || tc < 1u) return 1;
+
+	/* Calibrate winding sign against vertex normals */
+	double w_acc = 0.0;
+	for (uint32_t t = 0; t < tc; t++)
+	{
+		uint32_t i0 = sp->tris[t * 3u + 0u], i1 = sp->tris[t * 3u + 1u], i2 = sp->tris[t * 3u + 2u];
+		double g[3];
+		double na[3] = {
+			sp->verts[i0].n[0] + sp->verts[i1].n[0] + sp->verts[i2].n[0],
+			sp->verts[i0].n[1] + sp->verts[i1].n[1] + sp->verts[i2].n[1],
+			sp->verts[i0].n[2] + sp->verts[i1].n[2] + sp->verts[i2].n[2]
+		};
+		v3_tri_area(sp->verts[i0].p, sp->verts[i1].p, sp->verts[i2].p, g);
+		w_acc += v3_dot(g, na);
+	}
+	double winding_sign = (w_acc < 0.0) ? -1.0 : 1.0;
+
+	if (mode <= 0)
+		return rtm_subpart_recompute_normals(sp, winding_sign);
+
+	uint32_t *vw = (uint32_t *)malloc((size_t)vc * sizeof(uint32_t));
+	double *wpos = (double *)malloc((size_t)vc * 3u * sizeof(double));
+	int16_t *wbone = (int16_t *)malloc((size_t)vc * sizeof(int16_t));
+	if (!vw || !wpos || !wbone) { free(vw); free(wpos); free(wbone); return 0; }
+	int64_t nw = rtm_weld_pos_bone(sp->verts, vc, RTM_PN_WELD_EPS, 1, vw, wpos, wbone);
+	if (nw <= 0) { free(vw); free(wpos); free(wbone); return 0; }
+
+	uint64_t ecap = 64u;
+	while (ecap < (uint64_t)tc * 8u) ecap <<= 1;
+	uint64_t emask = ecap - 1u;
+
+	double *fan = (double *)malloc((size_t)tc * 3u * sizeof(double));
+	double *fun = (double *)malloc((size_t)tc * 3u * sizeof(double));
+	int16_t (*tbones)[3] = (int16_t (*)[3])malloc((size_t)tc * 3u * sizeof(int16_t));
+	uint32_t *woff = (uint32_t *)calloc((size_t)nw + 1u, sizeof(uint32_t));
+	uint32_t *widx = (uint32_t *)malloc((size_t)tc * 3u * sizeof(uint32_t));
+	uint32_t *wcur = (uint32_t *)malloc((size_t)nw * sizeof(uint32_t));
+	struct rtm_pn_edge *edges = (struct rtm_pn_edge *)calloc((size_t)ecap, sizeof(*edges));
+	if (!fan || !fun || !tbones || !woff || !widx || !wcur || !edges)
+	{
+		free(vw); free(wpos); free(wbone); free(fan); free(fun); free(tbones);
+		free(woff); free(widx); free(wcur); free(edges);
+		return 0;
+	}
+
+	for (uint32_t t = 0; t < tc; t++)
+	{
+		uint32_t wa = vw[sp->tris[t * 3u + 0u]];
+		uint32_t wb = vw[sp->tris[t * 3u + 1u]];
+		uint32_t wc = vw[sp->tris[t * 3u + 2u]];
+		tbones[t][0] = wbone[wa]; tbones[t][1] = wbone[wb]; tbones[t][2] = wbone[wc];
+		rtm_sort3_i16(tbones[t]);
+		if (wa == wb || wb == wc || wa == wc)
+		{
+			fan[t * 3u + 0u] = fan[t * 3u + 1u] = fan[t * 3u + 2u] = 0.0;
+			fun[t * 3u + 0u] = fun[t * 3u + 1u] = fun[t * 3u + 2u] = 0.0;
+			continue;
+		}
+		double g[3];
+		v3_tri_area(&wpos[wa * 3u], &wpos[wb * 3u], &wpos[wc * 3u], g);
+		g[0] *= winding_sign; g[1] *= winding_sign; g[2] *= winding_sign;
+		fan[t * 3u + 0u] = g[0]; fan[t * 3u + 1u] = g[1]; fan[t * 3u + 2u] = g[2];
+		double u[3] = { g[0], g[1], g[2] };
+		if (v3_unit(u) <= 1e-12) { u[0] = u[1] = u[2] = 0.0; }
+		fun[t * 3u + 0u] = u[0]; fun[t * 3u + 1u] = u[1]; fun[t * 3u + 2u] = u[2];
+		woff[wa + 1u]++; woff[wb + 1u]++; woff[wc + 1u]++;
+		rtm_pn_edge_add(edges, emask, wa, wb, t);
+		rtm_pn_edge_add(edges, emask, wb, wc, t);
+		rtm_pn_edge_add(edges, emask, wc, wa, t);
+	}
+	for (int64_t w = 0; w < nw; w++) woff[w + 1] += woff[w];
+	memcpy(wcur, woff, (size_t)nw * sizeof(uint32_t));
+	for (uint32_t t = 0; t < tc; t++)
+	{
+		uint32_t wa = vw[sp->tris[t * 3u + 0u]];
+		uint32_t wb = vw[sp->tris[t * 3u + 1u]];
+		uint32_t wc = vw[sp->tris[t * 3u + 2u]];
+		if (wa == wb || wb == wc || wa == wc) continue;
+		widx[wcur[wa]++] = t;
+		widx[wcur[wb]++] = t;
+		widx[wcur[wc]++] = t;
+	}
+
+	uint32_t curved_edges = 0u, mid_split_edges = 0u;
+	for (uint64_t s = 0; s < ecap; s++)
+	{
+		struct rtm_pn_edge *e = &edges[s];
+		if (e->adj_count == 0u) continue;
+		const double *p0 = &wpos[e->w_lo * 3u];
+		const double *p1 = &wpos[e->w_hi * 3u];
+		for (int d = 0; d < 3; d++)
+		{
+			e->b_lo[d] = (2.0 * p0[d] + p1[d]) / 3.0;
+			e->b_hi[d] = (p0[d] + 2.0 * p1[d]) / 3.0;
+		}
+		e->is_crease = 1;
+		e->want_mid_split = 0;
+		if (e->adj_count != 2u || e->tri0 == UINT32_MAX || e->tri1 == UINT32_MAX)
+			continue;
+		double dot_fn = v3_dot(&fun[e->tri0 * 3u], &fun[e->tri1 * 3u]);
+		if (dot_fn < RTM_PN_CREASE_COS)
+			continue;
+		if (tbones[e->tri0][0] != tbones[e->tri1][0] ||
+			tbones[e->tri0][1] != tbones[e->tri1][1] ||
+			tbones[e->tri0][2] != tbones[e->tri1][2])
+			continue;
+
+		e->is_crease = 0;
+		double n_ref[3] = {
+			fan[e->tri0 * 3u + 0u] + fan[e->tri1 * 3u + 0u],
+			fan[e->tri0 * 3u + 1u] + fan[e->tri1 * 3u + 1u],
+			fan[e->tri0 * 3u + 2u] + fan[e->tri1 * 3u + 2u]
+		};
+		if (v3_unit(n_ref) <= 1e-10) continue;
+		double n_lo[3], n_hi[3];
+		if (!rtm_pn_smooth_fan_normal(e->w_lo, e->tri0, e->tri1, n_ref, woff, widx, fan, fun, n_lo) ||
+			!rtm_pn_smooth_fan_normal(e->w_hi, e->tri0, e->tri1, n_ref, woff, widx, fan, fun, n_hi))
+			continue;
+
+		double dv[3];
+		v3_sub(p1, p0, dv);
+		double elen = v3_len(dv);
+		if (elen <= 1e-7) continue;
+
+		double max_proj = 0.5 * elen;
+		double proj_lo = rtm_clamp(v3_dot(dv, n_lo), -max_proj, max_proj) * RTM_PN_EDGE_DAMP;
+		double proj_hi = rtm_clamp(-v3_dot(dv, n_hi), -max_proj, max_proj) * RTM_PN_EDGE_DAMP;
+		for (int d = 0; d < 3; d++)
+		{
+			e->b_lo[d] = (2.0 * p0[d] + p1[d] - proj_lo * n_lo[d]) / 3.0;
+			e->b_hi[d] = (2.0 * p1[d] + p0[d] - proj_hi * n_hi[d]) / 3.0;
+		}
+		if (dot_fn < 0.9995 || fabs(proj_lo) > 1e-4 * elen || fabs(proj_hi) > 1e-4 * elen)
+			curved_edges++;
+		if (dot_fn < 0.996 || fabs(proj_lo) + fabs(proj_hi) > 0.002 * elen)
+		{
+			e->want_mid_split = 1;
+			mid_split_edges++;
+		}
+	}
+
+	if (curved_edges == 0u || (mode == 1 && mid_split_edges == 0u))
+	{
+		free(vw); free(wpos); free(wbone); free(fan); free(fun); free(tbones);
+		free(woff); free(widx); free(wcur); free(edges);
+		return rtm_subpart_recompute_normals(sp, winding_sign);
+	}
+
+	int ok = 1;
+	struct rtm_subpart_d dst;
+	memset(&dst, 0, sizeof(dst));
+	dst.mat_id = sp->mat_id;
+	dst.is_opaque = sp->is_opaque;
+	dst.max_nodes = sp->max_nodes;
+
+	if (mode == 1)
+	{
+		/* Mid tier: 1-pass conforming Red-Green curved-edge PN bisection */
+		uint64_t mcap = 64u;
+		while (mcap < (uint64_t)tc * 6u) mcap <<= 1;
+		uint64_t mmask = mcap - 1u;
+		struct rtm_mid_slot *mmap = (struct rtm_mid_slot *)malloc((size_t)mcap * sizeof(*mmap));
+		if (!mmap || !rtm_subpart_reserve(&dst, vc + tc * 2u, tc * 4u))
+		{
+			free(mmap); ok = 0; goto pn_done;
+		}
+		for (uint64_t s = 0; s < mcap; s++) mmap[s].first_vert = UINT32_MAX;
+		memcpy(dst.verts, sp->verts, (size_t)vc * sizeof(*dst.verts));
+		dst.vcount = vc;
+
+		for (uint32_t t = 0; t < tc; t++)
+		{
+			uint32_t c[6] = { sp->tris[t * 3u + 0u], sp->tris[t * 3u + 1u], sp->tris[t * 3u + 2u], 0u, 0u, 0u };
+			uint32_t wc_arr[3] = { vw[c[0]], vw[c[1]], vw[c[2]] };
+			const struct rtm_pn_edge *pe[3];
+			unsigned mask_bits = 0u;
+			for (int e = 0; e < 3; e++)
+			{
+				pe[e] = rtm_pn_edge_find(edges, emask, wc_arr[e], wc_arr[(e + 1) % 3]);
+				if (pe[e] && pe[e]->want_mid_split)
+					mask_bits |= (1u << e);
+			}
+			if (mask_bits == 0u)
+			{
+				if (!rtm_subpart_reserve(&dst, dst.vcount, dst.tcount + 1u)) { ok = 0; break; }
+				dst.tris[dst.tcount * 3u + 0u] = c[0];
+				dst.tris[dst.tcount * 3u + 1u] = c[1];
+				dst.tris[dst.tcount * 3u + 2u] = c[2];
+				dst.tcount++;
+				continue;
+			}
+			for (int e = 0; e < 3; e++)
+			{
+				if (!(mask_bits & (1u << e))) continue;
+				uint32_t va = c[e], vb = c[(e + 1) % 3];
+				int inserted = 0;
+				uint32_t mid = rtm_mid_lookup_or_insert(mmap, mmask, va, vb, dst.vcount, &inserted);
+				if (inserted)
+				{
+					if (!rtm_subpart_reserve(&dst, dst.vcount + 1u, dst.tcount + 4u)) { ok = 0; break; }
+					struct rt_refine_vert_d mv;
+					rtm_interp_vert_bary(&sp->verts[va], &sp->verts[vb], &sp->verts[va], 0.5, 0.5, 0.0, sp->max_nodes, &mv);
+					const double *p0 = &wpos[pe[e]->w_lo * 3u];
+					const double *p1 = &wpos[pe[e]->w_hi * 3u];
+					for (int d = 0; d < 3; d++)
+						mv.p[d] = 0.125 * p0[d] + 0.375 * pe[e]->b_lo[d] + 0.375 * pe[e]->b_hi[d] + 0.125 * p1[d];
+					dst.verts[dst.vcount++] = mv;
+				}
+				c[3 + e] = mid;
+			}
+			if (!ok || !rtm_subpart_reserve(&dst, dst.vcount, dst.tcount + 4u)) { ok = 0; break; }
+			if (mask_bits == 1u)
+			{
+				dst.tris[dst.tcount*3u+0u]=c[0]; dst.tris[dst.tcount*3u+1u]=c[3]; dst.tris[dst.tcount*3u+2u]=c[2]; dst.tcount++;
+				dst.tris[dst.tcount*3u+0u]=c[3]; dst.tris[dst.tcount*3u+1u]=c[1]; dst.tris[dst.tcount*3u+2u]=c[2]; dst.tcount++;
+			}
+			else if (mask_bits == 2u)
+			{
+				dst.tris[dst.tcount*3u+0u]=c[1]; dst.tris[dst.tcount*3u+1u]=c[4]; dst.tris[dst.tcount*3u+2u]=c[0]; dst.tcount++;
+				dst.tris[dst.tcount*3u+0u]=c[4]; dst.tris[dst.tcount*3u+1u]=c[2]; dst.tris[dst.tcount*3u+2u]=c[0]; dst.tcount++;
+			}
+			else if (mask_bits == 4u)
+			{
+				dst.tris[dst.tcount*3u+0u]=c[2]; dst.tris[dst.tcount*3u+1u]=c[5]; dst.tris[dst.tcount*3u+2u]=c[1]; dst.tcount++;
+				dst.tris[dst.tcount*3u+0u]=c[5]; dst.tris[dst.tcount*3u+1u]=c[0]; dst.tris[dst.tcount*3u+2u]=c[1]; dst.tcount++;
+			}
+			else if (mask_bits == 3u)
+			{
+				dst.tris[dst.tcount*3u+0u]=c[3]; dst.tris[dst.tcount*3u+1u]=c[1]; dst.tris[dst.tcount*3u+2u]=c[4]; dst.tcount++;
+				dst.tris[dst.tcount*3u+0u]=c[0]; dst.tris[dst.tcount*3u+1u]=c[3]; dst.tris[dst.tcount*3u+2u]=c[4]; dst.tcount++;
+				dst.tris[dst.tcount*3u+0u]=c[0]; dst.tris[dst.tcount*3u+1u]=c[4]; dst.tris[dst.tcount*3u+2u]=c[2]; dst.tcount++;
+			}
+			else if (mask_bits == 6u)
+			{
+				dst.tris[dst.tcount*3u+0u]=c[4]; dst.tris[dst.tcount*3u+1u]=c[2]; dst.tris[dst.tcount*3u+2u]=c[5]; dst.tcount++;
+				dst.tris[dst.tcount*3u+0u]=c[1]; dst.tris[dst.tcount*3u+1u]=c[4]; dst.tris[dst.tcount*3u+2u]=c[5]; dst.tcount++;
+				dst.tris[dst.tcount*3u+0u]=c[1]; dst.tris[dst.tcount*3u+1u]=c[5]; dst.tris[dst.tcount*3u+2u]=c[0]; dst.tcount++;
+			}
+			else if (mask_bits == 5u)
+			{
+				dst.tris[dst.tcount*3u+0u]=c[5]; dst.tris[dst.tcount*3u+1u]=c[0]; dst.tris[dst.tcount*3u+2u]=c[3]; dst.tcount++;
+				dst.tris[dst.tcount*3u+0u]=c[2]; dst.tris[dst.tcount*3u+1u]=c[5]; dst.tris[dst.tcount*3u+2u]=c[3]; dst.tcount++;
+				dst.tris[dst.tcount*3u+0u]=c[2]; dst.tris[dst.tcount*3u+1u]=c[3]; dst.tris[dst.tcount*3u+2u]=c[1]; dst.tcount++;
+			}
+			else
+			{
+				dst.tris[dst.tcount*3u+0u]=c[0]; dst.tris[dst.tcount*3u+1u]=c[3]; dst.tris[dst.tcount*3u+2u]=c[5]; dst.tcount++;
+				dst.tris[dst.tcount*3u+0u]=c[3]; dst.tris[dst.tcount*3u+1u]=c[1]; dst.tris[dst.tcount*3u+2u]=c[4]; dst.tcount++;
+				dst.tris[dst.tcount*3u+0u]=c[5]; dst.tris[dst.tcount*3u+1u]=c[4]; dst.tris[dst.tcount*3u+2u]=c[2]; dst.tcount++;
+				dst.tris[dst.tcount*3u+0u]=c[3]; dst.tris[dst.tcount*3u+1u]=c[4]; dst.tris[dst.tcount*3u+2u]=c[5]; dst.tcount++;
+			}
+		}
+		free(mmap);
+	}
+	else
+	{
+		/* Near/Hero tier: K=2 or K=3 watertight cubic Bezier PN-triangle subdivision */
+		int K = (mode >= 3) ? 3 : 2;
+		while (K >= 2 && max_tris > 0u && tc * (uint32_t)(K * K) > max_tris)
+			K--;
+		if (K < 2)
+		{
+			free(vw); free(wpos); free(wbone); free(fan); free(fun); free(tbones);
+			free(woff); free(widx); free(wcur); free(edges);
+			return rtm_subpart_recompute_normals(sp, winding_sign);
+		}
+		uint32_t out_t = tc * (uint32_t)(K * K);
+		uint32_t est_v = vc + tc * (uint32_t)(3 * (K - 1) + ((K - 1) * (K - 2)) / 2);
+		uint64_t mcap = 64u;
+		while (mcap < (uint64_t)tc * 8u) mcap <<= 1;
+		uint64_t mmask = mcap - 1u;
+		struct rtm_mid_slot *mmap = (struct rtm_mid_slot *)malloc((size_t)mcap * sizeof(*mmap));
+		if (!mmap || !rtm_subpart_reserve(&dst, est_v + 64u, out_t))
+		{
+			free(mmap); ok = 0; goto pn_done;
+		}
+		for (uint64_t s = 0; s < mcap; s++) mmap[s].first_vert = UINT32_MAX;
+		memcpy(dst.verts, sp->verts, (size_t)vc * sizeof(*dst.verts));
+		dst.vcount = vc;
+
+		for (uint32_t t = 0; t < tc; t++)
+		{
+			uint32_t ia = sp->tris[t * 3u + 0u], ib = sp->tris[t * 3u + 1u], ic = sp->tris[t * 3u + 2u];
+			uint32_t wa = vw[ia], wb = vw[ib], wc = vw[ic];
+			const double *pa = &wpos[wa * 3u], *pb = &wpos[wb * 3u], *pc = &wpos[wc * 3u];
+			double b210[3], b120[3], b021[3], b012[3], b102[3], b201[3], b111[3];
+			int all_crease = 1;
+
+			/* Canonical edge control points on welded edges (0 cracks across UV seams) */
+			const struct rtm_pn_edge *eab = rtm_pn_edge_find(edges, emask, wa, wb);
+			const struct rtm_pn_edge *ebc = rtm_pn_edge_find(edges, emask, wb, wc);
+			const struct rtm_pn_edge *eca = rtm_pn_edge_find(edges, emask, wc, wa);
+
+			if (eab)
+			{
+				if (!eab->is_crease) all_crease = 0;
+				if (wa < wb) { memcpy(b210, eab->b_lo, 24u); memcpy(b120, eab->b_hi, 24u); }
+				else         { memcpy(b210, eab->b_hi, 24u); memcpy(b120, eab->b_lo, 24u); }
+			}
+			else for (int d = 0; d < 3; d++) { b210[d] = (2.0*pa[d]+pb[d])/3.0; b120[d] = (pa[d]+2.0*pb[d])/3.0; }
+
+			if (ebc)
+			{
+				if (!ebc->is_crease) all_crease = 0;
+				if (wb < wc) { memcpy(b021, ebc->b_lo, 24u); memcpy(b012, ebc->b_hi, 24u); }
+				else         { memcpy(b021, ebc->b_hi, 24u); memcpy(b012, ebc->b_lo, 24u); }
+			}
+			else for (int d = 0; d < 3; d++) { b021[d] = (2.0*pb[d]+pc[d])/3.0; b012[d] = (pb[d]+2.0*pc[d])/3.0; }
+
+			if (eca)
+			{
+				if (!eca->is_crease) all_crease = 0;
+				if (wc < wa) { memcpy(b102, eca->b_lo, 24u); memcpy(b201, eca->b_hi, 24u); }
+				else         { memcpy(b102, eca->b_hi, 24u); memcpy(b201, eca->b_lo, 24u); }
+			}
+			else for (int d = 0; d < 3; d++) { b102[d] = (2.0*pc[d]+pa[d])/3.0; b201[d] = (pc[d]+2.0*pa[d])/3.0; }
+
+			for (int d = 0; d < 3; d++)
+			{
+				double vcent = (pa[d] + pb[d] + pc[d]) / 3.0;
+				double eavg = (b210[d] + b120[d] + b021[d] + b012[d] + b102[d] + b201[d]) / 6.0;
+				b111[d] = all_crease ? vcent : (vcent + (eavg - vcent) * (1.0 + RTM_PN_CENTER_FACTOR));
+			}
+
+			/* Build (K+1)x(K+1) grid of vertex indices */
+			uint32_t grid[4][4];
+			grid[0][0] = ia;
+			grid[K][0] = ib;
+			grid[0][K] = ic;
+
+			/* Edge subdivisions (shared across triangles sharing exact vertex pair) */
+			uint32_t e_va[3] = { ia, ib, ic };
+			uint32_t e_vb[3] = { ib, ic, ia };
+			const double *ep0[3] = { pa, pb, pc };
+			const double *ep1[3] = { pb, pc, pa };
+			const double *ec0[3] = { b210, b021, b102 };
+			const double *ec1[3] = { b120, b012, b201 };
+
+			for (int e = 0; e < 3; e++)
+			{
+				int inserted = 0;
+				uint32_t base = rtm_mid_lookup_or_insert(mmap, mmask, e_va[e], e_vb[e], dst.vcount, &inserted);
+				if (inserted)
+				{
+					if (!rtm_subpart_reserve(&dst, dst.vcount + (uint32_t)(K - 1), dst.tcount + (uint32_t)(K * K)))
+					{
+						ok = 0; break;
+					}
+					int rev = (e_va[e] > e_vb[e]);
+					uint32_t v_lo = rev ? e_vb[e] : e_va[e];
+					uint32_t v_hi = rev ? e_va[e] : e_vb[e];
+					const double *q0 = rev ? ep1[e] : ep0[e];
+					const double *q1 = rev ? ep0[e] : ep1[e];
+					const double *c0 = rev ? ec1[e] : ec0[e];
+					const double *c1 = rev ? ec0[e] : ec1[e];
+					for (int s = 1; s < K; s++)
+					{
+						double f = (double)s / (double)K;
+						double g = 1.0 - f;
+						struct rt_refine_vert_d mv;
+						rtm_interp_vert_bary(&sp->verts[v_lo], &sp->verts[v_hi], &sp->verts[v_lo], g, f, 0.0, sp->max_nodes, &mv);
+						for (int d = 0; d < 3; d++)
+							mv.p[d] = g*g*g*q0[d] + 3.0*g*g*f*c0[d] + 3.0*g*f*f*c1[d] + f*f*f*q1[d];
+						dst.verts[dst.vcount++] = mv;
+					}
+				}
+				int rev = (e_va[e] > e_vb[e]);
+				for (int s = 1; s < K; s++)
+				{
+					uint32_t vi = base + (uint32_t)(rev ? (K - 1 - s) : (s - 1));
+					if (e == 0) grid[s][0] = vi;
+					else if (e == 1) grid[K - s][s] = vi;
+					else grid[0][K - s] = vi;
+				}
+			}
+			if (!ok) break;
+
+			/* Interior vertices (only for K == 3: single center vertex at (1, 1)) */
+			if (K == 3)
+			{
+				if (!rtm_subpart_reserve(&dst, dst.vcount + 1u, dst.tcount + 9u)) { ok = 0; break; }
+				struct rt_refine_vert_d cv;
+				rtm_interp_vert_bary(&sp->verts[ia], &sp->verts[ib], &sp->verts[ic],
+					1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0, sp->max_nodes, &cv);
+				double u = 1.0 / 3.0, v = 1.0 / 3.0, w = 1.0 / 3.0;
+				for (int d = 0; d < 3; d++)
+				{
+					cv.p[d] = u*u*u*pa[d] + v*v*v*pb[d] + w*w*w*pc[d]
+						+ 3.0*u*u*v*b210[d] + 3.0*u*v*v*b120[d]
+						+ 3.0*v*v*w*b021[d] + 3.0*v*w*w*b012[d]
+						+ 3.0*w*w*u*b102[d] + 3.0*w*u*u*b201[d]
+						+ 6.0*u*v*w*b111[d];
+				}
+				grid[1][1] = dst.vcount++;
+				dst.verts[grid[1][1]] = cv;
+			}
+
+			/* Emit K*K sub-triangles */
+			if (!rtm_subpart_reserve(&dst, dst.vcount, dst.tcount + (uint32_t)(K * K))) { ok = 0; break; }
+			for (int j = 0; j < K; j++)
+			{
+				for (int i = 0; i < K - j; i++)
+				{
+					dst.tris[dst.tcount * 3u + 0u] = grid[i][j];
+					dst.tris[dst.tcount * 3u + 1u] = grid[i + 1][j];
+					dst.tris[dst.tcount * 3u + 2u] = grid[i][j + 1];
+					dst.tcount++;
+					if (i + 1 < K - j)
+					{
+						dst.tris[dst.tcount * 3u + 0u] = grid[i + 1][j];
+						dst.tris[dst.tcount * 3u + 1u] = grid[i + 1][j + 1];
+						dst.tris[dst.tcount * 3u + 2u] = grid[i][j + 1];
+						dst.tcount++;
+					}
+				}
+			}
+		}
+		free(mmap);
+	}
+
+pn_done:
+	free(vw); free(wpos); free(wbone); free(fan); free(fun); free(tbones);
+	free(woff); free(widx); free(wcur); free(edges);
+	if (ok && dst.tcount > 0u)
+	{
+		rtm_subpart_free(sp);
+		*sp = dst;
+		return rtm_subpart_recompute_normals(sp, winding_sign);
+	}
+	rtm_subpart_free(&dst);
+	return ok;
+}
+
+/* ---------- Pilot R4 Curved Smoked Visor & Elastomer Seal Attachment ---------- */
+
+struct rtm_pilot_ring
+{
+	double w, h, drop, slope;
+};
+
+static void rtm_pilot_superellipse(int j, int n_ang, double *out_bx, double *out_by)
+{
+	double a = (double)(j % n_ang) * (2.0 * RT_REFINE_PI / (double)n_ang);
+	double ca = cos(a), sa = sin(a);
+	double c2 = ca * ca, s2 = sa * sa;
+	double r6 = pow(c2 * c2 * c2 + s2 * s2 * s2, 1.0 / 6.0);
+	if (r6 < 1e-12) r6 = 1.0;
+	*out_bx = ca / r6;
+	*out_by = sa / r6;
+}
+
+static void rtm_pilot_eval_ring(
+	double bx, double by,
+	double w, double h, double drop, double slope,
+	float out_pos[3], float out_nrm[3])
+{
+	double y = bx * w, z = by * h;
+	double y2 = y * y, z2 = z * z;
+	double x = 58.40 - 0.0105 * y2 - 0.00000385 * y2 * y2 - 0.018 * z2 - 0.000063 * z2 * z2 - drop;
+	double nx = 1.0;
+	double ny = 0.021 * y + 0.0000154 * y2 * y;
+	double nz = 0.036 * z + 0.000252 * z2 * z;
+	double nlen = sqrt(nx * nx + ny * ny + nz * nz);
+	if (nlen > 1e-12) { nx /= nlen; ny /= nlen; nz /= nlen; }
+	if (slope > 0.0 && w > 1e-6 && h > 1e-6)
+	{
+		double bx2 = bx * bx, by2 = by * by;
+		double ey = (bx2 * bx2 * bx) / w;
+		double ez = (by2 * by2 * by) / h;
+		double elen = sqrt(ey * ey + ez * ez);
+		if (elen > 1e-12)
+		{
+			ey /= elen; ez /= elen;
+			ny += slope * ey; nz += slope * ez;
+			nlen = sqrt(nx * nx + ny * ny + nz * nz);
+			if (nlen > 1e-12) { nx /= nlen; ny /= nlen; nz /= nlen; }
+		}
+	}
+	out_pos[0] = (float)(x * 0.001);
+	out_pos[1] = (float)(y * 0.001);
+	out_pos[2] = (float)((z + 584.5) * 0.001);
+	out_nrm[0] = (float)nx;
+	out_nrm[1] = (float)ny;
+	out_nrm[2] = (float)nz;
+}
+
+static int rtm_pilot_find_head_node(const struct rt_refine_skinned_input *in)
+{
+	/* Retail characters/pilot/pilot bip01 head bind-pose pivot (WU): (-0.01099, 0.0, 0.55917) */
+	static const double exp_head[3] = { -0.01099, 0.0, 0.55917 };
+	if (!in || !in->inverses || in->node_count == 0u || in->node_count > 64u)
+		return -1;
+	float pivots[64][3];
+	rtm_extract_pivots_from_inverses(in->inverses, in->node_count, pivots);
+	int best = -1;
+	double best_d2 = 0.08 * 0.08;
+	for (uint32_t n = 0; n < in->node_count; n++)
+	{
+		double dx = (double)pivots[n][0] - exp_head[0];
+		double dy = (double)pivots[n][1] - exp_head[1];
+		double dz = (double)pivots[n][2] - exp_head[2];
+		double d2 = dx * dx + dy * dy + dz * dz;
+		if (d2 < best_d2)
+		{
+			best_d2 = d2;
+			best = (int)n;
+		}
+	}
+	return best;
+}
+
+static int rtm_pilot_append_visor_rim(struct rt_refine_mesh *dst, uint16_t body_mat, uint16_t head_node, int tier)
+{
+	static const struct rtm_pilot_ring rim_rings[6] = {
+		{ 34.51, 12.74, 0.37, 1.25 },
+		{ 34.63, 12.84, 0.66, 1.80 },
+		{ 34.87, 13.10, 0.67, 1.00 },
+		{ 35.10, 13.35, 0.79, 1.50 },
+		{ 35.25, 13.48, 1.03, 2.60 },
+		{ 35.25, 13.48, 8.00, 11.0 }
+	};
+	int n_ang = (tier <= 0) ? 32 : ((tier == 1) ? 20 : 12);
+	int cols = n_ang + 1;
+	uint32_t vc = (uint32_t)(6 * cols);
+	uint32_t tc = (uint32_t)(5 * n_ang * 2);
+	float *pos = (float *)malloc((size_t)vc * 3u * sizeof(float));
+	float *nrm = (float *)malloc((size_t)vc * 3u * sizeof(float));
+	float *uv  = (float *)malloc((size_t)vc * 2u * sizeof(float));
+	uint32_t *tris = (uint32_t *)malloc((size_t)tc * 3u * sizeof(uint32_t));
+	if (!pos || !nrm || !uv || !tris) { free(pos); free(nrm); free(uv); free(tris); return 0; }
+
+	/* Exact actor_human.glsl HUMAN_PROF_PILOT_BODY is_gasket UV island */
+	for (int r = 0; r < 6; r++)
+	{
+		double u_g = (440.0 + 12.0 * ((double)r / 5.0)) / 512.0;
+		for (int j = 0; j < cols; j++)
+		{
+			double bx, by;
+			double v_g = (394.0 + 46.0 * ((double)j / (double)n_ang)) / 512.0;
+			uint32_t vi = (uint32_t)(r * cols + j);
+			rtm_pilot_superellipse(j, n_ang, &bx, &by);
+			rtm_pilot_eval_ring(bx, by, rim_rings[r].w, rim_rings[r].h, rim_rings[r].drop, rim_rings[r].slope,
+				&pos[vi * 3u], &nrm[vi * 3u]);
+			uv[vi * 2u + 0u] = (float)u_g;
+			uv[vi * 2u + 1u] = (float)v_g;
+		}
+	}
+	uint32_t ti = 0u;
+	for (int r = 0; r < 5; r++)
+	{
+		uint32_t ba = (uint32_t)(r * cols), bb = (uint32_t)((r + 1) * cols);
+		for (int j = 0; j < n_ang; j++)
+		{
+			tris[ti * 3u + 0u] = ba + (uint32_t)j;
+			tris[ti * 3u + 1u] = ba + (uint32_t)j + 1u;
+			tris[ti * 3u + 2u] = bb + (uint32_t)j;
+			ti++;
+			tris[ti * 3u + 0u] = ba + (uint32_t)j + 1u;
+			tris[ti * 3u + 1u] = bb + (uint32_t)j + 1u;
+			tris[ti * 3u + 2u] = bb + (uint32_t)j;
+			ti++;
+		}
+	}
+	struct rt_refine_part_desc pd;
+	memset(&pd, 0, sizeof(pd));
+	pd.pos = pos; pd.nrm = nrm; pd.uv = uv; pd.tris = tris;
+	pd.vcount = vc; pd.tcount = ti;
+	pd.material_id = body_mat;
+	pd.rigid_node = head_node;
+	pd.winding_mode = RT_REFINE_WINDING_CCW;
+	int ok = rt_mesh_append_part(dst, &pd);
+	free(pos); free(nrm); free(uv); free(tris);
+	return ok;
+}
+
+static int rtm_pilot_append_visor_pane(struct rt_refine_mesh *dst, uint16_t glass_mat, uint16_t head_node, int tier)
+{
+	static const struct rtm_pilot_ring pane_rings[6] = {
+		{ 34.1 * 0.28, 12.37 * 0.28, 0.0,   0.0  },
+		{ 34.1 * 0.56, 12.37 * 0.56, 0.0,   0.0  },
+		{ 34.1 * 0.80, 12.37 * 0.80, 0.0,   0.0  },
+		{ 34.1 * 1.00, 12.37 * 1.00, 0.0,   0.0  },
+		{ 34.36,       12.56,        0.075, 0.46 },
+		{ 34.51,       12.74,        0.37,  1.25 }
+	};
+	int n_ang = (tier <= 0) ? 32 : ((tier == 1) ? 20 : 12);
+	uint32_t vc = (uint32_t)(1 + 6 * n_ang);
+	uint32_t tc = (uint32_t)(n_ang + 5 * n_ang * 2);
+	float *pos = (float *)malloc((size_t)vc * 3u * sizeof(float));
+	float *nrm = (float *)malloc((size_t)vc * 3u * sizeof(float));
+	float *uv  = (float *)malloc((size_t)vc * 2u * sizeof(float));
+	uint32_t *tris = (uint32_t *)malloc((size_t)tc * 3u * sizeof(uint32_t));
+	if (!pos || !nrm || !uv || !tris) { free(pos); free(nrm); free(uv); free(tris); return 0; }
+
+	pos[0] = 0.0584f; pos[1] = 0.0f; pos[2] = 0.5845f;
+	nrm[0] = 1.0f;    nrm[1] = 0.0f; nrm[2] = 0.0f;
+	uv[0]  = 0.5f;    uv[1]  = 0.5f;
+	for (int r = 0; r < 6; r++)
+	{
+		for (int j = 0; j < n_ang; j++)
+		{
+			double bx, by;
+			uint32_t vi = (uint32_t)(1 + r * n_ang + j);
+			rtm_pilot_superellipse(j, n_ang, &bx, &by);
+			rtm_pilot_eval_ring(bx, by, pane_rings[r].w, pane_rings[r].h, pane_rings[r].drop, pane_rings[r].slope,
+				&pos[vi * 3u], &nrm[vi * 3u]);
+			uv[vi * 2u + 0u] = (float)(0.5 + 0.45 * (bx * pane_rings[r].w / 35.0));
+			uv[vi * 2u + 1u] = (float)(0.5 + 0.45 * (by * pane_rings[r].h / 13.0));
+		}
+	}
+	uint32_t ti = 0u;
+	for (int j = 0; j < n_ang; j++)
+	{
+		int k = (j + 1) % n_ang;
+		tris[ti * 3u + 0u] = 0u;
+		tris[ti * 3u + 1u] = (uint32_t)(1 + j);
+		tris[ti * 3u + 2u] = (uint32_t)(1 + k);
+		ti++;
+	}
+	for (int r = 0; r < 5; r++)
+	{
+		uint32_t ba = (uint32_t)(1 + r * n_ang), bb = (uint32_t)(1 + (r + 1) * n_ang);
+		for (int j = 0; j < n_ang; j++)
+		{
+			uint32_t k = (uint32_t)((j + 1) % n_ang);
+			tris[ti * 3u + 0u] = ba + (uint32_t)j;
+			tris[ti * 3u + 1u] = bb + (uint32_t)j;
+			tris[ti * 3u + 2u] = ba + k;
+			ti++;
+			tris[ti * 3u + 0u] = ba + k;
+			tris[ti * 3u + 1u] = bb + (uint32_t)j;
+			tris[ti * 3u + 2u] = bb + k;
+			ti++;
+		}
+	}
+	struct rt_refine_part_desc pd;
+	memset(&pd, 0, sizeof(pd));
+	pd.pos = pos; pd.nrm = nrm; pd.uv = uv; pd.tris = tris;
+	pd.vcount = vc; pd.tcount = ti;
+	pd.material_id = glass_mat;
+	pd.rigid_node = head_node;
+	pd.winding_mode = RT_REFINE_WINDING_CCW;
+	int ok = rt_mesh_append_part(dst, &pd);
+	free(pos); free(nrm); free(uv); free(tris);
+	return ok;
+}
+
+/* ---------- Covenant Jackal R4 Refiner (head/eyes/arms + multi-tier shield) ---------- */
+
+enum
+{
+	RTM_JACKAL_NONE   = 0,
+	RTM_JACKAL_HEAD   = 1,
+	RTM_JACKAL_EYES   = 2,
+	RTM_JACKAL_ARMS   = 3,
+	RTM_JACKAL_SHIELD = 4
+};
+
+static int rtm_jackal_classify_shader(const char *sname)
+{
+	if (!sname) return RTM_JACKAL_NONE;
+	char folded[256];
+	rtm_fold_path(sname, folded, sizeof(folded));
+	if (strstr(folded, "jackal shield")) return RTM_JACKAL_SHIELD;
+	if (strstr(folded, "jackal head"))   return RTM_JACKAL_HEAD;
+	if (strstr(folded, "jackal eyes"))   return RTM_JACKAL_EYES;
+	if (strstr(folded, "jackal arms"))   return RTM_JACKAL_ARMS;
+	return RTM_JACKAL_NONE;
+}
+
+struct rtm_jkl_edge { uint32_t a, b; };
+
+static int rtm_cmp_jkl_edge(const void *pa, const void *pb)
+{
+	const struct rtm_jkl_edge *a = (const struct rtm_jkl_edge *)pa;
+	const struct rtm_jkl_edge *b = (const struct rtm_jkl_edge *)pb;
+	if (a->a != b->a) return (a->a < b->a) ? -1 : 1;
+	return (a->b < b->b) ? -1 : (a->b > b->b ? 1 : 0);
+}
+
+static int rtm_jackal_refine_opaque(struct rtm_subpart_d *sp, int role)
+{
+	uint32_t vc = sp->vcount, tc = sp->tcount;
+	if (vc < 3u || tc < 1u) return 1;
+
+	uint32_t *vg = (uint32_t *)malloc((size_t)vc * sizeof(uint32_t));
+	double *gpos = (double *)malloc((size_t)vc * 3u * sizeof(double));
+	int16_t *gbone = (int16_t *)malloc((size_t)vc * sizeof(int16_t));
+	if (!vg || !gpos || !gbone) { free(vg); free(gpos); free(gbone); return 0; }
+
+	int64_t ng = rtm_weld_pos_bone(sp->verts, vc, 1e-4, 0, vg, gpos, gbone);
+	if (ng <= 0) { free(vg); free(gpos); free(gbone); return 0; }
+
+	double *gdelta = (double *)calloc((size_t)ng * 3u, sizeof(double));
+	double *init_area = (double *)malloc((size_t)tc * 3u * sizeof(double));
+	uint32_t *gcount = (uint32_t *)calloc((size_t)ng, sizeof(uint32_t));
+	uint8_t *gsoft = (uint8_t *)calloc((size_t)ng, sizeof(uint8_t));
+	if (!gdelta || !init_area || !gcount || !gsoft)
+	{
+		free(vg); free(gpos); free(gbone); free(gdelta); free(init_area); free(gcount); free(gsoft);
+		return 0;
+	}
+	for (uint32_t i = 0; i < vc; i++) gcount[vg[i]]++;
+	for (uint32_t t = 0; t < tc; t++)
+	{
+		uint32_t i0 = sp->tris[t * 3u + 0u], i1 = sp->tris[t * 3u + 1u], i2 = sp->tris[t * 3u + 2u];
+		v3_tri_area(sp->verts[i0].p, sp->verts[i1].p, sp->verts[i2].p, &init_area[t * 3u]);
+	}
+
+	if (role == RTM_JACKAL_EYES)
+	{
+		for (int64_t g = 0; g < ng; g++)
+		{
+			double px = gpos[g * 3 + 0], py = gpos[g * 3 + 1], pz = gpos[g * 3 + 2];
+			double cy = (py >= 0.0) ? 0.0198 : -0.0198;
+			double rx = px - 0.0599, ry = py - cy, rz = pz - 0.5857;
+			double rlen = sqrt(rx * rx + ry * ry + rz * rz);
+			if (rlen > 1e-7 && rlen < 0.05)
+			{
+				double sc = 0.02127 / rlen;
+				gdelta[g * 3 + 0] = 0.88 * (0.0599 + rx * sc - px);
+				gdelta[g * 3 + 1] = 0.88 * (cy + ry * sc - py);
+				gdelta[g * 3 + 2] = 0.88 * (0.5857 + rz * sc - pz);
+			}
+		}
+	}
+	else
+	{
+		struct rtm_jkl_edge *edges = (struct rtm_jkl_edge *)malloc((size_t)tc * 3u * sizeof(*edges));
+		uint8_t *gfixed = (uint8_t *)calloc((size_t)ng, sizeof(uint8_t));
+		uint32_t *gsoft_cnt = (uint32_t *)calloc((size_t)ng, sizeof(uint32_t));
+		double *gpts = (double *)malloc((size_t)ng * 3u * sizeof(double));
+		double *gacc = (double *)malloc((size_t)ng * 3u * sizeof(double));
+		double *gw   = (double *)malloc((size_t)ng * sizeof(double));
+		if (edges && gfixed && gsoft_cnt && gpts && gacc && gw)
+		{
+			uint32_t ec = 0u;
+			for (uint32_t t = 0; t < tc; t++)
+			{
+				uint32_t tg[3] = { vg[sp->tris[t * 3u + 0u]], vg[sp->tris[t * 3u + 1u]], vg[sp->tris[t * 3u + 2u]] };
+				for (int k = 0; k < 3; k++)
+				{
+					uint32_t u = tg[k], v = tg[(k + 1) % 3];
+					if (u == v) continue;
+					edges[ec].a = (u < v) ? u : v;
+					edges[ec].b = (u < v) ? v : u;
+					ec++;
+				}
+			}
+			qsort(edges, ec, sizeof(*edges), rtm_cmp_jkl_edge);
+			uint32_t uec = 0u, idx = 0u;
+			while (idx < ec)
+			{
+				uint32_t run = 1u;
+				while (idx + run < ec && edges[idx + run].a == edges[idx].a && edges[idx + run].b == edges[idx].b)
+					run++;
+				if (run != 2u) { gfixed[edges[idx].a] = 1; gfixed[edges[idx].b] = 1; }
+				edges[uec++] = edges[idx];
+				idx += run;
+			}
+			for (uint32_t i = 0; i < vc; i++)
+			{
+				double uu = rtm_fract(sp->verts[i].uv[0]);
+				double vv = rtm_fract(sp->verts[i].uv[1]);
+				int in_s = (role == RTM_JACKAL_HEAD) ? (vv < 0.46) : (uu < 0.54 && vv < 0.70);
+				if (in_s) gsoft_cnt[vg[i]]++;
+			}
+			for (int64_t g = 0; g < ng; g++)
+				if (!gfixed[g] && gcount[g] > 0u && gsoft_cnt[g] == gcount[g]) gsoft[g] = 1;
+
+			memcpy(gpts, gpos, (size_t)ng * 3u * sizeof(double));
+			for (int iter = 0; iter < 4; iter++)
+			{
+				memset(gacc, 0, (size_t)ng * 3u * sizeof(double));
+				memset(gw, 0, (size_t)ng * sizeof(double));
+				for (uint32_t e = 0; e < uec; e++)
+				{
+					uint32_t a = edges[e].a, b = edges[e].b;
+					for (int d = 0; d < 3; d++) { gacc[a*3u+d] += gpts[b*3u+d]; gacc[b*3u+d] += gpts[a*3u+d]; }
+					gw[a] += 1.0; gw[b] += 1.0;
+				}
+				for (int64_t g = 0; g < ng; g++)
+				{
+					if (gsoft[g] && gw[g] > 0.5)
+					{
+						double invw = 1.0 / gw[g];
+						for (int d = 0; d < 3; d++)
+							gpts[g*3+d] += 0.61 * (gacc[g*3+d] * invw - gpts[g*3+d]);
+					}
+				}
+			}
+			for (int64_t g = 0; g < ng; g++)
+			{
+				double dx = gpts[g*3+0] - gpos[g*3+0];
+				double dy = gpts[g*3+1] - gpos[g*3+1];
+				double dz = gpts[g*3+2] - gpos[g*3+2];
+				double len = sqrt(dx*dx + dy*dy + dz*dz);
+				if (gpos[g*3+2] < 0.002) { dx = dy = dz = 0.0; }
+				else if (len > 0.00132) { double sc = 0.00132 / len; dx *= sc; dy *= sc; dz *= sc; }
+				gdelta[g*3+0] = dx; gdelta[g*3+1] = dy; gdelta[g*3+2] = dz;
+			}
+		}
+		free(edges); free(gfixed); free(gsoft_cnt); free(gpts); free(gacc); free(gw);
+	}
+
+	/* 18-step orientation-preserving area backoff */
+	for (int step = 0; step < 18; step++)
+	{
+		int any_bad = 0;
+		for (uint32_t t = 0; t < tc; t++)
+		{
+			const double *ia0 = &init_area[t * 3u];
+			double init2 = v3_dot(ia0, ia0);
+			if (init2 <= 1e-22) continue;
+			uint32_t i0 = sp->tris[t * 3u + 0u], i1 = sp->tris[t * 3u + 1u], i2 = sp->tris[t * 3u + 2u];
+			uint32_t ga = vg[i0], gb = vg[i1], gc = vg[i2];
+			double pa[3], pb[3], pc[3], na[3];
+			for (int d = 0; d < 3; d++)
+			{
+				pa[d] = sp->verts[i0].p[d] + gdelta[ga*3u+d];
+				pb[d] = sp->verts[i1].p[d] + gdelta[gb*3u+d];
+				pc[d] = sp->verts[i2].p[d] + gdelta[gc*3u+d];
+			}
+			v3_tri_area(pa, pb, pc, na);
+			if (v3_dot(na, ia0) < 0.47 * init2)
+			{
+				any_bad = 1;
+				for (int d = 0; d < 3; d++)
+				{
+					gdelta[ga*3u+d] *= 0.46;
+					gdelta[gb*3u+d] *= 0.46;
+					gdelta[gc*3u+d] *= 0.46;
+				}
+			}
+		}
+		if (!any_bad) break;
+	}
+
+	double *smooth_n = (role != RTM_JACKAL_EYES) ? (double *)calloc((size_t)ng * 3u, sizeof(double)) : NULL;
+	if (smooth_n)
+	{
+		for (uint32_t t = 0; t < tc; t++)
+		{
+			uint32_t i0 = sp->tris[t * 3u + 0u], i1 = sp->tris[t * 3u + 1u], i2 = sp->tris[t * 3u + 2u];
+			uint32_t ga = vg[i0], gb = vg[i1], gc = vg[i2];
+			double pa[3], pb[3], pc[3], fn[3];
+			for (int d = 0; d < 3; d++)
+			{
+				pa[d] = sp->verts[i0].p[d] + gdelta[ga*3u+d];
+				pb[d] = sp->verts[i1].p[d] + gdelta[gb*3u+d];
+				pc[d] = sp->verts[i2].p[d] + gdelta[gc*3u+d];
+			}
+			v3_tri_area(pa, pb, pc, fn);
+			for (int d = 0; d < 3; d++)
+			{
+				smooth_n[ga*3u+d] += fn[d];
+				smooth_n[gb*3u+d] += fn[d];
+				smooth_n[gc*3u+d] += fn[d];
+			}
+		}
+	}
+
+	for (uint32_t i = 0; i < vc; i++)
+	{
+		struct rt_refine_vert_d *v = &sp->verts[i];
+		uint32_t g = vg[i];
+		double old_n[3] = { v->n[0], v->n[1], v->n[2] };
+		double dx = gdelta[g*3u+0u], dy = gdelta[g*3u+1u], dz = gdelta[g*3u+2u];
+		int changed = 0;
+		if (sqrt(dx*dx + dy*dy + dz*dz) > 1e-7)
+		{
+			v->p[0] += dx; v->p[1] += dy; v->p[2] += dz;
+			changed = 1;
+		}
+		if (role == RTM_JACKAL_EYES)
+		{
+			double cy = (v->p[1] >= 0.0) ? 0.0198 : -0.0198;
+			double rn[3] = { v->p[0] - 0.0599, v->p[1] - cy, v->p[2] - 0.5857 };
+			if (v3_unit(rn) > 1e-10)
+			{
+				memcpy(v->n, rn, sizeof(rn));
+				rtm_vert_reorth_tbn(v, old_n);
+			}
+		}
+		else if (changed && smooth_n && gsoft[g])
+		{
+			double sn[3] = { smooth_n[g*3u+0u], smooth_n[g*3u+1u], smooth_n[g*3u+2u] };
+			if (v3_unit(sn) > 1e-10 && v3_dot(sn, old_n) > 0.35)
+			{
+				double bn[3] = {
+					old_n[0] * 0.35 + sn[0] * 0.65,
+					old_n[1] * 0.35 + sn[1] * 0.65,
+					old_n[2] * 0.35 + sn[2] * 0.65
+				};
+				if (v3_unit(bn) > 1e-10)
+				{
+					memcpy(v->n, bn, sizeof(bn));
+					rtm_vert_reorth_tbn(v, old_n);
+				}
+			}
+		}
+	}
+
+	free(smooth_n); free(vg); free(gpos); free(gbone);
+	free(gdelta); free(init_area); free(gcount); free(gsoft);
+	return 1;
+}
+
+static void rtm_jackal_shield_tan(
+	uint32_t gi, uint32_t gk,
+	const uint32_t *rep_vert,
+	const struct rt_refine_vert_d *in_v,
+	const int64_t *bnd_n0, const int64_t *bnd_n1, const uint8_t *bnd_deg,
+	double out_tan[3])
+{
+	out_tan[0] = out_tan[1] = out_tan[2] = 0.0;
+	if (bnd_deg[gi] != 2u) return;
+	int64_t prev = (bnd_n0[gi] == (int64_t)gk) ? bnd_n1[gi] : ((bnd_n1[gi] == (int64_t)gk) ? bnd_n0[gi] : -1);
+	if (prev < 0) return;
+
+	uint32_t vi = rep_vert[gi], vk = rep_vert[gk], vp = rep_vert[prev];
+	double du = rtm_fract(in_v[vi].uv[0]) - 0.5;
+	double dv = rtm_fract(in_v[vi].uv[1]) - 0.5;
+	if (sqrt(du * du + dv * dv) < 0.12) return;
+
+	double d[3], z[3];
+	v3_sub(in_v[vk].p, in_v[vi].p, d);
+	v3_sub(in_v[vi].p, in_v[vp].p, z);
+	if (v3_dot(d, z) <= 0.0) return;
+	double dl = v3_len(d), zl = v3_len(z);
+	if (dl <= 1e-9 || zl <= 1e-9) return;
+	double del[3] = { d[0]/dl + z[0]/zl, d[1]/dl + z[1]/zl, d[2]/dl + z[2]/zl };
+	if (v3_unit(del) <= 1e-9) return;
+	for (int c = 0; c < 3; c++) out_tan[c] = dl * del[c] - d[c];
+}
+
+static int rtm_jackal_refine_shield(struct rtm_subpart_d *sp, int tier)
+{
+	int div = (tier <= 0) ? 4 : ((tier == 1) ? 2 : 1);
+	if (div <= 1 || sp->vcount < 3u || sp->tcount < 1u)
+		return 1;
+
+	uint32_t vc = sp->vcount, tc = sp->tcount;
+	/* Weld shield vertices by quantized UV (1e4) */
+	uint32_t *vg = (uint32_t *)malloc((size_t)vc * sizeof(uint32_t));
+	uint32_t *rep = (uint32_t *)malloc((size_t)vc * sizeof(uint32_t));
+	int64_t *ku = (int64_t *)malloc((size_t)vc * sizeof(int64_t));
+	int64_t *kv = (int64_t *)malloc((size_t)vc * sizeof(int64_t));
+	if (!vg || !rep || !ku || !kv) { free(vg); free(rep); free(ku); free(kv); return 0; }
+
+	uint32_t ng = 0u;
+	for (uint32_t i = 0; i < vc; i++)
+	{
+		int64_t uq = (int64_t)llround(sp->verts[i].uv[0] * 1e4);
+		int64_t vq = (int64_t)llround(sp->verts[i].uv[1] * 1e4);
+		uint32_t found = UINT32_MAX;
+		for (uint32_t g = 0; g < ng; g++)
+		{
+			if (ku[g] == uq && kv[g] == vq) { found = g; break; }
+		}
+		if (found == UINT32_MAX)
+		{
+			found = ng++;
+			ku[found] = uq; kv[found] = vq; rep[found] = i;
+		}
+		vg[i] = found;
+	}
+
+	struct rtm_jkl_edge *edges = (struct rtm_jkl_edge *)malloc((size_t)tc * 3u * sizeof(*edges));
+	int64_t *bnd_n0 = (int64_t *)malloc((size_t)ng * sizeof(int64_t));
+	int64_t *bnd_n1 = (int64_t *)malloc((size_t)ng * sizeof(int64_t));
+	uint8_t *bnd_deg = (uint8_t *)calloc((size_t)ng, sizeof(uint8_t));
+	if (!edges || !bnd_n0 || !bnd_n1 || !bnd_deg)
+	{
+		free(vg); free(rep); free(ku); free(kv);
+		free(edges); free(bnd_n0); free(bnd_n1); free(bnd_deg);
+		return 0;
+	}
+	for (uint32_t g = 0; g < ng; g++) { bnd_n0[g] = -1; bnd_n1[g] = -1; }
+
+	uint32_t ec = 0u;
+	for (uint32_t t = 0; t < tc; t++)
+	{
+		uint32_t tg[3] = { vg[sp->tris[t*3u+0u]], vg[sp->tris[t*3u+1u]], vg[sp->tris[t*3u+2u]] };
+		for (int k = 0; k < 3; k++)
+		{
+			uint32_t a = tg[k], b = tg[(k + 1) % 3];
+			if (a == b) continue;
+			edges[ec].a = (a < b) ? a : b;
+			edges[ec].b = (a < b) ? b : a;
+			ec++;
+		}
+	}
+	qsort(edges, ec, sizeof(*edges), rtm_cmp_jkl_edge);
+	for (uint32_t idx = 0; idx < ec; )
+	{
+		uint32_t run = 1u;
+		while (idx + run < ec && edges[idx+run].a == edges[idx].a && edges[idx+run].b == edges[idx].b) run++;
+		if (run == 1u)
+		{
+			uint32_t a = edges[idx].a, b = edges[idx].b;
+			if (bnd_deg[a] == 0u) bnd_n0[a] = (int64_t)b;
+			else if (bnd_deg[a] == 1u) bnd_n1[a] = (int64_t)b;
+			if (bnd_deg[a] < 255u) bnd_deg[a]++;
+			if (bnd_deg[b] == 0u) bnd_n0[b] = (int64_t)a;
+			else if (bnd_deg[b] == 1u) bnd_n1[b] = (int64_t)a;
+			if (bnd_deg[b] < 255u) bnd_deg[b]++;
+		}
+		idx += run;
+	}
+
+	uint32_t per_tri_v = (uint32_t)((div + 1) * (div + 2) / 2);
+	struct rtm_subpart_d dst;
+	memset(&dst, 0, sizeof(dst));
+	dst.mat_id = sp->mat_id;
+	dst.is_opaque = sp->is_opaque;
+	dst.max_nodes = sp->max_nodes;
+	if (!rtm_subpart_reserve(&dst, tc * per_tri_v, tc * (uint32_t)(div * div)))
+	{
+		free(vg); free(rep); free(ku); free(kv);
+		free(edges); free(bnd_n0); free(bnd_n1); free(bnd_deg);
+		return 0;
+	}
+
+	for (uint32_t t = 0; t < tc; t++)
+	{
+		uint32_t ia = sp->tris[t*3u+0u], ib = sp->tris[t*3u+1u], ic = sp->tris[t*3u+2u];
+		const struct rt_refine_vert_d *va = &sp->verts[ia], *vb = &sp->verts[ib], *vc_p = &sp->verts[ic];
+		uint32_t tg[3] = { vg[ia], vg[ib], vg[ic] };
+		int is_bnd[3];
+		double tfwd[3][3], trev[3][3];
+		for (int e = 0; e < 3; e++)
+		{
+			uint32_t g0 = tg[e], g1 = tg[(e + 1) % 3];
+			is_bnd[e] = (bnd_deg[g0] > 0u && ((bnd_n0[g0] == (int64_t)g1) || (bnd_deg[g0] >= 2u && bnd_n1[g0] == (int64_t)g1)));
+			if (is_bnd[e])
+			{
+				rtm_jackal_shield_tan(g0, g1, rep, sp->verts, bnd_n0, bnd_n1, bnd_deg, tfwd[e]);
+				rtm_jackal_shield_tan(g1, g0, rep, sp->verts, bnd_n0, bnd_n1, bnd_deg, trev[e]);
+			}
+		}
+		uint32_t row_start[8];
+		for (int r = 0; r <= div; r++)
+		{
+			row_start[r] = dst.vcount;
+			for (int c = 0; c <= div - r; c++)
+			{
+				double w[3];
+				w[1] = (double)c / (double)div;
+				w[2] = (double)r / (double)div;
+				w[0] = 1.0 - w[1] - w[2];
+				struct rt_refine_vert_d dv_out;
+				rtm_interp_vert_bary(va, vb, vc_p, w[0], w[1], w[2], sp->max_nodes, &dv_out);
+				for (int d = 0; d < 3; d++)
+					dv_out.p[d] = w[0]*va->p[d] + w[1]*vb->p[d] + w[2]*vc_p->p[d];
+				for (int e = 0; e < 3; e++)
+				{
+					if (is_bnd[e])
+					{
+						double wa = w[e], wb = w[(e + 1) % 3], k = 0.92 * wa * wb;
+						for (int d = 0; d < 3; d++)
+							dv_out.p[d] += k * (wa * tfwd[e][d] + wb * trev[e][d]);
+					}
+				}
+				/* Rigid wrist-bone preservation */
+				const struct rt_refine_vert_d *dom = (w[0] >= w[1] && w[0] >= w[2]) ? va : ((w[1] >= w[2]) ? vb : vc_p);
+				dv_out.n0 = dom->n0; dv_out.n1 = dom->n1; dv_out.w0 = dom->w0; dv_out.w1 = dom->w1;
+				dst.verts[dst.vcount++] = dv_out;
+			}
+		}
+		for (int r = 0; r < div; r++)
+		{
+			uint32_t r0 = row_start[r], r1 = row_start[r + 1];
+			for (int c = 0; c < div - r; c++)
+			{
+				dst.tris[dst.tcount*3u+0u] = r0 + (uint32_t)c;
+				dst.tris[dst.tcount*3u+1u] = r0 + (uint32_t)c + 1u;
+				dst.tris[dst.tcount*3u+2u] = r1 + (uint32_t)c;
+				dst.tcount++;
+				if (c + 1 < div - r)
+				{
+					dst.tris[dst.tcount*3u+0u] = r0 + (uint32_t)c + 1u;
+					dst.tris[dst.tcount*3u+1u] = r1 + (uint32_t)c + 1u;
+					dst.tris[dst.tcount*3u+2u] = r1 + (uint32_t)c;
+					dst.tcount++;
+				}
+			}
+		}
+	}
+
+	free(vg); free(rep); free(ku); free(kv);
+	free(edges); free(bnd_n0); free(bnd_n1); free(bnd_deg);
+	rtm_subpart_free(sp);
+	*sp = dst;
+	return 1;
+}
+
+/* ---------- M12 Warthog R8 Hull Refiner (PN + Door-Step Relief + Steering Torus) ---------- */
+
+static const double g_rtm_wh_sockets[9][2] = {
+	{ 319.6, 413.0 }, { 328.0, 413.0 }, { 266.0, 426.5 },
+	{ 305.5, 426.5 }, { 346.5, 426.5 }, { 208.5, 409.5 },
+	{ 226.5, 409.5 }, { 382.0, 407.5 }, { 403.0, 407.5 }
+};
+
+static const double g_rtm_wh_rects[9][5] = {
+	{ 207.00, 394.5, 10.0, 5.70, 1.70 },
+	{ 261.70, 416.6,  3.0, 2.47, 0.68 },
+	{ 271.60, 416.6,  3.0, 2.47, 0.68 },
+	{ 248.46, 445.7, 1.38, 2.80, 0.80 },
+	{ 253.38, 445.7, 1.38, 2.80, 0.80 },
+	{ 258.30, 445.7, 1.38, 2.80, 0.80 },
+	{ 263.22, 445.7, 1.38, 2.80, 0.80 },
+	{ 268.14, 445.7, 1.38, 2.80, 0.80 },
+	{ 273.06, 445.7, 1.38, 2.80, 0.80 }
+};
+
+static double rtm_wh_top_interp(double u)
+{
+	if (u <= 231.0) return 406.0;
+	if (u < 258.0)  return 406.0 + 17.0 * ((u - 231.0) / 27.0);
+	if (u <= 354.0) return 423.0;
+	if (u < 378.0)  return 423.0 - 20.0 * ((u - 354.0) / 24.0);
+	return 403.0;
+}
+
+static double rtm_wh_step_relief(double u, double y)
+{
+	double top = rtm_wh_top_interp(u);
+	double rim = y - top;
+	double d = y - 437.7 + 0.718 * (u > 372.0 ? u - 372.0 : 0.0) + 0.619 * (u < 244.0 ? 244.0 - u : 0.0);
+	double q = fabs(u - 307.7) - 57.58; if (q < 0.0) q = 0.0;
+	double r = fabs(y - 460.1) - 1.50;  if (r < 0.0) r = 0.0;
+	double well = rtm_hypot(q, r) - 2.42;
+	double e1 = (rim - 1.4) / 0.68, e2 = d / 0.61, e3 = (d - 14.65) / 0.56;
+	double e4 = (fabs(u - 307.65) - 64.0) / 0.59, e5 = (well - 0.18) / 0.71;
+
+	double t = 0.0028 * rtm_smooth_range(-0.45, 1.0, rim) + 0.0015 * exp(-(e1 * e1));
+	t -= 0.0026 * rtm_smooth_range(-0.6, 0.6, d) * rtm_smooth_range(15.2, 14.0, d);
+	t -= 0.0018 * exp(-(e2 * e2)) + 0.0015 * exp(-(e3 * e3));
+	t -= 0.0013 * exp(-(e4 * e4)) * rtm_smooth_range(0.1, 1.0, d);
+	t += 0.00165 * exp(-(e5 * e5));
+	t -= 0.0057 * rtm_smooth_range(0.18, -1.07, well);
+	double rib_phase = fabs(rtm_pos_mod(u * 0.362, 1.0) - 0.5);
+	t += 0.00265 * rtm_smooth_range(-0.5, -1.5, well) * rtm_smooth_range(0.26, 0.06, rib_phase);
+	for (int i = 0; i < 9; i++)
+	{
+		double rr = rtm_hypot(u - g_rtm_wh_sockets[i][0], y - g_rtm_wh_sockets[i][1]);
+		double er = (rr - 1.34) / 0.35;
+		t += 0.00072 * exp(-(er * er)) - 0.00215 * rtm_smooth_range(1.29, 0.59, rr);
+	}
+	t *= rtm_smooth_range(203.0, 218.0, u) * rtm_smooth_range(410.0, 395.0, u)
+	   * rtm_smooth_range(401.0, 406.0, y) * rtm_smooth_range(470.0, 465.5, y);
+	for (int i = 0; i < 9; i++)
+	{
+		double cx = g_rtm_wh_rects[i][0], cy = g_rtm_wh_rects[i][1];
+		double hw = g_rtm_wh_rects[i][2], hh = g_rtm_wh_rects[i][3], rad = g_rtm_wh_rects[i][4];
+		double x0 = fabs(u - cx) - hw + rad, y0 = fabs(y - cy) - hh + rad;
+		double cx0 = x0 > 0.0 ? x0 : 0.0, cy0 = y0 > 0.0 ? y0 : 0.0;
+		double mxy = x0 > y0 ? x0 : y0;
+		double dist = rtm_hypot(cx0, cy0) + (mxy < 0.0 ? mxy : 0.0) - rad;
+		double depth = (cy > 440.0) ? 0.0029 : 0.00118;
+		double ed = (dist + 0.12) / 0.38;
+		t -= rtm_smooth_range(0.48, -0.55, dist) * depth + 0.00073 * exp(-(ed * ed));
+	}
+	return t;
+}
+
+static int rtm_wh_is_step_tri(
+	const struct rt_refine_vert_d *v, uint32_t i0, uint32_t i1, uint32_t i2,
+	double out_u[3], double out_v[3])
+{
+	double ym = (v[i0].p[1] + v[i1].p[1] + v[i2].p[1]) / 3.0;
+	if (fabs(ym) <= 0.31) return 0;
+	uint32_t idx[3] = { i0, i1, i2 };
+	double umin = 1e9, umax = -1e9, vmin = 1e9, vmax = -1e9;
+	for (int k = 0; k < 3; k++)
+	{
+		out_u[k] = rtm_pos_mod(v[idx[k]].uv[0], 1.0) * 512.0;
+		out_v[k] = rtm_pos_mod(v[idx[k]].uv[1], 1.0) * 512.0;
+		if (out_u[k] < umin) umin = out_u[k];
+		if (out_u[k] > umax) umax = out_u[k];
+		if (out_v[k] < vmin) vmin = out_v[k];
+		if (out_v[k] > vmax) vmax = out_v[k];
+	}
+	if (umax <= 193.0 || umin >= 412.0 || vmax <= 384.0 || vmin >= 472.0) return 0;
+	if ((umax - umin) > 190.0 || (vmax - vmin) > 140.0) return 0;
+	double det = (out_u[1] - out_u[0]) * (out_v[2] - out_v[0]) - (out_u[2] - out_u[0]) * (out_v[1] - out_v[0]);
+	return fabs(det) >= 1e-4;
+}
+
+static double rtm_wh_edge_target_uv(double u0, double v0, double u1, double v1, int tier)
+{
+	double um = 0.5 * (u0 + u1), vm = 0.5 * (v0 + v1);
+	double len = rtm_hypot(u1 - u0, v1 - v0);
+	double pad = 0.5 * len + 4.0;
+	double ls = (tier <= 0) ? 1.0 : 1.75;
+	double target = 11.0 * ls;
+	if (um >= 242.0 - pad && um <= 374.0 + pad && vm >= 453.0 - pad && vm <= 468.0 + pad)
+		target = rtm_min(target, 1.65 * ls);
+	if (um >= 244.0 - pad && um <= 278.0 + pad && vm >= 440.0 - pad && vm <= 452.0 + pad)
+		target = rtm_min(target, 1.65 * ls);
+	for (int i = 0; i < 9; i++)
+		if (fabs(um - g_rtm_wh_sockets[i][0]) <= 3.0 + pad && fabs(vm - g_rtm_wh_sockets[i][1]) <= 3.0 + pad)
+			{ target = rtm_min(target, 2.0 * ls); break; }
+	for (int i = 0; i < 3; i++)
+		if (fabs(um - g_rtm_wh_rects[i][0]) <= g_rtm_wh_rects[i][2] + pad &&
+			fabs(vm - g_rtm_wh_rects[i][1]) <= g_rtm_wh_rects[i][3] + pad)
+			{ target = rtm_min(target, 2.4 * ls); break; }
+	double top = rtm_wh_top_interp(um);
+	double d = vm - 437.7 + 0.718 * (um > 372.0 ? um - 372.0 : 0.0) + 0.619 * (um < 244.0 ? 244.0 - um : 0.0);
+	if (fabs(vm - top) <= 3.5 + pad || fabs(d) <= 3.0 + pad || fabs(d - 14.65) <= 3.0 + pad)
+		target = rtm_min(target, 3.2 * ls);
+	return target;
+}
+
+static void rtm_wh_round_steering_wheel(struct rtm_subpart_d *sp)
+{
+	double f[3] = { -0.98544, 0.0, 0.170 };
+	v3_unit(f);
+	const double cx = 0.147, cy = 0.1707, cz = 0.5376, r_major = 0.0584, r_minor = 0.0064;
+	for (uint32_t i = 0; i < sp->vcount; i++)
+	{
+		struct rt_refine_vert_d *v = &sp->verts[i];
+		double rx = v->p[0] - cx, ry = v->p[1] - cy, rz = v->p[2] - cz;
+		double axial = rx * f[0] + ry * f[1] + rz * f[2];
+		if (fabs(axial) > 0.015) continue;
+		double px = rx - axial * f[0], py = ry - axial * f[1], pz = rz - axial * f[2];
+		double rad = sqrt(px * px + py * py + pz * pz);
+		if (rad < 0.051 || rad > 0.068) continue;
+		double dirx = px / rad, diry = py / rad, dirz = pz / rad;
+		double tn[3] = { rx - r_major * dirx, ry - r_major * diry, rz - r_major * dirz };
+		double tube_r = v3_unit(tn);
+		if (tube_r < 0.002 || tube_r > 0.012) continue;
+		double blend = rtm_smooth_range(0.051, 0.0545, rad);
+		double old_n[3] = { v->n[0], v->n[1], v->n[2] };
+		v->p[0] = cx + rx + blend * (r_major * dirx + r_minor * tn[0] - rx);
+		v->p[1] = cy + ry + blend * (r_major * diry + r_minor * tn[1] - ry);
+		v->p[2] = cz + rz + blend * (r_major * dirz + r_minor * tn[2] - rz);
+		double nn[3] = {
+			old_n[0] * (1.0 - 0.85 * blend) + tn[0] * (0.85 * blend),
+			old_n[1] * (1.0 - 0.85 * blend) + tn[1] * (0.85 * blend),
+			old_n[2] * (1.0 - 0.85 * blend) + tn[2] * (0.85 * blend)
+		};
+		if (v3_unit(nn) > 1e-8)
+		{
+			memcpy(v->n, nn, sizeof(nn));
+			rtm_vert_reorth_tbn(v, old_n);
+		}
+	}
+}
+
+/* Generic conforming Red-Green 1->1/2/3/4 edge-bisection pass keyed on welded edges */
+struct rtm_rg_edge
+{
+	uint32_t w_lo, w_hi;
+	int      marked;
+};
+
+static int rtm_rg_mark_edge(struct rtm_rg_edge *tab, uint64_t mask, uint32_t wa, uint32_t wb)
+{
+	if (wa == wb) return 0;
+	uint32_t lo = (wa < wb) ? wa : wb, hi = (wa < wb) ? wb : wa;
+	uint64_t slot = rtm_hash_u64_pair(lo, hi) & mask;
+	for (;;)
+	{
+		if (!tab[slot].marked && tab[slot].w_lo == 0u && tab[slot].w_hi == 0u)
+		{
+			tab[slot].w_lo = lo; tab[slot].w_hi = hi; tab[slot].marked = 1;
+			return 1;
+		}
+		if (tab[slot].w_lo == lo && tab[slot].w_hi == hi)
+		{
+			if (!tab[slot].marked) { tab[slot].marked = 1; return 1; }
+			return 0;
+		}
+		slot = (slot + 1u) & mask;
+	}
+}
+
+static int rtm_rg_query_edge(const struct rtm_rg_edge *tab, uint64_t mask, uint32_t wa, uint32_t wb)
+{
+	if (wa == wb) return 0;
+	uint32_t lo = (wa < wb) ? wa : wb, hi = (wa < wb) ? wb : wa;
+	uint64_t slot = rtm_hash_u64_pair(lo, hi) & mask;
+	for (;;)
+	{
+		if (!tab[slot].marked && tab[slot].w_lo == 0u && tab[slot].w_hi == 0u) return 0;
+		if (tab[slot].w_lo == lo && tab[slot].w_hi == hi) return tab[slot].marked;
+		slot = (slot + 1u) & mask;
+	}
+}
+
+static int rtm_rg_emit_splits(
+	struct rtm_subpart_d *sp,
+	const uint32_t *vw,
+	const struct rtm_rg_edge *wtab,
+	uint64_t wmask)
+{
+	uint32_t vc = sp->vcount, tc = sp->tcount;
+	uint64_t mcap = 64u;
+	while (mcap < (uint64_t)tc * 6u) mcap <<= 1;
+	uint64_t mmask = mcap - 1u;
+	struct rtm_mid_slot *mmap = (struct rtm_mid_slot *)malloc((size_t)mcap * sizeof(*mmap));
+	struct rtm_subpart_d dst;
+	memset(&dst, 0, sizeof(dst));
+	dst.mat_id = sp->mat_id; dst.is_opaque = sp->is_opaque; dst.max_nodes = sp->max_nodes;
+	if (!mmap || !rtm_subpart_reserve(&dst, vc + tc, tc * 2u))
+	{
+		free(mmap); rtm_subpart_free(&dst); return 0;
+	}
+	for (uint64_t s = 0; s < mcap; s++) mmap[s].first_vert = UINT32_MAX;
+	memcpy(dst.verts, sp->verts, (size_t)vc * sizeof(*dst.verts));
+	dst.vcount = vc;
+
+	for (uint32_t t = 0; t < tc; t++)
+	{
+		uint32_t c[6] = { sp->tris[t*3u+0u], sp->tris[t*3u+1u], sp->tris[t*3u+2u], 0u, 0u, 0u };
+		unsigned m = 0u;
+		if (rtm_rg_query_edge(wtab, wmask, vw[c[0]], vw[c[1]])) m |= 1u;
+		if (rtm_rg_query_edge(wtab, wmask, vw[c[1]], vw[c[2]])) m |= 2u;
+		if (rtm_rg_query_edge(wtab, wmask, vw[c[2]], vw[c[0]])) m |= 4u;
+		if (m == 0u)
+		{
+			if (!rtm_subpart_reserve(&dst, dst.vcount, dst.tcount + 1u)) { free(mmap); rtm_subpart_free(&dst); return 0; }
+			dst.tris[dst.tcount*3u+0u] = c[0]; dst.tris[dst.tcount*3u+1u] = c[1]; dst.tris[dst.tcount*3u+2u] = c[2];
+			dst.tcount++;
+			continue;
+		}
+		for (int e = 0; e < 3; e++)
+		{
+			if (!(m & (1u << e))) continue;
+			uint32_t va = c[e], vb = c[(e + 1) % 3];
+			int ins = 0;
+			uint32_t mid = rtm_mid_lookup_or_insert(mmap, mmask, va, vb, dst.vcount, &ins);
+			if (ins)
+			{
+				if (!rtm_subpart_reserve(&dst, dst.vcount + 1u, dst.tcount + 4u)) { free(mmap); rtm_subpart_free(&dst); return 0; }
+				struct rt_refine_vert_d mv;
+				rtm_interp_vert_bary(&sp->verts[va], &sp->verts[vb], &sp->verts[va], 0.5, 0.5, 0.0, sp->max_nodes, &mv);
+				for (int d = 0; d < 3; d++) mv.p[d] = 0.5 * (sp->verts[va].p[d] + sp->verts[vb].p[d]);
+				dst.verts[dst.vcount++] = mv;
+			}
+			c[3 + e] = mid;
+		}
+		if (!rtm_subpart_reserve(&dst, dst.vcount, dst.tcount + 4u)) { free(mmap); rtm_subpart_free(&dst); return 0; }
+		if (m == 1u)
+		{
+			dst.tris[dst.tcount*3u+0u]=c[0]; dst.tris[dst.tcount*3u+1u]=c[3]; dst.tris[dst.tcount*3u+2u]=c[2]; dst.tcount++;
+			dst.tris[dst.tcount*3u+0u]=c[3]; dst.tris[dst.tcount*3u+1u]=c[1]; dst.tris[dst.tcount*3u+2u]=c[2]; dst.tcount++;
+		}
+		else if (m == 2u)
+		{
+			dst.tris[dst.tcount*3u+0u]=c[1]; dst.tris[dst.tcount*3u+1u]=c[4]; dst.tris[dst.tcount*3u+2u]=c[0]; dst.tcount++;
+			dst.tris[dst.tcount*3u+0u]=c[4]; dst.tris[dst.tcount*3u+1u]=c[2]; dst.tris[dst.tcount*3u+2u]=c[0]; dst.tcount++;
+		}
+		else if (m == 4u)
+		{
+			dst.tris[dst.tcount*3u+0u]=c[2]; dst.tris[dst.tcount*3u+1u]=c[5]; dst.tris[dst.tcount*3u+2u]=c[1]; dst.tcount++;
+			dst.tris[dst.tcount*3u+0u]=c[5]; dst.tris[dst.tcount*3u+1u]=c[0]; dst.tris[dst.tcount*3u+2u]=c[1]; dst.tcount++;
+		}
+		else if (m == 3u)
+		{
+			dst.tris[dst.tcount*3u+0u]=c[3]; dst.tris[dst.tcount*3u+1u]=c[1]; dst.tris[dst.tcount*3u+2u]=c[4]; dst.tcount++;
+			dst.tris[dst.tcount*3u+0u]=c[0]; dst.tris[dst.tcount*3u+1u]=c[3]; dst.tris[dst.tcount*3u+2u]=c[4]; dst.tcount++;
+			dst.tris[dst.tcount*3u+0u]=c[0]; dst.tris[dst.tcount*3u+1u]=c[4]; dst.tris[dst.tcount*3u+2u]=c[2]; dst.tcount++;
+		}
+		else if (m == 6u)
+		{
+			dst.tris[dst.tcount*3u+0u]=c[4]; dst.tris[dst.tcount*3u+1u]=c[2]; dst.tris[dst.tcount*3u+2u]=c[5]; dst.tcount++;
+			dst.tris[dst.tcount*3u+0u]=c[1]; dst.tris[dst.tcount*3u+1u]=c[4]; dst.tris[dst.tcount*3u+2u]=c[5]; dst.tcount++;
+			dst.tris[dst.tcount*3u+0u]=c[1]; dst.tris[dst.tcount*3u+1u]=c[5]; dst.tris[dst.tcount*3u+2u]=c[0]; dst.tcount++;
+		}
+		else if (m == 5u)
+		{
+			dst.tris[dst.tcount*3u+0u]=c[5]; dst.tris[dst.tcount*3u+1u]=c[0]; dst.tris[dst.tcount*3u+2u]=c[3]; dst.tcount++;
+			dst.tris[dst.tcount*3u+0u]=c[2]; dst.tris[dst.tcount*3u+1u]=c[5]; dst.tris[dst.tcount*3u+2u]=c[3]; dst.tcount++;
+			dst.tris[dst.tcount*3u+0u]=c[2]; dst.tris[dst.tcount*3u+1u]=c[3]; dst.tris[dst.tcount*3u+2u]=c[1]; dst.tcount++;
+		}
+		else
+		{
+			dst.tris[dst.tcount*3u+0u]=c[0]; dst.tris[dst.tcount*3u+1u]=c[3]; dst.tris[dst.tcount*3u+2u]=c[5]; dst.tcount++;
+			dst.tris[dst.tcount*3u+0u]=c[3]; dst.tris[dst.tcount*3u+1u]=c[1]; dst.tris[dst.tcount*3u+2u]=c[4]; dst.tcount++;
+			dst.tris[dst.tcount*3u+0u]=c[5]; dst.tris[dst.tcount*3u+1u]=c[4]; dst.tris[dst.tcount*3u+2u]=c[2]; dst.tcount++;
+			dst.tris[dst.tcount*3u+0u]=c[3]; dst.tris[dst.tcount*3u+1u]=c[4]; dst.tris[dst.tcount*3u+2u]=c[5]; dst.tcount++;
+		}
+	}
+	free(mmap);
+	rtm_subpart_free(sp);
+	*sp = dst;
+	return 1;
+}
+
+static int rtm_warthog_refine_hull(struct rtm_subpart_d *sp, int tier)
+{
+	int pn_mode = (tier <= 0) ? 2 : ((tier == 1) ? 1 : 0);
+	uint32_t max_tris = (tier <= 0) ? 16000u : 8500u;
+	int max_passes = (tier <= 0) ? 6 : ((tier == 1) ? 4 : 0);
+
+	if (rtm_env_default_on("HALO_MODEL_TESSELLATION"))
+		if (!rtm_subpart_pn_refine(sp, pn_mode, max_tris))
+			return 0;
+
+	if (!rtm_env_default_on("HALO_WARTHOG_R8_GEO"))
+		return 1;
+
+	/* Feature-adaptive door-step Red-Green tessellation */
+	for (int pass = 0; pass < max_passes && sp->tcount < max_tris; pass++)
+	{
+		uint32_t vc = sp->vcount, tc = sp->tcount;
+		uint32_t *vw = (uint32_t *)malloc((size_t)vc * sizeof(uint32_t));
+		double *wpos = (double *)malloc((size_t)vc * 3u * sizeof(double));
+		int16_t *wbone = (int16_t *)malloc((size_t)vc * sizeof(int16_t));
+		uint64_t wcap = 64u;
+		while (wcap < (uint64_t)tc * 8u) wcap <<= 1;
+		uint64_t wmask = wcap - 1u;
+		struct rtm_rg_edge *wtab = (struct rtm_rg_edge *)calloc((size_t)wcap, sizeof(*wtab));
+		if (!vw || !wpos || !wbone || !wtab)
+		{
+			free(vw); free(wpos); free(wbone); free(wtab); break;
+		}
+		rtm_weld_pos_bone(sp->verts, vc, 1e-5, 0, vw, wpos, wbone);
+		uint32_t marked = 0u;
+		for (uint32_t t = 0; t < tc && tc + marked * 2u < max_tris; t++)
+		{
+			uint32_t idx[3] = { sp->tris[t*3u+0u], sp->tris[t*3u+1u], sp->tris[t*3u+2u] };
+			double u[3], v[3];
+			if (!rtm_wh_is_step_tri(sp->verts, idx[0], idx[1], idx[2], u, v)) continue;
+			for (int e = 0; e < 3; e++)
+			{
+				int a = e, b = (e + 1) % 3;
+				double elen = rtm_hypot(u[b] - u[a], v[b] - v[a]);
+				if (elen > rtm_wh_edge_target_uv(u[a], v[a], u[b], v[b], tier) && vw[idx[a]] != vw[idx[b]])
+				{
+					if (rtm_rg_mark_edge(wtab, wmask, vw[idx[a]], vw[idx[b]]))
+					{
+						marked++;
+						if (tc + marked * 2u >= max_tris) break;
+					}
+				}
+			}
+		}
+		if (marked == 0u) { free(vw); free(wpos); free(wbone); free(wtab); break; }
+		int ok = rtm_rg_emit_splits(sp, vw, wtab, wmask);
+		free(vw); free(wpos); free(wbone); free(wtab);
+		if (!ok) break;
+	}
+
+	/* Apply R8 signed relief displacement + 32-step area backoff + normal-delta transfer */
+	if (tier < 2)
+	{
+		uint32_t vc = sp->vcount, tc = sp->tcount;
+		uint32_t *vw = (uint32_t *)malloc((size_t)vc * sizeof(uint32_t));
+		double *wpos = (double *)malloc((size_t)vc * 3u * sizeof(double));
+		int16_t *wbone = (int16_t *)malloc((size_t)vc * sizeof(int16_t));
+		if (vw && wpos && wbone)
+		{
+			int64_t nw = rtm_weld_pos_bone(sp->verts, vc, 1e-5, 0, vw, wpos, wbone);
+			uint8_t *in_step = (uint8_t *)calloc((size_t)vc, 1u);
+			double *orig_p = (double *)malloc((size_t)vc * 3u * sizeof(double));
+			double *area_b = (double *)malloc((size_t)tc * 3u * sizeof(double));
+			double *tsign  = (double *)malloc((size_t)tc * sizeof(double));
+			double *off_s  = (nw > 0) ? (double *)calloc((size_t)nw * 3u, sizeof(double)) : NULL;
+			double *off_lo = (nw > 0) ? (double *)malloc((size_t)nw * 3u * sizeof(double)) : NULL;
+			double *off_hi = (nw > 0) ? (double *)malloc((size_t)nw * 3u * sizeof(double)) : NULL;
+			uint32_t *off_c = (nw > 0) ? (uint32_t *)calloc((size_t)nw, sizeof(uint32_t)) : NULL;
+			double *acc_a  = (nw > 0) ? (double *)calloc((size_t)nw * 3u, sizeof(double)) : NULL;
+			double *acc_b  = (nw > 0) ? (double *)calloc((size_t)nw * 3u, sizeof(double)) : NULL;
+			if (nw > 0 && in_step && orig_p && area_b && tsign && off_s && off_lo && off_hi && off_c && acc_a && acc_b)
+			{
+				for (int64_t i = 0; i < nw * 3; i++) { off_lo[i] = DBL_MAX; off_hi[i] = -DBL_MAX; }
+				for (uint32_t i = 0; i < vc; i++) memcpy(&orig_p[i * 3u], sp->verts[i].p, 24u);
+				for (uint32_t t = 0; t < tc; t++)
+				{
+					uint32_t i0 = sp->tris[t*3u+0u], i1 = sp->tris[t*3u+1u], i2 = sp->tris[t*3u+2u];
+					double ax[3], u[3], v[3];
+					v3_tri_area(sp->verts[i0].p, sp->verts[i1].p, sp->verts[i2].p, ax);
+					memcpy(&area_b[t * 3u], ax, 24u);
+					double mn[3] = {
+						sp->verts[i0].n[0]+sp->verts[i1].n[0]+sp->verts[i2].n[0],
+						sp->verts[i0].n[1]+sp->verts[i1].n[1]+sp->verts[i2].n[1],
+						sp->verts[i0].n[2]+sp->verts[i1].n[2]+sp->verts[i2].n[2]
+					};
+					tsign[t] = (v3_dot(ax, mn) < 0.0) ? -1.0 : 1.0;
+					if (rtm_wh_is_step_tri(sp->verts, i0, i1, i2, u, v))
+						{ in_step[i0] = 1; in_step[i1] = 1; in_step[i2] = 1; }
+				}
+				for (uint32_t i = 0; i < vc; i++)
+				{
+					uint32_t w = vw[i];
+					double ox = 0.0, oy = 0.0, oz = 0.0;
+					if (in_step[i])
+					{
+						double u = rtm_pos_mod(sp->verts[i].uv[0], 1.0) * 512.0;
+						double y = rtm_pos_mod(sp->verts[i].uv[1], 1.0) * 512.0;
+						double sy = (orig_p[i*3u+1u] >= 0.0) ? 1.0 : -1.0;
+						double z = rtm_smooth_range(450.0, 454.0, y) * rtm_smooth_range(466.0, 462.0, y);
+						double rel = rtm_wh_step_relief(u, y);
+						oy = sy * (1.0 - 0.50 * z) * rel;
+						oz = 0.866 * z * rel;
+					}
+					double o[3] = { ox, oy, oz };
+					for (int d = 0; d < 3; d++)
+					{
+						off_s[w*3u+d] += o[d];
+						if (o[d] < off_lo[w*3u+d]) off_lo[w*3u+d] = o[d];
+						if (o[d] > off_hi[w*3u+d]) off_hi[w*3u+d] = o[d];
+					}
+					off_c[w]++;
+				}
+				for (int64_t w = 0; w < nw; w++)
+				{
+					if (!off_c[w]) continue;
+					double dm = rtm_max(off_hi[w*3+0]-off_lo[w*3+0], rtm_max(off_hi[w*3+1]-off_lo[w*3+1], off_hi[w*3+2]-off_lo[w*3+2]));
+					if (dm > 0.00004) off_s[w*3+0] = off_s[w*3+1] = off_s[w*3+2] = 0.0;
+					else { double inv = 1.0 / (double)off_c[w]; for (int d = 0; d < 3; d++) off_s[w*3+d] *= inv; }
+				}
+				for (int iter = 0; iter < 32; iter++)
+				{
+					int bad = 0;
+					for (uint32_t i = 0; i < vc; i++)
+						for (int d = 0; d < 3; d++) sp->verts[i].p[d] = orig_p[i*3u+d] + off_s[vw[i]*3u+d];
+					for (uint32_t t = 0; t < tc; t++)
+					{
+						const double *a = &area_b[t*3u];
+						double aa = v3_dot(a, a);
+						if (aa <= 1e-18) continue;
+						uint32_t i0 = sp->tris[t*3u+0u], i1 = sp->tris[t*3u+1u], i2 = sp->tris[t*3u+2u];
+						double b[3];
+						v3_tri_area(sp->verts[i0].p, sp->verts[i1].p, sp->verts[i2].p, b);
+						if (v3_dot(a, b) < 0.35 * aa)
+						{
+							bad = 1;
+							uint32_t w0 = vw[i0], w1 = vw[i1], w2 = vw[i2];
+							for (int d = 0; d < 3; d++) off_s[w0*3u+d] *= 0.52;
+							if (w1 != w0) for (int d = 0; d < 3; d++) off_s[w1*3u+d] *= 0.52;
+							if (w2 != w0 && w2 != w1) for (int d = 0; d < 3; d++) off_s[w2*3u+d] *= 0.52;
+						}
+					}
+					if (!bad) break;
+				}
+				for (uint32_t i = 0; i < vc; i++)
+					for (int d = 0; d < 3; d++) sp->verts[i].p[d] = orig_p[i*3u+d] + off_s[vw[i]*3u+d];
+				for (uint32_t t = 0; t < tc; t++)
+				{
+					uint32_t idx[3] = { sp->tris[t*3u+0u], sp->tris[t*3u+1u], sp->tris[t*3u+2u] };
+					double b[3];
+					v3_tri_area(sp->verts[idx[0]].p, sp->verts[idx[1]].p, sp->verts[idx[2]].p, b);
+					for (int c = 0; c < 3; c++)
+					{
+						uint32_t w = vw[idx[c]];
+						for (int d = 0; d < 3; d++)
+						{
+							acc_a[w*3u+d] += area_b[t*3u+d] * tsign[t];
+							acc_b[w*3u+d] += b[d] * tsign[t];
+						}
+					}
+				}
+				for (int64_t w = 0; w < nw; w++) { v3_unit(&acc_a[w*3]); v3_unit(&acc_b[w*3]); }
+				for (uint32_t i = 0; i < vc; i++)
+				{
+					uint32_t w = vw[i];
+					double d2 = off_s[w*3u+0u]*off_s[w*3u+0u] + off_s[w*3u+1u]*off_s[w*3u+1u] + off_s[w*3u+2u]*off_s[w*3u+2u];
+					if (in_step[i] || d2 > 1e-12)
+					{
+						double old_n[3] = { sp->verts[i].n[0], sp->verts[i].n[1], sp->verts[i].n[2] };
+						double nn[3] = {
+							old_n[0] + acc_b[w*3u+0u] - acc_a[w*3u+0u],
+							old_n[1] + acc_b[w*3u+1u] - acc_a[w*3u+1u],
+							old_n[2] + acc_b[w*3u+2u] - acc_a[w*3u+2u]
+						};
+						if (v3_unit(nn) > 1e-8)
+						{
+							memcpy(sp->verts[i].n, nn, sizeof(nn));
+							rtm_vert_reorth_tbn(&sp->verts[i], old_n);
+						}
+					}
+				}
+			}
+			free(in_step); free(orig_p); free(area_b); free(tsign);
+			free(off_s); free(off_lo); free(off_hi); free(off_c); free(acc_a); free(acc_b);
+		}
+		free(vw); free(wpos); free(wbone);
+	}
+
+	rtm_wh_round_steering_wheel(sp);
+	return 1;
+}
+
+/* ---------- D77-TC Pelican R6 Refiner (Hull / Bay / Piped Bench Seats) ---------- */
+
+enum
+{
+	RTM_PEL_NONE     = 0,
+	RTM_PEL_HULL     = 1,
+	RTM_PEL_BAY      = 2,
+	RTM_PEL_SEAT_NET = 3
+};
+
+static int rtm_pelican_classify_shader(const char *sname)
+{
+	if (!sname) return RTM_PEL_NONE;
+	char folded[256];
+	rtm_fold_path(sname, folded, sizeof(folded));
+	if (strcmp(folded, "vehicles/pelican/shaders/hull") == 0)          return RTM_PEL_HULL;
+	if (strcmp(folded, "vehicles/pelican/shaders/pelican_bay") == 0)   return RTM_PEL_BAY;
+	if (strcmp(folded, "vehicles/pelican/shaders/bay_cargo_net") == 0) return RTM_PEL_SEAT_NET;
+	return RTM_PEL_NONE;
+}
+
+static double rtm_pel_uv_atlas(double coord)
+{
+	if (coord >= -0.01 && coord <= 1.01)
+		return rtm_clamp(coord, 0.0, 1.0) * 512.0;
+	return rtm_fract(coord) * 512.0;
+}
+
+static double rtm_pel_seg_dist(double px, double py, double ax, double ay, double bx, double by)
+{
+	double bax = bx - ax, bay = by - ay, pax = px - ax, pay = py - ay;
+	double d2 = bax * bax + bay * bay;
+	double h = (d2 > 1e-12) ? rtm_clamp((pax * bax + pay * bay) / d2, 0.0, 1.0) : 0.0;
+	return rtm_hypot(pax - bax * h, pay - bay * h);
+}
+
+static double rtm_pel_rbox_dist(double px, double py, double cx, double cy, double hx, double hy, double r)
+{
+	double qx = fabs(px - cx) - hx + r, qy = fabs(py - cy) - hy + r;
+	double mx = qx > 0.0 ? qx : 0.0, my = qy > 0.0 ? qy : 0.0;
+	double qm = qx > qy ? qx : qy;
+	return rtm_hypot(mx, my) + (qm < 0.0 ? qm : 0.0) - r;
+}
+
+static int rtm_pel_hull_pinned(double x, double y)
+{
+	if (x > 418.0 && y < 168.0) return 1;
+	if (x > 224.0 && x < 318.0 && y > 214.0 && y < 318.0) return 1;
+	return 0;
+}
+
+static double rtm_pel_hull_fdist(double x, double y)
+{
+	double best = 1000.0;
+	if (x < 148.0 && y > 350.0 && y < 482.0)
+	{
+		best = rtm_min(best, rtm_pel_seg_dist(x, y, 22.0, 396.0, 25.0, 412.0));
+		best = rtm_min(best, rtm_pel_seg_dist(x, y, 25.0, 412.0, 50.0, 445.0));
+		best = rtm_min(best, rtm_pel_seg_dist(x, y, 50.0, 445.0, 74.0, 475.5));
+		best = rtm_min(best, rtm_pel_seg_dist(x, y, 29.0, 411.0, 53.0, 443.0));
+		best = rtm_min(best, rtm_pel_seg_dist(x, y, 53.0, 443.0, 77.0, 474.0));
+		best = rtm_min(best, rtm_pel_seg_dist(x, y, 24.0, 366.0, 99.0, 399.0));
+		best = rtm_min(best, rtm_pel_seg_dist(x, y, 99.0, 399.0, 104.0, 413.0));
+		best = rtm_min(best, rtm_pel_seg_dist(x, y, 104.0, 413.0, 97.0, 464.0));
+		best = rtm_min(best, rtm_pel_seg_dist(x, y, 97.0, 464.0, 72.0, 476.0));
+		best = rtm_min(best, fabs(rtm_pel_rbox_dist(x, y, 43.0, 359.4, 5.5, 3.8, 0.8)));
+	}
+	else if (x < 241.0 && y <= 62.0)
+	{
+		best = rtm_min(best, fabs(rtm_pel_rbox_dist(x, y, 116.85, 5.15, 29.45, 5.05, 1.0)));
+		best = rtm_min(best, fabs(y - 24.0));
+		best = rtm_min(best, fabs(x - 97.0));
+		best = rtm_min(best, fabs(x - 172.5));
+		best = rtm_min(best, fabs(rtm_hypot(x - 122.6, y - 34.5) - 3.28));
+	}
+	else if (y > 184.0 && y < 336.0 && x < 390.0 && !rtm_pel_hull_pinned(x, y))
+	{
+		best = rtm_min(best, rtm_pel_seg_dist(x, y, 24.0, 310.0, 239.0, 310.0));
+		best = rtm_min(best, rtm_pel_seg_dist(x, y, 118.0, 239.0, 246.0, 207.0));
+		best = rtm_min(best, rtm_pel_seg_dist(x, y, 136.0, 263.0, 252.0, 229.0));
+		best = rtm_min(best, fabs(rtm_pel_rbox_dist(x, y, 117.0, 283.0, 14.0, 18.0, 2.0)));
+		best = rtm_min(best, fabs(rtm_pel_rbox_dist(x, y, 251.4, 253.0, 10.1, 3.8, 2.9)));
+	}
+	return best;
+}
+
+static double rtm_pel_hull_relief(double x, double y)
+{
+	double h = 0.0;
+	if (rtm_pel_hull_pinned(x, y)) return 0.0;
+	if (x < 148.0 && y > 350.0 && y < 482.0)
+	{
+		double dg = rtm_min(rtm_pel_seg_dist(x, y, 28.0, 412.0, 52.0, 444.0),
+		                    rtm_pel_seg_dist(x, y, 52.0, 444.0, 75.0, 471.0));
+		double di = rtm_min(rtm_pel_seg_dist(x, y, 26.0, 396.0, 29.0, 411.0),
+		            rtm_min(rtm_pel_seg_dist(x, y, 29.0, 411.0, 53.0, 443.0),
+		                    rtm_pel_seg_dist(x, y, 53.0, 443.0, 76.0, 473.0)));
+		h += 0.54 * exp(-((dg / 1.9) * (dg / 1.9))) - 0.68 * exp(-((di / 0.85) * (di / 0.85)));
+		double dc = rtm_min(rtm_pel_seg_dist(x, y, 38.0, 389.0, 99.0, 399.0),
+		            rtm_min(rtm_pel_seg_dist(x, y, 99.0, 399.0, 104.0, 412.0),
+		            rtm_min(rtm_pel_seg_dist(x, y, 104.0, 412.0, 97.0, 464.0),
+		                    rtm_pel_seg_dist(x, y, 97.0, 464.0, 76.0, 477.0))));
+		h -= 0.92 * exp(-((dc / 0.90) * (dc / 0.90)));
+		if (x > 34.0 && x < 52.0 && y > 352.0 && y < 367.0)
+		{
+			double vx = 39.0 + rtm_clamp(floor((x - 39.0) * 0.25 + 0.5), 0.0, 2.0) * 4.0;
+			double dv = rtm_pel_rbox_dist(x, y, vx, 359.4, 1.25, 3.6, 0.7);
+			if (dv < 0.8) h -= 0.95 * rtm_smooth((0.8 - dv) / 1.4);
+		}
+	}
+	else if (x < 241.0 && y <= 62.0)
+	{
+		double ds = rtm_pel_rbox_dist(x, y, 116.85, 5.15, 29.45, 5.05, 1.0);
+		double dc = rtm_pel_rbox_dist(x, y, 100.65, 3.45, 6.05, 3.35, 0.52);
+		double dl = rtm_hypot(x - 122.6, y - 34.5);
+		double dj = fabs(y - 24.0);
+		if (y > 23.0 && y < 60.0) dj = rtm_min(dj, rtm_min(fabs(x - 97.0), fabs(x - 172.5)));
+		if (ds < 2.5) h += -0.43 * rtm_smooth((-ds) / 1.2) + 0.32 * exp(-(((ds - 1.08) / 0.55) * ((ds - 1.08) / 0.55)));
+		if (dc < 1.5) h += 0.38 * rtm_smooth((-dc + 0.5) / 1.0);
+		if (dl < 4.5) h += -0.51 * rtm_smooth((3.28 - dl) / 1.0) + 0.35 * rtm_smooth((1.44 - dl) / 0.7);
+		if (dj < 2.2) h -= 0.65 * exp(-((dj / 0.75) * (dj / 0.75)));
+	}
+	else if (y > 184.0 && y < 336.0 && x < 390.0)
+	{
+		double ds = rtm_min(rtm_pel_seg_dist(x, y, 24.0, 310.0, 239.0, 310.0),
+		            rtm_min(rtm_pel_seg_dist(x, y, 118.0, 239.0, 246.0, 207.0),
+		                    rtm_pel_seg_dist(x, y, 136.0, 263.0, 252.0, 229.0)));
+		double dv = rtm_pel_rbox_dist(x, y, 251.4, 253.0, 10.1, 3.8, 2.9);
+		if (ds < 2.0) h -= 0.68 * exp(-((ds / 0.80) * (ds / 0.80)));
+		if (dv < 2.0) h += -0.37 * rtm_smooth((-dv) / 1.0) + 0.28 * exp(-(((dv - 0.72) / 0.45) * ((dv - 0.72) / 0.45)));
+	}
+	return h;
+}
+
+static void rtm_pel_apply_disp_and_normals(
+	struct rtm_subpart_d *sp,
+	const uint32_t *vw,
+	int64_t nw,
+	double *step_xyz,
+	double area_min,
+	double backoff)
+{
+	uint32_t vc = sp->vcount, tc = sp->tcount;
+	double *orig_p = (double *)malloc((size_t)vc * 3u * sizeof(double));
+	double *old_a  = (double *)malloc((size_t)tc * 3u * sizeof(double));
+	double *tsign  = (double *)malloc((size_t)tc * sizeof(double));
+	double *old_wn = (double *)calloc((size_t)nw * 3u, sizeof(double));
+	double *new_wn = (double *)calloc((size_t)nw * 3u, sizeof(double));
+	uint8_t *bad_w = (uint8_t *)malloc((size_t)nw);
+	if (!orig_p || !old_a || !tsign || !old_wn || !new_wn || !bad_w)
+	{
+		free(orig_p); free(old_a); free(tsign); free(old_wn); free(new_wn); free(bad_w);
+		return;
+	}
+	for (uint32_t i = 0; i < vc; i++) memcpy(&orig_p[i * 3u], sp->verts[i].p, 24u);
+	for (uint32_t t = 0; t < tc; t++)
+	{
+		uint32_t i0 = sp->tris[t*3u+0u], i1 = sp->tris[t*3u+1u], i2 = sp->tris[t*3u+2u];
+		double ax[3];
+		v3_tri_area(&orig_p[i0*3u], &orig_p[i1*3u], &orig_p[i2*3u], ax);
+		double mn[3] = {
+			sp->verts[i0].n[0]+sp->verts[i1].n[0]+sp->verts[i2].n[0],
+			sp->verts[i0].n[1]+sp->verts[i1].n[1]+sp->verts[i2].n[1],
+			sp->verts[i0].n[2]+sp->verts[i1].n[2]+sp->verts[i2].n[2]
+		};
+		double s = (v3_dot(ax, mn) < 0.0) ? -1.0 : 1.0;
+		memcpy(&old_a[t*3u], ax, 24u);
+		tsign[t] = s;
+		uint32_t ws[3] = { vw[i0], vw[i1], vw[i2] };
+		for (int c = 0; c < 3; c++)
+			for (int d = 0; d < 3; d++) old_wn[ws[c]*3u+d] += ax[d] * s;
+	}
+	for (int iter = 0; iter < 48; iter++)
+	{
+		int any = 0;
+		memset(bad_w, 0, (size_t)nw);
+		for (uint32_t t = 0; t < tc; t++)
+		{
+			uint32_t i0 = sp->tris[t*3u+0u], i1 = sp->tris[t*3u+1u], i2 = sp->tris[t*3u+2u];
+			uint32_t w0 = vw[i0], w1 = vw[i1], w2 = vw[i2];
+			double p0[3], p1[3], p2[3], na[3];
+			for (int d = 0; d < 3; d++)
+			{
+				p0[d] = orig_p[i0*3u+d] + step_xyz[w0*3u+d];
+				p1[d] = orig_p[i1*3u+d] + step_xyz[w1*3u+d];
+				p2[d] = orig_p[i2*3u+d] + step_xyz[w2*3u+d];
+			}
+			v3_tri_area(p0, p1, p2, na);
+			const double *oa = &old_a[t*3u];
+			double old2 = v3_dot(oa, oa);
+			if (old2 > 1e-18 && v3_dot(oa, na) < area_min * old2)
+			{
+				bad_w[w0] = bad_w[w1] = bad_w[w2] = 1;
+				any = 1;
+			}
+		}
+		if (!any) break;
+		for (int64_t w = 0; w < nw; w++)
+			if (bad_w[w]) for (int d = 0; d < 3; d++) step_xyz[w*3+d] *= backoff;
+	}
+	for (uint32_t i = 0; i < vc; i++)
+		for (int d = 0; d < 3; d++) sp->verts[i].p[d] = orig_p[i*3u+d] + step_xyz[vw[i]*3u+d];
+	for (uint32_t t = 0; t < tc; t++)
+	{
+		uint32_t i0 = sp->tris[t*3u+0u], i1 = sp->tris[t*3u+1u], i2 = sp->tris[t*3u+2u];
+		double ax[3];
+		v3_tri_area(sp->verts[i0].p, sp->verts[i1].p, sp->verts[i2].p, ax);
+		uint32_t ws[3] = { vw[i0], vw[i1], vw[i2] };
+		for (int c = 0; c < 3; c++)
+			for (int d = 0; d < 3; d++) new_wn[ws[c]*3u+d] += ax[d] * tsign[t];
+	}
+	for (int64_t w = 0; w < nw; w++) { v3_unit(&old_wn[w*3]); v3_unit(&new_wn[w*3]); }
+	for (uint32_t i = 0; i < vc; i++)
+	{
+		uint32_t w = vw[i];
+		double old_n[3] = { sp->verts[i].n[0], sp->verts[i].n[1], sp->verts[i].n[2] };
+		double s[3] = { new_wn[w*3u+0u]-old_wn[w*3u+0u], new_wn[w*3u+1u]-old_wn[w*3u+1u], new_wn[w*3u+2u]-old_wn[w*3u+2u] };
+		double sl = v3_len(s);
+		double sc = (sl > 0.86) ? (0.86 / sl) : 1.0;
+		double nn[3] = { old_n[0] + s[0]*sc, old_n[1] + s[1]*sc, old_n[2] + s[2]*sc };
+		if (v3_unit(nn) > 1e-8)
+		{
+			memcpy(sp->verts[i].n, nn, sizeof(nn));
+			rtm_vert_reorth_tbn(&sp->verts[i], old_n);
+		}
+	}
+	free(orig_p); free(old_a); free(tsign); free(old_wn); free(new_wn); free(bad_w);
+}
+
+static void rtm_pel_add_edge_rounding(
+	const struct rtm_subpart_d *sp,
+	const uint32_t *vw,
+	int64_t nw,
+	const uint8_t *pinned,
+	double max_bend,
+	double strength,
+	double *step_xyz)
+{
+	uint32_t vc = sp->vcount, tc = sp->tcount;
+	double *wpos = (double *)calloc((size_t)nw * 3u, sizeof(double));
+	uint32_t *wcnt = (uint32_t *)calloc((size_t)nw, sizeof(uint32_t));
+	uint32_t *wfc  = (uint32_t *)calloc((size_t)nw, sizeof(uint32_t));
+	double *wmid = (double *)calloc((size_t)nw * 3u, sizeof(double));
+	uint32_t *wdeg = (uint32_t *)calloc((size_t)nw, sizeof(uint32_t));
+	double *wavg = (double *)calloc((size_t)nw * 3u, sizeof(double));
+	uint8_t *open_w = (uint8_t *)calloc((size_t)nw, 1u);
+	struct rtm_jkl_edge *edges = (struct rtm_jkl_edge *)malloc((size_t)tc * 3u * sizeof(*edges));
+	if (!wpos || !wcnt || !wfc || !wmid || !wdeg || !wavg || !open_w || !edges)
+	{
+		free(wpos); free(wcnt); free(wfc); free(wmid); free(wdeg); free(wavg); free(open_w); free(edges);
+		return;
+	}
+	for (uint32_t i = 0; i < vc; i++)
+	{
+		uint32_t w = vw[i];
+		for (int d = 0; d < 3; d++) wpos[w*3u+d] += sp->verts[i].p[d];
+		wcnt[w]++;
+	}
+	for (int64_t w = 0; w < nw; w++)
+		if (wcnt[w]) for (int d = 0; d < 3; d++) wpos[w*3+d] /= (double)wcnt[w];
+
+	uint32_t ec = 0u;
+	for (uint32_t t = 0; t < tc; t++)
+	{
+		uint32_t i0 = sp->tris[t*3u+0u], i1 = sp->tris[t*3u+1u], i2 = sp->tris[t*3u+2u];
+		uint32_t ws[3] = { vw[i0], vw[i1], vw[i2] };
+		double fn[3];
+		v3_tri_area(sp->verts[i0].p, sp->verts[i1].p, sp->verts[i2].p, fn);
+		double mn[3] = {
+			sp->verts[i0].n[0]+sp->verts[i1].n[0]+sp->verts[i2].n[0],
+			sp->verts[i0].n[1]+sp->verts[i1].n[1]+sp->verts[i2].n[1],
+			sp->verts[i0].n[2]+sp->verts[i1].n[2]+sp->verts[i2].n[2]
+		};
+		double s = (v3_dot(fn, mn) < 0.0) ? -1.0 : 1.0;
+		fn[0] *= s; fn[1] *= s; fn[2] *= s;
+		if (v3_unit(fn) > 1e-12)
+		{
+			for (int c = 0; c < 3; c++)
+			{
+				for (int d = 0; d < 3; d++) wavg[ws[c]*3u+d] += fn[d];
+				wfc[ws[c]]++;
+			}
+		}
+		for (int k = 0; k < 3; k++)
+		{
+			uint32_t a = ws[k], b = ws[(k + 1) % 3];
+			if (a == b) continue;
+			edges[ec].a = (a < b) ? a : b;
+			edges[ec].b = (a < b) ? b : a;
+			ec++;
+		}
+	}
+	qsort(edges, ec, sizeof(*edges), rtm_cmp_jkl_edge);
+	for (uint32_t idx = 0; idx < ec; )
+	{
+		uint32_t run = 1u;
+		while (idx + run < ec && edges[idx+run].a == edges[idx].a && edges[idx+run].b == edges[idx].b) run++;
+		uint32_t a = edges[idx].a, b = edges[idx].b;
+		for (int d = 0; d < 3; d++) { wmid[a*3u+d] += wpos[b*3u+d]; wmid[b*3u+d] += wpos[a*3u+d]; }
+		wdeg[a]++; wdeg[b]++;
+		if (run != 2u) { open_w[a] = 1; open_w[b] = 1; }
+		idx += run;
+	}
+	for (int64_t w = 0; w < nw; w++)
+	{
+		if (open_w[w] || (pinned && pinned[w]) || !wdeg[w] || !wfc[w]) continue;
+		double a[3] = { wavg[w*3+0]/(double)wfc[w], wavg[w*3+1]/(double)wfc[w], wavg[w*3+2]/(double)wfc[w] };
+		double al = v3_len(a);
+		if (al < 1e-6) continue;
+		double crease = rtm_clamp((0.99 - al) * 9.0, 0.0, 1.0);
+		if (crease <= 1e-5) continue;
+		a[0] /= al; a[1] /= al; a[2] /= al;
+		double b[3] = {
+			wmid[w*3+0]/(double)wdeg[w] - wpos[w*3+0],
+			wmid[w*3+1]/(double)wdeg[w] - wpos[w*3+1],
+			wmid[w*3+2]/(double)wdeg[w] - wpos[w*3+2]
+		};
+		double proj = rtm_clamp(v3_dot(b, a), -max_bend, max_bend) * crease * strength;
+		for (int d = 0; d < 3; d++) step_xyz[w*3+d] += a[d] * proj;
+	}
+	free(wpos); free(wcnt); free(wfc); free(wmid); free(wdeg); free(wavg); free(open_w); free(edges);
+}
+
+static int rtm_pelican_refine_subpart(struct rtm_subpart_d *sp, int role, int tier)
+{
+	if (role == RTM_PEL_NONE || sp->vcount < 3u || sp->tcount < 1u)
+		return 1;
+	if (tier >= 2)
+		return rtm_subpart_pn_refine(sp, 0, 0u);
+
+	uint32_t max_tris = (role == RTM_PEL_HULL) ? ((tier == 0) ? 18000u : 8000u)
+		: ((role == RTM_PEL_SEAT_NET) ? ((tier == 0) ? 6000u : 2500u) : 6000u);
+	int max_passes = (role == RTM_PEL_SEAT_NET) ? ((tier == 0) ? 4 : 2)
+		: ((role == RTM_PEL_HULL) ? ((tier == 0) ? 3 : 2) : 0);
+
+	/* 1. Conforming welded-edge subdivision */
+	for (int pass = 0; pass < max_passes && sp->tcount < max_tris; pass++)
+	{
+		uint32_t vc = sp->vcount, tc = sp->tcount;
+		uint32_t *vw = (uint32_t *)malloc((size_t)vc * sizeof(uint32_t));
+		double *wpos = (double *)malloc((size_t)vc * 3u * sizeof(double));
+		int16_t *wbone = (int16_t *)malloc((size_t)vc * sizeof(int16_t));
+		uint64_t wcap = 64u;
+		while (wcap < (uint64_t)tc * 8u) wcap <<= 1;
+		uint64_t wmask = wcap - 1u;
+		struct rtm_rg_edge *wtab = (struct rtm_rg_edge *)calloc((size_t)wcap, sizeof(*wtab));
+		if (!vw || !wpos || !wbone || !wtab)
+		{
+			free(vw); free(wpos); free(wbone); free(wtab); break;
+		}
+		rtm_weld_pos_bone(sp->verts, vc, 2.5e-4, 1, vw, wpos, wbone);
+		uint32_t marked = 0u;
+		for (uint32_t t = 0; t < tc; t++)
+		{
+			uint32_t idx[3] = { sp->tris[t*3u+0u], sp->tris[t*3u+1u], sp->tris[t*3u+2u] };
+			for (int e = 0; e < 3; e++)
+			{
+				uint32_t ia = idx[e], ib = idx[(e + 1) % 3];
+				double ua = rtm_pel_uv_atlas(sp->verts[ia].uv[0]), va = rtm_pel_uv_atlas(sp->verts[ia].uv[1]);
+				double ub = rtm_pel_uv_atlas(sp->verts[ib].uv[0]), vb = rtm_pel_uv_atlas(sp->verts[ib].uv[1]);
+				double mx = 0.5 * (ua + ub), my = 0.5 * (va + vb);
+				double sz = rtm_hypot(ub - ua, vb - va);
+				int want = 0;
+				if (role == RTM_PEL_SEAT_NET)
+				{
+					if (mx > 16.0 && mx < 94.0 && my > 141.0 && my < 245.0 && sz > 4.2) want = 1;
+				}
+				else if (role == RTM_PEL_HULL && !rtm_pel_hull_pinned(mx, my))
+				{
+					int wing = (mx < 148.0 && my > 350.0 && my < 482.0);
+					int deck = (mx < 241.0 && my <= 62.0);
+					int side = (my > 184.0 && my < 336.0 && mx < 390.0);
+					if (wing || deck || side)
+					{
+						double lim = wing ? 2.4 : (deck ? 3.2 : 4.8);
+						if (sz > lim && rtm_pel_hull_fdist(mx, my) < 0.65 * sz + 1.2) want = 1;
+					}
+				}
+				if (want && rtm_rg_mark_edge(wtab, wmask, vw[ia], vw[ib]))
+					marked++;
+			}
+		}
+		if (marked == 0u || tc + marked * 2u > max_tris)
+		{
+			free(vw); free(wpos); free(wbone); free(wtab); break;
+		}
+		int ok = rtm_rg_emit_splits(sp, vw, wtab, wmask);
+		free(vw); free(wpos); free(wbone); free(wtab);
+		if (!ok) break;
+	}
+
+	/* 2. Role-specific R6 displacement */
+	uint32_t vc = sp->vcount, tc = sp->tcount;
+	uint32_t *vw = (uint32_t *)malloc((size_t)vc * sizeof(uint32_t));
+	double *wpos = (double *)malloc((size_t)vc * 3u * sizeof(double));
+	int16_t *wbone = (int16_t *)malloc((size_t)vc * sizeof(int16_t));
+	if (!vw || !wpos || !wbone) { free(vw); free(wpos); free(wbone); return 0; }
+	int64_t nw = rtm_weld_pos_bone(sp->verts, vc, 2.5e-4, 1, vw, wpos, wbone);
+	double *step_xyz = (nw > 0) ? (double *)calloc((size_t)nw * 3u, sizeof(double)) : NULL;
+	uint32_t *wcnt = (nw > 0) ? (uint32_t *)calloc((size_t)nw, sizeof(uint32_t)) : NULL;
+	if (nw > 0 && step_xyz && wcnt)
+	{
+		if (role == RTM_PEL_SEAT_NET)
+		{
+			uint8_t *is_pad = (uint8_t *)calloc((size_t)nw, 1u);
+			double *next_s = (double *)calloc((size_t)nw * 3u, sizeof(double));
+			uint32_t *deg = (uint32_t *)calloc((size_t)nw, sizeof(uint32_t));
+			if (is_pad && next_s && deg)
+			{
+				for (uint32_t i = 0; i < vc; i++)
+				{
+					double a = rtm_pel_uv_atlas(sp->verts[i].uv[0]), b = rtm_pel_uv_atlas(sp->verts[i].uv[1]);
+					uint32_t w = vw[i];
+					wcnt[w]++;
+					if (a > 17.0 && a < 91.0 && b > 145.0 && b < 243.0)
+					{
+						int back = (b < 191.0);
+						double xx = a - 54.0, yy = b - (back ? 169.0 : 216.5);
+						double r = back ? 20.0 : 23.5;
+						double ex = fabs(xx) - 26.0, ey = fabs(yy) - (r - 7.0);
+						double mx = ex > 0.0 ? ex : 0.0, my = ey > 0.0 ? ey : 0.0;
+						double em = ex > ey ? ex : ey;
+						double inside = 7.0 - (rtm_hypot(mx, my) + (em < 0.0 ? em : 0.0));
+						double lx = xx / 16.0, ly = (yy - 2.0) / 11.0;
+						double load = exp(-(lx*lx + ly*ly));
+						double phase = sp->verts[i].p[0] * 11.3;
+						double gathers = sin(0.55*xx + 0.18*yy + phase) * sin(0.24*xx - 0.46*yy);
+						double t1 = (inside - 3.0) / 1.85, t2 = (inside - 5.0) / 1.58;
+						double height = (0.023 - 0.008*load + 0.0020*gathers*exp(-fabs(inside - 6.0)*0.17))
+						              * rtm_smooth((inside + 1.7) / 12.0);
+						height += 0.0021 * exp(-(t1*t1)) - 0.0014 * exp(-(t2*t2));
+						is_pad[w] = 1;
+						if (back) step_xyz[w*3u+1u] += (-rtm_sign(sp->verts[i].p[1])) * (height * 0.61);
+						else      step_xyz[w*3u+2u] += height;
+					}
+				}
+				for (int64_t w = 0; w < nw; w++)
+					if (wcnt[w]) for (int d = 0; d < 3; d++) step_xyz[w*3+d] /= (double)wcnt[w];
+				for (int p = 0; p < 4; p++)
+				{
+					memset(next_s, 0, (size_t)nw * 3u * sizeof(double));
+					memset(deg, 0, (size_t)nw * sizeof(uint32_t));
+					for (uint32_t t = 0; t < tc; t++)
+					{
+						uint32_t w0 = vw[sp->tris[t*3u+0u]], w1 = vw[sp->tris[t*3u+1u]], w2 = vw[sp->tris[t*3u+2u]];
+						for (int d = 0; d < 3; d++)
+						{
+							next_s[w0*3u+d] += step_xyz[w1*3u+d];
+							next_s[w1*3u+d] += step_xyz[w2*3u+d];
+							next_s[w2*3u+d] += step_xyz[w0*3u+d];
+						}
+						deg[w0]++; deg[w1]++; deg[w2]++;
+					}
+					for (int64_t w = 0; w < nw; w++)
+						if (is_pad[w] && deg[w])
+							for (int d = 0; d < 3; d++)
+								step_xyz[w*3+d] = 0.42*step_xyz[w*3+d] + 0.58*(next_s[w*3+d]/(double)deg[w]);
+				}
+				rtm_pel_apply_disp_and_normals(sp, vw, nw, step_xyz, 0.35, 0.36);
+			}
+			free(is_pad); free(next_s); free(deg);
+		}
+		else if (role == RTM_PEL_HULL)
+		{
+			uint8_t *pinned = (uint8_t *)calloc((size_t)nw, 1u);
+			if (pinned)
+			{
+				for (uint32_t i = 0; i < vc; i++)
+				{
+					double x = rtm_pel_uv_atlas(sp->verts[i].uv[0]), y = rtm_pel_uv_atlas(sp->verts[i].uv[1]);
+					uint32_t w = vw[i];
+					wcnt[w]++;
+					if (rtm_pel_hull_pinned(x, y)) { pinned[w] = 1; continue; }
+					double h = rtm_pel_hull_relief(x, y);
+					if (fabs(h) > 0.058)
+					{
+						double fold = 0.0061 * rtm_clamp(h, -1.36, 0.72)
+						            * rtm_smooth((fabs(h) - 0.058) * 5.0)
+						            * ((y > 350.0) ? 1.0 : 0.73);
+						for (int d = 0; d < 3; d++) step_xyz[w*3u+d] += sp->verts[i].n[d] * fold;
+					}
+				}
+				for (int64_t w = 0; w < nw; w++)
+				{
+					if (pinned[w]) step_xyz[w*3+0] = step_xyz[w*3+1] = step_xyz[w*3+2] = 0.0;
+					else if (wcnt[w]) for (int d = 0; d < 3; d++) step_xyz[w*3+d] /= (double)wcnt[w];
+				}
+				rtm_pel_add_edge_rounding(sp, vw, nw, pinned, (tier == 0) ? 0.018 : 0.012, (tier == 0) ? 0.73 : 0.55, step_xyz);
+				rtm_pel_apply_disp_and_normals(sp, vw, nw, step_xyz, 0.42, 0.42);
+				free(pinned);
+			}
+		}
+		else if (role == RTM_PEL_BAY)
+		{
+			uint8_t *pinned = (uint8_t *)calloc((size_t)nw, 1u);
+			if (pinned)
+			{
+				for (uint32_t i = 0; i < vc; i++)
+				{
+					double x = rtm_pel_uv_atlas(sp->verts[i].uv[0]), y = rtm_pel_uv_atlas(sp->verts[i].uv[1]);
+					if (x > 350.0 || (x > 155.0 && x < 260.0 && y < 70.0) || (x < 115.0 && y > 440.0))
+						pinned[vw[i]] = 1;
+				}
+				rtm_pel_add_edge_rounding(sp, vw, nw, pinned, 0.004, 0.25, step_xyz);
+				rtm_pel_apply_disp_and_normals(sp, vw, nw, step_xyz, 0.50, 0.42);
+				free(pinned);
+			}
+		}
+	}
+	free(step_xyz); free(wcnt); free(vw); free(wpos); free(wbone);
+	return 1;
+}
+
+/* ---------- Data-Driven Recipe Registry & Unified Builder ---------- */
+
+static const struct rt_refine_recipe_info g_rt_refine_recipes[RT_RECIPE_COUNT] =
+{
+	{ RT_RECIPE_NONE,           "none",           "",                                       "",                                    NULL,                                  NULL,                      0, 0 },
+	{ RT_RECIPE_CHIEF_R15,      "chief_r15",      "characters/cyborg/cyborg",               "characters/cyborg/shaders/",          NULL,                                  "HALO_ACTOR_CHIEF_GEO",    1, 1 },
+	{ RT_RECIPE_MARINE_ARMORED, "marine_armored", "characters/marine_armored/marine_armored","characters/marine_armored/shaders/", "characters/marine armored/shaders/",  "HALO_MODEL_TESSELLATION", 1, 0 },
+	{ RT_RECIPE_MARINE_FIELD,   "marine_field",   "characters/marine/marine",               "characters/marine/shaders/marine_",   NULL,                                  "HALO_MODEL_TESSELLATION", 1, 0 },
+	{ RT_RECIPE_CREWMAN,        "crewman",        "characters/crewman/crewman",             "characters/crewman/shaders/",         NULL,                                  "HALO_MODEL_TESSELLATION", 1, 0 },
+	{ RT_RECIPE_PILOT,          "pilot_r4",       "characters/pilot/pilot",                 "characters/pilot/shaders/",           NULL,                                  "HALO_MODEL_ATTACHMENTS",  1, 0 },
+	{ RT_RECIPE_JACKAL,         "jackal_r4",      "characters/jackal/jackal",               "characters/jackal/shaders/",          NULL,                                  "HALO_ACTOR_JACKAL_R4",    1, 0 },
+	{ RT_RECIPE_WARTHOG,        "warthog_r8",     "vehicles/warthog/warthog",               "vehicles/warthog/shaders/",           "vehicles/rwarthog/shaders/",          "HALO_WARTHOG_R8_GEO",     1, 0 },
+	{ RT_RECIPE_PELICAN,        "pelican_r6",     "vehicles/pelican/pelican",               "vehicles/pelican/shaders/",           NULL,                                  "HALO_VEHICLE_PELICAN",    0, 0 }
+};
+
+int rt_mesh_refine_recipe_count(void)
+{
+	return RT_RECIPE_COUNT - 1;
+}
+
+const struct rt_refine_recipe_info *rt_mesh_refine_recipe_info(int recipe_id)
+{
+	if (recipe_id <= RT_RECIPE_NONE || recipe_id >= RT_RECIPE_COUNT)
+		return NULL;
+	return &g_rt_refine_recipes[recipe_id];
+}
+
+int rt_mesh_refine_recipe_enabled(int recipe_id)
+{
+	const struct rt_refine_recipe_info *info = rt_mesh_refine_recipe_info(recipe_id);
+	if (!info) return 0;
+	if (!rt_mesh_refine_enabled()) return 0;
+	if (recipe_id == RT_RECIPE_WARTHOG)
+		return rtm_env_default_on("HALO_WARTHOG_R8_GEO") || rtm_env_default_on("HALO_MODEL_TESSELLATION");
+	if (recipe_id == RT_RECIPE_PILOT)
+		return rtm_env_default_on("HALO_MODEL_ATTACHMENTS") || rtm_env_default_on("HALO_MODEL_TESSELLATION");
+	return rtm_env_default_on(info->env_toggle);
+}
+
+static int rtm_shader_skip_generic(const char *sname)
+{
+	static const char *const skip_words[] = {
+		"decal", "glass", "window", "windshield", "glow", "light", "lens", "flare",
+		"screen", "display", "counter", "numbers", "reticle", "meter", "tread",
+		"tire", "wheel", "eyes", "hud", "teeth", "blur", "belt", "thruster"
+	};
+	if (!sname || !sname[0]) return 1;
+	char folded[256];
+	rtm_fold_path(sname, folded, sizeof(folded));
+	for (size_t i = 0; i < sizeof(skip_words) / sizeof(skip_words[0]); i++)
+		if (strstr(folded, skip_words[i])) return 1;
+	return 0;
+}
+
+static uint32_t rtm_collect_distinct_mats(
+	const uint16_t *tri_mats,
+	uint32_t begin,
+	uint32_t end,
+	uint16_t out_mats[64])
+{
+	uint32_t n = 0u;
+	for (uint32_t t = begin; t < end; t++)
+	{
+		uint16_t m = tri_mats[t];
+		uint32_t k = 0u;
+		for (; k < n; k++)
+			if (out_mats[k] == m) break;
+		if (k == n && n < 64u)
+			out_mats[n++] = m;
+	}
+	return n;
+}
+
+int rt_mesh_refine_match_recipe(const struct rt_refine_skinned_input *in)
+{
+	if (!in || !in->tri_materials || !in->triangle_count || !in->material_name_fn)
+		return RT_RECIPE_NONE;
+	uint16_t mats[64];
+	uint32_t nmat = rtm_collect_distinct_mats(in->tri_materials, 0u, in->triangle_count, mats);
+	int is_skinned = (in->skin_words != NULL && in->node_count > 0u);
+
+	/* Check most specific prefixes first (marine_armored before marine_field!) */
+	for (int rid = RT_RECIPE_MARINE_ARMORED; rid < RT_RECIPE_COUNT; rid++)
+	{
+		const struct rt_refine_recipe_info *info = &g_rt_refine_recipes[rid];
+		if (info->requires_skinned && !is_skinned) continue;
+		if (!info->requires_skinned && is_skinned) continue;
+		for (uint32_t k = 0; k < nmat; k++)
+		{
+			const char *nm = in->material_name_fn((uint32_t)mats[k], in->material_name_user);
+			if (!nm || !nm[0]) continue;
+			if (rtm_str_prefix_ci(nm, info->shader_prefix) ||
+				(info->shader_prefix_alt && rtm_str_prefix_ci(nm, info->shader_prefix_alt)))
+			{
+				/* Exclude effects / projectiles / fp weapons */
+				if (rtm_str_contains_ci(nm, "/effects/") || rtm_str_contains_ci(nm, "/projectiles/"))
+					continue;
+				return rid;
+			}
+		}
+	}
+	return RT_RECIPE_NONE;
+}
+
+/* Classify stock triangle count into Near (0), Mid (1), Crowd (2), or -1 (keep stock Far) */
+static int rtm_classify_recipe_tier(int recipe_id, const struct rt_refine_skinned_input *in)
+{
+	uint32_t tc = in->triangle_count;
+	switch (recipe_id)
+	{
+	case RT_RECIPE_MARINE_ARMORED:
+		if (tc >= 1250u) return RT_REFINE_TIER_NEAR;
+		if (tc >= 950u)  return RT_REFINE_TIER_MID;
+		if (tc >= 550u)  return RT_REFINE_TIER_CROWD;
+		return -1;
+	case RT_RECIPE_MARINE_FIELD:
+		if (tc >= 850u) return RT_REFINE_TIER_NEAR;
+		if (tc >= 650u) return RT_REFINE_TIER_MID;
+		if (tc >= 420u) return RT_REFINE_TIER_CROWD;
+		return -1;
+	case RT_RECIPE_CREWMAN:
+		if (tc >= 800u) return RT_REFINE_TIER_NEAR;
+		if (tc >= 550u) return RT_REFINE_TIER_MID;
+		return RT_REFINE_TIER_CROWD;
+	case RT_RECIPE_PILOT:
+		if (tc >= 1500u) return RT_REFINE_TIER_NEAR;
+		if (tc >= 900u)  return RT_REFINE_TIER_MID;
+		return RT_REFINE_TIER_CROWD;
+	case RT_RECIPE_JACKAL:
+		if (tc >= 1800u) return RT_REFINE_TIER_NEAR;
+		if (tc >= 1200u) return RT_REFINE_TIER_MID;
+		if (tc >= 700u)  return RT_REFINE_TIER_CROWD;
+		return -1;
+	case RT_RECIPE_WARTHOG:
+		if (tc >= 2200u) return RT_REFINE_TIER_NEAR;
+		if (tc >= 1100u) return RT_REFINE_TIER_MID;
+		return RT_REFINE_TIER_CROWD;
+	case RT_RECIPE_PELICAN:
+		if (tc >= 2600u) return RT_REFINE_TIER_NEAR;
+		if (tc >= 1100u) return RT_REFINE_TIER_MID;
+		if (tc >= 250u)  return RT_REFINE_TIER_MID;
+		return RT_REFINE_TIER_CROWD;
+	default:
+		return -1;
+	}
+}
+
+int rt_mesh_refine_build_recipe(
+	int recipe_id,
+	int tier,
+	const struct rt_refine_skinned_input *in,
+	struct rt_refine_upgrade *out)
+{
+	if (!in || !out || !in->positions || !in->indices || !in->tri_materials ||
+		!in->vertex_count || !in->triangle_count)
+		return 0;
+	const struct rt_refine_recipe_info *info = rt_mesh_refine_recipe_info(recipe_id);
+	if (!info || recipe_id == RT_RECIPE_CHIEF_R15)
+		return 0;
+
+	uint32_t opaque_in = (in->opaque_count <= in->triangle_count) ? in->opaque_count : in->triangle_count;
+	int is_skinned = (in->skin_words != NULL && in->node_count > 0u && in->node_count <= 64u);
+	if (info->requires_skinned && !is_skinned)
+		return 0;
+
+	memset(out, 0, sizeof(*out));
+	rt_refine_mesh_init(&out->mesh);
+	out->mesh_id = in->mesh_id;
+	out->recipe_id = recipe_id;
+	out->recipe_name = info->name;
+	out->lod = tier;
+	out->skinned = is_skinned;
+	out->old_tris = in->triangle_count;
+	out->min_area_ratio = 1.0;
+	if (is_skinned && in->inverses)
+	{
+		out->node_count = in->node_count;
+		memcpy(out->inverses, in->inverses, (size_t)in->node_count * 12u * sizeof(float));
+	}
+
+	uint16_t pilot_body_mat = 0xFFFFu;
+	int pilot_already_has_visor_glass = 0;
+
+	/* Pass 0: opaque triangles [0 .. opaque_in), Pass 1: non-opaque [opaque_in .. triangle_count) */
+	for (int pass = 0; pass < 2; pass++)
+	{
+		uint32_t tb = (pass == 0) ? 0u : opaque_in;
+		uint32_t te = (pass == 0) ? opaque_in : in->triangle_count;
+		int is_opaque = (pass == 0);
+		uint16_t mats[64];
+		uint32_t nmat = rtm_collect_distinct_mats(in->tri_materials, tb, te, mats);
+
+		for (uint32_t mi = 0; mi < nmat; mi++)
+		{
+			uint16_t mat_id = mats[mi];
+			const char *sname = in->material_name_fn ? in->material_name_fn((uint32_t)mat_id, in->material_name_user) : "";
+			if (!sname) sname = "";
+
+			if (recipe_id == RT_RECIPE_PILOT)
+			{
+				if (rtm_str_contains_ci(sname, "pilot_body") && pilot_body_mat == 0xFFFFu)
+					pilot_body_mat = mat_id;
+				if (rtm_str_contains_ci(sname, "pilot_visor_r4_glass"))
+					pilot_already_has_visor_glass = 1;
+			}
+
+			struct rtm_subpart_d sp;
+			if (!rtm_extract_subpart_range(in, tb, te, mat_id, is_opaque, &sp))
+				continue;
+
+			int ref_ok = 1;
+			if (recipe_id == RT_RECIPE_MARINE_ARMORED ||
+				recipe_id == RT_RECIPE_MARINE_FIELD ||
+				recipe_id == RT_RECIPE_CREWMAN)
+			{
+				if (is_opaque && !rtm_shader_skip_generic(sname))
+				{
+					int pn_mode = (tier <= 0) ? 2 : ((tier == 1) ? 1 : 0);
+					ref_ok = rtm_subpart_pn_refine(&sp, pn_mode, 16000u);
+				}
+			}
+			else if (recipe_id == RT_RECIPE_PILOT)
+			{
+				if (is_opaque && !rtm_shader_skip_generic(sname) && rtm_env_default_on("HALO_MODEL_TESSELLATION"))
+				{
+					int pn_mode = (tier <= 0) ? 2 : ((tier == 1) ? 1 : 0);
+					ref_ok = rtm_subpart_pn_refine(&sp, pn_mode, 16000u);
+				}
+			}
+			else if (recipe_id == RT_RECIPE_JACKAL)
+			{
+				int jrole = rtm_jackal_classify_shader(sname);
+				if (jrole == RTM_JACKAL_SHIELD)
+					ref_ok = rtm_jackal_refine_shield(&sp, tier);
+				else if (jrole == RTM_JACKAL_HEAD || jrole == RTM_JACKAL_EYES || jrole == RTM_JACKAL_ARMS)
+				{
+					ref_ok = rtm_jackal_refine_opaque(&sp, jrole);
+					/* On Near tier, also smoothly subdivide curved head/arms for monotonic Near > Mid > Crowd */
+					if (ref_ok && tier <= 0 && (jrole == RTM_JACKAL_HEAD || jrole == RTM_JACKAL_ARMS))
+						ref_ok = rtm_subpart_pn_refine(&sp, 1, 12000u);
+				}
+			}
+			else if (recipe_id == RT_RECIPE_WARTHOG)
+			{
+				if (is_opaque && rtm_str_contains_ci(sname, "warthog") && rtm_str_contains_ci(sname, "hull"))
+					ref_ok = rtm_warthog_refine_hull(&sp, tier);
+				else if (is_opaque && !rtm_shader_skip_generic(sname) && rtm_env_default_on("HALO_MODEL_TESSELLATION"))
+				{
+					int pn_mode = (tier <= 0) ? 2 : ((tier == 1) ? 1 : 0);
+					ref_ok = rtm_subpart_pn_refine(&sp, pn_mode, 12000u);
+				}
+			}
+			else if (recipe_id == RT_RECIPE_PELICAN)
+			{
+				int prole = rtm_pelican_classify_shader(sname);
+				if (is_opaque && prole != RTM_PEL_NONE)
+					ref_ok = rtm_pelican_refine_subpart(&sp, prole, tier);
+			}
+
+			if (!ref_ok || !rtm_append_subpart_to_mesh(&out->mesh, &sp, RT_REFINE_WINDING_CCW))
+			{
+				rtm_subpart_free(&sp);
+				rt_refine_upgrade_free(out);
+				return 0;
+			}
+			rtm_subpart_free(&sp);
+		}
+
+		/* Append opaque Pilot R4 visor elastomer rim BEFORE recording opaque_count */
+		if (pass == 0 && recipe_id == RT_RECIPE_PILOT &&
+			rtm_env_default_on("HALO_MODEL_ATTACHMENTS") &&
+			pilot_body_mat != 0xFFFFu && !pilot_already_has_visor_glass)
+		{
+			int head_node = rtm_pilot_find_head_node(in);
+			if (head_node >= 0)
+			{
+				if (!rtm_pilot_append_visor_rim(&out->mesh, pilot_body_mat, (uint16_t)head_node, tier))
+				{
+					rt_refine_upgrade_free(out);
+					return 0;
+				}
+			}
+		}
+
+		if (pass == 0)
+			out->opaque_count = out->mesh.tcount;
+
+		/* Append transparent Pilot R4 smoked optical glass pane AFTER opaque_count */
+		if (pass == 1 && recipe_id == RT_RECIPE_PILOT &&
+			rtm_env_default_on("HALO_MODEL_ATTACHMENTS") &&
+			pilot_body_mat != 0xFFFFu && !pilot_already_has_visor_glass)
+		{
+			int head_node = rtm_pilot_find_head_node(in);
+			if (head_node >= 0)
+			{
+				if (!rtm_pilot_append_visor_pane(&out->mesh, RT_REFINE_SYNTH_MAT_PILOT_VISOR_GLASS,
+						(uint16_t)head_node, tier))
+				{
+					rt_refine_upgrade_free(out);
+					return 0;
+				}
+				out->needs_pilot_visor_glass_mat = 1;
+			}
+		}
+	}
+
+	if (out->mesh.tcount == 0u || out->mesh.vcount == 0u)
+	{
+		rt_refine_upgrade_free(out);
+		return 0;
+	}
+	out->new_tris = out->mesh.tcount;
+	return 1;
+}
+
+/* ---------- Preload Pending Snapshot Queue (before lt2_material_names_send) ---------- */
+
+struct rtm_pending_mesh
+{
+	uint32_t                   mesh_id;
+	uint32_t                   vertex_count;
+	uint32_t                   triangle_count;
+	uint32_t                   opaque_count;
+	uint32_t                   node_count;
+	int                        skinned;
+	float                     *positions;
+	uint32_t                  *indices;
+	uint16_t                  *tri_materials;
+	uint32_t                  *skin_words;
+	float                     *inverses;
+	struct rtm_packed_rt_vertex *rt_attributes;
+	float                     *uv;
+	float                     *nrm;
+	float                     *tan;
+	float                     *bin;
+};
+
+static struct
+{
+	struct rtm_pending_mesh *items;
+	uint32_t                 count;
+	uint32_t                 cap;
+	uint32_t                 cursor;
+} g_rtm_pending;
+
+static void rtm_pending_item_free(struct rtm_pending_mesh *p)
+{
+	if (!p) return;
+	free(p->positions); free(p->indices); free(p->tri_materials);
+	free(p->skin_words); free(p->inverses); free(p->rt_attributes);
+	free(p->uv); free(p->nrm); free(p->tan); free(p->bin);
+	memset(p, 0, sizeof(*p));
+}
+
+static void rtm_pending_clear(void)
+{
+	for (uint32_t i = g_rtm_pending.cursor; i < g_rtm_pending.count; i++)
+		rtm_pending_item_free(&g_rtm_pending.items[i]);
+	free(g_rtm_pending.items);
+	memset(&g_rtm_pending, 0, sizeof(g_rtm_pending));
+}
+
+static int rtm_pending_enqueue(const struct rt_refine_skinned_input *in)
+{
+	/* Cap preload queue cleanly so huge custom maps never balloon memory */
+	if (g_rtm_pending.count >= 512u)
+		return 0;
+	int is_skinned = (in->skin_words != NULL && in->node_count > 0u && in->node_count <= 64u);
+	if (is_skinned)
+	{
+		if (in->triangle_count < 16u || in->triangle_count > 20000u)
+			return 0;
+	}
+	else
+	{
+		/* Rigid model candidate (e.g. Pelican): skip BSPs using tri cap + lightmap_uv == 0 check */
+		if (in->triangle_count < 100u || in->triangle_count > 12000u)
+			return 0;
+		if (in->rt_attributes)
+		{
+			const struct rtm_packed_rt_vertex *ra = (const struct rtm_packed_rt_vertex *)in->rt_attributes;
+			uint32_t mid = in->vertex_count / 2u;
+			if (ra[0].lightmap_uv != 0u || ra[mid].lightmap_uv != 0u || ra[in->vertex_count - 1u].lightmap_uv != 0u)
+				return 0;
+		}
+	}
+
+	if (g_rtm_pending.count >= g_rtm_pending.cap)
+	{
+		uint32_t ncap = g_rtm_pending.cap ? (g_rtm_pending.cap * 2u) : 64u;
+		struct rtm_pending_mesh *ni = (struct rtm_pending_mesh *)realloc(g_rtm_pending.items, (size_t)ncap * sizeof(*ni));
+		if (!ni) return 0;
+		g_rtm_pending.items = ni;
+		g_rtm_pending.cap = ncap;
+	}
+
+	struct rtm_pending_mesh *pm = &g_rtm_pending.items[g_rtm_pending.count];
+	memset(pm, 0, sizeof(*pm));
+	pm->mesh_id = in->mesh_id;
+	pm->vertex_count = in->vertex_count;
+	pm->triangle_count = in->triangle_count;
+	pm->opaque_count = in->opaque_count;
+	pm->node_count = is_skinned ? in->node_count : 0u;
+	pm->skinned = is_skinned;
+
+	pm->positions = (float *)malloc((size_t)in->vertex_count * 3u * sizeof(float));
+	pm->indices = (uint32_t *)malloc((size_t)in->triangle_count * 3u * sizeof(uint32_t));
+	pm->tri_materials = (uint16_t *)malloc((size_t)in->triangle_count * sizeof(uint16_t));
+	if (!pm->positions || !pm->indices || !pm->tri_materials) { rtm_pending_item_free(pm); return 0; }
+	memcpy(pm->positions, in->positions, (size_t)in->vertex_count * 3u * sizeof(float));
+	memcpy(pm->indices, in->indices, (size_t)in->triangle_count * 3u * sizeof(uint32_t));
+	memcpy(pm->tri_materials, in->tri_materials, (size_t)in->triangle_count * sizeof(uint16_t));
+
+	if (is_skinned)
+	{
+		pm->skin_words = (uint32_t *)malloc((size_t)in->vertex_count * 2u * sizeof(uint32_t));
+		if (!pm->skin_words) { rtm_pending_item_free(pm); return 0; }
+		memcpy(pm->skin_words, in->skin_words, (size_t)in->vertex_count * 2u * sizeof(uint32_t));
+		if (in->inverses)
+		{
+			pm->inverses = (float *)malloc((size_t)in->node_count * 12u * sizeof(float));
+			if (!pm->inverses) { rtm_pending_item_free(pm); return 0; }
+			memcpy(pm->inverses, in->inverses, (size_t)in->node_count * 12u * sizeof(float));
+		}
+	}
+	if (in->rt_attributes)
+	{
+		pm->rt_attributes = (struct rtm_packed_rt_vertex *)malloc((size_t)in->vertex_count * sizeof(*pm->rt_attributes));
+		if (!pm->rt_attributes) { rtm_pending_item_free(pm); return 0; }
+		memcpy(pm->rt_attributes, in->rt_attributes, (size_t)in->vertex_count * sizeof(*pm->rt_attributes));
+	}
+	else
+	{
+		if (in->uv)
+		{
+			pm->uv = (float *)malloc((size_t)in->vertex_count * 2u * sizeof(float));
+			if (!pm->uv) { rtm_pending_item_free(pm); return 0; }
+			memcpy(pm->uv, in->uv, (size_t)in->vertex_count * 2u * sizeof(float));
+		}
+		if (in->nrm)
+		{
+			pm->nrm = (float *)malloc((size_t)in->vertex_count * 3u * sizeof(float));
+			if (!pm->nrm) { rtm_pending_item_free(pm); return 0; }
+			memcpy(pm->nrm, in->nrm, (size_t)in->vertex_count * 3u * sizeof(float));
+		}
+		if (in->tan)
+		{
+			pm->tan = (float *)malloc((size_t)in->vertex_count * 3u * sizeof(float));
+			if (!pm->tan) { rtm_pending_item_free(pm); return 0; }
+			memcpy(pm->tan, in->tan, (size_t)in->vertex_count * 3u * sizeof(float));
+		}
+		if (in->bin)
+		{
+			pm->bin = (float *)malloc((size_t)in->vertex_count * 3u * sizeof(float));
+			if (!pm->bin) { rtm_pending_item_free(pm); return 0; }
+			memcpy(pm->bin, in->bin, (size_t)in->vertex_count * 3u * sizeof(float));
+		}
+	}
+
+	g_rtm_pending.count++;
+	return 1;
+}
+
+static int rtm_input_has_any_mat_name(const struct rt_refine_skinned_input *in)
+{
+	if (!in || !in->material_name_fn || !in->tri_materials || !in->triangle_count)
+		return 0;
+	uint16_t mats[64];
+	uint32_t nmat = rtm_collect_distinct_mats(in->tri_materials, 0u, in->triangle_count, mats);
+	for (uint32_t k = 0; k < nmat; k++)
+	{
+		const char *nm = in->material_name_fn((uint32_t)mats[k], in->material_name_user);
+		if (nm && nm[0])
+			return 1;
+	}
+	return 0;
+}
+
+/* ---------- Public Vulkan Host Ingestion Entry Points ---------- */
+
+int rt_mesh_refine_try_skinned(
+	const struct rt_refine_skinned_input *in,
+	struct rt_refine_upgrade *out_current,
+	int *out_has_current,
+	struct rt_refine_upgrade out_retro[RT_CHIEF_MAX_RETRO],
+	int *out_retro_count)
+{
+	if (out_has_current) *out_has_current = 0;
+	if (out_retro_count) *out_retro_count = 0;
+
+	if (!in || !out_current || !out_has_current || !out_retro || !out_retro_count)
+		return 0;
+	if (!rt_mesh_refine_enabled())
+		return 0;
+	if (!in->positions || !in->indices || !in->tri_materials || !in->vertex_count || !in->triangle_count)
+		return 0;
+
+	/* 1. Master Chief R15 fast path (exact Wave 16B multi-LOD + SHA-256 pipeline) */
+	int chief_claimed = 0;
+	int chief_got = chief_try_skinned(in, out_current, out_has_current, out_retro, out_retro_count, &chief_claimed);
+	if (chief_claimed)
+		return chief_got;
+
+	/* 2. Data-driven Recipe Registry path (Marines, Crewman, Pilot+Visor, Jackal, Warthog, Pelican) */
+	if (rtm_input_has_any_mat_name(in))
+	{
+		int rid = rt_mesh_refine_match_recipe(in);
+		if (rid <= RT_RECIPE_CHIEF_R15 || !rt_mesh_refine_recipe_enabled(rid))
+			return 0;
+		const struct rt_refine_recipe_info *info = rt_mesh_refine_recipe_info(rid);
+		if (info && info->campaign_only && in->is_campaign_map != 1)
+			return 0;
+		int tier = rtm_classify_recipe_tier(rid, in);
+		if (tier < 0)
+			return 0;
+		if (rt_mesh_refine_build_recipe(rid, tier, in, out_current))
+		{
+			*out_has_current = 1;
+			return 1;
+		}
+		return 0;
+	}
+
+	/* Material names not yet sent (world_rt_preload): cache candidate until flush */
+	if (in->is_campaign_map < 0)
+		(void)rtm_pending_enqueue(in);
+	return 0;
+}
+
+static int chief_has_pending_slots(void)
 {
 	if (g_chief_cache.rejected_non_campaign || !g_chief_cache.ctx_ready)
 		return 0;
@@ -5550,6 +8896,13 @@ int rt_mesh_refine_has_pending(void)
 		if (g_chief_cache.slots[k].seen && !g_chief_cache.slots[k].upgraded)
 			return 1;
 	return 0;
+}
+
+int rt_mesh_refine_has_pending(void)
+{
+	if (chief_has_pending_slots())
+		return 1;
+	return (g_rtm_pending.cursor < g_rtm_pending.count) ? 1 : 0;
 }
 
 int rt_mesh_refine_flush_pending(
@@ -5562,34 +8915,84 @@ int rt_mesh_refine_flush_pending(
 	if (out_count) *out_count = 0;
 	if (!out_upgrades || !out_count || !rt_mesh_refine_has_pending())
 		return 0;
-	if (is_campaign_map == 0)
-	{
-		g_chief_cache.rejected_non_campaign = 1;
-		for (int k = 0; k < 4; k++)
-			g_chief_cache.slots[k].seen = 0;
-		return 0;
-	}
-	if (is_campaign_map != 1)
+	if (is_campaign_map < 0)
 		return 0;
 
-	int far_lod_on = rt_mesh_refine_chief_far_lod_enabled();
 	int cnt = 0;
-	for (int k = 0; k < 4 && cnt < RT_CHIEF_MAX_RETRO; k++)
+
+	/* 1. Flush Chief R15 pending slots (campaign-only) */
+	if (chief_has_pending_slots())
 	{
-		struct chief_lod_slot *sl = &g_chief_cache.slots[k];
-		if (!sl->seen || sl->upgraded || !chief_can_build_lod(k, far_lod_on))
-			continue;
-		if (!chief_check_material_names(sl->armor_mat, sl->visor_mat, material_name_fn, material_name_user))
+		if (is_campaign_map == 0)
 		{
-			sl->seen = 0;
-			continue;
+			g_chief_cache.rejected_non_campaign = 1;
+			for (int k = 0; k < 4; k++)
+				g_chief_cache.slots[k].seen = 0;
 		}
-		if (chief_build_upgrade_for_lod(k, far_lod_on, &out_upgrades[cnt]))
+		else if (is_campaign_map == 1)
 		{
-			sl->upgraded = 1;
-			cnt++;
+			int far_lod_on = rt_mesh_refine_chief_far_lod_enabled();
+			for (int k = 0; k < 4 && cnt < RT_CHIEF_MAX_RETRO; k++)
+			{
+				struct chief_lod_slot *sl = &g_chief_cache.slots[k];
+				if (!sl->seen || sl->upgraded || !chief_can_build_lod(k, far_lod_on))
+					continue;
+				if (!chief_check_material_names(sl->armor_mat, sl->visor_mat, material_name_fn, material_name_user))
+				{
+					sl->seen = 0;
+					continue;
+				}
+				if (chief_build_upgrade_for_lod(k, far_lod_on, &out_upgrades[cnt]))
+				{
+					sl->upgraded = 1;
+					cnt++;
+				}
+			}
 		}
 	}
+
+	/* 2. Flush generic recipe pending snapshots (works on both campaign & MP maps!) */
+	while (cnt < RT_CHIEF_MAX_RETRO && g_rtm_pending.cursor < g_rtm_pending.count)
+	{
+		struct rtm_pending_mesh *pm = &g_rtm_pending.items[g_rtm_pending.cursor++];
+		struct rt_refine_skinned_input rin;
+		memset(&rin, 0, sizeof(rin));
+		rin.mesh_id = pm->mesh_id;
+		rin.vertex_count = pm->vertex_count;
+		rin.triangle_count = pm->triangle_count;
+		rin.opaque_count = pm->opaque_count;
+		rin.node_count = pm->node_count;
+		rin.positions = pm->positions;
+		rin.indices = pm->indices;
+		rin.tri_materials = pm->tri_materials;
+		rin.skin_words = pm->skin_words;
+		rin.inverses = pm->inverses;
+		rin.rt_attributes = pm->rt_attributes;
+		rin.uv = pm->uv;
+		rin.nrm = pm->nrm;
+		rin.tan = pm->tan;
+		rin.bin = pm->bin;
+		rin.material_name_fn = material_name_fn;
+		rin.material_name_user = material_name_user;
+		rin.is_campaign_map = is_campaign_map;
+
+		int rid = rt_mesh_refine_match_recipe(&rin);
+		if (rid > RT_RECIPE_CHIEF_R15 && rt_mesh_refine_recipe_enabled(rid))
+		{
+			const struct rt_refine_recipe_info *info = rt_mesh_refine_recipe_info(rid);
+			if (info && (!info->campaign_only || is_campaign_map == 1))
+			{
+				int tier = rtm_classify_recipe_tier(rid, &rin);
+				if (tier >= 0 && rt_mesh_refine_build_recipe(rid, tier, &rin, &out_upgrades[cnt]))
+					cnt++;
+			}
+		}
+		rtm_pending_item_free(pm);
+	}
+
+	if (g_rtm_pending.cursor >= g_rtm_pending.count)
+		rtm_pending_clear();
+
 	*out_count = cnt;
 	return cnt > 0 ? 1 : 0;
 }

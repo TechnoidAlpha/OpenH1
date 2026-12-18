@@ -806,5 +806,972 @@ def test_rt_mesh_refine():
         print("  ALL host ingestion orders (reverse, forward, FAR_LOD=0/1, deferred flush, MP reject) PASSED 100%!")
 
 
+RECIPE_HARNESS_C = r"""
+#include "rt_mesh_refine.h"
+
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define PI_D 3.14159265358979323846
+
+struct synth_mesh
+{
+	uint32_t vcount;
+	uint32_t tcount;
+	uint32_t opaque_count;
+	uint32_t node_count;
+	float    *pos;
+	float    *nrm;
+	float    *tan;
+	float    *bin;
+	float    *uv;
+	uint32_t *skin_words;
+	uint32_t *tris;
+	uint16_t *mats;
+	float     inverses[64 * 12];
+};
+
+static void synth_free(struct synth_mesh *m)
+{
+	free(m->pos); free(m->nrm); free(m->tan); free(m->bin);
+	free(m->uv); free(m->skin_words); free(m->tris); free(m->mats);
+	memset(m, 0, sizeof(*m));
+}
+
+static void init_identity_inverses(float inv[64 * 12], uint32_t n)
+{
+	memset(inv, 0, sizeof(float) * 64u * 12u);
+	for (uint32_t i = 0; i < n; i++)
+	{
+		inv[i * 12u + 0u] = 1.0f;
+		inv[i * 12u + 5u] = 1.0f;
+		inv[i * 12u + 10u] = 1.0f;
+	}
+}
+
+static void set_bone_pivot(float inv[64 * 12], uint32_t bone, float px, float py, float pz)
+{
+	/* R = I => t = -pivot so pivot = -R^T * t */
+	inv[bone * 12u + 3u]  = -px;
+	inv[bone * 12u + 7u]  = -py;
+	inv[bone * 12u + 11u] = -pz;
+}
+
+/* Build a closed smooth UV-sphere (CCW outward) with 2-bone skinning and optional extra quad part */
+static void make_synth_sphere(
+	struct synth_mesh *out,
+	int stacks, int slices,
+	float cx, float cy, float cz, float radius,
+	float u0, float u1, float v0, float v1,
+	uint16_t body_mat,
+	uint16_t extra_opaque_mat,
+	uint16_t extra_trans_mat,
+	uint32_t node_count,
+	int skinned)
+{
+	memset(out, 0, sizeof(*out));
+	uint32_t sv = (uint32_t)((stacks + 1) * (slices + 1));
+	uint32_t st = (uint32_t)(stacks * slices * 2);
+	uint32_t extra_v = (extra_opaque_mat ? 4u : 0u) + (extra_trans_mat ? 4u : 0u);
+	uint32_t extra_op_t = extra_opaque_mat ? 2u : 0u;
+	uint32_t extra_tr_t = extra_trans_mat ? 2u : 0u;
+
+	out->vcount = sv + extra_v;
+	out->tcount = st + extra_op_t + extra_tr_t;
+	out->opaque_count = st + extra_op_t;
+	out->node_count = skinned ? node_count : 0u;
+	init_identity_inverses(out->inverses, node_count);
+
+	out->pos  = (float *)malloc((size_t)out->vcount * 3u * sizeof(float));
+	out->nrm  = (float *)malloc((size_t)out->vcount * 3u * sizeof(float));
+	out->tan  = (float *)malloc((size_t)out->vcount * 3u * sizeof(float));
+	out->bin  = (float *)malloc((size_t)out->vcount * 3u * sizeof(float));
+	out->uv   = (float *)malloc((size_t)out->vcount * 2u * sizeof(float));
+	out->tris = (uint32_t *)malloc((size_t)out->tcount * 3u * sizeof(uint32_t));
+	out->mats = (uint16_t *)malloc((size_t)out->tcount * sizeof(uint16_t));
+	if (skinned)
+		out->skin_words = (uint32_t *)malloc((size_t)out->vcount * 2u * sizeof(uint32_t));
+
+	for (int i = 0; i <= stacks; i++)
+	{
+		double phi = PI_D * ((double)i / (double)stacks);
+		/* Avoid exact poles so triangles have nonzero area */
+		if (i == 0) phi = 0.05;
+		if (i == stacks) phi = PI_D - 0.05;
+		double sp = sin(phi), cp = cos(phi);
+		for (int j = 0; j <= slices; j++)
+		{
+			double theta = 2.0 * PI_D * ((double)j / (double)slices);
+			double ct = cos(theta), st_v = sin(theta);
+			uint32_t vi = (uint32_t)(i * (slices + 1) + j);
+			float nx = (float)(sp * ct), ny = (float)(sp * st_v), nz = (float)cp;
+			out->pos[vi * 3u + 0u] = cx + radius * nx;
+			out->pos[vi * 3u + 1u] = cy + radius * ny;
+			out->pos[vi * 3u + 2u] = cz + radius * nz;
+			out->nrm[vi * 3u + 0u] = nx;
+			out->nrm[vi * 3u + 1u] = ny;
+			out->nrm[vi * 3u + 2u] = nz;
+			out->tan[vi * 3u + 0u] = (float)(-st_v);
+			out->tan[vi * 3u + 1u] = (float)(ct);
+			out->tan[vi * 3u + 2u] = 0.0f;
+			out->bin[vi * 3u + 0u] = (float)(cp * ct);
+			out->bin[vi * 3u + 1u] = (float)(cp * st_v);
+			out->bin[vi * 3u + 2u] = (float)(-sp);
+			out->uv[vi * 2u + 0u] = u0 + (u1 - u0) * ((float)j / (float)slices);
+			out->uv[vi * 2u + 1u] = v0 + (v1 - v0) * ((float)i / (float)stacks);
+			if (skinned)
+			{
+				uint32_t n0 = (node_count > 2u) ? 1u : 0u;
+				uint32_t n1 = (node_count > 3u) ? 2u : n0;
+				float w0 = 0.25f + 0.5f * ((float)i / (float)stacks);
+				uint32_t wb = 0u;
+				memcpy(&wb, &w0, 4u);
+				out->skin_words[vi * 2u + 0u] = (n0 & 0xFFu) | ((n1 & 0xFFu) << 8);
+				out->skin_words[vi * 2u + 1u] = wb;
+			}
+		}
+	}
+
+	uint32_t ti = 0u;
+	for (int i = 0; i < stacks; i++)
+	{
+		for (int j = 0; j < slices; j++)
+		{
+			uint32_t a = (uint32_t)(i * (slices + 1) + j);
+			uint32_t b = a + 1u;
+			uint32_t c = (uint32_t)((i + 1) * (slices + 1) + j);
+			uint32_t d = c + 1u;
+			out->tris[ti * 3u + 0u] = a; out->tris[ti * 3u + 1u] = c; out->tris[ti * 3u + 2u] = b;
+			out->mats[ti++] = body_mat;
+			out->tris[ti * 3u + 0u] = b; out->tris[ti * 3u + 1u] = c; out->tris[ti * 3u + 2u] = d;
+			out->mats[ti++] = body_mat;
+		}
+	}
+
+	uint32_t vcur = sv;
+	if (extra_opaque_mat)
+	{
+		float q[4][3] = {
+			{ cx + 0.5f, cy - 0.1f, cz - 0.1f },
+			{ cx + 0.5f, cy + 0.1f, cz - 0.1f },
+			{ cx + 0.5f, cy + 0.1f, cz + 0.1f },
+			{ cx + 0.5f, cy - 0.1f, cz + 0.1f }
+		};
+		for (uint32_t k = 0; k < 4u; k++)
+		{
+			uint32_t vi = vcur + k;
+			memcpy(&out->pos[vi * 3u], q[k], 12u);
+			out->nrm[vi * 3u + 0u] = 1.0f; out->nrm[vi * 3u + 1u] = 0.0f; out->nrm[vi * 3u + 2u] = 0.0f;
+			out->tan[vi * 3u + 0u] = 0.0f; out->tan[vi * 3u + 1u] = 1.0f; out->tan[vi * 3u + 2u] = 0.0f;
+			out->bin[vi * 3u + 0u] = 0.0f; out->bin[vi * 3u + 1u] = 0.0f; out->bin[vi * 3u + 2u] = 1.0f;
+			out->uv[vi * 2u + 0u] = (k == 1u || k == 2u) ? 0.8f : 0.2f;
+			out->uv[vi * 2u + 1u] = (k >= 2u) ? 0.8f : 0.2f;
+			if (skinned)
+			{
+				float w0 = 1.0f; uint32_t wb = 0u; memcpy(&wb, &w0, 4u);
+				out->skin_words[vi * 2u + 0u] = 0u;
+				out->skin_words[vi * 2u + 1u] = wb;
+			}
+		}
+		out->tris[ti * 3u + 0u] = vcur + 0u; out->tris[ti * 3u + 1u] = vcur + 1u; out->tris[ti * 3u + 2u] = vcur + 2u;
+		out->mats[ti++] = extra_opaque_mat;
+		out->tris[ti * 3u + 0u] = vcur + 0u; out->tris[ti * 3u + 1u] = vcur + 2u; out->tris[ti * 3u + 2u] = vcur + 3u;
+		out->mats[ti++] = extra_opaque_mat;
+		vcur += 4u;
+	}
+	if (extra_trans_mat)
+	{
+		float q[4][3] = {
+			{ cx - 0.5f, cy - 0.12f, cz - 0.12f },
+			{ cx - 0.5f, cy - 0.12f, cz + 0.12f },
+			{ cx - 0.5f, cy + 0.12f, cz + 0.12f },
+			{ cx - 0.5f, cy + 0.12f, cz - 0.12f }
+		};
+		for (uint32_t k = 0; k < 4u; k++)
+		{
+			uint32_t vi = vcur + k;
+			memcpy(&out->pos[vi * 3u], q[k], 12u);
+			out->nrm[vi * 3u + 0u] = -1.0f; out->nrm[vi * 3u + 1u] = 0.0f; out->nrm[vi * 3u + 2u] = 0.0f;
+			out->tan[vi * 3u + 0u] = 0.0f;  out->tan[vi * 3u + 1u] = 1.0f; out->tan[vi * 3u + 2u] = 0.0f;
+			out->bin[vi * 3u + 0u] = 0.0f;  out->bin[vi * 3u + 1u] = 0.0f; out->bin[vi * 3u + 2u] = 1.0f;
+			out->uv[vi * 2u + 0u] = (k >= 2u) ? 0.9f : 0.1f;
+			out->uv[vi * 2u + 1u] = (k == 1u || k == 2u) ? 0.9f : 0.1f;
+			if (skinned)
+			{
+				float w0 = 1.0f; uint32_t wb = 0u; memcpy(&wb, &w0, 4u);
+				out->skin_words[vi * 2u + 0u] = 0u;
+				out->skin_words[vi * 2u + 1u] = wb;
+			}
+		}
+		out->tris[ti * 3u + 0u] = vcur + 0u; out->tris[ti * 3u + 1u] = vcur + 1u; out->tris[ti * 3u + 2u] = vcur + 2u;
+		out->mats[ti++] = extra_trans_mat;
+		out->tris[ti * 3u + 0u] = vcur + 0u; out->tris[ti * 3u + 1u] = vcur + 2u; out->tris[ti * 3u + 2u] = vcur + 3u;
+		out->mats[ti++] = extra_trans_mat;
+	}
+}
+
+static const char *synth_mat_name(uint32_t mat_id, void *user)
+{
+	(void)user;
+	switch (mat_id)
+	{
+	case 10u: return "characters\\marine_armored\\shaders\\marine_torso";
+	case 11u: return "characters\\marine_armored\\shaders\\marine_hud";
+	case 20u: return "characters\\marine\\shaders\\marine_body";
+	case 30u: return "characters\\crewman\\shaders\\crewman_body";
+	case 40u: return "characters\\pilot\\shaders\\pilot_body";
+	case 41u: return "characters\\pilot\\shaders\\teeth pilot";
+	case 50u: return "characters\\jackal\\shaders\\jackal head";
+	case 51u: return "characters\\jackal\\shaders\\jackal shield";
+	case 60u: return "vehicles\\warthog\\shaders\\warthog hull";
+	case 61u: return "vehicles\\warthog\\shaders\\warthog windshield";
+	case 70u: return "vehicles\\pelican\\shaders\\hull";
+	case 71u: return "vehicles\\pelican\\shaders\\bay_cargo_net";
+	case 72u: return "vehicles\\pelican\\shaders\\pelican_glass";
+	default:  return "";
+	}
+}
+
+static const char *empty_mat_name(uint32_t mat_id, void *user)
+{
+	(void)mat_id; (void)user;
+	return "";
+}
+
+static void fill_input(
+	const struct synth_mesh *m,
+	uint32_t mesh_id,
+	int is_campaign,
+	rt_refine_material_name_fn fn,
+	struct rt_refine_skinned_input *in)
+{
+	memset(in, 0, sizeof(*in));
+	in->mesh_id = mesh_id;
+	in->vertex_count = m->vcount;
+	in->triangle_count = m->tcount;
+	in->opaque_count = m->opaque_count;
+	in->node_count = m->node_count;
+	in->positions = m->pos;
+	in->indices = m->tris;
+	in->tri_materials = m->mats;
+	in->skin_words = m->skin_words;
+	in->inverses = m->skin_words ? m->inverses : NULL;
+	in->uv = m->uv;
+	in->nrm = m->nrm;
+	in->tan = m->tan;
+	in->bin = m->bin;
+	in->material_name_fn = fn;
+	in->is_campaign_map = is_campaign;
+}
+
+static void verify_upgrade_invariants(const char *label, const struct rt_refine_upgrade *u, uint32_t max_nodes)
+{
+	const struct rt_refine_mesh *m = &u->mesh;
+	if (m->vcount == 0u || m->tcount == 0u || u->opaque_count > m->tcount)
+	{
+		fprintf(stderr, "FAIL %s: empty or bad opaque_count (%u / %u)\n", label, u->opaque_count, m->tcount);
+		exit(50);
+	}
+	for (uint32_t i = 0; i < m->vcount; i++)
+	{
+		for (uint32_t d = 0; d < 3u; d++)
+		{
+			if (!isfinite(m->pos[i * 3u + d]) || fabsf(m->pos[i * 3u + d]) > 1e5f)
+			{
+				fprintf(stderr, "FAIL %s v=%u non-finite pos\n", label, i);
+				exit(51);
+			}
+		}
+		if (!isfinite(m->uv[i * 2u + 0u]) || !isfinite(m->uv[i * 2u + 1u]))
+		{
+			fprintf(stderr, "FAIL %s v=%u non-finite uv\n", label, i);
+			exit(52);
+		}
+		double nx = m->nrm[i*3u+0u], ny = m->nrm[i*3u+1u], nz = m->nrm[i*3u+2u];
+		double tx = m->tan[i*3u+0u], ty = m->tan[i*3u+1u], tz = m->tan[i*3u+2u];
+		double bx = m->bin[i*3u+0u], by = m->bin[i*3u+1u], bz = m->bin[i*3u+2u];
+		double nl = sqrt(nx*nx + ny*ny + nz*nz);
+		double tl = sqrt(tx*tx + ty*ty + tz*tz);
+		double bl = sqrt(bx*bx + by*by + bz*bz);
+		if (fabs(nl - 1.0) >= 1e-6 || fabs(tl - 1.0) >= 1e-5 || fabs(bl - 1.0) >= 1e-5)
+		{
+			fprintf(stderr, "FAIL %s v=%u: nlen=%.9f tlen=%.9f blen=%.9f\n", label, i, nl, tl, bl);
+			exit(53);
+		}
+		double dnt = fabs(nx*tx + ny*ty + nz*tz);
+		if (dnt > 1e-5)
+		{
+			fprintf(stderr, "FAIL %s v=%u: |dot(N,T)|=%.9f\n", label, i, dnt);
+			exit(54);
+		}
+		if (u->skinned)
+		{
+			uint16_t n0 = m->nodes2[i*2u+0u], n1 = m->nodes2[i*2u+1u];
+			float w0 = m->weights2[i*2u+0u], w1 = m->weights2[i*2u+1u];
+			if (n0 >= max_nodes || n1 >= max_nodes || w0 < -1e-5f || w1 < -1e-5f || fabsf((w0 + w1) - 1.0f) > 1e-4f)
+			{
+				fprintf(stderr, "FAIL %s v=%u bad skin (%u,%u %.4f,%.4f)\n", label, i, n0, n1, w0, w1);
+				exit(55);
+			}
+		}
+	}
+	for (uint32_t t = 0; t < m->tcount; t++)
+	{
+		uint32_t i0 = m->tris[t*3u+0u], i1 = m->tris[t*3u+1u], i2 = m->tris[t*3u+2u];
+		if (i0 >= m->vcount || i1 >= m->vcount || i2 >= m->vcount)
+		{
+			fprintf(stderr, "FAIL %s tri %u OOB\n", label, t);
+			exit(56);
+		}
+		double e1[3] = { m->pos[i1*3+0]-m->pos[i0*3+0], m->pos[i1*3+1]-m->pos[i0*3+1], m->pos[i1*3+2]-m->pos[i0*3+2] };
+		double e2[3] = { m->pos[i2*3+0]-m->pos[i0*3+0], m->pos[i2*3+1]-m->pos[i0*3+1], m->pos[i2*3+2]-m->pos[i0*3+2] };
+		double g[3]  = { e1[1]*e2[2]-e1[2]*e2[1], e1[2]*e2[0]-e1[0]*e2[2], e1[0]*e2[1]-e1[1]*e2[0] };
+		double na[3] = {
+			(double)m->nrm[i0*3+0]+m->nrm[i1*3+0]+m->nrm[i2*3+0],
+			(double)m->nrm[i0*3+1]+m->nrm[i1*3+1]+m->nrm[i2*3+1],
+			(double)m->nrm[i0*3+2]+m->nrm[i1*3+2]+m->nrm[i2*3+2]
+		};
+		if (g[0]*na[0] + g[1]*na[1] + g[2]*na[2] < -1e-11)
+		{
+			fprintf(stderr, "FAIL %s tri %u inward winding\n", label, t);
+			exit(57);
+		}
+	}
+}
+
+int main(void)
+{
+	/* 1. Registry sanity */
+	if (rt_mesh_refine_recipe_count() != 8)
+	{
+		fprintf(stderr, "FAIL: expected 8 recipes, got %d\n", rt_mesh_refine_recipe_count());
+		return 1;
+	}
+	for (int rid = 1; rid < RT_RECIPE_COUNT; rid++)
+	{
+		const struct rt_refine_recipe_info *info = rt_mesh_refine_recipe_info(rid);
+		if (!info || !info->name || !info->model_tag || !info->shader_prefix)
+		{
+			fprintf(stderr, "FAIL: bad recipe info %d\n", rid);
+			return 2;
+		}
+	}
+
+	/* 2. Test EVERY newly migrated recipe across Near(0), Mid(1), Crowd(2) */
+	struct {
+		int rid;
+		const char *key;
+		uint16_t mat_body;
+		uint16_t mat_extra_op;
+		uint16_t mat_extra_tr;
+		uint32_t nodes;
+		int skinned;
+		float u0, u1, v0, v1;
+		float cx, cy, cz, rad;
+	} cases[7] = {
+		{ RT_RECIPE_MARINE_ARMORED, "marine_armored", 10u, 11u, 0u,  20u, 1, 0.05f, 0.95f, 0.05f, 0.95f, 0.0f, 0.0f, 0.4f, 0.25f },
+		{ RT_RECIPE_MARINE_FIELD,   "marine_field",   20u, 0u,  0u,  20u, 1, 0.05f, 0.95f, 0.05f, 0.95f, 0.0f, 0.0f, 0.4f, 0.25f },
+		{ RT_RECIPE_CREWMAN,        "crewman",        30u, 0u,  0u,  20u, 1, 0.05f, 0.95f, 0.05f, 0.95f, 0.0f, 0.0f, 0.4f, 0.25f },
+		{ RT_RECIPE_PILOT,          "pilot_r4",       40u, 41u, 0u,  21u, 1, 0.05f, 0.80f, 0.05f, 0.70f, 0.0f, 0.0f, 0.4f, 0.25f },
+		{ RT_RECIPE_JACKAL,         "jackal_r4",      50u, 0u,  51u, 27u, 1, 0.05f, 0.95f, 0.05f, 0.45f, 0.0f, 0.0f, 0.4f, 0.25f },
+		{ RT_RECIPE_WARTHOG,        "warthog_r8",     60u, 0u,  61u, 18u, 1, 200.0f/512.0f, 405.0f/512.0f, 390.0f/512.0f, 468.0f/512.0f, 0.0f, 0.65f, 0.3f, 0.30f },
+		{ RT_RECIPE_PELICAN,        "pelican_r6",     70u, 71u, 72u, 12u, 0, 20.0f/512.0f, 130.0f/512.0f, 360.0f/512.0f, 475.0f/512.0f, 0.0f, 0.5f, 0.0f, 1.0f }
+	};
+
+	printf("{\n  \"recipes\": {\n");
+	for (int ci = 0; ci < 7; ci++)
+	{
+		struct synth_mesh sm;
+		make_synth_sphere(&sm, 8, 12,
+			cases[ci].cx, cases[ci].cy, cases[ci].cz, cases[ci].rad,
+			cases[ci].u0, cases[ci].u1, cases[ci].v0, cases[ci].v1,
+			cases[ci].mat_body, cases[ci].mat_extra_op, cases[ci].mat_extra_tr,
+			cases[ci].nodes, cases[ci].skinned);
+		if (cases[ci].rid == RT_RECIPE_PILOT)
+			set_bone_pivot(sm.inverses, 12u, -0.01099f, 0.0f, 0.55917f);
+
+		struct rt_refine_skinned_input in;
+		fill_input(&sm, (uint32_t)(100 + ci), 1, synth_mat_name, &in);
+		int matched = rt_mesh_refine_match_recipe(&in);
+		if (matched != cases[ci].rid)
+		{
+			fprintf(stderr, "FAIL: match %s expected %d got %d\n", cases[ci].key, cases[ci].rid, matched);
+			return 10;
+		}
+
+		uint32_t tier_tris[3] = { 0, 0, 0 };
+		uint32_t tier_op[3] = { 0, 0, 0 };
+		for (int tier = 0; tier < 3; tier++)
+		{
+			struct rt_refine_upgrade u;
+			if (!rt_mesh_refine_build_recipe(cases[ci].rid, tier, &in, &u))
+			{
+				fprintf(stderr, "FAIL: build %s tier %d failed\n", cases[ci].key, tier);
+				return 11;
+			}
+			char lbl[64];
+			snprintf(lbl, sizeof(lbl), "%s_t%d", cases[ci].key, tier);
+			verify_upgrade_invariants(lbl, &u, cases[ci].nodes);
+			tier_tris[tier] = u.new_tris;
+			tier_op[tier] = u.opaque_count;
+
+			/* Pilot R4 visor attachment invariants */
+			if (cases[ci].rid == RT_RECIPE_PILOT)
+			{
+				uint32_t exp_pane = (tier == 0) ? 352u : ((tier == 1) ? 220u : 132u);
+				uint32_t exp_rim  = (tier == 0) ? 320u : ((tier == 1) ? 200u : 120u);
+				uint32_t pane_cnt = 0u, rim_gasket_cnt = 0u;
+				if (!u.needs_pilot_visor_glass_mat)
+				{
+					fprintf(stderr, "FAIL: pilot tier %d missing glass flag\n", tier);
+					return 12;
+				}
+				for (uint32_t t = 0; t < u.mesh.tcount; t++)
+				{
+					uint16_t mt = u.mesh.mats[t];
+					if (mt == RT_REFINE_SYNTH_MAT_PILOT_VISOR_GLASS)
+					{
+						if (t < u.opaque_count)
+						{
+							fprintf(stderr, "FAIL: pilot glass tri %u inside opaque_count %u\n", t, u.opaque_count);
+							return 13;
+						}
+						pane_cnt++;
+						for (uint32_t c = 0; c < 3u; c++)
+						{
+							uint32_t vi = u.mesh.tris[t*3u+c];
+							if (u.mesh.nodes2[vi*2u+0u] != 12u || fabsf(u.mesh.weights2[vi*2u+0u] - 1.0f) > 1e-5f)
+							{
+								fprintf(stderr, "FAIL: pilot glass vert not rigid on head node 12\n");
+								return 14;
+							}
+						}
+					}
+					else if (mt == 40u && t < u.opaque_count)
+					{
+						uint32_t v0 = u.mesh.tris[t*3u+0u];
+						float ux = u.mesh.uv[v0*2u+0u] * 512.0f;
+						float vy = u.mesh.uv[v0*2u+1u] * 512.0f;
+						if (ux >= 438.0f && ux <= 455.0f && vy >= 390.0f && vy <= 445.0f &&
+							u.mesh.nodes2[v0*2u+0u] == 12u)
+							rim_gasket_cnt++;
+					}
+				}
+				if (pane_cnt != exp_pane || rim_gasket_cnt != exp_rim)
+				{
+					fprintf(stderr, "FAIL: pilot tier %d visor counts pane=%u/%u rim=%u/%u\n",
+						tier, pane_cnt, exp_pane, rim_gasket_cnt, exp_rim);
+					return 15;
+				}
+			}
+
+			/* Transparent triangles remain strictly >= opaque_count */
+			if (cases[ci].mat_extra_tr)
+			{
+				for (uint32_t t = 0; t < u.opaque_count; t++)
+					if (u.mesh.mats[t] == cases[ci].mat_extra_tr)
+					{
+						fprintf(stderr, "FAIL: %s transparent mat leaked into opaque\n", cases[ci].key);
+						return 16;
+					}
+				if (u.opaque_count >= u.mesh.tcount)
+				{
+					fprintf(stderr, "FAIL: %s lost transparent tris\n", cases[ci].key);
+					return 17;
+				}
+			}
+			rt_refine_upgrade_free(&u);
+		}
+
+		/* Monotonic LOD triangle reduction: Near > Mid > Crowd */
+		if (!(tier_tris[0] > tier_tris[1] && tier_tris[1] > tier_tris[2]))
+		{
+			fprintf(stderr, "FAIL: %s non-monotonic LODs: Near=%u Mid=%u Crowd=%u\n",
+				cases[ci].key, tier_tris[0], tier_tris[1], tier_tris[2]);
+			return 18;
+		}
+		printf("    \"%s\": {\"near\": %u, \"mid\": %u, \"crowd\": %u, \"opaque_near\": %u}%s\n",
+			cases[ci].key, tier_tris[0], tier_tris[1], tier_tris[2], tier_op[0],
+			ci < 6 ? "," : "");
+		synth_free(&sm);
+	}
+	printf("  },\n");
+
+	/* 3. Verify Pilot visor skips cleanly when skeleton head bone doesn't match (no boot-predicate bug) */
+	{
+		struct synth_mesh bad_pilot;
+		make_synth_sphere(&bad_pilot, 6, 8, 0.0f, 0.0f, 0.4f, 0.2f, 0.1f, 0.7f, 0.1f, 0.7f, 40u, 0u, 0u, 21u, 1);
+		set_bone_pivot(bad_pilot.inverses, 12u, 2.0f, 2.0f, 2.0f);
+		struct rt_refine_skinned_input in;
+		struct rt_refine_upgrade u;
+		fill_input(&bad_pilot, 999u, 1, synth_mat_name, &in);
+		if (!rt_mesh_refine_build_recipe(RT_RECIPE_PILOT, 0, &in, &u) || u.needs_pilot_visor_glass_mat != 0)
+		{
+			fprintf(stderr, "FAIL: pilot attached visor on mismatched skeleton\n");
+			return 20;
+		}
+		rt_refine_upgrade_free(&u);
+		synth_free(&bad_pilot);
+	}
+
+	/* 4. Deferred preload flush across multiple recipes on MP map (is_campaign=0) */
+	rt_mesh_refine_reset();
+	{
+		struct synth_mesh m_wh, m_pel, m_mar, m_pil;
+		make_synth_sphere(&m_wh,  16, 20, 0.0f, 0.65f, 0.3f, 0.30f, 200.0f/512.0f, 405.0f/512.0f, 390.0f/512.0f, 468.0f/512.0f, 60u, 0u, 61u, 18u, 1);
+		make_synth_sphere(&m_pel, 12, 16, 0.0f, 0.5f,  0.0f, 1.00f,  20.0f/512.0f, 130.0f/512.0f, 360.0f/512.0f, 475.0f/512.0f, 70u, 71u, 72u, 12u, 0);
+		make_synth_sphere(&m_mar, 24, 30, 0.0f, 0.0f,  0.4f, 0.25f, 0.05f, 0.95f, 0.05f, 0.95f, 10u, 11u, 0u, 20u, 1);
+		make_synth_sphere(&m_pil, 24, 34, 0.0f, 0.0f,  0.4f, 0.25f, 0.05f, 0.80f, 0.05f, 0.70f, 40u, 41u, 0u, 21u, 1);
+		set_bone_pivot(m_pil.inverses, 12u, -0.01099f, 0.0f, 0.55917f);
+
+		struct synth_mesh *arr[4] = { &m_wh, &m_pel, &m_mar, &m_pil };
+		for (int k = 0; k < 4; k++)
+		{
+			struct rt_refine_skinned_input in;
+			struct rt_refine_upgrade cur, retro[RT_CHIEF_MAX_RETRO];
+			int hc = 0, rc = 0;
+			fill_input(arr[k], (uint32_t)(1000 + k), -1, empty_mat_name, &in);
+			if (rt_mesh_refine_try_skinned(&in, &cur, &hc, retro, &rc) != 0)
+			{
+				fprintf(stderr, "FAIL: should defer when material names empty\n");
+				return 30;
+			}
+		}
+		if (!rt_mesh_refine_has_pending())
+		{
+			fprintf(stderr, "FAIL: expected pending after multi-recipe preload\n");
+			return 31;
+		}
+		int total_flushed = 0;
+		while (rt_mesh_refine_has_pending())
+		{
+			struct rt_refine_upgrade ups[RT_CHIEF_MAX_RETRO];
+			int cnt = 0;
+			if (!rt_mesh_refine_flush_pending(0, synth_mat_name, NULL, ups, &cnt))
+				break;
+			for (int k = 0; k < cnt; k++)
+			{
+				verify_upgrade_invariants("deferred_mp", &ups[k], ups[k].node_count ? ups[k].node_count : 1u);
+				rt_refine_upgrade_free(&ups[k]);
+				total_flushed++;
+			}
+		}
+		if (total_flushed != 4 || rt_mesh_refine_has_pending())
+		{
+			fprintf(stderr, "FAIL: expected 4 flushed on MP map, got %d (pending=%d)\n",
+				total_flushed, rt_mesh_refine_has_pending());
+			return 32;
+		}
+		synth_free(&m_wh); synth_free(&m_pel); synth_free(&m_mar); synth_free(&m_pil);
+	}
+
+	/* 5. Verify HALO_HOST_MESH_REFINE=0 rollback switch disables all recipes */
+	setenv("HALO_HOST_MESH_REFINE", "0", 1);
+	if (rt_mesh_refine_enabled() != 0 || rt_mesh_refine_recipe_enabled(RT_RECIPE_WARTHOG) != 0)
+	{
+		fprintf(stderr, "FAIL: HALO_HOST_MESH_REFINE=0 did not disable recipes\n");
+		return 40;
+	}
+	unsetenv("HALO_HOST_MESH_REFINE");
+	rt_mesh_refine_reset();
+
+	printf("  \"pilot_bad_skeleton_skipped\": true,\n");
+	printf("  \"deferred_mp_flushed\": 4,\n");
+	printf("  \"rollback_switch_ok\": true\n}\n");
+	return 0;
+}
+"""
+
+
+def test_rt_mesh_refine_recipes():
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        harness_c = td_path / "recipe_harness.c"
+        harness_c.write_text(RECIPE_HARNESS_C, encoding="utf-8")
+        exe = td_path / "recipe_harness"
+
+        cc = os.environ.get("CC", "cc")
+        cmd = [
+            cc, "-std=gnu11", "-O2", "-ffp-contract=off",
+            "-Wall", "-Wextra", "-Werror",
+            f"-I{ROOT / 'port/linux/vulkan'}",
+            str(harness_c),
+            str(ROOT / "port/linux/vulkan/rt_mesh_refine.c"),
+            "-lm", "-o", str(exe),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        assert res.returncode == 0, f"Recipe harness compile failed:\n{res.stderr}"
+
+        run = subprocess.run([str(exe)], capture_output=True, text=True)
+        assert run.returncode == 0, f"Recipe harness failed (rc={run.returncode}):\n{run.stderr}\n{run.stdout}"
+        data = json.loads(run.stdout)
+        print("Multi-recipe synthetic suite (7 new recipes + Pilot visor + rigid Pelican + deferred MP flush):")
+        for name, r in data["recipes"].items():
+            print(f"  {name:16s}: Near={r['near']:5d} > Mid={r['mid']:5d} > Crowd={r['crowd']:5d} (opaque_near={r['opaque_near']})")
+            assert r["near"] > r["mid"] > r["crowd"], f"Non-monotonic LODs for {name}: {r}"
+        assert data["pilot_bad_skeleton_skipped"] is True
+        assert data["deferred_mp_flushed"] == 4
+        assert data["rollback_switch_ok"] is True
+        print("  ALL 7 new recipes + Pilot R4 visor + deferred MP flush + rollback switch PASSED 100%!")
+
+
+REAL_A30_HARNESS_C = r"""
+#include "rt_mesh_refine.h"
+
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static void rd(FILE *fp, void *buf, size_t n)
+{
+	if (fread(buf, 1, n, fp) != n) { fprintf(stderr, "short read\n"); exit(2); }
+}
+
+struct mat_table
+{
+	uint32_t count;
+	char names[64][128];
+};
+
+static const char *mt_cb(uint32_t mat_id, void *user)
+{
+	const struct mat_table *mt = (const struct mat_table *)user;
+	if (mat_id < mt->count) return mt->names[mat_id];
+	return "";
+}
+
+static void check_mesh(const char *lbl, const struct rt_refine_upgrade *u, uint32_t max_nodes)
+{
+	const struct rt_refine_mesh *m = &u->mesh;
+	if (!m->vcount || !m->tcount || u->opaque_count > m->tcount)
+	{
+		fprintf(stderr, "FAIL %s bad counts\n", lbl);
+		exit(60);
+	}
+	for (uint32_t i = 0; i < m->vcount; i++)
+	{
+		for (uint32_t d = 0; d < 3u; d++)
+			if (!isfinite(m->pos[i*3u+d])) { fprintf(stderr, "FAIL %s NaN pos\n", lbl); exit(61); }
+		double nx = m->nrm[i*3u+0u], ny = m->nrm[i*3u+1u], nz = m->nrm[i*3u+2u];
+		double tx = m->tan[i*3u+0u], ty = m->tan[i*3u+1u], tz = m->tan[i*3u+2u];
+		double nl = sqrt(nx*nx + ny*ny + nz*nz);
+		if (fabs(nl - 1.0) >= 1e-6 || fabs(nx*tx + ny*ty + nz*tz) > 1e-5)
+		{
+			fprintf(stderr, "FAIL %s bad TBN v=%u nl=%.9f\n", lbl, i, nl);
+			exit(62);
+		}
+		if (u->skinned)
+		{
+			uint16_t n0 = m->nodes2[i*2u+0u], n1 = m->nodes2[i*2u+1u];
+			float w0 = m->weights2[i*2u+0u], w1 = m->weights2[i*2u+1u];
+			if (n0 >= max_nodes || n1 >= max_nodes || w0 < -1e-5f || w1 < -1e-5f || fabsf((w0 + w1) - 1.0f) > 1e-4f)
+			{
+				fprintf(stderr, "FAIL %s bad skin v=%u\n", lbl, i);
+				exit(63);
+			}
+		}
+	}
+	for (uint32_t t = 0; t < m->tcount; t++)
+	{
+		if (m->tris[t*3u+0u] >= m->vcount || m->tris[t*3u+1u] >= m->vcount || m->tris[t*3u+2u] >= m->vcount)
+		{
+			fprintf(stderr, "FAIL %s OOB tri %u\n", lbl, t);
+			exit(64);
+		}
+	}
+}
+
+int main(int argc, char **argv)
+{
+	if (argc < 2) return 1;
+	FILE *fp = fopen(argv[1], "rb");
+	if (!fp) return 1;
+
+	uint32_t num_models = 0u;
+	rd(fp, &num_models, 4u);
+	printf("{\n");
+	for (uint32_t mi = 0; mi < num_models; mi++)
+	{
+		char mname[64];
+		uint32_t vcount, tcount, opaque_count, node_count, skinned;
+		struct mat_table mt;
+		memset(&mt, 0, sizeof(mt));
+		rd(fp, mname, 64u);
+		rd(fp, &vcount, 4u);
+		rd(fp, &tcount, 4u);
+		rd(fp, &opaque_count, 4u);
+		rd(fp, &node_count, 4u);
+		rd(fp, &skinned, 4u);
+		rd(fp, &mt.count, 4u);
+		for (uint32_t k = 0; k < mt.count; k++) rd(fp, mt.names[k], 128u);
+
+		float *pos = (float *)malloc((size_t)vcount * 3u * sizeof(float));
+		float *nrm = (float *)malloc((size_t)vcount * 3u * sizeof(float));
+		float *tan = (float *)malloc((size_t)vcount * 3u * sizeof(float));
+		float *bin = (float *)malloc((size_t)vcount * 3u * sizeof(float));
+		float *uv  = (float *)malloc((size_t)vcount * 2u * sizeof(float));
+		uint32_t *skin = skinned ? (uint32_t *)malloc((size_t)vcount * 2u * sizeof(uint32_t)) : NULL;
+		float *inv = (skinned && node_count) ? (float *)malloc((size_t)node_count * 12u * sizeof(float)) : NULL;
+		uint32_t *tris = (uint32_t *)malloc((size_t)tcount * 3u * sizeof(uint32_t));
+		uint16_t *mats = (uint16_t *)malloc((size_t)tcount * sizeof(uint16_t));
+
+		rd(fp, pos, (size_t)vcount * 3u * sizeof(float));
+		rd(fp, nrm, (size_t)vcount * 3u * sizeof(float));
+		rd(fp, tan, (size_t)vcount * 3u * sizeof(float));
+		rd(fp, bin, (size_t)vcount * 3u * sizeof(float));
+		rd(fp, uv,  (size_t)vcount * 2u * sizeof(float));
+		if (skinned) rd(fp, skin, (size_t)vcount * 2u * sizeof(uint32_t));
+		if (skinned && node_count) rd(fp, inv, (size_t)node_count * 12u * sizeof(float));
+		rd(fp, tris, (size_t)tcount * 3u * sizeof(uint32_t));
+		rd(fp, mats, (size_t)tcount * sizeof(uint16_t));
+
+		struct rt_refine_skinned_input in;
+		memset(&in, 0, sizeof(in));
+		in.mesh_id = 2000u + mi;
+		in.vertex_count = vcount;
+		in.triangle_count = tcount;
+		in.opaque_count = opaque_count;
+		in.node_count = skinned ? node_count : 0u;
+		in.positions = pos;
+		in.indices = tris;
+		in.tri_materials = mats;
+		in.skin_words = skin;
+		in.inverses = inv;
+		in.uv = uv;
+		in.nrm = nrm;
+		in.tan = tan;
+		in.bin = bin;
+		in.material_name_fn = mt_cb;
+		in.material_name_user = &mt;
+		in.is_campaign_map = 1;
+
+		int rid = rt_mesh_refine_match_recipe(&in);
+		if (rid <= RT_RECIPE_CHIEF_R15)
+		{
+			fprintf(stderr, "FAIL: real a30 model %s did not match recipe (got %d)\n", mname, rid);
+			return 70;
+		}
+		uint32_t tt[3] = { 0, 0, 0 };
+		int pilot_glass = 0;
+		for (int tier = 0; tier < 3; tier++)
+		{
+			struct rt_refine_upgrade u;
+			if (!rt_mesh_refine_build_recipe(rid, tier, &in, &u))
+			{
+				fprintf(stderr, "FAIL: real a30 %s tier %d build failed\n", mname, tier);
+				return 71;
+			}
+			check_mesh(mname, &u, node_count ? node_count : 1u);
+			tt[tier] = u.new_tris;
+			if (tier == 0) pilot_glass = u.needs_pilot_visor_glass_mat;
+			rt_refine_upgrade_free(&u);
+		}
+		printf("  \"%s\": {\"recipe\": \"%s\", \"stock\": %u, \"near\": %u, \"mid\": %u, \"crowd\": %u, \"pilot_glass\": %d}%s\n",
+			mname, rt_mesh_refine_recipe_info(rid)->name, tcount, tt[0], tt[1], tt[2], pilot_glass,
+			mi + 1u < num_models ? "," : "");
+
+		free(pos); free(nrm); free(tan); free(bin); free(uv);
+		free(skin); free(inv); free(tris); free(mats);
+	}
+	printf("}\n");
+	fclose(fp);
+	return 0;
+}
+"""
+
+
+def _extract_a30_real_models(map_path: Path, out_bin: Path):
+    sys.path.insert(0, str(REF_ROOT / "tools"))
+    from mcc_texture_remap import TAG_BASE, XboxMap
+
+    m = XboxMap(map_path)
+    targets = [
+        ("marine_armored", "characters/marine_armored/marine_armored", True),
+        ("marine_field",   "characters/marine/marine",                 True),
+        ("crewman",        "characters/crewman/crewman",               True),
+        ("pilot",          "characters/pilot/pilot",                   True),
+        ("jackal",         "characters/jackal/jackal",                 True),
+        ("warthog",        "vehicles/warthog/warthog",                 True),
+        ("pelican",        "vehicles/pelican/pelican",                 False),
+    ]
+
+    def unpack_111110(raw, col):
+        p = raw[:, col:col + 4].copy().view("<u4")[:, 0].astype(np.int64)
+        x, y, z = p & 0x7FF, (p >> 11) & 0x7FF, (p >> 22) & 0x3FF
+        x = np.where(x >= 0x400, x - 0x800, x)
+        y = np.where(y >= 0x400, y - 0x800, y)
+        z = np.where(z >= 0x200, z - 0x400, z)
+        v = np.stack([x / 1023.0, y / 1023.0, z / 511.0], 1).astype(np.float32)
+        v /= np.maximum(np.linalg.norm(v, axis=1, keepdims=True), 1e-6)
+        return v
+
+    blobs = []
+    for label, tag_path, is_skinned in targets:
+        idx = m.find("mode", tag_path)
+        assert idx is not None, f"Missing {tag_path} in {map_path}"
+        addr = m.instances[idx][2]
+        su, sv = m.at(addr, "2f", 0x30)
+        su = su if su != 0.0 else 1.0
+        sv = sv if sv != 0.0 else 1.0
+        bones = m.block(addr, 0xB8, 0x9C)
+        regions = m.block(addr, 0xC4, 0x4C)
+        geos = m.block(addr, 0xD0, 0x30)
+        shaders = m.block(addr, 0xDC, 0x20)
+
+        snames = []
+        is_trans = []
+        for s in shaders:
+            tidx = m.at(s, "I", 12)[0]
+            grp, sn, _ = m.instances[tidx & 0xFFFF]
+            snames.append(sn)
+            is_trans.append(grp in ("sgla", "schi", "scex", "smet", "sotr", "spla"))
+
+        inv3x4 = np.zeros((len(bones), 3, 4), dtype="<f4")
+        bind = np.array([m.at(b, "12f", 0x6C) for b in bones], dtype=np.float64).reshape(-1, 4, 3)
+        for bi in range(len(bones)):
+            for row in range(3):
+                inv3x4[bi, row, 0] = bind[bi, 0, row]
+                inv3x4[bi, row, 1] = bind[bi, 1, row]
+                inv3x4[bi, row, 2] = bind[bi, 2, row]
+                inv3x4[bi, row, 3] = bind[bi, 3, row]
+
+        # Gather perm 0 LOD4 geometries across all regions
+        all_pos, all_nrm, all_tan, all_bin, all_uv, all_skin = [], [], [], [], [], []
+        op_tris, op_mats, tr_tris, tr_mats = [], [], [], []
+        vbase = 0
+
+        for reg in regions:
+            perms = m.block(reg, 0x40, 0x58)
+            if not perms:
+                continue
+            gi = m.at(perms[0], "5h", 0x40)[4]
+            if not (0 <= gi < len(geos)):
+                continue
+            parts = m.block(geos[gi], 0x24, 0x68)
+            for p in parts:
+                si = m.at(p, "h", 4)[0]
+                vtype, _, vcnt = m.at(p, "hHi", 0x44 + 0x10)
+                ttype, _, icnt = m.at(p, "hHi", 0x44)
+                vhw, = m.at(p, "I", 0x44 + 0x10 + 0x10)
+                ihw, = m.at(p, "I", 0x44 + 0xC)
+                if vtype != 5 or vcnt < 3:
+                    continue
+                vaddr = (m.at(vhw, "I", 4)[0] | 0x80000000) - TAG_BASE
+                iaddr = (m.at(ihw, "I", 4)[0] | 0x80000000) - TAG_BASE
+                raw = np.frombuffer(m.tags, np.uint8, vcnt * 32, vaddr).reshape(-1, 32)
+                xyz = raw[:, 0:12].copy().view("<f4")
+                nrm = unpack_111110(raw, 12)
+                bnm = unpack_111110(raw, 16)
+                tng = unpack_111110(raw, 20)
+                tc = raw[:, 24:28].copy().view("<i2").astype(np.float32)
+                uv = (tc / 32767.0 * np.array([su, sv], dtype=np.float32)).astype("<f4")
+                n0 = (raw[:, 28] // 3).astype(np.uint32)
+                n1 = (raw[:, 29] // 3).astype(np.uint32)
+                w0 = np.clip(raw[:, 30:32].copy().view("<i2")[:, 0] / 32767.0, 0.0, 1.0).astype("<f4")
+                skin_w = np.zeros((vcnt, 2), dtype="<u4")
+                skin_w[:, 0] = (n0 & 0xFF) | ((n1 & 0xFF) << 8)
+                skin_w[:, 1] = w0.view("<u4")
+
+                raw_idx = np.frombuffer(m.tags, "<u2", icnt + 2 if ttype != 0 else icnt * 3, iaddr).astype(np.int64)
+                step = 1 if ttype != 0 else 3
+                for i in range(0, len(raw_idx) - 2, step):
+                    a, b, c = int(raw_idx[i]), int(raw_idx[i + 1]), int(raw_idx[i + 2])
+                    if a == b or b == c or a == c or max(a, b, c) >= vcnt:
+                        continue
+                    # For rigid pelican, extract node-0 hull/bay/seats mesh matching world_rt_definition_render
+                    if not is_skinned and n0[a] != 0:
+                        continue
+                    cb, cc = (c, b) if (ttype != 0 and (i & 1)) else (b, c)
+                    e1, e2 = xyz[cb] - xyz[a], xyz[cc] - xyz[a]
+                    if np.dot(np.cross(e1, e2), nrm[a] + nrm[cb] + nrm[cc]) < 0.0:
+                        tri = (vbase + a, vbase + cc, vbase + cb)
+                    else:
+                        tri = (vbase + a, vbase + cb, vbase + cc)
+                    if is_trans[si]:
+                        tr_tris.append(tri)
+                        tr_mats.append(si)
+                    else:
+                        op_tris.append(tri)
+                        op_mats.append(si)
+
+                all_pos.append(xyz); all_nrm.append(nrm); all_tan.append(tng); all_bin.append(bnm)
+                all_uv.append(uv); all_skin.append(skin_w)
+                vbase += vcnt
+
+        pos_a = np.concatenate(all_pos, 0).astype("<f4")
+        nrm_a = np.concatenate(all_nrm, 0).astype("<f4")
+        tan_a = np.concatenate(all_tan, 0).astype("<f4")
+        bin_a = np.concatenate(all_bin, 0).astype("<f4")
+        uv_a  = np.concatenate(all_uv,  0).astype("<f4")
+        sk_a  = np.concatenate(all_skin, 0).astype("<u4")
+        tris_a = np.array(op_tris + tr_tris, dtype="<u4")
+        mats_a = np.array(op_mats + tr_mats, dtype="<u2")
+
+        b = bytearray()
+        b += label.encode("ascii").ljust(64, b"\x00")[:64]
+        b += struct.pack("<IIIIII", len(pos_a), len(tris_a), len(op_tris), len(bones), 1 if is_skinned else 0, len(snames))
+        for sn in snames:
+            b += sn.encode("ascii").ljust(128, b"\x00")[:128]
+        b += pos_a.tobytes() + nrm_a.tobytes() + tan_a.tobytes() + bin_a.tobytes() + uv_a.tobytes()
+        if is_skinned:
+            b += sk_a.tobytes() + inv3x4.tobytes()
+        b += tris_a.tobytes() + mats_a.tobytes()
+        blobs.append(bytes(b))
+
+    with open(out_bin, "wb") as f:
+        f.write(struct.pack("<I", len(blobs)))
+        for bl in blobs:
+            f.write(bl)
+
+
+def test_rt_mesh_refine_real_a30_models():
+    map_path = REF_ROOT / "assets/maps/a30.map"
+    if not map_path.exists():
+        import pytest
+        pytest.skip("a30.map not available")
+
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        hc = td_path / "real_a30.c"
+        hc.write_text(REAL_A30_HARNESS_C, encoding="utf-8")
+        exe = td_path / "real_a30"
+        data_bin = td_path / "a30_models.bin"
+        _extract_a30_real_models(map_path, data_bin)
+
+        cc = os.environ.get("CC", "cc")
+        cmd = [
+            cc, "-std=gnu11", "-O2", "-ffp-contract=off",
+            "-Wall", "-Wextra", "-Werror",
+            f"-I{ROOT / 'port/linux/vulkan'}",
+            str(hc),
+            str(ROOT / "port/linux/vulkan/rt_mesh_refine.c"),
+            "-lm", "-o", str(exe),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        assert res.returncode == 0, f"Compile failed:\n{res.stderr}"
+
+        run = subprocess.run([str(exe), str(data_bin)], capture_output=True, text=True)
+        assert run.returncode == 0, f"Real a30 harness failed (rc={run.returncode}):\n{run.stderr}\n{run.stdout}"
+        data = json.loads(run.stdout)
+        print("Real retail a30.map multi-recipe verification (7 actors/vehicles across Near/Mid/Crowd):")
+        for name, r in data.items():
+            print(
+                f"  {name:16s} [{r['recipe']:14s}]: stock={r['stock']:4d} -> "
+                f"Near={r['near']:5d} > Mid={r['mid']:5d} > Crowd={r['crowd']:4d}"
+                + (" (+Pilot R4 visor glass)" if r["pilot_glass"] else "")
+            )
+            assert r["near"] > r["mid"] > r["crowd"], f"Non-monotonic real a30 LODs for {name}: {r}"
+            if name == "pilot":
+                assert r["pilot_glass"] == 1, "Pilot did not attach R4 visor glass on real a30.map!"
+        print("  ALL 7 real retail a30.map models PASSED 100%!")
+
+
 if __name__ == "__main__":
     test_rt_mesh_refine()
+    test_rt_mesh_refine_recipes()
+    test_rt_mesh_refine_real_a30_models()

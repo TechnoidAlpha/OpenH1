@@ -2061,16 +2061,49 @@ static void rt_register_mesh_materials(const struct xgpu_world_rt_material *mate
 	}
 }
 
+/* Ensure a host-synthesized transparent smoked optical glass material for Pilot R4
+ * visor pane (exact match to model_attachments.inc g_pilot_r4_visor_glass_spec:
+ * tint=(0.48, 0.625, 0.74), F0=(0.047, 0.068, 0.097), F90=(1, 1, 1)). */
+static uint16_t rt_ensure_pilot_visor_glass_material(void)
+{
+	uint32_t slot = XGPU_WORLD_RT_MATERIALS - 1u;
+	struct xgpu_world_rt_material gm;
+
+	if (!rt.hit_materials[slot])
+	{
+		memset(&gm, 0, sizeof(gm));
+		gm.index = slot;
+		gm.kind = 8u; /* _shader_type_transparent_glass */
+		/* lum(0.047,0.068,0.097)*128 = 8, lum(1,1,1)*128 = 128, roughness step 1 */
+		gm.flags = XGPU_WORLD_RT_MATERIAL_TRANSPARENT |
+			(8u << XGPU_WORLD_RT_MATERIAL_REFLECTION_PERPENDICULAR_SHIFT) |
+			(128u << XGPU_WORLD_RT_MATERIAL_REFLECTION_PARALLEL_SHIFT) |
+			(1u << XGPU_WORLD_RT_MATERIAL_ROUGHNESS_SHIFT);
+		gm.alpha_cutoff = 127.0f / 255.0f;
+		gm.alpha_scale[0] = 1.0f;
+		gm.alpha_scale[1] = 1.0f;
+		gm.detail_scale = 1.0f;
+		/* transmission_word(0.48, 0.625, 0.74, COLOUR) */
+		gm.self_illumination = (XGPU_WORLD_RT_TRANSMISSION_COLOUR << XGPU_WORLD_RT_TRANSMISSION_MODE_SHIFT) |
+			61u | (79u << 8) | (94u << 16);
+		rt_register_mesh_materials(&gm, 1u);
+	}
+	return (uint16_t)slot;
+}
+
 static int rt_mesh_upload_refined(const struct rt_refine_upgrade *u, int replace_existing)
 {
 	const struct rt_refine_mesh *rm = &u->mesh;
 	uint32_t id = u->mesh_id;
 	uint32_t vertex_count = rm->vcount;
 	uint32_t triangle_count = rm->tcount;
+	uint32_t opaque_count = (u->opaque_count <= triangle_count) ? u->opaque_count : triangle_count;
 	uint32_t corners_at, attributes_at, materials_at, record[4], index, t;
 	struct xgpu_world_rt_vertex *attrs = NULL;
 	uint32_t *skin_words = NULL;
 	uint32_t *face_normals = NULL;
+	uint16_t *mats_resolved = NULL;
+	const uint16_t *tri_mats = rm->mats;
 	struct rt_mesh *mesh = NULL;
 
 	if (!rt.ready || !id || id >= XGPU_STREAM_WORLD_AO_MESHES ||
@@ -2082,26 +2115,17 @@ static int rt_mesh_upload_refined(const struct rt_refine_upgrade *u, int replace
 	{
 		struct rt_mesh *old = rt.meshes[id];
 
-		if (!old || !old->skinned)
+		if (!old || (old->skinned != (u->skinned ? 1 : 0)))
 			return 0;
-		/* Never replace a mesh that already has live GPU-skinned instances bound */
-		for (index = 0; index < rt.skinned_count; index++)
+		if (old->skinned)
 		{
-			if (rt.skinned[index] && rt.skinned[index]->mesh == id)
-				return 0;
+			/* Never replace a mesh that already has live GPU-skinned instances bound */
+			for (index = 0; index < rt.skinned_count; index++)
+			{
+				if (rt.skinned[index] && rt.skinned[index]->mesh == id)
+					return 0;
+			}
 		}
-		if (old->structure)
-			rt_garbage_add_named(old->own.buffer ? &old->own : NULL, old->structure);
-		if (old->corners.buffer)
-			rt_garbage_add(&old->corners, VK_NULL_HANDLE);
-		rt_omm_free(old);
-		free(old->triangles);
-		free(old->inverses);
-		free(old->parts);
-		free(old->emitter_materials);
-		free(old);
-		rt.meshes[id] = NULL;
-		rt.meshes_serial++;
 	}
 	else if (rt.meshes[id])
 	{
@@ -2109,16 +2133,34 @@ static int rt_mesh_upload_refined(const struct rt_refine_upgrade *u, int replace
 	}
 
 	attrs = calloc(vertex_count, sizeof(*attrs));
-	skin_words = malloc((size_t)vertex_count * 2u * sizeof(uint32_t));
+	if (u->skinned)
+		skin_words = malloc((size_t)vertex_count * 2u * sizeof(uint32_t));
 	face_normals = malloc((size_t)triangle_count * sizeof(uint32_t));
 	mesh = calloc(1, sizeof(*mesh));
-	if (!attrs || !skin_words || !face_normals || !mesh)
+	if (u->needs_pilot_visor_glass_mat)
+		mats_resolved = malloc((size_t)triangle_count * sizeof(uint16_t));
+	if (!attrs || (u->skinned && !skin_words) || !face_normals || !mesh ||
+		(u->needs_pilot_visor_glass_mat && !mats_resolved))
 	{
 		free(attrs);
 		free(skin_words);
 		free(face_normals);
+		free(mats_resolved);
 		free(mesh);
 		return 0;
+	}
+
+	if (u->needs_pilot_visor_glass_mat)
+	{
+		uint16_t glass_slot = rt_ensure_pilot_visor_glass_material();
+
+		for (t = 0; t < triangle_count; t++)
+		{
+			uint16_t m = rm->mats[t];
+
+			mats_resolved[t] = (m == RT_REFINE_SYNTH_MAT_PILOT_VISOR_GLASS) ? glass_slot : m;
+		}
+		tri_mats = mats_resolved;
 	}
 
 	/* Pack full FP32 UVs and FP32-derived oct16 normals/tangents with preserved handedness */
@@ -2130,8 +2172,6 @@ static int rt_mesh_upload_refined(const struct rt_refine_upgrade *u, int replace
 		float cx = n[1] * tv[2] - n[2] * tv[1];
 		float cy = n[2] * tv[0] - n[0] * tv[2];
 		float cz = n[0] * tv[1] - n[1] * tv[0];
-		uint32_t wbits = 0u;
-		float w0 = rm->weights2[index * 2u + 0u];
 
 		attrs[index].uv[0] = rm->uv[index * 2u + 0u];
 		attrs[index].uv[1] = rm->uv[index * 2u + 1u];
@@ -2141,10 +2181,16 @@ static int rt_mesh_upload_refined(const struct rt_refine_upgrade *u, int replace
 		attrs[index].flags = (cx * b[0] + cy * b[1] + cz * b[2] < 0.0f) ?
 			XGPU_WORLD_RT_VERTEX_BITANGENT_NEGATIVE : 0u;
 
-		memcpy(&wbits, &w0, 4u);
-		skin_words[index * 2u + 0u] = ((uint32_t)rm->nodes2[index * 2u + 0u] & 0xFFu) |
-			(((uint32_t)rm->nodes2[index * 2u + 1u] & 0xFFu) << 8);
-		skin_words[index * 2u + 1u] = wbits;
+		if (u->skinned)
+		{
+			uint32_t wbits = 0u;
+			float w0 = rm->weights2[index * 2u + 0u];
+
+			memcpy(&wbits, &w0, 4u);
+			skin_words[index * 2u + 0u] = ((uint32_t)rm->nodes2[index * 2u + 0u] & 0xFFu) |
+				(((uint32_t)rm->nodes2[index * 2u + 1u] & 0xFFu) << 8);
+			skin_words[index * 2u + 1u] = wbits;
+		}
 	}
 
 	/* Precompute per-triangle oct16 face normals directly from FP32 positions + FP32 normals */
@@ -2190,6 +2236,7 @@ static int rt_mesh_upload_refined(const struct rt_refine_upgrade *u, int replace
 		free(attrs);
 		free(skin_words);
 		free(face_normals);
+		free(mats_resolved);
 		free(mesh);
 		return 0;
 	}
@@ -2198,17 +2245,46 @@ static int rt_mesh_upload_refined(const struct rt_refine_upgrade *u, int replace
 	mesh->indexed = 1;
 	mesh->count = triangle_count;
 	mesh->vertex_count = vertex_count;
-	mesh->opaque_count = triangle_count;
+	mesh->opaque_count = opaque_count;
 	mesh->host_refined = 1u;
+
+	if (u->skinned && !rt_skinned_mesh_keep(mesh, rm->pos, rm->tris, skin_words, attrs, rm->nrm, rm->tan, u->inverses, u->node_count))
+	{
+		free(attrs);
+		free(skin_words);
+		free(face_normals);
+		free(mats_resolved);
+		free(mesh);
+		return 0;
+	}
+
+	if (replace_existing)
+	{
+		struct rt_mesh *old = rt.meshes[id];
+
+		if (!old->skinned && !old->built && rt.pending)
+			rt.pending--;
+		if (old->structure)
+			rt_garbage_add_named(old->own.buffer ? &old->own : NULL, old->structure);
+		if (old->corners.buffer)
+			rt_garbage_add(&old->corners, VK_NULL_HANDLE);
+		rt_omm_free(old);
+		free(old->triangles);
+		free(old->inverses);
+		free(old->parts);
+		free(old->emitter_materials);
+		free(old);
+		rt.meshes[id] = NULL;
+	}
 
 	attributes_at = corners_at + triangle_count * 3u;
 	materials_at = attributes_at + vertex_count * 6u;
 	rt_hit_write(corners_at, rm->tris, triangle_count * 3u);
 	rt_hit_write(attributes_at, attrs, vertex_count * 6u);
-	rt_hit_write(materials_at, rm->mats, triangle_count / 2u);
+	rt_hit_write(materials_at, tri_mats, triangle_count / 2u);
 	if (triangle_count & 1u)
 	{
-		uint32_t last = rm->mats[triangle_count - 1u];
+		uint32_t last = tri_mats[triangle_count - 1u];
 
 		rt_hit_write(materials_at + triangle_count / 2u, &last, 1);
 	}
@@ -2218,7 +2294,7 @@ static int rt_mesh_upload_refined(const struct rt_refine_upgrade *u, int replace
 	record[0] = corners_at;
 	record[1] = attributes_at;
 	record[2] = materials_at;
-	record[3] = triangle_count;
+	record[3] = opaque_count;
 	rt_hit_write(RT_HIT_MESH + id * 4u, record, 4);
 	{
 		uint32_t scene_mesh[SCENE_MESH_WORDS];
@@ -2232,18 +2308,9 @@ static int rt_mesh_upload_refined(const struct rt_refine_upgrade *u, int replace
 		rt_hit_write(SCENE_MESH_AT + id * SCENE_MESH_WORDS, scene_mesh, SCENE_MESH_WORDS);
 	}
 
-	if (!rt_skinned_mesh_keep(mesh, rm->pos, rm->tris, skin_words, attrs, rm->nrm, rm->tan, u->inverses, u->node_count))
-	{
-		free(attrs);
-		free(skin_words);
-		free(face_normals);
-		free(mesh);
-		return 0;
-	}
-
 	for (index = 0; index < triangle_count; index++)
 	{
-		uint32_t mat_id = rm->mats[index];
+		uint32_t mat_id = tri_mats[index];
 
 		if (mat_id < XGPU_WORLD_RT_MATERIALS &&
 			(rt.materials_kept[mat_id].flags & XGPU_WORLD_RT_MATERIAL_TWO_SIDED) != 0u)
@@ -2253,34 +2320,68 @@ static int rt_mesh_upload_refined(const struct rt_refine_upgrade *u, int replace
 		}
 	}
 
+	if (rt.micromaps && opaque_count < triangle_count)
+	{
+		mesh->omm_uvs = malloc((size_t)vertex_count * 8u);
+		mesh->omm_materials = malloc((size_t)(triangle_count - opaque_count) * 2u);
+		if (mesh->omm_uvs && mesh->omm_materials)
+		{
+			for (index = 0; index < vertex_count; index++)
+			{
+				mesh->omm_uvs[index * 2u] = attrs[index].uv[0];
+				mesh->omm_uvs[index * 2u + 1u] = attrs[index].uv[1];
+			}
+			for (index = opaque_count; index < triangle_count; index++)
+				mesh->omm_materials[index - opaque_count] = tri_mats[index];
+			mesh->omm = RT_OMM_WANTED;
+			rt.omm_wanted_any = 1;
+		}
+		else
+		{
+			free(mesh->omm_uvs);
+			free(mesh->omm_materials);
+			mesh->omm_uvs = NULL;
+			mesh->omm_materials = NULL;
+		}
+	}
+
 	rt.meshes[id] = mesh;
 	rt.meshes_serial++;
+	if (!mesh->skinned)
+		rt.pending++;
 	free(attrs);
 	free(skin_words);
 	free(face_normals);
-	host_logf(HOST_LOG_INFO, "vulkan: rt_mesh_refine: upgraded Chief R15 LOD %d (%u -> %u tris, FP32 host, min_area=%.3f)",
-		u->lod, u->old_tris, u->new_tris, u->min_area_ratio);
+	free(mats_resolved);
+	host_logf(HOST_LOG_INFO, "vulkan: rt_mesh_refine: upgraded %s LOD %d (%u -> %u tris, %s FP32 host, opaque=%u)",
+		u->recipe_name ? u->recipe_name : "mesh", u->lod, u->old_tris, u->new_tris,
+		u->skinned ? "skinned" : "rigid", opaque_count);
 	return 1;
 }
 
 static void rt_mesh_refine_apply_pending(void)
 {
 	struct rt_refine_upgrade upgrades[RT_CHIEF_MAX_RETRO];
-	int camp, count = 0, k;
+	int camp, batches = 0;
 
 	if (!rt.ready || !rt_mesh_refine_has_pending())
 		return;
 	camp = rt_refine_campaign_status();
 	if (camp < 0)
 		return;
-	memset(upgrades, 0, sizeof(upgrades));
-	if (rt_mesh_refine_flush_pending(camp, rt_refine_mat_name_cb, NULL, upgrades, &count))
+	while (rt_mesh_refine_has_pending() && batches < 256)
 	{
+		int count = 0, k;
+
+		memset(upgrades, 0, sizeof(upgrades));
+		if (!rt_mesh_refine_flush_pending(camp, rt_refine_mat_name_cb, NULL, upgrades, &count))
+			break;
 		for (k = 0; k < count; k++)
 		{
 			(void)rt_mesh_upload_refined(&upgrades[k], 1);
 			rt_refine_upgrade_free(&upgrades[k]);
 		}
+		batches++;
 	}
 }
 
@@ -2362,20 +2463,24 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 		if (!rt_material_checked(&materials[index]))
 			return;
 	}
-	if (skinned)
 	{
-		const uint32_t *skin = (const uint32_t *)(materials + header->material_count);
+		const uint32_t *skin = NULL;
 
-		for (index = 0; index < vertex_count; index++)
+		if (skinned)
 		{
-			float weight;
+			skin = (const uint32_t *)(materials + header->material_count);
+			for (index = 0; index < vertex_count; index++)
+			{
+				float weight;
 
-			memcpy(&weight, &skin[index * 2u + 1u], 4);
-			if ((skin[index * 2u] & 0xFFFFu) != skin[index * 2u] || (skin[index * 2u] & 0xFFu) >= XGPU_WORLD_RT_POSE_NODES ||
-				(skin[index * 2u] >> 8) >= XGPU_WORLD_RT_POSE_NODES || !(weight >= 0.0f && weight <= 1.0f))
-				return;
+				memcpy(&weight, &skin[index * 2u + 1u], 4);
+				if ((skin[index * 2u] & 0xFFFFu) != skin[index * 2u] || (skin[index * 2u] & 0xFFu) >= XGPU_WORLD_RT_POSE_NODES ||
+					(skin[index * 2u] >> 8) >= XGPU_WORLD_RT_POSE_NODES || !(weight >= 0.0f && weight <= 1.0f))
+					return;
+			}
 		}
-		/* 64-bit host FP32 procedural mesh refinement (e.g. Master Chief R15) */
+		/* 64-bit host FP32 procedural mesh refinement (Chief R15, Marines, Crewman,
+		 * Pilot + R4 visor, Jackal R4, Warthog R8, Pelican R6) */
 		if (rt_mesh_refine_enabled())
 		{
 			struct rt_refine_skinned_input rin;
@@ -2390,12 +2495,12 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 			rin.vertex_count = vertex_count;
 			rin.triangle_count = triangle_count;
 			rin.opaque_count = header->opaque_count;
-			rin.node_count = node_count;
+			rin.node_count = skinned ? node_count : 0u;
 			rin.positions = positions;
 			rin.indices = indices;
 			rin.tri_materials = triangle_materials;
 			rin.skin_words = skin;
-			rin.inverses = inverses;
+			rin.inverses = skinned ? inverses : NULL;
 			rin.rt_attributes = attributes;
 			rin.material_name_fn = rt_refine_mat_name_cb;
 			rin.is_campaign_map = rt_refine_campaign_status();
