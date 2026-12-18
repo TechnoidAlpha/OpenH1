@@ -42,6 +42,7 @@
 #include "lt2_lights.glsl"
 #define LT2_DIRECT_NO_TILES
 #include "lt2_direct.glsl"
+#include "lt2_pt_media.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -613,26 +614,17 @@ vec3 volume_beams(ivec2 pixel, ivec2 texel, float seen)
         bool is_proj = (meta & 0x80000u) != 0u;
         uint row = meta & 0xFFFFu;
 
-        // Analytical closed-form equiangular point-light air glow (plasma bolts, explosions,
-        // grenades, Needler bursts, muzzle flashes): 0 marching bands + 1 midpoint visibility ray.
+        // Analytical closed-form Kulla & Fajardo equi-angular point-light air glow (plasma bolts,
+        // explosions, grenades, Needler bursts, muzzle flashes): 0 marching bands + 1 midpoint visibility ray.
         if (is_point)
         {
-            vec3 from_lamp = eye - lamp;
-            float b_sph = dot(from_lamp, unit);
-            float c_sph = dot(from_lamp, from_lamp) - reach * reach;
-            float disc_sph = b_sph * b_sph - c_sph;
-            if (!(disc_sph > 0.0))
-                continue;
-            float root_sph = sqrt(disc_sph);
-            float pt0 = max(-b_sph - root_sph, t_near);
-            float pt1 = min(-b_sph + root_sph, seen);
-            if (!(pt1 > pt0))
-                continue;
-            float tc = -b_sph;
-            float h2 = max(dot(from_lamp, from_lamp) - tc * tc, 0.0);
             float r_core = clamp(radius * 1.25, 0.24, 0.75);
-            float h_eff = sqrt(h2 + r_core * r_core);
-            float integral = (atan((pt1 - tc) / h_eff) - atan((pt0 - tc) / h_eff)) / h_eff;
+            float tc, h_eff, th0, th1, pt0, pt1;
+            if (!pt_media_equiangular_setup(eye, unit, t_near, seen, lamp, reach, r_core,
+                tc, h_eff, th0, th1, pt0, pt1))
+                continue;
+            float h2 = max(h_eff * h_eff - r_core * r_core, 0.0);
+            float integral = pt_media_equiangular_analytic_int(h_eff, th0, th1);
             if (!(integral > 1.0e-5))
                 continue;
             float t_mid = clamp(tc, pt0, pt1);
@@ -761,7 +753,7 @@ vec3 volume_beams(ivec2 pixel, ivec2 texel, float seen)
             float cos_v = dot(dir, unit);
             float phase = is_flashlight ? max(0.55 + 0.85 * g * max(-cos_v, 0.0), 0.35) :
                 has_gel ? max(1.0 + 3.0 * g * cos_v, 0.0) :
-                (0.65 + 0.55 * (1.0 - g * g) / pow(max(1.0 + g * g - 2.0 * g * cos_v, 0.12), 1.5));
+                (0.65 + 0.55 * pt_media_hg_phase(cos_v, g));
             float shadow_d = max(d - max(radius, 0.08), 0.0);
             // A first-person flashlight sits beside the camera eye; when the shadow ray back
             // to the lamp is collinear with the already-unoccluded primary ray, visibility is 1.

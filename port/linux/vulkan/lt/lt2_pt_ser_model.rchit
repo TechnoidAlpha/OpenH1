@@ -30,6 +30,7 @@
 #define WF_SECONDARY_FAST_LAMP
 #include "lt2_pt_wf_common.glsl"
 #include "lt2_pt_ser_payload.glsl"
+#include "lt2_pt_media.glsl"
 
 vec3 unfold(vec2 e) { return lt2_unfold(e); }
 void cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 dx, out vec2 dy)
@@ -566,6 +567,10 @@ void sec_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_weigh
                         vec3 b2_thru = min(raw_thru * inv_rr, vec3(thru_cap));
                         vec3 b2_local_thru = min(vec3(rt_h) * b_w * inv_rr, vec3(thru_cap));
                         vec3 b2_sharc_w = min(b_w * inv_rr, vec3(2.5));
+                        vec4 media_b1 = pt_media_eval_bounce(gl_WorldRayOriginEXT, -v.v, hit_t, wf_random(h));
+                        vec3 leg1_rad = vec3(rad_h) * media_b1.a + media_b1.rgb;
+                        b2_thru *= media_b1.a;
+                        b2_local_thru *= media_b1.a;
                         bool first_diffuse = !specular_path && (packed_flags & WF_RAY_FLAG_FIRST_DIFFUSE) != 0u;
                         bool gi_cap = first_diffuse && (own.seed.w & WF_FLAG_RESTIR_GI) != 0u;
                         bool defer_init = gi_cap || spec_capture;
@@ -579,12 +584,12 @@ void sec_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_weigh
                                 imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_POS], wf_res_coord(ray_pixel),
                                     wf_res_pack_pos(vec4(v.p, max(hit_t, 1.0e-4)), v.face, 1u, v.roughness, true));
                             }
-                            payload.wt_th = ser_pack_wt_th(b2_local_thru, vec3(rt_h) * vec3(rad_h));
+                            payload.wt_th = ser_pack_wt_th(b2_local_thru, vec3(rt_h) * leg1_rad);
                             payload.nearest_glass = uintBitsToFloat(wf_pack_rgb9e5(vec3(rt_h) * vec3(sharc_rad_h)));
                         }
                         else
                         {
-                            wf_result_add(ray_idx, vec3(pw_h) * vec3(rt_h) * vec3(rad_h));
+                            wf_result_add(ray_idx, vec3(pw_h) * vec3(rt_h) * leg1_rad);
                             payload.wt_th = ser_pack_wt_th(b2_thru, do_sharc_acc ? b2_sharc_w : vec3(0.0));
                             if (do_sharc_acc)
                                 payload.nearest_glass = uintBitsToFloat(wf_pack_rgb9e5(vec3(sharc_rad_h)));
@@ -776,6 +781,11 @@ void sec_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_weigh
         bool b2_glossy = (b2_sf & SER_PAY_FLAG_B2_GLOSSY) != 0u;
         bool b2_defer_init = (b2_sf & SER_PAY_FLAG_B2_DEFER_INIT) != 0u;
         bool b2_sharc_acc = (b2_sf & SER_PAY_FLAG_B2_SHARC_ACC) != 0u;
+        if ((b2_sf & LT2_SER_PAY_FLAG_NO_MEDIA) == 0u)
+        {
+            vec4 media_b2 = pt_media_eval_bounce(gl_WorldRayOriginEXT, -v.v, hit_t, wf_random(h));
+            rad = rad * media_b2.a + media_b2.rgb;
+        }
         float b2_cap = playable ? (b2_glossy ? 10.0 : 6.0) : 24.0;
         vec3 rad_th = max(out_rt * rad, vec3(0.0));
         if (any(isnan(rad_th)) || any(isinf(rad_th)))
@@ -813,6 +823,13 @@ void sec_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_weigh
                 sharc_rad = cached_rad;
             }
         }
+    }
+    // Wave 22C: Apply participating media along the bounce ray AFTER SHaRC accumulation
+    // (strictly gated on hit_t >= 2.0 and active fog density > 0 -> 0.000 ms in clear rooms).
+    {
+        vec4 media_b1 = pt_media_eval_bounce(gl_WorldRayOriginEXT, -v.v, hit_t, wf_random(h));
+        rad = rad * media_b1.a + media_b1.rgb;
+        sharc_rad = sharc_rad * media_b1.a + media_b1.rgb;
     }
     bool first_diffuse = (packed_flags & WF_RAY_FLAG_SPECULAR) == 0u &&
         (packed_flags & WF_RAY_FLAG_FIRST_DIFFUSE) != 0u;
@@ -972,6 +989,8 @@ void main()
             vec3 cached_rad;
             if (sharc_query_min(qp, v.face, pass.camera[0].xyz, 8u, cached_rad))
             {
+                vec4 media_c = pt_media_eval_bounce(gl_WorldRayOriginEXT, dir, hit_t, wf_random(h));
+                cached_rad = cached_rad * media_c.a + media_c.rgb;
                 if (spec_capture)
                     wf_spec_store_init(ray_pixel, v.p, max(hit_t, 1.0e-4), through_f * cached_rad, v.face);
                 else

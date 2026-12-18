@@ -17,6 +17,8 @@
 #include "lt2_volume.glsl"
 #include "lt2_lights.glsl"
 #include "lt2_sky_atmo_common.glsl"
+#define LT2_MEDIA_NO_RAYQUERY
+#include "lt2_pt_media.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -320,6 +322,9 @@ void main()
         // LT2_VOLUME_FOG_TEXEL + 5..7 so volume.grid fits cleanly in RGBA16F without overflowing
         // packed RGB8 ints in planar.zw / screen.w)
         int row = LT2_VOLUME_ROWS - 1;
+        float t_mod = mod(max(pass.time.x, 0.0), 1024.0);
+        float t_int = floor(t_mod);
+        float t_frac = t_mod - t_int;
         for (int q = 0; q < 4; q++)
         {
             int x = q * LT2_VOLUME_W + column.x;
@@ -330,7 +335,9 @@ void main()
                 x == LT2_VOLUME_FOG_TEXEL + 4 ? vec4(own.screen.xyz, 0.0) :
                 x == LT2_VOLUME_FOG_TEXEL + 5 ? vec4(fog_colour(own.planar.z), 0.0) :
                 x == LT2_VOLUME_FOG_TEXEL + 6 ? vec4(fog_colour(own.planar.w), 0.0) :
-                x == LT2_VOLUME_FOG_TEXEL + 7 ? vec4(fog_colour(own.screen.w), 0.0) : vec4(0.0);
+                x == LT2_VOLUME_FOG_TEXEL + 7 ? vec4(fog_colour(own.screen.w), 0.0) :
+                x == LT2_VOLUME_MEDIA_META_TEXEL ? vec4(t_int, t_frac, clamp(own.mode.x, 0.0, 1.0), clamp(own.mode.z, -0.9, 0.9)) :
+                x == LT2_VOLUME_MEDIA_SKY_TEXEL ? vec4(max(own.sky.rgb, vec3(0.0)), indoor_only ? 1.0 : 0.0) : vec4(0.0);
             imageStore(lt2_float_out[LT2_VOLUME_GRID], ivec2(x, row), value);
         }
         return;
@@ -381,7 +388,10 @@ void main()
     vec3 screen_scattered = screen_colour * screen_before;
     float z_step = pow(far / near, 1.0 / float(LT2_VOLUME_D));
     float z = near * sqrt(z_step);
-    for (int s = 0; s < LT2_VOLUME_D; s++, z *= z_step)
+    float z_prev = 0.0;
+    float ray_len = length(ray);
+    bool has_dyn_lights = pass.lane[LT2_LANE_LIGHTS].y != 0u;
+    for (int s = 0; s < LT2_VOLUME_D; s++, z_prev = z, z *= z_step)
     {
         ivec2 texel = ivec2(column.x, s * LT2_VOLUME_H + column.y);
         vec4 a = vec4(0.0), b = vec4(0.0);
@@ -432,8 +442,24 @@ void main()
             float da = max(after.x - before.x, 0.0) * (1.0 - before.y);
             float dp = max(after.y - before.y, 0.0) * (1.0 - after.x);
             vec3 step_open = atmospheric * da + planar * dp;
+            vec3 base_lamp_alb = atmospheric_albedo * da + planar_albedo * dp;
+            // Wave 22C: Exact Kulla & Fajardo equi-angular sub-slice scattering for nearby dynamic
+            // emitters (flashlights, plasma bolts, grenades, thrusters) replaces blocky froxel steps
+            // with smooth chromatic halos while gating by lane D's shadowed step_lamps (zero wall bleed).
+            vec3 dyn_eq = vec3(0.0);
+            float rest_lamps = step_lamps;
+            if (has_dyn_lights && lit_share > 0.0 && z < 40.0 && (da + dp) > 1.0e-5 && step_lamps > 1.0e-4)
+            {
+                float vis_gate = smoothstep(0.0, 0.025, step_lamps) * lit_share;
+                dyn_eq = pt_media_equiangular_slice_rgb(eye, v, z_prev * ray_len, z * ray_len, own.mode.z, 3u) * vis_gate;
+                float dyn_lum = pt_media_luma(dyn_eq);
+                rest_lamps = max(step_lamps - dyn_lum, 0.0);
+            }
+            float alb_peak = max(base_lamp_alb.r, max(base_lamp_alb.g, base_lamp_alb.b));
+            vec3 dyn_alb = mix(base_lamp_alb, vec3(alb_peak), 0.50);
             scattered += step_open * step_light.rgb
-                + (atmospheric_albedo * da + planar_albedo * dp) * step_lamps;
+                + base_lamp_alb * rest_lamps
+                + dyn_alb * dyn_eq;
             open_scattered += step_open;
             before = after;
             fogged_cell = vec4((scattered + vec3(1.0e-6)) / (open_scattered + vec3(1.0e-6)),

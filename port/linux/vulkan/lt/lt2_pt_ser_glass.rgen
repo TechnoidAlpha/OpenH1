@@ -78,6 +78,7 @@ vec4 eval_texel(uint slot, vec2 st, vec2 dx, vec2 dy, bool point)
 #define LT2_EFFECTS_NO_PROBES
 #include "lt2_effects.glsl"
 #include "lt2_pt_ser_payload.glsl"
+#include "lt2_pt_media.glsl"
 
 layout(location = 0) rayPayloadEXT SerPayload payload;
 
@@ -888,8 +889,10 @@ void main()
         // Clamp cone_y <= 0.24 so sharc_eligible stays false in .rchit (zero concurrent SHaRC writes).
         payload.cone_y = min(r_cone.y, 0.24);
         // Reuse .rchit's bounce-2 deferred-return path: executes full Canonical PBR + direct sun +
-        // changing lights + static lamps + SHaRC diffuse termination, returning radiance in payload.b2_origin.
-        payload.ser_flags = SER_PAY_FLAG_IS_BOUNCE2 | SER_PAY_FLAG_B2_DEFER_INIT | SER_PAY_FLAG_B2_GLOSSY;
+        // changing lights + static lamps + SHaRC diffuse termination, returning pure surface radiance
+        // in payload.b2_origin (LT2_SER_PAY_FLAG_NO_MEDIA ensures glass applies lt2_pt_media.glsl ONCE).
+        payload.ser_flags = SER_PAY_FLAG_IS_BOUNCE2 | SER_PAY_FLAG_B2_DEFER_INIT |
+            SER_PAY_FLAG_B2_GLOSSY | LT2_SER_PAY_FLAG_NO_MEDIA;
         payload.b2_origin = vec3(0.0);
 
         reorderThreadNV(hObj, ser_hint, 6u);
@@ -905,6 +908,19 @@ void main()
     {
         r_behind = glass_sky_lobe(l, bump_alpha) * h_through;
         met = wf_luminance(r_behind) > 0.0 ? 1.0 : 0.0;
+    }
+    else if (hit_t > 0.25)
+    {
+        // Wave 22C: Unified world-space participating media along the glass reflection ray
+        // (analytic atmospheric/planar fog + 2-tap shadowed sun shafts + equi-angular local halos).
+        PtMediaDesc md;
+        if (pt_media_load(md))
+        {
+            float media_jit = fract(52.9829189 * fract(dot(vec2(gl_LaunchIDEXT.xy) + 0.5, vec2(0.06711056, 0.00583715))));
+            vec4 media_st = pt_media_eval_segment(md, r_origin, l, hit_t,
+                PT_MEDIA_FLAG_SUN_2TAP | PT_MEDIA_FLAG_LOCAL_EQUI | PT_MEDIA_FLAG_SHADOW_LOCAL, media_jit);
+            r_behind = r_behind * media_st.a + media_st.rgb;
+        }
     }
 
     vec3 r_glow = (geom_hit && pass.scene_at.w != 0u)

@@ -31,6 +31,7 @@
 #include "lt2_lights.glsl"
 #include "lt2_pt_sharc.glsl"
 #include "lt2_fog_sim.glsl"
+#include "lt2_pt_media.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -77,14 +78,6 @@ float vol_shadow(vec3 origin, vec3 d, float t_max)
     return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;
 }
 
-// Forward-peaked Mie phase normalized to isotropic mean 1.0 (4*pi*p)
-float vol_mie_phase(float mu, float g)
-{
-    float g2 = g * g;
-    float d = max(1.0 + g2 - 2.0 * g * mu, 0.05);
-    return (1.0 - g2) / (d * sqrt(d));
-}
-
 // Lightweight 4-step STBN-jittered pre-DLSS-RR shadowed atmospheric sun shafts.
 // Traces ONLY inside the forward Mie cone around the sun (mu > cone_min) with 4 hardware-opaque
 // rayQueryEXT shadow rays so cost stays < 0.25 ms on RTX 4090 and open ocean/valleys never turn milky.
@@ -107,7 +100,7 @@ vec3 vol_eval_sun_shafts(vec3 eye, vec3 v, float dist, vec4 bn)
         return vec3(0.0);
 
     // Excess forward Mie lobe above isotropic baseline (zero double-fogging with Halo's cov.x!)
-    float hg = vol_mie_phase(mu, 0.72);
+    float hg = pt_media_hg_phase(mu, 0.72);
     float mie_raw = max(hg - 0.65, 0.0) * smoothstep(cone_min, cone_min + 0.18, mu);
     float mie = mie_raw / (1.0 + 0.25 * mie_raw);
     if (!(mie > 1.0e-4))
@@ -443,41 +436,10 @@ vec3 vol_shade_vertex(vec3 p_s, vec3 v, vec3 eye, float rho_fl, vec4 rn,
         }
     }
 
-    // 2. Direct shadowed dynamic combat lights (grenades, plasma bolts, explosions, flashlight)
+    // 2. Dynamic combat lights (flashlights, plasma bolts, grenades, explosions) are integrated
+    //    separately via exact Kulla & Fajardo (2012) equi-angular sampling along the ray's mist slab
+    //    (vol_eval_dyn_equiangular) for smooth, noise-free halos with zero double-counting.
     vec3 direct_dyn = vec3(0.0);
-    if ((flags & VOL_FLAG_DYN_LIGHTS) != 0u)
-    {
-        uvec2 range = lt2_lights_at(p_s);
-        uint n_dyn = min(range.y, VOL_DYN_LIGHTS_MAX);
-        VOL_DONT_UNROLL for (uint i = 0u; i < n_dyn; ++i)
-        {
-            uint row = lt2_light_row(range.x + i);
-            Lt2Light l = lt2_light_record(row);
-            Lt2LightMore m = lt2_light_more(row);
-            vec3 from = int(l.axis.w + 0.5) == LT2_LIGHT_LINE ? lt2_light_nearest(l, p_s) : lt2_light_centre(l, m, true);
-            vec3 to = from - p_s;
-            float d2 = dot(to, to);
-            if (!(d2 > 1.0e-6))
-                continue;
-            float dist = sqrt(d2);
-            vec3 d = to / dist;
-            vec3 power = lt2_light_unshadowed(l, m, from, p_s, d, d);
-            float lum_p = vol_luminance(power);
-            if (lum_p > 1.0e-3)
-            {
-                float vis = vol_shadow(p_s, d, dist - 0.04);
-                if (vis > 0.0)
-                {
-                    float phase = fog_sim_dual_hg(dot(v, d));
-                    vec3 contrib = power * (0.25 * phase);
-                    float cl = vol_luminance(contrib);
-                    if (cl > 5.0)
-                        contrib *= 5.0 / cl;
-                    direct_dyn += contrib;
-                }
-            }
-        }
-    }
 
     // 3. Outdoor shadowed sun & sky hemisphere (c10 swamp, a50 night, d20, etc.)
     vec3 direct_sky = vec3(0.0);
@@ -558,6 +520,103 @@ vec3 vol_shade_vertex(vec3 p_s, vec3 v, vec3 eye, float rho_fl, vec4 rn,
         L_in *= knee / lum_out;
     }
     return max(L_in, vec3(0.0));
+}
+
+// Wave 22C: Exact Kulla & Fajardo (2012) equi-angular dynamic-emitter volumetric scattering inside
+// the live 3D planar-fog slab [t_march0, t_march1]. Eliminates inverse-square variance spikes near
+// flashlights, plasma bolts, grenades, and Covenant glows in misty caves (c20, c10, Chill Out).
+vec3 vol_eval_dyn_equiangular(FogSimMeta fm, vec3 eye, vec3 v, float t_march0, float t_march1,
+    float sigma_base, vec4 T_prof, vec3 p_probe_a, vec4 rn, bool indoor_only, vec3 planar_albedo)
+{
+    if ((own.seed.y & VOL_FLAG_DYN_LIGHTS) == 0u || pass.lane[LT2_LANE_LIGHTS].y == 0u ||
+        !(t_march1 > t_march0 + 0.05))
+        return vec3(0.0);
+
+    uvec2 range = lt2_lights_at(p_probe_a);
+    if (range.y == 0u)
+    {
+        vec3 p_near = eye + v * min(t_march0 + 2.5, t_march1);
+        range = lt2_lights_at(p_near);
+    }
+    if (range.y == 0u)
+        return vec3(0.0);
+
+    float peak_alb = max(planar_albedo.r, max(planar_albedo.g, planar_albedo.b));
+    vec3 combat_albedo = mix(planar_albedo, vec3(peak_alb), indoor_only ? 0.65 : 0.50);
+    float gain = indoor_only ? 1.15 : 1.0;
+    float inv_span = 1.0 / max(t_march1 - t_march0, 1.0e-3);
+
+    vec3 sum = vec3(0.0);
+    uint n_dyn = min(range.y, VOL_DYN_LIGHTS_MAX);
+    const int EQ_TAPS = 2;
+
+    VOL_DONT_UNROLL for (uint i = 0u; i < n_dyn; ++i)
+    {
+        uint row = lt2_light_row(range.x + i);
+        uint lflags = lt2_light_flags(row);
+        if ((lflags & PT_MEDIA_STATIC_LIGHT_MASK) != 0u)
+            continue;
+        Lt2Light l = lt2_light_record(row);
+        int shape = int(l.axis.w + 0.5);
+        if (shape == LT2_LIGHT_SUN)
+            continue;
+        Lt2LightMore m = lt2_light_more(row);
+        float reach = l.position.w > 0.0 ? min(l.position.w, PT_MEDIA_LOCAL_MAX_RANGE) : PT_MEDIA_LOCAL_MAX_RANGE;
+        vec3 l_pos = (shape == LT2_LIGHT_LINE) ? lt2_light_nearest(l, p_probe_a) : lt2_light_centre(l, m, true);
+        float r_core = clamp(max(l.extent.x, 0.22), 0.22, 0.85);
+
+        float D, h, th0, th1, s0, s1;
+        if (!pt_media_equiangular_setup(eye, v, t_march0, t_march1, l_pos, reach, r_core,
+            D, h, th0, th1, s0, s1))
+            continue;
+
+        vec3 l_sum = vec3(0.0);
+        VOL_DONT_UNROLL for (int k = 0; k < EQ_TAPS; ++k)
+        {
+            float u = (float(k) + fract(rn.x + 0.61803399 * float(i * 2u + uint(k)))) / float(EQ_TAPS);
+            float inv_pdf;
+            float t_s = pt_media_equiangular_sample(D, h, th0, th1, u, s0, s1, inv_pdf);
+            vec3 x_s = eye + v * t_s;
+            float rho_fl;
+            float sigma = lt2_fog_sim_eval_sigma(fm, x_s, sigma_base, rho_fl);
+            if (!(sigma > 1.0e-5))
+                continue;
+
+            vec3 to_l = l_pos - x_s;
+            float d2 = dot(to_l, to_l);
+            if (!(d2 > 1.0e-5))
+                continue;
+            float d = sqrt(d2);
+            vec3 ldir = to_l / d;
+            vec3 power = lt2_light_unshadowed(l, m, l_pos, x_s, ldir, ldir);
+            if ((lflags & LT2_LIGHT_FLAG_FLASHLIGHT) != 0u)
+                power *= smoothstep(0.55, 1.8, d);
+            if (!(vol_luminance(power) > 1.0e-4))
+                continue;
+
+            float vis = vol_shadow(x_s, ldir, max(d - max(r_core * 0.5, 0.04), 0.02));
+            if (!(vis > 0.0))
+                continue;
+
+            // Piecewise-linear slab transmittance lookup from the 24-step march profile.
+            float f_pos = clamp((t_s - t_march0) * inv_span, 0.0, 1.0);
+            float u_q = pow(f_pos, 1.0 / 1.35) * 4.0;
+            float T_s = u_q <= 1.0 ? mix(1.0, T_prof.x, u_q) :
+                        u_q <= 2.0 ? mix(T_prof.x, T_prof.y, u_q - 1.0) :
+                        u_q <= 3.0 ? mix(T_prof.y, T_prof.z, u_q - 2.0) :
+                                     mix(T_prof.z, T_prof.w, clamp(u_q - 3.0, 0.0, 1.0));
+
+            float phase = pt_media_dual_hg(dot(v, ldir));
+            float rim_lift = 1.0 + 0.16 * clamp(rho_fl - 1.0, 0.0, 1.4);
+            vec3 tap = power * combat_albedo * (0.25 * phase * vis * sigma * T_s * inv_pdf * rim_lift * gain / float(EQ_TAPS));
+            float cl = vol_luminance(tap);
+            if (cl > 4.0)
+                tap *= (4.0 + 2.0 * (cl - 4.0) / (cl - 4.0 + 2.0)) / cl;
+            l_sum += max(tap, vec3(0.0));
+        }
+        sum += l_sum;
+    }
+    return sum;
 }
 
 void main()
@@ -655,6 +714,7 @@ void main()
                 float w_sum0 = 0.0, w_sum1 = 0.0;
                 float u_pick0 = bnA.y;
                 float u_pick1 = bnA.z;
+                vec4 T_prof = vec4(1.0);
 
                 if (do_march)
                 {
@@ -699,11 +759,25 @@ void main()
                                     }
                                 }
                                 T_acc *= step_T;
-                                if (T_acc < 0.004)
-                                    break;
                             }
                         }
+                        if (i == 5)
+                            T_prof.x = T_acc;
+                        else if (i == 11)
+                            T_prof.y = T_acc;
+                        else if (i == 17)
+                            T_prof.z = T_acc;
+                        else if (i == 23)
+                            T_prof.w = T_acc;
                         t_prev = t_next;
+                        if (T_acc < 0.004)
+                        {
+                            if (i < 5) T_prof.x = T_acc;
+                            if (i < 11) T_prof.y = T_acc;
+                            if (i < 17) T_prof.z = T_acc;
+                            T_prof.w = T_acc;
+                            break;
+                        }
                     }
                 }
 
@@ -719,6 +793,12 @@ void main()
                     S_total += w_sum0 * vol_shade_vertex(p_s0, v, eye, rho_s0, bnB, indoor_only, planar_albedo, pln_col, open_light);
                 if (w_sum1 > 1.0e-5)
                     S_total += w_sum1 * vol_shade_vertex(p_s1, v, eye, rho_s1, bnC, indoor_only, planar_albedo, pln_col, open_light);
+                if (do_march && (w_sum0 + w_sum1) > 1.0e-5)
+                {
+                    vec3 p_eq_probe = (w_sum0 > 1.0e-5) ? p_s0 : (eye + v * (0.5 * (t_march0 + t_march1)));
+                    S_total += vol_eval_dyn_equiangular(fm, eye, v, t_march0, t_march1,
+                        sigma_base, T_prof, p_eq_probe, vec4(bnA.w, bnB.xyz), indoor_only, planar_albedo);
+                }
 
                 // Seamless continuous C2 far-tail integration beyond 32 wu (for huge outdoor planar-fog vistas like c10)
                 if (t_slab1 > t_march1 + 1.0e-3 && T_acc > 0.005)
