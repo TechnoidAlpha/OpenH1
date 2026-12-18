@@ -57,16 +57,7 @@ vec3 water_sky_filtered(vec3 dir, float alpha, float cone_ang)
 
 vec3 water_clamp_radiance(vec3 rad)
 {
-    rad = max(rad, vec3(0.0));
-    float lum = rwf_luminance(rad);
-    const float knee = 4.5;
-    const float cap = 8.0;
-    if (lum > knee)
-    {
-        float compressed = knee + (cap - knee) * (1.0 - exp(-(lum - knee) / (cap - knee)));
-        rad *= compressed / max(lum, 1.0e-5);
-    }
-    return rad;
+    return lt2_water_soft_knee(rad, 4.5, 8.0);
 }
 
 void water_depth_metrics(ivec2 px, ivec2 layer_size, ivec2 inputs_size, vec3 p_px, vec3 eye,
@@ -113,10 +104,12 @@ void water_depth_metrics(ivec2 px, ivec2 layer_size, ivec2 inputs_size, vec3 p_p
         return;
     }
     float open_frac = open_w / max(open_w + sub_w, 1.0e-4);
-    float depth_ray = mix(sub_depth_sum / sub_w, 10.0, smoothstep(0.15, 0.85, open_frac));
+    float depth_ray = mix(sub_depth_sum / sub_w, 14.0, smoothstep(0.15, 0.85, open_frac));
     shore_damp = smoothstep(0.01, 0.14, depth_ray);
     float ndv = t_water > 1.0e-5 ? abs(eye.z - p_px.z) / t_water : 1.0;
-    float water_depth = max(depth_ray * ndv, depth_ray * 0.35);
+    float vert_depth = depth_ray * ndv;
+    float refr_depth = lt2_water_refracted_depth(vert_depth, depth_ray, ndv);
+    float water_depth = max(vert_depth, refr_depth * 0.65);
     open_gate = smoothstep(0.6, 2.5, water_depth);
 }
 
@@ -257,7 +250,7 @@ vec3 water_damp_grazing_dir(vec3 p_px, vec3 l_dir, vec3 eye)
     if (dot(n_raw, n_raw) <= 1.0e-6)
         return reflect(-v, n_flat);
     vec3 n_rip = normalize(n_raw);
-    float keep = smoothstep(0.03, 0.24, ndv);
+    float keep = smoothstep(0.025, 0.24, ndv);
     vec3 n_damped = normalize(mix(n_flat, n_rip, keep));
     vec3 l_damped = reflect(-v, n_damped);
     l_damped.z = n_flat.z * max(l_damped.z * n_flat.z, mix(0.014, 0.006, keep));
@@ -651,7 +644,7 @@ void main()
                                 l_px = normalize(l_px);
                             }
                         }
-                        vec3 px_rad = water_sky_filtered(l_px, sky_a, sky_c);
+                        vec3 px_rad = water_sky_filtered(l_px, sky_a, sky_c) * p0_through;
                         if (sky_miss)
                         {
                             float lum = rwf_luminance(px_rad);
@@ -739,7 +732,7 @@ void main()
                             l_sky = normalize(l_sky);
                         }
                     }
-                    vec3 px_rad = water_sky_filtered(l_sky, sky_a, sky_c);
+                    vec3 px_rad = water_sky_filtered(l_sky, sky_a, sky_c) * r_through;
                     float lum = rwf_luminance(px_rad);
                     float horizon_clear = smoothstep(0.03, 0.20, abs(l_sky.z)) * (1.0 - horizon_ext);
                     float sky_lift = 0.16 * (1.0 - max(edge_far, edge_frac * 0.85)) *
