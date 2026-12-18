@@ -23,6 +23,9 @@ glassed_ai.c and bots.c:
   player hurts one; a hit by either side's AI on the other's does a share
   of its damage (the island file's ai_damage).
 - HALO_GLASSED_MARINES_TEST: off, or <slot>:<watch>:<step>[:<provoke>].
+- HALO_GLASSED_SIGHT_TEST: <slot>:<second>:open or <slot>:<second>:cover.
+- The Covenant's sight: a guard's squad is told of a player on the ground
+  near the guard in its clear sight, whom it has not acknowledged.
 
 Strict, so a slip in a test's start line is told and not guessed at: a
 trailing colon, a delay or kill that is not all digits, out of its range or
@@ -284,6 +287,119 @@ boolean glassed_ai_marines_test_parse(
 	{
 		return FALSE;
 	}
+	*out = test;
+	return TRUE;
+}
+
+boolean glassed_ai_sight_tell(
+	boolean enemy,
+	boolean on_ground,
+	real distance,
+	real radius,
+	boolean clear,
+	boolean acknowledged)
+{
+	return enemy && on_ground && distance >= 0.0f && distance <= radius && clear && !acknowledged;
+}
+
+boolean glassed_ai_boss_test_parse(
+	char const *value,
+	struct glassed_ai_boss_test *out)
+{
+	struct glassed_ai_boss_test test;
+
+	if (!value || !glassed_ai_rules_field(&value, GLASSED_AI_TEAM_SLOTS - 1, &test.slot) || *value++ != ':' ||
+		!glassed_ai_rules_field(&value, GLASSED_AI_BOSS_TEST_MAXIMUM_SECOND, &test.second) || *value ||
+		test.second < 1)
+	{
+		return FALSE;
+	}
+	*out = test;
+	return TRUE;
+}
+
+boolean glassed_ai_boss_prize_due(
+	short count,
+	short dead,
+	boolean placed)
+{
+	return count > 0 && dead >= count && !placed;
+}
+
+boolean glassed_ai_boss_feed_due(
+	boolean boss,
+	short count,
+	short dead,
+	boolean told)
+{
+	return boss && count > 0 && dead >= count && !told;
+}
+
+short glassed_ai_boss_killer(
+	long const *player,
+	long const *time,
+	real const *damage,
+	short count,
+	long death_time)
+{
+	short killer = NONE;
+	short index;
+
+	for (index = 0; index < count; index++)
+	{
+		if (player[index] == NONE || damage[index] <= 0.0f || time[index] > death_time ||
+			death_time - time[index] > GLASSED_AI_BOSS_KILLER_TICKS)
+		{
+			continue;
+		}
+		if (killer == NONE || time[index] > time[killer])
+			killer = index;
+	}
+	return killer;
+}
+
+short glassed_ai_drop_rounds(
+	short held,
+	short loot)
+{
+	if (held <= 0)
+		return 0;
+	return held < loot ? held : loot;
+}
+
+real glassed_ai_drop_age(
+	real age)
+{
+	if (age > 1.0f)
+		return 1.0f;
+	return age > GLASSED_AI_DROP_AGE ? age : GLASSED_AI_DROP_AGE;
+}
+
+short glassed_ai_drop_grenades(
+	short held)
+{
+	if (held <= 0)
+		return 0;
+	return held < GLASSED_AI_DROP_GRENADES ? held : GLASSED_AI_DROP_GRENADES;
+}
+
+boolean glassed_ai_sight_test_parse(
+	char const *value,
+	struct glassed_ai_sight_test *out)
+{
+	struct glassed_ai_sight_test test;
+
+	if (!value || !glassed_ai_rules_field(&value, GLASSED_AI_TEAM_SLOTS - 1, &test.slot) || *value++ != ':' ||
+		!glassed_ai_rules_field(&value, GLASSED_AI_SIGHT_TEST_MAXIMUM_SECOND, &test.second) || *value++ != ':')
+	{
+		return FALSE;
+	}
+	if (value[0] == 'o' && value[1] == 'p' && value[2] == 'e' && value[3] == 'n' && !value[4])
+		test.cover = FALSE;
+	else if (value[0] == 'c' && value[1] == 'o' && value[2] == 'v' && value[3] == 'e' && value[4] == 'r' && !value[5])
+		test.cover = TRUE;
+	else
+		return FALSE;
 	*out = test;
 	return TRUE;
 }

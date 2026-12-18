@@ -7,7 +7,11 @@ the match's seed alone, the game's shared random untouched. A bot fights only a 
 Covenant's team, and only with the Covenant on, or a Marine only once the Marines have turned on that bot. The Marines:
 their squad always drawn, first, with them on; no enemies of the Covenant until their fight starts, nor of a player
 until that player hurts one; a hit between the two sides' AI a share of its damage; the fight started by a player on
-the ground within the radius; their test's switch strict."""
+the ground within the radius; their test's switch strict. The Covenant's sight test's switch strict; a guard's squad told of
+an enemy player on the ground near it in its clear sight, not yet acknowledged, and of no other. The boss: its test's
+switch strict; the prize placed only once every unit is dead, and once; the feed's line only for the boss's fall, and
+once; its killer the latest player's hit just before the death. The drops: a weapon's rounds never past the loot's nor
+what it held, a battery at least half used, a type of grenade one at most."""
 
 import re
 import sys
@@ -19,12 +23,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, function, mutated, read, run  # noqa: E402
 
 CASES = ["names", "strict", "bounds", "none", "kill", "kill_bounds", "teams", "team_slots", "off", "squads_draw",
-         "bot_fight", "squads_forced", "bot_marines", "marines_enemy", "marines_damage", "marines_start", "marines_test"]
+         "bot_fight", "squads_forced", "bot_marines", "marines_enemy", "marines_damage", "marines_start", "marines_test", "sight_test", "sight_tell",
+         "boss_test", "boss_prize", "boss_feed", "boss_killer", "drops"]
 
 # the interface the cases call, and the helpers it calls
 FUNCTIONS = ["glassed_ai_test_parse", "glassed_ai_kill_parse", "glassed_ai_player_team", "glassed_ai_squads_draw",
              "glassed_ai_bot_may_fight", "glassed_ai_provoked", "glassed_ai_marines_enemy", "glassed_ai_marines_damage",
-             "glassed_ai_marines_start", "glassed_ai_marines_test_parse"]
+             "glassed_ai_marines_start", "glassed_ai_marines_test_parse",
+             "glassed_ai_sight_test_parse", "glassed_ai_sight_tell",
+             "glassed_ai_boss_test_parse", "glassed_ai_boss_prize_due", "glassed_ai_boss_feed_due", "glassed_ai_boss_killer",
+             "glassed_ai_drop_rounds", "glassed_ai_drop_age", "glassed_ai_drop_grenades"]
 HELPERS = ["glassed_ai_rules_name_character", "glassed_ai_rules_seconds", "glassed_ai_rules_field"]
 
 # a fault in each rule, the case that must catch it, and the message of the check it must fail at
@@ -105,6 +113,51 @@ NEGATIVE_CONTROLS = {
     # the test's order unchecked
     "marines-test-order": (("test.watch_second >= test.step_second ||", "FALSE ||"), "marines_test",
                            "a step before the watch taken"),
+    # the sight test's slot unbounded: a slot past the players' teams taken
+    "sight-test-any-slot": (("!glassed_ai_rules_field(&value, GLASSED_AI_TEAM_SLOTS - 1, &test.slot) || *value++ != ':' ||\n"
+                             "\t\t!glassed_ai_rules_field(&value, GLASSED_AI_SIGHT_TEST_MAXIMUM_SECOND",
+                             "!glassed_ai_rules_field(&value, 2147483647L, &test.slot) || *value++ != ':' ||\n"
+                             "\t\t!glassed_ai_rules_field(&value, GLASSED_AI_SIGHT_TEST_MAXIMUM_SECOND"),
+                            "sight_test", "slot 118 taken"),
+    # the sight test's open and cover read alike
+    "sight-test-cover-open": (("\t\ttest.cover = TRUE;", "\t\ttest.cover = FALSE;"), "sight_test", "cover read as open"),
+    # the Covenant's sight through walls: a guard told of a player behind cover
+    "sight-through-walls": (("distance <= radius && clear && !acknowledged", "distance <= radius && !acknowledged"),
+                            "sight_tell", "a player behind cover told of"),
+    # the Covenant's sight unbounded: a player across the island told of
+    "sight-unbounded": (("distance >= 0.0f && distance <= radius &&", "distance >= 0.0f &&"), "sight_tell",
+                        "a player past the radius told of"),
+    # the Covenant's sight taken out: a guard never told of a player in its plain view
+    "sight-taken-out": (("return enemy && on_ground && distance >= 0.0f", "return FALSE && enemy && on_ground && distance >= 0.0f"),
+                        "sight_tell", "a player in plain view not told of"),
+    # the Covenant told of a friend
+    "sight-tells-friends": (("return enemy && on_ground", "return on_ground"), "sight_tell", "a friend told of"),
+    # the boss test's second 0 taken: a stand at second -1
+    "boss-test-second-zero": ((" || *value ||\n\t\ttest.second < 1)", " || *value)"), "boss_test", "second 0 taken"),
+    # the prize placed while one Hunter lives
+    "prize-while-one-lives": (("return count > 0 && dead >= count && !placed;", "return count > 0 && dead > 0 && !placed;"),
+                              "boss_prize", "a prize placed while one Hunter lives"),
+    # the prize placed twice
+    "prize-twice": (("return count > 0 && dead >= count && !placed;", "return count > 0 && dead >= count;"), "boss_prize",
+                    "a prize placed twice"),
+    # a feed line for an ordinary AI kill
+    "feed-ordinary-kill": (("return boss && count > 0 && dead >= count && !told;",
+                            "return (!boss || (count > 0 && dead >= count)) && !told;"), "boss_feed",
+                           "a feed line for an ordinary kill"),
+    # the feed's line twice
+    "feed-twice": (("return boss && count > 0 && dead >= count && !told;", "return boss && count > 0 && dead >= count;"),
+                   "boss_feed", "a feed line twice"),
+    # a stale hit named the killer (a player who hit long before the fire did it)
+    "killer-stale-hit": ((" ||\n\t\t\tdeath_time - time[index] > GLASSED_AI_BOSS_KILLER_TICKS)", ")"), "boss_killer",
+                         "a stale hit named the killer"),
+    # a drop unrationed: what the guard held kept
+    "drop-unrationed": (("\treturn held < loot ? held : loot;", "\treturn held;"), "drops", "a drop over the loot's rounds"),
+    # a battery dropped full
+    "drop-battery-full": (("return age > GLASSED_AI_DROP_AGE ? age : GLASSED_AI_DROP_AGE;", "return age;"), "drops",
+                          "a full battery dropped"),
+    # the grenades uncapped
+    "grenades-uncapped": (("return held < GLASSED_AI_DROP_GRENADES ? held : GLASSED_AI_DROP_GRENADES;", "return held;"),
+                          "drops", "grenades over the loot's"),
 }
 
 

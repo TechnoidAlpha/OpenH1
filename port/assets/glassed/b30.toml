@@ -850,3 +850,11 @@ encounter = "downed_marine"
 covenant = "downed"
 start_radius = 40.0
 ai_damage = 0.25
+
+# the boss: b30's own two Hunters at the valley lid (valley_lid), placed at the drop beside the drawn squads, at their
+# own starting spots, on the Covenant's team (glassed_ai.c), unless the gametype's COVENANT is off. They stand 1.2 and
+# 2.6 from the round platform's blocked box (which pushes players, not the AI). When both are dead the host places one
+# item of the loot of the prize's tier at the second one's body
+[[boss]]
+encounter = "valley_lid"
+prize = "legendary"

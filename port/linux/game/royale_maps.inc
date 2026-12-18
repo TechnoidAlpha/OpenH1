@@ -1538,6 +1538,14 @@ static struct
 		"encounter = \"downed_marine\"\n"
 		"covenant = \"downed\"\n"
 		"start_radius = 40.0\n"
-		"ai_damage = 0.25\n" },
+		"ai_damage = 0.25\n"
+		"\n"
+		"# the boss: b30's own two Hunters at the valley lid (valley_lid), placed at the drop beside the drawn squads, at their\n"
+		"# own starting spots, on the Covenant's team (glassed_ai.c), unless the gametype's COVENANT is off. They stand 1.2 and\n"
+		"# 2.6 from the round platform's blocked box (which pushes players, not the AI). When both are dead the host places one\n"
+		"# item of the loot of the prize's tier at the second one's body\n"
+		"[[boss]]\n"
+		"encounter = \"valley_lid\"\n"
+		"prize = \"legendary\"\n" },
 	{ NULL, NULL },
 };

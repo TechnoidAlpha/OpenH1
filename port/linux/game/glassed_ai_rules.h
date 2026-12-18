@@ -67,6 +67,22 @@ struct glassed_ai_marines_test
 	long provoke_second;
 };
 
+/* the Covenant's sight: how near a player on the ground a guard with a clear
+line to them must be to be told of them (world units) */
+#define GLASSED_AI_SIGHT_RADIUS 20.0f
+
+/* HALO_GLASSED_SIGHT_TEST: a player's slot, a match second, and open or
+cover: from that second the host stands that player near a guard of the
+drawn squads, in its plain view (open) or behind cover from every guard
+near (cover), and logs each second what the guards do */
+#define GLASSED_AI_SIGHT_TEST_MAXIMUM_SECOND 900
+struct glassed_ai_sight_test
+{
+	long slot;
+	long second;
+	boolean cover;
+};
+
 /* HALO_GLASSED_AI_TEST's value: TRUE, out filled, only for off, none,
 <encounter> or <encounter>:<delay> (the name 1 to 31 letters, digits and _,
 the delay whole seconds 0 to 120, 5 if left out); FALSE, out untouched, for
@@ -110,5 +126,58 @@ boolean glassed_ai_marines_start(boolean on_ground, real distance, real radius);
 seconds up to 900, watch before step, provoke not before step); FALSE, out
 untouched, for anything else */
 boolean glassed_ai_marines_test_parse(char const *value, struct glassed_ai_marines_test *out);
+/* HALO_GLASSED_SIGHT_TEST's value: TRUE, out filled, only for
+<slot>:<second>:open or <slot>:<second>:cover (whole numbers, the slot 0 to
+117, the second up to 900); FALSE, out untouched, for anything else */
+boolean glassed_ai_sight_test_parse(char const *value, struct glassed_ai_sight_test *out);
+/* the Covenant's sight: whether a guard's squad is told of a player (as
+b30's scripts tell an encounter: an actor takes a player who stays still in
+its sight as unseen): only an enemy, on the ground, within the radius, with
+a clear line from the guard's eyes to theirs, whom the guard has not yet
+acknowledged */
+boolean glassed_ai_sight_tell(boolean enemy, boolean on_ground, real distance, real radius, boolean clear,
+	boolean acknowledged);
+
+/* the boss (the island file's [[boss]]): a player's hit counts as the one
+that killed its last unit when it came this many ticks or fewer before that
+death */
+#define GLASSED_AI_BOSS_KILLER_TICKS 15
+/* HALO_GLASSED_BOSS_TEST: a player's slot and a match second: the host
+stands that player beside the boss a second before, deals each of its
+living units a killing hit as that player's at the second, and stands the
+player on the prize three seconds after */
+#define GLASSED_AI_BOSS_TEST_MAXIMUM_SECOND 900
+struct glassed_ai_boss_test
+{
+	long slot;
+	long second;
+};
+
+/* HALO_GLASSED_BOSS_TEST's value: TRUE, out filled, only for <slot>:<second>
+(whole numbers, the slot 0 to 117, the second 1 to 900); FALSE, out
+untouched, for anything else */
+boolean glassed_ai_boss_test_parse(char const *value, struct glassed_ai_boss_test *out);
+/* whether the host places the boss's prize now: only once every unit of a
+boss with units is dead, and only if it has not placed it yet */
+boolean glassed_ai_boss_prize_due(short count, short dead, boolean placed);
+/* whether a death puts the feed's line up: only the death of a boss's unit
+(boss) that leaves every unit of it dead, and only once */
+boolean glassed_ai_boss_feed_due(boolean boss, short count, short dead, boolean told);
+/* the hit that killed a unit, of its count hits (each a player's index,
+NONE for none, the time it came and its damage): the latest hit with damage
+by a player that came within GLASSED_AI_BOSS_KILLER_TICKS before the death
+(death_time); NONE for none (the fire, a fall, the beam, the AI) */
+short glassed_ai_boss_killer(long const *player, long const *time, real const *damage, short count, long death_time);
+
+/* the drops of the Covenant's units, the Marines' and the boss's (each a
+followed unit's), rationed as the loot is: a weapon's rounds (loaded, or in
+reserve) never more than it held nor than the loot places that weapon with;
+a battery weapon's used charge (its age) at least the loot's half; a type
+of grenade at most one, as a loot grenade is one */
+#define GLASSED_AI_DROP_AGE 0.5f
+#define GLASSED_AI_DROP_GRENADES 1
+short glassed_ai_drop_rounds(short held, short loot);
+real glassed_ai_drop_age(real age);
+short glassed_ai_drop_grenades(short held);
 
 #endif

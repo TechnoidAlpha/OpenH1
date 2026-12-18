@@ -43,6 +43,7 @@ A pod's crate and effects are every machine's own, at the same ticks.
 #include "math/real_math.h"
 #include "networking/network_game_globals.h"
 #include "objects/objects.h"
+#include "tag_files/tag_files.h"
 #include "tag_files/tag_groups.h"
 #include "units/units.h"
 #include "royale.h"
@@ -460,6 +461,46 @@ static long royale_loot_place(
 	if (royale_loot_kinds[kind].group_tag == 'weap')
 		royale_loot_ration(object_index, royale_loot_kinds[kind].rounds_loaded, royale_loot_kinds[kind].rounds_total);
 	return object_index;
+}
+
+long royale_loot_place_prize(
+	short tier,
+	unsigned long seed,
+	real_point3d const *position,
+	char const **name)
+{
+	byte kind;
+	long object_index;
+
+	*name = "(none)";
+	if (!royale_loot.started || network_game_distributed_client())
+		return NONE;
+	kind = royale_loot_roll(&seed, tier, royale_loot.available);
+	object_index = royale_loot_place(kind, position);
+	if (object_index != NONE)
+		*name = tag_get_name(royale_loot.definitions[kind]);
+	return object_index;
+}
+
+boolean royale_loot_weapon_rounds(
+	long definition_index,
+	short *rounds_loaded,
+	short *rounds_total)
+{
+	short kind;
+
+	for (kind = 0; kind < NUMBER_OF_ROYALE_LOOT_KINDS; kind++)
+	{
+		if (royale_loot_kinds[kind].group_tag != 'weap' || royale_loot.definitions[kind] != definition_index ||
+			definition_index == NONE)
+		{
+			continue;
+		}
+		*rounds_loaded = royale_loot_kinds[kind].rounds_loaded;
+		*rounds_total = royale_loot_kinds[kind].rounds_total;
+		return TRUE;
+	}
+	return FALSE;
 }
 
 /* the host deletes the map's own weapons and equipment lying loose (not

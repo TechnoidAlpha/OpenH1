@@ -153,6 +153,8 @@ reader's and the AI's only), and the most letters of an encounter's name
 the Marines' team (2) and a group that turns on a player turns as a team
 (glassed_ai.c) */
 #define ROYALE_GLASSED_MAXIMUM_MARINES 1
+/* (Glassed's) the bosses a file may list: one */
+#define ROYALE_GLASSED_MAXIMUM_BOSSES 1
 
 enum royale_side
 {
@@ -288,6 +290,18 @@ struct royale_glassed_marines
 	real ai_damage;
 };
 
+/* (Glassed's) the boss the island file lists: one of the level's own
+encounters, by name, which the host places whole at its own starting spots
+at the drop beside the drawn squads when the gametype's COVENANT is on
+(glassed_ai.c), on the Covenant's team; when all its units are dead the host
+places one item of Glassed's loot of the prize's tier (enum royale_loot_tier)
+at the last one's body */
+struct royale_glassed_boss
+{
+	char encounter[ROYALE_GLASSED_ENCOUNTER_NAME_LENGTH + 1];
+	short prize_tier;
+};
+
 /* (Glassed's) a spot the island file gives a vehicle: the host draws the
 match's vehicles' spots from them and makes each at INSERTION's start
 (royale_vehicles.c) */
@@ -309,7 +323,8 @@ surge its warning starts; the beacons, the places a squadmate out of the
 fight may be called back to (royale_beacon_*); the vehicles'
 spots, from which the host draws each match's (royale_vehicles.c); the
 Covenant's squads, from which the host draws each match's (glassed_ai.c);
-and the Marines, with the squad they fight (glassed_ai.c) */
+the Marines, with the squad they fight (glassed_ai.c); and the boss, with its
+prize (glassed_ai.c) */
 struct royale_glassed_config
 {
 	short beam_shape; /* enum royale_beam_shape */
@@ -335,10 +350,14 @@ struct royale_glassed_config
 	were read) */
 	short covenant_count;
 	struct royale_glassed_covenant covenant[ROYALE_GLASSED_MAXIMUM_COVENANT];
-	/* (straight after the Covenant's, and last: a file with none hashes as
-	before they were read. Nothing goes after them unless the hash learns it) */
+	/* (straight after the Covenant's: a file with none hashes as before they
+	were read) */
 	short marines_count;
 	struct royale_glassed_marines marines[ROYALE_GLASSED_MAXIMUM_MARINES];
+	/* (straight after the Marines, and last: a file with none hashes as
+	before it was read. Nothing goes after it unless the hash learns it) */
+	short boss_count;
+	struct royale_glassed_boss boss[ROYALE_GLASSED_MAXIMUM_BOSSES];
 };
 
 /* the config of the map being played (NULL when not a Royale game) */
@@ -493,6 +512,16 @@ long royale_bleed_out_ticks(void);
 /* (bots) loot lane: a weapon/item on the ground's tier (enum
 royale_loot_tier), NONE if it is not Royale loot */
 short royale_loot_item_tier(long object_index);
+
+/* (Glassed's boss, glassed_ai.c) the host places one item of the loot of a
+tier (enum royale_loot_tier) at a point, drawn from a seed as a spot's is,
+which from then on is loot as any other: the object (its kind's tag name in
+name), NONE for none placed */
+long royale_loot_place_prize(short tier, unsigned long seed, real_point3d const *position, char const **name);
+/* (Glassed's drops, glassed_ai.c) a weapon's rounds as the loot places it
+(loaded, then in reserve; a battery weapon's none): FALSE for a weapon that
+is not one of the loot's */
+boolean royale_loot_weapon_rounds(long definition_index, short *rounds_loaded, short *rounds_total);
 
 /* (bots) beam lane: the side it sweeps from (enum royale_side, NONE before
 it starts); the fraction of the map's length (bounds' x or y, from that
