@@ -2515,6 +2515,27 @@ short glassed_ai_covenant_units(
 	return glassed_ai.covenant ? glassed_ai.tracked_count : 0;
 }
 
+short glassed_ai_boss_places(
+	real_point3d *places,
+	short maximum)
+{
+	short count = 0;
+	short index;
+
+	for (index = 0; royale_glassed() && index < glassed_ai.boss_count && index < GLASSED_AI_BOSS_UNITS; index++)
+	{
+		struct unit_datum *unit;
+
+		if (count >= maximum || glassed_ai.boss_unit[index] == NONE || glassed_ai.boss_death[index] != NONE)
+			continue;
+		unit = (struct unit_datum *)object_try_and_get_and_verify_type(glassed_ai.boss_unit[index], _object_mask_unit);
+		if (!unit || TEST_FLAG(unit->object.damage_flags, _object_dead_bit))
+			continue;
+		object_get_origin(glassed_ai.boss_unit[index], &places[count++]);
+	}
+	return count;
+}
+
 boolean glassed_ai_marines_turned_on(
 	long player_index)
 {

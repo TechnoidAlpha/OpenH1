@@ -23,6 +23,7 @@ join. */
 #define HALO_GLASSED_AI_H
 
 #include "cseries.h"
+#include "math/real_math.h"
 
 /* game.c's gate of the AI's update (the host) and of the drive of the
 host's actors' units (a client): TRUE in the Royale map mode, unless the
@@ -45,6 +46,10 @@ long glassed_ai_free_for_all_team(long slot);
 whose Covenant is on (dead ones too: bots check), and how many; none in any
 other game, the test's included */
 short glassed_ai_covenant_units(long const **units);
+/* (glassed_screen.c's map) the boss's units living now, each one's place
+(every machine's: a client's from the host's state), at most maximum; how
+many */
+short glassed_ai_boss_places(real_point3d *places, short maximum);
 /* bots.c's: the Marines have turned on the player (a Glassed game's Marines
 on, and the player has hurt one) */
 boolean glassed_ai_marines_turned_on(long player_index);
