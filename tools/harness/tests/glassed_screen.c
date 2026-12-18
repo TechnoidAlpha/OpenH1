@@ -649,6 +649,20 @@ int main(int argc, char **argv)
 		CHECK(!glassed_screen_pod_told(ROYALE_PLAYER_NONE), "one out of the game told");
 		return 0;
 	}
+	CASE("words")
+	{
+		/* the warning's words whatever the distance; the fall's: overhead
+		under 5 m, not rounded (4.7 m is overhead), else the distance */
+		CHECK(glassed_screen_pod_word(GLASSED_SCREEN_POD_LINE_WARNING, 2.0f) == 0, "the warning's words");
+		CHECK(glassed_screen_pod_word(GLASSED_SCREEN_POD_LINE_WARNING, 300.0f) == 0, "the warning's words far off");
+		CHECK(glassed_screen_pod_word(GLASSED_SCREEN_POD_LINE_FALL, 0.0f) == 2, "a pod right over you not overhead");
+		CHECK(glassed_screen_pod_word(GLASSED_SCREEN_POD_LINE_FALL, 4.4f) == 2, "4.4 m not overhead");
+		CHECK(glassed_screen_pod_word(GLASSED_SCREEN_POD_LINE_FALL, 4.7f) == 2, "4.7 m not overhead");
+		CHECK(glassed_screen_pod_word(GLASSED_SCREEN_POD_LINE_FALL, 4.99f) == 2, "4.99 m not overhead");
+		CHECK(glassed_screen_pod_word(GLASSED_SCREEN_POD_LINE_FALL, 5.0f) == 1, "5 m overhead");
+		CHECK(glassed_screen_pod_word(GLASSED_SCREEN_POD_LINE_FALL, 120.0f) == 1, "120 m overhead");
+		return 0;
+	}
 	CASE("way")
 	{
 		static struct { real dx, dy; short way; } const ways[] =

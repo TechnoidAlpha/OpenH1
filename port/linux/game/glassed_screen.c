@@ -362,6 +362,15 @@ boolean glassed_screen_pod_told(
 		state == ROYALE_PLAYER_FALLING;
 }
 
+short glassed_screen_pod_word(
+	short line,
+	real metres)
+{
+	if (line == GLASSED_SCREEN_POD_LINE_WARNING)
+		return 0;
+	return metres < GLASSED_SCREEN_POD_OVERHEAD_METRES ? 2 : 1;
+}
+
 short glassed_screen_way(
 	real dx,
 	real dy)
@@ -743,7 +752,9 @@ static void glassed_screen_pod_tell(
 		long unit_index;
 		real_point3d origin;
 		real dx, dy;
+		real distance;
 		short metres;
+		short word;
 		short way;
 		wchar_t text[64];
 		char shown[64];
@@ -763,14 +774,14 @@ static void glassed_screen_pod_tell(
 		object_get_origin(unit_index, &origin);
 		dx = spot->x - origin.x;
 		dy = spot->y - origin.y;
-		metres = (short)MIN(sqrtf(dx * dx + dy * dy) * GLASSED_SCREEN_METRES_PER_UNIT + 0.5f, 9999.0f);
+		distance = sqrtf(dx * dx + dy * dy) * GLASSED_SCREEN_METRES_PER_UNIT;
+		metres = (short)MIN(distance + 0.5f, 9999.0f);
+		word = glassed_screen_pod_word(line, distance);
 		way = glassed_screen_way(dx, dy);
-		if (line == GLASSED_SCREEN_POD_LINE_WARNING)
-			usnprintf(text, NUMBEROF(text) - 1, L"%s", glassed_screen_pod_words[0]);
-		else if (metres < GLASSED_SCREEN_POD_OVERHEAD_METRES)
-			usnprintf(text, NUMBEROF(text) - 1, L"%s", glassed_screen_pod_words[2]);
-		else
+		if (word == 1)
 			usnprintf(text, NUMBEROF(text) - 1, glassed_screen_pod_words[1], metres, glassed_screen_ways[way]);
+		else
+			usnprintf(text, NUMBEROF(text) - 1, L"%s", glassed_screen_pod_words[word]);
 		text[NUMBEROF(text) - 1] = 0;
 		hud_print_message(local_player_index, text);
 		for (index = 0; index < (short)sizeof(shown) - 1 && text[index]; index++)

@@ -14,8 +14,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, constant, enum_with, function, mutated, read, run, structure  # noqa: E402
 
-CASES = ["map", "fire", "pod-state", "model", "callout-host", "callout-client", "callout-late", "pod-falls", "arrow", "told", "way",
-         "tags", "squad-others", "squadmate", "enemy", "pings-gate", "pings-sees"]
+CASES = ["map", "fire", "pod-state", "model", "callout-host", "callout-client", "callout-late", "pod-falls", "arrow",
+         "told", "words", "way", "tags", "squad-others", "squadmate", "enemy", "pings-gate", "pings-sees"]
 
 # a fault, the case that must catch it, and the check's message it must fail at
 NEGATIVE_CONTROLS = {
@@ -63,6 +63,10 @@ NEGATIVE_CONTROLS = {
     "falls-first-drop": (("royale_seconds_to_ticks((real)plan->pods[index].drop_second)",
                           "royale_seconds_to_ticks((real)plan->pods[0].drop_second)"), "pod-falls",
                          "pod 1's fall in PLAY"),
+    # OVERHEAD from the rounded metres (under 4.5 m, not 5)
+    "overhead-rounded": (("return metres < GLASSED_SCREEN_POD_OVERHEAD_METRES ? 2 : 1;",
+                          "return (short)(metres + 0.5f) < GLASSED_SCREEN_POD_OVERHEAD_METRES ? 2 : 1;"), "words",
+                         "4.7 m not overhead"),
     # the call-out shown to a gulag fighter
     "callout-gulag": (("return state == ROYALE_PLAYER_ALIVE ||",
                        "return state == ROYALE_PLAYER_GULAG || state == ROYALE_PLAYER_ALIVE ||"),
@@ -134,7 +138,7 @@ def generated(fault=None):
         function(screen, "glassed_screen_pod_state"), function(screen, "glassed_screen_add"),
         function(screen, "glassed_screen_model_make"), function(screen, "glassed_screen_pod_line"),
         function(screen, "glassed_screen_pod_arrow"), function(screen, "glassed_screen_pod_told"),
-        function(screen, "glassed_screen_way"), function(screen, "glassed_screen_tag_slots"),
+        function(screen, "glassed_screen_pod_word"), function(screen, "glassed_screen_way"), function(screen, "glassed_screen_tag_slots"),
         function(screen, "glassed_screen_ping_seen"), function(screen, "glassed_screen_on"),
         function(screen, "glassed_screen_slot"), function(screen, "glassed_screen_pings"),
         function(screen, "glassed_screen_ping_sees"),

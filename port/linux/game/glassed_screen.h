@@ -219,6 +219,10 @@ boolean glassed_screen_pod_arrow(long now, long fall_start, long planned, long w
 alive or down, on the island or riding to it; never a gulag fighter, a
 spectator or one out of the game */
 boolean glassed_screen_pod_told(short state);
+/* the words of a line (glassed_screen.c's glassed_screen_pod_words: 0 the
+warning, 1 the distance and the way, 2 overhead) for a pod this far
+(metres, not rounded) */
+short glassed_screen_pod_word(short line, real metres);
 /* the eight ways (0 east, 1 north-east, counterclockwise to 7 south-east)
 of a horizontal offset (the world's x east, y north) */
 short glassed_screen_way(real dx, real dy);
