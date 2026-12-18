@@ -323,6 +323,13 @@ void bots_royale_report(void)
 			bots_royale_seconds(royale_match_time()), split, (int)royale_squad_count());
 		return;
 	}
+	/* (Glassed's lone squad out: no one won) */
+	if (royale_round_none_left())
+	{
+		platform_log("royale bots: match over: no squad left, the fire took the last, %.1fs%s, squads %d",
+			bots_royale_seconds(royale_match_time()), split, (int)royale_squad_count());
+		return;
+	}
 	platform_log("royale bots: match over: squad %d won (players %ld and %ld), %.1fs%s, squads %d",
 		(int)winner, bots_royale_slot(winner != NONE ? royale_squad_member(winner, 0) : NONE),
 		bots_royale_slot(winner != NONE ? royale_squad_member(winner, 1) : NONE),

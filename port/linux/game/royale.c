@@ -481,6 +481,12 @@ boolean royale_squad_drew(
 	return royale_round_drawn() > 0 && squad != NONE && royale_squad_placement(squad) == 1;
 }
 
+boolean royale_round_none_left(
+	void)
+{
+	return royale_active() && royale_glassed() && royale_rules_none_left(&royale.rules);
+}
+
 struct royale_map_config const *royale_map_config_get(
 	void)
 {

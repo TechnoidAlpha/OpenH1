@@ -131,6 +131,9 @@ short royale_winning_squad(void);
 the same tick), 0 when it is no draw; and whether a squad is one of them */
 short royale_round_drawn(void);
 boolean royale_squad_drew(short squad);
+/* (Glassed's) the round ended with its only squad out, the fire taking
+everything: no winner, no place to show */
+boolean royale_round_none_left(void);
 
 /* ---- the map config (port/assets/royale/<map>.toml) */
 

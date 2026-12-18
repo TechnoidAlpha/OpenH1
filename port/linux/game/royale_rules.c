@@ -259,6 +259,12 @@ short royale_rules_drawn(
 	return drawn > 1 ? drawn : 0;
 }
 
+boolean royale_rules_none_left(
+	struct royale_rules const *rules)
+{
+	return rules->phase >= ROYALE_RULES_PHASE_RESULTS && rules->winner == SLOT_NONE && rules->squad_count == 1;
+}
+
 /* a slot out: watching a squadmate in the fight, else eliminated; and its
 squadmate out with no one left to watch eliminated too */
 static void royale_rules_eliminate(

@@ -16,7 +16,8 @@ from harness import CHECK_FAILED, build, mutated, read, run  # noqa: E402
 
 CASES = ["squads", "revive", "bleed-out", "gulag", "results", "downed-rule", "lane-states", "clock", "network",
          "take", "no-downs", "solos", "solos-limit", "draw-two", "draw-three",
-         "draw-leave", "draw-gulag", "draw-set-state", "draw-endgame", "bring-back", "lone-squad"]
+         "draw-leave", "draw-gulag", "draw-set-state", "draw-endgame", "bring-back", "lone-squad",
+         "none-left"]
 
 # a fault in each rule, and the case that must catch it
 NEGATIVE_CONTROLS = {
@@ -126,6 +127,12 @@ NEGATIVE_CONTROLS = {
     # a game of no squads ended at once (an empty lobby's rounds cycled)
     "no-squads-ends": (("\t\telse if (settings->draws && !alive && rules->squad_count == 1)",
                         "\t\telse if (settings->draws && !alive)"), "lone-squad"),
+    # (the lone squad's end, its screens and log line) a draw of two squads read as it
+    "none-left-any-count": (("&& rules->winner == SLOT_NONE && rules->squad_count == 1;", "&& rules->winner == SLOT_NONE;"),
+                            "none-left"),
+    # a lone squad standing read as it
+    "none-left-any-phase": (("return rules->phase >= ROYALE_RULES_PHASE_RESULTS && rules->winner == SLOT_NONE && ",
+                             "return rules->winner == SLOT_NONE && "), "none-left"),
 }
 
 
