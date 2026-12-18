@@ -527,8 +527,10 @@ void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
     // Smooth depth-gated atmospheric horizon extinction (0 in shallow water/ponds, smoothly ramping
     // to 1 in deep ocean >= 2.5 wu or over open skybox) so crossing b30's seabed termination edge
     // never produces a sharp horizontal colour band while far ocean converges cleanly to the drawn
-    // skybox colour well before the finite ocean mesh ends.
-    float open_gate = deep_open ? 1.0 : smoothstep(0.6, 2.5, water_depth);
+    // skybox colour well before the finite ocean mesh ends. Use travel_dist * 0.35 floor so grazing
+    // horizon rays (tiny ndv_water) never collapse open_gate to 0 at the distant ocean rim.
+    float open_depth = deep_open ? 14.0 : max(vert_depth, travel_dist * 0.35);
+    float open_gate = deep_open ? 1.0 : smoothstep(0.6, 2.5, open_depth);
     float horizon_ext = 0.0;
     if (open_gate > 1.0e-4 && eye.z >= p_water.z && water_sky_available())
     {
