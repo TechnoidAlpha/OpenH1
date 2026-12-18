@@ -26,6 +26,7 @@ import argparse
 import concurrent.futures
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -94,12 +95,43 @@ for _synth_entry in SURFACE_SYNTH_LT2_KERNELS:
         LT2_KERNELS.append(_synth_entry)
 LT2_KERNELS.extend([("lt2_pt_wf_trace_posfetch_comp_spirv", "lt2_pt_wf_trace.comp", ["LT_POS_FETCH"]),
                     ("lt2_pt_wf_di_shade_unified_decoupled_comp_spirv", "lt2_pt_wf_di_shade_unified.comp", ["WF_DECOUPLED_VIS"])])
+_INCLUDE_RE = re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.MULTILINE)
+_RQ_PROCEED_FIRST_RE = re.compile(r'\bLT_RQ_PROCEED_FIRST\b')
+
+
+def uses_rq_proceed_first(source: Path) -> bool:
+    """True when source or any transitively #include'd header references LT_RQ_PROCEED_FIRST."""
+    visited: set[Path] = set()
+    stack: list[Path] = [source]
+    while stack:
+        path = stack.pop()
+        try:
+            resolved = path.resolve()
+        except OSError:
+            continue
+        if resolved in visited or not resolved.is_file():
+            continue
+        visited.add(resolved)
+        content = resolved.read_text(encoding="utf-8", errors="replace")
+        if _RQ_PROCEED_FIRST_RE.search(content):
+            return True
+        for match in _INCLUDE_RE.finditer(content):
+            inc_name = match.group(1)
+            for base in (resolved.parent, FOLDER, PT_FOLDER):
+                cand = base / inc_name
+                if cand.is_file():
+                    stack.append(cand)
+                    break
+    return False
+
+
 # (and each one's RADV form, <name>_radv: lt2_common.glsl's LT2_RAY_WALK with its proceed ahead of its initialize
 # (LT_RQ_PROCEED_FIRST), as RADV's lowering of ray queries reads a freed initialize otherwise (Mesa 26.3.1's
 # radv_nir_lower_ray_queries.c, lower_rq_proceed); xgpu_vulkan_lt.c takes them on RADV alone, and a reload's names are
-# the plain set's)
+# the plain set's; kernels that never reference LT_RQ_PROCEED_FIRST skip the redundant RADV compile and alias plain)
 LT2_RADV_KERNELS = [(name.replace("_spirv", "_radv_spirv"), source, [*defines, "LT_RQ_PROCEED_FIRST"])
-                    for name, source, defines in LT2_KERNELS if not source.endswith(RT_SUFFIXES)]
+                    for name, source, defines in LT2_KERNELS
+                    if not source.endswith(RT_SUFFIXES) and uses_rq_proceed_first(FOLDER / source)]
 
 
 def kernel_name(source: str, defines=()) -> str:
@@ -160,10 +192,19 @@ def text(glslang=None, validate=True) -> str:
         "*/",
         "",
     ]
+    all_kernels = KERNELS + LT2_KERNELS + LT2_RADV_KERNELS
     with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 8) as pool:
         made = list(pool.map(lambda kernel: spirv(FOLDER / kernel[1], kernel[2], glslang, validate),
-                             KERNELS + LT2_KERNELS + LT2_RADV_KERNELS))
-    for (name, _, _), words in zip(KERNELS + LT2_KERNELS + LT2_RADV_KERNELS, made):
+                             all_kernels))
+    n_plain = len(KERNELS) + len(LT2_KERNELS)
+    plain_by_name = {name: words for (name, _, _), words in zip(all_kernels[:n_plain], made[:n_plain])}
+    emitted_radv: set[str] = set()
+    for idx, ((name, _, _), words) in enumerate(zip(all_kernels, made)):
+        if idx >= n_plain:
+            plain_name = name.removesuffix("_radv_spirv") + "_spirv"
+            if plain_by_name.get(plain_name) == words:
+                continue
+            emitted_radv.add(name)
         values = struct.unpack(f"<{len(words) // 4}I", words)
         lines.append(f"static const uint32_t {name}[{len(values)}] = {{")
         for start in range(0, len(values), 8):
@@ -173,7 +214,8 @@ def text(glslang=None, validate=True) -> str:
     lines.append("static const struct { const char *source; const uint32_t *words, *radv; size_t count, radv_count; } "
                  "lt2_kernels[] = {")
     for name, source, defines in LT2_KERNELS:
-        radv = name if source.endswith(RT_SUFFIXES) else name.replace("_spirv", "_radv_spirv")
+        radv_name = name.replace("_spirv", "_radv_spirv")
+        radv = radv_name if radv_name in emitted_radv else name
         lines.append(f'\t{{ "{kernel_name(source, defines)}", {name}, {radv}, sizeof({name}) / sizeof(uint32_t), '
                      f'sizeof({radv}) / sizeof(uint32_t) }},')
     lines += ["\t{ NULL, NULL, NULL, 0, 0 }", "};", ""]
@@ -235,7 +277,14 @@ def main() -> int:
         return 1
     if args.spv:
         args.spv.mkdir(parents=True, exist_ok=True)
-        kernels = KERNELS + (LT2_RADV_KERNELS if args.radv else LT2_KERNELS)
+        if args.radv:
+            radv_by_plain = {name.removesuffix("_radv_spirv") + "_spirv": (name, source, defines)
+                             for name, source, defines in LT2_RADV_KERNELS}
+            lt2_spv = [radv_by_plain.get(name, (name, source, defines))
+                       for name, source, defines in LT2_KERNELS]
+        else:
+            lt2_spv = LT2_KERNELS
+        kernels = KERNELS + lt2_spv
         try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
                 made = list(pool.map(lambda kernel: spirv(FOLDER / kernel[1], kernel[2], glslang), kernels))
@@ -250,7 +299,7 @@ def main() -> int:
     except subprocess.CalledProcessError:
         return 1
     if args.check:
-        print(f"{len(KERNELS)} kernels and {len(LT2_KERNELS)} lt2 kernels compile (and lt2's RADV set)")
+        print(f"{len(KERNELS)} kernels and {len(LT2_KERNELS)} lt2 kernels compile ({len(LT2_RADV_KERNELS)} RADV variants)")
         return 0
     args.out.parent.mkdir(parents=True, exist_ok=True)
     # (written only when it changed: with the rule's restat, an edit that leaves the SPIR-V the same rebuilds
