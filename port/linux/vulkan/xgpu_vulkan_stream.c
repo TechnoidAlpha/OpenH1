@@ -934,7 +934,7 @@ static struct
 	   celestial = Halo Ring / Threshold / Basis / Stars (behind atmosphere & clouds),
 	   scenery   = Covenant cruisers / Pillar of Autumn / distant islands/mountains (in front) */
 	struct xgpu_vulkan_image *celestial, *scenery, *layer_target;
-	unsigned long layer_cleared_frame;
+	unsigned long celestial_cleared_frame, scenery_cleared_frame;
 	int layer_has_celestial, layer_has_scenery, layer_preparing;
 	int capturing, said, deferred, early_z;
 	uint32_t category;
@@ -1225,6 +1225,27 @@ static struct xgpu_vulkan_image *target_image(uint32_t number)
 	return target ? target->image : NULL;
 }
 
+/* Deferred window-begin full-target clear for Mode 2 VisBuf PT:
+   In Mode 2 VisBuf PT, _rasterizer_window_begin() clears (render_primary, depth, stencil)
+   immediately before XGPU_WORLD_AO_PREPASS_BEGIN clears depth+stencil again and before
+   VisBuf + lt2_sky_compose.comp + wf_compose overwrite 100% of render_primary. Deferring
+   the clear lets PREPASS_BEGIN absorb the depth+stencil clear, lets a non-atmo sky draw
+   fuse color LOAD_OP_CLEAR into its own pass, and lets physical-sky PT compose discard
+   the color clear altogether. Every reader/writer flushes any still-pending part first. */
+static struct
+{
+	int active;
+	int has_color, has_depth;
+	uint32_t color_id, depth_id;
+	struct xgpu_vulkan_image *color_image, *depth_image;
+	uint32_t width, height;
+	float color[4];
+	float depth;
+	uint32_t stencil;
+} pending_clear;
+
+static void pending_clear_flush(int do_color, int do_depth, int on_current_targets);
+
 /* a multisampled target's pixels drawn since, into its texture: a view
 drawn to its end (the frame's, the post passes', a readback), each pixel
 the mean of its samples' light, which its samples are each made
@@ -1245,6 +1266,11 @@ pixel's mean there, an edge's samples would hold another surface's light
 when the passes after drew their own surfaces over them (#1882) */
 static void target_resolve_kept(struct stream_target *target)
 {
+	if (pending_clear.active && !stream.preparing && target &&
+		((pending_clear.has_color && target->image == pending_clear.color_image) ||
+		(pending_clear.has_depth && target->image == pending_clear.depth_image)))
+		pending_clear_flush(target->image == pending_clear.color_image,
+			target->image == pending_clear.depth_image, 0);
 	if (!target || !target->unresolved || !target->multisampled)
 		return;
 	coalesced_draw_flush();
@@ -1255,6 +1281,166 @@ static void target_resolve_kept(struct stream_target *target)
 
 static struct xgpu_vulkan_image *target_image_make(const struct stream_target *target, int samples);
 static void targets_bind(void);
+
+/* Opt-in 1-frame render-pass/clear profiler (HALO_PT_PASS_TRACE=1, default OFF).
+   Records exact xgpu_vulkan_statistics deltas at each stream boundary during steady
+   frame 120 (or HALO_PT_PASS_TRACE=<N>) and logs one concise table at frame end. */
+#define PT_PASS_TRACE_MAX 128u
+static struct
+{
+	int initialized, enabled, active, done;
+	uint32_t target_frame, frame_count;
+	struct xgpu_vulkan_statistics frame_start, last;
+	uint32_t deferred_clears, discarded_clears, sky_clears_saved;
+	uint32_t glass_passes_skipped, depth_snap_swaps, prepass_mrt_clears_saved;
+	uint32_t count;
+	struct
+	{
+		const char *reason;
+		uint32_t color_w, color_h, depth_w, depth_h, category;
+		uint8_t color_fmt, depth_fmt;
+		uint32_t passes, draws, clears, loads, att_clears;
+	} entries[PT_PASS_TRACE_MAX];
+} pt_pass_trace;
+
+static const char *pt_pass_trace_fmt_name(uint8_t format)
+{
+	switch (format)
+	{
+	case XGPU_VULKAN_FORMAT_NONE: return "NONE";
+	case XGPU_VULKAN_FORMAT_BGRA8: return "BGRA8";
+	case XGPU_VULKAN_FORMAT_RGBA8: return "RGBA8";
+	case XGPU_VULKAN_FORMAT_RGBA16: return "RGBA16";
+	case XGPU_VULKAN_FORMAT_RGBA16F: return "RGBA16F";
+	case XGPU_VULKAN_FORMAT_RGBA32F: return "RGBA32F";
+	case XGPU_VULKAN_FORMAT_RGBA32_UINT: return "RGBA32U";
+	case XGPU_VULKAN_FORMAT_D24S8: return "D24S8";
+	case XGPU_VULKAN_FORMAT_S8: return "S8";
+	case XGPU_VULKAN_FORMAT_RG8: return "RG8";
+	case XGPU_VULKAN_FORMAT_RGB10A2: return "RGB10A2";
+	case XGPU_VULKAN_FORMAT_R11G11B10F: return "R11G11B10F";
+	case XGPU_VULKAN_FORMAT_RG32_UINT: return "RG32U";
+	case XGPU_VULKAN_FORMAT_R16F: return "R16F";
+	case XGPU_VULKAN_FORMAT_R32F: return "R32F";
+	default: return "OTHER";
+	}
+}
+
+static void pt_pass_trace_reset_map(void)
+{
+	pt_pass_trace.frame_count = 0;
+	pt_pass_trace.active = 0;
+	pt_pass_trace.done = 0;
+}
+
+static void pt_pass_trace_begin_frame(void)
+{
+	if (!pt_pass_trace.initialized)
+	{
+		const char *env = getenv("HALO_PT_PASS_TRACE");
+		int v = env && *env ? atoi(env) : 0;
+
+		pt_pass_trace.initialized = 1;
+		pt_pass_trace.enabled = v > 0;
+		pt_pass_trace.target_frame = v == 1 ? 120u : (v > 1 ? (uint32_t)v : 0u);
+	}
+	if (!pt_pass_trace.enabled || pt_pass_trace.done || stream.preparing)
+		return;
+	pt_pass_trace.frame_count++;
+	if (pt_pass_trace.frame_count == pt_pass_trace.target_frame)
+	{
+		xgpu_vulkan_statistics_peek(&pt_pass_trace.frame_start);
+		pt_pass_trace.last = pt_pass_trace.frame_start;
+		pt_pass_trace.count = 0;
+		pt_pass_trace.deferred_clears = 0;
+		pt_pass_trace.discarded_clears = 0;
+		pt_pass_trace.sky_clears_saved = 0;
+		pt_pass_trace.glass_passes_skipped = 0;
+		pt_pass_trace.depth_snap_swaps = 0;
+		pt_pass_trace.prepass_mrt_clears_saved = 0;
+		pt_pass_trace.active = 1;
+	}
+}
+
+static void pt_pass_trace_mark(const char *reason, const struct xgpu_vulkan_image *color,
+	const struct xgpu_vulkan_image *depth, uint32_t category)
+{
+	struct xgpu_vulkan_statistics now;
+	uint32_t dp, dd, dc, dl, dac;
+
+	if (!pt_pass_trace.active)
+		return;
+	xgpu_vulkan_statistics_peek(&now);
+	dp = now.passes - pt_pass_trace.last.passes;
+	dd = now.draws - pt_pass_trace.last.draws;
+	dc = now.clears - pt_pass_trace.last.clears;
+	dl = now.attachment_loads - pt_pass_trace.last.attachment_loads;
+	dac = now.attachment_clears - pt_pass_trace.last.attachment_clears;
+	if (!dp && !dd && !dc && !dl && !dac)
+		return;
+	if (pt_pass_trace.count < PT_PASS_TRACE_MAX)
+	{
+		const struct xgpu_vulkan_image_description *cd = color ? xgpu_vulkan_image_description(color) : NULL;
+		const struct xgpu_vulkan_image_description *ddesc = depth ? xgpu_vulkan_image_description(depth) : NULL;
+		uint32_t idx = pt_pass_trace.count++;
+
+		pt_pass_trace.entries[idx].reason = reason;
+		pt_pass_trace.entries[idx].color_fmt = cd ? cd->format : XGPU_VULKAN_FORMAT_NONE;
+		pt_pass_trace.entries[idx].color_w = cd ? cd->width : 0u;
+		pt_pass_trace.entries[idx].color_h = cd ? cd->height : 0u;
+		pt_pass_trace.entries[idx].depth_fmt = ddesc ? ddesc->format : XGPU_VULKAN_FORMAT_NONE;
+		pt_pass_trace.entries[idx].depth_w = ddesc ? ddesc->width : 0u;
+		pt_pass_trace.entries[idx].depth_h = ddesc ? ddesc->height : 0u;
+		pt_pass_trace.entries[idx].category = category;
+		pt_pass_trace.entries[idx].passes = dp;
+		pt_pass_trace.entries[idx].draws = dd;
+		pt_pass_trace.entries[idx].clears = dc;
+		pt_pass_trace.entries[idx].loads = dl;
+		pt_pass_trace.entries[idx].att_clears = dac;
+	}
+	pt_pass_trace.last = now;
+}
+
+static void pt_pass_trace_end_frame(void)
+{
+	struct xgpu_vulkan_statistics end;
+	uint32_t i;
+
+	if (!pt_pass_trace.active)
+		return;
+	pt_pass_trace_mark("frame_end/present", target_image(stream.back_buffer), NULL, sky.category);
+	xgpu_vulkan_statistics_peek(&end);
+	host_logf(HOST_LOG_INFO,
+		"vulkan: pt_pass_trace frame=%u (primary_mode=%d pt_native=%d): "
+		"passes=%u draws=%u clears=%u loads=%u att_clears=%u "
+		"[opt: deferred_clr=%u discarded_clr=%u sky_clr_fused=%u glass_p3_skip=%u depth_swap=%u prepass_mrt_skip=%u]",
+		pt_pass_trace.frame_count, xgpu_vulkan_lt2_primary_mode(), prepass.pt_native,
+		end.passes - pt_pass_trace.frame_start.passes,
+		end.draws - pt_pass_trace.frame_start.draws,
+		end.clears - pt_pass_trace.frame_start.clears,
+		end.attachment_loads - pt_pass_trace.frame_start.attachment_loads,
+		end.attachment_clears - pt_pass_trace.frame_start.attachment_clears,
+		pt_pass_trace.deferred_clears, pt_pass_trace.discarded_clears,
+		pt_pass_trace.sky_clears_saved, pt_pass_trace.glass_passes_skipped,
+		pt_pass_trace.depth_snap_swaps, pt_pass_trace.prepass_mrt_clears_saved);
+	for (i = 0; i < pt_pass_trace.count; i++)
+	{
+		host_logf(HOST_LOG_INFO,
+			"vulkan: pt_pass_trace [%02u] %-24s color=%-7s(%ux%u) depth=%-5s(%ux%u) cat=%3u "
+			"passes=%u draws=%u clears=%u loads=%u att_clears=%u",
+			i, pt_pass_trace.entries[i].reason,
+			pt_pass_trace_fmt_name(pt_pass_trace.entries[i].color_fmt),
+			pt_pass_trace.entries[i].color_w, pt_pass_trace.entries[i].color_h,
+			pt_pass_trace_fmt_name(pt_pass_trace.entries[i].depth_fmt),
+			pt_pass_trace.entries[i].depth_w, pt_pass_trace.entries[i].depth_h,
+			pt_pass_trace.entries[i].category,
+			pt_pass_trace.entries[i].passes, pt_pass_trace.entries[i].draws,
+			pt_pass_trace.entries[i].clears, pt_pass_trace.entries[i].loads,
+			pt_pass_trace.entries[i].att_clears);
+	}
+	pt_pass_trace.active = 0;
+	pt_pass_trace.done = 1;
+}
 
 /* A depth target's depth copied into another of its size and format, as a
 draw (#1847): one triangle into the copy's depth attachment
@@ -1355,16 +1541,22 @@ static void depth_copy_prepare(void)
 
 /* from's depth into into's (single-sampled, one layer, of one size and
 format: xgpu_vulkan_image_copy_depth's conditions), drawn where it can be,
-else copied; 0 where it is neither */
-static int depth_copy_make(struct xgpu_vulkan_image *from, struct xgpu_vulkan_image *into)
+else copied; 0 where it is neither. clear_stencil=1 also fast-clears into's
+stencil so LOAD_OP_CLEAR replaces LOAD_OP_LOAD on both aspects (0 preserves
+into's stencil, e.g. when copying back into the window's depth target). */
+static int depth_copy_make_ex(struct xgpu_vulkan_image *from, struct xgpu_vulkan_image *into, int clear_stencil)
 {
+	static const float zero[4];
 	const struct xgpu_vulkan_image_description *source = xgpu_vulkan_image_description(from);
 	const struct xgpu_vulkan_image_description *destination = xgpu_vulkan_image_description(into);
 	struct xgpu_vulkan_pipeline_description pipeline;
 	struct xgpu_vulkan_dynamic_state dynamic;
 	struct xgpu_vulkan_draw draw;
+	int32_t whole[1][4];
 	void *uniforms = NULL;
 
+	if (pending_clear.active && pending_clear.has_depth && pending_clear.depth_image == from)
+		pending_clear_flush(0, 1, 0);
 	memset(&draw, 0, sizeof(draw));
 	if (source->format == destination->format && source->format == XGPU_VULKAN_FORMAT_D24S8 &&
 		source->type == XGPU_VULKAN_IMAGE_2D && destination->type == XGPU_VULKAN_IMAGE_2D &&
@@ -1381,8 +1573,9 @@ static int depth_copy_make(struct xgpu_vulkan_image *from, struct xgpu_vulkan_im
 	}
 	memset(uniforms, 0, sizeof(struct depth_copy_uniforms));
 	memset(&dynamic, 0, sizeof(dynamic));
-	dynamic.viewport[2] = dynamic.scissor[2] = (int32_t)destination->width;
-	dynamic.viewport[3] = dynamic.scissor[3] = (int32_t)destination->height;
+	dynamic.viewport[2] = dynamic.scissor[2] = whole[0][2] = (int32_t)destination->width;
+	dynamic.viewport[3] = dynamic.scissor[3] = whole[0][3] = (int32_t)destination->height;
+	whole[0][0] = whole[0][1] = 0;
 	dynamic.depth_range[1] = 1.0f;
 	draw.dynamic = &dynamic;
 	draw.textures[0].image = from;
@@ -1397,12 +1590,23 @@ static int depth_copy_make(struct xgpu_vulkan_image *from, struct xgpu_vulkan_im
 	/* (HALO_VULKAN_DRAW_TIMES: its own kind) */
 	draw.kind[0] = 0xfb;
 	coalesced_draw_flush();
+	if (pt_pass_trace.active)
+		pt_pass_trace_mark("pre_depth_copy", stream.bound_color, stream.bound_depth, sky.category);
 	stream.bound_mode = -1;
 	xgpu_vulkan_set_target_views(NULL, into, 0, 1);
+	xgpu_vulkan_clear((const int32_t (*)[4])whole, 1,
+		XGPU_VULKAN_CLEAR_DEPTH | (clear_stencil ? XGPU_VULKAN_CLEAR_STENCIL : 0u), zero, 1.0f, 0);
 	xgpu_vulkan_draw(&draw);
+	if (pt_pass_trace.active)
+		pt_pass_trace_mark("depth_copy_make", NULL, into, sky.category);
 	/* (the stream's targets again, for what follows) */
 	targets_bind();
 	return 1;
+}
+
+static int depth_copy_make(struct xgpu_vulkan_image *from, struct xgpu_vulkan_image *into)
+{
+	return depth_copy_make_ex(from, into, 1);
 }
 
 /* the depth image Pass 1 renders into: the window's depth directly when
@@ -1424,7 +1628,9 @@ static struct xgpu_vulkan_image *prepass_image(struct xgpu_vulkan_image *image, 
 
 /* lazy depth snapshot for lt2_motion_resolve.frag when prepass.direct_depth is
 active: before any post-prepass draw or depth clear mutates material.walk_depth,
-copy depth->image into prepass.depth once so prepass_depth stays intact */
+copy depth->image into prepass.depth once so prepass_depth stays intact.
+When target_depth_sampled() already holds an exact copy of prepass depth in
+depth->depth_copy, swap pointers with zero render passes, copies, or loads. */
 static void prepass_motion_depth_snapshot(void)
 {
 	struct stream_target *depth;
@@ -1433,16 +1639,57 @@ static void prepass_motion_depth_snapshot(void)
 	if (!prepass.direct_depth || prepass.motion_depth_snapshotted || !motion.on ||
 		stream.preparing || !material.walk_depth || stream.depth != material.walk_depth)
 		return;
+	if (!material.models_motion_skipped && !material.models_seen)
+		return;
 	depth = target_get(stream.depth);
 	if (!depth || !depth->image || depth->image != material.walk_depth_image)
 		return;
 	desc = xgpu_vulkan_image_description(depth->image);
 	if (!desc)
 		return;
-	prepass.depth = prepass_image(prepass.depth, XGPU_VULKAN_FORMAT_D24S8, desc->width, desc->height, 0);
+	/* Zero-copy reuse when depth->depth_copy already captured this exact prepass depth */
+	if (depth->depth_copy && depth->depth_copied_from == depth->image &&
+		depth->depth_copied == depth->depth_writes && depth->depth_writes == prepass.end_depth_writes)
+	{
+		const struct xgpu_vulkan_image_description *copy_desc = xgpu_vulkan_image_description(depth->depth_copy);
+		const struct xgpu_vulkan_image_description *prev_desc = prepass.depth ?
+			xgpu_vulkan_image_description(prepass.depth) : NULL;
+
+		if (copy_desc && copy_desc->format == XGPU_VULKAN_FORMAT_D24S8 &&
+			copy_desc->width == desc->width && copy_desc->height == desc->height &&
+			copy_desc->samples <= 1 && copy_desc->depth_or_layers <= 1 &&
+			(!prev_desc || !memcmp(prev_desc, copy_desc, sizeof(*copy_desc))))
+		{
+			struct xgpu_vulkan_image *reused = depth->depth_copy;
+
+			depth->depth_copy = prepass.depth;
+			prepass.depth = reused;
+			depth->depth_copied_from = NULL;
+			depth->stencil_copy = NULL;
+			prepass.motion_depth_snapshotted = 1;
+			pt_pass_trace.depth_snap_swaps++;
+			return;
+		}
+	}
+	/* Allocate prepass.depth with target_image_make() (same USAGE_COPIED description
+	   as depth->depth_copy) so subsequent frames can zero-copy swap without recreating. */
+	if (prepass.depth)
+	{
+		const struct xgpu_vulkan_image_description *pd = xgpu_vulkan_image_description(prepass.depth);
+
+		if (!pd || pd->format != XGPU_VULKAN_FORMAT_D24S8 || pd->width != desc->width ||
+			pd->height != desc->height || pd->samples > 1 || pd->depth_or_layers > 1 ||
+			!(pd->usage & XGPU_VULKAN_USAGE_COPIED))
+		{
+			xgpu_vulkan_image_destroy(prepass.depth);
+			prepass.depth = NULL;
+		}
+	}
+	if (!prepass.depth)
+		prepass.depth = target_image_make(depth, 0);
 	if (!prepass.depth)
 		return;
-	if (depth_copy_make(depth->image, prepass.depth))
+	if (depth_copy_make_ex(depth->image, prepass.depth, 1))
 		prepass.motion_depth_snapshotted = 1;
 }
 
@@ -1534,9 +1781,17 @@ static int depth_upsample_make(struct xgpu_vulkan_image *from, struct xgpu_vulka
 	draw.writes_depth = 1;
 	draw.kind[0] = 0xfb;
 	coalesced_draw_flush();
+	if (pt_pass_trace.active)
+		pt_pass_trace_mark("pre_depth_upsample", stream.bound_color, stream.bound_depth, sky.category);
 	stream.bound_mode = -1;
 	xgpu_vulkan_set_target_views(NULL, into, 0, 1);
-	xgpu_vulkan_clear((const int32_t (*)[4])clear_rect, 1, XGPU_VULKAN_CLEAR_STENCIL, zero, 1.0f, 0);
+	{
+		int whole_dst = dst_rect[0] <= 0 && dst_rect[1] <= 0 &&
+			dst_rect[2] >= (int32_t)destination->width && dst_rect[3] >= (int32_t)destination->height;
+
+		xgpu_vulkan_clear((const int32_t (*)[4])clear_rect, 1,
+			XGPU_VULKAN_CLEAR_STENCIL | (whole_dst ? XGPU_VULKAN_CLEAR_DEPTH : 0u), zero, 1.0f, 0);
+	}
 	draw.pipeline = depth_pipe;
 	draw.uniforms = depth_range;
 	xgpu_vulkan_draw(&draw);
@@ -1548,6 +1803,8 @@ static int depth_upsample_make(struct xgpu_vulkan_image *from, struct xgpu_vulka
 		draw.uniforms = stencil_range;
 		xgpu_vulkan_draw(&draw);
 	}
+	if (pt_pass_trace.active)
+		pt_pass_trace_mark("depth_upsample_make", NULL, into, sky.category);
 	targets_bind();
 	return 1;
 }
@@ -1647,6 +1904,23 @@ static void target_forget(uint32_t number)
 
 	if (!target)
 		return;
+	if (pending_clear.active)
+	{
+		if (pending_clear.color_id == number || pending_clear.color_image == target->image)
+		{
+			pending_clear.has_color = 0;
+			pending_clear.color_id = 0;
+			pending_clear.color_image = NULL;
+		}
+		if (pending_clear.depth_id == number || pending_clear.depth_image == target->image)
+		{
+			pending_clear.has_depth = 0;
+			pending_clear.depth_id = 0;
+			pending_clear.depth_image = NULL;
+		}
+		if (!pending_clear.has_color && !pending_clear.has_depth)
+			pending_clear.active = 0;
+	}
 	if (motion.drawn_target_image == target->image)
 	{
 		motion.drawn_target_image = NULL;
@@ -1921,6 +2195,8 @@ static void stream_target_multisample(void *context, const struct xgpu_stream_ta
 		return;
 	glass_batch_flush();
 	coalesced_draw_flush();
+	if (pending_clear.active && (pending_clear.color_id == record->target || pending_clear.depth_id == record->target))
+		pending_clear_flush(1, 1, 0);
 	stream.bound_mode = -1;
 	/* (its pixels resolved first; the new attachment's are cleared: the
 	front end changes it between frames, which clear the screen's targets
@@ -1937,6 +2213,8 @@ static void stream_target_resolve(void *context, uint32_t number)
 	(void)context;
 	glass_batch_flush();
 	coalesced_draw_flush();
+	if (pending_clear.active && (pending_clear.color_id == number || pending_clear.depth_id == number))
+		pending_clear_flush(1, 1, 0);
 	/* (debug.pass_times: display.anti_aliasing's MSAA, its resolve where
 	it is no part of the pass before it) */
 	xgpu_vulkan_pass_owner(PASS_OWNER_MSAA_RESOLVE);
@@ -2091,6 +2369,8 @@ static void targets_bind(void)
 		stream.bound_views != stream.views)
 	{
 		coalesced_draw_flush();
+		if (pt_pass_trace.active)
+			pt_pass_trace_mark("targets_switch", stream.bound_color, stream.bound_depth, sky.category);
 		stream.bound_mode = 0;
 		stream.bound_color = color_image;
 		stream.bound_depth = depth_image;
@@ -2098,6 +2378,71 @@ static void targets_bind(void)
 		stream.bound_views = stream.views;
 	}
 	xgpu_vulkan_set_target_views(color_image, depth_image, stream.base, stream.views);
+}
+
+static int pt_primary_active(void);
+
+static void pending_clear_flush(int do_color, int do_depth, int on_current_targets)
+{
+	int flush_color, flush_depth;
+	struct xgpu_vulkan_image *color_img, *depth_img;
+	uint32_t parts;
+	int32_t whole[1][4];
+	float color_val[4];
+	float depth_val;
+	uint32_t stencil_val;
+
+	if (!pending_clear.active)
+		return;
+	flush_color = do_color && pending_clear.has_color;
+	flush_depth = do_depth && pending_clear.has_depth;
+	if (!flush_color && !flush_depth)
+		return;
+	color_img = flush_color && target_image(pending_clear.color_id) == pending_clear.color_image ?
+		pending_clear.color_image : NULL;
+	depth_img = flush_depth && target_image(pending_clear.depth_id) == pending_clear.depth_image ?
+		pending_clear.depth_image : NULL;
+	parts = (color_img ? (XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS) : 0u) |
+		(depth_img ? (XGPU_VULKAN_CLEAR_DEPTH | XGPU_VULKAN_CLEAR_STENCIL) : 0u);
+	whole[0][0] = whole[0][1] = 0;
+	whole[0][2] = (int32_t)pending_clear.width;
+	whole[0][3] = (int32_t)pending_clear.height;
+	memcpy(color_val, pending_clear.color, sizeof(color_val));
+	depth_val = pending_clear.depth;
+	stencil_val = pending_clear.stencil;
+	if (flush_color)
+	{
+		pending_clear.has_color = 0;
+		pending_clear.color_id = 0;
+		pending_clear.color_image = NULL;
+	}
+	if (flush_depth)
+	{
+		pending_clear.has_depth = 0;
+		pending_clear.depth_id = 0;
+		pending_clear.depth_image = NULL;
+	}
+	if (!pending_clear.has_color && !pending_clear.has_depth)
+		pending_clear.active = 0;
+	if (!parts)
+		return;
+	if (on_current_targets)
+	{
+		xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, parts, color_val, depth_val, stencil_val);
+		if (pt_pass_trace.active)
+			pt_pass_trace_mark("pending_clear_fused", color_img, depth_img, sky.category);
+		return;
+	}
+	coalesced_draw_flush();
+	if (pt_pass_trace.active)
+		pt_pass_trace_mark("pre_pending_clear", stream.bound_color, stream.bound_depth, sky.category);
+	stream.bound_mode = -1;
+	xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
+	xgpu_vulkan_set_target_views(color_img, depth_img, 0, 1);
+	xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, parts, color_val, depth_val, stencil_val);
+	if (pt_pass_trace.active)
+		pt_pass_trace_mark("pending_clear_flush", color_img, depth_img, sky.category);
+	targets_bind();
 }
 
 static void prepass_prepare(void);
@@ -2229,6 +2574,8 @@ static void stream_clear(void *context, const struct xgpu_stream_clear *record)
 	}
 	glass_batch_flush();
 	coalesced_draw_flush();
+	if (pending_clear.active)
+		pending_clear_flush(1, 1, 0);
 	if (material.pt_deferred && (parts & (XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_DEPTH)))
 		pt_deferred_flush();
 	/* (the first-person weapon's marks cleared: its pixels the world's) */
@@ -2277,6 +2624,42 @@ static void stream_clear(void *context, const struct xgpu_stream_clear *record)
 			}
 		}
 	}
+	/* In Mode 2 VisBuf PT, defer the full-target window-begin clear (COLOR+DEPTH+STENCIL):
+	   XGPU_WORLD_AO_PREPASS_BEGIN clears depth+stencil next (absorbing has_depth), a
+	   non-atmo sky draw fuses color LOAD_OP_CLEAR into its pass, and physical-sky PT
+	   compose overwrites 100% of color (discarding has_color completely). */
+	if (!stream.preparing && pt_primary_active() && xgpu_vulkan_lt2_primary_mode() == 2 &&
+		stream.samples <= 1 && stream.views <= 1 && stream.base == 0 && stream.hud_group < 0 &&
+		parts == (XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS |
+			XGPU_VULKAN_CLEAR_DEPTH | XGPU_VULKAN_CLEAR_STENCIL) &&
+		record->count == 1)
+	{
+		struct stream_target *color = target_get(stream.color), *depth = target_get(stream.depth);
+		const int32_t *r = record->rectangles[0];
+
+		if (color && !color->depth && color->image && !color->multisampled && !color->borrowed && color->layers <= 1 &&
+			depth && depth->depth && depth->image && !depth->multisampled && !depth->borrowed && depth->layers <= 1 &&
+			color->width == depth->width && color->height == depth->height &&
+			r[0] <= 0 && r[1] <= 0 &&
+			(int64_t)r[0] + r[2] >= (int64_t)color->width &&
+			(int64_t)r[1] + r[3] >= (int64_t)color->height)
+		{
+			pending_clear.active = 1;
+			pending_clear.has_color = 1;
+			pending_clear.has_depth = 1;
+			pending_clear.color_id = stream.color;
+			pending_clear.depth_id = stream.depth;
+			pending_clear.color_image = color->image;
+			pending_clear.depth_image = depth->image;
+			pending_clear.width = color->width;
+			pending_clear.height = color->height;
+			memcpy(pending_clear.color, record->color, sizeof(pending_clear.color));
+			pending_clear.depth = record->depth;
+			pending_clear.stencil = record->stencil;
+			pt_pass_trace.deferred_clears++;
+			return;
+		}
+	}
 	targets_bind();
 	/* Preparation clears nothing: the enumeration's frame is not seen, and
 	its draws are not drawn, so its clears were its only GPU work, each a
@@ -2292,6 +2675,8 @@ static void stream_clear(void *context, const struct xgpu_stream_clear *record)
 	before = xgpu_vulkan_pipeline_count();
 	xgpu_vulkan_clear((const int32_t (*)[4])record->rectangles, record->count, parts, record->color, record->depth,
 		record->stencil);
+	if (pt_pass_trace.active)
+		pt_pass_trace_mark("stream_clear", stream.bound_color, stream.bound_depth, sky.category);
 	if (!stream.preparing && stream.prepared && xgpu_vulkan_pipeline_count() != before)
 	{
 		stream.pipeline_misses++;
@@ -2317,6 +2702,23 @@ static void stream_clear_target(void *context, const struct xgpu_stream_clear_ta
 		return;
 	glass_batch_flush();
 	coalesced_draw_flush();
+	if (pending_clear.active && (pending_clear.color_id == record->target || pending_clear.depth_id == record->target))
+	{
+		if (pending_clear.color_id == record->target)
+		{
+			pending_clear.has_color = 0;
+			pending_clear.color_id = 0;
+			pending_clear.color_image = NULL;
+		}
+		if (pending_clear.depth_id == record->target)
+		{
+			pending_clear.has_depth = 0;
+			pending_clear.depth_id = 0;
+			pending_clear.depth_image = NULL;
+		}
+		if (!pending_clear.has_color && !pending_clear.has_depth)
+			pending_clear.active = 0;
+	}
 	target->written++;
 	target->pt_linear = 0;
 	/* (not while preparing, as stream_clear) */
@@ -2329,6 +2731,8 @@ static void stream_clear_target(void *context, const struct xgpu_stream_clear_ta
 	xgpu_vulkan_set_targets(target->image, NULL, 0);
 	xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS, record->color,
 		1.0f, 0);
+	if (pt_pass_trace.active)
+		pt_pass_trace_mark("stream_clear_target", target->image, NULL, sky.category);
 	targets_bind();
 }
 
@@ -2339,6 +2743,8 @@ static int stream_read_target(void *context, const struct xgpu_stream_read_targe
 	(void)context;
 	glass_batch_flush();
 	coalesced_draw_flush();
+	if (pending_clear.active && pending_clear.color_id == record->target)
+		pending_clear_flush(1, 0, 0);
 	if (!target || target->depth || !record->pixels || (uint64_t)target->width * target->height * 4 > record->size)
 		return 0;
 	/* (debug.screenshot_halves: the half floats as they are) */
@@ -2372,6 +2778,8 @@ static int stream_read_target_halves(void *context, uint32_t number, uint32_t wi
 	(void)context;
 	glass_batch_flush();
 	coalesced_draw_flush();
+	if (pending_clear.active && pending_clear.color_id == number)
+		pending_clear_flush(1, 0, 0);
 	*halves = NULL;
 	if (!target || target->depth || target->width != width || target->height != height)
 		return 0;
@@ -2409,6 +2817,8 @@ static struct host_render_later_pixels *stream_read_target_later(void *context, 
 	(void)context;
 	glass_batch_flush();
 	coalesced_draw_flush();
+	if (pending_clear.active && pending_clear.color_id == number)
+		pending_clear_flush(1, 0, 0);
 	if (!target || target->depth || target->width != width || target->height != height ||
 		!(later = calloc(1, sizeof(*later))))
 	{
@@ -3147,7 +3557,7 @@ static void lt_light_report(const struct xgpu_pixel_program *pixel, uint64_t has
 static int pipeline_shaders(struct stream_pipeline *entry, const struct xgpu_stream_pipeline_define *definition,
 	const struct variant *variant)
 {
-	static const struct nv2a_vertex_lighting environment = { XGPU_ENVIRONMENT_LIGHTING };
+	static const struct nv2a_vertex_lighting environment = { .lights = XGPU_ENVIRONMENT_LIGHTING };
 	const struct xgpu_stream_pipeline_key *key = &definition->key;
 	uint64_t hash = key->vertex_program[0] | ((uint64_t)key->vertex_program[1] << 32);
 	struct program_entry *program_record, *lighting_record;
@@ -5472,11 +5882,23 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	}
 	if (material.drawing)
 		material.recorded = ((unsigned)material.flags & MATERIAL_FLAG_INPUTS) ? 3 : 1;
+	if (pending_clear.active && !stream.preparing)
+	{
+		int hit_c, hit_d;
+
+		if (stream.bound_mode < 0)
+			targets_bind();
+		hit_c = pending_clear.has_color && stream.bound_color == pending_clear.color_image;
+		hit_d = pending_clear.has_depth && stream.bound_depth == pending_clear.depth_image;
+		if (hit_c || hit_d)
+		{
+			coalesced_draw_flush();
+			pending_clear_flush(hit_c, hit_d, 1);
+		}
+	}
 	{
 		int coalescable = draw_coalesce_enabled() && !ids_target &&
 			!stream.definition->key.immediate &&
-			!stream.definition->pixel_program.alpha_test &&
-			!stream.definition->pixel_program.coverage_alpha &&
 			!entry->effect && !refraction_drawn(entry) && !sky_planet &&
 			!draw.reads_color && !draw.stores_color &&
 			!split && !first_person &&
@@ -6208,6 +6630,7 @@ static void decal_compose_again(void);
 static int decal_draw(const struct draw_input *input);
 static void draw_walk(const struct draw_input *input);
 static void sky_capture(const struct draw_input *input);
+static int sky_capture_would_skip(void);
 static void sky_deferred_begin(void);
 static void sky_deferred_end(void);
 static void decal_run_end(void);
@@ -6221,6 +6644,8 @@ static void sky_deferred_begin(void)
 		return;
 	glass_batch_flush();
 	decal_run_end();
+	if (pt_pass_trace.active)
+		pt_pass_trace_mark("pre_sky_deferred", stream.bound_color, stream.bound_depth, sky.category);
 	if (material.bound)
 	{
 		coalesced_draw_flush();
@@ -6301,27 +6726,13 @@ static int sky_ensure_layers(void)
 		idesc.levels = 1;
 		sky.celestial = xgpu_vulkan_image_create(&idesc);
 		sky.scenery = xgpu_vulkan_image_create(&idesc);
-		sky.layer_cleared_frame = 0;
-	}
-	if (!sky.celestial || !sky.scenery)
-		return 0;
-	if (sky.layer_cleared_frame != sky.frame + 1)
-	{
-		static const float clear_trans[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
-		int32_t whole[1][4] = { { 0, 0, (int32_t)w, (int32_t)h } };
-
-		coalesced_draw_flush();
-		stream.bound_mode = -1;
-		xgpu_vulkan_set_target_views(sky.celestial, NULL, 0, 1);
-		xgpu_vulkan_clear((const int32_t (*)[4])whole, 1,
-			XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS, clear_trans, 1.0f, 0);
-		xgpu_vulkan_set_target_views(sky.scenery, NULL, 0, 1);
-		xgpu_vulkan_clear((const int32_t (*)[4])whole, 1,
-			XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS, clear_trans, 1.0f, 0);
-		sky.layer_cleared_frame = sky.frame + 1;
+		sky.celestial_cleared_frame = 0;
+		sky.scenery_cleared_frame = 0;
 		sky.layer_has_celestial = 0;
 		sky.layer_has_scenery = 0;
 	}
+	if (!sky.celestial || !sky.scenery)
+		return 0;
 	return 1;
 }
 
@@ -6330,6 +6741,10 @@ static void sky_deferred_end(void)
 	if (!sky.deferred)
 		return;
 	coalesced_draw_flush();
+	if (pt_pass_trace.active)
+		pt_pass_trace_mark(sky.layer_target == sky.celestial ? "sky_layer_celestial" :
+			sky.layer_target == sky.scenery ? "sky_layer_scenery" : "sky_deferred",
+			stream.bound_color, stream.bound_depth, sky.category);
 	if (sky.layer_target)
 	{
 		xgpu_vulkan_lt_sky_atmo_set_layers(sky.celestial, sky.scenery,
@@ -6364,6 +6779,8 @@ static void draw_input(const struct draw_input *input)
 				(role == SKY_PART_ROLE_STARS && xgpu_vulkan_lt_sky_atmo_night_factor() < 0.22f))
 				return;
 		}
+		if (!stream.preparing && sky_capture_would_skip())
+			return;
 		glass_batch_flush();
 		decal_run_end();
 		sky_capture(input);
@@ -6385,14 +6802,37 @@ static void draw_input(const struct draw_input *input)
 				return;
 			if (sky_ensure_layers())
 			{
-				sky.layer_target = (role == SKY_PART_ROLE_CELESTIAL || role == SKY_PART_ROLE_STARS) ?
-					sky.celestial : sky.scenery;
+				int is_celestial = (role == SKY_PART_ROLE_CELESTIAL || role == SKY_PART_ROLE_STARS);
+				struct xgpu_vulkan_image *want_layer = is_celestial ? sky.celestial : sky.scenery;
+				unsigned long *cleared_frame = is_celestial ?
+					&sky.celestial_cleared_frame : &sky.scenery_cleared_frame;
+
 				if (!sky.deferred)
 					sky_deferred_begin();
-				else
-					targets_bind();
+				if (pt_pass_trace.active && sky.layer_target && sky.layer_target != want_layer)
+					pt_pass_trace_mark(sky.layer_target == sky.celestial ?
+						"sky_layer_celestial" : "sky_layer_scenery",
+						stream.bound_color, stream.bound_depth, sky.category);
+				sky.layer_target = want_layer;
+				targets_bind();
+				/* Lazy per-layer clear on the already-bound (layer, depth) targets so
+				   LOAD_OP_CLEAR fuses directly into the sky draw pass (saves 2 empty
+				   clear passes + 2 4K RGBA16F loads/frame, and skips unused layers). */
+				if (*cleared_frame != sky.frame + 1)
+				{
+					static const float clear_trans[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+					const struct xgpu_vulkan_image_description *ldesc =
+						xgpu_vulkan_image_description(want_layer);
+					int32_t whole[1][4] = { { 0, 0, (int32_t)ldesc->width, (int32_t)ldesc->height } };
+
+					xgpu_vulkan_clear((const int32_t (*)[4])whole, 1,
+						XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS,
+						clear_trans, 1.0f, 0);
+					*cleared_frame = sky.frame + 1;
+					pt_pass_trace.sky_clears_saved++;
+				}
 				(void)draw_pipeline(input, 0);
-				if (sky.layer_target == sky.celestial)
+				if (is_celestial)
 					sky.layer_has_celestial = 1;
 				else
 					sky.layer_has_scenery = 1;
@@ -6877,9 +7317,39 @@ static struct xgpu_vulkan_image *glass_fallback(uint32_t kind)
 	return glass.cube_ratio;
 }
 
+/* When xgpu_vulkan_lt2_reflect_glass_own_rects() composites shader_transparent_glass's
+   Fresnel reflection directly onto color in place and returns a 1x1 zero image, a pure
+   additive RGB-only no-depth/stencil-write reflection draw adds (0,0,0) — a mathematical
+   no-op. Skipping it avoids reopening a (color, depth) render pass and 3x 4K loads. */
+static int glass_own_forward_is_noop(const struct xgpu_stream_pipeline_define *definition)
+{
+	static int refl_view = -1;
+	const struct xgpu_stream_pipeline_key *key;
+
+	if (!definition || debug_switch("HALO_RT_REFLECTIONS_VIEW", &refl_view))
+		return 0;
+	key = &definition->key;
+	if (!key->blend || key->blend_operation != XGPU_BLEND_ADD ||
+		key->blend_destination != XGPU_BLEND_ONE)
+		return 0;
+	if ((key->color_mask & 8u) != 0u)
+		return 0;
+	if (key->depth_test && key->depth_write)
+		return 0;
+	if (key->stencil_test && key->stencil_write_mask &&
+		(key->stencil_fail != XGPU_STENCIL_KEEP || key->stencil_depth_fail != XGPU_STENCIL_KEEP ||
+		key->stencil_pass != XGPU_STENCIL_KEEP))
+		return 0;
+	if (motion_writer(definition))
+		return 0;
+	return 1;
+}
+
 /* A glass draw reads the reflection traced from its layer. When the current
-view has no such result, its original cube supplies the reflection. */
-static void glass_trace(const struct draw_input *input)
+view has no such result, its original cube supplies the reflection. Returns 1
+when glass's own reflection was already composited in place and the caller's
+forward additive draw is a mathematical no-op. */
+static int glass_trace(const struct draw_input *input)
 {
 	struct stream_target *depth;
 	struct xgpu_vulkan_image *color;
@@ -6887,15 +7357,17 @@ static void glass_trace(const struct draw_input *input)
 	static const float zero[4];
 	int32_t whole[1][4], rectangle[4], viewport[4];
 	uint32_t kind;
-	int axis;
+	int axis, own_glass_done = 0;
 
 	if (!glass_draw())
-		return;
+		return 0;
 	if (stream.preparing)
 	{
 		(void)glass_layer_draw(input);
-		return;
+		return 0;
 	}
+	if (pending_clear.active)
+		pending_clear_flush(1, 1, 0);
 	kind = XGPU_RT_REFLECTION_OF(stream.definition->key.pixel.texture_modes);
 	color = target_image(stream.color);
 	depth = target_get(stream.depth);
@@ -6903,7 +7375,7 @@ static void glass_trace(const struct draw_input *input)
 		!xgpu_vulkan_lt2_reflect_glass_ready())
 	{
 		xgpu_vulkan_lt_glass_set(glass_fallback(kind));
-		return;
+		return 0;
 	}
 	size = xgpu_vulkan_image_description(color);
 	whole[0][0] = whole[0][1] = 0;
@@ -6918,7 +7390,7 @@ static void glass_trace(const struct draw_input *input)
 	if (!glass.layer)
 	{
 		xgpu_vulkan_lt_glass_set(glass_fallback(kind));
-		return;
+		return 0;
 	}
 	xgpu_vulkan_lt_glass_set(NULL);
 	/* (the pass's window corners, within the window) */
@@ -6957,6 +7429,8 @@ static void glass_trace(const struct draw_input *input)
 		if (rectangle[2] > rectangle[0] && rectangle[3] > rectangle[1])
 		{
 			coalesced_draw_flush();
+			if (pt_pass_trace.active)
+				pt_pass_trace_mark("pre_glass_trace", stream.bound_color, stream.bound_depth, sky.category);
 			stream.bound_mode = -1;
 			xgpu_vulkan_set_target_views(glass.layer, depth->image, 0, 1);
 			/* (cleared whole once a submission: after, lt2's kernel clears each
@@ -6981,6 +7455,8 @@ static void glass_trace(const struct draw_input *input)
 						size->samples <= 1 && size->depth_or_layers <= 1 ? traced_screen(size) : NULL);
 
 				coalesced_draw_flush();
+				if (pt_pass_trace.active)
+					pt_pass_trace_mark("glass_trace_layer", glass.layer, depth->image, sky.category);
 
 				/* (glass's own (shader_transparent_glass): its reflection by
 				glass's Fresnel added to the window here, the draw's own then
@@ -6999,8 +7475,12 @@ static void glass_trace(const struct draw_input *input)
 						xgpu_vulkan_image_copy_rectangle(color, 0, screen, rectangle);
 					light = xgpu_vulkan_lt2_reflect_glass_own_rects(glass.layer, (const int32_t (*)[4])one, 1u,
 						viewport, screen);
-					if (light && !can_in_place)
-						xgpu_vulkan_image_copy_rectangle(screen, 0, color, rectangle);
+					if (light)
+					{
+						own_glass_done = 1;
+						if (!can_in_place)
+							xgpu_vulkan_image_copy_rectangle(screen, 0, color, rectangle);
+					}
 					refraction.copied_from = NULL;
 				}
 				else if (screen && water_under)
@@ -7033,7 +7513,16 @@ static void glass_trace(const struct draw_input *input)
 		}
 		xgpu_vulkan_lt_glass_set(light ? light : glass_fallback(kind));
 	}
+	if (own_glass_done && glass_own_forward_is_noop(stream.definition))
+	{
+		if (target_get(stream.color))
+			target_get(stream.color)->written++;
+		stream.bound_mode = -1;
+		pt_pass_trace.glass_passes_skipped++;
+		return 1;
+	}
 	targets_bind();
+	return 0;
 }
 
 /* ---------- batched single-pass frosted-glass & Covenant shield reflections
@@ -7307,11 +7796,13 @@ static void glass_batch_flush(void)
 	struct glass_batch_saved *saved = glass_batch.saved;
 	static const float zero[4];
 	int32_t whole[1][4], batch_rect[4], batch_viewport[4];
-	int keeps_clean, any_layer = 0;
+	int keeps_clean, any_layer = 0, own_glass_done = 0;
 	uint32_t i;
 
 	if (!count)
 		return;
+	if (pending_clear.active)
+		pending_clear_flush(1, 1, 0);
 	glass_batch.count = 0;
 	memcpy(batch_rect, glass_batch.rect, sizeof(batch_rect));
 	memcpy(batch_viewport, glass_batch.viewport, sizeof(batch_viewport));
@@ -7365,6 +7856,8 @@ static void glass_batch_flush(void)
 	if (glass.layer && batch_rect[2] > batch_rect[0] && batch_rect[3] > batch_rect[1])
 	{
 		coalesced_draw_flush();
+		if (pt_pass_trace.active)
+			pt_pass_trace_mark("pre_glass_batch", stream.bound_color, stream.bound_depth, sky.category);
 		stream.bound_mode = 3;
 		stream.bound_color = glass.layer;
 		stream.bound_depth = depth_image;
@@ -7392,6 +7885,8 @@ static void glass_batch_flush(void)
 			}
 		}
 		coalesced_draw_flush();
+		if (pt_pass_trace.active)
+			pt_pass_trace_mark("glass_batch_p1", glass.layer, depth_image, glass_batch.category);
 
 		/* Phase 2: ONE single LT2 reflection section over disjoint cluster rects (or union batch_rect). */
 		if (any_layer)
@@ -7432,10 +7927,14 @@ static void glass_batch_flush(void)
 				}
 				light = xgpu_vulkan_lt2_reflect_glass_own_rects(glass.layer, (const int32_t (*)[4])clusters,
 					rect_count, batch_viewport, screen);
-				if (light && !can_in_place)
+				if (light)
 				{
-					for (c = 0; c < rect_count; c++)
-						xgpu_vulkan_image_copy_rectangle(screen, 0, color, clusters[c]);
+					own_glass_done = 1;
+					if (!can_in_place)
+					{
+						for (c = 0; c < rect_count; c++)
+							xgpu_vulkan_image_copy_rectangle(screen, 0, color, clusters[c]);
+					}
 				}
 				refraction.copied_from = NULL;
 			}
@@ -7449,20 +7948,51 @@ static void glass_batch_flush(void)
 		glass.clean_serial = xgpu_vulkan_serial();
 	}
 
-	/* Phase 3: rebind (color, depth) ONCE, bind glass_set, record all N forward
-	draw_pipeline() calls in ONE single render pass. */
+	/* Phase 3: rebind (color, depth) ONCE, bind glass_set, record non-noop forward
+	draw_pipeline() calls in ONE single render pass. When Phase 2 already composited
+	all XGPU_RT_REFLECTION_GLASS panes in place and no interleaved diffuse draws remain,
+	skip Phase 3 entirely (saves 1 full render pass + 3x 4K attachment loads). */
 	xgpu_vulkan_lt_glass_set(light ? light : glass_fallback(kind));
-	stream.bound_mode = -1;
-	targets_bind();
-	for (i = 0; i < count; i++)
 	{
-		struct draw_input input;
+		uint32_t phase3_draws = 0;
 
-		glass_batch_apply(&glass_batch.entries[i], i ? &glass_batch.entries[i - 1] : NULL);
-		glass_batch_make_input(&glass_batch.entries[i], &input);
-		(void)draw_pipeline(&input, 0);
+		for (i = 0; i < count; i++)
+		{
+			if (own_glass_done && glass_batch.entries[i].is_glass &&
+				glass_own_forward_is_noop(glass_batch.entries[i].definition))
+				continue;
+			phase3_draws++;
+		}
+		if (phase3_draws == 0)
+		{
+			if (target_get(glass_batch.color_id))
+				target_get(glass_batch.color_id)->written++;
+			stream.bound_mode = -1;
+			pt_pass_trace.glass_passes_skipped++;
+		}
+		else
+		{
+			const struct glass_batch_entry *prev_applied = NULL;
+
+			stream.bound_mode = -1;
+			targets_bind();
+			for (i = 0; i < count; i++)
+			{
+				struct draw_input input;
+
+				if (own_glass_done && glass_batch.entries[i].is_glass &&
+					glass_own_forward_is_noop(glass_batch.entries[i].definition))
+					continue;
+				glass_batch_apply(&glass_batch.entries[i], prev_applied);
+				prev_applied = &glass_batch.entries[i];
+				glass_batch_make_input(&glass_batch.entries[i], &input);
+				(void)draw_pipeline(&input, 0);
+			}
+			coalesced_draw_flush();
+			if (pt_pass_trace.active)
+				pt_pass_trace_mark("glass_batch_p3", color, depth_image, glass_batch.category);
+		}
 	}
-	coalesced_draw_flush();
 
 	/* Restore stream's exact pre-flush state so subsequent draws never see stale state. */
 	stream.pipeline_id = saved->pipeline_id;
@@ -7913,6 +8443,8 @@ static void traced_glass(void)
 		if (rectangle[2] <= rectangle[0] || rectangle[3] <= rectangle[1])
 			return;
 		coalesced_draw_flush();
+		if (pending_clear.active && pending_clear.color_image == color)
+			pending_clear_flush(1, 0, 0);
 		if (xgpu_vulkan_dlss_rr_linear_pending())
 			xgpu_vulkan_dlss_rr_flush_linear(color);
 		if (!can_in_place)
@@ -8306,11 +8838,15 @@ static int decal_draw(const struct draw_input *input)
 		int32_t whole[1][4] = { { 0, 0, (int32_t)prepass.width, (int32_t)prepass.height } };
 
 		coalesced_draw_flush();
+		if (pt_pass_trace.active)
+			pt_pass_trace_mark("pre_decal_clear", stream.bound_color, stream.bound_depth, sky.category);
 		stream.bound_mode = -1;
 		xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
 		xgpu_vulkan_set_target_views(decal.light, NULL, 0, 1);
 		xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR |
 			XGPU_VULKAN_CLEAR_CHANNELS, zero, 1.0f, 0);
+		if (pt_pass_trace.active)
+			pt_pass_trace_mark("decal_light_clear", decal.light, NULL, sky.category);
 		decal.cleared = 1;
 	}
 	if (stream.bound_mode != 2 || stream.bound_color != material.targets[0] || stream.bound_depth != depth->image)
@@ -8364,7 +8900,11 @@ static int decal_draw(const struct draw_input *input)
 static void decal_run_end(void)
 {
 	if (decal.run)
+	{
+		if (pt_pass_trace.active)
+			pt_pass_trace_mark("decal_run_draw", material.targets[0], decal.depth, sky.category);
 		targets_bind();
+	}
 }
 
 /* the compose drawn again at the decals' pixels, into the window it drew,
@@ -8381,6 +8921,8 @@ static void decal_compose_again(void)
 		1))
 		xgpu_vulkan_fail("deferred decals: the compose not drawn again at their pixels");
 	xgpu_vulkan_pass_owner(NULL);
+	if (pt_pass_trace.active)
+		pt_pass_trace_mark("decal_compose_again", decal.color, NULL, sky.category);
 	targets_bind();
 }
 
@@ -8487,6 +9029,23 @@ static int sky_face_views(const float game[4][4], float faces[6][4][4], float ba
 	return 1;
 }
 
+static uint64_t sky_pt_cap_gen, sky_pt_cap_frame = UINT64_MAX;
+
+static int sky_capture_would_skip(void)
+{
+	if (!xgpu_vulkan_lt_mode())
+		return 1;
+	if (xgpu_vulkan_pt_sources_only() && xgpu_vulkan_lt_sky_image())
+	{
+		uint64_t gen = xgpu_vulkan_lt2_bake_lamps_generation();
+
+		if (gen == sky_pt_cap_gen && sky.frame != sky_pt_cap_frame &&
+			(xgpu_vulkan_lt_sky_atmo_active() || (sky.frame & 127u) != 0u))
+			return 1;
+	}
+	return 0;
+}
+
 /* a draw of the sky, with the light pass: drawn again into the six faces
 of the sky's atlas (the struct sky above). The game's view restored after,
 as its registers were */
@@ -8505,19 +9064,18 @@ static void sky_capture(const struct draw_input *input)
 	/* In pure PT, only water/glass reflections read LT2_IMAGE_SKY (PT uses lt2_sky_tag).
 	When physical sky atmosphere is active, sky_capture() captures only static preserved
 	celestials/scenery (clouds drift live in lt2_sky_atmo_env.comp), so capture once per
-	map/BSP load (gen != pt_sky_gen) and avoid redundant 16-frame 6-face cubemap re-captures
+	map/BSP load (gen != sky_pt_cap_gen) and avoid redundant 6-face cubemap re-captures
 	and table rebuilds mid-playback. */
 	if (xgpu_vulkan_pt_sources_only() && xgpu_vulkan_lt_sky_image())
 	{
-		static uint64_t pt_sky_gen, pt_sky_frame = UINT64_MAX;
 		uint64_t gen = xgpu_vulkan_lt2_bake_lamps_generation();
 
-		if (gen != pt_sky_gen)
+		if (gen != sky_pt_cap_gen)
 		{
-			pt_sky_gen = gen;
-			pt_sky_frame = sky.frame;
+			sky_pt_cap_gen = gen;
+			sky_pt_cap_frame = sky.frame;
 		}
-		else if (sky.frame != pt_sky_frame &&
+		else if (sky.frame != sky_pt_cap_frame &&
 			(xgpu_vulkan_lt_sky_atmo_active() || (sky.frame & 127u) != 0u))
 			return;
 	}
@@ -8598,6 +9156,8 @@ static void sky_capture(const struct draw_input *input)
 	sky.capturing = 0;
 	if (stream.preparing)
 		return;
+	if (pt_pass_trace.active)
+		pt_pass_trace_mark("sky_capture", sky.atlas, sky.depth, sky.category);
 	targets_bind();
 	memcpy(sky.basis, basis, sizeof(sky.basis));
 	xgpu_vulkan_lt_sky_atlas(sky.atlas, (const float (*)[3][3])sky.basis);
@@ -8649,8 +9209,8 @@ static void draw_walk(const struct draw_input *input)
 				return;
 			}
 			glass_batch_flush();
-			glass_trace(input);
-			draw_pipeline(input, 0);
+			if (!glass_trace(input))
+				draw_pipeline(input, 0);
 		}
 		prepass_twin_prepare(input);
 		return;
@@ -9456,6 +10016,8 @@ static void stream_dynamic_lights_halos(void *context, const struct xgpu_stream_
 		color->unresolved = 1;
 	color->written++;
 	coalesced_draw_flush();
+	if (pending_clear.active)
+		pending_clear_flush(1, 1, 0);
 	stream.bound_mode = -1;
 	xgpu_vulkan_set_target_views(color->multisampled ? color->multisampled : color->image, merged ? depth->image :
 		split ? (depth->multisampled ? depth->multisampled : depth->image) : NULL, 0, layers);
@@ -9468,6 +10030,8 @@ static void stream_dynamic_lights_halos(void *context, const struct xgpu_stream_
 		draw.constants = first_person_constants;
 		xgpu_vulkan_draw(&draw);
 	}
+	if (pt_pass_trace.active)
+		pt_pass_trace_mark("dynamic_lights_halos", color->image, merged || split ? depth->image : NULL, sky.category);
 	/* (the stream's targets again, for what follows) */
 	targets_bind();
 }
@@ -9807,6 +10371,8 @@ static void stream_rt_shadows(void *context, const struct xgpu_stream_rt_shadows
 		color->unresolved = 1;
 	color->written++;
 	coalesced_draw_flush();
+	if (pending_clear.active)
+		pending_clear_flush(1, 1, 0);
 	stream.bound_mode = -1;
 	xgpu_vulkan_set_target_views(multisampled ? color->multisampled : color->image,
 		multisampled ? depth->multisampled : depth->image, 0, 1);
@@ -10007,6 +10573,8 @@ static void stream_contact_shadows(void *context, const struct xgpu_stream_rt_sh
 		color->unresolved = 1;
 	color->written++;
 	coalesced_draw_flush();
+	if (pending_clear.active)
+		pending_clear_flush(1, 1, 0);
 	stream.bound_mode = -1;
 	xgpu_vulkan_set_target_views(multisampled ? color->multisampled : color->image,
 		multisampled ? depth->multisampled : depth->image, 0, 1);
@@ -10059,6 +10627,8 @@ static void stream_anti_alias(void *context, const struct xgpu_stream_anti_alias
 	(void)context;
 	glass_batch_flush();
 	coalesced_draw_flush();
+	if (pending_clear.active && pending_clear.color_id == record->target)
+		pending_clear_flush(1, 0, 0);
 	if (!target || target->depth)
 		return;
 	if (stream.preparing)
@@ -10075,6 +10645,8 @@ static void stream_anti_alias(void *context, const struct xgpu_stream_anti_alias
 	xgpu_vulkan_post_anti_alias(record->smaa != 0, target->image, 0, record->corners, target_movable(target));
 	xgpu_vulkan_pass_owner(NULL);
 	target_moved(target, was);
+	if (pt_pass_trace.active)
+		pt_pass_trace_mark(record->smaa ? "post_smaa" : "post_fxaa", target->image, NULL, sky.category);
 	/* (the stream's targets again, for what follows) */
 	targets_bind();
 }
@@ -10094,6 +10666,8 @@ static void stream_panini(void *context, const struct xgpu_stream_panini *record
 	(void)context;
 	glass_batch_flush();
 	coalesced_draw_flush();
+	if (pending_clear.active && pending_clear.color_id == record->target)
+		pending_clear_flush(1, 0, 0);
 	if (!target || target->depth || target->layers > 1)
 		return;
 	into = target->multisampled ? target->multisampled : target->image;
@@ -10112,6 +10686,8 @@ static void stream_panini(void *context, const struct xgpu_stream_panini *record
 		target->unresolved = 1;
 	xgpu_vulkan_pass_owner(NULL);
 	target_moved(target, was);
+	if (pt_pass_trace.active)
+		pt_pass_trace_mark("post_panini", target->image, NULL, sky.category);
 	/* (display.frame_generation: the frame before its HUD is this one) */
 	xgpu_vulkan_framegen_view_redrawn(target->image);
 	/* (the stream's targets again, for what follows) */
@@ -10382,6 +10958,8 @@ static int motion_drawn_flush(void)
 		return 0;
 	}
 	coalesced_draw_flush();
+	if (pt_pass_trace.active)
+		pt_pass_trace_mark("pre_motion_drawn", stream.bound_color, stream.bound_depth, sky.category);
 	stream.bound_mode = -1;
 	/* (nothing drawn: alpha 0) */
 	xgpu_vulkan_set_target_views(motion.drawn, NULL, 0, 1);
@@ -10390,6 +10968,8 @@ static int motion_drawn_flush(void)
 	whole[0][3] = (int32_t)motion.drawn_height;
 	xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS, none,
 		1.0f, 0);
+	if (pt_pass_trace.active)
+		pt_pass_trace_mark("motion_drawn_clear", motion.drawn, NULL, sky.category);
 	xgpu_vulkan_pass_owner(NULL);
 	xgpu_vulkan_set_motion_target(motion.drawn, motion.drawn_target_image);
 	motion.drawn_dirty = 0;
@@ -10519,6 +11099,8 @@ static void view_stretch(const struct xgpu_stream_motion *record)
 	destination->pt_linear = target->pt_linear;
 	xgpu_vulkan_image_stretch(target->image, from, destination->image, to);
 	xgpu_vulkan_pass_owner(NULL);
+	if (pt_pass_trace.active)
+		pt_pass_trace_mark("view_stretch", destination->image, NULL, sky.category);
 	targets_bind();
 }
 
@@ -10542,6 +11124,8 @@ static void stream_motion(void *context, const struct xgpu_stream_motion *record
 	if (record->phase == XGPU_MOTION_NONE && record->pad == XGPU_MOTION_NONE_VIEW_DRAWN)
 	{
 		pt_deferred_flush();
+		if (pending_clear.active)
+			pending_clear_flush(1, 1, 0);
 		if (!stream.preparing && target && !target->depth && !target->multisampled)
 		{
 			/* Fallback for SDR (when stream_tone_map did not run): apply PT sun flare / RT weather / blasts once. */
@@ -10651,7 +11235,11 @@ static void stream_motion(void *context, const struct xgpu_stream_motion *record
 		int axis;
 
 		pt_deferred_flush();
+		if (pending_clear.active)
+			pending_clear_flush(1, 1, 0);
 		decal_compose_again();
+		if (pt_pass_trace.active)
+			pt_pass_trace_mark("pre_motion_resolve", stream.bound_color, stream.bound_depth, sky.category);
 		motion.objects = 0;
 		motion.drawn_dirty = 0;
 		motion.drawn_target_image = NULL;
@@ -10744,6 +11332,8 @@ static void stream_motion(void *context, const struct xgpu_stream_motion *record
 			}
 		}
 		motion.drawn_written = 0;
+		if (pt_pass_trace.active)
+			pt_pass_trace_mark("motion_resolve", motion.motion, NULL, sky.category);
 		xgpu_vulkan_pass_owner(NULL);
 		targets_bind();
 		return;
@@ -10755,9 +11345,13 @@ static void stream_motion(void *context, const struct xgpu_stream_motion *record
 		int32_t rectangle[4];
 
 		pt_deferred_flush();
+		if (pending_clear.active)
+			pending_clear_flush(1, 1, 0);
 		if (!target || target->depth || target->samples > 1 || !motion_rectangle(target, record->pass.corners, rectangle))
 			return;
 		xgpu_vulkan_fsr_opaque((int)record->pass.motion[0], target->image, rectangle);
+		if (pt_pass_trace.active)
+			pt_pass_trace_mark("motion_opaque", target->image, NULL, sky.category);
 		targets_bind();
 		return;
 	}
@@ -10768,6 +11362,8 @@ static void stream_motion(void *context, const struct xgpu_stream_motion *record
 		struct stream_target *depth, *dest_depth, *destination = target_get(record->pad);
 
 		pt_deferred_flush();
+		if (pending_clear.active)
+			pending_clear_flush(1, 1, 0);
 		decal_compose_again();
 		memcpy(&pass, &record->pass, sizeof(pass));
 		depth = target_get(pass.depth);
@@ -11723,7 +12319,7 @@ static uint32_t prepass_prime_begin(int *cleared, float *value)
 		*cleared = 1;
 		*value = depth->depth_cleared_value;
 	}
-	else if (!depth_copy_make(depth->image, prepass.depth))
+	else if (!depth_copy_make_ex(depth->image, prepass.depth, 0))
 		return 0;
 	/* (said as it changes) */
 	if (said != *cleared)
@@ -11740,7 +12336,7 @@ static void prepass_prime_end(uint32_t replay)
 	struct stream_target *depth = target_get(prepass.primed_depth);
 
 	if (replay && prepass.depth && depth && depth->image && depth == target_get(stream.depth) &&
-		depth_copy_make(prepass.depth, depth->image))
+		depth_copy_make_ex(prepass.depth, depth->image, 0))
 	{
 		depth->written++;
 		depth->depth_writes++;
@@ -12068,6 +12664,29 @@ static void pt_deferred_flush(void)
 	color = target_get(material.pt_snap.color_id);
 	can_fuse = material.pt_snap.color_image &&
 		xgpu_vulkan_image_storage(material.pt_snap.color_image);
+	if (pending_clear.active)
+	{
+		int can_discard = pending_clear.has_color && !pending_clear.has_depth &&
+			material.pt_snap.color_image == pending_clear.color_image && can_fuse &&
+			xgpu_vulkan_lt_sky_atmo_active() && !material.pt_snap.clear_sky &&
+			!xgpu_vulkan_lt2_bake_holding() && xgpu_vulkan_lt2_bake_lattice() && sky.frame > 0 &&
+			material.pt_snap.full[0] <= 0 && material.pt_snap.full[1] <= 0 &&
+			material.pt_snap.full[2] >= (int32_t)pending_clear.width &&
+			material.pt_snap.full[3] >= (int32_t)pending_clear.height;
+
+		if (can_discard)
+		{
+			pending_clear.has_color = 0;
+			pending_clear.color_id = 0;
+			pending_clear.color_image = NULL;
+			pending_clear.active = 0;
+			pt_pass_trace.discarded_clears++;
+		}
+		else
+		{
+			pending_clear_flush(1, 1, 0);
+		}
+	}
 	xgpu_vulkan_lt2_set_decal_light(decal_light);
 	xgpu_vulkan_lt_compose_target(can_fuse ? material.pt_snap.color_image : NULL,
 		material.pt_snap.clear_sky);
@@ -12117,6 +12736,8 @@ static void pt_deferred_flush(void)
 		material.pt_vis_count = 0;
 	}
 	xgpu_vulkan_pass_owner(NULL);
+	if (pt_pass_trace.active)
+		pt_pass_trace_mark("pt_deferred_flush", material.pt_snap.color_image, NULL, sky.category);
 	targets_bind();
 }
 
@@ -12262,6 +12883,7 @@ static void stream_pt_primary_flush(const struct xgpu_world_ao_pass *end_pass)
 	if (xgpu_vulkan_lt2_primary_draw(&p))
 	{
 		material.drawn = 1;
+		material.cleared = 1;
 		prepass.primary_drawn = 1;
 	}
 	memcpy(prepass.prev_world_to_clip, prepass.world_to_clip, sizeof(prepass.prev_world_to_clip));
@@ -12497,6 +13119,10 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 			prepass.begin_hud_group = stream.hud_group;
 			prepass.active = 1;
 			prepass.drawn_set = 0;
+			sky.celestial_cleared_frame = 0;
+			sky.scenery_cleared_frame = 0;
+			sky.layer_has_celestial = 0;
+			sky.layer_has_scenery = 0;
 			material.composed = material.owned = 0;
 			material.away = 0;
 			if (want_direct_depth)
@@ -12511,6 +13137,8 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 			}
 			else
 			{
+				if (pending_clear.active && pending_clear.has_depth)
+					pending_clear_flush(0, 1, 0);
 				prepass.primed_depth = record->replay ? prepass_prime_begin(&cleared, &value) : 0;
 			}
 			whole[0][0] = whole[0][1] = 0;
@@ -12521,8 +13149,45 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 			{
 				struct xgpu_vulkan_image *depth_img = prepass.direct_depth ? depth->image : prepass.depth;
 
+				/* If window-begin deferred a full depth+stencil clear on this exact direct depth
+				   target, this pass's depth+stencil LOAD_OP_CLEAR absorbs it cleanly (saves 1 pass + 1 clear). */
+				if (pending_clear.active && pending_clear.has_depth &&
+					prepass.direct_depth && cleared && depth &&
+					pending_clear.depth_id == prepass.primed_depth &&
+					pending_clear.depth_image == depth->image)
+				{
+					pending_clear.has_depth = 0;
+					pending_clear.depth_id = 0;
+					pending_clear.depth_image = NULL;
+					if (!pending_clear.has_color)
+						pending_clear.active = 0;
+				}
+				else if (pending_clear.active && pending_clear.has_depth)
+				{
+					pending_clear_flush(0, 1, 0);
+				}
+
 				xgpu_vulkan_set_motion_target(NULL, NULL);
-				if (prepass.pt_native)
+				if (prepass.pt_native && pt_primary_active() && xgpu_vulkan_lt2_primary_mode() == 2)
+				{
+					/* Mode 2 VisBuf PT: VisBuf compute shade overwrites diffuse, emission,
+					 * inputs, and guides for every hit pixel (vis.x != 0) and every downstream
+					 * shader guards sky pixels with prepass.inputs.z != 0. Clear ONLY
+					 * prepass.inputs + depth/stencil here (saves 99 MB/frame 4K VRAM clears on
+					 * diffuse + emission); any rare fallback D3D8 material_draw lazily clears
+					 * diffuse + emission on demand in material_bind(1). */
+					xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
+					xgpu_vulkan_set_target_views(prepass.inputs, depth_img, 0, 1);
+					xgpu_vulkan_clear((const int32_t (*)[4])whole, 1,
+						XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS |
+						(prepass.primed_depth && !cleared ? 0 : XGPU_VULKAN_CLEAR_DEPTH) |
+						(prepass.direct_depth && !cleared ? 0 : XGPU_VULKAN_CLEAR_STENCIL),
+						zero, value, 0);
+					material.bound = 0;
+					material.cleared = 0;
+					pt_pass_trace.prepass_mrt_clears_saved += 2u;
+				}
+				else if (prepass.pt_native)
 				{
 					/* Wave 64: 4-MRT PT-native clear — LOAD_OP_CLEAR on diffuse, emission, DI_SURF;
 					 * LOAD_OP_DONT_CARE on PT_MAT (saves 132 MB/frame at 4K!). */
@@ -12538,6 +13203,8 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 						(prepass.primed_depth && !cleared ? 0 : XGPU_VULKAN_CLEAR_DEPTH) |
 						(prepass.direct_depth && !cleared ? 0 : XGPU_VULKAN_CLEAR_STENCIL),
 						zero, value, 0);
+					material.bound = 1;
+					material.cleared = 1;
 				}
 				else
 				{
@@ -12552,12 +13219,17 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 						(prepass.primed_depth && !cleared ? 0 : XGPU_VULKAN_CLEAR_DEPTH) |
 						(prepass.direct_depth && !cleared ? 0 : XGPU_VULKAN_CLEAR_STENCIL),
 						zero, value, 0);
+					material.bound = 1;
+					material.cleared = 1;
 				}
-				material.bound = 1;
-				material.cleared = 1;
+				if (pt_pass_trace.active)
+					pt_pass_trace_mark("prepass_begin_clear",
+						material.bound ? material.targets[0] : prepass.inputs, depth_img, sky.category);
 			}
 			else
 			{
+				if (pending_clear.active && pending_clear.has_depth)
+					pending_clear_flush(0, 1, 0);
 				if (xgpu_vulkan_lt_mode() && prepass.guides)
 					xgpu_vulkan_set_motion_target(prepass.guides, prepass.inputs);
 				xgpu_vulkan_set_target_views(prepass.inputs, prepass.depth, 0, 1);
@@ -12566,6 +13238,8 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 				xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS |
 					(prepass.primed_depth && !cleared ? 0 : XGPU_VULKAN_CLEAR_DEPTH) | XGPU_VULKAN_CLEAR_STENCIL, zero,
 					value, 0);
+				if (pt_pass_trace.active)
+					pt_pass_trace_mark("prepass_begin_clear", prepass.inputs, prepass.depth, sky.category);
 			}
 		}
 		return;
@@ -12716,13 +13390,40 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 			}
 			if (xgpu_vulkan_lt_mode())
 			{
+				int clear_sky = !(sky.window_drawn && sky.window_color == stream.color);
 				int can_fuse = material.replaces && !(material.check > 0) && material.drawn &&
 					color_now && color_now->image && !(stream.samples > 1 && color_now->multisampled) &&
 					xgpu_vulkan_image_storage(color_now->image);
 
+				if (pending_clear.active)
+				{
+					int can_discard = pending_clear.has_color && !pending_clear.has_depth &&
+						color_now && color_now->image == pending_clear.color_image && can_fuse &&
+						xgpu_vulkan_lt_sky_atmo_active() && !clear_sky &&
+						!xgpu_vulkan_lt2_bake_holding() && xgpu_vulkan_lt2_bake_lattice() && sky.frame > 0 &&
+						defer_full[0] <= 0 && defer_full[1] <= 0 &&
+						defer_full[2] >= (int32_t)pending_clear.width &&
+						defer_full[3] >= (int32_t)pending_clear.height;
+
+					if (can_discard)
+					{
+						pending_clear.has_color = 0;
+						pending_clear.color_id = 0;
+						pending_clear.color_image = NULL;
+						pending_clear.active = 0;
+						pt_pass_trace.discarded_clears++;
+					}
+					else
+					{
+						pending_clear_flush(1, 1, 0);
+					}
+				}
 				xgpu_vulkan_lt2_set_decal_light(NULL);
-				xgpu_vulkan_lt_compose_target(can_fuse ? color_now->image : NULL,
-					!(sky.window_drawn && sky.window_color == stream.color));
+				xgpu_vulkan_lt_compose_target(can_fuse ? color_now->image : NULL, clear_sky);
+			}
+			else if (pending_clear.active)
+			{
+				pending_clear_flush(1, 1, 0);
 			}
 			if (!xgpu_vulkan_lt_draw(prepass.inputs, xgpu_vulkan_lt_mode() ? &lt_pass : &record->pass, cells,
 				&lights_block))
@@ -13024,6 +13725,10 @@ static void stream_tone_map(void *context, const struct xgpu_stream_tone_map *re
 	glass_batch_flush();
 	coalesced_draw_flush();
 	pt_deferred_flush();
+	if (pending_clear.active)
+		pending_clear_flush(1, 1, 0);
+	if (pt_pass_trace.active)
+		pt_pass_trace_mark("pre_tone_map", stream.bound_color, stream.bound_depth, sky.category);
 	if (!target || target->depth || target->format != XGPU_VULKAN_FORMAT_RGBA16F || target->layers > 1)
 		return;
 	/* (the attachments the view was drawn into: multisampled where they
@@ -13099,6 +13804,9 @@ static void stream_tone_map(void *context, const struct xgpu_stream_tone_map *re
 		xgpu_vulkan_dlss_rr_flush_linear(color_image);
 		if (!sun_tone_mapped)
 			xgpu_vulkan_post_tone_map(color_image, depth_image, record->corners, hdr, paper_nits);
+		if (pt_pass_trace.active)
+			pt_pass_trace_mark(sun_tone_mapped ? "tone_map_compute" : "post_tone_map",
+				color_image, depth_image, sky.category);
 	}
 	/* Quarantine post-tonemap draws (sniper scope, night vision, HUD, reticle, menus, Bink) in sRGB. */
 	stream.pt_linear_3d = 0;
@@ -13233,6 +13941,10 @@ static void stream_frame_end(void *context)
 	glass_batch_flush();
 	coalesced_draw_flush();
 	pt_deferred_flush();
+	if (pending_clear.active)
+		pending_clear_flush(1, 1, 0);
+	if (pt_pass_trace.active)
+		pt_pass_trace_mark("pre_frame_end_hud", stream.bound_color, stream.bound_depth, sky.category);
 	/* (lt2's visibility tests of the frame traced, before its counts are
 	read) */
 	if (xgpu_vulkan_lt2_visibility_flush())
@@ -13275,6 +13987,7 @@ static void stream_frame_end(void *context)
 	xgpu_vulkan_gpu_time_tag(host_render_stream_frame_playing(), host_render_stream_gpu_frame);
 	xgpu_vulkan_frame_end(back_buffer ? back_buffer->image : NULL, present_window);
 	xgpu_vulkan_pass_owner(NULL);
+	pt_pass_trace_end_frame();
 	/* (debug.load_trace: each frame's end on the render thread, whose
 	spacing tools/load_benchmark.py reads as the frames' times after a load) */
 	if (stream.trace_frames)
@@ -13353,6 +14066,7 @@ static void stream_frame_end(void *context)
 	memset(stream.sampler_valid, 0, sizeof(stream.sampler_valid));
 	/* (debug.agent_link's commands, for the next frame whole) */
 	xgpu_vulkan_dev_frame_end();
+	pt_pass_trace_begin_frame();
 }
 
 static void stream_open(void *context, void *ring, uint32_t ring_size, volatile uint32_t *visibility)
@@ -13362,6 +14076,8 @@ static void stream_open(void *context, void *ring, uint32_t ring_size, volatile 
 	xgpu_vulkan_lt2_air_async_cancel();
 	glass_batch_flush();
 	coalesced_draw_flush();
+	memset(&pending_clear, 0, sizeof(pending_clear));
+	pt_pass_trace_reset_map();
 	stream.bound_mode = -1;
 	refraction.copied_from = NULL;
 	prepass.prev_world_camera_valid = 0;
@@ -13572,6 +14288,8 @@ static uint32_t stream_prepared(void *context)
 				(unsigned long long)xgpu_vulkan_pipeline_count());
 		stream.preparing = 0;
 		stream.prepared = 1;
+		memset(&pending_clear, 0, sizeof(pending_clear));
+		pt_pass_trace_reset_map();
 		xgpu_vulkan_pipelines_in_play(1);
 		xgpu_vulkan_pipeline_watch(stream_pipeline_watched);
 		prepass.twins = 0;
