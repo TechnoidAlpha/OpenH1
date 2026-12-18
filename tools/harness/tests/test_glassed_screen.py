@@ -1,0 +1,129 @@
+"""Glassed's screen, its data (port/linux/game/glassed_screen.c): the map's world-to-map transform and each marker's rule
+(you, the squad but you, the fire's ring in its three cases, the beacons, the gulag, the pods, the Hunters while they
+live), the supply pods' call-out (the fall's line on the tick the loot's crate starts to fall, royale_loot.c's
+royale_loot_pod_fall_start, on a host's clock and a client's, ENDGAME's drop with no warning), who is told, the eight
+ways, the squad's tags (squads of two: Royale's one squadmate, royale_rules.c's royale_rules_squadmate), and pings in a
+game without teams (network_markers.c's markers_available and markers_sees: a Glassed game's squads, never Royale's)."""
+
+import re
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from harness import CHECK_FAILED, build, constant, enum_with, function, mutated, read, run, structure  # noqa: E402
+
+CASES = ["map", "fire", "pod-state", "model", "callout-host", "callout-client", "arrow", "told", "way", "tags",
+         "pings-gate", "pings-sees"]
+
+# a fault, the case that must catch it, and the check's message it must fail at
+NEGATIVE_CONTROLS = {
+    # a marker off by one unit (the map's x a unit east)
+    "marker-off-by-one": (("*u = (x - land_minimum[0]) / width;", "*u = (x + 1.0f - land_minimum[0]) / width;"),
+                          "map", "the north-west corner"),
+    # the fire's reach a unit out
+    "reach-off-by-one": (("*radius = MAX(-margin, 0.0f);", "*radius = MAX(-margin + 1.0f, 0.0f);"), "fire",
+                         "the ring's reach"),
+    # the viewer drawn as one of their own squad
+    "viewer-in-squad": (("if (input->squad_slot[index] == input->viewer_slot || !input->squad_living[index])",
+                         "if (!input->squad_living[index])"), "model", "the viewer drawn as their own squad member"),
+    # a dead Hunter still drawn
+    "dead-hunter": (("if (input->hunter_living[index])", "if (1)"), "model", "a dead Hunter drawn"),
+    # the gulag never shown closed
+    "gulag-open": (("if (model->count > before && input->gulag_closed)", "if (0)"), "model", "the gulag"),
+    # the seconds to a fall rounded down (0.1 s to go is 0)
+    "seconds-down": (("*seconds = (short)MIN((fall_start - now + ticks_per_second - 1) / MAX(ticks_per_second, 1), 32767);",
+                      "*seconds = (short)MIN((fall_start - now) / MAX(ticks_per_second, 1), 32767);"),
+                     "pod-state", "a tick out"),
+    # the call-out a tick early
+    "callout-early": (("if (now >= fall_start)\n", "if (now >= fall_start - 1)\n"), "callout-host",
+                      "the fall's line at tick"),
+    # ENDGAME ignored: the fall's line at the planned time, not the crate's
+    "callout-endgame-ignored": (("if (now >= fall_start)\n", "if (now >= planned)\n"), "callout-client",
+                                "the fall's line at tick"),
+    # the call-out shown to a gulag fighter
+    "callout-gulag": (("return state == ROYALE_PLAYER_ALIVE ||",
+                       "return state == ROYALE_PLAYER_GULAG || state == ROYALE_PLAYER_ALIVE ||"),
+                      "told", "a gulag fighter told"),
+    # a tag drawn for the viewer themself
+    "tag-viewer": (("if (members[index] == NONE || members[index] == viewer_slot)", "if (members[index] == NONE)"),
+                   "tags", "slot"),
+    # a ping seen by another squad
+    "ping-other-squad": (("if (pinger_squad == NONE || viewer_squad == NONE || pinger_squad != viewer_squad)",
+                          "if (pinger_squad == NONE || viewer_squad == NONE)"), "pings-sees",
+                         "another squad sees the ping"),
+    # a gulag fighter sees their squad's pings
+    "ping-gulag": (("return pinger_state != ROYALE_PLAYER_GULAG && viewer_state != ROYALE_PLAYER_GULAG;",
+                    "return TRUE;"), "pings-sees", "a gulag fighter"),
+    # a ping let through in Royale
+    "ping-royale": (("return royale_active() && royale_glassed();", "return royale_active();"), "pings-gate",
+                    "pings let through in Royale"),
+}
+
+
+def defines(header):
+    """the header's GLASSED_SCREEN_ #defines (one over two lines too)"""
+    return "".join(re.findall(r"^#define GLASSED_SCREEN_\w+(?:[^\n]*\\\n)*[^\n]*\n", header, re.M))
+
+
+def generated(fault=None):
+    screen = read("port/linux/game/glassed_screen.c")
+    header = read("port/linux/game/glassed_screen.h")
+    royale = read("port/linux/game/royale.h")
+    loot = read("port/linux/game/royale_loot.c")
+    rules = read("port/linux/game/royale_rules.c")
+    rules_header = read("port/linux/game/royale_rules.h")
+    markers = read("port/linux/game/network_markers.c")
+    code = "\n\n".join([
+        defines(header),
+        f"#define ROYALE_RULES_MAXIMUM_SLOTS {constant(rules_header, 'ROYALE_RULES_MAXIMUM_SLOTS')}",
+        "#define SLOT_NONE 0xFF",
+        "struct royale_rules { struct { byte squad; } slots[ROYALE_RULES_MAXIMUM_SLOTS]; };",
+        enum_with(royale, "ROYALE_PLAYER_NONE = -1"),
+        enum_with(header, "GLASSED_SCREEN_MARKER_YOU = 0"), enum_with(header, "GLASSED_SCREEN_BEACON_TAKEN_BIT = 0"),
+        enum_with(header, "GLASSED_SCREEN_POD_WAITING = 0"), enum_with(header, "GLASSED_SCREEN_FIRE_NONE = 0"),
+        enum_with(header, "GLASSED_SCREEN_POD_LINE_NONE = 0"),
+        structure(header, "glassed_screen_marker"), structure(header, "glassed_screen_model"),
+        structure(header, "glassed_screen_input"),
+        function(loot, "royale_loot_pod_fall_start"),
+        function(rules, "royale_rules_valid_slot"), function(rules, "royale_rules_squadmate"),
+        function(screen, "glassed_screen_map_point"), function(screen, "glassed_screen_fire"),
+        function(screen, "glassed_screen_pod_state"), function(screen, "glassed_screen_add"),
+        function(screen, "glassed_screen_model_make"), function(screen, "glassed_screen_pod_line"),
+        function(screen, "glassed_screen_pod_arrow"), function(screen, "glassed_screen_pod_told"),
+        function(screen, "glassed_screen_way"), function(screen, "glassed_screen_tag_slots"),
+        function(screen, "glassed_screen_ping_seen"), function(screen, "glassed_screen_on"),
+        function(screen, "glassed_screen_slot"), function(screen, "glassed_screen_pings"),
+        function(screen, "glassed_screen_ping_sees"),
+        function(markers, "markers_available"), function(markers, "markers_player_index"),
+        function(markers, "markers_sees")])
+    # (the harness reads the sources with CRLF as LF)
+    if fault:
+        code = mutated(code, *fault)
+    return (("generated.inc", code),)
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_case(case):
+    status, output = run(build("glassed_screen", generated()), case)
+    assert status == 0, output
+
+
+@pytest.mark.parametrize("control", NEGATIVE_CONTROLS)
+def test_negative_control(control):
+    fault, case, message = NEGATIVE_CONTROLS[control]
+    status, output = run(build("glassed_screen", generated(fault)), case)
+    assert status == CHECK_FAILED, \
+        f"glassed_screen with a fault ({control}) passed '{case}': the test cannot see it"
+    assert message in output, \
+        f"glassed_screen with a fault ({control}) failed '{case}' at another check than {message!r}:\n{output}"
+
+
+def test_royale_unchanged_by_the_gate():
+    """the pings' gate and the squad's tags are Glassed's alone: network_markers.c asks glassed_screen_pings, and the
+    HUD's Royale path still tags royale_squadmate_of's one mate"""
+    markers = read("port/linux/game/network_markers.c")
+    hud = read("port/linux/game/royale_hud.c")
+    assert "!game_engine_has_teams() && !glassed_screen_pings()" in markers
+    assert "royale_hud_draw_mate(local_player_index, player_index, royale_squadmate_of(player_index));" in hud
