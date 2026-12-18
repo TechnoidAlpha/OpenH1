@@ -858,7 +858,7 @@ int main(int argc, char **argv)
 			"bounds_max = [1, 1, 1]\nglow = [\"north\"]\n"), "%s", "a fifth door read");
 		CHECK(glassed_reads_doors("glow = [\"north\"]\n\n[[blocked]]\nbounds_min = [0, 0, 0]\n"
 			"bounds_max = [1, 1, 1]\nglow = [\"west\"]\nsealed_line = \"SHUT\"\n") && beacon_keys.door_count == 2 &&
-			beacon_keys.doors[1].box == 4 && beacon_keys.doors[1].sides == FLAG(ROYALE_SIDE_WEST) &&
+			beacon_keys.doors[1].box == 1 && beacon_keys.doors[1].sides == FLAG(ROYALE_SIDE_WEST) &&
 			!strcmp(beacon_keys.doors[1].line, "SHUT"), "%s", "a second door refused or read otherwise");
 		{
 			static struct royale_map_config with;
