@@ -295,11 +295,14 @@ void sec_direct_suns_and_changing(PtVertex v, vec3 origin, bool specular_path, b
 // for static BSP geometry (Forerunner brushed metal corridors, Pillar of Autumn steel halls).
 void sec_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_weight, vec3 ray_through,
     uint ray_idx, uint packed_flags, inout uint h, bool delta, bool sharc_eligible, bool spec_capture, float hit_t,
-    float ray_cone_y)
+    float ray_cone_y, bool hit_is_nee_emitter)
 {
     bool specular_path = (packed_flags & WF_RAY_FLAG_SPECULAR) != 0u;
     bool playable = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
-    float em_w = delta ? 1.0 : (specular_path ? (1.0 - smoothstep(0.03, 0.12, sqrt(max(ray_cone_y, 0.0)))) : 0.0);
+    float cone_r = sqrt(max(ray_cone_y, 0.0));
+    float em_w = delta ? 1.0 : (specular_path
+        ? (1.0 - (hit_is_nee_emitter ? smoothstep(0.03, 0.12, cone_r) : smoothstep(0.35, 0.65, cone_r)))
+        : 0.0);
     f16vec3 pw_h = wf_to_f16_rad(primary_weight);
     f16vec3 rt_h = wf_to_f16_rad(ray_through);
     f16vec3 em_h = em_w > 0.0 ? wf_to_f16_rad(max(emission_if_delta, vec3(0.0)) * em_w) : f16vec3(0.0);
@@ -817,5 +820,6 @@ void main()
     if ((own.seed.w & WF_FLAG_SECONDARY_GUIDED) != 0u)
         pt_vote_random = pcg4d(uvec4(ray_idx, own.seed.x, task, 0x564f5445u)).yz;
     sec_shade_vertex_pbr(v, surf.emission, vec3(weight_h), vec3(through_h),
-        ray_idx, packed_flags, h, delta, sharc_eligible, spec_capture, hit_t, cone.y);
+        ray_idx, packed_flags, h, delta, sharc_eligible, spec_capture, hit_t, cone.y,
+        (pbr_mat_flags(material) & PBR_MAT_HAS_RADIOSITY_EMIT) != 0u);
 }

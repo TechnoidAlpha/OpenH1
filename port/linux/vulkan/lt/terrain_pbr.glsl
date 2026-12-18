@@ -309,8 +309,8 @@ void terr_beach_dunes(vec2 p_m, float loose, float px_m, float dist_m,
         float sw_wave  = sin(sw_phase) + (0.22 * sw_h2_w) * sin(sw_phase * 2.0 - 0.55);
         float dsw_dphi = cos(sw_phase) + (0.44 * sw_h2_w) * cos(sw_phase * 2.0 - 0.55);
 
-        float sw_amp_m = (0.024 + 0.012 * loose) * sw_env * sw_w;
-        vec2 grad_s = (sw_amp_m * dsw_dphi) * dphi_ds + sw_mound.yz * (0.036 * sw_w);
+        float sw_amp_m = (0.011 + 0.006 * loose) * sw_env * sw_w;
+        vec2 grad_s = (sw_amp_m * dsw_dphi) * dphi_ds + sw_mound.yz * (0.014 * sw_w);
         sw_slope = grad_s.x * SW_R0 + grad_s.y * SW_R1;
         sw_val = (0.72 * sw_wave * sw_env + 0.28 * sw_mound.x) * sw_w;
     }
@@ -345,8 +345,8 @@ void terr_beach_dunes(vec2 p_m, float loose, float px_m, float dist_m,
         float bm_wave  = sin(bm_phase) + (0.18 * bm_h2_w) * sin(bm_phase * 2.0 - 0.45);
         float dbm_dphi = cos(bm_phase) + (0.36 * bm_h2_w) * cos(bm_phase * 2.0 - 0.45);
 
-        float bm_amp_m = (0.115 + 0.035 * loose) * bm_env * bm_w;
-        vec2 grad_b = (bm_amp_m * dbm_dphi) * dbm_ds + bm_bank.yz * (0.055 * bm_w);
+        float bm_amp_m = (0.042 + 0.014 * loose) * bm_env * bm_w;
+        vec2 grad_b = (bm_amp_m * dbm_dphi) * dbm_ds + bm_bank.yz * (0.020 * bm_w);
         bm_slope = grad_b.x * BM_R0 + grad_b.y * BM_R1;
         bm_val = (0.68 * bm_wave * bm_env + 0.32 * bm_bank.x) * bm_w;
     }

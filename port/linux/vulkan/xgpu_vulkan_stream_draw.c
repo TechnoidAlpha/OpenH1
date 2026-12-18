@@ -4063,11 +4063,17 @@ void vkstream_decal_pipeline(struct xgpu_vulkan_pipeline_description *pipeline)
 		break;
 	default:
 		/* (EMISSION: its own operation, add or reverse subtract; the light's
-		added to (its subtraction's negative)) */
+		added to (its subtraction's negative). Additive emission decals also mark
+		diffuse_albedo.a = 1.0 on non-zero texels so Mode 2 PT's emission fast-path
+		(albedo.a > 0.875) picks up glowing scorches/plasma burns on matte surfaces.) */
 		pipeline->blend_source = XGPU_BLEND_ONE;
 		pipeline->blend_destination = XGPU_BLEND_ONE;
 		if (mode == XGPU_SPIRV_DECAL_EMISSION)
+		{
 			pipeline->blend_operation = vkstream_s->definition->key.blend_operation;
+			if (pipeline->blend_operation == XGPU_BLEND_ADD)
+				pipeline->color_mask = 15;
+		}
 		break;
 	}
 	pipeline->motion_format = vkstream_material_emission_format();

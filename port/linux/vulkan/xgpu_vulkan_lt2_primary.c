@@ -56,7 +56,7 @@ _Static_assert(PRIM_SHADE_BUCKETS * PRIM_BUCKET_INDIRECT_STRIDE <= PRIM_HEAVY_IN
 	F(vkCreateComputePipelines) F(vkCreateGraphicsPipelines) F(vkDestroyPipeline) \
 	F(vkCreateImageView) F(vkDestroyImageView) \
 	F(vkCmdBindPipeline) F(vkCmdBindDescriptorSets) F(vkCmdPushConstants) \
-	F(vkCmdDispatch) F(vkCmdDispatchIndirect) F(vkCmdFillBuffer) F(vkCmdUpdateBuffer) F(vkCmdPipelineBarrier) \
+	F(vkCmdDispatch) F(vkCmdDispatchIndirect) F(vkCmdFillBuffer) F(vkCmdUpdateBuffer) F(vkCmdClearColorImage) F(vkCmdPipelineBarrier) \
 	F(vkCmdBeginRendering) F(vkCmdEndRendering) F(vkCmdSetViewport) F(vkCmdSetScissor) F(vkCmdDraw)
 
 /* Matches PrimaryUniforms (std140) in lt2_pt_primary_trace.comp, lt2_pt_primary_shade_*.comp,
@@ -1543,9 +1543,25 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 		VkViewport vp;
 		VkRect2D scissor;
 		VkBufferMemoryBarrier bb;
+		VkImageMemoryBarrier em_ib;
+		VkClearColorValue em_zero;
+		VkImageSubresourceRange em_range;
+		int clear_em = (x0 == 0 && y0 == 0);
 
-		/* 1. Reset 7-bucket indirect counts & trace primary camera rays -> RG32_UINT visbuf */
+		/* 1. Reset 7-bucket indirect counts, fast-clear emission target (prevents stale emission
+		 * feedback in decals, PBR blood, and DLSS-RR guides while VisBuf skips matte writes),
+		 * and trace primary camera rays -> RG32_UINT visbuf. */
 		prim_init_shade_indirect(cmd, heavy_indirect_offset);
+		if (clear_em)
+		{
+			memset(&em_zero, 0, sizeof(em_zero));
+			memset(&em_range, 0, sizeof(em_range));
+			em_range.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+			em_range.levelCount = 1u;
+			em_range.layerCount = 1u;
+			prim.vkCmdClearColorImage(cmd, xgpu_vulkan_image_handle(params->emission),
+				VK_IMAGE_LAYOUT_GENERAL, &em_zero, 1u, &em_range);
+		}
 		prim.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, prim.pipe_trace);
 		prim.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, prim.pipeline_layout, 0, 2, sets, 0, NULL);
 		prim.vkCmdDispatch(cmd, tiles_x, tiles_y, 1u);
@@ -1559,6 +1575,18 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 		bb.buffer = xgpu_vulkan_buffer_handle(prim.heavy_indirect_buf);
 		bb.offset = heavy_indirect_offset;
 		bb.size = PRIM_SHADE_BUCKETS * PRIM_BUCKET_INDIRECT_STRIDE;
+		memset(&em_ib, 0, sizeof(em_ib));
+		em_ib.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+		em_ib.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		em_ib.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+		em_ib.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+		em_ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+		em_ib.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		em_ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		em_ib.image = xgpu_vulkan_image_handle(params->emission);
+		em_ib.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		em_ib.subresourceRange.levelCount = 1u;
+		em_ib.subresourceRange.layerCount = 1u;
 		{
 			VkMemoryBarrier mb;
 
@@ -1569,7 +1597,7 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 			prim.vkCmdPipelineBarrier(cmd,
 				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
 				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-				0, 1, &mb, 1, &bb, 0, NULL);
+				0, 1, &mb, 1, &bb, clear_em ? 1u : 0u, clear_em ? &em_ib : NULL);
 		}
 		xgpu_vulkan_work_timed(cmd, NULL, 1);
 
@@ -1630,14 +1658,29 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 		VkViewport vp, vp_fp;
 		VkRect2D scissor;
 		int full_rect = (x0 == 0 && y0 == 0 && rect_w == width && rect_h == height);
+		int clear_em = (x0 == 0 && y0 == 0);
 		int do_clutter;
 		int row, col;
 
-		/* 1. [lt2_visbuf_cull] Reset 4-stream draw counts AND 7-bucket shade indirects together
-		 * (hoisted out of raster->classify handoff to remove mid-frame transfer bubble), then
-		 * frustum-cull built instances into 4 indirect streams. */
+		/* 1. [lt2_visbuf_cull] Reset 4-stream draw counts, 7-bucket shade indirects, and fast-clear
+		 * emission target together (hoisted out of raster->classify handoff to remove mid-frame
+		 * transfer bubble; guarantees emission is cleanly 0 on all matte/sky pixels for decals,
+		 * PBR blood, and DLSS-RR guides while VisBuf shade still skips matte emission stores). */
 		prim.vkCmdFillBuffer(cmd, count_vk, count_offset, 16, 0u);
 		prim_init_shade_indirect(cmd, heavy_indirect_offset);
+		if (clear_em)
+		{
+			VkClearColorValue em_zero;
+			VkImageSubresourceRange em_range;
+
+			memset(&em_zero, 0, sizeof(em_zero));
+			memset(&em_range, 0, sizeof(em_range));
+			em_range.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+			em_range.levelCount = 1u;
+			em_range.layerCount = 1u;
+			prim.vkCmdClearColorImage(cmd, xgpu_vulkan_image_handle(params->emission),
+				VK_IMAGE_LAYOUT_GENERAL, &em_zero, 1u, &em_range);
+		}
 
 		memset(bb, 0, sizeof(bb));
 		bb[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
@@ -1836,10 +1879,10 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 
 		prim.vkCmdEndRendering(cmd);
 
-		/* Transition ONLY visbuf -> SHADER_READ_ONLY_OPTIMAL (keeps DCC compressed during compute reads;
+		/* Transition visbuf -> SHADER_READ_ONLY_OPTIMAL (keeps DCC compressed during compute reads;
 		 * depth stays in DEPTH_STENCIL_ATTACHMENT_OPTIMAL until after compute shade so shade never stalls
-		 * on depth layout transition). */
-		memset(&ib[0], 0, sizeof(ib[0]));
+		 * on depth layout transition), and publish the hoisted emission fast-clear to compute shade. */
+		memset(ib, 0, sizeof(ib));
 		ib[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
 		ib[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
 		ib[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
@@ -1851,8 +1894,23 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 		ib[0].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 		ib[0].subresourceRange.levelCount = 1u;
 		ib[0].subresourceRange.layerCount = 1u;
-		prim_image_barriers(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, &ib[0], 1u);
+		if (clear_em)
+		{
+			ib[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+			ib[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+			ib[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+			ib[1].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+			ib[1].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+			ib[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			ib[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			ib[1].image = xgpu_vulkan_image_handle(params->emission);
+			ib[1].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+			ib[1].subresourceRange.levelCount = 1u;
+			ib[1].subresourceRange.layerCount = 1u;
+		}
+		prim_image_barriers(cmd,
+			VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | (clear_em ? VK_PIPELINE_STAGE_TRANSFER_BIT : 0u),
+			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ib, clear_em ? 2u : 1u);
 		prim.visbuf_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 		xgpu_vulkan_work_timed(cmd, NULL, 1);
 

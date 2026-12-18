@@ -191,14 +191,18 @@ vec3 wf_compose_sky_air(ivec2 pixel, bool beams_only)
     return w_sum > 1.0e-5 ? air_sum / w_sum : vec3(0.0);
 }
 
-void wf_compose_store_pre_transp(ivec2 pixel, float em_peak)
+void wf_compose_store_pre_transp(ivec2 pixel, vec3 out_lin, float em_peak)
 {
     if ((own.seed.w & WF_FLAG_PRE_TRANSP) == 0u)
         return;
+    vec3 c = max(out_lin, vec3(0.0));
+    if (any(isnan(c)) || any(isinf(c)))
+        c = vec3(0.0);
+    vec3 pre_enc = clamp(c / (1.0 + c), 0.0, 1.0);
     float em_bias = smoothstep(0.6, 2.5, em_peak) * 0.65;
-    // Pure linear HDR: post-RR transparents run after DLSS-RR, so DLSS-RR reads
-    // channel R of WF_IMG_PRE_TRANSP directly as bias_current_color_mask (zero rr_transfer pass).
-    imageStore(lt2_float_out[WF_IMG_PRE_TRANSP], pixel, vec4(em_bias, 0.0, 0.0, em_bias));
+    // Store Reinhard-compressed pre-transparent RGB in .rgb and emissive bias in .a so
+    // bias-only lt2_pt_rr_transfer.comp detects all pre-DLSS forward transparents (sotr/schi/particles).
+    imageStore(lt2_float_out[WF_IMG_PRE_TRANSP], pixel, vec4(pre_enc, em_bias));
 }
 
 void wf_compose_sky(ivec2 pixel, bool clear_flag, bool air_on, bool rr_target)
@@ -229,13 +233,14 @@ void wf_compose_sky(ivec2 pixel, bool clear_flag, bool air_on, bool rr_target)
                 clear_lin = vec3(0.0);
             vec3 out_lin = clamp(clear_lin, vec3(0.0), vec3(512.0));
             imageStore(lt2_float_out[LT2_IMAGE_COMPOSE_OUT], pixel, vec4(out_lin, 1.0));
-            wf_compose_store_pre_transp(pixel, 0.0);
+            wf_compose_store_pre_transp(pixel, out_lin, 0.0);
             return;
         }
     }
     bool has_shafts = any(greaterThan(pt_shafts, vec3(1.0e-5)));
     vec3 sky_beams = air_on ? wf_compose_sky_air(pixel, true) : vec3(0.0);
     bool has_beams = any(greaterThan(sky_beams, vec3(1.0e-5)));
+    vec3 sky_out_lin = vec3(0.0);
     if (!sky_already_linear || has_beams || has_shafts)
     {
         vec4 dst = lt2_fetch(LT2_IMAGE_COMPOSE_OUT, pixel);
@@ -250,10 +255,14 @@ void wf_compose_sky(ivec2 pixel, bool clear_flag, bool air_on, bool rr_target)
             sky_lin += max(sky_beams * smoothstep(0.0, 0.012, wf_luminance(sky_beams)), vec3(0.0));
         if (any(isnan(sky_lin)) || any(isinf(sky_lin)))
             sky_lin = vec3(0.0);
-        vec3 out_lin = clamp(sky_lin, vec3(0.0), vec3(512.0));
-        imageStore(lt2_float_out[LT2_IMAGE_COMPOSE_OUT], pixel, vec4(out_lin, dst.a));
+        sky_out_lin = clamp(sky_lin, vec3(0.0), vec3(512.0));
+        imageStore(lt2_float_out[LT2_IMAGE_COMPOSE_OUT], pixel, vec4(sky_out_lin, dst.a));
     }
-    wf_compose_store_pre_transp(pixel, 0.0);
+    else if ((own.seed.w & WF_FLAG_PRE_TRANSP) != 0u)
+    {
+        sky_out_lin = max(lt2_fetch(LT2_IMAGE_COMPOSE_OUT, pixel).rgb, vec3(0.0));
+    }
+    wf_compose_store_pre_transp(pixel, sky_out_lin, 0.0);
 }
 
 void wf_compose_opaque_at_em(ivec2 pixel, uvec4 words, vec3 point_in, bool have_point,
@@ -364,7 +373,7 @@ void wf_compose_opaque_at_em(ivec2 pixel, uvec4 words, vec3 point_in, bool have_
     // Static BSP emissives (owner == 0) have exact analytical motion vectors; only dynamic
     // emissive objects need reactive bias_mask so static lights (e.g. c40 ramp emblem) don't
     // discard 65% of DLSS-RR temporal history and crawl with Halton jitter.
-    wf_compose_store_pre_transp(pixel, words.w != 0u ? em_peak : 0.0);
+    wf_compose_store_pre_transp(pixel, out_lin, words.w != 0u ? em_peak : 0.0);
 }
 
 void wf_compose_opaque_at(ivec2 pixel, uvec4 words, vec3 point_in, bool have_point,

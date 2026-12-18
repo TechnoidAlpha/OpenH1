@@ -678,16 +678,18 @@ void main()
                     uint ev_bits = table.words[ev_at + 1u];
                     uint ev_class = ev_bits & 15u;
                     bool wide_blur = wide >= 1.5 * cell_sz;
-                    bool spec_mb = (own.seed.w & SER_OWN_FLAG_SPEC_MULTIBOUNCE) != 0u;
-                    bool allow_wide_refl = wide_blur && !spec_mb;
-                    bool is_foliage_mat = mat_id < LT2_MATERIALS_MOST &&
-                        ((LT2_PBR_WORD(mat_id, 1u) & LT2_PBR_FLAG_FOLIAGE) != 0u);
-                    bool can_cache = (!is_foliage_mat || wide_blur) && (ev_class == EVAL_CLASS_ENVIRONMENT
+                    bool allow_wide_refl = wide_blur;
+                    uint mat_pbr_flags = mat_id < LT2_MATERIALS_MOST ? LT2_PBR_WORD(mat_id, 1u) : 0u;
+                    bool is_foliage_mat = (mat_pbr_flags & LT2_PBR_FLAG_FOLIAGE) != 0u;
+                    bool mat_can_sharc = (mat_id >= LT2_MATERIALS_MOST) ||
+                        ((mat_pbr_flags & (1u << 28u)) != 0u);
+                    bool can_cache = mat_can_sharc && (!is_foliage_mat || wide_blur) && (ev_class == EVAL_CLASS_ENVIRONMENT
                         ? ((ev_bits & (EVAL_DYNAMIC_MIRROR | EVAL_SELF_ILLUMINATION)) == 0u &&
                             !(uintBitsToFloat(table.words[ev_at + 31u]) > 0.0) &&
                             (allow_wide_refl || ((ev_bits & EVAL_REFLECTION) == 0u &&
                                 !(uintBitsToFloat(table.words[ev_at + 24u]) > 0.0))))
                         : (ev_class == EVAL_CLASS_MODEL &&
+                            (ev_bits & EVAL_SELF_ILLUMINATION) == 0u &&
                             !(uintBitsToFloat(table.words[ev_at + 31u]) > 0.0) &&
                             (allow_wide_refl || (!(uintBitsToFloat(table.words[ev_at + 24u]) > 0.0) &&
                                 !(uintBitsToFloat(table.words[ev_at + 25u]) > 0.0)))));
@@ -922,7 +924,9 @@ void main()
                                 uint m2 = (m2w >> ((prim2 & 1u) << 4u)) & 0xFFFFu;
                                 uint ev2 = HIT_EVALS + m2 * 32u;
                                 uint eb2 = table.words[ev2 + 1u];
-                                bool em2 = ((eb2 & EVAL_SELF_ILLUMINATION) != 0u) ||
+                                bool mat2_can_sharc = (m2 >= LT2_MATERIALS_MOST) ||
+                                    ((LT2_PBR_WORD(m2, 1u) & (1u << 28u)) != 0u);
+                                bool em2 = !mat2_can_sharc || ((eb2 & EVAL_SELF_ILLUMINATION) != 0u) ||
                                     (uintBitsToFloat(table.words[ev2 + 31u]) > 0.0);
                                 bool refl2 = ((eb2 & (EVAL_DYNAMIC_MIRROR | EVAL_REFLECTION)) != 0u) ||
                                     (uintBitsToFloat(table.words[ev2 + 24u]) > 0.0);

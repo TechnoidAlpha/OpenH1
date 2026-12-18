@@ -140,10 +140,8 @@ void sec_diff_static_lamps(PtVertex v, vec3 sharc_albedo, vec3 origin, inout uin
     bool sec_regir_on = (own.seed.w & WF_FLAG_SECONDARY_REGIR) != 0u;
     bool use_regir_bounce = sec_regir_on && use_bvh &&
         wf_regir_cell_lookup_ex(v.p, v.face, wf_random_pair(h), count, regir_base, regir_c0);
-    bool indoor_bounce = (lt2_sun_count() == 0) ||
-        (lt2_buffers[WF_BUF_COUNTS].words[12] == 0u && lt2_buffers[WF_BUF_COUNTS].words[13] == 0u);
     int eff_candidates = use_regir_bounce
-        ? (indoor_bounce ? ((paired || candidates >= 4) ? 8 : 4) : 4)
+        ? (paired ? 2 : 3)
         : candidates;
     uint regir_stride = use_regir_bounce ? max(WF_REGIR_SLOTS / uint(max(eff_candidates, 1)), 1u) : 1u;
     uint regir_mask = regir_stride - 1u;
@@ -1105,14 +1103,19 @@ void sec_direct_suns_and_changing(PtVertex v, vec3 origin, bool specular_path, b
 // (HALO_PT_SPEC_MULTIBOUNCE) with rough diffuse hits handing off SHaRC multi-bounce cleanly to .rgen.
 void sec_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_weight, vec3 ray_through,
     uint ray_idx, uint packed_flags, inout uint h, bool delta, bool sharc_eligible, bool b2_can_sharc,
-    bool spec_capture, float hit_t, float ray_cone_y, bool is_bounce2)
+    bool spec_capture, float hit_t, float ray_cone_y, bool is_bounce2, bool hit_is_nee_emitter)
 {
     bool specular_path = (packed_flags & WF_RAY_FLAG_SPECULAR) != 0u;
     bool playable = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
     bool full_ser_b2_on = !is_bounce2 && (own.seed.w & SER_OWN_FLAG_BOUNCE2) != 0u;
     bool spec_mb_on = !is_bounce2 && (own.seed.w & SER_OWN_FLAG_SPEC_MULTIBOUNCE) != 0u;
     bool no_inline_mb = (own.read.w & WF_READ_FLAG_SER_NO_INLINE_MB) != 0;
-    float em_w = delta ? 1.0 : (specular_path ? (1.0 - smoothstep(0.03, 0.12, sqrt(max(ray_cone_y, 0.0)))) : 0.0);
+    // Keep tight [0.03, 0.12] rolloff ONLY for NEE-sampled radiosity emitters (prevents double-counting);
+    // non-NEE emissive models (e.g., door lock lights, consoles) reflect cleanly on glossy floors!
+    float cone_r = sqrt(max(ray_cone_y, 0.0));
+    float em_w = delta ? 1.0 : (specular_path
+        ? (1.0 - (hit_is_nee_emitter ? smoothstep(0.03, 0.12, cone_r) : smoothstep(0.35, 0.65, cone_r)))
+        : 0.0);
     f16vec3 pw_h = wf_to_f16_rad(primary_weight);
     f16vec3 rt_h = wf_to_f16_rad(ray_through);
     f16vec3 em_h = em_w > 0.0 ? wf_to_f16_rad(max(emission_if_delta, vec3(0.0)) * em_w) : f16vec3(0.0);
@@ -1815,7 +1818,8 @@ void main()
     if (!is_bounce2 && (own.seed.w & WF_FLAG_SECONDARY_GUIDED) != 0u)
         pt_vote_random = pcg4d(uvec4(ray_idx, own.seed.x, ray_idx, 0x564f5445u)).yz;
     sec_shade_vertex_pbr(v, surf.emission, weight_f, through_f,
-        ray_idx, packed_flags, h, delta, sharc_eligible, true, spec_capture, hit_t, cone.y, is_bounce2);
+        ray_idx, packed_flags, h, delta, sharc_eligible, true, spec_capture, hit_t, cone.y, is_bounce2,
+        (pbr_mat_flags(material) & PBR_MAT_HAS_RADIOSITY_EMIT) != 0u);
 #else
     uint h_instance = uint(gl_InstanceID);
     Committed c;
@@ -1934,7 +1938,8 @@ void main()
         }
     }
     sec_shade_vertex_pbr(v, surf.emission, weight_f, through_f,
-        ray_idx, packed_flags, h, delta, sharc_eligible, is_still_scenery, spec_capture, hit_t, cone.y, is_bounce2);
+        ray_idx, packed_flags, h, delta, sharc_eligible, is_still_scenery, spec_capture, hit_t, cone.y, is_bounce2,
+        (pbr_mat_flags(material) & PBR_MAT_HAS_RADIOSITY_EMIT) != 0u);
 #endif
 }
 

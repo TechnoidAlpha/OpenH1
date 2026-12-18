@@ -208,12 +208,11 @@ void main()
         {
             ivec2 r_px = (r_sz == screen_sz) ? pixel :
                 clamp(ivec2(floor(cur_uv * vec2(r_sz))), ivec2(0), r_sz - 1);
-            float prev_bias = texelFetch(lt2_float[LT2_TRANSP_REACTIVE], r_px, 0).r;
-            if (isnan(prev_bias) || isinf(prev_bias))
-                prev_bias = 0.0;
+            vec4 prev_pre = texelFetch(lt2_float[LT2_TRANSP_REACTIVE], r_px, 0);
+            float prev_bias = (isnan(prev_pre.a) || isinf(prev_pre.a)) ? 0.0 : prev_pre.a;
             float camo_bias = clamp(0.65 * intensity + 0.35 * fresnel_edge, 0.0, 1.0);
             float merged = max(prev_bias, camo_bias);
-            imageStore(lt2_float_out[LT2_TRANSP_REACTIVE], r_px, vec4(merged, 0.0, 0.0, merged));
+            imageStore(lt2_float_out[LT2_TRANSP_REACTIVE], r_px, vec4(prev_pre.rgb, merged));
         }
     }
 }

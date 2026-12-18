@@ -1000,9 +1000,11 @@ static int uniforms_update(const struct stream_pipeline *entry, int upload_const
 				raw_bias = -32.0f;
 			depth_bias = xgpu_reversed_depth_bias(1, raw_bias);
 		}
-		else if (!vkstream_s->definition->key.depth_write && vkstream_s->definition->key.depth_test &&
+		else if ((!vkstream_s->definition->key.depth_write || vkstream_glass.drawing) &&
+			vkstream_s->definition->key.depth_test &&
 			vkstream_s->definition->key.depth_function == XGPU_COMPARE_LESS_EQUAL &&
-			(vkstream_s->definition->key.blend || XGPU_HDR_SHADER_BLENDS(vkstream_s->definition->key.pixel.hdr)))
+			(vkstream_s->definition->key.blend || XGPU_HDR_SHADER_BLENDS(vkstream_s->definition->key.pixel.hdr) ||
+			vkstream_glass.drawing))
 		{
 			depth_bias = xgpu_reversed_depth_bias(1, visbuf_primary ? -32.0f : -2.0f);
 		}

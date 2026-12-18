@@ -1216,7 +1216,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
         if ((hot.flags & PBR_MAT_HAS_RADIOSITY_EMIT) != 0u && any(greaterThan(cold.emit_rad, vec3(0.0))))
             emission = max(cold.emit_rad, vec3(0.0));
         else
-            emission = max(emission * 2.2, vec3(0.0));
+            emission = max(emission * 2.2 * max(cold.emission_scale, 0.0), vec3(0.0));
 
         vec3 spec_scale = pow(max(vec3(r1_b) * factor, vec3(0.0)), vec3(2.2));
         vec3 specular = clamp(hot.f0_perp * spec_scale, vec3(0.0), vec3(1.0));

@@ -1007,8 +1007,8 @@ static int rr_upscale(const struct xgpu_vulkan_fsr_frame *view, const struct dls
 	for (i = 0; i < read_count; i++)
 		ok = ok && rr_size(read[i], render->width, render->height);
 	if (ok && dlss.calls && dlss.calls->abi >= 4 && pt->pre_transp &&
-		(pure_linear_hdr || (dlss.rr.bias_mask.view &&
-			dlss.rr.bias_mask.width == render->width && dlss.rr.bias_mask.height == render->height)))
+		dlss.rr.bias_mask.view &&
+		dlss.rr.bias_mask.width == render->width && dlss.rr.bias_mask.height == render->height)
 	{
 		const char *bm = getenv("HALO_PT_RR_BIAS_MASK");
 		use_bias = !(bm && !strcmp(bm, "0"));
@@ -1030,11 +1030,24 @@ static int rr_upscale(const struct xgpu_vulkan_fsr_frame *view, const struct dls
 	{
 		if (pure_linear_hdr)
 		{
-			/* Zero rr_transfer Mode 0 round-trip: view->color is already pure linear HDR RGBA16F
-			 * and pt->pre_transp channel R already holds the dynamic emissive bias mask. */
-			rr_barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
-				VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
-				dlss_ngx_stage(), VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+			/* Pure linear HDR: zero color decode/copy. When use_bias is active, run bias-only
+			 * rr_transfer (mode 3 | 4 = 7u) to diff post-transparent linear view->color against
+			 * pt->pre_transp into 1-channel R8 bias_mask so all pre-DLSS transparents (holograms,
+			 * cannon flash/smoke, particles) get full DLSS-RR reactive protection. */
+			if (use_bias)
+			{
+				rr_transfer(commands, sets[0], xgpu_vulkan_image_view(view->color), xgpu_vulkan_image_view(pt->diffuse_albedo),
+					dlss.rr.decoded.view, xgpu_vulkan_image_view(pt->pre_transp),
+					dlss.rr.bias_mask.view, render->width, render->height, 7u);
+				rr_barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+					dlss_ngx_stage(), VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+			}
+			else
+			{
+				rr_barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+					VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
+					dlss_ngx_stage(), VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+			}
 			frame.color = image_of(view->color, VK_IMAGE_ASPECT_COLOR_BIT);
 			frame.output = direct ? image_of(view->destination, VK_IMAGE_ASPECT_COLOR_BIT) :
 				(denoised_img ? image_of(denoised_img, VK_IMAGE_ASPECT_COLOR_BIT) : rr_image(&dlss.rr.denoised));
@@ -1057,8 +1070,7 @@ static int rr_upscale(const struct xgpu_vulkan_fsr_frame *view, const struct dls
 		frame.diffuse_albedo = image_of(pt->diffuse_albedo, VK_IMAGE_ASPECT_COLOR_BIT);
 		frame.specular_albedo = image_of(pt->specular_albedo, VK_IMAGE_ASPECT_COLOR_BIT);
 		if (use_bias)
-			frame.bias_current_color_mask = pure_linear_hdr ?
-				image_of(pt->pre_transp, VK_IMAGE_ASPECT_COLOR_BIT) : rr_image(&dlss.rr.bias_mask);
+			frame.bias_current_color_mask = rr_image(&dlss.rr.bias_mask);
 		memcpy(frame.jitter, view->jitter, sizeof(frame.jitter));
 		frame.motion_scale[0] = (float)render->width;
 		frame.motion_scale[1] = (float)render->height;

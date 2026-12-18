@@ -126,7 +126,7 @@ void main()
         vec4 spec_tex = lt2_fetch(LT2_IMAGE_FULL_SPECULAR_ALBEDO, p);
         lt2_pt_guide_reflectance(material, guide, spec_tex, f0, f90);
         pt_cube_tint(material, f0, f90);
-        vec3 em = max(lt2_fetch(LT2_IMAGE_FULL_EMISSION, p).rgb, vec3(0.0));
+        vec3 em = (albedo.a > 0.875) ? max(lt2_fetch(LT2_IMAGE_FULL_EMISSION, p).rgb, vec3(0.0)) : vec3(0.0);
         float em_l = max(em.r, max(em.g, em.b));
         vec3 rr_diff = clamp(max(albedo.rgb, em / (1.0 + em)), 0.0, 1.0);
         float rr_r = mix(clamp(roughness, 0.0, 1.0), 1.0, smoothstep(0.25, 1.5, em_l));

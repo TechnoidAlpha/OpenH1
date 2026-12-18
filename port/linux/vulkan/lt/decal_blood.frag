@@ -273,7 +273,8 @@ void main()
     {
         // Bioluminescent blood (e.g. glowingdrip): rich fluid core with soft rim emission.
         vec3 glow_lin = fluid_lin * (0.55 + 0.65 * thickness) * alpha;
-        out_albedo = vec4(0.0, 0.0, 0.0, mode == 6u ? alpha : 0.0);
+        float emit_mark = (mode == 6u) ? alpha : (any(greaterThan(glow_lin, vec3(1.0e-4))) ? 1.0 : 0.0);
+        out_albedo = vec4(0.0, 0.0, 0.0, emit_mark);
         out_emission = vec4(glow_lin, mode == 6u ? alpha : 0.0);
         out_specular = vec4(0.0);
         out_decal_light = wet_mark;

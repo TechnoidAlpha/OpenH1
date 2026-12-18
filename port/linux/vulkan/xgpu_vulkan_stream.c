@@ -690,20 +690,12 @@ static int depth_copy_make_ex(struct xgpu_vulkan_image *from, struct xgpu_vulkan
 		vkstream_pt_pass_trace_mark("pre_depth_copy", stream.bound_color, stream.bound_depth, vkstream_sky.category);
 	stream.bound_mode = -1;
 	xgpu_vulkan_set_target_views(NULL, into, 0, 1);
-	if (vkstream_pt_collapse_d3d8())
-	{
-		/* Fullscreen COMPARE_ALWAYS depth overwrite: LOAD_OP_DONT_CARE avoids the
-		   redundant depth+stencil clear; STENCIL_NONE preserves stencil when !clear_stencil
-		   and skips stencil writeback in both cases. */
-		xgpu_vulkan_pass_next_hint(XGPU_VK_HINT_DEPTH_DONT_CARE |
-			(clear_stencil ? XGPU_VK_HINT_STENCIL_DONT_CARE : 0u) |
-			XGPU_VK_HINT_STENCIL_NONE);
-	}
-	else
-	{
-		xgpu_vulkan_clear((const int32_t (*)[4])whole, 1,
-			XGPU_VULKAN_CLEAR_DEPTH | (clear_stencil ? XGPU_VULKAN_CLEAR_STENCIL : 0u), zero, 1.0f, 0);
-	}
+	/* Always clear depth (and stencil when requested) via hardware LOAD_OP_CLEAR before a
+	   fullscreen gl_FragDepth (DepthReplacing) write: LOAD_OP_DONT_CARE leaves NVIDIA Ada's
+	   8x8 coarse-Z / Z-cull RAM uninitialized/stale across frames (DepthReplacing forces
+	   Late-Z and does not initialize Z-cull tiles), causing 8x8 block & Moire rejections. */
+	xgpu_vulkan_clear((const int32_t (*)[4])whole, 1,
+		XGPU_VULKAN_CLEAR_DEPTH | (clear_stencil ? XGPU_VULKAN_CLEAR_STENCIL : 0u), zero, 1.0f, 0);
 	xgpu_vulkan_draw(&draw);
 	if (vkstream_pass_trace.active)
 		vkstream_pt_pass_trace_mark("depth_copy_make", NULL, into, vkstream_sky.category);
@@ -895,24 +887,13 @@ int vkstream_depth_upsample_make(struct xgpu_vulkan_image *from, struct xgpu_vul
 		int whole_dst = dst_rect[0] <= 0 && dst_rect[1] <= 0 &&
 			dst_rect[2] >= (int32_t)destination->width && dst_rect[3] >= (int32_t)destination->height;
 
-		if (vkstream_pt_collapse_d3d8() && whole_dst)
-		{
-			if (copy_stencil)
-			{
-				xgpu_vulkan_pass_next_hint(XGPU_VK_HINT_DEPTH_DONT_CARE);
-				xgpu_vulkan_clear((const int32_t (*)[4])clear_rect, 1, XGPU_VULKAN_CLEAR_STENCIL, zero, 1.0f, 0);
-			}
-			else
-			{
-				xgpu_vulkan_pass_next_hint(XGPU_VK_HINT_DEPTH_DONT_CARE | XGPU_VK_HINT_STENCIL_DONT_CARE |
-					XGPU_VK_HINT_STENCIL_NONE);
-			}
-		}
-		else
-		{
-			xgpu_vulkan_clear((const int32_t (*)[4])clear_rect, 1,
-				XGPU_VULKAN_CLEAR_STENCIL | (whole_dst ? XGPU_VULKAN_CLEAR_DEPTH : 0u), zero, 1.0f, 0);
-		}
+		/* Always clear depth + stencil via hardware LOAD_OP_CLEAR on full-target upsamples before
+		   the fullscreen gl_FragDepth (DepthReplacing) pass. Skipping LOAD_OP_CLEAR when scoped
+		   (copy_stencil == 0) left NVIDIA 8x8 Z-cull RAM stale after HUD DEPTH_DISCARD (producing
+		   8x8 native-res block & Moire depth-cull artifacts on scoped ocean and shields) and left
+		   stencil bit 0 dirty while dest_depth->stencil_clears still incremented. */
+		xgpu_vulkan_clear((const int32_t (*)[4])clear_rect, 1,
+			XGPU_VULKAN_CLEAR_STENCIL | (whole_dst ? XGPU_VULKAN_CLEAR_DEPTH : 0u), zero, 1.0f, 0);
 	}
 	draw.pipeline = depth_pipe;
 	draw.uniforms = depth_range;

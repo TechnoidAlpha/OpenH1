@@ -6931,9 +6931,14 @@ static void decal_outputs(struct module *m, int mode, unsigned int result, unsig
 		store(m, decal[0], vec4_of(m, none, alpha));
 		break;
 	case XGPU_SPIRV_DECAL_EMISSION:
-		store(m, albedo, vec4_of(m, none, zero));
+	{
+		unsigned int emit_mark = fclamp(m, 1,
+			fmul(m, 1, fdot(m, linear, constant_splat(m, 3, 1.0f)), constant_float(m, 10000.0f)),
+			0.0f, 1.0f);
+		store(m, albedo, vec4_of(m, none, emit_mark));
 		store(m, decal[0], vec4_of(m, linear, zero));
 		break;
+	}
 	case XGPU_SPIRV_DECAL_PREMULTIPLIED:
 		store(m, albedo, vec4_of(m, none, alpha));
 		store(m, decal[0], vec4_of(m, linear, alpha));

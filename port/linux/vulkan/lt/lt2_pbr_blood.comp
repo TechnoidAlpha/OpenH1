@@ -794,7 +794,7 @@ void main()
 
     if (wrote_em)
     {
-        vec4 cur_em = lt2_fetch(LT2_IMAGE_FULL_EMISSION, pixel);
+        vec4 cur_em = (alb.a > 0.875) ? lt2_fetch(LT2_IMAGE_FULL_EMISSION, pixel) : vec4(0.0);
         vec3 out_em = max(cur_em.rgb, vec3(0.0)) + min(accum_em, vec3(1.2));
         imageStore(lt2_float_out[LT2_IMAGE_FULL_EMISSION], pixel, vec4(out_em, max(cur_em.a, cov)));
     }

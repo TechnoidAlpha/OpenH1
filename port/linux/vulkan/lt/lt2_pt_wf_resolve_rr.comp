@@ -1645,7 +1645,8 @@ void main()
                         bias = max(bias, foliage_bias);
                     }
                     bias = clamp(bias, 0.0, 0.95);
-                    imageStore(lt2_float_out[WF_IMG_PRE_TRANSP], pixel, vec4(bias, 0.0, 0.0, bias));
+                    vec4 prev_pre = lt2_fetch(WF_IMG_PRE_TRANSP, pixel);
+                    imageStore(lt2_float_out[WF_IMG_PRE_TRANSP], pixel, vec4(prev_pre.rgb, max(prev_pre.a, bias)));
                 }
             }
         }

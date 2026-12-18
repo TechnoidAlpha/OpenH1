@@ -809,7 +809,8 @@ static void material_describe(long shader_index, struct world_rt_source_material
 			rgb[0] = 0.5f * (lower->red + upper->red);
 			rgb[1] = 0.5f * (lower->green + upper->green);
 			rgb[2] = 0.5f * (lower->blue + upper->blue);
-			if (model->multipurpose_map.index != NONE && rgb[0] + rgb[1] + rgb[2] > 1.0f / 255.0f)
+			if (model->multipurpose_map.index != NONE &&
+				(rgb[0] + rgb[1] + rgb[2] > 1.0f / 255.0f || model->self_illumination_color_source != 0))
 			{
 				material->self_illumination = 0xFF000000u;
 				for (channel = 0; channel < 3; channel++)
@@ -6898,6 +6899,119 @@ unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, un
 					vol_bitset_set(vol_contrail_replaced, HALO_PORT_MAXIMUM_CONTRAILS * 4u,
 						abs_ct * 4u + (unsigned int)inst);
 				}
+			}
+		}
+	}
+
+	/* 3. Dynamic projectile light+lens coronas without mgs2 widgets (e.g., thrown/stuck plasma
+	 * grenades whose iconic cyan plasma corona is authored as ligh -> lens_flare with zero
+	 * mesh self-illumination). Promoted to analytical 3D linear-HDR volumetric orbs rendered
+	 * post-DLSS / pre-bloom by lt2_volumetric_effects.comp. */
+	{
+		extern struct data_array *light_data;
+
+		if (light_data && light_data->valid && out_count < maximum)
+		{
+			struct vol_light_datum
+			{
+				struct datum_header header;
+				word flags;
+				long definition_index;
+				long rasterizer_light_index;
+				long marker;
+				long cluster_reference;
+				real_rgb_color color;
+				byte reserved20[0xC];
+				long object_index;
+				real_point3d position;
+				real_vector3d forward;
+				real_vector3d up;
+				real radius;
+			};
+			struct vol_light_def_hdr
+			{
+				byte reserved0[0x18];
+				real lens_flare_radius;
+				byte reserved1C[0xAC - 0x1C];
+				struct tag_reference lens_flare;
+			};
+			struct data_iterator lit;
+			struct vol_light_datum const *ld;
+
+			data_iterator_new(&lit, light_data);
+			while (out_count + 1u < maximum &&
+				(ld = (struct vol_light_datum const *)data_iterator_next(&lit)) != NULL)
+			{
+				struct object_datum const *pobj;
+				struct vol_light_def_hdr const *ldef;
+				float dx, dy, dz, r_halo, r_core, cr, cg, cb, cmax;
+				struct world_rt_vol_effect *dst;
+
+				if (ld->definition_index == NONE || ld->object_index == NONE)
+					continue;
+				pobj = (struct object_datum const *)object_try_and_get(ld->object_index);
+				if (!pobj || pobj->object.type != _object_type_projectile)
+					continue;
+				if (TEST_FLAG(pobj->object.flags, _object_invisible_bit))
+					continue;
+				if (pobj->object.first_widget_index != NONE)
+					continue;
+				ldef = (struct vol_light_def_hdr const *)tag_get(0x6C696768ul, ld->definition_index);
+				if (!ldef || ldef->lens_flare.index == NONE)
+					continue;
+				dx = ld->position.x - eye[0];
+				dy = ld->position.y - eye[1];
+				dz = ld->position.z - eye[2];
+				if (dx * dx + dy * dy + dz * dz > 160.0f * 160.0f)
+					continue;
+				cr = ld->color.red > 0.0f ? ld->color.red : 0.0f;
+				cg = ld->color.green > 0.0f ? ld->color.green : 0.0f;
+				cb = ld->color.blue > 0.0f ? ld->color.blue : 0.0f;
+				cmax = cr > cg ? (cr > cb ? cr : cb) : (cg > cb ? cg : cb);
+				if (cmax < 0.02f)
+					continue;
+				/* Linearize vibrant projectile plasma hue and give crisp hot core + turbulent aura */
+				cr = powf(vol_clampf(cr / cmax, 0.0f, 1.0f), 1.8f);
+				cg = powf(vol_clampf(cg / cmax, 0.0f, 1.0f), 1.8f);
+				cb = powf(vol_clampf(cb / cmax, 0.0f, 1.0f), 1.8f);
+				r_halo = vol_clampf(ldef->lens_flare_radius > 0.02f ? ldef->lens_flare_radius * 0.42f :
+					(ld->radius > 0.1f ? ld->radius * 0.10f : 0.14f), 0.10f, 0.24f);
+				r_core = vol_clampf(r_halo * 0.34f, 0.035f, 0.075f);
+
+				/* Outer turbulent plasma corona */
+				dst = &effects[out_count++];
+				dst->p0[0] = ld->position.x; dst->p0[1] = ld->position.y; dst->p0[2] = ld->position.z;
+				dst->p1[0] = ld->position.x; dst->p1[1] = ld->position.y; dst->p1[2] = ld->position.z;
+				dst->r0 = r_halo;
+				dst->r1 = r_halo;
+				dst->color0[0] = cr * 5.5f; dst->color0[1] = cg * 5.5f; dst->color0[2] = cb * 5.5f;
+				dst->color1[0] = cr * 5.5f; dst->color1[1] = cg * 5.5f; dst->color1[2] = cb * 5.5f;
+				dst->alpha0 = 0.85f;
+				dst->alpha1 = 0.85f;
+				dst->kind_flags = WORLD_RT_VOL_EFFECT_CAPSULE | WORLD_RT_VOL_EFFECT_FLAG_ADDITIVE |
+					WORLD_RT_VOL_EFFECT_FLAG_TURBULENT;
+				dst->seed = ((unsigned int)ld->object_index * 2654435761u) ^ 0x504C4153u;
+				dst->phase = phase;
+				dst->param = 1.0f;
+
+				/* Inner incandescent white-tinted plasma core (drives optical HDR bloom) */
+				dst = &effects[out_count++];
+				dst->p0[0] = ld->position.x; dst->p0[1] = ld->position.y; dst->p0[2] = ld->position.z;
+				dst->p1[0] = ld->position.x; dst->p1[1] = ld->position.y; dst->p1[2] = ld->position.z;
+				dst->r0 = r_core;
+				dst->r1 = r_core;
+				dst->color0[0] = (0.45f + 0.55f * cr) * 14.0f;
+				dst->color0[1] = (0.45f + 0.55f * cg) * 14.0f;
+				dst->color0[2] = (0.45f + 0.55f * cb) * 14.0f;
+				dst->color1[0] = dst->color0[0];
+				dst->color1[1] = dst->color0[1];
+				dst->color1[2] = dst->color0[2];
+				dst->alpha0 = 1.0f;
+				dst->alpha1 = 1.0f;
+				dst->kind_flags = WORLD_RT_VOL_EFFECT_CAPSULE | WORLD_RT_VOL_EFFECT_FLAG_ADDITIVE;
+				dst->seed = ((unsigned int)ld->object_index * 2246822519u) ^ 0x434F5245u;
+				dst->phase = phase;
+				dst->param = 1.0f;
 			}
 		}
 	}

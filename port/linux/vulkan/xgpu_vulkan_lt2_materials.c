@@ -1644,7 +1644,9 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 	if ((domain == PBR_DOMAIN_SENV || domain == PBR_DOMAIN_SOSO || domain == PBR_DOMAIN_SENV_ON_MODEL) &&
 		(flags & (PBR_MAT_IS_DYNAMIC_MIRROR | PBR_MAT_HAS_RADIOSITY_EMIT)) == 0u &&
 		!(radiosity_power > 0.0f) &&
-		!(domain == PBR_DOMAIN_SENV && (eval_bits & XGPU_WORLD_RT_EVAL_BIT_SELF_ILLUMINATION) != 0u))
+		!(domain == PBR_DOMAIN_SENV && (eval_bits & XGPU_WORLD_RT_EVAL_BIT_SELF_ILLUMINATION) != 0u) &&
+		!(domain == PBR_DOMAIN_SOSO && (ev->self_illumination != 0u ||
+			(eval_bits & XGPU_WORLD_RT_EVAL_BIT_SELF_ILLUMINATION) != 0u || emission_scale > 1.001f)))
 	{
 		flags |= PBR_MAT_CAN_SHARC_CACHE;
 	}

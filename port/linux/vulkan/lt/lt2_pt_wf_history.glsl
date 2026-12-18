@@ -1082,13 +1082,10 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
     bool sec_regir_on = (own.seed.w & WF_FLAG_SECONDARY_REGIR) != 0u;
     bool use_regir_bounce = sec_regir_on && use_bvh &&
         wf_regir_cell_lookup_ex(v.p, v.face, wf_random_pair(h), count, regir_base, regir_c0);
-    // Wave 18B: Secondary-Vertex ReGIR draws 8 stratified L2-resident candidates per indoor bounce
-    // (4 on sunlit/bounce-2) vs 2 Light-BVH descents, picking the locally dominant front-facing
-    // corridor emitter at near-zero cost while falling back cleanly to Light BVH if empty/OOB.
-    bool indoor_bounce = (lt2_sun_count() == 0) ||
-        (lt2_buffers[WF_BUF_COUNTS].words[12] == 0u && lt2_buffers[WF_BUF_COUNTS].words[13] == 0u);
+    // Secondary-Vertex ReGIR draws 2-3 stratified O(1) L2 candidates (matching BVH candidate count
+    // without the 8x corridor explosion on lamp-dense indoor levels like c40).
     int eff_candidates = use_regir_bounce
-        ? (indoor_bounce ? ((paired || candidates >= 4) ? 8 : 4) : 4)
+        ? (paired ? 2 : 3)
         : candidates;
     uint regir_stride = use_regir_bounce ? max(WF_REGIR_SLOTS / uint(max(eff_candidates, 1)), 1u) : 1u;
     uint regir_mask = regir_stride - 1u;
