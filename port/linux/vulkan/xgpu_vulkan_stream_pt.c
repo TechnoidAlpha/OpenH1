@@ -25,6 +25,30 @@ int vkstream_pt_linear_tables(void)
 }
 
 
+int vkstream_pt_native_transparents_setting(void)
+{
+	static int enabled = -1;
+
+	if (enabled < 0)
+	{
+		const char *env = getenv("HALO_PT_NATIVE_TRANSPARENTS");
+
+		enabled = (!env || !*env || strcmp(env, "0") != 0) ? 1 : 0;
+	}
+	return enabled;
+}
+
+int vkstream_pt_native_transparents_on(void)
+{
+	return vkstream_pt_native_transparents_setting() &&
+		!vkstream_s->preparing &&
+		xgpu_vulkan_lt_mode() &&
+		xgpu_vulkan_pt_on() &&
+		vkstream_s->pt_linear_3d &&
+		vkstream_s->samples <= 1 &&
+		vkstream_s->views <= 1;
+}
+
 void vkstream_sky_planet_cache_clear(void)
 {
 	int i;
@@ -362,6 +386,12 @@ static int prepass_shaders(void)
 
 void vkstream_prepass_prepare(void)
 {
+	if (xgpu_vulkan_lt_mode() && xgpu_vulkan_pt_on() && vkstream_pt_native_transparents_setting())
+	{
+		xgpu_vulkan_lt2_kernel_prepare("lt2_pt_transparents.comp");
+		(void)xgpu_vulkan_lt2_kernel("lt2_pt_camo_layer.frag");
+		(void)xgpu_vulkan_lt2_kernel("lt2_pt_shield.frag");
+	}
 	if (xgpu_vulkan_lt_mode() || !prepass_shaders())
 		return;
 	(void)xgpu_vulkan_pipeline_prepare(&vkstream_prepass.pass);

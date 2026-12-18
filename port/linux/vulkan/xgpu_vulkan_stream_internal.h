@@ -984,6 +984,7 @@ struct vkstream_pt_pass_trace_state
 	struct xgpu_vulkan_statistics frame_start, last;
 	uint32_t deferred_clears, discarded_clears, sky_clears_saved;
 	uint32_t glass_passes_skipped, depth_snap_swaps, prepass_mrt_clears_saved;
+	uint32_t camo_blits_skipped, camo_pt_draws, shield_pt_draws;
 	uint32_t count;
 	struct
 	{
@@ -1139,6 +1140,11 @@ void vkstream_rt_shadows_reset_preparing(void);
 /* ---------- xgpu_vulkan_stream_pt.c (LT2/PT pre-pass, material G-buffer, PT primary, sky planets) */
 
 int vkstream_pt_linear_tables(void);
+int vkstream_pt_native_transparents_setting(void);
+int vkstream_pt_native_transparents_on(void);
+int xgpu_vulkan_lt2_pt_camo_rects(struct xgpu_vulkan_image *layer, const int32_t (*rectangles)[4],
+	uint32_t rectangle_count, const int32_t viewport[4], struct xgpu_vulkan_image *screen,
+	struct xgpu_vulkan_image *bg_snapshot);
 void vkstream_sky_planet_cache_clear(void);
 int vkstream_sky_planet_ready(void);
 int vkstream_pt_fast_path_on(void);
