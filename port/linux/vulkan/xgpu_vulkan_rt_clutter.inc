@@ -1374,6 +1374,49 @@ static void rt_terrain_apply_if_needed(void)
 	mesh->count = bsp_out.tri_count;
 	mesh->vertex_count = bsp_out.vertex_count;
 	mesh->opaque_count = bsp_out.opaque_count;
+	/* Refresh glass/cutout split immediately so mesh->cutout_end is never stale before
+	 * rt_omm_make() runs later in this same frame. */
+	rt_mesh_glass_release(mesh);
+	rt_mesh_prepare_glass_split(bsp_id, mesh);
+	if (mesh->omm == RT_OMM_WANTED)
+	{
+		free(mesh->omm_uvs);
+		free(mesh->omm_materials);
+		mesh->omm_uvs = NULL;
+		mesh->omm_materials = NULL;
+		if (rt.micromaps && mesh->opaque_count < mesh->cutout_end)
+		{
+			mesh->omm_uvs = malloc((size_t)bsp_out.vertex_count * 8u);
+			mesh->omm_materials = malloc((size_t)(bsp_out.tri_count - mesh->opaque_count) * 2u);
+			if (mesh->omm_uvs && mesh->omm_materials)
+			{
+				for (i = 0u; i < bsp_out.vertex_count; i++)
+				{
+					mesh->omm_uvs[i * 2u] = bsp_out.attrs[i].uv[0];
+					mesh->omm_uvs[i * 2u + 1u] = bsp_out.attrs[i].uv[1];
+				}
+				for (i = mesh->opaque_count; i < bsp_out.tri_count; i++)
+				{
+					uint32_t mw = rt.hit_words[mats_at + (i >> 1u)];
+
+					mesh->omm_materials[i - mesh->opaque_count] = (uint16_t)((mw >> ((i & 1u) << 4u)) & 0xFFFFu);
+				}
+				rt.omm_wanted_any = 1;
+			}
+			else
+			{
+				free(mesh->omm_uvs);
+				free(mesh->omm_materials);
+				mesh->omm_uvs = NULL;
+				mesh->omm_materials = NULL;
+				mesh->omm = RT_OMM_NONE;
+			}
+		}
+		else
+		{
+			mesh->omm = RT_OMM_NONE;
+		}
+	}
 	free(mesh->emitter_materials);
 	mesh->emitter_materials = NULL;
 	mesh->emitter_material_count = 0;

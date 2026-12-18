@@ -32,13 +32,13 @@
 #define SHARC_BUFFER_BYTES        (SHARC_BUCKETS * SHARC_WORDS_PER_BUCKET * 4u)
 
 #define SHARC_SCALE               1024.0
-#define SHARC_MIN_SAMPLES         6u
-#define SHARC_PROBE_LIMIT         4u
+#define SHARC_MIN_SAMPLES         4u
+#define SHARC_PROBE_LIMIT         8u
 #define SHARC_MAX_RADIANCE        16.0
 #define SHARC_MAX_ACCUM_SAMPLES   4096u
 
 #define SHARC_BASE_CELL           0.30
-#define SHARC_DIST_SCALE          0.025
+#define SHARC_DIST_SCALE          0.040
 #define SHARC_MAX_LOD             7
 
 #define SHARC_DEFAULT_MAX_HISTORY 64u
@@ -56,13 +56,49 @@ uint sharc_normal_bin(vec3 face)
     return face.z >= 0.0 ? 4u : 5u;
 }
 
-// Compute adaptive distance-based 64-bit collision-free spatial key and initial bucket index.
-// lod_bias shifts the spatial cell size by 2^lod_bias (0 = primary LOD, 1 = coarser fallback).
+// On sloped outdoor geometry (dunes, cliffs, boulders, foliage) whose face normal sits within
+// ~12 degrees of a 45-degree boundary between two cube-face normal bins, return the secondary
+// bin so neighboring displaced triangles in the same voxel do not split across bin seams.
+// Axis-aligned indoor walls and floors have second_axis << primary_axis and return false.
+bool sharc_alt_normal_bin(vec3 face, out uint alt_bin)
+{
+    vec3 a = abs(face);
+    if (a.x >= a.y && a.x >= a.z)
+    {
+        if (a.y >= a.z)
+        {
+            alt_bin = face.y >= 0.0 ? 2u : 3u;
+            return a.y >= 0.65 * a.x;
+        }
+        alt_bin = face.z >= 0.0 ? 4u : 5u;
+        return a.z >= 0.65 * a.x;
+    }
+    if (a.y >= a.z)
+    {
+        if (a.x >= a.z)
+        {
+            alt_bin = face.x >= 0.0 ? 0u : 1u;
+            return a.x >= 0.65 * a.y;
+        }
+        alt_bin = face.z >= 0.0 ? 4u : 5u;
+        return a.z >= 0.65 * a.y;
+    }
+    if (a.x >= a.y)
+    {
+        alt_bin = face.x >= 0.0 ? 0u : 1u;
+        return a.x >= 0.65 * a.z;
+    }
+    alt_bin = face.y >= 0.0 ? 2u : 3u;
+    return a.y >= 0.65 * a.z;
+}
+
+// Compute adaptive distance-based 64-bit collision-free spatial key and initial bucket index
+// for an explicit quantized normal bin and LOD bias.
 // Returns uvec3(key_lo, key_hi, base_idx):
 //   .x = key_lo (always non-zero; 0u denotes an empty bucket)
 //   .y = key_hi (always non-zero; exact cell coordinates + normal bin + LOD)
 //   .z = base_idx in [0, SHARC_BUCKETS - 1]
-uvec3 sharc_hash_key_lod(vec3 p, vec3 face, vec3 cam_pos, int lod_bias)
+uvec3 sharc_hash_key_bin(vec3 p, uint norm_bin, vec3 cam_pos, int lod_bias)
 {
     float dist = length(p - cam_pos);
     float target_cell = max(SHARC_BASE_CELL, dist * SHARC_DIST_SCALE);
@@ -70,7 +106,6 @@ uvec3 sharc_hash_key_lod(vec3 p, vec3 face, vec3 cam_pos, int lod_bias)
     float cell = SHARC_BASE_CELL * exp2(float(lod));
 
     ivec3 grid = clamp(ivec3(floor(p / cell)), ivec3(-131072), ivec3(131071));
-    uint norm_bin = sharc_normal_bin(face);
     uint ulod = uint(lod) & 0x7u;
 
     uint ux = uint(grid.x) & 0x3FFFFu;
@@ -84,6 +119,11 @@ uvec3 sharc_hash_key_lod(vec3 p, vec3 face, vec3 cam_pos, int lod_bias)
 
     uint base_idx = pcg4d(uvec4(key_lo, key_hi, 0x53484152u, 0x43414348u)).x & SHARC_BUCKET_MASK;
     return uvec3(key_lo, key_hi, base_idx);
+}
+
+uvec3 sharc_hash_key_lod(vec3 p, vec3 face, vec3 cam_pos, int lod_bias)
+{
+    return sharc_hash_key_bin(p, sharc_normal_bin(face), cam_pos, lod_bias);
 }
 
 // Exact bijective inverse of sharc_hash_key_lod: decode world-space voxel center and cell size

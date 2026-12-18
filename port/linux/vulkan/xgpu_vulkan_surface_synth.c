@@ -35,6 +35,8 @@ Track 4 — Unified GPU PBR Surface Derivation Layer:
 #define SURFACE_WEAPON_RETRY_LIMIT 120u
 #define SURFACE_RETIRE_MAX 64u
 #define SURFACE_MAX_MIP_VIEWS 32u
+#define SURFACE_TERRAIN_LUT_COUNT 11u
+#define SURFACE_TERRAIN_PASS_COUNT 7u
 
 #define SYNTH_VK_FUNCTIONS(F) \
 	F(vkCreateDescriptorSetLayout) \
@@ -64,8 +66,8 @@ _Static_assert(XGPU_ASSET_HUMAN_PROFILE_MAX_ID < SURFACE_HUMAN_PROFILES_MAX,
 	"SURFACE_HUMAN_PROFILES_MAX must accommodate all human profiles");
 _Static_assert(
 	(XGPU_ASSET_BAKE_MANIFEST_COUNT + XGPU_ASSET_HUMAN_PROFILE_MANIFEST_COUNT + XGPU_ASSET_CHIEF_BAKE_COUNT) *
-		XGPU_ASSET_TRACK4_SLOTS_PER_BAKE <= XGPU_ASSET_TRACK4_BINDLESS_BUDGET,
-	"Track 4 baked normal+ORM slots must fit within the 384-slot host bindless budget");
+		XGPU_ASSET_TRACK4_SLOTS_PER_BAKE + SURFACE_TERRAIN_LUT_COUNT <= XGPU_ASSET_TRACK4_BINDLESS_BUDGET,
+	"Track 4 + terrain/rock LUT bindless slots must fit within the 384-slot host bindless budget");
 
 /* Single source of truth for FP weapon/hand bake recipes (xgpu_vulkan_asset_manifest.h). */
 #define surface_recipes xgpu_asset_bake_manifest
@@ -113,6 +115,8 @@ static struct
 	int chief_enabled;
 	int weapons_checked;
 	int weapons_enabled;
+	int terrain_checked;
+	int terrain_enabled;
 	int failed;
 	unsigned generation;
 	unsigned reloads;
@@ -137,6 +141,9 @@ static struct
 	VkPipelineLayout human_pipe_layout;
 	VkPipeline human_pipeline;
 	VkPipeline chief_pipeline;
+	VkDescriptorSetLayout terrain_set_layout;
+	VkPipelineLayout terrain_pipe_layout;
+	VkPipeline terrain_pipeline;
 	struct synth_retire_entry retire[SURFACE_RETIRE_MAX];
 #define F(name) PFN_##name name;
 	SYNTH_VK_FUNCTIONS(F)
@@ -167,6 +174,14 @@ static struct
 	int weapon_scan_done;
 	int weapon_logged;
 	uint8_t weapon_attached[PBR_MATERIALS_MAX];
+
+	/* Load-time seamless tileable terrain/rock LUT & Toksvig micro-PBR cache */
+	uint32_t terrain_scenery_gen;
+	int terrain_scan_done;
+	int terrain_baked;
+	int terrain_logged;
+	struct xgpu_vulkan_image *terrain_imgs[SURFACE_TERRAIN_LUT_COUNT];
+	uint16_t terrain_slots[SURFACE_TERRAIN_LUT_COUNT];
 } synth;
 
 static int surface_synth_enabled(void)
@@ -227,6 +242,18 @@ static int surface_synth_weapons_enabled(void)
 		synth.weapons_enabled = (!env || env[0] == '\0' || strcmp(env, "0") != 0) ? 1 : 0;
 	}
 	return synth.weapons_enabled;
+}
+
+static int surface_synth_terrain_enabled(void)
+{
+	if (!synth.terrain_checked)
+	{
+		const char *env = getenv("HALO_SURFACE_BAKE_TERRAIN");
+
+		synth.terrain_checked = 1;
+		synth.terrain_enabled = (!env || env[0] == '\0' || strcmp(env, "0") != 0) ? 1 : 0;
+	}
+	return synth.terrain_enabled;
 }
 
 static void synth_retire_destroy_slot(struct synth_retire_entry *e)
@@ -350,6 +377,9 @@ static int surface_synth_compute_ready(void)
 		synth.human_pipe_layout = VK_NULL_HANDLE;
 		synth.human_pipeline = VK_NULL_HANDLE;
 		synth.chief_pipeline = VK_NULL_HANDLE;
+		synth.terrain_set_layout = VK_NULL_HANDLE;
+		synth.terrain_pipe_layout = VK_NULL_HANDLE;
+		synth.terrain_pipeline = VK_NULL_HANDLE;
 		memset(synth.retire, 0, sizeof(synth.retire));
 		synth.compute_ready = 0;
 		synth.compute_failed = 0;
@@ -373,6 +403,11 @@ static int surface_synth_compute_ready(void)
 		{
 			synth_retire_push(VK_NULL_HANDLE, synth.chief_pipeline, NULL, 0u, serial);
 			synth.chief_pipeline = VK_NULL_HANDLE;
+		}
+		if (synth.terrain_pipeline != VK_NULL_HANDLE)
+		{
+			synth_retire_push(VK_NULL_HANDLE, synth.terrain_pipeline, NULL, 0u, serial);
+			synth.terrain_pipeline = VK_NULL_HANDLE;
 		}
 		synth.compute_ready = 0;
 		synth.compute_failed = 0;
@@ -473,18 +508,62 @@ static int surface_synth_compute_ready(void)
 		}
 	}
 
+	if (synth.terrain_set_layout == VK_NULL_HANDLE)
+	{
+		VkDescriptorSetLayoutBinding bindings[2];
+		VkDescriptorSetLayoutCreateInfo linfo;
+		VkPushConstantRange push;
+		VkPipelineLayoutCreateInfo pinfo;
+		uint32_t k;
+
+		memset(bindings, 0, sizeof(bindings));
+		for (k = 0u; k < 2u; k++)
+		{
+			bindings[k].binding = k;
+			bindings[k].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+			bindings[k].descriptorCount = 1u;
+			bindings[k].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+		}
+		memset(&linfo, 0, sizeof(linfo));
+		linfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+		linfo.bindingCount = 2u;
+		linfo.pBindings = bindings;
+		if (synth.vkCreateDescriptorSetLayout(synth.vk_device, &linfo, NULL, &synth.terrain_set_layout) != VK_SUCCESS)
+		{
+			synth.compute_failed = 1;
+			return 0;
+		}
+		memset(&push, 0, sizeof(push));
+		push.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+		push.size = 16u;
+		memset(&pinfo, 0, sizeof(pinfo));
+		pinfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+		pinfo.setLayoutCount = 1u;
+		pinfo.pSetLayouts = &synth.terrain_set_layout;
+		pinfo.pushConstantRangeCount = 1u;
+		pinfo.pPushConstantRanges = &push;
+		if (synth.vkCreatePipelineLayout(synth.vk_device, &pinfo, NULL, &synth.terrain_pipe_layout) != VK_SUCCESS)
+		{
+			synth.compute_failed = 1;
+			return 0;
+		}
+	}
+
 	if (synth.toksvig_pipeline == VK_NULL_HANDLE)
 		synth.toksvig_pipeline = synth_make_compute_pipeline("lt2_surface_mip_toksvig.comp", synth.toksvig_pipe_layout);
 	if (synth.human_pipeline == VK_NULL_HANDLE)
 		synth.human_pipeline = synth_make_compute_pipeline("lt2_surface_bake_human.comp", synth.human_pipe_layout);
 	if (synth.chief_pipeline == VK_NULL_HANDLE)
 		synth.chief_pipeline = synth_make_compute_pipeline("lt2_surface_bake_chief.comp", synth.human_pipe_layout);
+	if (synth.terrain_pipeline == VK_NULL_HANDLE)
+		synth.terrain_pipeline = synth_make_compute_pipeline("lt2_surface_bake_terrain.comp", synth.terrain_pipe_layout);
 
 	synth.compute_generation = gen;
 	synth.compute_reloads = reloads;
 	synth.compute_ready = (synth.toksvig_pipeline != VK_NULL_HANDLE ||
 		synth.human_pipeline != VK_NULL_HANDLE ||
-		synth.chief_pipeline != VK_NULL_HANDLE);
+		synth.chief_pipeline != VK_NULL_HANDLE ||
+		synth.terrain_pipeline != VK_NULL_HANDLE);
 	if (!synth.compute_ready)
 		synth.compute_failed = 1;
 	return synth.compute_ready;
@@ -1313,6 +1392,275 @@ static void surface_synth_bake_chief_frame(void)
 	}
 }
 
+static int surface_synth_publish_terrain_luts(void)
+{
+	static const uint32_t usages[SURFACE_TERRAIN_LUT_COUNT] = {
+		XGPU_VULKAN_RT_HOST_TEX_NORMAL, /* 0: noise (RGBA16F) */
+		XGPU_VULKAN_RT_HOST_TEX_NORMAL, /* 1: voronoi (RGBA16F) */
+		XGPU_VULKAN_RT_HOST_TEX_NORMAL, /* 2: beach_ripple (RGBA16F) */
+		XGPU_VULKAN_RT_HOST_TEX_NORMAL, /* 3: beach_micro_norm (RGBA16F) */
+		XGPU_VULKAN_RT_HOST_TEX_MASK,   /* 4: beach_micro_orm (RGBA8) */
+		XGPU_VULKAN_RT_HOST_TEX_NORMAL, /* 5: ground_micro_norm (RGBA16F) */
+		XGPU_VULKAN_RT_HOST_TEX_MASK,   /* 6: ground_micro_orm (RGBA8) */
+		XGPU_VULKAN_RT_HOST_TEX_NORMAL, /* 7: turf_micro_norm (RGBA16F) */
+		XGPU_VULKAN_RT_HOST_TEX_MASK,   /* 8: turf_micro_orm (RGBA8) */
+		XGPU_VULKAN_RT_HOST_TEX_NORMAL, /* 9: rock_micro_norm (RGBA16F) */
+		XGPU_VULKAN_RT_HOST_TEX_MASK,   /* 10: rock_micro_orm (RGBA8) */
+	};
+	struct xgpu_pbr_material lut_mat;
+	uint16_t slots[SURFACE_TERRAIN_LUT_COUNT];
+	uint32_t i;
+
+	if (!xgpu_vulkan_rt_ready())
+		return 0;
+	for (i = 0u; i < SURFACE_TERRAIN_LUT_COUNT; i++)
+	{
+		if (!synth.terrain_imgs[i])
+			return 0;
+		slots[i] = xgpu_vulkan_rt_register_host_image(synth.terrain_imgs[i], usages[i]);
+		if (slots[i] == 0u)
+			return 0;
+	}
+	memcpy(synth.terrain_slots, slots, sizeof(slots));
+	memset(&lut_mat, 0, sizeof(lut_mat));
+	lut_mat.header = XGPU_SURFACE_SYNTH_TERRAIN_LUT_MAGIC;
+	lut_mat.flags = 0u;
+	lut_mat.slots_01 = (uint32_t)slots[0] | ((uint32_t)slots[1] << 16u);
+	lut_mat.slots_23 = (uint32_t)slots[2] | ((uint32_t)slots[3] << 16u);
+	lut_mat.slots_45 = (uint32_t)slots[4] | ((uint32_t)slots[5] << 16u);
+	lut_mat.slots_67 = (uint32_t)slots[6] | ((uint32_t)slots[7] << 16u);
+	lut_mat.slots_89 = (uint32_t)slots[8] | ((uint32_t)slots[9] << 16u);
+	lut_mat.f0_perp_rg = (uint32_t)slots[10];
+	xgpu_vulkan_lt2_materials_set_synthetic(XGPU_SURFACE_SYNTH_TERRAIN_LUT_MAT_ID, &lut_mat);
+	return 1;
+}
+
+static int surface_synth_bake_terrain_all(void)
+{
+	static const int is_orm[SURFACE_TERRAIN_LUT_COUNT] = {
+		0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1
+	};
+	static const uint32_t pass_primary[SURFACE_TERRAIN_PASS_COUNT] = {
+		0u, 1u, 2u, 3u, 5u, 7u, 9u
+	};
+	static const uint32_t pass_orm[SURFACE_TERRAIN_PASS_COUNT] = {
+		4u, 4u, 4u, 4u, 6u, 8u, 10u
+	};
+	uint32_t bake_size = XGPU_SURFACE_SYNTH_TERRAIN_BAKE_SIZE;
+	struct xgpu_vulkan_image_description idesc;
+	struct xgpu_vulkan_image *imgs[SURFACE_TERRAIN_LUT_COUNT];
+	VkImageView views[SURFACE_TERRAIN_LUT_COUNT];
+	VkDescriptorPoolSize psize;
+	VkDescriptorPoolCreateInfo pinfo;
+	VkDescriptorPool pool = VK_NULL_HANDLE;
+	VkDescriptorSetLayout layouts[SURFACE_TERRAIN_PASS_COUNT];
+	VkDescriptorSet sets[SURFACE_TERRAIN_PASS_COUNT];
+	VkDescriptorSetAllocateInfo ainfo;
+	VkCommandBuffer cmd;
+	uint32_t i, p;
+
+	if (!surface_synth_compute_ready() || synth.terrain_pipeline == VK_NULL_HANDLE)
+		return 0;
+
+	memset(imgs, 0, sizeof(imgs));
+	memset(views, 0, sizeof(views));
+
+	memset(&idesc, 0, sizeof(idesc));
+	idesc.type = XGPU_VULKAN_IMAGE_2D;
+	idesc.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_COMPUTE;
+	idesc.width = bake_size;
+	idesc.height = bake_size;
+	idesc.depth_or_layers = 1u;
+	idesc.levels = mip_count(bake_size, bake_size);
+
+	for (i = 0u; i < SURFACE_TERRAIN_LUT_COUNT; i++)
+	{
+		idesc.format = is_orm[i] ? XGPU_VULKAN_FORMAT_RGBA8 : XGPU_VULKAN_FORMAT_RGBA16F;
+		imgs[i] = xgpu_vulkan_image_create(&idesc);
+		if (!imgs[i] || !xgpu_vulkan_image_storage(imgs[i]))
+			goto fail;
+		views[i] = synth_make_mip_view(imgs[i], 0u);
+		if (views[i] == VK_NULL_HANDLE)
+			goto fail;
+	}
+
+	memset(&psize, 0, sizeof(psize));
+	psize.type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+	psize.descriptorCount = SURFACE_TERRAIN_PASS_COUNT * 2u;
+	memset(&pinfo, 0, sizeof(pinfo));
+	pinfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+	pinfo.maxSets = SURFACE_TERRAIN_PASS_COUNT;
+	pinfo.poolSizeCount = 1u;
+	pinfo.pPoolSizes = &psize;
+	if (synth.vkCreateDescriptorPool(synth.vk_device, &pinfo, NULL, &pool) != VK_SUCCESS)
+		goto fail;
+
+	for (p = 0u; p < SURFACE_TERRAIN_PASS_COUNT; p++)
+		layouts[p] = synth.terrain_set_layout;
+	memset(&ainfo, 0, sizeof(ainfo));
+	ainfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+	ainfo.descriptorPool = pool;
+	ainfo.descriptorSetCount = SURFACE_TERRAIN_PASS_COUNT;
+	ainfo.pSetLayouts = layouts;
+	if (synth.vkAllocateDescriptorSets(synth.vk_device, &ainfo, sets) != VK_SUCCESS)
+		goto fail;
+
+	for (p = 0u; p < SURFACE_TERRAIN_PASS_COUNT; p++)
+	{
+		VkDescriptorImageInfo di[2];
+		VkWriteDescriptorSet writes[2];
+		uint32_t k;
+
+		memset(di, 0, sizeof(di));
+		di[0].imageView = views[pass_primary[p]];
+		di[0].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+		di[1].imageView = views[pass_orm[p]];
+		di[1].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+		memset(writes, 0, sizeof(writes));
+		for (k = 0u; k < 2u; k++)
+		{
+			writes[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+			writes[k].dstSet = sets[p];
+			writes[k].dstBinding = k;
+			writes[k].descriptorCount = 1u;
+			writes[k].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+			writes[k].pImageInfo = &di[k];
+		}
+		synth.vkUpdateDescriptorSets(synth.vk_device, 2u, writes, 0u, NULL);
+	}
+
+	xgpu_vulkan_outside_kernel("lt2_surface_bake_terrain.comp");
+	cmd = xgpu_vulkan_outside_begin(NULL, 0u, imgs, SURFACE_TERRAIN_LUT_COUNT);
+	xgpu_vulkan_outside_kernel(NULL);
+	synth.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, synth.terrain_pipeline);
+	for (p = 0u; p < SURFACE_TERRAIN_PASS_COUNT; p++)
+	{
+		uint32_t params[4];
+
+		params[0] = bake_size;
+		params[1] = bake_size;
+		params[2] = p;
+		params[3] = 0u;
+		synth.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+			synth.terrain_pipe_layout, 0u, 1u, &sets[p], 0u, NULL);
+		synth.vkCmdPushConstants(cmd, synth.terrain_pipe_layout,
+			VK_SHADER_STAGE_COMPUTE_BIT, 0u, (uint32_t)sizeof(params), params);
+		synth.vkCmdDispatch(cmd, (bake_size + 7u) / 8u, (bake_size + 7u) / 8u, 1u);
+	}
+	xgpu_vulkan_outside_end(cmd);
+
+	synth_retire_push(pool, VK_NULL_HANDLE, views, SURFACE_TERRAIN_LUT_COUNT, xgpu_vulkan_serial());
+	pool = VK_NULL_HANDLE;
+	memset(views, 0, sizeof(views));
+
+	/* Linear box mips for signed noise, Voronoi bisector, and ripple slope/shadow LUTs */
+	xgpu_vulkan_image_make_levels(imgs[0], 1);
+	xgpu_vulkan_image_make_levels(imgs[1], 1);
+	xgpu_vulkan_image_make_levels(imgs[2], 1);
+
+	/* Physical Toksvig normal-variance roughness mip chains for all 4 biome micro-PBR pairs */
+	surface_synth_generate_mips(imgs[3], imgs[4]);
+	surface_synth_generate_mips(imgs[5], imgs[6]);
+	surface_synth_generate_mips(imgs[7], imgs[8]);
+	surface_synth_generate_mips(imgs[9], imgs[10]);
+
+	for (i = 0u; i < SURFACE_TERRAIN_LUT_COUNT; i++)
+		synth.terrain_imgs[i] = imgs[i];
+	if (!surface_synth_publish_terrain_luts())
+	{
+		for (i = 0u; i < SURFACE_TERRAIN_LUT_COUNT; i++)
+		{
+			xgpu_vulkan_rt_unregister_host_image(synth.terrain_imgs[i]);
+			xgpu_vulkan_image_destroy(synth.terrain_imgs[i]);
+			synth.terrain_imgs[i] = NULL;
+			synth.terrain_slots[i] = 0u;
+		}
+		return 0;
+	}
+	synth.terrain_baked = 1;
+	return 1;
+
+fail:
+	if (pool != VK_NULL_HANDLE)
+		synth.vkDestroyDescriptorPool(synth.vk_device, pool, NULL);
+	for (i = 0u; i < SURFACE_TERRAIN_LUT_COUNT; i++)
+	{
+		if (views[i] != VK_NULL_HANDLE)
+			synth.vkDestroyImageView(synth.vk_device, views[i], NULL);
+		if (imgs[i])
+			xgpu_vulkan_image_destroy(imgs[i]);
+	}
+	return 0;
+}
+
+static void surface_synth_bake_terrain_frame(void)
+{
+	uint32_t gen, mat_id;
+	int needs_terrain = 0;
+
+	if (!surface_synth_enabled() || !surface_synth_terrain_enabled())
+		return;
+	if (!xgpu_vulkan_rt_ready() || xgpu_vulkan_lt_mode() == XGPU_VULKAN_LT_OFF)
+		return;
+	gen = xgpu_vulkan_lt2_materials_scenery_gen();
+	if (gen == 0u)
+		return;
+
+	if (synth.terrain_baked)
+	{
+		uint16_t cur0 = xgpu_vulkan_rt_register_host_image(synth.terrain_imgs[0],
+			XGPU_VULKAN_RT_HOST_TEX_NORMAL);
+		if (gen != synth.terrain_scenery_gen || cur0 != synth.terrain_slots[0])
+		{
+			synth.terrain_scenery_gen = gen;
+			surface_synth_publish_terrain_luts();
+		}
+		return;
+	}
+
+	if (gen != synth.terrain_scenery_gen)
+	{
+		synth.terrain_scenery_gen = gen;
+		synth.terrain_scan_done = 0;
+	}
+	if (synth.terrain_scan_done)
+		return;
+
+	for (mat_id = 0u; mat_id < PBR_MATERIALS_MAX; mat_id++)
+	{
+		uint32_t fam = xgpu_vulkan_lt2_material_scenery(mat_id, NULL);
+
+		if (fam == XGPU_SCENERY_FAMILY_TERRAIN ||
+			fam == XGPU_SCENERY_FAMILY_CLIFF ||
+			fam == XGPU_SCENERY_FAMILY_ROCK ||
+			fam == XGPU_SCENERY_FAMILY_FLORA_BARK ||
+			fam == XGPU_SCENERY_FAMILY_FLORA_LEAF)
+		{
+			needs_terrain = 1;
+			break;
+		}
+	}
+	if (!needs_terrain)
+	{
+		synth.terrain_scan_done = 1;
+		return;
+	}
+	if (!surface_synth_compute_ready() || synth.terrain_pipeline == VK_NULL_HANDLE)
+		return;
+
+	if (surface_synth_bake_terrain_all() && !synth.terrain_logged)
+	{
+		host_logf(HOST_LOG_INFO,
+			"surface_synth: baked %ux%u terrain/rock PBR LUTs (%u textures, 4 Toksvig pairs, slots %u..%u)",
+			XGPU_SURFACE_SYNTH_TERRAIN_BAKE_SIZE, XGPU_SURFACE_SYNTH_TERRAIN_BAKE_SIZE,
+			SURFACE_TERRAIN_LUT_COUNT,
+			(unsigned)synth.terrain_slots[SURFACE_TERRAIN_LUT_COUNT - 1u],
+			(unsigned)synth.terrain_slots[0]);
+		synth.terrain_logged = 1;
+	}
+	synth.terrain_scan_done = 1;
+}
+
 void xgpu_vulkan_surface_synth_reset(void)
 {
 	int i;
@@ -1391,6 +1739,27 @@ void xgpu_vulkan_surface_synth_reset(void)
 	synth.weapon_retry_frames = 0u;
 	synth.weapon_scan_done = 0;
 	synth.weapon_logged = 0;
+	if (synth.terrain_baked)
+	{
+		struct xgpu_pbr_material zero_lut;
+
+		memset(&zero_lut, 0, sizeof(zero_lut));
+		xgpu_vulkan_lt2_materials_set_synthetic(XGPU_SURFACE_SYNTH_TERRAIN_LUT_MAT_ID, &zero_lut);
+	}
+	for (p = 0u; p < SURFACE_TERRAIN_LUT_COUNT; p++)
+	{
+		if (synth.terrain_imgs[p])
+		{
+			xgpu_vulkan_rt_unregister_host_image(synth.terrain_imgs[p]);
+			xgpu_vulkan_image_destroy(synth.terrain_imgs[p]);
+			synth.terrain_imgs[p] = NULL;
+		}
+		synth.terrain_slots[p] = 0u;
+	}
+	synth.terrain_scenery_gen = 0u;
+	synth.terrain_scan_done = 0;
+	synth.terrain_baked = 0;
+	synth.terrain_logged = 0;
 	synth.vertex_shader = VK_NULL_HANDLE;
 	synth.fragment_shader = VK_NULL_HANDLE;
 	synth.sampler = VK_NULL_HANDLE;
@@ -1405,6 +1774,7 @@ void xgpu_vulkan_surface_synth_frame(uint64_t frame)
 	surface_synth_bake_humans_frame();
 	surface_synth_bake_chief_frame();
 	surface_synth_bake_weapons_frame();
+	surface_synth_bake_terrain_frame();
 }
 
 static int surface_synth_ready(void)

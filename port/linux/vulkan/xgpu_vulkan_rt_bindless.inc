@@ -96,6 +96,7 @@ void xgpu_vulkan_rt_textures(const struct xgpu_world_rt_texture *textures, uint3
 		rt_texture_changed(slot);
 		rt.texture_views[slot] = VK_NULL_HANDLE;
 		rt.cube_views[slot] = VK_NULL_HANDLE;
+		rt.texture_min_alpha[slot] = 0u;
 		if (textures[index].stage.source != XGPU_STREAM_SOURCE_NONE)
 		{
 			if (slot > rt.texture_max_slot)
@@ -135,6 +136,7 @@ void xgpu_vulkan_rt_fog_screen_maps(const struct xgpu_stream_texture_stage *stag
 		rt_texture_changed(slot);
 		rt.texture_views[slot] = VK_NULL_HANDLE;
 		rt.cube_views[slot] = VK_NULL_HANDLE;
+		rt.texture_min_alpha[slot] = 0u;
 		if (stage.source != XGPU_STREAM_SOURCE_NONE)
 		{
 			if (slot > rt.texture_max_slot)
@@ -417,7 +419,10 @@ static void rt_textures_find(void)
 					continue;
 				alpha_slot = rt.materials_kept[material].alpha_map;
 				if (alpha_slot && alpha_slot < RT_TEXTURE_SLOTS &&
-					rt.textures[alpha_slot].source != XGPU_STREAM_SOURCE_NONE && !rt.texture_views[alpha_slot])
+					rt.textures[alpha_slot].source != XGPU_STREAM_SOURCE_NONE &&
+					(!rt.texture_views[alpha_slot] ||
+						(rt_is_stand_in_view(rt.texture_views[alpha_slot]) &&
+							(rt.textures_unresolved[alpha_slot >> 6] & (1ull << (alpha_slot & 63u))))))
 					rt_texture_find(alpha_slot);
 			}
 		}
@@ -556,6 +561,7 @@ void xgpu_vulkan_rt_textures_again(void)
 	memset(rt.textures, 0, sizeof(rt.textures));
 	memset(rt.texture_views, 0, sizeof(rt.texture_views));
 	memset(rt.texture_usage, 0, sizeof(rt.texture_usage));
+	memset(rt.texture_min_alpha, 0, sizeof(rt.texture_min_alpha));
 	memset(rt.host_images, 0, sizeof(rt.host_images));
 	rt.textures_all_version = rt.hit_version + 1u;
 	memset(rt.cube_views, 0, sizeof(rt.cube_views));
@@ -591,6 +597,7 @@ uint16_t xgpu_vulkan_rt_register_host_image(struct xgpu_vulkan_image *img, uint3
 		if (rt.host_images[i] == img)
 		{
 			rt.texture_usage[slot] |= (unsigned char)(usage & 7u);
+			rt.texture_min_alpha[slot] = 0u;
 			if (rt.texture_views[slot] != view)
 			{
 				rt.texture_views[slot] = view;
@@ -610,6 +617,7 @@ uint16_t xgpu_vulkan_rt_register_host_image(struct xgpu_vulkan_image *img, uint3
 		{
 			rt.host_images[i] = img;
 			rt.texture_usage[slot] = (unsigned char)(usage & 7u);
+			rt.texture_min_alpha[slot] = 0u;
 			rt.texture_views[slot] = view;
 			rt.cube_views[slot] = VK_NULL_HANDLE;
 			rt_texture_unresolved_clear(slot);
@@ -637,6 +645,7 @@ void xgpu_vulkan_rt_unregister_host_image(const struct xgpu_vulkan_image *img)
 			rt.host_images[i] = NULL;
 			rt.texture_views[slot] = VK_NULL_HANDLE;
 			rt.texture_usage[slot] = 0u;
+			rt.texture_min_alpha[slot] = 0u;
 			rt_texture_changed(slot);
 			rt_bindless_tex_dirty(slot);
 			rt.hit_version++;

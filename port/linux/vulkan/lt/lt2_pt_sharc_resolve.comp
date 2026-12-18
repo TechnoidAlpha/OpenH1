@@ -146,6 +146,10 @@ void main()
                 }
             }
         }
+        // Let well-sampled brand-new cells warm up in 1 frame (up to 6 samples) so newly
+        // exposed outdoor/LOD voxels hit SHaRC on the very next frame while staying nimble.
+        if (hist_n == 0u)
+            max_new_w = 6u;
 
         // Soft-clamp per-frame outlier spikes against existing cell history on static cells so sparse
         // dark-alcove voxels never flash on a single noisy bounce ray, while confirmed lighting shifts
@@ -173,6 +177,11 @@ void main()
         float total_w = prev_w + new_w;
         vec3 rad_out = (rad_old * prev_w + rad_new * new_w) / max(total_w, 1.0);
         uint next_h = min(uint(round(total_w)), max_h);
+        // Never drop an already-populated cell below SHARC_MIN_SAMPLES during a fast-react
+        // adaptation: rad_out already snapped via prev_w/new_w and state != SHARC_STABLE keeps
+        // refresh rays updating it without triggering a 100%-miss storm on noisy outdoor cells.
+        if (hist_n >= SHARC_MIN_SAMPLES && next_h < SHARC_MIN_SAMPLES)
+            next_h = SHARC_MIN_SAMPLES;
 
         if (any(isnan(rad_out)) || any(isinf(rad_out)))
             rad_out = vec3(0.0);
@@ -190,7 +199,12 @@ void main()
     else
     {
         age += 1u;
-        if (age > max_age)
+        // Evict immature stray buckets promptly so wide outdoor maps (b30) cannot saturate
+        // the 262K hash table with unusable hist_n < SHARC_MIN_SAMPLES cells squatting for 180 frames.
+        uint eff_max_age = hist_n < SHARC_MIN_SAMPLES
+            ? (hist_n <= 1u ? 4u : 10u)
+            : (hist_n < 12u ? min(max_age, 48u) : max_age);
+        if (age > eff_max_age)
             sharc_clear_bucket(at);
         else
         {
@@ -200,7 +214,9 @@ void main()
             bool next_dyn = false;
             if (fast_react && (has_dyn || had_dyn))
             {
-                kept = min(kept, has_dyn ? 6u : (age >= 3u ? 2u : 4u));
+                kept = min(kept, has_dyn ? 6u : (age >= 3u ? SHARC_MIN_SAMPLES : 5u));
+                if (hist_n >= SHARC_MIN_SAMPLES && kept < SHARC_MIN_SAMPLES)
+                    kept = SHARC_MIN_SAMPLES;
                 next_dyn = has_dyn || (had_dyn && age < 6u);
                 uint resolved_rg = lt2_buffers[SHARC_BUF].words[at + 6u];
                 if (sharc_state(resolved_rg) != SHARC_UNCERTAIN)

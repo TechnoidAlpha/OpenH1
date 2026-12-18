@@ -93,6 +93,9 @@ int xgpu_vulkan_rt_skinned_part_offset(uint32_t key, uint32_t vb_id,
 check as xgpu_vulkan_rt_store_metadata_only), 0 otherwise (e.g. ui.map). */
 int xgpu_vulkan_rt_has_structure(void);
 
+/* 1 if VK_EXT_opacity_micromap is enabled and active on the RT device. */
+int xgpu_vulkan_rt_micromaps_active(void);
+
 /* Active structure BSP mesh ID (0 if RT is not ready or no structure mesh is loaded). */
 uint32_t xgpu_vulkan_rt_structure_mesh(void);
 

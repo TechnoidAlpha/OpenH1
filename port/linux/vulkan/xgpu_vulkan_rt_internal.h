@@ -250,7 +250,7 @@ is fewer), and the classifying kernel's sets in turn */
 bytes: VkMicromapTriangleEXT is 8) */
 #define RT_OMM_TRIANGLES_ALIGN 32u
 _Static_assert(sizeof(VkMicromapTriangleEXT) * RT_OMM_TRIANGLES_ALIGN == 256, "a micromap's triangles at 256 bytes");
-#define RT_OMM_SETS 4
+#define RT_OMM_SETS 8
 
 /* a block of memory the smaller buffers are bound into (rt_buffer_make):
 its memory type, mapped where it is host-visible, and its free ranges in
@@ -622,6 +622,10 @@ struct rt_state
 	/* Per-slot semantic usage bitmask so unresolved/evicted mask and normal
 	 * slots fall back to stand_in_black / stand_in_flat_normal instead of white. */
 	unsigned char texture_usage[RT_TEXTURE_SLOTS];
+	/* Cached minimum mip-0 alpha byte per texture slot for exact Geometry 0
+	 * promotion (VK_GEOMETRY_OPAQUE_BIT_KHR): 0 = untested, 1..256 = (min_alpha + 1),
+	 * 257 = unreadable/conservative. */
+	uint16_t texture_min_alpha[RT_TEXTURE_SLOTS];
 	VkSampler sampler, gel_sampler;
 	int update_after_bind;
 	VkDescriptorSetLayout hit_layout;
@@ -910,6 +914,9 @@ int rt_omm_pipeline_make(void);
 void rt_omm_make(VkCommandBuffer commands);
 void rt_mesh_glass_release(struct rt_mesh *mesh);
 void rt_mesh_prepare_glass_split(uint32_t id, struct rt_mesh *mesh);
+int rt_material_alpha_is_solid(uint32_t material);
+int rt_mesh_promote_solid_cutouts(uint32_t id, struct rt_mesh *mesh, int allow_reorder);
+void rt_meshes_promote_solid_alpha(void);
 
 /* xgpu_vulkan_rt_mesh.c (meshes, hit table, materials, refinement, bindless) */
 void rt_mesh_bounds(struct rt_mesh *mesh, const float *points, uint32_t count);

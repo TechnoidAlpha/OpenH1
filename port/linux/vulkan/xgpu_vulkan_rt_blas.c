@@ -169,6 +169,7 @@ void rt_meshes_release(void)
 	rt.default_bump_slot = 0u;
 	memset(rt.host_images, 0, sizeof(rt.host_images));
 	memset(rt.texture_usage, 0, sizeof(rt.texture_usage));
+	memset(rt.texture_min_alpha, 0, sizeof(rt.texture_min_alpha));
 	rt.hit_ssbo_generation++;
 	rt.hit_table_version++;
 	rt.hit_version++;
@@ -429,6 +430,362 @@ static uint32_t rt_mesh_omm_end(const struct rt_mesh *mesh)
 	return mesh->count;
 }
 
+static int rt_blas_guest_readable(uint32_t address, uint32_t size)
+{
+	uint64_t page = host_page_size();
+	uint64_t first = address & ~(page - 1u);
+	uint64_t last = ((uint64_t)address + size + page - 1u) & ~(page - 1u);
+
+	if (!address || !size || last > 0xffffffffu)
+		return 0;
+#ifdef HALO_GUEST_BASE
+	{
+		uint32_t start, end;
+		return host_memory_readable_extent(address, size, (uint32_t)first, (uint32_t)last, &start, &end) != 0;
+	}
+#else
+	if ((uint64_t)address >= HALO_GUEST_WINDOW_BASE &&
+		(uint64_t)address + size <= (uint64_t)HALO_GUEST_WINDOW_BASE + HALO_GUEST_WINDOW_SIZE)
+		return 1;
+	return host_low_owns(host_address((uint32_t)first), (size_t)(last - first)) != 0;
+#endif
+}
+
+/* Cached minimum mip-0 alpha byte (0..255) for texture slot, or -1 if unknown/unreadable.
+ * Exact mip-0 check matching lt2_pt_ser_anyhit.rahit and lt/omm.comp (zero false positives). */
+static int rt_slot_min_alpha(uint32_t slot)
+{
+	const struct xgpu_stream_texture_stage *stage;
+	int min_a = -1;
+
+	if (slot >= RT_TEXTURE_SLOTS)
+		return -1;
+	if (!slot)
+		return 255;
+	if (rt.texture_min_alpha[slot])
+		return rt.texture_min_alpha[slot] <= 256u ? (int)(rt.texture_min_alpha[slot] - 1u) : -1;
+	stage = &rt.textures[slot];
+	if (stage->source == XGPU_STREAM_SOURCE_NONE)
+		return -1;
+	if (stage->source == XGPU_STREAM_SOURCE_TEXTURE)
+	{
+		const uint32_t *header;
+		uint32_t data, address;
+		struct xgpu_texture_description desc;
+		unsigned long level_sz;
+
+		if (!stage->resource || !rt_blas_guest_readable(stage->resource, 5u * sizeof(uint32_t)))
+			return -1;
+		header = (const uint32_t *)host_pointer(stage->resource);
+		if (!header)
+			return -1;
+		data = header[1];
+		xgpu_texture_describe(stage->resource_format, stage->resource_size, &desc);
+		if (desc.cube_map || desc.depth > 1ul || !xgpu_texture_size_supported(&desc))
+		{
+			rt.texture_min_alpha[slot] = 257u;
+			return -1;
+		}
+		/* Inspect mip 0 only (exact match to textureGrad(..., 0, 0) in anyhit & OMM). */
+		desc.levels = 1ul;
+		if (desc.format == 0x03ul || desc.format == 0x05ul || desc.format == 0x07ul ||
+			desc.format == 0x11ul || desc.format == 0x1cul || desc.format == 0x1eul)
+		{
+			rt.texture_min_alpha[slot] = 256u;
+			return 255;
+		}
+		level_sz = xgpu_texture_level_size(&desc, 0ul);
+		address = HALO_GUEST_WINDOW_BASE | data;
+		if (level_sz && level_sz <= 0xfffffffful &&
+			(uint64_t)address + level_sz <= (uint64_t)HALO_GUEST_WINDOW_BASE + HALO_GUEST_WINDOW_SIZE &&
+			rt_blas_guest_readable(address, (uint32_t)level_sz))
+		{
+			const unsigned char *src = (const unsigned char *)host_pointer(address);
+
+			if (src)
+				min_a = xgpu_texture_minimum_alpha(&desc, src);
+		}
+	}
+	else if (stage->source == XGPU_STREAM_SOURCE_IMAGE)
+	{
+		if (stage->resource_format == XGPU_STREAM_IMAGE_TEXELS)
+		{
+			struct xgpu_stream_image_texels texels;
+			struct xgpu_texture_description desc;
+			unsigned long level_sz;
+
+			if (stage->data && rt_blas_guest_readable(stage->data, (uint32_t)sizeof(texels)))
+			{
+				const void *hdr_ptr = host_pointer(stage->data);
+
+				if (hdr_ptr)
+				{
+					memcpy(&texels, hdr_ptr, sizeof(texels));
+					if (texels.magic == XGPU_STREAM_IMAGE_TEXELS_MAGIC &&
+						texels.width == stage->width && texels.height == stage->height &&
+						xgpu_texture_texels_describe(texels.format, texels.width, texels.height,
+							texels.pitch, texels.levels, texels.bytes, &desc) == stage->levels)
+					{
+						desc.levels = 1ul;
+						level_sz = xgpu_texture_level_size(&desc, 0ul);
+						if (level_sz && level_sz <= texels.bytes &&
+							rt_blas_guest_readable(texels.texels, (uint32_t)level_sz))
+						{
+							const unsigned char *src = (const unsigned char *)host_pointer(texels.texels);
+
+							if (src)
+								min_a = xgpu_texture_minimum_alpha(&desc, src);
+						}
+					}
+				}
+			}
+		}
+		else if (stage->resource_format == 0u || stage->resource_format == XGPU_STREAM_IMAGE_RGBA_LEVELS)
+		{
+			uint64_t px_count = (uint64_t)stage->width * (uint64_t)stage->height;
+			uint64_t bytes = px_count * 4u;
+
+			if (stage->data && px_count && stage->width <= 4096u && stage->height <= 4096u &&
+				bytes <= 0xffffffffu && rt_blas_guest_readable(stage->data, (uint32_t)bytes))
+			{
+				const uint8_t *src = (const uint8_t *)host_pointer(stage->data);
+
+				if (src)
+				{
+					uint32_t least = 255u;
+					uint64_t p;
+
+					for (p = 0u; p < px_count && least; p++)
+					{
+						uint32_t a = src[p * 4u + 3u];
+						if (a < least)
+							least = a;
+					}
+					min_a = (int)least;
+				}
+			}
+		}
+	}
+	rt.texture_min_alpha[slot] = (min_a >= 0 && min_a <= 255) ? (uint16_t)(min_a + 1) : 257u;
+	return min_a;
+}
+
+/* Exact check: returns 1 iff every mip-0 texel of material's alpha_map strictly
+ * passes (alpha > alpha_cutoff) and the material is non-transparent. */
+int rt_material_alpha_is_solid(uint32_t material)
+{
+	const struct xgpu_world_rt_material *kept;
+	uint32_t slot;
+	int min_a;
+
+	if (material >= XGPU_WORLD_RT_MATERIALS || !rt.hit_materials[material])
+		return 0;
+	kept = &rt.materials_kept[material];
+	if ((kept->flags & XGPU_WORLD_RT_MATERIAL_TRANSPARENT) != 0u)
+		return 0;
+	if (!isfinite(kept->alpha_cutoff) || kept->alpha_cutoff >= 1.0f)
+		return 0;
+	if (kept->alpha_cutoff < 0.0f)
+		return 1;
+	slot = kept->alpha_map < RT_TEXTURE_SLOTS ? kept->alpha_map : RT_TEXTURE_SLOTS - 1u;
+	if (!slot)
+		return 1.0f > kept->alpha_cutoff ? 1 : 0;
+	min_a = rt_slot_min_alpha(slot);
+	if (min_a < 0)
+		return 0;
+	return ((float)min_a * (1.0f / 255.0f)) > kept->alpha_cutoff ? 1 : 0;
+}
+
+/* Promote provably-solid triangles in [opaque_count .. omm_end) directly into
+ * Geometry 0 (VK_GEOMETRY_OPAQUE_BIT_KHR) before a mesh's first BLAS build.
+ * Reorders corners/materials/face_normals/clusters (and mesh->corners for skinned)
+ * in-place strictly when no BLAS referencing this mesh is in flight. */
+int rt_mesh_promote_solid_cutouts(uint32_t id, struct rt_mesh *mesh, int allow_reorder)
+{
+	const uint32_t *record;
+	uint32_t corners_at, materials_at, opaque, omm_end, total;
+	uint32_t t, solid_n = 0u, cutout_n = 0u, need_reorder = 0u;
+	uint32_t new_opaque;
+
+	if (!allow_reorder || !mesh || !mesh->indexed || mesh->omm == RT_OMM_MADE || !rt.hit_words || !mesh->count ||
+		!id || id >= XGPU_STREAM_WORLD_AO_MESHES)
+		return 0;
+	if (mesh->skinned)
+	{
+		uint32_t i;
+
+		if (!mesh->corners.mapped)
+			return 0;
+		for (i = 0u; i < rt.skinned_count; i++)
+		{
+			if (rt.skinned[i] && rt.skinned[i]->mesh == id && rt.skinned[i]->built)
+				return 0;
+		}
+	}
+	else if (mesh->built || mesh->structure)
+	{
+		return 0;
+	}
+	record = &rt.hit_words[RT_HIT_MESH + id * 4u];
+	corners_at = record[0];
+	materials_at = record[2];
+	opaque = mesh->opaque_count;
+	total = mesh->count;
+	omm_end = rt_mesh_omm_end(mesh);
+	if (!corners_at || !materials_at || opaque >= omm_end || omm_end > total)
+		return 0;
+
+	for (t = opaque; t < omm_end; t++)
+	{
+		uint32_t mw = rt.hit_words[materials_at + (t >> 1u)];
+		uint32_t mid = (mw >> ((t & 1u) << 4u)) & 0xFFFFu;
+
+		if (rt_material_alpha_is_solid(mid))
+		{
+			if (cutout_n > 0u)
+				need_reorder = 1u;
+			solid_n++;
+		}
+		else
+		{
+			cutout_n++;
+		}
+	}
+	if (!solid_n)
+		return 0;
+
+	if (need_reorder)
+	{
+		uint32_t n = omm_end - opaque;
+		uint32_t face_at = materials_at + (total + 1u) / 2u + mesh->vertex_count * 3u;
+		uint32_t clusters_at = rt.hit_words[SCENE_MESH_AT + id * SCENE_MESH_WORDS + SCENE_MESH_CLUSTERS];
+		uint32_t *new_corners = malloc((size_t)n * 3u * sizeof(uint32_t));
+		uint16_t *new_mats = malloc((size_t)n * sizeof(uint16_t));
+		uint32_t *new_faces = malloc((size_t)n * sizeof(uint32_t));
+		uint16_t *new_clusters = clusters_at ? malloc((size_t)n * sizeof(uint16_t)) : NULL;
+
+		if (!new_corners || !new_mats || !new_faces || (clusters_at && !new_clusters))
+		{
+			free(new_corners);
+			free(new_mats);
+			free(new_faces);
+			free(new_clusters);
+			return 0;
+		}
+		{
+			uint32_t dst_solid = 0u, dst_cut = solid_n, w0, w1, w;
+
+			for (t = opaque; t < omm_end; t++)
+			{
+				uint32_t mw = rt.hit_words[materials_at + (t >> 1u)];
+				uint32_t mid = (mw >> ((t & 1u) << 4u)) & 0xFFFFu;
+				uint32_t dst = rt_material_alpha_is_solid(mid) ? dst_solid++ : dst_cut++;
+
+				new_corners[dst * 3u + 0u] = rt.hit_words[corners_at + t * 3u + 0u];
+				new_corners[dst * 3u + 1u] = rt.hit_words[corners_at + t * 3u + 1u];
+				new_corners[dst * 3u + 2u] = rt.hit_words[corners_at + t * 3u + 2u];
+				new_mats[dst] = (uint16_t)mid;
+				new_faces[dst] = rt.hit_words[face_at + t];
+				if (new_clusters)
+				{
+					uint32_t cw = rt.hit_words[clusters_at + (t >> 1u)];
+					new_clusters[dst] = (uint16_t)((cw >> ((t & 1u) << 4u)) & 0xFFFFu);
+				}
+			}
+			rt_hit_write(corners_at + opaque * 3u, new_corners, n * 3u);
+			if (mesh->skinned && mesh->corners.mapped)
+				memcpy((uint32_t *)mesh->corners.mapped + opaque * 3u, new_corners, (size_t)n * 3u * sizeof(uint32_t));
+			rt_hit_write(face_at + opaque, new_faces, n);
+			w0 = opaque >> 1u;
+			w1 = (omm_end - 1u) >> 1u;
+			for (w = w0; w <= w1; w++)
+			{
+				uint32_t t0 = w * 2u, t1 = t0 + 1u;
+				uint32_t old_mw = rt.hit_words[materials_at + w];
+				uint32_t lo = (t0 < opaque) ? (old_mw & 0xFFFFu) : (uint32_t)new_mats[t0 - opaque];
+				uint32_t hi = (t1 < omm_end) ? (uint32_t)new_mats[t1 - opaque] : (old_mw >> 16u);
+				uint32_t packed = lo | (hi << 16u);
+
+				rt_hit_write(materials_at + w, &packed, 1u);
+				if (new_clusters)
+				{
+					uint32_t old_cw = rt.hit_words[clusters_at + w];
+					uint32_t clo = (t0 < opaque) ? (old_cw & 0xFFFFu) : (uint32_t)new_clusters[t0 - opaque];
+					uint32_t chi = (t1 < omm_end) ? (uint32_t)new_clusters[t1 - opaque] : (old_cw >> 16u);
+					uint32_t cpacked = clo | (chi << 16u);
+
+					rt_hit_write(clusters_at + w, &cpacked, 1u);
+				}
+			}
+		}
+		free(new_corners);
+		free(new_mats);
+		free(new_faces);
+		free(new_clusters);
+	}
+
+	new_opaque = opaque + solid_n;
+	mesh->opaque_count = new_opaque;
+	rt_hit_write(RT_HIT_MESH + id * 4u + 3u, &new_opaque, 1u);
+	if (mesh->emitter_materials)
+	{
+		free(mesh->emitter_materials);
+		mesh->emitter_materials = NULL;
+		mesh->emitter_material_count = 0;
+		mesh->emitter_ranks = 0;
+	}
+	if (new_opaque >= omm_end)
+	{
+		/* All non-transparent triangles are now hardware Geometry 0 opaque: no OMM needed. */
+		free(mesh->omm_uvs);
+		free(mesh->omm_materials);
+		mesh->omm_uvs = NULL;
+		mesh->omm_materials = NULL;
+		mesh->omm = RT_OMM_NONE;
+	}
+	else if (mesh->omm_materials)
+	{
+		for (t = new_opaque; t < total; t++)
+		{
+			uint32_t mw = rt.hit_words[materials_at + (t >> 1u)];
+			mesh->omm_materials[t - new_opaque] = (uint16_t)((mw >> ((t & 1u) << 4u)) & 0xFFFFu);
+		}
+	}
+	return (int)solid_n;
+}
+
+/* Promote all unbuilt meshes whose alpha maps are now readable and provably 100% solid
+ * into Geometry 0 (VK_GEOMETRY_OPAQUE_BIT_KHR) before their first BLAS or OMM build. */
+void rt_meshes_promote_solid_alpha(void)
+{
+	uint32_t id, promoted_meshes = 0u, promoted_tris = 0u;
+
+	if (!rt.ready || !rt.hit_words)
+		return;
+	for (id = 1u; id < XGPU_STREAM_WORLD_AO_MESHES; id++)
+	{
+		struct rt_mesh *mesh = rt.meshes[id];
+		int n;
+
+		if (!mesh || !mesh->indexed || mesh->opaque_count >= rt_mesh_omm_end(mesh))
+			continue;
+		if (!mesh->skinned && (mesh->built || mesh->structure))
+			continue;
+		n = rt_mesh_promote_solid_cutouts(id, mesh, 1);
+		if (n > 0)
+		{
+			promoted_meshes++;
+			promoted_tris += (uint32_t)n;
+		}
+	}
+	if (promoted_meshes)
+	{
+		rt.meshes_serial++;
+		host_logf(HOST_LOG_INFO, "vulkan: promoted %u provably-solid alpha-tested triangles across %u unbuilt meshes "
+			"to Geometry 0 opaque", promoted_tris, promoted_meshes);
+	}
+}
+
 /* a mesh's temporary build-input staging bytes: unindexed meshes copy their
 triangles; indexed meshes build directly from rt.hit_buffer (0 bytes staged) */
 static VkDeviceSize rt_mesh_input_bytes(const struct rt_mesh *mesh)
@@ -460,6 +817,7 @@ void rt_meshes_build(VkCommandBuffer commands)
 
 	if (!rt.pending)
 		return;
+	rt_meshes_promote_solid_alpha();
 	memset(&vertices, 0, sizeof(vertices));
 	memset(&scratch, 0, sizeof(scratch));
 	memset(required, 0, sizeof(required));
@@ -1049,6 +1407,7 @@ int rt_omm_ready(const struct rt_mesh *mesh)
 		if (index && material == mesh->omm_materials[index - 1u])
 			continue;
 		if (!(rt.materials_kept[material].flags & XGPU_WORLD_RT_MATERIAL_TRANSPARENT) &&
+			!rt_material_alpha_is_solid(material) &&
 			!rt_omm_map_size(material, &width, &height))
 			return 0;
 	}
@@ -1180,13 +1539,25 @@ static uint32_t rt_omm_level(const struct rt_mesh *mesh, uint32_t id, uint32_t t
 	const uint32_t *corners = &(rt.hit_words + rt.hit_words[RT_HIT_MESH + id * 4u])[triangle * 3u];
 	const float *a = &mesh->omm_uvs[corners[0] * 2u], *b = &mesh->omm_uvs[corners[1] * 2u];
 	const float *c = &mesh->omm_uvs[corners[2] * 2u];
-	double area = fabs((double)(b[0] - a[0]) * (c[1] - a[1]) - (double)(b[1] - a[1]) * (c[0] - a[0])) * 0.5 *
-		fabs((double)kept->alpha_scale[0] * kept->alpha_scale[1]) * (double)width * (double)height;
+	double su = fabs((double)kept->alpha_scale[0]) * (double)width;
+	double sv = fabs((double)kept->alpha_scale[1]) * (double)height;
+	double ab_u = (double)(b[0] - a[0]) * su, ab_v = (double)(b[1] - a[1]) * sv;
+	double bc_u = (double)(c[0] - b[0]) * su, bc_v = (double)(c[1] - b[1]) * sv;
+	double ca_u = (double)(a[0] - c[0]) * su, ca_v = (double)(a[1] - c[1]) * sv;
+	double area = fabs(ab_u * (-ca_v) - ab_v * (-ca_u)) * 0.5;
+	double e0 = ab_u * ab_u + ab_v * ab_v;
+	double e1 = bc_u * bc_u + bc_v * bc_v;
+	double e2 = ca_u * ca_u + ca_v * ca_v;
+	double max_e2 = e0 > e1 ? (e0 > e2 ? e0 : e2) : (e1 > e2 ? e1 : e2);
+	double texels = (double)width * (double)height;
+	/* Match both UV area and elongated strip longest-edge density (edge / 2^level <= 2 texels)
+	 * so skinny palm frond, fern, and grate triangles do not under-subdivide into UNKNOWN halos. */
+	double target = area > 0.25 * max_e2 ? area : 0.25 * max_e2;
 	uint32_t level = 0;
 
-	if (area > (double)width * (double)height)
-		area = (double)width * (double)height;
-	while (level < rt.micromap_levels && (double)(1u << (2u * level)) < area)
+	if (target > texels)
+		target = texels;
+	while (level < rt.micromap_levels && (double)(1u << (2u * level)) < target)
 		level++;
 	return level;
 }
@@ -1234,9 +1605,11 @@ void rt_omm_make(VkCommandBuffer commands)
 	struct rt_buffer states, jobs, triangles, scratch, windows;
 	VkMicromapBuildInfoEXT *infos = NULL;
 	uint32_t *mesh_of = NULL, mesh_count = 0, job_count = 0, words = 0, id, index, set, row;
+	uint8_t *mesh_special_opaque = NULL;
 	/* (lt/omm_windows.comp's sets: each map and alpha reference the jobs
 	use, by a material of it; each material's set) */
 	uint32_t *set_material = NULL, *set_words = NULL, set_count = 0, window_words = 0, most_set_words = 0;
+	uint32_t solid_special_total = 0u;
 	int32_t *material_set = NULL;
 	VkDeviceSize scratch_bytes = 0, storage_bytes = 0;
 	uint64_t serial = xgpu_vulkan_serial(), done = xgpu_vulkan_completed();
@@ -1252,6 +1625,8 @@ void rt_omm_make(VkCommandBuffer commands)
 	memset(&jobs, 0, sizeof(jobs));
 	memset(&triangles, 0, sizeof(triangles));
 	memset(&scratch, 0, sizeof(scratch));
+	/* Promote provably-solid unbuilt meshes straight into Geometry 0 before OMM budgeting. */
+	rt_meshes_promote_solid_alpha();
 	if (!rt_omm_due() || !rt_omm_pipeline_make())
 		return;
 	for (set = 0; set < RT_OMM_SETS && !(rt.omm_set_used[set] < serial && rt.omm_set_used[set] <= done); set++)
@@ -1261,20 +1636,20 @@ void rt_omm_make(VkCommandBuffer commands)
 	sets[0] = rt.omm_sets[set];
 	/* (the meshes, their jobs and their states' words counted) */
 	mesh_of = calloc(XGPU_STREAM_WORLD_AO_MESHES, sizeof(*mesh_of));
+	mesh_special_opaque = calloc(XGPU_STREAM_WORLD_AO_MESHES, sizeof(*mesh_special_opaque));
 	infos = calloc(XGPU_STREAM_WORLD_AO_MESHES, sizeof(*infos));
 	/* (a set a material at most) */
 	material_set = malloc(XGPU_WORLD_RT_MATERIALS * sizeof(*material_set));
 	set_material = malloc(XGPU_WORLD_RT_MATERIALS * sizeof(*set_material));
 	set_words = malloc(XGPU_WORLD_RT_MATERIALS * sizeof(*set_words));
-	if (!mesh_of || !infos || !material_set || !set_material || !set_words)
+	if (!mesh_of || !mesh_special_opaque || !infos || !material_set || !set_material || !set_words)
 		goto done;
 	memset(material_set, 0xFF, XGPU_WORLD_RT_MATERIALS * sizeof(*material_set));
 	/* Pass 0: prioritize unbuilt structure/BSP meshes so their OMM is built
 	BEFORE rt_meshes_build() constructs their first BLAS; Pass 1: other unbuilt
 	non-skinned meshes; Pass 2: already-built and skinned meshes awaiting
-	deferred OMM upgrade. On live frames (!rt_settling), strictly cap non-BSP
-	OMM builds to at most 1 mesh with actual OMM GPU work per frame so combat
-	never stalls. */
+	deferred OMM upgrade. On live frames (!rt_settling), budget non-BSP
+	OMM builds per frame so combat never stalls. */
 	{
 		unsigned char structure_mesh[XGPU_STREAM_WORLD_AO_MESHES];
 		int pass;
@@ -1292,7 +1667,7 @@ void rt_omm_make(VkCommandBuffer commands)
 		}
 		for (pass = 0; pass < 3; pass++)
 		{
-			if (!rt_settling_get() && pass > 0 && (job_count >= 1024u || (job_count > 0u && mesh_count >= 2u) || mesh_count >= 4u))
+			if (!rt_settling_get() && pass > 0 && (job_count >= 2048u || (job_count > 0u && mesh_count >= 4u) || mesh_count >= 8u))
 				break;
 			for (id = 1; id < XGPU_STREAM_WORLD_AO_MESHES; id++)
 			{
@@ -1307,14 +1682,20 @@ void rt_omm_make(VkCommandBuffer commands)
 					continue;
 				if (pass == 2 && !mesh->skinned && !mesh->built)
 					continue;
-				if (!rt_settling_get() && pass > 0 && (job_count >= 1024u || (job_count > 0u && mesh_count >= 2u) || mesh_count >= 4u))
+				if (!rt_settling_get() && pass > 0 && (job_count >= 2048u || (job_count > 0u && mesh_count >= 4u) || mesh_count >= 8u))
 					break;
 				for (triangle = mesh->opaque_count; triangle < rt_mesh_omm_end(mesh); triangle++)
 				{
 					uint32_t material = mesh->omm_materials[triangle - mesh->opaque_count];
 
-					if ((rt.materials_kept[material].flags & XGPU_WORLD_RT_MATERIAL_TRANSPARENT) ||
-						!rt_omm_map_levels(material, &width, &height, &levels))
+					if (rt.materials_kept[material].flags & XGPU_WORLD_RT_MATERIAL_TRANSPARENT)
+						continue;
+					if (rt_material_alpha_is_solid(material))
+					{
+						solid_special_total++;
+						continue;
+					}
+					if (!rt_omm_map_levels(material, &width, &height, &levels))
 						continue;
 					if (material_set[material] < 0 && !rt_omm_set_of(material, width, height, levels, material_set,
 						set_material, set_words, &set_count))
@@ -1407,8 +1788,18 @@ void rt_omm_make(VkCommandBuffer commands)
 		{
 			uint32_t material = mesh->omm_materials[triangle - mesh->opaque_count], width, height;
 
-			if ((rt.materials_kept[material].flags & XGPU_WORLD_RT_MATERIAL_TRANSPARENT) ||
-				!rt_omm_map_size(material, &width, &height))
+			if (rt.materials_kept[material].flags & XGPU_WORLD_RT_MATERIAL_TRANSPARENT)
+			{
+				indices[triangle - mesh->opaque_count] = (uint32_t)VK_OPACITY_MICROMAP_SPECIAL_INDEX_FULLY_UNKNOWN_OPAQUE_EXT;
+				continue;
+			}
+			if (rt_material_alpha_is_solid(material))
+			{
+				indices[triangle - mesh->opaque_count] = (uint32_t)VK_OPACITY_MICROMAP_SPECIAL_INDEX_FULLY_OPAQUE_EXT;
+				mesh_special_opaque[index] = 1u;
+				continue;
+			}
+			if (!rt_omm_map_size(material, &width, &height))
 			{
 				indices[triangle - mesh->opaque_count] = (uint32_t)VK_OPACITY_MICROMAP_SPECIAL_INDEX_FULLY_UNKNOWN_OPAQUE_EXT;
 				continue;
@@ -1604,8 +1995,9 @@ void rt_omm_make(VkCommandBuffer commands)
 		mesh->omm_uvs = NULL;
 		mesh->omm_materials = NULL;
 		/* (none: its structure as it is, every alpha-tested triangle a
-		candidate; a mesh of transparent ones alone among them) */
-		if (!mesh->micromap_indices.buffer || !usages || !mesh->micromap)
+		candidate; a mesh of transparent ones alone among them; special-index
+		FULLY_OPAQUE-only meshes attach micromap = VK_NULL_HANDLE per spec) */
+		if (!mesh->micromap_indices.buffer || (!usages && !mesh_special_opaque[index]) || (usages && !mesh->micromap))
 		{
 			if (mesh->micromap_indices.buffer)
 				rt_garbage_add(&mesh->micromap_indices, VK_NULL_HANDLE);
@@ -1619,8 +2011,8 @@ void rt_omm_make(VkCommandBuffer commands)
 		mesh->micromap_link.indexBuffer.deviceAddress = mesh->micromap_indices.address;
 		mesh->micromap_link.indexStride = 4;
 		mesh->micromap_link.usageCountsCount = usages;
-		mesh->micromap_link.pUsageCounts = mesh->micromap_usages;
-		mesh->micromap_link.micromap = mesh->micromap;
+		mesh->micromap_link.pUsageCounts = usages ? mesh->micromap_usages : NULL;
+		mesh->micromap_link.micromap = usages ? mesh->micromap : VK_NULL_HANDLE;
 		mesh->omm = RT_OMM_MADE;
 		if (mesh->skinned)
 		{
@@ -1660,9 +2052,9 @@ void rt_omm_make(VkCommandBuffer commands)
 			rt.pending++;
 		}
 	}
-	host_logf(HOST_LOG_INFO, "vulkan: the ray-traced scene's opacity micromaps made: %u meshes, %u triangles, %.2f MB of "
-		"states, %.2f MB of micromaps", mesh_count, job_count, (double)words * 4.0 / 1048576.0,
-		(double)storage_bytes / 1048576.0);
+	host_logf(HOST_LOG_INFO, "vulkan: the ray-traced scene's opacity micromaps made: %u meshes, %u triangles (%u solid "
+		"special), %.2f MB of states, %.2f MB of micromaps", mesh_count, job_count, solid_special_total,
+		(double)words * 4.0 / 1048576.0, (double)storage_bytes / 1048576.0);
 	rt.given_new = 1;
 	rt.instances_serial++;
 done:
@@ -1680,6 +2072,7 @@ done:
 	if (scratch.buffer)
 		rt_garbage_add(&scratch, VK_NULL_HANDLE);
 	free(mesh_of);
+	free(mesh_special_opaque);
 	free(infos);
 }
 

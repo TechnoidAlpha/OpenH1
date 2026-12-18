@@ -1148,6 +1148,11 @@ int xgpu_vulkan_rt_has_structure(void)
 	return rt.ready && rt_store_structure() != 0;
 }
 
+int xgpu_vulkan_rt_micromaps_active(void)
+{
+	return rt.ready && rt.micromaps && !rt.omm_failed;
+}
+
 uint32_t xgpu_vulkan_rt_structure_mesh(void)
 {
 	if (!rt.ready)

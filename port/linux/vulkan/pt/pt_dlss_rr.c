@@ -1,7 +1,7 @@
 /*
-XGPU_VULKAN_LT2_DLSS_RR.INC
+PT_DLSS_RR.C
 
-Included by xgpu_vulkan_lt2.c -- DLSS-RR Guide Wiring, Multi-Stage Async Overlap & Frame Compose:
+DLSS-RR Guide Wiring, Multi-Stage Async Compute Overlap & Frame Compose:
   - Window 1 (XGPU_VULKAN_ASYNC_STAGE_PREPASS): batched lt2_lights_grid + lt2_lights_glow +
     lt2_weather_roof alongside AS scene build on vk.async_queue overlapping Mode 2 VisBuf
     (xgpu_vulkan_lt2_prepass_async_prepare/wait/cancel)
@@ -13,8 +13,29 @@ Included by xgpu_vulkan_lt2.c -- DLSS-RR Guide Wiring, Multi-Stage Async Overlap
     (lt2_weather_wet_albedo, lt2_pbr_blood_apply)
   - Standalone DLSS-RR guide packing fallback (pt_pack_rr_guides)
   - Full LT2/PT frame draw, pure linear HDR & DLSS-RR wiring, temporal resolve/photo mean,
-    fog_screen composition, hybrid exposure meter, and async air snapshot (lt2_draw)
+    fog_screen composition, hybrid exposure meter, and async air snapshot (pt_rr_draw)
 */
+
+#include "pt_internal.h"
+#include "pt_config.h"
+#include "xgpu_vulkan_lt2_visibility.h"
+#include "xgpu_vulkan_dlss.h"
+#include "xgpu_vulkan_exposure.h"
+#include "xgpu_vulkan_pt_resolve.h"
+#include "xgpu_vulkan_pt_mean.h"
+#include "xgpu_vulkan_lt.h"
+#include "xgpu_vulkan_lt_sky_atmo.h"
+#include "host.h"
+
+#include <math.h>
+#include <string.h>
+
+/* Private snapshot of frame/common/internal for kicking volumetric air onto vk.async_queue
+right before DLSS Ray Reconstruction (zero EXCLUSIVE resources bound). */
+static struct xgpu_vulkan_lt2_frame lt2_air_kept;
+static struct xgpu_vulkan_lt2_common lt2_air_kept_common;
+static struct lt2_internal lt2_air_kept_internal;
+static int lt2_air_kept_valid;
 
 /* Window 1 (Prepass/VisBuf overlap) LT2 batch job state. */
 static struct xgpu_vulkan_lt2_frame lt2_prepass_frame;
@@ -34,7 +55,7 @@ static struct
 	.k_grid = -1,
 	.k_glow = -1,
 	.k_weather_roof = -1,
-	.set_ref = { -1, -1, -1 },
+	.set_ref = { .persistent_index = -1, .kept_index = -1, .pool_index = -1 },
 };
 
 static void lt2_prepass_async_record(VkCommandBuffer acmd, void *ctx)
@@ -45,13 +66,13 @@ static void lt2_prepass_async_record(VkCommandBuffer acmd, void *ctx)
 
 	(void)ctx;
 	lt2_prepass_job.recorded = 0;
-	if (!lt2_ensure_uniforms(&lt2_prepass_frame))
+	if (!lt2_core_ensure_uniforms(&lt2_prepass_frame))
 		return;
-	sets[0] = lt2_set_ex(&lt2_prepass_frame, &lt2_prepass_job.set_ref);
+	sets[0] = lt2_core_set_ex(&lt2_prepass_frame, &lt2_prepass_job.set_ref);
 	sets[1] = xgpu_vulkan_rt_hit_set();
 	if (!sets[0] || !sets[1])
 	{
-		lt2_async_set_release(&lt2_prepass_job.set_ref, xgpu_vulkan_serial());
+		lt2_core_async_set_release(&lt2_prepass_job.set_ref, xgpu_vulkan_serial());
 		return;
 	}
 	dynamic = (uint32_t)lt2_prepass_internal.uniforms.offset;
@@ -68,21 +89,21 @@ static void lt2_prepass_async_record(VkCommandBuffer acmd, void *ctx)
 
 		if (lists_handle)
 		{
-			lt2.vkCmdFillBuffer(acmd, lists_handle,
+			lt2_state.vkCmdFillBuffer(acmd, lists_handle,
 				(VkDeviceSize)xgpu_vulkan_buffer_offset(lt2_prepass_job.lights.lists_buf), 4, 1u);
 			memset(&barrier, 0, sizeof(barrier));
 			barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
 			barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 			barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-			lt2.vkCmdPipelineBarrier(acmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+			lt2_state.vkCmdPipelineBarrier(acmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 				0, 1, &barrier, 0, NULL, 0, NULL);
 			memcpy(grid_own.origin_count, lt2_prepass_job.lights.grid_origin_count, sizeof(grid_own.origin_count));
 			memcpy(grid_own.flags_cap, lt2_prepass_job.lights.grid_flags_cap, sizeof(grid_own.flags_cap));
-			lt2.vkCmdBindPipeline(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2.kernels[lt2_prepass_job.k_grid].pipeline);
-			lt2.vkCmdBindDescriptorSets(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2.pipeline_layout, 0, 2, sets, 1, &dynamic);
-			lt2.vkCmdPushConstants(acmd, lt2.pipeline_layout, lt2.push_stages, 0,
+			lt2_state.vkCmdBindPipeline(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2_state.kernels[lt2_prepass_job.k_grid].pipeline);
+			lt2_state.vkCmdBindDescriptorSets(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2_state.pipeline_layout, 0, 2, sets, 1, &dynamic);
+			lt2_state.vkCmdPushConstants(acmd, lt2_state.pipeline_layout, lt2_state.push_stages, 0,
 				(uint32_t)sizeof(grid_own), &grid_own);
-			lt2.vkCmdDispatch(acmd,
+			lt2_state.vkCmdDispatch(acmd,
 				lt2_prepass_job.lights.grid_groups[0] ? lt2_prepass_job.lights.grid_groups[0] : 1u,
 				lt2_prepass_job.lights.grid_groups[1] ? lt2_prepass_job.lights.grid_groups[1] : 1u,
 				lt2_prepass_job.lights.grid_groups[2] ? lt2_prepass_job.lights.grid_groups[2] : 1u);
@@ -92,11 +113,11 @@ static void lt2_prepass_async_record(VkCommandBuffer acmd, void *ctx)
 	/* 2. lt2_lights_glow.comp (disjoint buffer LT2_GLOW_SLOT; overlaps lights_grid on GPU CUs) */
 	if (lt2_prepass_job.lights.has_glow && lt2_prepass_job.k_glow >= 0)
 	{
-		lt2.vkCmdBindPipeline(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2.kernels[lt2_prepass_job.k_glow].pipeline);
-		lt2.vkCmdBindDescriptorSets(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2.pipeline_layout, 0, 2, sets, 1, &dynamic);
-		lt2.vkCmdPushConstants(acmd, lt2.pipeline_layout, lt2.push_stages, 0,
+		lt2_state.vkCmdBindPipeline(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2_state.kernels[lt2_prepass_job.k_glow].pipeline);
+		lt2_state.vkCmdBindDescriptorSets(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2_state.pipeline_layout, 0, 2, sets, 1, &dynamic);
+		lt2_state.vkCmdPushConstants(acmd, lt2_state.pipeline_layout, lt2_state.push_stages, 0,
 			(uint32_t)sizeof(lt2_prepass_job.lights.glow_own), lt2_prepass_job.lights.glow_own);
-		lt2.vkCmdDispatch(acmd,
+		lt2_state.vkCmdDispatch(acmd,
 			lt2_prepass_job.lights.glow_groups[0] ? lt2_prepass_job.lights.glow_groups[0] : 1u,
 			lt2_prepass_job.lights.glow_groups[1] ? lt2_prepass_job.lights.glow_groups[1] : 1u,
 			lt2_prepass_job.lights.glow_groups[2] ? lt2_prepass_job.lights.glow_groups[2] : 1u);
@@ -105,9 +126,9 @@ static void lt2_prepass_async_record(VkCommandBuffer acmd, void *ctx)
 	/* 3. lt2_weather_roof.comp (reads newly built TLAS barriered by as_scene; writes LT2_IMAGE_WEATHER_ROOF) */
 	if (lt2_prepass_job.has_weather_roof && lt2_prepass_job.k_weather_roof >= 0)
 	{
-		lt2.vkCmdBindPipeline(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2.kernels[lt2_prepass_job.k_weather_roof].pipeline);
-		lt2.vkCmdBindDescriptorSets(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2.pipeline_layout, 0, 2, sets, 1, &dynamic);
-		lt2.vkCmdDispatch(acmd, 32u, 32u, 1u);
+		lt2_state.vkCmdBindPipeline(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2_state.kernels[lt2_prepass_job.k_weather_roof].pipeline);
+		lt2_state.vkCmdBindDescriptorSets(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2_state.pipeline_layout, 0, 2, sets, 1, &dynamic);
+		lt2_state.vkCmdDispatch(acmd, 32u, 32u, 1u);
 	}
 	lt2_prepass_job.recorded = 1;
 }
@@ -117,27 +138,27 @@ static void lt2_prepass_async_finish(uint64_t async_serial, void *ctx)
 	(void)ctx;
 	if (async_serial && lt2_prepass_job.recorded)
 	{
-		lt2_async_set_mark_buffers(&lt2_prepass_job.set_ref, async_serial);
+		lt2_core_async_set_mark_buffers(&lt2_prepass_job.set_ref, async_serial);
 		xgpu_vulkan_lt2_lights_prepass_finish(async_serial, &lt2_prepass_job.lights);
 		if (lt2_prepass_job.has_weather_roof)
 		{
-			lt2.prepass_weather_frame = xgpu_vulkan_frame_number();
-			lt2.prepass_weather_ox = lt2_prepass_job.weather_ox;
-			lt2.prepass_weather_oy = lt2_prepass_job.weather_oy;
-			lt2.prepass_weather_cam_z = lt2_prepass_job.weather_cam_z;
+			lt2_state.prepass_weather_frame = xgpu_vulkan_frame_number();
+			lt2_state.prepass_weather_ox = lt2_prepass_job.weather_ox;
+			lt2_state.prepass_weather_oy = lt2_prepass_job.weather_oy;
+			lt2_state.prepass_weather_cam_z = lt2_prepass_job.weather_cam_z;
 		}
 		return;
 	}
-	lt2_async_set_release(&lt2_prepass_job.set_ref, xgpu_vulkan_serial());
+	lt2_core_async_set_release(&lt2_prepass_job.set_ref, xgpu_vulkan_serial());
 	xgpu_vulkan_lt2_lights_prepass_finish(0, &lt2_prepass_job.lights);
-	lt2.prepass_weather_frame = UINT64_MAX;
+	lt2_state.prepass_weather_frame = UINT64_MAX;
 }
 
 static void lt2_prepass_async_acquire(uint64_t async_serial, void *ctx)
 {
 	(void)async_serial;
 	(void)ctx;
-	lt2_async_set_release(&lt2_prepass_job.set_ref, xgpu_vulkan_serial());
+	lt2_core_async_set_release(&lt2_prepass_job.set_ref, xgpu_vulkan_serial());
 }
 
 void xgpu_vulkan_lt2_prepass_async_prepare(const struct xgpu_world_ao_pass *pass,
@@ -146,7 +167,7 @@ void xgpu_vulkan_lt2_prepass_async_prepare(const struct xgpu_world_ao_pass *pass
 	int have_lights = 0, have_weather = 0;
 
 	if (!pass || !xgpu_vulkan_async_stage_armed(XGPU_VULKAN_ASYNC_STAGE_PREPASS) ||
-		!xgpu_vulkan_async_images_available() || !lt2_make() || xgpu_vulkan_lt2_bake_holding())
+		!xgpu_vulkan_async_images_available() || !lt2_core_make() || xgpu_vulkan_lt2_bake_holding())
 		return;
 	memset(&lt2_prepass_frame, 0, sizeof(lt2_prepass_frame));
 	memset(&lt2_prepass_internal, 0, sizeof(lt2_prepass_internal));
@@ -167,7 +188,7 @@ void xgpu_vulkan_lt2_prepass_async_prepare(const struct xgpu_world_ao_pass *pass
 	lt2_prepass_frame.cells = cells;
 	lt2_prepass_frame.block = block;
 	lt2_prepass_frame.cut = 0;
-	lt2_prepass_frame.delta = lt2.prev_time_delta > 0.0f ? lt2.prev_time_delta : (1.0f / 60.0f);
+	lt2_prepass_frame.delta = lt2_state.prev_time_delta > 0.0f ? lt2_state.prev_time_delta : (1.0f / 60.0f);
 
 	lt2_prepass_common.pass = *pass;
 	lt2_prepass_common.owners[1] = xgpu_vulkan_rt_eval_frame_at();
@@ -181,7 +202,7 @@ void xgpu_vulkan_lt2_prepass_async_prepare(const struct xgpu_world_ao_pass *pass
 	{
 		if (lt2_prepass_job.lights.has_grid)
 		{
-			lt2_prepass_job.k_grid = lt2_kernel_index("lt2_lights_grid.comp", 1);
+			lt2_prepass_job.k_grid = lt2_core_kernel_index("lt2_lights_grid.comp", 1);
 			if (lt2_prepass_job.k_grid < 0)
 			{
 				xgpu_vulkan_lt2_lights_prepass_finish(0, &lt2_prepass_job.lights);
@@ -191,7 +212,7 @@ void xgpu_vulkan_lt2_prepass_async_prepare(const struct xgpu_world_ao_pass *pass
 		}
 		if (lt2_prepass_job.lights.has_glow)
 		{
-			lt2_prepass_job.k_glow = lt2_kernel_index("lt2_lights_glow.comp", 1);
+			lt2_prepass_job.k_glow = lt2_core_kernel_index("lt2_lights_glow.comp", 1);
 			if (lt2_prepass_job.k_glow < 0)
 			{
 				xgpu_vulkan_lt2_lights_prepass_finish(0, &lt2_prepass_job.lights);
@@ -203,9 +224,9 @@ void xgpu_vulkan_lt2_prepass_async_prepare(const struct xgpu_world_ao_pass *pass
 			(lt2_prepass_job.lights.has_glow && lt2_prepass_job.k_glow >= 0);
 	}
 
-	if (lt2.weather_active && !lt2.sky_pvs_culled && xgpu_vulkan_lt2_bake_lattice())
+	if (lt2_state.weather_active && !lt2_state.sky_pvs_culled && xgpu_vulkan_lt2_bake_lattice())
 	{
-		int k_roof = lt2_kernel_index("lt2_weather_roof.comp", 1);
+		int k_roof = lt2_core_kernel_index("lt2_weather_roof.comp", 1);
 
 		if (k_roof >= 0)
 		{
@@ -214,31 +235,31 @@ void xgpu_vulkan_lt2_prepass_async_prepare(const struct xgpu_world_ao_pass *pass
 			float ox = floorf((pass->camera[0][0] - 0.5f * extent) / texel_step) * texel_step;
 			float oy = floorf((pass->camera[0][1] - 0.5f * extent) / texel_step) * texel_step;
 
-			lt2.weather_visor_env = pt_config_get()->visor_drops ? 1 : -1;
+			lt2_state.weather_visor_env = pt_config_get()->visor_drops ? 1 : -1;
 			xgpu_vulkan_image_async_hint(1);
-			lt2.weather_roof = xgpu_vulkan_lt2_image(lt2.weather_roof, XGPU_VULKAN_FORMAT_RGBA32F, 256u, 256u);
+			lt2_state.weather_roof = xgpu_vulkan_lt2_image(lt2_state.weather_roof, XGPU_VULKAN_FORMAT_RGBA32F, 256u, 256u);
 			xgpu_vulkan_image_async_hint(0);
-			if (lt2.weather_roof)
+			if (lt2_state.weather_roof)
 			{
-				xgpu_vulkan_lt2_set_image(&lt2_prepass_frame, LT2_IMAGE_WEATHER_ROOF, lt2.weather_roof);
-				lt2_prepass_common.weather_params[0] = (float)lt2.weather.kind;
-				lt2_prepass_common.weather_params[1] = lt2.weather.precip_intensity;
-				lt2_prepass_common.weather_params[2] = lt2.weather.surface_intensity;
-				lt2_prepass_common.weather_params[3] = lt2.weather.fall_speed > 0.5f ? lt2.weather.fall_speed :
-					(lt2.weather.kind == XGPU_WORLD_RT_WEATHER_RAIN ? 16.0f : 2.5f);
-				lt2_prepass_common.weather_wind[0] = lt2.weather.wind[0];
-				lt2_prepass_common.weather_wind[1] = lt2.weather.wind[1];
-				lt2_prepass_common.weather_wind[2] = lt2.weather.wind[2];
-				lt2_prepass_common.weather_wind[3] = lt2.weather.flake_size;
+				xgpu_vulkan_lt2_set_image(&lt2_prepass_frame, LT2_IMAGE_WEATHER_ROOF, lt2_state.weather_roof);
+				lt2_prepass_common.weather_params[0] = (float)lt2_state.weather.kind;
+				lt2_prepass_common.weather_params[1] = lt2_state.weather.precip_intensity;
+				lt2_prepass_common.weather_params[2] = lt2_state.weather.surface_intensity;
+				lt2_prepass_common.weather_params[3] = lt2_state.weather.fall_speed > 0.5f ? lt2_state.weather.fall_speed :
+					(lt2_state.weather.kind == XGPU_WORLD_RT_WEATHER_RAIN ? 16.0f : 2.5f);
+				lt2_prepass_common.weather_wind[0] = lt2_state.weather.wind[0];
+				lt2_prepass_common.weather_wind[1] = lt2_state.weather.wind[1];
+				lt2_prepass_common.weather_wind[2] = lt2_state.weather.wind[2];
+				lt2_prepass_common.weather_wind[3] = lt2_state.weather.flake_size;
 				lt2_prepass_common.weather_roof[0] = ox;
 				lt2_prepass_common.weather_roof[1] = oy;
 				lt2_prepass_common.weather_roof[2] = 1.0f / extent;
-				lt2_prepass_common.weather_roof[3] = lt2.weather.ripple_rate;
-				lt2_prepass_common.weather_tint[0] = lt2.weather.tint[0];
-				lt2_prepass_common.weather_tint[1] = lt2.weather.tint[1];
-				lt2_prepass_common.weather_tint[2] = lt2.weather.tint[2];
-				lt2_prepass_common.weather_tint[3] = (lt2.weather_visor_env > 0 &&
-					(lt2.weather.flags & XGPU_WORLD_RT_WEATHER_FLAG_VISOR) != 0u) ? 1.0f : 0.0f;
+				lt2_prepass_common.weather_roof[3] = lt2_state.weather.ripple_rate;
+				lt2_prepass_common.weather_tint[0] = lt2_state.weather.tint[0];
+				lt2_prepass_common.weather_tint[1] = lt2_state.weather.tint[1];
+				lt2_prepass_common.weather_tint[2] = lt2_state.weather.tint[2];
+				lt2_prepass_common.weather_tint[3] = (lt2_state.weather_visor_env > 0 &&
+					(lt2_state.weather.flags & XGPU_WORLD_RT_WEATHER_FLAG_VISOR) != 0u) ? 1.0f : 0.0f;
 				lt2_prepass_job.k_weather_roof = k_roof;
 				lt2_prepass_job.has_weather_roof = 1;
 				lt2_prepass_job.weather_ox = ox;
@@ -251,14 +272,14 @@ void xgpu_vulkan_lt2_prepass_async_prepare(const struct xgpu_world_ao_pass *pass
 
 	if (!have_lights && !have_weather)
 	{
-		lt2_section_close();
+		xgpu_vulkan_lt2_section_end();
 		return;
 	}
 	/* Transition any newly created CONCURRENT images (lt2d.lights, lt2d.grid, lt2.weather_roof)
 	 * to VK_IMAGE_LAYOUT_GENERAL on G1 and close lt2_section before the stage kick flushes G1. */
-	(void)lt2_section(&lt2_prepass_frame, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+	(void)lt2_core_section(&lt2_prepass_frame, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 		VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, 0u);
-	lt2_section_close();
+	xgpu_vulkan_lt2_section_end();
 	lt2_prepass_internal.uniforms_ok = 1;
 	lt2_prepass_internal.uniforms_serial = 0;
 	lt2_prepass_frame.pass = NULL;
@@ -275,7 +296,7 @@ void xgpu_vulkan_lt2_prepass_async_wait(void)
 {
 	if (!xgpu_vulkan_async_stage_in_flight(XGPU_VULKAN_ASYNC_STAGE_PREPASS))
 		return;
-	lt2_section_close();
+	xgpu_vulkan_lt2_section_end();
 	xgpu_vulkan_async_stage_wait(XGPU_VULKAN_ASYNC_STAGE_PREPASS,
 		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
 		VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR, 1);
@@ -383,51 +404,51 @@ static void lt2_pbr_blood_apply(struct xgpu_vulkan_lt2_frame *frame, const struc
 
 static void lt2_record_pt_async_post(VkCommandBuffer acmd, VkDescriptorSet sets[2], uint32_t dynamic)
 {
-	if (pt.sharc_async_pending)
+	if (lt2_pt.sharc_async_pending)
 	{
-		int k_sharc = lt2_kernel_index("lt2_pt_sharc_resolve.comp", 1);
+		int k_sharc = lt2_core_kernel_index("lt2_pt_sharc_resolve.comp", 1);
 
 		if (k_sharc >= 0)
 		{
-			lt2.vkCmdBindPipeline(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2.kernels[k_sharc].pipeline);
-			lt2.vkCmdBindDescriptorSets(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2.pipeline_layout, 0, 2, sets, 1, &dynamic);
-			lt2.vkCmdPushConstants(acmd, lt2.pipeline_layout, lt2.push_stages, 0,
-				(uint32_t)sizeof(pt.sharc_async_params), pt.sharc_async_params);
-			lt2.vkCmdDispatch(acmd, 262144u / 64u, 1u, 1u);
+			lt2_state.vkCmdBindPipeline(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2_state.kernels[k_sharc].pipeline);
+			lt2_state.vkCmdBindDescriptorSets(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2_state.pipeline_layout, 0, 2, sets, 1, &dynamic);
+			lt2_state.vkCmdPushConstants(acmd, lt2_state.pipeline_layout, lt2_state.push_stages, 0,
+				(uint32_t)sizeof(lt2_pt.sharc_async_params), lt2_pt.sharc_async_params);
+			lt2_state.vkCmdDispatch(acmd, 262144u / 64u, 1u, 1u);
 		}
-		pt.sharc_async_pending = 0;
+		lt2_pt.sharc_async_pending = 0;
 	}
-	if (pt.regir_async_pending)
+	if (lt2_pt.regir_async_pending)
 	{
-		int k_regir = lt2_kernel_index("lt2_pt_regir_build.comp", 1);
+		int k_regir = lt2_core_kernel_index("lt2_pt_regir_build.comp", 1);
 
 		if (k_regir >= 0)
 		{
-			lt2.vkCmdBindPipeline(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2.kernels[k_regir].pipeline);
-			lt2.vkCmdBindDescriptorSets(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2.pipeline_layout, 0, 2, sets, 1, &dynamic);
-			lt2.vkCmdPushConstants(acmd, lt2.pipeline_layout, lt2.push_stages, 0,
-				(uint32_t)sizeof(pt.regir_async_own), pt.regir_async_own);
-			lt2.vkCmdDispatch(acmd, (4096u * 64u) / 64u, 1u, 1u);
-			pt.regir_async_in_flight = 1;
+			lt2_state.vkCmdBindPipeline(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2_state.kernels[k_regir].pipeline);
+			lt2_state.vkCmdBindDescriptorSets(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2_state.pipeline_layout, 0, 2, sets, 1, &dynamic);
+			lt2_state.vkCmdPushConstants(acmd, lt2_state.pipeline_layout, lt2_state.push_stages, 0,
+				(uint32_t)sizeof(lt2_pt.regir_async_own), lt2_pt.regir_async_own);
+			lt2_state.vkCmdDispatch(acmd, (4096u * 64u) / 64u, 1u, 1u);
+			lt2_pt.regir_async_in_flight = 1;
 		}
-		pt.regir_async_pending = 0;
+		lt2_pt.regir_async_pending = 0;
 	}
 }
 
 struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_pt_sharc(void)
 {
-	return (pt.sharc_on && pt.sharc_valid && pt.sharc) ? pt.sharc : NULL;
+	return (lt2_pt.sharc_on && lt2_pt.sharc_valid && lt2_pt.sharc) ? lt2_pt.sharc : NULL;
 }
 
 struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_pt_wf_vis_counts(struct xgpu_vulkan_lt2_frame *frame)
 {
 	struct lt2_internal *in = frame ? frame->internal : NULL;
 
-	if (!pt.wavefront || !pt.wf_counts)
+	if (!lt2_pt.wavefront || !lt2_pt.wf_counts)
 		return NULL;
-	if (pt.wf_ran_this_frame ||
-		(in && in->buffers[LT2_BUFFER_OWN_DIRECT + 0] == pt.wf_counts))
-		return pt.wf_counts;
+	if (lt2_pt.wf_ran_this_frame ||
+		(in && in->buffers[LT2_BUFFER_OWN_DIRECT + 0] == lt2_pt.wf_counts))
+		return lt2_pt.wf_counts;
 	return NULL;
 }
 
@@ -448,7 +469,7 @@ static struct
 	.k_mark = -1,
 	.k_carry = -1,
 	.k_air = -1,
-	.set_ref = { -1, -1, -1 },
+	.set_ref = { .persistent_index = -1, .kept_index = -1, .pool_index = -1 },
 };
 
 static void lt2_post_async_record(VkCommandBuffer acmd, void *ctx)
@@ -461,36 +482,36 @@ static void lt2_post_async_record(VkCommandBuffer acmd, void *ctx)
 
 	(void)ctx;
 	lt2_post_job.recorded = 0;
-	if (!frame || !internal || !lt2_ensure_uniforms(frame))
+	if (!frame || !internal || !lt2_core_ensure_uniforms(frame))
 		return;
-	sets[0] = lt2_set_ex(frame, &lt2_post_job.set_ref);
+	sets[0] = lt2_core_set_ex(frame, &lt2_post_job.set_ref);
 	sets[1] = xgpu_vulkan_rt_hit_set();
 	if (!sets[0] || !sets[1])
 	{
-		lt2_async_set_release(&lt2_post_job.set_ref, xgpu_vulkan_serial());
+		lt2_core_async_set_release(&lt2_post_job.set_ref, xgpu_vulkan_serial());
 		return;
 	}
 	dynamic = (uint32_t)internal->uniforms.offset;
 	/* Disjoint fills for 12-word header {0, 1, 1, 0, 0, 0, 0, 1, 1, 0, 0, 0} (zero WAW overlap). */
-	lt2.vkCmdFillBuffer(acmd, lt2_post_job.air_buf_handle, 0, 4, 0);
-	lt2.vkCmdFillBuffer(acmd, lt2_post_job.air_buf_handle, 4, 8, 1);
-	lt2.vkCmdFillBuffer(acmd, lt2_post_job.air_buf_handle, 12, 16, 0);
-	lt2.vkCmdFillBuffer(acmd, lt2_post_job.air_buf_handle, 28, 8, 1);
-	lt2.vkCmdFillBuffer(acmd, lt2_post_job.air_buf_handle, 36, 12, 0);
+	lt2_state.vkCmdFillBuffer(acmd, lt2_post_job.air_buf_handle, 0, 4, 0);
+	lt2_state.vkCmdFillBuffer(acmd, lt2_post_job.air_buf_handle, 4, 8, 1);
+	lt2_state.vkCmdFillBuffer(acmd, lt2_post_job.air_buf_handle, 12, 16, 0);
+	lt2_state.vkCmdFillBuffer(acmd, lt2_post_job.air_buf_handle, 28, 8, 1);
+	lt2_state.vkCmdFillBuffer(acmd, lt2_post_job.air_buf_handle, 36, 12, 0);
 	/* TRANSFER_WRITE -> COMPUTE_SHADER read/write */
 	memset(&barrier, 0, sizeof(barrier));
 	barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
 	barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
 	barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-	lt2.vkCmdPipelineBarrier(acmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+	lt2_state.vkCmdPipelineBarrier(acmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 		0, 1, &barrier, 0, NULL, 0, NULL);
 	/* Dispatch 1: lt2_lights_air_mark.comp */
-	lt2.vkCmdBindPipeline(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2.kernels[lt2_post_job.k_mark].pipeline);
-	lt2.vkCmdBindDescriptorSets(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2.pipeline_layout, 0, 2, sets, 1, &dynamic);
+	lt2_state.vkCmdBindPipeline(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2_state.kernels[lt2_post_job.k_mark].pipeline);
+	lt2_state.vkCmdBindDescriptorSets(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2_state.pipeline_layout, 0, 2, sets, 1, &dynamic);
 	if (lt2_post_job.mark_own_bytes)
-		lt2.vkCmdPushConstants(acmd, lt2.pipeline_layout, lt2.push_stages, 0,
+		lt2_state.vkCmdPushConstants(acmd, lt2_state.pipeline_layout, lt2_state.push_stages, 0,
 			(uint32_t)lt2_post_job.mark_own_bytes, lt2_post_job.mark_own);
-	lt2.vkCmdDispatch(acmd,
+	lt2_state.vkCmdDispatch(acmd,
 		lt2_post_job.mark_groups[0] ? lt2_post_job.mark_groups[0] : 1u,
 		lt2_post_job.mark_groups[1] ? lt2_post_job.mark_groups[1] : 1u,
 		lt2_post_job.mark_groups[2] ? lt2_post_job.mark_groups[2] : 1u);
@@ -498,37 +519,37 @@ static void lt2_post_async_record(VkCommandBuffer acmd, void *ctx)
 	barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
 	barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
 		VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
-	lt2.vkCmdPipelineBarrier(acmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+	lt2_state.vkCmdPipelineBarrier(acmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
 		0, 1, &barrier, 0, NULL, 0, NULL);
 	/* Optional Dispatch 2a: zero-rayQueryEXT lt2_lights_air_carry.comp (indirect offset 0) */
 	if (lt2_post_job.k_carry >= 0)
 	{
-		lt2.vkCmdBindPipeline(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2.kernels[lt2_post_job.k_carry].pipeline);
-		lt2.vkCmdBindDescriptorSets(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2.pipeline_layout, 0, 2, sets, 1, &dynamic);
+		lt2_state.vkCmdBindPipeline(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2_state.kernels[lt2_post_job.k_carry].pipeline);
+		lt2_state.vkCmdBindDescriptorSets(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2_state.pipeline_layout, 0, 2, sets, 1, &dynamic);
 		if (lt2_post_job.air_own_bytes)
-			lt2.vkCmdPushConstants(acmd, lt2.pipeline_layout, lt2.push_stages, 0,
+			lt2_state.vkCmdPushConstants(acmd, lt2_state.pipeline_layout, lt2_state.push_stages, 0,
 				(uint32_t)lt2_post_job.air_own_bytes, lt2_post_job.air_own);
-		lt2.vkCmdDispatchIndirect(acmd, lt2_post_job.air_buf_handle, 0);
-		lt2.vkCmdPipelineBarrier(acmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		lt2_state.vkCmdDispatchIndirect(acmd, lt2_post_job.air_buf_handle, 0);
+		lt2_state.vkCmdPipelineBarrier(acmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
 			0, 1, &barrier, 0, NULL, 0, NULL);
 	}
 	/* Dispatch 2b: specialized lt2_lights_air.comp (indirect offset 24 when split, else 0) */
-	lt2.vkCmdBindPipeline(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2.kernels[lt2_post_job.k_air].pipeline);
-	lt2.vkCmdBindDescriptorSets(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2.pipeline_layout, 0, 2, sets, 1, &dynamic);
+	lt2_state.vkCmdBindPipeline(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2_state.kernels[lt2_post_job.k_air].pipeline);
+	lt2_state.vkCmdBindDescriptorSets(acmd, VK_PIPELINE_BIND_POINT_COMPUTE, lt2_state.pipeline_layout, 0, 2, sets, 1, &dynamic);
 	if (lt2_post_job.air_own_bytes)
-		lt2.vkCmdPushConstants(acmd, lt2.pipeline_layout, lt2.push_stages, 0,
+		lt2_state.vkCmdPushConstants(acmd, lt2_state.pipeline_layout, lt2_state.push_stages, 0,
 			(uint32_t)lt2_post_job.air_own_bytes, lt2_post_job.air_own);
-	lt2.vkCmdDispatchIndirect(acmd, lt2_post_job.air_buf_handle, lt2_post_job.k_carry >= 0 ? 24u : 0u);
+	lt2_state.vkCmdDispatchIndirect(acmd, lt2_post_job.air_buf_handle, lt2_post_job.k_carry >= 0 ? 24u : 0u);
 	/* Execution barrier before lt2_record_pt_async_post so lt2_pt_regir_build.comp and
 	 * lt2_pt_sharc_resolve.comp never overwrite pt.regir / pt.sharc while lt2_lights_air.comp
 	 * is reading them. */
-	if (pt.regir_async_pending || pt.sharc_async_pending)
+	if (lt2_pt.regir_async_pending || lt2_pt.sharc_async_pending)
 	{
 		barrier.srcAccessMask = 0;
 		barrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-		lt2.vkCmdPipelineBarrier(acmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		lt2_state.vkCmdPipelineBarrier(acmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 			0, 1, &barrier, 0, NULL, 0, NULL);
 	}
 	/* Batch steady-state sharc_resolve + next-frame regir_build into the same async command buffer. */
@@ -542,25 +563,25 @@ static void lt2_post_async_finish(uint64_t async_serial, void *ctx)
 	(void)ctx;
 	if (async_serial && lt2_post_job.recorded)
 	{
-		lt2_async_set_mark_buffers(&lt2_post_job.set_ref, async_serial);
-		lt2.air_async_has_air = 1;
+		lt2_core_async_set_mark_buffers(&lt2_post_job.set_ref, async_serial);
+		lt2_state.air_async_has_air = 1;
 		return;
 	}
-	lt2_async_set_release(&lt2_post_job.set_ref, xgpu_vulkan_serial());
-	pt.regir_async_in_flight = 0;
-	lt2.air_async_has_air = 0;
+	lt2_core_async_set_release(&lt2_post_job.set_ref, xgpu_vulkan_serial());
+	lt2_pt.regir_async_in_flight = 0;
+	lt2_state.air_async_has_air = 0;
 }
 
 static void lt2_post_async_acquire(uint64_t async_serial, void *ctx)
 {
 	(void)async_serial;
 	(void)ctx;
-	lt2_async_set_release(&lt2_post_job.set_ref, xgpu_vulkan_serial());
-	lt2.air_async_has_air = 0;
-	if (pt.regir_async_in_flight)
+	lt2_core_async_set_release(&lt2_post_job.set_ref, xgpu_vulkan_serial());
+	lt2_state.air_async_has_air = 0;
+	if (lt2_pt.regir_async_in_flight)
 	{
-		pt.regir_async_ready = 1;
-		pt.regir_async_in_flight = 0;
+		lt2_pt.regir_async_ready = 1;
+		lt2_pt.regir_async_in_flight = 0;
 	}
 }
 
@@ -575,25 +596,25 @@ uint64_t xgpu_vulkan_lt2_dispatch_air_async(struct xgpu_vulkan_lt2_frame *frame,
 	int k_mark, k_carry = -1, k_air;
 	uint64_t async_serial;
 
-	if (!xgpu_vulkan_async_images_available() || !internal || !lt2_make() ||
+	if (!xgpu_vulkan_async_images_available() || !internal || !lt2_core_make() ||
 		mark_own_bytes > LT2_OWN_BYTES || air_own_bytes > LT2_OWN_BYTES ||
 		buffer_slot < 0 || buffer_slot >= LT2_BUFFERS)
 		return 0;
 	air_buf = internal->buffers[buffer_slot];
 	if (!air_buf || !(air_buf_handle = xgpu_vulkan_buffer_handle(air_buf)))
 		return 0;
-	k_mark = lt2_kernel_index(mark_kernel, 1);
+	k_mark = lt2_core_kernel_index(mark_kernel, 1);
 	if (carry_kernel && carry_kernel[0])
-		k_carry = lt2_kernel_index(carry_kernel, 1);
-	k_air = lt2_kernel_index(air_kernel, 1);
+		k_carry = lt2_core_kernel_index(carry_kernel, 1);
+	k_air = lt2_core_kernel_index(air_kernel, 1);
 	if (k_mark < 0 || k_air < 0 || (carry_kernel && carry_kernel[0] && k_carry < 0))
 		return 0;
 	/* Ensure every image bound for async air (including newly created ping-pong air[0/1],
 	 * history images, and inputs) is transitioned to VK_IMAGE_LAYOUT_GENERAL on the graphics
 	 * queue before the stage kick flushes g_serial for vk.async_queue. */
-	(void)lt2_section(frame, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+	(void)lt2_core_section(frame, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 		VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, 0u);
-	lt2_section_close();
+	xgpu_vulkan_lt2_section_end();
 
 	memset(&lt2_post_job, 0, sizeof(lt2_post_job));
 	lt2_post_job.frame = frame;
@@ -644,7 +665,7 @@ void xgpu_vulkan_lt2_air_async_wait_prepass(void)
 	/* Wave 70: Only wait at PREPASS_BEGIN when the async batch touched prepass images
 	 * (lt2_lights_air). Buffer-only batches (sharc_resolve + next-frame regir_build)
 	 * touch zero prepass targets and overlap the entire raster G-buffer prepass + AS build! */
-	if (!xgpu_vulkan_async_stage_in_flight(XGPU_VULKAN_ASYNC_STAGE_POST) || !lt2.air_async_has_air)
+	if (!xgpu_vulkan_async_stage_in_flight(XGPU_VULKAN_ASYNC_STAGE_POST) || !lt2_state.air_async_has_air)
 		return;
 	xgpu_vulkan_async_stage_wait(XGPU_VULKAN_ASYNC_STAGE_POST,
 		VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
@@ -657,11 +678,11 @@ void xgpu_vulkan_lt2_air_async_wait(void)
 		xgpu_vulkan_lt2_prepass_async_wait();
 	if (!xgpu_vulkan_async_stage_in_flight(XGPU_VULKAN_ASYNC_STAGE_POST))
 	{
-		pt.regir_async_in_flight = 0;
+		lt2_pt.regir_async_in_flight = 0;
 		return;
 	}
 	xgpu_vulkan_async_stage_wait(XGPU_VULKAN_ASYNC_STAGE_POST,
-		lt2.air_async_has_air ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0);
+		lt2_state.air_async_has_air ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0);
 }
 
 void xgpu_vulkan_lt2_air_async_cancel(void)
@@ -670,8 +691,8 @@ void xgpu_vulkan_lt2_air_async_cancel(void)
 	 * never wipe pt.regir_async_in_flight or pt.regir_async_ready, because PREPASS_BEGIN
 	 * calls cancel() right before wait() on every frame to drop un-kicked work while
 	 * still awaiting and harvesting the already-kicked prior frame's async compute! */
-	pt.sharc_async_pending = 0;
-	pt.regir_async_pending = 0;
+	lt2_pt.sharc_async_pending = 0;
+	lt2_pt.regir_async_pending = 0;
 	xgpu_vulkan_async_stage_cancel(XGPU_VULKAN_ASYNC_STAGE_POST);
 	if (!lt2_air_kept_valid)
 		return;
@@ -681,7 +702,7 @@ void xgpu_vulkan_lt2_air_async_cancel(void)
 
 void xgpu_vulkan_lt2_upscaler_seen(void)
 {
-	lt2.upscaler_recent = 4;
+	lt2_state.upscaler_recent = 4;
 }
 
 /* the eye's exposure buffer (lt/lt2_final.comp's LT2_EXPOSURE_BINS: 2
@@ -703,12 +724,12 @@ static int pt_pack_rr_guides(struct xgpu_vulkan_lt2_frame *frame, int read_flags
 	{
 		uint8_t format = writes[i] == LT2_IMAGE_PT_RR_DISTANCE ? XGPU_VULKAN_FORMAT_R16F :
 			XGPU_VULKAN_FORMAT_RGBA16F;
-		pt.rr_guides[i] = (i == 1 || i == 2) ?
-			lt2_rr_target_image(pt.rr_guides[i], format, frame->full_width, frame->full_height) :
-			xgpu_vulkan_lt2_image(pt.rr_guides[i], format, frame->full_width, frame->full_height);
-		if (!pt.rr_guides[i] || !xgpu_vulkan_image_storage(pt.rr_guides[i]))
+		lt2_pt.rr_guides[i] = (i == 1 || i == 2) ?
+			lt2_core_rr_target_image(lt2_pt.rr_guides[i], format, frame->full_width, frame->full_height) :
+			xgpu_vulkan_lt2_image(lt2_pt.rr_guides[i], format, frame->full_width, frame->full_height);
+		if (!lt2_pt.rr_guides[i] || !xgpu_vulkan_image_storage(lt2_pt.rr_guides[i]))
 			return 0;
-		xgpu_vulkan_lt2_set_image(frame, writes[i], pt.rr_guides[i]);
+		xgpu_vulkan_lt2_set_image(frame, writes[i], lt2_pt.rr_guides[i]);
 	}
 	memcpy(params.full, frame->full_rectangle, sizeof(params.full));
 	memcpy(params.corners, frame->pass->corners, sizeof(params.corners));
@@ -719,20 +740,20 @@ static int pt_pack_rr_guides(struct xgpu_vulkan_lt2_frame *frame, int read_flags
 	groups[2] = 1;
 	if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_guides.comp", groups, &params, sizeof(params), writes, 6))
 		return 0;
-	guides.normal_roughness = pt.rr_guides[0];
-	guides.diffuse_albedo = pt.rr_guides[1];
-	guides.specular_albedo = pt.rr_guides[2];
-	guides.hit_distance = pt.rr_guides[3];
+	guides.normal_roughness = lt2_pt.rr_guides[0];
+	guides.diffuse_albedo = lt2_pt.rr_guides[1];
+	guides.specular_albedo = lt2_pt.rr_guides[2];
+	guides.hit_distance = lt2_pt.rr_guides[3];
 	guides.linear_output = 2;
 	memcpy(guides.camera, frame->pass->camera, sizeof(guides.camera));
 	memcpy(guides.rectangle, params.full, sizeof(guides.rectangle));
 	guides.reset = frame->cut;
 	xgpu_vulkan_dlss_pt_frame(&guides);
-	pt.rr_guides_ready_this_frame = 1;
+	lt2_pt.rr_guides_ready_this_frame = 1;
 	return 1;
 }
 
-static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass *pass,
+int pt_rr_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass *pass,
 	const unsigned char *cells, const struct xgpu_dynamic_lights_block *block)
 {
 	static struct lt2_internal internal;
@@ -746,20 +767,20 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	unsigned char *bytes;
 	double now;
 	uint32_t groups[3];
-	int photo_active = photo_mode.active != 0u;
-	int photo_accum = photo_active && photo_mode.sample_index > 0u &&
+	int photo_active = lt2_photo_mode.active != 0u;
+	int photo_accum = photo_active && lt2_photo_mode.sample_index > 0u &&
 		(xgpu_vulkan_pt_on() || xgpu_vulkan_lt2_bake_lattice() != 0);
 	int axis, written, cut, sky_whole, have_materials, path_traced = xgpu_vulkan_pt_on() || photo_accum;
 
-	if (!inputs || !pass || !lt2_make())
+	if (!inputs || !pass || !lt2_core_make())
 		return 0;
 	xgpu_vulkan_rt_set_eye(pass->camera[0]);
 	if (!xgpu_vulkan_rt_prepass_scene_current() && !xgpu_vulkan_rt_build())
 	{
 		xgpu_vulkan_lt2_prepass_async_wait();
-		if (!lt2.said_none)
+		if (!lt2_state.said_none)
 			host_logf(HOST_LOG_WARN, "vulkan: lt2: no scene built: no light");
-		lt2.said_none = 1;
+		lt2_state.said_none = 1;
 		return 0;
 	}
 	cut = pass->history[0] == 0.0f;
@@ -793,11 +814,11 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		return 0;
 	/* (the lighting's resolution: the output's over the scale, its corners
 	the output's over it, the low ones down and the high ones up) */
-	frame.scale = photo_accum ? 1 : lt2_scale_for(frame.full_width, frame.full_height, path_traced);
+	frame.scale = photo_accum ? 1 : lt2_core_scale_for(frame.full_width, frame.full_height, path_traced);
 	frame.width = (frame.full_width + (uint32_t)frame.scale - 1) / (uint32_t)frame.scale;
 	frame.height = (frame.full_height + (uint32_t)frame.scale - 1) / (uint32_t)frame.scale;
-	lt2_scale_corners(frame.full_rectangle, frame.scale, frame.width, frame.height, frame.rectangle);
-	now = lt2_seconds(&game);
+	lt2_core_scale_corners(frame.full_rectangle, frame.scale, frame.width, frame.height, frame.rectangle);
+	now = lt2_core_seconds(&game);
 	/* (the clock never goes back: from lt2's first frame, not each cut's.
 	Where it changes clocks (the wall's to the game's once the game has
 	ended a frame, or a replay's recording begun again) no time passes:
@@ -812,7 +833,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	before_game = game;
 	frame.seconds = (float)(now - start);
 	frame.delta = (float)(now - before);
-	lt2.prev_time_delta = frame.delta;
+	lt2_state.prev_time_delta = frame.delta;
 	before = now;
 	frame.cut = cut;
 	/* (the exposure snaps on a cut, not adapting across it) */
@@ -825,8 +846,8 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	/* the common uniforms; each lane's row in its _begin */
 	memset(&common, 0, sizeof(common));
 	common.pass = *pass;
-	lt2_scale_corners(pass->corners, frame.scale, frame.width, frame.height, common.pass.corners);
-	lt2_scale_corners(pass->previous_corners, frame.scale, frame.width, frame.height, common.pass.previous_corners);
+	lt2_core_scale_corners(pass->corners, frame.scale, frame.width, frame.height, common.pass.corners);
+	lt2_core_scale_corners(pass->previous_corners, frame.scale, frame.width, frame.height, common.pass.previous_corners);
 	common.size[0] = (int32_t)frame.width;
 	common.size[1] = (int32_t)frame.height;
 	common.size[2] = xgpu_vulkan_lt2_view();
@@ -854,7 +875,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	internal.images[LT2_IMAGE_FULL_DIFFUSE_ALBEDO] = frame.materials[0];
 	internal.images[LT2_IMAGE_FULL_SPECULAR_ALBEDO] = frame.materials[1];
 	internal.images[LT2_IMAGE_FULL_EMISSION] = frame.materials[2];
-	internal.images[LT2_IMAGE_BLUE_NOISE] = lt2.blue_noise;
+	internal.images[LT2_IMAGE_BLUE_NOISE] = lt2_state.blue_noise;
 	if (frame.scale == 1)
 	{
 		internal.images[LT2_IMAGE_INPUTS] = internal.images[LT2_IMAGE_FULL_INPUTS];
@@ -862,31 +883,31 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		internal.images[LT2_IMAGE_DIFFUSE_ALBEDO] = internal.images[LT2_IMAGE_FULL_DIFFUSE_ALBEDO];
 		internal.images[LT2_IMAGE_SPECULAR_ALBEDO] = internal.images[LT2_IMAGE_FULL_SPECULAR_ALBEDO];
 		internal.images[LT2_IMAGE_EMISSION] = internal.images[LT2_IMAGE_FULL_EMISSION];
-		if (inputs && inputs == pt.di_surf[pt.di_parity ^ 1] && pt.di_surf[pt.di_parity] && !cut)
-			internal.images[LT2_IMAGE_PREVIOUS_INPUTS] = pt.di_surf[pt.di_parity];
+		if (inputs && inputs == lt2_pt.di_surf[lt2_pt.di_parity ^ 1] && lt2_pt.di_surf[lt2_pt.di_parity] && !cut)
+			internal.images[LT2_IMAGE_PREVIOUS_INPUTS] = lt2_pt.di_surf[lt2_pt.di_parity];
 	}
 	else
 	{
 		xgpu_vulkan_image_async_hint(1);
-		lt2.low[0] = xgpu_vulkan_lt2_image(lt2.low[0], XGPU_VULKAN_FORMAT_RGBA32_UINT, frame.width, frame.height);
+		lt2_state.low[0] = xgpu_vulkan_lt2_image(lt2_state.low[0], XGPU_VULKAN_FORMAT_RGBA32_UINT, frame.width, frame.height);
 		xgpu_vulkan_image_async_hint(0);
-		lt2.low[1] = xgpu_vulkan_lt2_image(lt2.low[1], XGPU_VULKAN_FORMAT_RGBA32_UINT, frame.width, frame.height);
+		lt2_state.low[1] = xgpu_vulkan_lt2_image(lt2_state.low[1], XGPU_VULKAN_FORMAT_RGBA32_UINT, frame.width, frame.height);
 		/* (of the material pass's targets the specular albedo alone: no
 		lane reads the diffuse albedo or the emission at the lighting's
 		resolution (the compose reads them at the output's), so they are
 		not copied there, their slots empty: a reader reads the stand-in's
 		zeros. A lane that comes to need them asks for them here) */
-		lt2.low[3] = xgpu_vulkan_lt2_image(lt2.low[3], XGPU_VULKAN_FORMAT_RGBA16F, frame.width, frame.height);
-		if (!lt2.low[0] || !lt2.low[1] || !lt2.low[3])
+		lt2_state.low[3] = xgpu_vulkan_lt2_image(lt2_state.low[3], XGPU_VULKAN_FORMAT_RGBA16F, frame.width, frame.height);
+		if (!lt2_state.low[0] || !lt2_state.low[1] || !lt2_state.low[3])
 			return 0;
-		internal.images[LT2_IMAGE_INPUTS] = lt2.low[0];
-		internal.images[LT2_IMAGE_GUIDES] = lt2.low[1];
+		internal.images[LT2_IMAGE_INPUTS] = lt2_state.low[0];
+		internal.images[LT2_IMAGE_GUIDES] = lt2_state.low[1];
 		internal.images[LT2_IMAGE_DIFFUSE_ALBEDO] = NULL;
-		internal.images[LT2_IMAGE_SPECULAR_ALBEDO] = lt2.low[3];
+		internal.images[LT2_IMAGE_SPECULAR_ALBEDO] = lt2_state.low[3];
 		internal.images[LT2_IMAGE_EMISSION] = NULL;
-		frame.inputs = lt2.low[0];
+		frame.inputs = lt2_state.low[0];
 		frame.materials[0] = frame.materials[2] = NULL;
-		frame.materials[1] = lt2.low[3];
+		frame.materials[1] = lt2_state.low[3];
 	}
 	xgpu_vulkan_lt2_effects_begin_for(&frame, 1);
 	if (xgpu_vulkan_lt2_vol_effects_bind(&frame) > 0u)
@@ -903,67 +924,67 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		uint64_t lamp_gen = xgpu_vulkan_lt2_bake_lamps_generation();
 
 		if (cut)
-			lt2.bsp_exposure_hold = 0;
-		else if ((lt2.last_bsp_mesh && bsp_mesh && bsp_mesh != lt2.last_bsp_mesh) ||
-			(lt2.last_lamp_gen && lamp_gen && lamp_gen != lt2.last_lamp_gen))
-			lt2.bsp_exposure_hold = 8;
+			lt2_state.bsp_exposure_hold = 0;
+		else if ((lt2_state.last_bsp_mesh && bsp_mesh && bsp_mesh != lt2_state.last_bsp_mesh) ||
+			(lt2_state.last_lamp_gen && lamp_gen && lamp_gen != lt2_state.last_lamp_gen))
+			lt2_state.bsp_exposure_hold = 8;
 		if (bsp_mesh)
-			lt2.last_bsp_mesh = bsp_mesh;
+			lt2_state.last_bsp_mesh = bsp_mesh;
 		if (lamp_gen)
-			lt2.last_lamp_gen = lamp_gen;
-		if (lt2.bsp_exposure_hold > 0)
+			lt2_state.last_lamp_gen = lamp_gen;
+		if (lt2_state.bsp_exposure_hold > 0)
 		{
 			common.time[1] = 0.0f;
-			lt2.bsp_exposure_hold--;
+			lt2_state.bsp_exposure_hold--;
 		}
 	}
 	xgpu_vulkan_lt2_reflect_begin(&frame);
 	/* Unified RT weather uniforms & 256x256 wind-aligned roof height map (active only on lattice maps
 	 * when sky is not PVS-culled; skips lt2_weather_roof + wet_albedo completely indoors on c40/b40). */
-	if (lt2.weather_active && !lt2.sky_pvs_culled && xgpu_vulkan_lt2_bake_lattice())
+	if (lt2_state.weather_active && !lt2_state.sky_pvs_culled && xgpu_vulkan_lt2_bake_lattice())
 	{
 		const float extent = 80.0f;
 		const float texel_step = extent / 256.0f;
 		float ox = floorf((pass->camera[0][0] - 0.5f * extent) / texel_step) * texel_step;
 		float oy = floorf((pass->camera[0][1] - 0.5f * extent) / texel_step) * texel_step;
 
-		lt2.weather_visor_env = pt_config_get()->visor_drops ? 1 : -1;
+		lt2_state.weather_visor_env = pt_config_get()->visor_drops ? 1 : -1;
 		xgpu_vulkan_image_async_hint(1);
-		lt2.weather_roof = xgpu_vulkan_lt2_image(lt2.weather_roof, XGPU_VULKAN_FORMAT_RGBA32F, 256u, 256u);
+		lt2_state.weather_roof = xgpu_vulkan_lt2_image(lt2_state.weather_roof, XGPU_VULKAN_FORMAT_RGBA32F, 256u, 256u);
 		xgpu_vulkan_image_async_hint(0);
-		if (lt2.weather_roof)
+		if (lt2_state.weather_roof)
 		{
-			xgpu_vulkan_lt2_set_image(&frame, LT2_IMAGE_WEATHER_ROOF, lt2.weather_roof);
-			common.weather_params[0] = (float)lt2.weather.kind;
-			common.weather_params[1] = lt2.weather.precip_intensity;
-			common.weather_params[2] = lt2.weather.surface_intensity;
-			common.weather_params[3] = lt2.weather.fall_speed > 0.5f ? lt2.weather.fall_speed :
-				(lt2.weather.kind == XGPU_WORLD_RT_WEATHER_RAIN ? 16.0f : 2.5f);
-			common.weather_wind[0] = lt2.weather.wind[0];
-			common.weather_wind[1] = lt2.weather.wind[1];
-			common.weather_wind[2] = lt2.weather.wind[2];
-			common.weather_wind[3] = lt2.weather.flake_size;
+			xgpu_vulkan_lt2_set_image(&frame, LT2_IMAGE_WEATHER_ROOF, lt2_state.weather_roof);
+			common.weather_params[0] = (float)lt2_state.weather.kind;
+			common.weather_params[1] = lt2_state.weather.precip_intensity;
+			common.weather_params[2] = lt2_state.weather.surface_intensity;
+			common.weather_params[3] = lt2_state.weather.fall_speed > 0.5f ? lt2_state.weather.fall_speed :
+				(lt2_state.weather.kind == XGPU_WORLD_RT_WEATHER_RAIN ? 16.0f : 2.5f);
+			common.weather_wind[0] = lt2_state.weather.wind[0];
+			common.weather_wind[1] = lt2_state.weather.wind[1];
+			common.weather_wind[2] = lt2_state.weather.wind[2];
+			common.weather_wind[3] = lt2_state.weather.flake_size;
 			common.weather_roof[0] = ox;
 			common.weather_roof[1] = oy;
 			common.weather_roof[2] = 1.0f / extent;
-			common.weather_roof[3] = lt2.weather.ripple_rate;
-			common.weather_tint[0] = lt2.weather.tint[0];
-			common.weather_tint[1] = lt2.weather.tint[1];
-			common.weather_tint[2] = lt2.weather.tint[2];
-			common.weather_tint[3] = (lt2.weather_visor_env > 0 &&
-				(lt2.weather.flags & XGPU_WORLD_RT_WEATHER_FLAG_VISOR) != 0u) ? 1.0f : 0.0f;
+			common.weather_roof[3] = lt2_state.weather.ripple_rate;
+			common.weather_tint[0] = lt2_state.weather.tint[0];
+			common.weather_tint[1] = lt2_state.weather.tint[1];
+			common.weather_tint[2] = lt2_state.weather.tint[2];
+			common.weather_tint[3] = (lt2_state.weather_visor_env > 0 &&
+				(lt2_state.weather.flags & XGPU_WORLD_RT_WEATHER_FLAG_VISOR) != 0u) ? 1.0f : 0.0f;
 		}
 	}
-	if (path_traced && !photo_accum && pt.wavefront && pt.sharc_on && !pt.reference && pt.bounces == 1 && frame.scale == 1 &&
-		pt.samples <= 3)
+	if (path_traced && !photo_accum && lt2_pt.wavefront && lt2_pt.sharc_on && !lt2_pt.reference && lt2_pt.bounces == 1 && frame.scale == 1 &&
+		lt2_pt.samples <= 3)
 	{
-		if (!pt.sharc)
+		if (!lt2_pt.sharc)
 		{
 			xgpu_vulkan_buffer_async_hint(1);
-			pt.sharc = xgpu_vulkan_lt2_buffer(262144u * 32u);
+			lt2_pt.sharc = xgpu_vulkan_lt2_buffer(262144u * 32u);
 			xgpu_vulkan_buffer_async_hint(0);
 		}
-		if (pt.sharc)
+		if (lt2_pt.sharc)
 			common.lane[LT2_LANE_REFLECT][2] |= LT2_REFLECT_PT_SHARC;
 	}
 	/* (the uniforms uploaded once, after every lane's row) */
@@ -979,40 +1000,40 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 	unseen, xgpu_vulkan_lt2_bake.c's hold) */
 	if (xgpu_vulkan_lt2_bake_holding())
 	{
-		lt2.held = 1;
-		lt2.whole_frames = 0;
+		lt2_state.held = 1;
+		lt2_state.whole_frames = 0;
 		xgpu_vulkan_lt2_lights_draw(&frame);
 		xgpu_vulkan_lt2_still_draw(&frame, 0);
 		if (path_traced)
 		{
-			int need_near = !(pt.wavefront && !pt.reference && !photo_accum && pt.bounces == 1 && frame.scale == 1 &&
-				pt.samples <= 3);
+			int need_near = !(lt2_pt.wavefront && !lt2_pt.reference && !photo_accum && lt2_pt.bounces == 1 && frame.scale == 1 &&
+				lt2_pt.samples <= 3);
 			(void)xgpu_vulkan_lt2_pt_sources_draw(&frame, need_near);
 		}
 		return 0;
 	}
 	if (path_traced && !have_materials)
 	{
-		if (!pt.no_materials)
+		if (!lt2_pt.no_materials)
 			host_logf(HOST_LOG_INFO, "vulkan: source-lit path tracing skipped: no opaque material targets for this window");
-		pt.no_materials = 1;
+		lt2_pt.no_materials = 1;
 		return 0;
 	}
-	pt.no_materials = 0;
-	pt.wf_ran_this_frame = 0;
-	pt.wf_interleaved_this_frame = 0;
-	pt.composed_in_lt2 = 0;
-	pt.linear_hdr_this_frame = 0;
-	pt.spec_half_unwritten = 0;
-	pt.rr_guides_ready_this_frame = 0;
-	lt2.drawn_frames++;
-	if (lt2.upscaler_recent > 0)
-		lt2.upscaler_recent--;
+	lt2_pt.no_materials = 0;
+	lt2_pt.wf_ran_this_frame = 0;
+	lt2_pt.wf_interleaved_this_frame = 0;
+	lt2_pt.composed_in_lt2 = 0;
+	lt2_pt.linear_hdr_this_frame = 0;
+	lt2_pt.spec_half_unwritten = 0;
+	lt2_pt.rr_guides_ready_this_frame = 0;
+	lt2_state.drawn_frames++;
+	if (lt2_state.upscaler_recent > 0)
+		lt2_state.upscaler_recent--;
 	{
 		/* Defer air grid after wavefront PT (or onto async compute when enabled) so it always
 		 * reads this frame's updated lamp_grid and wavefront sky/sun visibility flags. */
 		int air_deferred = path_traced && xgpu_vulkan_lt2_bake_lattice();
-		int pt_rr = path_traced && pt.rr && !photo_active &&
+		int pt_rr = path_traced && lt2_pt.rr && !photo_active &&
 			xgpu_vulkan_dlss_pt_enabled(pass->corners, frame.full_width, frame.full_height);
 		int pt_linear_hdr = 0;
 		int wf_rr_guides = 0;
@@ -1028,44 +1049,44 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 			int rr_r11_final = 0;
 
 			xgpu_vulkan_capabilities(&caps);
-			rr_r11_final = pt_rr && pt.compose_into &&
+			rr_r11_final = pt_rr && lt2_pt.compose_into &&
 				caps.r11g11b10f_material;
-			uint8_t final_format = (path_traced && !photo_accum && !pt.reference) ?
+			uint8_t final_format = (path_traced && !photo_accum && !lt2_pt.reference) ?
 				(rr_r11_final ? XGPU_VULKAN_FORMAT_R11G11B10F : XGPU_VULKAN_FORMAT_RGBA16F) :
 				XGPU_VULKAN_FORMAT_RGBA32F;
 			/* Wave 67: When wavefront PT uses fused_resolve + half_res_buf (QUAD_DI=1),
 			 * nothing reads or writes LT2_IMAGE_FINAL; allocate a 1x1 placeholder instead of
 			 * 126.6 MiB (4K) / 56.3 MiB (1440p) of dead RGBA16F VRAM. */
-			int skip_final = path_traced && !photo_accum && !pt.reference && !pt_rr && pt.wavefront &&
-				pt.fused_resolve_on && pt.bounces == 1 &&
-				pt.samples <= 3 && xgpu_vulkan_lt2_bake_lattice() && pt_wf_use_half_res_buf(&frame, 0);
+			int skip_final = path_traced && !photo_accum && !lt2_pt.reference && !pt_rr && lt2_pt.wavefront &&
+				lt2_pt.fused_resolve_on && lt2_pt.bounces == 1 &&
+				lt2_pt.samples <= 3 && xgpu_vulkan_lt2_bake_lattice() && pt_wf_use_half_res_buf(&frame, 0);
 
-			lt2.final = xgpu_vulkan_lt2_image(lt2.final, final_format,
+			lt2_state.final = xgpu_vulkan_lt2_image(lt2_state.final, final_format,
 				skip_final ? 1u : frame.width * 2u, skip_final ? 1u : frame.height + 1u);
-			lt2.meta = xgpu_vulkan_lt2_image(lt2.meta, XGPU_VULKAN_FORMAT_RGBA32F, 16u, 1u);
+			lt2_state.meta = xgpu_vulkan_lt2_image(lt2_state.meta, XGPU_VULKAN_FORMAT_RGBA32F, 16u, 1u);
 		}
-		if (!lt2.final || !lt2.meta)
+		if (!lt2_state.final || !lt2_state.meta)
 			return 0;
-		xgpu_vulkan_lt2_set_image(&frame, LT2_IMAGE_FINAL, lt2.final);
-		xgpu_vulkan_lt2_set_image(&frame, LT2_IMAGE_META, lt2.meta);
-		if (path_traced && !photo_accum && pt.wavefront && !pt.reference && pt.bounces == 1 &&
-			pt.samples <= 3 && xgpu_vulkan_lt2_bake_lattice())
-			(void)pt_wavefront_ensure_images(&frame, pt_rr, &wf_rr_guides, NULL, NULL, NULL);
+		xgpu_vulkan_lt2_set_image(&frame, LT2_IMAGE_FINAL, lt2_state.final);
+		xgpu_vulkan_lt2_set_image(&frame, LT2_IMAGE_META, lt2_state.meta);
+		if (path_traced && !photo_accum && lt2_pt.wavefront && !lt2_pt.reference && lt2_pt.bounces == 1 &&
+			lt2_pt.samples <= 3 && xgpu_vulkan_lt2_bake_lattice())
+			(void)pt_wf_ensure_images(&frame, pt_rr, &wf_rr_guides, NULL, NULL, NULL);
 		/* Pure linear HDR end-to-end for all lattice PT frames (DLSS-RR, FSR, ReBLUR, native resolve):
 		 * Wavefront PT / compose_pt -> pure linear HDR -> RT glass/water & linear 3D transparents ->
 		 * single clean tonemap. Encoded in common.sky[1] (bit 0 = pt_linear, bit 1 = sky_already_linear)
 		 * before lt2_sky_compose and wavefront compose execute. */
 		if (path_traced && xgpu_vulkan_lt2_bake_lattice() &&
-			(!pt.compose_into || xgpu_vulkan_image_format(pt.compose_into) == VK_FORMAT_R16G16B16A16_SFLOAT))
+			(!lt2_pt.compose_into || xgpu_vulkan_image_format(lt2_pt.compose_into) == VK_FORMAT_R16G16B16A16_SFLOAT))
 		{
 			pt_linear_hdr = 1;
 			common.sky[1] = 1u | (xgpu_vulkan_lt_sky_atmo_active() ? 2u : 0u);
 			memcpy(bytes, &common, sizeof(common));
 		}
-		if (pt.compose_into && xgpu_vulkan_image_storage(pt.compose_into))
-			xgpu_vulkan_lt2_set_image(&frame, LT2_IMAGE_COMPOSE_OUT, pt.compose_into);
-		if (pt_decal_light)
-			xgpu_vulkan_lt2_set_image(&frame, PT_IMG_DECAL_LIGHT, pt_decal_light);
+		if (lt2_pt.compose_into && xgpu_vulkan_image_storage(lt2_pt.compose_into))
+			xgpu_vulkan_lt2_set_image(&frame, LT2_IMAGE_COMPOSE_OUT, lt2_pt.compose_into);
+		if (xgpu_vulkan_lt2_decal_light())
+			xgpu_vulkan_lt2_set_image(&frame, PT_IMG_DECAL_LIGHT, xgpu_vulkan_lt2_decal_light());
 		xgpu_vulkan_lt2_lights_air_prebind(&frame);
 		xgpu_vulkan_lt2_volume_prebind(&frame);
 		groups[0] = (uint32_t)(frame.rectangle[2] - frame.rectangle[0] + 7) / 8;
@@ -1088,12 +1109,12 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		replaces LT2_IMAGE_VIS with a 1-time 3D static-lamp grid, skipping the 8.3M
 		eye ray queries of lt2_vis.comp completely. */
 		xgpu_vulkan_lt2_effects_draw(&frame);
-		if (common.weather_params[0] > 0.5f && lt2.weather_roof)
+		if (common.weather_params[0] > 0.5f && lt2_state.weather_roof)
 		{
-			int roof_done = !cut && lt2.prepass_weather_frame == xgpu_vulkan_frame_number() &&
-				lt2.prepass_weather_ox == common.weather_roof[0] &&
-				lt2.prepass_weather_oy == common.weather_roof[1] &&
-				lt2.prepass_weather_cam_z == pass->camera[0][2];
+			int roof_done = !cut && lt2_state.prepass_weather_frame == xgpu_vulkan_frame_number() &&
+				lt2_state.prepass_weather_ox == common.weather_roof[0] &&
+				lt2_state.prepass_weather_oy == common.weather_roof[1] &&
+				lt2_state.prepass_weather_cam_z == pass->camera[0][2];
 			int wet_now = common.weather_params[0] < 1.5f && have_materials &&
 				internal.images[LT2_IMAGE_FULL_DIFFUSE_ALBEDO] != NULL;
 
@@ -1105,10 +1126,10 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 				(void)xgpu_vulkan_lt2_dispatch(&frame, "lt2_weather_roof.comp", roof_groups, NULL, 0, &roof_written, 1);
 			}
 			lt2_weather_wet_albedo(&frame, pass, &wet_now,
-				inputs && inputs == pt.di_surf[pt.di_parity ^ 1] && internal.images[LT2_IMAGE_FULL_GUIDES] == pt.wf_mat);
+				inputs && inputs == lt2_pt.di_surf[lt2_pt.di_parity ^ 1] && internal.images[LT2_IMAGE_FULL_GUIDES] == lt2_pt.wf_mat);
 		}
-		if (!(path_traced && !photo_accum && pt.wavefront && !pt.reference && pt.bounces == 1 && frame.scale == 1 &&
-			pt.samples <= 3))
+		if (!(path_traced && !photo_accum && lt2_pt.wavefront && !lt2_pt.reference && lt2_pt.bounces == 1 && frame.scale == 1 &&
+			lt2_pt.samples <= 3))
 			xgpu_vulkan_lt2_vis_draw(&frame);
 		/* (the scale's: each lighting texel's distance made its own ray's to
 		the vis's triangle's plane, so every lane's point from it lies on its
@@ -1139,26 +1160,26 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		/* Track 2 Phase 2: raymarch volumetric clouds (indoor-skipped) and composite
 		 * layered physical sky into LT2_IMAGE_COMPOSE_OUT before PT/LT2 compose & sky beams. */
 		if (xgpu_vulkan_lt2_bake_lattice())
-			xgpu_vulkan_lt_sky_atmo_compose(&frame, pt.compose_into, pt.compose_clear, pass->corners, pt_rr);
-		xgpu_vulkan_lt2_still_draw(&frame, !path_traced || pt.replay_views);
+			xgpu_vulkan_lt_sky_atmo_compose(&frame, lt2_pt.compose_into, lt2_pt.compose_clear, pass->corners, pt_rr);
+		xgpu_vulkan_lt2_still_draw(&frame, !path_traced || lt2_pt.replay_views);
 		if (path_traced)
 		{
-			int need_near = !(pt.wavefront && !pt.reference && !photo_accum && pt.bounces == 1 && frame.scale == 1 &&
-				pt.samples <= 3);
+			int need_near = !(lt2_pt.wavefront && !lt2_pt.reference && !photo_accum && lt2_pt.bounces == 1 && frame.scale == 1 &&
+				lt2_pt.samples <= 3);
 			if (!xgpu_vulkan_lt2_pt_sources_draw(&frame, need_near))
 				return 0;
 			/* When air is not deferred onto async compute, draw volume here in the
 			 * original order; when air_deferred is active, volume runs right after
 			 * PT trace finishes and waits on air_async_serial. */
 			if (!air_deferred)
-				lt2.volume = xgpu_vulkan_lt2_bake_lattice() ? xgpu_vulkan_lt2_volume_draw(&frame) : 0;
+				lt2_state.volume = xgpu_vulkan_lt2_bake_lattice() ? xgpu_vulkan_lt2_volume_draw(&frame) : 0;
 		}
 		else
 		{
 			/* (the lit air) */
-			lt2.volume = xgpu_vulkan_lt2_volume_draw(&frame);
+			lt2_state.volume = xgpu_vulkan_lt2_volume_draw(&frame);
 			lt2_pbr_blood_apply(&frame, pass,
-				inputs && inputs == pt.di_surf[pt.di_parity ^ 1] && internal.images[LT2_IMAGE_FULL_GUIDES] == pt.wf_mat);
+				inputs && inputs == lt2_pt.di_surf[lt2_pt.di_parity ^ 1] && internal.images[LT2_IMAGE_FULL_GUIDES] == lt2_pt.wf_mat);
 			xgpu_vulkan_lt2_reflect_draw(&frame);
 			xgpu_vulkan_lt2_effects_debug(&frame);
 		}
@@ -1171,15 +1192,15 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		(at the output's resolution, where it traced them), lane F's suns at the
 		output's (where on), lane V's sun in the fog at the lighting's (where
 		drawn: upsampled with the light) */
-		lt2.light_read_valid = 0;
-		xgpu_vulkan_lt2_set_image(&frame, LT2_IMAGE_FINAL, lt2.final);
-		xgpu_vulkan_lt2_set_image(&frame, LT2_IMAGE_META, lt2.meta);
+		lt2_state.light_read_valid = 0;
+		xgpu_vulkan_lt2_set_image(&frame, LT2_IMAGE_FINAL, lt2_state.final);
+		xgpu_vulkan_lt2_set_image(&frame, LT2_IMAGE_META, lt2_state.meta);
 		written = LT2_IMAGE_FINAL;
-		lt2.light_read.light = lt2.final;
-		lt2.light_read.reads[4] = NULL;
-		lt2.light_read.reads[5] = NULL;
-		lt2.light_read.reads[6] = NULL;
-		lt2.light_read.reads[7] = NULL;
+		lt2_state.light_read.light = lt2_state.final;
+		lt2_state.light_read.reads[4] = NULL;
+		lt2_state.light_read.reads[5] = NULL;
+		lt2_state.light_read.reads[6] = NULL;
+		lt2_state.light_read.reads[7] = NULL;
 		if (path_traced && !xgpu_vulkan_lt2_bake_lattice())
 		{
 			/* No-lattice skybox map (e.g. ui.map): write only the 9-texel parameter row with
@@ -1203,37 +1224,37 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 			int rr = pt_rr;
 			int rr_guides_done = 0, air_kicked = 0;
 
-			args.seed[0] = pt.number++;
+			args.seed[0] = lt2_pt.number++;
 			if (photo_accum)
 			{
-				args.seed[1] = photo_mode.bounces;
+				args.seed[1] = lt2_photo_mode.bounces;
 				args.seed[2] = 1u;
 				/* Unbiased full light enumeration, fixed 1 spp, reference roughness=1.0 */
 				args.seed[3] = 0u;
 			}
 			else
 			{
-				args.seed[1] = (uint32_t)pt.bounces;
-				args.seed[2] = pt.samples ? (uint32_t)pt.samples : 1u;
+				args.seed[1] = (uint32_t)lt2_pt.bounces;
+				args.seed[2] = lt2_pt.samples ? (uint32_t)lt2_pt.samples : 1u;
 				/* lt2_pt.comp: bit 0 keeps the resolve's roughness, bit 1
 				classifies the primary surface for the automatic path budget. */
-				args.seed[3] = (pt.reference ? 0u : 1u) | (pt.samples ? 0u : 2u);
+				args.seed[3] = (lt2_pt.reference ? 0u : 1u) | (lt2_pt.samples ? 0u : 2u);
 			}
-			if (!pt_model_cubes(&frame))
+			if (!pt_wf_model_cubes(&frame))
 				return 0;
 			lt2_pbr_blood_apply(&frame, pass,
-				inputs && inputs == pt.di_surf[pt.di_parity ^ 1] && internal.images[LT2_IMAGE_FULL_GUIDES] == pt.wf_mat);
+				inputs && inputs == lt2_pt.di_surf[lt2_pt.di_parity ^ 1] && internal.images[LT2_IMAGE_FULL_GUIDES] == lt2_pt.wf_mat);
 			memcpy(args.full_corners, pass->corners, sizeof(args.full_corners));
 			args.read[0] = frame.scale;
 			if (!air_deferred)
 			{
-				lt2.light_read.reads[7] = xgpu_vulkan_lt2_volume_sun();
-				args.read[1] = 8 | (lt2.light_read.reads[7] ? 4 : 0); /* LT2_READ_PT, LT2_READ_AIR */
-				lt2.prev_volume_sun = lt2.light_read.reads[7] != NULL;
+				lt2_state.light_read.reads[7] = xgpu_vulkan_lt2_volume_sun();
+				args.read[1] = 8 | (lt2_state.light_read.reads[7] ? 4 : 0); /* LT2_READ_PT, LT2_READ_AIR */
+				lt2_state.prev_volume_sun = lt2_state.light_read.reads[7] != NULL;
 			}
 			else
-				args.read[1] = 8 | (lt2.prev_volume_sun ? 4 : 0);
-			if (photo_accum || !pt_wavefront_trace(&frame, groups, rr, &args, &rr_guides_done, air_deferred ? &air_kicked : NULL))
+				args.read[1] = 8 | (lt2_state.prev_volume_sun ? 4 : 0);
+			if (photo_accum || !pt_wf_trace(&frame, groups, rr, &args, &rr_guides_done, air_deferred ? &air_kicked : NULL))
 			{
 				int pt_writes[2] = { LT2_IMAGE_FINAL, LT2_IMAGE_META };
 
@@ -1245,7 +1266,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 					return 0;
 				}
 			}
-			if (pt.wf_interleaved_this_frame)
+			if (lt2_pt.wf_interleaved_this_frame)
 				args.read[1] |= (int32_t)PT_READ_FLAG_INTERLEAVED;
 			if (air_deferred)
 			{
@@ -1255,12 +1276,12 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 				{
 					if (xgpu_vulkan_lt2_lights_air_needed(&frame))
 						xgpu_vulkan_lt2_lights_air(&frame);
-					lt2.volume = xgpu_vulkan_lt2_bake_lattice() ? xgpu_vulkan_lt2_volume_draw(&frame) : 0;
-					lt2.light_read.reads[7] = xgpu_vulkan_lt2_volume_sun();
-					lt2.prev_volume_sun = lt2.light_read.reads[7] != NULL;
+					lt2_state.volume = xgpu_vulkan_lt2_bake_lattice() ? xgpu_vulkan_lt2_volume_draw(&frame) : 0;
+					lt2_state.light_read.reads[7] = xgpu_vulkan_lt2_volume_sun();
+					lt2_state.prev_volume_sun = lt2_state.light_read.reads[7] != NULL;
 				}
-				actual_read1 = 8 | (lt2.light_read.reads[7] ? 4 : 0) |
-					(pt.wf_interleaved_this_frame ? (int)PT_READ_FLAG_INTERLEAVED : 0);
+				actual_read1 = 8 | (lt2_state.light_read.reads[7] ? 4 : 0) |
+					(lt2_pt.wf_interleaved_this_frame ? (int)PT_READ_FLAG_INTERLEAVED : 0);
 				if ((actual_read1 & 4) != (args.read[1] & 4))
 				{
 					float param2[4];
@@ -1270,48 +1291,48 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 					param2[2] = (float)(actual_read1 | (rr_guides_done ? 16 : 0));
 					param2[3] = 0.0f;
 					args.read[1] = actual_read1;
-					lt2_section_close();
-					xgpu_vulkan_image_upload(lt2.meta, 0, 0, 2, 0, 0, 1, 1, 1, param2,
+					xgpu_vulkan_lt2_section_end();
+					xgpu_vulkan_image_upload(lt2_state.meta, 0, 0, 2, 0, 0, 1, 1, 1, param2,
 						sizeof(param2), sizeof(param2));
-					if (xgpu_vulkan_image_description(lt2.final)->format == XGPU_VULKAN_FORMAT_RGBA32F)
-						xgpu_vulkan_image_upload(lt2.final, 0, 0, 2, frame.height, 0, 1, 1, 1, param2,
+					if (xgpu_vulkan_image_description(lt2_state.final)->format == XGPU_VULKAN_FORMAT_RGBA32F)
+						xgpu_vulkan_image_upload(lt2_state.final, 0, 0, 2, frame.height, 0, 1, 1, 1, param2,
 							sizeof(param2), sizeof(param2));
 				}
 			}
 			if (!xgpu_vulkan_lt2_pt_volume_drawn())
-				(void)xgpu_vulkan_lt2_pt_volume_draw(&frame, pt.sharc_valid && pt.sharc != NULL);
-			lt2.light_read.reads[6] = xgpu_vulkan_lt2_pt_volume_image();
-			if (pt.logged_width != frame.width || pt.logged_height != frame.height ||
-				pt.logged_full_width != frame.full_width || pt.logged_full_height != frame.full_height)
+				(void)xgpu_vulkan_lt2_pt_volume_draw(&frame, lt2_pt.sharc_valid && lt2_pt.sharc != NULL);
+			lt2_state.light_read.reads[6] = xgpu_vulkan_lt2_pt_volume_image();
+			if (lt2_pt.logged_width != frame.width || lt2_pt.logged_height != frame.height ||
+				lt2_pt.logged_full_width != frame.full_width || lt2_pt.logged_full_height != frame.full_height)
 			{
 				host_logf(HOST_LOG_INFO, "vulkan: source-lit path tracing dispatched at %ux%u (%u%s spp, %u bounces), render %ux%u",
-					frame.width, frame.height, args.seed[2], pt.samples ? "" : "/2/3", args.seed[1],
+					frame.width, frame.height, args.seed[2], lt2_pt.samples ? "" : "/2/3", args.seed[1],
 					frame.full_width, frame.full_height);
-				pt.logged_width = frame.width;
-				pt.logged_height = frame.height;
-				pt.logged_full_width = frame.full_width;
-				pt.logged_full_height = frame.full_height;
+				lt2_pt.logged_width = frame.width;
+				lt2_pt.logged_height = frame.height;
+				lt2_pt.logged_full_width = frame.full_width;
+				lt2_pt.logged_full_height = frame.full_height;
 			}
 			if (photo_accum)
-				resolved = xgpu_vulkan_pt_mean_photo(&frame, lt2.final, photo_mode.sample_index);
-			else if (pt.reference)
-				resolved = xgpu_vulkan_pt_mean(&frame, lt2.final);
+				resolved = xgpu_vulkan_pt_mean_photo(&frame, lt2_state.final, lt2_photo_mode.sample_index);
+			else if (lt2_pt.reference)
+				resolved = xgpu_vulkan_pt_mean(&frame, lt2_state.final);
 			else if (!rr || (!rr_guides_done && !pt_pack_rr_guides(&frame, args.read[1])))
 			{
-				struct xgpu_vulkan_image *resolve_compose = !pt.composed_in_lt2 ? pt.compose_into : NULL;
+				struct xgpu_vulkan_image *resolve_compose = !lt2_pt.composed_in_lt2 ? lt2_pt.compose_into : NULL;
 				int resolve_composed = 0;
 
-				resolved = xgpu_vulkan_pt_resolve(&frame, lt2.final, resolve_compose, pt.compose_clear,
-					lt2.light_read.reads[7] != NULL, pass->corners,
-					pt.wf_quad_this_frame ? (15 | ((int)(pt.wf_checker_seed & 3u) << 8)) :
-					(pt.wf_checker_this_frame ? (7 | ((int)(pt.wf_checker_seed & 1u) << 8)) :
-					(pt.wf_half_resolve_this_frame ? 3 : (pt.wf_ran_this_frame && pt.fused_resolve_on ? 1 : 0))),
-					pt.wf_half_max_rays, &resolve_composed);
+				resolved = xgpu_vulkan_pt_resolve(&frame, lt2_state.final, resolve_compose, lt2_pt.compose_clear,
+					lt2_state.light_read.reads[7] != NULL, pass->corners,
+					lt2_pt.wf_quad_this_frame ? (15 | ((int)(lt2_pt.wf_checker_seed & 3u) << 8)) :
+					(lt2_pt.wf_checker_this_frame ? (7 | ((int)(lt2_pt.wf_checker_seed & 1u) << 8)) :
+					(lt2_pt.wf_half_resolve_this_frame ? 3 : (lt2_pt.wf_ran_this_frame && lt2_pt.fused_resolve_on ? 1 : 0))),
+					lt2_pt.wf_half_max_rays, &resolve_composed);
 				if (resolve_composed)
-					pt.composed_in_lt2 = 1;
+					lt2_pt.composed_in_lt2 = 1;
 			}
-			pt.linear_hdr_this_frame = pt_linear_hdr;
-			if (pt.linear_hdr_this_frame && !pt.rr_guides_ready_this_frame)
+			lt2_pt.linear_hdr_this_frame = pt_linear_hdr;
+			if (lt2_pt.linear_hdr_this_frame && !lt2_pt.rr_guides_ready_this_frame)
 			{
 				struct xgpu_vulkan_dlss_pt_frame lin_only = { 0 };
 
@@ -1324,7 +1345,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 			{
 				struct xgpu_vulkan_lt_fog_screen fs;
 
-				if (pt.composed_in_lt2 && pt.compose_into && xgpu_vulkan_image_storage(pt.compose_into) &&
+				if (lt2_pt.composed_in_lt2 && lt2_pt.compose_into && xgpu_vulkan_image_storage(lt2_pt.compose_into) &&
 					xgpu_vulkan_lt_get_fog_screen(&fs))
 				{
 					struct
@@ -1332,7 +1353,7 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 						float t0[4][4];
 						float t1[4][4];
 					} fs_own;
-					uint32_t fs_flags = (pt.linear_hdr_this_frame ? 1u : 0u) |
+					uint32_t fs_flags = (lt2_pt.linear_hdr_this_frame ? 1u : 0u) |
 						(rr && !resolved ? 2u : 0u);
 					uint32_t fs_groups[3];
 					int fs_written = LT2_IMAGE_COMPOSE_OUT;
@@ -1363,14 +1384,14 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 					fs_groups[0] = (uint32_t)(frame.full_rectangle[2] - frame.full_rectangle[0] + 7) / 8u;
 					fs_groups[1] = (uint32_t)(frame.full_rectangle[3] - frame.full_rectangle[1] + 7) / 8u;
 					fs_groups[2] = 1u;
-					xgpu_vulkan_lt2_set_image(&frame, LT2_IMAGE_COMPOSE_OUT, pt.compose_into);
+					xgpu_vulkan_lt2_set_image(&frame, LT2_IMAGE_COMPOSE_OUT, lt2_pt.compose_into);
 					(void)xgpu_vulkan_lt2_dispatch(&frame, "lt2_fog_screen.comp", fs_groups,
 						&fs_own, sizeof(fs_own), &fs_written, 1);
 					xgpu_vulkan_lt2_set_image(&frame, LT2_IMAGE_COMPOSE_OUT, NULL);
 				}
 			}
 			if (resolved)
-				lt2.light_read.light = resolved;
+				lt2_state.light_read.light = resolved;
 			/* Keep the PT frame active for forward RT water and RT glass reflections
 			(lt2_reflect_water.comp, lt2_reflect_glass.comp, lt2_glass.comp).
 			pt_mode 3 = pure linear HDR end-to-end. */
@@ -1389,18 +1410,18 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 				lt2_air_kept_internal.buffers[LT2_BUFFER_OWN_EFFECTS + 0] = internal.buffers[LT2_BUFFER_OWN_EFFECTS + 0];
 				lt2_air_kept_internal.buffers[LT2_BUFFER_OWN_EFFECTS + 1] = internal.buffers[LT2_BUFFER_OWN_EFFECTS + 1];
 				lt2_air_kept_internal.buffers[LT2_BUFFER_PBR_MATERIALS] = internal.buffers[LT2_BUFFER_PBR_MATERIALS];
-				if ((pt.sharc_async_pending || (pt.sharc_on && pt.sharc_valid)) && pt.sharc)
-					lt2_air_kept_internal.buffers[LT2_BUFFER_OWN_STILL + 0] = pt.sharc;
-				if (pt.regir_on && pt.regir)
-					lt2_air_kept_internal.buffers[LT2_BUFFER_PT_SECONDARY_READ] = pt.regir;
-				if (pt.regir_async_pending && pt.regir)
+				if ((lt2_pt.sharc_async_pending || (lt2_pt.sharc_on && lt2_pt.sharc_valid)) && lt2_pt.sharc)
+					lt2_air_kept_internal.buffers[LT2_BUFFER_OWN_STILL + 0] = lt2_pt.sharc;
+				if (lt2_pt.regir_on && lt2_pt.regir)
+					lt2_air_kept_internal.buffers[LT2_BUFFER_PT_SECONDARY_READ] = lt2_pt.regir;
+				if (lt2_pt.regir_async_pending && lt2_pt.regir)
 				{
 					lt2_air_kept_internal.buffers[LT2_BUFFER_OWN_STILL + 1] = xgpu_vulkan_lt2_bake_lamps();
 					lt2_air_kept_internal.buffers[LT2_BUFFER_OWN_MOVERS + 0] = xgpu_vulkan_lt2_bake_lamp_bvh();
-					if (pt.regir_async_has_pvs && pt.regir_cell_pvs)
-						lt2_air_kept_internal.buffers[PT_BUF_REGIR_CELL_PVS] = pt.regir_cell_pvs;
-					if (pt.regir_async_vis_buf)
-						lt2_air_kept_internal.buffers[PT_BUF_REGIR_VIS_PREV] = pt.regir_async_vis_buf;
+					if (lt2_pt.regir_async_has_pvs && lt2_pt.regir_cell_pvs)
+						lt2_air_kept_internal.buffers[PT_BUF_REGIR_CELL_PVS] = lt2_pt.regir_cell_pvs;
+					if (lt2_pt.regir_async_vis_buf)
+						lt2_air_kept_internal.buffers[PT_BUF_REGIR_VIS_PREV] = lt2_pt.regir_async_vis_buf;
 				}
 				lt2_air_kept_internal.uniforms = internal.uniforms;
 				lt2_air_kept_internal.uniforms_serial = internal.uniforms_serial;
@@ -1415,26 +1436,26 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 				lt2_air_kept.pass = NULL;
 				if (!lt2_air_kept_valid)
 				{
-					pt.sharc_async_pending = 0;
-					pt.regir_async_pending = 0;
+					lt2_pt.sharc_async_pending = 0;
+					lt2_pt.regir_async_pending = 0;
 				}
 			}
 			else
-				pt.regir_async_pending = 0;
+				lt2_pt.regir_async_pending = 0;
 		}
 		else
 		{
 			/* (the eye's exposure: 64 bins of two words for each parity, then the
 			exposure, zero at first: lt/lt2_final.comp) */
-			if (!lt2.exposure)
+			if (!lt2_state.exposure)
 			{
-				lt2.exposure = xgpu_vulkan_lt2_buffer(LT2_EXPOSURE_BYTES);
-				if (!lt2.exposure)
+				lt2_state.exposure = xgpu_vulkan_lt2_buffer(LT2_EXPOSURE_BYTES);
+				if (!lt2_state.exposure)
 					return 0;
-				xgpu_vulkan_lt2_set_buffer(&frame, LT2_BUFFER_EXPOSURE, lt2.exposure);
+				xgpu_vulkan_lt2_set_buffer(&frame, LT2_BUFFER_EXPOSURE, lt2_state.exposure);
 				xgpu_vulkan_lt2_fill(&frame, LT2_BUFFER_EXPOSURE, 0, LT2_EXPOSURE_BYTES, 0u);
 			}
-			xgpu_vulkan_lt2_set_buffer(&frame, LT2_BUFFER_EXPOSURE, lt2.exposure);
+			xgpu_vulkan_lt2_set_buffer(&frame, LT2_BUFFER_EXPOSURE, lt2_state.exposure);
 			{
 				struct xgpu_vulkan_image *suns = NULL;
 				struct xgpu_vulkan_image *mirrors = frame.scale > 1 ? internal.images[LT2_IMAGE_OWN_REFLECT + 3] : NULL;
@@ -1457,29 +1478,29 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 				memcpy(own.full_corners, pass->corners, sizeof(own.full_corners));
 				own.read[0] = frame.scale;
 				own.read[1] = (mirrors ? 1 : 0) | (suns ? 2 : 0) | (air ? 4 : 0);
-				own.read[2] = (int32_t)(lt2.exposure_frames++ & 1u);
+				own.read[2] = (int32_t)(lt2_state.exposure_frames++ & 1u);
 				{
 					int writes[3] = { LT2_IMAGE_FINAL, LT2_IMAGE_META, LT2_WRITES_BUFFER(LT2_BUFFER_EXPOSURE) };
 
 					if (!xgpu_vulkan_lt2_dispatch(&frame, "lt2_final.comp", groups, &own, sizeof(own), writes, 3))
 						return 0;
 				}
-				lt2.light_read.reads[4] = internal.images[LT2_IMAGE_REFLECT];
-				lt2.light_read.reads[5] = mirrors;
-				lt2.light_read.reads[6] = suns;
-				lt2.light_read.reads[7] = air;
+				lt2_state.light_read.reads[4] = internal.images[LT2_IMAGE_REFLECT];
+				lt2_state.light_read.reads[5] = mirrors;
+				lt2_state.light_read.reads[6] = suns;
+				lt2_state.light_read.reads[7] = air;
 			}
 		}
 	}
-	lt2.light_read.reads[0] = internal.images[LT2_IMAGE_INPUTS];
-	lt2.light_read.reads[1] = internal.images[LT2_IMAGE_GUIDES];
-	lt2.light_read.reads[2] = internal.images[LT2_IMAGE_FULL_INPUTS];
-	lt2.light_read.reads[3] = internal.images[LT2_IMAGE_FULL_GUIDES];
-	lt2.light_read.reads[8] = lt2.meta;
-	lt2.light_read_valid = 1;
-	xgpu_vulkan_lt2_read_set(lt2.light_read.reads);
-	pt.compose_into = NULL;
-	pt.compose_clear = 0;
+	lt2_state.light_read.reads[0] = internal.images[LT2_IMAGE_INPUTS];
+	lt2_state.light_read.reads[1] = internal.images[LT2_IMAGE_GUIDES];
+	lt2_state.light_read.reads[2] = internal.images[LT2_IMAGE_FULL_INPUTS];
+	lt2_state.light_read.reads[3] = internal.images[LT2_IMAGE_FULL_GUIDES];
+	lt2_state.light_read.reads[8] = lt2_state.meta;
+	lt2_state.light_read_valid = 1;
+	xgpu_vulkan_lt2_read_set(lt2_state.light_read.reads);
+	lt2_pt.compose_into = NULL;
+	lt2_pt.compose_clear = 0;
 
 	/* (HALO_LT2_REFERENCE=<bounces>, the replay's reference,
 	tools/lt2_reference.py: lt/lt2_reference.comp's path-traced sample of
@@ -1522,17 +1543,17 @@ static int lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao
 		}
 	}
 	/* (the replay's views: the light at the lighting's resolution) */
-	xgpu_vulkan_lt2_view_keep(&frame, lt2.final);
-	pt_native_view.surf = internal.images[LT2_IMAGE_FULL_INPUTS];
-	pt_native_view.mat = internal.images[LT2_IMAGE_FULL_GUIDES];
-	pt_native_view.albedo = internal.images[LT2_IMAGE_FULL_DIFFUSE_ALBEDO];
-	pt_native_view.emission = internal.images[LT2_IMAGE_FULL_EMISSION];
-	xgpu_vulkan_rt_bounce_set(lt2.light_read.light);
-	if (lt2.whole_frames < LT2_WHOLE_NONE_HELD)
-		lt2.whole_frames++;
-	if (!lt2.said_drawn)
+	xgpu_vulkan_lt2_view_keep(&frame, lt2_state.final);
+	lt2_pt_native_view.surf = internal.images[LT2_IMAGE_FULL_INPUTS];
+	lt2_pt_native_view.mat = internal.images[LT2_IMAGE_FULL_GUIDES];
+	lt2_pt_native_view.albedo = internal.images[LT2_IMAGE_FULL_DIFFUSE_ALBEDO];
+	lt2_pt_native_view.emission = internal.images[LT2_IMAGE_FULL_EMISSION];
+	xgpu_vulkan_rt_bounce_set(lt2_state.light_read.light);
+	if (lt2_state.whole_frames < LT2_WHOLE_NONE_HELD)
+		lt2_state.whole_frames++;
+	if (!lt2_state.said_drawn)
 		host_logf(HOST_LOG_INFO, "vulkan: lt2: the light drawn (%ux%u, lit at %ux%u: scale %d)", frame.full_width,
 			frame.full_height, frame.width, frame.height, frame.scale);
-	lt2.said_drawn = 1;
+	lt2_state.said_drawn = 1;
 	return 1;
 }
