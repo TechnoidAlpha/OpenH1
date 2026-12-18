@@ -228,28 +228,32 @@ static int pt_model_cubes(struct xgpu_vulkan_lt2_frame *frame)
 #define WF_FLAG_SECONDARY_REGIR       (1u << 31u)
 #define WF_READ_FLAG_RESTIR_PT        16
 #define WF_READ_FLAG_SER_DI_UNIFIED   32
+#define WF_READ_FLAG_SER_SPLIT_SBT    64
+#define WF_READ_FLAG_SER_NO_INLINE_MB 128
 
 #if defined(VK_KHR_ray_tracing_pipeline) && defined(VK_NV_ray_tracing_invocation_reorder)
 static PFN_vkCmdTraceRaysKHR ser_vkCmdTraceRaysKHR;
 static VkStridedDeviceAddressRegionKHR ser_water_rgen_sbt, ser_glass_rgen_sbt;
-static int ser_water_ready, ser_glass_ready;
+static uint8_t ser_bsp_diff_handle[64], ser_model_diff_handle[64];
+static int ser_water_ready, ser_glass_ready, ser_split_sbt_ready, ser_no_inline_mb_on;
 #endif
 
 static int lt2_ser_ensure(void)
 {
 #if defined(VK_KHR_ray_tracing_pipeline) && defined(VK_NV_ray_tracing_invocation_reorder)
-	VkShaderModule m_rgen, m_miss, m_rahit, m_bsp, m_model, m_water, m_glass;
-	VkPipelineShaderStageCreateInfo stages[7];
-	VkRayTracingShaderGroupCreateInfoKHR groups[6];
+	VkShaderModule m_rgen, m_miss, m_rahit, m_bsp, m_model, m_bsp_diff = VK_NULL_HANDLE, m_model_diff = VK_NULL_HANDLE, m_water, m_glass;
+	VkPipelineShaderStageCreateInfo stages[9];
+	VkRayTracingShaderGroupCreateInfoKHR groups[8];
 	VkRayTracingPipelineCreateInfoKHR info;
 	struct xgpu_vulkan_fsr_device rt_dev;
 	uint32_t handle_size = 0, base_align = 0, handle_align = 0;
-	uint32_t rgen_size, rgen_region_size, miss_size, hit_stride, hit_size, sbt_total, m;
-	uint32_t stage_count, group_count, water_group = 0u, glass_group = 0u, rgen_slot = 1u;
-	uint8_t handles[6 * 64];
+	uint32_t rgen_size, rgen_region_size, miss_size, hit_stride, hit_entries, hit_size, sbt_total, m;
+	uint32_t stage_count, group_count, bsp_diff_group = 0u, model_diff_group = 0u, water_group = 0u, glass_group = 0u, rgen_slot = 1u;
+	uint8_t handles[8 * 64];
 	void *sbt_mapped = NULL, *ind_mapped = NULL;
 	uint32_t init_cmd[4] = { 0u, 1u, 1u, 0u };
-	int have_water = 0, have_glass = 0;
+	const char *env_split_sbt, *env_no_inline_mb;
+	int want_split_sbt, have_split_sbt = 0, have_water = 0, have_glass = 0;
 
 	if (lt2.ser_ready)
 		return 1;
@@ -258,6 +262,11 @@ static int lt2_ser_ensure(void)
 	lt2.ser_tried = 1;
 	ser_water_ready = 0;
 	ser_glass_ready = 0;
+	ser_split_sbt_ready = 0;
+	env_split_sbt = getenv("HALO_PT_SER_SPLIT_SBT");
+	env_no_inline_mb = getenv("HALO_PT_SER_NO_INLINE_MB");
+	want_split_sbt = !(env_split_sbt && !strcmp(env_split_sbt, "0"));
+	ser_no_inline_mb_on = !(env_no_inline_mb && !strcmp(env_no_inline_mb, "0"));
 	xgpu_vulkan_rt_pipeline_properties(&handle_size, &base_align, &handle_align);
 	if (!handle_size || !base_align || !handle_align || handle_size > 64u)
 		return 0;
@@ -270,6 +279,12 @@ static int lt2_ser_ensure(void)
 	{
 		host_logf(HOST_LOG_WARN, "vulkan: lt2: missing multi-stage SER shader modules");
 		return 0;
+	}
+	if (want_split_sbt)
+	{
+		m_bsp_diff = xgpu_vulkan_lt2_kernel("lt2_pt_ser_bsp_diff.rchit");
+		m_model_diff = xgpu_vulkan_lt2_kernel("lt2_pt_ser_model_diff.rchit");
+		have_split_sbt = (m_bsp_diff != VK_NULL_HANDLE && m_model_diff != VK_NULL_HANDLE);
 	}
 	m_water = xgpu_vulkan_lt2_kernel("lt2_pt_ser_water.rgen");
 	m_glass = xgpu_vulkan_lt2_kernel("lt2_pt_ser_glass.rgen");
@@ -304,7 +319,7 @@ static int lt2_ser_ensure(void)
 	group_count = 4u;
 
 	memset(groups, 0, sizeof(groups));
-	for (m = 0; m < 6u; m++)
+	for (m = 0; m < 8u; m++)
 	{
 		groups[m].sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR;
 		groups[m].generalShader = VK_SHADER_UNUSED_KHR;
@@ -312,9 +327,9 @@ static int lt2_ser_ensure(void)
 		groups[m].anyHitShader = VK_SHADER_UNUSED_KHR;
 		groups[m].intersectionShader = VK_SHADER_UNUSED_KHR;
 	}
-	/* Group 0: Bounce RayGen; Group 1: Miss; Group 2: BSP HitGroup; Group 3: Model HitGroup;
-	 * Group 4 (optional): Unified SER Water Reflections RayGen (Stage 5);
-	 * Group 5 (optional): Unified SER RT Glass RayGen (Stage 6). */
+	/* Group 0: Bounce RayGen; Group 1: Miss; Group 2: Full BSP HitGroup; Group 3: Full Model HitGroup;
+	 * Groups 4..5 (optional, HALO_PT_SER_SPLIT_SBT=1): Lean Diffuse-GI BSP & Model HitGroups;
+	 * Next optional groups: Unified SER Water & Glass Reflections RayGen. */
 	groups[0].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
 	groups[0].generalShader = 0;
 	groups[1].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
@@ -325,6 +340,30 @@ static int lt2_ser_ensure(void)
 	groups[3].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
 	groups[3].closestHitShader = 4;
 	groups[3].anyHitShader = 2;
+	if (have_split_sbt)
+	{
+		stages[stage_count].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		stages[stage_count].stage = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
+		stages[stage_count].module = m_bsp_diff;
+		stages[stage_count].pName = "main";
+		bsp_diff_group = group_count;
+		groups[group_count].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
+		groups[group_count].closestHitShader = stage_count;
+		groups[group_count].anyHitShader = 2;
+		stage_count++;
+		group_count++;
+
+		stages[stage_count].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		stages[stage_count].stage = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
+		stages[stage_count].module = m_model_diff;
+		stages[stage_count].pName = "main";
+		model_diff_group = group_count;
+		groups[group_count].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
+		groups[group_count].closestHitShader = stage_count;
+		groups[group_count].anyHitShader = 2;
+		stage_count++;
+		group_count++;
+	}
 	if (have_water)
 	{
 		stages[stage_count].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -377,7 +416,8 @@ static int lt2_ser_ensure(void)
 	rgen_region_size = (1u + (have_water ? 1u : 0u) + (have_glass ? 1u : 0u)) * rgen_size;
 	miss_size = (handle_size + base_align - 1u) & ~(base_align - 1u);
 	hit_stride = ((handle_size + 4u) + handle_align - 1u) & ~(handle_align - 1u);
-	hit_size = SER_HIT_MESHES * hit_stride;
+	hit_entries = have_split_sbt ? (2u * SER_HIT_MESHES) : SER_HIT_MESHES;
+	hit_size = hit_entries * hit_stride;
 	sbt_total = rgen_region_size + miss_size + hit_size;
 	if (!xgpu_vulkan_device_addr_buffer_create(sbt_total,
 		VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR | VK_BUFFER_USAGE_TRANSFER_DST_BIT, 1,
@@ -411,9 +451,14 @@ static int lt2_ser_ensure(void)
 	}
 	/* Region 1: Miss */
 	memcpy((uint8_t *)sbt_mapped + rgen_region_size, handles + 1u * handle_size, handle_size);
-	/* Region 2: 4096-entry Hit SBT (default Model HitGroup + inline uint32_t mesh record) */
+	/* Region 2: Hit SBT ([0..4095] = Full Spec/Glossy/Bounce2; [4096..8191] = Lean Diffuse-GI when split) */
 	memcpy(lt2.ser_bsp_handle, handles + 2u * handle_size, handle_size);
 	memcpy(lt2.ser_model_handle, handles + 3u * handle_size, handle_size);
+	if (have_split_sbt)
+	{
+		memcpy(ser_bsp_diff_handle, handles + bsp_diff_group * handle_size, handle_size);
+		memcpy(ser_model_diff_handle, handles + model_diff_group * handle_size, handle_size);
+	}
 	lt2.ser_hit_mapped = (uint8_t *)sbt_mapped + rgen_region_size + miss_size;
 	lt2.ser_handle_size = handle_size;
 	lt2.ser_hit_stride = hit_stride;
@@ -424,6 +469,15 @@ static int lt2_ser_ensure(void)
 		uint8_t *slot = lt2.ser_hit_mapped + m * hit_stride;
 		memcpy(slot, lt2.ser_model_handle, handle_size);
 		memcpy(slot + handle_size, &m, sizeof(uint32_t));
+	}
+	if (have_split_sbt)
+	{
+		for (m = 0; m < SER_HIT_MESHES; m++)
+		{
+			uint8_t *slot = lt2.ser_hit_mapped + (SER_HIT_MESHES + m) * hit_stride;
+			memcpy(slot, ser_model_diff_handle, handle_size);
+			memcpy(slot + handle_size, &m, sizeof(uint32_t));
+		}
 	}
 	lt2.ser_rgen_sbt.deviceAddress = lt2.ser_sbt_addr;
 	lt2.ser_rgen_sbt.stride = rgen_size;
@@ -451,8 +505,10 @@ static int lt2_ser_ensure(void)
 	lt2.ser_ready = 1;
 	ser_water_ready = have_water;
 	ser_glass_ready = have_glass;
-	host_logf(HOST_LOG_INFO, "vulkan: lt2: Multi-stage Hardware SER pipeline active (rgen+water+glass+rahit+bsp/model.rchit, hit stride %u, spec multi-bounce %s, full 2-bounce %s, SER DI unified %s, SER water %s, SER glass %s)",
-		hit_stride, pt.spec_multibounce_on ? "on" : "off", pt.ser_bounce2_on ? "on" : "off",
+	ser_split_sbt_ready = have_split_sbt;
+	host_logf(HOST_LOG_INFO, "vulkan: lt2: Multi-stage Hardware SER pipeline active (rgen+water+glass+rahit+bsp/model.rchit, hit stride %u, split SBT %s, no inline MB %s, spec multi-bounce %s, full 2-bounce %s, SER DI unified %s, SER water %s, SER glass %s)",
+		hit_stride, ser_split_sbt_ready ? "on" : "off", ser_no_inline_mb_on ? "on" : "off",
+		pt.spec_multibounce_on ? "on" : "off", pt.ser_bounce2_on ? "on" : "off",
 		pt.ser_di_unified_on ? "on" : "off",
 		ser_water_ready ? "on" : "off", ser_glass_ready ? "on" : "off");
 	return 1;
@@ -464,35 +520,51 @@ static int lt2_ser_ensure(void)
 #if defined(VK_KHR_ray_tracing_pipeline) && defined(VK_NV_ray_tracing_invocation_reorder)
 static int lt2_ser_sync_bsp_sbt(VkCommandBuffer commands, const struct xgpu_vulkan_lt2_frame *frame)
 {
-	/* Keep the Hit SBT's single BSP mesh entry pointed at BSP HitGroup (Group 2)
-	 * in-stream via staging copy (zero synchronous xgpu_vulkan_wait stall on BSP switch). */
+	/* Keep the Hit SBT's BSP mesh entry pointed at BSP HitGroup (and the lean diffuse-GI
+	 * BSP HitGroup at +SER_HIT_MESHES when split SBT is active) in-stream via staging copy. */
 	uint32_t bsp_mesh = (frame->common && xgpu_vulkan_lt2_bake_lattice())
 		? (frame->common->lane[LT2_LANE_STILL][2] & (SER_HIT_MESHES - 1u)) : UINT32_MAX;
 
 	if (bsp_mesh < SER_HIT_MESHES && bsp_mesh != lt2.ser_bsp_mesh && lt2.ser_sbt_buf)
 	{
 		struct xgpu_vulkan_range sbt_stage;
-		uint32_t copies_n = (lt2.ser_bsp_mesh < SER_HIT_MESHES) ? 2u : 1u;
+		uint32_t copies_n = ((lt2.ser_bsp_mesh < SER_HIT_MESHES) ? 2u : 1u) * (ser_split_sbt_ready ? 2u : 1u);
 		uint8_t *dst_stage = xgpu_vulkan_upload(copies_n * lt2.ser_handle_size, 16u, &sbt_stage);
 
 		if (dst_stage)
 		{
-			VkBufferCopy sbt_copies[2];
+			VkBufferCopy sbt_copies[4];
 			uint32_t ci = 0;
 
 			if (lt2.ser_bsp_mesh < SER_HIT_MESHES)
 			{
-				memcpy(dst_stage, lt2.ser_model_handle, lt2.ser_handle_size);
-				sbt_copies[ci].srcOffset = sbt_stage.offset;
+				memcpy(dst_stage + ci * lt2.ser_handle_size, lt2.ser_model_handle, lt2.ser_handle_size);
+				sbt_copies[ci].srcOffset = sbt_stage.offset + ci * lt2.ser_handle_size;
 				sbt_copies[ci].dstOffset = lt2.ser_hit_offset + lt2.ser_bsp_mesh * lt2.ser_hit_stride;
 				sbt_copies[ci].size = lt2.ser_handle_size;
 				ci++;
+				if (ser_split_sbt_ready)
+				{
+					memcpy(dst_stage + ci * lt2.ser_handle_size, ser_model_diff_handle, lt2.ser_handle_size);
+					sbt_copies[ci].srcOffset = sbt_stage.offset + ci * lt2.ser_handle_size;
+					sbt_copies[ci].dstOffset = lt2.ser_hit_offset + (SER_HIT_MESHES + lt2.ser_bsp_mesh) * lt2.ser_hit_stride;
+					sbt_copies[ci].size = lt2.ser_handle_size;
+					ci++;
+				}
 			}
 			memcpy(dst_stage + ci * lt2.ser_handle_size, lt2.ser_bsp_handle, lt2.ser_handle_size);
 			sbt_copies[ci].srcOffset = sbt_stage.offset + ci * lt2.ser_handle_size;
 			sbt_copies[ci].dstOffset = lt2.ser_hit_offset + bsp_mesh * lt2.ser_hit_stride;
 			sbt_copies[ci].size = lt2.ser_handle_size;
 			ci++;
+			if (ser_split_sbt_ready)
+			{
+				memcpy(dst_stage + ci * lt2.ser_handle_size, ser_bsp_diff_handle, lt2.ser_handle_size);
+				sbt_copies[ci].srcOffset = sbt_stage.offset + ci * lt2.ser_handle_size;
+				sbt_copies[ci].dstOffset = lt2.ser_hit_offset + (SER_HIT_MESHES + bsp_mesh) * lt2.ser_hit_stride;
+				sbt_copies[ci].size = lt2.ser_handle_size;
+				ci++;
+			}
 			lt2.vkCmdCopyBuffer(commands, sbt_stage.buffer, lt2.ser_sbt_buf, ci, sbt_copies);
 			lt2.ser_bsp_mesh = bsp_mesh;
 			return 1;
@@ -514,6 +586,8 @@ static int lt2_dispatch_ser_bounce(struct xgpu_vulkan_lt2_frame *frame, int coun
 	VkBufferCopy copy;
 	VkMemoryBarrier mb;
 	VkStridedDeviceAddressRegionKHR empty_sbt;
+	struct pt_wf_args ser_own;
+	const void *push_own = own;
 	uint32_t dynamic;
 
 	if (!internal || !lt2_ser_ensure() || counts_slot < 0 || counts_slot >= LT2_BUFFERS ||
@@ -528,6 +602,15 @@ static int lt2_dispatch_ser_bounce(struct xgpu_vulkan_lt2_frame *frame, int coun
 	sets[1] = xgpu_vulkan_rt_hit_set();
 	if (!sets[0] || !sets[1])
 		return 0;
+	if (own && own_bytes == sizeof(ser_own))
+	{
+		memcpy(&ser_own, own, sizeof(ser_own));
+		if (ser_split_sbt_ready)
+			ser_own.read[3] |= WF_READ_FLAG_SER_SPLIT_SBT;
+		if (ser_no_inline_mb_on)
+			ser_own.read[3] |= WF_READ_FLAG_SER_NO_INLINE_MB;
+		push_own = &ser_own;
+	}
 	commands = lt2_section(frame, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
 		VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
 		VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, 0u);
@@ -551,8 +634,8 @@ static int lt2_dispatch_ser_bounce(struct xgpu_vulkan_lt2_frame *frame, int coun
 	lt2.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, lt2.ser_pipeline);
 	lt2.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, lt2.pipeline_layout,
 		0, 2, sets, 1, &dynamic);
-	if (own && own_bytes)
-		lt2.vkCmdPushConstants(commands, lt2.pipeline_layout, lt2.push_stages, 0, (uint32_t)own_bytes, own);
+	if (push_own && own_bytes)
+		lt2.vkCmdPushConstants(commands, lt2.pipeline_layout, lt2.push_stages, 0, (uint32_t)own_bytes, push_own);
 	lt2.vkCmdTraceRaysIndirectKHR(commands, &lt2.ser_rgen_sbt, &lt2.ser_miss_sbt, &lt2.ser_hit_sbt, &empty_sbt,
 		lt2.ser_indirect_addr);
 	xgpu_vulkan_work_timed(commands, NULL, 1);

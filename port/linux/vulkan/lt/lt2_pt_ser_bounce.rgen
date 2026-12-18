@@ -61,6 +61,16 @@ vec4 eval_texel(uint slot, vec2 st, vec2 dx, vec2 dy, bool point)
 #ifndef WF_DI_PACK_VERIFIED
 #define WF_DI_PACK_VERIFIED 0x40000000u
 #endif
+#ifndef WF_READ_FLAG_SER_SPLIT_SBT
+#define WF_READ_FLAG_SER_SPLIT_SBT    64
+#endif
+#ifndef WF_READ_FLAG_SER_NO_INLINE_MB
+#define WF_READ_FLAG_SER_NO_INLINE_MB 128
+#endif
+#ifndef SER_HIT_MESHES
+#define SER_HIT_MESHES 4096u
+#endif
+#define SER_PAY_FLAG_B2_SHARC_ONLY SER_PAY_FLAG_B2_DELTA
 
 layout(location = 0) rayPayloadEXT SerPayload payload;
 
@@ -498,7 +508,14 @@ void main()
     payload.nearest_glass = uintBitsToFloat(0x7f800000u);
 
     hitObjectNV hObj;
-    hitObjectTraceRayNV(hObj, scene, 0u, wf_ray_mask, 0u, 0u, 0u, origin, 0.0, dir, LT2_BAKE_REACH, 0);
+    // Wave 25A: Split-SBT Hardware SER routes diffuse bounce-1 rays to the lean diff.rchit
+    // hit groups at [SER_HIT_MESHES .. 2*SER_HIT_MESHES - 1] (zero changes to TLAS instances
+    // or water/glass sbtRecordOffset=0). Legacy HALO_PT_SER_BOUNCE2=1 stays on the full SBT.
+    bool use_diff_sbt = !specular_path &&
+        ((own.read.w & WF_READ_FLAG_SER_SPLIT_SBT) != 0) &&
+        ((own.seed.w & SER_OWN_FLAG_BOUNCE2) == 0u);
+    uint b1_sbt_off = use_diff_sbt ? SER_HIT_MESHES : 0u;
+    hitObjectTraceRayNV(hObj, scene, 0u, wf_ray_mask, b1_sbt_off, 0u, 0u, origin, 0.0, dir, LT2_BAKE_REACH, 0);
 
     bool hit = !hitObjectIsMissNV(hObj);
     float hit_t = hit ? hitObjectGetRayTMaxNV(hObj) : LT2_BAKE_REACH;
@@ -724,15 +741,19 @@ void main()
     reorderThreadNV(hObj, ser_hint, 6u);
     hitObjectExecuteShaderNV(hObj, 0);
 
-    // Wave 10C + Wave 17A: True 2-Bounce NVIDIA Hardware SER (roughness-gated < 0.25
-    // specular/glossy chains via HALO_PT_SPEC_MULTIBOUNCE, or full diffuse+glossy via
-    // HALO_PT_SER_BOUNCE2 — inside the same RayGen dispatch, zero extra dispatches/VRAM).
-    if ((own.seed.w & (SER_OWN_FLAG_BOUNCE2 | SER_OWN_FLAG_SPEC_MULTIBOUNCE)) != 0u)
+    // Wave 10C + Wave 17A + Wave 25A: True 2-Bounce NVIDIA Hardware SER (roughness-gated < 0.25
+    // specular/glossy chains via HALO_PT_SPEC_MULTIBOUNCE, full diffuse+glossy via
+    // HALO_PT_SER_BOUNCE2, AND Wave 25A zero-rchit SHaRC/sky diffuse multi-bounce probes
+    // offloaded from .rchit via SER_PAY_FLAG_B2_SHARC_ONLY).
+    bool full_b2_active = (own.seed.w & (SER_OWN_FLAG_BOUNCE2 | SER_OWN_FLAG_SPEC_MULTIBOUNCE)) != 0u;
+    if (full_b2_active || (own.read.w & (WF_READ_FLAG_SER_SPLIT_SBT | WF_READ_FLAG_SER_NO_INLINE_MB)) != 0)
     {
         uint b2_flags = payload.ser_flags;
         bool have_b2 = (b2_flags & SER_PAY_FLAG_BOUNCE2_NEXT) != 0u;
         bool b2_glossy = (b2_flags & SER_PAY_FLAG_B2_GLOSSY) != 0u;
-        bool b2_delta = (b2_flags & SER_PAY_FLAG_B2_DELTA) != 0u;
+        bool b2_delta_raw = (b2_flags & SER_PAY_FLAG_B2_DELTA) != 0u;
+        bool b2_sharc_only = !b2_glossy && b2_delta_raw;
+        bool b2_delta = b2_glossy && b2_delta_raw;
         bool b2_defer_init = (b2_flags & SER_PAY_FLAG_B2_DEFER_INIT) != 0u;
         bool b2_sharc_acc = (b2_flags & SER_PAY_FLAG_B2_SHARC_ACC) != 0u;
         bool playable = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
@@ -773,13 +794,14 @@ void main()
             {
             b2_dir = normalize(b2_dir);
             payload.nearest_glass = uintBitsToFloat(0x7f800000u);
-            hitObjectTraceRayNV(hObj2, scene, 0u, wf_ray_mask, 0u, 0u, 0u,
+            uint b2_trace_flags = (b2_sharc_only && !b2_sharc_acc) ? gl_RayFlagsTerminateOnFirstHitEXT : 0u;
+            hitObjectTraceRayNV(hObj2, scene, b2_trace_flags, wf_ray_mask, 0u, 0u, 0u,
                 b2_origin, 0.0, b2_dir, LT2_BAKE_REACH, 0);
 
             bool hit2 = !hitObjectIsMissNV(hObj2);
             float hit2_t = hit2 ? hitObjectGetRayTMaxNV(hObj2) : LT2_BAKE_REACH;
             float nearest_glass2 = payload.nearest_glass;
-            vec3 h2_through = nearest_glass2 <= hit2_t
+            vec3 h2_through = ((!hit2 || !(b2_sharc_only && !b2_sharc_acc)) && nearest_glass2 <= hit2_t)
                 ? wf_transmission(b2_origin, b2_dir, hit2_t, b2_cone) : vec3(1.0);
             float cap2 = playable ? (b2_glossy ? 10.0 : 6.0) : 24.0;
 
@@ -811,6 +833,11 @@ void main()
                         s2 *= 6.0 / sl2;
                     b2_sharc_add = s2;
                 }
+                b2_resolved = true;
+                hitObjectRecordEmptyNV(hObj2);
+            }
+            else if (b2_sharc_only && !b2_sharc_acc)
+            {
                 b2_resolved = true;
                 hitObjectRecordEmptyNV(hObj2);
             }
@@ -937,7 +964,7 @@ void main()
                     }
                 }
 
-                if (b2_cached || b2_backface || attrs2 == 0u)
+                if (b2_cached || b2_backface || attrs2 == 0u || b2_sharc_only)
                 {
                     hitObjectRecordEmptyNV(hObj2);
                     b2_resolved = true;
@@ -975,8 +1002,12 @@ void main()
             lt2_buffers[WF_BUF_COUNTS].words[12] = 1u;
 
         // Hardware SER (Bounce 2): compacts surviving bounce-2 threads and sorts by hit-group + hit-2 mat_id.
-        reorderThreadNV(hObj2, ser_hint2, 6u);
-        hitObjectExecuteShaderNV(hObj2, 0);
+        // Skipped completely when only zero-rchit SHaRC/sky probes are active.
+        if (full_b2_active)
+        {
+            reorderThreadNV(hObj2, ser_hint2, 6u);
+            hitObjectExecuteShaderNV(hObj2, 0);
+        }
 
         if (have_b2 && (b2_defer_init || b2_sharc_acc))
         {
