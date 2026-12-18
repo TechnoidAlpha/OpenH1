@@ -190,7 +190,7 @@ short glassed_ai_drop_grenades(short held);
 
 /* the boss's prize at a point inside one of the boxes (each its minimum x,
 y, z then its maximum x, y, z) put out past that box's nearest side by a
-unit, and again while that puts it in another, count + 1 times at most: how
+unit, and again while that puts it in another, count times at most: how
 many times it moved (0: in none), NONE if it is still in a box after */
 short glassed_ai_boxes_out(real const (*boxes)[6], short count, real *x, real *y, real z);
 

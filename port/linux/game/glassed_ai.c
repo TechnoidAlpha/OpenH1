@@ -23,14 +23,15 @@ RESULTS; the host tells each unit's death, each player's death and each
 hit as the test does. Bots fight the units (bots.c, glassed_ai_covenant_units).
 The Covenant's sight (the host's, each second): a squad whose guard has a
 player on the ground within 20 in its clear sight (no wall, rock or scenery
-between their eyes), not yet acknowledged, is told of that player as b30's
+between their eyes), in front of it, not in active camouflage and not yet
+acknowledged, is told of that player as b30's
 scripts tell an encounter: an actor took a player keeping still in plain
 view as unseen and never fired.
 
 The boss (the island file's [[boss]], with the Covenant on): the host
 places its encounter (b30's two Hunters at the valley lid) after the squads
 and the Marines, on the Covenant's team, and follows its units as the
-boss's. Each tick it notes each one's death (its match tick, and the
+boss's (all of them, or it is no boss: they stay as a squad). Each tick it notes each one's death (its match tick, and the
 player whose hit came last, within half a second of it); when every one is
 dead it places, once, one item of Glassed's loot of the file's prize tier
 at the last one's body (royale_loot_place_prize), loot as any other from
@@ -1736,26 +1737,36 @@ static void glassed_ai_covenant_sight(
 }
 
 /* (the sight test, the host's) a spot on the ground the test distance from
-the guard, at about its height, in no box, in its plain view (open), or
-seen by no living Covenant unit near it (cover); FALSE for none */
+the guard, at about its height, in no box, in its plain view in front of it
+(open: tried outward from the way it looks, either side in turn), or seen by
+no living Covenant unit near it (cover: tried all round); FALSE for none */
 static boolean glassed_ai_sight_spot(
 	long guard,
 	boolean cover,
 	real_point3d *spot)
 {
 	real_point3d origin;
+	real_vector3d looking;
+	real ahead = 0.0f;
 	short step;
 
 	object_get_origin(guard, &origin);
+	unit_get_looking_vector(guard, &looking);
+	if (looking.i != 0.0f || looking.j != 0.0f)
+		ahead = atan2f(looking.j, looking.i);
 	for (step = 0; step < 36; step++)
 	{
-		real angle = (real)step * (2.0f * _pi / 36.0f);
+		short turn = (short)((step + 1) / 2);
+		real angle = ahead + (real)((step & 1) ? turn : -turn) * (2.0f * _pi / 36.0f);
 		real_point3d point;
 		real_point3d eye;
 		real_point3d guard_eye;
 		boolean seen = FALSE;
 		short tracked;
 
+		/* (open: within 80 degrees of the way it looks) */
+		if (!cover && turn > 8)
+			continue;
 		if (!glassed_ai_ground(origin.x + GLASSED_AI_SIGHT_TEST_DISTANCE * cosf(angle),
 			origin.y + GLASSED_AI_SIGHT_TEST_DISTANCE * sinf(angle), origin.z + 4.0f, &point) ||
 			fabsf(point.z - origin.z) > 3.0f || glassed_ai_in_a_box(&point))
@@ -1999,8 +2010,9 @@ static void glassed_ai_boss_place(
 	the prize would come while it lived) */
 	if (actors > GLASSED_AI_BOSS_UNITS || glassed_ai.tracked_count - followed != actors)
 	{
-		platform_log("glassed ai: the boss %s has %d actors, %d followed (at most %d): no boss, no prize", boss->encounter,
-			(int)actors, (int)(glassed_ai.tracked_count - followed), GLASSED_AI_BOSS_UNITS);
+		platform_log("glassed ai: the boss %s has %d actors, %d followed (at most %d): they stay as a squad, with no"
+			" prize and no line when they fall", boss->encounter, (int)actors, (int)(glassed_ai.tracked_count - followed),
+			GLASSED_AI_BOSS_UNITS);
 		return;
 	}
 	for (tracked = followed; tracked < glassed_ai.tracked_count && glassed_ai.boss_count < GLASSED_AI_BOSS_UNITS;
@@ -2160,7 +2172,8 @@ static void glassed_ai_boss_tick(
 	platform_log("glassed ai: t%ld the boss's prize placed: object %ld %s (%s loot) at (%.2f %.2f %.2f)%s, at the body of"
 		" unit %ld", royale_match_time(), glassed_ai_absolute(glassed_ai.prize), name,
 		glassed_ai_tier_names[PIN(glassed_ai.boss_config->prize_tier, 0, (short)NUMBEROF(glassed_ai_tier_names) - 1)],
-		point.x, point.y, point.z, moved == NONE ? " (STILL in a blocked box)" : moved > 0 ? " (put out of a blocked box)" : "",
+		point.x, point.y, point.z,
+		moved == NONE ? " (STILL in a blocked box)" : moved > 0 ? " (put out of a blocked box)" : "",
 		last == NONE ? NONE : glassed_ai_absolute(glassed_ai.boss_unit[last]));
 }
 

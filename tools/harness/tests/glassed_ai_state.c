@@ -55,7 +55,7 @@ static void host_state(long killer)
 	glassed_ai.prize = 0x00A3002BL;
 	glassed_ai.boss_count = 2;
 	glassed_ai.boss_unit[0] = 0x00110022L;
-	glassed_ai.boss_unit[1] = 0x00330044L;
+	glassed_ai.boss_unit[1] = (long)0xE1740003UL;
 	glassed_ai.boss_death[0] = 4801;
 	glassed_ai.boss_death[1] = 4801;
 }
