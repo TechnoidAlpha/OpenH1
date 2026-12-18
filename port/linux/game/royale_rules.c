@@ -197,9 +197,16 @@ static void royale_rules_place_squads(
 			if (settings->draws && placed_first > 1)
 				rules->winner = SLOT_NONE;
 		}
-		/* (a game of one squad goes on: it has no one to beat) */
+		/* (a game of one squad goes on while it stands: it has no one to
+		beat; with draws (Glassed's) it ends once that squad is out, the fire
+		taking everything, no winner) */
 		if (rules->squad_count > 1)
 			royale_rules_set_phase(rules, ROYALE_RULES_PHASE_RESULTS);
+		else if (settings->draws && !alive)
+		{
+			rules->winner = SLOT_NONE;
+			royale_rules_set_phase(rules, ROYALE_RULES_PHASE_RESULTS);
+		}
 	}
 	else if (rules->phase == ROYALE_RULES_PHASE_PLAY && alive <= settings->endgame_squads)
 		royale_rules_set_phase(rules, ROYALE_RULES_PHASE_ENDGAME);

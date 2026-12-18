@@ -788,6 +788,35 @@ static void case_take(void)
 		client.slots[a].downed_ticks, host.slots[a].downed_ticks);
 }
 
+/* (Glassed's) a game of one squad: it goes on while the squad stands, and
+ends once the fire takes it, no winner, solo or a pair; Royale's rule, the
+same game, goes on */
+static void case_lone_squad(void)
+{
+	struct royale_rules_settings glassed;
+	struct royale_rules_settings royale;
+	short size;
+
+	for (size = 1; size <= 2; size++)
+	{
+		start_glassed(&glassed, size, size);
+		CHECK(rules.squad_count == 1, "%d squads of %d players, not one", rules.squad_count, size);
+		royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+		CHECK(rules.phase != ROYALE_RULES_PHASE_RESULTS, "a lone squad of %d standing: the round over", size);
+		squad_dies(&glassed, 0);
+		royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+		CHECK(rules.phase == ROYALE_RULES_PHASE_RESULTS && rules.winner == SLOT_NONE,
+			"a lone squad of %d out: phase %d, winner %d", size, rules.phase, rules.winner);
+	}
+	/* (Royale's rule: the same lone squad out, the game goes on) */
+	start_glassed(&glassed, 1, 1);
+	royale = glassed;
+	royale.draws = FALSE;
+	squad_dies(&royale, 0);
+	royale_rules_tick(&rules, &royale, revivers, events, 77, gulag);
+	CHECK(rules.phase != ROYALE_RULES_PHASE_RESULTS, "Royale's lone squad out: the round over");
+}
+
 /* (Glassed's) a slot out watching its squadmate brought back aboard: only
 SPECTATING, only with its squad in the fight, only in PLAY or ENDGAME, only
 with the setting; the squads' count, the endgame and the places right after
@@ -939,6 +968,8 @@ int main(int argc, char **argv)
 		case_draw_set_state();
 	else if (!strcmp(name, "draw-endgame"))
 		case_draw_endgame();
+	else if (!strcmp(name, "lone-squad"))
+		case_lone_squad();
 	else if (!strcmp(name, "bring-back"))
 		case_bring_back();
 	else

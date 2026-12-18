@@ -16,7 +16,7 @@ from harness import CHECK_FAILED, build, mutated, read, run  # noqa: E402
 
 CASES = ["squads", "revive", "bleed-out", "gulag", "results", "downed-rule", "lane-states", "clock", "network",
          "take", "no-downs", "solos", "solos-limit", "draw-two", "draw-three",
-         "draw-leave", "draw-gulag", "draw-set-state", "draw-endgame", "bring-back"]
+         "draw-leave", "draw-gulag", "draw-set-state", "draw-endgame", "bring-back", "lone-squad"]
 
 # a fault in each rule, and the case that must catch it
 NEGATIVE_CONTROLS = {
@@ -114,6 +114,12 @@ NEGATIVE_CONTROLS = {
     # brought back standing, not aboard
     "bring-back-standing": (("\tentry->state = ROYALE_RULES_IN_PELICAN;\n\tentry->downed_by = SLOT_NONE;",
                              "\tentry->state = ROYALE_RULES_ALIVE;\n\tentry->downed_by = SLOT_NONE;"), "bring-back"),
+    # (Glassed's) a lone squad out and the round left going, as before
+    "lone-squad-goes-on": (("\t\telse if (settings->draws && !alive)", "\t\telse if (FALSE)"), "lone-squad"),
+    # a lone squad's round over while it stands
+    "lone-squad-ends-standing": (("\t\telse if (settings->draws && !alive)", "\t\telse if (settings->draws)"), "lone-squad"),
+    # Royale's lone squad ended too
+    "lone-squad-royale-ends": (("\t\telse if (settings->draws && !alive)", "\t\telse if (!alive)"), "lone-squad"),
 }
 
 
