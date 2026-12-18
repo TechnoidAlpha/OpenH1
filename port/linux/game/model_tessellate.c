@@ -41,9 +41,13 @@ tires and Scorpion 3D track cleats are preserved untouched):
 #include "rasterizer/rasterizer.h"
 #include "rasterizer/rasterizer_geometry.h"
 #include "rasterizer/rasterizer_model_types.h"
+#include "scenario/scenario.h"
+#include "scenario/scenario_definitions.h"
 #include "shaders/shader_definitions.h"
 #include "shaders/shaders.h"
 #include "tag_files/tag_groups.h"
+#include "actor_chief_geo.h"
+#include "mcc_sha256.h"
 #include "model_tessellate.h"
 #include "scenery_rock.h"
 #include "scenery_frag.h"
@@ -6388,6 +6392,316 @@ static boolean mtess_refine_vehicle(
 Pilot R4 curved smoked visor + elastomer seal, append/unload lifecycle). */
 #include "model_attachments.inc"
 
+/* ---------- Master Chief R15 multi-tier procedural geometry & bone attachments */
+
+static struct scenario const *mtess_get_loaded_scenario(void)
+{
+	struct scenario const *scnr = global_scenario_try_and_get();
+	long i;
+
+	if (scnr)
+		return scnr;
+	if (!global_tag_instances || global_tag_count <= 0)
+		return NULL;
+	for (i = 0; i < global_tag_count; i++)
+	{
+		if (global_tag_instances[i].group_tag == SCENARIO_TAG &&
+			global_tag_instances[i].base_address)
+		{
+			return (struct scenario const *)global_tag_instances[i].base_address;
+		}
+	}
+	return NULL;
+}
+
+static struct mtess_model_geometry_part *mtess_find_geom_part_by_shader(
+	struct mtess_model_geometry *geom,
+	short shader_index)
+{
+	long i;
+
+	if (!geom || !geom->parts.address || geom->parts.count <= 0)
+		return NULL;
+	for (i = 0; i < geom->parts.count && i < MAXIMUM_PARTS_PER_MODEL_GEOMETRY; i++)
+	{
+		struct mtess_model_geometry_part *part =
+			TAG_BLOCK_GET_ELEMENT(&geom->parts, i, struct mtess_model_geometry_part);
+
+		if (part && part->shader_index == shader_index &&
+			!TEST_FLAG(part->flags, _mtess_part_stripped_bit))
+		{
+			return part;
+		}
+	}
+	return NULL;
+}
+
+/* Compute retail.json UV SHA-256 over unflipped strip/list triangles in
+part_geometry order (after degenerate strip removal). */
+static boolean mtess_compute_part_raw_uv_sha256(
+	struct mtess_model_geometry_part const *part,
+	struct model_vertex_uncompressed const *verts,
+	long vcount,
+	float uv_su,
+	float uv_sv,
+	unsigned char out_digest[32])
+{
+	byte *locked_ib = NULL;
+	unsigned short const *indices;
+	long index_count, step_i, i;
+	struct mcc_sha256 sha;
+
+	if (!part || !verts || vcount < 3 || !part->triangle_buffer.hardware_format)
+		return FALSE;
+	if (part->triangle_buffer.type == _triangle_buffer_type_precompiled_strip)
+	{
+		index_count = part->triangle_buffer.count + 2;
+		step_i = 1;
+	}
+	else if (part->triangle_buffer.type == _triangle_buffer_type_triangles)
+	{
+		index_count = part->triangle_buffer.count * 3;
+		step_i = 3;
+	}
+	else
+	{
+		return FALSE;
+	}
+	if (index_count < 3 || index_count > 262144)
+		return FALSE;
+
+	IDirect3DIndexBuffer8_Lock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format,
+		0, 0, &locked_ib, D3DLOCK_READONLY);
+	if (!locked_ib)
+		return FALSE;
+
+	indices = (unsigned short const *)locked_ib;
+	mcc_sha256_begin(&sha);
+	for (i = 0; i + 2 < index_count; i += step_i)
+	{
+		unsigned short a = indices[i];
+		unsigned short b = indices[i + 1];
+		unsigned short c = indices[i + 2];
+		float uv6[6];
+
+		if (a == b || b == c || a == c ||
+			a >= (unsigned short)vcount ||
+			b >= (unsigned short)vcount ||
+			c >= (unsigned short)vcount)
+		{
+			continue;
+		}
+		uv6[0] = (float)verts[a].texcoord.x * uv_su * 512.0f;
+		uv6[1] = (float)verts[a].texcoord.y * uv_sv * 512.0f;
+		uv6[2] = (float)verts[b].texcoord.x * uv_su * 512.0f;
+		uv6[3] = (float)verts[b].texcoord.y * uv_sv * 512.0f;
+		uv6[4] = (float)verts[c].texcoord.x * uv_su * 512.0f;
+		uv6[5] = (float)verts[c].texcoord.y * uv_sv * 512.0f;
+		mcc_sha256_add(&sha, uv6, (int)sizeof(uv6));
+	}
+	mcc_sha256_end(&sha, out_digest);
+
+	IDirect3DIndexBuffer8_Unlock((IDirect3DIndexBuffer8 *)part->triangle_buffer.hardware_format);
+	return TRUE;
+}
+
+static boolean mtess_snapshot_chief_part(
+	struct mtess_model_geometry_part const *part,
+	float uv_su,
+	float uv_sv,
+	boolean compute_sha,
+	struct actor_chief_part_snapshot *out_snap,
+	struct model_vertex_uncompressed **out_verts,
+	unsigned short **out_tris,
+	short *out_vtype)
+{
+	struct model_vertex_uncompressed *verts = NULL;
+	unsigned short *tris = NULL;
+	long vcount = 0, tcount = 0;
+	short vtype = 0;
+
+	memset(out_snap, 0, sizeof(*out_snap));
+	if (!part || !mtess_unpack_part_uncompressed(part, &verts, &vcount, &tris, &tcount, &vtype))
+		return FALSE;
+	if (compute_sha)
+	{
+		if (!mtess_compute_part_raw_uv_sha256(part, verts, vcount, uv_su, uv_sv, out_snap->uv_sha256))
+		{
+			safe_free(verts);
+			safe_free(tris);
+			return FALSE;
+		}
+		out_snap->has_uv_sha256 = 1;
+	}
+	out_snap->verts = verts;
+	out_snap->vcount = vcount;
+	out_snap->tris = tris;
+	out_snap->tcount = tcount;
+	*out_verts = verts;
+	*out_tris = tris;
+	if (out_vtype)
+		*out_vtype = vtype;
+	return TRUE;
+}
+
+static void mtess_apply_chief_r15(struct model *model, char const *model_name)
+{
+	char folded[256];
+	struct scenario const *scnr;
+	struct actor_chief_input input;
+	struct actor_chief_tier_result tiers[ACTOR_CHIEF_TIER_COUNT];
+	struct model_vertex_uncompressed *g0_a_v = NULL, *g0_v_v = NULL, *g2_a_v = NULL, *g2_v_v = NULL;
+	unsigned short *g0_a_t = NULL, *g0_v_t = NULL, *g2_a_t = NULL, *g2_v_t = NULL;
+	struct mtess_model_geometry *geoms[4];
+	struct mtess_model_geometry_part *armor_parts[4];
+	struct mtess_model_geometry_part *visor_parts[4];
+	short armor_vtypes[4], visor_vtypes[4];
+	float uv_su, uv_sv;
+	int far_lod_on;
+	long i, gi;
+
+	if (!model || !model_name || !actor_chief_geo_enabled())
+		return;
+
+	/* Campaign/singleplayer only: preserve retail multiplayer bloodgulch cyborg untouched */
+	scnr = mtess_get_loaded_scenario();
+	if (!scnr || scnr->type == _scenario_type_multiplayer)
+		return;
+
+	fold_tag_name(model_name, folded, sizeof(folded));
+	if (!actor_chief_is_model(folded))
+		return;
+
+	if (!model->nodes.address || model->nodes.count != ACTOR_CHIEF_NODE_COUNT ||
+		!model->geometries.address || model->geometries.count < 4 ||
+		!model->shaders.address || model->shaders.count < 4)
+	{
+		return;
+	}
+
+	memset(&input, 0, sizeof(input));
+	memset(tiers, 0, sizeof(tiers));
+	uv_su = (model->base_map_scale.i > 1e-6f || model->base_map_scale.i < -1e-6f)
+		? (float)model->base_map_scale.i : 1.0f;
+	uv_sv = (model->base_map_scale.j > 1e-6f || model->base_map_scale.j < -1e-6f)
+		? (float)model->base_map_scale.j : 1.0f;
+	input.node_count = model->nodes.count;
+	input.uv_scale_u = uv_su;
+	input.uv_scale_v = uv_sv;
+
+	for (i = 0; i < ACTOR_CHIEF_NODE_COUNT; i++)
+	{
+		struct model_node const *node = TAG_BLOCK_GET_ELEMENT(&model->nodes, i, struct model_node);
+		real const (*m)[3];
+
+		if (!node)
+			return;
+		input.node_names[i] = node->name;
+		m = node->runtime_default_inverse_matrix.n;
+		input.node_pivots[i][0] = -(float)(m[3][0] * m[0][0] + m[3][1] * m[0][1] + m[3][2] * m[0][2]);
+		input.node_pivots[i][1] = -(float)(m[3][0] * m[1][0] + m[3][1] * m[1][1] + m[3][2] * m[1][2]);
+		input.node_pivots[i][2] = -(float)(m[3][0] * m[2][0] + m[3][1] * m[2][1] + m[3][2] * m[2][2]);
+	}
+
+	for (gi = 0; gi < 4; gi++)
+	{
+		geoms[gi] = TAG_BLOCK_GET_ELEMENT(&model->geometries, gi, struct mtess_model_geometry);
+		armor_parts[gi] = mtess_find_geom_part_by_shader(geoms[gi], 2);
+		visor_parts[gi] = mtess_find_geom_part_by_shader(geoms[gi], 3);
+		if (!geoms[gi] || !armor_parts[gi] || !visor_parts[gi])
+			return;
+		if (part_already_backed_up(armor_parts[gi]) || part_already_backed_up(visor_parts[gi]))
+			return;
+		armor_vtypes[gi] = armor_parts[gi]->vertex_buffer.type;
+		visor_vtypes[gi] = visor_parts[gi]->vertex_buffer.type;
+	}
+
+	/* Snapshot retail geo[0] and geo[2] parts BEFORE overwriting any geometry */
+	if (!mtess_snapshot_chief_part(armor_parts[0], uv_su, uv_sv, TRUE,
+			&input.geo0_armor, &g0_a_v, &g0_a_t, NULL) ||
+		!mtess_snapshot_chief_part(visor_parts[0], uv_su, uv_sv, FALSE,
+			&input.geo0_visor, &g0_v_v, &g0_v_t, NULL) ||
+		!mtess_snapshot_chief_part(armor_parts[2], uv_su, uv_sv, TRUE,
+			&input.geo2_armor, &g2_a_v, &g2_a_t, NULL) ||
+		!mtess_snapshot_chief_part(visor_parts[2], uv_su, uv_sv, FALSE,
+			&input.geo2_visor, &g2_v_v, &g2_v_t, NULL))
+	{
+		goto cleanup;
+	}
+
+	far_lod_on = actor_chief_far_lod_enabled();
+	if (!actor_chief_build_all(&input, far_lod_on, tiers))
+	{
+		platform_log("actor_chief_r15: skipped %s (fingerprint or skeleton mismatch; keeping stock)", model_name);
+		goto cleanup;
+	}
+
+	/* Phase 1: replace shell (part 2) & visor (part 3) in-place on original geom->parts
+	   (so g_backups holds original part pointers before Phase 2 reallocates geom->parts). */
+	for (gi = 0; gi < 4; gi++)
+	{
+		int src_tier = (gi == 3 && !far_lod_on) ? ACTOR_CHIEF_TIER_CROWD : (int)gi;
+		struct actor_chief_tier_result const *tr = &tiers[src_tier];
+
+		if (!tr->valid)
+			continue;
+		mtess_replace_part_buffers(armor_parts[gi], armor_vtypes[gi],
+			tr->shell_verts, tr->shell_vcount, tr->shell_tris, tr->shell_tcount, "chief_r15_shell");
+		mtess_replace_part_buffers(visor_parts[gi], visor_vtypes[gi],
+			tr->visor_verts, tr->visor_vcount, tr->visor_tris, tr->visor_tcount, "chief_r15_visor");
+	}
+
+	/* Phase 2: append separate attachment parts (all shader_index = 2) to geo[0..3] */
+	for (gi = 0; gi < 4; gi++)
+	{
+		int src_tier = (gi == 3 && !far_lod_on) ? ACTOR_CHIEF_TIER_CROWD : (int)gi;
+		struct actor_chief_tier_result const *tr = &tiers[src_tier];
+		struct mtess_attach_mesh_out meshes[ACTOR_CHIEF_ATTACH_MAX];
+		char const *labels[ACTOR_CHIEF_ATTACH_MAX];
+		short dnodes[ACTOR_CHIEF_ATTACH_MAX];
+		long ai;
+
+		if (!tr->valid || tr->attachment_count <= 0)
+			continue;
+		for (ai = 0; ai < tr->attachment_count; ai++)
+		{
+			struct actor_chief_attach_mesh const *am = &tr->attachments[ai];
+
+			meshes[ai].pos = am->pos;
+			meshes[ai].nrm = am->nrm;
+			meshes[ai].uv = am->uv;
+			meshes[ai].tris = am->tris;
+			meshes[ai].nodes2 = am->nodes2;
+			meshes[ai].weights2 = am->weights2;
+			meshes[ai].vcount = am->vcount;
+			meshes[ai].tcount = am->tcount;
+			labels[ai] = am->label;
+			dnodes[ai] = am->default_node;
+		}
+		mtess_append_geometry_attachment_parts(model, geoms[gi], 2,
+			meshes, labels, dnodes, tr->attachment_count, NULL, NULL);
+	}
+
+	{
+		struct actor_chief_tier_result const *t3 = far_lod_on
+			? &tiers[ACTOR_CHIEF_TIER_FAR] : &tiers[ACTOR_CHIEF_TIER_CROWD];
+
+		platform_log("actor_chief_r15: upgraded %s geo[0..3] (Near=%ld, Mid=%ld, Crowd=%ld, geo3[%s]=%ld tris; min_area=%.3f/%.3f/%.3f)",
+			model_name,
+			tiers[0].total_tris, tiers[1].total_tris, tiers[2].total_tris,
+			far_lod_on ? "Far" : "Crowd", t3->total_tris,
+			tiers[0].min_area_ratio, tiers[1].min_area_ratio, tiers[2].min_area_ratio);
+	}
+
+cleanup:
+	for (i = 0; i < ACTOR_CHIEF_TIER_COUNT; i++)
+		actor_chief_tier_free(&tiers[i]);
+	safe_free(g0_a_v); safe_free(g0_a_t);
+	safe_free(g0_v_v); safe_free(g0_v_t);
+	safe_free(g2_a_v); safe_free(g2_a_t);
+	safe_free(g2_v_v); safe_free(g2_v_t);
+}
+
 /* ---------- public code */
 
 void model_tessellate_tags_loaded(void)
@@ -6637,6 +6951,22 @@ void model_tessellate_tags_loaded(void)
 	{
 		platform_log("scenery_scorpion: refined %ld Scorpion R4 hull parts (%ld -> %ld tris)",
 			global_stats.scorpion_parts, global_stats.scorpion_old_tris, global_stats.scorpion_new_tris);
+	}
+
+	/* Campaign Master Chief R15 multi-tier procedural geometry & bone attachments.
+	Runs after generic tessellation and shares LIFO backup/unload lifecycle. */
+	if (tess_on && actor_chief_geo_enabled())
+	{
+		long initial_tag_count = global_tag_count;
+
+		for (tag_idx = 0; tag_idx < initial_tag_count; tag_idx++)
+		{
+			struct cache_file_tag_instance const *inst = &global_tag_instances[tag_idx];
+
+			if (inst->group_tag != MODELS_GROUP_TAG || !inst->base_address || !inst->name || !inst->name[0])
+				continue;
+			mtess_apply_chief_r15((struct model *)inst->base_address, inst->name);
+		}
 	}
 
 	/* Run unified data-driven bone attachments after tessellation so any

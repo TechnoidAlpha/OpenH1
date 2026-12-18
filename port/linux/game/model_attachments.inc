@@ -88,6 +88,8 @@ struct mtess_attach_mesh_out
 	float *nrm;           /* 3 * vcount (unit analytic normals) */
 	float *uv;            /* 2 * vcount (final chart UVs before base_map_scale) */
 	unsigned short *tris; /* 3 * tcount (Halo CW outward winding) */
+	short *nodes2;        /* optional 2 * vcount per-vertex bone indices (NULL = rigid head_node) */
+	float *weights2;      /* optional 2 * vcount per-vertex bone weights (NULL = 1.0f / 0.0f) */
 	long vcount;
 	long tcount;
 };
@@ -919,10 +921,22 @@ static boolean mtess_build_attachment_part(
 		world_rt_game.c reconstruct the exact target UV from compressed int16s. */
 		dst->texcoord.x = mesh->uv[i * 2 + 0] / uv_su;
 		dst->texcoord.y = mesh->uv[i * 2 + 1] / uv_sv;
-		dst->nodes[0] = head_node;
-		dst->nodes[1] = head_node;
-		dst->node_weights[0] = 1.0f;
-		dst->node_weights[1] = 0.0f;
+		if (mesh->nodes2 && mesh->weights2)
+		{
+			real w0 = clamp01((real)mesh->weights2[i * 2 + 0]);
+
+			dst->nodes[0] = mesh->nodes2[i * 2 + 0];
+			dst->nodes[1] = mesh->nodes2[i * 2 + 1];
+			dst->node_weights[0] = w0;
+			dst->node_weights[1] = 1.0f - w0;
+		}
+		else
+		{
+			dst->nodes[0] = head_node;
+			dst->nodes[1] = head_node;
+			dst->node_weights[0] = 1.0f;
+			dst->node_weights[1] = 0.0f;
+		}
 	}
 
 	vb_bytes = (unsigned long)mesh->vcount * (unsigned long)sizeof(struct model_vertex_compressed);
@@ -1164,6 +1178,8 @@ static void mtess_append_bone_attachments(struct model *model, char const *model
 				safe_free(mesh_out.nrm);
 				safe_free(mesh_out.uv);
 				safe_free(mesh_out.tris);
+				safe_free(mesh_out.nodes2);
+				safe_free(mesh_out.weights2);
 			}
 
 			if (added_here <= 0)
@@ -1197,6 +1213,90 @@ static void mtess_append_bone_attachments(struct model *model, char const *model
 				desc->name, model_name, desc->bone_name, (int)head_node, added_geoms, total_verts, total_tris);
 		}
 	}
+}
+
+/* Append pre-built attachment meshes as separate parts to a single model geometry,
+recording LIFO backups in g_attach_geom_backups / g_attach_part_backups so
+mtess_unload_bone_attachments() restores geom->parts cleanly before g_backups unwinds. */
+static boolean mtess_append_geometry_attachment_parts(
+	struct model const *model,
+	struct mtess_model_geometry *geom,
+	short shader_index,
+	struct mtess_attach_mesh_out const *meshes,
+	char const *const *labels,
+	short const *default_nodes,
+	long mesh_count,
+	long *out_added_verts,
+	long *out_added_tris)
+{
+	long old_parts, added_here = 0;
+	long bi, found_backup = -1, mi;
+	struct mtess_model_geometry_part *new_arr;
+
+	if (!model || !geom || !geom->parts.address || geom->parts.count < 0 ||
+		!meshes || mesh_count <= 0)
+	{
+		return FALSE;
+	}
+	old_parts = geom->parts.count;
+	if (old_parts + mesh_count > MAXIMUM_PARTS_PER_MODEL_GEOMETRY)
+		return FALSE;
+
+	for (bi = 0; bi < g_attach_geom_backup_count; bi++)
+	{
+		if (g_attach_geom_backups[bi].geom == geom)
+		{
+			found_backup = bi;
+			break;
+		}
+	}
+	if (found_backup < 0 && g_attach_geom_backup_count >= MTESS_ATTACH_MAX_GEOMS)
+		return FALSE;
+
+	new_arr = (struct mtess_model_geometry_part *)calloc(
+		(size_t)(old_parts + mesh_count), sizeof(*new_arr));
+	if (!new_arr)
+		return FALSE;
+	if (old_parts > 0)
+		memcpy(new_arr, geom->parts.address, (size_t)old_parts * sizeof(*new_arr));
+
+	for (mi = 0; mi < mesh_count; mi++)
+	{
+		short dnode = default_nodes ? default_nodes[mi] : 0;
+		char const *lbl = (labels && labels[mi]) ? labels[mi] : "attach";
+
+		if (mtess_build_attachment_part(model, dnode, shader_index,
+				&meshes[mi], lbl, &new_arr[old_parts + added_here]))
+		{
+			added_here++;
+			if (out_added_verts) *out_added_verts += meshes[mi].vcount;
+			if (out_added_tris) *out_added_tris += meshes[mi].tcount;
+		}
+	}
+
+	if (added_here <= 0)
+	{
+		free(new_arr);
+		return FALSE;
+	}
+
+	if (found_backup < 0)
+	{
+		struct mtess_attach_geom_backup *gb = &g_attach_geom_backups[g_attach_geom_backup_count++];
+
+		gb->geom = geom;
+		gb->orig_address = geom->parts.address;
+		gb->orig_count = old_parts;
+		gb->new_mem = new_arr;
+	}
+	else
+	{
+		free(g_attach_geom_backups[found_backup].new_mem);
+		g_attach_geom_backups[found_backup].new_mem = new_arr;
+	}
+	geom->parts.address = new_arr;
+	geom->parts.count = old_parts + added_here;
+	return TRUE;
 }
 
 static void mtess_unload_bone_attachments(void)
