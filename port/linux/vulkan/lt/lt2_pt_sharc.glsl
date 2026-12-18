@@ -20,6 +20,11 @@
 #ifndef LT2_PT_SHARC_GLSL
 #define LT2_PT_SHARC_GLSL
 
+// Wave 22C: Light-change & variance-aware fast-reacting SHaRC (default ON = 1).
+#ifndef HALO_PT_SHARC_FAST_REACT
+#define HALO_PT_SHARC_FAST_REACT 1
+#endif
+
 #define SHARC_BUF                 (LT2_BUFFER_OWN_STILL + 0)
 #define SHARC_BUCKETS             262144u
 #define SHARC_BUCKET_MASK         (SHARC_BUCKETS - 1u)
@@ -81,6 +86,21 @@ uvec3 sharc_hash_key_lod(vec3 p, vec3 face, vec3 cam_pos, int lod_bias)
     return uvec3(key_lo, key_hi, base_idx);
 }
 
+// Exact bijective inverse of sharc_hash_key_lod: decode world-space voxel center and cell size
+// directly from (key_lo, key_hi) with zero extra VRAM.
+vec3 sharc_decode_cell_center(uint key_lo, uint key_hi, out float cell_size)
+{
+    uint ulod = (key_lo >> 4u) & 0x7u;
+    cell_size = SHARC_BASE_CELL * exp2(float(ulod));
+    uint ux = (key_lo >> 7u) & 0x3FFFFu;
+    uint uy = ((key_lo >> 25u) & 0x7Fu) | (((key_hi >> 1u) & 0x7FFu) << 7u);
+    uint uz = (key_hi >> 12u) & 0x3FFFFu;
+    int gx = int(ux << 14u) >> 14;
+    int gy = int(uy << 14u) >> 14;
+    int gz = int(uz << 14u) >> 14;
+    return (vec3(float(gx), float(gy), float(gz)) + 0.5) * cell_size;
+}
+
 float sharc_cell_size(vec3 p, vec3 cam_pos)
 {
     float dist = length(p - cam_pos);
@@ -107,33 +127,45 @@ uvec3 sharc_hash_key(vec3 p, vec3 face, vec3 cam_pos)
 }
 
 // Radiance is nonnegative. Keep two bits of temporal evidence in the sign
-// bits of R and G, leaving all three half magnitudes and the age/count intact.
-#define SHARC_UNCERTAIN 0u
-#define SHARC_MATCH     1u
-#define SHARC_STABLE    2u
-#define SHARC_CHANGED   3u
+// bits of R and G, and a 1-bit dynamic-light-zone flag in the unused sign bit of B
+// (bit 15 of resolved_bn), leaving all three half magnitudes and age/count intact.
+#define SHARC_UNCERTAIN    0u
+#define SHARC_MATCH        1u
+#define SHARC_STABLE       2u
+#define SHARC_CHANGED      3u
+#define SHARC_FLAG_DYNAMIC 0x8000u
 
 uint sharc_state(uint rg)
 {
     return ((rg >> 15u) & 1u) | ((rg >> 30u) & 2u);
 }
 
+bool sharc_has_dynamic(uint resolved_bn)
+{
+    return (resolved_bn & SHARC_FLAG_DYNAMIC) != 0u;
+}
+
 uint sharc_pack_rg(vec2 rg, uint state)
 {
-    return (packHalf2x16(rg) & 0x7FFF7FFFu) | ((state & 1u) << 15u) | ((state & 2u) << 30u);
+    return (packHalf2x16(max(rg, vec2(0.0))) & 0x7FFF7FFFu) | ((state & 1u) << 15u) | ((state & 2u) << 30u);
 }
 
 vec3 sharc_unpack_radiance(uint resolved_rg, uint resolved_bn)
 {
     vec2 rg = unpackHalf2x16(resolved_rg & 0x7FFF7FFFu);
-    float b = unpackHalf2x16(resolved_bn & 0xFFFFu).x;
+    float b = unpackHalf2x16(resolved_bn & 0x7FFFu).x;
     return vec3(rg, b);
+}
+
+uint sharc_pack_bn_ex(float b, uint frame_age, uint history_n, bool dyn_flag)
+{
+    uint b16 = (packHalf2x16(vec2(max(b, 0.0), 0.0)) & 0x7FFFu) | (dyn_flag ? SHARC_FLAG_DYNAMIC : 0u);
+    return b16 | ((frame_age & 0xFFu) << 16u) | ((history_n & 0xFFu) << 24u);
 }
 
 uint sharc_pack_bn(float b, uint frame_age, uint history_n)
 {
-    uint b16 = packHalf2x16(vec2(b, 0.0)) & 0xFFFFu;
-    return b16 | ((frame_age & 0xFFu) << 16u) | ((history_n & 0xFFu) << 24u);
+    return sharc_pack_bn_ex(b, frame_age, history_n, false);
 }
 
 void sharc_add_sample(uint at, vec3 rad)
@@ -203,7 +235,8 @@ bool sharc_query_key_n(uvec3 key, uint min_samples, uint max_age, out vec3 radia
             return false;
         uint resolved_rg = lt2_buffers[SHARC_BUF].words[at + 6u];
         out_n = history_n;
-        stable = age <= 1u && history_n >= 24u && sharc_state(resolved_rg) == SHARC_STABLE;
+        stable = age <= 1u && history_n >= 24u && sharc_state(resolved_rg) == SHARC_STABLE &&
+            !sharc_has_dynamic(resolved_bn);
         radiance = max(sharc_unpack_radiance(resolved_rg, resolved_bn), vec3(0.0));
         return true;
     }

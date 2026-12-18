@@ -29,6 +29,7 @@ layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0xFFFFFFFFu;
 #define WF_SECONDARY_HAS_SUN      ((LT2_SPEC_FLAGS & 1u) != 0u)
 #define WF_SECONDARY_HAS_CHANGING ((LT2_SPEC_FLAGS & 2u) != 0u)
 #include "lt2_pt_wf_common.glsl"
+#include "lt2_pt_media.glsl"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -623,6 +624,13 @@ void sec_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_weigh
             }
         }
     }
+    // Wave 22C: Apply participating media along the bounce ray AFTER SHaRC accumulation
+    // (strictly gated on hit_t >= 2.0 and active fog density > 0 -> 0.000 ms in clear rooms).
+    {
+        vec4 media_b = pt_media_eval_bounce(v.p + v.v * hit_t, -v.v, hit_t, wf_random(h));
+        rad = rad * media_b.a + media_b.rgb;
+        sharc_rad = sharc_rad * media_b.a + media_b.rgb;
+    }
     bool first_diffuse = (packed_flags & WF_RAY_FLAG_SPECULAR) == 0u &&
         (packed_flags & WF_RAY_FLAG_FIRST_DIFFUSE) != 0u;
     if (first_diffuse && (own.seed.w & WF_FLAG_RESTIR_GI) != 0u)
@@ -798,6 +806,8 @@ void main()
             vec3 cached_rad;
             if (sharc_query_min(qp, v.face, pass.camera[0].xyz, 8u, cached_rad))
             {
+                vec4 media_c = pt_media_eval_bounce(ray_origin, dir, hit_t, wf_random(h));
+                cached_rad = cached_rad * media_c.a + media_c.rgb;
                 wf_cached_result(ray_idx, vec3(weight_h) * vec3(through_h) * cached_rad,
                     spec_capture, packed_flags, weight_f);
                 return;
