@@ -815,13 +815,39 @@ static void case_lone_squad(void)
 	squad_dies(&royale, 0);
 	royale_rules_tick(&rules, &royale, revivers, events, 77, gulag);
 	CHECK(rules.phase != ROYALE_RULES_PHASE_RESULTS, "Royale's lone squad out: the round over");
-	/* (a game of no squads, a lobby nobody joined: it goes on, no empty
-	rounds cycled) */
-	start_glassed(&glassed, 0, 1);
-	CHECK(rules.squad_count == 0, "%d squads of no players", rules.squad_count);
+	/* (a lobby nobody joined: Glassed's holds, its clock and start moved
+	together; the first player in starts it; Royale's runs out) */
+	{
+		long tick;
+
+		start_glassed(&glassed, 1, 1);
+		royale_rules_reset(&rules);
+		for (tick = 0; tick < 3 * glassed.lobby_ticks; tick++)
+			royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+		CHECK(rules.phase == ROYALE_RULES_PHASE_LOBBY && rules.phase_time == 0 &&
+			rules.phase_start == rules.match_time, "an empty Glassed lobby: phase %d, its time %ld, start %ld of %ld",
+			rules.phase, rules.phase_time, rules.phase_start, rules.match_time);
+		royale_rules_join(&rules, 0);
+		for (tick = 0; tick < glassed.lobby_ticks + 1 && rules.phase == ROYALE_RULES_PHASE_LOBBY; tick++)
+			royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+		CHECK(rules.phase != ROYALE_RULES_PHASE_LOBBY && tick >= glassed.lobby_ticks,
+			"the first player in: phase %d after %ld ticks", rules.phase, tick);
+		royale = glassed;
+		royale.draws = FALSE;
+		royale_rules_reset(&rules);
+		for (tick = 0; tick < glassed.lobby_ticks + 1; tick++)
+			royale_rules_tick(&rules, &royale, revivers, events, 77, gulag);
+		CHECK(rules.phase != ROYALE_RULES_PHASE_LOBBY, "an empty Royale lobby held: phase %d", rules.phase);
+	}
+	/* (a game of no squads all the same: it goes on, no empty rounds
+	cycled) */
+	start_glassed(&glassed, 1, 1);
+	royale_rules_reset(&rules);
+	rules.phase = ROYALE_RULES_PHASE_INSERTION;
 	royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
 	royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
-	CHECK(rules.phase == ROYALE_RULES_PHASE_PLAY, "a game of no squads: phase %d", rules.phase);
+	CHECK(rules.squad_count == 0 && rules.phase == ROYALE_RULES_PHASE_PLAY, "a game of no squads: %d squads, phase %d",
+		rules.squad_count, rules.phase);
 	/* (the lone squad's player taken to the gulag: not out, the round goes
 	on) */
 	start_glassed(&glassed, 1, 1);

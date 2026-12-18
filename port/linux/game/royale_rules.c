@@ -3,7 +3,8 @@ ROYALE_RULES.C
 
 Royale's rules as a state machine of plain data (royale_rules.h):
 
-- LOBBY: players gather for settings->lobby_ticks; then the squads are drawn
+- LOBBY: players gather for settings->lobby_ticks (with settings->draws,
+  Glassed's, counted from the first one in); then the squads are drawn
   (the slots in the game shuffled with the game's seed, paired in order: a
   last odd one plays alone; with settings->squad_size 1, each one) and
   INSERTION begins with everyone IN_PELICAN (ALIVE at once without an
@@ -500,6 +501,20 @@ static void royale_rules_draw_squads(
 		rules->slots[order[index]].state = ROYALE_RULES_ELIMINATED;
 }
 
+/* (with draws, Glassed's) a slot joined in the lobby */
+static boolean royale_rules_anyone_joined(
+	struct royale_rules const *rules)
+{
+	long slot;
+
+	for (slot = 0; slot < ROYALE_RULES_MAXIMUM_SLOTS; slot++)
+	{
+		if (rules->slots[slot].state != ROYALE_RULES_NONE)
+			return TRUE;
+	}
+	return FALSE;
+}
+
 void royale_rules_tick(
 	struct royale_rules *rules,
 	struct royale_rules_settings const *settings,
@@ -519,6 +534,16 @@ void royale_rules_tick(
 	switch (rules->phase)
 	{
 	case ROYALE_RULES_PHASE_LOBBY:
+		/* (with draws, Glassed's: the lobby's clock waits for its first
+		player, so a server nobody joined never starts a game no one can join;
+		its start moves with it, as phase_time is match_time - phase_start on
+		every machine) */
+		if (settings->draws && !royale_rules_anyone_joined(rules))
+		{
+			rules->phase_start = rules->match_time;
+			rules->phase_time = 0;
+			return;
+		}
 		if (rules->phase_time >= settings->lobby_ticks)
 		{
 			royale_rules_draw_squads(rules, settings, seed);

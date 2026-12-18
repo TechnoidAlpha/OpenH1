@@ -127,6 +127,15 @@ NEGATIVE_CONTROLS = {
     # a game of no squads ended at once (an empty lobby's rounds cycled)
     "no-squads-ends": (("\t\telse if (settings->draws && !alive && rules->squad_count == 1)",
                         "\t\telse if (settings->draws && !alive)"), "lone-squad"),
+    # (Glassed's) an empty lobby's clock run out all the same
+    "empty-lobby-runs-out": (("\t\tif (settings->draws && !royale_rules_anyone_joined(rules))", "\t\tif (FALSE)"),
+                             "lone-squad"),
+    # the lobby held but its start left behind (each machine's clock its own)
+    "empty-lobby-start-kept": (("\t\t\trules->phase_start = rules->match_time;\n\t\t\trules->phase_time = 0;",
+                                "\t\t\trules->phase_time = 0;"), "lone-squad"),
+    # Royale's empty lobby held too
+    "empty-lobby-royale-held": (("\t\tif (settings->draws && !royale_rules_anyone_joined(rules))",
+                                 "\t\tif (!royale_rules_anyone_joined(rules))"), "lone-squad"),
     # the lone squad's player in the gulag counted out: the round over while they fight there
     "lone-squad-gulag-out": (("\treturn state == ROYALE_RULES_SPECTATING || state == ROYALE_RULES_ELIMINATED || "
                               "state == ROYALE_RULES_NONE;",
