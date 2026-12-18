@@ -1559,7 +1559,7 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	VkDeviceQueueCreateInfo queues[2];
 	uint32_t queue_count = 1;
 	VkDeviceCreateInfo info;
-	const char *extensions[48];
+	const char *extensions[64];
 	uint32_t extension_count = 0;
 	float priority = 1.0f;
 	/* (display.temporal_aa "dlss": NVIDIA's NGX on an NVIDIA GPU, its
@@ -1600,6 +1600,13 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	const char *no_zero_copy_ring = getenv("HALO_VULKAN_NO_ZERO_COPY_RING");
 	int external_memory_host = !(no_zero_copy_ring && *no_zero_copy_ring && strcmp(no_zero_copy_ring, "0")) &&
 		device_has_extension(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+#endif
+#if defined(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) && defined(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME)
+	const char *gpl_env = getenv("HALO_VULKAN_GPL");
+	int gpl_wanted = (!gpl_env || !*gpl_env || strcmp(gpl_env, "0") != 0) &&
+		device_has_extension(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
+		device_has_extension(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+	VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT available_gpl, gpl_features;
 #endif
 	VkPhysicalDevicePresentIdFeaturesKHR available_id, present_id;
 	VkPhysicalDevicePresentWaitFeaturesKHR available_wait, present_wait;
@@ -1825,6 +1832,15 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		*chain = &available_maintenance;
 		chain = &available_maintenance.pNext;
 	}
+#if defined(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) && defined(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME)
+	memset(&available_gpl, 0, sizeof(available_gpl));
+	available_gpl.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT;
+	if (gpl_wanted)
+	{
+		*chain = &available_gpl;
+		chain = &available_gpl.pNext;
+	}
+#endif
 	vkGetPhysicalDeviceFeatures2(vk.physical, &available);
 	if (!required_features(&available, &available12, &available13) || !depth_format_choose())
 		return 0;
@@ -2253,17 +2269,45 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		pipeline_stats_enable();
 	}
 #ifdef VK_EXT_external_memory_host
-	if (external_memory_host && extension_count < 48)
+	if (external_memory_host && extension_count < 64)
 		extensions[extension_count++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
 	else
 		external_memory_host = 0;
+#endif
+	vk.has_gpl = 0;
+	vk.gpl_independent_interp = 0;
+#if defined(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) && defined(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME)
+	if (gpl_wanted && available_gpl.graphicsPipelineLibrary && extension_count + 2 <= 64)
+	{
+		VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT gpl_props;
+		VkPhysicalDeviceProperties2 props2;
+
+		memset(&gpl_props, 0, sizeof(gpl_props));
+		memset(&props2, 0, sizeof(props2));
+		gpl_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT;
+		props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+		props2.pNext = &gpl_props;
+		vkGetPhysicalDeviceProperties2(vk.physical, &props2);
+		if (gpl_props.graphicsPipelineLibraryFastLinking)
+		{
+			memset(&gpl_features, 0, sizeof(gpl_features));
+			gpl_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT;
+			gpl_features.graphicsPipelineLibrary = VK_TRUE;
+			*chain = &gpl_features;
+			chain = &gpl_features.pNext;
+			extensions[extension_count++] = VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME;
+			extensions[extension_count++] = VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME;
+			vk.has_gpl = 1;
+			vk.gpl_independent_interp = gpl_props.graphicsPipelineLibraryIndependentInterpolationDecoration != 0;
+		}
+	}
 #endif
 	/* (display.temporal_aa "dlss": the device's extensions NGX asks for, and
 	buffer addresses, which it uses; nothing of it without its module) */
 	if (dlss)
 	{
 		extension_count = xgpu_vulkan_dlss_device_extensions(vk.instance, vk.physical, vkGetInstanceProcAddr, extensions,
-			extension_count, 48, device_has_extension);
+			extension_count, 64, device_has_extension);
 		if (!vk.capabilities.ray_queries && available12.bufferDeviceAddress)
 		{
 			memset(&addresses, 0, sizeof(addresses));
@@ -2345,6 +2389,8 @@ static int device_make(const struct xgpu_vulkan_options *options)
 #endif
 #undef LOAD
 	pipeline_stats_load();
+	if (vk.has_gpl)
+		host_logf(HOST_LOG_INFO, "vulkan: graphics pipeline library (VK_EXT_graphics_pipeline_library) active (fast-linking)");
 	vk.push_textures = push_descriptors && vkCmdPushDescriptorSetKHR != NULL;
 	vk.prefer_wave32 = 0;
 	if (vk.properties.vendorID == 0x1002u && vk.properties.apiVersion >= VK_API_VERSION_1_3 &&
@@ -3737,6 +3783,17 @@ void xgpu_vulkan_shutdown(void)
 	xgpu_vulkan_pacing_stop();
 	xgpu_vulkan_pipeline_cache_save();
 	pipeline_cache_save_stop();
+	if (vk.has_gpl && (vk.gpl_fast_links || vk.gpl_lto_links || vk.gpl_parts_built))
+	{
+		host_logf(HOST_LOG_INFO, "vulkan: GPL summary: %llu fast links (%.3f ms total, %.3f ms avg), "
+			"%llu LTO links, %llu parts built (vi=%llu pre=%llu fs=%llu fo=%llu)",
+			(unsigned long long)vk.gpl_fast_links, vk.gpl_fast_link_seconds * 1000.0,
+			vk.gpl_fast_links ? (vk.gpl_fast_link_seconds * 1000.0) / (double)vk.gpl_fast_links : 0.0,
+			(unsigned long long)vk.gpl_lto_links, (unsigned long long)vk.gpl_parts_built,
+			(unsigned long long)vk.gpl_part_counts[0], (unsigned long long)vk.gpl_part_counts[1],
+			(unsigned long long)vk.gpl_part_counts[2], (unsigned long long)vk.gpl_part_counts[3]);
+	}
+	gpl_destroy();
 	if (vk.pipeline_cache && vkDestroyPipelineCache)
 	{
 		vkDestroyPipelineCache(vk.device, vk.pipeline_cache, NULL);
@@ -3782,6 +3839,7 @@ void xgpu_vulkan_initialize_undo(void)
 		xgpu_vulkan_galaxy_destroy();
 		xgpu_vulkan_dlss_destroy();
 		pipeline_compiler_stop();
+		gpl_destroy();
 		if (vk.pipeline_cache && vkDestroyPipelineCache)
 		{
 			vkDestroyPipelineCache(vk.device, vk.pipeline_cache, NULL);
