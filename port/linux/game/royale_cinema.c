@@ -58,6 +58,8 @@ void platform_log(char const *format, ...);
 /* (Glassed's) the victory screen's big line when the fire took a lone
 squad, no one left (its words here alone) */
 #define CINEMA_NONE_LEFT_LINE L"THE FIRE TOOK EVERYTHING"
+/* (the window width in pixels that the line needs at 3x, with a margin) */
+#define CINEMA_NONE_LEFT_WIDTH 840.0f
 /* the letterbox's bars, each a share of the window's height, and their
 slide in and out */
 #define CINEMA_LETTERBOX 0.12f
@@ -879,10 +881,13 @@ static void cinema_draw_victory(
 		return;
 	}
 	/* (Glassed's lone squad taken by the fire: its line, as DEFEAT, and no
-	place or names) */
+	place or names; the line is long, so a narrow window draws it smaller
+	rather than cut it off) */
 	if (royale_round_none_left())
 	{
-		cinema_text(&bounds, large, 2, 3.0f, CINEMA_NONE_LEFT_LINE, 0.85f, 0.25f, 0.2f, fade);
+		real scale = MIN(3.0f, 3.0f * (real)(window.x1 - window.x0) / CINEMA_NONE_LEFT_WIDTH);
+
+		cinema_text(&bounds, large, 2, scale, CINEMA_NONE_LEFT_LINE, 0.85f, 0.25f, 0.2f, fade);
 		return;
 	}
 	if (won)

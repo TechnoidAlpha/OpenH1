@@ -1791,8 +1791,16 @@ static void royale_log_results(
 	if (royale.results_logged || royale.rules.phase < ROYALE_RULES_PHASE_RESULTS)
 		return;
 	royale.results_logged = TRUE;
-	platform_log("royale: results: squad %d wins after %ld ticks (%d squads)",
-		royale.rules.winner == 0xFF ? -1 : royale.rules.winner, royale.rules.match_time, royale.rules.squad_count);
+	if (royale_round_none_left())
+	{
+		platform_log("royale: results: no squad left, the fire took the last, after %ld ticks (%d squads)",
+			royale.rules.match_time, royale.rules.squad_count);
+	}
+	else
+	{
+		platform_log("royale: results: squad %d wins after %ld ticks (%d squads)",
+			royale.rules.winner == 0xFF ? -1 : royale.rules.winner, royale.rules.match_time, royale.rules.squad_count);
+	}
 	if (network_game_distributed_client())
 	{
 		platform_log("royale: client took %ld host states, its clock put right %ld times", royale.states_taken,
@@ -1961,6 +1969,14 @@ boolean royale_winners_label(
 				text[count - 1] = 0;
 			}
 		}
+		return TRUE;
+	}
+	/* (Glassed's lone squad taken by the fire: no one won, as its own
+	screens say) */
+	if (royale_active() && royale_round_none_left() && count >= 2)
+	{
+		usnprintf(text, count - 1, L"NO SQUAD LEFT");
+		text[count - 1] = 0;
 		return TRUE;
 	}
 	if (!royale_active() || squad == NONE || count < 2)
