@@ -84,12 +84,42 @@ KERNELS = [("lt_e1_vertex_spirv", "e1.vert", []),
 # and Track 4 Pillar #1B surface synth compute kernels lt2_surface_mip_toksvig.comp & lt2_surface_bake_human.comp;
 # built in as lt2_kernels[], which xgpu_vulkan_lt2_kernel looks up by its source's name)
 RT_SUFFIXES = (".rgen", ".rchit", ".rahit", ".rmiss")
+# Hybrid-only lighting compute shaders excluded from the default pure-PT build
+# (set HALO_BUILD_HYBRID=1 to include them). Kept in default PT builds:
+#   - lt2_bake_lamp_covers.comp, lt2_glow_measure.comp, lt2_bake_object_glow.comp,
+#     lt2_bake_glow_draw.comp (live PT emitter / glow measurement)
+#   - lt2_vis.comp, lt2_bake_near.comp (Photo Mode & HALO_PT_REFERENCE via lt2_pt.comp)
+HYBRID_ONLY_KERNELS = frozenset({
+    "lt2_bake.comp",
+    "lt2_bake_alpha.comp",
+    "lt2_bake_audit.comp",
+    "lt2_bake_clear.comp",
+    "lt2_bake_freeze.comp",
+    "lt2_bake_pack.comp",
+    "lt2_bake_power.comp",
+    "lt2_bake_smooth.comp",
+    "lt2_bake_stitch.comp",
+    "lt2_bake_unpack.comp",
+    "lt2_still.comp",
+    "lt2_direct.comp",
+    "lt2_direct_sun.comp",
+    "lt2_final.comp",
+    "lt2_movers.comp",
+    "lt2_movers_debug.comp",
+    "lt2_movers_shapes.comp",
+    "lt2_reflect_trace.comp",
+    "lt2_reflect_scales.comp",
+    "lt2_probes_fill.comp",
+})
+BUILD_HYBRID = os.environ.get("HALO_BUILD_HYBRID") == "1"
 SURFACE_SYNTH_LT2_KERNELS = (
     ("lt2_surface_mip_toksvig_comp_spirv", "lt2_surface_mip_toksvig.comp", []),
     ("lt2_surface_bake_human_comp_spirv", "lt2_surface_bake_human.comp", []),
 )
 LT2_KERNELS = [(f"{path.stem}_{path.suffix[1:]}_spirv", path.name, [])
-               for path in sorted(FOLDER.glob("lt2_*")) if path.suffix in (".frag", ".comp", ".vert", *RT_SUFFIXES)]
+               for path in sorted(FOLDER.glob("lt2_*"))
+               if path.suffix in (".frag", ".comp", ".vert", *RT_SUFFIXES)
+               and (BUILD_HYBRID or path.name not in HYBRID_ONLY_KERNELS)]
 for _synth_entry in SURFACE_SYNTH_LT2_KERNELS:
     if _synth_entry not in LT2_KERNELS:
         LT2_KERNELS.append(_synth_entry)

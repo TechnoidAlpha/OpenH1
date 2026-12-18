@@ -554,6 +554,7 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 			const char *env_fused_res = getenv("HALO_PT_FUSED_RESOLVE");
 			const char *env_restir_gi = getenv("HALO_PT_RESTIR_GI");
 			const char *env_restir_spec = getenv("HALO_PT_RESTIR_SPEC");
+			const char *env_lamp_bvh = getenv("HALO_PT_LAMP_BVH");
 			int fused_dec_on = (!env_fused_dec || !*env_fused_dec) ? prefer_wave32 :
 				(strcmp(env_fused_dec, "0") != 0);
 			int fused_resolve_on = !(env_fused_res && !strcmp(env_fused_res, "0"));
@@ -563,6 +564,7 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 			 * (xgpu_vulkan_lt2.c:4160, 4179); pure 1-spp STBN + SHaRC feeds compose_rr. */
 			int restir_active = restir_gi_or_spec && (!rr_capable || restir_explicit);
 			int sort_active = ray_sort && !ser_ready;
+			int lamp_bvh_on = !(env_lamp_bvh && !strcmp(env_lamp_bvh, "0"));
 
 			/* When DLSS-RR is active, defer non-RR variants to lazy on-demand
 			 * compilation so runtime DLSS-RR <-> SMAA toggles still work without
@@ -605,7 +607,10 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 					pt_prepare_specs(PT_K_WF_DI_FUSED_DECOUPLED, fused_dec_base, 24);
 			}
 			pt_prepare_one(PT_K_WF_DI_VIS);
-			pt_prepare_one(PT_K_LAMP_GRID);
+			/* World-space lamp grid is only dispatched when HALO_PT_LAMP_BVH=0 (fallback);
+			 * skip eager startup compile when Lamp BVH is enabled (default ON). */
+			if (!lamp_bvh_on)
+				pt_prepare_one(PT_K_LAMP_GRID);
 			/* When hardware SER is ready, bounce traversal and BSP/model shading run in
 			 * the SER RT pipeline; skip the heavy compute bounce fallback shaders. */
 			if (!ser_ready)
@@ -668,7 +673,18 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 	pt_prepare_specs(PT_K_LIGHTS_AIR, air_pt_specs, 8);
 	if (!sources_only)
 		pt_prepare_specs(PT_K_LIGHTS_AIR, air_hybrid_specs, 8);
-	pt_prepare_one(PT_K_SCALE_DOWN);
-	pt_prepare_one(PT_K_SCALE_SNAP);
+	/* Live wavefront PT at scale == 1 never dispatches scale_down / scale_snap;
+	 * skip eager startup compile unless HALO_LT2_SCALE > 1 or non-PT/non-wavefront mode
+	 * (lazy compilation still handles any runtime override). */
+	{
+		const char *scale_env = getenv("HALO_LT2_SCALE");
+		int scale_one = !scale_env || !*scale_env || atoi(scale_env) <= 1;
+
+		if (!(pt_on && wavefront && sources_only && scale_one))
+		{
+			pt_prepare_one(PT_K_SCALE_DOWN);
+			pt_prepare_one(PT_K_SCALE_SNAP);
+		}
+	}
 	pt_registry_prepare_glass();
 }

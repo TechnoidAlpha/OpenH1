@@ -97,6 +97,8 @@ def test_registry_base_names_exist_in_lt2_kernels():
         vulkan_lt_shaders.kernel_name(source, defines)
         for _, source, defines in vulkan_lt_shaders.LT2_KERNELS
     }
+    if not vulkan_lt_shaders.BUILD_HYBRID:
+        known |= vulkan_lt_shaders.HYBRID_ONLY_KERNELS
     entries = _parse_registry_entries()
     seen_ids = set()
     seen_names = set()
@@ -108,6 +110,28 @@ def test_registry_base_names_exist_in_lt2_kernels():
         assert entry["base_name"] in known, (
             f"{entry['id']} references unknown LT2 kernel {entry['base_name']!r}"
         )
+
+
+def test_hybrid_only_kernels_excluded_by_default():
+    assert len(vulkan_lt_shaders.HYBRID_ONLY_KERNELS) == 20
+    lt2_sources = {source for _, source, _ in vulkan_lt_shaders.LT2_KERNELS}
+    radv_sources = {source for _, source, _ in vulkan_lt_shaders.LT2_RADV_KERNELS}
+    # PT emitter/glow kernels and Photo/Reference PT kernels must always remain in LT2_KERNELS.
+    required_pt = {
+        "lt2_bake_lamp_covers.comp",
+        "lt2_glow_measure.comp",
+        "lt2_bake_object_glow.comp",
+        "lt2_bake_glow_draw.comp",
+        "lt2_vis.comp",
+        "lt2_bake_near.comp",
+    }
+    assert required_pt <= lt2_sources
+    assert not (required_pt & vulkan_lt_shaders.HYBRID_ONLY_KERNELS)
+    if not vulkan_lt_shaders.BUILD_HYBRID:
+        assert not (vulkan_lt_shaders.HYBRID_ONLY_KERNELS & lt2_sources)
+        assert not (vulkan_lt_shaders.HYBRID_ONLY_KERNELS & radv_sources)
+    else:
+        assert vulkan_lt_shaders.HYBRID_ONLY_KERNELS <= lt2_sources
 
 
 def test_registry_wave32_coverage():
@@ -252,10 +276,40 @@ def test_pt_registry_c89_compile_and_runtime(tmp_path):
             return 0;
         }}
 
-        int main(void)
+        int main(int argc, char **argv)
         {{
             char buf[128];
             const char *k;
+            const char *mode = argc > 1 ? argv[1] : "default";
+
+            if (!strcmp(mode, "live_pt_default"))
+            {{
+                prepared_count = 0;
+                pt_registry_prepare(1, 1, 1, 1, 1, 0, 1, 1, 1, 1);
+                assert(!has_key("lt2_final.comp"));
+                assert(!has_key("lt2_scale_down.comp"));
+                assert(!has_key("lt2_scale_snap.comp"));
+                assert(!has_key("lt2_pt_lamp_grid.comp"));
+                return 0;
+            }}
+            if (!strcmp(mode, "live_pt_lamp_bvh_off"))
+            {{
+                prepared_count = 0;
+                pt_registry_prepare(1, 1, 1, 1, 1, 0, 1, 1, 1, 1);
+                assert(has_key("lt2_pt_lamp_grid.comp"));
+                assert(!has_key("lt2_scale_down.comp"));
+                assert(!has_key("lt2_scale_snap.comp"));
+                return 0;
+            }}
+            if (!strcmp(mode, "live_pt_scale2"))
+            {{
+                prepared_count = 0;
+                pt_registry_prepare(1, 1, 1, 1, 1, 0, 1, 1, 1, 1);
+                assert(!has_key("lt2_pt_lamp_grid.comp"));
+                assert(has_key("lt2_scale_down.comp"));
+                assert(has_key("lt2_scale_snap.comp"));
+                return 0;
+            }}
 
             /* Wave32 checks */
             assert(pt_kernel_wants_wave32("lt2_pt_wf_di_unified.comp") == 1);
@@ -314,6 +368,9 @@ def test_pt_registry_c89_compile_and_runtime(tmp_path):
             assert(has_key("lt2_reflect_cube_mean.comp"));
             assert(has_key("lt2_lights_air.comp@0"));
             assert(has_key("lt2_lights_air.comp@f"));
+            assert(has_key("lt2_scale_down.comp"));
+            assert(has_key("lt2_scale_snap.comp"));
+            assert(!has_key("lt2_pt_lamp_grid.comp"));
             return 0;
         }}
         """,
@@ -336,4 +393,20 @@ def test_pt_registry_c89_compile_and_runtime(tmp_path):
         ],
         check=True,
     )
-    subprocess.run([str(binary)], check=True)
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("HALO_LT2_SCALE", "HALO_PT_LAMP_BVH")
+    }
+    subprocess.run([str(binary)], env=clean_env, check=True)
+    subprocess.run([str(binary), "live_pt_default"], env=clean_env, check=True)
+    subprocess.run(
+        [str(binary), "live_pt_lamp_bvh_off"],
+        env={**clean_env, "HALO_PT_LAMP_BVH": "0"},
+        check=True,
+    )
+    subprocess.run(
+        [str(binary), "live_pt_scale2"],
+        env={**clean_env, "HALO_LT2_SCALE": "2"},
+        check=True,
+    )
