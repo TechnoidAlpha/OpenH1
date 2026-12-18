@@ -10,6 +10,7 @@ Track 4 — Unified GPU PBR Surface Derivation Layer:
 */
 
 #include "xgpu_vulkan_surface_synth.h"
+#include "xgpu_vulkan_asset_manifest.h"
 #include "xgpu_vulkan_rt.h"
 #include "xgpu_vulkan_lt.h"
 #include "xgpu_vulkan_lt2.h"
@@ -54,148 +55,20 @@ Track 4 — Unified GPU PBR Surface Derivation Layer:
 	F(vkCmdDispatch) \
 	F(vkCmdPipelineBarrier)
 
-struct surface_recipe_desc
-{
-	const char *material_name;
-	uint32_t recipe_id;
-	uint32_t bake_width;
-	uint32_t bake_height;
-	uint32_t expected_src_w; /* 0 = any <= max_src_dim */
-	uint32_t expected_src_h;
-	uint32_t max_src_dim;    /* protects custom high-res mod packs when expected == 0 */
-	int needs_edge_mask;
-};
+/* Compile-time contract checks against the unified asset study manifest. */
+_Static_assert(XGPU_ASSET_BAKE_MANIFEST_COUNT == 24u,
+	"expected 24 FP weapon/hand bake recipes in xgpu_vulkan_asset_manifest.h");
+_Static_assert(XGPU_ASSET_HUMAN_PROFILE_MANIFEST_COUNT == 8u,
+	"expected 8 Human UV-chart bake profiles in xgpu_vulkan_asset_manifest.h");
+_Static_assert(XGPU_ASSET_HUMAN_PROFILE_MAX_ID < SURFACE_HUMAN_PROFILES_MAX,
+	"SURFACE_HUMAN_PROFILES_MAX must accommodate all human profiles");
+_Static_assert(
+	(XGPU_ASSET_BAKE_MANIFEST_COUNT + XGPU_ASSET_HUMAN_PROFILE_MANIFEST_COUNT) *
+		XGPU_ASSET_TRACK4_SLOTS_PER_BAKE <= XGPU_ASSET_TRACK4_BINDLESS_BUDGET,
+	"Track 4 baked normal+ORM slots must fit within the 384-slot host bindless budget");
 
-/* Data-driven recipe table (matched case-insensitively across '/' and '\\'). */
-static const struct surface_recipe_desc surface_recipes[] = {
-	{
-		"characters/cyborg/fp/shaders/armor hands",
-		XGPU_SURFACE_SYNTH_CYBORG_ARMOR_HANDS,
-		2048u, 2048u, 512u, 512u, 512u, 0
-	},
-	{
-		"characters/cyborg/fp/shaders/cyborg hands",
-		XGPU_SURFACE_SYNTH_CYBORG_ARMOR_HANDS,
-		2048u, 2048u, 512u, 512u, 512u, 0
-	},
-	{
-		"characters/cyborg/fp/shaders/rubber hands",
-		XGPU_SURFACE_SYNTH_CYBORG_RUBBER_HANDS,
-		2048u, 2048u, 512u, 512u, 512u, 0
-	},
-	{
-		"weapons/assault rifle/fp/shaders/gun",
-		XGPU_SURFACE_SYNTH_AR_GUN,
-		2048u, 2048u, 512u, 512u, 512u, 1
-	},
-	{
-		"weapons/assault rifle/fp/shaders/grip",
-		XGPU_SURFACE_SYNTH_AR_GRIP,
-		2048u, 2048u, 512u, 512u, 512u, 1
-	},
-	{
-		"weapons/assault rifle/fp/shaders/display",
-		XGPU_SURFACE_SYNTH_AR_DISPLAY,
-		1024u, 1024u, 0u, 0u, 512u, 0
-	},
-	/* M6D Pistol (UNSC) */
-	{
-		"weapons/pistol/fp/shaders/silver",
-		XGPU_SURFACE_SYNTH_PISTOL_SILVER,
-		2048u, 2048u, 512u, 512u, 512u, 1
-	},
-	{
-		"weapons/pistol/fp/shaders/black",
-		XGPU_SURFACE_SYNTH_PISTOL_BLACK,
-		2048u, 2048u, 512u, 512u, 512u, 1
-	},
-	/* M90 Shotgun (UNSC) */
-	{
-		"weapons/shotgun/shaders/shotgun gun",
-		XGPU_SURFACE_SYNTH_SHOTGUN_GUN,
-		2048u, 2048u, 512u, 512u, 512u, 1
-	},
-	{
-		"weapons/shotgun/shaders/shotgun shell",
-		XGPU_SURFACE_SYNTH_SHOTGUN_SHELL,
-		1024u, 512u, 0u, 0u, 512u, 0
-	},
-	/* S2 AM Sniper Rifle (UNSC) */
-	{
-		"weapons/sniper rifle/shaders/sniper rifle metal",
-		XGPU_SURFACE_SYNTH_SNIPER_METAL,
-		2048u, 2048u, 512u, 512u, 512u, 1
-	},
-	{
-		"weapons/sniper rifle/shaders/sniper rifle grip",
-		XGPU_SURFACE_SYNTH_SNIPER_GRIP,
-		2048u, 2048u, 512u, 512u, 512u, 1
-	},
-	/* M19 Rocket Launcher (UNSC) */
-	{
-		"weapons/rocket launcher/shaders/rocket launcher tubes",
-		XGPU_SURFACE_SYNTH_ROCKET_TUBES,
-		2048u, 2048u, 512u, 512u, 512u, 1
-	},
-	{
-		"weapons/rocket launcher/shaders/rocket launcher body",
-		XGPU_SURFACE_SYNTH_ROCKET_BODY,
-		2048u, 2048u, 512u, 512u, 512u, 1
-	},
-	{
-		"weapons/rocket launcher/shaders/rocket launcher grip",
-		XGPU_SURFACE_SYNTH_ROCKET_GRIP,
-		2048u, 2048u, 512u, 512u, 512u, 1
-	},
-	/* Covenant Plasma Rifle */
-	{
-		"weapons/plasma rifle/fp/shaders/gun",
-		XGPU_SURFACE_SYNTH_COVENANT_CARAPACE,
-		2048u, 2048u, 512u, 512u, 512u, 1
-	},
-	{
-		"weapons/plasma rifle/fp/shaders/dull",
-		XGPU_SURFACE_SYNTH_COVENANT_ALLOY,
-		2048u, 2048u, 512u, 512u, 512u, 1
-	},
-	{
-		"weapons/plasma rifle/fp/shaders/amber",
-		XGPU_SURFACE_SYNTH_COVENANT_ALLOY,
-		2048u, 2048u, 512u, 512u, 512u, 1
-	},
-	{
-		"weapons/plasma rifle/fp/shaders/luminous",
-		XGPU_SURFACE_SYNTH_COVENANT_LUMINOUS,
-		1024u, 1024u, 512u, 512u, 512u, 0
-	},
-	/* Covenant Plasma Pistol */
-	{
-		"weapons/plasma pistol/shaders/pp shiney",
-		XGPU_SURFACE_SYNTH_COVENANT_CARAPACE,
-		2048u, 2048u, 512u, 512u, 512u, 1
-	},
-	{
-		"weapons/plasma pistol/shaders/pp dull",
-		XGPU_SURFACE_SYNTH_COVENANT_ALLOY,
-		2048u, 2048u, 512u, 512u, 512u, 1
-	},
-	{
-		"weapons/plasma pistol/shaders/pp luminous",
-		XGPU_SURFACE_SYNTH_COVENANT_LUMINOUS,
-		1024u, 1024u, 512u, 512u, 512u, 0
-	},
-	/* Covenant Needler */
-	{
-		"weapons/needler/shaders/needler gun",
-		XGPU_SURFACE_SYNTH_COVENANT_CARAPACE,
-		2048u, 2048u, 512u, 512u, 512u, 1
-	},
-	{
-		"weapons/needler/shaders/needler dull",
-		XGPU_SURFACE_SYNTH_COVENANT_ALLOY,
-		2048u, 2048u, 512u, 512u, 512u, 1
-	},
-};
+/* Single source of truth for FP weapon/hand bake recipes (xgpu_vulkan_asset_manifest.h). */
+#define surface_recipes xgpu_asset_bake_manifest
 
 struct surface_cache_entry
 {
@@ -793,13 +666,13 @@ static int path_equal_folded(const char *a, const char *b)
 	return *a == '\0' && *b == '\0';
 }
 
-static const struct surface_recipe_desc *recipe_find(const char *material_name)
+static const struct xgpu_asset_bake_entry *recipe_find(const char *material_name)
 {
-	size_t i;
+	uint32_t i;
 
 	if (!material_name || !material_name[0])
 		return NULL;
-	for (i = 0; i < sizeof(surface_recipes) / sizeof(surface_recipes[0]); i++)
+	for (i = 0u; i < XGPU_ASSET_BAKE_MANIFEST_COUNT; i++)
 	{
 		if (path_equal_folded(material_name, surface_recipes[i].material_name))
 			return &surface_recipes[i];
@@ -825,7 +698,7 @@ static int surface_image_is_real_map(const struct xgpu_vulkan_image *img)
 	return 1;
 }
 
-static int recipe_matches_src_desc(const struct surface_recipe_desc *recipe,
+static int recipe_matches_src_desc(const struct xgpu_asset_bake_entry *recipe,
 	const struct xgpu_vulkan_image_description *src_desc)
 {
 	if (!recipe || !src_desc || src_desc->type != XGPU_VULKAN_IMAGE_2D)
@@ -892,20 +765,15 @@ static struct surface_cache_entry *surface_synth_cache_find(uint32_t recipe_id,
 
 static int human_profile_bakeable(uint32_t prof)
 {
-	return prof == XGPU_SCENERY_HUMAN_MARINE_HELMET ||
-		prof == XGPU_SCENERY_HUMAN_MARINE_ARMS ||
-		prof == XGPU_SCENERY_HUMAN_MARINE_LEGS ||
-		prof == XGPU_SCENERY_HUMAN_MARINE_TORSO ||
-		prof == XGPU_SCENERY_HUMAN_FIELD_BODY ||
-		prof == XGPU_SCENERY_HUMAN_FIELD_HAT ||
-		prof == XGPU_SCENERY_HUMAN_CREW_BODY ||
-		prof == XGPU_SCENERY_HUMAN_PILOT_BODY;
+	return xgpu_asset_manifest_find_human_profile(prof) != NULL;
 }
 
 static int surface_synth_bake_human_profile(uint32_t prof,
 	struct xgpu_vulkan_image *src_base, struct xgpu_vulkan_image *src_multi,
 	struct surface_human_entry *out_entry)
 {
+	const struct xgpu_asset_human_profile_entry *profile_desc = xgpu_asset_manifest_find_human_profile(prof);
+	uint32_t bake_size;
 	struct xgpu_vulkan_image_description idesc;
 	struct xgpu_vulkan_image *normal_img = NULL, *orm_img = NULL;
 	VkImageView nview = VK_NULL_HANDLE, oview = VK_NULL_HANDLE;
@@ -924,16 +792,18 @@ static int surface_synth_bake_human_profile(uint32_t prof,
 	uint16_t norm_slot, orm_slot;
 	uint32_t k;
 
-	if (!src_base || !out_entry || !surface_synth_ready() ||
+	if (!profile_desc || !xgpu_asset_is_power_of_two(profile_desc->bake_size) ||
+		!src_base || !out_entry || !surface_synth_ready() ||
 		!surface_synth_compute_ready() || synth.human_pipeline == VK_NULL_HANDLE)
 		return 0;
 
+	bake_size = profile_desc->bake_size;
 	memset(&idesc, 0, sizeof(idesc));
 	idesc.type = XGPU_VULKAN_IMAGE_2D;
 	idesc.format = XGPU_VULKAN_FORMAT_RGBA16F;
 	idesc.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_COMPUTE;
-	idesc.width = XGPU_SURFACE_SYNTH_HUMAN_BAKE_SIZE;
-	idesc.height = XGPU_SURFACE_SYNTH_HUMAN_BAKE_SIZE;
+	idesc.width = bake_size;
+	idesc.height = bake_size;
 	idesc.depth_or_layers = 1u;
 	idesc.levels = mip_count(idesc.width, idesc.height);
 	normal_img = xgpu_vulkan_image_create(&idesc);
@@ -1004,8 +874,8 @@ static int surface_synth_bake_human_profile(uint32_t prof,
 	cmd = xgpu_vulkan_outside_begin(reads, 2u, writtens, 2u);
 	xgpu_vulkan_outside_kernel(NULL);
 
-	params[0] = XGPU_SURFACE_SYNTH_HUMAN_BAKE_SIZE;
-	params[1] = XGPU_SURFACE_SYNTH_HUMAN_BAKE_SIZE;
+	params[0] = bake_size;
+	params[1] = bake_size;
 	params[2] = prof;
 	params[3] = src_multi ? 1u : 0u;
 	synth.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, synth.human_pipeline);
@@ -1024,7 +894,13 @@ static int surface_synth_bake_human_profile(uint32_t prof,
 	oview = VK_NULL_HANDLE;
 
 	/* Filter all mip levels 1..10 with Toksvig normal-variance roughness broadening. */
-	surface_synth_generate_mips(normal_img, orm_img);
+	if (profile_desc->toksvig_mips)
+		surface_synth_generate_mips(normal_img, orm_img);
+	else
+	{
+		xgpu_vulkan_image_make_levels(normal_img, 1);
+		xgpu_vulkan_image_make_levels(orm_img, 1);
+	}
 
 	norm_slot = xgpu_vulkan_rt_register_host_image(normal_img, XGPU_VULKAN_RT_HOST_TEX_NORMAL);
 	orm_slot = norm_slot ? xgpu_vulkan_rt_register_host_image(orm_img, XGPU_VULKAN_RT_HOST_TEX_MASK) : 0u;
@@ -1740,7 +1616,7 @@ static struct xgpu_vulkan_image *surface_synth_build_edge_mask(const struct xgpu
 }
 
 static struct surface_cache_entry *surface_synth_bake_entry(
-	const struct surface_recipe_desc *recipe,
+	const struct xgpu_asset_bake_entry *recipe,
 	const struct xgpu_vulkan_image_description *src_desc,
 	const struct xgpu_vulkan_texture *stage0,
 	const struct xgpu_vulkan_texture *stage1,
@@ -1856,7 +1732,13 @@ static struct surface_cache_entry *surface_synth_bake_entry(
 	xgpu_vulkan_set_extra_targets(NULL, 0, NULL);
 	if (unbind_targets_after)
 		xgpu_vulkan_set_target_views(NULL, NULL, 0, 1);
-	surface_synth_generate_mips(normal_img, orm_img);
+	if (recipe->toksvig_mips)
+		surface_synth_generate_mips(normal_img, orm_img);
+	else
+	{
+		xgpu_vulkan_image_make_levels(normal_img, 1);
+		xgpu_vulkan_image_make_levels(orm_img, 1);
+	}
 
 	/* Temporary edge mask is safely garbage-collected by xgpu_vulkan_image_destroy after GPU completes. */
 	if (edge_mask_img)
@@ -1925,7 +1807,7 @@ static void surface_synth_bake_weapons_frame(void)
 
 	for (mat_id = 0u; mat_id < PBR_MATERIALS_MAX; mat_id++)
 	{
-		const struct surface_recipe_desc *recipe;
+		const struct xgpu_asset_bake_entry *recipe;
 		struct xgpu_vulkan_image *src_base, *src_detail, *src_multi, *src_multi_real;
 		const struct xgpu_vulkan_image_description *sdesc, *ddesc;
 		const struct xgpu_vulkan_image *src2;
@@ -2035,7 +1917,7 @@ int xgpu_vulkan_surface_synth_resolve(const char *material_name,
 	void (*before_bake)(void),
 	struct xgpu_surface_synth_result *out)
 {
-	const struct surface_recipe_desc *recipe;
+	const struct xgpu_asset_bake_entry *recipe;
 	const struct xgpu_vulkan_image_description *src_desc;
 	const struct xgpu_vulkan_image *src0, *src2;
 	const struct xgpu_vulkan_texture *stage2_real;

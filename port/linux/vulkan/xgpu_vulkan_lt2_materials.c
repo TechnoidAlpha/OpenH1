@@ -32,6 +32,7 @@ aside.
 #include "xgpu_pbr_material_abi.h"
 #include "xgpu_vulkan_scenery.h"
 #include "xgpu_vulkan_surface_synth.h"
+#include "xgpu_vulkan_asset_manifest.h"
 #include "xgpu_vulkan_rt.h"
 #include "host.h"
 
@@ -43,6 +44,43 @@ aside.
 #include <sys/mman.h>
 
 #include "xgpu_vulkan_lt2_materials_table.inc"
+
+/* Compile-time consistency checks between xgpu_vulkan_scenery.h, xgpu_pbr_material_abi.h,
+ * and the unified Astra asset study manifest (xgpu_vulkan_asset_manifest.h). */
+_Static_assert(XGPU_ASSET_FAMILY_MAX == XGPU_SCENERY_FAMILY_HUMAN,
+	"XGPU_ASSET_FAMILY_MAX must track the highest XGPU_SCENERY_FAMILY_* ID");
+_Static_assert(XGPU_ASSET_FAMILY_MAX <= PBR_HDR_ASTRA_FAM_MASK,
+	"All Astra scenery family IDs must fit in PbrMaterial header astra_fam (8 bits)");
+_Static_assert(XGPU_ASSET_HUMAN_PROFILE_MAX_ID <= PBR_HDR_ASTRA_PROF_MASK,
+	"All Astra human profile IDs must fit in PbrMaterial header astra_prof (8 bits)");
+_Static_assert(XGPU_SCENERY_FAMILY_FRAG_GRENADE == XGPU_ASSET_MANIFEST_FAM_FRAG_GRENADE &&
+	XGPU_SCENERY_FAMILY_WARTHOG == XGPU_ASSET_MANIFEST_FAM_WARTHOG &&
+	XGPU_SCENERY_FAMILY_PELICAN == XGPU_ASSET_MANIFEST_FAM_PELICAN &&
+	XGPU_SCENERY_FAMILY_SCORPION == XGPU_ASSET_MANIFEST_FAM_SCORPION &&
+	XGPU_SCENERY_FAMILY_JACKAL == XGPU_ASSET_MANIFEST_FAM_JACKAL &&
+	XGPU_SCENERY_FAMILY_COV_SCENERY == XGPU_ASSET_MANIFEST_FAM_COV_SCENERY &&
+	XGPU_SCENERY_FAMILY_GHOST == XGPU_ASSET_MANIFEST_FAM_GHOST &&
+	XGPU_SCENERY_FAMILY_PICKUPS == XGPU_ASSET_MANIFEST_FAM_PICKUPS &&
+	XGPU_SCENERY_FAMILY_BANSHEE == XGPU_ASSET_MANIFEST_FAM_BANSHEE &&
+	XGPU_SCENERY_FAMILY_WRAITH == XGPU_ASSET_MANIFEST_FAM_WRAITH &&
+	XGPU_SCENERY_FAMILY_SHADE == XGPU_ASSET_MANIFEST_FAM_SHADE &&
+	XGPU_SCENERY_FAMILY_HUMAN == XGPU_ASSET_MANIFEST_FAM_HUMAN,
+	"Scenery family IDs in xgpu_vulkan_scenery.h must match xgpu_vulkan_asset_manifest.h");
+_Static_assert(XGPU_SCENERY_HUMAN_MARINE_HELMET == XGPU_ASSET_MANIFEST_HUMAN_PROF_MARINE_HELMET &&
+	XGPU_SCENERY_HUMAN_MARINE_ARMS == XGPU_ASSET_MANIFEST_HUMAN_PROF_MARINE_ARMS &&
+	XGPU_SCENERY_HUMAN_MARINE_LEGS == XGPU_ASSET_MANIFEST_HUMAN_PROF_MARINE_LEGS &&
+	XGPU_SCENERY_HUMAN_MARINE_TORSO == XGPU_ASSET_MANIFEST_HUMAN_PROF_MARINE_TORSO &&
+	XGPU_SCENERY_HUMAN_FIELD_BODY == XGPU_ASSET_MANIFEST_HUMAN_PROF_FIELD_BODY &&
+	XGPU_SCENERY_HUMAN_FIELD_HAT == XGPU_ASSET_MANIFEST_HUMAN_PROF_FIELD_HAT &&
+	XGPU_SCENERY_HUMAN_CREW_BODY == XGPU_ASSET_MANIFEST_HUMAN_PROF_CREW_BODY &&
+	XGPU_SCENERY_HUMAN_PILOT_BODY == XGPU_ASSET_MANIFEST_HUMAN_PROF_PILOT_BODY,
+	"Human UV-chart profile IDs in xgpu_vulkan_scenery.h must match xgpu_vulkan_asset_manifest.h");
+_Static_assert(XGPU_ASSET_STUDY_MANIFEST_COUNT == 15u,
+	"expected 15 integrated Astra studies in xgpu_vulkan_asset_manifest.h");
+_Static_assert(
+	(XGPU_ASSET_BAKE_MANIFEST_COUNT + XGPU_ASSET_HUMAN_PROFILE_MANIFEST_COUNT) *
+		XGPU_ASSET_TRACK4_SLOTS_PER_BAKE <= XGPU_ASSET_TRACK4_BINDLESS_BUDGET,
+	"Unified asset manifest Track 4 slots must fit within the 384-slot host bindless budget");
 
 /* AN OBJECT'S GLOW'S LIGHT (glow_light, host side: lane D's objects' glows,
 xgpu_vulkan_lt2_lights.c, and the bake's still objects'): its emitted
@@ -1491,6 +1529,89 @@ static void materials_sync_pbr(void)
 	}
 }
 
+/* One-time runtime consistency check of the declarative Astra asset study manifest
+ * (xgpu_vulkan_asset_manifest.h) against docs/asset-handoff-spec.md invariants. */
+static void materials_validate_asset_manifest_once(void)
+{
+	static int validated = 0;
+	uint32_t i, study_reserved_slots = 0u, total_bake_slots;
+	uint32_t warnings = 0u;
+
+	if (validated)
+		return;
+	validated = 1;
+
+	for (i = 0u; i < XGPU_ASSET_STUDY_MANIFEST_COUNT; i++)
+	{
+		const struct xgpu_asset_study_manifest *st = &xgpu_asset_study_manifest[i];
+		uint32_t expected_bucket = xgpu_asset_manifest_family_bucket(st->scenery_family);
+
+		if (st->scenery_family == XGPU_SCENERY_FAMILY_NONE || st->scenery_family > XGPU_ASSET_FAMILY_MAX ||
+			st->shade_bucket != expected_bucket || st->bake_mode >= (uint32_t)XGPU_ASSET_BAKE_MODE_COUNT)
+		{
+			host_logf(HOST_LOG_WARN,
+				"vulkan: asset manifest mismatch for study '%s' (family=%u bucket=%s expected=%s mode=%s)",
+				st->study_name ? st->study_name : "<null>", st->scenery_family,
+				xgpu_asset_manifest_bucket_name(st->shade_bucket),
+				xgpu_asset_manifest_bucket_name(expected_bucket),
+				xgpu_asset_manifest_bake_mode_name(st->bake_mode));
+			warnings++;
+		}
+		study_reserved_slots += st->bake_slots_reserved;
+	}
+	for (i = 0u; i < XGPU_ASSET_HUMAN_PROFILE_MANIFEST_COUNT; i++)
+	{
+		const struct xgpu_asset_human_profile_entry *hp = &xgpu_asset_human_profile_manifest[i];
+
+		if (hp->profile_id > XGPU_ASSET_HUMAN_PROFILE_MAX_ID ||
+			!xgpu_asset_is_power_of_two(hp->bake_size) || !hp->toksvig_mips)
+		{
+			host_logf(HOST_LOG_WARN,
+				"vulkan: asset manifest invalid human profile %u (%s, bake_size=%u, toksvig=%d)",
+				hp->profile_id, hp->study_name ? hp->study_name : "<null>",
+				hp->bake_size, hp->toksvig_mips);
+			warnings++;
+		}
+	}
+	for (i = 0u; i < XGPU_ASSET_BAKE_MANIFEST_COUNT; i++)
+	{
+		const struct xgpu_asset_bake_entry *be = &xgpu_asset_bake_manifest[i];
+
+		if (!be->material_name || !be->material_name[0] ||
+			be->recipe_id < XGPU_ASSET_RECIPE_ID_MIN || be->recipe_id > XGPU_ASSET_RECIPE_ID_MAX ||
+			!xgpu_asset_is_power_of_two(be->bake_width) || !xgpu_asset_is_power_of_two(be->bake_height) ||
+			!be->toksvig_mips)
+		{
+			host_logf(HOST_LOG_WARN,
+				"vulkan: asset manifest invalid bake entry %u (%s, recipe=%u, %ux%u, toksvig=%d)",
+				i, be->material_name ? be->material_name : "<null>",
+				be->recipe_id, be->bake_width, be->bake_height, be->toksvig_mips);
+			warnings++;
+		}
+	}
+	total_bake_slots = (XGPU_ASSET_BAKE_MANIFEST_COUNT + XGPU_ASSET_HUMAN_PROFILE_MANIFEST_COUNT) *
+		XGPU_ASSET_TRACK4_SLOTS_PER_BAKE;
+	if (study_reserved_slots != XGPU_ASSET_HUMAN_PROFILE_MANIFEST_COUNT * XGPU_ASSET_TRACK4_SLOTS_PER_BAKE ||
+		total_bake_slots > XGPU_ASSET_TRACK4_BINDLESS_BUDGET)
+	{
+		host_logf(HOST_LOG_WARN,
+			"vulkan: asset manifest Track 4 slot budget mismatch (study=%u total=%u budget=%u)",
+			study_reserved_slots, total_bake_slots, XGPU_ASSET_TRACK4_BINDLESS_BUDGET);
+		warnings++;
+	}
+	if (materials.logging && warnings == 0u)
+	{
+		const struct xgpu_asset_study_manifest *human_study =
+			xgpu_asset_manifest_find_study_by_family(XGPU_SCENERY_FAMILY_HUMAN);
+
+		host_logf(HOST_LOG_INFO,
+			"vulkan: asset manifest verified (%u studies, %u FP bakes, %u human profiles, %u/%u Track 4 slots, human=%s)",
+			XGPU_ASSET_STUDY_MANIFEST_COUNT, XGPU_ASSET_BAKE_MANIFEST_COUNT,
+			XGPU_ASSET_HUMAN_PROFILE_MANIFEST_COUNT, total_bake_slots, XGPU_ASSET_TRACK4_BINDLESS_BUDGET,
+			human_study ? xgpu_asset_manifest_bake_mode_name(human_study->bake_mode) : "none");
+	}
+}
+
 /* Overlay only optical fields, preserving lamp power and relief. The
 ordinary table stays in force for every unreviewed shader. The upper
 bits are available only on materials without an explicit specular tint. */
@@ -1612,6 +1733,7 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 	if (!record)
 		return;
 	materials_read();
+	materials_validate_asset_manifest_once();
 	/* (none: the map's names let go of, and their overrides) */
 	if (!record->count)
 	{
