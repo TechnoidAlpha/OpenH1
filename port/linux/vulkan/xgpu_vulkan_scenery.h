@@ -187,6 +187,12 @@ uint32_t xgpu_vulkan_scenery_detect_map_biome(const char *const *names, uint32_t
  * and zero start with levels/test/ or levels/ui/. */
 int xgpu_vulkan_scenery_is_campaign_map(const char *const *names, uint32_t count);
 
+/* Classify active map scope from loaded shader tag names:
+ *   1: retail campaign map (levels/{a10..d40}/, no levels/test/ or levels/ui/)
+ *   2: retail multiplayer map (levels/test/, no levels/ui/ or campaign prefixes)
+ *   0: UI / menu preview (levels/ui/) or unrecognized / custom map */
+int xgpu_vulkan_scenery_map_scope(const char *const *names, uint32_t count);
+
 /* Classify a single shader tag path given detected map_biome (0..4 or UINT32_MAX).
  * Returns XGPU_SCENERY_FAMILY_* (0..255) and writes full 8-bit profile (0..255) to *out_profile if non-NULL. */
 uint32_t xgpu_vulkan_scenery_classify_shader(const char *name, uint32_t map_biome, uint32_t *out_profile);

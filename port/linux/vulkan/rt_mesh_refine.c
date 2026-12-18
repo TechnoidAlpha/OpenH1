@@ -19,9 +19,14 @@ Architecture:
 
 #include "rt_mesh_refine.h"
 #include "rt_handoff_manifest.h"
+#if defined(HALO_VULKAN) || defined(RT_FP_RECIPES_LINKED)
+#include "rt_recipe_pistol_r42.h"
+#include "rt_recipe_sniper_r9.h"
+#endif
 
 #include <float.h>
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -65,6 +70,24 @@ static const struct rt_handoff_asset_record *rtm_handoff_find_by_tag(const char 
 	return NULL;
 }
 
+static const struct rt_handoff_asset_record *rtm_handoff_find_by_tag_variant(
+	const char *tag_path,
+	uint32_t variant)
+{
+	const struct rt_handoff_asset_record *any_match = NULL;
+	for (uint32_t i = 0u; i < RT_HANDOFF_BUILTIN_ASSET_COUNT; i++)
+	{
+		const struct rt_handoff_asset_record *a = &g_rt_handoff_builtin_assets[i];
+		if (!rtm_ho_eq_ci(a->tag_path, tag_path))
+			continue;
+		if (a->variant == variant)
+			return a;
+		if (a->variant == RT_HANDOFF_VARIANT_ANY && !any_match)
+			any_match = a;
+	}
+	return any_match;
+}
+
 static const struct rt_handoff_asset_record *rtm_handoff_find_by_recipe(uint32_t recipe_kind)
 {
 	if (recipe_kind == 0u) return NULL;
@@ -87,6 +110,13 @@ static const struct rt_handoff_asset_record *rtm_handoff_asset_at(uint32_t index
 static const struct rt_handoff_asset_record *rtm_handoff_find_by_tag(const char *tag_path)
 {
 	return rt_handoff_find_by_tag(tag_path);
+}
+
+static const struct rt_handoff_asset_record *rtm_handoff_find_by_tag_variant(
+	const char *tag_path,
+	uint32_t variant)
+{
+	return rt_handoff_find_by_tag_variant(tag_path, variant);
 }
 
 static const struct rt_handoff_asset_record *rtm_handoff_find_by_recipe(uint32_t recipe_kind)
@@ -5380,6 +5410,17 @@ void rt_refine_upgrade_free(struct rt_refine_upgrade *u)
 }
 
 static void rtm_pending_clear(void);
+static void rtm_fp_cache_reset(void);
+static int rtm_env_default_on(const char *name);
+
+static int rtm_chief_map_allowed(int map_scope)
+{
+	if (map_scope == 1)
+		return 1;
+	if (map_scope == 2)
+		return rtm_env_default_on("HALO_ACTOR_CHIEF_MP_R15");
+	return 0;
+}
 
 void rt_mesh_refine_reset(void)
 {
@@ -5389,6 +5430,7 @@ void rt_mesh_refine_reset(void)
 	chief_owned_part_free(&g_chief_cache.g2_visor);
 	chief_ctx_free(&g_chief_cache.ctx);
 	memset(&g_chief_cache, 0, sizeof(g_chief_cache));
+	rtm_fp_cache_reset();
 	rtm_pending_clear();
 }
 
@@ -5424,10 +5466,13 @@ static int chief_can_build_lod(int lod, int far_lod_on)
 	return 1;
 }
 
-static int chief_build_upgrade_for_lod(int lod, int far_lod_on, struct rt_refine_upgrade *out)
+static int chief_build_upgrade_for_lod(int lod, int far_lod_on, int map_scope, struct rt_refine_upgrade *out)
 {
 	const struct chief_lod_slot *sl = &g_chief_cache.slots[lod];
 	int target_tier = (lod == 3) ? (far_lod_on ? RT_CHIEF_TIER_FAR : RT_CHIEF_TIER_CROWD) : lod;
+	uint32_t variant = (map_scope == 2) ? RT_HANDOFF_VARIANT_MULTIPLAYER : RT_HANDOFF_VARIANT_CAMPAIGN;
+	const struct rt_handoff_asset_record *ha = rtm_handoff_find_by_tag_variant("characters/cyborg/cyborg", variant);
+	static const char *const k_tier_names[4] = { "near", "mid", "crowd", "far" };
 
 	struct rt_chief_source src;
 	memset(&src, 0, sizeof(src));
@@ -5455,8 +5500,9 @@ static int chief_build_upgrade_for_lod(int lod, int far_lod_on, struct rt_refine
 
 	out->mesh_id = sl->mesh_id;
 	out->recipe_id = RT_RECIPE_CHIEF_R15;
-	out->recipe_name = "chief_r15";
+	out->recipe_name = (map_scope == 2) ? "chief_mp_r15" : "chief_r15";
 	out->lod = lod;
+	out->node_index = -1;
 	out->skinned = 1;
 	out->needs_pilot_visor_glass_mat = 0;
 	out->old_tris = sl->old_tris;
@@ -5465,6 +5511,12 @@ static int chief_build_upgrade_for_lod(int lod, int far_lod_on, struct rt_refine
 	out->min_area_ratio = stats.min_area_ratio;
 	out->node_count = RT_CHIEF_NODE_COUNT;
 	memcpy(out->inverses, sl->inverses, sizeof(sl->inverses));
+	snprintf(out->refine_log, sizeof(out->refine_log),
+		"rt_refine: tag=characters/cyborg/cyborg variant=%s provider=chief_r15 v%u tier=%s match=1 batches=2 rigid_tris=0 skinned_tris=%u fallback=none",
+		(map_scope == 2) ? "multiplayer" : "campaign",
+		ha ? ha->recipe_version : 15u,
+		(target_tier >= 0 && target_tier < 4) ? k_tier_names[target_tier] : "near",
+		out->mesh.tcount);
 	return 1;
 }
 
@@ -5544,7 +5596,7 @@ static int chief_try_skinned(
 	*out_claimed = 1;
 	if (g_chief_cache.rejected_non_campaign)
 		return 0;
-	if (in->is_campaign_map == 0)
+	if (in->is_campaign_map >= 0 && !rtm_chief_map_allowed(in->is_campaign_map))
 	{
 		g_chief_cache.rejected_non_campaign = 1;
 		return 0;
@@ -5611,8 +5663,8 @@ static int chief_try_skinned(
 		}
 	}
 
-	/* If campaign map status isn't flushed yet (-1), defer until rt_mesh_refine_flush_pending() */
-	if (in->is_campaign_map != 1 || !g_chief_cache.ctx_ready)
+	/* If map scope isn't flushed yet (-1), defer until rt_mesh_refine_flush_pending() */
+	if (!rtm_chief_map_allowed(in->is_campaign_map) || !g_chief_cache.ctx_ready)
 		return 0;
 
 	int far_lod_on = rt_mesh_refine_chief_far_lod_enabled();
@@ -5621,7 +5673,7 @@ static int chief_try_skinned(
 	/* Upgrade current LOD if ready */
 	if (chief_can_build_lod(lod, far_lod_on))
 	{
-		if (chief_build_upgrade_for_lod(lod, far_lod_on, out_current))
+		if (chief_build_upgrade_for_lod(lod, far_lod_on, in->is_campaign_map, out_current))
 		{
 			sl->upgraded = 1;
 			*out_has_current = 1;
@@ -5638,7 +5690,7 @@ static int chief_try_skinned(
 		if (g_chief_cache.slots[k].seen && !g_chief_cache.slots[k].upgraded &&
 			chief_can_build_lod(k, far_lod_on))
 		{
-			if (chief_build_upgrade_for_lod(k, far_lod_on, &out_retro[rcnt]))
+			if (chief_build_upgrade_for_lod(k, far_lod_on, in->is_campaign_map, &out_retro[rcnt]))
 			{
 				g_chief_cache.slots[k].upgraded = 1;
 				rcnt++;
@@ -9861,7 +9913,11 @@ const struct rt_handoff_asset_record *rt_mesh_refine_handoff_for_recipe(int reci
 	if (!info) return NULL;
 	if (info->model_tag && info->model_tag[0])
 	{
-		const struct rt_handoff_asset_record *ha = rtm_handoff_find_by_tag(info->model_tag);
+		const struct rt_handoff_asset_record *ha = NULL;
+		if (rtm_recipe_is_fp_weapon(recipe_id))
+			ha = rtm_handoff_find_by_tag_variant(info->model_tag, RT_HANDOFF_VARIANT_FIRST_PERSON);
+		if (!ha)
+			ha = rtm_handoff_find_by_tag(info->model_tag);
 		if (ha) return ha;
 	}
 	return rtm_handoff_find_by_recipe((uint32_t)recipe_id);
@@ -10302,6 +10358,618 @@ struct rtm_subpart_entry
 	int      dst_opaque;
 };
 
+/* ---------- Native FP Pistol R42 (v42) & FP Sniper R9 (v9) Rigid-Node Providers ---------- */
+
+#if defined(HALO_VULKAN) || defined(RT_FP_RECIPES_LINKED)
+
+struct rtm_fp_node_fp
+{
+	int      node_index;
+	uint16_t part_id;
+	uint32_t tri_count;
+	uint8_t  canon_uv_sha256[32];
+};
+
+/* Exact retail bloodgulch.map per-node 3-corner-sorted UV SHA-256 fingerprints
+ * (winding- & strip-parity-invariant, matching world_rt.c per-node rigid split). */
+static const struct rtm_fp_node_fp k_pistol_r42_node_fps[] = {
+	/* Part 0: weapons/pistol/fp/shaders/silver (total 1156 tris across nodes 0,1,2,3,4,6) */
+	{ 0, 0u,  766u, { 0x09,0x05,0x7e,0x41,0xa9,0x9f,0x23,0x6f,0xab,0x0c,0xc7,0x32,0x6f,0x67,0xef,0xab,
+	                  0x2c,0xbd,0x22,0x7e,0x33,0xdc,0xf2,0xc8,0x2e,0xa3,0x6d,0x95,0xd7,0x24,0xf1,0x73 } },
+	{ 1, 0u,   30u, { 0x5d,0xfe,0x7c,0x3e,0x1d,0x8f,0xe3,0xb3,0xf3,0xee,0xbc,0x58,0x32,0xca,0x45,0x68,
+	                  0xdd,0x5e,0x8c,0xed,0xaa,0x0e,0x41,0x7c,0x5a,0xaf,0xf7,0x76,0x96,0x07,0xb0,0x48 } },
+	{ 2, 0u,  272u, { 0x55,0x1f,0x4b,0xd1,0x6a,0x9e,0x3e,0xa0,0xee,0xed,0x54,0xa0,0xed,0xb2,0xa8,0x30,
+	                  0xc1,0xf4,0x5b,0x4f,0x6f,0x08,0x9c,0xda,0xd5,0xfc,0xe8,0xd0,0xdd,0xa7,0x65,0x36 } },
+	{ 3, 0u,   30u, { 0xe4,0x6d,0xe5,0x63,0x06,0xf1,0x8f,0x75,0xb3,0x83,0x7c,0x75,0x82,0x85,0xf3,0x02,
+	                  0xf3,0x0e,0x97,0x5c,0x1d,0xf5,0x44,0xef,0x06,0x67,0xd2,0x09,0x4e,0x87,0x2b,0x1c } },
+	{ 4, 0u,   42u, { 0x0a,0xe1,0x9a,0x70,0x02,0x31,0xa8,0x7d,0xd3,0x91,0xaa,0x2b,0x51,0x53,0x08,0x48,
+	                  0x74,0x15,0x93,0x62,0xda,0x6b,0x45,0x85,0xa8,0xc9,0x03,0x54,0x64,0xa8,0x64,0x96 } },
+	{ 6, 0u,   16u, { 0x89,0x94,0x71,0xf4,0xf5,0xe2,0x53,0x3d,0x7b,0xf9,0x72,0x2b,0x01,0x5a,0xe0,0xbd,
+	                  0x0e,0xfb,0xf6,0x08,0x48,0x5d,0x9a,0x4f,0x59,0xd1,0xb7,0x8d,0xc2,0x65,0x2f,0x17 } },
+	/* Part 1: weapons/pistol/fp/shaders/black (total 276 tris across nodes 0,1,2) */
+	{ 0, 1u,   98u, { 0x03,0x7f,0x8f,0x56,0xa9,0xdc,0xcf,0x8a,0x70,0x70,0x1d,0xd9,0x53,0x02,0x64,0x46,
+	                  0xc1,0x9f,0x3b,0xbd,0x05,0x19,0x5d,0x01,0x20,0x86,0x52,0xbb,0xbe,0x1f,0xd1,0x7b } },
+	{ 1, 1u,   82u, { 0x65,0xa2,0x7b,0x59,0x47,0xff,0x0d,0x9f,0x1a,0x9a,0x5b,0x09,0x69,0x43,0x63,0x30,
+	                  0x09,0x01,0xa5,0x6d,0x08,0x03,0xe0,0x38,0x84,0xc2,0x6a,0xd9,0x01,0xdb,0x9c,0xd3 } },
+	{ 2, 1u,   96u, { 0xa1,0x29,0xde,0x4a,0x48,0x3f,0xa8,0xd3,0xec,0xf9,0xbf,0x99,0x49,0x9c,0x08,0x28,
+	                  0xe7,0x12,0xee,0xed,0x84,0x7c,0x3d,0x84,0x95,0x3a,0xde,0x87,0x7d,0x7f,0x81,0x34 } }
+};
+
+static const struct rtm_fp_node_fp k_sniper_r9_node_fps[] = {
+	/* Part 0: weapons/sniper rifle/shaders/sniper rifle metal (total 1965 tris across nodes 0..3) */
+	{ 0, 0u, 1644u, { 0x68,0xdb,0xc3,0x95,0x57,0x15,0x98,0x0e,0xff,0xbe,0xf5,0xe0,0xb3,0x0f,0x00,0xac,
+	                  0xf6,0x01,0x36,0xff,0x2d,0xf9,0xac,0xd0,0xf1,0xd4,0xeb,0x7a,0xcd,0x38,0x52,0x59 } },
+	{ 1, 0u,   89u, { 0x55,0x47,0x69,0xd5,0x39,0xfc,0x57,0x0a,0xaf,0x31,0x98,0x44,0x06,0x75,0xc6,0xf3,
+	                  0xb3,0x6d,0xed,0x05,0xcf,0x34,0xf2,0x14,0x69,0x9a,0x48,0xcf,0x04,0x50,0x0b,0x94 } },
+	{ 2, 0u,   86u, { 0xb6,0x40,0xb9,0x67,0x93,0x8a,0xa4,0x70,0xdd,0xed,0xf4,0x30,0x7d,0x6d,0xe7,0x51,
+	                  0x66,0x23,0x2b,0xff,0x75,0x91,0x45,0xd9,0x99,0x8d,0x3e,0x1b,0x6f,0x4b,0x50,0x9c } },
+	{ 3, 0u,  146u, { 0x92,0x07,0xd6,0xba,0x6f,0x4e,0x20,0x10,0x49,0x6e,0xbe,0x4a,0xb5,0xe3,0x26,0xc1,
+	                  0x35,0xf5,0x12,0xc7,0x12,0xb8,0xb6,0x23,0x7c,0x0a,0xb9,0x4d,0x0d,0xf8,0x83,0x44 } },
+	/* Part 1 (retail part 2): weapons/sniper rifle/shaders/sniper rifle grip (total 249 tris across nodes 0..1) */
+	{ 0, 1u,  182u, { 0x9d,0xd1,0xb1,0x66,0xbe,0xba,0xbe,0xed,0xad,0xc9,0x4f,0x1a,0xcc,0x76,0xf3,0x51,
+	                  0x42,0x0e,0xe8,0xa0,0xa5,0x6b,0x72,0x40,0xd9,0x56,0xf2,0x0e,0x59,0x3a,0x75,0x7c } },
+	{ 1, 1u,   67u, { 0xaf,0x06,0xe7,0x0b,0x4a,0x94,0x00,0x75,0xda,0x0d,0x7a,0xca,0x74,0xcc,0x25,0x35,
+	                  0xf6,0x79,0x53,0x34,0x7d,0x19,0x97,0x2a,0x8c,0x56,0x0a,0x47,0xb8,0x99,0x1f,0x31 } }
+};
+
+/* Exact retail whole-part canonical UV SHA-256 digests (from retail.json) */
+static const uint8_t k_pistol_whole_uv_sha256[2][32] = {
+	{ 0x38,0x43,0x46,0x09,0x32,0x5e,0x29,0x4c,0x53,0x3a,0xd8,0x7e,0x72,0xed,0x0c,0x9e,
+	  0x50,0x4d,0x69,0xd9,0x2f,0x58,0xd8,0x0d,0xc7,0xb6,0x18,0xd5,0x8d,0x42,0xf7,0x23 },
+	{ 0x5a,0xb4,0x14,0xcb,0x51,0x66,0x00,0x3b,0x48,0x5d,0x7d,0xd1,0x2b,0x0c,0x41,0x5f,
+	  0x8b,0xf6,0x27,0x5f,0xb2,0x62,0x5c,0x56,0x84,0x0f,0x01,0x84,0x85,0x80,0x8b,0x46 }
+};
+
+static const uint8_t k_sniper_whole_uv_sha256[2][32] = {
+	{ 0xfe,0x44,0x8f,0xe1,0x37,0x19,0xfd,0xeb,0x42,0x72,0xa3,0x53,0xf0,0x2f,0x6c,0x31,
+	  0x97,0x73,0xd0,0xb0,0x48,0xfb,0xcd,0x83,0x57,0x24,0x30,0x7e,0xe2,0x1c,0x8b,0x73 },
+	{ 0xcf,0xc2,0xff,0xdf,0xb9,0x5c,0xce,0xc0,0x41,0xac,0x3c,0xb8,0x0e,0x52,0x10,0xc6,
+	  0x8f,0x04,0xf2,0x90,0x8d,0x60,0x7f,0x2e,0xa7,0xdf,0x27,0x9c,0x87,0xb1,0xce,0x3b }
+};
+
+/* Exact retail runtime_default_inverse_matrix (3x4 row-major: [fwd, left, up, pos])
+ * mapping bind-space WU -> node-local WU matching world_rt_game.c:2514-2517. */
+static const float k_pistol_node_inv[7][3][4] = {
+	/* 0: frame gun */
+	{ {  1.0000000f,  0.0000000f,  0.0000000f,  0.0007260f },
+	  {  0.0000000f,  1.0000000f,  0.0000000f,  0.0000000f },
+	  {  0.0000000f,  0.0000000f,  1.0000000f,  0.0012760f } },
+	/* 1: frame magazine */
+	{ {  0.9832549f,  0.0000000f, -0.1822355f,  0.0004820f },
+	  {  0.0000000f,  1.0000000f,  0.0000000f,  0.0000000f },
+	  {  0.1822355f,  0.0000000f,  0.9832549f,  0.0013870f } },
+	/* 2: frame slide */
+	{ {  1.0000000f,  0.0000000f,  0.0000000f,  0.0143750f },
+	  {  0.0000000f,  1.0000000f,  0.0000000f,  0.0000000f },
+	  {  0.0000000f,  0.0000000f,  1.0000000f, -0.0273130f } },
+	/* 3: frame slide_release */
+	{ { -1.0000000f,  0.0000000f,  0.0000000f,  0.0036610f },
+	  {  0.0000000f,  0.0000000f,  1.0000000f, -0.0165910f },
+	  {  0.0000000f,  1.0000000f,  0.0000000f, -0.0054210f } },
+	/* 4: frame trigger */
+	{ {  1.0000000f,  0.0000000f,  0.0000000f, -0.0166750f },
+	  {  0.0000000f,  1.0000000f,  0.0000000f,  0.0028750f },
+	  {  0.0000000f,  0.0000000f,  1.0000000f, -0.0131560f } },
+	/* 5: frame bullet (never replaced; stays retail) */
+	{ {  0.0000000f, -1.0000000f,  0.0000000f,  0.0000000f },
+	  {  0.0000000f,  0.0000000f,  1.0000000f, -0.0287640f },
+	  { -1.0000000f,  0.0000000f,  0.0000000f,  0.0158010f } },
+	/* 6: frame chamber_button */
+	{ {  1.0000000f,  0.0000000f,  0.0000000f,  0.0284120f },
+	  {  0.0000000f,  1.0000000f,  0.0000000f,  0.0000000f },
+	  {  0.0000000f,  0.0000000f,  1.0000000f, -0.0258070f } }
+};
+
+static const float k_sniper_node_inv[4][3][4] = {
+	/* 0: frame gun */
+	{ { 1.0f, 0.0f, 0.0f, -0.0557400f },
+	  { 0.0f, 1.0f, 0.0f,  0.0000000f },
+	  { 0.0f, 0.0f, 1.0f, -0.0372400f } },
+	/* 1: frame magazine */
+	{ { 1.0f, 0.0f, 0.0f, -0.0636860f },
+	  { 0.0f, 1.0f, 0.0f,  0.0000000f },
+	  { 0.0f, 0.0f, 1.0f,  0.0151260f } },
+	/* 2: frame ophandle */
+	{ { 1.0f, 0.0f, 0.0f, -0.0345240f },
+	  { 0.0f, 1.0f, 0.0f, -0.0128580f },
+	  { 0.0f, 0.0f, 1.0f, -0.0423020f } },
+	/* 3: frame bullet */
+	{ { 1.0f, 0.0f, 0.0f, -0.0612270f },
+	  { 0.0f, 1.0f, 0.0f,  0.0000000f },
+	  { 0.0f, 0.0f, 1.0f, -0.0262140f } }
+};
+
+static struct
+{
+	int                           pistol_tried;
+	int                           pistol_ok;
+	int                           pistol_quality;
+	struct rt_refine_mesh         pistol_mesh;
+	struct rt_recipe_surface_meta pistol_meta;
+	struct rt_pistol_r42_result   pistol_res;
+
+	int                           sniper_tried;
+	int                           sniper_ok;
+	int                           sniper_quality;
+	struct rt_refine_mesh         sniper_mesh;
+	struct rt_recipe_surface_meta sniper_meta;
+	struct rt_sniper_r9_result    sniper_res;
+} g_fp_cache;
+
+static void rtm_fp_cache_reset(void)
+{
+	rt_refine_mesh_free(&g_fp_cache.pistol_mesh);
+	rt_recipe_surface_meta_free(&g_fp_cache.pistol_meta);
+	rt_refine_mesh_free(&g_fp_cache.sniper_mesh);
+	rt_recipe_surface_meta_free(&g_fp_cache.sniper_meta);
+	memset(&g_fp_cache, 0, sizeof(g_fp_cache));
+}
+
+static int rtm_fp_selected_quality(const struct rt_handoff_asset_record *ha)
+{
+	const char *env = getenv("HALO_FP_WEAPON_QUALITY");
+	if (env && env[0])
+	{
+		if (rtm_str_contains_ci(env, "compact"))
+			return RT_RECIPE_QUALITY_COMPACT;
+		return RT_RECIPE_QUALITY_NEAR;
+	}
+	if (ha && ha->quality_policy == RT_HANDOFF_QUALITY_FIXED_COMPACT)
+		return RT_RECIPE_QUALITY_COMPACT;
+	return RT_RECIPE_QUALITY_NEAR;
+}
+
+static int rtm_fp_dir_has_meshes(const char *dir)
+{
+	char p0[512], p1[512];
+	FILE *f0, *f1;
+	if (!dir || !dir[0]) return 0;
+	snprintf(p0, sizeof(p0), "%s/0.mesh", dir);
+	snprintf(p1, sizeof(p1), "%s/1.mesh", dir);
+	f0 = fopen(p0, "rb");
+	if (!f0) return 0;
+	fclose(f0);
+	f1 = fopen(p1, "rb");
+	if (!f1) return 0;
+	fclose(f1);
+	return 1;
+}
+
+static int rtm_fp_find_study_dir(int is_pistol, int quality, char *out_dir, size_t cap)
+{
+	const char *qname = (quality == RT_RECIPE_QUALITY_COMPACT) ? "compact" : "near";
+	const char *sub_ar = is_pistol ? "pistol-r25/opt42" : "sniper-study/opt";
+	const char *sub_ho = is_pistol ? "pistol-r42" : "sniper-r9";
+	const char *env_dir = getenv("HALO_HANDOFF_STUDY_DIR");
+	const char *data_root = getenv("HALO_DATA_ROOT");
+	const char *home = getenv("HOME");
+
+	if (env_dir && env_dir[0])
+	{
+		snprintf(out_dir, cap, "%s/%s/%s", env_dir, sub_ar, qname);
+		if (rtm_fp_dir_has_meshes(out_dir)) return 1;
+		snprintf(out_dir, cap, "%s/%s/%s", env_dir, sub_ho, qname);
+		if (rtm_fp_dir_has_meshes(out_dir)) return 1;
+	}
+	if (data_root && data_root[0])
+	{
+		snprintf(out_dir, cap, "%s/handoff/%s/%s", data_root, sub_ho, qname);
+		if (rtm_fp_dir_has_meshes(out_dir)) return 1;
+	}
+	static const char *const k_roots[] = {
+		"build/ar-study/v2",
+		"assets/handoff",
+		"share/openh1/handoff",
+		"../share/openh1/handoff"
+	};
+	for (size_t i = 0; i < sizeof(k_roots) / sizeof(k_roots[0]); i++)
+	{
+		snprintf(out_dir, cap, "%s/%s/%s", k_roots[i], sub_ar, qname);
+		if (rtm_fp_dir_has_meshes(out_dir)) return 1;
+		snprintf(out_dir, cap, "%s/%s/%s", k_roots[i], sub_ho, qname);
+		if (rtm_fp_dir_has_meshes(out_dir)) return 1;
+	}
+	if (home && home[0])
+	{
+		snprintf(out_dir, cap, "%s/Applications/OpenH1-Beta2/handoff/%s/%s", home, sub_ho, qname);
+		if (rtm_fp_dir_has_meshes(out_dir)) return 1;
+		snprintf(out_dir, cap, "%s/dev/goath1/build/ar-study/v2/%s/%s", home, sub_ar, qname);
+		if (rtm_fp_dir_has_meshes(out_dir)) return 1;
+	}
+	out_dir[0] = '\0';
+	return 0;
+}
+
+static int rtm_fp_verify_subpart_sha(
+	const struct rtm_subpart_d *sp,
+	const struct rtm_fp_node_fp *table,
+	size_t table_len,
+	int node_index,
+	uint16_t part_id)
+{
+	const struct rtm_fp_node_fp *exp = NULL;
+	for (size_t i = 0; i < table_len; i++)
+	{
+		if (table[i].node_index == node_index && table[i].part_id == part_id)
+		{
+			exp = &table[i];
+			break;
+		}
+	}
+	if (!exp || sp->tcount != exp->tri_count || sp->vcount == 0u)
+		return 0;
+
+	struct rt_sha256_ctx sha;
+	rt_sha256_init(&sha);
+	for (uint32_t fi = 0u; fi < sp->tcount; fi++)
+	{
+		float pts[3][2];
+		for (int c = 0; c < 3; c++)
+		{
+			uint32_t vi = sp->tris[fi * 3u + (uint32_t)c];
+			float uu = (vi < sp->vcount) ? (float)sp->verts[vi].uv[0] : 0.0f;
+			float vv = (vi < sp->vcount) ? (float)sp->verts[vi].uv[1] : 0.0f;
+			pts[c][0] = rtm_recover_xbox_snorm16_uv(uu) * 512.0f;
+			pts[c][1] = rtm_recover_xbox_snorm16_uv(vv) * 512.0f;
+		}
+		/* Sort all 3 corners lexicographically by (u, v) for full permutation invariance */
+		for (int a = 0; a < 2; a++)
+		{
+			for (int b = a + 1; b < 3; b++)
+			{
+				if (pts[b][0] < pts[a][0] || (pts[b][0] == pts[a][0] && pts[b][1] < pts[a][1]))
+				{
+					float tu = pts[a][0], tv = pts[a][1];
+					pts[a][0] = pts[b][0]; pts[a][1] = pts[b][1];
+					pts[b][0] = tu;        pts[b][1] = tv;
+				}
+			}
+		}
+		rt_sha256_update(&sha, pts, sizeof(pts));
+	}
+	uint8_t digest[32];
+	rt_sha256_final(&sha, digest);
+	return memcmp(digest, exp->canon_uv_sha256, 32u) == 0 ? 1 : 0;
+}
+
+static void rtm_fp_xform_vec(const float m[3][4], const float v[3], int is_point, float out[3])
+{
+	float x = m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2] + (is_point ? m[0][3] : 0.0f);
+	float y = m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2] + (is_point ? m[1][3] : 0.0f);
+	float z = m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2] + (is_point ? m[2][3] : 0.0f);
+	if (!is_point)
+	{
+		float len = sqrtf(x * x + y * y + z * z);
+		if (len > 1e-7f) { x /= len; y /= len; z /= len; }
+	}
+	out[0] = x; out[1] = y; out[2] = z;
+}
+
+/* Append all triangles from cached bind-space study mesh matching (node_index, part_id),
+ * transforming into node-local space using inv_mat and stamping runtime material_id. */
+static int rtm_fp_append_node_part_from_cache(
+	const struct rt_refine_mesh *src,
+	const struct rt_recipe_surface_meta *meta,
+	int node_index,
+	uint16_t part_id,
+	uint16_t runtime_mat_id,
+	const float inv_mat[3][4],
+	struct rt_refine_mesh *dst,
+	uint32_t *out_tris)
+{
+	uint32_t nt = 0u;
+	for (uint32_t t = 0u; t < src->tcount; t++)
+		if ((int)meta->rigid_node[t] == node_index && meta->part_id[t] == part_id)
+			nt++;
+	if (nt == 0u)
+	{
+		if (out_tris) *out_tris = 0u;
+		return 1;
+	}
+	uint32_t *remap = (uint32_t *)malloc((size_t)src->vcount * sizeof(uint32_t));
+	if (!remap) return 0;
+	for (uint32_t i = 0u; i < src->vcount; i++) remap[i] = UINT32_MAX;
+
+	uint32_t nv = 0u;
+	for (uint32_t t = 0u; t < src->tcount; t++)
+	{
+		if ((int)meta->rigid_node[t] != node_index || meta->part_id[t] != part_id)
+			continue;
+		for (int c = 0; c < 3; c++)
+		{
+			uint32_t vi = src->tris[3u * t + (uint32_t)c];
+			if (remap[vi] == UINT32_MAX) remap[vi] = nv++;
+		}
+	}
+
+	float *pos = (float *)malloc((size_t)nv * 3u * sizeof(float));
+	float *nrm = (float *)malloc((size_t)nv * 3u * sizeof(float));
+	float *tan = (float *)malloc((size_t)nv * 3u * sizeof(float));
+	float *bin = (float *)malloc((size_t)nv * 3u * sizeof(float));
+	float *uv  = (float *)malloc((size_t)nv * 2u * sizeof(float));
+	uint32_t *tris = (uint32_t *)malloc((size_t)nt * 3u * sizeof(uint32_t));
+	if (!pos || !nrm || !tan || !bin || !uv || !tris)
+	{
+		free(remap); free(pos); free(nrm); free(tan); free(bin); free(uv); free(tris);
+		return 0;
+	}
+
+	for (uint32_t i = 0u; i < src->vcount; i++)
+	{
+		uint32_t dst_i = remap[i];
+		if (dst_i == UINT32_MAX) continue;
+		rtm_fp_xform_vec(inv_mat, src->pos + 3u * i, 1, pos + 3u * dst_i);
+		rtm_fp_xform_vec(inv_mat, src->nrm + 3u * i, 0, nrm + 3u * dst_i);
+		rtm_fp_xform_vec(inv_mat, src->tan + 3u * i, 0, tan + 3u * dst_i);
+		rtm_fp_xform_vec(inv_mat, src->bin + 3u * i, 0, bin + 3u * dst_i);
+		uv[2u * dst_i + 0u] = src->uv[2u * i + 0u];
+		uv[2u * dst_i + 1u] = src->uv[2u * i + 1u];
+	}
+	uint32_t ti = 0u;
+	for (uint32_t t = 0u; t < src->tcount; t++)
+	{
+		if ((int)meta->rigid_node[t] != node_index || meta->part_id[t] != part_id)
+			continue;
+		tris[3u * ti + 0u] = remap[src->tris[3u * t + 0u]];
+		tris[3u * ti + 1u] = remap[src->tris[3u * t + 1u]];
+		tris[3u * ti + 2u] = remap[src->tris[3u * t + 2u]];
+		ti++;
+	}
+
+	struct rt_refine_part_desc desc;
+	memset(&desc, 0, sizeof(desc));
+	desc.pos = pos;
+	desc.nrm = nrm;
+	desc.tan = tan;
+	desc.bin = bin;
+	desc.uv = uv;
+	desc.tris = tris;
+	desc.vcount = nv;
+	desc.tcount = nt;
+	desc.material_id = runtime_mat_id;
+	desc.rigid_node = (uint16_t)node_index;
+	desc.winding_mode = RT_REFINE_WINDING_CCW;
+	int ok = rt_mesh_append_part(dst, &desc);
+	free(remap); free(pos); free(nrm); free(tan); free(bin); free(uv); free(tris);
+	if (ok && out_tris) *out_tris = nt;
+	return ok;
+}
+
+static int rtm_fp_ensure_pistol_study_cache(int quality)
+{
+	if (g_fp_cache.pistol_tried && g_fp_cache.pistol_quality == quality)
+		return g_fp_cache.pistol_ok;
+
+	rt_refine_mesh_free(&g_fp_cache.pistol_mesh);
+	rt_recipe_surface_meta_free(&g_fp_cache.pistol_meta);
+	memset(&g_fp_cache.pistol_res, 0, sizeof(g_fp_cache.pistol_res));
+	g_fp_cache.pistol_tried = 1;
+	g_fp_cache.pistol_ok = 0;
+	g_fp_cache.pistol_quality = quality;
+
+	char study_dir[512];
+	if (!rtm_fp_find_study_dir(1, quality, study_dir, sizeof(study_dir)))
+		return 0;
+
+	struct rt_pistol_r42_input pin;
+	memset(&pin, 0, sizeof(pin));
+	pin.parts[0].vcount = RT_RECIPE_PISTOL_R42_RETAIL_PART0_VERTS;
+	pin.parts[0].tcount = RT_RECIPE_PISTOL_R42_RETAIL_PART0_TRIS;
+	pin.parts[0].has_canonical_uv_sha256 = 1;
+	memcpy(pin.parts[0].canonical_uv_sha256, k_pistol_whole_uv_sha256[0], 32u);
+	pin.parts[1].vcount = RT_RECIPE_PISTOL_R42_RETAIL_PART1_VERTS;
+	pin.parts[1].tcount = RT_RECIPE_PISTOL_R42_RETAIL_PART1_TRIS;
+	pin.parts[1].has_canonical_uv_sha256 = 1;
+	memcpy(pin.parts[1].canonical_uv_sha256, k_pistol_whole_uv_sha256[1], 32u);
+	pin.study_tier_dir = study_dir;
+	pin.winding_mode = RT_REFINE_WINDING_CCW;
+
+	g_fp_cache.pistol_ok = rt_recipe_pistol_r42_build(
+		&pin, quality, &g_fp_cache.pistol_mesh, &g_fp_cache.pistol_meta, &g_fp_cache.pistol_res);
+	return g_fp_cache.pistol_ok;
+}
+
+static int rtm_fp_ensure_sniper_study_cache(int quality)
+{
+	if (g_fp_cache.sniper_tried && g_fp_cache.sniper_quality == quality)
+		return g_fp_cache.sniper_ok;
+
+	rt_refine_mesh_free(&g_fp_cache.sniper_mesh);
+	rt_recipe_surface_meta_free(&g_fp_cache.sniper_meta);
+	memset(&g_fp_cache.sniper_res, 0, sizeof(g_fp_cache.sniper_res));
+	g_fp_cache.sniper_tried = 1;
+	g_fp_cache.sniper_ok = 0;
+	g_fp_cache.sniper_quality = quality;
+
+	char study_dir[512];
+	if (!rtm_fp_find_study_dir(0, quality, study_dir, sizeof(study_dir)))
+		return 0;
+
+	struct rt_sniper_r9_input sinp;
+	memset(&sinp, 0, sizeof(sinp));
+	sinp.retail_part0.vcount = 1952u;
+	sinp.retail_part0.tcount = RT_RECIPE_SNIPER_R9_RETAIL_PART0_TRIS;
+	sinp.retail_part0.has_canonical_uv_sha256 = 1;
+	memcpy(sinp.retail_part0.canonical_uv_sha256, k_sniper_whole_uv_sha256[0], 32u);
+	sinp.retail_part2.vcount = 292u;
+	sinp.retail_part2.tcount = RT_RECIPE_SNIPER_R9_RETAIL_PART2_TRIS;
+	sinp.retail_part2.has_canonical_uv_sha256 = 1;
+	memcpy(sinp.retail_part2.canonical_uv_sha256, k_sniper_whole_uv_sha256[1], 32u);
+	sinp.study_tier_dir = study_dir;
+	sinp.winding_mode = RT_REFINE_WINDING_CCW;
+
+	g_fp_cache.sniper_ok = rt_recipe_sniper_r9_build(
+		&sinp, quality, &g_fp_cache.sniper_mesh, &g_fp_cache.sniper_meta, &g_fp_cache.sniper_res);
+	return g_fp_cache.sniper_ok;
+}
+
+/* Native provider dispatch for authored FP weapons (RT_HANDOFF_RECIPE_PISTOL_R42 v42
+ * and RT_HANDOFF_RECIPE_SNIPER_R9 v9). Strictly enforces NO_GENERIC_BEVEL:
+ * on any fingerprint/node/provider mismatch, returns 0 cleanly (retail fallback). */
+static int rtm_build_authored_fp_weapon_node(
+	const struct rt_handoff_asset_record *ha,
+	const struct rt_refine_skinned_input *in,
+	const struct rtm_subpart_entry *entries,
+	uint32_t entry_count,
+	struct rt_refine_upgrade *out)
+{
+	int is_pistol = (ha->recipe_kind == RT_HANDOFF_RECIPE_PISTOL_R42);
+	int is_sniper = (ha->recipe_kind == RT_HANDOFF_RECIPE_SNIPER_R9);
+	if (!is_pistol && !is_sniper)
+		return 0;
+	if (!in->has_mesh_meta || in->node_index < 0 || !in->is_fp_model)
+		return 0;
+
+	int nd = in->node_index;
+	if (is_pistol)
+	{
+		/* Pistol R42 replaces nodes 0,1,2,3,4,6 only; node 5 (frame bullet) stays retail. */
+		if (nd < 0 || nd > 6 || nd == RT_RECIPE_PISTOL_R42_BULLET_NODE)
+			return 0;
+	}
+	else
+	{
+		if (nd < 0 || nd >= 4)
+			return 0;
+	}
+
+	/* Classify & cryptographically verify incoming retail subparts on this node */
+	int part_entry_idx[2] = { -1, -1 };
+	uint16_t part_mat_id[2] = { 0u, 0u };
+	for (uint32_t ei = 0u; ei < entry_count; ei++)
+	{
+		const char *sname = in->material_name_fn ? in->material_name_fn((uint32_t)entries[ei].mat_id, in->material_name_user) : "";
+		if (!sname) sname = "";
+		if (is_pistol)
+		{
+			if (rtm_str_contains_ci(sname, "pistol/fp/shaders/silver") || rtm_str_contains_ci(sname, "pistol\\fp\\shaders\\silver"))
+			{
+				part_entry_idx[0] = (int)ei;
+				part_mat_id[0] = entries[ei].mat_id;
+			}
+			else if (rtm_str_contains_ci(sname, "pistol/fp/shaders/black") || rtm_str_contains_ci(sname, "pistol\\fp\\shaders\\black"))
+			{
+				part_entry_idx[1] = (int)ei;
+				part_mat_id[1] = entries[ei].mat_id;
+			}
+		}
+		else
+		{
+			if (rtm_str_contains_ci(sname, "sniper rifle metal"))
+			{
+				part_entry_idx[0] = (int)ei;
+				part_mat_id[0] = entries[ei].mat_id;
+			}
+			else if (rtm_str_contains_ci(sname, "sniper rifle grip"))
+			{
+				part_entry_idx[1] = (int)ei;
+				part_mat_id[1] = entries[ei].mat_id;
+			}
+		}
+	}
+	if (part_entry_idx[0] < 0 && part_entry_idx[1] < 0)
+		return 0;
+
+	/* Verify per-node cryptographic canonical UV SHA-256 on every matched subpart */
+	for (int pk = 0; pk < 2; pk++)
+	{
+		if (part_entry_idx[pk] < 0) continue;
+		const struct rtm_subpart_entry *e = &entries[part_entry_idx[pk]];
+		struct rtm_subpart_d sp;
+		if (!rtm_extract_subpart_range(in, e->tb, e->te, e->mat_id, e->dst_opaque, &sp))
+			return 0;
+		int fp_ok = is_pistol
+			? rtm_fp_verify_subpart_sha(&sp, k_pistol_r42_node_fps,
+				sizeof(k_pistol_r42_node_fps) / sizeof(k_pistol_r42_node_fps[0]), nd, (uint16_t)pk)
+			: rtm_fp_verify_subpart_sha(&sp, k_sniper_r9_node_fps,
+				sizeof(k_sniper_r9_node_fps) / sizeof(k_sniper_r9_node_fps[0]), nd, (uint16_t)pk);
+		rtm_subpart_free(&sp);
+		if (!fp_ok)
+			return 0;
+	}
+
+	int quality = rtm_fp_selected_quality(ha);
+	int have_study = is_pistol
+		? rtm_fp_ensure_pistol_study_cache(quality)
+		: rtm_fp_ensure_sniper_study_cache(quality);
+	if (!have_study)
+		return 0;
+
+	const struct rt_refine_mesh *src_mesh = is_pistol ? &g_fp_cache.pistol_mesh : &g_fp_cache.sniper_mesh;
+	const struct rt_recipe_surface_meta *src_meta = is_pistol ? &g_fp_cache.pistol_meta : &g_fp_cache.sniper_meta;
+	const float (*inv_mat)[4] = is_pistol ? k_pistol_node_inv[nd] : k_sniper_node_inv[nd];
+
+	uint32_t replaced_batches = 0u;
+	uint32_t replaced_tris = 0u;
+	for (int dst_pass = 0; dst_pass < 2; dst_pass++)
+	{
+		int want_opaque = (dst_pass == 0);
+		for (uint32_t ei = 0u; ei < entry_count; ei++)
+		{
+			const struct rtm_subpart_entry *e = &entries[ei];
+			if (e->dst_opaque != want_opaque)
+				continue;
+			int matched_pk = -1;
+			if ((int)ei == part_entry_idx[0]) matched_pk = 0;
+			else if ((int)ei == part_entry_idx[1]) matched_pk = 1;
+
+			if (matched_pk >= 0)
+			{
+				uint32_t btris = 0u;
+				if (!rtm_fp_append_node_part_from_cache(src_mesh, src_meta, nd,
+						(uint16_t)matched_pk, part_mat_id[matched_pk], inv_mat, &out->mesh, &btris))
+				{
+					rt_refine_upgrade_free(out);
+					return 0;
+				}
+				if (btris > 0u)
+				{
+					replaced_batches++;
+					replaced_tris += btris;
+				}
+			}
+			else
+			{
+				/* Preserve non-replaced subparts untouched (e.g. Sniper decals / display) */
+				struct rtm_subpart_d sp;
+				if (!rtm_extract_subpart_range(in, e->tb, e->te, e->mat_id, e->dst_opaque, &sp))
+					continue;
+				if (!rtm_append_subpart_to_mesh(&out->mesh, &sp, RT_REFINE_WINDING_CCW))
+				{
+					rtm_subpart_free(&sp);
+					rt_refine_upgrade_free(out);
+					return 0;
+				}
+				rtm_subpart_free(&sp);
+			}
+		}
+		if (dst_pass == 0)
+			out->opaque_count = out->mesh.tcount;
+	}
+
+	if (out->mesh.tcount == 0u || replaced_tris == 0u)
+	{
+		rt_refine_upgrade_free(out);
+		return 0;
+	}
+
+	out->recipe_name = is_pistol ? "pistol_r42" : "sniper_r9";
+	out->lod = (quality == RT_RECIPE_QUALITY_COMPACT) ? (int)RT_HANDOFF_TIER_COMPACT : 0;
+	out->new_tris = out->mesh.tcount;
+	snprintf(out->refine_log, sizeof(out->refine_log),
+		"rt_refine: tag=%s variant=first_person provider=%s v%u tier=%s node=%d match=1 batches=%u rigid_tris=%u skinned_tris=0 fallback=none",
+		ha->tag_path,
+		is_pistol ? "pistol_r42" : "sniper_r9",
+		ha->recipe_version,
+		(quality == RT_RECIPE_QUALITY_COMPACT) ? "compact" : "near",
+		nd, replaced_batches, out->mesh.tcount);
+	return 1;
+}
+
+#else
+static void rtm_fp_cache_reset(void) {}
+#endif
+
 static int rtm_build_recipe_internal(
 	int recipe_id,
 	const struct rt_handoff_asset_record *ha,
@@ -10366,6 +11034,27 @@ static int rtm_build_recipe_internal(
 			e->orig_opaque = (src_pass == 0);
 			rtm_classify_subpart_opacity(in, mat_id, sname, e->orig_opaque, &e->is_transparent, &e->dst_opaque);
 		}
+	}
+
+	/* Guard: authored replacements with RT_HANDOFF_ASSET_NO_GENERIC_BEVEL NEVER invoke
+	 * legacy rtm_subpart_hard_surface_bevel(); dispatch strictly to their native provider
+	 * or fall back cleanly to retail (return 0). */
+	if (ha && (ha->flags & RT_HANDOFF_ASSET_NO_GENERIC_BEVEL) != 0u)
+	{
+#if defined(HALO_VULKAN) || defined(RT_FP_RECIPES_LINKED)
+		if (ha->recipe_kind == RT_HANDOFF_RECIPE_PISTOL_R42 ||
+			ha->recipe_kind == RT_HANDOFF_RECIPE_SNIPER_R9)
+		{
+			if (!rtm_build_authored_fp_weapon_node(ha, in, entries, entry_count, out))
+			{
+				rt_refine_upgrade_free(out);
+				return 0;
+			}
+			return 1;
+		}
+#endif
+		rt_refine_upgrade_free(out);
+		return 0;
 	}
 
 	uint16_t pilot_body_mat = 0xFFFFu;
@@ -10883,16 +11572,16 @@ int rt_mesh_refine_flush_pending_ex(
 
 	int cnt = 0;
 
-	/* 1. Flush Chief R15 pending slots (campaign-only) */
+	/* 1. Flush Chief R15 pending slots (campaign + multiplayer; UI/menu stays rejected) */
 	if (chief_has_pending_slots())
 	{
-		if (is_campaign_map == 0)
+		if (!rtm_chief_map_allowed(is_campaign_map))
 		{
 			g_chief_cache.rejected_non_campaign = 1;
 			for (int k = 0; k < 4; k++)
 				g_chief_cache.slots[k].seen = 0;
 		}
-		else if (is_campaign_map == 1)
+		else
 		{
 			int far_lod_on = rt_mesh_refine_chief_far_lod_enabled();
 			for (int k = 0; k < 4 && cnt < RT_CHIEF_MAX_RETRO; k++)
@@ -10905,7 +11594,7 @@ int rt_mesh_refine_flush_pending_ex(
 					sl->seen = 0;
 					continue;
 				}
-				if (chief_build_upgrade_for_lod(k, far_lod_on, &out_upgrades[cnt]))
+				if (chief_build_upgrade_for_lod(k, far_lod_on, is_campaign_map, &out_upgrades[cnt]))
 				{
 					sl->upgraded = 1;
 					cnt++;

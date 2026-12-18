@@ -32,9 +32,68 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 # ---------- Binary ABI constants (must match port/linux/vulkan/rt_handoff_manifest.h) ----------
 
 MAGIC = b"H1HM"
-FORMAT_VERSION = 1
+FORMAT_VERSION_V1 = 1
+FORMAT_VERSION = 2
 LOD_TIERS = 4
 UNASSIGNED_U32 = 0xFFFFFFFF
+
+VARIANT_ANY = 0
+VARIANT_CAMPAIGN = 1
+VARIANT_MULTIPLAYER = 2
+VARIANT_MENU = 3
+VARIANT_FIRST_PERSON = 4
+
+VARIANT_NAMES = {
+    "any": VARIANT_ANY,
+    "default": VARIANT_ANY,
+    "campaign": VARIANT_CAMPAIGN,
+    "sp": VARIANT_CAMPAIGN,
+    "multiplayer": VARIANT_MULTIPLAYER,
+    "mp": VARIANT_MULTIPLAYER,
+    "menu": VARIANT_MENU,
+    "first_person": VARIANT_FIRST_PERSON,
+    "first-person": VARIANT_FIRST_PERSON,
+    "fp": VARIANT_FIRST_PERSON,
+}
+VARIANT_TO_STR = {
+    VARIANT_ANY: "any",
+    VARIANT_CAMPAIGN: "campaign",
+    VARIANT_MULTIPLAYER: "multiplayer",
+    VARIANT_MENU: "menu",
+    VARIANT_FIRST_PERSON: "first_person",
+}
+
+QUALITY_DISTANCE_TIERED = 0
+QUALITY_FIXED_NEAR = 1
+QUALITY_FIXED_COMPACT = 2
+
+QUALITY_NAMES = {
+    "distance_tiered": QUALITY_DISTANCE_TIERED,
+    "tiered": QUALITY_DISTANCE_TIERED,
+    "fixed_near": QUALITY_FIXED_NEAR,
+    "near": QUALITY_FIXED_NEAR,
+    "fixed_compact": QUALITY_FIXED_COMPACT,
+    "compact": QUALITY_FIXED_COMPACT,
+}
+QUALITY_TO_STR = {
+    QUALITY_DISTANCE_TIERED: "distance_tiered",
+    QUALITY_FIXED_NEAR: "fixed_near",
+    QUALITY_FIXED_COMPACT: "fixed_compact",
+}
+
+TIER_NEAR = 0
+TIER_MID = 1
+TIER_CROWD = 2
+TIER_FAR = 3
+TIER_COMPACT = 4
+
+TIER_TO_STR = {
+    TIER_NEAR: "Near",
+    TIER_MID: "Mid",
+    TIER_CROWD: "Crowd",
+    TIER_FAR: "Far",
+    TIER_COMPACT: "Compact",
+}
 
 CAT_OTHER = 0
 CAT_ACTOR = 1
@@ -77,20 +136,22 @@ RECIPE_KINDS = {
     "warthog": 7,
     "pelican_r6": 8,
     "pelican": 8,
-    "sniper_r9": 9,
-    "sniper": 9,
     "fp_sniper": 9,
+    "fp_sniper_legacy": 9,
     "fp_plasma_rifle": 10,
     "fp_plasma_pistol": 11,
     "fp_needler": 12,
     "fp_assault_rifle": 13,
     "fp_pistol": 14,
+    "fp_pistol_legacy": 14,
     "fp_shotgun": 15,
     "fp_rocket_launcher": 16,
     "fp_cyborg_hands": 17,
     "generic_pn": 18,
     "generic_bevel": 19,
     "generic_relief": 20,
+    "pistol_r42": 21,
+    "sniper_r9": 22,
 }
 RECIPE_TO_STR = {
     0: "none",
@@ -102,7 +163,7 @@ RECIPE_TO_STR = {
     6: "jackal_r4",
     7: "warthog_r8",
     8: "pelican_r6",
-    9: "sniper_r9",
+    9: "fp_sniper",
     10: "fp_plasma_rifle",
     11: "fp_plasma_pistol",
     12: "fp_needler",
@@ -114,12 +175,84 @@ RECIPE_TO_STR = {
     18: "generic_pn",
     19: "generic_bevel",
     20: "generic_relief",
+    21: "pistol_r42",
+    22: "sniper_r9",
 }
 
 ASSET_CAMPAIGN_ONLY = 1 << 0
 ASSET_REQUIRES_SKINNED = 1 << 1
 ASSET_FAR_ENABLED = 1 << 2
 ASSET_FALLBACK_CROWD = 1 << 3
+ASSET_NO_GENERIC_BEVEL = 1 << 4
+ASSET_RIGID_SPLIT_ALLOWED = 1 << 5
+ASSET_MP_CHANGE_COLOR = 1 << 6
+ASSET_PROVIDER_LAYOUT = 1 << 7
+
+ATLAS_COORD_NONE = 0
+ATLAS_COORD_MIN_MAX_P = 1
+ATLAS_COORD_SIGNED_UV512 = 2
+ATLAS_COORD_PROVIDER_DEFINED = 3
+
+ATLAS_COORD_TO_STR = {
+    ATLAS_COORD_NONE: "none",
+    ATLAS_COORD_MIN_MAX_P: "min_max_p",
+    ATLAS_COORD_SIGNED_UV512: "signed_uv512",
+    ATLAS_COORD_PROVIDER_DEFINED: "provider_defined",
+}
+
+CHART_TOP_LEFT_ORIGIN = 1 << 0
+CHART_NEGATIVE_U_GRID = 1 << 1
+CHART_ZONE35_RIGHT_HALF = 1 << 2
+CHART_POSITIVE_BRANCH = 1 << 3
+CHART_OPTIC_INSERT = 1 << 4
+CHART_SHARED_CHART_ID = 1 << 5
+
+CORR_NONE = 0
+CORR_PER_CORNER_BARY = 1 << 0
+CORR_FEATURE_LOCAL_UV = 1 << 1
+CORR_SPANNING_MARKED = 1 << 2
+
+RPART_HAS_UV_SHA256 = 1 << 0
+RPART_HAS_SOURCE_SHA256 = 1 << 1
+RPART_HAS_PROTECTED_CRC = 1 << 2
+RPART_HAS_SHADER_TAG = 1 << 3
+
+BATCH_RIGID = 1 << 0
+BATCH_HAS_SCALE = 1 << 1
+BATCH_TIER_COMPACT = 1 << 2
+BATCH_OPTIONAL_SPLIT = 1 << 3
+
+OPTIC_NONE = 0
+OPTIC_TWO_INTERFACE_INSERT = 1
+OPTIC_ANALYTICAL_SIDE_WINDOW = 2
+OPTIC_LIVE_GAUGE = 3
+OPTIC_LIVE_WAVEFORM_HOOK = 4
+OPTIC_TRANSMISSIVE_VISOR = 5
+
+OPTIC_KIND_NAMES = {
+    "none": OPTIC_NONE,
+    "two_interface_insert": OPTIC_TWO_INTERFACE_INSERT,
+    "two_interface_reflex": OPTIC_TWO_INTERFACE_INSERT,
+    "analytical_side_window": OPTIC_ANALYTICAL_SIDE_WINDOW,
+    "live_gauge": OPTIC_LIVE_GAUGE,
+    "live_waveform_hook": OPTIC_LIVE_WAVEFORM_HOOK,
+    "transmissive_visor": OPTIC_TRANSMISSIVE_VISOR,
+}
+OPTIC_KIND_TO_STR = {
+    OPTIC_NONE: "none",
+    OPTIC_TWO_INTERFACE_INSERT: "two_interface_insert",
+    OPTIC_ANALYTICAL_SIDE_WINDOW: "analytical_side_window",
+    OPTIC_LIVE_GAUGE: "live_gauge",
+    OPTIC_LIVE_WAVEFORM_HOOK: "live_waveform_hook",
+    OPTIC_TRANSMISSIVE_VISOR: "transmissive_visor",
+}
+
+OPTIC_HOOK_TWO_INTERFACE = 1 << 0
+OPTIC_HOOK_SEALED_ANALYTICAL = 1 << 1
+OPTIC_HOOK_LIVE_GAME_STATE = 1 << 2
+OPTIC_HOOK_SEPARATE_DRAW = 1 << 3
+OPTIC_HOOK_HAS_ABSORPTION = 1 << 4
+OPTIC_HOOK_EMBEDDED_CHARTS = 1 << 5
 
 GATE_BITS = {
     "materials": 1 << 0,
@@ -211,24 +344,44 @@ SKIN_SSS_DEFAULT_BLEND = 0.25
 SKIN_SSS_DEFAULT_DIFFUSION_MM = (1.0, 0.45, 0.25)
 
 # Binary struct formats matching port/linux/vulkan/rt_handoff_manifest.h
-FILE_HEADER_FMT = "<4s15I"
+FILE_HEADER_V1_FMT = "<4s15I"
+FILE_HEADER_FMT = "<4s31I"
 LOD_TIER_FMT = "<6I8f2I32s"
 BAKE_SPEC_FMT = "<8I3f5I"
 ASSET_HEAD_FMT = "<64s128s96s96s48s16s16I"
+ASSET_V2_TAIL_FMT = "<24I"
 MATERIAL_FMT = "<128s48s4I32f"
 EMITTER_FMT = "<40s3I19f"
 ATTACHMENT_FMT = "<32s40s6I17f7I"
 UV_RECT_FMT = "<32s4I4f"
+ATLAS_CHART_FMT = "<32s32s8I12f4I"
+RETAIL_PART_FMT = "<128s8I32s32s"
+RIGID_BATCH_FMT = "<40s8If5I"
+OPTIC_FMT = "<32s40s6I10f6I"
 
-assert struct.calcsize(FILE_HEADER_FMT) == 64
+assert struct.calcsize(FILE_HEADER_V1_FMT) == 64
+assert struct.calcsize(FILE_HEADER_FMT) == 128
 assert struct.calcsize(LOD_TIER_FMT) == 96
 assert struct.calcsize(BAKE_SPEC_FMT) == 64
 assert struct.calcsize(ASSET_HEAD_FMT) == 512
+assert struct.calcsize(ASSET_V2_TAIL_FMT) == 96
 assert struct.calcsize(ASSET_HEAD_FMT) + struct.calcsize(BAKE_SPEC_FMT) + 4 * struct.calcsize(LOD_TIER_FMT) == 960
+assert (
+    struct.calcsize(ASSET_HEAD_FMT)
+    + struct.calcsize(BAKE_SPEC_FMT)
+    + 4 * struct.calcsize(LOD_TIER_FMT)
+    + struct.calcsize(ASSET_V2_TAIL_FMT)
+    + struct.calcsize(LOD_TIER_FMT)
+    == 1152
+)
 assert struct.calcsize(MATERIAL_FMT) == 320
 assert struct.calcsize(EMITTER_FMT) == 128
 assert struct.calcsize(ATTACHMENT_FMT) == 192
 assert struct.calcsize(UV_RECT_FMT) == 64
+assert struct.calcsize(ATLAS_CHART_FMT) == 160
+assert struct.calcsize(RETAIL_PART_FMT) == 224
+assert struct.calcsize(RIGID_BATCH_FMT) == 96
+assert struct.calcsize(OPTIC_FMT) == 160
 
 
 class HandoffValidationError(ValueError):
@@ -501,6 +654,159 @@ class UvRectRecord:
 
 
 @dataclass
+class AtlasChartRecord:
+    zone_name: str = ""
+    bone_name: str = ""
+    asset_index: int = 0
+    part_id: int = 0
+    chart_id: int = 0
+    material_idx: int = 0
+    coord_mode: int = ATLAS_COORD_NONE
+    zone_id: int = UNASSIGNED_U32
+    flags: int = 0
+    gutter_px: int = 0
+    u0: float = 0.0
+    v0: float = 0.0
+    u1: float = 0.0
+    v1: float = 0.0
+    src_min: Tuple[float, float] = (0.0, 0.0)
+    src_max: Tuple[float, float] = (0.0, 0.0)
+    origin: Tuple[float, float] = (0.0, 0.0)
+    scale: Tuple[float, float] = (0.0, 0.0)
+
+    def pack(self) -> bytes:
+        return struct.pack(
+            ATLAS_CHART_FMT,
+            _fixed_str(self.zone_name, 32),
+            _fixed_str(self.bone_name, 32),
+            self.asset_index,
+            self.part_id,
+            self.chart_id,
+            self.material_idx,
+            self.coord_mode,
+            self.zone_id,
+            self.flags,
+            self.gutter_px,
+            self.u0,
+            self.v0,
+            self.u1,
+            self.v1,
+            self.src_min[0],
+            self.src_min[1],
+            self.src_max[0],
+            self.src_max[1],
+            self.origin[0],
+            self.origin[1],
+            self.scale[0],
+            self.scale[1],
+            0, 0, 0, 0,
+        )
+
+
+@dataclass
+class RetailPartRecord:
+    shader_tag: str = ""
+    asset_index: int = 0
+    part_id: int = 0
+    retail_lod: int = 0
+    vertex_count: int = 0
+    tri_count: int = 0
+    protected_face_count: int = 0
+    protected_face_crc: int = 0
+    flags: int = 0
+    uv_sha256: bytes = b"\x00" * 32
+    source_sha256: bytes = b"\x00" * 32
+
+    def pack(self) -> bytes:
+        return struct.pack(
+            RETAIL_PART_FMT,
+            _fixed_str(self.shader_tag, 128),
+            self.asset_index,
+            self.part_id,
+            self.retail_lod,
+            self.vertex_count,
+            self.tri_count,
+            self.protected_face_count,
+            self.protected_face_crc,
+            self.flags,
+            self.uv_sha256,
+            self.source_sha256,
+        )
+
+
+@dataclass
+class RigidBatchRecord:
+    node_name: str = ""
+    asset_index: int = 0
+    part_id: int = 0
+    material_idx: int = 0
+    node_index: int = 0
+    node_name_hash: int = 0
+    rigid_flag: int = 0
+    vertex_count: int = 0
+    tri_count: int = 0
+    scale_hint: float = 1.0
+
+    def pack(self) -> bytes:
+        return struct.pack(
+            RIGID_BATCH_FMT,
+            _fixed_str(self.node_name, 40),
+            self.asset_index,
+            self.part_id,
+            self.material_idx,
+            self.node_index,
+            self.node_name_hash,
+            self.rigid_flag,
+            self.vertex_count,
+            self.tri_count,
+            self.scale_hint,
+            0, 0, 0, 0, 0,
+        )
+
+
+@dataclass
+class OpticRecord:
+    name: str = ""
+    mount_node: str = ""
+    asset_index: int = 0
+    optic_kind: int = OPTIC_NONE
+    mount_node_index: int = UNASSIGNED_U32
+    part_id: int = UNASSIGNED_U32
+    chart_id: int = UNASSIGNED_U32
+    hook_flags: int = 0
+    ior: float = 1.5
+    roughness: float = 0.0
+    f0: float = 0.04
+    thickness: float = 0.0
+    tint: Tuple[float, float, float] = (1.0, 1.0, 1.0)
+    absorption_rgb: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+
+    def pack(self) -> bytes:
+        return struct.pack(
+            OPTIC_FMT,
+            _fixed_str(self.name, 32),
+            _fixed_str(self.mount_node, 40),
+            self.asset_index,
+            self.optic_kind,
+            self.mount_node_index,
+            self.part_id,
+            self.chart_id,
+            self.hook_flags,
+            self.ior,
+            self.roughness,
+            self.f0,
+            self.thickness,
+            self.tint[0],
+            self.tint[1],
+            self.tint[2],
+            self.absorption_rgb[0],
+            self.absorption_rgb[1],
+            self.absorption_rgb[2],
+            0, 0, 0, 0, 0, 0,
+        )
+
+
+@dataclass
 class AssetRecord:
     asset_id: str
     tag_path: str
@@ -526,6 +832,56 @@ class AssetRecord:
     uv_rect_count: int = 0
     bake: BakeSpec = field(default_factory=BakeSpec)
     lods: List[LodTierSpec] = field(default_factory=lambda: [LodTierSpec() for _ in range(LOD_TIERS)])
+    # v2 fields
+    variant: int = VARIANT_ANY
+    quality_policy: int = QUALITY_DISTANCE_TIERED
+    selected_tier: int = TIER_NEAR
+    recipe_version: int = 0
+    atlas_crc: int = 0
+    atlas_width: int = 0
+    atlas_height: int = 0
+    atlas_gutter_px: int = 0
+    atlas_coord_mode: int = ATLAS_COORD_NONE
+    correspondence_flags: int = CORR_NONE
+    correspondence_version: int = 0
+    atlas_chart_first: int = 0
+    atlas_chart_count: int = 0
+    retail_part_first: int = 0
+    retail_part_count: int = 0
+    rigid_batch_first: int = 0
+    rigid_batch_count: int = 0
+    optic_first: int = 0
+    optic_count: int = 0
+    compact_tier: LodTierSpec = field(default_factory=LodTierSpec)
+
+    def pack_v1(self) -> bytes:
+        assert len(self.lods) == LOD_TIERS
+        head = struct.pack(
+            ASSET_HEAD_FMT,
+            _fixed_str(self.asset_id, 64),
+            _fixed_str(self.tag_path, 128),
+            _fixed_str(self.shader_prefix, 96),
+            _fixed_str(self.shader_prefix_alt, 96),
+            _fixed_str(self.env_toggle, 48),
+            _fixed_str(self.revision, 16),
+            self.category,
+            self.recipe_kind,
+            self.flags & 0xF,
+            self.gates_mask,
+            self.scenery_family,
+            self.feature_essential_count,
+            self.feature_desirable_count,
+            self.feature_optional_count,
+            self.material_first,
+            self.material_count,
+            self.emitter_first,
+            self.emitter_count,
+            self.attachment_first,
+            self.attachment_count,
+            self.uv_rect_first,
+            self.uv_rect_count,
+        )
+        return head + self.bake.pack() + b"".join(tier.pack() for tier in self.lods)
 
     def pack(self) -> bytes:
         assert len(self.lods) == LOD_TIERS
@@ -554,7 +910,30 @@ class AssetRecord:
             self.uv_rect_first,
             self.uv_rect_count,
         )
-        return head + self.bake.pack() + b"".join(tier.pack() for tier in self.lods)
+        v2_tail = struct.pack(
+            ASSET_V2_TAIL_FMT,
+            self.variant,
+            self.quality_policy,
+            self.selected_tier,
+            self.recipe_version,
+            self.atlas_crc,
+            self.atlas_width,
+            self.atlas_height,
+            self.atlas_gutter_px,
+            self.atlas_coord_mode,
+            self.correspondence_flags,
+            self.correspondence_version,
+            self.atlas_chart_first,
+            self.atlas_chart_count,
+            self.retail_part_first,
+            self.retail_part_count,
+            self.rigid_batch_first,
+            self.rigid_batch_count,
+            self.optic_first,
+            self.optic_count,
+            0, 0, 0, 0, 0,
+        )
+        return head + self.bake.pack() + b"".join(tier.pack() for tier in self.lods) + v2_tail + self.compact_tier.pack()
 
 
 @dataclass
@@ -564,6 +943,10 @@ class CompiledBundle:
     emitters: List[EmitterRecord] = field(default_factory=list)
     attachments: List[AttachmentRecord] = field(default_factory=list)
     uv_rects: List[UvRectRecord] = field(default_factory=list)
+    atlas_charts: List[AtlasChartRecord] = field(default_factory=list)
+    retail_parts: List[RetailPartRecord] = field(default_factory=list)
+    rigid_batches: List[RigidBatchRecord] = field(default_factory=list)
+    optics: List[OpticRecord] = field(default_factory=list)
 
 
 # ---------- Utility Helpers ----------
@@ -659,8 +1042,9 @@ def _infer_category(tag_path: str) -> int:
     return CAT_OTHER
 
 
-def _infer_recipe_kind(asset_id: str, tag_path: str) -> int:
+def _infer_recipe_kind(asset_id: str, tag_path: str, revision: str = "") -> int:
     s = f"{asset_id} {tag_path}".lower()
+    rev = revision.strip().lower()
     if "cyborg/fp" in s or "fp_cyborg_hands" in s or "cyborg-fp" in s:
         return RECIPE_KINDS["fp_cyborg_hands"]
     if "cyborg" in s or "chief" in s:
@@ -679,8 +1063,10 @@ def _infer_recipe_kind(asset_id: str, tag_path: str) -> int:
         return RECIPE_KINDS["warthog_r8"]
     if "pelican" in s:
         return RECIPE_KINDS["pelican_r6"]
-    if "sniper" in s:
+    if "sniper-r9" in s or "sniper_r9" in s or ("sniper" in s and rev == "r9"):
         return RECIPE_KINDS["sniper_r9"]
+    if "sniper" in s:
+        return RECIPE_KINDS["fp_sniper"]
     if "plasma rifle" in s or "plasma_rifle" in s or "plasma-rifle" in s:
         return RECIPE_KINDS["fp_plasma_rifle"]
     if "plasma pistol" in s or "plasma_pistol" in s or "plasma-pistol" in s:
@@ -689,6 +1075,8 @@ def _infer_recipe_kind(asset_id: str, tag_path: str) -> int:
         return RECIPE_KINDS["fp_needler"]
     if "assault rifle" in s or "assault_rifle" in s or "assault-rifle" in s:
         return RECIPE_KINDS["fp_assault_rifle"]
+    if "pistol-r42" in s or "pistol_r42" in s or ("pistol" in s and rev == "r42"):
+        return RECIPE_KINDS["pistol_r42"]
     if "pistol" in s:
         return RECIPE_KINDS["fp_pistol"]
     if "shotgun" in s:
@@ -696,6 +1084,121 @@ def _infer_recipe_kind(asset_id: str, tag_path: str) -> int:
     if "rocket launcher" in s or "rocket_launcher" in s or "rocket-launcher" in s:
         return RECIPE_KINDS["fp_rocket_launcher"]
     return 0
+
+
+def _infer_recipe_version(revision: str, recipe_kind: int) -> int:
+    m = re.search(r"(\d+)$", revision.strip())
+    if m:
+        return int(m.group(1))
+    if recipe_kind == RECIPE_KINDS["pistol_r42"]:
+        return 42
+    if recipe_kind == RECIPE_KINDS["sniper_r9"]:
+        return 9
+    if recipe_kind == RECIPE_KINDS["chief_r15"]:
+        return 15
+    return 0
+
+
+def _node_name_hash(node_name: str) -> int:
+    folded = node_name.strip().lower().encode("utf-8")
+    return zlib.crc32(folded) & 0xFFFFFFFF
+
+
+def protected_faces_crc32(face_indices: Sequence[int]) -> int:
+    """Canonical IEEE CRC-32 over sorted ascending uint32 little-endian face indices."""
+    if not face_indices:
+        return 0
+    ordered = sorted(int(i) for i in face_indices)
+    payload = struct.pack(f"<{len(ordered)}I", *ordered)
+    return zlib.crc32(payload) & 0xFFFFFFFF
+
+
+def atlas_encode(
+    atlas_w: int,
+    atlas_h: int,
+    chart: AtlasChartRecord,
+    src_u: float,
+    src_v: float,
+) -> Tuple[float, float]:
+    """Encode source coordinate (p or uv512) into normalized [0, 1] bake UV."""
+    if chart.coord_mode not in (ATLAS_COORD_MIN_MAX_P, ATLAS_COORD_SIGNED_UV512):
+        raise ValueError(f"unsupported atlas coord_mode {chart.coord_mode}")
+    g = float(chart.gutter_px)
+    inner_w = chart.scale[0] - 2.0 * g
+    inner_h = chart.scale[1] - 2.0 * g
+    if inner_w <= 0.0 or inner_h <= 0.0 or atlas_w <= 0 or atlas_h <= 0:
+        raise ValueError("degenerate atlas chart bounds")
+    span_u = max(chart.src_max[0] - chart.src_min[0], 1e-6)
+    span_v = max(chart.src_max[1] - chart.src_min[1], 1e-6)
+    q_u = (src_u - chart.src_min[0]) / span_u
+    q_v = (src_v - chart.src_min[1]) / span_v
+    bake_u = (chart.origin[0] + g + q_u * inner_w) / float(atlas_w)
+    bake_v = (chart.origin[1] + g + q_v * inner_h) / float(atlas_h)
+    return bake_u, bake_v
+
+
+def atlas_decode(
+    atlas_w: int,
+    atlas_h: int,
+    chart: AtlasChartRecord,
+    bake_u: float,
+    bake_v: float,
+) -> Tuple[float, float]:
+    """Decode normalized [0, 1] bake UV back to source coordinate (p or uv512)."""
+    if chart.coord_mode not in (ATLAS_COORD_MIN_MAX_P, ATLAS_COORD_SIGNED_UV512):
+        raise ValueError(f"unsupported atlas coord_mode {chart.coord_mode}")
+    g = float(chart.gutter_px)
+    inner_w = chart.scale[0] - 2.0 * g
+    inner_h = chart.scale[1] - 2.0 * g
+    if inner_w <= 0.0 or inner_h <= 0.0 or atlas_w <= 0 or atlas_h <= 0:
+        raise ValueError("degenerate atlas chart bounds")
+    span_u = max(chart.src_max[0] - chart.src_min[0], 1e-6)
+    span_v = max(chart.src_max[1] - chart.src_min[1], 1e-6)
+    q_u = (bake_u * float(atlas_w) - chart.origin[0] - g) / inner_w
+    q_v = (bake_v * float(atlas_h) - chart.origin[1] - g) / inner_h
+    src_u = chart.src_min[0] + q_u * span_u
+    src_v = chart.src_min[1] + q_v * span_v
+    return src_u, src_v
+
+
+def sniper_decode_zone_local(
+    chart: AtlasChartRecord,
+    uv512_u: float,
+    uv512_v: float,
+) -> Tuple[float, float]:
+    """Decode Sniper R9 signed uv512 into zone-local coordinates."""
+    if chart.coord_mode != ATLAS_COORD_SIGNED_UV512:
+        raise ValueError("expected SIGNED_UV512 chart")
+    if uv512_u < 0.0:
+        gx = (-uv512_u / 512.0) * 4.0
+        gy = (1.0 + uv512_v / 512.0) * 4.0
+        fx = gx - math.floor(gx)
+        fy = gy - math.floor(gy)
+        return (fx - 0.02) / 0.96, (fy - 0.02) / 0.96
+    return uv512_u / 512.0, uv512_v / 512.0
+
+
+def _resolve_external_path(ref: str, base_dir: Optional[Path]) -> Optional[Path]:
+    """Resolve an external JSON path relative to base_dir or its ancestor repo root."""
+    p = Path(ref)
+    if p.is_absolute():
+        return p if p.is_file() else None
+    if base_dir is None:
+        return None
+    cand = base_dir / p
+    if cand.is_file():
+        return cand
+    # Walk up ancestors of base_dir (for manifest paths relative to repo root)
+    cur = base_dir.resolve()
+    for _ in range(6):
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+        cand = cur / p
+        if cand.is_file():
+            return cand
+    return None
 
 
 def _infer_shader_prefix(tag_path: str, shader_tags: Sequence[str]) -> str:
@@ -736,11 +1239,27 @@ def compile_handoff_dict(
     data: Dict[str, Any],
     source_name: str = "<memory>",
     asset_index: int = 0,
-) -> Tuple[AssetRecord, List[MaterialRecord], List[EmitterRecord], List[AttachmentRecord], List[UvRectRecord]]:
-    """Validate a parsed handoff.json dict and compile it into binary-ready records."""
+    base_dir: Optional[Path] = None,
+) -> Tuple[
+    AssetRecord,
+    List[MaterialRecord],
+    List[EmitterRecord],
+    List[AttachmentRecord],
+    List[UvRectRecord],
+    List[AtlasChartRecord],
+    List[RetailPartRecord],
+    List[RigidBatchRecord],
+    List[OpticRecord],
+]:
+    """Validate a parsed handoff.json dict and compile it into binary-ready v2 records."""
     errors: List[str] = []
     if not isinstance(data, dict):
         raise HandoffValidationError([f"{source_name}: root must be a JSON object"])
+
+    if base_dir is None and source_name and not source_name.startswith("<") and not source_name.startswith("builtin:"):
+        sp = Path(source_name)
+        if sp.is_file():
+            base_dir = sp.parent
 
     # --- Section 1: Manifest & Identity ---
     manifest = data.get("manifest")
@@ -781,10 +1300,10 @@ def compile_handoff_dict(
         errors.append(f"{source_name}: invalid manifest.category {raw_cat!r}")
         category = CAT_OTHER
 
-    # Recipe kind
+    # Recipe kind & explicit revision
     raw_recipe = manifest.get("recipe_kind")
     if raw_recipe is None:
-        recipe_kind = _infer_recipe_kind(asset_id, tag_path)
+        recipe_kind = _infer_recipe_kind(asset_id, tag_path, revision)
     elif isinstance(raw_recipe, str) and raw_recipe.strip().lower() in RECIPE_KINDS:
         recipe_kind = RECIPE_KINDS[raw_recipe.strip().lower()]
     elif _is_int(raw_recipe) and raw_recipe >= 0:
@@ -792,6 +1311,15 @@ def compile_handoff_dict(
     else:
         errors.append(f"{source_name}: invalid manifest.recipe_kind {raw_recipe!r}")
         recipe_kind = 0
+
+    raw_rver = manifest.get("recipe_version")
+    if raw_rver is None:
+        recipe_version = _infer_recipe_version(revision, recipe_kind)
+    elif _is_int(raw_rver) and raw_rver >= 0:
+        recipe_version = int(raw_rver)
+    else:
+        errors.append(f"{source_name}: invalid manifest.recipe_version {raw_rver!r}")
+        recipe_version = 0
 
     # Campaign-only & asset flags
     asset_flags = 0
@@ -819,6 +1347,98 @@ def compile_handoff_dict(
 
     if manifest.get("fallback_crowd") is True:
         asset_flags |= ASSET_FALLBACK_CROWD
+
+    # Explicit v2 asset flags
+    raw_no_bevel = manifest.get("no_generic_bevel")
+    if isinstance(raw_no_bevel, bool):
+        if raw_no_bevel:
+            asset_flags |= ASSET_NO_GENERIC_BEVEL
+    elif raw_no_bevel is not None:
+        errors.append(f"{source_name}: manifest.no_generic_bevel must be boolean")
+    elif recipe_kind in (
+        RECIPE_KINDS["pistol_r42"],
+        RECIPE_KINDS["sniper_r9"],
+        RECIPE_KINDS["chief_r15"],
+    ):
+        asset_flags |= ASSET_NO_GENERIC_BEVEL
+
+    raw_rigid_split = manifest.get("rigid_split_allowed")
+    if isinstance(raw_rigid_split, bool):
+        if raw_rigid_split:
+            asset_flags |= ASSET_RIGID_SPLIT_ALLOWED
+    elif raw_rigid_split is not None:
+        errors.append(f"{source_name}: manifest.rigid_split_allowed must be boolean")
+    elif recipe_kind in (
+        RECIPE_KINDS["chief_r15"],
+        RECIPE_KINDS["pistol_r42"],
+        RECIPE_KINDS["sniper_r9"],
+    ):
+        asset_flags |= ASSET_RIGID_SPLIT_ALLOWED
+
+    raw_mp_cc = manifest.get("mp_change_color")
+    if isinstance(raw_mp_cc, bool):
+        if raw_mp_cc:
+            asset_flags |= ASSET_MP_CHANGE_COLOR
+    elif raw_mp_cc is not None:
+        errors.append(f"{source_name}: manifest.mp_change_color must be boolean")
+
+    raw_prov_layout = manifest.get("provider_layout")
+    if isinstance(raw_prov_layout, bool):
+        if raw_prov_layout:
+            asset_flags |= ASSET_PROVIDER_LAYOUT
+    elif raw_prov_layout is not None:
+        errors.append(f"{source_name}: manifest.provider_layout must be boolean")
+
+    # Model variant (paired with folded tag_path as the registry key)
+    raw_variant = manifest.get("variant")
+    if raw_variant is not None:
+        if isinstance(raw_variant, str) and raw_variant.strip().lower() in VARIANT_NAMES:
+            variant = VARIANT_NAMES[raw_variant.strip().lower()]
+        elif _is_int(raw_variant) and 0 <= raw_variant <= VARIANT_FIRST_PERSON:
+            variant = int(raw_variant)
+        else:
+            errors.append(f"{source_name}: invalid manifest.variant {raw_variant!r}")
+            variant = VARIANT_ANY
+    else:
+        if "/fp/" in tag_path or asset_id.startswith("fp-") or recipe_kind in (
+            RECIPE_KINDS["pistol_r42"],
+            RECIPE_KINDS["sniper_r9"],
+        ):
+            variant = VARIANT_FIRST_PERSON
+        elif (asset_flags & ASSET_MP_CHANGE_COLOR) != 0 or "-mp-" in f"-{asset_id}-":
+            variant = VARIANT_MULTIPLAYER
+        elif (asset_flags & ASSET_CAMPAIGN_ONLY) != 0:
+            variant = VARIANT_CAMPAIGN
+        else:
+            variant = VARIANT_ANY
+
+    if variant == VARIANT_MULTIPLAYER and (asset_flags & ASSET_CAMPAIGN_ONLY) != 0:
+        asset_flags &= ~ASSET_CAMPAIGN_ONLY
+
+    # Optional versioned surface-correspondence stream flags
+    corr_flags = CORR_NONE
+    corr_version = 0
+    corr_sec = manifest.get("correspondence") or (
+        data.get("geometry", {}).get("correspondence") if isinstance(data.get("geometry"), dict) else None
+    )
+    if corr_sec is not None:
+        if not isinstance(corr_sec, dict):
+            errors.append(f"{source_name}: correspondence must be an object")
+        else:
+            if corr_sec.get("per_corner_bary") is True:
+                corr_flags |= CORR_PER_CORNER_BARY
+            if corr_sec.get("feature_local_uv") is True:
+                corr_flags |= CORR_FEATURE_LOCAL_UV
+            if corr_sec.get("spanning_marked") is True:
+                corr_flags |= CORR_SPANNING_MARKED
+            cver = corr_sec.get("version")
+            if cver is not None:
+                if _is_int(cver) and cver >= 0:
+                    corr_version = int(cver)
+                else:
+                    errors.append(f"{source_name}: correspondence.version must be non-negative int")
+            elif corr_flags != CORR_NONE:
+                corr_version = 1
 
     # Retail shader tags map
     shader_tags_map: Dict[str, Optional[int]] = {}
@@ -1282,6 +1902,7 @@ def compile_handoff_dict(
             "space", "defaults", "zones", "overrides", "bake", "flags", "source",
             "units", "raw_diffuse_weight", "inst_cc_weight", "emission", "new_zones",
             "bake_only", "reference_shader", "study_equations", "finish",
+            "optics", "optics_list", "gauge",
         }
         for mk, mv in mat_sec.items():
             if mk in skip_mat_keys or not isinstance(mv, dict):
@@ -1290,6 +1911,8 @@ def compile_handoff_dict(
 
     # --- Section 4: Geometry, LODs, Feature Priorities & Attachments ---
     lods = [LodTierSpec() for _ in range(LOD_TIERS)]
+    compact_tier = LodTierSpec()
+    has_compact_tier = False
     attachments_out: List[AttachmentRecord] = []
     essential_cnt = desirable_cnt = optional_cnt = 0
 
@@ -1310,11 +1933,7 @@ def compile_handoff_dict(
                     else:
                         optional_cnt = len(fv)
 
-        def _parse_lod_entry(tier_idx: int, entry: Dict[str, Any], ctx: str) -> None:
-            if not (0 <= tier_idx < LOD_TIERS):
-                errors.append(f"{ctx}: invalid LOD tier index {tier_idx}")
-                return
-            spec = lods[tier_idx]
+        def _parse_lod_into(spec: LodTierSpec, entry: Dict[str, Any], ctx: str, is_far: bool = False) -> None:
             role = str(entry.get("role", "")).strip().lower()
             is_test_only = "test only" in role or entry.get("test_only") is True
             enabled_val = entry.get("enabled")
@@ -1325,7 +1944,7 @@ def compile_handoff_dict(
                 spec.flags |= LOD_ENABLED
             if is_test_only:
                 spec.flags |= LOD_TEST_ONLY
-            if tier_idx == 3 and (spec.flags & LOD_ENABLED) != 0 and not is_test_only:
+            if is_far and (spec.flags & LOD_ENABLED) != 0 and not is_test_only:
                 nonlocal asset_flags
                 asset_flags |= ASSET_FAR_ENABLED
 
@@ -1417,8 +2036,15 @@ def compile_handoff_dict(
                         else:
                             errors.append(f"{ctx}.settings.{sk}: must be >= 0")
 
-        # Parse LOD proposals (chief-r15 list) / tiers (sniper-r9 dict) / lods (canonical dict or list)
-        tier_name_map = {"near": 0, "lod0": 0, "mid": 1, "lod1": 1, "compact": 1, "crowd": 2, "lod2": 2, "far": 3, "lod3": 3}
+        def _parse_lod_entry(tier_idx: int, entry: Dict[str, Any], ctx: str) -> None:
+            if not (0 <= tier_idx < LOD_TIERS):
+                errors.append(f"{ctx}: invalid LOD tier index {tier_idx}")
+                return
+            _parse_lod_into(lods[tier_idx], entry, ctx, is_far=(tier_idx == 3))
+
+        # Parse LOD proposals (chief-r15 list) / tiers (pistol-r42, sniper-r9 dict) / lods (canonical dict or list).
+        # NEVER stuff 'compact' into lods[1] (Mid): route it exclusively to compact_tier!
+        tier_name_map = {"near": 0, "lod0": 0, "mid": 1, "lod1": 1, "crowd": 2, "lod2": 2, "far": 3, "lod3": 3}
         if isinstance(geo_sec.get("lod_proposals"), list):
             for idx, item in enumerate(geo_sec["lod_proposals"]):
                 if not isinstance(item, dict):
@@ -1427,6 +2053,10 @@ def compile_handoff_dict(
                 t_idx = item.get("tier")
                 if not _is_int(t_idx):
                     role_w = str(item.get("role", "")).strip().lower().split(" ")[0]
+                    if role_w == "compact":
+                        _parse_lod_into(compact_tier, item, f"{source_name}: geometry.lod_proposals[{idx}]")
+                        has_compact_tier = True
+                        continue
                     t_idx = tier_name_map.get(role_w, idx)
                 _parse_lod_entry(int(t_idx), item, f"{source_name}: geometry.lod_proposals[{idx}]")
         elif isinstance(geo_sec.get("lods"), dict):
@@ -1434,7 +2064,12 @@ def compile_handoff_dict(
                 if not isinstance(tdict, dict):
                     errors.append(f"{source_name}: geometry.lods.{tname} must be an object")
                     continue
-                t_idx = tier_name_map.get(str(tname).strip().lower())
+                tkey = str(tname).strip().lower()
+                if tkey == "compact":
+                    _parse_lod_into(compact_tier, tdict, f"{source_name}: geometry.lods.{tname}")
+                    has_compact_tier = True
+                    continue
+                t_idx = tier_name_map.get(tkey)
                 if t_idx is None:
                     errors.append(f"{source_name}: geometry.lods unknown tier {tname!r}")
                     continue
@@ -1445,10 +2080,20 @@ def compile_handoff_dict(
                     _parse_lod_entry(idx, tdict, f"{source_name}: geometry.lods[{idx}]")
         elif isinstance(geo_sec.get("tiers"), dict):
             for tname, tdict in geo_sec["tiers"].items():
-                if isinstance(tdict, dict):
-                    t_idx = tier_name_map.get(str(tname).strip().lower())
-                    if t_idx is not None:
-                        _parse_lod_entry(t_idx, tdict, f"{source_name}: geometry.tiers.{tname}")
+                if not isinstance(tdict, dict):
+                    continue
+                tkey = str(tname).strip().lower()
+                if tkey == "compact":
+                    _parse_lod_into(compact_tier, tdict, f"{source_name}: geometry.tiers.{tname}")
+                    has_compact_tier = True
+                    continue
+                t_idx = tier_name_map.get(tkey)
+                if t_idx is not None:
+                    _parse_lod_entry(t_idx, tdict, f"{source_name}: geometry.tiers.{tname}")
+
+        if isinstance(geo_sec.get("compact"), dict):
+            _parse_lod_into(compact_tier, geo_sec["compact"], f"{source_name}: geometry.compact")
+            has_compact_tier = True
 
         # Parse attachments (canonical list OR pilot-r4 single attachment fields)
         raw_atts = geo_sec.get("attachments")
@@ -1678,6 +2323,799 @@ def compile_handoff_dict(
                 )
             )
 
+    # --- Section 6: Quality Policy (never stuff Compact into Mid) ---
+    raw_qpol = manifest.get("quality_policy")
+    if raw_qpol is None and isinstance(geo_sec, dict):
+        raw_qpol = geo_sec.get("quality_policy")
+    if raw_qpol is not None:
+        if isinstance(raw_qpol, str) and raw_qpol.strip().lower() in QUALITY_NAMES:
+            quality_policy = QUALITY_NAMES[raw_qpol.strip().lower()]
+        elif _is_int(raw_qpol) and 0 <= raw_qpol <= QUALITY_FIXED_COMPACT:
+            quality_policy = int(raw_qpol)
+        else:
+            errors.append(f"{source_name}: invalid quality_policy {raw_qpol!r}")
+            quality_policy = QUALITY_DISTANCE_TIERED
+    else:
+        lod_note = str(geo_sec.get("lod", "")).lower() if isinstance(geo_sec, dict) else ""
+        if has_compact_tier or "no distance switching" in lod_note or "fixed quality" in lod_note or "fixed fallback" in lod_note:
+            quality_policy = QUALITY_FIXED_NEAR
+        else:
+            quality_policy = QUALITY_DISTANCE_TIERED
+
+    raw_stier = manifest.get("selected_tier")
+    if raw_stier is None and isinstance(geo_sec, dict):
+        raw_stier = geo_sec.get("selected_tier")
+    if raw_stier is not None:
+        stier_map = {"near": TIER_NEAR, "mid": TIER_MID, "crowd": TIER_CROWD, "far": TIER_FAR, "compact": TIER_COMPACT}
+        if isinstance(raw_stier, str) and raw_stier.strip().lower() in stier_map:
+            selected_tier = stier_map[raw_stier.strip().lower()]
+        elif _is_int(raw_stier) and 0 <= raw_stier <= TIER_COMPACT:
+            selected_tier = int(raw_stier)
+        else:
+            errors.append(f"{source_name}: invalid selected_tier {raw_stier!r}")
+            selected_tier = TIER_NEAR
+    else:
+        selected_tier = TIER_COMPACT if quality_policy == QUALITY_FIXED_COMPACT else TIER_NEAR
+
+    # --- Section 7: External geometry/atlas.json & Provider-Defined Atlas Layout ---
+    atlas_charts_out: List[AtlasChartRecord] = []
+    atlas_crc = 0
+    atlas_width = bake.atlas_width
+    atlas_height = bake.atlas_height
+    atlas_gutter_px = 0
+    atlas_coord_mode = ATLAS_COORD_NONE
+
+    bake_sec_ref = None
+    if isinstance(mat_sec, dict):
+        bake_sec_ref = mat_sec.get("bake") or data.get("bake")
+    if isinstance(bake_sec_ref, dict) and _is_int(bake_sec_ref.get("gutter")):
+        if int(bake_sec_ref["gutter"]) < 0:
+            errors.append(f"{source_name}: materials.bake.gutter must be >= 0")
+        else:
+            atlas_gutter_px = int(bake_sec_ref["gutter"])
+
+    atlas_ref: Optional[str] = None
+    if isinstance(bake_sec_ref, dict) and isinstance(bake_sec_ref.get("layout"), str):
+        if bake_sec_ref["layout"].strip().lower().endswith(".json"):
+            atlas_ref = bake_sec_ref["layout"].strip()
+    if atlas_ref is None and isinstance(uv_sec, dict) and isinstance(uv_sec.get("layout"), str):
+        if uv_sec["layout"].strip().lower().endswith(".json"):
+            atlas_ref = uv_sec["layout"].strip()
+
+    atlas_obj: Optional[Dict[str, Any]] = None
+    if isinstance(data.get("atlas"), dict):
+        atlas_obj = data["atlas"]
+        atlas_raw = json.dumps(atlas_obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        atlas_crc = zlib.crc32(atlas_raw) & 0xFFFFFFFF
+    elif atlas_ref is not None:
+        resolved_atlas = _resolve_external_path(atlas_ref, base_dir)
+        if resolved_atlas is None:
+            errors.append(f"{source_name}: missing referenced atlas layout {atlas_ref!r}")
+        else:
+            try:
+                atlas_raw = resolved_atlas.read_bytes()
+                atlas_crc = zlib.crc32(atlas_raw) & 0xFFFFFFFF
+                parsed_atlas = json.loads(atlas_raw.decode("utf-8"))
+                if not isinstance(parsed_atlas, dict):
+                    errors.append(f"{source_name}: atlas layout {atlas_ref!r} must be a JSON object")
+                else:
+                    atlas_obj = parsed_atlas
+            except Exception as exc:
+                errors.append(f"{source_name}: failed to parse atlas layout {atlas_ref!r}: {exc}")
+
+    # Build recipe_id -> part_id mapping from materials.bake.recipe_ids when available
+    recipe_to_part_hint: Dict[int, int] = {}
+    if isinstance(bake_sec_ref, dict) and isinstance(bake_sec_ref.get("recipe_ids"), dict):
+        rkeys = sorted(int(k) for k in bake_sec_ref["recipe_ids"].keys() if str(k).isdigit())
+        if recipe_kind == RECIPE_KINDS["sniper_r9"]:
+            # Sniper R9 retail parts are 0 (metal/recipe 10) and 2 (grip/recipe 11)
+            recipe_to_part_hint = {10: 0, 11: 2}
+        else:
+            for idx_rk, rk in enumerate(rkeys):
+                recipe_to_part_hint[rk] = idx_rk
+
+    # Zone study_id -> zone name map for friendly Pistol chart labeling
+    pistol_zone_by_part_study: Dict[Tuple[int, int], str] = {}
+    if isinstance(mat_sec, dict) and isinstance(mat_sec.get("zones"), dict):
+        for zn, zd in mat_sec["zones"].items():
+            if not isinstance(zd, dict) or not _is_int(zd.get("study_id")):
+                continue
+            st = _fold_path(str(zd.get("shader_tag", "")))
+            pid_guess = 1 if st.endswith("/black") else 0
+            pistol_zone_by_part_study[(pid_guess, int(zd["study_id"]))] = str(zn)
+
+    if atlas_obj is not None:
+        raw_asize = atlas_obj.get("size")
+        if _is_int(raw_asize) and raw_asize > 0:
+            aw, ah = int(raw_asize), int(raw_asize)
+        elif (
+            isinstance(raw_asize, (list, tuple))
+            and len(raw_asize) == 2
+            and _is_int(raw_asize[0])
+            and _is_int(raw_asize[1])
+            and raw_asize[0] > 0
+            and raw_asize[1] > 0
+        ):
+            aw, ah = int(raw_asize[0]), int(raw_asize[1])
+        else:
+            errors.append(f"{source_name}: atlas.json missing valid 'size'")
+            aw, ah = 0, 0
+
+        if aw > 0 and ah > 0:
+            if isinstance(bake_sec_ref, dict) and isinstance(bake_sec_ref.get("size"), (list, tuple)) and len(bake_sec_ref["size"]) == 2:
+                bw, bh = bake_sec_ref["size"]
+                if _is_int(bw) and _is_int(bh) and (int(bw) != aw or int(bh) != ah):
+                    errors.append(f"{source_name}: atlas.json size {aw}x{ah} disagrees with materials.bake.size {bw}x{bh}")
+            atlas_width, atlas_height = aw, ah
+            bake.atlas_width, bake.atlas_height = aw, ah
+
+        raw_agutter = atlas_obj.get("gutter")
+        if raw_agutter is not None:
+            if not (_is_int(raw_agutter) and raw_agutter >= 0):
+                errors.append(f"{source_name}: atlas.json gutter must be non-negative integer")
+            else:
+                agutter = int(raw_agutter)
+                if isinstance(bake_sec_ref, dict) and _is_int(bake_sec_ref.get("gutter")) and int(bake_sec_ref["gutter"]) != agutter:
+                    errors.append(
+                        f"{source_name}: atlas.json gutter ({agutter}) disagrees with materials.bake.gutter ({bake_sec_ref['gutter']})"
+                    )
+                atlas_gutter_px = agutter
+                if bake.gutter_band_count == 0:
+                    bake.gutter_band_count = agutter
+
+        origin_str = str(atlas_obj.get("origin", "top left")).lower()
+        base_chart_flags = CHART_TOP_LEFT_ORIGIN if "top" in origin_str else 0
+
+        if isinstance(atlas_obj.get("parts"), dict):
+            # Pistol R42 style: keyed by (part_id, chart_id) with min_p / max_p
+            atlas_coord_mode = ATLAS_COORD_MIN_MAX_P
+            part_keys_sorted = sorted(atlas_obj["parts"].keys(), key=lambda x: int(x) if str(x).isdigit() else 0)
+            chart_part_counts: Dict[int, int] = {}
+            for pk in part_keys_sorted:
+                pdict = atlas_obj["parts"][pk]
+                if isinstance(pdict, dict):
+                    for ck in pdict.keys():
+                        if str(ck).isdigit():
+                            cid_i = int(ck)
+                            chart_part_counts[cid_i] = chart_part_counts.get(cid_i, 0) + 1
+
+            for pk in part_keys_sorted:
+                if not str(pk).isdigit():
+                    errors.append(f"{source_name}: atlas.json parts key {pk!r} must be integer")
+                    continue
+                pid = int(pk)
+                pdict = atlas_obj["parts"][pk]
+                if not isinstance(pdict, dict):
+                    errors.append(f"{source_name}: atlas.json parts[{pk!r}] must be an object")
+                    continue
+                mat_tok = 10 + pid
+                if isinstance(bake_sec_ref, dict) and isinstance(bake_sec_ref.get("recipe_ids"), dict):
+                    rkeys = sorted(int(k) for k in bake_sec_ref["recipe_ids"].keys() if str(k).isdigit())
+                    if pid < len(rkeys):
+                        mat_tok = rkeys[pid]
+                for ck in sorted(pdict.keys(), key=lambda x: int(x) if str(x).isdigit() else 0):
+                    if not str(ck).isdigit():
+                        errors.append(f"{source_name}: atlas.json parts[{pk}][{ck!r}] must be integer")
+                        continue
+                    cid = int(ck)
+                    cd = pdict[ck]
+                    cctx = f"{source_name}: atlas.parts[{pid}][{cid}]"
+                    if not isinstance(cd, dict):
+                        errors.append(f"{cctx}: must be an object")
+                        continue
+                    xywh = cd.get("xywh")
+                    min_p = cd.get("min_p")
+                    max_p = cd.get("max_p")
+                    if not (isinstance(xywh, list) and len(xywh) == 4 and all(_is_number(v) for v in xywh)):
+                        errors.append(f"{cctx}.xywh: expected [x, y, w, h]")
+                        continue
+                    if not (isinstance(min_p, list) and len(min_p) == 2 and all(_is_number(v) for v in min_p)):
+                        errors.append(f"{cctx}.min_p: expected [u, v]")
+                        continue
+                    if not (isinstance(max_p, list) and len(max_p) == 2 and all(_is_number(v) for v in max_p)):
+                        errors.append(f"{cctx}.max_p: expected [u, v]")
+                        continue
+                    x, y, w, h = (float(xywh[0]), float(xywh[1]), float(xywh[2]), float(xywh[3]))
+                    if w <= 2.0 * atlas_gutter_px or h <= 2.0 * atlas_gutter_px:
+                        errors.append(f"{cctx}.xywh: inner area non-positive for gutter={atlas_gutter_px}")
+                        continue
+                    if atlas_width > 0 and atlas_height > 0 and (x < 0 or y < 0 or x + w > atlas_width or y + h > atlas_height):
+                        errors.append(f"{cctx}.xywh: rect [{x},{y},{w},{h}] outside {atlas_width}x{atlas_height}")
+                        continue
+                    cflags = base_chart_flags
+                    if chart_part_counts.get(cid, 0) > 1:
+                        cflags |= CHART_SHARED_CHART_ID
+                    if recipe_kind == RECIPE_KINDS["pistol_r42"] and pid == 1 and cid in (30, 31):
+                        cflags |= CHART_OPTIC_INSERT
+                    bones = cd.get("bones", [])
+                    bname = str(bones[0]).strip() if isinstance(bones, list) and bones else ""
+                    zname = pistol_zone_by_part_study.get((pid, cid), f"p{pid}_c{cid}")
+                    atlas_charts_out.append(
+                        AtlasChartRecord(
+                            zone_name=zname,
+                            bone_name=bname,
+                            asset_index=asset_index,
+                            part_id=pid,
+                            chart_id=cid,
+                            material_idx=mat_tok,
+                            coord_mode=ATLAS_COORD_MIN_MAX_P,
+                            zone_id=cid if (pid, cid) in pistol_zone_by_part_study else UNASSIGNED_U32,
+                            flags=cflags,
+                            gutter_px=atlas_gutter_px,
+                            u0=x / float(atlas_width),
+                            v0=y / float(atlas_height),
+                            u1=(x + w) / float(atlas_width),
+                            v1=(y + h) / float(atlas_height),
+                            src_min=(float(min_p[0]), float(min_p[1])),
+                            src_max=(float(max_p[0]), float(max_p[1])),
+                            origin=(x, y),
+                            scale=(w, h),
+                        )
+                    )
+        elif isinstance(atlas_obj.get("zones"), dict):
+            # Sniper R9 style: keyed by (part_id from recipe, zone_id) with signed min_uv512 / max_uv512
+            atlas_coord_mode = ATLAS_COORD_SIGNED_UV512
+            parsed_zones: List[AtlasChartRecord] = []
+            for zk, zd in atlas_obj["zones"].items():
+                if not str(zk).isdigit() or not isinstance(zd, dict):
+                    errors.append(f"{source_name}: atlas.json zones[{zk!r}] must be int-keyed object")
+                    continue
+                zid = int(zk)
+                zctx = f"{source_name}: atlas.zones[{zid}]"
+                xywh = zd.get("xywh")
+                min_uv = zd.get("min_uv512")
+                max_uv = zd.get("max_uv512")
+                recipe_tok = zd.get("recipe", 0)
+                if not (_is_int(recipe_tok) and recipe_tok >= 0):
+                    errors.append(f"{zctx}.recipe: expected non-negative int")
+                    continue
+                if not (isinstance(xywh, list) and len(xywh) == 4 and all(_is_number(v) for v in xywh)):
+                    errors.append(f"{zctx}.xywh: expected [x, y, w, h]")
+                    continue
+                if not (isinstance(min_uv, list) and len(min_uv) == 2 and all(_is_number(v) for v in min_uv)):
+                    errors.append(f"{zctx}.min_uv512: expected [u, v]")
+                    continue
+                if not (isinstance(max_uv, list) and len(max_uv) == 2 and all(_is_number(v) for v in max_uv)):
+                    errors.append(f"{zctx}.max_uv512: expected [u, v]")
+                    continue
+                x, y, w, h = (float(xywh[0]), float(xywh[1]), float(xywh[2]), float(xywh[3]))
+                if w <= 2.0 * atlas_gutter_px or h <= 2.0 * atlas_gutter_px:
+                    errors.append(f"{zctx}.xywh: inner area non-positive for gutter={atlas_gutter_px}")
+                    continue
+                if atlas_width > 0 and atlas_height > 0 and (x < 0 or y < 0 or x + w > atlas_width or y + h > atlas_height):
+                    errors.append(f"{zctx}.xywh: rect [{x},{y},{w},{h}] outside {atlas_width}x{atlas_height}")
+                    continue
+                pid = recipe_to_part_hint.get(int(recipe_tok), 0 if int(recipe_tok) == 10 else 2)
+                cflags = base_chart_flags
+                if float(min_uv[0]) < 0.0:
+                    cflags |= CHART_NEGATIVE_U_GRID
+                if zid == 35:
+                    cflags |= CHART_ZONE35_RIGHT_HALF
+                if zid in (32, 33, 34):
+                    cflags |= CHART_POSITIVE_BRANCH
+                zname = str(zd.get("zone", f"zone_{zid}")).strip()
+                parsed_zones.append(
+                    AtlasChartRecord(
+                        zone_name=zname,
+                        bone_name="",
+                        asset_index=asset_index,
+                        part_id=pid,
+                        chart_id=zid,
+                        material_idx=int(recipe_tok),
+                        coord_mode=ATLAS_COORD_SIGNED_UV512,
+                        zone_id=zid,
+                        flags=cflags,
+                        gutter_px=atlas_gutter_px,
+                        u0=x / float(atlas_width),
+                        v0=y / float(atlas_height),
+                        u1=(x + w) / float(atlas_width),
+                        v1=(y + h) / float(atlas_height),
+                        src_min=(float(min_uv[0]), float(min_uv[1])),
+                        src_max=(float(max_uv[0]), float(max_uv[1])),
+                        origin=(x, y),
+                        scale=(w, h),
+                    )
+                )
+            parsed_zones.sort(key=lambda c: (c.part_id, c.chart_id))
+            atlas_charts_out.extend(parsed_zones)
+        else:
+            errors.append(f"{source_name}: atlas.json must contain 'parts' or 'zones'")
+    elif (asset_flags & ASSET_PROVIDER_LAYOUT) != 0 or recipe_kind == RECIPE_KINDS["chief_r15"]:
+        atlas_coord_mode = ATLAS_COORD_PROVIDER_DEFINED
+        asset_flags |= ASSET_PROVIDER_LAYOUT
+        if atlas_width == 0:
+            atlas_width = bake.atlas_width or 512
+        if atlas_height == 0:
+            atlas_height = bake.atlas_height or 512
+
+    # --- Section 8: Per-Part Retail Fingerprints (retail.json or inline retail_parts) ---
+    retail_parts_out: List[RetailPartRecord] = []
+    retail_ref: Optional[str] = None
+    if isinstance(uv_sec, dict):
+        for rk in ("path", "membership"):
+            rv = uv_sec.get(rk)
+            if isinstance(rv, str) and rv.strip().lower().endswith(".json"):
+                retail_ref = rv.strip()
+                break
+    if retail_ref is None and isinstance(geo_sec, dict):
+        rv = geo_sec.get("retail_counts")
+        if isinstance(rv, str) and rv.strip().lower().endswith(".json"):
+            retail_ref = rv.strip()
+
+    retail_data: Any = None
+    if isinstance(data.get("retail_parts"), list):
+        retail_data = data["retail_parts"]
+    elif retail_ref is not None and base_dir is not None:
+        resolved_retail = _resolve_external_path(retail_ref, base_dir)
+        if resolved_retail is None:
+            errors.append(f"{source_name}: missing referenced retail fingerprint file {retail_ref!r}")
+        else:
+            try:
+                retail_data = json.loads(resolved_retail.read_text(encoding="utf-8"))
+            except Exception as exc:
+                errors.append(f"{source_name}: failed to parse retail file {retail_ref!r}: {exc}")
+
+    # Optional verification.results (e.g. Pistol R42 results.json protected_faces = 1444)
+    results_protected_faces = 0
+    ver_sec = data.get("verification")
+    if isinstance(ver_sec, dict) and isinstance(ver_sec.get("results"), str) and base_dir is not None:
+        res_path = _resolve_external_path(ver_sec["results"].strip(), base_dir)
+        if res_path is not None:
+            try:
+                res_obj = json.loads(res_path.read_text(encoding="utf-8"))
+                if isinstance(res_obj, dict):
+                    for k in ("near", "r42", "compact"):
+                        sub = res_obj.get(k)
+                        if isinstance(sub, dict) and _is_int(sub.get("protected_faces")) and sub["protected_faces"] > 0:
+                            results_protected_faces = int(sub["protected_faces"])
+                            break
+            except Exception:
+                pass
+
+    def _expand_ranges(ranges_list: Any) -> List[int]:
+        out: List[int] = []
+        if not isinstance(ranges_list, list):
+            return out
+        for item in ranges_list:
+            if isinstance(item, list) and len(item) == 2 and _is_int(item[0]) and _is_int(item[1]):
+                lo, hi = int(item[0]), int(item[1])
+                if lo <= hi:
+                    out.extend(range(lo, hi + 1))
+        return out
+
+    if isinstance(retail_data, list):
+        # Pistol R42 / Sniper R9 / canonical retail_parts list
+        shader_list = list(shader_tags_map.keys())
+        for idx_rp, rp in enumerate(retail_data):
+            if not isinstance(rp, dict):
+                errors.append(f"{source_name}: retail_parts[{idx_rp}] must be an object")
+                continue
+            pid = int(rp["part"]) if _is_int(rp.get("part")) else idx_rp
+            v_cnt = int(rp.get("vertices", rp.get("vertex_count", 0)) or 0)
+            t_cnt = int(rp.get("triangles", rp.get("triangle_count", rp.get("tri_count", 0))) or 0)
+            rlod = int(rp.get("retail_lod", 0) or 0)
+            rflags = 0
+
+            raw_sh = rp.get("shader") or rp.get("shader_tag") or ""
+            if not raw_sh and recipe_kind == RECIPE_KINDS["sniper_r9"]:
+                if pid == 0:
+                    raw_sh = "weapons/sniper rifle/shaders/sniper rifle metal"
+                elif pid == 2:
+                    raw_sh = "weapons/sniper rifle/shaders/sniper rifle grip"
+            elif not raw_sh and idx_rp < len(shader_list):
+                raw_sh = shader_list[idx_rp]
+            sh_folded = _fold_path(str(raw_sh)) if raw_sh else ""
+            if sh_folded:
+                rflags |= RPART_HAS_SHADER_TAG
+
+            uv_sha = b"\x00" * 32
+            if rp.get("canonical_uv_sha256") or rp.get("uv_sha256"):
+                h = _parse_sha256(
+                    errors,
+                    f"{source_name}: retail_parts[{idx_rp}].uv_sha256",
+                    rp.get("canonical_uv_sha256", rp.get("uv_sha256")),
+                )
+                if h is not None:
+                    uv_sha = h
+                    rflags |= RPART_HAS_UV_SHA256
+
+            src_sha = b"\x00" * 32
+            if rp.get("source_sha256"):
+                h = _parse_sha256(errors, f"{source_name}: retail_parts[{idx_rp}].source_sha256", rp["source_sha256"])
+                if h is not None:
+                    src_sha = h
+                    rflags |= RPART_HAS_SOURCE_SHA256
+
+            prot_cnt = 0
+            prot_crc = 0
+            if isinstance(rp.get("protected_face_indices"), list):
+                pidx = [int(x) for x in rp["protected_face_indices"] if _is_int(x) and x >= 0]
+                prot_cnt = len(pidx)
+                prot_crc = protected_faces_crc32(pidx)
+                if prot_cnt > 0:
+                    rflags |= RPART_HAS_PROTECTED_CRC
+            elif isinstance(rp.get("protected_face_ranges"), list):
+                pidx = _expand_ranges(rp["protected_face_ranges"])
+                prot_cnt = len(pidx)
+                prot_crc = protected_faces_crc32(pidx)
+                if prot_cnt > 0:
+                    rflags |= RPART_HAS_PROTECTED_CRC
+            elif isinstance(rp.get("charts"), list):
+                # Sniper R9 retail.json: extract exact "preserve R7" protected face ranges
+                pidx = []
+                for ch_item in rp["charts"]:
+                    if isinstance(ch_item, dict) and str(ch_item.get("name", "")).strip().lower() == "preserve r7":
+                        pidx.extend(_expand_ranges(ch_item.get("ranges")))
+                if pidx:
+                    uniq = sorted(set(pidx))
+                    prot_cnt = len(uniq)
+                    prot_crc = protected_faces_crc32(uniq)
+                    rflags |= RPART_HAS_PROTECTED_CRC
+
+            if _is_int(rp.get("protected_face_count")) and rp["protected_face_count"] > 0:
+                prot_cnt = int(rp["protected_face_count"])
+            if rp.get("protected_face_crc") is not None:
+                raw_pcrc = rp["protected_face_crc"]
+                if _is_int(raw_pcrc) and 0 <= raw_pcrc <= 0xFFFFFFFF:
+                    prot_crc = int(raw_pcrc)
+                    rflags |= RPART_HAS_PROTECTED_CRC
+                elif isinstance(raw_pcrc, str):
+                    try:
+                        prot_crc = int(raw_pcrc, 16) & 0xFFFFFFFF
+                        rflags |= RPART_HAS_PROTECTED_CRC
+                    except ValueError:
+                        errors.append(f"{source_name}: retail_parts[{idx_rp}].protected_face_crc invalid hex")
+
+            if prot_cnt == 0 and pid == 0 and results_protected_faces > 0:
+                prot_cnt = results_protected_faces
+
+            retail_parts_out.append(
+                RetailPartRecord(
+                    shader_tag=sh_folded,
+                    asset_index=asset_index,
+                    part_id=pid,
+                    retail_lod=rlod,
+                    vertex_count=v_cnt,
+                    tri_count=t_cnt,
+                    protected_face_count=prot_cnt,
+                    protected_face_crc=prot_crc,
+                    flags=rflags,
+                    uv_sha256=uv_sha,
+                    source_sha256=src_sha,
+                )
+            )
+    elif isinstance(retail_data, dict):
+        # Chief R15 style retail.json (lods[], charts[], armor_face_ranges[])
+        rlods = retail_data.get("lods", [])
+        if isinstance(rlods, list) and rlods and isinstance(rlods[0], dict):
+            lod0_uv_sha = lods[0].source_uv_sha256 if (lods[0].flags & LOD_HAS_UV_HASH) else (b"\x00" * 32)
+            has_lod0_uv = (lods[0].flags & LOD_HAS_UV_HASH) != 0
+            # Armor face ranges CRC if present
+            armor_faces: List[int] = []
+            afr = retail_data.get("armor_face_ranges")
+            if isinstance(afr, list):
+                for item in afr:
+                    if isinstance(item, list) and len(item) >= 2 and _is_int(item[0]) and _is_int(item[1]):
+                        start, cnt = int(item[0]), int(item[1])
+                        armor_faces.extend(range(start, start + cnt))
+            armor_crc = protected_faces_crc32(armor_faces) if armor_faces else 0
+
+            for pid_c, (sh_raw, counts) in enumerate(rlods[0].items()):
+                if not isinstance(counts, dict):
+                    continue
+                sh_f = _fold_path(str(sh_raw))
+                is_armor = sh_f.endswith("/armor")
+                rflags = RPART_HAS_SHADER_TAG
+                uv_bytes = lod0_uv_sha if (is_armor and has_lod0_uv) else (b"\x00" * 32)
+                if is_armor and has_lod0_uv:
+                    rflags |= RPART_HAS_UV_SHA256
+                pcnt = len(armor_faces) if (is_armor and armor_faces) else 0
+                pcrc = armor_crc if (is_armor and armor_faces) else 0
+                if pcnt > 0:
+                    rflags |= RPART_HAS_PROTECTED_CRC
+                retail_parts_out.append(
+                    RetailPartRecord(
+                        shader_tag=sh_f,
+                        asset_index=asset_index,
+                        part_id=pid_c,
+                        retail_lod=0,
+                        vertex_count=int(counts.get("vertices", 0) or 0),
+                        tri_count=int(counts.get("triangles", 0) or 0),
+                        protected_face_count=pcnt,
+                        protected_face_crc=pcrc,
+                        flags=rflags,
+                        uv_sha256=uv_bytes,
+                    )
+                )
+        # Provider-defined retail chart bounds (e.g. Chief R15 26 charts)
+        if atlas_coord_mode == ATLAS_COORD_PROVIDER_DEFINED and not atlas_charts_out and isinstance(retail_data.get("charts"), list):
+            aw_f = float(atlas_width or 512)
+            ah_f = float(atlas_height or 512)
+            for ch_item in retail_data["charts"]:
+                if not isinstance(ch_item, dict) or not _is_int(ch_item.get("chart")):
+                    continue
+                bpx = ch_item.get("bounds_px")
+                if not (isinstance(bpx, list) and len(bpx) == 4 and all(_is_number(v) for v in bpx)):
+                    continue
+                u0_px, v0_px, u1_px, v1_px = (float(bpx[0]), float(bpx[1]), float(bpx[2]), float(bpx[3]))
+                nodes_list = ch_item.get("nodes", [])
+                bname = str(nodes_list[0]).strip() if isinstance(nodes_list, list) and nodes_list else ""
+                cid = int(ch_item["chart"])
+                atlas_charts_out.append(
+                    AtlasChartRecord(
+                        zone_name=f"chart_{cid}",
+                        bone_name=bname,
+                        asset_index=asset_index,
+                        part_id=0,
+                        chart_id=cid,
+                        material_idx=0,
+                        coord_mode=ATLAS_COORD_PROVIDER_DEFINED,
+                        zone_id=UNASSIGNED_U32,
+                        flags=CHART_TOP_LEFT_ORIGIN,
+                        gutter_px=atlas_gutter_px,
+                        u0=u0_px / aw_f,
+                        v0=v0_px / ah_f,
+                        u1=u1_px / aw_f,
+                        v1=v1_px / ah_f,
+                        src_min=(u0_px, v0_px),
+                        src_max=(u1_px, v1_px),
+                        origin=(u0_px, v0_px),
+                        scale=(max(u1_px - u0_px, 0.0), max(v1_px - v0_px, 0.0)),
+                    )
+                )
+
+    # --- Section 9: Rigid Batch Descriptors ---
+    rigid_batches_out: List[RigidBatchRecord] = []
+    if isinstance(geo_sec, dict):
+        retail_nodes = geo_sec.get("retail_nodes", [])
+        if not isinstance(retail_nodes, list):
+            retail_nodes = []
+
+        def _parse_batch_list(batch_list: Any, is_compact: bool) -> None:
+            if not isinstance(batch_list, list):
+                return
+            for bdict in batch_list:
+                if not isinstance(bdict, dict):
+                    continue
+                node_idx = int(bdict.get("node", bdict.get("node_index", 0)) or 0)
+                bname = str(bdict.get("bone", bdict.get("node_name", ""))).strip()
+                if not bname and 0 <= node_idx < len(retail_nodes):
+                    bname = str(retail_nodes[node_idx]).strip()
+                if "part" in bdict and _is_int(bdict["part"]):
+                    pid = int(bdict["part"])
+                    mat_i = 10 + pid
+                elif "recipe" in bdict and _is_int(bdict["recipe"]):
+                    mat_i = int(bdict["recipe"])
+                    pid = recipe_to_part_hint.get(mat_i, 0 if mat_i == 10 else 2)
+                else:
+                    pid = int(bdict.get("part_id", 0) or 0)
+                    mat_i = int(bdict.get("material_idx", pid) or 0)
+                bflags = BATCH_RIGID if bdict.get("rigid", True) else 0
+                if is_compact:
+                    bflags |= BATCH_TIER_COMPACT
+                if bdict.get("optional_split") is True:
+                    bflags |= BATCH_OPTIONAL_SPLIT
+                scale_h = float(bdict.get("scale_hint", 1.0))
+                if "scale_hint" in bdict and abs(scale_h - 1.0) > 1e-6:
+                    bflags |= BATCH_HAS_SCALE
+                elif recipe_kind == RECIPE_KINDS["pistol_r42"] and bname.lower() == "frame slide":
+                    scale_h = 1.15
+                    bflags |= BATCH_HAS_SCALE
+                rigid_batches_out.append(
+                    RigidBatchRecord(
+                        node_name=bname,
+                        asset_index=asset_index,
+                        part_id=pid,
+                        material_idx=mat_i,
+                        node_index=node_idx,
+                        node_name_hash=_node_name_hash(bname),
+                        rigid_flag=bflags,
+                        vertex_count=int(bdict.get("vertices", bdict.get("vertex_count", 0)) or 0),
+                        tri_count=int(bdict.get("triangles", bdict.get("tri_count", 0)) or 0),
+                        scale_hint=scale_h,
+                    )
+                )
+
+        if isinstance(geo_sec.get("rigid_batches"), list):
+            _parse_batch_list(geo_sec["rigid_batches"], is_compact=False)
+        elif isinstance(geo_sec.get("tiers"), dict):
+            near_t = geo_sec["tiers"].get("near")
+            if isinstance(near_t, dict) and isinstance(near_t.get("batches"), list):
+                _parse_batch_list(near_t["batches"], is_compact=False)
+            comp_t = geo_sec["tiers"].get("compact")
+            if isinstance(comp_t, dict) and isinstance(comp_t.get("batches"), list):
+                _parse_batch_list(comp_t["batches"], is_compact=True)
+        elif isinstance(geo_sec.get("lod_proposals"), list) and geo_sec["lod_proposals"]:
+            # Chief R15: record LOD0 group rigid-split eligibility (single-bone groups marked OPTIONAL_SPLIT)
+            prop0 = geo_sec["lod_proposals"][0]
+            if isinstance(prop0, dict) and isinstance(prop0.get("groups"), dict):
+                chief_nodes = retail_data.get("nodes", []) if isinstance(retail_data, dict) else []
+                for gidx, (gname, ginfo) in enumerate(prop0["groups"].items()):
+                    if not isinstance(ginfo, dict):
+                        continue
+                    gbones = ginfo.get("bones", [])
+                    is_single = isinstance(gbones, list) and len(gbones) == 1
+                    bname = str(gbones[0]) if is_single else str(gname)
+                    nidx = chief_nodes.index(bname) if (is_single and bname in chief_nodes) else gidx
+                    bflags = (BATCH_RIGID | BATCH_OPTIONAL_SPLIT) if is_single else 0
+                    rigid_batches_out.append(
+                        RigidBatchRecord(
+                            node_name=bname,
+                            asset_index=asset_index,
+                            part_id=1 if gname == "visor" else 0,
+                            material_idx=1 if gname == "visor" else 0,
+                            node_index=nidx,
+                            node_name_hash=_node_name_hash(bname),
+                            rigid_flag=bflags,
+                            vertex_count=int(ginfo.get("vertices", 0) or 0),
+                            tri_count=int(ginfo.get("triangles", 0) or 0),
+                            scale_hint=1.0,
+                        )
+                    )
+
+    # --- Section 10: Declarative Optics / Attachments / Display-Hooks ---
+    optics_out: List[OpticRecord] = []
+    raw_optics_list = None
+    if isinstance(mat_sec, dict) and isinstance(mat_sec.get("optics_list"), list):
+        raw_optics_list = mat_sec["optics_list"]
+    elif isinstance(geo_sec, dict) and isinstance(geo_sec.get("optics"), list):
+        raw_optics_list = geo_sec["optics"]
+
+    if isinstance(raw_optics_list, list):
+        for oi, od in enumerate(raw_optics_list):
+            octx = f"{source_name}: optics[{oi}]"
+            if not isinstance(od, dict):
+                errors.append(f"{octx}: must be an object")
+                continue
+            okind_raw = od.get("optic_kind", od.get("kind", "none"))
+            if isinstance(okind_raw, str) and okind_raw.strip().lower() in OPTIC_KIND_NAMES:
+                okind = OPTIC_KIND_NAMES[okind_raw.strip().lower()]
+            elif _is_int(okind_raw) and 0 <= okind_raw <= OPTIC_TRANSMISSIVE_VISOR:
+                okind = int(okind_raw)
+            else:
+                errors.append(f"{octx}.optic_kind: invalid value {okind_raw!r}")
+                continue
+            otint = _as_vec3(errors, f"{octx}.tint", od.get("tint", [1.0, 1.0, 1.0]), lo=0.0) or (1.0, 1.0, 1.0)
+            oabs = _as_vec3(errors, f"{octx}.absorption_rgb", od.get("absorption_rgb", [0.0, 0.0, 0.0]), lo=0.0) or (0.0, 0.0, 0.0)
+            optics_out.append(
+                OpticRecord(
+                    name=str(od.get("name", f"optic_{oi}")).strip(),
+                    mount_node=str(od.get("mount_node", od.get("bone", ""))).strip(),
+                    asset_index=asset_index,
+                    optic_kind=okind,
+                    mount_node_index=int(od.get("mount_node_index", UNASSIGNED_U32)),
+                    part_id=int(od.get("part_id", UNASSIGNED_U32)),
+                    chart_id=int(od.get("chart_id", UNASSIGNED_U32)),
+                    hook_flags=int(od.get("hook_flags", 0)),
+                    ior=float(od.get("ior", 1.5)),
+                    roughness=float(od.get("roughness", 0.0)),
+                    f0=float(od.get("f0", od.get("F0", 0.04))),
+                    thickness=float(od.get("thickness", 0.0)),
+                    tint=otint,
+                    absorption_rgb=oabs,
+                )
+            )
+    elif isinstance(mat_sec, dict):
+        # Pistol R42 two-interface optics (materials.optics dict)
+        p_opt = mat_sec.get("optics")
+        if isinstance(p_opt, dict) and p_opt.get("interfaces") == 2:
+            ior_v = float(p_opt.get("ior", 1.498))
+            f0_v = float(p_opt.get("F0", p_opt.get("f0", 0.0397)))
+            rough_v = float(p_opt.get("roughness", 0.094))
+            abs_raw = p_opt.get("absorption_per_WU", [70.0, 140.0, 280.0])
+            abs_v = _as_vec3(errors, f"{source_name}: materials.optics.absorption_per_WU", abs_raw, lo=0.0) or (70.0, 140.0, 280.0)
+            em_sec = mat_sec.get("emission", {}) if isinstance(mat_sec.get("emission"), dict) else {}
+            amber_tint = tuple(float(x) for x in em_sec.get("amber_peak", [0.48, 0.185, 0.014]))
+            front_tint = tuple(float(x) for x in em_sec.get("rear_insert", [0.043, 0.00055, 0.00023]))
+            hflags = OPTIC_HOOK_TWO_INTERFACE | OPTIC_HOOK_HAS_ABSORPTION | OPTIC_HOOK_EMBEDDED_CHARTS
+            optics_out.append(
+                OpticRecord(
+                    name="amber_rear_insert",
+                    mount_node="frame slide",
+                    asset_index=asset_index,
+                    optic_kind=OPTIC_TWO_INTERFACE_INSERT,
+                    mount_node_index=2,
+                    part_id=1,
+                    chart_id=30,
+                    hook_flags=hflags,
+                    ior=ior_v,
+                    roughness=rough_v,
+                    f0=f0_v,
+                    thickness=0.0005,
+                    tint=(amber_tint[0], amber_tint[1], amber_tint[2]),
+                    absorption_rgb=abs_v,
+                )
+            )
+            optics_out.append(
+                OpticRecord(
+                    name="front_red_insert",
+                    mount_node="frame gun",
+                    asset_index=asset_index,
+                    optic_kind=OPTIC_TWO_INTERFACE_INSERT,
+                    mount_node_index=0,
+                    part_id=1,
+                    chart_id=31,
+                    hook_flags=hflags,
+                    ior=ior_v,
+                    roughness=rough_v,
+                    f0=f0_v,
+                    thickness=0.0005,
+                    tint=(front_tint[0], front_tint[1], front_tint[2]),
+                    absorption_rgb=abs_v,
+                )
+            )
+        # Sniper R9 sealed analytical side window + live gauge + separate rear waveform hook
+        s_gauge = mat_sec.get("gauge")
+        if isinstance(s_gauge, dict):
+            mount_n = str(s_gauge.get("frame", "frame gun")).strip()
+            ior_v = float(s_gauge.get("ior", 1.49))
+            rough_v = float(s_gauge.get("roughness", 0.115))
+            thick_v = float(s_gauge.get("layer_depth_wu", 0.00043))
+            f0_v = ((ior_v - 1.0) / (ior_v + 1.0)) ** 2
+            abs_raw = s_gauge.get("absorption_optical_depth_rgb", [0.31, 0.105, 0.22])
+            abs_v = _as_vec3(errors, f"{source_name}: materials.gauge.absorption_optical_depth_rgb", abs_raw, lo=0.0) or (0.31, 0.105, 0.22)
+            optics_out.append(
+                OpticRecord(
+                    name="side_status_window",
+                    mount_node=mount_n,
+                    asset_index=asset_index,
+                    optic_kind=OPTIC_ANALYTICAL_SIDE_WINDOW,
+                    mount_node_index=0,
+                    part_id=0,
+                    chart_id=8,
+                    hook_flags=OPTIC_HOOK_SEALED_ANALYTICAL | OPTIC_HOOK_HAS_ABSORPTION | OPTIC_HOOK_EMBEDDED_CHARTS,
+                    ior=ior_v,
+                    roughness=rough_v,
+                    f0=f0_v,
+                    thickness=thick_v,
+                    tint=(1.0, 1.0, 1.0),
+                    absorption_rgb=abs_v,
+                )
+            )
+            optics_out.append(
+                OpticRecord(
+                    name="side_live_gauge",
+                    mount_node=mount_n,
+                    asset_index=asset_index,
+                    optic_kind=OPTIC_LIVE_GAUGE,
+                    mount_node_index=0,
+                    part_id=0,
+                    chart_id=8,
+                    hook_flags=OPTIC_HOOK_SEALED_ANALYTICAL | OPTIC_HOOK_LIVE_GAME_STATE | OPTIC_HOOK_EMBEDDED_CHARTS,
+                    ior=ior_v,
+                    roughness=rough_v,
+                    f0=f0_v,
+                    thickness=thick_v,
+                    tint=(1.0, 1.0, 1.0),
+                    absorption_rgb=abs_v,
+                )
+            )
+            excludes = manifest.get("exclude", [])
+            keep_live = str(bake_sec_ref.get("keep_live", "")).lower() if isinstance(bake_sec_ref, dict) else ""
+            has_rear_waveform = (
+                "live display" in keep_live
+                or (isinstance(excludes, list) and any("rear display" in str(x).lower() for x in excludes))
+            )
+            if has_rear_waveform:
+                optics_out.append(
+                    OpticRecord(
+                        name="rear_live_waveform",
+                        mount_node=mount_n,
+                        asset_index=asset_index,
+                        optic_kind=OPTIC_LIVE_WAVEFORM_HOOK,
+                        mount_node_index=0,
+                        part_id=UNASSIGNED_U32,
+                        chart_id=UNASSIGNED_U32,
+                        hook_flags=OPTIC_HOOK_LIVE_GAME_STATE | OPTIC_HOOK_SEPARATE_DRAW,
+                        ior=1.0,
+                        roughness=0.0,
+                        f0=0.0,
+                        thickness=0.0,
+                        tint=(1.0, 1.0, 1.0),
+                        absorption_rgb=(0.0, 0.0, 0.0),
+                    )
+                )
+
     if errors:
         raise HandoffValidationError(errors)
 
@@ -1698,21 +3136,50 @@ def compile_handoff_dict(
         feature_optional_count=optional_cnt,
         bake=bake,
         lods=lods,
+        variant=variant,
+        quality_policy=quality_policy,
+        selected_tier=selected_tier,
+        recipe_version=recipe_version,
+        atlas_crc=atlas_crc,
+        atlas_width=atlas_width,
+        atlas_height=atlas_height,
+        atlas_gutter_px=atlas_gutter_px,
+        atlas_coord_mode=atlas_coord_mode,
+        correspondence_flags=corr_flags,
+        correspondence_version=corr_version,
+        compact_tier=compact_tier,
     )
-    return asset, materials_out, emitters_out, attachments_out, uv_rects
+    return (
+        asset,
+        materials_out,
+        emitters_out,
+        attachments_out,
+        uv_rects,
+        atlas_charts_out,
+        retail_parts_out,
+        rigid_batches_out,
+        optics_out,
+    )
 
 
-def compile_bundle(items: Sequence[Tuple[str, Dict[str, Any]]]) -> CompiledBundle:
-    """Compile a sequence of (source_name, parsed_dict) into a deterministic CompiledBundle."""
+def compile_bundle(items: Sequence[Tuple[Any, ...]]) -> CompiledBundle:
+    """Compile a sequence of (source_name, parsed_dict[, base_dir]) into a deterministic CompiledBundle."""
     bundle = CompiledBundle()
     compiled_entries = []
-    for src_name, data in items:
-        compiled_entries.append(compile_handoff_dict(data, source_name=src_name, asset_index=0))
+    for item in items:
+        if len(item) == 3:
+            src_name, data, base_dir = item
+        else:
+            src_name, data = item[0], item[1]
+            base_dir = None
+        compiled_entries.append(
+            compile_handoff_dict(data, source_name=src_name, asset_index=0, base_dir=base_dir)
+        )
 
-    # Deterministic ordering by folded tag_path then asset_id
-    compiled_entries.sort(key=lambda e: (e[0].tag_path, e[0].asset_id))
+    # Deterministic ordering by (folded tag_path, variant, asset_id)
+    compiled_entries.sort(key=lambda e: (e[0].tag_path, e[0].variant, e[0].asset_id))
 
-    for aidx, (asset, mats, emits, atts, uvs) in enumerate(compiled_entries):
+    for aidx, (asset, mats, emits, atts, uvs, charts, rparts, batches, optics) in enumerate(compiled_entries):
         asset.material_first = len(bundle.materials)
         asset.material_count = len(mats)
         for m in mats:
@@ -1737,6 +3204,30 @@ def compile_bundle(items: Sequence[Tuple[str, Dict[str, Any]]]) -> CompiledBundl
             uv.asset_index = aidx
             bundle.uv_rects.append(uv)
 
+        asset.atlas_chart_first = len(bundle.atlas_charts)
+        asset.atlas_chart_count = len(charts)
+        for ch in charts:
+            ch.asset_index = aidx
+            bundle.atlas_charts.append(ch)
+
+        asset.retail_part_first = len(bundle.retail_parts)
+        asset.retail_part_count = len(rparts)
+        for rp in rparts:
+            rp.asset_index = aidx
+            bundle.retail_parts.append(rp)
+
+        asset.rigid_batch_first = len(bundle.rigid_batches)
+        asset.rigid_batch_count = len(batches)
+        for rb in batches:
+            rb.asset_index = aidx
+            bundle.rigid_batches.append(rb)
+
+        asset.optic_first = len(bundle.optics)
+        asset.optic_count = len(optics)
+        for op in optics:
+            op.asset_index = aidx
+            bundle.optics.append(op)
+
         bundle.assets.append(asset)
 
     return bundle
@@ -1745,14 +3236,15 @@ def compile_bundle(items: Sequence[Tuple[str, Dict[str, Any]]]) -> CompiledBundl
 # ---------- Binary (.h1h) Serialization & Inspection ----------
 
 
-def serialize_h1h(bundle: CompiledBundle) -> bytes:
-    asset_bytes = b"".join(a.pack() for a in bundle.assets)
+def serialize_h1h_v1(bundle: CompiledBundle) -> bytes:
+    """Serialize bundle into legacy H1HM Format Version 1 (64-byte header, 960-byte assets)."""
+    asset_bytes = b"".join(a.pack_v1() for a in bundle.assets)
     mat_bytes = b"".join(m.pack() for m in bundle.materials)
     emit_bytes = b"".join(e.pack() for e in bundle.emitters)
     att_bytes = b"".join(a.pack() for a in bundle.attachments)
     uv_bytes = b"".join(u.pack() for u in bundle.uv_rects)
 
-    header_size = struct.calcsize(FILE_HEADER_FMT)
+    header_size = struct.calcsize(FILE_HEADER_V1_FMT)
     asset_off = header_size
     mat_off = asset_off + len(asset_bytes)
     emit_off = mat_off + len(mat_bytes)
@@ -1761,6 +3253,68 @@ def serialize_h1h(bundle: CompiledBundle) -> bytes:
     payload = asset_bytes + mat_bytes + emit_bytes + att_bytes + uv_bytes
     total_bytes = header_size + len(payload)
     crc = zlib.crc32(payload) & 0xFFFFFFFF
+
+    header = struct.pack(
+        FILE_HEADER_V1_FMT,
+        MAGIC,
+        FORMAT_VERSION_V1,
+        header_size,
+        total_bytes,
+        0,
+        len(bundle.assets),
+        len(bundle.materials),
+        len(bundle.emitters),
+        len(bundle.attachments),
+        len(bundle.uv_rects),
+        asset_off,
+        mat_off,
+        emit_off,
+        att_off,
+        uv_off,
+        crc,
+    )
+    return header + payload
+
+
+def serialize_h1h(bundle: CompiledBundle) -> bytes:
+    """Serialize bundle into H1HM Format Version 2 (128-byte header, 1152-byte assets + v2 sections)."""
+    asset_bytes = b"".join(a.pack() for a in bundle.assets)
+    mat_bytes = b"".join(m.pack() for m in bundle.materials)
+    emit_bytes = b"".join(e.pack() for e in bundle.emitters)
+    att_bytes = b"".join(a.pack() for a in bundle.attachments)
+    uv_bytes = b"".join(u.pack() for u in bundle.uv_rects)
+    chart_bytes = b"".join(c.pack() for c in bundle.atlas_charts)
+    rpart_bytes = b"".join(r.pack() for r in bundle.retail_parts)
+    batch_bytes = b"".join(b.pack() for b in bundle.rigid_batches)
+    optic_bytes = b"".join(o.pack() for o in bundle.optics)
+
+    header_size = struct.calcsize(FILE_HEADER_FMT)
+    asset_off = header_size
+    mat_off = asset_off + len(asset_bytes)
+    emit_off = mat_off + len(mat_bytes)
+    att_off = emit_off + len(emit_bytes)
+    uv_off = att_off + len(att_bytes)
+    chart_off = uv_off + len(uv_bytes)
+    rpart_off = chart_off + len(chart_bytes)
+    batch_off = rpart_off + len(rpart_bytes)
+    optic_off = batch_off + len(batch_bytes)
+    payload = (
+        asset_bytes
+        + mat_bytes
+        + emit_bytes
+        + att_bytes
+        + uv_bytes
+        + chart_bytes
+        + rpart_bytes
+        + batch_bytes
+        + optic_bytes
+    )
+    total_bytes = header_size + len(payload)
+    crc = zlib.crc32(payload) & 0xFFFFFFFF
+
+    schema_features = 0
+    for a in bundle.assets:
+        schema_features |= a.correspondence_flags
 
     header = struct.pack(
         FILE_HEADER_FMT,
@@ -1780,6 +3334,17 @@ def serialize_h1h(bundle: CompiledBundle) -> bytes:
         att_off,
         uv_off,
         crc,
+        len(bundle.atlas_charts),
+        len(bundle.retail_parts),
+        len(bundle.rigid_batches),
+        len(bundle.optics),
+        chart_off,
+        rpart_off,
+        batch_off,
+        optic_off,
+        1152,
+        schema_features,
+        0, 0, 0, 0, 0, 0,
     )
     return header + payload
 
@@ -1788,32 +3353,70 @@ def _c_str(raw: bytes) -> str:
     return raw.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
 
 
+def _fmt_asset_flags(flags: int) -> str:
+    names = []
+    for bit, name in (
+        (ASSET_CAMPAIGN_ONLY, "CAMPAIGN_ONLY"),
+        (ASSET_REQUIRES_SKINNED, "SKINNED"),
+        (ASSET_FAR_ENABLED, "FAR"),
+        (ASSET_FALLBACK_CROWD, "FALLBACK_CROWD"),
+        (ASSET_NO_GENERIC_BEVEL, "NO_GENERIC_BEVEL"),
+        (ASSET_RIGID_SPLIT_ALLOWED, "RIGID_SPLIT_ALLOWED"),
+        (ASSET_MP_CHANGE_COLOR, "MP_CHANGE_COLOR"),
+        (ASSET_PROVIDER_LAYOUT, "PROVIDER_LAYOUT"),
+    ):
+        if flags & bit:
+            names.append(name)
+    return "|".join(names) if names else "NONE"
+
+
 def dump_h1h(blob: bytes) -> str:
-    header_size = struct.calcsize(FILE_HEADER_FMT)
-    if len(blob) < header_size:
-        raise ValueError(f"truncated .h1h file ({len(blob)} < {header_size} bytes)")
-    fields = struct.unpack_from(FILE_HEADER_FMT, blob, 0)
+    v1_hdr_size = struct.calcsize(FILE_HEADER_V1_FMT)
+    if len(blob) < v1_hdr_size:
+        raise ValueError(f"truncated .h1h file ({len(blob)} < {v1_hdr_size} bytes)")
+    v1_fields = struct.unpack_from(FILE_HEADER_V1_FMT, blob, 0)
     (
         magic, version, hdr_bytes, total_bytes, flags,
         acnt, mcnt, ecnt, attcnt, uvcnt,
         aoff, moff, eoff, attoff, uvoff,
         crc_stored,
-    ) = fields
+    ) = v1_fields
     if magic != MAGIC:
         raise ValueError(f"bad .h1h magic: {magic!r}")
-    if version != FORMAT_VERSION:
+    if version not in (FORMAT_VERSION_V1, FORMAT_VERSION):
         raise ValueError(f"unsupported .h1h version: {version}")
-    if hdr_bytes != header_size or total_bytes != len(blob):
+
+    is_v2 = version == FORMAT_VERSION
+    expected_hdr = struct.calcsize(FILE_HEADER_FMT) if is_v2 else v1_hdr_size
+    if len(blob) < expected_hdr or hdr_bytes != expected_hdr or total_bytes != len(blob):
         raise ValueError(f"size mismatch: header={hdr_bytes}, total={total_bytes}, actual={len(blob)}")
-    crc_actual = zlib.crc32(blob[header_size:]) & 0xFFFFFFFF
+    crc_actual = zlib.crc32(blob[expected_hdr:]) & 0xFFFFFFFF
     if crc_actual != crc_stored:
         raise ValueError(f"CRC-32 mismatch: stored=0x{crc_stored:08x}, actual=0x{crc_actual:08x}")
 
+    chart_cnt = rpart_cnt = batch_cnt = optic_cnt = 0
+    chart_off = rpart_off = batch_off = optic_off = 0
+    asset_sz = 960
+    if is_v2:
+        v2_fields = struct.unpack_from(FILE_HEADER_FMT, blob, 0)
+        (
+            chart_cnt, rpart_cnt, batch_cnt, optic_cnt,
+            chart_off, rpart_off, batch_off, optic_off,
+            asset_sz, _schema_feat,
+        ) = v2_fields[16:26]
+        if asset_sz != 1152:
+            raise ValueError(f"unexpected v2 asset_record_bytes: {asset_sz}")
+
     lines = [
         f"H1HM v{version} ({total_bytes} bytes, CRC32=0x{crc_stored:08x})",
-        f"  counts: assets={acnt}, materials={mcnt}, emitters={ecnt}, attachments={attcnt}, uv_rects={uvcnt}",
+        (
+            f"  counts: assets={acnt}, materials={mcnt}, emitters={ecnt}, attachments={attcnt}, "
+            f"uv_rects={uvcnt}, atlas_charts={chart_cnt}, retail_parts={rpart_cnt}, "
+            f"rigid_batches={batch_cnt}, optics={optic_cnt}"
+            if is_v2
+            else f"  counts: assets={acnt}, materials={mcnt}, emitters={ecnt}, attachments={attcnt}, uv_rects={uvcnt}"
+        ),
     ]
-    asset_sz = 960
     for i in range(acnt):
         off = aoff + i * asset_sz
         head = struct.unpack_from(ASSET_HEAD_FMT, blob, off)
@@ -1823,10 +3426,32 @@ def dump_h1h(blob: bytes) -> str:
         rev = _c_str(head[5])
         cat, rkind, aflags, gates, sfam = head[6:11]
         bake_f = struct.unpack_from(BAKE_SPEC_FMT, blob, off + 512)
-        lines.append(
-            f"  [asset {i}] {aid} ({rev or '-'}) tag={tpath} cat={CATEGORY_TO_STR.get(cat, str(cat))} "
-            f"recipe={RECIPE_TO_STR.get(rkind, str(rkind))} family={sfam} flags=0x{aflags:x} gates=0x{gates:x}"
-        )
+        if is_v2:
+            v2t = struct.unpack_from(ASSET_V2_TAIL_FMT, blob, off + 960)
+            (
+                var_i, qpol_i, stier_i, rver_i,
+                acrc, aw, ah, agutter, acmode,
+                cflags, cver,
+                ch_first, ch_cnt, rp_first, rp_cnt, rb_first, rb_cnt, op_first, op_cnt,
+            ) = v2t[:19]
+            lines.append(
+                f"  [asset {i}] {aid} ({rev or '-'}) tag={tpath} variant={VARIANT_TO_STR.get(var_i, str(var_i))} "
+                f"cat={CATEGORY_TO_STR.get(cat, str(cat))} "
+                f"recipe={RECIPE_TO_STR.get(rkind, str(rkind))}/v{rver_i} "
+                f"quality={QUALITY_TO_STR.get(qpol_i, str(qpol_i))}({TIER_TO_STR.get(stier_i, str(stier_i))}) "
+                f"flags=0x{aflags:x}[{_fmt_asset_flags(aflags)}] gates=0x{gates:x}"
+            )
+            lines.append(
+                f"    atlas: {aw}x{ah} gutter={agutter}px mode={ATLAS_COORD_TO_STR.get(acmode, str(acmode))} "
+                f"crc=0x{acrc:08x} charts={ch_cnt} retail_parts={rp_cnt} rigid_batches={rb_cnt} optics={op_cnt}"
+            )
+            if cflags != 0 or cver != 0:
+                lines.append(f"    correspondence: v{cver} flags=0x{cflags:x}")
+        else:
+            lines.append(
+                f"  [asset {i}] {aid} ({rev or '-'}) tag={tpath} cat={CATEGORY_TO_STR.get(cat, str(cat))} "
+                f"recipe={RECIPE_TO_STR.get(rkind, str(rkind))} family={sfam} flags=0x{aflags:x} gates=0x{gates:x}"
+            )
         if sprefix:
             lines.append(f"    shader_prefix={sprefix}")
         if bake_f[0] & BAKE_ENABLED:
@@ -1839,8 +3464,14 @@ def dump_h1h(blob: bytes) -> str:
             if lf[0] != 0 or lf[1] != 0 or lf[3] != 0:
                 tier_name = ("Near", "Mid", "Crowd", "Far")[ti]
                 lines.append(
-                    f"    LOD{ti} ({tier_name}): flags=0x{lf[0]:x} target_tris={lf[1]} stock_min={lf[3]} "
-                    f"pn=({lf[4]},{lf[5]}) err={lf[6]:.6f} min_area={lf[7]:.4f}"
+                    f"    LOD{ti} ({tier_name}): flags=0x{lf[0]:x} target_tris={lf[1]} target_verts={lf[2]} "
+                    f"stock_min={lf[3]} pn=({lf[4]},{lf[5]}) err={lf[6]:.6f} min_area={lf[7]:.4f}"
+                )
+        if is_v2:
+            cf = struct.unpack_from(LOD_TIER_FMT, blob, off + 1056)
+            if cf[0] != 0 or cf[1] != 0 or cf[2] != 0:
+                lines.append(
+                    f"    Compact (fixed): flags=0x{cf[0]:x} target_tris={cf[1]} target_verts={cf[2]}"
                 )
     for i in range(mcnt):
         mf = struct.unpack_from(MATERIAL_FMT, blob, moff + i * 320)
@@ -1855,6 +3486,46 @@ def dump_h1h(blob: bytes) -> str:
             f"bone={_c_str(ef[0])} center=({ef[4]:.3f},{ef[5]:.3f},{ef[6]:.3f}) "
             f"half=({ef[13]:.4f},{ef[14]:.4f}) r={ef[15]:.4f} power=({ef[20]:.2f},{ef[21]:.2f},{ef[22]:.2f})"
         )
+    for i in range(uvcnt):
+        uf = struct.unpack_from(UV_RECT_FMT, blob, uvoff + i * 64)
+        lines.append(
+            f"  [uv_rect {i}] asset={uf[1]} zone={_c_str(uf[0])} prio={uf[2]} "
+            f"rect=[{uf[5]:.1f},{uf[6]:.1f},{uf[7]:.1f},{uf[8]:.1f}]"
+        )
+    if is_v2:
+        for i in range(chart_cnt):
+            ch = struct.unpack_from(ATLAS_CHART_FMT, blob, chart_off + i * 160)
+            lines.append(
+                f"  [atlas_chart {i}] asset={ch[2]} (part={ch[3]}, chart={ch[4]}) mat={ch[5]} "
+                f"zone={_c_str(ch[0])} mode={ATLAS_COORD_TO_STR.get(ch[6], str(ch[6]))} gutter={ch[9]}px "
+                f"uv=[{ch[10]:.4f},{ch[11]:.4f},{ch[12]:.4f},{ch[13]:.4f}] "
+                f"origin=({ch[18]:.0f},{ch[19]:.0f}) scale=({ch[20]:.0f},{ch[21]:.0f}) "
+                f"src=[({ch[14]:.2f},{ch[15]:.2f})..({ch[16]:.2f},{ch[17]:.2f})] flags=0x{ch[8]:x}"
+            )
+        for i in range(rpart_cnt):
+            rp = struct.unpack_from(RETAIL_PART_FMT, blob, rpart_off + i * 224)
+            uv_hex = rp[9].hex()[:16] if (rp[8] & RPART_HAS_UV_SHA256) else "-"
+            lines.append(
+                f"  [retail_part {i}] asset={rp[1]} part={rp[2]} lod={rp[3]} verts={rp[4]} tris={rp[5]} "
+                f"protected={rp[6]} crc=0x{rp[7]:08x} uv_sha256={uv_hex}... shader={_c_str(rp[0]) or '-'}"
+            )
+        for i in range(batch_cnt):
+            rb = struct.unpack_from(RIGID_BATCH_FMT, blob, batch_off + i * 96)
+            lines.append(
+                f"  [rigid_batch {i}] asset={rb[1]} part={rb[2]} mat={rb[3]} node={rb[4]}({_c_str(rb[0])}) "
+                f"hash=0x{rb[5]:08x} flags=0x{rb[6]:x} verts={rb[7]} tris={rb[8]} scale={rb[9]:.3f}"
+            )
+        for i in range(optic_cnt):
+            op = struct.unpack_from(OPTIC_FMT, blob, optic_off + i * 160)
+            p_s = "-" if op[5] == UNASSIGNED_U32 else str(op[5])
+            c_s = "-" if op[6] == UNASSIGNED_U32 else str(op[6])
+            n_s = "-" if op[4] == UNASSIGNED_U32 else str(op[4])
+            lines.append(
+                f"  [optic {i}] asset={op[2]} name={_c_str(op[0])} kind={OPTIC_KIND_TO_STR.get(op[3], str(op[3]))} "
+                f"mount={_c_str(op[1])}({n_s}) part={p_s} chart={c_s} flags=0x{op[7]:x} "
+                f"ior={op[8]:.3f} rough={op[9]:.3f} thick={op[11]:.5f} "
+                f"tint=({op[12]:.3f},{op[13]:.3f},{op[14]:.3f})"
+            )
     return "\n".join(lines)
 
 
@@ -1879,9 +3550,19 @@ def _c_bytes(raw: bytes) -> str:
     return "{ " + ", ".join(f"0x{b:02x}u" for b in raw) + " }"
 
 
+def _c_lod_tier(t: LodTierSpec) -> str:
+    return (
+        f"{{ 0x{t.flags:08x}u, {t.target_tris}u, {t.target_verts}u, {t.stock_min_tris}u, "
+        f"{t.pn_subdiv_mode}u, {t.pn_max_tris}u, {_c_float(t.max_error_wu)}, {_c_float(t.min_area_ratio)}, "
+        f"{_c_float(t.crease_angle_deg)}, {_c_float(t.param_waist)}, {_c_float(t.param_collar)}, "
+        f"{_c_float(t.param_joint)}, {_c_float(t.param_crown)}, {_c_float(t.param_intakes)}, "
+        f"{{ 0u, 0u }}, {_c_bytes(t.source_uv_sha256)} }}"
+    )
+
+
 def emit_c_header(bundle: CompiledBundle) -> str:
     lines: List[str] = [
-        "/* AUTO-GENERATED by tools/compile_handoff.py -- DO NOT EDIT BY HAND. */",
+        "/* AUTO-GENERATED by tools/compile_handoff.py (H1HM v2) -- DO NOT EDIT BY HAND. */",
         "/* Compiled default manifest table for approved GOAT H1 Astra assets. */",
         "",
         "#ifndef RT_HANDOFF_BUILTIN_UNUSED",
@@ -1892,11 +3573,15 @@ def emit_c_header(bundle: CompiledBundle) -> str:
         "#endif",
         "#endif",
         "",
-        f"#define RT_HANDOFF_BUILTIN_ASSET_COUNT      {len(bundle.assets)}u",
-        f"#define RT_HANDOFF_BUILTIN_MATERIAL_COUNT   {len(bundle.materials)}u",
-        f"#define RT_HANDOFF_BUILTIN_EMITTER_COUNT    {len(bundle.emitters)}u",
-        f"#define RT_HANDOFF_BUILTIN_ATTACHMENT_COUNT {len(bundle.attachments)}u",
-        f"#define RT_HANDOFF_BUILTIN_UV_RECT_COUNT    {len(bundle.uv_rects)}u",
+        f"#define RT_HANDOFF_BUILTIN_ASSET_COUNT       {len(bundle.assets)}u",
+        f"#define RT_HANDOFF_BUILTIN_MATERIAL_COUNT    {len(bundle.materials)}u",
+        f"#define RT_HANDOFF_BUILTIN_EMITTER_COUNT     {len(bundle.emitters)}u",
+        f"#define RT_HANDOFF_BUILTIN_ATTACHMENT_COUNT  {len(bundle.attachments)}u",
+        f"#define RT_HANDOFF_BUILTIN_UV_RECT_COUNT     {len(bundle.uv_rects)}u",
+        f"#define RT_HANDOFF_BUILTIN_ATLAS_CHART_COUNT {len(bundle.atlas_charts)}u",
+        f"#define RT_HANDOFF_BUILTIN_RETAIL_PART_COUNT {len(bundle.retail_parts)}u",
+        f"#define RT_HANDOFF_BUILTIN_RIGID_BATCH_COUNT {len(bundle.rigid_batches)}u",
+        f"#define RT_HANDOFF_BUILTIN_OPTIC_COUNT       {len(bundle.optics)}u",
         "",
     ]
 
@@ -1930,14 +3615,19 @@ def emit_c_header(bundle: CompiledBundle) -> str:
         )
         lines.append("\t\t{")
         for t in a.lods:
-            lines.append(
-                f"\t\t\t{{ 0x{t.flags:08x}u, {t.target_tris}u, {t.target_verts}u, {t.stock_min_tris}u, "
-                f"{t.pn_subdiv_mode}u, {t.pn_max_tris}u, {_c_float(t.max_error_wu)}, {_c_float(t.min_area_ratio)}, "
-                f"{_c_float(t.crease_angle_deg)}, {_c_float(t.param_waist)}, {_c_float(t.param_collar)}, "
-                f"{_c_float(t.param_joint)}, {_c_float(t.param_crown)}, {_c_float(t.param_intakes)}, "
-                f"{{ 0u, 0u }}, {_c_bytes(t.source_uv_sha256)} }},"
-            )
-        lines.append("\t\t}")
+            lines.append(f"\t\t\t{_c_lod_tier(t)},")
+        lines.append("\t\t},")
+        lines.append(
+            f"\t\t{a.variant}u, {a.quality_policy}u, {a.selected_tier}u, {a.recipe_version}u, "
+            f"0x{a.atlas_crc:08x}u, {a.atlas_width}u, {a.atlas_height}u, {a.atlas_gutter_px}u, {a.atlas_coord_mode}u,"
+        )
+        lines.append(
+            f"\t\t0x{a.correspondence_flags:08x}u, {a.correspondence_version}u, "
+            f"{a.atlas_chart_first}u, {a.atlas_chart_count}u, {a.retail_part_first}u, {a.retail_part_count}u, "
+            f"{a.rigid_batch_first}u, {a.rigid_batch_count}u, {a.optic_first}u, {a.optic_count}u, "
+            f"{{ 0u, 0u, 0u, 0u, 0u }},"
+        )
+        lines.append(f"\t\t{_c_lod_tier(a.compact_tier)}")
         lines.append("\t},")
     lines.append("};")
     lines.append("")
@@ -2021,14 +3711,126 @@ def emit_c_header(bundle: CompiledBundle) -> str:
         )
     lines.append("};")
     lines.append("")
+
+    # Atlas Charts (v2)
+    lines.append("RT_HANDOFF_BUILTIN_UNUSED")
+    lines.append(
+        f"static const struct rt_handoff_atlas_chart_record g_rt_handoff_builtin_atlas_charts[{max(len(bundle.atlas_charts), 1)}] = {{"
+    )
+    if not bundle.atlas_charts:
+        lines.append("\t{ {0} }")
+    for ch in bundle.atlas_charts:
+        lines.append(
+            f"\t{{ {_c_quote(ch.zone_name)}, {_c_quote(ch.bone_name)}, {ch.asset_index}u, {ch.part_id}u, "
+            f"{ch.chart_id}u, {ch.material_idx}u, {ch.coord_mode}u, 0x{ch.zone_id:08x}u, 0x{ch.flags:08x}u, "
+            f"{ch.gutter_px}u, {_c_float(ch.u0)}, {_c_float(ch.v0)}, {_c_float(ch.u1)}, {_c_float(ch.v1)}, "
+            f"{{ {_c_float(ch.src_min[0])}, {_c_float(ch.src_min[1])} }}, "
+            f"{{ {_c_float(ch.src_max[0])}, {_c_float(ch.src_max[1])} }}, "
+            f"{{ {_c_float(ch.origin[0])}, {_c_float(ch.origin[1])} }}, "
+            f"{{ {_c_float(ch.scale[0])}, {_c_float(ch.scale[1])} }}, {{ 0u, 0u, 0u, 0u }} }},"
+        )
+    lines.append("};")
+    lines.append("")
+
+    # Retail Parts (v2)
+    lines.append("RT_HANDOFF_BUILTIN_UNUSED")
+    lines.append(
+        f"static const struct rt_handoff_retail_part_record g_rt_handoff_builtin_retail_parts[{max(len(bundle.retail_parts), 1)}] = {{"
+    )
+    if not bundle.retail_parts:
+        lines.append("\t{ {0} }")
+    for rp in bundle.retail_parts:
+        lines.append(
+            f"\t{{ {_c_quote(rp.shader_tag)}, {rp.asset_index}u, {rp.part_id}u, {rp.retail_lod}u, "
+            f"{rp.vertex_count}u, {rp.tri_count}u, {rp.protected_face_count}u, 0x{rp.protected_face_crc:08x}u, "
+            f"0x{rp.flags:08x}u, {_c_bytes(rp.uv_sha256)}, {_c_bytes(rp.source_sha256)} }},"
+        )
+    lines.append("};")
+    lines.append("")
+
+    # Rigid Batches (v2)
+    lines.append("RT_HANDOFF_BUILTIN_UNUSED")
+    lines.append(
+        f"static const struct rt_handoff_rigid_batch_record g_rt_handoff_builtin_rigid_batches[{max(len(bundle.rigid_batches), 1)}] = {{"
+    )
+    if not bundle.rigid_batches:
+        lines.append("\t{ {0} }")
+    for rb in bundle.rigid_batches:
+        lines.append(
+            f"\t{{ {_c_quote(rb.node_name)}, {rb.asset_index}u, {rb.part_id}u, {rb.material_idx}u, "
+            f"{rb.node_index}u, 0x{rb.node_name_hash:08x}u, 0x{rb.rigid_flag:08x}u, {rb.vertex_count}u, "
+            f"{rb.tri_count}u, {_c_float(rb.scale_hint)}, {{ 0u, 0u, 0u, 0u, 0u }} }},"
+        )
+    lines.append("};")
+    lines.append("")
+
+    # Optics / Display Hooks (v2)
+    lines.append("RT_HANDOFF_BUILTIN_UNUSED")
+    lines.append(
+        f"static const struct rt_handoff_optic_record g_rt_handoff_builtin_optics[{max(len(bundle.optics), 1)}] = {{"
+    )
+    if not bundle.optics:
+        lines.append("\t{ {0} }")
+    for op in bundle.optics:
+        lines.append(
+            f"\t{{ {_c_quote(op.name)}, {_c_quote(op.mount_node)}, {op.asset_index}u, {op.optic_kind}u, "
+            f"0x{op.mount_node_index:08x}u, 0x{op.part_id:08x}u, 0x{op.chart_id:08x}u, 0x{op.hook_flags:08x}u, "
+            f"{_c_float(op.ior)}, {_c_float(op.roughness)}, {_c_float(op.f0)}, {_c_float(op.thickness)}, "
+            f"{{ {_c_float(op.tint[0])}, {_c_float(op.tint[1])}, {_c_float(op.tint[2])} }}, "
+            f"{{ {_c_float(op.absorption_rgb[0])}, {_c_float(op.absorption_rgb[1])}, {_c_float(op.absorption_rgb[2])} }}, "
+            f"{{ 0u, 0u, 0u, 0u, 0u, 0u }} }},"
+        )
+    lines.append("};")
+    lines.append("")
     return "\n".join(lines)
 
 
 # ---------- Built-in Approved Assets (Chief R15 + 7 Wave 17D Actors/Vehicles) ----------
 
 
-def builtin_handoff_specs() -> List[Tuple[str, Dict[str, Any]]]:
-    """Declarative handoff specs for Chief R15 and all 7 Wave 17D migrated actors/vehicles."""
+def _find_handoff_root() -> Optional[Path]:
+    """Locate live Astra study handoff bundles (build/handoff/) if present locally."""
+    candidates = [
+        Path(__file__).resolve().parents[1] / "build" / "handoff",
+        Path("/home/paulhontz/dev/goath1/build/handoff"),
+    ]
+    for cand in candidates:
+        if cand.is_dir():
+            return cand
+    return None
+
+
+def _load_study_builtin(
+    slug: str,
+    handoff_root: Optional[Path],
+    *,
+    recipe_kind: str,
+    recipe_version: int,
+    env_toggle: str,
+    fallback_spec: Dict[str, Any],
+) -> Tuple[str, Dict[str, Any], Optional[Path]]:
+    if handoff_root is not None:
+        hpath = handoff_root / slug / "handoff.json"
+        if hpath.is_file():
+            parsed = json.loads(hpath.read_text(encoding="utf-8"))
+            man = parsed.setdefault("manifest", {})
+            man["slug"] = slug
+            man["variant"] = "first_person"
+            man["category"] = "weapon"
+            man["recipe_kind"] = recipe_kind
+            man["recipe_version"] = recipe_version
+            man["no_generic_bevel"] = True
+            man["rigid_split_allowed"] = True
+            man["env_toggle"] = env_toggle
+            man["quality_policy"] = "fixed_near"
+            return (f"builtin:{slug}", parsed, hpath.parent)
+    return (f"builtin:{slug}", fallback_spec, None)
+
+
+def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
+    """Declarative handoff specs for Campaign+MP Chief R15, Pistol R42, Sniper R9, and all approved assets."""
+    handoff_root = _find_handoff_root()
+    chief_base_dir = (handoff_root / "chief-r15") if (handoff_root and (handoff_root / "chief-r15" / "retail.json").is_file()) else None
     pelican_emitters: List[Dict[str, Any]] = []
     for i in range(5):
         cx = 0.617 + 0.4 * i
@@ -2062,16 +3864,133 @@ def builtin_handoff_specs() -> List[Tuple[str, Dict[str, Any]]]:
         "power_rgb": [0.18, 0.26, 0.34],
     })
 
+    chief_lods = [
+        {
+            "role": "near", "tier": 0, "triangles": 38232, "vertices": 25829,
+            "min_area_ratio": 0.12110444, "waist_p95_wu": 0.00115293,
+            "source_uv_hash": "04712754b268b540fe1928ae8c2e9154e5f857c2c68b1e7831960e5578571eaa",
+            "settings": {"waist": 5.0, "collar": 5.0, "joint": 8.0, "crown": 3.8, "intakes": 5.0},
+        },
+        {
+            "role": "mid", "tier": 1, "triangles": 18184, "vertices": 14472,
+            "min_area_ratio": 0.12285849, "waist_p95_wu": 0.00119634,
+            "source_uv_hash": "04712754b268b540fe1928ae8c2e9154e5f857c2c68b1e7831960e5578571eaa",
+            "settings": {"waist": 8.0, "collar": 8.0, "joint": 12.0, "crown": 7.0, "intakes": 10.0},
+        },
+        {
+            "role": "crowd", "tier": 2, "triangles": 7814, "vertices": 8329,
+            "min_area_ratio": 0.12271190, "waist_p95_wu": 0.00094981,
+            "source_uv_hash": "04712754b268b540fe1928ae8c2e9154e5f857c2c68b1e7831960e5578571eaa",
+            "settings": {"waist": 13.0, "collar": 13.0, "joint": 19.0, "crown": 0.0, "intakes": 0.0},
+        },
+        {
+            "role": "far test only", "tier": 3, "triangles": 1678, "vertices": 2050,
+            "min_area_ratio": 0.13655030, "waist_p95_wu": 0.00182736,
+            "source_uv_hash": "f448be6e68a57af03c47c90c3facf1f6b81e9742c73ba4e5713ed39735d8aa79",
+            "settings": {"waist": 16.0, "collar": 18.0, "joint": 0.0, "crown": 0.0, "intakes": 0.0},
+        },
+    ]
+
+    chief_uv_sec: Dict[str, Any] = {
+        "atlas_px": [512, 512],
+        "retail_uv_scale": [1.0, 1.0],
+        "gutter_band_count": 20,
+    }
+    if chief_base_dir is not None:
+        chief_uv_sec["membership"] = "retail.json"
+
+    pistol_r42_fallback = {
+        "manifest": {
+            "slug": "pistol-r42",
+            "asset": "weapons/pistol/fp/fp",
+            "revision": "R42",
+            "variant": "first_person",
+            "category": "weapon",
+            "recipe_kind": "pistol_r42",
+            "recipe_version": 42,
+            "quality_policy": "fixed_near",
+            "no_generic_bevel": True,
+            "rigid_split_allowed": True,
+            "campaign_only": False,
+            "requires_skinned": False,
+            "shader_prefix": "weapons/pistol/fp/shaders/",
+            "env_toggle": "HALO_PISTOL_R42",
+            "gates": {"materials": False, "geometry_refinement": False, "lod_tiers": False},
+        },
+        "uv": {"atlas_px": [2048, 2048]},
+        "materials": {"bake": {"size": [2048, 2048], "gutter": 8}, "zones": {}},
+        "geometry": {
+            "essential": ["R42 shoulder wrap around independent 1.15x slide, 1,444 protected cover faces, two-interface optics"],
+            "tiers": {
+                "near": {"triangles": 61484, "vertices": 39427},
+                "compact": {"triangles": 45432, "vertices": 31048},
+            },
+        },
+        "dynamic_emitters": [],
+    }
+    sniper_r9_fallback = {
+        "manifest": {
+            "slug": "sniper-r9",
+            "asset": "weapons/sniper rifle/fp/fp",
+            "revision": "R9",
+            "variant": "first_person",
+            "category": "weapon",
+            "recipe_kind": "sniper_r9",
+            "recipe_version": 9,
+            "quality_policy": "fixed_near",
+            "no_generic_bevel": True,
+            "rigid_split_allowed": True,
+            "campaign_only": False,
+            "requires_skinned": False,
+            "shader_prefix": "weapons/sniper rifle/shaders/",
+            "env_toggle": "HALO_SNIPER_R9",
+            "gates": {"materials": False, "geometry_refinement": False, "lod_tiers": False},
+        },
+        "uv": {"atlas_px": [2048, 2048]},
+        "materials": {"bake": {"size": [2048, 2048], "gutter": 8}, "zones": {}},
+        "geometry": {
+            "essential": ["R9 scope silhouette, sealed analytical side window, live gauge, separate rear waveform"],
+            "tiers": {
+                "near": {"triangles": 49897, "vertices": 31812},
+                "compact": {"triangles": 36279, "vertices": 23750},
+            },
+        },
+        "dynamic_emitters": [],
+    }
+
+    pistol_r42_spec = _load_study_builtin(
+        "pistol-r42",
+        handoff_root,
+        recipe_kind="pistol_r42",
+        recipe_version=42,
+        env_toggle="HALO_PISTOL_R42",
+        fallback_spec=pistol_r42_fallback,
+    )
+    sniper_r9_spec = _load_study_builtin(
+        "sniper-r9",
+        handoff_root,
+        recipe_kind="sniper_r9",
+        recipe_version=9,
+        env_toggle="HALO_SNIPER_R9",
+        fallback_spec=sniper_r9_fallback,
+    )
+
     return [
         ("builtin:chief-r15", {
             "manifest": {
                 "slug": "chief-r15",
                 "asset": "characters/cyborg/cyborg",
                 "revision": "R15",
+                "variant": "campaign",
                 "category": "actor",
                 "recipe_kind": "chief_r15",
+                "recipe_version": 15,
+                "quality_policy": "distance_tiered",
                 "campaign_only": True,
                 "requires_skinned": True,
+                "no_generic_bevel": True,
+                "rigid_split_allowed": True,
+                "provider_layout": True,
                 "scenery_family": 24,
                 "shader_prefix": "characters/cyborg/shaders/",
                 "env_toggle": "HALO_ACTOR_CHIEF_GEO",
@@ -2089,11 +4008,7 @@ def builtin_handoff_specs() -> List[Tuple[str, Dict[str, Any]]]:
                     "in_game_verification": True,
                 },
             },
-            "uv": {
-                "atlas_px": [512, 512],
-                "retail_uv_scale": [1.0, 1.0],
-                "gutter_band_count": 20,
-            },
+            "uv": dict(chief_uv_sec),
             "materials": {
                 "bake": {
                     "target_resolution": [2048, 2048],
@@ -2141,35 +4056,95 @@ def builtin_handoff_specs() -> List[Tuple[str, Dict[str, Any]]]:
                 ],
                 "desirable": ["small tread flutes, optic seats, stepped vents"],
                 "optional": ["micro edge chips and braid in shading"],
-                "lod_proposals": [
-                    {
-                        "role": "near", "tier": 0, "triangles": 38232, "vertices": 25829,
-                        "min_area_ratio": 0.12110444, "waist_p95_wu": 0.00115293,
-                        "source_uv_hash": "04712754b268b540fe1928ae8c2e9154e5f857c2c68b1e7831960e5578571eaa",
-                        "settings": {"waist": 5.0, "collar": 5.0, "joint": 8.0, "crown": 3.8, "intakes": 5.0},
-                    },
-                    {
-                        "role": "mid", "tier": 1, "triangles": 18184, "vertices": 14472,
-                        "min_area_ratio": 0.12285849, "waist_p95_wu": 0.00119634,
-                        "source_uv_hash": "04712754b268b540fe1928ae8c2e9154e5f857c2c68b1e7831960e5578571eaa",
-                        "settings": {"waist": 8.0, "collar": 8.0, "joint": 12.0, "crown": 7.0, "intakes": 10.0},
-                    },
-                    {
-                        "role": "crowd", "tier": 2, "triangles": 7814, "vertices": 8329,
-                        "min_area_ratio": 0.12271190, "waist_p95_wu": 0.00094981,
-                        "source_uv_hash": "04712754b268b540fe1928ae8c2e9154e5f857c2c68b1e7831960e5578571eaa",
-                        "settings": {"waist": 13.0, "collar": 13.0, "joint": 19.0, "crown": 0.0, "intakes": 0.0},
-                    },
-                    {
-                        "role": "far test only", "tier": 3, "triangles": 1678, "vertices": 2050,
-                        "min_area_ratio": 0.13655030, "waist_p95_wu": 0.00182736,
-                        "source_uv_hash": "f448be6e68a57af03c47c90c3facf1f6b81e9742c73ba4e5713ed39735d8aa79",
-                        "settings": {"waist": 16.0, "collar": 18.0, "joint": 0.0, "crown": 0.0, "intakes": 0.0},
-                    },
-                ],
+                "lod_proposals": chief_lods,
             },
             "dynamic_emitters": [],
-        }),
+        }, chief_base_dir),
+        ("builtin:chief-mp-r15", {
+            "manifest": {
+                "slug": "chief-mp-r15",
+                "asset": "characters/cyborg/cyborg",
+                "revision": "R15",
+                "variant": "multiplayer",
+                "category": "actor",
+                "recipe_kind": "chief_r15",
+                "recipe_version": 15,
+                "quality_policy": "distance_tiered",
+                "campaign_only": False,
+                "requires_skinned": True,
+                "no_generic_bevel": True,
+                "rigid_split_allowed": True,
+                "mp_change_color": True,
+                "provider_layout": True,
+                "scenery_family": 24,
+                "shader_prefix": "characters/cyborg/shaders/",
+                "env_toggle": "HALO_ACTOR_CHIEF_MP_GEO",
+                "retail_shader_tags": {
+                    "characters/cyborg/shaders/armor": 0,
+                    "characters/cyborg/shaders/visor": 1,
+                },
+                "gates": {
+                    "materials": False,
+                    "bake_textures": False,
+                    "geometry_refinement": False,
+                    "transmissive_attachments": False,
+                    "dynamic_emitters": False,
+                    "lod_tiers": False,
+                    "in_game_verification": False,
+                },
+            },
+            "uv": dict(chief_uv_sec),
+            "materials": {
+                "bake": {
+                    "target_resolution": [2048, 2048],
+                    "candidate_resolution": [3072, 3072],
+                    "channel_packing": "chief_atlas",
+                    "physical_detail_scale": 6.0,
+                    "toksvig_mips": True,
+                    "gutter_uv_bands": 20,
+                },
+                "overrides": {
+                    "characters/cyborg/shaders/visor": {
+                        "zone_name": "visor",
+                        "profile_id": 1,
+                        "roughness": 0.254,
+                        "F0_rgb": [0.76, 0.465, 0.062],
+                        "grazing_rgb": [0.98, 0.735, 0.306],
+                        "coat": 0.074,
+                        "emission": [0.0, 0.0, 0.0],
+                        "is_conductor": True,
+                        "disable_legacy_relief": True,
+                        "campaign_only": False,
+                    },
+                    "characters/cyborg/shaders/armor": {
+                        "zone_name": "armor",
+                        "profile_id": 0,
+                        "disable_legacy_relief": True,
+                        "campaign_only": False,
+                    },
+                },
+                "zones": {
+                    "shell": {"roughness": 0.363, "F0_rgb": [0.052, 0.054, 0.041], "coat": 0.084},
+                    "carrier": {"roughness_base_range": [0.441, 0.618], "F0_rgb": [0.02, 0.021, 0.026]},
+                    "collar": {"roughness_base_range": [0.341, 0.532], "F0_rgb": [0.026, 0.025, 0.029]},
+                    "waist": {"roughness_base_range": [0.336, 0.538], "F0_rgb": [0.026, 0.025, 0.029]},
+                    "tread": {"roughness_base_range": [0.496, 0.77], "F0": 0.032},
+                    "visor_lip": {"study_id": 80, "roughness": 0.365, "F0_rgb": [0.043, 0.044, 0.036]},
+                    "visor_gasket": {"study_id": 81, "roughness": 0.59, "F0": 0.016},
+                },
+            },
+            "geometry": {
+                "essential": [
+                    "shared R15 geometry recipe with per-instance multiplayer change color on painted plates and fittings",
+                    "independent gold visor, black undersuit, exposed alloy, wear, lamps and seals",
+                    "fitted visor lip, horizontal waist folds, shoulder hardware, rear latch and boot tread",
+                ],
+                "desirable": ["small tread flutes, optic seats, stepped vents"],
+                "optional": ["micro edge chips and braid in shading"],
+                "lod_proposals": chief_lods,
+            },
+            "dynamic_emitters": [],
+        }, chief_base_dir),
         ("builtin:marine-armored-r6", {
             "manifest": {
                 "slug": "marine-armored-r6",
@@ -2460,34 +4435,8 @@ def builtin_handoff_specs() -> List[Tuple[str, Dict[str, Any]]]:
             },
             "dynamic_emitters": pelican_emitters,
         }),
-        # ---------- Wave 21B: First-Person Viewmodels (Covenant PN, UNSC Bevel+Profiles, Cyborg Hands) ----------
-        ("builtin:fp-sniper-r1", {
-            "manifest": {
-                "slug": "fp-sniper-r1",
-                "asset": "weapons/sniper rifle/fp/fp",
-                "revision": "R1",
-                "category": "weapon",
-                "recipe_kind": "fp_sniper",
-                "campaign_only": False,
-                "requires_skinned": False,
-                "fallback_crowd": True,
-                "shader_prefix": "weapons/sniper rifle/shaders/",
-                "env_toggle": "HALO_FP_BEVEL",
-                "gates": {"materials": True, "geometry_refinement": True, "lod_tiers": True},
-            },
-            "uv": {"atlas_px": [512, 512]},
-            "materials": {"zones": {}},
-            "geometry": {
-                "essential": ["hard-surface convex edge beveling on receiver, barrel, and scope"],
-                "lods": {
-                    "near": {"enabled": True, "target_tris": 11492, "stock_min_tris": 1500, "pn_subdiv_mode": 0, "pn_max_tris": 11000},
-                    "mid": {"enabled": True, "target_tris": 8748, "stock_min_tris": 80, "pn_subdiv_mode": 0, "pn_max_tris": 11000},
-                    "crowd": {"enabled": True, "target_tris": 2236, "stock_min_tris": 0, "pn_subdiv_mode": 0, "pn_max_tris": 11000},
-                    "far": {"enabled": False, "test_only": True, "target_tris": 0, "stock_min_tris": 0},
-                },
-            },
-            "dynamic_emitters": [],
-        }),
+        # ---------- Wave 21B + H1HM v2: First-Person Viewmodels (Sniper R9, Pistol R42, Covenant PN, UNSC) ----------
+        sniper_r9_spec,
         ("builtin:fp-plasma-rifle-r1", {
             "manifest": {
                 "slug": "fp-plasma-rifle-r1",
@@ -2596,33 +4545,7 @@ def builtin_handoff_specs() -> List[Tuple[str, Dict[str, Any]]]:
             },
             "dynamic_emitters": [],
         }),
-        ("builtin:fp-pistol-r5", {
-            "manifest": {
-                "slug": "fp-pistol-r5",
-                "asset": "weapons/pistol/fp/fp",
-                "revision": "R5",
-                "category": "weapon",
-                "recipe_kind": "fp_pistol",
-                "campaign_only": False,
-                "requires_skinned": False,
-                "fallback_crowd": True,
-                "shader_prefix": "weapons/pistol/fp/shaders/",
-                "env_toggle": "HALO_FP_BEVEL",
-                "gates": {"materials": True, "geometry_refinement": True, "lod_tiers": True},
-            },
-            "uv": {"atlas_px": [512, 512]},
-            "materials": {"zones": {}},
-            "geometry": {
-                "essential": ["hard-surface convex edge beveling plus FP32 rest-space front slide crown and rear graphite arch normal profiles"],
-                "lods": {
-                    "near": {"enabled": True, "target_tris": 14978, "stock_min_tris": 700, "pn_subdiv_mode": 0, "pn_max_tris": 11000},
-                    "mid": {"enabled": True, "target_tris": 5851, "stock_min_tris": 100, "pn_subdiv_mode": 0, "pn_max_tris": 11000},
-                    "crowd": {"enabled": True, "target_tris": 1558, "stock_min_tris": 0, "pn_subdiv_mode": 0, "pn_max_tris": 11000},
-                    "far": {"enabled": False, "test_only": True, "target_tris": 0, "stock_min_tris": 0},
-                },
-            },
-            "dynamic_emitters": [],
-        }),
+        pistol_r42_spec,
         ("builtin:fp-shotgun-r5", {
             "manifest": {
                 "slug": "fp-shotgun-r5",
@@ -3053,15 +4976,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not args.inputs:
         parser.error("provide one or more handoff.json inputs, --dump <file.h1h>, or --emit-builtin <path>")
 
-    items: List[Tuple[str, Dict[str, Any]]] = []
+    items: List[Tuple[str, Dict[str, Any], Path]] = []
     for raw_path in args.inputs:
-        p = Path(raw_path)
+        p = Path(raw_path).resolve()
         try:
             parsed = json.loads(p.read_text(encoding="utf-8"))
         except Exception as exc:
             print(f"error reading {p}: {exc}", file=sys.stderr)
             return 1
-        items.append((str(p), parsed))
+        items.append((str(p), parsed, p.parent))
 
     try:
         bundle = compile_bundle(items)
@@ -3074,7 +4997,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(
             f"OK: {len(bundle.assets)} asset(s), {len(bundle.materials)} material(s), "
             f"{len(bundle.emitters)} emitter(s), {len(bundle.attachments)} attachment(s), "
-            f"{len(bundle.uv_rects)} UV rect(s)"
+            f"{len(bundle.uv_rects)} UV rect(s), {len(bundle.atlas_charts)} atlas chart(s), "
+            f"{len(bundle.retail_parts)} retail part(s), {len(bundle.rigid_batches)} rigid batch(es), "
+            f"{len(bundle.optics)} optic(s)"
         )
         return 0
 

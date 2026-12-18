@@ -559,7 +559,7 @@ def host_vulkan_renderer(n: Writer, prefix: str, label: str, build: Path, host_c
         # rt_mesh_refine.c uses C11 with deterministic FP contraction disabled for cross-machine parity)
         if source.name == "xgpu_vulkan_fsr4.c":
             cflags = vulkan_cflags + " -std=gnu2x"
-        elif source.name == "rt_mesh_refine.c":
+        elif source.name in ("rt_mesh_refine.c", "rt_recipe_pistol_r42.c", "rt_recipe_sniper_r9.c"):
             cflags = vulkan_cflags + " -std=gnu11 -ffp-contract=off"
         else:
             cflags = vulkan_cflags

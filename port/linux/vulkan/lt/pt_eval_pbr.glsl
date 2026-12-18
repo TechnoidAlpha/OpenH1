@@ -333,6 +333,9 @@ PbrMatCold pbr_mat_load_cold(uint mat_id)
 #ifndef PT_MAT_SCENERY_FAMILY_CHIEF
 #define PT_MAT_SCENERY_FAMILY_CHIEF   24u
 #endif
+#define PT_CHIEF_PROF_ARMOR           0u
+#define PT_CHIEF_PROF_VISOR           1u
+#define PT_CHIEF_PROF_ARMOR_MP        2u
 
 #ifdef PBR_EVAL_FAST_TIER
 #ifndef PBR_EVAL_NO_TERRAIN
@@ -619,6 +622,173 @@ void pbr_apply_synth_pbr(vec4 orm, inout vec3 diffuse, inout vec3 specular, inou
     if (any(greaterThan(emission, vec3(0.0))))
         emission *= mix(0.45, 1.25, ao);
 }
+
+#ifndef PBR_EVAL_BSP_ONLY
+// Multiplayer Chief R15 per-instance paint policy helpers (shared single bake across Red/Blue/FFA).
+// Converts Halo's retail gamma-space inst_cc into physically calibrated satin-enamel armor albedo
+// (preserving dark charcoal separation over the 0.0046 undersuit for Black and clean neutral white
+// for White, while preventing zero-channel clipping or neon bloom on primary Red/Blue/Yellow).
+vec3 pbr_chief_mp_paint_base(vec3 inst_cc)
+{
+    vec3 cc_g = mix(vec3(0.14), clamp(inst_cc, vec3(0.0), vec3(1.0)), 0.86);
+    return vec3(0.008) + 0.272 * pow(cc_g, vec3(2.2));
+}
+
+// Fallback gutter paint mask when HALO_SURFACE_BAKE_CHIEF=0 (exact match to lt2_surface_bake_chief.comp:
+// 1.0 strictly on painted fittings 80 visor_lip, 76 pelvic plate, 6 vent housing, 19 lamp bezel).
+float pbr_chief_gutter_paint_fallback(vec2 st)
+{
+    int col = clamp(int((st.x - 400.0) * (1.0 / 16.0)), 0, 5);
+    int row = clamp(int((st.y - 8.0) * (1.0 / 16.0)), 0, 3);
+    if ((row == 0 && col == 0) || (row == 2 && (col == 0 || col == 4)) || (row == 3 && col == 1))
+        return 1.0;
+    return 0.0;
+}
+
+#ifdef SCENERY_DISPATCH_GLSL
+// Primary VisBuf MP Chief R15 paint remap: tints strictly painted armor plates & painted fittings
+// from actor_chief.glsl output using ctx.inst_cc while keeping gold visor, black undersuit, exposed
+// cold titanium/alloy, ochre primer, armor lamps/optics, seals, and dark hardware 100% independent.
+void pbr_apply_chief_mp_paint_primary(
+    vec2 uv0, vec3 bind_pos, bool has_bind_pos, bool has_synth_pbr, float norm_a,
+    vec3 inst_cc, inout vec3 diffuse, inout vec3 f0, vec3 emission)
+{
+    if (any(greaterThan(emission, vec3(1.0e-4))))
+        return;
+
+    vec2 st = fract(uv0) * 512.0;
+    bool in_gutter = (st.x >= 400.0 && st.x < 496.0 && st.y >= 8.0 && st.y < 72.0);
+    float plate_mask;
+    if (in_gutter)
+    {
+        plate_mask = has_synth_pbr ? clamp(norm_a, 0.0, 1.0) : pbr_chief_gutter_paint_fallback(st);
+    }
+    else if (has_synth_pbr)
+    {
+        float sd = (norm_a * 2.0 - 1.0) * 16.0;
+        vec3 pos = has_bind_pos ? (bind_pos * 1000.0) : vec3(0.0, 0.0, 450.0);
+        // Exact actor_chief.glsl:375-378 shell contour overrides (helmet cheek + chart 13 hand cut)
+        if (st.x >= 170.0 && st.x <= 372.0 && st.y >= 46.0 && st.y <= 214.0 &&
+            pos.x > 4.0 && pos.x < 28.0 && abs(pos.y) > 29.0 && pos.z > 647.0 && pos.z < 657.0)
+            sd = max(sd, 2.6);
+        bool is_rear_pack = (st.x >= 384.0 && st.x <= 476.0 && st.y >= 90.0 && st.y <= 280.0 && abs(pos.y) < 95.0);
+        if (!is_rear_pack && st.x >= 252.0 && st.x <= 412.0 && st.y >= 198.0 && st.y <= 278.0)
+            sd = min(sd, st.y - 241.0 + 0.045 * (st.x - 315.0));
+        plate_mask = (sd > 0.0) ? 1.0 : 0.0;
+    }
+    else
+    {
+        plate_mask = 1.0;
+    }
+    if (plate_mask <= 1.0e-3)
+        return;
+
+    // Separate intact painted olive armor (G > R >> B, dielectric F0 ~0.043..0.054) from:
+    //   - exposed bare cold alloy metal & rear rail crest polish (F0 >= 0.17)
+    //   - exposed ochre primer (R > G, G/R ~0.856)
+    //   - helmet crown dark metal insert & rear backpack rubber gasket (B > G)
+    float f0_max = max(f0.r, max(f0.g, f0.b));
+    float non_metal = 1.0 - smoothstep(0.08, 0.20, f0_max);
+    float g_over_r = diffuse.g / max(diffuse.r, 1.0e-5);
+    float g_minus_b = (diffuse.g - diffuse.b) / max(diffuse.g, 1.0e-5);
+    float olive_paint = smoothstep(0.90, 1.08, g_over_r) * smoothstep(0.18, 0.45, g_minus_b);
+    float paint_w = plate_mask * non_metal * olive_paint;
+    if (paint_w <= 1.0e-3)
+        return;
+
+    // Preserve exact R15 3D patina, groove darkening, contact AO, bevels, and micro-scuffs
+    float src_luma = dot(diffuse, vec3(0.2126, 0.7152, 0.0722));
+    float patina_rel = clamp(src_luma / 0.090, 0.0, 2.2);
+    vec3 mp_base = pbr_chief_mp_paint_base(inst_cc);
+    vec3 mp_col = mp_base * patina_rel;
+    float scuff_w = smoothstep(1.38, 1.85, patina_rel);
+    if (scuff_w > 0.001)
+    {
+        float mp_y = dot(mp_col, vec3(0.2126, 0.7152, 0.0722));
+        mp_col = mix(mp_col, vec3(mp_y * 1.10 + 0.032), 0.35 * scuff_w);
+    }
+    mp_col = clamp(mp_col, vec3(0.0), vec3(0.55));
+    diffuse = mix(diffuse, mp_col, paint_w);
+
+    // Neutralize Campaign olive bias in painted dielectric F0 while keeping bare metal F0 intact
+    float f0_y = dot(f0, vec3(0.2126, 0.7152, 0.0722));
+    float mp_mx = max(mp_base.r, max(mp_base.g, mp_base.b));
+    vec3 mp_hue = (mp_mx > 1.0e-4) ? (mp_base / mp_mx) : vec3(1.0);
+    vec3 mp_f0 = clamp(vec3(f0_y) * mix(vec3(1.0), 0.92 + 0.12 * mp_hue, 0.50), vec3(0.0), vec3(1.0));
+    f0 = mix(f0, mp_f0, paint_w);
+}
+#endif // SCENERY_DISPATCH_GLSL
+
+// Secondary RT (glossy floor/water reflections + diffuse GI bounces) MP Chief R15 paint remap:
+// Uses the shared baked normal.a (shell plate SDF + gutter paint_mask) and ORM map so Red/Blue/FFA
+// Spartans reflect and cast GI with exact paint isolation and primary VisBuf color parity.
+void pbr_apply_chief_mp_paint_secondary(
+    vec2 uv0, bool orm_is_synth, vec4 orm_tex, float norm_a, float b2_blue, vec3 inst_cc,
+    inout vec3 diffuse, inout vec3 f0, inout vec3 f90, inout vec3 emission)
+{
+    vec2 st = fract(uv0) * 512.0;
+    bool in_gutter = (st.x >= 400.0 && st.x < 496.0 && st.y >= 8.0 && st.y < 72.0);
+    float ao = orm_is_synth ? clamp(orm_tex.r, 0.12, 1.0) : 1.0;
+    float metal = orm_is_synth ? clamp(orm_tex.b, 0.0, 1.0) : 0.0;
+    float alb_mod = orm_is_synth ? mix(0.25, 1.75, clamp(orm_tex.a, 0.0, 1.0)) : 1.0;
+    float non_metal = 1.0 - smoothstep(0.22, 0.52, metal);
+    float paint_w = 0.0;
+
+    if (in_gutter)
+    {
+        float g_paint = orm_is_synth ? clamp(norm_a, 0.0, 1.0) : pbr_chief_gutter_paint_fallback(st);
+        paint_w = g_paint * non_metal;
+        if (g_paint < 0.5)
+        {
+            // Retail cyborg base_map has unauthored texels in the attachment gutter; replace with
+            // clean neutral dark/metallic attachment reflectance from baked ORM (zero inst_cc bleed).
+            int col = clamp(int((st.x - 400.0) * (1.0 / 16.0)), 0, 5);
+            int row = clamp(int((st.y - 8.0) * (1.0 / 16.0)), 0, 3);
+            if (row == 0 && col == 5)
+            {
+                // 66: glossy blue status indicator
+                diffuse = vec3(0.056, 0.098, 0.136);
+                emission = max(emission, vec3(0.84, 1.48, 2.20));
+            }
+            else if (row == 1 && col == 3)
+            {
+                // 72: shoulder / helmet optic lens
+                diffuse = vec3(0.057, 0.081, 0.113);
+                emission = max(emission, vec3(0.18, 0.30, 0.48));
+            }
+            else
+            {
+                vec3 att_col = mix(vec3(0.011, 0.012, 0.015), vec3(0.040, 0.044, 0.052), metal);
+                diffuse = att_col * ao * clamp(alb_mod, 0.35, 1.25);
+            }
+        }
+    }
+    else
+    {
+        float sd = orm_is_synth ? ((norm_a * 2.0 - 1.0) * 16.0) : ((b2_blue > 0.35) ? 4.0 : -4.0);
+        if (st.x >= 254.0 && st.x <= 385.0 && st.y >= 200.0 && st.y <= 277.0)
+            sd = min(sd, st.y - 241.0 + 0.045 * (st.x - 315.0));
+        float plate = smoothstep(-0.35, 0.55, sd);
+        // Exclude helmet crown dark metal insert and rear backpack lower rubber gasket
+        bool excl_crown = (st.x > 205.0 && st.x < 282.0 && st.y > 162.0 && st.y < 194.0);
+        bool excl_gasket = (st.x >= 385.0 && st.x <= 474.0 && st.y > 210.0 && st.y <= 278.0);
+        if (!excl_crown && !excl_gasket)
+            paint_w = plate * non_metal;
+    }
+
+    if (paint_w > 1.0e-3)
+    {
+        vec3 mp_base = pbr_chief_mp_paint_base(inst_cc);
+        vec3 mp_diff = clamp(mp_base * ao * clamp(alb_mod, 0.55, 1.30), vec3(0.0), vec3(0.55));
+        float mp_mx = max(mp_base.r, max(mp_base.g, mp_base.b));
+        vec3 mp_hue = (mp_mx > 1.0e-4) ? (mp_base / mp_mx) : vec3(1.0);
+        vec3 mp_f0 = clamp(vec3(0.049) * mix(vec3(1.0), 0.92 + 0.12 * mp_hue, 0.50), vec3(0.0), vec3(1.0));
+        diffuse = mix(diffuse, mp_diff, paint_w);
+        f0 = mix(f0, mp_f0 * mix(1.0, ao, 0.55), paint_w);
+        f90 = mix(f90, vec3(0.92) * mix(1.0, ao, 0.45), paint_w);
+    }
+}
+#endif // !PBR_EVAL_BSP_ONLY
 
 #ifdef SCENERY_DISPATCH_FRAGMENT
 float pbr_toksvig_quad(vec3 shaded)
@@ -1073,6 +1243,8 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
         bool has_orm           = (hot.flags & PBR_MAT_HAS_ORM_MAP) != 0u;
         bool orm_is_synth      = has_orm && ((hot.flags & PBR_MAT_ORM_IS_SYNTH) != 0u);
         bool rubber_metal      = (hot.flags & PBR_MAT_RUBBER_METAL) != 0u;
+        bool is_chief_mp_armor = (hot.astra_fam == PT_MAT_SCENERY_FAMILY_CHIEF &&
+            hot.astra_prof == PT_CHIEF_PROF_ARMOR_MP);
 
         PbrMatCold cold = pbr_mat_load_cold(ctx.mat_id);
 
@@ -1154,27 +1326,32 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
                 orm_tex = pbr_texel(hot.orm_slot, uv0, dux0, duy0, false);
                 mr_rough = orm_tex.g;
             }
-            if (has_normal && !secondary_diffuse)
+            if (has_normal && (!secondary_diffuse || is_chief_mp_armor))
             {
                 vec4 n_tex = pbr_texel(hot.normal_slot, uv0, dux0, duy0, false);
                 norm_a = n_tex.a;
-                vec3 n_rgb = n_tex.rgb;
-                shaded = ctx.has_derivs
-                    ? pbr_decode_dx_normal_derivs(n_rgb, ctx.geo_n, ctx.dpx, ctx.dpy, dux0, duy0, ctx.tbn)
-                    : pbr_decode_dx_normal_tbn(n_rgb, ctx.tbn, ctx.geo_n);
-                if (orm_is_synth)
+                if (!secondary_diffuse)
                 {
-                    float ndv = dot(ctx.geo_n, ctx.view_dir);
-                    float sdv = dot(shaded, ctx.view_dir);
-                    if (sdv < 0.08 && ndv > 0.0)
-                        shaded = normalize(shaded + ctx.view_dir * (0.08 - sdv) + ctx.geo_n * 0.05);
+                    vec3 n_rgb = n_tex.rgb;
+                    shaded = ctx.has_derivs
+                        ? pbr_decode_dx_normal_derivs(n_rgb, ctx.geo_n, ctx.dpx, ctx.dpy, dux0, duy0, ctx.tbn)
+                        : pbr_decode_dx_normal_tbn(n_rgb, ctx.tbn, ctx.geo_n);
+                    if (orm_is_synth)
+                    {
+                        float ndv = dot(ctx.geo_n, ctx.view_dir);
+                        float sdv = dot(shaded, ctx.view_dir);
+                        if (sdv < 0.08 && ndv > 0.0)
+                            shaded = normalize(shaded + ctx.view_dir * (0.08 - sdv) + ctx.geo_n * 0.05);
+                    }
                 }
             }
         }
 
         // Model combiner (exact PT parity with material_model_at, using pre-linearized hot.f0_perp/f0_para)
         float r1_b = env_on_model ? (b0.a * b1.a) : b2.r;
-        float r0a_blue = b2.b;
+        // For Multiplayer Chief R15 armor, inst_cc is applied strictly through the R15 paint mask
+        // (never through stock b2.b, preventing double-tint or bleed onto undersuit/lamps/gutter).
+        float r0a_blue = is_chief_mp_armor ? 0.0 : b2.b;
         vec3 glow = pbr_reg(vec3(b2.g) * ctx.inst_si);
         vec3 tint = pbr_reg((1.0 - r0a_blue) * vec3(1.0) + r0a_blue * ctx.inst_cc);
         glow = pbr_reg(glow * tint);
@@ -1358,6 +1535,11 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             ScenerySurfaceOut sc_out;
             if (scenery_dispatch_model(sc_in, sc_out))
             {
+                if (is_chief_mp_armor)
+                {
+                    pbr_apply_chief_mp_paint_primary(uv0, sc_in.bind_pos, sc_in.has_bind_pos,
+                        orm_is_synth, norm_a, ctx.inst_cc, sc_out.diffuse, sc_out.f0, sc_out.emission);
+                }
                 vec3 sc_n = ctx.is_primary ? sc_out.normal
                     : (dot(sc_out.normal, ctx.view_dir) <= 0.0 ? ctx.flat_n : sc_out.normal);
                 surf.diffuse = max(sc_out.diffuse, vec3(0.0));
@@ -1481,6 +1663,12 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
                     f90 = mix(f90, mix(vec3(1.0), hue, 0.35), w_metal);
                 }
             }
+        }
+
+        if (is_chief_mp_armor)
+        {
+            pbr_apply_chief_mp_paint_secondary(uv0, orm_is_synth, orm_tex, norm_a, b2.b,
+                ctx.inst_cc, diffuse, f0, f90, emission);
         }
 
         vec3 final_n = normalize(shaded);

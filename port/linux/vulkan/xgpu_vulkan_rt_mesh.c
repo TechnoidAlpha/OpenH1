@@ -489,7 +489,7 @@ static int rt_refine_campaign_status(void)
 	}
 	if (!any_level)
 		return -1;
-	return xgpu_vulkan_scenery_is_campaign_map(names, XGPU_WORLD_RT_MATERIALS) ? 1 : 0;
+	return xgpu_vulkan_scenery_map_scope(names, XGPU_WORLD_RT_MATERIALS);
 }
 
 static void rt_register_mesh_materials(const struct xgpu_world_rt_material *materials, uint32_t material_count)
@@ -817,6 +817,8 @@ static int rt_mesh_upload_refined(const struct rt_refine_upgrade *u, int replace
 	free(skin_words);
 	free(face_normals);
 	free(mats_resolved);
+	if (u->refine_log[0])
+		host_logf(HOST_LOG_INFO, "vulkan: %s", u->refine_log);
 	if (u->node_index >= 0)
 	{
 		host_logf(HOST_LOG_INFO, "vulkan: rt_mesh_refine: upgraded %s LOD %d node %d (%u -> %u tris, %s FP32 host, opaque=%u)",

@@ -151,9 +151,10 @@ static struct
 	struct surface_human_entry human_cache[SURFACE_HUMAN_PROFILES_MAX];
 	uint8_t human_attached[PBR_MATERIALS_MAX];
 
-	/* Load-time Master Chief R15 2048x2048 campaign armor baker cache */
+	/* Load-time Master Chief R15 2048x2048 shared Campaign/MP armor baker cache */
 	uint32_t chief_scenery_gen;
 	uint32_t chief_retry_frames;
+	uint32_t chief_variant_prof;
 	int chief_scan_done;
 	int chief_logged;
 	struct surface_human_entry chief_cache;
@@ -1258,11 +1259,14 @@ static void surface_synth_bake_chief_frame(void)
 			continue;
 		if (xgpu_vulkan_lt2_material_scenery(mat_id, &prof) != XGPU_SCENERY_FAMILY_CHIEF)
 			continue;
-		if (prof != XGPU_SCENERY_CHIEF_ARMOR)
+		/* Both Campaign Chief (prof == 0) and Multiplayer Spartans (prof == 2) share
+		 * the exact same single neutral 2048x2048 Chief armor bake (with gutter paint mask). */
+		if (prof != XGPU_SCENERY_CHIEF_ARMOR && prof != 2u)
 		{
 			synth.chief_attached[mat_id] = 1u;
 			continue;
 		}
+		synth.chief_variant_prof = prof;
 		if (ce->normal_map && ce->orm_map && ce->norm_slot && ce->orm_slot)
 		{
 			xgpu_vulkan_lt2_materials_attach_synth(mat_id, ce->norm_slot, ce->orm_slot);
@@ -1301,8 +1305,9 @@ static void surface_synth_bake_chief_frame(void)
 		if (synth.chief_cache.normal_map && !synth.chief_logged)
 		{
 			host_logf(HOST_LOG_INFO,
-				"surface_synth: baked Master Chief R15 %ux%u PBR maps with 12 Toksvig mips",
-				XGPU_SURFACE_SYNTH_CHIEF_BAKE_SIZE, XGPU_SURFACE_SYNTH_CHIEF_BAKE_SIZE);
+				"surface_synth: baked Master Chief R15 %ux%u shared PBR maps (%s) with 12 Toksvig mips",
+				XGPU_SURFACE_SYNTH_CHIEF_BAKE_SIZE, XGPU_SURFACE_SYNTH_CHIEF_BAKE_SIZE,
+				synth.chief_variant_prof == 2u ? "multiplayer" : "campaign");
 			synth.chief_logged = 1;
 		}
 	}
@@ -1377,6 +1382,7 @@ void xgpu_vulkan_surface_synth_reset(void)
 	memset(synth.chief_attached, 0, sizeof(synth.chief_attached));
 	synth.chief_scenery_gen = 0u;
 	synth.chief_retry_frames = 0u;
+	synth.chief_variant_prof = 0u;
 	synth.chief_scan_done = 0;
 	synth.chief_logged = 0;
 	memset(synth.weapon_attached, 0, sizeof(synth.weapon_attached));

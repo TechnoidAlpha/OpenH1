@@ -113,7 +113,7 @@ uint32_t xgpu_vulkan_scenery_detect_map_biome(const char *const *names, uint32_t
 	return best_rule < rule_count ? rules[best_rule].biome : UINT32_MAX;
 }
 
-int xgpu_vulkan_scenery_is_campaign_map(const char *const *names, uint32_t count)
+int xgpu_vulkan_scenery_map_scope(const char *const *names, uint32_t count)
 {
 	static const char *const campaign_prefixes[] = {
 		"levels/a10/",
@@ -127,7 +127,7 @@ int xgpu_vulkan_scenery_is_campaign_map(const char *const *names, uint32_t count
 		"levels/d20/",
 		"levels/d40/",
 	};
-	int has_campaign = 0;
+	int has_campaign = 0, has_mp = 0;
 	uint32_t i;
 	char folded[256];
 
@@ -140,9 +140,13 @@ int xgpu_vulkan_scenery_is_campaign_map(const char *const *names, uint32_t count
 		if (!names[i] || !names[i][0])
 			continue;
 		scenery_fold_copy(names[i], folded, sizeof(folded));
-		if (strncmp(folded, "levels/test/", 12) == 0 ||
-			strncmp(folded, "levels/ui/", 10) == 0)
+		if (strncmp(folded, "levels/ui/", 10) == 0)
 			return 0;
+		if (strncmp(folded, "levels/test/", 12) == 0)
+		{
+			has_mp = 1;
+			continue;
+		}
 		if (!has_campaign && strncmp(folded, "levels/", 7) == 0)
 		{
 			for (p = 0; p < sizeof(campaign_prefixes) / sizeof(campaign_prefixes[0]); p++)
@@ -155,7 +159,19 @@ int xgpu_vulkan_scenery_is_campaign_map(const char *const *names, uint32_t count
 			}
 		}
 	}
-	return has_campaign;
+	/* Retail MP maps (e.g. bloodgulch) frequently reuse levels/b30/ or levels/a10/
+	 * prop shaders alongside levels/test/<map>/. Campaign maps never reference
+	 * levels/test/, and levels/ui/ already returned 0 above. */
+	if (has_mp)
+		return 2;
+	if (has_campaign)
+		return 1;
+	return 0;
+}
+
+int xgpu_vulkan_scenery_is_campaign_map(const char *const *names, uint32_t count)
+{
+	return xgpu_vulkan_scenery_map_scope(names, count) == 1;
 }
 
 static uint32_t scenery_infer_rock_profile(const char *folded)
@@ -345,19 +361,25 @@ uint32_t xgpu_vulkan_scenery_classify_shader_ex(const char *name, uint32_t map_b
 			return XGPU_SCENERY_FAMILY_NONE;
 		return XGPU_SCENERY_FAMILY_FP_GLOVE;
 	}
-	/* Master Chief R15: strictly campaign-only (bloodgulch.map & other MP maps share identical
-	 * characters/cyborg/shaders/{armor,visor} tags; light shield, light shield generator, and
-	 * characters/cyborg/fp/shaders/ are strictly excluded). */
-	if (is_campaign && strncmp(folded, "characters/cyborg/shaders/", 26) == 0)
+	/* Master Chief R15 variant-aware material gate:
+	 *   is_campaign == 1: Campaign Chief (characters/cyborg/shaders/armor -> profile 0, visor -> 1)
+	 *   is_campaign == 2: Multiplayer Spartans (armor -> profile 2 [MP per-instance paint], visor -> 1)
+	 *   is_campaign == 0: UI / menu preview / unrecognized maps (strictly excluded -> NONE)
+	 * Energy shield passes (light shield, light shield generator) and characters/cyborg/fp/shaders/
+	 * are always strictly excluded. */
+	if (is_campaign != 0 && strncmp(folded, "characters/cyborg/shaders/", 26) == 0)
 	{
 		const char *leaf = folded + 26;
+		const int is_mp = (is_campaign == 2);
 
 		if (!scenery_env_enabled("HALO_ACTOR_CHIEF_R15"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (is_mp && !scenery_env_enabled("HALO_ACTOR_CHIEF_MP_R15"))
 			return XGPU_SCENERY_FAMILY_NONE;
 		if (strcmp(leaf, "armor") == 0)
 		{
 			if (out_profile)
-				*out_profile = XGPU_SCENERY_CHIEF_ARMOR;
+				*out_profile = is_mp ? 2u : XGPU_SCENERY_CHIEF_ARMOR;
 			return XGPU_SCENERY_FAMILY_CHIEF;
 		}
 		if (strcmp(leaf, "visor") == 0)

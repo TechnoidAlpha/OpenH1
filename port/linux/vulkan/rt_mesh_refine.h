@@ -390,7 +390,7 @@ struct rt_refine_skinned_input
 	const float    *bin;           /* optional if rt_attributes != NULL */
 	rt_refine_material_name_fn material_name_fn;
 	void           *material_name_user;
-	int             is_campaign_map; /* 1=campaign, 0=non-campaign, -1=not yet known */
+	int             is_campaign_map; /* 1=campaign, 2=multiplayer, 0=UI/other, -1=not yet known */
 	rt_refine_material_flags_fn material_flags_fn;
 	void           *material_flags_user;
 	/* Wave 22A: Exact (model_tag, node_index, lod_tier) metadata from world_rt.c
@@ -420,6 +420,7 @@ struct rt_refine_upgrade
 	double                min_area_ratio;
 	uint32_t              node_count;
 	float                 inverses[64 * 12];
+	char                  refine_log[256];
 	struct rt_refine_mesh mesh; /* Full FP32, CCW outward for Vulkan RT */
 };
 

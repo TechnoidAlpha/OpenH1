@@ -22,8 +22,13 @@
 //       RGB = DX tangent normal encoded as (n * 127 + 128) / 255
 //             matching pt_eval_pbr.glsl::pbr_decode_dx_normal_tbn (T * t.x - B * t.y + N * t.z),
 //             so slope_tb (along +T, +B) packs as normalize(vec3(slope_tb.x, -slope_tb.y, 1.0)).
-//       A   = clamp(sd / 16.0 * 0.5 + 0.5, 0.0, 1.0) (signed plate contour in [-16, +16] 512-px units;
-//             0.5 on boundary and inside attachment gutter tiles).
+//       A   = Retail shell atlas: clamp(sd / 16.0 * 0.5 + 0.5, 0.0, 1.0) (signed plate contour in
+//             [-16, +16] 512-px units; > 0.5 inside painted armor plates, <= 0.5 on undersuit/seals).
+//             Attachment gutter tiles (U in [400..496], V in [8..72]): exact per-fitting MP paint_mask
+//             (1.0 for painted fittings: 80 visor_lip, 76 pelvic plate, 6 vent olive, 19 lamp bezel olive;
+//             0.0 for all 16 non-painted fittings: gasket, tread, digits, seat, indicator, bellows,
+//             optics/lamps, frame metal, latch, rubber trim/pad, lamp outer, vent/lamp inner).
+//             (Campaign Chief never reads normal.a inside gutter tiles, preserving Campaign bit-for-bit.)
 //   binding 1 (out_orm, RGBA8):
 //       R   = cavity / groove / contact AO [0, 1]
 //       G   = mip-0 linear GGX roughness [0, 1] (Toksvig-broadened across mips 1..11)
@@ -141,18 +146,23 @@ float cb_pack_albedo_mod(float mul)
     return clamp((mul - 0.25) / 1.50, 0.0, 1.0);
 }
 
-// Evaluate secondary-RT base ORM for the 20 attachment sub-material gutter tiles
+// Evaluate secondary-RT base ORM and MP paint mask for the 20 attachment sub-material gutter tiles
 // (U in [400..496], V in [8..72], 6x4 grid of 16x16-px cells = 64x64 texels at 2048^2).
-void cb_eval_gutter_tile(int row, int col, out float ao, out float rough, out float metal, out float alb_mod)
+// paint_mask == 1.0 strictly on painted armor fittings (80 visor_lip, 76 pelvic plate,
+// 6 vent olive, 19 lamp bezel olive); 0.0 on all gaskets, tread, rubber, metal frames, bellows,
+// dark seats, and emissive optics/indicators.
+void cb_eval_gutter_tile(int row, int col, out float ao, out float rough, out float metal,
+                         out float alb_mod, out float paint_mask)
 {
     ao = 0.90;
     rough = 0.55;
     metal = 0.0;
     alb_mod = 0.85;
+    paint_mask = 0.0;
 
     if (row == 0)
     {
-        if (col == 0)      { ao = 1.00; rough = 0.365; metal = 0.04; alb_mod = 1.00; } // 80: visor_lip (olive)
+        if (col == 0)      { ao = 1.00; rough = 0.365; metal = 0.04; alb_mod = 1.00; paint_mask = 1.0; } // 80: visor_lip (painted)
         else if (col == 1) { ao = 0.72; rough = 0.590; metal = 0.00; alb_mod = 0.38; } // 81: visor_gasket
         else if (col == 2) { ao = 0.85; rough = 0.610; metal = 0.00; alb_mod = 0.45; } // 56: tread
         else if (col == 3) { ao = 0.90; rough = 0.716; metal = 0.00; alb_mod = 0.52; } // 69: digits
@@ -170,17 +180,17 @@ void cb_eval_gutter_tile(int row, int col, out float ao, out float rough, out fl
     }
     else if (row == 2)
     {
-        if (col == 0)      { ao = 0.96; rough = 0.363; metal = 0.05; alb_mod = 1.00; } // 76: olive pelvic plate
+        if (col == 0)      { ao = 0.96; rough = 0.363; metal = 0.05; alb_mod = 1.00; paint_mask = 1.0; } // 76: pelvic plate (painted)
         else if (col == 1) { ao = 0.78; rough = 0.690; metal = 0.00; alb_mod = 0.38; } // 77: rubber trim
         else if (col == 2) { ao = 0.92; rough = 0.430; metal = 0.06; alb_mod = 0.62; } // 78: rubber pad
         else if (col == 3) { ao = 0.75; rough = 0.618; metal = 0.00; alb_mod = 0.42; } // 2:  lamp outer
-        else if (col == 4) { ao = 0.94; rough = 0.363; metal = 0.14; alb_mod = 0.98; } // 6:  vent olive
+        else if (col == 4) { ao = 0.94; rough = 0.363; metal = 0.14; alb_mod = 0.98; paint_mask = 1.0; } // 6:  vent housing (painted)
         else if (col == 5) { ao = 0.60; rough = 0.618; metal = 0.00; alb_mod = 0.38; } // 7:  vent dark
     }
     else if (row == 3)
     {
         if (col == 0)      { ao = 0.65; rough = 0.618; metal = 0.00; alb_mod = 0.40; } // 17: lamp/vent inner
-        else if (col == 1) { ao = 0.94; rough = 0.363; metal = 0.14; alb_mod = 0.98; } // 19: lamp bezel olive
+        else if (col == 1) { ao = 0.94; rough = 0.363; metal = 0.14; alb_mod = 0.98; paint_mask = 1.0; } // 19: lamp bezel (painted)
     }
 }
 
@@ -199,9 +209,9 @@ void main()
     {
         int col = clamp(int((st.x - 400.0) * (1.0 / 16.0)), 0, 5);
         int row = clamp(int((st.y - 8.0) * (1.0 / 16.0)), 0, 3);
-        float ao, rough, metal, alb_mod;
-        cb_eval_gutter_tile(row, col, ao, rough, metal, alb_mod);
-        imageStore(out_normal, px, vec4(128.0 / 255.0, 128.0 / 255.0, 1.0, 0.5));
+        float ao, rough, metal, alb_mod, paint_mask;
+        cb_eval_gutter_tile(row, col, ao, rough, metal, alb_mod, paint_mask);
+        imageStore(out_normal, px, vec4(128.0 / 255.0, 128.0 / 255.0, 1.0, paint_mask));
         imageStore(out_orm, px, vec4(clamp(ao, 0.0, 1.0),
                                      clamp(rough, 0.06, 0.96),
                                      clamp(metal, 0.0, 1.0),

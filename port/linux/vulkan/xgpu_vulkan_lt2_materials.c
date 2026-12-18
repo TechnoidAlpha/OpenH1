@@ -162,6 +162,7 @@ static struct
 	uint8_t scenery_profile[MATERIALS_MOST];
 	uint32_t map_biome;
 	int is_campaign;
+	int is_multiplayer;
 	uint32_t scenery_gen;
 	uint64_t evals_serial;
 	int pbr_dirty;
@@ -1266,8 +1267,10 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 		(XGPU_WORLD_RT_MATERIAL_ALPHA_TESTED | XGPU_WORLD_RT_MATERIAL_TWO_SIDED)) ||
 		((domain == PBR_DOMAIN_SOSO || domain == PBR_DOMAIN_SENV_ON_MODEL || domain == PBR_DOMAIN_CUTOUT) &&
 		 (flags & (PBR_MAT_ALPHA_TESTED | PBR_MAT_TWO_SIDED)) == (PBR_MAT_ALPHA_TESTED | PBR_MAT_TWO_SIDED));
-	if (domain == PBR_DOMAIN_SOSO)
-		flags |= PBR_MAT_INSTANCE_TINT;
+	/* Note: PBR_MAT_INSTANCE_TINT is strictly for PBR_DOMAIN_CLUTTER (packed RGBA8
+	 * SCENE_INSTANCE_CLUSTER tint). Do NOT set it on PBR_DOMAIN_SOSO, because secondary RT
+	 * shaders (lt2_pt_ser_shade_core.glsl, lt2_pt_wf_shade_model.comp) skip instance_colours()
+	 * (ctx.inst_si / ctx.inst_cc) whenever PBR_MAT_INSTANCE_TINT is set! */
 	if ((eval_bits & XGPU_WORLD_RT_EVAL_BIT_ANIMATED) != 0u)
 		flags |= PBR_MAT_HAS_TEX_ANIM;
 	if (has_mat && (mat_flags & XGPU_WORLD_RT_MATERIAL_TRANSPARENT) != 0u)
@@ -1291,9 +1294,16 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 		astra_fam = XGPU_SCENERY_FAMILY_FLORA_BARK;
 
 	/* Data-driven Astra handoff material overrides (compiled built-in table + HALO_HANDOFF_DIR).
-	 * Applies roughness, F0/conductor/specular tint, metalness, coat, emission, and relief flags
-	 * cleanly on top of Canonical PBR without hand-editing C/GLSL per study. */
-	handoff_mat = folded_name[0] != '\0' ? rt_handoff_find_material(folded_name, materials.is_campaign) : NULL;
+	 * Uses variant-aware lookup (Campaign / Multiplayer / Menu, plus First-Person for weapon shaders)
+	 * so Campaign Chief, MP Spartans, UI preview, and FP weapons never collide. */
+	{
+		uint32_t map_variant = materials.is_campaign ? RT_HANDOFF_VARIANT_CAMPAIGN :
+			(materials.is_multiplayer ? RT_HANDOFF_VARIANT_MULTIPLAYER : RT_HANDOFF_VARIANT_MENU);
+
+		handoff_mat = folded_name[0] != '\0' ? rt_handoff_find_material_variant(folded_name, map_variant) : NULL;
+		if (!handoff_mat && folded_name[0] != '\0' && strncmp(folded_name, "weapons/", 8) == 0)
+			handoff_mat = rt_handoff_find_material_variant(folded_name, RT_HANDOFF_VARIANT_FIRST_PERSON);
+	}
 	if (handoff_mat)
 	{
 		uint32_t hf = handoff_mat->flags;
@@ -1342,6 +1352,24 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 			flags |= PBR_MAT_ALPHA_TESTED;
 		if ((hf & RT_HANDOFF_MAT_DISABLE_LEGACY_RELIEF) != 0u)
 			flags &= ~PBR_MAT_HAS_RELIEF;
+	}
+	/* Master Chief R15 (Campaign & Multiplayer): disable legacy POM/relief on both armor and visor,
+	 * and guarantee identical opaque reflective gold visor optical constants on MP maps even if the
+	 * built-in handoff record is campaign-scoped (keeps primary + secondary RT visor reflections identical). */
+	if (astra_fam == XGPU_SCENERY_FAMILY_CHIEF)
+	{
+		flags &= ~PBR_MAT_HAS_RELIEF;
+		if (astra_prof == XGPU_SCENERY_CHIEF_VISOR && !handoff_mat)
+		{
+			flags |= PBR_MAT_HAS_CURATED_ROUGH | PBR_MAT_HAS_CURATED_REFL |
+				PBR_MAT_IS_CONDUCTOR | PBR_MAT_HAS_SPEC_TINT;
+			flags &= ~PBR_MAT_HAS_RADIOSITY_EMIT;
+			curated_rough = 0.254f;
+			curated_refl = 0.76f;
+			spec_tint = 255u | (156u << 8u) | (21u << 16u) | (255u << 24u);
+			body = 0.074f;
+			emit_rad[0] = emit_rad[1] = emit_rad[2] = 0.0f;
+		}
 	}
 
 	/* Subtype, combiner, UV scales, colors, F0, base roughness, and texture slot routing */
@@ -2012,6 +2040,7 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 		memset(materials.scenery_profile, 0, sizeof(materials.scenery_profile));
 		materials.map_biome = UINT32_MAX;
 		materials.is_campaign = 0;
+		materials.is_multiplayer = 0;
 		materials.scenery_gen++;
 		xgpu_vulkan_lt2_materials_reset();
 		return;
@@ -2057,23 +2086,33 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 		low = material < low ? material : low;
 		high = material > high ? material : high;
 	}
-	/* Re-detect map biome & campaign scope across all loaded names (multiple batches may arrive)
+	/* Re-detect map biome & campaign/multiplayer scope across all loaded names (multiple batches may arrive)
 	and refresh canonical PbrMaterial Astra header bits on all classified materials. */
 	{
 		uint32_t new_biome = xgpu_vulkan_scenery_detect_map_biome((const char *const *)materials.names, MATERIALS_MOST);
-		int new_campaign = xgpu_vulkan_scenery_is_campaign_map((const char *const *)materials.names, MATERIALS_MOST);
-		int scenery_changed = (new_biome != materials.map_biome || new_campaign != materials.is_campaign);
+		int map_scope = xgpu_vulkan_scenery_map_scope((const char *const *)materials.names, MATERIALS_MOST);
+		int new_campaign = (map_scope == 1);
+		int new_multiplayer = (map_scope == 2);
+		int scenery_changed = (new_biome != materials.map_biome ||
+			new_campaign != materials.is_campaign ||
+			new_multiplayer != materials.is_multiplayer);
 
 		materials.map_biome = new_biome;
 		materials.is_campaign = new_campaign;
+		materials.is_multiplayer = new_multiplayer;
 		for (k = 0; k < MATERIALS_MOST; k++)
 		{
 			uint8_t fam = 0u, prof = 0u;
 
 			if (materials.names[k])
-				xgpu_vulkan_scenery_classify_shader_ex_u8(materials.names[k], new_biome, new_campaign, &fam, &prof);
+				xgpu_vulkan_scenery_classify_shader_ex_u8(materials.names[k], new_biome, map_scope, &fam, &prof);
 			if (materials.scenery_family[k] != fam || materials.scenery_profile[k] != prof)
 			{
+				if (materials.scenery_family[k] == XGPU_SCENERY_FAMILY_CHIEF && fam != XGPU_SCENERY_FAMILY_CHIEF)
+				{
+					materials.pbr_synth_norm[k] = 0u;
+					materials.pbr_synth_orm[k] = 0u;
+				}
 				materials.scenery_family[k] = fam;
 				materials.scenery_profile[k] = prof;
 				scenery_changed = 1;
@@ -2338,6 +2377,7 @@ void xgpu_vulkan_lt2_materials_reset(void)
 	memset(materials.pbr_eval, 0, sizeof(materials.pbr_eval));
 	memset(materials.pbr_eval_mask, 0, sizeof(materials.pbr_eval_mask));
 	memset(materials.default_slots, 0, sizeof(materials.default_slots));
+	materials.scenery_gen++;
 	materials.pbr_dirty = 1;
 	materials.pbr_buffer_dirty = 0;
 	if (materials.pbr_buffer)
