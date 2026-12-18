@@ -413,8 +413,13 @@ float rwf_glass_border_fade_from_zw(uvec2 cw_zw, float glass_dist, float inv_gla
     float c_d = uintBitsToFloat(cw_zw.x);
     if (!(c_d > 0.0))
         return 1.0;
-    float gap = (c_d - glass_dist) * inv_glass_dist;
-    return mix(0.45, 1.0, smoothstep(0.002, 0.025, gap));
+    float dz = c_d - glass_dist;
+    float gap = dz * inv_glass_dist;
+    // Fade only truly coplanar 1px frame seams (dz < 0.004 wu), preserving full optical
+    // reflections on close-clearance curved visors (Pilot R4 visor sits +2.52mm = 0.00252 wu
+    // ahead of the pilot's face) and cockpit canopies.
+    float clear_w = max(smoothstep(0.001, 0.012, gap), smoothstep(0.0005, 0.0045, dz));
+    return mix(0.55, 1.0, clear_w);
 }
 
 float rwf_glass_border_fade(ivec2 pixel, float glass_dist, ivec4 viewport)
@@ -428,6 +433,50 @@ float rwf_glass_border_fade(ivec2 pixel, float glass_dist, ivec4 viewport)
     ivec2 g_px = clamp(ivec2((vec2(pixel) + 0.5 - vec2(viewport.xy)) * vp_scale), ivec2(0), full_sz - 1);
     uvec4 cw = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, g_px);
     return rwf_glass_border_fade_from_zw(cw.zw, glass_dist, 1.0 / max(glass_dist, 1.0e-3));
+}
+
+// Physical thin-shell dielectric optics (optical glass/polycarbonate IOR = 1.52):
+//   - Snell's law refracted cosine & oblique path length:
+//       cos_t = sqrt(max(0.42, 1.0 - (1.0 - NoV^2) / IOR^2)), path_len = 1.0 / cos_t
+//   - Exact unpolarized air-dielectric single-interface Fresnel F1 (softened on frosted
+//     etched cuts glass_alpha > 0 so microfacet slope variance never spikes into dots)
+//   - Exact dual-interface thin-shell multiple-bounce reflectance:
+//       F_thin = F1 + (1 - F1)^2 * F1 * T^2 / (1 - F1^2 * T^2)
+//   - Physical Beer-Lambert oblique path-length attenuation on the refracted scene behind
+//     (whose normal-incidence tint T_0 was already applied by Halo's sgla Pass 1 tint draw):
+//       T_behind = ((1 - F1)^2 / (1 - F1^2 * T^2)) * pow(T_oblique, path_len - 1.0)
+//     Straight-through clear/Forerunner glass (path_len == 1.0) stays crystal clear, while
+//     curved smoked panes (Pilot R4 visor, Pelican/Banshee canopy) naturally deepen in smoke
+//     tint and wrap crisp Fresnel specular around grazing silhouettes.
+void rwf_glass_thin_shell_optics(float ndv, float glass_alpha, out vec3 f_thin, out vec3 t_behind)
+{
+    const float GLASS_IOR = 1.52;
+    const float GLASS_INV_IOR2 = 1.0 / (GLASS_IOR * GLASS_IOR);
+    const vec3 GLASS_SLAB_TINT = vec3(0.68, 0.78, 0.85);
+    const vec3 GLASS_OBLIQUE_TINT = vec3(0.48, 0.625, 0.74);
+
+    float c_i = clamp(ndv, 0.0, 1.0);
+    float cos_t = sqrt(max(0.42, 1.0 - (1.0 - c_i * c_i) * GLASS_INV_IOR2));
+    float path_len = 1.0 / cos_t;
+
+    float rs = (c_i - GLASS_IOR * cos_t) / max(c_i + GLASS_IOR * cos_t, 1.0e-5);
+    float rp = (GLASS_IOR * c_i - cos_t) / max(GLASS_IOR * c_i + cos_t, 1.0e-5);
+    float f1_smooth = clamp(0.5 * (rs * rs + rp * rp), 0.0, 1.0);
+
+    float frost_t = smoothstep(0.015, 0.25, glass_alpha);
+    float om = 1.0 - c_i;
+    float om2 = om * om;
+    float f1_frosted = 0.0426 + (0.68 - 0.0426) * (om2 * om2);
+    float f1 = mix(f1_smooth, min(f1_smooth, f1_frosted), frost_t * 0.65);
+
+    vec3 T_slab = pow(GLASS_SLAB_TINT, vec3(path_len));
+    vec3 T2 = T_slab * T_slab;
+    float om_f1 = 1.0 - f1;
+    vec3 denom = max(vec3(1.0) - (f1 * f1) * T2, vec3(1.0e-4));
+
+    f_thin = clamp(vec3(f1) + ((om_f1 * om_f1 * f1) * T2) / denom, vec3(0.0), vec3(1.0));
+    vec3 extra_atten = pow(GLASS_OBLIQUE_TINT, vec3(max(path_len - 1.0, 0.0) * (1.0 - 0.55 * frost_t)));
+    t_behind = clamp(((om_f1 * om_f1) / denom) * extra_atten, vec3(0.0), vec3(1.0));
 }
 
 vec3 rwf_glass_direct_lights(vec3 p, vec3 n, vec3 view_dir, float glass_alpha, uvec2 range)
@@ -487,12 +536,10 @@ vec3 rwf_glass_direct_lights(vec3 p, vec3 n, vec3 view_dir, float glass_alpha, u
         float sv = sqrt(a2 + (1.0 - a2) * ndv * ndv);
         float sl = sqrt(a2 + (1.0 - a2) * ndl * ndl);
         float vis = 0.5 / max(ndl * sv + ndv * sl, 1.0e-6);
-        float fv = 1.0 - vdh;
-        float fv2 = fv * fv;
-        float f_h = LT2_GLASS_F0 + (1.0 - LT2_GLASS_F0) * (fv2 * fv2 * fv);
-        float f_pane = 2.0 * f_h / (1.0 + f_h);
+        vec3 f_thin_h, t_unused_h;
+        rwf_glass_thin_shell_optics(vdh, glass_alpha, f_thin_h, t_unused_h);
         bool is_flashlight = (lm.flags & LT2_LIGHT_FLAG_FLASHLIGHT) != 0u;
-        vec3 glint = e * (f_pane * a2 * vis / max(den * den, 1.0e-10));
+        vec3 glint = e * (f_thin_h * (a2 * vis / max(den * den, 1.0e-10)));
         sum_glint += glint * (is_flashlight ? 1.0 : 0.65);
         sum_dust += e * (dust_albedo * (is_flashlight ? 1.0 : 0.45));
     }
@@ -531,13 +578,23 @@ void rwf_glass_composite_quad_alpha(ivec2 base, uint quad_mask, vec3 p, vec3 l, 
     vec3 m = l - v;
     vec3 n = dot(m, m) > 1.0e-8 ? normalize(m) : -v;
     float ndv_abs = abs(dot(n, v));
-    float om = 1.0 - clamp(-dot(v, n), 0.0, 1.0);
-    float om2 = om * om;
-    float schlick = LT2_GLASS_F0 + (1.0 - LT2_GLASS_F0) * (om2 * om2 * om);
-    float pane_f = 2.0 * schlick / (1.0 + schlick);
-    float edge_fade = traced_add ? 1.0 : smoothstep(0.02, 0.08, ndv_abs);
-    if (!(pane_f * edge_fade > 0.0) || isnan(pane_f) || isinf(pane_f))
+    float frost_t = smoothstep(0.015, 0.25, glass_alpha);
+    vec3 f_thin, t_behind;
+    rwf_glass_thin_shell_optics(clamp(-dot(v, n), 0.0, 1.0), glass_alpha, f_thin, t_behind);
+    // Smooth curved panes (Pilot visor, Pelican/Banshee canopy: frost_t == 0) preserve grazing
+    // thin-shell Fresnel wrap around silhouettes instead of dimming out; etched/bumped grooves
+    // (frost_t > 0, e.g. b40_ctrlglass) retain gentle grazing fade to avoid groove-edge dots.
+    float edge_smooth = mix(0.86, 1.0, smoothstep(0.003, 0.025, ndv_abs));
+    float edge_frosted = smoothstep(0.02, 0.08, ndv_abs);
+    float edge_fade = traced_add ? 1.0 : mix(edge_smooth, edge_frosted, frost_t);
+    if (!(max(f_thin.r, max(f_thin.g, f_thin.b)) * edge_fade > 0.0) || any(isnan(f_thin)) || any(isinf(f_thin)))
         return;
+
+    // On frosted/etched bevel cuts (cut_alpha > 0), softly compress high-contrast mirror glints
+    // so etched patterns read as satin-frosted rather than harsh specular fireflies.
+    vec3 rad_eff = frost_t > 0.005
+        ? mix(radiance, radiance / (1.0 + 0.18 * rwf_luminance(radiance)), frost_t * 0.65)
+        : radiance;
 
     vec3 direct_light = vec3(0.0);
     if (!traced_add && allow_direct_lights && pass.lane[LT2_LANE_LIGHTS].y != 0u)
@@ -583,19 +640,28 @@ void rwf_glass_composite_quad_alpha(ivec2 base, uint quad_mask, vec3 p, vec3 l, 
             continue;
         float fade = traced_add ? 1.0 :
             (edge_fade * (has_border_fade ? rwf_glass_border_fade_from_zw(cw_zw[qi], glass_dist, inv_glass_dist) : 1.0));
-        float strength = pane_f * fade;
-        if (!(strength > 0.0) || isnan(strength) || isinf(strength))
+        vec3 f_eff = f_thin * fade;
+        if (!(max(f_eff.r, max(f_eff.g, f_eff.b)) > 0.0) || any(isnan(f_eff)) || any(isinf(f_eff)))
             continue;
-        vec3 refl_rgb = max(radiance * strength + direct_light * fade, vec3(0.0));
+        vec3 refl_rgb = max(rad_eff * f_eff + direct_light * fade, vec3(0.0));
         if (any(isnan(refl_rgb)) || any(isinf(refl_rgb)))
             continue;
-        float keep_behind = traced_add ? 1.0 : (1.0 - clamp(strength, 0.0, 1.0));
+        vec3 keep_behind = traced_add ? vec3(1.0) : mix(vec3(1.0), t_behind, fade);
         vec4 screen = scr[qi];
         vec3 scr_rgb = vec3(
             (isnan(screen.r) || isinf(screen.r)) ? 0.0 : max(screen.r, 0.0),
             (isnan(screen.g) || isinf(screen.g)) ? 0.0 : max(screen.g, 0.0),
             (isnan(screen.b) || isinf(screen.b)) ? 0.0 : max(screen.b, 0.0));
         vec3 behind = is_pure_linear ? scr_rgb : rwf_fast_gamma22(scr_rgb);
+        if (!traced_add && frost_t > 0.005)
+        {
+            // Microfacet forward-scatter softens transmission contrast across etched bevel cuts
+            // (zero dark-room lift: scales strictly with behind luminance & bounded env scatter).
+            float b_lum = rwf_luminance(behind);
+            behind = behind * (1.0 - 0.12 * frost_t) +
+                vec3(b_lum * (0.08 * frost_t) / (1.0 + 0.5 * b_lum));
+            refl_rgb += min(rad_eff, vec3(1.2)) * (0.045 * frost_t * fade);
+        }
         vec3 seen = behind * keep_behind + refl_rgb;
         seen = vec3(
             (isnan(seen.r) || isinf(seen.r)) ? 0.0 : clamp(seen.r, 0.0, 512.0),

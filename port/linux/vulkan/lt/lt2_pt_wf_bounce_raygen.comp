@@ -44,6 +44,21 @@ shared uint s_sg_any[4];
 #define PT_DI_NEED_BOUNCE
 #include "pt_di_core.glsl"
 
+// Kulla-Conty / Turquin multiscatter GGX energy compensation for primary glossy bounce rays:
+//   M_ms = 1 + F0 * (1 / E_ss(NoV, roughness) - 1)
+// Recovers single-scatter GGX specular energy loss on rough metals & glossy dielectrics
+// without double-counting ReSTIR Specular (which stores unweighted radiance in WF_IMG_SPEC_INIT_RAD).
+void bounce_apply_ggx_multiscatter(vec3 f_ms, inout uvec4 r_pack, inout uint r_w1)
+{
+    if ((r_pack.x & (WF_RAY_FLAG_SPECULAR | WF_RAY_FLAG_DELTA)) != WF_RAY_FLAG_SPECULAR)
+        return;
+    vec2 w_rg = unpackHalf2x16(r_pack.w);
+    vec2 w_b_cy = unpackHalf2x16(r_w1);
+    vec3 w_comp = clamp(vec3(w_rg, w_b_cy.x) * f_ms, vec3(0.0), vec3(65504.0));
+    r_pack.w = packHalf2x16(w_comp.rg);
+    r_w1 = packHalf2x16(vec2(w_comp.b, w_b_cy.y));
+}
+
 void main()
 {
     bool checker = (own.seed.w & WF_FLAG_CHECKER_DI) != 0u;
@@ -181,6 +196,21 @@ void main()
                     false, gi_defer_px, di_hist_M,
                     ray_count, samples, ray_bucket, is_fp_pixel, gi_eligible, spec_eligible,
                     rough_spec_fold, zero_spec_draw, r0, r1, r2, r0_w1, r1_w1, r2_w1);
+                if (ray_count > 0u && v.roughness > 0.02 &&
+                    any(greaterThan(v.f0, vec3(0.01))) &&
+                    !all(equal(min(v.f0, v.f90), vec3(1.0))))
+                {
+                    float sample_r = spec_eligible ? max(v.roughness, 0.10) : v.roughness;
+                    float nv = clamp(dot(v.n, v.v), 0.0, 1.0);
+                    vec4 rk = sample_r * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+                    float ak = min(rk.x * rk.x, exp2(-9.28 * nv)) * rk.x + rk.y;
+                    vec2 abk = vec2(-1.04, 1.04) * ak + rk.zw;
+                    float e_ss = clamp(abk.x + abk.y, 0.22, 1.0);
+                    vec3 f_ms = min(vec3(1.0) + v.f0 * (1.0 / e_ss - 1.0), vec3(2.2));
+                    bounce_apply_ggx_multiscatter(f_ms, r0, r0_w1);
+                    if (ray_count >= 2u) bounce_apply_ggx_multiscatter(f_ms, r1, r1_w1);
+                    if (ray_count >= 3u) bounce_apply_ggx_multiscatter(f_ms, r2, r2_w1);
+                }
             }
         }
     }

@@ -352,10 +352,12 @@ void main()
             }
         }
 
-        // Stabilize grazing bumped normals so etched grooves never dip into the floor frame.
+        // Stabilize grazing bumped normals so etched grooves never dip into the floor frame,
+        // while preserving true curved silhouette normals down to 0.015 on smooth panes (Pilot visor, canopies).
         vec3 m = l - v;
         vec3 n = dot(m, m) > 1.0e-8 ? normalize(m) : -v;
-        if (dot(n, -v) < 0.06 && nbr_count > valid_count)
+        float grazing_lim = frost > 0.005 ? 0.06 : 0.015;
+        if (dot(n, -v) < grazing_lim && nbr_count > valid_count)
         {
             vec3 mn = nbr_l - v;
             vec3 nn = dot(mn, mn) > 1.0e-8 ? normalize(mn) : -v;
