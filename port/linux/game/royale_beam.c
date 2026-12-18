@@ -664,6 +664,12 @@ stand, and how near this machine's player brightens the wall (world units) */
 #define ROYALE_BEAM_DOOR_SPACING 0.25f
 #define ROYALE_BEAM_DOOR_OUTSIDE 0.05f
 #define ROYALE_BEAM_DOOR_NEAR 2.0f
+/* (Glassed's sealed doors) a column's floor searched for down from the box's
+top a step at a time, the first with a player's headroom over it; and kept
+only within a slack of its side's lowest floor, the passage's */
+#define ROYALE_BEAM_DOOR_STEP 0.5f
+#define ROYALE_BEAM_DOOR_HEADROOM 0.5f
+#define ROYALE_BEAM_DOOR_FLOOR_SLACK 0.2f
 
 /* (Glassed's sealed doors) each machine's own, found once a game
 (royale_beam_find_doors): each side's columns kept, where each stands, and
@@ -1668,17 +1674,97 @@ static void royale_beam_draw_column(
 	}
 }
 
+/* (Glassed's sealed doors) a column's floor and its wall's top, from the
+structure: cast down from the box's top a step at a time (a column where
+rock fills the box over a low ceiling starts inside it, and finds the floor
+under it a few steps down) to the first floor, a front-facing surface, with
+ROYALE_BEAM_DOOR_HEADROOM or more under the ceiling over it (cast up) or the
+box's top, whichever is lower. FALSE if none within the box's height */
+static boolean royale_beam_door_column(
+	struct royale_bounds const *box,
+	real x,
+	real y,
+	real *floor,
+	real *top)
+{
+	unsigned long flags = FLAG(_collision_test_structure_bit) | FLAG(_collision_test_front_facing_surfaces_bit);
+	real high;
+
+	for (high = box->maximum.z; high > box->minimum.z; high -= ROYALE_BEAM_DOOR_STEP)
+	{
+		struct collision_result collision;
+		real_point3d from;
+		real_vector3d way;
+
+		/* (each step's cast a little past the next's start, so a floor on
+		the line between two is not missed) */
+		from.x = x;
+		from.y = y;
+		from.z = high;
+		way.i = 0.0f;
+		way.j = 0.0f;
+		way.k = MAX(high - ROYALE_BEAM_DOOR_STEP - 0.05f, box->minimum.z) - high;
+		if (!collision_test_vector(flags, &from, &way, NONE, &collision))
+			continue;
+		*floor = collision.point.z;
+		*top = box->maximum.z;
+		from.z = *floor + 0.05f;
+		way.k = box->maximum.z - from.z;
+		if (way.k > 0.0f && collision_test_vector(flags, &from, &way, NONE, &collision))
+			*top = collision.point.z;
+		if (*top - *floor >= ROYALE_BEAM_DOOR_HEADROOM)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/* (Glassed's sealed doors) a side's columns kept (kept[] set; how many) of
+count, each with its floor and its wall's top (a column with no floor has
+less than ROYALE_BEAM_DOOR_HEADROOM between them): those with a floor within
+ROYALE_BEAM_DOOR_FLOOR_SLACK of the side's lowest, the passage's next to the
+box. A pocket above it (b30's west side, a floor 0.27 over the passage's
+under the hill's rock, which no player reaches) is left out */
+static short royale_beam_door_keep(
+	real const *floors,
+	real const *tops,
+	short count,
+	boolean *kept)
+{
+	real lowest = 0.0f;
+	boolean any = FALSE;
+	short column;
+	short total = 0;
+
+	for (column = 0; column < count; column++)
+	{
+		if (tops[column] - floors[column] >= ROYALE_BEAM_DOOR_HEADROOM && (!any || floors[column] < lowest))
+		{
+			lowest = floors[column];
+			any = TRUE;
+		}
+	}
+	for (column = 0; column < count; column++)
+	{
+		kept[column] = tops[column] - floors[column] >= ROYALE_BEAM_DOOR_HEADROOM &&
+			floors[column] <= lowest + ROYALE_BEAM_DOOR_FLOOR_SLACK;
+		total += kept[column] ? 1 : 0;
+	}
+	return total;
+}
+
 /* (Glassed's sealed doors) where each glowing side's wall stands, found once
-a game from the structure: at each column just outside the side, the floor
-(the first front-facing surface down from the box's top) and the wall's top
-(the ceiling over that floor, or the box's top). A column with no floor
-within the box's height, or under a ceiling lower than a player, has no
-wall: the rock and the solid parts of a side are left out */
+a game from the structure: at each column just outside the side, its floor
+and the wall's top (royale_beam_door_column), then those kept on the
+passage's floor (royale_beam_door_keep): the rock, the solid parts of a side
+and a pocket over the passage are left out */
 static void royale_beam_find_doors(
 	struct royale_map_config const *config,
 	struct royale_glassed_config const *glassed)
 {
-	unsigned long flags = FLAG(_collision_test_structure_bit) | FLAG(_collision_test_front_facing_surfaces_bit);
+	static real_point2d points[ROYALE_BEAM_SEAM_POINTS];
+	static real floors[ROYALE_BEAM_SEAM_POINTS];
+	static real tops[ROYALE_BEAM_SEAM_POINTS];
+	static boolean kept_columns[ROYALE_BEAM_SEAM_POINTS];
 	short door;
 	short side;
 
@@ -1707,33 +1793,22 @@ static void royale_beam_find_doors(
 			for (column = 0; column < count; column++)
 			{
 				real along = start + length * (real)column / (real)(count - 1);
-				struct collision_result collision;
-				real_point3d from;
-				real_vector3d way;
-				real floor;
-				real top = box->maximum.z;
 
-				from.x = side == ROYALE_SIDE_EAST ? box->maximum.x + ROYALE_BEAM_DOOR_OUTSIDE :
+				points[column].x = side == ROYALE_SIDE_EAST ? box->maximum.x + ROYALE_BEAM_DOOR_OUTSIDE :
 					side == ROYALE_SIDE_WEST ? box->minimum.x - ROYALE_BEAM_DOOR_OUTSIDE : along;
-				from.y = side == ROYALE_SIDE_NORTH ? box->maximum.y + ROYALE_BEAM_DOOR_OUTSIDE :
+				points[column].y = side == ROYALE_SIDE_NORTH ? box->maximum.y + ROYALE_BEAM_DOOR_OUTSIDE :
 					side == ROYALE_SIDE_SOUTH ? box->minimum.y - ROYALE_BEAM_DOOR_OUTSIDE : along;
-				from.z = box->maximum.z;
-				way.i = 0.0f;
-				way.j = 0.0f;
-				way.k = box->minimum.z - box->maximum.z;
-				if (!collision_test_vector(flags, &from, &way, NONE, &collision))
+				if (!royale_beam_door_column(box, points[column].x, points[column].y, &floors[column], &tops[column]))
+					floors[column] = tops[column] = box->minimum.z;
+			}
+			royale_beam_door_keep(floors, tops, count, kept_columns);
+			for (column = 0; column < count; column++)
+			{
+				if (!kept_columns[column])
 					continue;
-				floor = collision.point.z;
-				from.z = floor + 0.05f;
-				way.k = box->maximum.z - from.z;
-				if (way.k > 0.0f && collision_test_vector(flags, &from, &way, NONE, &collision))
-					top = collision.point.z;
-				if (top - floor < 0.5f)
-					continue;
-				royale_beam_doors.points[door][side][kept].x = from.x;
-				royale_beam_doors.points[door][side][kept].y = from.y;
-				royale_beam_doors.floors[door][side][kept] = floor;
-				royale_beam_doors.tops[door][side][kept] = top;
+				royale_beam_doors.points[door][side][kept] = points[column];
+				royale_beam_doors.floors[door][side][kept] = floors[column];
+				royale_beam_doors.tops[door][side][kept] = tops[column];
 				kept++;
 			}
 			royale_beam_doors.columns[door][side] = kept;

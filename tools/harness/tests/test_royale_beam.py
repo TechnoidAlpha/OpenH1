@@ -5,7 +5,8 @@ answers; and Glassed's ring: its sweep (creeps hold, surges move, the countdown 
 lands), its point off the map from the seed, its questions from each side and a corner, its arc in the bounds, and the
 fire kept off the gulag's players; its reach over the land (a box with its corners cut), the land sweep on b30 (land ahead
 of the fire at each surge, all round), its refuge always on the land and the nearest safe point, and the HUD's way out
-past the farther of the creep and the surge."""
+past the farther of the creep and the surge. And Glassed's sealed door: its glow's columns kept on the passage's floor,
+a pocket over it left out."""
 
 import re
 import sys
@@ -17,7 +18,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run, structure  # noqa: E402
 
 CASES = ["hold", "move", "end", "depth", "damage", "side", "line-questions", "ring-status", "ring-point",
-         "ring-questions", "ring-arc", "gulag-no-fire", "land-reach", "land-sweep", "land-refuge", "hud-away", "margin-ahead"]
+         "ring-questions", "ring-arc", "gulag-no-fire", "land-reach", "land-sweep", "land-refuge", "hud-away", "margin-ahead",
+         "door-keep"]
 
 # the code taken apart, and the case that must catch each fault
 NEGATIVE_CONTROLS = {
@@ -99,6 +101,11 @@ NEGATIVE_CONTROLS = {
     "ahead-front-now": (("return royale_beam_margin_at(&royale_beam.geometry, status.front, point->x, point->y);",
                          "return royale_beam_margin_at(&royale_beam.geometry, royale_beam.status.front, point->x, point->y);"),
                         "margin-ahead"),
+    # (the sealed door's glow) a pocket over the passage kept: any floor with headroom
+    "door-pocket-kept": (("\t\t\tfloors[column] <= lowest + ROYALE_BEAM_DOOR_FLOOR_SLACK;", "\t\t\tTRUE;"), "door-keep"),
+    # the side's lowest floor taken from a column with no headroom
+    "door-lowest-any": (("if (tops[column] - floors[column] >= ROYALE_BEAM_DOOR_HEADROOM && (!any || floors[column] < lowest))",
+                         "if (!any || floors[column] < lowest)"), "door-keep"),
 }
 
 
@@ -135,6 +142,8 @@ def generated(fault=None):
         function(source, "royale_beam_safe_way_at"),
         function(source, "royale_beam_state_burns"),
         function(source, "royale_beam_hud_away"),
+        *re.findall(r"^#define ROYALE_BEAM_DOOR_(?:HEADROOM|FLOOR_SLACK) .*$", source, re.M),
+        function(source, "royale_beam_door_keep"),
     ])
     ahead = function(source, "royale_beam_margin_ahead")
     if fault and fault[0] in ahead:
