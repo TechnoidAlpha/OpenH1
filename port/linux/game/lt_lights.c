@@ -474,7 +474,8 @@ static void lt_gather_visible(struct lt_input_light *lights, long count)
 	}
 	if (!any)
 		return;
-	for (handle = particle_data ? data_next_index(particle_data, NONE) : NONE; handle != NONE;
+	if (particle_data && particle_data->valid && particle_data->actual_count > 0)
+	for (handle = data_next_index(particle_data, NONE); handle != NONE;
 		handle = data_next_index(particle_data, handle))
 	{
 		long effect = lt_particle_effect(handle);
@@ -488,25 +489,28 @@ static void lt_gather_visible(struct lt_input_light *lights, long count)
 			;
 		if (index == count || !lt_particle_light(handle, &position, &radius, radiance))
 			continue;
-		for (index = 0; index < count; index++)
+		for (; index < count; index++)
 		{
 			if (effects[index] == effect)
 				lt_visible_add(sums[index], lights[index].position, &position, radius, radiance);
 		}
 	}
-	for (handle = particle_systems && system_particles ? data_next_index(particle_systems, NONE) : NONE; handle != NONE;
+	if (particle_systems && particle_systems->valid && particle_systems->actual_count > 0 &&
+		system_particles && system_particles->valid && system_particles->actual_count > 0)
+	for (handle = data_next_index(particle_systems, NONE); handle != NONE;
 		handle = data_next_index(particle_systems, handle))
 	{
 		long effect = lt_system_effect(handle);
 		struct particle_system_datum *system;
 		struct particle_system_definition *definition;
 		short type_index;
+		long first_match;
 
 		if (effect == NONE)
 			continue;
-		for (index = 0; index < count && effects[index] != effect; index++)
+		for (first_match = 0; first_match < count && effects[first_match] != effect; first_match++)
 			;
-		if (index == count)
+		if (first_match == count)
 			continue;
 		system = particle_system_get(handle);
 		definition = particle_system_definition_get(system->definition_index);
@@ -533,7 +537,7 @@ static void lt_gather_visible(struct lt_input_light *lights, long count)
 
 					if (!lt_system_glow(&draws[draw], radiance, &half_width, &half_height))
 						continue;
-					for (index = 0; index < count; index++)
+					for (index = first_match; index < count; index++)
 					{
 						if (effects[index] == effect)
 							lt_visible_add(sums[index], lights[index].position, &particle->position,
@@ -717,13 +721,21 @@ HALO_LT_REAL_SKY=0 or 1 overrides it (checking: 0 the lightmap kept, the
 pass the dynamic lights' alone) */
 int lt_lights_real_sky(void)
 {
-	struct structure_bsp *bsp = global_structure_bsp_get();
-	struct scenario *scenario = global_scenario_get();
-	char const *given = getenv("HALO_LT_REAL_SKY");
+	static int env_real_sky = -2;
+	struct structure_bsp *bsp;
+	struct scenario *scenario;
 	long index, exterior = 0, total = 0;
 
-	if (given && *given)
-		return atoi(given) != 0;
+	if (env_real_sky < -1)
+	{
+		char const *given = getenv("HALO_LT_REAL_SKY");
+
+		env_real_sky = (given && *given) ? (atoi(given) != 0) : -1;
+	}
+	if (env_real_sky >= 0)
+		return env_real_sky;
+	bsp = global_structure_bsp_get();
+	scenario = global_scenario_get();
 	if (!bsp || !scenario)
 		return FALSE;
 	if (bsp == lt.real_bsp)
@@ -751,14 +763,28 @@ direction alone (~/dev/rt2-realtime-design.md section 9.3): the tag's is
 kept */
 static void lt_sun_angles(short sky_index, long light_index, real_euler_angles2d *angles)
 {
-	char const *given = getenv("HALO_LT_SUN_ANGLES");
-	float yaw, pitch;
+	static int env_parsed = 0;
+	static int env_set = 0;
+	static float env_yaw = 0.0f, env_pitch = 0.0f;
 
 	(void)sky_index;
-	if (given && light_index == 0 && sscanf(given, "%f,%f", &yaw, &pitch) == 2)
+	if (!env_parsed)
 	{
-		angles->yaw = yaw * (_pi / 180.0f);
-		angles->pitch = pitch * (_pi / 180.0f);
+		char const *given = getenv("HALO_LT_SUN_ANGLES");
+		float yaw, pitch;
+
+		env_parsed = 1;
+		if (given && sscanf(given, "%f,%f", &yaw, &pitch) == 2)
+		{
+			env_yaw = yaw * (_pi / 180.0f);
+			env_pitch = pitch * (_pi / 180.0f);
+			env_set = 1;
+		}
+	}
+	if (env_set && light_index == 0)
+	{
+		angles->yaw = env_yaw;
+		angles->pitch = env_pitch;
 	}
 }
 
@@ -1807,6 +1833,15 @@ static struct
 	seam restores the exact surveyed records and generation without re-surveying */
 	void const *cache_scenario;
 	struct lt_still_bsp_entry cache[LT_STILL_BSP_CACHE];
+	/* O(1) gate for lt_still_fingerprint: skip 2048-slot object/light scan whenever
+	neither light_data nor object_header_data allocated or freed any datum */
+	int fp_valid;
+	void const *fp_scenario;
+	int fp_bsp_index, fp_live, fp_enhanced, fp_has_falloff;
+	long fp_tick;
+	boolean fp_light_valid, fp_obj_valid;
+	short fp_light_count, fp_light_actual, fp_light_next_id, fp_light_free;
+	short fp_obj_count, fp_obj_actual, fp_obj_next_id, fp_obj_free;
 } lt_still;
 
 static void lt_still_cache_invalidate(void)
@@ -1814,6 +1849,7 @@ static void lt_still_cache_invalidate(void)
 	int index;
 
 	lt_still.cache_scenario = NULL;
+	lt_still.fp_valid = 0;
 	for (index = 0; index < LT_STILL_BSP_CACHE; index++)
 	{
 		lt_still.cache[index].bsp_index = NONE;
@@ -2013,15 +2049,69 @@ this frame will append (all still lights on Frame 0 burst of a new BSP/generatio
 then LT_STILL_A_FRAME per frame afterwards) */
 static int lt_still_prepare(struct lt_inputs const *frame)
 {
-	unsigned int fingerprint = lt_still_fingerprint(frame);
 	void const *scenario = global_scenario_try_and_get();
 	int bsp_index = global_structure_bsp_index;
+	int enhanced = halo_dynamic_lights_enhanced();
+	long now_ticks = game_time_get();
+	boolean light_valid = light_data && light_data->valid;
+	short light_count = light_valid ? light_data->count : 0;
+	short light_actual = light_valid ? light_data->actual_count : 0;
+	short light_next_id = light_valid ? light_data->next_identifier : 0;
+	short light_free = light_valid ? light_data->first_free_absolute_index : 0;
+	boolean obj_valid = object_header_data && object_header_data->valid;
+	short obj_count = obj_valid ? object_header_data->count : 0;
+	short obj_actual = obj_valid ? object_header_data->actual_count : 0;
+	short obj_next_id = obj_valid ? object_header_data->next_identifier : 0;
+	short obj_free = obj_valid ? object_header_data->first_free_absolute_index : 0;
+	unsigned int fingerprint;
 	int share;
 
 	if (scenario != lt_still.cache_scenario)
 	{
 		lt_still_cache_invalidate();
 		lt_still.cache_scenario = scenario;
+	}
+	if (lt_still.made && lt_still.fp_valid &&
+		now_ticks >= lt_still.fp_tick &&
+		lt_still.fp_scenario == scenario &&
+		lt_still.fp_bsp_index == bsp_index &&
+		lt_still.fp_live == frame->live &&
+		lt_still.fp_enhanced == enhanced &&
+		lt_still.fp_has_falloff == frame->has_falloff &&
+		lt_still.fp_light_valid == light_valid &&
+		lt_still.fp_light_count == light_count &&
+		lt_still.fp_light_actual == light_actual &&
+		lt_still.fp_light_next_id == light_next_id &&
+		lt_still.fp_light_free == light_free &&
+		lt_still.fp_obj_valid == obj_valid &&
+		lt_still.fp_obj_count == obj_count &&
+		lt_still.fp_obj_actual == obj_actual &&
+		lt_still.fp_obj_next_id == obj_next_id &&
+		lt_still.fp_obj_free == obj_free)
+	{
+		lt_still.fp_tick = now_ticks;
+		fingerprint = lt_still.fingerprint;
+	}
+	else
+	{
+		fingerprint = lt_still_fingerprint(frame);
+		lt_still.fp_valid = 1;
+		lt_still.fp_scenario = scenario;
+		lt_still.fp_bsp_index = bsp_index;
+		lt_still.fp_live = frame->live;
+		lt_still.fp_enhanced = enhanced;
+		lt_still.fp_has_falloff = frame->has_falloff;
+		lt_still.fp_tick = now_ticks;
+		lt_still.fp_light_valid = light_valid;
+		lt_still.fp_light_count = light_count;
+		lt_still.fp_light_actual = light_actual;
+		lt_still.fp_light_next_id = light_next_id;
+		lt_still.fp_light_free = light_free;
+		lt_still.fp_obj_valid = obj_valid;
+		lt_still.fp_obj_count = obj_count;
+		lt_still.fp_obj_actual = obj_actual;
+		lt_still.fp_obj_next_id = obj_next_id;
+		lt_still.fp_obj_free = obj_free;
 	}
 	if (!lt_still.made || fingerprint != lt_still.fingerprint)
 	{
@@ -2252,11 +2342,16 @@ static struct
 } lt_sprite_means[LT_SPRITE_MEANS];
 static int lt_sprite_mean_count;
 
+static void lt_attached_cache_invalidate(void);
+static void lt_looping_glow_cache_invalidate(void);
+
 void lt_lights_particles_new_map(void)
 {
 	lt_sprite_mean_count = 0;
 	lt_still_cache_invalidate();
 	lt_still.made = 0;
+	lt_attached_cache_invalidate();
+	lt_looping_glow_cache_invalidate();
 }
 
 /* how a particle's definition glows: its blend (LT_PARTICLE_BLEND_*), -1
@@ -2442,7 +2537,8 @@ static void lt_gather_particle_lamps(struct lt_inputs *in, struct lt_input_lamp 
 	real_vector3d left, up;
 	long particle_index, count = in->lamp_count, lit_count = 0, index;
 
-	if (!particle_data || in->lamp_count != in->lamps_in_world ||
+	if (!particle_data || !particle_data->valid || particle_data->actual_count <= 0 ||
+		in->lamp_count != in->lamps_in_world ||
 		!lt_array_room(&lit, &lit_room, in->light_count, sizeof(*lit)))
 		return;
 	for (index = 0; index < in->light_count; index++)
@@ -2736,7 +2832,9 @@ static void lt_gather_system_lamps(struct lt_inputs *in, struct lt_input_lamp *o
 	real_vector3d left, up;
 	long system_index, count = in->lamp_count;
 
-	if (!particle_systems || !system_particles || in->lamp_count != in->lamps_in_world)
+	if (!particle_systems || !particle_systems->valid || particle_systems->actual_count <= 0 ||
+		!system_particles || !system_particles->valid || system_particles->actual_count <= 0 ||
+		in->lamp_count != in->lamps_in_world)
 		return;
 	lt_camera_axes(&left, &up);
 	for (system_index = data_next_index(particle_systems, NONE); system_index != NONE && count + 4 <= room;
@@ -2850,7 +2948,9 @@ static void lt_gather_contrail_lamps(struct lt_inputs *in, struct lt_input_lamp 
 {
 	long contrail_index, count = in->lamp_count;
 
-	if (!contrail_data || !contrail_point_data || in->lamp_count != in->lamps_in_world)
+	if (!contrail_data || !contrail_data->valid || contrail_data->actual_count <= 0 ||
+		!contrail_point_data || !contrail_point_data->valid || contrail_point_data->actual_count <= 0 ||
+		in->lamp_count != in->lamps_in_world)
 		return;
 	for (contrail_index = data_next_index(contrail_data, NONE); contrail_index != NONE && count + 2 <= room;
 		contrail_index = data_next_index(contrail_data, contrail_index))
@@ -3027,6 +3127,7 @@ static struct
 	int top, capacity;
 	int *free_slots, free_count;
 	int *hash, hash_size;
+	int hash_dirty;
 	int *chosen;
 	double seconds, said;
 	int started, sent, strongest_kind;
@@ -3061,6 +3162,7 @@ static void lt_glow_hash_put(int index)
 	while (lt_glows.hash[at] >= 0)
 		at = (at + 1u) & mask;
 	lt_glows.hash[at] = index;
+	lt_glows.hash_dirty = 1;
 }
 
 /* the slots by handle and kind made again from the glows, and the free
@@ -3070,9 +3172,12 @@ static void lt_glows_index(void)
 {
 	int index;
 
+	if (!lt_glows.hash_dirty && lt_glows.top == 0 && lt_glows.free_count == 0)
+		return;
 	for (index = 0; index < lt_glows.hash_size; index++)
 		lt_glows.hash[index] = -1;
 	lt_glows.free_count = 0;
+	lt_glows.hash_dirty = 0;
 	for (index = lt_glows.top - 1; index >= 0; index--)
 	{
 		if (lt_glows.glows[index].handle == NONE)
@@ -3109,6 +3214,7 @@ static boolean lt_glows_room(int capacity)
 		lt_glows.glows[index].handle = NONE;
 	lt_glows.capacity = capacity;
 	lt_glows.hash_size = capacity * 2;
+	lt_glows.hash_dirty = 1;
 	lt_glows_index();
 	return TRUE;
 }
@@ -3191,16 +3297,50 @@ static boolean lt_str_contains_ci(char const *haystack, char const *needle)
 
 /* looping cinematic/teleportation effects (such as c40's intro orange teleporter
 ring) also emit RT glow lights from their particles when they have no light part */
+#define LT_LOOPING_GLOW_CACHE_SIZE 64
+static struct
+{
+	void const *scenario;
+	int count;
+	long def[LT_LOOPING_GLOW_CACHE_SIZE];
+	unsigned char result[LT_LOOPING_GLOW_CACHE_SIZE];
+} lt_looping_glow_cache;
+
+static void lt_looping_glow_cache_invalidate(void)
+{
+	lt_looping_glow_cache.scenario = NULL;
+	lt_looping_glow_cache.count = 0;
+}
+
 static boolean lt_effect_looping_glows(long definition_index)
 {
+	void const *scenario;
 	char const *name;
+	boolean matched;
+	int index;
 
 	if (definition_index == NONE)
 		return FALSE;
+	scenario = global_scenario_try_and_get();
+	if (lt_looping_glow_cache.scenario != scenario)
+	{
+		lt_looping_glow_cache.scenario = scenario;
+		lt_looping_glow_cache.count = 0;
+	}
+	for (index = 0; index < lt_looping_glow_cache.count; index++)
+	{
+		if (lt_looping_glow_cache.def[index] == definition_index)
+			return lt_looping_glow_cache.result[index] != 0;
+	}
 	name = tag_get_name(definition_index);
-	if (!name)
-		return FALSE;
-	return lt_str_contains_ci(name, "teleport") || lt_str_contains_ci(name, "cinematics\\");
+	matched = name && (lt_str_contains_ci(name, "teleport") || lt_str_contains_ci(name, "cinematics\\"));
+	if (lt_looping_glow_cache.count < LT_LOOPING_GLOW_CACHE_SIZE)
+	{
+		index = lt_looping_glow_cache.count++;
+		lt_looping_glow_cache.def[index] = definition_index;
+		lt_looping_glow_cache.result[index] = (unsigned char)(matched ? 1 : 0);
+	}
+	return matched;
 }
 
 /* an effect's slot for a sprite of it: its own, else made where the effect
@@ -3242,31 +3382,35 @@ static void lt_glow_add(struct lt_glow *glow, real_point3d const *point, real r,
 }
 
 /* the effects' sprites this frame (their glows' sums) */
-static void lt_glows_effects(void)
+static void lt_glows_effects(int want_log)
 {
 	long handle, definition_index, object_index;
 	boolean going;
 	real_point3d position;
 
 	lt_glows.alive_count = lt_glows.effect_count = 0;
-	for (handle = effects_port_next(NONE, &definition_index, &object_index, &going, &position); handle != NONE;
-		handle = effects_port_next(handle, &definition_index, &object_index, &going, &position))
+	if (lt_glows.top > 0 || want_log)
 	{
-		struct lt_glow *glow;
-
-		lt_glows.effect_count++;
-		if (!effects_port_one_time(handle) && !lt_effect_looping_glows(definition_index))
-			continue;
-		/* (an effect on a moving object moves with it) */
-		if ((glow = lt_glow_slot(handle, 0, FALSE)) != NULL)
+		for (handle = effects_port_next(NONE, &definition_index, &object_index, &going, &position); handle != NONE;
+			handle = effects_port_next(handle, &definition_index, &object_index, &going, &position))
 		{
-			glow->place[0] = position.x;
-			glow->place[1] = position.y;
-			glow->place[2] = position.z;
+			struct lt_glow *glow;
+
+			lt_glows.effect_count++;
+			if (!effects_port_one_time(handle) && !lt_effect_looping_glows(definition_index))
+				continue;
+			/* (an effect on a moving object moves with it) */
+			if ((glow = lt_glow_slot(handle, 0, FALSE)) != NULL)
+			{
+				glow->place[0] = position.x;
+				glow->place[1] = position.y;
+				glow->place[2] = position.z;
+			}
+			lt_glows.alive_count++;
 		}
-		lt_glows.alive_count++;
 	}
-	for (handle = particle_data ? data_next_index(particle_data, NONE) : NONE; handle != NONE;
+	if (particle_data && particle_data->valid && particle_data->actual_count > 0)
+	for (handle = data_next_index(particle_data, NONE); handle != NONE;
 		handle = data_next_index(particle_data, handle))
 	{
 		struct lt_glow *glow;
@@ -3278,7 +3422,9 @@ static void lt_glows_effects(void)
 			continue;
 		lt_glow_add(glow, &position, radius, 4.0f * radius * radius, radiance);
 	}
-	for (handle = particle_systems && system_particles ? data_next_index(particle_systems, NONE) : NONE; handle != NONE;
+	if (particle_systems && particle_systems->valid && particle_systems->actual_count > 0 &&
+		system_particles && system_particles->valid && system_particles->actual_count > 0)
+	for (handle = data_next_index(particle_systems, NONE); handle != NONE;
 		handle = data_next_index(particle_systems, handle))
 	{
 		struct lt_glow *glow = lt_glow_effect(lt_system_effect(handle));
@@ -3325,7 +3471,10 @@ static void lt_glows_contrails(void)
 {
 	long contrail_index;
 
-	for (contrail_index = contrail_data && contrail_point_data ? data_next_index(contrail_data, NONE) : NONE;
+	if (!contrail_data || !contrail_data->valid || contrail_data->actual_count <= 0 ||
+		!contrail_point_data || !contrail_point_data->valid || contrail_point_data->actual_count <= 0)
+		return;
+	for (contrail_index = data_next_index(contrail_data, NONE);
 		contrail_index != NONE; contrail_index = data_next_index(contrail_data, contrail_index))
 	{
 		struct contrail_datum const *contrail = datum_get(contrail_data, contrail_index);
@@ -3473,62 +3622,80 @@ static int lt_glows_append(int count, struct lt_input_light const *lights, long 
 	same moment, or a paused game, takes the glows as they are) */
 	if (dt > 0.0f)
 	{
+		int has_sources = (particle_data && particle_data->valid && particle_data->actual_count > 0) ||
+			(particle_systems && particle_systems->valid && particle_systems->actual_count > 0 &&
+			 system_particles && system_particles->valid && system_particles->actual_count > 0) ||
+			(contrail_data && contrail_data->valid && contrail_data->actual_count > 0 &&
+			 contrail_point_data && contrail_point_data->valid && contrail_point_data->actual_count > 0);
+
 		lt_glows.seconds = seconds;
-		lt_glows.lit_count = 0;
-		if (!lt_array_room(&lt_glows.lit, &lt_glows.lit_room, light_count, sizeof(lt_glows.lit[0])))
-			light_count = 0;
-		for (index = 0; index < light_count; index++)
+		if (has_sources || lt_glows.top > 0 || log)
 		{
-			long effect = lt_light_effect(((unsigned long long)lights[index].key[1] << 32) | lights[index].key[0]);
-
-			if (effect != NONE && lt_light_suppresses_particles(&lights[index]))
-				lt_glows.lit[lt_glows.lit_count++] = effect;
-		}
-		qsort(lt_glows.lit, (size_t)lt_glows.lit_count, sizeof(lt_glows.lit[0]), lt_long_order);
-		lt_glows_index();
-		for (index = 0; index < lt_glows.top; index++)
-		{
-			struct lt_glow *glow = &lt_glows.glows[index];
-
-			glow->now_any = FALSE;
-			glow->now_power[0] = glow->now_power[1] = glow->now_power[2] = 0.0f;
-			glow->spread[0] = glow->spread[1] = glow->weight = 0.0;
-			glow->middle[0] = glow->middle[1] = glow->middle[2] = 0.0;
-		}
-		lt_glows_effects();
-		lt_glows_contrails();
-		a = 1.0f - expf(-dt / LT_GLOW_SMOOTH);
-		for (index = 0; index < lt_glows.top; index++)
-		{
-			struct lt_glow *glow = &lt_glows.glows[index];
-			real radius = glow->now_radius;
-			float reach;
-
-			if (glow->handle == NONE)
-				continue;
-			if (glow->kind == 0 && glow->spread[0] > 0.0)
-				radius = (real)sqrt(glow->spread[1] / glow->spread[0]);
-			if (glow->kind != 0 && glow->weight > 0.0)
+			lt_glows.lit_count = 0;
+			if (has_sources)
 			{
-				for (k = 0; k < 3; k++)
-					glow->place[k] = (float)(glow->middle[k] / glow->weight);
+				if (!lt_array_room(&lt_glows.lit, &lt_glows.lit_room, light_count, sizeof(lt_glows.lit[0])))
+					light_count = 0;
+				for (index = 0; index < light_count; index++)
+				{
+					long effect = lt_light_effect(((unsigned long long)lights[index].key[1] << 32) | lights[index].key[0]);
+
+					if (effect != NONE && lt_light_suppresses_particles(&lights[index]))
+						lt_glows.lit[lt_glows.lit_count++] = effect;
+				}
+				if (lt_glows.lit_count > 1)
+					qsort(lt_glows.lit, (size_t)lt_glows.lit_count, sizeof(lt_glows.lit[0]), lt_long_order);
 			}
-			if (glow->now_any)
-				glow->radius = lt_glow_luminance(glow->power) > 0.0f ? glow->radius + (radius - glow->radius) * a : radius;
-			for (k = 0; k < 3; k++)
-				glow->power[k] += (glow->now_power[k] - glow->power[k]) * a;
-			/* (gone: its light under a hundredth of the least, nothing left) */
-			if (!glow->now_any && lt_glow_luminance(glow->power) < 0.01f * LT_GLOW_LEAST)
+			lt_glows_index();
+			for (index = 0; index < lt_glows.top; index++)
 			{
-				glow->handle = NONE;
-				continue;
+				struct lt_glow *glow = &lt_glows.glows[index];
+
+				glow->now_any = FALSE;
+				glow->now_power[0] = glow->now_power[1] = glow->now_power[2] = 0.0f;
+				glow->spread[0] = glow->spread[1] = glow->weight = 0.0;
+				glow->middle[0] = glow->middle[1] = glow->middle[2] = 0.0;
 			}
-			/* (its reach the light it has now: a fading light reaches less, as
-			far as its light is LT_GLOW_LEAST; up to a quarter octave, so its
-			cells in lane D's grid are made again only as it crosses one) */
-			reach = sqrtf(lt_glow_luminance(glow->power) / LT_GLOW_LEAST);
-			reach = reach > 0.0f ? exp2f(ceilf(4.0f * log2f(reach)) / 4.0f) : 0.0f;
-			glow->range = reach > LT_GLOW_RANGE_MOST ? LT_GLOW_RANGE_MOST : reach;
+			lt_glows_effects(log);
+			lt_glows_contrails();
+			if (lt_glows.top > 0)
+			{
+				a = 1.0f - expf(-dt / LT_GLOW_SMOOTH);
+				for (index = 0; index < lt_glows.top; index++)
+				{
+					struct lt_glow *glow = &lt_glows.glows[index];
+					real radius = glow->now_radius;
+					float reach;
+
+					if (glow->handle == NONE)
+						continue;
+					if (glow->kind == 0 && glow->spread[0] > 0.0)
+						radius = (real)sqrt(glow->spread[1] / glow->spread[0]);
+					if (glow->kind != 0 && glow->weight > 0.0)
+					{
+						for (k = 0; k < 3; k++)
+							glow->place[k] = (float)(glow->middle[k] / glow->weight);
+					}
+					if (glow->now_any)
+						glow->radius = lt_glow_luminance(glow->power) > 0.0f ? glow->radius + (radius - glow->radius) * a : radius;
+					for (k = 0; k < 3; k++)
+						glow->power[k] += (glow->now_power[k] - glow->power[k]) * a;
+					/* (gone: its light under a hundredth of the least, nothing left) */
+					if (!glow->now_any && lt_glow_luminance(glow->power) < 0.01f * LT_GLOW_LEAST)
+					{
+						glow->handle = NONE;
+						continue;
+					}
+					/* (its reach the light it has now: a fading light reaches less, as
+					far as its light is LT_GLOW_LEAST; up to a quarter octave, so its
+					cells in lane D's grid are made again only as it crosses one) */
+					reach = sqrtf(lt_glow_luminance(glow->power) / LT_GLOW_LEAST);
+					reach = reach > 0.0f ? exp2f(ceilf(4.0f * log2f(reach)) / 4.0f) : 0.0f;
+					glow->range = reach > LT_GLOW_RANGE_MOST ? LT_GLOW_RANGE_MOST : reach;
+				}
+				while (lt_glows.top > 0 && lt_glows.glows[lt_glows.top - 1].handle == NONE)
+					lt_glows.top--;
+			}
 		}
 	}
 	/* (every one that lights: lane D's grid samples them as it does every
@@ -3758,6 +3925,7 @@ static struct lt_attached_emitter const lt_attached_emitters[] = {
 #define LT_ATTACHED_EMITTER_COUNT ((int)(sizeof(lt_attached_emitters) / sizeof(lt_attached_emitters[0])))
 #define LT_ATTACHED_DEF_CACHE_SIZE 128
 #define LT_ATTACHED_DEF_MAX_MATCHES 24
+#define LT_ATTACHED_ACTIVE_MAX 64
 #define LT_ATTACHED_CAMERA_RANGE 120.0f
 
 struct lt_attached_def_entry
@@ -3771,10 +3939,35 @@ struct lt_attached_def_entry
 static struct
 {
 	void const *scenario;
+	void const *tag_instances;
+	long tag_count;
+	int scanned;
+	int has_any_def;
+	unsigned long matched_mask;
 	int count;
 	struct lt_attached_def_entry entries[LT_ATTACHED_DEF_CACHE_SIZE];
+	/* per-tick active matching object list (rebuilt only when object table changes) */
+	int active_valid;
+	long active_tick;
+	short active_obj_count, active_obj_actual, active_obj_next_id, active_obj_free;
+	int active_count;
+	long active_objects[LT_ATTACHED_ACTIVE_MAX];
+	short active_def_indices[LT_ATTACHED_ACTIVE_MAX];
 	double said;
 } lt_attached_cache;
+
+static void lt_attached_cache_invalidate(void)
+{
+	lt_attached_cache.scenario = NULL;
+	lt_attached_cache.tag_instances = NULL;
+	lt_attached_cache.tag_count = 0;
+	lt_attached_cache.scanned = 0;
+	lt_attached_cache.has_any_def = 0;
+	lt_attached_cache.matched_mask = 0u;
+	lt_attached_cache.count = 0;
+	lt_attached_cache.active_valid = 0;
+	lt_attached_cache.active_count = 0;
+}
 
 static boolean lt_attached_finite(float x)
 {
@@ -3855,9 +4048,8 @@ static short lt_attached_resolve_node(struct model const *model, char const *nod
 	return 0;
 }
 
-static struct lt_attached_def_entry const *lt_attached_lookup_def(long definition_index)
+static int lt_attached_match_def(long definition_index, struct lt_attached_def_entry *entry)
 {
-	struct lt_attached_def_entry *entry;
 	struct object_definition const *object_def;
 	struct model const *model;
 	char const *obj_name;
@@ -3865,19 +4057,6 @@ static struct lt_attached_def_entry const *lt_attached_lookup_def(long definitio
 	boolean is_wreck;
 	int i;
 
-	if (lt_attached_cache.scenario != (void const *)global_scenario)
-	{
-		lt_attached_cache.scenario = (void const *)global_scenario;
-		lt_attached_cache.count = 0;
-	}
-	for (i = 0; i < lt_attached_cache.count; i++)
-	{
-		if (lt_attached_cache.entries[i].definition_index == definition_index)
-			return &lt_attached_cache.entries[i];
-	}
-	if (lt_attached_cache.count >= LT_ATTACHED_DEF_CACHE_SIZE)
-		return NULL;
-	entry = &lt_attached_cache.entries[lt_attached_cache.count++];
 	entry->definition_index = definition_index;
 	entry->match_count = 0;
 	obj_name = tag_get_name(definition_index);
@@ -3905,16 +4084,67 @@ static struct lt_attached_def_entry const *lt_attached_lookup_def(long definitio
 		entry->node_indices[entry->match_count] = lt_attached_resolve_node(model, em->node_name);
 		entry->match_count++;
 	}
-	return entry;
+	return entry->match_count;
+}
+
+/* Scan the loaded scenario's vehicle & scenery tags once per map load so maps
+with zero matching definitions (Blood Gulch, Pillar of Autumn, etc.) early-out
+in O(1) without walking object_header_data on every 120 Hz frame. */
+static void lt_attached_prepare_scenario(void)
+{
+	void const *scenario = global_scenario_try_and_get();
+	long tag_i;
+
+	if (lt_attached_cache.scanned &&
+		lt_attached_cache.scenario == scenario &&
+		lt_attached_cache.tag_instances == (void const *)global_tag_instances &&
+		lt_attached_cache.tag_count == global_tag_count)
+		return;
+	lt_attached_cache_invalidate();
+	lt_attached_cache.scenario = scenario;
+	lt_attached_cache.tag_instances = (void const *)global_tag_instances;
+	lt_attached_cache.tag_count = global_tag_count;
+	lt_attached_cache.scanned = 1;
+	if (!scenario || !global_tag_instances || global_tag_count <= 0)
+		return;
+	for (tag_i = 0; tag_i < global_tag_count && lt_attached_cache.count < LT_ATTACHED_DEF_CACHE_SIZE; tag_i++)
+	{
+		struct cache_file_tag_instance const *ti = &global_tag_instances[tag_i];
+		struct lt_attached_def_entry candidate;
+
+		if (!ti->base_address)
+			continue;
+		if (ti->group_tag != 'vehi' && ti->group_tag != 'scen')
+			continue;
+		if (lt_attached_match_def(ti->tag_index, &candidate) > 0)
+		{
+			lt_attached_cache.entries[lt_attached_cache.count++] = candidate;
+			lt_attached_cache.has_any_def = 1;
+			if (ti->group_tag == 'vehi')
+				lt_attached_cache.matched_mask |= _object_mask_vehicle;
+			else
+				lt_attached_cache.matched_mask |= _object_mask_scenery;
+		}
+	}
+}
+
+static int lt_attached_find_matched_def(long definition_index)
+{
+	int i;
+
+	for (i = 0; i < lt_attached_cache.count; i++)
+	{
+		if (lt_attached_cache.entries[i].definition_index == definition_index)
+			return i;
+	}
+	return -1;
 }
 
 static int lt_attached_emitters_append(int count)
 {
 	static int on = -1, log = -1;
-	struct object_iterator iterator;
-	struct object_datum *object;
 	unsigned int sky;
-	int emitted = 0, objects_matched = 0;
+	int emitted = 0, objects_matched = 0, a_idx;
 	real_point3d cam = render.camera.position;
 
 	if (on < 0)
@@ -3924,23 +4154,90 @@ static int lt_attached_emitters_append(int count)
 	}
 	if (!on || LT_ATTACHED_EMITTER_COUNT <= 0)
 		return count;
-	sky = lt_lights_real_sky() ? XGPU_LT_LIGHT_REAL_SKY : 0u;
-	object_iterator_new(&iterator, _object_mask_vehicle | _object_mask_scenery, 0);
-	while ((object = object_iterator_next(&iterator)) != NULL)
+	lt_attached_prepare_scenario();
+	if (!lt_attached_cache.has_any_def || !object_header_data || !object_header_data->valid)
 	{
-		long object_index = iterator.index;
-		struct lt_attached_def_entry const *def_entry;
+		if (log)
+		{
+			double seconds = ((double)game_time_get() + (double)game_time_get_tick_fraction()) / (double)TICKS_PER_SECOND;
+
+			if (seconds < lt_attached_cache.said || seconds - lt_attached_cache.said >= 1.0)
+			{
+				platform_log("lt lights: attached emitters: 0 objects, 0 lights emitted");
+				lt_attached_cache.said = seconds;
+			}
+		}
+		return count;
+	}
+	/* Refresh active matching object handles only when object_header_data changes
+	(at most once per 30 Hz tick); live node matrices still evaluate at full 120+ Hz. */
+	{
+		long now_ticks = game_time_get();
+
+		if (!lt_attached_cache.active_valid ||
+			now_ticks < lt_attached_cache.active_tick ||
+			lt_attached_cache.active_obj_count != object_header_data->count ||
+			lt_attached_cache.active_obj_actual != object_header_data->actual_count ||
+			lt_attached_cache.active_obj_next_id != object_header_data->next_identifier ||
+			lt_attached_cache.active_obj_free != object_header_data->first_free_absolute_index)
+		{
+			struct object_iterator iterator;
+			struct object_datum *obj;
+
+			lt_attached_cache.active_count = 0;
+			object_iterator_new(&iterator, lt_attached_cache.matched_mask, 0);
+			while ((obj = object_iterator_next(&iterator)) != NULL)
+			{
+				int def_idx = lt_attached_find_matched_def(obj->definition_index);
+
+				if (def_idx < 0)
+					continue;
+				if (lt_attached_cache.active_count < LT_ATTACHED_ACTIVE_MAX)
+				{
+					lt_attached_cache.active_objects[lt_attached_cache.active_count] = iterator.index;
+					lt_attached_cache.active_def_indices[lt_attached_cache.active_count] = (short)def_idx;
+					lt_attached_cache.active_count++;
+				}
+			}
+			lt_attached_cache.active_valid = 1;
+			lt_attached_cache.active_tick = now_ticks;
+			lt_attached_cache.active_obj_count = object_header_data->count;
+			lt_attached_cache.active_obj_actual = object_header_data->actual_count;
+			lt_attached_cache.active_obj_next_id = object_header_data->next_identifier;
+			lt_attached_cache.active_obj_free = object_header_data->first_free_absolute_index;
+		}
+	}
+	if (lt_attached_cache.active_count <= 0)
+	{
+		if (log)
+		{
+			double seconds = ((double)game_time_get() + (double)game_time_get_tick_fraction()) / (double)TICKS_PER_SECOND;
+
+			if (seconds < lt_attached_cache.said || seconds - lt_attached_cache.said >= 1.0)
+			{
+				platform_log("lt lights: attached emitters: 0 objects, 0 lights emitted");
+				lt_attached_cache.said = seconds;
+			}
+		}
+		return count;
+	}
+	sky = lt_lights_real_sky() ? XGPU_LT_LIGHT_REAL_SKY : 0u;
+	for (a_idx = 0; a_idx < lt_attached_cache.active_count; a_idx++)
+	{
+		long object_index = lt_attached_cache.active_objects[a_idx];
+		struct object_datum *object = (struct object_datum *)object_try_and_get(object_index);
+		struct lt_attached_def_entry const *def_entry =
+			&lt_attached_cache.entries[lt_attached_cache.active_def_indices[a_idx]];
 		struct model const *model;
 		boolean is_scenery, is_dead, is_invisible, is_mirrored;
 		float dx, dy, dz, max_d;
+		short cached_node = NONE;
+		real_matrix4x3 world_from_model;
 		int m;
 
-		if (object->object.node_matrices.size <= 0)
+		if (!object || object->object.node_matrices.size <= 0)
 			continue;
 		if (TEST_FLAG(object->object.flags, _object_outside_of_map_bit))
-			continue;
-		def_entry = lt_attached_lookup_def(object->definition_index);
-		if (!def_entry || def_entry->match_count <= 0)
 			continue;
 		dx = object->object.bounding_sphere_center.x - cam.x;
 		dy = object->object.bounding_sphere_center.y - cam.y;
@@ -3963,9 +4260,6 @@ static int lt_attached_emitters_append(int count)
 			unsigned int table_idx = (unsigned int)def_entry->emitter_indices[m];
 			struct lt_attached_emitter const *em = &lt_attached_emitters[table_idx];
 			short node_index = def_entry->node_indices[m];
-			struct model_node const *node;
-			real_matrix4x3 const *node_matrix;
-			real_matrix4x3 node_copy, world_from_model;
 			real_point3d local_pos, world_pos;
 			real_vector3d local_dir, world_dir, local_tan, world_tan, left, up;
 			float scale, tan_len2, dot_td;
@@ -3977,16 +4271,24 @@ static int lt_attached_emitters_append(int count)
 				continue;
 			if ((em->flags & LT_ATTACHED_FLAG_SKIP_INVISIBLE) && is_invisible)
 				continue;
-			if (!VALID_INDEX(node_index, model->nodes.count) || !object_has_node(object_index, node_index))
-				continue;
-			node = TAG_BLOCK_GET_ELEMENT(&model->nodes, node_index, struct model_node);
-			node_matrix = object_get_node_matrix(object_index, node_index);
-			if (!node || !node_matrix)
-				continue;
-			node_copy = *node_matrix;
-			if (is_mirrored)
-				negate_vector3d(&node_copy.left, &node_copy.left);
-			matrix4x3_multiply(&node_copy, &node->runtime_default_inverse_matrix, &world_from_model);
+			if (node_index != cached_node)
+			{
+				struct model_node const *node;
+				real_matrix4x3 const *node_matrix;
+				real_matrix4x3 node_copy;
+
+				if (!VALID_INDEX(node_index, model->nodes.count) || !object_has_node(object_index, node_index))
+					continue;
+				node = TAG_BLOCK_GET_ELEMENT(&model->nodes, node_index, struct model_node);
+				node_matrix = object_get_node_matrix(object_index, node_index);
+				if (!node || !node_matrix)
+					continue;
+				node_copy = *node_matrix;
+				if (is_mirrored)
+					negate_vector3d(&node_copy.left, &node_copy.left);
+				matrix4x3_multiply(&node_copy, &node->runtime_default_inverse_matrix, &world_from_model);
+				cached_node = node_index;
+			}
 			local_pos.x = em->local_pos[0];
 			local_pos.y = em->local_pos[1];
 			local_pos.z = em->local_pos[2];
