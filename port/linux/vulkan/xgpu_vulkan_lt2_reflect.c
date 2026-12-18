@@ -661,18 +661,23 @@ static int lt2_ser_water_on(void)
 	return on;
 }
 
-static int lt2_ser_glass_on(void)
+static int lt2_ser_glass_mode(void)
 {
-	static int on;
+	static int mode;
 	static unsigned seen;
 
 	if (xgpu_vulkan_lt2_settings_fresh(&seen))
 	{
 		const char *v = getenv("HALO_PT_SER_GLASS");
 
-		on = !v || atoi(v) != 0;
+		mode = (!v || !*v) ? 1 : atoi(v);
 	}
-	return on;
+	return mode;
+}
+
+static int lt2_ser_glass_on(void)
+{
+	return lt2_ser_glass_mode() != 0;
 }
 
 static int lt2_wf_reflect_on(void)
@@ -865,8 +870,14 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 	{
 		use_ser_water = 1;
 	}
+	/* Wave 17A: Route dense/non-wavefront forward glass (and all traced breakable glass panes/shards
+	 * in reflect_glass_traced_dispatch) to Hardware SER lt2_pt_ser_glass.rgen. Sparse full-res forward
+	 * glass (own_glass && block == 1, e.g. a single Pelican windshield inside a huge bounding rect)
+	 * stays on ray-compacted compute wavefront (~0.10 ms vs ~0.33 ms empty-pixel RayGen launch),
+	 * unless HALO_PT_SER_GLASS=2 forces SER on sparse forward glass too. */
 	else if (is_glass_kernel && !anchored && reflect.kept_pt_mode > 0 && lt2_ser_glass_on() &&
-		xgpu_vulkan_lt2_ser_glass_ready() && total_rect_pixels > 0u)
+		xgpu_vulkan_lt2_ser_glass_ready() && total_rect_pixels > 0u &&
+		(!own_glass || block > 1u || lt2_ser_glass_mode() >= 2))
 	{
 		use_ser_glass = 1;
 	}

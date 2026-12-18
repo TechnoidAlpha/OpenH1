@@ -951,6 +951,12 @@ static void prim_dispatch_classify_and_shade(VkCommandBuffer cmd, const VkDescri
 		prim.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bucket_pipes[k]);
 		prim.vkCmdDispatchIndirect(cmd, heavy_indirect_vk,
 			heavy_indirect_offset + (VkDeviceSize)k * PRIM_BUCKET_INDIRECT_STRIDE);
+		/* On high-SM discrete GPUs (non-wave32/NVIDIA), isolate the two large texture-heavy
+		 * buckets (fast & terrain) with a zero-flush execution barrier so they don't thrash
+		 * L1/L2 texture caches concurrently across SMs. */
+		if (!xgpu_vulkan_prefer_wave32() && (i == 0u || i == 1u))
+			prim.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 0, NULL);
 	}
 	xgpu_vulkan_work_timed(cmd, NULL, 1);
 }

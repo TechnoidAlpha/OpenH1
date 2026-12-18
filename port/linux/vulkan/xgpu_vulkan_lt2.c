@@ -546,10 +546,11 @@ int xgpu_vulkan_pt_on(void)
 			pt.spec_multibounce_on = pt.wavefront && !(spec_mb && !strcmp(spec_mb, "0"));
 			pt.ser_bounce2_on = pt.wavefront && ser_bounce2 && !strcmp(ser_bounce2, "1");
 			/* Wave 17A: Fused zero-RT DI + 1.5 KB LDS spatial reuse + overlapped di_vis ||
-			 * bounce_raygen on ALL GPUs (NVIDIA DLSS-RR + AMD RDNA); HALO_PT_DI_FUSED=0
-			 * reverts to 3-pass split di_unified + di_shade_unified_decoupled + di_vis. */
+			 * bounce_raygen defaults ON for AMD wave32 GPUs (where it wins clearly) and OFF
+			 * on NVIDIA Ada/Blackwell (where split di_unified + di_shade_unified_decoupled has
+			 * higher occupancy and saves ~0.21 ms on 4K DLSS-RR). HALO_PT_DI_FUSED=1/0 overrides. */
 			pt.di_fused_on = pt.wavefront && pt.unified_di_on &&
-				!(di_fused && !strcmp(di_fused, "0"));
+				((di_fused && *di_fused) ? (strcmp(di_fused, "0") != 0) : xgpu_vulkan_prefer_wave32());
 			pt.spec_max_m = (uint32_t)pt_count("HALO_PT_SPEC_MAX_M", 12, 1, 30);
 		}
 		if (!pt.ray_sort_on)
