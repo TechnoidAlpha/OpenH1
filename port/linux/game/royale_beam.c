@@ -1833,10 +1833,10 @@ static void royale_beam_find_doors(
 /* (Glassed's sealed doors) the glow: on each side the island file names, a
 wall from the floor outside it to its top, through the contrail's material
 as the fire's strips are (its texture along the wall, drifting slowly),
-faint Halo blue, pulsing once every two seconds, a little brighter while
-this machine's player is within ROYALE_BEAM_DOOR_NEAR of the box. Drawn
-while a player may stand on the island and the boxes hold (INSERTION, PLAY,
-ENDGAME), in Glassed alone */
+faint Halo blue, pulsing once every two seconds (on the match's clock, which
+runs from INSERTION on), a little brighter while this machine's player is
+within ROYALE_BEAM_DOOR_NEAR of the box. Drawn while a player may stand on
+the island and the boxes hold (INSERTION, PLAY, ENDGAME), in Glassed alone */
 static void royale_beam_render_doors(
 	void)
 {
@@ -1858,7 +1858,7 @@ static void royale_beam_render_doors(
 	}
 	if (!royale_beam_doors.found)
 		royale_beam_find_doors(config, glassed);
-	seconds = (real)royale_beam.ticks / royale_beam.ticks_per_second;
+	seconds = (real)royale_match_time() / royale_beam.ticks_per_second;
 	{
 		long player_index = local_player_get_player_index(render.local_player_index);
 		struct player_datum *player = player_index != NONE ? player_try_and_get(player_index) : NULL;
