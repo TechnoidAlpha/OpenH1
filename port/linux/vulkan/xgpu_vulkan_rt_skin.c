@@ -1019,6 +1019,8 @@ void rt_skin(VkCommandBuffer commands)
 	VkBufferCopy sync_copies[RT_SKINNED], init_copies[XGPU_WORLD_RT_POSES];
 	uint32_t sync_copy_count = 0, init_copy_count = 0;
 	uint32_t jobs = 0, blas_jobs = 0, interp_count = 0, most = 0, matrices_at = XGPU_WORLD_RT_POSES * 4u, frame_slot, index, posed = 0;
+	static uint32_t job_headers[XGPU_WORLD_RT_POSES * 4u];
+	static uint32_t interp_headers[XGPU_WORLD_RT_POSES * RT_INTERP_JOB_WORDS];
 	uint32_t *words, *interp_words = NULL;
 	uint32_t parity = rt.outs_parity, prev_parity = parity ^ 1u;
 	uint64_t serial = xgpu_vulkan_serial(), done = xgpu_vulkan_completed();
@@ -1354,14 +1356,16 @@ void rt_skin(VkCommandBuffer commands)
 				VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
 			blas_jobs++;
 		}
-		/* Skinning job header in skin_frames[frame_slot] (shared by both GPU-interp and CPU-posed jobs). */
-		words[jobs * 4u] = mesh->rest_at;
-		words[jobs * 4u + 1u] = mesh->vertex_count;
-		words[jobs * 4u + 2u] = matrices_at;
-		words[jobs * 4u + 3u] = object->out_at;
+		/* Stage skinning job header in cached RAM and flush in one sequential
+		   burst after the loop so WC ReBAR fill buffers never interleave partial
+		   header lines with 3 KB matrix blocks. */
+		job_headers[jobs * 4u] = mesh->rest_at;
+		job_headers[jobs * 4u + 1u] = mesh->vertex_count;
+		job_headers[jobs * 4u + 2u] = matrices_at;
+		job_headers[jobs * 4u + 3u] = object->out_at;
 		if (use_gpu_interp)
 		{
-			uint32_t *jb = &interp_words[interp_count * RT_INTERP_JOB_WORDS];
+			uint32_t *jb = &interp_headers[interp_count * RT_INTERP_JOB_WORDS];
 
 			jb[0] = mesh->inv_bind_at;
 			jb[1] = object->kf_slot * RT_KF_SLOT_WORDS;
@@ -1384,11 +1388,17 @@ void rt_skin(VkCommandBuffer commands)
 		}
 		else
 		{
-			memset(&words[matrices_at], 0, XGPU_WORLD_RT_POSE_NODES * 48u);
-			memcpy(&words[matrices_at], transforms, object->frame_count * 48u);
-			for (node = object->frame_count; node < XGPU_WORLD_RT_POSE_NODES; node++)
-				memcpy(&words[matrices_at + node * 12u], transforms[0], 48u);
-			memcpy(object->last, transforms, object->frame_count * 48u);
+			/* Sequential write-only stream into WC mapped skin_frames (every node slot
+			   0..XGPU_WORLD_RT_POSE_NODES-1 is written once, avoiding a double-write memset). */
+			if (object->frame_count)
+			{
+				memcpy(&words[matrices_at], transforms, object->frame_count * 48u);
+				for (node = object->frame_count; node < XGPU_WORLD_RT_POSE_NODES; node++)
+					memcpy(&words[matrices_at + node * 12u], transforms[0], 48u);
+				memcpy(object->last, transforms, object->frame_count * 48u);
+			}
+			else
+				memset(&words[matrices_at], 0, XGPU_WORLD_RT_POSE_NODES * 48u);
 			object->node_count = object->frame_count;
 		}
 		matrices_at += XGPU_WORLD_RT_POSE_NODES * 12u;
@@ -1487,6 +1497,10 @@ void rt_skin(VkCommandBuffer commands)
 	}
 	if (!jobs)
 		return;
+	/* Flush batched job headers sequentially into WC persistent-mapped memory. */
+	memcpy(words, job_headers, (size_t)jobs * 16u);
+	if (interp_count > 0 && interp_words)
+		memcpy(interp_words, interp_headers, (size_t)interp_count * RT_INTERP_JOB_WORDS * 4u);
 	/* (none of them traced where its build cannot be recorded) */
 	/* (the refits' scratch, made larger as it must be; its last use ordered
 	before this by the barrier below, which takes in all earlier work) */

@@ -2766,6 +2766,74 @@ debug.vulkan_bar_uploads, on by default; off, neither) */
 				host >= 0 && (vk.memory_properties.memoryTypes[host].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ?
 				"the host's memory is the device's" : "none larger than 384 MB");
 	}
+	/* Zero-copy direct-mapped dynamic buffers (XGPU_VULKAN_BUFFER_DYNAMIC_DIRECT):
+	   detect DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT memory whose backing heap
+	   is >= 256 MiB on integrated UMA GPUs (Strix Halo 80 GB, Steam Deck/Frame,
+	   Android UMA) or >= 1 GiB on discrete ReBAR GPUs (RTX 4090 24 GB), cleanly
+	   excluding legacy 256 MiB non-ReBAR BAR windows. HALO_VULKAN_DIRECT_UPLOAD=0
+	   disables it and falls back cleanly to staging. */
+	vk.direct_upload_type = -1;
+	vk.direct_upload_heap = 0;
+	{
+		const char *direct_env = getenv("HALO_VULKAN_DIRECT_UPLOAD");
+		const char *stats_env = getenv("HALO_VULKAN_STATS");
+
+		vk.direct_upload_disabled = direct_env && *direct_env && !strcmp(direct_env, "0");
+		vk.direct_stats_env = (options->statistics != 0) || (stats_env && *stats_env && strcmp(stats_env, "0") != 0);
+		if (!vk.direct_upload_disabled)
+		{
+			const VkMemoryPropertyFlags wanted = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+				VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+			const VkDeviceSize min_heap = vk.uma ? DIRECT_UPLOAD_UMA_HEAP_LEAST : DIRECT_UPLOAD_REBAR_HEAP_LEAST;
+			int pass, best = -1;
+			VkDeviceSize best_heap = 0;
+
+			/* Pass 0 avoids AMD's device-uncached type bit (0x80); pass 1 accepts any match. */
+			for (pass = 0; pass < 2 && best < 0; pass++)
+			{
+				uint32_t index;
+
+				for (index = 0; index < vk.memory_properties.memoryTypeCount; index++)
+				{
+					const VkMemoryType *type = &vk.memory_properties.memoryTypes[index];
+					VkDeviceSize heap_size;
+
+					if ((type->propertyFlags & wanted) != wanted)
+						continue;
+					if (pass == 0 && (type->propertyFlags & 0x00000080u))
+						continue;
+					if (type->heapIndex >= vk.memory_properties.memoryHeapCount)
+						continue;
+					heap_size = vk.memory_properties.memoryHeaps[type->heapIndex].size;
+					if (heap_size < min_heap)
+						continue;
+					if (best < 0 || heap_size > best_heap)
+					{
+						best = (int)index;
+						best_heap = heap_size;
+					}
+				}
+			}
+			if (best >= 0)
+			{
+				vk.direct_upload_type = best;
+				vk.direct_upload_heap = best_heap;
+				if (!vk.memory_budget && vkGetPhysicalDeviceMemoryProperties2 &&
+					device_has_extension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME))
+					vk.memory_budget = 1;
+				host_logf(HOST_LOG_INFO, "vulkan: zero-copy direct-mapped dynamic buffers active (heap %llu MB, %s)",
+					(unsigned long long)(vk.direct_upload_heap >> 20), vk.uma ? "integrated" : "ReBAR");
+			}
+			else
+			{
+				host_logf(HOST_LOG_INFO, "vulkan: zero-copy direct-mapped dynamic buffers unavailable (fallback to staging)");
+			}
+		}
+		else
+		{
+			host_logf(HOST_LOG_INFO, "vulkan: zero-copy direct-mapped dynamic buffers disabled (HALO_VULKAN_DIRECT_UPLOAD=0)");
+		}
+	}
 	vk.capabilities.scaled_shorts = format_has(VK_FORMAT_R16G16_SSCALED, 1, VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) &&
 		format_has(VK_FORMAT_R16G16B16_SSCALED, 1, VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) &&
 		format_has(VK_FORMAT_R16G16B16A16_SSCALED, 1, VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) &&
@@ -3792,6 +3860,14 @@ void xgpu_vulkan_shutdown(void)
 			(unsigned long long)vk.gpl_lto_links, (unsigned long long)vk.gpl_parts_built,
 			(unsigned long long)vk.gpl_part_counts[0], (unsigned long long)vk.gpl_part_counts[1],
 			(unsigned long long)vk.gpl_part_counts[2], (unsigned long long)vk.gpl_part_counts[3]);
+	}
+	if (vk.direct_uploads || vk.direct_stats_env)
+	{
+		host_logf(HOST_LOG_INFO, "vulkan: direct dynamic buffers: direct uploads: %llu (%.2f MB), "
+			"staging copies avoided: %llu (%.2f MB)",
+			(unsigned long long)vk.direct_uploads, (double)vk.direct_upload_bytes / (1024.0 * 1024.0),
+			(unsigned long long)vk.direct_staging_avoided,
+			(double)vk.direct_staging_avoided_bytes / (1024.0 * 1024.0));
 	}
 	gpl_destroy();
 	if (vk.pipeline_cache && vkDestroyPipelineCache)

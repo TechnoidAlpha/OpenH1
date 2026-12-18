@@ -1923,41 +1923,59 @@ static int rt_instances_write(VkCommandBuffer commands, struct rt_scene *scene, 
 		if (!rt_buffer_make(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, RT_HOST_NEAR, &scene->upload))
 			return 0;
 	}
-	/* (written in order, never read: RT_HOST_NEAR) */
+	/* (written sequentially in cached batches, never read on CPU: WC-safe RT_HOST_NEAR) */
 	words = scene->upload.mapped;
-	words[0] = moves;
-	words[1] = count;
-	/* (word 2 reserved: once the twin's) */
-	words[2] = 0;
-	words[3] = moves_at;
+	{
+		uint32_t hdr[4];
+
+		hdr[0] = moves;
+		hdr[1] = count;
+		/* (word 2 reserved: once the twin's) */
+		hdr[2] = 0u;
+		hdr[3] = moves_at;
+		memcpy(words, hdr, sizeof(hdr));
+	}
 	if (!patch_only && scene->records_version != rt.records_version)
 	{
 		memcpy(&words[4], rt.records, (size_t)count * RT_RECORD_WORDS * 4u);
 		scene->records_version = rt.records_version;
 	}
-	for (index = 0; index < moves; index++)
+	for (index = 0; index < moves; )
 	{
-		if (rt.transforms_whole && index >= rt.given_count)
-		{
-			uint32_t ci = index - rt.given_count;
-			uint32_t src = rt.clutter_built_src[ci];
-			uint32_t given = SCENE_INSTANCES_MOST - 1u - ci;
+		uint32_t move_batch[64u * RT_MOVE_WORDS];
+		uint32_t chunk = moves - index, b;
 
-			words[moves_at + index * RT_MOVE_WORDS] = given;
-			words[moves_at + index * RT_MOVE_WORDS + 1u] = RT_NOT_BUILT;
-			memcpy(&words[moves_at + index * RT_MOVE_WORDS + 2u], rt.clutter_insts[src].xform, 48);
-		}
-		else
+		if (chunk > 64u)
+			chunk = 64u;
+		for (b = 0; b < chunk; b++)
 		{
-			uint32_t given = rt.transforms_whole ? index : rt.moved[index];
-			uint32_t built = RT_NOT_BUILT;
+			uint32_t cur = index + b;
+			uint32_t *dst = &move_batch[b * RT_MOVE_WORDS];
 
-			if (patch_only && rt.built_of[given] < count)
-				built = rt.built_of[given];
-			words[moves_at + index * RT_MOVE_WORDS] = given;
-			words[moves_at + index * RT_MOVE_WORDS + 1u] = built;
-			memcpy(&words[moves_at + index * RT_MOVE_WORDS + 2u], rt.given[given].transform, 48);
+			if (rt.transforms_whole && cur >= rt.given_count)
+			{
+				uint32_t ci = cur - rt.given_count;
+				uint32_t src = rt.clutter_built_src[ci];
+				uint32_t given = SCENE_INSTANCES_MOST - 1u - ci;
+
+				dst[0] = given;
+				dst[1] = RT_NOT_BUILT;
+				memcpy(&dst[2], rt.clutter_insts[src].xform, 48);
+			}
+			else
+			{
+				uint32_t given = rt.transforms_whole ? cur : rt.moved[cur];
+				uint32_t built = RT_NOT_BUILT;
+
+				if (patch_only && rt.built_of[given] < count)
+					built = rt.built_of[given];
+				dst[0] = given;
+				dst[1] = built;
+				memcpy(&dst[2], rt.given[given].transform, 48);
+			}
 		}
+		memcpy(&words[moves_at + index * RT_MOVE_WORDS], move_batch, (size_t)chunk * RT_MOVE_WORDS * 4u);
+		index += chunk;
 	}
 	if (scene->instances_bound[0] != scene->upload.buffer ||
 		scene->instances_bound[1] != rt.transforms.buffer ||

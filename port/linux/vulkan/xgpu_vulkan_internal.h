@@ -165,6 +165,9 @@ struct soft_commands
 
 /* submissions whose resources are kept until the GPU is done with them */
 #define SLOTS 16
+/* multi-buffered ring slices for XGPU_VULKAN_BUFFER_DYNAMIC_DIRECT */
+#define XGPU_VULKAN_DYNAMIC_SLOTS_DEFAULT 4u
+#define XGPU_VULKAN_DYNAMIC_SLOTS_MAX 8u
 /* vkAcquireNextImageKHR's wait, in parts; the wait after which the stall is
 noted */
 #define ACQUIRE_PART_NS 100000000ull
@@ -309,9 +312,16 @@ struct xgpu_vulkan_buffer
 	that is reused or let go of while draws still read it */
 	uint8_t named_by_set;
 	/* the memory it is made in, buffer_make's host: BUFFER_HOST, or
-	BUFFER_MIRROR for the mirror's segments, BUFFER_DEVICE for lt2's */
+	BUFFER_MIRROR for the mirror's segments, BUFFER_DEVICE for lt2's,
+	BUFFER_DYNAMIC_DIRECT for multi-buffered direct-mapped dynamic buffers */
 	uint8_t host;
 	uint8_t host_coherent, host_cached;
+	/* XGPU_VULKAN_BUFFER_DYNAMIC_DIRECT multi-buffered ring state */
+	uint8_t direct_dynamic, dynamic_slots, dynamic_active, dynamic_open;
+	uint32_t dynamic_stride;
+	uint64_t dynamic_slot_used[XGPU_VULKAN_DYNAMIC_SLOTS_MAX];
+	uint64_t dynamic_slot_async[XGPU_VULKAN_DYNAMIC_SLOTS_MAX];
+	uint8_t dynamic_slot_pinned[XGPU_VULKAN_DYNAMIC_SLOTS_MAX];
 	/* what it was made for (a buffer that takes its place, buffer_rename,
 	is made for the same: lt2's indirect dispatches read its device
 	buffers) */
@@ -627,6 +637,17 @@ struct vk_state
 	int uma;
 	/* HALO_VK_DIRECT_BUFFER_WRITE=0: disable direct CPU writes to idle mapped buffers */
 	int no_direct_buffer_write;
+	/* zero-copy direct-mapped dynamic buffers (XGPU_VULKAN_BUFFER_DYNAMIC_DIRECT):
+	DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT memory type with a large enough
+	backing heap (>= 256 MiB integrated UMA, >= 1 GiB discrete ReBAR), or -1 if
+	unavailable or disabled via HALO_VULKAN_DIRECT_UPLOAD=0 */
+	int direct_upload_type;
+	int direct_upload_disabled;
+	VkDeviceSize direct_upload_heap;
+	int direct_stats_env;
+	uint64_t direct_stats_frame;
+	uint64_t direct_uploads, direct_upload_bytes;
+	uint64_t direct_staging_avoided, direct_staging_avoided_bytes;
 	/* (VK_EXT_memory_budget on the device: the heaps' budgets told, so a
 	buffer that would take bar memory past its heap's budget is in the
 	host's memory instead: xgpu_vulkan_bar_type) */
@@ -1125,7 +1146,13 @@ enum
 	segments and their spares) */
 	BUFFER_RING,
 	BUFFER_MIRROR,
+	/* (multi-buffered zero-copy direct-mapped dynamic buffers in
+	DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT memory: vk.direct_upload_type) */
+	BUFFER_DYNAMIC_DIRECT,
 };
+
+#define DIRECT_UPLOAD_UMA_HEAP_LEAST ((VkDeviceSize)256u << 20)
+#define DIRECT_UPLOAD_REBAR_HEAP_LEAST ((VkDeviceSize)1u << 30)
 
 #define BAR_RING 1
 #define BAR_MIRROR 2
