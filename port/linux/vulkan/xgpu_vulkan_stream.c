@@ -4388,6 +4388,7 @@ static int effect_first_person_uniforms(void)
 /* (display.temporal_aa's: below) */
 static int motion_tables(void);
 static int motion_writer(const struct xgpu_stream_pipeline_define *definition);
+static int material_blended(const struct xgpu_stream_pipeline_define *definition);
 static int motion_drawn_flush(void);
 static int pt_fast_path_on(void);
 static int skip_model_motion_replay(void);
@@ -4551,13 +4552,12 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		!pt_linear.prepare_variant && !material.drawing && !decal.drawing && !sky.capturing && !sky.early_z)
 	{
 		/* In VisBuf PT (Mode 2) with model+FP motion replay skipped and masking
-		 * off, no opaque object draw ever flushes motion.drawn during
-		 * XGPU_MOTION_OBJECTS_BEGIN..END, so motion.drawn_dirty stays 1 and
-		 * non-motion-writing (blended) draws never bind RGBA32F motion at runtime. */
+		 * off, VisBuf + lt2_pt_motion computes all opaque model/FP motion vectors
+		 * directly and motion.drawn_dirty never flushes; moreover, non-pt_linear
+		 * motion variants are dead whenever 3D linear HDR is active. */
 		if (pt_primary_preparing() && xgpu_vulkan_lt2_primary_mode() == 2 &&
 			skip_model_motion_replay() && skip_fp_motion_replay() &&
-			!debug_switch("HALO_LT_MASKING_DRAWN", &material.masking_drawn) &&
-			!motion_writer(stream.definition))
+			!debug_switch("HALO_LT_MASKING_DRAWN", &material.masking_drawn))
 		{
 			stream.pt_lean_prepared = 1;
 			stream.prepare_skipped++;
@@ -4626,9 +4626,32 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 		}
 		if (can_linear)
 		{
+			int target_is_hdr_3d = ct && !ct->depth && ct->image &&
+				ct->format == XGPU_VULKAN_FORMAT_RGBA16F &&
+				stream.pipeline.depth_format != XGPU_VULKAN_FORMAT_NONE &&
+				!material_blended(stream.definition) &&
+				stream.definition->key.depth_write &&
+				!world_definition(stream.definition);
+
 			pt_linear.prepare_variant = 1;
 			(void)draw_pipeline(input, apart);
 			pt_linear.prepare_variant = 0;
+			/* In VisBuf PT, 3D scene draws into RGBA16F+depth always run with
+			 * pt_linear=1 (never Classic gamma), so skip the dead gamma twin
+			 * while still uploading resident textures and effect thicknesses. */
+			if (pt_primary_preparing() && target_is_hdr_3d)
+			{
+				struct stream_pipeline *le = pt_linear.entries ? &pt_linear.entries[stream.pipeline_id] : NULL;
+
+				stream.pt_lean_prepared = 1;
+				stream.prepare_skipped++;
+				traced = preparation_start();
+				textures_bind();
+				if (le && le->effect)
+					(void)xgpu_vulkan_textures_thickness(&stream.stages[0].stage);
+				preparation_end(0, traced);
+				return 1;
+			}
 		}
 	}
 	if (sky_planet && stream.preparing && sky.planet_bake_fragment && sky.planet_sample_fragment &&
