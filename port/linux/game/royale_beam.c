@@ -672,12 +672,14 @@ only within a slack of its side's lowest floor, the passage's */
 #define ROYALE_BEAM_DOOR_FLOOR_SLACK 0.2f
 
 /* (Glassed's sealed doors) each machine's own, found once a game
-(royale_beam_find_doors): each side's columns kept, where each stands, and
-its wall's floor and top */
+(royale_beam_find_doors): each side's columns kept, how far apart its columns
+were laid (a long side's wider than ROYALE_BEAM_DOOR_SPACING, its count
+capped), where each stands, and its wall's floor and top */
 static struct
 {
 	boolean found;
 	short columns[ROYALE_GLASSED_MAXIMUM_DOORS][NUMBER_OF_ROYALE_SIDES];
+	real spacing[ROYALE_GLASSED_MAXIMUM_DOORS][NUMBER_OF_ROYALE_SIDES];
 	real_point2d points[ROYALE_GLASSED_MAXIMUM_DOORS][NUMBER_OF_ROYALE_SIDES][ROYALE_BEAM_SEAM_POINTS];
 	real floors[ROYALE_GLASSED_MAXIMUM_DOORS][NUMBER_OF_ROYALE_SIDES][ROYALE_BEAM_SEAM_POINTS];
 	real tops[ROYALE_GLASSED_MAXIMUM_DOORS][NUMBER_OF_ROYALE_SIDES][ROYALE_BEAM_SEAM_POINTS];
@@ -1801,6 +1803,7 @@ static void royale_beam_find_doors(
 				if (!royale_beam_door_column(box, points[column].x, points[column].y, &floors[column], &tops[column]))
 					floors[column] = tops[column] = box->minimum.z;
 			}
+			royale_beam_doors.spacing[door][side] = length / (real)(count - 1);
 			royale_beam_door_keep(floors, tops, count, kept_columns);
 			for (column = 0; column < count; column++)
 			{
@@ -1895,10 +1898,11 @@ static void royale_beam_render_doors(
 				real_point3d p0, p1;
 
 				/* (a strip broken where columns were left out: those kept
-				stand a spacing apart along the side) */
+				stand the side's spacing apart along it) */
 				if (column == columns || (strip.pairs > 0 &&
 					fabsf(point->x - royale_beam_doors.points[door][side][column - 1].x) +
-					fabsf(point->y - royale_beam_doors.points[door][side][column - 1].y) > 1.5f * ROYALE_BEAM_DOOR_SPACING))
+					fabsf(point->y - royale_beam_doors.points[door][side][column - 1].y) >
+					1.5f * royale_beam_doors.spacing[door][side]))
 				{
 					royale_beam_strip_draw(&strip);
 					csmemset(&strip, 0, sizeof(strip));
