@@ -822,6 +822,16 @@ static void case_lone_squad(void)
 	royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
 	royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
 	CHECK(rules.phase == ROYALE_RULES_PHASE_PLAY, "a game of no squads: phase %d", rules.phase);
+	/* (the lone squad's player taken to the gulag: not out, the round goes
+	on) */
+	start_glassed(&glassed, 1, 1);
+	gulag_takes = 1;
+	squad_dies(&glassed, 0);
+	royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+	royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+	CHECK(rules.slots[0].state == ROYALE_RULES_GULAG && rules.phase != ROYALE_RULES_PHASE_RESULTS &&
+		rules.phase != ROYALE_RULES_PHASE_OVER, "the lone squad's player in the gulag: state %d, phase %d",
+		rules.slots[0].state, rules.phase);
 }
 
 /* (Glassed's) the lone squad's end, no one left (its own screens and log

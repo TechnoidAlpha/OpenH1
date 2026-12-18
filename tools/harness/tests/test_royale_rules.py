@@ -127,6 +127,11 @@ NEGATIVE_CONTROLS = {
     # a game of no squads ended at once (an empty lobby's rounds cycled)
     "no-squads-ends": (("\t\telse if (settings->draws && !alive && rules->squad_count == 1)",
                         "\t\telse if (settings->draws && !alive)"), "lone-squad"),
+    # the lone squad's player in the gulag counted out: the round over while they fight there
+    "lone-squad-gulag-out": (("\treturn state == ROYALE_RULES_SPECTATING || state == ROYALE_RULES_ELIMINATED || "
+                              "state == ROYALE_RULES_NONE;",
+                              "\treturn state == ROYALE_RULES_SPECTATING || state == ROYALE_RULES_ELIMINATED || "
+                              "state == ROYALE_RULES_NONE || state == ROYALE_RULES_GULAG;"), "lone-squad"),
     # (the lone squad's end, its screens and log line) a draw of two squads read as it
     "none-left-any-count": (("&& rules->winner == SLOT_NONE && rules->squad_count == 1;", "&& rules->winner == SLOT_NONE;"),
                             "none-left"),
