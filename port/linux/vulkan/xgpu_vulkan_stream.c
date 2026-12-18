@@ -484,7 +484,9 @@ static struct
 	/* display.hdr: the frames are HDR (stream_hdr) */
 	int hdr_active;
 	int preparing, prepared, lt_prepared;
-	uint64_t prepare_pipelines;
+	int pt_lean_prepared;
+	uint32_t pt_wait_lattice_frames;
+	uint64_t prepare_pipelines, prepare_skipped;
 	/* the dynamic lights' glows' shaders for 1, 2 and 4 layers
 	(halo_shaders) */
 	VkShaderModule halo_vertex[3], halo_pixel[3];
@@ -643,6 +645,7 @@ static struct
 	/* Wave 64: prepass.inputs & prepass.guides aliased onto Wavefront PT's di_surf & wf_mat */
 	int inputs_aliased;
 	int pt_native;
+	int pt_wait_lattice;
 } prepass;
 
 /* whether a window of this frame was one of the loading screen's hold for
@@ -756,6 +759,7 @@ static struct
 	it draws no pipeline the map's preparation left out (a view not
 	composed: an error that fails the run, never the classic passes) */
 	int owned;
+	int pt_wait_lattice;
 	/* Pre-PT deferred decals: defer xgpu_vulkan_lt_draw() + compose past
 	DECAL_CATEGORY_* so decals update diffuse/emission/decal.light before
 	PT traces and fused compose runs once, eliminating decal_compose_again(). */
@@ -4386,6 +4390,10 @@ static int motion_tables(void);
 static int motion_writer(const struct xgpu_stream_pipeline_define *definition);
 static int motion_drawn_flush(void);
 static int pt_fast_path_on(void);
+static int skip_model_motion_replay(void);
+static int skip_fp_motion_replay(void);
+static int pt_primary_wanted(void);
+static int pt_primary_preparing(void);
 static int material_fog_needed(void);
 static uint8_t material_diffuse_format(void);
 static uint8_t material_specular_format(void);
@@ -4542,9 +4550,24 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 	if (stream.preparing && motion.preparing && !prepass.drawing && !motion.prepare_variant &&
 		!pt_linear.prepare_variant && !material.drawing && !decal.drawing && !sky.capturing && !sky.early_z)
 	{
-		motion.prepare_variant = 1;
-		(void)draw_pipeline(input, apart);
-		motion.prepare_variant = 0;
+		/* In VisBuf PT (Mode 2) with model+FP motion replay skipped and masking
+		 * off, no opaque object draw ever flushes motion.drawn during
+		 * XGPU_MOTION_OBJECTS_BEGIN..END, so motion.drawn_dirty stays 1 and
+		 * non-motion-writing (blended) draws never bind RGBA32F motion at runtime. */
+		if (pt_primary_preparing() && xgpu_vulkan_lt2_primary_mode() == 2 &&
+			skip_model_motion_replay() && skip_fp_motion_replay() &&
+			!debug_switch("HALO_LT_MASKING_DRAWN", &material.masking_drawn) &&
+			!motion_writer(stream.definition))
+		{
+			stream.pt_lean_prepared = 1;
+			stream.prepare_skipped++;
+		}
+		else
+		{
+			motion.prepare_variant = 1;
+			(void)draw_pipeline(input, apart);
+			motion.prepare_variant = 0;
+		}
 	}
 	/* Wave 15A: prepare Early-Z sky pipeline variant during map enumeration so
 	deferred sky draws against the populated opaque depth buffer never hitch. */
@@ -5083,7 +5106,8 @@ static int draw_pipeline(const struct draw_input *input, int apart)
 			pipeline_description_trace(&pipeline, vertex_program, &variant);
 		/* (a world pipeline or a twin made apart too: its stand-in drawn,
 		or nothing, until it is made, but missed all the same) */
-		if (!stream.preparing && stream.prepared && xgpu_vulkan_pipeline_count() != before)
+		if (!stream.preparing && stream.prepared && xgpu_vulkan_pipeline_count() != before &&
+			!(stream.pt_lean_prepared && !pt_primary_wanted()))
 			pipeline_missed(&pipeline, vertex_program);
 		if (apart && !stream.preparing && !draw.pipeline)
 			return 0;
@@ -5610,6 +5634,20 @@ static void prepass_twin_prepare(const struct draw_input *input)
 	if (material_preparing() && MATERIAL_TAGGED() && (MATERIAL_KIND() == MATERIAL_KIND_MODEL ||
 		MATERIAL_KIND() == MATERIAL_KIND_FIRST_PERSON || MATERIAL_KIND() == MATERIAL_KIND_LIGHTMAP))
 		return;
+	if (pt_primary_preparing() && prepass.twins)
+	{
+		if (stream.definition)
+		{
+			struct xgpu_stream_pipeline_define twin = *stream.definition;
+
+			if (xgpu_stream_world_ao_twin(&twin))
+			{
+				stream.pt_lean_prepared = 1;
+				stream.prepare_skipped++;
+			}
+		}
+		return;
+	}
 	if (stream.preparing && prepass.twins)
 		prepass_draw(input);
 }
@@ -5956,6 +5994,32 @@ static uint8_t material_emission_format(void)
 	if (!material_fog_needed() && stream.capabilities.r11g11b10f_material)
 		return XGPU_VULKAN_FORMAT_R11G11B10F;
 	return XGPU_VULKAN_FORMAT_RGBA16F;
+}
+
+static int pt_prep_all_pipelines(void)
+{
+	static int all = -1;
+
+	if (all < 0)
+	{
+		const char *env = getenv("HALO_PT_PREP_ALL_PIPELINES");
+
+		all = env && *env && strcmp(env, "0") != 0;
+	}
+	return all;
+}
+
+static int pt_primary_wanted(void)
+{
+	return xgpu_vulkan_lt_mode() && xgpu_vulkan_lt2_primary_mode() > 0 &&
+		xgpu_vulkan_pt_on() && pt_fast_path_on() &&
+		xgpu_vulkan_rt_has_structure() && xgpu_vulkan_lt2_pt_native_gbuffer_wanted() &&
+		material.replaces && !(material.check > 0);
+}
+
+static int pt_primary_preparing(void)
+{
+	return stream.preparing && !pt_prep_all_pipelines() && pt_primary_wanted();
 }
 
 static int pt_primary_active(void)
@@ -6421,6 +6485,26 @@ static void draw_input(const struct draw_input *input)
 			}
 		}
 
+		/* Frame 1 after lean PT map preparation, before PREPASS_END calls
+		 * lt2_bake_begin() to latch bake.present: skip dead raster material_draw
+		 * (whose pipelines were intentionally omitted) so Frame 1 never triggers
+		 * false pipeline-miss stalls; Frame 1 PREPASS_END still runs lt_draw ->
+		 * lt2_bake_begin(), and Frame 2 enters full VisBuf PT immediately. */
+		if (prepass.pt_wait_lattice && MATERIAL_TAGGED())
+		{
+			int kind = MATERIAL_KIND();
+
+			if (kind == MATERIAL_KIND_STRUCTURE || kind == MATERIAL_KIND_LIGHTMAP ||
+				(kind == MATERIAL_KIND_MODEL && material_model_drawn(stream.definition)) ||
+				(kind == MATERIAL_KIND_FIRST_PERSON && xgpu_vulkan_lt2_primary_mode() == 2 &&
+					material_model_drawn(stream.definition)))
+			{
+				if (kind == MATERIAL_KIND_MODEL || kind == MATERIAL_KIND_FIRST_PERSON)
+					model_drawn_note(3);
+				return;
+			}
+		}
+
 		/* (the material draws in the twins' place: a surface's lightmap pass
 		none, its material draw its inputs; a model's material draw alone) */
 		if (material.replaces && MATERIAL_TAGGED() && MATERIAL_KIND() == MATERIAL_KIND_LIGHTMAP)
@@ -6482,11 +6566,14 @@ static void draw_input(const struct draw_input *input)
 	prepared, its pipeline nor its twin — except diffuse texture passes
 	during preparation, which prepare MATERIAL_KIND_STRUCTURE's material_draw
 	pipeline for every single/double-sided BSP shader before play) */
-	if (sky.category != SKY_CATEGORY && sky.category != SKY_LIGHT_CATEGORY && material_preparing() &&
+	if (sky.category != SKY_CATEGORY && sky.category != SKY_LIGHT_CATEGORY &&
+		(material_preparing() || pt_primary_preparing()) &&
 		(int)(stream.uniforms.material[1] + 0.5f) == (int)XGPU_WORLD_RT_PASS_DIFFUSE_TEXTURE)
 	{
-		if (pt_primary_active())
+		if (pt_primary_preparing())
 		{
+			stream.pt_lean_prepared = 1;
+			stream.prepare_skipped += material_preparing() ? (stream.pipeline.cull ? 2u : 1u) : 1u;
 			textures_bind();
 			return;
 		}
@@ -6506,16 +6593,41 @@ static void draw_input(const struct draw_input *input)
 		stream.uniforms.material[2] = saved_m2;
 		return;
 	}
-	if (compose_skips() || (material_preparing() && compose_pass()))
+	if (compose_skips() || ((material_preparing() || pt_primary_preparing()) && compose_pass()))
+	{
+		if (pt_primary_preparing() && !material_preparing())
+		{
+			stream.pt_lean_prepared = 1;
+			stream.prepare_skipped++;
+		}
 		return;
+	}
 	/* (the fog pass, in a view the material pass owns: the light pass's
 	medium in its place, fog_pass_take; nor prepared) */
-	if ((material.owned && fog_pass_take()) || (material_preparing() && fog_pass(stream.definition)))
+	if ((material.owned && fog_pass_take()) ||
+		((material_preparing() || pt_primary_preparing()) && fog_pass(stream.definition)))
+	{
+		if (pt_primary_preparing() && !material_preparing())
+		{
+			stream.pt_lean_prepared = 1;
+			stream.prepare_skipped++;
+		}
 		return;
+	}
 	/* (the fog screen's layers, in a view the material pass owns: the light
-	pass's medium in their place, fog_screen_take; nor prepared) */
-	if ((material.owned && fog_screen_take()) || (material_preparing() && fog_screen_layers_draw(stream.definition)))
+	pass's medium in their place, fog_screen_take; nor prepared; in PT fast-path,
+	non-depth-writing fog screen depth ramps are also skipped at runtime) */
+	if ((material.owned && fog_screen_take()) ||
+		((material_preparing() || pt_primary_preparing()) && fog_screen_layers_draw(stream.definition)) ||
+		(pt_primary_preparing() && fog_screen_ramp_draw(stream.definition) && !stream.definition->key.depth_write))
+	{
+		if (pt_primary_preparing() && (!material_preparing() || fog_screen_ramp_draw(stream.definition)))
+		{
+			stream.pt_lean_prepared = 1;
+			stream.prepare_skipped++;
+		}
 		return;
+	}
 	/* (M3: a model's draw the compose lit, drawn without its colour: never
 	its forward colour in the compose's place; the map's preparation makes
 	it, draw_walk. One it did not (a model first lit by a variant of the
@@ -6527,7 +6639,7 @@ static void draw_input(const struct draw_input *input)
 	{
 		glass_batch_flush();
 		decal_run_end();
-		if (masking_left_out(walked))
+		if (material.pt_wait_lattice || masking_left_out(walked))
 			return;
 		material.masking = 1;
 		(void)draw_pipeline(input, 0);
@@ -6576,9 +6688,11 @@ static int compose_prepare(const struct draw_input *input)
 	twin = *definition;
 	if (!xgpu_stream_world_ao_twin(&twin))
 		return 0;
-	if (pt_primary_active() &&
+	if (pt_primary_preparing() &&
 		(MATERIAL_KIND() == MATERIAL_KIND_MODEL || xgpu_vulkan_lt2_primary_mode() == 2))
 	{
+		stream.pt_lean_prepared = 1;
+		stream.prepare_skipped++;
 		textures_bind();
 		if (debug_switch("HALO_LT_MASKING_DRAWN", &material.masking_drawn) ||
 			!skip_model_motion_replay() ||
@@ -6588,7 +6702,13 @@ static int compose_prepare(const struct draw_input *input)
 			(void)draw_pipeline(input, 0);
 			material.masking = 0;
 		}
-		return material_preparing() && material_model_drawn(definition);
+		else
+		{
+			stream.prepare_skipped++;
+		}
+		/* Mirrors are disabled in LT/PT (render.c: !lt_lights_pass_on()), so skip
+		 * classic forward model pipelines even when prepass.twins == 0 (_part_mirror). */
+		return material_model_drawn(definition);
 	}
 	(void)material_draw(input);
 	material.masking = 1;
@@ -8478,8 +8598,12 @@ static void draw_walk(const struct draw_input *input)
 	{
 		if (stream.preparing)
 		{
-			if (pt_primary_active())
+			if (pt_primary_preparing())
+			{
+				stream.pt_lean_prepared = 1;
+				stream.prepare_skipped++;
 				textures_bind();
+			}
 			else
 				(void)material_draw(input);
 		}
@@ -9569,6 +9693,12 @@ static void stream_rt_shadows(void *context, const struct xgpu_stream_rt_shadows
 		return;
 	if (stream.preparing)
 	{
+		if (pt_primary_preparing())
+		{
+			stream.pt_lean_prepared = 1;
+			stream.prepare_skipped++;
+			return;
+		}
 		rt_shadows.preparing = 1;
 		rt_shadows_prepare();
 		/* (and the dynamic lights' shadows' passes: xgpu_vulkan_light_shadows.c) */
@@ -9586,7 +9716,8 @@ static void stream_rt_shadows(void *context, const struct xgpu_stream_rt_shadows
 	/* (one the map's preparation missed: made on the compilers, this pass
 	left out until it is, never made on the render thread in play) */
 	draw.pipeline = stream.prepared ? xgpu_vulkan_pipeline_ready(&pipeline) : xgpu_vulkan_pipeline(&pipeline);
-	if (stream.prepared && xgpu_vulkan_pipeline_count() != before)
+	if (stream.prepared && xgpu_vulkan_pipeline_count() != before &&
+		!(stream.pt_lean_prepared && !pt_primary_wanted()))
 	{
 		stream.pipeline_misses++;
 		host_logf(HOST_LOG_WARN, "vulkan: pipeline missed map preparation: display.shadows \"ray_traced\"'s pass, "
@@ -9764,6 +9895,12 @@ static void stream_contact_shadows(void *context, const struct xgpu_stream_rt_sh
 	coalesced_draw_flush();
 	if (stream.preparing)
 	{
+		if (pt_primary_preparing())
+		{
+			stream.pt_lean_prepared = 1;
+			stream.prepare_skipped++;
+			return;
+		}
 		contact_shadows.preparing = 1;
 		contact_shadows_prepare();
 		return;
@@ -9787,7 +9924,8 @@ static void stream_contact_shadows(void *context, const struct xgpu_stream_rt_sh
 	/* (one the map's preparation missed: made on the compilers, this pass
 	left out until it is, never made on the render thread in play) */
 	draw.pipeline = stream.prepared ? xgpu_vulkan_pipeline_ready(&pipeline) : xgpu_vulkan_pipeline(&pipeline);
-	if (stream.prepared && xgpu_vulkan_pipeline_count() != before)
+	if (stream.prepared && xgpu_vulkan_pipeline_count() != before &&
+		!(stream.pt_lean_prepared && !pt_primary_wanted()))
 	{
 		stream.pipeline_misses++;
 		host_logf(HOST_LOG_WARN, "vulkan: pipeline missed map preparation: display.contact_shadows' pass, samples %u, "
@@ -11420,7 +11558,7 @@ static void prepass_draw(const struct draw_input *input)
 		limited while it is) */
 		if (!stream.preparing)
 		{
-			if (stream.prepared)
+			if (stream.prepared && !(stream.pt_lean_prepared && !pt_primary_wanted()))
 				shaders_missed("a twin's", &twin);
 			prepass.twins_made++;
 		}
@@ -12156,6 +12294,8 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 		prepass.end_depth_writes = 0;
 		prepass.motion_depth_snapshotted = 0;
 		prepass.replay_needed = 0;
+		prepass.pt_wait_lattice = 0;
+		material.pt_wait_lattice = 0;
 		/* (the decals of the view before composed, before this one's light) */
 		pt_deferred_flush();
 		decal_compose_again();
@@ -12206,6 +12346,12 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 				xgpu_vulkan_image_async_hint(1);
 				prepass.inputs = prepass_image(prepass.inputs, XGPU_VULKAN_FORMAT_RGBA32_UINT, target->width, target->height, 1);
 				xgpu_vulkan_image_async_hint(0);
+			}
+			if (!prepass.pt_native && stream.pt_lean_prepared && pt_primary_wanted() &&
+				!xgpu_vulkan_lt2_bake_lattice() && stream.pt_wait_lattice_frames == 0)
+			{
+				prepass.pt_wait_lattice = 1;
+				stream.pt_wait_lattice_frames++;
 			}
 		}
 		/* (the ray-traced lighting: the twins' guides beside their inputs, the second
@@ -12589,6 +12735,8 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 		into the window from the material pass's targets and the light,
 		whose passes the walk then leaves out: compose_skips) */
 		material.composed = 0;
+		material.pt_wait_lattice = prepass.pt_wait_lattice;
+		prepass.pt_wait_lattice = 0;
 		material.owned = xgpu_vulkan_lt_mode() && material.replaces && !(material.check > 0);
 		if (material.owned)
 		{
@@ -13294,7 +13442,8 @@ static void stream_pipeline_watched(const struct xgpu_vulkan_pipeline_descriptio
 	const char *vertex = xgpu_vulkan_lt_kernel_name(description->vertex_shader);
 	const char *pixel = xgpu_vulkan_lt_kernel_name(description->pixel_shader);
 
-	if (!vertex || !pixel || stream.preparing || !stream.prepared)
+	if (!vertex || !pixel || stream.preparing || !stream.prepared ||
+		(stream.pt_lean_prepared && !pt_primary_wanted()))
 		return;
 	stream.pipeline_misses++;
 	host_logf(HOST_LOG_WARN, "vulkan: pipeline missed map preparation: the light pass's %s, colour %u, motion %u, "
@@ -13315,6 +13464,11 @@ static void stream_prepare(void *context)
 	kernels: the render thread idle, its picture at its own pace) */
 	xgpu_vulkan_preparation_service(host_render_stream_loading_service_waiting);
 	stream.preparing = 1;
+	stream.pt_lean_prepared = 0;
+	stream.pt_wait_lattice_frames = 0;
+	stream.prepare_skipped = 0;
+	prepass.pt_wait_lattice = 0;
+	material.pt_wait_lattice = 0;
 	pt_linear.prepare_variant = 0;
 	stream.lt_prepared = 0;
 	prepass.prev_world_camera_valid = 0;
@@ -13384,9 +13538,15 @@ static uint32_t stream_prepared(void *context)
 	{
 		uint64_t made_pipelines = xgpu_vulkan_pipeline_count() - stream.prepare_pipelines;
 
-		host_logf(HOST_LOG_INFO, "vulkan: map preparation made %llu pipelines (%llu total)",
-			(unsigned long long)made_pipelines,
-			(unsigned long long)xgpu_vulkan_pipeline_count());
+		if (stream.prepare_skipped > 0)
+			host_logf(HOST_LOG_INFO, "vulkan: map preparation made %llu pipelines (%llu total) (skipped %llu non-PT pipelines)",
+				(unsigned long long)made_pipelines,
+				(unsigned long long)xgpu_vulkan_pipeline_count(),
+				(unsigned long long)stream.prepare_skipped);
+		else
+			host_logf(HOST_LOG_INFO, "vulkan: map preparation made %llu pipelines (%llu total)",
+				(unsigned long long)made_pipelines,
+				(unsigned long long)xgpu_vulkan_pipeline_count());
 		stream.preparing = 0;
 		stream.prepared = 1;
 		xgpu_vulkan_pipelines_in_play(1);
