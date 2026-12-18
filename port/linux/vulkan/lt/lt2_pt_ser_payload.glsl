@@ -1,17 +1,33 @@
-// Shared 36-byte payload for the true multi-stage NVIDIA Hardware SER bounce pipeline:
+// Shared 56-byte payload for the true 2-bounce multi-stage NVIDIA Hardware SER pipeline:
 //   lt2_pt_ser_bounce.rgen -> lt2_pt_ser_anyhit.rahit / lt2_pt_ser_bsp.rchit / lt2_pt_ser_model.rchit
 #ifndef LT2_PT_SER_PAYLOAD_GLSL
 #define LT2_PT_SER_PAYLOAD_GLSL
+
+// Confirmed free bit in own.seed.w (bits 0..24 WF_FLAG_*, bits 25..27 PT_FLAG_*):
+#define SER_OWN_FLAG_BOUNCE2       (1u << 28u)
+
+// ser_flags bit layout:
+//   bits  0..5  : bounce-2 control flags
+//   bits 16..31 : packed oct16 hit-1 geometric face normal (when B2_DEFER_INIT or B2_SHARC_ACC)
+#define SER_PAY_FLAG_BOUNCE2_NEXT  (1u << 0u) // b1 rchit -> rgen: trace Hardware SER bounce-2 ray
+#define SER_PAY_FLAG_IS_BOUNCE2    (1u << 1u) // rgen -> b2 rchit: this invocation is bounce 2
+#define SER_PAY_FLAG_B2_GLOSSY     (1u << 2u) // bounce-2 ray sampled from glossy GGX lobe (else diffuse)
+#define SER_PAY_FLAG_B2_DELTA      (1u << 3u) // bounce-2 ray is mirror/delta glossy
+#define SER_PAY_FLAG_B2_DEFER_INIT (1u << 4u) // b1 deferred GI/Spec init write to rgen after bounce 2
+#define SER_PAY_FLAG_B2_SHARC_ACC  (1u << 5u) // rgen accumulates hit1_sharc + b2_diffuse into SHaRC
 
 struct SerPayload
 {
     uint ray_idx;
     uint packed_flags;
     uint seed_h;
-    uvec3 wt_th;       // packHalf2x16(weight.rg), packHalf2x16(weight.b, through.r), packHalf2x16(through.gb)
+    uvec3 wt_th;       // packHalf2x16(a.rg), packHalf2x16(a.b, b.r), packHalf2x16(b.gb)
     float cone_x;
     float cone_y;
-    float nearest_glass;
+    float nearest_glass; // anyhit out during trace; b1->rgen rgb9e5 sharc_rad1 when DEFER_INIT/SHARC_ACC
+    uint ser_flags;      // SER_PAY_FLAG_* in [0..15], optional oct16 hit-1 face normal in [16..31]
+    vec3 b2_origin;      // b1->rgen bounce-2 origin; b2->rgen hit2_rad * h2_through when DEFER/SHARC
+    uint b2_dir_oct;     // b1->rgen octahedral snorm16x2 bounce-2 direction
 };
 
 uvec3 ser_pack_wt_th(vec3 weight, vec3 through)

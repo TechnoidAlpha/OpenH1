@@ -306,7 +306,8 @@ static struct
 	int wavefront, wavefront_logged, sharc_on, sharc_valid, restir_gi_on, restir_gi_explicit, gi_valid,
 		restir_spec_on, restir_spec_explicit, spec_valid,
 		light_cdf_on, ray_sort_on, rough_spec_fold_on, unified_di_on, fused_resolve_on,
-		checker_di_on, rr_checker_di_on, quad_di_on, clean_guides_on, lamp_grid_valid, lamp_grid_slice;
+		checker_di_on, rr_checker_di_on, quad_di_on, clean_guides_on, ser_bounce2_on,
+		lamp_grid_valid, lamp_grid_slice;
 	uint32_t spec_max_m;
 	int lamp_grid_c0_valid, lamp_grid_c0_building, lamp_grid_c0_slice, lamp_grid_c0_slot, lamp_grid_fast;
 	int sharc_adapt_frames;
@@ -501,6 +502,7 @@ int xgpu_vulkan_pt_on(void)
 			const char *rr_checker_di = getenv("HALO_PT_RR_CHECKER_DI");
 			const char *quad_di = getenv("HALO_PT_QUAD_DI");
 			const char *clean_guides = getenv("HALO_PT_RR_CLEAN_GUIDES");
+			const char *ser_bounce2 = getenv("HALO_PT_SER_BOUNCE2");
 			pt.fused_resolve_on = pt.wavefront && !(fused_resolve && !strcmp(fused_resolve, "0"));
 			pt.checker_di_on = pt.wavefront && pt.unified_di_on &&
 				!(checker_di && !strcmp(checker_di, "0"));
@@ -517,6 +519,7 @@ int xgpu_vulkan_pt_on(void)
 			 *    1 = force on, 0 = off. */
 			pt.quad_di_on = (!quad_di || !*quad_di) ? -1 : (strcmp(quad_di, "0") != 0 ? 1 : 0);
 			pt.clean_guides_on = !(clean_guides && !strcmp(clean_guides, "0"));
+			pt.ser_bounce2_on = pt.wavefront && !(ser_bounce2 && !strcmp(ser_bounce2, "0"));
 			pt.spec_max_m = (uint32_t)pt_count("HALO_PT_SPEC_MAX_M", 12, 1, 30);
 		}
 		if (!pt.ray_sort_on)
@@ -3264,6 +3267,7 @@ void xgpu_vulkan_lt2_upscaler_seen(void)
 }
 
 #define SER_HIT_MESHES 4096u
+#define SER_OWN_FLAG_BOUNCE2 (1u << 28u)
 
 static int lt2_ser_ensure(void)
 {
@@ -3419,8 +3423,8 @@ static int lt2_ser_ensure(void)
 	}
 	memcpy(ind_mapped, init_cmd, sizeof(init_cmd));
 	lt2.ser_ready = 1;
-	host_logf(HOST_LOG_INFO, "vulkan: lt2: Multi-stage Hardware SER pipeline active (rgen+rahit+bsp/model.rchit, hit stride %u)",
-		hit_stride);
+	host_logf(HOST_LOG_INFO, "vulkan: lt2: Multi-stage Hardware SER pipeline active (rgen+rahit+bsp/model.rchit, hit stride %u, 2-bounce GI %s)",
+		hit_stride, pt.ser_bounce2_on ? "on" : "off");
 	return 1;
 #else
 	return 0;
@@ -5404,7 +5408,10 @@ static int pt_wavefront_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_
 			}
 			if (use_ser)
 			{
-				if (!lt2_dispatch_ser_bounce(frame, slot_counts, &wf, sizeof(wf)))
+				struct pt_wf_args wf_ser = wf;
+				if (pt.ser_bounce2_on)
+					wf_ser.seed[3] |= SER_OWN_FLAG_BOUNCE2;
+				if (!lt2_dispatch_ser_bounce(frame, slot_counts, &wf_ser, sizeof(wf_ser)))
 					return 0;
 			}
 			else
