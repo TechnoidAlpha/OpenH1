@@ -191,19 +191,18 @@ bool wf_sharc_bounce(vec3 p, vec3 jittered, vec3 face, bool refresh, bool diffus
     uvec3 key = sharc_hash_key(jittered, face, eye);
     bool stable;
     if (sharc_query_key(key, SHARC_MIN_SAMPLES, 255u, radiance, stable))
-        return !refresh || (stable && lt2_lights_at(p).y == 0u);
+        return !refresh || stable;
 
     if (!diffuse || refresh)
         return false;
 
     // Accumulation uses the unjittered hit. At a cell edge, retry that exact
     // cell before falling back to a coarser LOD from a previous camera pose.
-    // Limit this path to fresh samples in a static light grid cell.
     uvec3 center = sharc_hash_key(p, face, eye);
     if (any(notEqual(key.xy, center.xy)))
     {
         if (sharc_query_key(center, 8u, 4u, radiance, stable))
-            return lt2_lights_at(p).y == 0u;
+            return true;
         return false;
     }
     return allow_coarse && sharc_query_key(sharc_hash_key_lod(jittered, face, eye, 1),

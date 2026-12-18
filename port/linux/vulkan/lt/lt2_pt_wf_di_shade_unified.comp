@@ -231,6 +231,13 @@ void main()
                         }
 
                         // Tap 1: wider radius [2.5..9.0] px (LDS-first when in-tile, VRAM fallback for zero tile seams).
+                        // Wave 27: Converged static world pixels (M0 >= 12) run 1-tap unbiased Bitterli pairwise MIS
+                        // (LDS tap already found on even frames, wider tap on odd frames or if Tap 0 missed) to halve
+                        // spatial GGX/lamp re-evaluations on lamp-dense interiors without introducing tile seams.
+                        bool want_tap1 = (n_valid == 0) || !(v.owner == 0u && M0 >= 12u) || (((own.seed.x ^ uint(pixel.x + pixel.y)) & 1u) != 0u);
+                        if (want_tap1 && n_valid > 0 && v.owner == 0u && M0 >= 12u)
+                            n_valid = 0;
+                        if (want_tap1)
                         {
                             float angle = wf_random(h) * (2.0 * LT2_BAKE_PI);
                             float radius = 2.5 + 6.5 * sqrt(wf_random(h));

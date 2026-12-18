@@ -1141,17 +1141,20 @@ void sec_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_weigh
     float fresnel_peak = max(sec_fresnel.r, max(sec_fresnel.g, sec_fresnel.b));
     vec3 spec_thru_est = vec3(pw_h) * vec3(rt_h) * sec_fresnel;
     float spec_thru_peak = max(spec_thru_est.r, max(spec_thru_est.g, spec_thru_est.b));
-    bool smooth_spec_b2 = spec_mb_on && glossy_surface && v.roughness < 0.25 &&
-        fresnel_peak >= 0.035 && spec_thru_peak >= 0.012;
+    // Wave 27: Route smooth glossy 2nd bounces (<0.22) strictly through coherent Hardware SER
+    // Phase 2 (hObj2) and terminate medium/satin bounces (>=0.22) cleanly into Fast-Reacting SHaRC
+    // instead of tracing incoherent inline rayQueryEXT + full PBR inside .rchit.
+    bool smooth_spec_b2 = spec_mb_on && glossy_surface && v.roughness < 0.22 &&
+        fresnel_peak >= 0.04 && spec_thru_peak >= 0.022;
 
-    bool is_glossy_conductor = f0_peak >= 0.20 && v.roughness < 0.45;
+    bool is_glossy_conductor = f0_peak >= 0.20 && v.roughness < (spec_mb_on ? 0.22 : 0.45);
     if ((specular_path && is_glossy_conductor) || smooth_spec_b2)
         sharc_eligible = false;
 
     vec3 origin = v.p + v.face * wf_lift(v.p);
     vec3 diffuse, specular;
     uint winner;
-    bool want_glossy_b2 = !is_bounce2 &&
+    bool want_glossy_b2 = !spec_mb_on && !is_bounce2 &&
         ((specular_path && !sharc_eligible && v.roughness < 0.45 &&
           any(greaterThan(max(orig_f0, orig_f90), vec3(0.05)))) ||
          (is_glossy_conductor && (specular_path || hit_t < 12.0))) &&

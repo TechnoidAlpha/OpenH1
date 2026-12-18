@@ -169,7 +169,7 @@ bool wf_sharc_bounce(vec3 p, vec3 jittered, vec3 face, bool refresh, bool diffus
     uvec3 key = sharc_hash_key(jittered, face, eye);
     bool stable;
     if (sharc_query_key(key, SHARC_MIN_SAMPLES, 255u, radiance, stable))
-        return !refresh || (stable && lt2_lights_at(p).y == 0u);
+        return !refresh || stable;
 
     if (!diffuse || refresh)
         return false;
@@ -178,7 +178,7 @@ bool wf_sharc_bounce(vec3 p, vec3 jittered, vec3 face, bool refresh, bool diffus
     if (any(notEqual(key.xy, center.xy)))
     {
         if (sharc_query_key(center, 8u, 4u, radiance, stable))
-            return lt2_lights_at(p).y == 0u;
+            return true;
         return false;
     }
     return allow_coarse && sharc_query_key(sharc_hash_key_lod(jittered, face, eye, 1),
@@ -669,7 +669,9 @@ void main()
                 vec3 hit_p = origin + dir * hit_t;
                 float cell_sz = sharc_cell_size(hit_p, pass.camera[0].xyz);
                 float wide = cone.x + cone.y * hit_t;
-                if (hit_t > cell_sz && wide >= cell_sz && lt2_lights_at(hit_p).y == 0u)
+                // Wave 27: Fast-Reacting SHaRC (Wave 22C) adapts to dynamic lights natively;
+                // do not block glossy SHaRC in cells with stationary device lights (e.g. c40 doors).
+                if (hit_t > 0.75 * cell_sz && wide >= cell_sz)
                 {
                     uint mat_word = table.words[table.words[record + 2u] + (prim >> 1u)];
                     mat_id = (mat_word >> ((prim & 1u) << 4u)) & 0xFFFFu;
@@ -677,7 +679,7 @@ void main()
                     uint ev_at = HIT_EVALS + mat_id * 32u;
                     uint ev_bits = table.words[ev_at + 1u];
                     uint ev_class = ev_bits & 15u;
-                    bool wide_blur = wide >= 1.5 * cell_sz;
+                    bool wide_blur = wide >= 1.25 * cell_sz;
                     bool allow_wide_refl = wide_blur;
                     uint mat_pbr_flags = mat_id < LT2_MATERIALS_MOST ? LT2_PBR_WORD(mat_id, 1u) : 0u;
                     bool is_foliage_mat = (mat_pbr_flags & LT2_PBR_FLAG_FOLIAGE) != 0u;
@@ -915,10 +917,10 @@ void main()
                     {
                         vec3 hit2_p = b2_origin + b2_dir * hit2_t;
                         bool b2_sharc_ok = !b2_glossy;
-                        if (b2_glossy && lt2_lights_at(hit2_p).y == 0u)
+                        if (b2_glossy)
                         {
                             float cell2 = sharc_cell_size(hit2_p, pass.camera[0].xyz);
-                            if (hit2_t > cell2 && (b2_cone.x + b2_cone.y * hit2_t) >= cell2)
+                            if (hit2_t > 0.75 * cell2 && (b2_cone.x + b2_cone.y * hit2_t) >= cell2)
                             {
                                 uint m2w = table.words[table.words[rec2 + 2u] + (prim2 >> 1u)];
                                 uint m2 = (m2w >> ((prim2 & 1u) << 4u)) & 0xFFFFu;

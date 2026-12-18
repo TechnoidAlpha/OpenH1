@@ -189,7 +189,8 @@ void main()
                     uvec4 n_sn[2];
                     float n_rn_r[2];
                     uvec2 n_res[2];
-                    for (int tap = 0; tap < 2; ++tap)
+                    int spatial_taps = (v.owner == 0u && M0 >= 12u) ? 1 : 2;
+                    for (int tap = 0; tap < spatial_taps; ++tap)
                     {
                         uint rbits = wf_next(h);
                         int dx = int(rbits & 7u) - 3;
