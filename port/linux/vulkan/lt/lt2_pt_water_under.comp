@@ -84,6 +84,164 @@ vec3 water_sky_horizon_srgb(vec3 view_dir)
     return pow(water_sky_horizon_linear(view_dir), vec3(1.0 / 2.2));
 }
 
+// Smooth depth-gated atmospheric horizon extinction matching lt2_reflect_water*.comp.
+float water_horizon_ext_eval(float t_water, float ndv_water, float open_gate)
+{
+    float far_ext = smoothstep(115.0, 260.0, t_water);
+    float dist_ext = smoothstep(75.0, 210.0, t_water) * (1.0 - smoothstep(0.015, 0.14, ndv_water));
+    float graz_ext = (1.0 - smoothstep(0.005, 0.042, ndv_water)) * smoothstep(45.0, 120.0, t_water);
+    float h = clamp(max(far_ext, max(dist_ext, graz_ext)), 0.0, 1.0) * open_gate;
+    return h * h * (3.0 - 2.0 * h);
+}
+
+// Heal 1-pixel tilted distant ocean horizon edge pixels where Halo's water opacity /
+// fog_beyond_world pre-passes (_vertex_shader_transparent_water_opacity + depth_range [1-2^-24, 1])
+// rasterized and darkened an open-sky border pixel that glass_layer_draw
+// (_vertex_shader_transparent_water_reflection + LESSEQUAL depth test) missed, leaving
+// LT2_WATER_LAYER == 0u sandwiched between horizon-extinguished ocean and open sky.
+void water_horizon_seam_heal(ivec2 spx, vec2 jitter_ndc, ivec2 screen_size, ivec2 inputs_size,
+    bool have_refract_src)
+{
+    // Require pure open sky in LT2_IMAGE_FULL_INPUTS at spx (2x2 footprint when render-res /
+    // jittered so foreground silhouettes such as Pelican frames, weapons, or distant islands
+    // are never touched).
+    vec2 jitter_px = 0.5 * jitter_ndc * vec2(inputs_size);
+    vec2 inputs_f = (vec2(spx) + 0.5) * vec2(inputs_size) / vec2(max(screen_size, ivec2(1))) + jitter_px;
+    if (inputs_size == screen_size && jitter_ndc == vec2(0.0))
+    {
+        if (texelFetch(lt2_uint[LT2_IMAGE_FULL_INPUTS], clamp(spx, ivec2(0), inputs_size - 1), 0).z != 0u)
+            return;
+    }
+    else
+    {
+        ivec2 base = clamp(ivec2(floor(inputs_f - 0.5)), ivec2(0), max(inputs_size - 2, ivec2(0)));
+        for (int dy = 0; dy < 2; ++dy)
+            for (int dx = 0; dx < 2; ++dx)
+                if (texelFetch(lt2_uint[LT2_IMAGE_FULL_INPUTS],
+                    clamp(base + ivec2(dx, dy), ivec2(0), inputs_size - 1), 0).z != 0u)
+                    return;
+    }
+
+    ivec2 r_min = own.rectangle.xy;
+    ivec2 r_max = own.rectangle.zw - ivec2(1);
+    vec3 eye = pass.camera[0].xyz;
+
+    // Scan 8-connected immediate neighbors in LT2_WATER_LAYER for far open-ocean horizon water
+    // (works at arbitrary tilted camera roll angles).
+    int w_nbrs = 0;
+    vec3 best_p = vec3(0.0);
+    float best_t = 0.0;
+    ivec2 w_dir = ivec2(0);
+    for (int dy = -1; dy <= 1; ++dy)
+    {
+        for (int dx = -1; dx <= 1; ++dx)
+        {
+            if (dx == 0 && dy == 0)
+                continue;
+            ivec2 np = clamp(spx + ivec2(dx, dy), r_min, r_max);
+            uvec4 nw = texelFetch(lt2_uint[LT2_WATER_LAYER], np, 0);
+            if (nw.x == 0u && nw.y == 0u && nw.z == 0u)
+                continue;
+            vec3 pw = uintBitsToFloat(nw.xyz);
+            if (any(isnan(pw)) || any(isinf(pw)))
+                continue;
+            float tw = length(pw - eye);
+            if (tw > best_t)
+            {
+                best_t = tw;
+                best_p = pw;
+            }
+            w_dir += ivec2(dx, dy);
+            w_nbrs++;
+        }
+    }
+    if (w_nbrs == 0 || best_t <= 65.0 || eye.z < best_p.z)
+        return;
+
+    vec3 vdir = (best_p - eye) / best_t;
+    float ndv = abs(vdir.z);
+    float nbr_hex = water_horizon_ext_eval(best_t, ndv, 1.0);
+    if (nbr_hex <= 0.05)
+        return;
+
+    vec4 scr = texelFetch(lt2_float[LT2_WATER_UNDER_SCREEN], spx, 0);
+    if (any(isnan(scr.rgb)) || any(isinf(scr.rgb)))
+        return;
+    bool is_pt_linear = (own.flags.x & 0xFF) != 0;
+    vec3 scr_lin = is_pt_linear ? max(scr.rgb, vec3(0.0)) : pow(max(scr.rgb, vec3(0.0)), vec3(2.2));
+    float scr_lum = lt2_luminance(scr_lin);
+
+    vec3 sky_h_lin = water_sky_horizon_linear(vdir);
+    float sky_h_lum = lt2_luminance(sky_h_lin);
+
+    // Sample the open-sky reference pixel 2px away from the water side (guaranteed outside the
+    // 1px water edge and never written by another thread; prefers immutable LT2_WATER_REFRACT_SRC).
+    // Genuine dark skybox scenery (cruisers/mountains) is also dark 2px into the sky side, whereas
+    // a 1px darkened water-prepass edge pixel is sandwiched between horizon ocean and bright sky.
+    ivec2 away = ivec2(
+        w_dir.x > 0 ? -1 : (w_dir.x < 0 ? 1 : 0),
+        w_dir.y > 0 ? -1 : (w_dir.y < 0 ? 1 : 0));
+    bool isolated_hole = (away == ivec2(0));
+    bool have_sky_ref = false;
+    vec3 sky_ref_lin = sky_h_lin;
+    float sky_ref_lum = sky_h_lum;
+    float sky_ref_alpha = scr.a;
+    if (!isolated_hole)
+    {
+        ivec2 sky_px = clamp(spx + away * 2, r_min, r_max);
+        if (sky_px == spx)
+            sky_px = clamp(spx + away, r_min, r_max);
+        if (sky_px != spx)
+        {
+            uvec4 sw = texelFetch(lt2_uint[LT2_WATER_LAYER], sky_px, 0);
+            if (sw.x == 0u && sw.y == 0u && sw.z == 0u)
+            {
+                vec2 sky_in_f = (vec2(sky_px) + 0.5) * vec2(inputs_size) / vec2(max(screen_size, ivec2(1))) + jitter_px;
+                ivec2 sky_at = (inputs_size == screen_size && jitter_ndc == vec2(0.0)) ? sky_px :
+                    clamp(ivec2(floor(sky_in_f)), ivec2(0), inputs_size - 1);
+                if (texelFetch(lt2_uint[LT2_IMAGE_FULL_INPUTS], sky_at, 0).z == 0u)
+                {
+                    vec4 ref_raw = have_refract_src
+                        ? texelFetch(lt2_float[LT2_WATER_REFRACT_SRC], sky_px, 0)
+                        : texelFetch(lt2_float[LT2_WATER_UNDER_SCREEN], sky_px, 0);
+                    if (!any(isnan(ref_raw.rgb)) && !any(isinf(ref_raw.rgb)))
+                    {
+                        sky_ref_lin = is_pt_linear
+                            ? max(ref_raw.rgb, vec3(0.0))
+                            : pow(max(ref_raw.rgb, vec3(0.0)), vec3(2.2));
+                        sky_ref_lum = lt2_luminance(sky_ref_lin);
+                        sky_ref_alpha = ref_raw.a;
+                        have_sky_ref = true;
+                    }
+                }
+            }
+        }
+    }
+
+    float ref_lum = have_sky_ref ? min(sky_ref_lum, sky_h_lum) : sky_h_lum;
+    bool alpha_marked = have_sky_ref && (abs(scr.a - sky_ref_alpha) > 0.05) &&
+        (ref_lum > 1.0e-4) && (scr_lum < ref_lum * 0.98);
+    bool darkened_seam = (ref_lum > 1.0e-4) && (scr_lum < ref_lum * 0.92);
+    if (!alpha_marked && !isolated_hole && !darkened_seam)
+        return;
+
+    vec3 target_lin = have_sky_ref ? mix(sky_h_lin, sky_ref_lin, 0.5) : sky_h_lin;
+    float dark_w = (ref_lum > 1.0e-4) ? (1.0 - smoothstep(0.75, 0.92, scr_lum / ref_lum)) : 0.0;
+    float heal_w = (alpha_marked || isolated_hole) ? 1.0 : dark_w;
+    heal_w = clamp(heal_w * smoothstep(0.05, 0.35, nbr_hex), 0.0, 1.0);
+    if (heal_w <= 1.0e-4)
+        return;
+
+    vec3 out_lin = mix(scr_lin, target_lin, heal_w);
+    out_lin = vec3(
+        (isnan(out_lin.r) || isinf(out_lin.r)) ? 0.0 : clamp(out_lin.r, 0.0, 512.0),
+        (isnan(out_lin.g) || isinf(out_lin.g)) ? 0.0 : clamp(out_lin.g, 0.0, 512.0),
+        (isnan(out_lin.b) || isinf(out_lin.b)) ? 0.0 : clamp(out_lin.b, 0.0, 512.0));
+    vec3 out_col = is_pt_linear ? out_lin : pow(max(out_lin, vec3(0.0)), vec3(1.0 / 2.2));
+    float out_alpha = scr.a * (1.0 - heal_w);
+    imageStore(lt2_float_out[LT2_WATER_UNDER_SCREEN], spx, vec4(out_col, out_alpha));
+}
+
 // Zenith sky irradiance (E / pi) from the sky map's SH harmonics row.
 vec3 water_sky_zenith()
 {
@@ -203,7 +361,17 @@ void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
         // Zero RT rays; only activates within ~1.2 m vertically and ~2.6 wu horizontally of
         // real water in LT2_WATER_LAYER so indoor floors are never falsely affected.
         uvec4 in_w = texelFetch(lt2_uint[LT2_IMAGE_FULL_INPUTS], at, 0);
-        if (in_w.z == 0u || lt2_first_person(in_w.w))
+        if (in_w.z == 0u)
+        {
+            if (water_sky_available())
+            {
+                for (int sy = first.y; sy < last.y; ++sy)
+                    for (int sx = first.x; sx < last.x; ++sx)
+                        water_horizon_seam_heal(ivec2(sx, sy), jitter_ndc, screen_size, inputs_size, have_refract_src);
+            }
+            return;
+        }
+        if (lt2_first_person(in_w.w))
             return;
         float t_surf = uintBitsToFloat(in_w.z);
         if (!(t_surf > 0.05 && t_surf < 48.0))
@@ -533,13 +701,7 @@ void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
     float open_gate = deep_open ? 1.0 : smoothstep(0.6, 2.5, open_depth);
     float horizon_ext = 0.0;
     if (open_gate > 1.0e-4 && eye.z >= p_water.z && water_sky_available())
-    {
-        float far_ext = smoothstep(115.0, 260.0, t_water);
-        float dist_ext = smoothstep(75.0, 210.0, t_water) * (1.0 - smoothstep(0.015, 0.14, ndv_water));
-        float graz_ext = (1.0 - smoothstep(0.005, 0.042, ndv_water)) * smoothstep(45.0, 120.0, t_water);
-        horizon_ext = clamp(max(far_ext, max(dist_ext, graz_ext)), 0.0, 1.0) * open_gate;
-        horizon_ext = horizon_ext * horizon_ext * (3.0 - 2.0 * horizon_ext);
-    }
+        horizon_ext = water_horizon_ext_eval(t_water, ndv_water, open_gate);
     float horizon_fade = (1.0 - smoothstep(35.0, 105.0, t_water)) * smoothstep(0.02, 0.095, ndv_water);
     float submerge_w = depth_fade * center_front_w * (1.0 - front_frac * 0.75) * horizon_fade;
     float wet_w = (deep_open ? 0.0 : smoothstep(-0.05, 0.03, travel_dist)) * center_front_w;
