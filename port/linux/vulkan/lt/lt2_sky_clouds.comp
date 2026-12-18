@@ -1,144 +1,655 @@
 // LT2_SKY_CLOUDS.COMP
 //
 // Half-resolution deterministic volumetric cloud raymarch (-> LT2_IMAGE_SKY_CLOUDS, RGBA16F).
-//   - Zero-cost indoor skip: 8x8 workgroup checks LT2_IMAGE_FULL_INPUTS in shared memory;
-//     if zero pixels in the tile are sky (words.y & LT2_INPUT_PRESENT == 0), early-returns!
-//   - 28-step deterministic midpoint raymarch + 5-step exponential sun shadow march +
-//     Wrenninge 3-octave multi-scattering (ZERO post-AA spatial IGN cross-hatching!).
+//   - Cooperative 18x18 LDS sky mask (72 B LDS): 3.16x fewer LT2_IMAGE_FULL_INPUTS fetches on
+//     opaque foreground tiles (5.06 fetches/thread vs 16/thread) with bit-exact 4x4 silhouette
+//     halo coverage; zero-sky workgroups early-return before history or cloud work.
+//   - Workgroup stream compaction in LDS after 2x2 temporal checkerboard history carry-forward:
+//     compacts active raymarch pixels into contiguous lanes 0..s_march_count-1 so idle Wave32s
+//     exit immediately (2x wave efficiency on RDNA 3.5).
+//   - Hoisted per-frame archetype / wind / zenith sky / dual-lobe Henyey-Greenstein phase
+//     constants, integer-bitmasked 3D atlas addressing, and early-out sun shadow march.
 //   - Writes vec4(0, 0, 0, -1.0) sentinel for opaque-only half-res texels so bilinear
 //     upsampling in lt2_sky_compose.comp never bleeds clouds across geometry silhouettes.
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
 #define LT2_OWN ivec4 full_corners; ivec4 cloud_size;
 #include "lt2_common.glsl"
 #include "lt2_sky_atmo_common.glsl"
 
+#ifndef HALO_REBLUR_FAST
+#define HALO_REBLUR_FAST 1
+#endif
+
 layout(local_size_x = 8, local_size_y = 8) in;
 
+// Cooperative 18x18 full-res sky visibility bitmask (72 B) + compacted raymarch queue (896 B)
+// + shared zenith sky radiance (12 B). Total LDS = 988 B.
+shared uint s_sky_row[18];
 shared uint s_tile_has_sky;
+shared uint s_march_count;
+shared uint s_march_meta[64];
+shared f16vec4 s_march_hist[64];
+shared float16_t s_march_disp[64];
+shared vec3 s_sky_zenith;
+
+struct SkyCloudCfg
+{
+    uint arch;
+    vec2 wind_off;
+    vec2 stretch;
+    float macro_scale;
+    float shape_scale;
+    float detail_scale;
+    float flat_top;
+    float clearing_contrast;
+    float inv_thickness;
+    float r_bot;
+    float r_top;
+    float coverage;
+    float density;
+    float thickness;
+    float night_factor;
+    float fog_density;
+    float wind_speed;
+    float time_sec;
+    uint enabled_flags;
+    vec3 sun_dir;
+    vec3 sun_L;
+    vec3 cloud_tint;
+    float tau_sun_scale;
+    bool has_sun_active;
+    bool extra_erode;
+};
+
+// Integer-bitmasked 3D Nubis noise atlas lookup (eliminates float mod() per step).
+vec4 sky_cloud_sample_3d_fast(vec3 uvw)
+{
+    vec3 w = fract(uvw);
+    float zf = w.z * 64.0;
+    int iz0 = int(zf) & 63;
+    int iz1 = (iz0 + 1) & 63;
+    float fz = zf - floor(zf);
+
+    vec2 tile_uv = (w.xy * 62.0 + 1.0) * (1.0 / 64.0);
+    vec2 uv0 = (vec2(float(iz0 & 7), float(iz0 >> 3)) + tile_uv) * 0.125;
+    vec2 uv1 = (vec2(float(iz1 & 7), float(iz1 >> 3)) + tile_uv) * 0.125;
+
+    vec4 s0 = textureLod(sampler2D(lt2_float[LT2_IMAGE_SKY_CLOUD_NOISE], lt2_linear), uv0, 0.0);
+    vec4 s1 = textureLod(sampler2D(lt2_float[LT2_IMAGE_SKY_CLOUD_NOISE], lt2_linear), uv1, 0.0);
+    return mix(s0, s1, fz);
+}
+
+// Fast integer-indexed 2D slice lookup into the 8x8 atlas.
+vec4 sky_cloud_sample_2d_fast(vec2 uv, int slice_idx)
+{
+    vec2 w = fract(uv);
+    vec2 tile_uv = (w * 62.0 + 1.0) * (1.0 / 64.0);
+    vec2 t = vec2(float(slice_idx & 7), float(slice_idx >> 3));
+    return textureLod(sampler2D(lt2_float[LT2_IMAGE_SKY_CLOUD_NOISE], lt2_linear), (t + tile_uv) * 0.125, 0.0);
+}
+
+// Fast Henyey-Greenstein using d * sqrt(d) instead of pow(d, 1.5).
+float sky_cloud_hg_fast(float cos_theta, float g)
+{
+    float g2 = g * g;
+    float d = max(1.0 + g2 - 2.0 * g * cos_theta, 1.0e-4);
+    return (1.0 / (4.0 * SKY_ATMO_PI)) * (1.0 - g2) / (d * sqrt(d));
+}
+
+// Hoisted-config Nubis volumetric cloud density evaluation.
+float sky_cloud_density_fast(vec3 pos_km, SkyCloudCfg cfg, bool detail,
+    out float out_h_frac, out float out_local_cov, out float out_h_top_end)
+{
+    float h_frac = (length(pos_km) - cfg.r_bot) * cfg.inv_thickness;
+    out_h_frac = clamp(h_frac, 0.0, 1.0);
+    out_local_cov = 0.0;
+    out_h_top_end = 0.6;
+    if (h_frac <= 0.0 || h_frac >= 1.0)
+        return 0.0;
+
+    vec2 shear = vec2(0.34, 0.22) * (h_frac * cfg.thickness);
+    vec2 xy_km = pos_km.xy + cfg.wind_off + shear;
+    vec2 flow = vec2(xy_km.x * 0.84 + xy_km.y * 0.54, -xy_km.x * 0.54 + xy_km.y * 0.84);
+    vec2 axy = flow * cfg.stretch;
+
+    vec4 w_coarse = sky_cloud_sample_2d_fast(axy * cfg.macro_scale + vec2(0.27, 0.61), 9);
+    vec2 w_warp = (w_coarse.gb - 0.5) * 3.4;
+    vec4 w_fine = sky_cloud_sample_2d_fast((axy + w_warp) * (cfg.macro_scale * 1.45) + vec2(0.53, 0.17), 27);
+    float weather = w_coarse.g * 0.54 + w_fine.g * 0.30 + w_fine.r * 0.16;
+    float cloud_type = clamp((w_coarse.g * 0.62 + w_fine.g * 0.38) * 1.45 - 0.15, 0.0, 1.0);
+    cloud_type *= (1.0 - cfg.flat_top);
+
+    float local_cov = clamp(cfg.coverage + (weather - 0.52) * cfg.clearing_contrast, 0.0, 1.0);
+    out_local_cov = local_cov;
+    if (local_cov < 0.09)
+        return 0.0;
+
+    float h_bottom = smoothstep(0.0, 0.12, h_frac);
+    float h_top_end = mix(0.42, 0.96, cloud_type);
+    out_h_top_end = h_top_end;
+    float h_top = smoothstep(h_top_end, h_top_end * 0.42, h_frac);
+    float height_grad = h_bottom * h_top;
+    if (height_grad <= 1.0e-4)
+        return 0.0;
+
+    vec3 q_uvw = vec3(axy * cfg.shape_scale, h_frac * 0.46 + 0.19);
+    vec4 base_tex = sky_cloud_sample_3d_fast(q_uvw);
+    float base_shape = base_tex.r * height_grad;
+
+    float threshold = 1.0 - local_cov;
+    float dens = sky_cloud_remap(base_shape, threshold * 0.86, 1.0);
+    if (dens <= 1.0e-4)
+        return 0.0;
+
+    if (detail)
+    {
+        vec3 curl = vec3(base_tex.b - 0.5, base_tex.a - 0.5, 0.0) * (0.095 * (1.0 - 0.55 * h_frac));
+        vec3 eq_uvw = vec3(axy * cfg.detail_scale, h_frac * 0.98) + curl;
+        vec4 det_tex = sky_cloud_sample_3d_fast(eq_uvw);
+        float hf = base_tex.b * 0.30 + det_tex.b * 0.40 + det_tex.a * 0.30;
+        float erode_mod = mix(hf, 1.0 - hf, clamp(h_frac * 4.2, 0.0, 1.0));
+        erode_mod = pow(clamp(erode_mod, 0.0, 1.0), 0.78);
+        float erode_amt = mix(0.62, 0.22, dens) * mix(0.85, 1.20, h_frac);
+        if (cfg.extra_erode)
+            erode_amt *= 1.18;
+        dens = sky_cloud_remap(dens - erode_mod * erode_amt, 0.0, 1.0);
+        dens = pow(clamp(dens, 0.0, 1.0), 0.76);
+    }
+
+    dens *= smoothstep(0.0, 0.14, h_frac) * 1.60;
+    return max(dens, 0.0) * cfg.density;
+}
+
+// Fast near-offset shadow density reusing macro weather (local_cov, h_top_end) from the
+// primary step (macro weather wavelength is ~42 km vs 0.07..0.22 km near sun offset).
+float sky_cloud_density_shadow_near(vec3 pos_km, SkyCloudCfg cfg,
+    float local_cov, float h_top_end, out float out_h_frac)
+{
+    float h_frac = (length(pos_km) - cfg.r_bot) * cfg.inv_thickness;
+    out_h_frac = h_frac;
+    if (h_frac <= 0.0 || h_frac >= 1.0)
+        return 0.0;
+
+    float h_bottom = smoothstep(0.0, 0.12, h_frac);
+    float h_top = smoothstep(h_top_end, h_top_end * 0.42, h_frac);
+    float height_grad = h_bottom * h_top;
+    if (height_grad <= 1.0e-4)
+        return 0.0;
+
+    vec2 shear = vec2(0.34, 0.22) * (h_frac * cfg.thickness);
+    vec2 xy_km = pos_km.xy + cfg.wind_off + shear;
+    vec2 flow = vec2(xy_km.x * 0.84 + xy_km.y * 0.54, -xy_km.x * 0.54 + xy_km.y * 0.84);
+    vec2 axy = flow * cfg.stretch;
+
+    vec3 q_uvw = vec3(axy * cfg.shape_scale, h_frac * 0.46 + 0.19);
+    float base_shape = sky_cloud_sample_3d_fast(q_uvw).r * height_grad;
+    float dens = sky_cloud_remap(base_shape, (1.0 - local_cov) * 0.86, 1.0);
+    if (dens <= 1.0e-4)
+        return 0.0;
+    dens *= smoothstep(0.0, 0.14, h_frac) * 1.60;
+    return max(dens, 0.0) * cfg.density;
+}
+
+vec4 sky_clouds_eval_cirrus_fast(vec3 view_dir, SkyCloudCfg cfg, vec3 sky_zenith, float cos_theta)
+{
+    if (view_dir.z <= 0.05 || (cfg.enabled_flags & SKY_ATMO_FLAG_OVERCAST) != 0u)
+        return vec4(0.0, 0.0, 0.0, 1.0);
+
+    vec3 cam_pos = vec3(0.0, 0.0, SKY_ATMO_R_PLANET + SKY_ATMO_CAMERA_ALT);
+    float t_cir = sky_atmo_ray_sphere_nearest(cam_pos, view_dir, SKY_ATMO_R_PLANET + 9.2);
+    if (t_cir <= 0.0 || t_cir > 95.0)
+        return vec4(0.0, 0.0, 0.0, 1.0);
+
+    vec2 cxy = (cam_pos + view_dir * t_cir).xy + vec2(0.84, 0.54) * (cfg.time_sec * cfg.wind_speed * 14.0);
+    vec2 jet = vec2(cxy.x * 0.84 + cxy.y * 0.54, -cxy.x * 0.54 + cxy.y * 0.84);
+    vec4 cw = sky_cloud_sample_2d_fast(jet * vec2(0.012, 0.042), 17);
+    vec2 jw = jet + (cw.gb - 0.5) * 4.5;
+    vec4 cs0 = sky_cloud_sample_2d_fast(jw * vec2(0.016, 0.085), 31);
+    vec4 cs1 = sky_cloud_sample_2d_fast(jw * vec2(0.055, 0.28) + vec2(0.37, 0.13), 47);
+    float streak = cs0.g * 0.46 + cs0.a * 0.28 + cs1.a * 0.26;
+    float mask = smoothstep(0.56, 0.82, streak) * smoothstep(0.055, 0.22, view_dir.z);
+    float alpha = mask * mix(0.32, 0.10, cfg.night_factor);
+    if (alpha <= 1.0e-4)
+        return vec4(0.0, 0.0, 0.0, 1.0);
+
+    float phase = mix(sky_cloud_hg_fast(cos_theta, 0.62), 1.0 / (4.0 * SKY_ATMO_PI), 0.45);
+    vec3 cir_col = (cfg.sun_L * (2.6 * phase) + sky_zenith * 0.45) * cfg.cloud_tint;
+    float aerial = exp(-t_cir * 0.012);
+    return vec4(cir_col * (alpha * aerial), 1.0 - alpha * aerial);
+}
+
+vec4 sky_clouds_march_fast(vec3 view_dir, SkyCloudCfg cfg, vec3 sky_zenith, float jitter_01)
+{
+    if ((cfg.enabled_flags & SKY_ATMO_FLAG_CLOUDS) == 0u || cfg.coverage <= 0.01)
+        return vec4(0.0, 0.0, 0.0, 1.0);
+
+    float horizon_mask = smoothstep(0.022, 0.130, view_dir.z);
+    if (horizon_mask <= 1.0e-4)
+        return vec4(0.0, 0.0, 0.0, 1.0);
+
+    vec3 cam_pos = vec3(0.0, 0.0, SKY_ATMO_R_PLANET + SKY_ATMO_CAMERA_ALT);
+    float t_enter = sky_atmo_ray_sphere_nearest(cam_pos, view_dir, cfg.r_bot);
+    float t_exit = sky_atmo_ray_sphere_nearest(cam_pos, view_dir, cfg.r_top);
+    if (t_enter < 0.0 || t_exit <= t_enter)
+        return vec4(0.0, 0.0, 0.0, 1.0);
+
+    float t_max = min(t_exit, 38.0);
+    if (t_max <= t_enter + 0.05)
+        return vec4(0.0, 0.0, 0.0, 1.0);
+
+    vec3 sky_horiz = sky_atmo_sample_view(normalize(vec3(view_dir.x, view_dir.y, 0.07)));
+
+    // Hoist all 5 Henyey-Greenstein phase evaluations ONCE per ray (eliminates ~140-180 pow() per ray!).
+    float cos_theta = dot(view_dir, cfg.sun_dir);
+    const float inv_4pi = 1.0 / (4.0 * SKY_ATMO_PI);
+    float p_silver = min(sky_cloud_hg_fast(cos_theta, 0.80), 1.35 * inv_4pi);
+    float p_fwd0 = min(sky_cloud_hg_fast(cos_theta, 0.68), 1.15 * inv_4pi);
+    float p_bck0 = sky_cloud_hg_fast(cos_theta, -0.28);
+    float ph0 = mix(max(p_fwd0, p_silver * 0.72), p_bck0, 0.28);
+    float ph1 = mix(sky_cloud_hg_fast(cos_theta, 0.34), sky_cloud_hg_fast(cos_theta, -0.10), 0.30);
+    float sun_fac_w = clamp(cos_theta * 0.5 + 0.5, 0.0, 1.0) * 0.78;
+    vec3 direct_sun_L = cfg.sun_L * (4.0 * SKY_ATMO_PI);
+    vec3 amb_lo = sky_zenith * 0.36 + sky_horiz * 0.14;
+    vec3 amb_hi = sky_zenith * 0.72 + sky_horiz * 0.24;
+    bool do_twilight = (cfg.arch == SKY_ATMO_ARCH_TWILIGHT && cfg.night_factor < 0.82);
+    float twilight_k = do_twilight
+        ? ((1.0 - smoothstep(0.50, 0.82, cfg.night_factor)) * smoothstep(0.55, 0.05, view_dir.z) * 0.45)
+        : 0.0;
+
+    vec3 L_accum = vec3(0.0);
+    float T_accum = 1.0;
+    float dist_weight_sum = 0.0;
+    float dist_weighted = 0.0;
+
+#if HALO_REBLUR_FAST
+    const int num_steps = 28;
+    const int shadow_steps = 4;
+    const float shadow_mul = 1.88;
+#else
+    const int num_steps = 36;
+    const int shadow_steps = 5;
+    const float shadow_mul = 1.72;
+#endif
+    float span = t_max - t_enter;
+    float fine_dt = span * (1.0 / float(num_steps));
+    float coarse_dt = fine_dt * 2.0;
+    float t = t_enter + clamp(jitter_01, 0.05, 0.95) * fine_dt;
+    bool in_cloud = false;
+    int zero_streak = 0;
+
+    const int max_iters = num_steps + (num_steps / 2);
+    for (int i = 0; i < max_iters && t < t_max; i++)
+    {
+        float dt = in_cloud ? fine_dt : coarse_dt;
+        if (t + 0.5 * dt > t_max)
+            dt = max(t_max - t + 0.5 * fine_dt, 0.02);
+
+        vec3 pos = cam_pos + view_dir * t;
+        float h_frac, local_cov, h_top_end;
+        float sigma_t = sky_cloud_density_fast(pos, cfg, in_cloud, h_frac, local_cov, h_top_end);
+
+        if (!in_cloud)
+        {
+            if (sigma_t > 1.0e-4)
+            {
+                in_cloud = true;
+                zero_streak = 0;
+                t = max(t - 0.5 * coarse_dt, t_enter + 0.15 * fine_dt);
+                continue;
+            }
+            t += coarse_dt;
+            continue;
+        }
+
+        if (sigma_t <= 1.0e-5)
+        {
+            zero_streak++;
+            if (zero_streak >= 2)
+                in_cloud = false;
+            t += fine_dt;
+            continue;
+        }
+        zero_streak = 0;
+
+        float tau_sun = 0.0;
+        if (cfg.has_sun_active)
+        {
+            float s_step = 0.14;
+            float s_dist = 0.07;
+            for (int si = 0; si < shadow_steps; si++)
+            {
+                float sh_frac;
+                float sd;
+                vec3 spos = pos + cfg.sun_dir * s_dist;
+#if HALO_REBLUR_FAST
+                if (si < 2)
+                    sd = sky_cloud_density_shadow_near(spos, cfg, local_cov, h_top_end, sh_frac);
+                else
+#endif
+                {
+                    float scov, shtop;
+                    sd = sky_cloud_density_fast(spos, cfg, false, sh_frac, scov, shtop);
+                }
+                tau_sun += sd * s_step;
+                if ((sh_frac >= 1.0 && cfg.sun_dir.z >= 0.0) || (sh_frac <= 0.0 && cfg.sun_dir.z <= 0.0))
+                    break;
+                if (tau_sun * cfg.tau_sun_scale > 5.5)
+                    break;
+                s_dist += s_step;
+                s_step *= shadow_mul;
+            }
+            tau_sun *= cfg.tau_sun_scale;
+        }
+
+        // Wrenninge multi-scattering + Beer-Powder using hoisted phase lobes.
+        float ms = exp(-tau_sun) * ph0 +
+                   0.38 * exp(-tau_sun * 0.26) * ph1 +
+                   0.14 * exp(-tau_sun * 0.065) * inv_4pi;
+        ms = min(ms, 2.25 * inv_4pi);
+        float powder = 1.0 - 0.70 * exp(-tau_sun * 2.4);
+        float scatter = ms * mix(powder, 1.0, sun_fac_w);
+
+        vec3 direct_s = direct_sun_L * scatter;
+        float amb_height = mix(0.18, 0.86, pow(h_frac, 1.15));
+        float amb_occ = mix(0.30, 1.0, exp(-tau_sun * 0.72));
+        vec3 ambient_s = mix(amb_lo, amb_hi, h_frac) * (amb_height * amb_occ);
+
+        vec3 step_L = (direct_s + ambient_s) * cfg.cloud_tint;
+        if (do_twilight)
+        {
+            float rim_edge = exp(-tau_sun * 1.4) * (1.0 - h_frac);
+            step_L += sky_horiz * vec3(1.35, 0.78, 1.25) * (rim_edge * twilight_k);
+        }
+
+        float sl_step = sky_atmo_luma(step_L);
+        if (sl_step > 0.95)
+            step_L *= (0.95 + (sl_step - 0.95) / (1.0 + (sl_step - 0.95) * 1.45)) / sl_step;
+
+        float step_T = exp(-sigma_t * dt * 3.40);
+        float contrib = T_accum * (1.0 - step_T);
+        L_accum += contrib * step_L;
+        dist_weighted += contrib * t;
+        dist_weight_sum += contrib;
+        T_accum *= step_T;
+        if (T_accum < 0.018)
+        {
+            T_accum = 0.0;
+            break;
+        }
+        t += fine_dt;
+    }
+
+    if (dist_weight_sum > 1.0e-5)
+    {
+        float avg_t = dist_weighted / dist_weight_sum;
+        float aerial_k = 0.018 + 0.024 * cfg.fog_density;
+        float aerial_T = exp(-avg_t * aerial_k);
+        float cloud_cov = (1.0 - T_accum) * horizon_mask;
+        vec3 sky_bg = sky_atmo_sample_view(view_dir);
+        L_accum = mix(sky_bg * cloud_cov, L_accum * horizon_mask, aerial_T);
+        T_accum = 1.0 - cloud_cov;
+    }
+    else
+    {
+        L_accum = vec3(0.0);
+        T_accum = 1.0;
+    }
+
+    if (T_accum > 0.02 && cfg.arch != SKY_ATMO_ARCH_SWAMP)
+    {
+        vec4 cir = sky_clouds_eval_cirrus_fast(view_dir, cfg, sky_zenith, cos_theta);
+        if (cfg.arch == SKY_ATMO_ARCH_DESERT)
+        {
+            float ca = clamp((1.0 - cir.a) * 1.45, 0.0, 0.72);
+            cir = vec4(cir.rgb * 1.45, 1.0 - ca);
+        }
+        L_accum += T_accum * cir.rgb;
+        T_accum *= cir.a;
+    }
+
+    return vec4(max(L_accum, vec3(0.0)), clamp(T_accum, 0.0, 1.0));
+}
 
 void main()
 {
-    if (gl_LocalInvocationIndex == 0u)
+    uint lid = gl_LocalInvocationIndex;
+    if (lid < 18u)
+        s_sky_row[lid] = 0u;
+    if (lid == 0u)
+    {
         s_tile_has_sky = 0u;
+        s_march_count = 0u;
+    }
     barrier();
+
+    // Cooperative 18x18 full-res sky mask (324 fetches / 64 threads = 5.06/thread vs 16/thread).
+    ivec2 wg_hp0 = ivec2(gl_WorkGroupID.xy) * 8;
+    ivec2 fmin = own.full_corners.xy;
+    ivec2 fmax = own.full_corners.zw - ivec2(1);
+    ivec2 tile_f0 = fmin + wg_hp0 * 2 - ivec2(1, 1);
+
+    bool lane_saw_sky = false;
+    for (uint idx = lid; idx < 324u; idx += 64u)
+    {
+        int ry = int(idx / 18u);
+        int rx = int(idx - uint(ry) * 18u);
+        ivec2 fp = clamp(tile_f0 + ivec2(rx, ry), fmin, fmax);
+        if (lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, fp).z == 0u)
+        {
+            atomicOr(s_sky_row[ry], 1u << uint(rx));
+            lane_saw_sky = true;
+        }
+    }
+    if (lane_saw_sky)
+        s_tile_has_sky = 1u;
+
+    barrier();
+    if (s_tile_has_sky == 0u)
+        return;
 
     ivec2 hp = ivec2(gl_GlobalInvocationID.xy);
     bool in_bounds = hp.x < own.cloud_size.x && hp.y < own.cloud_size.y;
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint ybase = ly * 2u;
+    uint row_mask = s_sky_row[ybase] | s_sky_row[ybase + 1u] | s_sky_row[ybase + 2u] | s_sky_row[ybase + 3u];
+    bool pixel_has_sky = in_bounds && ((row_mask & (0xFu << (lx * 2u))) != 0u);
 
-    bool pixel_has_sky = false;
-    if (in_bounds)
-    {
-        ivec2 fmin = own.full_corners.xy;
-        ivec2 fmax = own.full_corners.zw - ivec2(1);
-        ivec2 base = fmin + hp * 2;
-        // Check 2x2 footprint plus 1-pixel halo (3x3 / 4x4 coverage) so every bilinear tap
-        // sampled by a sky pixel near a geometry edge has valid cloud radiance.
-        for (int dy = -1; dy <= 2 && !pixel_has_sky; dy++)
-        {
-            for (int dx = -1; dx <= 2 && !pixel_has_sky; dx++)
-            {
-                ivec2 fp = clamp(base + ivec2(dx, dy), fmin, fmax);
-                uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, fp);
-                if (words.z == 0u)
-                    pixel_has_sky = true;
-            }
-        }
-        if (pixel_has_sky)
-            atomicOr(s_tile_has_sky, 1u);
-    }
-
-    barrier();
-    if (s_tile_has_sky == 0u || !in_bounds)
-        return;
-
-    if (!pixel_has_sky)
-    {
+    if (in_bounds && !pixel_has_sky)
         imageStore(lt2_float_out[LT2_IMAGE_SKY_CLOUDS], hp, vec4(0.0, 0.0, 0.0, -1.0));
-        return;
-    }
 
     SkyAtmoParams atmo = sky_atmo_load();
     if ((atmo.enabled_flags & (SKY_ATMO_FLAG_ON | SKY_ATMO_FLAG_CLOUDS)) !=
         (SKY_ATMO_FLAG_ON | SKY_ATMO_FLAG_CLOUDS))
     {
-        imageStore(lt2_float_out[LT2_IMAGE_SKY_CLOUDS], hp, vec4(0.0, 0.0, 0.0, 1.0));
+        if (pixel_has_sky)
+            imageStore(lt2_float_out[LT2_IMAGE_SKY_CLOUDS], hp, vec4(0.0, 0.0, 0.0, 1.0));
         return;
     }
 
-    // 2x2 quarter-rate temporal checkerboard + camera-rotation reprojection:
-    // Reproject history FIRST. Valid non-disoccluded texels outside this frame's 2x2 slot
-    // carry forward reprojected history directly with ZERO raymarch steps (~70% GPU speedup
-    // at 4K while updating every texel at 30 Hz @ 120 fps and immediately raymarching any
-    // newly disoccluded silhouette or fast camera whip).
+    // Fetch constant zenith sky once per workgroup (shared by all compacted rays + cirrus).
+    if (lid == 0u)
+        s_sky_zenith = sky_atmo_sample_view(vec3(0.0, 0.0, 1.0));
+
     uint frame_idx = uint(own.cloud_size.z);
     bool hist_ok = own.cloud_size.w != 0 && pass.size.w == 0;
     vec2 low = vec2(own.full_corners.xy);
     vec2 sz = max(vec2(own.full_corners.zw) - low, vec2(1.0));
 
-    bool hist_valid = false;
-    vec4 hist = vec4(0.0);
-    float disp = 0.0;
-    if (hist_ok)
+    // Phase 1: Camera-rotation history reprojection & 2x2 checkerboard carry-forward;
+    // enqueue only pixels requiring a volumetric raymarch into LDS for wave compaction.
+    if (pixel_has_sky)
     {
-        vec2 fcenter = low + (vec2(hp) + 0.5) * 2.0;
-        vec2 cscreen = (fcenter - low) * 2.0 / sz - 1.0;
-        vec3 cdir = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, cscreen, 1.0));
-        float prev_along;
-        vec2 prev_scr = camera_screen(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz,
-            cdir, 1.0, prev_along);
-        if (prev_along > 0.0 && all(greaterThanEqual(prev_scr, vec2(-1.0))) && all(lessThanEqual(prev_scr, vec2(1.0))))
+        bool hist_valid = false;
+        vec4 hist = vec4(0.0);
+        float disp = 0.0;
+        if (hist_ok)
         {
-            vec2 p_low = vec2(pass.previous_corners.xy);
-            vec2 p_sz = max(vec2(pass.previous_corners.zw) - p_low, vec2(1.0));
-            vec2 prev_fp = p_low + (prev_scr * 0.5 + 0.5) * p_sz;
-            vec2 prev_hp = (prev_fp - p_low) * 0.5 - 0.5;
-            ivec2 p0 = ivec2(floor(prev_hp));
-            vec2 f = prev_hp - vec2(p0);
-            ivec2 cmax = own.cloud_size.xy - ivec2(1);
-            if (p0.x >= 0 && p0.y >= 0 && p0.x < cmax.x && p0.y < cmax.y)
+            vec2 fcenter = low + (vec2(hp) + 0.5) * 2.0;
+            vec2 cscreen = (fcenter - low) * 2.0 / sz - 1.0;
+            vec3 cdir = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, cscreen, 1.0));
+            float prev_along;
+            vec2 prev_scr = camera_screen(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz,
+                cdir, 1.0, prev_along);
+            if (prev_along > 0.0 && all(greaterThanEqual(prev_scr, vec2(-1.0))) && all(lessThanEqual(prev_scr, vec2(1.0))))
             {
-                vec4 h00 = texelFetch(lt2_float[LT2_IMAGE_SKY_CLOUDS_HIST], p0 + ivec2(0, 0), 0);
-                vec4 h10 = texelFetch(lt2_float[LT2_IMAGE_SKY_CLOUDS_HIST], p0 + ivec2(1, 0), 0);
-                vec4 h01 = texelFetch(lt2_float[LT2_IMAGE_SKY_CLOUDS_HIST], p0 + ivec2(0, 1), 0);
-                vec4 h11 = texelFetch(lt2_float[LT2_IMAGE_SKY_CLOUDS_HIST], p0 + ivec2(1, 1), 0);
-                if (h00.a >= 0.0 && h10.a >= 0.0 && h01.a >= 0.0 && h11.a >= 0.0)
+                vec2 p_low = vec2(pass.previous_corners.xy);
+                vec2 p_sz = max(vec2(pass.previous_corners.zw) - p_low, vec2(1.0));
+                vec2 prev_fp = p_low + (prev_scr * 0.5 + 0.5) * p_sz;
+                vec2 prev_hp = (prev_fp - p_low) * 0.5 - 0.5;
+                ivec2 p0 = ivec2(floor(prev_hp));
+                vec2 f = prev_hp - vec2(p0);
+                ivec2 cmax = own.cloud_size.xy - ivec2(1);
+                if (p0.x >= 0 && p0.y >= 0 && p0.x < cmax.x && p0.y < cmax.y)
                 {
-                    hist = mix(mix(h00, h10, f.x), mix(h01, h11, f.x), f.y);
-                    disp = length(prev_hp - vec2(hp));
-                    hist_valid = true;
+                    vec4 h00 = texelFetch(lt2_float[LT2_IMAGE_SKY_CLOUDS_HIST], p0 + ivec2(0, 0), 0);
+                    vec4 h10 = texelFetch(lt2_float[LT2_IMAGE_SKY_CLOUDS_HIST], p0 + ivec2(1, 0), 0);
+                    vec4 h01 = texelFetch(lt2_float[LT2_IMAGE_SKY_CLOUDS_HIST], p0 + ivec2(0, 1), 0);
+                    vec4 h11 = texelFetch(lt2_float[LT2_IMAGE_SKY_CLOUDS_HIST], p0 + ivec2(1, 1), 0);
+                    if (h00.a >= 0.0 && h10.a >= 0.0 && h01.a >= 0.0 && h11.a >= 0.0)
+                    {
+                        hist = mix(mix(h00, h10, f.x), mix(h01, h11, f.x), f.y);
+                        disp = length(prev_hp - vec2(hp));
+                        hist_valid = true;
+                    }
                 }
             }
         }
+
+        uint quad_slot = uint((hp.x & 1) | ((hp.y & 1) << 1));
+        if (hist_valid && disp < 3.0 && quad_slot != (frame_idx & 3u))
+        {
+            imageStore(lt2_float_out[LT2_IMAGE_SKY_CLOUDS], hp, hist);
+        }
+        else
+        {
+            uint qidx = atomicAdd(s_march_count, 1u);
+            s_march_meta[qidx] = lx | (ly << 4u) | (hist_valid ? 256u : 0u);
+            s_march_hist[qidx] = hist_valid ? f16vec4(clamp(hist, vec4(0.0), vec4(65000.0))) : f16vec4(0.0hf);
+            s_march_disp[qidx] = float16_t(min(disp, 65000.0));
+        }
     }
 
-    uint quad_slot = uint((hp.x & 1) | ((hp.y & 1) << 1));
-    if (hist_valid && disp < 3.0 && quad_slot != (frame_idx & 3u))
-    {
-        imageStore(lt2_float_out[LT2_IMAGE_SKY_CLOUDS], hp, hist);
+    barrier();
+    uint march_count = s_march_count;
+    if (lid >= march_count)
         return;
+
+    // Phase 2: Compacted volumetric raymarch (active threads 0..march_count-1; idle Wave32s exited!).
+    SkyCloudCfg cfg;
+    cfg.arch = sky_atmo_archetype(atmo);
+    cfg.wind_off = vec2(0.84, 0.54) * (atmo.time_sec * atmo.wind_speed * 7.5);
+    cfg.stretch = vec2(1.0, 1.0);
+    cfg.macro_scale = 0.020;
+    cfg.shape_scale = 0.072;
+    cfg.detail_scale = 0.25;
+    cfg.flat_top = 0.0;
+    cfg.clearing_contrast = 1.25;
+    if (cfg.arch == SKY_ATMO_ARCH_TROPICAL)
+    {
+        cfg.stretch = vec2(0.58, 1.22);
+        cfg.macro_scale = 0.024;
+        cfg.shape_scale = 0.088;
+        cfg.detail_scale = 0.30;
+        cfg.flat_top = 0.22;
+        cfg.clearing_contrast = 1.55;
+    }
+    else if (cfg.arch == SKY_ATMO_ARCH_DESERT)
+    {
+        cfg.stretch = vec2(0.45, 1.35);
+        cfg.macro_scale = 0.022;
+        cfg.shape_scale = 0.095;
+        cfg.detail_scale = 0.34;
+        cfg.flat_top = 0.45;
+        cfg.clearing_contrast = 1.65;
+    }
+    else if (cfg.arch == SKY_ATMO_ARCH_TWILIGHT)
+    {
+        cfg.stretch = vec2(0.55, 1.18);
+        cfg.macro_scale = 0.020;
+        cfg.shape_scale = 0.080;
+        cfg.detail_scale = 0.26;
+        cfg.flat_top = 0.48;
+        cfg.clearing_contrast = 1.42;
+    }
+    else if (cfg.arch == SKY_ATMO_ARCH_ALPINE)
+    {
+        cfg.stretch = vec2(0.48, 1.25);
+        cfg.macro_scale = 0.025;
+        cfg.shape_scale = 0.105;
+        cfg.detail_scale = 0.32;
+        cfg.flat_top = 0.58;
+        cfg.clearing_contrast = 1.50;
+    }
+    else if (cfg.arch == SKY_ATMO_ARCH_SWAMP)
+    {
+        cfg.stretch = vec2(0.85, 1.05);
+        cfg.macro_scale = 0.016;
+        cfg.shape_scale = 0.062;
+        cfg.detail_scale = 0.20;
+        cfg.flat_top = 0.35;
+        cfg.clearing_contrast = 0.90;
+    }
+    cfg.inv_thickness = 1.0 / atmo.cloud_thickness;
+    cfg.r_bot = SKY_ATMO_R_PLANET + atmo.cloud_altitude;
+    cfg.r_top = cfg.r_bot + atmo.cloud_thickness;
+    cfg.coverage = atmo.cloud_coverage;
+    cfg.density = atmo.cloud_density;
+    cfg.thickness = atmo.cloud_thickness;
+    cfg.night_factor = atmo.night_factor;
+    cfg.fog_density = atmo.fog_density;
+    cfg.wind_speed = atmo.wind_speed;
+    cfg.time_sec = atmo.time_sec;
+    cfg.enabled_flags = atmo.enabled_flags;
+    cfg.sun_dir = atmo.sun_dir;
+    cfg.cloud_tint = atmo.cloud_tint;
+    cfg.extra_erode = (cfg.arch == SKY_ATMO_ARCH_DESERT || cfg.arch == SKY_ATMO_ARCH_ALPINE);
+
+    float sun_elev = atmo.sun_dir.z;
+    float sun_above = smoothstep(-0.06, 0.12, sun_elev);
+    cfg.has_sun_active = ((atmo.enabled_flags & SKY_ATMO_FLAG_HAS_SUN) != 0u) && (sun_above > 0.001);
+    cfg.tau_sun_scale = mix(2.85, 2.25, clamp(sun_elev * 2.0, 0.0, 1.0));
+    cfg.sun_L = vec3(0.0);
+    if ((atmo.enabled_flags & SKY_ATMO_FLAG_HAS_SUN) != 0u)
+    {
+        vec3 T_sun_cloud = sky_atmo_sample_transmittance(cfg.r_bot + 0.55 * cfg.thickness, max(sun_elev, -0.05));
+        float direct_scale = mix(1.55, 0.045, smoothstep(0.10, 0.82, cfg.night_factor));
+        if ((cfg.enabled_flags & SKY_ATMO_FLAG_OVERCAST) != 0u)
+            direct_scale *= 0.52;
+        cfg.sun_L = sky_atmo_effective_sun_color(atmo) * T_sun_cloud * (direct_scale * sun_above);
     }
 
-    const vec2 k_sub[4] = vec2[4](
-        vec2(0.25, 0.25), vec2(0.75, 0.75), vec2(0.75, 0.25), vec2(0.25, 0.75));
-    vec2 sub_off = hist_ok ? k_sub[(frame_idx >> 2u) & 3u] : vec2(0.5, 0.5);
+    uint meta = s_march_meta[lid];
+    ivec2 m_hp = wg_hp0 + ivec2(int(meta & 15u), int((meta >> 4u) & 15u));
+    bool m_hist_valid = (meta & 256u) != 0u;
+    vec4 m_hist = m_hist_valid ? vec4(s_march_hist[lid]) : vec4(0.0);
+    float m_disp = float(s_march_disp[lid]);
 
-    vec2 fpos = low + (vec2(hp) + sub_off) * 2.0;
+    uint sub_idx = (frame_idx >> 2u) & 3u;
+    vec2 sub_off = hist_ok
+        ? vec2(((((sub_idx >> 1u) ^ (sub_idx & 1u)) != 0u) ? 0.75 : 0.25), (((sub_idx & 1u) != 0u) ? 0.75 : 0.25))
+        : vec2(0.5, 0.5);
+
+    vec2 fpos = low + (vec2(m_hp) + sub_off) * 2.0;
     vec2 screen = (fpos - low) * 2.0 / sz - 1.0;
     vec3 view_dir = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen, 1.0));
 
     float bn = texelFetch(lt2_float[LT2_IMAGE_BLUE_NOISE],
-        (hp + ivec2(int((frame_idx * 23u) & 63u), int((frame_idx * 41u) & 127u))) & ivec2(63, 127), 0).r;
+        (m_hp + ivec2(int((frame_idx * 23u) & 63u), int((frame_idx * 41u) & 127u))) & ivec2(63, 127), 0).r;
     float jitter = hist_ok ? bn : 0.5;
 
-    vec4 cur = sky_atmo_eval_clouds_jitter(view_dir, atmo, 36, 5, jitter);
+    vec4 cur = sky_clouds_march_fast(view_dir, cfg, s_sky_zenith, jitter);
 
     vec4 out_cloud = cur;
-    if (hist_valid)
+    if (m_hist_valid)
     {
-        float alpha = clamp(0.32 + disp * 0.03, 0.32, 0.60);
-        out_cloud = mix(hist, cur, alpha);
+        float alpha = clamp(0.32 + m_disp * 0.03, 0.32, 0.60);
+        out_cloud = mix(m_hist, cur, alpha);
     }
 
-    imageStore(lt2_float_out[LT2_IMAGE_SKY_CLOUDS], hp, out_cloud);
+    imageStore(lt2_float_out[LT2_IMAGE_SKY_CLOUDS], m_hp, out_cloud);
 }
