@@ -842,11 +842,15 @@ static void glassed_screen_log_model(
 	glassed_screen.logged_at = now;
 	if (!glassed_screen_model_build(0, &model))
 		return;
+	/* (each write's length kept inside the text: snprintf gives what it
+	would have written) */
 	length = snprintf(text, sizeof(text), "fire %d", model.fire);
+	length = PIN(length, 0, (int)sizeof(text) - 1);
 	if (model.fire == GLASSED_SCREEN_FIRE_RING)
 	{
 		length += snprintf(text + length, sizeof(text) - (size_t)length, " at %.3f %.3f reach %.1f to %.1f", model.ring_u,
 			model.ring_v, model.radius, model.target_radius);
+		length = PIN(length, 0, (int)sizeof(text) - 1);
 	}
 	for (index = 0; index < model.count && length > 0 && length < (int)sizeof(text) - 40; index++)
 	{
@@ -856,12 +860,14 @@ static void glassed_screen_log_model(
 
 		length += snprintf(text + length, sizeof(text) - (size_t)length, "; %s %d %.3f %.3f",
 			kinds[marker->kind], marker->index, marker->u, marker->v);
+		length = PIN(length, 0, (int)sizeof(text) - 1);
 		if (marker->kind == GLASSED_SCREEN_MARKER_YOU)
 			length += snprintf(text + length, sizeof(text) - (size_t)length, " facing %.2f", marker->facing);
 		else if (marker->kind == GLASSED_SCREEN_MARKER_POD)
 			length += snprintf(text + length, sizeof(text) - (size_t)length, " state %d in %d", marker->state, marker->seconds);
 		else if (marker->flags)
 			length += snprintf(text + length, sizeof(text) - (size_t)length, " flags %d", marker->flags);
+		length = PIN(length, 0, (int)sizeof(text) - 1);
 	}
 	platform_log("glassed screen: t%ld map: %d markers: %s", now, model.count, text);
 }
