@@ -671,6 +671,17 @@ boolean glassed_screen_pings(
 	return glassed_screen_on();
 }
 
+boolean glassed_screen_ping_refused(
+	long player_index)
+{
+	short state;
+
+	if (!glassed_screen_on() || player_index == NONE)
+		return FALSE;
+	state = (short)royale_player_state(player_index);
+	return state == ROYALE_PLAYER_GULAG || state == ROYALE_PLAYER_SPECTATING || state == ROYALE_PLAYER_ELIMINATED;
+}
+
 boolean glassed_screen_ping_sees(
 	long pinger_player_index,
 	long viewer_player_index)

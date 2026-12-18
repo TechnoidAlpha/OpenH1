@@ -95,6 +95,18 @@ NEGATIVE_CONTROLS = {
     # a squadmate riding an enemy player to a ping
     "enemy-mate-riding": ((" &&\n\t\t\t!glassed_screen_ping_squadmate(markers_player_index(viewer), rider_index))",
                            ")"), "enemy", "a squadmate riding taken for an enemy player"),
+    # a Glassed gulag fighter's pings let through
+    "ping-gulag-refused": (("return state == ROYALE_PLAYER_GULAG || state == ROYALE_PLAYER_SPECTATING ||",
+                            "return state == ROYALE_PLAYER_SPECTATING ||"), "pings-gate",
+                           "a Glassed gulag fighter's D-pad taken for pings"),
+    # the D-pad taken for pings whoever the player is
+    "pad-open-anyone": ((" &&\n\t\t!glassed_screen_ping_refused(local_player_get_player_index("
+                         "controller_remap_local_player(port)));", ";"), "pings-gate",
+                        "a Glassed gulag fighter's D-pad taken for pings"),
+    # Glassed's refusal in every game
+    "refused-everywhere": (("if (!glassed_screen_on() || player_index == NONE)\n\t\treturn FALSE;\n\tstate =",
+                            "if (player_index == NONE)\n\t\treturn FALSE;\n\tstate ="), "pings-gate",
+                           "a team game's player refused by Glassed's rule"),
     # a ping seen by another squad
     "ping-other-squad": (("if (pinger_squad == NONE || viewer_squad == NONE || pinger_squad != viewer_squad)",
                           "if (pinger_squad == NONE || viewer_squad == NONE)"), "pings-sees",
@@ -138,15 +150,17 @@ def generated(fault=None):
         function(screen, "glassed_screen_pod_state"), function(screen, "glassed_screen_add"),
         function(screen, "glassed_screen_model_make"), function(screen, "glassed_screen_pod_line"),
         function(screen, "glassed_screen_pod_arrow"), function(screen, "glassed_screen_pod_told"),
-        function(screen, "glassed_screen_pod_word"), function(screen, "glassed_screen_way"), function(screen, "glassed_screen_tag_slots"),
+        function(screen, "glassed_screen_pod_word"), function(screen, "glassed_screen_way"),
+        function(screen, "glassed_screen_tag_slots"),
         function(screen, "glassed_screen_ping_seen"), function(screen, "glassed_screen_on"),
         function(screen, "glassed_screen_slot"), function(screen, "glassed_screen_pings"),
-        function(screen, "glassed_screen_ping_sees"),
+        function(screen, "glassed_screen_ping_sees"), function(screen, "glassed_screen_ping_refused"),
         function(screen, "glassed_screen_pod_fall"), function(screen, "glassed_screen_callout_step"),
         function(screen, "glassed_screen_pod_falls"), function(screen, "glassed_screen_squad_members"),
         function(screen, "glassed_screen_squad_others"),
         function(screen, "glassed_screen_ping_squadmate"),
-        function(markers, "markers_available"), function(markers, "markers_player_index"),
+        function(markers, "markers_available"), function(markers, "network_markers_pad_open"),
+        function(markers, "markers_player_index"),
         function(markers, "markers_sees"), function(markers, "markers_unit_team"),
         function(markers, "markers_object_enemy")])
     # (the harness reads the sources with CRLF as LF)

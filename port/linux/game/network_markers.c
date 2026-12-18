@@ -1132,6 +1132,12 @@ static void markers_host_take(
 		markers_refused(player_index, "not a ping of the game");
 		return;
 	}
+	/* port: (a Glassed gulag fighter, spectator or one out: glassed_screen.c) */
+	if (glassed_screen_ping_refused(player_index))
+	{
+		markers_refused(player_index, "not playing on the island");
+		return;
+	}
 	/* (a player the host muted for everyone: network_chat.c) */
 	if (markers_network_game() && network_chat_host_mute_minutes(player_index) > 0)
 	{
@@ -1392,8 +1398,9 @@ static boolean markers_ping_as(
 	long object_index;
 	real_point3d point;
 
-	if (player_index == NONE || !markers_available() || cinematic_in_progress() ||
-		!markers_aim(local_player_index, &kind, &object_index, &point))
+	/* port: (nor a Glassed gulag fighter's, spectator's or one out's) */
+	if (player_index == NONE || !markers_available() || glassed_screen_ping_refused(player_index) ||
+		cinematic_in_progress() || !markers_aim(local_player_index, &kind, &object_index, &point))
 	{
 		return FALSE;
 	}
@@ -1455,8 +1462,11 @@ static boolean markers_ping(
 unsigned char network_markers_pad_open(
 	short port)
 {
+	/* port: (a Glassed gulag fighter, spectator or one out keeps the D-pad's
+	strafe: glassed_screen.c) */
 	return markers_available() && controller_remap_local_player(port) != NONE && controller_remap_playing(port) &&
-		!cinematic_in_progress();
+		!cinematic_in_progress() &&
+		!glassed_screen_ping_refused(local_player_get_player_index(controller_remap_local_player(port)));
 }
 
 void network_markers_update(

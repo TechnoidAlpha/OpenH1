@@ -45,6 +45,16 @@ static boolean royale_glassed(void) { return fake_glassed; }
 static short royale_squad_of(long player_index) { return fake_royale ? fake_squad[DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index)] : NONE; }
 static short royale_player_state(long player_index) { return fake_state[DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index)]; }
 
+/* the pads (controller_remap.c's): port N plays local player N, whose
+player is the slot N's */
+static short controller_remap_local_player(short port) { return port; }
+static boolean controller_remap_playing(short port) { return TRUE; }
+static boolean cinematic_in_progress(void) { return FALSE; }
+static long local_player_get_player_index(short local_player_index)
+{
+	return DATUM_INDEX_NEW(local_player_index, 0x1234 + local_player_index);
+}
+
 /* a squad's seats (royale.c's royale_squad_member: NONE where a seat is
 empty) */
 static long fake_seats[8][4];
@@ -850,6 +860,34 @@ int main(int argc, char **argv)
 		markers_globals.config_known = TRUE;
 		markers_globals.config_flags = (unsigned char)FLAG(_marker_config_on_bit);
 		CHECK(markers_available(), "a Glassed client refuses pings");
+		/* the D-pad's pings (network_markers_pad_open): a Glassed player on
+		the island or riding to it pings; a gulag fighter, a spectator and
+		one out keep the D-pad's strafe */
+		{
+			static struct { short state; boolean pings; char const *name; } const states[] =
+			{
+				{ ROYALE_PLAYER_IN_PELICAN, TRUE, "riding" }, { ROYALE_PLAYER_FALLING, TRUE, "falling" },
+				{ ROYALE_PLAYER_ALIVE, TRUE, "alive" }, { ROYALE_PLAYER_DOWNED, TRUE, "downed" },
+				{ ROYALE_PLAYER_GULAG, FALSE, "gulag fighter" }, { ROYALE_PLAYER_SPECTATING, FALSE, "spectator" },
+				{ ROYALE_PLAYER_ELIMINATED, FALSE, "player out" }
+			};
+			short index;
+
+			for (index = 0; index < (short)NUMBEROF(states); index++)
+			{
+				fake_game(TRUE, TRUE, FALSE);
+				fake_state[0] = states[index].state;
+				CHECK((network_markers_pad_open(0) != 0) == states[index].pings && network_markers_pad_open(1),
+					"a Glassed %s's D-pad %s", states[index].name, states[index].pings ? "not pinging" : "taken for pings");
+				CHECK(glassed_screen_ping_refused(player(0)) != states[index].pings, "a Glassed %s's pings %s",
+					states[index].name, states[index].pings ? "refused" : "let through");
+			}
+			/* a team game's players are never refused by Glassed's rule */
+			fake_game(FALSE, FALSE, TRUE);
+			fake_state[0] = ROYALE_PLAYER_GULAG;
+			CHECK(network_markers_pad_open(0) && !glassed_screen_ping_refused(player(0)),
+				"a team game's player refused by Glassed's rule");
+		}
 		return 0;
 	}
 	CASE("pings-sees")
