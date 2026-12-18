@@ -336,6 +336,10 @@ void main()
         if (gl_NumSubgroups > 2u)
             tile_flags |= s_sg_flags[2] | s_sg_flags[3];
     }
+    else
+    {
+        subgroupMemoryBarrierShared();
+    }
     bool tile_has_spec = restir_spec && ((tile_flags & 1u) != 0u);
     bool tile_has_gi = restir_gi && ((tile_flags & 2u) != 0u);
 
@@ -1436,6 +1440,92 @@ void main()
         if (albedo.a < 0.5)
             wf_compose_sky(pixel, compose_clear, compose_air, rr_guides);
         else
-            wf_compose_opaque_em(pixel, words, albedo.rgb, diffuse, specular, compose_air, rr_guides, albedo.a > 0.875);
+        {
+            bool has_em = albedo.a > 0.875;
+            wf_compose_opaque_em(pixel, words, albedo.rgb, diffuse, specular, compose_air, rr_guides, has_em);
+            // Wave 9C: Surface-calibrated DLSS-RR reactive bias mask (WF_IMG_PRE_TRANSP -> bias_current_color_mask).
+            // - Static matte world surfaces (owner == 0, !foliage): untouched (0.0) for maximum temporal stability.
+            // - High-energy dynamic emissives (plasma bolts, fire, explosions, muzzle flashes): strong reactivity
+            //   to eliminate dark trails while keeping steady 1P weapon LEDs calm.
+            // - Swaying 3D foliage (PT_MAT foliage bit): gentle motion & LDS silhouette-edge reactivity so blades
+            //   stay razor-sharp in motion without flickering when still.
+            if ((own.seed.w & WF_FLAG_PRE_TRANSP) != 0u)
+            {
+                bool is_dyn_em = has_em && (v.owner != 0u);
+                if (v.foliage || is_dyn_em)
+                {
+                    float bias = 0.0;
+                    if (is_dyn_em)
+                    {
+                        vec3 em_c = max(lt2_fetch(LT2_IMAGE_FULL_EMISSION, pixel).rgb, vec3(0.0));
+                        float em_peak = max(em_c.r, max(em_c.g, em_c.b));
+                        if (first_person)
+                            bias = smoothstep(0.8, 2.5, em_peak) * 0.65 + smoothstep(2.5, 6.0, em_peak) * 0.27;
+                        else
+                            bias = smoothstep(0.35, 1.8, em_peak) * 0.82 + smoothstep(1.8, 6.0, em_peak) * 0.13;
+                    }
+                    if (v.foliage)
+                    {
+                        float speed_px = 0.0;
+                        vec2 view_sz = max(vec2(pass.corners.zw - pass.corners.xy), vec2(1.0));
+                        if (guide.w != 0u)
+                        {
+                            vec2 mv_uv = unpackSnorm2x16(guide.w ^ 0x80008000u) * 0.25;
+                            speed_px = length(mv_uv * view_sz);
+                        }
+                        else
+                        {
+                            vec2 prev_at;
+                            if (previous_pixel_subpixel(pixel, v.p, v.owner, 0u, prev_at))
+                                speed_px = length((vec2(pixel) + 0.5) - prev_at);
+                            else
+                                speed_px = 4.0;
+                        }
+                        float edge_hits = 0.0;
+                        float edge_checks = 0.0;
+                        float d_tol = max(0.08 * depth0, 0.02);
+                        if (local_xy.x > 0)
+                        {
+                            uvec4 sn = s_surf[lid - 1u];
+                            edge_checks += 1.0;
+                            if (sn.z == 0u || sn.w != v.owner || (sn.y & 0x8000u) == 0u ||
+                                abs(uintBitsToFloat(sn.z) - depth0) > d_tol)
+                                edge_hits += 1.0;
+                        }
+                        if (local_xy.x < 7)
+                        {
+                            uvec4 sn = s_surf[lid + 1u];
+                            edge_checks += 1.0;
+                            if (sn.z == 0u || sn.w != v.owner || (sn.y & 0x8000u) == 0u ||
+                                abs(uintBitsToFloat(sn.z) - depth0) > d_tol)
+                                edge_hits += 1.0;
+                        }
+                        if (local_xy.y > 0)
+                        {
+                            uvec4 sn = s_surf[lid - 8u];
+                            edge_checks += 1.0;
+                            if (sn.z == 0u || sn.w != v.owner || (sn.y & 0x8000u) == 0u ||
+                                abs(uintBitsToFloat(sn.z) - depth0) > d_tol)
+                                edge_hits += 1.0;
+                        }
+                        if (local_xy.y < 7)
+                        {
+                            uvec4 sn = s_surf[lid + 8u];
+                            edge_checks += 1.0;
+                            if (sn.z == 0u || sn.w != v.owner || (sn.y & 0x8000u) == 0u ||
+                                abs(uintBitsToFloat(sn.z) - depth0) > d_tol)
+                                edge_hits += 1.0;
+                        }
+                        float edge_frac = edge_checks > 0.0 ? (edge_hits / edge_checks) : 0.0;
+                        float move_w = smoothstep(0.15, 2.5, speed_px);
+                        float edge_move = smoothstep(0.05, 1.2, speed_px);
+                        float foliage_bias = clamp(max(move_w * 0.22, edge_frac * mix(0.06, 0.36, edge_move)), 0.0, 0.40);
+                        bias = max(bias, foliage_bias);
+                    }
+                    bias = clamp(bias, 0.0, 0.95);
+                    imageStore(lt2_float_out[WF_IMG_PRE_TRANSP], pixel, vec4(bias, 0.0, 0.0, bias));
+                }
+            }
+        }
     }
 }

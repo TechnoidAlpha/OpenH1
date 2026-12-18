@@ -16,8 +16,8 @@ layout(set = 0, binding = 0, std140) uniform ClutterMode2UBO
     vec4 frustum[6];
     vec4 cam_eye_time;           // xyz = live camera eye (world), w = monotonic wind time (seconds)
     vec4 bend_spheres[4];
-    vec4 fade_params;
-    uvec4 trail_meta;
+    vec4 fade_params;            // x = biome wind amplitude, y = prev wind time (s), zw = TAA jitter (off_x, off_y)
+    uvec4 trail_meta;            // x = trail base word, y = prev_valid (1 = motion valid)
     uvec4 proto_meta[12];
     uvec4 proto_extra[12];
     uvec4 global_meta;
@@ -29,6 +29,8 @@ layout(location = 2) in vec4 v_color_kind;
 layout(location = 3) in vec2 v_uv;
 layout(location = 4) flat in uint v_mat_id;
 layout(location = 5) flat in uint v_pt_flags;
+layout(location = 6) in vec3 v_motion_curr;
+layout(location = 7) in vec3 v_motion_prev;
 
 layout(location = 0) out vec4 diffuse_albedo;
 layout(location = 1) out vec4 emission;
@@ -37,6 +39,12 @@ layout(location = 3) out uvec4 guides;
 
 #define PT_SURF_FLAG_HAS_MAT 0x20u
 #define GUIDES_MATERIAL_MARK 0x8000u
+#define GUIDES_MOTION_FLIP   0x80008000u
+#define GUIDES_MOTION_RANGE  0.25
+// Dedicated non-zero 16-bit owner sentinel for wind-animated 3D grass blades (distinct from 0u static BSP,
+// Halo object indices 1..2048, and 65535u first-person) so lt2_motion_resolve.frag & PT temporal reprojection
+// consume exact per-blade wind motion vectors in guides.w while static clutter (rocks/shells/scree) stays 0u.
+#define CLUTTER_GRASS_OWNER  0xFFFEu
 
 vec2 octahedral_vec2(vec3 n)
 {
@@ -234,13 +242,28 @@ void main()
         f90 = vec3(is_scree ? 0.28 : 0.34);
     }
 
+    // Exact per-blade wind + camera screen-space motion vector for swaying 3D grass matching
+    // pt_eval_surface.glsl (primary_motion_word) & material_draw.frag bit-for-bit.
+    // Static clutter (pebbles, shells, scree) keeps motion_w = 0u and owner = 0u for analytical BSP reprojection.
+    uint motion_w = 0u;
+    if (is_grass && cc.trail_meta.y != 0u && v_motion_curr.z > 0.0 && v_motion_prev.z > 0.0)
+    {
+        vec2 now = v_motion_curr.xy / v_motion_curr.z;
+        vec2 before = v_motion_prev.xy / v_motion_prev.z;
+        vec2 moved = (now - before) * vec2(0.5 / GUIDES_MOTION_RANGE, -0.5 / GUIDES_MOTION_RANGE);
+        vec2 sz = abs(moved);
+        if (!any(isnan(moved)) && !any(isinf(moved)) && max(sz.x, sz.y) <= 1.0)
+            motion_w = packSnorm2x16(moved) ^ GUIDES_MOTION_FLIP;
+    }
+    uint out_owner = (is_grass && motion_w != 0u) ? CLUTTER_GRASS_OWNER : 0u;
+
     bool playable = (v_pt_flags & 1u) != 0u;
     bool rough_spec_fold_on = (v_pt_flags & 2u) != 0u;
     bool glossy_s = any(greaterThan(max(f0, f90), vec3(0.0)));
     float f0_peak = max(f0.r, max(f0.g, f0.b));
     bool rough_fold = glossy_s && rough_spec_fold_on && playable && roughness >= 0.65 && f0_peak < 0.25;
     bool spec_el = glossy_s && !rough_fold && roughness >= 0.045;
-    bool has_mat = glossy_s || foliage;
+    bool has_mat = (out_owner != 0u) || glossy_s || foliage || (motion_w != 0u);
 
     uint gz_key = GUIDES_MATERIAL_MARK | ((v_mat_id + 1u) & 0x3FFFu);
     uint mat_tag = ((gz_key ^ (gz_key >> 7u)) & 0x1Fu) |
@@ -252,13 +275,13 @@ void main()
     diffuse_albedo = vec4(albedo, 0.75);
     emission = vec4(0.0, 0.0, 0.0, 1.0);
     inputs = uvec4(octahedral(raw_face), mat_tag | (rough8 << 7u) | ts_bit | (b16 << 16u),
-        floatBitsToUint(depth), 0u);
+        floatBitsToUint(depth), out_owner);
     if (has_mat)
     {
         uint nx = octahedral(n);
         uint f0_w = pt_pack_u10_rgb(f0) | (foliage ? (1u << 30u) : 0u) | (1u << 31u);
         uint f90_w = pt_pack_u10_rgb(f90) | (two_sided ? (1u << 30u) : 0u);
-        guides = uvec4(nx, f0_w, f90_w, 0u);
+        guides = uvec4(nx, f0_w, f90_w, motion_w);
     }
     else
     {

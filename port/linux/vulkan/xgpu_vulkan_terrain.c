@@ -5913,6 +5913,8 @@ static struct
 	struct xgpu_vulkan_buffer *indirect_buf;
 	struct xgpu_vulkan_buffer *visible_buf;
 	double time_origin;
+	float prev_wind_time;
+	int prev_wind_valid;
 } g_clutter_m2;
 
 static int clutter_m2_frames_fixed(void)
@@ -6339,10 +6341,11 @@ int xgpu_vulkan_terrain_clutter_draw_mode2(const struct xgpu_terrain_clutter_mod
 	VkRenderingInfo rend;
 	VkViewport vp;
 	VkRect2D scissor;
-	float live_eye[3], bend_spheres[4][4], wind_time = 0.0f, wind_amp = 0.0f;
+	float live_eye[3], bend_spheres[4][4], wind_time = 0.0f, prev_wind_time = 0.0f, wind_amp = 0.0f;
+	float off_x = 0.0f, off_y = 0.0f;
 	uint32_t total_insts, p, width, height, rect_w, rect_h, slot, any_active = 0u;
 	int32_t x0, y0, x1, y1;
-	int own_cmd = 0, use_param_eye;
+	int own_cmd = 0, use_param_eye, motion_valid = 0;
 
 	if (!xgpu_vulkan_terrain_clutter_enabled() || !params ||
 		!params->depth || !params->diffuse || !params->emission || !params->inputs || !params->guides)
@@ -6436,6 +6439,37 @@ int xgpu_vulkan_terrain_clutter_draw_mode2(const struct xgpu_terrain_clutter_mod
 			g_clutter_m2.time_origin = now;
 		wind_time = (float)fmod(now - g_clutter_m2.time_origin, 6283.18530718);
 	}
+	prev_wind_time = wind_time;
+	if (params->prev_valid)
+	{
+		motion_valid = 1;
+		if (g_clutter_m2.prev_wind_valid && fabsf(wind_time - g_clutter_m2.prev_wind_time) <= 1.0f)
+			prev_wind_time = g_clutter_m2.prev_wind_time;
+		/* Recover exact Halton TAA jitter (off_x, off_y) baked into params->world_to_clip (vk_rows)
+		 * so lt2_clutter_draw.vert reconstructs unjittered D3D8 clip-space matching prev_world_to_clip
+		 * and pt_eval_surface.glsl bit-for-bit without growing ClutterMode2UBO. */
+		{
+			const float (*w)[4] = params->world_to_clip;
+			const float (*pm)[4] = params->prev_world_to_clip;
+			float w3_n2 = w[3][0] * w[3][0] + w[3][1] * w[3][1] + w[3][2] * w[3][2];
+			float p3_n2 = pm[3][0] * pm[3][0] + pm[3][1] * pm[3][1] + pm[3][2] * pm[3][2];
+			if (w3_n2 > 1.0e-12f && p3_n2 > 1.0e-12f)
+			{
+				float prev_skew_x = (pm[0][0] * pm[3][0] + pm[0][1] * pm[3][1] + pm[0][2] * pm[3][2]) / p3_n2;
+				float prev_skew_y = (pm[1][0] * pm[3][0] + pm[1][1] * pm[3][1] + pm[1][2] * pm[3][2]) / p3_n2;
+				float w0_dot_w3 = (w[0][0] * w[3][0] + w[0][1] * w[3][1] + w[0][2] * w[3][2]) / w3_n2;
+				float w1_dot_w3 = (w[1][0] * w[3][0] + w[1][1] * w[3][1] + w[1][2] * w[3][2]) / w3_n2;
+				off_x = prev_skew_x - w0_dot_w3;
+				off_y = -prev_skew_y - w1_dot_w3;
+				if (!isfinite(off_x) || fabsf(off_x) > 0.25f)
+					off_x = 0.0f;
+				if (!isfinite(off_y) || fabsf(off_y) > 0.25f)
+					off_y = 0.0f;
+			}
+		}
+	}
+	g_clutter_m2.prev_wind_time = wind_time;
+	g_clutter_m2.prev_wind_valid = 1;
 	u->cam_eye_time[0] = use_param_eye ? params->cam_eye[0] : live_eye[0];
 	u->cam_eye_time[1] = use_param_eye ? params->cam_eye[1] : live_eye[1];
 	u->cam_eye_time[2] = use_param_eye ? params->cam_eye[2] : live_eye[2];
@@ -6451,7 +6485,11 @@ int xgpu_vulkan_terrain_clutter_draw_mode2(const struct xgpu_terrain_clutter_mod
 	else
 		wind_amp = 0.0f;
 	u->fade_params[0] = wind_amp;
+	u->fade_params[1] = prev_wind_time;
+	u->fade_params[2] = off_x;
+	u->fade_params[3] = off_y;
 	u->trail_meta[0] = xgpu_vulkan_rt_clutter_trail_word();
+	u->trail_meta[1] = motion_valid ? 1u : 0u;
 
 	for (p = 0u; p < XGPU_TERRAIN_CLUTTER_PROTO_COUNT; p++)
 	{

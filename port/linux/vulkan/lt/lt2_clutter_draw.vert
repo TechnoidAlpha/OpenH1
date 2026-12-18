@@ -16,8 +16,8 @@ layout(set = 0, binding = 0, std140) uniform ClutterMode2UBO
     vec4 frustum[6];             // 6 inward-pointing normalized frustum planes
     vec4 cam_eye_time;           // xyz = live camera eye (world), w = monotonic wind time (seconds)
     vec4 bend_spheres[4];        // xyz = world center (boots/vehicles/hover jets), w = radius (0 = off)
-    vec4 fade_params;            // x = biome wind amplitude, yzw = reserved
-    uvec4 trail_meta;            // x = HitTable per-instance packed trail base word (0 = inactive)
+    vec4 fade_params;            // x = biome wind amplitude, y = prev wind time (s), zw = TAA jitter (off_x, off_y)
+    uvec4 trail_meta;            // x = HitTable per-instance packed trail base word (0 = inactive), y = prev_valid (1 = motion valid)
     uvec4 proto_meta[12];        // {corners_word, positions_word, attributes_word, materials_word}
     uvec4 proto_extra[12];       // {tri_count, proto_first, proto_count, floatBitsToUint(local_radius)}
     uvec4 global_meta;           // {inst_base_word, total_insts, biome, pt_flags}
@@ -41,6 +41,8 @@ layout(location = 2) out vec4 v_color_kind;
 layout(location = 3) out vec2 v_uv;
 layout(location = 4) flat out uint v_mat_id;
 layout(location = 5) flat out uint v_pt_flags;
+layout(location = 6) out vec3 v_motion_curr;
+layout(location = 7) out vec3 v_motion_prev;
 
 vec3 unfold_oct16(uint pk)
 {
@@ -61,6 +63,24 @@ vec4 project_point(vec4 m[4], vec3 p)
         dot(m[3].xyz, p) + m[3].w);
 }
 
+vec3 apply_grass_wind(vec3 base_pos, vec2 inst_xy, float h, float flex, float grow, float wind_amp, float t)
+{
+    if (!(wind_amp > 0.001 && flex > 1.0e-5))
+        return base_pos;
+    vec2 wind_dir = vec2(0.82, -0.57);
+    vec2 wind_perp = vec2(0.57, 0.82);
+    float gust_phase = dot(base_pos.xy, wind_dir) * 0.42 - t * 2.15;
+    float gust = 0.55 + 0.45 * sin(gust_phase + 0.70 * sin(dot(base_pos.xy, wind_perp) * 0.28 - t * 0.85));
+    float flutter = sin(t * 3.40 + dot(inst_xy, vec2(2.7, 1.9)) + dot(base_pos.xy, vec2(5.1, -3.7)));
+    float sway_len = (0.011 * gust + 0.0045 * flutter) * flex * grow * wind_amp;
+    float cross_len = 0.0032 * cos(t * 2.60 + dot(base_pos.xy, vec2(3.3, 4.1))) * flex * grow * wind_amp;
+    vec3 out_pos = base_pos;
+    out_pos.xy += wind_dir * sway_len + wind_perp * cross_len;
+    // Arc-length preservation: tips dip slightly as they lean so blades never stretch
+    out_pos.z -= 0.28 * abs(sway_len) * h;
+    return out_pos;
+}
+
 void emit_clipped()
 {
     gl_Position = vec4(0.0, 0.0, 0.0, -1.0);
@@ -70,6 +90,8 @@ void emit_clipped()
     v_uv = vec2(0.0);
     v_mat_id = 4082u;
     v_pt_flags = cc.global_meta.w;
+    v_motion_curr = vec3(0.0);
+    v_motion_prev = vec3(0.0);
 }
 
 void main()
@@ -175,6 +197,8 @@ void main()
     vec3 wn = vec3(dot(r0.xyz, lnorm), dot(r1.xyz, lnorm), dot(r2.xyz, lnorm));
     vec3 wnorm = dot(wn, wn) > 1.0e-12 ? normalize(wn) : vec3(0.0, 0.0, 1.0);
 
+    vec3 wpos_prev = wpos;
+
     if (is_grass)
     {
         float flex = h * h;
@@ -196,24 +220,18 @@ void main()
             wnorm = normalize(wnorm + vec3(bend_dir * (0.55 * max(bend_len, sim_flatten) * h), 0.35 * sim_flatten * h));
         }
 
-        // Subtle organic travelling breeze + blade flutter (strictly rooted at h = 0; damped when flattened)
+        // Subtle organic travelling breeze + blade flutter (strictly rooted at h = 0; damped when flattened).
+        // Evaluate BOTH current-frame (cam_eye_time.w) and previous-frame (fade_params.y) wind displacement
+        // from the identical rooted base position for exact per-blade motion vectors.
+        vec3 wpos_base = wpos;
         float wind_amp = cc.fade_params.x * (1.0 - 0.82 * sim_flatten);
-        if (wind_amp > 0.001 && flex > 1.0e-5)
-        {
-            float t = cc.cam_eye_time.w;
-            vec2 wind_dir = vec2(0.82, -0.57);
-            vec2 wind_perp = vec2(0.57, 0.82);
-            float gust_phase = dot(wpos.xy, wind_dir) * 0.42 - t * 2.15;
-            float gust = 0.55 + 0.45 * sin(gust_phase + 0.70 * sin(dot(wpos.xy, wind_perp) * 0.28 - t * 0.85));
-            float flutter = sin(t * 3.40 + dot(inst_pos.xy, vec2(2.7, 1.9)) + dot(wpos.xy, vec2(5.1, -3.7)));
-            float sway_len = (0.011 * gust + 0.0045 * flutter) * flex * grow * wind_amp;
-            float cross_len = 0.0032 * cos(t * 2.60 + dot(wpos.xy, vec2(3.3, 4.1))) * flex * grow * wind_amp;
-            wpos.xy += wind_dir * sway_len + wind_perp * cross_len;
-            // Arc-length preservation: tips dip slightly as they lean so blades never stretch
-            wpos.z -= 0.28 * abs(sway_len) * h;
-        }
+        wpos = apply_grass_wind(wpos_base, inst_pos.xy, h, flex, grow, wind_amp, cc.cam_eye_time.w);
+        wpos_prev = (cc.trail_meta.y != 0u)
+            ? apply_grass_wind(wpos_base, inst_pos.xy, h, flex, grow, wind_amp, cc.fade_params.y)
+            : wpos;
 
         // Live player boots + up to 3 nearest moving vehicles/bipeds grass bending
+        vec3 bend_delta = vec3(0.0);
         if (h > 1.0e-4)
         {
             for (int bi = 0; bi < 4; bi++)
@@ -233,14 +251,16 @@ void main()
                             float strength = push * push * vfade * h;
                             vec2 dir = (d_xy > 1.0e-4) ? (d.xy / d_xy) : vec2(1.0, 0.0);
                             float disp = strength * min(sph.w * 0.24, 0.045) * grow;
-                            wpos.xy += dir * disp;
-                            wpos.z -= disp * 0.68;
+                            vec3 delta = vec3(dir * disp, -disp * 0.68);
+                            wpos += delta;
+                            bend_delta += delta;
                             wnorm = normalize(wnorm + vec3(dir * (0.45 * strength), 0.15 * strength));
                         }
                     }
                 }
             }
         }
+        wpos_prev += bend_delta;
     }
 
     uint packed_tint = table.words[inst_at + 12u];
@@ -258,6 +278,23 @@ void main()
     if (!(abs(clip.w) > 0.0))
         clip = vec4(0.0, 0.0, 0.0, -1.0);
     gl_Position = clip;
+
+    if (is_grass && cc.trail_meta.y != 0u)
+    {
+        // Reconstruct unjittered D3D8 clip-space (X right, Y up, W) matching cc.prev_world_to_clip
+        // and pt_eval_surface.glsl from Vulkan clip-space (Y down, TAA jitter off_x/off_y in fade_params.zw).
+        v_motion_curr = vec3(
+            clip.x + cc.fade_params.z * clip.w,
+            -(clip.y + cc.fade_params.w * clip.w),
+            clip.w);
+        vec4 clip_prev = project_point(cc.prev_world_to_clip, wpos_prev);
+        v_motion_prev = vec3(clip_prev.x, clip_prev.y, clip_prev.w);
+    }
+    else
+    {
+        v_motion_curr = vec3(0.0);
+        v_motion_prev = vec3(0.0);
+    }
 
     v_world_pos = wpos;
     v_world_normal = wnorm;
