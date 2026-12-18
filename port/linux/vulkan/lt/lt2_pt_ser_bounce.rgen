@@ -348,7 +348,7 @@ void main()
                 vec3 hit_p = origin + dir * hit_t;
                 float cell_sz = sharc_cell_size(hit_p, pass.camera[0].xyz);
                 float wide = cone.x + cone.y * hit_t;
-                if (hit_t > cell_sz && wide >= cell_sz)
+                if (hit_t > cell_sz && wide >= cell_sz && lt2_lights_at(hit_p).y == 0u)
                 {
                     uint mat_word = table.words[table.words[record + 2u] + (prim >> 1u)];
                     mat_id = (mat_word >> ((prim & 1u) << 4u)) & 0xFFFFu;
@@ -357,7 +357,9 @@ void main()
                     uint ev_bits = table.words[ev_at + 1u];
                     uint ev_class = ev_bits & 15u;
                     bool wide_blur = wide >= 1.5 * cell_sz;
-                    bool can_cache = ev_class == EVAL_CLASS_ENVIRONMENT
+                    bool is_foliage_mat = mat_id < LT2_MATERIALS_MOST &&
+                        ((LT2_PBR_WORD(mat_id, 1u) & LT2_PBR_FLAG_FOLIAGE) != 0u);
+                    bool can_cache = (!is_foliage_mat || wide_blur) && (ev_class == EVAL_CLASS_ENVIRONMENT
                         ? ((ev_bits & (EVAL_DYNAMIC_MIRROR | EVAL_SELF_ILLUMINATION)) == 0u &&
                             !(uintBitsToFloat(table.words[ev_at + 31u]) > 0.0) &&
                             (wide_blur || ((ev_bits & EVAL_REFLECTION) == 0u &&
@@ -365,7 +367,7 @@ void main()
                         : (ev_class == EVAL_CLASS_MODEL &&
                             !(uintBitsToFloat(table.words[ev_at + 31u]) > 0.0) &&
                             (wide_blur || (!(uintBitsToFloat(table.words[ev_at + 24u]) > 0.0) &&
-                                !(uintBitsToFloat(table.words[ev_at + 25u]) > 0.0))));
+                                !(uintBitsToFloat(table.words[ev_at + 25u]) > 0.0)))));
                     if (can_cache)
                     {
                         uint jseed = seed_h ^ 0x53484A54u;
@@ -562,30 +564,33 @@ void main()
                     if (!b2_backface && try_sharc2 && hit2_t >= 0.06)
                     {
                         vec3 hit2_p = b2_origin + b2_dir * hit2_t;
-                        uint jseed2 = b2_seed ^ 0x42325348u;
-                        vec3 qp2 = sharc_jitter_pos(hit2_p, face2, pass.camera[0].xyz, wf_random_pair(jseed2));
-                        vec3 cached2;
-                        if (sharc_query(qp2, face2, pass.camera[0].xyz, cached2) ||
-                            (!b2_glossy && sharc_query_lod(hit2_p, face2, pass.camera[0].xyz, 1, cached2)))
+                        if (!b2_glossy || lt2_lights_at(hit2_p).y == 0u)
                         {
-                            vec3 contrib = b2_thru * h2_through * cached2;
-                            float lum2 = wf_luminance(contrib);
-                            if (lum2 > cap2)
-                                contrib *= cap2 / lum2;
-                            if (!b2_defer_init)
-                                wf_result_add(ray_idx, contrib);
-                            else
-                                b2_add = contrib;
-                            if (b2_sharc_acc)
+                            uint jseed2 = b2_seed ^ 0x42325348u;
+                            vec3 qp2 = sharc_jitter_pos(hit2_p, face2, pass.camera[0].xyz, wf_random_pair(jseed2));
+                            vec3 cached2;
+                            if (sharc_query(qp2, face2, pass.camera[0].xyz, cached2) ||
+                                (!b2_glossy && sharc_query_lod(hit2_p, face2, pass.camera[0].xyz, 1, cached2)))
                             {
-                                vec3 s2 = (b2_defer_init ? b2_thru : b2_aux) * h2_through * cached2;
-                                float sl2 = wf_luminance(s2);
-                                if (sl2 > 6.0)
-                                    s2 *= 6.0 / sl2;
-                                b2_sharc_add = s2;
+                                vec3 contrib = b2_thru * h2_through * cached2;
+                                float lum2 = wf_luminance(contrib);
+                                if (lum2 > cap2)
+                                    contrib *= cap2 / lum2;
+                                if (!b2_defer_init)
+                                    wf_result_add(ray_idx, contrib);
+                                else
+                                    b2_add = contrib;
+                                if (b2_sharc_acc)
+                                {
+                                    vec3 s2 = (b2_defer_init ? b2_thru : b2_aux) * h2_through * cached2;
+                                    float sl2 = wf_luminance(s2);
+                                    if (sl2 > 6.0)
+                                        s2 *= 6.0 / sl2;
+                                    b2_sharc_add = s2;
+                                }
+                                b2_cached = true;
+                                b2_resolved = true;
                             }
-                            b2_cached = true;
-                            b2_resolved = true;
                         }
                     }
                 }

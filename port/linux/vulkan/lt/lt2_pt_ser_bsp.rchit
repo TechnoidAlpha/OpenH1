@@ -38,6 +38,263 @@ layout(shaderRecordEXT) buffer SbtMesh
     uint mesh;
 } sbt_data;
 
+// Wave 13C: Secondary direct sun & dynamic changing-light evaluation with full parity for:
+//   - Astra §3 species-exact PBR_SURF_FOLIAGE_THIN energy conservation (R = 1 - T front, T back,
+//     retail linear albedo hue, strictly non-emissive when shadowed, zero ambient fill)
+//   - Wave 12C physical finite-area emitters (LT2_LIGHT_RECTANGLE / LT2_LIGHT_CAPSULE) with
+//     exact emitter-local sample point reuse, crisp glossy reflection roughness/cap, and O(1) Vose RIS.
+struct SecChangingCand
+{
+    vec3 q;
+    vec3 d;
+    vec3 s;
+    float reach;
+    uvec3 skip;
+    uint emitter;
+    bool fp_self;
+    bool back_lit;
+    float target;
+};
+
+void sec_direct_suns(PtVertex v, vec3 origin, bool specular_path, bool delta, inout uint h,
+    inout vec3 diffuse, inout vec3 specular)
+{
+    if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u &&
+        lt2_buffers[WF_BUF_COUNTS].words[12] == 0u && lt2_buffers[WF_BUF_COUNTS].words[13] == 0u)
+        return;
+    float cam_dist = length(pass.camera[0].xyz - v.p);
+    vec3 sun_origin = lt2_first_person(v.owner)
+        ? origin
+        : (v.p + v.face * max(v.owner == 0u ? 0.0015 : wf_lift(v.p), min(0.0008 * cam_dist, 0.12)));
+    float t_share = v.foliage ? clamp(v.foliage_trans, 0.0, 0.50) : 0.0;
+    float r_share = 1.0 - t_share;
+    for (int s = 0; s < lt2_sun_count(); ++s)
+    {
+        Lt2Light sun = lt2_sun(s);
+        vec3 sun_axis = normalize(sun.axis.xyz);
+        vec3 l_raw = lt2_sun_direction_from(s, sun, wf_random_pair(h));
+        float grazing_sun = min(dot(v.face, sun_axis), dot(v.n, sun_axis));
+        float disk_w = smoothstep(0.02, 0.22, grazing_sun);
+        vec3 l = disk_w < 1.0 ? normalize(mix(sun_axis, l_raw, disk_w)) : l_raw;
+        float nl = dot(v.n, l);
+        float fl = dot(v.face, l);
+        bool front_sun = (nl > 0.0 && fl > 0.0);
+        bool back_sun = v.foliage && (t_share > 0.0) && (nl < 0.0 && fl < 0.0);
+        if (front_sun || back_sun)
+        {
+            float back_lift = (v.owner == 0u) ? min(wf_lift(v.p), 0.0012) : wf_lift(v.p);
+            vec3 s_orig = front_sun ? sun_origin : (v.p - v.face * back_lift);
+            vec3 sun_through = wf_visible(s_orig, l, lt2_sun_reach(sun), v.cone);
+            if (back_sun)
+            {
+                diffuse += sun.colour.rgb * ((-nl) * t_share) * sun_through * pt_diffuse_share(v, -l);
+            }
+            else
+            {
+                vec3 e = sun.colour.rgb * nl * sun_through;
+                diffuse += e * (v.foliage ? r_share : 1.0) * pt_diffuse_share(v, l);
+                PtVertex vs = v;
+                vs.roughness = max(v.roughness, specular_path ? (delta ? 0.06 : 0.12) : 0.25);
+                vec3 sun_spec = e * pt_specular(vs, l);
+                float ss_cap = specular_path ? (delta ? 12.0 : 8.0) : 4.0;
+                float ss_lum = wf_luminance(sun_spec);
+                if (ss_lum > ss_cap)
+                    sun_spec *= ss_cap / ss_lum;
+                specular += sun_spec;
+            }
+        }
+    }
+}
+
+bool sec_eval_changing_cand(PtVertex v, uint row, bool specular_path, bool delta,
+    float t_share, inout uint h, out SecChangingCand out_c)
+{
+    out_c.target = 0.0;
+    Lt2Light l = lt2_light_record(row);
+    Lt2LightMore m = lt2_light_more(row);
+    int shape = int(l.axis.w + 0.5);
+    if (shape == LT2_LIGHT_SUN || (m.unlit != 0u && m.unlit == v.owner) ||
+        (m.flags & LT2_LIGHT_FLAG_STILL_COPY) != 0u)
+        return false;
+    bool finite_area = (shape == LT2_LIGHT_RECTANGLE || shape == LT2_LIGHT_CAPSULE);
+    if (l.position.w > 0.0)
+    {
+        vec3 dl = v.p - l.position.xyz;
+        float max_r = l.position.w + max(l.extent.x, 0.0) +
+            ((shape == LT2_LIGHT_LINE || finite_area) ? max(l.extent.z, 0.0) : 0.0);
+        if (dot(dl, dl) >= max_r * max_r)
+            return false;
+    }
+    if (m.emitter != 0u && m.emitter == v.instance + 1u)
+        return false;
+
+    vec2 u_uv = wf_random_pair(h);
+    vec3 q;
+    vec3 e = wf_eval_changing_irradiance(v, l, m, u_uv, q);
+    bool back_lit = false;
+    if (!(wf_luminance(e) > 0.0) && v.foliage && t_share > 0.0)
+    {
+        PtVertex vb = v;
+        vb.face = -v.face;
+        vb.n = -v.n;
+        e = wf_eval_changing_irradiance(vb, l, m, u_uv, q);
+        back_lit = wf_luminance(e) > 0.0;
+    }
+    if (!(wf_luminance(e) > 0.0))
+        return false;
+    vec3 to_l = q - v.p;
+    float d2 = dot(to_l, to_l);
+    if (!(d2 > 1.0e-12))
+        return false;
+    vec3 l_dir = to_l * inversesqrt(d2);
+
+    float fol_scale = v.foliage ? (back_lit ? t_share : (1.0 - t_share)) : 1.0;
+    vec3 cand_d = e * pt_diffuse_share(v, back_lit ? -l_dir : l_dir) * fol_scale;
+    vec3 cand_s = vec3(0.0);
+    if (!back_lit && (m.flags & LT2_LIGHT_FLAG_NO_SPECULAR) == 0u && (!pt_mirror(v) || m.emitter == 0u))
+    {
+        float fl = max(dot(v.face, l_dir), 0.0);
+        float nl = max(dot(v.n, l_dir), 0.0);
+        float lit = mix(fl, nl, smoothstep(0.02, 0.35, fl));
+        float nl_ratio = min(nl / max(lit, 1.0e-6), 1.0);
+        PtVertex vs = v;
+        if (specular_path)
+        {
+            float r_floor = finite_area ? (delta ? 0.04 : 0.08) : (delta ? 0.08 : 0.14);
+            vs.roughness = max(v.roughness, r_floor);
+        }
+        else
+        {
+            vs.roughness = max(v.roughness, 0.25);
+        }
+        bool use_mrp = finite_area &&
+            (((own.seed.w & WF_FLAG_AREA_MRP) != 0u) || ((m.flags & LT2_LIGHT_FLAG_AREA_MRP) != 0u));
+        vec3 spec_brdf = use_mrp ? wf_area_mrp_specular(vs, l, m, shape, l_dir) : pt_specular(vs, l_dir);
+        cand_s = e * spec_brdf * nl_ratio;
+    }
+    if (any(isnan(cand_d)) || any(isinf(cand_d)))
+        cand_d = vec3(0.0);
+    if (any(isnan(cand_s)) || any(isinf(cand_s)))
+        cand_s = vec3(0.0);
+    float target = wf_luminance(v.diffuse * cand_d + cand_s);
+    if (!(target > 0.0) || isinf(target))
+        return false;
+
+    bool carried = m.carrier != 0u && m.emitter == 0u &&
+        (m.flags & (LT2_LIGHT_FLAG_FLASHLIGHT | LT2_LIGHT_FLAG_FIRST_PERSON)) == 0u;
+    bool projectile = (m.flags & LT2_LIGHT_FLAG_PROJECTILE) != 0u;
+    bool fp_self = lt2_first_person(v.owner) &&
+        (m.flags & LT2_LIGHT_FLAG_FIRST_PERSON) != 0u &&
+        (m.flags & LT2_LIGHT_FLAG_FLASHLIGHT) == 0u;
+    out_c.q = q;
+    out_c.d = cand_d;
+    out_c.s = cand_s;
+    out_c.reach = (m.emitter != 0u || carried || projectile || finite_area) ? -1.0 : max(l.extent.x, 0.0);
+    out_c.skip = carried ? uvec3(0u) : uvec3(m.owner, m.carrier, fp_self ? v.owner : 0u);
+    out_c.emitter = carried ? (WF_EMITTER_OBJECT | m.carrier) : m.emitter;
+    out_c.fp_self = fp_self;
+    out_c.back_lit = back_lit;
+    out_c.target = target;
+    return true;
+}
+
+void sec_commit_changing_cand(PtVertex v, vec3 origin, SecChangingCand c, float sample_weight,
+    bool specular_path, bool delta, inout vec3 diffuse, inout vec3 specular)
+{
+    float back_lift = (v.owner == 0u) ? min(wf_lift(v.p), 0.0012) : wf_lift(v.p);
+    vec3 l_orig = c.back_lit ? (v.p - v.face * back_lift) : origin;
+    vec3 to = c.q - l_orig;
+    float d = length(to);
+    if (!(d > 0.0))
+        return;
+    float reach = c.reach < 0.0 ? d : (d - c.reach);
+    vec3 vis = vec3(1.0);
+    if (reach > 0.0)
+    {
+        uint saved_mask = wf_ray_mask;
+        if (c.fp_self)
+            wf_ray_mask &= ~LT2_PATH_MASK_FIRST_PERSON;
+        vis = wf_path_visible(l_orig, to / d, reach, v.cone, c.skip, c.emitter);
+        wf_ray_mask = saved_mask;
+        if (!(wf_luminance(vis) > 0.0))
+            return;
+    }
+    vec3 dynamic_d = c.d * (vis * sample_weight);
+    vec3 dynamic_s = c.s * (vis * sample_weight);
+    if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+    {
+        float dcap = specular_path ? (delta ? 48.0 : 24.0) : 12.0;
+        float dlum = wf_luminance(v.diffuse * dynamic_d + dynamic_s);
+        if (dlum > dcap)
+        {
+            float s = dcap / dlum;
+            dynamic_d *= s;
+            dynamic_s *= s;
+        }
+    }
+    diffuse += dynamic_d;
+    specular += dynamic_s;
+}
+
+void sec_direct_suns_and_changing(PtVertex v, vec3 origin, bool specular_path, bool delta, bool is_bounce2,
+    inout uint h, inout vec3 diffuse, inout vec3 specular)
+{
+    if (WF_SECONDARY_HAS_SUN)
+        sec_direct_suns(v, origin, specular_path, delta, h, diffuse, specular);
+    if (!WF_SECONDARY_HAS_CHANGING)
+        return;
+    uvec3 range_ex = lt2_lights_at_ex(v.p);
+    uvec2 range = range_ex.xy;
+    if (range.y == 0u)
+        return;
+    float t_share = v.foliage ? clamp(v.foliage_trans, 0.0, 0.50) : 0.0;
+    bool playable = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
+    if (!playable || range.y <= 2u)
+    {
+        for (uint i = 0u; i < range.y; ++i)
+        {
+            SecChangingCand cand;
+            if (sec_eval_changing_cand(v, lt2_light_row(range.x + i), specular_path, delta, t_share, h, cand))
+                sec_commit_changing_cand(v, origin, cand, 1.0, specular_path, delta, diffuse, specular);
+        }
+        return;
+    }
+    uint flashlight = 0xffffffffu;
+    if (dot(v.p - pass.camera[0].xyz, v.p - pass.camera[0].xyz) < 324.0)
+        flashlight = lt2_changing_flashlight(range);
+    if (flashlight != 0xffffffffu)
+    {
+        SecChangingCand fl_c;
+        if (sec_eval_changing_cand(v, flashlight, specular_path, delta, t_share, h, fl_c))
+            sec_commit_changing_cand(v, origin, fl_c, 1.0, specular_path, delta, diffuse, specular);
+    }
+    uint M = (!is_bounce2 && specular_path && range.y >= 4u) ? 4u : 2u;
+    SecChangingCand win;
+    win.target = 0.0;
+    float w_sum = 0.0;
+    for (uint m = 0u; m < M; ++m)
+    {
+        float prob;
+        uint row = lt2_sample_changing_fast(range_ex, wf_next(h), prob);
+        if (row == 0xffffffffu || !(prob > 0.0) || row == flashlight)
+            continue;
+        SecChangingCand cand;
+        if (!sec_eval_changing_cand(v, row, specular_path, delta, t_share, h, cand))
+            continue;
+        float w = cand.target / prob;
+        if (!(w > 0.0) || isinf(w))
+            continue;
+        w_sum += w;
+        if (wf_random(h) * w_sum < w)
+            win = cand;
+    }
+    if (win.target > 0.0 && w_sum > 0.0 && !isinf(w_sum))
+    {
+        float W = w_sum / (float(M) * win.target);
+        sec_commit_changing_cand(v, origin, win, W, specular_path, delta, diffuse, specular);
+    }
+}
+
 // Wave 8D + Wave 10C secondary shading: Kulla-Conty / Turquin multiscatter GGX energy compensation
 // + true 2-bounce Russian-roulette-gated NVIDIA Hardware SER diffuse + glossy GI continuation
 // for hardware-reordered SER BSP hits (Forerunner brushed metal corridors, PoA steel halls, caves).
@@ -99,11 +356,14 @@ void sec_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_weigh
         if (paired)
             candidates = 2;
     }
+    float t_share = v.foliage ? clamp(v.foliage_trans, 0.0, 0.50) : 0.0;
+    float r_share = 1.0 - t_share;
     wf_secondary_static_lamps(v, origin, h, candidates, paired, want_glossy_b2, diffuse, specular, winner);
+    if (t_share > 0.0)
+        diffuse *= r_share;
     if (!is_bounce2 && pt_secondary_key != 0u && winner != LT2_BAKE_NO_LAMP)
         pt_secondary_record(winner, wf_luminance(v.diffuse * diffuse + specular));
-    vec2 unused_wl = vec2(0.0);
-    wf_direct_suns_and_changing(v, origin, h, false, diffuse, specular, unused_wl);
+    sec_direct_suns_and_changing(v, origin, specular_path, delta, is_bounce2, h, diffuse, specular);
 
     f16vec3 rad_h = wf_to_f16_rad(vec3(em_h) + v.diffuse * diffuse + specular);
     float rough_metal_w = smoothstep(0.35, 0.65, v.roughness);
@@ -192,6 +452,9 @@ void sec_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_weigh
             glossy = want_sky && (wf_random(h) < chance);
         }
         bool term_delta = glossy && pt_mirror(v);
+        bool fol_transmit = false;
+        vec3 b_origin = origin;
+        vec3 hemi_face = v.face;
         vec3 b_ray, b_w = vec3(1.0);
         if (glossy)
         {
@@ -221,13 +484,26 @@ void sec_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_weigh
         }
         else
         {
-            b_ray = wf_cosine(v.n, wf_random_pair(h));
+            // Energy-conserving thin-sheet bounce-2 diffuse/transmission lobe selection:
+            // transmit through back hemisphere with probability t_share, front reflect with 1 - t_share,
+            // unit diffuse weight on each branch -> exact R_share * L_front + T_share * L_back.
+            fol_transmit = (t_share > 0.0) && (wf_random(h) < t_share);
+            vec3 hemi_n = fol_transmit ? -v.n : v.n;
+            hemi_face = fol_transmit ? -v.face : v.face;
+            b_ray = wf_cosine(hemi_n, wf_random_pair(h));
+            if (dot(hemi_face, b_ray) <= 0.0)
+                b_ray = wf_cosine(hemi_face, wf_random_pair(h));
+            if (fol_transmit)
+            {
+                float back_lift = (v.owner == 0u) ? min(wf_lift(v.p), 0.0012) : wf_lift(v.p);
+                b_origin = v.p - v.face * back_lift;
+            }
             float diff_pdf = (want_ser_b2 || want_sky || want_glossy_b2_inline) ? max(1.0 - chance, 0.08) : 1.0;
-            b_w = v.diffuse * pt_diffuse_share(v, b_ray) / diff_pdf;
+            b_w = v.diffuse * pt_diffuse_share(v, fol_transmit ? -b_ray : b_ray) / diff_pdf;
         }
         if (want_ser_b2)
         {
-            if (dot(v.face, b_ray) > 0.0 && any(greaterThan(b_w, vec3(0.0))))
+            if (dot(hemi_face, b_ray) > 0.0 && any(greaterThan(b_w, vec3(0.0))))
             {
                 vec3 raw_thru = vec3(pw_h) * vec3(rt_h) * b_w;
                 b2_peak = max(raw_thru.r, max(raw_thru.g, raw_thru.b));
@@ -264,7 +540,7 @@ void sec_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_weigh
                             if (do_sharc_acc)
                                 payload.nearest_glass = uintBitsToFloat(wf_pack_rgb9e5(vec3(sharc_rad_h)));
                         }
-                        payload.b2_origin = origin;
+                        payload.b2_origin = b_origin;
                         payload.b2_dir_oct = packSnorm2x16(wf_oct_encode(b_ray));
                         payload.cone_x = v.cone.x;
                         payload.cone_y = term_delta ? (ray_cone_y * 1.8)
@@ -282,7 +558,7 @@ void sec_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_weigh
                 }
             }
         }
-        else if (dot(v.face, b_ray) > 0.0 && any(greaterThan(b_w, vec3(0.0))))
+        else if (dot(hemi_face, b_ray) > 0.0 && any(greaterThan(b_w, vec3(0.0))))
         {
             vec3 sky = want_sky ? lt2_sky_tag(b_ray) : vec3(0.0);
             bool need_sky_ray = want_sky && wf_luminance(sky) >= 0.002 && wf_luminance(b_w * sky) >= 0.0003 &&
@@ -298,7 +574,7 @@ void sec_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_weigh
                 rayQueryEXT bq;
                 float nearest_glass = uintBitsToFloat(0x7f800000u);
                 uint b_flags = need_closest_hit ? 0u : gl_RayFlagsTerminateOnFirstHitEXT;
-                LT2_RAY_WALK(bq, rayQueryInitializeEXT(bq, scene, b_flags, wf_ray_mask, origin, 0.0, b_ray, LT2_BAKE_REACH))
+                LT2_RAY_WALK(bq, rayQueryInitializeEXT(bq, scene, b_flags, wf_ray_mask, b_origin, 0.0, b_ray, LT2_BAKE_REACH))
                 {
                     uint glass;
                     if (wf_blocks(bq, b_ray, glass))
@@ -316,7 +592,7 @@ void sec_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_weigh
                         else if (want_sky)
                             miss_sky = wf_diffuse_sky(b_ray, miss_sky);
                         vec3 through = nearest_glass <= LT2_BAKE_REACH ?
-                            wf_transmission(origin, b_ray, LT2_BAKE_REACH, b_cone) : vec3(1.0);
+                            wf_transmission(b_origin, b_ray, LT2_BAKE_REACH, b_cone) : vec3(1.0);
                         vec3 sky_add = vec3(b_w_h) * miss_sky * through * dyn_sky_rr;
                         if (need_glossy_b2_ray)
                         {
@@ -380,7 +656,7 @@ void sec_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_weigh
                             }
                             if (!b_backface)
                             {
-                                vec3 bp = origin + b_ray * bt;
+                                vec3 bp = b_origin + b_ray * bt;
                                 vec3 brad = vec3(0.0);
                                 bool have_sharc = false;
                                 if ((own.seed.w & WF_FLAG_SHARC) != 0u)
@@ -404,7 +680,7 @@ void sec_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_weigh
                                         (want_sky ? lt2_sky_tag(bface) * 0.12 : vec3(0.0)));
                                     if (any(greaterThan(b2_rad, vec3(0.0))))
                                     {
-                                        vec3 through = nearest_glass <= bt ? wf_transmission(origin, b_ray, bt, b_cone) : vec3(1.0);
+                                        vec3 through = nearest_glass <= bt ? wf_transmission(b_origin, b_ray, bt, b_cone) : vec3(1.0);
                                         vec3 b2_add = min(vec3(b_w_h), vec3(1.6)) * b2_rad * through;
                                         float b2_cap = playable ? (v.roughness < 0.15 ? 12.0 : 6.0) : 24.0;
                                         float b2_lum = wf_luminance(b2_add);
@@ -415,11 +691,11 @@ void sec_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_weigh
                                 }
                                 else if (need_mb_ray && have_sharc)
                                 {
-                                    vec3 through = nearest_glass <= bt ? wf_transmission(origin, b_ray, bt, b_cone) : vec3(1.0);
+                                    vec3 through = nearest_glass <= bt ? wf_transmission(b_origin, b_ray, bt, b_cone) : vec3(1.0);
                                     float mb_p_hit = playable
                                         ? clamp(max(sharc_albedo.r, max(sharc_albedo.g, sharc_albedo.b)), 0.20, 0.85)
                                         : 1.0;
-                                    vec3 mb_w = min((sharc_albedo / mb_p_hit) * pt_diffuse_share(v, b_ray), vec3(0.92));
+                                    vec3 mb_w = min((sharc_albedo / mb_p_hit) * pt_diffuse_share(v, fol_transmit ? -b_ray : b_ray), vec3(0.92));
                                     vec3 mb_add = mb_w * min(brad, vec3(8.0)) * through;
                                     rad_h = wf_to_f16_rad(vec3(rad_h) + mb_add);
                                     sharc_rad_h = wf_to_f16_rad(vec3(sharc_rad_h) + mb_add);
@@ -620,6 +896,12 @@ void main()
     v.cone = vec2(wide, 0.0);
     v.triangle = prim;
     v.foliage = surf.foliage;
+    v.foliage_trans = surf.foliage ? clamp(surf.aux_weight, 0.0, 0.50) : 0.0;
+    if (v.foliage && v.foliage_trans <= 0.001 && material < PBR_MATERIALS_MAX)
+    {
+        float cold_trans = unpackHalf2x16(PBR_MAT_WORD(material, 31u)).x;
+        v.foliage_trans = (cold_trans > 0.001) ? clamp(cold_trans, 0.0, 0.50) : 0.16;
+    }
     if (pass.weather_params.x > 0.5 && pass.weather_params.x < 1.5 && pass.weather_params.z > 0.0)
     {
         lt2_weather_apply_surface(v.p, v.face, v.owner, v.n, v.roughness, v.f0, v.f90);
@@ -627,9 +909,9 @@ void main()
             v.n = v.face;
     }
 
-    if (!is_bounce2 && !sharc_eligible && !delta && cone.y >= 0.09 && v.roughness >= 0.75 &&
+    if (!is_bounce2 && !sharc_eligible && !delta && !v.foliage && cone.y >= 0.09 && v.roughness >= 0.75 &&
         max(v.f0.r, max(v.f0.g, v.f0.b)) < 0.20 &&
-        (own.seed.w & WF_FLAG_SHARC) != 0u)
+        (own.seed.w & WF_FLAG_SHARC) != 0u && lt2_lights_at(v.p).y == 0u)
     {
         float cell_sz = sharc_cell_size(v.p, pass.camera[0].xyz);
         if (hit_t > cell_sz && wide >= cell_sz)

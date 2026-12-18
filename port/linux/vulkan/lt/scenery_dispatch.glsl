@@ -783,15 +783,21 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
 
 #ifdef SCENERY_DISPATCH_SECONDARY
 // Convenience adapter shared identically by lt2_pt_wf_shade_model.comp & lt2_pt_ser_model.rchit.
+// Accepts canonical PbrMaterial clearcoat_or_trans (0.24 grass / 0.16 shrub / 0.12 palm / 0.06 pine;
+// 0.0 for woody stems/bark/opaque) and propagates exact species transmitted diffuse share.
 void scenery_dispatch_secondary(
     uint sc_fam, int sc_prof, bool specular_path, float wide,
     mat4x3 to_world, vec3 ray_origin, mat3 tbn,
     vec2 uv_scaled, vec2 dx_scaled, vec2 dy_scaled,
     vec3 tex_result, vec3 illumination, float mask,
     vec3 world_pos, vec3 face_n, vec3 view_dir,
+    float foliage_trans_in,
     inout vec3 diffuse, inout vec3 emission, inout vec3 normal,
-    inout float roughness, inout vec3 f0, inout vec3 f90, inout bool foliage)
+    inout float roughness, inout vec3 f0, inout vec3 f90,
+    inout bool foliage, out float out_foliage_trans)
 {
+    out_foliage_trans = foliage ? clamp(foliage_trans_in, 0.0, 0.50) : 0.0;
+
     ScenerySurfaceIn s;
     s.sc_fam = sc_fam;
     s.sc_prof = sc_prof;
@@ -804,7 +810,7 @@ void scenery_dispatch_secondary(
     s.is_fp = false;
     s.is_secondary = true;
     s.foliage_in = foliage;
-    s.foliage_trans_in = foliage ? 0.16 : 0.0;
+    s.foliage_trans_in = out_foliage_trans;
     s.world_pos = world_pos;
     s.local_pos = vec3(0.0);
     s.local_geo_n = face_n;
@@ -852,7 +858,31 @@ void scenery_dispatch_secondary(
         f0 = o.f0;
         f90 = o.f90;
         foliage = o.foliage;
+        out_foliage_trans = o.foliage ? clamp(o.foliage_trans, 0.0, 0.50) : 0.0;
     }
+}
+
+// Backwards-compatible overload for callers without explicit species foliage_trans.
+void scenery_dispatch_secondary(
+    uint sc_fam, int sc_prof, bool specular_path, float wide,
+    mat4x3 to_world, vec3 ray_origin, mat3 tbn,
+    vec2 uv_scaled, vec2 dx_scaled, vec2 dy_scaled,
+    vec3 tex_result, vec3 illumination, float mask,
+    vec3 world_pos, vec3 face_n, vec3 view_dir,
+    inout vec3 diffuse, inout vec3 emission, inout vec3 normal,
+    inout float roughness, inout vec3 f0, inout vec3 f90, inout bool foliage)
+{
+    float unused_foliage_trans;
+    scenery_dispatch_secondary(
+        sc_fam, sc_prof, specular_path, wide,
+        to_world, ray_origin, tbn,
+        uv_scaled, dx_scaled, dy_scaled,
+        tex_result, illumination, mask,
+        world_pos, face_n, view_dir,
+        foliage ? 0.16 : 0.0,
+        diffuse, emission, normal,
+        roughness, f0, f90,
+        foliage, unused_foliage_trans);
 }
 #endif // SCENERY_DISPATCH_SECONDARY
 
