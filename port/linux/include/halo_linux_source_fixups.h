@@ -723,6 +723,14 @@ submission can be evicted while preserving active-camo, transparent/decal
 parts, modifier shields, mirrors, Photo Mode, and first-person weapons
 (port/linux/src/d3d8_device.c; kill-switch HALO_PT_SKIP_D3D8_MODELS=0) */
 int halo_world_rt_pt_skip_d3d8_models(void);
+/* whether pure PT physical water optics (lt2_pt_water_under.comp +
+lt2_pt_ser_water.rgen) own underwater Snell refraction and far-horizon
+atmospheric extinction for the current primary window, so redundant legacy
+D3D8 water_fog_beyond_world and water_refraction passes can be evicted while
+preserving water bumpmap ripples, Fresnel alpha mask, base tint, depth, and
+HALO_RT_REFLECTION_WATER layer + composite (port/linux/src/d3d8_device.c;
+kill-switch HALO_PT_SKIP_D3D8_WATER=0) */
+int halo_world_rt_pt_skip_d3d8_water(void);
 /* per-object toggle telling rasterizer_xbox_models.c to evict opaque D3D8
 model part draws and defer bone/lighting constant uploads for a VisBuf-owned
 world model while still submitting transparent parts, alpha-blended decals,

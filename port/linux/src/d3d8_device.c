@@ -10294,6 +10294,37 @@ int halo_world_rt_pt_skip_d3d8_models(void)
 #endif
 }
 
+int halo_world_rt_pt_skip_d3d8_water(void)
+{
+#if !defined(HALO_VULKAN) || defined(HALO_VR)
+	return 0;
+#else
+	static int env_allowed = -1;
+	struct render_target_entry *color;
+
+	if (env_allowed < 0)
+	{
+		const char *skip_water = getenv("HALO_PT_SKIP_D3D8_WATER");
+		const char *pt = getenv("HALO_PT");
+		const char *reference = getenv("HALO_PT_REFERENCE");
+		const char *caustics = getenv("HALO_PT_WATER_CAUSTICS");
+
+		env_allowed = !(skip_water && *skip_water && atoi(skip_water) == 0) &&
+			!(pt && strcmp(pt, "0") == 0) &&
+			!(reference && *reference && atoi(reference) != 0) &&
+			!(caustics && caustics[0] == '0');
+	}
+	if (!env_allowed || !pt_fast_path_on() || !device.gl_ready || preparation.active || journal_recording ||
+		journal_playing || xgpu_manifest_recording() || device.immediate_active || sky_planet_active ||
+		photo_mode_pt_native() || !world_rt_material_pass_on() || !compose_lights() || !lt_lights_pass_on())
+		return 0;
+	color = render_target_get(device.render_target);
+	if (!color || color->target.samples > 1 || color->target.layers > 1)
+		return 0;
+	return 1;
+#endif
+}
+
 int halo_world_rt_prepass_lightmap_skips(void const *shader, short permutation)
 {
 	struct render_target_entry *color;
