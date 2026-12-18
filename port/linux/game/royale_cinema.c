@@ -885,7 +885,7 @@ static void cinema_draw_victory(
 	rather than cut it off) */
 	if (royale_round_none_left())
 	{
-		real scale = MIN(3.0f, 3.0f * (real)(window.x1 - window.x0) / CINEMA_NONE_LEFT_WIDTH);
+		real scale = PIN(3.0f * (real)(window.x1 - window.x0) / CINEMA_NONE_LEFT_WIDTH, 0.5f, 3.0f);
 
 		cinema_text(&bounds, large, 2, scale, CINEMA_NONE_LEFT_LINE, 0.85f, 0.25f, 0.2f, fade);
 		return;

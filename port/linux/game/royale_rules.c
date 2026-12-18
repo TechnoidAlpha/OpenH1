@@ -536,10 +536,12 @@ void royale_rules_tick(
 	case ROYALE_RULES_PHASE_LOBBY:
 		/* (with draws, Glassed's: the lobby's clock waits for its first
 		player, so a server nobody joined never starts a game no one can join;
-		its start moves with it, as phase_time is match_time - phase_start on
-		every machine) */
+		the match clock stands still with it, so the game's length leaves out
+		the wait and the state does not change each tick, and its start moves
+		with it, as phase_time is match_time - phase_start on every machine) */
 		if (settings->draws && !royale_rules_anyone_joined(rules))
 		{
+			rules->match_time--;
 			rules->phase_start = rules->match_time;
 			rules->phase_time = 0;
 			return;

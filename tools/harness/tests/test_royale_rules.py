@@ -133,6 +133,8 @@ NEGATIVE_CONTROLS = {
     # the lobby held but its start left behind (each machine's clock its own)
     "empty-lobby-start-kept": (("\t\t\trules->phase_start = rules->match_time;\n\t\t\trules->phase_time = 0;",
                                 "\t\t\trules->phase_time = 0;"), "lone-squad"),
+    # the match clock left running through the wait
+    "empty-lobby-clock-runs": (("\t\t\trules->match_time--;\n", ""), "lone-squad"),
     # Royale's empty lobby held too
     "empty-lobby-royale-held": (("\t\tif (settings->draws && !royale_rules_anyone_joined(rules))",
                                  "\t\tif (!royale_rules_anyone_joined(rules))"), "lone-squad"),

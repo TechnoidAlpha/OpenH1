@@ -820,13 +820,18 @@ static void case_lone_squad(void)
 	{
 		long tick;
 
+		long before;
+
 		start_glassed(&glassed, 1, 1);
 		royale_rules_reset(&rules);
+		before = rules.match_time;
 		for (tick = 0; tick < 3 * glassed.lobby_ticks; tick++)
 			royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
 		CHECK(rules.phase == ROYALE_RULES_PHASE_LOBBY && rules.phase_time == 0 &&
 			rules.phase_start == rules.match_time, "an empty Glassed lobby: phase %d, its time %ld, start %ld of %ld",
 			rules.phase, rules.phase_time, rules.phase_start, rules.match_time);
+		CHECK(rules.match_time == before, "an empty Glassed lobby's match clock ran: %ld from %ld", rules.match_time,
+			before);
 		royale_rules_join(&rules, 0);
 		for (tick = 0; tick < glassed.lobby_ticks + 1 && rules.phase == ROYALE_RULES_PHASE_LOBBY; tick++)
 			royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
