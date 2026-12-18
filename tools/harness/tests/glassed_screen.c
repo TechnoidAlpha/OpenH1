@@ -738,6 +738,14 @@ int main(int argc, char **argv)
 		for (index = 0; index < count; index++)
 			CHECK(others[index] != player(7), "the viewer tagged");
 		CHECK(glassed_screen_squad_others(player(7), others, 2) == 2, "more tags than there is room for");
+		/* a hole at seat 1 (player 7 gone): the seats after it still tagged */
+		fake_seats[3][1] = NONE;
+		count = glassed_screen_squad_others(player(6), others, 4);
+		CHECK(count == 2 && others[0] == player(10) && others[1] == player(11),
+			"a squad of four with a hole at seat 1: %d tags", count);
+		count = glassed_screen_squad_others(player(11), others, 4);
+		CHECK(count == 2 && others[0] == player(6) && others[1] == player(10),
+			"a squad of four with a hole at seat 1 (from the last seat): %d tags", count);
 		/* Royale's HUD tags royale_squadmate_of's mate, not these */
 		fake_game(FALSE, TRUE, FALSE);
 		CHECK(glassed_screen_squad_others(player(4), others, 4) == 0, "Royale tagged by Glassed's rule");

@@ -73,6 +73,10 @@ NEGATIVE_CONTROLS = {
     # the HUD's tags from a viewer it does not know: the viewer tagged
     "others-viewer": (("found = glassed_screen_tag_slots(glassed_screen_slot(viewer_player_index),",
                        "found = glassed_screen_tag_slots(NONE,"), "squad-others", "a squad of two"),
+    # an empty seat ends the squad: the seats after it hidden
+    "squad-hole": (("\t\tif (member == NONE)\n\t\t\tcontinue;\n\t\tmembers[count++] = member;",
+                    "\t\tif (member == NONE)\n\t\t\tbreak;\n\t\tmembers[count++] = member;"), "squad-others",
+                   "a squad of four with a hole at seat 1"),
     # any squad's player taken for a squadmate
     "squadmate-any-squad": (("return player_index != NONE && squad != NONE && royale_squad_of(player_index) == squad;",
                              "return player_index != NONE && squad != NONE;"), "squadmate",
@@ -135,7 +139,8 @@ def generated(fault=None):
         function(screen, "glassed_screen_slot"), function(screen, "glassed_screen_pings"),
         function(screen, "glassed_screen_ping_sees"),
         function(screen, "glassed_screen_pod_fall"), function(screen, "glassed_screen_callout_step"),
-        function(screen, "glassed_screen_pod_falls"), function(screen, "glassed_screen_squad_others"),
+        function(screen, "glassed_screen_pod_falls"), function(screen, "glassed_screen_squad_members"),
+        function(screen, "glassed_screen_squad_others"),
         function(screen, "glassed_screen_ping_squadmate"),
         function(markers, "markers_available"), function(markers, "markers_player_index"),
         function(markers, "markers_sees"), function(markers, "markers_unit_team"),

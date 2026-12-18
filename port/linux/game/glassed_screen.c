@@ -433,6 +433,26 @@ static long glassed_screen_living_unit(
 	return player->unit_index;
 }
 
+/* the squad's players in seat order, an empty seat (its player gone)
+passed over; how many */
+static short glassed_screen_squad_members(
+	short squad,
+	long *members)
+{
+	short count = 0;
+	short seat;
+
+	for (seat = 0; squad != NONE && seat < GLASSED_SCREEN_MAXIMUM_SQUAD; seat++)
+	{
+		long member = royale_squad_member(squad, seat);
+
+		if (member == NONE)
+			continue;
+		members[count++] = member;
+	}
+	return count;
+}
+
 /* the island's land box: Glassed's, else the play bounds */
 static void glassed_screen_land(
 	real *minimum,
@@ -490,7 +510,9 @@ boolean glassed_screen_model_build(
 	long viewer = local_player_index != NONE ? local_player_get_player_index(local_player_index) : NONE;
 	long fall_start[GLASSED_SCREEN_MAXIMUM_PODS];
 	long planned[GLASSED_SCREEN_MAXIMUM_PODS];
+	long members[GLASSED_SCREEN_MAXIMUM_SQUAD];
 	long unit_index;
+	short member_count;
 	short squad;
 	short index;
 	real_point2d ring;
@@ -515,12 +537,11 @@ boolean glassed_screen_model_build(
 		input.viewer_facing = atan2f(looking.j, looking.i);
 	}
 	squad = royale_squad_of(viewer);
-	for (index = 0; squad != NONE && index < GLASSED_SCREEN_MAXIMUM_SQUAD; index++)
+	member_count = glassed_screen_squad_members(squad, members);
+	for (index = 0; index < member_count; index++)
 	{
-		long member = royale_squad_member(squad, index);
+		long member = members[index];
 
-		if (member == NONE)
-			break;
 		input.squad_slot[input.squad_count] = glassed_screen_slot(member);
 		unit_index = glassed_screen_living_unit(member);
 		if (unit_index != NONE)
@@ -598,8 +619,10 @@ short glassed_screen_squad_others(
 	short maximum)
 {
 	long members[GLASSED_SCREEN_MAXIMUM_SQUAD];
+	long member_slots[GLASSED_SCREEN_MAXIMUM_SQUAD];
 	long slots[GLASSED_SCREEN_MAXIMUM_SQUAD];
 	short squad = glassed_screen_on() ? royale_squad_of(viewer_player_index) : NONE;
+	short member_count;
 	short count = 0;
 	short found;
 	short index;
@@ -607,28 +630,18 @@ short glassed_screen_squad_others(
 
 	if (squad == NONE)
 		return 0;
-	for (seat = 0; seat < GLASSED_SCREEN_MAXIMUM_SQUAD; seat++)
-	{
-		long member = royale_squad_member(squad, seat);
-
-		if (member == NONE)
-			break;
-		members[count++] = glassed_screen_slot(member);
-	}
-	found = glassed_screen_tag_slots(glassed_screen_slot(viewer_player_index), members, count, slots);
+	member_count = glassed_screen_squad_members(squad, members);
+	for (seat = 0; seat < member_count; seat++)
+		member_slots[seat] = glassed_screen_slot(members[seat]);
+	found = glassed_screen_tag_slots(glassed_screen_slot(viewer_player_index), member_slots, member_count, slots);
 	/* (each slot's player again, in seat order) */
-	count = 0;
 	for (index = 0; index < found && count < maximum; index++)
 	{
-		for (seat = 0; seat < GLASSED_SCREEN_MAXIMUM_SQUAD; seat++)
+		for (seat = 0; seat < member_count; seat++)
 		{
-			long member = royale_squad_member(squad, seat);
-
-			if (member == NONE)
-				break;
-			if (glassed_screen_slot(member) == slots[index])
+			if (member_slots[seat] == slots[index])
 			{
-				others[count++] = member;
+				others[count++] = members[seat];
 				break;
 			}
 		}
