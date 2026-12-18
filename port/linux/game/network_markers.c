@@ -46,8 +46,10 @@ pinger's: markers_enemy_color).
 
 Who sees it: in the campaign (co-op, split screen) every player; in a
 multiplayer game with teams, the player's team; in a game without teams,
-nobody (pings are not sent), nor in a game of one player alone on this
-machine (markers_available). A network game's are OpenH1's own, in an OpenH1
+nobody (pings are not sent), but in a Glassed game the player's squad,
+never a gulag fighter (glassed_screen.c); nor in a game of one player
+alone on this machine (markers_available). A network game's are OpenH1's
+own, in an OpenH1
 game alone (network_standard_agreed_rate: none in a Legacy game, nor to an
 OpenCE machine of a mixed one, network_standard_message_goes_to): a client
 sends its player's ping to the host (_distributed_message_marker_up,
@@ -118,6 +120,7 @@ test_hud_marks.py's.
 #include "network_chat.h"
 #include "network_voice.h"
 #include "network_markers.h"
+#include "glassed_screen.h"
 #include "bitmaps/bitmap_group.h"
 #include "bitmaps/bitmaps.h"
 #include "cache/texture_cache.h"
@@ -449,7 +452,8 @@ static boolean markers_available(
 	/* (in_game first: the pads are read before the game's time is made) */
 	if (!markers_globals.in_game || !game_in_progress())
 		return FALSE;
-	if (game_engine_running() && !game_engine_has_teams())
+	/* port: (and a Glassed game's, for its squads: glassed_screen.c) */
+	if (game_engine_running() && !game_engine_has_teams() && !glassed_screen_pings())
 		return FALSE;
 	switch (game_connection())
 	{
@@ -465,6 +469,13 @@ static boolean markers_available(
 	}
 }
 
+/* port: a player's index, from their datum */
+static long markers_player_index(
+	struct player_datum const *player)
+{
+	return DATUM_INDEX_NEW((long)(player - (struct player_datum const *)player_data->data), player->identifier);
+}
+
 /* whether the viewer sees the pinger's pings: their own; every player in
 the campaign; a team's in a game with teams */
 static boolean markers_sees(
@@ -477,6 +488,9 @@ static boolean markers_sees(
 		return TRUE;
 	if (!game_engine_running())
 		return TRUE;
+	/* port: a Glassed game's (no teams): a squad's (glassed_screen.c) */
+	if (!game_engine_has_teams() && glassed_screen_pings())
+		return glassed_screen_ping_sees(markers_player_index(pinger), markers_player_index(viewer));
 	return game_engine_has_teams() && pinger->team_index == viewer->team_index;
 }
 
@@ -769,6 +783,10 @@ static boolean markers_object_enemy(
 	*enemy_player = FALSE;
 	if (!object || !viewer_unit)
 		return FALSE;
+	/* port: a Glassed game's squad's own (every player's team is their own:
+	glassed_ai.h) */
+	if (enemy && glassed_screen_ping_squadmate(markers_player_index(viewer), object_index))
+		enemy = FALSE;
 	if (enemy && player_index_from_unit_index(object_index) != NONE)
 		*enemy_player = TRUE;
 	/* (the players riding it) */
@@ -781,7 +799,8 @@ static boolean markers_object_enemy(
 			break;
 		if (object_try_and_get_and_verify_type(rider_index, _object_mask_unit) &&
 			player_index_from_unit_index(rider_index) != NONE &&
-			game_team_is_enemy(viewer_team, rider->object.owner_team_index))
+			game_team_is_enemy(viewer_team, rider->object.owner_team_index) &&
+			!glassed_screen_ping_squadmate(markers_player_index(viewer), rider_index)) /* port: (Glassed's squad) */
 		{
 			*enemy_player = TRUE;
 		}
