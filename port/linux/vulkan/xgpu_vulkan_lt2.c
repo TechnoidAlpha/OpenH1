@@ -321,6 +321,7 @@ static struct
 	int enabled, reference, rr, bounces, samples, no_materials, replay_views;
 	int wavefront, wavefront_logged, sharc_on, sharc_valid, restir_gi_on, restir_gi_explicit, gi_valid,
 		restir_spec_on, restir_spec_explicit, spec_valid,
+		restir_pt_on, restir_pt_explicit, secondary_regir_on,
 		light_cdf_on, ray_sort_on, rough_spec_fold_on, unified_di_on, fused_resolve_on,
 		checker_di_on, rr_checker_di_on, quad_di_on, clean_guides_on, ser_bounce2_on,
 		spec_multibounce_on, di_fused_on,
@@ -521,6 +522,8 @@ int xgpu_vulkan_pt_on(void)
 			const char *clean_guides = getenv("HALO_PT_RR_CLEAN_GUIDES");
 			const char *ser_bounce2 = getenv("HALO_PT_SER_BOUNCE2");
 			const char *spec_mb = getenv("HALO_PT_SPEC_MULTIBOUNCE");
+			const char *restir_pt = getenv("HALO_PT_RESTIR_PT");
+			const char *sec_regir = getenv("HALO_PT_SECONDARY_REGIR");
 			const char *di_fused = getenv("HALO_PT_DI_FUSED");
 			if (!di_fused || !*di_fused)
 				di_fused = getenv("HALO_PT_FUSED_DECOUPLED");
@@ -545,6 +548,13 @@ int xgpu_vulkan_pt_on(void)
 			 * opt-in via HALO_PT_SER_BOUNCE2=1 so rough diffuse hits terminate into SHaRC. */
 			pt.spec_multibounce_on = pt.wavefront && !(spec_mb && !strcmp(spec_mb, "0"));
 			pt.ser_bounce2_on = pt.wavefront && ser_bounce2 && !strcmp(ser_bounce2, "1");
+			/* Wave 18B: Path-Space ReSTIR PT shift-mapped spatiotemporal reuse (default ON = 1;
+			 * 0 reverts to legacy ReSTIR GI/Glossy). Explicit HALO_PT_RESTIR_PT=1 also opts in on DLSS-RR. */
+			pt.restir_pt_explicit = (restir_pt && *restir_pt && strcmp(restir_pt, "0") != 0) ? 1 : 0;
+			pt.restir_pt_on = pt.wavefront && !(restir_pt && !strcmp(restir_pt, "0"));
+			/* Wave 18B: Secondary-Vertex ReGIR light-grid sampling (default ON = 1;
+			 * 0 reverts secondary bounce static-lamp draws to Light BVH / near-grid / CDF). */
+			pt.secondary_regir_on = pt.wavefront && !(sec_regir && !strcmp(sec_regir, "0"));
 			/* Wave 17A: Fused zero-RT DI + 1.5 KB LDS spatial reuse + overlapped di_vis ||
 			 * bounce_raygen defaults ON for AMD wave32 GPUs (where it wins clearly) and OFF
 			 * on NVIDIA Ada/Blackwell (where split di_unified + di_shade_unified_decoupled has

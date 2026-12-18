@@ -8,7 +8,8 @@
 #define SER_OWN_FLAG_SPEC_MULTIBOUNCE (1u << 30u) // Wave 17A: roughness-gated (<0.25) specular/glossy 2nd bounce (HALO_PT_SPEC_MULTIBOUNCE)
 
 // ser_flags bit layout:
-//   bits  0..5  : bounce-2 control flags
+//   bits  0..6  : bounce-2 control & x2 glossy flags
+//   bits  8..15 : quantized 8-bit hit-1 x2 roughness (0..255, when B2_DEFER_INIT)
 //   bits 16..31 : packed oct16 hit-1 geometric face normal (when B2_DEFER_INIT or B2_SHARC_ACC)
 #define SER_PAY_FLAG_BOUNCE2_NEXT  (1u << 0u) // b1 rchit -> rgen: trace Hardware SER bounce-2 ray
 #define SER_PAY_FLAG_IS_BOUNCE2    (1u << 1u) // rgen -> b2 rchit: this invocation is bounce 2
@@ -16,6 +17,8 @@
 #define SER_PAY_FLAG_B2_DELTA      (1u << 3u) // bounce-2 ray is mirror/delta glossy
 #define SER_PAY_FLAG_B2_DEFER_INIT (1u << 4u) // b1 deferred GI/Spec init write to rgen after bounce 2
 #define SER_PAY_FLAG_B2_SHARC_ACC  (1u << 5u) // rgen accumulates hit1_sharc + b2_diffuse into SHaRC
+#define SER_PAY_FLAG_X2_GLOSSY     (1u << 6u) // Wave 18B: hit-1 x2 has smooth glossy lobe (r < 0.35)
+#define SER_PAY_X2_ROUGH_SHIFT     8u         // Wave 18B: bits 8..15 hold 8-bit x2 roughness for ReSTIR PT
 
 struct SerPayload
 {

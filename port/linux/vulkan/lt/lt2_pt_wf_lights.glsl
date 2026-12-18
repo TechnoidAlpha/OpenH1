@@ -917,9 +917,10 @@ uint wf_lamp_bvh_draw_cell(vec3 c, float cell_r, float u, out float pdf)
         uvec4(0xFFFFFFFFu), uvec4(0xFFFFFFFFu), uvec4(0xFFFFFFFFu), uvec4(0xFFFFFFFFu), 1u,
         uvec2(0u), uvec2(0u), u, pdf);
 }
-bool wf_regir_cell_lookup(vec3 p, vec3 face, vec2 u_jit, uint count, out uint cell_base)
+bool wf_regir_cell_lookup_ex(vec3 p, vec3 face, vec2 u_jit, uint count, out uint cell_base, out bool is_c0)
 {
     cell_base = 0u;
+    is_c0 = false;
     if (lt2_buffers[WF_BUF_REGIR].words[3u] != WF_REGIR_MAGIC ||
         lt2_buffers[WF_BUF_REGIR].words[7u] != count)
         return false;
@@ -940,6 +941,7 @@ bool wf_regir_cell_lookup(vec3 p, vec3 face, vec2 u_jit, uint count, out uint ce
         uvec3 c = uvec3(fj);
         uint cid = c.x | (c.y << 4u) | (c.z << 8u);
         cell_base = WF_REGIR_HEADER + cid * WF_REGIR_SLOTS;
+        is_c0 = true;
         return true;
     }
     vec3 c1_origin = uintBitsToFloat(uvec3(
@@ -960,6 +962,12 @@ bool wf_regir_cell_lookup(vec3 p, vec3 face, vec2 u_jit, uint count, out uint ce
         return true;
     }
     return false;
+}
+
+bool wf_regir_cell_lookup(vec3 p, vec3 face, vec2 u_jit, uint count, out uint cell_base)
+{
+    bool unused_c0;
+    return wf_regir_cell_lookup_ex(p, face, u_jit, count, cell_base, unused_c0);
 }
 
 float wf_near_chance(uint at, uint k)

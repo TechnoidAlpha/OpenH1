@@ -91,12 +91,45 @@ vec3 wf_gi_clamp_radiance(vec3 L_o, float max_lum)
     return L_o;
 }
 
-// Single-image 16 B/px ReSTIR GI reservoir (RGBA32_UINT, eliminates separate gi_res_rad image):
+// Single-image 16 B/px ReSTIR GI / Path-Space ReSTIR PT reservoir (RGBA32_UINT):
 //   x: packHalf2x16(rel.xy) where rel = (kind == SKY) ? dir : (x_s - origin_p)
-//   y: packHalf2x16(vec2(rel.z, 0.0))
+//   y: bits  0..15 = packHalf2x16(rel.z)
+//      bits 16..31 = 16-bit Path-Space ReSTIR PT x2 descriptor (zero extra VRAM, 0 = legacy/diffuse):
+//                    bit  0     = WF_PT_META_VALID (1 = packed by ReSTIR PT)
+//                    bit  1     = WF_PT_META_GLOSSY_X2 (x2 has smooth glossy lobe)
+//                    bit  2     = WF_PT_META_SPEC_CHAIN (Lo2 includes Wave 17A bounce-2 specular chain)
+//                    bit  3     = WF_PT_META_MULTIBOUNCE (Lo2 includes bounce-2 radiance)
+//                    bits 4..11 = quantized 8-bit x2 roughness (0..255)
 //   z: wf_pack_weighted_radiance(L_o, W) (scale-invariant L*W with full FP32 exponent)
 //   w: meta (kind:2, eligible:1, M:5, carry/confidence:8, n_s:16)
-uvec4 wf_gi_pack(vec3 origin_p, vec4 pos, vec3 n_s, uint M, bool eligible, vec3 L_o, float W)
+#define WF_PT_META_VALID       1u
+#define WF_PT_META_GLOSSY_X2   2u
+#define WF_PT_META_SPEC_CHAIN  4u
+#define WF_PT_META_MULTIBOUNCE 8u
+
+uint wf_pt_pack_meta(float x2_rough, bool glossy_x2, bool spec_chain, bool multibounce)
+{
+    uint r8 = uint(clamp(round(x2_rough * 255.0), 0.0, 255.0));
+    return WF_PT_META_VALID
+        | (glossy_x2 ? WF_PT_META_GLOSSY_X2 : 0u)
+        | (spec_chain ? WF_PT_META_SPEC_CHAIN : 0u)
+        | (multibounce ? WF_PT_META_MULTIBOUNCE : 0u)
+        | (r8 << 4u);
+}
+
+float wf_pt_meta_roughness(uint pt_meta)
+{
+    if ((pt_meta & WF_PT_META_VALID) == 0u)
+        return 1.0;
+    return float((pt_meta >> 4u) & 0xFFu) * (1.0 / 255.0);
+}
+
+uint wf_gi_unpack_meta(uvec4 raw)
+{
+    return raw.y >> 16u;
+}
+
+uvec4 wf_gi_pack_pt(vec3 origin_p, vec4 pos, vec3 n_s, uint M, bool eligible, vec3 L_o, float W, uint pt_meta)
 {
     uint kind = (pos.w > 0.0) ? WF_RES_KIND_SURFACE : ((pos.w < 0.0) ? WF_RES_KIND_SKY : WF_RES_KIND_NONE);
     uint xy = 0u, z0 = 0u, rad_w = 0u;
@@ -109,7 +142,7 @@ uvec4 wf_gi_pack(vec3 origin_p, vec4 pos, vec3 n_s, uint M, bool eligible, vec3 
         {
             rel = clamp(rel, vec3(-65504.0), vec3(65504.0));
             xy = packHalf2x16(rel.xy);
-            z0 = packHalf2x16(vec2(rel.z, 0.0));
+            z0 = (packHalf2x16(vec2(rel.z, 0.0)) & 0xFFFFu) | ((pt_meta & 0xFFFFu) << 16u);
             rad_w = wf_pack_weighted_radiance(L_o, W);
         }
     }
@@ -120,13 +153,18 @@ uvec4 wf_gi_pack(vec3 origin_p, vec4 pos, vec3 n_s, uint M, bool eligible, vec3 
     return uvec4(xy, z0, rad_w, meta);
 }
 
+uvec4 wf_gi_pack(vec3 origin_p, vec4 pos, vec3 n_s, uint M, bool eligible, vec3 L_o, float W)
+{
+    return wf_gi_pack_pt(origin_p, pos, n_s, M, eligible, L_o, W, 0u);
+}
+
 void wf_gi_unpack(uvec4 raw, vec3 origin_p, out vec4 pos, out vec3 n_s, out uint M, out bool eligible,
     out vec3 L_o, out float W)
 {
     uint meta = raw.w;
     uint kind = meta & 3u;
     float w = (kind == WF_RES_KIND_SURFACE) ? 1.0 : ((kind == WF_RES_KIND_SKY) ? -1.0 : 0.0);
-    vec3 rel = vec3(unpackHalf2x16(raw.x), unpackHalf2x16(raw.y).x);
+    vec3 rel = vec3(unpackHalf2x16(raw.x), unpackHalf2x16(raw.y & 0xFFFFu).x);
     pos = vec4((kind == WF_RES_KIND_SURFACE) ? (origin_p + rel) : rel, w);
     eligible = (meta & WF_RES_ELIGIBLE_BIT) != 0u;
     M = (meta >> 3u) & 31u;
@@ -134,12 +172,17 @@ void wf_gi_unpack(uvec4 raw, vec3 origin_p, out vec4 pos, out vec3 n_s, out uint
     wf_unpack_weighted_radiance(raw.z, L_o, W);
 }
 
-void wf_gi_store_init(ivec2 pixel, vec3 rel_or_dir, float signed_t, vec3 L_o, vec3 n_s)
+void wf_gi_store_init_pt(ivec2 pixel, vec3 rel_or_dir, float signed_t, vec3 L_o, vec3 n_s, uint pt_meta)
 {
     float cap = (own.seed.w & WF_FLAG_PLAYABLE) != 0u ? 6.0 : 24.0;
     vec3 c = wf_gi_clamp_radiance(L_o, cap);
     imageStore(lt2_uint_out[WF_IMG_GI_INIT_POS], wf_res_coord(pixel),
-        wf_gi_pack(vec3(0.0), vec4(rel_or_dir, signed_t), n_s, 1u, true, c, 1.0));
+        wf_gi_pack_pt(vec3(0.0), vec4(rel_or_dir, signed_t), n_s, 1u, true, c, 1.0, pt_meta));
+}
+
+void wf_gi_store_init(ivec2 pixel, vec3 rel_or_dir, float signed_t, vec3 L_o, vec3 n_s)
+{
+    wf_gi_store_init_pt(pixel, rel_or_dir, signed_t, L_o, n_s, 0u);
 }
 
 vec3 wf_prev_pixel_ray(ivec2 prev, uint owner)
@@ -211,6 +254,110 @@ float wf_reconnect_jacobian(vec3 x_src, vec3 x_dst, vec4 pos, vec3 n_s, float li
 float wf_gi_jacobian(vec3 x_src, vec3 x_dst, vec4 pos, vec3 n_s)
 {
     return wf_reconnect_jacobian(x_src, x_dst, pos, n_s, 4.0);
+}
+
+// Wave 18B: Path-Space ReSTIR PT (Lin et al. SIGGRAPH 2022) reconnection target, Jacobian & lobe gate.
+// Evaluates full receiver Fresnel-modulated diffuse BSDF along the reconnected direction wi.
+float wf_pt_gi_target(PtVertex v, vec4 pos, vec3 n_s, vec3 L_o, out vec3 wi)
+{
+    wi = vec3(0.0);
+    if (pos.w == 0.0)
+        return 0.0;
+    if (pos.w < 0.0)
+    {
+        float l2 = dot(pos.xyz, pos.xyz);
+        if (!(l2 > 1.0e-8))
+            return 0.0;
+        wi = pos.xyz * inversesqrt(l2);
+    }
+    else
+    {
+        vec3 to = pos.xyz - v.p;
+        float d2 = dot(to, to);
+        if (!(d2 > 1.0e-6))
+            return 0.0;
+        wi = to * inversesqrt(d2);
+        if (!(dot(n_s, -wi) > 1.0e-3))
+            return 0.0;
+    }
+    if (dot(v.face, wi) <= 0.0)
+        return 0.0;
+    float cos_v = dot(v.n, wi);
+    if (!(cos_v > 0.0))
+        return 0.0;
+    float t = wf_luminance(L_o * pt_diffuse_share(v, wi)) * cos_v;
+    return (isnan(t) || isinf(t) || !(t > 0.0)) ? 0.0 : t;
+}
+
+// Exact area-to-solid-angle reconnection Jacobian |J_{src->dst}| = (cos(theta_2_dst) / cos(theta_2_src)) *
+// (dist_src^2 / dist_dst^2), symmetrically rejecting near-vertex (<5 cm), grazing (cos <= 0.05),
+// extreme-ratio (outside [1/limit, limit] within [0.1, 10.0]), and view-dependent glossy/spec-chain
+// x2 angle shifts so J_{src->dst} * J_{dst->src} == 1.0 identically in pairwise MIS (zero bias).
+float wf_pt_reconnect_jacobian(vec3 x_src, vec3 x_dst, vec4 pos, vec3 n_s, uint pt_meta, float limit)
+{
+    if (pos.w == 0.0)
+        return 0.0;
+    if (pos.w < 0.0)
+        return 1.0;
+    vec3 to_src = pos.xyz - x_src;
+    vec3 to_dst = pos.xyz - x_dst;
+    float d_src2 = dot(to_src, to_src);
+    float d_dst2 = dot(to_dst, to_dst);
+    if (!(d_src2 >= 2.5e-3) || !(d_dst2 >= 2.5e-3) || isinf(d_src2) || isinf(d_dst2))
+        return 0.0;
+    vec3 wo_src = -to_src * inversesqrt(d_src2);
+    vec3 wo_dst = -to_dst * inversesqrt(d_dst2);
+    float cos_src = dot(n_s, wo_src);
+    float cos_dst = dot(n_s, wo_dst);
+    if (!(cos_src > 0.05) || !(cos_dst > 0.05))
+        return 0.0;
+    if ((pt_meta & (WF_PT_META_GLOSSY_X2 | WF_PT_META_SPEC_CHAIN)) != 0u)
+    {
+        float r2 = wf_pt_meta_roughness(pt_meta);
+        float cos_min = (pt_meta & WF_PT_META_SPEC_CHAIN) != 0u
+            ? mix(0.992, 0.84, clamp(r2 * 4.0, 0.0, 1.0))
+            : mix(0.975, 0.72, clamp(r2 * 2.85, 0.0, 1.0));
+        if (dot(wo_src, wo_dst) < cos_min)
+            return 0.0;
+    }
+    float a = cos_dst * d_src2;
+    float b = cos_src * d_dst2;
+    if (!(a > 0.0) || !(b > 0.0) || max(a, b) > limit * min(a, b))
+        return 0.0;
+    float J = a / b;
+    return (isnan(J) || isinf(J)) ? 0.0 : J;
+}
+
+float wf_pt_gi_jacobian(vec3 x_src, vec3 x_dst, vec4 pos, vec3 n_s, uint pt_meta)
+{
+    return wf_pt_reconnect_jacobian(x_src, x_dst, pos, n_s, pt_meta, 8.0);
+}
+
+float wf_pt_spec_jacobian(vec3 x_src, vec3 x_dst, vec4 pos, vec3 n_s)
+{
+    return wf_pt_reconnect_jacobian(x_src, x_dst, pos, n_s, 0u, 4.0);
+}
+
+// Symmetric receiver BSDF lobe-compatibility predicate: prevents reconnecting sharp mirror/visor
+// reflections onto rough diffuse walls or mismatched GGX roughness bands.
+bool wf_pt_lobe_compatible(uvec4 surf0, float rough0, uvec4 surf1, float rough1, bool glossy_pass)
+{
+    bool g0 = (surf0.y & 0x40u) != 0u;
+    bool g1 = (surf1.y & 0x40u) != 0u;
+    if (glossy_pass)
+    {
+        if (g0 != g1)
+            return false;
+        float r_tol = clamp(0.35 * min(rough0, rough1), 0.04, 0.18);
+        return abs(rough0 - rough1) <= r_tol;
+    }
+    bool sharp0 = g0 && rough0 < 0.18;
+    bool sharp1 = g1 && rough1 < 0.18;
+    if (sharp0 != sharp1)
+        return false;
+    if (g0 != g1 && abs(rough0 - rough1) > 0.45)
+        return false;
+    return true;
 }
 
 // ---------- ReSTIR Glossy sample store + exact GGX target/VNDF/Jacobian helpers
@@ -931,25 +1078,39 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
     uint chosen_k = LT2_BAKE_NO_LAMP;
     float u0_bvh = use_bvh ? wf_random(h) : 0.0;
     uint regir_base = 0u;
-    bool use_regir_bounce = use_bvh && wf_regir_cell_lookup(v.p, v.face, wf_random_pair(h), count, regir_base);
-    uint regir_stride = use_regir_bounce ? max(WF_REGIR_SLOTS / uint(max(candidates, 1)), 1u) : 1u;
-    uint regir_start = use_regir_bounce ? (uint(u0_bvh * float(regir_stride)) % regir_stride) : 0u;
-    for (int m = 0; m < candidates; ++m)
+    bool regir_c0 = false;
+    bool sec_regir_on = (own.seed.w & WF_FLAG_SECONDARY_REGIR) != 0u;
+    bool use_regir_bounce = sec_regir_on && use_bvh &&
+        wf_regir_cell_lookup_ex(v.p, v.face, wf_random_pair(h), count, regir_base, regir_c0);
+    // Wave 18B: Secondary-Vertex ReGIR draws 8 stratified L2-resident candidates per indoor bounce
+    // (4 on sunlit/bounce-2) vs 2 Light-BVH descents, picking the locally dominant front-facing
+    // corridor emitter at near-zero cost while falling back cleanly to Light BVH if empty/OOB.
+    bool indoor_bounce = (lt2_sun_count() == 0) ||
+        (lt2_buffers[WF_BUF_COUNTS].words[12] == 0u && lt2_buffers[WF_BUF_COUNTS].words[13] == 0u);
+    int eff_candidates = use_regir_bounce
+        ? (indoor_bounce ? ((paired || candidates >= 4) ? 8 : 4) : 4)
+        : candidates;
+    uint regir_stride = use_regir_bounce ? max(WF_REGIR_SLOTS / uint(max(eff_candidates, 1)), 1u) : 1u;
+    uint regir_mask = regir_stride - 1u;
+    bool saw_valid_regir = false;
+    for (int m = 0; m < eff_candidates; ++m)
     {
         uint k;
         float listed = 0.0;
         bool lookup = false;
         if (use_regir_bounce)
         {
-            uint rslot = (regir_start + uint(m) * regir_stride) & (WF_REGIR_SLOTS - 1u);
+            uint rslot = (uint(m) * regir_stride + (wf_next(h) & regir_mask)) & (WF_REGIR_SLOTS - 1u);
             uint rword = lt2_buffers[WF_BUF_REGIR].words[regir_base + rslot];
             uint rk = rword & 0xFFFFu;
             k = rk == 0xFFFFu ? LT2_BAKE_NO_LAMP : rk;
             listed = wf_unpack_e6m10(rword >> 16u);
+            if (k < count && listed > 0.0)
+                saw_valid_regir = true;
         }
         else if (use_bvh)
         {
-            float u_bvh = fract(u0_bvh + float(m) / float(candidates));
+            float u_bvh = fract(u0_bvh + float(m) / float(eff_candidates));
             k = wf_lamp_bvh_draw(v.p, v.face, true, u_bvh, listed);
         }
         else
@@ -1026,11 +1187,53 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
             chosen_k = k;
         }
     }
+    float denom_candidates = float(eff_candidates);
+    // Clean Light-BVH fallback if every sampled slot in the ReGIR cell was unpopulated (0xFFFFu).
+    if (use_regir_bounce && !saw_valid_regir)
+    {
+        denom_candidates = float(candidates);
+        for (int m = 0; m < candidates; ++m)
+        {
+            float listed = 0.0;
+            float u_bvh = fract(u0_bvh + float(m) / float(candidates));
+            uint k = wf_lamp_bvh_draw(v.p, v.face, true, u_bvh, listed);
+            if (k >= count || !(listed > 0.0))
+                continue;
+            vec2 xi = wf_random_pair(h);
+            vec3 y;
+            float density, bound;
+#ifdef WF_SECONDARY_FAST_LAMP
+            vec3 f = pt_wf_lamp_fast(k, v.p, v.n, v.face, xi, y, density, bound);
+#else
+            vec3 f = pt_wf_lamp_draw(k, v.p, v.n, v.face, xi, false, y, density, bound);
+#endif
+            float f_lum = wf_luminance(f);
+            float target = f_lum > 0.0 ? pt_lamp_target(v, f, y, k) : 0.0;
+            if (!(target > 0.0) || !(density > 0.0) || isinf(target))
+                continue;
+            float q = listed * density;
+            float brdf_ratio = target / max(f_lum, 1.0e-12);
+            float max_w = (own.seed.w & WF_FLAG_PLAYABLE) != 0u
+                ? min(16.0 * bound, 32.0)
+                : (bound * min(brdf_ratio, 8.0)) / max(listed, 1.0e-6);
+            float weight = q > 0.0 ? min(target / q, max_w) : 0.0;
+            if (!(weight > 0.0) || isinf(weight))
+                continue;
+            sum += weight;
+            if (wf_random(h) * sum < weight)
+            {
+                chosen_target = target;
+                chosen_f = f;
+                chosen_y = y;
+                chosen_k = k;
+            }
+        }
+    }
     if (!(chosen_target > 0.0))
         return;
     if (paired)
     {
-        float keep = wf_secondary_shadow_probability(sum / float(candidates));
+        float keep = wf_secondary_shadow_probability(sum / denom_candidates);
         if (keep < 1.0)
         {
             if (wf_random(h) >= keep)
@@ -1038,13 +1241,13 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
             sum /= keep;
         }
     }
-    else if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && sum < 0.00025 * float(candidates))
+    else if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && sum < 0.00025 * denom_candidates)
         return;
     vec3 ray = chosen_y - origin;
     float length_to = length(ray);
     if (!(length_to > 0.0))
         return;
-    vec3 e = chosen_f * (sum / (float(candidates) * chosen_target)) *
+    vec3 e = chosen_f * (sum / (denom_candidates * chosen_target)) *
         wf_visible(origin, ray / length_to, length_to, v.cone);
     vec3 to_l = chosen_y - v.p;
     if (dot(to_l, to_l) > 0.0)
@@ -1546,7 +1749,11 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
     {
         ivec2 ray_pixel = ivec2(int(packed_flags & 0x3FFFu), int((packed_flags >> 14u) & 0x3FFFu));
         float ht = max(hit_t, 1.0e-4);
-        wf_gi_store_init(ray_pixel, (-v.v) * ht, ht, out_rt * rad, v.face);
+        bool x2_glossy = any(greaterThan(max(v.f0, v.f90), vec3(0.05))) && v.roughness < 0.35;
+        uint pt_meta = ((own.read.w & WF_READ_FLAG_RESTIR_PT) != 0)
+            ? wf_pt_pack_meta(v.roughness, x2_glossy, want_glossy_b2, want_multibounce || want_glossy_b2)
+            : 0u;
+        wf_gi_store_init_pt(ray_pixel, (-v.v) * ht, ht, out_rt * rad, v.face, pt_meta);
     }
     else if (spec_capture)
     {
@@ -1560,7 +1767,7 @@ void wf_shade_secondary_vertex(PtVertex v, vec3 emission_if_delta, vec3 primary_
             (own.seed.w & WF_FLAG_PLAYABLE) != 0u ? 8.0 : 32.0, reusable, local);
         ivec2 rc = wf_res_coord(ray_pixel);
         imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_POS], rc,
-            wf_res_pack_pos(vec4(v.p, max(hit_t, 1.0e-4)), v.face, 1u, 0.0, true));
+            wf_res_pack_pos(vec4(v.p, max(hit_t, 1.0e-4)), v.face, 1u, v.roughness, true));
         imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_RAD], rc,
             uvec4(wf_pack_rgb9e5(reusable), wf_pack_rgb9e5(local), 0u, 0u));
 #else
