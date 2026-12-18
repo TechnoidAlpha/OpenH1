@@ -124,6 +124,14 @@ symbols in this file:
 #include "lt_lights.h" /* port: port/linux/game/lt_lights.c */
 #include "royale_cinema.h" /* port: port/linux/game/royale_cinema.c */
 #include "ragdolls.h" /* port: display.ragdolls (port/linux/game/ragdolls.c) */
+#include "render_enumerate.h" /* port: render_enumerating (port/linux/game/render_enumerate.h) */
+#include "render_marks.h" /* port: render_marks_on (port/linux/include/render_marks.h) */
+
+/* (GOAT H1: rt_export.c's, when it is linked) */
+extern void rt_export_note_self_illumination(long unique_identifier, void const *shader,
+	real_rgb_color const *color, real_rgb_color const *change_color) __attribute__((weak));
+/* port: port/linux/game/overshield_effect.c */
+real const *overshield_effect_values(long unit_index, real const *values, boolean arms);
 
 /* ---------- constants */
 
@@ -320,12 +328,17 @@ static boolean rendered_objects_found_early = FALSE;
 /* port: TRUE while process_rendered_objects draws opaque objects under pure
 PT (HALO_PT=1) on a lit-live map whose compose ignores model_still_light */
 static boolean render_objects_pt_opaque_lit = FALSE;
+/* port: TRUE while process_rendered_objects runs under Mode 2 VisBuf PT so
+opaque world models already rasterized from rt.meshes[] skip redundant D3D8
+MODELS submission (Wave 16A; kill-switch HALO_PT_SKIP_D3D8_MODELS=0) */
+static boolean render_objects_pt_visbuf_skip_opaque = FALSE;
 
 /* port: whether an object hierarchy can read classic struct render_lighting
 when pure PT owns opaque model shading: projectiles (and their deletion ghosts
-in render_interpolation.c), widgets needing lighting (flags), modifier shaders
-(shields/effects), self-occluding transparency (Cortana), active camouflage, or
-any model with transparent / alpha-blended decal / Cortana / non-opaque shaders */
+in render_interpolation.c), widgets needing lighting (flags), active modifier
+shaders (shields/effects), self-occluding transparency (Cortana), active
+camouflage, or any model with transparent / alpha-blended decal / Cortana /
+non-opaque shaders */
 static boolean object_tree_needs_classic_lighting(
 	long object_index)
 {
@@ -341,7 +354,17 @@ static boolean object_tree_needs_classic_lighting(
 		if (!TEST_FLAG(object->object.flags, _object_invisible_bit))
 		{
 			if (definition->object.modifier_shader.index != NONE)
-				return TRUE;
+			{
+				struct shader const *mod_shader = shader_definition_get(
+					definition->object.modifier_shader.index);
+				real const *fn_values = render_interpolation_object_function_values(object_index);
+				real const *mod_values = TEST_FLAG(_object_mask_unit, object->object.type) ?
+					overshield_effect_values(object_index, fn_values, FALSE) :
+					fn_values;
+
+				if (rasterizer_model_modifier_shader_active(mod_shader, mod_values))
+					return TRUE;
+			}
 			if (TEST_FLAG(definition->object.flags, _object_transparency_self_occludes_bit))
 				return TRUE;
 			if (TEST_FLAG(_object_mask_unit, object->object.type))
@@ -523,8 +546,6 @@ boolean vr_grab_highlight(long object_index, struct render_lighting const *given
 #endif
 /* port: port/linux/game/shield_color.c */
 real_rgb_color const *shield_color_colors(long unit_index, real_rgb_color const *colors);
-/* port: port/linux/game/overshield_effect.c */
-real const *overshield_effect_values(long unit_index, real const *values, boolean arms);
 
 /* port: an object and what it carries drawn alone, lit as given, in the view
 the rasterizer has now (the menus' Spartan, in its own: port/linux/game/
@@ -951,55 +972,90 @@ static void render_object_list(
 						}
 					}
 
-					/* port: display.ambient_occlusion "world": the object drawn
-					(its own proxies do not shade it; its reference:
-					port/linux/game/world_ao.c) */
-					/* port: custom-posed draws (first-person legs, VR death body, menu
-					Spartan) differ from hit_skinned's full 3rd-person pose: keep
-					rays_owner intact but clear object_key before halo_world_ao_object
-					reads it so Mode 0 falls back to Xbox VS skinning */
-					world_ao_object_begin_posed(object_index,
-						legs || node_matrices != base_node_matrices);
-					/* port: display.temporal_aa: its nodes, kept for its motion
-					(port/linux/game/motion_vectors.c) */
-					motion_vectors_object(object_index, 0, node_matrices);
+					/* port: Wave 16A — Mode 2 VisBuf PT rasterizes opaque world models
+					directly from rt.meshes[]. Evict redundant D3D8 submission for
+					VisBuf-owned world models: skip render_model() entirely when the
+					model is pure opaque with no active modifier shader, or tell
+					rasterizer_xbox_models.c to skip only its opaque parts when it has
+					transparent/decal parts or an active modifier shield. Always keep
+					active-camo, projectiles, Cortana, custom-posed models (FP legs,
+					menu Spartan), mirrors, and child/widget traversal intact. */
+					{
+						boolean pt_visbuf_owned = render_objects_pt_visbuf_skip_opaque &&
+							!legs &&
+							node_matrices == base_node_matrices &&
+							object->object.type != _object_type_projectile &&
+							object->object.type != _object_type_sound_scenery &&
+							model_effect.type == _render_model_effect_type_none &&
+							!TEST_FLAG(definition->object.flags, _object_transparency_self_occludes_bit) &&
+							(object->object.parent_object_index != NONE ||
+							 TEST_FLAG(object->object.flags, _object_connected_to_map_bit));
+						boolean pt_skip_whole_model = pt_visbuf_owned &&
+							definition->object.model.index != NONE &&
+							!model_needs_classic_lighting(definition->object.model.index) &&
+							!rasterizer_model_modifier_shader_active(
+								model_effect.modifier_shader,
+								model_effect.modifier_animation.values);
+
+						if (!pt_skip_whole_model)
+						{
+							/* port: display.ambient_occlusion "world": the object drawn
+							(its own proxies do not shade it; its reference:
+							port/linux/game/world_ao.c) */
+							/* port: custom-posed draws (first-person legs, VR death body, menu
+							Spartan) differ from hit_skinned's full 3rd-person pose: keep
+							rays_owner intact but clear object_key before halo_world_ao_object
+							reads it so Mode 0 falls back to Xbox VS skinning */
+							world_ao_object_begin_posed(object_index,
+								legs || node_matrices != base_node_matrices);
+							/* port: display.temporal_aa: its nodes, kept for its motion
+							(port/linux/game/motion_vectors.c) */
+							motion_vectors_object(object_index, 0, node_matrices);
 #ifdef HALO_VR
-					/* port: a weapon the VR mode's right hand reaches for, lit
-					up as the holsters' weapons are (port/linux/game/
-					vr_grab.c) */
-					if (vr_grab_highlight(object_index, data->lighting, &grab_lighting, &model_effect))
-						lighting = &grab_lighting;
-					/* port: not the vehicle about the eye in a feed cockpit
-					(its cockpit is drawn below: port/linux/game/vr_cabin.c) */
-					if (!vr_cabin_hides_model(object_index))
+							/* port: a weapon the VR mode's right hand reaches for, lit
+							up as the holsters' weapons are (port/linux/game/
+							vr_grab.c) */
+							if (vr_grab_highlight(object_index, data->lighting, &grab_lighting, &model_effect))
+								lighting = &grab_lighting;
+							/* port: not the vehicle about the eye in a feed cockpit
+							(its cockpit is drawn below: port/linux/game/vr_cabin.c) */
+							if (!vr_cabin_hides_model(object_index))
 #endif
-					render_model(
-						definition->object.model.index,
-						level_of_detail_pixels,
-						node_matrices,
-						object->object.region_permutations,
-						change_colors,
-						function_values,
-						lighting,
-						&object->object.bounding_sphere_center,
-						object->object.bounding_sphere_radius,
-						&model_effect,
-						object_index,
-						object->object.forced_shader_permutation_index,
-						data->no_planar_fog ? FLAG(_render_model_no_planar_fog_bit) : 0);
+							{
+								if (pt_visbuf_owned)
+									rasterizer_models_pt_skip_opaque_set(TRUE);
+								render_model(
+									definition->object.model.index,
+									level_of_detail_pixels,
+									node_matrices,
+									object->object.region_permutations,
+									change_colors,
+									function_values,
+									lighting,
+									&object->object.bounding_sphere_center,
+									object->object.bounding_sphere_radius,
+									&model_effect,
+									object_index,
+									object->object.forced_shader_permutation_index,
+									data->no_planar_fog ? FLAG(_render_model_no_planar_fog_bit) : 0);
+								if (pt_visbuf_owned)
+									rasterizer_models_pt_skip_opaque_set(FALSE);
+							}
 #ifdef HALO_VR
-					/* port: the VR mode's cabin about the first player's seat,
-					what the vehicle's model lacks for the view from it, drawn as
-					the model was (port/linux/game/vr_cabin.c) */
-					vr_cabin_draw(
-						object_index,
-						definition->object.model.index,
-						node_matrices,
-						change_colors,
-						function_values,
-						data->lighting,
-						&model_effect);
+							/* port: the VR mode's cabin about the first player's seat,
+							what the vehicle's model lacks for the view from it, drawn as
+							the model was (port/linux/game/vr_cabin.c) */
+							vr_cabin_draw(
+								object_index,
+								definition->object.model.index,
+								node_matrices,
+								change_colors,
+								function_values,
+								data->lighting,
+								&model_effect);
 #endif
+						}
+					}
 
 					if (debug_objects)
 					{
@@ -1738,6 +1794,7 @@ static void process_rendered_objects(
 	VR builds where vr_grab_highlight/vr_cabin read data->lighting, and
 	debug_object_lights visualization) */
 	render_objects_pt_opaque_lit = FALSE;
+	render_objects_pt_visbuf_skip_opaque = FALSE;
 #ifndef HALO_VR
 	if (!data->shadow &&
 		!debug_object_lights &&
@@ -1747,7 +1804,23 @@ static void process_rendered_objects(
 		struct structure_bsp const *bsp = global_structure_bsp_get();
 
 		if (bsp && bsp->lightmaps.count > 0)
+		{
 			render_objects_pt_opaque_lit = TRUE;
+			if (!debug_objects &&
+				!render_marks_on &&
+				!render_enumerating &&
+				!rt_export_note_self_illumination &&
+				global_window_parameters.rasterizer_target == 0 &&
+				!render.camera.mirrored &&
+				render.environment_surface_count > 0 &&
+				rasterizer_debug_options.drawing_mode == 0 &&
+				rasterizer_debug_options.statistics_mode != 2 /* _rasterizer_statistics_mode_enabled */ &&
+				world_ao_rt_scene_ready() &&
+				halo_world_rt_pt_skip_d3d8_models())
+			{
+				render_objects_pt_visbuf_skip_opaque = TRUE;
+			}
+		}
 	}
 #endif
 
@@ -1760,6 +1833,7 @@ static void process_rendered_objects(
 		render_object(data);
 	}
 
+	render_objects_pt_visbuf_skip_opaque = FALSE;
 	render_objects_pt_opaque_lit = FALSE;
 
 	return;

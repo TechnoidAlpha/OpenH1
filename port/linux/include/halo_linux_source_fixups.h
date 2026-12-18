@@ -717,6 +717,21 @@ surface lighting (either during the single pre-pass walk or after it), so
 opaque-only objects' classic 2001 Xbox CPU lighting in render_objects.c is
 unused by material_draw.frag and compose.frag (port/linux/src/d3d8_device.c) */
 int halo_world_rt_pt_opaque_lit(void);
+/* whether Mode 2 VisBuf PT owns primary opaque world models (rt.meshes[] via
+lt2_visbuf) for the current primary window, so redundant opaque D3D8 MODELS
+submission can be evicted while preserving active-camo, transparent/decal
+parts, modifier shields, mirrors, Photo Mode, and first-person weapons
+(port/linux/src/d3d8_device.c; kill-switch HALO_PT_SKIP_D3D8_MODELS=0) */
+int halo_world_rt_pt_skip_d3d8_models(void);
+/* per-object toggle telling rasterizer_xbox_models.c to evict opaque D3D8
+model part draws and defer bone/lighting constant uploads for a VisBuf-owned
+world model while still submitting transparent parts, alpha-blended decals,
+and active modifier shields (source/rasterizer/xbox/rasterizer_xbox_models.c) */
+void rasterizer_models_pt_skip_opaque_set(int skip);
+/* whether a model's modifier_shader (e.g. energy shield plasma) will actually
+emit transparent geometry for the current animation function values
+(source/rasterizer/xbox/rasterizer_xbox_models.c) */
+int rasterizer_model_modifier_shader_active(void const *modifier_shader, float const *function_values);
 /* whether a tagged BSP lightmap draw during the world_ao pre-pass walk will
 be dropped by compose_left_out (its material draw supplies the pre-pass
 inputs instead), so the lightmap draw's D3D8/shader setup can be skipped

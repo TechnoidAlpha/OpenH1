@@ -6276,6 +6276,19 @@ static int skip_fp_motion_replay(void)
 	return enabled;
 }
 
+static int skip_d3d8_models(void)
+{
+	static int enabled = -1;
+
+	if (enabled < 0)
+	{
+		const char *skip = getenv("HALO_PT_SKIP_D3D8_MODELS");
+
+		enabled = !(skip && *skip && atoi(skip) == 0);
+	}
+	return enabled;
+}
+
 static VkShaderModule motion_resolve_lt2_shader(void)
 {
 	unsigned gen = xgpu_vulkan_lt_kernels_generation();
@@ -6562,23 +6575,30 @@ static int masking_left_out(uint32_t walked)
 {
 	struct stream_target *depth;
 	int kind = MATERIAL_KIND();
-	unsigned bits;
+	int pt_visbuf_model = skip_d3d8_models() && pt_primary_active() &&
+		xgpu_vulkan_lt2_primary_mode() == 2 && prepass.primary_drawn &&
+		kind == MATERIAL_KIND_MODEL;
+	unsigned bits = 0u;
 
 	if (debug_switch("HALO_LT_MASKING_DRAWN", &material.masking_drawn) || stream.preparing || !material.walk_depth ||
 		stream.depth != material.walk_depth || stream.views > 1 ||
 		!(kind == MATERIAL_KIND_MODEL ||
-		(kind == MATERIAL_KIND_FIRST_PERSON && prepass.direct_depth && skip_fp_motion_replay())) ||
-		walked >= material.models_seen || walked / 4 >= material.models_room)
+		(kind == MATERIAL_KIND_FIRST_PERSON && prepass.direct_depth && skip_fp_motion_replay())))
 		return 0;
-	bits = (material.models_drawn[walked / 4] >> ((walked % 4) * 2)) & 3u;
-	if (!(bits & 1u))
-		return 0;
+	if (!pt_visbuf_model)
+	{
+		if (walked >= material.models_seen || walked / 4 >= material.models_room)
+			return 0;
+		bits = (material.models_drawn[walked / 4] >> ((walked % 4) * 2)) & 3u;
+		if (!(bits & 1u))
+			return 0;
+	}
 	depth = target_get(stream.depth);
 	if (!depth || depth->image != material.walk_depth_image)
 		return 0;
 	if (!draw_motion_drawn())
 		return 1;
-	if ((bits & 2u) && skip_model_motion_replay() && xgpu_vulkan_lt_mode() && material.replaces &&
+	if ((pt_visbuf_model || (bits & 2u)) && skip_model_motion_replay() && xgpu_vulkan_lt_mode() && material.replaces &&
 		!(material.check > 0) && material.prepass_motion_ready &&
 		prepass.inputs && prepass.guides && (prepass.direct_depth || prepass.depth) &&
 		motion_resolve_lt2_shader() != VK_NULL_HANDLE)
@@ -13435,8 +13455,11 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 		if (prepass.direct_depth)
 		{
 			struct stream_target *depth = target_get(prepass.primed_depth);
+			int keep_direct = record->replay ||
+				(skip_d3d8_models() && pt_primary_active() &&
+				 xgpu_vulkan_lt2_primary_mode() == 2 && prepass.primary_drawn);
 
-			if (record->replay && depth && depth->image && depth == target_get(stream.depth))
+			if (keep_direct && depth && depth->image && depth == target_get(stream.depth))
 			{
 				depth->written++;
 				depth->depth_writes++;
@@ -13549,6 +13572,7 @@ static void stream_world_ao_prepass(void *context, const struct xgpu_stream_worl
 	pt_deferred_flush();
 	prepass.primed_depth = 0;
 	prepass.direct_depth = 0;
+	prepass.primary_drawn = 0;
 	prepass.motion_depth_snapshotted = 0;
 	prepass.replay_needed = 0;
 	xgpu_vulkan_light_shadows_end();
@@ -13955,6 +13979,7 @@ static void stream_frame_end(void *context)
 	material.walk_depth_image = NULL;
 	material.models_motion_skipped = 0;
 	prepass.direct_depth = 0;
+	prepass.primary_drawn = 0;
 	prepass.motion_depth_snapshotted = 0;
 	prepass.replay_needed = 0;
 	motion.drawn_dirty = 0;

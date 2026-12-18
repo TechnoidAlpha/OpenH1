@@ -10229,6 +10229,71 @@ int halo_world_rt_pt_opaque_lit(void)
 		xgpu_backend_compose_leaves_out(color->target.number)) ? 1 : 0;
 }
 
+int halo_world_rt_pt_skip_d3d8_models(void)
+{
+#if !defined(HALO_VULKAN) || defined(HALO_VR)
+	return 0;
+#else
+	static int env_allowed = -1;
+	struct render_target_entry *color;
+
+	if (env_allowed < 0)
+	{
+		const char *skip_models = getenv("HALO_PT_SKIP_D3D8_MODELS");
+		const char *pt = getenv("HALO_PT");
+		const char *visbuf = getenv("HALO_PT_VISBUF");
+		const char *primary = getenv("HALO_PT_PRIMARY_RAYS");
+		const char *reference = getenv("HALO_PT_REFERENCE");
+		const char *bounces_env = getenv("HALO_PT_BOUNCES");
+		const char *spp_env = getenv("HALO_PT_SPP");
+		const char *masking = getenv("HALO_LT_MASKING_DRAWN");
+		const char *skip_motion = getenv("HALO_LT2_SKIP_MODEL_MOTION_REPLAY");
+		const char *no_replay = getenv("HALO_WORLD_AO_NO_REPLAY");
+		int bounces = 1;
+		int spp = 0;
+
+		if (bounces_env && *bounces_env)
+		{
+			char *end = NULL;
+			long v = strtol(bounces_env, &end, 10);
+
+			if (end && !*end)
+				bounces = v < 1 ? 1 : v > 8 ? 8 : (int)v;
+		}
+		if (spp_env && *spp_env && strcmp(spp_env, "auto") != 0)
+		{
+			char *end = NULL;
+			long v = strtol(spp_env, &end, 10);
+
+			if (end && !*end)
+				spp = v < 1 ? 1 : v > 16 ? 16 : (int)v;
+			else
+				spp = 1;
+		}
+		env_allowed = !(skip_models && *skip_models && atoi(skip_models) == 0) &&
+			!(pt && strcmp(pt, "0") == 0) &&
+			!(visbuf && strcmp(visbuf, "0") == 0) &&
+			!(primary && strcmp(primary, "1") == 0 && !(visbuf && strcmp(visbuf, "1") == 0)) &&
+			!(reference && strcmp(reference, "1") == 0) &&
+			bounces == 1 && spp <= 3 &&
+			!(masking && *masking && atoi(masking) != 0) &&
+			!(skip_motion && *skip_motion && atoi(skip_motion) == 0) &&
+			no_replay == NULL;
+	}
+	if (!env_allowed || !pt_fast_path_on() || !device.gl_ready || preparation.active || journal_recording ||
+		journal_playing || xgpu_manifest_recording() || device.immediate_active || sky_planet_active ||
+		photo_mode_pt_native() || !world_rt_material_pass_on() || !compose_lights() ||
+		!halo_world_ao_prepass_found())
+		return 0;
+	color = render_target_get(device.render_target);
+	if (!color)
+		return 0;
+	return (world_ao.prepass ?
+		xgpu_backend_compose_walk_leaves_out(color->target.number) :
+		xgpu_backend_compose_leaves_out(color->target.number)) ? 1 : 0;
+#endif
+}
+
 int halo_world_rt_prepass_lightmap_skips(void const *shader, short permutation)
 {
 	struct render_target_entry *color;
