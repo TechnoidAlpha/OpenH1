@@ -565,9 +565,10 @@ void vkstream_dynamic_lights_halos(void *context, const struct xgpu_stream_dynam
 	sampler.address[0] = sampler.address[1] = sampler.address[2] = XGPU_VULKAN_ADDRESS_CLAMP;
 	sampler.anisotropy = 1;
 	draw.textures[0].image = depth->image;
-	/* (where the depth is their attachment too: its copy, target_depth_sampled) */
+	/* (where the depth is their attachment too: native read-only depth layout
+	avoids the full-res copy when HALO_VULKAN_READONLY_DEPTH is active) */
 	reads_depth = merged || (split && !depth->multisampled);
-	if (reads_depth && (copy = vkstream_target_depth_sampled(depth)) != NULL)
+	if (reads_depth && !xgpu_vulkan_readonly_depth_active() && (copy = vkstream_target_depth_sampled(depth)) != NULL)
 	{
 		draw.textures[0].image = copy;
 		reads_depth = 0;
@@ -650,22 +651,33 @@ void vkstream_dynamic_lights_halos(void *context, const struct xgpu_stream_dynam
 	vkstream_coalesced_draw_flush();
 	if (vkstream_pending_clear.active)
 		vkstream_pending_clear_flush(1, 1, 0);
-	vkstream_s->bound_mode = -1;
-	xgpu_vulkan_set_target_views(color->multisampled ? color->multisampled : color->image, merged ? depth->image :
-		split ? (depth->multisampled ? depth->multisampled : depth->image) : NULL, 0, layers);
-	draw.reads_depth = (uint8_t)reads_depth;
-	dynamic.stencil_reference = 0;
-	xgpu_vulkan_draw(&draw);
-	if (first_person)
 	{
-		dynamic.stencil_reference = 1;
-		draw.constants = first_person_constants;
+		struct xgpu_vulkan_image *halo_color = color->multisampled ? color->multisampled : color->image;
+		struct xgpu_vulkan_image *halo_depth = merged ? depth->image :
+			split ? (depth->multisampled ? depth->multisampled : depth->image) : NULL;
+		int same_targets = vkstream_s->bound_mode == 0 && vkstream_s->bound_color == halo_color &&
+			vkstream_s->bound_depth == halo_depth && vkstream_s->bound_base == 0 && vkstream_s->bound_views == layers;
+
+		if (!same_targets)
+		{
+			vkstream_s->bound_mode = -1;
+			xgpu_vulkan_set_target_views(halo_color, halo_depth, 0, layers);
+		}
+		draw.reads_depth = (uint8_t)reads_depth;
+		dynamic.stencil_reference = 0;
 		xgpu_vulkan_draw(&draw);
+		if (first_person)
+		{
+			dynamic.stencil_reference = 1;
+			draw.constants = first_person_constants;
+			xgpu_vulkan_draw(&draw);
+		}
+		if (vkstream_pass_trace.active)
+			vkstream_pt_pass_trace_mark("dynamic_lights_halos", color->image, merged || split ? depth->image : NULL, vkstream_sky.category);
+		/* (the stream's targets again, for what follows) */
+		if (!same_targets)
+			vkstream_targets_bind();
 	}
-	if (vkstream_pass_trace.active)
-		vkstream_pt_pass_trace_mark("dynamic_lights_halos", color->image, merged || split ? depth->image : NULL, vkstream_sky.category);
-	/* (the stream's targets again, for what follows) */
-	vkstream_targets_bind();
 }
 
 /* ---------- display.shadows "ray_traced" (xgpu_backend.h's
@@ -960,9 +972,10 @@ void vkstream_rt_shadows(void *context, const struct xgpu_stream_rt_shadows *rec
 	if (multisampled)
 		vkstream_target_resolve(depth);
 	draw.textures[0].image = depth->image;
-	/* (the depth their attachment too: its copy, target_depth_sampled) */
+	/* (the depth their attachment too: native read-only depth layout avoids
+	the full-res copy when HALO_VULKAN_READONLY_DEPTH is active) */
 	reads_depth = !multisampled;
-	if (reads_depth && (copy = vkstream_target_depth_sampled(depth)) != NULL)
+	if (reads_depth && !xgpu_vulkan_readonly_depth_active() && (copy = vkstream_target_depth_sampled(depth)) != NULL)
 	{
 		draw.textures[0].image = copy;
 		reads_depth = 0;

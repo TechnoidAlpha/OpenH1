@@ -1070,7 +1070,11 @@ struct xgpu_vulkan_image *vkstream_target_depth_sampled(struct stream_target *ta
 uint32_t vkstream_prepass_prime_begin(int *cleared, float *value);
 void vkstream_prepass_prime_end(uint32_t replay);
 void vkstream_textures_bind(void);
-int vkstream_effect_textures(struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES]);
+extern int xgpu_vulkan_readonly_depth_active(void);
+extern void xgpu_vulkan_pass_next_hint(uint32_t hints);
+#define XGPU_VK_HINT_DEPTH_SAMPLE_RO (1u << 8)
+
+int vkstream_effect_textures(struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES], int writes_depth);
 void vkstream_targets_bind(void);
 void vkstream_coalesced_draw_flush(void);
 struct stream_target *vkstream_target_get(uint32_t number);
@@ -1120,7 +1124,9 @@ void vkstream_sky_deferred_end(void);
 struct xgpu_vulkan_image *vkstream_traced_screen(const struct xgpu_vulkan_image_description *size);
 void vkstream_glass_batch_flush(void);
 void vkstream_traced_glass(void);
-int vkstream_refraction_textures(struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES]);
+int vkstream_refraction_textures(struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES], int writes_depth,
+	int *reads_depth_out);
+void vkstream_water_bump_forget(uint32_t target_id);
 int vkstream_decal_categories(uint32_t category);
 void vkstream_decal_pipeline(struct xgpu_vulkan_pipeline_description *pipeline);
 int vkstream_decal_draw(const struct draw_input *input);

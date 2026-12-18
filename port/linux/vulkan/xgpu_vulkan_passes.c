@@ -559,9 +559,78 @@ enum
 	XGPU_VK_HINT_CLEAR_EXTRA_2     = 1u << 5,
 	XGPU_VK_HINT_EXTRA_1_NONE      = 1u << 6,
 	XGPU_VK_HINT_STENCIL_NONE      = 1u << 7,
+	XGPU_VK_HINT_DEPTH_SAMPLE_RO   = 1u << 8,
 };
 
 static uint32_t next_pass_hints;
+static int readonly_depth_env = -1;
+static struct xgpu_vulkan_image *pass_depth_ro_image;
+static const struct xgpu_vulkan_image *last_texture_ro_depth;
+static const struct xgpu_vulkan_image *pushed_texture_ro_depth;
+
+/* HALO_VULKAN_READONLY_DEPTH (default ON = 1): transition single-sampled depth
+attachments to VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL during passes
+that test and sample depth without writing depth or stencil, eliminating
+per-frame full-res depth copies while satisfying driver HTILE/HiZ decompression
+requirements (fixes #1247 without vkCmdCopyImage). Set to 0 to fall back to
+target_depth_sampled() copies. */
+static int readonly_depth_enabled(void)
+{
+	if (readonly_depth_env < 0)
+	{
+		const char *env = getenv("HALO_VULKAN_READONLY_DEPTH");
+
+		readonly_depth_env = (!env || !*env || strcmp(env, "0") != 0) ? 1 : 0;
+	}
+	return readonly_depth_env;
+}
+
+int xgpu_vulkan_readonly_depth_active(void)
+{
+	return readonly_depth_enabled() && !vk.deferred;
+}
+
+static void pass_depth_layout_transition(VkCommandBuffer commands, struct xgpu_vulkan_image *image,
+	VkImageLayout old_layout, VkImageLayout new_layout)
+{
+	VkImageMemoryBarrier barrier_info;
+	VkPipelineStageFlags src_stages, dst_stages;
+
+	memset(&barrier_info, 0, sizeof(barrier_info));
+	barrier_info.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	barrier_info.oldLayout = old_layout;
+	barrier_info.newLayout = new_layout;
+	barrier_info.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier_info.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier_info.image = image->image;
+	barrier_info.subresourceRange.aspectMask = image->aspect;
+	barrier_info.subresourceRange.baseMipLevel = 0;
+	barrier_info.subresourceRange.levelCount = image->description.levels ? image->description.levels : 1u;
+	barrier_info.subresourceRange.baseArrayLayer = 0;
+	barrier_info.subresourceRange.layerCount = image->description.depth_or_layers ? image->description.depth_or_layers : 1u;
+	if (new_layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)
+	{
+		src_stages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+			VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+		dst_stages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+			VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+		barrier_info.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+			VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+		barrier_info.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+	}
+	else
+	{
+		src_stages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+			VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+		dst_stages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+			VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+		barrier_info.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+		barrier_info.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+			VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT |
+			VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+	}
+	vkCmdPipelineBarrier(commands, src_stages, dst_stages, 0, 0, NULL, 0, NULL, 1, &barrier_info);
+}
 
 void xgpu_vulkan_pass_next_hint(uint32_t hints)
 {
@@ -656,6 +725,7 @@ static int pass_begin(uint32_t clear_parts, const float clear_color[4], float cl
 	VkRenderingInfo rendering;
 	struct xgpu_vulkan_image *size_of = vk.color ? vk.color : vk.depth;
 	uint32_t hints;
+	int depth_ro_layout = 0;
 
 	if (vk.pass_active)
 		return 1;
@@ -737,15 +807,23 @@ static int pass_begin(uint32_t clear_parts, const float clear_color[4], float cl
 	}
 	if (vk.depth)
 	{
+		depth_ro_layout = vk.pass_reads_depth && !vk.deferred && readonly_depth_enabled() &&
+			vk.depth->description.samples <= 1 && !(clear_parts & (XGPU_VULKAN_CLEAR_DEPTH | XGPU_VULKAN_CLEAR_STENCIL));
 		memset(&depth, 0, sizeof(depth));
 		depth.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
 		depth.imageView = attachment_view(vk.depth, vk.layer, vk.views);
-		depth.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+		depth.imageLayout = depth_ro_layout ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
 		if (!depth.imageView)
 			return 0;
 		depth.clearValue.depthStencil.depth = clear_depth;
 		depth.clearValue.depthStencil.stencil = clear_stencil & 0xff;
-		if (hints & XGPU_VK_HINT_DEPTH_DISCARD)
+		if (depth_ro_layout)
+		{
+			depth.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+			depth.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+			stencil = depth;
+		}
+		else if ((hints & XGPU_VK_HINT_DEPTH_DISCARD) && !vk.pass_reads_depth)
 		{
 			depth.loadOp = (clear_parts & XGPU_VULKAN_CLEAR_DEPTH) ?
 				VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
@@ -757,7 +835,8 @@ static int pass_begin(uint32_t clear_parts, const float clear_color[4], float cl
 		else
 		{
 			depth.loadOp = (clear_parts & XGPU_VULKAN_CLEAR_DEPTH) ? VK_ATTACHMENT_LOAD_OP_CLEAR :
-				((hints & XGPU_VK_HINT_DEPTH_DONT_CARE) ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD);
+				((hints & XGPU_VK_HINT_DEPTH_DONT_CARE) && !vk.pass_reads_depth ? VK_ATTACHMENT_LOAD_OP_DONT_CARE :
+				VK_ATTACHMENT_LOAD_OP_LOAD);
 			depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
 			/* (a pass that samples its depth or only tests it writes none of it:
 			nothing to store, which a tiler would write back to memory again) */
@@ -765,7 +844,8 @@ static int pass_begin(uint32_t clear_parts, const float clear_color[4], float cl
 				depth.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
 			stencil = depth;
 			stencil.loadOp = (clear_parts & XGPU_VULKAN_CLEAR_STENCIL) ? VK_ATTACHMENT_LOAD_OP_CLEAR :
-				((hints & XGPU_VK_HINT_STENCIL_DONT_CARE) ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD);
+				((hints & XGPU_VK_HINT_STENCIL_DONT_CARE) && !vk.pass_reads_depth ? VK_ATTACHMENT_LOAD_OP_DONT_CARE :
+				VK_ATTACHMENT_LOAD_OP_LOAD);
 			if (hints & (XGPU_VK_HINT_DEPTH_READ_ONLY | XGPU_VK_HINT_STENCIL_NONE))
 				stencil.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
 		}
@@ -804,6 +884,12 @@ static int pass_begin(uint32_t clear_parts, const float clear_color[4], float cl
 		vk.direct_pass.area = rendering.renderArea;
 		vk.direct_pass.color.image = rendering.colorAttachmentCount ? vk.color : NULL;
 		vk.direct_pass.depth.image = rendering.pDepthAttachment ? vk.depth : NULL;
+		if (depth_ro_layout)
+		{
+			pass_depth_layout_transition(vk.slot->main, vk.depth, VK_IMAGE_LAYOUT_GENERAL,
+				VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+			pass_depth_ro_image = vk.depth;
+		}
 		vkCmdBeginRendering(vk.slot->main, &rendering);
 		vk.pass_commands = vk.slot->main;
 	}
@@ -859,6 +945,12 @@ static void pass_end_body(void)
 	else
 	{
 		vkCmdEndRendering(vk.slot->main);
+		if (pass_depth_ro_image)
+		{
+			pass_depth_layout_transition(vk.slot->main, pass_depth_ro_image,
+				VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+			pass_depth_ro_image = NULL;
+		}
 		pass_barrier(vk.slot->main);
 		pass_times_mark_segment(vk.slot->main, &vk.direct_pass, 0);
 		timing_mark(vk.slot->main, &vk.direct_pass, 0, 0);
@@ -1914,7 +2006,7 @@ static struct texture_set_entry *texture_set_take(const struct texture_set_key *
 /* (the stages' images: their views and samplers, and what this submission
 uses for a descriptor set or a pushed set) */
 static int texture_images(const struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES],
-	VkDescriptorImageInfo images[XGPU_VULKAN_TEXTURES])
+	VkDescriptorImageInfo images[XGPU_VULKAN_TEXTURES], const struct xgpu_vulkan_image *ro_depth)
 {
 	struct xgpu_vulkan_image *sampled[XGPU_VULKAN_TEXTURES];
 	int stage;
@@ -1948,7 +2040,8 @@ static int texture_images(const struct xgpu_vulkan_texture textures[XGPU_VULKAN_
 				return 0;
 			images[stage].imageView = image->sampled_stencil;
 		}
-		images[stage].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+		images[stage].imageLayout = (ro_depth && image == ro_depth) ?
+			VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
 		sampled[stage] = image;
 	}
 	/* (its images used by this submission: destroyed after it) */
@@ -1960,7 +2053,8 @@ static int texture_images(const struct xgpu_vulkan_texture textures[XGPU_VULKAN_
 /* the descriptor set of the stages' textures: the last draw's, one kept
 with the same views and samplers (the game's draws come back to the same
 few, frame after frame), or one written now */
-static VkDescriptorSet texture_set(const struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES])
+static VkDescriptorSet texture_set_for(const struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES],
+	const struct xgpu_vulkan_image *ro_depth)
 {
 	VkDescriptorImageInfo images[XGPU_VULKAN_TEXTURES];
 	VkWriteDescriptorSet writes[XGPU_VULKAN_TEXTURES];
@@ -1970,9 +2064,10 @@ static VkDescriptorSet texture_set(const struct xgpu_vulkan_texture textures[XGP
 	uint32_t bucket;
 	int stage;
 
-	if (vk.last_texture_valid && !memcmp(vk.last_textures, textures, sizeof(vk.last_textures)))
+	if (vk.last_texture_valid && last_texture_ro_depth == ro_depth &&
+		!memcmp(vk.last_textures, textures, sizeof(vk.last_textures)))
 		return vk.last_texture_set;
-	if (!texture_images(textures, images))
+	if (!texture_images(textures, images, ro_depth))
 		return VK_NULL_HANDLE;
 	memset(&key, 0, sizeof(key));
 	for (stage = 0; stage < XGPU_VULKAN_TEXTURES; stage++)
@@ -1981,6 +2076,8 @@ static VkDescriptorSet texture_set(const struct xgpu_vulkan_texture textures[XGP
 		key.samplers[stage] = images[stage].sampler;
 		key.numbers[stage] = (textures[stage].image && textures[stage].image->sampled ? textures[stage].image :
 			vk.stand_ins[textures[stage].kind & 3])->number;
+		if (images[stage].imageLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)
+			key.numbers[stage] |= ((uint64_t)1u << 63);
 	}
 	bucket = (uint32_t)(bytes_hash64(&key, sizeof(key)) % TEXTURE_SET_BUCKETS);
 	entry = texture_set_find(&key, bucket);
@@ -1990,6 +2087,7 @@ static VkDescriptorSet texture_set(const struct xgpu_vulkan_texture textures[XGP
 		memcpy(vk.last_textures, textures, sizeof(vk.last_textures));
 		vk.last_texture_set = entry->set;
 		vk.last_texture_valid = 1;
+		last_texture_ro_depth = ro_depth;
 		vk.statistics.texture_sets_reused++;
 		return entry->set;
 	}
@@ -2023,21 +2121,29 @@ static VkDescriptorSet texture_set(const struct xgpu_vulkan_texture textures[XGP
 	memcpy(vk.last_textures, textures, sizeof(vk.last_textures));
 	vk.last_texture_set = set;
 	vk.last_texture_valid = 1;
+	last_texture_ro_depth = ro_depth;
 	vk.statistics.texture_sets_written++;
 	return set;
 }
 
+static VkDescriptorSet texture_set(const struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES])
+{
+	return texture_set_for(textures, NULL);
+}
+
 /* (the stages' textures pushed into this command buffer, unless its previous
 draw pushed the same ones) */
-static int texture_push(VkCommandBuffer commands, const struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES])
+static int texture_push(VkCommandBuffer commands, const struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES],
+	const struct xgpu_vulkan_image *ro_depth)
 {
 	VkDescriptorImageInfo images[XGPU_VULKAN_TEXTURES];
 	VkWriteDescriptorSet writes[XGPU_VULKAN_TEXTURES];
 	int stage;
 
-	if (vk.pushed_textures_valid && !memcmp(vk.pushed_textures, textures, sizeof(vk.pushed_textures)))
+	if (vk.pushed_textures_valid && pushed_texture_ro_depth == ro_depth &&
+		!memcmp(vk.pushed_textures, textures, sizeof(vk.pushed_textures)))
 		return 1;
-	if (!texture_images(textures, images))
+	if (!texture_images(textures, images, ro_depth))
 		return 0;
 	memset(writes, 0, sizeof(writes));
 	/* (one write per binding: PowerVR does not reliably advance over a
@@ -2053,6 +2159,7 @@ static int texture_push(VkCommandBuffer commands, const struct xgpu_vulkan_textu
 	vkCmdPushDescriptorSetKHR(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.pipeline_layout, 1, XGPU_VULKAN_TEXTURES, writes);
 	memcpy(vk.pushed_textures, textures, sizeof(vk.pushed_textures));
 	vk.pushed_textures_valid = 1;
+	pushed_texture_ro_depth = ro_depth;
 	return 1;
 }
 
@@ -2606,25 +2713,37 @@ static void draw_body(const struct xgpu_vulkan_draw *draw)
 		vk.bound.layout_kind : pipeline_layout_kind_of(draw->pipeline);
 	active_layout = layout_kind == XGPU_VULKAN_LAYOUT_HOST_PASS ?
 		vk.host_pass_layout : vk.pipeline_layout;
-	/* (the texture set first: it may begin the recording) */
+	/* A draw that samples the depth attachment it is tested against (soft
+	effects, halos, shadows, refraction) runs in a read-only depth pass that
+	writes neither depth nor stencil (transitioned to
+	VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL when HALO_VULKAN_READONLY_DEPTH
+	is enabled on direct passes), which draws that write neither may share; one
+	that writes depth or stencil splits the pass cleanly back to GENERAL. */
 	recording_begin();
-	if (layout_kind == XGPU_VULKAN_LAYOUT_GAME && !vk.push_textures)
-	{
-		sets[1] = texture_set(draw->textures);
-		if (!sets[1])
-			return;
-	}
-	/* A draw that samples the depth attachment it is tested against (the
-	VR mode's effects) is drawn in a pass of its own that writes no depth
-	or stencil, which draws that read none of them may share; one that
-	writes them, in a pass that samples none. Vulkan allows an attachment to
-	be read through a descriptor in a pass only where the pass does not
-	write it (the images stay in the GENERAL layout), and the pass before
-	has stored the depth sampled (the barrier at its end). */
 	if (vk.pass_active && ((draw->reads_depth && !vk.pass_reads_depth) || (draw->writes_depth && vk.pass_reads_depth)))
 		pass_end();
 	if (!vk.pass_active)
-		vk.pass_reads_depth = draw->reads_depth && vk.depth;
+	{
+		int want_ro = draw->reads_depth && !draw->writes_depth && vk.depth;
+
+		if (!want_ro && !draw->writes_depth && vk.depth && (next_pass_hints & XGPU_VK_HINT_DEPTH_SAMPLE_RO) &&
+			xgpu_vulkan_readonly_depth_active() && vk.depth->description.samples <= 1)
+			want_ro = 1;
+		vk.pass_reads_depth = want_ro;
+	}
+	if (layout_kind == XGPU_VULKAN_LAYOUT_GAME && !vk.push_textures)
+	{
+		const struct xgpu_vulkan_image *ro_depth = (vk.pass_reads_depth && xgpu_vulkan_readonly_depth_active() &&
+			vk.depth && vk.depth->description.samples <= 1) ? vk.depth : NULL;
+
+		sets[1] = texture_set_for(draw->textures, ro_depth);
+		if (!sets[1])
+		{
+			if (!vk.pass_active)
+				vk.pass_reads_depth = 0;
+			return;
+		}
+	}
 	if (!pass_begin(0, NULL, 0.0f, 0))
 	{
 		vk.pass_reads_depth = 0;
@@ -2677,7 +2796,8 @@ static void draw_body(const struct xgpu_vulkan_draw *draw)
 		vk.bound.layout = active_layout;
 		vk.bound.layout_kind = layout_kind;
 	}
-	if (layout_kind == XGPU_VULKAN_LAYOUT_GAME && vk.push_textures && !texture_push(commands, draw->textures))
+	if (layout_kind == XGPU_VULKAN_LAYOUT_GAME && vk.push_textures &&
+		!texture_push(commands, draw->textures, pass_depth_ro_image))
 		return;
 	{
 		VkPrimitiveTopology topology = topology_of(draw->topology);

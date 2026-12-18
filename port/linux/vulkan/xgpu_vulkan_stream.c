@@ -1070,6 +1070,7 @@ static void target_forget(uint32_t number)
 	free(target);
 	stream.targets[number] = NULL;
 	composites_forget(number);
+	vkstream_water_bump_forget(number);
 	if (stream.feedback_target == number)
 		stream.feedback_target = 0;
 	stream.textures_dirty = TEXTURES_ALL;
@@ -2331,7 +2332,7 @@ returns 1 then, the draw's reads_depth), and its bitmap's thickness (the
 texture cache's, baked on the effects' workers: xgpu_vulkan_effects.h, none
 until it is back). Before the draw's uploads: the copy and the resolve are
 ordered among the stream's work. */
-static int effect_textures(struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES])
+static int effect_textures(struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES], int writes_depth)
 {
 	struct stream_target *depth = target_get(stream.depth);
 	struct xgpu_vulkan_sampler_description sampler;
@@ -2355,6 +2356,8 @@ static int effect_textures(struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTU
 
 		if (depth->multisampled && stream.samples)
 			target_resolve(depth);
+		else if (!writes_depth && xgpu_vulkan_readonly_depth_active())
+			reads_depth = 1;
 		else if (!(copy = target_depth_sampled(depth)))
 			reads_depth = 1;
 		textures[XGPU_SPIRV_EFFECT_DEPTH_BINDING].image = copy ? copy : depth->image;
@@ -2536,10 +2539,10 @@ static void stream_contact_shadows(void *context, const struct xgpu_stream_rt_sh
 	if (multisampled)
 		target_resolve(depth);
 	draw.textures[0].image = depth->image;
-	/* (the depth their attachment too: its copy, with the stencil,
-	target_stencil_sampled) */
+	/* (the depth their attachment too: native DEPTH_STENCIL_READ_ONLY_OPTIMAL
+	reads both depth and stencil directly without copying; fallback copies both) */
 	reads_depth = !multisampled;
-	if (reads_depth && (copy = target_stencil_sampled(depth)) != NULL)
+	if (reads_depth && !xgpu_vulkan_readonly_depth_active() && (copy = target_stencil_sampled(depth)) != NULL)
 	{
 		draw.textures[0].image = copy;
 		reads_depth = 0;
@@ -3823,6 +3826,9 @@ struct xgpu_vulkan_image *vkstream_target_depth_sampled(struct stream_target *ta
 uint8_t vkstream_border_axes(const struct xgpu_stream_sampler *sampler) { return border_axes(sampler); }
 VkSampler vkstream_sampler_get(const struct xgpu_stream_sampler *from, uint8_t axes) { return sampler_get(from, axes); }
 void vkstream_textures_bind(void) { textures_bind(); }
-int vkstream_effect_textures(struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES]) { return effect_textures(textures); }
+int vkstream_effect_textures(struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES], int writes_depth)
+{
+	return effect_textures(textures, writes_depth);
+}
 uint32_t vkstream_prepass_prime_begin(int *cleared, float *value) { return prepass_prime_begin(cleared, value); }
 void vkstream_prepass_prime_end(uint32_t replay) { prepass_prime_end(replay); }

@@ -2269,8 +2269,11 @@ static int glass_batch_interleave(const struct draw_input *input)
 		return 0;
 	if (vkstream_s->pipelines[vkstream_s->pipeline_id].effect)
 	{
-		if (!pt_native || !depth->depth_copy || depth->depth_copied_from != depth->image ||
-			depth->depth_copied != depth->depth_writes)
+		if (!pt_native)
+			return 0;
+		if (!xgpu_vulkan_readonly_depth_active() &&
+			(!depth->depth_copy || depth->depth_copied_from != depth->image ||
+			depth->depth_copied != depth->depth_writes))
 			return 0;
 	}
 	/* Tint pass (DST_COLOR / ZERO or Halo's shader_transparent_glass ZERO / SRC_COLOR)
@@ -2706,8 +2709,15 @@ static int pt_custom_frag_draw(const struct draw_input *input, VkShaderModule fr
 	memcpy(draw.textures, vkstream_s->textures, sizeof(draw.textures));
 	draw.dynamic = &vkstream_s->dynamic;
 	draw.kind[3] = (uint8_t)(XGPU_VULKAN_DRAW_GAME | (pipeline.blend ? 2 : 0));
+	draw.writes_depth = (uint8_t)((pipeline.depth_test && pipeline.depth_write) ||
+		(pipeline.stencil_test && pipeline.stencil_write_mask &&
+		(pipeline.stencil_fail != XGPU_STENCIL_KEEP || pipeline.stencil_depth_fail != XGPU_STENCIL_KEEP ||
+		pipeline.stencil_pass != XGPU_STENCIL_KEEP)));
 
 	vkstream_coalesced_draw_flush();
+	if (!is_camo_layer && !draw.writes_depth && vkstream_sky.category == TRACED_GLASS_CATEGORY &&
+		vkstream_s->depth && vkstream_s->samples <= 1 && xgpu_vulkan_readonly_depth_active())
+		xgpu_vulkan_pass_next_hint(XGPU_VK_HINT_DEPTH_SAMPLE_RO);
 	xgpu_vulkan_draw(&draw);
 	return 1;
 }
@@ -3752,12 +3762,13 @@ static int hud_batch_enqueue(const struct draw_input *input)
 }
 
 /* Pre-warm depth_copy ONCE at TRACED_GLASS_CATEGORY entry when already allocated & stale
-so soft particles / z-sprites never split the single linear-HDR (color, depth) pass mid-way. */
+so soft particles / z-sprites never split the single linear-HDR (color, depth) pass mid-way.
+Skipped when native read-only depth layout (HALO_VULKAN_READONLY_DEPTH=1) is active. */
 static void pt_transparents_prewarm_depth_copy(void)
 {
 	struct stream_target *depth;
 
-	if (!vkstream_pt_native_transparents_on())
+	if (!vkstream_pt_native_transparents_on() || xgpu_vulkan_readonly_depth_active())
 		return;
 	depth = vkstream_target_get(vkstream_s->depth);
 	if (depth && depth->depth && depth->image && !depth->multisampled &&
@@ -3874,19 +3885,28 @@ static struct xgpu_vulkan_image *refraction_screen_copy_rect(struct xgpu_vulkan_
 	return vkstream_refraction.screen;
 }
 
-int vkstream_refraction_textures(struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES])
+int vkstream_refraction_textures(struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES], int writes_depth,
+	int *reads_depth_out)
 {
 	struct stream_target *color_target = vkstream_target_get(vkstream_s->color), *depth = vkstream_target_get(vkstream_s->depth);
 	struct xgpu_vulkan_image *color = color_target ? color_target->image : NULL, *depth_copy = NULL;
 	const struct xgpu_vulkan_image_description *size = color ? xgpu_vulkan_image_description(color) : NULL;
 	struct xgpu_vulkan_sampler_description sampler;
 	const char *why = NULL;
+	int reads_depth = 0;
 
+	if (reads_depth_out)
+		*reads_depth_out = 0;
 	memcpy(textures, vkstream_s->textures, sizeof(vkstream_s->textures));
 	if (!size)
 		why = "no window colour";
 	else if (vkstream_s->samples > 1 || !depth || !depth->depth || !depth->image || depth->multisampled)
 		why = "no single-sampled window depth";
+	else if (!writes_depth && xgpu_vulkan_readonly_depth_active())
+	{
+		depth_copy = depth->image;
+		reads_depth = 1;
+	}
 	else if (!(depth_copy = vkstream_target_depth_sampled(depth)))
 		why = "its depth cannot be copied";
 	if (!why && (!vkstream_refraction.screen || xgpu_vulkan_image_description(vkstream_refraction.screen)->width != size->width ||
@@ -3940,6 +3960,8 @@ int vkstream_refraction_textures(struct xgpu_vulkan_texture textures[XGPU_VULKAN
 	textures[REFRACTION_DEPTH_BINDING].kind = XGPU_VULKAN_IMAGE_2D;
 	textures[REFRACTION_DEPTH_BINDING].sampler = xgpu_vulkan_sampler(&sampler);
 	textures[REFRACTION_DEPTH_BINDING].image = depth_copy;
+	if (reads_depth_out)
+		*reads_depth_out = reads_depth;
 	if (!vkstream_refraction.said)
 	{
 		vkstream_refraction.said = 1;
@@ -4551,6 +4573,192 @@ void vkstream_sky_capture(const struct draw_input *input)
 	xgpu_vulkan_lt_sky_atlas(vkstream_sky.atlas, (const float (*)[3][3])vkstream_sky.basis);
 }
 
+/* ---------- Water ripple bumpmap pass optimization (cat=19 WATER)
+
+Halo's rasterizer_water_build_bumpmap() renders 4 animated ripple normal-map mip
+levels (576->288->144->72 BGRA8 at 4K, no depth) consumed by glass_layer_draw() ->
+LT2_WATER_LAYER.w -> lt2_pt_water_under.comp & lt2_pt_ser_water.rgen.
+Because these 4 full-target opaque quads overwrite all RGB channels (alpha is
+never read by DOT_PRODUCT water shaders), we:
+  1. Pass XGPU_VK_HINT_COLOR_DONT_CARE to eliminate 4 redundant VRAM color loads.
+  2. Deduplicate identical frames (HALO_VULKAN_WATER_BUMP_DEDUP=1, default ON):
+     whenever ripple constants (game_time_sec), textures, uniforms, vertices, and
+     target state are unchanged since the previous render, skip both the pass and
+     the downstream composite_get() mip copy with 100% bit-exact output. */
+
+#define WATER_BUMP_CACHE_SLOTS 4u
+
+struct water_bump_cache_entry
+{
+	int valid;
+	uint32_t target_id;
+	const struct xgpu_vulkan_image *target_image;
+	uint32_t target_written;
+	uint32_t width, height;
+	uint32_t pipeline_id;
+	uint32_t watch_serial;
+	struct xgpu_stream_texture_stage stages[4];
+	float constants[8][4];
+	float ps_c0[4][4];
+	float ps_final_c0[4];
+	int32_t viewport[4];
+	uint64_t vertex_hash;
+};
+
+static struct water_bump_cache_entry water_bump_cache[WATER_BUMP_CACHE_SLOTS];
+static uint32_t water_bump_cache_next;
+
+static int water_bump_dedup_enabled(void)
+{
+	static int cached = -1;
+
+	if (cached < 0)
+	{
+		const char *env = getenv("HALO_VULKAN_WATER_BUMP_DEDUP");
+
+		cached = (!env || !*env || strcmp(env, "0") != 0) ? 1 : 0;
+	}
+	return cached;
+}
+
+void vkstream_water_bump_forget(uint32_t target_id)
+{
+	uint32_t i;
+
+	for (i = 0; i < WATER_BUMP_CACHE_SLOTS; i++)
+	{
+		if (water_bump_cache[i].valid && water_bump_cache[i].target_id == target_id)
+			water_bump_cache[i].valid = 0;
+	}
+}
+
+static uint64_t water_bump_fnv1a(uint64_t h, const void *data, size_t bytes)
+{
+	const unsigned char *p = (const unsigned char *)data;
+	size_t i;
+
+	for (i = 0; i < bytes; i++)
+	{
+		h ^= (uint64_t)p[i];
+		h *= 1099511628211ULL;
+	}
+	return h;
+}
+
+static int water_bump_try_draw(const struct draw_input *input)
+{
+	const struct xgpu_stream_pipeline_define *definition = vkstream_s->definition;
+	struct stream_target *color_target;
+	struct water_bump_cache_entry key, *slot = NULL;
+	uint32_t i;
+	int can_dedup = 1;
+
+	if (vkstream_s->preparing || vkstream_prepass.drawing || vkstream_sky.capturing ||
+		vkstream_decal->drawing || vkstream_glass.drawing || vkstream_material->drawing)
+		return 0;
+	if (vkstream_sky.category != WATER_CATEGORY || vkstream_s->depth != 0 || vkstream_s->samples > 1 ||
+		vkstream_s->views > 1 || !definition || !vkstream_s->pipeline_id)
+		return 0;
+	if (input->primitive != _primitive_triangle_fan || input->count != 4u || input->indices != NULL)
+		return 0;
+	if (definition->key.blend || definition->key.depth_test || definition->key.stencil_test)
+		return 0;
+	color_target = vkstream_target_get(vkstream_s->color);
+	if (!color_target || color_target->depth || !color_target->image ||
+		color_target->format != XGPU_VULKAN_FORMAT_BGRA8 ||
+		color_target->width != color_target->height || color_target->width > 1024u)
+		return 0;
+	if (vkstream_s->dynamic.viewport[0] != 0 || vkstream_s->dynamic.viewport[1] != 0 ||
+		vkstream_s->dynamic.viewport[2] != (int32_t)color_target->width ||
+		vkstream_s->dynamic.viewport[3] != (int32_t)color_target->height)
+		return 0;
+	if (vkstream_s->dynamic.scissor[2] > 0 && vkstream_s->dynamic.scissor[3] > 0 &&
+		(vkstream_s->dynamic.scissor[0] > 0 || vkstream_s->dynamic.scissor[1] > 0 ||
+		vkstream_s->dynamic.scissor[0] + vkstream_s->dynamic.scissor[2] < (int32_t)color_target->width ||
+		vkstream_s->dynamic.scissor[1] + vkstream_s->dynamic.scissor[3] < (int32_t)color_target->height))
+		return 0;
+	if (vkstream_pending_clear.active &&
+		(vkstream_pending_clear.color_id == vkstream_s->color || vkstream_pending_clear.color_image == color_target->image))
+		can_dedup = 0;
+	if (can_dedup && water_bump_dedup_enabled())
+	{
+		memset(&key, 0, sizeof(key));
+		key.valid = 1;
+		key.target_id = vkstream_s->color;
+		key.target_image = color_target->image;
+		key.target_written = color_target->written;
+		key.width = color_target->width;
+		key.height = color_target->height;
+		key.pipeline_id = vkstream_s->pipeline_id;
+		key.watch_serial = host_memory_watch_serial();
+		for (i = 0; i < 4u; i++)
+		{
+			if (vkstream_s->stages[i].stage.source == _source_target)
+			{
+				can_dedup = 0;
+				break;
+			}
+			key.stages[i] = vkstream_s->stages[i].stage;
+		}
+		if (can_dedup)
+		{
+			uint64_t vh = 14695981039346656037ULL;
+
+			memcpy(key.constants, vkstream_s->constants[XGPU_VERTEX_CONSTANT_BIAS - 81], sizeof(key.constants));
+			memcpy(key.ps_c0, vkstream_s->uniforms.ps_c0, sizeof(key.ps_c0));
+			memcpy(key.ps_final_c0, vkstream_s->uniforms.ps_final_c0, sizeof(key.ps_final_c0));
+			memcpy(key.viewport, vkstream_s->dynamic.viewport, sizeof(key.viewport));
+			vh = water_bump_fnv1a(vh, &input->present, sizeof(input->present));
+			vh = water_bump_fnv1a(vh, input->strides, 16u * sizeof(input->strides[0]));
+			vh = water_bump_fnv1a(vh, input->attributes, 16u * sizeof(input->attributes[0]));
+			vh = water_bump_fnv1a(vh, input->values, 16u * sizeof(input->values[0]));
+			for (i = 0; i < 16u; i++)
+			{
+				if (!(input->present & (1u << i)))
+					continue;
+				if (input->sources[i].segment != NULL || !input->sources[i].data || input->sources[i].bytes > 4096u)
+				{
+					can_dedup = 0;
+					break;
+				}
+				vh = water_bump_fnv1a(vh, input->sources[i].data, input->sources[i].bytes);
+			}
+			key.vertex_hash = vh;
+		}
+		if (can_dedup)
+		{
+			for (i = 0; i < WATER_BUMP_CACHE_SLOTS; i++)
+			{
+				if (water_bump_cache[i].valid && water_bump_cache[i].target_id == key.target_id)
+				{
+					slot = &water_bump_cache[i];
+					break;
+				}
+			}
+			if (slot && !memcmp(slot, &key, sizeof(key)))
+				return 1;
+		}
+	}
+	else
+	{
+		can_dedup = 0;
+	}
+	vkstream_targets_bind();
+	xgpu_vulkan_pass_next_hint(XGPU_VK_HINT_COLOR_DONT_CARE);
+	vkstream_draw_pipeline(input, 0);
+	if (can_dedup)
+	{
+		if (!slot)
+		{
+			slot = &water_bump_cache[water_bump_cache_next % WATER_BUMP_CACHE_SLOTS];
+			water_bump_cache_next++;
+		}
+		key.target_written = color_target->written;
+		*slot = key;
+	}
+	return 1;
+}
+
 /* a draw of the surfaces' walk, or another outside the pre-pass */
 static void draw_walk(const struct draw_input *input)
 {
@@ -4617,7 +4825,7 @@ static void draw_walk(const struct draw_input *input)
 				return;
 			else if (hud_batch.count)
 				vkstream_hud_batch_flush();
-			if (!glass_trace(input))
+			if (!glass_trace(input) && !water_bump_try_draw(input))
 			{
 				if (vkstream_pt_collapse_d3d8() && vkstream_post_3d_view && xgpu_vulkan_pt_on() &&
 					vkstream_sky.category == HUD_CATEGORY && !vkstream_s->pt_linear_3d &&

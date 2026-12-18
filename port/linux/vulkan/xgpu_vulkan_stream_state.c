@@ -1805,7 +1805,7 @@ int vkstream_draw_pipeline(const struct draw_input *input, int apart)
 	struct variant variant;
 	struct xgpu_vulkan_dynamic_state split_dynamic;
 	uint32_t index, attempt;
-	int motion_drawn, motion_writes, sky_planet, previous_constants, made, split, first_person;
+	int motion_drawn, motion_writes, sky_planet, previous_constants, made, split, first_person, draw_writes_depth;
 	int use_pt_linear_table = 0;
 	uint8_t pt_linear_mode = XGPU_SPIRV_LINEAR_NONE;
 	struct xgpu_vulkan_image *sky_planet_baked = NULL;
@@ -2374,6 +2374,10 @@ int vkstream_draw_pipeline(const struct draw_input *input, int apart)
 		pipeline.stencil_write_mask = 0;
 	}
 	first_person = split && first_person_drawn();
+	draw_writes_depth = (pipeline.depth_test && pipeline.depth_write) ||
+		(pipeline.stencil_test && pipeline.stencil_write_mask &&
+		(pipeline.stencil_fail != XGPU_STENCIL_KEEP || pipeline.stencil_depth_fail != XGPU_STENCIL_KEEP ||
+		pipeline.stencil_pass != XGPU_STENCIL_KEEP));
 	{
 		uint64_t before = xgpu_vulkan_pipeline_count();
 		uint64_t vertex_program = vkstream_s->definition->key.vertex_program[0] |
@@ -2516,11 +2520,17 @@ int vkstream_draw_pipeline(const struct draw_input *input, int apart)
 			}
 		}
 		if (entry->effect)
-			draw.reads_depth = (uint8_t)vkstream_effect_textures(effect_draw_textures);
-		else if (refraction_drawn(entry) && !vkstream_refraction_textures(effect_draw_textures))
+			draw.reads_depth = (uint8_t)vkstream_effect_textures(effect_draw_textures, draw_writes_depth);
+		else if (refraction_drawn(entry))
 		{
-			preparation_end(0, traced);
-			return 1;
+			int refraction_reads = 0;
+
+			if (!vkstream_refraction_textures(effect_draw_textures, draw_writes_depth, &refraction_reads))
+			{
+				preparation_end(0, traced);
+				return 1;
+			}
+			draw.reads_depth = (uint8_t)refraction_reads;
 		}
 		preparation_end(0, traced);
 		serial = xgpu_vulkan_serial();
@@ -2711,10 +2721,7 @@ int vkstream_draw_pipeline(const struct draw_input *input, int apart)
 		draw.kind[3] = (uint8_t)(XGPU_VULKAN_DRAW_GAME | (key->depth_write ? 1 : 0) | (key->blend ? 2 : 0) |
 			(vkstream_s->definition->pixel_program.dynamic_lights ? 4 : 0));
 
-		draw.writes_depth = (key->depth_test && key->depth_write && !entry->effect_tests_depth) ||
-			(key->stencil_test && key->stencil_write_mask &&
-			(key->stencil_fail != XGPU_STENCIL_KEEP || key->stencil_depth_fail != XGPU_STENCIL_KEEP ||
-			key->stencil_pass != XGPU_STENCIL_KEEP));
+		draw.writes_depth = (uint8_t)draw_writes_depth;
 	}
 	if (entry->effect || refraction_drawn(entry))
 		memcpy(draw.textures, effect_draw_textures, sizeof(draw.textures));
@@ -2771,10 +2778,15 @@ int vkstream_draw_pipeline(const struct draw_input *input, int apart)
 			vkstream_pending_clear_flush(hit_c, hit_d, 1);
 		}
 	}
+	if (!vkstream_prepass.drawing && !vkstream_s->preparing && !vkstream_sky.capturing &&
+		!vkstream_decal->drawing && !vkstream_glass.drawing &&
+		vkstream_sky.category == TRACED_GLASS_CATEGORY && !draw_writes_depth &&
+		vkstream_s->depth && vkstream_s->samples <= 1 && xgpu_vulkan_readonly_depth_active())
+		xgpu_vulkan_pass_next_hint(XGPU_VK_HINT_DEPTH_SAMPLE_RO);
 	{
 		int coalescable = vkstream_draw_coalesce_enabled() && !vkstream_ids_target &&
 			!vkstream_s->definition->key.immediate &&
-			!entry->effect && !refraction_drawn(entry) && !sky_planet &&
+			!refraction_drawn(entry) && !sky_planet &&
 			!draw.reads_color && !draw.stores_color &&
 			!split && !first_person &&
 			draw.topology == XGPU_VULKAN_TOPOLOGY_TRIANGLES &&
