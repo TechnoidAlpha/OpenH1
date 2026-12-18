@@ -313,7 +313,12 @@ static int effect_fade(const struct xgpu_stream_pipeline_key *key)
 /* the shaders' debugging switches (HALO_GPU_DEBUG_T0, _FLAT), each read once
 (the render thread's; Windows's getenv locks and scans the environment);
 -1 until read */
-static int debug_texture0 = -1, debug_flat = -1, debug_grid_log = -1;
+static int debug_texture0 = -1, debug_flat = -1, debug_grid_log = -1, debug_log_pipeline_miss = -1;
+
+/* xgpu_vulkan_pipeline.c: VK_EXT_graphics_pipeline_library runtime telemetry */
+int xgpu_vulkan_gpl_active(void);
+void xgpu_vulkan_gpl_stats(uint64_t *fast_links, uint64_t *parts_built, double *fast_link_ms);
+int xgpu_vulkan_gpl_last_fast_linked(double *elapsed_ms);
 
 int vkstream_debug_switch(const char *variable, int *cached)
 {
@@ -1486,8 +1491,48 @@ the frame for 230 ms. */
 static void pipeline_missed(const struct xgpu_vulkan_pipeline_description *pipeline, uint64_t vertex_program)
 {
 	const struct xgpu_stream_pipeline_key *key = &vkstream_s->definition->key;
+	double gpl_ms = 0.0;
+	int fast_linked = xgpu_vulkan_gpl_last_fast_linked(&gpl_ms);
 
 	vkstream_s->pipeline_misses++;
+	if (fast_linked)
+	{
+		if (debug_log_pipeline_miss < 0)
+		{
+			const char *v = getenv("HALO_VULKAN_LOG_PIPELINE_MISS");
+
+			debug_log_pipeline_miss = v && *v && strcmp(v, "0") != 0;
+		}
+		if (debug_log_pipeline_miss)
+		{
+			host_logf(HOST_LOG_INFO, "vulkan: GPL fast-linked runtime pipeline (%.3f ms): vertex %08x%08x, "
+				"views %u/%u, layout %08x/%08x, key %08x (textures %u, coverage %u, threshold %u; lighting %u, "
+				"occlusion %u, hdr %x, per-pixel %u, lights %u, samples %u/%u, colour %u, depth %u), total %u",
+				gpl_ms, (unsigned)(vertex_program >> 32), (unsigned)vertex_program, (unsigned)key->views,
+				(unsigned)pipeline->view_mask, bytes_hash(pipeline->attributes, sizeof(pipeline->attributes)),
+				bytes_hash(pipeline->strides, sizeof(pipeline->strides)), bytes_hash(key, sizeof(*key)),
+				(unsigned)key->pixel.texture_modes, (unsigned)key->pixel.coverage_alpha,
+				(unsigned)key->pixel.point_threshold, (unsigned)key->lighting, (unsigned)key->pixel.ambient_occlusion,
+				(unsigned)key->pixel.hdr, (unsigned)key->pixel.per_pixel_lighting, (unsigned)key->pixel.dynamic_lights,
+				(unsigned)key->samples, (unsigned)key->pixel.alpha_test_samples, (unsigned)key->color_format,
+				(unsigned)key->depth_format, vkstream_s->pipeline_misses);
+		}
+		else
+		{
+			uint64_t links = 0, parts = 0;
+			double total_ms = 0.0;
+
+			xgpu_vulkan_gpl_stats(&links, &parts, &total_ms);
+			if (links == 1 || (links % 25) == 0)
+			{
+				host_logf(HOST_LOG_INFO, "vulkan: GPL fast-linked %llu runtime pipeline%s "
+					"(%.3f ms total, %.3f ms last, %llu parts cached)",
+					(unsigned long long)links, links == 1 ? "" : "s", total_ms, gpl_ms,
+					(unsigned long long)parts);
+			}
+		}
+		return;
+	}
 	host_logf(HOST_LOG_WARN, "vulkan: pipeline missed map preparation: vertex %08x%08x, "
 		"views %u/%u, layout %08x/%08x, key %08x (textures %u, coverage %u, threshold %u; lighting %u, "
 		"occlusion %u, hdr %x, per-pixel %u, lights %u, samples %u/%u, colour %u, depth %u), total %u",

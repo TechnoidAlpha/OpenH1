@@ -98,7 +98,7 @@ float host_app_render_scale(void);
 	F(vkCreateImage) F(vkDestroyImage) F(vkGetImageMemoryRequirements) F(vkBindImageMemory) \
 	F(vkCreateImageView) F(vkDestroyImageView) F(vkCreateSampler) \
 	F(vkCreateShaderModule) F(vkCreatePipelineCache) F(vkDestroyPipelineCache) F(vkMergePipelineCaches) \
-	F(vkGetPipelineCacheData) F(vkCreateGraphicsPipelines) F(vkCreatePipelineLayout) F(vkDestroyPipelineLayout) \
+	F(vkGetPipelineCacheData) F(vkCreateGraphicsPipelines) F(vkDestroyPipeline) F(vkCreatePipelineLayout) F(vkDestroyPipelineLayout) \
 	F(vkCreateDescriptorSetLayout) F(vkDestroyDescriptorSetLayout) \
 	F(vkCreateDescriptorPool) F(vkResetDescriptorPool) F(vkAllocateDescriptorSets) \
 	F(vkUpdateDescriptorSets) F(vkCreateSemaphore) F(vkDestroySemaphore) F(vkWaitSemaphores) \
@@ -712,6 +712,18 @@ struct vk_state
 	/* (nonzero once vk.pipeline_cache holds valid data from disk or compiled
 	pipelines; read atomically by worker threads before probing) */
 	int pipeline_cache_has_data;
+	/* VK_EXT_graphics_pipeline_library (HALO_VULKAN_GPL, default on when
+	graphicsPipelineLibrary && graphicsPipelineLibraryFastLinking) */
+	int has_gpl;
+	int gpl_independent_interp;
+	/* 4-part GPL fast-link & sub-library telemetry */
+	uint64_t gpl_fast_links;
+	uint64_t gpl_lto_links;
+	uint64_t gpl_parts_built;
+	uint64_t gpl_part_counts[4];
+	double gpl_fast_link_seconds;
+	int gpl_last_fast_linked;
+	double gpl_last_fast_link_ms;
 	/* (display.temporal_aa "fsr": the device has what AMD FSR's passes need) */
 	int fsr_features;
 	uint64_t pipeline_count;
@@ -1436,6 +1448,8 @@ XGPU_VK_HIDDEN void xgpu_vk_pipeline_cache_make(const char *path);
 #define pipeline_cache_make(...) xgpu_vk_pipeline_cache_make(__VA_ARGS__)
 XGPU_VK_HIDDEN void xgpu_vk_pipeline_cache_save_stop(void);
 #define pipeline_cache_save_stop(...) xgpu_vk_pipeline_cache_save_stop(__VA_ARGS__)
+XGPU_VK_HIDDEN void xgpu_vk_gpl_destroy(void);
+#define gpl_destroy(...) xgpu_vk_gpl_destroy(__VA_ARGS__)
 XGPU_VK_HIDDEN void xgpu_vk_queries_publish(uint64_t last, int wait);
 #define queries_publish(...) xgpu_vk_queries_publish(__VA_ARGS__)
 XGPU_VK_HIDDEN VkImageView xgpu_vk_attachment_view(struct xgpu_vulkan_image *image, uint32_t layer, uint32_t views);

@@ -787,6 +787,977 @@ static uint32_t vertex_binding(uint32_t used, uint32_t source)
 	return binding;
 }
 
+/* ---------- VK_EXT_graphics_pipeline_library (4-part GPL fast-link cache) */
+
+#if defined(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) && defined(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME)
+
+#define GPL_BUCKETS 512
+
+struct gpl_vi_key
+{
+	uint32_t binding_count;
+	uint32_t attribute_count;
+	VkPrimitiveTopology topology;
+	VkVertexInputBindingDescription bindings[XGPU_VULKAN_BINDINGS];
+	VkVertexInputAttributeDescription attributes[16];
+};
+
+struct gpl_pre_rast_key
+{
+	VkShaderModule vertex_shader;
+	VkPipelineLayout layout;
+	VkPolygonMode polygon_mode;
+	VkCullModeFlags cull_mode;
+	VkFrontFace front_face;
+	uint32_t view_mask;
+	uint8_t depth_clamp;
+	uint8_t depth_bias;
+};
+
+struct gpl_frag_shader_key
+{
+	VkShaderModule pixel_shader;
+	VkPipelineLayout layout;
+	VkFormat depth_format;
+	VkFormat stencil_format;
+	VkSampleCountFlagBits samples;
+	uint32_t view_mask;
+	VkCompareOp depth_compare;
+	VkStencilOp stencil_fail;
+	VkStencilOp stencil_pass;
+	VkStencilOp stencil_depth_fail;
+	VkCompareOp stencil_compare;
+	uint32_t stencil_read_mask;
+	uint32_t stencil_write_mask;
+	uint8_t depth_test;
+	uint8_t depth_write;
+	uint8_t stencil_test;
+};
+
+struct gpl_frag_out_key
+{
+	VkFormat color_formats[1 + XGPU_VULKAN_EXTRA_TARGETS];
+	VkFormat depth_format;
+	VkFormat stencil_format;
+	VkPipelineColorBlendAttachmentState blend_attachments[1 + XGPU_VULKAN_EXTRA_TARGETS];
+	VkPipelineColorBlendStateCreateFlags blend_flags;
+	VkSampleCountFlagBits samples;
+	uint32_t color_attachment_count;
+	uint32_t view_mask;
+};
+
+struct gpl_vi_entry
+{
+	struct gpl_vi_entry *next;
+	uint64_t hash;
+	struct gpl_vi_key key;
+	VkPipeline pipeline;
+	int ready;
+};
+
+struct gpl_pre_rast_entry
+{
+	struct gpl_pre_rast_entry *next;
+	uint64_t hash;
+	struct gpl_pre_rast_key key;
+	VkPipeline pipeline;
+	int ready;
+};
+
+struct gpl_frag_shader_entry
+{
+	struct gpl_frag_shader_entry *next;
+	uint64_t hash;
+	struct gpl_frag_shader_key key;
+	VkPipeline pipeline;
+	int ready;
+};
+
+struct gpl_frag_out_entry
+{
+	struct gpl_frag_out_entry *next;
+	uint64_t hash;
+	struct gpl_frag_out_key key;
+	VkPipeline pipeline;
+	int ready;
+};
+
+static struct
+{
+	pthread_mutex_t vi_mutex, pre_mutex, fs_mutex, fo_mutex;
+	pthread_cond_t vi_cond, pre_cond, fs_cond, fo_cond;
+	struct gpl_vi_entry *vi[GPL_BUCKETS];
+	struct gpl_pre_rast_entry *pre[GPL_BUCKETS];
+	struct gpl_frag_shader_entry *fs[GPL_BUCKETS];
+	struct gpl_frag_out_entry *fo[GPL_BUCKETS];
+} gpl_cache =
+{
+	.vi_mutex = PTHREAD_MUTEX_INITIALIZER,
+	.pre_mutex = PTHREAD_MUTEX_INITIALIZER,
+	.fs_mutex = PTHREAD_MUTEX_INITIALIZER,
+	.fo_mutex = PTHREAD_MUTEX_INITIALIZER,
+	.vi_cond = PTHREAD_COND_INITIALIZER,
+	.pre_cond = PTHREAD_COND_INITIALIZER,
+	.fs_cond = PTHREAD_COND_INITIALIZER,
+	.fo_cond = PTHREAD_COND_INITIALIZER,
+};
+
+static int gpl_can_use(const struct xgpu_vulkan_pipeline_description *description)
+{
+	if (!vk.has_gpl || !description->vertex_shader || !description->pixel_shader)
+		return 0;
+	/* Keep VR multiview and diagnostic pipeline-stats capture on monolithic. */
+	if (description->view_mask != 0)
+		return 0;
+	if (pipeline_stats.on && xgpu_vulkan_lt_kernel_name(description->pixel_shader) != NULL)
+		return 0;
+	return 1;
+}
+
+static void gpl_vi_key_fill(const struct xgpu_vulkan_pipeline_description *description, struct gpl_vi_key *key)
+{
+	uint32_t index, used = 0, attr_count = 0, bind_count = 0;
+
+	memset(key, 0, sizeof(*key));
+	for (index = 0; index < 16; index++)
+	{
+		const struct xgpu_vulkan_attribute *attribute = &description->attributes[index];
+
+		if (attribute->format == VK_FORMAT_UNDEFINED)
+			continue;
+		key->attributes[attr_count].location = index;
+		key->attributes[attr_count].binding = attribute->binding;
+		key->attributes[attr_count].format = (VkFormat)attribute->format;
+		key->attributes[attr_count].offset = attribute->offset;
+		attr_count++;
+		used |= 1u << attribute->binding;
+	}
+	for (index = 0; index < XGPU_VULKAN_BINDINGS; index++)
+	{
+		if (!(used & (1u << index)))
+			continue;
+		key->bindings[bind_count].binding = vertex_binding(used, index);
+		key->bindings[bind_count].stride = description->strides[index];
+		key->bindings[bind_count].inputRate = VK_VERTEX_INPUT_RATE_VERTEX;
+		bind_count++;
+	}
+	for (index = 0; index < attr_count; index++)
+		key->attributes[index].binding = vertex_binding(used, key->attributes[index].binding);
+	key->binding_count = bind_count;
+	key->attribute_count = attr_count;
+	key->topology = description->primitive_class == XGPU_VULKAN_CLASS_POINTS ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST :
+		description->primitive_class == XGPU_VULKAN_CLASS_LINES ? VK_PRIMITIVE_TOPOLOGY_LINE_LIST :
+		VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+}
+
+static void gpl_pre_rast_key_fill(const struct xgpu_vulkan_pipeline_description *description,
+	struct gpl_pre_rast_key *key)
+{
+	memset(key, 0, sizeof(*key));
+	key->vertex_shader = description->vertex_shader;
+	key->layout = description->layout_kind == XGPU_VULKAN_LAYOUT_HOST_PASS ?
+		vk.host_pass_layout : vk.pipeline_layout;
+	key->polygon_mode = description->fill == 1 ? VK_POLYGON_MODE_LINE :
+		description->fill == 2 ? VK_POLYGON_MODE_POINT : VK_POLYGON_MODE_FILL;
+	key->cull_mode = !description->cull ? VK_CULL_MODE_NONE :
+		description->cull_front ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_BACK_BIT;
+	key->front_face = description->front_counter_clockwise ?
+		VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
+	key->view_mask = description->view_mask;
+	key->depth_clamp = (description->depth_clamp && vk.capabilities.depth_clamp) ? 1 : 0;
+	key->depth_bias = description->depth_bias ? 1 : 0;
+}
+
+static void gpl_frag_shader_key_fill(const struct xgpu_vulkan_pipeline_description *description,
+	struct gpl_frag_shader_key *key)
+{
+	VkFormat raw_depth = description->depth_format ? vulkan_format(description->depth_format) : VK_FORMAT_UNDEFINED;
+
+	memset(key, 0, sizeof(*key));
+	key->pixel_shader = description->pixel_shader;
+	key->layout = description->layout_kind == XGPU_VULKAN_LAYOUT_HOST_PASS ?
+		vk.host_pass_layout : vk.pipeline_layout;
+	key->depth_format = raw_depth == VK_FORMAT_S8_UINT ? VK_FORMAT_UNDEFINED : raw_depth;
+	key->stencil_format = raw_depth;
+	key->samples = description->samples > 1 ? (VkSampleCountFlagBits)description->samples : VK_SAMPLE_COUNT_1_BIT;
+	key->view_mask = description->view_mask;
+	if (raw_depth != VK_FORMAT_UNDEFINED)
+	{
+		key->depth_test = description->depth_test ? 1 : 0;
+		if (key->depth_test)
+		{
+			key->depth_write = description->depth_write ? 1 : 0;
+			key->depth_compare = compare_op(XGPU_VULKAN_REVERSED_DEPTH ?
+				xgpu_reversed_depth_function(description->depth_function) : description->depth_function);
+		}
+		key->stencil_test = description->stencil_test ? 1 : 0;
+		if (key->stencil_test)
+		{
+			key->stencil_fail = stencil_op(description->stencil_fail);
+			key->stencil_pass = stencil_op(description->stencil_pass);
+			key->stencil_depth_fail = stencil_op(description->stencil_depth_fail);
+			key->stencil_compare = compare_op(description->stencil_function);
+			key->stencil_read_mask = description->stencil_read_mask;
+			key->stencil_write_mask = description->stencil_write_mask;
+		}
+	}
+}
+
+static void gpl_blend_canonicalize(VkPipelineColorBlendAttachmentState *att)
+{
+	if (!att->blendEnable)
+	{
+		att->srcColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+		att->dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+		att->colorBlendOp = VK_BLEND_OP_ADD;
+		att->srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+		att->dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+		att->alphaBlendOp = VK_BLEND_OP_ADD;
+	}
+}
+
+static void gpl_frag_out_key_fill(const struct xgpu_vulkan_pipeline_description *description,
+	struct gpl_frag_out_key *key)
+{
+	VkFormat color0 = vulkan_format(description->color_format);
+	VkFormat raw_depth = description->depth_format ? vulkan_format(description->depth_format) : VK_FORMAT_UNDEFINED;
+	VkPipelineColorBlendAttachmentState att0;
+	uint32_t count = 0, i;
+
+	memset(key, 0, sizeof(*key));
+	key->depth_format = raw_depth == VK_FORMAT_S8_UINT ? VK_FORMAT_UNDEFINED : raw_depth;
+	key->stencil_format = raw_depth;
+	key->samples = description->samples > 1 ? (VkSampleCountFlagBits)description->samples : VK_SAMPLE_COUNT_1_BIT;
+	key->view_mask = description->view_mask;
+
+	memset(&att0, 0, sizeof(att0));
+	if (description->sky_layer_alpha && !description->color_read)
+	{
+		att0.blendEnable = VK_TRUE;
+		if (description->blend)
+		{
+			att0.srcColorBlendFactor = blend_factor(description->blend_source);
+			att0.dstColorBlendFactor = blend_factor(description->blend_destination);
+			att0.colorBlendOp = blend_op(description->blend_operation);
+			att0.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+			att0.dstAlphaBlendFactor = blend_factor(description->blend_destination);
+			att0.alphaBlendOp = VK_BLEND_OP_ADD;
+		}
+		else
+		{
+			att0.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+			att0.dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+			att0.colorBlendOp = VK_BLEND_OP_ADD;
+			att0.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+			att0.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+			att0.alphaBlendOp = VK_BLEND_OP_ADD;
+		}
+		att0.colorWriteMask = description->color_store ? 0 : 15;
+	}
+	else
+	{
+		att0.blendEnable = description->blend && !description->color_read ? VK_TRUE : VK_FALSE;
+		att0.srcColorBlendFactor = att0.srcAlphaBlendFactor = blend_factor(description->blend_source);
+		att0.dstColorBlendFactor = att0.dstAlphaBlendFactor = blend_factor(description->blend_destination);
+		att0.colorBlendOp = att0.alphaBlendOp = blend_op(description->blend_operation);
+		att0.colorWriteMask = description->color_store ? 0 : description->color_mask & 15;
+	}
+	if (color0 != VK_FORMAT_UNDEFINED)
+	{
+		key->color_formats[0] = color0;
+		key->blend_attachments[0] = att0;
+		count = 1;
+		if (description->motion_format)
+		{
+			uint32_t extra;
+
+			key->color_formats[1] = vulkan_format(description->motion_format);
+			if (description->motion_blended)
+				key->blend_attachments[1] = att0;
+			key->blend_attachments[1].colorWriteMask = description->motion_mask & 15;
+			count = 2;
+			for (extra = 0; extra + 1 < XGPU_VULKAN_EXTRA_TARGETS && description->extra_formats[extra]; extra++)
+			{
+				key->color_formats[2 + extra] = vulkan_format(description->extra_formats[extra]);
+				if (description->extra_blended & (1u << extra))
+					key->blend_attachments[2 + extra] = att0;
+				else if (description->extra_added & (1u << extra))
+				{
+					key->blend_attachments[2 + extra].blendEnable = VK_TRUE;
+					key->blend_attachments[2 + extra].srcColorBlendFactor =
+						key->blend_attachments[2 + extra].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+					key->blend_attachments[2 + extra].dstColorBlendFactor =
+						key->blend_attachments[2 + extra].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+					key->blend_attachments[2 + extra].colorBlendOp =
+						key->blend_attachments[2 + extra].alphaBlendOp = VK_BLEND_OP_ADD;
+				}
+				key->blend_attachments[2 + extra].colorWriteMask = (description->extra_unwritten & (1u << extra)) ? 0 : 15;
+				count = 3 + extra;
+			}
+		}
+	}
+	for (i = 0; i < count; i++)
+		gpl_blend_canonicalize(&key->blend_attachments[i]);
+	key->color_attachment_count = count;
+	if (description->color_read && vk.capabilities.raster_order)
+		key->blend_flags = VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT;
+}
+
+static VkPipeline gpl_create_pipeline_cached(const VkGraphicsPipelineCreateInfo *info,
+	VkPipelineCache cache, int probe_shared, VkResult *result, int *used_cache)
+{
+	VkPipeline pipeline = VK_NULL_HANDLE;
+	VkPipelineCache compile_cache;
+	int shared_has_data = __atomic_load_n(&vk.pipeline_cache_has_data, __ATOMIC_ACQUIRE);
+
+	if (probe_shared && cache && vk.pipeline_cache && vk.pipeline_cache_control && shared_has_data)
+	{
+		VkGraphicsPipelineCreateInfo probe = *info;
+		VkResult probe_result;
+
+		probe.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+		pipeline_cache_rdlock();
+		probe_result = vkCreateGraphicsPipelines(vk.device, vk.pipeline_cache, 1, &probe, NULL, &pipeline);
+		pipeline_cache_rdunlock();
+		if (probe_result == VK_SUCCESS && pipeline != VK_NULL_HANDLE)
+		{
+			*result = VK_SUCCESS;
+			return pipeline;
+		}
+		pipeline = VK_NULL_HANDLE;
+	}
+	compile_cache = cache && (vk.pipeline_cache_control || !shared_has_data) ? cache : vk.pipeline_cache;
+	if (compile_cache == vk.pipeline_cache && vk.pipeline_cache)
+	{
+		pipeline_cache_rdlock();
+		*result = vkCreateGraphicsPipelines(vk.device, compile_cache, 1, info, NULL, &pipeline);
+		pipeline_cache_rdunlock();
+	}
+	else
+		*result = vkCreateGraphicsPipelines(vk.device, compile_cache, 1, info, NULL, &pipeline);
+	if (*result == VK_SUCCESS)
+	{
+		if (compile_cache == cache && cache && used_cache)
+			*used_cache = 1;
+		else if (compile_cache == vk.pipeline_cache && vk.pipeline_cache)
+			__atomic_store_n(&vk.pipeline_cache_has_data, 1, __ATOMIC_RELEASE);
+	}
+	return pipeline;
+}
+
+static VkPipeline gpl_get_vi(const struct gpl_vi_key *key, VkPipelineCache cache, int probe_shared, int *used_cache)
+{
+	uint64_t hash = bytes_hash64(key, sizeof(*key));
+	uint32_t bucket = (uint32_t)(hash % GPL_BUCKETS);
+	struct gpl_vi_entry *entry;
+	VkPipeline pipeline = VK_NULL_HANDLE;
+	VkResult res = VK_ERROR_UNKNOWN;
+
+	pthread_mutex_lock(&gpl_cache.vi_mutex);
+	for (entry = gpl_cache.vi[bucket]; entry; entry = entry->next)
+	{
+		if (entry->hash == hash && !memcmp(&entry->key, key, sizeof(*key)))
+		{
+			while (!entry->ready)
+				pthread_cond_wait(&gpl_cache.vi_cond, &gpl_cache.vi_mutex);
+			pipeline = entry->pipeline;
+			pthread_mutex_unlock(&gpl_cache.vi_mutex);
+			return pipeline;
+		}
+	}
+	entry = calloc(1, sizeof(*entry));
+	if (!entry)
+	{
+		pthread_mutex_unlock(&gpl_cache.vi_mutex);
+		return VK_NULL_HANDLE;
+	}
+	entry->hash = hash;
+	entry->key = *key;
+	entry->next = gpl_cache.vi[bucket];
+	gpl_cache.vi[bucket] = entry;
+	pthread_mutex_unlock(&gpl_cache.vi_mutex);
+
+	{
+		static const VkDynamicState vi_dynamic_states[] = { VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY };
+		VkPipelineVertexInputStateCreateInfo vertex_input;
+		VkPipelineInputAssemblyStateCreateInfo assembly;
+		VkPipelineDynamicStateCreateInfo dynamic;
+		VkGraphicsPipelineLibraryCreateInfoEXT lib_info;
+		VkGraphicsPipelineCreateInfo info;
+
+		memset(&vertex_input, 0, sizeof(vertex_input));
+		vertex_input.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+		vertex_input.vertexBindingDescriptionCount = key->binding_count;
+		vertex_input.pVertexBindingDescriptions = key->binding_count ? key->bindings : NULL;
+		vertex_input.vertexAttributeDescriptionCount = key->attribute_count;
+		vertex_input.pVertexAttributeDescriptions = key->attribute_count ? key->attributes : NULL;
+
+		memset(&assembly, 0, sizeof(assembly));
+		assembly.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+		assembly.topology = key->topology;
+
+		memset(&dynamic, 0, sizeof(dynamic));
+		dynamic.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+		dynamic.dynamicStateCount = 1;
+		dynamic.pDynamicStates = vi_dynamic_states;
+
+		memset(&lib_info, 0, sizeof(lib_info));
+		lib_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT;
+		lib_info.flags = VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT;
+
+		memset(&info, 0, sizeof(info));
+		info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+		info.pNext = &lib_info;
+		info.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR | VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT;
+		info.pVertexInputState = &vertex_input;
+		info.pInputAssemblyState = &assembly;
+		info.pDynamicState = &dynamic;
+
+		pipeline = gpl_create_pipeline_cached(&info, cache, probe_shared, &res, used_cache);
+		if (res != VK_SUCCESS)
+			pipeline = VK_NULL_HANDLE;
+	}
+
+	pthread_mutex_lock(&gpl_cache.vi_mutex);
+	entry->pipeline = pipeline;
+	entry->ready = 1;
+	pthread_cond_broadcast(&gpl_cache.vi_cond);
+	pthread_mutex_unlock(&gpl_cache.vi_mutex);
+	if (pipeline != VK_NULL_HANDLE)
+	{
+		__atomic_add_fetch(&vk.gpl_parts_built, 1, __ATOMIC_RELAXED);
+		__atomic_add_fetch(&vk.gpl_part_counts[0], 1, __ATOMIC_RELAXED);
+	}
+	return pipeline;
+}
+
+static VkPipeline gpl_get_pre_rast(const struct gpl_pre_rast_key *key, VkPipelineCache cache, int probe_shared,
+	int *used_cache)
+{
+	uint64_t hash = bytes_hash64(key, sizeof(*key));
+	uint32_t bucket = (uint32_t)(hash % GPL_BUCKETS);
+	struct gpl_pre_rast_entry *entry;
+	VkPipeline pipeline = VK_NULL_HANDLE;
+	VkResult res = VK_ERROR_UNKNOWN;
+
+	pthread_mutex_lock(&gpl_cache.pre_mutex);
+	for (entry = gpl_cache.pre[bucket]; entry; entry = entry->next)
+	{
+		if (entry->hash == hash && !memcmp(&entry->key, key, sizeof(*key)))
+		{
+			while (!entry->ready)
+				pthread_cond_wait(&gpl_cache.pre_cond, &gpl_cache.pre_mutex);
+			pipeline = entry->pipeline;
+			pthread_mutex_unlock(&gpl_cache.pre_mutex);
+			return pipeline;
+		}
+	}
+	entry = calloc(1, sizeof(*entry));
+	if (!entry)
+	{
+		pthread_mutex_unlock(&gpl_cache.pre_mutex);
+		return VK_NULL_HANDLE;
+	}
+	entry->hash = hash;
+	entry->key = *key;
+	entry->next = gpl_cache.pre[bucket];
+	gpl_cache.pre[bucket] = entry;
+	pthread_mutex_unlock(&gpl_cache.pre_mutex);
+
+	{
+		static const VkDynamicState pre_dynamic_states[] =
+		{
+			VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_DEPTH_BIAS,
+		};
+		VkPipelineShaderStageCreateInfo stage;
+		VkPipelineViewportStateCreateInfo viewport;
+		VkPipelineRasterizationStateCreateInfo raster;
+		VkPipelineDynamicStateCreateInfo dynamic;
+		VkPipelineRenderingCreateInfo rendering;
+		VkGraphicsPipelineLibraryCreateInfoEXT lib_info;
+		VkGraphicsPipelineCreateInfo info;
+
+		memset(&stage, 0, sizeof(stage));
+		stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		stage.stage = VK_SHADER_STAGE_VERTEX_BIT;
+		stage.module = key->vertex_shader;
+		stage.pName = "main";
+
+		memset(&viewport, 0, sizeof(viewport));
+		viewport.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+		viewport.viewportCount = 1;
+		viewport.scissorCount = 1;
+
+		memset(&raster, 0, sizeof(raster));
+		raster.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+		raster.depthClampEnable = key->depth_clamp ? VK_TRUE : VK_FALSE;
+		raster.polygonMode = key->polygon_mode;
+		raster.cullMode = key->cull_mode;
+		raster.frontFace = key->front_face;
+		raster.depthBiasEnable = key->depth_bias ? VK_TRUE : VK_FALSE;
+		raster.lineWidth = 1.0f;
+
+		memset(&dynamic, 0, sizeof(dynamic));
+		dynamic.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+		dynamic.dynamicStateCount = sizeof(pre_dynamic_states) / sizeof(pre_dynamic_states[0]);
+		dynamic.pDynamicStates = pre_dynamic_states;
+
+		memset(&rendering, 0, sizeof(rendering));
+		rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+		rendering.viewMask = key->view_mask;
+
+		memset(&lib_info, 0, sizeof(lib_info));
+		lib_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT;
+		lib_info.pNext = &rendering;
+		lib_info.flags = VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT;
+
+		memset(&info, 0, sizeof(info));
+		info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+		info.pNext = &lib_info;
+		info.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR | VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT;
+		info.stageCount = 1;
+		info.pStages = &stage;
+		info.pViewportState = &viewport;
+		info.pRasterizationState = &raster;
+		info.pDynamicState = &dynamic;
+		info.layout = key->layout;
+
+		pipeline = gpl_create_pipeline_cached(&info, cache, probe_shared, &res, used_cache);
+		if (res != VK_SUCCESS)
+			pipeline = VK_NULL_HANDLE;
+	}
+
+	pthread_mutex_lock(&gpl_cache.pre_mutex);
+	entry->pipeline = pipeline;
+	entry->ready = 1;
+	pthread_cond_broadcast(&gpl_cache.pre_cond);
+	pthread_mutex_unlock(&gpl_cache.pre_mutex);
+	if (pipeline != VK_NULL_HANDLE)
+	{
+		__atomic_add_fetch(&vk.gpl_parts_built, 1, __ATOMIC_RELAXED);
+		__atomic_add_fetch(&vk.gpl_part_counts[1], 1, __ATOMIC_RELAXED);
+	}
+	return pipeline;
+}
+
+static VkPipeline gpl_get_frag_shader(const struct gpl_frag_shader_key *key, VkPipelineCache cache, int probe_shared,
+	int *used_cache)
+{
+	uint64_t hash = bytes_hash64(key, sizeof(*key));
+	uint32_t bucket = (uint32_t)(hash % GPL_BUCKETS);
+	struct gpl_frag_shader_entry *entry;
+	VkPipeline pipeline = VK_NULL_HANDLE;
+	VkResult res = VK_ERROR_UNKNOWN;
+
+	pthread_mutex_lock(&gpl_cache.fs_mutex);
+	for (entry = gpl_cache.fs[bucket]; entry; entry = entry->next)
+	{
+		if (entry->hash == hash && !memcmp(&entry->key, key, sizeof(*key)))
+		{
+			while (!entry->ready)
+				pthread_cond_wait(&gpl_cache.fs_cond, &gpl_cache.fs_mutex);
+			pipeline = entry->pipeline;
+			pthread_mutex_unlock(&gpl_cache.fs_mutex);
+			return pipeline;
+		}
+	}
+	entry = calloc(1, sizeof(*entry));
+	if (!entry)
+	{
+		pthread_mutex_unlock(&gpl_cache.fs_mutex);
+		return VK_NULL_HANDLE;
+	}
+	entry->hash = hash;
+	entry->key = *key;
+	entry->next = gpl_cache.fs[bucket];
+	gpl_cache.fs[bucket] = entry;
+	pthread_mutex_unlock(&gpl_cache.fs_mutex);
+
+	{
+		static const VkDynamicState fs_dynamic_states[] = { VK_DYNAMIC_STATE_STENCIL_REFERENCE };
+		VkPipelineShaderStageCreateInfo stage;
+		VkPipelineMultisampleStateCreateInfo multisample;
+		VkPipelineDepthStencilStateCreateInfo depth_stencil;
+		VkPipelineDynamicStateCreateInfo dynamic;
+		VkPipelineRenderingCreateInfo rendering;
+		VkGraphicsPipelineLibraryCreateInfoEXT lib_info;
+		VkGraphicsPipelineCreateInfo info;
+
+		memset(&stage, 0, sizeof(stage));
+		stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		stage.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+		stage.module = key->pixel_shader;
+		stage.pName = "main";
+
+		memset(&multisample, 0, sizeof(multisample));
+		multisample.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+		multisample.rasterizationSamples = key->samples;
+
+		memset(&depth_stencil, 0, sizeof(depth_stencil));
+		depth_stencil.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+		depth_stencil.depthTestEnable = key->depth_test ? VK_TRUE : VK_FALSE;
+		depth_stencil.depthWriteEnable = key->depth_write ? VK_TRUE : VK_FALSE;
+		depth_stencil.depthCompareOp = key->depth_compare;
+		depth_stencil.stencilTestEnable = key->stencil_test ? VK_TRUE : VK_FALSE;
+		depth_stencil.front.failOp = key->stencil_fail;
+		depth_stencil.front.passOp = key->stencil_pass;
+		depth_stencil.front.depthFailOp = key->stencil_depth_fail;
+		depth_stencil.front.compareOp = key->stencil_compare;
+		depth_stencil.front.compareMask = key->stencil_read_mask;
+		depth_stencil.front.writeMask = key->stencil_write_mask;
+		depth_stencil.back = depth_stencil.front;
+		depth_stencil.minDepthBounds = 0.0f;
+		depth_stencil.maxDepthBounds = 1.0f;
+
+		memset(&dynamic, 0, sizeof(dynamic));
+		dynamic.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+		dynamic.dynamicStateCount = 1;
+		dynamic.pDynamicStates = fs_dynamic_states;
+
+		memset(&rendering, 0, sizeof(rendering));
+		rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+		rendering.viewMask = key->view_mask;
+		rendering.depthAttachmentFormat = key->depth_format;
+		rendering.stencilAttachmentFormat = key->stencil_format;
+
+		memset(&lib_info, 0, sizeof(lib_info));
+		lib_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT;
+		lib_info.pNext = &rendering;
+		lib_info.flags = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT;
+
+		memset(&info, 0, sizeof(info));
+		info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+		info.pNext = &lib_info;
+		info.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR | VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT;
+		info.stageCount = 1;
+		info.pStages = &stage;
+		info.pMultisampleState = &multisample;
+		info.pDepthStencilState = &depth_stencil;
+		info.pDynamicState = &dynamic;
+		info.layout = key->layout;
+
+		pipeline = gpl_create_pipeline_cached(&info, cache, probe_shared, &res, used_cache);
+		if (res != VK_SUCCESS)
+			pipeline = VK_NULL_HANDLE;
+	}
+
+	pthread_mutex_lock(&gpl_cache.fs_mutex);
+	entry->pipeline = pipeline;
+	entry->ready = 1;
+	pthread_cond_broadcast(&gpl_cache.fs_cond);
+	pthread_mutex_unlock(&gpl_cache.fs_mutex);
+	if (pipeline != VK_NULL_HANDLE)
+	{
+		__atomic_add_fetch(&vk.gpl_parts_built, 1, __ATOMIC_RELAXED);
+		__atomic_add_fetch(&vk.gpl_part_counts[2], 1, __ATOMIC_RELAXED);
+	}
+	return pipeline;
+}
+
+static VkPipeline gpl_get_frag_out(const struct gpl_frag_out_key *key, VkPipelineCache cache, int probe_shared,
+	int *used_cache)
+{
+	uint64_t hash = bytes_hash64(key, sizeof(*key));
+	uint32_t bucket = (uint32_t)(hash % GPL_BUCKETS);
+	struct gpl_frag_out_entry *entry;
+	VkPipeline pipeline = VK_NULL_HANDLE;
+	VkResult res = VK_ERROR_UNKNOWN;
+
+	pthread_mutex_lock(&gpl_cache.fo_mutex);
+	for (entry = gpl_cache.fo[bucket]; entry; entry = entry->next)
+	{
+		if (entry->hash == hash && !memcmp(&entry->key, key, sizeof(*key)))
+		{
+			while (!entry->ready)
+				pthread_cond_wait(&gpl_cache.fo_cond, &gpl_cache.fo_mutex);
+			pipeline = entry->pipeline;
+			pthread_mutex_unlock(&gpl_cache.fo_mutex);
+			return pipeline;
+		}
+	}
+	entry = calloc(1, sizeof(*entry));
+	if (!entry)
+	{
+		pthread_mutex_unlock(&gpl_cache.fo_mutex);
+		return VK_NULL_HANDLE;
+	}
+	entry->hash = hash;
+	entry->key = *key;
+	entry->next = gpl_cache.fo[bucket];
+	gpl_cache.fo[bucket] = entry;
+	pthread_mutex_unlock(&gpl_cache.fo_mutex);
+
+	{
+		static const VkDynamicState fo_dynamic_states[] = { VK_DYNAMIC_STATE_BLEND_CONSTANTS };
+		VkPipelineMultisampleStateCreateInfo multisample;
+		VkPipelineColorBlendStateCreateInfo blend;
+		VkPipelineDynamicStateCreateInfo dynamic;
+		VkPipelineRenderingCreateInfo rendering;
+		VkGraphicsPipelineLibraryCreateInfoEXT lib_info;
+		VkGraphicsPipelineCreateInfo info;
+
+		memset(&multisample, 0, sizeof(multisample));
+		multisample.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+		multisample.rasterizationSamples = key->samples;
+
+		memset(&blend, 0, sizeof(blend));
+		blend.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+		blend.flags = key->blend_flags;
+		blend.attachmentCount = key->color_attachment_count;
+		blend.pAttachments = key->color_attachment_count ? key->blend_attachments : NULL;
+
+		memset(&dynamic, 0, sizeof(dynamic));
+		dynamic.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+		dynamic.dynamicStateCount = 1;
+		dynamic.pDynamicStates = fo_dynamic_states;
+
+		memset(&rendering, 0, sizeof(rendering));
+		rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+		rendering.viewMask = key->view_mask;
+		rendering.colorAttachmentCount = key->color_attachment_count;
+		rendering.pColorAttachmentFormats = key->color_attachment_count ? key->color_formats : NULL;
+		rendering.depthAttachmentFormat = key->depth_format;
+		rendering.stencilAttachmentFormat = key->stencil_format;
+
+		memset(&lib_info, 0, sizeof(lib_info));
+		lib_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT;
+		lib_info.pNext = &rendering;
+		lib_info.flags = VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT;
+
+		memset(&info, 0, sizeof(info));
+		info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+		info.pNext = &lib_info;
+		info.flags = VK_PIPELINE_CREATE_LIBRARY_BIT_KHR | VK_PIPELINE_CREATE_RETAIN_LINK_TIME_OPTIMIZATION_INFO_BIT_EXT;
+		info.pMultisampleState = &multisample;
+		info.pColorBlendState = &blend;
+		info.pDynamicState = &dynamic;
+
+		pipeline = gpl_create_pipeline_cached(&info, cache, probe_shared, &res, used_cache);
+		if (res != VK_SUCCESS)
+			pipeline = VK_NULL_HANDLE;
+	}
+
+	pthread_mutex_lock(&gpl_cache.fo_mutex);
+	entry->pipeline = pipeline;
+	entry->ready = 1;
+	pthread_cond_broadcast(&gpl_cache.fo_cond);
+	pthread_mutex_unlock(&gpl_cache.fo_mutex);
+	if (pipeline != VK_NULL_HANDLE)
+	{
+		__atomic_add_fetch(&vk.gpl_parts_built, 1, __ATOMIC_RELAXED);
+		__atomic_add_fetch(&vk.gpl_part_counts[3], 1, __ATOMIC_RELAXED);
+	}
+	return pipeline;
+}
+
+/* True when both shader library parts (pre-rasterization and fragment shader)
+are already compiled and cached, so the render thread can fast-link in <0.05 ms
+without stalling on SPIR-V compilation or skipping the draw. */
+static int gpl_can_fast_link_now(const struct xgpu_vulkan_pipeline_description *description)
+{
+	struct gpl_pre_rast_key pre_key;
+	struct gpl_frag_shader_key fs_key;
+	uint64_t pre_hash, fs_hash;
+	struct gpl_pre_rast_entry *pre;
+	struct gpl_frag_shader_entry *fs;
+	int pre_ready = 0, fs_ready = 0;
+
+	if (!gpl_can_use(description))
+		return 0;
+	gpl_pre_rast_key_fill(description, &pre_key);
+	pre_hash = bytes_hash64(&pre_key, sizeof(pre_key));
+	pthread_mutex_lock(&gpl_cache.pre_mutex);
+	for (pre = gpl_cache.pre[pre_hash % GPL_BUCKETS]; pre; pre = pre->next)
+	{
+		if (pre->hash == pre_hash && !memcmp(&pre->key, &pre_key, sizeof(pre_key)))
+		{
+			pre_ready = pre->ready && pre->pipeline != VK_NULL_HANDLE;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&gpl_cache.pre_mutex);
+	if (!pre_ready)
+		return 0;
+	gpl_frag_shader_key_fill(description, &fs_key);
+	fs_hash = bytes_hash64(&fs_key, sizeof(fs_key));
+	pthread_mutex_lock(&gpl_cache.fs_mutex);
+	for (fs = gpl_cache.fs[fs_hash % GPL_BUCKETS]; fs; fs = fs->next)
+	{
+		if (fs->hash == fs_hash && !memcmp(&fs->key, &fs_key, sizeof(fs_key)))
+		{
+			fs_ready = fs->ready && fs->pipeline != VK_NULL_HANDLE;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&gpl_cache.fs_mutex);
+	return fs_ready;
+}
+
+static VkPipeline pipeline_build_gpl(const struct xgpu_vulkan_pipeline_description *description,
+	VkPipelineCache cache, int probe_shared, int lto, VkResult *result, double *elapsed, int *used_cache)
+{
+	struct gpl_vi_key vi_key;
+	struct gpl_pre_rast_key pre_key;
+	struct gpl_frag_shader_key fs_key;
+	struct gpl_frag_out_key fo_key;
+	VkPipeline libs[4];
+	VkPipelineLibraryCreateInfoKHR link_libs;
+	VkGraphicsPipelineCreateInfo link_info;
+	VkPipeline pipeline = VK_NULL_HANDLE;
+	double started;
+
+	started = seconds_now();
+	gpl_vi_key_fill(description, &vi_key);
+	gpl_pre_rast_key_fill(description, &pre_key);
+	gpl_frag_shader_key_fill(description, &fs_key);
+	gpl_frag_out_key_fill(description, &fo_key);
+
+	libs[0] = gpl_get_vi(&vi_key, cache, probe_shared, used_cache);
+	libs[1] = gpl_get_pre_rast(&pre_key, cache, probe_shared, used_cache);
+	libs[2] = gpl_get_frag_shader(&fs_key, cache, probe_shared, used_cache);
+	libs[3] = gpl_get_frag_out(&fo_key, cache, probe_shared, used_cache);
+	if (!libs[0] || !libs[1] || !libs[2] || !libs[3])
+	{
+		*result = VK_ERROR_INITIALIZATION_FAILED;
+		*elapsed = seconds_now() - started;
+		return VK_NULL_HANDLE;
+	}
+
+	memset(&link_libs, 0, sizeof(link_libs));
+	link_libs.sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR;
+	link_libs.libraryCount = 4;
+	link_libs.pLibraries = libs;
+
+	memset(&link_info, 0, sizeof(link_info));
+	link_info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+	link_info.pNext = &link_libs;
+	link_info.flags = lto ? VK_PIPELINE_CREATE_LINK_TIME_OPTIMIZATION_BIT_EXT : 0;
+	link_info.layout = pre_key.layout;
+
+	pipeline = gpl_create_pipeline_cached(&link_info, cache, probe_shared, result, used_cache);
+	*elapsed = seconds_now() - started;
+	if (*result == VK_SUCCESS && pipeline != VK_NULL_HANDLE)
+	{
+		if (lto)
+			__atomic_add_fetch(&vk.gpl_lto_links, 1, __ATOMIC_RELAXED);
+		else
+		{
+			__atomic_add_fetch(&vk.gpl_fast_links, 1, __ATOMIC_RELAXED);
+			vk.gpl_fast_link_seconds += *elapsed;
+			vk.gpl_last_fast_linked = 1;
+			vk.gpl_last_fast_link_ms = *elapsed * 1000.0;
+		}
+	}
+	return pipeline;
+}
+
+XGPU_VK_HIDDEN void gpl_destroy(void)
+{
+	uint32_t i;
+
+	pthread_mutex_lock(&gpl_cache.vi_mutex);
+	for (i = 0; i < GPL_BUCKETS; i++)
+	{
+		struct gpl_vi_entry *e = gpl_cache.vi[i];
+
+		while (e)
+		{
+			struct gpl_vi_entry *next = e->next;
+
+			if (e->pipeline && vk.device && vkDestroyPipeline)
+				vkDestroyPipeline(vk.device, e->pipeline, NULL);
+			free(e);
+			e = next;
+		}
+		gpl_cache.vi[i] = NULL;
+	}
+	pthread_mutex_unlock(&gpl_cache.vi_mutex);
+
+	pthread_mutex_lock(&gpl_cache.pre_mutex);
+	for (i = 0; i < GPL_BUCKETS; i++)
+	{
+		struct gpl_pre_rast_entry *e = gpl_cache.pre[i];
+
+		while (e)
+		{
+			struct gpl_pre_rast_entry *next = e->next;
+
+			if (e->pipeline && vk.device && vkDestroyPipeline)
+				vkDestroyPipeline(vk.device, e->pipeline, NULL);
+			free(e);
+			e = next;
+		}
+		gpl_cache.pre[i] = NULL;
+	}
+	pthread_mutex_unlock(&gpl_cache.pre_mutex);
+
+	pthread_mutex_lock(&gpl_cache.fs_mutex);
+	for (i = 0; i < GPL_BUCKETS; i++)
+	{
+		struct gpl_frag_shader_entry *e = gpl_cache.fs[i];
+
+		while (e)
+		{
+			struct gpl_frag_shader_entry *next = e->next;
+
+			if (e->pipeline && vk.device && vkDestroyPipeline)
+				vkDestroyPipeline(vk.device, e->pipeline, NULL);
+			free(e);
+			e = next;
+		}
+		gpl_cache.fs[i] = NULL;
+	}
+	pthread_mutex_unlock(&gpl_cache.fs_mutex);
+
+	pthread_mutex_lock(&gpl_cache.fo_mutex);
+	for (i = 0; i < GPL_BUCKETS; i++)
+	{
+		struct gpl_frag_out_entry *e = gpl_cache.fo[i];
+
+		while (e)
+		{
+			struct gpl_frag_out_entry *next = e->next;
+
+			if (e->pipeline && vk.device && vkDestroyPipeline)
+				vkDestroyPipeline(vk.device, e->pipeline, NULL);
+			free(e);
+			e = next;
+		}
+		gpl_cache.fo[i] = NULL;
+	}
+	pthread_mutex_unlock(&gpl_cache.fo_mutex);
+}
+
+#else
+
+XGPU_VK_HIDDEN void gpl_destroy(void)
+{
+}
+
+#endif
+
+int xgpu_vulkan_gpl_active(void)
+{
+	return vk.has_gpl;
+}
+
+void xgpu_vulkan_gpl_stats(uint64_t *fast_links, uint64_t *parts_built, double *fast_link_ms)
+{
+	if (fast_links)
+		*fast_links = __atomic_load_n(&vk.gpl_fast_links, __ATOMIC_RELAXED);
+	if (parts_built)
+		*parts_built = __atomic_load_n(&vk.gpl_parts_built, __ATOMIC_RELAXED);
+	if (fast_link_ms)
+		*fast_link_ms = vk.gpl_fast_link_seconds * 1000.0;
+}
+
+int xgpu_vulkan_gpl_last_fast_linked(double *elapsed_ms)
+{
+	if (elapsed_ms)
+		*elapsed_ms = vk.gpl_last_fast_link_ms;
+	return vk.gpl_last_fast_linked;
+}
+
 static VkPipeline pipeline_build_cached(const struct xgpu_vulkan_pipeline_description *description,
 	VkPipelineCache cache, int probe_shared, VkResult *result, double *elapsed, int *used_cache)
 {
@@ -815,6 +1786,21 @@ static VkPipeline pipeline_build_cached(const struct xgpu_vulkan_pipeline_descri
 	uint32_t binding_count = 0, attribute_count = 0, index, used = 0;
 	VkPipeline pipeline = VK_NULL_HANDLE;
 	double started;
+
+	if (used_cache)
+		*used_cache = 0;
+#if defined(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) && defined(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME)
+	if (gpl_can_use(description))
+	{
+		host_load_trace("vulkan.pipeline.driver.begin", "hash=%08x", description_hash(description));
+		pipeline = pipeline_build_gpl(description, cache, probe_shared, probe_shared != 0,
+			result, elapsed, used_cache);
+		host_load_trace("vulkan.pipeline.driver.end", "hash=%08x result=%d", description_hash(description), *result);
+		if (*result == VK_SUCCESS && pipeline != VK_NULL_HANDLE)
+			return pipeline;
+		pipeline = VK_NULL_HANDLE;
+	}
+#endif
 
 	memset(stages, 0, sizeof(stages));
 	stages[0].sType = stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -1012,8 +1998,6 @@ static VkPipeline pipeline_build_cached(const struct xgpu_vulkan_pipeline_descri
 	info.pDynamicState = &dynamic;
 	info.layout = description->layout_kind == XGPU_VULKAN_LAYOUT_HOST_PASS ?
 		vk.host_pass_layout : vk.pipeline_layout;
-	if (used_cache)
-		*used_cache = 0;
 	if (description->vertex_shader && description->pixel_shader)
 	{
 		VkPipelineCache compile_cache;
@@ -1114,6 +2098,12 @@ static struct pipeline_entry *pipeline_find_apart(const struct xgpu_vulkan_pipel
 	entry->next = *bucket;
 	*bucket = entry;
 	vk.pipelines_recent[vk.pipelines_recent_next++ % PIPELINES_RECENT] = entry;
+#if defined(__HALO_LINUX_XGPU_VULKAN_H) && defined(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) && defined(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME)
+	vk.gpl_last_fast_linked = 0;
+	vk.gpl_last_fast_link_ms = 0.0;
+	if (apart && !pipeline_compiler.service && gpl_can_fast_link_now(description))
+		apart = 0;
+#endif
 	if (!apart || !pipeline_request_apart(entry))
 		pipeline_request(entry);
 	else
@@ -1261,6 +2251,7 @@ XGPU_VK_HIDDEN uint32_t pipeline_cache_schema_hash(void)
 	h = schema_hash_u32(h, vk.capabilities.ray_tracing_ser ? 1u : 0u);
 	h = schema_hash_u32(h, vk.capabilities.ray_tracing_position_fetch ? 1u : 0u);
 	h = schema_hash_u32(h, xgpu_vulkan_rt_hit_layout() != VK_NULL_HANDLE ? 1u : 0u);
+	h = schema_hash_u32(h, vk.has_gpl ? 1u : 0u);
 	h = schema_hash_u32(h, vk.layout_schema_hash);
 	return h;
 }
