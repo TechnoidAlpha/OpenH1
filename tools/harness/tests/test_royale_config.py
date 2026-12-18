@@ -9,7 +9,10 @@ file's it guards) read, Royale's reader skipping them, and the file before them 
 vehicles; its Marines (one table: an encounter by name, the squad of the file's they fight, the fight's start radius
 and the AI's share of damage) read, Royale's reader skipping them, and the file before them hashes as it shipped with
 its squads; its boss (one table: an encounter by name, no squad's or the Marines', and the prize's loot tier) read,
-Royale's reader skipping it, and the file before it hashes as it shipped with its Marines."""
+Royale's reader skipping it, and the file before it hashes as it shipped with its Marines; its sealed doors (on a
+blocked box: the sides glowing by name and the line, each once, the line 1 to 23 printable letters and only with a
+glow) read, Royale's reader skipping them, the shipped b30 glowing on the three sides a player reaches, and left out of
+the hash (each machine's own)."""
 
 import re
 import sys
@@ -22,7 +25,7 @@ from harness import CHECK_FAILED, build, enum_with, mutated, read, run, structur
 
 CASES = ["good", "not-finite", "bounds", "structure-bsp", "speed-duration", "stage-order", "glassed-file", "glassed-keys",
          "royale-hash", "beacons", "glassed-hash", "covenant", "covenant-hash", "marines", "marines-hash",
-         "boss", "boss-hash"]
+         "boss", "boss-hash", "doors", "doors-hash"]
 
 # a check taken out, the case that must catch it, and (where given) the check's message it must fail at
 NEGATIVE_CONTROLS = {
@@ -173,19 +176,47 @@ NEGATIVE_CONTROLS = {
                             ""), "boss", "a boss on a squad's encounter read"),
     "boss-on-marines-read": (("\t\t\tif (!strcmp(glassed->marines[other].encounter, boss->encounter))\n\t\t\t\treturn FALSE;\n",
                               ""), "boss", "a boss on the Marines' encounter read"),
-    "boss-hashed-always": (("glassed->boss_count > 0 ? (unsigned long)sizeof(*glassed) : 0",
-                            "TRUE ? (unsigned long)sizeof(*glassed) : 0"), "boss-hash",
+    "boss-hashed-always": (("glassed->boss_count > 0 ?\n\t\t(unsigned long)offsetof(struct royale_glassed_config, door_count)",
+                            "TRUE ?\n\t\t(unsigned long)offsetof(struct royale_glassed_config, door_count)"), "boss-hash",
                            "Glassed's b30 before its boss hashes to"),
-    "boss-unhashed": (("glassed->boss_count > 0 ? (unsigned long)sizeof(*glassed) : 0",
-                       "FALSE ? (unsigned long)sizeof(*glassed) : 0"), "boss-hash", "the boss left out of the hash"),
+    "boss-unhashed": (("glassed->boss_count > 0 ?\n\t\t(unsigned long)offsetof(struct royale_glassed_config, door_count)",
+                       "FALSE ?\n\t\t(unsigned long)offsetof(struct royale_glassed_config, door_count)"), "boss-hash",
+                      "the boss left out of the hash"),
+    # (the sealed doors) never read
+    "doors-skipped": (('else if (section == _section_blocked && glassed && (!strcmp(key, "glow") || '
+                       '!strcmp(key, "sealed_line")))', "else if (FALSE)"), "doors", "the shipped door read as"),
+    # a side no player reaches drawn (the south, which faces the ramp down to the tunnels)
+    "door-unreached-side-drawn": (("door->sides |= FLAG(side);", "door->sides |= FLAG(side) | FLAG(ROYALE_SIDE_SOUTH);"),
+                                  "doors", "the shipped door's sides read as"),
+    # the reader taking a wrong type: a line of a list of strings
+    "door-line-list-read": (("if (value->count != 1 || !value->strings[0][0])", "if (!value->strings[0][0])"), "doors",
+                            "a line of two strings read"),
+    # a glow's unknown side (a number among names) skipped rather than refused
+    "door-side-unknown-skipped": (("\t\t\tif (side == NONE || TEST_FLAG(door->sides, side))\n\t\t\t\treturn FALSE;",
+                                   "\t\t\tif (side == NONE)\n\t\t\t\tcontinue;\n\t\t\tif (TEST_FLAG(door->sides, side))\n"
+                                   "\t\t\t\treturn FALSE;"), "doors", "a glow with a number among its sides read"),
+    # an over-long line taken
+    "door-line-long-read": (("if (index >= ROYALE_GLASSED_DOOR_LINE_LENGTH || character < ' ' || character > '~')",
+                             "if (character < ' ' || character > '~')"), "doors", "a line of 24 read"),
+    # a key given twice taken
+    "door-key-twice-read": (("\tif (TEST_FLAG(door_keys[glassed->door_count - 1], bit))\n\t\treturn FALSE;\n", ""), "doors",
+                            "a glow given twice read"),
+    # a line with no glow taken
+    "door-line-alone-read": (("\t\tif (!glassed->doors[index].sides)\n\t\t\treturn FALSE;\n", ""), "doors",
+                             "a line with no glow read"),
+    # the doors hashed: every Glassed b30 hash moves with them
+    "doors-hashed": (("glassed->boss_count > 0 ?\n\t\t(unsigned long)offsetof(struct royale_glassed_config, door_count)",
+                      "glassed->boss_count > 0 ?\n\t\t(unsigned long)sizeof(*glassed)"), "doors-hash",
+                     "Glassed's b30 with its door hashes to"),
 }
 
 LIMITS = ["ROYALE_MAXIMUM_FLIGHT_PATHS", "ROYALE_MAXIMUM_BEAM_STAGES", "ROYALE_MAXIMUM_LOOT_SPOTS",
           "ROYALE_MAXIMUM_POD_SPOTS", "ROYALE_MAXIMUM_BLOCKED_ENTRANCES", "ROYALE_GLASSED_MAXIMUM_BEACONS",
           "ROYALE_GLASSED_MAXIMUM_VEHICLES", "ROYALE_GLASSED_MAXIMUM_COVENANT", "ROYALE_GLASSED_ENCOUNTER_NAME_LENGTH",
-          "ROYALE_GLASSED_MAXIMUM_MARINES", "ROYALE_GLASSED_MAXIMUM_BOSSES"]
+          "ROYALE_GLASSED_MAXIMUM_MARINES", "ROYALE_GLASSED_MAXIMUM_BOSSES", "ROYALE_GLASSED_MAXIMUM_DOORS",
+          "ROYALE_GLASSED_DOOR_LINE_LENGTH"]
 STRUCTURES = ["royale_bounds", "royale_flight_path", "royale_beam_stage", "royale_loot_spot", "royale_glassed_vehicle",
-              "royale_glassed_covenant", "royale_glassed_marines", "royale_glassed_boss",
+              "royale_glassed_covenant", "royale_glassed_marines", "royale_glassed_boss", "royale_glassed_door",
               "royale_glassed_config", "royale_blocked_entrance", "royale_gulag_arena", "royale_map_config"]
 
 

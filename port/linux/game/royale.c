@@ -481,6 +481,12 @@ boolean royale_squad_drew(
 	return royale_round_drawn() > 0 && squad != NONE && royale_squad_placement(squad) == 1;
 }
 
+boolean royale_round_none_left(
+	void)
+{
+	return royale_active() && royale_glassed() && royale_rules_none_left(&royale.rules);
+}
+
 struct royale_map_config const *royale_map_config_get(
 	void)
 {
@@ -1785,8 +1791,16 @@ static void royale_log_results(
 	if (royale.results_logged || royale.rules.phase < ROYALE_RULES_PHASE_RESULTS)
 		return;
 	royale.results_logged = TRUE;
-	platform_log("royale: results: squad %d wins after %ld ticks (%d squads)",
-		royale.rules.winner == 0xFF ? -1 : royale.rules.winner, royale.rules.match_time, royale.rules.squad_count);
+	if (royale_round_none_left())
+	{
+		platform_log("royale: results: no squad left, the fire took the last, after %ld ticks (%d squads)",
+			royale.rules.match_time, royale.rules.squad_count);
+	}
+	else
+	{
+		platform_log("royale: results: squad %d wins after %ld ticks (%d squads)",
+			royale.rules.winner == 0xFF ? -1 : royale.rules.winner, royale.rules.match_time, royale.rules.squad_count);
+	}
 	if (network_game_distributed_client())
 	{
 		platform_log("royale: client took %ld host states, its clock put right %ld times", royale.states_taken,
@@ -1955,6 +1969,14 @@ boolean royale_winners_label(
 				text[count - 1] = 0;
 			}
 		}
+		return TRUE;
+	}
+	/* (Glassed's lone squad taken by the fire: no one won, as its own
+	screens say) */
+	if (royale_active() && royale_round_none_left() && count >= 2)
+	{
+		usnprintf(text, count - 1, L"NO SQUAD LEFT");
+		text[count - 1] = 0;
 		return TRUE;
 	}
 	if (!royale_active() || squad == NONE || count < 2)
@@ -2353,9 +2375,24 @@ void royale_hud_row(
 	*bottom = (short)(*top + line);
 }
 
+/* (Glassed's) a sealed door's line (the island file's letters) as the
+banner's text */
+static void royale_door_text(
+	char const *line,
+	wchar_t *text,
+	short size)
+{
+	short index;
+
+	for (index = 0; index < size - 1 && line[index]; index++)
+		text[index] = (wchar_t)(unsigned char)line[index];
+	text[index] = 0;
+}
+
 /* the line at the top: the lobby's countdown, DROP while this player is
-aboard or falling, and RECLAIMED while a gulag winner rides or falls back
-(once down, the squads left and the kills are the HUD's: royale_hud.c) */
+aboard or falling, RECLAIMED while a gulag winner rides or falls back, and
+(Glassed's) a sealed door's line while this player stands at it (once down,
+the squads left and the kills are the HUD's: royale_hud.c) */
 static void royale_draw_banner(
 	long player_index)
 {
@@ -2364,6 +2401,7 @@ static void royale_draw_banner(
 	wchar_t text[96];
 	long seconds;
 	enum royale_player_state state = royale_player_state(player_index);
+	char const *door_line = royale_map_door_line(player_index);
 
 	switch (royale.rules.phase)
 	{
@@ -2375,9 +2413,12 @@ static void royale_draw_banner(
 			usnprintf(text, NUMBEROF(text) - 1, L"ROYALE  -  SQUADS DRAWN IN %ld", seconds + 1);
 		break;
 	case ROYALE_RULES_PHASE_INSERTION:
-		if (state != ROYALE_PLAYER_IN_PELICAN && state != ROYALE_PLAYER_FALLING)
+		if (door_line)
+			royale_door_text(door_line, text, NUMBEROF(text));
+		else if (state != ROYALE_PLAYER_IN_PELICAN && state != ROYALE_PLAYER_FALLING)
 			return;
-		usnprintf(text, NUMBEROF(text) - 1, L"DROP  -  %d SQUADS", royale.rules.squads_alive);
+		else
+			usnprintf(text, NUMBEROF(text) - 1, L"DROP  -  %d SQUADS", royale.rules.squads_alive);
 		break;
 	case ROYALE_RULES_PHASE_PLAY:
 	case ROYALE_RULES_PHASE_ENDGAME:
@@ -2389,6 +2430,8 @@ static void royale_draw_banner(
 		else if (state == ROYALE_PLAYER_FALLING)
 			usnprintf(text, NUMBEROF(text) - 1, royale_beacon_returning(player_index) ? L"CALLED BACK  -  DROPPING IN" :
 				L"RECLAIMED  -  REDEPLOYING");
+		else if (door_line)
+			royale_door_text(door_line, text, NUMBEROF(text));
 		else
 			return;
 		break;

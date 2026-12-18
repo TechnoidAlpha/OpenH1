@@ -131,6 +131,9 @@ short royale_winning_squad(void);
 the same tick), 0 when it is no draw; and whether a squad is one of them */
 short royale_round_drawn(void);
 boolean royale_squad_drew(short squad);
+/* (Glassed's) the round ended with its only squad out, the fire taking
+everything: no winner, no place to show */
+boolean royale_round_none_left(void);
 
 /* ---- the map config (port/assets/royale/<map>.toml) */
 
@@ -155,6 +158,10 @@ the Marines' team (2) and a group that turns on a player turns as a team
 #define ROYALE_GLASSED_MAXIMUM_MARINES 1
 /* (Glassed's) the bosses a file may list: one */
 #define ROYALE_GLASSED_MAXIMUM_BOSSES 1
+/* (Glassed's) the blocked boxes a file may draw as a sealed door, and the
+most letters of a door's line (the HUD's banner row) */
+#define ROYALE_GLASSED_MAXIMUM_DOORS 4
+#define ROYALE_GLASSED_DOOR_LINE_LENGTH 23
 
 enum royale_side
 {
@@ -302,6 +309,16 @@ struct royale_glassed_boss
 	short prize_tier;
 };
 
+/* (Glassed's) a blocked box drawn as a sealed door: its glow on the sides a
+player can walk up to, and the line a player standing at one sees (none:
+no line). Each machine draws and shows its own; nothing is sent */
+struct royale_glassed_door
+{
+	short box; /* the [[blocked]] entry (from 0) */
+	long sides; /* flag per enum royale_side */
+	char line[ROYALE_GLASSED_DOOR_LINE_LENGTH + 1];
+};
+
 /* (Glassed's) a spot the island file gives a vehicle: the host draws the
 match's vehicles' spots from them and makes each at INSERTION's start
 (royale_vehicles.c) */
@@ -323,8 +340,9 @@ surge its warning starts; the beacons, the places a squadmate out of the
 fight may be called back to (royale_beacon_*); the vehicles'
 spots, from which the host draws each match's (royale_vehicles.c); the
 Covenant's squads, from which the host draws each match's (glassed_ai.c);
-the Marines, with the squad they fight (glassed_ai.c); and the boss, with its
-prize (glassed_ai.c) */
+the Marines, with the squad they fight (glassed_ai.c); the boss, with its
+prize (glassed_ai.c); and the blocked boxes drawn as sealed doors
+(royale_beam.c draws them, royale_map.c tells a player standing at one) */
 struct royale_glassed_config
 {
 	short beam_shape; /* enum royale_beam_shape */
@@ -354,10 +372,15 @@ struct royale_glassed_config
 	were read) */
 	short marines_count;
 	struct royale_glassed_marines marines[ROYALE_GLASSED_MAXIMUM_MARINES];
-	/* (straight after the Marines, and last: a file with none hashes as
-	before it was read. Nothing goes after it unless the hash learns it) */
+	/* (straight after the Marines: a file with none hashes as before it was
+	read) */
 	short boss_count;
 	struct royale_glassed_boss boss[ROYALE_GLASSED_MAXIMUM_BOSSES];
+	/* (after the boss and its padding, and last: each machine's own, as their
+	drawing is, so left out of the hash: no file's hash moved with them. A
+	long, so the boss's padding is the struct's end as it was) */
+	long door_count;
+	struct royale_glassed_door doors[ROYALE_GLASSED_MAXIMUM_DOORS];
 };
 
 /* the config of the map being played (NULL when not a Royale game) */
@@ -460,6 +483,11 @@ void royale_request_spawn(long player_index);
 
 void royale_map_start(struct royale_map_config const *config);
 void royale_map_tick(void);
+/* (Glassed's) the line of a sealed door a local player stands at, or was
+pushed out of, within the last ROYALE_MAP_DOOR_LINE_SECONDS (each machine its
+own players'): NULL when none */
+#define ROYALE_MAP_DOOR_LINE_SECONDS 2
+char const *royale_map_door_line(long player_index);
 
 void royale_bots_start(struct royale_map_config const *config);
 void royale_bots_tick(void);

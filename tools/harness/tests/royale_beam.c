@@ -8,8 +8,10 @@ stage's end stays), and how much damage it does; royale_beam_depth_at, how
 far a point is behind the front (out of the bounds counts as behind); and
 royale_beam_choose_side, the side drawn from the game's seed among the
 config's; and royale_beam_margin_ahead, the margin some ticks from now, on
-the game's clock and beam stood in for below. test_royale_beam.py takes the
-code (under_test.inc, under_test_ahead.inc).
+the game's clock and beam stood in for below. And royale_beam_door_keep,
+Glassed's sealed door's glow kept on the passage's floor, a pocket over it
+left out. test_royale_beam.py takes the code (under_test.inc,
+under_test_ahead.inc).
 */
 
 #include "harness.h"
@@ -729,6 +731,61 @@ int main(int argc, char **argv)
 		CHECK(near(royale_beam_margin_ahead(&point, 900), royale_beam_margin(&point, FALSE)), "before PLAY, not now");
 		royale_beam.running = FALSE;
 		CHECK(royale_beam_margin_ahead(&point, 900) == BOTS_ROYALE_NO_BEAM, "no beam, a margin");
+		return 0;
+	}
+	CASE("door-keep")
+	{
+		/* (Glassed's sealed door) b30's west side as a game found it: a
+		pocket under the hill (floor 13.0 to 13.3, a ceiling 0.7 to 1.3 over
+		it), no floor at y 28 to 28.5 (marked by no headroom), then the
+		passage (12.73 to 12.76 under the box's top); a column with less than
+		a player's headroom on the lowest floor of all counted out */
+		real const floors[17] = { 13.30f, 13.00f, 13.00f, 13.00f, 13.00f, 13.30f, 11.50f, 11.50f, 11.50f,
+			12.76f, 12.76f, 12.76f, 12.75f, 12.74f, 12.74f, 12.73f, 12.73f };
+		real const tops[17] = { 14.00f, 14.30f, 14.30f, 14.30f, 14.30f, 14.00f, 11.50f, 11.50f, 11.50f,
+			17.50f, 17.50f, 17.50f, 17.50f, 17.50f, 17.50f, 17.50f, 17.50f };
+		/* (the north side: the passage all along, its floor 12.72 to 12.79,
+		a low ceiling over its middle; one column on a ledge 0.4 under the
+		rest with no headroom) */
+		real const north_floors[6] = { 12.73f, 12.79f, 12.77f, 12.77f, 12.33f, 12.72f };
+		real const north_tops[6] = { 17.50f, 15.50f, 13.50f, 13.50f, 12.70f, 16.76f };
+		boolean kept[17];
+		short column;
+		short total = royale_beam_door_keep(floors, tops, 17, kept);
+
+		CHECK(total == 8, "the west side kept %d columns, not the passage's 8", total);
+		for (column = 0; column < 6; column++)
+			CHECK(!kept[column], "the pocket's column %d kept", column);
+		for (column = 6; column < 9; column++)
+			CHECK(!kept[column], "the column %d with no floor kept", column);
+		for (column = 9; column < 17; column++)
+			CHECK(kept[column], "the passage's column %d left out", column);
+		total = royale_beam_door_keep(north_floors, north_tops, 6, kept);
+		CHECK(total == 5 && !kept[4], "the north side kept %d columns (the ledge's %d), not the passage's 5", total,
+			kept[4]);
+		/* (a side with no floor at all: nothing) */
+		CHECK(royale_beam_door_keep(floors + 6, tops + 6, 3, kept) == 0, "%s", "a side with no floor kept a column");
+		return 0;
+	}
+	CASE("door-apart")
+	{
+		/* (Glassed's sealed door) the glow's strip broken only where a
+		column was left out between two kept: by the side's own spacing (a
+		40-unit side's 96 columns stand 0.42 apart), along the side alone (a
+		column found 0.25 further out, over b30's low stretch, no break) */
+		real_point2d a = { -8.50f, 30.55f };
+		real_point2d b = { -8.25f, 30.80f };
+		real_point2d c = { -7.75f, 30.80f };
+		real_point2d far_a = { 0.0f, 10.0f };
+		real_point2d far_b = { 0.0f, 10.42f };
+		real_point2d far_c = { 0.0f, 11.26f };
+
+		CHECK(!royale_beam_door_apart(ROYALE_SIDE_NORTH, &a, &b, 0.25f), "%s", "a column further out broke the strip");
+		CHECK(royale_beam_door_apart(ROYALE_SIDE_NORTH, &b, &c, 0.25f), "%s", "a column left out did not break the strip");
+		CHECK(!royale_beam_door_apart(ROYALE_SIDE_WEST, &far_a, &far_b, 40.0f / 95.0f), "%s",
+			"a long side's next column broke the strip");
+		CHECK(royale_beam_door_apart(ROYALE_SIDE_WEST, &far_b, &far_c, 40.0f / 95.0f), "%s",
+			"a long side's column left out did not break the strip");
 		return 0;
 	}
 	fprintf(stderr, "no case %s\n", case_name);

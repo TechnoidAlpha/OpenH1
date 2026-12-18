@@ -101,6 +101,16 @@ are):
 	                              #   the loot item placed at its body when all
 	                              #   its units are dead (as a loot spot's);
 	                              #   exactly these two keys, each once
+
+	[[blocked]]                   # (Glassed's keys on a blocked box: Royale's
+	glow = ["west", "north"]      #   reader skips them) the box drawn as a
+	sealed_line = "GULAG SEALED"  #   sealed door: a glow on these sides
+	                              #   ("north" +y, "east" +x, "south" -y, "west"
+	                              #   -x; each once, at least one), and the line
+	                              #   a player standing at one sees (1 to 23
+	                              #   printable letters; only with a glow); each
+	                              #   key once, up to four boxes. Each
+	                              #   machine's own: not in the hash
 */
 
 #include "cseries.h"
@@ -174,6 +184,13 @@ enum
 	_boss_key_encounter = 0,
 	_boss_key_prize,
 	NUMBER_OF_BOSS_KEYS
+};
+
+/* (Glassed's) a sealed door's keys, a flag each: each once */
+enum
+{
+	_door_key_glow = 0,
+	_door_key_line
 };
 
 /* (Glassed's) the boss's count sits straight after the Marines', with no
@@ -720,6 +737,62 @@ static boolean royale_config_set_boss(
 	return TRUE;
 }
 
+/* (Glassed's) a sealed door's key ("glow", "sealed_line") on the blocked box
+from 0, and its value: the box's door (made with its first key, as a fifth
+fails), FALSE for a key given twice or a value of the wrong kind (the glow's
+sides by name, each once, at least one; the line 1 to
+ROYALE_GLASSED_DOOR_LINE_LENGTH printable letters: a longer one, cut to 31 as
+every string of the file, is still too long) */
+static boolean royale_config_set_door(
+	struct royale_glassed_config *glassed,
+	short box,
+	char const *key,
+	short *door_keys,
+	struct royale_config_value const *value)
+{
+	short bit = !strcmp(key, "glow") ? _door_key_glow : _door_key_line;
+	struct royale_glassed_door *door;
+	short index;
+
+	if (glassed->door_count == 0 || glassed->doors[glassed->door_count - 1].box != box)
+	{
+		if (glassed->door_count >= ROYALE_GLASSED_MAXIMUM_DOORS)
+			return FALSE;
+		glassed->doors[glassed->door_count].box = box;
+		glassed->door_count++;
+	}
+	door = &glassed->doors[glassed->door_count - 1];
+	if (TEST_FLAG(door_keys[glassed->door_count - 1], bit))
+		return FALSE;
+	door_keys[glassed->door_count - 1] |= FLAG(bit);
+	if (!value->is_string || value->count < 1)
+		return FALSE;
+	if (bit == _door_key_glow)
+	{
+		for (index = 0; index < value->count; index++)
+		{
+			short side = royale_config_side(value->strings[index]);
+
+			if (side == NONE || TEST_FLAG(door->sides, side))
+				return FALSE;
+			door->sides |= FLAG(side);
+		}
+		return TRUE;
+	}
+	if (value->count != 1 || !value->strings[0][0])
+		return FALSE;
+	for (index = 0; value->strings[0][index]; index++)
+	{
+		char character = value->strings[0][index];
+
+		if (index >= ROYALE_GLASSED_DOOR_LINE_LENGTH || character < ' ' || character > '~')
+			return FALSE;
+		door->line[index] = character;
+	}
+	door->line[index] = 0;
+	return TRUE;
+}
+
 /* a point inside a box (its faces too) */
 static boolean royale_config_point_inside(
 	struct royale_bounds const *bounds,
@@ -738,7 +811,8 @@ the gulag's box and every blocked box, and each Covenant squad has its two
 keys (covenant_keys), an encounter no other lists, and a loot spot of the
 file's, and the Marines have their four keys (marines_keys), an encounter no
 squad lists, and a squad of the file's to fight, and the boss its two keys
-(boss_keys) and an encounter no squad and not the Marines list */
+(boss_keys) and an encounter no squad and not the Marines list, and each
+sealed door its glow */
 static boolean royale_config_glassed_valid(
 	struct royale_map_config const *config,
 	struct royale_glassed_config const *glassed,
@@ -853,6 +927,12 @@ static boolean royale_config_glassed_valid(
 		if (!fought)
 			return FALSE;
 	}
+	/* (a door's line only with its glow) */
+	for (index = 0; index < glassed->door_count; index++)
+	{
+		if (!glassed->doors[index].sides)
+			return FALSE;
+	}
 	for (index = 0; index < glassed->boss_count; index++)
 	{
 		struct royale_glassed_boss const *boss = &glassed->boss[index];
@@ -955,6 +1035,7 @@ static boolean royale_config_parse_text(
 	short covenant_keys[ROYALE_GLASSED_MAXIMUM_COVENANT] = { 0 };
 	short marines_keys[ROYALE_GLASSED_MAXIMUM_MARINES] = { 0 };
 	short boss_keys[ROYALE_GLASSED_MAXIMUM_BOSSES] = { 0 };
+	short door_keys[ROYALE_GLASSED_MAXIMUM_DOORS] = { 0 };
 
 	csmemset(config, 0, sizeof(*config));
 	if (glassed)
@@ -1101,6 +1182,13 @@ static boolean royale_config_parse_text(
 				short boss = glassed->boss_count - 1;
 
 				if (!royale_config_set_boss(&glassed->boss[boss], key, &boss_keys[boss], &value))
+					goto fail;
+			}
+			else if (section == _section_blocked && glassed && (!strcmp(key, "glow") || !strcmp(key, "sealed_line")))
+			{
+				/* (Glassed's keys on a blocked box; Royale's reader skips them
+				as keys it does not know) */
+				if (!royale_config_set_door(glassed, (short)(config->blocked_entrance_count - 1), key, door_keys, &value))
 					goto fail;
 			}
 			else if (section != _section_unknown && !royale_config_set(config, section, key, &value))
@@ -1258,8 +1346,11 @@ unsigned long royale_glassed_config_hash(
 	/* (then the Marines, only when the file has some: the same) */
 	unsigned long marines_size = glassed->marines_count > 0 ?
 		(unsigned long)offsetof(struct royale_glassed_config, boss_count) : 0;
-	/* (then the boss, last, only when the file has one: the same) */
-	unsigned long boss_size = glassed->boss_count > 0 ? (unsigned long)sizeof(*glassed) : 0;
+	/* (then the boss, last, only when the file has one: the same; the sealed
+	doors after it are each machine's own, as their drawing is, and are left
+	out) */
+	unsigned long boss_size = glassed->boss_count > 0 ?
+		(unsigned long)offsetof(struct royale_glassed_config, door_count) : 0;
 	unsigned long index;
 	unsigned long vehicle_index;
 

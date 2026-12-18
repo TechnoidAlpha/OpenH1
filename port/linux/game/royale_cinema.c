@@ -10,7 +10,8 @@ fonts and the director's cameras, as a campaign cutscene would be:
 - The victory: the first seconds of the results, the camera orbiting the
   winning squad, VICTORY for them and DEFEAT with the place for the rest
   (Glassed's draw: about where the last of the drawn squads fell, DRAW for
-  them and their names).
+  them and their names; Glassed's lone squad taken by the fire: about where
+  it fell, CINEMA_NONE_LEFT_LINE, no place and no names).
 - The carnage report: the rest of the results, every squad by its place
   with its players and kills, in the look of Halo's postgame carnage report.
 - The Pelicans' bay lit while it carries its squads, so the riders read.
@@ -54,6 +55,11 @@ void platform_log(char const *format, ...);
 #define CINEMA_FLYOVER_SECONDS 6.5f
 /* the victory orbit's length, then the carnage report */
 #define CINEMA_ORBIT_SECONDS 7.0f
+/* (Glassed's) the victory screen's big line when the fire took a lone
+squad, no one left (its words here alone) */
+#define CINEMA_NONE_LEFT_LINE L"THE FIRE TOOK EVERYTHING"
+/* (the window width in pixels that the line needs at 3x, with a margin) */
+#define CINEMA_NONE_LEFT_WIDTH 840.0f
 /* the letterbox's bars, each a share of the window's height, and their
 slide in and out */
 #define CINEMA_LETTERBOX 0.12f
@@ -180,9 +186,10 @@ static boolean cinema_winners_focus(
 	return TRUE;
 }
 
-/* (Glassed's draw) where the last of the first drawn squad fell: the place
-its player seen alive last stood then, as this machine saw it (the units'
-own places, kept each tick by royale_cinema_tick), FALSE if none was seen */
+/* (Glassed's draw) where the last of the first drawn squad fell (or of the
+lone squad the fire took): the place its player seen alive last stood then,
+as this machine saw it (the units' own places, kept each tick by
+royale_cinema_tick), FALSE if none was seen */
 static boolean cinema_draw_focus(
 	real_point3d *focus)
 {
@@ -190,7 +197,7 @@ static boolean cinema_draw_focus(
 	short seat;
 	long latest = 0;
 
-	for (squad = 0; squad < royale_squad_count() && !royale_squad_drew(squad); squad++)
+	for (squad = 0; squad < royale_squad_count() && !royale_squad_drew(squad) && !royale_round_none_left(); squad++)
 		;
 	if (squad >= royale_squad_count())
 		return FALSE;
@@ -208,13 +215,14 @@ static boolean cinema_draw_focus(
 }
 
 /* the victory orbit's focus: the winning squad's (cinema_winners_focus), or
-in Glassed's draw where the last drawn player fell (cinema_draw_focus) */
+in Glassed's draw (or its lone squad's end) where the last player fell
+(cinema_draw_focus) */
 static boolean cinema_victory_focus(
 	real_point3d *focus)
 {
 	if (cinema_winners_focus(focus))
 		return TRUE;
-	return royale_glassed() && royale_round_drawn() && cinema_draw_focus(focus);
+	return royale_glassed() && (royale_round_drawn() || royale_round_none_left()) && cinema_draw_focus(focus);
 }
 
 static boolean cinema_bounds_valid(
@@ -872,6 +880,16 @@ static void cinema_draw_victory(
 		cinema_text(&bounds, small, 2, 1.0f, L"A DRAW BETWEEN", 0.62f, 0.78f, 1.0f, fade);
 		return;
 	}
+	/* (Glassed's lone squad taken by the fire: its line, as DEFEAT, and no
+	place or names; the line is long, so a narrow window draws it smaller
+	rather than cut it off) */
+	if (royale_round_none_left())
+	{
+		real scale = PIN(3.0f * (real)(window.x1 - window.x0) / CINEMA_NONE_LEFT_WIDTH, 0.5f, 3.0f);
+
+		cinema_text(&bounds, large, 2, scale, CINEMA_NONE_LEFT_LINE, 0.85f, 0.25f, 0.2f, fade);
+		return;
+	}
 	if (won)
 		cinema_text(&bounds, large, 2, 3.0f, L"V I C T O R Y", 1.0f, 0.85f, 0.35f, fade);
 	else if (squad != NONE)
@@ -1050,7 +1068,9 @@ static void cinema_draw_report(
 	short squad_count = royale_squad_count();
 	short my_squad = royale_squad_of(player_index);
 	short winners = royale_winning_squad();
-	short my_place = my_squad != NONE ? royale_squad_placement(my_squad) : 0;
+	boolean none_left = royale_round_none_left();
+	/* (Glassed's lone squad taken by the fire: no place shown) */
+	short my_place = my_squad != NONE && !none_left ? royale_squad_placement(my_squad) : 0;
 	short rows = (short)MIN(squad_count, CARNAGE_ROWS);
 	short body_rows = rows;
 	short squads_shown[CARNAGE_ROWS + 1];
@@ -1220,7 +1240,10 @@ static void cinema_draw_report(
 		if (mine)
 			report_box(&report, column_place - 6, top + 1, column_total + 6, top + row_height - 1, CARNAGE_ROW_LIT,
 				squad == winners || royale_squad_drew(squad) ? 0xFF000000 | CARNAGE_GOLD : CARNAGE_TABLE_EDGE);
-		report_place(royale_squad_placement(squad), text, NUMBEROF(text));
+		if (none_left)
+			text[0] = 0;
+		else
+			report_place(royale_squad_placement(squad), text, NUMBEROF(text));
 		report_text(&report, column_place, top, column_a, top + row_height, text, small, 0, text_height,
 			squad == winners || royale_squad_drew(squad) ? CARNAGE_GOLD : mine ? CARNAGE_TEXT_LIT : CARNAGE_INFO);
 		cinema_name(a, name, 16);
@@ -1319,6 +1342,12 @@ void royale_cinema_tick(
 		platform_log("royale cinema: the victory screen, a draw between squads %s, the orbit about (%.1f, %.1f, %.1f) "
 			"where the last of squad %d fell, %.1f seconds", squads, focus.x, focus.y, focus.z, (int)first,
 			CINEMA_ORBIT_SECONDS);
+		return;
+	}
+	if (royale_round_none_left())
+	{
+		platform_log("royale cinema: the victory screen, no squad left, the orbit about (%.1f, %.1f, %.1f) where the "
+			"last of squad 0 fell, %.1f seconds", focus.x, focus.y, focus.z, CINEMA_ORBIT_SECONDS);
 		return;
 	}
 	platform_log("royale cinema: the victory screen, squad %d won, the orbit about (%.1f, %.1f, %.1f), %.1f seconds",

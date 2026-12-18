@@ -3,7 +3,8 @@ ROYALE_RULES.C
 
 Royale's rules as a state machine of plain data (royale_rules.h):
 
-- LOBBY: players gather for settings->lobby_ticks; then the squads are drawn
+- LOBBY: players gather for settings->lobby_ticks (with settings->draws,
+  Glassed's, counted from the first one in); then the squads are drawn
   (the slots in the game shuffled with the game's seed, paired in order: a
   last odd one plays alone; with settings->squad_size 1, each one) and
   INSERTION begins with everyone IN_PELICAN (ALIVE at once without an
@@ -13,7 +14,10 @@ Royale's rules as a state machine of plain data (royale_rules.h):
   are ALIVE).
 - PLAY, then ENDGAME once settings->endgame_squads or fewer are alive.
 - RESULTS once one squad is left (or none: the last out wins), then OVER
-  after settings->results_ticks.
+  after settings->results_ticks. A game of one squad goes on, it has no one
+  to beat; with settings->draws (Glassed's) it ends once that squad is out,
+  the fire taking everything, no winner (royale_rules_none_left). A game of
+  no squads goes on.
 
 A lethal hit downs an ALIVE slot (its unit kept, crawling) instead of
 killing it (not with settings->no_downs: Glassed's); downed, it bleeds out over settings->bleed_out_ticks unless a
@@ -197,9 +201,17 @@ static void royale_rules_place_squads(
 			if (settings->draws && placed_first > 1)
 				rules->winner = SLOT_NONE;
 		}
-		/* (a game of one squad goes on: it has no one to beat) */
+		/* (a game of one squad goes on while it stands: it has no one to
+		beat; with draws (Glassed's) it ends once that squad is out, the fire
+		taking everything, no winner; a game of none, a lobby nobody
+		joined, goes on) */
 		if (rules->squad_count > 1)
 			royale_rules_set_phase(rules, ROYALE_RULES_PHASE_RESULTS);
+		else if (settings->draws && !alive && rules->squad_count == 1)
+		{
+			rules->winner = SLOT_NONE;
+			royale_rules_set_phase(rules, ROYALE_RULES_PHASE_RESULTS);
+		}
 	}
 	else if (rules->phase == ROYALE_RULES_PHASE_PLAY && alive <= settings->endgame_squads)
 		royale_rules_set_phase(rules, ROYALE_RULES_PHASE_ENDGAME);
@@ -249,6 +261,12 @@ short royale_rules_drawn(
 	for (squad = 0; squad < rules->squad_count; squad++)
 		drawn += rules->placement[squad] == 1 ? 1 : 0;
 	return drawn > 1 ? drawn : 0;
+}
+
+boolean royale_rules_none_left(
+	struct royale_rules const *rules)
+{
+	return rules->phase >= ROYALE_RULES_PHASE_RESULTS && rules->winner == SLOT_NONE && rules->squad_count == 1;
 }
 
 /* a slot out: watching a squadmate in the fight, else eliminated; and its
@@ -483,6 +501,20 @@ static void royale_rules_draw_squads(
 		rules->slots[order[index]].state = ROYALE_RULES_ELIMINATED;
 }
 
+/* (with draws, Glassed's) a slot joined in the lobby */
+static boolean royale_rules_anyone_joined(
+	struct royale_rules const *rules)
+{
+	long slot;
+
+	for (slot = 0; slot < ROYALE_RULES_MAXIMUM_SLOTS; slot++)
+	{
+		if (rules->slots[slot].state != ROYALE_RULES_NONE)
+			return TRUE;
+	}
+	return FALSE;
+}
+
 void royale_rules_tick(
 	struct royale_rules *rules,
 	struct royale_rules_settings const *settings,
@@ -502,6 +534,18 @@ void royale_rules_tick(
 	switch (rules->phase)
 	{
 	case ROYALE_RULES_PHASE_LOBBY:
+		/* (with draws, Glassed's: the lobby's clock waits for its first
+		player, so a server nobody joined never starts a game no one can join;
+		the match clock stands still with it, so the game's length leaves out
+		the wait and the state does not change each tick, and its start moves
+		with it, as phase_time is match_time - phase_start on every machine) */
+		if (settings->draws && !royale_rules_anyone_joined(rules))
+		{
+			rules->match_time--;
+			rules->phase_start = rules->match_time;
+			rules->phase_time = 0;
+			return;
+		}
 		if (rules->phase_time >= settings->lobby_ticks)
 		{
 			royale_rules_draw_squads(rules, settings, seed);

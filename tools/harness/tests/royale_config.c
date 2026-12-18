@@ -263,6 +263,51 @@ static boolean boss_read(char const *lines)
 	return glassed_reads_boss(extra);
 }
 
+/* Glassed's b30 hashed with its boss, before its sealed doors were read
+(glassed/boss, 0239f81ee): the doors are each machine's own, left out of
+the hash, so it must hash so still with them */
+#define GLASSED_B30_BOSS_HASH 0x69fa5c51UL
+
+/* the north tower box's sides, as Glassed's b30 draws them: the west and
+east ends of the passage and its open strip to the north; not the south,
+which faces the ramp down to the tunnels, where no player on the island
+comes */
+#define DOOR_SIDES (FLAG(ROYALE_SIDE_WEST) | FLAG(ROYALE_SIDE_NORTH) | FLAG(ROYALE_SIDE_EAST))
+#define DOOR_BOX_END "bounds_max = [-1.50, 30.50, 17.50]\n"
+
+/* Glassed's shipped b30 with its sealed doors' keys taken out (each line
+from "glow =" or "sealed_line =" on), and lines put after the north tower
+box's last key: whether it reads with Glassed's keys */
+static boolean glassed_reads_doors(char const *lines)
+{
+	static char text[64 * 1024];
+	char const *base = b30_text(TRUE);
+	char const *at = base;
+	size_t length = 0;
+
+	CHECK(base && strlen(base) + strlen(lines) < sizeof(text), "%s", "no Glassed b30");
+	while (*at)
+	{
+		char const *end = strchr(at, '\n');
+		size_t size = end ? (size_t)(end - at + 1) : strlen(at);
+
+		if (strncmp(at, "glow =", 6) && strncmp(at, "sealed_line =", 13))
+		{
+			memcpy(text + length, at, size);
+			length += size;
+			if (size == strlen(DOOR_BOX_END) && !strncmp(at, DOOR_BOX_END, size))
+			{
+				memcpy(text + length, lines, strlen(lines));
+				length += strlen(lines);
+			}
+		}
+		at += size;
+	}
+	text[length] = 0;
+	CHECK(!*lines || strstr(text, lines), "%s", "no north tower box in Glassed b30");
+	return royale_map_config_parse_glassed(text, &beacon_config, &beacon_keys);
+}
+
 int main(int argc, char **argv)
 {
 	const char *case_name = argc > 1 ? argv[1] : "";
@@ -757,6 +802,90 @@ int main(int argc, char **argv)
 		CHECK(boss_read("encounter = \"shaftB_wide\"\n" BOSS_PRIZE), "another encounter refused");
 		CHECK(royale_glassed_config_hash(royale_map_config_hash(&beacon_config), &beacon_keys) != one,
 			"another encounter hashes the same");
+		return 0;
+	}
+	/* the sealed doors: on a blocked box, a glow on the sides by name (each
+	once, at least one) and a line (1 to 23 printable letters, only with a
+	glow), each key once, up to four boxes. Any other refuses the file; the
+	shipped b30 draws the north tower box on the three sides a player reaches
+	and no other box; Royale's reader skips them */
+	CASE("doors")
+	{
+		CHECK(royale_map_config_parse_glassed(b30_text(TRUE), &beacon_config, &beacon_keys),
+			"%s", "the shipped b30 refused");
+		CHECK(beacon_keys.door_count == 1 && beacon_keys.doors[0].box == 0 &&
+			!strcmp(beacon_keys.doors[0].line, "GULAG SEALED"), "the shipped door read as %d box %d \"%s\"",
+			(int)beacon_keys.door_count, beacon_keys.doors[0].box, beacon_keys.doors[0].line);
+		CHECK(beacon_keys.doors[0].sides == DOOR_SIDES, "the shipped door's sides read as %lx, not %lx (a side no "
+			"player reaches drawn, or one a player reaches left dark)", (unsigned long)beacon_keys.doors[0].sides,
+			(unsigned long)DOOR_SIDES);
+		CHECK(beacon_keys.boss_count == 1 && beacon_keys.covenant_count == 5 && beacon_keys.marines_count == 1,
+			"%s", "the shipped boss, squads and Marines read otherwise beside the door");
+		CHECK(glassed_reads_doors("") && beacon_keys.door_count == 0, "the file without its door read with %d",
+			(int)beacon_keys.door_count);
+		CHECK(glassed_reads_doors("glow = [\"south\"]\n") && beacon_keys.door_count == 1 &&
+			beacon_keys.doors[0].sides == FLAG(ROYALE_SIDE_SOUTH) && !beacon_keys.doors[0].line[0],
+			"%s", "a glow alone refused or read otherwise");
+		CHECK(glassed_reads_doors("sealed_line = \"A-Z 0-9 !?~\"\nglow = [\"east\", \"west\"]\n") &&
+			!strcmp(beacon_keys.doors[0].line, "A-Z 0-9 !?~") &&
+			beacon_keys.doors[0].sides == (FLAG(ROYALE_SIDE_EAST) | FLAG(ROYALE_SIDE_WEST)),
+			"%s", "a line before its glow refused or read otherwise");
+		CHECK(glassed_reads_doors("glow = [\"north\"]\nsealed_line = \"12345678901234567890123\"\n"),
+			"%s", "a line of 23 refused");
+		CHECK(!glassed_reads_doors("glow = [\"north\"]\nsealed_line = \"123456789012345678901234\"\n"),
+			"%s", "a line of 24 read");
+		CHECK(!glassed_reads_doors("glow = [\"north\"]\nsealed_line = \"GULAG SEALED, GO BACK, THE TUNNELS ARE SHUT\"\n"),
+			"%s", "an over-long line read");
+		CHECK(!glassed_reads_doors("glow = [\"north\"]\nsealed_line = \"\"\n"), "%s", "an empty line read");
+		CHECK(!glassed_reads_doors("glow = [\"north\"]\nsealed_line = 7\n"), "%s", "a line of a number read");
+		CHECK(!glassed_reads_doors("glow = [\"north\"]\nsealed_line = [\"GULAG\", \"SEALED\"]\n"), "%s",
+			"a line of two strings read");
+		CHECK(!glassed_reads_doors("glow = 1\n"), "%s", "a glow of a number read");
+		CHECK(!glassed_reads_doors("glow = [1, 2]\n"), "%s", "a glow of numbers read");
+		CHECK(!glassed_reads_doors("glow = [\"north\", 3]\n"), "%s", "a glow with a number among its sides read");
+		CHECK(!glassed_reads_doors("glow = \"\"\n"), "%s", "a glow of no side read");
+		CHECK(!glassed_reads_doors("glow = []\n"), "%s", "a glow of nothing read");
+		CHECK(!glassed_reads_doors("glow = [\"up\"]\n"), "%s", "a glow on no side read");
+		CHECK(!glassed_reads_doors("glow = [\"north\", \"north\"]\n"), "%s", "a side given twice read");
+		CHECK(!glassed_reads_doors("glow = [\"north\"]\nglow = [\"east\"]\n"), "%s", "a glow given twice read");
+		CHECK(!glassed_reads_doors("glow = [\"north\"]\nsealed_line = \"A\"\nsealed_line = \"B\"\n"), "%s",
+			"a line given twice read");
+		CHECK(!glassed_reads_doors("sealed_line = \"GULAG SEALED\"\n"), "%s", "a line with no glow read");
+		CHECK(!glassed_reads_doors("glow = [\"north\"]\n\n[[blocked]]\nbounds_min = [0, 0, 0]\n"
+			"bounds_max = [1, 1, 1]\nglow = [\"north\"]\n\n[[blocked]]\nbounds_min = [0, 0, 0]\n"
+			"bounds_max = [1, 1, 1]\nglow = [\"north\"]\n\n[[blocked]]\nbounds_min = [0, 0, 0]\n"
+			"bounds_max = [1, 1, 1]\nglow = [\"north\"]\n\n[[blocked]]\nbounds_min = [0, 0, 0]\n"
+			"bounds_max = [1, 1, 1]\nglow = [\"north\"]\n"), "%s", "a fifth door read");
+		CHECK(glassed_reads_doors("glow = [\"north\"]\n\n[[blocked]]\nbounds_min = [0, 0, 0]\n"
+			"bounds_max = [1, 1, 1]\nglow = [\"west\"]\nsealed_line = \"SHUT\"\n") && beacon_keys.door_count == 2 &&
+			beacon_keys.doors[1].box == 1 && beacon_keys.doors[1].sides == FLAG(ROYALE_SIDE_WEST) &&
+			!strcmp(beacon_keys.doors[1].line, "SHUT"), "%s", "a second door refused or read otherwise");
+		{
+			static struct royale_map_config with;
+
+			CHECK(royale_map_config_parse(b30_text(TRUE), &with) && glassed_reads_doors("") &&
+				!memcmp(&with, &beacon_config, sizeof(with)), "%s",
+				"the shipped door changed the map config Royale's reader makes");
+		}
+		return 0;
+	}
+	/* the sealed doors are each machine's own: Glassed's b30 hashes as it
+	shipped with its boss, with its door or without, and another door's keys
+	hash the same */
+	CASE("doors-hash")
+	{
+		unsigned long shipped;
+
+		CHECK(royale_map_config_parse_glassed(b30_text(TRUE), &beacon_config, &beacon_keys) &&
+			beacon_keys.door_count == 1, "%s", "the shipped b30 refused, or read with no door");
+		shipped = royale_glassed_config_hash(royale_map_config_hash(&beacon_config), &beacon_keys);
+		CHECK(shipped == GLASSED_B30_BOSS_HASH, "Glassed's b30 with its door hashes to %08lx, not %08lx", shipped,
+			(unsigned long)GLASSED_B30_BOSS_HASH);
+		CHECK(glassed_reads_doors("") && royale_glassed_config_hash(royale_map_config_hash(&beacon_config),
+			&beacon_keys) == shipped, "%s", "Glassed's b30 without its door hashes otherwise");
+		CHECK(glassed_reads_doors("glow = [\"south\"]\nsealed_line = \"GULAG SHUT\"\n") &&
+			royale_glassed_config_hash(royale_map_config_hash(&beacon_config), &beacon_keys) == shipped,
+			"%s", "another door hashes otherwise");
 		return 0;
 	}
 	fprintf(stderr, "no case %s\n", case_name);

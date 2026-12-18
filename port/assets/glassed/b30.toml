@@ -156,6 +156,12 @@ bounds_max = [15.75, 27.25, 18.50]
 name = "north tower: the door in the passage under the tower, down to the gulag's tunnels"
 bounds_min = [-11.00, 26.50, 11.50]
 bounds_max = [-1.50, 30.50, 17.50]
+# drawn as a sealed door (Glassed's keys: Royale's reader skips them): a glow on the three sides a player walks up
+# to from the passage (the west and east ends, y 28.5 to 30.5, floor z 12.7, ceiling 18.5; the north side, along
+# the open strip y 30.5 to 33, ceiling 13.5 to 18.5). The south side faces the ramp down and the tunnels: no
+# player on the island reaches it. A player at a glowing side sees the line
+glow = ["west", "north", "east"]
+sealed_line = "GULAG SEALED"
 
 [[blocked]]
 name = "south facility: the door under the roof on its east platform"

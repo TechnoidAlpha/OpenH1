@@ -788,6 +788,143 @@ static void case_take(void)
 		client.slots[a].downed_ticks, host.slots[a].downed_ticks);
 }
 
+/* (Glassed's) a game of one squad: it goes on while the squad stands, and
+ends once the fire takes it, no winner, solo or a pair; Royale's rule, the
+same game, goes on */
+static void case_lone_squad(void)
+{
+	struct royale_rules_settings glassed;
+	struct royale_rules_settings royale;
+	short size;
+
+	for (size = 1; size <= 2; size++)
+	{
+		start_glassed(&glassed, size, size);
+		CHECK(rules.squad_count == 1, "%d squads of %d players, not one", rules.squad_count, size);
+		royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+		CHECK(rules.phase != ROYALE_RULES_PHASE_RESULTS, "a lone squad of %d standing: the round over", size);
+		squad_dies(&glassed, 0);
+		royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+		CHECK(rules.phase == ROYALE_RULES_PHASE_RESULTS && rules.winner == SLOT_NONE,
+			"a lone squad of %d out: phase %d, winner %d", size, rules.phase, rules.winner);
+	}
+	/* (Royale's rule: the same lone squad out, the game goes on) */
+	start_glassed(&glassed, 1, 1);
+	royale = glassed;
+	royale.draws = FALSE;
+	squad_dies(&royale, 0);
+	royale_rules_tick(&rules, &royale, revivers, events, 77, gulag);
+	CHECK(rules.phase != ROYALE_RULES_PHASE_RESULTS, "Royale's lone squad out: the round over");
+	/* (a lobby nobody joined: Glassed's holds, its clock and start moved
+	together; the first player in starts it; Royale's runs out) */
+	{
+		long tick;
+
+		long before;
+
+		start_glassed(&glassed, 1, 1);
+		royale_rules_reset(&rules);
+		before = rules.match_time;
+		for (tick = 0; tick < 3 * glassed.lobby_ticks; tick++)
+			royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+		CHECK(rules.phase == ROYALE_RULES_PHASE_LOBBY && rules.phase_time == 0 &&
+			rules.phase_start == rules.match_time, "an empty Glassed lobby: phase %d, its time %ld, start %ld of %ld",
+			rules.phase, rules.phase_time, rules.phase_start, rules.match_time);
+		CHECK(rules.match_time == before, "an empty Glassed lobby's match clock ran: %ld from %ld", rules.match_time,
+			before);
+		royale_rules_join(&rules, 0);
+		for (tick = 0; tick < glassed.lobby_ticks + 1 && rules.phase == ROYALE_RULES_PHASE_LOBBY; tick++)
+			royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+		CHECK(rules.phase != ROYALE_RULES_PHASE_LOBBY && tick >= glassed.lobby_ticks,
+			"the first player in: phase %d after %ld ticks", rules.phase, tick);
+		/* (the last player out of a lobby part run: held again from that
+		tick, its start moved up to the clock) */
+		royale_rules_reset(&rules);
+		royale_rules_join(&rules, 0);
+		for (tick = 0; tick < glassed.lobby_ticks / 2; tick++)
+			royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+		royale_rules_leave(&rules, &glassed, 0, gulag);
+		before = rules.match_time;
+		for (tick = 0; tick < 3; tick++)
+			royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+		CHECK(rules.phase == ROYALE_RULES_PHASE_LOBBY && rules.phase_time == 0 && rules.match_time == before &&
+			rules.phase_start == rules.match_time && before > 0,
+			"the lobby left empty: phase %d, its time %ld, start %ld of %ld (from %ld)", rules.phase, rules.phase_time,
+			rules.phase_start, rules.match_time, before);
+		royale = glassed;
+		royale.draws = FALSE;
+		royale_rules_reset(&rules);
+		for (tick = 0; tick < glassed.lobby_ticks + 1; tick++)
+			royale_rules_tick(&rules, &royale, revivers, events, 77, gulag);
+		CHECK(rules.phase != ROYALE_RULES_PHASE_LOBBY, "an empty Royale lobby held: phase %d", rules.phase);
+	}
+	/* (a game of no squads all the same: it goes on, no empty rounds
+	cycled) */
+	start_glassed(&glassed, 1, 1);
+	royale_rules_reset(&rules);
+	rules.phase = ROYALE_RULES_PHASE_INSERTION;
+	royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+	royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+	CHECK(rules.squad_count == 0 && rules.phase == ROYALE_RULES_PHASE_PLAY, "a game of no squads: %d squads, phase %d",
+		rules.squad_count, rules.phase);
+	/* (the lone squad's player taken to the gulag: not out, the round goes
+	on) */
+	start_glassed(&glassed, 1, 1);
+	gulag_takes = 1;
+	squad_dies(&glassed, 0);
+	royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+	royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+	CHECK(rules.slots[0].state == ROYALE_RULES_GULAG && rules.phase != ROYALE_RULES_PHASE_RESULTS &&
+		rules.phase != ROYALE_RULES_PHASE_OVER, "the lone squad's player in the gulag: state %d, phase %d",
+		rules.slots[0].state, rules.phase);
+}
+
+/* (Glassed's) the lone squad's end, no one left (its own screens and log
+line): only once the fire took a game's only squad; not while it stands, not
+a draw of two squads, not a round with a winner */
+static void case_none_left(void)
+{
+	struct royale_rules_settings glassed;
+	short size;
+
+	/* (the lobby just over: the lone squad drawn, no winner yet) */
+	start_glassed(&glassed, 1, 1);
+	royale_rules_reset(&rules);
+	royale_rules_join(&rules, 0);
+	while (rules.phase == ROYALE_RULES_PHASE_LOBBY)
+		royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+	CHECK(rules.squad_count == 1 && rules.winner == SLOT_NONE && !royale_rules_none_left(&rules),
+		"the lone squad just drawn: %d squads, winner %d, none left %d", rules.squad_count, rules.winner,
+		royale_rules_none_left(&rules));
+	for (size = 1; size <= 2; size++)
+	{
+		start_glassed(&glassed, size, size);
+		royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+		CHECK(!royale_rules_none_left(&rules), "a lone squad of %d standing: none left", size);
+		squad_dies(&glassed, 0);
+		royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+		CHECK(royale_rules_none_left(&rules), "a lone squad of %d out: phase %d, winner %d, not none left", size,
+			rules.phase, rules.winner);
+	}
+	/* (two squads out together: a draw, no winner, not the lone end) */
+	start_glassed(&glassed, 2, 1);
+	squad_dies(&glassed, 0);
+	squad_dies(&glassed, 1);
+	royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+	CHECK(rules.phase == ROYALE_RULES_PHASE_RESULTS && rules.winner == SLOT_NONE && royale_rules_drawn(&rules) == 2,
+		"two squads out together: phase %d, winner %d, drawn %d", rules.phase, rules.winner, royale_rules_drawn(&rules));
+	CHECK(!royale_rules_none_left(&rules), "%s", "a draw of two squads read as none left");
+	/* (a squad of four left: it won) */
+	start_glassed(&glassed, 4, 1);
+	squad_dies(&glassed, 0);
+	squad_dies(&glassed, 1);
+	squad_dies(&glassed, 2);
+	royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+	CHECK(rules.phase == ROYALE_RULES_PHASE_RESULTS && rules.winner == 3, "the last of four: phase %d, winner %d",
+		rules.phase, rules.winner);
+	CHECK(!royale_rules_none_left(&rules), "%s", "a round with a winner read as none left");
+}
+
 /* (Glassed's) a slot out watching its squadmate brought back aboard: only
 SPECTATING, only with its squad in the fight, only in PLAY or ENDGAME, only
 with the setting; the squads' count, the endgame and the places right after
@@ -939,6 +1076,10 @@ int main(int argc, char **argv)
 		case_draw_set_state();
 	else if (!strcmp(name, "draw-endgame"))
 		case_draw_endgame();
+	else if (!strcmp(name, "lone-squad"))
+		case_lone_squad();
+	else if (!strcmp(name, "none-left"))
+		case_none_left();
 	else if (!strcmp(name, "bring-back"))
 		case_bring_back();
 	else

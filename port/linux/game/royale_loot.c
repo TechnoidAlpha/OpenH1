@@ -811,9 +811,11 @@ void royale_loot_tick(
 			royale_loot_note_held();
 		/* the ground loot placed at once, and the map's own items deleted
 		(again each second: scripts and BSP loads place theirs late) until
-		PLAY, when players can drop their own */
+		PLAY, when players can drop their own; not while a Glassed lobby
+		waits for its first player, its clock held at 0 (each tick else) */
 		if (!royale_loot.placed || ((royale_phase() == ROYALE_PHASE_LOBBY || royale_phase() == ROYALE_PHASE_INSERTION) &&
-			royale_phase_time() % MAX(royale_seconds_to_ticks(1.0f), 1) == 0))
+			royale_phase_time() % MAX(royale_seconds_to_ticks(1.0f), 1) == 0 &&
+			!(royale_phase() == ROYALE_PHASE_LOBBY && royale_phase_time() == 0)))
 		{
 			royale_loot_purge();
 		}

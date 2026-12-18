@@ -1,7 +1,8 @@
 """Nothing of a Royale match is left for the next game (port/linux/game/royale.c's royale_reset), and Royale's hooks
 in the game's code act in Royale alone: every lane core starts has a reset that royale_reset calls; the game engine
 calls it as every game starts and ends, of any game type; the beam's render and the campaign level's map mode
-(no AI, scripts or BSP switches) ask for Royale."""
+(no AI, scripts or BSP switches) ask for Royale, and the sealed doors' glow for the map mode (where their line is
+told)."""
 
 import re
 import sys
@@ -42,6 +43,8 @@ def problems(files):
         found.append("royale_beam_render draws outside Royale")
     if "royale_active()" not in function(files["royale_map.c"], "royale_map_mode"):
         found.append("royale_map_mode holds in every game type")
+    if "royale_map_mode()" not in function(files["royale_beam.c"], "royale_beam_render_doors"):
+        found.append("the sealed doors' glow draws off the map mode, where no line is told")
     beam_reset = function(files["royale_beam.c"], "royale_beam_reset")
     for field in ("play_start", "contrail", "hum", "damage"):
         if f"royale_beam.{field} = NONE;" not in beam_reset:
@@ -57,11 +60,13 @@ def test_nothing_leaks():
 NEGATIVE_CONTROLS = {
     "beam-not-reset": ("royale.c", "\troyale_beam_reset();\n", ""),
     "no-reset-at-end": ("game_engine.c", "\troyale_map_restore();\n\troyale_reset();\n", "\troyale_map_restore();\n"),
-    "beam-render-ungated": ("royale_beam.c", "if (!royale_active() || !royale_beam_sweeping()",
-                            "if (!royale_beam_sweeping()"),
+    "beam-render-ungated": ("royale_beam.c", "\tif (!royale_active())\n\t\treturn;\n\troyale_beam_render_fire();",
+                            "\troyale_beam_render_fire();"),
     "map-mode-any-game": ("royale_map.c", "_scenario_type_solo && royale_active();",
                           "_scenario_type_solo && game_engine_running();"),
     "contrail-kept": ("royale_beam.c", "\troyale_beam.contrail = NONE;\n", ""),
+    "door-glow-any-map": ("royale_beam.c", "if (!royale_active() || !royale_map_mode() || !config",
+                          "if (!royale_active() || !config"),
     "loot-reset-missing": ("royale_loot.c", "void royale_loot_reset(", "void royale_loot_forget("),
 }
 

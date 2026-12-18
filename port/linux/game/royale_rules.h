@@ -169,6 +169,10 @@ boolean royale_rules_out(byte state);
 placed first, as every machine has it from the synced state): how many
 squads drew, 0 when it is no draw */
 short royale_rules_drawn(struct royale_rules const *rules);
+/* (Glassed's) the round ended with its only squad out, the fire taking
+everything: the results, no winner, a game of one squad (only draws end
+one). Its squad is placed first, but no one won and nothing was shared */
+boolean royale_rules_none_left(struct royale_rules const *rules);
 
 /* ---- the network state (royale.c sends it after Slayer's)
 

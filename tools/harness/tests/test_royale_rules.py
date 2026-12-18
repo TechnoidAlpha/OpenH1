@@ -16,7 +16,8 @@ from harness import CHECK_FAILED, build, mutated, read, run  # noqa: E402
 
 CASES = ["squads", "revive", "bleed-out", "gulag", "results", "downed-rule", "lane-states", "clock", "network",
          "take", "no-downs", "solos", "solos-limit", "draw-two", "draw-three",
-         "draw-leave", "draw-gulag", "draw-set-state", "draw-endgame", "bring-back"]
+         "draw-leave", "draw-gulag", "draw-set-state", "draw-endgame", "bring-back", "lone-squad",
+         "none-left"]
 
 # a fault in each rule, and the case that must catch it
 NEGATIVE_CONTROLS = {
@@ -114,6 +115,40 @@ NEGATIVE_CONTROLS = {
     # brought back standing, not aboard
     "bring-back-standing": (("\tentry->state = ROYALE_RULES_IN_PELICAN;\n\tentry->downed_by = SLOT_NONE;",
                              "\tentry->state = ROYALE_RULES_ALIVE;\n\tentry->downed_by = SLOT_NONE;"), "bring-back"),
+    # (Glassed's) a lone squad out and the round left going, as before
+    "lone-squad-goes-on": (("\t\telse if (settings->draws && !alive && rules->squad_count == 1)", "\t\telse if (FALSE)"),
+                           "lone-squad"),
+    # a lone squad's round over while it stands
+    "lone-squad-ends-standing": (("\t\telse if (settings->draws && !alive && rules->squad_count == 1)",
+                                  "\t\telse if (settings->draws && rules->squad_count == 1)"), "lone-squad"),
+    # Royale's lone squad ended too
+    "lone-squad-royale-ends": (("\t\telse if (settings->draws && !alive && rules->squad_count == 1)",
+                                "\t\telse if (!alive && rules->squad_count == 1)"), "lone-squad"),
+    # a game of no squads ended at once (an empty lobby's rounds cycled)
+    "no-squads-ends": (("\t\telse if (settings->draws && !alive && rules->squad_count == 1)",
+                        "\t\telse if (settings->draws && !alive)"), "lone-squad"),
+    # (Glassed's) an empty lobby's clock run out all the same
+    "empty-lobby-runs-out": (("\t\tif (settings->draws && !royale_rules_anyone_joined(rules))", "\t\tif (FALSE)"),
+                             "lone-squad"),
+    # the lobby held but its start left behind (each machine's clock its own)
+    "empty-lobby-start-kept": (("\t\t\trules->phase_start = rules->match_time;\n\t\t\trules->phase_time = 0;",
+                                "\t\t\trules->phase_time = 0;"), "lone-squad"),
+    # the match clock left running through the wait
+    "empty-lobby-clock-runs": (("\t\t\trules->match_time--;\n", ""), "lone-squad"),
+    # Royale's empty lobby held too
+    "empty-lobby-royale-held": (("\t\tif (settings->draws && !royale_rules_anyone_joined(rules))",
+                                 "\t\tif (!royale_rules_anyone_joined(rules))"), "lone-squad"),
+    # the lone squad's player in the gulag counted out: the round over while they fight there
+    "lone-squad-gulag-out": (("\treturn state == ROYALE_RULES_SPECTATING || state == ROYALE_RULES_ELIMINATED || "
+                              "state == ROYALE_RULES_NONE;",
+                              "\treturn state == ROYALE_RULES_SPECTATING || state == ROYALE_RULES_ELIMINATED || "
+                              "state == ROYALE_RULES_NONE || state == ROYALE_RULES_GULAG;"), "lone-squad"),
+    # (the lone squad's end, its screens and log line) a draw of two squads read as it
+    "none-left-any-count": (("&& rules->winner == SLOT_NONE && rules->squad_count == 1;", "&& rules->winner == SLOT_NONE;"),
+                            "none-left"),
+    # a lone squad standing read as it
+    "none-left-any-phase": (("return rules->phase >= ROYALE_RULES_PHASE_RESULTS && rules->winner == SLOT_NONE && ",
+                             "return rules->winner == SLOT_NONE && "), "none-left"),
 }
 
 
