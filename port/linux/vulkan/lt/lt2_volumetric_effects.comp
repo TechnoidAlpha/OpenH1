@@ -832,7 +832,20 @@ void main()
     if (any(isnan(bg_lin)) || any(isinf(bg_lin)))
         bg_lin = vec3(0.0);
 
-    vec3 out_lin = max(bg_lin * T + max(accum_rgb, vec3(0.0)), vec3(0.0));
+    // Chromaticity-preserving soft HDR shoulder above 12.0 (asymptotic cap 24.0) so stacked
+    // close-range orbs (e.g. stuck Needler projectiles) stay saturated and never blow out bloom.
+    vec3 eff_hdr = max(accum_rgb, vec3(0.0));
+    if (any(isnan(eff_hdr)) || any(isinf(eff_hdr)))
+        eff_hdr = vec3(0.0);
+    float eff_peak = max(eff_hdr.r, max(eff_hdr.g, eff_hdr.b));
+    if (eff_peak > 12.0)
+    {
+        float excess = eff_peak - 12.0;
+        float mapped = 12.0 + 12.0 * excess / (excess + 12.0);
+        eff_hdr *= mapped / eff_peak;
+    }
+
+    vec3 out_lin = max(bg_lin * T + eff_hdr, vec3(0.0));
     if (any(isnan(out_lin)) || any(isinf(out_lin)))
         out_lin = bg_lin;
 

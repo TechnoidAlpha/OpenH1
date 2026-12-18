@@ -568,9 +568,10 @@ void terr_eval_grass_carpet(vec2 p_m, vec2 pl_m, vec2 rq_wu, vec2 pom_ray_m,
     float border_dry = 1.0 - smoothstep(0.08, 0.50, grass_w);
     float soil_arid = smoothstep(0.62, 1.42, albedo.r / max(0.015, albedo.g));
 
-    // Align handoff with unified hierarchical 3D grass (Tier 1 fades 15..24m, Tier 0 grows/shrinks 33.5..47.2m)
-    // so rich dark humus sits under dense near carpet and brightens seamlessly into sunlit macro meadow hills.
-    float far_turf = smoothstep(22.0, 44.0, dist_m);
+    // Align handoff with unified hierarchical 3D grass (Tier 1 fades across 19..47m, Tier 0 across
+    // 29..78m with stochastic thinning) so dark humus grounds near blades directly underfoot and
+    // transitions smoothly into matte micro-shadowed aggregate turf across 14..38m with zero gap ring.
+    float far_turf = smoothstep(14.0, 38.0, dist_m);
 
     // 1. Foreground sculpted root-thatch, mossy humus crowns, fallen straw & soil pebbles (0..22m)
     //    underneath 3D grass blades — real 3-step Steep POM + heightfield normal relief + crevice AO!
@@ -661,26 +662,30 @@ void terr_eval_grass_carpet(vec2 p_m, vec2 pl_m, vec2 rq_wu, vec2 pom_ray_m,
         float straw_fleck = smoothstep(0.18, 0.68, straw_dir + 0.22 * terr_val2(plf_m * vec2(20.0, 56.0))) *
                             clamp(0.12 + (1.0 - vigor) * 0.30 + fg_dry * 0.48, 0.0, 0.72) *
                             smoothstep(0.28, 0.72, h_fc);
-        fg_col = mix(bed_base * root_ao, vec3(0.32, 0.21, 0.062) * root_ao, straw_fleck);
-        fg_col = mix(fg_col, vec3(0.25, 0.17, 0.052) * root_ao, fg_dry * 0.40);
-        fg_rough = clamp(mix(0.92, 0.74, crown_mask * 0.65) - 0.06 * straw_fleck - 0.04 * clod_fleck, 0.68, 0.95);
+        fg_col = mix(bed_base * root_ao, vec3(0.30, 0.20, 0.058) * root_ao, straw_fleck);
+        fg_col = mix(fg_col, vec3(0.24, 0.16, 0.048) * root_ao, fg_dry * 0.40);
+        // Porous root-thatch, mossy humus & fallen straw under 3D grass must stay ultra-matte (0.86..0.96)
+        // so exposed inter-blade gaps at 12..25m never catch a wet/plastic dielectric highlight.
+        fg_rough = clamp(mix(0.95, 0.88, crown_mask * 0.50) - 0.02 * straw_fleck - 0.015 * clod_fleck, 0.86, 0.96);
     }
 
-    // 2. Mid-to-far directional meadow hills aligned with Astra straw-strawland-0-159-0.webp
-    //    (zero POM beyond 22m; seamless handoff from sculpted foreground root-thatch across 22..44m!)
+    // 2. Physically based aggregate grass canopy BRDF for mid-to-far meadow hills (zero POM beyond 22m):
+    //    - Toksvig / microflake normal-variance aggregation pushes effective roughness to 0.87..0.96 with distance
+    //    - Deep inter-blade canopy micro-AO & cavity Fresnel occlusion eliminate smooth plastic-hill glare
+    //    - Luminance & chromaticity harmonized with the 3D grass blade carpet for a seamless LOD handoff.
     vec3 far_col = fg_col;
     vec2 far_slope = fg_slope;
-    float far_rough = 0.74;
+    float far_rough = 0.91;
     float h_turf_c = h_fg_c;
     if (far_turf > 0.001)
     {
-        const float POM_DEPTH_TURF_M = 0.040;
+        const float POM_DEPTH_TURF_M = 0.032;
         vec2 pt_m = p_m;
         float h_base;
         float h_c = terr_turf_height(pt_m, vigor, px_m, h_base);
         h_turf_c = h_c;
 
-        // Fast 2-tap directional turf slope (skipped on very far hills where analytical clump suffices)
+        // Softened 2-tap directional turf slope (skipped on far hills where analytical micro-grain suffices)
         far_slope = vec2(0.0);
         if (px_m < 0.055)
         {
@@ -689,15 +694,16 @@ void terr_eval_grass_carpet(vec2 p_m, vec2 pl_m, vec2 rq_wu, vec2 pom_ray_m,
             float h_px = terr_turf_height(pt_m + TERR_DIR0 * eps_t, vigor, px_m, db0);
             float h_py = terr_turf_height(pt_m + TERR_DIR1 * eps_t, vigor, px_m, db1);
             vec2 d_dir = vec2(h_px - h_c, h_py - h_c) * (POM_DEPTH_TURF_M / eps_t);
-            far_slope = (TERR_DIR0 * d_dir.x + TERR_DIR1 * d_dir.y) * 1.05;
+            far_slope = (TERR_DIR0 * d_dir.x + TERR_DIR1 * d_dir.y) * 0.68;
         }
 
-        // Cheap analytical tuft thatch cavity (zero extra taps!)
-        float thatch_ao = clamp(mix(0.60, 1.20, smoothstep(0.18, 0.84, h_c))
-                              * clamp(0.92 + 0.50 * (h_c - h_base), 0.72, 1.08), 0.48, 1.22);
+        // Analytical intra-canopy micro-shadowing (vertical blade canopy traps ~12-18% light in root cavities
+        // rather than brightening sunlit crests above 1.0, matching the deeper luminance of 3D grass blades).
+        float thatch_ao = clamp(mix(0.56, 1.04, smoothstep(0.18, 0.84, h_c))
+                              * clamp(0.90 + 0.38 * (h_c - h_base), 0.72, 1.05), 0.48, 1.06);
 
-        // Analytical blade/clump grain + directional swept grass-stroke macro bands surviving out to ~250m
-        // so distant sunlit hills match straw-strawland-0-159-0.webp's directional meadow texture.
+        // Analytical blade/clump grain + directional swept grass-stroke macro bands surviving out to ~250m.
+        // Keep macro hill-wave normals soft so sunlit slopes read as fuzzy turf rather than molded plastic.
         vec2 pt_wu = pt_m * TERR_M_TO_WU;
         vec2 plt_wu = TERR_LAND_ROT * pt_wu;
         vec2 prt_wu = TERR_SPIN * pt_wu;
@@ -709,10 +715,10 @@ void terr_eval_grass_carpet(vec2 p_m, vec2 pl_m, vec2 rq_wu, vec2 pom_ray_m,
         vec3 g_tuft   = terr_field2_vec(plt_wu, vec2(24.0, 52.0), px);
         vec3 g_blade  = terr_field2_vec(prt_wu, vec2(140.0, 52.0), px);
         float dir_stroke = 0.62 * g_stroke.x + 0.38 * g_cross.x;
-        far_slope += transpose(TERR_LAND_ROT) * (g_macro.yz * 0.11 + g_stroke.yz * vec2(0.06, 0.12)
-                   + g_clump.yz * 0.10 + g_tuft.yz * vec2(0.09, 0.15))
-                   + transpose(TERR_SPIN) * (g_swell.yz * vec2(0.10, 0.12) + g_cross.yz * vec2(0.10, 0.05)
-                   + g_blade.yz * vec2(0.11, 0.055));
+        far_slope += transpose(TERR_LAND_ROT) * (g_macro.yz * 0.062 + g_stroke.yz * vec2(0.055, 0.105)
+                   + g_clump.yz * 0.075 + g_tuft.yz * vec2(0.080, 0.130))
+                   + transpose(TERR_SPIN) * (g_swell.yz * vec2(0.060, 0.072) + g_cross.yz * vec2(0.085, 0.045)
+                   + g_blade.yz * vec2(0.100, 0.050));
 
         // Biome-isolated straw-edged dry-border hue (Blood Gulch golden straw; a30 stays lush alpine emerald)
         float dry_scale = is_desert ? 1.0 : (is_forest ? 0.16 : 0.48);
@@ -724,25 +730,35 @@ void terr_eval_grass_carpet(vec2 p_m, vec2 pl_m, vec2 rq_wu, vec2 pom_ray_m,
                                    + 0.18 * g_tuft.x + 0.14 * g_blade.x)
                         * clamp(0.20 * dry_scale + 0.72 * max(dry_patch, border_straw), 0.0, 1.0);
 
-        vec3 green_lo = is_forest ? vec3(0.50, 1.20, 0.40) : (is_desert ? vec3(0.56, 1.15, 0.35) : vec3(0.60, 1.14, 0.48));
-        vec3 green_hi = is_forest ? vec3(0.76, 1.32, 0.48) : (is_desert ? vec3(0.82, 1.28, 0.40) : vec3(0.84, 1.24, 0.56));
+        vec3 green_lo = is_forest ? vec3(0.48, 1.16, 0.38) : (is_desert ? vec3(0.52, 1.10, 0.32) : vec3(0.58, 1.10, 0.45));
+        vec3 green_hi = is_forest ? vec3(0.72, 1.28, 0.45) : (is_desert ? vec3(0.76, 1.22, 0.38) : vec3(0.80, 1.20, 0.52));
         vec3 green_turf = albedo * mix(green_lo, green_hi, clamp(vigor + 0.18 * g_macro.x + 0.08 * dir_stroke, 0.0, 1.0));
-        vec3 meadow_floor = is_forest ? vec3(0.048, 0.145, 0.030) : (is_desert ? vec3(0.068, 0.140, 0.025) : vec3(0.058, 0.135, 0.036));
+        vec3 meadow_floor = is_forest ? vec3(0.044, 0.135, 0.028) : (is_desert ? vec3(0.060, 0.128, 0.023) : vec3(0.054, 0.125, 0.034));
         green_turf = mix(green_turf, max(green_turf, meadow_floor), 0.34 * grass_w);
 
-        // Astra grass.py sun-cured golden straw (linearized [0.885, 0.717, 0.366] matched to 3D straw blades)
-        vec3 straw_tint = vec3(0.46, 0.30, 0.072) * (0.86 + 0.20 * g_swell.x + 0.22 * dir_stroke + 0.18 * g_tuft.x + 0.14 * g_blade.x);
-        float straw_w_far = clamp(max(border_straw * 0.86, dry_patch * 0.32 + straw_tip * 0.50), 0.0, 0.86);
+        // Astra grass.py sun-cured golden straw calibrated to 3D straw blade average luminance
+        vec3 straw_tint = vec3(0.38, 0.245, 0.058) * (0.86 + 0.18 * g_swell.x + 0.20 * dir_stroke + 0.16 * g_tuft.x + 0.12 * g_blade.x);
+        float straw_w_far = clamp(max(border_straw * 0.84, dry_patch * 0.30 + straw_tip * 0.46), 0.0, 0.84);
+        float canopy_ao = mix(0.84, 0.90, smoothstep(14.0, 52.0, dist_m));
         far_col = mix(green_turf, straw_tint, straw_w_far);
-        far_col *= thatch_ao * clamp(1.0 + 0.12 * g_macro.x + 0.11 * g_swell.x + 0.11 * dir_stroke + 0.10 * g_tuft.x + 0.08 * g_blade.x, 0.70, 1.34);
-        far_rough = clamp(mix(mix(0.84, 0.60, h_c), 0.76, straw_w_far * 0.65) - 0.04 * max(g_swell.x, 0.0), 0.56, 0.88);
+        far_col *= thatch_ao * canopy_ao * clamp(1.0 + 0.10 * g_macro.x + 0.09 * g_swell.x + 0.10 * dir_stroke + 0.09 * g_tuft.x + 0.07 * g_blade.x, 0.72, 1.18);
+
+        // Toksvig / microflake normal-variance roughness aggregation: sub-pixel vertical blades
+        // increase effective GGX roughness monotonically with distance toward ultra-matte velvet turf.
+        float canopy_toksvig = smoothstep(10.0, 55.0, dist_m);
+        float canopy_px = smoothstep(0.008, 0.055, px_m);
+        float agg_var = clamp(0.65 * canopy_toksvig + 0.35 * canopy_px, 0.0, 1.0);
+        far_rough = clamp(mix(0.92, 0.87, h_c * 0.65) + 0.032 * straw_w_far + 0.048 * agg_var, 0.87, 0.96);
     }
 
+    float canopy_far = smoothstep(10.0, 55.0, dist_m);
     out_col = mix(fg_col, far_col, far_turf);
-    out_slope = mix(fg_slope, far_slope, far_turf);
-    out_rough = mix(fg_rough, far_rough, far_turf);
-    out_f0 = vec3(mix(0.020, 0.024 + 0.005 * h_turf_c, far_turf));
-    out_f90 = vec3(mix(0.32, 0.44, far_turf));
+    out_slope = mix(fg_slope * mix(1.0, 0.72, far_turf), far_slope, far_turf);
+    out_rough = clamp(mix(fg_rough, far_rough, far_turf) + 0.022 * smoothstep(18.0, 68.0, dist_m), 0.86, 0.97);
+    // Cavity-occluded aggregate turf Fresnel: dense vertical grass blades trap grazing reflections
+    // inside the root canopy so sunlit hills never exhibit a glossy dielectric plastic highlight.
+    out_f0 = vec3(mix(0.011, mix(0.011, 0.008, canopy_far) + 0.002 * h_turf_c, far_turf));
+    out_f90 = vec3(mix(0.11, mix(0.12, 0.08, canopy_far), far_turf));
 }
 
 // Project analytical XY slope onto base_n, blend back to base_n on steep faces,
@@ -820,34 +836,36 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                 vec3 d1_hue = vec3(1.0 + 0.028 * d1_tint, 1.0 + 0.010 * d1_tint, 1.0 - 0.024 * d1_tint);
                 sand_c *= d1_cav * (1.0 + 0.055 * d1_crest) * d1_hue;
             }
-            vec3 grass_c = col * vec3(0.68, 1.08, 0.48);
+            vec3 grass_c = col * vec3(0.62, 1.00, 0.44);
             col = mix(grass_c, sand_c, sand_w);
-            r = mix(0.82, 0.78, sand_w);
-            f0 = vec3(mix(0.022, 0.025, sand_w));
-            f90 = vec3(mix(0.38, 0.52, sand_w));
+            r = mix(0.92, 0.78, sand_w);
+            f0 = vec3(mix(0.010, 0.025, sand_w));
+            f90 = vec3(mix(0.10, 0.52, sand_w));
         }
         else if (biome == 1)
         {
-            // DESERT: single-step macro height cavity + warm terracotta dirt / straw-fringed olive grass
+            // DESERT: single-step macro height cavity + warm terracotta dirt / matte olive-straw turf
             float grass_dom = smoothstep(0.012, 0.09, albedo.g - max(albedo.r, albedo.b) * 0.90);
             float grass_w = clamp(max(1.0 - a_clamped, grass_dom), 0.0, 1.0);
             float vein1, base1;
             float h1 = terr_desert_macro_h(p_m, 0.55, 0.35 * (1.0 - grass_w), vein1, base1);
             float cav1 = clamp(0.92 + 0.65 * (h1 - base1), 0.72, 1.06) * mix(1.0, 0.86, vein1);
             vec3 dirt_c = col * cav1;
-            vec3 grass_c = col * mix(vec3(0.54, 0.72, 0.38), vec3(0.66, 1.16, 0.42), smoothstep(18.0, 38.0, dist_m));
-            float border_straw1 = (1.0 - smoothstep(0.08, 0.50, grass_w)) * 0.58;
-            grass_c = mix(grass_c, vec3(0.40, 0.26, 0.065), border_straw1);
+            vec3 grass_c = col * mix(vec3(0.50, 0.68, 0.34), vec3(0.58, 1.04, 0.36), smoothstep(14.0, 38.0, dist_m));
+            float border_straw1 = (1.0 - smoothstep(0.08, 0.50, grass_w)) * 0.54;
+            grass_c = mix(grass_c, vec3(0.34, 0.22, 0.055), border_straw1);
             col = mix(dirt_c, grass_c, grass_w);
-            r = mix(0.86, mix(0.78, 0.76, border_straw1), grass_w);
-            f0 = vec3(mix(0.020, 0.023, grass_w));
-            f90 = vec3(mix(0.36, 0.34, grass_w));
+            r = mix(0.86, mix(0.91, 0.94, border_straw1), grass_w);
+            f0 = vec3(mix(0.020, 0.010, grass_w));
+            f90 = vec3(mix(0.36, 0.10, grass_w));
         }
         else if (biome == 2)
         {
-            r = 0.76;
-            f0 = vec3(0.030);
-            f90 = vec3(0.52);
+            float moss_dom1 = smoothstep(0.015, 0.10, albedo.g - max(albedo.r, albedo.b) * 0.92);
+            float moss_w1 = clamp(max(1.0 - a_clamped, moss_dom1), 0.0, 1.0);
+            r = mix(0.80, 0.92, moss_w1);
+            f0 = vec3(mix(0.026, 0.010, moss_w1));
+            f90 = vec3(mix(0.46, 0.11, moss_w1));
         }
         else if (biome == 3)
         {

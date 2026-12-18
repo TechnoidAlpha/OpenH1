@@ -26,6 +26,9 @@ void xgpu_vulkan_rt_mesh_release(uint32_t id)
 		/* (the scene built again: the instances may still name it) */
 		rt.given_new = 1;
 	}
+	if (mesh->glass_structure)
+		rt.given_new = 1;
+	rt_mesh_glass_release(mesh);
 	if (!mesh->built && rt.pending)
 		rt.pending--;
 	if (mesh->corners.buffer)
@@ -717,6 +720,7 @@ static int rt_mesh_upload_refined(const struct rt_refine_upgrade *u, int replace
 			rt.pending--;
 		if (old->structure)
 			rt_garbage_add_named(old->own.buffer ? &old->own : NULL, old->structure);
+		rt_mesh_glass_release(old);
 		if (old->corners.buffer)
 			rt_garbage_add(&old->corners, VK_NULL_HANDLE);
 		rt_omm_free(old);
@@ -771,7 +775,12 @@ static int rt_mesh_upload_refined(const struct rt_refine_upgrade *u, int replace
 		}
 	}
 
-	if (rt.micromaps && opaque_count < triangle_count)
+	if (!mesh->skinned)
+		rt_mesh_prepare_glass_split(id, mesh);
+	else
+		mesh->cutout_end = triangle_count;
+
+	if (rt.micromaps && opaque_count < (mesh->skinned ? triangle_count : mesh->cutout_end))
 	{
 		mesh->omm_uvs = malloc((size_t)vertex_count * 8u);
 		mesh->omm_materials = malloc((size_t)(triangle_count - opaque_count) * 2u);
@@ -783,7 +792,11 @@ static int rt_mesh_upload_refined(const struct rt_refine_upgrade *u, int replace
 				mesh->omm_uvs[index * 2u + 1u] = attrs[index].uv[1];
 			}
 			for (index = opaque_count; index < triangle_count; index++)
-				mesh->omm_materials[index - opaque_count] = tri_mats[index];
+			{
+				uint32_t mw = rt.hit_words[materials_at + (index >> 1u)];
+
+				mesh->omm_materials[index - opaque_count] = (uint16_t)((mw >> ((index & 1u) << 4u)) & 0xFFFFu);
+			}
 			mesh->omm = RT_OMM_WANTED;
 			rt.omm_wanted_any = 1;
 		}
@@ -1151,9 +1164,13 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 			break;
 		}
 	}
+	if (!skinned)
+		rt_mesh_prepare_glass_split(id, mesh);
+	else
+		mesh->cutout_end = triangle_count;
 	/* (its alpha-tested triangles' micromap, made once their maps are
 	found: their map coordinates and materials kept till then) */
-	if (rt.micromaps && header->opaque_count < triangle_count)
+	if (rt.micromaps && header->opaque_count < (skinned ? triangle_count : mesh->cutout_end))
 	{
 		mesh->omm_uvs = malloc((size_t)vertex_count * 8u);
 		mesh->omm_materials = malloc((size_t)(triangle_count - header->opaque_count) * 2u);
@@ -1165,7 +1182,11 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 				mesh->omm_uvs[index * 2u + 1u] = attributes[index].uv[1];
 			}
 			for (index = header->opaque_count; index < triangle_count; index++)
-				mesh->omm_materials[index - header->opaque_count] = triangle_materials[index];
+			{
+				uint32_t mw = rt.hit_words[materials_at + (index >> 1u)];
+
+				mesh->omm_materials[index - header->opaque_count] = (uint16_t)((mw >> ((index & 1u) << 4u)) & 0xFFFFu);
+			}
 			mesh->omm = RT_OMM_WANTED;
 			rt.omm_wanted_any = 1;
 		}

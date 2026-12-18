@@ -164,7 +164,7 @@ vec3 air_sun_through(vec3 origin, vec3 d, float z)
     vec3 through = vec3(1.0);
     rayQueryEXT q;
     LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene,
-        gl_RayFlagsTerminateOnFirstHitEXT, LT2_MASK_SUN, origin, 0.0, d, LT2_SUN_AIR_REACH))
+        gl_RayFlagsTerminateOnFirstHitEXT, LT2_MASK_SUN | 0x80u, origin, 0.0, d, LT2_SUN_AIR_REACH))
     {
         if (rayQueryGetIntersectionGeometryIndexEXT(q, false) != 1)
         {
@@ -1405,7 +1405,7 @@ void main()
             {
                 float dist = sqrt(d2);
                 if (dist > 0.1)
-                    power *= lt2_through(p, d, dist - 0.05, LT2_MASK_SHADOW, uvec3(LT2_SKIP_NONE));
+                    power *= lt2_through(p, d, dist - 0.05, LT2_MASK_SHADOW | 0x80u, uvec3(LT2_SKIP_NONE));
             }
             air_add(e0_dyn, e1_dyn, power, d);
             lamps_dyn += 0.25 * lt2_luminance(max(power, vec3(0.0)));

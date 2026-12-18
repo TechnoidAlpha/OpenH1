@@ -23,6 +23,11 @@ struct xgpu_vulkan_image;
 #define XGPU_VULKAN_RT_HOST_TEX_MASK   2u
 #define XGPU_VULKAN_RT_HOST_TEX_NORMAL 4u
 
+/* Dedicated TLAS instance mask bit for separated transmissive glass/water triangles in
+ * Wavefront PT (shares bit 7 with XGPU_VULKAN_INSTANCE_MOVING only across disjoint modes:
+ * lt2_movers never runs in Wavefront PT, and Hybrid/Classic keep glass on its original mask). */
+#define XGPU_VULKAN_INSTANCE_GLASS_TRANS 128u
+
 /* Register a skinned mesh's D3D8 vertex buffer -> concatenated vertex slice
 part table (XGPU_WORLD_AO_MESH_SKINNED_PARTS). */
 void xgpu_vulkan_rt_skinned_parts(uint32_t id, const struct xgpu_world_rt_skinned_part *parts, uint32_t count);
@@ -90,6 +95,9 @@ int xgpu_vulkan_rt_has_structure(void);
 
 /* Active structure BSP mesh ID (0 if RT is not ready or no structure mesh is loaded). */
 uint32_t xgpu_vulkan_rt_structure_mesh(void);
+
+/* Active separated transmissive-glass TLAS instance count in the current scene copy (0 if none). */
+uint32_t xgpu_vulkan_rt_glass_trans_count(void);
 
 /* Built instance count in the active RT scene copy (0 if none built). */
 uint32_t xgpu_vulkan_rt_built_instance_count(void);

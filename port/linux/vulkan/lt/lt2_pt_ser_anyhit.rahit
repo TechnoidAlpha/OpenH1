@@ -1,5 +1,7 @@
 // True Multi-Stage NVIDIA Hardware SER Any-Hit Stage (invoked ONLY on Geometry 1 non-opaque
-// alpha-cutout / glass triangles; Geometry 0 has VK_GEOMETRY_OPAQUE_BIT_KHR and bypasses any-hit).
+// alpha-cutout triangles; Geometry 0 has VK_GEOMETRY_OPAQUE_BIT_KHR and separated rigid
+// transparent glass sits on LT2_PATH_MASK_GLASS = 0x80u, bypassing any-hit completely on
+// Wavefront PT bounce rays).
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_ray_tracing : require

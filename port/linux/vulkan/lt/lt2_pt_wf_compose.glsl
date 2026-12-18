@@ -191,7 +191,7 @@ vec3 wf_compose_sky_air(ivec2 pixel, bool beams_only)
     return w_sum > 1.0e-5 ? air_sum / w_sum : vec3(0.0);
 }
 
-void wf_compose_store_pre_transp(ivec2 pixel, vec3 out_lin, float em_peak)
+void wf_compose_store_pre_transp_bias(ivec2 pixel, vec3 out_lin, float base_bias)
 {
     if ((own.seed.w & WF_FLAG_PRE_TRANSP) == 0u)
         return;
@@ -199,10 +199,16 @@ void wf_compose_store_pre_transp(ivec2 pixel, vec3 out_lin, float em_peak)
     if (any(isnan(c)) || any(isinf(c)))
         c = vec3(0.0);
     vec3 pre_enc = clamp(c / (1.0 + c), 0.0, 1.0);
+    // Store Reinhard-compressed pre-transparent RGB in .rgb and base reactive bias in .a so
+    // lt2_pt_rr_transfer.comp detects all pre-DLSS forward transparents (sotr/schi/particles)
+    // and flushes stale temporal history cleanly on noise-free sky pixels.
+    imageStore(lt2_float_out[WF_IMG_PRE_TRANSP], pixel, vec4(pre_enc, clamp(base_bias, 0.0, 1.0)));
+}
+
+void wf_compose_store_pre_transp(ivec2 pixel, vec3 out_lin, float em_peak)
+{
     float em_bias = smoothstep(0.6, 2.5, em_peak) * 0.65;
-    // Store Reinhard-compressed pre-transparent RGB in .rgb and emissive bias in .a so
-    // bias-only lt2_pt_rr_transfer.comp detects all pre-DLSS forward transparents (sotr/schi/particles).
-    imageStore(lt2_float_out[WF_IMG_PRE_TRANSP], pixel, vec4(pre_enc, em_bias));
+    wf_compose_store_pre_transp_bias(pixel, out_lin, em_bias);
 }
 
 void wf_compose_sky(ivec2 pixel, bool clear_flag, bool air_on, bool rr_target)
@@ -233,7 +239,7 @@ void wf_compose_sky(ivec2 pixel, bool clear_flag, bool air_on, bool rr_target)
                 clear_lin = vec3(0.0);
             vec3 out_lin = clamp(clear_lin, vec3(0.0), vec3(512.0));
             imageStore(lt2_float_out[LT2_IMAGE_COMPOSE_OUT], pixel, vec4(out_lin, 1.0));
-            wf_compose_store_pre_transp(pixel, out_lin, 0.0);
+            wf_compose_store_pre_transp_bias(pixel, out_lin, any(greaterThan(pt_shafts, vec3(1.0e-5))) ? 0.35 : 0.85);
             return;
         }
     }
@@ -262,7 +268,11 @@ void wf_compose_sky(ivec2 pixel, bool clear_flag, bool air_on, bool rr_target)
     {
         sky_out_lin = max(lt2_fetch(LT2_IMAGE_COMPOSE_OUT, pixel).rgb, vec3(0.0));
     }
-    wf_compose_store_pre_transp(pixel, sky_out_lin, 0.0);
+    // Noise-free sky/planet/cloud pixels need strong reactive current-color bias so DLSS-RR
+    // flushes transient plasma/explosion/particle streaks off the sky in 1-2 frames instead of
+    // dragging stale history across the moon along sky motion vectors; keep 0.35 when 1-spp
+    // stochastic sun shafts are present so shafts still denoise smoothly.
+    wf_compose_store_pre_transp_bias(pixel, sky_out_lin, has_shafts ? 0.35 : 0.85);
 }
 
 void wf_compose_opaque_at_em(ivec2 pixel, uvec4 words, vec3 point_in, bool have_point,

@@ -162,7 +162,7 @@ vec3 wf_path_glow(vec3 origin, vec3 d, float t_max, vec2 cone, float nearest_gla
             vec3 emission = pow(glow_run(draw, st, dx, dy), vec3(2.2)) * lt2_material_emission_scale(material) * 1.35;
             if (any(greaterThan(emission, vec3(0.0))))
             {
-                if (nearest_glass <= ct)
+                if (wf_has_glass())
                 {
                     pend_em += emission;
                     pend_t = max(pend_t, ct);
@@ -282,7 +282,7 @@ void main()
             }
         }
 
-        if (nearest_glass <= hit_t)
+        if (wf_has_glass())
             h_through = wf_transmission(origin, dir, hit_t, cone);
 
         vec3 rgb = vec3(0.0);

@@ -6413,16 +6413,83 @@ int halo_world_rt_vol_lightning_replaced(long object_index, long widget_index)
 
 static long vol_local_first_person_unit(void)
 {
+	short lp;
 	long player_index;
 	struct player_datum const *player;
 
-	if (director_get_perspective(0) != _director_perspective_first_person)
-		return NONE;
-	player_index = local_player_get_player_index(0);
+	lp = render.local_player_index;
+	if (lp < 0 || lp >= MAXIMUM_LOCAL_PLAYERS)
+		lp = 0;
+	player_index = local_player_get_player_index(lp);
 	if (player_index == NONE)
+		return NONE;
+	if (!local_player_is_first_person(lp))
 		return NONE;
 	player = player_try_and_get(player_index);
 	return player ? player->unit_index : NONE;
+}
+
+static int vol_object_attached_to_unit(long object_index, struct object_datum const *obj, long unit_index)
+{
+	int depth;
+	long cur_idx;
+	struct object_datum const *cur;
+
+	if (unit_index == NONE || object_index == NONE)
+		return 0;
+	cur_idx = object_index;
+	cur = obj;
+	for (depth = 0; depth < 8 && cur_idx != NONE; depth++)
+	{
+		if (cur_idx == unit_index)
+			return 1;
+		if (!cur)
+			cur = (struct object_datum const *)object_try_and_get(cur_idx);
+		if (!cur)
+			break;
+		cur_idx = cur->object.parent_object_index;
+		cur = NULL;
+	}
+	return 0;
+}
+
+static float vol_near_eye_fade(float dist_sq)
+{
+	float dist, t;
+
+	if (dist_sq <= 0.35f * 0.35f)
+		return 0.0f;
+	if (dist_sq >= 0.65f * 0.65f)
+		return 1.0f;
+	dist = sqrtf(dist_sq);
+	t = (dist - 0.35f) / (0.65f - 0.35f);
+	return t * t * (3.0f - 2.0f * t);
+}
+
+static float vol_point_seg_dist_sq(float const pt[3], float const p0[3], float const p1[3])
+{
+	float ux = p1[0] - p0[0];
+	float uy = p1[1] - p0[1];
+	float uz = p1[2] - p0[2];
+	float wx = pt[0] - p0[0];
+	float wy = pt[1] - p0[1];
+	float wz = pt[2] - p0[2];
+	float len2 = ux * ux + uy * uy + uz * uz;
+	float s = 0.0f;
+	float dx, dy, dz;
+
+	if (len2 > 1.0e-8f)
+	{
+		s = (wx * ux + wy * uy + wz * uz) / len2;
+		if (s < 0.0f)
+			s = 0.0f;
+		else if (s > 1.0f)
+			s = 1.0f;
+	}
+	dx = wx - ux * s;
+	dy = wy - uy * s;
+	dz = wz - uz * s;
+	return dx * dx + dy * dy + dz * dz;
 }
 
 unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, unsigned int maximum)
@@ -6468,21 +6535,37 @@ unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, un
 				continue;
 			if (TEST_FLAG(obj->object.flags, _object_invisible_bit) || obj->object.node_matrices.size <= 0)
 				continue;
+			/* Never emit/fallback widgets on the local player's hidden 3P first-person biped
+			 * (e.g., Needler shards or plasma grenades stuck into Chief's body right in front
+			 * of the camera). Mark them replaced so direct-effects cannot fall back to 2D quads. */
+			if (fp_unit != NONE && vol_object_attached_to_unit(obj_it.index, obj, fp_unit))
+			{
+				long sw = obj->object.first_widget_index;
+
+				while (sw != NONE)
+				{
+					struct widget_datum const *wskip = (struct widget_datum const *)datum_try_and_get(widget_data, sw);
+
+					if (!wskip)
+						break;
+					if (wskip->type == _widget_type_light_volume && wskip->type_datum_index != NONE)
+						vol_bitset_set(vol_lv_replaced, HALO_PORT_MAXIMUM_LIGHT_VOLUMES,
+							(unsigned int)DATUM_INDEX_TO_ABSOLUTE_INDEX(wskip->type_datum_index));
+					else if (wskip->type == _widget_type_lightning && wskip->type_datum_index != NONE)
+						vol_bitset_set(vol_lightning_replaced, 256u,
+							(unsigned int)DATUM_INDEX_TO_ABSOLUTE_INDEX(wskip->type_datum_index));
+					sw = wskip->next_widget_index;
+				}
+				continue;
+			}
 			root_idx = obj->object.parent_object_index != NONE ?
 				object_get_ultimate_parent(obj_it.index) : obj_it.index;
-			if (root_idx != NONE)
+			if (root_idx != NONE && root_idx != obj_it.index)
 			{
-				struct object_datum const *root_obj;
+				struct object_datum const *root_obj = object_try_and_get(root_idx);
 
-				/* Never replace/emit the local player's hidden 3P first-person biped widgets */
-				if (fp_unit != NONE && root_idx == fp_unit)
+				if (!root_obj || TEST_FLAG(root_obj->object.flags, _object_invisible_bit))
 					continue;
-				if (root_idx != obj_it.index)
-				{
-					root_obj = object_try_and_get(root_idx);
-					if (!root_obj || TEST_FLAG(root_obj->object.flags, _object_invisible_bit))
-						continue;
-				}
 			}
 
 			odx = obj->object.bounding_sphere_center.x - eye[0];
@@ -6582,7 +6665,30 @@ unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, un
 									float bmp_tint[3] = { 1.0f, 1.0f, 1.0f };
 									long bmp_group_idx = lvdef->map.index != NONE ? lvdef->map.index :
 										(global_rasterizer_data ? global_rasterizer_data->glow.index : NONE);
+									float near_fade = 1.0f;
 
+									abs_lv = (unsigned int)DATUM_INDEX_TO_ABSOLUTE_INDEX(w->type_datum_index);
+									if (obj->object.type == _object_type_projectile)
+									{
+										char const *ptname = tag_get_name(obj->definition_index);
+
+										near_fade = vol_near_eye_fade(vol_point_seg_dist_sq(eye, p0, p1));
+										if (near_fade <= 0.001f)
+										{
+											/* Suppress camera-clipping projectile volumes without falling back */
+											vol_bitset_set(vol_lv_replaced, HALO_PORT_MAXIMUM_LIGHT_VOLUMES, abs_lv);
+											widx = w->next_widget_index;
+											continue;
+										}
+										/* Keep thin needle/shard light volumes razor-tight (shader expands halo 3.2x) */
+										if (ptname && (blast_stristr(ptname, "needle") || blast_stristr(ptname, "shard")))
+										{
+											r0 *= 0.45f;
+											r1 *= 0.45f;
+										}
+										a0 *= near_fade;
+										a1 *= near_fade;
+									}
 									if (bmp_group_idx != NONE)
 										vol_bitmap_chromatic_tint(bmp_group_idx, 0, bmp_tint);
 
@@ -6610,7 +6716,6 @@ unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, un
 									dst->kind_flags = WORLD_RT_VOL_EFFECT_CAPSULE |
 										WORLD_RT_VOL_EFFECT_FLAG_ADDITIVE |
 										WORLD_RT_VOL_EFFECT_FLAG_TURBULENT;
-									abs_lv = (unsigned int)DATUM_INDEX_TO_ABSOLUTE_INDEX(w->type_datum_index);
 									dst->seed = (abs_lv * 2654435761u) ^ ((unsigned int)lv_def_idx * 2246822519u) ^ 1u;
 									dst->phase = phase;
 									dst->param = overlap;
@@ -6720,12 +6825,24 @@ unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, un
 			else
 				continue;
 
+			abs_ct = (unsigned int)DATUM_INDEX_TO_ABSOLUTE_INDEX(idx);
 			change_color.red = 1.0f;
 			change_color.green = 1.0f;
 			change_color.blue = 1.0f;
 			if (ct->object_index != NONE)
 			{
 				struct object_datum const *cobj = object_try_and_get(ct->object_index);
+				if (cobj && fp_unit != NONE && vol_object_attached_to_unit(ct->object_index, cobj, fp_unit))
+				{
+					/* Suppress contrails on projectiles stuck into the local player's 3P body */
+					if (abs_ct < HALO_PORT_MAXIMUM_CONTRAILS)
+					{
+						for (inst = 0; inst < 4; inst++)
+							vol_bitset_set(vol_contrail_replaced, HALO_PORT_MAXIMUM_CONTRAILS * 4u,
+								abs_ct * 4u + (unsigned int)inst);
+					}
+					continue;
+				}
 				if (cobj && cobj->definition_index != NONE)
 				{
 					struct object_definition const *codef = object_definition_get(cobj->definition_index);
@@ -6743,12 +6860,12 @@ unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, un
 			if (cdef->bitmap.index != NONE)
 				vol_bitmap_chromatic_tint(cdef->bitmap.index, 0, ct_bmp_tint);
 
-			abs_ct = (unsigned int)DATUM_INDEX_TO_ABSOLUTE_INDEX(idx);
 			for (inst = 0; inst < 4 && out_count < maximum; inst++)
 			{
 				short pt_total = ct->contrail_point_counts[inst];
 				unsigned int start_out = out_count;
 				int overflow = 0;
+				int near_clipped = 0;
 				long pidx = ct->first_contrail_point_indices[inst];
 				float prev_pos[3];
 				float prev_r = 0.0f;
@@ -6842,11 +6959,19 @@ unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, un
 							slen_sq > 1.0e-7f && avg_r > 1.0e-4f &&
 							(prev_a > 0.002f || cur_a > 0.002f))
 						{
-							if (out_count >= maximum)
+							float near_fade = is_beam ?
+								vol_near_eye_fade(vol_point_seg_dist_sq(eye, prev_pos, cur_pos)) : 1.0f;
+
+							if (near_fade <= 0.001f)
+							{
+								near_clipped = 1;
+							}
+							else if (out_count >= maximum)
 							{
 								overflow = 1;
 								break;
 							}
+							else
 							{
 								struct world_rt_vol_effect *dst = &effects[out_count++];
 								unsigned int kf;
@@ -6856,9 +6981,9 @@ unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, un
 								dst->p1[0] = cur_pos[0]; dst->p1[1] = cur_pos[1]; dst->p1[2] = cur_pos[2];
 								dst->r1 = vol_clampf(cur_r, 0.005f, 12.0f);
 								dst->color0[0] = prev_rgb[0]; dst->color0[1] = prev_rgb[1]; dst->color0[2] = prev_rgb[2];
-								dst->alpha0 = prev_a;
+								dst->alpha0 = prev_a * near_fade;
 								dst->color1[0] = cur_rgb[0]; dst->color1[1] = cur_rgb[1]; dst->color1[2] = cur_rgb[2];
-								dst->alpha1 = cur_a;
+								dst->alpha1 = cur_a * near_fade;
 								if (is_beam)
 								{
 									kf = WORLD_RT_VOL_EFFECT_BEAM | WORLD_RT_VOL_EFFECT_FLAG_ADDITIVE;
@@ -6894,7 +7019,7 @@ unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, un
 					out_count = start_out;
 					break;
 				}
-				else if (out_count > start_out && abs_ct < HALO_PORT_MAXIMUM_CONTRAILS)
+				else if ((out_count > start_out || near_clipped) && abs_ct < HALO_PORT_MAXIMUM_CONTRAILS)
 				{
 					vol_bitset_set(vol_contrail_replaced, HALO_PORT_MAXIMUM_CONTRAILS * 4u,
 						abs_ct * 4u + (unsigned int)inst);
@@ -6943,8 +7068,14 @@ unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, un
 				(ld = (struct vol_light_datum const *)data_iterator_next(&lit)) != NULL)
 			{
 				struct object_datum const *pobj;
+				struct object_definition const *pdef;
 				struct vol_light_def_hdr const *ldef;
-				float dx, dy, dz, r_halo, r_core, cr, cg, cb, cmax;
+				char const *tname;
+				float dx, dy, dz, dist_sq, near_fade;
+				float phys_r, obj_scale, r_halo, r_core;
+				float cr, cg, cb, cmax;
+				float halo_gain, core_gain, halo_alpha, core_alpha;
+				int is_needle, is_grenade;
 				struct world_rt_vol_effect *dst;
 
 				if (ld->definition_index == NONE || ld->object_index == NONE)
@@ -6956,13 +7087,30 @@ unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, un
 					continue;
 				if (pobj->object.first_widget_index != NONE)
 					continue;
+				/* Exclude projectiles attached to the local first-person player unit (e.g., stuck
+				 * plasma grenades or needles on Chief's hidden 3P body) or any invisible parent. */
+				if (fp_unit != NONE && vol_object_attached_to_unit(ld->object_index, pobj, fp_unit))
+					continue;
+				if (pobj->object.parent_object_index != NONE)
+				{
+					long root_idx = object_get_ultimate_parent(ld->object_index);
+					struct object_datum const *root_obj = root_idx != NONE ?
+						(struct object_datum const *)object_try_and_get(root_idx) : NULL;
+
+					if (!root_obj || TEST_FLAG(root_obj->object.flags, _object_invisible_bit))
+						continue;
+				}
 				ldef = (struct vol_light_def_hdr const *)tag_get(0x6C696768ul, ld->definition_index);
 				if (!ldef || ldef->lens_flare.index == NONE)
 					continue;
 				dx = ld->position.x - eye[0];
 				dy = ld->position.y - eye[1];
 				dz = ld->position.z - eye[2];
-				if (dx * dx + dy * dy + dz * dz > 160.0f * 160.0f)
+				dist_sq = dx * dx + dy * dy + dz * dz;
+				if (!isfinite(dist_sq) || dist_sq > 160.0f * 160.0f || dist_sq <= 0.35f * 0.35f)
+					continue;
+				near_fade = vol_near_eye_fade(dist_sq);
+				if (near_fade <= 0.001f)
 					continue;
 				cr = ld->color.red > 0.0f ? ld->color.red : 0.0f;
 				cg = ld->color.green > 0.0f ? ld->color.green : 0.0f;
@@ -6970,44 +7118,96 @@ unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, un
 				cmax = cr > cg ? (cr > cb ? cr : cb) : (cg > cb ? cg : cb);
 				if (cmax < 0.02f)
 					continue;
-				/* Linearize vibrant projectile plasma hue and give crisp hot core + turbulent aura */
+				/* Linearize vibrant projectile plasma hue */
 				cr = powf(vol_clampf(cr / cmax, 0.0f, 1.0f), 1.8f);
 				cg = powf(vol_clampf(cg / cmax, 0.0f, 1.0f), 1.8f);
 				cb = powf(vol_clampf(cb / cmax, 0.0f, 1.0f), 1.8f);
-				r_halo = vol_clampf(ldef->lens_flare_radius > 0.02f ? ldef->lens_flare_radius * 0.42f :
-					(ld->radius > 0.1f ? ld->radius * 0.10f : 0.14f), 0.10f, 0.24f);
-				r_core = vol_clampf(r_halo * 0.34f, 0.035f, 0.075f);
 
-				/* Outer turbulent plasma corona */
+				/* Derive physical orb size from projectile geometry/tag class (NOT 2D screen-space
+				 * lens_flare_radius). Note lt2_volumetric_effects.comp expands non-cone capsules by
+				 * 3.2x for soft radial falloff, so r_halo here is the crisp plasma aura radius. */
+				pdef = pobj->definition_index != NONE ?
+					object_definition_get(pobj->definition_index) : NULL;
+				tname = pobj->definition_index != NONE ?
+					tag_get_name(pobj->definition_index) : NULL;
+				obj_scale = (isfinite(pobj->object.scale) && pobj->object.scale > 0.05f &&
+					pobj->object.scale < 4.0f) ? pobj->object.scale : 1.0f;
+				phys_r = (pdef && isfinite(pdef->object.bounding_radius) &&
+					pdef->object.bounding_radius > 0.005f) ?
+					(pdef->object.bounding_radius * obj_scale) :
+					((isfinite(pobj->object.bounding_sphere_radius) &&
+					  pobj->object.bounding_sphere_radius > 0.005f) ?
+					 pobj->object.bounding_sphere_radius : 0.08f * obj_scale);
+
+				is_needle = (tname && (blast_stristr(tname, "needle") ||
+					blast_stristr(tname, "shard") || blast_stristr(tname, "spike") ||
+					blast_stristr(tname, "bullet") || blast_stristr(tname, "pellet"))) ? 1 : 0;
+				is_grenade = (!is_needle && tname && blast_stristr(tname, "grenade")) ? 1 : 0;
+
+				if (is_needle || (!is_grenade && phys_r < 0.05f))
+				{
+					/* Razor-tight pinpoint ember for tiny needle/shard/fast projectiles */
+					r_halo = vol_clampf(is_needle ? 0.028f * obj_scale : phys_r * 0.72f, 0.024f, 0.036f);
+					r_core = vol_clampf(r_halo * 0.42f, 0.010f, 0.014f);
+					halo_gain = 1.50f;
+					core_gain = 4.20f;
+					halo_alpha = 0.50f * near_fade;
+					core_alpha = 0.90f * near_fade;
+				}
+				else if (is_grenade)
+				{
+					/* Iconic plasma grenade: ~5-7 cm glowing core + ~16-22 cm turbulent cyan aura
+					 * with subtle pulse from ld->radius (1.0..2.0 wu) as detonation approaches. */
+					float pulse = vol_clampf(ld->radius > 0.1f ? (0.88f + 0.12f * ld->radius) : 1.0f,
+						0.92f, 1.16f);
+					r_halo = vol_clampf(0.062f * obj_scale * pulse, 0.055f, 0.078f);
+					r_core = vol_clampf(r_halo * 0.34f, 0.018f, 0.026f);
+					halo_gain = 2.00f;
+					core_gain = 5.40f;
+					halo_alpha = 0.60f * near_fade;
+					core_alpha = 0.95f * near_fade;
+				}
+				else
+				{
+					/* Medium plasma bolts / turret bolts / generic light-flare projectiles */
+					r_halo = vol_clampf(phys_r * 0.48f, 0.055f, 0.076f);
+					r_core = vol_clampf(r_halo * 0.34f, 0.018f, 0.025f);
+					halo_gain = 1.90f;
+					core_gain = 5.00f;
+					halo_alpha = 0.58f * near_fade;
+					core_alpha = 0.92f * near_fade;
+				}
+
+				/* Outer turbulent plasma aura */
 				dst = &effects[out_count++];
 				dst->p0[0] = ld->position.x; dst->p0[1] = ld->position.y; dst->p0[2] = ld->position.z;
 				dst->p1[0] = ld->position.x; dst->p1[1] = ld->position.y; dst->p1[2] = ld->position.z;
 				dst->r0 = r_halo;
 				dst->r1 = r_halo;
-				dst->color0[0] = cr * 5.5f; dst->color0[1] = cg * 5.5f; dst->color0[2] = cb * 5.5f;
-				dst->color1[0] = cr * 5.5f; dst->color1[1] = cg * 5.5f; dst->color1[2] = cb * 5.5f;
-				dst->alpha0 = 0.85f;
-				dst->alpha1 = 0.85f;
+				dst->color0[0] = cr * halo_gain; dst->color0[1] = cg * halo_gain; dst->color0[2] = cb * halo_gain;
+				dst->color1[0] = dst->color0[0]; dst->color1[1] = dst->color0[1]; dst->color1[2] = dst->color0[2];
+				dst->alpha0 = halo_alpha;
+				dst->alpha1 = halo_alpha;
 				dst->kind_flags = WORLD_RT_VOL_EFFECT_CAPSULE | WORLD_RT_VOL_EFFECT_FLAG_ADDITIVE |
 					WORLD_RT_VOL_EFFECT_FLAG_TURBULENT;
 				dst->seed = ((unsigned int)ld->object_index * 2654435761u) ^ 0x504C4153u;
 				dst->phase = phase;
 				dst->param = 1.0f;
 
-				/* Inner incandescent white-tinted plasma core (drives optical HDR bloom) */
+				/* Inner incandescent white-tinted plasma core (drives clean optical HDR bloom) */
 				dst = &effects[out_count++];
 				dst->p0[0] = ld->position.x; dst->p0[1] = ld->position.y; dst->p0[2] = ld->position.z;
 				dst->p1[0] = ld->position.x; dst->p1[1] = ld->position.y; dst->p1[2] = ld->position.z;
 				dst->r0 = r_core;
 				dst->r1 = r_core;
-				dst->color0[0] = (0.45f + 0.55f * cr) * 14.0f;
-				dst->color0[1] = (0.45f + 0.55f * cg) * 14.0f;
-				dst->color0[2] = (0.45f + 0.55f * cb) * 14.0f;
+				dst->color0[0] = (0.45f + 0.55f * cr) * core_gain;
+				dst->color0[1] = (0.45f + 0.55f * cg) * core_gain;
+				dst->color0[2] = (0.45f + 0.55f * cb) * core_gain;
 				dst->color1[0] = dst->color0[0];
 				dst->color1[1] = dst->color0[1];
 				dst->color1[2] = dst->color0[2];
-				dst->alpha0 = 1.0f;
-				dst->alpha1 = 1.0f;
+				dst->alpha0 = core_alpha;
+				dst->alpha1 = core_alpha;
 				dst->kind_flags = WORLD_RT_VOL_EFFECT_CAPSULE | WORLD_RT_VOL_EFFECT_FLAG_ADDITIVE;
 				dst->seed = ((unsigned int)ld->object_index * 2246822519u) ^ 0x434F5245u;
 				dst->phase = phase;
@@ -7282,6 +7482,7 @@ static real world_rt_fx_pow1(real value, real exponent)
 int world_rt_source_effects_extract(float const eye[3], float const forward[3], float const up[3])
 {
 	short local_player_index;
+	long fp_unit;
 	long idx;
 	int b;
 	float left[3], llen;
@@ -7305,6 +7506,7 @@ int world_rt_source_effects_extract(float const eye[3], float const forward[3], 
 	local_player_index = render.local_player_index;
 	if (local_player_index == NONE || !local_player_is_first_person(local_player_index))
 		local_player_index = MAXIMUM_LOCAL_PLAYERS;
+	fp_unit = vol_local_first_person_unit();
 
 	/* 1. Active standalone particles (360° around eye, no frustum cull). */
 	if (particle_data && particle_data->valid && render_particles_enabled)
@@ -7557,6 +7759,8 @@ int world_rt_source_effects_extract(float const eye[3], float const forward[3], 
 			if (ct->object_index != NONE)
 			{
 				struct object_datum const *cobj = object_try_and_get(ct->object_index);
+				if (cobj && fp_unit != NONE && vol_object_attached_to_unit(ct->object_index, cobj, fp_unit))
+					continue;
 				if (cobj && cobj->definition_index != NONE)
 				{
 					struct object_definition const *codef = object_definition_get(cobj->definition_index);
@@ -7617,6 +7821,7 @@ int world_rt_source_effects_extract(float const eye[3], float const forward[3], 
 						along[2] = 0.5f * (pt->position.z - prev->position.z);
 						alen = sqrtf(along[0] * along[0] + along[1] * along[1] + along[2] * along[2]);
 						if (isfinite(mid[0] + mid[1] + mid[2]) &&
+							dx * dx + dy * dy + dz * dz > 0.35f * 0.35f &&
 							dx * dx + dy * dy + dz * dz <= WORLD_RT_EFFECTS_MAX_DIST_SQ &&
 							alen > 1.0e-4f && avg_w > 1.0e-4f && ((prev_col >> 24) || (col >> 24)))
 						{
@@ -7682,6 +7887,9 @@ int world_rt_source_effects_extract(float const eye[3], float const forward[3], 
 			if (obj->definition_index == NONE || obj->object.first_widget_index == NONE)
 				continue;
 			if (TEST_FLAG(obj->object.flags, _object_invisible_bit) || obj->object.node_matrices.size <= 0)
+				continue;
+			/* Never emit hidden 3P first-person biped or stuck-projectile light volumes */
+			if (fp_unit != NONE && vol_object_attached_to_unit(obj_it.index, obj, fp_unit))
 				continue;
 			if (obj->object.parent_object_index != NONE)
 			{
@@ -7822,6 +8030,9 @@ int world_rt_source_effects_extract(float const eye[3], float const forward[3], 
 					dx = pos[0] - eye[0]; dy = pos[1] - eye[1]; dz = pos[2] - eye[2];
 					if (dx * dx + dy * dy + dz * dz > WORLD_RT_EFFECTS_MAX_DIST_SQ)
 						continue;
+					if (obj->object.type == _object_type_projectile &&
+						dx * dx + dy * dy + dz * dz <= 0.35f * 0.35f)
+						continue;
 					rgb_colors_interpolate(
 						&rgb,
 						(unsigned long)(lvdef->flags &
@@ -7832,6 +8043,8 @@ int world_rt_source_effects_extract(float const eye[3], float const forward[3], 
 						col_frac);
 					alpha = ((1.0f - bri_frac) * lvframe->color_hither.alpha +
 						lvframe->color_yon.alpha * bri_frac) * brightness;
+					if (obj->object.type == _object_type_projectile)
+						alpha *= vol_near_eye_fade(dx * dx + dy * dy + dz * dz);
 					if (emit_count < lv_count)
 						alpha *= (real)lv_count / (real)emit_count;
 					if (alpha > 1.0f)

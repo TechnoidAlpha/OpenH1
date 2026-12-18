@@ -2009,6 +2009,16 @@ int xgpu_vulkan_rt_build(void)
 		rt.given_new = 1;
 		rt.instances_serial++;
 	}
+	{
+		int glass_sep = xgpu_vulkan_lt2_pt_native_gbuffer_wanted() != 0;
+
+		if (rt.glass_separated != glass_sep)
+		{
+			rt.glass_separated = glass_sep;
+			rt.given_new = 1;
+			rt.instances_serial++;
+		}
+	}
 	/* (once per frame serial: detect skinned objects that stopped updating
 	after many refits—e.g. settled ragdolls—and queue a one-shot full BLAS
 	rebuild to restore tight SAH bounds) */
@@ -2101,7 +2111,21 @@ int xgpu_vulkan_rt_build(void)
 	}
 	else
 	{
-		uint32_t room_need = rt.given_count;
+		uint32_t extra_glass = 0u, room_need;
+
+		for (index = 0; index < rt.given_count; index++)
+		{
+			uint32_t mid = rt.given[index].mesh;
+			const struct rt_mesh *mesh = mid < XGPU_STREAM_WORLD_AO_MESHES ? rt.meshes[mid] : NULL;
+
+			if (mesh && !mesh->skinned && mesh->glass_structure && mesh->glass_address && mesh->glass_mesh_id &&
+				(rt.given[index].kind == XGPU_WORLD_AO_INSTANCE_STRUCTURE ||
+					rt.given[index].kind == XGPU_WORLD_AO_INSTANCE_OBJECT))
+				extra_glass++;
+		}
+		room_need = rt.given_count + extra_glass;
+		if (room_need > SCENE_INSTANCES_MOST)
+			room_need = SCENE_INSTANCES_MOST;
 
 		/* (the instances, host copies, made larger as the list is) */
 		if (room_need > rt.instances_room)
@@ -2135,12 +2159,34 @@ int xgpu_vulkan_rt_build(void)
 		}
 		/* the instances as the device takes them, and whether they refit
 		the scene last built */
+		rt.glass_built_count = 0u;
+		rt.glass_trans_instances = 0u;
 		for (index = 0; index < rt.given_count; index++)
 		{
 			rt.built_of[index] = RT_NOT_BUILT;
+			rt.glass_built_of[index] = RT_NOT_BUILT;
+			if (count >= room_need)
+				continue;
 			if (!rt_instance_of(&rt.given[index], &rt.instances_now[count]))
 				continue;
+			if (rt.glass_separated && (rt.instances_now[count].mask & XGPU_VULKAN_INSTANCE_GLASS_TRANS))
+				rt.glass_trans_instances++;
 			rt.built_of[index] = count;
+			count++;
+		}
+		/* Companion transparent-glass BLAS instances for rigid meshes with split transparents */
+		for (index = 0; index < rt.given_count && count < room_need; index++)
+		{
+			if (rt.built_of[index] == RT_NOT_BUILT)
+				continue;
+			if (!rt_glass_instance_of(&rt.given[index], &rt.instances_now[count]))
+				continue;
+			if (rt.glass_separated && (rt.instances_now[count].mask & XGPU_VULKAN_INSTANCE_GLASS_TRANS))
+				rt.glass_trans_instances++;
+			rt.glass_built_of[index] = count;
+			rt.glass_built[rt.glass_built_count] = count;
+			rt.glass_built_given[rt.glass_built_count] = index;
+			rt.glass_built_count++;
 			count++;
 		}
 		/* Layer 3 micro-clutter (grass/pebbles/shells) is 100% rasterized in the PT-native

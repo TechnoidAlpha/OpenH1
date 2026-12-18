@@ -225,10 +225,13 @@ void wf_probe(ivec2 pixel, uint row, uvec4 value)
 #define EVAL_CLASS_MODEL 2u
 #endif
 #ifndef LT2_PATH_MASK_PHYSICAL
-#define LT2_PATH_MASK_PHYSICAL 0x1fu
+#define LT2_PATH_MASK_PHYSICAL 0x0fu
 #define LT2_PATH_MASK_FIRST_PERSON 0x04u
 #define LT2_PATH_MASK_PLAYER 0x08u
 #define LT2_PATH_MASK_GLOW 0x20u
+#endif
+#ifndef LT2_PATH_MASK_GLASS
+#define LT2_PATH_MASK_GLASS 0x80u
 #endif
 #ifndef LT2_MATERIAL_TRANSPARENT
 #define LT2_MATERIAL_TRANSPARENT 4u

@@ -23,7 +23,7 @@ layout(set = 0, binding = 0, std140) uniform ClutterMode2UBO
     vec4 cam_eye_time;           // xyz = live camera eye (world), w = monotonic wind time (seconds)
     vec4 bend_spheres[4];        // xyz = world center (boots/vehicles/hover jets), w = radius (0 = off)
     vec4 fade_params;            // x = biome wind amplitude, y = prev wind time (s), zw = TAA jitter
-    uvec4 trail_meta;            // x = HitTable per-instance packed trail base word (0 = inactive)
+    uvec4 trail_meta;            // x = trail base word, y = prev_valid, z = floatBitsToUint(r_outer_zero), w = floatBitsToUint(r_mid_zero)
     uvec4 proto_meta[12];        // {corners_word, positions_word, attributes_word, materials_word}
     uvec4 proto_extra[12];       // {tri_count, proto_first, proto_count, floatBitsToUint(local_radius)}
     uvec4 global_meta;           // {inst_base_word, total_insts, biome, pt_flags}
@@ -173,12 +173,36 @@ void main()
 
     vec3 inst_pos = vec3(r0.w, r1.w, r2.w);
 
-    // 1. Radius cull synced 1:1 with xgpu_vulkan_terrain.h R_*_ZERO thresholds:
-    //    Tier 0: 21.00 wu (~64.0m), Tier 1: 15.50 wu (~47.2m),
-    //    Tier 2:  7.60 wu (~23.2m), Tier 3: 11.50 wu (~35.1m)
-    float r_zero = (tier == 0u) ? 21.00 :
-                   (tier == 1u) ? 15.50 :
-                   (tier == 2u) ?  7.60 : 11.50;
+    // 1. Radius cull synced 1:1 with lt2_clutter_draw.vert world-locked stochastic LOD thresholds
+    uint lod_q = (proto_flags >> 10u) & 63u;
+    float r_outer_zero = (cc.trail_meta.z != 0u) ? uintBitsToFloat(cc.trail_meta.z) : 21.00;
+    float r_mid_zero   = (cc.trail_meta.w != 0u) ? uintBitsToFloat(cc.trail_meta.w) : r_outer_zero;
+    float r_zero;
+    if (tier == 0u)
+    {
+        if (r_outer_zero > r_mid_zero + 0.25)
+        {
+            r_zero = (lod_q < 32u)
+                ? mix(15.50, r_mid_zero, float(lod_q) * (1.0 / 31.0))
+                : mix(r_mid_zero, r_outer_zero, float(lod_q - 32u) * (1.0 / 31.0));
+        }
+        else
+        {
+            r_zero = mix(15.50, r_outer_zero, float(lod_q) * (1.0 / 63.0));
+        }
+    }
+    else if (tier == 1u)
+    {
+        r_zero = mix(11.00, 15.50, float(lod_q) * (1.0 / 63.0));
+    }
+    else if (tier == 2u)
+    {
+        r_zero = 7.60;
+    }
+    else
+    {
+        r_zero = 11.50;
+    }
     float cam_d = length(inst_pos.xy - cc.cam_eye_time.xy);
     if (cam_d >= r_zero)
         return;

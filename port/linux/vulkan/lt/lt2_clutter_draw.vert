@@ -17,7 +17,7 @@ layout(set = 0, binding = 0, std140) uniform ClutterMode2UBO
     vec4 cam_eye_time;           // xyz = live camera eye (world), w = monotonic wind time (seconds)
     vec4 bend_spheres[4];        // xyz = world center (boots/vehicles/hover jets), w = radius (0 = off)
     vec4 fade_params;            // x = biome wind amplitude, y = prev wind time (s), zw = TAA jitter (off_x, off_y)
-    uvec4 trail_meta;            // x = HitTable per-instance packed trail base word (0 = inactive), y = prev_valid (1 = motion valid)
+    uvec4 trail_meta;            // x = trail base word, y = prev_valid, z = floatBitsToUint(r_outer_zero), w = floatBitsToUint(r_mid_zero)
     uvec4 proto_meta[12];        // {corners_word, positions_word, attributes_word, materials_word}
     uvec4 proto_extra[12];       // {tri_count, proto_first, proto_count, floatBitsToUint(local_radius)}
     uvec4 global_meta;           // {inst_base_word, total_insts, biome, pt_flags}
@@ -147,19 +147,52 @@ void main()
         table.words[inst_at + 10u], table.words[inst_at + 11u]));
     bool is_grass = (proto_id < 6u);
 
-    // Zero-popping continuous per-frame radial distance height-grow around live camera eye.
-    // Every tier satisfies R_SCATTER - ANCHOR_HYST (1.60) > R_ZERO -> mathematically 0% pop-in!
+    // Zero-popping continuous per-frame radial distance height-grow with world-locked stochastic
+    // outer density thinning (no hard ring boundary; R_SCATTER - ANCHOR_HYST > r_zero -> 0% pop-in!).
     vec3 inst_pos = vec3(r0.w, r1.w, r2.w);
     float cam_d = length(inst_pos.xy - cc.cam_eye_time.xy);
-    float grow;
+    uint lod_q = (proto_flags >> 10u) & 63u;
+    float r_outer_zero = (cc.trail_meta.z != 0u) ? uintBitsToFloat(cc.trail_meta.z) : 21.00;
+    float r_mid_zero   = (cc.trail_meta.w != 0u) ? uintBitsToFloat(cc.trail_meta.w) : r_outer_zero;
+    float r_zero;
+    float r_full;
     if (tier == 0u)
-        grow = smoothstep(21.00, 15.00, cam_d);      // Tier 0: Coarse persistent grass (64.0m -> 45.7m)
+    {
+        if (r_outer_zero > r_mid_zero + 0.25)
+        {
+            if (lod_q < 32u)
+            {
+                r_zero = mix(15.50, r_mid_zero, float(lod_q) * (1.0 / 31.0));
+                r_full = r_zero - 6.00;
+            }
+            else
+            {
+                r_zero = mix(r_mid_zero, r_outer_zero, float(lod_q - 32u) * (1.0 / 31.0));
+                r_full = r_zero - 6.50;
+            }
+        }
+        else
+        {
+            r_zero = mix(15.50, r_outer_zero, float(lod_q) * (1.0 / 63.0));
+            r_full = r_zero - 5.50;
+        }
+    }
     else if (tier == 1u)
-        grow = smoothstep(15.50, 9.50, cam_d);       // Tier 1: Fine infill grass (47.2m -> 29.0m)
+    {
+        r_zero = mix(11.00, 15.50, float(lod_q) * (1.0 / 63.0));
+        r_full = r_zero - 4.80;
+    }
     else if (tier == 2u)
-        grow = smoothstep(7.60, 5.00, cam_d);        // Tier 2: Fine stones / shells (23.2m -> 15.2m)
+    {
+        r_zero = 7.60;
+        r_full = 5.00;
+    }
     else
-        grow = smoothstep(11.50, 7.80, cam_d);       // Tier 3: Coarse scree (35.1m -> 23.8m)
+    {
+        r_zero = 11.50;
+        r_full = 7.80;
+    }
+    float grow = smoothstep(r_zero, r_full, cam_d);
 
     if (grow <= 0.001)
     {
@@ -170,6 +203,21 @@ void main()
     // Grow smoothly out of soil before rigid world transform (roots stay anchored at z ~ 0)
     lpos.z *= grow;
     lpos.xy *= mix(is_grass ? 0.45 : 0.35, 1.0, grow);
+
+    // Distance-compensated pixel-footprint blade width preservation for 3D grass (12..75m):
+    // Prevents single-sample VisBuf sub-pixel rasterization dropout beyond ~18m while keeping
+    // close-up blades (0..11m) 100% untouched and tapering smoothly to zero as grow -> 0.
+    if (is_grass)
+    {
+        float dist_aa = smoothstep(3.6, 16.0, cam_d) * grow;
+        if (dist_aa > 0.001)
+        {
+            vec3 lside = unfold_oct16(table.words[a_at + 3u]);
+            float edge_w = (1.0 - smoothstep(0.80, 0.98, uv.x)) * (1.0 - 0.25 * clamp(uv.x, 0.0, 1.0));
+            lpos += lside * (0.0046 * dist_aa * edge_w);
+            lpos.z *= (1.0 + 0.24 * smoothstep(4.8, 16.0, cam_d) * grow);
+        }
+    }
 
     // Persistent World-Space Physics Grass Trails (Warthog 4-tire ruts, Ghost hover-jets,
     // Spartan boot paths, grenade blast craters): indexed by orig_inst in HitTable!

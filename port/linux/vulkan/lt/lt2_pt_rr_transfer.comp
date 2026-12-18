@@ -10,23 +10,48 @@ layout(binding = 3) uniform sampler2D pre_transp;
 layout(binding = 4, r8) uniform writeonly image2D bias_mask;
 layout(push_constant) uniform Transfer { uint encode; } transfer;
 
+vec3 rr_sanitize_hdr(vec3 c)
+{
+    vec3 lin = vec3(
+        (isnan(c.r) || isinf(c.r)) ? 0.0 : max(c.r, 0.0),
+        (isnan(c.g) || isinf(c.g)) ? 0.0 : max(c.g, 0.0),
+        (isnan(c.b) || isinf(c.b)) ? 0.0 : max(c.b, 0.0));
+    // Chromaticity-preserving rational HDR soft-shoulder above 16.0 (asymptotic cap 32.0):
+    // bit-exact identity for all normal/HDR content <= 16.0 (1600+ nits & bloom_prefilter's 12.0 cap),
+    // while preventing stacked additive pre-DLSS transparents (Needler impacts, 1P/Elite shields,
+    // lens flares) or FP16 overflow from triggering DLSS 4 Transformer axial row/column cross-hatching.
+    float peak = max(lin.r, max(lin.g, lin.b));
+    if (peak > 16.0)
+    {
+        float excess = peak - 16.0;
+        float mapped = 16.0 + 16.0 * excess / (excess + 16.0);
+        lin *= mapped / peak;
+    }
+    return lin;
+}
+
 void main()
 {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    // Low two bits: 0 = decode (RR input), 1 = encode (RR output), 2 = SR fallback, 3 = bias-only (pure linear HDR).
+    // Low two bits:
+    //   0 = decode gamma->linear (RR input)
+    //   1 = encode linear->gamma (RR output)
+    //   2 = SR fallback (pass-through clamp)
+    //   3 = pure linear HDR sanitize + soft-cap (RR input, writes destination)
     // Bit 2 (4u): also emit the DLSS-RR reactive bias mask from post- vs pre-transparent scene color.
     uint mode = transfer.encode & 3u;
-    bool bias_only = mode == 3u;
-    ivec2 size = bias_only ? imageSize(bias_mask) : imageSize(destination);
+    bool linear_in = mode == 3u;
+    ivec2 size = imageSize(destination);
     if (any(greaterThanEqual(p, size)))
         return;
     vec4 color = texelFetch(scene, p, 0);
-    bool write_bias = bias_only || (transfer.encode & 4u) != 0u;
+    bool write_bias = (transfer.encode & 4u) != 0u;
     if (write_bias)
     {
-        vec3 cur_c = max(color.rgb, vec3(0.0));
-        if (any(isnan(cur_c)) || any(isinf(cur_c)))
-            cur_c = vec3(0.0);
+        vec3 cur_c = vec3(
+            (isnan(color.r) || isinf(color.r)) ? 0.0 : max(color.r, 0.0),
+            (isnan(color.g) || isinf(color.g)) ? 0.0 : max(color.g, 0.0),
+            (isnan(color.b) || isinf(color.b)) ? 0.0 : max(color.b, 0.0));
         vec3 cur_enc = clamp(cur_c / (1.0 + cur_c), 0.0, 1.0);
         vec4 pre = texelFetch(pre_transp, p, 0);
         vec3 diff = abs(cur_enc - pre.rgb);
@@ -34,13 +59,18 @@ void main()
         float transp_bias = smoothstep(0.025, 0.18, delta);
         float bias = clamp(max(transp_bias, pre.a), 0.0, 1.0);
         imageStore(bias_mask, p, vec4(bias, 0.0, 0.0, 0.0));
-        if (bias_only)
-            return;
+    }
+    if (linear_in)
+    {
+        imageStore(destination, p, vec4(rr_sanitize_hdr(color.rgb), color.a));
+        return;
     }
     bool decode = mode != 1u;
     bool encode = mode != 0u;
     if (decode)
         color.rgb = pow(max(color.rgb, vec3(0.0)), vec3(2.2));
+    if (mode == 0u)
+        color.rgb = rr_sanitize_hdr(color.rgb);
     if (encode)
         color.rgb = pow(max(color.rgb, vec3(0.0)), vec3(1.0 / 2.2));
     imageStore(destination, p, vec4(min(color.rgb, vec3(65504.0)), color.a));

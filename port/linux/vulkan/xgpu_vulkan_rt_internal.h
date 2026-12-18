@@ -120,6 +120,11 @@ _Static_assert(XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM <= SCENE_INSTANCES_MOST &&
 	RT_HIT_GLOWS < RT_HIT_ROCK_PLANES &&
 	RT_HIT_ROCK_PLANES < RT_HIT_SCENE,
 	"lt/scene_records.glsl's layout is the hit table's");
+#define RT_GLASS_MESH_FIRST 4048u
+#define RT_GLASS_MESH_SLOTS 32u
+_Static_assert(RT_GLASS_MESH_FIRST + RT_GLASS_MESH_SLOTS <= XGPU_TERRAIN_CLUTTER_MESH_BASE &&
+	RT_SCENES <= SCENE_TEXTURE_SLOTS,
+	"glass virtual mesh pool and per-scene glass flag fit safely");
 #define RT_HIT_DATA (RT_HIT_SCENE + SCENE_RECORDS_WORDS(RT_SCENES))
 /* (the emitters' lists made in turn: one is made again only once the GPU
 is done with every frame that read it) */
@@ -344,6 +349,19 @@ struct rt_mesh
 	uint8_t has_two_sided;
 	/* 1 if geometry was replaced on the 64-bit host by rt_mesh_refine (Classic D3D8 vb_id parts do not match) */
 	uint8_t host_refined;
+	/* Separated transparent-glass BLAS (rigid indexed meshes with XGPU_WORLD_RT_MATERIAL_TRANSPARENT):
+	 * [0..opaque_count) opaque, [opaque_count..cutout_end) alpha-cutout (main BLAS),
+	 * [cutout_end..count) transparent (glass_structure, indexed via virtual glass_mesh_id whose
+	 * RT_HIT_MESH record[3] = cutout_end). Pure-transparent meshes (cutout_end == 0) need no
+	 * companion BLAS and set pure_transparent = 1. */
+	uint32_t cutout_end;
+	uint32_t glass_mesh_id;
+	uint32_t glass_src_corners;
+	uint8_t pure_transparent;
+	VkAccelerationStructureKHR glass_structure;
+	VkDeviceAddress glass_address;
+	struct rt_buffer glass_own;
+	VkDeviceSize glass_bytes;
 };
 
 /* a skinned object (its key's): its mesh, its structure (refit from the
@@ -728,6 +746,15 @@ struct rt_state
 	/* the meshes (by id) and those not yet built */
 	struct rt_mesh *meshes[XGPU_STREAM_WORLD_AO_MESHES];
 	uint32_t pending;
+	/* Virtual mesh ID pool [RT_GLASS_MESH_FIRST..RT_GLASS_MESH_FIRST+RT_GLASS_MESH_SLOTS) for
+	 * separated transparent-glass companion BLASes (strictly below XGPU_TERRAIN_CLUTTER_MESH_BASE). */
+	uint16_t glass_mesh_owner[RT_GLASS_MESH_SLOTS];
+	int glass_separated;
+	uint32_t glass_built[XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM];
+	uint32_t glass_built_given[XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM];
+	uint32_t glass_built_count;
+	uint32_t glass_built_of[XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM];
+	uint32_t glass_trans_instances;
 	/* Layer 3: 12 static rasterized micro-clutter prototypes (HitTable-only, NOT in RT TLAS)
 	 * + per-instance transforms & triple-buffered 1x-per-instance physics trails in HitTable. */
 	struct xgpu_terrain_clutter_instance clutter_insts[XGPU_TERRAIN_CLUTTER_MAX_INSTANCES];
@@ -881,6 +908,8 @@ int rt_omm_ready(const struct rt_mesh *mesh);
 int rt_omm_due(void);
 int rt_omm_pipeline_make(void);
 void rt_omm_make(VkCommandBuffer commands);
+void rt_mesh_glass_release(struct rt_mesh *mesh);
+void rt_mesh_prepare_glass_split(uint32_t id, struct rt_mesh *mesh);
 
 /* xgpu_vulkan_rt_mesh.c (meshes, hit table, materials, refinement, bindless) */
 void rt_mesh_bounds(struct rt_mesh *mesh, const float *points, uint32_t count);
@@ -919,6 +948,7 @@ uint32_t rt_instance_flags(uint32_t given);
 void rt_changes_publish(void);
 void rt_facts_forget(void);
 int rt_instance_of(const struct xgpu_world_ao_instance *given, VkAccelerationStructureInstanceKHR *instance);
+int rt_glass_instance_of(const struct xgpu_world_ao_instance *given, VkAccelerationStructureInstanceKHR *instance);
 int rt_scene_refits(uint32_t count);
 int rt_scene_refits_moved(uint32_t count);
 int rt_instances_pipeline_make(void);

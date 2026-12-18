@@ -33,6 +33,7 @@ const uint TIER_COARSE_SCREE = 3u;
 
 const float GRASS_STEP      = 0.45;
 const float R_OUTER_SCATTER = 23.00;
+const float R_MID_SCATTER   = 22.00;
 const float R_INNER_SCATTER = 17.50;
 const float R_STONE_SCATTER =  9.50;
 const float R_SCREE_SCATTER = 13.50;
@@ -49,7 +50,7 @@ layout(push_constant) uniform ScatterPush
 layout(set = 0, binding = 0, std140) uniform ClutterScatterUBO
 {
     vec4 eye_step;            // xyz = anchor eye, w = stone_step
-    vec4 grid_origin;         // x = grid_min_x, y = grid_min_y, z = grid_inv_cell_sz, w = reserved
+    vec4 grid_origin;         // x = grid_min_x, y = grid_min_y, z = grid_inv_cell_sz, w = r_outer_scatter (0 = default)
     uvec4 grid_dims;          // x = grid_w, y = grid_h, z = tri_ids_offset, w = ground_tri_count
     uvec4 meta;               // x = biome, y = has_grass, z = has_outer_scree, w = base_tex_count
     uvec4 target_words;       // x = inst_base_word, y = trail_base_word, z = near_rock_count, w = trail_count
@@ -432,7 +433,7 @@ uint compute_stone_tint(vec3 soil_lin, uint biome, float wash, float r_luma)
     return terrain_pack_tint_rgba8(mr, mg, mb, dust_a);
 }
 
-void emit_instance(vec3 pos, vec3 surf_n, float yaw, float scale, uint packed_tint, uint proto_id, uint tier)
+void emit_instance(vec3 pos, vec3 surf_n, float yaw, float scale, uint packed_tint, uint proto_id, uint tier, uint lod_q)
 {
     if (proto_id >= 12u)
         return;
@@ -471,7 +472,7 @@ void emit_instance(vec3 pos, vec3 surf_n, float yaw, float scale, uint packed_ti
     hit_table.words[at + 11u] = floatBitsToUint(pos.z);
 
     hit_table.words[at + 12u] = packed_tint;
-    hit_table.words[at + 13u] = proto_id | (tier << 8u);
+    hit_table.words[at + 13u] = proto_id | (tier << 8u) | ((lod_q & 63u) << 10u);
     hit_table.words[at + 14u] = 0u;
     hit_table.words[at + 15u] = 0u;
 }
@@ -479,6 +480,7 @@ void emit_instance(vec3 pos, vec3 surf_n, float yaw, float scale, uint packed_ti
 void eval_grass_cell(int gx, int gy, bool is_coarse, bool is_outer)
 {
     uint jh = terrain_hash_2i(gx, gy, 3101u);
+    uint lod_q = (terrain_hash_u32(jh ^ 0x517cc1b7u) >> 26u) & 63u;
     float jx = float(jh & 0xFFFFu) * (1.0 / 65535.0);
     float jy = float(jh >> 16u) * (1.0 / 65535.0);
     float px = (float(gx) + 0.08 + 0.84 * jx) * GRASS_STEP;
@@ -486,10 +488,16 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, bool is_outer)
     float dx = px - ubo.eye_step.x;
     float dy = py - ubo.eye_step.y;
     float d2 = dx * dx + dy * dy;
+    float r_outer_scatter = (ubo.grid_origin.w > 1.0) ? ubo.grid_origin.w : R_OUTER_SCATTER;
 
     if (is_outer)
     {
-        if (d2 <= R_INNER_SCATTER * R_INNER_SCATTER || d2 > R_OUTER_SCATTER * R_OUTER_SCATTER)
+        if (d2 <= R_INNER_SCATTER * R_INNER_SCATTER || d2 > r_outer_scatter * r_outer_scatter)
+            return;
+        // On discrete-GPU extended outer tier (> 23.0 wu), emit all Tier 0 cells through R_MID_SCATTER
+        // (22.0 wu) and only top-50% world-locked lod_q >= 32 cells through r_outer_scatter (27.5 wu),
+        // preserving 0% pop-in and keeping total instances well inside the 8192 cap.
+        if (r_outer_scatter > R_OUTER_SCATTER + 0.5 && d2 > R_MID_SCATTER * R_MID_SCATTER && lod_q < 32u)
             return;
     }
     else
@@ -658,7 +666,7 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, bool is_outer)
     uint tier = is_coarse ? TIER_COARSE_GRASS : TIER_FINE_GRASS;
     uint tint = compute_grass_tint(soil_lin, biome, proto_id, straw_w, r_pal, r_luma);
 
-    emit_instance(vec3(px, py, gt.z), gt.fn, yaw, scale, tint, proto_id, tier);
+    emit_instance(vec3(px, py, gt.z), gt.fn, yaw, scale, tint, proto_id, tier, lod_q);
 }
 
 void eval_stone_cell(int gx, int gy, bool is_coarse, bool is_outer)
@@ -774,7 +782,7 @@ void eval_stone_cell(int gx, int gy, bool is_coarse, bool is_outer)
     uint tier = (has_outer_scree && is_coarse) ? TIER_COARSE_SCREE : TIER_FINE_STONE;
     uint tint = compute_stone_tint(soil_lin, biome, wash, r_luma);
 
-    emit_instance(vec3(px, py, gt.z), gt.fn, yaw, scale, tint, proto_id, tier);
+    emit_instance(vec3(px, py, gt.z), gt.fn, yaw, scale, tint, proto_id, tier, 0u);
 }
 
 void eval_trail_slot(uint idx)

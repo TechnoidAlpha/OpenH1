@@ -196,12 +196,15 @@ void main()
         vec3 sun_tint = mix(live_tint, dry_tint, dry_total);
         albedo = clamp(albedo * tip_lift * sun_tint, vec3(0.014), vec3(0.92));
 
-        // Waxy live chlorophyll (0.44..0.54) vs drier fibrous matte sun-cured straw (0.66..0.76)
+        // Waxy live chlorophyll up close (0.44..0.54) vs fibrous matte sun-cured straw (0.68..0.78),
+        // aggregating smoothly with distance (12..50m) toward the matte turf canopy BRDF so distant
+        // blades harmonize seamlessly with bare aggregate turf and fold cleanly into GI.
+        float dist_agg = smoothstep(4.0, 16.5, depth);
         float green_r = mix(0.54, 0.44, h);
-        float straw_r = mix(0.76, 0.66, h);
-        roughness = mix(green_r, straw_r, dry_total);
-        f0 = vec3(mix(0.030, 0.020, dry_total));
-        f90 = vec3(mix(0.38, 0.28, dry_total));
+        float straw_r = mix(0.78, 0.68, h);
+        roughness = clamp(mix(green_r, straw_r, dry_total) + 0.36 * dist_agg, 0.44, 0.92);
+        f0 = vec3(mix(mix(0.028, 0.018, dry_total), 0.011, dist_agg));
+        f90 = vec3(mix(mix(0.32, 0.22, dry_total), 0.12, dist_agg));
     }
     else if (is_shell)
     {

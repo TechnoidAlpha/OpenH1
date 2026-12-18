@@ -1030,25 +1030,17 @@ static int rr_upscale(const struct xgpu_vulkan_fsr_frame *view, const struct dls
 	{
 		if (pure_linear_hdr)
 		{
-			/* Pure linear HDR: zero color decode/copy. When use_bias is active, run bias-only
-			 * rr_transfer (mode 3 | 4 = 7u) to diff post-transparent linear view->color against
-			 * pt->pre_transp into 1-channel R8 bias_mask so all pre-DLSS transparents (holograms,
-			 * cannon flash/smoke, particles) get full DLSS-RR reactive protection. */
-			if (use_bias)
-			{
-				rr_transfer(commands, sets[0], xgpu_vulkan_image_view(view->color), xgpu_vulkan_image_view(pt->diffuse_albedo),
-					dlss.rr.decoded.view, xgpu_vulkan_image_view(pt->pre_transp),
-					dlss.rr.bias_mask.view, render->width, render->height, 7u);
-				rr_barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-					dlss_ngx_stage(), VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
-			}
-			else
-			{
-				rr_barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
-					VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
-					dlss_ngx_stage(), VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
-			}
-			frame.color = image_of(view->color, VK_IMAGE_ASPECT_COLOR_BIT);
+			/* Pure linear HDR: sanitize NaN/Inf and smoothly soft-cap extreme stacked pre-DLSS
+			 * additive transparents (>16.0 -> 32.0) into dlss.rr.decoded (mode 3 | (use_bias ? 4 : 0))
+			 * to prevent DLSS 4 Transformer axial row/column cross-hatching, while diffing post-transparent
+			 * linear view->color against pt->pre_transp into 1-channel R8 bias_mask when use_bias is active. */
+			rr_transfer(commands, sets[0], xgpu_vulkan_image_view(view->color), xgpu_vulkan_image_view(pt->diffuse_albedo),
+				dlss.rr.decoded.view, use_bias ? xgpu_vulkan_image_view(pt->pre_transp) : VK_NULL_HANDLE,
+				use_bias ? dlss.rr.bias_mask.view : VK_NULL_HANDLE, render->width, render->height,
+				use_bias ? 7u : 3u);
+			rr_barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+				dlss_ngx_stage(), VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+			frame.color = rr_image(&dlss.rr.decoded);
 			frame.output = direct ? image_of(view->destination, VK_IMAGE_ASPECT_COLOR_BIT) :
 				(denoised_img ? image_of(denoised_img, VK_IMAGE_ASPECT_COLOR_BIT) : rr_image(&dlss.rr.denoised));
 		}

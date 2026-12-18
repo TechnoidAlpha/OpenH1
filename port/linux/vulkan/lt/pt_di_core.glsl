@@ -32,7 +32,10 @@ bool di_camera_still()
 
 void di_write_rr_guides_empty(ivec2 pixel)
 {
-    imageStore(lt2_float_out[LT2_IMAGE_PT_RR_NORMAL], pixel, vec4(0.0));
+    // Sky/background pixels are noise-free analytical/pre-baked radiance, NOT roughness=0 mirrors.
+    // Roughness=1.0 prevents DLSS-RR from running long-horizon mirror temporal accumulation on sky
+    // pixels (which dragged transient plasma explosions/particles as vertical streaks across moons).
+    imageStore(lt2_float_out[LT2_IMAGE_PT_RR_NORMAL], pixel, vec4(0.0, 0.0, 0.0, 1.0));
     imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DIFFUSE], pixel, vec4(vec3(0.5), 0.0));
     imageStore(lt2_float_out[LT2_IMAGE_PT_RR_SPECULAR], pixel, vec4(0.0, 0.0, 0.0, 1.0));
     imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DEPTH], pixel, vec4(65504.0, 0.0, 0.0, 0.0));
@@ -686,10 +689,13 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
             {
                 if (use_regir_cell)
                 {
-                    // Wave 27: O(1) L2 ReGIR already importance-samples locally dominant corridor
-                    // lamps; 2 stratified draws when temporally converged (4 when cold) halves
-                    // indoor lamp evaluations while ReSTIR temporal+spatial preserves variance.
-                    draws = (bsp_stable && prev_M_hint >= 8u) ? 2 : 4;
+                    // Keep power-of-2 stratified ReGIR draws (4:8 on lamp-dense interiors like c40's
+                    // 2,548-lamp corridors so nearby strip lights aren't missed on ribbed walls;
+                    // 2:4 on sparse maps with <= 256 lamps). Power-of-2 draws keep regir_stride
+                    // a power of 2 for exact uniform bitmask stratification across all 64 slots.
+                    draws = (bsp_stable && prev_M_hint >= 8u)
+                        ? ((count > 256u) ? 4 : 2)
+                        : ((count > 256u) ? 8 : 4);
                 }
                 else if (count > 512u)
                 {

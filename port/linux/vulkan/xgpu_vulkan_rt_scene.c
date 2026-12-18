@@ -600,7 +600,8 @@ static void rt_scene_records(const struct rt_scene *scene)
 		and never a candidate: an indexed mesh's opaque ones first
 		(rt_mesh.opaque_count), a collision mesh's all one opaque geometry,
 		as rt_meshes_build lays them out) */
-		if (mesh && mesh->count && (!mesh->indexed || mesh->opaque_count == mesh->count))
+		if (mesh && mesh->count && (!mesh->indexed ||
+			mesh->opaque_count == (mesh->glass_mesh_id && !mesh->skinned ? mesh->cutout_end : mesh->count)))
 			record[SCENE_INSTANCE_FLAGS] |= SCENE_INSTANCE_OPAQUE_BIT;
 		if (mesh && mesh->has_two_sided)
 			record[SCENE_INSTANCE_FLAGS] |= SCENE_INSTANCE_TWO_SIDED_BIT;
@@ -755,6 +756,34 @@ static void rt_scene_records(const struct rt_scene *scene)
 			prev_record[SCENE_INSTANCE_PREV_OWNER] = given_kind == XGPU_WORLD_AO_INSTANCE_INACTIVE ? 0u :
 				rt.given[index].owner;
 		}
+		if (memcmp(rt.hit_words + prev_base + built * SCENE_INSTANCE_PREV_WORDS, prev_record, sizeof(prev_record)))
+			rt_hit_write(prev_base + built * SCENE_INSTANCE_PREV_WORDS, prev_record, SCENE_INSTANCE_PREV_WORDS);
+	}
+	/* Populate SCENE_INSTANCE / SCENE_INSTANCE_PREV for companion separated transparent-glass instances */
+	for (index = 0; index < rt.glass_built_count; index++)
+	{
+		uint32_t built = rt.glass_built[index];
+		uint32_t given_idx = rt.glass_built_given[index];
+		const struct rt_mesh *mesh;
+
+		if (built >= SCENE_INSTANCES_MOST || given_idx >= rt.given_count)
+			continue;
+		mesh = rt.given[given_idx].mesh < XGPU_STREAM_WORLD_AO_MESHES ? rt.meshes[rt.given[given_idx].mesh] : NULL;
+		if (!mesh || !mesh->glass_mesh_id)
+			continue;
+		memcpy(record + SCENE_INSTANCE_TRANSFORM, rt.given[given_idx].transform, 12u * 4u);
+		record[SCENE_INSTANCE_OBJECT] = 0xFFFFFFFFu;
+		record[SCENE_INSTANCE_FLAGS] = mesh->has_two_sided ? SCENE_INSTANCE_TWO_SIDED_BIT : 0u;
+		record[SCENE_INSTANCE_CLUSTER] = 0xFFFFFFFFu;
+		record[SCENE_INSTANCE_SKINNED] = 0u;
+		if (memcmp(rt.hit_words + at + built * SCENE_INSTANCE_WORDS, record, sizeof(record)))
+			rt_hit_write(at + built * SCENE_INSTANCE_WORDS, record, SCENE_INSTANCE_WORDS);
+		memset(prev_record, 0, sizeof(prev_record));
+		memcpy(prev_record + SCENE_INSTANCE_PREV_TRANSFORM, rt.given[given_idx].transform, 12u * 4u);
+		prev_record[SCENE_INSTANCE_PREV_SKINNED] = 0u;
+		prev_record[SCENE_INSTANCE_PREV_FLAGS] = SCENE_INSTANCE_PREV_VALID_BIT;
+		prev_record[SCENE_INSTANCE_PREV_MESH_KIND] = (mesh->glass_mesh_id & 0xFFFFu) | (3u << 16);
+		prev_record[SCENE_INSTANCE_PREV_OWNER] = rt.given[given_idx].owner;
 		if (memcmp(rt.hit_words + prev_base + built * SCENE_INSTANCE_PREV_WORDS, prev_record, sizeof(prev_record)))
 			rt_hit_write(prev_base + built * SCENE_INSTANCE_PREV_WORDS, prev_record, SCENE_INSTANCE_PREV_WORDS);
 	}
@@ -1490,21 +1519,40 @@ int rt_instance_of(const struct xgpu_world_ao_instance *given, VkAccelerationStr
 		}
 	}
 	instance->instanceCustomIndex = given->owner;
-	instance->mask = given->kind;
-	/* (an object classed still and never seen to move: the still world's
-	bit too, lt2's bake's, XGPU_VULKAN_INSTANCE_STILL) */
-	if (given->kind == XGPU_WORLD_AO_INSTANCE_OBJECT && given >= rt.given && given < rt.given + rt.given_count &&
-		rt_instance_flags((uint32_t)(given - rt.given)) == SCENE_INSTANCE_STILL_BIT)
-		instance->mask |= XGPU_VULKAN_INSTANCE_STILL;
-	/* (any other object's: one that can move, XGPU_VULKAN_INSTANCE_MOVING) */
-	else if (given->kind == XGPU_WORLD_AO_INSTANCE_OBJECT)
-		instance->mask |= XGPU_VULKAN_INSTANCE_MOVING;
-	/* (traced glass: the shadowless objects' bit, which nothing sends any
-	more, its own, lt/lt2_glass.comp's mask; a rigid mesh's alone, a skinned
-	one's pad being its pose's key) */
-	if ((given->pad & XGPU_WORLD_AO_INSTANCE_GLASS) && !mesh->skinned &&
+	if (rt.glass_separated && mesh->pure_transparent && !mesh->skinned &&
 		(given->kind == XGPU_WORLD_AO_INSTANCE_STRUCTURE || given->kind == XGPU_WORLD_AO_INSTANCE_OBJECT))
-		instance->mask |= XGPU_WORLD_AO_INSTANCE_SHADOWLESS;
+	{
+		/* Pure-transparent rigid mesh (breakable glass pane, glass shard, or standalone
+		 * transparent geometry): isolate on XGPU_VULKAN_INSTANCE_GLASS_TRANS (0x80) so main
+		 * Wavefront PT opaque+cutout rays never invoke any-hit on it, while retaining
+		 * XGPU_WORLD_AO_INSTANCE_SHADOWLESS (0x10 = LT2_GLASS_MASK) for traced breakable glass. */
+		instance->mask = XGPU_VULKAN_INSTANCE_GLASS_TRANS;
+		if (given->pad & XGPU_WORLD_AO_INSTANCE_GLASS)
+			instance->mask |= XGPU_WORLD_AO_INSTANCE_SHADOWLESS;
+	}
+	else
+	{
+		instance->mask = given->kind;
+		/* (an object classed still and never seen to move: the still world's
+		bit too, lt2's bake's, XGPU_VULKAN_INSTANCE_STILL) */
+		if (given->kind == XGPU_WORLD_AO_INSTANCE_OBJECT && given >= rt.given && given < rt.given + rt.given_count &&
+			rt_instance_flags((uint32_t)(given - rt.given)) == SCENE_INSTANCE_STILL_BIT)
+			instance->mask |= XGPU_VULKAN_INSTANCE_STILL;
+		/* (any other object's: one that can move, XGPU_VULKAN_INSTANCE_MOVING; omitted in
+		Wavefront PT where lt2_movers never runs and bit 7 is XGPU_VULKAN_INSTANCE_GLASS_TRANS) */
+		else if (given->kind == XGPU_WORLD_AO_INSTANCE_OBJECT && !rt.glass_separated)
+			instance->mask |= XGPU_VULKAN_INSTANCE_MOVING;
+		/* (traced glass: the shadowless objects' bit, which nothing sends any
+		more, its own, lt/lt2_glass.comp's mask; a rigid mesh's alone, a skinned
+		one's pad being its pose's key) */
+		if ((given->pad & XGPU_WORLD_AO_INSTANCE_GLASS) && !mesh->skinned &&
+			(given->kind == XGPU_WORLD_AO_INSTANCE_STRUCTURE || given->kind == XGPU_WORLD_AO_INSTANCE_OBJECT))
+		{
+			instance->mask |= XGPU_WORLD_AO_INSTANCE_SHADOWLESS;
+			if (rt.glass_separated)
+				instance->mask |= XGPU_VULKAN_INSTANCE_GLASS_TRANS;
+		}
+	}
 	/* (mesh << 2: 4 interleaved SBT hit slots per mesh so 4-bit sbtRecordOffset selects role 0..3;
 	ray queries decode mesh with LT2_SBT_MESH(offset) = (offset >> 2) & 0xFFF) */
 	instance->instanceShaderBindingTableRecordOffset = given->mesh << 2u;
@@ -1526,6 +1574,61 @@ int rt_instance_of(const struct xgpu_world_ao_instance *given, VkAccelerationStr
 		(rt.flip ? VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR : 0);
 	instance->accelerationStructureReference = address;
 	return 1;
+}
+
+/* Companion transparent-glass BLAS instance for a rigid indexed mesh whose
+ * transparent triangles [cutout_end..count) were split into mesh->glass_structure. */
+int rt_glass_instance_of(const struct xgpu_world_ao_instance *given, VkAccelerationStructureInstanceKHR *instance)
+{
+	const struct rt_mesh *mesh = given->mesh < XGPU_STREAM_WORLD_AO_MESHES ? rt.meshes[given->mesh] : NULL;
+	int row, column;
+
+	if (!mesh || mesh->skinned || !mesh->glass_structure || !mesh->glass_address || !mesh->glass_mesh_id ||
+		given->owner >= XGPU_WORLD_AO_INSTANCE_OWNERS ||
+		(given->kind != XGPU_WORLD_AO_INSTANCE_STRUCTURE && given->kind != XGPU_WORLD_AO_INSTANCE_OBJECT))
+		return 0;
+	memset(instance, 0, sizeof(*instance));
+	for (row = 0; row < 3; row++)
+	{
+		for (column = 0; column < 4; column++)
+		{
+			float value = given->transform[row][column];
+
+			if (!isfinite(value) || fabsf(value) > 1.0e6f)
+				return 0;
+			instance->transform.matrix[row][column] = value;
+		}
+	}
+	instance->instanceCustomIndex = given->owner;
+	if (rt.glass_separated)
+	{
+		instance->mask = XGPU_VULKAN_INSTANCE_GLASS_TRANS;
+		if (given->pad & XGPU_WORLD_AO_INSTANCE_GLASS)
+			instance->mask |= XGPU_WORLD_AO_INSTANCE_SHADOWLESS;
+	}
+	else
+	{
+		instance->mask = given->kind;
+		if (given->kind == XGPU_WORLD_AO_INSTANCE_OBJECT && given >= rt.given && given < rt.given + rt.given_count &&
+			rt_instance_flags((uint32_t)(given - rt.given)) == SCENE_INSTANCE_STILL_BIT)
+			instance->mask |= XGPU_VULKAN_INSTANCE_STILL;
+		else if (given->kind == XGPU_WORLD_AO_INSTANCE_OBJECT)
+			instance->mask |= XGPU_VULKAN_INSTANCE_MOVING;
+		if (given->pad & XGPU_WORLD_AO_INSTANCE_GLASS)
+			instance->mask |= XGPU_WORLD_AO_INSTANCE_SHADOWLESS;
+	}
+	instance->instanceShaderBindingTableRecordOffset = mesh->glass_mesh_id << 2u;
+	instance->flags = given->kind == XGPU_WORLD_AO_INSTANCE_STRUCTURE ?
+		VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR :
+		(rt.objects_opaque ? 0 : VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR) |
+		(rt.flip ? VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR : 0);
+	instance->accelerationStructureReference = mesh->glass_address;
+	return 1;
+}
+
+uint32_t xgpu_vulkan_rt_glass_trans_count(void)
+{
+	return (rt.ready && rt.glass_separated) ? rt.glass_trans_instances : 0u;
 }
 
 /* a scene's instances built into its structure, in the commands; or,
@@ -1582,14 +1685,36 @@ static void rt_scene_build(VkCommandBuffer commands, struct rt_scene *scene, uin
 	rt_scene_build_ex(commands, scene, count, from, instances_address, 0);
 }
 
+static const struct rt_mesh *rt_mesh_for_sbt(uint32_t sbt_offset)
+{
+	uint32_t mid = sbt_offset >> 2u;
+
+	if (mid < XGPU_STREAM_WORLD_AO_MESHES && rt.meshes[mid])
+		return rt.meshes[mid];
+	if (mid >= RT_GLASS_MESH_FIRST && mid < RT_GLASS_MESH_FIRST + RT_GLASS_MESH_SLOTS)
+	{
+		uint32_t owner = rt.glass_mesh_owner[mid - RT_GLASS_MESH_FIRST];
+
+		if (owner < XGPU_STREAM_WORLD_AO_MESHES)
+			return rt.meshes[owner];
+	}
+	return NULL;
+}
+
 /* a built instance's world bounding sphere: its mesh's, by its transform
 (the radius by its longest axis: a rigid transform's scale) */
 static void rt_instance_sphere(const VkAccelerationStructureInstanceKHR *instance, float sphere[4])
 {
-	const struct rt_mesh *mesh = rt.meshes[instance->instanceShaderBindingTableRecordOffset >> 2u];
+	const struct rt_mesh *mesh = rt_mesh_for_sbt(instance->instanceShaderBindingTableRecordOffset);
 	const float (*matrix)[4] = instance->transform.matrix;
 	float scale = 0.0f;
 	int row, column;
+
+	if (!mesh)
+	{
+		sphere[0] = sphere[1] = sphere[2] = sphere[3] = 0.0f;
+		return;
+	}
 
 	for (row = 0; row < 3; row++)
 	{
@@ -1865,7 +1990,11 @@ int rt_instances_moved_only(void)
 	{
 		uint32_t given = rt.moved[index], built = rt.built_of[given];
 		VkAccelerationStructureInstanceKHR each;
-		int kept = rt_instance_of(&rt.given[given], &each);
+		int kept;
+
+		if (rt.glass_built_of[given] != RT_NOT_BUILT)
+			return 0;
+		kept = rt_instance_of(&rt.given[given], &each);
 
 		if (kept != (built != RT_NOT_BUILT))
 			return 0;
@@ -1892,6 +2021,16 @@ void rt_instances_records(uint32_t count)
 			continue;
 		record = &rt.records[(size_t)built * RT_RECORD_WORDS];
 		record[0] = index;
+		memcpy(&record[1], (const uint32_t *)&rt.instances_now[built] + 12, 16);
+	}
+	for (index = 0; index < rt.glass_built_count; index++)
+	{
+		uint32_t built = rt.glass_built[index], given = rt.glass_built_given[index], *record;
+
+		if (built >= count)
+			continue;
+		record = &rt.records[(size_t)built * RT_RECORD_WORDS];
+		record[0] = given;
 		memcpy(&record[1], (const uint32_t *)&rt.instances_now[built] + 12, 16);
 	}
 	for (index = 0; index < rt.clutter_built_count; index++)
@@ -2166,6 +2305,14 @@ static void rt_scene_colours(const struct rt_scene *scene)
 		if (rt.built_of[index] != RT_NOT_BUILT)
 			rt_scene_colour(at, index, rt.built_of[index]);
 	}
+	for (index = 0; index < rt.glass_built_count; index++)
+	{
+		static const uint32_t none[2] = { 0u, 0u };
+		uint32_t built = rt.glass_built[index];
+
+		if (rt.hit_words && built < SCENE_INSTANCES_MOST)
+			rt_hit_write(at + 2u * built, none, 2);
+	}
 	for (index = 0; index < rt.clutter_built_count; index++)
 	{
 		static const uint32_t none[2] = { 0u, 0u };
@@ -2359,7 +2506,7 @@ int rt_scene_make(VkCommandBuffer commands, uint64_t serial, uint32_t count, con
 		scene = oldest;
 	}
 	{
-		uint32_t room_need = rt.given_count + rt.clutter_built_count;
+		uint32_t room_need = rt.given_count + rt.glass_built_count + rt.clutter_built_count;
 		if (room_need < count)
 			room_need = count;
 		if (room_need > SCENE_INSTANCES_MOST)
@@ -2395,6 +2542,15 @@ int rt_scene_make(VkCommandBuffer commands, uint64_t serial, uint32_t count, con
 	rt_scene_colours(scene);
 	if (rt.objects_opaque)
 		rt_scene_records(scene);
+	if (rt.hit_words)
+	{
+		uint32_t scene_which = (uint32_t)(scene - rt.scenes);
+		uint32_t glass_flag_at = SCENE_TEXTURE_AT + scene_which * SCENE_TEXTURE_WORDS + SCENE_TEXTURE_RESERVED;
+		uint32_t glass_n = rt.glass_separated ? rt.glass_trans_instances : 0u;
+
+		if (rt.hit_words[glass_flag_at] != glass_n)
+			rt_hit_write(glass_flag_at, &glass_n, 1u);
+	}
 	if (xgpu_vulkan_async_stage_armed(XGPU_VULKAN_ASYNC_STAGE_PREPASS) &&
 		xgpu_vulkan_async_queue_families(&gfx_family, &async_family))
 	{

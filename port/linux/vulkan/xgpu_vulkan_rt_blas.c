@@ -75,6 +75,7 @@ void rt_meshes_release(void)
 			continue;
 		if (mesh->structure)
 			rt_garbage_add_named(mesh->own.buffer ? &mesh->own : NULL, mesh->structure);
+		rt_mesh_glass_release(mesh);
 		if (mesh->corners.buffer)
 			rt_garbage_add(&mesh->corners, VK_NULL_HANDLE);
 		rt_omm_free(mesh);
@@ -87,6 +88,7 @@ void rt_meshes_release(void)
 		rt.meshes_serial++;
 	}
 	rt.compacted_count = 0;
+	memset(rt.glass_mesh_owner, 0, sizeof(rt.glass_mesh_owner));
 	rt.live_bytes = rt.live_most = 0;
 	/* (the skinned objects, their meshes' rest vertices and positions: new
 	ones, the GPU may still read the old) */
@@ -219,6 +221,214 @@ void rt_live_bytes(VkDeviceSize added, VkDeviceSize taken)
 }
 
 
+/* Release a mesh's separated transparent-glass BLAS and virtual hit-table slot. */
+void rt_mesh_glass_release(struct rt_mesh *mesh)
+{
+	if (!mesh)
+		return;
+	if (mesh->glass_structure)
+	{
+		rt_garbage_add_named(mesh->glass_own.buffer ? &mesh->glass_own : NULL, mesh->glass_structure);
+		rt_live_bytes(0, mesh->glass_bytes);
+		memset(&mesh->glass_own, 0, sizeof(mesh->glass_own));
+		mesh->glass_structure = VK_NULL_HANDLE;
+		mesh->glass_address = 0;
+		mesh->glass_bytes = 0;
+	}
+	if (mesh->glass_mesh_id >= RT_GLASS_MESH_FIRST &&
+		mesh->glass_mesh_id < RT_GLASS_MESH_FIRST + RT_GLASS_MESH_SLOTS)
+	{
+		uint32_t slot = mesh->glass_mesh_id - RT_GLASS_MESH_FIRST;
+		static const uint32_t zeros[4] = { 0u, 0u, 0u, 0u };
+
+		rt.glass_mesh_owner[slot] = 0u;
+		if (rt.hit_words)
+			rt_hit_write(RT_HIT_MESH + mesh->glass_mesh_id * 4u, zeros, 4u);
+		mesh->glass_mesh_id = 0u;
+	}
+	mesh->glass_src_corners = 0u;
+}
+
+/* Partition a rigid indexed mesh's non-opaque range [opaque_count..count) into
+ * [opaque_count..cutout_end) alpha-cutout and [cutout_end..count) transparent
+ * (XGPU_WORLD_RT_MATERIAL_TRANSPARENT). For mixed meshes (cutout_end > 0 and
+ * cutout_end < count), allocates a virtual mesh ID whose RT_HIT_MESH record shares
+ * corners/attributes/materials zero-copy with record[3] = cutout_end. */
+void rt_mesh_prepare_glass_split(uint32_t id, struct rt_mesh *mesh)
+{
+	const uint32_t *record;
+	uint32_t corners_at, attributes_at, materials_at, opaque, total;
+	uint32_t t, cutout_n = 0u, trans_n = 0u, need_reorder = 0u;
+
+	if (!mesh)
+		return;
+	if (!mesh->indexed || mesh->skinned || !rt.hit_words || !mesh->count ||
+		!id || id >= XGPU_STREAM_WORLD_AO_MESHES)
+	{
+		mesh->cutout_end = mesh->count;
+		mesh->pure_transparent = 0u;
+		return;
+	}
+	record = &rt.hit_words[RT_HIT_MESH + id * 4u];
+	corners_at = record[0];
+	attributes_at = record[1];
+	materials_at = record[2];
+	opaque = mesh->opaque_count;
+	total = mesh->count;
+	if (opaque >= total)
+	{
+		mesh->cutout_end = total;
+		mesh->pure_transparent = 0u;
+		mesh->glass_src_corners = corners_at;
+		return;
+	}
+	for (t = opaque; t < total; t++)
+	{
+		uint32_t mw = rt.hit_words[materials_at + (t >> 1u)];
+		uint32_t mid = (mw >> ((t & 1u) << 4u)) & 0xFFFFu;
+		int is_trans = mid < XGPU_WORLD_RT_MATERIALS &&
+			(rt.materials_kept[mid].flags & XGPU_WORLD_RT_MATERIAL_TRANSPARENT) != 0u;
+
+		if (is_trans)
+			trans_n++;
+		else
+		{
+			if (trans_n > 0u)
+				need_reorder = 1u;
+			cutout_n++;
+		}
+	}
+	if (!trans_n)
+	{
+		mesh->cutout_end = total;
+		mesh->pure_transparent = 0u;
+		mesh->glass_src_corners = corners_at;
+		return;
+	}
+	if (opaque == 0u && cutout_n == 0u)
+	{
+		mesh->cutout_end = 0u;
+		mesh->pure_transparent = 1u;
+		mesh->glass_src_corners = corners_at;
+		return;
+	}
+	if (need_reorder)
+	{
+		uint32_t n = total - opaque;
+		uint32_t face_at = materials_at + (total + 1u) / 2u + mesh->vertex_count * 3u;
+		uint32_t clusters_at = rt.hit_words[SCENE_MESH_AT + id * SCENE_MESH_WORDS + SCENE_MESH_CLUSTERS];
+		uint32_t *new_corners = malloc((size_t)n * 3u * sizeof(uint32_t));
+		uint16_t *new_mats = malloc((size_t)n * sizeof(uint16_t));
+		uint32_t *new_faces = malloc((size_t)n * sizeof(uint32_t));
+		uint16_t *new_clusters = clusters_at ? malloc((size_t)n * sizeof(uint16_t)) : NULL;
+
+		if (new_corners && new_mats && new_faces && (!clusters_at || new_clusters))
+		{
+			uint32_t dst_cut = 0u, dst_tr = cutout_n, w0, w1, w;
+
+			for (t = opaque; t < total; t++)
+			{
+				uint32_t mw = rt.hit_words[materials_at + (t >> 1u)];
+				uint32_t mid = (mw >> ((t & 1u) << 4u)) & 0xFFFFu;
+				int is_trans = mid < XGPU_WORLD_RT_MATERIALS &&
+					(rt.materials_kept[mid].flags & XGPU_WORLD_RT_MATERIAL_TRANSPARENT) != 0u;
+				uint32_t dst = is_trans ? dst_tr++ : dst_cut++;
+
+				new_corners[dst * 3u + 0u] = rt.hit_words[corners_at + t * 3u + 0u];
+				new_corners[dst * 3u + 1u] = rt.hit_words[corners_at + t * 3u + 1u];
+				new_corners[dst * 3u + 2u] = rt.hit_words[corners_at + t * 3u + 2u];
+				new_mats[dst] = (uint16_t)mid;
+				new_faces[dst] = rt.hit_words[face_at + t];
+				if (new_clusters)
+				{
+					uint32_t cw = rt.hit_words[clusters_at + (t >> 1u)];
+					new_clusters[dst] = (uint16_t)((cw >> ((t & 1u) << 4u)) & 0xFFFFu);
+				}
+			}
+			rt_hit_write(corners_at + opaque * 3u, new_corners, n * 3u);
+			rt_hit_write(face_at + opaque, new_faces, n);
+			w0 = opaque >> 1u;
+			w1 = (total - 1u) >> 1u;
+			for (w = w0; w <= w1; w++)
+			{
+				uint32_t t0 = w * 2u, t1 = t0 + 1u;
+				uint32_t lo = (t0 < opaque) ? (rt.hit_words[materials_at + w] & 0xFFFFu) : (uint32_t)new_mats[t0 - opaque];
+				uint32_t hi = (t1 < total) ? (uint32_t)new_mats[t1 - opaque] : 0u;
+				uint32_t packed = lo | (hi << 16u);
+
+				rt_hit_write(materials_at + w, &packed, 1u);
+				if (new_clusters)
+				{
+					uint32_t clo = (t0 < opaque) ? (rt.hit_words[clusters_at + w] & 0xFFFFu) :
+						(uint32_t)new_clusters[t0 - opaque];
+					uint32_t chi = (t1 < total) ? (uint32_t)new_clusters[t1 - opaque] : 0u;
+					uint32_t cpacked = clo | (chi << 16u);
+
+					rt_hit_write(clusters_at + w, &cpacked, 1u);
+				}
+			}
+		}
+		else
+		{
+			/* OOM during reorder: fall back to keeping transparents in main Geometry 1 */
+			free(new_corners);
+			free(new_mats);
+			free(new_faces);
+			free(new_clusters);
+			mesh->cutout_end = total;
+			mesh->pure_transparent = 0u;
+			mesh->glass_src_corners = corners_at;
+			return;
+		}
+		free(new_corners);
+		free(new_mats);
+		free(new_faces);
+		free(new_clusters);
+	}
+	mesh->cutout_end = opaque + cutout_n;
+	mesh->pure_transparent = 0u;
+	mesh->glass_src_corners = corners_at;
+	if (!mesh->glass_mesh_id)
+	{
+		uint32_t s;
+
+		for (s = 0u; s < RT_GLASS_MESH_SLOTS; s++)
+		{
+			uint32_t cand = RT_GLASS_MESH_FIRST + s;
+
+			if (!rt.meshes[cand] && !rt.glass_mesh_owner[s])
+			{
+				rt.glass_mesh_owner[s] = (uint16_t)id;
+				mesh->glass_mesh_id = cand;
+				break;
+			}
+		}
+	}
+	if (mesh->glass_mesh_id)
+	{
+		uint32_t glass_rec[4];
+
+		glass_rec[0] = corners_at;
+		glass_rec[1] = attributes_at;
+		glass_rec[2] = materials_at;
+		glass_rec[3] = mesh->cutout_end;
+		rt_hit_write(RT_HIT_MESH + mesh->glass_mesh_id * 4u, glass_rec, 4u);
+		rt_hit_write(SCENE_MESH_AT + mesh->glass_mesh_id * SCENE_MESH_WORDS,
+			&rt.hit_words[SCENE_MESH_AT + id * SCENE_MESH_WORDS], SCENE_MESH_WORDS);
+	}
+	else
+	{
+		mesh->cutout_end = total;
+	}
+}
+
+static uint32_t rt_mesh_omm_end(const struct rt_mesh *mesh)
+{
+	if (!mesh->skinned && mesh->indexed && mesh->glass_mesh_id && mesh->cutout_end <= mesh->count)
+		return mesh->cutout_end;
+	return mesh->count;
+}
+
 /* a mesh's temporary build-input staging bytes: unindexed meshes copy their
 triangles; indexed meshes build directly from rt.hit_buffer (0 bytes staged) */
 static VkDeviceSize rt_mesh_input_bytes(const struct rt_mesh *mesh)
@@ -310,13 +520,12 @@ void rt_meshes_build(VkCommandBuffer commands)
 	}
 	/* (the meshes' structures and addresses as the instances name them) */
 	rt.instances_serial++;
-	infos = calloc(selected_count, sizeof(*infos));
-	/* (two geometries a mesh at most: an indexed one's opaque and
-	alpha-tested triangles) */
-	geometries = calloc(selected_count * 2u, sizeof(*geometries));
-	ranges = calloc(selected_count * 2u, sizeof(*ranges));
-	range_pointers = calloc(selected_count, sizeof(*range_pointers));
-	scratch_offsets = calloc(selected_count, sizeof(*scratch_offsets));
+	infos = calloc(selected_count * 2u, sizeof(*infos));
+	/* (up to two geometries for main BLAS + two geometries for companion glass BLAS) */
+	geometries = calloc(selected_count * 4u, sizeof(*geometries));
+	ranges = calloc(selected_count * 4u, sizeof(*ranges));
+	range_pointers = calloc(selected_count * 2u, sizeof(*range_pointers));
+	scratch_offsets = calloc(selected_count * 2u, sizeof(*scratch_offsets));
 	if (!infos || !geometries || !ranges || !range_pointers || !scratch_offsets)
 		goto done;
 	for (s = 0; s < selected_count; s++)
@@ -335,20 +544,28 @@ void rt_meshes_build(VkCommandBuffer commands)
 		VkAccelerationStructureDeviceAddressInfoKHR address;
 		VkAccelerationStructureGeometryKHR *geometry = &geometries[geometry_count];
 		VkAccelerationStructureBuildGeometryInfoKHR *info = &infos[count];
-		uint32_t primitives[2], geometry_index, mesh_geometries;
+		uint32_t primitives[2], geometry_index, mesh_geometries, main_end;
 
 		if (!mesh || mesh->built)
 			continue;
 		record = mesh->indexed ? &rt.hit_words[RT_HIT_MESH + selected[s] * 4u] : NULL;
+		if (mesh->indexed && !mesh->skinned && record && record[0] != mesh->glass_src_corners)
+		{
+			rt_mesh_glass_release(mesh);
+			rt_mesh_prepare_glass_split(selected[s], mesh);
+		}
 		/* (left out from now on, whether it is built or not) */
 		mesh->built = 1;
 		/* its geometries: a mesh of triangles' one, an indexed one's opaque
 		triangles (geometry 0, opaque: never a ray's candidate) and, where
 		it has them, its alpha-tested ones (geometry 1, which the pass's
-		candidate loop tests), built directly from rt.hit_buffer */
-		mesh_geometries = mesh->indexed && mesh->opaque_count < mesh->count ? 2 : 1;
+		candidate loop tests), built directly from rt.hit_buffer. When transparent
+		triangles are split into mesh->glass_structure, main BLAS stops at cutout_end. */
+		main_end = (mesh->indexed && !mesh->skinned && mesh->glass_mesh_id && mesh->cutout_end <= mesh->count) ?
+			mesh->cutout_end : mesh->count;
+		mesh_geometries = mesh->indexed && mesh->opaque_count < main_end ? 2 : 1;
 		primitives[0] = mesh->indexed ? mesh->opaque_count : mesh->count;
-		primitives[1] = mesh->count - primitives[0];
+		primitives[1] = main_end - primitives[0];
 		for (geometry_index = 0; geometry_index < mesh_geometries; geometry_index++)
 		{
 			VkAccelerationStructureGeometryKHR *each = &geometry[geometry_index];
@@ -437,6 +654,88 @@ void rt_meshes_build(VkCommandBuffer commands)
 		range_pointers[count] = &ranges[geometry_count];
 		geometry_count += mesh_geometries;
 		count++;
+		/* Companion transparent-glass BLAS (Geometry 0 = 0 tris, Geometry 1 = [cutout_end..count))
+		 * so shaders see gl_GeometryIndexEXT == 1 and virtual glass_mesh_id decodes exact primitives. */
+		if (mesh->indexed && !mesh->skinned && mesh->glass_mesh_id &&
+			mesh->cutout_end < mesh->count && !mesh->glass_structure)
+		{
+			VkAccelerationStructureGeometryKHR *ggeom = &geometries[geometry_count];
+			VkAccelerationStructureBuildGeometryInfoKHR *ginfo = &infos[count];
+			uint32_t gprim[2];
+			int gown;
+
+			gprim[0] = 0u;
+			gprim[1] = mesh->count - mesh->cutout_end;
+			for (geometry_index = 0; geometry_index < 2u; geometry_index++)
+			{
+				VkAccelerationStructureGeometryKHR *each = &ggeom[geometry_index];
+
+				each->sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+				each->geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+				each->geometry.triangles.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+				each->geometry.triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+				each->geometry.triangles.vertexStride = 12;
+				each->geometry.triangles.vertexData.deviceAddress = rt.hit_buffer.address +
+					(VkDeviceSize)(record[2] + (mesh->count + 1u) / 2u) * 4u;
+				each->geometry.triangles.maxVertex = mesh->vertex_count - 1;
+				each->geometry.triangles.indexType = VK_INDEX_TYPE_UINT32;
+				each->geometry.triangles.indexData.deviceAddress = rt.hit_buffer.address +
+					(VkDeviceSize)record[0] * 4u;
+				each->flags = geometry_index == 0 ? VK_GEOMETRY_OPAQUE_BIT_KHR :
+					VK_GEOMETRY_NO_DUPLICATE_ANY_HIT_INVOCATION_BIT_KHR;
+				ranges[geometry_count + geometry_index].primitiveCount = gprim[geometry_index];
+				ranges[geometry_count + geometry_index].primitiveOffset = geometry_index ? mesh->cutout_end * 12u : 0u;
+			}
+			gown = gprim[1] >= RT_OWN_TRIANGLES;
+			ginfo->sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
+			ginfo->type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+			ginfo->flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR | rt_blas_data_access_flag();
+			ginfo->mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+			ginfo->geometryCount = 2u;
+			ginfo->pGeometries = ggeom;
+			memset(&sizes, 0, sizeof(sizes));
+			sizes.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
+			rt.sizes(rt.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, ginfo, gprim, &sizes);
+			memset(&create, 0, sizeof(create));
+			create.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR;
+			create.size = sizes.accelerationStructureSize;
+			create.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+			if (gown)
+			{
+				if (rt_buffer_make(sizes.accelerationStructureSize,
+					VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR, 0, &mesh->glass_own))
+					create.buffer = mesh->glass_own.buffer;
+			}
+			else if (!rt_storage_take(sizes.accelerationStructureSize, &create.buffer, &create.offset))
+				create.buffer = VK_NULL_HANDLE;
+			if (create.buffer && rt.create(rt.device, &create, NULL, &mesh->glass_structure) == VK_SUCCESS)
+			{
+				mesh->glass_bytes = sizes.accelerationStructureSize;
+				rt_live_bytes(mesh->glass_bytes, 0);
+				memset(&address, 0, sizeof(address));
+				address.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR;
+				address.accelerationStructure = mesh->glass_structure;
+				mesh->glass_address = rt.structure_address(rt.device, &address);
+				ginfo->dstAccelerationStructure = mesh->glass_structure;
+				built_bytes += sizes.accelerationStructureSize;
+				scratch_offsets[count] = scratch_bytes;
+				scratch_bytes += (sizes.buildScratchSize + rt.scratch_alignment - 1) &
+					~(VkDeviceSize)(rt.scratch_alignment - 1);
+				range_pointers[count] = &ranges[geometry_count];
+				geometry_count += 2u;
+				count++;
+				host_logf(HOST_LOG_INFO, "vulkan: glass BLAS split for mesh %u -> virtual %u "
+					"(%u opaque, %u cutout, %u glass tris, %.1f KB)", selected[s], mesh->glass_mesh_id,
+					mesh->opaque_count, mesh->cutout_end - mesh->opaque_count, gprim[1],
+					(double)mesh->glass_bytes / 1024.0);
+			}
+			else
+			{
+				mesh->glass_structure = VK_NULL_HANDLE;
+				if (mesh->glass_own.buffer)
+					rt_buffer_free(&mesh->glass_own);
+			}
+		}
 	}
 	if (!count)
 		goto done;
@@ -453,6 +752,16 @@ void rt_meshes_build(VkCommandBuffer commands)
 					memset(&rt.meshes[id]->own, 0, sizeof(rt.meshes[id]->own));
 					rt.meshes[id]->structure = VK_NULL_HANDLE;
 					rt_live_bytes(0, rt.meshes[id]->bytes);
+				}
+				if (rt.meshes[id] && rt.meshes[id]->glass_structure == infos[index].dstAccelerationStructure)
+				{
+					rt_garbage_add(rt.meshes[id]->glass_own.buffer ? &rt.meshes[id]->glass_own : NULL,
+						rt.meshes[id]->glass_structure);
+					memset(&rt.meshes[id]->glass_own, 0, sizeof(rt.meshes[id]->glass_own));
+					rt.meshes[id]->glass_structure = VK_NULL_HANDLE;
+					rt.meshes[id]->glass_address = 0;
+					rt_live_bytes(0, rt.meshes[id]->glass_bytes);
+					rt.meshes[id]->glass_bytes = 0;
 				}
 			}
 		}
@@ -726,11 +1035,13 @@ before the mesh's first BLAS build so rt_omm_make + rt_meshes_build produce the
 OMM BLAS in a single pass, and never while compaction is under way) */
 int rt_omm_ready(const struct rt_mesh *mesh)
 {
-	uint32_t index, width, height;
+	uint32_t index, width, height, omm_end = rt_mesh_omm_end(mesh);
 
 	if (mesh->omm != RT_OMM_WANTED || (!mesh->skinned && mesh->compacting))
 		return 0;
-	for (index = 0; index < mesh->count - mesh->opaque_count; index++)
+	if (omm_end <= mesh->opaque_count)
+		return 0;
+	for (index = 0; index < omm_end - mesh->opaque_count; index++)
 	{
 		uint32_t material = mesh->omm_materials[index];
 
@@ -998,7 +1309,7 @@ void rt_omm_make(VkCommandBuffer commands)
 					continue;
 				if (!rt_settling_get() && pass > 0 && (job_count >= 1024u || (job_count > 0u && mesh_count >= 2u) || mesh_count >= 4u))
 					break;
-				for (triangle = mesh->opaque_count; triangle < mesh->count; triangle++)
+				for (triangle = mesh->opaque_count; triangle < rt_mesh_omm_end(mesh); triangle++)
 				{
 					uint32_t material = mesh->omm_materials[triangle - mesh->opaque_count];
 
@@ -1078,7 +1389,9 @@ void rt_omm_make(VkCommandBuffer commands)
 	for (index = 0; index < mesh_count; index++)
 	{
 		struct rt_mesh *mesh = rt.meshes[mesh_of[index]];
-		uint32_t triangle, first = job_count, alpha = mesh->count - mesh->opaque_count, *indices, level, usages = 0;
+		uint32_t omm_end = rt_mesh_omm_end(mesh);
+		uint32_t triangle, first = job_count, alpha = omm_end > mesh->opaque_count ? (omm_end - mesh->opaque_count) : 0u;
+		uint32_t *indices, level, usages = 0;
 		VkMicromapBuildSizesInfoEXT sizes;
 		VkMicromapCreateInfoEXT create;
 		VkMicromapBuildInfoEXT *info = &infos[index];
@@ -1086,11 +1399,11 @@ void rt_omm_make(VkCommandBuffer commands)
 			~(RT_OMM_TRIANGLES_ALIGN - 1u));
 
 		memset(mesh->micromap_usages, 0, sizeof(mesh->micromap_usages));
-		if (!rt_buffer_make((VkDeviceSize)alpha * 4u, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
-			1, &mesh->micromap_indices))
+		if (!alpha || !rt_buffer_make((VkDeviceSize)alpha * 4u,
+			VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, 1, &mesh->micromap_indices))
 			continue;
 		indices = mesh->micromap_indices.mapped;
-		for (triangle = mesh->opaque_count; triangle < mesh->count; triangle++)
+		for (triangle = mesh->opaque_count; triangle < omm_end; triangle++)
 		{
 			uint32_t material = mesh->omm_materials[triangle - mesh->opaque_count], width, height;
 

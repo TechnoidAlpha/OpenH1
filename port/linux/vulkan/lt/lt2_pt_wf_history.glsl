@@ -1069,20 +1069,13 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
         }
     }
 
-    // Secondary-Vertex ReGIR O(1) cell lookup without tangent-plane jitter (bounce hits are already
-    // hemisphere-randomized, avoiding 2 RNG draws + cross/normalize per secondary hit).
+    // Secondary-Vertex ReGIR O(1) cell lookup with tangent-plane jitter so coherent glossy
+    // reflections and SHaRC updates never expose 3.0-wu world-space ReGIR cell seams.
     uint regir_base = 0u;
     bool use_regir_bounce = false;
-    if ((own.seed.w & WF_FLAG_SECONDARY_REGIR) != 0u && use_bvh &&
-        lt2_buffers[WF_BUF_REGIR].words[7u] == count)
+    if ((own.seed.w & WF_FLAG_SECONDARY_REGIR) != 0u && use_bvh)
     {
-        bool cell_ok;
-        uint cid = wf_regir_cell_id(v.p, v.face, cell_ok);
-        if (cell_ok)
-        {
-            regir_base = WF_REGIR_HEADER + cid * WF_REGIR_SLOTS;
-            use_regir_bounce = true;
-        }
+        use_regir_bounce = wf_regir_cell_lookup(v.p, v.face, wf_random_pair(h), count, regir_base);
     }
 
     bool is_matte = all(equal(max(v.f0, v.f90), vec3(0.0)));

@@ -198,22 +198,45 @@ bool wf_candidate(rayQueryEXT q, vec3 d, vec2 cone, out vec3 through)
     return false;
 }
 
-vec3 wf_visible(vec3 origin, vec3 d, float t_max, vec2 cone)
+// Per-scene-copy count of separated transmissive-glass TLAS instances (written by
+// rt_scene_make into SCENE_TEXTURE_AT + copy * 2 + 1). Uniform across the screen:
+// skips wf_transmission() and glass visibility checks in 0.000 ms on glass-free scenes.
+bool wf_has_glass()
 {
+    return pass.scene_at.x != 0u &&
+        table.words[pass.scene_at.x + pass.scene_at.y * 2u + 1u] != 0u;
+}
+
+vec3 wf_transmission(vec3 origin, vec3 d, float t_max, vec2 cone)
+{
+    if (!wf_has_glass())
+        return vec3(1.0);
     vec3 through = vec3(1.0);
-    rayQueryEXT q;
-    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, wf_ray_mask, origin, 0.0, d, t_max))
+    rayQueryEXT again;
+    LT2_RAY_WALK(again, rayQueryInitializeEXT(again, scene, gl_RayFlagsCullOpaqueEXT, LT2_PATH_MASK_GLASS, origin, 0.0, d, t_max))
     {
         vec3 let_through;
-        // Shadow transmission rays skip per-candidate vertex position + to_world + cone-footprint math.
-        if (wf_candidate(q, d, vec2(0.0), let_through))
-            rayQueryConfirmIntersectionEXT(q);
-        else
+        if (!wf_candidate(again, d, cone, let_through))
             through *= let_through;
     }
-    if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT)
-        return vec3(0.0);
     return through;
+}
+
+vec3 wf_visible(vec3 origin, vec3 d, float t_max, vec2 cone)
+{
+    {
+        rayQueryEXT q;
+        LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, wf_ray_mask, origin, 0.0, d, t_max))
+        {
+            uint glass;
+            if (wf_blocks(q, d, glass))
+                rayQueryConfirmIntersectionEXT(q);
+        }
+        if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+            return vec3(0.0);
+    }
+    // Shadow transmission rays skip per-candidate vertex position + to_world + cone-footprint math.
+    return wf_transmission(origin, d, t_max, vec2(0.0));
 }
 
 // Fast boolean visibility (ReSTIR GI/Glossy validation): skips glass transmission texture fetch,
@@ -236,32 +259,28 @@ bool wf_visible_binary(vec3 origin, vec3 d, float t_max)
 // Eliminates glass texture fetch, RGB tint math, and pow(2.2) from di_unified.comp.
 uint wf_visible_check(vec3 origin, vec3 d, float t_max)
 {
-    bool saw_glass = false;
-    rayQueryEXT q;
-    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, wf_ray_mask, origin, 0.0, d, t_max))
     {
-        uint glass;
-        if (wf_blocks(q, d, glass))
-            rayQueryConfirmIntersectionEXT(q);
-        else if (glass != 0u)
-            saw_glass = true;
+        rayQueryEXT q;
+        LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, wf_ray_mask, origin, 0.0, d, t_max))
+        {
+            uint glass;
+            if (wf_blocks(q, d, glass))
+                rayQueryConfirmIntersectionEXT(q);
+        }
+        if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+            return 0u;
     }
-    if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT)
-        return 0u;
-    return saw_glass ? 2u : 1u;
-}
-
-vec3 wf_transmission(vec3 origin, vec3 d, float t_max, vec2 cone)
-{
-    vec3 through = vec3(1.0);
-    rayQueryEXT again;
-    LT2_RAY_WALK(again, rayQueryInitializeEXT(again, scene, gl_RayFlagsCullOpaqueEXT, wf_ray_mask, origin, 0.0, d, t_max))
+    if (wf_has_glass())
     {
-        vec3 let_through;
-        if (!wf_candidate(again, d, cone, let_through))
-            through *= let_through;
+        rayQueryEXT gq;
+        LT2_RAY_WALK(gq, rayQueryInitializeEXT(gq, scene,
+            gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT, LT2_PATH_MASK_GLASS, origin, 0.0, d, t_max))
+        {
+        }
+        if (rayQueryGetIntersectionTypeEXT(gq, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+            return 2u;
     }
-    return through;
+    return 1u;
 }
 
 #include "scene_records.glsl"
@@ -302,47 +321,54 @@ vec3 wf_path_visible(vec3 origin, vec3 d, float t_max, vec2 cone, uvec3 skip, ui
 {
     bool has_skip = (skip.x != 0u || skip.y != 0u || skip.z != 0u || emitter != 0u);
     uint rflags = has_skip ? gl_RayFlagsNoneEXT : gl_RayFlagsTerminateOnFirstHitEXT;
-    vec3 through = vec3(1.0);
     float t_min = 0.0;
-    rayQueryEXT q;
-    for (uint hop = 0u; hop < 4u; ++hop)
+    float t_end = t_max;
     {
-        LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, rflags, wf_ray_mask, origin, t_min, d, t_max))
+        rayQueryEXT q;
+        for (uint hop = 0u; hop < 4u; ++hop)
         {
-            if (has_skip)
+            LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, rflags, wf_ray_mask, origin, t_min, d, t_max))
             {
-                uint c_cust = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false));
-                uint c_inst = uint(rayQueryGetIntersectionInstanceIdEXT(q, false));
-                if (lt2_walk_skipped(c_cust, skip) ||
-                    (wf_emitter_match(c_inst, emitter) &&
-                     rayQueryGetIntersectionTEXT(q, false) >= t_max - 0.12))
-                    continue;
+                if (has_skip)
+                {
+                    uint c_cust = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false));
+                    uint c_inst = uint(rayQueryGetIntersectionInstanceIdEXT(q, false));
+                    if (lt2_walk_skipped(c_cust, skip) ||
+                        (wf_emitter_match(c_inst, emitter) &&
+                         rayQueryGetIntersectionTEXT(q, false) >= t_max - 0.12))
+                        continue;
+                }
+                uint glass;
+                if (wf_blocks(q, d, glass))
+                    rayQueryConfirmIntersectionEXT(q);
             }
-            vec3 let_through;
-            if (wf_candidate(q, d, vec2(0.0), let_through))
-                rayQueryConfirmIntersectionEXT(q);
-            else
-                through *= let_through;
-        }
-        if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
-            return through;
-        if (!has_skip)
+            if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+                break;
+            if (!has_skip)
+                return vec3(0.0);
+            uint h_cust = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true));
+            uint h_inst = uint(rayQueryGetIntersectionInstanceIdEXT(q, true));
+            float t_hit = rayQueryGetIntersectionTEXT(q, true);
+            if (lt2_walk_skipped(h_cust, skip))
+            {
+                t_min = t_hit + max(0.002, t_hit * 1.0e-4);
+                if (!(t_min < t_max))
+                    break;
+                continue;
+            }
+            if (wf_emitter_match(h_inst, emitter))
+            {
+                if (t_hit >= t_max - 0.12)
+                {
+                    t_end = t_hit;
+                    break;
+                }
+                return vec3(0.0);
+            }
             return vec3(0.0);
-        uint h_cust = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true));
-        uint h_inst = uint(rayQueryGetIntersectionInstanceIdEXT(q, true));
-        float t_hit = rayQueryGetIntersectionTEXT(q, true);
-        if (lt2_walk_skipped(h_cust, skip))
-        {
-            t_min = t_hit + max(0.002, t_hit * 1.0e-4);
-            if (!(t_min < t_max))
-                return through;
-            continue;
         }
-        if (wf_emitter_match(h_inst, emitter))
-            return (t_hit >= t_max - 0.12) ? through : vec3(0.0);
-        return vec3(0.0);
     }
-    return through;
+    return wf_transmission(origin, d, t_end, vec2(0.0));
 }
 #endif
 

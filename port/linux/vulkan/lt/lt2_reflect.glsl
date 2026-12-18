@@ -128,7 +128,7 @@ vec4 lt2_reflect_debug(vec3 colour, vec3 specular)
 // (lt/e1.frag's and lt/indirect.glsl's instance masks: xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_* as the instances'
 // masks) a reflection's rays from the world's pixels meet everything but the first-person weapon (the viewer's own
 // body too: a mirror shows the player); from the weapon's pixels, which start inside that body, not the body
-#define LT2_MASK_REFLECTIONS 0x1Bu
+#define LT2_MASK_REFLECTIONS 0x9Bu
 #define LT2_MASK_AO 0x13u
 #ifndef LT2_PATH_MASK_PLAYER
 #define LT2_PATH_MASK_PLAYER 0x08u

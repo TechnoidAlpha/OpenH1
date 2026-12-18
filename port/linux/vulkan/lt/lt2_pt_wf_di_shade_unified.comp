@@ -192,14 +192,12 @@ void main()
                         vec3 n_vn[2];
                         uvec3 n_sn[2];
                         uvec2 n_res[2];
-                        // Wave 27: Converged static world pixels (M0 >= 12) run 1-tap unbiased Bitterli pairwise MIS
-                        // (LDS tap on even parity, wider [2.5..9.0] px tap on odd parity or if Tap 0 missed) to halve
-                        // spatial GGX/lamp re-evaluations on lamp-dense interiors without introducing tile seams.
-                        bool converged_1tap = (v.owner == 0u && M0 >= 12u);
-                        bool prefer_tap1 = converged_1tap && (((own.seed.x ^ uint(pixel.x + pixel.y)) & 1u) != 0u);
+                        // Full 2-tap unbiased Bitterli pairwise MIS (0-cycle LDS Tap 0 + wider [2.5..9.0] px
+                        // LDS-first/VRAM Tap 1) — eliminates the 2-frame checkerboard spatial-reuse pumping
+                        // and missing Tap-0 fallback that caused crawling walls on c40's ribbed corridors,
+                        // while preserving Wave 27's 10-VGPR neighbor-state shrink.
 
                         // Tap 0: 0-cycle in-tile LDS neighbor ([-3..3], zero VRAM scatter).
-                        if (!prefer_tap1)
                         {
                             uint rbits = wf_next(h);
                             int dx = int(rbits & 7u) - 3;
@@ -233,8 +231,6 @@ void main()
                         }
 
                         // Tap 1: wider radius [2.5..9.0] px (LDS-first when in-tile, VRAM fallback for zero tile seams).
-                        bool want_tap1 = !converged_1tap || prefer_tap1 || (n_valid == 0);
-                        if (want_tap1)
                         {
                             float angle = wf_random(h) * (2.0 * LT2_BAKE_PI);
                             float radius = 2.5 + 6.5 * sqrt(wf_random(h));

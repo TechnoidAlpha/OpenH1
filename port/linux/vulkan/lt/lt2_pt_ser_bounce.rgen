@@ -146,7 +146,7 @@ vec3 wf_path_glow(vec3 origin, vec3 d, float t_max, vec2 cone, float nearest_gla
             vec3 emission = pow(glow_run(draw, st, dx, dy), vec3(2.2)) * lt2_material_emission_scale(material) * 1.35;
             if (any(greaterThan(emission, vec3(0.0))))
             {
-                if (nearest_glass <= ct)
+                if (wf_has_glass())
                 {
                     pend_em += emission;
                     pend_t = max(pend_t, ct);
@@ -540,9 +540,7 @@ void main()
             b1_hit_p = origin + dir * hit_t;
             float nearest_glass = payload.nearest_glass;
 
-            vec3 h_through = vec3(1.0);
-            if (nearest_glass <= hit_t)
-                h_through = wf_transmission(origin, dir, hit_t, cone);
+            vec3 h_through = wf_has_glass() ? wf_transmission(origin, dir, hit_t, cone) : vec3(1.0);
 
             vec3 rgb = vec3(0.0);
             bool keep_glow = !spec_capture || ((packed_flags & WF_RAY_FLAG_FIRST_PERSON) == 0u && cone.y < 0.28 * 0.28);
@@ -827,8 +825,7 @@ void main()
 
                     bool hit2 = !hitObjectIsMissNV(hObj2);
                     float hit2_t = hit2 ? hitObjectGetRayTMaxNV(hObj2) : LT2_BAKE_REACH;
-                    float nearest_glass2 = payload.nearest_glass;
-                    vec3 h2_through = ((!hit2 || !(b2_sharc_only && !b2_sharc_acc)) && nearest_glass2 <= hit2_t)
+                    vec3 h2_through = ((!hit2 || !(b2_sharc_only && !b2_sharc_acc)) && wf_has_glass())
                         ? wf_transmission(b2_origin, b2_dir, hit2_t, b2_cone) : vec3(1.0);
                     float cap2 = playable ? (b2_glossy ? 10.0 : 6.0) : 24.0;
 

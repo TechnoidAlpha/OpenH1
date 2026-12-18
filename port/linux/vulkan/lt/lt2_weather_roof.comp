@@ -24,9 +24,11 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
-// Structure (1) | Objects (2) | Shadowless (16 = 0x10) so overhangs/bridges/doors/scenery roofs
-// block precipitation; omits first-person weapon (4) and local player shadow body (8).
-#define LT2_MASK_WEATHER_ROOF 0x13u
+// Structure (1) | Objects (2) | Shadowless/Breakable-glass (16 = 0x10) | Separated BSP glass/water (128 = 0x80)
+// so overhangs/bridges/doors/scenery roofs/glass skylights/water block precipitation;
+// omits first-person weapon (4) and local player shadow body (8).
+// (In Hybrid LT2, 0x80 is moving objects which already carry 0x02, so 0x93u is identical in both modes.)
+#define LT2_MASK_WEATHER_ROOF 0x93u
 
 float weather_trace_roof_z(vec3 origin, vec3 dir, float t_max, out bool hit_any)
 {

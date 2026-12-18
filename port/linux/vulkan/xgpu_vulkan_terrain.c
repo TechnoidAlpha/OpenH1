@@ -2510,10 +2510,13 @@ static int clutter_emit_grass_tuft_hero(struct clutter_builder *cb,
 				float ox = tx[0] * dr_x + ty[0] * dr_y;
 				float oy = tx[1] * dr_x + ty[1] * dr_y;
 				float oz = tx[2] * dr_x + ty[2] * dr_y;
-				float sx = tx[0] * rt_x + ty[0] * rt_y;
-				float sy = tx[1] * rt_x + ty[1] * rt_y;
-				float sz = tx[2] * rt_x + ty[2] * rt_y;
-				float sv[3] = { sx, sy, sz };
+				float lat_x = rt_x + dr_x * twist * t;
+				float lat_y = rt_y + dr_y * twist * t;
+				float lat_s = (side < -0.5f) ? -1.0f : 1.0f;
+				float sx = (tx[0] * lat_x + ty[0] * lat_y) * lat_s;
+				float sy = (tx[1] * lat_x + ty[1] * lat_y) * lat_s;
+				float sz = (tx[2] * lat_x + ty[2] * lat_y) * lat_s;
+				float slen = sqrtf(sx * sx + sy * sy + sz * sz);
 
 				nw[0] = up[0] * (0.48f + 0.40f * t) + ox * (0.52f - 0.26f * t);
 				nw[1] = up[1] * (0.48f + 0.40f * t) + oy * (0.52f - 0.26f * t);
@@ -2521,7 +2524,10 @@ static int clutter_emit_grass_tuft_hero(struct clutter_builder *cb,
 				nlen = sqrtf(nw[0] * nw[0] + nw[1] * nw[1] + nw[2] * nw[2]);
 				if (nlen > 1.0e-8f) { nw[0] /= nlen; nw[1] /= nlen; nw[2] /= nlen; }
 				else { nw[0] = up[0]; nw[1] = up[1]; nw[2] = up[2]; }
-				terrain_ortho_tangent(nw, sv, tw);
+				/* Encode outward lateral blade-width axis in tangent for distance-compensated
+				 * anti-dropout width preservation in lt2_clutter_draw.vert (side = -1 left, +1 right). */
+				if (slen > 1.0e-8f) { tw[0] = sx / slen; tw[1] = sy / slen; tw[2] = sz / slen; }
+				else { tw[0] = tx[0]; tw[1] = tx[1]; tw[2] = tx[2]; }
 			}
 
 			a = &cb->attr[base_v + k];
@@ -2589,6 +2595,7 @@ static int clutter_emit_straw(struct clutter_builder *cb,
 	for (k = 0u; k < 4u; k++)
 	{
 		struct xgpu_terrain_rt_vertex *a;
+		float lat_s = (k & 1u) ? 1.0f : -1.0f;
 		cb->pos[(base_v + k) * 3u + 0u] = origin[0] + tx[0] * pts[k][0] + ty[0] * pts[k][1] + up[0] * pts[k][2];
 		cb->pos[(base_v + k) * 3u + 1u] = origin[1] + tx[1] * pts[k][0] + ty[1] * pts[k][1] + up[1] * pts[k][2];
 		cb->pos[(base_v + k) * 3u + 2u] = origin[2] + tx[2] * pts[k][0] + ty[2] * pts[k][1] + up[2] * pts[k][2];
@@ -2597,7 +2604,7 @@ static int clutter_emit_straw(struct clutter_builder *cb,
 		a->uv[0] = k < 2u ? 0.40f : 0.90f;
 		a->uv[1] = 1.0f;
 		a->normal = terrain_encode_oct16(up[0], up[1], up[2]);
-		a->tangent = terrain_encode_oct16(tx[0], tx[1], tx[2]);
+		a->tangent = terrain_encode_oct16(ty[0] * lat_s, ty[1] * lat_s, ty[2] * lat_s);
 		a->lightmap_uv = lm_uv;
 		a->flags = flg;
 	}
@@ -2678,7 +2685,15 @@ static int clutter_emit_seed_stalk(struct clutter_builder *cb,
 		nlen = sqrtf(nw[0] * nw[0] + nw[1] * nw[1] + nw[2] * nw[2]);
 		if (nlen > 1.0e-8f) { nw[0] /= nlen; nw[1] /= nlen; nw[2] /= nlen; }
 		else { nw[0] = up[0]; nw[1] = up[1]; nw[2] = up[2]; }
-		terrain_ortho_tangent(nw, tx, tw);
+		{
+			float lat_s = (side < -0.5f) ? -1.0f : 1.0f;
+			float sx = (tx[0] * rt_x + ty[0] * rt_y) * lat_s;
+			float sy = (tx[1] * rt_x + ty[1] * rt_y) * lat_s;
+			float sz = (tx[2] * rt_x + ty[2] * rt_y) * lat_s;
+			float slen = sqrtf(sx * sx + sy * sy + sz * sz);
+			if (slen > 1.0e-8f) { tw[0] = sx / slen; tw[1] = sy / slen; tw[2] = sz / slen; }
+			else { tw[0] = tx[0]; tw[1] = tx[1]; tw[2] = tx[2]; }
+		}
 
 		a = &cb->attr[base_v + k];
 		a->uv[0] = t;
@@ -4398,7 +4413,7 @@ static int terrain_emit_grass_cell(const struct terrain_grid_state *gs,
 	float border_dry, soil_arid, straw_w, dry_scale;
 	float roll, r_sz, r_pal, r_luma, r_type, yaw, grass_p;
 	float interior, border_p, meadow_p, edge_f, clump_h, base_scale, scale;
-	uint32_t cell_h, h2, h3, proto_id, tier;
+	uint32_t cell_h, h2, h3, proto_id, tier, lod_q;
 	int is_collar_skirt = 0, patch_dry_valid = 0;
 	float pos[3];
 
@@ -4564,9 +4579,10 @@ static int terrain_emit_grass_cell(const struct terrain_grid_state *gs,
 	pos[0] = px; pos[1] = py; pos[2] = pz;
 
 	tier = is_coarse ? XGPU_TERRAIN_CLUTTER_TIER_COARSE_GRASS : XGPU_TERRAIN_CLUTTER_TIER_FINE_GRASS;
+	lod_q = (terrain_hash_u32(jh ^ 0x517cc1b7u) >> 26u) & 63u;
 	terrain_build_rigid_xform(pos, gt->fn, yaw, scale, inst->xform);
 	inst->packed_tint = terrain_compute_grass_tint(soil_lin, biome, proto_id, straw_w, r_pal, r_luma);
-	inst->proto_flags = proto_id | (tier << 8u);
+	inst->proto_flags = proto_id | (tier << 8u) | (lod_q << 10u);
 	inst->pad[0] = (uint32_t)gt->cluster + 1u;
 	inst->pad[1] = 0u;
 	return 1;
@@ -5915,6 +5931,24 @@ _Static_assert(sizeof(struct clutter_mode2_ubo) == 55u * 16u, "clutter_mode2_ubo
 #define CLUTTER_M2_CULL_FLAG_SKY_CULLED (1u << 1u)
 #define CLUTTER_M2_CULL_FLAG_DEPTH_OCCL (1u << 2u)
 
+/* Select GPU-tier-aware outer grass scatter/fade radii (discrete RT GPUs extend Tier 0
+ * coarse grass smoothly out to 27.5 wu / ~84m scatter and 25.5 wu / ~78m fade via two-band
+ * world-locked stochastic thinning, while integrated/mobile GPUs stay at the conservative 23/21 wu). */
+static void clutter_gpu_tier_radii(float *out_outer_scatter, float *out_outer_zero, float *out_mid_zero)
+{
+	struct xgpu_vulkan_capabilities caps;
+	int discrete;
+
+	xgpu_vulkan_capabilities(&caps);
+	discrete = (caps.pt_recommended != 0);
+	if (out_outer_scatter)
+		*out_outer_scatter = discrete ? 27.50f : XGPU_TERRAIN_CLUTTER_R_OUTER_SCATTER;
+	if (out_outer_zero)
+		*out_outer_zero = discrete ? 25.50f : XGPU_TERRAIN_CLUTTER_R_OUTER_ZERO;
+	if (out_mid_zero)
+		*out_mid_zero = discrete ? 20.00f : XGPU_TERRAIN_CLUTTER_R_OUTER_ZERO;
+}
+
 /* Query live camera BSP PVS visibility for clutter.
  * Returns 1 if clutter may be visible (including all conservative fallbacks when PVS is
  * unavailable/invalid/outside BSP), or 0 when PVS proves zero clutter can be seen from eye. */
@@ -6661,6 +6695,12 @@ int xgpu_vulkan_terrain_clutter_draw_mode2(const struct xgpu_terrain_clutter_mod
 	u->fade_params[3] = off_y;
 	u->trail_meta[0] = xgpu_vulkan_rt_clutter_trail_word();
 	u->trail_meta[1] = motion_valid ? 1u : 0u;
+	{
+		float r_outer_zero, r_mid_zero;
+		clutter_gpu_tier_radii(NULL, &r_outer_zero, &r_mid_zero);
+		u->trail_meta[2] = terrain_f32_bits(r_outer_zero);
+		u->trail_meta[3] = terrain_f32_bits(r_mid_zero);
+	}
 
 	for (p = 0u; p < XGPU_TERRAIN_CLUTTER_PROTO_COUNT; p++)
 	{
@@ -7522,7 +7562,7 @@ static void clutter_gpu_proto_budgets(uint32_t biome,
 	uint32_t out_first[XGPU_TERRAIN_CLUTTER_PROTO_COUNT],
 	uint32_t out_cap[XGPU_TERRAIN_CLUTTER_PROTO_COUNT])
 {
-	static const uint32_t caps_desert[12] = { 1450u, 1450u, 1850u, 1450u, 450u, 450u, 273u, 273u, 273u, 273u, 0u, 0u };
+	static const uint32_t caps_desert[12] = { 1550u, 1550u, 2100u, 1550u, 421u, 421u, 150u, 150u, 150u, 150u, 0u, 0u };
 	static const uint32_t caps_beach[12]  = { 1700u, 1700u, 1700u, 1700u, 680u, 680u, 0u, 0u, 0u, 0u, 16u, 16u };
 	static const uint32_t caps_forest[12] = { 1600u, 1600u, 1600u, 1600u, 640u, 640u, 128u, 128u, 128u, 128u, 0u, 0u };
 	static const uint32_t caps_scree[12]  = { 0u, 0u, 0u, 0u, 0u, 0u, 2048u, 2048u, 2048u, 2048u, 0u, 0u };
@@ -7563,7 +7603,7 @@ int xgpu_vulkan_terrain_gpu_scatter_step(const struct xgpu_terrain_clutter_gpu_s
 	uint32_t proto_cap[XGPU_TERRAIN_CLUTTER_PROTO_COUNT];
 	uint32_t biome, p, r, near_count = 0u, trail_count = 0u;
 	int has_grass, has_outer_scree, need_scatter = 0, need_trails = 0, uploaded_static = 0;
-	float stone_step, inv_stone_step;
+	float stone_step, inv_stone_step, r_outer_scatter;
 
 	if (out_scattered)
 		*out_scattered = 0;
@@ -7647,10 +7687,11 @@ int xgpu_vulkan_terrain_gpu_scatter_step(const struct xgpu_terrain_clutter_gpu_s
 	u->eye_step[2] = params->eye[2];
 	u->eye_step[3] = stone_step;
 
+	clutter_gpu_tier_radii(&r_outer_scatter, NULL, NULL);
 	u->grid_origin[0] = gs->grid_min_x;
 	u->grid_origin[1] = gs->grid_min_y;
 	u->grid_origin[2] = gs->grid_inv_cell_sz;
-	u->grid_origin[3] = 0.0f;
+	u->grid_origin[3] = r_outer_scatter;
 
 	u->grid_dims[0] = gs->grid_w;
 	u->grid_dims[1] = gs->grid_h;
@@ -7675,7 +7716,7 @@ int xgpu_vulkan_terrain_gpu_scatter_step(const struct xgpu_terrain_clutter_gpu_s
 		{
 			float dx = gs->rocks[r].cx - params->eye[0];
 			float dy = gs->rocks[r].cy - params->eye[1];
-			float reach = XGPU_TERRAIN_CLUTTER_R_OUTER_SCATTER + gs->rocks[r].radius + 2.4f;
+			float reach = r_outer_scatter + gs->rocks[r].radius + 2.4f;
 			if (fabsf(dx) <= reach && fabsf(dy) <= reach)
 			{
 				u->near_rocks[near_count][0] = gs->rocks[r].cx;
@@ -7833,13 +7874,13 @@ int xgpu_vulkan_terrain_gpu_scatter_step(const struct xgpu_terrain_clutter_gpu_s
 				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 		}
 
-		/* Phase 3: Outer Annulus Coarse Grass (checkerboard ((gx^gy)&1)==0, R_INNER < d <= R_OUTER) */
+		/* Phase 3: Outer Annulus Coarse Grass (checkerboard ((gx^gy)&1)==0, R_INNER < d <= r_outer_scatter) */
 		if (has_grass)
 		{
-			int32_t gx_min = (int32_t)floorf((params->eye[0] - XGPU_TERRAIN_CLUTTER_R_OUTER_SCATTER) * INV_STEP) - 2;
-			int32_t gx_max = (int32_t)floorf((params->eye[0] + XGPU_TERRAIN_CLUTTER_R_OUTER_SCATTER) * INV_STEP) + 2;
-			int32_t gy0 = (int32_t)floorf((params->eye[1] - XGPU_TERRAIN_CLUTTER_R_OUTER_SCATTER) * INV_STEP) - 1;
-			int32_t gy1 = (int32_t)floorf((params->eye[1] + XGPU_TERRAIN_CLUTTER_R_OUTER_SCATTER) * INV_STEP) + 1;
+			int32_t gx_min = (int32_t)floorf((params->eye[0] - r_outer_scatter) * INV_STEP) - 2;
+			int32_t gx_max = (int32_t)floorf((params->eye[0] + r_outer_scatter) * INV_STEP) + 2;
+			int32_t gy0 = (int32_t)floorf((params->eye[1] - r_outer_scatter) * INV_STEP) - 1;
+			int32_t gy1 = (int32_t)floorf((params->eye[1] + r_outer_scatter) * INV_STEP) + 1;
 			int32_t gx0 = gx_min - 1;
 			uint32_t cx = (uint32_t)((gx_max - gx0) / 2 + 2);
 			uint32_t cy = (uint32_t)(gy1 - gy0 + 1);
