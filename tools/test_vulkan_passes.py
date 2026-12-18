@@ -281,9 +281,10 @@ def test_contact_shadows_skip_the_first_person_weapon(tmp_path):
     assert "draw.textures[2].kind = XGPU_VULKAN_IMAGE_2D_STENCIL;" in contact
     assert "xgpu_vulkan_image_copy_stencil(target->image, copy)" in \
         body(stream, "static struct xgpu_vulkan_image *target_stencil_sampled(")
-    core = (ROOT / "port/linux/vulkan/xgpu_vulkan.c").read_text()
-    assert "sampled == VIEW_STENCIL ? VK_IMAGE_ASPECT_STENCIL_BIT :" in core
-    assert "view_make(image, VK_IMAGE_VIEW_TYPE_2D, 0, 1, VIEW_STENCIL)" in body(core, "static int texture_images(")
+    resources = (ROOT / "port/linux/vulkan/xgpu_vulkan_resources.c").read_text()
+    passes = (ROOT / "port/linux/vulkan/xgpu_vulkan_passes.c").read_text()
+    assert "sampled == VIEW_STENCIL ? VK_IMAGE_ASPECT_STENCIL_BIT :" in resources
+    assert "view_make(image, VK_IMAGE_VIEW_TYPE_2D, 0, 1, VIEW_STENCIL)" in body(passes, "static int texture_images(")
 
 
 def _native_cc():

@@ -29,13 +29,20 @@ order (but not the lights' block, which the draws' set names, and not the
 lights' cells' upload put aside before a draw that reads them).
 */
 
-#include "../xgpu_vulkan.c"
+#define XGPU_HDR_REFERENCE
 #include "../xgpu_vulkan_gpu.c"
 #include "../xgpu_vulkan_post.c"
 #include "../xgpu_vulkan_post_shaders.c"
 #include "../xgpu_vulkan_inspect_shader.c"
 #include "../xgpu_vulkan_world_ao.c"
 #include "../xgpu_vulkan_rt.c"
+#include "../xgpu_vulkan.c"
+#include "../xgpu_vulkan_submit.c"
+#include "../xgpu_vulkan_resources.c"
+#include "../xgpu_vulkan_pipeline.c"
+#include "../xgpu_vulkan_passes.c"
+#include "../xgpu_vulkan_swapchain.c"
+#include "../xgpu_vulkan_device.c"
 #include <assert.h>
 #include <stdarg.h>
 #include <unistd.h>
