@@ -29,8 +29,12 @@
 // Extra metadata texels written by lt2_volume_grid.comp on row (LT2_VOLUME_ROWS - 1):
 //   x = 10 : (floor(mod(time, 1024)), fract(time), lit_share, phase_g)
 //   x = 11 : (sky_mean.r, sky_mean.g, sky_mean.b, indoor_only)
+//   x = 12 : (mie_g, strat_ground, inv_scale_h, z_floor)
+//   x = 13 : (rayleigh_tint.r, rayleigh_tint.g, rayleigh_tint.b, aerial_lift)
 #define LT2_VOLUME_MEDIA_META_TEXEL     (LT2_VOLUME_FOG_TEXEL + 8)
 #define LT2_VOLUME_MEDIA_SKY_TEXEL      (LT2_VOLUME_FOG_TEXEL + 9)
+#define LT2_VOLUME_MEDIA_STRATA_TEXEL   (LT2_VOLUME_FOG_TEXEL + 10)
+#define LT2_VOLUME_MEDIA_TINT_TEXEL     (LT2_VOLUME_FOG_TEXEL + 11)
 
 #define PT_MEDIA_FLAG_SUN_1TAP          1u
 #define PT_MEDIA_FLAG_SUN_2TAP          2u
@@ -49,9 +53,15 @@ struct PtMediaDesc
     vec3 pln_col;
     vec3 open_light;
     vec3 sky_mean;
+    vec3 rayleigh_tint;
     float dominant;
     float lit_share;
     float phase_g;
+    float mie_g;
+    float strat_ground;
+    float inv_scale_h;
+    float z_floor;
+    float aerial_lift;
     bool has_atmo;
     bool has_planar;
     bool indoor_only;
@@ -74,6 +84,26 @@ float pt_media_hg_phase(float mu, float g)
 float pt_media_dual_hg(float mu)
 {
     return 0.60 * pt_media_hg_phase(mu, 0.70) + 0.40 * pt_media_hg_phase(mu, -0.15);
+}
+
+// Normalized Rayleigh molecular scattering phase (isotropic mean 1.0, i.e. 4*pi*p_Rayleigh).
+float pt_media_rayleigh_phase(float mu)
+{
+    return 0.75 * (1.0 + mu * mu);
+}
+
+// Energy-conserving Mie + Rayleigh dual-phase scattering for outdoor atmosphere (isotropic mean <= 1.0).
+float pt_media_dual_atmo_phase(float mu, float mie_g, float mie_weight)
+{
+    float p_ray = pt_media_rayleigh_phase(mu);
+    float p_mie = min(pt_media_hg_phase(mu, clamp(mie_g, 0.0, 0.88)), 5.0);
+    return mix(p_ray, p_mie, clamp(mie_weight, 0.0, 1.0));
+}
+
+// Height-stratified outdoor aerosol density (delegates to canonical lt2_volume_read.glsl helper).
+float pt_media_height_strat(float z_world, float strat_ground, float inv_scale_h, float z_floor)
+{
+    return lt2_volume_height_rho(z_world, lt2_volume_strat_make(strat_ground, inv_scale_h, z_floor));
 }
 
 // Energy-conserving single-scattering fog albedo for local emitters (peak <= 1.0).
@@ -175,18 +205,27 @@ bool pt_media_load(out PtMediaDesc md)
     vec3 atm_col = max(texelFetch(lt2_float[LT2_VOLUME_GRID], ivec2(LT2_VOLUME_FOG_TEXEL + 5, last), 0).rgb, vec3(0.0));
     vec3 pln_col = max(texelFetch(lt2_float[LT2_VOLUME_GRID], ivec2(LT2_VOLUME_FOG_TEXEL + 6, last), 0).rgb, vec3(0.0));
     vec4 sky_in = texelFetch(lt2_float[LT2_VOLUME_GRID], ivec2(LT2_VOLUME_MEDIA_SKY_TEXEL, last), 0);
+    vec4 strata = texelFetch(lt2_float[LT2_VOLUME_GRID], ivec2(LT2_VOLUME_MEDIA_STRATA_TEXEL, last), 0);
+    vec4 tint_in = texelFetch(lt2_float[LT2_VOLUME_GRID], ivec2(LT2_VOLUME_MEDIA_TINT_TEXEL, last), 0);
 
     md.fog = Fog(plane, atmo, plan);
     md.atm_col = atm_col;
     md.pln_col = pln_col;
     md.open_light = max(open_dom.rgb, vec3(1.0e-5));
     md.sky_mean = max(sky_in.rgb, vec3(0.0));
+    md.indoor_only = sky_in.w > 0.5;
+    md.rayleigh_tint = (!md.indoor_only && max(tint_in.r, max(tint_in.g, tint_in.b)) > 0.1)
+        ? clamp(tint_in.rgb, vec3(0.65), vec3(1.35)) : vec3(1.0);
     md.dominant = open_dom.w;
     md.lit_share = clamp(meta.z, 0.0, 1.0);
     md.phase_g = clamp(meta.w, -0.9, 0.9);
+    md.mie_g = (strata.x > 0.1) ? clamp(strata.x, 0.15, 0.88) : max(md.phase_g, 0.68);
+    md.strat_ground = md.indoor_only ? 0.0 : clamp(strata.y, 0.0, 2.0);
+    md.inv_scale_h = md.indoor_only ? 0.0 : clamp(strata.z, 0.0, 0.5);
+    md.z_floor = strata.w;
+    md.aerial_lift = md.indoor_only ? 0.0 : clamp(tint_in.w, 0.0, 0.55);
     md.has_atmo = has_atmo;
     md.has_planar = has_planar;
-    md.indoor_only = sky_in.w > 0.5;
     return true;
 }
 
@@ -218,6 +257,11 @@ void pt_media_segment_coverage(PtMediaDesc md, vec3 ro, vec3 rd, float t_hit, bo
             float climb = p1.z - ro.z;
             float elev = smoothstep(0.035, 0.14, climb / max(t_hit, 1.0e-3));
             f_a *= mix(1.0, max(exp(-(climb - 3.0) * 0.085), 0.22), elev);
+        }
+        if (f_a > 0.0 && !md.indoor_only && md.strat_ground > 1.0e-4)
+        {
+            float z_mid = mix(ro.z, p1.z, 0.55);
+            f_a = clamp(f_a * pt_media_height_strat(z_mid, md.strat_ground, md.inv_scale_h, md.z_floor), 0.0, 1.0);
         }
         t_fog_start = clamp(md.fog.atmospheric.x, 0.0, t_hit);
     }
@@ -470,7 +514,7 @@ vec4 pt_media_eval_segment(PtMediaDesc md, vec3 ro, vec3 rd, float t_hit, uint f
     }
     else if (md.lit_share > 0.0)
     {
-        vec3 sky_ratio = md.sky_mean / md.open_light;
+        vec3 sky_ratio = (md.sky_mean / md.open_light) * md.rayleigh_tint;
         int sun_cnt = lt2_sun_count();
         if (sun_cnt > 0 && ((flags & (PT_MEDIA_FLAG_SUN_1TAP | PT_MEDIA_FLAG_SUN_2TAP)) != 0u) &&
             total_cov > 0.004)
@@ -495,10 +539,7 @@ vec4 pt_media_eval_segment(PtMediaDesc md, vec3 ro, vec3 rd, float t_hit, uint f
                 sun_vis /= float(taps);
 
                 float mu = dot(rd, sdir);
-                float g_eff = clamp(md.phase_g, 0.0, 0.72);
-                float hg_first = max(1.0 + 3.0 * g_eff * mu, 0.15);
-                float hg_mie = min(pt_media_hg_phase(mu, max(g_eff, 0.52)), 4.2);
-                float phase_sun = mix(hg_first, hg_mie, 0.32);
+                float phase_sun = pt_media_dual_atmo_phase(mu, md.mie_g, 0.42);
 
                 vec3 sun_ratio = (0.25 * sun_col * phase_sun) / md.open_light;
                 lit_ratio = mix(vec3(1.0), sky_ratio + sun_ratio * sun_vis, md.lit_share);

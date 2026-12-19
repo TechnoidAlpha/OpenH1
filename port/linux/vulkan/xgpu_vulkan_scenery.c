@@ -79,6 +79,35 @@ static int scenery_is_non_bsp_path(const char *folded)
 }
 
 static int scenery_is_terrain_pbr_shader(const char *folded);
+static int scenery_is_ground_vote_shader(const char *folded);
+
+static int scenery_is_sep_char(char c)
+{
+	return c == '\0' || c == '/' || c == '_' || c == ' ' || c == '-' || c == '.';
+}
+
+/* Match whole token delimited by path/word separators (prevents e.g. "ice" matching
+ * "device"/"service" or "ash" matching "flashlight"/"crashtree"). */
+static int scenery_has_token(const char *s, const char *tok)
+{
+	size_t tlen;
+	const char *p;
+
+	if (!s || !tok || !tok[0])
+		return 0;
+	tlen = strlen(tok);
+	p = s;
+	while ((p = strstr(p, tok)) != NULL)
+	{
+		int left_ok = (p == s) || scenery_is_sep_char(p[-1]);
+		int right_ok = scenery_is_sep_char(p[tlen]);
+
+		if (left_ok && right_ok)
+			return 1;
+		p += 1;
+	}
+	return 0;
+}
 
 struct scenery_biome_rule
 {
@@ -164,7 +193,7 @@ uint32_t xgpu_vulkan_scenery_detect_map_biome(const char *const *names, uint32_t
 				if (!scenery_is_non_bsp_path(folded))
 				{
 					bsp_votes[r]++;
-					if (scenery_is_terrain_pbr_shader(folded))
+					if (scenery_is_ground_vote_shader(folded))
 						ground_votes[r]++;
 				}
 				break;
@@ -244,40 +273,114 @@ int xgpu_vulkan_scenery_is_campaign_map(const char *const *names, uint32_t count
 
 static uint32_t scenery_infer_rock_profile(const char *folded)
 {
-	if (strstr(folded, "snow") || strstr(folded, "ice"))
+	if (strstr(folded, "snow") || scenery_has_token(folded, "ice"))
 		return XGPU_SCENERY_ROCK_SNOW;
 	if (strstr(folded, "moss") || strstr(folded, "swamp"))
 		return XGPU_SCENERY_ROCK_FOREST;
-	if (strstr(folded, "a50") || strstr(folded, "desert") || strstr(folded, "sand"))
-		return XGPU_SCENERY_ROCK_DESERT;
+	if (strstr(folded, "volcanic") || strstr(folded, "basalt") || strstr(folded, "lava"))
+		return XGPU_SCENERY_ROCK_VOLCANIC;
 	if (strstr(folded, "beach"))
 		return XGPU_SCENERY_ROCK_BEACH;
-	if (strstr(folded, "volcanic"))
-		return XGPU_SCENERY_ROCK_VOLCANIC;
+	if (strstr(folded, "a50") || strstr(folded, "desert") || strstr(folded, "sand"))
+		return XGPU_SCENERY_ROCK_DESERT;
 	return XGPU_SCENERY_ROCK_FOREST;
 }
 
-static uint32_t scenery_infer_terrain_profile(const char *folded)
+static uint32_t scenery_resolve_rock_archetype(const char *folded, uint32_t map_biome)
 {
-	if (strstr(folded, "snow") || strstr(folded, "ice"))
+	/* Explicit surface-authored rock identity overrides generic map defaults (e.g. mixed/CE maps). */
+	if (strstr(folded, "snow") || scenery_has_token(folded, "ice"))
 		return XGPU_SCENERY_ROCK_SNOW;
+	if (strstr(folded, "moss") || strstr(folded, "swamp"))
+		return XGPU_SCENERY_ROCK_FOREST;
+	if (strstr(folded, "volcanic") || strstr(folded, "basalt") || strstr(folded, "lava"))
+		return XGPU_SCENERY_ROCK_VOLCANIC;
 	if (strstr(folded, "beach"))
 		return XGPU_SCENERY_ROCK_BEACH;
-	if (strstr(folded, "moss") || strstr(folded, "swamp") || strstr(folded, "forest"))
-		return XGPU_SCENERY_ROCK_FOREST;
-	if (strstr(folded, "a50") || strstr(folded, "desert") || strstr(folded, "blood") ||
-		strstr(folded, "sand") || strstr(folded, "dirt"))
-		return XGPU_SCENERY_ROCK_DESERT;
-	if (strstr(folded, "volcanic") || strstr(folded, "ash") || strstr(folded, "lava"))
+	if (map_biome != UINT32_MAX)
+		return map_biome;
+	return scenery_infer_rock_profile(folded);
+}
+
+static uint32_t scenery_infer_path_biome(const char *folded)
+{
+	if (strstr(folded, "levels/b30/"))
+		return XGPU_SCENERY_ROCK_BEACH;
+	if (strstr(folded, "levels/b40/") || strstr(folded, "levels/c40/") || strstr(folded, "sidewinder"))
+		return XGPU_SCENERY_ROCK_SNOW;
+	if (strstr(folded, "levels/d20/"))
 		return XGPU_SCENERY_ROCK_VOLCANIC;
+	if (strstr(folded, "levels/a30/") || strstr(folded, "levels/c10/") || strstr(folded, "beavercreek"))
+		return XGPU_SCENERY_ROCK_FOREST;
+	if (strstr(folded, "levels/a50/") || strstr(folded, "levels/d40/") ||
+		strstr(folded, "bloodgulch") || strstr(folded, "ratrace"))
+		return XGPU_SCENERY_ROCK_DESERT;
 	return XGPU_SCENERY_ROCK_FOREST;
+}
+
+/* Resolve canonical per-surface Terrain physical archetype (0..6) from the shader's own
+ * tag path first, falling back to map_biome only for generic names (e.g. "ground"). */
+static uint32_t scenery_resolve_terrain_archetype(const char *folded, uint32_t map_biome)
+{
+	const char *slash = strrchr(folded, '/');
+	const char *leaf = slash ? (slash + 1) : folded;
+
+	/* 1. Glacial ice floors (sidewinder ice, b40_cliff_ice, b40_cliff_iceb, CE frozen lakes) */
+	if (strstr(leaf, "cliff_ice") != NULL || strcmp(leaf, "sidewinder ice") == 0 ||
+		scenery_has_token(leaf, "ice") || scenery_has_token(leaf, "glacier") ||
+		scenery_has_token(leaf, "frozen"))
+		return XGPU_SCENERY_TERRAIN_GLACIAL_ICE;
+
+	/* 2. Swamp mud & wet riverbeds (c10 swamp_a/b, a30 riverbed, CE mud/marsh/bog) */
+	if (strstr(leaf, "swamp_") != NULL || strstr(leaf, "riverbed") != NULL ||
+		scenery_has_token(leaf, "swamp") || scenery_has_token(leaf, "mud") ||
+		scenery_has_token(leaf, "marsh") || scenery_has_token(leaf, "bog") ||
+		scenery_has_token(leaf, "mire"))
+		return XGPU_SCENERY_TERRAIN_SWAMP_MUD;
+
+	/* 3. Wind-sculpted snow drifts & b40/c40 snow canyon floors (b40_cliff_cmap*) */
+	if (strstr(leaf, "b40_cliff_cmap") != NULL || strstr(leaf, "cliff_snow") != NULL ||
+		scenery_has_token(leaf, "snow") || scenery_has_token(leaf, "frost") ||
+		scenery_has_token(leaf, "tundra"))
+		return XGPU_SCENERY_TERRAIN_SNOW_DRIFT;
+
+	/* 4. Coastal beach sand (b30 beach, CE beach/shore/dune) */
+	if (strstr(leaf, "beach") != NULL || scenery_has_token(leaf, "shore") ||
+		scenery_has_token(leaf, "dune"))
+		return XGPU_SCENERY_TERRAIN_BEACH_SAND;
+
+	/* 5. Volcanic crust & ash (d20_ground*, CE volcanic/lava/basalt/ash) */
+	if (strstr(folded, "levels/d20/") != NULL || strstr(leaf, "volcanic") != NULL ||
+		scenery_has_token(leaf, "basalt") || scenery_has_token(leaf, "lava") ||
+		scenery_has_token(leaf, "ash") || scenery_has_token(leaf, "cinder"))
+		return XGPU_SCENERY_TERRAIN_VOLCANIC_ASH;
+
+	/* 6. Forest loam / moss / meadow turf (c10 moss, CE moss/forest/loam/grass) */
+	if (strstr(leaf, "moss") != NULL || scenery_has_token(leaf, "forest") ||
+		scenery_has_token(leaf, "loam") || scenery_has_token(leaf, "meadow") ||
+		scenery_has_token(leaf, "peat") || scenery_has_token(leaf, "grass"))
+		return XGPU_SCENERY_TERRAIN_FOREST_LOAM;
+
+	/* 7. Desert hardpan / canyon silt (a50, bloodgulch, d40_terrain, CE desert/sand/dirt/clay) */
+	if (strstr(leaf, "a50") != NULL || strstr(leaf, "d40_terrain") != NULL ||
+		strstr(leaf, "blood") != NULL || scenery_has_token(leaf, "desert") ||
+		scenery_has_token(leaf, "canyon") || scenery_has_token(leaf, "sand") ||
+		scenery_has_token(leaf, "dirt") || scenery_has_token(leaf, "clay"))
+		return XGPU_SCENERY_TERRAIN_DESERT_HARDPAN;
+
+	/* 8. Generic ground names (cell01_ground, beavercreek ground, sidewinder ground, etc.):
+	 * inherit map-level ground biome first, then path prefix. */
+	if (map_biome != UINT32_MAX)
+		return map_biome;
+	return scenery_infer_path_biome(folded);
 }
 
 static int scenery_is_terrain_pbr_shader(const char *folded)
 {
-	static const char *const words[] = {
-		"ground", "riverbed", "beach", "swamp_", "cliff_snow",
-		"sidewinder ice", "c10 moss", "a50 cell01_top",
+	static const char *const substr_words[] = {
+		"ground", "riverbed", "beach", "swamp_",
+		"b40_cliff_cmap", "b40_cliff_ice", "sidewinder ice",
+		"c10 moss", "a50 cell01_top", "d40_terrain",
 		"sand", "dirt", "grass", "mud", "soil", "snow",
 	};
 	const char *leaf, *slash;
@@ -291,64 +394,152 @@ static int scenery_is_terrain_pbr_shader(const char *folded)
 	slash = strrchr(folded, '/');
 	leaf = slash ? (slash + 1) : folded;
 	/* Exclude steep/vertical cliff-only shaders and non-terrain utility shaders. */
-	if (strstr(leaf, "b40_cliff_wall") || strstr(leaf, "b40_cliff_cmap") || strstr(leaf, "cliff_ice") ||
+	if (strstr(leaf, "b40_cliff_wall") || strstr(leaf, "b40_cliff_snow") ||
+		strstr(leaf, "icefall") || strstr(leaf, "ladder") ||
 		strstr(leaf, "water") || strstr(leaf, "glass") || strstr(leaf, "metal") ||
 		strstr(leaf, "light") || strstr(leaf, "pipe"))
 		return 0;
-	for (i = 0; i < sizeof(words) / sizeof(words[0]); i++)
+	for (i = 0; i < sizeof(substr_words) / sizeof(substr_words[0]); i++)
 	{
-		if (strstr(leaf, words[i]) != NULL)
+		if (strstr(leaf, substr_words[i]) != NULL)
 			return 1;
 	}
+	/* Token-bounded words for Custom Edition terrain (never match "device", "flashlight", etc.). */
+	if (scenery_has_token(leaf, "ice") || scenery_has_token(leaf, "terrain") ||
+		scenery_has_token(leaf, "moss") || scenery_has_token(leaf, "loam") ||
+		scenery_has_token(leaf, "marsh") || scenery_has_token(leaf, "ash"))
+		return 1;
 	return 0;
 }
 
-static int scenery_is_cliff_shader(const char *folded, int *out_is_ice)
+static int scenery_is_ground_vote_shader(const char *folded)
 {
-	static const char *const walls[] = {
-		"levels/a30/shaders/cliff rock",
-		"levels/a30/shaders/cliff rock fallen",
-		"levels/a30/shaders/cliff rock tiled",
-		"levels/a50/shaders/a50 cliff_inner",
-		"levels/a50/shaders/a50 cliff_innerb",
-		"levels/a50/shaders/a50 cliff_outer",
-		"levels/b30/shaders/cliffs",
-		"levels/b40/shaders/b40_cliff_wall",
-		"levels/b40/shaders/b40_cliff_snow",
-		"levels/b40/shaders/b40_cliff_cmap",
-		"levels/b40/shaders/b40_cliff_cmapb",
-		"levels/b40/shaders/b40_cliff_ice",
-		"levels/b40/shaders/b40_cliff_iceb",
-		"levels/d20/shaders/a50 cliffs_innerb",
-		"levels/d20/shaders/a50 cliffs_innerc",
-		"levels/test/beavercreek/shaders/beavercreek cliffs",
-		"levels/test/bloodgulch/shaders/cap_cliff01b",
-		"levels/test/sidewinder/shaders/sidewinder cliff",
-	};
 	const char *slash, *leaf;
-	size_t i;
 
-	if (out_is_ice)
-		*out_is_ice = 0;
-	if (!folded || strncmp(folded, "levels/", 7) != 0)
+	if (scenery_is_terrain_pbr_shader(folded))
+		return 1;
+	if (!folded || scenery_is_non_bsp_path(folded))
 		return 0;
 	slash = strrchr(folded, '/');
 	leaf = slash ? (slash + 1) : folded;
-	for (i = 0; i < sizeof(walls) / sizeof(walls[0]); i++)
+	/* b40_cliff_snow is half walkable snowbanks / half snow ledges; count it as an outdoor
+	 * ground vote so b40/c40 never lose Tier 1 map-biome detection to shared interior tags. */
+	return strstr(leaf, "cliff_snow") != NULL;
+}
+
+/* Classify vertical/steep canyon & cliff walls and resolve canonical per-surface Cliff archetype:
+ *   0 = COASTAL_SANDSTONE (b30)
+ *   1 = SANDSTONE         (a50, bloodgulch)
+ *   2 = GRANITE_SLATE     (a30, beavercreek)
+ *   3 = SNOW_ROCK         (b40_cliff_wall)
+ *   4 = BASALT            (d20)
+ *   5 = CLIFF_ICE         (sidewinder cliff)
+ *   6 = SNOW_LEDGE        (b40_cliff_snow)
+ * Note: flat walkable canyon floors b40_cliff_cmap* and frozen lakes b40_cliff_ice* are
+ * intentionally routed to XGPU_SCENERY_FAMILY_TERRAIN, not CLIFF. */
+static int scenery_classify_cliff_shader(const char *folded, uint32_t map_biome, uint32_t *out_profile)
+{
+	const char *slash, *leaf;
+	uint32_t prof;
+
+	if (out_profile)
+		*out_profile = 0u;
+	if (!folded || strncmp(folded, "levels/", 7) != 0 || scenery_is_non_bsp_path(folded))
+		return 0;
+	slash = strrchr(folded, '/');
+	leaf = slash ? (slash + 1) : folded;
+
+	/* Retail canonical cliffs with exact per-surface archetypes */
+	if (strcmp(folded, "levels/a30/shaders/cliff rock") == 0 ||
+		strcmp(folded, "levels/a30/shaders/cliff rock fallen") == 0 ||
+		strcmp(folded, "levels/a30/shaders/cliff rock tiled") == 0 ||
+		strcmp(folded, "levels/test/beavercreek/shaders/beavercreek cliffs") == 0)
 	{
-		if (strcmp(folded, walls[i]) == 0)
-		{
-			if (out_is_ice)
-				*out_is_ice = (strstr(leaf, "cliff_ice") != NULL || strcmp(leaf, "sidewinder cliff") == 0);
-			return 1;
-		}
+		if (out_profile)
+			*out_profile = XGPU_SCENERY_CLIFF_GRANITE_SLATE;
+		return 1;
 	}
-	/* Custom Edition fallback: canyon/cliff rock wall shaders under levels/ */
-	if (strstr(leaf, "cliff") != NULL && strstr(leaf, "metal") == NULL &&
-		strstr(leaf, "ladder") == NULL && strstr(leaf, "icefall") == NULL)
+	if (strcmp(folded, "levels/a50/shaders/a50 cliff_inner") == 0 ||
+		strcmp(folded, "levels/a50/shaders/a50 cliff_innerb") == 0 ||
+		strcmp(folded, "levels/a50/shaders/a50 cliff_outer") == 0)
 	{
-		if (out_is_ice)
-			*out_is_ice = (strstr(leaf, "ice") != NULL);
+		/* d20 (Keyes) reuses levels/a50/shaders/a50 cliff_inner in the Flood-corrupted night canyon */
+		if (out_profile)
+			*out_profile = (map_biome == XGPU_SCENERY_ROCK_VOLCANIC)
+				? XGPU_SCENERY_CLIFF_BASALT : XGPU_SCENERY_CLIFF_SANDSTONE;
+		return 1;
+	}
+	if (strcmp(folded, "levels/d20/shaders/a50 cliffs_innerb") == 0 ||
+		strcmp(folded, "levels/d20/shaders/a50 cliffs_innerc") == 0)
+	{
+		if (out_profile)
+			*out_profile = XGPU_SCENERY_CLIFF_BASALT;
+		return 1;
+	}
+	if (strcmp(folded, "levels/test/bloodgulch/shaders/cap_cliff01b") == 0)
+	{
+		if (out_profile)
+			*out_profile = XGPU_SCENERY_CLIFF_SANDSTONE;
+		return 1;
+	}
+	if (strcmp(folded, "levels/b30/shaders/cliffs") == 0)
+	{
+		if (out_profile)
+			*out_profile = XGPU_SCENERY_CLIFF_COASTAL_SANDSTONE;
+		return 1;
+	}
+	if (strcmp(folded, "levels/b40/shaders/b40_cliff_wall") == 0)
+	{
+		if (out_profile)
+			*out_profile = XGPU_SCENERY_CLIFF_SNOW_ROCK;
+		return 1;
+	}
+	if (strcmp(folded, "levels/b40/shaders/b40_cliff_snow") == 0)
+	{
+		if (out_profile)
+			*out_profile = XGPU_SCENERY_CLIFF_SNOW_LEDGE;
+		return 1;
+	}
+	if (strcmp(folded, "levels/test/sidewinder/shaders/sidewinder cliff") == 0)
+	{
+		if (out_profile)
+			*out_profile = XGPU_SCENERY_CLIFF_ICE;
+		return 1;
+	}
+
+	/* Flat walkable b40_cliff_cmap* and frozen lakes b40_cliff_ice* belong to TERRAIN, not CLIFF. */
+	if (strstr(leaf, "b40_cliff_cmap") != NULL || strstr(leaf, "b40_cliff_ice") != NULL)
+		return 0;
+
+	/* Custom Edition fallback: canyon/cliff rock wall shaders under levels/ */
+	if (strstr(leaf, "cliff") != NULL &&
+		strstr(leaf, "metal") == NULL && strstr(leaf, "ladder") == NULL &&
+		strstr(leaf, "icefall") == NULL && strstr(leaf, "water") == NULL &&
+		strstr(leaf, "glass") == NULL && strstr(leaf, "light") == NULL &&
+		strstr(leaf, "pipe") == NULL)
+	{
+		if (scenery_has_token(leaf, "ice") || strstr(leaf, "glacier") != NULL)
+			prof = XGPU_SCENERY_CLIFF_ICE;
+		else if (scenery_has_token(leaf, "snow") || scenery_has_token(leaf, "frost"))
+			prof = XGPU_SCENERY_CLIFF_SNOW_LEDGE;
+		else if (strstr(leaf, "volcanic") != NULL || scenery_has_token(leaf, "basalt") ||
+			scenery_has_token(leaf, "lava"))
+			prof = XGPU_SCENERY_CLIFF_BASALT;
+		else if (strstr(leaf, "granite") != NULL || strstr(leaf, "slate") != NULL ||
+			strstr(leaf, "moss") != NULL || strstr(leaf, "forest") != NULL)
+			prof = XGPU_SCENERY_CLIFF_GRANITE_SLATE;
+		else if (strstr(leaf, "beach") != NULL || strstr(leaf, "coastal") != NULL)
+			prof = XGPU_SCENERY_CLIFF_COASTAL_SANDSTONE;
+		else if (strstr(leaf, "sand") != NULL || strstr(leaf, "desert") != NULL ||
+			strstr(leaf, "canyon") != NULL)
+			prof = XGPU_SCENERY_CLIFF_SANDSTONE;
+		else if (map_biome != UINT32_MAX)
+			prof = map_biome;
+		else
+			prof = scenery_infer_path_biome(folded);
+
+		if (out_profile)
+			*out_profile = prof;
 		return 1;
 	}
 	return 0;
@@ -358,7 +549,7 @@ uint32_t xgpu_vulkan_scenery_classify_shader_ex(const char *name, uint32_t map_b
 	int is_campaign, uint32_t *out_profile)
 {
 	char folded[256];
-	int cliff_ice = 0;
+	uint32_t cliff_prof = 0u;
 
 	if (out_profile)
 		*out_profile = 0u;
@@ -371,7 +562,7 @@ uint32_t xgpu_vulkan_scenery_classify_shader_ex(const char *name, uint32_t map_b
 		if (!scenery_env_enabled("HALO_SCENERY_ROCKS"))
 			return XGPU_SCENERY_FAMILY_NONE;
 		if (out_profile)
-			*out_profile = (map_biome != UINT32_MAX) ? map_biome : scenery_infer_rock_profile(folded);
+			*out_profile = scenery_resolve_rock_archetype(folded, map_biome);
 		return XGPU_SCENERY_FAMILY_ROCK;
 	}
 	{
@@ -826,17 +1017,12 @@ uint32_t xgpu_vulkan_scenery_classify_shader_ex(const char *name, uint32_t map_b
 			*out_profile = XGPU_SCENERY_COV_METAL;
 		return XGPU_SCENERY_FAMILY_COV_SCENERY;
 	}
-	if (scenery_is_cliff_shader(folded, &cliff_ice))
+	if (scenery_classify_cliff_shader(folded, map_biome, &cliff_prof))
 	{
 		if (!scenery_env_enabled("HALO_SCENERY_CLIFFS"))
 			return XGPU_SCENERY_FAMILY_NONE;
 		if (out_profile)
-		{
-			if (cliff_ice)
-				*out_profile = XGPU_SCENERY_CLIFF_ICE;
-			else
-				*out_profile = (map_biome != UINT32_MAX) ? map_biome : scenery_infer_terrain_profile(folded);
-		}
+			*out_profile = cliff_prof;
 		return XGPU_SCENERY_FAMILY_CLIFF;
 	}
 	if (scenery_is_terrain_pbr_shader(folded))
@@ -844,7 +1030,7 @@ uint32_t xgpu_vulkan_scenery_classify_shader_ex(const char *name, uint32_t map_b
 		if (!scenery_env_enabled("HALO_SCENERY_TERRAIN"))
 			return XGPU_SCENERY_FAMILY_NONE;
 		if (out_profile)
-			*out_profile = (map_biome != UINT32_MAX) ? map_biome : scenery_infer_terrain_profile(folded);
+			*out_profile = scenery_resolve_terrain_archetype(folded, map_biome);
 		return XGPU_SCENERY_FAMILY_TERRAIN;
 	}
 	return XGPU_SCENERY_FAMILY_NONE;

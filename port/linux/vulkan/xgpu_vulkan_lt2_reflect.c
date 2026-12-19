@@ -1036,7 +1036,8 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 	{
 		struct xgpu_vulkan_buffer *counts_only = is_glass_kernel ? xgpu_vulkan_lt2_pt_wf_counts() : NULL;
 
-		own[5] = clear_layer | (counts_only ? 2 : 0);
+		own[5] = clear_layer | (counts_only ? 2 : 0) |
+			(is_glass_kernel && !reflect.kept_glass_direct_lights ? 256 : 0);
 		if (counts_only)
 			xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_DIRECT, counts_only);
 	}

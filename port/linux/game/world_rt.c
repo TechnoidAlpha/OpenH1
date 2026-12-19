@@ -99,6 +99,7 @@ struct world_rt_kf_sent
 	float last_t_frac;
 	unsigned int last_flags;
 	float last_pos_offset[3];
+	unsigned char is_camo;
 };
 static unsigned int world_rt_blood_tracks_update(
 	struct world_rt_blood_decal *decals,
@@ -533,6 +534,7 @@ this map, world_rt_material_of) */
 	int facts_valid;
 	struct world_ao_instance_move *moves;
 	struct world_rt_pose *sent_poses, *pose_changes;
+	unsigned char *pose_camo, *sent_pose_camo;
 	long sent_pose_count;
 #ifndef HARNESS_H
 	int gpu_bone_interp;
@@ -3684,17 +3686,25 @@ they were last handed (or new), by key; the last frame's then this one's */
 static void world_rt_poses_send(long pose_count)
 {
 	struct world_rt_pose *swap;
+	unsigned char *camo_swap;
 	long index, last, other, changes = 0;
 
 	if (!world_rt.sent_poses)
 		world_rt.sent_poses = malloc(sizeof(*world_rt.sent_poses) * WORLD_RT_POSES);
 	if (!world_rt.pose_changes)
 		world_rt.pose_changes = malloc(sizeof(*world_rt.pose_changes) * WORLD_RT_POSES);
+	if (!world_rt.sent_pose_camo)
+	{
+		world_rt.sent_pose_camo = malloc(WORLD_RT_POSES);
+		if (world_rt.sent_pose_camo)
+			memset(world_rt.sent_pose_camo, 0, WORLD_RT_POSES);
+	}
 	if (!world_rt.sent_poses || !world_rt.pose_changes)
 		return;
 	for (index = 0; index < pose_count; index++)
 	{
 		struct world_rt_pose const *pose = &world_rt.poses[index];
+		int camo_changed = 0;
 
 		/* (its last: at the same place, as a frame's objects mostly are, else
 		found) */
@@ -3713,7 +3723,11 @@ static void world_rt_poses_send(long pose_count)
 					last = other;
 			}
 		}
-		if (last >= 0 && world_rt.sent_poses[last].mesh == pose->mesh && world_rt.sent_poses[last].owner == pose->owner &&
+		if (last >= 0 && world_rt.sent_pose_camo && world_rt.pose_camo &&
+			world_rt.sent_pose_camo[last] != world_rt.pose_camo[index])
+			camo_changed = 1;
+		if (last >= 0 && !camo_changed && world_rt.sent_poses[last].mesh == pose->mesh &&
+			world_rt.sent_poses[last].owner == pose->owner &&
 			world_rt.sent_poses[last].node_count == pose->node_count &&
 			world_rt_pose_same(world_rt.sent_poses[last].transforms, world_rt.poses[index].transforms, pose->node_count))
 			continue;
@@ -3727,6 +3741,9 @@ static void world_rt_poses_send(long pose_count)
 	swap = world_rt.sent_poses;
 	world_rt.sent_poses = world_rt.poses;
 	world_rt.poses = swap;
+	camo_swap = world_rt.sent_pose_camo;
+	world_rt.sent_pose_camo = world_rt.pose_camo;
+	world_rt.pose_camo = camo_swap;
 	world_rt.sent_pose_count = pose_count;
 }
 
@@ -4331,8 +4348,8 @@ static long world_rt_stable_remap(long raw_count, long static_end)
 			uint32_t h;
 
 			key = ((uint64_t)ns << 62) |
-				((uint64_t)(dup & 0xFFFu) << 50) |
-				((uint64_t)(inst->kind & 0x3Fu) << 44) |
+				((uint64_t)(dup & 0x7FFu) << 51) |
+				((uint64_t)(inst->kind & 0x7Fu) << 44) |
 				((uint64_t)(inst->mesh & 0xFFFu) << 32) |
 				(uint64_t)id_lo;
 			h = world_rt_key_hash(key) & (WORLD_RT_STABLE_HT - 1u);
@@ -4677,7 +4694,10 @@ static void world_rt_node_jobs_worker(void *context, long begin, long end, int w
 						last = other;
 				}
 			}
-			if (last >= 0 && world_rt.sent_poses[last].mesh == pose->mesh &&
+			if (last >= 0 &&
+				(!world_rt.sent_pose_camo || !world_rt.pose_camo ||
+					world_rt.sent_pose_camo[last] == world_rt.pose_camo[pose_idx]) &&
+				world_rt.sent_poses[last].mesh == pose->mesh &&
 				world_rt.sent_poses[last].owner == pose->owner &&
 				world_rt.sent_poses[last].node_count == pose->node_count &&
 				world_rt_pose_same(world_rt.sent_poses[last].transforms, pose->transforms, pose->node_count))
@@ -4754,6 +4774,12 @@ void world_rt_frame(unsigned long frame)
 		world_rt.instances = malloc(sizeof(*world_rt.instances) * WORLD_RT_INSTANCES);
 	if (!world_rt.poses)
 		world_rt.poses = malloc(sizeof(*world_rt.poses) * WORLD_RT_POSES);
+	if (!world_rt.pose_camo)
+	{
+		world_rt.pose_camo = malloc(WORLD_RT_POSES);
+		if (world_rt.pose_camo)
+			memset(world_rt.pose_camo, 0, WORLD_RT_POSES);
+	}
 	if (!world_rt.objects)
 		world_rt.objects = malloc(sizeof(*world_rt.objects) * WORLD_RT_OBJECTS);
 	if (!world_rt.instance_objects)
@@ -5049,6 +5075,9 @@ void world_rt_frame(unsigned long frame)
 		{
 			struct world_rt_definition *fallback = (struct world_rt_definition *)definition;
 
+			if (kind == WORLD_RT_CAMO)
+				continue;
+
 			if (deferred_nodes)
 			{
 				node_count = world_proxies_source_nodes(object->id, world_rt.frames, WORLD_RT_NODES);
@@ -5107,6 +5136,7 @@ void world_rt_frame(unsigned long frame)
 			if (gpu_interp_on && kf_next_count < WORLD_RT_POSES && definition->node_count <= WORLD_RT_NODES)
 			{
 				unsigned int obj_key = (unsigned int)object->id;
+				unsigned char is_camo = (kind == WORLD_RT_CAMO) ? 1u : 0u;
 				struct world_rt_kf_sent const *prev_kf = NULL;
 				unsigned long tick = 0, last_tick = 0;
 				float t_frac = 1.0f;
@@ -5139,8 +5169,13 @@ void world_rt_frame(unsigned long frame)
 						if (world_rt.kf_sent[search].key == obj_key)
 							prev_kf = &world_rt.kf_sent[search];
 					}
+					/* Force a keyframe upload across WORLD_RT_CAMO <-> opaque transitions
+					so a stationary skinned object (e.g. parked Warthog after driver exits
+					in Stalker) immediately re-skins and builds its opaque BLAS instead of
+					staying stuck at built == 0 and disappearing from VisBuf/TLAS. */
 					if (prev_kf && prev_kf->mesh == definition->meshes[0] &&
-						prev_kf->node_count == (unsigned int)definition->node_count)
+						prev_kf->node_count == (unsigned int)definition->node_count &&
+						prev_kf->is_camo == is_camo)
 					{
 						force_upload = 0;
 						last_tick = prev_kf->tick;
@@ -5197,6 +5232,7 @@ void world_rt_frame(unsigned long frame)
 						next_entry->last_pos_offset[0] = pos_offset[0];
 						next_entry->last_pos_offset[1] = pos_offset[1];
 						next_entry->last_pos_offset[2] = pos_offset[2];
+						next_entry->is_camo = is_camo;
 						continue;
 					}
 					/* GPU bone interpolation declined (ragdoll / framed substep / non-rotation / inactive):
@@ -5234,12 +5270,16 @@ void world_rt_frame(unsigned long frame)
 				pose->key = (unsigned int)object->id;
 				world_rt.inst_node[first_inst] = 0;
 				world_rt.pose_diff_state[pose_count] = 0;
+				if (world_rt.pose_camo)
+					world_rt.pose_camo[pose_count] = (kind == WORLD_RT_CAMO) ? 1u : 0u;
 				pose_count++;
 			}
 			else
 #endif
 			{
 				world_rt_transform(&world_rt.frames[0], instance->transform);
+				if (world_rt.pose_camo)
+					world_rt.pose_camo[pose_count] = (kind == WORLD_RT_CAMO) ? 1u : 0u;
 				world_rt_pose(definition, owner, (unsigned long)object->id, &world_rt.poses[pose_count++]);
 			}
 			instance->pad = (unsigned int)object->id;
@@ -5441,6 +5481,8 @@ void world_rt_frame(unsigned long frame)
 				if (!instance)
 					continue;
 				world_rt_transform(&world_rt.frames[0], instance->transform);
+				if (world_rt.pose_camo)
+					world_rt.pose_camo[pose_count] = 0u;
 				world_rt_pose(definition, owner, owner, &world_rt.poses[pose_count++]);
 #if defined(HALO_GUEST) && !defined(HARNESS_H)
 				if (world_rt.pose_diff_state)

@@ -50,14 +50,32 @@ finishes (lt/fp_weapon_finish.glsl).
 #define XGPU_SCENERY_FAMILY_CHIEF        24u
 #define XGPU_SCENERY_FAMILY_FP_SNIPER    25u
 
-/* Rock biome profiles (matching lt/scenery_rock.glsl) */
-#define XGPU_SCENERY_ROCK_BEACH          0u
-#define XGPU_SCENERY_ROCK_DESERT         1u
-#define XGPU_SCENERY_ROCK_FOREST         2u
-#define XGPU_SCENERY_ROCK_SNOW           3u
-#define XGPU_SCENERY_ROCK_VOLCANIC       4u
-/* Cliff special sub-profile: glacial ice wall (b40_cliff_ice, sidewinder cliff) */
-#define XGPU_SCENERY_CLIFF_ICE           5u
+/* Rock biome profiles (matching lt/scenery_rock.glsl, 0..4 backward-compatible with clutter/terrain) */
+#define XGPU_SCENERY_ROCK_BEACH              0u
+#define XGPU_SCENERY_ROCK_DESERT             1u
+#define XGPU_SCENERY_ROCK_FOREST             2u
+#define XGPU_SCENERY_ROCK_SNOW               3u
+#define XGPU_SCENERY_ROCK_VOLCANIC           4u
+
+/* Canonical per-surface Terrain physical archetypes (family XGPU_SCENERY_FAMILY_TERRAIN = 5u;
+ * 0..4 intentionally alias XGPU_SCENERY_ROCK_* for clutter & surface-sim compatibility). */
+#define XGPU_SCENERY_TERRAIN_BEACH_SAND      XGPU_SCENERY_ROCK_BEACH     /* 0u: wet/dry coastal sand + coastal turf (b30) */
+#define XGPU_SCENERY_TERRAIN_DESERT_HARDPAN  XGPU_SCENERY_ROCK_DESERT    /* 1u: windblown silt, alkali hardpan, straw hills (bloodgulch, a50, d40) */
+#define XGPU_SCENERY_TERRAIN_FOREST_LOAM     XGPU_SCENERY_ROCK_FOREST    /* 2u: organic loam/thatch + mossy turf (a30, beavercreek, c10 moss) */
+#define XGPU_SCENERY_TERRAIN_SNOW_DRIFT      XGPU_SCENERY_ROCK_SNOW      /* 3u: sastrugi powder/crust snow + exposed rock blend (b40, c40, sidewinder) */
+#define XGPU_SCENERY_TERRAIN_VOLCANIC_ASH    XGPU_SCENERY_ROCK_VOLCANIC  /* 4u: fractured basalt crust + matte charcoal ash (d20) */
+#define XGPU_SCENERY_TERRAIN_GLACIAL_ICE     5u                          /* 5u: mirror-crisp clearcoat over parallax fracture veins (sidewinder/b40 ice) */
+#define XGPU_SCENERY_TERRAIN_SWAMP_MUD       6u                          /* 6u: saturated mud, hollow moisture darkening & mirror puddles (c10 swamp, a30 riverbed) */
+
+/* Canonical per-surface Cliff physical archetypes (family XGPU_SCENERY_FAMILY_CLIFF = 7u;
+ * 0..4 alias XGPU_SCENERY_ROCK_*; 5..6 add glacial ice walls & wind-sculpted snow ledges). */
+#define XGPU_SCENERY_CLIFF_COASTAL_SANDSTONE XGPU_SCENERY_ROCK_BEACH     /* 0u: warm salt-weathered coastal sandstone (b30 cliffs) */
+#define XGPU_SCENERY_CLIFF_SANDSTONE         XGPU_SCENERY_ROCK_DESERT    /* 1u: stratified sedimentary desert sandstone (a50, bloodgulch) */
+#define XGPU_SCENERY_CLIFF_GRANITE_SLATE     XGPU_SCENERY_ROCK_FOREST    /* 2u: weathered alpine granite/slate + moss ledges (a30, beavercreek) */
+#define XGPU_SCENERY_CLIFF_SNOW_ROCK         XGPU_SCENERY_ROCK_SNOW      /* 3u: dark fractured alpine cliff rock + snow cap (b40_cliff_wall) */
+#define XGPU_SCENERY_CLIFF_BASALT            XGPU_SCENERY_ROCK_VOLCANIC  /* 4u: fractured dark volcanic basalt (d20 cliffs) */
+#define XGPU_SCENERY_CLIFF_ICE               5u                          /* 5u: glacial blue-ice/snow-ledge cliff (sidewinder cliff) */
+#define XGPU_SCENERY_CLIFF_SNOW_LEDGE        6u                          /* 6u: wind-sculpted snowbank & snow-draped cliff ledges (b40_cliff_snow) */
 
 /* Pistol profiles */
 #define XGPU_SCENERY_PISTOL_SILVER       0u

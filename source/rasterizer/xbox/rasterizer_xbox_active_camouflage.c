@@ -547,7 +547,7 @@ void rasterizer_active_camouflage_draw(
 			(!TEST_FLAG(group->geometry_flags, _rasterizer_geometry_first_person_bit) &&
 				group->object_index != NONE) ? (unsigned long)group->object_index : 0UL);
 
-		if (group->effect.intensity==1.0f)
+		if (group->effect.intensity>=1.0f)
 		{
 			/* fully cloaked: lay down depth only, alpha tested against the base map */
 			rasterizer_set_texture(

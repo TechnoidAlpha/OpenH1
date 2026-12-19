@@ -379,11 +379,18 @@ void chief_pbr_eval(
 
     bool green = chart ? (sd > 0.0) : (id == 76 || id == 6 || id == 10 || id == 14 || id == 19 || id == 65);
 
-    // Pixel footprint in bind-pose mm (matching wear.glsl:22 / suit.glsl:13)
-    float nv_abs = max(0.16, abs(dot(n, view_dir)));
+    // Pixel footprint in bind-pose mwu (1 wu = 3.048 m => 1 mwu = 3.048 mm)
+    // and retail 512-atlas UV texels per pixel from analytical ray differentials.
+    float nv_abs = max(0.20, abs(dot(n, view_dir)));
     float foot = clamp(px * 1000.0 / nv_abs, 0.01, 50.0);
-    float fine = 1.0 - smoothstep(0.15, 0.70, foot);
-    float resolved = 1.0 - smoothstep(0.12, 0.51, foot);
+    float uv_foot = max(length(duv_dx), length(duv_dy)) * 512.0;
+    float fine = 1.0 - smoothstep(0.45, 2.20, foot);
+    float resolved = (uv_foot > 1.0e-5)
+        ? (1.0 - smoothstep(0.35, 1.35, uv_foot))
+        : (1.0 - smoothstep(0.45, 2.00, foot));
+    float meso_resolved = (uv_foot > 1.0e-5)
+        ? (1.0 - smoothstep(0.75, 2.60, uv_foot))
+        : (1.0 - smoothstep(0.90, 3.60, foot));
 
     // Pose-invariant 3D bind-space procedural fields (new.glsl:27-29)
     vec4 grain = (fine > 0.005) ? (chief_cloud3(pos * 3.12) * fine) : vec4(0.0);
@@ -404,9 +411,6 @@ void chief_pbr_eval(
     vec3 slope_b = vec3(0.0);            // bind-space micro-slope
     vec3 slope_w = vec3(0.0);            // world-space tangent slope
 
-    // Mesh-curvature edge exposure proxy (for wear.glsl `edge`)
-    float edge_curv = clamp((1.0 - clamp(dot(fn, flat_n), 0.0, 1.0)) * 8.0, 0.0, 1.0);
-
     // =========================================================================
     // Exact R15 material priority order (new.glsl:46-182)
     // =========================================================================
@@ -422,27 +426,27 @@ void chief_pbr_eval(
     else if (id == 81)
     {
         // Visor graphite gasket
-        albedo = vec3(0.0034, 0.004, 0.0041) * (1.0 + 0.09 * tone);
-        F = vec3(0.016);
-        rough = 0.59 + 0.03 * stain.x;
-        slope_b = 0.011 * grain.yzw;
+        albedo = vec3(0.0090, 0.0096, 0.0110) * (1.0 + 0.12 * tone);
+        F = vec3(0.024);
+        rough = 0.56 + 0.03 * stain.x;
+        slope_b = 0.014 * grain.yzw;
     }
     else if (id == 56 || id == 46 || (id == 35 && !green && pos.z < 28.0))
     {
         // Boot rubber tread & sole
         float rub = smoothstep(-0.42, 0.63, 0.56 * stain.x + 0.36 * fleck.x + 0.18 * dimple.x);
-        albedo = vec3(0.012, 0.012, 0.017) * (1.0 + 0.24 * tone + 0.33 * rub);
-        F = vec3(0.032);
-        rough = 0.61 - 0.114 * rub + 0.05 * dimple.x;
+        albedo = vec3(0.014, 0.014, 0.018) * (1.0 + 0.24 * tone + 0.33 * rub);
+        F = vec3(0.034);
+        rough = 0.60 - 0.114 * rub + 0.05 * dimple.x;
         slope_b = 0.053 * grain.yzw + 0.029 * dimple.yzw;
     }
     else if (id == 77 || id == 78)
     {
         // Rubber trim / elastomer pad
         bool trim = (id == 77);
-        albedo = (trim ? vec3(0.005) : vec3(0.035, 0.027, 0.047)) * (1.0 + 0.43 * tone);
-        F = vec3(trim ? 0.025 : 0.057);
-        rough = (trim ? 0.69 : 0.43) + 0.036 * stain.x;
+        albedo = (trim ? vec3(0.0105, 0.0110, 0.0130) : vec3(0.035, 0.027, 0.047)) * (1.0 + 0.38 * tone);
+        F = vec3(trim ? 0.028 : 0.057);
+        rough = (trim ? 0.64 : 0.43) + 0.036 * stain.x;
         slope_b = 0.018 * grain.yzw + 0.013 * dimple.yzw;
     }
     else if (id == 45 && st.y > 464.0 && pos.z < 479.0)
@@ -460,12 +464,14 @@ void chief_pbr_eval(
         float compression = pow(1.0 - fold, 3.0);
         float rub = smoothstep(0.27, 0.81, upper * (0.28 + 0.63 * fold) + broken + 0.09);
         float wear = smoothstep(0.31, 0.73, 0.32 * fold + 0.33 * along + 0.27 * drag.x + 0.19 * dimple.x);
+        float w_ao = has_synth_pbr ? clamp(baked_orm.r, 0.72, 1.0) : 0.92;
         vec3 hoop = vec3(-sin(a), cos(a), 0.0);
         strand_b = vec3(0.0, 0.0, 1.0) + 0.19 * hoop;
         stretch = 1.27 + 0.12 * rub;
-        albedo = vec3(0.0044, 0.0041, 0.0059) * (1.0 + 0.22 * tone + 0.30 * upper - 0.21 * compression + 0.24 * wear);
-        F = mix(vec3(0.017, 0.016, 0.023), vec3(0.056, 0.050, 0.062), rub) + vec3(0.012, 0.009, 0.019) * wear;
-        rough = 0.545 - 0.148 * rub + 0.041 * stain.x + 0.043 * compression - 0.071 * wear;
+        albedo = vec3(0.0145, 0.0148, 0.0185) * mix(0.84, 1.08, smoothstep(0.78, 0.99, w_ao))
+               * (1.0 + 0.20 * tone + 0.28 * upper - 0.32 * compression + 0.24 * wear);
+        F = mix(vec3(0.026, 0.027, 0.034), vec3(0.062, 0.060, 0.072), rub) + vec3(0.012, 0.010, 0.018) * wear;
+        rough = 0.50 - 0.17 * rub + 0.038 * stain.x + 0.065 * compression - 0.070 * wear;
         slope_b = 0.016 * grain.yzw + 0.013 * fleck.yzw + 0.011 * dimple.yzw + 0.018 * drag.yzw;
 
         // Front laminated 3-crest horizontal folds (centers 442.4, 453.3, 464.2 mm)
@@ -473,12 +479,12 @@ void chief_pbr_eval(
         float face = smoothstep(-16.0, 14.0, pos.x);
         float crown = max(chief_lobe(h + 10.9, 5.36),
                           max(chief_lobe(h, 5.57), chief_lobe(h - 10.9, 5.38)));
-        float gloss = chief_sat(0.105 + 0.62 * crown + 0.11 * stain.x);
-        albedo = mix(albedo, vec3(0.0046, 0.00445, 0.00574) * (0.58 + 0.63 * crown + 0.09 * tone), face);
-        F = mix(F, vec3(0.026, 0.025, 0.029) * (0.82 + 0.41 * gloss), face);
-        rough = mix(rough, 0.538 - 0.202 * gloss + 0.031 * fleck.x, face);
-        slope_b = mix(slope_b, 0.009 * grain.yzw + 0.014 * stain.yzw + 0.007 * dimple.yzw, face);
-        stretch = mix(stretch, 1.21, face);
+        float gloss = chief_sat(0.12 + 0.66 * crown + 0.11 * stain.x);
+        albedo = mix(albedo, vec3(0.0150, 0.0152, 0.0188) * (0.52 + 0.78 * crown + 0.09 * tone), face);
+        F = mix(F, vec3(0.034, 0.034, 0.040) * (0.78 + 0.52 * gloss), face);
+        rough = mix(rough, 0.52 - 0.23 * gloss + 0.028 * fleck.x, face);
+        slope_b = mix(slope_b, 0.010 * grain.yzw + 0.014 * stain.yzw + 0.008 * dimple.yzw, face);
+        stretch = mix(stretch, 1.24, face);
         strand_b = mix(strand_b, vec3(0.0, 0.0, 1.0), face);
     }
     else if (id == 70 || id == 71 || id == 72)
@@ -538,10 +544,12 @@ void chief_pbr_eval(
         float groove = (id == 32) ? chief_lobe(seam, 0.79) : chief_lobe(seam, 0.56);
         float bevel = chief_lobe(seam - 0.96, 0.44);
 
-        // Exact r15/wear.glsl
+        // C1-continuous physical plate-edge & seam-bevel wear driver (zero per-triangle flat_n facets!)
         float contact = (id == 0) ? 0.0 : chief_lobe(sd, 0.47);
-        float rim = chart ? chief_lobe(sd - 0.79, 1.20) : 0.0;
-        float exposed = max(max(edge_curv, rim), 0.65 * bevel);
+        float rim = chart ? chief_lobe(sd - 0.79, 1.15) : 0.0;
+        float lip = chart ? chief_lobe(sd - 0.52, 0.62) : 0.0;
+        float ao_open = has_synth_pbr ? smoothstep(0.48, 0.90, baked_orm.r) : 1.0;
+        float exposed = max(max(0.88 * rim, lip), 0.72 * bevel) * ao_open;
         float side = abs(pos.y);
         float high = 0.0;
         if (id == 0)
@@ -572,12 +580,15 @@ void chief_pbr_eval(
         float patina = chief_cloud3(pos * vec3(0.039, 0.037, 0.046)).x;
         float patchiness = chief_cloud3(pos * 0.151 + vec3(4.31, 5.72, -2.0)).x;
         vec4 abrasion = chief_cloud3(brush * vec3(0.095, 0.88, 1.25));
-        float scallop = 0.32 * fleck.x + 0.28 * dimple.x + 0.24 * grain.x;
-        float chips = scallop + 0.32 * patchiness + 0.25 * stain.x;
-        float impact = smoothstep(0.36, 0.79, patchiness + 0.34 * patina + 0.24 * stain.x);
-        float hot = smoothstep(-0.38, 0.76, patina + 0.47 * stain.x + 0.58 * high);
-        float loss = (0.55 + 0.85 * hot) * max(exposed, 0.53 * chief_lobe(sd - 1.33, 2.72))
-                   + 0.68 * high * impact + 1.15 * chips + 0.10 * high;
+        float micro_chip = (resolved > 0.005)
+            ? (chief_cloud3(pos * 1.45 + vec3(-2.7, 3.4, 1.9)).x * resolved)
+            : 0.0;
+        float scallop = 0.34 * fleck.x + 0.30 * dimple.x + 0.24 * micro_chip + 0.22 * grain.x;
+        float chips = scallop + 0.14 * patchiness + 0.10 * stain.x;
+        float impact = smoothstep(0.42, 0.84, 0.62 * patchiness + 0.32 * fleck.x + 0.22 * patina + 0.16 * stain.x);
+        float hot = smoothstep(-0.32, 0.78, 0.65 * patina + 0.35 * stain.x + 0.60 * high);
+        float loss = (0.58 + 0.78 * hot) * max(exposed, 0.40 * chief_lobe(sd - 1.25, 2.20) * ao_open)
+                   + 0.34 * high * impact + 0.92 * chips + 0.06 * high;
 
         float scrape = 0.0;
         if (chart)
@@ -601,17 +612,17 @@ void chief_pbr_eval(
             scrape += drag * (0.82 + 0.43 * chips);
         }
 
-        float rub = smoothstep(0.43, 1.02, loss + 0.29 * abrasion.x + 0.46 * impact);
-        float scuff = high * impact * smoothstep(-0.49, 0.67, abrasion.x + 0.35 * fleck.x);
-        loss = loss * (1.0 - 0.81 * groove) + 1.48 * scrape + 0.22 * scuff;
-        float primer = smoothstep(1.01, 1.23, loss);
-        float metal = smoothstep(1.25, 1.48, loss);
+        float rub = smoothstep(0.45, 1.04, loss + 0.26 * abrasion.x + 0.38 * impact);
+        float scuff = high * impact * smoothstep(-0.15, 0.72, abrasion.x + 0.32 * fleck.x);
+        loss = loss * (1.0 - 0.81 * groove) + 1.48 * scrape + 0.18 * scuff;
+        float primer = smoothstep(1.06, 1.22, loss);
+        float metal = smoothstep(1.22, 1.40, loss);
 
         vec3 paint = mix(vec3(0.041, 0.063, 0.012), vec3(0.11, 0.139, 0.034),
-                         chief_sat(0.45 + 0.70 * patina + 0.18 * patchiness + 0.29 * tone));
-        paint *= 1.0 - 0.62 * groove - 0.41 * contact + 0.04 * bevel - 0.14 * rub;
-        paint = mix(paint, vec3(0.174, 0.179, 0.084), chief_sat(0.71 * scuff + 0.21 * scrape + 0.12 * rub));
-        albedo = mix(paint, vec3(0.139, 0.119, 0.073), primer);
+                         chief_sat(0.42 + 0.48 * patina + 0.16 * patchiness + 0.26 * tone));
+        paint *= 1.0 - 0.62 * groove - 0.41 * contact + 0.04 * bevel - 0.12 * rub;
+        paint = mix(paint, vec3(0.158, 0.166, 0.078), chief_sat(0.36 * scuff + 0.22 * scrape + 0.08 * rub));
+        albedo = mix(paint, vec3(0.132, 0.113, 0.068), primer);
         albedo = mix(albedo, vec3(0.032, 0.032, 0.029), metal);
         F = mix(vec3(0.052, 0.054, 0.041), vec3(0.38, 0.37, 0.33), metal);
         rough = mix(0.363 + 0.055 * patina + 0.038 * stain.x - 0.108 * rub + 0.12 * groove + 0.13 * scuff + 0.081 * primer,
@@ -681,24 +692,24 @@ void chief_pbr_eval(
         float frame = (1.0 - mask) * rib * (1.0 - smoothstep(146.0, 158.0, st.y));
         float piping = chief_lobe(recess - 0.83, 0.82);
 
-        albedo = mix(vec3(0.0015, 0.0016, 0.0024), vec3(0.00125, 0.0011, 0.0015), mask) * (1.0 + 0.095 * tone);
-        albedo += vec3(0.0008, 0.0008, 0.0018) * frame;
-        F = vec3(0.019, 0.019, 0.022) + frame * vec3(0.012, 0.011, 0.012) - 0.008 * mask;
-        albedo += vec3(0.0016, 0.0017, 0.0022) * frame * (1.0 + piping);
-        rough = 0.55 + 0.13 * mask - 0.14 * frame + 0.035 * stain.x - 0.052 * piping;
-        slope_b = 0.012 * grain.yzw + 0.008 * dimple.yzw;
+        albedo = mix(vec3(0.0080, 0.0085, 0.0108), vec3(0.0052, 0.0054, 0.0068), mask) * (1.0 + 0.12 * tone);
+        albedo += vec3(0.0030, 0.0032, 0.0042) * frame;
+        F = vec3(0.026, 0.027, 0.032) + frame * vec3(0.016, 0.015, 0.018) - 0.010 * mask;
+        albedo += vec3(0.0038, 0.0040, 0.0050) * frame * (1.0 + piping);
+        rough = 0.54 + 0.12 * mask - 0.15 * frame + 0.035 * stain.x - 0.065 * piping;
+        slope_b = 0.015 * grain.yzw + 0.010 * dimple.yzw;
     }
     else if (id == 2 || id == 7 || id == 17 || id == 60 || id == 42 || id == 0)
     {
         // Dark hardware / vent interior / dogleg channel / helmet underside
-        albedo = vec3(0.008, 0.009, 0.012) * (1.0 + 0.12 * tone);
-        F = vec3(0.023);
-        rough = 0.618 + 0.05 * tone;
+        albedo = vec3(0.012, 0.013, 0.016) * (1.0 + 0.14 * tone);
+        F = vec3(0.028);
+        rough = 0.58 + 0.05 * tone;
         slope_b = 0.04 * grain.yzw;
     }
     else
     {
-        // FLEX SUIT CARRIER (exact r15/suit.glsl + directional GGX + collar + joint laminate)
+        // FLEX SUIT CARRIER (two-scale ballistic weave + directional GGX + collar + joint laminate)
         float ay = abs(pos.y);
         float arm = smoothstep(84.0, 103.0, ay);
         float throat = (id == 45) ? (smoothstep(557.0, 579.0, pos.z) * (1.0 - smoothstep(40.0, 57.0, ay))) : 0.0;
@@ -717,35 +728,62 @@ void chief_pbr_eval(
         float compression = joint * (0.5 + 0.5 * cos(0.255 * lift + 0.13 * pos.x));
         float valley = pow(0.5 + 0.5 * cos(bend), 3.0);
 
-        // Micro-braid cord pick & bundle pack (normals already in Track 4 bake when has_synth_pbr)
-        vec2 braid = mat2(0.804, 0.595, -0.595, 0.804) * st * vec2(1.22, 1.18);
+        // Two-scale ballistic diamond-cord + micro-braid weave (normals & cavity AO baked in Track 4
+        // when has_synth_pbr; analytical band-limited fallback when HALO_SURFACE_BAKE_CHIEF=0)
+        const mat2 rot_b = mat2(0.804, 0.595, -0.595, 0.804);
+        vec2 m_rot = rot_b * st;
+        vec2 mp = m_rot * vec2(0.46, 0.44);
+        float c_x = cos(2.0 * CHIEF_PI * mp.x);
+        float c_y = cos(2.0 * CHIEF_PI * mp.y);
+        float meso_crown = 0.5 * (c_x + c_y);
+        float meso_cell = c_x * c_y;
+        float weave_h = clamp(0.5 + 0.38 * meso_crown + 0.12 * meso_cell, 0.0, 1.0);
+
+        vec2 braid = m_rot * vec2(1.22, 1.18);
         float pick = cos(CHIEF_PI * braid.x) * cos(CHIEF_PI * braid.y);
         vec2 bundles = sin(2.0 * CHIEF_PI * braid);
         float pack = mix(bundles.y, bundles.x, 0.5 + 0.47 * pick);
+
+        float weave_ao = has_synth_pbr
+            ? clamp(baked_orm.r, 0.38, 1.0)
+            : mix(0.78, mix(0.56, 1.0, weave_h), meso_resolved);
+        float crown_spec = smoothstep(0.54, 0.96, weave_ao);
 
         vec3 up_b = vec3(0.18, 0.14 * side, 1.0);
         vec3 n_bind = normalize(transpose(rot_w) * n);
         vec3 hoop_b = cross(up_b, n_bind);
         float flank = hip + shoulder;
         strand_b = up_b + 0.22 * hoop_b * side;
-        stretch = mix(1.12, 1.52, coverage) - 0.19 * compression;
+        stretch = mix(1.16, 1.54, coverage) - 0.18 * compression;
 
         // Anti-double-relief: micro-grain/fleck only; do not stack macro fold bumps over joint geometry
-        slope_b = 0.019 * grain.yzw + 0.016 * fleck.yzw;
+        slope_b = 0.020 * grain.yzw + 0.016 * fleck.yzw;
         if (!has_synth_pbr)
-            slope_w += resolved * (0.039 * (T * bundles.x + B * bundles.y));
+        {
+            vec2 s_xy = sin(2.0 * CHIEF_PI * mp);
+            vec2 g_meso_st = transpose(rot_b) * (0.72 * s_xy + 0.28 * vec2(s_xy.x * c_y, c_x * s_xy.y));
+            vec2 g_fine_st = transpose(rot_b) * bundles;
+            vec2 g_st = 0.26 * meso_resolved * g_meso_st + 0.14 * resolved * g_fine_st;
+            slope_w += T * g_st.x + B * g_st.y;
+        }
 
         float seal = 1.0 - smoothstep(0.51, 1.51, -sd);
         float rub = chief_lobe(sd + 2.45, 1.35) * smoothstep(-0.53, 0.64, 0.70 * stain.x + 0.48 * fleck.x + 0.16 * dimple.x);
         float welt = chief_lobe(sd + 0.97, 0.37);
         float taut = chief_sat(0.81 * coverage + 0.14 * flank - 0.38 * compression + 0.31 * rub);
 
-        albedo = vec3(0.0046, 0.0048, 0.0061) * (1.0 + 0.13 * tone + 0.10 * resolved * pick - 0.33 * joint * valley + 0.14 * rub);
-        F = mix(vec3(0.020, 0.021, 0.026), vec3(0.035, 0.034, 0.041), taut);
-        rough = 0.618 - 0.177 * taut + 0.033 * stain.x + 0.07 * joint * valley - 0.073 * rub + 0.018 * resolved * pack;
-        fuzz = 0.12 * (1.0 - coverage);
-        albedo = mix(albedo, vec3(0.0028, 0.0031, 0.004) * (0.64 + 0.60 * welt), seal);
-        rough += 0.089 * seal;
+        // Dark ballistic graphite/black (unmistakably black with clear cord-crown vs valley contrast)
+        float crown_lift = mix(0.68, 1.24, crown_spec);
+        albedo = vec3(0.0155, 0.0165, 0.0195) * crown_lift
+               * (1.0 + 0.14 * tone + 0.14 * resolved * pick - 0.30 * joint * valley + 0.16 * rub);
+        F = mix(vec3(0.024, 0.025, 0.030), vec3(0.048, 0.050, 0.058),
+                clamp(0.45 * taut + 0.55 * crown_spec, 0.0, 1.0));
+        rough = mix(0.58, 0.37, crown_spec) - 0.09 * taut + 0.033 * stain.x
+              + 0.07 * joint * valley - 0.06 * rub + 0.025 * resolved * pack;
+        fuzz = 0.15 * (1.0 - coverage);
+        albedo = mix(albedo, vec3(0.0085, 0.0092, 0.0112) * (0.58 + 0.65 * welt), seal);
+        F = mix(F, vec3(0.022, 0.023, 0.028) * (0.75 + 0.45 * welt), seal);
+        rough = mix(rough, 0.64 - 0.14 * welt, seal);
 
         // Throat collar laminated folds (suit.glsl:52-66; geometric folds supply macro normal)
         if (id == 45 && pos.z > 537.0 && pos.x > 0.0)
@@ -757,11 +795,12 @@ void chief_pbr_eval(
             float collar = smoothstep(4.0, 15.0, pos.x) * (1.0 - smoothstep(39.0, 51.0, ay)) * smoothstep(538.0, 556.0, pos.z);
             float sealEdge = chief_lobe(sd + 1.47, 0.93);
             float gloss = chief_sat(0.36 + 0.38 * lip + 0.30 * sealEdge - 0.41 * pressed + 0.15 * stain.x);
-            albedo = mix(albedo, vec3(0.0047, 0.0045, 0.0055) * (0.72 + 0.48 * lip - 0.36 * pressed + 0.09 * tone), collar);
-            F = mix(F, vec3(0.026, 0.025, 0.029) * (0.82 + 0.41 * gloss), collar);
-            rough = mix(rough, 0.532 - 0.191 * gloss + 0.037 * fleck.x, collar);
-            slope_b = mix(slope_b, 0.008 * grain.yzw + 0.012 * stain.yzw + 0.006 * dimple.yzw, collar);
-            stretch = mix(stretch, 1.21, collar);
+            albedo = mix(albedo, vec3(0.0150, 0.0152, 0.0185) * mix(0.86, 1.06, crown_spec)
+                                 * (0.64 + 0.58 * lip - 0.38 * pressed + 0.09 * tone), collar);
+            F = mix(F, vec3(0.034, 0.034, 0.040) * (0.80 + 0.48 * gloss), collar);
+            rough = mix(rough, 0.52 - 0.21 * gloss + 0.032 * fleck.x, collar);
+            slope_b = mix(slope_b, 0.010 * grain.yzw + 0.012 * stain.yzw + 0.008 * dimple.yzw, collar);
+            stretch = mix(stretch, 1.24, collar);
             strand_b = mix(strand_b, vec3(0.8, 0.01 * pos.y, 1.0), collar);
         }
 
@@ -812,12 +851,13 @@ void chief_pbr_eval(
                 across = vec3(0.11, -0.0058 * side * (ay - 87.0), 1.0);
             }
             flex *= smoothstep(0.89, 3.8, -sd);
-            float gloss = chief_sat(0.105 + 0.62 * crown + 0.11 * stain.x + 0.09 * rub);
-            albedo = mix(albedo, vec3(0.0046, 0.00445, 0.00574) * (0.58 + 0.63 * crown + 0.09 * tone), flex);
-            F = mix(F, vec3(0.026, 0.025, 0.029) * (0.82 + 0.41 * gloss), flex);
-            rough = mix(rough, 0.538 - 0.202 * gloss + 0.031 * fleck.x, flex);
-            slope_b = mix(slope_b, 0.009 * grain.yzw + 0.014 * stain.yzw + 0.007 * dimple.yzw, flex);
-            stretch = mix(stretch, 1.21, flex);
+            float gloss = chief_sat(0.12 + 0.66 * crown + 0.11 * stain.x + 0.09 * rub);
+            albedo = mix(albedo, vec3(0.0150, 0.0152, 0.0188) * mix(0.86, 1.06, crown_spec)
+                                 * (0.52 + 0.76 * crown + 0.09 * tone), flex);
+            F = mix(F, vec3(0.034, 0.034, 0.040) * (0.78 + 0.50 * gloss), flex);
+            rough = mix(rough, 0.52 - 0.22 * gloss + 0.028 * fleck.x, flex);
+            slope_b = mix(slope_b, 0.010 * grain.yzw + 0.014 * stain.yzw + 0.008 * dimple.yzw, flex);
+            stretch = mix(stretch, 1.24, flex);
             strand_b = mix(strand_b, across, flex);
             fuzz *= (1.0 - flex);
         }
@@ -879,9 +919,9 @@ void chief_pbr_eval(
         float seal = edgeMask * smoothstep(-15.0, -7.0, sd);
         float channel = chief_lobe(sd + 1.25, 1.05);
         float bead = chief_lobe(sd + 3.61, 1.23);
-        albedo = mix(albedo, vec3(0.0029, 0.003, 0.0044) * (0.92 + 0.14 * tone - 0.55 * channel + 0.21 * bead), seal);
-        rough = mix(rough, 0.81 - 0.093 * bead + 0.021 * stain.x, seal);
-        F = mix(F, vec3(0.015, 0.016, 0.019) * (0.93 + 0.25 * bead - 0.40 * channel), seal);
+        albedo = mix(albedo, vec3(0.0105, 0.0110, 0.0138) * (0.90 + 0.16 * tone - 0.50 * channel + 0.24 * bead), seal);
+        rough = mix(rough, 0.74 - 0.12 * bead + 0.021 * stain.x, seal);
+        F = mix(F, vec3(0.022, 0.023, 0.028) * (0.92 + 0.30 * bead - 0.40 * channel), seal);
         fuzz *= (1.0 - seal);
         stretch = mix(stretch, 1.0, seal);
         slope_b = mix(slope_b, 0.016 * grain.yzw + 0.008 * dimple.yzw, seal);
@@ -894,12 +934,12 @@ void chief_pbr_eval(
         float ramp = smoothstep(-4.0, 32.0, -pos.x) * smoothstep(443.0, 449.0, pos.z)
                    * (1.0 - smoothstep(472.0, 478.0, pos.z)) * smoothstep(34.6, 41.6, abs(pos.y));
         float roll = max(chief_lobe(a, 4.45), chief_lobe(abs(a) - 10.0, 4.46));
-        albedo = mix(albedo, vec3(0.0046, 0.00445, 0.00574) * (0.58 + 0.63 * roll + 0.09 * tone), ramp);
-        F = mix(F, vec3(0.026, 0.025, 0.029) * (0.83 + 0.33 * roll), ramp);
+        albedo = mix(albedo, vec3(0.0150, 0.0152, 0.0188) * (0.52 + 0.78 * roll + 0.09 * tone), ramp);
+        F = mix(F, vec3(0.034, 0.034, 0.040) * (0.80 + 0.45 * roll), ramp);
         float flank = smoothstep(50.0, 63.0, abs(pos.y));
-        rough = mix(rough, 0.518 - 0.161 * roll + 0.031 * fleck.x + 0.14 * flank, ramp);
-        F *= (1.0 - 0.29 * flank * ramp);
-        slope_b = mix(slope_b, 0.009 * grain.yzw + 0.014 * stain.yzw + 0.007 * dimple.yzw, ramp);
+        rough = mix(rough, 0.50 - 0.19 * roll + 0.028 * fleck.x + 0.12 * flank, ramp);
+        F *= (1.0 - 0.25 * flank * ramp);
+        slope_b = mix(slope_b, 0.010 * grain.yzw + 0.014 * stain.yzw + 0.008 * dimple.yzw, ramp);
     }
 
     // Wrist cuff override (new.glsl:245-250)
@@ -955,9 +995,9 @@ void chief_pbr_eval(
             float gasket = smoothstep(210.0, 212.0, st.y);
             float roll = chief_lobe(st.y - 235.0, 2.1);
             float seam_g = chief_lobe(st.y - 238.1, 0.93) + chief_lobe(st.y - 230.0, 0.88);
-            albedo = mix(albedo, vec3(0.005, 0.006, 0.009) * (1.0 + 0.42 * roll - 0.70 * seam_g + 0.19 * tone), gasket);
-            F = mix(F, vec3(0.026, 0.031, 0.038) * (1.0 + 0.62 * roll - 0.81 * seam_g), gasket);
-            rough = mix(rough, 0.54 - 0.15 * roll + 0.11 * seam_g, gasket);
+            albedo = mix(albedo, vec3(0.0115, 0.0125, 0.0160) * (1.0 + 0.42 * roll - 0.65 * seam_g + 0.19 * tone), gasket);
+            F = mix(F, vec3(0.030, 0.034, 0.042) * (1.0 + 0.55 * roll - 0.75 * seam_g), gasket);
+            rough = mix(rough, 0.52 - 0.16 * roll + 0.11 * seam_g, gasket);
             if (!has_synth_pbr)
                 slope_w += B * (0.18 * roll * (st.y - 235.0) * gasket);
             coatAmount *= (1.0 - gasket);
@@ -1009,11 +1049,14 @@ void chief_pbr_eval(
     vec3 strand_w = rot_w * strand_b;
     chief_fold_brdf(coatAmount, fuzz, stretch, strand_w, view_dir, albedo, n, rough, F, f90);
 
-    // Distant Toksvig roughness floor from Track 4 mip chain (zero specular shimmer at range)
+    // Distant Toksvig roughness floor from Track 4 mip chain (zero specular shimmer at range,
+    // without flattening close-up / portrait satin sheen on waist, joint, and weave crowns).
     if (has_synth_pbr)
     {
-        float dist_w = smoothstep(0.35, 1.8, foot);
-        rough = max(rough, baked_orm.g * (0.94 * dist_w));
+        float dist_w = (uv_foot > 1.0e-5)
+            ? smoothstep(1.10, 3.20, uv_foot)
+            : smoothstep(1.40, 4.50, foot);
+        rough = max(rough, baked_orm.g * (0.92 * dist_w));
     }
 
     out_diffuse = max(albedo, vec3(0.0));

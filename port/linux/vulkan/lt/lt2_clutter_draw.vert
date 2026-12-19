@@ -43,6 +43,7 @@ layout(location = 4) flat out uint v_mat_id;
 layout(location = 5) flat out uint v_pt_flags;
 layout(location = 6) out vec3 v_motion_curr;
 layout(location = 7) out vec3 v_motion_prev;
+layout(location = 8) flat out uvec2 v_ground_meta;
 
 uint clutter_hash_u32(uint x)
 {
@@ -116,6 +117,7 @@ void emit_clipped()
     v_pt_flags = cc.global_meta.w;
     v_motion_curr = vec3(0.0);
     v_motion_prev = vec3(0.0);
+    v_ground_meta = uvec2(0u);
 }
 
 void main()
@@ -264,12 +266,20 @@ void main()
     // Rigid uniform-scale rotation preserves normals under mat3(xform) * lnorm followed by normalize
     vec3 wn = vec3(dot(r0.xyz, lnorm), dot(r1.xyz, lnorm), dot(r2.xyz, lnorm));
     vec3 wnorm = dot(wn, wn) > 1.0e-12 ? normalize(wn) : vec3(0.0, 0.0, 1.0);
+    vec3 inst_up_raw = vec3(r0.z, r1.z, r2.z);
+    vec3 inst_up = (dot(inst_up_raw, inst_up_raw) > 1.0e-12) ? normalize(inst_up_raw) : vec3(0.0, 0.0, 1.0);
+    uint biome = cc.global_meta.z;
 
     vec3 wpos_prev = wpos;
 
     if (is_grass)
     {
         float flex = h * h;
+
+        // Root-to-ground normal grounding: base of every tuft/scrub/fern aligns smoothly with terrain normal
+        float root_n_w = 1.0 - smoothstep(0.0, 0.30, h);
+        if (root_n_w > 0.001)
+            wnorm = normalize(mix(wnorm, inst_up, 0.65 * root_n_w));
 
         // Persistent trail arc-length lateral lean along tire/boot/hover wake direction
         if ((sim_flatten > 1.0e-3 || dot(sim_bend, sim_bend) > 1.0e-6) && h_w > 1.0e-5)
@@ -288,11 +298,19 @@ void main()
             wnorm = normalize(wnorm + vec3(bend_dir * (0.55 * max(bend_len, sim_flatten) * h), 0.35 * sim_flatten * h));
         }
 
+        // Per-archetype wind stiffness: woody desert scrub trembles softly, woodland ferns sway gracefully,
+        // coastal sea-oats lean into ocean breeze (identical wind_amp for current & prev -> exact motion vectors).
+        float arch_wind = 1.0;
+        if (biome == 1u && proto_id == 2u)
+            arch_wind = 0.38;
+        else if (biome == 2u && (proto_id == 2u || proto_id == 4u))
+            arch_wind = 0.68;
+        else if (biome == 0u && proto_id >= 4u)
+            arch_wind = 1.18;
+
         // Subtle organic travelling breeze + blade flutter (strictly rooted at h = 0; damped when flattened).
-        // Evaluate BOTH current-frame (cam_eye_time.w) and previous-frame (fade_params.y) wind displacement
-        // from the identical rooted base position for exact per-blade motion vectors.
         vec3 wpos_base = wpos;
-        float wind_amp = cc.fade_params.x * (1.0 - 0.82 * sim_flatten);
+        float wind_amp = cc.fade_params.x * arch_wind * (1.0 - 0.82 * sim_flatten);
         wpos = apply_grass_wind(wpos_base, inst_pos.xy, h, flex, grow, wind_amp, cc.cam_eye_time.w);
         wpos_prev = (cc.trail_meta.y != 0u)
             ? apply_grass_wind(wpos_base, inst_pos.xy, h, flex, grow, wind_amp, cc.fade_params.y)
@@ -332,14 +350,23 @@ void main()
 
         // Aggregate distant blade normals smoothly toward exact ground surface normal inst_up
         // so thinning 3D blades match the underlying terrain_pbr.glsl grass carpet lighting.
-        vec3 inst_up_raw = vec3(r0.z, r1.z, r2.z);
-        vec3 inst_up = (dot(inst_up_raw, inst_up_raw) > 1.0e-12) ? normalize(inst_up_raw) : vec3(0.0, 0.0, 1.0);
         float norm_agg = smoothstep(6.0, 24.0, cam_d);
         if (norm_agg > 0.001)
             wnorm = normalize(mix(wnorm, inst_up, 0.85 * norm_agg));
     }
+    else
+    {
+        // Root-to-ground normal grounding for stones, cobbles, ice shards, and snow crust ridges
+        float base_n_w = 1.0 - smoothstep(0.0, 0.24, h);
+        if (base_n_w > 0.001)
+        {
+            float blend_k = (biome == 3u && proto_id < 8u) ? 0.72 : 0.42;
+            wnorm = normalize(mix(wnorm, inst_up, blend_k * base_n_w));
+        }
+    }
 
     uint packed_tint = table.words[inst_at + 12u];
+    uint soil_pk = table.words[inst_at + 15u];
     if (packed_tint != 0u && packed_tint != 0xFFFFFFFFu)
     {
         vec4 inst_tint = unpackUnorm4x8(packed_tint);
@@ -378,4 +405,5 @@ void main()
     v_uv = uv;
     v_mat_id = mat_id;
     v_pt_flags = cc.global_meta.w;
+    v_ground_meta = uvec2(soil_pk, proto_id);
 }

@@ -364,202 +364,32 @@ bool rwf_trace_primary(vec3 origin, vec3 d, uint mask, vec2 cone,
 
 #ifdef RWF_GLASS
 
-#define LT2_GLASS_F0 0.04
+#include "lt2_glass_common.glsl"
+
 #define LT2_GLASS_OWN_SCREEN LT2_REFLECT_GLASS_RATIO
 
-vec3 rwf_fast_gamma22(vec3 x)
-{
-    vec3 c = max(x, vec3(0.0));
-    if (any(greaterThan(c, vec3(1.0))))
-        return pow(c, vec3(2.2));
-    // Pure-VALU degree-5 minimax on [0, 1]: 0 SFU ops, max error 0.000317 (0.08/255), exact 0->0 and 1->1.
-    vec3 c2 = c * c;
-    vec3 even = -0.62777650 * c2 + 0.58517456;
-    vec3 odd = 0.21175447 * c2 + 0.83084750;
-    return c2 * (even + c * odd);
-}
-
-vec3 rwf_fast_inv_gamma22(vec3 x)
-{
-    vec3 c = max(x, vec3(0.0));
-    if (any(greaterThan(c, vec3(1.0))))
-        return pow(c, vec3(1.0 / 2.2));
-    // Single-sqrt degree-6 minimax on [0, 1]: 1 SFU op/channel (half of pow), strictly monotonic,
-    // max error 0.001218 (0.31/255), exact 0->0 and 1->1.
-    vec3 s = sqrt(c);
-    vec3 p = -3.03369761 * s + 9.77345848;
-    p = p * s - 12.14253807;
-    p = p * s + 7.37253475;
-    p = p * s - 2.39139104;
-    p = p * s + 1.42163348;
-    return s * p;
-}
-
-vec3 rwf_glass_clamp_rad(vec3 radiance)
-{
-    if (any(isnan(radiance)) || any(isinf(radiance)))
-        return vec3(0.0);
-    radiance = max(radiance, vec3(0.0));
-    float rad_lum = rwf_luminance(radiance);
-    if (rad_lum > 3.0)
-        radiance *= 3.0 / rad_lum;
-    return radiance;
-}
+vec3 rwf_fast_gamma22(vec3 x) { return glass_fast_gamma22(x); }
+vec3 rwf_fast_inv_gamma22(vec3 x) { return glass_fast_inv_gamma22(x); }
+vec3 rwf_glass_clamp_rad(vec3 radiance) { return glass_clamp_rad(radiance); }
 
 float rwf_glass_border_fade_from_zw(uvec2 cw_zw, float glass_dist, float inv_glass_dist)
 {
-    if (cw_zw.x == 0u || lt2_first_person(cw_zw.y))
-        return 1.0;
-    float c_d = uintBitsToFloat(cw_zw.x);
-    if (!(c_d > 0.0))
-        return 1.0;
-    float dz = c_d - glass_dist;
-    float gap = dz * inv_glass_dist;
-    // Fade only truly coplanar 1px frame seams (dz < 0.004 wu), preserving full optical
-    // reflections on close-clearance curved visors (Pilot R4 visor sits +2.52mm = 0.00252 wu
-    // ahead of the pilot's face) and cockpit canopies.
-    float clear_w = max(smoothstep(0.001, 0.012, gap), smoothstep(0.0005, 0.0045, dz));
-    return mix(0.55, 1.0, clear_w);
+    return glass_border_fade_from_zw(cw_zw, glass_dist, inv_glass_dist);
 }
 
 float rwf_glass_border_fade(ivec2 pixel, float glass_dist, ivec4 viewport)
 {
-    if (!(glass_dist > 0.01) || !all(lessThan(viewport.xy, viewport.zw)))
-        return 1.0;
-    ivec2 full_sz = textureSize(lt2_uint[LT2_IMAGE_FULL_INPUTS], 0);
-    if (full_sz.x <= 1 || full_sz.y <= 1)
-        return 1.0;
-    vec2 vp_scale = vec2(full_sz) / max(vec2(viewport.zw - viewport.xy), vec2(1.0));
-    ivec2 g_px = clamp(ivec2((vec2(pixel) + 0.5 - vec2(viewport.xy)) * vp_scale), ivec2(0), full_sz - 1);
-    uvec4 cw = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, g_px);
-    return rwf_glass_border_fade_from_zw(cw.zw, glass_dist, 1.0 / max(glass_dist, 1.0e-3));
+    return glass_border_fade(pixel, glass_dist, viewport);
 }
 
-// Physical thin-shell dielectric optics (optical glass/polycarbonate IOR = 1.52):
-//   - Snell's law refracted cosine & oblique path length:
-//       cos_t = sqrt(max(0.42, 1.0 - (1.0 - NoV^2) / IOR^2)), path_len = 1.0 / cos_t
-//   - Exact unpolarized air-dielectric single-interface Fresnel F1 (softened on frosted
-//     etched cuts glass_alpha > 0 so microfacet slope variance never spikes into dots)
-//   - Exact dual-interface thin-shell multiple-bounce reflectance:
-//       F_thin = F1 + (1 - F1)^2 * F1 * T^2 / (1 - F1^2 * T^2)
-//   - Physical Beer-Lambert oblique path-length attenuation on the refracted scene behind
-//     (whose normal-incidence tint T_0 was already applied by Halo's sgla Pass 1 tint draw):
-//       T_behind = ((1 - F1)^2 / (1 - F1^2 * T^2)) * pow(T_oblique, path_len - 1.0)
-//     Straight-through clear/Forerunner glass (path_len == 1.0) stays crystal clear, while
-//     curved smoked panes (Pilot R4 visor, Pelican/Banshee canopy) naturally deepen in smoke
-//     tint and wrap crisp Fresnel specular around grazing silhouettes.
 void rwf_glass_thin_shell_optics(float ndv, float glass_alpha, out vec3 f_thin, out vec3 t_behind)
 {
-    const float GLASS_IOR = 1.52;
-    const float GLASS_INV_IOR2 = 1.0 / (GLASS_IOR * GLASS_IOR);
-    const vec3 GLASS_SLAB_TINT = vec3(0.68, 0.78, 0.85);
-    const vec3 GLASS_OBLIQUE_TINT = vec3(0.48, 0.625, 0.74);
-
-    float c_i = clamp(ndv, 0.0, 1.0);
-    float cos_t = sqrt(max(0.42, 1.0 - (1.0 - c_i * c_i) * GLASS_INV_IOR2));
-    float path_len = 1.0 / cos_t;
-
-    float rs = (c_i - GLASS_IOR * cos_t) / max(c_i + GLASS_IOR * cos_t, 1.0e-5);
-    float rp = (GLASS_IOR * c_i - cos_t) / max(GLASS_IOR * c_i + cos_t, 1.0e-5);
-    float f1_smooth = clamp(0.5 * (rs * rs + rp * rp), 0.0, 1.0);
-
-    float frost_t = smoothstep(0.015, 0.25, glass_alpha);
-    float om = 1.0 - c_i;
-    float om2 = om * om;
-    float f1_frosted = 0.0426 + (0.68 - 0.0426) * (om2 * om2);
-    float f1 = mix(f1_smooth, min(f1_smooth, f1_frosted), frost_t * 0.65);
-
-    vec3 T_slab = pow(GLASS_SLAB_TINT, vec3(path_len));
-    vec3 T2 = T_slab * T_slab;
-    float om_f1 = 1.0 - f1;
-    vec3 denom = max(vec3(1.0) - (f1 * f1) * T2, vec3(1.0e-4));
-
-    f_thin = clamp(vec3(f1) + ((om_f1 * om_f1 * f1) * T2) / denom, vec3(0.0), vec3(1.0));
-    vec3 extra_atten = pow(GLASS_OBLIQUE_TINT, vec3(max(path_len - 1.0, 0.0) * (1.0 - 0.55 * frost_t)));
-    t_behind = clamp(((om_f1 * om_f1) / denom) * extra_atten, vec3(0.0), vec3(1.0));
+    glass_thin_shell_optics(ndv, glass_alpha, f_thin, t_behind);
 }
 
 vec3 rwf_glass_direct_lights(vec3 p, vec3 n, vec3 view_dir, float glass_alpha, uvec2 range)
 {
-    if (range.y == 0u)
-        return vec3(0.0);
-    float ndv = max(dot(n, view_dir), 1.0e-4);
-    // Toksvig quadrature broadening: keep flat glass panes crisp and glossy (0.048),
-    // while etched/beveled bump cuts broaden into smoother frosted highlights (up to 0.34).
-    float base_alpha = clamp(sqrt(0.048 * 0.048 + glass_alpha * glass_alpha), 0.048, 0.34);
-    float dust_albedo = mix(0.020, 0.14, smoothstep(0.02, 0.24, glass_alpha));
-    vec3 sum_glint = vec3(0.0);
-    vec3 sum_dust = vec3(0.0);
-    uint count = min(range.y, 8u);
-    for (uint i = 0u; i < count; ++i)
-    {
-        uint row = lt2_light_row(range.x + i);
-        // Reject geometry-traced / non-specular lights in 1 texel fetch (16 B) instead of 8 (128 B).
-        uint flags = lt2_light_flags(row);
-        if ((flags & (LT2_LIGHT_FLAG_NO_SPECULAR | LT2_LIGHT_FLAG_STILL | LT2_LIGHT_FLAG_LIGHTMAP |
-            LT2_LIGHT_FLAG_INSTANCES | 4096u)) != 0u ||
-            ((flags & LT2_LIGHT_FLAG_GLOWING) != 0u && (flags & LT2_LIGHT_FLAG_PROJECTILE) == 0u))
-            continue;
-        Lt2Light lt = lt2_light_record(row);
-        int shape = int(lt.axis.w + 0.5);
-        if (shape == LT2_LIGHT_SUN)
-            continue;
-        if (lt.position.w > 0.0)
-        {
-            vec3 dl = p - lt.position.xyz;
-            float max_r = lt.position.w + max(lt.extent.x, 0.0) +
-                (shape == LT2_LIGHT_LINE ? max(lt.extent.z, 0.0) : 0.0);
-            if (dot(dl, dl) >= max_r * max_r)
-                continue;
-        }
-        Lt2LightMore lm = lt2_light_more(row);
-        vec3 q = lt2_light_nearest(lt, p);
-        vec3 e = lt2_light_unshadowed(lt, lm, q, p, n, n);
-        if (!(rwf_luminance(e) > 1.0e-5))
-            continue;
-        vec3 to_l = q - p;
-        float d2 = dot(to_l, to_l);
-        if (!(d2 > 1.0e-8))
-            continue;
-        float inv_d = inversesqrt(d2);
-        vec3 L = to_l * inv_d;
-        float ndl = max(dot(n, L), 1.0e-4);
-        float d = d2 * inv_d;
-        float alpha_eff = clamp(base_alpha + max(lt.extent.x, 0.0) / (2.0 * d + 0.25), 0.048, 0.55);
-        vec3 H_sum = view_dir + L;
-        float h2 = dot(H_sum, H_sum);
-        vec3 H = h2 > 1.0e-12 ? (H_sum * inversesqrt(h2)) : n;
-        float ndh = max(dot(n, H), 0.0);
-        float vdh = clamp(dot(view_dir, H), 0.0, 1.0);
-        float a2 = alpha_eff * alpha_eff;
-        float den = (1.0 - ndh * ndh) + ndh * ndh * a2;
-        float sv = sqrt(a2 + (1.0 - a2) * ndv * ndv);
-        float sl = sqrt(a2 + (1.0 - a2) * ndl * ndl);
-        float vis = 0.5 / max(ndl * sv + ndv * sl, 1.0e-6);
-        vec3 f_thin_h, t_unused_h;
-        rwf_glass_thin_shell_optics(vdh, glass_alpha, f_thin_h, t_unused_h);
-        bool is_flashlight = (lm.flags & LT2_LIGHT_FLAG_FLASHLIGHT) != 0u;
-        vec3 glint = e * (f_thin_h * (a2 * vis / max(den * den, 1.0e-10)));
-        sum_glint += glint * (is_flashlight ? 1.0 : 0.65);
-        sum_dust += e * (dust_albedo * (is_flashlight ? 1.0 : 0.45));
-    }
-    if (any(isnan(sum_glint)) || any(isinf(sum_glint)))
-        sum_glint = vec3(0.0);
-    if (any(isnan(sum_dust)) || any(isinf(sum_dust)))
-        sum_dust = vec3(0.0);
-    sum_glint = max(sum_glint, vec3(0.0));
-    sum_dust = max(sum_dust, vec3(0.0));
-    float glint_lum = rwf_luminance(sum_glint);
-    if (glint_lum > 2.0)
-        sum_glint *= 2.0 / glint_lum;
-    float dust_lum = rwf_luminance(sum_dust);
-    if (dust_lum > 0.55)
-        sum_dust *= 0.55 / dust_lum;
-    vec3 total = sum_glint + sum_dust;
-    float total_lum = rwf_luminance(total);
-    if (total_lum > 2.2)
-        total *= 2.2 / total_lum;
-    return total;
+    return glass_direct_lights_shadowed(p, n, view_dir, glass_alpha, range);
 }
 
 void rwf_glass_composite_quad_alpha(ivec2 base, uint quad_mask, vec3 p, vec3 l, vec3 radiance,

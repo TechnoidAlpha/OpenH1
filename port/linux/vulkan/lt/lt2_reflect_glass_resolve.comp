@@ -337,6 +337,8 @@ void main()
     vec3 p_sum = vec3(0.0);
     vec3 l_sum = vec3(0.0);
     vec3 p_first = vec3(0.0);
+    vec3 p_sub[4] = vec3[4](vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));
+    uint sub_valid = 0u;
     float valid_count = 0.0;
     float first_tol2 = 0.0;
     for (uint qi = 0u; qi < 4u; ++qi)
@@ -361,6 +363,8 @@ void main()
                     first_tol2 = tol * tol;
                     p_sum = p_px;
                     l_sum = l_px;
+                    p_sub[qi] = p_px;
+                    sub_valid |= (1u << qi);
                     valid_count = 1.0;
                 }
                 else
@@ -370,12 +374,16 @@ void main()
                     {
                         p_sum += p_px;
                         l_sum += l_px;
+                        p_sub[qi] = p_px;
+                        sub_valid |= (1u << qi);
                         valid_count += 1.0;
                     }
                 }
             }
         }
     }
+    vec3 sub_dp_x, sub_dp_y;
+    bool have_sub_dp = glass_quad_tangents(p_sub, sub_valid, sub_dp_x, sub_dp_y);
 
     bool active_px = valid_count > 0.0;
     bool is_traced = full_rate_temporal || (((uint(quad_coord.x) ^ uint(quad_coord.y) ^ frame_parity) & 1u) == 0u);
@@ -435,14 +443,18 @@ void main()
     float max_3d = 0.50 * glass_dist + 0.25;
     float max_3d2 = max_3d * max_3d;
 
-    // Measure local bump-normal dispersion (for Toksvig roughness broadening on etched cuts)
-    // and stabilize grazing bumped normals consistently with glass_trace.comp while preserving
-    // true curved silhouette normals down to 0.015 on smooth curved panes (Pilot visor, canopies).
-    vec3 m_f = l - v;
-    vec3 n_f = dot(m_f, m_f) > 1.0e-8 ? normalize(m_f) : -v;
+    // Measure local bump-normal dispersion and apply the EXACT canonical etched-glass Nyquist
+    // macro-normal band-limiting + Toksvig roughness + bevel-Fresnel stabilization shared with
+    // lt2_reflect_glass_trace.comp and lt2_pt_ser_glass.rgen (eliminating 2x2 bevel Fresnel
+    // spikes while keeping smooth flat/curved panes 100% mirror-sharp).
+    vec3 m_init = l - v;
+    vec3 n_init = dot(m_init, m_init) > 1.0e-8 ? normalize(m_init) : -v;
     float quad_res = valid_count > 1.0 ? clamp(length(l_sum) / valid_count, 0.0, 0.9999) : 1.0;
+    float block_spread = valid_count > 1.0 ? sqrt(max(2.0 * (1.0 - quad_res), 0.0)) : 0.0;
     vec3 disp_sum = l;
     float disp_cnt = 1.0;
+    vec3 p_left = vec3(0.0), p_right = vec3(0.0), p_up = vec3(0.0), p_down = vec3(0.0);
+    float w_left = 0.0, w_right = 0.0, w_up = 0.0, w_down = 0.0;
     bool card_all_active = (lid.x > 0 && lid.x < 7 && lid.y > 0 && lid.y < 7);
     const ivec2 card_d[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
     for (int ci = 0; ci < 4; ++ci)
@@ -456,34 +468,37 @@ void main()
             card_all_active = false;
             continue;
         }
-        vec3 dp = uintBitsToFloat(npd.xyz) - p;
-        if (abs(dot(dp, n_f)) > plane_n_tol || dot(dp, dp) > max_3d2)
+        vec3 np_xyz = uintBitsToFloat(npd.xyz);
+        vec3 dp = np_xyz - p;
+        if (abs(dot(dp, n_init)) > plane_n_tol || dot(dp, dp) > max_3d2)
         {
             card_all_active = false;
             continue;
         }
         disp_sum += lt2_unfold(unpackSnorm2x16(npd.w)) * 0.65;
         disp_cnt += 0.65;
+        if (ci == 0) { p_left = np_xyz; w_left = 1.0; }
+        else if (ci == 1) { p_right = np_xyz; w_right = 1.0; }
+        else if (ci == 2) { p_up = np_xyz; w_up = 1.0; }
+        else { p_down = np_xyz; w_down = 1.0; }
     }
     bool is_interior_quad = (quad_mask == 15u) && card_all_active;
     float disp_len = length(disp_sum);
+    vec3 nbr_l = disp_len > 1.0e-6 ? (disp_sum / disp_len) : l;
     float nbr_res = min(quad_res, clamp(disp_len / disp_cnt, 0.0, 0.9999));
-    float spread = sqrt(max(2.0 * (1.0 - nbr_res), 0.0));
-    float frost = smoothstep(0.015, 0.10, spread);
-    float toksvig = sqrt(max((1.0 - nbr_res) / max(nbr_res, 0.25), 0.0));
-    float cut_alpha = frost > 0.005 ? clamp(max(spread * 0.55, toksvig * 0.45) * frost, 0.0, 0.30) : 0.0;
-    float grazing_lim = frost > 0.005 ? 0.06 : 0.015;
-    if (dot(n_f, -v) < grazing_lim && disp_cnt > 1.0 && disp_len > 1.0e-6)
-    {
-        vec3 nbr_l = disp_sum / disp_len;
-        vec3 mn = nbr_l - v;
-        vec3 nn = dot(mn, mn) > 1.0e-8 ? normalize(mn) : -v;
-        if (dot(nn, -v) > dot(n_f, -v))
-        {
-            l = nbr_l;
-            n_f = nn;
-        }
-    }
+    vec3 dp_x = have_sub_dp ? sub_dp_x :
+        ((w_left > 0.0 && w_right > 0.0) ? (p_right - p_left) :
+        (w_right > 0.0 ? (p_right - p) : (w_left > 0.0 ? (p - p_left) : vec3(0.0))));
+    vec3 dp_y = have_sub_dp ? sub_dp_y :
+        ((w_up > 0.0 && w_down > 0.0) ? (p_down - p_up) :
+        (w_down > 0.0 ? (p_down - p) : (w_up > 0.0 ? (p - p_up) : vec3(0.0))));
+    GlassEtchedOptics eo = glass_etched_bandlimit(l, v, glass_dist, nbr_l, nbr_res, block_spread,
+        dp_x, dp_y, false, disp_cnt > 1.0);
+    l = eo.l;
+    vec3 n_f = eo.n;
+    vec3 n_plane = eo.have_n_macro ? eo.n_macro : eo.n;
+    float frost = eo.frost;
+    float cut_alpha = eo.cut_alpha;
 
     vec3 base_rad = vec3(0.0);
     vec3 clamp_lo = vec3(0.0);
@@ -518,9 +533,9 @@ void main()
                 if (npd.w == GLASS_LDS_INACTIVE)
                     continue;
                 vec3 dp = uintBitsToFloat(npd.xyz) - p;
-                if (abs(dot(dp, n_f)) > 1.5 * plane_n_tol || dot(dp, dp) > 2.25 * max_3d2)
+                if (abs(dot(dp, n_plane)) > 1.5 * plane_n_tol || dot(dp, dp) > 2.25 * max_3d2)
                     continue;
-                if (dot(lt2_unfold(unpackSnorm2x16(npd.w)), l) < 0.70)
+                if (dot(lt2_unfold(unpackSnorm2x16(npd.w)), l) < mix(0.70, 0.35, frost))
                     continue;
                 uvec2 sc = s_curr[nc.y][nc.x];
                 nc_val = vec4(unpackHalf2x16(sc.x), unpackHalf2x16(sc.y));
@@ -580,7 +595,7 @@ void main()
                 if (npd.w == GLASS_LDS_INACTIVE)
                     continue;
                 vec3 dp = uintBitsToFloat(npd.xyz) - p;
-                float dn = abs(dot(dp, n_f));
+                float dn = abs(dot(dp, n_plane));
                 if (dn > 2.0 * plane_n_tol || dot(dp, dp) > 2.0 * max_3d2)
                     continue;
                 uvec2 sc = s_curr[nc.y][nc.x];
@@ -588,7 +603,8 @@ void main()
                 if (!(nc_val.a > 0.0))
                     continue;
                 float w_pos = exp((dn * dn) * neg_inv_plane_n2);
-                float w_dir = smoothstep(0.50, 0.96, clamp(dot(lt2_unfold(unpackSnorm2x16(npd.w)), l), 0.0, 1.0));
+                float w_dir = smoothstep(mix(0.50, 0.25, frost), mix(0.96, 0.80, frost),
+                    clamp(dot(lt2_unfold(unpackSnorm2x16(npd.w)), l), 0.0, 1.0));
                 w = max(w_pos * w_dir, 1.0e-3);
             }
             else
@@ -675,7 +691,7 @@ void main()
                 // on alternating checkerboard parity frames (eliminates half-rate strip strobe).
                 float rel_dt = abs(hist_t - t_est) / max(max(t_est, hist_t), 0.25);
                 float depth_lock = 1.0 - smoothstep(0.06, 0.22, rel_dt);
-                eff_hi = mix(clamp_hi, max(clamp_hi, clamp_hi * 2.5 + vec3(0.45)), depth_lock);
+                eff_hi = mix(clamp_hi, max(clamp_hi, clamp_hi * 2.5 + vec3(0.45)), depth_lock * (1.0 - frost));
             }
             vec3 clamped_hist = check_t ? clamp(hist_rad, clamp_lo, eff_hi) : hist_rad;
             out_rad = mix(base_rad, clamped_hist, eff_blend_w);

@@ -3042,8 +3042,9 @@ static void pt_camo_batch_flush(void)
 	if (frag != VK_NULL_HANDLE && vkstream_glass.layer &&
 		batch_rect[2] > batch_rect[0] && batch_rect[3] > batch_rect[1])
 	{
-		struct xgpu_vulkan_lt2_camo_refined_draw refined_draws[32];
-		uint32_t refined_keys[32];
+		enum { PT_CAMO_REFINED_MAX = 128u };
+		struct xgpu_vulkan_lt2_camo_refined_draw refined_draws[PT_CAMO_REFINED_MAX];
+		uint32_t refined_keys[PT_CAMO_REFINED_MAX];
 		uint8_t entry_is_refined[GLASS_BATCH_MAX];
 		uint32_t refined_count = 0u, stock_count = 0u;
 		int need_clear = (!keeps_clean || !vkstream_glass.clean ||
@@ -3061,7 +3062,6 @@ static void pt_camo_batch_flush(void)
 				uint32_t k;
 				int seen = 0;
 
-				entry_is_refined[i] = 1u;
 				for (k = 0; k < refined_count; k++)
 				{
 					if (refined_keys[k] == obj_key)
@@ -3070,13 +3070,18 @@ static void pt_camo_batch_flush(void)
 						break;
 					}
 				}
-				if (!seen && refined_count < 32u)
+				if (seen)
+				{
+					entry_is_refined[i] = 1u;
+				}
+				else if (refined_count < PT_CAMO_REFINED_MAX)
 				{
 					struct xgpu_vulkan_lt2_camo_refined_draw *rd = &refined_draws[refined_count];
 					uint32_t rgb0 = e->definition ? e->definition->key.pixel.combiner_state[34] : 0x04000000u;
 					float ref_px = e->constants[12][0];
 					float ref_w = e->constants[12][2] > 1.0f ? e->constants[12][2] : 320.0f;
 
+					entry_is_refined[i] = 1u;
 					refined_keys[refined_count] = obj_key;
 					rd->corners_at = mesh_info.corners_at;
 					rd->skinned_at = mesh_info.skinned_at;
@@ -3090,6 +3095,10 @@ static void pt_camo_batch_flush(void)
 					rd->distance_falloff = e->constants[12][1];
 					rd->edge_density_tint = ((rgb0 >> 24) != 0x04u) ? 1 : 0;
 					refined_count++;
+				}
+				else
+				{
+					stock_count++;
 				}
 			}
 			else
@@ -3466,16 +3475,29 @@ static int pt_camo_batch_enqueue(const struct draw_input *input)
 	return 1;
 }
 
-/* Suppress Halo's stock low-poly D3D8 active-camo Pass 1 (both depth-only and
-partial-cloak classic model draw) whenever the cloaked unit has a live canonical
-posed refined RT skinned mesh: partial cloak keeps its refined VisBuf base model,
-and Pass 2 rasterizes the exact refined mesh into vkstream_glass.layer + depth. */
+/* Shared invariant between active-camo Pass 1 suppression and Pass 2 refined draw:
+Pass 1 may be suppressed IF AND ONLY IF the current draw is a genuine active-camo Pass 1
+(opaque/depth-only: !blend && depth_test && depth_write), the bound render targets match
+pt_camo_batch_enqueue() + xgpu_vulkan_lt2_pt_camo_draw_refined(), and obj_key has a live
+valid refined RT skinned mesh posed on this exact frame. */
 static int pt_camo_pass1_skip_refined(void)
 {
+	const struct xgpu_stream_pipeline_key *key;
+	struct stream_target *color_target, *depth;
 	uint32_t obj_key;
 
 	if (!vkstream_pt_native_transparents_on() || vkstream_sky.category != TRACED_GLASS_CATEGORY ||
-		!xgpu_vulkan_lt2_primary_mode() || !xgpu_vulkan_lt2_reflect_glass_ready())
+		!vkstream_s->definition || !xgpu_vulkan_lt2_primary_mode() ||
+		!xgpu_vulkan_lt2_reflect_glass_ready() || pt_transp_camo_frag() == VK_NULL_HANDLE)
+		return 0;
+	key = &vkstream_s->definition->key;
+	if (key->blend || !key->depth_test || !key->depth_write)
+		return 0;
+	color_target = vkstream_target_get(vkstream_s->color);
+	depth = vkstream_target_get(vkstream_s->depth);
+	if (!color_target || color_target->depth || !color_target->image ||
+		color_target->format != XGPU_VULKAN_FORMAT_RGBA16F || !color_target->pt_linear ||
+		!depth || !depth->depth || !depth->image || depth->multisampled)
 		return 0;
 	obj_key = pt_camo_object_key_from_material(vkstream_s->uniforms.material);
 	if (!obj_key)

@@ -25,6 +25,7 @@ object's node matrices, read inside the frame's render_interpolation pose
 #include "render/render.h"
 #include "render/render_debug.h"
 #include "scenario/scenario.h"
+#include "shaders/shader_definitions.h"
 #include "tag_files/tag_groups.h"
 
 #include "object_mesh.h"
@@ -108,34 +109,95 @@ static long object_holder(long object_index)
 	return object->object.parent_object_index;
 }
 
-/* active-camouflaged units and their held/attached child objects (weapons,
-flags) are rendered transparently via rasterizer_xbox_active_camouflage.c:
-  0 = not camouflaged (normal opaque VisBuf + TLAS + AO)
-  1 = partially camouflaged (0 < amount < 0.99): stays in opaque VisBuf so
-      refined characters keep their canonical refined mesh during fade/shimmer
-      while Halo's low-poly Pass 1 is suppressed on the host
-  2 = fully camouflaged (amount >= 0.99): excluded from opaque VisBuf/TLAS/AO
+/* a shader's type (shaders.c's _shader_type_model) and model->shaders entry
+(models.c's struct model_shader_reference, 0x20 bytes) */
+enum { _world_proxies_shader_type_model = 4 };
+
+struct world_proxies_model_shader_reference
+{
+	struct tag_reference shader;
+	short permutation_index;
+	word pad;
+	long unused[3];
+};
+
+typedef char verify_world_proxies_model_shader_ref_size[
+	sizeof(struct world_proxies_model_shader_reference) == 0x20 ? 1 : -1];
+
+/* whether Halo's active-camouflage pass (rasterizer_xbox_models.c:1866) will
+actually draw any part of this object's model: only models with at least one
+_shader_type_model shader enter rasterizer_active_camouflage_draw(). */
+static int object_has_camo_model_shader(struct object_datum const *object)
+{
+	struct object_definition *definition;
+	struct model const *model;
+	long shader_index;
+
+	if (!object || object->definition_index == NONE)
+		return 0;
+	definition = object_definition_get(object->definition_index);
+	if (!definition || definition->object.model.index == NONE)
+		return 0;
+	model = model_definition_get(definition->object.model.index);
+	if (!model || !model->shaders.address || model->shaders.count <= 0)
+		return 0;
+	for (shader_index = 0; shader_index < model->shaders.count; shader_index++)
+	{
+		struct world_proxies_model_shader_reference const *ref = TAG_BLOCK_GET_ELEMENT(
+			&model->shaders,
+			shader_index,
+			struct world_proxies_model_shader_reference);
+		struct shader const *shader;
+
+		if (ref->shader.index == NONE)
+			continue;
+		shader = shader_definition_get(ref->shader.index);
+		if (shader && shader->base.type == _world_proxies_shader_type_model)
+			return 1;
+	}
+	return 0;
+}
+
+/* Unified opaque-vs-camo visibility contract matching render_objects.c:834-936,
+rasterizer_xbox_models.c:1866, and rasterizer_xbox_active_camouflage.c:550:
+  0 = not camouflaged by Halo's active-camo pass (normal opaque VisBuf + TLAS + AO)
+  1 = partially camouflaged (0 < amount < 1.0): stays in opaque VisBuf so
+      refined characters/vehicles keep their canonical refined mesh during fade/shimmer
+      while Halo's low-poly Pass 1 is suppressed on the host when refined camo is live
+  2 = fully camouflaged (amount >= 1.0): excluded from opaque VisBuf/TLAS/AO
       (zero self-refraction, zero opaque shadows) and posed via WORLD_RT_CAMO
-      so active-camo refraction uses the exact same refined skinned mesh. */
+      so active-camo refraction uses the exact same refined skinned mesh.
+Invariant: returns 2 (excluded from opaque VisBuf) IF AND ONLY IF Halo's
+active-camouflage renderer will actually render this object at full cloak. */
 static int object_camouflage_state(long object_index)
 {
+	struct object_datum *self = (struct object_datum *)object_try_and_get(object_index);
 	long current = object_index;
 	int depth;
 
-	if (!rasterizer_debug_options.active_camouflage_enabled)
+	if (!rasterizer_debug_options.active_camouflage_enabled || !self)
+		return 0;
+	if (!object_has_camo_model_shader(self))
 		return 0;
 	for (depth = 0; current != NONE && depth < 16; depth++)
 	{
 		struct object_datum *object = (struct object_datum *)object_try_and_get(current);
+		struct object_definition *definition;
 
 		if (!object)
 			break;
+		definition = object_definition_get(object->definition_index);
+		/* render_objects.c:844, 928-936: _object_transparency_self_occludes_bit
+		overwrites model_effect.type to _render_model_effect_type_modifier, which
+		is not active camo and is cleared to _none on all descendants. */
+		if (definition && TEST_FLAG(definition->object.flags, _object_transparency_self_occludes_bit))
+			return 0;
 		if (TEST_FLAG(_object_mask_unit, object->object.type))
 		{
 			real super_amount;
 			real amount = render_interpolation_unit_camouflage(current, &super_amount);
 
-			if (amount >= 0.99f)
+			if (amount >= 1.0f)
 				return 2;
 			if (amount > 0.0f)
 				return 1;

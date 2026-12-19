@@ -19,14 +19,8 @@
 //   * Dual-lobe Henyey-Greenstein phase (0.60 * HG(0.70) + 0.40 * HG(-0.15))
 #version 460
 #extension GL_GOOGLE_include_directive : require
-#ifdef LT_RQ_PROCEED_FIRST
-#extension GL_EXT_control_flow_attributes : require
-#define VOL_DONT_UNROLL [[dont_unroll]]
-#else
-#define VOL_DONT_UNROLL
-#endif
 
-#define LT2_OWN vec4 plane; vec4 fog_params; vec4 planar_col; vec4 sky_open; vec4 atmo_params; vec4 atmo_col; uvec4 seed;
+#define LT2_OWN vec4 plane; vec4 fog_params; vec4 planar_col; vec4 sky_open; vec4 atmo_params; vec4 atmo_col; uvec4 seed; vec4 strata;
 #include "lt2_common.glsl"
 #include "lt2_lights.glsl"
 #include "lt2_pt_sharc.glsl"
@@ -73,6 +67,8 @@ shared vec3 s_sun_dir;
 shared vec3 s_shaft_col;
 shared float s_sigma_a;
 shared float s_cone_min;
+shared float s_mie_g;
+shared Lt2VolumeStrat s_strat;
 shared uint s_shaft_tile_active;
 
 float vol_luminance(vec3 c)
@@ -122,15 +118,15 @@ vec3 vol_eval_sun_shafts(vec3 eye, vec3 v, float dist, ivec2 pixel, inout bool h
     if (mu <= cone_min)
         return vec3(0.0);
 
-    // Excess forward Mie lobe above isotropic baseline (zero double-fogging with Halo's cov.x!)
-    float hg = pt_media_hg_phase(mu, 0.72);
-    float mie_raw = max(hg - 0.65, 0.0) * smoothstep(cone_min, cone_min + 0.18, mu);
-    float mie = mie_raw / (1.0 + 0.25 * mie_raw);
+    // Excess forward Mie lobe above froxel grid baseline (strictly energy-conserving, zero double-fogging!)
+    float hg = pt_media_hg_phase(mu, s_mie_g);
+    float mie_raw = max(hg - 0.62, 0.0) * smoothstep(cone_min, cone_min + 0.18, mu);
+    float mie = mie_raw / (1.0 + 0.24 * mie_raw);
     if (!(mie > 1.0e-4))
         return vec3(0.0);
 
     float t_min = max(1.0, own.atmo_params.x * 0.08);
-    float t_max = min(dist, 72.0);
+    float t_max = min(dist, 96.0);
     float span = t_max - t_min;
     if (!(span > 0.5))
         return vec3(0.0);
@@ -141,40 +137,48 @@ vec3 vol_eval_sun_shafts(vec3 eye, vec3 v, float dist, ivec2 pixel, inout bool h
         have_bnA = true;
     }
 
+    // Exact transmittance-weighted exponential importance sampling over [t_min, t_max]:
+    //   int_{t_min}^{t_max} sigma_a * exp(-sigma_a * t) * rho_h(z(t)) * V(t) dt
+    // Splitting [T_min, T_max] into 2 equal-energy transmittance strata concentrates samples near
+    // the camera where extinction is highest and gives zero distance-stratification variance in
+    // uniform light (eliminating coarse 68-wu tail strata streaks on steep chasm rays).
     float sigma_a = s_sigma_a;
-    float lit_integral = 0.0;
+    float inv_sigma_a = 1.0 / max(sigma_a, 1.0e-5);
+    Lt2VolumeStrat st = s_strat;
+    float T_min = exp(-sigma_a * t_min);
+    float T_max = exp(-sigma_a * t_max);
+    float dT = max(T_min - T_max, 0.0);
+    if (!(dT * mie > 1.0e-5))
+        return vec3(0.0);
 
+    float lit_integral = 0.0;
     if (span < 6.0)
     {
-        // Short ray (canyon wall / bunker / corridor): 1 unbiased STBN-jittered stratum.
-        float t_s = t_min + span * bnA.x;
+        float T_s = mix(T_min, T_max, bnA.x);
+        float t_s = clamp(-log(max(T_s, 1.0e-6)) * inv_sigma_a, t_min, t_max);
         vec3 p_s = eye + v * t_s;
-        float h_atten = exp(-max(p_s.z - eye.z - 2.0, 0.0) * 0.05);
-        float w_s = exp(-sigma_a * t_s) * h_atten * (sigma_a * span);
+        float w_s = dT * lt2_volume_height_rho(p_s.z, st);
         if (w_s * mie > 1.0e-5)
-            lit_integral = vol_shadow(p_s, sdir, 128.0) * w_s;
+            lit_integral = vol_shadow(p_s, sdir, 144.0) * w_s;
     }
     else
     {
-        // Medium/long outdoor ray: 2 independent STBN-jittered near-weighted strata
-        // (split at 0.42 == pow(0.5, 1.25), matching planar fog's 2-vertex DLSS-RR budget).
-        float t_mid = t_min + span * 0.42;
-        float dt0 = t_mid - t_min;
-        float dt1 = t_max - t_mid;
+        float T_mid = 0.5 * (T_min + T_max);
+        float dT_half = 0.5 * dT;
 
-        float t_s0 = t_min + dt0 * bnA.x;
+        float T_s0 = mix(T_min, T_mid, bnA.x);
+        float t_s0 = clamp(-log(max(T_s0, 1.0e-6)) * inv_sigma_a, t_min, t_max);
         vec3 p_s0 = eye + v * t_s0;
-        float h0 = exp(-max(p_s0.z - eye.z - 2.0, 0.0) * 0.05);
-        float w0 = exp(-sigma_a * t_s0) * h0 * (sigma_a * dt0);
+        float w0 = dT_half * lt2_volume_height_rho(p_s0.z, st);
         if (w0 * mie > 1.0e-5)
-            lit_integral += vol_shadow(p_s0, sdir, 128.0) * w0;
+            lit_integral += vol_shadow(p_s0, sdir, 144.0) * w0;
 
-        float t_s1 = t_mid + dt1 * bnA.y;
+        float T_s1 = mix(T_mid, T_max, bnA.y);
+        float t_s1 = clamp(-log(max(T_s1, 1.0e-6)) * inv_sigma_a, t_min, t_max);
         vec3 p_s1 = eye + v * t_s1;
-        float h1 = exp(-max(p_s1.z - eye.z - 2.0, 0.0) * 0.05);
-        float w1 = exp(-sigma_a * t_s1) * h1 * (sigma_a * dt1);
+        float w1 = dT_half * lt2_volume_height_rho(p_s1.z, st);
         if (w1 * mie > 1.0e-5)
-            lit_integral += vol_shadow(p_s1, sdir, 128.0) * w1;
+            lit_integral += vol_shadow(p_s1, sdir, 144.0) * w1;
     }
 
     if (!(lit_integral > 1.0e-5))
@@ -182,8 +186,8 @@ vec3 vol_eval_sun_shafts(vec3 eye, vec3 v, float dist, ivec2 pixel, inout bool h
 
     vec3 S_shaft = s_shaft_col * (mie * lit_integral);
     float sl = vol_luminance(S_shaft);
-    if (sl > 0.35)
-        S_shaft *= (0.35 + 0.25 * (sl - 0.35) / (sl - 0.35 + 0.25)) / sl;
+    if (sl > 0.38)
+        S_shaft *= (0.38 + 0.24 * (sl - 0.38) / (sl - 0.38 + 0.24)) / sl;
     return max(S_shaft, vec3(0.0));
 }
 
@@ -353,7 +357,7 @@ uint vol_bvh_draw(vec3 p_s, float u_in, uint lamp_count, out float out_pdf)
     uint meta = lt2_buffers[VOL_BVH_BUF].words[16u + node * 8u + 7u];
     float u = u_in;
     float pdf = 1.0;
-    VOL_DONT_UNROLL for (int depth = 0; depth < 36; ++depth)
+    for (int depth = 0; depth < 36; ++depth)
     {
         if ((meta & 0x80000000u) != 0u)
         {
@@ -408,7 +412,7 @@ vec3 vol_shade_vertex(vec3 p_s, vec3 v, vec3 eye, float rho_fl, vec4 rn,
             vol_regir_lookup(p_s, rn.yzw, lamp_count, regir_base);
         const int LAMP_SAMPLES = 2;
         uint r_start = uint(rn.x * 32.0) & 31u;
-        VOL_DONT_UNROLL for (int s = 0; s < LAMP_SAMPLES; ++s)
+        for (int s = 0; s < LAMP_SAMPLES; ++s)
         {
             uint k = 0xFFFFu;
             float pdf = 1.0;
@@ -468,7 +472,12 @@ vec3 vol_shade_vertex(vec3 p_s, vec3 v, vec3 eye, float rho_fl, vec4 rn,
                 vec3 sdir = normalize(sun.axis.xyz);
                 float svis = vol_shadow(p_s, sdir, 256.0);
                 if (svis > 0.0)
-                    direct_sky += sun.colour.rgb * (0.25 * svis * fog_sim_dual_hg(dot(v, sdir)));
+                {
+                    float sun_g = clamp(own.strata.x > 0.1 ? own.strata.x : 0.72, 0.45, 0.84);
+                    float sun_phase = 0.62 * pt_media_hg_phase(dot(v, sdir), sun_g) +
+                        0.38 * pt_media_rayleigh_phase(dot(v, sdir));
+                    direct_sky += sun.colour.rgb * (0.25 * svis * sun_phase);
+                }
             }
         }
         // Soft occluded sky dome fill (1 zenith ray for smooth canopy darkening under arches/trees)
@@ -565,7 +574,7 @@ vec3 vol_eval_dyn_equiangular(FogSimMeta fm, vec3 eye, vec3 v, float t_march0, f
     uint n_dyn = min(range.y, VOL_DYN_LIGHTS_MAX);
     const int EQ_TAPS = 2;
 
-    VOL_DONT_UNROLL for (uint i = 0u; i < n_dyn; ++i)
+    for (uint i = 0u; i < n_dyn; ++i)
     {
         uint row = lt2_light_row(range.x + i);
         uint lflags = lt2_light_flags(row);
@@ -586,7 +595,7 @@ vec3 vol_eval_dyn_equiangular(FogSimMeta fm, vec3 eye, vec3 v, float t_march0, f
             continue;
 
         vec3 l_sum = vec3(0.0);
-        VOL_DONT_UNROLL for (int k = 0; k < EQ_TAPS; ++k)
+        for (int k = 0; k < EQ_TAPS; ++k)
         {
             float u = (float(k) + fract(rn.x + 0.61803399 * float(i * 2u + uint(k)))) / float(EQ_TAPS);
             float inv_pdf;
@@ -666,7 +675,7 @@ void main()
                 vec3 sdir = sun.axis.xyz / slen;
                 if (sdir.z > 0.02)
                 {
-                    float cone_min = clamp(own.atmo_col.w, 0.20, 0.65);
+                    float cone_min = clamp(own.atmo_col.w, 0.18, 0.65);
                     ivec2 wg_org = ivec2(gl_WorkGroupID.xy) * 8 + pass.rectangle.xy;
                     vec2 low = vec2(pass.corners.xy);
                     vec2 inv_sz = 2.0 / max(vec2(pass.corners.zw - pass.corners.xy), vec2(1.0));
@@ -690,8 +699,10 @@ void main()
                         float atmo_lum = max(vol_luminance(atmo_tint), 0.05);
                         s_sun_dir = sdir;
                         s_cone_min = cone_min;
-                        s_sigma_a = clamp(-log(max(1.0 - d_atmo * 0.65, 0.15)) / max(atmo_range, 45.0), 0.0008, 0.0095);
-                        s_shaft_col = mix(sun_col, (atmo_tint / atmo_lum) * sun_lum, 0.35) *
+                        s_mie_g = clamp(own.strata.x > 0.1 ? own.strata.x : 0.74, 0.45, 0.85);
+                        s_strat = lt2_volume_strat_make(own.strata.y, own.strata.z, own.strata.w);
+                        s_sigma_a = clamp(-log(max(1.0 - d_atmo * 0.72, 0.12)) / max(atmo_range, 40.0), 0.0012, 0.0105);
+                        s_shaft_col = mix(sun_col, (atmo_tint / atmo_lum) * sun_lum, 0.38) *
                             (sun_scale * 0.25 * own.atmo_params.w);
                         s_shaft_tile_active = 1u;
                     }

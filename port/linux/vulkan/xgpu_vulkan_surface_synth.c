@@ -35,8 +35,8 @@ Track 4 — Unified GPU PBR Surface Derivation Layer:
 #define SURFACE_WEAPON_RETRY_LIMIT 120u
 #define SURFACE_RETIRE_MAX 64u
 #define SURFACE_MAX_MIP_VIEWS 32u
-#define SURFACE_TERRAIN_LUT_COUNT 11u
-#define SURFACE_TERRAIN_PASS_COUNT 7u
+#define SURFACE_TERRAIN_LUT_COUNT 15u
+#define SURFACE_TERRAIN_PASS_COUNT 9u
 
 #define SYNTH_VK_FUNCTIONS(F) \
 	F(vkCreateDescriptorSetLayout) \
@@ -1406,6 +1406,10 @@ static int surface_synth_publish_terrain_luts(void)
 		XGPU_VULKAN_RT_HOST_TEX_MASK,   /* 8: turf_micro_orm (RGBA8) */
 		XGPU_VULKAN_RT_HOST_TEX_NORMAL, /* 9: rock_micro_norm (RGBA16F) */
 		XGPU_VULKAN_RT_HOST_TEX_MASK,   /* 10: rock_micro_orm (RGBA8) */
+		XGPU_VULKAN_RT_HOST_TEX_NORMAL, /* 11: snow_micro_norm (RGBA16F) */
+		XGPU_VULKAN_RT_HOST_TEX_MASK,   /* 12: snow_micro_orm (RGBA8) */
+		XGPU_VULKAN_RT_HOST_TEX_NORMAL, /* 13: cliff_strata_norm (RGBA16F) */
+		XGPU_VULKAN_RT_HOST_TEX_MASK,   /* 14: cliff_strata_orm (RGBA8) */
 	};
 	struct xgpu_pbr_material lut_mat;
 	uint16_t slots[SURFACE_TERRAIN_LUT_COUNT];
@@ -1430,7 +1434,9 @@ static int surface_synth_publish_terrain_luts(void)
 	lut_mat.slots_45 = (uint32_t)slots[4] | ((uint32_t)slots[5] << 16u);
 	lut_mat.slots_67 = (uint32_t)slots[6] | ((uint32_t)slots[7] << 16u);
 	lut_mat.slots_89 = (uint32_t)slots[8] | ((uint32_t)slots[9] << 16u);
-	lut_mat.f0_perp_rg = (uint32_t)slots[10];
+	lut_mat.f0_perp_rg = (uint32_t)slots[10] | ((uint32_t)slots[11] << 16u);
+	lut_mat.f0_perp_b_rough = (uint32_t)slots[12] | ((uint32_t)slots[13] << 16u);
+	lut_mat.f0_para_rg = (uint32_t)slots[14];
 	xgpu_vulkan_lt2_materials_set_synthetic(XGPU_SURFACE_SYNTH_TERRAIN_LUT_MAT_ID, &lut_mat);
 	return 1;
 }
@@ -1438,13 +1444,13 @@ static int surface_synth_publish_terrain_luts(void)
 static int surface_synth_bake_terrain_all(void)
 {
 	static const int is_orm[SURFACE_TERRAIN_LUT_COUNT] = {
-		0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1
+		0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1
 	};
 	static const uint32_t pass_primary[SURFACE_TERRAIN_PASS_COUNT] = {
-		0u, 1u, 2u, 3u, 5u, 7u, 9u
+		0u, 1u, 2u, 3u, 5u, 7u, 9u, 11u, 13u
 	};
 	static const uint32_t pass_orm[SURFACE_TERRAIN_PASS_COUNT] = {
-		4u, 4u, 4u, 4u, 6u, 8u, 10u
+		4u, 4u, 4u, 4u, 6u, 8u, 10u, 12u, 14u
 	};
 	uint32_t bake_size = XGPU_SURFACE_SYNTH_TERRAIN_BAKE_SIZE;
 	struct xgpu_vulkan_image_description idesc;
@@ -1558,11 +1564,13 @@ static int surface_synth_bake_terrain_all(void)
 	xgpu_vulkan_image_make_levels(imgs[1], 1);
 	xgpu_vulkan_image_make_levels(imgs[2], 1);
 
-	/* Physical Toksvig normal-variance roughness mip chains for all 4 biome micro-PBR pairs */
+	/* Physical Toksvig normal-variance roughness mip chains for all 6 biome micro-PBR pairs */
 	surface_synth_generate_mips(imgs[3], imgs[4]);
 	surface_synth_generate_mips(imgs[5], imgs[6]);
 	surface_synth_generate_mips(imgs[7], imgs[8]);
 	surface_synth_generate_mips(imgs[9], imgs[10]);
+	surface_synth_generate_mips(imgs[11], imgs[12]);
+	surface_synth_generate_mips(imgs[13], imgs[14]);
 
 	for (i = 0u; i < SURFACE_TERRAIN_LUT_COUNT; i++)
 		synth.terrain_imgs[i] = imgs[i];
@@ -1651,7 +1659,7 @@ static void surface_synth_bake_terrain_frame(void)
 	if (surface_synth_bake_terrain_all() && !synth.terrain_logged)
 	{
 		host_logf(HOST_LOG_INFO,
-			"surface_synth: baked %ux%u terrain/rock PBR LUTs (%u textures, 4 Toksvig pairs, slots %u..%u)",
+			"surface_synth: baked %ux%u terrain/rock PBR LUTs (%u textures, 6 Toksvig pairs, slots %u..%u)",
 			XGPU_SURFACE_SYNTH_TERRAIN_BAKE_SIZE, XGPU_SURFACE_SYNTH_TERRAIN_BAKE_SIZE,
 			SURFACE_TERRAIN_LUT_COUNT,
 			(unsigned)synth.terrain_slots[SURFACE_TERRAIN_LUT_COUNT - 1u],

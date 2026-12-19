@@ -27,6 +27,43 @@ float lt2_volume_z(float s, float near, float far)
     return near * pow(far / near, s / float(LT2_VOLUME_D));
 }
 
+// Canonical height-stratified outdoor aerosol density profile (single source of truth across
+// lt2_volume_grid.comp, lt2_volume_sun.comp, lt2_pt_volume.comp, and lt2_pt_media.glsl):
+//   above z_floor: rho(z) = rho_base + rho_ground * exp(-max(0, z - z_floor) / H)
+//   below z_floor: bounded smooth valley-basin enrichment up to +35% of rho_ground
+// Normalized so rho(z_floor) == 1.0; returns 1.0 identically when inactive (indoors / neutral).
+struct Lt2VolumeStrat
+{
+    float rho_base;
+    float rho_ground;
+    float inv_scale_h_log2;
+    float z_floor;
+    bool enabled;
+};
+
+Lt2VolumeStrat lt2_volume_strat_make(float strat_ground, float inv_scale_h, float z_floor)
+{
+    Lt2VolumeStrat st;
+    float sg = clamp(strat_ground, 0.0, 2.0);
+    float ih = clamp(inv_scale_h, 0.0, 0.5);
+    st.enabled = (sg > 1.0e-4) && (ih > 1.0e-5);
+    st.rho_base = st.enabled ? (1.0 / (1.0 + sg)) : 1.0;
+    st.rho_ground = st.enabled ? (1.0 - st.rho_base) : 0.0;
+    st.inv_scale_h_log2 = ih * 1.44269504;
+    st.z_floor = z_floor;
+    return st;
+}
+
+float lt2_volume_height_rho(float z_world, Lt2VolumeStrat st)
+{
+    if (!st.enabled)
+        return 1.0;
+    float dz = z_world - st.z_floor;
+    return dz >= 0.0
+        ? (st.rho_base + st.rho_ground * exp2(-dz * st.inv_scale_h_log2))
+        : (1.0 + 0.35 * st.rho_ground * (1.0 - exp2(dz * st.inv_scale_h_log2)));
+}
+
 vec4 lt2_volume_at(ivec2 pixel)
 {
     if (textureSize(lt2_float[LT2_VOLUME_GRID], 0).x != 4 * LT2_VOLUME_W)

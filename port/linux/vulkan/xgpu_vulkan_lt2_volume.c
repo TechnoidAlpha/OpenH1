@@ -38,6 +38,7 @@ leaves it out (the grid's fog alone, the comparison).
 #include "xgpu_vulkan_lt2.h"
 #include "xgpu_vulkan_lt2_materials.h"
 #include "xgpu_vulkan_lt.h"
+#include "xgpu_vulkan_lt_sky_atmo.h"
 #include "xgpu_vulkan_scenery.h"
 #include "xgpu_vulkan_terrain.h"
 #include "pt/pt_cluster_pvs.h"
@@ -140,8 +141,9 @@ struct pt_volume_own
 	float atmo_params[4];
 	float atmo_col[4];
 	uint32_t seed[4];
+	float strata[4];
 };
-_Static_assert(sizeof(struct pt_volume_own) == 112, "lt2_pt_volume.comp LT2_OWN 112 bytes");
+_Static_assert(sizeof(struct pt_volume_own) == 128, "lt2_pt_volume.comp LT2_OWN 128 bytes");
 
 struct fog_sim_injector
 {
@@ -180,10 +182,13 @@ struct volume_own
 
 static struct
 {
-	int read, sun_on;
+	int read, sun_on, g_override;
 	/* HALO_LT2_VOLUME_LIT's share, over the level's (-1 none given) */
 	float lit;
 	float g;
+	/* cached outdoor biome detection (refreshed on materials_scenery_gen change) */
+	uint32_t biome_gen;
+	uint32_t biome_cached;
 	/* the share last said in the log (-1 none yet) */
 	float said_lit;
 	struct xgpu_vulkan_image *grid, *edges, *sun;
@@ -271,11 +276,15 @@ static void volume_settings(void)
 	volume.surface_sim_on = !(ssim && ssim[0] == '0');
 	volume.water_sim_on = !(wsim && wsim[0] == '0');
 	volume.vol_scale = (vscale && *vscale) ? atoi(vscale) : 0;
-	if (volume.vol_scale != 1 && volume.vol_scale != 2 && volume.vol_scale != 4)
+	if (volume.vol_scale < 1 || volume.vol_scale > 4)
 		volume.vol_scale = 0;
-	volume.g = g ? (float)atof(g) : VOLUME_G;
+	volume.g_override = (g && *g) ? 1 : 0;
+	volume.g = volume.g_override ? (float)atof(g) : VOLUME_G;
 	if (!(volume.g >= 0.0f && volume.g <= 1.0f / 3.0f))
+	{
 		volume.g = VOLUME_G;
+		volume.g_override = 0;
+	}
 }
 
 #define VOLUME_BEAMS_MOST 64
@@ -705,7 +714,7 @@ static int volume_pixels(struct xgpu_vulkan_lt2_frame *frame, struct volume_own 
 
 		{
 			const char *sun_env = getenv("HALO_LT2_VOLUME_SUN");
-			int allow_sun_refine = (sun_env && *sun_env) ? (atoi(sun_env) != 0) : vcaps.pt_recommended;
+			int allow_sun_refine = (sun_env && *sun_env) ? (atoi(sun_env) != 0) : 1;
 			uint32_t vol_spec = ((allow_sun_refine && own->sun[0] > 0 && frame->common->lane[LT2_LANE_LIGHTS][0] != 0 &&
 				!xgpu_vulkan_lt2_sky_pvs_culled() && !xgpu_vulkan_lt2_sun_absent()) ? 1u : 0u) |
 				(beam_count_u32 > 0u ? 2u : 0u);
@@ -1470,6 +1479,242 @@ int xgpu_vulkan_lt2_fog_sim_step(struct xgpu_vulkan_lt2_frame *frame)
 	return 1;
 }
 
+/* ---------- Wave 51C: Data-Driven Outdoor Biome Participating Media Profiles ---------- */
+
+struct volume_biome_profile
+{
+	float grid_g;           /* first-order froxel/volume_sun anisotropy (0..0.32) */
+	float mie_g;            /* forward Mie Henyey-Greenstein anisotropy (0.65..0.82) */
+	float rayleigh_tint[3]; /* subtle cool/biome Rayleigh sky in-scatter hue multiplier */
+	float mie_tint[3];      /* subtle forward-scattered Mie sun-shaft hue multiplier */
+	float shaft_gain;       /* calibrated sun-shaft scattering gain (auto-scaled by day_factor) */
+	float cone_min;         /* forward Mie cone cosine threshold for tile culling */
+	float strat_ground;     /* extra ground-layer density fraction rho_ground / rho_base */
+	float strat_scale_h;    /* exponential scale height H (world units, 1 wu ~ 3 m) */
+	float atmo_floor_da;    /* subtle vacuum-air outdoor D_a floor when sky tag leaves fog near zero */
+	float atmo_floor_start; /* start distance s (wu) for vacuum-air outdoor floor */
+	float atmo_floor_end;   /* opaque distance o (wu) for vacuum-air outdoor floor */
+	float aerial_lift;      /* directional physical sky-view horizon aerial perspective blend */
+};
+
+static uint16_t volume_float_to_f16(float value)
+{
+	uint32_t bits, sign, exp, mant;
+
+	memcpy(&bits, &value, sizeof(bits));
+	sign = (bits >> 16) & 0x8000u;
+	exp = (bits >> 23) & 0xFFu;
+	mant = bits & 0x7FFFFFu;
+	if (exp == 0u)
+		return (uint16_t)sign;
+	if (exp == 0xFFu)
+		return (uint16_t)(sign | 0x7C00u | (mant ? 1u : 0u));
+	if (exp > 142u)
+		return (uint16_t)(sign | 0x7BFFu);
+	if (exp < 113u)
+		return (uint16_t)sign;
+	return (uint16_t)(sign | ((exp - 112u) << 10) | ((mant + 0x1000u) >> 13));
+}
+
+static uint32_t volume_pack_half2x16(float a, float b)
+{
+	return (uint32_t)volume_float_to_f16(a) | ((uint32_t)volume_float_to_f16(b) << 16u);
+}
+
+static uint32_t volume_pack_unorm4x8(float r, float g, float b, float a)
+{
+	uint32_t cr = (uint32_t)(fog_sim_clampf(r, 0.0f, 1.0f) * 255.0f + 0.5f);
+	uint32_t cg = (uint32_t)(fog_sim_clampf(g, 0.0f, 1.0f) * 255.0f + 0.5f);
+	uint32_t cb = (uint32_t)(fog_sim_clampf(b, 0.0f, 1.0f) * 255.0f + 0.5f);
+	uint32_t ca = (uint32_t)(fog_sim_clampf(a, 0.0f, 1.0f) * 255.0f + 0.5f);
+
+	return cr | (cg << 8u) | (cb << 16u) | (ca << 24u);
+}
+
+static float volume_pack_fog_color(const float lin[3])
+{
+	uint32_t packed = 0u;
+	int k;
+
+	for (k = 0; k < 3; k++)
+	{
+		float c = fog_sim_clampf(lin[k], 0.0f, 1.0f);
+		float srgb = c > 0.0f ? powf(c, 1.0f / 2.2f) : 0.0f;
+		uint32_t byte_v = (uint32_t)(fog_sim_clampf(srgb, 0.0f, 1.0f) * 255.0f + 0.5f);
+
+		packed = (packed << 8u) | (byte_v & 255u);
+	}
+	return (float)packed;
+}
+
+static uint32_t volume_detect_biome(void)
+{
+	uint32_t biome = UINT32_MAX;
+	uint32_t gen;
+
+	if (xgpu_vulkan_terrain_clutter_ready(&biome))
+		return biome;
+	gen = xgpu_vulkan_lt2_materials_scenery_gen();
+	if (gen != 0u && gen == volume.biome_gen)
+		return volume.biome_cached;
+	if (gen != 0u)
+	{
+		const char *names[XGPU_WORLD_RT_MATERIALS];
+		uint32_t m;
+
+		for (m = 0u; m < XGPU_WORLD_RT_MATERIALS; m++)
+			names[m] = xgpu_vulkan_lt2_material_name(m);
+		biome = xgpu_vulkan_scenery_detect_map_biome(names, XGPU_WORLD_RT_MATERIALS);
+		volume.biome_gen = gen;
+		volume.biome_cached = biome;
+	}
+	return biome;
+}
+
+static const char *volume_biome_name(uint32_t biome)
+{
+	switch (biome)
+	{
+	case XGPU_SCENERY_ROCK_BEACH:    return "beach";
+	case XGPU_SCENERY_ROCK_DESERT:   return "desert";
+	case XGPU_SCENERY_ROCK_FOREST:   return "forest";
+	case XGPU_SCENERY_ROCK_SNOW:     return "snow";
+	case XGPU_SCENERY_ROCK_VOLCANIC: return "volcanic";
+	default:                         return "generic";
+	}
+}
+
+/* Auto-detect day vs starlit night purely from Halo's actual sky radiance, fog color,
+ * and physical sky night_factor — zero hardcoded map names. */
+static float volume_day_factor(const float sky_mean[3], const float atmo_rgb[3], int has_atmo)
+{
+	float sky_lum = 0.2126f * sky_mean[0] + 0.7152f * sky_mean[1] + 0.0722f * sky_mean[2];
+	float lum_day = fog_sim_clampf((sky_lum - 0.06f) / 0.28f, 0.0f, 1.0f);
+
+	if (has_atmo)
+	{
+		float atm_lum = 0.2126f * atmo_rgb[0] + 0.7152f * atmo_rgb[1] + 0.0722f * atmo_rgb[2];
+		float atm_day = fog_sim_clampf((atm_lum - 0.08f) / 0.28f, 0.0f, 1.0f);
+
+		if (atm_day > lum_day)
+			lum_day = 0.5f * (lum_day + atm_day);
+	}
+	if (xgpu_vulkan_lt_sky_atmo_active())
+	{
+		float sky_day = fog_sim_clampf(1.0f - xgpu_vulkan_lt_sky_atmo_night_factor(), 0.0f, 1.0f);
+
+		return 0.70f * sky_day + 0.30f * lum_day;
+	}
+	return lum_day;
+}
+
+static float volume_floor_z(const float eye[3], const float fog[4][4])
+{
+	float plen = sqrtf(fog[0][0] * fog[0][0] + fog[0][1] * fog[0][1] + fog[0][2] * fog[0][2]);
+
+	if (fog[2][1] > 1.0e-4f && plen > 0.5f && (fog[0][2] / plen) > 0.25f)
+	{
+		float z_pl = (fog[0][3] - fog[0][0] * eye[0] - fog[0][1] * eye[1]) / fog[0][2];
+
+		return fog_sim_clampf(z_pl, eye[2] - 24.0f, eye[2] + 8.0f);
+	}
+	return eye[2] - 2.0f;
+}
+
+static int volume_fog_is_dense(const float eye[3], const float fog[4][4], float z_floor)
+{
+	float span = fog[1][1] - fog[1][0];
+	float sigma_atmo = (fog[1][2] > 1.0e-4f && span > 1.0f) ? (fog[1][2] / span) : 0.0f;
+	int near_floor_mist = (fog[2][1] >= 0.35f) && (fog[1][3] > 1.0e-4f) && (fog[1][3] <= 3.5f) &&
+		(fabsf(eye[2] - z_floor) <= 6.0f);
+
+	return (sigma_atmo >= 0.018f) || near_floor_mist;
+}
+
+static void volume_biome_profile_get(uint32_t biome, float day_factor, int dense_fog,
+	struct volume_biome_profile *out)
+{
+	static const struct volume_biome_profile base_profiles[6] = {
+		/* BEACH (b30): crisp sunlit oceanic coastal haze & shoreline glare */
+		{
+			0.25f, 0.76f,
+			{ 0.84f, 0.98f, 1.18f }, { 1.14f, 1.04f, 0.88f },
+			0.30f, 0.24f, 0.55f, 13.0f, 0.15f, 24.0f, 300.0f, 0.34f
+		},
+		/* DESERT / CANYON (bloodgulch sunlit, a50 night auto-adapted below) */
+		{
+			0.26f, 0.79f,
+			{ 1.02f, 0.96f, 0.98f }, { 1.18f, 1.02f, 0.82f },
+			0.32f, 0.24f, 0.60f, 15.0f, 0.17f, 20.0f, 280.0f, 0.32f
+		},
+		/* FOREST / VALLEY (a30, beavercreek; c10 dense swamp auto-adapted below) */
+		{
+			0.24f, 0.74f,
+			{ 0.88f, 1.00f, 1.12f }, { 1.12f, 1.02f, 0.86f },
+			0.28f, 0.26f, 0.65f, 16.0f, 0.16f, 22.0f, 290.0f, 0.30f
+		},
+		/* SNOW (b40, c40 outdoor, sidewinder): cold alpine aerial perspective + low spindrift */
+		{
+			0.24f, 0.72f,
+			{ 0.88f, 0.96f, 1.16f }, { 0.92f, 0.98f, 1.12f },
+			0.26f, 0.28f, 0.75f, 14.0f, 0.16f, 18.0f, 260.0f, 0.30f
+		},
+		/* VOLCANIC (d20): smoky warm-ash aerial haze */
+		{
+			0.22f, 0.68f,
+			{ 1.08f, 0.96f, 0.88f }, { 1.18f, 0.96f, 0.78f },
+			0.26f, 0.28f, 0.80f, 14.0f, 0.16f, 18.0f, 240.0f, 0.26f
+		},
+		/* GENERIC / CUSTOM EDITION fallback */
+		{
+			0.22f, 0.72f,
+			{ 0.92f, 0.98f, 1.10f }, { 1.08f, 1.02f, 0.92f },
+			0.24f, 0.28f, 0.50f, 16.0f, 0.12f, 26.0f, 320.0f, 0.26f
+		}
+	};
+	uint32_t idx = biome <= XGPU_SCENERY_ROCK_VOLCANIC ? biome : 5u;
+	float night = 1.0f - fog_sim_clampf(day_factor, 0.0f, 1.0f);
+
+	*out = base_profiles[idx];
+
+	/* Forest biome with dense authored BSP fog/planar swamp mist (e.g. c10):
+	 * deepen height-stratified ground mist & forward canopy shaft anisotropy. */
+	if (biome == XGPU_SCENERY_ROCK_FOREST && dense_fog)
+	{
+		out->grid_g = 0.27f;
+		out->mie_g = 0.78f;
+		out->rayleigh_tint[0] = 0.86f;
+		out->rayleigh_tint[1] = 1.02f;
+		out->rayleigh_tint[2] = 1.06f;
+		out->mie_tint[0] = 0.96f;
+		out->mie_tint[1] = 1.04f;
+		out->mie_tint[2] = 0.96f;
+		out->shaft_gain = 0.34f;
+		out->cone_min = 0.22f;
+		out->strat_ground = 1.15f;
+		out->strat_scale_h = 10.0f;
+	}
+
+	/* Desert/canyon biome on dark starlit night skies (e.g. a50): transition smoothly from warm
+	 * daytime canyon dust to cool starlit night clarity so dark night contrast stays razor-sharp. */
+	if (biome == XGPU_SCENERY_ROCK_DESERT && night > 0.15f)
+	{
+		float nw = fog_sim_clampf((night - 0.15f) / 0.65f, 0.0f, 1.0f);
+
+		out->grid_g = out->grid_g * (1.0f - nw) + 0.20f * nw;
+		out->mie_g = out->mie_g * (1.0f - nw) + 0.68f * nw;
+		out->rayleigh_tint[0] = out->rayleigh_tint[0] * (1.0f - nw) + 0.86f * nw;
+		out->rayleigh_tint[1] = out->rayleigh_tint[1] * (1.0f - nw) + 0.94f * nw;
+		out->rayleigh_tint[2] = out->rayleigh_tint[2] * (1.0f - nw) + 1.18f * nw;
+		out->mie_tint[0] = out->mie_tint[0] * (1.0f - nw) + 0.92f * nw;
+		out->mie_tint[1] = out->mie_tint[1] * (1.0f - nw) + 0.96f * nw;
+		out->mie_tint[2] = out->mie_tint[2] * (1.0f - nw) + 1.12f * nw;
+		out->strat_ground *= (1.0f - 0.55f * nw);
+		out->atmo_floor_da = out->atmo_floor_da * (1.0f - nw) + 0.08f * nw;
+		out->aerial_lift *= (1.0f - 0.45f * nw);
+	}
+}
+
 /* Pre-DLSS-RR Stochastic Path-Traced Participating Media pass (lt/lt2_pt_volume.comp).
  * Runs in PT mode for interactive planar floor fog (Chill Out, c10, a50, d20) AND/OR
  * outdoor shadowed atmospheric sun shafts (a30, b30, c10, b40, Blood Gulch; controlled by
@@ -1478,11 +1723,15 @@ int xgpu_vulkan_lt2_pt_volume_draw(struct xgpu_vulkan_lt2_frame *frame, int has_
 {
 	struct pt_volume_own own;
 	struct xgpu_vulkan_capabilities vcaps;
+	struct volume_biome_profile prof;
 	float fog[4][4];
-	uint32_t lamp_count = 0u, flags = 0u, groups[3];
+	float sky_mean[3] = { 0.0f, 0.0f, 0.0f };
+	float atmo_rgb[3] = { 0.0f, 0.0f, 0.0f };
+	uint32_t lamp_count = 0u, flags = 0u, groups[3], biome = UINT32_MAX;
 	int written[1] = { LT2_IMAGE_PT_VOLUME };
-	int has_planar = 0, has_sun_shafts = 0, has_sun = 0, indoor_only = 0;
-	float atmo_lit = 0.0f;
+	int has_planar = 0, has_sun_shafts = 0, has_sun = 0, indoor_only = 0, fogged = 0;
+	int dense_fog = 0;
+	float atmo_lit = 0.0f, day_factor = 1.0f, z_floor = 0.0f;
 
 	volume_settings();
 	volume.pt_volume_drawn = 0;
@@ -1498,18 +1747,47 @@ int xgpu_vulkan_lt2_pt_volume_draw(struct xgpu_vulkan_lt2_frame *frame, int has_
 		return 0;
 	}
 
+	memset(fog, 0, sizeof(fog));
+	fogged = xgpu_vulkan_lt_fog_now(frame->pass->camera[0], fog);
+	indoor_only = xgpu_vulkan_lt2_sky_pvs_culled() != 0;
 	has_planar = volume.fog_sim_active && volume.fog_sim_valid && volume.fog_sim[volume.fog_sim_parity] != NULL;
 	has_sun = frame->common && frame->common->lane[LT2_LANE_LIGHTS][0] > 0u &&
-		!xgpu_vulkan_lt2_sky_pvs_culled() && !xgpu_vulkan_lt2_sun_absent();
+		!indoor_only && !xgpu_vulkan_lt2_sun_absent();
+	xgpu_vulkan_lt2_sky_tag_mean(sky_mean);
+	if (fogged && fog[1][2] > 1.0e-4f)
+		fog_sim_decode_color(fog[2][2], atmo_rgb);
+	biome = volume_detect_biome();
+	z_floor = volume_floor_z(frame->pass->camera[0], fog);
+	dense_fog = volume_fog_is_dense(frame->pass->camera[0], fog, z_floor);
+	day_factor = volume_day_factor(sky_mean, atmo_rgb, fogged && fog[1][2] > 1.0e-4f);
+	volume_biome_profile_get(biome, day_factor, dense_fog, &prof);
+
 	if (volume.sun_shafts_on && has_sun && xgpu_vulkan_lt2_bake_lattice() && !xgpu_vulkan_lt2_bake_holding())
 	{
 		xgpu_vulkan_capabilities(&vcaps);
-		if ((vcaps.pt_recommended || volume.sun_shafts_forced) &&
-			xgpu_vulkan_lt_fog_now(frame->pass->camera[0], fog))
+		if (vcaps.pt_recommended || volume.sun_shafts_forced)
 		{
-			atmo_lit = volume.lit >= 0.0f ? volume.lit : fog[3][1];
-			if (fog[1][2] > 0.02f && fog[1][1] > fog[1][0] + 1.0f && atmo_lit > 0.05f)
+			float floor_da = prof.atmo_floor_da * (0.45f + 0.55f * day_factor);
+
+			atmo_lit = fogged ? (volume.lit >= 0.0f ? volume.lit : fog[3][1])
+				: (volume.lit >= 0.0f ? volume.lit : 1.0f);
+			if (fogged && fog[1][2] > 0.02f && fog[1][1] > fog[1][0] + 1.0f && atmo_lit > 0.05f)
+			{
+				if (fog[1][2] < floor_da)
+					fog[1][2] = floor_da;
 				has_sun_shafts = 1;
+			}
+			else if (floor_da > 0.02f && atmo_lit > 0.05f)
+			{
+				/* Vacuum-air outdoor map: synthesize gentle far-ranged outdoor shaft medium. */
+				fog[1][0] = prof.atmo_floor_start;
+				fog[1][1] = prof.atmo_floor_end;
+				fog[1][2] = floor_da;
+				atmo_rgb[0] = sky_mean[0] > 1.0e-4f ? sky_mean[0] : 0.45f;
+				atmo_rgb[1] = sky_mean[1] > 1.0e-4f ? sky_mean[1] : 0.52f;
+				atmo_rgb[2] = sky_mean[2] > 1.0e-4f ? sky_mean[2] : 0.62f;
+				has_sun_shafts = 1;
+			}
 		}
 	}
 
@@ -1565,12 +1843,13 @@ int xgpu_vulkan_lt2_pt_volume_draw(struct xgpu_vulkan_lt2_frame *frame, int has_
 
 		memcpy(own.plane, volume.fog_sim_plane, sizeof(own.plane));
 		memcpy(own.fog_params, volume.fog_sim_params, sizeof(own.fog_params));
-		indoor_only = xgpu_vulkan_lt2_sky_pvs_culled() != 0;
 		own.planar_col[0] = volume.fog_sim_planar_col[0];
 		own.planar_col[1] = volume.fog_sim_planar_col[1];
 		own.planar_col[2] = volume.fog_sim_planar_col[2];
 		own.planar_col[3] = indoor_only ? 1.0f : 0.0f;
-		xgpu_vulkan_lt2_sky_tag_mean(own.sky_open);
+		own.sky_open[0] = sky_mean[0];
+		own.sky_open[1] = sky_mean[1];
+		own.sky_open[2] = sky_mean[2];
 		if (!indoor_only && !(own.sky_open[0] > 1.0e-5f || own.sky_open[1] > 1.0e-5f || own.sky_open[2] > 1.0e-5f) &&
 			(flags & 16u) == 0u)
 		{
@@ -1582,19 +1861,32 @@ int xgpu_vulkan_lt2_pt_volume_draw(struct xgpu_vulkan_lt2_frame *frame, int has_
 
 	if (has_sun_shafts)
 	{
-		float atmo_rgb[3];
+		float lit_clamped = atmo_lit > 1.0f ? 1.0f : atmo_lit;
+		float day_gain = dense_fog ? (0.45f + 0.55f * day_factor) : (0.28f + 0.72f * day_factor);
+		float tinted[3] = {
+			atmo_rgb[0] * prof.mie_tint[0],
+			atmo_rgb[1] * prof.mie_tint[1],
+			atmo_rgb[2] * prof.mie_tint[2]
+		};
+		float raw_lum = 0.2126f * atmo_rgb[0] + 0.7152f * atmo_rgb[1] + 0.0722f * atmo_rgb[2];
+		float tint_lum = 0.2126f * tinted[0] + 0.7152f * tinted[1] + 0.0722f * tinted[2];
+		float norm = (raw_lum > 1.0e-4f && tint_lum > 1.0e-4f) ? (raw_lum / tint_lum) : 1.0f;
 
 		flags |= 64u; /* VOL_FLAG_SUN_SHAFTS */
 		own.atmo_params[0] = fog[1][0]; /* atmospheric start distance */
 		own.atmo_params[1] = fog[1][1]; /* atmospheric opaque distance */
 		own.atmo_params[2] = fog[1][2]; /* atmospheric max density D_a */
-		own.atmo_params[3] = 0.14f * (atmo_lit > 1.0f ? 1.0f : atmo_lit);
-		fog_sim_decode_color(fog[2][2], atmo_rgb);
-		own.atmo_col[0] = atmo_rgb[0];
-		own.atmo_col[1] = atmo_rgb[1];
-		own.atmo_col[2] = atmo_rgb[2];
-		own.atmo_col[3] = 0.35f; /* forward Mie cone cos threshold (~70 deg half-angle) */
+		own.atmo_params[3] = prof.shaft_gain * lit_clamped * day_gain;
+		own.atmo_col[0] = tinted[0] * norm;
+		own.atmo_col[1] = tinted[1] * norm;
+		own.atmo_col[2] = tinted[2] * norm;
+		own.atmo_col[3] = prof.cone_min;
 	}
+
+	own.strata[0] = indoor_only ? 0.72f : prof.mie_g;
+	own.strata[1] = indoor_only ? 0.0f : prof.strat_ground;
+	own.strata[2] = (indoor_only || !(prof.strat_scale_h > 0.5f)) ? 0.0f : (1.0f / prof.strat_scale_h);
+	own.strata[3] = z_floor;
 
 	own.seed[0] = (uint32_t)xgpu_vulkan_frame_number();
 	own.seed[1] = flags;
@@ -1623,22 +1915,78 @@ int xgpu_vulkan_lt2_pt_volume_draw(struct xgpu_vulkan_lt2_frame *frame, int has_
 int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 {
 	struct volume_own own;
+	struct volume_biome_profile prof;
 	float fog[4][4];
-	uint32_t groups[3];
+	float atmo_rgb[3] = { 0.0f, 0.0f, 0.0f };
+	uint32_t groups[3], biome = UINT32_MAX;
 	int written[3] = { VOLUME_GRID, VOLUME_EDGES, LT2_IMAGE_OWN_LIGHTS + 3 }, fogged, reproj;
-	float lit;
+	int indoor_only, dense_fog = 0;
+	float lit, grid_g, day_factor = 1.0f, z_floor = 0.0f;
 
 	volume.sun_now = 0;
 	volume_settings();
 	if (!frame->pass)
 		return 0;
 	memset(&own, 0, sizeof(own));
+	memset(fog, 0, sizeof(fog));
 	fogged = xgpu_vulkan_lt_fog_now(frame->pass->camera[0], fog);
 	xgpu_vulkan_lt_fog_screen_now(own.screen);
-	own.mode[2] = volume.g;
 	memcpy(own.corners, frame->pass->corners, sizeof(own.corners));
 	xgpu_vulkan_lt2_sky_tag_mean(own.sky);
-	own.sky[3] = xgpu_vulkan_lt2_sky_pvs_culled() ? 1.0f : 0.0f;
+	indoor_only = xgpu_vulkan_lt2_sky_pvs_culled() != 0;
+	own.sky[3] = indoor_only ? 1.0f : 0.0f;
+
+	if (!indoor_only)
+	{
+		float sky_lum = 0.2126f * own.sky[0] + 0.7152f * own.sky[1] + 0.0722f * own.sky[2];
+		float floor_da;
+
+		if (fogged && fog[1][2] > 1.0e-4f)
+			fog_sim_decode_color(fog[2][2], atmo_rgb);
+		biome = volume_detect_biome();
+		z_floor = volume_floor_z(frame->pass->camera[0], fog);
+		dense_fog = volume_fog_is_dense(frame->pass->camera[0], fog, z_floor);
+		day_factor = volume_day_factor(own.sky, atmo_rgb, fogged && fog[1][2] > 1.0e-4f);
+		volume_biome_profile_get(biome, day_factor, dense_fog, &prof);
+		floor_da = prof.atmo_floor_da * (0.45f + 0.55f * day_factor);
+
+		if (xgpu_vulkan_lt2_bake_lattice() && (sky_lum > 0.01f || xgpu_vulkan_lt_sky_atmo_active()))
+		{
+			if (!fogged && floor_da > 0.02f)
+			{
+				/* Vacuum-air outdoor map: synthesize subtle far-ranged biome aerial perspective
+				 * derived from the map's own sky luminance (zero near washout, zero indoor leak). */
+				float synth_col[3];
+				float base_s = sky_lum > 0.02f ? 1.0f : 0.28f;
+
+				synth_col[0] = (sky_lum > 0.02f ? own.sky[0] : base_s) * prof.rayleigh_tint[0];
+				synth_col[1] = (sky_lum > 0.02f ? own.sky[1] : base_s) * prof.rayleigh_tint[1];
+				synth_col[2] = (sky_lum > 0.02f ? own.sky[2] : base_s) * prof.rayleigh_tint[2];
+				fog[1][0] = prof.atmo_floor_start;
+				fog[1][1] = prof.atmo_floor_end;
+				fog[1][2] = floor_da;
+				fog[2][2] = volume_pack_fog_color(synth_col);
+				fog[3][1] = 1.0f;
+				fogged = 1;
+			}
+			else if (fogged && fog[1][2] > 1.0e-4f && fog[1][2] < floor_da)
+			{
+				fog[1][2] = floor_da;
+			}
+		}
+		grid_g = volume.g_override ? volume.g : prof.grid_g;
+	}
+	else
+	{
+		memset(&prof, 0, sizeof(prof));
+		prof.mie_g = 0.72f;
+		prof.rayleigh_tint[0] = 1.0f;
+		prof.rayleigh_tint[1] = 1.0f;
+		prof.rayleigh_tint[2] = 1.0f;
+		grid_g = volume.g;
+	}
+	own.mode[2] = grid_g;
+
 	if (!fogged && !(own.screen[2] > 0.0f || own.screen[1] > own.screen[0]))
 	{
 		/* (no fog: not this lane's grid left bound from a frame before,
@@ -1677,8 +2025,25 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 	lit = volume.lit >= 0.0f ? volume.lit : fog[3][1];
 	own.mode[0] = lit;
 	own.mode[1] = fog[3][0];
+	/* Pack height-stratification & biome aerial metadata into lt2_volume_grid.comp's unused slots
+	 * (volume_pixels overwrites own.mode[3] and own.sun[1..2] afterwards for lt2_volume_sun.comp). */
+	{
+		float inv_h = (!indoor_only && prof.strat_scale_h > 0.5f) ? (1.0f / prof.strat_scale_h) : 0.0f;
+		uint32_t strat_bits = indoor_only ? 0u : volume_pack_half2x16(prof.strat_ground, inv_h);
+		uint32_t tint_bits = indoor_only
+			? volume_pack_unorm4x8(0.5f, 0.5f, 0.5f, 0.72f)
+			: volume_pack_unorm4x8(prof.rayleigh_tint[0] * 0.5f, prof.rayleigh_tint[1] * 0.5f,
+				prof.rayleigh_tint[2] * 0.5f, prof.mie_g);
+		int32_t z_bits = 0;
+
+		memcpy(&own.mode[3], &strat_bits, sizeof(strat_bits));
+		memcpy(&z_bits, &z_floor, sizeof(z_bits));
+		own.sun[1] = z_bits;
+		own.sun[2] = (int32_t)tint_bits;
+		own.sky[3] = indoor_only ? 1.0f : -prof.aerial_lift;
+	}
 	own.sun[0] = (fogged && lit > 0.0f && volume.sun_on && frame->common->lane[LT2_LANE_LIGHTS][0] != 0 &&
-		!xgpu_vulkan_lt2_sky_pvs_culled() && !xgpu_vulkan_lt2_sun_absent()) ? (int32_t)xgpu_vulkan_lt2_lights_air_stamp() : 0;
+		!indoor_only && !xgpu_vulkan_lt2_sun_absent()) ? (int32_t)xgpu_vulkan_lt2_lights_air_stamp() : 0;
 	reproj = xgpu_vulkan_lt2_lights_air_reprojected();
 	own.sun[3] = (reproj ? 1 : 0) | (volume.grid_fresh ? 2 : 0);
 	groups[0] = (XGPU_LT_GRID_WIDTH + 7) / 8;
@@ -1699,8 +2064,12 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 	volume.sun_now = volume_pixels(frame, &own);
 	xgpu_vulkan_lt_grid_set(volume.grid);
 	if (!volume.said || lit != volume.said_lit)
-		host_logf(HOST_LOG_INFO, "vulkan: lt2: the lit air drawn (the light grid's fog layers, g %.2f, the fog %.2f "
-			"lit%s)", volume.g, lit, volume.lit >= 0.0f ? ", HALO_LT2_VOLUME_LIT" : lit < 1.0f ? ", the level's" : "");
+		host_logf(HOST_LOG_INFO, "vulkan: lt2: the lit air drawn (biome %s, %s, g %.2f, mie %.2f, strat %.2f/%.0fwu, "
+			"atmo %.2f [%.0f..%.0f], day %.2f, lit %.2f%s)",
+			volume_biome_name(biome), indoor_only ? "indoor" : "outdoor",
+			grid_g, prof.mie_g, indoor_only ? 0.0f : prof.strat_ground, indoor_only ? 0.0f : prof.strat_scale_h,
+			fog[1][2], fog[1][0], fog[1][1], day_factor, lit,
+			volume.lit >= 0.0f ? ", HALO_LT2_VOLUME_LIT" : lit < 1.0f ? ", the level's" : "");
 	volume.said = 1;
 	volume.said_lit = lit;
 	return 1;
@@ -1724,25 +2093,6 @@ void xgpu_vulkan_lt2_volume_prepare(void)
 struct xgpu_vulkan_image *xgpu_vulkan_lt2_volume_sun(void)
 {
 	return volume.sun_now ? volume.sun : NULL;
-}
-
-static uint16_t volume_float_to_f16(float value)
-{
-	uint32_t bits, sign, exp, mant;
-
-	memcpy(&bits, &value, sizeof(bits));
-	sign = (bits >> 16) & 0x8000u;
-	exp = (bits >> 23) & 0xFFu;
-	mant = bits & 0x7FFFFFu;
-	if (exp == 0u)
-		return (uint16_t)sign;
-	if (exp == 0xFFu)
-		return (uint16_t)(sign | 0x7C00u | (mant ? 1u : 0u));
-	if (exp > 142u)
-		return (uint16_t)(sign | 0x7BFFu);
-	if (exp < 113u)
-		return (uint16_t)sign;
-	return (uint16_t)(sign | ((exp - 112u) << 10) | ((mant + 0x1000u) >> 13));
 }
 
 void xgpu_vulkan_lt2_volume_set_corners(const int32_t corners[4])

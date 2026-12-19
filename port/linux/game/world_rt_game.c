@@ -78,6 +78,7 @@ render-only.
 #include "render/render.h"
 #include "render/render_particles.h"
 #include "render/render_sprite.h"
+#include "photo_mode.h"
 #include "rasterizer/rasterizer_console_vars.h"
 #include "lt_light_colour.h"
 #include "../src/xgpu_coverage.h"
@@ -2193,11 +2194,12 @@ static int world_rt_multi_lod_log_enabled(void)
 	return cached;
 }
 
-static boolean world_rt_lod_object_pinned(long object_index, struct object_datum const *object)
+static boolean world_rt_lod_object_pinned(long object_index, struct object_datum const *object, boolean in_photo_mode)
 {
 	short lp;
 	real_point3d origin;
 	real dx, dy, dz;
+	real pin_dist_sq = in_photo_mode ? 144.0f : 64.0f; /* < 12.0 wu in Photo Mode, < 8.0 wu in gameplay */
 
 	if (world_rt_pin_frame_serial != world_rt_frame_serial)
 	{
@@ -2252,35 +2254,67 @@ static boolean world_rt_lod_object_pinned(long object_index, struct object_datum
 	dx = origin.x - render.camera.position.x;
 	dy = origin.y - render.camera.position.y;
 	dz = origin.z - render.camera.position.z;
-	if (dx * dx + dy * dy + dz * dz < 64.0f) /* < 8.0 world units */
+	if (dx * dx + dy * dy + dz * dz < pin_dist_sq)
 		return TRUE;
 
 	return FALSE;
 }
 
-/* Evaluate hysteretic band for an object using +-25% deadbands and 15-tick hold:
-   Hero LOD0:    enter >= 160 px, exit < 120 px
-   Mid  LOD1:    enter >=  65 px, exit <  48 px
-   Far  LOD2:    enter >=  24 px, exit <  18 px
-   Distant LOD3: < 18 px */
+/* Evaluate hysteretic band for an object using 480p virtual-pixel thresholds
+   calibrated for modern 1440p/4K displays, +-15-20% deadbands, and 15-tick hold:
+   Hero LOD0:    init >= 70 px, enter >= 80 px, exit < 60 px
+   Mid  LOD1:    init >= 32 px, enter >= 36 px, exit < 27 px
+   Far  LOD2:    init >= 14 px, enter >= 16 px, exit < 12 px
+   Distant LOD3: < 12 px
+   In Photo Mode, simulation ticks (game_time_get) are paused, so hold-tick
+   gating is bypassed completely and close/mid/zoomed subjects (>= 40 px or
+   < 12 wu) upgrade immediately to Hero LOD0. */
 static short world_rt_lod_select_band(long definition, long object_index, struct object_datum const *object, real pixels)
 {
 	unsigned long slot = (unsigned long)object_index & (WORLD_RT_LOD_CACHE_SIZE - 1);
 	struct world_rt_lod_state *state = &world_rt_lod_cache[slot];
 	long now_tick = game_time_get();
-	boolean pinned = world_rt_lod_object_pinned(object_index, object);
+	boolean in_photo_mode = photo_mode_active() ? TRUE : FALSE;
+	boolean pinned = world_rt_lod_object_pinned(object_index, object, in_photo_mode);
 	short band, desired;
 
 	if (!valid_real(pixels) || pixels < 0.0f)
 		pinned = TRUE;
 
-	if (!state->valid || state->object_index != object_index || state->definition != definition)
+	if (in_photo_mode)
 	{
-		if (pinned || pixels >= 140.0f)
+		if (pinned || pixels >= 40.0f)
+			desired = WORLD_RT_LOD_BAND_HERO;
+		else if (pixels >= 18.0f)
+			desired = WORLD_RT_LOD_BAND_MID;
+		else if (pixels >= 8.0f)
+			desired = WORLD_RT_LOD_BAND_FAR;
+		else
+			desired = WORLD_RT_LOD_BAND_DISTANT;
+
+		if (!state->valid || state->object_index != object_index || state->definition != definition)
+		{
+			state->object_index = object_index;
+			state->definition = definition;
+			state->last_switch_tick = now_tick;
+			state->band = desired;
+			state->valid = 1;
+		}
+		else if (state->band != desired)
+		{
+			state->band = desired;
+			state->last_switch_tick = now_tick;
+			world_rt_lod_log_switches++;
+		}
+		band = desired;
+	}
+	else if (!state->valid || state->object_index != object_index || state->definition != definition)
+	{
+		if (pinned || pixels >= 70.0f)
 			band = WORLD_RT_LOD_BAND_HERO;
-		else if (pixels >= 56.0f)
+		else if (pixels >= 32.0f)
 			band = WORLD_RT_LOD_BAND_MID;
-		else if (pixels >= 21.0f)
+		else if (pixels >= 14.0f)
 			band = WORLD_RT_LOD_BAND_FAR;
 		else
 			band = WORLD_RT_LOD_BAND_DISTANT;
@@ -2308,38 +2342,38 @@ static short world_rt_lod_select_band(long definition, long object_index, struct
 
 		if (band == WORLD_RT_LOD_BAND_HERO)
 		{
-			if (pixels < 18.0f)
+			if (pixels < 12.0f)
 				desired = WORLD_RT_LOD_BAND_DISTANT;
-			else if (pixels < 48.0f)
+			else if (pixels < 27.0f)
 				desired = WORLD_RT_LOD_BAND_FAR;
-			else if (pixels < 120.0f)
+			else if (pixels < 60.0f)
 				desired = WORLD_RT_LOD_BAND_MID;
 		}
 		else if (band == WORLD_RT_LOD_BAND_MID)
 		{
-			if (pixels >= 160.0f)
+			if (pixels >= 80.0f)
 				desired = WORLD_RT_LOD_BAND_HERO;
-			else if (pixels < 18.0f)
+			else if (pixels < 12.0f)
 				desired = WORLD_RT_LOD_BAND_DISTANT;
-			else if (pixels < 48.0f)
+			else if (pixels < 27.0f)
 				desired = WORLD_RT_LOD_BAND_FAR;
 		}
 		else if (band == WORLD_RT_LOD_BAND_FAR)
 		{
-			if (pixels >= 160.0f)
+			if (pixels >= 80.0f)
 				desired = WORLD_RT_LOD_BAND_HERO;
-			else if (pixels >= 65.0f)
+			else if (pixels >= 36.0f)
 				desired = WORLD_RT_LOD_BAND_MID;
-			else if (pixels < 18.0f)
+			else if (pixels < 12.0f)
 				desired = WORLD_RT_LOD_BAND_DISTANT;
 		}
 		else
 		{
-			if (pixels >= 160.0f)
+			if (pixels >= 80.0f)
 				desired = WORLD_RT_LOD_BAND_HERO;
-			else if (pixels >= 65.0f)
+			else if (pixels >= 36.0f)
 				desired = WORLD_RT_LOD_BAND_MID;
-			else if (pixels >= 24.0f)
+			else if (pixels >= 16.0f)
 				desired = WORLD_RT_LOD_BAND_FAR;
 		}
 

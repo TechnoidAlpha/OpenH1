@@ -31,6 +31,13 @@ layout(location = 4) flat in uint v_mat_id;
 layout(location = 5) flat in uint v_pt_flags;
 layout(location = 6) in vec3 v_motion_curr;
 layout(location = 7) in vec3 v_motion_prev;
+layout(location = 8) flat in uvec2 v_ground_meta;
+
+const uint BIOME_BEACH    = 0u;
+const uint BIOME_DESERT   = 1u;
+const uint BIOME_FOREST   = 2u;
+const uint BIOME_SNOW     = 3u;
+const uint BIOME_VOLCANIC = 4u;
 
 layout(location = 0) out vec4 diffuse_albedo;
 layout(location = 1) out vec4 emission;
@@ -159,21 +166,29 @@ void main()
     bool foliage = is_grass;
     float foliage_trans = 0.0;
 
+    uint biome = cc.global_meta.z;
+    uint proto_id = v_ground_meta.y;
+    bool has_soil = (v_ground_meta.x != 0u);
+    vec4 soil_pk = has_soil ? unpackUnorm4x8(v_ground_meta.x) : vec4(0.0);
+    vec3 soil_lin = soil_pk.rgb * soil_pk.rgb;
+    float ctx_w = soil_pk.a;
+    float h = clamp(v_uv.x, 0.0, 1.0);
+
     if (is_grass)
     {
-        // Curved grass blades & Astra straw-strawland sun-cured dry straw:
+        // Curved grass blades, coastal dune grass, desert sagebrush scrub & woodland ferns:
         //   v_uv.x          = root-to-tip height t [0..1]
-        //   v_uv.y          = per-blade Astra grass.py dry straw weight [0..1]
+        //   v_uv.y          = per-blade dry straw weight [0..1]
         //   v_color_kind.a  = per-instance border / moisture / boulder-collar dryness [0..1]
-        float h = clamp(v_uv.x, 0.0, 1.0);
         float blade_dry = clamp(v_uv.y, 0.0, 1.0);
         float inst_dry = clamp(v_color_kind.a, 0.0, 1.0);
         float dist_agg = smoothstep(6.0, 24.0, depth);
+        bool is_desert_scrub = (biome == BIOME_DESERT && proto_id == 2u);
+        bool is_forest_fern  = (biome == BIOME_FOREST && (proto_id == 2u || proto_id == 4u));
 
         // Smoothly cure remaining green blades inside dry borders / boulder collars toward
-        // Astra's sun-bleached golden straw (sRGB [0.885, 0.717, 0.366] -> linear [0.45, 0.288, 0.068])
-        // without double-tinting blades already cured in the prototype.
-        float extra_dry = max(0.0, inst_dry - blade_dry) * smoothstep(0.06, 0.85, inst_dry);
+        // Astra's sun-bleached golden straw without double-tinting cured scrub or lush forest ferns.
+        float extra_dry = is_forest_fern ? 0.0 : (max(0.0, inst_dry - blade_dry) * smoothstep(0.06, 0.85, inst_dry));
         float cure_w = clamp(extra_dry * mix(0.54, 1.0, h), 0.0, 0.90);
         if (cure_w > 0.001)
         {
@@ -185,66 +200,231 @@ void main()
             albedo = mix(albedo, straw_col, cure_w);
         }
 
+        // Physical root-to-ground albedo grounding + mid/far harmonization with terrain_pbr.glsl soil
+        if (has_soil)
+        {
+            float root_ground = (1.0 - smoothstep(0.0, 0.28, h)) * (1.0 - 0.35 * dist_agg);
+            albedo = mix(albedo, soil_lin * 0.92, root_ground * 0.56);
+            albedo = mix(albedo, mix(albedo, soil_lin, 0.22), dist_agg * 0.65);
+        }
+
         float dry_total = clamp(max(blade_dry, inst_dry * 0.92), 0.0, 1.0);
-        // Analytical root contact darkening grounds close-up blades into soil, gently relaxing at
-        // mid-far distance so thinning blades match the aggregate terrain_pbr.glsl grass carpet.
-        float root_ao = mix(mix(0.68, 1.0, smoothstep(0.0, 0.42, h)), 1.0, 0.28 * dist_agg);
-        float tip_lift_near = mix(
-            mix(0.96, 1.14, smoothstep(0.12, 0.95, h)),
-            mix(0.94, 1.08, smoothstep(0.12, 0.95, h)),
-            dry_total);
-        // Converge mid/far blade luminance smoothly onto the aggregate terrain_pbr.glsl turf carpet
-        // so thinning 3D blades never form a brighter foreground ring ahead of the player/Warthog.
+        // Root contact crevice AO grounds close-up blades into soil, gently relaxing at mid-far distance
+        float root_ao = mix(mix(0.58, 1.0, smoothstep(0.0, 0.40, h)), 1.0, 0.34 * dist_agg);
+        float tip_lift_near = is_forest_fern
+            ? mix(0.92, 1.16, smoothstep(0.10, 0.95, h))
+            : mix(
+                mix(0.96, 1.14, smoothstep(0.12, 0.95, h)),
+                mix(0.94, 1.08, smoothstep(0.12, 0.95, h)),
+                dry_total);
         float tip_lift = mix(tip_lift_near, 0.94, 0.48 * dist_agg) * root_ao;
-        // Live blades keep vibrant emerald backlit chlorophyll glow; dry straw shifts warmer/ochre so
-        // thin-blade backlit sun scattering (pt_di_core.glsl) reads as warm golden amber, never neon green.
-        vec3 live_tint = mix(vec3(0.96, 1.00, 0.92), vec3(1.06, 1.04, 0.90), h);
+
+        vec3 live_tint = is_forest_fern
+            ? mix(vec3(0.90, 1.00, 0.88), vec3(1.04, 1.10, 0.86), h)
+            : mix(vec3(0.96, 1.00, 0.92), vec3(1.06, 1.04, 0.90), h);
         vec3 dry_tint = mix(vec3(1.03, 0.94, 0.82), vec3(1.10, 0.97, 0.80), h);
         vec3 sun_tint = mix(mix(live_tint, dry_tint, dry_total), vec3(0.98, 1.00, 0.96), 0.35 * dist_agg);
         albedo = clamp(albedo * tip_lift * sun_tint, vec3(0.014), vec3(0.92));
 
-        // Waxy live chlorophyll up close (0.44..0.54) vs fibrous matte sun-cured straw (0.68..0.78),
-        // aggregating smoothly with distance (18..73m) toward the matte turf canopy BRDF so distant
-        // blades match bare aggregate turf reflectance (r_share 0.76 -> 0.90) with zero bright/dark ring.
-        float green_r = mix(0.54, 0.44, h);
-        float straw_r = mix(0.78, 0.68, h);
-        roughness = clamp(mix(green_r, straw_r, dry_total) + 0.38 * dist_agg, 0.44, 0.92);
-        f0 = vec3(mix(mix(0.028, 0.018, dry_total), 0.010, dist_agg));
-        f90 = vec3(mix(mix(0.32, 0.22, dry_total), 0.11, dist_agg));
-        foliage_trans = mix(0.22, 0.06, dist_agg);
+        if (is_desert_scrub)
+        {
+            // Woody-stemmed dry canyon sagebrush / arid scrub: matte fibrous cuticle
+            roughness = clamp(mix(0.84, 0.68, h) + 0.14 * dist_agg, 0.66, 0.94);
+            f0 = vec3(mix(0.018, 0.012, dist_agg));
+            f90 = vec3(mix(0.18, 0.10, dist_agg));
+            foliage_trans = mix(0.11, 0.04, dist_agg);
+        }
+        else if (is_forest_fern)
+        {
+            // Broad woodland fern / sedge rosettes: waxy cuticle sheen + lush emerald translucency
+            roughness = clamp(mix(0.52, 0.40, h) + 0.36 * dist_agg, 0.38, 0.88);
+            f0 = vec3(mix(0.034, 0.014, dist_agg));
+            f90 = vec3(mix(0.38, 0.14, dist_agg));
+            foliage_trans = mix(0.26, 0.08, dist_agg);
+        }
+        else
+        {
+            float green_r = mix(0.54, 0.44, h);
+            float straw_r = mix(0.78, 0.68, h);
+            roughness = clamp(mix(green_r, straw_r, dry_total) + 0.38 * dist_agg, 0.44, 0.92);
+            f0 = vec3(mix(mix(0.028, 0.018, dry_total), 0.010, dist_agg));
+            f90 = vec3(mix(mix(0.32, 0.22, dry_total), 0.11, dist_agg));
+            foliage_trans = mix(0.22, 0.06, dist_agg);
+        }
     }
-    else if (is_shell)
+    else if (biome == BIOME_SNOW)
     {
-        // Sun-bleached scalloped shell chip with subtle pearlescent sheen
-        float sheen = 0.90 + 0.16 * clamp(v_uv.x, 0.0, 1.0);
-        albedo = clamp(albedo * sheen, vec3(0.04), vec3(0.94));
-        roughness = 0.46;
-        f0 = vec3(0.045);
+        float dist_aa = 1.0 - smoothstep(4.5, 13.0, depth);
+        float micro = clutter_noise3(v_world_pos * 180.0) * dist_aa;
+        float sparkle = smoothstep(0.52, 0.92, clutter_noise3(v_world_pos * 420.0 + vec3(5.1, -3.7, 2.3))) * dist_aa;
+        float root_ground = 1.0 - smoothstep(0.0, 0.26, h);
+
+        if (is_shell)
+        {
+            // Sharp crystalline faceted blue-white glacial ice shards (mat 4081)
+            float fresnel = pow(clamp(1.0 - max(dot(n, V), 0.0), 0.0, 1.0), 2.5);
+            vec3 ice_rim = vec3(0.68, 0.88, 0.98);
+            vec3 ice_col = albedo * (0.94 + 0.10 * micro) + vec3(0.05, 0.09, 0.12) * sparkle;
+            ice_col = mix(ice_col, ice_rim, 0.32 * fresnel);
+            if (has_soil)
+                ice_col = mix(ice_col, mix(soil_lin, vec3(0.62, 0.76, 0.88), 0.35), root_ground * 0.48);
+            float root_ao = mix(0.78, 1.0, smoothstep(0.0, 0.28, h));
+            albedo = clamp(ice_col * root_ao, vec3(0.18, 0.28, 0.38), vec3(0.95));
+            roughness = clamp(mix(0.30, 0.14, smoothstep(0.12, 0.88, h)) - 0.04 * sparkle, 0.12, 0.36);
+            f0 = vec3(0.038, 0.046, 0.056);
+            f90 = vec3(0.76, 0.88, 0.96);
+        }
+        else if (is_scree)
+        {
+            // Frost-rimed dark alpine slate talus scree (mat 4083, rock/slope margins only)
+            float up_frost = smoothstep(0.42, 0.88, raw_face.z) * clamp(0.45 + 0.55 * ctx_w + 0.28 * micro, 0.0, 1.0);
+            vec3 slate_col = albedo * (0.96 + 0.14 * micro);
+            vec3 frost_col = vec3(0.64, 0.74, 0.86) + vec3(0.08) * sparkle;
+            vec3 col = mix(slate_col, frost_col, up_frost * 0.68);
+            if (has_soil)
+                col = mix(col, soil_lin * 0.88, root_ground * 0.50);
+            float root_ao = mix(0.68, 1.0, smoothstep(0.0, 0.30, h));
+            albedo = clamp(col * root_ao, vec3(0.04), vec3(0.88));
+            roughness = clamp(mix(0.84, 0.46, up_frost * 0.75) - 0.05 * sparkle, 0.40, 0.88);
+            f0 = vec3(mix(0.032, 0.044, up_frost));
+            f90 = vec3(mix(0.32, 0.54, up_frost));
+        }
+        else
+        {
+            // Wind-sculpted sastrugi snow/ice crust ridges (mat 4080): melt seamlessly into snowfield
+            vec3 snow_base = has_soil ? mix(albedo, soil_lin * 1.04, 0.55) : albedo;
+            vec3 col = mix(snow_base, albedo + vec3(0.04, 0.06, 0.08) * sparkle, smoothstep(0.18, 0.85, h));
+            if (has_soil)
+                col = mix(col, soil_lin, root_ground * 0.72);
+            float root_ao = mix(0.88, 1.0, smoothstep(0.0, 0.32, h));
+            albedo = clamp(col * root_ao, vec3(0.32, 0.38, 0.46), vec3(0.96));
+            float glaze = smoothstep(0.45, 0.95, h);
+            roughness = clamp(mix(0.74, 0.36, glaze) - 0.06 * sparkle, 0.30, 0.80);
+            f0 = vec3(mix(0.026, 0.042, glaze));
+            f90 = vec3(mix(0.32, 0.52, glaze));
+        }
+    }
+    else if (biome == BIOME_VOLCANIC)
+    {
+        float dist_aa = 1.0 - smoothstep(4.5, 13.0, depth);
+        float micro = clutter_noise3(v_world_pos * 190.0) * dist_aa;
+        float root_ground = 1.0 - smoothstep(0.0, 0.25, h);
+        float root_ao = mix(0.64, 1.0, smoothstep(0.0, 0.28, h));
+
+        if (is_shell)
+        {
+            // Glassy fractured obsidian splinter (mat 4081)
+            vec3 obs_col = albedo * (0.94 + 0.14 * micro);
+            if (has_soil)
+                obs_col = mix(obs_col, soil_lin * 0.90, root_ground * 0.42);
+            albedo = clamp(obs_col * root_ao, vec3(0.022), vec3(0.24));
+            roughness = clamp(mix(0.32, 0.16, smoothstep(0.18, 0.88, h)), 0.15, 0.36);
+            f0 = vec3(0.052, 0.050, 0.058);
+            f90 = vec3(0.68);
+        }
+        else
+        {
+            // Sharp angular pitted dark basalt shard & charred volcanic talus (mat 4080/4083)
+            float up_ash = smoothstep(0.55, 0.94, raw_face.z) * (0.18 + 0.22 * (1.0 - ctx_w));
+            vec3 ash_col = has_soil ? (soil_lin * 1.06) : vec3(0.11, 0.105, 0.11);
+            vec3 col = albedo * (0.96 + 0.16 * micro);
+            col = mix(col, ash_col, up_ash);
+            if (has_soil)
+                col = mix(col, soil_lin * 0.92, root_ground * 0.52);
+            albedo = clamp(col * root_ao, vec3(0.024), vec3(0.36));
+            roughness = clamp(mix(0.88, 0.76 + 0.08 * micro, smoothstep(0.12, 0.55, h)), 0.70, 0.92);
+            f0 = vec3(0.036);
+            f90 = vec3(0.34);
+        }
+    }
+    else if (biome == BIOME_BEACH && is_shell)
+    {
+        // Sun-bleached scalloped coastal shell chip with pearlescent sheen + sand-rooted collar
+        float sheen = 0.90 + 0.16 * h;
+        vec3 col = albedo * sheen;
+        float root_ground = 1.0 - smoothstep(0.0, 0.24, h);
+        if (has_soil)
+            col = mix(col, soil_lin * 0.96, root_ground * 0.45);
+        float root_ao = mix(0.74, 1.0, smoothstep(0.0, 0.26, h));
+        albedo = clamp(col * root_ao, vec3(0.04), vec3(0.94));
+        roughness = mix(0.54, 0.40, h);
+        f0 = vec3(0.048);
         f90 = vec3(0.72);
+    }
+    else if ((biome == BIOME_BEACH || biome == BIOME_FOREST) && is_scree)
+    {
+        // Weathered coastal driftwood (BEACH) or damp woodland bark/root chip (FOREST)
+        float dist_aa = 1.0 - smoothstep(4.0, 12.0, depth);
+        float grain = clutter_noise3(v_world_pos * vec3(120.0, 120.0, 320.0)) * dist_aa;
+        float root_ground = 1.0 - smoothstep(0.0, 0.26, h);
+        float root_ao = mix(0.66, 1.0, smoothstep(0.0, 0.28, h));
+        vec3 col = albedo * (0.96 + 0.14 * grain);
+        if (has_soil)
+            col = mix(col, soil_lin * 0.92, root_ground * 0.52);
+        albedo = clamp(col * root_ao, vec3(0.028), vec3(0.78));
+        roughness = clamp(0.86 + 0.05 * grain - 0.16 * (biome == BIOME_BEACH ? ctx_w : 0.0), 0.62, 0.94);
+        f0 = vec3(0.024);
+        f90 = vec3(0.24);
+    }
+    else if (biome == BIOME_FOREST)
+    {
+        // Moss-capped woodland river stone (mat 4080): velvety upward-face emerald moss + damp flanks
+        float dist_aa = 1.0 - smoothstep(4.0, 12.0, depth);
+        float broad = clutter_noise3(v_world_pos * 135.0) * dist_aa;
+        float root_ground = 1.0 - smoothstep(0.0, 0.26, h);
+        float root_ao = mix(0.62, 1.0, smoothstep(0.0, 0.30, h));
+        float up_moss = smoothstep(0.42, 0.88, raw_face.z) * clamp(0.42 + 0.58 * ctx_w + 0.28 * broad, 0.0, 1.0);
+        vec3 rock_col = albedo * (0.94 + 0.14 * broad);
+        vec3 moss_col = vec3(0.072, 0.148, 0.040) * (0.90 + 0.24 * broad);
+        vec3 col = mix(rock_col, moss_col, up_moss * 0.78);
+        if (has_soil)
+            col = mix(col, soil_lin * 0.88, root_ground * 0.54);
+        albedo = clamp(col * root_ao, vec3(0.022), vec3(0.64));
+        roughness = clamp(mix(0.60 + 0.08 * broad, 0.91, up_moss), 0.50, 0.95);
+        f0 = vec3(mix(0.036, 0.022, up_moss));
+        f90 = vec3(mix(0.38, 0.22, up_moss));
+    }
+    else if (biome == BIOME_BEACH)
+    {
+        // Tide-worn coastal cobbles (mat 4080): physical shoreline wet-vs-dry roughness contrast
+        float dist_aa = 1.0 - smoothstep(4.0, 12.0, depth);
+        float grain = clutter_noise3(v_world_pos * 170.0) * dist_aa;
+        float wet = clamp(ctx_w, 0.0, 1.0);
+        float root_ground = 1.0 - smoothstep(0.0, 0.26, h);
+        float root_ao = mix(0.72, 1.0, smoothstep(0.0, 0.28, h));
+        vec3 col = albedo * (0.96 + 0.10 * grain) * mix(1.0, 0.68, wet);
+        if (has_soil)
+            col = mix(col, soil_lin * mix(0.98, 0.74, wet), root_ground * 0.52);
+        albedo = clamp(col * root_ao, vec3(0.035), vec3(0.88));
+        roughness = clamp(mix(0.76 + 0.06 * grain, 0.26 + 0.06 * grain, wet), 0.20, 0.86);
+        f0 = vec3(mix(0.032, 0.048, wet));
+        f90 = vec3(mix(0.36, 0.64, wet));
     }
     else
     {
-        // Weathered mineral scree stones & pebbles (earth.comp h.id == 1u):
-        // Bright warm sunlit sandstone/limestone top faces with dusty collar & quartz micro-flecks.
+        // Desert stratified angular canyon sandstone talus & gravel (mat 4080 / 4083):
+        // Warm sunlit sandstone/limestone bedding, quartz micro-flecks & soil-rooted base collar.
         const mat3 STONE_ROT = mat3(0.36, 0.48, -0.80, -0.80, 0.60, 0.0, 0.48, 0.64, 0.60);
         vec3 sp = STONE_ROT * v_world_pos;
         float dist_aa = 1.0 - smoothstep(4.0, 12.0, depth);
         float broad = clutter_noise3(sp * 145.0) * dist_aa;
         float fleck = clutter_noise3(sp * 420.0 + vec3(11.7, -5.3, 8.1)) * dist_aa;
-        float h = clamp(v_uv.x, 0.0, 1.0);
         float exposed = smoothstep(0.04, 0.30, h + 0.05 * broad);
         float up_dust = smoothstep(0.35, 0.92, raw_face.z);
         float quartz = smoothstep(0.38, 0.86, fleck + 0.35 * broad) * dist_aa;
         float bedding = dot(v_world_pos, vec3(75.0, -178.0, 645.0)) + 0.72 * broad;
         float vein = pow(max(cos(bedding), 0.0), 8.0) * (1.0 - smoothstep(1.4, 5.0, depth));
 
-        // Preserve warm sun-bleached canyon rock brightness (no dark crushing) + pale dusty top film
         float dust_w = clamp(v_color_kind.a, 0.0, 0.65);
         vec3 rock_col = albedo * (1.00 + 0.09 * broad + 0.10 * fleck + 0.10 * vein + 0.18 * quartz);
         vec3 dusty_col = albedo * vec3(1.12, 1.08, 1.03) + vec3(0.032, 0.024, 0.015);
-        albedo = mix(dusty_col, rock_col, exposed);
-        albedo = mix(albedo, dusty_col, up_dust * (is_scree ? 0.12 : clamp(0.22 + 0.28 * dust_w, 0.22, 0.44)));
-        albedo = clamp(albedo, vec3(0.030), is_scree ? vec3(0.68) : vec3(0.92));
+        vec3 col = mix(dusty_col, rock_col, exposed);
+        col = mix(col, dusty_col, up_dust * (is_scree ? 0.18 : clamp(0.22 + 0.28 * dust_w, 0.22, 0.44)));
+        float root_ground = 1.0 - smoothstep(0.0, 0.26, h);
+        if (has_soil)
+            col = mix(col, soil_lin * 0.96, root_ground * 0.54);
+        float root_ao = mix(0.72, 1.0, smoothstep(0.0, 0.28, h));
+        albedo = clamp(col * root_ao, vec3(0.030), is_scree ? vec3(0.76) : vec3(0.92));
 
         float base_r = is_scree ? 0.84 : 0.82;
         roughness = mix(0.88, clamp(base_r + 0.045 * broad - 0.045 * quartz - 0.030 * vein, 0.78, 0.88), exposed);

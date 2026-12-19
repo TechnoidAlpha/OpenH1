@@ -214,6 +214,86 @@ def test_map_biome_ground_shader_classification(tmp_path):
             };
             assert(xgpu_vulkan_scenery_detect_map_biome(ratrace, ARR_LEN(ratrace)) == XGPU_SCENERY_ROCK_DESERT);
 
+            /* Per-surface archetype classification on mixed-surface retail & Custom Edition maps */
+            {
+                uint32_t prof = 0u;
+                uint32_t fam;
+
+                /* b40 / c40: mixed snow canyon floor, frozen glacial ice lakes, dark rock wall, snow ledges */
+                fam = xgpu_vulkan_scenery_classify_shader_ex("levels/b40/shaders/b40_cliff_cmap", XGPU_SCENERY_ROCK_SNOW, 1, &prof);
+                assert(fam == XGPU_SCENERY_FAMILY_TERRAIN && prof == XGPU_SCENERY_TERRAIN_SNOW_DRIFT);
+                fam = xgpu_vulkan_scenery_classify_shader_ex("levels/b40/shaders/b40_cliff_cmapb", XGPU_SCENERY_ROCK_SNOW, 1, &prof);
+                assert(fam == XGPU_SCENERY_FAMILY_TERRAIN && prof == XGPU_SCENERY_TERRAIN_SNOW_DRIFT);
+                fam = xgpu_vulkan_scenery_classify_shader_ex("levels/b40/shaders/b40_cliff_ice", XGPU_SCENERY_ROCK_SNOW, 1, &prof);
+                assert(fam == XGPU_SCENERY_FAMILY_TERRAIN && prof == XGPU_SCENERY_TERRAIN_GLACIAL_ICE);
+                fam = xgpu_vulkan_scenery_classify_shader_ex("levels/b40/shaders/b40_cliff_iceb", XGPU_SCENERY_ROCK_SNOW, 1, &prof);
+                assert(fam == XGPU_SCENERY_FAMILY_TERRAIN && prof == XGPU_SCENERY_TERRAIN_GLACIAL_ICE);
+                fam = xgpu_vulkan_scenery_classify_shader_ex("levels/b40/shaders/b40_cliff_wall", XGPU_SCENERY_ROCK_SNOW, 1, &prof);
+                assert(fam == XGPU_SCENERY_FAMILY_CLIFF && prof == XGPU_SCENERY_CLIFF_SNOW_ROCK);
+                fam = xgpu_vulkan_scenery_classify_shader_ex("levels/b40/shaders/b40_cliff_snow", XGPU_SCENERY_ROCK_SNOW, 1, &prof);
+                assert(fam == XGPU_SCENERY_FAMILY_CLIFF && prof == XGPU_SCENERY_CLIFF_SNOW_LEDGE);
+
+                /* sidewinder: snow ground + glacial ice floor + glacial ice cliff */
+                fam = xgpu_vulkan_scenery_classify_shader_ex("levels/test/sidewinder/shaders/sidewinder ground", XGPU_SCENERY_ROCK_SNOW, 2, &prof);
+                assert(fam == XGPU_SCENERY_FAMILY_TERRAIN && prof == XGPU_SCENERY_TERRAIN_SNOW_DRIFT);
+                fam = xgpu_vulkan_scenery_classify_shader_ex("levels/test/sidewinder/shaders/sidewinder ice", XGPU_SCENERY_ROCK_SNOW, 2, &prof);
+                assert(fam == XGPU_SCENERY_FAMILY_TERRAIN && prof == XGPU_SCENERY_TERRAIN_GLACIAL_ICE);
+                fam = xgpu_vulkan_scenery_classify_shader_ex("levels/test/sidewinder/shaders/sidewinder cliff", XGPU_SCENERY_ROCK_SNOW, 2, &prof);
+                assert(fam == XGPU_SCENERY_FAMILY_CLIFF && prof == XGPU_SCENERY_CLIFF_ICE);
+
+                /* c10: swamp mud + mossy forest floor + mossy boulders */
+                fam = xgpu_vulkan_scenery_classify_shader_ex("levels/c10/shaders/swamp_a", XGPU_SCENERY_ROCK_FOREST, 1, &prof);
+                assert(fam == XGPU_SCENERY_FAMILY_TERRAIN && prof == XGPU_SCENERY_TERRAIN_SWAMP_MUD);
+                fam = xgpu_vulkan_scenery_classify_shader_ex("levels/c10/shaders/swamp_b_outer", XGPU_SCENERY_ROCK_FOREST, 1, &prof);
+                assert(fam == XGPU_SCENERY_FAMILY_TERRAIN && prof == XGPU_SCENERY_TERRAIN_SWAMP_MUD);
+                fam = xgpu_vulkan_scenery_classify_shader_ex("levels/c10/shaders/c10 moss", XGPU_SCENERY_ROCK_FOREST, 1, &prof);
+                assert(fam == XGPU_SCENERY_FAMILY_TERRAIN && prof == XGPU_SCENERY_TERRAIN_FOREST_LOAM);
+                fam = xgpu_vulkan_scenery_classify_shader_ex("scenery/rocks/boulder_moss_large/shaders/boulder_moss_large", XGPU_SCENERY_ROCK_DESERT, 1, &prof);
+                assert(fam == XGPU_SCENERY_FAMILY_ROCK && prof == XGPU_SCENERY_ROCK_FOREST);
+
+                /* a30: forest loam + wet riverbed + granite/slate cliffs */
+                fam = xgpu_vulkan_scenery_classify_shader_ex("levels/a30/shaders/cell01_ground", XGPU_SCENERY_ROCK_FOREST, 1, &prof);
+                assert(fam == XGPU_SCENERY_FAMILY_TERRAIN && prof == XGPU_SCENERY_TERRAIN_FOREST_LOAM);
+                fam = xgpu_vulkan_scenery_classify_shader_ex("levels/a30/shaders/cell02_riverbed", XGPU_SCENERY_ROCK_FOREST, 1, &prof);
+                assert(fam == XGPU_SCENERY_FAMILY_TERRAIN && prof == XGPU_SCENERY_TERRAIN_SWAMP_MUD);
+                fam = xgpu_vulkan_scenery_classify_shader_ex("levels/a30/shaders/cliff rock", XGPU_SCENERY_ROCK_FOREST, 1, &prof);
+                assert(fam == XGPU_SCENERY_FAMILY_CLIFF && prof == XGPU_SCENERY_CLIFF_GRANITE_SLATE);
+
+                /* b30, bloodgulch, a50, d20, d40 */
+                fam = xgpu_vulkan_scenery_classify_shader_ex("levels/b30/shaders/beach", XGPU_SCENERY_ROCK_BEACH, 1, &prof);
+                assert(fam == XGPU_SCENERY_FAMILY_TERRAIN && prof == XGPU_SCENERY_TERRAIN_BEACH_SAND);
+                fam = xgpu_vulkan_scenery_classify_shader_ex("levels/b30/shaders/cliffs", XGPU_SCENERY_ROCK_BEACH, 1, &prof);
+                assert(fam == XGPU_SCENERY_FAMILY_CLIFF && prof == XGPU_SCENERY_CLIFF_COASTAL_SANDSTONE);
+                fam = xgpu_vulkan_scenery_classify_shader_ex("levels/test/bloodgulch/shaders/blood ground", XGPU_SCENERY_ROCK_DESERT, 2, &prof);
+                assert(fam == XGPU_SCENERY_FAMILY_TERRAIN && prof == XGPU_SCENERY_TERRAIN_DESERT_HARDPAN);
+                fam = xgpu_vulkan_scenery_classify_shader_ex("levels/test/bloodgulch/shaders/cap_cliff01b", XGPU_SCENERY_ROCK_DESERT, 2, &prof);
+                assert(fam == XGPU_SCENERY_FAMILY_CLIFF && prof == XGPU_SCENERY_CLIFF_SANDSTONE);
+                fam = xgpu_vulkan_scenery_classify_shader_ex("levels/a50/shaders/a50 cliff_inner", XGPU_SCENERY_ROCK_DESERT, 1, &prof);
+                assert(fam == XGPU_SCENERY_FAMILY_CLIFF && prof == XGPU_SCENERY_CLIFF_SANDSTONE);
+                fam = xgpu_vulkan_scenery_classify_shader_ex("levels/a50/shaders/a50 cliff_inner", XGPU_SCENERY_ROCK_VOLCANIC, 1, &prof);
+                assert(fam == XGPU_SCENERY_FAMILY_CLIFF && prof == XGPU_SCENERY_CLIFF_BASALT);
+                fam = xgpu_vulkan_scenery_classify_shader_ex("levels/d20/shaders/d20_ground", XGPU_SCENERY_ROCK_VOLCANIC, 1, &prof);
+                assert(fam == XGPU_SCENERY_FAMILY_TERRAIN && prof == XGPU_SCENERY_TERRAIN_VOLCANIC_ASH);
+                fam = xgpu_vulkan_scenery_classify_shader_ex("levels/d40/shaders/d40_terrain", XGPU_SCENERY_ROCK_DESERT, 1, &prof);
+                assert(fam == XGPU_SCENERY_FAMILY_TERRAIN && prof == XGPU_SCENERY_TERRAIN_DESERT_HARDPAN);
+
+                /* Custom Edition mixed-surface shaders & token-boundary safety (no false positives) */
+                fam = xgpu_vulkan_scenery_classify_shader_ex("levels/custom/island/shaders/glacier_ice", UINT32_MAX, 0, &prof);
+                assert(fam == XGPU_SCENERY_FAMILY_TERRAIN && prof == XGPU_SCENERY_TERRAIN_GLACIAL_ICE);
+                fam = xgpu_vulkan_scenery_classify_shader_ex("levels/custom/island/shaders/marsh_mud", UINT32_MAX, 0, &prof);
+                assert(fam == XGPU_SCENERY_FAMILY_TERRAIN && prof == XGPU_SCENERY_TERRAIN_SWAMP_MUD);
+                fam = xgpu_vulkan_scenery_classify_shader_ex("levels/custom/island/shaders/volcanic_ash", UINT32_MAX, 0, &prof);
+                assert(fam == XGPU_SCENERY_FAMILY_TERRAIN && prof == XGPU_SCENERY_TERRAIN_VOLCANIC_ASH);
+                fam = xgpu_vulkan_scenery_classify_shader_ex("levels/custom/island/shaders/basalt_cliff", UINT32_MAX, 0, &prof);
+                assert(fam == XGPU_SCENERY_FAMILY_CLIFF && prof == XGPU_SCENERY_CLIFF_BASALT);
+                assert(xgpu_vulkan_scenery_classify_shader_ex("levels/b40/shaders/b40_flashlight", XGPU_SCENERY_ROCK_SNOW, 1, &prof) == XGPU_SCENERY_FAMILY_NONE);
+                assert(xgpu_vulkan_scenery_classify_shader_ex("levels/c10/shaders/c10_crashtree", XGPU_SCENERY_ROCK_FOREST, 1, &prof) == XGPU_SCENERY_FAMILY_NONE);
+                assert(xgpu_vulkan_scenery_classify_shader_ex("levels/a10/shaders/service_panel", XGPU_SCENERY_ROCK_BEACH, 1, &prof) == XGPU_SCENERY_FAMILY_NONE);
+                assert(xgpu_vulkan_scenery_classify_shader_ex("levels/b40/shaders/b40_cliff_icefall", XGPU_SCENERY_ROCK_SNOW, 1, &prof) == XGPU_SCENERY_FAMILY_NONE);
+                assert(xgpu_vulkan_scenery_classify_shader_ex("levels/b40/shaders/b40_cliffmetal", XGPU_SCENERY_ROCK_SNOW, 1, &prof) == XGPU_SCENERY_FAMILY_NONE);
+                assert(xgpu_vulkan_scenery_classify_shader_ex("levels/c10/shaders/swamp pipes", XGPU_SCENERY_ROCK_FOREST, 1, &prof) == XGPU_SCENERY_FAMILY_NONE);
+            }
+
             return 0;
         }
         """,

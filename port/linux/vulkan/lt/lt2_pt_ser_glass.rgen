@@ -80,6 +80,7 @@ vec4 eval_texel(uint slot, vec2 st, vec2 dx, vec2 dy, bool point)
 #include "lt2_effects.glsl"
 #include "lt2_pt_ser_payload.glsl"
 #include "lt2_pt_media.glsl"
+#include "lt2_glass_common.glsl"
 
 layout(location = 0) rayPayloadEXT SerPayload payload;
 
@@ -106,53 +107,6 @@ layout(location = 0) rayPayloadEXT SerPayload payload;
 #define GLASS_TRANSMISSION_SHAPE     3u
 #define GLASS_TRANSMISSION_SHIFT     24u
 #define GLASS_TRANSMISSION_SCALE     127.0
-
-float glass_pixel_angle(float width)
-{
-    return 2.0 * length(pass.camera[2].xyz) /
-        (length(camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz)) * max(width, 1.0));
-}
-
-float glass_ray_lift(float wide)
-{
-    return 0.004 + 1.5 * wide;
-}
-
-vec3 glass_fast_gamma22(vec3 x)
-{
-    vec3 c = max(x, vec3(0.0));
-    if (any(greaterThan(c, vec3(1.0))))
-        return pow(c, vec3(2.2));
-    vec3 c2 = c * c;
-    vec3 even = -0.62777650 * c2 + 0.58517456;
-    vec3 odd = 0.21175447 * c2 + 0.83084750;
-    return c2 * (even + c * odd);
-}
-
-vec3 glass_fast_inv_gamma22(vec3 x)
-{
-    vec3 c = max(x, vec3(0.0));
-    if (any(greaterThan(c, vec3(1.0))))
-        return pow(c, vec3(1.0 / 2.2));
-    vec3 s = sqrt(c);
-    vec3 p = -3.03369761 * s + 9.77345848;
-    p = p * s - 12.14253807;
-    p = p * s + 7.37253475;
-    p = p * s - 2.39139104;
-    p = p * s + 1.42163348;
-    return s * p;
-}
-
-vec3 glass_clamp_rad(vec3 radiance)
-{
-    if (any(isnan(radiance)) || any(isinf(radiance)))
-        return vec3(0.0);
-    radiance = max(radiance, vec3(0.0));
-    float rad_lum = wf_luminance(radiance);
-    if (rad_lum > 3.0)
-        radiance *= 3.0 / rad_lum;
-    return radiance;
-}
 
 vec3 glass_sky_radiance_lod(vec3 d, float lod)
 {
@@ -206,139 +160,6 @@ vec3 glass_sky_lobe(vec3 d, float alpha)
             sky_sh_basis(i, u);
     }
     return max(mix(max(smooth_sky, vec3(0.0)), sharp, exp(-12.0 * a2)), vec3(0.0));
-}
-
-// Physical thin-shell dielectric optics (optical glass/polycarbonate IOR = 1.52):
-// exact dual-interface reflectance F_thin + oblique Beer-Lambert transmission T_behind.
-void glass_thin_shell_optics(float ndv, float glass_alpha, out vec3 f_thin, out vec3 t_behind)
-{
-    const float GLASS_IOR = 1.52;
-    const float GLASS_INV_IOR2 = 1.0 / (GLASS_IOR * GLASS_IOR);
-    const vec3 GLASS_SLAB_TINT = vec3(0.68, 0.78, 0.85);
-    const vec3 GLASS_OBLIQUE_TINT = vec3(0.48, 0.625, 0.74);
-
-    float c_i = clamp(ndv, 0.0, 1.0);
-    float cos_t = sqrt(max(0.42, 1.0 - (1.0 - c_i * c_i) * GLASS_INV_IOR2));
-    float path_len = 1.0 / cos_t;
-
-    float rs = (c_i - GLASS_IOR * cos_t) / max(c_i + GLASS_IOR * cos_t, 1.0e-5);
-    float rp = (GLASS_IOR * c_i - cos_t) / max(GLASS_IOR * c_i + cos_t, 1.0e-5);
-    float f1_smooth = clamp(0.5 * (rs * rs + rp * rp), 0.0, 1.0);
-
-    float frost_t = smoothstep(0.015, 0.25, glass_alpha);
-    float om = 1.0 - c_i;
-    float om2 = om * om;
-    float f1_frosted = 0.0426 + (0.68 - 0.0426) * (om2 * om2);
-    float f1 = mix(f1_smooth, min(f1_smooth, f1_frosted), frost_t * 0.65);
-
-    vec3 T_slab = pow(GLASS_SLAB_TINT, vec3(path_len));
-    vec3 T2 = T_slab * T_slab;
-    float om_f1 = 1.0 - f1;
-    vec3 denom = max(vec3(1.0) - (f1 * f1) * T2, vec3(1.0e-4));
-
-    f_thin = clamp(vec3(f1) + ((om_f1 * om_f1 * f1) * T2) / denom, vec3(0.0), vec3(1.0));
-    vec3 extra_atten = pow(GLASS_OBLIQUE_TINT, vec3(max(path_len - 1.0, 0.0) * (1.0 - 0.55 * frost_t)));
-    t_behind = clamp(((om_f1 * om_f1) / denom) * extra_atten, vec3(0.0), vec3(1.0));
-}
-
-float glass_border_fade_from_zw(uvec2 cw_zw, float glass_dist, float inv_glass_dist)
-{
-    if (cw_zw.x == 0u || lt2_first_person(cw_zw.y))
-        return 1.0;
-    float c_d = uintBitsToFloat(cw_zw.x);
-    if (!(c_d > 0.0))
-        return 1.0;
-    float dz = c_d - glass_dist;
-    float gap = dz * inv_glass_dist;
-    float clear_w = max(smoothstep(0.001, 0.012, gap), smoothstep(0.0005, 0.0045, dz));
-    return mix(0.55, 1.0, clear_w);
-}
-
-vec3 glass_direct_lights(vec3 p, vec3 n, vec3 view_dir, float glass_alpha, uvec2 range)
-{
-    if (range.y == 0u)
-        return vec3(0.0);
-    float ndv = max(dot(n, view_dir), 1.0e-4);
-    float base_alpha = clamp(sqrt(0.048 * 0.048 + glass_alpha * glass_alpha), 0.048, 0.34);
-    float dust_albedo = mix(0.020, 0.14, smoothstep(0.02, 0.24, glass_alpha));
-    vec3 sum_glint = vec3(0.0);
-    vec3 sum_dust = vec3(0.0);
-    uint count = min(range.y, 8u);
-    for (uint i = 0u; i < count; ++i)
-    {
-        uint row = lt2_light_row(range.x + i);
-        uint flags = lt2_light_flags(row);
-        // Only evaluate genuine non-mesh directional lamps (player flashlight & vehicle headlights)
-        // analytically on glass, with hardware shadow occlusion. Projectiles, Sentinel beams,
-        // explosions, and glowing objects are already ray-traced in 3D via the reflection ray +
-        // glass_path_glow + lt2_effects_along; shading their point-light proxies here double-counts
-        // them as unshadowed circular GGX "discoball" blobs on smooth/etched glass floors.
-        if ((flags & (LT2_LIGHT_FLAG_FLASHLIGHT | LT2_LIGHT_FLAG_HEADLIGHT)) == 0u ||
-            (flags & LT2_LIGHT_FLAG_NO_SPECULAR) != 0u)
-            continue;
-        Lt2Light lt = lt2_light_record(row);
-        int shape = int(lt.axis.w + 0.5);
-        if (shape == LT2_LIGHT_SUN)
-            continue;
-        if (lt.position.w > 0.0)
-        {
-            vec3 dl = p - lt.position.xyz;
-            float max_r = lt.position.w + max(lt.extent.x, 0.0) +
-                (shape == LT2_LIGHT_LINE ? max(lt.extent.z, 0.0) : 0.0);
-            if (dot(dl, dl) >= max_r * max_r)
-                continue;
-        }
-        Lt2LightMore lm = lt2_light_more(row);
-        vec3 q = lt2_light_nearest(lt, p);
-        vec3 e = lt2_light_unshadowed(lt, lm, q, p, n, n);
-        if (!(wf_luminance(e) > 1.0e-5))
-            continue;
-        vec3 to_l = q - p;
-        float d2 = dot(to_l, to_l);
-        if (!(d2 > 1.0e-8))
-            continue;
-        float inv_d = inversesqrt(d2);
-        vec3 L = to_l * inv_d;
-        float ndl = max(dot(n, L), 1.0e-4);
-        float d = d2 * inv_d;
-        float shadow_d = max(d - max(lt.extent.x, 0.15), 0.0);
-        if (shadow_d > 0.05 && pt_media_shadow_opaque(p + n * 0.02, L, shadow_d) <= 0.0)
-            continue;
-        float alpha_eff = clamp(base_alpha + max(lt.extent.x, 0.0) / (2.0 * d + 0.25), 0.048, 0.55);
-        vec3 H_sum = view_dir + L;
-        float h2 = dot(H_sum, H_sum);
-        vec3 H = h2 > 1.0e-12 ? (H_sum * inversesqrt(h2)) : n;
-        float ndh = max(dot(n, H), 0.0);
-        float vdh = clamp(dot(view_dir, H), 0.0, 1.0);
-        float a2 = alpha_eff * alpha_eff;
-        float den = (1.0 - ndh * ndh) + ndh * ndh * a2;
-        float sv = sqrt(a2 + (1.0 - a2) * ndv * ndv);
-        float sl = sqrt(a2 + (1.0 - a2) * ndl * ndl);
-        float vis = 0.5 / max(ndl * sv + ndv * sl, 1.0e-6);
-        vec3 f_thin_h, t_unused_h;
-        glass_thin_shell_optics(vdh, glass_alpha, f_thin_h, t_unused_h);
-        bool is_flashlight = (lm.flags & LT2_LIGHT_FLAG_FLASHLIGHT) != 0u;
-        vec3 glint = e * (f_thin_h * (a2 * vis / max(den * den, 1.0e-10)));
-        sum_glint += glint * (is_flashlight ? 1.0 : 0.75);
-        sum_dust += e * (dust_albedo * (is_flashlight ? 1.0 : 0.55));
-    }
-    if (any(isnan(sum_glint)) || any(isinf(sum_glint)))
-        sum_glint = vec3(0.0);
-    if (any(isnan(sum_dust)) || any(isinf(sum_dust)))
-        sum_dust = vec3(0.0);
-    sum_glint = max(sum_glint, vec3(0.0));
-    sum_dust = max(sum_dust, vec3(0.0));
-    float glint_lum = wf_luminance(sum_glint);
-    if (glint_lum > 2.0)
-        sum_glint *= 2.0 / glint_lum;
-    float dust_lum = wf_luminance(sum_dust);
-    if (dust_lum > 0.55)
-        sum_dust *= 0.55 / dust_lum;
-    vec3 total = sum_glint + sum_dust;
-    float total_lum = wf_luminance(total);
-    if (total_lum > 2.2)
-        total *= 2.2 / total_lum;
-    return total;
 }
 
 uint glass_glow_draw(uint instance, uint material)
@@ -1005,48 +826,19 @@ void main()
                     n_cnt += 1.0;
                 }
             }
-            if (n_cnt > 1.0)
-            {
-                float l_len = length(l_sum);
-                vec3 nbr_l = l_len > 1.0e-6 ? (l_sum / l_len) : l;
-                float resultant = clamp(l_len / n_cnt, 0.0, 0.9999);
-                float spread = sqrt(max(2.0 * (1.0 - resultant), 0.0));
-                frost_est = smoothstep(0.015, 0.085, spread);
-                if (frost_est > 0.005)
-                {
-                    float toksvig = sqrt(max((1.0 - resultant) / max(resultant, 0.25), 0.0));
-                    cut_alpha = clamp(max(spread * 0.55, toksvig * 0.45) * frost_est, 0.0, 0.30);
-                    bump_alpha = clamp(cut_alpha * 0.65, 0.0, 0.18);
-                    vec3 blended = mix(l, nbr_l, 0.85 * frost_est);
-                    if (dot(blended, blended) > 1.0e-8)
-                        l = normalize(blended);
-                    float dx2 = dot(dp_x, dp_x);
-                    float dy2 = dot(dp_y, dp_y);
-                    if (dx2 > 1.0e-12 && dy2 > 1.0e-12)
-                    {
-                        vec3 n_cross = cross(dp_x * inversesqrt(dx2), dp_y * inversesqrt(dy2));
-                        float nc2 = dot(n_cross, n_cross);
-                        if (nc2 > 1.0e-4)
-                        {
-                            vec3 v_self = self_dist > 1.0e-6 ? ((p - eye) / self_dist) : vec3(0.0, 0.0, -1.0);
-                            n_macro = n_cross * inversesqrt(nc2);
-                            if (dot(n_macro, -v_self) < 0.0)
-                                n_macro = -n_macro;
-                            vec3 m_nbr = nbr_l - v_self;
-                            vec3 n_nbr = dot(m_nbr, m_nbr) > 1.0e-8 ? normalize(m_nbr) : -v_self;
-                            if (dot(n_macro, n_nbr) > 0.45)
-                            {
-                                have_n_macro = true;
-                                vec3 l_geom = reflect(v_self, n_macro);
-                                float dist_band = mix(0.28, 0.92, smoothstep(2.0, 11.0, self_dist));
-                                vec3 mix_geom = mix(l, l_geom, dist_band * frost_est);
-                                if (dot(mix_geom, mix_geom) > 1.0e-8)
-                                    l = normalize(mix_geom);
-                            }
-                        }
-                    }
-                }
-            }
+            vec3 v_self = self_dist > 1.0e-6 ? ((p - eye) / self_dist) : vec3(0.0, 0.0, -1.0);
+            float l_len = length(l_sum);
+            vec3 nbr_l = l_len > 1.0e-6 ? (l_sum / l_len) : l;
+            float resultant = n_cnt > 1.0 ? clamp(l_len / n_cnt, 0.0, 0.9999) : 1.0;
+            GlassEtchedOptics eo = glass_etched_bandlimit(l, v_self, self_dist, nbr_l, resultant, 0.0,
+                dp_x, dp_y, true, n_cnt > 1.0);
+            l = eo.l;
+            n = eo.n;
+            n_macro = eo.n_macro;
+            have_n_macro = eo.have_n_macro;
+            frost_est = eo.frost;
+            cut_alpha = eo.cut_alpha;
+            bump_alpha = eo.bump_alpha;
         }
         else
         {
@@ -1129,62 +921,20 @@ void main()
             p = p_sum * (1.0 / valid_count);
             float l_len = length(l_sum);
             l = l_len > 1.0e-6 ? (l_sum / l_len) : vec3(0.0, 0.0, 1.0);
-            float resultant = clamp(l_len / valid_count, 0.0, 0.9999);
-            float spread = valid_count > 1.0 ? sqrt(max(2.0 * (1.0 - resultant), 0.0)) : 0.0;
-            frost_est = smoothstep(0.015, 0.09, spread);
-            float toksvig = sqrt(max((1.0 - resultant) / max(resultant, 0.25), 0.0));
-            cut_alpha = frost_est > 0.005 ? clamp(max(spread * 0.55, toksvig * 0.45) * frost_est, 0.0, 0.30) : 0.0;
-            bump_alpha = clamp(cut_alpha * 0.65, 0.0, 0.18);
-            if (frost_est > 0.005)
-            {
-                vec3 dp_x = vec3(0.0), dp_y = vec3(0.0);
-                if ((coplanar_mask & 3u) == 3u)
-                    dp_x += q_p[1] - q_p[0];
-                if ((coplanar_mask & 12u) == 12u)
-                    dp_x += q_p[3] - q_p[2];
-                if ((coplanar_mask & 5u) == 5u)
-                    dp_y += q_p[2] - q_p[0];
-                if ((coplanar_mask & 10u) == 10u)
-                    dp_y += q_p[3] - q_p[1];
-                float dx2 = dot(dp_x, dp_x);
-                float dy2 = dot(dp_y, dp_y);
-                if (dx2 > 1.0e-12 && dy2 > 1.0e-12)
-                {
-                    vec3 n_cross = cross(dp_x * inversesqrt(dx2), dp_y * inversesqrt(dy2));
-                    float nc2 = dot(n_cross, n_cross);
-                    if (nc2 > 1.0e-4)
-                    {
-                        float gd_q = length(p - eye);
-                        vec3 v_q = gd_q > 1.0e-6 ? ((p - eye) / gd_q) : vec3(0.0, 0.0, -1.0);
-                        n_macro = n_cross * inversesqrt(nc2);
-                        if (dot(n_macro, -v_q) < 0.0)
-                            n_macro = -n_macro;
-                        vec3 m_q = l - v_q;
-                        vec3 n_q = dot(m_q, m_q) > 1.0e-8 ? normalize(m_q) : -v_q;
-                        if (dot(n_macro, n_q) > 0.45)
-                        {
-                            have_n_macro = true;
-                            vec3 l_geom = reflect(v_q, n_macro);
-                            float dist_band = mix(0.32, 0.90, smoothstep(2.0, 11.0, gd_q));
-                            vec3 mix_geom = mix(l, l_geom, dist_band * frost_est);
-                            if (dot(mix_geom, mix_geom) > 1.0e-8)
-                                l = normalize(mix_geom);
-                        }
-                    }
-                }
-            }
-        }
-        vec3 to_p = p - eye;
-        float gd = length(to_p);
-        vec3 v = gd > 1.0e-6 ? (to_p / gd) : vec3(0.0, 0.0, -1.0);
-        vec3 m = l - v;
-        n = dot(m, m) > 1.0e-8 ? normalize(m) : -v;
-        // Stabilize grazing etched-glass bump normals so grooves never dip below the pane plane.
-        float grazing_lim = frost_est > 0.005 ? 0.06 : 0.015;
-        if (have_n_macro && dot(n, -v) < grazing_lim && dot(n_macro, -v) > dot(n, -v))
-        {
-            n = n_macro;
-            l = normalize(reflect(v, n_macro));
+            float gd_q = length(p - eye);
+            vec3 v_q = gd_q > 1.0e-6 ? ((p - eye) / gd_q) : vec3(0.0, 0.0, -1.0);
+            float resultant = valid_count > 1.0 ? clamp(l_len / valid_count, 0.0, 0.9999) : 1.0;
+            vec3 dp_x, dp_y;
+            glass_quad_tangents(q_p, coplanar_mask, dp_x, dp_y);
+            GlassEtchedOptics eo = glass_etched_bandlimit(l, v_q, gd_q, l, resultant, 0.0,
+                dp_x, dp_y, false, false);
+            l = eo.l;
+            n = eo.n;
+            n_macro = eo.n_macro;
+            have_n_macro = eo.have_n_macro;
+            frost_est = eo.frost;
+            cut_alpha = eo.cut_alpha;
+            bump_alpha = eo.bump_alpha;
         }
     }
 
@@ -1405,15 +1155,7 @@ void main()
     }
     else if (hit_t > 0.25)
     {
-        // Analytic noise-free atmospheric + planar fog along the undenoised post-RR glass ray:
-        // avoids 1-tap IGN-jittered local point-light fog "discoball" halos around dynamic lights
-        // and eliminates up to 5 extra rayQueryEXT shadow rays per 4K glass pixel.
-        PtMediaDesc md;
-        if (pt_media_load(md))
-        {
-            vec4 media_st = pt_media_eval_segment(md, r_origin, l, hit_t, 0u, 0.5);
-            r_behind = r_behind * media_st.a + media_st.rgb;
-        }
+        r_behind = glass_apply_analytic_media(r_behind, r_origin, l, hit_t);
     }
 
     vec3 r_glow = (geom_hit && hit_t > 0.05 && pass.scene_at.w != 0u)
@@ -1515,7 +1257,7 @@ void main()
     {
         uvec2 light_range = lt2_lights_at(p);
         if (light_range.y != 0u)
-            direct_light = glass_direct_lights(p, n, -v_dir, cut_alpha, light_range);
+            direct_light = glass_direct_lights_shadowed(p, n, -v_dir, cut_alpha, light_range);
     }
 
     ivec2 full_sz = ivec2(0);

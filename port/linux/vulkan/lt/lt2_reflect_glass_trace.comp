@@ -174,13 +174,7 @@ void main()
                 }
             }
         }
-        if (temporal_glass && ((sub_valid & 3u) == 3u || (sub_valid & 12u) == 12u) &&
-            ((sub_valid & 5u) == 5u || (sub_valid & 10u) == 10u))
-        {
-            sub_dp_x = (sub_valid & 3u) == 3u ? (p_sub[1] - p_sub[0]) : (p_sub[3] - p_sub[2]);
-            sub_dp_y = (sub_valid & 5u) == 5u ? (p_sub[2] - p_sub[0]) : (p_sub[3] - p_sub[1]);
-            have_sub_dp = true;
-        }
+        have_sub_dp = glass_quad_tangents(p_sub, sub_valid, sub_dp_x, sub_dp_y);
     }
 
     bool active_px = valid_count > 0.0;
@@ -355,21 +349,10 @@ void main()
         float nbr_len = length(nbr_l_sum);
         vec3 nbr_l = nbr_len > 1.0e-6 ? (nbr_l_sum / nbr_len) : l;
         float nbr_res = warp_flat_1x1 ? 0.9999 : (nbr_count > 1.0 ? clamp(nbr_len / nbr_count, 0.0, 0.9999) : resultant);
-        float spread = warp_flat_1x1 ? 0.0 : max(block_spread, nbr_count > 1.0 ? sqrt(max(2.0 * (1.0 - nbr_res), 0.0)) : block_spread);
-        float frost = warp_flat_1x1 ? 0.0 : smoothstep(0.015, full_1x1 ? 0.085 : 0.10, spread);
-        if (frost > 0.005)
+        vec3 dp_x = vec3(0.0), dp_y = vec3(0.0);
+        if (!warp_flat_1x1)
         {
-            // Band-limit sub-pixel etched/hex bump grooves toward the exact geometric pane reflection
-            // (stronger at middle/far bay distances where grooves alias below Nyquist) while keeping
-            // close-up etched circuit bevels crisp and continuous, and flat panes 100% mirror-sharp.
-            float dist_band = full_1x1
-                ? mix(0.28, 0.92, smoothstep(2.0, 11.0, glass_dist))
-                : mix(0.32, 0.86, smoothstep(2.5, 14.0, glass_dist));
-            vec3 blended = mix(l, nbr_l, (full_1x1 ? 0.85 : 0.65) * frost);
-            if (dot(blended, blended) > 1.0e-8)
-                l = normalize(blended);
-            vec3 dp_x = vec3(0.0), dp_y = vec3(0.0);
-            // In temporal checkerboard mode, prefer the 2x2 quad's own sub-pixels (zero parity skew).
+            // Prefer the 2x2 quad's own coplanar sub-pixels (zero checkerboard parity skew).
             if (have_sub_dp)
             {
                 dp_x = sub_dp_x;
@@ -393,49 +376,14 @@ void main()
                 dp_y = (w_up > 0.0 && w_down > 0.0) ? (p_down - p_up) :
                     (w_down > 0.0 ? (p_down - p) : (w_up > 0.0 ? (p - p_up) : vec3(0.0)));
             }
-            // Normalize screen-space plane tangents before cross product so the geometric pane
-            // normal test is strictly scale-invariant (fixes 8x8 workgroup-border dropouts where
-            // 2-px border spans had 4x smaller |cross(dp_x, dp_y)|^2 than 4-px interior spans on
-            // close-up etched glass such as b40_ctrlglass).
-            float dx2 = dot(dp_x, dp_x);
-            float dy2 = dot(dp_y, dp_y);
-            if (dx2 > 1.0e-12 && dy2 > 1.0e-12)
-            {
-                vec3 n_cross = cross(dp_x * inversesqrt(dx2), dp_y * inversesqrt(dy2));
-                float nc2 = dot(n_cross, n_cross);
-                if (nc2 > 1.0e-4)
-                {
-                    vec3 n_macro = n_cross * inversesqrt(nc2);
-                    if (dot(n_macro, -v) < 0.0)
-                        n_macro = -n_macro;
-                    vec3 m_nbr = nbr_l - v;
-                    vec3 n_nbr = dot(m_nbr, m_nbr) > 1.0e-8 ? normalize(m_nbr) : -v;
-                    if (dot(n_macro, n_nbr) > 0.45)
-                    {
-                        vec3 l_geom = reflect(v, n_macro);
-                        vec3 mix_geom = mix(l, l_geom, dist_band * frost);
-                        if (dot(mix_geom, mix_geom) > 1.0e-8)
-                            l = normalize(mix_geom);
-                    }
-                }
-            }
         }
-
-        // Stabilize grazing bumped normals so etched grooves never dip into the floor frame,
-        // while preserving true curved silhouette normals down to 0.015 on smooth panes (Pilot visor, canopies).
-        vec3 m = l - v;
-        vec3 n = dot(m, m) > 1.0e-8 ? normalize(m) : -v;
-        float grazing_lim = frost > 0.005 ? 0.06 : 0.015;
-        if (dot(n, -v) < grazing_lim && nbr_count > valid_count)
-        {
-            vec3 mn = nbr_l - v;
-            vec3 nn = dot(mn, mn) > 1.0e-8 ? normalize(mn) : -v;
-            if (dot(nn, -v) > dot(n, -v))
-            {
-                l = nbr_l;
-                n = nn;
-            }
-        }
+        GlassEtchedOptics eo = glass_etched_bandlimit(l, v, glass_dist, nbr_l, nbr_res,
+            warp_flat_1x1 ? 0.0 : block_spread, dp_x, dp_y, full_1x1, nbr_count > valid_count);
+        l = eo.l;
+        vec3 n = eo.n;
+        float frost = eo.frost;
+        cut_alpha = eo.cut_alpha;
+        float bump_alpha = eo.bump_alpha;
         // Optional opt-in GGX microfacet frosted/etched glass reflections (HALO_GLASS_FROST_GGX=1):
         // Smooth clear glass (frost == 0) stays 100% mirror-sharp; etched/hex-bumped areas sample a
         // subtle GGX roughness lobe that converges via lt2_reflect_glass_resolve.comp into contact-
@@ -464,11 +412,6 @@ void main()
                 l = normalize(l_ggx);
         }
         w_l = packSnorm2x16(rwf_fold(l));
-        // Toksvig roughness broadening from local bump-normal dispersion: 0 on flat mirror panes,
-        // rougher frosted lobe along beveled etched cuts (packed into RWF_BUF_RAYS[7] bits 28..31).
-        float toksvig = sqrt(max((1.0 - nbr_res) / max(nbr_res, 0.25), 0.0));
-        cut_alpha = frost > 0.005 ? clamp(max(spread * 0.55, toksvig * 0.45) * frost, 0.0, 0.30) : 0.0;
-        float bump_alpha = clamp(cut_alpha * 0.65, 0.0, 0.18);
         vec3 origin = p + n * rwf_ray_lift(wide);
         vec2 refl_cone = vec2(wide, px_ang + 2.0 * bump_alpha);
 

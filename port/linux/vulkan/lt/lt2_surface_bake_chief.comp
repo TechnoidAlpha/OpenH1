@@ -421,11 +421,11 @@ void main()
         float frame = (1.0 - mask) * rib * (1.0 - smoothstep(146.0, 158.0, st.y));
         float piping = cb_lobe(recess - 0.83, 0.82);
 
-        ao = clamp(1.0 - 0.42 * mask, 0.45, 1.0);
-        rough = clamp(0.55 + 0.13 * mask - 0.14 * frame + 0.035 * stain_g.x - 0.052 * piping, 0.32, 0.85);
+        ao = clamp(1.0 - 0.48 * mask, 0.42, 1.0);
+        rough = clamp(0.54 + 0.12 * mask - 0.15 * frame + 0.035 * stain_g.x - 0.065 * piping, 0.30, 0.85);
         metal = 0.0;
-        alb_mod = 0.38;
-        slope_tb = micro_g.yz * 0.012 + r_grad * (0.22 * cb_lobe(recess, 0.75) - 0.14 * piping * sign(recess - 0.83));
+        alb_mod = 0.44;
+        slope_tb = micro_g.yz * 0.015 + r_grad * (0.30 * cb_lobe(recess, 0.75) - 0.20 * piping * sign(recess - 0.83));
     }
     else if (is_dogleg)
     {
@@ -441,25 +441,47 @@ void main()
     }
     else
     {
-        // Flex suit carrier: micro-braid weave & recessed plate seal (suit.glsl:24-51)
+        // Flex suit carrier: two-scale ballistic diamond-cord + micro-braid weave & recessed plate seal.
         // Anti-double-relief: NO macro waist/collar/joint fold bumps baked here.
-        vec2 braid = mat2(0.804, 0.595, -0.595, 0.804) * st * vec2(1.22, 1.18);
-        float pick = cos(CB_PI * braid.x) * cos(CB_PI * braid.y);
-        vec2 bundles = sin(2.0 * CB_PI * braid);
+        // Orthogonal 36.5-deg bias weave frame; gradients rotated back via transpose(rot_b) so
+        // baked normals form a true conservative tangent heightfield across mips 0..11.
+        const mat2 rot_b = mat2(0.804, 0.595, -0.595, 0.804);
+        vec2 m_rot = rot_b * st;
+
+        // Scale 1: mesoscale ballistic diamond-cord weave (~8.8 bake texels/cycle -> crisp at mip 0..2)
+        vec2 mp = m_rot * vec2(0.46, 0.44);
+        float c_x = cos(2.0 * CB_PI * mp.x);
+        float c_y = cos(2.0 * CB_PI * mp.y);
+        float meso_crown = 0.5 * (c_x + c_y);
+        float meso_cell = c_x * c_y;
+        vec2 s_xy = sin(2.0 * CB_PI * mp);
+        // -grad(h) for raised cord crowns at mp = (0, 0) tilts outward along +sin
+        vec2 g_meso_st = transpose(rot_b) * (0.72 * s_xy + 0.28 * vec2(s_xy.x * c_y, c_x * s_xy.y));
+
+        // Scale 2: fine micro-braid fiber pick (~3.3 bake texels/cycle -> macro crisp, Toksvig-filtered at mip 1+)
+        vec2 fp = m_rot * vec2(1.22, 1.18);
+        float fine_pick = cos(CB_PI * fp.x) * cos(CB_PI * fp.y);
+        vec2 g_fine_st = transpose(rot_b) * sin(2.0 * CB_PI * fp);
 
         float seal = 1.0 - smoothstep(0.51, 1.51, -sd);
         float welt = cb_lobe(sd + 0.97, 0.37);
 
-        // Damp carrier braid over the waist chart (V > 464) where smooth laminated folds sit
-        float braid_w = is_waist_chart ? 0.18 : 1.0;
-        vec2 weave_slope = (0.039 * bundles * braid_w) + micro_g.yz * 0.015;
-        vec2 seal_slope = grad_sd * (0.32 * cb_lobe(sd + 0.44, 0.45) - 0.24 * cb_lobe(sd + 1.23, 0.34));
+        // Damp weave relief over the waist chart (V > 464) where smooth laminated geometric rolls sit
+        float meso_amp = is_waist_chart ? 0.08 : 0.26;
+        float fine_amp = is_waist_chart ? 0.06 : 0.14;
+        float micro_amp = is_waist_chart ? 0.018 : 0.025;
+        vec2 weave_slope = meso_amp * g_meso_st + fine_amp * g_fine_st + micro_g.yz * micro_amp;
+        vec2 seal_slope = grad_sd * (0.42 * cb_lobe(sd + 0.44, 0.45) - 0.30 * cb_lobe(sd + 1.23, 0.34));
         slope_tb = mix(weave_slope, seal_slope, seal);
 
-        ao = clamp(mix(0.92 + 0.04 * pick * braid_w, 0.55 + 0.25 * welt, seal), 0.35, 1.0);
-        rough = clamp(mix(is_waist_chart ? 0.48 : 0.56, 0.66, seal) + 0.033 * stain_g.x, 0.30, 0.88);
+        float weave_h = clamp(0.5 + 0.38 * meso_crown + 0.12 * meso_cell, 0.0, 1.0);
+        float carrier_ao = is_waist_chart
+            ? mix(0.82, 1.00, weave_h)
+            : clamp(mix(0.56, 1.00, weave_h) + 0.04 * fine_pick, 0.45, 1.0);
+        ao = clamp(mix(carrier_ao, 0.42 + 0.42 * welt, seal), 0.32, 1.0);
+        rough = clamp(mix(is_waist_chart ? 0.42 : mix(0.58, 0.36, weave_h), 0.62, seal) + 0.030 * stain_g.x, 0.28, 0.88);
         metal = 0.0;
-        alb_mod = mix(0.45, 0.36, seal);
+        alb_mod = mix(0.52, 0.38, seal);
     }
 
     imageStore(out_normal, px, cb_pack_dx_normal_sd(slope_tb, 0.68, sd_enc));

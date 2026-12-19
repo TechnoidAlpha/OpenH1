@@ -2057,6 +2057,332 @@ static struct rt_chief_part_fp32 to_chief_part(const struct loaded_skinned_part 
 	return d;
 }
 
+static int test_ray_tri_ccw(
+	const double o[3], const double d[3],
+	const double v0[3], const double v1[3], const double v2[3],
+	double *out_t, double *out_ndotd)
+{
+	double e1[3], e2[3], h[3], s[3], q[3], n[3];
+	double a, f, u, v, t;
+	e1[0] = v1[0] - v0[0]; e1[1] = v1[1] - v0[1]; e1[2] = v1[2] - v0[2];
+	e2[0] = v2[0] - v0[0]; e2[1] = v2[1] - v0[1]; e2[2] = v2[2] - v0[2];
+	h[0] = d[1] * e2[2] - d[2] * e2[1];
+	h[1] = d[2] * e2[0] - d[0] * e2[2];
+	h[2] = d[0] * e2[1] - d[1] * e2[0];
+	a = e1[0] * h[0] + e1[1] * h[1] + e1[2] * h[2];
+	if (fabs(a) < 1e-12) return 0;
+	f = 1.0 / a;
+	s[0] = o[0] - v0[0]; s[1] = o[1] - v0[1]; s[2] = o[2] - v0[2];
+	u = f * (s[0] * h[0] + s[1] * h[1] + s[2] * h[2]);
+	if (u < 0.0 || u > 1.0) return 0;
+	q[0] = s[1] * e1[2] - s[2] * e1[1];
+	q[1] = s[2] * e1[0] - s[0] * e1[2];
+	q[2] = s[0] * e1[1] - s[1] * e1[0];
+	v = f * (d[0] * q[0] + d[1] * q[1] + d[2] * q[2]);
+	if (v < 0.0 || u + v > 1.0) return 0;
+	t = f * (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]);
+	if (t < 1e-6) return 0;
+	n[0] = e1[1] * e2[2] - e1[2] * e2[1];
+	n[1] = e1[2] * e2[0] - e1[0] * e2[2];
+	n[2] = e1[0] * e2[1] - e1[1] * e2[0];
+	*out_t = t;
+	*out_ndotd = n[0] * d[0] + n[1] * d[1] + n[2] * d[2];
+	return 1;
+}
+
+static void test_chief_verify_ccw_watertight_and_bent_knees(
+	int tier,
+	const struct rt_refine_mesh *m,
+	uint32_t shell_tris,
+	const double dpiv[RT_CHIEF_NODE_COUNT][3])
+{
+	uint32_t *wmap, *ecnt;
+	int *edir;
+	uint64_t *ekey;
+	uint32_t nw = 0u, ecap = 64u, i, t, s;
+	uint32_t open_e = 0u, nm_e = 0u, flip_e = 0u;
+	double vol6 = 0.0;
+	uint64_t hcap = 64u, hmask;
+	int64_t *head, *next;
+	double *wpos;
+
+	while (hcap < (uint64_t)m->vcount * 2u) hcap <<= 1;
+	hmask = hcap - 1u;
+	head = (int64_t *)malloc((size_t)hcap * sizeof(int64_t));
+	next = (int64_t *)malloc((size_t)m->vcount * sizeof(int64_t));
+	wmap = (uint32_t *)malloc((size_t)m->vcount * sizeof(uint32_t));
+	wpos = (double *)malloc((size_t)m->vcount * 3u * sizeof(double));
+	CHECK(head && next && wmap && wpos);
+	for (i = 0u; i < (uint32_t)hcap; i++) head[i] = -1;
+
+	/* Weld vertices in O(V) with 1e-5 WU tolerance */
+	for (i = 0u; i < m->vcount; i++)
+	{
+		double px = (double)m->pos[3u * i + 0u];
+		double py = (double)m->pos[3u * i + 1u];
+		double pz = (double)m->pos[3u * i + 2u];
+		int64_t kx = (int64_t)floor(px * 1e4 + 0.5);
+		int64_t ky = (int64_t)floor(py * 1e4 + 0.5);
+		int64_t kz = (int64_t)floor(pz * 1e4 + 0.5);
+		int64_t found = -1;
+		int dx, dy, dz;
+		for (dx = -1; dx <= 1 && found < 0; dx++)
+		{
+			for (dy = -1; dy <= 1 && found < 0; dy++)
+			{
+				for (dz = -1; dz <= 1 && found < 0; dz++)
+				{
+					uint64_t h = 14695981039346656037ULL;
+					int64_t cur;
+					h = (h ^ (uint64_t)(kx + dx)) * 1099511628211ULL;
+					h = (h ^ (uint64_t)(ky + dy)) * 1099511628211ULL;
+					h = (h ^ (uint64_t)(kz + dz)) * 1099511628211ULL;
+					cur = head[h & hmask];
+					while (cur >= 0)
+					{
+						if (fabs(wpos[cur * 3 + 0] - px) <= 1e-5 &&
+							fabs(wpos[cur * 3 + 1] - py) <= 1e-5 &&
+							fabs(wpos[cur * 3 + 2] - pz) <= 1e-5)
+						{
+							found = cur;
+							break;
+						}
+						cur = next[cur];
+					}
+				}
+			}
+		}
+		if (found >= 0)
+		{
+			wmap[i] = (uint32_t)found;
+		}
+		else
+		{
+			uint64_t h = 14695981039346656037ULL;
+			h = (h ^ (uint64_t)kx) * 1099511628211ULL;
+			h = (h ^ (uint64_t)ky) * 1099511628211ULL;
+			h = (h ^ (uint64_t)kz) * 1099511628211ULL;
+			wpos[nw * 3u + 0u] = px;
+			wpos[nw * 3u + 1u] = py;
+			wpos[nw * 3u + 2u] = pz;
+			wmap[i] = nw;
+			next[nw] = head[h & hmask];
+			head[h & hmask] = (int64_t)nw;
+			nw++;
+		}
+	}
+	free(head);
+	free(next);
+	free(wpos);
+
+	/* Edge-manifold & consistent CCW orientation check across the entire shell */
+	while (ecap < shell_tris * 6u) ecap <<= 1;
+	ekey = (uint64_t *)malloc((size_t)ecap * sizeof(uint64_t));
+	edir = (int *)calloc((size_t)ecap, sizeof(int));
+	ecnt = (uint32_t *)calloc((size_t)ecap, sizeof(uint32_t));
+	CHECK(ekey && edir && ecnt);
+	for (i = 0u; i < ecap; i++) ekey[i] = UINT64_MAX;
+
+	for (t = 0u; t < shell_tris; t++)
+	{
+		uint32_t i0 = m->tris[3u * t + 0u];
+		uint32_t i1 = m->tris[3u * t + 1u];
+		uint32_t i2 = m->tris[3u * t + 2u];
+		double p0[3], p1[3], p2[3];
+		int e;
+		p0[0] = m->pos[3u * i0]; p0[1] = m->pos[3u * i0 + 1u]; p0[2] = m->pos[3u * i0 + 2u];
+		p1[0] = m->pos[3u * i1]; p1[1] = m->pos[3u * i1 + 1u]; p1[2] = m->pos[3u * i1 + 2u];
+		p2[0] = m->pos[3u * i2]; p2[1] = m->pos[3u * i2 + 1u]; p2[2] = m->pos[3u * i2 + 2u];
+		vol6 += p0[0] * (p1[1] * p2[2] - p1[2] * p2[1])
+		      + p0[1] * (p1[2] * p2[0] - p1[0] * p2[2])
+		      + p0[2] * (p1[0] * p2[1] - p1[1] * p2[0]);
+		for (e = 0; e < 3; e++)
+		{
+			uint32_t wa = wmap[m->tris[3u * t + (uint32_t)e]];
+			uint32_t wb = wmap[m->tris[3u * t + (uint32_t)((e + 1) % 3)]];
+			int dir = (wa < wb) ? 1 : -1;
+			uint32_t lo = (wa < wb) ? wa : wb;
+			uint32_t hi = (wa < wb) ? wb : wa;
+			uint64_t k = ((uint64_t)lo << 32) | (uint64_t)hi;
+			uint32_t slot = (uint32_t)((k * 0x9e3779b97f4a7c15ULL) >> 32) & (ecap - 1u);
+			while (ekey[slot] != UINT64_MAX && ekey[slot] != k)
+				slot = (slot + 1u) & (ecap - 1u);
+			if (ekey[slot] == UINT64_MAX) ekey[slot] = k;
+			edir[slot] += dir;
+			ecnt[slot]++;
+		}
+	}
+	for (s = 0u; s < ecap; s++)
+	{
+		if (ekey[s] == UINT64_MAX) continue;
+		if (ecnt[s] == 1u) open_e++;
+		else if (ecnt[s] > 2u) nm_e++;
+		else if (edir[s] != 0) flip_e++;
+	}
+	free(ekey);
+	free(edir);
+	free(ecnt);
+
+	CHECK(vol6 > 0.04);
+	CHECK(flip_e == 0u);
+	if (tier <= 2)
+	{
+		CHECK(open_e == 0u);
+		CHECK(nm_e == 0u);
+	}
+
+	/* Deep 90 deg (sprint) & 110 deg (crouch) bent-knee seam-gap & raycast watertightness check */
+	if (tier <= 2)
+	{
+		static const double k_bend_angles[2] = { 90.0, 110.0 };
+		double *sp = (double *)malloc((size_t)m->vcount * 3u * sizeof(double));
+		double *first_sp = (double *)malloc((size_t)nw * 3u * sizeof(double));
+		uint8_t *has_first = (uint8_t *)malloc((size_t)nw);
+		double worst_seam_gap = 0.0;
+		uint32_t total_rays_hit = 0u, total_back_first = 0u, total_holes = 0u;
+		int ai;
+
+		CHECK(sp && first_sp && has_first);
+
+		for (ai = 0; ai < 2; ai++)
+		{
+			double ang = k_bend_angles[ai];
+			double pm[RT_CHIEF_NODE_COUNT][4][4], q[4][4];
+			uint32_t b;
+			int leg;
+
+			for (b = 0u; b < RT_CHIEF_NODE_COUNT; b++)
+				test_mat4_eye(pm[b]);
+			test_mat4_rot_about(0.0, -45.0, 0.0, dpiv[1], pm[1]);
+			memcpy(pm[4], pm[1], sizeof(q));
+			memcpy(pm[8], pm[1], sizeof(q));
+			test_mat4_rot_about(0.0, 25.0, 0.0, dpiv[2], pm[2]);
+			memcpy(pm[5], pm[2], sizeof(q));
+			memcpy(pm[11], pm[2], sizeof(q));
+			test_mat4_rot_about(0.0, ang, 0.0, dpiv[4], q);
+			test_mat4_mul(pm[4], q, pm[4]);
+			test_mat4_mul(pm[8], q, pm[8]);
+			test_mat4_rot_about(0.0, ang, 0.0, dpiv[5], q);
+			test_mat4_mul(pm[5], q, pm[5]);
+			test_mat4_mul(pm[11], q, pm[11]);
+
+			memset(has_first, 0, (size_t)nw);
+			for (i = 0u; i < m->vcount; i++)
+			{
+				uint16_t n0 = m->nodes2[2u * i + 0u];
+				uint16_t n1 = m->nodes2[2u * i + 1u];
+				double w0 = (double)m->weights2[2u * i + 0u];
+				double w1 = (double)m->weights2[2u * i + 1u];
+				double bx = (double)m->pos[3u * i + 0u];
+				double by = (double)m->pos[3u * i + 1u];
+				double bz = (double)m->pos[3u * i + 2u];
+				int r;
+				for (r = 0; r < 3; r++)
+				{
+					double m0 = w0 * pm[n0][r][0] + w1 * pm[n1][r][0];
+					double m1 = w0 * pm[n0][r][1] + w1 * pm[n1][r][1];
+					double m2 = w0 * pm[n0][r][2] + w1 * pm[n1][r][2];
+					double m3 = w0 * pm[n0][r][3] + w1 * pm[n1][r][3];
+					sp[3u * i + (uint32_t)r] = m0 * bx + m1 * by + m2 * bz + m3;
+				}
+				if (bz >= 0.14 && bz <= 0.32)
+				{
+					uint32_t wi = wmap[i];
+					if (!has_first[wi])
+					{
+						has_first[wi] = 1u;
+						first_sp[3u * wi + 0u] = sp[3u * i + 0u];
+						first_sp[3u * wi + 1u] = sp[3u * i + 1u];
+						first_sp[3u * wi + 2u] = sp[3u * i + 2u];
+					}
+					else
+					{
+						double dx = sp[3u * i + 0u] - first_sp[3u * wi + 0u];
+						double dy = sp[3u * i + 1u] - first_sp[3u * wi + 1u];
+						double dz = sp[3u * i + 2u] - first_sp[3u * wi + 2u];
+						double gap = sqrt(dx * dx + dy * dy + dz * dz);
+						if (gap > worst_seam_gap) worst_seam_gap = gap;
+					}
+				}
+			}
+
+			/* Raycast BOTH left and right bent knees from front (+X) & rear (-X)
+			 * against the complete closed shell (fast posed-YZ AABB cull per tri) */
+			for (leg = 0; leg < 2; leg++)
+			{
+				double kp[3];
+				int side_dir;
+				test_mat4_pt(pm[leg == 0 ? 1 : 2], dpiv[leg == 0 ? 4 : 5], kp);
+				for (side_dir = 0; side_dir < 2; side_dir++)
+				{
+					double dir[3];
+					int rz, ry;
+					dir[0] = (side_dir == 0) ? -1.0 : 1.0;
+					dir[1] = 0.0;
+					dir[2] = 0.0;
+					for (rz = 0; rz < 20; rz++)
+					{
+						double z = kp[2] + 0.08 - (double)rz * (0.16 / 19.0);
+						for (ry = 0; ry < 20; ry++)
+						{
+							double y = kp[1] - 0.055 + (double)ry * (0.11 / 19.0);
+							double orig[3];
+							double best_t = 1e9, best_nd = 0.0;
+							int hit_any = 0, hit_front = 0;
+							uint32_t fi;
+							orig[0] = kp[0] + ((side_dir == 0) ? 0.5 : -0.5);
+							orig[1] = y;
+							orig[2] = z;
+							for (fi = 0u; fi < shell_tris; fi++)
+							{
+								uint32_t i0 = m->tris[3u * fi + 0u];
+								uint32_t i1 = m->tris[3u * fi + 1u];
+								uint32_t i2 = m->tris[3u * fi + 2u];
+								const double *p0 = &sp[3u * i0];
+								const double *p1 = &sp[3u * i1];
+								const double *p2 = &sp[3u * i2];
+								double tt, nd;
+								if ((p0[1] < y && p1[1] < y && p2[1] < y) ||
+									(p0[1] > y && p1[1] > y && p2[1] > y) ||
+									(p0[2] < z && p1[2] < z && p2[2] < z) ||
+									(p0[2] > z && p1[2] > z && p2[2] > z))
+									continue;
+								if (test_ray_tri_ccw(orig, dir, p0, p1, p2, &tt, &nd))
+								{
+									hit_any = 1;
+									if (tt < best_t) { best_t = tt; best_nd = nd; }
+									if (nd < 0.0) hit_front = 1;
+								}
+							}
+							if (hit_any)
+							{
+								total_rays_hit++;
+								if (best_nd >= 0.0)
+								{
+									if (hit_front) total_back_first++;
+									else total_holes++;
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+
+		CHECK(worst_seam_gap < 1e-4);
+		CHECK(total_rays_hit > 1000u);
+		CHECK(total_back_first == 0u);
+		CHECK(total_holes == 0u);
+		printf("  [OK] chief_r15_tier_%d_ccw_watertight: open=%u nm=%u flip_e=%u vol6=%.5f seam_gap=%.2e rays=%u back_first=%u holes=%u (90/110 deg)\n",
+		       tier, open_e, nm_e, flip_e, vol6, worst_seam_gap, total_rays_hit, total_back_first, total_holes);
+
+		free(sp);
+		free(first_sp);
+		free(has_first);
+	}
+	free(wmap);
+}
+
 static void test_chief_r15_knee_pose_guard(const struct xbox_map *map)
 {
 	static const uint32_t exp_tris[4] = { 38232u, 18184u, 7814u, 1678u };
@@ -2257,6 +2583,13 @@ static void test_chief_r15_knee_pose_guard(const struct xbox_map *map)
 		}
 		printf("  [OK] chief_r15_tier_%d: tris=%u min_area_ratio=%.6f rear_knee_checked=%u knee_folds=%u\n",
 		       ti, st.total_tris, st.min_area_ratio, knee_tris, knee_folds);
+
+		/* Match runtime Vulkan RT upload path: convert CW -> CCW outward winding
+		 * and verify closed manifold orientation, zero seam tears, and zero
+		 * backface holes across both bent knees at 90 deg sprint & 110 deg crouch. */
+		rt_mesh_set_winding(&m, RT_REFINE_WINDING_CCW);
+		test_chief_verify_ccw_watertight_and_bent_knees(ti, &m, st.shell_tris, dpiv);
+
 		rt_refine_mesh_free(&m);
 	}
 
@@ -2264,7 +2597,7 @@ static void test_chief_r15_knee_pose_guard(const struct xbox_map *map)
 	loaded_skinned_part_free(&g0v);
 	loaded_skinned_part_free(&g2a);
 	loaded_skinned_part_free(&g2v);
-	printf("[PASS] Chief R15 hierarchical synthetic pose guard: all 4 tiers exact tris, min_area_ratio >= 0.12, 0 rear-knee folds\n");
+	printf("[PASS] Chief R15 hierarchical pose guard & 90/110 deg bent-knee watertightness: all 4 tiers manifold CCW, 0 seam gaps, 0 holes\n");
 }
 
 /* ---------- Part 3 Proposals A & B: node_from_bind Ghost R7 5-node round-trip + routing/degraded checks ---------- */

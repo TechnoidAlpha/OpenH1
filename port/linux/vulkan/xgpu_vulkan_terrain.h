@@ -147,9 +147,9 @@ struct xgpu_terrain_clutter_output
 /* Compact 64-byte (16-word) GPU/CPU instanced clutter placement record:
  *   words 0..11: rigid uniform-scale rotation matrix (s * R) row-major 3x4
  *   word  12:    packed_tint RGBA8 unorm (rgb * 2.0 = linear tint multiplier, a = straw/dust weight)
- *   word  13:    proto_flags (bits 0..7 = proto_id 0..11, bits 8..9 = hierarchical tier 0..3)
+ *   word  13:    proto_flags (bits 0..7 = proto_id 0..11, bits 8..9 = tier 0..3, bits 10..15 = lod_q)
  *   word  14:    optional 1-based BSP cluster ID (0 = unset / GPU-scattered; > 0 = cluster_id + 1)
- *   word  15:    padding for 64-byte alignment */
+ *   word  15:    packed underlying terrain soil_lin (sqrt RGB8) + context weight A8 (wetness/frost/moss) */
 struct xgpu_terrain_clutter_instance
 {
 	float xform[3][4];
@@ -166,8 +166,12 @@ int xgpu_terrain_subdivide_and_displace(const struct xgpu_terrain_mesh_input *in
 	struct xgpu_terrain_mesh_output *out);
 void xgpu_terrain_mesh_output_free(struct xgpu_terrain_mesh_output *out);
 
-/* Build all 12 local-space BLAS prototypes (0..3 grass carpet, 4..5 tall meadow + seed-heads,
- * 6..9 weathered desert scree/gravel clusters, 10..11 coastal pebble & shell clusters). */
+/* Build all 12 data-driven local-space BLAS prototypes for the active outdoor biome:
+ *   BEACH:    0..5 coastal dune grass/sea-oats, 6..7 tide-worn cobbles, 10..11 shells & driftwood
+ *   DESERT:   0..1,3 meadow grass, 2 arid canyon scrub, 4..5 tall seed grass, 6..11 sandstone talus
+ *   FOREST:   0..1,3 woodland grass, 2,4 fern/sedge rosettes, 5 tall woodland, 6..11 mossy stones/roots
+ *   SNOW:     0..5 empty (0 grass), 6..7 snow/ice crust ridges, 8..9 glacial ice shards, 10..11 frost slate
+ *   VOLCANIC: 0..5 empty (0 grass), 6..9 fractured basalt/obsidian shards, 10..11 charred volcanic talus */
 int xgpu_terrain_build_prototypes(uint32_t biome,
 	struct xgpu_terrain_clutter_chunk_mesh out_protos[XGPU_TERRAIN_CLUTTER_PROTO_COUNT]);
 void xgpu_terrain_prototypes_free(

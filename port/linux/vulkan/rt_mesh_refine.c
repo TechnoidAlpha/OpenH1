@@ -1660,33 +1660,250 @@ void rt_mesh_compute_tbn_range(
 	free(acc_b);
 }
 
+/* Orient triangles to target winding_mode (CW or CCW) while preserving
+ * topological manifold consistency across every consistently-oriented
+ * edge-connected component. Closed manifold components use their exact
+ * signed volume (immune to noisy crease vertex normals); open sheets use
+ * area-weighted component normal agreement. Never flips individual crease
+ * triangles out of sync with their manifold neighbors. */
+static void rtm_orient_tris_manifold(
+	const float *pos,
+	const float *nrm,
+	uint32_t vcount,
+	uint32_t *tris,
+	uint32_t tcount,
+	int winding_mode)
+{
+	if (!pos || !tris || !vcount || !tcount ||
+		(winding_mode != RT_REFINE_WINDING_CW && winding_mode != RT_REFINE_WINDING_CCW))
+		return;
+
+	/* 1. Weld vertices by 3D position (1e-5 WU = ~0.03 mm) in O(V) */
+	uint64_t hcap = 64u;
+	while (hcap < (uint64_t)vcount * 2u)
+		hcap <<= 1;
+	uint64_t hmask = hcap - 1u;
+	int64_t  *head    = (int64_t *)malloc((size_t)hcap * sizeof(int64_t));
+	int64_t  *next    = (int64_t *)malloc((size_t)vcount * sizeof(int64_t));
+	uint32_t *weld_ix = (uint32_t *)malloc((size_t)vcount * sizeof(uint32_t));
+	double   *wpos    = (double *)malloc((size_t)vcount * 3u * sizeof(double));
+
+	uint64_t ecap = 64u;
+	while (ecap < (uint64_t)tcount * 6u)
+		ecap <<= 1;
+	uint64_t emask = ecap - 1u;
+	struct rtm_edge_slot *etbl = (struct rtm_edge_slot *)calloc((size_t)ecap, sizeof(*etbl));
+	uint64_t *he_slot = (uint64_t *)malloc((size_t)tcount * 3u * sizeof(uint64_t));
+	uint8_t  *visited = (uint8_t *)calloc((size_t)tcount, 1u);
+	uint32_t *queue   = (uint32_t *)malloc((size_t)tcount * sizeof(uint32_t));
+
+	if (!head || !next || !weld_ix || !wpos || !etbl || !he_slot || !visited || !queue)
+	{
+		free(head); free(next); free(weld_ix); free(wpos);
+		free(etbl); free(he_slot); free(visited); free(queue);
+		/* OOM fallback: per-triangle normal agreement */
+		if (!nrm) return;
+		for (uint32_t t = 0; t < tcount; t++)
+		{
+			uint32_t i0 = tris[t * 3u + 0u], i1 = tris[t * 3u + 1u], i2 = tris[t * 3u + 2u];
+			double p0[3] = { pos[i0 * 3u + 0u], pos[i0 * 3u + 1u], pos[i0 * 3u + 2u] };
+			double p1[3] = { pos[i1 * 3u + 0u], pos[i1 * 3u + 1u], pos[i1 * 3u + 2u] };
+			double p2[3] = { pos[i2 * 3u + 0u], pos[i2 * 3u + 1u], pos[i2 * 3u + 2u] };
+			double g[3];
+			double navg[3] = {
+				(double)nrm[i0 * 3u + 0u] + (double)nrm[i1 * 3u + 0u] + (double)nrm[i2 * 3u + 0u],
+				(double)nrm[i0 * 3u + 1u] + (double)nrm[i1 * 3u + 1u] + (double)nrm[i2 * 3u + 1u],
+				(double)nrm[i0 * 3u + 2u] + (double)nrm[i1 * 3u + 2u] + (double)nrm[i2 * 3u + 2u]
+			};
+			v3_tri_area(p0, p1, p2, g);
+			double d = v3_dot(g, navg);
+			if ((winding_mode == RT_REFINE_WINDING_CW && d > 0.0) ||
+				(winding_mode == RT_REFINE_WINDING_CCW && d < 0.0))
+			{
+				tris[t * 3u + 1u] = i2;
+				tris[t * 3u + 2u] = i1;
+			}
+		}
+		return;
+	}
+
+	for (uint64_t i = 0; i < hcap; i++)
+		head[i] = -1;
+
+	int64_t npos = 0;
+	for (uint32_t i = 0; i < vcount; i++)
+	{
+		double px = (double)pos[i * 3u + 0u];
+		double py = (double)pos[i * 3u + 1u];
+		double pz = (double)pos[i * 3u + 2u];
+		int64_t kx = (int64_t)floor(px * 1e4 + 0.5);
+		int64_t ky = (int64_t)floor(py * 1e4 + 0.5);
+		int64_t kz = (int64_t)floor(pz * 1e4 + 0.5);
+		int64_t found = -1;
+
+		for (int dx = -1; dx <= 1 && found < 0; dx++)
+		{
+			for (int dy = -1; dy <= 1 && found < 0; dy++)
+			{
+				for (int dz = -1; dz <= 1 && found < 0; dz++)
+				{
+					uint64_t slot = rtm_hash_pos_key(kx + dx, ky + dy, kz + dz) & hmask;
+					int64_t cur = head[slot];
+					while (cur >= 0)
+					{
+						if (fabs(wpos[cur * 3 + 0] - px) <= 1e-5 &&
+							fabs(wpos[cur * 3 + 1] - py) <= 1e-5 &&
+							fabs(wpos[cur * 3 + 2] - pz) <= 1e-5)
+						{
+							found = cur;
+							break;
+						}
+						cur = next[cur];
+					}
+				}
+			}
+		}
+		if (found >= 0)
+		{
+			weld_ix[i] = (uint32_t)found;
+		}
+		else
+		{
+			uint64_t slot = rtm_hash_pos_key(kx, ky, kz) & hmask;
+			wpos[npos * 3 + 0] = px;
+			wpos[npos * 3 + 1] = py;
+			wpos[npos * 3 + 2] = pz;
+			weld_ix[i] = (uint32_t)npos;
+			next[npos] = head[slot];
+			head[slot] = npos;
+			npos++;
+		}
+	}
+
+	/* 2. Build welded undirected edge adjacency table */
+	for (uint32_t t = 0; t < tcount; t++)
+	{
+		for (uint32_t e = 0; e < 3u; e++)
+		{
+			uint32_t va = tris[t * 3u + e];
+			uint32_t vb = tris[t * 3u + ((e + 1u) % 3u)];
+			uint32_t wa = weld_ix[va];
+			uint32_t wb = weld_ix[vb];
+			int64_t  he = (int64_t)t * 3 + (int64_t)e;
+			if (wa == wb)
+			{
+				he_slot[he] = UINT64_MAX;
+				continue;
+			}
+			uint64_t slot = rtm_edge_find_or_insert(etbl, emask, wa, wb, NULL);
+			he_slot[he] = slot;
+			if (etbl[slot].count == 0u)
+				etbl[slot].he0 = he;
+			else if (etbl[slot].count == 1u)
+				etbl[slot].he1 = he;
+			etbl[slot].count++;
+		}
+	}
+
+	/* 3. BFS over consistently-oriented manifold edge-connected components */
+	for (uint32_t start = 0; start < tcount; start++)
+	{
+		if (visited[start])
+			continue;
+		uint32_t qh = 0u, qt = 0u;
+		uint32_t open_or_nm = 0u;
+		double vol6 = 0.0;
+		double sum_dot = 0.0;
+
+		visited[start] = 1u;
+		queue[qt++] = start;
+
+		while (qh < qt)
+		{
+			uint32_t t = queue[qh++];
+			uint32_t i0 = tris[t * 3u + 0u];
+			uint32_t i1 = tris[t * 3u + 1u];
+			uint32_t i2 = tris[t * 3u + 2u];
+			double p0[3] = { pos[i0 * 3u + 0u], pos[i0 * 3u + 1u], pos[i0 * 3u + 2u] };
+			double p1[3] = { pos[i1 * 3u + 0u], pos[i1 * 3u + 1u], pos[i1 * 3u + 2u] };
+			double p2[3] = { pos[i2 * 3u + 0u], pos[i2 * 3u + 1u], pos[i2 * 3u + 2u] };
+
+			vol6 += p0[0] * (p1[1] * p2[2] - p1[2] * p2[1])
+			      + p0[1] * (p1[2] * p2[0] - p1[0] * p2[2])
+			      + p0[2] * (p1[0] * p2[1] - p1[1] * p2[0]);
+			if (nrm)
+			{
+				double g[3];
+				double navg[3] = {
+					(double)nrm[i0 * 3u + 0u] + (double)nrm[i1 * 3u + 0u] + (double)nrm[i2 * 3u + 0u],
+					(double)nrm[i0 * 3u + 1u] + (double)nrm[i1 * 3u + 1u] + (double)nrm[i2 * 3u + 1u],
+					(double)nrm[i0 * 3u + 2u] + (double)nrm[i1 * 3u + 2u] + (double)nrm[i2 * 3u + 2u]
+				};
+				v3_tri_area(p0, p1, p2, g);
+				sum_dot += v3_dot(g, navg);
+			}
+
+			for (uint32_t e = 0; e < 3u; e++)
+			{
+				uint64_t slot = he_slot[(size_t)t * 3u + e];
+				if (slot == UINT64_MAX)
+				{
+					open_or_nm++;
+					continue;
+				}
+				const struct rtm_edge_slot *es = &etbl[slot];
+				if (es->count != 2u || es->he0 < 0 || es->he1 < 0)
+				{
+					open_or_nm++;
+					continue;
+				}
+				int64_t cur_he = (int64_t)t * 3 + (int64_t)e;
+				int64_t nb_he = (es->he0 == cur_he) ? es->he1 : es->he0;
+				uint32_t nb = (uint32_t)(nb_he / 3);
+				uint32_t nbe = (uint32_t)(nb_he % 3);
+				uint32_t wa0 = weld_ix[tris[t * 3u + e]];
+				uint32_t wb0 = weld_ix[tris[t * 3u + ((e + 1u) % 3u)]];
+				uint32_t wa1 = weld_ix[tris[nb * 3u + nbe]];
+				uint32_t wb1 = weld_ix[tris[nb * 3u + ((nbe + 1u) % 3u)]];
+				/* Traverse only across consistently-oriented manifold edges */
+				if (!(wa0 == wb1 && wb0 == wa1))
+				{
+					open_or_nm++;
+					continue;
+				}
+				if (!visited[nb])
+				{
+					visited[nb] = 1u;
+					queue[qt++] = nb;
+				}
+			}
+		}
+
+		int is_ccw = (open_or_nm == 0u && fabs(vol6) > 1e-12)
+			? (vol6 > 0.0)
+			: (sum_dot >= 0.0);
+		if ((winding_mode == RT_REFINE_WINDING_CW && is_ccw) ||
+			(winding_mode == RT_REFINE_WINDING_CCW && !is_ccw))
+		{
+			for (uint32_t qi = 0; qi < qt; qi++)
+			{
+				uint32_t t = queue[qi];
+				uint32_t tmp = tris[t * 3u + 1u];
+				tris[t * 3u + 1u] = tris[t * 3u + 2u];
+				tris[t * 3u + 2u] = tmp;
+			}
+		}
+	}
+
+	free(head); free(next); free(weld_ix); free(wpos);
+	free(etbl); free(he_slot); free(visited); free(queue);
+}
+
 void rt_mesh_set_winding(struct rt_refine_mesh *mesh, int winding_mode)
 {
 	if (!mesh || (winding_mode != RT_REFINE_WINDING_CW && winding_mode != RT_REFINE_WINDING_CCW))
 		return;
-	for (uint32_t t = 0; t < mesh->tcount; t++)
-	{
-		uint32_t i0 = mesh->tris[t * 3u + 0u];
-		uint32_t i1 = mesh->tris[t * 3u + 1u];
-		uint32_t i2 = mesh->tris[t * 3u + 2u];
-		double p0[3] = { mesh->pos[i0 * 3u + 0u], mesh->pos[i0 * 3u + 1u], mesh->pos[i0 * 3u + 2u] };
-		double p1[3] = { mesh->pos[i1 * 3u + 0u], mesh->pos[i1 * 3u + 1u], mesh->pos[i1 * 3u + 2u] };
-		double p2[3] = { mesh->pos[i2 * 3u + 0u], mesh->pos[i2 * 3u + 1u], mesh->pos[i2 * 3u + 2u] };
-		double g[3];
-		double navg[3] = {
-			(double)mesh->nrm[i0 * 3u + 0u] + (double)mesh->nrm[i1 * 3u + 0u] + (double)mesh->nrm[i2 * 3u + 0u],
-			(double)mesh->nrm[i0 * 3u + 1u] + (double)mesh->nrm[i1 * 3u + 1u] + (double)mesh->nrm[i2 * 3u + 1u],
-			(double)mesh->nrm[i0 * 3u + 2u] + (double)mesh->nrm[i1 * 3u + 2u] + (double)mesh->nrm[i2 * 3u + 2u]
-		};
-		v3_tri_area(p0, p1, p2, g);
-		double d = v3_dot(g, navg);
-		if ((winding_mode == RT_REFINE_WINDING_CW && d > 0.0) ||
-			(winding_mode == RT_REFINE_WINDING_CCW && d < 0.0))
-		{
-			mesh->tris[t * 3u + 1u] = i2;
-			mesh->tris[t * 3u + 2u] = i1;
-		}
-	}
+	rtm_orient_tris_manifold(mesh->pos, mesh->nrm, mesh->vcount, mesh->tris, mesh->tcount, winding_mode);
 }
 
 /* ---------- generic bind-space attachment appender ---------- */
@@ -5478,28 +5695,9 @@ static int chief_extract_subpart(
 	/* Compute winding-invariant canonical UV SHA-256 recovering exact Xbox snorm16 UVs */
 	rt_mesh_uv_sha256_canonical(out->uv, out->vcount, out->tris, out->tcount, 512.0f, 1, out->canon_sha);
 
-	/* Normalize extracted triangles to Halo CW outward winding for Chief R15 builder */
-	for (uint32_t t = 0; t < out->tcount; t++)
-	{
-		uint32_t i0 = out->tris[t * 3u + 0u];
-		uint32_t i1 = out->tris[t * 3u + 1u];
-		uint32_t i2 = out->tris[t * 3u + 2u];
-		double p0[3] = { out->pos[i0 * 3u + 0u], out->pos[i0 * 3u + 1u], out->pos[i0 * 3u + 2u] };
-		double p1[3] = { out->pos[i1 * 3u + 0u], out->pos[i1 * 3u + 1u], out->pos[i1 * 3u + 2u] };
-		double p2[3] = { out->pos[i2 * 3u + 0u], out->pos[i2 * 3u + 1u], out->pos[i2 * 3u + 2u] };
-		double g[3];
-		double navg[3] = {
-			(double)out->nrm[i0 * 3u + 0u] + (double)out->nrm[i1 * 3u + 0u] + (double)out->nrm[i2 * 3u + 0u],
-			(double)out->nrm[i0 * 3u + 1u] + (double)out->nrm[i1 * 3u + 1u] + (double)out->nrm[i2 * 3u + 1u],
-			(double)out->nrm[i0 * 3u + 2u] + (double)out->nrm[i1 * 3u + 2u] + (double)out->nrm[i2 * 3u + 2u]
-		};
-		v3_tri_area(p0, p1, p2, g);
-		if (v3_dot(g, navg) > 0.0)
-		{
-			out->tris[t * 3u + 1u] = i2;
-			out->tris[t * 3u + 2u] = i1;
-		}
-	}
+	/* Normalize extracted triangles to Halo CW outward winding for Chief R15 builder
+	 * while preserving manifold orientation consistency across creases. */
+	rtm_orient_tris_manifold(out->pos, out->nrm, out->vcount, out->tris, out->tcount, RT_REFINE_WINDING_CW);
 
 	free(vremap);
 	free(vlist);

@@ -45,6 +45,28 @@ uvec2 rock_lut_micro_slots()
         return uvec2(ns, os);
     return uvec2(0u);
 }
+
+uvec2 rock_lut_snow_slots()
+{
+    if (PBR_MAT_WORD(ROCK_LUT_MAT_ID, 0u) != ROCK_LUT_MAGIC)
+        return uvec2(0u);
+    uint ns = PBR_MAT_WORD(ROCK_LUT_MAT_ID, 7u) >> 16u;
+    uint os = PBR_MAT_WORD(ROCK_LUT_MAT_ID, 8u) & 0xFFFFu;
+    if (ns > 0u && ns < HIT_TEXTURES && os > 0u && os < HIT_TEXTURES)
+        return uvec2(ns, os);
+    return uvec2(0u);
+}
+
+uvec2 rock_lut_strata_slots()
+{
+    if (PBR_MAT_WORD(ROCK_LUT_MAT_ID, 0u) != ROCK_LUT_MAGIC)
+        return uvec2(0u);
+    uint ns = PBR_MAT_WORD(ROCK_LUT_MAT_ID, 8u) >> 16u;
+    uint os = PBR_MAT_WORD(ROCK_LUT_MAT_ID, 9u) & 0xFFFFu;
+    if (ns > 0u && ns < HIT_TEXTURES && os > 0u && os < HIT_TEXTURES)
+        return uvec2(ns, os);
+    return uvec2(0u);
+}
 #endif
 
 // Value and analytical gradient in lattice units. Each octave disappears
@@ -273,6 +295,28 @@ void rockSurface(vec3 p, vec3 surface, vec3 eye, vec3 base, float px, float grou
 
     float bend = 0.14 * mass.x + 0.064 * plate.x + 0.028 * chip_x + 0.012 * flake_x;
 
+    // World-Z sedimentary bedding continuity from Toksvig CLIFF_STRATA (ties boulders seamlessly to cliffs)
+    float strata_band = 0.5;
+    float strata_ao = 1.0;
+#if defined(HIT_TEXTURES) && defined(PBR_MAT_WORD)
+    uvec2 st_slots = rock_lut_strata_slots();
+    if (st_slots.x != 0u && (tw.x + tw.y) > 0.05)
+    {
+        float wall_w = tw.x + tw.y;
+        vec2 uv_st = (tw.x >= tw.y)
+            ? vec2(p_rel.y * 0.85, (p_rel.z + 0.08 * macro.x) * 1.15)
+            : vec2((p_rel.x + 0.31) * 0.85, (p_rel.z + 0.08 * macro.x) * 1.15);
+        float ds = px * 1.05;
+        vec4 stn = textureGrad(hit_textures[st_slots.x], uv_st, vec2(ds, 0.0), vec2(0.0, ds));
+        vec4 sto = textureGrad(hit_textures[st_slots.y], uv_st, vec2(ds, 0.0), vec2(0.0, ds));
+        vec3 sdec = (stn.rgb * 255.0 - vec3(128.0)) / vec3(127.0);
+        vec2 ssl = (sdec.xy / max(sdec.z, 0.25)) * (0.42 * wall_w);
+        slope += (tw.x >= tw.y) ? vec3(0.0, ssl.x, ssl.y) : vec3(ssl.x, 0.0, ssl.y);
+        strata_band = mix(0.5, stn.a, wall_w * 0.65);
+        strata_ao = mix(1.0, clamp(sto.r, 0.48, 1.0), wall_w * 0.55);
+    }
+#endif
+
     // Dual-plane sedimentary bedding faults, stepped rock ledges & sharp close-range fissures
     vec3 q_st = vec3(dot(p_rel, vec3(0.8, -0.6, 0.0)),
                      dot(p_rel, vec3(0.516, 0.688, -0.51)),
@@ -351,65 +395,101 @@ void rockSurface(vec3 p, vec3 surface, vec3 eye, vec3 base, float px, float grou
     float cavity = clamp(0.60 * cut + 0.26 * bevel + 0.44 * seam + 0.14 * lip + 0.18 * macro_cav, 0.0, 0.84);
     // Preserve broad 2001 iron stains while letting sculpted macro-facets, crevices & strata pop in 3D.
     vec3 color = base * clamp(1.04 + 0.30 * visible * tint + 0.14 * macro.x + 0.14 * mass.x + 0.16 * plate.x
-                              + 0.20 * chip_x + 1.25 * grain + 0.11 * stripe + 0.14 * mica + 0.11 * ridge_crest, 0.34, 1.95);
+                              + 0.20 * chip_x + 1.25 * grain + 0.11 * stripe + 0.14 * mica + 0.11 * ridge_crest
+                              + 0.16 * (strata_band - 0.5), 0.34, 1.95);
     color *= 1.0 - iron * vec3(0.115, 0.244, 0.325);
     color = mix(color, vec3(0.44, 0.38, 0.306), 0.28 * silica + 0.16 * mica);
-    color *= 1.0 - cavity;
+    color *= (1.0 - cavity) * strata_ao;
 
-    // Dust settles on exposed ledges; damp dark edge anchors the rock footprint cleanly to the ground.
+    // Biome caps on upward-facing ledges (n.z > 0.65) + wet darkened base near terrain contact & waterlines
+    // so boulders feel physically embedded in their biome's terrain!
     float z = groundHeight + 0.024 * mass.x + 0.014 * plate.x + 0.006 * chip_x + 0.002 * flake_x;
-    float foot = 1.0 - smoothstep(0.004, 0.044, z);
-    float close = 1.0 - smoothstep(0.022, 0.135, z);
-    float ledge = smoothstep(0.44, 0.94, n.z) * smoothstep(-0.4, 0.5, mass.x) * (1.0 - cavity);
+    float foot = 1.0 - smoothstep(0.004, 0.048, z);
+    float close = 1.0 - smoothstep(0.022, 0.145, z);
+    float up_cap = smoothstep(0.62, 0.88, n.z + 0.09 * macro.x + 0.05 * mass.x);
+    float ledge = smoothstep(0.46, 0.92, n.z) * smoothstep(-0.35, 0.50, mass.x) * (1.0 - cavity);
     float wet = 0.0;
     float cover = 0.0;
+    float cover_rough = 0.88;
+    float cover_f0 = 0.022;
     vec3 coat = vec3(0.0);
     if (profile == 0)
     {
-        wet = close;
+        // BEACH: coastal waterline capillary wetness (z near ocean plane 0.0) + ground contact moisture
+        float shore_wet = (1.0 - smoothstep(-0.02, 0.58, p.z + 0.05 * macro.x)) * smoothstep(-1.4, -0.05, p.z);
+        wet = clamp(max(close, shore_wet), 0.0, 1.0);
         float sand_cling = foot * smoothstep(-0.35, 0.55, 0.28 + flake_x + grain + 0.45 * n.z);
-        cover = max(0.15 * ledge, 0.38 * sand_cling);
+        cover = max(0.18 * up_cap * (1.0 - wet), 0.40 * sand_cling);
         coat = vec3(0.24, 0.195, 0.142) * mix(vec3(1.0), vec3(0.46, 0.49, 0.52), wet);
+        cover_rough = mix(0.84, 0.34, wet);
+        cover_f0 = mix(0.022, 0.036, wet);
     }
     else if (profile == 1)
     {
-        cover = 0.28 * ledge + 0.26 * foot + 0.14 * cavity;
-        coat = vec3(0.28, 0.175, 0.102);
+        // DESERT: warm terracotta dust cap on upward faces & grounded skirt
+        cover = max(0.38 * up_cap * (1.0 - 0.5 * cavity), 0.28 * ledge + 0.28 * foot + 0.14 * cavity);
+        coat = vec3(0.29, 0.185, 0.108);
         color *= 1.0 - iron * vec3(0.02, 0.09, 0.14);
+        cover_rough = 0.92;
+        cover_f0 = 0.017;
     }
     else if (profile == 2)
     {
-        wet = min(1.0, 0.81 * close + 0.39 * cavity);
-        float moss = smoothstep(-0.06, 0.49, plate.x + 0.38 * chip_x + 0.27 * flake_x);
-        cover = moss * (0.52 * close + 0.38 * ledge + 0.23 * cavity);
-        coat = vec3(0.078, 0.11, 0.037);
+        // FOREST / SWAMP: capillary wet darkened base + velvety emerald moss cap on upward ledges (n.z > 0.65)
+        wet = min(1.0, 0.84 * close + 0.36 * cavity);
+        float moss_n = smoothstep(-0.12, 0.46, plate.x + 0.38 * chip_x + 0.27 * flake_x + 0.20 * macro.x);
+        cover = moss_n * max(0.68 * up_cap, 0.54 * close + 0.38 * ledge + 0.22 * cavity);
+        coat = vec3(0.068, 0.116, 0.034);
+        cover_rough = 0.92;
+        cover_f0 = 0.012;
     }
     else if (profile == 3)
     {
-        float drift = smoothstep(0.54, 0.87, n.z + 0.125 * mass.x + 0.056 * chip_x);
-        cover = max(0.84 * drift, 0.67 * foot);
-        wet = 0.27 * close;
-        coat = vec3(0.72, 0.78, 0.84);
+        // SNOW: thick crisp snow/frost cap on upward faces (n.z > 0.65) using Toksvig SNOW_MICRO
+        float snow_tex_ao = 1.0;
+        float snow_tex_r = 0.60;
+#if defined(HIT_TEXTURES) && defined(PBR_MAT_WORD)
+        uvec2 sm_slots = rock_lut_snow_slots();
+        if (sm_slots.x != 0u && (up_cap > 0.01 || foot > 0.01))
+        {
+            vec2 uv_sn = p_rel.xy * 0.76;
+            float dsn = px * 0.76;
+            vec4 sno = textureGrad(hit_textures[sm_slots.y], uv_sn, vec2(dsn, 0.0), vec2(0.0, dsn));
+            snow_tex_ao = clamp(sno.r, 0.52, 1.0);
+            snow_tex_r = clamp(sno.g, 0.42, 0.84);
+        }
+#endif
+        float drift = smoothstep(0.56, 0.86, n.z + 0.125 * mass.x + 0.056 * chip_x);
+        cover = max(0.86 * max(drift, up_cap), 0.68 * foot);
+        wet = 0.28 * close;
+        // Cool cyan-blue subsurface scattering tint in snow-cap shadow hollows
+        coat = vec3(0.75, 0.82, 0.90) * mix(vec3(0.80, 0.90, 1.00), vec3(1.02, 1.02, 1.03), snow_tex_ao);
+        cover_rough = snow_tex_r;
+        cover_f0 = 0.044;
     }
     else if (profile == 4)
     {
+        // VOLCANIC: glassy fractured basalt sheen contrasted with matte charcoal ash cap on upward ledges
         color *= 1.0 - 0.38 * pits_val;
         slope += 0.13 * pits_val * chip_grad;
-        cover = 0.24 * ledge + 0.32 * foot;
-        coat = vec3(0.088, 0.08, 0.075);
+        base_rough = clamp(base_rough * 0.76, 0.30, 0.78);
+        cover = max(0.36 * up_cap, 0.24 * ledge + 0.34 * foot);
+        coat = vec3(0.088, 0.080, 0.075);
+        cover_rough = 0.93;
+        cover_f0 = 0.018;
     }
     cover = clamp(cover, 0.0, 1.0);
-    color *= mix(vec3(1.0), vec3(0.50, 0.55, 0.59), wet);
-    diffuse = clamp(mix(color, coat * (0.96 + 0.55 * grain), cover), 0.0, 1.0);
-    if (use_toksvig_rough)
-        roughness = clamp(base_rough - 0.09 * silica + 0.18 * cavity - 0.33 * wet + 0.19 * cover, 0.24, 0.96);
-    else
-        roughness = clamp(0.77 - 0.24 * mica - 0.09 * silica + 0.18 * cavity + 0.06 * flake_x
-                          - 0.33 * wet + 0.19 * cover, 0.24, 0.96);
+    color *= mix(vec3(1.0), vec3(0.48, 0.53, 0.58), wet);
+    diffuse = clamp(mix(color, coat * (0.96 + 0.45 * grain), cover), 0.0, 1.0);
+    float rock_r = use_toksvig_rough
+        ? clamp(base_rough - 0.09 * silica + 0.18 * cavity - 0.34 * wet, 0.22, 0.95)
+        : clamp(0.77 - 0.24 * mica - 0.09 * silica + 0.18 * cavity + 0.06 * flake_x - 0.34 * wet, 0.22, 0.95);
+    roughness = clamp(mix(rock_r, cover_rough, cover), 0.22, 0.96);
     // Physical specular occlusion inside deep fractures & recessed cavities
     float spec_occ = 1.0 - 0.65 * cavity;
-    f0 = vec3(max(0.008, (0.033 + 0.026 * mica + 0.014 * wet - 0.009 * cover) * spec_occ));
-    f90 = vec3((0.64 + 0.27 * wet) * mix(1.0, spec_occ, 0.55));
+    float rock_f0 = max(0.008, (0.033 + 0.026 * mica + 0.015 * wet) * spec_occ);
+    f0 = vec3(mix(rock_f0, cover_f0, cover));
+    f90 = vec3(mix((0.64 + 0.27 * wet) * mix(1.0, spec_occ, 0.55), profile == 3 ? 0.80 : (profile == 2 ? 0.18 : 0.38), cover));
 
     slope -= n * dot(n, slope);
     shaded = normalize(n - slope * min(1.0, 1.38 / max(length(slope), 0.0001)) * (1.0 - 0.55 * cover));
