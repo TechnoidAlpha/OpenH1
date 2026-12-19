@@ -143,6 +143,7 @@ the frame takes its view.
 #include "projectile_muzzle.h" /* port/linux/game/projectile_muzzle.c */
 #include "ragdolls.h" /* (a dead body's ragdoll's pose: ragdolls.c) */
 #include "render_interpolation.h"
+#include "glassed_map.h"
 #if defined(HALO_GUEST) && !defined(HARNESS_H)
 #include "render_workers.h"
 #endif
@@ -2410,7 +2411,8 @@ void render_interpolation_ghosts_draw(void)
 {
 	short index;
 
-	if (!interpolation_rendering)
+	/* (nor in Glassed's map's picture: glassed_map.c) */
+	if (!interpolation_rendering || glassed_map_drawing())
 		return;
 	for (index = 0; index < MAXIMUM_GHOSTS; index++)
 	{

@@ -104,6 +104,9 @@ void glassed_map_frame_without_views(void);
 (render.c), and no state of the game's moved by it, as a Spartan link feed
 (spartan_link_drawing) */
 boolean glassed_map_drawing(void);
+/* (render_objects.c) ... and leaves this object out: a player, a vehicle, an
+item, a supply pod; whatever is not the level's scenery or its devices */
+boolean glassed_map_hides_object(long object_index);
 /* (xbox_texture_cache.c) ... and was drawn without this texture, still being
 read: it is drawn again */
 void glassed_map_texture_missing(void);

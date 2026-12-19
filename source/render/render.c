@@ -788,6 +788,10 @@ static void render_window(
 		particles, effects, transparent objects, water and lens flares, for
 		the upscaler's reactive mask (port/linux/game/motion_vectors.c) */
 		motion_vectors_opaque(&rasterizer_camera->viewport_bounds);
+		/* port: (none of these, of where anyone is, in Glassed's map's
+		picture: glassed_map.c) */
+		if (!glassed_map_drawing())
+		{
 		profile_scope(render_window_game_engine_post_rasterize_objects_section, game_engine_post_rasterize_objects();)
 		/* port: (the weather's particles about the window's camera, not a
 		feed's: spartan_link.c) */
@@ -803,6 +807,7 @@ static void render_window(
 		/* port: Royale's glassing beam (port/linux/game/royale_beam.c) */
 		royale_beam_render();
 		royale_fx_render();
+		}
 		/* port: and every effect's (port/linux/game/render_enumerate.c) */
 		profile_scope(render_window_render_enumerate_effects_section, render_enumerate_effects();)
 		profile_scope(render_window_rasterizer_transparent_geometry_draw_section, rasterizer_transparent_geometry_draw(TRUE);)

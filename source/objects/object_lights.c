@@ -188,6 +188,7 @@ symbols in this file:
 #include "cache/cache_files.h" /* port: (tag_iterator: light_port_glow_definition_get) */
 void shield_glow_update(void); /* port: port/linux/game/shield_glow.c */
 void light_sources_new_map(void); /* port: port/linux/game/light_sources.c */
+boolean glassed_map_drawing(void); /* port: port/linux/game/glassed_map.c */
 /* port: port/linux/game/dynamic_lights.c (display.dynamic_lights) */
 void dynamic_lights_note(long rasterizer_light_index, long flags, real cone_scale, real cone_offset,
 	real_point3d const *tick_position);
@@ -1429,6 +1430,10 @@ void lights_preprocess_scene(
 		}
 	}
 	light_marker_end();
+	/* port: none in Glassed's map's picture: they are the players', their
+	vehicles' and their shots' (port/linux/game/glassed_map.c) */
+	if (glassed_map_drawing())
+		lights_globals.scene_point_light_count = 0;
 	/* port: more lights than the rasterizer's 128, the most visible first
 	(port/linux/game/dynamic_lights.c: as drawn last frame), not the first
 	found */

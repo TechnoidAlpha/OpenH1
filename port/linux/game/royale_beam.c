@@ -68,7 +68,6 @@ top, pulsing slowly, a little brighter while this machine's player is near.
 #include "text/font_group.h"
 #include "text/unicode.h"
 #include "units/units.h"
-#include "glassed_map.h"
 #include "royale.h"
 #include "royale_beam.h"
 #include "royale_map.h"
@@ -2162,9 +2161,6 @@ static void royale_beam_render_fire(
 void royale_beam_render(
 	void)
 {
-	/* (not in Glassed's map's picture of the island) */
-	if (glassed_map_drawing())
-		return;
 	/* (Royale's alone: the render calls it in every game) */
 	if (!royale_active())
 		return;

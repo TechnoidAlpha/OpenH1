@@ -33,6 +33,7 @@ game. */
 #include "bitmaps/bitmap_group.h"
 #include "bitmaps/bitmaps.h"
 #include "math/real_math.h"
+#include "objects/objects.h"
 #include "physics/collisions.h"
 #include "physics/collision_usage.h"
 #include "rasterizer/rasterizer.h"
@@ -43,6 +44,7 @@ game. */
 #include "far_clip.h"
 #include "glassed_map.h"
 #include "royale.h"
+#include "royale_loot.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1150,6 +1152,15 @@ void glassed_map_texture_missing(
 {
 	if (glassed_map.drawing)
 		glassed_map.picture_missing++;
+}
+
+boolean glassed_map_hides_object(
+	long object_index)
+{
+	/* (what the level stands there itself: its scenery and its devices,
+	never a supply pod's crate) */
+	return glassed_map.drawing && (!object_try_and_get_and_verify_type(object_index, _object_mask_scenery |
+		_object_mask_device) || royale_loot_pod_crate(object_index));
 }
 
 /* ---------- the module */
