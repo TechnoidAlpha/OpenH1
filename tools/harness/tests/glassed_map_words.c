@@ -219,7 +219,7 @@ struct hud_color_definition { pixel32 color; };
 static struct { long warning_since[MAXIMUM_LOCAL_PLAYERS]; short nav_index; } royale_hud = { { NONE, NONE, NONE, NONE } };
 static struct hud_color_definition const fake_colors;
 static real_point3d fake_arrow;
-static long fake_arrows, fake_metres, fake_metres_drawn, fake_warnings;
+static long fake_arrows, fake_metres, fake_metres_drawn, fake_warnings, fake_moves;
 static long royale_hud_living_unit(long player_index) { return 5; }
 static boolean royale_hud_font(long *font_index, short *line) { *font_index = 0; *line = 16; return TRUE; }
 static void offset_rectangle2d(rectangle2d *rectangle, short x, short y) { }
@@ -241,7 +241,12 @@ static void royale_hud_number_at(short local_player_index, short right, short to
 }
 static void royale_hud_text(rectangle2d const *bounds, short justification, wchar_t const *text, real_argb_color const *color)
 {
+	long length = 0;
+
+	while (text[length])
+		length++;
 	fake_warnings += text[0] == 'W' && text[1] == 'A';
+	fake_moves += length > 4 && text[length - 4] == 'M' && text[length - 1] == 'E';
 }
 static short royale_hud_nav_index(void) { return 0; }
 static void unit_get_head_position(long unit_index, real_point3d *head) { *head = fake_place; }
@@ -869,7 +874,7 @@ int main(int argc, char **argv)
 						CHECK(glassed_map_safe_way(0, &stand, &beam), "no way at %.1f %.1f", stand.x, stand.y);
 						sent_x = stand.x + beam.safe.i * (beam.away + 3.0f);
 						sent_y = stand.y + beam.safe.j * (beam.away + 3.0f);
-						CHECK(hypotf(sent_x - x, sent_y - y) < 2.5f, "running along the fire from %.0f %.0f, at %.1f %.1f: sent to "
+						CHECK(hypotf(sent_x - x, sent_y - y) < 1.6f, "running along the fire from %.0f %.0f, at %.1f %.1f: sent to "
 							"%.1f %.1f, the nearest %.1f %.1f, left behind by %.1f", start_x, start_y, stand.x, stand.y, sent_x,
 							sent_y, x, y, hypotf(sent_x - x, sent_y - y));
 						frames++;
@@ -883,6 +888,52 @@ int main(int argc, char **argv)
 			}
 		}
 		CHECK(frames > 20000, "only %ld frames of running", frames);
+		/* looked for as they go, not every frame: a runner's three seconds */
+		fake_fire(0.0f, 200 * TICKS);
+		glassed_map_screen_reset();
+		for (fake_searches = 0, round = 0; round < 90; round++)
+		{
+			real_point3d stand = { royale_beam.geometry.point.x * 0.3f + 0.075f * (real)round, royale_beam.geometry.point.y * 0.3f, 0.0f };
+			struct royale_beam_hud_state beam;
+
+			memset(&beam, 0, sizeof(beam));
+			glassed_map_safe_way(0, &stand, &beam);
+		}
+		CHECK(fake_searches >= 10 && fake_searches <= 16, "a runner's way looked for %ld times in 90 frames", fake_searches);
+		/* the map shut while they run on, or a respawn: the nearest at once,
+		nothing of where they last looked from */
+		for (frames = 0, round = 0; round < 48; round++)
+		{
+			for (side = 0; side < 12; side++)
+			{
+				for (speed = 0; speed < 8; speed++)
+				{
+					real_point3d stand = { -60.0f + 40.0f * (real)(side % 4), -45.0f + 45.0f * (real)(side / 4), 0.0f };
+					struct royale_beam_hud_state beam;
+					real x, y, sent_x, sent_y, gone = speed & 1 ? 15.0f : 4.0f;
+
+					fake_fire((real)round / 48.0f, 200 * TICKS);
+					glassed_map_screen_reset();
+					memset(&beam, 0, sizeof(beam));
+					glassed_map_safe_way(0, &stand, &beam);
+					stand.x += gone * cosf((real)(speed / 2) * 1.5707963f);
+					stand.y += gone * sinf((real)(speed / 2) * 1.5707963f);
+					x = stand.x;
+					y = stand.y;
+					royale_beam_refuge(TRUE, 3.0f, &x, &y);
+					if (hypotf(x - stand.x, y - stand.y) < 1.0f)
+						continue;
+					memset(&beam, 0, sizeof(beam));
+					glassed_map_safe_way(0, &stand, &beam);
+					sent_x = stand.x + beam.safe.i * (beam.away + 3.0f);
+					sent_y = stand.y + beam.safe.j * (beam.away + 3.0f);
+					CHECK(hypotf(sent_x - x, sent_y - y) < 0.01f, "looked again %.0f on, at %.1f %.1f: sent to %.1f %.1f, the nearest "
+						"%.1f %.1f", gone, stand.x, stand.y, sent_x, sent_y, x, y);
+					frames++;
+				}
+			}
+		}
+		CHECK(frames > 1000, "only %ld looks again", frames);
 		return 0;
 	}
 	CASE("hud-arrow")
@@ -890,7 +941,7 @@ int main(int argc, char **argv)
 		/* (royale_hud.c's) the HUD's arrow: to the land the map sends to,
 		its metres the way there; none once there is none. Royale's as it
 		ever was, straight from the beam, always */
-		long seen = 0, none = 0;
+		long seen = 0, none = 0, moves = 0, royale_moves = 0;
 		short round;
 		long seconds;
 
@@ -916,10 +967,12 @@ int main(int argc, char **argv)
 						fake_place.y = y;
 						fake_now += TICKS;
 						fake_glassed = TRUE;
-						fake_arrows = fake_metres_drawn = fake_warnings = 0;
+						fake_arrows = fake_metres_drawn = fake_warnings = fake_moves = 0;
 						royale_hud_draw_beam(0, 0);
 						CHECK(fake_arrows == fake_metres_drawn, "%ld arrows and %ld ways in metres", fake_arrows, fake_metres_drawn);
 						CHECK(target < 1.0f || !fake_arrows, "%lds at %.0f %.0f: an arrow with no safe ground left", seconds, x, y);
+						CHECK(target < 1.0f || !fake_moves, "%lds at %.0f %.0f: told to move, with no safe ground left", seconds, x, y);
+						moves += fake_moves;
 						none += target >= 1.0f && fake_warnings;
 						CHECK(target >= 1.0f || fake_arrows == fake_warnings, "%lds at %.0f %.0f: %ld warnings, %ld arrows", seconds,
 							x, y, fake_warnings, fake_arrows);
@@ -938,9 +991,10 @@ int main(int argc, char **argv)
 							seen++;
 						}
 						fake_glassed = FALSE;
-						fake_arrows = fake_warnings = 0;
+						fake_arrows = fake_warnings = fake_moves = 0;
 						royale_hud_draw_beam(0, 0);
 						royale_beam_hud_state(&fake_place, &beam);
+						royale_moves += target >= 1.0f && fake_moves;
 						/* (to the last digits, which the compiler's rounding has) */
 						CHECK(fake_arrows == fake_warnings && (!fake_arrows ||
 							(fabsf(fake_arrow.x - (x + beam.safe.i * (beam.away + 3.0f))) < 0.001f &&
@@ -950,6 +1004,7 @@ int main(int argc, char **argv)
 			}
 		}
 		CHECK(seen > 1000 && none > 1000, "only %ld arrows, and %ld places with none left", seen, none);
+		CHECK(moves > 100 && royale_moves > 100, "told to move %ld times, and in Royale's last sweep %ld", moves, royale_moves);
 		return 0;
 	}
 	CASE("watching")

@@ -126,8 +126,11 @@ HUD's) */
 what is found then is the same place moved along with them if it is so close
 to the last (world units, and a part of the way); one farther from it is
 taken only when nearer by so much (a part of the way, and world units): the
-way does not turn back and forth between two as near */
+way does not turn back and forth between two as near. A player farther than
+so from where they last looked (the map shut for a while, a respawn) starts
+afresh */
 #define GLASSED_MAP_REFUGE_STEP 0.5f
+#define GLASSED_MAP_REFUGE_AFRESH 1.5f
 #define GLASSED_MAP_REFUGE_ALONG 0.05f
 #define GLASSED_MAP_REFUGE_ALONG_BY 1.0f
 #define GLASSED_MAP_REFUGE_NEARER 1.1f
@@ -1190,9 +1193,10 @@ boolean glassed_map_safe_way(
 	struct royale_beam_hud_state *beam)
 {
 	real target = royale_beam_target();
-	boolean kept = glassed_map_refuges[local_player_index].found &&
-		glassed_map_refuges[local_player_index].target == target;
 	real_point2d *from = &glassed_map_refuges[local_player_index].from;
+	boolean kept = glassed_map_refuges[local_player_index].found &&
+		glassed_map_refuges[local_player_index].target == target &&
+		glassed_map_apart(point, from->x, from->y) < GLASSED_MAP_REFUGE_AFRESH;
 	real_point2d *place = &glassed_map_refuges[local_player_index].place;
 	real away;
 
