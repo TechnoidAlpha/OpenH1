@@ -199,12 +199,13 @@ float tb_beach_ripple_h(vec2 uv)
     float phase1 = 13.0 * ty + 2.1 * sin(2.0 * tx + 0.9 * sin(ty))
                  + 0.70 * sin(4.0 * tx + 2.0 * ty)
                  + 2.3 * bank + 1.15 * wake + 0.42 * skew;
-    float rip1 = (sin(phase1) + 0.18 * sin(phase1 * 2.0 - 0.55) + 0.035 * sin(phase1 * 3.0 - 1.10)) * 0.86;
+    // Asymmetric windward/leeward aeolian ripple profile (steeper slip-face casts crisp horizon shadows)
+    float rip1 = (sin(phase1) + 0.28 * sin(phase1 * 2.0 - 0.62) + 0.08 * sin(phase1 * 3.0 - 1.24)) * 0.80;
 
     float phase2 = 56.0 * ty + 1.25 * sin(5.0 * tx + ty) + 1.6 * wake;
-    float rip2 = sin(phase2) + 0.10 * sin(phase2 * 2.0 - 0.50);
+    float rip2 = sin(phase2) + 0.14 * sin(phase2 * 2.0 - 0.55);
 
-    float h = 0.50 + 0.10 * bank + 0.045 * skew + 0.25 * env * rip1 + 0.024 * rip2;
+    float h = 0.50 + 0.13 * bank + 0.055 * skew + 0.30 * env * rip1 + 0.028 * rip2;
     return clamp(h, 0.0, 1.0);
 }
 
@@ -216,58 +217,62 @@ float tb_snow_sastrugi_h(vec2 uv)
     float bank  = tb_field2_p(u, ivec2(4, 6), 503u).x;
     float ridge = tb_field2_p(u, ivec2(7, 14), 509u).x;
     float sculp = tb_field2_p(u, ivec2(11, 8), 521u).x;
-    float env   = 0.36 + 0.64 * smoothstep(-0.50, 0.52, sculp + 0.42 * bank);
+    float env   = 0.34 + 0.66 * smoothstep(-0.48, 0.50, sculp + 0.44 * bank);
 
     float tx = u.x * TB_TWO_PI;
     float ty = u.y * TB_TWO_PI;
-    float ph1 = 8.0 * ty + 1.85 * sin(2.0 * tx + 0.80 * sin(ty))
-              + 0.65 * sin(3.0 * tx + 2.0 * ty)
-              + 2.15 * bank + 1.15 * ridge;
-    float w1 = (sin(ph1) + 0.24 * sin(ph1 * 2.0 - 0.55) + 0.05 * sin(ph1 * 3.0 - 1.10)) * 0.82;
+    float ph1 = 7.0 * ty + 1.95 * sin(2.0 * tx + 0.85 * sin(ty))
+              + 0.70 * sin(3.0 * tx + 2.0 * ty)
+              + 2.20 * bank + 1.20 * ridge;
+    // Deep wind-scoured sastrugi asymmetry: sharp windward undercut trough + swept leeward crest
+    float w1 = (sin(ph1) + 0.32 * sin(ph1 * 2.0 - 0.68) + 0.09 * sin(ph1 * 3.0 - 1.35)) * 0.78;
+    float undercut = max(0.0, -w1);
+    w1 -= 0.22 * undercut * undercut;
 
-    float ph2 = 26.0 * ty + 1.15 * sin(4.0 * tx + ty) + 1.35 * ridge;
-    float w2 = sin(ph2) + 0.16 * sin(ph2 * 2.0 - 0.55);
+    float ph2 = 24.0 * ty + 1.20 * sin(4.0 * tx + ty) + 1.40 * ridge;
+    float w2 = sin(ph2) + 0.20 * sin(ph2 * 2.0 - 0.60);
 
-    float h = 0.50 + 0.14 * bank + 0.08 * ridge + 0.20 * env * w1 + 0.032 * w2;
+    float h = 0.50 + 0.15 * bank + 0.09 * ridge + 0.27 * env * w1 + 0.038 * w2;
     return clamp(h, 0.0, 1.0);
 }
 
 // Seamless periodic stratified cliff heightfield: U = horizontal along cliff face, V = vertical world Z.
-// Combines broad irregular geologic formations (broken up organically across U) + blocky rock slabs
-// + sparse vertical tectonic joints (zero repetitive corduroy/washboard striping on tall canyon walls).
+// Combines bold stepped sedimentary rock-bed shelves (organically warped across U) + blocky fractured
+// rock slabs + deep horizontal undercut notches & vertical tectonic joints for POM + horizon shadowing.
 vec4 tb_cliff_strata_eval(vec2 uv)
 {
     vec2 u = fract(uv);
     float mass_lo = tb_field2_p(u, ivec2(3, 3), 601u).x;
     float mass_hi = tb_field2_p(u, ivec2(7, 5), 607u).x;
     float slab    = tb_field2_p(u, ivec2(5, 8), 631u).x;
-    float vz = fract(u.y + 0.085 * mass_lo + 0.032 * mass_hi);
+    float vz = fract(u.y + 0.075 * mass_lo + 0.028 * mass_hi);
     float ty = vz * TB_TWO_PI;
 
-    // Broad geologic beds (2 primary + 5 secondary per ~14m tile), organically faded by mass_lo
+    // Distinct stepped horizontal rock-bed shelves (3 primary + 7 secondary strata per tile)
     float bed_mask = smoothstep(-0.55, 0.60, mass_lo + 0.45 * mass_hi);
-    float b1_s = sin(2.0 * ty + 0.95 * mass_lo + 0.35 * slab);
-    float b2_s = sin(5.0 * ty + 1.25 * mass_hi - 0.40 * mass_lo);
-    float shelf1 = tanh(1.65 * b1_s) * (0.45 + 0.55 * bed_mask);
-    float shelf2 = tanh(1.35 * b2_s) * (0.35 + 0.65 * (1.0 - bed_mask));
+    float b1_s = sin(3.0 * ty + 0.85 * mass_lo + 0.30 * slab);
+    float b2_s = sin(7.0 * ty + 1.10 * mass_hi - 0.35 * mass_lo);
+    // Asymmetric stepped ledges: flat resistant sandstone/basalt beds separated by recessed bedding planes
+    float shelf1 = tanh(2.45 * b1_s) * (0.55 + 0.45 * bed_mask);
+    float shelf2 = tanh(1.95 * b2_s) * (0.45 + 0.55 * (1.0 - bed_mask));
 
-    // Patchy broken undercut ledges (never continuous parallel black lines)
-    float notch1 = exp(-16.0 * b1_s * b1_s) * smoothstep(0.05, 0.72, mass_lo + 0.45 * mass_hi);
-    float notch2 = exp(-20.0 * b2_s * b2_s) * smoothstep(0.18, 0.78, mass_hi - 0.35 * slab);
-    float notch = clamp(0.62 * notch1 + 0.34 * notch2, 0.0, 1.0);
+    // Crisp recessed horizontal undercut notches along bedding planes (cast strong POM & sun shadows)
+    float notch1 = exp(-18.0 * b1_s * b1_s) * smoothstep(-0.12, 0.68, mass_lo + 0.48 * mass_hi + 0.22);
+    float notch2 = exp(-22.0 * b2_s * b2_s) * smoothstep(0.02, 0.72, mass_hi - 0.30 * slab + 0.18);
+    float notch = clamp(0.78 * notch1 + 0.42 * notch2, 0.0, 1.0);
 
-    // Sparse vertical tectonic joints stepped across major rock slabs
-    float strata_step = floor(vz * 2.0);
+    // Blocky vertical tectonic joints stepped across major rock strata
+    float strata_step = floor(vz * 3.0);
     float j_off = fract(sin(strata_step * 12.9898 + 4.1414) * 43758.5453);
-    float ju1 = fract(u.x * 3.0 + 0.18 * mass_lo + 0.32 * j_off) - 0.5;
-    float ju2 = fract(u.x * 7.0 - 0.14 * mass_hi + 0.24 * slab) - 0.5;
-    float joint1 = exp(-130.0 * ju1 * ju1) * smoothstep(-0.08, 0.62, mass_hi + 0.35 * slab);
-    float joint2 = exp(-165.0 * ju2 * ju2) * smoothstep(0.08, 0.72, -mass_lo + 0.40 * shelf2);
-    float joint = clamp(0.75 * joint1 + 0.42 * joint2, 0.0, 1.0);
+    float ju1 = fract(u.x * 3.0 + 0.16 * mass_lo + 0.34 * j_off) - 0.5;
+    float ju2 = fract(u.x * 7.0 - 0.13 * mass_hi + 0.24 * slab) - 0.5;
+    float joint1 = exp(-115.0 * ju1 * ju1) * smoothstep(-0.15, 0.58, mass_hi + 0.35 * slab + 0.15);
+    float joint2 = exp(-150.0 * ju2 * ju2) * smoothstep(0.00, 0.68, -mass_lo + 0.40 * shelf2 + 0.12);
+    float joint = clamp(0.84 * joint1 + 0.48 * joint2, 0.0, 1.0);
 
-    float h = clamp(0.52 + 0.16 * slab + 0.12 * mass_lo + 0.11 * shelf1 + 0.065 * shelf2
-                  - 0.18 * notch - 0.15 * joint, 0.0, 1.0);
-    float band = clamp(0.50 + 0.22 * shelf1 + 0.14 * shelf2 + 0.16 * slab, 0.0, 1.0);
+    float h = clamp(0.56 + 0.14 * slab + 0.10 * mass_lo + 0.18 * shelf1 + 0.095 * shelf2
+                  - 0.28 * notch - 0.24 * joint, 0.0, 1.0);
+    float band = clamp(0.50 + 0.28 * shelf1 + 0.16 * shelf2 + 0.14 * slab, 0.0, 1.0);
     return vec4(h, band, notch, joint);
 }
 
@@ -336,7 +341,7 @@ void main()
     {
         // PASS 2: TERR_LUT_BEACH_RIPPLE (4.0m tile in rotated ripple space t_m)
         const float TILE_M = 4.0;
-        const float POM_DEPTH_BEACH_M = 0.024;
+        const float POM_DEPTH_BEACH_M = 0.040;
         float h_c = tb_beach_ripple_h(uv);
         float eps_uv = inv_sz.x;
         float eps_m = eps_uv * TILE_M;
@@ -347,15 +352,15 @@ void main()
         // Physical slope in ripple frame (dh/dm * POM_DEPTH_BEACH_M)
         vec2 slope_t = vec2(hx_p - hx_m, hy_p - hy_m) * (0.5 * POM_DEPTH_BEACH_M / eps_m);
 
-        // Pre-baked 4-step analytical horizon micro-self-shadowing along L_RAKE rotated into t_m frame:
-        // L_RAKE = (0.72, 0.69), R0 = (0.82, -0.572), R1 = (0.572, 0.82)
+        // Pre-baked 4-step analytical horizon micro-self-shadowing along L_RAKE rotated into t_m frame
+        // (supplements live sun_dir horizon shadowing at mid-range where live taps fade out).
         const vec2 L_RAKE_T = vec2(0.72 * 0.82 - 0.69 * 0.572, 0.72 * 0.572 + 0.69 * 0.82);
-        const float DH_PER_M = 0.32 / POM_DEPTH_BEACH_M;
+        const float DH_PER_M = 0.30 / POM_DEPTH_BEACH_M;
         float sh0 = tb_beach_ripple_h(uv + L_RAKE_T * (0.024 / TILE_M)) - (h_c + 0.024 * DH_PER_M);
-        float sh1 = tb_beach_ripple_h(uv + L_RAKE_T * (0.052 / TILE_M)) - (h_c + 0.052 * DH_PER_M);
-        float sh2 = tb_beach_ripple_h(uv + L_RAKE_T * (0.090 / TILE_M)) - (h_c + 0.090 * DH_PER_M);
-        float sh3 = tb_beach_ripple_h(uv + L_RAKE_T * (0.135 / TILE_M)) - (h_c + 0.135 * DH_PER_M);
-        float sh_occ = clamp(max(max(sh0 * 2.8, sh1 * 2.2), max(sh2 * 1.7, sh3 * 1.3)), 0.0, 1.0);
+        float sh1 = tb_beach_ripple_h(uv + L_RAKE_T * (0.056 / TILE_M)) - (h_c + 0.056 * DH_PER_M);
+        float sh2 = tb_beach_ripple_h(uv + L_RAKE_T * (0.098 / TILE_M)) - (h_c + 0.098 * DH_PER_M);
+        float sh3 = tb_beach_ripple_h(uv + L_RAKE_T * (0.148 / TILE_M)) - (h_c + 0.148 * DH_PER_M);
+        float sh_occ = clamp(max(max(sh0 * 3.0, sh1 * 2.4), max(sh2 * 1.8, sh3 * 1.4)), 0.0, 1.0);
 
         imageStore(out_primary, xy, vec4(h_c, slope_t.x, slope_t.y, sh_occ));
         return;
@@ -409,32 +414,44 @@ void main()
 
     if (pass_id == 4u)
     {
-        // PASS 4: TERR_LUT_GROUND_MICRO (0.5wu tile: 4-band desert silt/dust + 2x mineral grit + gravel)
+        // PASS 4: TERR_LUT_GROUND_MICRO (0.5wu tile: sculpted desert/loam/mud heightfield +
+        // windblown silt/clods + desiccation/mud rut channels + 2x mineral grit + embedded gravel)
+        vec3 f_broad = tb_field2_p(uv, ivec2(5, 7), 205u);
         vec3 fa = tb_field2_sq(uv, 19,  211u);
         vec3 fb = tb_field2_sq(uv, 58,  223u);
         vec3 fc = tb_field2_sq(uv, 148, 227u);
         vec3 fd = tb_field2_sq(uv, 232, 229u);
 
+        // Organic meandering rut / desiccation fissure channels for POM & mud-puddle basins
+        float rut_sig = f_broad.x + 0.36 * fa.x;
+        float rut = exp(-14.0 * rut_sig * rut_sig);
+        vec2 rut_grad = (-28.0 * rut_sig * rut) * (f_broad.yz * 0.25 + fa.yz * 0.36);
+
         vec4 grit = tb_grains2_p(uv, 96, 233u);
         vec4 dust_g = tb_grains2_p(uv, 192, 239u);
-        vec3 gravel = tb_pebble_cell_p(uv, 52, 241u);
+        vec3 gravel = tb_pebble_cell_p(uv, 44, 241u);
 
-        vec2 slope = (0.064 * fa.yz + 0.082 * fb.yz + 0.105 * fc.yz + 0.120 * fd.yz) * 0.80
-                   - 0.74 * (grit.xy * 0.44 + dust_g.xy * 0.36)
-                   + gravel.yz * 0.055;
+        vec2 slope = (0.095 * f_broad.yz + 0.088 * fa.yz + 0.105 * fb.yz + 0.115 * fc.yz + 0.120 * fd.yz) * 0.85
+                   - 0.78 * (grit.xy * 0.44 + dust_g.xy * 0.36)
+                   + gravel.yz * 0.082
+                   - rut_grad * 0.11;
+
+        // True multi-scale POM height channel (0 = deep rut/collar, 0.5 = flat bed, 1.0 = pebble/clod crest)
+        float h_ground = clamp(0.54 + 0.17 * f_broad.x + 0.13 * fa.x + 0.065 * fb.x
+                             + 0.18 * gravel.x + 0.045 * grit.w - 0.24 * rut, 0.0, 1.0);
 
         float fine = 0.082 * fa.x + 0.125 * fb.x + 0.180 * fc.x + 0.215 * fd.x;
-        float tone = clamp(1.0 + 0.76 * fine * 0.88 + 0.74 * (grit.z + dust_g.z) * 0.72, 0.52, 1.48);
+        float tone = clamp(1.0 + 0.82 * fine * 0.90 + 0.78 * (grit.z + dust_g.z) * 0.75 + 0.08 * f_broad.x, 0.46, 1.54);
         float clump = smoothstep(0.09, 0.72, 0.55 * fb.x + 0.20 * fd.x + 0.61 * fc.x);
         float coarse_raw = fc.x + 0.34 * fb.x + 0.23 * fd.x;
         float coarse = smoothstep(0.12, 0.81, abs(coarse_raw)) * 0.85;
-        float mul = tone * (1.0 + 0.18 * (clump - 0.33)) * (1.0 + coarse * sign(coarse_raw) * 0.32);
+        float mul = tone * (1.0 + 0.20 * (clump - 0.33)) * (1.0 + coarse * sign(coarse_raw) * 0.34);
 
-        float quartz_fleck = clamp((grit.w + 0.65 * dust_g.w) * 0.62 + max(0.0, gravel.x) * 0.45, 0.0, 1.0);
-        float ao = clamp(1.0 - max(0.0, -gravel.x) * 0.45 + 0.04 * fa.x, 0.65, 1.0);
-        float rough = clamp(0.86 + 0.028 * fc.x - 0.04 * quartz_fleck, 0.78, 0.92);
+        float quartz_fleck = clamp((grit.w + 0.65 * dust_g.w) * 0.62 + max(0.0, gravel.x) * 0.52, 0.0, 1.0);
+        float ao = clamp(1.0 - max(0.0, -gravel.x) * 0.55 - 0.32 * rut + 0.06 * f_broad.x, 0.48, 1.0);
+        float rough = clamp(0.86 + 0.032 * fc.x + 0.05 * rut - 0.06 * quartz_fleck, 0.74, 0.94);
 
-        imageStore(out_primary, xy, vec4(tb_encode_slope_normal(slope), clamp(0.5 + 0.5 * fa.x, 0.0, 1.0)));
+        imageStore(out_primary, xy, vec4(tb_encode_slope_normal(slope), h_ground));
         imageStore(out_orm, xy, vec4(ao, rough, quartz_fleck, tb_pack_albedo_mod(mul)));
         return;
     }
@@ -484,26 +501,31 @@ void main()
         // Chiseled angular cleavage facet kick from ridged chip/flake planes
         vec2 chip_ridge_g = sign(chip.x) * chip.yz;
         vec2 flake_ridge_g = sign(flake.x) * flake.yz;
-        vec2 slope = 0.22 * chip.yz + 0.14 * chip_ridge_g
-                   + 0.22 * flake.yz + 0.08 * flake_ridge_g
-                   + 0.21 * grit.yz + 0.19 * fine.yz;
+        vec2 slope = 0.26 * chip.yz + 0.18 * chip_ridge_g
+                   + 0.24 * flake.yz + 0.11 * flake_ridge_g
+                   + 0.22 * grit.yz + 0.19 * fine.yz;
+        float chip_ridge  = 1.0 - abs(chip.x);
+        float flake_ridge = 1.0 - abs(flake.x);
         float grain = clamp(0.18 * flake.x + 0.24 * grit.x + 0.28 * fine.x, -1.0, 1.0);
-        float mica = smoothstep(0.29, 0.75, flake.x + 0.42 * grit.x);
-        float pits = smoothstep(0.36, 0.75, -chip.x - 0.64 * flake.x);
+        float mica = smoothstep(0.26, 0.72, flake.x + 0.44 * grit.x);
+        float pits = smoothstep(0.32, 0.74, -chip.x - 0.64 * flake.x);
+        // Sculpted chiseled rock heightfield for boulder & basalt POM + sun horizon self-shadowing
+        float h_rock = clamp(0.24 + 0.36 * chip_ridge + 0.22 * flake_ridge
+                           + 0.14 * chip.x + 0.10 * grain - 0.24 * pits, 0.0, 1.0);
         float chip_pack = clamp(0.5 + 0.5 * (0.65 * chip.x + 0.35 * flake.x), 0.0, 1.0);
-        float rough = clamp(0.77 - 0.22 * mica + 0.06 * flake.x, 0.32, 0.94);
+        float rough = clamp(0.77 - 0.26 * mica + 0.07 * flake.x + 0.10 * pits, 0.26, 0.94);
 
-        imageStore(out_primary, xy, vec4(tb_encode_slope_normal(slope), clamp(0.5 + 0.5 * grain, 0.0, 1.0)));
+        imageStore(out_primary, xy, vec4(tb_encode_slope_normal(slope), h_rock));
         imageStore(out_orm, xy, vec4(chip_pack, rough, clamp(mica, 0.0, 1.0), clamp(pits, 0.0, 1.0)));
         return;
     }
 
     if (pass_id == 7u)
     {
-        // PASS 7: TERR_LUT_SNOW_MICRO (4.0m wind-aligned tile: sastrugi ripples + horizon self-shadowing
+        // PASS 7: TERR_LUT_SNOW_MICRO (4.0m wind-aligned tile: deep sastrugi ridges + horizon self-shadowing
         // + crystalline snow grain/crust normal variance for Toksvig roughness broadening).
         const float TILE_M = 4.0;
-        const float SNOW_DEPTH_M = 0.036;
+        const float SNOW_DEPTH_M = 0.058;
         float h_c = tb_snow_sastrugi_h(uv);
         float eps_uv = inv_sz.x;
         float eps_m = eps_uv * TILE_M;
@@ -515,12 +537,12 @@ void main()
 
         // Pre-baked 4-step analytical horizon micro-self-shadowing along raking wind/sun direction
         const vec2 L_SNOW_T = vec2(0.38, 0.925);
-        const float DH_PER_M = 0.30 / SNOW_DEPTH_M;
+        const float DH_PER_M = 0.28 / SNOW_DEPTH_M;
         float sh0 = tb_snow_sastrugi_h(uv + L_SNOW_T * (0.045 / TILE_M)) - (h_c + 0.045 * DH_PER_M);
-        float sh1 = tb_snow_sastrugi_h(uv + L_SNOW_T * (0.105 / TILE_M)) - (h_c + 0.105 * DH_PER_M);
-        float sh2 = tb_snow_sastrugi_h(uv + L_SNOW_T * (0.185 / TILE_M)) - (h_c + 0.185 * DH_PER_M);
-        float sh3 = tb_snow_sastrugi_h(uv + L_SNOW_T * (0.290 / TILE_M)) - (h_c + 0.290 * DH_PER_M);
-        float sh_occ = clamp(max(max(sh0 * 2.6, sh1 * 2.1), max(sh2 * 1.6, sh3 * 1.2)), 0.0, 1.0);
+        float sh1 = tb_snow_sastrugi_h(uv + L_SNOW_T * (0.110 / TILE_M)) - (h_c + 0.110 * DH_PER_M);
+        float sh2 = tb_snow_sastrugi_h(uv + L_SNOW_T * (0.195 / TILE_M)) - (h_c + 0.195 * DH_PER_M);
+        float sh3 = tb_snow_sastrugi_h(uv + L_SNOW_T * (0.310 / TILE_M)) - (h_c + 0.310 * DH_PER_M);
+        float sh_occ = clamp(max(max(sh0 * 2.9, sh1 * 2.3), max(sh2 * 1.8, sh3 * 1.3)), 0.0, 1.0);
 
         // Crystalline snow crust & powder grain normal variance (Toksvig mip-chain converts sub-pixel
         // crystalline facet variance into physically smooth distance roughness with zero shimmer).
@@ -528,24 +550,25 @@ void main()
         vec3 s_grain = tb_field2_sq(uv, 96,  547u);
         vec3 s_cryst = tb_field2_sq(uv, 192, 557u);
 
-        float crust = clamp(smoothstep(0.42, 0.82, h_c) * 0.62
-                          + smoothstep(-0.10, 0.72, 0.58 * s_crust.x + 0.42 * s_grain.x) * 0.48, 0.0, 1.0);
-        vec2 micro_slope = (0.045 * s_crust.yz + 0.055 * s_grain.yz + 0.048 * s_cryst.yz)
-                         * mix(1.0, 0.48, crust);
-        vec2 total_slope = sast_slope * 1.15 + micro_slope;
+        float crust = clamp(smoothstep(0.40, 0.80, h_c) * 0.66
+                          + smoothstep(-0.10, 0.70, 0.58 * s_crust.x + 0.42 * s_grain.x) * 0.46, 0.0, 1.0);
+        vec2 micro_slope = (0.052 * s_crust.yz + 0.060 * s_grain.yz + 0.052 * s_cryst.yz)
+                         * mix(1.0, 0.42, crust);
+        vec2 total_slope = sast_slope * 1.25 + micro_slope;
 
-        float ao = clamp(1.0 - 0.44 * sh_occ - 0.12 * max(0.0, 0.48 - h_c), 0.46, 1.0);
-        float rough = clamp(mix(0.78, 0.46, crust) + 0.035 * s_grain.x - 0.03 * s_cryst.x, 0.40, 0.86);
-        float mul = clamp(1.0 + 0.055 * (h_c - 0.5) + 0.035 * s_crust.x + 0.025 * s_grain.x, 0.88, 1.12);
+        float ao = clamp(1.0 - 0.52 * sh_occ - 0.18 * max(0.0, 0.50 - h_c), 0.36, 1.0);
+        float rough = clamp(mix(0.84, 0.34, crust) + 0.04 * s_grain.x - 0.03 * s_cryst.x, 0.30, 0.90);
+        float mul = clamp(1.0 + 0.095 * (h_c - 0.5) + 0.045 * s_crust.x + 0.030 * s_grain.x, 0.82, 1.18);
 
         imageStore(out_primary, xy, vec4(tb_encode_slope_normal(total_slope), h_c));
         imageStore(out_orm, xy, vec4(ao, rough, crust, tb_pack_albedo_mod(mul)));
         return;
     }
 
-    // PASS 8: TERR_LUT_CLIFF_STRATA (broad ~14m geologic cliff tile: irregular bedding formations
-    // + blocky fractured rock slabs + vertical joints + chiseled micro-chip relief with Toksvig mips).
-    const float STRATA_DEPTH = 0.052;
+    // PASS 8: TERR_LUT_CLIFF_STRATA (broad ~14m geologic cliff tile: bold stepped sedimentary shelves
+    // + blocky fractured rock slabs + deep horizontal undercut notches & vertical tectonic joints +
+    // chiseled micro-chip relief with Toksvig mips; out_primary.a stores true relief height h for POM!).
+    const float STRATA_DEPTH = 0.088;
     vec4 st_c = tb_cliff_strata_eval(uv);
     float eps_uv = inv_sz.x;
     float hx_p = tb_cliff_strata_eval(uv + vec2(eps_uv, 0.0)).x;
@@ -561,17 +584,21 @@ void main()
     vec2 slab_rg  = sign(c_slab.x)  * c_slab.yz;
     vec2 block_rg = sign(c_block.x) * c_block.yz;
     vec2 chip_rg  = sign(c_chip.x)  * c_chip.yz;
-    vec2 micro_slope = 0.18 * c_slab.yz  + 0.12 * slab_rg
-                     + 0.16 * c_block.yz + 0.10 * block_rg
-                     + 0.15 * c_chip.yz  + 0.08 * chip_rg
-                     + 0.13 * c_grit.yz;
+    vec2 micro_slope = 0.22 * c_slab.yz  + 0.16 * slab_rg
+                     + 0.20 * c_block.yz + 0.13 * block_rg
+                     + 0.18 * c_chip.yz  + 0.10 * chip_rg
+                     + 0.14 * c_grit.yz;
 
-    vec2 total_slope = clamp(strata_slope, vec2(-1.1), vec2(1.1)) * 0.56 + micro_slope * 0.72;
-    float crevice_ao = clamp(1.0 - 0.34 * st_c.z - 0.32 * st_c.w - 0.10 * max(0.0, -c_slab.x), 0.48, 1.0);
-    float weather = clamp(0.38 * st_c.z + 0.35 * st_c.w + 0.38 * smoothstep(-0.20, 0.75, c_block.x + 0.4 * c_chip.x), 0.0, 1.0);
-    float rough = clamp(0.78 + 0.10 * st_c.z + 0.08 * st_c.w - 0.09 * smoothstep(0.20, 0.85, c_chip.x) + 0.04 * c_grit.x, 0.50, 0.94);
-    float mul = clamp(1.0 + 0.11 * (st_c.y - 0.5) + 0.10 * c_slab.x + 0.09 * c_block.x + 0.07 * c_chip.x + 0.05 * c_grit.x, 0.76, 1.24);
+    vec2 total_slope = clamp(strata_slope, vec2(-1.45), vec2(1.45)) * 0.72 + micro_slope * 0.78;
+    float crevice_ao = clamp(1.0 - 0.52 * st_c.z - 0.46 * st_c.w - 0.14 * max(0.0, -c_slab.x), 0.28, 1.0);
+    // Pack strata band + weathering contrast into orm.b so cliff shaders get both true height (norm.a) & band contrast
+    float band_weather = clamp(0.65 * st_c.y + 0.35 * smoothstep(-0.20, 0.75, c_block.x + 0.4 * c_chip.x)
+                             - 0.25 * max(st_c.z, st_c.w), 0.0, 1.0);
+    float rough = clamp(0.76 + 0.14 * st_c.z + 0.12 * st_c.w - 0.14 * smoothstep(0.18, 0.82, c_chip.x)
+                      - 0.08 * (st_c.y - 0.5) + 0.04 * c_grit.x, 0.42, 0.96);
+    float mul = clamp(1.0 + 0.24 * (st_c.y - 0.5) + 0.14 * c_slab.x + 0.11 * c_block.x
+                    + 0.08 * c_chip.x + 0.05 * c_grit.x, 0.58, 1.42);
 
-    imageStore(out_primary, xy, vec4(tb_encode_slope_normal(total_slope), st_c.y));
-    imageStore(out_orm, xy, vec4(crevice_ao, rough, weather, tb_pack_albedo_mod(mul)));
+    imageStore(out_primary, xy, vec4(tb_encode_slope_normal(total_slope), st_c.x));
+    imageStore(out_orm, xy, vec4(crevice_ao, rough, band_weather, tb_pack_albedo_mod(mul)));
 }

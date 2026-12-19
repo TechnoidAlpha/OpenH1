@@ -273,6 +273,9 @@ int xgpu_vulkan_scenery_ground_plane(uint32_t object_key, float out_plane[4]);
 
 /* Reset BSP grid, rock mesh flags, and instance plane cache on map/mesh clear. */
 void xgpu_vulkan_scenery_reset(void);
+
+/* Query detected horizontal BSP waterline elevation (world Z); returns 1 if valid, 0 otherwise. */
+int xgpu_vulkan_scenery_water_z(float *out_water_z);
 #endif
 
 #endif

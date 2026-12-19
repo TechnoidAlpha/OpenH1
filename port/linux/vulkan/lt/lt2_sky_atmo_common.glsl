@@ -26,6 +26,15 @@
 #define SKY_ATMO_ARCH_ALPINE    4u
 #define SKY_ATMO_ARCH_SWAMP     5u
 
+// Host-resolved outdoor biome IDs (bits 12..15 of enabled_flags, matching xgpu_vulkan_lt_sky_atmo.h)
+#define SKY_ATMO_BIOME_TEMPERATE 0u
+#define SKY_ATMO_BIOME_COASTAL   1u
+#define SKY_ATMO_BIOME_WOODLAND  2u
+#define SKY_ATMO_BIOME_ARID      3u
+#define SKY_ATMO_BIOME_ARCTIC    4u
+#define SKY_ATMO_BIOME_SWAMP     5u
+#define SKY_ATMO_BIOME_VOLCANIC  6u
+
 // Planetary & atmospheric geometry (kilometers, Z-up matching Halo world space)
 #define SKY_ATMO_R_PLANET    6360.0
 #define SKY_ATMO_R_TOP       6460.0
@@ -65,6 +74,23 @@ bool sky_atmo_enabled()
 uint sky_atmo_archetype(SkyAtmoParams p)
 {
     return (p.enabled_flags >> 8u) & 15u;
+}
+
+uint sky_atmo_biome(SkyAtmoParams p)
+{
+    uint b = (p.enabled_flags >> 12u) & 15u;
+    if (b != SKY_ATMO_BIOME_TEMPERATE)
+        return b;
+    uint arch = sky_atmo_archetype(p);
+    if (arch == SKY_ATMO_ARCH_SWAMP)
+        return SKY_ATMO_BIOME_SWAMP;
+    if (arch == SKY_ATMO_ARCH_ALPINE)
+        return SKY_ATMO_BIOME_ARCTIC;
+    if (arch == SKY_ATMO_ARCH_DESERT)
+        return SKY_ATMO_BIOME_ARID;
+    if (arch == SKY_ATMO_ARCH_TROPICAL)
+        return SKY_ATMO_BIOME_WOODLAND;
+    return SKY_ATMO_BIOME_TEMPERATE;
 }
 
 SkyAtmoParams sky_atmo_load()
@@ -117,21 +143,121 @@ float sky_atmo_luma(vec3 c)
     return dot(c, vec3(0.2126, 0.7152, 0.0722));
 }
 
-// ---------- Hillaire (EGSR 2020) medium coefficients & phase functions
+// ---------- Hillaire (EGSR 2020) biome-driven medium coefficients & phase functions
+// Note: Hillaire Table 1 Mie absorption is 0.440e-3 km^-1 (total extinction 4.436e-3, omega ~ 0.90),
+// modulated per biome for physical sea-salt/ice-crystal/mineral-dust/volcanic-ash optical properties.
 
 void sky_atmo_medium(float alt_km, SkyAtmoParams p,
     out vec3 rayleigh_s, out float mie_s, out vec3 extinction)
 {
     float h = max(alt_km, 0.0);
-    float d_r = exp(-h * (1.0 / 8.0));
-    float d_m = exp(-h * (1.0 / 1.2));
+    uint biome = sky_atmo_biome(p);
+    float day_w = 1.0 - smoothstep(0.18, 0.72, p.night_factor);
+
+    float h_r = 8.0;
+    float h_m = 1.2;
+    vec3 mie_a_coeff = vec3(0.440e-3);
+
+    if (biome == SKY_ATMO_BIOME_COASTAL)
+    {
+        // Tightly stratified humid marine-layer mist near sea horizon; clean sea-salt albedo (omega ~ 0.935)
+        h_m = 0.72;
+        mie_a_coeff = vec3(0.280e-3);
+    }
+    else if (biome == SKY_ATMO_BIOME_ARCTIC)
+    {
+        // High-altitude crisp thin Rayleigh + clean ice-crystal aerosol (omega ~ 0.943)
+        h_r = mix(8.0, 7.4, day_w);
+        h_m = 0.95;
+        mie_a_coeff = vec3(0.240e-3);
+    }
+    else if (biome == SKY_ATMO_BIOME_ARID)
+    {
+        // Elevated sunlit canyon mineral-dust layer (slight blue absorption -> authentic golden dust scatter)
+        h_m = mix(1.15, 1.85, day_w);
+        mie_a_coeff = mix(vec3(0.440e-3), vec3(0.320e-3, 0.540e-3, 0.920e-3), day_w);
+    }
+    else if (biome == SKY_ATMO_BIOME_WOODLAND)
+    {
+        // Temperate humid valley mist
+        h_m = 1.15;
+        mie_a_coeff = vec3(0.360e-3);
+    }
+    else if (biome == SKY_ATMO_BIOME_SWAMP)
+    {
+        // Low brooding humid swamp mist
+        h_m = 0.90;
+        mie_a_coeff = vec3(0.820e-3);
+    }
+    else if (biome == SKY_ATMO_BIOME_VOLCANIC)
+    {
+        // Lofted smoky basalt/ash aerosol
+        h_m = 1.60;
+        mie_a_coeff = vec3(0.850e-3, 1.150e-3, 1.450e-3);
+    }
+
+    float d_r = exp(-h / h_r);
+    float d_m = exp(-h / h_m);
     float d_o = max(0.0, 1.0 - abs(h - 25.0) * (1.0 / 15.0));
 
     rayleigh_s = vec3(5.802e-3, 13.558e-3, 33.1e-3) * (p.rayleigh_scale * d_r);
     mie_s = 3.996e-3 * (p.mie_scale * d_m);
-    float mie_a = 4.40e-3 * (p.mie_scale * d_m);
+    vec3 mie_a = mie_a_coeff * (p.mie_scale * d_m);
     vec3 ozone_a = vec3(0.650e-3, 1.881e-3, 0.085e-3) * (p.ozone_scale * d_o);
-    extinction = rayleigh_s + vec3(mie_s + mie_a) + ozone_a;
+    extinction = rayleigh_s + vec3(mie_s) + mie_a + ozone_a;
+}
+
+// Physical spectral Mie scattering albedo per biome (neutral at night so night skies stay pure)
+vec3 sky_atmo_mie_tint(SkyAtmoParams p)
+{
+    uint biome = sky_atmo_biome(p);
+    float day_w = 1.0 - smoothstep(0.18, 0.72, p.night_factor);
+    vec3 tint = vec3(1.0);
+    if (biome == SKY_ATMO_BIOME_ARID)
+        tint = vec3(1.13, 0.99, 0.83);
+    else if (biome == SKY_ATMO_BIOME_ARCTIC)
+        tint = vec3(0.95, 0.99, 1.06);
+    else if (biome == SKY_ATMO_BIOME_COASTAL)
+        tint = vec3(1.03, 1.01, 0.97);
+    else if (biome == SKY_ATMO_BIOME_WOODLAND)
+        tint = vec3(1.02, 1.01, 0.97);
+    else if (biome == SKY_ATMO_BIOME_VOLCANIC)
+        tint = vec3(1.12, 0.96, 0.86);
+    else if (biome == SKY_ATMO_BIOME_SWAMP)
+        tint = vec3(0.96, 1.02, 0.95);
+    return mix(vec3(1.0), tint, day_w);
+}
+
+// Physical surface ground albedo per biome for atmospheric multiple-scattering bounce,
+// cloud underside bounce, and lower-hemisphere reflection grounding.
+vec3 sky_atmo_ground_albedo(SkyAtmoParams p)
+{
+    uint biome = sky_atmo_biome(p);
+    float night_w = smoothstep(0.22, 0.78, p.night_factor);
+    if (biome == SKY_ATMO_BIOME_ARCTIC)
+        return mix(vec3(0.76, 0.83, 0.90), vec3(0.32, 0.38, 0.48), night_w);
+    if (biome == SKY_ATMO_BIOME_ARID)
+        return mix(vec3(0.48, 0.31, 0.19), vec3(0.16, 0.14, 0.18), night_w);
+    if (biome == SKY_ATMO_BIOME_COASTAL)
+        return mix(vec3(0.16, 0.27, 0.34), vec3(0.08, 0.12, 0.18), night_w);
+    if (biome == SKY_ATMO_BIOME_WOODLAND)
+        return mix(vec3(0.16, 0.25, 0.15), vec3(0.08, 0.11, 0.09), night_w);
+    if (biome == SKY_ATMO_BIOME_SWAMP)
+        return vec3(0.10, 0.14, 0.09);
+    if (biome == SKY_ATMO_BIOME_VOLCANIC)
+        return vec3(0.15, 0.11, 0.10);
+    return vec3(0.22, 0.24, 0.21);
+}
+
+// Wavelength-dependent Rayleigh+Mie aerial transmittance from camera to distant clouds
+vec3 sky_atmo_cloud_aerial_T(float dist_km, SkyAtmoParams p)
+{
+    float h_mid = 0.5 * (SKY_ATMO_CAMERA_ALT + min(p.cloud_altitude, 3.0));
+    vec3 r_s, ext_mid;
+    float m_s;
+    sky_atmo_medium(h_mid, p, r_s, m_s, ext_mid);
+    float fog_mul = 1.20 + 1.35 * clamp(p.fog_density, 0.0, 1.0);
+    return exp(-ext_mid * (dist_km * fog_mul));
 }
 
 float sky_atmo_phase_rayleigh(float cos_theta)
@@ -502,31 +628,31 @@ float sky_cloud_hg(float cos_theta, float g)
     return (1.0 / (4.0 * SKY_ATMO_PI)) * (1.0 - g2) / pow(max(1.0 + g2 - 2.0 * g * cos_theta, 1.0e-4), 1.5);
 }
 
-// Dual-lobe Henyey-Greenstein + dramatic silver-lining + Wrenninge multi-scattering + Beer-Powder
+// Dual-lobe Henyey-Greenstein + crisp silver-lining + Wrenninge multi-scattering + Beer-Powder
 float sky_cloud_multi_scatter(float tau_sun, float cos_theta)
 {
     // Sharp forward Mie silver-lining peak around the sun + soft back-scatter halo,
-    // softly capped so looking directly into sun-lit clouds produces a crisp golden-white
-    // silver lining without nuclear HDR whiteout or bloom flood.
-    float p_silver = min(sky_cloud_hg(cos_theta, 0.80), 1.35 / (4.0 * SKY_ATMO_PI));
-    float p_fwd0 = min(sky_cloud_hg(cos_theta, 0.68), 1.15 / (4.0 * SKY_ATMO_PI));
+    // softly capped so looking directly into sun-lit clouds produces a crisp golden/silver
+    // rim lining without bloom flood.
+    float inv_4pi = 1.0 / (4.0 * SKY_ATMO_PI);
+    float p_silver = min(sky_cloud_hg(cos_theta, 0.84), 2.15 * inv_4pi);
+    float p_fwd0 = min(sky_cloud_hg(cos_theta, 0.70), 1.45 * inv_4pi);
     float p_bck0 = sky_cloud_hg(cos_theta, -0.28);
-    float ph0 = mix(max(p_fwd0, p_silver * 0.72), p_bck0, 0.28);
+    float ph0 = mix(max(p_fwd0, p_silver * 0.78), p_bck0, 0.24);
 
-    float p_fwd1 = sky_cloud_hg(cos_theta, 0.34);
+    float p_fwd1 = sky_cloud_hg(cos_theta, 0.36);
     float p_bck1 = sky_cloud_hg(cos_theta, -0.10);
-    float ph1 = mix(p_fwd1, p_bck1, 0.30);
+    float ph1 = mix(p_fwd1, p_bck1, 0.28);
 
-    float iso = 1.0 / (4.0 * SKY_ATMO_PI);
     float ms = exp(-tau_sun) * ph0 +
-               0.38 * exp(-tau_sun * 0.26) * ph1 +
-               0.14 * exp(-tau_sun * 0.065) * iso;
-    ms = min(ms, 2.25 / (4.0 * SKY_ATMO_PI));
+               0.40 * exp(-tau_sun * 0.25) * ph1 +
+               0.15 * exp(-tau_sun * 0.065) * inv_4pi;
+    ms = min(ms, 3.10 * inv_4pi);
 
     // Schneider Beer-Powder dark-crevice sculpting gives dramatic 3D billow volume away from sun
-    float powder = 1.0 - 0.70 * exp(-tau_sun * 2.4);
+    float powder = 1.0 - 0.72 * exp(-tau_sun * 2.4);
     float sun_fac = clamp(cos_theta * 0.5 + 0.5, 0.0, 1.0);
-    return ms * mix(powder, 1.0, sun_fac * 0.78);
+    return ms * mix(powder, 1.0, sun_fac * 0.76);
 }
 
 // High-altitude windswept fibrous cirrus layer (~9.2 km, 2 hardware 2D atlas fetches)
@@ -567,8 +693,8 @@ vec4 sky_atmo_eval_clouds_jitter(vec3 view_dir, SkyAtmoParams p, int num_steps, 
         return vec4(0.0, 0.0, 0.0, 1.0);
 
     uint arch = sky_atmo_archetype(p);
-    // Clouds occupy upward sky hemisphere; fade smoothly near horizon to merge seamlessly with haze
-    float horizon_mask = smoothstep(0.022, 0.130, view_dir.z);
+    // Clouds occupy upward sky hemisphere; dissolve smoothly into biome horizon haze
+    float horizon_mask = smoothstep(0.012, 0.105, view_dir.z);
     if (horizon_mask <= 1.0e-4)
         return vec4(0.0, 0.0, 0.0, 1.0);
 
@@ -585,25 +711,27 @@ vec4 sky_atmo_eval_clouds_jitter(vec3 view_dir, SkyAtmoParams p, int num_steps, 
     if (t_max <= t_enter + 0.05)
         return vec4(0.0, 0.0, 0.0, 1.0);
 
-    // Pre-sample zenith & horizon physical sky for rich cool blue ambient on shadowed cloud undersides
+    // Pre-sample zenith & horizon physical sky + biome ground bounce for rich cloud shading
     vec3 sky_zenith = sky_atmo_sample_view(vec3(0.0, 0.0, 1.0));
     vec3 sky_horiz = sky_atmo_sample_view(normalize(vec3(view_dir.x, view_dir.y, 0.07)));
+    vec3 ground_albedo = sky_atmo_ground_albedo(p);
     vec3 sun_dir = p.sun_dir;
     bool has_sun = (p.enabled_flags & SKY_ATMO_FLAG_HAS_SUN) != 0u;
     float sun_elev = sun_dir.z;
 
-    // Calibrated photographic sunlight: gleams crisp warm ivory on sunlit tops while letting
-    // deep shadowed bellies fall into cool atmospheric slate-blue against cerulean sky.
+    // Calibrated photographic sunlight: gleams crisp sunlit ivory/gold on cloud tops while letting
+    // shadowed undersides carry cool Rayleigh sky + subtle biome ground-albedo bounce.
     vec3 T_sun_cloud = sky_atmo_sample_transmittance(r_bot + 0.55 * p.cloud_thickness, max(sun_elev, -0.05));
     float sun_above = smoothstep(-0.06, 0.12, sun_elev);
     vec3 sun_L = vec3(0.0);
     if (has_sun)
     {
-        float direct_scale = mix(1.55, 0.045, smoothstep(0.10, 0.82, p.night_factor));
+        float direct_scale = mix(1.70, 0.045, smoothstep(0.10, 0.82, p.night_factor));
         if ((p.enabled_flags & SKY_ATMO_FLAG_OVERCAST) != 0u)
             direct_scale *= 0.52;
         sun_L = sky_atmo_effective_sun_color(p) * T_sun_cloud * (direct_scale * sun_above);
     }
+    vec3 ground_bounce_L = ground_albedo * (sun_L * (0.16 * max(sun_elev, 0.0)) + sky_zenith * 0.22);
 
     float cos_theta = dot(view_dir, sun_dir);
     vec3 L_accum = vec3(0.0);
@@ -671,12 +799,12 @@ vec4 sky_atmo_eval_clouds_jitter(vec3 view_dir, SkyAtmoParams p, int num_steps, 
             tau_sun *= mix(2.85, 2.25, clamp(sun_elev * 2.0, 0.0, 1.0));
         }
 
-        // Direct sunlight (Wrenninge multi-scatter + silver-lining + Beer-Powder) + sky ambient
+        // Direct sunlight (Wrenninge multi-scatter + silver-lining + Beer-Powder) + sky/ground ambient
         vec3 direct_s = sun_L * (4.0 * SKY_ATMO_PI * sky_cloud_multi_scatter(tau_sun, cos_theta));
-        float amb_height = mix(0.18, 0.86, pow(h_frac, 1.15));
-        float amb_occ = mix(0.30, 1.0, exp(-tau_sun * 0.72));
-        vec3 amb_col = mix(sky_zenith * 0.36 + sky_horiz * 0.14, sky_zenith * 0.72 + sky_horiz * 0.24, h_frac);
-        vec3 ambient_s = amb_col * (amb_height * amb_occ);
+        float amb_height = mix(0.18, 0.88, pow(h_frac, 1.12));
+        float amb_occ = mix(0.32, 1.0, exp(-tau_sun * 0.72));
+        vec3 amb_col = mix(sky_zenith * 0.34 + sky_horiz * 0.16, sky_zenith * 0.76 + sky_horiz * 0.22, h_frac);
+        vec3 ambient_s = amb_col * (amb_height * amb_occ) + ground_bounce_L * ((1.0 - h_frac) * amb_occ);
 
         // Alien dusk backlit violet-magenta rim glow on lower cloud edges (fades out into deep night)
         vec3 twilight_rim = vec3(0.0);
@@ -688,10 +816,10 @@ vec4 sky_atmo_eval_clouds_jitter(vec3 view_dir, SkyAtmoParams p, int num_steps, 
         }
 
         vec3 step_L = (direct_s + ambient_s) * p.cloud_tint + twilight_rim;
-        // Soft highlight shoulder keeps sun-lit cloud crests luminous ivory without clipping/bloom blowout
+        // High-contrast photographic shoulder preserves crisp sunlit silver/gold rims without bloom blowout
         float sl_step = sky_atmo_luma(step_L);
-        if (sl_step > 0.95)
-            step_L *= (0.95 + (sl_step - 0.95) / (1.0 + (sl_step - 0.95) * 1.45)) / sl_step;
+        if (sl_step > 1.55)
+            step_L *= (1.55 + (sl_step - 1.55) / (1.0 + (sl_step - 1.55) * 0.95)) / sl_step;
 
         float step_T = exp(-sigma_t * dt * 3.40);
         float contrib = T_accum * (1.0 - step_T);
@@ -710,8 +838,7 @@ vec4 sky_atmo_eval_clouds_jitter(vec3 view_dir, SkyAtmoParams p, int num_steps, 
     if (dist_weight_sum > 1.0e-5)
     {
         float avg_t = dist_weighted / dist_weight_sum;
-        float aerial_k = 0.018 + 0.024 * p.fog_density;
-        float aerial_T = exp(-avg_t * aerial_k);
+        vec3 aerial_T = sky_atmo_cloud_aerial_T(avg_t, p);
         float cloud_cov = (1.0 - T_accum) * horizon_mask;
         vec3 sky_bg = sky_atmo_sample_view(view_dir);
         L_accum = mix(sky_bg * cloud_cov, L_accum * horizon_mask, aerial_T);

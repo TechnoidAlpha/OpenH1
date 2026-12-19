@@ -188,7 +188,8 @@ void main()
 
         // Smoothly cure remaining green blades inside dry borders / boulder collars toward
         // Astra's sun-bleached golden straw without double-tinting cured scrub or lush forest ferns.
-        float extra_dry = is_forest_fern ? 0.0 : (max(0.0, inst_dry - blade_dry) * smoothstep(0.06, 0.85, inst_dry));
+        float extra_dry = (is_forest_fern || is_desert_scrub) ? 0.0 :
+            (max(0.0, inst_dry - blade_dry) * smoothstep(0.06, 0.85, inst_dry));
         float cure_w = clamp(extra_dry * mix(0.54, 1.0, h), 0.0, 0.90);
         if (cure_w > 0.001)
         {
@@ -228,28 +229,28 @@ void main()
 
         if (is_desert_scrub)
         {
-            // Woody-stemmed dry canyon sagebrush / arid scrub: matte fibrous cuticle
-            roughness = clamp(mix(0.84, 0.68, h) + 0.14 * dist_agg, 0.66, 0.94);
-            f0 = vec3(mix(0.018, 0.012, dist_agg));
-            f90 = vec3(mix(0.18, 0.10, dist_agg));
-            foliage_trans = mix(0.11, 0.04, dist_agg);
+            // Woody-stemmed dry canyon sagebrush / arid scrub: matte fibrous cuticle with crisp rim translucency
+            roughness = clamp(mix(0.84, 0.66, h) + 0.14 * dist_agg, 0.64, 0.94);
+            f0 = vec3(mix(0.020, 0.012, dist_agg));
+            f90 = vec3(mix(0.22, 0.11, dist_agg));
+            foliage_trans = mix(0.15, 0.05, dist_agg);
         }
         else if (is_forest_fern)
         {
             // Broad woodland fern / sedge rosettes: waxy cuticle sheen + lush emerald translucency
-            roughness = clamp(mix(0.52, 0.40, h) + 0.36 * dist_agg, 0.38, 0.88);
-            f0 = vec3(mix(0.034, 0.014, dist_agg));
-            f90 = vec3(mix(0.38, 0.14, dist_agg));
-            foliage_trans = mix(0.26, 0.08, dist_agg);
+            roughness = clamp(mix(0.50, 0.38, h) + 0.34 * dist_agg, 0.36, 0.86);
+            f0 = vec3(mix(0.036, 0.015, dist_agg));
+            f90 = vec3(mix(0.40, 0.15, dist_agg));
+            foliage_trans = mix(0.30, 0.09, dist_agg);
         }
         else
         {
-            float green_r = mix(0.54, 0.44, h);
-            float straw_r = mix(0.78, 0.68, h);
-            roughness = clamp(mix(green_r, straw_r, dry_total) + 0.38 * dist_agg, 0.44, 0.92);
-            f0 = vec3(mix(mix(0.028, 0.018, dry_total), 0.010, dist_agg));
-            f90 = vec3(mix(mix(0.32, 0.22, dry_total), 0.11, dist_agg));
-            foliage_trans = mix(0.22, 0.06, dist_agg);
+            float green_r = mix(0.52, 0.42, h);
+            float straw_r = mix(0.76, 0.66, h);
+            roughness = clamp(mix(green_r, straw_r, dry_total) + 0.36 * dist_agg, 0.42, 0.92);
+            f0 = vec3(mix(mix(0.030, 0.020, dry_total), 0.011, dist_agg));
+            f90 = vec3(mix(mix(0.34, 0.24, dry_total), 0.12, dist_agg));
+            foliage_trans = mix(0.26, 0.08, dist_agg);
         }
     }
     else if (biome == BIOME_SNOW)
@@ -291,17 +292,19 @@ void main()
         }
         else
         {
-            // Wind-sculpted sastrugi snow/ice crust ridges (mat 4080): melt seamlessly into snowfield
-            vec3 snow_base = has_soil ? mix(albedo, soil_lin * 1.04, 0.55) : albedo;
-            vec3 col = mix(snow_base, albedo + vec3(0.04, 0.06, 0.08) * sparkle, smoothstep(0.18, 0.85, h));
+            // Wind-sculpted sastrugi snow/ice crust ridges (mat 4080): melt cleanly at base,
+            // crisp sunlit icy windward crest & cool shadow crease so ridges read from 1..35m
+            vec3 snow_base = has_soil ? mix(albedo, soil_lin * 0.98, 0.48) : albedo;
+            vec3 crest_col = albedo * vec3(1.02, 1.05, 1.08) + vec3(0.05, 0.07, 0.10) * sparkle;
+            vec3 col = mix(snow_base, crest_col, smoothstep(0.16, 0.82, h));
             if (has_soil)
-                col = mix(col, soil_lin, root_ground * 0.72);
-            float root_ao = mix(0.88, 1.0, smoothstep(0.0, 0.32, h));
-            albedo = clamp(col * root_ao, vec3(0.32, 0.38, 0.46), vec3(0.96));
-            float glaze = smoothstep(0.45, 0.95, h);
-            roughness = clamp(mix(0.74, 0.36, glaze) - 0.06 * sparkle, 0.30, 0.80);
-            f0 = vec3(mix(0.026, 0.042, glaze));
-            f90 = vec3(mix(0.32, 0.52, glaze));
+                col = mix(col, soil_lin, root_ground * 0.66);
+            float root_ao = mix(0.78, 1.0, smoothstep(0.0, 0.30, h));
+            albedo = clamp(col * root_ao, vec3(0.28, 0.36, 0.46), vec3(0.96));
+            float glaze = smoothstep(0.38, 0.92, h);
+            roughness = clamp(mix(0.72, 0.30, glaze) - 0.06 * sparkle, 0.26, 0.78);
+            f0 = vec3(mix(0.028, 0.046, glaze));
+            f90 = vec3(mix(0.36, 0.58, glaze));
         }
     }
     else if (biome == BIOME_VOLCANIC)
@@ -420,11 +423,11 @@ void main()
         vec3 dusty_col = albedo * vec3(1.12, 1.08, 1.03) + vec3(0.032, 0.024, 0.015);
         vec3 col = mix(dusty_col, rock_col, exposed);
         col = mix(col, dusty_col, up_dust * (is_scree ? 0.18 : clamp(0.22 + 0.28 * dust_w, 0.22, 0.44)));
-        float root_ground = 1.0 - smoothstep(0.0, 0.26, h);
+        float root_ground = 1.0 - smoothstep(0.0, 0.22, h);
         if (has_soil)
-            col = mix(col, soil_lin * 0.96, root_ground * 0.54);
-        float root_ao = mix(0.72, 1.0, smoothstep(0.0, 0.28, h));
-        albedo = clamp(col * root_ao, vec3(0.030), is_scree ? vec3(0.76) : vec3(0.92));
+            col = mix(col, soil_lin * 0.94, root_ground * 0.46);
+        float root_ao = mix(0.58, 1.0, smoothstep(0.0, 0.28, h));
+        albedo = clamp(col * root_ao, vec3(0.024), is_scree ? vec3(0.78) : vec3(0.92));
 
         float base_r = is_scree ? 0.84 : 0.82;
         roughness = mix(0.88, clamp(base_r + 0.045 * broad - 0.045 * quartz - 0.030 * vein, 0.78, 0.88), exposed);

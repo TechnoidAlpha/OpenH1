@@ -12,11 +12,12 @@
 //
 // Phases (push_constant pc.phase):
 //   0: Clear all 8192 instance slots (proto_flags = 0xFFu, pos = 1e9) and zero 16 atomic counters
-//   1: Inner Grass Disk       (d <= 17.50 wu, STEP = 0.45 wu, Tier 0 coarse checkerboard + Tier 1 fine)
-//   2: Inner Stone/Shell Disk (d <=  9.50 wu, stone_step, Tier 2 fine + Tier 3 coarse scree)
-//   3: Outer Coarse Grass     (17.50 < d <= 23.00 wu, STEP = 0.45 wu, checkerboard ((gx^gy)&1)==0, Tier 0)
-//   4: Outer Coarse Scree     ( 9.50 < d <= 13.50 wu, stone_step, even-even (gx&1)==0 && (gy&1)==0, Tier 3)
+//   1: Near Hero Grass/Scrub Disk (d <= 8.50 wu, STEP = 0.45 wu, prioritized FIRST so foreground never starves)
+//   2: Near Hero Stone/Rock/Snow/Ice Disk (d <= 9.50 wu, stone_step, Tier 1 hero / Tier 3 med / Tier 2 fine)
+//   3: Far Coarse Grass/Scrub Ring (17.50 < d <= r_outer_scatter, checkerboard ((gx^gy)&1)==0, Tier 0)
+//   4: Mid/Far Coarse Stone/Rock/Snow/Ice Ring (9.50 < d <= 17.50 wu, checkerboard ((gx^gy)&1)==0, Tier 1 hero / Tier 3 med)
 //   5: Persistent Grass Trails (evaluates up to 64 Warthog/Ghost/boot/blast stamps into HitTable trail slice)
+//   6: Mid Grass/Scrub Ring (8.50 < d <= 17.50 wu, STEP = 0.45 wu, Tier 0 coarse + Tier 1 fine)
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -31,12 +32,14 @@ const uint TIER_FINE_GRASS   = 1u;
 const uint TIER_FINE_STONE   = 2u;
 const uint TIER_COARSE_SCREE = 3u;
 
-const float GRASS_STEP      = 0.45;
-const float R_OUTER_SCATTER = 23.00;
-const float R_INNER_SCATTER = 17.50;
-const float R_STONE_SCATTER =  9.50;
-const float R_SCREE_SCATTER = 13.50;
-const float TWO_PI          = 6.28318530718;
+const float GRASS_STEP           = 0.45;
+const float R_NEAR_HERO          =  8.50;
+const float R_OUTER_SCATTER      = 23.00;
+const float R_INNER_SCATTER      = 17.50;
+const float R_STONE_SCATTER      =  9.50;
+const float R_SCREE_SCATTER      = 13.50;
+const float R_HERO_STONE_SCATTER = 17.50;
+const float TWO_PI               = 6.28318530718;
 
 // Exact world-locked stochastic per-clump dropout radius (bit-identical with lt2_clutter_cull.comp & lt2_clutter_draw.vert)
 float clutter_grass_r_zero(uint tier, uint lod_q, float r_outer_zero, float r_mid_zero)
@@ -498,7 +501,7 @@ void emit_instance(vec3 pos, vec3 surf_n, float yaw, float scale, uint packed_ti
     hit_table.words[at + 15u] = soil_packed;
 }
 
-void eval_grass_cell(int gx, int gy, bool is_coarse, bool is_outer)
+void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
 {
     uint jh = terrain_hash_2i(gx, gy, 3101u);
     uint lod_q = (terrain_hash_u32(jh ^ 0x517cc1b7u) >> 26u) & 63u;
@@ -518,14 +521,19 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, bool is_outer)
     float r_cell_scatter = clutter_grass_r_zero(tier, lod_q, r_outer_zero, r_mid_zero) + 2.20;
     float r_cell_scatter2 = r_cell_scatter * r_cell_scatter;
 
-    if (is_outer)
+    if (ring_mode == 0u)
     {
-        if (d2 <= R_INNER_SCATTER * R_INNER_SCATTER || d2 > r_cell_scatter2 || d2 > r_outer_scatter * r_outer_scatter)
+        if (d2 > R_NEAR_HERO * R_NEAR_HERO || d2 > r_cell_scatter2)
+            return;
+    }
+    else if (ring_mode == 1u)
+    {
+        if (d2 <= R_NEAR_HERO * R_NEAR_HERO || d2 > R_INNER_SCATTER * R_INNER_SCATTER || d2 > r_cell_scatter2)
             return;
     }
     else
     {
-        if (d2 > R_INNER_SCATTER * R_INNER_SCATTER || d2 > r_cell_scatter2)
+        if (d2 <= R_INNER_SCATTER * R_INNER_SCATTER || d2 > r_cell_scatter2 || d2 > r_outer_scatter * r_outer_scatter)
             return;
     }
 
@@ -566,19 +574,22 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, bool is_outer)
     {
         if (grass_mask <= 0.08)
         {
-            // Sparse dry desert scrub / sagebrush in rock-base collars & sheltered sandy crevices
-            float crevice_w = smoothstep(0.16, 0.55, slope_w) * smoothstep(0.62, 0.88, macro_clump);
-            if (rock_collar > 0.18 || crevice_w > 0.12)
+            // Organic clumped dry desert sagebrush / arid canyon scrub across open canyon dirt
+            // (never bare flat orange sand!), denser along boulder collars & sheltered slope crevices.
+            float rqx = px * 0.8 + py * 0.6;
+            float rqy = py * 0.8 - px * 0.6;
+            float skirt_n = 0.5 + 0.5 * terrain_noise2(plx * 1.35, ply * 1.35, 263u);
+            float scrub_band = smoothstep(0.36, 0.78, macro_clump);
+            float open_scrub_p = scrub_band * smoothstep(0.30, 0.76, skirt_n) * 0.28;
+            float crevice_w = smoothstep(0.14, 0.52, slope_w) * smoothstep(0.44, 0.82, macro_clump);
+            if (rock_collar > 0.14 || crevice_w > 0.08 || open_scrub_p > 0.025)
             {
-                float rqx = px * 0.8 + py * 0.6;
-                float rqy = py * 0.8 - px * 0.6;
-                float skirt_n = 0.5 + 0.5 * terrain_noise2(plx * 1.45, ply * 1.45, 263u);
                 patch_dry = 0.62 * (0.5 + 0.5 * terrain_noise2(rqx * 0.68, rqy * 0.68, 931u)) +
                             0.38 * (0.5 + 0.5 * terrain_noise2(rqx * 2.45, rqy * 2.45, 937u));
                 patch_dry_valid = true;
-                float skirt_env = smoothstep(0.18, 0.70, rock_collar) *
-                                  smoothstep(0.28, 0.78, skirt_n * 0.65 + patch_dry * 0.35);
-                grass_p = max(skirt_env * 0.64, crevice_w * 0.28 * skirt_n);
+                float skirt_env = smoothstep(0.14, 0.68, rock_collar) *
+                                  smoothstep(0.22, 0.74, skirt_n * 0.65 + patch_dry * 0.35);
+                grass_p = max(max(skirt_env * 0.68, crevice_w * 0.42 * (0.55 + 0.45 * skirt_n)), open_scrub_p);
                 clump = skirt_n;
                 is_collar_skirt = true;
             }
@@ -592,12 +603,12 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, bool is_outer)
             clump = clamp(0.46 + 0.60 * terrain_noise2(plx * 1.15, ply * 0.72, 251u) +
                           0.28 * terrain_noise2(plx * 2.60, ply * 2.60, 257u), 0.0, 1.0);
             float interior = smoothstep(0.24, 0.44, grass_mask);
-            float border_p = clamp((grass_mask - 0.08) * 3.10, 0.0, 1.0) * (0.28 + 0.72 * clump);
-            float meadow_p = (0.76 + 0.24 * macro_clump) * (0.92 + 0.08 * clump);
+            float border_p = clamp((grass_mask - 0.08) * 3.10, 0.0, 1.0) * (0.34 + 0.66 * clump);
+            float meadow_p = (0.78 + 0.22 * macro_clump) * (0.92 + 0.08 * clump);
             grass_p = mix(border_p, meadow_p, interior);
             if (rock_collar > 0.05)
             {
-                float collar_p = rock_collar * 0.58 * (0.35 + 0.65 * clump);
+                float collar_p = rock_collar * 0.62 * (0.38 + 0.62 * clump);
                 grass_p = max(grass_p, collar_p);
             }
         }
@@ -608,7 +619,7 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, bool is_outer)
             return;
         clump = clamp(0.48 + 0.55 * terrain_noise2(plx * 1.20, ply * 0.80, 251u), 0.0, 1.0);
         float interior = smoothstep(0.24, 0.42, grass_mask);
-        float border_p = clamp((grass_mask - 0.09) * 3.00, 0.0, 1.0) * (0.30 + 0.70 * clump);
+        float border_p = clamp((grass_mask - 0.09) * 3.00, 0.0, 1.0) * (0.32 + 0.68 * clump);
         float meadow_p = (0.78 + 0.22 * macro_clump) * (0.92 + 0.08 * clump);
         grass_p = mix(border_p, meadow_p, interior);
     }
@@ -616,8 +627,8 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, bool is_outer)
     {
         clump = clamp(0.56 + 0.44 * terrain_noise2(plx * 1.35, ply * 1.35, 251u), 0.25, 1.0);
         float interior = smoothstep(0.22, 0.40, grass_mask);
-        float border_p = clamp(0.36 + 0.64 * grass_mask, 0.0, 0.96) * (0.68 + 0.32 * clump);
-        float meadow_p = (0.76 + 0.24 * macro_clump) * (0.90 + 0.10 * clump);
+        float border_p = clamp(0.38 + 0.62 * grass_mask, 0.0, 0.96) * (0.68 + 0.32 * clump);
+        float meadow_p = (0.78 + 0.22 * macro_clump) * (0.90 + 0.10 * clump);
         grass_p = mix(border_p, meadow_p, interior);
     }
 
@@ -655,7 +666,7 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, bool is_outer)
         float collar_dry = rock_collar * (0.72 + 0.28 * patch_dry);
         straw_w = clamp(max(max(edge_dry, collar_dry), interior_dry), 0.0, 0.96);
         if (is_collar_skirt)
-            straw_w = clamp(0.80 + 0.16 * patch_dry, 0.78, 0.96);
+            straw_w = clamp(0.76 + 0.18 * patch_dry, 0.72, 0.94);
     }
     else if (biome == BIOME_BEACH)
     {
@@ -674,13 +685,14 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, bool is_outer)
     }
     else if (biome == BIOME_FOREST)
     {
-        // Woodland fern/sedge rosettes (2, 4) in lush damp pockets & rock collars + tall woodland (5)
-        float fern_env = smoothstep(0.44, 0.78, macro_clump) * 0.55 + rock_collar * 0.65;
-        if ((fern_env > 0.30 && r_type < fern_env * 0.52) || (rock_collar > 0.20 && (cell_h & 3u) == 0u))
+        // Woodland & swamp (c10) fern/sedge rosettes (2, 4) in damp pockets, bog soil & rock collars
+        float bog_w = 1.0 - smoothstep(0.05, 0.13, soil_lin.g);
+        float fern_env = smoothstep(0.38, 0.76, macro_clump) * 0.58 + rock_collar * 0.65 + bog_w * 0.35;
+        if ((fern_env > 0.26 && r_type < fern_env * 0.56) || (rock_collar > 0.18 && (cell_h & 3u) == 0u))
         {
-            proto_id = (r_sz > 0.65) ? 4u : 2u;
+            proto_id = (r_sz > 0.60) ? 4u : 2u;
         }
-        else if (grass_mask > 0.42 && macro_clump > 0.52 && r_type < 0.16)
+        else if ((grass_mask > 0.38 || bog_w > 0.35) && macro_clump > 0.46 && r_type < 0.22)
         {
             proto_id = 5u;
         }
@@ -694,7 +706,7 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, bool is_outer)
     {
         proto_id = ((cell_h & 3u) != 3u) ? 2u : (cell_h & 3u);
     }
-    else if (grass_mask > 0.40 && straw_w < 0.36 && r_type < 0.16)
+    else if (grass_mask > 0.40 && straw_w < 0.36 && r_type < 0.18)
     {
         proto_id = 4u + (cell_h & 1u);
     }
@@ -713,18 +725,18 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, bool is_outer)
         }
     }
 
-    float edge_f = 0.58 + 0.42 * smoothstep(0.08, 0.44, grass_mask);
-    float clump_h = 0.80 + 0.36 * (0.55 * macro_clump + 0.45 * clump);
-    float dry_scale = 1.0 - (biome == BIOME_DESERT ? 0.16 : 0.08) * straw_w;
-    float base_scale = is_coarse ? (1.22 + 0.30 * r_sz) : (0.98 + 0.28 * r_sz);
-    float scale = is_collar_skirt ? (base_scale * (0.64 + 0.22 * clump)) : (base_scale * edge_f * clump_h * dry_scale);
+    float edge_f = 0.64 + 0.36 * smoothstep(0.08, 0.44, grass_mask);
+    float clump_h = 0.84 + 0.36 * (0.55 * macro_clump + 0.45 * clump);
+    float dry_scale = 1.0 - (biome == BIOME_DESERT ? 0.12 : 0.06) * straw_w;
+    float base_scale = is_coarse ? (1.14 + 0.30 * r_sz) : (0.94 + 0.28 * r_sz);
+    float scale = is_collar_skirt ? (base_scale * (0.78 + 0.36 * clump)) : (base_scale * edge_f * clump_h * dry_scale);
     uint tint = compute_grass_tint(soil_lin, biome, proto_id, straw_w, r_pal, r_luma);
     uint soil_pk = pack_soil_meta(soil_lin, rock_collar);
 
     emit_instance(vec3(px, py, gt.z), gt.fn, yaw, scale, tint, proto_id, tier, lod_q, soil_pk);
 }
 
-void eval_stone_cell(int gx, int gy, bool is_coarse, bool is_outer)
+void eval_stone_cell(int gx, int gy, bool is_outer)
 {
     float stone_step = ubo.eye_step.w;
     float jx = terrain_hash01(gx, gy, 4111u);
@@ -735,9 +747,23 @@ void eval_stone_cell(int gx, int gy, bool is_coarse, bool is_outer)
     float dy = py - ubo.eye_step.y;
     float d2 = dx * dx + dy * dy;
 
+    bool has_outer_scree = (ubo.meta.z != 0u);
+    bool is_hero_coarse = has_outer_scree && ((gx & 1) == 0) && ((gy & 1) == 0);
+    bool is_med_coarse = has_outer_scree && !is_hero_coarse && (((uint(gx) ^ uint(gy)) & 1u) == 0u);
+    uint cell_h = terrain_hash_2i(gx, gy, 4133u);
+    uint stone_lod_q = is_hero_coarse ? (28u + ((cell_h >> 8u) & 31u)) : 0u;
+
+    float r_outer_scatter = (ubo.grid_origin.w > 1.0) ? ubo.grid_origin.w : R_OUTER_SCATTER;
+    float r_outer_zero = max(r_outer_scatter - 2.40, 18.00);
+    float r_mid_zero = (r_outer_zero > 34.0) ? 13.50 : 12.50;
+    float r_hero_scatter = is_hero_coarse
+        ? min(R_HERO_STONE_SCATTER, clutter_grass_r_zero(1u, stone_lod_q, r_outer_zero, r_mid_zero) + 2.00)
+        : R_SCREE_SCATTER;
+
     if (is_outer)
     {
-        if (d2 <= R_STONE_SCATTER * R_STONE_SCATTER || d2 > R_SCREE_SCATTER * R_SCREE_SCATTER)
+        float r_lim = is_hero_coarse ? r_hero_scatter : R_SCREE_SCATTER;
+        if (d2 <= R_STONE_SCATTER * R_STONE_SCATTER || d2 > r_lim * r_lim)
             return;
     }
     else
@@ -747,7 +773,7 @@ void eval_stone_cell(int gx, int gy, bool is_coarse, bool is_outer)
     }
 
     GroundHit gt;
-    if (!query_ground(px, py, gt) || gt.fn.z < 0.64)
+    if (!query_ground(px, py, gt) || gt.fn.z < 0.62)
         return;
 
     float rock_near = 0.0;
@@ -762,11 +788,11 @@ void eval_stone_cell(int gx, int gy, bool is_coarse, bool is_outer)
     float grass_mask;
     sample_base_tex(bt, gt.is_grass_name, gt.u, gt.v, biome, patch_n, soil_lin, grass_mask);
 
-    if (biome == BIOME_DESERT && grass_mask >= 0.44)
+    if (biome == BIOME_DESERT && grass_mask >= 0.46)
         return;
-    if (biome == BIOME_BEACH && (grass_mask >= 0.08 || gt.fn.z < 0.72))
+    if (biome == BIOME_BEACH && (grass_mask >= 0.10 || gt.fn.z < 0.70))
         return;
-    if (biome == BIOME_FOREST && grass_mask > 0.65 && rock_collar < 0.18)
+    if (biome == BIOME_FOREST && grass_mask > 0.72 && rock_collar < 0.16)
         return;
 
     float plx = px * 0.79 + py * 0.613;
@@ -774,77 +800,88 @@ void eval_stone_cell(int gx, int gy, bool is_coarse, bool is_outer)
     float macro_clump = clamp(
         0.62 * (0.5 + 0.5 * terrain_noise2(plx * 0.16, ply * 0.16, 613u)) +
         0.38 * (0.5 + 0.5 * terrain_noise2(plx * 0.52, ply * 0.52, 619u)), 0.0, 1.0);
+    float wash_n = 0.5 + 0.5 * terrain_noise2(plx * 1.15, ply * 1.15, 317u);
     float slope_w = 1.0 - smoothstep(0.80, 0.965, gt.fn.z);
     float steep_talus = 1.0 - smoothstep(0.72, 0.93, gt.fn.z);
     float rock_talus = max(rock_near, rock_collar * 0.78);
     float wash = clamp(0.32 + 0.44 * macro_clump +
-                       0.22 * terrain_noise2(plx * 1.25, ply * 1.25, 317u) +
+                       0.22 * (wash_n * 2.0 - 1.0) +
                        0.55 * rock_talus + 0.40 * steep_talus, 0.05, 1.0);
     float roll = terrain_hash01(gx, gy, 4129u);
     float yaw = terrain_hash01(gx, gy, 4157u) * TWO_PI;
+    float r_sz = terrain_hash01(gx, gy, 4139u);
 
-    uint cell_h = 0u;
-    float r_sz = 0.0;
     uint proto_id = 6u;
     float scale = 1.0;
     float ctx_w = 0.25;
+    bool is_coarse = is_hero_coarse || is_med_coarse;
 
     if (biome == BIOME_DESERT)
     {
-        // Concentrate angular sandstone talus around rock bases & canyon slopes; keep flat sand clean
-        float dirt_f = clamp(1.0 - grass_mask * 1.75, 0.0, 1.0);
-        float geo_w = max(rock_talus * 0.90, steep_talus * 0.75);
-        float flat_w = smoothstep(0.56, 0.88, macro_clump) * 0.16;
-        float stone_p = clamp((flat_w + geo_w * (0.45 + 0.55 * macro_clump)) * dirt_f, 0.0, 0.86);
+        // Rich angular stratified sandstone rocks & gravel washes across ALL open canyon dirt,
+        // building into heavy talus collars along cliff bases & boulders!
+        float dirt_f = clamp(1.0 - grass_mask * 1.65, 0.0, 1.0);
+        float geo_w = max(rock_talus * 0.92, steep_talus * 0.80);
+        float open_wash = smoothstep(0.22, 0.78, macro_clump) * (0.28 + 0.24 * wash_n);
+        float sparse_peb = 0.10 * smoothstep(0.35, 0.75, wash_n);
+        float stone_p = clamp((open_wash + sparse_peb + geo_w * (0.48 + 0.52 * macro_clump)) * dirt_f, 0.0, 0.90);
         if (roll >= stone_p)
             return;
-        cell_h = terrain_hash_2i(gx, gy, 4133u);
-        r_sz = terrain_hash01(gx, gy, 4139u);
-        proto_id = (geo_w > 0.34 && (cell_h & 3u) < 2u) ? (10u + (cell_h & 1u)) : (6u + (cell_h & 3u));
-        scale = is_coarse ? (0.98 + 0.44 * r_sz) : (0.76 + 0.38 * r_sz);
+        bool heavy_slab = (geo_w > 0.28 && (cell_h & 3u) < 2u) || (is_hero_coarse && (cell_h & 3u) == 0u);
+        proto_id = heavy_slab ? (10u + (cell_h & 1u)) : (6u + (cell_h & 3u));
+        scale = is_hero_coarse ? (1.02 + 0.42 * r_sz) : (is_med_coarse ? (0.88 + 0.36 * r_sz) : (0.72 + 0.34 * r_sz));
         ctx_w = clamp(0.25 + 0.55 * rock_talus + 0.25 * wash, 0.0, 1.0);
     }
     else if (biome == BIOME_BEACH)
     {
-        // Strict clean separation: cobbles/shells/driftwood ONLY along shoreline wrack line & rock bases
+        // Weathered coastal cobbles, shells & sun-bleached driftwood along shoreline wrack,
+        // dry-sand dune-toe berms, and boulder aprons!
         bool has_water_z = (ubo.proto_slice[0].z != 0u);
         float water_z = uintBitsToFloat(ubo.proto_slice[0].w);
         float shore_band = 0.0;
+        float berm_band = 0.0;
         float wetness = 0.0;
         if (has_water_z)
         {
             float dz = gt.z - water_z;
             if (dz < -0.02)
                 return;
-            shore_band = smoothstep(-0.02, 0.12, dz) * (1.0 - smoothstep(0.45, 1.15, dz));
-            wetness = 1.0 - smoothstep(0.04, 0.48, dz);
+            shore_band = smoothstep(-0.02, 0.12, dz) * (1.0 - smoothstep(0.55, 1.55, dz));
+            berm_band = smoothstep(0.45, 1.20, dz) * (1.0 - smoothstep(2.40, 4.20, dz));
+            wetness = 1.0 - smoothstep(0.04, 0.52, dz);
         }
         else
         {
-            shore_band = smoothstep(0.58, 0.86, patch_n) * 0.70;
+            shore_band = smoothstep(0.45, 0.82, patch_n) * 0.72;
+            berm_band = smoothstep(0.32, 0.76, macro_clump) * 0.40;
             wetness = shore_band * 0.55;
         }
-        if (rock_talus > 0.20)
+        if (rock_talus > 0.16)
         {
-            float cob_p = clamp(rock_talus * (0.40 + 0.45 * macro_clump), 0.0, 0.78);
+            float cob_p = clamp(rock_talus * (0.48 + 0.45 * macro_clump), 0.0, 0.84);
             if (roll >= cob_p)
                 return;
-            cell_h = terrain_hash_2i(gx, gy, 4133u);
-            r_sz = terrain_hash01(gx, gy, 4139u);
             proto_id = ((cell_h & 3u) == 0u) ? (10u + (cell_h & 1u)) : (6u + (cell_h & 1u));
-            scale = 0.80 + 0.40 * r_sz;
+            scale = is_coarse ? (0.94 + 0.40 * r_sz) : (0.76 + 0.36 * r_sz);
             ctx_w = max(wetness, rock_near * 0.35);
         }
-        else if (shore_band > 0.10)
+        else if (shore_band > 0.08)
         {
-            float wrack_p = shore_band * smoothstep(0.42, 0.82, macro_clump) * 0.52;
+            float wrack_p = shore_band * (0.24 + 0.40 * smoothstep(0.30, 0.80, macro_clump));
             if (roll >= wrack_p)
                 return;
-            cell_h = terrain_hash_2i(gx, gy, 4133u);
-            r_sz = terrain_hash01(gx, gy, 4139u);
-            proto_id = ((cell_h & 3u) == 0u && wetness > 0.40) ? (6u + (cell_h & 1u)) : (10u + (cell_h & 1u));
-            scale = 0.78 + 0.38 * r_sz;
+            proto_id = ((cell_h & 3u) == 0u && wetness > 0.35) ? (6u + (cell_h & 1u)) : (10u + (cell_h & 1u));
+            scale = is_coarse ? (0.92 + 0.38 * r_sz) : (0.74 + 0.34 * r_sz);
             ctx_w = wetness;
+        }
+        else if (berm_band > 0.08)
+        {
+            float berm_p = berm_band * smoothstep(0.36, 0.82, macro_clump) * 0.34;
+            if (roll >= berm_p)
+                return;
+            proto_id = ((cell_h & 1u) == 0u) ? (6u + ((cell_h >> 1u) & 1u)) : (10u + ((cell_h >> 1u) & 1u));
+            scale = is_coarse ? (0.90 + 0.36 * r_sz) : (0.72 + 0.32 * r_sz);
+            ctx_w = wetness * 0.30;
         }
         else
         {
@@ -853,44 +890,52 @@ void eval_stone_cell(int gx, int gy, bool is_coarse, bool is_outer)
     }
     else if (biome == BIOME_FOREST)
     {
-        float geo_w = max(rock_talus * 0.88, slope_w * 0.55);
-        float floor_w = smoothstep(0.50, 0.86, macro_clump) * 0.20;
-        float stone_p = clamp(floor_w + geo_w * (0.45 + 0.55 * macro_clump), 0.0, 0.78);
+        float bog_w = 1.0 - smoothstep(0.05, 0.13, soil_lin.g);
+        float geo_w = max(rock_talus * 0.90, slope_w * 0.60);
+        float floor_w = smoothstep(0.32, 0.82, macro_clump) * (0.28 + 0.18 * bog_w);
+        float stone_p = clamp(floor_w + geo_w * (0.48 + 0.52 * macro_clump), 0.0, 0.84);
         if (roll >= stone_p)
             return;
-        cell_h = terrain_hash_2i(gx, gy, 4133u);
-        r_sz = terrain_hash01(gx, gy, 4139u);
-        proto_id = (geo_w > 0.32 && (cell_h & 3u) < 2u) ? (10u + (cell_h & 1u)) : (6u + (cell_h & 3u));
-        scale = 0.78 + 0.42 * r_sz;
-        ctx_w = clamp(0.40 + 0.45 * macro_clump + 0.25 * rock_collar, 0.0, 1.0);
+        bool heavy_root = (geo_w > 0.28 || bog_w > 0.35) && ((cell_h & 3u) < 2u);
+        proto_id = heavy_root ? (10u + (cell_h & 1u)) : (6u + (cell_h & 3u));
+        scale = is_coarse ? (0.94 + 0.42 * r_sz) : (0.76 + 0.38 * r_sz);
+        ctx_w = clamp(0.42 + 0.45 * macro_clump + 0.25 * rock_collar, 0.0, 1.0);
     }
     else if (biome == BIOME_SNOW)
     {
-        // Clean open snowfields: dark frost-rimed slate scree STRICTLY near rock bases & steep slopes;
-        // glacial ice shards on slope breaks & rocky margins; sparse low wind-sculpted snow crust on drifts.
-        float talus_env = max(rock_talus * 0.92, steep_talus * 0.78);
-        float ice_env = max(slope_w * 0.65, rock_collar * 0.62) * smoothstep(0.36, 0.78, macro_clump);
-        float drift_env = (1.0 - slope_w) * smoothstep(0.60, 0.88, macro_clump);
-        cell_h = terrain_hash_2i(gx, gy, 4133u);
-        r_sz = terrain_hash01(gx, gy, 4139u);
+        // Abundant wind-carved snow-crust sastrugi ridges across open snowfields, sharp crystalline
+        // glacial ice shards on ice sheets / slope breaks, and frost-rimed dark alpine slate chunks
+        // along cliff bases, boulders & windswept rock outcrops (grass = 0 strictly!).
+        float talus_env = max(rock_talus * 0.94, steep_talus * 0.82);
+        float ice_tint = smoothstep(0.008, 0.065, soil_lin.b - soil_lin.r);
+        float ice_env = max(max(slope_w * 0.68, rock_collar * 0.64), ice_tint * 0.88) *
+                        smoothstep(0.24, 0.76, macro_clump);
+        float drift_env = (1.0 - 0.55 * slope_w) * smoothstep(0.24, 0.78, macro_clump);
+        float ridge_outcrop = smoothstep(0.74, 0.94, macro_clump) * smoothstep(0.60, 0.88, wash_n);
 
-        if (talus_env > 0.16 && roll < talus_env * (0.42 + 0.52 * macro_clump))
+        if (talus_env > 0.14 && roll < talus_env * (0.46 + 0.48 * macro_clump))
         {
             proto_id = 10u + (cell_h & 1u);
-            scale = is_coarse ? (0.96 + 0.44 * r_sz) : (0.76 + 0.38 * r_sz);
+            scale = is_hero_coarse ? (1.04 + 0.42 * r_sz) : (0.78 + 0.38 * r_sz);
             ctx_w = clamp(0.45 + 0.55 * (1.0 - steep_talus), 0.20, 1.0);
         }
-        else if (ice_env > 0.12 && roll < ice_env * 0.56)
+        else if (ice_env > 0.10 && roll < ice_env * 0.66)
         {
             proto_id = 8u + (cell_h & 1u);
-            scale = is_coarse ? (0.94 + 0.46 * r_sz) : (0.74 + 0.40 * r_sz);
-            ctx_w = clamp(0.55 + 0.45 * slope_w, 0.30, 1.0);
+            scale = is_hero_coarse ? (1.02 + 0.44 * r_sz) : (0.76 + 0.38 * r_sz);
+            ctx_w = clamp(0.55 + 0.45 * max(slope_w, ice_tint), 0.30, 1.0);
         }
-        else if (drift_env > 0.15 && roll < drift_env * 0.24)
+        else if (ridge_outcrop > 0.15 && roll < ridge_outcrop * 0.26)
+        {
+            proto_id = 10u + (cell_h & 1u);
+            scale = is_hero_coarse ? (0.92 + 0.36 * r_sz) : (0.72 + 0.32 * r_sz);
+            ctx_w = 0.72;
+        }
+        else if (drift_env > 0.10 && roll < drift_env * (0.34 + 0.24 * wash_n))
         {
             proto_id = 6u + (cell_h & 1u);
-            scale = is_coarse ? (1.00 + 0.36 * r_sz) : (0.82 + 0.30 * r_sz);
-            yaw = 0.52 + (terrain_hash01(gx, gy, 4157u) - 0.5) * 0.48;
+            scale = is_hero_coarse ? (1.06 + 0.38 * r_sz) : (0.82 + 0.32 * r_sz);
+            yaw = 0.52 + (terrain_hash01(gx, gy, 4157u) - 0.5) * 0.42;
             ctx_w = clamp(0.50 + 0.50 * macro_clump, 0.0, 1.0);
         }
         else
@@ -900,26 +945,24 @@ void eval_stone_cell(int gx, int gy, bool is_coarse, bool is_outer)
     }
     else
     {
-        // VOLCANIC: sharp angular basalt/obsidian shards concentrated along ridges, slopes & rock bases
-        float geo_w = max(rock_talus * 0.90, steep_talus * 0.80);
-        float band_w = smoothstep(0.46, 0.82, macro_clump) * 0.26;
-        float stone_p = clamp(band_w + geo_w * (0.50 + 0.50 * macro_clump), 0.0, 0.88);
+        // VOLCANIC: jagged dark basalt & glassy obsidian shards across ash flats, ridges & rock bases
+        float geo_w = max(rock_talus * 0.92, steep_talus * 0.82);
+        float band_w = smoothstep(0.28, 0.78, macro_clump) * (0.32 + 0.20 * wash_n);
+        float stone_p = clamp(band_w + geo_w * (0.50 + 0.50 * macro_clump), 0.0, 0.90);
         if (roll >= stone_p)
             return;
-        cell_h = terrain_hash_2i(gx, gy, 4133u);
-        r_sz = terrain_hash01(gx, gy, 4139u);
-        proto_id = (geo_w > 0.36 && (cell_h & 3u) < 2u) ? (10u + (cell_h & 1u)) : (6u + (cell_h & 3u));
-        scale = is_coarse ? (1.00 + 0.46 * r_sz) : (0.78 + 0.42 * r_sz);
+        bool heavy_shard = (geo_w > 0.32 && (cell_h & 3u) < 2u) || (is_hero_coarse && (cell_h & 3u) == 0u);
+        proto_id = heavy_shard ? (10u + (cell_h & 1u)) : (6u + (cell_h & 3u));
+        scale = is_hero_coarse ? (1.04 + 0.44 * r_sz) : (0.80 + 0.40 * r_sz);
         ctx_w = clamp(0.30 + 0.70 * steep_talus, 0.0, 1.0);
     }
 
     float r_luma = terrain_hash01(gx, gy, 4153u);
-    bool has_outer_scree = (ubo.meta.z != 0u);
-    uint tier = (has_outer_scree && is_coarse) ? TIER_COARSE_SCREE : TIER_FINE_STONE;
+    uint tier = is_hero_coarse ? TIER_FINE_GRASS : (is_med_coarse ? TIER_COARSE_SCREE : TIER_FINE_STONE);
     uint tint = compute_stone_tint(soil_lin, biome, wash, r_luma);
     uint soil_pk = pack_soil_meta(soil_lin, ctx_w);
 
-    emit_instance(vec3(px, py, gt.z), gt.fn, yaw, scale, tint, proto_id, tier, 0u, soil_pk);
+    emit_instance(vec3(px, py, gt.z), gt.fn, yaw, scale, tint, proto_id, tier, stone_lod_q, soil_pk);
 }
 
 void eval_trail_slot(uint idx)
@@ -1038,34 +1081,43 @@ void main()
 
     if (pc.phase == 1u)
     {
-        // Inner Grass Disk (Tier 0 coarse checkerboard + Tier 1 fine infill)
+        // Phase 1: Near Hero Grass/Scrub Disk (d <= 8.50 wu, prioritized FIRST!)
         int gx = pc.gx0 + int(ix);
         int gy = pc.gy0 + int(iy);
         bool is_coarse = (((uint(gx) ^ uint(gy)) & 1u) == 0u);
-        eval_grass_cell(gx, gy, is_coarse, false);
+        eval_grass_cell(gx, gy, is_coarse, 0u);
+    }
+    else if (pc.phase == 6u)
+    {
+        // Phase 6: Mid Grass/Scrub Ring (8.50 < d <= 17.50 wu, Tier 0 coarse + Tier 1 fine)
+        int gx = pc.gx0 + int(ix);
+        int gy = pc.gy0 + int(iy);
+        bool is_coarse = (((uint(gx) ^ uint(gy)) & 1u) == 0u);
+        eval_grass_cell(gx, gy, is_coarse, 1u);
     }
     else if (pc.phase == 2u)
     {
-        // Inner Stone / Scree / Coastal Shell Disk
+        // Phase 2: Near Hero Stone / Rock / Snow-Ridge / Ice / Coastal Wrack Disk (d <= 9.50 wu)
         int gx = pc.gx0 + int(ix);
         int gy = pc.gy0 + int(iy);
-        bool is_coarse = (((gx & 1) == 0) && ((gy & 1) == 0));
-        eval_stone_cell(gx, gy, is_coarse, false);
+        eval_stone_cell(gx, gy, false);
     }
     else if (pc.phase == 3u)
     {
-        // Outer Annulus Coarse Grass (checkerboard ((gx^gy)&1)==0 ONLY)
+        // Phase 3: Far Annulus Coarse Grass/Scrub (checkerboard ((gx^gy)&1)==0 ONLY)
         int gy = pc.gy0 + int(iy);
         int gx = pc.gx0 + int(ix) * 2;
         if (((uint(gx) ^ uint(gy)) & 1u) != 0u)
             gx += 1;
-        eval_grass_cell(gx, gy, true, true);
+        eval_grass_cell(gx, gy, true, 2u);
     }
     else if (pc.phase == 4u)
     {
-        // Outer Annulus Coarse Scree (even-even cells ONLY; pc.gx0 and pc.gy0 are even)
+        // Phase 4: Mid/Far Coarse Stone/Rock/Snow-Ridge/Ice Ring (checkerboard ((gx^gy)&1)==0 ONLY)
+        int gy = pc.gy0 + int(iy);
         int gx = pc.gx0 + int(ix) * 2;
-        int gy = pc.gy0 + int(iy) * 2;
-        eval_stone_cell(gx, gy, true, true);
+        if (((uint(gx) ^ uint(gy)) & 1u) != 0u)
+            gx += 1;
+        eval_stone_cell(gx, gy, true);
     }
 }

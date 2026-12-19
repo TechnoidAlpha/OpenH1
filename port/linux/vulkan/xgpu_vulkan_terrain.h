@@ -44,9 +44,10 @@ uint32_t xgpu_vulkan_scenery_get_rocks(struct xgpu_scenery_rock_footprint *out, 
 
 /* Spatial ground grid cell size (world units) for O(1) instance placement */
 #define XGPU_TERRAIN_CLUTTER_GRID_CELL     1.10f
-/* Tight anchor hysteresis (1.60 wu ~ 4.88m): guarantees R_SCATTER - HYST > R_ZERO
+/* Tight anchor hysteresis (1.60 wu ~ 4.88m XY, 5.00 wu Z): guarantees R_SCATTER - HYST > R_ZERO
  * for every hierarchical tier so no instance ever enters/exits inside its visible grow > 0 disk. */
 #define XGPU_TERRAIN_CLUTTER_ANCHOR_HYST   1.60f
+#define XGPU_TERRAIN_CLUTTER_ANCHOR_HYST_Z 5.00f
 
 /* Unified world-locked hierarchical foliage/stone tiers (stored in proto_flags bits 8..9) */
 #define XGPU_TERRAIN_CLUTTER_TIER_COARSE_GRASS 0u
@@ -56,9 +57,11 @@ uint32_t xgpu_vulkan_scenery_get_rocks(struct xgpu_scenery_rock_footprint *out, 
 
 /* Mathematically pop-free radial distances (world units; 1 wu = 3.048m):
  *   R_SCATTER > R_ZERO + ANCHOR_HYST (1.60) for every tier -> 0% pop-in guaranteed!
- *   Tier 0 (checkerboard 50% of lattice, larger patches) forms a continuous carpet to ~64m (full to ~46m);
- *   Tier 1 gently enriches density across a wide 47.2m -> 29.0m ramp well ahead of headlights. */
+ *   Camera-centric stratified rings dispatch R_NEAR_HERO first so foreground 0..26m NEVER starves!
+ *   Tier 0 (checkerboard 50% of lattice, larger patches) forms a continuous carpet to ~64-128m;
+ *   Tier 1 gently enriches inner grass & hero coarse rocks/snow ridges/ice shards across 24..46m. */
 #define XGPU_TERRAIN_CLUTTER_GRASS_STEP        0.45f
+#define XGPU_TERRAIN_CLUTTER_R_NEAR_HERO        8.50f
 #define XGPU_TERRAIN_CLUTTER_R_OUTER_SCATTER   23.00f
 #define XGPU_TERRAIN_CLUTTER_R_OUTER_ZERO      21.00f
 #define XGPU_TERRAIN_CLUTTER_R_OUTER_FULL      15.00f
@@ -71,6 +74,7 @@ uint32_t xgpu_vulkan_scenery_get_rocks(struct xgpu_scenery_rock_footprint *out, 
 #define XGPU_TERRAIN_CLUTTER_R_SCREE_SCATTER   13.50f
 #define XGPU_TERRAIN_CLUTTER_R_SCREE_ZERO      11.50f
 #define XGPU_TERRAIN_CLUTTER_R_SCREE_FULL       7.80f
+#define XGPU_TERRAIN_CLUTTER_R_HERO_STONE_SCATTER 17.50f
 
 #define XGPU_TERRAIN_MAX_GROUPS          64u
 #define XGPU_TERRAIN_MAX_ROCKS           512u
@@ -161,6 +165,12 @@ struct xgpu_terrain_clutter_instance
 /* Pure C core algorithms (available in standalone tests and host builds) */
 float xgpu_terrain_eval_displacement(float x, float y, float z, uint32_t biome,
 	const struct xgpu_scenery_rock_footprint *rocks, uint32_t rock_count);
+
+/* Per-surface adaptive prototype budget allocator (strictly sums to XGPU_TERRAIN_CLUTTER_MAX_INSTANCES).
+ * grass_ratio in [0..1] is the measured walkable ground grass fraction (or < 0 for biome default). */
+void xgpu_terrain_compute_proto_budgets(uint32_t biome, float grass_ratio,
+	uint32_t out_first[XGPU_TERRAIN_CLUTTER_PROTO_COUNT],
+	uint32_t out_cap[XGPU_TERRAIN_CLUTTER_PROTO_COUNT]);
 
 int xgpu_terrain_subdivide_and_displace(const struct xgpu_terrain_mesh_input *in,
 	struct xgpu_terrain_mesh_output *out);

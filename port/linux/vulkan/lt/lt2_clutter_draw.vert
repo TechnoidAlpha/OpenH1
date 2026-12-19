@@ -201,8 +201,23 @@ void main()
     }
     else
     {
-        float r_zero = (tier == 2u) ? 7.60 : 11.50;
-        float r_full = (tier == 2u) ? 5.00 : 7.80;
+        float r_zero;
+        float r_full;
+        if (tier == 1u)
+        {
+            r_zero = clutter_grass_r_zero(1u, lod_q, r_outer_zero, r_mid_zero);
+            r_full = r_zero * 0.68;
+        }
+        else if (tier == 3u)
+        {
+            r_zero = 11.50;
+            r_full = 7.80;
+        }
+        else
+        {
+            r_zero = 7.60;
+            r_full = 5.00;
+        }
         grow = smoothstep(r_zero, r_full, cam_d);
     }
 
@@ -221,8 +236,8 @@ void main()
     }
     else
     {
-        lpos.z *= grow;
-        lpos.xy *= mix(0.35, 1.0, grow);
+        lpos.z *= mix(0.22, 1.0, grow);
+        lpos.xy *= mix(0.42, 1.0, grow);
     }
 
     // Distance-compensated lateral blade width preservation & stochastic retirement taper (8..128m):
@@ -349,10 +364,15 @@ void main()
         wpos_prev += bend_delta;
 
         // Aggregate distant blade normals smoothly toward exact ground surface normal inst_up
-        // so thinning 3D blades match the underlying terrain_pbr.glsl grass carpet lighting.
+        // so thinning 3D blades match the underlying terrain_pbr.glsl grass carpet lighting;
+        // preserve crisper 3D bush/frond silhouette shading on desert sagebrush & woodland ferns.
         float norm_agg = smoothstep(6.0, 24.0, cam_d);
         if (norm_agg > 0.001)
-            wnorm = normalize(mix(wnorm, inst_up, 0.85 * norm_agg));
+        {
+            float agg_k = ((biome == 1u && proto_id == 2u) ||
+                (biome == 2u && (proto_id == 2u || proto_id == 4u))) ? 0.50 : 0.82;
+            wnorm = normalize(mix(wnorm, inst_up, agg_k * norm_agg));
+        }
     }
     else
     {

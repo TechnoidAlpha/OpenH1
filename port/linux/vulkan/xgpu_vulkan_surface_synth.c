@@ -180,6 +180,10 @@ static struct
 	int terrain_scan_done;
 	int terrain_baked;
 	int terrain_logged;
+	int terrain_has_sun;
+	float terrain_sun_dir[3];
+	int terrain_has_water_z;
+	float terrain_water_z;
 	struct xgpu_vulkan_image *terrain_imgs[SURFACE_TERRAIN_LUT_COUNT];
 	uint16_t terrain_slots[SURFACE_TERRAIN_LUT_COUNT];
 } synth;
@@ -1392,6 +1396,57 @@ static void surface_synth_bake_chief_frame(void)
 	}
 }
 
+static void surface_synth_query_terrain_env(int *out_has_sun, float out_sun_dir[3],
+	int *out_has_water_z, float *out_water_z)
+{
+	const struct xgpu_vulkan_lt2_light *lights = NULL;
+	int count, i;
+	float best_luma = -1.0f;
+	int has_sun = 0;
+	float sun_dir[3] = { 0.42f, 0.35f, 0.837f };
+	float water_z = 0.0f;
+	int has_water_z = xgpu_vulkan_scenery_water_z(&water_z);
+
+	count = xgpu_vulkan_lt2_lights_still(&lights);
+	if (lights && count > 0)
+	{
+		for (i = 0; i < count; i++)
+		{
+			int shape = (int)(lights[i].axis[3] + 0.5f);
+			float sx, sy, sz, slen, luma;
+
+			if (shape != LT2_LIGHT_SUN)
+				continue;
+			sx = lights[i].axis[0];
+			sy = lights[i].axis[1];
+			sz = lights[i].axis[2];
+			slen = sqrtf(sx * sx + sy * sy + sz * sz);
+			if (!(slen > 1.0e-5f))
+				continue;
+			luma = 0.2126f * lights[i].colour[0] +
+				0.7152f * lights[i].colour[1] +
+				0.0722f * lights[i].colour[2];
+			if (!has_sun || luma > best_luma)
+			{
+				best_luma = luma;
+				sun_dir[0] = sx / slen;
+				sun_dir[1] = sy / slen;
+				sun_dir[2] = sz / slen;
+				has_sun = 1;
+			}
+		}
+	}
+
+	if (out_has_sun)
+		*out_has_sun = has_sun;
+	if (out_sun_dir)
+		memcpy(out_sun_dir, sun_dir, sizeof(sun_dir));
+	if (out_has_water_z)
+		*out_has_water_z = has_water_z;
+	if (out_water_z)
+		*out_water_z = has_water_z ? water_z : 0.0f;
+}
+
 static int surface_synth_publish_terrain_luts(void)
 {
 	static const uint32_t usages[SURFACE_TERRAIN_LUT_COUNT] = {
@@ -1413,6 +1468,8 @@ static int surface_synth_publish_terrain_luts(void)
 	};
 	struct xgpu_pbr_material lut_mat;
 	uint16_t slots[SURFACE_TERRAIN_LUT_COUNT];
+	int has_sun = 0, has_water_z = 0;
+	float sun_dir[3], water_z = 0.0f;
 	uint32_t i;
 
 	if (!xgpu_vulkan_rt_ready())
@@ -1425,10 +1482,16 @@ static int surface_synth_publish_terrain_luts(void)
 		if (slots[i] == 0u)
 			return 0;
 	}
+	surface_synth_query_terrain_env(&has_sun, sun_dir, &has_water_z, &water_z);
 	memcpy(synth.terrain_slots, slots, sizeof(slots));
+	synth.terrain_has_sun = has_sun;
+	memcpy(synth.terrain_sun_dir, sun_dir, sizeof(sun_dir));
+	synth.terrain_has_water_z = has_water_z;
+	synth.terrain_water_z = water_z;
+
 	memset(&lut_mat, 0, sizeof(lut_mat));
 	lut_mat.header = XGPU_SURFACE_SYNTH_TERRAIN_LUT_MAGIC;
-	lut_mat.flags = 0u;
+	lut_mat.flags = (has_sun ? 1u : 0u) | (has_water_z ? 2u : 0u);
 	lut_mat.slots_01 = (uint32_t)slots[0] | ((uint32_t)slots[1] << 16u);
 	lut_mat.slots_23 = (uint32_t)slots[2] | ((uint32_t)slots[3] << 16u);
 	lut_mat.slots_45 = (uint32_t)slots[4] | ((uint32_t)slots[5] << 16u);
@@ -1437,6 +1500,11 @@ static int surface_synth_publish_terrain_luts(void)
 	lut_mat.f0_perp_rg = (uint32_t)slots[10] | ((uint32_t)slots[11] << 16u);
 	lut_mat.f0_perp_b_rough = (uint32_t)slots[12] | ((uint32_t)slots[13] << 16u);
 	lut_mat.f0_para_rg = (uint32_t)slots[14];
+	/* Words 16..19 carry live directional sun vector + BSP waterline Z for terrain/cliff/rock horizon shadows. */
+	lut_mat.uv_scale_0[0] = sun_dir[0];
+	lut_mat.uv_scale_0[1] = sun_dir[1];
+	lut_mat.uv_scale_1[0] = sun_dir[2];
+	lut_mat.uv_scale_1[1] = water_z;
 	xgpu_vulkan_lt2_materials_set_synthetic(XGPU_SURFACE_SYNTH_TERRAIN_LUT_MAT_ID, &lut_mat);
 	return 1;
 }
@@ -1618,7 +1686,18 @@ static void surface_synth_bake_terrain_frame(void)
 	{
 		uint16_t cur0 = xgpu_vulkan_rt_register_host_image(synth.terrain_imgs[0],
 			XGPU_VULKAN_RT_HOST_TEX_NORMAL);
-		if (gen != synth.terrain_scenery_gen || cur0 != synth.terrain_slots[0])
+		int has_sun = 0, has_water_z = 0;
+		float sun_dir[3], water_z = 0.0f;
+		int env_changed;
+
+		surface_synth_query_terrain_env(&has_sun, sun_dir, &has_water_z, &water_z);
+		env_changed = (has_sun != synth.terrain_has_sun) ||
+			(has_water_z != synth.terrain_has_water_z) ||
+			(has_sun && (sun_dir[0] * synth.terrain_sun_dir[0] +
+				sun_dir[1] * synth.terrain_sun_dir[1] +
+				sun_dir[2] * synth.terrain_sun_dir[2]) < 0.9999f) ||
+			(has_water_z && fabsf(water_z - synth.terrain_water_z) > 1.0e-3f);
+		if (gen != synth.terrain_scenery_gen || cur0 != synth.terrain_slots[0] || env_changed)
 		{
 			synth.terrain_scenery_gen = gen;
 			surface_synth_publish_terrain_luts();
@@ -1768,6 +1847,10 @@ void xgpu_vulkan_surface_synth_reset(void)
 	synth.terrain_scan_done = 0;
 	synth.terrain_baked = 0;
 	synth.terrain_logged = 0;
+	synth.terrain_has_sun = 0;
+	memset(synth.terrain_sun_dir, 0, sizeof(synth.terrain_sun_dir));
+	synth.terrain_has_water_z = 0;
+	synth.terrain_water_z = 0.0f;
 	synth.vertex_shader = VK_NULL_HANDLE;
 	synth.fragment_shader = VK_NULL_HANDLE;
 	synth.sampler = VK_NULL_HANDLE;

@@ -1608,10 +1608,14 @@ static float volume_day_factor(const float sky_mean[3], const float atmo_rgb[3],
 	return lum_day;
 }
 
-static float volume_floor_z(const float eye[3], const float fog[4][4])
+static float volume_floor_z(const float eye[3], const float fog[4][4], uint32_t biome)
 {
 	float plen = sqrtf(fog[0][0] * fog[0][0] + fog[0][1] * fog[0][1] + fog[0][2] * fog[0][2]);
 
+	/* Coastal/island maps (b30, deathisland): anchor the marine-layer haze directly at water_z
+	 * so sea-level mist hugs the ocean horizon seamlessly into the physical sky dome. */
+	if (biome == XGPU_SCENERY_ROCK_BEACH && volume.water_sim_z_valid)
+		return fog_sim_clampf(volume.water_sim_z, eye[2] - 32.0f, eye[2] + 4.0f);
 	if (fog[2][1] > 1.0e-4f && plen > 0.5f && (fog[0][2] / plen) > 0.25f)
 	{
 		float z_pl = (fog[0][3] - fog[0][0] * eye[0] - fog[0][1] * eye[1]) / fog[0][2];
@@ -1635,47 +1639,67 @@ static void volume_biome_profile_get(uint32_t biome, float day_factor, int dense
 	struct volume_biome_profile *out)
 {
 	static const struct volume_biome_profile base_profiles[6] = {
-		/* BEACH (b30): crisp sunlit oceanic coastal haze & shoreline glare */
+		/* BEACH (b30, deathisland): tightly stratified sunlit marine-layer sea-mist hugging water_z
+		 * with tight sky-view horizon coupling so the distant ocean dissolves seamlessly into sea haze */
 		{
-			0.25f, 0.76f,
-			{ 0.84f, 0.98f, 1.18f }, { 1.14f, 1.04f, 0.88f },
-			0.30f, 0.24f, 0.55f, 13.0f, 0.15f, 24.0f, 300.0f, 0.34f
+			0.25f, 0.78f,
+			{ 0.84f, 0.99f, 1.18f }, { 1.14f, 1.04f, 0.88f },
+			0.30f, 0.24f, 0.85f, 8.0f, 0.18f, 22.0f, 260.0f, 0.54f
 		},
-		/* DESERT / CANYON (bloodgulch sunlit, a50 night auto-adapted below) */
+		/* DESERT / CANYON (bloodgulch sunlit, a50 night auto-adapted below): higher warm dust scale
+		 * height & golden aerial perspective separating foreground, midground, and canyon ridges */
 		{
 			0.26f, 0.79f,
-			{ 1.02f, 0.96f, 0.98f }, { 1.18f, 1.02f, 0.82f },
-			0.32f, 0.24f, 0.60f, 15.0f, 0.17f, 20.0f, 280.0f, 0.32f
+			{ 1.06f, 0.97f, 0.92f }, { 1.22f, 1.03f, 0.80f },
+			0.32f, 0.24f, 0.65f, 18.0f, 0.20f, 18.0f, 250.0f, 0.48f
 		},
-		/* FOREST / VALLEY (a30, beavercreek; c10 dense swamp auto-adapted below) */
+		/* FOREST / VALLEY (a30, timberland, beavercreek; c10 dense swamp auto-adapted below):
+		 * crisp temperate Rayleigh zenith with soft humid valley mist for distant Forerunner monoliths */
+		{
+			0.24f, 0.75f,
+			{ 0.86f, 0.99f, 1.15f }, { 1.12f, 1.02f, 0.86f },
+			0.28f, 0.26f, 0.72f, 14.0f, 0.19f, 20.0f, 260.0f, 0.44f
+		},
+		/* SNOW (b40, c40 outdoor, sidewinder, icefields): crisp high-altitude cold-azure aerial
+		 * perspective (dense chasm snow fog auto-preserved conservatively below for b40 BSP 0) */
 		{
 			0.24f, 0.74f,
-			{ 0.88f, 1.00f, 1.12f }, { 1.12f, 1.02f, 0.86f },
-			0.28f, 0.26f, 0.65f, 16.0f, 0.16f, 22.0f, 290.0f, 0.30f
+			{ 0.82f, 0.95f, 1.22f }, { 0.90f, 0.98f, 1.14f },
+			0.26f, 0.28f, 0.75f, 14.0f, 0.18f, 18.0f, 250.0f, 0.44f
 		},
-		/* SNOW (b40, c40 outdoor, sidewinder): cold alpine aerial perspective + low spindrift */
+		/* VOLCANIC (d20): smoky warm-ash aerial haze with cohesive horizon fade */
 		{
-			0.24f, 0.72f,
-			{ 0.88f, 0.96f, 1.16f }, { 0.92f, 0.98f, 1.12f },
-			0.26f, 0.28f, 0.75f, 14.0f, 0.16f, 18.0f, 260.0f, 0.30f
-		},
-		/* VOLCANIC (d20): smoky warm-ash aerial haze */
-		{
-			0.22f, 0.68f,
+			0.22f, 0.70f,
 			{ 1.08f, 0.96f, 0.88f }, { 1.18f, 0.96f, 0.78f },
-			0.26f, 0.28f, 0.80f, 14.0f, 0.16f, 18.0f, 240.0f, 0.26f
+			0.26f, 0.28f, 0.80f, 14.0f, 0.16f, 18.0f, 240.0f, 0.36f
 		},
 		/* GENERIC / CUSTOM EDITION fallback */
 		{
 			0.22f, 0.72f,
 			{ 0.92f, 0.98f, 1.10f }, { 1.08f, 1.02f, 0.92f },
-			0.24f, 0.28f, 0.50f, 16.0f, 0.12f, 26.0f, 320.0f, 0.26f
+			0.24f, 0.28f, 0.50f, 16.0f, 0.14f, 24.0f, 300.0f, 0.36f
 		}
 	};
 	uint32_t idx = biome <= XGPU_SCENERY_ROCK_VOLCANIC ? biome : 5u;
 	float night = 1.0f - fog_sim_clampf(day_factor, 0.0f, 1.0f);
 
 	*out = base_profiles[idx];
+
+	/* Dense alpine/chasm snow fog (e.g. b40 BSP 0 chasm blizzard): keep exact conservative
+	 * Wave 51 parameters so authored chasm mist stays silky and artifact-free. */
+	if (biome == XGPU_SCENERY_ROCK_SNOW && dense_fog)
+	{
+		out->mie_g = 0.72f;
+		out->rayleigh_tint[0] = 0.88f;
+		out->rayleigh_tint[1] = 0.96f;
+		out->rayleigh_tint[2] = 1.16f;
+		out->mie_tint[0] = 0.92f;
+		out->mie_tint[1] = 0.98f;
+		out->mie_tint[2] = 1.12f;
+		out->atmo_floor_da = 0.16f;
+		out->atmo_floor_end = 260.0f;
+		out->aerial_lift = 0.30f;
+	}
 
 	/* Forest biome with dense authored BSP fog/planar swamp mist (e.g. c10):
 	 * deepen height-stratified ground mist & forward canopy shaft anisotropy. */
@@ -1693,6 +1717,7 @@ static void volume_biome_profile_get(uint32_t biome, float day_factor, int dense
 		out->cone_min = 0.22f;
 		out->strat_ground = 1.15f;
 		out->strat_scale_h = 10.0f;
+		out->aerial_lift = 0.34f;
 	}
 
 	/* Desert/canyon biome on dark starlit night skies (e.g. a50): transition smoothly from warm
@@ -1757,7 +1782,7 @@ int xgpu_vulkan_lt2_pt_volume_draw(struct xgpu_vulkan_lt2_frame *frame, int has_
 	if (fogged && fog[1][2] > 1.0e-4f)
 		fog_sim_decode_color(fog[2][2], atmo_rgb);
 	biome = volume_detect_biome();
-	z_floor = volume_floor_z(frame->pass->camera[0], fog);
+	z_floor = volume_floor_z(frame->pass->camera[0], fog, biome);
 	dense_fog = volume_fog_is_dense(frame->pass->camera[0], fog, z_floor);
 	day_factor = volume_day_factor(sky_mean, atmo_rgb, fogged && fog[1][2] > 1.0e-4f);
 	volume_biome_profile_get(biome, day_factor, dense_fog, &prof);
@@ -1944,7 +1969,7 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 		if (fogged && fog[1][2] > 1.0e-4f)
 			fog_sim_decode_color(fog[2][2], atmo_rgb);
 		biome = volume_detect_biome();
-		z_floor = volume_floor_z(frame->pass->camera[0], fog);
+		z_floor = volume_floor_z(frame->pass->camera[0], fog, biome);
 		dense_fog = volume_fog_is_dense(frame->pass->camera[0], fog, z_floor);
 		day_factor = volume_day_factor(own.sky, atmo_rgb, fogged && fog[1][2] > 1.0e-4f);
 		volume_biome_profile_get(biome, day_factor, dense_fog, &prof);

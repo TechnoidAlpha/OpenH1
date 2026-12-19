@@ -60,6 +60,8 @@ struct SkyCloudCfg
     vec3 sun_dir;
     vec3 sun_L;
     vec3 cloud_tint;
+    vec3 ground_bounce_L;
+    vec3 aerial_ext;
     float tau_sun_scale;
     bool has_sun_active;
     bool extra_erode;
@@ -227,7 +229,7 @@ vec4 sky_clouds_march_fast(vec3 view_dir, SkyCloudCfg cfg, vec3 sky_zenith, floa
     if ((cfg.enabled_flags & SKY_ATMO_FLAG_CLOUDS) == 0u || cfg.coverage <= 0.01)
         return vec4(0.0, 0.0, 0.0, 1.0);
 
-    float horizon_mask = smoothstep(0.022, 0.130, view_dir.z);
+    float horizon_mask = smoothstep(0.012, 0.105, view_dir.z);
     if (horizon_mask <= 1.0e-4)
         return vec4(0.0, 0.0, 0.0, 1.0);
 
@@ -246,15 +248,15 @@ vec4 sky_clouds_march_fast(vec3 view_dir, SkyCloudCfg cfg, vec3 sky_zenith, floa
     // Hoist all 5 Henyey-Greenstein phase evaluations ONCE per ray (eliminates ~140-180 pow() per ray!).
     float cos_theta = dot(view_dir, cfg.sun_dir);
     const float inv_4pi = 1.0 / (4.0 * SKY_ATMO_PI);
-    float p_silver = min(sky_cloud_hg_fast(cos_theta, 0.80), 1.35 * inv_4pi);
-    float p_fwd0 = min(sky_cloud_hg_fast(cos_theta, 0.68), 1.15 * inv_4pi);
+    float p_silver = min(sky_cloud_hg_fast(cos_theta, 0.84), 2.15 * inv_4pi);
+    float p_fwd0 = min(sky_cloud_hg_fast(cos_theta, 0.70), 1.45 * inv_4pi);
     float p_bck0 = sky_cloud_hg_fast(cos_theta, -0.28);
-    float ph0 = mix(max(p_fwd0, p_silver * 0.72), p_bck0, 0.28);
-    float ph1 = mix(sky_cloud_hg_fast(cos_theta, 0.34), sky_cloud_hg_fast(cos_theta, -0.10), 0.30);
-    float sun_fac_w = clamp(cos_theta * 0.5 + 0.5, 0.0, 1.0) * 0.78;
+    float ph0 = mix(max(p_fwd0, p_silver * 0.78), p_bck0, 0.24);
+    float ph1 = mix(sky_cloud_hg_fast(cos_theta, 0.36), sky_cloud_hg_fast(cos_theta, -0.10), 0.28);
+    float sun_fac_w = clamp(cos_theta * 0.5 + 0.5, 0.0, 1.0) * 0.76;
     vec3 direct_sun_L = cfg.sun_L * (4.0 * SKY_ATMO_PI);
-    vec3 amb_lo = sky_zenith * 0.36 + sky_horiz * 0.14;
-    vec3 amb_hi = sky_zenith * 0.72 + sky_horiz * 0.24;
+    vec3 amb_lo = sky_zenith * 0.34 + sky_horiz * 0.16;
+    vec3 amb_hi = sky_zenith * 0.76 + sky_horiz * 0.22;
     bool do_twilight = (cfg.arch == SKY_ATMO_ARCH_TWILIGHT && cfg.night_factor < 0.82);
     float twilight_k = do_twilight
         ? ((1.0 - smoothstep(0.50, 0.82, cfg.night_factor)) * smoothstep(0.55, 0.05, view_dir.z) * 0.45)
@@ -347,16 +349,17 @@ vec4 sky_clouds_march_fast(vec3 view_dir, SkyCloudCfg cfg, vec3 sky_zenith, floa
 
         // Wrenninge multi-scattering + Beer-Powder using hoisted phase lobes.
         float ms = exp(-tau_sun) * ph0 +
-                   0.38 * exp(-tau_sun * 0.26) * ph1 +
-                   0.14 * exp(-tau_sun * 0.065) * inv_4pi;
-        ms = min(ms, 2.25 * inv_4pi);
-        float powder = 1.0 - 0.70 * exp(-tau_sun * 2.4);
+                   0.40 * exp(-tau_sun * 0.25) * ph1 +
+                   0.15 * exp(-tau_sun * 0.065) * inv_4pi;
+        ms = min(ms, 3.10 * inv_4pi);
+        float powder = 1.0 - 0.72 * exp(-tau_sun * 2.4);
         float scatter = ms * mix(powder, 1.0, sun_fac_w);
 
         vec3 direct_s = direct_sun_L * scatter;
-        float amb_height = mix(0.18, 0.86, pow(h_frac, 1.15));
-        float amb_occ = mix(0.30, 1.0, exp(-tau_sun * 0.72));
-        vec3 ambient_s = mix(amb_lo, amb_hi, h_frac) * (amb_height * amb_occ);
+        float amb_height = mix(0.18, 0.88, pow(h_frac, 1.12));
+        float amb_occ = mix(0.32, 1.0, exp(-tau_sun * 0.72));
+        vec3 ambient_s = mix(amb_lo, amb_hi, h_frac) * (amb_height * amb_occ) +
+            cfg.ground_bounce_L * ((1.0 - h_frac) * amb_occ);
 
         vec3 step_L = (direct_s + ambient_s) * cfg.cloud_tint;
         if (do_twilight)
@@ -366,8 +369,8 @@ vec4 sky_clouds_march_fast(vec3 view_dir, SkyCloudCfg cfg, vec3 sky_zenith, floa
         }
 
         float sl_step = sky_atmo_luma(step_L);
-        if (sl_step > 0.95)
-            step_L *= (0.95 + (sl_step - 0.95) / (1.0 + (sl_step - 0.95) * 1.45)) / sl_step;
+        if (sl_step > 1.55)
+            step_L *= (1.55 + (sl_step - 1.55) / (1.0 + (sl_step - 1.55) * 0.95)) / sl_step;
 
         float step_T = exp(-sigma_t * dt * 3.40);
         float contrib = T_accum * (1.0 - step_T);
@@ -386,8 +389,7 @@ vec4 sky_clouds_march_fast(vec3 view_dir, SkyCloudCfg cfg, vec3 sky_zenith, floa
     if (dist_weight_sum > 1.0e-5)
     {
         float avg_t = dist_weighted / dist_weight_sum;
-        float aerial_k = 0.018 + 0.024 * cfg.fog_density;
-        float aerial_T = exp(-avg_t * aerial_k);
+        vec3 aerial_T = exp(-cfg.aerial_ext * avg_t);
         float cloud_cov = (1.0 - T_accum) * horizon_mask;
         vec3 sky_bg = sky_atmo_sample_view(view_dir);
         L_accum = mix(sky_bg * cloud_cov, L_accum * horizon_mask, aerial_T);
@@ -617,10 +619,19 @@ void main()
     if ((atmo.enabled_flags & SKY_ATMO_FLAG_HAS_SUN) != 0u)
     {
         vec3 T_sun_cloud = sky_atmo_sample_transmittance(cfg.r_bot + 0.55 * cfg.thickness, max(sun_elev, -0.05));
-        float direct_scale = mix(1.55, 0.045, smoothstep(0.10, 0.82, cfg.night_factor));
+        float direct_scale = mix(1.70, 0.045, smoothstep(0.10, 0.82, cfg.night_factor));
         if ((cfg.enabled_flags & SKY_ATMO_FLAG_OVERCAST) != 0u)
             direct_scale *= 0.52;
         cfg.sun_L = sky_atmo_effective_sun_color(atmo) * T_sun_cloud * (direct_scale * sun_above);
+    }
+    cfg.ground_bounce_L = sky_atmo_ground_albedo(atmo) *
+        (cfg.sun_L * (0.16 * max(sun_elev, 0.0)) + s_sky_zenith * 0.22);
+    {
+        float h_mid = 0.5 * (SKY_ATMO_CAMERA_ALT + min(atmo.cloud_altitude, 3.0));
+        vec3 r_s, ext_mid;
+        float m_s;
+        sky_atmo_medium(h_mid, atmo, r_s, m_s, ext_mid);
+        cfg.aerial_ext = ext_mid * (1.20 + 1.35 * clamp(atmo.fog_density, 0.0, 1.0));
     }
 
     uint meta = s_march_meta[lid];

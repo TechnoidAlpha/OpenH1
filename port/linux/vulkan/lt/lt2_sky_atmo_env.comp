@@ -17,58 +17,93 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
+// 8x8 workgroup LDS for exact 2x2 box-filtered downsample into 512x512 LT2_IMAGE_SKY
+// (eliminates sub-texel aliasing of Halo Ring / solar aureole / cloud edges in SH & alias tables).
+shared vec3 s_env_rgb[64];
+
 void main()
 {
-    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    ivec2 sz = imageSize(lt2_float_out[LT2_IMAGE_SKY_MIP]);
-    if (p.x >= sz.x || p.y >= sz.y)
-        return;
-
     SkyAtmoParams atmo = sky_atmo_load();
     if ((atmo.enabled_flags & SKY_ATMO_FLAG_ON) == 0u)
         return;
 
-    vec3 dir = sky_direction((vec2(p) + 0.5) / vec2(sz));
-    vec3 L_atmo = sky_atmo_sample_view(dir);
-    vec3 T_atmo = sky_atmo_sample_transmittance(SKY_ATMO_R_PLANET + SKY_ATMO_CAMERA_ALT, dir.z);
-    vec3 L = L_atmo;
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = imageSize(lt2_float_out[LT2_IMAGE_SKY_MIP]);
+    bool in_bounds = p.x < sz.x && p.y < sz.y;
+    vec3 L = vec3(0.0);
 
-    // Composite preserved celestials & foreground scenery from raw octahedral capture
-    // (sky.frag SKY_DRAW_MAP_HR stores linear RGB in .rgb and transmittance T_bg in .a).
-    if ((own.flags.x & 1u) != 0u && textureSize(lt2_float[LT2_IMAGE_SKY_ENV_RAW], 0).x >= 256)
+    if (in_bounds)
     {
-        vec4 raw = texelFetch(lt2_float[LT2_IMAGE_SKY_ENV_RAW], p, 0);
-        float t_bg = clamp(raw.a, 0.0, 1.0);
-        float cov = clamp(1.0 - t_bg, 0.0, 1.0);
-        vec3 raw_lin = max(raw.rgb, vec3(0.0));
-        if (cov > 1.0e-4)
+        vec3 dir = sky_direction((vec2(p) + 0.5) / vec2(sz));
+        vec3 L_atmo = sky_atmo_sample_view(dir);
+        vec3 T_atmo = sky_atmo_sample_transmittance(SKY_ATMO_R_PLANET + SKY_ATMO_CAMERA_ALT, dir.z);
+        L = L_atmo;
+
+        // Energy-bounded biome solar aureole for glossy reflections (wet sand, ice, water, visor,
+        // vehicles) and directional diffuse GI sky-bounce contrast without NEE double-counting.
+        if ((atmo.enabled_flags & SKY_ATMO_FLAG_HAS_SUN) != 0u &&
+            (atmo.enabled_flags & SKY_ATMO_FLAG_OVERCAST) == 0u &&
+            atmo.night_factor < 0.72 && atmo.sun_dir.z > -0.02 && dir.z > -0.02)
         {
-            // Attenuate celestials/scenery gently by atmosphere transmittance near horizon
-            vec3 L_cap = L_atmo * mix(0.60, 0.18, atmo.night_factor) * (1.0 - cov) +
-                raw_lin * mix(vec3(1.0), T_atmo, 0.35);
-            L = L * t_bg + L_cap;
+            float cos_sun = max(dot(dir, atmo.sun_dir), 0.0);
+            float day_w = 1.0 - smoothstep(0.15, 0.72, atmo.night_factor);
+            float aureole = pow(cos_sun, 24.0) * 0.42 + pow(cos_sun, 160.0) * 1.65;
+            if (aureole > 1.0e-4)
+            {
+                vec3 sun_col = sky_atmo_effective_sun_color(atmo) * sky_atmo_mie_tint(atmo);
+                L += sun_col * T_atmo * (aureole * day_w * smoothstep(-0.02, 0.06, dir.z));
+            }
         }
-        else if (any(greaterThan(raw_lin, vec3(1.0e-6))))
+
+        // Composite preserved celestials & foreground scenery from raw octahedral capture
+        // (sky.frag SKY_DRAW_MAP_HR stores linear RGB in .rgb and transmittance T_bg in .a).
+        if ((own.flags.x & 1u) != 0u && textureSize(lt2_float[LT2_IMAGE_SKY_ENV_RAW], 0).x >= 256)
         {
-            L += raw_lin * mix(vec3(1.0), T_atmo, 0.70);
+            vec4 raw = texelFetch(lt2_float[LT2_IMAGE_SKY_ENV_RAW], p, 0);
+            float t_bg = clamp(raw.a, 0.0, 1.0);
+            float cov = clamp(1.0 - t_bg, 0.0, 1.0);
+            vec3 raw_lin = max(raw.rgb, vec3(0.0));
+            if (cov > 1.0e-4)
+            {
+                // Attenuate celestials/scenery smoothly by atmosphere transmittance near horizon
+                float horiz_veil = smoothstep(0.12, 0.0, dir.z) * (1.0 - smoothstep(0.25, 0.75, atmo.night_factor));
+                vec3 L_cap = L_atmo * mix(mix(0.45, 0.76, horiz_veil), 0.14, atmo.night_factor) * (1.0 - cov) +
+                    raw_lin * mix(vec3(1.0), T_atmo, mix(0.35, 0.72, horiz_veil));
+                L = L * t_bg + L_cap;
+            }
+            else if (any(greaterThan(raw_lin, vec3(1.0e-6))))
+            {
+                L += raw_lin * mix(vec3(1.0), T_atmo, 0.70);
+            }
         }
+
+        // Fast 12-step volumetric clouds for live drifting cloud reflections in water/glass/armor
+        // (optically synchronized with lt2_sky_clouds.comp: silver/gold rims + biome ground bounce)
+        if ((atmo.enabled_flags & SKY_ATMO_FLAG_CLOUDS) != 0u && dir.z > 0.012)
+        {
+            vec4 cloud = sky_atmo_eval_clouds(dir, atmo, 12, 3);
+            L = L * clamp(cloud.a, 0.0, 1.0) + max(cloud.rgb, vec3(0.0));
+        }
+
+        L = clamp(L, vec3(0.0), vec3(64.0));
+        imageStore(lt2_float_out[LT2_IMAGE_SKY_MIP], p, vec4(L, 1.0));
     }
 
-    // Fast 12-step volumetric clouds for live drifting cloud reflections in water/glass/armor
-    if ((atmo.enabled_flags & SKY_ATMO_FLAG_CLOUDS) != 0u && dir.z > 0.015)
-    {
-        vec4 cloud = sky_atmo_eval_clouds(dir, atmo, 12, 3);
-        L = L * clamp(cloud.a, 0.0, 1.0) + max(cloud.rgb, vec3(0.0));
-    }
+    // Mirror exact 2x2 box-filtered 512x512 level-0 radiance into LT2_IMAGE_SKY top-left quadrant
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    s_env_rgb[ly * 8u + lx] = L;
+    barrier();
 
-    L = clamp(L, vec3(0.0), vec3(64.0));
-    imageStore(lt2_float_out[LT2_IMAGE_SKY_MIP], p, vec4(L, 1.0));
-
-    // Mirror downsampled 512x512 level-0 radiance into LT2_IMAGE_SKY top-left quadrant
-    if ((own.flags.x & 2u) != 0u && (p.x & 1) == 0 && (p.y & 1) == 0)
+    if ((own.flags.x & 2u) != 0u && in_bounds && (lx & 1u) == 0u && (ly & 1u) == 0u)
     {
         ivec2 sp = p >> 1;
         if (sp.x < SKY_SIZE && sp.y < SKY_SIZE)
-            imageStore(lt2_float_out[LT2_IMAGE_SKY], sp, vec4(L, sky_luminance(L)));
+        {
+            uint i00 = ly * 8u + lx;
+            vec3 L_avg = 0.25 * (s_env_rgb[i00] + s_env_rgb[i00 + 1u] +
+                s_env_rgb[i00 + 8u] + s_env_rgb[i00 + 9u]);
+            imageStore(lt2_float_out[LT2_IMAGE_SKY], sp, vec4(L_avg, sky_luminance(L_avg)));
+        }
     }
 }

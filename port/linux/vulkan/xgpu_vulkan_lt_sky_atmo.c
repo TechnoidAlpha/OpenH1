@@ -25,6 +25,9 @@ Pipeline per frame when active:
 #include "xgpu_vulkan_lt_sky_atmo.h"
 #include "xgpu_vulkan_lt.h"
 #include "xgpu_vulkan_lt2.h"
+#include "xgpu_vulkan_lt2_materials.h"
+#include "xgpu_vulkan_scenery.h"
+#include "xgpu_vulkan_terrain.h"
 #include "host.h"
 #include <math.h>
 #include <stdlib.h>
@@ -60,6 +63,9 @@ static struct
 	uint64_t frame_counter;
 	int env_tables_valid;
 	int logged;
+	uint32_t biome_gen;
+	uint32_t biome_cached;
+	uint32_t resolved_biome;
 
 	struct xgpu_vulkan_buffer *buf;
 	struct xgpu_vulkan_image *transmittance;
@@ -112,10 +118,144 @@ static void sky_atmo_reset_gpu(void)
 	atmo.env_sky_gen = 0;
 }
 
+static float sky_atmo_clampf(float v, float lo, float hi)
+{
+	return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static float sky_atmo_lerpf(float a, float b, float t)
+{
+	return a + (b - a) * t;
+}
+
+static uint32_t sky_atmo_detect_terrain_biome(void)
+{
+	uint32_t biome = UINT32_MAX;
+	uint32_t gen;
+
+	if (xgpu_vulkan_terrain_clutter_ready(&biome))
+		return biome;
+	gen = xgpu_vulkan_lt2_materials_scenery_gen();
+	if (gen != 0u && gen == atmo.biome_gen)
+		return atmo.biome_cached;
+	if (gen != 0u)
+	{
+		const char *names[XGPU_WORLD_RT_MATERIALS];
+		uint32_t m;
+
+		for (m = 0u; m < XGPU_WORLD_RT_MATERIALS; m++)
+			names[m] = xgpu_vulkan_lt2_material_name(m);
+		biome = xgpu_vulkan_scenery_detect_map_biome(names, XGPU_WORLD_RT_MATERIALS);
+		atmo.biome_gen = gen;
+		atmo.biome_cached = biome;
+	}
+	return biome;
+}
+
+static const char *sky_atmo_biome_name(uint32_t biome)
+{
+	switch (biome)
+	{
+	case XGPU_SKY_ATMO_BIOME_COASTAL:   return "coastal";
+	case XGPU_SKY_ATMO_BIOME_WOODLAND:  return "woodland";
+	case XGPU_SKY_ATMO_BIOME_ARID:      return "arid";
+	case XGPU_SKY_ATMO_BIOME_ARCTIC:    return "arctic";
+	case XGPU_SKY_ATMO_BIOME_SWAMP:     return "swamp";
+	case XGPU_SKY_ATMO_BIOME_VOLCANIC:  return "volcanic";
+	default:                            return "temperate";
+	}
+}
+
+/* Combine Halo's active 'sky ' tag archetype/flags with the host's terrain biome detector
+   so coastal islands (b30) and woodland valleys (a30) get distinct optical profiles while
+   retail dark/night/swamp sky identities (a50, c10, c20, b40 night) stay 100% preserved. */
+static uint32_t sky_atmo_resolve_biome(const struct xgpu_world_rt_sky_atmo *raw, uint32_t terrain_biome)
+{
+	uint32_t arch = (raw->enabled_flags >> 8u) & 15u;
+	int overcast = (raw->enabled_flags & XGPU_WORLD_RT_SKY_ATMO_FLAG_OVERCAST) != 0u;
+
+	if (arch == 5u || overcast)
+		return XGPU_SKY_ATMO_BIOME_SWAMP;
+	if (terrain_biome == XGPU_SCENERY_ROCK_VOLCANIC)
+		return XGPU_SKY_ATMO_BIOME_VOLCANIC;
+	if (terrain_biome == XGPU_SCENERY_ROCK_SNOW || arch == 4u)
+		return XGPU_SKY_ATMO_BIOME_ARCTIC;
+	if (terrain_biome == XGPU_SCENERY_ROCK_BEACH)
+		return XGPU_SKY_ATMO_BIOME_COASTAL;
+	if (terrain_biome == XGPU_SCENERY_ROCK_DESERT || arch == 2u)
+		return XGPU_SKY_ATMO_BIOME_ARID;
+	if (terrain_biome == XGPU_SCENERY_ROCK_FOREST || arch == 1u)
+		return XGPU_SKY_ATMO_BIOME_WOODLAND;
+	return XGPU_SKY_ATMO_BIOME_TEMPERATE;
+}
+
+static void sky_atmo_apply_biome_profile(const struct xgpu_world_rt_sky_atmo *raw, uint32_t biome,
+	struct xgpu_world_rt_sky_atmo *out)
+{
+	float fog_d = sky_atmo_clampf(raw->fog_density, 0.0f, 1.0f);
+	float day_w = sky_atmo_clampf(1.0f - (raw->night_factor - 0.12f) / 0.60f, 0.0f, 1.0f);
+
+	*out = *raw;
+	out->enabled_flags = (raw->enabled_flags & ~(XGPU_SKY_ATMO_BIOME_MASK << XGPU_SKY_ATMO_BIOME_SHIFT)) |
+		((biome & XGPU_SKY_ATMO_BIOME_MASK) << XGPU_SKY_ATMO_BIOME_SHIFT);
+
+	switch (biome)
+	{
+	case XGPU_SKY_ATMO_BIOME_ARCTIC:
+		/* Crisp, clear high-altitude Rayleigh zenith + clean icy forward-scatter solar aureole.
+		   Nighttime snow maps (b40/c40 night) stay smoothly anchored to their deep indigo sky. */
+		out->rayleigh_scale = sky_atmo_lerpf(1.08f, 1.34f, day_w);
+		out->mie_scale = sky_atmo_lerpf(0.76f, sky_atmo_clampf(0.56f + 0.44f * fog_d, 0.54f, 1.15f), day_w);
+		out->ozone_scale = 1.54f;
+		out->mie_g = sky_atmo_lerpf(0.76f, 0.84f, day_w);
+		break;
+	case XGPU_SKY_ATMO_BIOME_ARID:
+		/* Warm sunlit dust aerosol + broad golden horizon scatter by day (bloodgulch);
+		   smoothly neutralizes at night (a50) so starlit twilight indigo stays untouched. */
+		out->rayleigh_scale = sky_atmo_lerpf(raw->rayleigh_scale, 1.24f, day_w);
+		out->mie_scale = sky_atmo_lerpf(raw->mie_scale, sky_atmo_clampf(1.02f + 0.82f * fog_d, 0.94f, 1.95f), day_w);
+		out->ozone_scale = sky_atmo_lerpf(raw->ozone_scale, 1.38f, day_w);
+		out->mie_g = sky_atmo_lerpf(raw->mie_g, 0.74f, day_w);
+		break;
+	case XGPU_SKY_ATMO_BIOME_COASTAL:
+		/* Deep Pacific Rayleigh zenith + luminous stratified marine-layer sea-mist at horizon (b30). */
+		out->rayleigh_scale = sky_atmo_lerpf(1.12f, 1.36f, day_w);
+		out->mie_scale = sky_atmo_lerpf(0.88f, sky_atmo_clampf(0.96f + 0.80f * fog_d, 0.92f, 1.80f), day_w);
+		out->ozone_scale = 1.46f;
+		out->mie_g = sky_atmo_lerpf(0.76f, 0.81f, day_w);
+		break;
+	case XGPU_SKY_ATMO_BIOME_WOODLAND:
+		/* Crisp temperate Rayleigh zenith + soft humid valley mist (a30, timberland, beavercreek). */
+		out->rayleigh_scale = sky_atmo_lerpf(1.10f, 1.30f, day_w);
+		out->mie_scale = sky_atmo_lerpf(0.84f, sky_atmo_clampf(0.78f + 0.72f * fog_d, 0.74f, 1.60f), day_w);
+		out->ozone_scale = 1.42f;
+		out->mie_g = sky_atmo_lerpf(0.74f, 0.78f, day_w);
+		break;
+	case XGPU_SKY_ATMO_BIOME_SWAMP:
+		/* Respect dark spooky overcast swamp mist (c10, c20) with broad soft fog phase. */
+		out->rayleigh_scale = 0.82f;
+		out->mie_scale = raw->mie_scale > 2.20f ? raw->mie_scale : 2.25f;
+		out->ozone_scale = 1.12f;
+		out->mie_g = 0.66f;
+		break;
+	case XGPU_SKY_ATMO_BIOME_VOLCANIC:
+		/* Respect dark smoky volcanic sky (d20) with warm-ash horizon scattering cohesion. */
+		out->rayleigh_scale = 0.94f;
+		out->mie_scale = sky_atmo_clampf(1.50f + 0.80f * fog_d, 1.40f, 2.35f);
+		out->ozone_scale = 1.24f;
+		out->mie_g = 0.70f;
+		break;
+	default:
+		break;
+	}
+}
+
 static int sky_atmo_medium_changed(const struct xgpu_world_rt_sky_atmo *a,
 	const struct xgpu_world_rt_sky_atmo *b)
 {
 	return a->sky_gen != b->sky_gen ||
+		((a->enabled_flags ^ b->enabled_flags) & 0xFF00u) != 0u ||
+		fabsf(a->night_factor - b->night_factor) > 1.0e-3f ||
 		fabsf(a->rayleigh_scale - b->rayleigh_scale) > 1.0e-4f ||
 		fabsf(a->mie_scale - b->mie_scale) > 1.0e-4f ||
 		fabsf(a->ozone_scale - b->ozone_scale) > 1.0e-4f;
@@ -156,14 +296,14 @@ void xgpu_vulkan_lt_sky_atmo_set(const struct xgpu_world_rt_sky_atmo *params)
 		atmo.logged = 0;
 		return;
 	}
-	if (!atmo.active || sky_atmo_medium_changed(params, &atmo.baked_params))
+	if (!atmo.active || sky_atmo_medium_changed(params, &atmo.params))
 	{
 		atmo.lut_valid = 0;
 		atmo.view_valid = 0;
 		atmo.env_tables_valid = 0;
 		atmo.clouds_hist_valid = 0;
 	}
-	else if (sky_atmo_view_changed(params, &atmo.baked_params))
+	else if (sky_atmo_view_changed(params, &atmo.params))
 	{
 		atmo.view_valid = 0;
 		atmo.env_tables_valid = 0;
@@ -192,6 +332,11 @@ float xgpu_vulkan_lt_sky_atmo_night_factor(void)
 	return xgpu_vulkan_lt_sky_atmo_active() ? atmo.params.night_factor : 1.0f;
 }
 
+uint32_t xgpu_vulkan_lt_sky_atmo_biome(void)
+{
+	return xgpu_vulkan_lt_sky_atmo_active() ? atmo.resolved_biome : XGPU_SKY_ATMO_BIOME_TEMPERATE;
+}
+
 void xgpu_vulkan_lt_sky_atmo_set_layers(struct xgpu_vulkan_image *celestial,
 	struct xgpu_vulkan_image *scenery, int has_celestial, int has_scenery)
 {
@@ -216,7 +361,9 @@ void xgpu_vulkan_lt_sky_atmo_prepare_luts(struct xgpu_vulkan_lt2_frame *frame)
 {
 	unsigned gen = xgpu_vulkan_lt_kernels_generation();
 	unsigned reloads = xgpu_vulkan_lt_shaders_reloads();
+	struct xgpu_world_rt_sky_atmo refined;
 	struct xgpu_world_rt_sky_atmo uploaded;
+	uint32_t terrain_biome, resolved_biome;
 	int need_lut, need_view, need_env, need_tables;
 	uint64_t cap_gen;
 
@@ -261,8 +408,20 @@ void xgpu_vulkan_lt_sky_atmo_prepare_luts(struct xgpu_vulkan_lt2_frame *frame)
 		return;
 	}
 
-	/* Upload smooth monotonic display-rate time for zero-stutter cloud drift */
-	uploaded = atmo.params;
+	/* Refine optical parameters with host-resolved outdoor biome (zero steady-state cost)
+	   and upload smooth monotonic display-rate time for zero-stutter cloud drift. */
+	terrain_biome = sky_atmo_detect_terrain_biome();
+	resolved_biome = sky_atmo_resolve_biome(&atmo.params, terrain_biome);
+	if (atmo.resolved_biome != resolved_biome)
+	{
+		atmo.resolved_biome = resolved_biome;
+		host_logf(HOST_LOG_INFO, "vulkan: physical sky biome profile -> %s (arch=%u night=%.2f)",
+			sky_atmo_biome_name(resolved_biome), (unsigned)((atmo.params.enabled_flags >> 8u) & 15u),
+			atmo.params.night_factor);
+	}
+	sky_atmo_apply_biome_profile(&atmo.params, resolved_biome, &refined);
+
+	uploaded = refined;
 	uploaded.time_sec = frame->seconds;
 	if (!xgpu_vulkan_lt2_buffer_write(frame, atmo.buf, 0, &uploaded, (uint32_t)sizeof(uploaded)))
 	{
@@ -288,8 +447,10 @@ void xgpu_vulkan_lt_sky_atmo_prepare_luts(struct xgpu_vulkan_lt2_frame *frame)
 			atmo.cloud_noise_valid = 1;
 	}
 
-	need_lut = !atmo.lut_valid || sky_atmo_medium_changed(&atmo.params, &atmo.baked_params);
-	need_view = need_lut || !atmo.view_valid || sky_atmo_view_changed(&atmo.params, &atmo.baked_params);
+	need_lut = !atmo.lut_valid || sky_atmo_medium_changed(&refined, &atmo.baked_params);
+	need_view = need_lut || !atmo.view_valid || sky_atmo_view_changed(&refined, &atmo.baked_params);
+	if (need_view)
+		atmo.clouds_hist_valid = 0;
 
 	if (need_lut)
 	{
@@ -311,7 +472,7 @@ void xgpu_vulkan_lt_sky_atmo_prepare_luts(struct xgpu_vulkan_lt2_frame *frame)
 		if (xgpu_vulkan_lt2_dispatch(frame, "lt2_sky_atmo_view.comp", v_groups, NULL, 0, &w_view, 1))
 		{
 			atmo.view_valid = 1;
-			atmo.baked_params = atmo.params;
+			atmo.baked_params = refined;
 		}
 	}
 
@@ -470,4 +631,7 @@ void xgpu_vulkan_lt_sky_atmo_shutdown(void)
 	atmo.has_celestial = 0;
 	atmo.has_scenery = 0;
 	atmo.logged = 0;
+	atmo.biome_gen = 0u;
+	atmo.biome_cached = UINT32_MAX;
+	atmo.resolved_biome = XGPU_SKY_ATMO_BIOME_TEMPERATE;
 }
