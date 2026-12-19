@@ -732,7 +732,7 @@ static void glassed_map_ring(
 	pixel32 color)
 {
 	real scale = view->layout.scale;
-	real longest = MAX(sqrtf(0.4f * radius), 2.0f);
+	real longest = MAX(sqrtf(radius), 2.0f);
 	real cosine, sine, way_x = 1.0f, way_y = 0.0f;
 	real from_x = 0.0f, from_y = 0.0f, to_x = 0.0f, to_y = 0.0f;
 	real run = -1.0f; /* the piece's length so far, under 0 for none begun */

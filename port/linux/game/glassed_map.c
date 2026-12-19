@@ -125,6 +125,8 @@ a major one every 15, the first of each GLASSED_MAP_CONTOUR_OFFSET up */
 #define GLASSED_MAP_WASH_ALPHA 60.0f
 #define GLASSED_MAP_WASH_EVERY 1000
 #define GLASSED_MAP_WASH_TEXTURE 512
+/* (so many of its rows a frame) */
+#define GLASSED_MAP_WASH_ROWS 36
 
 /* (bitmaps.c's: 32-bit colour with alpha) */
 #define GLASSED_MAP_BITMAP_A8R8G8B8 11
@@ -178,12 +180,16 @@ static struct
 	short shade_row;
 	real height_top; /* (the height the fill is brightest at) */
 	short grey_low, grey_high; /* the picture's darkest and lightest on the land */
-	/* the textures: the island's, and the glassed ground's, made at wash_at
-	(milliseconds; made once, wash_made) */
+	/* the textures: the island's, and the glassed ground's: begun at wash_at
+	(milliseconds), its next row (none being made, 0), and the fire it is
+	made for (its texels); made once, wash_made */
 	struct bitmap_data *island;
 	struct bitmap_data *wash;
 	boolean wash_made;
 	unsigned long wash_at;
+	short wash_row;
+	boolean wash_everything;
+	real wash_x, wash_y, wash_reach;
 } glassed_map;
 
 /* (kept from match to match, made at a Glassed game's first: the picture's
@@ -737,44 +743,55 @@ struct bitmap_data *glassed_map_wash(
 {
 	pixel32 *texels;
 	real scale = (real)GLASSED_MAP_WASH_TEXTURE / (real)GLASSED_MAP_TEXTURE * glassed_map.box.texels_per_unit;
-	real center_x = across * glassed_map.box.width * scale;
-	real center_y = down * glassed_map.box.height * scale;
-	real reach = radius * scale;
 	short half_x = (short)((glassed_map.box.texels_x + 1) / 2);
 	short half_y = (short)((glassed_map.box.texels_y + 1) / 2);
 	unsigned long now = system_milliseconds();
-	short x, y;
+	short x, y, end;
 
 	if (glassed_map.stage != _glassed_map_ready)
 		return NULL;
-	if (glassed_map.wash_made && now - glassed_map.wash_at < GLASSED_MAP_WASH_EVERY)
-		return glassed_map.wash;
-	texels = (pixel32 *)glassed_map.wash->base_address;
-	for (y = 0; y < half_y; y++)
+	if (!glassed_map.wash_row)
 	{
-		real from_y = (real)y + 0.5f - center_y;
+		if (glassed_map.wash_made && now - glassed_map.wash_at < GLASSED_MAP_WASH_EVERY)
+			return glassed_map.wash;
+		glassed_map.wash_at = now;
+		glassed_map.wash_everything = everything;
+		glassed_map.wash_x = across * glassed_map.box.width * scale;
+		glassed_map.wash_y = down * glassed_map.box.height * scale;
+		glassed_map.wash_reach = radius * scale;
+	}
+	texels = (pixel32 *)glassed_map.wash->base_address;
+	end = (short)MIN(glassed_map.wash_row + GLASSED_MAP_WASH_ROWS, half_y);
+	for (y = glassed_map.wash_row; y < end; y++)
+	{
+		real from_y = (real)y + 0.5f - glassed_map.wash_y;
 
 		for (x = 0; x < half_x; x++)
 		{
 			unsigned char land = glassed_map_land[y * GLASSED_MAP_HALF + x];
-			real from_x = (real)x + 0.5f - center_x;
+			real from_x = (real)x + 0.5f - glassed_map.wash_x;
 			real glassed = 0.0f;
 
-			if (land && everything)
+			if (land && glassed_map.wash_everything)
 				glassed = 1.0f;
 			else if (land)
 			{
-				glassed = reach - sqrtf(from_x * from_x + from_y * from_y) + 0.5f;
+				glassed = glassed_map.wash_reach - sqrtf(from_x * from_x + from_y * from_y) + 0.5f;
 				glassed = PIN(glassed, 0.0f, 1.0f);
 			}
 			texels[y * GLASSED_MAP_WASH_TEXTURE + x] =
 				((pixel32)(glassed * (real)land / 255.0f * GLASSED_MAP_WASH_ALPHA + 0.5f) << 24) | GLASSED_MAP_WASH_RED;
 		}
 	}
-	bitmap_rebuild(glassed_map.wash);
-	glassed_map.wash_made = TRUE;
-	glassed_map.wash_at = now;
-	return glassed_map.wash;
+	glassed_map.wash_row = end;
+	if (end >= half_y)
+	{
+		bitmap_rebuild(glassed_map.wash);
+		glassed_map.wash_made = TRUE;
+		glassed_map.wash_row = 0;
+	}
+	/* (the last one, until this one is whole) */
+	return glassed_map.wash_made ? glassed_map.wash : NULL;
 }
 
 /* ---------- the picture from above */

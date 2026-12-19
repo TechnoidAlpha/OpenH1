@@ -48,13 +48,16 @@ NEGATIVE_CONTROLS = {
     "contour-unused": (("minor = glassed_map_contour(height, slope, GLASSED_MAP_MINOR,", "minor = 0.0f * glassed_map_contour("
                         "height, slope, GLASSED_MAP_MINOR,"), "contours", "no minor line at"),
     # the red ahead of the fire
-    "wash-outside": (("glassed = reach - sqrtf(", "glassed = -reach + sqrtf("), "wash", "not red"),
+    "wash-outside": (("glassed = glassed_map.wash_reach - sqrtf(", "glassed = -glassed_map.wash_reach + sqrtf("), "wash", "not red"),
     # the red made once and never again
     "wash-once": (("if (glassed_map.wash_made && now - glassed_map.wash_at < GLASSED_MAP_WASH_EVERY)",
                    "if (glassed_map.wash_made)"), "wash", "not made again after a second"),
     # the red made every frame
     "wash-always": (("if (glassed_map.wash_made && now - glassed_map.wash_at < GLASSED_MAP_WASH_EVERY)", "if (0)"), "wash",
                     "made again within the second"),
+    # the red all made in one frame
+    "wash-hitch": (("#define GLASSED_MAP_WASH_ROWS 36", "#define GLASSED_MAP_WASH_ROWS 1000"), "wash",
+                   "the red made in one frame"),
     # the lines drawn through the markers
     "ring-gaps": (("if (dx * dx + dy * dy < view->gap_radius[index] * view->gap_radius[index])\n\t\t\treturn FALSE;",
                    ";"), "ring", "a piece through a marker"),

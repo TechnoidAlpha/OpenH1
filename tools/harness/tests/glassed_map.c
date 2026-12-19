@@ -197,6 +197,16 @@ static void fake_map(void)
 	fake_milliseconds = 5000;
 }
 
+/* the red asked for in so many frames */
+static struct bitmap_data *fake_wash_frames(short count, boolean everything, real radius)
+{
+	struct bitmap_data *wash = NULL;
+
+	while (count-- > 0)
+		wash = glassed_map_wash(everything, 0.0f, 0.5f, radius);
+	return wash;
+}
+
 /* the view the screen is drawn in, as glassed_map_draw makes it */
 static void fake_view(struct glassed_map_view *view, real width, real height)
 {
@@ -378,23 +388,24 @@ int main(int argc, char **argv)
 		box = &glassed_map.box;
 		y = (short)(0.5f * box->texels_y / 2.0f);
 #define WASH(world) (fake_wash[(long)y * GLASSED_MAP_WASH_TEXTURE + (short)((world) * box->texels_per_unit / 2.0f)] >> 24)
-		CHECK(glassed_map_wash(FALSE, 0.0f, 0.5f, 60.0f) == &fake_wash_bitmap && fake_rebuilt == 1, "no red made");
+		CHECK(!fake_wash_frames(1, FALSE, 60.0f) && !fake_rebuilt, "the red made in one frame");
+		CHECK(fake_wash_frames(19, FALSE, 60.0f) == &fake_wash_bitmap && fake_rebuilt == 1, "no red made");
 		CHECK(WASH(58.0f) == 60, "ground 2 inside the fire not red: %u", (unsigned)WASH(58.0f));
 		CHECK(WASH(62.0f) == 0, "ground 2 ahead of the fire red: %u", (unsigned)WASH(62.0f));
 		/* made again once a second, no sooner */
 		fake_milliseconds += 999;
-		glassed_map_wash(FALSE, 0.0f, 0.5f, 80.0f);
+		fake_wash_frames(20, FALSE, 80.0f);
 		CHECK(fake_rebuilt == 1 && WASH(70.0f) == 0, "made again within the second");
 		fake_milliseconds += 1;
-		glassed_map_wash(FALSE, 0.0f, 0.5f, 80.0f);
+		fake_wash_frames(20, FALSE, 80.0f);
 		CHECK(fake_rebuilt == 2 && WASH(70.0f) == 60, "not made again after a second");
 		fake_milliseconds += 1000;
-		glassed_map_wash(TRUE, 0.0f, 0.5f, 0.0f);
+		fake_wash_frames(20, TRUE, 0.0f);
 		CHECK(WASH(180.0f) == 60, "everything glassed, and not all red");
 		/* (the sea is never red) */
 		memset(fake_land, 0, sizeof(fake_land));
 		fake_milliseconds += 1000;
-		glassed_map_wash(TRUE, 0.0f, 0.5f, 0.0f);
+		fake_wash_frames(20, TRUE, 0.0f);
 		CHECK(WASH(180.0f) == 0, "the sea red");
 		return 0;
 	}
