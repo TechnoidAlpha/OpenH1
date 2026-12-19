@@ -775,6 +775,34 @@ int main(int argc, char **argv)
 		CHECK(glassed_screen_squad_others(player(4), others, 4) == 0, "Royale tagged by Glassed's rule");
 		return 0;
 	}
+	CASE("squad-shown")
+	{
+		/* the squad's tags and map markers (glassed_screen_squad_shown) for
+		a viewer in the fight or watching; never one in the gulag, out or
+		not in the game, as a late joiner in a leaver's slot (that squad's,
+		out) */
+		static struct { short state; boolean shown; char const *name; } const states[] =
+		{
+			{ ROYALE_PLAYER_IN_PELICAN, TRUE, "riding" }, { ROYALE_PLAYER_FALLING, TRUE, "falling" },
+			{ ROYALE_PLAYER_ALIVE, TRUE, "alive" }, { ROYALE_PLAYER_DOWNED, TRUE, "downed" },
+			{ ROYALE_PLAYER_SPECTATING, TRUE, "watching" }, { ROYALE_PLAYER_GULAG, FALSE, "in the gulag" },
+			{ ROYALE_PLAYER_ELIMINATED, FALSE, "out (a late joiner in a leaver's slot)" },
+			{ ROYALE_PLAYER_NONE, FALSE, "not in the game" }
+		};
+		long others[4];
+		short index;
+
+		for (index = 0; index < (short)NUMBEROF(states); index++)
+		{
+			fake_game(TRUE, TRUE, FALSE);
+			fake_state[4] = states[index].state;
+			CHECK((glassed_screen_squad_others(player(4), others, 4) == 1) == states[index].shown,
+				"a viewer %s %s the squad's tags", states[index].name, states[index].shown ? "not shown" : "shown");
+			CHECK(glassed_screen_squad_shown(states[index].state) == states[index].shown,
+				"a viewer %s %s the squad on the map", states[index].name, states[index].shown ? "not shown" : "shown");
+		}
+		return 0;
+	}
 	CASE("squadmate")
 	{
 		/* a ping's object is a squadmate's (glassed_screen_ping_squadmate):

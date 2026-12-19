@@ -4,7 +4,9 @@ The map model (glassed_screen_model_build): for a local player's view, the
 markers a map would draw, in map coordinates over Glassed's land box (the
 island file's land_minimum and land_maximum, else the play bounds): the
 viewer and their facing; every other member of their squad with a living
-unit (any squad's size, by royale_squad_member); the fire's ring point and
+unit (any squad's size, by royale_squad_member; for a viewer in the fight
+or watching, never one in the gulag, out or not in the game:
+glassed_screen_squad_shown); the fire's ring point and
 its reach now and at its target (a ring's alone; its sweep done, all of
 the land); each beacon, whether the fire took it, whether a call is held
 at it, and whether the viewer's squad's call is spent; the gulag's centre
@@ -26,7 +28,9 @@ fighter, a spectator or one out (they see the crate fall in the view they
 watch, and no line). The words are glassed_screen_pod_words' alone.
 
 The squad's tags (royale_hud.c, Glassed's): every member but the viewer.
-With squads of two that is the one squadmate Royale tags.
+With squads of two that is the one squadmate Royale tags. For a viewer in
+the fight or watching (a dead mate keeps them); none for one out or not in
+the game, as a late joiner in a leaver's slot (that squad's, out).
 
 Pings (network_markers.c, Glassed's): a game with no teams has none, but a
 Glassed game's are played, each seen by the pinger's squad alone, and by no
@@ -414,6 +418,15 @@ static boolean glassed_screen_in_fight(
 		state == ROYALE_PLAYER_DOWNED;
 }
 
+/* a viewer in this state is shown the squad (its tags, its map markers): one
+in the fight, or one watching (a dead mate keeps them); never one out or
+not in the game (a late joiner in a leaver's slot is that squad's, out) */
+static boolean glassed_screen_squad_shown(
+	short viewer_state)
+{
+	return glassed_screen_in_fight(viewer_state) || viewer_state == ROYALE_PLAYER_SPECTATING;
+}
+
 boolean glassed_screen_ping_seen(
 	boolean same_player,
 	short pinger_squad,
@@ -565,7 +578,8 @@ boolean glassed_screen_model_build(
 		input.viewer_facing = atan2f(looking.j, looking.i);
 	}
 	squad = royale_squad_of(viewer);
-	member_count = glassed_screen_squad_members(squad, members);
+	member_count = glassed_screen_squad_shown((short)royale_player_state(viewer)) ?
+		glassed_screen_squad_members(squad, members) : 0;
 	for (index = 0; index < member_count; index++)
 	{
 		long member = members[index];
@@ -657,7 +671,7 @@ short glassed_screen_squad_others(
 	short index;
 	short seat;
 
-	if (squad == NONE)
+	if (squad == NONE || !glassed_screen_squad_shown((short)royale_player_state(viewer_player_index)))
 		return 0;
 	member_count = glassed_screen_squad_members(squad, members);
 	for (seat = 0; seat < member_count; seat++)

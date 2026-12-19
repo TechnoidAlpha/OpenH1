@@ -238,7 +238,8 @@ boolean glassed_screen_pod_arrow_shown(short local_player_index, short pod, real
 others; how many */
 short glassed_screen_tag_slots(long viewer_slot, long const *members, short member_count, long *others);
 /* the players of the viewer's squad but the viewer (player indices), how
-many; 0 outside a Glassed game */
+many; 0 outside a Glassed game, and for a viewer neither in the fight nor
+watching (in the gulag, out or not in the game) */
 short glassed_screen_squad_others(long viewer_player_index, long *others, short maximum);
 
 /* ---------- pings */

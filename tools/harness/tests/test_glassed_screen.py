@@ -15,8 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, constant, enum_with, function, mutated, read, run, structure  # noqa: E402
 
 CASES = ["map", "fire", "pod-state", "model", "callout-host", "callout-client", "callout-late", "pod-falls", "arrow",
-         "told", "words", "way", "tags", "squad-others", "squadmate", "enemy", "pings-gate", "pings-sees",
-         "pings-late"]
+         "told", "words", "way", "tags", "squad-others", "squad-shown", "squadmate", "enemy", "pings-gate",
+         "pings-sees", "pings-late"]
 
 # a fault, the case that must catch it, and the check's message it must fail at
 NEGATIVE_CONTROLS = {
@@ -126,6 +126,17 @@ NEGATIVE_CONTROLS = {
                           "return state == ROYALE_PLAYER_GULAG || state == ROYALE_PLAYER_SPECTATING || "
                           "state == ROYALE_PLAYER_ELIMINATED;"), "pings-gate",
                          "a Glassed player not in the game's D-pad taken for pings"),
+    # the squad's tags for a viewer out (a late joiner in a leaver's slot)
+    "tags-for-out": (("|| viewer_state == ROYALE_PLAYER_SPECTATING;",
+                      "|| viewer_state == ROYALE_PLAYER_SPECTATING || viewer_state == ROYALE_PLAYER_ELIMINATED;"),
+                     "squad-shown", "a viewer out (a late joiner in a leaver's slot) shown the squad's tags"),
+    # a dead mate watching loses the squad's tags
+    "tags-no-watcher": ((" || viewer_state == ROYALE_PLAYER_SPECTATING;", ";"), "squad-shown",
+                        "a viewer watching not shown the squad's tags"),
+    # the HUD's list of the squad made for any viewer
+    "tags-rule-skipped": (("if (squad == NONE || !glassed_screen_squad_shown((short)royale_player_state("
+                           "viewer_player_index)))", "if (squad == NONE)"), "squad-shown",
+                          "a viewer in the gulag shown the squad's tags"),
     # a downed mate taken for one out of the fight
     "in-fight-no-downed": ((" ||\n\t\tstate == ROYALE_PLAYER_DOWNED;", ";"), "pings-late", "a downed mate"),
     # a ping let through in Royale
@@ -166,7 +177,8 @@ def generated(fault=None):
         function(screen, "glassed_screen_pod_arrow"), function(screen, "glassed_screen_pod_told"),
         function(screen, "glassed_screen_pod_word"), function(screen, "glassed_screen_way"),
         function(screen, "glassed_screen_tag_slots"),
-        function(screen, "glassed_screen_in_fight"), function(screen, "glassed_screen_ping_seen"),
+        function(screen, "glassed_screen_in_fight"), function(screen, "glassed_screen_squad_shown"),
+        function(screen, "glassed_screen_ping_seen"),
         function(screen, "glassed_screen_on"),
         function(screen, "glassed_screen_slot"), function(screen, "glassed_screen_pings"),
         function(screen, "glassed_screen_ping_sees"), function(screen, "glassed_screen_ping_refused"),
