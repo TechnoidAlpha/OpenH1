@@ -123,6 +123,29 @@ static void glassed_map_screen(struct glassed_map_view *view, struct glassed_scr
 	fake_map_alpha = view->alpha;
 }
 
+/* ---------- the markers drawn */
+enum { GLASSED_SCREEN_MARKER_YOU = 0, GLASSED_SCREEN_MARKER_SQUAD, GLASSED_SCREEN_MARKER_BEACON,
+	GLASSED_SCREEN_MARKER_GULAG, GLASSED_SCREEN_MARKER_POD, GLASSED_SCREEN_MARKER_HUNTERS };
+enum { GLASSED_SCREEN_SQUAD_DOWNED_BIT = 0 };
+enum { GLASSED_SCREEN_BEACON_TAKEN_BIT = 0, GLASSED_SCREEN_BEACON_CALLED_BIT };
+enum { GLASSED_SCREEN_GULAG_CLOSED_BIT = 0 };
+struct glassed_map_sprite { int unused; };
+struct glassed_screen_marker { short kind; real facing; short flags; };
+static struct glassed_map_sprite const glassed_map_arrow, glassed_map_beacon, glassed_map_skull, glassed_map_crown,
+	glassed_map_pod;
+static struct glassed_map_sprite const *fake_sprite;
+static real fake_turn;
+static pixel32 fake_color;
+static pixel32 glassed_map_color(struct glassed_map_view const *view, pixel32 color, real alpha) { return color; }
+static void glassed_map_triangle(struct glassed_map_view const *view, real x, real y, real size) { }
+static void glassed_map_sprite_draw(struct glassed_map_sprite const *sprite, real x, real y, real size, real turn,
+	pixel32 color)
+{
+	fake_sprite = sprite;
+	fake_turn = turn;
+	fake_color = color;
+}
+
 #include "generated.inc"
 
 static void fake_game(boolean glassed, short phase)
@@ -410,6 +433,86 @@ int main(int argc, char **argv)
 		glassed_map_ring(&view, center_x, center_y, radius, TRUE, 0);
 		dashed = fake_lines_length();
 		CHECK(dashed > 0.4f * whole && dashed < 0.7f * whole, "dashed, %.1f long of %.1f", dashed, whole);
+		return 0;
+	}
+	CASE("names")
+	{
+		/* a name moved clear of a standing marker, left where it is as the
+		marker goes by a little or leaves, and under a player's marker not
+		moved at all */
+		struct glassed_map_view view;
+		struct glassed_map_label *label = &view.labels[0];
+		real home_x = 400.0f, home_y = 200.0f, x, y;
+		short at = 0, then;
+
+		fake_map();
+		fake_view(&view, 853.0f, 480.0f);
+		x = home_x;
+		y = home_y;
+		at = glassed_map_name_place(&view, at, &x, &y, 40.0f, 8.0f);
+		CHECK(at == 0 && x == home_x && y == home_y, "a name with nothing about it moved");
+		glassed_map_label_add(&view, home_x - 10.0f, home_y - 8.0f, home_x + 10.0f, home_y + 8.0f, FALSE);
+		at = glassed_map_name_place(&view, at, &x, &y, 40.0f, 8.0f);
+		CHECK(glassed_map_name_room(&view, x, y, 40.0f, 8.0f, FALSE) >= 3.0f, "a name left on a standing marker");
+		CHECK(fabsf(x - home_x) < 30.0f && fabsf(y - home_y) < 30.0f, "a name moved %.1f %.1f away", x - home_x, y - home_y);
+		then = at;
+		label->y0 -= 2.0f;
+		label->y1 += 2.0f;
+		x = home_x;
+		y = home_y;
+		at = glassed_map_name_place(&view, at, &x, &y, 40.0f, 8.0f);
+		CHECK(at == then, "a name moved again before it was touched");
+		view.label_count = 0;
+		x = home_x;
+		y = home_y;
+		at = glassed_map_name_place(&view, at, &x, &y, 40.0f, 8.0f);
+		CHECK(at == then, "a name moved back as the marker left");
+		glassed_map_label_add(&view, x - 10.0f, y - 8.0f, x + 10.0f, y + 8.0f, TRUE);
+		x = home_x;
+		y = home_y;
+		at = glassed_map_name_place(&view, at, &x, &y, 40.0f, 8.0f);
+		CHECK(at == then, "a name moved for a player passing");
+		CHECK(glassed_map_name_room(&view, x, y, 40.0f, 8.0f, TRUE) < 0.0f, "the player passing over it not seen");
+		/* (by the map's edge: never off it) */
+		view.label_count = 0;
+		x = view.layout.map_x0 + 41.0f;
+		y = view.layout.map_y0 + 9.0f;
+		glassed_map_label_add(&view, x - 10.0f, y - 8.0f, x + 10.0f, y + 8.0f, FALSE);
+		glassed_map_name_place(&view, 0, &x, &y, 40.0f, 8.0f);
+		CHECK(x - 40.0f >= view.layout.map_x0 && y - 8.0f >= view.layout.map_y0, "a name moved off the map");
+		return 0;
+	}
+	CASE("facing")
+	{
+		/* the viewer's arrow: the way its point goes (it points down with
+		no turn, and is turned clockwise) is the way the same step in the
+		world goes over the map, the north up */
+		short degrees;
+
+		fake_map();
+		for (degrees = 0; degrees < 360; degrees += 15)
+		{
+			struct glassed_map_view view;
+			struct glassed_screen_marker marker;
+			real from_x, from_y, to_x, to_y, facing = (real)degrees * 0.017453293f;
+
+			fake_view(&view, 853.0f, 480.0f);
+			memset(&marker, 0, sizeof(marker));
+			marker.kind = GLASSED_SCREEN_MARKER_YOU;
+			marker.facing = facing;
+			fake_sprite = NULL;
+			glassed_map_marker(&view, &marker, 100.0f, 100.0f);
+			CHECK(fake_sprite == &glassed_map_arrow, "the viewer's marker not the arrow");
+			glassed_map_world_point(&view, 0.0f, 0.0f, &from_x, &from_y);
+			glassed_map_world_point(&view, 10.0f * cosf(facing), 10.0f * sinf(facing), &to_x, &to_y);
+			to_x = (to_x - from_x) / (10.0f * view.layout.units_per_world);
+			to_y = (to_y - from_y) / (10.0f * view.layout.units_per_world);
+			CHECK(near_to(-sinf(fake_turn), to_x, 0.01f) && near_to(cosf(fake_turn), to_y, 0.01f),
+				"facing %d degrees the arrow points %.2f %.2f, the way is %.2f %.2f", degrees, -sinf(fake_turn),
+				cosf(fake_turn), to_x, to_y);
+			if (degrees == 90)
+				CHECK(to_y < -0.99f, "the north not up");
+		}
 		return 0;
 	}
 	CASE("layout")

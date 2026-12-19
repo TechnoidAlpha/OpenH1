@@ -12,7 +12,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run, structure  # noqa: E402
 
-CASES = ["box", "place", "off-map", "picture", "contours", "wash", "ring", "layout", "shown", "held-glassed", "held-royale",
+CASES = ["box", "place", "off-map", "picture", "contours", "wash", "ring", "names", "facing", "layout", "shown", "held-glassed", "held-royale",
          "held-results"]
 
 # a fault, the case that must catch it, and the check's message it must fail at
@@ -63,6 +63,20 @@ NEGATIVE_CONTROLS = {
                       "if (0)"), "ring", "a piece off the map"),
     # the next surge's line whole
     "ring-dashes": (("(!dashed ||\n\t\t\tfmodf(", "(1 ||\n\t\t\tfmodf("), "ring", "dashed,"),
+    # the names left under the markers
+    "name-under": ((">= (index < 0 ? 0.0f : GLASSED_MAP_NAME_ROOM * scale))", ">= -1000.0f)"), "names",
+                   "a name left on a standing marker"),
+    # a name back at its own place as soon as it may
+    "name-flickers": (("for (index = -1; index < (short)NUMBEROF(glassed_map_name_moves)",
+                       "for (index = 0; index < (short)NUMBEROF(glassed_map_name_moves)"), "names", "a name moved"),
+    # a name driven about by the players
+    "name-chased": (("if (label->moves == moves)", "if (1)"), "names", "a name moved for a player passing"),
+    # the viewer's arrow the wrong way about, north and south
+    "facing-mirrored": (("glassed_map_turn(cosf(marker->facing), -sinf(marker->facing))",
+                         "glassed_map_turn(cosf(marker->facing), sinf(marker->facing))"), "facing", "the arrow points"),
+    # ... and a quarter turn off
+    "facing-turned": (("return atan2f(down, across) - 0.5f * GLASSED_MAP_PI;", "return atan2f(down, across);"), "facing",
+                      "the arrow points"),
     # split screen given the whole panel
     "layout-no-compact": (("layout->compact = scale < GLASSED_MAP_COMPACT_UNDER;", "layout->compact = FALSE;"), "layout",
                           "compact"),
@@ -111,10 +125,11 @@ def generated(fault=None):
     screen = read(SCREEN)
     engine = read("source/game/game_engine.c")
     parts = [("structures.inc", "\n\n".join([
-        defines(header), defines(island), defines(read(SCREEN).replace("(GLASSED_SCREEN_MAXIMUM_MARKERS + 2)", "20")),
+        defines(header), defines(island), defines(read(SCREEN).replace("GLASSED_SCREEN_MAXIMUM_MARKERS", "18")),
         enum_with(read("port/linux/game/royale.h"), "ROYALE_PHASE_NONE = -1"),
         structure(header, "glassed_map_box"), structure(header, "glassed_map_layout"),
-        structure(screen, "glassed_map_view"),
+        structure(screen, "glassed_map_label"), structure(screen, "glassed_map_view"),
+        definition(screen, "static real const glassed_map_name_moves[][2] ="),
         enum_with(island, "_glassed_map_off,"), enum_with(island, "_glassed_map_shade_lines,"),
         definition(island, "static struct\n{\n\tshort stage;", "} glassed_map;"),
         definition(screen, "static struct\n{\n\tunsigned long frames;", "} glassed_map_held[MAXIMUM_LOCAL_PLAYERS];")])),
@@ -126,8 +141,9 @@ def generated(fault=None):
                 "glassed_map_shade_lines_row", "glassed_map_wash")),
             *(function(screen, name) for name in (
                 "glassed_map_shown", "glassed_map_layout_make", "glassed_map_world_point", "glassed_map_model_point",
-                "glassed_map_keep", "glassed_map_gap_add", "glassed_map_line_open", "glassed_map_ring", "glassed_map_draw",
-                "glassed_map_let_go")),
+                "glassed_map_keep", "glassed_map_gap_add", "glassed_map_label_add", "glassed_map_name_room",
+                "glassed_map_name_place", "glassed_map_turn", "glassed_map_marker", "glassed_map_line_open",
+                "glassed_map_ring", "glassed_map_draw", "glassed_map_let_go")),
             function(engine, "game_engine_post_rasterize_in_game")]))]
     # (the harness reads the sources with CRLF as LF)
     if fault:
@@ -168,11 +184,17 @@ CALLS = {
     "the markers are kept on the map": (SCREEN, "glassed_map_screen",
                                         "glassed_map_keep(view, &marker_x[index], &marker_y[index]);"),
     "the names are placed by the world": (SCREEN, "glassed_map_names", "glassed_map_world_point(view, name->x, name->y"),
+    "the names keep clear of the markers": (SCREEN, "glassed_map_names",
+                                            "*at = glassed_map_name_place(view, *at, &x, &y, half, tall);"),
+    "every marker takes its room": (SCREEN, "glassed_map_screen",
+                                    "glassed_map_marker_label(view, &model->markers[index], marker_x[index], marker_y[index]);"),
     "the red is refreshed": (SCREEN, "glassed_map_screen", "wash = glassed_map_wash("),
     "the fire's front is drawn": (SCREEN, "glassed_map_screen",
                                   "glassed_map_ring(view, ring_x, ring_y, model->radius * layout->units_per_world, FALSE,"),
     "the next surge is drawn": (SCREEN, "glassed_map_screen",
                                 "glassed_map_ring(view, ring_x, ring_y, model->target_radius * layout->units_per_world, TRUE,"),
+    "the HUD's own words give way to it": ("port/linux/game/royale_hud.c", "royale_hud_draw",
+                                           "if (royale_glassed() && game_engine_scoreboard_alpha(local_player_index) >= 0.5f)"),
     "the picture is drawn before a view": ("source/render/render.c", "render_frame",
                                            "glassed_map_view_begin(window->local_player_index, &map_window.render_camera)"),
     "its fog is cleared": ("source/render/render.c", "render_player_frame", "if (glassed_map_drawing())"),
