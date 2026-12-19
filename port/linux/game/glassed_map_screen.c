@@ -122,10 +122,14 @@ HUD's) */
 #define GLASSED_MAP_SAFE_MARGIN 3.0f
 /* (a sweep that ends here takes the last of the land) */
 #define GLASSED_MAP_LAST_TARGET 0.9999f
-/* it is looked for again every so many ticks, and what was found before is
-kept till another is nearer by so much (a part of the way, and world units):
-the way does not turn back and forth between two as near */
-#define GLASSED_MAP_REFUGE_TICKS 10
+/* it is looked for again once the player has gone so far (world units), and
+what is found then is the same place moved along with them if it is so close
+to the last (world units, and a part of the way); one farther from it is
+taken only when nearer by so much (a part of the way, and world units): the
+way does not turn back and forth between two as near */
+#define GLASSED_MAP_REFUGE_STEP 0.5f
+#define GLASSED_MAP_REFUGE_ALONG 0.05f
+#define GLASSED_MAP_REFUGE_ALONG_BY 1.0f
 #define GLASSED_MAP_REFUGE_NEARER 1.1f
 #define GLASSED_MAP_REFUGE_NEARER_BY 2.0f
 #define GLASSED_MAP_PI 3.14159265f
@@ -285,13 +289,13 @@ static struct
 /* each local player's scoreboard control */
 static struct glassed_map_press glassed_map_presses[MAXIMUM_LOCAL_PLAYERS];
 
-/* each local player's nearest safe ground (glassed_map_safe_way): when it
-was looked for, and the sweep's end it is safe from */
+/* each local player's nearest safe ground (glassed_map_safe_way): where they
+stood when it was looked for, and the sweep's end it is safe from */
 static struct
 {
 	boolean found;
-	long tick;
 	real target;
+	real_point2d from;
 	real_point2d place;
 } glassed_map_refuges[MAXIMUM_LOCAL_PLAYERS];
 
@@ -1186,30 +1190,34 @@ boolean glassed_map_safe_way(
 	struct royale_beam_hud_state *beam)
 {
 	real target = royale_beam_target();
-	long now = royale_match_time();
 	boolean kept = glassed_map_refuges[local_player_index].found &&
 		glassed_map_refuges[local_player_index].target == target;
+	real_point2d *from = &glassed_map_refuges[local_player_index].from;
 	real_point2d *place = &glassed_map_refuges[local_player_index].place;
 	real away;
 
 	if (target >= GLASSED_MAP_LAST_TARGET)
 		return FALSE;
-	if (!kept || now < glassed_map_refuges[local_player_index].tick ||
-		now - glassed_map_refuges[local_player_index].tick >= GLASSED_MAP_REFUGE_TICKS)
+	if (!kept || glassed_map_apart(point, from->x, from->y) >= GLASSED_MAP_REFUGE_STEP)
 	{
 		real x = point->x, y = point->y;
+		real nearest;
 
-		/* (none: the way straight from the beam, as it is) */
+		/* (no beam: the way as it is) */
 		if (!royale_beam_refuge(TRUE, GLASSED_MAP_SAFE_MARGIN, &x, &y))
 			return TRUE;
+		nearest = glassed_map_apart(point, x, y);
 		if (!kept || glassed_map_apart(point, place->x, place->y) >
-			glassed_map_apart(point, x, y) * GLASSED_MAP_REFUGE_NEARER + GLASSED_MAP_REFUGE_NEARER_BY)
+				nearest * GLASSED_MAP_REFUGE_NEARER + GLASSED_MAP_REFUGE_NEARER_BY ||
+			sqrtf((x - place->x) * (x - place->x) + (y - place->y) * (y - place->y)) <=
+				nearest * GLASSED_MAP_REFUGE_ALONG + GLASSED_MAP_REFUGE_ALONG_BY)
 		{
 			place->x = x;
 			place->y = y;
 		}
 		glassed_map_refuges[local_player_index].found = TRUE;
-		glassed_map_refuges[local_player_index].tick = now;
+		from->x = point->x;
+		from->y = point->y;
 		glassed_map_refuges[local_player_index].target = target;
 	}
 	away = glassed_map_apart(point, place->x, place->y);

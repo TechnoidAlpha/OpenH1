@@ -254,8 +254,9 @@ CALLS = {
                                            "\tif (!hardware_format && load)\n\t\tglassed_map_texture_missing();\n\n"),
     "and the classic maps' is": ("source/cache/xbox_texture_cache.c", "_texture_cache_bitmap_get_hardware_format",
                                  "\t\tif (!hardware_format && load)\n\t\t\tglassed_map_texture_missing();"),
-    "its fog is cleared": (RENDER, "render_player_frame", "if (glassed_map_drawing())"),
-    "nothing of the game moves for it": ("port/linux/game/spartan_link.c", "spartan_link_drawing", "glassed_map_drawing()"),
+    "its fog is cleared": (RENDER, "render_player_frame", "if (glassed_map_drawing())\n\t\tmemset(&render.fog, 0, sizeof(render.fog));"),
+    "nothing of the game moves for it": ("port/linux/game/spartan_link.c", "spartan_link_drawing",
+                                         "return spartan_link.drawing || glassed_map_drawing();"),
 }
 
 

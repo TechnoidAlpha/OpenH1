@@ -1062,8 +1062,9 @@ static void royale_hud_draw_beam(
 
 		warning_bounds.y0 = (short)(top_y + digit_height * ROYALE_HUD_TIMER_SCALE + 4);
 		warning_bounds.y1 = (short)(warning_bounds.y0 + line);
+		/* (Glassed's last surge: nowhere to move to) */
 		royale_hud_text(&warning_bounds, 2, inside ? L"WARNING: YOU ARE BEING GLASSED" :
-			L"WARNING: GLASSING BEAM  -  MOVE", &alarm);
+			ground || !royale_glassed() ? L"WARNING: GLASSING BEAM  -  MOVE" : L"WARNING: GLASSING BEAM", &alarm);
 		/* (the way to safe ground in meters, in the digits with their m, as
 		a waypoint's: the arrow off the screen shows none) */
 		if (ground)

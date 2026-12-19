@@ -13,11 +13,11 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run, structure  # noqa: E402
 
-CASES = ["clock", "walk", "steady", "hud-arrow", "watching", "key", "beam", "markers", "hunters", "no-island", "action", "downed",
+CASES = ["clock", "walk", "steady", "run", "hud-arrow", "watching", "key", "beam", "markers", "hunters", "no-island", "action", "downed",
          "action-words", "up", "log"]
 
 # (the nearest land asked for, and left as it is when there is none to give)
-OLD_WAY = "\t\t\treturn TRUE;\n\t\tif (!kept || glassed_map_apart("
+OLD_WAY = "\t\t\treturn TRUE;\n\t\tnearest = glassed_map_apart("
 
 # a fault, the case that must catch it, and the check's message it must fail at
 NEGATIVE_CONTROLS = {
@@ -30,22 +30,23 @@ NEGATIVE_CONTROLS = {
     "target-unasked": (("return depth > 0.0f || target_depth > 0.0f ?", "return depth > 0.0f ?"), "clock",
                        "no way to safe ground"),
     # straight away from the beam, whatever is there (as it was)
-    "straight-away": ((OLD_WAY, "\t\t\treturn TRUE;\n\t\tif (1)\n\t\t\treturn TRUE;\n\t\tif (!kept || glassed_map_apart("), "walk", "no safe ground after"),
-    "straight-away-said": ((OLD_WAY, "\t\t\treturn TRUE;\n\t\tif (1)\n\t\t\treturn TRUE;\n\t\tif (!kept || glassed_map_apart("), "clock", "farther out"),
-    "straight-away-hud": ((OLD_WAY, "\t\t\treturn TRUE;\n\t\tif (1)\n\t\t\treturn TRUE;\n\t\tif (!kept || glassed_map_apart("), "hud-arrow", "which burns"),
+    "straight-away": ((OLD_WAY, "\t\t\treturn TRUE;\n\t\tif (1)\n\t\t\treturn TRUE;\n\t\tnearest = glassed_map_apart("), "walk", "no safe ground after"),
+    "straight-away-said": ((OLD_WAY, "\t\t\treturn TRUE;\n\t\tif (1)\n\t\t\treturn TRUE;\n\t\tnearest = glassed_map_apart("), "clock", "farther out"),
+    "straight-away-hud": ((OLD_WAY, "\t\t\treturn TRUE;\n\t\tif (1)\n\t\t\treturn TRUE;\n\t\tnearest = glassed_map_apart("), "hud-arrow", "which burns"),
     "way-back": (("beam->safe.i = (place->x - point->x) / away;", "beam->safe.i = (point->x - place->x) / away;"), "clock",
                  "sent farther out"),
     # safe from the fire as it is, not from the surge to come
     "refuge-now": (("royale_beam_refuge(TRUE, GLASSED_MAP_SAFE_MARGIN,", "royale_beam_refuge(FALSE, GLASSED_MAP_SAFE_MARGIN,"),
                    "walk", "no safe ground after"),
-    # the way turned back and forth, or never looked for again, or every frame
-    "refuge-flips": (("apart(point, x, y) * GLASSED_MAP_REFUGE_NEARER + GLASSED_MAP_REFUGE_NEARER_BY)", "apart(point, x, y))"),
-                     "steady", "the way changed"),
-    "refuge-kept": (("#define GLASSED_MAP_REFUGE_TICKS 10", "#define GLASSED_MAP_REFUGE_TICKS 100000000"), "walk",
-                    "no safe ground after"),
+    # the way turned back and forth, or left behind by one who runs along the fire, or never looked for again, or every frame
+    "refuge-flips": (("nearest * GLASSED_MAP_REFUGE_NEARER + GLASSED_MAP_REFUGE_NEARER_BY", "nearest"), "steady", "the way changed"),
+    "refuge-slides-far": (("#define GLASSED_MAP_REFUGE_ALONG 0.05f", "#define GLASSED_MAP_REFUGE_ALONG 1.0f"), "steady",
+                          "the way changed"),
+    "refuge-behind": (("nearest * GLASSED_MAP_REFUGE_ALONG + GLASSED_MAP_REFUGE_ALONG_BY", "-1.0f"), "run", "left behind by"),
+    "refuge-kept": (("#define GLASSED_MAP_REFUGE_STEP 0.5f", "#define GLASSED_MAP_REFUGE_STEP 1000.0f"), "run", "left behind by"),
     "refuge-old-surge": (("glassed_map_refuges[local_player_index].target == target;", "1;"), "steady",
                          "where the last surge left safe"),
-    "refuge-always": (("#define GLASSED_MAP_REFUGE_TICKS 10", "#define GLASSED_MAP_REFUGE_TICKS 0"), "steady", "looked for 120 times"),
+    "refuge-always": (("#define GLASSED_MAP_REFUGE_STEP 0.5f", "#define GLASSED_MAP_REFUGE_STEP 0.0f"), "steady", "looked for 120 times"),
     "refuge-after": (("\tmemset(glassed_map_refuges, 0, sizeof(glassed_map_refuges));\n", "\n"), "steady", "kept after the match"),
     "refuge-shared": (("glassed_map_safe_way(view->local_player_index,", "glassed_map_safe_way(0,"), "steady",
                       "told the first one's"),

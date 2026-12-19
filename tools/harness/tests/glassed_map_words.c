@@ -744,7 +744,7 @@ int main(int argc, char **argv)
 	{
 		/* where two places are as near (a surge that goes farther in than the
 		island file's third, which leaves one piece of land: two corners of it
-		left), one way however the player stands about there; and the search run a few times a second, not a frame;
+		left), one way however the player stands about there; and the search run as they go, not a frame;
 		another player's their own, and none kept from a match to the next */
 		long places = 0;
 		short round, last = 0;
@@ -795,12 +795,13 @@ int main(int argc, char **argv)
 		fake_fire((real)(last / 3) / 96.0f, 300 * TICKS);
 		royale_beam.status.target = 0.91f + 0.03f * (real)(last % 3);
 		fake_model_make();
+		glassed_map_screen_reset();
 		for (fake_searches = 0, round = 0; round < 120; round++)
 		{
 			fake_now += round & 1;
 			fake_words();
 		}
-		CHECK(fake_searches >= 4 && fake_searches <= 7, "safe ground looked for %ld times in two seconds", fake_searches);
+		CHECK(fake_searches == 1, "safe ground looked for %ld times in two seconds, standing still", fake_searches);
 		fake_searches = 0;
 		fake_drawn.local_player_index = 1;
 		fake_words();
@@ -828,6 +829,60 @@ int main(int argc, char **argv)
 			CHECK(stays_safe(stand.x + beam.safe.i * (beam.away + 3.0f), stand.y + beam.safe.j * (beam.away + 3.0f),
 				royale_beam_ring_reach(&royale_beam.geometry, target)), "still sent where the last surge left safe");
 		}
+		return 0;
+	}
+	CASE("run")
+	{
+		/* a player who runs or drives along the fire, straight across the way
+		to safe ground: the place they are sent to goes along with them, from
+		any distance, for as long as the nearest land does (where it is another
+		piece of the land all at once, the way may stay a while) */
+		static real const speeds[] = { 0.075f, 0.3f };
+		long frames = 0;
+		short round, speed, side;
+
+		for (round = 0; round < 48; round++)
+		{
+			for (speed = 0; speed < NUMBEROF(speeds) * 2; speed++)
+			{
+				for (side = 0; side < 12; side++)
+				{
+					real start_x = -60.0f + 40.0f * (real)(side % 4), start_y = -45.0f + 45.0f * (real)(side / 4);
+					real_point3d stand = { start_x, start_y, 0.0f };
+					real last_x = start_x, last_y = start_y, step = speeds[speed / 2] * (speed & 1 ? -1.0f : 1.0f);
+					long frame;
+
+					fake_fire((real)round / 48.0f, 200 * TICKS);
+					glassed_map_screen_reset();
+					for (frame = 0; frame < 600; frame++, fake_now++)
+					{
+						real x = stand.x, y = stand.y, away, sent_x, sent_y;
+						struct royale_beam_hud_state beam;
+
+						royale_beam_refuge(TRUE, 3.0f, &x, &y);
+						away = hypotf(x - stand.x, y - stand.y);
+						if (away < 2.0f || away > 50.0f || (frame && hypotf(x - last_x, y - last_y) > 4.0f * fabsf(step)))
+							break;
+						last_x = x;
+						last_y = y;
+						memset(&beam, 0, sizeof(beam));
+						CHECK(glassed_map_safe_way(0, &stand, &beam), "no way at %.1f %.1f", stand.x, stand.y);
+						sent_x = stand.x + beam.safe.i * (beam.away + 3.0f);
+						sent_y = stand.y + beam.safe.j * (beam.away + 3.0f);
+						CHECK(hypotf(sent_x - x, sent_y - y) < 2.5f, "running along the fire from %.0f %.0f, at %.1f %.1f: sent to "
+							"%.1f %.1f, the nearest %.1f %.1f, left behind by %.1f", start_x, start_y, stand.x, stand.y, sent_x,
+							sent_y, x, y, hypotf(sent_x - x, sent_y - y));
+						frames++;
+						/* (across the way) */
+						sent_x = (x - stand.x) / away;
+						sent_y = (y - stand.y) / away;
+						stand.x -= step * sent_y;
+						stand.y += step * sent_x;
+					}
+				}
+			}
+		}
+		CHECK(frames > 20000, "only %ld frames of running", frames);
 		return 0;
 	}
 	CASE("hud-arrow")
@@ -886,8 +941,10 @@ int main(int argc, char **argv)
 						fake_arrows = fake_warnings = 0;
 						royale_hud_draw_beam(0, 0);
 						royale_beam_hud_state(&fake_place, &beam);
-						CHECK(fake_arrows == fake_warnings && (!fake_arrows || (fake_arrow.x == x + beam.safe.i * (beam.away + 3.0f) &&
-							fake_arrow.y == y + beam.safe.j * (beam.away + 3.0f))), "Royale's arrow moved");
+						/* (to the last digits, which the compiler's rounding has) */
+						CHECK(fake_arrows == fake_warnings && (!fake_arrows ||
+							(fabsf(fake_arrow.x - (x + beam.safe.i * (beam.away + 3.0f))) < 0.001f &&
+							fabsf(fake_arrow.y - (y + beam.safe.j * (beam.away + 3.0f))) < 0.001f)), "Royale's arrow moved");
 					}
 				}
 			}
