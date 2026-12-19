@@ -480,6 +480,8 @@ static int rt_slot_min_alpha(uint32_t slot)
 		if (!header)
 			return -1;
 		data = header[1];
+		if (!data)
+			return -1;
 		xgpu_texture_describe(stage->resource_format, stage->resource_size, &desc);
 		if (desc.cube_map || desc.depth > 1ul || !xgpu_texture_size_supported(&desc))
 		{

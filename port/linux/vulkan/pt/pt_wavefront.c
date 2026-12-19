@@ -23,6 +23,7 @@ Live Wavefront Path Tracing & Hardware SER Orchestration:
 #include "pt_cluster_pvs.h"
 #include "xgpu_vulkan_dlss.h"
 #include "xgpu_vulkan_lt.h"
+#include "xgpu_vulkan_rt.h"
 #include "host.h"
 
 #include <math.h>
@@ -371,7 +372,7 @@ static void lt2_ser_reflect_ensure(uint32_t handle_size, uint32_t base_align, ui
 
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR;
-#ifdef VK_PIPELINE_CREATE_RAY_TRACING_OPACITY_MICROMAP_BIT_EXT
+#ifdef VK_EXT_opacity_micromap
 	if (xgpu_vulkan_rt_micromaps_active())
 		info.flags |= VK_PIPELINE_CREATE_RAY_TRACING_OPACITY_MICROMAP_BIT_EXT;
 #endif
@@ -632,7 +633,7 @@ int pt_wf_ser_ensure(void)
 
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR;
-#ifdef VK_PIPELINE_CREATE_RAY_TRACING_OPACITY_MICROMAP_BIT_EXT
+#ifdef VK_EXT_opacity_micromap
 	if (xgpu_vulkan_rt_micromaps_active())
 		info.flags |= VK_PIPELINE_CREATE_RAY_TRACING_OPACITY_MICROMAP_BIT_EXT;
 #endif
