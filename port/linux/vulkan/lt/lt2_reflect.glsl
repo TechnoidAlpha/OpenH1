@@ -1280,32 +1280,8 @@ vec3 lt2_reflect_glow(vec3 origin, vec3 d, float t_hit, vec2 cone)
 bool lt2_glass_sharc_probe_cell(ivec3 grid, uint norm_bin, uint ulod, uint min_samples, uint max_age,
     out vec3 radiance)
 {
-    radiance = vec3(0.0);
-    ivec3 gc = clamp(grid, ivec3(-131072), ivec3(131071));
-    uint ux = uint(gc.x) & 0x3FFFFu;
-    uint uy = uint(gc.y) & 0x3FFFFu;
-    uint uz = uint(gc.z) & 0x3FFFFu;
-    uint key_lo = 1u | (norm_bin << 1u) | (ulod << 4u) | (ux << 7u) | ((uy & 0x7Fu) << 25u);
-    uint key_hi = 1u | ((uy >> 7u) << 1u) | (uz << 12u);
-    uint base_idx = pcg4d(uvec4(key_lo, key_hi, 0x53484152u, 0x43414348u)).x & SHARC_BUCKET_MASK;
-    for (uint probe = 0u; probe < SHARC_PROBE_LIMIT; ++probe)
-    {
-        uint bucket = (base_idx + probe) & SHARC_BUCKET_MASK;
-        uint at = bucket * SHARC_WORDS_PER_BUCKET;
-        if (lt2_buffers[SHARC_BUF].words[at + 0u] != key_lo)
-            continue;
-        if (lt2_buffers[SHARC_BUF].words[at + 1u] != key_hi)
-            continue;
-        uint resolved_bn = lt2_buffers[SHARC_BUF].words[at + 7u];
-        uint history_n = (resolved_bn >> 24u) & 0xFFu;
-        uint age = (resolved_bn >> 16u) & 0xFFu;
-        if (history_n < min_samples || age > max_age || sharc_has_dynamic(resolved_bn))
-            return false;
-        uint resolved_rg = lt2_buffers[SHARC_BUF].words[at + 6u];
-        radiance = max(sharc_unpack_radiance(resolved_rg, resolved_bn), vec3(0.0));
-        return true;
-    }
-    return false;
+    uint unused_n;
+    return sharc_probe_cell_ro(grid, norm_bin, ulod, min_samples, max_age, true, radiance, unused_n);
 }
 
 // Deterministic slope-aware 2x2 tangent-plane bilinear SHaRC lookup for undenoised 1x1 glass:

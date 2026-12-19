@@ -5,17 +5,23 @@
 // lt2_pt_wf_shade_model.comp) and the per-frame resolve/evict pass (lt2_pt_sharc_resolve.comp).
 //
 // Storage layout in lt2_buffers[SHARC_BUF] (LT2_BUFFER_OWN_STILL + 0 = slot 3, unused during PT):
-//   262,144 buckets * 8 uint32 words (32 bytes/bucket) = 8,388,608 bytes (8.0 MiB, L2-resident).
-//   Word [0] key_lo      : non-zero packed spatial key low (0u = empty bucket)
-//   Word [1] key_hi      : non-zero packed spatial key high (exact cell coords + normal bin + LOD)
-//   Word [2] accum_r     : atomic fixed-point accumulated linear R (scale = SHARC_SCALE)
-//   Word [3] accum_g     : atomic fixed-point accumulated linear G
-//   Word [4] accum_b     : atomic fixed-point accumulated linear B
-//   Word [5] accum_n     : atomic sample count added this frame (capped at SHARC_MAX_ACCUM_SAMPLES)
-//   Word [6] resolved_rg : packHalf2x16(vec2(rad.r, rad.g)), sign bits hold the refresh state
-//   Word [7] resolved_bn : (packHalf2x16(vec2(rad.b, 0.0)) & 0xFFFFu)
-//                          | ((frame_age & 0xFFu) << 16u)
-//                          | ((history_n & 0xFFu) << 24u)
+//   262,144 buckets split SoA across two contiguous 4.0 MiB halves = 8,388,608 bytes (8.0 MiB):
+//
+//   Half 0 [0 .. 4 MiB) — Read-Hot Cache Table (SHARC_READ_WORDS = 4u, 16 B/bucket, 8 buckets/128B line):
+//     r_at = SHARC_READ_AT(bucket) = bucket * 4u
+//     Word [r_at + 0u] key_lo      : non-zero packed spatial key low (0u = empty bucket)
+//     Word [r_at + 1u] key_hi      : non-zero packed spatial key high (exact cell coords + normal bin + LOD)
+//     Word [r_at + 2u] resolved_rg : packHalf2x16(vec2(rad.r, rad.g)), sign bits hold the refresh state
+//     Word [r_at + 3u] resolved_bn : (packHalf2x16(vec2(rad.b, 0.0)) & 0xFFFFu)
+//                                    | ((frame_age & 0xFFu) << 16u)
+//                                    | ((history_n & 0xFFu) << 24u)
+//
+//   Half 1 [4 MiB .. 8 MiB) — Write-Hot Atomic Accumulator Table (SHARC_ACCUM_WORDS = 4u, 16 B/bucket):
+//     a_at = SHARC_ACCUM_AT(bucket) = SHARC_ACCUM_BASE + bucket * 4u
+//     Word [a_at + 0u] accum_r     : atomic fixed-point accumulated linear R (scale = SHARC_SCALE)
+//     Word [a_at + 1u] accum_g     : atomic fixed-point accumulated linear G
+//     Word [a_at + 2u] accum_b     : atomic fixed-point accumulated linear B
+//     Word [a_at + 3u] accum_n     : atomic sample count added this frame (capped at SHARC_MAX_ACCUM_SAMPLES)
 
 #ifndef LT2_PT_SHARC_GLSL
 #define LT2_PT_SHARC_GLSL
@@ -28,8 +34,22 @@
 #define SHARC_BUF                 (LT2_BUFFER_OWN_STILL + 0)
 #define SHARC_BUCKETS             262144u
 #define SHARC_BUCKET_MASK         (SHARC_BUCKETS - 1u)
-#define SHARC_WORDS_PER_BUCKET    8u
-#define SHARC_BUFFER_BYTES        (SHARC_BUCKETS * SHARC_WORDS_PER_BUCKET * 4u)
+#define SHARC_READ_WORDS          4u
+#define SHARC_ACCUM_WORDS         4u
+#define SHARC_ACCUM_BASE          (SHARC_BUCKETS * SHARC_READ_WORDS)
+#define SHARC_BUFFER_BYTES        (SHARC_BUCKETS * (SHARC_READ_WORDS + SHARC_ACCUM_WORDS) * 4u)
+#define SHARC_READ_AT(bucket)     ((bucket) * SHARC_READ_WORDS)
+#define SHARC_ACCUM_AT(bucket)    (SHARC_ACCUM_BASE + (bucket) * SHARC_ACCUM_WORDS)
+
+#define SHARC_W_KEY_LO            0u
+#define SHARC_W_KEY_HI            1u
+#define SHARC_W_RESOLVED_RG       2u
+#define SHARC_W_RESOLVED_BN       3u
+
+#define SHARC_W_ACCUM_R           0u
+#define SHARC_W_ACCUM_G           1u
+#define SHARC_W_ACCUM_B           2u
+#define SHARC_W_ACCUM_N           3u
 
 #define SHARC_SCALE               1024.0
 #define SHARC_MIN_SAMPLES         4u
@@ -208,7 +228,7 @@ uint sharc_pack_bn(float b, uint frame_age, uint history_n)
     return sharc_pack_bn_ex(b, frame_age, history_n, false);
 }
 
-void sharc_add_sample(uint at, vec3 rad)
+void sharc_add_sample(uint a_at, vec3 rad)
 {
     uvec3 q = uvec3(round(rad * SHARC_SCALE));
     uint count = 1u;
@@ -219,7 +239,7 @@ void sharc_add_sample(uint at, vec3 rad)
     // without maximal reconvergence. Round before summing.
     for (uint i = 0u; i < 8u; ++i)
     {
-        bool same = at == subgroupBroadcastFirst(at);
+        bool same = a_at == subgroupBroadcastFirst(a_at);
         if (subgroupBallotBitCount(subgroupBallot(same)) < 4u)
             break;
         if (same)
@@ -232,15 +252,15 @@ void sharc_add_sample(uint at, vec3 rad)
         }
     }
 #endif
-    if (atomicOr(lt2_buffers[SHARC_BUF].words[at + 5u], 0u) >= SHARC_MAX_ACCUM_SAMPLES)
+    if (atomicOr(lt2_buffers[SHARC_BUF].words[a_at + SHARC_W_ACCUM_N], 0u) >= SHARC_MAX_ACCUM_SAMPLES)
         return;
     if (q.r != 0u)
-        atomicAdd(lt2_buffers[SHARC_BUF].words[at + 2u], q.r);
+        atomicAdd(lt2_buffers[SHARC_BUF].words[a_at + SHARC_W_ACCUM_R], q.r);
     if (q.g != 0u)
-        atomicAdd(lt2_buffers[SHARC_BUF].words[at + 3u], q.g);
+        atomicAdd(lt2_buffers[SHARC_BUF].words[a_at + SHARC_W_ACCUM_G], q.g);
     if (q.b != 0u)
-        atomicAdd(lt2_buffers[SHARC_BUF].words[at + 4u], q.b);
-    atomicAdd(lt2_buffers[SHARC_BUF].words[at + 5u], count);
+        atomicAdd(lt2_buffers[SHARC_BUF].words[a_at + SHARC_W_ACCUM_B], q.b);
+    atomicAdd(lt2_buffers[SHARC_BUF].words[a_at + SHARC_W_ACCUM_N], count);
 }
 
 // Shading overlaps bucket insertion. Only those passes need atomic key
@@ -254,6 +274,46 @@ uint sharc_load_key(uint word)
 #endif
 }
 
+// Canonical read-only cell probe in the read-hot table (for post-resolve reflection/glass passes
+// where no concurrent SHaRC insertion runs). When reject_dynamic is true, dynamic-light cells
+// return false; otherwise dynamic-light cells clamp max_age to min(max_age_static, 32u).
+bool sharc_probe_cell_ro(ivec3 grid, uint norm_bin, uint ulod, uint min_samples,
+    uint max_age_static, bool reject_dynamic, out vec3 rad, out uint out_n)
+{
+    rad = vec3(0.0);
+    out_n = 0u;
+    ivec3 gc = clamp(grid, ivec3(-131072), ivec3(131071));
+    uint ux = uint(gc.x) & 0x3FFFFu;
+    uint uy = uint(gc.y) & 0x3FFFFu;
+    uint uz = uint(gc.z) & 0x3FFFFu;
+    uint key_lo = 1u | (norm_bin << 1u) | (ulod << 4u) | (ux << 7u) | ((uy & 0x7Fu) << 25u);
+    uint key_hi = 1u | ((uy >> 7u) << 1u) | (uz << 12u);
+    uint base_idx = pcg4d(uvec4(key_lo, key_hi, 0x53484152u, 0x43414348u)).x & SHARC_BUCKET_MASK;
+    for (uint probe = 0u; probe < SHARC_PROBE_LIMIT; ++probe)
+    {
+        uint bucket = (base_idx + probe) & SHARC_BUCKET_MASK;
+        uint r_at = SHARC_READ_AT(bucket);
+        if (lt2_buffers[SHARC_BUF].words[r_at + SHARC_W_KEY_LO] != key_lo)
+            continue;
+        if (lt2_buffers[SHARC_BUF].words[r_at + SHARC_W_KEY_HI] != key_hi)
+            continue;
+        uint resolved_bn = lt2_buffers[SHARC_BUF].words[r_at + SHARC_W_RESOLVED_BN];
+        uint history_n = (resolved_bn >> 24u) & 0xFFu;
+        uint age = (resolved_bn >> 16u) & 0xFFu;
+        bool is_dyn = sharc_has_dynamic(resolved_bn);
+        if (reject_dynamic && is_dyn)
+            return false;
+        uint max_age = is_dyn ? min(max_age_static, 32u) : max_age_static;
+        if (history_n < min_samples || age > max_age)
+            return false;
+        uint resolved_rg = lt2_buffers[SHARC_BUF].words[r_at + SHARC_W_RESOLVED_RG];
+        rad = max(sharc_unpack_radiance(resolved_rg, resolved_bn), vec3(0.0));
+        out_n = history_n;
+        return true;
+    }
+    return false;
+}
+
 // The trace pass also uses the resolve's confidence to schedule live shading.
 bool sharc_query_key_n(uvec3 key, uint min_samples, uint max_age, out vec3 radiance, out uint out_n, out bool stable)
 {
@@ -263,17 +323,17 @@ bool sharc_query_key_n(uvec3 key, uint min_samples, uint max_age, out vec3 radia
     for (uint probe = 0u; probe < SHARC_PROBE_LIMIT; ++probe)
     {
         uint bucket = (key.z + probe) & SHARC_BUCKET_MASK;
-        uint at = bucket * SHARC_WORDS_PER_BUCKET;
-        if (sharc_load_key(at + 0u) != key.x)
+        uint r_at = SHARC_READ_AT(bucket);
+        if (sharc_load_key(r_at + SHARC_W_KEY_LO) != key.x)
             continue;
-        if (sharc_load_key(at + 1u) != key.y)
+        if (sharc_load_key(r_at + SHARC_W_KEY_HI) != key.y)
             continue;
-        uint resolved_bn = lt2_buffers[SHARC_BUF].words[at + 7u];
+        uint resolved_bn = lt2_buffers[SHARC_BUF].words[r_at + SHARC_W_RESOLVED_BN];
         uint history_n = (resolved_bn >> 24u) & 0xFFu;
         uint age = (resolved_bn >> 16u) & 0xFFu;
         if (history_n < min_samples || age > max_age)
             return false;
-        uint resolved_rg = lt2_buffers[SHARC_BUF].words[at + 6u];
+        uint resolved_rg = lt2_buffers[SHARC_BUF].words[r_at + SHARC_W_RESOLVED_RG];
         out_n = history_n;
         stable = age <= 1u && history_n >= 24u && sharc_state(resolved_rg) == SHARC_STABLE &&
             !sharc_has_dynamic(resolved_bn);
@@ -321,6 +381,8 @@ bool sharc_query(vec3 p, vec3 face, vec3 cam_pos, out vec3 radiance)
 }
 
 // Lock-free atomic accumulation of a shaded secondary-hit radiance sample into the spatial hash.
+// Resolves or claims the bucket in the read-hot table per lane, then combines coherent samples
+// in sharc_add_sample into the write-hot accumulator table without serializing distinct voxels.
 void sharc_accumulate(vec3 p, vec3 face, vec3 cam_pos, vec3 radiance)
 {
     if (any(isnan(radiance)) || any(isinf(radiance)) || any(lessThan(radiance, vec3(0.0))))
@@ -331,14 +393,15 @@ void sharc_accumulate(vec3 p, vec3 face, vec3 cam_pos, vec3 radiance)
     vec3 rad = min(radiance, vec3(SHARC_MAX_RADIANCE));
     uvec3 key = sharc_hash_key(p, face, cam_pos);
 
-    // Pass 1: read-only scan of the 4-bucket probe window so existing entries are always found
-    // even if an earlier neighbor slot was evicted.
+    // Pass 1: read-only scan of the probe window in the read-hot table so existing entries
+    // are always found even if an earlier neighbor slot was evicted.
+    uint a_at = 0xFFFFFFFFu;
     uint first_empty = SHARC_PROBE_LIMIT;
     for (uint probe = 0u; probe < SHARC_PROBE_LIMIT; ++probe)
     {
         uint bucket = (key.z + probe) & SHARC_BUCKET_MASK;
-        uint at = bucket * SHARC_WORDS_PER_BUCKET;
-        uint k0 = atomicOr(lt2_buffers[SHARC_BUF].words[at + 0u], 0u);
+        uint r_at = SHARC_READ_AT(bucket);
+        uint k0 = atomicOr(lt2_buffers[SHARC_BUF].words[r_at + SHARC_W_KEY_LO], 0u);
         if (k0 == 0u)
         {
             if (first_empty == SHARC_PROBE_LIMIT)
@@ -347,11 +410,11 @@ void sharc_accumulate(vec3 p, vec3 face, vec3 cam_pos, vec3 radiance)
         }
         if (k0 == key.x)
         {
-            uint k1 = atomicOr(lt2_buffers[SHARC_BUF].words[at + 1u], 0u);
+            uint k1 = atomicOr(lt2_buffers[SHARC_BUF].words[r_at + SHARC_W_KEY_HI], 0u);
             if (k1 == key.y)
             {
-                sharc_add_sample(at, rad);
-                return;
+                a_at = SHARC_ACCUM_AT(bucket);
+                break;
             }
             if (k1 == 0u)
                 return;
@@ -359,29 +422,35 @@ void sharc_accumulate(vec3 p, vec3 face, vec3 cam_pos, vec3 radiance)
     }
 
     // Pass 2: claim an empty bucket atomically if no existing entry matched.
-    for (uint probe = first_empty; probe < SHARC_PROBE_LIMIT; ++probe)
+    if (a_at == 0xFFFFFFFFu)
     {
-        uint bucket = (key.z + probe) & SHARC_BUCKET_MASK;
-        uint at = bucket * SHARC_WORDS_PER_BUCKET;
-        uint prev = atomicCompSwap(lt2_buffers[SHARC_BUF].words[at + 0u], 0u, key.x);
-        if (prev == 0u)
+        for (uint probe = first_empty; probe < SHARC_PROBE_LIMIT; ++probe)
         {
-            atomicExchange(lt2_buffers[SHARC_BUF].words[at + 1u], key.y);
-            sharc_add_sample(at, rad);
-            return;
-        }
-        if (prev == key.x)
-        {
-            uint k1 = atomicOr(lt2_buffers[SHARC_BUF].words[at + 1u], 0u);
-            if (k1 == key.y)
+            uint bucket = (key.z + probe) & SHARC_BUCKET_MASK;
+            uint r_at = SHARC_READ_AT(bucket);
+            uint prev = atomicCompSwap(lt2_buffers[SHARC_BUF].words[r_at + SHARC_W_KEY_LO], 0u, key.x);
+            if (prev == 0u)
             {
-                sharc_add_sample(at, rad);
-                return;
+                atomicExchange(lt2_buffers[SHARC_BUF].words[r_at + SHARC_W_KEY_HI], key.y);
+                a_at = SHARC_ACCUM_AT(bucket);
+                break;
             }
-            if (k1 == 0u)
-                return;
+            if (prev == key.x)
+            {
+                uint k1 = atomicOr(lt2_buffers[SHARC_BUF].words[r_at + SHARC_W_KEY_HI], 0u);
+                if (k1 == key.y)
+                {
+                    a_at = SHARC_ACCUM_AT(bucket);
+                    break;
+                }
+                if (k1 == 0u)
+                    return;
+            }
         }
     }
+
+    if (a_at != 0xFFFFFFFFu)
+        sharc_add_sample(a_at, rad);
 }
 
 #endif

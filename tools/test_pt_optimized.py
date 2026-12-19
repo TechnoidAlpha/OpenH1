@@ -69,23 +69,27 @@ def test_cache_sums(egl, cells):
         #define SHARC_SCALE 1024.0
         #define SHARC_MAX_ACCUM_SAMPLES 4096u
         #define SHARC_BUF 0
+        #define SHARC_W_ACCUM_R 0u
+        #define SHARC_W_ACCUM_G 1u
+        #define SHARC_W_ACCUM_B 2u
+        #define SHARC_W_ACCUM_N 3u
         layout(std430, binding = 1) buffer Cache { uint words[]; } lt2_buffers[1];
         uniform uint cells;
     """ + function(sharc, "sharc_add_sample") + """
         void main() {
             uint lane = gl_LocalInvocationIndex;
             if ((lane % 7u) != 0u)
-                sharc_add_sample((lane % cells) * 8u, vec3(lane, 2u * lane, lane & 1u) / SHARC_SCALE);
+                sharc_add_sample((lane % cells) * 4u, vec3(lane, 2u * lane, lane & 1u) / SHARC_SCALE);
         }
     """)
     kernel["cells"].value = cells
-    buf = egl.buffer(reserve=cells * 32)
+    buf = egl.buffer(reserve=cells * 16)
     buf.clear()
     buf.bind_to_storage_buffer(1)
     kernel.run()
     egl.memory_barrier()
-    values = unpack(f"={cells * 8}I", buf.read())
+    values = unpack(f"={cells * 4}I", buf.read())
     for cell in range(cells):
         lanes = [lane for lane in range(64) if lane % cells == cell and lane % 7]
-        assert values[8 * cell + 2:8 * cell + 6] == (
+        assert values[4 * cell:4 * cell + 4] == (
             sum(lanes), 2 * sum(lanes), sum(lane & 1 for lane in lanes), len(lanes))

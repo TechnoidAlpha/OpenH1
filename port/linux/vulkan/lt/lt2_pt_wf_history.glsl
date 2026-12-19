@@ -1266,73 +1266,9 @@ void wf_secondary_static_lamps(PtVertex v, vec3 origin, inout uint h, int candid
 }
 
 #ifdef WF_USE_SHARC
-// Resolve or claim the bucket per lane, then combine coherent samples in
-// sharc_add_sample without serializing the subgroup over distinct voxels.
 void wf_sharc_accumulate(vec3 p, vec3 face, vec3 cam_pos, vec3 radiance)
 {
-    if (any(isnan(radiance)) || any(isinf(radiance)) || any(lessThan(radiance, vec3(0.0))))
-        return;
-    if (any(isnan(p)) || any(isinf(p)) || any(isnan(cam_pos)) || any(isinf(cam_pos)))
-        return;
-
-    vec3 rad = min(radiance, vec3(SHARC_MAX_RADIANCE));
-    uvec3 key = sharc_hash_key(p, face, cam_pos);
-
-    uint slot = 0xFFFFFFFFu;
-    uint first_empty = SHARC_PROBE_LIMIT;
-    for (uint probe = 0u; probe < SHARC_PROBE_LIMIT; ++probe)
-    {
-        uint bucket = (key.z + probe) & SHARC_BUCKET_MASK;
-        uint at = bucket * SHARC_WORDS_PER_BUCKET;
-        uint k0 = atomicOr(lt2_buffers[SHARC_BUF].words[at + 0u], 0u);
-        if (k0 == 0u)
-        {
-            if (first_empty == SHARC_PROBE_LIMIT)
-                first_empty = probe;
-            continue;
-        }
-        if (k0 == key.x)
-        {
-            uint k1 = atomicOr(lt2_buffers[SHARC_BUF].words[at + 1u], 0u);
-            if (k1 == key.y)
-            {
-                slot = at;
-                break;
-            }
-            if (k1 == 0u)
-                return;
-        }
-    }
-
-    if (slot == 0xFFFFFFFFu)
-    {
-        for (uint probe = first_empty; probe < SHARC_PROBE_LIMIT; ++probe)
-        {
-            uint bucket = (key.z + probe) & SHARC_BUCKET_MASK;
-            uint at = bucket * SHARC_WORDS_PER_BUCKET;
-            uint prev = atomicCompSwap(lt2_buffers[SHARC_BUF].words[at + 0u], 0u, key.x);
-            if (prev == 0u)
-            {
-                atomicExchange(lt2_buffers[SHARC_BUF].words[at + 1u], key.y);
-                slot = at;
-                break;
-            }
-            if (prev == key.x)
-            {
-                uint k1 = atomicOr(lt2_buffers[SHARC_BUF].words[at + 1u], 0u);
-                if (k1 == key.y)
-                {
-                    slot = at;
-                    break;
-                }
-                if (k1 == 0u)
-                    return;
-            }
-        }
-    }
-
-    if (slot != 0xFFFFFFFFu)
-        sharc_add_sample(slot, rad);
+    sharc_accumulate(p, face, cam_pos, radiance);
 }
 #endif
 #endif

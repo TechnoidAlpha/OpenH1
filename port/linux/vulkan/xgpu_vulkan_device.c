@@ -1608,6 +1608,13 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		device_has_extension(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
 	VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT available_gpl, gpl_features;
 #endif
+#ifdef VK_KHR_performance_query
+	const char *perf_query_env = getenv("HALO_VK_PERF_QUERY");
+	int perf_query_requested = pq_mode_wanted(perf_query_env);
+	int perf_query_wanted = perf_query_requested &&
+		device_has_extension(VK_KHR_PERFORMANCE_QUERY_EXTENSION_NAME);
+	VkPhysicalDevicePerformanceQueryFeaturesKHR available_perf_query, perf_query_features;
+#endif
 	VkPhysicalDevicePresentIdFeaturesKHR available_id, present_id;
 	VkPhysicalDevicePresentWaitFeaturesKHR available_wait, present_wait;
 	/* (display.ambient_occlusion "ray_traced": ray queries through
@@ -1839,6 +1846,15 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	{
 		*chain = &available_gpl;
 		chain = &available_gpl.pNext;
+	}
+#endif
+#ifdef VK_KHR_performance_query
+	memset(&available_perf_query, 0, sizeof(available_perf_query));
+	available_perf_query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PERFORMANCE_QUERY_FEATURES_KHR;
+	if (perf_query_wanted)
+	{
+		*chain = &available_perf_query;
+		chain = &available_perf_query.pNext;
 	}
 #endif
 	vkGetPhysicalDeviceFeatures2(vk.physical, &available);
@@ -2268,6 +2284,26 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		extensions[extension_count++] = VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME;
 		pipeline_stats_enable();
 	}
+#ifdef VK_KHR_performance_query
+	/* (HALO_VK_PERF_QUERY: per-kernel hardware performance counters) */
+	memset(&perf_query_features, 0, sizeof(perf_query_features));
+	perf_query_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PERFORMANCE_QUERY_FEATURES_KHR;
+	if (perf_query_wanted && available_perf_query.performanceCounterQueryPools && extension_count < 64)
+	{
+		perf_query_features.performanceCounterQueryPools = VK_TRUE;
+		*chain = &perf_query_features;
+		chain = &perf_query_features.pNext;
+		extensions[extension_count++] = VK_KHR_PERFORMANCE_QUERY_EXTENSION_NAME;
+		pq_enable(perf_query_env);
+	}
+	else if (perf_query_requested)
+	{
+		host_logf(HOST_LOG_WARN, "vulkan: perf_query: disabled (%s)",
+			!perf_query_wanted ? "VK_KHR_performance_query not supported" :
+			!available_perf_query.performanceCounterQueryPools ? "performanceCounterQueryPools feature unsupported" :
+			"device extension list full");
+	}
+#endif
 #ifdef VK_EXT_external_memory_host
 	if (external_memory_host && extension_count < 64)
 		extensions[extension_count++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
@@ -2389,6 +2425,7 @@ static int device_make(const struct xgpu_vulkan_options *options)
 #endif
 #undef LOAD
 	pipeline_stats_load();
+	pq_load();
 	if (vk.has_gpl)
 		host_logf(HOST_LOG_INFO, "vulkan: graphics pipeline library (VK_EXT_graphics_pipeline_library) active (fast-linking)");
 	vk.push_textures = push_descriptors && vkCmdPushDescriptorSetKHR != NULL;
@@ -3664,6 +3701,7 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 	pass_times_create();
 	kt_create();
 #endif
+	pq_create();
 	vk.serial = 1;
 	memset(&pool, 0, sizeof(pool));
 	pool.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -3869,6 +3907,7 @@ void xgpu_vulkan_shutdown(void)
 			(unsigned long long)vk.direct_staging_avoided,
 			(double)vk.direct_staging_avoided_bytes / (1024.0 * 1024.0));
 	}
+	pq_destroy();
 	gpl_destroy();
 	if (vk.pipeline_cache && vkDestroyPipelineCache)
 	{
@@ -3915,6 +3954,7 @@ void xgpu_vulkan_initialize_undo(void)
 		xgpu_vulkan_galaxy_destroy();
 		xgpu_vulkan_dlss_destroy();
 		pipeline_compiler_stop();
+		pq_destroy();
 		gpl_destroy();
 		if (vk.pipeline_cache && vkDestroyPipelineCache)
 		{

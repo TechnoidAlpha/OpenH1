@@ -1365,6 +1365,16 @@ XGPU_VK_HIDDEN void xgpu_vk_kt_stalled(uint64_t serial);
 #define kt_stalled(...) xgpu_vk_kt_stalled(__VA_ARGS__)
 XGPU_VK_HIDDEN void xgpu_vk_kt_collect(void);
 #define kt_collect(...) xgpu_vk_kt_collect(__VA_ARGS__)
+XGPU_VK_HIDDEN int xgpu_vk_pq_mode_wanted(const char *env);
+#define pq_mode_wanted(...) xgpu_vk_pq_mode_wanted(__VA_ARGS__)
+XGPU_VK_HIDDEN void xgpu_vk_pq_enable(const char *env);
+#define pq_enable(...) xgpu_vk_pq_enable(__VA_ARGS__)
+XGPU_VK_HIDDEN void xgpu_vk_pq_load(void);
+#define pq_load(...) xgpu_vk_pq_load(__VA_ARGS__)
+XGPU_VK_HIDDEN void xgpu_vk_pq_create(void);
+#define pq_create(...) xgpu_vk_pq_create(__VA_ARGS__)
+XGPU_VK_HIDDEN void xgpu_vk_pq_destroy(void);
+#define pq_destroy(...) xgpu_vk_pq_destroy(__VA_ARGS__)
 XGPU_VK_HIDDEN int xgpu_vk_timing_on(void);
 #define timing_on(...) xgpu_vk_timing_on(__VA_ARGS__)
 XGPU_VK_HIDDEN void xgpu_vk_timing_draw_mark(VkCommandBuffer commands, int after);

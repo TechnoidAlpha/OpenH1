@@ -1747,10 +1747,19 @@ XGPU_VK_HIDDEN void kt_create(void)
 	host_logf(HOST_LOG_INFO, "vulkan: each kernel timed every %d frames (debug.kernel_times)", kt.every);
 }
 
+static void pq_frame_begin(void);
+static void pq_pass_begin(VkCommandBuffer commands);
+static void pq_named(VkCommandBuffer commands, const char *name, int after);
+static void pq_submit_main(void);
+static void pq_submit_early(void);
+static void pq_frame_end(uint64_t serial);
+static void pq_collect(void);
+
 /* (a submission's recording begun: the frame timed from here, every
 kt.every frames, once the last timed frame was read back) */
 XGPU_VK_HIDDEN void kt_frame_begin(void)
 {
+	pq_frame_begin();
 	if (!kt.every || kt.active || kt.pending || vk.frame % (uint64_t)kt.every)
 		return;
 	vkResetQueryPool(vk.device, kt.pool, 0, KT_QUERIES);
@@ -1935,6 +1944,7 @@ XGPU_VK_HIDDEN void kt_pass_begin(VkCommandBuffer commands)
 {
 	struct kt_key key;
 
+	pq_pass_begin(commands);
 	if (!kt.active)
 		return;
 	kt_key_clear(&key, KT_PASS);
@@ -2022,6 +2032,7 @@ XGPU_VK_HIDDEN void kt_play(VkCommandBuffer main, const struct segment *segment)
 discards (with them its last segment's, kt_play), and the early one's */
 XGPU_VK_HIDDEN void kt_submit_main(void)
 {
+	pq_submit_main();
 	if (!kt.active)
 		return;
 	kt.named = NULL;
@@ -2036,6 +2047,7 @@ XGPU_VK_HIDDEN void kt_submit_main(void)
 
 XGPU_VK_HIDDEN void kt_submit_early(void)
 {
+	pq_submit_early();
 	if (!kt.active || kt.early_key.place == KT_NONE)
 		return;
 	kt_mark(vk.slot->early, kt.early_key.label, 1);
@@ -2045,6 +2057,7 @@ XGPU_VK_HIDDEN void kt_submit_early(void)
 /* (the frame's last submission made) */
 XGPU_VK_HIDDEN void kt_frame_end(uint64_t serial)
 {
+	pq_frame_end(serial);
 	if (!kt.active)
 		return;
 	kt.active = 0;
@@ -2117,6 +2130,7 @@ XGPU_VK_HIDDEN void kt_collect(void)
 	uint32_t index;
 	VkResult result;
 
+	pq_collect();
 	if (!kt.pending || kt.serial > completed_serial())
 		return;
 	kt.pending = 0;
@@ -2145,6 +2159,742 @@ XGPU_VK_HIDDEN void kt_collect(void)
 	}
 	xgpu_vulkan_kernel_frame(kt.frame, marks, kt.used, (double)vk.properties.limits.timestampPeriod * 1e-6, mask);
 }
+
+/* ---------- per-kernel hardware performance counters (HALO_VK_PERF_QUERY)
+
+Zero-overhead when HALO_VK_PERF_QUERY is unset or "0": no device extension is
+requested, no profiling lock is acquired, and no query pool is created.
+Modes:
+  read | 1 : GPU active cycles, Waves, VALU Busy, VRAM read size (1 pass)
+  cache    : GPU active cycles, Waves, VALU Busy, VRAM write size, L0/L1/L2 hit ratio (1 pass)
+  list     : log all available queue-family counters at startup and disable profiling */
+
+#ifdef VK_KHR_performance_query
+
+#define PQ_QUERIES 512
+#define PQ_MAX_COUNTERS 8
+#define PQ_MAX_LABELS 256
+#define PQ_LABEL_LEN 96
+
+enum { PQ_MODE_OFF = 0, PQ_MODE_READ, PQ_MODE_CACHE, PQ_MODE_LIST };
+
+struct pq_target
+{
+	const char *name;
+	const char *tag;
+};
+
+struct pq_buffers
+{
+	uint16_t slot_labels[PQ_QUERIES];
+	uint8_t slot_closed[PQ_QUERIES];
+	char labels[PQ_MAX_LABELS][PQ_LABEL_LEN];
+	VkPerformanceCounterResultKHR results[PQ_QUERIES * PQ_MAX_COUNTERS];
+};
+
+static struct
+{
+	int mode, ready, active, pending, full, lock_held;
+	int in_query, cycles_counter, bytes_counter, wait_retries;
+	uint32_t counter_count, used, open_slot, label_count;
+	uint32_t counter_indices[PQ_MAX_COUNTERS];
+	VkPerformanceCounterUnitKHR counter_units[PQ_MAX_COUNTERS];
+	VkPerformanceCounterStorageKHR counter_storages[PQ_MAX_COUNTERS];
+	const char *counter_tags[PQ_MAX_COUNTERS];
+	char counter_names[PQ_MAX_COUNTERS][64];
+	uint64_t frame, serial;
+	VkQueryPool pool;
+	VkCommandBuffer open_cmd;
+	PFN_vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR enumerate_counters;
+	PFN_vkGetPhysicalDeviceQueueFamilyPerformanceQueryPassesKHR get_passes;
+	PFN_vkAcquireProfilingLockKHR acquire_lock;
+	PFN_vkReleaseProfilingLockKHR release_lock;
+	PFN_vkDestroyQueryPool destroy_pool;
+	struct pq_buffers *buf;
+} pq;
+
+static int pq_strieq(const char *a, const char *b)
+{
+	if (!a || !b)
+		return 0;
+	while (*a && *b)
+	{
+		if (tolower((unsigned char)*a) != tolower((unsigned char)*b))
+			return 0;
+		a++;
+		b++;
+	}
+	return *a == 0 && *b == 0;
+}
+
+static int pq_parse_mode(const char *env, int warn)
+{
+	if (!env || !*env || !strcmp(env, "0"))
+		return PQ_MODE_OFF;
+	if (pq_strieq(env, "read") || !strcmp(env, "1"))
+		return PQ_MODE_READ;
+	if (pq_strieq(env, "cache"))
+		return PQ_MODE_CACHE;
+	if (pq_strieq(env, "list"))
+		return PQ_MODE_LIST;
+	if (warn)
+		host_logf(HOST_LOG_WARN, "vulkan: perf_query: unknown HALO_VK_PERF_QUERY=\"%s\" (use read, 1, cache, or list)", env);
+	return PQ_MODE_OFF;
+}
+
+static const char *pq_unit_name(VkPerformanceCounterUnitKHR unit)
+{
+	switch (unit)
+	{
+	case VK_PERFORMANCE_COUNTER_UNIT_GENERIC_KHR: return "GENERIC";
+	case VK_PERFORMANCE_COUNTER_UNIT_PERCENTAGE_KHR: return "PERCENTAGE";
+	case VK_PERFORMANCE_COUNTER_UNIT_NANOSECONDS_KHR: return "NANOSECONDS";
+	case VK_PERFORMANCE_COUNTER_UNIT_BYTES_KHR: return "BYTES";
+	case VK_PERFORMANCE_COUNTER_UNIT_BYTES_PER_SECOND_KHR: return "BYTES_PER_SECOND";
+	case VK_PERFORMANCE_COUNTER_UNIT_KELVIN_KHR: return "KELVIN";
+	case VK_PERFORMANCE_COUNTER_UNIT_WATTS_KHR: return "WATTS";
+	case VK_PERFORMANCE_COUNTER_UNIT_VOLTS_KHR: return "VOLTS";
+	case VK_PERFORMANCE_COUNTER_UNIT_AMPS_KHR: return "AMPS";
+	case VK_PERFORMANCE_COUNTER_UNIT_HERTZ_KHR: return "HERTZ";
+	case VK_PERFORMANCE_COUNTER_UNIT_CYCLES_KHR: return "CYCLES";
+	default: return "UNKNOWN";
+	}
+}
+
+static const char *pq_storage_name(VkPerformanceCounterStorageKHR storage)
+{
+	switch (storage)
+	{
+	case VK_PERFORMANCE_COUNTER_STORAGE_INT32_KHR: return "INT32";
+	case VK_PERFORMANCE_COUNTER_STORAGE_INT64_KHR: return "INT64";
+	case VK_PERFORMANCE_COUNTER_STORAGE_UINT32_KHR: return "UINT32";
+	case VK_PERFORMANCE_COUNTER_STORAGE_UINT64_KHR: return "UINT64";
+	case VK_PERFORMANCE_COUNTER_STORAGE_FLOAT32_KHR: return "FLOAT32";
+	case VK_PERFORMANCE_COUNTER_STORAGE_FLOAT64_KHR: return "FLOAT64";
+	default: return "UNKNOWN";
+	}
+}
+
+static const char *pq_scope_name(VkPerformanceCounterScopeKHR scope)
+{
+	switch (scope)
+	{
+	case VK_PERFORMANCE_COUNTER_SCOPE_COMMAND_BUFFER_KHR: return "COMMAND_BUFFER";
+	case VK_PERFORMANCE_COUNTER_SCOPE_RENDER_PASS_KHR: return "RENDER_PASS";
+	case VK_PERFORMANCE_COUNTER_SCOPE_COMMAND_KHR: return "COMMAND";
+	default: return "UNKNOWN";
+	}
+}
+
+static int pq_unit_is_additive(VkPerformanceCounterUnitKHR unit)
+{
+	return unit == VK_PERFORMANCE_COUNTER_UNIT_GENERIC_KHR ||
+		unit == VK_PERFORMANCE_COUNTER_UNIT_NANOSECONDS_KHR ||
+		unit == VK_PERFORMANCE_COUNTER_UNIT_BYTES_KHR ||
+		unit == VK_PERFORMANCE_COUNTER_UNIT_CYCLES_KHR;
+}
+
+static double pq_result_as_double(const VkPerformanceCounterResultKHR *r, VkPerformanceCounterStorageKHR storage)
+{
+	switch (storage)
+	{
+	case VK_PERFORMANCE_COUNTER_STORAGE_INT32_KHR: return (double)r->int32;
+	case VK_PERFORMANCE_COUNTER_STORAGE_INT64_KHR: return (double)r->int64;
+	case VK_PERFORMANCE_COUNTER_STORAGE_UINT32_KHR: return (double)r->uint32;
+	case VK_PERFORMANCE_COUNTER_STORAGE_UINT64_KHR: return (double)r->uint64;
+	case VK_PERFORMANCE_COUNTER_STORAGE_FLOAT32_KHR: return (double)r->float32;
+	case VK_PERFORMANCE_COUNTER_STORAGE_FLOAT64_KHR: return r->float64;
+	default: return 0.0;
+	}
+}
+
+static int pq_format_counter(char *out, size_t size, const char *tag, double val,
+	VkPerformanceCounterUnitKHR unit, VkPerformanceCounterStorageKHR storage)
+{
+	if (unit == VK_PERFORMANCE_COUNTER_UNIT_BYTES_KHR)
+		return snprintf(out, size, " | %s=%.2f MB", tag, (val > 0.0 ? val : 0.0) / (1024.0 * 1024.0));
+	if (unit == VK_PERFORMANCE_COUNTER_UNIT_PERCENTAGE_KHR)
+		return snprintf(out, size, " | %s=%.1f%%", tag, val);
+	if (unit == VK_PERFORMANCE_COUNTER_UNIT_NANOSECONDS_KHR)
+		return snprintf(out, size, " | %s=%.3f ms", tag, val * 1e-6);
+	if (unit == VK_PERFORMANCE_COUNTER_UNIT_CYCLES_KHR || !strcmp(tag, "cycles") || !strcmp(tag, "waves") ||
+		(storage != VK_PERFORMANCE_COUNTER_STORAGE_FLOAT32_KHR &&
+		storage != VK_PERFORMANCE_COUNTER_STORAGE_FLOAT64_KHR))
+		return snprintf(out, size, " | %s=%llu", tag, (unsigned long long)(val > 0.0 ? val + 0.5 : 0.0));
+	return snprintf(out, size, " | %s=%.1f", tag, val);
+}
+
+static int pq_enumerate_all(uint32_t *out_count, VkPerformanceCounterKHR **out_counters,
+	VkPerformanceCounterDescriptionKHR **out_descs)
+{
+	uint32_t count = 0, i;
+	VkPerformanceCounterKHR *counters;
+	VkPerformanceCounterDescriptionKHR *descs;
+	VkResult res;
+
+	*out_count = 0;
+	*out_counters = NULL;
+	*out_descs = NULL;
+	res = pq.enumerate_counters(vk.physical, vk.queue_family, &count, NULL, NULL);
+	if (res != VK_SUCCESS || !count)
+	{
+		host_logf(HOST_LOG_WARN, "vulkan: perf_query: queue family %u exposes 0 counters (%s)",
+			vk.queue_family, result_name(res));
+		return 0;
+	}
+	counters = (VkPerformanceCounterKHR *)calloc(count, sizeof(*counters));
+	descs = (VkPerformanceCounterDescriptionKHR *)calloc(count, sizeof(*descs));
+	if (!counters || !descs)
+	{
+		free(counters);
+		free(descs);
+		return 0;
+	}
+	for (i = 0; i < count; i++)
+	{
+		counters[i].sType = VK_STRUCTURE_TYPE_PERFORMANCE_COUNTER_KHR;
+		descs[i].sType = VK_STRUCTURE_TYPE_PERFORMANCE_COUNTER_DESCRIPTION_KHR;
+	}
+	res = pq.enumerate_counters(vk.physical, vk.queue_family, &count, counters, descs);
+	if (res != VK_SUCCESS && res != VK_INCOMPLETE)
+	{
+		host_logf(HOST_LOG_WARN, "vulkan: perf_query: counter enumeration failed (%s)", result_name(res));
+		free(counters);
+		free(descs);
+		return 0;
+	}
+	*out_count = count;
+	*out_counters = counters;
+	*out_descs = descs;
+	return 1;
+}
+
+XGPU_VK_HIDDEN int pq_mode_wanted(const char *env)
+{
+	return pq_parse_mode(env, 1) != PQ_MODE_OFF;
+}
+
+XGPU_VK_HIDDEN void pq_enable(const char *env)
+{
+	memset(&pq, 0, sizeof(pq));
+	pq.mode = pq_parse_mode(env, 0);
+	pq.cycles_counter = -1;
+	pq.bytes_counter = -1;
+}
+
+XGPU_VK_HIDDEN void pq_load(void)
+{
+	VkAcquireProfilingLockInfoKHR lock_info;
+	VkResult res;
+
+	if (pq.mode == PQ_MODE_OFF)
+		return;
+	pq.enumerate_counters = (PFN_vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR)
+		vkGetInstanceProcAddr(vk.instance, "vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR");
+	pq.get_passes = (PFN_vkGetPhysicalDeviceQueueFamilyPerformanceQueryPassesKHR)
+		vkGetInstanceProcAddr(vk.instance, "vkGetPhysicalDeviceQueueFamilyPerformanceQueryPassesKHR");
+	pq.acquire_lock = (PFN_vkAcquireProfilingLockKHR)
+		vkGetDeviceProcAddr(vk.device, "vkAcquireProfilingLockKHR");
+	pq.release_lock = (PFN_vkReleaseProfilingLockKHR)
+		vkGetDeviceProcAddr(vk.device, "vkReleaseProfilingLockKHR");
+	pq.destroy_pool = (PFN_vkDestroyQueryPool)
+		vkGetDeviceProcAddr(vk.device, "vkDestroyQueryPool");
+	if (!pq.enumerate_counters || !pq.get_passes || !pq.acquire_lock || !pq.release_lock)
+	{
+		host_logf(HOST_LOG_WARN, "vulkan: perf_query: missing VK_KHR_performance_query entry points; disabling");
+		pq.mode = PQ_MODE_OFF;
+		return;
+	}
+	if (pq.mode == PQ_MODE_LIST)
+	{
+		uint32_t count = 0, i;
+		VkPerformanceCounterKHR *counters = NULL;
+		VkPerformanceCounterDescriptionKHR *descs = NULL;
+
+		if (pq_enumerate_all(&count, &counters, &descs))
+		{
+			host_logf(HOST_LOG_INFO, "vulkan: perf_query: queue_family=%u exposes %u performance counters:",
+				vk.queue_family, count);
+			for (i = 0; i < count; i++)
+			{
+				host_logf(HOST_LOG_INFO, "vulkan: perf_query:   [%u] category=\"%s\" | name=\"%s\" | unit=%s | storage=%s | scope=%s",
+					i, descs[i].category, descs[i].name, pq_unit_name(counters[i].unit),
+					pq_storage_name(counters[i].storage), pq_scope_name(counters[i].scope));
+			}
+			free(counters);
+			free(descs);
+		}
+		pq.mode = PQ_MODE_OFF;
+		return;
+	}
+	memset(&lock_info, 0, sizeof(lock_info));
+	lock_info.sType = VK_STRUCTURE_TYPE_ACQUIRE_PROFILING_LOCK_INFO_KHR;
+	lock_info.timeout = 1000000000ULL;
+	res = pq.acquire_lock(vk.device, &lock_info);
+	if (res != VK_SUCCESS)
+	{
+		host_logf(HOST_LOG_WARN, "vulkan: perf_query: vkAcquireProfilingLockKHR failed (%s); disabling",
+			result_name(res));
+		pq.mode = PQ_MODE_OFF;
+		return;
+	}
+	pq.lock_held = 1;
+}
+
+XGPU_VK_HIDDEN void pq_create(void)
+{
+	static const struct pq_target read_targets[] =
+	{
+		{ "GPU active cycles", "cycles" },
+		{ "Waves",             "waves" },
+		{ "VALU Busy",         "valu_busy" },
+		{ "VRAM read size",    "vram_read" },
+	};
+	static const struct pq_target cache_targets[] =
+	{
+		{ "GPU active cycles",  "cycles" },
+		{ "Waves",              "waves" },
+		{ "VALU Busy",          "valu_busy" },
+		{ "VRAM write size",    "vram_write" },
+		{ "L0 cache hit ratio", "L0" },
+		{ "L1 cache hit ratio", "L1" },
+		{ "L2 cache hit ratio", "L2" },
+	};
+	const struct pq_target *targets;
+	uint32_t target_count, total = 0, t, i, passes;
+	VkPerformanceCounterKHR *counters = NULL;
+	VkPerformanceCounterDescriptionKHR *descs = NULL;
+	VkQueryPoolPerformanceCreateInfoKHR perf_ci;
+	VkQueryPoolCreateInfo pool_ci;
+	char summary[256];
+	size_t summary_used = 0;
+
+	if (pq.mode == PQ_MODE_OFF || !pq.lock_held)
+		return;
+	if (!pq_enumerate_all(&total, &counters, &descs))
+	{
+		pq_destroy();
+		return;
+	}
+	if (pq.mode == PQ_MODE_CACHE)
+	{
+		targets = cache_targets;
+		target_count = (uint32_t)(sizeof(cache_targets) / sizeof(cache_targets[0]));
+	}
+	else
+	{
+		targets = read_targets;
+		target_count = (uint32_t)(sizeof(read_targets) / sizeof(read_targets[0]));
+	}
+	pq.counter_count = 0;
+	for (t = 0; t < target_count && pq.counter_count < PQ_MAX_COUNTERS; t++)
+	{
+		int found = 0;
+
+		for (i = 0; i < total; i++)
+		{
+			if (pq_strieq(descs[i].name, targets[t].name))
+			{
+				uint32_t dst = pq.counter_count++;
+
+				pq.counter_indices[dst] = i;
+				/* RADV Mesa 26.3 reports L0/L1/L2 cache hit ratios with unit=BYTES;
+				 * override to PERCENTAGE so they are averaged (not summed) and printed cleanly. */
+				pq.counter_units[dst] = (!strcmp(targets[t].tag, "L0") || !strcmp(targets[t].tag, "L1") ||
+					!strcmp(targets[t].tag, "L2")) ?
+					VK_PERFORMANCE_COUNTER_UNIT_PERCENTAGE_KHR : counters[i].unit;
+				pq.counter_storages[dst] = counters[i].storage;
+				pq.counter_tags[dst] = targets[t].tag;
+				snprintf(pq.counter_names[dst], sizeof(pq.counter_names[dst]), "%s", descs[i].name);
+				found = 1;
+				break;
+			}
+		}
+		if (!found)
+			host_logf(HOST_LOG_INFO, "vulkan: perf_query: counter \"%s\" not exposed; skipping", targets[t].name);
+	}
+	free(counters);
+	free(descs);
+	if (!pq.counter_count)
+	{
+		host_logf(HOST_LOG_WARN, "vulkan: perf_query: no matching counters available; disabling");
+		pq_destroy();
+		return;
+	}
+	memset(&perf_ci, 0, sizeof(perf_ci));
+	while (pq.counter_count > 0)
+	{
+		perf_ci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_PERFORMANCE_CREATE_INFO_KHR;
+		perf_ci.pNext = NULL;
+		perf_ci.queueFamilyIndex = vk.queue_family;
+		perf_ci.counterIndexCount = pq.counter_count;
+		perf_ci.pCounterIndices = pq.counter_indices;
+		passes = 0;
+		pq.get_passes(vk.physical, &perf_ci, &passes);
+		if (passes == 1)
+			break;
+		host_logf(HOST_LOG_WARN, "vulkan: perf_query: dropping trailing counter \"%s\" (%u passes > 1)",
+			pq.counter_names[pq.counter_count - 1], passes);
+		pq.counter_count--;
+	}
+	if (!pq.counter_count)
+	{
+		host_logf(HOST_LOG_WARN, "vulkan: perf_query: no 1-pass counter subset available; disabling");
+		pq_destroy();
+		return;
+	}
+	pq.cycles_counter = -1;
+	pq.bytes_counter = -1;
+	summary[0] = 0;
+	for (i = 0; i < pq.counter_count; i++)
+	{
+		int wrote;
+
+		if (!strcmp(pq.counter_tags[i], "cycles"))
+			pq.cycles_counter = (int)i;
+		if (pq.bytes_counter < 0 && pq.counter_units[i] == VK_PERFORMANCE_COUNTER_UNIT_BYTES_KHR)
+			pq.bytes_counter = (int)i;
+		wrote = snprintf(summary + summary_used, sizeof(summary) - summary_used, "%s%s(%u)",
+			i ? ", " : "", pq.counter_tags[i], pq.counter_indices[i]);
+		if (wrote > 0 && (size_t)wrote < sizeof(summary) - summary_used)
+			summary_used += (size_t)wrote;
+	}
+	memset(&pool_ci, 0, sizeof(pool_ci));
+	pool_ci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+	pool_ci.pNext = &perf_ci;
+	pool_ci.queryType = VK_QUERY_TYPE_PERFORMANCE_QUERY_KHR;
+	pool_ci.queryCount = PQ_QUERIES;
+	if (!check(vkCreateQueryPool(vk.device, &pool_ci, NULL, &pq.pool), "vkCreateQueryPool (perf_query)"))
+	{
+		pq_destroy();
+		return;
+	}
+	pq.buf = (struct pq_buffers *)calloc(1, sizeof(*pq.buf));
+	if (!pq.buf)
+	{
+		pq_destroy();
+		return;
+	}
+	pq.ready = 1;
+	host_logf(HOST_LOG_INFO, "vulkan: perf_query: mode=%s active (1-pass, %u counters: %s; cadence=%u frames from frame 30)",
+		pq.mode == PQ_MODE_CACHE ? "cache" : "read", pq.counter_count, summary,
+		kt.every > 0 ? (unsigned)kt.every : 30u);
+}
+
+XGPU_VK_HIDDEN void pq_destroy(void)
+{
+	if (pq.pending && vk.device && vk.timeline && vkGetSemaphoreCounterValue)
+	{
+		completed_serial();
+		pq_collect();
+	}
+	if (pq.pool && vk.device && pq.destroy_pool)
+		pq.destroy_pool(vk.device, pq.pool, NULL);
+	if (pq.lock_held && vk.device && pq.release_lock)
+		pq.release_lock(vk.device);
+	free(pq.buf);
+	memset(&pq, 0, sizeof(pq));
+}
+
+static void pq_close_open(void)
+{
+	if (!pq.in_query || !pq.open_cmd)
+		return;
+	vkCmdEndQuery(pq.open_cmd, pq.pool, pq.open_slot);
+	pq.buf->slot_closed[pq.open_slot] = 1;
+	pq.in_query = 0;
+	pq.open_cmd = VK_NULL_HANDLE;
+}
+
+static uint16_t pq_intern_label(const char *text)
+{
+	uint32_t i;
+
+	for (i = 0; i < pq.label_count; i++)
+		if (!strcmp(pq.buf->labels[i], text))
+			return (uint16_t)i;
+	if (pq.label_count >= PQ_MAX_LABELS)
+		return (uint16_t)(PQ_MAX_LABELS - 1);
+	snprintf(pq.buf->labels[pq.label_count], PQ_LABEL_LEN, "%s", text);
+	return (uint16_t)(pq.label_count++);
+}
+
+static void pq_frame_begin(void)
+{
+	uint64_t every;
+
+	if (!pq.ready || pq.active || pq.pending || vk.frame < 30u)
+		return;
+	every = kt.every > 0 ? (uint64_t)kt.every : 30u;
+	if ((vk.frame % every) != 0u)
+		return;
+	vkResetQueryPool(vk.device, pq.pool, 0, PQ_QUERIES);
+	pq.used = 0;
+	pq.full = 0;
+	pq.in_query = 0;
+	pq.open_cmd = VK_NULL_HANDLE;
+	pq.open_slot = 0;
+	pq.label_count = 0;
+	pq.active = 1;
+	pq.frame = vk.frame;
+}
+
+static void pq_pass_begin(VkCommandBuffer commands)
+{
+	if (!pq.active || !pq.in_query || pq.open_cmd != commands)
+		return;
+	pq_close_open();
+}
+
+static void pq_named(VkCommandBuffer commands, const char *name, int after)
+{
+	char label[PQ_LABEL_LEN];
+	const char *owner;
+	uint32_t slot;
+
+	if (!pq.active || !vk.slot)
+		return;
+	/* Only bracket primary command buffers on vk.queue_family, outside any render pass. */
+	if (commands != vk.slot->main && commands != vk.slot->early)
+		return;
+	if (vk.pass_active && commands == vk.pass_commands)
+		return;
+	if (after)
+	{
+		if (pq.in_query && pq.open_cmd == commands)
+			pq_close_open();
+		return;
+	}
+	if (pq.in_query)
+		pq_close_open();
+	if (!name)
+		return;
+	if (pq.used >= PQ_QUERIES)
+	{
+		pq.full = 1;
+		return;
+	}
+	owner = commands == vk.slot->early ? NULL : vk.pass_owner;
+	if (owner && strcmp(owner, name))
+		snprintf(label, sizeof(label), "%s %s", owner, name);
+	else
+		snprintf(label, sizeof(label), "%s", name);
+	slot = pq.used++;
+	pq.buf->slot_labels[slot] = pq_intern_label(label);
+	pq.buf->slot_closed[slot] = 0;
+	vkCmdBeginQuery(commands, pq.pool, slot, 0);
+	pq.in_query = 1;
+	pq.open_cmd = commands;
+	pq.open_slot = slot;
+}
+
+static void pq_submit_main(void)
+{
+	if (!pq.active || !pq.in_query || !vk.slot || pq.open_cmd != vk.slot->main)
+		return;
+	pq_close_open();
+}
+
+static void pq_submit_early(void)
+{
+	if (!pq.active || !pq.in_query || !vk.slot || pq.open_cmd != vk.slot->early)
+		return;
+	pq_close_open();
+}
+
+static void pq_frame_end(uint64_t serial)
+{
+	if (!pq.active)
+		return;
+	pq.in_query = 0;
+	pq.open_cmd = VK_NULL_HANDLE;
+	pq.active = 0;
+	pq.pending = 1;
+	pq.serial = serial;
+	pq.wait_retries = 0;
+}
+
+static void pq_collect(void)
+{
+	struct pq_agg
+	{
+		uint32_t calls;
+		int nonzero;
+		double weight_sum;
+		double values[PQ_MAX_COUNTERS];
+		double weighted[PQ_MAX_COUNTERS];
+		double unweighted[PQ_MAX_COUNTERS];
+	};
+	static struct pq_agg agg[PQ_MAX_LABELS];
+	uint32_t order[PQ_MAX_LABELS];
+	uint32_t order_count = 0;
+	struct pq_agg total;
+	size_t stride;
+	VkResult res;
+	uint32_t s, c, i, j;
+	int sort_c;
+	char fields[512];
+	size_t used;
+
+	if (!pq.pending || pq.serial > completed_serial())
+		return;
+	if (!pq.used)
+	{
+		pq.pending = 0;
+		return;
+	}
+	stride = (size_t)pq.counter_count * sizeof(VkPerformanceCounterResultKHR);
+	res = vkGetQueryPoolResults(vk.device, pq.pool, 0, pq.used, (size_t)pq.used * stride,
+		pq.buf->results, stride, 0);
+	if (res == VK_NOT_READY && pq.wait_retries < 8)
+	{
+		pq.wait_retries++;
+		return;
+	}
+	pq.pending = 0;
+	if (res != VK_SUCCESS)
+	{
+		host_logf(HOST_LOG_WARN, "vulkan: perf_query: [frame %llu] readback failed (%s)",
+			(unsigned long long)pq.frame, result_name(res));
+		return;
+	}
+	memset(agg, 0, sizeof(agg[0]) * pq.label_count);
+	memset(&total, 0, sizeof(total));
+	for (s = 0; s < pq.used; s++)
+	{
+		const VkPerformanceCounterResultKHR *row;
+		uint16_t lid;
+		struct pq_agg *a;
+		double weight = 0.0;
+
+		if (!pq.buf->slot_closed[s])
+			continue;
+		lid = pq.buf->slot_labels[s];
+		if (lid >= pq.label_count)
+			continue;
+		row = &pq.buf->results[(size_t)s * pq.counter_count];
+		a = &agg[lid];
+		if (pq.cycles_counter >= 0)
+			weight = pq_result_as_double(&row[pq.cycles_counter], pq.counter_storages[pq.cycles_counter]);
+		if (weight < 0.0)
+			weight = 0.0;
+		a->calls++;
+		a->weight_sum += weight;
+		for (c = 0; c < pq.counter_count; c++)
+		{
+			double v = pq_result_as_double(&row[c], pq.counter_storages[c]);
+
+			if (v != 0.0)
+				a->nonzero = 1;
+			if (pq_unit_is_additive(pq.counter_units[c]))
+				a->values[c] += v;
+			else
+			{
+				a->weighted[c] += v * weight;
+				a->unweighted[c] += v;
+			}
+		}
+	}
+	for (i = 0; i < pq.label_count; i++)
+	{
+		struct pq_agg *a = &agg[i];
+
+		if (!a->calls || !a->nonzero)
+			continue;
+		total.calls += a->calls;
+		total.weight_sum += a->weight_sum;
+		for (c = 0; c < pq.counter_count; c++)
+		{
+			if (pq_unit_is_additive(pq.counter_units[c]))
+				total.values[c] += a->values[c];
+			else
+			{
+				a->values[c] = a->weight_sum > 0.0 ? a->weighted[c] / a->weight_sum :
+					a->unweighted[c] / (double)a->calls;
+				total.weighted[c] += a->weighted[c];
+				total.unweighted[c] += a->unweighted[c];
+			}
+		}
+		order[order_count++] = i;
+	}
+	for (c = 0; c < pq.counter_count; c++)
+	{
+		if (!pq_unit_is_additive(pq.counter_units[c]))
+		{
+			total.values[c] = total.weight_sum > 0.0 ? total.weighted[c] / total.weight_sum :
+				(total.calls ? total.unweighted[c] / (double)total.calls : 0.0);
+		}
+	}
+	sort_c = pq.cycles_counter >= 0 ? pq.cycles_counter : (pq.bytes_counter >= 0 ? pq.bytes_counter : 0);
+	for (i = 0; i < order_count; i++)
+	{
+		for (j = i + 1; j < order_count; j++)
+		{
+			double va = agg[order[i]].values[sort_c];
+			double vb = agg[order[j]].values[sort_c];
+
+			if (vb > va)
+			{
+				uint32_t tmp = order[i];
+				order[i] = order[j];
+				order[j] = tmp;
+			}
+		}
+	}
+	for (i = 0; i < order_count; i++)
+	{
+		uint32_t lid = order[i];
+		const struct pq_agg *a = &agg[lid];
+
+		used = 0;
+		fields[0] = 0;
+		for (c = 0; c < pq.counter_count; c++)
+		{
+			int wrote = pq_format_counter(fields + used, sizeof(fields) - used,
+				pq.counter_tags[c], a->values[c], pq.counter_units[c], pq.counter_storages[c]);
+
+			if (wrote > 0 && (size_t)wrote < sizeof(fields) - used)
+				used += (size_t)wrote;
+		}
+		host_logf(HOST_LOG_INFO, "vulkan: perf_query: [frame %llu] %s | calls=%u%s",
+			(unsigned long long)pq.frame, pq.buf->labels[lid], a->calls, fields);
+	}
+	if (order_count > 0)
+	{
+		used = 0;
+		fields[0] = 0;
+		for (c = 0; c < pq.counter_count; c++)
+		{
+			int wrote = pq_format_counter(fields + used, sizeof(fields) - used,
+				pq.counter_tags[c], total.values[c], pq.counter_units[c], pq.counter_storages[c]);
+
+			if (wrote > 0 && (size_t)wrote < sizeof(fields) - used)
+				used += (size_t)wrote;
+		}
+		host_logf(HOST_LOG_INFO, "vulkan: perf_query: [frame %llu] TOTAL | calls=%u%s",
+			(unsigned long long)pq.frame, total.calls, fields);
+	}
+	if (pq.full)
+		host_logf(HOST_LOG_WARN, "vulkan: perf_query: [frame %llu] query pool full (%u slots); later kernels omitted",
+			(unsigned long long)pq.frame, (unsigned)PQ_QUERIES);
+}
+
+#else
+
+XGPU_VK_HIDDEN int pq_mode_wanted(const char *env) { (void)env; return 0; }
+XGPU_VK_HIDDEN void pq_enable(const char *env) { (void)env; }
+XGPU_VK_HIDDEN void pq_load(void) {}
+XGPU_VK_HIDDEN void pq_create(void) {}
+XGPU_VK_HIDDEN void pq_destroy(void) {}
+static void pq_frame_begin(void) {}
+static void pq_pass_begin(VkCommandBuffer commands) { (void)commands; }
+static void pq_named(VkCommandBuffer commands, const char *name, int after) { (void)commands; (void)name; (void)after; }
+static void pq_submit_main(void) {}
+static void pq_submit_early(void) {}
+static void pq_frame_end(uint64_t serial) { (void)serial; }
+static void pq_collect(void) {}
+
+#endif
 
 /* ---------- a frame's GPU time for a caller (xgpu_vulkan_timing_*)
 
@@ -2304,6 +3054,7 @@ void xgpu_vulkan_work_timed(VkCommandBuffer commands, const char *name, int afte
 	if (!after)
 		slot_work(name);
 	kt_named(commands, name, after);
+	pq_named(commands, name, after);
 	if (!timing.active)
 		return;
 	if (after)
