@@ -36,6 +36,7 @@ shows what the host's does. */
 #include "text/unicode.h"
 #include "units/units.h"
 #include "mcc_hud_draw.h"
+#include "glassed_map.h"
 #include "glassed_screen.h"
 #include "royale.h"
 #include "royale_beam.h"
@@ -726,6 +727,53 @@ void royale_hud_player_name(
 	}
 }
 
+boolean royale_hud_action_words(
+	long player_index,
+	wchar_t *text,
+	short count,
+	real *progress)
+{
+	long mate = royale_squadmate_of(player_index);
+	wchar_t name[16];
+
+	*progress = -1.0f;
+	if (royale_player_state(player_index) != ROYALE_PLAYER_ALIVE)
+		return FALSE;
+	/* (Glassed's beacons: the squadmate out, the squad's call to be had,
+	at a beacon still lit or one being held) */
+	if (royale_beacon_may_call(player_index) && royale_hud_beacon_callable(player_index))
+	{
+		real held;
+		short calling = royale_beacon_calling(player_index, &held);
+
+		royale_hud_player_name(mate, name, NUMBEROF(name));
+		if (calling != NONE)
+			usnprintf(text, count - 1, L"CALLING A PELICAN FOR %s", name);
+		else if (royale_beacon_in_reach(player_index) != NONE)
+			usnprintf(text, count - 1, L"HOLD ACTION TO CALL A PELICAN");
+		else
+			usnprintf(text, count - 1, L"%s IS OUT  -  CALL A PELICAN AT A BEACON", name);
+		if (calling != NONE)
+			*progress = held;
+	}
+	else if (royale_player_state(mate) == ROYALE_PLAYER_DOWNED)
+	{
+		real revived = royale_revive_progress(mate);
+
+		royale_hud_player_name(mate, name, NUMBEROF(name));
+		if (revived > 0.0f)
+			usnprintf(text, count - 1, L"REVIVING %s", name);
+		else
+			usnprintf(text, count - 1, L"%s IS DOWN  -  HOLD ACTION BESIDE THEM TO REVIVE", name);
+		if (revived > 0.0f)
+			*progress = revived;
+	}
+	else
+		return FALSE;
+	text[count - 1] = 0;
+	return TRUE;
+}
+
 static void royale_hud_draw_state(
 	short local_player_index,
 	long player_index)
@@ -789,40 +837,17 @@ static void royale_hud_draw_state(
 		break;
 	}
 	case ROYALE_PLAYER_ALIVE:
-		/* (Glassed's beacons: the squadmate out, the squad's call to be had,
-		at a beacon still lit or one being held) */
-		if (royale_beacon_may_call(player_index) && royale_hud_beacon_callable(player_index))
-		{
-			real progress;
-			short calling = royale_beacon_calling(player_index, &progress);
+	{
+		real progress;
 
-			royale_hud_player_name(mate, name, NUMBEROF(name));
-			if (calling != NONE)
-				usnprintf(text, NUMBEROF(text) - 1, L"CALLING A PELICAN FOR %s", name);
-			else if (royale_beacon_in_reach(player_index) != NONE)
-				usnprintf(text, NUMBEROF(text) - 1, L"HOLD ACTION TO CALL A PELICAN");
-			else
-				usnprintf(text, NUMBEROF(text) - 1, L"%s IS OUT  -  CALL A PELICAN AT A BEACON", name);
-			text[NUMBEROF(text) - 1] = 0;
-			royale_hud_text(&bounds, 2, text, &color);
-			if (calling != NONE)
-				royale_hud_bar(&bar, progress, &color);
-		}
-		else if (royale_player_state(mate) == ROYALE_PLAYER_DOWNED)
+		if (royale_hud_action_words(player_index, text, (short)NUMBEROF(text), &progress))
 		{
-			real progress = royale_revive_progress(mate);
-
-			royale_hud_player_name(mate, name, NUMBEROF(name));
-			if (progress > 0.0f)
-				usnprintf(text, NUMBEROF(text) - 1, L"REVIVING %s", name);
-			else
-				usnprintf(text, NUMBEROF(text) - 1, L"%s IS DOWN  -  HOLD ACTION BESIDE THEM TO REVIVE", name);
-			text[NUMBEROF(text) - 1] = 0;
 			royale_hud_text(&bounds, 2, text, &color);
-			if (progress > 0.0f)
+			if (progress >= 0.0f)
 				royale_hud_bar(&bar, progress, &color);
 		}
 		break;
+	}
 	case ROYALE_PLAYER_SPECTATING:
 		royale_hud_player_name(mate, name, NUMBEROF(name));
 		/* (whom they watch is the game's line: dead_spectate.c) */
@@ -1047,9 +1072,10 @@ void royale_hud_draw(
 	royale_hud_draw_beacons(local_player_index, player_index);
 	if (royale_glassed())
 		royale_hud_draw_pods(local_player_index, player_index);
-	/* (the words and the counts give way to Glassed's map while its control
-	is held: glassed_map_screen.c, which has the fire's itself) */
-	if (royale_glassed() && game_engine_scoreboard_alpha(local_player_index) >= 0.5f)
+	/* (the words and the counts give way to Glassed's map while it is up:
+	glassed_map_screen.c, which has the fire's and what the action would do
+	itself) */
+	if (glassed_map_up(local_player_index))
 		return;
 	royale_hud_draw_state(local_player_index, player_index);
 	if (phase >= ROYALE_PHASE_INSERTION)

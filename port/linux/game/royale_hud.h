@@ -30,6 +30,10 @@ at its end; those digits' width and height at a scale of 1 */
 void royale_hud_player_name(long player_index, wchar_t *name, short count);
 void royale_hud_timer_digits(short local_player_index, short right, short top, short value, boolean flash, real scale);
 void royale_hud_digit_size(short *width, short *height);
+/* (the same) what holding action would do for the player now, or does: a
+Pelican called at a beacon, their mate revived; the progress of it, under 0
+while it is not held. FALSE for nothing to say */
+boolean royale_hud_action_words(long player_index, wchar_t *text, short count, real *progress);
 /* the player is the viewer's squadmate */
 boolean royale_hud_squadmate(long viewer_player_index, long player_index);
 

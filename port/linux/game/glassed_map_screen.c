@@ -113,6 +113,9 @@ the column's; and the map's beside the column's */
 #define GLASSED_MAP_FILL_BAND 0x90000000UL
 
 #define GLASSED_MAP_METRES 3.048f
+/* a way to safe ground goes so far past the surge (world units, as the
+HUD's) */
+#define GLASSED_MAP_SAFE_MARGIN 3.0f
 #define GLASSED_MAP_PI 3.14159265f
 
 /* the waypoints' kinds (hud_nav_points.c): on the screen, off it (the
@@ -254,10 +257,14 @@ static real const glassed_map_name_moves[][2] =
 /* where each view's names are (glassed_map_name_moves), so that they stay */
 static short glassed_map_name_at[MAXIMUM_LOCAL_PLAYERS][GLASSED_MAP_MOST_NAMES];
 
-/* what the map took of the game's thread while it was up, for the log's
-line once it is let go */
+/* each view's map while it is up: the frame it was last drawn in
+(render.frame_index) and how far up; and, where the log has it
+(glassed_map_logs), the frames it was up and what they took of the game's
+thread */
 static struct
 {
+	long frame_index;
+	real alpha;
 	unsigned long frames;
 	unsigned long time; /* microseconds */
 	unsigned long most;
@@ -270,6 +277,21 @@ boolean glassed_map_shown(
 	short phase)
 {
 	return glassed && phase > ROYALE_PHASE_NONE && phase < ROYALE_PHASE_RESULTS;
+}
+
+short glassed_map_safety(
+	boolean everything,
+	real target,
+	real depth,
+	real target_depth)
+{
+	if (everything)
+		return _glassed_map_safety_glassed;
+	/* (the next surge lands on the last of the land) */
+	if (target >= 0.9999f)
+		return _glassed_map_safety_nowhere;
+	/* (safe: past where the next surge lands) */
+	return depth > 0.0f || target_depth > 0.0f ? _glassed_map_safety_away : _glassed_map_safety_here;
 }
 
 long glassed_map_fire_metres(
@@ -410,7 +432,7 @@ static void glassed_map_fill(
 	glassed_map_quad(bitmap, x, y, u, v, glassed_map_color(view, 0x00FFFFFFUL, 1.0f));
 }
 
-/* a straight line, its edges soft (the island's texture's cut of one) */
+/* a straight line, its edges soft */
 static void glassed_map_line(
 	struct glassed_map_view const *view,
 	real x0,
@@ -419,12 +441,14 @@ static void glassed_map_line(
 	real y1,
 	pixel32 color)
 {
+	real top, bottom;
+	struct bitmap_data *cut = glassed_map_line_cut(&top, &bottom);
 	real dx = x1 - x0, dy = y1 - y0;
 	real length = sqrtf(dx * dx + dy * dy);
 	real x[4], y[4], u[4], v[4];
-	real half, top, bottom;
+	real half;
 
-	if (!view->island || length <= 0.0f)
+	if (!cut || length <= 0.0f)
 		return;
 	/* (half its width to each side, and half its soft edge) */
 	half = 0.6f * GLASSED_MAP_LINE_WIDTH * view->layout.scale / length;
@@ -438,11 +462,10 @@ static void glassed_map_line(
 	y[2] = y1 + dx;
 	x[3] = x0 - dy;
 	y[3] = y0 + dx;
-	glassed_map_line_cut(&top, &bottom);
 	u[0] = u[1] = u[2] = u[3] = 0.5f;
 	v[0] = v[1] = top;
 	v[2] = v[3] = bottom;
-	glassed_map_quad(view->island, x, y, u, v, color);
+	glassed_map_quad(cut, x, y, u, v, color);
 }
 
 /* the HUD's font's line's height at a size (1 its own) */
@@ -973,11 +996,13 @@ static void glassed_map_marker_label(
 		marker->kind == GLASSED_SCREEN_MARKER_YOU || marker->kind == GLASSED_SCREEN_MARKER_SQUAD);
 }
 
-/* the words beside a marker: a mate's name, a pod's count, the Hunters */
+/* the words beside a marker: a mate's name, a pod's count, the Hunters (the
+first of its kind on the map, or not) */
 static void glassed_map_marker_words(
 	struct glassed_map_view const *view,
 	struct glassed_screen_marker const *marker,
 	wchar_t const *mate_name,
+	boolean first,
 	real x,
 	real y)
 {
@@ -1007,8 +1032,8 @@ static void glassed_map_marker_words(
 		color = GLASSED_MAP_NEXT;
 		break;
 	case GLASSED_SCREEN_MARKER_HUNTERS:
-		/* (one word for the pair) */
-		if (marker->index != 0)
+		/* (one word for the pair, the one's that lives) */
+		if (!first)
 			return;
 		usnprintf(text, NUMBEROF(text) - 1, L"HUNTERS");
 		color = GLASSED_MAP_RED;
@@ -1124,6 +1149,7 @@ static real glassed_map_words(
 		L"south", L"south-east" };
 	struct glassed_map_layout const *layout = &view->layout;
 	struct royale_glassed_config const *glassed = royale_glassed_config_get();
+	struct royale_map_config const *config = royale_map_config_get();
 	long player_index = local_player_get_player_index(view->local_player_index);
 	long unit_index = player_get(player_index)->unit_index;
 	enum royale_player_state state = royale_player_state(player_index);
@@ -1131,17 +1157,19 @@ static real glassed_map_words(
 	real_point3d origin;
 	real_point2d ring;
 	boolean on_island = unit_index != NONE && (state == ROYALE_PLAYER_ALIVE || state == ROYALE_PLAYER_DOWNED);
+	short safety;
 	wchar_t text[64];
 
 	text[NUMBEROF(text) - 1] = 0;
 	if (on_island)
 		object_get_origin(unit_index, &origin);
 	if (!royale_beam_hud_state(on_island ? &origin : NULL, &beam))
-	{
-		return glassed_map_column_line(view, y, GLASSED_MAP_TEXT, model->fire == GLASSED_SCREEN_FIRE_ALL ?
-			L"The whole island is glassed." : L"The fire has not come yet.");
-	}
-	if (on_island)
+		return glassed_map_column_line(view, y, GLASSED_MAP_TEXT, L"The fire has not come yet.");
+	safety = glassed_map_safety(model->fire == GLASSED_SCREEN_FIRE_ALL, royale_beam_target(), beam.depth,
+		beam.target_depth);
+	if (safety == _glassed_map_safety_glassed)
+		y = glassed_map_column_line(view, y, GLASSED_MAP_RED, L"The whole island is glassed.");
+	else if (on_island)
 	{
 		if (beam.depth > 0.0f)
 			y = glassed_map_column_line(view, y, GLASSED_MAP_RED, L"You are in the fire.");
@@ -1151,14 +1179,27 @@ static real glassed_map_words(
 				glassed_map_fire_metres(ring.x, ring.y, model->radius, origin.x, origin.y));
 			y = glassed_map_column_line(view, y, GLASSED_MAP_TEXT, text);
 		}
-		/* (safe: past where the next surge lands) */
-		if (beam.depth > 0.0f || beam.target_depth > 0.0f)
+		if (safety == _glassed_map_safety_nowhere)
+			y = glassed_map_column_line(view, y, GLASSED_MAP_TEXT, L"No safe ground is left.");
+		else if (safety == _glassed_map_safety_here)
+			y = glassed_map_column_line(view, y, GLASSED_MAP_TEXT, L"You are on safe ground.");
+		else
 		{
-			usnprintf(text, NUMBEROF(text) - 1, L"Safe ground is %s.", ways[glassed_screen_way(beam.safe.i, beam.safe.j) & 7]);
+			real_vector2d way = beam.safe;
+			real x = origin.x, refuge_y = origin.y;
+
+			/* (off the play area the way from the beam may be farther out:
+			to the nearest safe ground there is) */
+			if (config && (origin.x < config->bounds.minimum.x || origin.x > config->bounds.maximum.x ||
+				origin.y < config->bounds.minimum.y || origin.y > config->bounds.maximum.y) &&
+				royale_beam_refuge(TRUE, GLASSED_MAP_SAFE_MARGIN, &x, &refuge_y))
+			{
+				way.i = x - origin.x;
+				way.j = refuge_y - origin.y;
+			}
+			usnprintf(text, NUMBEROF(text) - 1, L"Safe ground is %s.", ways[glassed_screen_way(way.i, way.j) & 7]);
 			y = glassed_map_column_line(view, y, GLASSED_MAP_TEXT, text);
 		}
-		else
-			y = glassed_map_column_line(view, y, GLASSED_MAP_TEXT, L"You are on safe ground.");
 	}
 	if (beam.gulag_closed_ticks != NONE)
 		y = glassed_map_column_line(view, y, GLASSED_MAP_TEXT, L"The gulag is closed.");
@@ -1194,6 +1235,51 @@ static real glassed_map_words(
 		y += (real)digit_height * size;
 	}
 	return y;
+}
+
+/* what holding action would do, or does, with its bar: the HUD's own line,
+which the panel covers; to the right in the footer, or over the map's foot
+where there is none */
+static void glassed_map_action(
+	struct glassed_map_view const *view)
+{
+	struct glassed_map_layout const *layout = &view->layout;
+	real scale = layout->scale;
+	real height = glassed_map_text_height(layout->text);
+	real x0 = layout->x0 + 140.0f * scale, x1 = layout->x1 - 12.0f * scale;
+	real y = layout->y1 - 0.5f * (GLASSED_MAP_PANEL_Y1 - GLASSED_MAP_PANEL_FOOTER) * scale;
+	real progress;
+	wchar_t text[96];
+
+	if (!royale_hud_action_words(local_player_get_player_index(view->local_player_index), text, (short)NUMBEROF(text),
+		&progress))
+	{
+		return;
+	}
+	if (layout->compact)
+	{
+		x0 = layout->map_x0;
+		x1 = layout->map_x1;
+		y = layout->map_y1 - 0.5f * height - 4.0f;
+		menu_shape_rounded_box(x0, y - 0.5f * height - 2.0f, x1, layout->map_y1, 0.0f, 0.0f,
+			glassed_map_faded(view, GLASSED_MAP_FILL_FOOT), 0);
+		x0 += 4.0f;
+		x1 -= 4.0f;
+	}
+	if (progress >= 0.0f)
+	{
+		real bar = y + 0.5f * height;
+
+		menu_shape_rounded_box(x0, bar, x1, bar + 2.0f, 0.0f, 0.0f, glassed_map_color(view, GLASSED_MAP_PALE, 0.25f), 0);
+		if (progress > 0.0f)
+		{
+			menu_shape_rounded_box(x0, bar, x0 + MIN(progress, 1.0f) * (x1 - x0), bar + 2.0f, 0.0f, 0.0f,
+				glassed_map_color(view, GLASSED_MAP_PALE, 1.0f), 0);
+		}
+		y -= 1.0f;
+	}
+	glassed_map_text(view, x0, y - 0.5f * height, x1 - x0, layout->compact ? 2 : 1, layout->text, GLASSED_MAP_PALE, 1.0f,
+		text);
 }
 
 /* the whole screen; the island goes so far across and down its texture */
@@ -1250,16 +1336,13 @@ static void glassed_map_screen(
 
 	glassed_map_panel(view);
 	if (view->island)
-	{
-		struct bitmap_data *wash = NULL;
-
 		glassed_map_fill(view, view->island, across, down);
-		if (model->fire != GLASSED_SCREEN_FIRE_NONE)
-		{
-			wash = glassed_map_wash(model->fire == GLASSED_SCREEN_FIRE_ALL,
-				(ring_x - layout->map_x0) / (layout->map_x1 - layout->map_x0),
-				(ring_y - layout->map_y0) / (layout->map_y1 - layout->map_y0), model->radius);
-		}
+	if (model->fire != GLASSED_SCREEN_FIRE_NONE)
+	{
+		struct bitmap_data *wash = glassed_map_wash(model->fire == GLASSED_SCREEN_FIRE_ALL,
+			(ring_x - layout->map_x0) / (layout->map_x1 - layout->map_x0),
+			(ring_y - layout->map_y0) / (layout->map_y1 - layout->map_y0), model->radius);
+
 		if (wash)
 			glassed_map_fill(view, wash, across, down);
 	}
@@ -1299,7 +1382,8 @@ static void glassed_map_screen(
 			continue;
 		}
 		glassed_map_marker(view, marker, marker_x[index], marker_y[index]);
-		glassed_map_marker_words(view, marker, name, marker_x[index], marker_y[index]);
+		glassed_map_marker_words(view, marker, name, !index || model->markers[index - 1].kind != marker->kind,
+			marker_x[index], marker_y[index]);
 	}
 	if (ring)
 	{
@@ -1319,6 +1403,7 @@ static void glassed_map_screen(
 	{
 		/* (the key under the words) */
 		glassed_map_key(view, glassed_map_words(view, model, layout->column_y) + GLASSED_MAP_COMPACT_MARGIN, beam_turn);
+		glassed_map_action(view);
 		return;
 	}
 	{
@@ -1338,6 +1423,7 @@ static void glassed_map_screen(
 		}
 		glassed_map_text(view, layout->x0 + 12.0f * scale, footer, 400.0f * scale, 0, layout->text, GLASSED_MAP_PALE, 1.0f,
 			L"LET GO TO CLOSE");
+		glassed_map_action(view);
 		y = glassed_map_key(view, layout->column_y, beam_turn) + 3.0f * scale;
 		menu_shape_rounded_box(layout->column_x0, y, layout->column_x1, y + scale, 0.0f, 0.0f,
 			glassed_map_color(view, GLASSED_MAP_BLUE, 1.0f), 0);
@@ -1352,11 +1438,10 @@ boolean glassed_map_draw(
 	real alpha)
 {
 	struct royale_glassed_config const *glassed = royale_glassed_config_get();
-	unsigned long long began = platform_shared_clock_microseconds();
+	unsigned long long began = glassed_map_logs() ? platform_shared_clock_microseconds() : 0;
 	rectangle2d const *viewport = &render.camera.viewport_bounds;
 	struct glassed_map_view view;
 	struct glassed_screen_model model;
-	unsigned long took;
 	real across, down;
 
 	if (!glassed_map_shown(royale_glassed(), (short)royale_phase()) || !glassed || !hud_globals ||
@@ -1377,21 +1462,44 @@ boolean glassed_map_draw(
 	glassed_map_layout_make((real)(viewport->x1 - viewport->x0), (real)(viewport->y1 - viewport->y0), view.box.width,
 		view.box.height, &view.layout);
 	glassed_map_screen(&view, &model, across, down);
-	took = (unsigned long)(platform_shared_clock_microseconds() - began);
-	glassed_map_held[local_player_index].frames++;
-	glassed_map_held[local_player_index].time += took;
-	glassed_map_held[local_player_index].most = MAX(glassed_map_held[local_player_index].most, took);
+	glassed_map_held[local_player_index].frame_index = render.frame_index;
+	glassed_map_held[local_player_index].alpha = alpha;
+	if (glassed_map_logs())
+	{
+		unsigned long took = (unsigned long)(platform_shared_clock_microseconds() - began);
+
+		if (!glassed_map_held[local_player_index].frames++)
+			platform_log("glassed map: open for local player %d at match tick %ld", local_player_index, royale_match_time());
+		glassed_map_held[local_player_index].time += took;
+		glassed_map_held[local_player_index].most = MAX(glassed_map_held[local_player_index].most, took);
+	}
 	return TRUE;
 }
 
 void glassed_map_let_go(
 	short local_player_index)
 {
-	if (!glassed_map_held[local_player_index].frames)
-		return;
-	platform_log("glassed map: up for local player %d for %lu frames, %lu us a frame, %lu the most", local_player_index,
-		glassed_map_held[local_player_index].frames,
-		glassed_map_held[local_player_index].time / glassed_map_held[local_player_index].frames,
-		glassed_map_held[local_player_index].most);
+	if (glassed_map_held[local_player_index].frames)
+	{
+		platform_log("glassed map: closed for local player %d at match tick %ld: up for %lu frames, %lu us a frame, %lu the "
+			"most", local_player_index, royale_match_time(), glassed_map_held[local_player_index].frames,
+			glassed_map_held[local_player_index].time / glassed_map_held[local_player_index].frames,
+			glassed_map_held[local_player_index].most);
+	}
 	memset(&glassed_map_held[local_player_index], 0, sizeof(glassed_map_held[local_player_index]));
+}
+
+boolean glassed_map_up(
+	short local_player_index)
+{
+	/* (the HUD is drawn before it: the frame before's) */
+	return glassed_map_held[local_player_index].alpha >= 0.5f &&
+		render.frame_index - glassed_map_held[local_player_index].frame_index <= 1;
+}
+
+void glassed_map_screen_reset(
+	void)
+{
+	memset(glassed_map_held, 0, sizeof(glassed_map_held));
+	memset(glassed_map_name_at, 0, sizeof(glassed_map_name_at));
 }

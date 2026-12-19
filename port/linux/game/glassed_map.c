@@ -8,16 +8,21 @@ starts, a little each frame, from the player's own map, never shipped:
   its invisible surfaces passed: the sky's box is one);
 - the island from above, one view drawn into an image of its own before the
   player's (halo_view_begin, the way of the Spartan link's feeds:
-  spartan_link.c), without the fog and the glassing's haze, sampled down on
-  the host's thread (d3d8_back_buffer_thumbnail, a checkpoint's way);
+  spartan_link.c), without the fog and the glassing's haze, nor anything
+  that moves (nothing of where anyone is), drawn again until it has every
+  texture, sampled down on the host's thread (d3d8_back_buffer_thumbnail, a
+  checkpoint's way); where there is none (the VR mode's frames, or none had
+  in GLASSED_MAP_PICTURE_LIMIT) the lines are made without it;
 - the two made one texture: the picture turned to the map room's cyan and
   dimmed, a fill brighter with height with a light static, contour lines
   every GLASSED_MAP_MINOR units at half strength and every
   GLASSED_MAP_MAJOR at full, the coast lit white with a soft glow.
 
 Over it goes a second, smaller texture, the glassed ground's red, made
-again once a second while the map is held (glassed_map_wash). The screen
-itself is glassed_map_screen.c's.
+again once a second while the map is held (glassed_map_wash); that and the
+lines' own (glassed_map_line_cut) wait for nothing of the island's. The
+screen itself is glassed_map_screen.c's. Nothing is allocated until a frame
+is drawn: a dedicated server makes none of it.
 
 Presentation only: nothing is sent, the game state is read and never
 changed (the collision tests make nothing and take no seed), and the static
@@ -70,11 +75,12 @@ void fog_screen_port_keep(boolean keep);
 /* the sea shown about the land box (world units) */
 #define GLASSED_MAP_MARGIN 5.0f
 /* the island's longer side, in texels, in a texture GLASSED_MAP_TEXTURE
-square; its last rows are a soft line's cut (GLASSED_MAP_LINE_ROWS), which
-the screen draws its lines with */
+square */
 #define GLASSED_MAP_TEXELS 1000
 #define GLASSED_MAP_TEXTURE 1024
-#define GLASSED_MAP_LINE_ROWS 8
+/* a soft line's cut, a texture so large each way, which the screen draws
+its lines with */
+#define GLASSED_MAP_LINE_TEXTURE 8
 /* the ground's samples (world units apart, or more for a larger box), and
 the most of them each way */
 #define GLASSED_MAP_GROUND_STEP 1.0f
@@ -92,10 +98,17 @@ open inside to z 200) */
 #define GLASSED_MAP_PICTURE_SAMPLES 2
 #define GLASSED_MAP_CAMERA_UNDER_TOP 10.0f
 #define GLASSED_MAP_SKY 300.0f
-/* the view drawn this many times, so many frames apart, the last one kept:
-the textures it needs come from the disk as it is first drawn */
-#define GLASSED_MAP_PICTURE_DRAWS 3
-#define GLASSED_MAP_PICTURE_EVERY 20
+/* the view drawn at least this many times, so long apart (milliseconds),
+the last one kept: the textures it needs come from the disk as it is first
+drawn, and one drawn without some of them is not kept until it has been
+waited for so long; none had after the limit, the lines are made without
+it. (A frame counts for GLASSED_MAP_FRAME_MOST at the most: none drawn for a
+while is not waiting) */
+#define GLASSED_MAP_PICTURE_DRAWS 2
+#define GLASSED_MAP_PICTURE_EVERY 400
+#define GLASSED_MAP_PICTURE_SETTLE 6000
+#define GLASSED_MAP_PICTURE_LIMIT 20000
+#define GLASSED_MAP_FRAME_MOST 250
 /* the texture's rows made a frame, in each of its two passes */
 #define GLASSED_MAP_SHADE_ROWS 24
 
@@ -136,6 +149,8 @@ a major one every 15, the first of each GLASSED_MAP_CONTOUR_OFFSET up */
 enum glassed_map_stage
 {
 	_glassed_map_off,
+	_glassed_map_waiting, /* for a first frame to be drawn */
+	_glassed_map_none, /* no room for the island's: the rest without it */
 	_glassed_map_ground,
 	_glassed_map_picture,
 	_glassed_map_shade,
@@ -161,18 +176,26 @@ static struct
 	real ground_step;
 	short ground_row;
 	/* the picture: its size, the camera and the tangents of half its
-	angles; the frames since it was last drawn and the times it was */
+	angles; how long it has been waited for, the frame before's time and
+	the last draw's (milliseconds), the times it was drawn, and the
+	textures the last one was drawn without */
 	short picture_x, picture_y;
 	real_point3d camera;
 	real half_x, half_y;
-	short picture_frames;
+	unsigned long picture_waited;
+	unsigned long picture_frame_at;
+	unsigned long picture_drawn_at;
 	short picture_draws;
+	short picture_missing;
 	boolean picture_pending;
 	boolean picture_read; /* (the host makes none: read back whole) */
 	boolean picture_made;
 	boolean drawing;
-	short drawing_player;
-	/* what each part took of the game's thread (microseconds) */
+	/* the frame it was last given a share of (render.frame_index) */
+	long frame_index;
+	/* (debug.network_test, off: the log has what each part took of the
+	game's thread, microseconds) */
+	boolean log;
 	unsigned long ground_time, view_time, shade_time, shade_most;
 	unsigned long long drawing_began;
 	/* the shade: its part and that part's next row (or box) */
@@ -180,12 +203,16 @@ static struct
 	short shade_row;
 	real height_top; /* (the height the fill is brightest at) */
 	short grey_low, grey_high; /* the picture's darkest and lightest on the land */
-	/* the textures: the island's, and the glassed ground's: begun at wash_at
-	(milliseconds), its next row (none being made, 0), and the fire it is
-	made for (its texels); made once, wash_made */
+	boolean land_made; /* glassed_map_land is the island's */
+	/* the textures: the lines' cut, the island's, and the glassed ground's:
+	begun at wash_at (milliseconds), its next row (none being made, 0), the
+	fire it is made for (its texels) and how well the land was known; made
+	once, wash_made */
+	struct bitmap_data *line;
 	struct bitmap_data *island;
 	struct bitmap_data *wash;
 	boolean wash_made;
+	short wash_known;
 	unsigned long wash_at;
 	short wash_row;
 	boolean wash_everything;
@@ -197,6 +224,10 @@ the host's until it is done, so never given back) */
 static real *glassed_map_heights;
 static unsigned char *glassed_map_picture;
 static volatile unsigned int glassed_map_picture_done;
+/* (the host is still to write one, and it is no longer wanted: a match
+left or begun again while it was made, as checkpoint_history.c's) */
+static boolean glassed_map_picture_busy;
+static boolean glassed_map_picture_stale;
 /* (half the texture each way) the lit lines, blurred to the glow; the land */
 static unsigned char *glassed_map_glow;
 static unsigned char *glassed_map_land;
@@ -309,7 +340,7 @@ static real glassed_map_ground(
 static void glassed_map_ground_rows(
 	void)
 {
-	unsigned long long began = platform_shared_clock_microseconds();
+	unsigned long long began = glassed_map.log ? platform_shared_clock_microseconds() : 0;
 	short row, column;
 
 	for (row = 0; row < GLASSED_MAP_GROUND_ROWS && glassed_map.ground_row < glassed_map.ground_y; row++)
@@ -321,7 +352,8 @@ static void glassed_map_ground_rows(
 			heights[column] = glassed_map_ground(glassed_map.box.x0 + ((real)column + 0.5f) * glassed_map.ground_step, y);
 		glassed_map.ground_row++;
 	}
-	glassed_map.ground_time += (unsigned long)(platform_shared_clock_microseconds() - began);
+	if (glassed_map.log)
+		glassed_map.ground_time += (unsigned long)(platform_shared_clock_microseconds() - began);
 }
 
 /* ---------- the shade: the picture and the lines made one texture */
@@ -634,7 +666,7 @@ static void glassed_map_shade_step(
 	void)
 {
 	static short const boxes[3] = { 5, 5, 7 };
-	unsigned long long began = platform_shared_clock_microseconds();
+	unsigned long long began = glassed_map.log ? platform_shared_clock_microseconds() : 0;
 	unsigned long took;
 	short half_x = (short)((glassed_map.box.texels_x + 1) / 2);
 	short half_y = (short)((glassed_map.box.texels_y + 1) / 2);
@@ -654,6 +686,7 @@ static void glassed_map_shade_step(
 		}
 		if (glassed_map.shade_row < glassed_map.box.texels_y)
 			break;
+		glassed_map.land_made = TRUE;
 		glassed_map.shade_part++;
 		glassed_map.shade_row = 0;
 		break;
@@ -668,10 +701,13 @@ static void glassed_map_shade_step(
 		glassed_map.shade_row = 0;
 		break;
 	default:
+		/* (no hardware format: the GPU would not have it) */
 		bitmap_rebuild(glassed_map.island);
-		glassed_map.stage = _glassed_map_ready;
+		glassed_map.stage = glassed_map.island->hardware_format ? _glassed_map_ready : _glassed_map_none;
 		break;
 	}
+	if (!glassed_map.log)
+		return;
 	took = (unsigned long)(platform_shared_clock_microseconds() - began);
 	glassed_map.shade_time += took;
 	glassed_map.shade_most = MAX(glassed_map.shade_most, took);
@@ -682,34 +718,52 @@ static void glassed_map_shade_step(
 	}
 }
 
-/* the textures of a match, clear but for the line's cut: FALSE where the
-GPU has no room for them */
-static boolean glassed_map_textures_make(
+/* a texture so large each way, clear: NULL where there is no memory for it */
+static struct bitmap_data *glassed_map_texture_new(
+	short size)
+{
+	struct bitmap_data *bitmap = bitmap_2d_new(size, size, 0, GLASSED_MAP_BITMAP_A8R8G8B8);
+
+	if (!bitmap || !bitmap->base_address)
+	{
+		bitmap_delete(bitmap);
+		return NULL;
+	}
+	memset(bitmap->base_address, 0, (long)size * size * sizeof(pixel32));
+	return bitmap;
+}
+
+/* a match's textures and buffers, at its first frame: the lines' cut made
+and given to the GPU here; FALSE where there is no memory for the island's */
+static boolean glassed_map_make(
 	void)
 {
-	pixel32 *texels;
 	short x, y;
 
-	glassed_map.island = bitmap_2d_new(GLASSED_MAP_TEXTURE, GLASSED_MAP_TEXTURE, 0, GLASSED_MAP_BITMAP_A8R8G8B8);
-	glassed_map.wash = bitmap_2d_new(GLASSED_MAP_WASH_TEXTURE, GLASSED_MAP_WASH_TEXTURE, 0, GLASSED_MAP_BITMAP_A8R8G8B8);
-	if (!glassed_map.island || !glassed_map.island->base_address || !glassed_map.wash ||
-		!glassed_map.wash->base_address)
+	glassed_map.line = glassed_map_texture_new(GLASSED_MAP_LINE_TEXTURE);
+	if (glassed_map.line)
 	{
-		return FALSE;
-	}
-	texels = (pixel32 *)glassed_map.island->base_address;
-	memset(texels, 0, GLASSED_MAP_TEXTURE * GLASSED_MAP_TEXTURE * sizeof(pixel32));
-	memset(glassed_map.wash->base_address, 0, GLASSED_MAP_WASH_TEXTURE * GLASSED_MAP_WASH_TEXTURE * sizeof(pixel32));
-	/* (white, its first row and its last clear) */
-	for (y = 0; y < GLASSED_MAP_LINE_ROWS; y++)
-	{
-		for (x = 0; x < GLASSED_MAP_TEXTURE; x++)
+		pixel32 *texels = (pixel32 *)glassed_map.line->base_address;
+
+		/* (white, its first row and its last clear) */
+		for (y = 0; y < GLASSED_MAP_LINE_TEXTURE; y++)
 		{
-			texels[(long)(GLASSED_MAP_TEXTURE - GLASSED_MAP_LINE_ROWS + y) * GLASSED_MAP_TEXTURE + x] =
-				y > 0 && y < GLASSED_MAP_LINE_ROWS - 1 ? 0xFFFFFFFFUL : 0x00FFFFFFUL;
+			for (x = 0; x < GLASSED_MAP_LINE_TEXTURE; x++)
+				*texels++ = y > 0 && y < GLASSED_MAP_LINE_TEXTURE - 1 ? 0xFFFFFFFFUL : 0x00FFFFFFUL;
 		}
+		bitmap_rebuild(glassed_map.line);
 	}
-	return TRUE;
+	glassed_map.wash = glassed_map_texture_new(GLASSED_MAP_WASH_TEXTURE);
+	glassed_map.island = glassed_map_texture_new(GLASSED_MAP_TEXTURE);
+	if (!glassed_map_heights)
+		glassed_map_heights = glassed_map_platform_malloc(GLASSED_MAP_GROUND_MOST * GLASSED_MAP_GROUND_MOST * sizeof(real));
+	if (!glassed_map_picture)
+		glassed_map_picture = glassed_map_platform_malloc(GLASSED_MAP_PICTURE * GLASSED_MAP_PICTURE * 3);
+	if (!glassed_map_glow)
+		glassed_map_glow = glassed_map_platform_malloc(GLASSED_MAP_HALF * GLASSED_MAP_HALF);
+	if (!glassed_map_land)
+		glassed_map_land = glassed_map_platform_malloc(GLASSED_MAP_HALF * GLASSED_MAP_HALF);
+	return glassed_map.island && glassed_map_heights && glassed_map_picture && glassed_map_glow && glassed_map_land;
 }
 
 /* ---------- the screen's */
@@ -727,12 +781,43 @@ struct bitmap_data *glassed_map_island(
 	return glassed_map.stage == _glassed_map_ready ? glassed_map.island : NULL;
 }
 
-void glassed_map_line_cut(
+struct bitmap_data *glassed_map_line_cut(
 	real *top,
 	real *bottom)
 {
-	*top = ((real)(GLASSED_MAP_TEXTURE - GLASSED_MAP_LINE_ROWS) + 0.5f) / (real)GLASSED_MAP_TEXTURE;
-	*bottom = ((real)GLASSED_MAP_TEXTURE - 0.5f) / (real)GLASSED_MAP_TEXTURE;
+	*top = 0.5f / (real)GLASSED_MAP_LINE_TEXTURE;
+	*bottom = 1.0f - *top;
+	return glassed_map.line && glassed_map.line->hardware_format ? glassed_map.line : NULL;
+}
+
+/* how well the land is known: as the island's texture has it (2), from the
+ground's samples (1), not yet (0: all of it is taken for land) */
+static short glassed_map_land_known(
+	void)
+{
+	if (glassed_map.land_made)
+		return 2;
+	return glassed_map.ground_row > 0 && glassed_map.ground_row >= glassed_map.ground_y ? 1 : 0;
+}
+
+/* how much of a texel (of half the island's) is land, so known */
+static unsigned char glassed_map_land_at(
+	short x,
+	short y,
+	short known)
+{
+	real units;
+	short column, row;
+
+	if (known == 2)
+		return glassed_map_land[y * GLASSED_MAP_HALF + x];
+	if (!known)
+		return 255;
+	units = 1.0f / (glassed_map.box.texels_per_unit * glassed_map.ground_step);
+	column = (short)((real)(2 * x + 1) * units);
+	row = (short)((real)(2 * y + 1) * units);
+	return glassed_map_heights[MIN(row, glassed_map.ground_y - 1) * glassed_map.ground_x +
+		MIN(column, glassed_map.ground_x - 1)] > GLASSED_MAP_SEA ? 255 : 0;
 }
 
 struct bitmap_data *glassed_map_wash(
@@ -746,15 +831,17 @@ struct bitmap_data *glassed_map_wash(
 	short half_x = (short)((glassed_map.box.texels_x + 1) / 2);
 	short half_y = (short)((glassed_map.box.texels_y + 1) / 2);
 	unsigned long now = system_milliseconds();
+	short known = glassed_map_land_known();
 	short x, y, end;
 
-	if (glassed_map.stage != _glassed_map_ready)
+	if (!glassed_map.wash)
 		return NULL;
 	if (!glassed_map.wash_row)
 	{
-		if (glassed_map.wash_made && now - glassed_map.wash_at < GLASSED_MAP_WASH_EVERY)
+		if (glassed_map.wash_made && known == glassed_map.wash_known && now - glassed_map.wash_at < GLASSED_MAP_WASH_EVERY)
 			return glassed_map.wash;
 		glassed_map.wash_at = now;
+		glassed_map.wash_known = known;
 		glassed_map.wash_everything = everything;
 		glassed_map.wash_x = across * glassed_map.box.width * scale;
 		glassed_map.wash_y = down * glassed_map.box.height * scale;
@@ -768,7 +855,7 @@ struct bitmap_data *glassed_map_wash(
 
 		for (x = 0; x < half_x; x++)
 		{
-			unsigned char land = glassed_map_land[y * GLASSED_MAP_HALF + x];
+			unsigned char land = glassed_map_land_at(x, y, glassed_map.wash_known);
 			real from_x = (real)x + 0.5f - glassed_map.wash_x;
 			real glassed = 0.0f;
 
@@ -787,7 +874,7 @@ struct bitmap_data *glassed_map_wash(
 	if (end >= half_y)
 	{
 		bitmap_rebuild(glassed_map.wash);
-		glassed_map.wash_made = TRUE;
+		glassed_map.wash_made = glassed_map.wash->hardware_format != NULL;
 		glassed_map.wash_row = 0;
 	}
 	/* (the last one, until this one is whole) */
@@ -845,9 +932,13 @@ static void glassed_map_picture_end(
 	halo_view_release(GLASSED_MAP_VIEW);
 	glassed_map.stage = _glassed_map_shade;
 	glassed_map_shade_begin();
-	platform_log("glassed map: the island from above: %s; ground %dx%d in %lu us, the view drawn %d times in %lu us",
-		made ? "made" : "NONE", glassed_map.ground_x, glassed_map.ground_y, glassed_map.ground_time,
-		glassed_map.picture_draws, glassed_map.view_time);
+	if (glassed_map.log)
+	{
+		platform_log("glassed map: the island from above: %s; ground %dx%d in %lu us, the view drawn %d times in %lu us, "
+			"the last without %d textures, %lu ms after the ground", made ? "made" : "NONE", glassed_map.ground_x,
+			glassed_map.ground_y, glassed_map.ground_time, glassed_map.picture_draws, glassed_map.view_time,
+			glassed_map.picture_missing, glassed_map.picture_waited);
+	}
 	if (made && config_string("debug.screenshot_directory")[0])
 	{
 		/* (debug: the picture as it came) */
@@ -867,33 +958,113 @@ static void glassed_map_picture_end(
 	}
 }
 
-/* the view just drawn read back whole and sampled down here (where the
-host's thread makes none) */
-static void glassed_map_picture_read(
-	void)
+/* the view read back whole sampled down here (where the host's thread makes
+none) */
+static void glassed_map_picture_sample(
+	unsigned char const *bgra,
+	unsigned long width,
+	unsigned long height)
 {
-	unsigned long width = 0, height = 0;
-	unsigned char *bgra = d3d8_back_buffer_read(&width, &height);
 	long x, y;
 
-	if (bgra && width && height)
+	for (y = 0; y < glassed_map.picture_y; y++)
 	{
-		for (y = 0; y < glassed_map.picture_y; y++)
+		for (x = 0; x < glassed_map.picture_x; x++)
 		{
-			for (x = 0; x < glassed_map.picture_x; x++)
-			{
-				unsigned char const *texel = bgra + ((unsigned long)(y * 2 + 1) * height / (2 * glassed_map.picture_y) * width +
-					(unsigned long)(x * 2 + 1) * width / (2 * glassed_map.picture_x)) * 4;
-				unsigned char *rgb = &glassed_map_picture[(y * glassed_map.picture_x + x) * 3];
+			unsigned char const *texel = bgra + ((unsigned long)(y * 2 + 1) * height / (2 * glassed_map.picture_y) * width +
+				(unsigned long)(x * 2 + 1) * width / (2 * glassed_map.picture_x)) * 4;
+			unsigned char *rgb = &glassed_map_picture[(y * glassed_map.picture_x + x) * 3];
 
-				rgb[0] = texel[2];
-				rgb[1] = texel[1];
-				rgb[2] = texel[0];
-			}
+			rgb[0] = texel[2];
+			rgb[1] = texel[1];
+			rgb[2] = texel[0];
 		}
 	}
-	glassed_map_platform_free(bgra);
-	glassed_map_picture_end(bgra != NULL);
+}
+
+/* whether the picture is to be drawn now: so long after the last, and not
+while the host has the one before (this match's, or one no longer wanted) */
+static boolean glassed_map_picture_due(
+	void)
+{
+	unsigned long now = system_milliseconds();
+
+	if (glassed_map.picture_frame_at)
+		glassed_map.picture_waited += MIN(now - glassed_map.picture_frame_at, GLASSED_MAP_FRAME_MOST);
+	glassed_map.picture_frame_at = now;
+	if (glassed_map_picture_busy)
+	{
+		unsigned int done = __atomic_load_n(&glassed_map_picture_done, __ATOMIC_ACQUIRE);
+
+		if (done)
+		{
+			boolean wanted = glassed_map.picture_pending && !glassed_map_picture_stale;
+
+			glassed_map_picture_busy = FALSE;
+			glassed_map_picture_stale = FALSE;
+			if (wanted && done == 1)
+			{
+				glassed_map_picture_end(TRUE);
+				return FALSE;
+			}
+			/* (none made: drawn once more, and read whole) */
+			if (wanted)
+				glassed_map.picture_read = TRUE;
+			glassed_map.picture_pending = FALSE;
+		}
+	}
+	if (glassed_map.picture_waited >= GLASSED_MAP_PICTURE_LIMIT)
+	{
+		glassed_map_picture_stale = glassed_map_picture_busy;
+		glassed_map_picture_end(FALSE);
+		return FALSE;
+	}
+	return !glassed_map_picture_busy &&
+		(!glassed_map.picture_draws || now - glassed_map.picture_drawn_at >= GLASSED_MAP_PICTURE_EVERY);
+}
+
+/* a frame's share of the making, once a frame however many views it has;
+whether the picture is to be drawn (never where the frame's views cannot
+have it: the lines are made without it) */
+static boolean glassed_map_step(
+	boolean views)
+{
+	if (glassed_map.stage == _glassed_map_off || glassed_map.drawing || glassed_map.frame_index == render.frame_index)
+		return FALSE;
+	glassed_map.frame_index = render.frame_index;
+	switch (glassed_map.stage)
+	{
+	case _glassed_map_waiting:
+		glassed_map.stage = _glassed_map_none;
+		if (glassed_map_make())
+		{
+			glassed_map_camera();
+			glassed_map.stage = _glassed_map_ground;
+		}
+		return FALSE;
+	case _glassed_map_ground:
+		glassed_map_ground_rows();
+		if (glassed_map.ground_row >= glassed_map.ground_y)
+			glassed_map.stage = _glassed_map_picture;
+		return FALSE;
+	case _glassed_map_picture:
+		if (views)
+			return glassed_map_picture_due();
+		glassed_map_picture_stale = glassed_map_picture_busy;
+		glassed_map_picture_end(FALSE);
+		return FALSE;
+	case _glassed_map_shade:
+		glassed_map_shade_step();
+		return FALSE;
+	default:
+		return FALSE;
+	}
+}
+
+void glassed_map_frame_without_views(
+	void)
+{
+	glassed_map_step(FALSE);
 }
 
 boolean glassed_map_view_begin(
@@ -903,45 +1074,7 @@ boolean glassed_map_view_begin(
 	unsigned long width, height;
 	real scale;
 
-	if (glassed_map.stage == _glassed_map_off || glassed_map.drawing)
-		return FALSE;
-	/* (the first player's window alone: a frame's share once a frame) */
-	if (glassed_map.drawing_player == NONE)
-		glassed_map.drawing_player = local_player_index;
-	if (local_player_index != glassed_map.drawing_player)
-		return FALSE;
-	switch (glassed_map.stage)
-	{
-	case _glassed_map_ground:
-		glassed_map_ground_rows();
-		if (glassed_map.ground_row >= glassed_map.ground_y)
-			glassed_map.stage = _glassed_map_picture;
-		return FALSE;
-	case _glassed_map_picture:
-		break;
-	case _glassed_map_shade:
-		glassed_map_shade_step();
-		return FALSE;
-	default:
-		return FALSE;
-	}
-	if (glassed_map.picture_pending)
-	{
-		unsigned int done = __atomic_load_n(&glassed_map_picture_done, __ATOMIC_ACQUIRE);
-
-		if (!done)
-			return FALSE;
-		glassed_map.picture_pending = FALSE;
-		if (done == 1)
-		{
-			glassed_map_picture_end(TRUE);
-			return FALSE;
-		}
-		/* (none made: drawn once more, and read whole) */
-		glassed_map.picture_read = TRUE;
-		glassed_map.picture_draws--;
-	}
-	if (glassed_map.picture_frames++ % GLASSED_MAP_PICTURE_EVERY)
+	if (!glassed_map_step(TRUE))
 		return FALSE;
 	/* (the picture's shape, as large as the screen's 480 lines allow) */
 	scale = MIN(480.0f / (real)glassed_map.picture_y, (real)halo_screen_width() / (real)glassed_map.picture_x);
@@ -959,7 +1092,10 @@ boolean glassed_map_view_begin(
 	camera->z_far = render_far_clip_distance(local_player_index);
 	glassed_map.drawing = TRUE;
 	glassed_map.picture_draws++;
-	glassed_map.drawing_began = platform_shared_clock_microseconds();
+	glassed_map.picture_missing = 0;
+	glassed_map.picture_drawn_at = glassed_map.picture_frame_at;
+	if (glassed_map.log)
+		glassed_map.drawing_began = platform_shared_clock_microseconds();
 	halo_view_begin(GLASSED_MAP_VIEW, width, height);
 	lights_port_keep(TRUE);
 	fog_screen_port_keep(TRUE);
@@ -969,7 +1105,11 @@ boolean glassed_map_view_begin(
 void glassed_map_view_end(
 	void)
 {
-	boolean last = glassed_map.picture_draws >= GLASSED_MAP_PICTURE_DRAWS;
+	/* (drawn with every texture it has, or waited for long enough) */
+	boolean last = glassed_map.picture_draws >= GLASSED_MAP_PICTURE_DRAWS &&
+		(!glassed_map.picture_missing || glassed_map.picture_waited >= GLASSED_MAP_PICTURE_SETTLE);
+	unsigned long width = 0, height = 0;
+	unsigned char *bgra = NULL;
 
 	if (last && !glassed_map.picture_read)
 	{
@@ -978,21 +1118,38 @@ void glassed_map_view_end(
 		glassed_map_picture_done = 0;
 		glassed_map.picture_pending = d3d8_back_buffer_thumbnail(glassed_map_picture, glassed_map.picture_x,
 			glassed_map.picture_y, GLASSED_MAP_PICTURE_SAMPLES, &glassed_map_picture_done) != 0;
+		glassed_map_picture_busy = glassed_map.picture_pending;
 		glassed_map.picture_read = !glassed_map.picture_pending;
 	}
-	if (last && glassed_map.picture_read)
-		glassed_map_picture_read();
+	last = last && glassed_map.picture_read;
+	if (last)
+		bgra = d3d8_back_buffer_read(&width, &height);
 	halo_view_end();
 	lights_port_keep(FALSE);
 	fog_screen_port_keep(FALSE);
 	glassed_map.drawing = FALSE;
-	glassed_map.view_time += (unsigned long)(platform_shared_clock_microseconds() - glassed_map.drawing_began);
+	if (glassed_map.log)
+		glassed_map.view_time += (unsigned long)(platform_shared_clock_microseconds() - glassed_map.drawing_began);
+	if (last)
+	{
+		if (bgra && width && height)
+			glassed_map_picture_sample(bgra, width, height);
+		glassed_map_picture_end(bgra && width && height);
+		glassed_map_platform_free(bgra);
+	}
 }
 
 boolean glassed_map_drawing(
 	void)
 {
 	return glassed_map.drawing;
+}
+
+void glassed_map_texture_missing(
+	void)
+{
+	if (glassed_map.drawing)
+		glassed_map.picture_missing++;
 }
 
 /* ---------- the module */
@@ -1017,34 +1174,30 @@ void glassed_map_start(
 	scale = (real)GLASSED_MAP_PICTURE / (real)GLASSED_MAP_TEXELS;
 	glassed_map.picture_x = (short)(glassed_map.box.texels_x * scale);
 	glassed_map.picture_y = (short)(glassed_map.box.texels_y * scale);
-	if (!glassed_map_heights)
-		glassed_map_heights = glassed_map_platform_malloc(GLASSED_MAP_GROUND_MOST * GLASSED_MAP_GROUND_MOST * sizeof(real));
-	if (!glassed_map_picture)
-		glassed_map_picture = glassed_map_platform_malloc(GLASSED_MAP_PICTURE * GLASSED_MAP_PICTURE * 3);
-	if (!glassed_map_glow)
-		glassed_map_glow = glassed_map_platform_malloc(GLASSED_MAP_HALF * GLASSED_MAP_HALF);
-	if (!glassed_map_land)
-		glassed_map_land = glassed_map_platform_malloc(GLASSED_MAP_HALF * GLASSED_MAP_HALF);
-	if (!glassed_map_heights || !glassed_map_picture || !glassed_map_glow || !glassed_map_land ||
-		!glassed_map_textures_make())
-	{
-		glassed_map_reset();
-		return;
-	}
-	glassed_map_camera();
-	glassed_map.stage = _glassed_map_ground;
-	platform_log("glassed map: %.1f x %.1f units, %d x %d texels, the camera at %.1f %.1f %.1f", glassed_map.box.width,
-		glassed_map.box.height, glassed_map.box.texels_x, glassed_map.box.texels_y, glassed_map.camera.x,
-		glassed_map.camera.y, glassed_map.camera.z);
+	glassed_map.log = config_string("debug.network_test")[0] != 0;
+	glassed_map.stage = _glassed_map_waiting;
 }
 
 void glassed_map_reset(
 	void)
 {
+	/* (left while it was made: the view's images given back, and a picture
+	the host is still to write not taken for the next match's) */
+	halo_view_release(GLASSED_MAP_VIEW);
+	if (glassed_map_picture_busy)
+		glassed_map_picture_stale = TRUE;
+	bitmap_delete(glassed_map.line);
 	bitmap_delete(glassed_map.island);
 	bitmap_delete(glassed_map.wash);
 	memset(&glassed_map, 0, sizeof(glassed_map));
-	glassed_map.drawing_player = NONE;
+	glassed_map.frame_index = NONE;
+	glassed_map_screen_reset();
+}
+
+boolean glassed_map_logs(
+	void)
+{
+	return glassed_map.log;
 }
 
 /* ---------- the C library's allocations */

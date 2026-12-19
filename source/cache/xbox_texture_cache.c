@@ -126,6 +126,7 @@ symbols in this file:
 #include "render_enumerate.h" /* port: port/linux/game/render_enumerate.c */
 #include "mcc_cache.h" /* port: port/linux/game/mcc_cache.h */
 #include "mcc_texture_cache.h" /* port: port/linux/game/mcc_texture_cache.h */
+#include "glassed_map.h" /* port: port/linux/game/glassed_map.c */
 
 
 /* ---------- constants */
@@ -1387,6 +1388,8 @@ void *_texture_cache_bitmap_get_hardware_format(
 	if (mcc_cache_tags_loaded())
 	{
 		hardware_format = mcc_texture_cache_get(bitmap, load);
+		if (!hardware_format && load)
+			glassed_map_texture_missing(); /* port: (below) */
 		if (hardware_format || mcc_cache_bitmap_valid(bitmap))
 			return hardware_format;
 	}
@@ -1496,6 +1499,10 @@ void *_texture_cache_bitmap_get_hardware_format(
 			295,
 			hardware_format);
 	}
+	/* port: Glassed's map's picture is drawn again for one it was drawn
+	without (port/linux/game/glassed_map.c) */
+	if (!hardware_format && load)
+		glassed_map_texture_missing();
 
 	return hardware_format;
 }

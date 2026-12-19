@@ -53,6 +53,19 @@ real glassed_map_contour(real height, real slope, real step, real offset, real w
 lobby to its end, before the results (phase: enum royale_phase) */
 boolean glassed_map_shown(boolean glassed, short phase);
 
+/* what is said of safe ground, to a player on the island: everything glassed
+already, the part of the fire's sweep (0 to 1) its next surge ends at, and
+how deep the player is behind the front and behind that surge's (world
+units, under 0 ahead of it) */
+enum glassed_map_safety
+{
+	_glassed_map_safety_glassed, /* the whole island is */
+	_glassed_map_safety_nowhere, /* the next surge, or the one running, takes the rest */
+	_glassed_map_safety_away, /* the way to it */
+	_glassed_map_safety_here,
+};
+short glassed_map_safety(boolean everything, real target, real depth, real target_depth);
+
 /* how far (metres) a place is from the fire's front, a ring of a radius
 about its point; 0 inside it (the beam's own depth is the nearer of this
 and the island's bounds, which glass as well: royale_beam.c) */
@@ -82,21 +95,34 @@ void glassed_map_reset(void);
 /* (render.c's render_frame, before a player's window) the island's picture
 from above to be drawn now, into an image of its own: its camera, then
 glassed_map_view_end once it is drawn; FALSE when none is (nearly always).
-A frame's share of the map's making is done here too */
+A frame's share of the map's making is done here too, or, in a frame that
+has no such views (the VR mode's), by glassed_map_frame_without_views */
 boolean glassed_map_view_begin(short local_player_index, struct render_camera *camera);
 void glassed_map_view_end(void);
-/* the picture's view is being drawn: no fog, no fire (render.c,
-royale_beam.c), and no state of the game's moved by it, as a Spartan link
-feed (spartan_link_drawing) */
+void glassed_map_frame_without_views(void);
+/* the picture's view is being drawn: no fog, no fire, nothing that moves
+(render.c), and no state of the game's moved by it, as a Spartan link feed
+(spartan_link_drawing) */
 boolean glassed_map_drawing(void);
+/* (xbox_texture_cache.c) ... and was drawn without this texture, still being
+read: it is drawn again */
+void glassed_map_texture_missing(void);
+/* debug.network_test: what the map did and cost goes to the log */
+boolean glassed_map_logs(void);
 
 /* (game_engine.c's, the scoreboard's control held or let go a moment ago)
 the map drawn over a local player's view, faded to alpha: FALSE, and
 nothing drawn, when the scores are to show as ever (every other game, and a
 Glassed game's results) */
 boolean glassed_map_draw(short local_player_index, real alpha);
-/* (the same, while the control is not held) what it cost, to the log */
+/* (the same, while the control is not held) */
 void glassed_map_let_go(short local_player_index);
+/* the map is up over a local player's view, as of its last frame: the HUD's
+words under it give way (royale_hud.c), never under the scores shown in its
+place */
+boolean glassed_map_up(short local_player_index);
+/* (glassed_map_reset's) nothing of a match's screens kept */
+void glassed_map_screen_reset(void);
 
 /* ---------- the island's textures (glassed_map_screen.c's) */
 
@@ -104,13 +130,13 @@ void glassed_map_let_go(short local_player_index);
 left as it was then), its box, and how far across and down it the island
 goes (0 to 1) */
 struct bitmap_data *glassed_map_island(struct glassed_map_box *box, real *across, real *down);
-/* the rows of it (0 to 1 down it) that are a soft line's cut, clear at its
-two edges */
-void glassed_map_line_cut(real *top, real *bottom);
+/* a soft line's own, clear at its two edges: the rows of it (0 to 1 down it)
+between them; NULL before a match's first frame */
+struct bitmap_data *glassed_map_line_cut(real *top, real *bottom);
 /* the glassed ground's, over the island's as it lies, made again once a
 second, over a few frames of being asked for: everything, or what is within
 radius (world units) of a place in the map's box (0 to 1 across and down
-it); NULL until it is made */
+it); NULL until it is made, which waits for nothing of the island's */
 struct bitmap_data *glassed_map_wash(boolean everything, real across, real down, real radius);
 
 #endif

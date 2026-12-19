@@ -238,7 +238,9 @@ static boolean render_link_pass;
 /* port: Glassed's map's picture of its island (port/linux/game/glassed_map.c) */
 boolean glassed_map_view_begin(short local_player_index, struct render_camera *camera);
 void glassed_map_view_end(void);
+void glassed_map_frame_without_views(void);
 boolean glassed_map_drawing(void);
+static void render_glassed_map(const struct render_window *window);
 
 /* ---------- public code */
 
@@ -1385,6 +1387,7 @@ void render_frame(
 #ifdef HALO_VR
 			if (halo_vr_frame_active())
 			{
+				glassed_map_frame_without_views(); /* port: (glassed_map.c: no picture from above here) */
 				render_vr_player_frame(window);
 				render_frame_player_viewed(&player_camera, &player_frustum, &player_viewed);
 				continue;
@@ -1407,23 +1410,8 @@ void render_frame(
 				render_link_pass = FALSE;
 				spartan_link_feed_end();
 			}
-			/* port: Glassed's map's picture of its island from above, into an
-			image of its own as a feed is (port/linux/game/glassed_map.c: a
-			few times as a match starts) */
 			if (screenshot_index == NULL)
-			{
-				struct render_window map_window = *window;
-
-				if (glassed_map_view_begin(window->local_player_index, &map_window.render_camera))
-				{
-					map_window.rasterizer_camera = map_window.render_camera;
-					map_window.local_player_index = NONE;
-					render_link_pass = TRUE;
-					render_player_frame(&map_window, NULL);
-					render_link_pass = FALSE;
-					glassed_map_view_end();
-				}
-			}
+				render_glassed_map(window);	/* port: (below) */
 			render_player_frame(
 				window,
 				screenshot_index != NULL ? &screenshot_combined_index : NULL);
@@ -1459,6 +1447,24 @@ void render_frame(
 	}
 
 	return;
+}
+
+/* port: (render_frame) Glassed's map's picture of its island from above,
+into an image of its own as a Spartan link's feed is, before a player's
+window (port/linux/game/glassed_map.c: a few times as a match starts) */
+static void render_glassed_map(
+	const struct render_window *window)
+{
+	struct render_window map_window = *window;
+
+	if (!glassed_map_view_begin(window->local_player_index, &map_window.render_camera))
+		return;
+	map_window.rasterizer_camera = map_window.render_camera;
+	map_window.local_player_index = NONE;
+	render_link_pass = TRUE;
+	render_player_frame(&map_window, NULL);
+	render_link_pass = FALSE;
+	glassed_map_view_end();
 }
 
 /* port: (render_frame) a player window drawn: its view, as its window left
