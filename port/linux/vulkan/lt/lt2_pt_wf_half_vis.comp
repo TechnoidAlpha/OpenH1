@@ -62,10 +62,9 @@ void main()
         return;
 
     ivec2 half_px = ivec2(int(meta & 0x1FFFu), int((meta >> 13u) & 0x1FFFu));
-    uint hbase = task * 3u;
-    uint gi_out = lt2_buffers[WF_BUF_HITS].words[hbase + 0u];
-    uint sp_out = lt2_buffers[WF_BUF_HITS].words[hbase + 1u];
-    uint sp_fallback = lt2_buffers[WF_BUF_HITS].words[hbase + 2u];
+    uvec2 cur_ind = lt2_fetch_uint(WF_IMG_INDIRECT_HALF, half_px).xy;
+    uint gi_out = cur_ind.x;
+    uint sp_out = cur_ind.y;
 
     if (!gi_ok)
     {
@@ -74,7 +73,7 @@ void main()
             sp_out = 0u;
     }
     if (!spec_ok)
-        sp_out = sp_fallback;
+        sp_out = gi_need ? lt2_buffers[WF_BUF_HITS].words[task] : lt2_buffers[WF_BUF_RAYS].words[base + 6u];
 
     imageStore(lt2_uint_out[WF_IMG_INDIRECT_HALF], half_px, uvec4(gi_out, sp_out, 0u, 0u));
 }

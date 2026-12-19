@@ -1355,6 +1355,10 @@ int pt_wf_use_half_res_buf(const struct xgpu_vulkan_lt2_frame *frame, int rr)
 	return stripe_h >= rect_h;
 }
 
+/* Wave 40A: Compact half-res material image (RG32_UINT, 8 B/px = 4.15 MB @ 1080p vs
+ * 33.18 MB full-res WF_IMG_PT_MAT: 8x footprint shrink for L2/MALL-resident half_resolve). */
+static struct xgpu_vulkan_image *wf_half_mat;
+
 /* Ensure and bind all persistent wavefront PT images. Idempotent when called early in lt2_draw()
  * before the first compute dispatch opens lt2_section(), eliminating mid-frame section reopens. */
 int pt_wf_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int rr,
@@ -1519,6 +1523,21 @@ int pt_wf_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int rr,
 			lt2_pt.spec_valid = 0;
 			lt2_pt.di_half_res = 0;
 		}
+	}
+	if (half_res && lt2_pt.di_fused_on)
+	{
+		wf_half_mat = xgpu_vulkan_lt2_image(wf_half_mat, XGPU_VULKAN_FORMAT_RG32_UINT, res_w, res_h);
+		xgpu_vulkan_lt2_set_image(frame, WF_IMG_HALF_MAT,
+			(wf_half_mat && xgpu_vulkan_image_storage(wf_half_mat)) ? wf_half_mat : NULL);
+	}
+	else
+	{
+		if (wf_half_mat)
+		{
+			xgpu_vulkan_lt2_image_free(wf_half_mat);
+			wf_half_mat = NULL;
+		}
+		xgpu_vulkan_lt2_set_image(frame, WF_IMG_HALF_MAT, NULL);
 	}
 	if (lt2_pt.restir_gi_on && (!rr || lt2_pt.restir_gi_explicit || lt2_pt.restir_pt_explicit))
 	{
@@ -2283,12 +2302,15 @@ int pt_wf_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], i
 			lt2_pt.wf_interleaved_this_frame = 1;
 		}
 	}
+	int use_half_mat = use_half_resolve && use_fused_decoupled_di && wf_half_mat &&
+		xgpu_vulkan_image_storage(wf_half_mat);
 	wf.read[2] = use_secondary ? lt2_pt.secondary_candidates : 4;
 	wf.read[3] = (!use_secondary ? 0 : sec_budget ? 4 :
 		((sec_history ? 2 : 0) | (lt2_pt.secondary_mode == PT_SECONDARY_GUIDED))) |
 		(lt2_pt.restir_pt_on ? WF_READ_FLAG_RESTIR_PT : 0) |
 		(use_ser_di_unified ? WF_READ_FLAG_SER_DI_UNIFIED : 0) |
-		((lt2_pt.stats_on && !lt2_pt.probe_xy) ? WF_READ_FLAG_PT_STATS : 0);
+		((lt2_pt.stats_on && !lt2_pt.probe_xy) ? WF_READ_FLAG_PT_STATS : 0) |
+		(use_half_mat ? WF_READ_FLAG_HALF_MAT : 0);
 
 	int di_wc = 0;
 	writes_di[di_wc++] = img_res_temp;
@@ -2338,6 +2360,8 @@ int pt_wf_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], i
 	{
 		if (half_res_buf)
 			writes_di_raygen[di_raygen_wc++] = img_half_surf_curr;
+		if (use_half_mat)
+			writes_di_raygen[di_raygen_wc++] = WF_IMG_HALF_MAT;
 		if (fuse_rr_guides)
 		{
 			writes_di_raygen[di_raygen_wc++] = LT2_IMAGE_PT_RR_NORMAL;

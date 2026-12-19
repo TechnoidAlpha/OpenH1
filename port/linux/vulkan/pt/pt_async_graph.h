@@ -96,8 +96,11 @@ struct pt_async_graph
 
 extern struct pt_async_graph pt_async_graph;
 
-/* Runtime gate: async images available + HALO_PT_ASYNC / HALO_LT2_AIR_ASYNC enabled. */
+/* Runtime gates:
+ *   pt_async_graph_post_allowed() = async images available + HALO_PT_ASYNC (independent of air)
+ *   pt_async_graph_air_allowed()  = post_allowed + HALO_LT2_AIR_ASYNC (gates PT_ASYNC_JOB_AIR only) */
 int pt_async_graph_post_allowed(void);
+int pt_async_graph_air_allowed(void);
 
 /* Declarative resource-concurrency assertion helpers: verify every non-NULL image and
  * buffer slot bound to a Window-2 frame belongs to the audited CONCURRENT resource set. */
@@ -106,7 +109,10 @@ int pt_async_graph_buffer_slot_concurrent(int slot);
 int pt_async_graph_assert_resources(const struct xgpu_vulkan_lt2_frame *frame);
 
 /* Snapshot strictly CONCURRENT resources and arm Window-2 jobs at end of pt_rr_draw().
- * Falls back to inline sharc_resolve if Window-2 async is not armed for this frame.
+ * sharc_resolve and regir_build stay scheduled on Window-2 async compute whenever
+ * pt_async_graph_post_allowed() is true, completely independent of whether lights_air
+ * is resetting history or running inline. Falls back to inline sharc_resolve only when
+ * Window-2 async is disabled or resource validation fails.
  * Returns the armed PT_ASYNC_JOB_* bitmask (0 if nothing armed). */
 uint32_t pt_async_graph_arm(struct xgpu_vulkan_lt2_frame *frame,
 	const struct xgpu_world_ao_pass *pass, int want_air_async, int upscaler_active);

@@ -94,6 +94,7 @@ lights (none may be lost: the stress check of no caps).
 */
 
 #include "xgpu_vulkan_lt2.h"
+#include "pt/pt_internal.h"
 #include "xgpu_vulkan_lt2_lights_upload.h"
 #include "xgpu_vulkan_lt2_materials.h"
 #include "xgpu_vulkan_lt_lights.h"
@@ -242,8 +243,6 @@ static struct
 	uint32_t air_dlss_stamp;
 	float air_dlss_camera[4][4];
 	int32_t air_dlss_corners[4];
-	float air_dlss_prev_eye[3];
-	int air_dlss_prev_eye_valid;
 	int air_dlss_pending, air_dlss_pending_parity, air_dlss_pending_slot;
 	uint32_t air_dlss_pending_stamp;
 	struct lt2_air_mark_own air_dlss_mark;
@@ -253,8 +252,6 @@ static struct
 	char air_dlss_air_kernel[64];
 	float air_dlss_pending_camera[4][4];
 	int32_t air_dlss_pending_corners[4];
-	float air_dlss_pending_prev_eye[3];
-	int air_dlss_pending_prev_eye_valid;
 	struct xgpu_vulkan_lt2_light *still;
 	int still_count, still_capacity, cookie;
 	/* the window's object lamps as lt2 takes them (lamps_capacity of room) */
@@ -1427,170 +1424,23 @@ void xgpu_vulkan_lt2_sky_tag_mean(float mean[3])
 	memcpy(mean, kept, sizeof(kept));
 }
 
-static int lt2d_air_camera_smooth(const float cur[4][4], const float prev[4][4])
+static int lt2d_air_camera_smooth(void)
 {
-	float dx = cur[0][0] - prev[0][0];
-	float dy = cur[0][1] - prev[0][1];
-	float dz = cur[0][2] - prev[0][2];
-	float c_r2 = cur[2][0] * cur[2][0] + cur[2][1] * cur[2][1] + cur[2][2] * cur[2][2];
-	float c_d2 = cur[3][0] * cur[3][0] + cur[3][1] * cur[3][1] + cur[3][2] * cur[3][2];
-	float p_r2 = prev[2][0] * prev[2][0] + prev[2][1] * prev[2][1] + prev[2][2] * prev[2][2];
-	float p_d2 = prev[3][0] * prev[3][0] + prev[3][1] * prev[3][1] + prev[3][2] * prev[3][2];
-	float c_mr, c_md, p_mr, p_md, ca[3], pa[3], cl, pl, cx, cy, cz, dot, rot_sin;
-	float cur_rx, prev_rx, cur_ry, prev_ry, fov_dx, fov_dy, fov_delta;
-	float cur_near, cur_far, prev_near, prev_far, dn, df, depth_range_delta;
-	float tan_h_cur, tan_h_prev, tan_v_cur, tan_v_prev;
-	int i;
+	const struct pt_camera_continuity *cont = pt_camera_continuity_current();
 
-	/* Reject 1P<->3P vehicle enter/exit camera snaps and teleports (> 0.50 wu/frame),
-	 * while preserving smooth continuous high-speed motion (Pelican fly-ins, Banshee,
-	 * Warthog up to 5.0 wu/frame) verified by frame-to-frame velocity continuity. */
-	{
-		float d2 = dx * dx + dy * dy + dz * dz;
-
-		if (d2 > 0.50f * 0.50f)
-		{
-			float pvx, pvy, pvz, pd2, cur_speed, prev_speed, dot_v, speed_tol;
-
-			if (d2 > 5.0f * 5.0f || !lt2d.air_dlss_valid || !lt2d.air_dlss_prev_eye_valid ||
-				memcmp(lt2d.air_dlss_camera[0], prev[0], 3 * sizeof(float)) != 0)
-				return 0;
-			pvx = lt2d.air_dlss_camera[0][0] - lt2d.air_dlss_prev_eye[0];
-			pvy = lt2d.air_dlss_camera[0][1] - lt2d.air_dlss_prev_eye[1];
-			pvz = lt2d.air_dlss_camera[0][2] - lt2d.air_dlss_prev_eye[2];
-			pd2 = pvx * pvx + pvy * pvy + pvz * pvz;
-			if (!(pd2 >= 0.25f * 0.25f))
-				return 0;
-			cur_speed = sqrtf(d2);
-			prev_speed = sqrtf(pd2);
-			speed_tol = 0.45f * prev_speed > 0.50f ? 0.45f * prev_speed : 0.50f;
-			dot_v = dx * pvx + dy * pvy + dz * pvz;
-			if (fabsf(cur_speed - prev_speed) > speed_tol || dot_v < 0.85f * cur_speed * prev_speed)
-				return 0;
-		}
-	}
-	if (!(c_r2 > 1.0e-12f && c_d2 > 1.0e-12f && p_r2 > 1.0e-12f && p_d2 > 1.0e-12f))
-		return 0;
-	if (!(cur[0][3] > 0.0f && cur[1][3] > cur[0][3] && prev[0][3] > 0.0f && prev[1][3] > prev[0][3]))
-		return 0;
-	/* Reject near/far clip-plane jumps (affecting logarithmic slice mapping). */
-	cur_near = cur[0][3] > 1.0e-4f ? cur[0][3] : 1.0e-4f;
-	cur_far = cur[1][3] > 2.0f * cur_near ? cur[1][3] : 2.0f * cur_near;
-	prev_near = prev[0][3] > 1.0e-4f ? prev[0][3] : 1.0e-4f;
-	prev_far = prev[1][3] > 2.0f * prev_near ? prev[1][3] : 2.0f * prev_near;
-	dn = fabsf(cur_near - prev_near) / prev_near;
-	df = fabsf(cur_far - prev_far) / prev_far;
-	depth_range_delta = dn > df ? dn : df;
-	if (depth_range_delta > 0.05f)
-		return 0;
-	cur_rx = sqrtf(c_r2);
-	prev_rx = sqrtf(p_r2);
-	cur_ry = sqrtf(c_d2);
-	prev_ry = sqrtf(p_d2);
-	fov_dx = fabsf(cur_rx - prev_rx) / (prev_rx > 1.0e-5f ? prev_rx : 1.0e-5f);
-	fov_dy = fabsf(cur_ry - prev_ry) / (prev_ry > 1.0e-5f ? prev_ry : 1.0e-5f);
-	fov_delta = fov_dx > fov_dy ? fov_dx : fov_dy;
-	if (fov_delta > 0.03f)
-		return 0;
-	c_mr = (cur[1][0] * cur[2][0] + cur[1][1] * cur[2][1] + cur[1][2] * cur[2][2]) / c_r2;
-	c_md = (cur[1][0] * cur[3][0] + cur[1][1] * cur[3][1] + cur[1][2] * cur[3][2]) / c_d2;
-	p_mr = (prev[1][0] * prev[2][0] + prev[1][1] * prev[2][1] + prev[1][2] * prev[2][2]) / p_r2;
-	p_md = (prev[1][0] * prev[3][0] + prev[1][1] * prev[3][1] + prev[1][2] * prev[3][2]) / p_d2;
-	for (i = 0; i < 3; i++)
-	{
-		ca[i] = cur[1][i] - cur[2][i] * c_mr - cur[3][i] * c_md;
-		pa[i] = prev[1][i] - prev[2][i] * p_mr - prev[3][i] * p_md;
-	}
-	cl = sqrtf(ca[0] * ca[0] + ca[1] * ca[1] + ca[2] * ca[2]);
-	pl = sqrtf(pa[0] * pa[0] + pa[1] * pa[1] + pa[2] * pa[2]);
-	if (!(cl > 1.0e-8f && pl > 1.0e-8f))
-		return 0;
-	/* Reject FOV / projection snaps (vehicle mount, zoom/scope transitions). */
-	tan_h_cur = cur_rx / cl;
-	tan_h_prev = prev_rx / pl;
-	tan_v_cur = cur_ry / cl;
-	tan_v_prev = prev_ry / pl;
-	if (fabsf(tan_h_cur - tan_h_prev) > 0.03f * tan_h_prev ||
-		fabsf(tan_v_cur - tan_v_prev) > 0.03f * tan_v_prev)
-		return 0;
-	/* Reject sharp angular snaps (rot_sin > 0.20, ~11.5 deg/frame, or > 90 deg flip). */
-	for (i = 0; i < 3; i++)
-	{
-		ca[i] /= cl;
-		pa[i] /= pl;
-	}
-	dot = ca[0] * pa[0] + ca[1] * pa[1] + ca[2] * pa[2];
-	cx = ca[1] * pa[2] - ca[2] * pa[1];
-	cy = ca[2] * pa[0] - ca[0] * pa[2];
-	cz = ca[0] * pa[1] - ca[1] * pa[0];
-	rot_sin = sqrtf(cx * cx + cy * cy + cz * cz);
-	return dot > 0.0f && rot_sin <= 0.20f;
+	return cont && cont->initialized && !cont->is_cut;
 }
 
-static float lt2d_air_pan_factor(const float cur[4][4], const float prev[4][4])
+static float lt2d_air_pan_factor(void)
 {
-	float c_r2 = cur[2][0] * cur[2][0] + cur[2][1] * cur[2][1] + cur[2][2] * cur[2][2];
-	float c_d2 = cur[3][0] * cur[3][0] + cur[3][1] * cur[3][1] + cur[3][2] * cur[3][2];
-	float p_r2 = prev[2][0] * prev[2][0] + prev[2][1] * prev[2][1] + prev[2][2] * prev[2][2];
-	float p_d2 = prev[3][0] * prev[3][0] + prev[3][1] * prev[3][1] + prev[3][2] * prev[3][2];
-	float c_mr, c_md, p_mr, p_md, ca[3], pa[3], cl, pl, cx, cy, cz, rot_sin, dx, dy, dz, move_dist;
-	float cur_rx, prev_rx, cur_ry, prev_ry, fov_dx, fov_dy, fov_delta;
-	float cur_near, cur_far, prev_near, prev_far, dn, df, depth_range_delta, pf;
-	int i;
+	const struct pt_camera_continuity *cont = pt_camera_continuity_current();
 
-	if (!(c_r2 > 1.0e-12f && c_d2 > 1.0e-12f && p_r2 > 1.0e-12f && p_d2 > 1.0e-12f))
-		return 1.0f;
-	c_mr = (cur[1][0] * cur[2][0] + cur[1][1] * cur[2][1] + cur[1][2] * cur[2][2]) / c_r2;
-	c_md = (cur[1][0] * cur[3][0] + cur[1][1] * cur[3][1] + cur[1][2] * cur[3][2]) / c_d2;
-	p_mr = (prev[1][0] * prev[2][0] + prev[1][1] * prev[2][1] + prev[1][2] * prev[2][2]) / p_r2;
-	p_md = (prev[1][0] * prev[3][0] + prev[1][1] * prev[3][1] + prev[1][2] * prev[3][2]) / p_d2;
-	for (i = 0; i < 3; i++)
-	{
-		ca[i] = cur[1][i] - cur[2][i] * c_mr - cur[3][i] * c_md;
-		pa[i] = prev[1][i] - prev[2][i] * p_mr - prev[3][i] * p_md;
-	}
-	cl = sqrtf(ca[0] * ca[0] + ca[1] * ca[1] + ca[2] * ca[2]);
-	pl = sqrtf(pa[0] * pa[0] + pa[1] * pa[1] + pa[2] * pa[2]);
-	if (!(cl > 1.0e-8f && pl > 1.0e-8f))
-		return 1.0f;
-	for (i = 0; i < 3; i++)
-	{
-		ca[i] /= cl;
-		pa[i] /= pl;
-	}
-	cx = ca[1] * pa[2] - ca[2] * pa[1];
-	cy = ca[2] * pa[0] - ca[0] * pa[2];
-	cz = ca[0] * pa[1] - ca[1] * pa[0];
-	rot_sin = sqrtf(cx * cx + cy * cy + cz * cz);
-	dx = cur[0][0] - prev[0][0];
-	dy = cur[0][1] - prev[0][1];
-	dz = cur[0][2] - prev[0][2];
-	move_dist = sqrtf(dx * dx + dy * dy + dz * dz);
-	cur_rx = sqrtf(c_r2);
-	prev_rx = sqrtf(p_r2);
-	if (prev_rx < 1.0e-5f)
-		prev_rx = 1.0e-5f;
-	cur_ry = sqrtf(c_d2);
-	prev_ry = sqrtf(p_d2);
-	if (prev_ry < 1.0e-5f)
-		prev_ry = 1.0e-5f;
-	fov_dx = fabsf(cur_rx - prev_rx) / prev_rx;
-	fov_dy = fabsf(cur_ry - prev_ry) / prev_ry;
-	fov_delta = fov_dx > fov_dy ? fov_dx : fov_dy;
-	cur_near = cur[0][3] > 1.0e-4f ? cur[0][3] : 1.0e-4f;
-	cur_far = cur[1][3] > 2.0f * cur_near ? cur[1][3] : 2.0f * cur_near;
-	prev_near = prev[0][3] > 1.0e-4f ? prev[0][3] : 1.0e-4f;
-	prev_far = prev[1][3] > 2.0f * prev_near ? prev[1][3] : 2.0f * prev_near;
-	dn = fabsf(cur_near - prev_near) / prev_near;
-	df = fabsf(cur_far - prev_far) / prev_far;
-	depth_range_delta = dn > df ? dn : df;
-	pf = rot_sin * 25.0f + move_dist * 1.5f + fov_delta * 20.0f + depth_range_delta * 10.0f;
-	return pf < 0.0f ? 0.0f : (pf > 1.0f ? 1.0f : pf);
+	return (cont && cont->initialized) ? cont->pan_factor : 1.0f;
 }
 
 static int lt2d_air_async_enabled(void)
 {
-	if (!xgpu_vulkan_async_images_available())
+	if (!pt_async_post_allowed())
 		return 0;
 	if (!lt2d.air_read)
 	{
@@ -1859,7 +1709,7 @@ static int lt2d_air_prepare(struct xgpu_vulkan_lt2_frame *frame, struct lt2_air_
 		uint32_t carry_spec, air_spec;
 
 		int cam_smooth = own->air[0] != 0u && !frame->cut && frame->pass->history[0] > 0.0f &&
-			lt2d_air_camera_smooth(frame->pass->camera, frame->pass->previous);
+			lt2d_air_camera_smooth();
 
 		if (!cam_smooth)
 		{
@@ -1881,7 +1731,7 @@ static int lt2d_air_prepare(struct xgpu_vulkan_lt2_frame *frame, struct lt2_air_
 			mark->mode[0] = 1.0f;
 			if (cam_smooth)
 			{
-				float pf = lt2d_air_pan_factor(frame->pass->camera, frame->pass->previous);
+				float pf = lt2d_air_pan_factor();
 
 				if (is_integrated)
 				{
@@ -1957,8 +1807,6 @@ static void lt2d_air_finish_state(const struct xgpu_vulkan_lt2_frame *frame, con
 		lt2d.air_dlss_stamp = lt2d.air_stamp;
 		memcpy(lt2d.air_dlss_camera, frame->pass->camera, sizeof(lt2d.air_dlss_camera));
 		memcpy(lt2d.air_dlss_corners, frame->pass->corners, sizeof(lt2d.air_dlss_corners));
-		memcpy(lt2d.air_dlss_prev_eye, frame->pass->previous[0], sizeof(lt2d.air_dlss_prev_eye));
-		lt2d.air_dlss_prev_eye_valid = (frame->pass->history[0] > 0.0f && !frame->cut);
 	}
 	if (!lt2d.air_said)
 		host_logf(HOST_LOG_INFO, "vulkan: lt2: the light in the air (%dx%dx%d cells, those before the surfaces) "
@@ -2064,8 +1912,8 @@ void xgpu_vulkan_lt2_lights_air(struct xgpu_vulkan_lt2_frame *frame)
 		frame && frame->pass && !frame->cut && frame->pass->history[0] > 0.0f &&
 		memcmp(lt2d.air_dlss_camera, frame->pass->previous, sizeof(lt2d.air_dlss_camera)) == 0 &&
 		memcmp(lt2d.air_dlss_corners, frame->pass->previous_corners, sizeof(lt2d.air_dlss_corners)) == 0 &&
-		lt2d_air_camera_smooth(frame->pass->camera, frame->pass->previous) &&
-		lt2d_air_pan_factor(frame->pass->camera, frame->pass->previous) < 0.25f)
+		lt2d_air_camera_smooth() &&
+		lt2d_air_pan_factor() < 0.25f)
 	{
 		int p = lt2d.air_dlss_parity & 1;
 		int s = lt2d.air_dlss_slot & 1;
@@ -2108,7 +1956,7 @@ int xgpu_vulkan_lt2_lights_air_use_async(struct xgpu_vulkan_lt2_frame *frame)
 	if (memcmp(lt2d.air_dlss_camera, frame->pass->previous, sizeof(lt2d.air_dlss_camera)) != 0 ||
 		memcmp(lt2d.air_dlss_corners, frame->pass->previous_corners, sizeof(lt2d.air_dlss_corners)) != 0)
 		return 0;
-	if (!lt2d_air_camera_smooth(frame->pass->camera, frame->pass->previous))
+	if (!lt2d_air_camera_smooth())
 		return 0;
 	xgpu_vulkan_lt2_set_image(frame, LT2_AIR_IMAGE, lt2d.air[slot]);
 	xgpu_vulkan_lt2_set_image(frame, LT2_AIR_SUN_BEFORE, lt2d.air_sun[p]);
@@ -2138,8 +1986,6 @@ int xgpu_vulkan_lt2_lights_air_queue_dlss(struct xgpu_vulkan_lt2_frame *frame)
 	lt2d.air_dlss_pending_stamp = lt2d.air_dlss_own.air[0] ? lt2d.air_dlss_own.air[0] % 1024u + 1u : 0u;
 	memcpy(lt2d.air_dlss_pending_camera, frame->pass->camera, sizeof(lt2d.air_dlss_pending_camera));
 	memcpy(lt2d.air_dlss_pending_corners, frame->pass->corners, sizeof(lt2d.air_dlss_pending_corners));
-	memcpy(lt2d.air_dlss_pending_prev_eye, frame->pass->previous[0], sizeof(lt2d.air_dlss_pending_prev_eye));
-	lt2d.air_dlss_pending_prev_eye_valid = (frame->pass->history[0] > 0.0f && !frame->cut);
 	return 1;
 }
 
@@ -2167,8 +2013,6 @@ void xgpu_vulkan_lt2_lights_air_kick_dlss(struct xgpu_vulkan_lt2_frame *kept_fra
 		lt2d.air_dlss_stamp = lt2d.air_dlss_pending_stamp;
 		memcpy(lt2d.air_dlss_camera, lt2d.air_dlss_pending_camera, sizeof(lt2d.air_dlss_camera));
 		memcpy(lt2d.air_dlss_corners, lt2d.air_dlss_pending_corners, sizeof(lt2d.air_dlss_corners));
-		memcpy(lt2d.air_dlss_prev_eye, lt2d.air_dlss_pending_prev_eye, sizeof(lt2d.air_dlss_prev_eye));
-		lt2d.air_dlss_prev_eye_valid = lt2d.air_dlss_pending_prev_eye_valid;
 		if (!lt2d.air_said)
 			host_logf(HOST_LOG_INFO, "vulkan: lt2: the light in the air (%dx%dx%d cells, those before the surfaces) "
 				"lights the transparents", XGPU_LT_GRID_WIDTH, XGPU_LT_GRID_HEIGHT, XGPU_LT_GRID_DEPTH);

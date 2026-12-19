@@ -427,6 +427,7 @@ parities x 64 bins x 2 words, then the exposure) */
    A failed allocation or dispatch leaves the normal playable resolve selected. */
 static int pt_pack_rr_guides(struct xgpu_vulkan_lt2_frame *frame, int read_flags)
 {
+	const struct pt_camera_continuity *cam_cont = pt_camera_continuity_current();
 	struct xgpu_vulkan_dlss_pt_frame guides = { 0 };
 	struct { int32_t full[4], corners[4], read[4]; } params = { 0 };
 	int writes[] = { LT2_IMAGE_PT_RR_NORMAL, LT2_IMAGE_PT_RR_DIFFUSE, LT2_IMAGE_PT_RR_SPECULAR,
@@ -461,7 +462,9 @@ static int pt_pack_rr_guides(struct xgpu_vulkan_lt2_frame *frame, int read_flags
 	guides.linear_output = 2;
 	memcpy(guides.camera, frame->pass->camera, sizeof(guides.camera));
 	memcpy(guides.rectangle, params.full, sizeof(guides.rectangle));
-	guides.reset = frame->cut;
+	guides.reset = frame->cut || (cam_cont && cam_cont->initialized &&
+		(cam_cont->cut_reason & (PT_CAM_CUT_FIRST | PT_CAM_CUT_JUMP | PT_CAM_CUT_ROTATION |
+			PT_CAM_CUT_PROJECTION | PT_CAM_CUT_MODE)) != 0u);
 	xgpu_vulkan_dlss_pt_frame(&guides);
 	lt2_pt.rr_guides_ready_this_frame = 1;
 	return 1;
@@ -497,7 +500,14 @@ int pt_rr_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass
 		lt2_state.said_none = 1;
 		return 0;
 	}
-	cut = pass->history[0] == 0.0f;
+	{
+		const struct pt_camera_continuity *cam_cont = pt_camera_continuity_current();
+
+		cut = (pass->history[0] == 0.0f) ||
+			(cam_cont && cam_cont->initialized &&
+			 (cam_cont->cut_reason & (PT_CAM_CUT_FIRST | PT_CAM_CUT_JUMP | PT_CAM_CUT_ROTATION |
+				PT_CAM_CUT_PROJECTION | PT_CAM_CUT_MODE)) != 0u);
+	}
 	sky_whole = xgpu_vulkan_lt_sky_frame(1, cut);
 	/* Flush overlapped graphics work (G2: Mode 2 VisBuf + decals + sky_frame) and wait on
 	 * Window 1 async compute (A1: AS scene + lights_grid + lights_glow + weather_roof) for G3. */
@@ -641,7 +651,10 @@ int pt_rr_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass
 			lt2_state.bsp_exposure_hold = 0;
 		else if ((lt2_state.last_bsp_mesh && bsp_mesh && bsp_mesh != lt2_state.last_bsp_mesh) ||
 			(lt2_state.last_lamp_gen && lamp_gen && lamp_gen != lt2_state.last_lamp_gen))
+		{
 			lt2_state.bsp_exposure_hold = 8;
+			pt_camera_continuity_note_bsp_switch(&lt2_state.camera, lamp_gen);
+		}
 		if (bsp_mesh)
 			lt2_state.last_bsp_mesh = bsp_mesh;
 		if (lamp_gen)
@@ -1118,7 +1131,7 @@ int pt_rr_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass
 			 * regir_build onto vk.async_queue right before DLSS-RR / FSR (or inline sharc fallback). */
 			{
 				int upscaler_active = rr || lt2_state.upscaler_recent > 0;
-				int want_air_async = (air_kicked == 3) && xgpu_vulkan_async_images_available();
+				int want_air_async = (air_kicked == 3) && pt_async_graph_air_allowed();
 
 				(void)pt_async_graph_arm(&frame, pass, want_air_async, upscaler_active);
 			}

@@ -7,12 +7,14 @@ Wavefront Path Tracing / DLSS-RR & async orchestration modules:
   - port/linux/vulkan/pt/pt_wavefront.c  Wavefront PT, ReGIR, SHaRC & Hardware SER
   - port/linux/vulkan/pt/pt_dlss_rr.c    DLSS-RR guide wiring, Window-1 prepass & frame compose
   - port/linux/vulkan/pt/pt_async_graph.c Declarative Window-2 async graph planner & validator
+  - port/linux/vulkan/pt/pt_camera.c     Canonical per-frame camera continuity classifier
 */
 
 #ifndef XGPU_VULKAN_PT_INTERNAL_H
 #define XGPU_VULKAN_PT_INTERNAL_H
 
 #include "xgpu_vulkan_lt2.h"
+#include "pt_camera.h"
 
 #include <pthread.h>
 #include <stddef.h>
@@ -193,6 +195,9 @@ struct lt2_state
 	uint32_t last_bsp_mesh;
 	uint64_t last_lamp_gen;
 	int bsp_exposure_hold;
+	/* Canonical per-frame camera continuity (updated once per LT2 frame in xgpu_vulkan_lt2.c) */
+	struct pt_camera_continuity camera;
+	uint32_t camera_last_width, camera_last_height, camera_last_photo_active;
 	/* the frame's dispatches in one piece of outside work (lt2_core_section): its
 	commands, the images it named, its submission, narrow hazard tracking, and
 	currently bound descriptor sets */
@@ -388,6 +393,9 @@ extern struct lt2_state lt2_state;
 extern struct lt2_pt_state lt2_pt;
 extern struct lt2_pt_native_view lt2_pt_native_view;
 extern struct lt2_photo_mode_state lt2_photo_mode;
+
+/* Canonical per-frame camera continuity accessor (defined in xgpu_vulkan_lt2.c). */
+extern const struct pt_camera_continuity *pt_camera_continuity_current(void);
 
 /* Core LT2 infrastructure primitives (defined in xgpu_vulkan_lt2.c). */
 int lt2_core_make(void);

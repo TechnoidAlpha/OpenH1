@@ -48,6 +48,8 @@ shaders can #include "pt_slots.h" directly.
 #define PT_FLAG_INTEGRATED_TIER   (1u << 27u)
 /* Set in LT2_IMAGE_META texel (2,0).z (own.read[1]) when PT_LIGHT_NOW is interleaved. */
 #define PT_READ_FLAG_INTERLEAVED  64u
+/* Set in own.read.w (wf.read[3]) when compact half-res WF_IMG_HALF_MAT (RG32UI) is active. */
+#define WF_READ_FLAG_HALF_MAT     1024
 
 /* ---------- centralized Wavefront PT image slots (exact existing slot numbers) */
 /* LT2_IMAGE_OWN_DIRECT = 40..47 */
@@ -59,12 +61,13 @@ shaders can #include "pt_slots.h" directly.
 #define WF_IMG_PRIM_RAD           45
 #define WF_IMG_PRE_TRANSP         46
 #define WF_IMG_DI_RES_TEMP        47
-/* LT2_IMAGE_OWN_MOVERS = 48..52 */
+/* LT2_IMAGE_OWN_MOVERS = 48..53 */
 #define WF_IMG_HALF_SURF_PREV     48
 #define WF_IMG_HALF_SURF_CURR     49
 #define WF_IMG_GI_RES_POS_PREV    50
 #define WF_IMG_INDIRECT_HALF      51
 #define WF_IMG_GI_RES_POS_CURR    52
+#define WF_IMG_HALF_MAT           53
 /* LT2_IMAGE_OWN_STILL + 4..7 = 28..31 */
 #define WF_IMG_SPEC_RES_POS_PREV  28
 #define WF_IMG_RR_DIST_PREV       28

@@ -32,11 +32,25 @@ int pt_async_graph_post_allowed(void)
 	if (!env_checked)
 	{
 		const char *pt_env = getenv("HALO_PT_ASYNC");
-		const char *air_env = getenv("HALO_LT2_AIR_ASYNC");
-		int pt_on = !pt_env || atoi(pt_env) != 0;
-		int air_on = !air_env || atoi(air_env) != 0;
 
-		env_ok = pt_on && air_on;
+		env_ok = !pt_env || atoi(pt_env) != 0;
+		env_checked = 1;
+	}
+	return env_ok;
+}
+
+int pt_async_graph_air_allowed(void)
+{
+	static int env_checked;
+	static int env_ok;
+
+	if (!pt_async_graph_post_allowed())
+		return 0;
+	if (!env_checked)
+	{
+		const char *air_env = getenv("HALO_LT2_AIR_ASYNC");
+
+		env_ok = !air_env || atoi(air_env) != 0;
 		env_checked = 1;
 	}
 	return env_ok;
@@ -540,7 +554,11 @@ uint32_t pt_async_graph_arm(struct xgpu_vulkan_lt2_frame *frame,
 {
 	struct pt_async_graph *g = &pt_async_graph;
 	struct lt2_internal *src_internal = frame ? frame->internal : NULL;
-	int want_post_async = want_air_async || (upscaler_active && pt_async_graph_post_allowed());
+	int post_allowed = pt_async_graph_post_allowed();
+	int air_allowed = want_air_async && pt_async_graph_air_allowed();
+	int want_precursors = upscaler_active && post_allowed;
+	int want_pt_post = post_allowed && (lt2_pt.sharc_async_pending || lt2_pt.regir_async_pending);
+	int want_post_async = air_allowed || want_precursors || want_pt_post;
 	struct lt2_post_precursors prec;
 	int air_queued = 0;
 	uint32_t armed = 0u;
@@ -555,7 +573,7 @@ uint32_t pt_async_graph_arm(struct xgpu_vulkan_lt2_frame *frame,
 
 	memset(&prec, 0, sizeof(prec));
 	memset(&g->kept_internal, 0, sizeof(g->kept_internal));
-	if (want_air_async)
+	if (air_allowed)
 	{
 		g->kept_internal.images[LT2_IMAGE_INPUTS] = src_internal->images[LT2_IMAGE_INPUTS];
 		g->kept_internal.images[LT2_IMAGE_PREVIOUS_INPUTS] = src_internal->images[LT2_IMAGE_PREVIOUS_INPUTS];
@@ -563,12 +581,15 @@ uint32_t pt_async_graph_arm(struct xgpu_vulkan_lt2_frame *frame,
 		g->kept_internal.buffers[LT2_BUFFER_OWN_EFFECTS + 1] = src_internal->buffers[LT2_BUFFER_OWN_EFFECTS + 1];
 		g->kept_internal.buffers[LT2_BUFFER_PBR_MATERIALS] = src_internal->buffers[LT2_BUFFER_PBR_MATERIALS];
 	}
-	g->kept_internal.images[LT2_IMAGE_LIGHTS] = src_internal->images[LT2_IMAGE_LIGHTS];
-	g->kept_internal.images[LT2_IMAGE_OWN_LIGHTS] = src_internal->images[LT2_IMAGE_OWN_LIGHTS];
-	g->kept_internal.buffers[LT2_BUFFER_OWN_LIGHTS + 2] = src_internal->buffers[LT2_BUFFER_OWN_LIGHTS + 2];
-	if ((lt2_pt.sharc_async_pending || (want_air_async && lt2_pt.sharc_on && lt2_pt.sharc_valid)) && lt2_pt.sharc)
+	if (air_allowed || want_precursors)
+	{
+		g->kept_internal.images[LT2_IMAGE_LIGHTS] = src_internal->images[LT2_IMAGE_LIGHTS];
+		g->kept_internal.images[LT2_IMAGE_OWN_LIGHTS] = src_internal->images[LT2_IMAGE_OWN_LIGHTS];
+		g->kept_internal.buffers[LT2_BUFFER_OWN_LIGHTS + 2] = src_internal->buffers[LT2_BUFFER_OWN_LIGHTS + 2];
+	}
+	if ((lt2_pt.sharc_async_pending || (air_allowed && lt2_pt.sharc_on && lt2_pt.sharc_valid)) && lt2_pt.sharc)
 		g->kept_internal.buffers[LT2_BUFFER_OWN_STILL + 0] = lt2_pt.sharc;
-	if (lt2_pt.regir_on && lt2_pt.regir)
+	if ((lt2_pt.regir_async_pending || (air_allowed && lt2_pt.regir_on)) && lt2_pt.regir)
 		g->kept_internal.buffers[LT2_BUFFER_PT_SECONDARY_READ] = lt2_pt.regir;
 	if (lt2_pt.regir_async_pending && lt2_pt.regir)
 	{
@@ -590,9 +611,34 @@ uint32_t pt_async_graph_arm(struct xgpu_vulkan_lt2_frame *frame,
 	g->kept_frame.internal = &g->kept_internal;
 	g->kept_frame.pass = pass;
 
-	if (want_air_async)
+	if (air_allowed)
+	{
 		air_queued = xgpu_vulkan_lt2_lights_air_queue_dlss(&g->kept_frame);
-	if (upscaler_active && pt_async_graph_post_allowed())
+		if (!air_queued)
+		{
+			/* Air queue declined/failed: strip air-only slots so sharc_resolve,
+			 * regir_build, and post-RR precursors still run cleanly on Window 2. */
+			g->kept_internal.images[LT2_IMAGE_INPUTS] = NULL;
+			g->kept_internal.images[LT2_IMAGE_PREVIOUS_INPUTS] = NULL;
+			g->kept_internal.images[LT2_IMAGE_OWN_LIGHTS + 1] = NULL;
+			g->kept_internal.images[LT2_IMAGE_OWN_LIGHTS + 3] = NULL;
+			g->kept_internal.images[LT2_IMAGE_OWN_LIGHTS + 4] = NULL;
+			g->kept_internal.images[LT2_IMAGE_OWN_LIGHTS + 5] = NULL;
+			g->kept_internal.images[LT2_IMAGE_OWN_LIGHTS + 6] = NULL;
+			g->kept_internal.buffers[LT2_BUFFER_OWN_LIGHTS + 0] = NULL;
+			g->kept_internal.buffers[LT2_BUFFER_OWN_EFFECTS + 0] = NULL;
+			g->kept_internal.buffers[LT2_BUFFER_OWN_EFFECTS + 1] = NULL;
+			g->kept_internal.buffers[LT2_BUFFER_PBR_MATERIALS] = NULL;
+			if (!want_precursors)
+			{
+				g->kept_internal.images[LT2_IMAGE_LIGHTS] = NULL;
+				g->kept_internal.images[LT2_IMAGE_OWN_LIGHTS] = NULL;
+				g->kept_internal.buffers[LT2_BUFFER_OWN_LIGHTS + 2] = NULL;
+			}
+			g->kept_internal.key_dirty = 1;
+		}
+	}
+	if (want_precursors)
 	{
 		(void)xgpu_vulkan_lt2_visibility_post_async_prepare(&g->kept_frame, 1,
 			lt2_pt.linear_hdr_this_frame, &prec);
@@ -666,10 +712,14 @@ void pt_async_graph_kick(void)
 			g->kept_prec.has_sun_vis || g->kept_prec.has_weather ||
 			g->kept_prec.has_blasts)
 		{
-			if (!pt_async_graph_dispatch_post_no_air(&g->kept_frame) && lt2_pt.sharc_async_pending)
+			if (!pt_async_graph_dispatch_post_no_air(&g->kept_frame))
 			{
-				lt2_pt.sharc_async_pending = 0;
-				lt2_pt.sharc_valid = 0;
+				if (lt2_pt.sharc_async_pending)
+				{
+					lt2_pt.sharc_async_pending = 0;
+					lt2_pt.sharc_valid = 0;
+				}
+				lt2_pt.regir_async_pending = 0;
 			}
 		}
 	}

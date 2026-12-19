@@ -31,6 +31,7 @@ word a pixel.
 */
 
 #include "xgpu_vulkan_lt2.h"
+#include "pt/pt_internal.h"
 #include "xgpu_vulkan_lt_lights.h"
 #include "pt/pt_registry.h"
 #include "host.h"
@@ -107,7 +108,6 @@ static struct
 	int glass_hist_has_data, glass_hist_valid_this_frame, glass_last_full_1x1;
 	int32_t glass_hist_vp[4];
 	int32_t glass_dirty_rect[2][4];
-	float glass_prev_camera[4][4];
 	int said_glass, said_glass_own, said_glass_ser, said_glass_temporal, said_water, said_water_ser, said_water_under;
 	int said_traced_glass_ser, said_pt_camo;
 	uint32_t said_traced_glass;
@@ -762,7 +762,6 @@ static void lt2_reflect_glass_temporal_free(void)
 	reflect.glass_hist_valid_this_frame = 0;
 	memset(reflect.glass_hist_vp, 0, sizeof(reflect.glass_hist_vp));
 	memset(reflect.glass_dirty_rect, 0, sizeof(reflect.glass_dirty_rect));
-	memset(reflect.glass_prev_camera, 0, sizeof(reflect.glass_prev_camera));
 }
 
 void xgpu_vulkan_lt2_reflect_destroy(void);
@@ -942,22 +941,20 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 				full_rate_temporal = (tmode == 2) ? 1 : 0;
 				if (now != reflect.glass_hist_frame || hist_resized)
 				{
+					const struct pt_camera_continuity *cam_cont = pt_camera_continuity_current();
+					int cam_continuous = cam_cont && cam_cont->initialized ? !cam_cont->is_cut : 1;
 					int valid = 0;
 					uint32_t next_idx;
 
 					if (!hist_resized && reflect.glass_hist_has_data &&
 						now == reflect.glass_hist_frame + 1u &&
+						cam_continuous &&
 						!reflect.kept.cut && !reflect.kept_common.size[3] &&
 						reflect.kept_camera_valid &&
 						map_gen == reflect.glass_hist_map_gen &&
 						!memcmp(vp, reflect.glass_hist_vp, sizeof(vp)))
 					{
-						float dx = reflect.kept_camera[0][0] - reflect.glass_prev_camera[0][0];
-						float dy = reflect.kept_camera[0][1] - reflect.glass_prev_camera[0][1];
-						float dz = reflect.kept_camera[0][2] - reflect.glass_prev_camera[0][2];
-
-						if (dx * dx + dy * dy + dz * dz <= 25.0f)
-							valid = 1;
+						valid = 1;
 					}
 					next_idx = reflect.glass_hist_idx ^ 1u;
 					reflect.glass_hist_idx = next_idx;
@@ -967,8 +964,6 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 					reflect.glass_hist_valid_this_frame = valid;
 					reflect.glass_hist_has_data = 1;
 					memcpy(reflect.glass_hist_vp, vp, sizeof(reflect.glass_hist_vp));
-					if (reflect.kept_camera_valid)
-						memcpy(reflect.glass_prev_camera, reflect.kept_camera, sizeof(reflect.glass_prev_camera));
 					glass_curr_idx = next_idx;
 					glass_prev_idx = next_idx ^ 1u;
 					glass_hist_valid = valid;

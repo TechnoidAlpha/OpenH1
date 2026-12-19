@@ -556,10 +556,10 @@ def host_vulkan_renderer(n: Writer, prefix: str, label: str, build: Path, host_c
             obj = host_obj_dir / "vulkan" / (source.name + ".o")
         # (AMD's FidelityFX API headers, xgpu_vulkan_fsr4.c's, mark structs with C23's [[deprecated]]: a clang
         # before 18 takes [[...]] attributes in C only in C2x mode, so that file is compiled as gnu2x;
-        # rt_mesh_refine.c uses C11 with deterministic FP contraction disabled for cross-machine parity)
+        # rt_mesh_refine.c and pt_camera.c use C11 with deterministic FP contraction disabled for cross-machine parity)
         if source.name == "xgpu_vulkan_fsr4.c":
             cflags = vulkan_cflags + " -std=gnu2x"
-        elif source.name in ("rt_mesh_refine.c", "rt_recipe_pistol_r42.c", "rt_recipe_sniper_r9.c"):
+        elif source.name in ("rt_mesh_refine.c", "rt_recipe_pistol_r42.c", "rt_recipe_sniper_r9.c", "pt_camera.c"):
             cflags = vulkan_cflags + " -std=gnu11 -ffp-contract=off"
         else:
             cflags = vulkan_cflags

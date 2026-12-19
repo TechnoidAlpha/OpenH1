@@ -4,10 +4,17 @@
 // packed indirect GI + Specular into WF_IMG_INDIRECT_HALF (RG32_UINT, W/2 x H/2) for direct fused
 // bilateral upsample + PRIM_RAD combine inside lt2_pt_resolve.comp@3 / lt2_pt_reblur_temporal.comp@3.
 //
+// Wave 40A: Break 32 MB MALL Wall via Compact Half-Res Material & Vis Queue Layout:
+//   - Replaces 33.18 MB full-res WF_IMG_PT_MAT (RGBA32UI, 2x2 strided = 4x micro-tile overfetch)
+//     with 4.15 MB half-res WF_IMG_HALF_MAT (RG32UI, 8 B/px, 8.0x smaller, MALL-hot from Stage 1A+1B).
+//     Only pixels with non-zero motion (mat.w != 0, 0% on static BSP/scenery) lazily fetch motion0.
+//   - Skips scattered WF_BUF_RESULTS reads on 2-ray (gi+spec) and spec_zero_draw anchors, skips
+//     SPEC_RES_RAD_CURR stores when M==0, and eliminates WF_BUF_HITS writes on ~95% of vis jobs.
+//
 // Wave 39C RDNA 3.5 Memory-Latency & Specialization Overhaul:
 //   - Collapses 11 serialized dependent global fetches into 4 overlapped parallel MLP bursts:
 //       Burst 0: {WF_BUF_PIXEL_MAP, WF_IMG_HALF_SURF_CURR}
-//       Burst 1: {WF_IMG_PT_MAT, WF_BUF_RESULTS[first_ray], WF_IMG_HALF_SURF_PREV[half_px]} overlapped with ray/face ALU
+//       Burst 1: {WF_IMG_HALF_MAT (4.15 MB), WF_BUF_RESULTS[first_ray], WF_IMG_HALF_SURF_PREV[half_px]} overlapped with ray/face ALU
 //       Burst 2: {SPEC_INIT_POS, SPEC_INIT_RAD, SPEC_RES_POS_PREV, SPEC_RES_RAD_PREV} overlapped with f0/f90/Fresnel ALU
 //       Burst 3: {GI_INIT_POS, GI_RES_POS_PREV}
 //   - Specialization constants (HALF_SPEC_FLAGS: bit0=QUAD_DI, bit1=PLAYABLE, bit2=CAM_STILL) dead-strip
@@ -532,6 +539,16 @@ ivec2 half_prev_px_for(ivec2 h, ivec2 rect_xy, ivec2 rect_max, ivec2 prev_qoff, 
     return ivec2(rect_xy.x + h.x * 2 + prev_apar, prev_ay);
 }
 
+vec3 half_unpack_fresnel(uint word, bool use_half_mat)
+{
+    if (use_half_mat)
+    {
+        vec3 s = unpackUnorm4x8(word).rgb;
+        return s * s;
+    }
+    return wf_unpack_u10_rgb(word);
+}
+
 void main()
 {
     uvec2 swz_wg = wf_swizzle_wg(gl_WorkGroupID.xy, gl_NumWorkGroups.xy);
@@ -545,6 +562,7 @@ void main()
     bool playable = HALF_SPEC_GENERIC ? ((own.seed.w & WF_FLAG_PLAYABLE) != 0u) : HALF_SPEC_PLAYABLE;
     bool restir_gi = (own.seed.w & WF_FLAG_RESTIR_GI) != 0u;
     bool restir_spec = (own.seed.w & WF_FLAG_RESTIR_SPEC) != 0u;
+    bool use_half_mat = (own.read.w & WF_READ_FLAG_HALF_MAT) != 0;
 
     ivec2 rect_xy = pass.rectangle.xy;
     ivec2 rect_max = pass.rectangle.zw - 1;
@@ -601,6 +619,7 @@ void main()
     bool present = false;
     float depth0 = 0.0;
     uint motion0 = 0u;
+    bool has_motion = false;
     bool has_fresnel = false;
     bool raw_face_clean = false;
     bool raw_n_clean = false;
@@ -634,15 +653,25 @@ void main()
         {
             bool has_mat = (surf0.y & WF_SURF_FLAG_HAS_MAT) != 0u;
             uint stride = own.wf.z;
-            bool need_res_read = (ray_count > 0u) && !(!spec_eligible && (rough_fold || !has_mat));
+            bool know_both_rays = spec_eligible && gi_eligible && !spec_zero_draw && ray_count >= 2u;
+            bool know_diff_only = (!spec_eligible && (rough_fold || !has_mat)) ||
+                                  (spec_eligible && spec_zero_draw);
+            bool need_res_read = (ray_count > 0u) && !know_both_rays && !know_diff_only;
             bool want_any_hist = ((spec_eligible && (own.seed.w & WF_FLAG_SPEC_HISTORY) != 0u) ||
                                   (gi_eligible && (own.seed.w & WF_FLAG_GI_HISTORY) != 0u)) &&
                                  (pass.size.w == 0);
             have_prefetched_prev = cam_still_global && (surf0.w == 0u) && want_any_hist;
 
-            // ---------- Burst 1: Launch PT_MAT (full-res 33 MB), scattered WF_BUF_RESULTS[first_ray],
-            // and stationary WF_IMG_HALF_SURF_PREV[half_px] TOGETHER in one memory round-trip!
-            uvec4 mat = has_mat ? lt2_fetch_uint(WF_IMG_PT_MAT, pixel) : uvec4(0u);
+            // ---------- Burst 1: Launch compact HALF_MAT (4.15 MB RG32UI, 8x smaller than 33.2 MB PT_MAT),
+            // scattered WF_BUF_RESULTS[first_ray], and stationary WF_IMG_HALF_SURF_PREV[half_px] TOGETHER!
+            uvec4 mat = uvec4(0u);
+            if (has_mat)
+            {
+                if (use_half_mat)
+                    mat.xy = lt2_fetch_uint(WF_IMG_HALF_MAT, half_px).xy;
+                else
+                    mat = lt2_fetch_uint(WF_IMG_PT_MAT, pixel);
+            }
             uint res_w0 = (need_res_read && first_ray < stride)
                 ? lt2_buffers[WF_BUF_RESULTS].words[stride + first_ray] : 0u;
             if (have_prefetched_prev)
@@ -683,6 +712,22 @@ void main()
                 }
                 present = true;
             }
+            else if (use_half_mat)
+            {
+                if ((mat.x & 0x80000000u) != 0u)
+                {
+                    bool two_sided = wf_surf_two_sided(surf0);
+                    if (fv < 0.0)
+                        v.face = two_sided ? -v.face : normalize(v.face + v.v * (0.02 - fv));
+                    vec2 oct_base = unpackSnorm4x8(surf0.y >> 16u).xy;
+                    vec2 oct_fine = vec2(float((mat.x >> 24u) & 0x7Fu), float((mat.y >> 24u) & 0x7Fu));
+                    v.n = lt2_unfold(clamp(oct_base + (oct_fine - 64.0) * (1.0 / (124.0 * 127.0)), -1.0, 1.0));
+                    mat_yz = mat.xy & 0x00FFFFFFu;
+                    has_fresnel = (mat_yz.x | mat_yz.y) != 0u;
+                    has_motion = (mat.y & 0x80000000u) != 0u;
+                    present = true;
+                }
+            }
             else if ((mat.y & (1u << 31u)) != 0u)
             {
                 bool two_sided = (mat.z & (1u << 30u)) != 0u;
@@ -697,7 +742,12 @@ void main()
 
             if (present && ray_count > 0u)
             {
-                if (!spec_eligible && (rough_fold || !has_fresnel))
+                if (know_both_rays)
+                {
+                    traced_glossy = true;
+                    traced_diffuse = true;
+                }
+                else if (know_diff_only || (!spec_eligible && !has_fresnel))
                 {
                     traced_diffuse = true;
                 }
@@ -798,6 +848,8 @@ void main()
             bool got_prev = cam_still_h;
             if (!got_prev)
             {
+                if (use_half_mat && has_motion)
+                    motion0 = lt2_fetch_uint(WF_IMG_PT_MAT, pixel).w;
                 if (same_cam_corners)
                 {
                     // Exact algebraic cancellation when prev == cur: r.drawn & r.cur_drawn cancel identically.
@@ -973,8 +1025,8 @@ void main()
             }
 
             // Hide Burst 2 latency behind receiver f0/f90 unpack, GGX Smith invariants, and history_limit.
-            v_sp.f0 = wf_unpack_u10_rgb(mat_yz.x);
-            v_sp.f90 = wf_unpack_u10_rgb(mat_yz.y);
+            v_sp.f0 = half_unpack_fresnel(mat_yz.x, use_half_mat);
+            v_sp.f90 = half_unpack_fresnel(mat_yz.y, use_half_mat);
             float sp_r_eff = max(v_sp.roughness, 0.10);
             float sp_alpha = sp_r_eff * sp_r_eff;
             sp_a2 = sp_alpha * sp_alpha;
@@ -1283,7 +1335,8 @@ void main()
             spec_rad_packed = wf_res_pack_rad(vec3(c_L), c_W).xy;
 #endif
             imageStore(lt2_uint_out[WF_IMG_SPEC_RES_POS_CURR], half_px, spec_pos_packed);
-            imageStore(lt2_uint_out[WF_IMG_SPEC_RES_RAD_CURR], half_px, uvec4(spec_rad_packed, 0u, 0u));
+            if (c_M > 0u)
+                imageStore(lt2_uint_out[WF_IMG_SPEC_RES_RAD_CURR], half_px, uvec4(spec_rad_packed, 0u, 0u));
 
             if (!(c_p_hat > 0.0))
                 c_W = 0.0;
@@ -1898,8 +1951,8 @@ void main()
             vec3 gi_irrad = vec3(0.0);
             vec3 gi_raw = vec3(0.0);
             bool do_rough_fold = !spec_eligible && rough_fold;
-            vec3 f0_gi = has_fresnel ? wf_unpack_u10_rgb(mat_yz.x) : vec3(0.0);
-            vec3 f90_gi = has_fresnel ? wf_unpack_u10_rgb(mat_yz.y) : vec3(0.0);
+            vec3 f0_gi = has_fresnel ? half_unpack_fresnel(mat_yz.x, use_half_mat) : vec3(0.0);
+            vec3 f90_gi = has_fresnel ? half_unpack_fresnel(mat_yz.y, use_half_mat) : vec3(0.0);
             if (sel_W > 0.0 && sel_p_hat > 0.0 && sel_pos.w != 0.0)
             {
                 bool is_sky = sel_pos.w < 0.0;
@@ -2023,12 +2076,12 @@ void main()
                 lt2_buffers[WF_BUF_RAYS].words[base + 3u] = meta;
                 lt2_buffers[WF_BUF_RAYS].words[base + 4u] = spec_need_vis ? spec_dir_pk : 0u;
                 lt2_buffers[WF_BUF_RAYS].words[base + 5u] = spec_need_vis ? floatBitsToUint(spec_t_max) : 0u;
-                lt2_buffers[WF_BUF_RAYS].words[base + 6u] = gi_need_vis ? gi_dir_pk : 0u;
+                // Pack spec_fallback_sp into unused gi_dir_pk slot on spec-only jobs (eliminates WF_BUF_HITS
+                // writes on ~95% of vis jobs; dual-ray jobs store only 1 word in WF_BUF_HITS[slot]).
+                lt2_buffers[WF_BUF_RAYS].words[base + 6u] = gi_need_vis ? gi_dir_pk : spec_fallback_sp;
                 lt2_buffers[WF_BUF_RAYS].words[base + 7u] = gi_need_vis ? floatBitsToUint(gi_t_max) : 0u;
-                uint hbase = slot * 3u;
-                lt2_buffers[WF_BUF_HITS].words[hbase + 0u] = gi_out;
-                lt2_buffers[WF_BUF_HITS].words[hbase + 1u] = sp_out;
-                lt2_buffers[WF_BUF_HITS].words[hbase + 2u] = spec_fallback_sp;
+                if (spec_need_vis && gi_need_vis)
+                    lt2_buffers[WF_BUF_HITS].words[slot] = spec_fallback_sp;
             }
         }
     }

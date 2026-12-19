@@ -7,6 +7,7 @@ Strict C89 (-std=gnu89).
 */
 
 #include "pt_denoise.h"
+#include "pt_internal.h"
 #include "pt_slots.h"
 #include "xgpu_vulkan_fsr.h"
 #include "xgpu_vulkan_lt2.h"
@@ -135,6 +136,8 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	uint32_t checker_phase;
 	uint32_t mode_flags;
 	uint32_t reuse;
+	const struct pt_camera_continuity *cam_cont;
+	int cam_cut;
 	struct pt_reblur_own own;
 	struct xgpu_vulkan_capabilities caps;
 	uint8_t r11_fmt;
@@ -208,7 +211,9 @@ struct xgpu_vulkan_image *pt_denoise_run(
 		temporal_mode = REBLUR_TEMPORAL_MODE_FULL;
 	snprintf(temporal_key, sizeof(temporal_key), "lt2_pt_reblur_temporal.comp@%x", temporal_mode);
 
-	reuse = (uint32_t)(valid && !frame->cut && number == last + 1 &&
+	cam_cont = pt_camera_continuity_current();
+	cam_cut = frame->cut || (cam_cont && cam_cont->initialized && cam_cont->is_cut);
+	reuse = (uint32_t)(valid && !cam_cut && number == last + 1 &&
 		width == frame->width && height == frame->height &&
 		spec_wf == last_wf_surf &&
 		!memcmp(rectangle, frame->rectangle, sizeof(rectangle)) &&

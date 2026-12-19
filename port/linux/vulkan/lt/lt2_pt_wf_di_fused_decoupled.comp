@@ -70,6 +70,26 @@ shared uvec2 s_di_res[64];
 #undef wf_path_visible
 #undef wf_visible
 
+// Wave 40A: Pack compact 8 B/px half-res material record (RG32_UINT, 4.15 MB @ 1080p vs
+// 33.18 MB full-res WF_IMG_PT_MAT) for L2/MALL-resident lt2_pt_wf_half_resolve.comp:
+//   x[0..23]  = 8-8-8 sqrt-encoded f0 RGB (exact 0.0, 0.04, 1.0; 1-cycle unpackUnorm4x8)
+//   x[24..30] = 7-bit fine oct.x residual around surf.y[16..23] (15-bit normal, <0.004 deg)
+//   x[31]     = valid (1u)
+//   y[0..23]  = 8-8-8 sqrt-encoded f90 RGB
+//   y[24..30] = 7-bit fine oct.y residual around surf.y[24..31]
+//   y[31]     = has_motion (1u iff mat.w != 0u; 0u on all static BSP/scenery -> zero PT_MAT reads)
+uvec2 di_pack_half_mat(uvec4 surf, vec3 f0, vec3 f90, uint mat_x, uint mat_w)
+{
+    vec2 oct_base = unpackSnorm4x8(surf.y >> 16u).xy;
+    vec2 oct_err = (unpackSnorm2x16(mat_x) - oct_base) * 127.0;
+    uvec2 oct_fine = uvec2(clamp(floor(oct_err * 124.0 + 64.5), 0.0, 127.0));
+    uint hm_x = (packUnorm4x8(vec4(sqrt(clamp(f0, 0.0, 1.0)), 0.0)) & 0x00FFFFFFu) |
+        (oct_fine.x << 24u) | 0x80000000u;
+    uint hm_y = (packUnorm4x8(vec4(sqrt(clamp(f90, 0.0, 1.0)), 0.0)) & 0x00FFFFFFu) |
+        (oct_fine.y << 24u) | (mat_w != 0u ? 0x80000000u : 0u);
+    return uvec2(hm_x, hm_y);
+}
+
 void main()
 {
     uvec2 swz_wg = wf_swizzle_wg(gl_WorkGroupID.xy, gl_NumWorkGroups.xy);
@@ -102,6 +122,25 @@ void main()
 
     di_unpack_checker_partner(swz_gid, px_y, px_par, int(own.wf.y), in_stripe,
         checker, quad_di, rr_guides);
+    bool write_half_mat = (own.read.w & WF_READ_FLAG_HALF_MAT) != 0;
+    if (write_half_mat && checker && !quad_di && !in_stripe && ((px_y - pass.rectangle.y) & 1) == 0)
+    {
+        ivec2 partner = ivec2(pass.rectangle.x + (int(swz_gid.x) << 1) + (px_par ^ 1), px_y);
+        if (partner.x < pass.rectangle.z && partner.y < int(own.wf.y))
+        {
+            ivec2 partner_hp = ivec2(int(swz_gid.x), (px_y - pass.rectangle.y) >> 1);
+            uvec4 s_off = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, partner);
+            if (s_off.z != 0u && (s_off.y & WF_SURF_FLAG_HAS_MAT) != 0u &&
+                all(greaterThanEqual(partner, pass.corners.xy)) && all(lessThan(partner, pass.corners.zw)))
+            {
+                uvec4 m_off = lt2_fetch_uint(WF_IMG_PT_MAT, partner);
+                uvec2 hm_off = ((m_off.y & (1u << 31u)) != 0u)
+                    ? di_pack_half_mat(s_off, wf_unpack_u10_rgb(m_off.y), wf_unpack_u10_rgb(m_off.z), m_off.x, m_off.w)
+                    : uvec2(0u);
+                imageStore(lt2_uint_out[WF_IMG_HALF_MAT], partner_hp, uvec4(hm_off, 0u, 0u));
+            }
+        }
+    }
 
     // Phase 1 & 2: STRICT lexical scope BEFORE barrier() so PtVertex v dies prior to the
     // 1.5 KB 8x8 LDS exchange (preserves 256 VGPRs/lane Wave32, 0 spills on RDNA 3.5).
@@ -129,6 +168,18 @@ void main()
     uvec4 w_unused, g_unused;
     bool present = in_stripe && surf0.z != 0u &&
         wf_primary_vertex_from_surf(pixel, surf0, v, w_unused, g_unused);
+
+    if (write_half_mat && in_stripe && surf0.z != 0u && (surf0.y & WF_SURF_FLAG_HAS_MAT) != 0u)
+    {
+        bool is_half_anchor = quad_di ||
+            (((pixel.y - pass.rectangle.y) & 1) == 0 && (checker || ((pixel.x - pass.rectangle.x) & 1) == 0));
+        if (is_half_anchor)
+        {
+            ivec2 half_px = quad_di ? ivec2(swz_gid) : ((pixel - pass.rectangle.xy) >> 1);
+            uvec2 hm = present ? di_pack_half_mat(surf0, v.f0, v.f90, g_unused.x, g_unused.w) : uvec2(0u);
+            imageStore(lt2_uint_out[WF_IMG_HALF_MAT], half_px, uvec4(hm, 0u, 0u));
+        }
+    }
 
     if (in_stripe && !present)
     {

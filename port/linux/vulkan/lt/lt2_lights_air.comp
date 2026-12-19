@@ -39,6 +39,7 @@
 #include "lt2_common.glsl"
 #include "lt2_lights.glsl"
 #include "lt2_direct.glsl"
+#include "lt2_ray_vis.glsl"
 #include "lt2_movers.glsl"
 #include "lt2_pt_sharc.glsl"
 
@@ -136,80 +137,17 @@ float air_lamp_shadow(vec3 origin, vec3 d, float t_max)
 {
     if (!(t_max > 0.02))
         return 1.0;
-    rayQueryEXT q;
-    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene,
-        gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
-        AIR_LAMP_SHADOW_MASK, origin, 0.015, d, t_max))
-    {
-    }
-    return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;
+    return lt2_ray_vis_opaque(origin, d, 0.015, t_max, AIR_LAMP_SHADOW_MASK) ? 1.0 : 0.0;
 }
 
-// Wave 15A: Lean sun visibility query for volumetric froxels.
+// Wave 15A / 40C: Lean sun visibility query for volumetric froxels via canonical lt2_ray_vis.glsl.
 // - Past z > 48 wu (where froxels span > 2 m), uses hardware opaque ray query (zero hit_textures).
-// - Within z <= 48 wu, walks LT2_MASK_SUN in a single pass with direct textureLod(..., 0.0) on
-//   alpha-tested foliage/grates and zero lt2_cone_footprint / skip-walk VGPR bloat.
+// - Within z <= 48 wu, walks LT2_MASK_SUN in a single fused opaque+cutout+glass pass at LOD-0.
 vec3 air_sun_through(vec3 origin, vec3 d, float z)
 {
     if (z > 48.0)
-    {
-        rayQueryEXT q;
-        LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene,
-            gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
-            LT2_MASK_SUN, origin, 0.0, d, LT2_SUN_AIR_REACH))
-        {
-        }
-        return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT
-            ? vec3(1.0) : vec3(0.0);
-    }
-    vec3 through = vec3(1.0);
-    rayQueryEXT q;
-    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene,
-        gl_RayFlagsTerminateOnFirstHitEXT, LT2_MASK_SUN | 0x80u, origin, 0.0, d, LT2_SUN_AIR_REACH))
-    {
-        if (rayQueryGetIntersectionGeometryIndexEXT(q, false) != 1)
-        {
-            rayQueryConfirmIntersectionEXT(q);
-            continue;
-        }
-        uint at = lt2_candidate_material(q);
-        bool transparent = (table.words[at + 2u] & LT2_MATERIAL_TRANSPARENT) != 0u;
-        vec4 texel = vec4(1.0);
-        if (!transparent || table.words[at + 4u] != 0u)
-        {
-            uint mesh = LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)));
-            uint record = mesh << 2;
-            uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) + table.words[record + 3u];
-            uint corners = table.words[record] + primitive * 3u;
-            uint attributes = table.words[record + 1u];
-            uint i0 = table.words[corners], i1 = table.words[corners + 1u], i2 = table.words[corners + 2u];
-            vec2 uv0 = lt2_hit_vec2(attributes + i0 * 6u);
-            vec2 uv1 = lt2_hit_vec2(attributes + i1 * 6u);
-            vec2 uv2 = lt2_hit_vec2(attributes + i2 * 6u);
-            vec2 b = rayQueryGetIntersectionBarycentricsEXT(q, false);
-            vec2 scale = vec2(uintBitsToFloat(table.words[at + 5u]), uintBitsToFloat(table.words[at + 6u]));
-            vec2 st = (uv0 + (uv1 - uv0) * b.x + (uv2 - uv0) * b.y) * scale;
-            uint slot = min(table.words[at + 4u], HIT_TEXTURES - 1u);
-            texel = textureLod(hit_textures[nonuniformEXT(slot)], st, 0.0);
-        }
-        if (!transparent)
-        {
-            if (texel.a > uintBitsToFloat(table.words[at + 3u]))
-                rayQueryConfirmIntersectionEXT(q);
-        }
-        else
-        {
-            uint word = table.words[at + 15u], mode = word >> LT2_TRANSMISSION_MODE_SHIFT;
-            if (mode == LT2_TRANSMISSION_SHAPE && !(texel.a > uintBitsToFloat(table.words[at + 3u])))
-                continue;
-            vec3 let_through = mode == LT2_TRANSMISSION_ALPHA ? vec3(1.0 - texel.a) :
-                unpackUnorm4x8(word).rgb * (255.0 / LT2_TRANSMISSION_SCALE) *
-                (mode == LT2_TRANSMISSION_SHAPE ? vec3(1.0) : texel.rgb);
-            through *= pow(max(let_through, vec3(0.0)), vec3(2.2));
-        }
-    }
-    return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT
-        ? through : vec3(0.0);
+        return lt2_ray_vis_opaque(origin, d, 0.0, LT2_SUN_AIR_REACH, LT2_MASK_SUN) ? vec3(1.0) : vec3(0.0);
+    return lt2_ray_vis_fused_glass_masked(origin, d, LT2_SUN_AIR_REACH, LT2_MASK_SUN | LT2_PATH_MASK_GLASS);
 }
 
 float air_distance(float s, float near, float log2_step)

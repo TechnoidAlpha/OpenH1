@@ -59,6 +59,11 @@ struct lt2_pt_state lt2_pt;
 struct lt2_pt_native_view lt2_pt_native_view;
 struct lt2_photo_mode_state lt2_photo_mode;
 
+const struct pt_camera_continuity *pt_camera_continuity_current(void)
+{
+	return &lt2_state.camera;
+}
+
 static void lt2_cache_forget(void);
 static void lt2_section_close(void);
 
@@ -2958,6 +2963,28 @@ int xgpu_vulkan_lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_wor
 	}
 	/* (a reload's kernels: made again from its files from this frame) */
 	lt2_kernels_reload();
+	/* Update canonical per-frame camera continuity once at the top of the LT2 frame. */
+	if (inputs && pass)
+	{
+		const struct xgpu_vulkan_image_description *in_size = xgpu_vulkan_image_description(inputs);
+		uint32_t cur_w = in_size ? in_size->width : 0u;
+		uint32_t cur_h = in_size ? in_size->height : 0u;
+		int res_changed = lt2_state.camera.initialized &&
+			(cur_w != lt2_state.camera_last_width || cur_h != lt2_state.camera_last_height);
+		int photo_changed = lt2_state.camera.initialized &&
+			(lt2_photo_mode.active != lt2_state.camera_last_photo_active);
+		uint64_t bsp_gen = xgpu_vulkan_lt2_bake_lamps_generation();
+		int scene_reset = xgpu_vulkan_lt2_bake_holding();
+		int has_previous = pass->history[0] > 0.0f;
+
+		pt_camera_continuity_update(&lt2_state.camera,
+			pass->camera, pass->previous,
+			pass->corners, pass->previous_corners,
+			bsp_gen, scene_reset, photo_changed, res_changed, has_previous);
+		lt2_state.camera_last_width = cur_w;
+		lt2_state.camera_last_height = cur_h;
+		lt2_state.camera_last_photo_active = lt2_photo_mode.active;
+	}
 	/* (the readers' light named only where this frame drew it: its images
 	let go of in the occlusion set where it did not) */
 	lt2_state.light_read_valid = 0;

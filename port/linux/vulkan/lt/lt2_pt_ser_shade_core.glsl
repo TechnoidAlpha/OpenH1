@@ -66,6 +66,7 @@
 #define WF_SECONDARY_BUDGET 1
 #endif
 #include "lt2_pt_wf_common.glsl"
+#include "lt2_ray_vis.glsl"
 #include "lt2_pt_ser_payload.glsl"
 #if SER_DIFFUSE_ONLY || SER_BOUNCE2_TERMINAL
 #define LT2_MEDIA_NO_RAYQUERY
@@ -361,8 +362,8 @@ void sec_diff_static_lamps(PtVertex v, vec3 sharc_albedo, vec3 origin, inout uin
     if (!(length_to > 0.0))
         return;
     vec3 lamp_vis = playable
-        ? (wf_visible_binary(origin, ray / length_to, length_to) ? vec3(1.0) : vec3(0.0))
-        : wf_visible(origin, ray / length_to, length_to, v.cone);
+        ? (lt2_ray_vis_binary(origin, ray / length_to, length_to) ? vec3(1.0) : vec3(0.0))
+        : lt2_ray_vis_fused_glass(origin, ray / length_to, length_to, wf_has_glass());
     vec3 e = chosen_f * (sum / (denom_candidates * chosen_target)) * lamp_vis;
     vec3 to_l = chosen_y - v.p;
     if (dot(to_l, to_l) > 0.0)
@@ -420,8 +421,8 @@ void sec_diff_direct_suns(PtVertex v, vec3 origin, inout uint h, inout vec3 diff
             vec3 s_orig = front_sun ? sun_origin : (v.p - v.face * back_lift);
             bool playable_sun = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
             vec3 sun_through = playable_sun
-                ? (wf_visible_binary(s_orig, l, lt2_sun_reach(sun)) ? vec3(1.0) : vec3(0.0))
-                : wf_visible(s_orig, l, lt2_sun_reach(sun), v.cone);
+                ? (lt2_ray_vis_binary(s_orig, l, lt2_sun_reach(sun)) ? vec3(1.0) : vec3(0.0))
+                : lt2_ray_vis_fused_glass(s_orig, l, lt2_sun_reach(sun), wf_has_glass());
             if (back_sun)
                 diffuse += sun.colour.rgb * ((-nl) * t_share) * sun_through * pt_diffuse_share(v, -l);
             else
@@ -513,7 +514,7 @@ void sec_diff_commit_changing_cand(PtVertex v, vec3 sharc_albedo, vec3 origin, S
         uint saved_mask = wf_ray_mask;
         if (c.fp_self)
             wf_ray_mask &= ~LT2_PATH_MASK_FIRST_PERSON;
-        vis = wf_path_visible(l_orig, to / d, reach, v.cone, c.skip, c.emitter);
+        vis = lt2_ray_vis_path_fused_glass(l_orig, to / d, reach, c.skip, c.emitter, wf_has_glass());
         wf_ray_mask = saved_mask;
         if (!(wf_luminance(vis) > 0.0))
             return;
@@ -548,42 +549,47 @@ void sec_diff_direct_suns_and_changing(PtVertex v, vec3 sharc_albedo, vec3 origi
     SecDiffChangingCand win;
     win.target = 0.0;
     float w_sum = 0.0;
-    for (uint step = 0u; step < total_eval; ++step)
+    uint loop_end = total_eval + (exact_all ? 0u : 1u);
+    for (uint step = 0u; step < loop_end; ++step)
     {
-        bool is_ris = !exact_all && (flashlight == 0xffffffffu || step > 0u);
-        uint row;
-        float prob = 1.0;
-        if (exact_all)
-            row = lt2_light_row(range.x + step);
-        else if (!is_ris)
-            row = flashlight;
+        SecDiffChangingCand commit_c;
+        float commit_w = 1.0;
+        if (step < total_eval)
+        {
+            bool is_ris = !exact_all && (flashlight == 0xffffffffu || step > 0u);
+            uint row;
+            float prob = 1.0;
+            if (exact_all)
+                row = lt2_light_row(range.x + step);
+            else if (!is_ris)
+                row = flashlight;
+            else
+            {
+                row = lt2_sample_changing_fast(range_ex, wf_next(h), prob);
+                if (row == 0xffffffffu || !(prob > 0.0) || row == flashlight)
+                    continue;
+            }
+            if (!sec_diff_eval_changing_cand(v, sharc_albedo, row, t_share, h, commit_c))
+                continue;
+            if (is_ris)
+            {
+                float w = commit_c.target / prob;
+                if (!(w > 0.0) || isinf(w))
+                    continue;
+                w_sum += w;
+                if (wf_random(h) * w_sum < w)
+                    win = commit_c;
+                continue;
+            }
+        }
         else
         {
-            row = lt2_sample_changing_fast(range_ex, wf_next(h), prob);
-            if (row == 0xffffffffu || !(prob > 0.0) || row == flashlight)
-                continue;
+            if (!(win.target > 0.0 && w_sum > 0.0 && !isinf(w_sum)))
+                break;
+            commit_c = win;
+            commit_w = w_sum / (2.0 * win.target);
         }
-        SecDiffChangingCand cand;
-        if (!sec_diff_eval_changing_cand(v, sharc_albedo, row, t_share, h, cand))
-            continue;
-        if (!is_ris)
-        {
-            sec_diff_commit_changing_cand(v, sharc_albedo, origin, cand, 1.0, diffuse);
-        }
-        else
-        {
-            float w = cand.target / prob;
-            if (!(w > 0.0) || isinf(w))
-                continue;
-            w_sum += w;
-            if (wf_random(h) * w_sum < w)
-                win = cand;
-        }
-    }
-    if (!exact_all && win.target > 0.0 && w_sum > 0.0 && !isinf(w_sum))
-    {
-        float W = w_sum / (2.0 * win.target);
-        sec_diff_commit_changing_cand(v, sharc_albedo, origin, win, W, diffuse);
+        sec_diff_commit_changing_cand(v, sharc_albedo, origin, commit_c, commit_w, diffuse);
     }
 }
 
@@ -1093,12 +1099,12 @@ void sec_spec_static_lamps(PtVertex v, vec3 origin, inout uint h, int candidates
         return;
 #if SER_BOUNCE2_TERMINAL
     vec3 lamp_vis = (playable && paired)
-        ? (wf_visible_binary(origin, ray / length_to, length_to) ? vec3(1.0) : vec3(0.0))
-        : wf_visible(origin, ray / length_to, length_to, v.cone);
+        ? (lt2_ray_vis_binary(origin, ray / length_to, length_to) ? vec3(1.0) : vec3(0.0))
+        : lt2_ray_vis_fused_glass(origin, ray / length_to, length_to, wf_has_glass());
     vec3 e = chosen_f * (sum / (denom_candidates * chosen_target)) * lamp_vis;
 #else
     vec3 e = chosen_f * (sum / (denom_candidates * chosen_target)) *
-        wf_visible(origin, ray / length_to, length_to, v.cone);
+        lt2_ray_vis_fused_glass(origin, ray / length_to, length_to, wf_has_glass());
 #endif
     vec3 to_l = chosen_y - v.p;
     float to_l2 = dot(to_l, to_l);
@@ -1178,10 +1184,10 @@ void sec_direct_suns(PtVertex v, vec3 origin, bool specular_path, bool delta, in
 #if SER_BOUNCE2_TERMINAL
             bool fast_sun_vis = !delta && (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
             vec3 sun_through = fast_sun_vis
-                ? (wf_visible_binary(s_orig, l, lt2_sun_reach(sun)) ? vec3(1.0) : vec3(0.0))
-                : wf_visible(s_orig, l, lt2_sun_reach(sun), v.cone);
+                ? (lt2_ray_vis_binary(s_orig, l, lt2_sun_reach(sun)) ? vec3(1.0) : vec3(0.0))
+                : lt2_ray_vis_fused_glass(s_orig, l, lt2_sun_reach(sun), wf_has_glass());
 #else
-            vec3 sun_through = wf_visible(s_orig, l, lt2_sun_reach(sun), v.cone);
+            vec3 sun_through = lt2_ray_vis_fused_glass(s_orig, l, lt2_sun_reach(sun), wf_has_glass());
 #endif
             if (back_sun)
             {
@@ -1312,7 +1318,7 @@ void sec_commit_changing_cand(PtVertex v, vec3 origin, SecChangingCand c, float 
         uint saved_mask = wf_ray_mask;
         if (c.fp_self)
             wf_ray_mask &= ~LT2_PATH_MASK_FIRST_PERSON;
-        vis = wf_path_visible(l_orig, to / d, reach, v.cone, c.skip, c.emitter);
+        vis = lt2_ray_vis_path_fused_glass(l_orig, to / d, reach, c.skip, c.emitter, wf_has_glass());
         wf_ray_mask = saved_mask;
         if (!(wf_luminance(vis) > 0.0))
             return;
@@ -1362,42 +1368,47 @@ void sec_direct_suns_and_changing(PtVertex v, vec3 origin, bool specular_path, b
     SecChangingCand win;
     win.target = 0.0;
     float w_sum = 0.0;
-    for (uint step = 0u; step < total_eval; ++step)
+    uint loop_end = total_eval + (exact_all ? 0u : 1u);
+    for (uint step = 0u; step < loop_end; ++step)
     {
-        bool is_ris = !exact_all && (flashlight == 0xffffffffu || step > 0u);
-        uint row;
-        float prob = 1.0;
-        if (exact_all)
-            row = lt2_light_row(range.x + step);
-        else if (!is_ris)
-            row = flashlight;
+        SecChangingCand commit_c;
+        float commit_w = 1.0;
+        if (step < total_eval)
+        {
+            bool is_ris = !exact_all && (flashlight == 0xffffffffu || step > 0u);
+            uint row;
+            float prob = 1.0;
+            if (exact_all)
+                row = lt2_light_row(range.x + step);
+            else if (!is_ris)
+                row = flashlight;
+            else
+            {
+                row = lt2_sample_changing_fast(range_ex, wf_next(h), prob);
+                if (row == 0xffffffffu || !(prob > 0.0) || row == flashlight)
+                    continue;
+            }
+            if (!sec_eval_changing_cand(v, row, specular_path, delta, t_share, h, commit_c))
+                continue;
+            if (is_ris)
+            {
+                float w = commit_c.target / prob;
+                if (!(w > 0.0) || isinf(w))
+                    continue;
+                w_sum += w;
+                if (wf_random(h) * w_sum < w)
+                    win = commit_c;
+                continue;
+            }
+        }
         else
         {
-            row = lt2_sample_changing_fast(range_ex, wf_next(h), prob);
-            if (row == 0xffffffffu || !(prob > 0.0) || row == flashlight)
-                continue;
+            if (!(win.target > 0.0 && w_sum > 0.0 && !isinf(w_sum)))
+                break;
+            commit_c = win;
+            commit_w = w_sum / (float(M) * win.target);
         }
-        SecChangingCand cand;
-        if (!sec_eval_changing_cand(v, row, specular_path, delta, t_share, h, cand))
-            continue;
-        if (!is_ris)
-        {
-            sec_commit_changing_cand(v, origin, cand, 1.0, specular_path, delta, diffuse, specular);
-        }
-        else
-        {
-            float w = cand.target / prob;
-            if (!(w > 0.0) || isinf(w))
-                continue;
-            w_sum += w;
-            if (wf_random(h) * w_sum < w)
-                win = cand;
-        }
-    }
-    if (!exact_all && win.target > 0.0 && w_sum > 0.0 && !isinf(w_sum))
-    {
-        float W = w_sum / (float(M) * win.target);
-        sec_commit_changing_cand(v, origin, win, W, specular_path, delta, diffuse, specular);
+        sec_commit_changing_cand(v, origin, commit_c, commit_w, specular_path, delta, diffuse, specular);
     }
 }
 
