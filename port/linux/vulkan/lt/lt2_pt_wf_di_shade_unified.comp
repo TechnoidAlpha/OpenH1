@@ -38,11 +38,20 @@ layout(local_size_x = 8, local_size_y = 8) in;
 //   bit 3 (8):  RR           - compile DLSS-RR path
 //   bit 4 (16): HAS_CHANGING - compile changing-light cell loop & flashlight check
 layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0xFFFFFFFFu;
-#define SPEC_HAS_SUN      ((LT2_SPEC_FLAGS & 1u) != 0u)
-#define SPEC_PRIM_RAD     ((LT2_SPEC_FLAGS & 2u) != 0u)
-#define SPEC_RAY_SORT     ((LT2_SPEC_FLAGS & 4u) != 0u)
-#define SPEC_RR           ((LT2_SPEC_FLAGS & 8u) != 0u)
-#define SPEC_HAS_CHANGING ((LT2_SPEC_FLAGS & 16u) != 0u)
+#define SPEC_HAS_SUN          ((LT2_SPEC_FLAGS & 1u) != 0u)
+#define SPEC_PRIM_RAD         ((LT2_SPEC_FLAGS & 2u) != 0u)
+#define SPEC_RAY_SORT         ((LT2_SPEC_FLAGS & 4u) != 0u)
+#define SPEC_RR               ((LT2_SPEC_FLAGS & 8u) != 0u)
+#define SPEC_HAS_CHANGING     ((LT2_SPEC_FLAGS & 16u) != 0u)
+// Compile-time invariants when specialized (bit 31 clear; pt_wavefront.c / pt_dlss_rr.c):
+//   - SPEC_PRIM_RAD_ALWAYS => prim_rad == true && default_light == false (default_light only dispatches @0)
+//   - SPEC_RR_ALWAYS / SPEC_RR_NEVER => exact compile-time rr (half_res_buf/quad_di/camera_still = false on RR)
+const bool SPEC_PRIM_RAD_ALWAYS = (LT2_SPEC_FLAGS & 0x80000002u) == 2u;
+const bool SPEC_RAY_SORT_ALWAYS = (LT2_SPEC_FLAGS & 0x80000004u) == 4u;
+const bool SPEC_RR_ALWAYS       = (LT2_SPEC_FLAGS & 0x80000008u) == 8u;
+const bool SPEC_RR_NEVER        = (LT2_SPEC_FLAGS & 0x80000008u) == 0u;
+#define PT_DI_PRIM_RAD_ALWAYS SPEC_PRIM_RAD_ALWAYS
+#define PT_DI_IS_RR           (SPEC_RR_ALWAYS || (!SPEC_RR_NEVER && (own.seed.w & WF_FLAG_RR) != 0u))
 
 shared uint s_bucket_base[WF_RAY_BUCKETS];
 shared uint s_hist[WF_RAY_SORT_BINS];
@@ -64,7 +73,7 @@ void main()
     uvec2 swz_wg = wf_swizzle_wg(gl_WorkGroupID.xy, gl_NumWorkGroups.xy);
     uvec2 swz_gid = swz_wg * gl_WorkGroupSize.xy + gl_LocalInvocationID.xy;
     bool checker = (own.seed.w & WF_FLAG_CHECKER_DI) != 0u;
-    bool quad_di = (own.seed.w & WF_FLAG_QUAD_DI) != 0u;
+    bool quad_di = !PT_DI_IS_RR && (own.seed.w & WF_FLAG_QUAD_DI) != 0u;
     ivec2 half_size = (pass.rectangle.zw - pass.rectangle.xy + 1) >> 1;
     int px_y = int(swz_gid.y) + int(own.wf.x);
     int px_par = checker ? wf_checker_parity(px_y, own.seed.x) : 0;
@@ -78,14 +87,17 @@ void main()
         ? (int(swz_gid.x) < half_size.x && int(swz_gid.y) < half_size.y)
         : (pixel.x < pass.rectangle.z && pixel.y < int(own.wf.y));
 
-    bool default_light = (own.read.y & 32) != 0;
-    di_write_metadata_row(default_light, in_stripe, swz_gid, SPEC_PRIM_RAD);
-    if (default_light)
-        return;
+    if (!PT_DI_PRIM_RAD_ALWAYS)
+    {
+        bool default_light = (own.read.y & 32) != 0;
+        di_write_metadata_row(default_light, in_stripe, swz_gid, SPEC_PRIM_RAD);
+        if (default_light)
+            return;
+    }
 
     bool saw_sky = false;
-    bool half_res_buf = (own.seed.w & WF_FLAG_HALF_RES_BUF) != 0u;
-    bool ray_sort = SPEC_RAY_SORT && (own.seed.w & WF_FLAG_RAY_SORT) != 0u;
+    bool half_res_buf = !PT_DI_IS_RR && (own.seed.w & WF_FLAG_HALF_RES_BUF) != 0u;
+    bool ray_sort = SPEC_RAY_SORT_ALWAYS || (SPEC_RAY_SORT && (own.seed.w & WF_FLAG_RAY_SORT) != 0u);
     bool restir_gi = (own.seed.w & WF_FLAG_RESTIR_GI) != 0u;
     bool restir_spec = (own.seed.w & WF_FLAG_RESTIR_SPEC) != 0u;
     bool ser_di_unified = (own.read.w & WF_READ_FLAG_SER_DI_UNIFIED) != 0;
@@ -142,7 +154,7 @@ void main()
         }
         else
         {
-            skip_pmap = (surf0.w == 0u && (surf0.y & 0x8060u) == 0u && !wf_gi_half_anchor(pixel));
+            skip_pmap = !PT_DI_IS_RR && (surf0.w == 0u && (surf0.y & 0x8060u) == 0u && !wf_gi_half_anchor(pixel));
             bool transient = false;
             bool gi_defer_px = false;
             uint di_hist_M = 0u;
@@ -163,7 +175,7 @@ void main()
                     M_out = M0;
                     di_hist_M = M0;
                     float W0 = wf_di_rg32_W(res0);
-                    gi_defer_px = (res0.y & WF_DI_PACK_GI_DEFER) != 0u;
+                    gi_defer_px = !PT_DI_IS_RR && ((res0.y & WF_DI_PACK_GI_DEFER) != 0u);
 
                     uint cls0 = wf_di_rg32_cls(res0);
                     uint idx0 = wf_di_rg32_idx(res0);

@@ -8381,8 +8381,7 @@ void xgpu_vulkan_terrain_clutter_prepare(int primary_mode)
 		if (depth_fmt != VK_FORMAT_UNDEFINED)
 		{
 			xgpu_vulkan_capabilities(&caps);
-			fmts[0] = caps.rgb10a2_material ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 :
-				(caps.rgba8_material ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R16G16B16A16_SFLOAT);
+			fmts[0] = caps.rgba8_material ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R16G16B16A16_SFLOAT;
 			fmts[1] = caps.r11g11b10f_material ? VK_FORMAT_B10G11R11_UFLOAT_PACK32 : VK_FORMAT_R16G16B16A16_SFLOAT;
 			fmts[2] = VK_FORMAT_R32G32B32A32_UINT;
 			fmts[3] = VK_FORMAT_R32G32B32A32_UINT;

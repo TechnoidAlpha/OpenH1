@@ -45,13 +45,24 @@ layout(local_size_x = 8, local_size_y = 8) in;
 //   bit 5 (32): REGIR         - compile World-Space ReGIR 2-cascade clipmap O(1) lookup
 //   bit 6 (64): HAS_SUN       - compile sun shadow ray emission & outdoor_sun_dom
 layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0xFFFFFFFFu;
-#define SPEC_RR_GUIDES     ((LT2_SPEC_FLAGS & 1u) != 0u)
-#define SPEC_PRIM_RAD      ((LT2_SPEC_FLAGS & 2u) != 0u)
-#define SPEC_INLINE_DI_VIS ((LT2_SPEC_FLAGS & 4u) != 0u)
-#define SPEC_RR            ((LT2_SPEC_FLAGS & 8u) != 0u)
-#define SPEC_HAS_CHANGING  ((LT2_SPEC_FLAGS & 16u) != 0u)
-#define SPEC_REGIR         ((LT2_SPEC_FLAGS & 32u) != 0u)
-#define SPEC_HAS_SUN       ((LT2_SPEC_FLAGS & 64u) != 0u)
+#define SPEC_RR_GUIDES         ((LT2_SPEC_FLAGS & 1u) != 0u)
+#define SPEC_PRIM_RAD          ((LT2_SPEC_FLAGS & 2u) != 0u)
+#define SPEC_INLINE_DI_VIS     ((LT2_SPEC_FLAGS & 4u) != 0u)
+#define SPEC_RR                ((LT2_SPEC_FLAGS & 8u) != 0u)
+#define SPEC_HAS_CHANGING      ((LT2_SPEC_FLAGS & 16u) != 0u)
+#define SPEC_REGIR             ((LT2_SPEC_FLAGS & 32u) != 0u)
+#define SPEC_HAS_SUN           ((LT2_SPEC_FLAGS & 64u) != 0u)
+// Compile-time invariants when specialized (bit 31 clear; pt_wavefront.c):
+//   - SPEC_PRIM_RAD_ALWAYS => prim_rad == true && default_light == false (fused DI never runs default_light)
+//   - SPEC_RR_ALWAYS / SPEC_RR_NEVER => exact compile-time rr; SPEC_RR_GUIDES_ALWAYS => exact fuse_rr_guides
+const bool SPEC_RR_GUIDES_ALWAYS = (LT2_SPEC_FLAGS & 0x80000001u) == 1u;
+const bool SPEC_PRIM_RAD_ALWAYS  = (LT2_SPEC_FLAGS & 0x80000002u) == 2u;
+const bool SPEC_RR_ALWAYS        = (LT2_SPEC_FLAGS & 0x80000008u) == 8u;
+const bool SPEC_RR_NEVER         = (LT2_SPEC_FLAGS & 0x80000008u) == 0u;
+const bool SPEC_REGIR_ALWAYS     = (LT2_SPEC_FLAGS & 0x80000020u) == 32u;
+#define PT_DI_PRIM_RAD_ALWAYS  SPEC_PRIM_RAD_ALWAYS
+#define PT_DI_IS_RR            (SPEC_RR_ALWAYS || (!SPEC_RR_NEVER && (own.seed.w & WF_FLAG_RR) != 0u))
+#define PT_DI_RR_GUIDES_ALWAYS SPEC_RR_GUIDES_ALWAYS
 
 // 1.5 KB 0-cycle 8x8 LDS tile for spatial reuse (zero VRAM neighbor reads, zero ray-compaction LDS).
 shared uvec4 s_di_surf[64];
@@ -98,7 +109,7 @@ void main()
     uvec2 swz_gid = swz_wg * gl_WorkGroupSize.xy + gl_LocalInvocationID.xy;
 
     bool checker = (own.seed.w & WF_FLAG_CHECKER_DI) != 0u;
-    bool quad_di = (own.seed.w & WF_FLAG_QUAD_DI) != 0u;
+    bool quad_di = !PT_DI_IS_RR && (own.seed.w & WF_FLAG_QUAD_DI) != 0u;
     ivec2 half_size = (pass.rectangle.zw - pass.rectangle.xy + 1) >> 1;
     int px_y = int(swz_gid.y) + int(own.wf.x);
     int px_par = checker ? wf_checker_parity(px_y, own.seed.x) : 0;
@@ -112,17 +123,20 @@ void main()
         ? (int(swz_gid.x) < half_size.x && int(swz_gid.y) < half_size.y)
         : (pixel.x < pass.rectangle.z && pixel.y < int(own.wf.y));
 
-    bool rr_guides = SPEC_RR_GUIDES && (own.seed.w & WF_FLAG_RR_GUIDES) != 0u;
-    bool use_grid = (own.seed.w & WF_FLAG_LAMP_GRID) != 0u;
+    bool rr_guides = PT_DI_RR_GUIDES_ALWAYS || (SPEC_RR_GUIDES && (own.seed.w & WF_FLAG_RR_GUIDES) != 0u);
+    bool use_grid = SPEC_REGIR_ALWAYS || (own.seed.w & WF_FLAG_LAMP_GRID) != 0u;
 
-    bool default_light = (own.read.y & 32) != 0;
-    di_write_metadata_row(default_light, in_stripe, swz_gid, SPEC_PRIM_RAD);
-    if (default_light)
-        return;
+    if (!PT_DI_PRIM_RAD_ALWAYS)
+    {
+        bool default_light = (own.read.y & 32) != 0;
+        di_write_metadata_row(default_light, in_stripe, swz_gid, SPEC_PRIM_RAD);
+        if (default_light)
+            return;
+    }
 
     di_unpack_checker_partner(swz_gid, px_y, px_par, int(own.wf.y), in_stripe,
         checker, quad_di, rr_guides);
-    bool write_half_mat = (own.read.w & WF_READ_FLAG_HALF_MAT) != 0;
+    bool write_half_mat = !PT_DI_IS_RR && (own.read.w & WF_READ_FLAG_HALF_MAT) != 0;
     if (write_half_mat && checker && !quad_di && !in_stripe && ((px_y - pass.rectangle.y) & 1) == 0)
     {
         ivec2 partner = ivec2(pass.rectangle.x + (int(swz_gid.x) << 1) + (px_par ^ 1), px_y);

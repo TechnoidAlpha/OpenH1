@@ -236,13 +236,18 @@ int vkstream_material_fog_needed(void)
 	return !xgpu_vulkan_pt_on() || !vkstream_pt_fast_path_on() || vkstream_material->check > 0 || !xgpu_vulkan_rt_has_structure();
 }
 
+/* Material diffuse target (LT2_IMAGE_FULL_DIFFUSE_ALBEDO) packs continuous
+ * per-pixel aux_weight into .a (Wave 12A foliage_trans in [0.51..0.75] and
+ * Wave 12B skin_sss in [130..188]/255, with ordinary = 0.75, sky < 0.5, and
+ * emissive > 0.875). RGB10A2 only has a 2-bit alpha {0, 1/3, 2/3, 1} which
+ * quantizes ordinary 0.75 -> 2/3 (0.6667), falsely triggering skin SSS on
+ * every non-skin dynamic model/weapon and crushing all foliage_trans species
+ * to 0.1736. RGBA8 keeps the exact same 4 B/px footprint with 8-bit alpha. */
 uint8_t vkstream_material_diffuse_format(void)
 {
 	(void)vkstream_material_replacing();
 	if (vkstream_material->check > 0)
 		return XGPU_VULKAN_FORMAT_RGBA16F;
-	if (vkstream_s->capabilities.rgb10a2_material)
-		return XGPU_VULKAN_FORMAT_RGB10A2;
 	if (vkstream_s->capabilities.rgba8_material)
 		return XGPU_VULKAN_FORMAT_RGBA8;
 	return XGPU_VULKAN_FORMAT_RGBA16F;

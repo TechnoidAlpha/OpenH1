@@ -126,6 +126,12 @@ void primary_pt_native_store(ivec2 pixel, vec3 raw_face, vec3 raw_n, float rough
         imageStore(out_guides, pixel, uvec4(nx, f0_w, f90_w, motion_w));
     }
 
+    // Zero-VRAM RGBA8 UNORM alpha contract (4 B/px; requires >= 8-bit alpha, never RGB10A2):
+    //   0.0 (byte 0)           : sky / empty (< 0.5)
+    //   foliage == true        : foliage_trans in [0.0..0.50] -> [130..191]/255 (0.75 - 0.48 * t)
+    //   skin (aux > 0.001)     : skin_sss in (0.001..1.0] -> [130..188]/255 ((189 - 59 * w) / 255)
+    //   ordinary (!em, !skin)  : 0.75 (byte 191 = 0.74902, 2-LSB guard band above skin)
+    //   emissive (has_em)      : 1.0 (byte 255, > 0.875 / >= 0.9)
     bool has_em = any(greaterThan(emission, vec3(0.0)));
     float diffuse_a;
     if (has_em)
@@ -139,7 +145,8 @@ void primary_pt_native_store(ivec2 pixel, vec3 raw_face, vec3 raw_n, float rough
     else
     {
         diffuse_a = (aux_weight > 0.001)
-            ? clamp(0.74 - 0.22 * clamp(aux_weight, 0.0, 1.0), 0.51, 0.74)
+            ? clamp((189.0 - 59.0 * clamp(aux_weight, 0.0, 1.0)) * (1.0 / 255.0),
+                    130.0 / 255.0, 188.0 / 255.0)
             : 0.75;
     }
     imageStore(out_diffuse, pixel, vec4(diffuse, diffuse_a));

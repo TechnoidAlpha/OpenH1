@@ -179,6 +179,10 @@ uint wf_di_rg32_u16(uvec2 r)
 #if defined(WF_NEED_SER_DI_EMIT) && !defined(LT2_PT_WF_DI_HELPERS_SER_EMIT)
 #define LT2_PT_WF_DI_HELPERS_SER_EMIT
 
+#ifndef PT_DI_PRIM_RAD_ALWAYS
+#define PT_DI_PRIM_RAD_ALWAYS false
+#endif
+
 // Wave 22B: Unified DI-visibility emission supporting both Hardware SER (ser_di_unified=true,
 // HALO_PT_SER_DI_UNIFIED=1) and standalone lt2_pt_wf_di_vis.comp (ser_di_unified=false).
 // Identical energy-conserving shading, ReGIR feedback, and inline matte-sun packing to
@@ -261,7 +265,7 @@ void di_emit_decoupled_vis_v2(PtVertex v, vec3 origin, ivec2 pixel, ivec2 di_px,
         }
     }
 
-    bool prim_rad = spec_prim_rad && (own.seed.w & WF_FLAG_PRIM_RAD) != 0u;
+    bool prim_rad = PT_DI_PRIM_RAD_ALWAYS || (spec_prim_rad && (own.seed.w & WF_FLAG_PRIM_RAD) != 0u);
     bool inline_sun_job = false;
     bool cached_glossy_sun = false;
     uint sun0_dir_pk = 0u, sun0_sd_pk = 0u, sun0_ss_pk = 0u;
@@ -666,6 +670,10 @@ void di_emit_decoupled_vis_v2(PtVertex v, vec3 origin, ivec2 pixel, ivec2 di_px,
 
 #if defined(WF_NEED_INLINE_DI_VIS) && defined(WF_NEED_RAY_OPS) && !defined(LT2_PT_WF_DI_HELPERS_INLINE_VIS)
 #define LT2_PT_WF_DI_HELPERS_INLINE_VIS
+
+#ifndef PT_DI_PRIM_RAD_ALWAYS
+#define PT_DI_PRIM_RAD_ALWAYS false
+#endif
 
 // Wave 24B: AMD RDNA 3.5 Wave32 Inline Direct-Lighting Shadow Visibility
 // (HALO_PT_AMD_INLINE_DI_VIS=1, gated by SPEC_INLINE_DI_VIS in lt2_pt_wf_di_fused_decoupled.comp).
@@ -1145,7 +1153,7 @@ void di_emit_inline_vis(PtVertex v, vec3 origin, ivec2 pixel, ivec2 di_px, uvec2
         }
     }
 
-    bool prim_rad = spec_prim_rad && (own.seed.w & WF_FLAG_PRIM_RAD) != 0u;
+    bool prim_rad = PT_DI_PRIM_RAD_ALWAYS || (spec_prim_rad && (own.seed.w & WF_FLAG_PRIM_RAD) != 0u);
     if (prim_rad)
     {
         imageStore(lt2_uint_out[WF_IMG_PRIM_RAD], di_px,

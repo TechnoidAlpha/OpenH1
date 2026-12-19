@@ -39,6 +39,10 @@ const bool SPEC_HAS_SUN = (WF_DI_SPEC & 8u) != 0u;
 shared uvec2 s_tile_vis_mask;
 
 #define PT_DI_HAS_VIS_MASK
+// fuse_rr_guides (SPEC_RR_GUIDES) strictly implies rr == 1 (pt_wf_ensure_images):
+// under DLSS-RR, di_camera_still(), half_res_buf, and quad_di are compile-time false.
+#define PT_DI_IS_RR            (SPEC_RR_GUIDES || ((own.seed.w & WF_FLAG_RR) != 0u))
+#define PT_DI_RR_GUIDES_ALWAYS SPEC_RR_GUIDES
 #include "pt_di_stage1a.glsl"
 
 void main()
@@ -53,7 +57,7 @@ void main()
     uvec2 swz_wg = wf_swizzle_wg(gl_WorkGroupID.xy, gl_NumWorkGroups.xy);
     uvec2 swz_gid = swz_wg * gl_WorkGroupSize.xy + gl_LocalInvocationID.xy;
     bool checker = (own.seed.w & WF_FLAG_CHECKER_DI) != 0u;
-    bool quad_di = (own.seed.w & WF_FLAG_QUAD_DI) != 0u;
+    bool quad_di = !SPEC_RR_GUIDES && (own.seed.w & WF_FLAG_QUAD_DI) != 0u;
     ivec2 half_size = (pass.rectangle.zw - pass.rectangle.xy + 1) >> 1;
     int px_y = int(swz_gid.y) + pass.rectangle.y;
     int px_par = checker ? wf_checker_parity(px_y, own.seed.x) : 0;
@@ -65,8 +69,8 @@ void main()
     bool in_bounds = quad_di
         ? (int(swz_gid.x) < half_size.x && int(swz_gid.y) < half_size.y)
         : !any(greaterThanEqual(pixel, pass.rectangle.zw));
-    bool use_grid = (own.seed.w & WF_FLAG_LAMP_GRID) != 0u;
-    bool rr_guides = SPEC_RR_GUIDES && (own.seed.w & WF_FLAG_RR_GUIDES) != 0u;
+    bool use_grid = SPEC_REGIR || (own.seed.w & WF_FLAG_LAMP_GRID) != 0u;
+    bool rr_guides = PT_DI_RR_GUIDES_ALWAYS;
 
     di_unpack_checker_partner(swz_gid, px_y, px_par, pass.rectangle.w, in_bounds,
         checker, quad_di, rr_guides);

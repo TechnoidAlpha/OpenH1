@@ -20,6 +20,13 @@
 #include "lt2_ray_vis.glsl"
 #endif
 
+#ifndef PT_DI_IS_RR
+#define PT_DI_IS_RR ((own.seed.w & WF_FLAG_RR) != 0u)
+#endif
+#ifndef PT_DI_RR_GUIDES_ALWAYS
+#define PT_DI_RR_GUIDES_ALWAYS false
+#endif
+
 #ifndef PT_DI_CAMERA_STILL_DEFINED
 #define PT_DI_CAMERA_STILL_DEFINED
 bool di_camera_still()
@@ -28,7 +35,7 @@ bool di_camera_still()
     // frames (di_try_static_fast_skip / fresh_skip) or bypass sub-pixel reprojection:
     // temporally frozen 1-spp noise tricks DLSS 4.5's Transformer into treating salt-and-pepper
     // Monte Carlo noise as real high-frequency surface texture.
-    if ((own.seed.w & WF_FLAG_RR) != 0u)
+    if (PT_DI_IS_RR)
         return false;
     return all(equal(pass.camera[0].xyz, pass.previous[0].xyz)) &&
         all(equal(pass.camera[1].xyz, pass.previous[1].xyz)) &&
@@ -165,7 +172,7 @@ bool di_fetch_prev_surf(uvec4 surf, ivec2 prev_in, float expected, float rough,
             pa.x -= 2;
         // On even rows in half-res checker_di mode, active previous-frame surfaces live in the
         // 4x smaller L2-hot WF_IMG_HALF_SURF_PREV (33 MB vs 132 MB WF_IMG_DI_SURF_PREV).
-        bool use_half_prev = (own.seed.w & WF_FLAG_HALF_RES_BUF) != 0u &&
+        bool use_half_prev = !PT_DI_IS_RR && (own.seed.w & WF_FLAG_HALF_RES_BUF) != 0u &&
             ((prev_in.y - pass.rectangle.y) & 1) == 0;
         int hy = (prev_in.y - pass.rectangle.y) >> 1;
         bool ok = false;
@@ -202,7 +209,7 @@ bool di_fetch_prev_surf(uvec4 surf, ivec2 prev_in, float expected, float rough,
 bool di_check_gi_defer(ivec2 pixel, ivec2 prev_px, uvec4 prev_surf, float expected, uint owner,
     uint m_est, bool quad_di)
 {
-    if (WF_GI_REFRESH == 0 || owner != 0u || prev_surf.w != 0u || !di_camera_still())
+    if (!di_camera_still() || WF_GI_REFRESH == 0 || owner != 0u || prev_surf.w != 0u)
         return false;
     if ((own.seed.w & (WF_FLAG_AUTO_SPP | WF_FLAG_GI_HISTORY | WF_FLAG_RESTIR_GI)) !=
         (WF_FLAG_AUTO_SPP | WF_FLAG_GI_HISTORY | WF_FLAG_RESTIR_GI))
@@ -722,7 +729,7 @@ void di_unpack_checker_partner(uvec2 swz_gid, int px_y, int px_par, int y_limit,
     ivec2 partner = ivec2(pass.rectangle.x + (int(swz_gid.x) << 1) + (px_par ^ 1), px_y);
     if (partner.x >= pass.rectangle.z || partner.y >= y_limit)
         return;
-    bool partner_half = !active_in_bounds && ((px_y - pass.rectangle.y) & 1) == 0 &&
+    bool partner_half = !PT_DI_IS_RR && !active_in_bounds && ((px_y - pass.rectangle.y) & 1) == 0 &&
         (own.seed.w & WF_FLAG_HALF_RES_BUF) != 0u;
     ivec2 partner_hp = ivec2(int(swz_gid.x), (px_y - pass.rectangle.y) >> 1);
     if (partner_half || rr_guides)
@@ -777,9 +784,9 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
     if (!spec_vis_mask && !in_bounds)
         return false;
 
-    bool rr_guides = spec_rr_guides && (own.seed.w & WF_FLAG_RR_GUIDES) != 0u;
+    bool rr_guides = PT_DI_RR_GUIDES_ALWAYS || (spec_rr_guides && (own.seed.w & WF_FLAG_RR_GUIDES) != 0u);
     ivec2 half_px = (pixel - pass.rectangle.xy) >> 1;
-    bool half_res_buf = (own.seed.w & WF_FLAG_HALF_RES_BUF) != 0u;
+    bool half_res_buf = !PT_DI_IS_RR && (own.seed.w & WF_FLAG_HALF_RES_BUF) != 0u;
     bool is_half_anchor = half_res_buf && (quad_di ||
         (((pixel.y - pass.rectangle.y) & 1) == 0 && (checker || ((pixel.x - pass.rectangle.x) & 1) == 0)));
 
@@ -921,7 +928,7 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
     uvec2 prev_res = uvec2(WF_DI_PACK_NONE, 0u);
     float expected = 0.0;
 
-    bool cam_still_p2 = active_px && v.owner == 0u && di_camera_still();
+    bool cam_still_p2 = di_camera_still() && active_px && v.owner == 0u;
     bool prev_surf_ok = false;
     if (active_px && (own.seed.w & WF_FLAG_DI_HISTORY) != 0u && pass.size.w == 0)
     {

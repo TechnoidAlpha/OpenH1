@@ -15,6 +15,13 @@ bool di_want_spatial(uint M, float roughness)
     return true;
 }
 
+#ifndef PT_DI_IS_RR
+#define PT_DI_IS_RR ((own.seed.w & WF_FLAG_RR) != 0u)
+#endif
+#ifndef PT_DI_PRIM_RAD_ALWAYS
+#define PT_DI_PRIM_RAD_ALWAYS false
+#endif
+
 #ifndef PT_DI_CAMERA_STILL_DEFINED
 #define PT_DI_CAMERA_STILL_DEFINED
 bool di_camera_still()
@@ -23,7 +30,7 @@ bool di_camera_still()
     // frames (di_try_static_fast_skip / fresh_skip) or bypass sub-pixel reprojection:
     // temporally frozen 1-spp noise tricks DLSS 4.5's Transformer into treating salt-and-pepper
     // Monte Carlo noise as real high-frequency surface texture.
-    if ((own.seed.w & WF_FLAG_RR) != 0u)
+    if (PT_DI_IS_RR)
         return false;
     return all(equal(pass.camera[0].xyz, pass.previous[0].xyz)) &&
         all(equal(pass.camera[1].xyz, pass.previous[1].xyz)) &&
@@ -36,6 +43,8 @@ bool di_camera_still()
 
 void di_write_metadata_row(bool default_light, bool in_stripe, uvec2 swz_gid, bool spec_prim_rad)
 {
+    if (PT_DI_PRIM_RAD_ALWAYS)
+        return;
     if (!(spec_prim_rad && (own.seed.w & WF_FLAG_PRIM_RAD) != 0u) || default_light)
     {
         if (default_light
@@ -69,7 +78,7 @@ void di_write_metadata_row(bool default_light, bool in_stripe, uvec2 swz_gid, bo
 
 void di_write_sky_outputs(ivec2 pixel, ivec2 di_px, bool spec_prim_rad)
 {
-    if (spec_prim_rad && (own.seed.w & WF_FLAG_PRIM_RAD) != 0u)
+    if (PT_DI_PRIM_RAD_ALWAYS || (spec_prim_rad && (own.seed.w & WF_FLAG_PRIM_RAD) != 0u))
     {
         // WF_IMG_DI_RES_CURR is never read for sky pixels (next frame's di_fetch_prev_surf
         // rejects prev_surf.z == 0u before fetching WF_IMG_DI_RES_PREV).
@@ -580,11 +589,11 @@ void di_emit_bounce_rays(PtVertex v, inout vec3 origin, ivec2 pixel,
     // Fast-exit for non-anchor pixels in half-res ReSTIR mode (e.g. every odd row under 2x1
     // checker_di): matte, rough-fold, and ReSTIR-spec surfaces never emit bounce rays or touch
     // half-res INIT images, so skip Schlick Fresnel, auto-SPP, and ray-loop setup completely.
-    bool half_res_buf = (own.seed.w & WF_FLAG_HALF_RES_BUF) != 0u;
+    bool half_res_buf = !PT_DI_IS_RR && (own.seed.w & WF_FLAG_HALF_RES_BUF) != 0u;
     bool is_even_anchor = wf_gi_half_anchor(pixel);
     if (half_res_buf && !is_even_anchor && (own.seed.w & WF_FLAG_PLAYABLE) != 0u &&
         pass.size.w == 0 && own.seed.y > 0u && restir_gi && !pure_mirror && !v.foliage &&
-        (!glossy_surface || rough_spec_fold || (can_spec && (own.seed.w & WF_FLAG_RR) == 0u)))
+        (!glossy_surface || rough_spec_fold || (can_spec && !PT_DI_IS_RR)))
     {
         gi_eligible = true;
         spec_eligible = can_spec;
@@ -598,8 +607,8 @@ void di_emit_bounce_rays(PtVertex v, inout vec3 origin, ivec2 pixel,
     {
         if (pure_mirror)
             samples = 1u;
-        else if (can_spec || (own.seed.w & WF_FLAG_RR) != 0u)
-            samples = (!integrated_tier && first_person && ((own.seed.w & WF_FLAG_RR) == 0u || v.roughness < 0.30)) ? 2u : 1u;
+        else if (can_spec || PT_DI_IS_RR)
+            samples = (!integrated_tier && first_person && (!PT_DI_IS_RR || v.roughness < 0.30)) ? 2u : 1u;
         else if (first_person)
             samples = pt_mirror(v) ? 2u : 3u;
         else if (v.roughness < 0.62)
@@ -649,7 +658,7 @@ void di_emit_bounce_rays(PtVertex v, inout vec3 origin, ivec2 pixel,
             gi_eligible && (half_res_buf || !first_person) && !pure_mirror && !v.foliage;
         bool my_gi_anchor = !gi_half_mode || is_even_anchor;
         bool spec_half_mode = (own.seed.w & WF_FLAG_PLAYABLE) != 0u && pass.size.w == 0 &&
-            (own.seed.w & WF_FLAG_RR) == 0u && spec_eligible &&
+            !PT_DI_IS_RR && spec_eligible &&
             (half_res_buf || (!first_person && v.roughness >= 0.20));
         bool my_spec_anchor = !spec_half_mode || is_even_anchor;
         bool checker_skip;
@@ -678,7 +687,7 @@ void di_emit_bounce_rays(PtVertex v, inout vec3 origin, ivec2 pixel,
             // emits an independent 1-spp bounce ray (no 2x1 horizontal firefly bars fed into DLSS 4.5).
             bool checker_eligible = !checker && (own.seed.w & WF_FLAG_PLAYABLE) != 0u && pass.size.w == 0 &&
                 samples == 1u && !first_person && !pure_mirror &&
-                ((own.seed.w & WF_FLAG_RR) == 0u || integrated_tier) &&
+                (!PT_DI_IS_RR || integrated_tier) &&
                 ((!restir_gi && !restir_spec) || gi_eligible || spec_eligible);
             checker_skip = (!my_spec_anchor && !gi_eligible) ||
                 (checker_eligible && !wf_bounce_checker_on(pixel));
@@ -736,7 +745,7 @@ void di_emit_bounce_rays(PtVertex v, inout vec3 origin, ivec2 pixel,
             }
             else
             {
-                if (WF_GI_REFRESH != 0 && gi_eligible && !transient && samples == 1u && gi_defer_px)
+                if (!PT_DI_IS_RR && WF_GI_REFRESH != 0 && gi_eligible && !transient && samples == 1u && gi_defer_px)
                     continue;
                 // Energy-conserving thin-sheet diffuse/transmission lobe selection:
                 // back-hemisphere transmission at probability T_share, front reflection at 1 - T_share,
@@ -799,7 +808,7 @@ void di_emit_bounce_rays(PtVertex v, inout vec3 origin, ivec2 pixel,
         if (spec_eligible && my_spec_anchor && (!half_res_buf || is_even_anchor) && had_glossy && !zero_spec_draw)
             imageStore(lt2_uint_out[WF_IMG_SPEC_INIT_POS], wf_res_coord(pixel), uvec4(0u));
     }
-    else if (restir_gi && (((own.seed.w & WF_FLAG_HALF_RES_BUF) == 0u && first_person) || wf_gi_half_anchor(pixel)))
+    else if (restir_gi && ((!half_res_buf && first_person) || wf_gi_half_anchor(pixel)))
         imageStore(lt2_uint_out[WF_IMG_GI_INIT_POS], wf_res_coord(pixel), uvec4(0u));
 }
 
@@ -808,8 +817,8 @@ void di_write_pmap_word(ivec2 pixel, bool saw_sky, bool skip_pmap, bool spec_pri
     bool gi_eligible, bool spec_eligible, bool rough_spec_fold, bool zero_spec_draw)
 {
     WF_RECORD(pixel, 15u, vec4(ray_count, samples, gi_eligible, spec_eligible));
-    if (!(spec_prim_rad &&
-        (own.seed.w & (WF_FLAG_PRIM_RAD | WF_FLAG_HALF_RES_BUF | WF_FLAG_RR)) == (WF_FLAG_PRIM_RAD | WF_FLAG_HALF_RES_BUF) &&
+    if (!((PT_DI_PRIM_RAD_ALWAYS || (spec_prim_rad && (own.seed.w & WF_FLAG_PRIM_RAD) != 0u)) &&
+        !PT_DI_IS_RR && (own.seed.w & WF_FLAG_HALF_RES_BUF) != 0u &&
         (skip_pmap || (saw_sky && !wf_gi_half_anchor(pixel))) && ray_count == 0u))
     {
         uint local_idx = wf_pmap_index(pixel);

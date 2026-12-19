@@ -32,18 +32,19 @@
 shared uint  s_sss_sg_flags[8];
 shared uvec4 s_sss_tile[64];
 
-// Shared Zero-VRAM G-Buffer Encoding Contract (coordinated with Wave 12A):
-//   LT2_IMAGE_FULL_DIFFUSE_ALBEDO.a (RGBA8 UNORM):
-//     a < 0.5          : sky / empty              -> 0.0
-//     a > 0.875        : emissive                 -> 0.0
-//     foliage == true  : foliage thin-sheet       -> 0.0
-//     a == 0.75        : ordinary non-skin        -> 0.0
-//     a in [0.52,0.74] : continuous skin_sss (0,1]
+// Shared Zero-VRAM G-Buffer Encoding Contract (coordinated with Wave 12A & pt_eval_surface.glsl):
+//   LT2_IMAGE_FULL_DIFFUSE_ALBEDO.a (RGBA8 UNORM, 4 B/px — never RGB10A2 whose 2-bit alpha
+//   quantizes ordinary 0.75 -> 2/3 = 0.6667):
+//     a < 0.5                 : sky / empty (bytes 0..127)         -> 0.0
+//     a > 0.875               : emissive (bytes 224..255, 1.0)     -> 0.0
+//     foliage == true         : foliage thin-sheet                 -> 0.0
+//     a > 0.745 (0.75 -> 191) : ordinary non-skin (2-LSB guard)    -> 0.0
+//     a in [130..188]/255     : continuous skin_sss (189 - 59*w)/255 -> (0, 1]
 float sss_decode_skin_mask(vec4 albedo, bool foliage)
 {
     if (foliage || albedo.a < 0.5 || albedo.a > 0.745)
         return 0.0;
-    return clamp((0.74 - albedo.a) / 0.22, 0.0, 1.0);
+    return clamp(((189.0 / 255.0) - albedo.a) * (255.0 / 59.0), 0.0, 1.0);
 }
 
 // Execute workgroup-cooperative LDS bilateral Burley Normalized Diffusion on diffuse radiance.
