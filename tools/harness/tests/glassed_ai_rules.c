@@ -222,6 +222,33 @@ int main(int argc, char **argv)
 			CHECK(drawn[index] < GLASSED_AI_SQUADS_LISTED_MAXIMUM, "a squad past the sixteenth drawn (%d)", drawn[index]);
 		CHECK(count == 16, "sixteen of forty listed drew %d", count);
 	}
+	else CASE("squads_wanted")
+	{
+		short players;
+
+		for (players = 1; players <= 128; players++)
+		{
+			short wanted = glassed_ai_squads_wanted(players);
+
+			CHECK(wanted == (players <= 8 ? 3 : players <= 12 ? 4 : 5), "%d players want %d squads", players, wanted);
+		}
+		/* (a bigger game's first three squads are the smaller game's, with
+		the Marines' forced and without) */
+		for (players = 0; players < 400; players++)
+		{
+			short few[GLASSED_AI_SQUADS_LISTED_MAXIMUM];
+			short many[GLASSED_AI_SQUADS_LISTED_MAXIMUM];
+			unsigned long seed = ((unsigned long)players * 2654435761UL) & 0xFFFFFFFFUL;
+			short forced = players & 1 ? 3 : NONE;
+			short count = glassed_ai_squads_draw(seed, 5, glassed_ai_squads_wanted(8), forced, few);
+			short index;
+
+			CHECK(count == 3 && glassed_ai_squads_draw(seed, 5, glassed_ai_squads_wanted(16), forced, many) == 5,
+				"16 players do not draw all five squads");
+			for (index = 0; index < count; index++)
+				CHECK(few[index] == many[index], "seed %lu: 16 players' squad %d is not 8 players'", seed, index);
+		}
+	}
 	else CASE("bot_fight")
 	{
 		CHECK(glassed_ai_bot_may_fight(TRUE, FALSE, NONE, 3, FALSE), "a living Covenant unit not fought");

@@ -14,7 +14,8 @@ The Covenant (the gametype's COVENANT, glassed_left_out's Covenant flag
 clear): every machine reads the gametype at the new map, so every machine
 opens the gate and puts each player on team 10 + slot (below) alike, with
 one line. At the drop (INSERTION's first tick) the host draws three of the
-island file's [[covenant]] squads by the match's seed on a seed of their
+island file's [[covenant]] squads (more in a game of more than 8 players:
+glassed_ai_squads_wanted) by the match's seed on a seed of their
 own (glassed_ai_squads_draw), and places each as the test places its
 encounter (below), each with its actors' lines. Every machine logs each
 unit each match second (a client finds them as they reach it: bipeds no
@@ -953,6 +954,23 @@ static void glassed_ai_marines_place(
 	glassed_ai_log_actors(encounter_index);
 }
 
+/* the players in the match: every one but those only watching */
+static short glassed_ai_players(
+	void)
+{
+	struct data_iterator iterator;
+	short count = 0;
+
+	data_iterator_new(&iterator, player_data);
+	while (data_iterator_next(&iterator))
+	{
+		enum royale_player_state state = royale_player_state(iterator.datum_index);
+
+		count += state != ROYALE_PLAYER_NONE && state != ROYALE_PLAYER_SPECTATING && state != ROYALE_PLAYER_ELIMINATED;
+	}
+	return count;
+}
+
 /* (the host's, at the drop) the match's squads drawn from the island
 file's (glassed_ai_squads_draw: with the Marines, their squad first) and each
 placed (glassed_ai_create), then the Marines */
@@ -961,8 +979,9 @@ static void glassed_ai_squads_place(
 {
 	struct royale_glassed_config const *glassed = royale_glassed_config_get();
 	short drawn[GLASSED_AI_SQUADS_LISTED_MAXIMUM];
-	char text[GLASSED_AI_SQUADS_DRAWN * (ROYALE_GLASSED_ENCOUNTER_NAME_LENGTH + 8)];
+	char text[GLASSED_AI_SQUADS_LISTED_MAXIMUM * (ROYALE_GLASSED_ENCOUNTER_NAME_LENGTH + 8)];
 	short length = 0;
+	short players = glassed_ai_players();
 	short count;
 	short index;
 	short forced = NONE;
@@ -987,7 +1006,8 @@ static void glassed_ai_squads_place(
 		else
 			platform_log("glassed ai: the island file lists no Marines: none placed");
 	}
-	count = glassed_ai_squads_draw(royale_match_seed(), glassed->covenant_count, GLASSED_AI_SQUADS_DRAWN, forced, drawn);
+	count = glassed_ai_squads_draw(royale_match_seed(), glassed->covenant_count, glassed_ai_squads_wanted(players), forced,
+		drawn);
 	text[0] = 0;
 	for (index = 0; index < count; index++)
 	{
@@ -995,8 +1015,8 @@ static void glassed_ai_squads_place(
 			drawn[index]);
 		length = (short)strlen(text);
 	}
-	platform_log("glassed ai: drew %d of %d squads by the match's seed %08lx at match tick %ld:%s", count,
-		glassed->covenant_count, royale_match_seed(), royale_match_time(), text);
+	platform_log("glassed ai: drew %d of %d squads for %d players by the match's seed %08lx at match tick %ld:%s", count,
+		glassed->covenant_count, players, royale_match_seed(), royale_match_time(), text);
 	for (index = 0; index < count; index++)
 	{
 		struct royale_glassed_covenant const *squad = &glassed->covenant[drawn[index]];
@@ -2891,7 +2911,7 @@ void glassed_ai_new_map(
 	/* (royale.c reads the island file just after this: the squads it lists
 	are counted at the drop) */
 	platform_log("glassed ai: the Covenant on (the gametype's COVENANT): the AI's gate open, each player on team %d +"
-		" slot; %s %d of the island file's squads at the drop", GLASSED_AI_PLAYER_TEAM_FIRST,
+		" slot; %s %d or more of the island file's squads at the drop", GLASSED_AI_PLAYER_TEAM_FIRST,
 		network_game_distributed_client() ? "the host draws and places" : "this machine draws and places",
 		GLASSED_AI_SQUADS_DRAWN);
 	/* (the sight test, with the Covenant: the host stands its player, on

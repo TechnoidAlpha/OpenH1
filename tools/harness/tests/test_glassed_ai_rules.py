@@ -3,7 +3,7 @@ AI off; none opens the gate and places nothing; an encounter's name is 1 to 31 l
 (5 if left out); the kill is whole seconds 1 to 300; a trailing colon, a unit, a sign, a space, an empty or overlong
 name and a value out of range are refused, with nothing filled. While the AI is on a player's team is 10 + slot,
 for slots 0 to 117 alone. The match's squads of the Covenant: three of those listed, none twice, each as likely, by
-the match's seed alone, the game's shared random untouched. A bot fights only a living unit no player has on the
+the match's seed alone (a fourth past 8 players, a fifth past 12, after the same three), the game's shared random untouched. A bot fights only a living unit no player has on the
 Covenant's team, and only with the Covenant on, or a Marine only once the Marines have turned on that bot. The Marines:
 their squad always drawn, first, with them on; no enemies of the Covenant until their fight starts, nor of a player
 until that player hurts one; a hit between the two sides' AI a share of its damage; the fight started by a player on
@@ -22,12 +22,12 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, function, mutated, read, run  # noqa: E402
 
-CASES = ["names", "strict", "bounds", "none", "kill", "kill_bounds", "teams", "team_slots", "off", "squads_draw",
+CASES = ["names", "strict", "bounds", "none", "kill", "kill_bounds", "teams", "team_slots", "off", "squads_draw", "squads_wanted",
          "bot_fight", "squads_forced", "bot_marines", "marines_enemy", "marines_damage", "marines_start", "marines_test", "sight_test", "sight_tell", "sight_in_front", "boxes_out",
          "boss_test", "boss_prize", "boss_feed", "boss_killer", "drops"]
 
 # the interface the cases call, and the helpers it calls
-FUNCTIONS = ["glassed_ai_test_parse", "glassed_ai_kill_parse", "glassed_ai_player_team", "glassed_ai_squads_draw",
+FUNCTIONS = ["glassed_ai_test_parse", "glassed_ai_kill_parse", "glassed_ai_player_team", "glassed_ai_squads_wanted", "glassed_ai_squads_draw",
              "glassed_ai_bot_may_fight", "glassed_ai_provoked", "glassed_ai_marines_enemy", "glassed_ai_marines_damage",
              "glassed_ai_marines_start", "glassed_ai_marines_test_parse",
              "glassed_ai_sight_test_parse", "glassed_ai_sight_tell", "glassed_ai_sight_in_front", "glassed_ai_boxes_out",
@@ -59,6 +59,10 @@ NEGATIVE_CONTROLS = {
     # off read as an encounter called "off"
     "off-a-name": (("if (value[0] == 'o' && value[1] == 'f' && value[2] == 'f' && !value[3])", "if (FALSE)"), "off",
                    "off turns the AI off"),
+    # the players past which a match draws more: one too early, and none
+    "squads-more-early": (("players > GLASSED_AI_SQUADS_PLAYERS_MORE ?", "players >= GLASSED_AI_SQUADS_PLAYERS_MORE ?"),
+                          "squads_wanted", "8 players want 4"),
+    "squads-never-more": (("players > GLASSED_AI_SQUADS_PLAYERS_MOST ?", "FALSE ?"), "squads_wanted", "13 players want 4"),
     # the match's seed not taken: every match draws the same squads
     "squads-unseeded": (("unsigned long squads_seed = seed ^ 0x636F766EUL;", "unsigned long squads_seed = 0x636F766EUL;"),
                         "squads_draw", "every seed draws alike"),

@@ -11,7 +11,8 @@ glassed_ai.c and bots.c:
   ":<delay>" whole seconds, 0 to 120.
 - HALO_GLASSED_AI_KILL: whole seconds, 1 to 300.
 - A player's team while the AI is on: 10 + slot, for slots 0 to 117.
-- The match's squads of the Covenant: three of the island file's, drawn by
+- The match's squads of the Covenant: three of the island file's (four past
+  8 players, five past 12: the first three the same), drawn by
   the match's seed on the Covenant's own (as royale_vehicles.c draws its
   spots), so the game's shared random numbers do not move.
 - A bot fights a living unit no player has on the Covenant's team, and
@@ -132,6 +133,13 @@ long glassed_ai_player_team(
 	if (slot < 0 || slot >= GLASSED_AI_TEAM_SLOTS)
 		return NONE;
 	return GLASSED_AI_PLAYER_TEAM_FIRST + slot;
+}
+
+short glassed_ai_squads_wanted(
+	short players)
+{
+	return GLASSED_AI_SQUADS_DRAWN + (players > GLASSED_AI_SQUADS_PLAYERS_MORE ? 1 : 0) +
+		(players > GLASSED_AI_SQUADS_PLAYERS_MOST ? 1 : 0);
 }
 
 short glassed_ai_squads_draw(
