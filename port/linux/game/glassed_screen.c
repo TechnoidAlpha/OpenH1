@@ -11,8 +11,9 @@ its reach now and at its target (a ring's alone; its sweep done, all of
 the land); each beacon, whether the fire took it, whether a call is held
 at it, and whether the viewer's squad's call is spent; the gulag's centre
 and whether it is closed; the pods with their state and seconds to their
-fall; the boss's units while they live. Nothing draws it yet: its log line
-(every GLASSED_SCREEN_LOG_SECONDS, the first local player's) shows it.
+fall; the boss's units while they live. The map screen
+(glassed_map_screen.c) draws it, and its log line (every
+GLASSED_SCREEN_LOG_SECONDS, the first local player's) tells it.
 
 The pods' call-out: each pod's fall is the loot's (royale_loot_pod_fall_start,
 the same function, the same match clock), so every machine's lines come on
@@ -75,7 +76,7 @@ _Static_assert(GLASSED_SCREEN_MAXIMUM_BEACONS >= ROYALE_GLASSED_MAXIMUM_BEACONS,
 /* world units to metres (a world unit is ten feet) */
 #define GLASSED_SCREEN_METRES_PER_UNIT 3.048f
 
-/* the call-out's words, in the HUD's voice (Abhi's to change): the warning,
+/* the call-out's words, in the HUD's voice: the warning,
 the fall's (the metres, the way), the fall's within a few metres, and the
 eight ways from the east counterclockwise */
 static wchar_t const *const glassed_screen_pod_words[] =

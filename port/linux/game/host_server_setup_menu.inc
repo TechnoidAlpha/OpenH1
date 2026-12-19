@@ -499,9 +499,8 @@ static void host_setup_option_text(struct gametype_option const *option, short i
 		!strcmp(s, "autobalance_spinner") || !strcmp(s, "force_team_spawns_spinner") ||
 		!strcmp(s, "kills_score_spinner") || !strcmp(s, "vehicle_riding_spinner"))
 		snprintf(out, size, "%s", val ? "ON" : "OFF");
-	else if (!strcmp(s, "shields_spinner") || !strcmp(s, "gl_vehicles_spinner") || !strcmp(s, "gl_covenant_spinner"))
-		snprintf(out, size, "%s", val ? "OFF" : "ON");
-	else if (!strcmp(s, "gl_marines_spinner"))
+	else if (!strcmp(s, "shields_spinner") || !strcmp(s, "gl_vehicles_spinner") || !strcmp(s, "gl_covenant_spinner") ||
+		!strcmp(s, "gl_marines_spinner"))
 		snprintf(out, size, "%s", val ? "OFF" : "ON");
 	else if (!strcmp(s, "map_weapons_spinner"))
 		snprintf(out, size, "%s", val ? "NONE" : "NORMAL");

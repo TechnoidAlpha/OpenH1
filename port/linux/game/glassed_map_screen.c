@@ -159,8 +159,8 @@ least, clearing over so many units */
 #define GLASSED_MAP_MOST_NAMES 16
 #define GLASSED_MAP_LABELS (GLASSED_SCREEN_MAXIMUM_MARKERS + 1 + GLASSED_MAP_MOST_NAMES)
 
-/* ---------- the islands' titles and their places' names (working names,
-at world places; in two lines where the second is given) */
+/* ---------- the islands' titles and their places' names (at world
+places; in two lines where the second is given) */
 
 struct glassed_map_name
 {

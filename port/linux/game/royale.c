@@ -1291,6 +1291,9 @@ static char const *royale_beacon_call_broken(
 	boolean hit = vitality < call->vitality - 0.001f;
 
 	call->vitality = vitality;
+	/* (first: the rules have put one who left out for good already) */
+	if (!mate_datum || mate_datum->quit_out_of_game)
+		return "the mate left the game";
 	if (!royale_beacon_slot_allowed(slot, call->beacon))
 	{
 		if (royale.rules.slots[slot].state != ROYALE_RULES_ALIVE)
@@ -1301,8 +1304,6 @@ static char const *royale_beacon_call_broken(
 			return "the mate is no longer out watching";
 		return "not allowed";
 	}
-	if (!mate_datum || mate_datum->quit_out_of_game)
-		return "the mate left the game";
 	if (unit_index == NONE)
 		return "the caller has no unit";
 	if (object_get(unit_index)->object.parent_object_index != NONE)
@@ -1590,9 +1591,9 @@ static void royale_beacon_update(
 				call->slot, call->beacon, call->start, now);
 		*logged = *call;
 	}
-	/* (a test's, at second 60: the uplinks in the world, the map's own two
+	/* (a network test's, at second 60: the uplinks in the world, the map's own two
 	of bsp 0 and the beacons', each machine's own) */
-	if (now == 60 * TICKS_PER_SECOND)
+	if (now == 60 * TICKS_PER_SECOND && network_test_hooks())
 	{
 		struct object_iterator iterator;
 		long tag_index = tag_loaded('scen', ROYALE_BEACON_UPLINK_TAG);

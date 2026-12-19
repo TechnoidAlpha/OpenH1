@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, mutated, read, run  # noqa: E402
 
 CASES = ["squads", "revive", "bleed-out", "gulag", "results", "downed-rule", "lane-states", "clock", "network",
-         "take", "no-downs", "solos", "solos-limit", "draw-two", "draw-three",
+         "take", "no-downs", "solos", "solos-limit", "leave-watching", "draw-two", "draw-three",
          "draw-leave", "draw-gulag", "draw-set-state", "draw-endgame", "bring-back", "lone-squad",
          "none-left"]
 
@@ -60,11 +60,20 @@ NEGATIVE_CONTROLS = {
     "glassed-downs": (("if (settings->no_downs || !royale_rules_can_be_downed(rules, slot))",
                        "if (!royale_rules_can_be_downed(rules, slot))"), "no-downs"),
     # Glassed's squads of one drawn as pairs
-    "solos-paired": (("long size = settings->squad_size == 1 ? 1 : ROYALE_RULES_SQUAD_SIZE;",
-                      "long size = ROYALE_RULES_SQUAD_SIZE;"), "solos"),
-    # the squads' limit one short: a player who could play is out
-    "squad-limit-short": (("index / size < ROYALE_RULES_MAXIMUM_SQUADS;", "index / size < ROYALE_RULES_MAXIMUM_SQUADS - 1;"),
+    "solos-paired": (("size = settings->squad_size == 1 && count <= ROYALE_RULES_MAXIMUM_SQUADS ? 1 : ROYALE_RULES_SQUAD_SIZE;",
+                      "size = ROYALE_RULES_SQUAD_SIZE;"), "solos"),
+    # the last squad never drawn: the most solos there is room for play in twos
+    "squad-limit-short": (("count <= ROYALE_RULES_MAXIMUM_SQUADS ?", "count < ROYALE_RULES_MAXIMUM_SQUADS ?"),
                           "solos-limit"),
+    # more solos than squads each given a squad of their own, past the arrays
+    "solos-past-limit": (("settings->squad_size == 1 && count <= ROYALE_RULES_MAXIMUM_SQUADS ?", "settings->squad_size == 1 ?"),
+                         "solos-limit"),
+    # (Glassed's) one out watching who left still waited for
+    "watcher-kept": (("if (settings->draws && rules->slots[slot].state == ROYALE_RULES_SPECTATING)", "if (FALSE)"),
+                     "leave-watching"),
+    # Royale's changed too
+    "watcher-royale": (("if (settings->draws && rules->slots[slot].state == ROYALE_RULES_SPECTATING)",
+                        "if (rules->slots[slot].state == ROYALE_RULES_SPECTATING)"), "leave-watching"),
     # (Glassed's draw) a winner named among the squads that drew
     "draw-winner-kept": (("\t\t\tif (settings->draws && placed_first > 1)\n\t\t\t\trules->winner = SLOT_NONE;\n", ""),
                          "draw-two"),
@@ -98,8 +107,6 @@ NEGATIVE_CONTROLS = {
     "endgame-at-settlement": (("\trules->squads_alive = alive;\n\tif (rules->phase == ROYALE_RULES_PHASE_PLAY && alive > 1 && alive <= settings->endgame_squads)\n\t\troyale_rules_set_phase(rules, ROYALE_RULES_PHASE_ENDGAME);\n}",
                                "\trules->squads_alive = alive;\n}"),
                               "draw-endgame"),
-    # the players past the limit left in, with no squad
-    "past-limit-in": (("\t\trules->slots[order[index]].state = ROYALE_RULES_ELIMINATED;", "\t\t;"), "solos-limit"),
     # (Glassed's bring-back) Royale's settings bringing one back
     "bring-back-setting-ignored": (("if (!settings->bring_back || !royale_rules_valid_slot(slot) ||",
                                     "if (!royale_rules_valid_slot(slot) ||"), "bring-back"),

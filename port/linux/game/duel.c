@@ -24,8 +24,9 @@ What the step says, the host does:
   round's survivor) is ended silently and outside the statistics, so every
   round starts fresh.
 Players who wait have no unit: they watch a fighter (dead_spectate.c,
-director.c's dead camera). Clients run none of it: nothing of Duel's is
-sent yet, so a client plays its host's spawns and scores with no Duel HUD.
+director.c's dead camera). A client runs none of it: the host sends it the
+rounds and the line after Slayer's state (duel_write_network_state), for
+its players' HUDs, and it counts their clocks itself between.
 
 Each event is one log line starting "duel: " (a match's start, joins and
 leaves, a round's start with its fighters and starts, the fight, time up, a
@@ -35,8 +36,8 @@ the same seed compare line by line.
 Tests (a network test's run alone, royale_test_setting): HALO_DUEL_FIGHT_SECONDS
 shortens the fight's clock (time up sooner); HALO_DUEL_HUD_LOG=true logs
 each multiplayer message the game prints on a local player's HUD, by its
-number (a line starting "duel hud: ", so the "duel: " lines stay as they
-are).
+number, and each player's Duel lines as they change, on every machine
+(lines starting "duel hud: ", so the "duel: " lines stay as they are).
 */
 
 #include "cseries.h"
@@ -70,8 +71,14 @@ are).
 int config_boolean(char const *name);
 void platform_log(char const *format, ...);
 unsigned long game_options_random_seed(void);
+long game_time_get(void);
 /* network_damage.c */
 boolean network_damage_replaying_no_statistics(void);
+/* source/game/game_engine_slayer.c */
+long game_engine_slayer_write_network_state(byte *buffer, long size);
+boolean game_engine_slayer_read_network_state(byte const *buffer, long size, boolean first);
+/* network_distributed.c */
+real distributed_own_round_trip_ticks(void);
 
 #define DUEL_COUNTDOWN_SECONDS 3
 #define DUEL_FIGHT_SECONDS 60
@@ -89,6 +96,10 @@ blocked still spawns somewhere */
 /* how far above a start a standing body's middle is: half a Spartan's
 height (0.7 world units), for the waiting camera's aim */
 #define DUEL_BODY_MIDDLE_HEIGHT 0.35f
+/* a client's count this near the host's is kept (its seconds run steadily) */
+#define DUEL_CLOCK_SLACK_TICKS (TICKS_PER_SECOND / 4)
+/* a line of Duel's HUD */
+#define DUEL_LINE_SIZE 96
 
 static struct
 {
@@ -103,8 +114,13 @@ static struct
 	/* the last round's end, for the HUD */
 	struct duel_rules_event last_end;
 	boolean match_over_logged;
-	/* HALO_DUEL_HUD_LOG */
+	/* (a client) the host's rounds had */
+	boolean state_taken;
+	/* the bytes at the end of the state last written that are its clock */
+	long clock_bytes;
+	/* HALO_DUEL_HUD_LOG, and the lines last logged of each player, summed */
 	boolean hud_log;
+	unsigned long hud_logged[DUEL_RULES_MAXIMUM_SLOTS];
 	/* each slot's unit duel_end_units ended, NONE: its death says nothing
 	(duel_death_message) */
 	long ended_unit[DUEL_RULES_MAXIMUM_SLOTS];
@@ -204,7 +220,7 @@ boolean duel_player_waiting(
 	struct player_datum *player = player_index != NONE ? player_try_and_get(player_index) : NULL;
 
 	/* (every player of a Duel game with no unit waits or is out of the
-	round: a client knows no line, so this is the same on every machine) */
+	round, the same on every machine) */
 	return duel_active() && player && player->unit_index == NONE && !player->quit_out_of_game;
 }
 
@@ -563,6 +579,9 @@ static boolean duel_initialize_for_new_map(
 	csmemset(&duel.last_end, 0, sizeof(duel.last_end));
 	duel.last_end.winner = NONE;
 	duel.match_over_logged = FALSE;
+	duel.state_taken = FALSE;
+	duel.clock_bytes = 0;
+	csmemset(duel.hud_logged, 0, sizeof(duel.hud_logged));
 	for (slot = 0; slot < DUEL_RULES_MAXIMUM_SLOTS; slot++)
 		duel.ended_unit[slot] = NONE;
 	duel.timing.countdown_ticks = DUEL_COUNTDOWN_SECONDS * TICKS_PER_SECOND;
@@ -582,11 +601,17 @@ static boolean duel_initialize_for_new_map(
 	return duel.slayer.initialize_for_new_map ? duel.slayer.initialize_for_new_map() : TRUE;
 }
 
+static void duel_log_lines(void);
+
 static void duel_update(
 	void)
 {
 	if (duel_host() && game_engine_in_play())
 		duel_host_update();
+	else if (duel.state_taken && game_engine_in_play())
+		duel_rules_advance(&duel.rules);
+	if (duel.hud_log && game_engine_in_play())
+		duel_log_lines();
 	if (duel.slayer.update)
 		duel.slayer.update();
 }
@@ -717,19 +742,134 @@ static wchar_t const *duel_ordinal(
 	return L"TH";
 }
 
+/* a player's two lines: what is on, then the detail (empty for none); FALSE
+when there is nothing to say */
+static boolean duel_lines(
+	long slot,
+	wchar_t first[DUEL_LINE_SIZE],
+	wchar_t second[DUEL_LINE_SIZE])
+{
+	struct duel_rules const *rules = &duel.rules;
+	short side = duel_rules_fighter_side(rules, slot);
+	short place = duel_rules_waiting_place(rules, slot);
+	wchar_t name[16];
+	wchar_t other[16];
+
+	first[0] = 0;
+	second[0] = 0;
+	first[DUEL_LINE_SIZE - 1] = 0;
+	second[DUEL_LINE_SIZE - 1] = 0;
+	/* (a client before the host's first word of the rounds) */
+	if (!duel_host() && !duel.state_taken)
+		return FALSE;
+	if (rules->phase == DUEL_RULES_PHASE_ROUND_OVER)
+	{
+		struct duel_rules_event const *end = &duel.last_end;
+
+		duel_name(end->winner, name, NUMBEROF(name));
+		if (end->cause == DUEL_RULES_CAUSE_TIME_UP)
+		{
+			usnprintf(first, DUEL_LINE_SIZE - 1, L"TIME UP");
+			if (end->tie)
+				usnprintf(second, DUEL_LINE_SIZE - 1, L"A TIE: %s STAYS ON", name);
+			else
+				usnprintf(second, DUEL_LINE_SIZE - 1, L"%s WAS HEALTHIER", name);
+		}
+		else if (end->winner != NONE)
+		{
+			usnprintf(first, DUEL_LINE_SIZE - 1, L"%s WINS THE ROUND", name);
+			usnprintf(second, DUEL_LINE_SIZE - 1, L"%ld - %ld", duel_score(end->winner), duel_score(end->loser));
+		}
+		else
+		{
+			usnprintf(first, DUEL_LINE_SIZE - 1, L"NO POINT");
+			usnprintf(second, DUEL_LINE_SIZE - 1, L"%s", end->cause == DUEL_RULES_CAUSE_BOTH_DIED ?
+				L"BOTH FIGHTERS DOWN" : end->cause == DUEL_RULES_CAUSE_LEFT ? L"A FIGHTER LEFT" :
+				L"A FIGHTER NEVER SPAWNED");
+		}
+		return TRUE;
+	}
+	if (rules->phase == DUEL_RULES_PHASE_WAITING)
+	{
+		usnprintf(first, DUEL_LINE_SIZE - 1, L"WAITING FOR AN OPPONENT");
+		return TRUE;
+	}
+	if (side != NONE)
+	{
+		long seconds;
+
+		if (rules->phase == DUEL_RULES_PHASE_COUNTDOWN)
+		{
+			seconds = (duel.timing.countdown_ticks - rules->phase_ticks + TICKS_PER_SECOND - 1) / TICKS_PER_SECOND;
+			usnprintf(first, DUEL_LINE_SIZE - 1, L"DUEL  ROUND %ld  -  FIGHT IN %ld", rules->round, MAX(seconds, 1L));
+		}
+		else
+		{
+			seconds = (duel.timing.fight_ticks - (rules->clock_started ? rules->clock_ticks : 0)) / TICKS_PER_SECOND;
+			usnprintf(first, DUEL_LINE_SIZE - 1, L"DUEL  ROUND %ld   %ld", rules->round, MAX(seconds, 0L));
+		}
+		duel_name(rules->fighter[1 - side], name, NUMBEROF(name));
+		usnprintf(second, DUEL_LINE_SIZE - 1, L"VS %s", name);
+		return TRUE;
+	}
+	if (place == 0)
+		usnprintf(first, DUEL_LINE_SIZE - 1, L"YOU FIGHT NEXT");
+	else if (place != NONE)
+		usnprintf(first, DUEL_LINE_SIZE - 1, L"%ld%s IN LINE", (long)place + 1, duel_ordinal((long)place + 1));
+	else
+		return FALSE;
+	duel_name(rules->fighter[0], name, NUMBEROF(name));
+	duel_name(rules->fighter[1], other, NUMBEROF(other));
+	/* (the game's own bottom line says WATCHING, dead_spectate.c) */
+	usnprintf(second, DUEL_LINE_SIZE - 1, L"%s VS %s", name, other);
+	return TRUE;
+}
+
+/* (HALO_DUEL_HUD_LOG) every player's lines, as they change: every machine
+says the same of each */
+static void duel_log_lines(
+	void)
+{
+	struct data_iterator iterator;
+
+	data_iterator_new(&iterator, player_data);
+	while (data_iterator_next(&iterator) != NULL)
+	{
+		long slot = duel_slot(iterator.datum_index);
+		wchar_t lines[2][DUEL_LINE_SIZE];
+		char text[2][DUEL_LINE_SIZE];
+		unsigned long sum = 5381;
+		short line;
+		short index;
+
+		if (slot < 0 || slot >= DUEL_RULES_MAXIMUM_SLOTS)
+			continue;
+		duel_lines(slot, lines[0], lines[1]);
+		for (line = 0; line < 2; line++)
+		{
+			for (index = 0; index < DUEL_LINE_SIZE - 1 && lines[line][index]; index++)
+			{
+				text[line][index] = lines[line][index] < 127 ? (char)lines[line][index] : '?';
+				sum = (sum * 33 + (unsigned long)lines[line][index]) & 0xFFFFFFFFUL;
+			}
+			text[line][index] = 0;
+			sum = (sum * 33 + 1) & 0xFFFFFFFFUL;
+		}
+		if (sum == duel.hud_logged[slot])
+			continue;
+		duel.hud_logged[slot] = sum;
+		platform_log("duel hud: tick %ld player %ld reads \"%s\" / \"%s\"", game_time_get(), slot, text[0], text[1]);
+	}
+}
+
 void duel_draw(
 	short local_player_index)
 {
 	long player_index = local_player_get_player_index(local_player_index);
-	long slot = duel_slot(player_index);
-	short side;
-	short place;
-	wchar_t text[96];
-	wchar_t name[16];
-	wchar_t other[16];
+	wchar_t first[DUEL_LINE_SIZE];
+	wchar_t second[DUEL_LINE_SIZE];
 	real_argb_color gold;
 	real_argb_color white;
-	struct duel_rules const *rules = &duel.rules;
 
 	/* (the Reclaimer's: gold, then white) */
 	gold.alpha = 1.0f;
@@ -740,81 +880,93 @@ void duel_draw(
 	white.red = 1.0f;
 	white.green = 1.0f;
 	white.blue = 1.0f;
-	/* (the host's local players: a client has none of the rules yet) */
-	if (!duel_host() || player_index == NONE || !game_engine_in_play())
-		return;
-	side = duel_rules_fighter_side(rules, slot);
-	place = duel_rules_waiting_place(rules, slot);
-	if (rules->phase == DUEL_RULES_PHASE_ROUND_OVER)
+	if (!duel_active() || player_index == NONE || !game_engine_in_play() ||
+		!duel_lines(duel_slot(player_index), first, second))
 	{
-		struct duel_rules_event const *end = &duel.last_end;
+		return;
+	}
+	duel_text(0, first, NUMBEROF(first), &gold);
+	if (second[0])
+		duel_text(1, second, NUMBEROF(second), &white);
+}
 
-		duel_name(end->winner, name, NUMBEROF(name));
-		if (end->cause == DUEL_RULES_CAUSE_TIME_UP)
-		{
-			usnprintf(text, NUMBEROF(text) - 1, L"TIME UP");
-			duel_text(0, text, NUMBEROF(text), &gold);
-			if (end->tie)
-				usnprintf(text, NUMBEROF(text) - 1, L"A TIE: %s STAYS ON", name);
-			else
-				usnprintf(text, NUMBEROF(text) - 1, L"%s WAS HEALTHIER", name);
-			duel_text(1, text, NUMBEROF(text), &white);
-		}
-		else if (end->winner != NONE)
-		{
-			usnprintf(text, NUMBEROF(text) - 1, L"%s WINS THE ROUND", name);
-			duel_text(0, text, NUMBEROF(text), &gold);
-			usnprintf(text, NUMBEROF(text) - 1, L"%ld - %ld", duel_score(end->winner), duel_score(end->loser));
-			duel_text(1, text, NUMBEROF(text), &white);
-		}
-		else
-		{
-			usnprintf(text, NUMBEROF(text) - 1, L"NO POINT");
-			duel_text(0, text, NUMBEROF(text), &gold);
-			usnprintf(text, NUMBEROF(text) - 1, L"%s", end->cause == DUEL_RULES_CAUSE_BOTH_DIED ? L"BOTH FIGHTERS DOWN" :
-				end->cause == DUEL_RULES_CAUSE_LEFT ? L"A FIGHTER LEFT" : L"A FIGHTER NEVER SPAWNED");
-			duel_text(1, text, NUMBEROF(text), &white);
-		}
-		return;
-	}
-	if (rules->phase == DUEL_RULES_PHASE_WAITING)
-	{
-		usnprintf(text, NUMBEROF(text) - 1, L"WAITING FOR AN OPPONENT");
-		duel_text(0, text, NUMBEROF(text), &gold);
-		return;
-	}
-	if (side != NONE)
-	{
-		long seconds;
+/* ---- the network state: Slayer's (its size first), then the rounds and the
+line, then their clock (last: duel_network_state_clock_size) */
 
-		if (rules->phase == DUEL_RULES_PHASE_COUNTDOWN)
-		{
-			seconds = (duel.timing.countdown_ticks - rules->phase_ticks + TICKS_PER_SECOND - 1) / TICKS_PER_SECOND;
-			usnprintf(text, NUMBEROF(text) - 1, L"DUEL  ROUND %ld  -  FIGHT IN %ld", rules->round, MAX(seconds, 1L));
-		}
-		else
-		{
-			seconds = (duel.timing.fight_ticks - (rules->clock_started ? rules->clock_ticks : 0)) / TICKS_PER_SECOND;
-			usnprintf(text, NUMBEROF(text) - 1, L"DUEL  ROUND %ld   %ld", rules->round, MAX(seconds, 0L));
-		}
-		duel_text(0, text, NUMBEROF(text), &gold);
-		duel_name(rules->fighter[1 - side], name, NUMBEROF(name));
-		usnprintf(text, NUMBEROF(text) - 1, L"VS %s", name);
-		duel_text(1, text, NUMBEROF(text), &white);
-		return;
+long duel_write_network_state(
+	byte *buffer,
+	long size)
+{
+	long slayer_size;
+	long rules_size;
+	long clock_size;
+
+	duel.clock_bytes = 0;
+	if (size < (long)sizeof(long))
+		return 0;
+	slayer_size = game_engine_slayer_write_network_state(buffer + sizeof(long), size - (long)sizeof(long));
+	if (slayer_size <= 0)
+		return 0;
+	csmemcpy(buffer, &slayer_size, sizeof(slayer_size));
+	buffer += sizeof(long) + slayer_size;
+	size -= (long)sizeof(long) + slayer_size;
+	rules_size = duel_rules_write(&duel.rules, &duel.last_end, buffer, size);
+	if (!rules_size)
+		return 0;
+	clock_size = duel_rules_write_clock(&duel.rules, buffer + rules_size, size - rules_size);
+	if (!clock_size)
+		return 0;
+	duel.clock_bytes = clock_size;
+	return (long)sizeof(long) + slayer_size + rules_size + clock_size;
+}
+
+long duel_network_state_clock_size(
+	void)
+{
+	return duel_active() ? duel.clock_bytes : 0;
+}
+
+boolean duel_read_network_state(
+	byte const *buffer,
+	long size,
+	boolean first)
+{
+	struct duel_rules rules;
+	struct duel_rules_event end;
+	long slayer_size;
+	long read;
+	byte const *cursor;
+	byte const *last = buffer + size;
+	boolean news;
+
+	if (!network_game_distributed_client() || size < (long)sizeof(long))
+		return FALSE;
+	csmemcpy(&slayer_size, buffer, sizeof(slayer_size));
+	if (slayer_size < 0 || slayer_size > size - (long)sizeof(long))
+		return FALSE;
+	cursor = buffer + sizeof(long) + slayer_size;
+	read = duel_rules_read(cursor, (long)(last - cursor), &rules, &end);
+	if (read == NONE)
+		return FALSE;
+	cursor += read;
+	read = duel_rules_read_clock(cursor, (long)(last - cursor), &rules);
+	if (read == NONE || cursor + read != last)
+		return FALSE;
+	if (!game_engine_slayer_read_network_state(buffer + sizeof(long), slayer_size, first))
+		return FALSE;
+	news = !duel.state_taken || duel.rules.phase != rules.phase || duel.rules.round != rules.round;
+	/* (the host's counts were its own when it sent this, half a round trip
+	ago) */
+	duel_rules_take(&duel.rules, &rules, (long)(distributed_own_round_trip_ticks() / 2.0f + 0.5f),
+		DUEL_CLOCK_SLACK_TICKS);
+	duel.last_end = end;
+	duel.state_taken = TRUE;
+	if (news)
+	{
+		platform_log("duel: the host's round %ld, phase %d: player %ld vs player %ld, %d in line", rules.round,
+			(int)rules.phase, rules.fighter[0], rules.fighter[1], (int)rules.line_count);
 	}
-	if (place == 0)
-		usnprintf(text, NUMBEROF(text) - 1, L"YOU FIGHT NEXT");
-	else if (place != NONE)
-		usnprintf(text, NUMBEROF(text) - 1, L"%ld%s IN LINE", (long)place + 1, duel_ordinal((long)place + 1));
-	else
-		return;
-	duel_text(0, text, NUMBEROF(text), &gold);
-	duel_name(rules->fighter[0], name, NUMBEROF(name));
-	duel_name(rules->fighter[1], other, NUMBEROF(other));
-	/* (the game's own bottom line says WATCHING, dead_spectate.c) */
-	usnprintf(text, NUMBEROF(text) - 1, L"%s VS %s", name, other);
-	duel_text(1, text, NUMBEROF(text), &white);
+	return TRUE;
 }
 
 struct game_engine *duel_engine_get(

@@ -3,7 +3,8 @@ ROYALE_VEHICLES.C
 
 Glassed's vehicles, a lane of their own (royale.h): in every Glassed game
 whose gametype has them (its option glassed_left_out without its vehicles'
-flag, the default and the byte older gametypes hold), never in a Royale game or another of goat's.
+flag, the default and the byte older gametypes hold), never in any other
+game.
 The island file's [[vehicle]] tables are the spots they may stand on, each
 with the kinds it may hold (royale_config.c).
 
@@ -66,6 +67,9 @@ refused with one line and the gametype decides).
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+
+/* (network_test.c) the run is a network test's */
+boolean network_test_hooks(void);
 
 void platform_log(char const *format, ...);
 
@@ -730,7 +734,7 @@ static void royale_vehicles_burnt_color(
 	color->blue *= ROYALE_VEHICLES_BURNT_BLUE;
 }
 
-/* each vehicle watched: its line each match second, and at once when its
+/* each vehicle watched: its line each match second in a network test, and at once when its
 dead bit, its riders or its side of the front changes; gone once */
 static void royale_vehicles_watch(
 	boolean second_line)
@@ -872,7 +876,7 @@ void royale_vehicles_tick(
 	}
 	if (phase != ROYALE_PHASE_LOBBY)
 	{
-		royale_vehicles_watch(second != royale_vehicles.last_second);
+		royale_vehicles_watch(second != royale_vehicles.last_second && network_test_hooks());
 		royale_vehicles.last_second = second;
 	}
 	if (!royale_vehicles.counted && second >= ROYALE_VEHICLES_COUNT_SECOND)

@@ -5,7 +5,8 @@ The real Duel rules (port/linux/game/duel_rules.c): one life a round,
 winner stays on, the loser to the back of the line; every point named by
 the step alone (a double death none, time up one, a death outside the
 fight none); a fighter who leaves voids the round; the fight's clock from
-both fighters' units; the pair of starts nearest a band.
+both fighters' units; the pair of starts nearest a band; what the host sends
+a client, read whole or refused, and the client's own counts.
 test_duel_rules.py takes the code (under_test.inc).
 */
 
@@ -416,8 +417,7 @@ int main(int argc, char **argv)
 	{
 		struct duel_rules_event event;
 
-		/* (the rule as it stands, a choice still open: a death in FIGHT
-		before the clock starts scores for the other fighter, though the
+		/* (a death in FIGHT before the clock starts scores for the other fighter, though the
 		other has no unit yet) */
 		start();
 		duel_rules_join(&rules, A);
@@ -470,6 +470,118 @@ int main(int argc, char **argv)
 		CHECK((a == 0 && b == 1) || (a == 1 && b == 0), "the nearest to the band: %d and %d", a, b);
 		CHECK(!duel_rules_pick_starts(spread, 1, 18.0f, 40.0f, 7, 1, &a, &b) && a == NONE && b == NONE,
 			"one start: none");
+	}
+	else CASE("wire")
+	{
+		struct duel_rules had;
+		struct duel_rules_event end;
+		struct duel_rules_event end_had;
+		byte buffer[DUEL_RULES_WRITE_SIZE + DUEL_RULES_CLOCK_SIZE];
+		long size;
+		long clock;
+		short place;
+		long slot;
+
+		start();
+		for (slot = 0; slot < DUEL_RULES_MAXIMUM_SLOTS; slot++)
+			duel_rules_join(&rules, slot);
+		to_fight();
+		rules.round = 70000;
+		step(TRUE, TRUE, 1.0f, 1.0f);
+		memset(&end, 0, sizeof(end));
+		end.cause = DUEL_RULES_CAUSE_TIME_UP;
+		end.tie = TRUE;
+		end.winner = 127;
+		end.loser = NONE;
+		size = duel_rules_write(&rules, &end, buffer, sizeof(buffer));
+		CHECK(size == 13 + 126 && size <= DUEL_RULES_WRITE_SIZE, "a full game's line takes %ld", size);
+		CHECK(!duel_rules_write(&rules, &end, buffer, size - 1), "written past its room");
+		clock = duel_rules_write_clock(&rules, buffer + size, DUEL_RULES_CLOCK_SIZE);
+		CHECK(clock == DUEL_RULES_CLOCK_SIZE && !duel_rules_write_clock(&rules, buffer + size, 3), "the clock takes %ld", clock);
+		CHECK(duel_rules_read(buffer, size, &had, &end_had) == size, "what was written is refused");
+		CHECK(duel_rules_read_clock(buffer + size, clock, &had) == clock, "the clock is refused");
+		CHECK(had.phase == rules.phase && had.clock_started && had.round == 70000 && had.fighter[0] == rules.fighter[0] &&
+			had.fighter[1] == rules.fighter[1] && had.phase_ticks == rules.phase_ticks &&
+			had.clock_ticks == rules.clock_ticks, "the round read: phase %d round %ld, %ld vs %ld, ticks %ld and %ld",
+			had.phase, had.round, had.fighter[0], had.fighter[1], had.phase_ticks, had.clock_ticks);
+		CHECK(end_had.cause == end.cause && end_had.tie && end_had.winner == 127 && end_had.loser == NONE,
+			"the last round's end read: cause %d winner %ld loser %ld", end_had.cause, end_had.winner, end_had.loser);
+		CHECK(had.line_count == rules.line_count, "a line of %d read", had.line_count);
+		for (place = 0; place < rules.line_count; place++)
+			CHECK(had.line[place] == rules.line[place], "place %d read as %ld", place, had.line[place]);
+	}
+	else CASE("wire-refused")
+	{
+		/* (A fights B, C and D wait: each byte that no host sends) */
+		static struct { int at; byte value; char const *what; } const bad[] = {
+			{ 0, 4, "a phase past the last" }, { 1, 2, "a clock neither on nor off" }, { 5, 0x80, "a round below 0" },
+			{ 6, 128, "a fighter past the slots" }, { 7, A, "one player both fighters" }, { 8, 6, "a cause past the last" },
+			{ 9, 2, "a tie neither on nor off" }, { 10, 200, "a winner past the slots" }, { 11, 128, "a loser past the slots" },
+			{ 12, 3, "a line longer than the bytes" }, { 12, 129, "a line past the slots" }, { 13, 0xFF, "nobody in the line" },
+			{ 13, 128, "one past the slots in the line" }, { 13, A, "a fighter in the line" }, { 14, C, "one in the line twice" } };
+		struct duel_rules had;
+		struct duel_rules_event end;
+		byte good[32];
+		byte buffer[32];
+		long size;
+		unsigned index;
+
+		start();
+		duel_rules_join(&rules, A);
+		duel_rules_join(&rules, B);
+		duel_rules_join(&rules, C);
+		duel_rules_join(&rules, D);
+		end = until(DUEL_RULES_EVENT_COUNTDOWN, 10);
+		size = duel_rules_write(&rules, &end, good, sizeof(good));
+		CHECK(size == 15 && duel_rules_read(good, size, &had, &end) == size, "a good state refused (%ld)", size);
+		for (index = 0; index < (unsigned)size; index++)
+			CHECK(duel_rules_read(good, index, &had, &end) == NONE, "read from %u of its bytes", index);
+		for (index = 0; index < sizeof(bad) / sizeof(bad[0]); index++)
+		{
+			memcpy(buffer, good, sizeof(good));
+			buffer[bad[index].at] = bad[index].value;
+			CHECK(duel_rules_read(buffer, size, &had, &end) == NONE, "read: %s", bad[index].what);
+		}
+	}
+	else CASE("client-clock")
+	{
+		struct duel_rules local;
+		struct duel_rules host;
+
+		start();
+		duel_rules_join(&rules, A);
+		duel_rules_join(&rules, B);
+		to_fight();
+		host = rules;
+		duel_rules_reset(&local);
+		/* (a phase new to it: the host's counts and the trip) */
+		duel_rules_take(&local, &host, 2, 7);
+		CHECK(local.phase == DUEL_RULES_PHASE_FIGHT && local.fighter[1] == host.fighter[1] &&
+			local.clock_ticks == host.clock_ticks + 2, "a new phase: the clock %ld", local.clock_ticks);
+		duel_rules_advance(&local);
+		duel_rules_advance(&local);
+		CHECK(local.clock_ticks == host.clock_ticks + 4 && local.phase_ticks == host.phase_ticks + 4, "two ticks on: %ld and %ld",
+			local.clock_ticks, local.phase_ticks);
+		/* (near the host's: its own count runs on) */
+		duel_rules_take(&local, &host, 2, 7);
+		CHECK(local.clock_ticks == host.clock_ticks + 4, "near the host's, put to %ld", local.clock_ticks);
+		/* (far off: put right) */
+		host.clock_ticks += 100;
+		host.phase_ticks += 100;
+		duel_rules_take(&local, &host, 2, 7);
+		CHECK(local.clock_ticks == host.clock_ticks + 2 && local.phase_ticks == host.phase_ticks + 2, "far off, left at %ld",
+			local.clock_ticks);
+		/* (the fight's clock stands until both have a unit) */
+		host.clock_started = FALSE;
+		host.clock_ticks = 0;
+		duel_rules_take(&local, &host, 2, 7);
+		duel_rules_advance(&local);
+		CHECK(local.clock_ticks == 0, "a clock not started counts: %ld", local.clock_ticks);
+		/* (the next round's, the same phase: the host's) */
+		host.round++;
+		host.phase_ticks = local.phase_ticks + 5;
+		duel_rules_take(&local, &host, 0, 7);
+		CHECK(local.phase_ticks == host.phase_ticks, "a new round keeps the last one's count");
 	}
 	else
 		return 2;

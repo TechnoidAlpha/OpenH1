@@ -6,7 +6,8 @@ Royale's rules as a state machine of plain data (royale_rules.h):
 - LOBBY: players gather for settings->lobby_ticks (with settings->draws,
   Glassed's, counted from the first one in); then the squads are drawn
   (the slots in the game shuffled with the game's seed, paired in order: a
-  last odd one plays alone; with settings->squad_size 1, each one) and
+  last odd one plays alone; with settings->squad_size 1, each one, unless
+  they are more than there are squads) and
   INSERTION begins with everyone IN_PELICAN (ALIVE at once without an
   insertion lane).
 - INSERTION: the insertion lane moves slots to FALLING and ALIVE; PLAY once
@@ -335,7 +336,13 @@ void royale_rules_leave(
 	royale_rules_gulag_proc gulag)
 {
 	(void)gulag;
-	if (!royale_rules_valid_slot(slot) || royale_rules_out(rules->slots[slot].state))
+	if (!royale_rules_valid_slot(slot))
+		return;
+	/* (with draws, Glassed's: one out watching who leaves is nobody's to call
+	back) */
+	if (settings->draws && rules->slots[slot].state == ROYALE_RULES_SPECTATING)
+		rules->slots[slot].state = ROYALE_RULES_ELIMINATED;
+	if (royale_rules_out(rules->slots[slot].state))
 		return;
 	if (rules->phase == ROYALE_RULES_PHASE_LOBBY)
 	{
@@ -457,9 +464,8 @@ void royale_rules_set_state(
 }
 
 /* the squads drawn: the slots in the game shuffled (a xorshift of the
-seed), paired in order (or each alone: Glassed's solos). With squads of
-one the squads' limit, ROYALE_RULES_MAXIMUM_SQUADS, caps the players who
-play: those past it are out at the draw */
+seed), paired in order (or each alone: Glassed's solos, unless they are
+more than ROYALE_RULES_MAXIMUM_SQUADS, who are paired too) */
 static void royale_rules_draw_squads(
 	struct royale_rules *rules,
 	struct royale_rules_settings const *settings,
@@ -470,13 +476,15 @@ static void royale_rules_draw_squads(
 	long slot;
 	long index;
 	unsigned long state = seed ? seed : 0x9E3779B9UL;
-	long size = settings->squad_size == 1 ? 1 : ROYALE_RULES_SQUAD_SIZE;
+	long size;
 
 	for (slot = 0; slot < ROYALE_RULES_MAXIMUM_SLOTS; slot++)
 	{
 		if (rules->slots[slot].state != ROYALE_RULES_NONE)
 			order[count++] = (byte)slot;
 	}
+	/* (more solos than there are squads play in twos: nobody is left out) */
+	size = settings->squad_size == 1 && count <= ROYALE_RULES_MAXIMUM_SQUADS ? 1 : ROYALE_RULES_SQUAD_SIZE;
 	for (index = count - 1; index > 0; index--)
 	{
 		long other;
@@ -491,14 +499,11 @@ static void royale_rules_draw_squads(
 		order[other] = swap;
 	}
 	rules->squad_count = 0;
-	for (index = 0; index < count && index / size < ROYALE_RULES_MAXIMUM_SQUADS; index++)
+	for (index = 0; index < count; index++)
 	{
 		rules->slots[order[index]].squad = (byte)(index / size);
 		rules->squad_count = (byte)(index / size + 1);
 	}
-	/* (past the squads' count: no squad, out) */
-	for (; index < count; index++)
-		rules->slots[order[index]].state = ROYALE_RULES_ELIMINATED;
 }
 
 /* (with draws, Glassed's) a slot joined in the lobby */

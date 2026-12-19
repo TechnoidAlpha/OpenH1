@@ -35,6 +35,9 @@ def problems(files):
         if any(re.search(rf"void royale_{lane}_start\(\s*struct royale_map_config", text) for text in own) and \
                 not any(re.search(rf"void royale_{lane}_reset\(\s*void\)\s*\{{", text) for text in own):
             found.append(f"the {lane} lane has no reset of its own")
+    for part in ("glassed_ai", "glassed_screen", "glassed_map"):
+        if f"\t{part}_reset();" not in reset:
+            found.append(f"royale_reset does not reset {part}")
     engine = files["game_engine.c"]
     for name in ("game_engine_initialize_for_new_map", "game_engine_dispose_from_old_map"):
         if "royale_reset();" not in function(engine, name):
@@ -59,6 +62,9 @@ def test_nothing_leaks():
 # a fault, and the file it is in: each must be seen
 NEGATIVE_CONTROLS = {
     "beam-not-reset": ("royale.c", "\troyale_beam_reset();\n", ""),
+    "glassed-ai-not-reset": ("royale.c", "\tglassed_ai_reset();\n", ""),
+    "glassed-screen-not-reset": ("royale.c", "\tglassed_screen_reset();\n", ""),
+    "glassed-map-not-reset": ("royale.c", "\tglassed_map_reset();\n", ""),
     "no-reset-at-end": ("game_engine.c", "\troyale_map_restore();\n\troyale_reset();\n", "\troyale_map_restore();\n"),
     "beam-render-ungated": ("royale_beam.c", "\tif (!royale_active())\n\t\treturn;\n\troyale_beam_render_fire();",
                             "\troyale_beam_render_fire();"),

@@ -1037,12 +1037,12 @@ static void royale_hud_draw_beam(
 	}
 	if (closed)
 	{
-		rectangle2d closed = bounds;
+		rectangle2d row = bounds;
 
-		closed.y0 = top_y;
-		closed.y1 = (short)(top_y + line);
+		row.y0 = top_y;
+		row.y1 = (short)(top_y + line);
 		label = royale_hud_flash_color(royale_hud_timer_colors(TRUE), TRUE, 0);
-		royale_hud_text(&closed, 2, L"THE GULAG IS CLOSED", &label);
+		royale_hud_text(&row, 2, L"THE GULAG IS CLOSED", &label);
 	}
 
 	/* the warning: flashing as the HUD's alarms do, the way to safety as a

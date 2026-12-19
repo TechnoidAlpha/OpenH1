@@ -70,8 +70,9 @@ struct royale_rules_settings
 	/* (Glassed's) no downs: a lethal hit kills, as it does a slot with no
 	squadmate standing */
 	boolean no_downs;
-	/* (Glassed's) a squad's slots at the draw: 1 plays solos; any other
-	value ROYALE_RULES_SQUAD_SIZE */
+	/* (Glassed's) a squad's slots at the draw: 1 plays solos, up to
+	ROYALE_RULES_MAXIMUM_SQUADS players (more play in twos); any other value
+	ROYALE_RULES_SQUAD_SIZE */
 	short squad_size;
 	/* (Glassed's) the squads out on the same tick share their place, and
 	those that leave none alive share the round: a draw, no winner (the

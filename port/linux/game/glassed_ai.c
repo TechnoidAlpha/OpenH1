@@ -180,6 +180,9 @@ they are.
 #include <stdio.h>
 #include <string.h>
 
+/* (network_test.c) the run is a network test's */
+boolean network_test_hooks(void);
+
 void platform_log(char const *format, ...);
 /* port/linux/game/network_damage.c's */
 void network_damage_deal_as_report(struct damage_data *damage, long object_index);
@@ -1074,7 +1077,7 @@ static void glassed_ai_find(
 	}
 }
 
-/* each match second, every machine: each followed unit while it lives, and
+/* (a network test's) each match second, every machine: each followed unit while it lives, and
 on the second its death or its loss shows, once (an object's index is the
 same on every machine, so two machines' lines can be set side by side) */
 static void glassed_ai_units_second(
@@ -2464,8 +2467,8 @@ static void glassed_ai_boss_test_second(
 
 /* the gametype's Covenant, each tick from the drop: the host draws and
 places the squads and tells each unit's death and each player's; every
-machine (a client finding the units as they reach it) logs each unit each
-second and counts them at second 60 and at RESULTS */
+machine (a client finding the units as they reach it) counts them at second
+60 and at RESULTS, and in a network test logs each unit each second */
 static void glassed_ai_covenant_tick(
 	void)
 {
@@ -2498,7 +2501,8 @@ static void glassed_ai_covenant_tick(
 		glassed_ai_find();
 	if (second != glassed_ai.last_second)
 	{
-		glassed_ai_units_second(second);
+		if (network_test_hooks())
+			glassed_ai_units_second(second);
 		if (!network_game_distributed_client() && glassed_ai.placed)
 			glassed_ai_hits();
 		if (!network_game_distributed_client() && glassed_ai.marines_placed)

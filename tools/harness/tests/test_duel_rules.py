@@ -3,7 +3,8 @@ the back; the challenger who wins becomes the champion; two players fight every 
 step alone (time up gives exactly one, to the healthier or on a tie the champion; a double death on one tick none; a
 death outside the fight none); a fighter who leaves voids the round; a waiting player who leaves keeps the line in
 order and a new one goes to the back; the fight's clock runs from both fighters' units, and no unit in time voids the
-round; a dead fighter does not spawn again before the step; the pair of starts nearest the band."""
+round; a dead fighter does not spawn again before the step; the pair of starts nearest the band; what the host
+sends a client (read whole, or refused) and the client's own counts, put right when they are far off."""
 
 import re
 import sys
@@ -15,15 +16,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, function, mutated, read, run  # noqa: E402
 
 CASES = ["winner-stays", "challenger-wins", "two-players", "time-up", "time-up-one-point", "both-die", "leave-fighter",
-         "leave-waiting", "join", "outside-fight", "late-spawn", "spawn-rule", "early-death", "start-pair"]
+         "leave-waiting", "join", "outside-fight", "late-spawn", "spawn-rule", "early-death", "start-pair", "wire", "wire-refused",
+         "client-clock"]
 
 # the interface the cases call, and the helpers it calls
 FUNCTIONS = ["duel_rules_reset", "duel_rules_join", "duel_rules_leave", "duel_rules_died", "duel_rules_step",
              "duel_rules_waiting_place", "duel_rules_fighter_side", "duel_rules_fighter_may_spawn",
-             "duel_rules_pick_starts"]
+             "duel_rules_pick_starts", "duel_rules_write", "duel_rules_read", "duel_rules_write_clock",
+             "duel_rules_read_clock", "duel_rules_take", "duel_rules_advance"]
 HELPERS = ["duel_rules_valid_slot", "duel_rules_line_remove", "duel_rules_line_append", "duel_rules_line_take",
            "duel_rules_event_clear", "duel_rules_enter", "duel_rules_next_round", "duel_rules_round_over",
-           "duel_rules_root"]
+           "duel_rules_root", "duel_rules_slot_byte", "duel_rules_byte_slot", "duel_rules_put_word",
+           "duel_rules_corrected"]
 
 # a fault in each rule, the case that must catch it, and the message of the check it must fail at
 NEGATIVE_CONTROLS = {
@@ -113,6 +117,24 @@ NEGATIVE_CONTROLS = {
                          "a death before the clock scores for the other"),
     # the band ignored: the first two starts
     "band-ignored": (("if (gap == best_gap && tie++ == pick)", "if (TRUE)"), "start-pair", "apart"),
+    # (what the host sends) the round cut to a byte
+    "round-cut": (("((unsigned long)buffer[4] << 16) |", "0 |"), "wire", "the round read"),
+    # the line written without its room checked
+    "line-unbounded": (("if (size < 13 + rules->line_count)", "if (size < 13)"), "wire", "written past its room"),
+    # a player taken twice
+    "twice-read": (("slot == NONE || seen[slot])", "slot == NONE)"), "wire-refused", "a fighter in the line"),
+    # a slot past the players' taken
+    "slot-unchecked": (("return value == 0xFF || value < DUEL_RULES_MAXIMUM_SLOTS;", "return TRUE;"), "wire-refused",
+                       "a winner past the slots"),
+    # (a client) its seconds jump to the host's with every state
+    "always-snaps": (("return local < host - slack || local > host + slack ? host : local;", "return host;"),
+                     "client-clock", "near the host's"),
+    # (a client) never put right
+    "never-put-right": (("return local < host - slack || local > host + slack ? host : local;", "return local;"),
+                        "client-clock", "far off"),
+    # (a client) the fight's clock counting before it starts
+    "clock-before-start": (("\tif (rules->clock_started)\n\t\trules->clock_ticks++;", "\trules->clock_ticks++;"), "client-clock",
+                           "a clock not started counts"),
 }
 
 

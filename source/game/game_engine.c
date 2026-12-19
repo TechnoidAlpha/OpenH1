@@ -10996,7 +10996,7 @@ static void game_engine_update_item_spawn(
 	long equipment_index;
 
 	/* port: Royale has no stock netgame items: the loot lane's are its own
-	(port/linux/game/royale.c); nor has Duel, for now (duel.c) */
+	(port/linux/game/royale.c); nor has Duel (duel.c) */
 	if (royale_active() || duel_active())
 		return;
 
@@ -11771,6 +11771,7 @@ long game_engine_write_network_state(
 	/* port: (Infection's own state: infection.c) */
 	case game_engine_slayer: written = infection_enabled() ? infection_write_network_state(buffer, size) :
 		royale_active() ? royale_write_network_state(buffer, size) :
+		duel_active() ? duel_write_network_state(buffer, size) :
 		game_engine_slayer_write_network_state(buffer, size); break;
 	case game_engine_oddball: written = game_engine_oddball_write_network_state(buffer, size); break;
 	case game_engine_king: written = game_engine_king_write_network_state(buffer, size); break;
@@ -11781,13 +11782,14 @@ long game_engine_write_network_state(
 }
 
 /* the distributed netcode: the bytes at the end of the state last written
-that are a clock every machine advances itself (Royale's): left out of the
+that are a clock every machine advances itself (Royale's, Duel's): left out of the
 host's check for a change, and sent anyway now and then; 0 for none */
 long game_engine_network_state_clock_size(
 	void)
 {
-	return game_engine && game_engine_get_type() == game_engine_slayer && !infection_enabled() && royale_active() ?
-		royale_network_state_clock_size() : 0;
+	if (!game_engine || game_engine_get_type() != game_engine_slayer || infection_enabled())
+		return 0;
+	return royale_active() ? royale_network_state_clock_size() : duel_network_state_clock_size();
 }
 
 /* a client: the host's */
@@ -11810,6 +11812,7 @@ void game_engine_read_network_state(
 	case game_engine_ctf: read = game_engine_ctf_read_network_state(buffer, size, first); break;
 	case game_engine_slayer: read = infection_enabled() ? infection_read_network_state(buffer, size, first) :
 		royale_active() ? royale_read_network_state(buffer, size, first) :
+		duel_active() ? duel_read_network_state(buffer, size, first) :
 		game_engine_slayer_read_network_state(buffer, size, first); break;
 	case game_engine_oddball: read = game_engine_oddball_read_network_state(buffer, size, first); break;
 	case game_engine_king: read = game_engine_king_read_network_state(buffer, size, first); break;

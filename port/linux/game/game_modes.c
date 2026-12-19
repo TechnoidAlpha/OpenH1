@@ -460,7 +460,7 @@ short game_modes_variant_mode(
 	/* (as Royale's, by its own setting) */
 	case _game_mode_glassed:
 		return !variant->universal_variant.teams && royale_glassed_allowed() ? _game_mode_glassed : _game_mode_none;
-	/* (as Royale's, by its own setting; free for all only, for now) */
+	/* (as Royale's, by its own setting; free for all only) */
 	case _game_mode_duel:
 		return !variant->universal_variant.teams && duel_allowed() ? _game_mode_duel : _game_mode_none;
 	}

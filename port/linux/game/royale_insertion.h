@@ -76,7 +76,7 @@ enum
 enum royale_insertion_ride_reason
 {
 	ROYALE_INSERTION_RIDE_GULAG = 0, /* the gulag's winner */
-	ROYALE_INSERTION_RIDE_BEACON, /* a squadmate called back (so far only a test's, royale.c) */
+	ROYALE_INSERTION_RIDE_BEACON, /* a squadmate called back at a beacon */
 	NUMBER_OF_ROYALE_INSERTION_RIDE_REASONS
 };
 

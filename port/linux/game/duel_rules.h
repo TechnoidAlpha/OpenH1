@@ -5,7 +5,8 @@ The phases, the round, the line of players waiting, the champion and the
 challenger, by player slot (a player's absolute index), with no game state
 of its own: duel.c tells it who joins, leaves and dies, and each tick
 whether the two fighters have a unit and their health, and does what its
-event says (a point given, a unit ended). The host runs it.
+event says (a point given, a unit ended). The host runs it, and sends its
+clients what their players' HUDs say (duel_rules_write).
 Only basic types (boolean, short, long, real, NONE), so the asset-free
 harness compiles it (tools/harness/tests/test_duel_rules.py). */
 #ifndef HALO_DUEL_RULES_H
@@ -128,5 +129,25 @@ nearest band_low to band_high, ties drawn by the seed and the round; FALSE
 with fewer than two */
 boolean duel_rules_pick_starts(real const *points, short count, real band_low, real band_high, unsigned long seed,
 	long round, short *out_a, short *out_b);
+
+/* ---- what the host sends its clients */
+
+/* the most duel_rules_write takes, and what duel_rules_write_clock does */
+#define DUEL_RULES_WRITE_SIZE (13 + DUEL_RULES_MAXIMUM_SLOTS)
+#define DUEL_RULES_CLOCK_SIZE 4
+
+/* what changes only with events: the phase, the round, the fighters, the
+last round's end and the line; the size written, 0 for no room */
+long duel_rules_write(struct duel_rules const *rules, struct duel_rules_event const *end, byte *buffer, long size);
+/* read and checked whole: the size read, NONE for what no host sends */
+long duel_rules_read(byte const *buffer, long size, struct duel_rules *rules, struct duel_rules_event *end);
+/* the phase's ticks and the fight's clock, which every machine counts itself */
+long duel_rules_write_clock(struct duel_rules const *rules, byte *buffer, long size);
+long duel_rules_read_clock(byte const *buffer, long size, struct duel_rules *rules);
+/* (a client) the host's rules taken, sent ahead ticks ago: in the same phase
+of the same round its own count is kept while it is within slack ticks */
+void duel_rules_take(struct duel_rules *local, struct duel_rules const *host, long ahead, long slack);
+/* (a client) a tick passes: the counts alone, the host decides the rest */
+void duel_rules_advance(struct duel_rules *rules);
 
 #endif
