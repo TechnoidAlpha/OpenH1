@@ -233,6 +233,8 @@ CALLS = {
                                 "glassed_map_ring(view, ring_x, ring_y, model->target_radius * layout->units_per_world, TRUE,"),
     "the HUD's own words give way to it": ("port/linux/game/royale_hud.c", "royale_hud_draw",
                                            "if (glassed_map_up(local_player_index))"),
+    "the line of one watching gives way to it": ("port/linux/game/dead_spectate.c", "dead_spectate_draw",
+                                                 "if (glassed_map_up(local_player_index))"),
     "what holding action would do is the HUD's": ("port/linux/game/royale_hud.c", "royale_hud_draw_state",
                                                   "if (royale_hud_action_words(player_index, text, (short)NUMBEROF(text), "
                                                   "&progress))"),

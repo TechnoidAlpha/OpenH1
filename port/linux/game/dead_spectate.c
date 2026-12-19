@@ -60,6 +60,7 @@ teammate from behind (coop_spectate.c), as before.
 
 #include "dead_spectate.h"
 #include "duel.h"
+#include "glassed_map.h"
 #include "royale.h"
 #include "network_coop.h"
 
@@ -594,6 +595,9 @@ void dead_spectate_draw(
 		return;
 	/* (Royale: one watching the gulag's fight has the gulag's lines) */
 	if (royale_active() && royale_gulag_spectate_unit(local_player_get_player_index(local_player_index)) != NONE)
+		return;
+	/* (it would show through Glassed's map) */
+	if (glassed_map_up(local_player_index))
 		return;
 	player = player_try_and_get(watched);
 	if (!player)
