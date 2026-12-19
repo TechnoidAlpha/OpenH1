@@ -4105,12 +4105,14 @@ Only machines with the invite can find the game:
   tap it and then hold it), right-click to show the pointer, and click the
   name of the player. Then click **Start
   a vote to kick**. With a controller (or the keyboard), hold Back (the
-  scoreboard key): a player is lit, and X (Enter) opens their menu. The
+  scoreboard key; in Glassed, tap it and then hold it, for a plain hold
+  shows the map): a player is lit, and X (Enter) opens their menu. The
   D-pad (the arrow keys) moves the light and pins the scoreboard open, so
   Back can be let go of; while it is pinned the player stands, the left stick
   moves the light too, A (Enter) opens the menu, and B (Esc) or Back
-  closes the scoreboard. In the menu, up and down pick an item, A (Enter)
-  does it and B (Esc) goes back. In split screen each player picks on
+  closes the scoreboard (in Glassed too: the next hold is the map). In the
+  menu, up and down pick an item, A (Enter) does it and B (Esc) goes back. In
+  split screen each player picks on
   their own view with their own controller. Other players vote in the same way, and see the vote on
   the scoreboard. While a vote runs, every player sees its box at the
   left of the screen: F1 votes yes, F2 no, or with a controller the D-pad's

@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run, structure  # noqa: E402
 
 CASES = ["box", "place", "off-map", "picture", "contours", "wash", "ring", "names", "facing", "fire-metres",
-         "layout", "shown", "held-glassed", "held-royale", "held-results", "tap-hold", "tap-alone", "tap-pinned", "tap-split"]
+         "layout", "shown", "held-glassed", "held-royale", "held-results", "tap-hold", "tap-alone", "tap-quiet", "tap-split"]
 
 # a fault, the case that must catch it, and the check's message it must fail at
 NEGATIVE_CONTROLS = {
@@ -93,7 +93,7 @@ NEGATIVE_CONTROLS = {
     "shown-royale": (("return glassed && phase > ROYALE_PHASE_NONE", "return phase > ROYALE_PHASE_NONE"), "shown",
                      "shown in Royale"),
     "held-in-royale": (("return glassed && phase > ROYALE_PHASE_NONE", "return phase > ROYALE_PHASE_NONE"), "held-royale",
-                       "Royale's scores drawn in 0"),
+                       "the map drawn in Royale in"),
     # the rule not asked as the control is held
     "rule-skipped": (("if (!glassed_map_shown(royale_glassed(), (short)royale_phase()) || !glassed ||", "if (!glassed ||"),
                      "held-results", "the results"),
@@ -117,13 +117,17 @@ NEGATIVE_CONTROLS = {
                      "_glassed_map_shows_nothing;\n", "\n"), "tap-alone", "a tap after the map has gone"),
     # the scores lost to a frame of no time
     "scores-lost": (("\tif (!glassed_map_presses[local_player_index].held)\n", "\n"), "tap-hold", "held after a tap"),
-    # ... closed on a player picking one
-    "pin-lost": (("== _glassed_map_shows_scores && !pinned)", "== _glassed_map_shows_scores)"), "tap-pinned", "pinned and held"),
+    # a tap fading the names out, and the map half up as it opens
+    "tap-fades": (("\t*fade = 0.0f;\n\treturn FALSE;\n", "\treturn held;\n"), "tap-quiet", "a tap fades the names out"),
+    "fade-kept": (("\t*fade = 0.0f;\n\treturn FALSE;\n", "\treturn FALSE;\n"), "tap-quiet", "soon after the scores the map at"),
+    # the results' scores waiting as the map does
+    "results-wait": (("\tif (!glassed_map_shown(royale_glassed(), (short)royale_phase()))\n\t\treturn held;\n", "\n"),
+                     "held-results", "the results: "),
     # one player's control for all
     "tap-shared": (("&glassed_map_presses[local_player_index], held", "&glassed_map_presses[0], held"), "tap-split", "maps"),
     # the control kept in Royale
-    "tap-in-royale": (("\tif (royale_glassed())\n\t\tglassed_map_press_update(", "\tif (1)\n\t\tglassed_map_press_update("),
-                      "held-royale", "Royale's control"),
+    "tap-in-royale": (("\tif (!glassed_map_shown(royale_glassed(), (short)royale_phase()))\n\t\treturn held;\n", "\n"),
+                      "held-royale", "Royale's scores drawn in"),
     # the control not told of
     "control-gone": (("gamepad && gamepad->buttons[_gamepad_binary_button_back],", "FALSE,"), "held-glassed",
                      "the map drawn in"),
@@ -238,6 +242,10 @@ CALLS = {
                                      "&& !glassed_map_hides_object(object_index))"),
     "the lights of it are": ("source/objects/object_lights.c", "lights_preprocess_scene",
                              "if (glassed_map_drawing())\n\t\tlights_globals.scene_point_light_count = 0;"),
+    "and the port's own are": ("port/linux/game/dynamic_lights.c", "dynamic_lights_submit",
+                               "unlit = render_enumerate_unlit() || glassed_map_drawing();"),
+    "the HUD's way to safe ground is the map's": ("port/linux/game/royale_hud.c", "royale_hud_draw_beam",
+                                                  "ground = glassed_map_safe_way(local_player_index, &origin, &beam);"),
     "the bodies on their way out are": ("port/linux/game/render_interpolation.c", "render_interpolation_ghosts_draw",
                                         "|| glassed_map_drawing())\n\t\treturn;"),
     "a texture still to come is told of": ("source/cache/xbox_texture_cache.c", "_texture_cache_bitmap_get_hardware_format",

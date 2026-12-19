@@ -91,7 +91,7 @@ static boolean fake_glassed;
 static short fake_phase;
 static long fake_maps, fake_scores;
 static long fake_maps_of[MAXIMUM_LOCAL_PLAYERS], fake_scores_of[MAXIMUM_LOCAL_PLAYERS];
-static real fake_map_alpha;
+static real fake_map_alpha, fake_first_alpha;
 static long local_player_get_player_index(short local_player_index) { return 0x12340000L + local_player_index; }
 static long local_player_get_next(long after) { return after == NONE ? 0 : NONE; }
 static struct player_datum *player_get(long player_index) { return &fake_player; }
@@ -108,7 +108,8 @@ static void game_engine_rasterize_in_game_score(long player_index, real alpha)
 	fake_scores_of[player_index - 0x12340000L]++;
 }
 static void game_engine_scoreboard_closed(long local_player_index) { }
-static void game_engine_rasterize_voice_speakers(void) { }
+static long fake_speakers;
+static void game_engine_rasterize_voice_speakers(void) { fake_speakers++; }
 static boolean royale_active(void) { return TRUE; }
 static boolean royale_glassed(void) { return fake_glassed; }
 static short royale_phase(void) { return fake_phase; }
@@ -130,6 +131,8 @@ static void glassed_map_screen(struct glassed_map_view *view, struct glassed_scr
 	fake_maps++;
 	fake_maps_of[view->local_player_index]++;
 	fake_map_alpha = view->alpha;
+	if (fake_maps == 1)
+		fake_first_alpha = view->alpha;
 }
 
 /* ---------- the markers drawn */
@@ -610,6 +613,7 @@ int main(int argc, char **argv)
 		fake_frames(60, TRUE);
 		CHECK(fake_maps >= 53 && fake_maps <= 54, "held for 60 frames, the map drawn in %ld", fake_maps);
 		CHECK(!fake_scores, "the scores drawn over the map: %ld", fake_scores);
+		CHECK(fake_first_alpha < 0.1f, "the map at %.2f in its first frame", fake_first_alpha);
 		CHECK(near_to(fake_map_alpha, 1.0f, 0.001f), "held for two seconds, the map at %.2f", fake_map_alpha);
 		fake_frames(60, FALSE);
 		CHECK(fake_maps > 60 && fake_maps < 84, "the map not faded out in a second: drawn in %ld frames", fake_maps);
@@ -668,22 +672,31 @@ int main(int argc, char **argv)
 		CHECK(!fake_maps && !fake_scores, "a tap after the map has gone: %ld maps, %ld scores", fake_maps, fake_scores);
 		return 0;
 	}
-	CASE("tap-pinned")
+	CASE("tap-quiet")
 	{
-		/* the scores pinned open (a player picked on them) stay with the control let go, and through a press of it */
+		/* a press that may be a tap fades nothing in: the players' names stay (game_engine_scoreboard_alpha) and so does
+		the list of who is talking, drawn every frame; and after the scores the next hold's map begins at its start */
+		short frame;
+
 		fake_game(TRUE, ROYALE_PHASE_PLAY);
-		fake_seconds(0.1f, TRUE);
-		fake_seconds(0.1f, FALSE);
-		fake_seconds(0.5f, TRUE);
-		fake_scoreboards[0].pinned = TRUE;
-		fake_seconds(2.0f, FALSE);
-		CHECK(!fake_maps && fake_scores == 60, "pinned and let go of: %ld maps, %ld scores of 60", fake_maps, fake_scores);
+		fake_speakers = 0;
+		for (frame = 0; frame < 12; frame++)
+		{
+			fake_frames(1, frame < 4);
+			CHECK(game_engine_globals.hud_message_timers[0] == 0.0f, "a tap fades the names out: %.2f",
+				game_engine_globals.hud_message_timers[0]);
+		}
+		CHECK(fake_speakers == 12, "a tap takes the list of who is talking away for %ld frames", 12 - fake_speakers);
+		fake_frames(30, TRUE);
+		fake_frames(3, FALSE);
+		fake_frames(3, TRUE);
+		fake_frames(3, FALSE);
 		fake_seconds(1.0f, TRUE);
-		CHECK(!fake_maps && fake_scores == 30, "pinned and held: %ld maps, %ld scores of 30", fake_maps, fake_scores);
-		fake_scoreboards[0].pinned = FALSE;
-		fake_seconds(1.0f, FALSE);
+		CHECK(fake_scores && !fake_maps, "held after a tap: %ld maps, %ld scores", fake_maps, fake_scores);
+		fake_frames(5, FALSE);
 		fake_seconds(1.0f, TRUE);
-		CHECK(fake_maps && !fake_scores, "once unpinned: %ld maps, %ld scores", fake_maps, fake_scores);
+		CHECK(fake_maps && !fake_scores && fake_first_alpha < 0.1f, "soon after the scores the map at %.2f in its first frame, "
+			"%ld scores", fake_first_alpha, fake_scores);
 		return 0;
 	}
 	CASE("tap-split")

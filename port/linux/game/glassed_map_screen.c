@@ -3,8 +3,9 @@
 The scoreboard's control (Tab, the controller's Back, the touch controls')
 shows this in a Glassed game in the scoreboard's place, for as long as it
 is held (source/game/game_engine.c, game_engine_post_rasterize_in_game),
-over the player's own view, which goes on under it. Each view of a split
-screen has its own.
+over the player's own view, which goes on under it. A quick tap and then a
+press that is held shows the scoreboard itself, so nothing is shown till a
+press is too long for a tap. Each view of a split screen has its own.
 
 Drawn with the HUD's own parts: its font, the waypoints' sprites, the
 teammate triangle and the timer's digits, all of them the player's own
@@ -321,7 +322,6 @@ short glassed_map_safety(
 void glassed_map_press_update(
 	struct glassed_map_press *press,
 	boolean held,
-	boolean pinned,
 	real seconds)
 {
 	if (held == press->held)
@@ -334,7 +334,7 @@ void glassed_map_press_update(
 			press->tapped = press->seconds < GLASSED_MAP_TAP_SECONDS;
 		else if (press->tapped && press->seconds + seconds <= GLASSED_MAP_TAP_AGAIN_SECONDS)
 			press->shows = _glassed_map_shows_scores;
-		else if (press->shows == _glassed_map_shows_scores && !pinned)
+		else if (press->shows == _glassed_map_shows_scores)
 			press->shows = _glassed_map_shows_nothing;
 		press->held = held;
 		press->seconds = 0.0f;
@@ -1543,14 +1543,19 @@ static void glassed_map_screen(
 
 /* ---------- the module */
 
-void glassed_map_control(
+boolean glassed_map_control(
 	short local_player_index,
 	boolean held,
-	boolean pinned,
-	real seconds)
+	real seconds,
+	real *fade)
 {
-	if (royale_glassed())
-		glassed_map_press_update(&glassed_map_presses[local_player_index], held, pinned, seconds);
+	if (!glassed_map_shown(royale_glassed(), (short)royale_phase()))
+		return held;
+	glassed_map_press_update(&glassed_map_presses[local_player_index], held, seconds);
+	if (glassed_map_presses[local_player_index].shows != _glassed_map_shows_nothing)
+		return held;
+	*fade = 0.0f;
+	return FALSE;
 }
 
 boolean glassed_map_draw(

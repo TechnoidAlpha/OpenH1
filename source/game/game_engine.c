@@ -5678,9 +5678,10 @@ static void game_engine_post_rasterize_in_game(
 	gamepad = input_get_gamepad_state(local_player_index);
 	fade = game_engine_globals.hud_message_timers[local_player_index];
 	/* (port: or pinned open, its player picking a player with the
-	controller or keyboard: game_engine_rasterize_scoreboard) */
-	if ((!gamepad ||
-		!gamepad->buttons[_gamepad_binary_button_back]) &&
+	controller or keyboard: game_engine_rasterize_scoreboard; and in a
+	Glassed game held once it is no tap: glassed_map.h) */
+	if (!glassed_map_control((short)local_player_index, gamepad && gamepad->buttons[_gamepad_binary_button_back],
+			main_get_seconds_elapsed(), &fade) &&
 		!scoreboard_view_get(local_player_index)->pinned &&
 		(!game_engine || game_engine_globals.postgame_state != game_engine_mode_postgame_delay ||
 			/* port: Royale shows its own carnage report then (royale_cinema.c) */
@@ -5696,9 +5697,6 @@ static void game_engine_post_rasterize_in_game(
 	}
 
 	fade = PIN(fade, 0.0f, 1.0f);
-	/* (port: what the button has up in a Glassed game: glassed_map.h) */
-	glassed_map_control((short)local_player_index, gamepad && gamepad->buttons[_gamepad_binary_button_back],
-		scoreboard_view_get(local_player_index)->pinned, main_get_seconds_elapsed());
 	if (fade > 0.0f)
 	{
 		real alpha = linear_to_non_linear_alpha(fade);

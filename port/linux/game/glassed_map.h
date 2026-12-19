@@ -141,13 +141,13 @@ struct glassed_map_press
 	short shows; /* enum glassed_map_shows */
 	real seconds; /* since it was pressed, or let go */
 };
-/* ... as of this frame, seconds after the last; the scores pinned open
-(game_engine.c's scoreboard_pad_update) stay up whatever it does */
-void glassed_map_press_update(struct glassed_map_press *press, boolean held, boolean pinned, real seconds);
+/* ... as of this frame, seconds after the last */
+void glassed_map_press_update(struct glassed_map_press *press, boolean held, real seconds);
 
 /* (game_engine.c's, every frame of a local player's view) the control, for
-glassed_map_draw */
-void glassed_map_control(short local_player_index, boolean held, boolean pinned, real seconds);
+glassed_map_draw: whether it has something up, as it does in every other
+game while it is held; while it has nothing the fade is at its start */
+boolean glassed_map_control(short local_player_index, boolean held, real seconds, real *fade);
 /* (game_engine.c's, the scoreboard's control held or let go a moment ago)
 the map drawn over a local player's view, faded to alpha, or nothing while
 the press may be a tap: FALSE, and nothing drawn, when the scores are to
