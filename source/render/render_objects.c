@@ -509,6 +509,8 @@ void render_objects(
 static long render_outline_root = NONE;
 /* port: port/linux/game/menu_spartan.c */
 boolean menu_spartan_object(long object_index);
+/* port: port/linux/game/glassed_map.c */
+boolean glassed_map_hides_object(long object_index);
 real_matrix4x3 const *menu_spartan_node_matrices(long object_index, real_matrix4x3 const *nodes);
 /* port: port/linux/game/first_person_legs.c */
 boolean first_person_legs_wanted(long object_index);
@@ -714,7 +716,9 @@ static void find_rendered_objects(
 		{
 			long object_index = render_object_globals.rendered_object_indices[index];
 
-			if (!menu_spartan_object(object_index))
+			/* port: (nor what moves in Glassed's map's picture:
+			port/linux/game/glassed_map.c) */
+			if (!menu_spartan_object(object_index) && !glassed_map_hides_object(object_index))
 				render_object_globals.rendered_object_indices[kept++] = object_index;
 		}
 		render_object_globals.rendered_object_count = kept;

@@ -77,6 +77,7 @@ structure's 3D BSP, from which a pixel finds its cluster
 #include "rasterizer/rasterizer_environment.h"
 #include "lt_lights.h"
 #include "render_enumerate.h"
+#include "glassed_map.h"
 #include "memory/data.h"
 #include "tag_files/tag_files.h"
 #include "objects/object_definitions.h"
@@ -1244,8 +1245,9 @@ void dynamic_lights_submit(
 	/* (a map's preparation's pass lit by none of the renderer's lights: none
 	of the port's own lights or the bounce's either, so that its draws are
 	those of play no light reaches, the models' and the structure's drawn
-	without the lights' loop: render_enumerate_unlit) */
-	unlit = render_enumerate_unlit();
+	without the lights' loop: render_enumerate_unlit; nor Glassed's map's
+	picture of its island, which is of nobody: glassed_map.c) */
+	unlit = render_enumerate_unlit() || glassed_map_drawing();
 	total = dynamic_lights_copies(game_count);
 	if (!unlit)
 		total = dynamic_lights_fixtures(dynamic_lights_sources(total));

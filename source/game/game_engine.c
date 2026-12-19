@@ -579,6 +579,7 @@ symbols in this file:
 #include "network_chat.h" /* port: port/linux/game/network_chat.c */
 #include "network_party.h" /* port: port/linux/game/network_party.c */
 #include "network_host_controls.h" /* port: port/linux/game/network_host_controls.c */
+#include "glassed_map.h" /* port: port/linux/game/glassed_map_screen.c */
 #include "network_admin.h" /* port: port/linux/game/network_admin.c */
 #include "halo_keyboard.h" /* port: port/linux/src/xinput_sdl.c */
 /* (network_server_manager_internal.h's: the host's game record) */
@@ -5677,9 +5678,10 @@ static void game_engine_post_rasterize_in_game(
 	gamepad = input_get_gamepad_state(local_player_index);
 	fade = game_engine_globals.hud_message_timers[local_player_index];
 	/* (port: or pinned open, its player picking a player with the
-	controller or keyboard: game_engine_rasterize_scoreboard) */
-	if ((!gamepad ||
-		!gamepad->buttons[_gamepad_binary_button_back]) &&
+	controller or keyboard: game_engine_rasterize_scoreboard; and in a
+	Glassed game held once it is no tap: glassed_map.h) */
+	if (!glassed_map_control((short)local_player_index, gamepad && gamepad->buttons[_gamepad_binary_button_back],
+			main_get_seconds_elapsed(), &fade) &&
 		!scoreboard_view_get(local_player_index)->pinned &&
 		(!game_engine || game_engine_globals.postgame_state != game_engine_mode_postgame_delay ||
 			/* port: Royale shows its own carnage report then (royale_cinema.c) */
@@ -5699,12 +5701,17 @@ static void game_engine_post_rasterize_in_game(
 	{
 		real alpha = linear_to_non_linear_alpha(fade);
 
-		game_engine_rasterize_in_game_score(player_index, alpha);
+		/* (port: a Glassed game's map in the scores' place: glassed_map.h) */
+		if (glassed_map_draw((short)local_player_index, alpha))
+			game_engine_scoreboard_closed(local_player_index);
+		else
+			game_engine_rasterize_in_game_score(player_index, alpha);
 	}
 	else
 	{
 		/* (port: the scoreboard's scroll forgotten, its menu closed) */
 		game_engine_scoreboard_closed(local_player_index);
+		glassed_map_let_go((short)local_player_index);
 	}
 	/* (port: who is talking, in the first view, while the scores are not
 	shown) */

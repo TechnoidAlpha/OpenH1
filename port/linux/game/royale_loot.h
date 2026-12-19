@@ -75,6 +75,8 @@ that it stays in view: the crate and royale_fx.c's fire alike) */
 #define ROYALE_LOOT_POD_FALL_SECONDS 6.0f
 #define ROYALE_LOOT_POD_FALL_HEIGHT 120.0f
 real royale_loot_pod_height(real fraction);
+/* (glassed_map.c's) the object is a supply pod's crate */
+boolean royale_loot_pod_crate(long object_index);
 
 enum royale_loot_kit_action
 {

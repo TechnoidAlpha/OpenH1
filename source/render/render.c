@@ -235,6 +235,12 @@ void campaign_score_hud_draw(short local_player_index);
 /* port: port/linux/game/network_markers.c */
 void network_markers_render_outlines(short local_player_index);
 static boolean render_link_pass;
+/* port: Glassed's map's picture of its island (port/linux/game/glassed_map.c) */
+boolean glassed_map_view_begin(short local_player_index, struct render_camera *camera);
+void glassed_map_view_end(void);
+void glassed_map_frame_without_views(void);
+boolean glassed_map_drawing(void);
+static void render_glassed_map(const struct render_window *window);
 
 /* ---------- public code */
 
@@ -782,6 +788,10 @@ static void render_window(
 		particles, effects, transparent objects, water and lens flares, for
 		the upscaler's reactive mask (port/linux/game/motion_vectors.c) */
 		motion_vectors_opaque(&rasterizer_camera->viewport_bounds);
+		/* port: (none of these, of where anyone is, in Glassed's map's
+		picture: glassed_map.c) */
+		if (!glassed_map_drawing())
+		{
 		profile_scope(render_window_game_engine_post_rasterize_objects_section, game_engine_post_rasterize_objects();)
 		/* port: (the weather's particles about the window's camera, not a
 		feed's: spartan_link.c) */
@@ -797,6 +807,7 @@ static void render_window(
 		/* port: Royale's glassing beam (port/linux/game/royale_beam.c) */
 		royale_beam_render();
 		royale_fx_render();
+		}
 		/* port: and every effect's (port/linux/game/render_enumerate.c) */
 		profile_scope(render_window_render_enumerate_effects_section, render_enumerate_effects();)
 		profile_scope(render_window_rasterizer_transparent_geometry_draw_section, rasterizer_transparent_geometry_draw(TRUE);)
@@ -987,6 +998,10 @@ static void render_player_frame(
 		&camera->position,
 		&render.fog);
 	structure_get_planar_fog((short)render.cluster_index, &render.fog);
+	/* port: none in Glassed's map's picture, taken from far above
+	(port/linux/game/glassed_map.c) */
+	if (glassed_map_drawing())
+		memset(&render.fog, 0, sizeof(render.fog));
 
 	if (render.fog.atmospheric_maximum_distance != 0.0f &&
 		render.visible_sky_index == NONE &&
@@ -1377,6 +1392,7 @@ void render_frame(
 #ifdef HALO_VR
 			if (halo_vr_frame_active())
 			{
+				glassed_map_frame_without_views(); /* port: (glassed_map.c: no picture from above here) */
 				render_vr_player_frame(window);
 				render_frame_player_viewed(&player_camera, &player_frustum, &player_viewed);
 				continue;
@@ -1399,6 +1415,8 @@ void render_frame(
 				render_link_pass = FALSE;
 				spartan_link_feed_end();
 			}
+			if (screenshot_index == NULL)
+				render_glassed_map(window);	/* port: (below) */
 			render_player_frame(
 				window,
 				screenshot_index != NULL ? &screenshot_combined_index : NULL);
@@ -1434,6 +1452,24 @@ void render_frame(
 	}
 
 	return;
+}
+
+/* port: (render_frame) Glassed's map's picture of its island from above,
+into an image of its own as a Spartan link's feed is, before a player's
+window (port/linux/game/glassed_map.c: a few times as a match starts) */
+static void render_glassed_map(
+	const struct render_window *window)
+{
+	struct render_window map_window = *window;
+
+	if (!glassed_map_view_begin(window->local_player_index, &map_window.render_camera))
+		return;
+	map_window.rasterizer_camera = map_window.render_camera;
+	map_window.local_player_index = NONE;
+	render_link_pass = TRUE;
+	render_player_frame(&map_window, NULL);
+	render_link_pass = FALSE;
+	glassed_map_view_end();
 }
 
 /* port: (render_frame) a player window drawn: its view, as its window left

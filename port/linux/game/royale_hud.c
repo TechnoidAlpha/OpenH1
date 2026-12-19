@@ -36,6 +36,7 @@ shows what the host's does. */
 #include "text/unicode.h"
 #include "units/units.h"
 #include "mcc_hud_draw.h"
+#include "glassed_map.h"
 #include "glassed_screen.h"
 #include "royale.h"
 #include "royale_beam.h"
@@ -46,6 +47,8 @@ short hud_find_nav_point_quietly(char const *name);
 boolean hud_render_nav_point_colored(short local_player_index, real_point3d const *position, short nav_index,
 	short waypoint_type, real_rgb_color const *color, real alpha, real_point2d *drawn_position, real *half_height,
 	short *drawn_type);
+boolean hud_render_nav_point_arrow(short nav_index, short waypoint_type, real_point2d const *center, real height,
+	real_rgb_color const *color, real alpha);
 void draw_quad(rectangle2d *rectangle, pixel32 color);
 
 /* ---- the HUD's own types (hud_draw.c's; each HUD file keeps a copy) */
@@ -340,7 +343,7 @@ static point2d royale_hud_point(
 }
 
 /* the digits' width and height, in the HUD's units */
-static void royale_hud_digit_size(
+void royale_hud_digit_size(
 	short *width,
 	short *height)
 {
@@ -363,6 +366,18 @@ static struct hud_color_definition const *royale_hud_timer_colors(
 	boolean time_up)
 {
 	return time_up ? &hud_globals->timer_definition.time_up_color : &hud_globals->timer_definition.color;
+}
+
+void royale_hud_timer_digits(
+	short local_player_index,
+	short right,
+	short top,
+	short value,
+	boolean flash,
+	real scale)
+{
+	royale_hud_number_at(local_player_index, right, top, value, 2, ROYALE_HUD_NUMBER_LEADING_ZEROS,
+		royale_hud_timer_colors(flash), flash, 0, scale);
 }
 
 /* a colour of the HUD's flashing as the timer's does, as a real colour */
@@ -445,8 +460,6 @@ static short royale_hud_nav_index(
 
 /* ---- the squadmate: the teammate triangle over them, their nav marker far
 off, downed flashing red */
-
-static void royale_hud_player_name(long player_index, wchar_t *name, short count);
 
 static void royale_hud_draw_mate_triangle(
 	long mate,
@@ -587,44 +600,96 @@ static void royale_hud_draw_mate(
 	}
 }
 
-/* ---- (Glassed's) the beacons: while the squadmate is out and the squad's
-call is to be had, the waypoint arrow with its distance at each lit beacon
-(a dark one has none; its uplink stays standing) */
+/* ---- (Glassed's) the beacons and the supply pods, each with the look it
+has on the map: a waypoint with its distance, in the colour given, its word
+over it, or with none its own sprite; off the screen the arrow that points
+the way, the word or the sprite beside it, towards the view's middle */
+
+static void royale_hud_draw_spot(
+	short local_player_index,
+	real_point3d const *position,
+	short nav_index,
+	short waypoint_type,
+	pixel32 pixel,
+	wchar_t const *word)
+{
+	real_argb_color text;
+	real_rgb_color color;
+	real_point2d drawn;
+	real half_height;
+	short drawn_type;
+	long font_index;
+	short line;
+
+	pixel32_to_real_argb_color(0xFF000000 | pixel, &text);
+	color.red = text.red;
+	color.green = text.green;
+	color.blue = text.blue;
+	if (!hud_render_nav_point_colored(local_player_index, position, nav_index, waypoint_type, &color, 1.0f, &drawn,
+		&half_height, &drawn_type) || !royale_hud_font(&font_index, &line))
+	{
+		return;
+	}
+	if (drawn_type == ROYALE_HUD_WAYPOINT_OFF_SCREEN)
+	{
+		real x = 0.5f * (render.camera.viewport_bounds.x1 - render.camera.viewport_bounds.x0) - drawn.x;
+		real y = 0.5f * (render.camera.viewport_bounds.y1 - render.camera.viewport_bounds.y0) - drawn.y;
+		real length = MAX(square_root(x * x + y * y), 1.0f);
+
+		/* (a word is wider than it is tall) */
+		drawn.x += x / length * (half_height + (word ? 1.5f : 0.75f) * line);
+		drawn.y += y / length * (half_height + 0.75f * line);
+	}
+	else
+		drawn.y -= half_height + 0.5f * line;
+	if (word)
+	{
+		point2d whole;
+		rectangle2d bounds;
+
+		hud_draw_mark_begin(drawn.x, drawn.y, &whole);
+		bounds.x0 = (short)(whole.x - 160);
+		bounds.x1 = (short)(whole.x + 160);
+		bounds.y0 = (short)(whole.y - line / 2);
+		bounds.y1 = (short)(bounds.y0 + line);
+		royale_hud_text(&bounds, 2, word, &text);
+		hud_draw_mark_end();
+	}
+	else if (drawn_type == ROYALE_HUD_WAYPOINT_OFF_SCREEN)
+		hud_render_nav_point_arrow(nav_index, ROYALE_HUD_WAYPOINT_ON_SCREEN, &drawn, line, &color, 1.0f);
+}
+
+/* the beacons: while the squadmate is out and the squad's call is to be
+had, the blue target ring at each lit beacon (a dark one has none; its
+uplink stays standing), through whatever is before it */
 
 static void royale_hud_draw_beacons(
 	short local_player_index,
 	long player_index)
 {
-	long own_unit = royale_hud_living_unit(player_index);
-	real_argb_color text = royale_hud_text_color(1.0f);
-	real_rgb_color color;
-	real_point3d head;
+	short ring;
 	short index;
 
-	if (own_unit == NONE || !royale_beacon_may_call(player_index) || royale_hud_nav_index() == NONE)
+	if (royale_hud_living_unit(player_index) == NONE || !royale_beacon_may_call(player_index))
 		return;
-	color.red = text.red;
-	color.green = text.green;
-	color.blue = text.blue;
-	unit_get_head_position(own_unit, &head);
+	ring = hud_find_nav_point_quietly("target_blue");
+	if (ring == NONE)
+		ring = royale_hud_nav_index();
+	if (ring == NONE)
+		return;
 	for (index = 0; index < royale_glassed_beacon_count(); index++)
 	{
 		real_point3d position;
-		real_point2d drawn;
-		real half_height;
-		short drawn_type;
 
 		if (!royale_beacon_lit(index) || !royale_glassed_beacon(index, &position))
 			continue;
 		position.z += 1.5f;
-		hud_render_nav_point_colored(local_player_index, &position, royale_hud.nav_index,
-			hud_get_nav_point_render_type(local_player_index, &head, &position, NONE), &color, 1.0f, &drawn,
-			&half_height, &drawn_type);
+		royale_hud_draw_spot(local_player_index, &position, ring, ROYALE_HUD_WAYPOINT_ON_SCREEN, GLASSED_MAP_BLUE, NULL);
 	}
 }
 
-/* ---- (Glassed's) the supply pods: the waypoint arrow with its distance on
-a pod's spot, from its warning until a little after it lands
+/* the supply pods: the waypoint arrow, pale, with its distance and POD on a
+pod's spot, from its warning until a little after it lands
 (glassed_screen.c's, which says who is shown it) */
 
 static void royale_hud_draw_pods(
@@ -632,29 +697,20 @@ static void royale_hud_draw_pods(
 	long player_index)
 {
 	long own_unit = royale_hud_living_unit(player_index);
-	real_argb_color text = royale_hud_text_color(1.0f);
-	real_rgb_color color;
 	real_point3d head;
 	short pod;
 
 	if (own_unit == NONE || royale_hud_nav_index() == NONE)
 		return;
-	color.red = text.red;
-	color.green = text.green;
-	color.blue = text.blue;
 	unit_get_head_position(own_unit, &head);
 	for (pod = 0; pod < GLASSED_SCREEN_MAXIMUM_PODS; pod++)
 	{
 		real_point3d position;
-		real_point2d drawn;
-		real half_height;
-		short drawn_type;
 
 		if (!glassed_screen_pod_arrow_shown(local_player_index, pod, &position))
 			continue;
-		hud_render_nav_point_colored(local_player_index, &position, royale_hud.nav_index,
-			hud_get_nav_point_render_type(local_player_index, &head, &position, NONE), &color, 1.0f, &drawn,
-			&half_height, &drawn_type);
+		royale_hud_draw_spot(local_player_index, &position, royale_hud.nav_index,
+			hud_get_nav_point_render_type(local_player_index, &head, &position, NONE), GLASSED_MAP_NEXT, L"POD");
 	}
 }
 
@@ -695,7 +751,7 @@ static void royale_hud_bar(
 		draw_quad(&fill, real_argb_color_to_pixel32(color));
 }
 
-static void royale_hud_player_name(
+void royale_hud_player_name(
 	long player_index,
 	wchar_t *name,
 	short count)
@@ -714,6 +770,53 @@ static void royale_hud_player_name(
 		name[0] = L'-';
 		name[1] = 0;
 	}
+}
+
+boolean royale_hud_action_words(
+	long player_index,
+	wchar_t *text,
+	short count,
+	real *progress)
+{
+	long mate = royale_squadmate_of(player_index);
+	wchar_t name[16];
+
+	*progress = -1.0f;
+	if (royale_player_state(player_index) != ROYALE_PLAYER_ALIVE)
+		return FALSE;
+	/* (Glassed's beacons: the squadmate out, the squad's call to be had,
+	at a beacon still lit or one being held) */
+	if (royale_beacon_may_call(player_index) && royale_hud_beacon_callable(player_index))
+	{
+		real held;
+		short calling = royale_beacon_calling(player_index, &held);
+
+		royale_hud_player_name(mate, name, NUMBEROF(name));
+		if (calling != NONE)
+			usnprintf(text, count - 1, L"CALLING A PELICAN FOR %s", name);
+		else if (royale_beacon_in_reach(player_index) != NONE)
+			usnprintf(text, count - 1, L"HOLD ACTION TO CALL A PELICAN");
+		else
+			usnprintf(text, count - 1, L"%s IS OUT  -  CALL A PELICAN AT A BEACON", name);
+		if (calling != NONE)
+			*progress = held;
+	}
+	else if (royale_player_state(mate) == ROYALE_PLAYER_DOWNED)
+	{
+		real revived = royale_revive_progress(mate);
+
+		royale_hud_player_name(mate, name, NUMBEROF(name));
+		if (revived > 0.0f)
+			usnprintf(text, count - 1, L"REVIVING %s", name);
+		else
+			usnprintf(text, count - 1, L"%s IS DOWN  -  HOLD ACTION BESIDE THEM TO REVIVE", name);
+		if (revived > 0.0f)
+			*progress = revived;
+	}
+	else
+		return FALSE;
+	text[count - 1] = 0;
+	return TRUE;
 }
 
 static void royale_hud_draw_state(
@@ -779,40 +882,17 @@ static void royale_hud_draw_state(
 		break;
 	}
 	case ROYALE_PLAYER_ALIVE:
-		/* (Glassed's beacons: the squadmate out, the squad's call to be had,
-		at a beacon still lit or one being held) */
-		if (royale_beacon_may_call(player_index) && royale_hud_beacon_callable(player_index))
-		{
-			real progress;
-			short calling = royale_beacon_calling(player_index, &progress);
+	{
+		real progress;
 
-			royale_hud_player_name(mate, name, NUMBEROF(name));
-			if (calling != NONE)
-				usnprintf(text, NUMBEROF(text) - 1, L"CALLING A PELICAN FOR %s", name);
-			else if (royale_beacon_in_reach(player_index) != NONE)
-				usnprintf(text, NUMBEROF(text) - 1, L"HOLD ACTION TO CALL A PELICAN");
-			else
-				usnprintf(text, NUMBEROF(text) - 1, L"%s IS OUT  -  CALL A PELICAN AT A BEACON", name);
-			text[NUMBEROF(text) - 1] = 0;
-			royale_hud_text(&bounds, 2, text, &color);
-			if (calling != NONE)
-				royale_hud_bar(&bar, progress, &color);
-		}
-		else if (royale_player_state(mate) == ROYALE_PLAYER_DOWNED)
+		if (royale_hud_action_words(player_index, text, (short)NUMBEROF(text), &progress))
 		{
-			real progress = royale_revive_progress(mate);
-
-			royale_hud_player_name(mate, name, NUMBEROF(name));
-			if (progress > 0.0f)
-				usnprintf(text, NUMBEROF(text) - 1, L"REVIVING %s", name);
-			else
-				usnprintf(text, NUMBEROF(text) - 1, L"%s IS DOWN  -  HOLD ACTION BESIDE THEM TO REVIVE", name);
-			text[NUMBEROF(text) - 1] = 0;
 			royale_hud_text(&bounds, 2, text, &color);
-			if (progress > 0.0f)
+			if (progress >= 0.0f)
 				royale_hud_bar(&bar, progress, &color);
 		}
 		break;
+	}
 	case ROYALE_PLAYER_SPECTATING:
 		royale_hud_player_name(mate, name, NUMBEROF(name));
 		/* (whom they watch is the game's line: dead_spectate.c) */
@@ -857,6 +937,7 @@ static void royale_hud_draw_beam(
 	boolean inside;
 	boolean warning;
 	boolean closed;
+	boolean ground = TRUE; /* safe ground to point to */
 	long font_index;
 	short line;
 	short digit_width, digit_height;
@@ -891,6 +972,9 @@ static void royale_hud_draw_beam(
 		royale_hud.warning_since[local_player_index] = game_time_get();
 	else if (!warning)
 		royale_hud.warning_since[local_player_index] = NONE;
+	/* (Glassed's way is its map's, and there may be none left) */
+	if (warning && royale_glassed())
+		ground = glassed_map_safe_way(local_player_index, &origin, &beam);
 
 	/* the countdown: its label in the countdown's row, M:SS in the timer's
 	digits under it (the center anchor's numbers centered on their offset),
@@ -978,10 +1062,12 @@ static void royale_hud_draw_beam(
 
 		warning_bounds.y0 = (short)(top_y + digit_height * ROYALE_HUD_TIMER_SCALE + 4);
 		warning_bounds.y1 = (short)(warning_bounds.y0 + line);
+		/* (Glassed's last surge: nowhere to move to) */
 		royale_hud_text(&warning_bounds, 2, inside ? L"WARNING: YOU ARE BEING GLASSED" :
-			L"WARNING: GLASSING BEAM  -  MOVE", &alarm);
+			ground ? L"WARNING: GLASSING BEAM  -  MOVE" : L"WARNING: GLASSING BEAM", &alarm);
 		/* (the way to safe ground in meters, in the digits with their m, as
 		a waypoint's: the arrow off the screen shows none) */
+		if (ground)
 		{
 			short meters = (short)PIN(away * 3.048f, 0.0f, 999.0f);
 			short digit = (short)(digit_width * ROYALE_HUD_COUNT_SCALE);
@@ -992,7 +1078,7 @@ static void royale_hud_draw_beam(
 				(short)(warning_bounds.y1 + 2), meters, (char)count, ROYALE_HUD_NUMBER_TRAILING_M,
 				royale_hud_timer_colors(TRUE), TRUE, since, ROYALE_HUD_COUNT_SCALE);
 		}
-		if (royale_hud_nav_index() != NONE && unit_index != NONE)
+		if (ground && royale_hud_nav_index() != NONE && unit_index != NONE)
 		{
 			safe.x = origin.x + beam.safe.i * away;
 			safe.y = origin.y + beam.safe.j * away;
@@ -1037,6 +1123,11 @@ void royale_hud_draw(
 	royale_hud_draw_beacons(local_player_index, player_index);
 	if (royale_glassed())
 		royale_hud_draw_pods(local_player_index, player_index);
+	/* (the words and the counts give way to Glassed's map while it is up:
+	glassed_map_screen.c, which has the fire's and what the action would do
+	itself) */
+	if (glassed_map_up(local_player_index))
+		return;
 	royale_hud_draw_state(local_player_index, player_index);
 	if (phase >= ROYALE_PHASE_INSERTION)
 		royale_hud_draw_counts(local_player_index, player_index);

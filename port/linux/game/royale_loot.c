@@ -832,6 +832,19 @@ void royale_loot_tick(
 	royale_loot_pods_tick();
 }
 
+boolean royale_loot_pod_crate(
+	long object_index)
+{
+	short index;
+
+	for (index = 0; index < ROYALE_LOOT_POD_COUNT; index++)
+	{
+		if (object_index != NONE && royale_loot.pods[index].crate_index == object_index)
+			return TRUE;
+	}
+	return FALSE;
+}
+
 short royale_loot_item_tier(
 	long object_index)
 {

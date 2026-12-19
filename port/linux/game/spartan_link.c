@@ -155,6 +155,7 @@ over the network, in the game record (OpenH1's protocol version 36).
 #include "player_settings.h"
 #include "spartan_link.h"
 #include "campaign_score_hud.h"
+#include "glassed_map.h"
 #include "royale.h"
 
 #include <limits.h>
@@ -2804,7 +2805,8 @@ unsigned long long spartan_link_feeds_microseconds(
 boolean spartan_link_drawing(
 	void)
 {
-	return spartan_link.drawing;
+	/* (or Glassed's map's picture of its island, drawn as a feed is) */
+	return spartan_link.drawing || glassed_map_drawing();
 }
 
 long spartan_link_hidden_unit(
