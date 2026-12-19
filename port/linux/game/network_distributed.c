@@ -238,7 +238,7 @@ enum
 	at once */
 	GAME_STATE_MINIMUM_TICKS = 2 * GAME_STATE_INTERVAL_TICKS,
 	/* ... and a state ending in a clock every machine advances itself
-	(game_engine_network_state_clock_size: Royale's) at least this often,
+	(game_engine_network_state_clock_size: Royale's, Duel's) at least this often,
 	its clock the only change: a correction */
 	GAME_STATE_CLOCK_REFRESH_TICKS = 3 * TICKS_PER_SECOND,
 	MAXIMUM_GAME_STATE_SIZE = 0xF00,
