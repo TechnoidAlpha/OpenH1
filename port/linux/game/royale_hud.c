@@ -667,12 +667,15 @@ static void royale_hud_draw_beacons(
 	short local_player_index,
 	long player_index)
 {
-	short ring = hud_find_nav_point_quietly("target_blue");
+	short ring;
 	short index;
 
+	if (royale_hud_living_unit(player_index) == NONE || !royale_beacon_may_call(player_index))
+		return;
+	ring = hud_find_nav_point_quietly("target_blue");
 	if (ring == NONE)
 		ring = royale_hud_nav_index();
-	if (royale_hud_living_unit(player_index) == NONE || !royale_beacon_may_call(player_index) || ring == NONE)
+	if (ring == NONE)
 		return;
 	for (index = 0; index < royale_glassed_beacon_count(); index++)
 	{
@@ -934,6 +937,7 @@ static void royale_hud_draw_beam(
 	boolean inside;
 	boolean warning;
 	boolean closed;
+	boolean ground = TRUE; /* safe ground to point to */
 	long font_index;
 	short line;
 	short digit_width, digit_height;
@@ -968,6 +972,9 @@ static void royale_hud_draw_beam(
 		royale_hud.warning_since[local_player_index] = game_time_get();
 	else if (!warning)
 		royale_hud.warning_since[local_player_index] = NONE;
+	/* (Glassed's way is its map's, and there may be none left) */
+	if (warning && royale_glassed())
+		ground = glassed_map_safe_way(local_player_index, &origin, &beam);
 
 	/* the countdown: its label in the countdown's row, M:SS in the timer's
 	digits under it (the center anchor's numbers centered on their offset),
@@ -1059,6 +1066,7 @@ static void royale_hud_draw_beam(
 			L"WARNING: GLASSING BEAM  -  MOVE", &alarm);
 		/* (the way to safe ground in meters, in the digits with their m, as
 		a waypoint's: the arrow off the screen shows none) */
+		if (ground)
 		{
 			short meters = (short)PIN(away * 3.048f, 0.0f, 999.0f);
 			short digit = (short)(digit_width * ROYALE_HUD_COUNT_SCALE);
@@ -1069,7 +1077,7 @@ static void royale_hud_draw_beam(
 				(short)(warning_bounds.y1 + 2), meters, (char)count, ROYALE_HUD_NUMBER_TRAILING_M,
 				royale_hud_timer_colors(TRUE), TRUE, since, ROYALE_HUD_COUNT_SCALE);
 		}
-		if (royale_hud_nav_index() != NONE && unit_index != NONE)
+		if (ground && royale_hud_nav_index() != NONE && unit_index != NONE)
 		{
 			safe.x = origin.x + beam.safe.i * away;
 			safe.y = origin.y + beam.safe.j * away;

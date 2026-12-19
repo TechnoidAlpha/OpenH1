@@ -119,6 +119,14 @@ next press comes this soon after one to have the scores up; seconds */
 /* a way to safe ground goes so far past the surge (world units, as the
 HUD's) */
 #define GLASSED_MAP_SAFE_MARGIN 3.0f
+/* (a sweep that ends here takes the last of the land) */
+#define GLASSED_MAP_LAST_TARGET 0.9999f
+/* it is looked for again every so many ticks, and what was found before is
+kept till another is nearer by so much (a part of the way, and world units):
+the way does not turn back and forth between two as near */
+#define GLASSED_MAP_REFUGE_TICKS 10
+#define GLASSED_MAP_REFUGE_NEARER 1.1f
+#define GLASSED_MAP_REFUGE_NEARER_BY 2.0f
 #define GLASSED_MAP_PI 3.14159265f
 
 /* the waypoints' kinds (hud_nav_points.c): on the screen, off it (the
@@ -276,6 +284,16 @@ static struct
 /* each local player's scoreboard control */
 static struct glassed_map_press glassed_map_presses[MAXIMUM_LOCAL_PLAYERS];
 
+/* each local player's nearest safe ground (glassed_map_safe_way): when it
+was looked for, and the sweep's end it is safe from */
+static struct
+{
+	boolean found;
+	long tick;
+	real target;
+	real_point2d place;
+} glassed_map_refuges[MAXIMUM_LOCAL_PLAYERS];
+
 /* ---------- the rules (pure) */
 
 boolean glassed_map_shown(
@@ -294,7 +312,7 @@ short glassed_map_safety(
 	if (everything)
 		return _glassed_map_safety_glassed;
 	/* (the next surge lands on the last of the land) */
-	if (target >= 0.9999f)
+	if (target >= GLASSED_MAP_LAST_TARGET)
 		return _glassed_map_safety_nowhere;
 	/* (safe: past where the next surge lands) */
 	return depth > 0.0f || target_depth > 0.0f ? _glassed_map_safety_away : _glassed_map_safety_here;
@@ -1154,6 +1172,57 @@ static real glassed_map_key(
 	return y;
 }
 
+static real glassed_map_apart(
+	real_point3d const *point,
+	real x,
+	real y)
+{
+	return sqrtf((x - point->x) * (x - point->x) + (y - point->y) * (y - point->y));
+}
+
+boolean glassed_map_safe_way(
+	short local_player_index,
+	real_point3d const *point,
+	struct royale_beam_hud_state *beam)
+{
+	real target = royale_beam_target();
+	long now = royale_match_time();
+	boolean kept = glassed_map_refuges[local_player_index].found &&
+		glassed_map_refuges[local_player_index].target == target;
+	real_point2d *place = &glassed_map_refuges[local_player_index].place;
+	real away;
+
+	if (target >= GLASSED_MAP_LAST_TARGET)
+		return FALSE;
+	if (!kept || now < glassed_map_refuges[local_player_index].tick ||
+		now - glassed_map_refuges[local_player_index].tick >= GLASSED_MAP_REFUGE_TICKS)
+	{
+		real x = point->x, y = point->y;
+
+		/* (none: the way straight from the beam, as it is) */
+		if (!royale_beam_refuge(TRUE, GLASSED_MAP_SAFE_MARGIN, &x, &y))
+			return TRUE;
+		if (!kept || glassed_map_apart(point, place->x, place->y) >
+			glassed_map_apart(point, x, y) * GLASSED_MAP_REFUGE_NEARER + GLASSED_MAP_REFUGE_NEARER_BY)
+		{
+			place->x = x;
+			place->y = y;
+		}
+		glassed_map_refuges[local_player_index].found = TRUE;
+		glassed_map_refuges[local_player_index].tick = now;
+		glassed_map_refuges[local_player_index].target = target;
+	}
+	away = glassed_map_apart(point, place->x, place->y);
+	if (away >= 0.001f)
+	{
+		beam->safe.i = (place->x - point->x) / away;
+		beam->safe.j = (place->y - point->y) / away;
+	}
+	/* (the HUD goes the margin past it) */
+	beam->away = away - GLASSED_MAP_SAFE_MARGIN;
+	return TRUE;
+}
+
 /* a line of the column's words; the next line's top */
 static real glassed_map_column_line(
 	struct glassed_map_view const *view,
@@ -1180,7 +1249,6 @@ static real glassed_map_words(
 		L"south", L"south-east" };
 	struct glassed_map_layout const *layout = &view->layout;
 	struct royale_glassed_config const *glassed = royale_glassed_config_get();
-	struct royale_map_config const *config = royale_map_config_get();
 	long player_index = local_player_get_player_index(view->local_player_index);
 	long unit_index = player_get(player_index)->unit_index;
 	enum royale_player_state state = royale_player_state(player_index);
@@ -1216,19 +1284,9 @@ static real glassed_map_words(
 			y = glassed_map_column_line(view, y, GLASSED_MAP_TEXT, L"You are on safe ground.");
 		else
 		{
-			real_vector2d way = beam.safe;
-			real x = origin.x, refuge_y = origin.y;
-
-			/* (off the play area the way from the beam may be farther out:
-			to the nearest safe ground there is) */
-			if (config && (origin.x < config->bounds.minimum.x || origin.x > config->bounds.maximum.x ||
-				origin.y < config->bounds.minimum.y || origin.y > config->bounds.maximum.y) &&
-				royale_beam_refuge(TRUE, GLASSED_MAP_SAFE_MARGIN, &x, &refuge_y))
-			{
-				way.i = x - origin.x;
-				way.j = refuge_y - origin.y;
-			}
-			usnprintf(text, NUMBEROF(text) - 1, L"Safe ground is %s.", ways[glassed_screen_way(way.i, way.j) & 7]);
+			glassed_map_safe_way(view->local_player_index, &origin, &beam);
+			usnprintf(text, NUMBEROF(text) - 1, L"Safe ground is %s.",
+				ways[glassed_screen_way(beam.safe.i, beam.safe.j) & 7]);
 			y = glassed_map_column_line(view, y, GLASSED_MAP_TEXT, text);
 		}
 	}
@@ -1552,5 +1610,6 @@ void glassed_map_screen_reset(
 {
 	memset(glassed_map_held, 0, sizeof(glassed_map_held));
 	memset(glassed_map_presses, 0, sizeof(glassed_map_presses));
+	memset(glassed_map_refuges, 0, sizeof(glassed_map_refuges));
 	memset(glassed_map_name_at, 0, sizeof(glassed_map_name_at));
 }

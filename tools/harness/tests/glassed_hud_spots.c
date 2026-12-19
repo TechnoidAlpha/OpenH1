@@ -114,13 +114,32 @@ static void royale_hud_text(rectangle2d const *bounds, short justification, wcha
 	fake_texts[fake_text_count++].color = fake_pixel(color->red, color->green, color->blue);
 }
 
+/* ---------- the rest of the HUD, counted */
+#define GLASSED_SCREEN_MAXIMUM_SQUAD 4
+#define NUMBEROF(a) ((long)(sizeof(a) / sizeof((a)[0])))
+enum royale_phase { ROYALE_PHASE_NONE, ROYALE_PHASE_INSERTION, ROYALE_PHASE_RESULTS };
+enum { ROYALE_PLAYER_ALIVE, ROYALE_PLAYER_GULAG };
+static void *hud_globals = &render;
+static boolean fake_map_up;
+static long fake_words_count;
+static long local_player_get_player_index(short local_player_index) { return local_player_index; }
+static boolean royale_active(void) { return TRUE; }
+static enum royale_phase royale_phase(void) { return ROYALE_PHASE_INSERTION; }
+static short royale_player_state(long player_index) { return ROYALE_PLAYER_ALIVE; }
+static long royale_squadmate_of(long player_index) { return 1; }
+static short glassed_screen_squad_others(long player_index, long *others, short maximum) { others[0] = 1; return 1; }
+static boolean glassed_map_up(short local_player_index) { return fake_map_up; }
+static void royale_hud_draw_mate(short local_player_index, long player_index, long mate_index) { }
+static void royale_hud_draw_state(short local_player_index, long player_index) { fake_words_count++; }
+static void royale_hud_draw_counts(short local_player_index, long player_index) { fake_words_count++; }
+static void royale_hud_draw_beam(short local_player_index, long player_index) { fake_words_count++; }
+
 #include "generated.inc"
 
 static void fake_frame(void)
 {
-	fake_point_count = fake_arrow_count = fake_text_count = 0;
-	royale_hud_draw_beacons(0, 0);
-	royale_hud_draw_pods(0, 0);
+	fake_point_count = fake_arrow_count = fake_text_count = fake_words_count = 0;
+	royale_hud_draw(0);
 }
 
 static boolean near_to(real a, real b, real within) { return fabsf(a - b) <= within; }
@@ -196,9 +215,8 @@ int main(int argc, char **argv)
 		CHECK(fake_point_count == 1, "beacons with no call to be had: %ld", fake_point_count - 1);
 		fake_may_call = TRUE;
 		fake_glassed = FALSE;
-		fake_point_count = 0;
-		royale_hud_draw_beacons(0, 0);
-		CHECK(!fake_point_count, "beacons in Royale: %ld", fake_point_count);
+		fake_frame();
+		CHECK(!fake_point_count, "waypoints in Royale: %ld", fake_point_count);
 		fake_glassed = TRUE;
 		fake_alive = FALSE;
 		fake_frame();

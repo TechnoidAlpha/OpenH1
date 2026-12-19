@@ -53,15 +53,15 @@ real glassed_map_contour(real height, real slope, real step, real offset, real w
 lobby to its end, before the results (phase: enum royale_phase) */
 boolean glassed_map_shown(boolean glassed, short phase);
 
-/* what is said of safe ground, to a player on the island: everything glassed
-already, the part of the fire's sweep (0 to 1) its next surge ends at, and
-how deep the player is behind the front and behind that surge's (world
-units, under 0 ahead of it) */
 /* a beacon's colour, the HUD's blue, and a supply pod's and the next
 surge's, pale; on the map and in the world (royale_hud.c) */
 #define GLASSED_MAP_BLUE 0x002896FFUL
 #define GLASSED_MAP_NEXT 0x00FFE6E6UL
 
+/* what is said of safe ground, to a player on the island: everything glassed
+already, the part of the fire's sweep (0 to 1) its next surge ends at, and
+how deep the player is behind the front and behind that surge's (world
+units, under 0 ahead of it) */
 enum glassed_map_safety
 {
 	_glassed_map_safety_glassed, /* the whole island is */
@@ -70,6 +70,14 @@ enum glassed_map_safety
 	_glassed_map_safety_here,
 };
 short glassed_map_safety(boolean everything, real target, real depth, real target_depth);
+
+/* the way from a local player's place to safe ground, the map's words' and
+the HUD's arrow's (royale_hud.c): the fire's own (royale_beam_hud_state: its
+way and how far) turned to the nearest land the next surge leaves, where
+straight away from the beam may be land that burns as well. FALSE, and
+nothing changed, when none is left */
+struct royale_beam_hud_state;
+boolean glassed_map_safe_way(short local_player_index, real_point3d const *point, struct royale_beam_hud_state *beam);
 
 /* how far (metres) a place is from the fire's front, a ring of a radius
 about its point; 0 inside it (the beam's own depth is the nearer of this
