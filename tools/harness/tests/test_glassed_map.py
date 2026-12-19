@@ -1,7 +1,7 @@
 """Glassed's map screen (port/linux/game/glassed_map.c, glassed_map_screen.c): the world's places on the map and in the
 picture from above, the contour lines' heights as the texture's own rows are made, the glassed ground's red, the rings, the
 screen's layout in each view, and the scoreboard's control through game_engine.c's own frame: the map while it is held in a
-Glassed game, the scores in every other; and that the game still asks each of its parts. How the island is made is
+Glassed game, the scores after a tap and in every other; and that the game still asks each of its parts. How the island is made is
 test_glassed_map_making.py's, what the screen says test_glassed_map_words.py's."""
 
 import re
@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run, structure  # noqa: E402
 
 CASES = ["box", "place", "off-map", "picture", "contours", "wash", "ring", "names", "facing", "fire-metres",
-         "layout", "shown", "held-glassed", "held-royale", "held-results"]
+         "layout", "shown", "held-glassed", "held-royale", "held-results", "tap-hold", "tap-alone", "tap-pinned", "tap-split"]
 
 # a fault, the case that must catch it, and the check's message it must fail at
 NEGATIVE_CONTROLS = {
@@ -93,7 +93,7 @@ NEGATIVE_CONTROLS = {
     "shown-royale": (("return glassed && phase > ROYALE_PHASE_NONE", "return phase > ROYALE_PHASE_NONE"), "shown",
                      "shown in Royale"),
     "held-in-royale": (("return glassed && phase > ROYALE_PHASE_NONE", "return phase > ROYALE_PHASE_NONE"), "held-royale",
-                       "the map drawn in Royale"),
+                       "Royale's scores drawn in 0"),
     # the rule not asked as the control is held
     "rule-skipped": (("if (!glassed_map_shown(royale_glassed(), (short)royale_phase()) || !glassed ||", "if (!glassed ||"),
                      "held-results", "the results"),
@@ -102,6 +102,31 @@ NEGATIVE_CONTROLS = {
     # the control no longer brings the map
     "hook-gone": (("if (glassed_map_draw((short)local_player_index, alpha))", "if (0)"), "held-glassed",
                   "the map drawn in"),
+    # (the tap) counted in frames, or not waited for: the map flashes up
+    "tap-frames": (("press->seconds += seconds;", "press->seconds += 1.0f / 30.0f;"), "tap-hold", "a second: "),
+    "tap-flashes": (("#define GLASSED_MAP_TAP_SECONDS 0.2f", "#define GLASSED_MAP_TAP_SECONDS 0.0f"), "tap-hold",
+                    "a tap has"),
+    # ... not known, or known for ever, or any press taken for one
+    "tap-unknown": (("press->tapped = press->seconds < GLASSED_MAP_TAP_SECONDS;", "press->tapped = FALSE;"), "tap-hold",
+                    "held after a tap"),
+    "tap-for-ever": ((" && press->seconds + seconds <= GLASSED_MAP_TAP_AGAIN_SECONDS)", ")"), "tap-alone", "long after a tap"),
+    "tap-any-press": (("press->tapped = press->seconds < GLASSED_MAP_TAP_SECONDS;", "press->tapped = TRUE;"), "tap-alone",
+                      "a hold soon after a hold"),
+    # the map still said to be up once it has gone
+    "map-stays": (("\tif (!glassed_map_presses[local_player_index].held)\n\t\tglassed_map_presses[local_player_index].shows = "
+                     "_glassed_map_shows_nothing;\n", "\n"), "tap-alone", "a tap after the map has gone"),
+    # the scores lost to a frame of no time
+    "scores-lost": (("\tif (!glassed_map_presses[local_player_index].held)\n", "\n"), "tap-hold", "held after a tap"),
+    # ... closed on a player picking one
+    "pin-lost": (("== _glassed_map_shows_scores && !pinned)", "== _glassed_map_shows_scores)"), "tap-pinned", "pinned and held"),
+    # one player's control for all
+    "tap-shared": (("&glassed_map_presses[local_player_index], held", "&glassed_map_presses[0], held"), "tap-split", "maps"),
+    # the control kept in Royale
+    "tap-in-royale": (("\tif (royale_glassed())\n\t\tglassed_map_press_update(", "\tif (1)\n\t\tglassed_map_press_update("),
+                      "held-royale", "Royale's control"),
+    # the control not told of
+    "control-gone": (("gamepad && gamepad->buttons[_gamepad_binary_button_back],", "FALSE,"), "held-glassed",
+                     "the map drawn in"),
     # the scores drawn over it
     "scores-too": (("\t\t\tgame_engine_scoreboard_closed(local_player_index);\n\t\telse\n\t\t\tgame_engine_rasterize",
                     "\t\t\tgame_engine_scoreboard_closed(local_player_index);\n\t\tgame_engine_rasterize"), "held-glassed",
@@ -135,11 +160,13 @@ def generated(fault=None):
         defines(header), defines(island), defines(read(SCREEN).replace("GLASSED_SCREEN_MAXIMUM_MARKERS", "18")),
         enum_with(read("port/linux/game/royale.h"), "ROYALE_PHASE_NONE = -1"),
         structure(header, "glassed_map_box"), structure(header, "glassed_map_layout"),
+        enum_with(header, "_glassed_map_shows_nothing,"), structure(header, "glassed_map_press"),
         structure(screen, "glassed_map_label"), structure(screen, "glassed_map_view"),
         definition(screen, "static real const glassed_map_name_moves[][2] ="),
         enum_with(island, "_glassed_map_off,"), enum_with(island, "_glassed_map_shade_lines,"),
         definition(island, "static struct\n{\n\tshort stage;", "} glassed_map;"),
-        definition(screen, "static struct\n{\n\tlong frame_index;\n\treal alpha;", "} glassed_map_held[MAXIMUM_LOCAL_PLAYERS];")])),
+        definition(screen, "static struct\n{\n\tlong frame_index;\n\treal alpha;", "} glassed_map_held[MAXIMUM_LOCAL_PLAYERS];"),
+        definition(screen, "static struct glassed_map_press", "glassed_map_presses[MAXIMUM_LOCAL_PLAYERS];")])),
         ("generated.inc", "\n\n".join([
             function(read("port/linux/game/glassed_screen.c"), "glassed_screen_map_point"),
             *(function(island, name) for name in (
@@ -150,7 +177,7 @@ def generated(fault=None):
                 "glassed_map_shown", "glassed_map_fire_metres", "glassed_map_layout_make", "glassed_map_world_point", "glassed_map_model_point",
                 "glassed_map_keep", "glassed_map_gap_add", "glassed_map_label_add", "glassed_map_name_room",
                 "glassed_map_name_place", "glassed_map_turn", "glassed_map_marker", "glassed_map_line_open",
-                "glassed_map_ring", "glassed_map_draw", "glassed_map_let_go")),
+                "glassed_map_ring", "glassed_map_press_update", "glassed_map_control", "glassed_map_draw", "glassed_map_let_go")),
             function(engine, "game_engine_post_rasterize_in_game")]))]
     # (the harness reads the sources with CRLF as LF)
     if fault:

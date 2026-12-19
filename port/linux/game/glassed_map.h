@@ -113,10 +113,33 @@ void glassed_map_texture_missing(void);
 /* debug.network_test: what the map did and cost goes to the log */
 boolean glassed_map_logs(void);
 
+/* the scoreboard's control, a player's own: held, it has the map up; a quick
+tap and then a press that is held, the scores, for as long as it is */
+enum glassed_map_shows
+{
+	_glassed_map_shows_nothing, /* (a press that may yet be a tap, or was one) */
+	_glassed_map_shows_map,
+	_glassed_map_shows_scores,
+};
+struct glassed_map_press
+{
+	boolean held;
+	boolean tapped; /* the last press was a tap */
+	short shows; /* enum glassed_map_shows */
+	real seconds; /* since it was pressed, or let go */
+};
+/* ... as of this frame, seconds after the last; the scores pinned open
+(game_engine.c's scoreboard_pad_update) stay up whatever it does */
+void glassed_map_press_update(struct glassed_map_press *press, boolean held, boolean pinned, real seconds);
+
+/* (game_engine.c's, every frame of a local player's view) the control, for
+glassed_map_draw */
+void glassed_map_control(short local_player_index, boolean held, boolean pinned, real seconds);
 /* (game_engine.c's, the scoreboard's control held or let go a moment ago)
-the map drawn over a local player's view, faded to alpha: FALSE, and
-nothing drawn, when the scores are to show as ever (every other game, and a
-Glassed game's results) */
+the map drawn over a local player's view, faded to alpha, or nothing while
+the press may be a tap: FALSE, and nothing drawn, when the scores are to
+show as ever (every other game, a Glassed game's results, and the press
+after a tap) */
 boolean glassed_map_draw(short local_player_index, real alpha);
 /* (the same, while the control is not held) */
 void glassed_map_let_go(short local_player_index);

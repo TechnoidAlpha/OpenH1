@@ -330,6 +330,13 @@ static void fake_draw(real width, real height)
 }
 
 /* the words that begin so (NONE: no such), and how often just these were */
+/* the scoreboard's control held by a local player long enough for the map */
+static void fake_hold(short local_player_index)
+{
+	glassed_map_control(local_player_index, TRUE, FALSE, 0.1f);
+	glassed_map_control(local_player_index, TRUE, FALSE, 1.0f);
+}
+
 static long fake_said(char const *words)
 {
 	long index;
@@ -797,10 +804,22 @@ int main(int argc, char **argv)
 			fake_calling = NONE;
 			fake_draw(views[index].width, views[index].height);
 			CHECK(fake_said("HOLD ACTION") == NONE && fake_said("CALLING") == NONE, "an action with nothing to do");
+			/* (the footer: how to have the scores, in its place) */
+			text = fake_said("DOUBLE TAP FOR SCORES");
+			other = fake_said("LET GO TO CLOSE");
+			CHECK((text == NONE) == layout->compact && (other == NONE) == layout->compact,
+				"%.0f x %.0f: the footer does not say how to have the scores", views[index].width, views[index].height);
+			/* (21 letters from its right edge, the other's fifteen from its left, each at most 11 units wide) */
+			CHECK(text == NONE || (fake_text[text].y == fake_text[other].y && fake_text[text].justification == 1 &&
+				fake_text[text].x + fake_text[text].width <= layout->x1 && fake_text[text].x + fake_text[text].width -
+				21.0f * 11.0f * layout->text > fake_text[other].x + 15.0f * 11.0f * layout->text),
+				"%.0f x %.0f: how to have the scores over the footer's words", views[index].width, views[index].height);
 			fake_may_call = fake_callable = fake_in_reach = TRUE;
 			fake_draw(views[index].width, views[index].height);
 			text = fake_said("HOLD ACTION TO CALL A PELICAN");
 			CHECK(text != NONE, "%.0f x %.0f: the call for a Pelican not said", views[index].width, views[index].height);
+			CHECK(fake_said("DOUBLE TAP FOR SCORES") == NONE, "%.0f x %.0f: the scores' words under the call",
+				views[index].width, views[index].height);
 			CHECK(fake_text[text].x >= layout->x0 && fake_text[text].x + fake_text[text].width <= layout->x1 &&
 				fake_text[text].y >= layout->y0 && fake_text[text].y + glassed_map_text_height(layout->text) <= layout->y1,
 				"%.0f x %.0f: the call off the panel", views[index].width, views[index].height);
@@ -850,6 +869,7 @@ int main(int argc, char **argv)
 		fake_fire(0.0f, 100 * TICKS);
 		fake_model_make();
 		render.frame_index = 500;
+		fake_hold(1);
 		CHECK(!glassed_map_up(1), "up before it is held");
 		CHECK(glassed_map_draw(1, 0.3f) && !glassed_map_up(1), "up while it is mostly clear");
 		render.frame_index++;
@@ -867,13 +887,15 @@ int main(int argc, char **argv)
 		CHECK(!glassed_map_up(1), "up over the results");
 		fake_phase = ROYALE_PHASE_PLAY;
 		glassed_map_draw(1, 1.0f);
+		glassed_map_control(1, FALSE, FALSE, 0.1f);
 		glassed_map_let_go(1);
 		CHECK(!glassed_map_up(1), "up once it is let go");
+		fake_hold(1);
 		glassed_map_draw(1, 1.0f);
 		glassed_map_name_at[1][3] = 4;
 		CHECK(!fake_clocks && !fake_log_lines, "timed with the log off");
 		glassed_map_screen_reset();
-		CHECK(!glassed_map_up(1) && !glassed_map_name_at[1][3], "kept after the match");
+		CHECK(!glassed_map_up(1) && !glassed_map_name_at[1][3] && !glassed_map_presses[1].held, "kept after the match");
 		return 0;
 	}
 	CASE("log")
@@ -884,6 +906,7 @@ int main(int argc, char **argv)
 		fake_fire(0.0f, 100 * TICKS);
 		fake_model_make();
 		fake_logs = TRUE;
+		fake_hold(0);
 		for (index = 0; index < 10; index++, render.frame_index++)
 			glassed_map_draw(0, 1.0f);
 		glassed_map_let_go(0);

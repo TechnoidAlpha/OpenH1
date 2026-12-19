@@ -5696,6 +5696,9 @@ static void game_engine_post_rasterize_in_game(
 	}
 
 	fade = PIN(fade, 0.0f, 1.0f);
+	/* (port: what the button has up in a Glassed game: glassed_map.h) */
+	glassed_map_control((short)local_player_index, gamepad && gamepad->buttons[_gamepad_binary_button_back],
+		scoreboard_view_get(local_player_index)->pinned, main_get_seconds_elapsed());
 	if (fade > 0.0f)
 	{
 		real alpha = linear_to_non_linear_alpha(fade);

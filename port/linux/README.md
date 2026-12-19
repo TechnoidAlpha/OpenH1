@@ -628,7 +628,7 @@ the other way side to side. Refer to
 | a vehicle's second weapon: the Scorpion's machine gun, the Banshee's fuel rod (in such a seat the right click does only this, as Halo PC's did) | right mouse button (G too) |
 | zoom in a step, to the closest and no further, as in MCC | (unbound) |
 | zoom out a step, to no zoom | (unbound) |
-| show the scores (hold) | tab |
+| show the scores (hold; in Glassed the map: tap, then hold, for the scores) | tab |
 | pause menu | escape |
 | screenshot | F10 |
 | report a problem to the developers (refer to "Reports") | F8 |
@@ -1003,7 +1003,12 @@ foot. These are the statistics the game keeps of each player; it keeps no
 accuracy or sprees. Enter (A) picks the next game and Esc (B) leaves, as
 before. The in-game scoreboard has the same rules and lit row, no Ping
 column in a game of this computer alone, and its prompts in a footer;
-players' names over their heads fade out while it shows.
+players' names over their heads fade out while it shows. In a Glassed game
+(`game.glassed`) holding its control (Back, or tab) shows the island's map
+instead. For the scoreboard, with its player menu and all the rest, tap the
+control and at once press it again and hold it; the next hold is the map
+again. After the match the control shows the scoreboard, as in every other
+game.
 
 The port's own screens use the screen's width up to 16:9: Settings,
 Multiplayer, the Server Browser (and the LAN list and Join by Link) and the
@@ -4096,8 +4101,9 @@ Only machines with the invite can find the game:
   again at once. In co-op, `bringto` brings every player to the host.
 - Players can vote to kick a player. The host turns this on or off with
   VOTE KICK in Server Setup > Teamplay Options (`network.votekick`; in
-  co-op, Server Setup > Voice and Voting). Hold the scoreboard key, right-click to
-  show the pointer, and click the name of the player. Then click **Start
+  co-op, Server Setup > Voice and Voting). Hold the scoreboard key (in Glassed,
+  tap it and then hold it), right-click to show the pointer, and click the
+  name of the player. Then click **Start
   a vote to kick**. With a controller (or the keyboard), hold Back (the
   scoreboard key): a player is lit, and X (Enter) opens their menu. The
   D-pad (the arrow keys) moves the light and pins the scoreboard open, so
@@ -5149,7 +5155,7 @@ The Steam Frame's controllers are the halves of an Xbox controller:
 | The right hand reaching down to a weapon on the ground, gripping | Pick it up, or swap the one in hand for it (`vr.grab_world`, below; X held as ever) |
 | Either hand pushed into a control (a door's panel, a bridge's, a lift's) | Press it, as X (`vr.grab_world`, below; X as ever) |
 | Left bumper, right bumper | Flashlight, switch grenade |
-| D-pad (left controller), View, Menu | The menus' d-pad, Back (scoreboard), Start (pause) |
+| D-pad (left controller), View, Menu | The menus' d-pad, Back (scoreboard; in Glassed the map, and the scoreboard on a tap and then a hold), Start (pause) |
 | Both grips, held | Recentre: the head's place and heading become the player's eye and facing (not while the left hand holds a foregrip, nor while the hands hold a vehicle to lift it, nor on a Ghost's handlebars) |
 | Both grips on a Ghost's handles, turned as a bike's | Steer it, its guns aiming where the bars point (`vr.ghost_steering`, below) |
 | Both grips on a Warthog's wheel, turned as a car's | Steer it (`vr.warthog_steering`, below) |

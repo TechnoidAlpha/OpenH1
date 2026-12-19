@@ -112,6 +112,11 @@ the column's; and the map's beside the column's */
 #define GLASSED_MAP_FILL_FOOT 0xF4060C18UL
 #define GLASSED_MAP_FILL_BAND 0x90000000UL
 
+/* a press let go of sooner is a tap (the map waits for so long), and the
+next press comes this soon after one to have the scores up; seconds */
+#define GLASSED_MAP_TAP_SECONDS 0.2f
+#define GLASSED_MAP_TAP_AGAIN_SECONDS 0.3f
+
 #define GLASSED_MAP_METRES 3.048f
 /* a way to safe ground goes so far past the surge (world units, as the
 HUD's) */
@@ -270,6 +275,9 @@ static struct
 	unsigned long most;
 } glassed_map_held[MAXIMUM_LOCAL_PLAYERS];
 
+/* each local player's scoreboard control */
+static struct glassed_map_press glassed_map_presses[MAXIMUM_LOCAL_PLAYERS];
+
 /* ---------- the rules (pure) */
 
 boolean glassed_map_shown(
@@ -292,6 +300,31 @@ short glassed_map_safety(
 		return _glassed_map_safety_nowhere;
 	/* (safe: past where the next surge lands) */
 	return depth > 0.0f || target_depth > 0.0f ? _glassed_map_safety_away : _glassed_map_safety_here;
+}
+
+void glassed_map_press_update(
+	struct glassed_map_press *press,
+	boolean held,
+	boolean pinned,
+	real seconds)
+{
+	if (held == press->held)
+		press->seconds += seconds;
+	else
+	{
+		/* (pressed: again soon after a tap, the scores; else the map once it
+		is too long for a tap, or at once where the map is still up) */
+		if (!held)
+			press->tapped = press->seconds < GLASSED_MAP_TAP_SECONDS;
+		else if (press->tapped && press->seconds + seconds <= GLASSED_MAP_TAP_AGAIN_SECONDS)
+			press->shows = _glassed_map_shows_scores;
+		else if (press->shows == _glassed_map_shows_scores && !pinned)
+			press->shows = _glassed_map_shows_nothing;
+		press->held = held;
+		press->seconds = 0.0f;
+	}
+	if (held && press->shows == _glassed_map_shows_nothing && press->seconds >= GLASSED_MAP_TAP_SECONDS)
+		press->shows = _glassed_map_shows_map;
 }
 
 long glassed_map_fire_metres(
@@ -1239,8 +1272,8 @@ static real glassed_map_words(
 
 /* what holding action would do, or does, with its bar: the HUD's own line,
 which the panel covers; to the right in the footer, or over the map's foot
-where there is none */
-static void glassed_map_action(
+where there is none; FALSE for nothing */
+static boolean glassed_map_action(
 	struct glassed_map_view const *view)
 {
 	struct glassed_map_layout const *layout = &view->layout;
@@ -1254,7 +1287,7 @@ static void glassed_map_action(
 	if (!royale_hud_action_words(local_player_get_player_index(view->local_player_index), text, (short)NUMBEROF(text),
 		&progress))
 	{
-		return;
+		return FALSE;
 	}
 	if (layout->compact)
 	{
@@ -1280,6 +1313,7 @@ static void glassed_map_action(
 	}
 	glassed_map_text(view, x0, y - 0.5f * height, x1 - x0, layout->compact ? 2 : 1, layout->text, GLASSED_MAP_PALE, 1.0f,
 		text);
+	return TRUE;
 }
 
 /* the whole screen; the island goes so far across and down its texture */
@@ -1423,7 +1457,11 @@ static void glassed_map_screen(
 		}
 		glassed_map_text(view, layout->x0 + 12.0f * scale, footer, 400.0f * scale, 0, layout->text, GLASSED_MAP_PALE, 1.0f,
 			L"LET GO TO CLOSE");
-		glassed_map_action(view);
+		if (!glassed_map_action(view))
+		{
+			glassed_map_text(view, layout->x1 - 412.0f * scale, footer, 400.0f * scale, 1, layout->text, GLASSED_MAP_PALE,
+				1.0f, L"DOUBLE TAP FOR SCORES");
+		}
 		y = glassed_map_key(view, layout->column_y, beam_turn) + 3.0f * scale;
 		menu_shape_rounded_box(layout->column_x0, y, layout->column_x1, y + scale, 0.0f, 0.0f,
 			glassed_map_color(view, GLASSED_MAP_BLUE, 1.0f), 0);
@@ -1432,6 +1470,16 @@ static void glassed_map_screen(
 }
 
 /* ---------- the module */
+
+void glassed_map_control(
+	short local_player_index,
+	boolean held,
+	boolean pinned,
+	real seconds)
+{
+	if (royale_glassed())
+		glassed_map_press_update(&glassed_map_presses[local_player_index], held, pinned, seconds);
+}
 
 boolean glassed_map_draw(
 	short local_player_index,
@@ -1449,6 +1497,8 @@ boolean glassed_map_draw(
 	{
 		return FALSE;
 	}
+	if (glassed_map_presses[local_player_index].shows != _glassed_map_shows_map)
+		return glassed_map_presses[local_player_index].shows == _glassed_map_shows_nothing;
 	memset(&view, 0, sizeof(view));
 	view.local_player_index = local_player_index;
 	view.alpha = alpha;
@@ -1487,6 +1537,8 @@ void glassed_map_let_go(
 			glassed_map_held[local_player_index].most);
 	}
 	memset(&glassed_map_held[local_player_index], 0, sizeof(glassed_map_held[local_player_index]));
+	if (!glassed_map_presses[local_player_index].held)
+		glassed_map_presses[local_player_index].shows = _glassed_map_shows_nothing;
 }
 
 boolean glassed_map_up(
@@ -1501,5 +1553,6 @@ void glassed_map_screen_reset(
 	void)
 {
 	memset(glassed_map_held, 0, sizeof(glassed_map_held));
+	memset(glassed_map_presses, 0, sizeof(glassed_map_presses));
 	memset(glassed_map_name_at, 0, sizeof(glassed_map_name_at));
 }

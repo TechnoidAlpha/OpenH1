@@ -7,7 +7,7 @@ places' names' agree), where they fall in the picture from above, the
 contour lines' heights as the texture's rows are made, the glassed ground's
 red, the rings, the screen's layout in each view, and the scoreboard's
 control (source/game/game_engine.c): the map while it is held in a Glassed
-game, the scores in every other. test_glassed_map.py takes the code
+game, the scores after a tap and in every other. test_glassed_map.py takes the code
 (generated.inc).
 */
 
@@ -81,14 +81,16 @@ struct glassed_screen_model { short count; };
 struct scoreboard_view { boolean pinned; };
 static struct { short local_player_index; struct render_camera camera; long frame_index; } render = { 0, { { 0, 0, 853, 480 } } };
 static struct { real hud_message_timers[MAXIMUM_LOCAL_PLAYERS]; short postgame_state; } game_engine_globals;
-static struct gamepad_state fake_pad;
+static struct gamepad_state fake_pads[MAXIMUM_LOCAL_PLAYERS];
 static struct player_datum fake_player;
-static struct scoreboard_view fake_scoreboard;
+static struct scoreboard_view fake_scoreboards[MAXIMUM_LOCAL_PLAYERS];
+static real fake_elapsed = 1.0f / 30.0f;
 static struct royale_glassed_config fake_config = { { -80.5f, -80.0f }, { 102.5f, 76.5f } };
 static int fake_engine_there, *game_engine = &fake_engine_there, *hud_globals = &fake_engine_there;
 static boolean fake_glassed;
 static short fake_phase;
 static long fake_maps, fake_scores;
+static long fake_maps_of[MAXIMUM_LOCAL_PLAYERS], fake_scores_of[MAXIMUM_LOCAL_PLAYERS];
 static real fake_map_alpha;
 static long local_player_get_player_index(short local_player_index) { return 0x12340000L + local_player_index; }
 static long local_player_get_next(long after) { return after == NONE ? 0 : NONE; }
@@ -96,11 +98,15 @@ static struct player_datum *player_get(long player_index) { return &fake_player;
 static boolean network_coop_active(void) { return FALSE; }
 static boolean campaign_score_hud_active(void) { return FALSE; }
 static void internal_rasterize_target_name(long player_index) { }
-static struct gamepad_state const *input_get_gamepad_state(long index) { return &fake_pad; }
-static struct scoreboard_view *scoreboard_view_get(long local_player_index) { return &fake_scoreboard; }
-static real main_get_seconds_elapsed(void) { return 1.0f / 30.0f; }
+static struct gamepad_state const *input_get_gamepad_state(long index) { return &fake_pads[index]; }
+static struct scoreboard_view *scoreboard_view_get(long local_player_index) { return &fake_scoreboards[local_player_index]; }
+static real main_get_seconds_elapsed(void) { return fake_elapsed; }
 static real linear_to_non_linear_alpha(real alpha) { return alpha; }
-static void game_engine_rasterize_in_game_score(long player_index, real alpha) { fake_scores++; }
+static void game_engine_rasterize_in_game_score(long player_index, real alpha)
+{
+	fake_scores++;
+	fake_scores_of[player_index - 0x12340000L]++;
+}
 static void game_engine_scoreboard_closed(long local_player_index) { }
 static void game_engine_rasterize_voice_speakers(void) { }
 static boolean royale_active(void) { return TRUE; }
@@ -122,6 +128,7 @@ static void glassed_map_screen(struct glassed_map_view *view, struct glassed_scr
 	real down)
 {
 	fake_maps++;
+	fake_maps_of[view->local_player_index]++;
 	fake_map_alpha = view->alpha;
 }
 
@@ -154,6 +161,9 @@ static void fake_game(boolean glassed, short phase)
 {
 	memset(&game_engine_globals, 0, sizeof(game_engine_globals));
 	memset(glassed_map_held, 0, sizeof(glassed_map_held));
+	memset(glassed_map_presses, 0, sizeof(glassed_map_presses));
+	memset(fake_maps_of, 0, sizeof(fake_maps_of));
+	memset(fake_scores_of, 0, sizeof(fake_scores_of));
 	fake_glassed = glassed;
 	fake_phase = phase;
 	fake_maps = fake_scores = 0;
@@ -162,9 +172,16 @@ static void fake_game(boolean glassed, short phase)
 /* so many frames, the scoreboard's control held in them or not */
 static void fake_frames(short count, boolean held)
 {
-	fake_pad.buttons[_gamepad_binary_button_back] = (unsigned char)held;
+	fake_pads[0].buttons[_gamepad_binary_button_back] = (unsigned char)held;
 	while (count-- > 0)
 		game_engine_post_rasterize_in_game();
+}
+
+/* ... for so long, at the frame rate set, forgetting what was drawn before */
+static void fake_seconds(real seconds, boolean held)
+{
+	fake_maps = fake_scores = 0;
+	fake_frames((short)(seconds / fake_elapsed + 0.5f), held);
 }
 
 /* b30's land box (port/assets/glassed/b30.toml) */
@@ -591,12 +608,101 @@ int main(int argc, char **argv)
 		CHECK(!fake_maps && !fake_scores, "something shown with the control let go: %ld maps, %ld scores", fake_maps,
 			fake_scores);
 		fake_frames(60, TRUE);
-		CHECK(fake_maps == 60, "held for 60 frames, the map drawn in %ld", fake_maps);
+		CHECK(fake_maps >= 53 && fake_maps <= 54, "held for 60 frames, the map drawn in %ld", fake_maps);
 		CHECK(!fake_scores, "the scores drawn over the map: %ld", fake_scores);
 		CHECK(near_to(fake_map_alpha, 1.0f, 0.001f), "held for two seconds, the map at %.2f", fake_map_alpha);
 		fake_frames(60, FALSE);
-		CHECK(fake_maps > 60 && fake_maps < 90, "the map not faded out in a second: drawn in %ld frames", fake_maps);
+		CHECK(fake_maps > 60 && fake_maps < 84, "the map not faded out in a second: drawn in %ld frames", fake_maps);
 		CHECK(glassed_map_held[0].frames == 0, "the map's cost not written once it is let go");
+		return 0;
+	}
+	CASE("tap-hold")
+	{
+		/* a quick tap, then held: the scores from its first frame to the last, never the map; then a plain hold is the map
+		again. The same at any frame rate */
+		static real const rates[] = { 20.0f, 30.0f, 60.0f, 144.0f, 500.0f };
+		short index;
+
+		for (index = 0; index < NUMBEROF(rates); index++)
+		{
+			real rate = rates[index];
+
+			fake_game(TRUE, ROYALE_PHASE_PLAY);
+			fake_elapsed = 1.0f / rate;
+			fake_seconds(0.1f, TRUE);
+			CHECK(!fake_maps && !fake_scores, "%.0f a second: a tap has %ld maps, %ld scores up", rate, fake_maps,
+				fake_scores);
+			fake_seconds(0.2f, FALSE);
+			CHECK(!fake_maps && !fake_scores, "%.0f a second: after a tap, %ld maps, %ld scores", rate, fake_maps,
+				fake_scores);
+			/* (a frame of no time, the fade not begun) */
+			fake_elapsed = 0.0f;
+			fake_frames(1, TRUE);
+			fake_elapsed = 1.0f / rate;
+			fake_seconds(1.0f, TRUE);
+			CHECK(!fake_maps && fake_scores >= (long)rate - 1, "%.0f a second: held after a tap, %ld maps, %ld scores", rate,
+				fake_maps, fake_scores);
+			fake_seconds(1.0f, FALSE);
+			CHECK(!fake_maps && fake_scores > 0 && fake_scores < (long)(0.6f * rate),
+				"%.0f a second: let go of, %ld maps, %ld scores", rate, fake_maps, fake_scores);
+			fake_seconds(1.0f, TRUE);
+			CHECK(!fake_scores && fake_maps > (long)(0.75f * rate), "%.0f a second: the next hold, %ld maps, %ld scores", rate,
+				fake_maps, fake_scores);
+		}
+		return 0;
+	}
+	CASE("tap-alone")
+	{
+		/* a tap with nothing after it shows nothing; a hold too long after one, or after another hold, is the map */
+		fake_game(TRUE, ROYALE_PHASE_PLAY);
+		fake_seconds(0.1f, TRUE);
+		fake_seconds(0.4f, FALSE);
+		CHECK(!fake_maps && !fake_scores, "a tap alone: %ld maps, %ld scores", fake_maps, fake_scores);
+		fake_seconds(1.0f, TRUE);
+		CHECK(fake_maps && !fake_scores, "long after a tap: %ld maps, %ld scores", fake_maps, fake_scores);
+		fake_seconds(0.2f, FALSE);
+		fake_seconds(0.5f, TRUE);
+		CHECK(fake_maps == 15 && !fake_scores, "a hold soon after a hold: %ld maps of 15, %ld scores", fake_maps, fake_scores);
+		fake_seconds(1.0f, FALSE);
+		fake_seconds(0.1f, TRUE);
+		CHECK(!fake_maps && !fake_scores, "a tap after the map has gone: %ld maps, %ld scores", fake_maps, fake_scores);
+		return 0;
+	}
+	CASE("tap-pinned")
+	{
+		/* the scores pinned open (a player picked on them) stay with the control let go, and through a press of it */
+		fake_game(TRUE, ROYALE_PHASE_PLAY);
+		fake_seconds(0.1f, TRUE);
+		fake_seconds(0.1f, FALSE);
+		fake_seconds(0.5f, TRUE);
+		fake_scoreboards[0].pinned = TRUE;
+		fake_seconds(2.0f, FALSE);
+		CHECK(!fake_maps && fake_scores == 60, "pinned and let go of: %ld maps, %ld scores of 60", fake_maps, fake_scores);
+		fake_seconds(1.0f, TRUE);
+		CHECK(!fake_maps && fake_scores == 30, "pinned and held: %ld maps, %ld scores of 30", fake_maps, fake_scores);
+		fake_scoreboards[0].pinned = FALSE;
+		fake_seconds(1.0f, FALSE);
+		fake_seconds(1.0f, TRUE);
+		CHECK(fake_maps && !fake_scores, "once unpinned: %ld maps, %ld scores", fake_maps, fake_scores);
+		return 0;
+	}
+	CASE("tap-split")
+	{
+		/* two players' own controls: one taps and holds while the other holds */
+		short frame;
+
+		fake_game(TRUE, ROYALE_PHASE_PLAY);
+		for (frame = 0; frame < 60; frame++)
+		{
+			fake_pads[0].buttons[_gamepad_binary_button_back] = frame >= 10;
+			fake_pads[1].buttons[_gamepad_binary_button_back] = frame < 3 || frame >= 7;
+			for (render.local_player_index = 0; render.local_player_index < 2; render.local_player_index++)
+				game_engine_post_rasterize_in_game();
+		}
+		CHECK(fake_maps_of[0] > 40 && !fake_scores_of[0], "the first, who held: %ld maps, %ld scores", fake_maps_of[0],
+			fake_scores_of[0]);
+		CHECK(!fake_maps_of[1] && fake_scores_of[1] == 53, "the second, who tapped first: %ld maps, %ld scores of 53",
+			fake_maps_of[1], fake_scores_of[1]);
 		return 0;
 	}
 	CASE("held-royale")
@@ -605,6 +711,7 @@ int main(int argc, char **argv)
 		fake_frames(60, TRUE);
 		CHECK(!fake_maps, "the map drawn in Royale in %ld frames", fake_maps);
 		CHECK(fake_scores == 60, "Royale's scores drawn in %ld of 60 frames", fake_scores);
+		CHECK(!glassed_map_presses[0].held, "Royale's control kept for the map");
 		return 0;
 	}
 	CASE("held-results")
