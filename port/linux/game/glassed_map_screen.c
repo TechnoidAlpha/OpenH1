@@ -104,6 +104,7 @@ the column's; and the map's beside the column's */
 #define GLASSED_MAP_NEXT 0x00FFE6E6UL
 #define GLASSED_MAP_RED 0x00FF552BUL
 #define GLASSED_MAP_GREY 0x0092A8BCUL
+#define GLASSED_MAP_DARK 0x00060C18UL
 /* (the glassed ground as the red over the island comes out: the key's) */
 #define GLASSED_MAP_GROUND 0x006B5A60UL
 /* the panel's fill, its top to its foot; its header and footer, darker */
@@ -891,12 +892,20 @@ static void glassed_map_marker(
 	real scale = view->layout.scale;
 	real height = GLASSED_MAP_SPRITE * scale;
 	pixel32 color;
+	real turn;
+	short index;
 
 	switch (marker->kind)
 	{
 	case GLASSED_SCREEN_MARKER_YOU:
-		glassed_map_sprite_draw(&glassed_map_arrow, x, y, GLASSED_MAP_YOU * scale,
-			glassed_map_turn(cosf(marker->facing), -sinf(marker->facing)), glassed_map_color(view, GLASSED_MAP_BLUE, 1.0f));
+		/* (over anything: the sprite's inside is thin, so dark under it
+		first, and its own colour twice) */
+		turn = glassed_map_turn(cosf(marker->facing), -sinf(marker->facing));
+		for (index = 0; index < 5; index++)
+		{
+			glassed_map_sprite_draw(&glassed_map_arrow, x, y, (index < 3 ? GLASSED_MAP_YOU + 3.0f : GLASSED_MAP_YOU) * scale,
+				turn, glassed_map_color(view, index < 3 ? GLASSED_MAP_DARK : GLASSED_MAP_BLUE, 1.0f));
+		}
 		break;
 	case GLASSED_SCREEN_MARKER_SQUAD:
 		/* (downed: on and off, as the HUD's triangle over them) */
