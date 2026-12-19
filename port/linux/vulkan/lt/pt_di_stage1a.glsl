@@ -333,6 +333,8 @@ bool di_try_static_fast_skip(ivec2 pixel, uvec4 surf, float depth_m, float rough
         pcls == WF_DI_CLASS_STATIC && pidx < count &&
         pW > 0.0 && !isinf(pW) && !isnan(pW) && wf_di_rg32_target(pr) > 0.0))
         return false;
+    if ((wf_hot_lamp_kind(pidx) & LT2_BAKE_LAMP_ANIMATED) != 0u)
+        return false;
     bool gd = di_check_gi_defer(pixel, prev_m, ps, exp_m, 0u, min(pm, 16u), quad_di);
     uint out_y = (pr.y & ~WF_DI_PACK_GI_DEFER) | (gd ? WF_DI_PACK_GI_DEFER : 0u);
     WF_RECORD(pixel, 2u, vec4(pcls, pidx, pm, pW));
@@ -363,12 +365,16 @@ bool di_bvh_imp_below(uint root_idx, vec3 p, vec3 face, float thresh)
 }
 
 // Fast initial static-lamp draw with hoisted hot_ok, exact convex-hull receiver-horizon culling
-// BEFORE Arvo solid-angle sampling, zero-radiance early skip, and direct u_density (= drawn)
-// algebra (cancelling density = drawn / area_scale with u_density = density * area_scale).
+// BEFORE Arvo solid-angle sampling, zero-radiance early skip, direct u_density (= drawn)
+// algebra, and exported (l_dir, nl, lit, y_unoff, norm_pk, col_pk, area_plain) so the caller's
+// 4-8x candidate loop avoids duplicate inversesqrt/dot/smoothstep and Temporal MIS evaluates
+// p1_of_0 on plain hot triangles with ZERO SSBO fetches.
 bool di_stage1a_lamp_draw(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi,
     bool fast_arvo, bool hot_ok, bool is_matte,
-    out vec3 y, out float u_density, out float bound, out bool is_still,
-    out vec3 e_out, out float e_lum_out)
+    out vec3 y, out vec3 y_unoff, out vec3 l_dir, out float nl_out, out float lit_out,
+    out float u_density, out float bound, out bool is_still,
+    out vec3 e_out, out float e_lum_out,
+    out uint norm_pk_out, out uint col_pk_out, out float area_plain_out)
 {
     uint hat = LT2_HOT_LAMP_HEADER_WORDS + (k << 3u);
     vec3 p0;
@@ -390,11 +396,18 @@ bool di_stage1a_lamp_draw(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi,
     bool is_quad = (kind & LT2_BAKE_LAMP_QUAD) != 0u;
     float lift = float(kind_word >> LT2_BAKE_LAMP_KIND_BITS) * LT2_BAKE_LAMP_LIFT_UNIT;
     y = p0;
+    y_unoff = p0;
+    l_dir = vec3(0.0);
+    nl_out = 0.0;
+    lit_out = 0.0;
     u_density = 1.0;
     bound = 0.0;
     is_still = (base_kind == LT2_BAKE_LAMP_STILL);
     e_out = vec3(0.0);
     e_lum_out = 0.0;
+    norm_pk_out = 0u;
+    col_pk_out = 0u;
+    area_plain_out = 0.0;
 
     if (base_kind == LT2_BAKE_LAMP_TRIANGLE || base_kind == LT2_BAKE_LAMP_FIXTURE)
     {
@@ -475,7 +488,7 @@ bool di_stage1a_lamp_draw(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi,
         {
             if (d2_mid < arvo_thresh)
                 drawn = wf_quad_draw(p0, e1, e2, area, p, xi, true);
-            y = p0 + e1 * xi.x + e2 * xi.y;
+            y_unoff = p0 + e1 * xi.x + e2 * xi.y;
         }
         else
         {
@@ -484,25 +497,29 @@ bool di_stage1a_lamp_draw(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi,
             float s = sqrt(xi.x);
             b1_tri = s * (1.0 - xi.y);
             b2_tri = s * xi.y;
-            y = p0 + e1 * b1_tri + e2 * b2_tri;
+            y_unoff = p0 + e1 * b1_tri + e2 * b2_tri;
         }
         if (!(drawn > 0.0))
             return false;
         float area_scale = max(area, 1.0e-12);
         u_density = drawn;
-        vec3 to = y - p;
+        vec3 to = y_unoff - p;
         float d2 = dot(to, to);
-        if (!(d2 > 0.0))
+        if (!(d2 > 1.0e-12))
             return false;
         vec3 l = to * inversesqrt(d2);
         vec3 normal = facing * inv_f;
         float emitting = dot(normal, -l), fl = dot(flat_n, l);
         if (emitting <= 0.0 || fl <= 0.0)
             return false;
-        float lit = mix(fl, max(dot(n, l), 0.0), smoothstep(0.02, 0.35, fl));
+        float nl = max(dot(n, l), 0.0);
+        float lit = mix(fl, nl, smoothstep(0.02, 0.35, fl));
         if (lit <= 0.0)
             return false;
-        y = wf_offset(y, normal);
+        y = wf_offset(y_unoff, normal);
+        l_dir = l;
+        nl_out = nl;
+        lit_out = lit;
         vec3 col;
         if (use_hot_tri)
             col = wf_unpack_rgb9e5(col_pk);
@@ -511,7 +528,8 @@ bool di_stage1a_lamp_draw(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi,
             uint at = LT2_BAKE_LAMPS_AT + (k << 4u);
             col = vec3(wf_lamp_float(at + 12u), wf_lamp_float(at + 13u), wf_lamp_float(at + 14u));
         }
-        if ((kind & LT2_BAKE_LAMP_ANIMATED) != 0u)
+        bool is_anim = (kind & LT2_BAKE_LAMP_ANIMATED) != 0u;
+        if (is_anim)
             col = pt_wf_lamp_animated_radiance(kind_word, b1_tri, b2_tri, col);
         float col_lum = wf_luminance(col);
         if (!(col_lum > 0.0))
@@ -520,6 +538,12 @@ bool di_stage1a_lamp_draw(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi,
         float inv_pi_d2 = 1.0 / (LT2_BAKE_PI * d2_eff);
         bound = col_lum * fixture_fade * min(1.0, area * inv_pi_d2);
         float geom = fixture_fade * emitting * lit * area_scale * inv_pi_d2;
+        if (base_kind == LT2_BAKE_LAMP_TRIANGLE && use_hot_tri && !is_anim)
+        {
+            norm_pk_out = packSnorm2x16(wf_oct_encode(normal));
+            col_pk_out = col_pk;
+            area_plain_out = area;
+        }
         if (is_matte)
             e_lum_out = col_lum * geom;
         else
@@ -539,10 +563,14 @@ bool di_stage1a_lamp_draw(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi,
     Lt2Light light = lt2_light_record(row);
     Lt2LightMore more = lt2_light_more(row);
     y = lt2_light_point(light, more, light.position.xyz, p, xi);
+    y_unoff = y;
     vec3 to = y - p;
     float d2 = dot(to, to);
     if (!(d2 > 1.0e-8) || dot(flat_n, to) <= 0.0)
         return false;
+    l_dir = to * inversesqrt(d2);
+    nl_out = max(dot(n, l_dir), 0.0);
+    lit_out = 1.0;
     bound = wf_luminance(light.colour.rgb) / max(d2, max(light.extent.x * light.extent.x, LT2_BAKE_LAMP_NEAREST2));
     vec3 f = lt2_light_unshadowed(light, more, y, p, n, n);
     e_out = f;
@@ -550,174 +578,72 @@ bool di_stage1a_lamp_draw(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi,
     return e_lum_out > 0.0;
 }
 
-// Lean target+bound-only static lamp evaluator for temporal pairwise MIS (no WfUnifiedEval,
-// no unused diff/spec outputs, hoisted hot_ok, matte short-circuit).
-bool di_stage1a_eval_static_target(PtVertex v, uint k, uint lamp_count, vec2 u_uv,
-    bool hot_ok, bool is_matte, out float target, out float bound)
+// Lean target+bound-only wrapper over canonical di_eval_static_shaded_ctx (shares hoisted DiBrdfCtx
+// & hot_ok; unused ev/diff/spec outputs are dead-stripped by spirv-opt).
+bool di_stage1a_eval_static_target(PtVertex v, DiBrdfCtx ctx, uint k, uint lamp_count, vec2 u_uv,
+    bool hot_ok, out float target, out float bound)
 {
-    target = 0.0;
-    bound = 0.0;
-    if (k >= lamp_count)
+    WfUnifiedEval ev;
+    vec3 ud, us;
+    if (!di_eval_static_shaded_ctx(v, ctx, k, lamp_count, u_uv, hot_ok, ev, ud, us))
+    {
+        target = 0.0;
+        bound = 0.0;
         return false;
-
-    uint hat = LT2_HOT_LAMP_HEADER_WORDS + (k << 3u);
-    vec3 p0;
-    uint kind_word;
-    if (hot_ok)
-    {
-        uvec4 hw0 = wf_hot_lamp_uvec4(hat);
-        p0 = uintBitsToFloat(hw0.xyz);
-        kind_word = hw0.w;
     }
-    else
-    {
-        uint at = LT2_BAKE_LAMPS_AT + (k << 4u);
-        p0 = vec3(wf_lamp_float(at), wf_lamp_float(at + 1u), wf_lamp_float(at + 2u));
-        kind_word = wf_lamp_word(at + 3u);
-    }
-    uint kind = kind_word & ((1u << LT2_BAKE_LAMP_KIND_BITS) - 1u);
-    uint base_kind = kind & LT2_BAKE_LAMP_BASE_MASK;
-    bool is_quad = (kind & LT2_BAKE_LAMP_QUAD) != 0u;
-    float lift = float(kind_word >> LT2_BAKE_LAMP_KIND_BITS) * LT2_BAKE_LAMP_LIFT_UNIT;
+    target = ev.target;
+    bound = ev.bound;
+    return true;
+}
 
-    if (base_kind == LT2_BAKE_LAMP_TRIANGLE || base_kind == LT2_BAKE_LAMP_FIXTURE)
-    {
-        bool use_hot_tri = hot_ok && ((kind & LT2_HOT_LAMP_FALLBACK_BIT) == 0u);
-        vec3 e1, e2;
-        uint col_pk = 0u;
-        if (use_hot_tri)
-        {
-            uvec4 hw1 = wf_hot_lamp_uvec4(hat + 4u);
-            col_pk = hw1.w;
-            if (col_pk == 0u && (kind & LT2_BAKE_LAMP_ANIMATED) == 0u)
-                return false;
-            vec2 h0 = unpackHalf2x16(hw1.x);
-            vec2 h1 = unpackHalf2x16(hw1.y);
-            vec2 h2 = unpackHalf2x16(hw1.z);
-            e1 = vec3(h0.x, h0.y, h1.x);
-            e2 = vec3(h1.y, h2.x, h2.y);
-        }
-        else
-        {
-            uint at = LT2_BAKE_LAMPS_AT + (k << 4u);
-            e1 = vec3(wf_lamp_float(at + 4u), wf_lamp_float(at + 5u), wf_lamp_float(at + 6u));
-            e2 = vec3(wf_lamp_float(at + 8u), wf_lamp_float(at + 9u), wf_lamp_float(at + 10u));
-        }
-        vec3 rel = v.p - p0;
-        float b1_tri = 0.0, b2_tri = 0.0;
-        vec3 y;
-        if (is_quad)
-        {
-            y = p0 + e1 * u_uv.x + e2 * u_uv.y;
-        }
-        else
-        {
-            float s = sqrt(u_uv.x);
-            b1_tri = s * (1.0 - u_uv.y);
-            b2_tri = s * u_uv.y;
-            y = p0 + e1 * b1_tri + e2 * b2_tri;
-        }
-        vec3 to = y - v.p;
-        float d2 = dot(to, to);
-        if (!(d2 > 1.0e-12) || dot(v.face, to) <= 0.0)
-            return false;
-
-        vec3 facing = cross(e1, e2);
-        float f2 = dot(facing, facing);
-        if (!(f2 > 1.0e-24))
-            return false;
-        float inv_f = inversesqrt(f2);
-        float mag_f = f2 * inv_f;
-        if (dot(facing, rel) < -1.0e-5 * mag_f)
-            return false;
-        float area = is_quad ? mag_f : (0.5 * mag_f);
-        float fixture_fade = 1.0;
-        if (base_kind == LT2_BAKE_LAMP_FIXTURE)
-        {
-            float b1 = dot(cross(rel, e2), facing) / f2;
-            float b2 = dot(cross(e1, rel), facing) / f2;
-            if (b1 >= 0.0 && b2 >= 0.0 && (is_quad ? (b1 <= 1.0 && b2 <= 1.0) : (b1 + b2 <= 1.0)))
-                return false;
-            float d_back = dot(rel, facing) * inv_f;
-            float max_back = lift + 0.06;
-            if (d_back >= max_back)
-                return false;
-            fixture_fade = 1.0 - smoothstep(lift * 0.5, max_back, d_back);
-            if (!(fixture_fade > 0.0))
-                return false;
-        }
-        vec3 l = to * inversesqrt(d2);
-        vec3 normal = facing * inv_f;
-        float emitting = dot(normal, -l), fl = dot(v.face, l);
-        if (emitting <= 0.0 || fl <= 0.0)
-            return false;
-        float lit = mix(fl, max(dot(v.n, l), 0.0), smoothstep(0.02, 0.35, fl));
-        if (lit <= 0.0)
-            return false;
-        vec3 col;
-        if (use_hot_tri)
-            col = wf_unpack_rgb9e5(col_pk);
-        else
-        {
-            uint at = LT2_BAKE_LAMPS_AT + (k << 4u);
-            col = vec3(wf_lamp_float(at + 12u), wf_lamp_float(at + 13u), wf_lamp_float(at + 14u));
-        }
-        if ((kind & LT2_BAKE_LAMP_ANIMATED) != 0u)
-            col = pt_wf_lamp_animated_radiance(kind_word, b1_tri, b2_tri, col);
-        float col_lum = wf_luminance(col);
-        if (!(col_lum > 0.0))
-            return false;
-        float area_scale = max(area, 1.0e-12);
-        float d2_eff = max(d2, max(0.01, area * (1.0 / LT2_BAKE_PI)));
-        float inv_pi_d2 = 1.0 / (LT2_BAKE_PI * d2_eff);
-        bound = col_lum * fixture_fade * min(1.0, area * inv_pi_d2);
-        float geom = fixture_fade * emitting * lit * area_scale * inv_pi_d2;
-        if (is_matte)
-        {
-            target = col_lum * geom;
-        }
-        else
-        {
-            vec3 to_off = wf_offset(y, normal) - v.p;
-            float d2_off = dot(to_off, to_off);
-            if (!(d2_off > 1.0e-12))
-                return false;
-            vec3 l_dir = to_off * inversesqrt(d2_off);
-            vec3 e = col * geom;
-            bool allow_spec = !pt_mirror(v);
-            target = wf_unified_target(v, e, l_dir, allow_spec, false, WF_DI_CLASS_STATIC, false, false);
-        }
-        return (target > 0.0) && !isnan(target) && !isinf(target);
-    }
-
-    uint index = hot_ok
-        ? lt2_buffers[LT2_BUFFER_HOT_LAMPS].words[hat + 4u]
-        : wf_lamp_word(LT2_BAKE_LAMPS_AT + (k << 4u) + 4u);
-    if (index >= lt2_still_count())
+// Stage 1A primary-vertex decode: skips wf_decode_foliage_trans (unused in Stage 1A) and exports
+// raw WF_IMG_PT_MAT words so fused DI can cache mat in 0-cycle LDS across the spatial barrier.
+bool di_stage1a_primary_vertex(ivec2 pixel, uvec4 surf, out PtVertex v, out uvec4 mat_out)
+{
+    mat_out = uvec4(0u);
+    if (surf.z == 0u)
         return false;
-    uint row = lt2_still_row(index);
-    Lt2Light light = lt2_light_record(row);
-    Lt2LightMore more = lt2_light_more(row);
-    vec3 y = lt2_light_point(light, more, light.position.xyz, v.p, u_uv);
-    vec3 to = y - v.p;
-    float d2 = dot(to, to);
-    if (!(d2 > 1.0e-8) || dot(v.face, to) <= 0.0)
-        return false;
-    vec3 f = lt2_light_unshadowed(light, more, y, v.p, v.n, v.n);
-    float f_lum = wf_luminance(f);
-    if (!(f_lum > 0.0))
-        return false;
-    bound = wf_luminance(light.colour.rgb) / max(d2, max(light.extent.x * light.extent.x, LT2_BAKE_LAMP_NEAREST2));
-    if (is_matte)
+    if ((surf.y & WF_SURF_FLAG_HAS_MAT) == 0u)
     {
-        target = f_lum;
+        uvec4 wu, gu;
+        return wf_primary_vertex_surf_only(pixel, surf, v, wu, gu);
     }
-    else
-    {
-        vec3 l_dir = to * inversesqrt(d2);
-        target = wf_unified_target(v, f, l_dir, true, false, WF_DI_CLASS_STATIC, true, false);
-    }
-    return (target > 0.0) && !isnan(target) && !isinf(target);
+    uvec4 mat = lt2_fetch_uint(WF_IMG_PT_MAT, pixel);
+    if ((mat.y & (1u << 31u)) == 0u)
+        return false;
+    float depth = uintBitsToFloat(surf.z);
+    if (!(depth > 0.0) || isnan(depth) || isinf(depth))
+        return false;
+    mat_out = mat;
+    bool two_sided = (mat.z & (1u << 30u)) != 0u;
+    v.owner = surf.w;
+    vec3 ray_dir = lt2_pixel_ray(pixel, v.owner);
+    v.p = pass.camera[0].xyz + ray_dir * depth;
+    v.v = -ray_dir;
+    v.face = lt2_unfold(unpackSnorm2x16(surf.x));
+    if (any(isnan(v.face)) || any(isinf(v.face)) || !(dot(v.face, v.face) > 1.0e-8))
+        v.face = v.v;
+    float fv = dot(v.face, v.v);
+    if (fv < 0.0)
+        v.face = two_sided ? -v.face : normalize(v.face + v.v * (0.02 - fv));
+    v.n = lt2_unfold(unpackSnorm2x16(mat.x));
+    if (any(isnan(v.n)) || any(isinf(v.n)) || !(dot(v.n, v.n) > 1.0e-8))
+        v.n = v.face;
+    float nv = dot(v.n, v.v);
+    if (nv <= 0.0)
+        v.n = normalize(v.n + v.v * (0.02 - nv));
+    if (dot(v.n, v.face) <= 0.0)
+        v.n = v.face;
+    v.f0 = wf_unpack_u10_rgb(mat.y);
+    v.f90 = wf_unpack_u10_rgb(mat.z);
+    v.roughness = wf_surf_roughness(surf);
+    v.instance = 0xffffffffu;
+    v.triangle = LT2_BAKE_NO_TRIANGLE;
+    v.diffuse = vec3(1.0);
+    v.cone = vec2(max(depth * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4), 0.0);
+    v.foliage = false;
+    v.foliage_trans = 0.0;
+    return true;
 }
 
 // 2x1 checkerboard off-parity partner half-res anchor + DLSS-RR guides.
@@ -755,8 +681,8 @@ void di_unpack_checker_partner(uvec2 swz_gid, int px_y, int px_par, int y_limit,
             else
             {
                 PtVertex vp_off;
-                uvec4 wt_off, gt_off;
-                if (wf_primary_vertex_from_surf(partner, s_off, vp_off, wt_off, gt_off))
+                uvec4 mat_off;
+                if (di_stage1a_primary_vertex(partner, s_off, vp_off, mat_off))
                 {
                     vp_off.roughness = wf_surf_roughness(s_off);
                     di_write_rr_guides_full(partner, vp_off);
@@ -777,10 +703,11 @@ void di_unpack_checker_partner(uvec2 swz_gid, int px_y, int px_par, int y_limit,
 bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
     bool checker, bool quad_di, bool use_grid,
     bool spec_rr_guides, bool spec_vis_mask, bool spec_regir, bool spec_has_sun,
-    out uvec4 surf_out, out uvec2 res_out)
+    out uvec4 surf_out, out uvec2 res_out, out uvec4 mat_out)
 {
     surf_out = uvec4(0u);
     res_out = uvec2(0u);
+    mat_out = uvec4(0u);
     if (!spec_vis_mask && !in_bounds)
         return false;
 
@@ -839,14 +766,14 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
             imageStore(lt2_uint_out[WF_IMG_HALF_SURF_CURR], half_px, surf);
         bool has_mat = (surf.y & WF_SURF_FLAG_HAS_MAT) != 0u;
         float rough_m = wf_surf_roughness(surf);
+        vec3 vp_m = vec3(0.0);
+        bool have_vp_m = false;
         bool static_fast_bsp = !spec_vis_mask && use_grid && surf.w == 0u &&
             (!has_mat || (!rr_guides && rough_m >= 0.40));
         if (static_fast_bsp)
         {
             float depth_m = uintBitsToFloat(surf.z);
             uint b16 = surf.y >> 16u;
-            vec3 vp_m = vec3(0.0);
-            bool have_vp_m = false;
             if (!has_mat && rr_guides)
             {
                 di_write_rr_guides_matte(pixel, surf, rough_m, depth_m, vp_m, have_vp_m);
@@ -862,50 +789,22 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
                 res_out = fast_res;
                 return true;
             }
-            uvec4 w_tmp, g_tmp;
-            if (!has_mat)
-            {
-                if (wf_primary_vertex_surf_only(pixel, surf, v, w_tmp, g_tmp))
-                {
-                    if (have_vp_m)
-                        v.p = vp_m;
-                    guide_w = 0u;
-                    present = true;
-                }
-            }
-            else
-            {
-                if (!wf_primary_vertex_from_surf(pixel, surf, v, w_tmp, g_tmp))
-                {
-                    if (is_half_anchor)
-                        imageStore(lt2_uint_out[WF_IMG_HALF_SURF_CURR], half_px, uvec4(0u));
-                    if (rr_guides)
-                        di_write_rr_guides_empty(pixel);
-                    return false;
-                }
-                if (have_vp_m)
-                    v.p = vp_m;
-                guide_w = g_tmp.w;
-                present = true;
-            }
+        }
+        if (di_stage1a_primary_vertex(pixel, surf, v, mat_out))
+        {
+            if (have_vp_m)
+                v.p = vp_m;
+            guide_w = mat_out.w;
+            present = true;
         }
         else
         {
-            uvec4 w_tmp, g_tmp;
-            if (!wf_primary_vertex_from_surf(pixel, surf, v, w_tmp, g_tmp))
-            {
-                if (is_half_anchor)
-                    imageStore(lt2_uint_out[WF_IMG_HALF_SURF_CURR], half_px, uvec4(0u));
-                if (rr_guides)
-                    di_write_rr_guides_empty(pixel);
-                if (!spec_vis_mask)
-                    return false;
-            }
-            else
-            {
-                guide_w = g_tmp.w;
-                present = true;
-            }
+            if (is_half_anchor)
+                imageStore(lt2_uint_out[WF_IMG_HALF_SURF_CURR], half_px, uvec4(0u));
+            if (rr_guides)
+                di_write_rr_guides_empty(pixel);
+            if (!spec_vis_mask)
+                return false;
         }
     }
 
@@ -996,8 +895,8 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
 #endif
     uint prev_M_hint = has_prev ? wf_di_rg32_M(prev_res) : 0u;
     bool playable = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
-    bool is_matte = all(equal(max(v.f0, v.f90), vec3(0.0)));
     bool hot_ok = wf_hot_lamps_ready();
+    bool is_matte = all(equal(max(v.f0, v.f90), vec3(0.0)));
 
     bool prev_same_px = all(equal(prev, pixel));
     bool prev_same_pose_px = prev_same_px && cam_still_p2;
@@ -1031,10 +930,14 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
     // Animated BSP emitters change L_e(u, v, t) every frame even on a stationary camera:
     // never skip fresh candidate sampling or target re-evaluation when carrying one.
     uint prev_payload_hint = wf_di_rg32_idx(prev_res);
-    bool prev_lamp_animated = has_prev &&
-        wf_di_rg32_cls(prev_res) == WF_DI_CLASS_STATIC &&
-        prev_payload_hint < count &&
-        (wf_hot_lamp_kind(prev_payload_hint) & LT2_BAKE_LAMP_ANIMATED) != 0u;
+    bool prev_lamp_animated = false;
+    if (has_prev && wf_di_rg32_cls(prev_res) == WF_DI_CLASS_STATIC && prev_payload_hint < count)
+    {
+        uint pk_word = hot_ok
+            ? lt2_buffers[LT2_BUFFER_HOT_LAMPS].words[LT2_HOT_LAMP_HEADER_WORDS + (prev_payload_hint << 3u) + 3u]
+            : wf_lamp_word(LT2_BAKE_LAMPS_AT + (prev_payload_hint << 4u) + 3u);
+        prev_lamp_animated = (pk_word & LT2_BAKE_LAMP_ANIMATED) != 0u;
+    }
 
     // 8x8 tile-coherent 3-of-4 alternating fresh DI skip on converged verified static BSP
     // (prev_M >= 12), restricted to stationary camera so moving pixels always resample lamps
@@ -1138,6 +1041,7 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
 #endif
         if (draws > 0)
         {
+            DiBrdfCtx brdf_ctx = di_brdf_ctx_init(v);
             vec2 u01 = wf_blue_pair01(pixel);
             float u0_bvh = u01.x;
             float u_ris = u01.y;
@@ -1177,27 +1081,15 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
                 if (k >= count || !(chance > 0.0))
                     continue;
                 vec2 u_uv = floor(wf_random_pair(h) * 255.0 + 0.5) * (1.0 / 255.0);
-                vec3 y, e_vec;
-                float u_density, bound, e_lum;
+                vec3 y, y_unoff, l_dir, e_vec;
+                float nl_c, lit_c, u_density, bound, e_lum, area_plain;
+                uint norm_pk_c, col_pk_c;
                 bool is_still;
                 if (!di_stage1a_lamp_draw(k, v.p, v.n, v.face, u_uv, fast_arvo, hot_ok, is_matte,
-                        y, u_density, bound, is_still, e_vec, e_lum))
+                        y, y_unoff, l_dir, nl_c, lit_c, u_density, bound, is_still, e_vec, e_lum,
+                        norm_pk_c, col_pk_c, area_plain))
                     continue;
-                vec3 to_l = y - v.p;
-                float d2 = dot(to_l, to_l);
-                if (!(d2 > 1.0e-12))
-                    continue;
-                float target;
-                if (is_matte)
-                {
-                    target = e_lum;
-                }
-                else
-                {
-                    vec3 l_dir = to_l * inversesqrt(d2);
-                    bool allow_spec = !pt_mirror(v) || is_still;
-                    target = wf_unified_target(v, e_vec, l_dir, allow_spec, false, WF_DI_CLASS_STATIC, is_still, false);
-                }
+                float target = di_brdf_target_static(v, brdf_ctx, e_vec, e_lum, l_dir, nl_c, lit_c, is_still);
                 if (!(target > 0.0) || isnan(target) || isinf(target))
                     continue;
                 float q = chance * u_density;
@@ -1318,10 +1210,11 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
         bool same_pose_di = !glossy_shifted && !prev_lamp_animated && v.owner == 0u && dot(dcam_di, dcam_di) < 1.0e-6 &&
             ((prev_same_px && (all(equal(prev_surf, surf)) ||
               (dot(dmid_di, dmid_di) < 1.0e-5 &&
-               ((surf.y & WF_SURF_FLAG_HAS_MAT) == 0u || v.roughness >= 0.40) &&
+               ((surf.y & WF_SURF_FLAG_HAS_MAT) == 0u || v.roughness >= 0.16) &&
                prev_surf.w == 0u && prev_surf.x == surf.x &&
                ((prev_surf.y & 0xFFFFu) == (surf.y & 0xFFFFu)) &&
-               ((prev_surf.y >> 16u) == (surf.y >> 16u) || dot(v.n, wf_unpack_bump16(prev_surf.y >> 16u)) > 0.998) &&
+               ((prev_surf.y >> 16u) == (surf.y >> 16u) ||
+                dot(v.n, wf_unpack_bump16(prev_surf.y >> 16u)) > (v.roughness < 0.40 ? 0.999 : 0.998)) &&
                abs(prev_z_di - curr_z_di) <= 0.002 * curr_z_di))) ||
              ((checker || quad_di) &&
               (quad_di ? all(equal(prev_h, half_px)) : (prev.y == pixel.y && abs(prev.x - pixel.x) <= 1)) &&
@@ -1336,8 +1229,7 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
             wf_di_rg32_target(prev_res) > 0.0)
         {
             WF_RECORD(pixel, 2u, vec4(prev_cls, prev_payload, prev_M, prev_W));
-            uint out_y = (prev_res.y & ~(WF_DI_PACK_VERIFIED | WF_DI_PACK_GI_DEFER))
-                | (gi_defer ? WF_DI_PACK_GI_DEFER : 0u);
+            uint out_y = (prev_res.y & ~WF_DI_PACK_GI_DEFER) | (gi_defer ? WF_DI_PACK_GI_DEFER : 0u);
             res_out = uvec2(prev_res.x, out_y);
             return true;
         }
@@ -1354,7 +1246,7 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
             {
                 p1_of_0 = chosen_target;
             }
-            else
+            else if (chosen_cls == WF_DI_CLASS_STATIC)
             {
                 if (!have_prev_ray)
                 {
@@ -1378,11 +1270,9 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
                 vp.face = pface;
                 vp.n = pn;
                 vp.roughness = wf_surf_roughness(prev_surf);
-
                 float unused_b0;
-                if (chosen_cls == WF_DI_CLASS_STATIC)
-                    di_stage1a_eval_static_target(vp, chosen_payload, count,
-                        unpackUnorm2x16(chosen_u_pack), hot_ok, is_matte, p1_of_0, unused_b0);
+                di_stage1a_eval_static_target(vp, di_brdf_ctx_init(vp), chosen_payload, count,
+                    unpackUnorm2x16(chosen_u_pack), hot_ok, p1_of_0, unused_b0);
             }
             float denom0 = fM0 * chosen_target + fM1 * p1_of_0;
             float pair0 = denom0 > 0.0 ? (fM0 * chosen_target / denom0) : 1.0;
@@ -1397,8 +1287,6 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
             float p1_self = wf_di_rg32_target(prev_res);
             if (same_pose_di && playable && p1_self > 0.0)
             {
-                // Static BSP, stationary camera, identical surface: target at current pixel equals
-                // p1_self (skip full 64B lamp fetch + BRDF re-evaluation).
                 prev_target_curr = p1_self;
                 prev_W = min(prev_W, 16.0 / max(p1_self, 1.0e-6));
                 float r1 = fM1 / fMtot;
@@ -1406,20 +1294,13 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
             }
             else
             {
-                float prev_t, prev_b;
-                bool ok_prev_eval;
-                if (chosen_cls == WF_DI_CLASS_STATIC && prev_payload == chosen_payload &&
-                    prev_u_pack == chosen_u_pack && chosen_target > 0.0)
-                {
-                    prev_t = chosen_target;
-                    prev_b = chosen_bound;
-                    ok_prev_eval = true;
-                }
-                else
-                {
-                    ok_prev_eval = di_stage1a_eval_static_target(v, prev_payload, count,
-                        unpackUnorm2x16(prev_u_pack), hot_ok, is_matte, prev_t, prev_b);
-                }
+                bool prev_dup_curr = chosen_cls == WF_DI_CLASS_STATIC &&
+                    prev_payload == chosen_payload && prev_u_pack == chosen_u_pack && chosen_target > 0.0;
+                float prev_t = chosen_target;
+                float prev_b = chosen_bound;
+                bool ok_prev_eval = prev_dup_curr ||
+                    di_stage1a_eval_static_target(v, di_brdf_ctx_init(v), prev_payload, count,
+                        unpackUnorm2x16(prev_u_pack), hot_ok, prev_t, prev_b);
                 if (ok_prev_eval)
                 {
                     prev_target_curr = prev_t;
@@ -1464,9 +1345,10 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
             bool prev_verified = (prev_res.y & WF_DI_PACK_VERIFIED) != 0u;
             bool static_bsp = prev_verified && prev_ver_compat && playable;
             // Stage 1B only trusts own_verified_clear when chosen_src == 0 (own reservoir wins
-            // spatial reuse); require prev_same_px so moving cameras re-verify carried lights
-            // against newly crossed pillar edges with zero shadow lag.
-            verified_clear = static_bsp && prev_same_px && ver_cadence;
+            // spatial reuse); require prev_same_px on moving cameras (zero shadow lag), and allow
+            // stationary coplanar checker/quad_di sub-pixel reuse matching di_try_static_fast_skip.
+            bool same_or_still_sub = prev_same_px || (cam_still_p2 && (checker || quad_di));
+            verified_clear = static_bsp && same_or_still_sub && ver_cadence;
         }
     }
 

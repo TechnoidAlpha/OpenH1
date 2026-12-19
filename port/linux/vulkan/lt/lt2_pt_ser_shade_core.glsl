@@ -110,6 +110,8 @@ void cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 d
 // SHaRC/sky-only diffuse multi-bounce probe handled completely in .rgen (zero bounce-2 .rchit).
 #define SER_PAY_FLAG_B2_SHARC_ONLY SER_PAY_FLAG_B2_DELTA
 
+layout(constant_id = 1) const uint SER_SPEC_PT_STATS = 0u;
+
 layout(location = 0) rayPayloadInEXT SerPayload payload;
 hitAttributeEXT vec2 attribs;
 layout(shaderRecordEXT) buffer SbtMesh
@@ -291,7 +293,7 @@ void sec_shade_vertex_diffuse(PtVertex v, vec3 primary_weight, vec3 ray_through,
     {
         sec_sharc_accumulate_clamped(v.p, v.face, pass.camera[0].xyz, sharc_rad);
         uint refresh_mask = (uint(pass.size.x) * uint(pass.size.y) > 4500000u) ? 63u : 31u;
-        if (hit_t >= 0.06 && ((ray_idx ^ own.seed.x) & refresh_mask) == 0u)
+        if (hit_t >= 0.06 && (((ray_idx >> 5u) ^ own.seed.x) & refresh_mask) == 0u)
         {
             vec3 query_p = sharc_jitter_pos(v.p, v.face, pass.camera[0].xyz, wf_random_pair(h));
             vec3 cached_rad;
@@ -658,7 +660,7 @@ void sec_shade_vertex_b1_spec(PtVertex v, vec3 emission_if_delta, vec3 primary_w
         if (!want_ser_b2 || b2_peak < 0.008)
             sec_sharc_accumulate_clamped(v.p, v.face, pass.camera[0].xyz, sharc_rad);
         uint refresh_mask = (uint(pass.size.x) * uint(pass.size.y) > 4500000u) ? 63u : 31u;
-        if (hit_t >= 0.06 && !specular_path && !is_glossy_conductor && ((ray_idx ^ own.seed.x) & refresh_mask) == 0u)
+        if (hit_t >= 0.06 && !specular_path && !is_glossy_conductor && (((ray_idx >> 5u) ^ own.seed.x) & refresh_mask) == 0u)
         {
             vec3 query_p = sharc_jitter_pos(v.p, v.face, pass.camera[0].xyz, wf_random_pair(h));
             vec3 cached_rad;
@@ -683,13 +685,16 @@ void sec_shade_vertex_b1_spec(PtVertex v, vec3 emission_if_delta, vec3 primary_w
 
 void main()
 {
+    if (SER_SPEC_PT_STATS != 0u)
+    {
 #if SER_DIFFUSE_ONLY
-    WF_STAT_INC(WF_STAT_B1_DIFF_RCHIT, true);
+        WF_STAT_INC(WF_STAT_B1_DIFF_RCHIT, true);
 #elif SER_BOUNCE2_TERMINAL
-    WF_STAT_INC(WF_STAT_B2_RCHIT, true);
+        WF_STAT_INC(WF_STAT_B2_RCHIT, true);
 #else
-    WF_STAT_INC(WF_STAT_B1_SPEC_RCHIT, true);
+        WF_STAT_INC(WF_STAT_B1_SPEC_RCHIT, true);
 #endif
+    }
 
     uint ray_idx = payload.ray_idx;
     uint packed_flags = payload.packed_flags;

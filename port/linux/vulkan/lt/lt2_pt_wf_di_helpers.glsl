@@ -174,6 +174,501 @@ uint wf_di_rg32_u16(uvec2 r)
     return (u8 * 257u) | ((v8 * 257u) << 16u);
 }
 
+#if defined(WF_NEED_UNIFIED_DI) && defined(WF_NEED_LAMPS)
+// Wave 48A: Hoisted per-pixel static-DI BRDF invariants (built once per primary vertex,
+// shared across all 4-8 candidate draws, temporal MIS, 2-tap spatial MIS, and final shading).
+// Matches pt_diffuse_share() + wf_unified_specular(WF_DI_CLASS_STATIC) + pt_specular() exactly
+// while sharing one half-vector h and one Schlick pow5 between diffuse and specular lobes.
+struct DiBrdfCtx {
+    bool is_matte;
+    bool pure_mirror;
+    bool allow_area_spec;
+    bool allow_still_spec;
+    float nv_eff;
+    float alpha2;
+    float sv;
+    float area_spec_scale;
+    float diff_floor;
+    vec3 f90_eff;
+};
+
+DiBrdfCtx di_brdf_ctx_init(PtVertex v)
+{
+    DiBrdfCtx ctx;
+    ctx.is_matte = all(equal(max(v.f0, v.f90), vec3(0.0)));
+    ctx.pure_mirror = false;
+    ctx.allow_area_spec = false;
+    ctx.allow_still_spec = false;
+    ctx.nv_eff = 0.05;
+    ctx.alpha2 = 1.0e-6;
+    ctx.sv = 0.05;
+    ctx.area_spec_scale = 0.0;
+    ctx.diff_floor = 1.0;
+    ctx.f90_eff = vec3(0.0);
+    if (!ctx.is_matte)
+    {
+        ctx.pure_mirror = all(equal(min(v.f0, v.f90), vec3(1.0)));
+        float r2 = v.roughness * v.roughness;
+        ctx.f90_eff = mix(v.f90, v.f0, r2 * 0.65);
+        float f0_peak = max(v.f0.r, max(v.f0.g, v.f0.b));
+        ctx.diff_floor = mix(0.18, 0.02,
+            smoothstep(0.75, 0.92, f0_peak) * smoothstep(0.14, 0.06, v.roughness));
+        float r_spec = ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && v.roughness > 0.0)
+            ? max(v.roughness, lt2_first_person(v.owner) ? 0.12 : 0.16)
+            : v.roughness;
+        float alpha = max(r_spec * r_spec, 0.001);
+        ctx.alpha2 = alpha * alpha;
+        ctx.area_spec_scale = !pt_mirror(v) ? smoothstep(0.03, 0.12, v.roughness) : 0.0;
+        float nv = max(dot(v.n, v.v), 0.0);
+        if (nv > 0.0)
+        {
+            ctx.nv_eff = max(nv, 0.05);
+            ctx.sv = pt_smith(ctx.nv_eff, ctx.alpha2);
+            ctx.allow_still_spec = true;
+            ctx.allow_area_spec = ctx.area_spec_scale > 0.0;
+        }
+    }
+    return ctx;
+}
+
+void di_brdf_eval_static(PtVertex v, DiBrdfCtx ctx, vec3 l_dir, float nl, float lit, bool is_still,
+    out vec3 diff_share, out vec3 spec_brdf)
+{
+    if (ctx.is_matte)
+    {
+        diff_share = vec3(1.0);
+        spec_brdf = vec3(0.0);
+        return;
+    }
+    vec3 h_sum = v.v + l_dir;
+    float h_len2 = dot(h_sum, h_sum);
+    bool h_ok = h_len2 > 1.0e-12;
+    vec3 h = h_ok ? (h_sum * inversesqrt(h_len2)) : v.n;
+    float vh = clamp(dot(v.v, h), 0.0, 1.0);
+    float omvh = 1.0 - vh;
+    float omvh2 = omvh * omvh;
+    float omvh5 = omvh2 * omvh2 * omvh;
+    if (ctx.pure_mirror)
+    {
+        diff_share = vec3(0.0);
+    }
+    else
+    {
+        vec3 fd = v.f0 + (ctx.f90_eff - v.f0) * omvh5;
+        diff_share = clamp(vec3(1.0) - fd, vec3(ctx.diff_floor), vec3(1.0));
+    }
+    spec_brdf = vec3(0.0);
+    bool do_spec = is_still ? ctx.allow_still_spec : ctx.allow_area_spec;
+    if (do_spec && h_ok && nl > 0.0)
+    {
+        float scale = is_still ? 1.0 : (ctx.area_spec_scale * min(nl / max(lit, 1.0e-6), 1.0));
+        if (scale > 0.0)
+        {
+            float nh = max(dot(v.n, h), 0.0);
+            float den = (1.0 - nh * nh) + nh * nh * ctx.alpha2;
+            float vis = 0.5 / max(nl * ctx.sv + ctx.nv_eff * pt_smith(nl, ctx.alpha2), 1.0e-8);
+            vec3 fs = v.f0 + (v.f90 - v.f0) * omvh5;
+            vec3 spec = fs * (ctx.alpha2 * vis / max(den * den, 1.0e-14));
+            if (!any(isnan(spec)) && !any(isinf(spec)))
+                spec_brdf = max(spec, vec3(0.0)) * scale;
+        }
+    }
+}
+
+float di_brdf_target_static(PtVertex v, DiBrdfCtx ctx, vec3 e_vec, float e_lum,
+    vec3 l_dir, float nl, float lit, bool is_still)
+{
+    if (ctx.is_matte)
+        return e_lum;
+    vec3 diff_share, spec_brdf;
+    di_brdf_eval_static(v, ctx, l_dir, nl, lit, is_still, diff_share, spec_brdf);
+    return wf_luminance(e_vec * (diff_share + spec_brdf));
+}
+
+// Pre-decoded plain triangle/quad static lamp sample (state: 0 = dead/zero, 1 = plain_tri, 2 = fixture/still).
+struct DiDecodedLamp {
+    uint state;
+    vec3 y;
+    vec3 normal;
+    vec3 col;
+    float area;
+    float col_lum;
+};
+
+DiDecodedLamp di_decode_area_lamp(uint k, uint lamp_count, vec2 u_uv, bool hot_ok)
+{
+    DiDecodedLamp d;
+    d.state = 0u;
+    d.y = vec3(0.0);
+    d.normal = vec3(0.0);
+    d.col = vec3(0.0);
+    d.area = 0.0;
+    d.col_lum = 0.0;
+    if (k >= lamp_count)
+        return d;
+
+    uint hat = LT2_HOT_LAMP_HEADER_WORDS + (k << 3u);
+    vec3 p0;
+    uint kind_word;
+    if (hot_ok)
+    {
+        uvec4 hw0 = wf_hot_lamp_uvec4(hat);
+        p0 = uintBitsToFloat(hw0.xyz);
+        kind_word = hw0.w;
+    }
+    else
+    {
+        uint at = LT2_BAKE_LAMPS_AT + (k << 4u);
+        p0 = vec3(wf_lamp_float(at), wf_lamp_float(at + 1u), wf_lamp_float(at + 2u));
+        kind_word = wf_lamp_word(at + 3u);
+    }
+    uint kind = kind_word & ((1u << LT2_BAKE_LAMP_KIND_BITS) - 1u);
+    uint base_kind = kind & LT2_BAKE_LAMP_BASE_MASK;
+    if (base_kind != LT2_BAKE_LAMP_TRIANGLE || (kind & LT2_BAKE_LAMP_ANIMATED) != 0u)
+    {
+        d.state = 2u;
+        return d;
+    }
+    bool is_quad = (kind & LT2_BAKE_LAMP_QUAD) != 0u;
+    bool use_hot_tri = hot_ok && ((kind & LT2_HOT_LAMP_FALLBACK_BIT) == 0u);
+    vec3 e1, e2;
+    uint col_pk = 0u;
+    if (use_hot_tri)
+    {
+        uvec4 hw1 = wf_hot_lamp_uvec4(hat + 4u);
+        col_pk = hw1.w;
+        if (col_pk == 0u)
+            return d;
+        vec2 h0 = unpackHalf2x16(hw1.x);
+        vec2 h1 = unpackHalf2x16(hw1.y);
+        vec2 h2 = unpackHalf2x16(hw1.z);
+        e1 = vec3(h0.x, h0.y, h1.x);
+        e2 = vec3(h1.y, h2.x, h2.y);
+    }
+    else
+    {
+        uint at = LT2_BAKE_LAMPS_AT + (k << 4u);
+        e1 = vec3(wf_lamp_float(at + 4u), wf_lamp_float(at + 5u), wf_lamp_float(at + 6u));
+        e2 = vec3(wf_lamp_float(at + 8u), wf_lamp_float(at + 9u), wf_lamp_float(at + 10u));
+    }
+    vec3 facing = cross(e1, e2);
+    float f2 = dot(facing, facing);
+    if (!(f2 > 1.0e-24))
+        return d;
+    float inv_f = inversesqrt(f2);
+    float mag_f = f2 * inv_f;
+    d.normal = facing * inv_f;
+    d.area = is_quad ? mag_f : (0.5 * mag_f);
+    if (is_quad)
+    {
+        d.y = p0 + e1 * u_uv.x + e2 * u_uv.y;
+    }
+    else
+    {
+        float s = sqrt(u_uv.x);
+        d.y = p0 + e1 * (s * (1.0 - u_uv.y)) + e2 * (s * u_uv.y);
+    }
+    vec3 col;
+    if (use_hot_tri)
+        col = wf_unpack_rgb9e5(col_pk);
+    else
+    {
+        uint at = LT2_BAKE_LAMPS_AT + (k << 4u);
+        col = vec3(wf_lamp_float(at + 12u), wf_lamp_float(at + 13u), wf_lamp_float(at + 14u));
+    }
+    float col_lum = wf_luminance(col);
+    if (!(col_lum > 0.0))
+        return d;
+    d.col = col;
+    d.col_lum = col_lum;
+    d.state = 1u;
+    return d;
+}
+
+bool di_eval_decoded_lamp_shaded(PtVertex v, DiBrdfCtx ctx, DiDecodedLamp lamp,
+    out WfUnifiedEval ev, out vec3 diff_share, out vec3 spec_brdf)
+{
+    ev = wf_unified_eval_zero();
+    diff_share = vec3(0.0);
+    spec_brdf = vec3(0.0);
+    vec3 to = lamp.y - v.p;
+    float d2 = dot(to, to);
+    if (!(d2 > 1.0e-12) || dot(v.face, to) <= 0.0 || dot(lamp.normal, -to) <= 0.0)
+        return false;
+    float inv_d = inversesqrt(d2);
+    vec3 l = to * inv_d;
+    float emitting = dot(lamp.normal, -l);
+    float fl = dot(v.face, l);
+    if (emitting <= 0.0 || fl <= 0.0)
+        return false;
+    float nl = max(dot(v.n, l), 0.0);
+    float lit = mix(fl, nl, smoothstep(0.02, 0.35, fl));
+    if (lit <= 0.0)
+        return false;
+    float area_scale = max(lamp.area, 1.0e-12);
+    float d2_eff = max(d2, max(0.01, lamp.area * (1.0 / LT2_BAKE_PI)));
+    float inv_pi_d2 = 1.0 / (LT2_BAKE_PI * d2_eff);
+    float geom = emitting * lit * area_scale * inv_pi_d2;
+    vec3 e = lamp.col * geom;
+    float t;
+    if (ctx.is_matte)
+    {
+        diff_share = vec3(1.0);
+        spec_brdf = vec3(0.0);
+        t = lamp.col_lum * geom;
+    }
+    else
+    {
+        di_brdf_eval_static(v, ctx, l, nl, lit, false, diff_share, spec_brdf);
+        t = wf_luminance(e * (diff_share + spec_brdf));
+    }
+    if (!(t > 0.0) || isnan(t) || isinf(t))
+        return false;
+    ev.e = e;
+    ev.y_or_dir = wf_offset(lamp.y, lamp.normal);
+    ev.target = t;
+    ev.bound = lamp.col_lum * min(1.0, lamp.area * inv_pi_d2);
+    ev.flags = (!pt_mirror(v) ? WF_UEV_FLAG_ALLOW_SPEC : 0u);
+    return true;
+}
+
+float di_eval_decoded_lamp_target_nbr(PtVertex vq, DiBrdfCtx ctx_base, bool same_rough,
+    DiDecodedLamp lamp)
+{
+    vec3 to = lamp.y - vq.p;
+    float d2 = dot(to, to);
+    if (!(d2 > 1.0e-12) || dot(vq.face, to) <= 0.0 || dot(lamp.normal, -to) <= 0.0)
+        return 0.0;
+    float inv_d = inversesqrt(d2);
+    vec3 l = to * inv_d;
+    float emitting = dot(lamp.normal, -l);
+    float fl = dot(vq.face, l);
+    if (emitting <= 0.0 || fl <= 0.0)
+        return 0.0;
+    float nl = max(dot(vq.n, l), 0.0);
+    float lit = mix(fl, nl, smoothstep(0.02, 0.35, fl));
+    if (lit <= 0.0)
+        return 0.0;
+    float area_scale = max(lamp.area, 1.0e-12);
+    float d2_eff = max(d2, max(0.01, lamp.area * (1.0 / LT2_BAKE_PI)));
+    float geom = emitting * lit * area_scale / (LT2_BAKE_PI * d2_eff);
+    if (ctx_base.is_matte)
+        return lamp.col_lum * geom;
+    DiBrdfCtx ctx_q;
+    if (same_rough)
+    {
+        ctx_q = ctx_base;
+        float nv_q = max(dot(vq.n, vq.v), 0.0);
+        if (nv_q > 0.0)
+        {
+            ctx_q.nv_eff = max(nv_q, 0.05);
+            ctx_q.sv = pt_smith(ctx_q.nv_eff, ctx_q.alpha2);
+            ctx_q.allow_still_spec = true;
+            ctx_q.allow_area_spec = ctx_q.area_spec_scale > 0.0;
+        }
+        else
+        {
+            ctx_q.allow_still_spec = false;
+            ctx_q.allow_area_spec = false;
+        }
+    }
+    else
+    {
+        ctx_q = di_brdf_ctx_init(vq);
+    }
+    vec3 diff_s, spec_b;
+    di_brdf_eval_static(vq, ctx_q, l, nl, lit, false, diff_s, spec_b);
+    float t = geom * wf_luminance(lamp.col * (diff_s + spec_b));
+    return (t > 0.0 && !isnan(t) && !isinf(t)) ? t : 0.0;
+}
+
+// Lean static-lamp shaded evaluator with hoisted hot_ok, early col_pk/horizon culling BEFORE
+// cross(e1, e2), and hoisted DiBrdfCtx (replaces wf_unified_eval_static_shaded in spatial+shade).
+bool di_eval_static_shaded_ctx(PtVertex v, DiBrdfCtx ctx, uint k, uint lamp_count, vec2 u_uv,
+    bool hot_ok, out WfUnifiedEval ev, out vec3 diff_share, out vec3 spec_brdf)
+{
+    ev = wf_unified_eval_zero();
+    diff_share = vec3(0.0);
+    spec_brdf = vec3(0.0);
+    if (k >= lamp_count)
+        return false;
+
+    uint hat = LT2_HOT_LAMP_HEADER_WORDS + (k << 3u);
+    vec3 p0;
+    uint kind_word;
+    if (hot_ok)
+    {
+        uvec4 hw0 = wf_hot_lamp_uvec4(hat);
+        p0 = uintBitsToFloat(hw0.xyz);
+        kind_word = hw0.w;
+    }
+    else
+    {
+        uint at = LT2_BAKE_LAMPS_AT + (k << 4u);
+        p0 = vec3(wf_lamp_float(at), wf_lamp_float(at + 1u), wf_lamp_float(at + 2u));
+        kind_word = wf_lamp_word(at + 3u);
+    }
+    uint kind = kind_word & ((1u << LT2_BAKE_LAMP_KIND_BITS) - 1u);
+    uint base_kind = kind & LT2_BAKE_LAMP_BASE_MASK;
+    bool is_quad = (kind & LT2_BAKE_LAMP_QUAD) != 0u;
+    float lift = float(kind_word >> LT2_BAKE_LAMP_KIND_BITS) * LT2_BAKE_LAMP_LIFT_UNIT;
+
+    if (base_kind == LT2_BAKE_LAMP_TRIANGLE || base_kind == LT2_BAKE_LAMP_FIXTURE)
+    {
+        bool use_hot_tri = hot_ok && ((kind & LT2_HOT_LAMP_FALLBACK_BIT) == 0u);
+        vec3 e1, e2;
+        uint col_pk = 0u;
+        if (use_hot_tri)
+        {
+            uvec4 hw1 = wf_hot_lamp_uvec4(hat + 4u);
+            col_pk = hw1.w;
+            if (col_pk == 0u && (kind & LT2_BAKE_LAMP_ANIMATED) == 0u)
+                return false;
+            vec2 h0 = unpackHalf2x16(hw1.x);
+            vec2 h1 = unpackHalf2x16(hw1.y);
+            vec2 h2 = unpackHalf2x16(hw1.z);
+            e1 = vec3(h0.x, h0.y, h1.x);
+            e2 = vec3(h1.y, h2.x, h2.y);
+        }
+        else
+        {
+            uint at = LT2_BAKE_LAMPS_AT + (k << 4u);
+            e1 = vec3(wf_lamp_float(at + 4u), wf_lamp_float(at + 5u), wf_lamp_float(at + 6u));
+            e2 = vec3(wf_lamp_float(at + 8u), wf_lamp_float(at + 9u), wf_lamp_float(at + 10u));
+        }
+        float b1_tri = 0.0, b2_tri = 0.0;
+        vec3 y;
+        if (is_quad)
+        {
+            y = p0 + e1 * u_uv.x + e2 * u_uv.y;
+        }
+        else
+        {
+            float s = sqrt(u_uv.x);
+            b1_tri = s * (1.0 - u_uv.y);
+            b2_tri = s * u_uv.y;
+            y = p0 + e1 * b1_tri + e2 * b2_tri;
+        }
+        vec3 to = y - v.p;
+        float d2 = dot(to, to);
+        if (!(d2 > 1.0e-12) || dot(v.face, to) <= 0.0)
+            return false;
+
+        vec3 facing = cross(e1, e2);
+        float f2 = dot(facing, facing);
+        if (!(f2 > 1.0e-24))
+            return false;
+        float inv_f = inversesqrt(f2);
+        float mag_f = f2 * inv_f;
+        vec3 rel = v.p - p0;
+        if (dot(facing, rel) < -1.0e-5 * mag_f)
+            return false;
+        float area = is_quad ? mag_f : (0.5 * mag_f);
+        float fixture_fade = 1.0;
+        if (base_kind == LT2_BAKE_LAMP_FIXTURE)
+        {
+            float b1 = dot(cross(rel, e2), facing) / f2;
+            float b2 = dot(cross(e1, rel), facing) / f2;
+            if (b1 >= 0.0 && b2 >= 0.0 && (is_quad ? (b1 <= 1.0 && b2 <= 1.0) : (b1 + b2 <= 1.0)))
+                return false;
+            float d_back = dot(rel, facing) * inv_f;
+            float max_back = lift + 0.06;
+            if (d_back >= max_back)
+                return false;
+            fixture_fade = 1.0 - smoothstep(lift * 0.5, max_back, d_back);
+            if (!(fixture_fade > 0.0))
+                return false;
+        }
+        vec3 l = to * inversesqrt(d2);
+        vec3 normal = facing * inv_f;
+        float emitting = dot(normal, -l), fl = dot(v.face, l);
+        if (emitting <= 0.0 || fl <= 0.0)
+            return false;
+        float nl = max(dot(v.n, l), 0.0);
+        float lit = mix(fl, nl, smoothstep(0.02, 0.35, fl));
+        if (lit <= 0.0)
+            return false;
+        vec3 col;
+        if (use_hot_tri)
+            col = wf_unpack_rgb9e5(col_pk);
+        else
+        {
+            uint at = LT2_BAKE_LAMPS_AT + (k << 4u);
+            col = vec3(wf_lamp_float(at + 12u), wf_lamp_float(at + 13u), wf_lamp_float(at + 14u));
+        }
+        if ((kind & LT2_BAKE_LAMP_ANIMATED) != 0u)
+            col = pt_wf_lamp_animated_radiance(kind_word, b1_tri, b2_tri, col);
+        float col_lum = wf_luminance(col);
+        if (!(col_lum > 0.0))
+            return false;
+        float area_scale = max(area, 1.0e-12);
+        float d2_eff = max(d2, max(0.01, area * (1.0 / LT2_BAKE_PI)));
+        float inv_pi_d2 = 1.0 / (LT2_BAKE_PI * d2_eff);
+        float geom = fixture_fade * emitting * lit * area_scale * inv_pi_d2;
+        vec3 e = col * geom;
+        float t;
+        if (ctx.is_matte)
+        {
+            diff_share = vec3(1.0);
+            spec_brdf = vec3(0.0);
+            t = col_lum * geom;
+        }
+        else
+        {
+            di_brdf_eval_static(v, ctx, l, nl, lit, false, diff_share, spec_brdf);
+            t = wf_luminance(e * (diff_share + spec_brdf));
+        }
+        if (!(t > 0.0) || isnan(t) || isinf(t))
+            return false;
+        ev.e = e;
+        ev.y_or_dir = wf_offset(y, normal);
+        ev.target = t;
+        ev.bound = col_lum * fixture_fade * min(1.0, area * inv_pi_d2);
+        ev.flags = (!pt_mirror(v) ? WF_UEV_FLAG_ALLOW_SPEC : 0u);
+        return true;
+    }
+
+    uint index = hot_ok
+        ? lt2_buffers[LT2_BUFFER_HOT_LAMPS].words[hat + 4u]
+        : wf_lamp_word(LT2_BAKE_LAMPS_AT + (k << 4u) + 4u);
+    if (index >= lt2_still_count())
+        return false;
+    uint row = lt2_still_row(index);
+    Lt2Light light = lt2_light_record(row);
+    Lt2LightMore more = lt2_light_more(row);
+    vec3 y = lt2_light_point(light, more, light.position.xyz, v.p, u_uv);
+    vec3 to = y - v.p;
+    float d2 = dot(to, to);
+    if (!(d2 > 1.0e-8) || dot(v.face, to) <= 0.0)
+        return false;
+    vec3 f = lt2_light_unshadowed(light, more, y, v.p, v.n, v.n);
+    float f_lum = wf_luminance(f);
+    if (!(f_lum > 0.0))
+        return false;
+    float t;
+    if (ctx.is_matte)
+    {
+        diff_share = vec3(1.0);
+        spec_brdf = vec3(0.0);
+        t = f_lum;
+    }
+    else
+    {
+        vec3 l_dir = to * inversesqrt(d2);
+        di_brdf_eval_static(v, ctx, l_dir, max(dot(v.n, l_dir), 0.0), 1.0, true, diff_share, spec_brdf);
+        t = wf_luminance(f * (diff_share + spec_brdf));
+    }
+    if (!(t > 0.0) || isnan(t) || isinf(t))
+        return false;
+    ev.e = f;
+    ev.y_or_dir = y;
+    ev.target = t;
+    ev.bound = wf_luminance(light.colour.rgb) / max(d2, max(light.extent.x * light.extent.x, LT2_BAKE_LAMP_NEAREST2));
+    ev.flags = WF_UEV_FLAG_ALLOW_SPEC | WF_UEV_FLAG_STILL_LAMP;
+    return true;
+}
+#endif // WF_NEED_UNIFIED_DI && WF_NEED_LAMPS
+
 #endif // LT2_PT_WF_DI_HELPERS_GLSL
 
 #if defined(WF_NEED_SER_DI_EMIT) && !defined(LT2_PT_WF_DI_HELPERS_SER_EMIT)

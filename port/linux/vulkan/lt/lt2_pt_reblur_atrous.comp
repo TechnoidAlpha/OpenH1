@@ -45,6 +45,7 @@ layout(constant_id = 0) const uint REBLUR_SPEC_FLAGS = 0u;
 #define SPEC_STEP1_LDS     ((REBLUR_SPEC_FLAGS & 2u) != 0u)
 #define SPEC_WIDE_DIAG     ((REBLUR_SPEC_FLAGS & 4u) != 0u)
 
+#define REBLUR_FLAG_HALF_ENV       (1u << 5u)
 #define REBLUR_FLAG_COMPOSE_OUT    (1u << 15u)
 #define REBLUR_FLAG_COMPOSE_CLEAR  (1u << 16u)
 #define REBLUR_FLAG_COMPOSE_AIR    (1u << 17u)
@@ -131,6 +132,13 @@ float reblur_unpack_var_std(float u)
     if (!(u > 0.0))
         return 0.0;
     return max(exp2(clamp(u, 0.0, 1.0) * 9.0) - 1.0, 0.0) * (1.0 / 64.0);
+}
+
+// Quantized 6-bit log2(depth) bucket for half-res reblur_half_env silhouette validation
+// (matches reblur_pack_depth6() in lt2_pt_reblur_temporal.comp).
+uint reblur_pack_depth6(float depth)
+{
+    return uint(clamp(floor(log2(max(depth, 0.0625)) * 4.0 + 16.0), 0.0, 63.0));
 }
 
 // Bit-exact match with reblur_spec_env_albedo() in lt2_pt_reblur_temporal.comp and
@@ -224,7 +232,9 @@ void main()
         if (present)
         {
             center_diff_rgb = lt2_fetch(PT_IMG_REBLUR_DIFF_PREV, p).rgb;
-            vec2 center_var_u = lt2_fetch(PT_IMG_ATROUS_VAR_IN, p).rg;
+            // Wave 48C: Pass 0 (SPEC_STEP1_LDS) reads log2-std variance directly from MALL-hot
+            // reblur_mom[next].ga (eliminating 4.15 MB PT_IMG_ATROUS_VAR_OUT write in temporal).
+            vec2 center_var_u = lt2_fetch(PT_IMG_ATROUS_VAR_IN, p).ga;
             len_th = lt2_fetch(PT_IMG_REBLUR_LEN_CURR, p).rg;
             if (px_has_spec)
                 center_spec_rgb = lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, p).rgb;
@@ -325,10 +335,10 @@ void main()
                 int bidx = by * ATROUS_TILE_STRIDE + bx;
                 if (reblur_inside(bq, pass.rectangle))
                 {
-                    // Issue all halo fetches IN PARALLEL (8 B/px L2-hot guide + 2 B/px RG8 var).
+                    // Issue all halo fetches IN PARALLEL (8 B/px L2-hot guide + MALL-hot MOM_CURR.ga var).
                     uvec2 bg = lt2_fetch_uint(PT_IMG_REBLUR_GUIDE, bq).xy;
                     vec3 bd = lt2_fetch(PT_IMG_REBLUR_DIFF_PREV, bq).rgb;
-                    vec2 bv = lt2_fetch(PT_IMG_ATROUS_VAR_IN, bq).rg;
+                    vec2 bv = lt2_fetch(PT_IMG_ATROUS_VAR_IN, bq).ga;
                     vec3 bsp = wg_spec ? lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, bq).rgb : vec3(0.0);
 
                     bool b_pres = (bg.x != 0u);
@@ -850,56 +860,57 @@ void main()
 
                 // Stage 3: Issue ALL surviving neighbor DIFF/SPEC/VAR fetches in ONE parallel batch
                 // (1 L2/MALL round-trip instead of 4 serialized stalls), then accumulate.
-                if (valid_mask != 0u)
+                uint diff_mask = skip_diff ? 0u : valid_mask;
+                uint spec_mask = valid_mask & spec_cand;
+                uint active_mask = diff_mask | spec_mask;
+                if (active_mask != 0u)
                 {
-                    uint diff_mask = skip_diff ? 0u : valid_mask;
-                    uint spec_mask = valid_mask & spec_cand;
-                    uint var_mask = SPEC_FINAL_COMPOSE ? 0u : (diff_mask | spec_mask);
+                    uint var_mask = SPEC_FINAL_COMPOSE ? 0u : active_mask;
                     f16vec3 qd0 = f16vec3(0.0hf), qd1 = f16vec3(0.0hf), qd2 = f16vec3(0.0hf), qd3 = f16vec3(0.0hf);
                     f16vec2 qv0 = f16vec2(0.0hf), qv1 = f16vec2(0.0hf), qv2 = f16vec2(0.0hf), qv3 = f16vec2(0.0hf);
                     f16vec3 qs0 = f16vec3(0.0hf), qs1 = f16vec3(0.0hf), qs2 = f16vec3(0.0hf), qs3 = f16vec3(0.0hf);
 
-                    if (((diff_mask | spec_mask) & 1u) != 0u)
+                    if ((active_mask & 1u) != 0u)
                     {
                         if ((diff_mask & 1u) != 0u)
                             qd0 = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_DIFF_PREV, q0).rgb, vec3(0.0), vec3(65000.0)));
                         if ((var_mask & 1u) != 0u)
                             qv0 = f16vec2(lt2_fetch(PT_IMG_ATROUS_VAR_IN, q0).rg);
-                        if ((spec_mask & 1u) != 0u)
+                        if (sg_spec && (spec_mask & 1u) != 0u)
                             qs0 = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, q0).rgb, vec3(0.0), vec3(65000.0)));
                     }
-                    if (((diff_mask | spec_mask) & 2u) != 0u)
+                    if ((active_mask & 2u) != 0u)
                     {
                         if ((diff_mask & 2u) != 0u)
                             qd1 = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_DIFF_PREV, q1).rgb, vec3(0.0), vec3(65000.0)));
                         if ((var_mask & 2u) != 0u)
                             qv1 = f16vec2(lt2_fetch(PT_IMG_ATROUS_VAR_IN, q1).rg);
-                        if ((spec_mask & 2u) != 0u)
+                        if (sg_spec && (spec_mask & 2u) != 0u)
                             qs1 = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, q1).rgb, vec3(0.0), vec3(65000.0)));
                     }
-                    if (((diff_mask | spec_mask) & 4u) != 0u)
+                    if ((active_mask & 4u) != 0u)
                     {
                         if ((diff_mask & 4u) != 0u)
                             qd2 = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_DIFF_PREV, q2).rgb, vec3(0.0), vec3(65000.0)));
                         if ((var_mask & 4u) != 0u)
                             qv2 = f16vec2(lt2_fetch(PT_IMG_ATROUS_VAR_IN, q2).rg);
-                        if ((spec_mask & 4u) != 0u)
+                        if (sg_spec && (spec_mask & 4u) != 0u)
                             qs2 = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, q2).rgb, vec3(0.0), vec3(65000.0)));
                     }
-                    if (((diff_mask | spec_mask) & 8u) != 0u)
+                    if ((active_mask & 8u) != 0u)
                     {
                         if ((diff_mask & 8u) != 0u)
                             qd3 = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_DIFF_PREV, q3).rgb, vec3(0.0), vec3(65000.0)));
                         if ((var_mask & 8u) != 0u)
                             qv3 = f16vec2(lt2_fetch(PT_IMG_ATROUS_VAR_IN, q3).rg);
-                        if ((spec_mask & 8u) != 0u)
+                        if (sg_spec && (spec_mask & 8u) != 0u)
                             qs3 = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, q3).rgb, vec3(0.0), vec3(65000.0)));
                     }
 
                     for (int t = 0; t < 4; ++t)
                     {
                         uint bit = 1u << uint(t);
-                        if (((diff_mask | spec_mask) & bit) == 0u)
+                        if ((active_mask & bit) == 0u)
                             continue;
                         f16vec2 q_var = (t == 0) ? qv0 : ((t == 1) ? qv1 : ((t == 2) ? qv2 : qv3));
                         float kw_face = q_kw[t];
@@ -920,7 +931,7 @@ void main()
                             }
                         }
 
-                        if ((spec_mask & bit) != 0u)
+                        if (sg_spec && (spec_mask & bit) != 0u)
                         {
                             f16vec3 q_spec = (t == 0) ? qs0 : ((t == 1) ? qs1 : ((t == 2) ? qs2 : qs3));
                             float ys_q = float(dot(q_spec, luma16));
@@ -986,22 +997,52 @@ void main()
 
         if (SPEC_FINAL_COMPOSE)
         {
-            // Re-modulate denoised specular irradiance by Karis EnvBRDF albedo using WF_IMG_PT_MAT
-            // + center_rough ONLY when final spec_out has visible energy (> 1e-5); reuse view_ray
-            // for fused compose point when corners match to avoid duplicate normalize() in fog.
+            // Re-modulate denoised specular irradiance by Karis EnvBRDF albedo ONLY when final
+            // spec_out has visible energy (> 1e-5). Wave 48C: try MALL-hot 4.15 MB half-res
+            // reblur_half_env (bound to unused PT_IMG_ATROUS_SPEC_OUT) on static world pixels
+            // matching exact guide_key + 6-bit log2-depth before falling back to cold 33.18 MB
+            // WF_IMG_PT_MAT (dynamic models, moving surfaces, and material/roughness/normal edges).
             bool has_mat = (guide.y & 0x00200000u) != 0u;
             bool want_remod = px_has_spec && has_mat && any(greaterThan(spec_out, vec3(1.0e-5)));
-            if (subgroupAny(want_remod) && want_remod)
+            if (subgroupAny(want_remod))
             {
-                uvec4 remod_mat = lt2_fetch_uint(WF_IMG_PT_MAT, p);
-                vec3 remod_ray = lt2_pixel_ray(p, center_owner);
-                spec_out *= reblur_spec_env_albedo_mat(remod_mat, remod_ray, center_rough);
-                if (any(isnan(spec_out)) || any(isinf(spec_out))) spec_out = vec3(0.0);
-                spec_out = clamp(spec_out, vec3(0.0), vec3(65000.0));
-                if (fuse_compose && all(equal(pass.corners, own.full_corners)))
+                vec3 env_alb = vec3(1.0);
+                bool need_pt_mat = false;
+                if (want_remod)
                 {
-                    compose_point = pass.camera[0].xyz + remod_ray * depth;
-                    have_compose_point = true;
+                    need_pt_mat = true;
+                    if (world && ((own.seed.w & REBLUR_FLAG_HALF_ENV) != 0u))
+                    {
+                        ivec2 hp = (p - pass.rectangle.xy) >> 1;
+                        uvec2 he = lt2_fetch_uint(PT_IMG_ATROUS_SPEC_OUT, hp).xy;
+                        if (((he.x & 0xC0000000u) == 0x80000000u) && (he.y == guide.y))
+                        {
+                            int d6_a = int((he.x >> 24u) & 0x3Fu);
+                            int d6_p = int(reblur_pack_depth6(depth));
+                            if (abs(d6_a - d6_p) <= 1)
+                            {
+                                env_alb = unpackUnorm4x8(he.x).rgb;
+                                need_pt_mat = false;
+                            }
+                        }
+                    }
+                }
+                if (subgroupAny(need_pt_mat) && need_pt_mat)
+                {
+                    uvec4 remod_mat = lt2_fetch_uint(WF_IMG_PT_MAT, p);
+                    vec3 remod_ray = lt2_pixel_ray(p, center_owner);
+                    env_alb = reblur_spec_env_albedo_mat(remod_mat, remod_ray, center_rough);
+                    if (fuse_compose && all(equal(pass.corners, own.full_corners)))
+                    {
+                        compose_point = pass.camera[0].xyz + remod_ray * depth;
+                        have_compose_point = true;
+                    }
+                }
+                if (want_remod)
+                {
+                    spec_out *= env_alb;
+                    if (any(isnan(spec_out)) || any(isinf(spec_out))) spec_out = vec3(0.0);
+                    spec_out = clamp(spec_out, vec3(0.0), vec3(65000.0));
                 }
             }
             if (fuse_compose && albedo.a < 0.5)

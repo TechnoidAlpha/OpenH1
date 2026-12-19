@@ -174,13 +174,27 @@ def _resolve_comp_source(base_name):
 def _parse_local_size(glsl_path):
     text = glsl_path.read_text(encoding="utf-8")
     m = re.search(r"layout\s*\(([^)]*local_size[^)]*)\)", text)
+    if not m:
+        for inc in re.findall(r'#include\s+"([^"]+)"', text):
+            inc_path = glsl_path.parent / inc
+            if inc_path.exists():
+                m = re.search(r"layout\s*\(([^)]*local_size[^)]*)\)", inc_path.read_text(encoding="utf-8"))
+                if m:
+                    break
     assert m, f"Missing layout(local_size_...) in {glsl_path.name}"
-    body = m.group(1)
+    body = m.group(1).replace("LT2_TILE", "16")
     dims = []
     for axis in ("local_size_x", "local_size_y", "local_size_z"):
         dm = re.search(rf"\b{axis}\s*=\s*(\d+)", body)
         dims.append(int(dm.group(1)) if dm else 1)
     return dims[0] * dims[1] * dims[2]
+
+
+def _parse_wave64_denylist():
+    text = PT_REGISTRY_C.read_text(encoding="utf-8")
+    m = re.search(r"pt_wave64_denylist\[\]\s*=\s*\{(.*?)\};", text, re.S)
+    assert m, "Could not locate pt_wave64_denylist in pt_registry.c"
+    return set(re.findall(r'"([^"]+)"', m.group(1)))
 
 
 def test_registry_wave32_coverage():
@@ -190,12 +204,18 @@ def test_registry_wave32_coverage():
     assert not re.search(r"\bPT_KF_WAVE32\b", reg_h), "Legacy opt-in PT_KF_WAVE32 must be removed from pt_registry.h"
     assert not re.search(r"\bPT_KF_WAVE32\b", reg_c), "Legacy opt-in PT_KF_WAVE32 must be removed from pt_registry.c"
 
+    denylist = _parse_wave64_denylist()
+    assert "lt2_visbuf_classify.comp" in denylist
+
     entries = _parse_registry_entries()
     wave32_names = set()
+    wave64_names = set(denylist)
     for entry in entries:
         base_name = entry["base_name"]
         assert base_name.endswith(".comp"), f"Unexpected non-compute stage in pt_kernel_table: {base_name!r}"
-        if "PT_KF_WAVE64" not in entry["flags"]:
+        if "PT_KF_WAVE64" in entry["flags"]:
+            wave64_names.add(base_name)
+        else:
             wave32_names.add(base_name)
             wg_size = _parse_local_size(_resolve_comp_source(base_name))
             assert wg_size > 0 and wg_size % 32 == 0 and wg_size <= 1024, (
@@ -204,6 +224,20 @@ def test_registry_wave32_coverage():
             )
     missing = EXPECTED_WAVE32 - wave32_names
     assert not missing, f"Expected Wave32-by-default (no PT_KF_WAVE64) on: {sorted(missing)}"
+
+    # Wave 48C: Every .comp kernel in LT2_KERNELS defaults to Wave32 unless explicitly denylisted;
+    # verify workgroup size % 32 == 0 and <= 1024 across ALL of them so no shader violates Vulkan spec.
+    lt2_comp = {
+        vulkan_lt_shaders.kernel_name(source, defines)
+        for _, source, defines in vulkan_lt_shaders.LT2_KERNELS
+        if source.endswith(".comp")
+    }
+    for comp_name in sorted(lt2_comp - wave64_names):
+        wg_size = _parse_local_size(_resolve_comp_source(comp_name))
+        assert wg_size > 0 and wg_size % 32 == 0 and wg_size <= 1024, (
+            f"Unregistered {comp_name} defaults to Wave32 but workgroup size {wg_size} violates "
+            "Vulkan requiredSubgroupSize=32 alignment"
+        )
 
 
 def test_registry_total_prepared_keys_below_limit():
@@ -423,14 +457,23 @@ def test_pt_registry_c89_compile_and_runtime(tmp_path):
             assert(pt_kernel_wants_wave32("lt2_lights_air_carry.comp") == 1);
             assert(pt_kernel_wants_wave32("lt2_final.comp") == 1);
 
-            /* Non-compute stages, unknown/unregistered, and retired kernels must return 0 */
+            /* Unregistered .comp kernels default to Wave32 unless explicitly denylisted */
+            assert(pt_kernel_wants_wave32("lt2_volume_grid.comp") == 1);
+            assert(pt_kernel_wants_wave32("lt2_pt_bloom_up.comp") == 1);
+            assert(pt_kernel_wants_wave32("lt2_pbr_blood.comp") == 1);
+            assert(pt_kernel_wants_wave32("lt2_pt_volume.comp") == 1);
+            assert(pt_kernel_wants_wave32("lt2_direct.comp") == 1);
+            assert(pt_kernel_wants_wave32("lt2_tiles.comp") == 1);
+
+            /* Explicit Wave64 denylist and non-compute stages must return 0 */
+            assert(pt_kernel_wants_wave32("lt2_visbuf_classify.comp") == 0);
+            assert(pt_kernel_wants_wave32("lt2_sky_clouds.comp") == 0);
+            assert(pt_kernel_wants_wave32("lt2_pt_sun_flare.comp") == 0);
+            assert(pt_kernel_wants_wave32("lt2_pt_bloom_down.comp") == 0);
+            assert(pt_kernel_wants_wave32("lt2_sky_compose.comp") == 0);
             assert(pt_kernel_wants_wave32(NULL) == 0);
             assert(pt_kernel_wants_wave32("") == 0);
             assert(pt_kernel_wants_wave32(".comp") == 0);
-            assert(pt_kernel_wants_wave32("lt2_pt_wf_di_fused.comp") == 0);
-            assert(pt_kernel_wants_wave32("lt2_direct.comp") == 0);
-            assert(pt_kernel_wants_wave32("lt2_tiles.comp") == 0);
-            assert(pt_kernel_wants_wave32("unknown_external.comp") == 0);
             assert(pt_kernel_wants_wave32("lt2_pt_ser_bounce.rgen") == 0);
             assert(pt_kernel_wants_wave32("lt2_pt_ser_bsp.rchit") == 0);
             assert(pt_kernel_wants_wave32("lt2_pt_ser_miss.rmiss") == 0);

@@ -161,11 +161,11 @@ void main()
     bool saw_sky = false;
     bool saw_sun = false;
     {
-        uvec4 surf_1a;
+        uvec4 surf_1a, mat_1a_unused;
         uvec2 res_1a;
         bool present_1a = di_decode_and_temporal(pixel, swz_wg, in_stripe, checker, quad_di,
             use_grid, SPEC_RR_GUIDES, false, SPEC_REGIR, SPEC_HAS_SUN,
-            surf_1a, res_1a);
+            surf_1a, res_1a, mat_1a_unused);
         if (in_stripe && !present_1a)
             saw_sky = true;
         s_di_surf[lid] = present_1a ? surf_1a : uvec4(0u);

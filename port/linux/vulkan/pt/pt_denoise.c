@@ -17,6 +17,8 @@ Strict C89 (-std=gnu89).
 #include <stdlib.h>
 #include <string.h>
 
+#define REBLUR_FLAG_HALF_ENV (1u << 5u)
+
 struct pt_reblur_own
 {
 	uint32_t seed[4];
@@ -130,9 +132,11 @@ void pt_denoise_reserve_transients(const struct xgpu_vulkan_lt2_frame *frame, in
 		PT_PHASE_DENOISE_ATROUS, PT_PHASE_DENOISE_ATROUS);
 	pt_transient_pool_reserve(PT_TRANSIENT_ATROUS_SPEC_1, r11_fmt, frame->width, frame->height,
 		PT_PHASE_DENOISE_ATROUS, PT_PHASE_DENOISE_ATROUS);
-	/* Wave 42A: Compact 2 B/px RG8 log2-std variance (halves 52 MB -> 26 MB across all 4 passes). */
+	/* Wave 42A + 48C: Compact 2 B/px RG8 log2-std variance. Pass 0 reads variance directly
+	 * from MALL-hot reblur_mom[next].ga, so BOTH atrous_var[0] and atrous_var[1] live strictly
+	 * inside PT_PHASE_DENOISE_ATROUS (eliminates Pass-1 ATROUS_VAR_OUT write & acquire barrier). */
 	pt_transient_pool_reserve(PT_TRANSIENT_ATROUS_VAR_0, denoise_len_fmt, frame->width, frame->height,
-		PT_PHASE_BOUNCE_TO_TEMPORAL, PT_PHASE_DENOISE_ATROUS);
+		PT_PHASE_DENOISE_ATROUS, PT_PHASE_DENOISE_ATROUS);
 	pt_transient_pool_reserve(PT_TRANSIENT_ATROUS_VAR_1, denoise_len_fmt, frame->width, frame->height,
 		PT_PHASE_DENOISE_ATROUS, PT_PHASE_DENOISE_ATROUS);
 }
@@ -154,6 +158,7 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	static struct xgpu_vulkan_image *reblur_len[2];
 	static struct xgpu_vulkan_image *reblur_geom[2];
 	static struct xgpu_vulkan_image *reblur_reactive;
+	static struct xgpu_vulkan_image *reblur_half_env;
 	static struct xgpu_vulkan_image *light_out;
 	static uint32_t width, height, parity;
 	static int32_t rectangle[4];
@@ -173,13 +178,17 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	uint32_t reuse;
 	const struct pt_camera_continuity *cam_cont;
 	int cam_cut;
-	struct pt_reblur_own own;
+	#define REBLUR_FLAG_HALF_ENV (1u << 5u)
+
+struct pt_reblur_own own;
 	struct xgpu_vulkan_capabilities caps;
 	uint8_t r11_fmt;
 	int fuse_compose;
 	int interleaved_light;
 	int want_reactive;
 	int emit_reactive;
+	int want_half_env;
+	int emit_half_env;
 	int pass_count;
 	int in_idx;
 	int var_in_idx;
@@ -195,15 +204,8 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	 * across 2x1 checkerboard parity instead of 0% cross-parity coupling on {2, 4, 8}. */
 	const uint32_t steps_4[4] = { 1u, 3u, 5u, 7u };
 	const uint32_t *steps;
-	const int written_p1[7] = {
-		PT_IMG_REBLUR_DIFF_CURR,
-		PT_IMG_REBLUR_SPEC_CURR,
-		PT_IMG_REBLUR_MOM_CURR,
-		PT_IMG_REBLUR_LEN_CURR,
-		PT_IMG_ATROUS_VAR_OUT,
-		PT_IMG_REBLUR_GUIDE,
-		PT_IMG_ATROUS_DIFF_OUT
-	};
+	int written_p1[7];
+	int written_p1_count;
 	const int written_mid[3] = {
 		PT_IMG_ATROUS_DIFF_OUT,
 		PT_IMG_ATROUS_SPEC_OUT,
@@ -312,6 +314,13 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	if (want_reactive)
 		reblur_reactive = xgpu_vulkan_lt2_image(reblur_reactive, XGPU_VULKAN_FORMAT_R16F, frame->width, frame->height);
 	emit_reactive = (want_reactive && reblur_reactive != NULL && xgpu_vulkan_image_storage(reblur_reactive));
+	/* Wave 48C: Compact half-res 8 B/px RG32UI EnvBRDF cache (4.15 MB @ 1080p vs 33.18 MB
+	 * cold WF_IMG_PT_MAT), written by temporal@3 inner 4x4 anchors and read by atrous@5. */
+	want_half_env = (temporal_mode == REBLUR_TEMPORAL_MODE_QUAD);
+	if (want_half_env)
+		reblur_half_env = xgpu_vulkan_lt2_image(reblur_half_env, XGPU_VULKAN_FORMAT_RG32_UINT,
+			(frame->width + 1u) / 2u, (frame->height + 1u) / 2u);
+	emit_half_env = (want_half_env && reblur_half_env != NULL && xgpu_vulkan_image_storage(reblur_half_env));
 	light_out = xgpu_vulkan_lt2_image(light_out, r11_fmt,
 		2u * frame->width, frame->height + (interleaved_light ? 0u : 1u));
 
@@ -328,11 +337,14 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	own.seed[0] = reuse;
 	own.seed[1] = wf_max_rays;
 	own.seed[2] = (uint32_t)frame->rectangle[1];
-	own.seed[3] = mode_flags | checker_phase | (emit_reactive ? REBLUR_FLAG_REACTIVE_OUT : 0u);
+	own.seed[3] = mode_flags | checker_phase |
+		(emit_reactive ? REBLUR_FLAG_REACTIVE_OUT : 0u) |
+		(emit_half_env ? REBLUR_FLAG_HALF_ENV : 0u);
 	if (full_corners)
 		memcpy(own.full_corners, full_corners, sizeof(own.full_corners));
 
-	/* Pass 1: Temporal accumulation, virtual specular reprojection, antilag, variance & 8B/px guide. */
+	/* Pass 1: Temporal accumulation, virtual specular reprojection, antilag, variance & 8B/px guide.
+	 * Variance is read directly from reblur_mom[next].ga by Pass 0 (zero ATROUS_VAR_OUT write). */
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_FINAL, raw);
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_DIFF_PREV, reuse ? reblur_diff[parity] : NULL);
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_SPEC_PREV, reuse ? reblur_spec[parity] : NULL);
@@ -343,24 +355,33 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_MOM_CURR, reblur_mom[next]);
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_LEN_CURR, reblur_len[next]);
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_GUIDE_PREV, reuse ? reblur_geom[parity] : NULL);
-	xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_VAR_OUT, atrous_var[0]);
+	xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_VAR_OUT, NULL);
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_GUIDE, reblur_geom[next]);
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_DIFF_OUT, emit_reactive ? reblur_reactive : NULL);
-	xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_SPEC_OUT, NULL);
+	xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_SPEC_OUT, emit_half_env ? reblur_half_env : NULL);
 
-	/* Acquire aliased atrous_var[0] (UNDEFINED -> GENERAL) before Pass 1 writes it. */
-	pt_transient_pool_acquire(frame, PT_TRANSIENT_ATROUS_VAR_0);
+	written_p1_count = 0;
+	written_p1[written_p1_count++] = PT_IMG_REBLUR_DIFF_CURR;
+	written_p1[written_p1_count++] = PT_IMG_REBLUR_SPEC_CURR;
+	written_p1[written_p1_count++] = PT_IMG_REBLUR_MOM_CURR;
+	written_p1[written_p1_count++] = PT_IMG_REBLUR_LEN_CURR;
+	written_p1[written_p1_count++] = PT_IMG_REBLUR_GUIDE;
+	if (emit_half_env)
+		written_p1[written_p1_count++] = PT_IMG_ATROUS_SPEC_OUT;
+	if (emit_reactive)
+		written_p1[written_p1_count++] = PT_IMG_ATROUS_DIFF_OUT;
 
 	if (!xgpu_vulkan_lt2_dispatch(frame, temporal_key, groups,
-		&own, sizeof(own), written_p1, emit_reactive ? 7 : 6))
+		&own, sizeof(own), written_p1, written_p1_count))
 	{
 		pt_denoise_unbind_temps(frame, 0, 0);
 		return NULL;
 	}
 
-	/* Unbind write-only Pass-1 persistent color/moment slots, Pass-1 reactive mask, & Pass-1-only
+	/* Unbind write-only Pass-1 persistent color/moment slots, Pass-1 reactive/half_env, & Pass-1-only
 	 * prev guide before A-Trous ping-pong; keep PT_IMG_REBLUR_LEN_CURR and PT_IMG_REBLUR_GUIDE bound. */
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_DIFF_OUT, NULL);
+	xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_SPEC_OUT, NULL);
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_DIFF_CURR, NULL);
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_SPEC_CURR, NULL);
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_MOM_CURR, NULL);
@@ -370,27 +391,28 @@ struct xgpu_vulkan_image *pt_denoise_run(
 
 	/* Passes 2..N: Multi-pass A-Trous spatial denoising (+ fused compose on final pass).
 	 * All-odd 4-pass {1, 3, 5, 7} or wave32/iGPU 3-pass {1, 3, 7} schedule. Every pass reads
-	 * L2/MALL-hot 8 B/px PT_IMG_REBLUR_GUIDE + 2 B/px RG8 atrous_var (zero 16 B/px
-	 * WF_IMG_DI_SURF_CURR reads in A-Trous). Pass 0 reads pristine reblur_diff/spec[next] +
-	 * atrous_var[0] into a 4.0 KB bank-conflict-free 10x12 LDS tile and writes atrous_diff/spec[0]
-	 * + atrous_var[1], preserving pre-A-Trous temporal history. */
+	 * L2/MALL-hot 8 B/px PT_IMG_REBLUR_GUIDE (zero 16 B/px WF_IMG_DI_SURF_CURR reads). Pass 0
+	 * reads pristine reblur_diff/spec[next] + MALL-hot reblur_mom[next].ga into a 4.0 KB
+	 * bank-conflict-free 10x12 LDS tile and writes atrous_diff/spec/var[0], preserving
+	 * pre-A-Trous temporal history. */
 	pass_count = pt_denoise_pass_count(frame->width, caps.pt_recommended);
 	steps = (pass_count == 4) ? steps_4 : steps_3;
 	in_idx = 1;
-	var_in_idx = 0;
+	var_in_idx = 1;
 	decal_light = NULL;
 
-	/* Acquire all A-Trous-only aliased scratch images in one batched barrier before Pass 0 writes them.
+	/* Acquire all 6 A-Trous-only aliased scratch images in one batched barrier before Pass 0 writes them.
 	   Pass 1 has already finished consuming earlier-phase aliased images (wf_prim_rad / wf_indirect_half). */
 	{
-		static const uint32_t atrous_acquire_ids[5] = {
+		static const uint32_t atrous_acquire_ids[6] = {
 			PT_TRANSIENT_ATROUS_DIFF_0,
 			PT_TRANSIENT_ATROUS_SPEC_0,
-			PT_TRANSIENT_ATROUS_VAR_1,
+			PT_TRANSIENT_ATROUS_VAR_0,
 			PT_TRANSIENT_ATROUS_DIFF_1,
-			PT_TRANSIENT_ATROUS_SPEC_1
+			PT_TRANSIENT_ATROUS_SPEC_1,
+			PT_TRANSIENT_ATROUS_VAR_1
 		};
-		uint32_t acquire_n = (pass_count >= 3) ? 5u : 3u;
+		uint32_t acquire_n = (pass_count >= 3) ? 6u : 3u;
 
 		pt_transient_pool_acquire_many(frame, atrous_acquire_ids, acquire_n);
 	}
@@ -405,7 +427,8 @@ struct xgpu_vulkan_image *pt_denoise_run(
 			(i == 0) ? reblur_diff[next] : atrous_diff[in_idx]);
 		xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_SPEC_PREV,
 			(i == 0) ? reblur_spec[next] : atrous_spec[in_idx]);
-		xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_VAR_IN, atrous_var[var_in_idx]);
+		xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_VAR_IN,
+			(i == 0) ? reblur_mom[next] : atrous_var[var_in_idx]);
 
 		own.seed[0] = (uint32_t)i;
 		own.seed[1] = (uint32_t)pass_count;
@@ -436,11 +459,13 @@ struct xgpu_vulkan_image *pt_denoise_run(
 
 			snprintf(atrous_key, sizeof(atrous_key), "lt2_pt_reblur_atrous.comp@%x", spec);
 			xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_DIFF_OUT, NULL);
-			xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_SPEC_OUT, NULL);
+			xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_SPEC_OUT, emit_half_env ? reblur_half_env : NULL);
 			xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_VAR_OUT, NULL);
 			xgpu_vulkan_lt2_set_image(frame, PT_IMG_LIGHT_NOW, light_out);
 
-			own.seed[3] = mode_flags | (interleaved_light ? REBLUR_FLAG_INTERLEAVED : 0u);
+			own.seed[3] = mode_flags |
+				(interleaved_light ? REBLUR_FLAG_INTERLEAVED : 0u) |
+				(emit_half_env ? REBLUR_FLAG_HALF_ENV : 0u);
 			written_last[0] = PT_IMG_LIGHT_NOW;
 			written_last_count = 1;
 

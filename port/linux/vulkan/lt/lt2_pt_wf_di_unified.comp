@@ -75,11 +75,11 @@ void main()
     di_unpack_checker_partner(swz_gid, px_y, px_par, pass.rectangle.w, in_bounds,
         checker, quad_di, rr_guides);
 
-    uvec4 surf_1a;
+    uvec4 surf_1a, mat_1a;
     uvec2 res_1a;
     if (di_decode_and_temporal(pixel, swz_wg, in_bounds, checker, quad_di,
         use_grid, SPEC_RR_GUIDES, SPEC_VIS_MASK, SPEC_REGIR, SPEC_HAS_SUN,
-        surf_1a, res_1a))
+        surf_1a, res_1a, mat_1a))
     {
         imageStore(lt2_uint_out[WF_IMG_DI_RES_TEMP], wf_di_coord(pixel), uvec4(res_1a, 0u, 0u));
     }

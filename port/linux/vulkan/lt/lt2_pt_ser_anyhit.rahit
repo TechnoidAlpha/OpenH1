@@ -19,6 +19,8 @@
 #define WF_STAT_ANYHIT_CALLS     9u
 #define WF_STAT_ANYHIT_GLASS_IGNORES 10u
 
+layout(constant_id = 1) const uint SER_SPEC_PT_STATS = 0u;
+
 layout(location = 0) rayPayloadInEXT SerPayload payload;
 hitAttributeEXT vec2 attribs;
 layout(shaderRecordEXT) buffer SbtMesh
@@ -30,7 +32,8 @@ void main()
 {
     if (gl_GeometryIndexEXT != 1)
         return;
-    bool pt_stats = (own.seed.w & WF_FLAG_PT_NATIVE_GBUF) != 0u && (own.read.w & WF_READ_FLAG_PT_STATS) != 0;
+    bool pt_stats = SER_SPEC_PT_STATS != 0u &&
+        (own.seed.w & WF_FLAG_PT_NATIVE_GBUF) != 0u && (own.read.w & WF_READ_FLAG_PT_STATS) != 0;
     if (pt_stats)
         atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[WF_STATS_BASE + WF_STAT_ANYHIT_CALLS], 1u);
     uint mesh = sbt_data.mesh & (HIT_MESHES - 1u);

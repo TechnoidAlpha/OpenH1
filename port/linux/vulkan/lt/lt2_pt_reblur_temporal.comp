@@ -41,6 +41,7 @@ layout(constant_id = 0) const uint REBLUR_SPEC_MODE = 0u;
 #define REBLUR_FLAG_HALF_UP        (1u << 2u)
 #define REBLUR_FLAG_WF_SURF        (1u << 3u)
 #define REBLUR_FLAG_REACTIVE_OUT   (1u << 4u)
+#define REBLUR_FLAG_HALF_ENV       (1u << 5u)
 #define REBLUR_PHASE_SHIFT         20u
 
 #define WF_PMAP_FIRST_RAY_MASK     0x007FFFFFu
@@ -234,6 +235,13 @@ float reblur_unpack_thit8(float u)
     return exp2(l * 20.0 - 8.0);
 }
 
+// Quantized 6-bit log2(depth) bucket for half-res reblur_half_env silhouette validation
+// (matches reblur_pack_depth6() in lt2_pt_reblur_atrous.comp).
+uint reblur_pack_depth6(float depth)
+{
+    return uint(clamp(floor(log2(max(depth, 0.0625)) * 4.0 + 16.0), 0.0, 63.0));
+}
+
 // Karis split-sum specular environment BRDF albedo from pre-fetched WF_IMG_PT_MAT
 // matching wf_spec_env_albedo() in lt2_pt_wf_common.glsl.
 vec3 reblur_spec_env_albedo_mat(uvec4 mat, vec3 ray_dir, float rough)
@@ -346,13 +354,15 @@ float reblur_extract_spec_res_thit(ivec2 hp, ivec2 anchor_px, uvec4 anchor_surf)
 }
 
 void pt_eval_quad_anchor(ivec2 hp, uvec4 as, uvec2 prim_raw, uvec2 ind, uint word,
-    ivec2 qoff, bool has_spec_pos, bool has_half_mat,
-    out f16vec4 out_d_luma, out f16vec4 out_s_luma, out float out_thit, out uint out_luma_pk)
+    ivec2 qoff, bool has_spec_pos, bool has_half_mat, bool want_half_env,
+    out f16vec4 out_d_luma, out f16vec4 out_s_luma, out float out_thit, out uint out_luma_pk,
+    out uvec2 out_half_env)
 {
     out_d_luma = f16vec4(0.0hf);
     out_s_luma = f16vec4(0.0hf, 0.0hf, 0.0hf, -1.0hf);
     out_thit = 0.0;
     out_luma_pk = 0u;
+    out_half_env = uvec2(0u);
     if (as.z == 0u)
         return;
     vec3 d = pt_unpack_rgb9e5(prim_raw.x);
@@ -437,7 +447,12 @@ void pt_eval_quad_anchor(ivec2 hp, uvec4 as, uvec2 prim_raw, uvec2 ind, uint wor
         if (any(isnan(s)) || any(isinf(s))) s = vec3(0.0);
         s = max(s, vec3(0.0));
         bool has_s_val = any(greaterThan(s, vec3(0.0)));
-        bool do_spos = sp_el && has_spec_pos;
+        // Wave 48C: t_hit is only consumed on glossy surfaces (roughness < 0.24 in virtual
+        // reprojection / < 0.22 in A-Trous); 0.38 = 0.24 + 0.14 preserves exact neighbor blending
+        // while skipping 16 B/half-px WF_IMG_SPEC_RES_POS_CURR reads on rough surfaces.
+        bool do_spos = sp_el && has_spec_pos && (a_rough < 0.38);
+        // Zero extra WF_IMG_HALF_MAT fetches or Karis BRDF ALU on s==0 anchors: piggyback
+        // reblur_half_env strictly on the env_alb already computed when has_s_val is true.
         bool do_mat = has_s_val && ((as.y & 0x20u) != 0u);
         ivec2 ap = (do_spos || do_mat) ? min(pass.rectangle.xy + (hp << 1) + qoff, pass.rectangle.zw - 1) : ivec2(0);
         // Issue WF_IMG_SPEC_RES_POS_CURR and MALL-hot 4.15 MB WF_IMG_HALF_MAT (8x smaller than
@@ -459,11 +474,28 @@ void pt_eval_quad_anchor(ivec2 hp, uvec4 as, uvec2 prim_raw, uvec2 ind, uint wor
             out_thit = max(uintBitsToFloat(as.z), 1.0);
         if (do_mat)
         {
-            float a_rough4 = float(min((((as.y >> 7u) & 0xFFu) + 8u) >> 4u, 15u)) * (1.0 / 15.0);
+            uint a_rough4_u = min((((as.y >> 7u) & 0xFFu) + 8u) >> 4u, 15u);
+            float a_rough4 = float(a_rough4_u) * (1.0 / 15.0);
             vec3 env_alb = has_half_mat
                 ? reblur_spec_env_albedo_half_mat(hmat, as, ap_ray, a_rough4)
                 : reblur_spec_env_albedo_mat(mat, ap_ray, a_rough4);
-            s = min(s / env_alb, vec3(65000.0));
+            if (has_s_val)
+                s = min(s / env_alb, vec3(65000.0));
+            if (want_half_env && as.w == 0u)
+            {
+                bool env_valid = has_half_mat ? ((hmat.x & 0x80000000u) != 0u) : ((mat.y & (1u << 31u)) != 0u);
+                bool env_motion = has_half_mat ? ((hmat.y & 0x80000000u) != 0u) : (mat.w != 0u);
+                if (env_valid && !env_motion)
+                {
+                    uint a_guide_key = (packSnorm4x8(vec4(unpackSnorm2x16(as.x), 0.0, 0.0)) & 0xFFFFu) |
+                        ((as.y & 0x3Fu) << 16u) |
+                        (a_rough4_u << 27u) |
+                        0x80000000u;
+                    uint d6 = reblur_pack_depth6(uintBitsToFloat(as.z));
+                    uint he_x = (packUnorm4x8(vec4(env_alb, 0.0)) & 0x00FFFFFFu) | (d6 << 24u) | 0x80000000u;
+                    out_half_env = uvec2(he_x, a_guide_key);
+                }
+            }
         }
     }
 
@@ -684,7 +716,7 @@ void pt_eval_half_pixel(ivec2 q, uvec4 q_surf, ivec2 h0, bool need_spec, bool ch
 // or Phase 2 quad_di anchor reconstruction.
 void reblur_fetch_surface_history(
     ivec2 p, vec3 point, float depth, float expected, f16vec3 face,
-    bool world, bool is_fp, bool sg_has_spec, bool px_has_spec, bool cam_still_r,
+    bool world, bool is_fp, bool sg_has_spec, bool px_has_spec, bool want_thit, bool cam_still_r,
     uint self_oct_pk16, uint self_id_bits, vec2 prev_at,
     out bool have_hist, out f16vec3 d_hist, out f16vec3 s_hist_surf,
     out f16vec4 mom_hist, out float len_d_hist, out float len_s_surf, out float t_hit_prev)
@@ -763,7 +795,8 @@ void reblur_fetch_surface_history(
         len_d_hist = reblur_decode_len_d(len_pk);
         if (sg_has_spec && px_has_spec)
         {
-            t_hit_prev = reblur_unpack_thit8(len_rg.y);
+            if (want_thit)
+                t_hit_prev = reblur_unpack_thit8(len_rg.y);
             float ls_q = reblur_decode_len_s(len_pk);
             if (ls_q > 0.0)
             {
@@ -782,8 +815,8 @@ void reblur_fetch_surface_history(
     ivec2 b_hi = min(pass.rectangle.zw, pass.previous_corners.zw) - ivec2(1);
     bool footprint_in = all(greaterThanEqual(base, b_lo)) && all(lessThan(base, b_hi));
 
-    // Single textureGather fetches all 4 RG8 LEN_PREV texels IN PARALLEL with 4 2x2 GUIDE_PREV
-    // fetches (eliminates serialized DRAM wait on len_g before issuing thit_g and qg0..qg3).
+    // Single textureGather fetches all 4 RG8 LEN_PREV texels IN PARALLEL with surviving 2x2
+    // GUIDE_PREV fetches (wb >= 0.025 skips near-zero taps on axis-aligned camera motion).
     vec4 len_g = vec4(0.0);
     vec4 thit_g = vec4(0.0);
     uvec2 qg0 = uvec2(0u), qg1 = uvec2(0u), qg2 = uvec2(0u), qg3 = uvec2(0u);
@@ -791,12 +824,16 @@ void reblur_fetch_surface_history(
     {
         vec2 gather_uv = (vec2(base) + 1.0) / vec2(pass.size.xy);
         len_g = textureGather(sampler2D(lt2_float[PT_IMG_REBLUR_LEN_PREV], lt2_linear), gather_uv, 0);
-        if (sg_has_spec && px_has_spec)
+        if (want_thit)
             thit_g = textureGather(sampler2D(lt2_float[PT_IMG_REBLUR_LEN_PREV], lt2_linear), gather_uv, 1);
-        qg0 = lt2_fetch_uint(PT_IMG_REBLUR_GUIDE_PREV, base).xy;
-        qg1 = lt2_fetch_uint(PT_IMG_REBLUR_GUIDE_PREV, base + ivec2(1, 0)).xy;
-        qg2 = lt2_fetch_uint(PT_IMG_REBLUR_GUIDE_PREV, base + ivec2(0, 1)).xy;
-        qg3 = lt2_fetch_uint(PT_IMG_REBLUR_GUIDE_PREV, base + ivec2(1, 1)).xy;
+        float wb0 = (1.0 - frac.x) * (1.0 - frac.y);
+        float wb1 = frac.x * (1.0 - frac.y);
+        float wb2 = (1.0 - frac.x) * frac.y;
+        float wb3 = frac.x * frac.y;
+        if (wb0 >= 0.025) qg0 = lt2_fetch_uint(PT_IMG_REBLUR_GUIDE_PREV, base).xy;
+        if (wb1 >= 0.025) qg1 = lt2_fetch_uint(PT_IMG_REBLUR_GUIDE_PREV, base + ivec2(1, 0)).xy;
+        if (wb2 >= 0.025) qg2 = lt2_fetch_uint(PT_IMG_REBLUR_GUIDE_PREV, base + ivec2(0, 1)).xy;
+        if (wb3 >= 0.025) qg3 = lt2_fetch_uint(PT_IMG_REBLUR_GUIDE_PREV, base + ivec2(1, 1)).xy;
         if (all(equal(len_g, vec4(0.0))))
             return;
     }
@@ -940,11 +977,14 @@ void reblur_fetch_surface_history(
         w_sum += wb;
         if (sg_has_spec && px_has_spec)
         {
-            float q_thit = reblur_unpack_thit8(thit_u);
-            if (q_thit > 0.0)
+            if (want_thit)
             {
-                th_acc += wb * q_thit;
-                w_thit += wb;
+                float q_thit = reblur_unpack_thit8(thit_u);
+                if (q_thit > 0.0)
+                {
+                    th_acc += wb * q_thit;
+                    w_thit += wb;
+                }
             }
             float ls_q = reblur_decode_len_s(len_pk);
             if (ls_q > 0.0)
@@ -959,12 +999,17 @@ void reblur_fetch_surface_history(
     if (valid_mask == 0u)
         return;
 
-    t_hit_prev = (sg_has_spec && px_has_spec && w_thit > 1.0e-5) ? (th_acc / w_thit) : 0.0;
+    t_hit_prev = (want_thit && w_thit > 1.0e-5) ? (th_acc / w_thit) : 0.0;
     if (valid_mask == 0xFu)
     {
         vec2 prev_uv = prev_at / vec2(pass.size.xy);
+        // Issue DIFF_PREV, MOM_PREV, and SPEC_PREV hardware bilinear taps IN PARALLEL.
         vec3 d_lin = textureLod(sampler2D(lt2_float[PT_IMG_REBLUR_DIFF_PREV], lt2_linear), prev_uv, 0.0).rgb;
         vec4 m_lin = textureLod(sampler2D(lt2_float[PT_IMG_REBLUR_MOM_PREV], lt2_linear), prev_uv, 0.0);
+        bool full_spec_lin = sg_has_spec && (spec_mask == 0xFu);
+        vec3 s_lin = full_spec_lin
+            ? textureLod(sampler2D(lt2_float[PT_IMG_REBLUR_SPEC_PREV], lt2_linear), prev_uv, 0.0).rgb
+            : vec3(0.0);
         d_hist = f16vec3(clamp(d_lin, vec3(0.0), vec3(65000.0)));
         mom_hist = f16vec4(
             float16_t(reblur_unpack_mom_y(m_lin.x)),
@@ -972,9 +1017,8 @@ void reblur_fetch_surface_history(
             (sg_has_spec && px_has_spec) ? float16_t(reblur_unpack_mom_y(m_lin.z)) : 0.0hf,
             (sg_has_spec && px_has_spec) ? float16_t(reblur_unpack_mom_var(m_lin.w)) : 0.0hf);
         len_d_hist = ld_acc;
-        if (sg_has_spec && spec_mask == 0xFu)
+        if (full_spec_lin)
         {
-            vec3 s_lin = textureLod(sampler2D(lt2_float[PT_IMG_REBLUR_SPEC_PREV], lt2_linear), prev_uv, 0.0).rgb;
             s_hist_surf = f16vec3(clamp(s_lin, vec3(0.0), vec3(65000.0)));
             len_s_surf = ls_acc;
         }
@@ -1109,6 +1153,7 @@ void main()
     ivec2 qoff = pt_quad_offset(phase);
     bool has_spec_pos = textureSize(lt2_uint[WF_IMG_SPEC_RES_POS_CURR], 0).x > 1;
     bool has_half_mat = quad_di && textureSize(lt2_uint[WF_IMG_HALF_MAT], 0).x > 1;
+    bool write_half_env = quad_di && ((own.seed.w & REBLUR_FLAG_HALF_ENV) != 0u);
 
     ivec2 wg_origin = p - ivec2(gl_LocalInvocationID.xy);
     ivec2 h0 = (wg_origin - pass.rectangle.xy) >> 1;
@@ -1146,12 +1191,18 @@ void main()
             }
 
             int lx = 0, ly = 0, slot = 0;
+            bool defer_half_env = false;
+            ivec2 defer_hp = ivec2(0);
+            uvec2 defer_he = uvec2(0u);
             if (slot_active)
             {
                 lx = int(slot_idx % ldim);
                 ly = int(slot_idx / ldim);
                 slot = ly * 7 + lx;
-                ivec2 hp = clamp(h0 + ivec2(lx - 1, ly - 1), ivec2(0), half_max);
+                ivec2 raw_hp = h0 + ivec2(lx - 1, ly - 1);
+                ivec2 hp = clamp(raw_hp, ivec2(0), half_max);
+                bool want_half_env = write_half_env && lx >= 1 && lx <= 4 && ly >= 1 && ly <= 4 &&
+                    raw_hp.x < half_sz.x && raw_hp.y < half_sz.y;
                 // Issue all 4 anchor fetches IN PARALLEL (eliminates serialized wait on as.z != 0u).
                 uvec4 as = lt2_fetch_uint(WF_IMG_HALF_SURF_CURR, hp);
                 uvec2 prim_raw = lt2_fetch_uint(WF_IMG_PRIM_RAD, hp).xy;
@@ -1161,8 +1212,15 @@ void main()
                 f16vec4 d_luma, s_luma;
                 float thit;
                 uint luma_pk;
+                uvec2 half_env;
                 pt_eval_quad_anchor(hp, as, prim_raw, ind, pmap_word, qoff, has_spec_pos, has_half_mat,
-                    d_luma, s_luma, thit, luma_pk);
+                    want_half_env, d_luma, s_luma, thit, luma_pk, half_env);
+                if (want_half_env)
+                {
+                    defer_half_env = true;
+                    defer_hp = raw_hp;
+                    defer_he = half_env;
+                }
                 s_half_surf[slot] = as;
                 s_half_d[slot] = d_luma;
                 s_half_s[slot] = s_luma;
@@ -1174,6 +1232,8 @@ void main()
                 s_half_luma[slot] = luma_pk;
             }
             barrier();
+            if (defer_half_env)
+                imageStore(lt2_uint_out[PT_IMG_ATROUS_SPEC_OUT], defer_hp, uvec4(defer_he, 0u, 0u));
 
             // Cooperative LDS robust leave-one-out 3x3 firefly pre-clamp on quad_di anchors
             // using pre-packed s_half_luma & pre-decoded s_half_face (0 RGB9E5 unpacks & 0 inversesqrt!).
@@ -1785,9 +1845,10 @@ void main()
     if (got_prev)
     {
         px_vel = cam_still_r ? 0.0 : length(prev_at - (vec2(p) + 0.5));
+        bool want_thit_p3 = sg_has_spec && px_has_spec && (roughness < 0.26hf);
         reblur_fetch_surface_history(
             p, point_p3, depth, expected, face,
-            world, is_fp, sg_has_spec, px_has_spec, cam_still_r,
+            world, is_fp, sg_has_spec, px_has_spec, want_thit_p3, cam_still_r,
             guide_key & 0xFFFFu, guide_key & 0x07FF0000u, prev_at,
             have_hist, d_hist, s_hist_surf, mom_hist,
             len_d_hist, len_s_surf, t_hit_prev);
@@ -2189,13 +2250,16 @@ void main()
 
     if (sg_has_spec && px_has_spec)
     {
-        float curr_thit_c = (curr_thit > 0.0) ? min(curr_thit, max(depth * 4.0, 64.0)) : 0.0;
-        if (t_hit_prev > 0.0 && curr_thit_c > 0.0)
-            t_hit_eff = exp2(mix(log2(max(t_hit_prev, 1.0e-3)), log2(max(curr_thit_c, 1.0e-3)), 0.20));
-        else if (curr_thit_c > 0.0)
-            t_hit_eff = curr_thit_c;
-        else
-            t_hit_eff = t_hit_prev;
+        if (roughness < 0.26hf)
+        {
+            float curr_thit_c = (curr_thit > 0.0) ? min(curr_thit, max(depth * 4.0, 64.0)) : 0.0;
+            if (t_hit_prev > 0.0 && curr_thit_c > 0.0)
+                t_hit_eff = exp2(mix(log2(max(t_hit_prev, 1.0e-3)), log2(max(curr_thit_c, 1.0e-3)), 0.20));
+            else if (curr_thit_c > 0.0)
+                t_hit_eff = curr_thit_c;
+            else
+                t_hit_eff = t_hit_prev;
+        }
 
         bool cam_trans_zero = all(equal(pass.camera[0].xyz, pass.previous[0].xyz));
         if (world && own.seed.x != 0u && !cam_still_r && !cam_trans_zero)
@@ -2704,7 +2768,6 @@ void main()
     imageStore(lt2_float_out[PT_IMG_REBLUR_DIFF_CURR], p, vec4(d_store, 0.0));
     imageStore(lt2_float_out[PT_IMG_REBLUR_MOM_CURR],  p, mom_out);
     imageStore(lt2_float_out[PT_IMG_REBLUR_LEN_CURR],  p, len_out);
-    imageStore(lt2_float_out[PT_IMG_ATROUS_VAR_OUT],   p, vec4(pack_var_d, pack_var_s, 0.0, 0.0));
     imageStore(lt2_uint_out[PT_IMG_REBLUR_GUIDE],      p, uvec4(floatBitsToUint(depth), guide_key, 0u, 0u));
     if (px_has_spec)
         imageStore(lt2_float_out[PT_IMG_REBLUR_SPEC_CURR], p, vec4(s_store, 0.0));

@@ -153,16 +153,22 @@ void main()
                 if (SPEC_HAS_SUN && !inline_sun && !is_di && kind == 1u)
                     rorig += face * uintBitsToFloat(w4);
 
-                if (SPEC_HAS_CHANGING && !is_di && kind >= 2u)
+                if (SPEC_HAS_CHANGING)
                 {
-                    uint row = w4 & 0xFFFFu;
-                    uint owner = w4 >> 16u;
-                    bool fp_self = (w5 & 4u) != 0u;
-                    Lt2LightMore m = lt2_light_more(row);
-                    bool carried = m.carrier != 0u && m.emitter == 0u &&
-                        (m.flags & (LT2_LIGHT_FLAG_FLASHLIGHT | LT2_LIGHT_FLAG_FIRST_PERSON)) == 0u;
-                    uvec3 skip = carried ? uvec3(0u) : uvec3(m.owner, m.carrier, fp_self ? owner : 0u);
-                    uint emitter = carried ? (WF_EMITTER_OBJECT | m.carrier) : m.emitter;
+                    uvec3 skip = uvec3(0u);
+                    uint emitter = 0u;
+                    bool fp_self = false;
+                    if (!is_di && kind >= 2u)
+                    {
+                        uint row = w4 & 0xFFFFu;
+                        uint owner = w4 >> 16u;
+                        fp_self = (w5 & 4u) != 0u;
+                        Lt2LightMore m = lt2_light_more(row);
+                        bool carried = m.carrier != 0u && m.emitter == 0u &&
+                            (m.flags & (LT2_LIGHT_FLAG_FLASHLIGHT | LT2_LIGHT_FLAG_FIRST_PERSON)) == 0u;
+                        skip = carried ? uvec3(0u) : uvec3(m.owner, m.carrier, fp_self ? owner : 0u);
+                        emitter = carried ? (WF_EMITTER_OBJECT | m.carrier) : m.emitter;
+                    }
                     uint saved_mask = wf_ray_mask;
                     if (fp_self)
                         wf_ray_mask &= ~LT2_PATH_MASK_FIRST_PERSON;
@@ -199,7 +205,8 @@ void main()
             if (is_di)
             {
                 bool vis_hit = wf_luminance(through) > 0.0;
-                if (regir_bvh_ok && tmax > 0.0)
+                if (regir_bvh_ok && tmax > 0.0 &&
+                    ((uint(di_px.x) + uint(di_px.y) * 3u + own.seed.x) & 3u) == 0u)
                 {
                     uint lamp_idx = w4 & 0xFFFFu;
                     if (lamp_idx < bvh_lamp_count)

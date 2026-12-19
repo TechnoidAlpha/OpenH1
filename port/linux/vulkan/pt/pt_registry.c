@@ -460,22 +460,41 @@ static int pt_name_is_compute(const char *base_name)
 	return len > 5u && !strcmp(base_name + len - 5u, ".comp");
 }
 
+/* Explicit Wave64 denylist for non-table compute kernels whose algorithm relies
+ * on Wave64 (e.g. gl_NumSubgroups == 1u zero-LDS / zero-barrier fast path).
+ * Registered pt_kernel_table entries opt out via PT_KF_WAVE64. */
+static const char *const pt_wave64_denylist[] =
+{
+	"lt2_visbuf_classify.comp",
+	/* Wave 48C silicon-measured on RDNA 3.5: low-VGPR bandwidth/sky passes where Wave64
+	 * (Occ=24..32) beats Wave32 (Occ=16): sky_clouds (+0.057 ms), sun_flare (+0.040 ms),
+	 * bloom_down (+0.026 ms), sky_compose (+0.026 ms). */
+	"lt2_sky_clouds.comp",
+	"lt2_pt_sun_flare.comp",
+	"lt2_pt_bloom_down.comp",
+	"lt2_sky_compose.comp"
+};
+
 int pt_kernel_wants_wave32(const char *base_name)
 {
 	int i;
 
 	if (!pt_name_is_compute(base_name))
 		return 0;
-	/* Wave 47B: lt2_volume_grid.comp (8x8 WG, 0 subgroup64 assumptions) runs Wave32 on RDNA
-	 * to unlock VOPD dual-issue and eliminate SGPR spills. */
-	if (!strcmp(base_name, "lt2_volume_grid.comp"))
-		return 1;
+	for (i = 0; i < (int)(sizeof(pt_wave64_denylist) / sizeof(pt_wave64_denylist[0])); i++)
+	{
+		if (!strcmp(pt_wave64_denylist[i], base_name))
+			return 0;
+	}
 	for (i = 0; i < (int)PT_KERNEL_COUNT; i++)
 	{
 		if (pt_kernel_table[i].base_name && !strcmp(pt_kernel_table[i].base_name, base_name))
 			return (pt_kernel_table[i].flags & PT_KF_WAVE64) == 0u;
 	}
-	return 0;
+	/* Wave 48C: All .comp compute kernels default to Wave32 on RDNA 3/3.5
+	 * (unlocking VOPD dual-issue, eliminating SGPR spills, and halving divergence
+	 * across bloom, clouds, blood, sun_flare, volume_grid, weather, and support passes). */
+	return 1;
 }
 
 static void pt_prepare_one(enum pt_kernel_id id)
