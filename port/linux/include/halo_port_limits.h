@@ -240,8 +240,10 @@ match tick it died (glassed_ai.c), so every machine shows the same feed line;
 an older machine would read the state wrong; 48: a Glassed game's pings are
 played though it has no teams: the host takes a squad player's ping and sends
 it on to the machines of that player's squad (network_markers.c's
-markers_available and markers_sees, glassed_screen.c), never to another
-squad's or a gulag fighter's; an older machine refuses them.
+markers_available and markers_sees, glassed_screen.c) while both are in the
+fight (in the Pelican, falling, alive or down), never to another squad's nor
+to a gulag fighter's, a spectator's or a player out's, and takes none from a
+player not in the fight; an older machine refuses them.
 Legacy games, and what an OpenCE machine sees, are unchanged) */
 #define HALO_PORT_STANDARD_BASE_VERSION 44
 #define HALO_PORT_STANDARD_VERSION_BIT 0x8000

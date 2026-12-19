@@ -3567,9 +3567,12 @@ then once each 1.2 seconds.
 Pings are played in co-op and in multiplayer games with teams, by your
 team, online or in split screen; a game without teams has none, but a
 Glassed game (`game.glassed`) has them for its squads: your squad sees your
-pings, no other squad does, and a gulag fighter neither sees them nor sends
-any. In Glassed a gulag fighter, a spectator and a player out cannot ping,
-and their D-pad Right strafes as ever. One player alone on a computer has
+pings, no other squad does, and only while you and they are both in the
+fight (riding the Pelican, falling, standing or down). A gulag fighter, a
+spectator and a player out see none of the squad's pings, and once you are
+out your ping goes from your mates' screens. In Glassed a gulag fighter, a
+spectator and a player out cannot ping, and their D-pad Right strafes as
+ever. One player alone on a computer has
 no pings either (their D-pad Right strafes as ever).
 In a network game the host sends them on (`port/linux/NETCODE.md`, "Pings"),
 in OpenH1 games only: a Legacy game has none, and an OpenCE player of a

@@ -33,8 +33,11 @@ the fight or watching (a dead mate keeps them); none for one out or not in
 the game, as a late joiner in a leaver's slot (that squad's, out).
 
 Pings (network_markers.c, Glassed's): a game with no teams has none, but a
-Glassed game's are played, each seen by the pinger's squad alone, and by no
-one in the gulag nor by a gulag fighter: glassed_screen_ping_seen.
+Glassed game's are played, each seen by the pinger's squad alone, while
+both are in the fight (in the Pelican, falling, alive or down):
+glassed_screen_ping_seen; never one in the gulag, watching, out or not in
+the game, nor a late joiner in a leaver's slot (that squad's, out). One
+not in the fight may not ping: glassed_screen_ping_refused.
 
 Presentation only: everything read here is state every machine has, never
 changed here. Off in every other game. The rules are plain functions of

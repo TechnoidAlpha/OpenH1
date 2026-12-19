@@ -47,7 +47,7 @@ pinger's: markers_enemy_color).
 Who sees it: in the campaign (co-op, split screen) every player; in a
 multiplayer game with teams, the player's team; in a game without teams,
 nobody (pings are not sent), but in a Glassed game the player's squad,
-never a gulag fighter (glassed_screen.c); nor in a game of one player
+while both are in the fight (glassed_screen.c); nor in a game of one player
 alone on this machine (markers_available). A network game's are OpenH1's
 own, in an OpenH1
 game alone (network_standard_agreed_rate: none in a Legacy game, nor to an
@@ -478,7 +478,7 @@ static long markers_player_index(
 
 /* whether the viewer sees the pinger's pings: their own; every player in
 the campaign; a team's in a game with teams; port: in a Glassed game (no
-teams), a squad's, neither in the gulag (glassed_screen.c) */
+teams), a squad's, both in the fight (glassed_screen.c) */
 static boolean markers_sees(
 	struct player_datum const *pinger,
 	struct player_datum const *viewer)
@@ -1412,7 +1412,7 @@ static boolean markers_ping_as(
 	long object_index;
 	real_point3d point;
 
-	/* port: (nor a Glassed gulag fighter's, spectator's or one out's) */
+	/* port: (nor a Glassed player's not in the fight: glassed_screen.c) */
 	if (player_index == NONE || !markers_available() || glassed_screen_ping_refused(player_index) ||
 		cinematic_in_progress() || !markers_aim(local_player_index, &kind, &object_index, &point))
 	{
@@ -1476,8 +1476,8 @@ static boolean markers_ping(
 unsigned char network_markers_pad_open(
 	short port)
 {
-	/* port: (a Glassed gulag fighter, spectator or one out keeps the D-pad's
-	strafe: glassed_screen.c) */
+	/* port: (a Glassed player not in the fight keeps the D-pad's strafe:
+	glassed_screen.c) */
 	return markers_available() && controller_remap_local_player(port) != NONE && controller_remap_playing(port) &&
 		!cinematic_in_progress() &&
 		!glassed_screen_ping_refused(local_player_get_player_index(controller_remap_local_player(port)));
