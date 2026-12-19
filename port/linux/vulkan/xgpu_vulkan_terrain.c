@@ -1975,6 +1975,7 @@ static int clutter_emit_grass_tuft_sota(struct clutter_builder *cb,
 		uint32_t bs3 = terrain_hash_u32(bs2 ^ 0xc2b2ae35u);
 		float r4 = (float)(bs3 & 0xFFFFu) * (1.0f / 65535.0f);
 		float r5 = (float)((bs3 >> 16) & 0xFFFFu) * (1.0f / 65535.0f);
+		float blade_rank = (float)(terrain_hash_u32(bs3 ^ 0x9e3779b1u) & 0xFFFFu) * (1.0f / 65535.0f);
 
 		/* Golden-angle distribution around tuft crown (land.py line 219) */
 		float phi = yaw0 + ((float)b * 0.381966f + 0.12f * (r0 - 0.5f)) * (2.0f * (float)M_PI);
@@ -2060,7 +2061,7 @@ static int clutter_emit_grass_tuft_sota(struct clutter_builder *cb,
 			a->normal = terrain_encode_oct16(nw[0], nw[1], nw[2]);
 			a->tangent = terrain_encode_oct16(tw[0], tw[1], tw[2]);
 			a->lightmap_uv = terrain_pack_unorm2x16(cr, cg);
-			a->flags = terrain_pack_unorm2x16(cb_c, 0.67f);
+			a->flags = terrain_pack_unorm2x16(cb_c, blade_rank);
 		}
 		cb->v_count += 7u;
 
@@ -2406,6 +2407,7 @@ static int clutter_emit_grass_tuft_hero(struct clutter_builder *cb,
 		uint32_t bs3 = terrain_hash_u32(bs2 ^ 0xc2b2ae35u);
 		float r4 = (float)(bs3 & 0xFFFFu) * (1.0f / 65535.0f);
 		float r5 = (float)((bs3 >> 16) & 0xFFFFu) * (1.0f / 65535.0f);
+		float blade_rank = (float)(terrain_hash_u32(bs3 ^ 0x9e3779b1u) & 0xFFFFu) * (1.0f / 65535.0f);
 
 		float phi = yaw0 + ((float)b * 0.381966f + 0.14f * (r0 - 0.5f)) * (2.0f * (float)M_PI);
 		float cphi = cosf(phi), sphi = sinf(phi);
@@ -2536,7 +2538,7 @@ static int clutter_emit_grass_tuft_hero(struct clutter_builder *cb,
 			a->normal = terrain_encode_oct16(nw[0], nw[1], nw[2]);
 			a->tangent = terrain_encode_oct16(tw[0], tw[1], tw[2]);
 			a->lightmap_uv = terrain_pack_unorm2x16(cr, cg);
-			a->flags = terrain_pack_unorm2x16(cb_c, 0.67f);
+			a->flags = terrain_pack_unorm2x16(cb_c, blade_rank);
 		}
 		cb->v_count += 5u;
 
@@ -2570,8 +2572,9 @@ static int clutter_emit_straw(struct clutter_builder *cb,
 	float cr = terrain_clampf(0.40f * shade, 0.12f, 0.86f);
 	float cg = terrain_clampf(0.255f * shade, 0.08f, 0.68f);
 	float cb_c = terrain_clampf(0.064f * shade, 0.02f, 0.26f);
+	float straw_rank = (float)(terrain_hash_u32(seed ^ 0x6a09e667u) & 0xFFFFu) * (1.0f / 65535.0f);
 	uint32_t lm_uv = terrain_pack_unorm2x16(cr, cg);
-	uint32_t flg = terrain_pack_unorm2x16(cb_c, 0.67f);
+	uint32_t flg = terrain_pack_unorm2x16(cb_c, straw_rank);
 	uint32_t base_v, k, ti;
 	float pts[4][3];
 
@@ -2638,6 +2641,7 @@ static int clutter_emit_seed_stalk(struct clutter_builder *cb,
 	float rt_x = -sphi, rt_y = cphi;
 	float r0 = (float)(terrain_hash_u32(seed ^ 0x517cc1b7u) & 0xFFFFu) * (1.0f / 65535.0f);
 	float r1 = (float)(terrain_hash_u32(seed ^ 0x9e3779b9u) & 0xFFFFu) * (1.0f / 65535.0f);
+	float stalk_rank = (float)(terrain_hash_u32(seed ^ 0xbb67ae85u) & 0xFFFFu) * (1.0f / 65535.0f);
 	float bw = 0.0014f + 0.0008f * r0;
 	float lean_mag = 0.34f + 0.30f * r1;
 	float lean_lx = height * (cphi * lean_mag + wind_x * 0.65f);
@@ -2701,7 +2705,7 @@ static int clutter_emit_seed_stalk(struct clutter_builder *cb,
 		a->normal = terrain_encode_oct16(nw[0], nw[1], nw[2]);
 		a->tangent = terrain_encode_oct16(tw[0], tw[1], tw[2]);
 		a->lightmap_uv = terrain_pack_unorm2x16(cr, cg);
-		a->flags = terrain_pack_unorm2x16(cb_c, 0.67f);
+		a->flags = terrain_pack_unorm2x16(cb_c, stalk_rank);
 	}
 	cb->v_count += 6u;
 
@@ -4298,14 +4302,14 @@ static uint32_t terrain_compute_grass_tint(const float soil_lin[3], uint32_t bio
 	}
 	else
 	{
-		float sr = terrain_clampf(soil_lin[0] / 0.16f, 0.78f, 1.24f);
-		float sg = terrain_clampf(soil_lin[1] / 0.20f, 0.82f, 1.22f);
-		float sb = terrain_clampf(soil_lin[2] / 0.08f, 0.75f, 1.20f);
+		float sr = terrain_clampf(soil_lin[0] / 0.16f, 0.78f, 1.32f);
+		float sg = terrain_clampf(soil_lin[1] / 0.20f, 0.82f, 1.32f);
+		float sb = terrain_clampf(soil_lin[2] / 0.08f, 0.75f, 1.28f);
 		float shift_w = (biome == XGPU_SCENERY_ROCK_FOREST) ? (straw_w * 0.20f) : straw_w;
 
-		mr = terrain_clampf((0.65f + 0.35f * sr + 0.34f * shift_w + hue_j) * luma_j, 0.78f, 1.44f);
-		mg = terrain_clampf((0.68f + 0.32f * sg - 0.06f * shift_w - 0.06f * hue_j) * luma_j, 0.76f, 1.24f);
-		mb = terrain_clampf((0.70f + 0.30f * sb - 0.04f * shift_w - 0.10f * hue_j) * luma_j, 0.70f, 1.20f);
+		mr = terrain_clampf((0.65f + 0.35f * sr + 0.34f * shift_w + hue_j) * luma_j, 0.78f, 1.48f);
+		mg = terrain_clampf((0.68f + 0.32f * sg - 0.06f * shift_w - 0.06f * hue_j) * luma_j, 0.76f, 1.32f);
+		mb = terrain_clampf((0.70f + 0.30f * sb - 0.04f * shift_w - 0.10f * hue_j) * luma_j, 0.70f, 1.26f);
 	}
 	return terrain_pack_tint_rgba8(mr, mg, mb, straw_w);
 }
@@ -4566,7 +4570,10 @@ static int terrain_emit_grass_cell(const struct terrain_grid_state *gs,
 		proto_id = cell_h & 3u;
 		if (proto_id == 2u && ((biome == XGPU_SCENERY_ROCK_DESERT && straw_w < 0.28f) ||
 			(biome == XGPU_SCENERY_ROCK_BEACH && straw_w < 0.24f)))
-			proto_id = (cell_h & 4u) ? 0u : 3u;
+		{
+			uint32_t k3 = (cell_h >> 2u) % 3u;
+			proto_id = (k3 == 2u) ? 3u : k3;
+		}
 	}
 
 	/* World-locked scale: shorter & leaner along dry dirt borders and boulder collars so tufts
@@ -6005,22 +6012,37 @@ _Static_assert(sizeof(struct clutter_mode2_ubo) == 55u * 16u, "clutter_mode2_ubo
 #define CLUTTER_M2_CULL_FLAG_SKY_CULLED (1u << 1u)
 #define CLUTTER_M2_CULL_FLAG_DEPTH_OCCL (1u << 2u)
 
-/* Select GPU-tier-aware outer grass scatter/fade radii (discrete RT GPUs extend Tier 0
- * coarse grass smoothly out to 27.5 wu / ~84m scatter and 25.5 wu / ~78m fade via two-band
- * world-locked stochastic thinning, while integrated/mobile GPUs stay at the conservative 23/21 wu). */
+/* Select GPU-tier-aware outer grass scatter/fade radii.
+ * With per-cell stochastic dropout filtering in lt2_clutter_scatter.comp (d_anchor <= r_cell_zero + 2.0),
+ * discrete RT GPUs extend Tier 0 sparse canopy grass smoothly out to 36.0 wu (~110m; 38.0 wu scatter)
+ * and integrated GPUs to 26.0 wu (~79m; 28.0 wu scatter) while keeping total scattered instances strictly
+ * inside every prototype cap and reducing drawn triangle load via per-blade stochastic thinning.
+ * When GPU scatter is disabled (CPU fallback scatters to R_OUTER_SCATTER = 23.0 wu), clamp to 23/21 wu
+ * to preserve the strict pop-free invariant (R_SCATTER - ANCHOR_HYST > R_ZERO). */
 static void clutter_gpu_tier_radii(float *out_outer_scatter, float *out_outer_zero, float *out_mid_zero)
 {
 	struct xgpu_vulkan_capabilities caps;
+	int gpu_scatter = xgpu_vulkan_terrain_clutter_gpu_scatter_enabled();
 	int discrete;
 
 	xgpu_vulkan_capabilities(&caps);
 	discrete = (caps.pt_recommended != 0);
+	if (!gpu_scatter)
+	{
+		if (out_outer_scatter)
+			*out_outer_scatter = XGPU_TERRAIN_CLUTTER_R_OUTER_SCATTER;
+		if (out_outer_zero)
+			*out_outer_zero = XGPU_TERRAIN_CLUTTER_R_OUTER_ZERO;
+		if (out_mid_zero)
+			*out_mid_zero = 14.50f;
+		return;
+	}
 	if (out_outer_scatter)
-		*out_outer_scatter = discrete ? 27.50f : XGPU_TERRAIN_CLUTTER_R_OUTER_SCATTER;
+		*out_outer_scatter = discrete ? 38.00f : 28.00f;
 	if (out_outer_zero)
-		*out_outer_zero = discrete ? 25.50f : XGPU_TERRAIN_CLUTTER_R_OUTER_ZERO;
+		*out_outer_zero = discrete ? 36.00f : 26.00f;
 	if (out_mid_zero)
-		*out_mid_zero = discrete ? 20.00f : XGPU_TERRAIN_CLUTTER_R_OUTER_ZERO;
+		*out_mid_zero = discrete ? 15.50f : 14.50f;
 }
 
 /* Query live camera BSP PVS visibility for clutter.
@@ -7636,9 +7658,9 @@ static void clutter_gpu_proto_budgets(uint32_t biome,
 	uint32_t out_first[XGPU_TERRAIN_CLUTTER_PROTO_COUNT],
 	uint32_t out_cap[XGPU_TERRAIN_CLUTTER_PROTO_COUNT])
 {
-	static const uint32_t caps_desert[12] = { 1550u, 1550u, 2100u, 1550u, 421u, 421u, 150u, 150u, 150u, 150u, 0u, 0u };
-	static const uint32_t caps_beach[12]  = { 1700u, 1700u, 1700u, 1700u, 680u, 680u, 0u, 0u, 0u, 0u, 16u, 16u };
-	static const uint32_t caps_forest[12] = { 1600u, 1600u, 1600u, 1600u, 640u, 640u, 128u, 128u, 128u, 128u, 0u, 0u };
+	static const uint32_t caps_desert[12] = { 1720u, 1720u, 1652u, 1720u, 450u, 450u, 120u, 120u, 120u, 120u, 0u, 0u };
+	static const uint32_t caps_beach[12]  = { 2020u, 2020u, 1140u, 2020u, 480u, 480u, 0u, 0u, 0u, 0u, 16u, 16u };
+	static const uint32_t caps_forest[12] = { 1680u, 1680u, 1680u, 1680u, 480u, 480u, 128u, 128u, 128u, 128u, 0u, 0u };
 	static const uint32_t caps_scree[12]  = { 0u, 0u, 0u, 0u, 0u, 0u, 2048u, 2048u, 2048u, 2048u, 0u, 0u };
 	const uint32_t *caps;
 	uint32_t p, off = 0u;

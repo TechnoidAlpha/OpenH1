@@ -395,7 +395,7 @@ void terr_eval_grass_carpet(vec2 p_m, vec2 pl_m, vec2 rq_wu, vec2 pom_ray_m,
     float border_dry = 1.0 - smoothstep(0.08, 0.50, grass_w);
     float soil_arid = smoothstep(0.62, 1.42, albedo.r / max(0.015, albedo.g));
 
-    float far_turf = smoothstep(14.0, 38.0, dist_m);
+    float far_turf = smoothstep(14.0, 44.0, dist_m);
     vec2 p_wu = p_m * TERR_M_TO_WU;
     vec3 g_macro = terr_field2_cubic(TERR_LAND_ROT * p_wu, 1.8, px);
     vec2 macro_slope = transpose(TERR_LAND_ROT) * (g_macro.yz * 0.062);
@@ -496,15 +496,15 @@ void terr_eval_grass_carpet(vec2 p_m, vec2 pl_m, vec2 rq_wu, vec2 pom_ray_m,
         float straw_tip = smoothstep(0.38, 0.84, h_turf_c + 0.24 * (straw_dir - 0.5))
                         * clamp(0.20 * dry_scale + 0.72 * max(dry_patch, border_straw), 0.0, 1.0);
 
-        vec3 green_lo = is_forest ? vec3(0.48, 1.16, 0.38) : (is_desert ? vec3(0.52, 1.10, 0.32) : vec3(0.58, 1.10, 0.45));
-        vec3 green_hi = is_forest ? vec3(0.72, 1.28, 0.45) : (is_desert ? vec3(0.76, 1.22, 0.38) : vec3(0.80, 1.20, 0.52));
+        vec3 green_lo = is_forest ? vec3(0.48, 1.16, 0.38) : (is_desert ? vec3(0.52, 1.10, 0.32) : vec3(0.56, 1.06, 0.42));
+        vec3 green_hi = is_forest ? vec3(0.72, 1.28, 0.45) : (is_desert ? vec3(0.76, 1.22, 0.38) : vec3(0.76, 1.16, 0.48));
         vec3 green_turf = albedo * mix(green_lo, green_hi, clamp(vigor + 0.18 * g_macro.x + 0.10 * (straw_dir - 0.5), 0.0, 1.0));
         vec3 meadow_floor = is_forest ? vec3(0.044, 0.135, 0.028) : (is_desert ? vec3(0.060, 0.128, 0.023) : vec3(0.054, 0.125, 0.034));
         green_turf = mix(green_turf, max(green_turf, meadow_floor), 0.34 * grass_w);
 
         vec3 straw_tint = vec3(0.38, 0.245, 0.058) * clamp(0.86 + 0.36 * (turf_mod - 1.0) + 0.20 * (straw_dir - 0.5), 0.70, 1.25);
         float straw_w_far = clamp(max(border_straw * 0.84, dry_patch * 0.30 + straw_tip * 0.46), 0.0, 0.84);
-        float canopy_ao = mix(0.84, 0.90, smoothstep(14.0, 52.0, dist_m));
+        float canopy_ao = mix(0.82, 0.90, smoothstep(32.0, 105.0, dist_m));
         far_col = mix(green_turf, straw_tint, straw_w_far);
         far_col *= thatch_ao * canopy_ao * clamp(turf_mod * (1.0 + 0.10 * g_macro.x), 0.72, 1.18);
 

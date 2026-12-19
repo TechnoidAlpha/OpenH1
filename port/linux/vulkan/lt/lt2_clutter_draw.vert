@@ -44,6 +44,29 @@ layout(location = 5) flat out uint v_pt_flags;
 layout(location = 6) out vec3 v_motion_curr;
 layout(location = 7) out vec3 v_motion_prev;
 
+uint clutter_hash_u32(uint x)
+{
+    x ^= x >> 16u;
+    x *= 0x7feb352du;
+    x ^= x >> 15u;
+    x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+// Exact world-locked stochastic per-clump dropout radius (bit-identical with lt2_clutter_scatter.comp & lt2_clutter_cull.comp)
+float clutter_grass_r_zero(uint tier, uint lod_q, float r_outer_zero, float r_mid_zero)
+{
+    float u = (float(lod_q) + 0.5) * (1.0 / 64.0);
+    if (tier == 0u)
+    {
+        float p = (r_outer_zero > 30.0) ? 2.8 : 2.3;
+        return mix(r_mid_zero, r_outer_zero, pow(u, p));
+    }
+    float r1_lo = (r_outer_zero > 30.0) ? 11.50 : 10.50;
+    return mix(r1_lo, 15.50, u);
+}
+
 vec3 unfold_oct16(uint pk)
 {
     vec2 e = unpackSnorm2x16(pk);
@@ -134,7 +157,7 @@ void main()
     vec2 tint_bk = unpackUnorm2x16(table.words[a_at + 5u]);
 
     vec3 mod_rgb = vec3(tint_rg.x, tint_rg.y, tint_bk.x);
-    float inst_alpha = tint_bk.y;
+    float blade_rank = tint_bk.y;
 
     vec4 r0 = uintBitsToFloat(uvec4(
         table.words[inst_at + 0u], table.words[inst_at + 1u],
@@ -146,53 +169,39 @@ void main()
         table.words[inst_at + 8u], table.words[inst_at + 9u],
         table.words[inst_at + 10u], table.words[inst_at + 11u]));
     bool is_grass = (proto_id < 6u);
+    float inst_alpha = is_grass ? 0.0 : blade_rank;
 
-    // Zero-popping continuous per-frame radial distance height-grow with world-locked stochastic
-    // outer density thinning (no hard ring boundary; R_SCATTER - ANCHOR_HYST > r_zero -> 0% pop-in!).
+    // World-locked two-stage stochastic density thinning (per-clump + per-blade) with zero
+    // uniform height-growing wave: surviving blades keep 100% natural height and root placement
+    // while individual blades enter smoothly across their own personal deterministic dropout
+    // distance r_blade (no circular clump sprouting, no lateral root sliding, 0% pop-in!).
     vec3 inst_pos = vec3(r0.w, r1.w, r2.w);
     float cam_d = length(inst_pos.xy - cc.cam_eye_time.xy);
     uint lod_q = (proto_flags >> 10u) & 63u;
     float r_outer_zero = (cc.trail_meta.z != 0u) ? uintBitsToFloat(cc.trail_meta.z) : 21.00;
-    float r_mid_zero   = (cc.trail_meta.w != 0u) ? uintBitsToFloat(cc.trail_meta.w) : r_outer_zero;
-    float r_zero;
-    float r_full;
-    if (tier == 0u)
+    float r_mid_zero   = (cc.trail_meta.w != 0u) ? uintBitsToFloat(cc.trail_meta.w) : ((r_outer_zero > 30.0) ? 15.50 : 14.50);
+    float grow;
+    if (is_grass)
     {
-        if (r_outer_zero > r_mid_zero + 0.25)
-        {
-            if (lod_q < 32u)
-            {
-                r_zero = mix(15.50, r_mid_zero, float(lod_q) * (1.0 / 31.0));
-                r_full = r_zero - 6.00;
-            }
-            else
-            {
-                r_zero = mix(r_mid_zero, r_outer_zero, float(lod_q - 32u) * (1.0 / 31.0));
-                r_full = r_zero - 6.50;
-            }
-        }
-        else
-        {
-            r_zero = mix(15.50, r_outer_zero, float(lod_q) * (1.0 / 63.0));
-            r_full = r_zero - 5.50;
-        }
-    }
-    else if (tier == 1u)
-    {
-        r_zero = mix(11.00, 15.50, float(lod_q) * (1.0 / 63.0));
-        r_full = r_zero - 4.80;
-    }
-    else if (tier == 2u)
-    {
-        r_zero = 7.60;
-        r_full = 5.00;
+        float r_zero = clutter_grass_r_zero(tier, lod_q, r_outer_zero, r_mid_zero);
+        float r_full_blades = (tier == 1u)
+            ? min(r_zero - 1.50, max(9.50, r_zero * 0.72))
+            : min(r_zero - 2.00, max(12.00, r_zero * 0.72));
+        uint inst_h = clutter_hash_u32(
+            floatBitsToUint(inst_pos.x) * 0x9e3779b1u ^
+            floatBitsToUint(inst_pos.y) * 0x85ebca77u ^
+            0x517cc1b7u);
+        float blade_u = fract(blade_rank + float(inst_h & 0xFFFFu) * (1.0 / 65536.0));
+        float r_blade = mix(r_full_blades, r_zero, blade_u);
+        float blade_fade_w = clamp(0.032 * r_blade, 0.50, 1.15);
+        grow = smoothstep(r_blade, r_blade - blade_fade_w, cam_d);
     }
     else
     {
-        r_zero = 11.50;
-        r_full = 7.80;
+        float r_zero = (tier == 2u) ? 7.60 : 11.50;
+        float r_full = (tier == 2u) ? 5.00 : 7.80;
+        grow = smoothstep(r_zero, r_full, cam_d);
     }
-    float grow = smoothstep(r_zero, r_full, cam_d);
 
     if (grow <= 0.001)
     {
@@ -200,22 +209,25 @@ void main()
         return;
     }
 
-    // Grow smoothly out of soil before rigid world transform (roots stay anchored at z ~ 0)
+    // Roots stay strictly world-locked at their true soil position for grass (never drag lpos.xy);
+    // only ease z over each individual blade's tiny personal entry micro-fade.
     lpos.z *= grow;
-    lpos.xy *= mix(is_grass ? 0.45 : 0.35, 1.0, grow);
+    if (!is_grass)
+        lpos.xy *= mix(0.35, 1.0, grow);
 
-    // Distance-compensated pixel-footprint blade width preservation for 3D grass (12..75m):
-    // Prevents single-sample VisBuf sub-pixel rasterization dropout beyond ~18m while keeping
-    // close-up blades (0..11m) 100% untouched and tapering smoothly to zero as grow -> 0.
+    // Distance-compensated lateral blade width preservation for 3D grass (15..110m):
+    // Compensates stochastic density thinning & prevents single-sample VisBuf sub-pixel dropout
+    // while keeping close-up blades (0..15m) crisp and blade height 100% physically constant.
     if (is_grass)
     {
-        float dist_aa = smoothstep(3.6, 16.0, cam_d) * grow;
-        if (dist_aa > 0.001)
+        float w_near = smoothstep(5.0, 18.0, cam_d);
+        float w_far  = smoothstep(14.0, 34.0, cam_d);
+        float w_comp = (0.0038 * w_near + 0.0055 * w_far) * grow;
+        if (w_comp > 1.0e-5)
         {
             vec3 lside = unfold_oct16(table.words[a_at + 3u]);
             float edge_w = (1.0 - smoothstep(0.80, 0.98, uv.x)) * (1.0 - 0.25 * clamp(uv.x, 0.0, 1.0));
-            lpos += lside * (0.0046 * dist_aa * edge_w);
-            lpos.z *= (1.0 + 0.24 * smoothstep(4.8, 16.0, cam_d) * grow);
+            lpos += lside * (w_comp * edge_w);
         }
     }
 
@@ -309,6 +321,14 @@ void main()
             }
         }
         wpos_prev += bend_delta;
+
+        // Aggregate distant blade normals smoothly toward exact ground surface normal inst_up
+        // so thinning 3D blades match the underlying terrain_pbr.glsl grass carpet lighting.
+        vec3 inst_up_raw = vec3(r0.z, r1.z, r2.z);
+        vec3 inst_up = (dot(inst_up_raw, inst_up_raw) > 1.0e-12) ? normalize(inst_up_raw) : vec3(0.0, 0.0, 1.0);
+        float norm_agg = smoothstep(6.0, 24.0, cam_d);
+        if (norm_agg > 0.001)
+            wnorm = normalize(mix(wnorm, inst_up, 0.85 * norm_agg));
     }
 
     uint packed_tint = table.words[inst_at + 12u];

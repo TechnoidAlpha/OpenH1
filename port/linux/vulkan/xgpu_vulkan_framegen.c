@@ -26,7 +26,9 @@ display.frame_generation in the Vulkan backend (xgpu_vulkan_framegen.h).
 #include "xgpu_vulkan_dlss.h"
 #include "xgpu_vulkan_pacing.h"
 #include "host.h"
+#include "host_render_stream.h"
 
+#include <errno.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -41,6 +43,23 @@ the drawn frame then shown at once) */
 #define FRAMEGEN_WAIT_PART_NS 50000000ull
 /* the log's line, every */
 #define FRAMEGEN_REPORT_NS 5000000000ull
+/* FIFO queue of pending presents on the presenting thread (render thread
+enqueues generated + drawn pairs without stalling for half a frame) */
+#define FRAMEGEN_QUEUE_CAPACITY 8u
+/* median filter window for drawn-frame intervals (rejects single-frame spikes
+while adapting to workload transitions in 3 frames) */
+#define FRAMEGEN_INTERVAL_SAMPLES 5u
+
+struct framegen_present_job
+{
+	VkSwapchainKHR swapchain;
+	uint32_t index;
+	VkSemaphore semaphore;
+	uint64_t serial, generated, reflex_id;
+	PFN_vkQueuePresentKHR queue_present;
+	VkQueue queue_handle;
+	int flags;
+};
 
 static const struct xgpu_vulkan_framegen_generator framegen_generators[XGPU_VULKAN_FRAMEGEN_COUNT] = {
 	{ NULL, NULL, NULL },
@@ -80,21 +99,19 @@ static struct
 	pthread_cond_t work, idle;
 	pthread_t thread;
 	int started, stopping;
-	/* the drawn frame's present, held: its swapchain, image, semaphore,
-	submission, the generated frame's; the call and queue; its result */
-	int held;
-	VkSwapchainKHR swapchain;
-	uint32_t index;
-	VkSemaphore semaphore;
-	uint64_t serial, held_generated, reflex_id;
-	PFN_vkQueuePresentKHR queue_present;
-	VkQueue queue_handle;
+	/* FIFO queue of pending presents and active-present state (under lock) */
+	struct framegen_present_job jobs[FRAMEGEN_QUEUE_CAPACITY];
+	uint32_t job_head, job_count;
+	int presenting;
+	uint64_t completed_presents;
 	VkResult result;
-	/* (the thread's) the last generated frame done, the drawn frames'
-	interval (an average) */
+	/* (the thread's) the last generated frame done, median-filtered drawn
+	frames' interval (nanoseconds) */
 	uint64_t last_done, interval;
+	uint64_t interval_samples[FRAMEGEN_INTERVAL_SAMPLES];
+	uint32_t interval_sample_count, interval_sample_next;
 	/* the log's counts: since when, frames drawn and generated, the drawn
-	frames' delays after the generated ones (summed) */
+	frames' delays after the generated ones (summed under lock) */
 	uint64_t report_from, drawn, generated, delays;
 } framegen;
 
@@ -106,13 +123,71 @@ static uint64_t framegen_now_ns(void)
 	return (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec;
 }
 
-static void framegen_sleep_ns(uint64_t nanoseconds)
+/* Absolute CLOCK_MONOTONIC sleep with EINTR retry so timer drift or signal
+interruption never causes premature back-to-back presents. */
+static void framegen_sleep_until_ns(uint64_t target_ns)
 {
-	struct timespec span;
+	struct timespec until;
 
-	span.tv_sec = (time_t)(nanoseconds / 1000000000ull);
-	span.tv_nsec = (long)(nanoseconds % 1000000000ull);
-	nanosleep(&span, NULL);
+	until.tv_sec = (time_t)(target_ns / 1000000000ull);
+	until.tv_nsec = (long)(target_ns % 1000000000ull);
+	while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &until, NULL) == EINTR)
+	{
+		if (__atomic_load_n(&framegen.stopping, __ATOMIC_ACQUIRE))
+			break;
+	}
+}
+
+/* Update the drawn-frame interval estimate using a 5-sample median filter:
+immune to single-frame spikes while adapting to real scene transitions in 3
+frames, and resets cleanly after loads/menus/stalls (>= 100 ms). */
+static uint64_t framegen_interval_update(uint64_t done)
+{
+	uint64_t interval = framegen.interval;
+
+	if (framegen.last_done && done > framegen.last_done)
+	{
+		uint64_t dt = done - framegen.last_done;
+
+		if (dt < FRAMEGEN_INTERVAL_MOST_NS)
+		{
+			uint64_t sorted[FRAMEGEN_INTERVAL_SAMPLES];
+			uint32_t i, j, count;
+
+			framegen.interval_samples[framegen.interval_sample_next % FRAMEGEN_INTERVAL_SAMPLES] = dt;
+			framegen.interval_sample_next++;
+			if (framegen.interval_sample_count < FRAMEGEN_INTERVAL_SAMPLES)
+				framegen.interval_sample_count++;
+			count = framegen.interval_sample_count;
+			for (i = 0; i < count; i++)
+				sorted[i] = framegen.interval_samples[i];
+			for (i = 1; i < count; i++)
+			{
+				uint64_t key = sorted[i];
+
+				j = i;
+				while (j > 0 && sorted[j - 1] > key)
+				{
+					sorted[j] = sorted[j - 1];
+					j--;
+				}
+				sorted[j] = key;
+			}
+			interval = sorted[count / 2];
+		}
+		else
+		{
+			/* Load screen, menu pause, or major hitch: discard stale history. */
+			framegen.interval_sample_count = 0;
+			framegen.interval_sample_next = 0;
+			interval = 0;
+		}
+	}
+	framegen.last_done = done;
+	pthread_mutex_lock(&framegen.lock);
+	framegen.interval = interval;
+	pthread_mutex_unlock(&framegen.lock);
+	return interval;
 }
 
 /* (the thread's) 1 once the timeline has reached serial; 0 if the thread is
@@ -143,79 +218,103 @@ static void *framegen_presenting_thread(void *unused)
 	pthread_mutex_lock(&framegen.lock);
 	for (;;)
 	{
+		struct framegen_present_job job;
 		VkPresentInfoKHR info;
-		VkSwapchainKHR swapchain;
-		uint32_t index;
-		VkSemaphore semaphore;
-		uint64_t serial, generated, reflex_id, done, at, now;
+		uint64_t done, at, now, interval;
 		VkResult result = VK_SUCCESS;
+		int is_generated, is_fifo;
 
-		while (!framegen.held && !framegen.stopping)
+		while (!framegen.job_count && !framegen.stopping)
 			pthread_cond_wait(&framegen.work, &framegen.lock);
-		if (framegen.stopping && !framegen.held)
+		if (framegen.stopping && !framegen.job_count)
 			break;
-		swapchain = framegen.swapchain;
-		index = framegen.index;
-		semaphore = framegen.semaphore;
-		serial = framegen.serial;
-		generated = framegen.held_generated;
-		reflex_id = framegen.reflex_id;
+		job = framegen.jobs[framegen.job_head];
+		framegen.job_head = (framegen.job_head + 1u) % FRAMEGEN_QUEUE_CAPACITY;
+		framegen.job_count--;
+		framegen.presenting = 1;
 		pthread_mutex_unlock(&framegen.lock);
-		/* (the generated frame done: on screen then, with no vsync) */
-		at = 0;
-		if (framegen_timeline_wait(generated))
+
+		is_generated = (job.flags & XGPU_VULKAN_FRAMEGEN_PRESENT_GENERATED) != 0;
+		is_fifo = (job.flags & XGPU_VULKAN_FRAMEGEN_PRESENT_FIFO) != 0;
+		/* Generated frames present immediately in FIFO order after the prior drawn
+		frame so WSI flips them the instant their GPU semaphore signals. Drawn frames
+		wait for their paired generated frame to finish on GPU, then pace by half the
+		median drawn-frame interval (skipped under FIFO/vsync, which paces each
+		present to its own refresh). */
+		if (!is_generated)
 		{
-			done = framegen_now_ns();
-			if (framegen.last_done && done > framegen.last_done && done - framegen.last_done < FRAMEGEN_INTERVAL_MOST_NS)
-				framegen.interval = framegen.interval ? (framegen.interval * 7 + (done - framegen.last_done)) / 8 :
-					done - framegen.last_done;
-			framegen.last_done = done;
-			at = done + framegen.interval / 2;
-			(void)framegen_timeline_wait(serial);
-			now = framegen_now_ns();
-			if (at > now)
-				framegen_sleep_ns(at - now);
-			now = framegen_now_ns();
-			framegen.delays += now - done;
+			if (is_fifo)
+			{
+				framegen.last_done = 0;
+				framegen.interval_sample_count = 0;
+				framegen.interval_sample_next = 0;
+				pthread_mutex_lock(&framegen.lock);
+				framegen.interval = 0;
+				pthread_mutex_unlock(&framegen.lock);
+			}
+			else if (framegen_timeline_wait(job.generated))
+			{
+				done = framegen_now_ns();
+				interval = framegen_interval_update(done);
+				at = done + interval / 2;
+				(void)framegen_timeline_wait(job.serial);
+				now = framegen_now_ns();
+				if (at > now && !__atomic_load_n(&framegen.stopping, __ATOMIC_ACQUIRE))
+					framegen_sleep_until_ns(at);
+				now = framegen_now_ns();
+				pthread_mutex_lock(&framegen.lock);
+				framegen.delays += now - done;
+				pthread_mutex_unlock(&framegen.lock);
+			}
 		}
+
 		memset(&info, 0, sizeof(info));
 		info.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
-		info.waitSemaphoreCount = 1;
-		info.pWaitSemaphores = &semaphore;
+		info.waitSemaphoreCount = job.semaphore ? 1u : 0u;
+		info.pWaitSemaphores = job.semaphore ? &job.semaphore : NULL;
 		info.swapchainCount = 1;
-		info.pSwapchains = &swapchain;
-		info.pImageIndices = &index;
+		info.pSwapchains = &job.swapchain;
+		info.pImageIndices = &job.index;
 		pthread_mutex_lock(&framegen.queue);
 #ifdef VK_NV_low_latency2
-		if (framegen.set_latency_marker && reflex_id && swapchain)
+		if (framegen.set_latency_marker && job.reflex_id && job.swapchain)
 		{
 			VkSetLatencyMarkerInfoNV marker;
 
 			memset(&marker, 0, sizeof(marker));
 			marker.sType = VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV;
-			marker.presentID = reflex_id;
-			marker.marker = VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_START_NV;
-			framegen.set_latency_marker(framegen.device, swapchain, &marker);
+			marker.presentID = job.reflex_id;
+			/* Per VK_NV_low_latency2: generated (interpolated) frames use
+			OUT_OF_BAND_PRESENT, while real drawn frames use PRESENT so Reflex
+			tracks the true frame completion boundary. */
+			marker.marker = is_generated ? VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_START_NV :
+				VK_LATENCY_MARKER_PRESENT_START_NV;
+			framegen.set_latency_marker(framegen.device, job.swapchain, &marker);
 		}
 #endif
-		result = xgpu_vulkan_pacing_present(framegen.queue_present, framegen.queue_handle, &info, 0, serial);
+		result = xgpu_vulkan_pacing_present(job.queue_present, job.queue_handle, &info, 0, job.serial);
 #ifdef VK_NV_low_latency2
-		if (framegen.set_latency_marker && reflex_id && swapchain)
+		if (framegen.set_latency_marker && job.reflex_id && job.swapchain)
 		{
 			VkSetLatencyMarkerInfoNV marker;
 
 			memset(&marker, 0, sizeof(marker));
 			marker.sType = VK_STRUCTURE_TYPE_SET_LATENCY_MARKER_INFO_NV;
-			marker.presentID = reflex_id;
-			marker.marker = VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_END_NV;
-			framegen.set_latency_marker(framegen.device, swapchain, &marker);
+			marker.presentID = job.reflex_id;
+			marker.marker = is_generated ? VK_LATENCY_MARKER_OUT_OF_BAND_PRESENT_END_NV :
+				VK_LATENCY_MARKER_PRESENT_END_NV;
+			framegen.set_latency_marker(framegen.device, job.swapchain, &marker);
 		}
 #endif
 		pthread_mutex_unlock(&framegen.queue);
+		if (is_generated && (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR))
+			host_render_stream_frame_generated();
+
 		pthread_mutex_lock(&framegen.lock);
 		if (framegen.result == VK_SUCCESS || result < 0)
 			framegen.result = result;
-		framegen.held = 0;
+		framegen.presenting = 0;
+		framegen.completed_presents++;
 		pthread_cond_broadcast(&framegen.idle);
 	}
 	pthread_mutex_unlock(&framegen.lock);
@@ -495,9 +594,10 @@ static int framegen_camera(struct xgpu_vulkan_framegen_inputs *inputs, uint32_t 
 	inputs->view_to_clip[14] = framegen.near_plane * framegen.far_plane / depth_range;
 	if (!framegen_inverse(inputs->view_to_clip, inputs->clip_to_view))
 		return 0;
-	/* On history reset (first frame, camera cut, unpause), motion_vectors zeroes reproject;
-	 * supply identity clip reprojection with reset=1 so NGX resets cleanly without dropping FG. */
-	if (framegen.reset)
+	/* On history reset (first frame, camera cut, unpause, or first frame after
+	 * skipping FG), motion_vectors zeroes reproject; supply identity clip
+	 * reprojection with reset=1 so NGX resets cleanly without dropping FG. */
+	if (framegen.reset || !framegen.generated_last)
 	{
 		memset(inputs->clip_to_previous, 0, sizeof(inputs->clip_to_previous));
 		memset(inputs->previous_to_clip, 0, sizeof(inputs->previous_to_clip));
@@ -505,6 +605,7 @@ static int framegen_camera(struct xgpu_vulkan_framegen_inputs *inputs, uint32_t 
 			inputs->clip_to_previous[10] = inputs->clip_to_previous[15] = 1.0f;
 		inputs->previous_to_clip[0] = inputs->previous_to_clip[5] =
 			inputs->previous_to_clip[10] = inputs->previous_to_clip[15] = 1.0f;
+		inputs->reset = 1;
 		return 1;
 	}
 	/* (F R F, F flipping the depth: F's rows 1 0 0 0, 0 1 0 0, 0 0 -1 1,
@@ -531,25 +632,45 @@ static int framegen_camera(struct xgpu_vulkan_framegen_inputs *inputs, uint32_t 
 		for (column = 0; column < 4; column++)
 			inputs->clip_to_previous[column * 4 + row] = reversed[row * 4 + column];
 	}
-	return framegen_inverse(inputs->clip_to_previous, inputs->previous_to_clip);
+	if (!framegen_inverse(inputs->clip_to_previous, inputs->previous_to_clip))
+	{
+		/* Degenerate reprojection (e.g. abrupt cutscene transition): fall back to
+		 * identity with reset=1 rather than dropping a generated frame and breaking cadence. */
+		memset(inputs->clip_to_previous, 0, sizeof(inputs->clip_to_previous));
+		memset(inputs->previous_to_clip, 0, sizeof(inputs->previous_to_clip));
+		inputs->clip_to_previous[0] = inputs->clip_to_previous[5] =
+			inputs->clip_to_previous[10] = inputs->clip_to_previous[15] = 1.0f;
+		inputs->previous_to_clip[0] = inputs->previous_to_clip[5] =
+			inputs->previous_to_clip[10] = inputs->previous_to_clip[15] = 1.0f;
+		inputs->reset = 1;
+	}
+	return 1;
 }
 
 /* ---------- the frame's end */
 
 static void framegen_report(int generated)
 {
-	uint64_t now = framegen_now_ns();
+	uint64_t now = framegen_now_ns(), delays, interval;
 
 	if (!framegen.report_from)
 	{
 		framegen.report_from = now;
-		framegen.drawn = framegen.generated = framegen.delays = 0;
+		framegen.drawn = framegen.generated = 0;
+		pthread_mutex_lock(&framegen.lock);
+		framegen.delays = 0;
+		pthread_mutex_unlock(&framegen.lock);
 		return;
 	}
 	framegen.drawn++;
 	framegen.generated += generated != 0;
 	if (now - framegen.report_from < FRAMEGEN_REPORT_NS)
 		return;
+	pthread_mutex_lock(&framegen.lock);
+	delays = framegen.delays;
+	interval = framegen.interval;
+	framegen.delays = 0;
+	pthread_mutex_unlock(&framegen.lock);
 	{
 		double seconds = (double)(now - framegen.report_from) / 1e9;
 
@@ -558,11 +679,11 @@ static void framegen_report(int generated)
 			"frames' interval: %.2f ms)", seconds, (unsigned long long)framegen.drawn,
 			(unsigned long long)framegen.generated, (double)framegen.drawn / seconds,
 			(double)(framegen.drawn + framegen.generated) / seconds,
-			framegen.generated ? (double)framegen.delays / 1e6 / (double)framegen.generated : 0.0,
-			(double)framegen.interval / 2e6);
+			framegen.generated ? (double)delays / 1e6 / (double)framegen.generated : 0.0,
+			(double)interval / 2e6);
 	}
 	framegen.report_from = now;
-	framegen.drawn = framegen.generated = framegen.delays = 0;
+	framegen.drawn = framegen.generated = 0;
 }
 
 /* (a test's) HALO_FRAME_GENERATION_SHOTS=<folder>: every 300th generated
@@ -717,7 +838,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_framegen_generate(struct xgpu_vulkan_image
 	memcpy(inputs.rectangle, framegen.rectangle, sizeof(inputs.rectangle));
 	inputs.jitter[0] = jitter[0];
 	inputs.jitter[1] = jitter[1];
-	inputs.reset = framegen.reset || !framegen.generated_last;
+	inputs.reset = inputs.reset || framegen.reset || !framegen.generated_last;
 	xgpu_vulkan_pass_owner("FRAME GENERATION");
 	if (!framegen_generators[mode].generate(&inputs, framegen.output))
 	{
@@ -754,24 +875,94 @@ void xgpu_vulkan_framegen_generated(uint64_t serial)
 /* ---------- the presenting */
 
 void xgpu_vulkan_framegen_present_later(PFN_vkQueuePresentKHR queue_present, VkQueue queue,
-	const VkPresentInfoKHR *info, uint64_t serial, uint64_t reflex_id)
+	const VkPresentInfoKHR *info, uint64_t serial, uint64_t reflex_id, int flags)
+{
+	struct framegen_present_job *job;
+
+	if (!framegen.started)
+		return;
+	pthread_mutex_lock(&framegen.lock);
+	while (framegen.job_count >= FRAMEGEN_QUEUE_CAPACITY)
+		pthread_cond_wait(&framegen.idle, &framegen.lock);
+	job = &framegen.jobs[(framegen.job_head + framegen.job_count) % FRAMEGEN_QUEUE_CAPACITY];
+	job->swapchain = info->pSwapchains[0];
+	job->index = info->pImageIndices[0];
+	job->semaphore = info->waitSemaphoreCount ? info->pWaitSemaphores[0] : VK_NULL_HANDLE;
+	job->serial = serial;
+	job->generated = (flags & XGPU_VULKAN_FRAMEGEN_PRESENT_GENERATED) ? 0 :
+		(framegen.generated_serial ? framegen.generated_serial : serial);
+	job->reflex_id = reflex_id;
+	job->queue_present = queue_present;
+	job->queue_handle = queue;
+	job->flags = flags;
+	framegen.job_count++;
+	pthread_cond_broadcast(&framegen.work);
+	pthread_mutex_unlock(&framegen.lock);
+}
+
+uint32_t xgpu_vulkan_framegen_pending(void)
+{
+	uint32_t pending;
+
+	if (!framegen.started)
+		return 0;
+	pthread_mutex_lock(&framegen.lock);
+	pending = framegen.job_count + (framegen.presenting ? 1u : 0u);
+	pthread_mutex_unlock(&framegen.lock);
+	return pending;
+}
+
+void xgpu_vulkan_framegen_wait_below(uint32_t limit)
 {
 	if (!framegen.started)
 		return;
 	pthread_mutex_lock(&framegen.lock);
-	while (framegen.held)
+	while (framegen.job_count + (framegen.presenting ? 1u : 0u) >= limit)
 		pthread_cond_wait(&framegen.idle, &framegen.lock);
-	framegen.held = 1;
-	framegen.swapchain = info->pSwapchains[0];
-	framegen.index = info->pImageIndices[0];
-	framegen.semaphore = info->waitSemaphoreCount ? info->pWaitSemaphores[0] : VK_NULL_HANDLE;
-	framegen.serial = serial;
-	framegen.held_generated = framegen.generated_serial ? framegen.generated_serial : serial;
-	framegen.reflex_id = reflex_id;
-	framegen.queue_present = queue_present;
-	framegen.queue_handle = queue;
-	pthread_cond_broadcast(&framegen.work);
 	pthread_mutex_unlock(&framegen.lock);
+}
+
+void xgpu_vulkan_framegen_wait_progress(uint64_t timeout_ns)
+{
+	uint64_t completed;
+	struct timespec until;
+
+	if (!framegen.started)
+		return;
+	pthread_mutex_lock(&framegen.lock);
+	if (!framegen.job_count && !framegen.presenting)
+	{
+		pthread_mutex_unlock(&framegen.lock);
+		return;
+	}
+	completed = framegen.completed_presents;
+	clock_gettime(CLOCK_REALTIME, &until);
+	until.tv_sec += (time_t)(timeout_ns / 1000000000ull);
+	until.tv_nsec += (long)(timeout_ns % 1000000000ull);
+	if (until.tv_nsec >= 1000000000L)
+	{
+		until.tv_sec++;
+		until.tv_nsec -= 1000000000L;
+	}
+	while (framegen.completed_presents == completed && (framegen.job_count || framegen.presenting))
+	{
+		if (pthread_cond_timedwait(&framegen.idle, &framegen.lock, &until) == ETIMEDOUT)
+			break;
+	}
+	pthread_mutex_unlock(&framegen.lock);
+}
+
+VkResult xgpu_vulkan_framegen_poll_result(void)
+{
+	VkResult result;
+
+	if (!framegen.started)
+		return VK_SUCCESS;
+	pthread_mutex_lock(&framegen.lock);
+	result = framegen.result;
+	framegen.result = VK_SUCCESS;
+	pthread_mutex_unlock(&framegen.lock);
+	return result;
 }
 
 VkResult xgpu_vulkan_framegen_presented(void)
@@ -781,7 +972,7 @@ VkResult xgpu_vulkan_framegen_presented(void)
 	if (!framegen.started)
 		return VK_SUCCESS;
 	pthread_mutex_lock(&framegen.lock);
-	while (framegen.held)
+	while (framegen.job_count || framegen.presenting)
 		pthread_cond_wait(&framegen.idle, &framegen.lock);
 	result = framegen.result;
 	framegen.result = VK_SUCCESS;

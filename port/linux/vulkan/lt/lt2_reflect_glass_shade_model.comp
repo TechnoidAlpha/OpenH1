@@ -55,8 +55,9 @@ void main()
         uintBitsToFloat(lt2_buffers[RWF_BUF_HITS].words[hb + 4u]));
     c.to_world = rwf_instance_to_world(instance);
 
+    bool full_1x1 = (own.block.y & 1024) != 0;
     float width = float(own.viewport.z - own.viewport.x);
-    float px_ang = lt2_pixel_angle(width);
+    float px_ang = lt2_pixel_angle(width) * (full_1x1 ? 1.0 : 2.0);
     vec3 to_p = p - pass.camera[0].xyz;
     float glass_dist = length(to_p);
     float wide = px_ang * glass_dist;

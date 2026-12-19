@@ -1812,6 +1812,25 @@ static struct
 } world_rt_permutations[WORLD_RT_PERMUTATION_DEFINITIONS];
 static int world_rt_permutations_said;
 
+/* O(1) memoization cache for model_detail_key(definition, detail, choice).
+ * Choices are append-only per map and cleared in world_rt_source_permutations_forget(),
+ * so (definition, detail, choice) -> key is immutable for the life of the map. */
+#define WORLD_RT_DETAIL_KEY_CACHE_SIZE 2048
+static struct
+{
+	long definition;
+	short detail;
+	short choice;
+	short key;
+	unsigned char valid;
+} world_rt_detail_key_cache[WORLD_RT_DETAIL_KEY_CACHE_SIZE];
+
+/* Monotonic per-frame counter bumped in world_rt_source_still_check() for
+ * per-frame guest caches (local player pinning, object shading). */
+static unsigned long world_rt_frame_serial = 1UL;
+static void world_rt_tag_class_reset(void);
+static void world_rt_model_colours_cache_reset(void);
+
 /* a definition's list of choices (NULL: none, and none can be kept) */
 static int world_rt_permutations_slot(long definition, int make)
 {
@@ -1890,6 +1909,102 @@ static short world_rt_permutation_index(long definition, struct model const *mod
 	return index;
 }
 
+static short model_detail_region_geometry(struct model const *model, struct model_region const *region,
+	unsigned char const *choice, short region_index, short detail);
+
+/* Pre-register distinct vehicle damage permutation combos at map load so
+ * mid-combat damage (e.g. Warthog/Scorpion regions flipping to damaged
+ * permutations) hits pre-built BLASes instead of triggering synchronous
+ * mesh+BLAS build spikes mid-fight. */
+static void world_rt_permutations_gather_vehicles(void)
+{
+	struct tag_iterator tag_it;
+	long definition;
+
+	tag_iterator_new(&tag_it, OBJECT_DEFINITION_TAG);
+	while ((definition = tag_iterator_next(&tag_it)) != NONE)
+	{
+		struct object_definition const *obj_def = definition_object(definition);
+		struct model const *model;
+		short region_count, r, combos = 1, c;
+		short reg_perms[MAXIMUM_REGIONS_PER_OBJECT];
+		int slot;
+
+		if (!obj_def || obj_def->object.type != _object_type_vehicle)
+			continue;
+		model = definition_model(definition);
+		if (!model || !model->regions.address || !model->geometries.address)
+			continue;
+		region_count = (short)MIN(model->regions.count, MAXIMUM_REGIONS_PER_OBJECT);
+		for (r = 0; r < region_count; r++)
+		{
+			struct model_region const *region = TAG_BLOCK_GET_ELEMENT(&model->regions, r, struct model_region);
+			short pc = region->permutations.count > 1 ? region->permutations.count : 1;
+
+			reg_perms[r] = pc;
+			if (combos * pc > 16)
+			{
+				combos = 0;
+				break;
+			}
+			combos = (short)(combos * pc);
+		}
+		if (combos <= 1)
+			continue;
+		slot = world_rt_permutations_slot(definition, TRUE);
+		if (slot < 0)
+			continue;
+		for (c = 1; c < combos && world_rt_permutations[slot].count < 8 &&
+			world_rt_permutations[slot].count < WORLD_RT_DETAIL_PERMUTATIONS; c++)
+		{
+			unsigned char choice[MAXIMUM_REGIONS_PER_OBJECT];
+			short rem = c, existing, dup = FALSE;
+
+			memset(choice, 0, sizeof(choice));
+			for (r = 0; r < region_count; r++)
+			{
+				if (reg_perms[r] > 1)
+				{
+					choice[r] = (unsigned char)(rem % reg_perms[r]);
+					rem = (short)(rem / reg_perms[r]);
+				}
+			}
+			for (existing = 0; existing < world_rt_permutations[slot].count; existing++)
+			{
+				short same_geom = TRUE;
+
+				if (!memcmp(world_rt_permutations[slot].choices[existing], choice, sizeof(choice)))
+				{
+					dup = TRUE;
+					break;
+				}
+				for (r = 0; r < region_count; r++)
+				{
+					struct model_region const *region = TAG_BLOCK_GET_ELEMENT(&model->regions, r, struct model_region);
+					short hero_detail = (short)(_world_rt_model_detail_levels - 1);
+
+					if (model_detail_region_geometry(model, region, choice, r, hero_detail) !=
+						model_detail_region_geometry(model, region, world_rt_permutations[slot].choices[existing], r, hero_detail))
+					{
+						same_geom = FALSE;
+						break;
+					}
+				}
+				if (same_geom)
+				{
+					dup = TRUE;
+					break;
+				}
+			}
+			if (!dup)
+			{
+				memcpy(world_rt_permutations[slot].choices[world_rt_permutations[slot].count], choice, sizeof(choice));
+				world_rt_permutations[slot].count++;
+			}
+		}
+	}
+}
+
 void world_rt_source_permutations_gather(void)
 {
 	struct object_iterator iterator;
@@ -1903,6 +2018,7 @@ void world_rt_source_permutations_gather(void)
 		if (model && model->regions.address && model->geometries.address)
 			(void)world_rt_permutation_index(object->definition_index, model, object);
 	}
+	world_rt_permutations_gather_vehicles();
 }
 
 static void vol_bitmap_tint_cache_reset(void);
@@ -1911,9 +2027,12 @@ static void world_rt_lod_cache_reset(void);
 void world_rt_source_permutations_forget(void)
 {
 	memset(world_rt_permutations, 0, sizeof(world_rt_permutations));
+	memset(world_rt_detail_key_cache, 0, sizeof(world_rt_detail_key_cache));
 	world_rt_permutations_said = 0;
 	vol_bitmap_tint_cache_reset();
 	world_rt_lod_cache_reset();
+	world_rt_tag_class_reset();
+	world_rt_model_colours_cache_reset();
 }
 
 /* the geometry a model's region draws at a detail's code: its permutation
@@ -1958,7 +2077,22 @@ levels and rules that draw the same), then the first choice that draws the
 same there (one mesh for the choices that share their geometry) */
 static short model_detail_key(struct model const *model, long definition, short detail, short choice)
 {
+	unsigned long slot;
+	short orig_detail = detail;
 	short other, offset = (short)(WORLD_RT_DETAIL_STRIDE * choice);
+	short result;
+
+	slot = (((unsigned long)definition * 2654435761UL) ^
+		((unsigned long)(unsigned short)choice * 40503UL) ^
+		((unsigned long)(unsigned short)detail * 2246822519UL)) &
+		(WORLD_RT_DETAIL_KEY_CACHE_SIZE - 1);
+	if (world_rt_detail_key_cache[slot].valid &&
+		world_rt_detail_key_cache[slot].definition == definition &&
+		world_rt_detail_key_cache[slot].detail == orig_detail &&
+		world_rt_detail_key_cache[slot].choice == choice)
+	{
+		return world_rt_detail_key_cache[slot].key;
+	}
 
 	for (other = 0; other < detail; other++)
 		if (model_detail_same(model, definition, (short)(detail + offset), (short)(other + offset)))
@@ -1966,11 +2100,20 @@ static short model_detail_key(struct model const *model, long definition, short 
 			detail = other;
 			break;
 		}
+	result = (short)(detail + offset);
 	for (other = 0; other < choice; other++)
 		if (model_detail_same(model, definition, (short)(detail + offset),
 			(short)(detail + WORLD_RT_DETAIL_STRIDE * other)))
-			return (short)(detail + WORLD_RT_DETAIL_STRIDE * other);
-	return (short)(detail + offset);
+		{
+			result = (short)(detail + WORLD_RT_DETAIL_STRIDE * other);
+			break;
+		}
+	world_rt_detail_key_cache[slot].definition = definition;
+	world_rt_detail_key_cache[slot].detail = orig_detail;
+	world_rt_detail_key_cache[slot].choice = choice;
+	world_rt_detail_key_cache[slot].key = result;
+	world_rt_detail_key_cache[slot].valid = 1;
+	return result;
 }
 
 /* ---------- Hysteretic Multi-LOD BLAS Switching (Pillar #4) ----------
@@ -2008,6 +2151,11 @@ static long world_rt_lod_log_last_tick = -1;
 static unsigned long world_rt_lod_log_bands[WORLD_RT_LOD_BAND_COUNT];
 static unsigned long world_rt_lod_log_switches = 0;
 static unsigned long world_rt_lod_log_pinned = 0;
+static unsigned long world_rt_pin_frame_serial = 0UL;
+static int world_rt_pin_cinematic = 0;
+static long world_rt_pin_units[MAXIMUM_LOCAL_PLAYERS];
+static long world_rt_pin_vehs[MAXIMUM_LOCAL_PLAYERS];
+static short world_rt_pin_count = 0;
 
 static void world_rt_lod_cache_reset(void)
 {
@@ -2016,6 +2164,9 @@ static void world_rt_lod_cache_reset(void)
 	memset(world_rt_lod_log_bands, 0, sizeof(world_rt_lod_log_bands));
 	world_rt_lod_log_switches = 0;
 	world_rt_lod_log_pinned = 0;
+	world_rt_pin_frame_serial = 0UL;
+	world_rt_pin_cinematic = 0;
+	world_rt_pin_count = 0;
 }
 
 static int world_rt_multi_lod_enabled(void)
@@ -2050,35 +2201,56 @@ static boolean world_rt_lod_object_pinned(long object_index, struct object_datum
 	real_point3d origin;
 	real dx, dy, dz;
 
-	if (cinematic_in_progress() || director_get_perspective(0) == _director_perspective_scripted)
-		return TRUE;
-
-	for (lp = 0; lp < MAXIMUM_LOCAL_PLAYERS; lp++)
+	if (world_rt_pin_frame_serial != world_rt_frame_serial)
 	{
-		long player_idx = local_player_get_player_index(lp);
-		struct player_datum const *player;
-
-		if (player_idx == NONE)
-			continue;
-		player = player_try_and_get(player_idx);
-		if (!player || player->unit_index == NONE)
-			continue;
-		if (object_index == player->unit_index || object->object.parent_object_index == player->unit_index)
-			return TRUE;
+		world_rt_pin_frame_serial = world_rt_frame_serial;
+		world_rt_pin_cinematic = (cinematic_in_progress() ||
+			director_get_perspective(0) == _director_perspective_scripted) ? 1 : 0;
+		world_rt_pin_count = 0;
+		if (!world_rt_pin_cinematic)
 		{
-			struct object_datum const *uobj = object_try_and_get(player->unit_index);
-
-			if (uobj && uobj->object.parent_object_index != NONE)
+			for (lp = 0; lp < MAXIMUM_LOCAL_PLAYERS; lp++)
 			{
-				long veh = object_get_ultimate_parent(player->unit_index);
+				long player_idx = local_player_get_player_index(lp);
+				struct player_datum const *player;
+				long veh = NONE;
 
-				if (object_index == veh || object->object.parent_object_index == veh)
-					return TRUE;
+				if (player_idx == NONE)
+					continue;
+				player = player_try_and_get(player_idx);
+				if (!player || player->unit_index == NONE)
+					continue;
+				{
+					struct object_datum const *uobj = object_try_and_get(player->unit_index);
+
+					if (uobj && uobj->object.parent_object_index != NONE)
+						veh = object_get_ultimate_parent(player->unit_index);
+				}
+				world_rt_pin_units[world_rt_pin_count] = player->unit_index;
+				world_rt_pin_vehs[world_rt_pin_count] = veh;
+				world_rt_pin_count++;
 			}
 		}
 	}
 
-	object_get_origin(object_index, &origin);
+	if (world_rt_pin_cinematic)
+		return TRUE;
+
+	for (lp = 0; lp < world_rt_pin_count; lp++)
+	{
+		long unit_idx = world_rt_pin_units[lp];
+		long veh_idx = world_rt_pin_vehs[lp];
+
+		if (object_index == unit_idx || object->object.parent_object_index == unit_idx)
+			return TRUE;
+		if (veh_idx != NONE && (object_index == veh_idx || object->object.parent_object_index == veh_idx))
+			return TRUE;
+	}
+
+	if (object->object.parent_object_index == NONE)
+		origin = object->object.position;
+	else
+		object_get_origin(object_index, &origin);
 	dx = origin.x - render.camera.position.x;
 	dy = origin.y - render.camera.position.y;
 	dz = origin.z - render.camera.position.z;
@@ -2821,6 +2993,9 @@ void world_rt_source_still_forget(void)
 	still_groups.scenario = NULL;
 	placed_forget();
 	world_rt_cluster_pvs_reset();
+	world_rt_tag_class_reset();
+	world_rt_model_colours_cache_reset();
+	world_rt_pin_frame_serial = 0UL;
 }
 
 void world_rt_source_still_check(void)
@@ -2838,6 +3013,9 @@ void world_rt_source_still_check(void)
 	if (last >= 0 && now >= 0 && now < last)
 		world_rt_source_still_forget();
 	last = now;
+	world_rt_frame_serial++;
+	if (world_rt_frame_serial == 0UL)
+		world_rt_frame_serial = 1UL;
 	world_rt_cluster_pvs_sync();
 }
 
@@ -3531,13 +3709,29 @@ long world_rt_source_definition_shaders(long definition, long *shaders, long max
 	return count;
 }
 
+static struct
+{
+	unsigned long frame_serial;
+	long id;
+	double game_time;
+	int ok;
+	struct world_rt_source_shading shading;
+} model_colours_cache;
+
+static void world_rt_model_colours_cache_reset(void)
+{
+	model_colours_cache.frame_serial = 0UL;
+	model_colours_cache.id = NONE;
+	model_colours_cache.ok = FALSE;
+}
+
 int world_rt_source_model_colours(long id, long shader_index, double game_time, unsigned int *si, unsigned int *cc)
 {
 	struct shader const *shader = shader_index != NONE && tag_index_is_group(shader_index, SHADER_DEFINITION_TAG) ?
 		shader_definition_get(shader_index) : NULL;
 	struct world_rt_shader_model const *model = (void const *)shader;
 	byte const *tag = (byte const *)shader;
-	struct world_rt_source_shading shading;
+	struct world_rt_source_shading const *shading;
 	real_rgb_color colour, change;
 	unsigned long seed = (unsigned long)id;
 	real phase, fraction;
@@ -3552,8 +3746,19 @@ int world_rt_source_model_colours(long id, long shader_index, double game_time, 
 	change colour) */
 	if (shader->base.type == _world_rt_shader_type_environment)
 		return TRUE;
-	if (shader->base.type != _world_rt_shader_type_model || !world_rt_source_shading(id, &shading))
+	if (shader->base.type != _world_rt_shader_type_model)
 		return FALSE;
+	if (model_colours_cache.frame_serial != world_rt_frame_serial ||
+		model_colours_cache.id != id || model_colours_cache.game_time != game_time)
+	{
+		model_colours_cache.frame_serial = world_rt_frame_serial;
+		model_colours_cache.id = id;
+		model_colours_cache.game_time = game_time;
+		model_colours_cache.ok = world_rt_source_shading(id, &model_colours_cache.shading);
+	}
+	if (!model_colours_cache.ok)
+		return FALSE;
+	shading = &model_colours_cache.shading;
 	/* (rasterizer_xbox_models.c's _rasterizer_model_draw: the
 	self-illumination's phase, random by the object unless the shader says
 	not, its animation's lerp at the frame's time, by its colour source;
@@ -3571,16 +3776,16 @@ int world_rt_source_model_colours(long id, long shader_index, double game_time, 
 	source = model->self_illumination_color_source;
 	if (source > 0 && source < 5)
 	{
-		colour.red *= shading.colours[source - 1][0];
-		colour.green *= shading.colours[source - 1][1];
-		colour.blue *= shading.colours[source - 1][2];
+		colour.red *= shading->colours[source - 1][0];
+		colour.green *= shading->colours[source - 1][1];
+		colour.blue *= shading->colours[source - 1][2];
 	}
 	change_source = *(short const *)(tag + 0x4C);
 	if (change_source > 0 && change_source < 5)
 	{
-		change.red = shading.colours[change_source - 1][0];
-		change.green = shading.colours[change_source - 1][1];
-		change.blue = shading.colours[change_source - 1][2];
+		change.red = shading->colours[change_source - 1][0];
+		change.green = shading->colours[change_source - 1][1];
+		change.blue = shading->colours[change_source - 1][2];
 		*cc = world_rt_eval_rgb(&change);
 	}
 	*si = world_rt_eval_rgb(&colour);
@@ -4615,6 +4820,7 @@ void halo_world_rt_water_impact(float x, float y, float z, float strength, float
 
 unsigned int world_rt_source_water_wakes(struct world_rt_water_wake *wakes, unsigned int maximum)
 {
+	struct structure_bsp const *bsp;
 	struct object_iterator iterator;
 	struct object_datum *obj;
 	double now;
@@ -4624,7 +4830,8 @@ unsigned int world_rt_source_water_wakes(struct world_rt_water_wake *wakes, unsi
 
 	if (!water_wake_initialized)
 		world_rt_source_water_wakes_reset();
-	if (!global_structure_bsp_get() || !object_header_data || !object_header_data->valid)
+	bsp = global_structure_bsp_get();
+	if (!bsp || !object_header_data || !object_header_data->valid)
 	{
 		if (water_wake_count)
 			world_rt_source_water_wakes_reset();
@@ -4678,6 +4885,16 @@ unsigned int world_rt_source_water_wakes(struct world_rt_water_wake *wakes, unsi
 		}
 	}
 	water_wake_count = out_count;
+
+	if (bsp->fog_planes.count <= 0)
+	{
+		copy_count = water_wake_count;
+		if (copy_count > maximum)
+			copy_count = maximum;
+		if (wakes && copy_count)
+			memcpy(wakes, water_wakes, copy_count * sizeof(wakes[0]));
+		return copy_count;
+	}
 
 	object_iterator_new(&iterator,
 		_object_mask_biped | _object_mask_vehicle |
@@ -5525,6 +5742,110 @@ static int sim_classify_projectile(char const *name, float *out_radius, float *o
 	return 1;
 }
 
+#define WORLD_RT_TAG_CLASS_CACHE_SIZE 64
+
+static struct
+{
+	long definition;
+	int vclass;
+	unsigned char valid;
+} sim_veh_class_cache[WORLD_RT_TAG_CLASS_CACHE_SIZE];
+
+static struct
+{
+	long definition;
+	int match;
+	float radius;
+	float strength;
+	unsigned char valid;
+} sim_proj_class_cache[WORLD_RT_TAG_CLASS_CACHE_SIZE];
+
+static struct
+{
+	long definition;
+	unsigned char is_needle;
+	unsigned char valid;
+} vol_needle_class_cache[WORLD_RT_TAG_CLASS_CACHE_SIZE];
+
+static void world_rt_tag_class_reset(void)
+{
+	memset(sim_veh_class_cache, 0, sizeof(sim_veh_class_cache));
+	memset(sim_proj_class_cache, 0, sizeof(sim_proj_class_cache));
+	memset(vol_needle_class_cache, 0, sizeof(vol_needle_class_cache));
+}
+
+static int sim_classify_vehicle_cached(long definition)
+{
+	unsigned int slot;
+	char const *tname;
+	int vclass;
+
+	if (definition == NONE)
+		return SIM_VEH_GENERIC;
+	slot = ((unsigned int)definition * 2654435761u) & (WORLD_RT_TAG_CLASS_CACHE_SIZE - 1u);
+	if (sim_veh_class_cache[slot].valid && sim_veh_class_cache[slot].definition == definition)
+		return sim_veh_class_cache[slot].vclass;
+	tname = tag_get_name(definition);
+	vclass = sim_classify_vehicle(tname);
+	sim_veh_class_cache[slot].definition = definition;
+	sim_veh_class_cache[slot].vclass = vclass;
+	sim_veh_class_cache[slot].valid = 1;
+	return vclass;
+}
+
+static int sim_classify_projectile_cached(long definition, float *out_radius, float *out_strength)
+{
+	unsigned int slot;
+	char const *tname;
+	float radius = 0.30f, strength = 0.9f;
+	int match;
+
+	if (definition == NONE)
+		return 0;
+	slot = ((unsigned int)definition * 2654435761u) & (WORLD_RT_TAG_CLASS_CACHE_SIZE - 1u);
+	if (sim_proj_class_cache[slot].valid && sim_proj_class_cache[slot].definition == definition)
+	{
+		if (sim_proj_class_cache[slot].match)
+		{
+			*out_radius = sim_proj_class_cache[slot].radius;
+			*out_strength = sim_proj_class_cache[slot].strength;
+		}
+		return sim_proj_class_cache[slot].match;
+	}
+	tname = tag_get_name(definition);
+	match = sim_classify_projectile(tname, &radius, &strength);
+	sim_proj_class_cache[slot].definition = definition;
+	sim_proj_class_cache[slot].match = match;
+	sim_proj_class_cache[slot].radius = radius;
+	sim_proj_class_cache[slot].strength = strength;
+	sim_proj_class_cache[slot].valid = 1;
+	if (match)
+	{
+		*out_radius = radius;
+		*out_strength = strength;
+	}
+	return match;
+}
+
+static int vol_is_needle_projectile(long definition)
+{
+	unsigned int slot;
+	char const *ptname;
+	int is_needle;
+
+	if (definition == NONE)
+		return 0;
+	slot = ((unsigned int)definition * 2654435761u) & (WORLD_RT_TAG_CLASS_CACHE_SIZE - 1u);
+	if (vol_needle_class_cache[slot].valid && vol_needle_class_cache[slot].definition == definition)
+		return (int)vol_needle_class_cache[slot].is_needle;
+	ptname = tag_get_name(definition);
+	is_needle = (ptname && (blast_stristr(ptname, "needle") || blast_stristr(ptname, "shard"))) ? 1 : 0;
+	vol_needle_class_cache[slot].definition = definition;
+	vol_needle_class_cache[slot].is_needle = (unsigned char)is_needle;
+	vol_needle_class_cache[slot].valid = 1;
+	return is_needle;
+}
+
 static void sim_insert_agent_sorted(struct sim_agent_candidate *arr, unsigned int *count,
 	unsigned int capacity, struct xgpu_world_rt_sim_agent const *agent, float dist_sq)
 {
@@ -5612,14 +5933,18 @@ static void world_rt_source_sim_agents_emit(struct world_rt_blast const *blasts,
 	float eye[3];
 	long local_unit = NONE;
 	long local_vehicle = NONE;
+	struct structure_bsp const *bsp;
+	int bsp_has_water;
 	struct object_iterator iterator;
 	struct object_datum *obj;
 
-	if (!global_structure_bsp_get() || !object_header_data || !object_header_data->valid)
+	bsp = global_structure_bsp_get();
+	if (!bsp || !object_header_data || !object_header_data->valid)
 	{
 		world_rt_source_sim_agents_reset();
 		return;
 	}
+	bsp_has_water = bsp->fog_planes.count > 0 ? 1 : 0;
 
 	eye[0] = render.camera.position.x;
 	eye[1] = render.camera.position.y;
@@ -5731,7 +6056,7 @@ static void world_rt_source_sim_agents_emit(struct world_rt_blast const *blasts,
 				flags |= XGPU_WORLD_RT_SIM_AGENT_FLAG_GROUNDED;
 			if (is_local)
 				flags |= XGPU_WORLD_RT_SIM_AGENT_FLAG_LOCAL_PLAYER;
-			wd = scenario_location_water_depth(&obj->object.location, &pos);
+			wd = bsp_has_water ? scenario_location_water_depth(&obj->object.location, &pos) : REAL_MIN;
 			if (wd > 0.0f && wd < 1.8f)
 				flags |= XGPU_WORLD_RT_SIM_AGENT_FLAG_IN_WATER;
 			crouch = biped->biped.crouch;
@@ -5762,7 +6087,6 @@ static void world_rt_source_sim_agents_emit(struct world_rt_blast const *blasts,
 			int is_local_veh = (local_vehicle != NONE && iterator.index == local_vehicle);
 			int veh_grounded = TEST_FLAG(obj->object.flags, _object_on_ground_bit) ? 1 : 0;
 			int vclass;
-			char const *tname;
 			uint32_t base_flags = is_local_veh ? XGPU_WORLD_RT_SIM_AGENT_FLAG_LOCAL_PLAYER : 0u;
 			float center_wd;
 			uint32_t chassis_flags;
@@ -5832,12 +6156,11 @@ static void world_rt_source_sim_agents_emit(struct world_rt_blast const *blasts,
 				up.k = 1.0f;
 			}
 
-			tname = obj->definition_index != NONE ? tag_get_name(obj->definition_index) : NULL;
-			vclass = sim_classify_vehicle(tname);
+			vclass = sim_classify_vehicle_cached(obj->definition_index);
 			vc.count = 0u;
 			vc.dist_sq = is_local_veh ? -1.0f : dist_sq;
 
-			center_wd = scenario_location_water_depth(&obj->object.location, &pos);
+			center_wd = bsp_has_water ? scenario_location_water_depth(&obj->object.location, &pos) : REAL_MIN;
 			chassis_flags = base_flags | (veh_grounded ? XGPU_WORLD_RT_SIM_AGENT_FLAG_GROUNDED : 0u);
 			if (center_wd > -0.55f && center_wd < 2.5f)
 				chassis_flags |= XGPU_WORLD_RT_SIM_AGENT_FLAG_IN_WATER;
@@ -5858,7 +6181,7 @@ static void world_rt_source_sim_agents_emit(struct world_rt_blast const *blasts,
 					wp.x = pos.x + wf[wi] * fwd.i + wl[wi] * left.i - 0.44f * up.i;
 					wp.y = pos.y + wf[wi] * fwd.j + wl[wi] * left.j - 0.44f * up.j;
 					wp.z = pos.z + wf[wi] * fwd.k + wl[wi] * left.k - 0.44f * up.k;
-					wd = scenario_location_water_depth(&obj->object.location, &wp);
+					wd = bsp_has_water ? scenario_location_water_depth(&obj->object.location, &wp) : REAL_MIN;
 					if (wd > 0.0f && wd < 2.2f)
 						wflags |= XGPU_WORLD_RT_SIM_AGENT_FLAG_IN_WATER;
 					sim_make_agent(&vc.agents[vc.count++], wp.x, wp.y, wp.z, 0.30f, vx, vy, vz, 1.4f,
@@ -5883,7 +6206,7 @@ static void world_rt_source_sim_agents_emit(struct world_rt_blast const *blasts,
 					wp.x = pos.x + tf[wi] * fwd.i + tl[wi] * left.i - 0.50f * up.i;
 					wp.y = pos.y + tf[wi] * fwd.j + tl[wi] * left.j - 0.50f * up.j;
 					wp.z = pos.z + tf[wi] * fwd.k + tl[wi] * left.k - 0.50f * up.k;
-					wd = scenario_location_water_depth(&obj->object.location, &wp);
+					wd = bsp_has_water ? scenario_location_water_depth(&obj->object.location, &wp) : REAL_MIN;
 					if (wd > 0.0f && wd < 2.5f)
 						wflags |= XGPU_WORLD_RT_SIM_AGENT_FLAG_IN_WATER;
 					sim_make_agent(&vc.agents[vc.count++], wp.x, wp.y, wp.z, 0.55f, vx, vy, vz, 2.2f,
@@ -5901,7 +6224,7 @@ static void world_rt_source_sim_agents_emit(struct world_rt_blast const *blasts,
 				jp.x = pos.x + 0.15f * fwd.i - 0.15f * up.i;
 				jp.y = pos.y + 0.15f * fwd.j - 0.15f * up.j;
 				jp.z = pos.z + 0.15f * fwd.k - 0.15f * up.k;
-				jwd = scenario_location_water_depth(&obj->object.location, &jp);
+				jwd = bsp_has_water ? scenario_location_water_depth(&obj->object.location, &jp) : REAL_MIN;
 				if (jwd > -1.6f && jwd < 2.2f)
 					jflags |= XGPU_WORLD_RT_SIM_AGENT_FLAG_IN_WATER;
 				sim_make_agent(&vc.agents[vc.count++], jp.x, jp.y, jp.z, 0.95f, vx, vy, vz, 1.8f,
@@ -5918,7 +6241,7 @@ static void world_rt_source_sim_agents_emit(struct world_rt_blast const *blasts,
 				jp.x = pos.x - 0.20f * up.i;
 				jp.y = pos.y - 0.20f * up.j;
 				jp.z = pos.z - 0.20f * up.k;
-				jwd = scenario_location_water_depth(&obj->object.location, &jp);
+				jwd = bsp_has_water ? scenario_location_water_depth(&obj->object.location, &jp) : REAL_MIN;
 				if (jwd > -2.2f && jwd < 2.5f)
 					jflags |= XGPU_WORLD_RT_SIM_AGENT_FLAG_IN_WATER;
 				sim_make_agent(&vc.agents[vc.count++], jp.x, jp.y, jp.z, 1.85f, vx, vy, vz, 2.8f,
@@ -5935,7 +6258,7 @@ static void world_rt_source_sim_agents_emit(struct world_rt_blast const *blasts,
 				jp.x = pos.x - 0.25f * up.i;
 				jp.y = pos.y - 0.25f * up.j;
 				jp.z = pos.z - 0.25f * up.k;
-				jwd = scenario_location_water_depth(&obj->object.location, &jp);
+				jwd = bsp_has_water ? scenario_location_water_depth(&obj->object.location, &jp) : REAL_MIN;
 				if (jwd > -3.5f && jwd < 2.5f)
 					jflags |= XGPU_WORLD_RT_SIM_AGENT_FLAG_IN_WATER;
 				sim_make_agent(&vc.agents[vc.count++], jp.x, jp.y, jp.z, 1.40f, vx, vy, vz, 2.2f,
@@ -5952,7 +6275,7 @@ static void world_rt_source_sim_agents_emit(struct world_rt_blast const *blasts,
 				jp.x = pos.x - 0.60f * up.i;
 				jp.y = pos.y - 0.60f * up.j;
 				jp.z = pos.z - 0.60f * up.k;
-				jwd = scenario_location_water_depth(&obj->object.location, &jp);
+				jwd = bsp_has_water ? scenario_location_water_depth(&obj->object.location, &jp) : REAL_MIN;
 				if (jwd > -5.0f && jwd < 3.0f)
 					jflags |= XGPU_WORLD_RT_SIM_AGENT_FLAG_IN_WATER;
 				sim_make_agent(&vc.agents[vc.count++], jp.x, jp.y, jp.z, 2.40f, vx, vy, vz, 3.2f,
@@ -5975,7 +6298,6 @@ static void world_rt_source_sim_agents_emit(struct world_rt_blast const *blasts,
 		}
 		else if (type == _object_type_projectile)
 		{
-			char const *tname;
 			float radius = 0.30f, strength = 0.9f, wd;
 			uint32_t pflags = 0u;
 			struct xgpu_world_rt_sim_agent a;
@@ -5984,12 +6306,11 @@ static void world_rt_source_sim_agents_emit(struct world_rt_blast const *blasts,
 				continue;
 			if (TEST_FLAG(obj->object.flags, _object_invisible_bit))
 				continue;
-			tname = obj->definition_index != NONE ? tag_get_name(obj->definition_index) : NULL;
-			if (!sim_classify_projectile(tname, &radius, &strength))
+			if (!sim_classify_projectile_cached(obj->definition_index, &radius, &strength))
 				continue;
 			if (TEST_FLAG(obj->object.flags, _object_on_ground_bit))
 				pflags |= XGPU_WORLD_RT_SIM_AGENT_FLAG_GROUNDED;
-			wd = scenario_location_water_depth(&obj->object.location, &pos);
+			wd = bsp_has_water ? scenario_location_water_depth(&obj->object.location, &pos) : REAL_MIN;
 			if (wd > 0.0f && wd < 2.0f)
 				pflags |= XGPU_WORLD_RT_SIM_AGENT_FLAG_IN_WATER;
 			sim_make_agent(&a, pos.x, pos.y, pos.z, radius, vx, vy, vz, strength,
@@ -6670,8 +6991,6 @@ unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, un
 									abs_lv = (unsigned int)DATUM_INDEX_TO_ABSOLUTE_INDEX(w->type_datum_index);
 									if (obj->object.type == _object_type_projectile)
 									{
-										char const *ptname = tag_get_name(obj->definition_index);
-
 										near_fade = vol_near_eye_fade(vol_point_seg_dist_sq(eye, p0, p1));
 										if (near_fade <= 0.001f)
 										{
@@ -6681,7 +7000,7 @@ unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, un
 											continue;
 										}
 										/* Keep thin needle/shard light volumes razor-tight (shader expands halo 3.2x) */
-										if (ptname && (blast_stristr(ptname, "needle") || blast_stristr(ptname, "shard")))
+										if (vol_is_needle_projectile(obj->definition_index))
 										{
 											r0 *= 0.45f;
 											r1 *= 0.45f;
@@ -7563,6 +7882,41 @@ static real world_rt_fx_pow1(real value, real exponent)
 	return (real)pow((double)value, (double)exponent);
 }
 
+#define WORLD_RT_FX_TEX_CACHE_SIZE 128
+
+static struct
+{
+	unsigned long gen;
+	long bitmap;
+	short index;
+	void const *header;
+} fx_tex_cache[WORLD_RT_FX_TEX_CACHE_SIZE];
+static unsigned long fx_tex_gen = 0UL;
+
+static void const *world_rt_fx_texture(long bitmap, short index)
+{
+	unsigned int slot;
+	struct world_rt_source_map map;
+	void const *header;
+
+	slot = (((unsigned int)bitmap * 2654435761u) ^ ((unsigned int)(unsigned short)index * 40503u)) &
+		(WORLD_RT_FX_TEX_CACHE_SIZE - 1u);
+	if (fx_tex_cache[slot].gen == fx_tex_gen &&
+		fx_tex_cache[slot].bitmap == bitmap &&
+		fx_tex_cache[slot].index == index)
+	{
+		return fx_tex_cache[slot].header;
+	}
+	map.bitmap = bitmap;
+	map.index = index;
+	header = world_rt_source_texture(&map);
+	fx_tex_cache[slot].gen = fx_tex_gen;
+	fx_tex_cache[slot].bitmap = bitmap;
+	fx_tex_cache[slot].index = index;
+	fx_tex_cache[slot].header = header;
+	return header;
+}
+
 int world_rt_source_effects_extract(float const eye[3], float const forward[3], float const up[3])
 {
 	short local_player_index;
@@ -7573,6 +7927,12 @@ int world_rt_source_effects_extract(float const eye[3], float const forward[3], 
 
 	if (!eye || !forward || !up || !halo_lt2_effects_direct_wanted())
 		return 0;
+	fx_tex_gen++;
+	if (fx_tex_gen == 0UL)
+	{
+		memset(fx_tex_cache, 0, sizeof(fx_tex_cache));
+		fx_tex_gen = 1UL;
+	}
 	left[0] = up[1] * forward[2] - up[2] * forward[1];
 	left[1] = up[2] * forward[0] - up[0] * forward[2];
 	left[2] = up[0] * forward[1] - up[1] * forward[0];
@@ -7604,7 +7964,6 @@ int world_rt_source_effects_extract(float const eye[3], float const forward[3], 
 			struct bitmap_group const *bg;
 			struct bitmap_group_sequence const *seq;
 			struct bitmap_group_sprite const *spr;
-			struct world_rt_source_map map;
 			void const *header;
 			real_point3d wpos;
 			real_vector3d wdir;
@@ -7661,9 +8020,7 @@ int world_rt_source_effects_extract(float const eye[3], float const forward[3], 
 			spr = TAG_BLOCK_GET_ELEMENT(&seq->sprites, p->frame_index, struct bitmap_group_sprite);
 			if (!VALID_INDEX(spr->bitmap_index, bg->bitmaps.count))
 				continue;
-			map.bitmap = def->bitmap.index;
-			map.index = spr->bitmap_index;
-			header = world_rt_source_texture(&map);
+			header = world_rt_fx_texture(def->bitmap.index, spr->bitmap_index);
 			if (!header)
 				continue;
 			radius = particle_get_radius(idx);
@@ -7749,7 +8106,6 @@ int world_rt_source_effects_extract(float const eye[3], float const forward[3], 
 									short si = pp->sprite_index >= 0.0f ?
 										(short)((long)pp->sprite_index % seq->sprites.count) : 0;
 									struct bitmap_group_sprite const *spr;
-									struct world_rt_source_map map;
 									void const *header;
 
 									if (si < 0)
@@ -7757,9 +8113,7 @@ int world_rt_source_effects_extract(float const eye[3], float const forward[3], 
 									spr = TAG_BLOCK_GET_ELEMENT(&seq->sprites, si, struct bitmap_group_sprite);
 									if (VALID_INDEX(spr->bitmap_index, bg->bitmaps.count))
 									{
-										map.bitmap = st->bitmaps.index;
-										map.index = spr->bitmap_index;
-										header = world_rt_source_texture(&map);
+										header = world_rt_fx_texture(st->bitmaps.index, spr->bitmap_index);
 										rad = 0.5f * pp->randomized_variables.scale * sys->scale;
 										if (rad > 0.005f && rad < 25.0f && header)
 										{
@@ -7804,7 +8158,6 @@ int world_rt_source_effects_extract(float const eye[3], float const forward[3], 
 			struct contrail_definition const *cdef;
 			struct bitmap_group const *bg;
 			struct shader_effect_definition const *sh;
-			struct world_rt_source_map map;
 			void const *header;
 			real_rgb_color change_color;
 			uint32_t flags;
@@ -7832,9 +8185,7 @@ int world_rt_source_effects_extract(float const eye[3], float const forward[3], 
 						bmp_idx = cand;
 				}
 			}
-			map.bitmap = cdef->bitmap.index;
-			map.index = bmp_idx;
-			header = world_rt_source_texture(&map);
+			header = world_rt_fx_texture(cdef->bitmap.index, bmp_idx);
 			if (!header)
 				continue;
 			change_color.red = 1.0f;
@@ -7967,6 +8318,9 @@ int world_rt_source_effects_extract(float const eye[3], float const forward[3], 
 			struct object_definition const *odef;
 			float odx, ody, odz;
 			long w_idx;
+			long replaced_lv_defs[8];
+			int replaced_lv_count = 0;
+			int replaced_lv_loaded = 0;
 
 			if (obj->definition_index == NONE || obj->object.first_widget_index == NONE)
 				continue;
@@ -8000,7 +8354,6 @@ int world_rt_source_effects_extract(float const eye[3], float const forward[3], 
 				struct object_marker marker;
 				struct bitmap_group const *bg;
 				struct bitmap_group_sprite const *spr;
-				struct world_rt_source_map map;
 				void const *header;
 				long bmp_group_idx;
 				short bmp_idx;
@@ -8011,24 +8364,37 @@ int world_rt_source_effects_extract(float const eye[3], float const forward[3], 
 				if (wref->type.group_tag != 'mgs2' || wref->type.index == NONE)
 					continue;
 				/* Skip light volumes already emitted into LT2_BUFFER_VOL_EFFECTS */
-				if (vol_effects_active_frame && widget_data && widget_data->valid)
+				if (vol_effects_active_frame && widget_data && widget_data->valid &&
+					obj->object.first_widget_index != NONE)
 				{
-					long wchk = obj->object.first_widget_index;
-					int lv_skip = 0;
+					int lv_skip = 0, r_idx;
 
-					while (wchk != NONE)
+					if (!replaced_lv_loaded)
 					{
-						struct widget_datum const *wd = (struct widget_datum const *)datum_try_and_get(widget_data, wchk);
-						if (!wd)
-							break;
-						if (wd->type == _widget_type_light_volume && wd->type_datum_index != NONE &&
-							light_volume_port_definition_index(wd->type_datum_index) == wref->type.index &&
-							halo_world_rt_vol_light_volume_replaced(obj_it.index, wd->type_datum_index))
+						long wchk = obj->object.first_widget_index;
+
+						replaced_lv_loaded = 1;
+						while (wchk != NONE && replaced_lv_count < 8)
+						{
+							struct widget_datum const *wd = (struct widget_datum const *)datum_try_and_get(widget_data, wchk);
+							if (!wd)
+								break;
+							if (wd->type == _widget_type_light_volume && wd->type_datum_index != NONE &&
+								halo_world_rt_vol_light_volume_replaced(obj_it.index, wd->type_datum_index))
+							{
+								replaced_lv_defs[replaced_lv_count++] =
+									light_volume_port_definition_index(wd->type_datum_index);
+							}
+							wchk = wd->next_widget_index;
+						}
+					}
+					for (r_idx = 0; r_idx < replaced_lv_count; r_idx++)
+					{
+						if (replaced_lv_defs[r_idx] == wref->type.index)
 						{
 							lv_skip = 1;
 							break;
 						}
-						wchk = wd->next_widget_index;
 					}
 					if (lv_skip)
 						continue;
@@ -8082,9 +8448,7 @@ int world_rt_source_effects_extract(float const eye[3], float const forward[3], 
 				}
 				if (!VALID_INDEX(bmp_idx, bg->bitmaps.count))
 					continue;
-				map.bitmap = bmp_group_idx;
-				map.index = bmp_idx;
-				header = world_rt_source_texture(&map);
+				header = world_rt_fx_texture(bmp_group_idx, bmp_idx);
 				if (!header)
 					continue;
 				lv_count = (int)lvdef->count;

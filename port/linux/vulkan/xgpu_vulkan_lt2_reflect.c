@@ -1045,6 +1045,10 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 			xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_STILL + 1, lamps);
 		if (lamp_bvh)
 			xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_MOVERS + 0, lamp_bvh);
+		/* Ensure Window-2 async sharc_resolve on vk.async_queue has completed and L2 caches
+		 * are coherent before any compute wavefront glass/water shader reads SHARC_BUF. */
+		if (xgpu_vulkan_async_stage_in_flight(XGPU_VULKAN_ASYNC_STAGE_POST))
+			xgpu_vulkan_lt2_air_async_wait();
 	}
 	xgpu_vulkan_pass_owner("LT2");
 	xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LAYER, layer);
@@ -1510,12 +1514,18 @@ int xgpu_vulkan_lt2_reflect_traced_glass(struct xgpu_vulkan_image *screen, const
 	}
 	if (!total_rect_pixels)
 		return 0;
-	if (reflect.kept_pt_mode > 0 && lt2_ser_glass_on() && xgpu_vulkan_lt2_ser_glass_ready())
+	/* Route breakable RT glass panes through deterministic zero-ReGIR wavefront compute
+	 * (lt2_glass_trace + lt2_reflect_glass_shade_{bsp,model}) by default to match forward
+	 * glass and avoid 1-SPP per-frame ReGIR variance from .rchit on undenoised post-RR glass;
+	 * HALO_PT_SER_GLASS=2 explicitly opts into Hardware SER on traced glass (or scratch fallback). */
+	if (reflect.kept_pt_mode > 0 && lt2_ser_glass_mode() >= 2 && xgpu_vulkan_lt2_ser_glass_ready())
 		use_ser_traced = 1;
 	else if (reflect.kept_pt_mode > 0 && lt2_wf_reflect_on() &&
 		lt2_reflect_wf_scratch(&wf_counts, &wf_rays, &wf_hits, &wf_slots) &&
 		total_quads <= (uint64_t)wf_slots)
 		use_wf_traced = 1;
+	else if (reflect.kept_pt_mode > 0 && lt2_ser_glass_on() && xgpu_vulkan_lt2_ser_glass_ready())
+		use_ser_traced = 1;
 
 	if (reflect.kept_pt_mode > 0)
 	{
@@ -1526,6 +1536,8 @@ int xgpu_vulkan_lt2_reflect_traced_glass(struct xgpu_vulkan_image *screen, const
 			xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_STILL + 1, lamps);
 		if (lamp_bvh)
 			xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_MOVERS + 0, lamp_bvh);
+		if (xgpu_vulkan_async_stage_in_flight(XGPU_VULKAN_ASYNC_STAGE_POST))
+			xgpu_vulkan_lt2_air_async_wait();
 	}
 	xgpu_vulkan_pass_owner("LT2");
 	if (use_ser_traced)
@@ -1845,6 +1857,8 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_water_pt(struct xgpu_vulkan_im
 		groups[0] = ((uint32_t)(rectangle[2] - rectangle[0]) + block * 8u - 1u) / (block * 8u);
 		groups[1] = ((uint32_t)(rectangle[3] - rectangle[1]) + block * 8u - 1u) / (block * 8u);
 		groups[2] = 1;
+		if (reflect.kept_pt_mode > 0 && xgpu_vulkan_async_stage_in_flight(XGPU_VULKAN_ASYNC_STAGE_POST))
+			xgpu_vulkan_lt2_air_async_wait();
 		(void)lt2_water_wakes_ensure();
 		xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_REFLECT, reflect.water_wakes);
 		xgpu_vulkan_pass_owner("LT2");

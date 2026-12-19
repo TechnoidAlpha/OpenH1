@@ -1654,15 +1654,15 @@ static void stream_set_targets(void *context, const struct xgpu_stream_set_targe
 	stream.views = record->views > 1 ? (uint32_t)record->views : 1;
 	stream.base = record->views == -2 ? 1 : record->base;
 	stream.hud_group = record->hud_group;
-	/* (whether a stage samples the target drawn into: the stages of
-	targets and images looked at again; a texture's stage is not the
-	targets', and the guest sets the targets before most draws) */
+	/* (whether a stage samples the target drawn into: only _source_target stages
+	can alias a render target; skipping _source_none / _source_texture / _source_image
+	avoids dirtying unused texture stages on every per-draw set_targets call) */
 	{
 		int index;
 
 		for (index = 0; index < XGPU_STREAM_TEXTURE_STAGES; index++)
 		{
-			if (stream.stages[index].stage.source != _source_texture)
+			if (stream.stages[index].stage.source == _source_target)
 				stream.textures_dirty |= 1u << index;
 		}
 	}
@@ -2051,23 +2051,49 @@ static void stream_set_textures(void *context, const struct host_render_texture_
 	for (index = 0; index < XGPU_STREAM_TEXTURE_STAGES; index++)
 	{
 		const struct xgpu_stream_texture_stage *stage = &stages[index].stage;
+		struct xgpu_stream_texture_stage *cur = &stream.stages[index].stage;
 
 		/* (only the stages that changed are looked at again, and copied: the
 		guest sends all four when any changes, and a draw's textures were a
 		noticeable part of the render thread's time on a headset) */
-		if (!memcmp(&stream.stages[index], &stages[index], sizeof(stages[index])))
+		if (stage->source == _source_none && cur->source == _source_none)
 		{
-			if (stage_palettized(stage))
-				stream.textures_dirty |= 1u << index;
+			if (memcmp(&cur->sampler, &stage->sampler, sizeof(stage->sampler)))
+			{
+				cur->sampler = stage->sampler;
+				stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_SAMPLERS;
+				stream.uniforms_dirty = 1;
+			}
 			continue;
 		}
-		if (memcmp(&stream.stages[index].stage.sampler, &stage->sampler, sizeof(stage->sampler)))
+		if (stage->source != _source_target && cur->source != _source_target)
 		{
-			stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_SAMPLERS;
-			stream.uniforms_dirty = 1;
+			if (!memcmp(cur, stage, sizeof(*stage)))
+			{
+				if (stage_palettized(stage))
+					stream.textures_dirty |= 1u << index;
+				continue;
+			}
+			if (memcmp(&cur->sampler, &stage->sampler, sizeof(stage->sampler)))
+			{
+				stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_SAMPLERS;
+				stream.uniforms_dirty = 1;
+			}
+			stream.textures_dirty |= 1u << index;
+			*cur = *stage;
 		}
-		stream.textures_dirty |= 1u << index;
-		stream.stages[index] = stages[index];
+		else
+		{
+			if (!memcmp(&stream.stages[index], &stages[index], sizeof(stages[index])))
+				continue;
+			if (memcmp(&cur->sampler, &stage->sampler, sizeof(stage->sampler)))
+			{
+				stream.uniforms_dirty_mask |= UNIFORMS_DIRTY_SAMPLERS;
+				stream.uniforms_dirty = 1;
+			}
+			stream.textures_dirty |= 1u << index;
+			stream.stages[index] = stages[index];
+		}
 		/* (the shader draws the border of a 2D or 3D texture's sampler) */
 		stream.border[index] = stage->source != _source_none && stage->sampler_type != _xgpu_sampler_cube &&
 			stage->sampler_type != _xgpu_sampler_2d_layered ? border_axes(&stage->sampler) : 0;

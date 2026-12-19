@@ -134,6 +134,19 @@ uint lookup_ground_cluster(vec3 pos)
     return best_cluster;
 }
 
+// Exact world-locked stochastic per-clump dropout radius (bit-identical with lt2_clutter_scatter.comp & lt2_clutter_draw.vert)
+float clutter_grass_r_zero(uint tier, uint lod_q, float r_outer_zero, float r_mid_zero)
+{
+    float u = (float(lod_q) + 0.5) * (1.0 / 64.0);
+    if (tier == 0u)
+    {
+        float p = (r_outer_zero > 30.0) ? 2.8 : 2.3;
+        return mix(r_mid_zero, r_outer_zero, pow(u, p));
+    }
+    float r1_lo = (r_outer_zero > 30.0) ? 11.50 : 10.50;
+    return mix(r1_lo, 15.50, u);
+}
+
 void main()
 {
     uint i = gl_GlobalInvocationID.x;
@@ -173,27 +186,14 @@ void main()
 
     vec3 inst_pos = vec3(r0.w, r1.w, r2.w);
 
-    // 1. Radius cull synced 1:1 with lt2_clutter_draw.vert world-locked stochastic LOD thresholds
+    // 1. Radius cull synced 1:1 with lt2_clutter_scatter.comp & lt2_clutter_draw.vert stochastic LOD thresholds
     uint lod_q = (proto_flags >> 10u) & 63u;
     float r_outer_zero = (cc.trail_meta.z != 0u) ? uintBitsToFloat(cc.trail_meta.z) : 21.00;
-    float r_mid_zero   = (cc.trail_meta.w != 0u) ? uintBitsToFloat(cc.trail_meta.w) : r_outer_zero;
+    float r_mid_zero   = (cc.trail_meta.w != 0u) ? uintBitsToFloat(cc.trail_meta.w) : ((r_outer_zero > 30.0) ? 15.50 : 14.50);
     float r_zero;
-    if (tier == 0u)
+    if (tier == 0u || tier == 1u)
     {
-        if (r_outer_zero > r_mid_zero + 0.25)
-        {
-            r_zero = (lod_q < 32u)
-                ? mix(15.50, r_mid_zero, float(lod_q) * (1.0 / 31.0))
-                : mix(r_mid_zero, r_outer_zero, float(lod_q - 32u) * (1.0 / 31.0));
-        }
-        else
-        {
-            r_zero = mix(15.50, r_outer_zero, float(lod_q) * (1.0 / 63.0));
-        }
-    }
-    else if (tier == 1u)
-    {
-        r_zero = mix(11.00, 15.50, float(lod_q) * (1.0 / 63.0));
+        r_zero = clutter_grass_r_zero(tier, lod_q, r_outer_zero, r_mid_zero);
     }
     else if (tier == 2u)
     {

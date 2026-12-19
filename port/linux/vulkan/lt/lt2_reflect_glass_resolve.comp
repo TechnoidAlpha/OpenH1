@@ -491,7 +491,17 @@ void main()
         float hist_t;
         if (glass_reproject_history(rp, p, v, t_est, check_t, base, hist_rad, hist_t))
         {
-            vec3 clamped_hist = check_t ? clamp(hist_rad, clamp_lo, clamp_hi) : hist_rad;
+            vec3 eff_hi = clamp_hi;
+            if (!is_traced && check_t)
+            {
+                // When reflection hit depth agrees tightly with history (no disocclusion),
+                // avoid crushing static 1-quad thin light strips to dark cardinal neighbors
+                // on alternating checkerboard parity frames (eliminates half-rate strip strobe).
+                float rel_dt = abs(hist_t - t_est) / max(max(t_est, hist_t), 0.25);
+                float depth_lock = 1.0 - smoothstep(0.06, 0.22, rel_dt);
+                eff_hi = mix(clamp_hi, max(clamp_hi, clamp_hi * 2.5 + vec3(0.45)), depth_lock);
+            }
+            vec3 clamped_hist = check_t ? clamp(hist_rad, clamp_lo, eff_hi) : hist_rad;
             out_rad = mix(base_rad, clamped_hist, blend_w);
             if (t_blend_w > 0.0)
                 out_t = mix(t_est, hist_t, t_blend_w);

@@ -311,9 +311,8 @@ static void rt_kf_slot_free_push(uint32_t slot, uint64_t used_serial)
 
 /* Hazard-free keyframe SSBO slot acquisition: never overwrites a slot that an
 in-flight GPU submission is still reading. */
-static uint32_t rt_kf_slot_acquire(struct rt_skinned *object)
+static uint32_t rt_kf_slot_acquire(struct rt_skinned *object, uint64_t done)
 {
-	uint64_t done = xgpu_vulkan_completed();
 	uint32_t i, best;
 
 	if (!rt.keyframes.buffer)
@@ -371,10 +370,12 @@ static uint32_t rt_kf_slot_acquire(struct rt_skinned *object)
 void xgpu_vulkan_rt_keyframes(const struct xgpu_world_rt_keyframe_header *headers, uint32_t count,
 	const struct xgpu_world_rt_trs *trs, uint32_t trs_count)
 {
+	uint64_t done;
 	uint32_t i, node, c;
 
 	if (!rt.ready || !headers || !count)
 		return;
+	done = xgpu_vulkan_completed();
 	if (count > XGPU_WORLD_RT_POSES)
 		count = XGPU_WORLD_RT_POSES;
 	for (i = 0; i < count; i++)
@@ -420,7 +421,7 @@ void xgpu_vulkan_rt_keyframes(const struct xgpu_world_rt_keyframe_header *header
 			}
 			if (bad)
 				continue;
-			slot = rt_kf_slot_acquire(object);
+			slot = rt_kf_slot_acquire(object, done);
 			if (slot == RT_NO_OUT || !rt.keyframes.mapped)
 				continue;
 			dst = (float *)rt.keyframes.mapped + (size_t)slot * RT_KF_SLOT_WORDS;
@@ -519,6 +520,13 @@ static void rt_skinning(const struct rt_mesh *mesh, const struct rt_skinned *obj
 	}
 }
 
+/* Cached VkBuffer bindings for skin_sets[] and interp_sets[] (skips redundant
+ * per-frame vkUpdateDescriptorSets when buffer handles are unchanged). */
+static VkBuffer rt_skin_bound[RT_SKIN_FRAMES][3];
+static VkBuffer rt_interp_bound[RT_SKIN_FRAMES][5];
+static VkDevice rt_skin_bound_device;
+static VkDevice rt_interp_bound_device;
+
 /* the skinning's pipeline, set layout, pool and sets (FALSE: none: no
 skinned object is traced) */
 int rt_skin_pipeline_make(void)
@@ -601,6 +609,11 @@ int rt_skin_pipeline_make(void)
 	allocate.descriptorSetCount = RT_SKIN_FRAMES;
 	allocate.pSetLayouts = layouts;
 	made = rt.allocate_sets(rt.device, &allocate, rt.skin_sets) == VK_SUCCESS;
+	if (made)
+	{
+		memset(rt_skin_bound, 0, sizeof(rt_skin_bound));
+		rt_skin_bound_device = rt.device;
+	}
 done:
 	if (shader_module)
 		rt.destroy_module(rt.device, shader_module, NULL);
@@ -691,6 +704,11 @@ int rt_bone_interp_pipeline_make(void)
 	allocate.descriptorSetCount = RT_SKIN_FRAMES;
 	allocate.pSetLayouts = layouts;
 	made = rt.allocate_sets(rt.device, &allocate, rt.interp_sets) == VK_SUCCESS;
+	if (made)
+	{
+		memset(rt_interp_bound, 0, sizeof(rt_interp_bound));
+		rt_interp_bound_device = rt.device;
+	}
 done:
 	if (!made)
 	{
@@ -892,10 +910,18 @@ MODE_BUILD_KHR in place) */
 VkBuildAccelerationStructureFlagsKHR rt_blas_data_access_flag(void)
 {
 #ifdef VK_KHR_ray_tracing_position_fetch
-	struct xgpu_vulkan_capabilities caps;
+	static VkDevice cached_device;
+	static VkBuildAccelerationStructureFlagsKHR cached_flag;
 
-	xgpu_vulkan_capabilities(&caps);
-	return caps.ray_tracing_position_fetch ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DATA_ACCESS_BIT_KHR : 0;
+	if (cached_device != rt.device)
+	{
+		struct xgpu_vulkan_capabilities caps;
+
+		xgpu_vulkan_capabilities(&caps);
+		cached_flag = caps.ray_tracing_position_fetch ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DATA_ACCESS_BIT_KHR : 0;
+		cached_device = rt.device;
+	}
+	return cached_flag;
 #else
 	return 0;
 #endif
@@ -998,10 +1024,18 @@ static int rt_skinning_same(const float a[][3][4], const float b[][3][4], uint32
 
 VkPipelineStageFlags rt_ser_stage_bit(void)
 {
-	struct xgpu_vulkan_capabilities caps;
+	static VkDevice cached_device;
+	static VkPipelineStageFlags cached_stage;
 
-	xgpu_vulkan_capabilities(&caps);
-	return caps.ray_tracing_ser ? VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR : 0u;
+	if (cached_device != rt.device)
+	{
+		struct xgpu_vulkan_capabilities caps;
+
+		xgpu_vulkan_capabilities(&caps);
+		cached_stage = caps.ray_tracing_ser ? VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR : 0u;
+		cached_device = rt.device;
+	}
+	return cached_stage;
 }
 
 void rt_skin(VkCommandBuffer commands)
@@ -1586,25 +1620,36 @@ void rt_skin(VkCommandBuffer commands)
 	directly into skin_frames[frame_slot] for all GPU-interpolated jobs. */
 	if (interp_count > 0)
 	{
-		VkDescriptorBufferInfo ibufs[5];
-		VkWriteDescriptorSet iwrite;
+		if (rt_interp_bound_device != rt.device ||
+			rt_interp_bound[frame_slot][0] != rt.interp_jobs[frame_slot].buffer ||
+			rt_interp_bound[frame_slot][1] != rt.inv_binds.buffer ||
+			rt_interp_bound[frame_slot][2] != rt.keyframes.buffer ||
+			rt_interp_bound[frame_slot][3] != rt.skin_frames[frame_slot].buffer ||
+			rt_interp_bound[frame_slot][4] != rt.interp_roots[frame_slot].buffer)
+		{
+			VkDescriptorBufferInfo ibufs[5];
+			VkWriteDescriptorSet iwrite;
 
-		memset(ibufs, 0, sizeof(ibufs));
-		ibufs[0].buffer = rt.interp_jobs[frame_slot].buffer;
-		ibufs[1].buffer = rt.inv_binds.buffer;
-		ibufs[2].buffer = rt.keyframes.buffer;
-		ibufs[3].buffer = rt.skin_frames[frame_slot].buffer;
-		ibufs[4].buffer = rt.interp_roots[frame_slot].buffer;
-		for (index = 0; index < 5u; index++)
-			ibufs[index].range = VK_WHOLE_SIZE;
-		memset(&iwrite, 0, sizeof(iwrite));
-		iwrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-		iwrite.dstSet = rt.interp_sets[frame_slot];
-		iwrite.dstBinding = 0;
-		iwrite.descriptorCount = 5;
-		iwrite.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-		iwrite.pBufferInfo = ibufs;
-		rt.update_sets(rt.device, 1, &iwrite, 0, NULL);
+			memset(ibufs, 0, sizeof(ibufs));
+			ibufs[0].buffer = rt.interp_jobs[frame_slot].buffer;
+			ibufs[1].buffer = rt.inv_binds.buffer;
+			ibufs[2].buffer = rt.keyframes.buffer;
+			ibufs[3].buffer = rt.skin_frames[frame_slot].buffer;
+			ibufs[4].buffer = rt.interp_roots[frame_slot].buffer;
+			for (index = 0; index < 5u; index++)
+				ibufs[index].range = VK_WHOLE_SIZE;
+			memset(&iwrite, 0, sizeof(iwrite));
+			iwrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+			iwrite.dstSet = rt.interp_sets[frame_slot];
+			iwrite.dstBinding = 0;
+			iwrite.descriptorCount = 5;
+			iwrite.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+			iwrite.pBufferInfo = ibufs;
+			rt.update_sets(rt.device, 1, &iwrite, 0, NULL);
+			rt_interp_bound_device = rt.device;
+			for (index = 0; index < 5u; index++)
+				rt_interp_bound[frame_slot][index] = ibufs[index].buffer;
+		}
 		rt.bind_pipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, rt.interp_pipeline);
 		rt.bind_sets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, rt.interp_pipeline_layout, 0, 1,
 			&rt.interp_sets[frame_slot], 0, NULL);
@@ -1618,6 +1663,10 @@ void rt_skin(VkCommandBuffer commands)
 			0, 1, &barrier, 0, NULL, 0, NULL);
 	}
 	/* Pass 2: Unified GPU vertex skinning (xgpu_spirv_rt_skin) into rt.outs[parity]. */
+	if (rt_skin_bound_device != rt.device ||
+		rt_skin_bound[frame_slot][0] != rt.rests.buffer ||
+		rt_skin_bound[frame_slot][1] != rt.skin_frames[frame_slot].buffer ||
+		rt_skin_bound[frame_slot][2] != rt.outs[parity].buffer)
 	{
 		VkDescriptorBufferInfo buffers[3];
 		VkWriteDescriptorSet write;
@@ -1636,6 +1685,9 @@ void rt_skin(VkCommandBuffer commands)
 		write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 		write.pBufferInfo = buffers;
 		rt.update_sets(rt.device, 1, &write, 0, NULL);
+		rt_skin_bound_device = rt.device;
+		for (index = 0; index < 3; index++)
+			rt_skin_bound[frame_slot][index] = buffers[index].buffer;
 	}
 	rt.bind_pipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, rt.skin_pipeline);
 	rt.bind_sets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, rt.skin_pipeline_layout, 0, 1, &rt.skin_sets[frame_slot], 0,

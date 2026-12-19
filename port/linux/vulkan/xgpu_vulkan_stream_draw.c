@@ -271,11 +271,47 @@ void vkstream_fog_screen_give(void)
 }
 
 
+/* Inline zero-copy twin predicate matching xgpu_stream_world_ao_twin() without
+ * copying the ~500-byte struct xgpu_stream_pipeline_define on every draw call. */
+static inline int draw_has_world_ao_twin(const struct xgpu_stream_pipeline_define *definition)
+{
+	uint8_t occlusion = definition->pixel_program.ambient_occlusion;
+
+	if (occlusion & 0x80u)
+		return 0;
+	if ((occlusion & XGPU_STREAM_WORLD_AO_SAMPLED) == XGPU_STREAM_WORLD_AO_SAMPLED)
+		return 1;
+	if (occlusion || !definition->key.depth_test || !definition->key.depth_write || definition->key.blend ||
+		!definition->key.color_mask || definition->key.pixel.source_blend ||
+		(definition->key.depth_function != XGPU_STREAM_COMPARE_LESS &&
+		definition->key.depth_function != XGPU_STREAM_COMPARE_LESS_EQUAL))
+		return 0;
+	return 1;
+}
+
+static inline int draw_material_model_drawn(const struct xgpu_stream_pipeline_define *definition)
+{
+	uint32_t index;
+	int kind;
+
+	if (!definition || !MATERIAL_TAGGED())
+		return 0;
+	kind = MATERIAL_KIND();
+	if (kind != MATERIAL_KIND_MODEL && kind != MATERIAL_KIND_FIRST_PERSON)
+		return 0;
+	if (vkstream_material_blended(definition))
+		return 0;
+	index = (uint32_t)(vkstream_s->uniforms.material[0] + 0.5f);
+	if ((xgpu_vulkan_rt_material_class(index - 1u) & XGPU_WORLD_RT_EVAL_CLASS_MASK) != XGPU_WORLD_RT_EVAL_CLASS_MODEL)
+		return 0;
+	return draw_has_world_ao_twin(definition);
+}
+
 /* (M3) a model's draw the compose lit, in a view composed: drawn without
 its colour (masking) */
 static int compose_model(void)
 {
-	return vkstream_material->owned && vkstream_material->replaces && vkstream_material_model_drawn(vkstream_s->definition);
+	return vkstream_material->owned && vkstream_material->replaces && draw_material_model_drawn(vkstream_s->definition);
 }
 
 /* (the pre-pass: its next model draw's material draw drawn or not, as
@@ -662,7 +698,7 @@ static void draw_input(const struct draw_input *input)
 				}
 				if (kind == MATERIAL_KIND_STRUCTURE)
 					return;
-				if (vkstream_material_model_drawn(vkstream_s->definition))
+				if (draw_material_model_drawn(vkstream_s->definition))
 				{
 					model_drawn_note(3);
 					if (vkstream_prepass.direct_depth)
@@ -679,7 +715,7 @@ static void draw_input(const struct draw_input *input)
 				}
 			}
 			else if (kind == MATERIAL_KIND_FIRST_PERSON && xgpu_vulkan_lt2_primary_mode() == 2 &&
-				vkstream_material_model_drawn(vkstream_s->definition))
+				draw_material_model_drawn(vkstream_s->definition))
 			{
 				if (!vkstream_prepass.fp_camera_captured && vkstream_draw_depth_line(vkstream_s->first_person_line))
 				{
@@ -720,9 +756,9 @@ static void draw_input(const struct draw_input *input)
 			int kind = MATERIAL_KIND();
 
 			if (kind == MATERIAL_KIND_STRUCTURE || kind == MATERIAL_KIND_LIGHTMAP ||
-				(kind == MATERIAL_KIND_MODEL && vkstream_material_model_drawn(vkstream_s->definition)) ||
+				(kind == MATERIAL_KIND_MODEL && draw_material_model_drawn(vkstream_s->definition)) ||
 				(kind == MATERIAL_KIND_FIRST_PERSON && xgpu_vulkan_lt2_primary_mode() == 2 &&
-					vkstream_material_model_drawn(vkstream_s->definition)))
+					draw_material_model_drawn(vkstream_s->definition)))
 			{
 				if (kind == MATERIAL_KIND_MODEL || kind == MATERIAL_KIND_FIRST_PERSON)
 					model_drawn_note(3);
@@ -747,7 +783,7 @@ static void draw_input(const struct draw_input *input)
 			model_drawn_note(vkstream_material->recorded);
 			if (vkstream_prepass.direct_depth)
 			{
-				int can_skip = vkstream_material_model_drawn(vkstream_s->definition) &&
+				int can_skip = draw_material_model_drawn(vkstream_s->definition) &&
 					(vkstream_material->recorded & 1) &&
 					!vkstream_debug_switch("HALO_LT_MASKING_DRAWN", &vkstream_material->masking_drawn) &&
 					(MATERIAL_KIND() == MATERIAL_KIND_MODEL || vkstream_skip_fp_motion_replay()) &&
@@ -1164,7 +1200,7 @@ static int glass_own_forward_is_noop(const struct xgpu_stream_pipeline_define *d
 view has no such result, its original cube supplies the reflection. Returns 1
 when glass's own reflection was already composited in place and the caller's
 forward additive draw is a mathematical no-op. */
-static int glass_trace(const struct draw_input *input)
+static int glass_trace(const struct draw_input *input, int is_glass)
 {
 	struct stream_target *color_target, *depth;
 	struct xgpu_vulkan_image *color;
@@ -1174,7 +1210,7 @@ static int glass_trace(const struct draw_input *input)
 	uint32_t kind;
 	int axis, own_glass_done = 0;
 
-	if (!glass_draw())
+	if (!is_glass)
 		return 0;
 	if (vkstream_s->preparing)
 	{
@@ -2019,7 +2055,7 @@ static int glass_batch_can_append(uint32_t kind, struct xgpu_vulkan_image *color
 	return 1;
 }
 
-static int glass_batch_enqueue(const struct draw_input *input)
+static int glass_batch_enqueue(const struct draw_input *input, int is_glass)
 {
 	struct stream_target *depth;
 	struct xgpu_vulkan_image *color;
@@ -2030,7 +2066,7 @@ static int glass_batch_enqueue(const struct draw_input *input)
 	uint32_t kind, saved_arena, s;
 	int axis;
 
-	if (!glass_batch_enabled() || vkstream_s->preparing || !glass_draw() ||
+	if (!glass_batch_enabled() || vkstream_s->preparing || !is_glass ||
 		!vkstream_s->pipeline_id || vkstream_s->pipeline_id >= XGPU_STREAM_PIPELINES || !vkstream_s->definition || !input->count)
 		return 0;
 	key = &vkstream_s->definition->key;
@@ -2155,7 +2191,7 @@ static int glass_batch_enqueue(const struct draw_input *input)
 			if (glass_batch.count)
 			{
 				vkstream_glass_batch_flush();
-				return glass_batch_enqueue(input);
+				return glass_batch_enqueue(input, is_glass);
 			}
 			return 0;
 		}
@@ -2175,7 +2211,7 @@ static int glass_batch_enqueue(const struct draw_input *input)
 				if (glass_batch.count)
 				{
 					vkstream_glass_batch_flush();
-					return glass_batch_enqueue(input);
+					return glass_batch_enqueue(input, is_glass);
 				}
 				return 0;
 			}
@@ -2228,7 +2264,7 @@ otherwise flushes glass_batch after every single pane):
   returns 1: post-reflection blended draw (Diffuse/detail/alpha/additive), queued into
              glass_batch with is_glass=0 so Phase 3 replays it in exact order after Phase 2;
   returns 0: not interleave-safe (caller flushes glass_batch first). */
-static int glass_batch_interleave(const struct draw_input *input)
+static int glass_batch_interleave(const struct draw_input *input, int is_glass)
 {
 	const struct xgpu_stream_pipeline_key *key;
 	struct glass_batch_entry *entry;
@@ -2242,7 +2278,7 @@ static int glass_batch_interleave(const struct draw_input *input)
 		(glass_batch.kind != XGPU_RT_REFLECTION_GLASS &&
 			!(pt_native && glass_batch.kind == XGPU_RT_REFLECTION_MODEL) &&
 			!(vkstream_pt_collapse_d3d8() && glass_batch.kind == XGPU_RT_REFLECTION_WATER)) ||
-		vkstream_s->preparing || glass_draw() || !vkstream_s->pipeline_id ||
+		vkstream_s->preparing || is_glass || !vkstream_s->pipeline_id ||
 		vkstream_s->pipeline_id >= XGPU_STREAM_PIPELINES || !vkstream_s->definition || !input->count)
 		return 0;
 	if (glass_batch.color_id != vkstream_s->color || glass_batch.depth_id != vkstream_s->depth ||
@@ -5029,7 +5065,7 @@ static void draw_walk(const struct draw_input *input)
 	{
 		if (!compose_prepare(input))
 		{
-			int interleave;
+			int interleave, is_glass;
 
 			if (pt_camo_cache_blit_take(input))
 				return;
@@ -5043,9 +5079,10 @@ static void draw_walk(const struct draw_input *input)
 			if (pt_camo_batch.count)
 				pt_camo_batch_flush();
 
-			if (glass_batch_enqueue(input))
+			is_glass = glass_draw();
+			if (glass_batch_enqueue(input, is_glass))
 				return;
-			interleave = glass_batch_interleave(input);
+			interleave = glass_batch_interleave(input, is_glass);
 			if (interleave == 1)
 				return;
 			if (interleave == 2)
@@ -5062,7 +5099,7 @@ static void draw_walk(const struct draw_input *input)
 				return;
 			else if (hud_batch.count)
 				vkstream_hud_batch_flush();
-			if (!glass_trace(input) && !water_bump_try_draw(input))
+			if (!glass_trace(input, is_glass) && !water_bump_try_draw(input))
 			{
 				if (vkstream_pt_collapse_d3d8() && vkstream_post_3d_view && xgpu_vulkan_pt_on() &&
 					vkstream_sky.category == HUD_CATEGORY && !vkstream_s->pt_linear_3d &&
@@ -5131,6 +5168,111 @@ static void draw_walk(const struct draw_input *input)
 	vkstream_s->pipeline = pipeline;
 }
 
+/* Fast-reject Mode 2 PT skipped opaque draws BEFORE building draw_input,
+ * looking up segment/index buffers, or touching batch flushes. Preserves
+ * exact prepass/walk side effects (effects_drawn, model_drawn_note,
+ * models_walked, replay_needed). */
+static int draw_pt_fast_skip(void)
+{
+	if (vkstream_s->preparing || vkstream_sky.category == SKY_LIGHT_CATEGORY ||
+		vkstream_sky.category == SKY_CATEGORY)
+		return 0;
+	if (vkstream_prepass.active)
+	{
+		int kind;
+
+		if (!vkstream_prepass.world_camera_captured || !vkstream_prepass.drawn_set ||
+			glass_batch.count || pt_camo_batch.count || vkstream_decal->run ||
+			!MATERIAL_TAGGED() || !vkstream_pt_primary_active())
+			return 0;
+		kind = MATERIAL_KIND();
+		if (kind == MATERIAL_KIND_STRUCTURE)
+		{
+			(void)xgpu_vulkan_lt2_effects_drawn(&vkstream_s->stages[0].stage);
+			return 1;
+		}
+		if (kind == MATERIAL_KIND_LIGHTMAP)
+		{
+			if (xgpu_vulkan_lt2_effects_drawn(&vkstream_s->stages[0].stage))
+				return 1;
+			if (vkstream_prepass.direct_depth && !compose_pass())
+				vkstream_prepass.replay_needed++;
+			return 1;
+		}
+		if (kind == MATERIAL_KIND_MODEL && draw_material_model_drawn(vkstream_s->definition))
+		{
+			if (xgpu_vulkan_lt2_effects_drawn(&vkstream_s->stages[0].stage))
+				return 1;
+			model_drawn_note(3);
+			if (vkstream_prepass.direct_depth)
+			{
+				int can_skip = !vkstream_debug_switch("HALO_LT_MASKING_DRAWN", &vkstream_material->masking_drawn) &&
+					(!vkstream_motion.on || (vkstream_skip_model_motion_replay() &&
+						vkstream_material->prepass_motion_ready == vkstream_motion.on &&
+						vkstream_motion_resolve_lt2_shader() != VK_NULL_HANDLE));
+
+				if (!can_skip)
+					vkstream_prepass.replay_needed++;
+			}
+			return 1;
+		}
+		if (kind == MATERIAL_KIND_FIRST_PERSON && vkstream_prepass.fp_camera_captured &&
+			!vkstream_prepass.fp_d3d8_drawn && xgpu_vulkan_lt2_primary_mode() == 2 &&
+			draw_material_model_drawn(vkstream_s->definition))
+		{
+			if (xgpu_vulkan_lt2_effects_drawn(&vkstream_s->stages[0].stage))
+				return 1;
+			model_drawn_note(3);
+			if (vkstream_prepass.direct_depth)
+			{
+				int can_skip = !vkstream_debug_switch("HALO_LT_MASKING_DRAWN", &vkstream_material->masking_drawn) &&
+					vkstream_skip_fp_motion_replay() &&
+					(!vkstream_motion.on || (vkstream_skip_model_motion_replay() &&
+						vkstream_material->prepass_motion_ready == vkstream_motion.on &&
+						vkstream_motion_resolve_lt2_shader() != VK_NULL_HANDLE));
+
+				if (!can_skip)
+					vkstream_prepass.replay_needed++;
+			}
+			return 1;
+		}
+		return 0;
+	}
+	if (!vkstream_material->owned || vkstream_decal->pending ||
+		glass_batch.count || pt_camo_batch.count || vkstream_decal->run)
+		return 0;
+	/* Compose-skipped BSP structure passes (lightmap, diffuse, dynamic lights, specular, reflections) */
+	if (compose_pass())
+	{
+		int is_model = MATERIAL_TAGGED() &&
+			(MATERIAL_KIND() == MATERIAL_KIND_MODEL || MATERIAL_KIND() == MATERIAL_KIND_FIRST_PERSON);
+
+		if (!is_model)
+		{
+			(void)xgpu_vulkan_lt2_effects_drawn(&vkstream_s->stages[0].stage);
+			return 1;
+		}
+		return 0;
+	}
+	/* Walk-pass opaque model masking draws skipped by Mode 2 PT VisBuf */
+	if (vkstream_material->replaces && vkstream_material->walk_depth &&
+		MATERIAL_TAGGED() &&
+		(MATERIAL_KIND() == MATERIAL_KIND_MODEL || MATERIAL_KIND() == MATERIAL_KIND_FIRST_PERSON) &&
+		draw_material_model_drawn(vkstream_s->definition))
+	{
+		const struct xgpu_stream_pipeline_define *def = vkstream_s->definition;
+
+		if (!fog_pass(def) && !fog_screen_ramp_draw(def) && !fog_screen_layers_draw(def) &&
+			(vkstream_material->pt_wait_lattice || masking_left_out(vkstream_material->models_walked)))
+		{
+			if (!xgpu_vulkan_lt2_effects_drawn(&vkstream_s->stages[0].stage))
+				vkstream_material->models_walked++;
+			return 1;
+		}
+	}
+	return 0;
+}
+
 /* the draws of set_vertices's input */
 static void input_streams(struct draw_input *input, uint32_t primitive, uint32_t count)
 {
@@ -5150,6 +5292,8 @@ void vkstream_draw(void *context, const struct xgpu_stream_draw *record)
 	struct draw_input input;
 
 	(void)context;
+	if (draw_pt_fast_skip())
+		return;
 	input_streams(&input, record->primitive, record->count);
 	draw_input(&input);
 }
@@ -5159,6 +5303,10 @@ void vkstream_draw_indices(void *context, const struct xgpu_stream_draw_indices 
 	struct draw_input input;
 
 	(void)context;
+	if (!record->indices)
+		return;
+	if (draw_pt_fast_skip())
+		return;
 	input_streams(&input, record->primitive, record->count);
 	input.indices = host_pointer(record->indices);
 	if (!input.indices)
@@ -5171,6 +5319,10 @@ void vkstream_draw_indexed(void *context, const struct xgpu_stream_draw_indexed 
 	struct draw_input input;
 
 	(void)context;
+	if (record->segment < 0 && !record->indices)
+		return;
+	if (draw_pt_fast_skip())
+		return;
 	input_streams(&input, record->primitive, record->count);
 	if (record->segment >= 0)
 	{

@@ -773,14 +773,14 @@ static int swapchain_make(void)
 	if ((vk.present_mode == VK_PRESENT_MODE_MAILBOX_KHR || vk.present_mode == VK_PRESENT_MODE_IMMEDIATE_KHR) &&
 		info.minImageCount < 4)
 		info.minImageCount = 4;
-	/* (display.frame_generation: one more, the drawn frame's, held for the
-	presenting thread while the next frame's generated one is acquired) */
+	/* (display.frame_generation: request at least 6 swapchain images so WSI
+	scanout/compositor (1-2), the sleeping drawn frame (1), and the next
+	frame's generated + drawn pair (2) never starve vkAcquireNextImageKHR) */
 	vk.framegen_images = xgpu_vulkan_framegen_active();
 	if (vk.framegen_images)
 	{
-		if (info.minImageCount < 4)
-			info.minImageCount = 4;
-		info.minImageCount++;
+		if (info.minImageCount < 6)
+			info.minImageCount = 6;
 	}
 	if (capabilities.maxImageCount && info.minImageCount > capabilities.maxImageCount)
 		info.minImageCount = capabilities.maxImageCount;
@@ -1423,6 +1423,23 @@ XGPU_VK_HIDDEN uint64_t present(struct xgpu_vulkan_image *image, int frame, int 
 	if (__atomic_load_n(&vk.window_hidden, __ATOMIC_ACQUIRE) || (!vk.surface && !surface_remake()))
 		return 0;
 	window_changes();
+	/* Non-blocking check for swapchain errors reported by the framegen
+	presenting thread so async PRESENT_LATER frames still recreate cleanly. */
+	if (vk.swapchain)
+	{
+		VkResult fg_result = xgpu_vulkan_framegen_poll_result();
+
+		if (fg_result == VK_ERROR_SURFACE_LOST_KHR)
+		{
+			surface_lost("vkQueuePresentKHR");
+			return 0;
+		}
+		else if (fg_result == VK_ERROR_OUT_OF_DATE_KHR ||
+			(fg_result == VK_SUBOPTIMAL_KHR && swapchain_changed()))
+			vk.swapchain_stale = 1;
+		else if (fg_result != VK_SUCCESS && fg_result != VK_SUBOPTIMAL_KHR)
+			check(fg_result, "vkQueuePresentKHR");
+	}
 	/* (display.output_depth: a 16-bit frame wants a 10-bit swapchain, an
 	8-bit one the 8 bits it had; made again as that changes) */
 	if (image && !encoded && (image->description.format == XGPU_VULKAN_FORMAT_RGBA16) != vk.deep_wanted)
@@ -1484,8 +1501,16 @@ XGPU_VK_HIDDEN uint64_t present(struct xgpu_vulkan_image *image, int frame, int 
 	 * overrides: 1 always split, 0 never split). */
 	{
 		static int split_env = -2;
-		int split_acquire;
+		int split_acquire, flushed = 0;
+		uint32_t max_pending = vk.swapchain_image_count >= 6 ? 3u : vk.swapchain_image_count >= 5 ? 2u : 1u;
+		uint64_t game_reflex_id = 0;
 
+		if (frame || (how & (PRESENT_GENERATED | PRESENT_LATER)))
+		{
+			game_reflex_id = (uint64_t)host_render_stream_frame_playing();
+			if (!game_reflex_id)
+				game_reflex_id = vk.frame + 1ull;
+		}
 		if (split_env < -1)
 		{
 			const char *asked = getenv("HALO_VULKAN_SPLIT_ACQUIRE");
@@ -1493,65 +1518,101 @@ XGPU_VK_HIDDEN uint64_t present(struct xgpu_vulkan_image *image, int frame, int 
 			split_env = !asked || !*asked ? -1 : atoi(asked) > 0 ? 1 : 0;
 		}
 		split_acquire = split_env >= 0 ? split_env : (fifo || vk.swapchain_image_count < 4);
-		if (split_acquire && vk.recording)
+		if (later && xgpu_vulkan_framegen_pending() >= max_pending)
 		{
-			uint64_t reflex_id = (uint64_t)host_render_stream_frame_playing();
-
-			if (!reflex_id)
-				reflex_id = vk.frame + 1ull;
-			vk.reflex_frame_id = reflex_id;
-			vk.reflex_submit_oob = (how & PRESENT_GENERATED) != 0;
-			submit(VK_NULL_HANDLE, VK_NULL_HANDLE);
+			/* Bound unpresented swapchain images held by the presenting thread so
+			WSI always keeps spare images; flush recorded GPU work first so the GPU
+			never stalls while waiting for one pending present to finish. */
+			if (vk.recording)
+			{
+				vk.reflex_frame_id = game_reflex_id;
+				vk.reflex_submit_oob = 0;
+				submit(VK_NULL_HANDLE, VK_NULL_HANDLE);
+				flushed = 1;
+			}
+			xgpu_vulkan_framegen_wait_below(max_pending);
+		}
+		if ((split_acquire || flushed) && vk.recording)
+		{
+			vk.reflex_frame_id = game_reflex_id;
 			vk.reflex_submit_oob = 0;
-			/* (the slot's semaphore free: the recording begun, which waits for the
-			slot's last submission) */
-			if (trace)
-				host_load_trace("vulkan.present.slot.begin", "");
-			commands = main_commands();
-			if (trace)
-				host_load_trace("vulkan.present.slot.end", "");
+			submit(VK_NULL_HANDLE, VK_NULL_HANDLE);
+			flushed = 1;
+		}
+		/* (the slot's semaphore free: the recording begun, which waits for the
+		slot's last submission) */
+		if (trace)
+			host_load_trace("vulkan.present.slot.begin", "");
+		commands = main_commands();
+		if (trace)
+			host_load_trace("vulkan.present.slot.end", "");
+		if (flushed)
 			barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
 				VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
 				VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
-		}
-		else
+		acquired = vk.acquired[vk.serial % SLOTS];
+		if (trace)
+			host_load_trace("vulkan.acquire.begin", "");
+		/* (in parts, never for good: a swapchain that gives no image for
+		seconds is noted, and display.low_latency's thread stops waiting for its
+		presents, which might be what holds it, xgpu_vulkan_pacing_silence) */
+		if (fifo)
+			xgpu_vulkan_pacing_display_blocking(1);
 		{
-			/* (the slot's semaphore free: the recording begun, which waits for the
-			slot's last submission) */
-			if (trace)
-				host_load_trace("vulkan.present.slot.begin", "");
-			commands = main_commands();
-			if (trace)
-				host_load_trace("vulkan.present.slot.end", "");
-		}
-	}
-	acquired = vk.acquired[vk.serial % SLOTS];
-	if (trace)
-		host_load_trace("vulkan.acquire.begin", "");
-	/* (in parts, never for good: a swapchain that gives no image for
-	seconds is noted, and display.low_latency's thread stops waiting for its
-	presents, which might be what holds it, xgpu_vulkan_pacing_silence) */
-	if (fifo)
-		xgpu_vulkan_pacing_display_blocking(1);
-	{
-		uint64_t waited = 0;
+			uint64_t waited = 0;
+			int stall_logged = 0;
+			double acquire_start = 0.0;
 
-		for (;;)
-		{
-			/* (each part one at a time with the presenting thread's present,
-			which may be what frees an image) */
-			xgpu_vulkan_framegen_queue_lock();
-			result = xgpu_vulkan_pacing_acquire(vkAcquireNextImageKHR, vk.device, vk.swapchain, ACQUIRE_PART_NS,
-				acquired, &index);
-			xgpu_vulkan_framegen_queue_unlock();
-			if (result != VK_TIMEOUT && result != VK_NOT_READY)
-				break;
-			waited += ACQUIRE_PART_NS;
-			if (waited == ACQUIRE_STALL_NS)
+			for (;;)
 			{
-				host_logf(HOST_LOG_WARN, "vulkan: the swapchain has given no image for %llu ms",
-					(unsigned long long)(waited / 1000000ull));
-				xgpu_vulkan_pacing_silence();
+				int fg_pending = xgpu_vulkan_framegen_pending() > 0;
+				uint64_t part = fg_pending ? 0ull : ACQUIRE_PART_NS;
+
+				/* Never hold framegen.queue across a 100 ms blocking acquire while
+				the presenting thread has a pending present that may need the lock
+				to present and free a swapchain image. */
+				xgpu_vulkan_framegen_queue_lock();
+				result = xgpu_vulkan_pacing_acquire(vkAcquireNextImageKHR, vk.device, vk.swapchain, part,
+					acquired, &index);
+				xgpu_vulkan_framegen_queue_unlock();
+				if (result != VK_TIMEOUT && result != VK_NOT_READY)
+					break;
+				if (fg_pending)
+				{
+					if (!flushed && vk.recording)
+					{
+						vk.reflex_frame_id = game_reflex_id;
+						vk.reflex_submit_oob = 0;
+						submit(VK_NULL_HANDLE, VK_NULL_HANDLE);
+						flushed = 1;
+						commands = main_commands();
+						barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_WRITE_BIT,
+							VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+							VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
+						acquired = vk.acquired[vk.serial % SLOTS];
+					}
+					if (acquire_start == 0.0)
+						acquire_start = seconds_now();
+					xgpu_vulkan_framegen_wait_progress(1000000ull);
+					if (!stall_logged && (seconds_now() - acquire_start) * 1e9 >= (double)ACQUIRE_STALL_NS)
+					{
+						stall_logged = 1;
+						host_logf(HOST_LOG_WARN, "vulkan: the swapchain has given no image for %llu ms",
+							(unsigned long long)(ACQUIRE_STALL_NS / 1000000ull));
+						xgpu_vulkan_pacing_silence();
+					}
+				}
+				else
+				{
+					waited += ACQUIRE_PART_NS;
+					if (!stall_logged && waited >= ACQUIRE_STALL_NS)
+					{
+						stall_logged = 1;
+						host_logf(HOST_LOG_WARN, "vulkan: the swapchain has given no image for %llu ms",
+							(unsigned long long)(waited / 1000000ull));
+						xgpu_vulkan_pacing_silence();
+					}
+				}
 			}
 		}
 	}
@@ -1672,14 +1733,21 @@ XGPU_VK_HIDDEN uint64_t present(struct xgpu_vulkan_image *image, int frame, int 
 		vk.gpu_time_present = 0;
 		gpu_time_end_into(main_commands());
 	}
+	if (frame || (how & (PRESENT_GENERATED | PRESENT_LATER)))
 	{
 		uint64_t reflex_id = (uint64_t)host_render_stream_frame_playing();
 
 		if (!reflex_id)
 			reflex_id = vk.frame + 1ull;
 		vk.reflex_frame_id = reflex_id;
-		vk.reflex_submit_oob = (how & PRESENT_GENERATED) != 0;
 	}
+	else
+		vk.reflex_frame_id = 0;
+	/* Both the generated present submission (which carries the frame's real
+	3D/PT/DLSS-RR/DLSS-G work) and the immediate drawn blit belong to the real
+	frame's RENDERSUBMIT span; out-of-band marking applies to the generated
+	vkQueuePresentKHR itself. */
+	vk.reflex_submit_oob = 0;
 	if (trace)
 		host_load_trace("vulkan.present.submit.begin", "");
 	serial = submit(acquired, vk.presentable[index]);
@@ -1695,12 +1763,15 @@ XGPU_VK_HIDDEN uint64_t present(struct xgpu_vulkan_image *image, int frame, int 
 	info.swapchainCount = 1;
 	info.pSwapchains = &vk.swapchain;
 	info.pImageIndices = &index;
-	/* (display.frame_generation: the drawn frame's present held for the
-	presenting thread, after the generated one's; every other present after
-	the thread's last) */
+	/* (display.frame_generation: generated + drawn presents queued in FIFO order
+	on the presenting thread without blocking the render thread; any non-FG
+	present drains the queue first to preserve presentation order) */
 	if (later)
 	{
-		xgpu_vulkan_framegen_present_later(vkQueuePresentKHR, vk.queue, &info, serial, vk.reflex_frame_id);
+		int fg_flags = ((how & PRESENT_GENERATED) ? XGPU_VULKAN_FRAMEGEN_PRESENT_GENERATED : 0) |
+			(fifo ? XGPU_VULKAN_FRAMEGEN_PRESENT_FIFO : 0);
+
+		xgpu_vulkan_framegen_present_later(vkQueuePresentKHR, vk.queue, &info, serial, vk.reflex_frame_id, fg_flags);
 		host_load_trace("vulkan.present.return", "result=held image=%d", image != NULL);
 		return serial;
 	}
@@ -2464,8 +2535,13 @@ static uint64_t frame_present(struct xgpu_vulkan_image *image)
 	if (!generated)
 		return present(image, 1, 0);
 	/* (an HDR frame's: both encoded already, the generated one from the
-	encoded frames) */
-	serial = present(generated, 1, PRESENT_GENERATED | (drawn != image ? PRESENT_ENCODED : 0));
+	encoded frames. Queue both generated and drawn presents asynchronously onto
+	the presenting thread whenever software display pacing is not counting frames
+	synchronously on the render thread, so the render thread never stalls for
+	half a frame interval waiting on the previous drawn present.) */
+	serial = present(generated, 1, PRESENT_GENERATED |
+		(!xgpu_vulkan_pacing_active() ? PRESENT_LATER : 0) |
+		(drawn != image ? PRESENT_ENCODED : 0));
 	if (!serial)
 		return 0;
 	xgpu_vulkan_framegen_generated(serial);
@@ -2529,6 +2605,8 @@ void xgpu_vulkan_frame_end(struct xgpu_vulkan_image *image, int present_window)
 	}
 	vk.gpu_time_present = 0;
 	vk.frame_ending = 0;
+	vk.reflex_frame_id = 0;
+	vk.reflex_submit_oob = 0;
 	draw_times_serial(serial);
 	/* (after the present: its submission plays the frame's last passes) */
 	pass_times_frame_end();

@@ -502,6 +502,249 @@ vec3 glass_traced_committed_normal(rayQueryEXT q, vec3 d)
     return n;
 }
 
+// Confidence-weighted, zero-jitter, slope-aware 2x2 tangent-plane bilinear SHaRC lookup for
+// undenoised post-RR Hardware SER glass reflections (mirrors lt2_reflect_bsp_sharc.glsl).
+bool glass_ser_sharc_probe_cell_n(ivec3 grid, uint norm_bin, uint ulod, uint min_samples,
+    uint max_age_static, out vec3 rad, out uint out_n)
+{
+    rad = vec3(0.0);
+    out_n = 0u;
+    ivec3 gc = clamp(grid, ivec3(-131072), ivec3(131071));
+    uint ux = uint(gc.x) & 0x3FFFFu;
+    uint uy = uint(gc.y) & 0x3FFFFu;
+    uint uz = uint(gc.z) & 0x3FFFFu;
+    uint key_lo = 1u | (norm_bin << 1u) | (ulod << 4u) | (ux << 7u) | ((uy & 0x7Fu) << 25u);
+    uint key_hi = 1u | ((uy >> 7u) << 1u) | (uz << 12u);
+    uint base_idx = pcg4d(uvec4(key_lo, key_hi, 0x53484152u, 0x43414348u)).x & SHARC_BUCKET_MASK;
+    for (uint probe = 0u; probe < SHARC_PROBE_LIMIT; ++probe)
+    {
+        uint bucket = (base_idx + probe) & SHARC_BUCKET_MASK;
+        uint at = bucket * SHARC_WORDS_PER_BUCKET;
+        if (lt2_buffers[SHARC_BUF].words[at + 0u] != key_lo)
+            continue;
+        if (lt2_buffers[SHARC_BUF].words[at + 1u] != key_hi)
+            continue;
+        uint resolved_bn = lt2_buffers[SHARC_BUF].words[at + 7u];
+        uint history_n = (resolved_bn >> 24u) & 0xFFu;
+        uint age = (resolved_bn >> 16u) & 0xFFu;
+        uint max_age = sharc_has_dynamic(resolved_bn) ? min(max_age_static, 32u) : max_age_static;
+        if (history_n < min_samples || age > max_age)
+            return false;
+        uint resolved_rg = lt2_buffers[SHARC_BUF].words[at + 6u];
+        rad = max(sharc_unpack_radiance(resolved_rg, resolved_bn), vec3(0.0));
+        out_n = history_n;
+        return true;
+    }
+    return false;
+}
+
+bool glass_ser_sharc_probe_cell_alt(ivec3 grid, uint norm_bin, bool has_alt, uint alt_bin,
+    uint ulod, uint min_samples, uint max_age_static, out vec3 rad, out uint out_n)
+{
+    if (glass_ser_sharc_probe_cell_n(grid, norm_bin, ulod, min_samples, max_age_static, rad, out_n))
+        return true;
+    if (has_alt && glass_ser_sharc_probe_cell_n(grid, alt_bin, ulod, min_samples, max_age_static, rad, out_n))
+        return true;
+    return false;
+}
+
+vec3 glass_ser_sharc_stabilize(ivec3 g0, int lod, uint norm_bin, bool has_alt, uint alt_bin,
+    uint max_age, vec3 c0, uint n0)
+{
+    if (n0 >= 12u || lod >= SHARC_MAX_LOD)
+        return c0;
+    vec3 cp;
+    uint np;
+    if (!glass_ser_sharc_probe_cell_alt(g0 >> 1, norm_bin, has_alt, alt_bin,
+            uint(lod + 1) & 0x7u, 4u, max_age, cp, np))
+        return c0;
+    if (np <= n0)
+        return c0;
+    if (n0 < 8u)
+    {
+        float p_lum = wf_luminance(cp);
+        float f_lum = wf_luminance(c0);
+        float cap = max(p_lum * 2.4, 0.22);
+        if (f_lum > cap)
+            c0 *= cap / f_lum;
+    }
+    return mix(cp, c0, smoothstep(2.0, 12.0, float(n0)));
+}
+
+bool glass_ser_sharc_bilinear(vec3 p, vec3 face, vec3 eye, out vec3 rad, out float cell_sz)
+{
+    rad = vec3(0.0);
+    cell_sz = SHARC_BASE_CELL;
+    if (any(isnan(p)) || any(isinf(p)) || any(isnan(eye)) || any(isinf(eye)))
+        return false;
+
+    const uint max_age = 96u;
+    float dist = length(p - eye);
+    float target_cell = max(SHARC_BASE_CELL, dist * SHARC_DIST_SCALE);
+    int lod = clamp(int(floor(log2(target_cell / SHARC_BASE_CELL))), 0, SHARC_MAX_LOD);
+    uint norm_bin = sharc_normal_bin(face);
+    uint alt_bin = norm_bin;
+    bool has_alt = sharc_alt_normal_bin(face, alt_bin);
+
+    float cell = SHARC_BASE_CELL * exp2(float(lod));
+    vec3 pf = p / cell;
+    ivec3 g0 = ivec3(floor(pf));
+    vec3 c0;
+    uint n0 = 0u;
+    bool hit = glass_ser_sharc_probe_cell_alt(g0, norm_bin, has_alt, alt_bin, uint(lod) & 0x7u, 2u, max_age, c0, n0);
+    if (!hit && lod < SHARC_MAX_LOD)
+    {
+        lod += 1;
+        cell *= 2.0;
+        pf = p / cell;
+        g0 = ivec3(floor(pf));
+        hit = glass_ser_sharc_probe_cell_alt(g0, norm_bin, has_alt, alt_bin, uint(lod) & 0x7u, 2u, max_age, c0, n0);
+    }
+    if (!hit && lod < SHARC_MAX_LOD)
+    {
+        lod += 1;
+        cell *= 2.0;
+        pf = p / cell;
+        g0 = ivec3(floor(pf));
+        hit = glass_ser_sharc_probe_cell_alt(g0, norm_bin, has_alt, alt_bin, uint(lod) & 0x7u, 2u, max_age, c0, n0);
+    }
+    if (!hit)
+        return false;
+
+    c0 = glass_ser_sharc_stabilize(g0, lod, norm_bin, has_alt, alt_bin, max_age, c0, n0);
+    cell_sz = cell;
+    uint ulod = uint(lod) & 0x7u;
+    vec3 f = pf - vec3(g0);
+
+    int su, sv;
+    float wu, wv, slope_u, slope_v, p_dom;
+    ivec3 du_vec, dv_vec, ddom_vec;
+    if (norm_bin <= 1u)
+    {
+        float inv_dom = 1.0 / (abs(face.x) > 1.0e-4 ? face.x : (norm_bin == 0u ? 1.0 : -1.0));
+        su = f.y >= 0.5 ? 1 : -1;
+        sv = f.z >= 0.5 ? 1 : -1;
+        wu = abs(f.y - 0.5);
+        wv = abs(f.z - 0.5);
+        slope_u = clamp(-face.y * inv_dom, -1.0, 1.0);
+        slope_v = clamp(-face.z * inv_dom, -1.0, 1.0);
+        du_vec = ivec3(0, su, 0);
+        dv_vec = ivec3(0, 0, sv);
+        ddom_vec = ivec3(1, 0, 0);
+        p_dom = pf.x;
+    }
+    else if (norm_bin <= 3u)
+    {
+        float inv_dom = 1.0 / (abs(face.y) > 1.0e-4 ? face.y : (norm_bin == 2u ? 1.0 : -1.0));
+        su = f.x >= 0.5 ? 1 : -1;
+        sv = f.z >= 0.5 ? 1 : -1;
+        wu = abs(f.x - 0.5);
+        wv = abs(f.z - 0.5);
+        slope_u = clamp(-face.x * inv_dom, -1.0, 1.0);
+        slope_v = clamp(-face.z * inv_dom, -1.0, 1.0);
+        du_vec = ivec3(su, 0, 0);
+        dv_vec = ivec3(0, 0, sv);
+        ddom_vec = ivec3(0, 1, 0);
+        p_dom = pf.y;
+    }
+    else
+    {
+        float inv_dom = 1.0 / (abs(face.z) > 1.0e-4 ? face.z : (norm_bin == 4u ? 1.0 : -1.0));
+        su = f.x >= 0.5 ? 1 : -1;
+        sv = f.y >= 0.5 ? 1 : -1;
+        wu = abs(f.x - 0.5);
+        wv = abs(f.y - 0.5);
+        slope_u = clamp(-face.x * inv_dom, -1.0, 1.0);
+        slope_v = clamp(-face.y * inv_dom, -1.0, 1.0);
+        du_vec = ivec3(su, 0, 0);
+        dv_vec = ivec3(0, sv, 0);
+        ddom_vec = ivec3(0, 0, 1);
+        p_dom = pf.z;
+    }
+
+    int g0_dom = int(floor(p_dom));
+    float w00 = (1.0 - wu) * (1.0 - wv);
+    float w10 = wu * (1.0 - wv);
+    float w01 = (1.0 - wu) * wv;
+    float w11 = wu * wv;
+    vec3 rad_sum = c0 * w00;
+    float w_sum = w00;
+
+    if (w10 > 0.05)
+    {
+        int dom_off = int(floor(p_dom + float(su) * slope_u)) - g0_dom;
+        vec3 c10;
+        uint n10;
+        if (glass_ser_sharc_probe_cell_alt(g0 + du_vec + ddom_vec * dom_off, norm_bin, has_alt, alt_bin, ulod, 2u, max_age, c10, n10))
+        {
+            float w_eff = w10 * smoothstep(1.0, 8.0, float(n10));
+            rad_sum += c10 * w_eff;
+            w_sum += w_eff;
+        }
+    }
+    if (w01 > 0.05)
+    {
+        int dom_off = int(floor(p_dom + float(sv) * slope_v)) - g0_dom;
+        vec3 c01;
+        uint n01;
+        if (glass_ser_sharc_probe_cell_alt(g0 + dv_vec + ddom_vec * dom_off, norm_bin, has_alt, alt_bin, ulod, 2u, max_age, c01, n01))
+        {
+            float w_eff = w01 * smoothstep(1.0, 8.0, float(n01));
+            rad_sum += c01 * w_eff;
+            w_sum += w_eff;
+        }
+    }
+    if (w11 > 0.05)
+    {
+        int dom_off = int(floor(p_dom + float(su) * slope_u + float(sv) * slope_v)) - g0_dom;
+        vec3 c11;
+        uint n11;
+        if (glass_ser_sharc_probe_cell_alt(g0 + du_vec + dv_vec + ddom_vec * dom_off, norm_bin, has_alt, alt_bin, ulod, 2u, max_age, c11, n11))
+        {
+            float w_eff = w11 * smoothstep(1.0, 8.0, float(n11));
+            rad_sum += c11 * w_eff;
+            w_sum += w_eff;
+        }
+    }
+
+    rad = rad_sum / w_sum;
+    return true;
+}
+
+vec3 glass_ser_detail_fn(uint fn, vec3 x, vec3 d)
+{
+    if (fn == 0u)
+        return clamp(2.0 * x * d, vec3(0.0), vec3(1.0));
+    if (fn == 1u)
+        return clamp(x * d, vec3(0.0), vec3(1.0));
+    return clamp(x + 2.0 * d - 1.0, vec3(0.0), vec3(1.0));
+}
+
+vec3 glass_ser_env_albedo(uint material, vec2 st, vec2 dx, vec2 dy)
+{
+    uint at = HIT_EVALS + material * 32u;
+    uint bits = table.words[at + 1u];
+    uint frame = pass.owners.y + material * 8u;
+    vec2 base = st + vec2(uintBitsToFloat(table.words[frame + 1u]), uintBitsToFloat(table.words[frame + 2u]));
+    vec4 t0 = eval_texel(table.words[at + 2u], base, dx, dy, false);
+    uint type = (bits >> 4u) & 3u;
+    uint detail_fn = (bits >> 6u) & 3u;
+    vec3 r0 = t0.rgb;
+    if (!(type == 0u && detail_fn != 1u))
+    {
+        vec2 s1 = vec2(uintBitsToFloat(table.words[at + 10u]), uintBitsToFloat(table.words[at + 11u]));
+        vec2 s2 = vec2(uintBitsToFloat(table.words[at + 12u]), uintBitsToFloat(table.words[at + 13u]));
+        vec4 t1 = eval_texel(table.words[at + 3u], base * s1, dx * s1, dy * s1, false);
+        vec4 t2 = eval_texel(table.words[at + 4u], base * s2, dx * s2, dy * s2, false);
+        if (type == 0u)
+            r0 = glass_ser_detail_fn(detail_fn, t0.rgb, clamp((1.0 - t2.a) * t2.rgb + t2.a * t1.rgb, vec3(0.0), vec3(1.0)));
+        else
+            r0 = glass_ser_detail_fn(detail_fn, t0.rgb, clamp((1.0 - t0.a) * t2.rgb + t0.a * t1.rgb, vec3(0.0), vec3(1.0)));
+    }
+    vec3 mat_col = eval_color(table.words[at + 19u]).rgb;
+    return pow(clamp(mat_col * clamp(r0, 0.0, 1.0), 0.0, 1.0), vec3(2.2));
+}
+
 void main()
 {
     uint gflags = own.seed.y;
@@ -802,8 +1045,12 @@ void main()
                 (uintBitsToFloat(table.words[ev_at + 31u]) > 0.0);
             is_reflective = ((ev_bits & (EVAL_DYNAMIC_MIRROR | EVAL_REFLECTION)) != 0u) ||
                 (uintBitsToFloat(table.words[ev_at + 24u]) > 0.0);
+            bool is_dynamic_mirror = (ev_bits & EVAL_DYNAMIC_MIRROR) != 0u;
 
-            bool try_sharc = (is_bsp || is_still_scenery) && !has_emission && !is_reflective &&
+            // Resolve non-emissive static BSP & still-scenery hits via deterministic confidence-
+            // weighted bilinear SHaRC (including metallic Forerunner hallway walls with
+            // EVAL_REFLECTION) so undenoised post-RR glass never enters .rchit's 1-SPP ReGIR/MC.
+            bool try_sharc = (is_bsp || is_still_scenery) && !has_emission && !is_dynamic_mirror &&
                 ((own.seed.w & WF_FLAG_SHARC) != 0u);
             if (is_bsp || try_sharc)
             {
@@ -811,9 +1058,11 @@ void main()
                 uint triangles = (attributes - table.words[record]) / 3u;
                 uint positions = table.words[record + 2u] + (triangles + 1u) / 2u;
                 uint i0 = table.words[corners + 0u];
+                uint i1 = table.words[corners + 1u];
+                uint i2 = table.words[corners + 2u];
                 uint w0 = positions + i0 * 3u;
-                uint w1 = positions + table.words[corners + 1u] * 3u;
-                uint w2 = positions + table.words[corners + 2u] * 3u;
+                uint w1 = positions + i1 * 3u;
+                uint w2 = positions + i2 * 3u;
                 vec3 p0 = uintBitsToFloat(uvec3(table.words[w0], table.words[w0 + 1u], table.words[w0 + 2u]));
                 vec3 p1 = uintBitsToFloat(uvec3(table.words[w1], table.words[w1 + 1u], table.words[w1 + 2u]));
                 vec3 p2 = uintBitsToFloat(uvec3(table.words[w2], table.words[w2 + 1u], table.words[w2 + 2u]));
@@ -841,23 +1090,46 @@ void main()
                         hit_face = -hit_face;
                 }
 
-                // Read-only SHaRC fast-path only on distant matte hits where the reflection cone
-                // exceeds a SHaRC cell (keeps close-up mirror glass 100% crisp via .rchit).
-                if (!bsp_backface && try_sharc)
+                if (!bsp_backface && try_sharc && hit_t >= 0.05)
                 {
                     vec3 hit_p = r_origin + l * hit_t;
-                    float cell_sz = sharc_cell_size(hit_p, eye);
                     float hit_wide = r_cone.x + r_cone.y * hit_t;
-                    if (hit_t > 2.0 * cell_sz && hit_wide >= cell_sz && lt2_lights_at(hit_p).y == 0u)
+                    vec3 cached_rad;
+                    float sharc_cell;
+                    if (glass_ser_sharc_bilinear(hit_p, hit_face, eye, cached_rad, sharc_cell))
                     {
-                        vec3 cached_rad;
-                        if (sharc_query_min(hit_p, hit_face, eye, 8u, cached_rad))
+                        vec3 detail_ratio = vec3(1.0);
+                        if (is_bsp && hit_wide < 0.85 * sharc_cell && (ev_bits & 15u) == EVAL_CLASS_ENVIRONMENT)
                         {
-                            r_behind = max(cached_rad, vec3(0.0)) * h_through;
-                            if (any(isnan(r_behind)) || any(isinf(r_behind)))
-                                r_behind = vec3(0.0);
-                            sharc_resolved = true;
+                            vec3 e1 = p1 - p0;
+                            vec3 e2 = p2 - p0;
+                            vec3 vp = hit_p - p0;
+                            float d00 = dot(e1, e1);
+                            float d01 = dot(e1, e2);
+                            float d11 = dot(e2, e2);
+                            float d20 = dot(vp, e1);
+                            float d21 = dot(vp, e2);
+                            float denom = d00 * d11 - d01 * d01;
+                            if (abs(denom) > 1.0e-20)
+                            {
+                                vec2 bary = clamp(vec2(d11 * d20 - d01 * d21, d00 * d21 - d01 * d20) / denom, vec2(0.0), vec2(1.0));
+                                vec2 uv[3];
+                                uv[0] = vec2(uintBitsToFloat(table.words[attributes + i0 * 6u]), uintBitsToFloat(table.words[attributes + i0 * 6u + 1u]));
+                                uv[1] = vec2(uintBitsToFloat(table.words[attributes + i1 * 6u]), uintBitsToFloat(table.words[attributes + i1 * 6u + 1u]));
+                                uv[2] = vec2(uintBitsToFloat(table.words[attributes + i2 * 6u]), uintBitsToFloat(table.words[attributes + i2 * 6u + 1u]));
+                                vec2 st = uv[0] + (uv[1] - uv[0]) * bary.x + (uv[2] - uv[0]) * bary.y;
+                                vec2 dx, dy;
+                                wf_cone_footprint(l, hit_wide, e1, e2, uv, dx, dy);
+                                float cell_scale = clamp(sharc_cell / max(hit_wide, 1.0e-4), 1.0, 64.0);
+                                vec3 albedo_fine = glass_ser_env_albedo(mat_id, st, dx, dy);
+                                vec3 albedo_coarse = glass_ser_env_albedo(mat_id, st, dx * cell_scale, dy * cell_scale);
+                                detail_ratio = clamp((albedo_fine + vec3(0.02)) / (albedo_coarse + vec3(0.02)), vec3(0.0), vec3(2.5));
+                            }
                         }
+                        r_behind = max(cached_rad, vec3(0.0)) * detail_ratio * h_through;
+                        if (any(isnan(r_behind)) || any(isinf(r_behind)))
+                            r_behind = vec3(0.0);
+                        sharc_resolved = true;
                     }
                 }
             }
@@ -879,7 +1151,10 @@ void main()
 
     if (need_ser_shade)
     {
-        uint seed_h = pcg4d(uvec4(gl_LaunchIDEXT.xy, own.seed.x, 0x474C4153u)).x;
+        // Temporally invariant centered PCG seed (never own.seed.x = frame_number) so undenoised
+        // post-RR glass never jitters SHaRC lookups across voxel boundaries or strobes lamps
+        // frame-to-frame: first wf_random_pair() = (0.502, 0.504), next wf_random() = 0.245.
+        uint seed_h = 0x474C0603u;
 
         payload.ray_idx = 0u;
         payload.packed_flags = ser_packed_flags;

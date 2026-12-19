@@ -33,11 +33,23 @@ const uint TIER_COARSE_SCREE = 3u;
 
 const float GRASS_STEP      = 0.45;
 const float R_OUTER_SCATTER = 23.00;
-const float R_MID_SCATTER   = 22.00;
 const float R_INNER_SCATTER = 17.50;
 const float R_STONE_SCATTER =  9.50;
 const float R_SCREE_SCATTER = 13.50;
 const float TWO_PI          = 6.28318530718;
+
+// Exact world-locked stochastic per-clump dropout radius (bit-identical with lt2_clutter_cull.comp & lt2_clutter_draw.vert)
+float clutter_grass_r_zero(uint tier, uint lod_q, float r_outer_zero, float r_mid_zero)
+{
+    float u = (float(lod_q) + 0.5) * (1.0 / 64.0);
+    if (tier == 0u)
+    {
+        float p = (r_outer_zero > 30.0) ? 2.8 : 2.3;
+        return mix(r_mid_zero, r_outer_zero, pow(u, p));
+    }
+    float r1_lo = (r_outer_zero > 30.0) ? 11.50 : 10.50;
+    return mix(r1_lo, 15.50, u);
+}
 
 layout(push_constant) uniform ScatterPush
 {
@@ -389,13 +401,13 @@ uint compute_grass_tint(vec3 soil_lin, uint biome, uint proto_id, float straw_w,
     }
     else
     {
-        float sr = clamp(soil_lin.r / 0.16, 0.78, 1.24);
-        float sg = clamp(soil_lin.g / 0.20, 0.82, 1.22);
-        float sb = clamp(soil_lin.b / 0.08, 0.75, 1.20);
+        float sr = clamp(soil_lin.r / 0.16, 0.78, 1.32);
+        float sg = clamp(soil_lin.g / 0.20, 0.82, 1.32);
+        float sb = clamp(soil_lin.b / 0.08, 0.75, 1.28);
         float shift_w = (biome == BIOME_FOREST) ? (straw_w * 0.20) : straw_w;
-        mr = clamp((0.65 + 0.35 * sr + 0.34 * shift_w + hue_j) * luma_j, 0.78, 1.44);
-        mg = clamp((0.68 + 0.32 * sg - 0.06 * shift_w - 0.06 * hue_j) * luma_j, 0.76, 1.24);
-        mb = clamp((0.70 + 0.30 * sb - 0.04 * shift_w - 0.10 * hue_j) * luma_j, 0.70, 1.20);
+        mr = clamp((0.65 + 0.35 * sr + 0.34 * shift_w + hue_j) * luma_j, 0.78, 1.48);
+        mg = clamp((0.68 + 0.32 * sg - 0.06 * shift_w - 0.06 * hue_j) * luma_j, 0.76, 1.32);
+        mb = clamp((0.70 + 0.30 * sb - 0.04 * shift_w - 0.10 * hue_j) * luma_j, 0.70, 1.26);
     }
     return terrain_pack_tint_rgba8(mr, mg, mb, straw_w);
 }
@@ -488,21 +500,23 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, bool is_outer)
     float dx = px - ubo.eye_step.x;
     float dy = py - ubo.eye_step.y;
     float d2 = dx * dx + dy * dy;
+    uint tier = is_coarse ? TIER_COARSE_GRASS : TIER_FINE_GRASS;
     float r_outer_scatter = (ubo.grid_origin.w > 1.0) ? ubo.grid_origin.w : R_OUTER_SCATTER;
+    float r_outer_zero = max(r_outer_scatter - 2.00, 18.00);
+    float r_mid_zero = (r_outer_zero > 30.0) ? 15.50 : 14.50;
+    // Strict pop-free per-cell stochastic scatter radius (r_cell_zero + 2.00 > r_cell_zero + ANCHOR_HYST 1.60):
+    // guarantees 0% pop-in while never wasting instance slots on cells outside their deterministic reach.
+    float r_cell_scatter = clutter_grass_r_zero(tier, lod_q, r_outer_zero, r_mid_zero) + 2.00;
+    float r_cell_scatter2 = r_cell_scatter * r_cell_scatter;
 
     if (is_outer)
     {
-        if (d2 <= R_INNER_SCATTER * R_INNER_SCATTER || d2 > r_outer_scatter * r_outer_scatter)
-            return;
-        // On discrete-GPU extended outer tier (> 23.0 wu), emit all Tier 0 cells through R_MID_SCATTER
-        // (22.0 wu) and only top-50% world-locked lod_q >= 32 cells through r_outer_scatter (27.5 wu),
-        // preserving 0% pop-in and keeping total instances well inside the 8192 cap.
-        if (r_outer_scatter > R_OUTER_SCATTER + 0.5 && d2 > R_MID_SCATTER * R_MID_SCATTER && lod_q < 32u)
+        if (d2 <= R_INNER_SCATTER * R_INNER_SCATTER || d2 > r_cell_scatter2 || d2 > r_outer_scatter * r_outer_scatter)
             return;
     }
     else
     {
-        if (d2 > R_INNER_SCATTER * R_INNER_SCATTER)
+        if (d2 > R_INNER_SCATTER * R_INNER_SCATTER || d2 > r_cell_scatter2)
             return;
     }
 
@@ -655,7 +669,10 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, bool is_outer)
         proto_id = cell_h & 3u;
         if (proto_id == 2u && ((biome == BIOME_DESERT && straw_w < 0.28) ||
             (biome == BIOME_BEACH && straw_w < 0.24)))
-            proto_id = ((cell_h & 4u) != 0u) ? 0u : 3u;
+        {
+            uint k3 = (cell_h >> 2u) % 3u;
+            proto_id = (k3 == 2u) ? 3u : k3;
+        }
     }
 
     float edge_f = 0.58 + 0.42 * smoothstep(0.08, 0.44, grass_mask);
@@ -663,7 +680,6 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, bool is_outer)
     float dry_scale = 1.0 - (biome == BIOME_DESERT ? 0.18 : 0.08) * straw_w;
     float base_scale = is_coarse ? (1.24 + 0.28 * r_sz) : (1.00 + 0.26 * r_sz);
     float scale = is_collar_skirt ? (base_scale * (0.58 + 0.16 * clump)) : (base_scale * edge_f * clump_h * dry_scale);
-    uint tier = is_coarse ? TIER_COARSE_GRASS : TIER_FINE_GRASS;
     uint tint = compute_grass_tint(soil_lin, biome, proto_id, straw_w, r_pal, r_luma);
 
     emit_instance(vec3(px, py, gt.z), gt.fn, yaw, scale, tint, proto_id, tier, lod_q);

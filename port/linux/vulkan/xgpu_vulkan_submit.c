@@ -1246,6 +1246,11 @@ XGPU_VK_HIDDEN VkCommandBuffer main_commands_from(const char *caller)
 /* ---------- NVIDIA Reflex (VK_NV_low_latency2) */
 
 #ifdef VK_NV_low_latency2
+/* Render-thread tracking of the last presentID that emitted RENDERSUBMIT_START
+so multi-submission frames (async compute prepass/post kicks + present) bracket
+their true first-submit start to last-submit end without stale frame IDs. */
+static uint64_t reflex_rendersubmit_started;
+
 XGPU_VK_HIDDEN void reflex_marker(VkSwapchainKHR swapchain, uint64_t id, VkLatencyMarkerNV which)
 {
 	VkSetLatencyMarkerInfoNV info;
@@ -1270,6 +1275,7 @@ XGPU_VK_HIDDEN void reflex_swapchain_set(VkSwapchainKHR swapchain)
 		while (vk.reflex_in_flight > 0)
 			pthread_cond_wait(&vk.reflex_idle, &vk.reflex_lock);
 		vk.reflex_mode = -1;
+		reflex_rendersubmit_started = 0;
 	}
 	pthread_mutex_unlock(&vk.reflex_lock);
 }
@@ -1396,6 +1402,7 @@ XGPU_VK_HIDDEN uint64_t submit(VkSemaphore wait_semaphore, VkSemaphore signal_se
 	VkTimelineSemaphoreSubmitInfo timeline;
 #ifdef VK_NV_low_latency2
 	VkLatencySubmissionPresentIdNV latency_present_id;
+	uint64_t reflex_id = 0;
 #endif
 	VkCommandBuffer buffers[2];
 	VkSemaphore waits[2], signals[2];
@@ -1460,11 +1467,21 @@ XGPU_VK_HIDDEN uint64_t submit(VkSemaphore wait_semaphore, VkSemaphore signal_se
 	timeline.waitSemaphoreValueCount = wait_count;
 	timeline.pWaitSemaphoreValues = wait_count ? wait_values : NULL;
 #ifdef VK_NV_low_latency2
-	if (vk.low_latency2 && vk.swapchain && vk.reflex_frame_id)
+	if (vk.low_latency2 && vk.swapchain)
+	{
+		reflex_id = vk.reflex_frame_id;
+		/* Mid-frame submissions (async compute kicks / fences before present)
+		resolve the current playing frame ID instead of reusing a stale ID
+		from the previous frame. Present submissions with reflex_frame_id == 0
+		(loading screen / battery-saver repeats) intentionally emit no marker. */
+		if (!reflex_id && !wait_semaphore && !signal_semaphore)
+			reflex_id = (uint64_t)host_render_stream_frame_playing();
+	}
+	if (reflex_id)
 	{
 		memset(&latency_present_id, 0, sizeof(latency_present_id));
 		latency_present_id.sType = VK_STRUCTURE_TYPE_LATENCY_SUBMISSION_PRESENT_ID_NV;
-		latency_present_id.presentID = vk.reflex_frame_id;
+		latency_present_id.presentID = reflex_id;
 		timeline.pNext = &latency_present_id;
 	}
 #endif
@@ -1484,14 +1501,21 @@ XGPU_VK_HIDDEN uint64_t submit(VkSemaphore wait_semaphore, VkSemaphore signal_se
 	vk.slot->buffers = count;
 	xgpu_vulkan_framegen_queue_lock();
 #ifdef VK_NV_low_latency2
-	if (vk.low_latency2 && vk.swapchain && vk.reflex_frame_id)
-		reflex_marker(vk.swapchain, vk.reflex_frame_id, vk.reflex_submit_oob ?
-			VK_LATENCY_MARKER_OUT_OF_BAND_RENDERSUBMIT_START_NV : VK_LATENCY_MARKER_RENDERSUBMIT_START_NV);
+	if (reflex_id)
+	{
+		if (vk.reflex_submit_oob)
+			reflex_marker(vk.swapchain, reflex_id, VK_LATENCY_MARKER_OUT_OF_BAND_RENDERSUBMIT_START_NV);
+		else if (reflex_rendersubmit_started != reflex_id)
+		{
+			reflex_rendersubmit_started = reflex_id;
+			reflex_marker(vk.swapchain, reflex_id, VK_LATENCY_MARKER_RENDERSUBMIT_START_NV);
+		}
+	}
 #endif
 	check(vkQueueSubmit(vk.queue, 1, &info, VK_NULL_HANDLE), "vkQueueSubmit");
 #ifdef VK_NV_low_latency2
-	if (vk.low_latency2 && vk.swapchain && vk.reflex_frame_id)
-		reflex_marker(vk.swapchain, vk.reflex_frame_id, vk.reflex_submit_oob ?
+	if (reflex_id)
+		reflex_marker(vk.swapchain, reflex_id, vk.reflex_submit_oob ?
 			VK_LATENCY_MARKER_OUT_OF_BAND_RENDERSUBMIT_END_NV : VK_LATENCY_MARKER_RENDERSUBMIT_END_NV);
 #endif
 	xgpu_vulkan_framegen_queue_unlock();

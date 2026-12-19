@@ -18,25 +18,32 @@ struct ReflectBspConfig
 {
     bool fp0_require_footprint; // true: require wide >= cell_sz (or frosted >= fp0_dist_min); false: direct dist/wide/alpha gate
     float fp0_dist_min;         // distance threshold (wu) for Fast Path 0 (frosted glass: 4.0, water: 3.0)
-    float fp0_wide_ratio;       // footprint-to-cell ratio for Fast Path 0 (frosted glass: 0.55, water: 0.45)
+    float fp0_wide_ratio;       // footprint-to-cell ratio for Fast Path 0 (glass: 0.85 matches FP1 detail gate, water: 0.45)
     float fp0_alpha_min;        // roughness threshold for Fast Path 0 (glass: 0.06, water: 0.04)
-    float fp1_dist_min;         // minimum hit distance (wu) for Fast Path 1 bilinear SHaRC (0.35)
-    float lod2_dist_min;        // minimum hit distance (wu) for LOD+2 SHaRC cascade (6.0)
-    uint sharc_max_age;         // static cell eviction age (96; dynamic cells capped at 4)
+    float fp1_dist_min;         // minimum hit distance (wu) for Fast Path 1 bilinear SHaRC (glass: 0.05, water: 0.15)
+    float lod2_dist_min;        // minimum hit distance (wu) for LOD+2 SHaRC cascade (glass: 0.0, water: 4.0)
+    uint sharc_max_age;         // static cell eviction age (96; dynamic cells capped at 32)
+    float fp2_sun_scale;        // conservative shadowless FP2 sun weight (glass: 0.20, water: 0.55)
+    bool fp2_soft_clamp;        // true on undenoised glass to bound shadowless FP2 misses against SHaRC
 };
 
-const ReflectBspConfig REFLECT_BSP_CFG_GLASS = ReflectBspConfig(true, 4.0, 0.55, 0.06, 0.35, 6.0, 96u);
-const ReflectBspConfig REFLECT_BSP_CFG_WATER = ReflectBspConfig(false, 3.0, 0.45, 0.04, 0.35, 6.0, 96u);
+const ReflectBspConfig REFLECT_BSP_CFG_GLASS = ReflectBspConfig(true, 4.0, 0.85, 0.06, 0.05, 0.0, 96u, 0.20, true);
+const ReflectBspConfig REFLECT_BSP_CFG_WATER = ReflectBspConfig(false, 3.0, 0.45, 0.04, 0.15, 4.0, 96u, 0.55, false);
 
-// High-hit-rate SHaRC cell probe for reflected static BSP:
+// High-hit-rate, flicker-free SHaRC cell probe for reflected static BSP:
 // - Accepts static off-screen ceiling/cliff/wall cells up to max_age_static (96, matching SHaRC
 //   eviction lifetime) so reflections don't miss SHaRC on sporadically bounced geometry.
-// - Accepts live fast-reacting dynamic cells (sharc_has_dynamic) while fresh (age <= 4) instead
-//   of discarding SHaRC completely and stalling the warp on a Light-BVH descent.
-bool reflect_bsp_sharc_probe_cell(ivec3 grid, uint norm_bin, uint ulod, uint min_samples,
-    uint max_age_static, out vec3 rad)
+// - Accepts fast-reacting dynamic cells (sharc_has_dynamic) up to min(max_age_static, 32u) instead
+//   of hard-evicting at age 5 into shadowless Fast Path 2 (lt2_pt_sharc_resolve keeps next_dyn
+//   set through age 5, so age <= 4 created a 1-frame flash at age 5 and strobe on off-screen
+//   corridor ceilings near dynamic lights).
+// - Outputs history_n so callers can confidence-blend immature cells (n < 12) against their
+//   converged parent LOD cell instead of exposing raw 2-sample MC variance on undenoised glass.
+bool reflect_bsp_sharc_probe_cell_n(ivec3 grid, uint norm_bin, uint ulod, uint min_samples,
+    uint max_age_static, out vec3 rad, out uint out_n)
 {
     rad = vec3(0.0);
+    out_n = 0u;
     ivec3 gc = clamp(grid, ivec3(-131072), ivec3(131071));
     uint ux = uint(gc.x) & 0x3FFFFu;
     uint uy = uint(gc.y) & 0x3FFFFu;
@@ -55,14 +62,63 @@ bool reflect_bsp_sharc_probe_cell(ivec3 grid, uint norm_bin, uint ulod, uint min
         uint resolved_bn = lt2_buffers[SHARC_BUF].words[at + 7u];
         uint history_n = (resolved_bn >> 24u) & 0xFFu;
         uint age = (resolved_bn >> 16u) & 0xFFu;
-        uint max_age = sharc_has_dynamic(resolved_bn) ? min(max_age_static, 4u) : max_age_static;
+        uint max_age = sharc_has_dynamic(resolved_bn) ? min(max_age_static, 32u) : max_age_static;
         if (history_n < min_samples || age > max_age)
             return false;
         uint resolved_rg = lt2_buffers[SHARC_BUF].words[at + 6u];
         rad = max(sharc_unpack_radiance(resolved_rg, resolved_bn), vec3(0.0));
+        out_n = history_n;
         return true;
     }
     return false;
+}
+
+bool reflect_bsp_sharc_probe_cell(ivec3 grid, uint norm_bin, uint ulod, uint min_samples,
+    uint max_age_static, out vec3 rad)
+{
+    uint unused_n;
+    return reflect_bsp_sharc_probe_cell_n(grid, norm_bin, ulod, min_samples, max_age_static, rad, unused_n);
+}
+
+// Probe primary normal bin first; on 45-degree beveled Forerunner hallway slopes/columns,
+// fall back to sharc_alt_normal_bin so adjacent triangles never drop into shadowless Fast Path 2.
+bool reflect_bsp_sharc_probe_cell_alt(ivec3 grid, uint norm_bin, bool has_alt, uint alt_bin,
+    uint ulod, uint min_samples, uint max_age_static, out vec3 rad, out uint out_n)
+{
+    if (reflect_bsp_sharc_probe_cell_n(grid, norm_bin, ulod, min_samples, max_age_static, rad, out_n))
+        return true;
+    if (has_alt && reflect_bsp_sharc_probe_cell_n(grid, alt_bin, ulod, min_samples, max_age_static, rad, out_n))
+        return true;
+    return false;
+}
+
+// Confidence-weighted parent-LOD stabilization for immature SHaRC cells (history_n < 12):
+// blends low-sample fine voxels smoothly toward their converged LOD+1 parent cell and soft-caps
+// single-bounce upward outliers, eliminating raw 2-sample MC strobing on undenoised glass with
+// zero extra probes once a cell has converged (history_n >= 12).
+vec3 reflect_bsp_sharc_stabilize(ivec3 g0, int lod, uint norm_bin, bool has_alt, uint alt_bin,
+    uint max_age, vec3 c0, uint n0)
+{
+    if (n0 >= 12u || lod >= SHARC_MAX_LOD)
+        return c0;
+    ivec3 gp = g0 >> 1;
+    vec3 cp;
+    uint np;
+    if (!reflect_bsp_sharc_probe_cell_alt(gp, norm_bin, has_alt, alt_bin,
+            uint(lod + 1) & 0x7u, 4u, max_age, cp, np))
+        return c0;
+    if (np <= n0)
+        return c0;
+    if (n0 < 8u)
+    {
+        float p_lum = lt2_luminance(cp);
+        float f_lum = lt2_luminance(c0);
+        float cap = max(p_lum * 2.4, 0.22);
+        if (f_lum > cap)
+            c0 *= cap / f_lum;
+    }
+    float conf = smoothstep(2.0, 12.0, float(n0));
+    return mix(cp, c0, conf);
 }
 
 // Multi-LOD single-cell SHaRC lookup (LOD -> LOD+1 -> optional LOD+2) for pre-material_environment early-out.
@@ -76,27 +132,43 @@ bool reflect_bsp_sharc_single(vec3 p, vec3 face, vec3 eye, uint min_samples, uin
     float target_cell = max(SHARC_BASE_CELL, dist * SHARC_DIST_SCALE);
     int lod = clamp(int(floor(log2(target_cell / SHARC_BASE_CELL))), 0, SHARC_MAX_LOD);
     uint norm_bin = sharc_normal_bin(face);
+    uint alt_bin = norm_bin;
+    bool has_alt = sharc_alt_normal_bin(face, alt_bin);
     float cell = SHARC_BASE_CELL * exp2(float(lod));
-    if (reflect_bsp_sharc_probe_cell(ivec3(floor(p / cell)), norm_bin, uint(lod) & 0x7u, min_samples, max_age, rad))
+    ivec3 g = ivec3(floor(p / cell));
+    uint n0;
+    if (reflect_bsp_sharc_probe_cell_alt(g, norm_bin, has_alt, alt_bin, uint(lod) & 0x7u, min_samples, max_age, rad, n0))
+    {
+        rad = reflect_bsp_sharc_stabilize(g, lod, norm_bin, has_alt, alt_bin, max_age, rad, n0);
         return true;
+    }
     if (lod < SHARC_MAX_LOD)
     {
         lod += 1;
         cell *= 2.0;
-        if (reflect_bsp_sharc_probe_cell(ivec3(floor(p / cell)), norm_bin, uint(lod) & 0x7u, min_samples, max_age, rad))
+        g = ivec3(floor(p / cell));
+        if (reflect_bsp_sharc_probe_cell_alt(g, norm_bin, has_alt, alt_bin, uint(lod) & 0x7u, min_samples, max_age, rad, n0))
+        {
+            rad = reflect_bsp_sharc_stabilize(g, lod, norm_bin, has_alt, alt_bin, max_age, rad, n0);
             return true;
+        }
     }
     if (allow_lod2 && lod < SHARC_MAX_LOD)
     {
         lod += 1;
         cell *= 2.0;
-        if (reflect_bsp_sharc_probe_cell(ivec3(floor(p / cell)), norm_bin, uint(lod) & 0x7u, 2u, max_age, rad))
+        g = ivec3(floor(p / cell));
+        if (reflect_bsp_sharc_probe_cell_alt(g, norm_bin, has_alt, alt_bin, uint(lod) & 0x7u, max(min_samples >> 1u, 4u), max_age, rad, n0))
+        {
+            rad = reflect_bsp_sharc_stabilize(g, lod, norm_bin, has_alt, alt_bin, max_age, rad, n0);
             return true;
+        }
     }
     return false;
 }
 
-// Deterministic slope-aware 2x2 tangent-plane bilinear SHaRC with multi-LOD cascade (LOD -> LOD+1 -> optional LOD+2).
+// Deterministic slope-aware 2x2 tangent-plane bilinear SHaRC with multi-LOD cascade (LOD -> LOD+1 -> optional LOD+2),
+// 45-degree alt-normal-bin recovery, and confidence-weighted parent-LOD stabilization.
 bool reflect_bsp_sharc_bilinear(vec3 p, vec3 face, vec3 eye, uint min_samples, uint max_age,
     bool allow_lod2, out vec3 rad, out float cell_sz)
 {
@@ -109,19 +181,22 @@ bool reflect_bsp_sharc_bilinear(vec3 p, vec3 face, vec3 eye, uint min_samples, u
     float target_cell = max(SHARC_BASE_CELL, dist * SHARC_DIST_SCALE);
     int lod = clamp(int(floor(log2(target_cell / SHARC_BASE_CELL))), 0, SHARC_MAX_LOD);
     uint norm_bin = sharc_normal_bin(face);
+    uint alt_bin = norm_bin;
+    bool has_alt = sharc_alt_normal_bin(face, alt_bin);
 
     float cell = SHARC_BASE_CELL * exp2(float(lod));
     vec3 pf = p / cell;
     ivec3 g0 = ivec3(floor(pf));
     vec3 c0;
-    bool hit = reflect_bsp_sharc_probe_cell(g0, norm_bin, uint(lod) & 0x7u, min_samples, max_age, c0);
+    uint n0 = 0u;
+    bool hit = reflect_bsp_sharc_probe_cell_alt(g0, norm_bin, has_alt, alt_bin, uint(lod) & 0x7u, min_samples, max_age, c0, n0);
     if (!hit && lod < SHARC_MAX_LOD)
     {
         lod += 1;
         cell *= 2.0;
         pf = p / cell;
         g0 = ivec3(floor(pf));
-        hit = reflect_bsp_sharc_probe_cell(g0, norm_bin, uint(lod) & 0x7u, 2u, max_age, c0);
+        hit = reflect_bsp_sharc_probe_cell_alt(g0, norm_bin, has_alt, alt_bin, uint(lod) & 0x7u, 2u, max_age, c0, n0);
     }
     if (!hit && allow_lod2 && lod < SHARC_MAX_LOD)
     {
@@ -129,11 +204,12 @@ bool reflect_bsp_sharc_bilinear(vec3 p, vec3 face, vec3 eye, uint min_samples, u
         cell *= 2.0;
         pf = p / cell;
         g0 = ivec3(floor(pf));
-        hit = reflect_bsp_sharc_probe_cell(g0, norm_bin, uint(lod) & 0x7u, 2u, max_age, c0);
+        hit = reflect_bsp_sharc_probe_cell_alt(g0, norm_bin, has_alt, alt_bin, uint(lod) & 0x7u, 2u, max_age, c0, n0);
     }
     if (!hit)
         return false;
 
+    c0 = reflect_bsp_sharc_stabilize(g0, lod, norm_bin, has_alt, alt_bin, max_age, c0, n0);
     cell_sz = cell;
     uint ulod = uint(lod) & 0x7u;
     vec3 f = pf - vec3(g0);
@@ -198,30 +274,36 @@ bool reflect_bsp_sharc_bilinear(vec3 p, vec3 face, vec3 eye, uint min_samples, u
     {
         int dom_off = int(floor(p_dom + float(su) * slope_u)) - g0_dom;
         vec3 c10;
-        if (reflect_bsp_sharc_probe_cell(g0 + du_vec + ddom_vec * dom_off, norm_bin, ulod, 2u, max_age, c10))
+        uint n10;
+        if (reflect_bsp_sharc_probe_cell_alt(g0 + du_vec + ddom_vec * dom_off, norm_bin, has_alt, alt_bin, ulod, 2u, max_age, c10, n10))
         {
-            rad_sum += c10 * w10;
-            w_sum += w10;
+            float w_eff = w10 * smoothstep(1.0, 8.0, float(n10));
+            rad_sum += c10 * w_eff;
+            w_sum += w_eff;
         }
     }
     if (w01 > 0.05)
     {
         int dom_off = int(floor(p_dom + float(sv) * slope_v)) - g0_dom;
         vec3 c01;
-        if (reflect_bsp_sharc_probe_cell(g0 + dv_vec + ddom_vec * dom_off, norm_bin, ulod, 2u, max_age, c01))
+        uint n01;
+        if (reflect_bsp_sharc_probe_cell_alt(g0 + dv_vec + ddom_vec * dom_off, norm_bin, has_alt, alt_bin, ulod, 2u, max_age, c01, n01))
         {
-            rad_sum += c01 * w01;
-            w_sum += w01;
+            float w_eff = w01 * smoothstep(1.0, 8.0, float(n01));
+            rad_sum += c01 * w_eff;
+            w_sum += w_eff;
         }
     }
     if (w11 > 0.05)
     {
         int dom_off = int(floor(p_dom + float(su) * slope_u + float(sv) * slope_v)) - g0_dom;
         vec3 c11;
-        if (reflect_bsp_sharc_probe_cell(g0 + du_vec + dv_vec + ddom_vec * dom_off, norm_bin, ulod, 2u, max_age, c11))
+        uint n11;
+        if (reflect_bsp_sharc_probe_cell_alt(g0 + du_vec + dv_vec + ddom_vec * dom_off, norm_bin, has_alt, alt_bin, ulod, 2u, max_age, c11, n11))
         {
-            rad_sum += c11 * w11;
-            w_sum += w11;
+            float w_eff = w11 * smoothstep(1.0, 8.0, float(n11));
+            rad_sum += c11 * w_eff;
+            w_sum += w_eff;
         }
     }
 
@@ -235,8 +317,9 @@ bool reflect_bsp_sharc_bilinear(vec3 p, vec3 face, vec3 eye, uint min_samples, u
     return reflect_bsp_sharc_bilinear(p, face, eye, min_samples, max_age, false, rad, cell_sz);
 }
 
-// Lean zero-rayQueryEXT 2-sample Light-BVH static-lamp fallback for rare SHaRC misses
-// (< 0.35 wu contact edges or never-visited corners).
+// Lean zero-rayQueryEXT deterministic 2-sample Light-BVH static-lamp fallback for rare SHaRC misses
+// (never-visited corners). Applies smooth distance occlusion damping so unshadowed adjacent-room
+// lamps cannot bleed through solid hallway walls and flash against neighboring SHaRC cells.
 vec3 reflect_bsp_static_lamps_fallback(vec3 p, vec3 face, vec3 shaded, out vec3 indirect_fill)
 {
     indirect_fill = vec3(0.0);
@@ -266,7 +349,9 @@ vec3 reflect_bsp_static_lamps_fallback(vec3 p, vec3 face, vec3 shaded, out vec3 
         float raw_lum = lt2_luminance(lamp_e);
         if (!(raw_lum > 1.0e-4))
             continue;
-        float weight = clamp(1.0 / max(2.0 * pdf, 1.0e-3), 1.0, 2.2);
+        vec3 d_lamp = y - p;
+        float occ = 1.0 / (1.0 + 0.03 * dot(d_lamp, d_lamp));
+        float weight = clamp(1.0 / max(2.0 * pdf, 1.0e-3), 1.0, 1.4) * occ;
         lamp_e *= weight;
         float lum = raw_lum * weight;
         indirect_fill += lamp_e;
@@ -308,8 +393,8 @@ vec3 reflect_bsp_shade(vec3 origin, vec3 ray_dir, vec2 cone, uint refl_flags, fl
     vec3 interpolated = tbn[2] * (dot(tbn[2], n) < 0.0 ? -1.0 : 1.0);
     bool pt_sharc = (refl_flags & LT2_REFLECT_PT_SHARC) != 0u;
 
-    // Fast Path 0: pre-material_environment (0 texture fetches) multi-LOD SHaRC lookup for
-    // non-emissive BSP hits.
+    // Fast Path 0: pre-material_environment (0 texture fetches) converged multi-LOD SHaRC lookup
+    // for non-emissive BSP hits whose cone footprint already exceeds the FP1 detail_ratio gate.
     if (pt_sharc)
     {
         uint ev_bits = table.words[HIT_EVALS + material * 32u + 1u];
@@ -325,7 +410,7 @@ vec3 reflect_bsp_shade(vec3 origin, vec3 ray_dir, vec2 cone, uint refl_flags, fl
                 : (t_fp0 || w_ratio || a_hit);
             if (fp0_ok)
             {
-                uint min_n = (a_hit || (!cfg.fp0_require_footprint && t_fp0)) ? 2u : 4u;
+                uint min_n = cfg.fp0_require_footprint ? 8u : 4u;
                 vec3 cached_rad;
                 if (reflect_bsp_sharc_single(p, n, pass.camera[0].xyz, min_n, cfg.sharc_max_age,
                         c.t >= cfg.lod2_dist_min, cached_rad))
@@ -354,14 +439,13 @@ vec3 reflect_bsp_shade(vec3 origin, vec3 ray_dir, vec2 cone, uint refl_flags, fl
 
     vec3 emission_scaled = emission * lt2_material_emission_scale(material);
 
-    // Fast Path 1: high-hit-rate slope-aware 2x2 tangent-plane bilinear SHaRC with fine/coarse
-    // albedo detail injection, 0 rays.
+    // Fast Path 1: high-hit-rate slope-aware 2x2 tangent-plane bilinear SHaRC with parent-LOD
+    // confidence stabilization and fine/coarse albedo detail injection, 0 rays.
     if (pt_sharc && m.known && c.t >= cfg.fp1_dist_min)
     {
         vec3 sharc_rad;
         float sharc_cell;
-        uint min_n = (c.t >= 3.0 || alpha >= 0.04) ? 2u : 4u;
-        if (reflect_bsp_sharc_bilinear(p, n, pass.camera[0].xyz, min_n, cfg.sharc_max_age,
+        if (reflect_bsp_sharc_bilinear(p, n, pass.camera[0].xyz, 2u, cfg.sharc_max_age,
                 c.t >= cfg.lod2_dist_min, sharc_rad, sharc_cell))
         {
             vec3 detail_ratio = vec3(1.0);
@@ -376,14 +460,14 @@ vec3 reflect_bsp_shade(vec3 origin, vec3 ray_dir, vec2 cone, uint refl_flags, fl
         }
     }
 
-    // Fast Path 2: shadowless fallback for close contact edges (< 0.35 wu) or unpopulated corners, 0 rayQueryEXT.
+    // Fast Path 2: bounded shadowless fallback for truly unvisited corners, 0 rayQueryEXT.
     bool suns = (refl_flags & LT2_REFLECT_SUN_AT_HIT) != 0u;
     vec3 lamp_fill = vec3(0.0);
     vec3 e = reflect_bsp_static_lamps_fallback(p, n, shaded, lamp_fill);
-    e += min(lamp_fill * 0.16, vec3(0.36));
+    e += min(lamp_fill * 0.16, vec3(0.30));
     if (suns)
     {
-        e += lt2_sky_irradiance(shaded) * 0.35;
+        e += lt2_sky_irradiance(shaded) * (cfg.fp2_soft_clamp ? 0.18 : 0.35);
         int sun_cnt = min(lt2_sun_count(), LT2_SUNS_MOST);
         for (int k = 0; k < sun_cnt; ++k)
         {
@@ -391,11 +475,13 @@ vec3 reflect_bsp_shade(vec3 origin, vec3 ray_dir, vec2 cone, uint refl_flags, fl
             vec3 sl = normalize(sun.position.xyz);
             float cs = max(dot(shaded, sl), 0.0);
             if (cs > 0.0 && dot(n, sl) > 0.0 && 2.0 * sun.extent.x <= LT2_SUN_WIDEST)
-                e += sun.colour.rgb * (cs * 0.65);
+                e += sun.colour.rgb * (cs * cfg.fp2_sun_scale);
         }
     }
     if ((refl_flags & LT2_REFLECT_LIGHTS) != 0u)
         e += lt2_changing_at(p, n, shaded, 0u, wide, false, LT2_MASK_SUN);
+    if (cfg.fp2_soft_clamp)
+        e = e / (1.0 + 0.25 * lt2_luminance(max(e, vec3(0.0))));
 
     vec3 radiance = (emission_scaled + albedo * max(e, vec3(0.0))) * through;
     return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : radiance;

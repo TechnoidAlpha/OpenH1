@@ -133,14 +133,34 @@ struct xgpu_vulkan_image *xgpu_vulkan_framegen_generate(struct xgpu_vulkan_image
 /* (render thread) the generated frame presented, by the submission serial */
 void xgpu_vulkan_framegen_generated(uint64_t serial);
 
-/* (render thread) the drawn frame's present (info: one swapchain, its
-image's index and the semaphore its submission signals; serial that
-submission), made by the thread once the generated frame is done and half
-a drawn frame's interval has gone; the backend's present call, its queue */
+/* flags for xgpu_vulkan_framegen_present_later: a generated frame (presented
+immediately once queued, out-of-band Reflex marker, counted via
+host_render_stream_frame_generated); a FIFO/vsync swapchain (no manual
+half-interval sleep: FIFO shows each present at its own refresh) */
+#define XGPU_VULKAN_FRAMEGEN_PRESENT_GENERATED 1
+#define XGPU_VULKAN_FRAMEGEN_PRESENT_FIFO 2
+
+/* (render thread) a present queued on the presenting thread (info: one
+swapchain, its image's index and the semaphore its submission signals; serial
+that submission): generated frames present immediately in FIFO order after
+the prior drawn frame, and drawn frames wait for their paired generated frame
+to complete plus half the drawn frames' median interval (skipped under FIFO) */
 void xgpu_vulkan_framegen_present_later(PFN_vkQueuePresentKHR queue_present, VkQueue queue,
-	const VkPresentInfoKHR *info, uint64_t serial, uint64_t reflex_id);
-/* (render thread) waits until the thread has no present held (before the
-next present, a swapchain made again, the device idle); its last present's
+	const VkPresentInfoKHR *info, uint64_t serial, uint64_t reflex_id, int flags);
+/* (render thread) non-blocking count of presents currently pending or active
+on the presenting thread */
+uint32_t xgpu_vulkan_framegen_pending(void);
+/* (render thread) waits until fewer than limit presents remain pending on the
+presenting thread */
+void xgpu_vulkan_framegen_wait_below(uint32_t limit);
+/* (render thread) waits up to timeout_ns for at least one pending present on
+the presenting thread to finish */
+void xgpu_vulkan_framegen_wait_progress(uint64_t timeout_ns);
+/* (render thread) non-blocking read-and-clear of the presenting thread's last
+present result (VK_SUCCESS where none failed since) */
+VkResult xgpu_vulkan_framegen_poll_result(void);
+/* (render thread) waits until the thread has no present held (before a
+non-FG present, a swapchain made again, the device idle); its last present's
 result, VK_SUCCESS where there was none since */
 VkResult xgpu_vulkan_framegen_presented(void);
 /* the queue's and the swapchain's calls one at a time between the render

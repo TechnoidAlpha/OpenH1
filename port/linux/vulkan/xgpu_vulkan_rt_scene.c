@@ -495,6 +495,22 @@ uint32_t xgpu_vulkan_rt_instance_flags(uint32_t given, uint32_t *object)
 	return flags;
 }
 
+static uint16_t rt_prev_used_slots[2][RT_PREV_INST_HASH];
+static uint32_t rt_prev_used_count[2];
+
+static void rt_prev_inst_clear(uint32_t cur)
+{
+	struct rt_prev_inst *table = rt.prev_inst[cur];
+	uint32_t i, n = rt_prev_used_count[cur];
+
+	if (table)
+	{
+		for (i = 0u; i < n; i++)
+			table[rt_prev_used_slots[cur][i]].used = 0;
+	}
+	rt_prev_used_count[cur] = 0u;
+}
+
 static uint32_t rt_prev_inst_hash(uint32_t object, uint32_t mesh, uint32_t ordinal)
 {
 	uint32_t h = (object * 2654435761u) ^ (mesh * 40503u) ^ (ordinal * 2246822519u);
@@ -520,28 +536,45 @@ static const struct rt_prev_inst *rt_prev_inst_find(const struct rt_prev_inst *t
 	return NULL;
 }
 
-static void rt_prev_inst_put(struct rt_prev_inst *table, uint32_t object, uint32_t mesh, uint32_t ordinal,
-	const float transform[3][4], uint32_t skinned)
+/* Single-pass unique ordinal reservation in curr_table: avoids double-hashing
+ * curr_table (find + put) and avoids O(K^2) probes when start_ordinal tracks
+ * contiguous multi-node instances of the same (object, mesh). */
+static uint32_t rt_prev_inst_reserve_unique(const struct rt_prev_inst *table,
+	uint32_t object, uint32_t mesh, uint32_t start_ordinal, uint32_t *out_ordinal)
 {
-	uint32_t slot, steps;
+	uint32_t ordinal = start_ordinal;
 
 	if (!table)
-		return;
-	slot = rt_prev_inst_hash(object, mesh, ordinal);
-	for (steps = 0; steps < RT_PREV_INST_HASH; steps++)
 	{
-		if (!table[slot].used ||
-			(table[slot].object == object && table[slot].mesh == mesh && table[slot].ordinal == ordinal))
+		*out_ordinal = ordinal;
+		return RT_PREV_INST_HASH;
+	}
+	for (;;)
+	{
+		uint32_t slot = rt_prev_inst_hash(object, mesh, ordinal);
+		uint32_t steps;
+		int dup = 0;
+
+		for (steps = 0; steps < RT_PREV_INST_HASH; steps++)
 		{
-			table[slot].object = object;
-			table[slot].mesh = mesh;
-			table[slot].ordinal = ordinal;
-			table[slot].skinned = skinned;
-			memcpy(table[slot].transform, transform, sizeof(table[slot].transform));
-			table[slot].used = 1;
-			return;
+			if (!table[slot].used)
+			{
+				*out_ordinal = ordinal;
+				return slot;
+			}
+			if (table[slot].object == object && table[slot].mesh == mesh && table[slot].ordinal == ordinal)
+			{
+				dup = 1;
+				break;
+			}
+			slot = (slot + 1u) & (RT_PREV_INST_HASH - 1u);
 		}
-		slot = (slot + 1u) & (RT_PREV_INST_HASH - 1u);
+		if (!dup)
+		{
+			*out_ordinal = ordinal;
+			return RT_PREV_INST_HASH;
+		}
+		ordinal++;
 	}
 }
 
@@ -560,17 +593,24 @@ static void rt_scene_records(const struct rt_scene *scene)
 	uint32_t record[SCENE_INSTANCE_WORDS], prev_record[SCENE_INSTANCE_PREV_WORDS];
 	uint64_t serial = xgpu_vulkan_serial();
 	struct rt_prev_inst *prev_table, *curr_table;
+	uint32_t last_obj_key = 0u, last_mesh = 0xFFFFFFFFu, last_ordinal = 0u;
 
 	if (!rt.hit_words || which >= RT_SCENES)
 		return;
 	if (!rt.prev_inst[0])
+	{
 		rt.prev_inst[0] = calloc(RT_PREV_INST_HASH, sizeof(*rt.prev_inst[0]));
+		rt_prev_used_count[0] = 0u;
+	}
 	if (!rt.prev_inst[1])
+	{
 		rt.prev_inst[1] = calloc(RT_PREV_INST_HASH, sizeof(*rt.prev_inst[1]));
+		rt_prev_used_count[1] = 0u;
+	}
 	if (rt.prev_inst[0] && rt.prev_inst[1] && rt.prev_inst_serial != serial)
 	{
 		rt.prev_inst_cur ^= 1u;
-		memset(rt.prev_inst[rt.prev_inst_cur], 0, RT_PREV_INST_HASH * sizeof(*rt.prev_inst[0]));
+		rt_prev_inst_clear(rt.prev_inst_cur);
 		rt.prev_inst_serial = serial;
 	}
 	curr_table = rt.prev_inst[rt.prev_inst_cur];
@@ -639,11 +679,19 @@ static void rt_scene_records(const struct rt_scene *scene)
 		}
 		else
 		{
+			uint32_t start_ordinal, ins_slot;
+
 			obj_key = record[SCENE_INSTANCE_OBJECT] != 0xFFFFFFFFu ? record[SCENE_INSTANCE_OBJECT] :
 				(0x80000000u | (rt.given[index].owner & 0x7FFFFFFFu));
-			/* Disambiguate multiple instances of the same (obj_key, mesh) within the frame. */
-			while (curr_table && rt_prev_inst_find(curr_table, obj_key, rt.given[index].mesh, ordinal))
-				ordinal++;
+			start_ordinal = (obj_key == last_obj_key && rt.given[index].mesh == last_mesh) ?
+				(last_ordinal + 1u) : 0u;
+			/* Disambiguate multiple instances of the same (obj_key, mesh) within the frame
+			 * and reserve the insertion slot in curr_table in a single probe pass. */
+			ins_slot = rt_prev_inst_reserve_unique(curr_table, obj_key, rt.given[index].mesh,
+				start_ordinal, &ordinal);
+			last_obj_key = obj_key;
+			last_mesh = rt.given[index].mesh;
+			last_ordinal = ordinal;
 			prev_entry = rt_prev_inst_find(prev_table, obj_key, rt.given[index].mesh, ordinal);
 			if (prev_entry)
 			{
@@ -657,8 +705,20 @@ static void rt_scene_records(const struct rt_scene *scene)
 				prev_record[SCENE_INSTANCE_PREV_SKINNED] = record[SCENE_INSTANCE_SKINNED];
 				prev_record[SCENE_INSTANCE_PREV_FLAGS] = 0u;
 			}
-			rt_prev_inst_put(curr_table, obj_key, rt.given[index].mesh, ordinal,
-				rt.given[index].transform, record[SCENE_INSTANCE_SKINNED]);
+			if (ins_slot < RT_PREV_INST_HASH)
+			{
+				struct rt_prev_inst *dst = &curr_table[ins_slot];
+
+				dst->object = obj_key;
+				dst->mesh = rt.given[index].mesh;
+				dst->ordinal = ordinal;
+				dst->skinned = record[SCENE_INSTANCE_SKINNED];
+				memcpy(dst->transform, rt.given[index].transform, sizeof(dst->transform));
+				dst->used = 1;
+				if (rt_prev_used_count[rt.prev_inst_cur] < RT_PREV_INST_HASH)
+					rt_prev_used_slots[rt.prev_inst_cur][rt_prev_used_count[rt.prev_inst_cur]++] =
+						(uint16_t)ins_slot;
+			}
 			/* Rigid non-skinned world objects (doors, elevators, bridges, crates, parked vehicles)
 			can participate in world-space SHaRC when stationary, or when a large non-rotating
 			architectural machine translates smoothly (prevents 1M+ live shade_model hits on
@@ -878,6 +938,8 @@ void rt_facts_forget(void)
 		memset(rt.prev_inst[0], 0, RT_PREV_INST_HASH * sizeof(*rt.prev_inst[0]));
 	if (rt.prev_inst[1])
 		memset(rt.prev_inst[1], 0, RT_PREV_INST_HASH * sizeof(*rt.prev_inst[1]));
+	rt_prev_used_count[0] = 0u;
+	rt_prev_used_count[1] = 0u;
 	rt.prev_inst_serial = 0;
 	if (rt.hit_words)
 		rt_hit_write(SCENE_TEXTURE_AT, none, SCENE_TEXTURE_SLOTS * SCENE_TEXTURE_WORDS);
@@ -1743,6 +1805,7 @@ int rt_scene_refits(uint32_t count)
 	/* (an instance's transform first, then the rest) */
 	const size_t past = sizeof(VkTransformMatrixKHR);
 	const struct rt_scene *from;
+	const float min_reach = rt_scene_refit_reach();
 	uint32_t index, activated = 0;
 
 	if (!rt.refit_scene || !count || count != rt.instances_last_count || rt.refit_streak >= rt_scene_refit_max())
@@ -1781,8 +1844,8 @@ int rt_scene_refits(uint32_t count)
 		y = sphere[1] - rt.built_spheres[index][1];
 		z = sphere[2] - rt.built_spheres[index][2];
 		reach = sphere[3] + rt.built_spheres[index][3];
-		if (reach < rt_scene_refit_reach())
-			reach = rt_scene_refit_reach();
+		if (reach < min_reach)
+			reach = min_reach;
 		if (x * x + y * y + z * z > reach * reach)
 			return 0;
 	}
@@ -1801,6 +1864,7 @@ after a build of its own) */
 int rt_scene_refits_moved(uint32_t count)
 {
 	const struct rt_scene *from = rt.refit_scene ? &rt.scenes[rt.refit_scene - 1] : NULL;
+	const float min_reach = rt_scene_refit_reach();
 	int refits = from && count && count == rt.instances_last_count && from->built && from->structure &&
 		from->count == count && rt.refit_streak < rt_scene_refit_max();
 	uint32_t index;
@@ -1826,8 +1890,8 @@ int rt_scene_refits_moved(uint32_t count)
 		y = sphere[1] - rt.built_spheres[built][1];
 		z = sphere[2] - rt.built_spheres[built][2];
 		reach = sphere[3] + rt.built_spheres[built][3];
-		if (reach < rt_scene_refit_reach())
-			reach = rt_scene_refit_reach();
+		if (reach < min_reach)
+			reach = min_reach;
 		if (x * x + y * y + z * z > reach * reach)
 			refits = 0;
 	}
@@ -2276,22 +2340,16 @@ static uint32_t rt_scene_colours_begin(uint32_t which)
 	return at;
 }
 
-static void rt_scene_colour(uint32_t at, uint32_t given, uint32_t built)
-{
-	static const uint32_t none[2];
-
-	if (!rt.hit_words || built >= SCENE_INSTANCES_MOST)
-		return;
-	rt_hit_write(at + 2u * built, rt.colour_count ? rt.colours + 2u * given : none, 2);
-}
-
 /* the scene's copy of the instances' colours in the hit table, written
 where it holds others (the colours given, the built ids (the records'
 version: each build that made them again) or the hit table changed since
-it was last written: the same words otherwise) */
+it was last written: the same words otherwise). Stages all built-instance
+pairs in cached RAM and flushes in one sequential WC burst instead of
+hundreds of 8-byte ReBAR writes. */
 static void rt_scene_colours(const struct rt_scene *scene)
 {
-	uint32_t which = (uint32_t)(scene - rt.scenes), at, index;
+	static uint32_t stage[2u * SCENE_INSTANCES_MOST];
+	uint32_t which = (uint32_t)(scene - rt.scenes), at, index, max_built = 0u;
 	uint64_t key[3];
 
 	key[0] = rt.colours_version;
@@ -2300,26 +2358,47 @@ static void rt_scene_colours(const struct rt_scene *scene)
 	if (!memcmp(rt.scenes[which].colours_key, key, sizeof(key)))
 		return;
 	at = rt_scene_colours_begin(which);
-	for (index = 0; index < rt.given_count; index++)
+	if (rt.hit_words)
 	{
-		if (rt.built_of[index] != RT_NOT_BUILT)
-			rt_scene_colour(at, index, rt.built_of[index]);
-	}
-	for (index = 0; index < rt.glass_built_count; index++)
-	{
-		static const uint32_t none[2] = { 0u, 0u };
-		uint32_t built = rt.glass_built[index];
+		for (index = 0; index < rt.given_count; index++)
+		{
+			uint32_t built = rt.built_of[index];
 
-		if (rt.hit_words && built < SCENE_INSTANCES_MOST)
-			rt_hit_write(at + 2u * built, none, 2);
-	}
-	for (index = 0; index < rt.clutter_built_count; index++)
-	{
-		static const uint32_t none[2] = { 0u, 0u };
-		uint32_t built = rt.clutter_built[index];
+			if (built < SCENE_INSTANCES_MOST && built + 1u > max_built)
+				max_built = built + 1u;
+		}
+		for (index = 0; index < rt.glass_built_count; index++)
+		{
+			uint32_t built = rt.glass_built[index];
 
-		if (rt.hit_words && built < SCENE_INSTANCES_MOST)
-			rt_hit_write(at + 2u * built, none, 2);
+			if (built < SCENE_INSTANCES_MOST && built + 1u > max_built)
+				max_built = built + 1u;
+		}
+		for (index = 0; index < rt.clutter_built_count; index++)
+		{
+			uint32_t built = rt.clutter_built[index];
+
+			if (built < SCENE_INSTANCES_MOST && built + 1u > max_built)
+				max_built = built + 1u;
+		}
+		if (max_built > 0u)
+		{
+			memset(stage, 0, (size_t)max_built * 2u * sizeof(uint32_t));
+			if (rt.colour_count)
+			{
+				for (index = 0; index < rt.given_count; index++)
+				{
+					uint32_t built = rt.built_of[index];
+
+					if (built < max_built)
+					{
+						stage[2u * built] = rt.colours[2u * index];
+						stage[2u * built + 1u] = rt.colours[2u * index + 1u];
+					}
+				}
+			}
+			rt_hit_write(at, stage, max_built * 2u);
+		}
 	}
 	memcpy(rt.scenes[which].colours_key, key, sizeof(key));
 }
@@ -2628,7 +2707,12 @@ int rt_scene_make(VkCommandBuffer commands, uint64_t serial, uint32_t count, con
 	if (!from)
 	{
 		for (index = 0; index < count; index++)
-			rt_instance_sphere(&rt.instances_last[index], rt.built_spheres[index]);
+		{
+			if (rt.instances_last[index].mask == 0u)
+				memset(rt.built_spheres[index], 0, sizeof(rt.built_spheres[index]));
+			else
+				rt_instance_sphere(&rt.instances_last[index], rt.built_spheres[index]);
+		}
 	}
 	rt.refit_scene = rt.current + 1;
 	rt.instances_at = RT_HIT_INSTANCES + (uint32_t)rt.current * RT_INSTANCE_WORDS;

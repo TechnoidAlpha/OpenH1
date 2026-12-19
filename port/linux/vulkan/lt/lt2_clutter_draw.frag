@@ -111,11 +111,13 @@ void main()
     vec3 raw_face = n_in;
     if (is_grass)
     {
-        // Always orient thin two-sided grass & straw blades toward the camera so they never go black from behind.
-        if (!gl_FrontFacing)
-            raw_face = -raw_face;
-        if (dot(raw_face, V) < 0.0)
-            raw_face = -raw_face;
+        // Grass carries a smoothed upward-hemisphere canopy normal (not a triangle winding normal).
+        // Never negate it downward into the soil on !gl_FrontFacing (which inverted n.z < 0 on ~35%
+        // of blades and crushed direct sun + sky GI); keep it upward and gently tilt grazing blades
+        // into the visible hemisphere toward V.
+        float fv_g = dot(raw_face, V);
+        if (fv_g < 0.08)
+            raw_face = normalize(raw_face + V * (0.08 - fv_g));
     }
     else
     {
@@ -155,6 +157,7 @@ void main()
     vec3 f90;
     bool two_sided = is_grass;
     bool foliage = is_grass;
+    float foliage_trans = 0.0;
 
     if (is_grass)
     {
@@ -165,6 +168,7 @@ void main()
         float h = clamp(v_uv.x, 0.0, 1.0);
         float blade_dry = clamp(v_uv.y, 0.0, 1.0);
         float inst_dry = clamp(v_color_kind.a, 0.0, 1.0);
+        float dist_agg = smoothstep(6.0, 24.0, depth);
 
         // Smoothly cure remaining green blades inside dry borders / boulder collars toward
         // Astra's sun-bleached golden straw (sRGB [0.885, 0.717, 0.366] -> linear [0.45, 0.288, 0.068])
@@ -182,9 +186,9 @@ void main()
         }
 
         float dry_total = clamp(max(blade_dry, inst_dry * 0.92), 0.0, 1.0);
-        // Analytical root contact darkening grounds rasterized blades into soil without needing
-        // grass-on-grass RT self-shadowing while keeping upper blades & sunlit tips crisp.
-        float root_ao = mix(0.68, 1.0, smoothstep(0.0, 0.42, h));
+        // Analytical root contact darkening grounds close-up blades into soil, gently relaxing at
+        // mid-far distance so thinning blades match the aggregate terrain_pbr.glsl grass carpet.
+        float root_ao = mix(mix(0.68, 1.0, smoothstep(0.0, 0.42, h)), 1.0, 0.25 * dist_agg);
         float tip_lift = mix(
             mix(0.96, 1.15, smoothstep(0.12, 0.95, h)),
             mix(0.94, 1.08, smoothstep(0.12, 0.95, h)),
@@ -197,14 +201,14 @@ void main()
         albedo = clamp(albedo * tip_lift * sun_tint, vec3(0.014), vec3(0.92));
 
         // Waxy live chlorophyll up close (0.44..0.54) vs fibrous matte sun-cured straw (0.68..0.78),
-        // aggregating smoothly with distance (12..50m) toward the matte turf canopy BRDF so distant
-        // blades harmonize seamlessly with bare aggregate turf and fold cleanly into GI.
-        float dist_agg = smoothstep(4.0, 16.5, depth);
+        // aggregating smoothly with distance (18..73m) toward the matte turf canopy BRDF so distant
+        // blades match bare aggregate turf reflectance (r_share 0.76 -> 0.90) with zero dark edge.
         float green_r = mix(0.54, 0.44, h);
         float straw_r = mix(0.78, 0.68, h);
         roughness = clamp(mix(green_r, straw_r, dry_total) + 0.36 * dist_agg, 0.44, 0.92);
-        f0 = vec3(mix(mix(0.028, 0.018, dry_total), 0.011, dist_agg));
-        f90 = vec3(mix(mix(0.32, 0.22, dry_total), 0.12, dist_agg));
+        f0 = vec3(mix(mix(0.028, 0.018, dry_total), 0.010, dist_agg));
+        f90 = vec3(mix(mix(0.32, 0.22, dry_total), 0.11, dist_agg));
+        foliage_trans = mix(0.24, 0.10, dist_agg);
     }
     else if (is_shell)
     {
@@ -276,9 +280,8 @@ void main()
     uint b16 = packSnorm4x8(vec4(octahedral_vec2(n), 0.0, 0.0)) & 0xFFFFu;
 
     // Shared zero-VRAM G-buffer encoding (coordinated with pt_eval_surface.glsl & lt2_pt_wf_layout.glsl):
-    //   foliage (3D grass blades, nominal 0.24 transmitted share): 0.75 - 0.48 * 0.24 = 0.6348 in [0.51..0.75]
+    //   foliage (3D grass blades, 0.24 near -> 0.10 far transmitted share): in [0.51..0.75]
     //   opaque clutter (pebbles, shells, scree): 0.75
-    float foliage_trans = is_grass ? 0.24 : 0.0;
     float diffuse_a = foliage
         ? clamp(0.75 - 0.48 * clamp(foliage_trans, 0.0, 0.50), 0.51, 0.75)
         : 0.75;
