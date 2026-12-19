@@ -110,8 +110,10 @@ static void *object_try_and_get_and_verify_type(long object_index, unsigned long
 {
 	return mask & FLAG(fake_object_type) ? &fake_object : NULL;
 }
+/* (royale_loot.c's) three pods, the second's crate on its way down, the third's landed */
 #define FAKE_POD_CRATE 77
-static boolean royale_loot_pod_crate(long object_index) { return object_index == FAKE_POD_CRATE; }
+#define FAKE_LANDED_CRATE 78
+static struct { struct { long crate_index; } pods[3]; } royale_loot = { { { NONE }, { FAKE_POD_CRATE }, { FAKE_LANDED_CRATE } } };
 static long fake_screen_resets;
 
 /* ---------- the renderer: the view begun, what is kept, what is read back */
@@ -485,6 +487,8 @@ int main(int argc, char **argv)
 		fake_object_type = _object_type_scenery;
 		glassed_map.drawing = TRUE;
 		CHECK(glassed_map_hides_object(FAKE_POD_CRATE), "a supply pod in the picture");
+		CHECK(glassed_map_hides_object(FAKE_LANDED_CRATE), "the last supply pod in the picture");
+		CHECK(!royale_loot_pod_crate(NONE), "a pod with no crate taken for one");
 		return 0;
 	}
 	CASE("log")

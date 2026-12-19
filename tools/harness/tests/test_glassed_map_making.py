@@ -78,6 +78,8 @@ NEGATIVE_CONTROLS = {
     "players-in": (("(!object_try_and_get_and_verify_type(object_index, _object_mask_scenery |\n\t\t_object_mask_device) ||",
                     "(0 ||"), "hides", "in the picture"),
     "pods-in": ((" || royale_loot_pod_crate(object_index));", ");"), "hides", "a supply pod in the picture"),
+    "pods-first": (("index < ROYALE_LOOT_POD_COUNT; index++)", "index < 2; index++)"), "hides", "the last supply pod in the picture"),
+    "pods-none": (("object_index != NONE && royale_loot.pods", "royale_loot.pods"), "hides", "a pod with no crate"),
     "hidden-always": (("return glassed_map.drawing && (!object", "return (!object"), "hides", "out of the player's own view"),
     # the costs written in every game
     "log-always": (("glassed_map.log = config_string(\"debug.network_test\")[0] != 0;", "glassed_map.log = TRUE;"), "log",
@@ -89,6 +91,9 @@ def generated(fault=None):
     island = read("port/linux/game/glassed_map.h") + "\n" + read("port/linux/game/glassed_map.c")
     code = re.sub(r'^#include [<"].*[>"].*$', "", island, flags=re.M) + "\n" + \
         function(read("source/render/render.c"), "render_glassed_map")
+    loot = read("port/linux/game/royale_loot.h")
+    code = re.search(r"^#define ROYALE_LOOT_POD_COUNT .*$", loot, re.M).group(0) + "\n" + \
+        function(read("port/linux/game/royale_loot.c"), "royale_loot_pod_crate") + "\n" + code
     return (("generated.inc", mutated(code, *fault) if fault else code),)
 
 
