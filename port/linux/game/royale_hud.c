@@ -340,7 +340,7 @@ static point2d royale_hud_point(
 }
 
 /* the digits' width and height, in the HUD's units */
-static void royale_hud_digit_size(
+void royale_hud_digit_size(
 	short *width,
 	short *height)
 {
@@ -363,6 +363,18 @@ static struct hud_color_definition const *royale_hud_timer_colors(
 	boolean time_up)
 {
 	return time_up ? &hud_globals->timer_definition.time_up_color : &hud_globals->timer_definition.color;
+}
+
+void royale_hud_timer_digits(
+	short local_player_index,
+	short right,
+	short top,
+	short value,
+	boolean flash,
+	real scale)
+{
+	royale_hud_number_at(local_player_index, right, top, value, 2, ROYALE_HUD_NUMBER_LEADING_ZEROS,
+		royale_hud_timer_colors(flash), flash, 0, scale);
 }
 
 /* a colour of the HUD's flashing as the timer's does, as a real colour */
@@ -445,8 +457,6 @@ static short royale_hud_nav_index(
 
 /* ---- the squadmate: the teammate triangle over them, their nav marker far
 off, downed flashing red */
-
-static void royale_hud_player_name(long player_index, wchar_t *name, short count);
 
 static void royale_hud_draw_mate_triangle(
 	long mate,
@@ -695,7 +705,7 @@ static void royale_hud_bar(
 		draw_quad(&fill, real_argb_color_to_pixel32(color));
 }
 
-static void royale_hud_player_name(
+void royale_hud_player_name(
 	long player_index,
 	wchar_t *name,
 	short count)

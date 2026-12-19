@@ -23,6 +23,13 @@ units); the squadmate's blip (where the view's player's mate is drawn,
 relative to the view's camera in world units), FALSE if none */
 boolean royale_hud_motion_sensor_shown(long player_index);
 boolean royale_hud_tracker_mate(short local_player_index, real_point2d *offset, boolean *downed);
+/* (glassed_map_screen.c's) a player's name, "-" for none; a number under a
+hundred in the timer's two digits, their right edge at x and their top at
+y in the view, scale times the counter's size, flashing as the timer does
+at its end; those digits' width and height at a scale of 1 */
+void royale_hud_player_name(long player_index, wchar_t *name, short count);
+void royale_hud_timer_digits(short local_player_index, short right, short top, short value, boolean flash, real scale);
+void royale_hud_digit_size(short *width, short *height);
 /* the player is the viewer's squadmate */
 boolean royale_hud_squadmate(long viewer_player_index, long player_index);
 

@@ -579,6 +579,7 @@ symbols in this file:
 #include "network_chat.h" /* port: port/linux/game/network_chat.c */
 #include "network_party.h" /* port: port/linux/game/network_party.c */
 #include "network_host_controls.h" /* port: port/linux/game/network_host_controls.c */
+#include "glassed_map.h" /* port: port/linux/game/glassed_map_screen.c */
 #include "network_admin.h" /* port: port/linux/game/network_admin.c */
 #include "halo_keyboard.h" /* port: port/linux/src/xinput_sdl.c */
 /* (network_server_manager_internal.h's: the host's game record) */
@@ -5699,12 +5700,17 @@ static void game_engine_post_rasterize_in_game(
 	{
 		real alpha = linear_to_non_linear_alpha(fade);
 
-		game_engine_rasterize_in_game_score(player_index, alpha);
+		/* (port: a Glassed game's map in the scores' place: glassed_map.h) */
+		if (glassed_map_draw((short)local_player_index, alpha))
+			game_engine_scoreboard_closed(local_player_index);
+		else
+			game_engine_rasterize_in_game_score(player_index, alpha);
 	}
 	else
 	{
 		/* (port: the scoreboard's scroll forgotten, its menu closed) */
 		game_engine_scoreboard_closed(local_player_index);
+		glassed_map_let_go((short)local_player_index);
 	}
 	/* (port: who is talking, in the first view, while the scores are not
 	shown) */
