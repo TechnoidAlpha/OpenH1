@@ -108,8 +108,9 @@ struct bitmap_data *glassed_map_island(struct glassed_map_box *box, real *across
 two edges */
 void glassed_map_line_cut(real *top, real *bottom);
 /* the glassed ground's, over the island's as it lies, made again once a
-second, over a few frames of being asked for: everything, or what is within radius (world units) of a place in
-the map's box (0 to 1 across and down it); NULL until it is made */
+second, over a few frames of being asked for: everything, or what is within
+radius (world units) of a place in the map's box (0 to 1 across and down
+it); NULL until it is made */
 struct bitmap_data *glassed_map_wash(boolean everything, real across, real down, real radius);
 
 #endif
