@@ -917,6 +917,43 @@ int main(int argc, char **argv)
 			"a team game's pings not by team");
 		return 0;
 	}
+	CASE("pings-late")
+	{
+		/* a player who joined late in a leaver's slot (its squad kept, its
+		state ELIMINATED): never sent nor shown that squad's pings; a mate
+		in the fight is, in each of its states. Squads of two: 2 and 3 */
+		static struct { short state; boolean sees; char const *name; } const states[] =
+		{
+			{ ROYALE_PLAYER_ELIMINATED, FALSE, "a late joiner in a leaver's slot (out)" },
+			{ ROYALE_PLAYER_SPECTATING, FALSE, "a spectating mate" },
+			{ ROYALE_PLAYER_GULAG, FALSE, "a mate in the gulag" },
+			{ ROYALE_PLAYER_NONE, FALSE, "a mate not in the game" },
+			{ ROYALE_PLAYER_IN_PELICAN, TRUE, "a mate riding in" },
+			{ ROYALE_PLAYER_FALLING, TRUE, "a falling mate" },
+			{ ROYALE_PLAYER_ALIVE, TRUE, "a living mate" },
+			{ ROYALE_PLAYER_DOWNED, TRUE, "a downed mate" }
+		};
+		short index;
+
+		for (index = 0; index < (short)NUMBEROF(states); index++)
+		{
+			fake_game(TRUE, TRUE, FALSE);
+			fake_state[2] = states[index].state;
+			CHECK(markers_sees(player_datum(3), player_datum(2)) == states[index].sees, "%s %s the squad's ping",
+				states[index].name, states[index].sees ? "does not see" : "sees");
+			CHECK(markers_sees(player_datum(3), player_datum(3)), "the pinger does not see their own");
+		}
+		/* and the pinger out of the fight: their last ping shown to no mate */
+		fake_game(TRUE, TRUE, FALSE);
+		fake_state[3] = ROYALE_PLAYER_ELIMINATED;
+		CHECK(!markers_sees(player_datum(3), player_datum(2)), "an out pinger's ping seen by a mate");
+		/* a team game's: by team, whatever the states */
+		fake_game(FALSE, FALSE, TRUE);
+		fake_state[2] = ROYALE_PLAYER_ELIMINATED;
+		player_datum(2)->team_index = 3;
+		CHECK(markers_sees(player_datum(3), player_datum(2)), "a team game's pings changed by Glassed's rule");
+		return 0;
+	}
 	fprintf(stderr, "no case %s\n", case_name);
 	return 2;
 }

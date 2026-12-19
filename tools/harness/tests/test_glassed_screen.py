@@ -15,7 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, constant, enum_with, function, mutated, read, run, structure  # noqa: E402
 
 CASES = ["map", "fire", "pod-state", "model", "callout-host", "callout-client", "callout-late", "pod-falls", "arrow",
-         "told", "words", "way", "tags", "squad-others", "squadmate", "enemy", "pings-gate", "pings-sees"]
+         "told", "words", "way", "tags", "squad-others", "squadmate", "enemy", "pings-gate", "pings-sees",
+         "pings-late"]
 
 # a fault, the case that must catch it, and the check's message it must fail at
 NEGATIVE_CONTROLS = {
@@ -112,8 +113,16 @@ NEGATIVE_CONTROLS = {
                           "if (pinger_squad == NONE || viewer_squad == NONE)"), "pings-sees",
                          "another squad sees the ping"),
     # a gulag fighter sees their squad's pings
-    "ping-gulag": (("return pinger_state != ROYALE_PLAYER_GULAG && viewer_state != ROYALE_PLAYER_GULAG;",
-                    "return TRUE;"), "pings-sees", "a gulag fighter"),
+    "ping-gulag": (("return glassed_screen_in_fight(viewer_state);", "return TRUE;"), "pings-sees", "a gulag fighter"),
+    # a late joiner in a leaver's slot (out) sees the squad's pings
+    "ping-late-joiner": (("return glassed_screen_in_fight(viewer_state);",
+                          "return viewer_state != ROYALE_PLAYER_GULAG;"), "pings-late",
+                         "a late joiner in a leaver's slot (out) sees"),
+    # an out pinger's ping still shown to the squad
+    "ping-pinger-out": (("\tif (!glassed_screen_in_fight(pinger_state))\n\t\treturn FALSE;\n", ""), "pings-late",
+                        "an out pinger's ping seen"),
+    # a downed mate taken for one out of the fight
+    "in-fight-no-downed": ((" ||\n\t\tstate == ROYALE_PLAYER_DOWNED;", ";"), "pings-late", "a downed mate"),
     # a ping let through in Royale
     "ping-royale": (("return royale_active() && royale_glassed();", "return royale_active();"), "pings-gate",
                     "pings let through in Royale"),
@@ -152,7 +161,8 @@ def generated(fault=None):
         function(screen, "glassed_screen_pod_arrow"), function(screen, "glassed_screen_pod_told"),
         function(screen, "glassed_screen_pod_word"), function(screen, "glassed_screen_way"),
         function(screen, "glassed_screen_tag_slots"),
-        function(screen, "glassed_screen_ping_seen"), function(screen, "glassed_screen_on"),
+        function(screen, "glassed_screen_in_fight"), function(screen, "glassed_screen_ping_seen"),
+        function(screen, "glassed_screen_on"),
         function(screen, "glassed_screen_slot"), function(screen, "glassed_screen_pings"),
         function(screen, "glassed_screen_ping_sees"), function(screen, "glassed_screen_ping_refused"),
         function(screen, "glassed_screen_pod_fall"), function(screen, "glassed_screen_callout_step"),

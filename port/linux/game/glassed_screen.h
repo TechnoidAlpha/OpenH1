@@ -251,8 +251,10 @@ fighter, spectator or one out, whose pings would reach no one but
 themselves */
 boolean glassed_screen_ping_refused(long player_index);
 /* who sees whose ping in a game without teams (pure): the pinger
-themselves; else another of the same squad, neither in the gulag (the
-squads as royale.h's, NONE for none; states as enum royale_player_state) */
+themselves; else another of the same squad, both in the fight (in the
+Pelican, falling, alive or down: never one in the gulag, watching, out or
+not in the game) (the squads as royale.h's, NONE for none; states as enum
+royale_player_state) */
 boolean glassed_screen_ping_seen(boolean same_player, short pinger_squad, short pinger_state, short viewer_squad,
 	short viewer_state);
 /* the game's: the viewer sees the pinger's pings (player indices) */

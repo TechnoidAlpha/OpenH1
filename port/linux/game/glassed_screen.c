@@ -405,6 +405,15 @@ short glassed_screen_tag_slots(
 	return count;
 }
 
+/* a player in this state is in the fight: on the island or riding to it,
+alive or down (not in the gulag, watching, out, or not in the game) */
+static boolean glassed_screen_in_fight(
+	short state)
+{
+	return state == ROYALE_PLAYER_IN_PELICAN || state == ROYALE_PLAYER_FALLING || state == ROYALE_PLAYER_ALIVE ||
+		state == ROYALE_PLAYER_DOWNED;
+}
+
 boolean glassed_screen_ping_seen(
 	boolean same_player,
 	short pinger_squad,
@@ -416,7 +425,11 @@ boolean glassed_screen_ping_seen(
 		return TRUE;
 	if (pinger_squad == NONE || viewer_squad == NONE || pinger_squad != viewer_squad)
 		return FALSE;
-	return pinger_state != ROYALE_PLAYER_GULAG && viewer_state != ROYALE_PLAYER_GULAG;
+	/* (both in the fight: a player out, a spectator, a gulag fighter or one
+	who joined late in a leaver's slot is neither sent nor shown them) */
+	if (!glassed_screen_in_fight(pinger_state))
+		return FALSE;
+	return glassed_screen_in_fight(viewer_state);
 }
 
 /* ---------- the game's */
