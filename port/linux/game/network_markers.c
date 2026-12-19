@@ -1109,6 +1109,31 @@ static boolean markers_pinged_by_another(
 	return FALSE;
 }
 
+/* (the host) why a player's ping is refused before their unit is looked
+at, or NULL: not a ping of the game; port: a Glassed player not in the
+fight (glassed_screen.c); a player the host muted */
+static char const *markers_host_refusal(
+	short player_index,
+	struct player_datum const *pinger,
+	byte kind,
+	real_point3d const *point)
+{
+	if (!pinger || pinger->quit_out_of_game || !markers_available() ||
+		(kind != _marker_kind_point && kind != _marker_kind_object) ||
+		!network_markers_point_valid(point->x, point->y, point->z))
+	{
+		return "not a ping of the game";
+	}
+	/* port: (a Glassed gulag fighter, spectator, one out or one not in the
+	game: glassed_screen.c) */
+	if (glassed_screen_ping_refused(player_index))
+		return "not playing on the island";
+	/* (a player the host muted for everyone: network_chat.c) */
+	if (markers_network_game() && network_chat_host_mute_minutes(player_index) > 0)
+		return "muted by the host";
+	return NULL;
+}
+
 /* (the host, or a game of this machine alone) a player's ping, checked,
 decided (a new one, or the last taken away), sent on and shown */
 static void markers_host_take(
@@ -1121,28 +1146,16 @@ static void markers_host_take(
 	struct marker *marker;
 	struct marker_message body;
 	unsigned long now = system_milliseconds();
+	char const *refusal;
 	long unit_index;
 	real_point3d shown = *point;
 	real last[3];
 	real here[3];
 
-	if (!pinger || pinger->quit_out_of_game || !markers_available() ||
-		(kind != _marker_kind_point && kind != _marker_kind_object) ||
-		!network_markers_point_valid(point->x, point->y, point->z))
+	refusal = markers_host_refusal(player_index, pinger, kind, point);
+	if (refusal)
 	{
-		markers_refused(player_index, "not a ping of the game");
-		return;
-	}
-	/* port: (a Glassed gulag fighter, spectator or one out: glassed_screen.c) */
-	if (glassed_screen_ping_refused(player_index))
-	{
-		markers_refused(player_index, "not playing on the island");
-		return;
-	}
-	/* (a player the host muted for everyone: network_chat.c) */
-	if (markers_network_game() && network_chat_host_mute_minutes(player_index) > 0)
-	{
-		markers_refused(player_index, "muted by the host");
+		markers_refused(player_index, refusal);
 		return;
 	}
 	/* (a player with a living unit, near enough the point) */

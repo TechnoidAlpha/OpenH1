@@ -16,7 +16,7 @@ from harness import CHECK_FAILED, build, constant, enum_with, function, mutated,
 
 CASES = ["map", "fire", "pod-state", "model", "callout-host", "callout-client", "callout-late", "pod-falls", "arrow",
          "told", "words", "way", "tags", "squad-others", "squad-shown", "squadmate", "enemy", "pings-gate",
-         "pings-sees", "pings-late"]
+         "pings-host", "pings-sees", "pings-late"]
 
 # a fault, the case that must catch it, and the check's message it must fail at
 NEGATIVE_CONTROLS = {
@@ -126,6 +126,10 @@ NEGATIVE_CONTROLS = {
                           "return state == ROYALE_PLAYER_GULAG || state == ROYALE_PLAYER_SPECTATING || "
                           "state == ROYALE_PLAYER_ELIMINATED;"), "pings-gate",
                          "a Glassed player not in the game's D-pad taken for pings"),
+    # the host's own check dropped: a changed build's ping from one out taken
+    "host-no-refusal": (("\tif (glassed_screen_ping_refused(player_index))\n"
+                         "\t\treturn \"not playing on the island\";\n", ""),
+                        "pings-host", "the host takes a Glassed gulag fighter's ping"),
     # the squad's tags for a viewer out (a late joiner in a leaver's slot)
     "tags-for-out": (("|| viewer_state == ROYALE_PLAYER_SPECTATING;",
                       "|| viewer_state == ROYALE_PLAYER_SPECTATING || viewer_state == ROYALE_PLAYER_ELIMINATED;"),
@@ -187,6 +191,10 @@ def generated(fault=None):
         function(screen, "glassed_screen_squad_others"),
         function(screen, "glassed_screen_ping_squadmate"),
         function(markers, "markers_available"), function(markers, "network_markers_pad_open"),
+        enum_with(markers, "_marker_kind_point,"),
+        re.search(r"^#define MARKER_WORLD_LIMIT .*$", markers, re.M).group(0),
+        function(markers, "network_markers_point_valid"), function(markers, "markers_network_game"),
+        function(markers, "markers_host_refusal"),
         function(markers, "markers_player_index"),
         function(markers, "markers_sees"), function(markers, "markers_unit_team"),
         function(markers, "markers_object_enemy")])

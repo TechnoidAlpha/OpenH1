@@ -26,7 +26,7 @@ Royale's). test_glassed_screen.py takes the code (generated.inc).
 /* the fake world of the pings: the game, its connection and its players */
 enum { _game_connection_local = 0, _game_connection_network_client, _game_connection_network_server };
 enum { _marker_config_on_bit = 0 };
-struct player_datum { short identifier; short team_index; long unit_index; };
+struct player_datum { short identifier; short team_index; long unit_index; boolean quit_out_of_game; };
 static struct { boolean in_game; boolean config_known; unsigned char config_flags; } markers_globals;
 static boolean fake_in_progress, fake_engine, fake_teams, fake_royale, fake_glassed;
 static short fake_connection;
@@ -44,6 +44,9 @@ static boolean royale_active(void) { return fake_royale; }
 static boolean royale_glassed(void) { return fake_glassed; }
 static short royale_squad_of(long player_index) { return fake_royale ? fake_squad[DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index)] : NONE; }
 static short royale_player_state(long player_index) { return fake_state[DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index)]; }
+/* the host's mute (network_chat.c's), in minutes */
+static short fake_mute;
+static short network_chat_host_mute_minutes(short player_index) { return fake_mute; }
 
 /* the pads (controller_remap.c's): port N plays local player N, whose
 player is the slot N's */
@@ -225,6 +228,7 @@ static void fake_players(void)
 		player_datum(slot)->identifier = (short)(0x1234 + slot);
 		player_datum(slot)->team_index = (short)slot;
 		player_datum(slot)->unit_index = NONE;
+		player_datum(slot)->quit_out_of_game = FALSE;
 		fake_squad[slot] = (short)(slot / 2);
 		fake_state[slot] = ROYALE_PLAYER_ALIVE;
 		fake_seats[slot / 2][slot % 2] = player(slot);
@@ -257,6 +261,7 @@ static void fake_game(boolean glassed, boolean royale, boolean teams)
 	fake_royale = royale;
 	fake_glassed = glassed;
 	fake_connection = _game_connection_network_server;
+	fake_mute = 0;
 }
 
 int main(int argc, char **argv)
@@ -917,6 +922,45 @@ int main(int argc, char **argv)
 			CHECK(network_markers_pad_open(0) && !glassed_screen_ping_refused(player(0)),
 				"a team game's player refused by Glassed's rule");
 		}
+		return 0;
+	}
+	CASE("pings-host")
+	{
+		/* the host's refusal (markers_host_refusal), whatever a changed
+		build sends: a Glassed player not in the fight is refused; one in
+		it is let through; a team game's players never by Glassed's rule */
+		static struct { short state; boolean refused; char const *name; } const states[] =
+		{
+			{ ROYALE_PLAYER_IN_PELICAN, FALSE, "rider" }, { ROYALE_PLAYER_FALLING, FALSE, "faller" },
+			{ ROYALE_PLAYER_ALIVE, FALSE, "living player" }, { ROYALE_PLAYER_DOWNED, FALSE, "downed player" },
+			{ ROYALE_PLAYER_GULAG, TRUE, "gulag fighter" }, { ROYALE_PLAYER_SPECTATING, TRUE, "spectator" },
+			{ ROYALE_PLAYER_ELIMINATED, TRUE, "player out" }, { ROYALE_PLAYER_NONE, TRUE, "player not in the game" }
+		};
+		real_point3d point = { 1.0f, 2.0f, 3.0f };
+		char const *refusal;
+		short index;
+
+		for (index = 0; index < (short)NUMBEROF(states); index++)
+		{
+			fake_game(TRUE, TRUE, FALSE);
+			fake_state[0] = states[index].state;
+			refusal = markers_host_refusal(0, player_datum(0), _marker_kind_point, &point);
+			CHECK(states[index].refused ? refusal && !strcmp(refusal, "not playing on the island") : !refusal,
+				"the host %s a Glassed %s's ping", states[index].refused ? "takes" : "refuses", states[index].name);
+		}
+		fake_game(FALSE, FALSE, TRUE);
+		fake_state[0] = ROYALE_PLAYER_ELIMINATED;
+		CHECK(!markers_host_refusal(0, player_datum(0), _marker_kind_point, &point),
+			"the host refuses a team game's player by Glassed's rule");
+		/* the checks around it still hold */
+		fake_game(TRUE, TRUE, FALSE);
+		fake_mute = 5;
+		refusal = markers_host_refusal(0, player_datum(0), _marker_kind_point, &point);
+		CHECK(refusal && !strcmp(refusal, "muted by the host"), "a muted player's ping taken");
+		fake_game(TRUE, TRUE, FALSE);
+		player_datum(0)->quit_out_of_game = TRUE;
+		refusal = markers_host_refusal(0, player_datum(0), _marker_kind_point, &point);
+		CHECK(refusal && !strcmp(refusal, "not a ping of the game"), "a ping from a player who quit taken");
 		return 0;
 	}
 	CASE("pings-sees")
