@@ -692,7 +692,8 @@ boolean glassed_screen_ping_refused(
 	if (!glassed_screen_on() || player_index == NONE)
 		return FALSE;
 	state = (short)royale_player_state(player_index);
-	return state == ROYALE_PLAYER_GULAG || state == ROYALE_PLAYER_SPECTATING || state == ROYALE_PLAYER_ELIMINATED;
+	/* (the same rule as who sees a ping: glassed_screen_ping_seen) */
+	return !glassed_screen_in_fight(state);
 }
 
 boolean glassed_screen_ping_sees(

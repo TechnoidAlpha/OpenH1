@@ -246,9 +246,9 @@ short glassed_screen_squad_others(long viewer_player_index, long *others, short 
 /* (network_markers.c's) pings are played in this game though it has no
 teams: a Glassed game's, for squads */
 boolean glassed_screen_pings(void);
-/* the player (a player index, or a slot) may not ping now: a Glassed gulag
-fighter, spectator or one out, whose pings would reach no one but
-themselves */
+/* the player (a player index, or a slot) may not ping now: a Glassed
+player not in the fight (a gulag fighter, a spectator, one out or one not
+in the game), whose pings would reach no one but themselves */
 boolean glassed_screen_ping_refused(long player_index);
 /* who sees whose ping in a game without teams (pure): the pinger
 themselves; else another of the same squad, both in the fight (in the

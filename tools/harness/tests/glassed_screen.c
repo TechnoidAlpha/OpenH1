@@ -861,15 +861,16 @@ int main(int argc, char **argv)
 		markers_globals.config_flags = (unsigned char)FLAG(_marker_config_on_bit);
 		CHECK(markers_available(), "a Glassed client refuses pings");
 		/* the D-pad's pings (network_markers_pad_open): a Glassed player on
-		the island or riding to it pings; a gulag fighter, a spectator and
-		one out keep the D-pad's strafe */
+		the island or riding to it pings; a gulag fighter, a spectator, one
+		out and one not in the game keep the D-pad's strafe */
 		{
 			static struct { short state; boolean pings; char const *name; } const states[] =
 			{
 				{ ROYALE_PLAYER_IN_PELICAN, TRUE, "riding" }, { ROYALE_PLAYER_FALLING, TRUE, "falling" },
 				{ ROYALE_PLAYER_ALIVE, TRUE, "alive" }, { ROYALE_PLAYER_DOWNED, TRUE, "downed" },
 				{ ROYALE_PLAYER_GULAG, FALSE, "gulag fighter" }, { ROYALE_PLAYER_SPECTATING, FALSE, "spectator" },
-				{ ROYALE_PLAYER_ELIMINATED, FALSE, "player out" }
+				{ ROYALE_PLAYER_ELIMINATED, FALSE, "player out" },
+				{ ROYALE_PLAYER_NONE, FALSE, "player not in the game" }
 			};
 			short index;
 

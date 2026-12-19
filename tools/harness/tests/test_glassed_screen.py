@@ -97,8 +97,8 @@ NEGATIVE_CONTROLS = {
     "enemy-mate-riding": ((" &&\n\t\t\t!glassed_screen_ping_squadmate(markers_player_index(viewer), rider_index))",
                            ")"), "enemy", "a squadmate riding taken for an enemy player"),
     # a Glassed gulag fighter's pings let through
-    "ping-gulag-refused": (("return state == ROYALE_PLAYER_GULAG || state == ROYALE_PLAYER_SPECTATING ||",
-                            "return state == ROYALE_PLAYER_SPECTATING ||"), "pings-gate",
+    "ping-gulag-refused": (("return !glassed_screen_in_fight(state);",
+                            "return !glassed_screen_in_fight(state) && state != ROYALE_PLAYER_GULAG;"), "pings-gate",
                            "a Glassed gulag fighter's D-pad taken for pings"),
     # the D-pad taken for pings whoever the player is
     "pad-open-anyone": ((" &&\n\t\t!glassed_screen_ping_refused(local_player_get_player_index("
@@ -121,6 +121,11 @@ NEGATIVE_CONTROLS = {
     # an out pinger's ping still shown to the squad
     "ping-pinger-out": (("\tif (!glassed_screen_in_fight(pinger_state))\n\t\treturn FALSE;\n", ""), "pings-late",
                         "an out pinger's ping seen"),
+    # a player not in the game left free to ping (the refusal's old list)
+    "refused-not-none": (("return !glassed_screen_in_fight(state);",
+                          "return state == ROYALE_PLAYER_GULAG || state == ROYALE_PLAYER_SPECTATING || "
+                          "state == ROYALE_PLAYER_ELIMINATED;"), "pings-gate",
+                         "a Glassed player not in the game's D-pad taken for pings"),
     # a downed mate taken for one out of the fight
     "in-fight-no-downed": ((" ||\n\t\tstate == ROYALE_PLAYER_DOWNED;", ";"), "pings-late", "a downed mate"),
     # a ping let through in Royale
