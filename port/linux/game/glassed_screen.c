@@ -709,7 +709,8 @@ boolean glassed_screen_ping_refused(
 	if (!glassed_screen_on() || player_index == NONE)
 		return FALSE;
 	state = (short)royale_player_state(player_index);
-	/* (the same rule as who sees a ping: glassed_screen_ping_seen) */
+	/* (the same rule on the state as who sees a ping, glassed_screen_ping_seen, which asks for one squad too: a
+	player without a mate pings for themselves, as a team of one does) */
 	return !glassed_screen_in_fight(state);
 }
 

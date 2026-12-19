@@ -227,3 +227,14 @@ def test_royale_unchanged_by_the_gate():
     hud = read("port/linux/game/royale_hud.c")
     assert "!game_engine_has_teams() && !glassed_screen_pings()" in markers
     assert "royale_hud_draw_mate(local_player_index, player_index, royale_squadmate_of(player_index));" in hud
+
+
+def test_the_game_asks_the_rules():
+    """the map's model asks who is shown the squad before it lists them, and the host asks for its refusal, and stops
+    on one, before anything else"""
+    screen = read("port/linux/game/glassed_screen.c")
+    markers = read("port/linux/game/network_markers.c")
+    assert screen.count("glassed_screen_squad_shown((short)royale_player_state(viewer)) ?\n"
+        "\t\tglassed_screen_squad_members(squad, members) : 0;") == 1
+    assert markers.count("\trefusal = markers_host_refusal(player_index, pinger, kind, point);\n"
+        "\tif (refusal)\n\t{\n\t\tmarkers_refused(player_index, refusal);\n\t\treturn;\n\t}\n") == 1
