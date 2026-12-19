@@ -2467,8 +2467,8 @@ static void glassed_ai_boss_test_second(
 
 /* the gametype's Covenant, each tick from the drop: the host draws and
 places the squads and tells each unit's death and each player's; every
-machine (a client finding the units as they reach it) logs each unit each
-second and counts them at second 60 and at RESULTS */
+machine (a client finding the units as they reach it) counts them at second
+60 and at RESULTS, and in a network test logs each unit each second */
 static void glassed_ai_covenant_tick(
 	void)
 {

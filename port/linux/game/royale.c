@@ -1291,6 +1291,9 @@ static char const *royale_beacon_call_broken(
 	boolean hit = vitality < call->vitality - 0.001f;
 
 	call->vitality = vitality;
+	/* (first: the rules have put one who left out for good already) */
+	if (!mate_datum || mate_datum->quit_out_of_game)
+		return "the mate left the game";
 	if (!royale_beacon_slot_allowed(slot, call->beacon))
 	{
 		if (royale.rules.slots[slot].state != ROYALE_RULES_ALIVE)
@@ -1301,8 +1304,6 @@ static char const *royale_beacon_call_broken(
 			return "the mate is no longer out watching";
 		return "not allowed";
 	}
-	if (!mate_datum || mate_datum->quit_out_of_game)
-		return "the mate left the game";
 	if (unit_index == NONE)
 		return "the caller has no unit";
 	if (object_get(unit_index)->object.parent_object_index != NONE)
@@ -2127,23 +2128,11 @@ boolean royale_absorb_lethal_damage(
 	return TRUE;
 }
 
-/* a downed player's controls: crawling (crouched), no shots, grenades, melee,
-jumps, swaps or equipment; the action only to leave a vehicle's seat */
-static word royale_downed_controls(
-	word flags,
-	boolean seated)
-{
-	return (word)((flags & ~(UNIT_CONTROL_GUNNER_MASK | FLAG(_unit_control_jump_bit) |
-		FLAG(_unit_control_use_equipment_bit) | (seated ? 0 : FLAG(_unit_control_action_bit)))) |
-		FLAG(_unit_control_crouch_modifier_bit));
-}
-
 void royale_player_control(
 	long player_index,
 	struct unit_control_data *control)
 {
 	long slot = royale_slot(player_index);
-	struct player_datum *player;
 
 	if (!royale_active() || slot == NONE)
 		return;
@@ -2151,9 +2140,11 @@ void royale_player_control(
 		royale.action_held[slot] = TRUE;
 	if (royale.rules.slots[slot].state != ROYALE_RULES_DOWNED)
 		return;
-	player = player_try_and_get(player_index);
-	control->control_flags = royale_downed_controls(control->control_flags, player && player->unit_index != NONE &&
-		object_get(player->unit_index)->object.parent_object_index != NONE);
+	/* (crawling: crouched, slow, no shots, grenades, melee, jumps, swaps or
+	equipment) */
+	control->control_flags = (word)((control->control_flags & ~(UNIT_CONTROL_GUNNER_MASK |
+		FLAG(_unit_control_jump_bit) | FLAG(_unit_control_use_equipment_bit) | FLAG(_unit_control_action_bit))) |
+		FLAG(_unit_control_crouch_modifier_bit));
 	control->primary_trigger = 0.0f;
 	control->throttle.i *= ROYALE_CRAWL_SPEED;
 	control->throttle.j *= ROYALE_CRAWL_SPEED;
