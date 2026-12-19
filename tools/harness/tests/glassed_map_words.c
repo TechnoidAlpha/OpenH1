@@ -31,8 +31,10 @@ typedef unsigned int pixel32;
 typedef struct { real x, y; } real_point2d;
 typedef struct { real i, j; } real_vector2d;
 typedef struct { short y0, x0, y1, x1; } rectangle2d;
+typedef struct { real red, green, blue; } real_rgb_color;
+typedef struct { real alpha, red, green, blue; } real_argb_color;
 struct bitmap_data { short width, height; };
-struct render_camera { rectangle2d viewport_bounds; };
+struct render_camera { rectangle2d viewport_bounds, window_bounds; };
 struct player_datum { long unit_index; };
 
 #include "fire.inc"
@@ -42,7 +44,7 @@ struct royale_map_config { char map_name[64]; struct royale_bounds bounds; };
 struct royale_glassed_config { real land_minimum[2]; real land_maximum[2]; short gulag_closes_at_surge; };
 
 /* ---------- the game */
-static struct { struct render_camera camera; long frame_index; } render = { { { 0, 0, 480, 853 } } };
+static struct { struct render_camera camera; long frame_index; } render = { { { 0, 0, 480, 853 }, { 0, 0, 480, 853 } } };
 static int fake_there, *hud_globals = &fake_there;
 static struct royale_map_config const fake_map_config = { "b30", B30_BOUNDS };
 static struct royale_glassed_config const fake_glassed_config = { B30_LAND_MINIMUM, B30_LAND_MAXIMUM, B30_GULAG_SURGE };
@@ -53,9 +55,11 @@ static enum royale_player_state fake_mate_state = ROYALE_PLAYER_ALIVE;
 static short fake_phase = ROYALE_PHASE_PLAY;
 static struct royale_map_config const *royale_map_config_get(void) { return &fake_map_config; }
 static struct royale_glassed_config const *royale_glassed_config_get(void) { return &fake_glassed_config; }
-static boolean royale_glassed(void) { return TRUE; }
+static boolean fake_glassed = TRUE;
+static boolean royale_glassed(void) { return fake_glassed; }
 static short royale_phase(void) { return fake_phase; }
-static long royale_match_time(void) { return 1234; }
+static long fake_now = 1234;
+static long royale_match_time(void) { return fake_now; }
 static enum royale_player_state royale_player_state(long player_index)
 {
 	return player_index ? fake_mate_state : fake_state;
@@ -92,6 +96,9 @@ static short royale_beacon_calling(long player_index, real *progress)
 }
 static short royale_beacon_in_reach(long player_index) { return fake_in_reach ? 2 : NONE; }
 static real royale_revive_progress(long player_index) { return fake_revive; }
+static long fake_downed_left = 100;
+static long royale_downed_ticks_left(long player_index) { return fake_downed_left; }
+static long royale_bleed_out_ticks(void) { return 30 * 30; }
 static void royale_hud_player_name(long player_index, wchar_t *name, short count)
 {
 	static wchar_t const sam[] = L"SAM";
@@ -145,7 +152,7 @@ static void usnprintf(wchar_t *text, long count, wchar_t const *format, ...)
 /* ---------- what is put on the screen, written down */
 struct glassed_map_view;
 struct glassed_map_sprite;
-static struct { char text[96]; real x, y, width; short justification; } fake_text[64];
+static struct { char text[96]; real x, y, width; short justification; pixel32 color; } fake_text[64];
 static long fake_text_count;
 static struct { struct glassed_map_sprite const *sprite; real x, y, turn; pixel32 color; } fake_sprites[96];
 static long fake_sprite_count;
@@ -170,6 +177,7 @@ static void glassed_map_text(struct glassed_map_view const *view, real x, real y
 	fake_text[fake_text_count].y = y;
 	fake_text[fake_text_count].width = width;
 	fake_text[fake_text_count].justification = justification;
+	fake_text[fake_text_count].color = color & 0xFFFFFF;
 	fake_text_count++;
 }
 static void glassed_map_sprite_draw(struct glassed_map_sprite const *sprite, real x, real y, real size, real turn,
@@ -205,7 +213,59 @@ static void fake_screen_clear(void)
 	fake_text_count = fake_sprite_count = fake_quad_count = fake_box_count = 0;
 }
 
+/* ---------- the HUD's own warning (royale_hud.c's), its arrow written down */
+#define TICKS_PER_SECOND 30
+struct hud_color_definition { pixel32 color; };
+static struct { long warning_since[MAXIMUM_LOCAL_PLAYERS]; short nav_index; } royale_hud = { { NONE, NONE, NONE, NONE } };
+static struct hud_color_definition const fake_colors;
+static real_point3d fake_arrow;
+static long fake_arrows, fake_metres, fake_metres_drawn, fake_warnings;
+static long royale_hud_living_unit(long player_index) { return 5; }
+static boolean royale_hud_font(long *font_index, short *line) { *font_index = 0; *line = 16; return TRUE; }
+static void offset_rectangle2d(rectangle2d *rectangle, short x, short y) { }
+static long game_time_get(void) { return fake_now; }
+static void royale_hud_row(short row, short *top, short *bottom) { *top = 40; *bottom = 56; }
+static struct hud_color_definition const *royale_hud_timer_colors(boolean time_up) { return &fake_colors; }
+static real_argb_color royale_hud_text_color(real alpha) { real_argb_color color = { 1.0f, 1.0f, 1.0f, 1.0f }; return color; }
+static real_argb_color royale_hud_flash_color(struct hud_color_definition const *colors, boolean flash, long since)
+{
+	return royale_hud_text_color(1.0f);
+}
+static void royale_hud_number_at(short local_player_index, short right, short top, short value, char digits, byte flags,
+	struct hud_color_definition const *colors, boolean flash, long since, real scale)
+{
+	if (scale != 1.5f)
+		return;
+	fake_metres = value;
+	fake_metres_drawn++;
+}
+static void royale_hud_text(rectangle2d const *bounds, short justification, wchar_t const *text, real_argb_color const *color)
+{
+	fake_warnings += text[0] == 'W' && text[1] == 'A';
+}
+static short royale_hud_nav_index(void) { return 0; }
+static void unit_get_head_position(long unit_index, real_point3d *head) { *head = fake_place; }
+static boolean hud_render_nav_point_colored(short local_player_index, real_point3d const *position, short nav_index,
+	short waypoint_type, real_rgb_color const *color, real alpha, real_point2d *drawn_position, real *half_height,
+	short *drawn_type)
+{
+	fake_arrow = *position;
+	fake_arrows++;
+	return TRUE;
+}
+
+/* (how often the nearest safe ground is looked for) */
+static long fake_searches;
+static boolean searched(boolean target, real margin, real *x, real *y)
+{
+	fake_searches++;
+	return royale_beam_refuge(target, margin, x, y);
+}
+#define royale_beam_refuge searched
+
 #include "screen.inc"
+
+#undef royale_beam_refuge
 
 void menu_shape_rounded_box_band(real x0, real y0, real x1, real y1, real radius, real edge, pixel32 fill,
 	pixel32 color, real band_y0, real band_y1, real fade_low, real fade_high) { }
@@ -329,14 +389,15 @@ static void fake_draw(real width, real height)
 	glassed_map_screen(view, &fake_model, 0.9f, 0.9f);
 }
 
-/* the words that begin so (NONE: no such), and how often just these were */
 /* the scoreboard's control held by a local player long enough for the map */
+static real fade;
 static void fake_hold(short local_player_index)
 {
-	glassed_map_control(local_player_index, TRUE, FALSE, 0.1f);
-	glassed_map_control(local_player_index, TRUE, FALSE, 1.0f);
+	glassed_map_control(local_player_index, TRUE, 0.1f, &fade);
+	glassed_map_control(local_player_index, TRUE, 1.0f, &fade);
 }
 
+/* the words that begin so (NONE: no such), and how often just these were */
 static long fake_said(char const *words)
 {
 	long index;
@@ -423,6 +484,64 @@ static struct glassed_map_sprite const *sprite_at(real x, real y, pixel32 *color
 	return NULL;
 }
 
+/* the land a surge that lands at a target leaves, a place every four units
+(the test's own: the island file's box and its corners cut off) */
+static real_point2d safe_places[4096];
+static long safe_count;
+static boolean on_land(real x, real y, real inside)
+{
+	static real const corners[4] = B30_LAND_CORNERS;
+
+	return x >= land_minimum[0] + inside && x <= land_maximum[0] - inside && y >= land_minimum[1] + inside &&
+		y <= land_maximum[1] - inside && x + y <= corners[0] - inside && y - x <= corners[1] - inside &&
+		-x - y <= corners[2] - inside && x - y <= corners[3] - inside;
+}
+static boolean stays_safe(real x, real y, real target_reach)
+{
+	real from_x = x - royale_beam.geometry.point.x, from_y = y - royale_beam.geometry.point.y;
+
+	return on_land(x, y, 0.0f) && sqrtf(from_x * from_x + from_y * from_y) > target_reach;
+}
+static void safe_places_find(real target_reach)
+{
+	real x, y;
+
+	for (safe_count = 0, x = land_minimum[0]; x <= land_maximum[0]; x += 4.0f)
+	{
+		for (y = land_minimum[1]; y <= land_maximum[1]; y += 4.0f)
+		{
+			if (safe_count < NUMBEROF(safe_places) && stays_safe(x, y, target_reach))
+			{
+				safe_places[safe_count].x = x;
+				safe_places[safe_count++].y = y;
+			}
+		}
+	}
+}
+/* whether land that stays safe, no farther than it need be, is that way
+from a place (a word's way: within an eighth of a turn) */
+static boolean leads_to_safe(real x, real y, real way_x, real way_y)
+{
+	real nearest = 1.0e9f;
+	long index;
+
+	for (index = 0; index < safe_count; index++)
+	{
+		real dx = safe_places[index].x - x, dy = safe_places[index].y - y;
+
+		nearest = MIN(nearest, sqrtf(dx * dx + dy * dy));
+	}
+	for (index = 0; index < safe_count; index++)
+	{
+		real dx = safe_places[index].x - x, dy = safe_places[index].y - y;
+		real away = sqrtf(dx * dx + dy * dy);
+
+		if (away < 12.0f || (away <= nearest * 1.25f + 12.0f && dx * way_x + dy * way_y > 0.9f * away))
+			return TRUE;
+	}
+	return FALSE;
+}
+
 /* what is said of the fire to a player at x, y so many seconds into PLAY */
 enum { SAID_NOWHERE, SAID_AWAY, SAID_HERE, SAID_OUTSIDE, SAID_GLASSED, NUMBER_OF_SAID };
 static long said_count[NUMBER_OF_SAID];
@@ -439,6 +558,7 @@ static void check_words(long seconds, real front, real target, real x, real y)
 
 	fake_place.x = x;
 	fake_place.y = y;
+	fake_now += TICKS;
 	fake_words();
 	way = fake_said("Safe ground is ");
 	if (front >= 1.0f)
@@ -487,11 +607,11 @@ static void check_words(long seconds, real front, real target, real x, real y)
 		CHECK(from_bounds(x + to_x, y + to_y) <= from_bounds(x, y) + 0.001f, "%lds at %.0f %.0f, off the play area: sent "
 			"farther out: %s", seconds, x, y, fake_text[way].text);
 		said_count[SAID_OUTSIDE]++;
-		return;
 	}
-	CHECK((to_x * from_x + to_y * from_y) / from > 0.92f, "%lds at %.0f %.0f, not away from the beam: %s", seconds, x, y,
+	else
+		said_count[SAID_AWAY]++;
+	CHECK(leads_to_safe(x, y, to_x, to_y), "%lds at %.0f %.0f, no safe ground that way: %s", seconds, x, y,
 		fake_text[way].text);
-	said_count[SAID_AWAY]++;
 }
 
 /* a point of the world in the view drawn */
@@ -521,6 +641,7 @@ int main(int argc, char **argv)
 				fake_fire((real)round / 16.0f, seconds * TICKS);
 				fake_model_make();
 				fire_at(seconds * TICKS, &front, &target, &surge);
+				safe_places_find(royale_beam_ring_reach(&royale_beam.geometry, target));
 				for (x = -125.0f + (real)(seconds % 7); x < 140.0f; x += 43.0f)
 				{
 					for (y = -115.0f + (real)(seconds % 5); y < 110.0f; y += 37.0f)
@@ -538,6 +659,240 @@ int main(int argc, char **argv)
 		}
 		for (round = 0; round < NUMBER_OF_SAID; round++)
 			CHECK(said_count[round] > 1000, "words %d met only %ld times", round, said_count[round]);
+		return 0;
+	}
+	CASE("walk")
+	{
+		/* a player who walks the way they are told, and asks again as they
+		go, comes to land that stays safe, and by a way hardly longer than
+		it need be: from all over the island and off it, before each surge
+		that leaves any, the beam all the way round */
+		static long const before[] = { 100, 200, 300, 380 };
+		long walks = 0;
+		short round, stage;
+
+		for (round = 0; round < 24; round++)
+		{
+			for (stage = 0; stage < NUMBEROF(before); stage++)
+			{
+				real front, target, reach, start_x, start_y;
+				short surge;
+
+				fake_fire((real)round / 24.0f, before[stage] * TICKS);
+				fake_model_make();
+				fire_at(before[stage] * TICKS, &front, &target, &surge);
+				if (target >= 1.0f)
+					continue;
+				reach = royale_beam_ring_reach(&royale_beam.geometry, target);
+				for (start_x = -110.0f; start_x < 130.0f; start_x += 13.0f)
+				{
+					for (start_y = -110.0f; start_y < 105.0f; start_y += 13.0f)
+					{
+						real x = start_x, y = start_y, least = start_x, far_y = start_y, need, walked = 0.0f;
+
+						bots_royale_ring_refuge(royale_beam.geometry.point.x, royale_beam.geometry.point.y, reach,
+							&royale_beam.geometry.land, 3.0f, &least, &far_y);
+						need = sqrtf((least - x) * (least - x) + (far_y - y) * (far_y - y));
+						for (;; walked += 1.0f, fake_now += 12)
+						{
+							long way;
+							real angle;
+
+							fake_place.x = x;
+							fake_place.y = y;
+							fake_words();
+							way = fake_said("Safe ground is ");
+							if (way == NONE)
+								break;
+							CHECK(walked < need * 1.3f + 8.0f, "surge %d from %.0f %.0f, the beam at %.0f %.0f: no safe ground "
+								"after %.0f, %.0f away at first; now at %.0f %.0f: %s", surge, start_x, start_y,
+								royale_beam.geometry.point.x, royale_beam.geometry.point.y, walked, need, x, y, fake_text[way].text);
+							angle = (real)way_said(fake_text[way].text) * 0.25f * 3.14159265f;
+							x += cosf(angle);
+							y += sinf(angle);
+						}
+						CHECK(fake_times_said("You are on safe ground.") == 1, "surge %d from %.0f %.0f: %s", surge, start_x, start_y,
+							fake_text[1].text);
+						if (walked > 0.0f)
+						{
+							walks++;
+							/* (from the sea beside the land, where it is safe too, as near) */
+							CHECK(!on_land(start_x, start_y, 0.0f) || on_land(x, y, -4.0f), "surge %d from %.0f %.0f, the beam at %.0f %.0f: sent off the land, to %.0f %.0f",
+								surge, start_x, start_y, royale_beam.geometry.point.x, royale_beam.geometry.point.y, x, y);
+						}
+					}
+				}
+			}
+		}
+		CHECK(walks > 5000, "only %ld walks", walks);
+		/* (a place it was wrong at: the beam to the south-west, the land
+		left to the east) */
+		memset(glassed_map_refuges, 0, sizeof(glassed_map_refuges));
+		fake_fire(0.0f, 300 * TICKS);
+		royale_beam.geometry.point.x = -95.0f;
+		royale_beam.geometry.point.y = -135.0f;
+		bots_royale_land_reach(&royale_beam.geometry.land, -95.0f, -135.0f, &royale_beam.geometry.nearest,
+			&royale_beam.geometry.farthest);
+		fake_model_make();
+		fake_place.x = -80.0f;
+		fake_place.y = -52.0f;
+		fake_words();
+		CHECK(fake_times_said("Safe ground is north-east.") == 1, "at -80 -52: %s", fake_text[1].text);
+		return 0;
+	}
+	CASE("steady")
+	{
+		/* where two places are as near (a surge that goes farther in than the
+		island file's third, which leaves one piece of land: two corners of it
+		left), one way however the player stands about there; and the search run a few times a second, not a frame;
+		another player's their own, and none kept from a match to the next */
+		long places = 0;
+		short round, last = 0;
+
+		for (round = 0; round < 96 * 3; round++)
+		{
+			real x, y;
+
+			fake_fire((real)(round / 3) / 96.0f, 300 * TICKS);
+			royale_beam.status.target = 0.91f + 0.03f * (real)(round % 3);
+			for (y = -70.0f; y < 70.0f; y += 10.0f)
+			{
+				for (x = -75.0f; x < 95.0f; x += 0.5f)
+				{
+					real one_x = x, one_y = y, two_x = x + 0.5f, two_y = y;
+					struct royale_beam_hud_state beam;
+					real_vector2d first;
+					real apart, away;
+					long step, changes = 0;
+
+					royale_beam_refuge(TRUE, 3.0f, &one_x, &one_y);
+					royale_beam_refuge(TRUE, 3.0f, &two_x, &two_y);
+					apart = hypotf(one_x - two_x, one_y - two_y);
+					away = hypotf(one_x - x, one_y - y);
+					/* (another way: seven degrees and more to the side) */
+					if (away < 15.0f || apart < 0.125f * away)
+						continue;
+					places++;
+					last = round;
+					fake_place.x = x;
+					fake_place.y = y;
+					glassed_map_screen_reset();
+					for (step = 0; step < 40; step++, fake_now += 12)
+					{
+						real_point3d stand = { x + (step & 1 ? 0.5f : 0.0f), y, 0.0f };
+
+						memset(&beam, 0, sizeof(beam));
+						CHECK(glassed_map_safe_way(0, &stand, &beam), "no way at %.1f %.1f", x, y);
+						changes += step && beam.safe.i * first.i + beam.safe.j * first.j < 0.995f;
+						first.i = beam.safe.i;
+						first.j = beam.safe.j;
+					}
+					CHECK(!changes, "standing about at %.1f %.1f, the way changed %ld times", x, y, changes);
+				}
+			}
+		}
+		CHECK(places > 20, "only %ld places with two as near", places);
+		fake_fire((real)(last / 3) / 96.0f, 300 * TICKS);
+		royale_beam.status.target = 0.91f + 0.03f * (real)(last % 3);
+		fake_model_make();
+		for (fake_searches = 0, round = 0; round < 120; round++)
+		{
+			fake_now += round & 1;
+			fake_words();
+		}
+		CHECK(fake_searches >= 4 && fake_searches <= 7, "safe ground looked for %ld times in two seconds", fake_searches);
+		fake_searches = 0;
+		fake_drawn.local_player_index = 1;
+		fake_words();
+		CHECK(fake_searches == 1, "another player told the first one's");
+		glassed_map_screen_reset();
+		fake_words();
+		CHECK(fake_searches == 2, "kept after the match");
+		/* a surge that ends farther in than the last: what was safe from
+		that is not kept, not for a frame */
+		for (round = 0; round < 24; round++)
+		{
+			real_point3d stand = { 0.0f, 0.0f, 0.0f };
+			struct royale_beam_hud_state beam;
+			real front, target;
+			short surge;
+
+			fake_fire((real)round / 24.0f, 100 * TICKS);
+			stand.x = 0.3f * royale_beam.geometry.point.x;
+			stand.y = 0.3f * royale_beam.geometry.point.y;
+			memset(&beam, 0, sizeof(beam));
+			glassed_map_safe_way(0, &stand, &beam);
+			fake_fire((real)round / 24.0f, 300 * TICKS);
+			fire_at(300 * TICKS, &front, &target, &surge);
+			glassed_map_safe_way(0, &stand, &beam);
+			CHECK(stays_safe(stand.x + beam.safe.i * (beam.away + 3.0f), stand.y + beam.safe.j * (beam.away + 3.0f),
+				royale_beam_ring_reach(&royale_beam.geometry, target)), "still sent where the last surge left safe");
+		}
+		return 0;
+	}
+	CASE("hud-arrow")
+	{
+		/* (royale_hud.c's) the HUD's arrow: to the land the map sends to,
+		its metres the way there; none once there is none. Royale's as it
+		ever was, straight from the beam, always */
+		long seen = 0, none = 0;
+		short round;
+		long seconds;
+
+		for (round = 0; round < 16; round++)
+		{
+			for (seconds = 0; seconds < B30_SECONDS; seconds += 4)
+			{
+				real front, target, reach, x, y;
+				short surge;
+
+				fake_fire((real)round / 16.0f, seconds * TICKS);
+				fake_model_make();
+				fire_at(seconds * TICKS, &front, &target, &surge);
+				reach = royale_beam_ring_reach(&royale_beam.geometry, target);
+				for (x = -70.0f; x < 100.0f; x += 23.0f)
+				{
+					for (y = -70.0f; y < 75.0f; y += 23.0f)
+					{
+						struct royale_beam_hud_state beam;
+						real dx, dy, away;
+
+						fake_place.x = x;
+						fake_place.y = y;
+						fake_now += TICKS;
+						fake_glassed = TRUE;
+						fake_arrows = fake_metres_drawn = fake_warnings = 0;
+						royale_hud_draw_beam(0, 0);
+						CHECK(fake_arrows == fake_metres_drawn, "%ld arrows and %ld ways in metres", fake_arrows, fake_metres_drawn);
+						CHECK(target < 1.0f || !fake_arrows, "%lds at %.0f %.0f: an arrow with no safe ground left", seconds, x, y);
+						none += target >= 1.0f && fake_warnings;
+						CHECK(target >= 1.0f || fake_arrows == fake_warnings, "%lds at %.0f %.0f: %ld warnings, %ld arrows", seconds,
+							x, y, fake_warnings, fake_arrows);
+						if (fake_arrows)
+						{
+							dx = fake_arrow.x - x;
+							dy = fake_arrow.y - y;
+							away = sqrtf(dx * dx + dy * dy);
+							CHECK(stays_safe(fake_arrow.x, fake_arrow.y, reach), "%lds at %.0f %.0f: the HUD's arrow to %.0f %.0f, which "
+								"burns", seconds, x, y, fake_arrow.x, fake_arrow.y);
+							CHECK(fabsf((real)fake_metres - away * 3.048f) <= 1.0f, "%ldm to ground %.0fm away", fake_metres, away * 3.048f);
+							fake_words();
+							CHECK(way_said(fake_text[fake_said("Safe ground is ")].text) == (glassed_screen_way(dx, dy) & 7),
+								"%lds at %.0f %.0f: the HUD's arrow another way: %s", seconds, x, y,
+								fake_text[fake_said("Safe ground is ")].text);
+							seen++;
+						}
+						fake_glassed = FALSE;
+						fake_arrows = fake_warnings = 0;
+						royale_hud_draw_beam(0, 0);
+						royale_beam_hud_state(&fake_place, &beam);
+						CHECK(fake_arrows == fake_warnings && (!fake_arrows || (fake_arrow.x == x + beam.safe.i * (beam.away + 3.0f) &&
+							fake_arrow.y == y + beam.safe.j * (beam.away + 3.0f))), "Royale's arrow moved");
+					}
+				}
+			}
+		}
+		CHECK(seen > 1000 && none > 1000, "only %ld arrows, and %ld places with none left", seen, none);
 		return 0;
 	}
 	CASE("watching")
@@ -841,6 +1196,45 @@ int main(int argc, char **argv)
 		}
 		return 0;
 	}
+	CASE("downed")
+	{
+		/* a downed player's own line, in the same places: how long is left,
+		red, then their revive, each with its bar */
+		static struct { real width, height; } const views[] = { { 853.0f, 480.0f }, { 853.0f, 240.0f } };
+		short index;
+
+		fake_state = ROYALE_PLAYER_DOWNED;
+		fake_may_call = fake_callable = TRUE;
+		fake_fire(0.0f, 100 * TICKS);
+		fake_model_make();
+		for (index = 0; index < NUMBEROF(views); index++)
+		{
+			long text, box;
+
+			fake_revive = 0.0f;
+			fake_downed_left = 450;
+			fake_draw(views[index].width, views[index].height);
+			text = fake_said("DOWNED  -  HOLD ON FOR A REVIVE  16");
+			CHECK(text != NONE && fake_text[text].color == GLASSED_MAP_RED, "a downed player not told how long is left");
+			CHECK(fake_said("DOUBLE TAP") == NONE && fake_said("SAM IS") == NONE, "a downed player told another thing too");
+			for (box = fake_box_count - 1; box > 0 && (fake_boxes[box].fill != GLASSED_MAP_RED ||
+				fake_boxes[box].y0 != fake_boxes[box - 1].y0); box--)
+				;
+			CHECK(box > 0 && fabsf((fake_boxes[box].x1 - fake_boxes[box].x0) /
+				(fake_boxes[box - 1].x1 - fake_boxes[box - 1].x0) - 0.5f) < 0.01f, "no bar of what is left");
+			fake_revive = 0.25f;
+			fake_draw(views[index].width, views[index].height);
+			text = fake_said("BEING REVIVED");
+			CHECK(text != NONE && fake_text[text].color == GLASSED_MAP_PALE && fake_said("DOWNED") == NONE,
+				"a downed player not told of their revive");
+			for (box = fake_box_count - 1; box > 0 && (fake_boxes[box].fill != GLASSED_MAP_PALE ||
+				fake_boxes[box].y0 != fake_boxes[box - 1].y0); box--)
+				;
+			CHECK(box > 0 && fabsf((fake_boxes[box].x1 - fake_boxes[box].x0) /
+				(fake_boxes[box - 1].x1 - fake_boxes[box - 1].x0) - 0.25f) < 0.01f, "no bar of the revive");
+		}
+		return 0;
+	}
 	CASE("action-words")
 	{
 		/* (royale_hud.c's: the HUD's and the map's are the same) */
@@ -887,7 +1281,7 @@ int main(int argc, char **argv)
 		CHECK(!glassed_map_up(1), "up over the results");
 		fake_phase = ROYALE_PHASE_PLAY;
 		glassed_map_draw(1, 1.0f);
-		glassed_map_control(1, FALSE, FALSE, 0.1f);
+		glassed_map_control(1, FALSE, 0.1f, &fade);
 		glassed_map_let_go(1);
 		CHECK(!glassed_map_up(1), "up once it is let go");
 		fake_hold(1);

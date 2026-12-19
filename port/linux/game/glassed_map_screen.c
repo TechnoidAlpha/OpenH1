@@ -1326,9 +1326,9 @@ static real glassed_map_words(
 	return y;
 }
 
-/* what holding action would do, or does, with its bar: the HUD's own line,
-which the panel covers; to the right in the footer, or over the map's foot
-where there is none; FALSE for nothing */
+/* what holding action would do, or does, with its bar, or how long a downed
+player has left: the HUD's own line, which the panel covers; to the right in
+the footer, or over the map's foot where there is none; FALSE for nothing */
 static boolean glassed_map_action(
 	struct glassed_map_view const *view)
 {
@@ -1338,13 +1338,30 @@ static boolean glassed_map_action(
 	real x0 = layout->x0 + 140.0f * scale, x1 = layout->x1 - 12.0f * scale;
 	real y = layout->y1 - 0.5f * (GLASSED_MAP_PANEL_Y1 - GLASSED_MAP_PANEL_FOOTER) * scale;
 	real progress;
+	pixel32 color = GLASSED_MAP_PALE;
+	long player_index = local_player_get_player_index(view->local_player_index);
 	wchar_t text[96];
 
-	if (!royale_hud_action_words(local_player_get_player_index(view->local_player_index), text, (short)NUMBEROF(text),
-		&progress))
+	if (royale_player_state(player_index) == ROYALE_PLAYER_DOWNED)
 	{
-		return FALSE;
+		long left = royale_downed_ticks_left(player_index);
+		long bleed = royale_bleed_out_ticks();
+
+		progress = royale_revive_progress(player_index);
+		if (progress > 0.0f)
+			usnprintf(text, NUMBEROF(text) - 1, L"BEING REVIVED");
+		else
+		{
+			/* (the seconds as the HUD counts them) */
+			color = GLASSED_MAP_RED;
+			progress = bleed > 0 ? (real)left / (real)bleed : 0.0f;
+			usnprintf(text, NUMBEROF(text) - 1, L"DOWNED  -  HOLD ON FOR A REVIVE  %ld",
+				MIN(left / TICKS_PER_SECOND + 1, 99));
+		}
+		text[NUMBEROF(text) - 1] = 0;
 	}
+	else if (!royale_hud_action_words(player_index, text, (short)NUMBEROF(text), &progress))
+		return FALSE;
 	if (layout->compact)
 	{
 		x0 = layout->map_x0;
@@ -1359,16 +1376,15 @@ static boolean glassed_map_action(
 	{
 		real bar = y + 0.5f * height;
 
-		menu_shape_rounded_box(x0, bar, x1, bar + 2.0f, 0.0f, 0.0f, glassed_map_color(view, GLASSED_MAP_PALE, 0.25f), 0);
+		menu_shape_rounded_box(x0, bar, x1, bar + 2.0f, 0.0f, 0.0f, glassed_map_color(view, color, 0.25f), 0);
 		if (progress > 0.0f)
 		{
 			menu_shape_rounded_box(x0, bar, x0 + MIN(progress, 1.0f) * (x1 - x0), bar + 2.0f, 0.0f, 0.0f,
-				glassed_map_color(view, GLASSED_MAP_PALE, 1.0f), 0);
+				glassed_map_color(view, color, 1.0f), 0);
 		}
 		y -= 1.0f;
 	}
-	glassed_map_text(view, x0, y - 0.5f * height, x1 - x0, layout->compact ? 2 : 1, layout->text, GLASSED_MAP_PALE, 1.0f,
-		text);
+	glassed_map_text(view, x0, y - 0.5f * height, x1 - x0, layout->compact ? 2 : 1, layout->text, color, 1.0f, text);
 	return TRUE;
 }
 

@@ -1,7 +1,8 @@
 """Glassed's map screen as it is drawn (port/linux/game/glassed_map_screen.c, all but its letters', sprites' and quads' own
 drawing): its words over the whole match's clock, b30's own stages under the real fire (royale_beam.c), for players all over
 the island and off it; the key, the markers and their words, the arrow to the beam, the lines before the island is made, what
-holding action would do (royale_hud.c's words), and when it is said to be up."""
+holding action would do (royale_hud.c's words), and when it is said to be up; and that the way to safe ground, said here and
+pointed to by the HUD (royale_hud.c's), leads to land the next surge leaves."""
 
 import re
 import sys
@@ -12,22 +13,49 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run, structure  # noqa: E402
 
-CASES = ["clock", "watching", "key", "beam", "markers", "hunters", "no-island", "action", "action-words", "up", "log"]
+CASES = ["clock", "walk", "steady", "hud-arrow", "watching", "key", "beam", "markers", "hunters", "no-island", "action", "downed",
+         "action-words", "up", "log"]
+
+# (the nearest land asked for, and left as it is when there is none to give)
+OLD_WAY = "\t\t\treturn TRUE;\n\t\tif (!kept || glassed_map_apart("
 
 # a fault, the case that must catch it, and the check's message it must fail at
 NEGATIVE_CONTROLS = {
     # (the words) the island's end, and the last surge, not known for what they are
     "end-unsaid": (("\tif (everything)\n\t\treturn _glassed_map_safety_glassed;\n", "\n"), "clock", "all glassed, and said"),
-    "nowhere-unsaid": (("\tif (target >= 0.9999f)\n\t\treturn _glassed_map_safety_nowhere;\n", "\n"), "clock",
+    "nowhere-unsaid": (("\tif (target >= GLASSED_MAP_LAST_TARGET)\n\t\treturn _glassed_map_safety_nowhere;\n", "\n"), "clock",
                        "the last surge takes it all"),
-    "nowhere-early": (("if (target >= 0.9999f)", "if (target >= 0.8f)"), "clock", "no safe ground said to be left"),
+    "nowhere-early": (("#define GLASSED_MAP_LAST_TARGET 0.9999f", "#define GLASSED_MAP_LAST_TARGET 0.8f"), "clock", "no safe ground said to be left"),
     # the next surge not looked at: safe until the fire comes
     "target-unasked": (("return depth > 0.0f || target_depth > 0.0f ?", "return depth > 0.0f ?"), "clock",
                        "no way to safe ground"),
-    # a player off the play area sent straight away from the beam
-    "outside-away": (("\t\t\t\tway.i = x - origin.x;\n\t\t\t\tway.j = refuge_y - origin.y;", "\t\t\t\t;"), "clock",
-                     "sent farther out"),
-    "outside-back": (("way.i = x - origin.x;", "way.i = origin.x - x;"), "clock", "sent farther out"),
+    # straight away from the beam, whatever is there (as it was)
+    "straight-away": ((OLD_WAY, "\t\t\treturn TRUE;\n\t\tif (1)\n\t\t\treturn TRUE;\n\t\tif (!kept || glassed_map_apart("), "walk", "no safe ground after"),
+    "straight-away-said": ((OLD_WAY, "\t\t\treturn TRUE;\n\t\tif (1)\n\t\t\treturn TRUE;\n\t\tif (!kept || glassed_map_apart("), "clock", "farther out"),
+    "straight-away-hud": ((OLD_WAY, "\t\t\treturn TRUE;\n\t\tif (1)\n\t\t\treturn TRUE;\n\t\tif (!kept || glassed_map_apart("), "hud-arrow", "which burns"),
+    "way-back": (("beam->safe.i = (place->x - point->x) / away;", "beam->safe.i = (point->x - place->x) / away;"), "clock",
+                 "sent farther out"),
+    # safe from the fire as it is, not from the surge to come
+    "refuge-now": (("royale_beam_refuge(TRUE, GLASSED_MAP_SAFE_MARGIN,", "royale_beam_refuge(FALSE, GLASSED_MAP_SAFE_MARGIN,"),
+                   "walk", "no safe ground after"),
+    # the way turned back and forth, or never looked for again, or every frame
+    "refuge-flips": (("apart(point, x, y) * GLASSED_MAP_REFUGE_NEARER + GLASSED_MAP_REFUGE_NEARER_BY)", "apart(point, x, y))"),
+                     "steady", "the way changed"),
+    "refuge-kept": (("#define GLASSED_MAP_REFUGE_TICKS 10", "#define GLASSED_MAP_REFUGE_TICKS 100000000"), "walk",
+                    "no safe ground after"),
+    "refuge-old-surge": (("glassed_map_refuges[local_player_index].target == target;", "1;"), "steady",
+                         "where the last surge left safe"),
+    "refuge-always": (("#define GLASSED_MAP_REFUGE_TICKS 10", "#define GLASSED_MAP_REFUGE_TICKS 0"), "steady", "looked for 120 times"),
+    "refuge-after": (("\tmemset(glassed_map_refuges, 0, sizeof(glassed_map_refuges));\n", "\n"), "steady", "kept after the match"),
+    "refuge-shared": (("glassed_map_safe_way(view->local_player_index,", "glassed_map_safe_way(0,"), "steady",
+                      "told the first one's"),
+    # the HUD's arrow its own way, its metres another's, up with none left, and Royale's changed
+    "hud-own-way": (("\tif (warning && royale_glassed())\n", "\tif (0)\n"), "hud-arrow", "the HUD's arrow another way"),
+    "hud-none-left": (("\tif (target >= GLASSED_MAP_LAST_TARGET)\n\t\treturn FALSE;\n", "\n"), "hud-arrow",
+                      "an arrow with no safe ground left"),
+    "hud-metres": (("\tbeam->away = away - GLASSED_MAP_SAFE_MARGIN;\n", "\n"), "hud-arrow", "which burns"),
+    "hud-units": (("(short)PIN(away * 3.048f,", "(short)PIN(away,"), "hud-arrow", "m to ground"),
+    "hud-royale": (("\tif (warning && royale_glassed())\n", "\tif (warning)\n"), "hud-arrow", "Royale's arrow moved"),
     # the ways turned about
     "ways-turned": (("L\"east\", L\"north-east\", L\"north\", L\"north-west\"", "L\"east\", L\"north-west\", L\"north\", L\"north-east\""),
                     "clock", "sent farther out"),
@@ -72,6 +100,12 @@ NEGATIVE_CONTROLS = {
     "action-over": (("real x0 = layout->x0 + 140.0f * scale,", "real x0 = layout->x0 + 12.0f * scale,"), "action",
                     "over the footer's words"),
     "action-no-bar": (("\tif (progress >= 0.0f)\n\t{\n\t\treal bar", "\tif (0)\n\t{\n\t\treal bar"), "action", "no bar half along"),
+    # a downed player's line left under it, or not in its colour
+    "downed-unsaid": (("\tif (royale_player_state(player_index) == ROYALE_PLAYER_DOWNED)\n", "\tif (0)\n"), "downed",
+                      "not told how long is left"),
+    "revive-unsaid": (("\t\tif (progress > 0.0f)\n\t\t\tusnprintf(", "\t\tif (0)\n\t\t\tusnprintf("), "downed",
+                      "not told of their revive"),
+    "bleed-no-bar": (("progress = bleed > 0 ? (real)left / (real)bleed : 0.0f;", ";"), "downed", "no bar of what is left"),
     "action-watching": (("\tif (royale_player_state(player_index) != ROYALE_PLAYER_ALIVE)\n\t\treturn FALSE;\n", "\n"),
                         "action-words", "told to one watching"),
     # (up) the HUD under the results' scores, under a map gone, and after a match
@@ -147,12 +181,16 @@ def generated(fault=None):
                  "glassed_map_sprite_draw", "glassed_map_triangle"):
         drawn = drawn.replace(function(drawn, name), "", 1)
     model = read("port/linux/game/glassed_screen.c")
+    hud = read("port/linux/game/royale_hud.c")
     screen = "\n".join([
         without_includes(read("port/linux/game/glassed_map.h")), without_includes(read("port/linux/game/glassed_screen.h")),
         *(function(model, "glassed_screen_" + name) for name in (
             "map_point", "fire", "pod_state", "add", "model_make", "way")),
-        function(read("port/linux/game/royale_hud.c"), "royale_hud_action_words"),
-        function(read("port/linux/game/glassed_map.c"), "glassed_map_place"), drawn])
+        function(hud, "royale_hud_action_words"),
+        function(read("port/linux/game/glassed_map.c"), "glassed_map_place"), drawn,
+        "".join(re.findall(r"^#define ROYALE_HUD_(?:WAYPOINT|BEAM|COUNT|TIMER|GULAG)\w* .*\n", hud, re.M)),
+        enum_with(hud, "ROYALE_HUD_NUMBER_LEADING_ZEROS = 1 << 0"),
+        re.search(r"^#define ROYALE_HUD_ROW_COUNTDOWN .*$", header, re.M).group(0), function(hud, "royale_hud_draw_beam")])
     return ("fire.inc", fire), ("b30.inc", b30()), ("screen.inc", mutated(screen, *fault) if fault else screen)
 
 
