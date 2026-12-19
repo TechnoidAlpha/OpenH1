@@ -427,6 +427,10 @@ struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_pt_regir(void);
 struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_pt_wf_counts(void);
 int xgpu_vulkan_lt2_pt_wf_scratch(struct xgpu_vulkan_buffer **counts,
 	struct xgpu_vulkan_buffer **rays, struct xgpu_vulkan_buffer **hits, uint32_t *max_rays);
+/* Available 56 B compaction slots (32 B wf_rays + 24 B wf_hits) in the shared
+transient wavefront scratch arena reused by post-PT glass/water reflection passes
+once primary PT completes; decoupled from primary DI's quad/checkerboard shrink. */
+uint32_t xgpu_vulkan_lt2_reflect_wf_slots(void);
 /* (debug: the replay's rt_frames "until_baked") 1 once the bake is whole
 (or source-only PT has published its measured emitters)
 and nothing of it is under way: no bake begun again (other lamps, the

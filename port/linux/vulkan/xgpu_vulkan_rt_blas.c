@@ -430,33 +430,11 @@ static uint32_t rt_mesh_omm_end(const struct rt_mesh *mesh)
 	return mesh->count;
 }
 
-static int rt_blas_guest_readable(uint32_t address, uint32_t size)
-{
-	uint64_t page = host_page_size();
-	uint64_t first = address & ~(page - 1u);
-	uint64_t last = ((uint64_t)address + size + page - 1u) & ~(page - 1u);
-
-	if (!address || !size || last > 0xffffffffu)
-		return 0;
-#ifdef HALO_GUEST_BASE
-	{
-		uint32_t start, end;
-		return host_memory_readable_extent(address, size, (uint32_t)first, (uint32_t)last, &start, &end) != 0;
-	}
-#else
-	if ((uint64_t)address >= HALO_GUEST_WINDOW_BASE &&
-		(uint64_t)address + size <= (uint64_t)HALO_GUEST_WINDOW_BASE + HALO_GUEST_WINDOW_SIZE)
-		return 1;
-	return host_low_owns(host_address((uint32_t)first), (size_t)(last - first)) != 0;
-#endif
-}
-
 /* Cached minimum mip-0 alpha byte (0..255) for texture slot, or -1 if unknown/unreadable.
- * Exact mip-0 check matching lt2_pt_ser_anyhit.rahit and lt/omm.comp (zero false positives). */
+ * Delegates to xgpu_vulkan_textures.c so RT BLAS never probes Xbox texture headers. */
 static int rt_slot_min_alpha(uint32_t slot)
 {
-	const struct xgpu_stream_texture_stage *stage;
-	int min_a = -1;
+	int min_a;
 
 	if (slot >= RT_TEXTURE_SLOTS)
 		return -1;
@@ -464,110 +442,9 @@ static int rt_slot_min_alpha(uint32_t slot)
 		return 255;
 	if (rt.texture_min_alpha[slot])
 		return rt.texture_min_alpha[slot] <= 256u ? (int)(rt.texture_min_alpha[slot] - 1u) : -1;
-	stage = &rt.textures[slot];
-	if (stage->source == XGPU_STREAM_SOURCE_NONE)
+	if (rt.textures[slot].source == XGPU_STREAM_SOURCE_NONE)
 		return -1;
-	if (stage->source == XGPU_STREAM_SOURCE_TEXTURE)
-	{
-		const uint32_t *header;
-		uint32_t data, address;
-		struct xgpu_texture_description desc;
-		unsigned long level_sz;
-
-		if (!stage->resource || !rt_blas_guest_readable(stage->resource, 5u * sizeof(uint32_t)))
-			return -1;
-		header = (const uint32_t *)host_pointer(stage->resource);
-		if (!header)
-			return -1;
-		data = header[1];
-		if (!data)
-			return -1;
-		xgpu_texture_describe(stage->resource_format, stage->resource_size, &desc);
-		if (desc.cube_map || desc.depth > 1ul || !xgpu_texture_size_supported(&desc))
-		{
-			rt.texture_min_alpha[slot] = 257u;
-			return -1;
-		}
-		/* Inspect mip 0 only (exact match to textureGrad(..., 0, 0) in anyhit & OMM). */
-		desc.levels = 1ul;
-		if (desc.format == 0x03ul || desc.format == 0x05ul || desc.format == 0x07ul ||
-			desc.format == 0x11ul || desc.format == 0x1cul || desc.format == 0x1eul)
-		{
-			rt.texture_min_alpha[slot] = 256u;
-			return 255;
-		}
-		level_sz = xgpu_texture_level_size(&desc, 0ul);
-		address = HALO_GUEST_WINDOW_BASE | data;
-		if (level_sz && level_sz <= 0xfffffffful &&
-			(uint64_t)address + level_sz <= (uint64_t)HALO_GUEST_WINDOW_BASE + HALO_GUEST_WINDOW_SIZE &&
-			rt_blas_guest_readable(address, (uint32_t)level_sz))
-		{
-			const unsigned char *src = (const unsigned char *)host_pointer(address);
-
-			if (src)
-				min_a = xgpu_texture_minimum_alpha(&desc, src);
-		}
-	}
-	else if (stage->source == XGPU_STREAM_SOURCE_IMAGE)
-	{
-		if (stage->resource_format == XGPU_STREAM_IMAGE_TEXELS)
-		{
-			struct xgpu_stream_image_texels texels;
-			struct xgpu_texture_description desc;
-			unsigned long level_sz;
-
-			if (stage->data && rt_blas_guest_readable(stage->data, (uint32_t)sizeof(texels)))
-			{
-				const void *hdr_ptr = host_pointer(stage->data);
-
-				if (hdr_ptr)
-				{
-					memcpy(&texels, hdr_ptr, sizeof(texels));
-					if (texels.magic == XGPU_STREAM_IMAGE_TEXELS_MAGIC &&
-						texels.width == stage->width && texels.height == stage->height &&
-						xgpu_texture_texels_describe(texels.format, texels.width, texels.height,
-							texels.pitch, texels.levels, texels.bytes, &desc) == stage->levels)
-					{
-						desc.levels = 1ul;
-						level_sz = xgpu_texture_level_size(&desc, 0ul);
-						if (level_sz && level_sz <= texels.bytes &&
-							rt_blas_guest_readable(texels.texels, (uint32_t)level_sz))
-						{
-							const unsigned char *src = (const unsigned char *)host_pointer(texels.texels);
-
-							if (src)
-								min_a = xgpu_texture_minimum_alpha(&desc, src);
-						}
-					}
-				}
-			}
-		}
-		else if (stage->resource_format == 0u || stage->resource_format == XGPU_STREAM_IMAGE_RGBA_LEVELS)
-		{
-			uint64_t px_count = (uint64_t)stage->width * (uint64_t)stage->height;
-			uint64_t bytes = px_count * 4u;
-
-			if (stage->data && px_count && stage->width <= 4096u && stage->height <= 4096u &&
-				bytes <= 0xffffffffu && rt_blas_guest_readable(stage->data, (uint32_t)bytes))
-			{
-				const uint8_t *src = (const uint8_t *)host_pointer(stage->data);
-
-				if (src)
-				{
-					uint32_t least = 255u;
-					uint64_t p;
-
-					for (p = 0u; p < px_count && least; p++)
-					{
-						uint32_t a = src[p * 4u + 3u];
-						if (a < least)
-							least = a;
-					}
-					min_a = (int)least;
-				}
-			}
-		}
-	}
+	min_a = xgpu_vulkan_texture_stage_min_alpha(&rt.textures[slot]);
 	rt.texture_min_alpha[slot] = (min_a >= 0 && min_a <= 255) ? (uint16_t)(min_a + 1) : 257u;
 	return min_a;
 }

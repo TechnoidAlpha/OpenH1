@@ -5,7 +5,8 @@ Shared internal state and cross-translation-unit interface for the LT2 /
 Wavefront Path Tracing / DLSS-RR & async orchestration modules:
   - port/linux/vulkan/xgpu_vulkan_lt2.c  Core infrastructure, state, descriptors, dispatch
   - port/linux/vulkan/pt/pt_wavefront.c  Wavefront PT, ReGIR, SHaRC & Hardware SER
-  - port/linux/vulkan/pt/pt_dlss_rr.c    DLSS-RR guide wiring, async overlap & frame compose
+  - port/linux/vulkan/pt/pt_dlss_rr.c    DLSS-RR guide wiring, Window-1 prepass & frame compose
+  - port/linux/vulkan/pt/pt_async_graph.c Declarative Window-2 async graph planner & validator
 */
 
 #ifndef XGPU_VULKAN_PT_INTERNAL_H
@@ -242,9 +243,7 @@ struct lt2_state
 	int upscaler_recent;
 	int weather_visor_env;
 	struct xgpu_vulkan_image *weather_roof;
-	/* multi-stage async compute overlap state (Window 1 prepass & Window 2 post) */
-	int air_async_has_air;
-	int post_async_has_precursors;
+	/* Window 1 prepass async compute weather tracking (Window 2 state lives in pt_async_graph) */
 	uint64_t prepass_weather_frame;
 	float prepass_weather_ox, prepass_weather_oy, prepass_weather_cam_z;
 	float prev_time_delta;
@@ -448,10 +447,9 @@ struct lt2_post_precursors
 	} blasts_own;
 	struct xgpu_vulkan_buffer *blasts_buffer;
 	struct xgpu_vulkan_image *blasts_half;
-	struct xgpu_vulkan_image *blue_noise;
 };
 
-/* Window-2 post-async gate & post-RR precursor coordination (pt_dlss_rr.c <-> visibility.c). */
+/* Window-2 post-async gate & post-RR precursor coordination (pt_async_graph.c <-> visibility.c / pt_wavefront.c). */
 int pt_async_post_allowed(void);
 void pt_post_async_wait_precursors(void);
 int xgpu_vulkan_lt2_visibility_post_async_prepare(struct xgpu_vulkan_lt2_frame *frame,

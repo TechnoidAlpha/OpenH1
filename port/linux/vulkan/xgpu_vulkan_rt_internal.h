@@ -41,6 +41,8 @@ transport's mode, 0 off; the objects' opacity follows it, rt_instance_of) */
 int xgpu_vulkan_lt_mode(void);
 /* (xgpu_vulkan.c's shared pipeline cache, populated after device_make) */
 VkPipelineCache xgpu_vulkan_pipeline_cache(void);
+/* (xgpu_vulkan_textures.c's cached mip-0 minimum alpha [0..255], or -1 if unknown) */
+int xgpu_vulkan_texture_stage_min_alpha(const struct xgpu_stream_texture_stage *stage);
 
 /* ---------- constants */
 

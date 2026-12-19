@@ -720,11 +720,14 @@ int lt2_core_make(void)
 	lt2_state.uniforms_handle = lt2_state.uniforms_buf && xgpu_vulkan_buffer_is_direct(lt2_state.uniforms_buf) ?
 		xgpu_vulkan_buffer_handle(lt2_state.uniforms_buf) : VK_NULL_HANDLE;
 	xgpu_vulkan_buffer_async_hint(0);
-	/* 64x128 RGBA8 Ulichney Void-and-Cluster spatial blue noise (8 independent channels) */
+	/* 64x128 RGBA8 Ulichney Void-and-Cluster spatial blue noise (8 independent channels);
+	 * CONCURRENT when async compute images are available so Window-2 volumetric_blasts reads it directly. */
 	description.width = 64;
 	description.height = 128;
 	description.format = XGPU_VULKAN_FORMAT_RGBA8;
+	xgpu_vulkan_image_async_hint(1);
 	lt2_state.blue_noise = xgpu_vulkan_image_create(&description);
+	xgpu_vulkan_image_async_hint(0);
 	if (!lt2_state.blank_float || !lt2_state.blank_uint || !lt2_state.blank_buffer || !lt2_state.blue_noise)
 		return 0;
 	xgpu_vulkan_image_upload(lt2_state.blue_noise, 0, 0, 0, 0, 0, 64, 128, 1, lt2_blue_noise_rgba8, 64 * 4, 64 * 128 * 4);

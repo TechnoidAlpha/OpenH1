@@ -22,6 +22,7 @@ Live Wavefront Path Tracing & Hardware SER Orchestration:
 #include "pt_registry.h"
 #include "pt_cluster_pvs.h"
 #include "xgpu_vulkan_dlss.h"
+#include "xgpu_vulkan_loading.h"
 #include "xgpu_vulkan_lt.h"
 #include "xgpu_vulkan_rt.h"
 #include "host.h"
@@ -266,7 +267,7 @@ static VkStridedDeviceAddressRegionKHR ser_water_rgen_sbt, ser_glass_rgen_sbt,
 	ser_reflect_miss_sbt, ser_reflect_hit_sbt;
 static uint8_t ser_reflect_bsp_handle[64], ser_reflect_model_handle[64];
 static uint32_t ser_reflect_hit_offset, ser_reflect_bsp_mesh = UINT32_MAX;
-static int ser_reflect_tried, ser_water_ready, ser_glass_ready;
+static int ser_reflect_tried, ser_water_ready, ser_glass_ready, ser_reflect_omm_active;
 
 static void lt2_ser_reflect_ensure(uint32_t handle_size, uint32_t base_align, uint32_t handle_align)
 {
@@ -279,13 +280,14 @@ static void lt2_ser_reflect_ensure(uint32_t handle_size, uint32_t base_align, ui
 	uint32_t stage_count, group_count, water_group = 0u, glass_group = 0u, rgen_slot = 0u, m;
 	uint8_t handles[5 * 64];
 	void *sbt_mapped = NULL;
-	int have_water, have_glass;
+	int have_water, have_glass, reflect_omm = 0;
 
 	if (ser_reflect_tried)
 		return;
 	ser_reflect_tried = 1;
 	ser_water_ready = 0;
 	ser_glass_ready = 0;
+	ser_reflect_omm_active = 0;
 
 	m_miss = xgpu_vulkan_lt2_kernel("lt2_pt_ser_miss.rmiss");
 	m_rahit = xgpu_vulkan_lt2_kernel("lt2_pt_ser_anyhit.rahit");
@@ -374,7 +376,10 @@ static void lt2_ser_reflect_ensure(uint32_t handle_size, uint32_t base_align, ui
 	info.sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR;
 #ifdef VK_EXT_opacity_micromap
 	if (xgpu_vulkan_rt_micromaps_active())
+	{
 		info.flags |= VK_PIPELINE_CREATE_RAY_TRACING_OPACITY_MICROMAP_BIT_EXT;
+		reflect_omm = 1;
+	}
 #endif
 	info.stageCount = stage_count;
 	info.pStages = stages;
@@ -454,6 +459,7 @@ static void lt2_ser_reflect_ensure(uint32_t handle_size, uint32_t base_align, ui
 	ser_reflect_hit_sbt.size = hit_size;
 	ser_water_ready = have_water;
 	ser_glass_ready = have_glass;
+	ser_reflect_omm_active = reflect_omm;
 }
 #endif
 
@@ -486,7 +492,7 @@ int pt_wf_ser_ensure(void)
 	void *sbt_mapped = NULL, *ind_mapped = NULL;
 	uint32_t init_cmd[4] = { 0u, 1u, 1u, 0u };
 	const struct pt_config *cfg;
-	int want_split_sbt, have_split_sbt = 0, have_b2_sbt = 0;
+	int want_split_sbt, have_split_sbt = 0, have_b2_sbt = 0, bounce_omm = 0;
 
 	if (lt2_state.ser_ready)
 		return 1;
@@ -635,7 +641,10 @@ int pt_wf_ser_ensure(void)
 	info.sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR;
 #ifdef VK_EXT_opacity_micromap
 	if (xgpu_vulkan_rt_micromaps_active())
+	{
 		info.flags |= VK_PIPELINE_CREATE_RAY_TRACING_OPACITY_MICROMAP_BIT_EXT;
+		bounce_omm = 1;
+	}
 #endif
 	info.stageCount = stage_count;
 	info.pStages = stages;
@@ -749,11 +758,12 @@ int pt_wf_ser_ensure(void)
 	ser_pipeline_di_unified = (int)spec_di_unified;
 	/* Build separate Water & Glass Reflection RT pipeline so Water/Glass never bloat Bounce SER. */
 	lt2_ser_reflect_ensure(handle_size, base_align, handle_align);
-	host_logf(HOST_LOG_INFO, "vulkan: lt2: Dedicated Lean Bounce SER pipeline active (3-role SBT: diff %s, b2 %s, hit stride %u, spec multi-bounce %s, full 2-bounce %s, SER DI unified %s; separate reflect pipeline: water %s, glass %s)",
+	host_logf(HOST_LOG_INFO, "vulkan: lt2: Dedicated Lean Bounce SER pipeline active (3-role SBT: diff %s, b2 %s, hit stride %u, spec multi-bounce %s, full 2-bounce %s, SER DI unified %s, omm=%s; separate reflect pipeline: water %s, glass %s, omm=%s)",
 		ser_split_sbt_ready ? "on" : "off", ser_b2_sbt_ready ? "on" : "off",
 		hit_stride, lt2_pt.spec_multibounce_on ? "on" : "off", lt2_pt.ser_bounce2_on ? "on" : "off",
-		ser_pipeline_di_unified ? "on" : "off",
-		ser_water_ready ? "on" : "off", ser_glass_ready ? "on" : "off");
+		ser_pipeline_di_unified ? "on" : "off", bounce_omm ? "on" : "off",
+		ser_water_ready ? "on" : "off", ser_glass_ready ? "on" : "off",
+		ser_reflect_omm_active ? "on" : "off");
 	return 1;
 #else
 	return 0;
@@ -1782,6 +1792,22 @@ static int pt_amd_inline_di_vis_enabled(void)
 	return override >= 0 ? override : xgpu_vulkan_prefer_wave32();
 }
 
+/* Available 56 B compaction slots (32 B in wf_rays + 24 B in wf_hits) in the
+ * shared transient wavefront scratch arena reused by post-PT glass/water
+ * reflection passes once primary PT finishes; decoupled from primary DI's
+ * quad/checkerboard shrink factor. */
+uint32_t xgpu_vulkan_lt2_reflect_wf_slots(void)
+{
+	uint32_t slots;
+
+	if (!lt2_pt.wf_ran_this_frame || !lt2_pt.wf_counts || !lt2_pt.wf_rays || !lt2_pt.wf_hits)
+		return 0u;
+	slots = lt2_pt.wf_stripe_rays;
+	if (lt2_pt.wf_stripe_hits < slots)
+		slots = lt2_pt.wf_stripe_hits;
+	return slots;
+}
+
 /* Evaluate direct candidates across the frame, then process horizontal
 stripes through direct shading and bounce generation, trace, concurrent
 BSP/model shading and temporal combine. Spatial reuse runs once after
@@ -1808,7 +1834,7 @@ int pt_wf_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], i
 	const int img_spec_res_rad_curr = LT2_IMAGE_OWN_STILL + 7;
 	uint32_t rect_w = (uint32_t)(frame->rectangle[2] - frame->rectangle[0]);
 	uint32_t rect_h = (uint32_t)(frame->rectangle[3] - frame->rectangle[1]);
-	uint32_t stripe_h, stripe_pixels, di_pixels, max_rays, hits_cap, y0;
+	uint32_t stripe_h, stripe_pixels, di_pixels, max_rays, reflect_wf_min_slots, scratch_rays, hits_cap, y0;
 	uint32_t spp;
 	uint64_t number = xgpu_vulkan_frame_number(), generation = xgpu_vulkan_lt2_bake_lamps_generation();
 	int frame_history = pt_di_continues(frame, number, generation);
@@ -1920,13 +1946,53 @@ int pt_wf_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], i
 		stripe_pixels = di_pixels;
 		max_rays = di_pixels * fspp;
 	}
+	/* Decouple reflection wavefront scratch capacity from primary DI's quad/checkerboard
+	 * shrink factor: post-PT glass and water passes reuse wf_rays (32 B/slot) and
+	 * wf_hits (24 B/slot) for 2x2-block hit compaction at the current output window
+	 * resolution once primary PT completes. Primary PT keeps its compact SoA stride
+	 * (max_rays) while the backing transient arena is sized to max(max_rays,
+	 * reflect_wf_min_slots). */
+	{
+		uint32_t out_w = frame->full_width, out_h = frame->full_height;
+		uint32_t rr_w = 0u, rr_h = 0u, sw_w = 0u, sw_h = 0u;
+		uint64_t out_quads, reflect_slots64;
+		uint64_t max_ray_cap = lt2_state.max_storage_buffer_range / PT_WF_RAY_BYTES;
+
+		xgpu_vulkan_dlss_rr_output_size(&rr_w, &rr_h);
+		if (rr_w > out_w)
+			out_w = rr_w;
+		if (rr_h > out_h)
+			out_h = rr_h;
+		(void)xgpu_vulkan_loading_caption_size(&sw_w, &sw_h);
+		if (sw_w > out_w && sw_w <= 16384u)
+			out_w = sw_w;
+		if (sw_h > out_h && sw_h <= 16384u)
+			out_h = sw_h;
+		if (!rr_w && !sw_w && lt2_state.upscaler_recent > 0)
+		{
+			out_w = frame->full_width * 2u;
+			out_h = frame->full_height * 2u;
+		}
+		out_quads = (uint64_t)((out_w + 1u) / 2u) * (uint64_t)((out_h + 1u) / 2u);
+		reflect_slots64 = out_quads;
+		if (reflect_slots64 < 131072ull)
+			reflect_slots64 = 131072ull;
+		if (reflect_slots64 > 1048576ull)
+			reflect_slots64 = 1048576ull;
+		if (reflect_slots64 > PT_WF_MAX_RAYS)
+			reflect_slots64 = PT_WF_MAX_RAYS;
+		if (max_ray_cap > 0u && reflect_slots64 > max_ray_cap)
+			reflect_slots64 = max_ray_cap;
+		reflect_wf_min_slots = (uint32_t)reflect_slots64;
+		scratch_rays = max_rays < reflect_wf_min_slots ? reflect_wf_min_slots : max_rays;
+	}
 	{
 		uint32_t di_vis_mult = (lt2_state.local_vram >= (12ull << 30)) ? 5u : 4u;
 		uint64_t hits_cap64 = (uint64_t)di_pixels * di_vis_mult;
 		uint64_t max_hit_cap = lt2_state.max_storage_buffer_range / PT_WF_HIT_BYTES;
 
-		if (hits_cap64 < max_rays)
-			hits_cap64 = max_rays;
+		if (hits_cap64 < scratch_rays)
+			hits_cap64 = scratch_rays;
 		if (hits_cap64 > 0x01FFFFFFull)
 			hits_cap64 = 0x01FFFFFFull;
 		if (max_hit_cap > 0u && hits_cap64 > max_hit_cap)
@@ -1942,15 +2008,15 @@ int pt_wf_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], i
 		if (!lt2_pt.wf_counts)
 			return 0;
 	}
-	if (lt2_pt.wf_stripe_pixels < stripe_pixels || lt2_pt.wf_stripe_rays < max_rays ||
-		lt2_pt.wf_stripe_rays >= max_rays * 2u || lt2_pt.wf_stripe_hits < hits_cap ||
+	if (lt2_pt.wf_stripe_pixels < stripe_pixels || lt2_pt.wf_stripe_rays < scratch_rays ||
+		lt2_pt.wf_stripe_rays >= scratch_rays * 2u || lt2_pt.wf_stripe_hits < hits_cap ||
 		lt2_pt.wf_stripe_hits >= hits_cap * 2u)
 	{
 		struct xgpu_vulkan_buffer *pm = xgpu_vulkan_lt2_buffer((uint64_t)stripe_pixels * 4u);
-		struct xgpu_vulkan_buffer *ry = xgpu_vulkan_lt2_buffer((uint64_t)max_rays * PT_WF_RAY_BYTES);
+		struct xgpu_vulkan_buffer *ry = xgpu_vulkan_lt2_buffer((uint64_t)scratch_rays * PT_WF_RAY_BYTES);
 		struct xgpu_vulkan_buffer *hb = xgpu_vulkan_lt2_buffer((uint64_t)hits_cap * PT_WF_HIT_BYTES);
-		struct xgpu_vulkan_buffer *hm = xgpu_vulkan_lt2_buffer((uint64_t)max_rays * PT_WF_MODEL_BYTES);
-		struct xgpu_vulkan_buffer *rs = xgpu_vulkan_lt2_buffer((uint64_t)max_rays * PT_WF_RESULT_BYTES);
+		struct xgpu_vulkan_buffer *hm = xgpu_vulkan_lt2_buffer((uint64_t)scratch_rays * PT_WF_MODEL_BYTES);
+		struct xgpu_vulkan_buffer *rs = xgpu_vulkan_lt2_buffer((uint64_t)scratch_rays * PT_WF_RESULT_BYTES);
 
 		if (!pm || !ry || !hb || !hm || !rs)
 		{
@@ -1972,7 +2038,7 @@ int pt_wf_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], i
 		lt2_pt.wf_model_meta = hm;
 		lt2_pt.wf_results = rs;
 		lt2_pt.wf_stripe_pixels = stripe_pixels;
-		lt2_pt.wf_stripe_rays = max_rays;
+		lt2_pt.wf_stripe_rays = scratch_rays;
 		lt2_pt.wf_stripe_hits = hits_cap;
 	}
 	int use_ser = pt_wf_ser_ensure();

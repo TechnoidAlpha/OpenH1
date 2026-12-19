@@ -369,6 +369,7 @@ static void rt_texture_find(uint32_t slot)
 	{
 		rt_texture_changed(slot);
 		rt.texture_views[slot] = view;
+		rt.texture_min_alpha[slot] = 0u;
 		rt_bindless_tex_dirty(slot);
 		rt.hit_version++;
 	}

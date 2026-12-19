@@ -137,6 +137,9 @@ struct entry
 	/* stable 64-bit content hash (metadata + mip-0 texels) cached for content_hash_gen */
 	uint64_t content_hash;
 	uint32_t content_hash_gen;
+	/* minimum mip-0 alpha cached for min_alpha_gen: -2 uncomputed, -1 unknown/non-2D, 0..255 exact */
+	int16_t min_alpha;
+	uint32_t min_alpha_gen;
 };
 
 static struct
@@ -866,6 +869,91 @@ static int decode_cubemap_level_parallel(const struct xgpu_texture_description *
 
 static double seconds(void);
 
+/* Xbox texture formats with no alpha channel (hardware always samples alpha = 1.0) */
+static int xbox_format_alpha_opaque(DWORD format)
+{
+	return format == 0x03ul || format == 0x05ul || format == 0x07ul ||
+		format == 0x11ul || format == 0x1cul || format == 0x1eul;
+}
+
+/* Whether a stage's Custom Edition channel swizzle remaps a non-alpha channel into alpha */
+static int stage_alpha_swizzled(uint32_t channels)
+{
+	return (channels & 0x100u) != 0u && ((channels >> 6) & 3u) != 3u;
+}
+
+/* Minimum alpha byte across decoded 32-bit BGRA/RGBA DWORD texels (alpha in bits 24..31) */
+static int texels32_min_alpha(const DWORD *texels, size_t count)
+{
+	uint32_t least = 255u;
+	size_t i;
+
+	if (!texels || !count)
+		return -1;
+	for (i = 0; i < count && least; i++)
+	{
+		uint32_t a = (uint32_t)((texels[i] >> 24) & 0xffu);
+		if (a < least)
+			least = a;
+	}
+	return (int)least;
+}
+
+/* Minimum alpha byte across tightly packed RGBA8 bytes (alpha at byte offset +3) */
+static int rgba8_min_alpha(const uint8_t *pixels, size_t count)
+{
+	uint32_t least = 255u;
+	size_t i;
+
+	if (!pixels || !count)
+		return -1;
+	for (i = 0; i < count && least; i++)
+	{
+		uint32_t a = pixels[i * 4u + 3u];
+		if (a < least)
+			least = a;
+	}
+	return (int)least;
+}
+
+/* Minimum mip-0 alpha [0..255] from raw Xbox texels in guest memory, or -1 if unknown/non-2D.
+ * Matches textureGrad(..., 0, 0) in RT anyhit & OMM (mip 0 only). */
+static int xbox_raw_mip0_min_alpha(const struct xgpu_texture_description *description, uint32_t channels,
+	const unsigned char *base, uint64_t available_bytes, const D3DCOLOR *palette)
+{
+	struct xgpu_texture_description mip0;
+	unsigned long level_sz;
+
+	if (!description || description->cube_map || description->depth > 1ul ||
+		!xgpu_texture_size_supported(description) || stage_alpha_swizzled(channels))
+		return -1;
+	if (xbox_format_alpha_opaque(description->format))
+		return 255;
+	if (!base)
+		return -1;
+	mip0 = *description;
+	mip0.levels = 1ul;
+	level_sz = xgpu_texture_level_size(&mip0, 0ul);
+	if (!level_sz || (uint64_t)level_sz > available_bytes)
+		return -1;
+	if (mip0.format == FORMAT_PALETTIZED)
+	{
+		uint32_t least = 255u;
+		unsigned long i;
+
+		if (!palette)
+			return -1;
+		for (i = 0; i < level_sz && least; i++)
+		{
+			uint32_t a = (uint32_t)((palette[base[i]] >> 24) & 0xffu);
+			if (a < least)
+				least = a;
+		}
+		return (int)least;
+	}
+	return xgpu_texture_minimum_alpha(&mip0, base);
+}
+
 /* reads the texture's texels into it */
 static void xbox_texture_upload(struct entry *entry, const D3DCOLOR *palette)
 {
@@ -880,11 +968,21 @@ static void xbox_texture_upload(struct entry *entry, const D3DCOLOR *palette)
 	struct xgpu_texture_coverage coverage;
 	double started = pass ? seconds() : 0.0;
 
+	if (description->cube_map || description->depth > 1ul || stage_alpha_swizzled(entry->channels))
+		entry->min_alpha = -1;
+	else if (xbox_format_alpha_opaque(description->format))
+		entry->min_alpha = 255;
+	else
+		entry->min_alpha = -2;
+	entry->min_alpha_gen = 0;
 #ifdef HALO_ASTC
 	if (description->compressed && description->depth <= 1 && cache.astc == 1 && !pass && astc_read(entry))
 	{
 		DWORD *converted;
 
+		if (entry->min_alpha == -2)
+			entry->min_alpha = (int16_t)xbox_raw_mip0_min_alpha(description, entry->channels, base, entry->size, palette);
+		entry->min_alpha_gen = entry->generation;
 		if (dump && (converted = converted_get(description->width * description->height)) != NULL)
 		{
 			xgpu_texture_decode_dxt(description, 0, base, converted);
@@ -937,6 +1035,9 @@ static void xbox_texture_upload(struct entry *entry, const D3DCOLOR *palette)
 				{
 					uint32_t row = (uint32_t)xgpu_texture_level_pitch(description, level);
 
+					if (!face && !level && entry->min_alpha == -2)
+						entry->min_alpha = (int16_t)xbox_raw_mip0_min_alpha(description, entry->channels, base,
+							entry->size, palette);
 					xgpu_vulkan_image_upload(entry->image, (uint32_t)level, (uint32_t)face, 0, 0, 0, width, height, 1,
 						source, row, 0);
 					/* (decoded to be written out) */
@@ -957,12 +1058,17 @@ static void xbox_texture_upload(struct entry *entry, const D3DCOLOR *palette)
 					texture_dump(description, converted);
 				if (pass)
 					xgpu_texture_coverage_level(&coverage, level, width, height, converted);
+				if (!face && !level && entry->min_alpha == -2)
+					entry->min_alpha = (int16_t)texels32_min_alpha(converted, (size_t)width * height);
 				xgpu_vulkan_image_upload(entry->image, (uint32_t)level, (uint32_t)face, 0, 0, 0, width, height, depth,
 					converted, width * 4, width * height * 4);
 			}
 		}
 	}
 	xgpu_texture_coverage_end(&coverage);
+	if (entry->min_alpha == -2)
+		entry->min_alpha = -1;
+	entry->min_alpha_gen = entry->generation;
 	if (pass)
 	{
 		cache.statistics.coverage++;
@@ -1002,6 +1108,8 @@ static struct entry *xbox_entry_find(const struct xgpu_stream_texture_stage *sta
 		oldest->generation = 0;
 		oldest->content_hash = 0;
 		oldest->content_hash_gen = 0;
+		oldest->min_alpha = -2;
+		oldest->min_alpha_gen = 0;
 		/* (its thickness was the other palette's: the generation read again
 		may be the one it was baked at) */
 		thickness_forget(oldest);
@@ -1011,6 +1119,7 @@ static struct entry *xbox_entry_find(const struct xgpu_stream_texture_stage *sta
 	if (!entry)
 		return NULL;
 	entry->kind = _entry_xbox;
+	entry->min_alpha = -2;
 	entry->data = data;
 	entry->format_word = format_word;
 	entry->size_word = size_word;
@@ -1143,6 +1252,8 @@ static struct entry *xbox_entry_current(const struct xgpu_stream_texture_stage *
 			entry->generation = 1;
 		entry->content_hash = 0;
 		entry->content_hash_gen = 0;
+		entry->min_alpha = -2;
+		entry->min_alpha_gen = 0;
 		if (host_render_record_active)
 			host_render_record_note(entry->address, entry->size);
 		xbox_texture_upload(entry, palette);
@@ -1388,6 +1499,7 @@ static struct xgpu_vulkan_image *image_get(const struct xgpu_stream_texture_stag
 			return NULL;
 		entry->kind = _entry_image;
 		entry->data = stage->resource;
+		entry->min_alpha = -2;
 		entry->next = *bucket;
 		*bucket = entry;
 	}
@@ -1422,6 +1534,8 @@ static struct xgpu_vulkan_image *image_get(const struct xgpu_stream_texture_stag
 	entry->format_word = stage->resource_size;
 	entry->content_hash = 0;
 	entry->content_hash_gen = 0;
+	entry->min_alpha = -2;
+	entry->min_alpha_gen = 0;
 	if (stage->resource_format == XGPU_STREAM_IMAGE_TEXELS)
 	{
 		const unsigned char *source = host_pointer(texels.texels);
@@ -1445,11 +1559,16 @@ static struct xgpu_vulkan_image *image_get(const struct xgpu_stream_texture_stag
 			if (!converted || !decode_level_parallel(&texels_description, level, level_source, NULL, converted, 1))
 			{
 				entry->format_word = 0;
+				entry->min_alpha = -2;
+				entry->min_alpha_gen = 0;
 				return NULL;
 			}
+			if (!level)
+				entry->min_alpha = (int16_t)texels32_min_alpha(converted, (size_t)level_width * level_height);
 			xgpu_vulkan_image_upload(entry->image, level, 0, 0, 0, 0, level_width, level_height, 1, converted,
 				level_width * texel, 0);
 		}
+		entry->min_alpha_gen = stage->resource_size;
 	}
 	else if (stage->resource_format == XGPU_STREAM_IMAGE_RGBA_LEVELS)
 	{
@@ -1465,15 +1584,20 @@ static struct xgpu_vulkan_image *image_get(const struct xgpu_stream_texture_stag
 			uint32_t level_width = width >> level ? width >> level : 1;
 			uint32_t level_height = height >> level ? height >> level : 1;
 
+			if (!level)
+				entry->min_alpha = (int16_t)rgba8_min_alpha(level_pixels, (size_t)level_width * level_height);
 			xgpu_vulkan_image_upload(entry->image, level, 0, 0, 0, 0, level_width, level_height, 1, level_pixels,
 				level_width * texel, 0);
 			level_pixels += (size_t)level_width * level_height * texel;
 		}
+		entry->min_alpha_gen = stage->resource_size;
 	}
 	else
 	{
 		if (host_render_record_active)
 			host_render_record_note(stage->data, (uint32_t)bytes);
+		entry->min_alpha = (int16_t)rgba8_min_alpha((const uint8_t *)pixels, (size_t)width * height);
+		entry->min_alpha_gen = stage->resource_size;
 		xgpu_vulkan_image_upload(entry->image, 0, 0, 0, 0, 0, width, height, 1, pixels, width * texel, 0);
 		if (stage->levels > 1)
 			xgpu_vulkan_image_make_levels(entry->image, 1);
@@ -1705,6 +1829,164 @@ uint64_t xgpu_vulkan_rt_texture_slot_hash(uint32_t slot)
 	const struct xgpu_stream_texture_stage *stage = xgpu_vulkan_rt_texture_stage(slot);
 
 	return stage ? xgpu_vulkan_textures_content_hash(stage) : 0;
+}
+
+int xgpu_vulkan_texture_stage_min_alpha(const struct xgpu_stream_texture_stage *stage)
+{
+	if (!stage || stage->source == XGPU_STREAM_SOURCE_NONE)
+		return -1;
+	if (stage->source == XGPU_STREAM_SOURCE_TEXTURE)
+	{
+		const uint32_t *header;
+		uint32_t data, format_word = stage->resource_format, size_word = stage->resource_size;
+		BOOL palettized = ((format_word & D3DFORMAT_FORMAT_MASK) >> D3DFORMAT_FORMAT_SHIFT) == FORMAT_PALETTIZED;
+		const D3DCOLOR *palette;
+		uint32_t pal_hash;
+		struct entry **bucket, *entry;
+		struct xgpu_texture_description desc;
+		int entry_fresh = 0, min_a = -1;
+
+		if (stage_alpha_swizzled(stage->target))
+			return -1;
+		if (!stage->resource || !readable(stage->resource, 5u * sizeof(uint32_t)))
+			return -1;
+		header = host_pointer(stage->resource);
+		if (!header)
+			return -1;
+		data = header[1];
+		if (!data)
+			return -1;
+		palette = palettized && readable(stage->palette, 256u * sizeof(D3DCOLOR)) ?
+			host_pointer(stage->palette) : NULL;
+		pal_hash = palettized ? palette_hash_watched(stage->palette, palette) : 0u;
+		bucket = &cache.buckets[bucket_index(data, format_word, size_word)];
+		for (entry = *bucket; entry; entry = entry->next)
+		{
+			if (entry->kind == _entry_xbox && entry->data == data && entry->format_word == format_word &&
+				entry->size_word == size_word && entry->channels == stage->target && entry->palette_hash == pal_hash)
+				break;
+		}
+		if (entry && entry->generation)
+		{
+			uint32_t serial = host_memory_watch_serial();
+
+			entry_fresh = entry->watched_serial == serial ||
+				host_memory_watch_generation(entry->address, entry->size) <= entry->generation;
+			if (entry_fresh && entry->min_alpha != -2 && entry->min_alpha_gen == entry->generation)
+				return entry->min_alpha;
+		}
+		xgpu_texture_describe(format_word, size_word, &desc);
+		if (desc.cube_map || desc.depth > 1ul || !xgpu_texture_size_supported(&desc))
+		{
+			min_a = -1;
+		}
+		else if (xbox_format_alpha_opaque(desc.format))
+		{
+			min_a = 255;
+		}
+		else
+		{
+			struct xgpu_texture_description mip0 = desc;
+			unsigned long level_sz;
+			uint32_t address;
+
+			mip0.levels = 1ul;
+			level_sz = xgpu_texture_level_size(&mip0, 0ul);
+			address = CONTIGUOUS_BASE | data;
+			if (level_sz && level_sz <= 0xfffffffful &&
+				(uint64_t)address + level_sz <= (uint64_t)CONTIGUOUS_BASE + CONTIGUOUS_SIZE &&
+				readable(address, (uint32_t)level_sz))
+			{
+				const unsigned char *src = host_pointer(address);
+
+				if (src)
+					min_a = xbox_raw_mip0_min_alpha(&desc, stage->target, src, (uint64_t)level_sz, palette);
+			}
+		}
+		if (entry_fresh)
+		{
+			entry->min_alpha = (int16_t)min_a;
+			entry->min_alpha_gen = entry->generation;
+		}
+		return min_a;
+	}
+	if (stage->source == XGPU_STREAM_SOURCE_IMAGE)
+	{
+		struct entry **bucket = &cache.buckets[bucket_index(stage->resource, 0, 1)];
+		struct entry *entry = NULL;
+		int min_a = -1;
+
+		if (stage->resource_format == XGPU_GALAXY_IMAGE_FORMAT)
+			return -1;
+		for (entry = *bucket; entry; entry = entry->next)
+		{
+			if (entry->kind == _entry_image && entry->data == stage->resource)
+				break;
+		}
+		if (entry && entry->min_alpha != -2 && entry->format_word == stage->resource_size &&
+			entry->min_alpha_gen == stage->resource_size)
+			return entry->min_alpha;
+		if (stage->resource_format == XGPU_STREAM_IMAGE_TEXELS)
+		{
+			struct xgpu_stream_image_texels texels;
+			struct xgpu_texture_description desc;
+			unsigned long level_sz;
+
+			if (stage->data && readable(stage->data, (uint32_t)sizeof(texels)))
+			{
+				const void *hdr_ptr = host_pointer(stage->data);
+
+				if (hdr_ptr)
+				{
+					memcpy(&texels, hdr_ptr, sizeof(texels));
+					if (texels.magic == XGPU_STREAM_IMAGE_TEXELS_MAGIC &&
+						texels.width == stage->width && texels.height == stage->height &&
+						xgpu_texture_texels_describe(texels.format, texels.width, texels.height,
+							texels.pitch, texels.levels, texels.bytes, &desc) == stage->levels)
+					{
+						if (xbox_format_alpha_opaque(desc.format))
+						{
+							min_a = 255;
+						}
+						else
+						{
+							desc.levels = 1ul;
+							level_sz = xgpu_texture_level_size(&desc, 0ul);
+							if (level_sz && level_sz <= texels.bytes &&
+								readable(texels.texels, (uint32_t)level_sz))
+							{
+								const unsigned char *src = host_pointer(texels.texels);
+
+								if (src)
+									min_a = xgpu_texture_minimum_alpha(&desc, src);
+							}
+						}
+					}
+				}
+			}
+		}
+		else if (stage->resource_format == 0u || stage->resource_format == XGPU_STREAM_IMAGE_RGBA_LEVELS)
+		{
+			uint64_t px_count = (uint64_t)stage->width * (uint64_t)stage->height;
+			uint64_t bytes = px_count * 4u;
+
+			if (stage->data && px_count && stage->width <= 4096u && stage->height <= 4096u &&
+				bytes <= 0xffffffffu && readable(stage->data, (uint32_t)bytes))
+			{
+				const uint8_t *src = host_pointer(stage->data);
+
+				if (src)
+					min_a = rgba8_min_alpha(src, (size_t)px_count);
+			}
+		}
+		if (entry && entry->format_word == stage->resource_size)
+		{
+			entry->min_alpha = (int16_t)min_a;
+			entry->min_alpha_gen = stage->resource_size;
+		}
+		return min_a;
+	}
+	return -1;
 }
 
 /* an idle entry kept for its thickness: one baked from its texels as the

@@ -156,6 +156,18 @@ static struct xgpu_vulkan_image *sky_image(struct xgpu_vulkan_image *image, uint
 	return sky_image_of(image, format, SKY_WIDTH, SKY_HEIGHT);
 }
 
+static struct xgpu_vulkan_image *sky_map_image(struct xgpu_vulkan_image *image)
+{
+	if (image)
+		return image;
+	/* LT2_IMAGE_SKY is read by Window-2 async compute (weather_precip fallback):
+	 * allocate CONCURRENT when async compute images are available (safe no-op otherwise). */
+	xgpu_vulkan_image_async_hint(1);
+	image = sky_image(NULL, XGPU_VULKAN_FORMAT_RGBA32F);
+	xgpu_vulkan_image_async_hint(0);
+	return image;
+}
+
 static struct xgpu_vulkan_image *sky_mip_image(struct xgpu_vulkan_image *image)
 {
 	struct xgpu_vulkan_image_description description;
@@ -170,7 +182,12 @@ static struct xgpu_vulkan_image *sky_mip_image(struct xgpu_vulkan_image *image)
 	description.height = SKY_MIP_SIZE;
 	description.depth_or_layers = 1;
 	description.levels = SKY_MIP_LEVELS;
-	return xgpu_vulkan_image_create(&description);
+	/* LT2_IMAGE_SKY_MIP is read directly by Window-2 async compute (weather_precip):
+	 * allocate CONCURRENT when async compute images are available (safe no-op otherwise). */
+	xgpu_vulkan_image_async_hint(1);
+	image = xgpu_vulkan_image_create(&description);
+	xgpu_vulkan_image_async_hint(0);
+	return image;
 }
 
 static int sky_shaders(void)
@@ -389,7 +406,7 @@ int xgpu_vulkan_lt_sky_frame(int light, int cut)
 	faces (here a change of light), or a cut) */
 	whole = !sky.map || light != sky.light || !from_faces || cut;
 	stage = whole ? 0 : sky.stage;
-	sky.map = sky_image(sky.map, XGPU_VULKAN_FORMAT_RGBA32F);
+	sky.map = sky_map_image(sky.map);
 	sky.other = sky_image(sky.other, XGPU_VULKAN_FORMAT_RGBA32F);
 	sky.work = sky_image(sky.work, XGPU_VULKAN_FORMAT_RGBA32F);
 	if (!sky.map || !sky.other || !sky.work)
@@ -496,7 +513,7 @@ uint64_t xgpu_vulkan_lt_sky_capture_generation(void)
 int xgpu_vulkan_lt_sky_ensure_images(void)
 {
 	sky_restart();
-	sky.map = sky_image(sky.map, XGPU_VULKAN_FORMAT_RGBA32F);
+	sky.map = sky_map_image(sky.map);
 	sky.other = sky_image(sky.other, XGPU_VULKAN_FORMAT_RGBA32F);
 	sky.work = sky_image(sky.work, XGPU_VULKAN_FORMAT_RGBA32F);
 	sky.radiance_mip = sky_mip_image(sky.radiance_mip);

@@ -33,6 +33,7 @@ put back after: xgpu_vulkan_lt2_effects_slots); the counts' buffer
 #include "xgpu_vulkan_lt2_visibility.h"
 #include "xgpu_vulkan_dlss.h"
 #include "pt_internal.h"
+#include "pt_async_graph.h"
 #include "host.h"
 
 #include <math.h>
@@ -113,9 +114,8 @@ static struct
 	struct xgpu_vulkan_image *weather_half;
 	unsigned weather_half_seen;
 	int weather_half_enabled, weather_half_said;
-	/* separate half-res volumetric blasts scratch (RGBA16F, CONCURRENT) & 64x128 CONCURRENT blue noise */
+	/* separate half-res volumetric blasts scratch (RGBA16F, CONCURRENT) */
 	struct xgpu_vulkan_image *blasts_half;
-	struct xgpu_vulkan_image *async_blue_noise;
 	/* cached output viewport rect from last sun_flare_hdr() for Window 2 half-res precursor sizing */
 	int32_t last_rect[4];
 	int last_rect_valid;
@@ -174,11 +174,6 @@ void xgpu_vulkan_lt2_blasts_shutdown(void)
 	{
 		xgpu_vulkan_lt2_image_free(visibility.blasts_half);
 		visibility.blasts_half = NULL;
-	}
-	if (visibility.async_blue_noise)
-	{
-		xgpu_vulkan_lt2_image_free(visibility.async_blue_noise);
-		visibility.async_blue_noise = NULL;
 	}
 	visibility.blast_count = 0;
 	visibility.last_rect_valid = 0;
@@ -641,22 +636,6 @@ static struct xgpu_vulkan_buffer *visibility_ensure_blasts_buffer(void)
 	return visibility.blasts_buffer;
 }
 
-static struct xgpu_vulkan_image *visibility_ensure_async_blue_noise(void)
-{
-	if (!visibility.async_blue_noise && lt2_state.blue_noise)
-	{
-		int32_t bn_rect[4] = { 0, 0, 64, 128 };
-
-		xgpu_vulkan_lt2_section_end();
-		xgpu_vulkan_image_async_hint(1);
-		visibility.async_blue_noise = xgpu_vulkan_lt2_image(NULL, XGPU_VULKAN_FORMAT_RGBA8, 64u, 128u);
-		xgpu_vulkan_image_async_hint(0);
-		if (visibility.async_blue_noise)
-			xgpu_vulkan_image_copy_rectangle(lt2_state.blue_noise, 0, visibility.async_blue_noise, bn_rect);
-	}
-	return visibility.async_blue_noise;
-}
-
 int xgpu_vulkan_lt2_visibility_post_async_prepare(struct xgpu_vulkan_lt2_frame *frame,
 	int pt_mode, int linear_hdr, struct lt2_post_precursors *out)
 {
@@ -783,7 +762,6 @@ int xgpu_vulkan_lt2_visibility_post_async_prepare(struct xgpu_vulkan_lt2_frame *
 							blasts_half_rect[3] > blasts_half_rect[1])
 						{
 							struct xgpu_vulkan_buffer *blasts_buf = visibility_ensure_blasts_buffer();
-							struct xgpu_vulkan_image *bn = visibility_ensure_async_blue_noise();
 
 							xgpu_vulkan_image_async_hint(1);
 							visibility.blasts_half = xgpu_vulkan_lt2_image(visibility.blasts_half,
@@ -809,7 +787,6 @@ int xgpu_vulkan_lt2_visibility_post_async_prepare(struct xgpu_vulkan_lt2_frame *
 								out->has_blasts = 1;
 								out->blasts_buffer = blasts_buf;
 								out->blasts_half = visibility.blasts_half;
-								out->blue_noise = bn;
 								memcpy(out->blasts_own.corners, visibility.last_rect, sizeof(out->blasts_own.corners));
 								memcpy(out->blasts_own.inputs_rect, frame->full_rectangle, sizeof(out->blasts_own.inputs_rect));
 								memcpy(out->blasts_own.dispatch_rect, blasts_half_rect, sizeof(out->blasts_own.dispatch_rect));
@@ -965,7 +942,7 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 	 * overlapped behind DLSS-RR / FSR before reading their CONCURRENT outputs. Flushes any
 	 * open overlapped DLSS-RR / FSR command buffer first so the timeline wait attaches only
 	 * to this consumer batch (already signaled -> 0.00 ms stall). */
-	pt_post_async_wait_precursors();
+	pt_async_graph_wait_stage(PT_ASYNC_CONSUMER_PRECURSORS, 1);
 
 	/* Half-res Pillar 2 volumetric precipitation (default ON above 720p; HALO_LT2_WEATHER_HALF_RES=0 disables)
 	 * and separate half-res volumetric blasts scratch (both CONCURRENT so they can run in parallel in Window 2). */

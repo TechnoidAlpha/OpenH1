@@ -1551,6 +1551,11 @@ uint64_t xgpu_vulkan_async_stage_kick(int stage, VkPipelineStageFlags async_wait
 void xgpu_vulkan_async_stage_wait(int stage, VkPipelineStageFlags dst_stage, int flush_overlapped_gfx);
 void xgpu_vulkan_async_stage_cancel(int stage);
 
+/* Minimum mip-0 alpha [0..255] of a stream texture stage (255 for alpha-less
+ * Xbox formats or fully-opaque mip-0; -1 if unknown/3D/cubemap/unreadable).
+ * Cached inside the texture subsystem so RT BLAS/OMM never probe Xbox headers. */
+int xgpu_vulkan_texture_stage_min_alpha(const struct xgpu_stream_texture_stage *stage);
+
 #define pass_end() xgpu_vk_pass_end_from(__func__)
 #define main_commands() xgpu_vk_main_commands_from(__func__)
 
