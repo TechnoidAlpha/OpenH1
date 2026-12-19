@@ -2160,7 +2160,12 @@ last takes it away (`port/linux/game/network_markers.c`). A ping of a weapon
 or equipment another player's ping is on claims it ("I'm taking it"): the
 ping is drawn once, in the claimer's color, with "Claimed by <name>". Pings are played
 in co-op and in games with teams (split screen's too, but never one player's
-alone on a computer), never in a game without teams, and are nothing of the simulation's: each machine
+alone on a computer), never in a game without teams but a Glassed game,
+where the host sends a player's ping on to the machines of that player's
+squad alone, and only while both the pinger and the squadmate are in the
+fight (in the Pelican, falling, alive or down): never to a gulag fighter,
+a spectator, a player out or a late joiner in a leaver's slot. It takes
+none from a player not in the fight (`glassed_screen.c`). They are nothing of the simulation's: each machine
 keeps them by its own clock, so a recorded game replays the same without
 them.
 

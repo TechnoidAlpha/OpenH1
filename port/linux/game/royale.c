@@ -70,6 +70,7 @@ the fire it models when a beacon goes dark.
 #include "units/unit_control_data.h"
 #include "game_modes.h"
 #include "glassed_ai.h"
+#include "glassed_screen.h"
 #include "network_distributed.h"
 #include "network_standard.h"
 #include "royale.h"
@@ -785,6 +786,7 @@ static void royale_start_lanes(
 	royale_fx_start(config);
 	royale_hud_start(config);
 	royale_vehicles_start(config);
+	glassed_screen_start(config);
 }
 
 void royale_reset(
@@ -840,6 +842,7 @@ void royale_reset(
 	royale_hud_reset();
 	royale_vehicles_reset();
 	glassed_ai_reset();
+	glassed_screen_reset();
 }
 
 /* ---- the host's rules each tick */
@@ -1145,6 +1148,19 @@ boolean royale_beacon_call_spent(
 	short squad)
 {
 	return royale_glassed() && VALID_INDEX(squad, ROYALE_RULES_MAXIMUM_SQUADS) && royale.beacon_spent[squad];
+}
+
+boolean royale_beacon_called(
+	short index)
+{
+	short call;
+
+	for (call = 0; royale_glassed() && call < ROYALE_BEACON_MAXIMUM_CALLS; call++)
+	{
+		if (royale.calls[call].slot != NONE && royale.calls[call].beacon == index)
+			return TRUE;
+	}
+	return FALSE;
 }
 
 /* the call a slot holds, NONE if none */
@@ -1847,6 +1863,7 @@ static void royale_update(
 	royale_hud_tick();
 	royale_vehicles_tick();
 	glassed_ai_tick();
+	glassed_screen_tick();
 	csmemset(royale.action_held, 0, sizeof(royale.action_held));
 }
 

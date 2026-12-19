@@ -36,6 +36,7 @@ shows what the host's does. */
 #include "text/unicode.h"
 #include "units/units.h"
 #include "mcc_hud_draw.h"
+#include "glassed_screen.h"
 #include "royale.h"
 #include "royale_beam.h"
 #include "royale_hud.h"
@@ -528,9 +529,9 @@ static void royale_hud_draw_mate_triangle(
 
 static void royale_hud_draw_mate(
 	short local_player_index,
-	long player_index)
+	long player_index,
+	long mate)
 {
-	long mate = royale_squadmate_of(player_index);
 	long unit_index = royale_hud_living_unit(mate);
 	long own_unit = royale_hud_living_unit(player_index);
 	boolean downed;
@@ -616,6 +617,41 @@ static void royale_hud_draw_beacons(
 		if (!royale_beacon_lit(index) || !royale_glassed_beacon(index, &position))
 			continue;
 		position.z += 1.5f;
+		hud_render_nav_point_colored(local_player_index, &position, royale_hud.nav_index,
+			hud_get_nav_point_render_type(local_player_index, &head, &position, NONE), &color, 1.0f, &drawn,
+			&half_height, &drawn_type);
+	}
+}
+
+/* ---- (Glassed's) the supply pods: the waypoint arrow with its distance on
+a pod's spot, from its warning until a little after it lands
+(glassed_screen.c's, which says who is shown it) */
+
+static void royale_hud_draw_pods(
+	short local_player_index,
+	long player_index)
+{
+	long own_unit = royale_hud_living_unit(player_index);
+	real_argb_color text = royale_hud_text_color(1.0f);
+	real_rgb_color color;
+	real_point3d head;
+	short pod;
+
+	if (own_unit == NONE || royale_hud_nav_index() == NONE)
+		return;
+	color.red = text.red;
+	color.green = text.green;
+	color.blue = text.blue;
+	unit_get_head_position(own_unit, &head);
+	for (pod = 0; pod < GLASSED_SCREEN_MAXIMUM_PODS; pod++)
+	{
+		real_point3d position;
+		real_point2d drawn;
+		real half_height;
+		short drawn_type;
+
+		if (!glassed_screen_pod_arrow_shown(local_player_index, pod, &position))
+			continue;
 		hud_render_nav_point_colored(local_player_index, &position, royale_hud.nav_index,
 			hud_get_nav_point_render_type(local_player_index, &head, &position, NONE), &color, 1.0f, &drawn,
 			&half_height, &drawn_type);
@@ -985,8 +1021,22 @@ void royale_hud_draw(
 		return;
 	if (royale_player_state(player_index) == ROYALE_PLAYER_GULAG)
 		return;
-	royale_hud_draw_mate(local_player_index, player_index);
+	if (royale_glassed())
+	{
+		/* (Glassed's: every member of the squad but the viewer, whatever its
+		size; with squads of two, the one squadmate as Royale's) */
+		long others[GLASSED_SCREEN_MAXIMUM_SQUAD];
+		short count = glassed_screen_squad_others(player_index, others, (short)NUMBEROF(others));
+		short index;
+
+		for (index = 0; index < count; index++)
+			royale_hud_draw_mate(local_player_index, player_index, others[index]);
+	}
+	else
+		royale_hud_draw_mate(local_player_index, player_index, royale_squadmate_of(player_index));
 	royale_hud_draw_beacons(local_player_index, player_index);
+	if (royale_glassed())
+		royale_hud_draw_pods(local_player_index, player_index);
 	royale_hud_draw_state(local_player_index, player_index);
 	if (phase >= ROYALE_PHASE_INSERTION)
 		royale_hud_draw_counts(local_player_index, player_index);

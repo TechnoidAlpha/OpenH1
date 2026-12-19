@@ -105,7 +105,7 @@ takes it for a newer version and does not join. Raise it with any change to
 what a Standard game's machines send each other, and with every raise of
 HALO_PORT_NETWORK_VERSION: HALO_PORT_STANDARD_BASE_VERSION is the network
 version it was last raised for, and the build fails until they agree. */
-#define HALO_PORT_STANDARD_NETWORK_VERSION 47
+#define HALO_PORT_STANDARD_NETWORK_VERSION 48
 /* (1: the rate agreed; 2: the players' sub-steps sent, network_substeps.c;
 3: OpenCE players in the game, network_standard.c's mixed games; 4: a
 player moved to the other team by the host, network_host_controls.c; 5:
@@ -237,7 +237,13 @@ Hunters) and, when both are dead, one legendary loot item at the body; a
 Glassed game's Royale network state carries, after the Marines' bytes, 22 for
 the boss: its fall, the killer's slot, the prize, and each Hunter and the
 match tick it died (glassed_ai.c), so every machine shows the same feed line;
-an older machine would read the state wrong.
+an older machine would read the state wrong; 48: a Glassed game's pings are
+played though it has no teams: the host takes a squad player's ping and sends
+it on to the machines of that player's squad (network_markers.c's
+markers_available and markers_sees, glassed_screen.c) while both are in the
+fight (in the Pelican, falling, alive or down), never to another squad's nor
+to a gulag fighter's, a spectator's or a player out's, and takes none from a
+player not in the fight; an older machine refuses them.
 Legacy games, and what an OpenCE machine sees, are unchanged) */
 #define HALO_PORT_STANDARD_BASE_VERSION 44
 #define HALO_PORT_STANDARD_VERSION_BIT 0x8000

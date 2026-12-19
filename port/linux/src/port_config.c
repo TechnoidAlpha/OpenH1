@@ -2376,7 +2376,8 @@ static const struct config_setting config_settings[] =
 	{ "network.pings", _config_boolean, "true", "HALO_NET_PINGS", _environment_value, _platform_all,
 		"Hosting: let the players ping (controls.ping, a controller's D-pad\n"
 		"Right): what they aim at marked for their allies with a nav point and\n"
-		"its distance, in co-op and in games with teams (GOAT H1 games only)." },
+		"its distance, in co-op, in games with teams and in Glassed (for its\n"
+		"squads) (GOAT H1 games only)." },
 	{ "network.host_playlist", _config_string, "\"\"", "HALO_NET_HOST_PLAYLIST", _environment_value, _platform_all,
 		"Hosting: the games played one after another when you host, each after\n"
 		"the last one's scores (Host Controls' PLAYLIST): map[:gametype\n"

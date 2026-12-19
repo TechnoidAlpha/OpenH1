@@ -46,8 +46,10 @@ pinger's: markers_enemy_color).
 
 Who sees it: in the campaign (co-op, split screen) every player; in a
 multiplayer game with teams, the player's team; in a game without teams,
-nobody (pings are not sent), nor in a game of one player alone on this
-machine (markers_available). A network game's are OpenH1's own, in an OpenH1
+nobody (pings are not sent), but in a Glassed game the player's squad,
+while both are in the fight (glassed_screen.c); nor in a game of one player
+alone on this machine (markers_available). A network game's are OpenH1's
+own, in an OpenH1
 game alone (network_standard_agreed_rate: none in a Legacy game, nor to an
 OpenCE machine of a mixed one, network_standard_message_goes_to): a client
 sends its player's ping to the host (_distributed_message_marker_up,
@@ -118,6 +120,7 @@ test_hud_marks.py's.
 #include "network_chat.h"
 #include "network_voice.h"
 #include "network_markers.h"
+#include "glassed_screen.h"
 #include "bitmaps/bitmap_group.h"
 #include "bitmaps/bitmaps.h"
 #include "cache/texture_cache.h"
@@ -449,7 +452,8 @@ static boolean markers_available(
 	/* (in_game first: the pads are read before the game's time is made) */
 	if (!markers_globals.in_game || !game_in_progress())
 		return FALSE;
-	if (game_engine_running() && !game_engine_has_teams())
+	/* port: (and a Glassed game's, for its squads: glassed_screen.c) */
+	if (game_engine_running() && !game_engine_has_teams() && !glassed_screen_pings())
 		return FALSE;
 	switch (game_connection())
 	{
@@ -465,8 +469,16 @@ static boolean markers_available(
 	}
 }
 
+/* port: a player's index, from their datum */
+static long markers_player_index(
+	struct player_datum const *player)
+{
+	return DATUM_INDEX_NEW((long)(player - (struct player_datum const *)player_data->data), player->identifier);
+}
+
 /* whether the viewer sees the pinger's pings: their own; every player in
-the campaign; a team's in a game with teams */
+the campaign; a team's in a game with teams; port: in a Glassed game (no
+teams), a squad's, both in the fight (glassed_screen.c) */
 static boolean markers_sees(
 	struct player_datum const *pinger,
 	struct player_datum const *viewer)
@@ -477,6 +489,9 @@ static boolean markers_sees(
 		return TRUE;
 	if (!game_engine_running())
 		return TRUE;
+	/* port: a Glassed game's (no teams): a squad's (glassed_screen.c) */
+	if (!game_engine_has_teams() && glassed_screen_pings())
+		return glassed_screen_ping_sees(markers_player_index(pinger), markers_player_index(viewer));
 	return game_engine_has_teams() && pinger->team_index == viewer->team_index;
 }
 
@@ -769,6 +784,10 @@ static boolean markers_object_enemy(
 	*enemy_player = FALSE;
 	if (!object || !viewer_unit)
 		return FALSE;
+	/* port: a Glassed game's squad's own (every player's team is their own:
+	glassed_ai.h) */
+	if (enemy && glassed_screen_ping_squadmate(markers_player_index(viewer), object_index))
+		enemy = FALSE;
 	if (enemy && player_index_from_unit_index(object_index) != NONE)
 		*enemy_player = TRUE;
 	/* (the players riding it) */
@@ -781,7 +800,8 @@ static boolean markers_object_enemy(
 			break;
 		if (object_try_and_get_and_verify_type(rider_index, _object_mask_unit) &&
 			player_index_from_unit_index(rider_index) != NONE &&
-			game_team_is_enemy(viewer_team, rider->object.owner_team_index))
+			game_team_is_enemy(viewer_team, rider->object.owner_team_index) &&
+			!glassed_screen_ping_squadmate(markers_player_index(viewer), rider_index)) /* port: (Glassed's squad) */
 		{
 			*enemy_player = TRUE;
 		}
@@ -1089,6 +1109,31 @@ static boolean markers_pinged_by_another(
 	return FALSE;
 }
 
+/* (the host) why a player's ping is refused before their unit is looked
+at, or NULL: not a ping of the game; port: a Glassed player not in the
+fight (glassed_screen.c); a player the host muted */
+static char const *markers_host_refusal(
+	short player_index,
+	struct player_datum const *pinger,
+	byte kind,
+	real_point3d const *point)
+{
+	if (!pinger || pinger->quit_out_of_game || !markers_available() ||
+		(kind != _marker_kind_point && kind != _marker_kind_object) ||
+		!network_markers_point_valid(point->x, point->y, point->z))
+	{
+		return "not a ping of the game";
+	}
+	/* port: (a Glassed gulag fighter, spectator, one out or one not in the
+	game: glassed_screen.c) */
+	if (glassed_screen_ping_refused(player_index))
+		return "not playing on the island";
+	/* (a player the host muted for everyone: network_chat.c) */
+	if (markers_network_game() && network_chat_host_mute_minutes(player_index) > 0)
+		return "muted by the host";
+	return NULL;
+}
+
 /* (the host, or a game of this machine alone) a player's ping, checked,
 decided (a new one, or the last taken away), sent on and shown */
 static void markers_host_take(
@@ -1101,22 +1146,16 @@ static void markers_host_take(
 	struct marker *marker;
 	struct marker_message body;
 	unsigned long now = system_milliseconds();
+	char const *refusal;
 	long unit_index;
 	real_point3d shown = *point;
 	real last[3];
 	real here[3];
 
-	if (!pinger || pinger->quit_out_of_game || !markers_available() ||
-		(kind != _marker_kind_point && kind != _marker_kind_object) ||
-		!network_markers_point_valid(point->x, point->y, point->z))
+	refusal = markers_host_refusal(player_index, pinger, kind, point);
+	if (refusal)
 	{
-		markers_refused(player_index, "not a ping of the game");
-		return;
-	}
-	/* (a player the host muted for everyone: network_chat.c) */
-	if (markers_network_game() && network_chat_host_mute_minutes(player_index) > 0)
-	{
-		markers_refused(player_index, "muted by the host");
+		markers_refused(player_index, refusal);
 		return;
 	}
 	/* (a player with a living unit, near enough the point) */
@@ -1373,8 +1412,9 @@ static boolean markers_ping_as(
 	long object_index;
 	real_point3d point;
 
-	if (player_index == NONE || !markers_available() || cinematic_in_progress() ||
-		!markers_aim(local_player_index, &kind, &object_index, &point))
+	/* port: (nor a Glassed player's not in the fight: glassed_screen.c) */
+	if (player_index == NONE || !markers_available() || glassed_screen_ping_refused(player_index) ||
+		cinematic_in_progress() || !markers_aim(local_player_index, &kind, &object_index, &point))
 	{
 		return FALSE;
 	}
@@ -1436,8 +1476,11 @@ static boolean markers_ping(
 unsigned char network_markers_pad_open(
 	short port)
 {
+	/* port: (a Glassed player not in the fight keeps the D-pad's strafe:
+	glassed_screen.c) */
 	return markers_available() && controller_remap_local_player(port) != NONE && controller_remap_playing(port) &&
-		!cinematic_in_progress();
+		!cinematic_in_progress() &&
+		!glassed_screen_ping_refused(local_player_get_player_index(controller_remap_local_player(port)));
 }
 
 void network_markers_update(

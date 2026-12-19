@@ -406,6 +406,8 @@ every machine works out from the fire it models */
 boolean royale_beacon_lit(short index);
 /* the squad's call of the match spent */
 boolean royale_beacon_call_spent(short squad);
+/* a call being held at the beacon, by any player */
+boolean royale_beacon_called(short index);
 /* the player could call: a Glassed game in play, ALIVE, their squad's call
 not spent, their squadmate out watching them (SPECTATING) */
 boolean royale_beacon_may_call(long player_index);
