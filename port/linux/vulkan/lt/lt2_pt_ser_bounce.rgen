@@ -142,7 +142,9 @@ vec3 wf_path_glow(vec3 origin, vec3 d, float t_max, vec2 cone, float nearest_gla
             vec3 w = vec3(1.0 - bary.x - bary.y, bary);
             vec2 st = w.x * uv[0] + w.y * uv[1] + w.z * uv[2];
             vec2 dx, dy;
-            wf_cone_footprint(d, cone.x + cone.y * ct, e1, e2, uv, dx, dy);
+            // Cap mip spread to r <= 0.20 (alpha 0.04) so tiny glowing door status bars are not
+            // mip-crushed to black on satin/brushed floors (GGX rays + RR already integrate blur).
+            wf_cone_footprint(d, cone.x + min(cone.y, 0.04) * ct, e1, e2, uv, dx, dy);
             vec3 emission = pow(glow_run(draw, st, dx, dy), vec3(2.2)) * lt2_material_emission_scale(material) * 1.35;
             if (any(greaterThan(emission, vec3(0.0))))
             {
@@ -550,9 +552,15 @@ void main()
             vec3 h_through = wf_has_glass() ? wf_transmission(origin, dir, hit_t, cone) : vec3(1.0);
 
             vec3 rgb = vec3(0.0);
-            bool keep_glow = !spec_capture || ((packed_flags & WF_RAY_FLAG_FIRST_PERSON) == 0u && cone.y < 0.28 * 0.28);
-            if (pass.scene_at.w != 0u && (delta || (first_glossy && cone.y < 0.09 && keep_glow)))
-                rgb += weight_f * wf_path_glow(origin, dir, hit_t, cone, nearest_glass);
+            bool keep_glow = !spec_capture || ((packed_flags & WF_RAY_FLAG_FIRST_PERSON) == 0u && cone.y < 0.20);
+            // Match glossy brushed-metal floor roughness (r < 0.45, cone.y < 0.20) so nearby
+            // transparent glow meshes (e.g. b40 green door status bars) reflect onto floors below,
+            // bounded to 8 wu in the rough band to avoid distant TLAS traversal overhead.
+            if (pass.scene_at.w != 0u && (delta || (first_glossy && cone.y < 0.20 && keep_glow)))
+            {
+                float t_glow = (delta || cone.y < 0.09) ? hit_t : min(hit_t, 8.0);
+                rgb += weight_f * wf_path_glow(origin, dir, t_glow, cone, nearest_glass);
+            }
             if ((delta || (first_glossy && cone.y < 0.25 && keep_glow)) && pass.lane[LT2_LANE_EFFECTS].x != 0u)
             {
                 vec4 eff = lt2_effects_along(origin, dir, hit_t);
@@ -728,6 +736,13 @@ void main()
                                     uvec3 ck = sharc_hash_key(b1_hit_p, hit_face, pass.camera[0].xyz);
                                     if (any(notEqual(qk.xy, ck.xy)))
                                         ghit = sharc_query_key(ck, SHARC_MIN_SAMPLES, 255u, cached_rad, unused_s);
+                                }
+                                if (!ghit)
+                                {
+                                    uint alt_bin;
+                                    if (sharc_alt_normal_bin(hit_face, alt_bin))
+                                        ghit = sharc_query_key(sharc_hash_key_bin(b1_hit_p, alt_bin, pass.camera[0].xyz, 0),
+                                            SHARC_MIN_SAMPLES, 64u, cached_rad, unused_s);
                                 }
                                 if (ghit)
                                 {

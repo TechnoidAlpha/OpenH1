@@ -85,7 +85,9 @@ vec4 stoneBand(vec3 p, float rate, float px)
 
 #if defined(HIT_TEXTURES) && defined(PBR_MAT_WORD)
 // Dominant-axis triplanar lookup of pre-baked periodic Voronoi LUT (P=12 cells/tile):
-// replaces the 27-iteration 3x3x3 3D Voronoi loop with 1..3 hardware-mipmapped taps.
+// replaces the 27-iteration 3x3x3 3D Voronoi loop with 1..3 LOD-0 taps.
+// Sampling LOD 0 avoids box-mip cancellation of V-shaped `edge == 0` cracks and opposing
+// `+axis / -axis` fracture bevel normals while analytical width/visible handles AA cleanly.
 float stoneJointLut(uint vslot, vec3 q, vec3 tw, vec3 scale, float px, out vec3 axis, out float tint)
 {
     const float INV_P = 1.0 / 12.0;
@@ -95,8 +97,7 @@ float stoneJointLut(uint vslot, vec3 q, vec3 tw, vec3 scale, float px, out vec3 
 
     if (tw.x > 0.02)
     {
-        vec2 du = vec2(px * scale.y * INV_P, px * scale.z * INV_P);
-        vec4 s = textureGrad(hit_textures[vslot], q.yz * INV_P, vec2(du.x, 0.0), vec2(0.0, du.y));
+        vec4 s = textureLod(hit_textures[vslot], q.yz * INV_P, 0.0);
         float e = mix(1.0, s.x, smoothstep(0.02, 0.25, tw.x));
         if (e < best_edge)
         {
@@ -107,8 +108,7 @@ float stoneJointLut(uint vslot, vec3 q, vec3 tw, vec3 scale, float px, out vec3 
     }
     if (tw.y > 0.02)
     {
-        vec2 du = vec2(px * scale.x * INV_P, px * scale.z * INV_P);
-        vec4 s = textureGrad(hit_textures[vslot], (q.xz + vec2(3.7, -2.3)) * INV_P, vec2(du.x, 0.0), vec2(0.0, du.y));
+        vec4 s = textureLod(hit_textures[vslot], (q.xz + vec2(3.7, -2.3)) * INV_P, 0.0);
         float e = mix(1.0, s.x, smoothstep(0.02, 0.25, tw.y));
         if (e < best_edge)
         {
@@ -119,8 +119,7 @@ float stoneJointLut(uint vslot, vec3 q, vec3 tw, vec3 scale, float px, out vec3 
     }
     if (tw.z > 0.02)
     {
-        vec2 du = vec2(px * scale.x * INV_P, px * scale.y * INV_P);
-        vec4 s = textureGrad(hit_textures[vslot], (q.xy + vec2(-4.1, 5.3)) * INV_P, vec2(du.x, 0.0), vec2(0.0, du.y));
+        vec4 s = textureLod(hit_textures[vslot], (q.xy + vec2(-4.1, 5.3)) * INV_P, 0.0);
         float e = mix(1.0, s.x, smoothstep(0.02, 0.25, tw.z));
         if (e < best_edge)
         {
@@ -140,7 +139,8 @@ void stoneMicroLut(uvec2 slots, vec3 p, vec3 tw, float px,
                    out float toksvig_rough, out float mica, out float pits)
 {
     const float UV_SCALE = 4.0;
-    float d = px * UV_SCALE;
+    // Slight negative footprint bias keeps chiseled mineral facets crisp on mid-range boulders
+    float d = px * UV_SCALE * 0.55;
     vec2 gx = vec2(d, 0.0);
     vec2 gy = vec2(0.0, d);
     micro_slope = vec3(0.0);
@@ -211,12 +211,33 @@ void rockSurface(vec3 p, vec3 surface, vec3 eye, vec3 base, float px, float grou
     px = max(0.00001, px);
     vec3 n = dot(surface, surface) > 1.0e-8 ? normalize(surface) : vec3(0.0, 0.0, 1.0);
     vec3 v = (eye - p) / max(length(eye - p), 0.00001);
+
+    // Broad macro cleavage & ridged sculptural planes (matching tools/rock_study/mesh.py relief)
+    // break up planar low-poly Xbox boulder faces into deeply chiseled 3D rock facets.
+    vec4 macro = stoneBand(p, 1.85, px);
     vec4 mass = stoneBand(p, 4.3, px);
     vec4 plate = stoneBand(p, 15.0, px);
 
+    float macro_ridge = 1.0 - abs(macro.x);
+    float mass_ridge  = 1.0 - abs(mass.x);
+    float plate_ridge = 1.0 - abs(plate.x);
+    vec3 macro_r_grad = -sign(macro.x) * macro.yzw;
+    vec3 mass_r_grad  = -sign(mass.x)  * mass.yzw;
+    vec3 plate_r_grad = -sign(plate.x) * plate.yzw;
+
+    // 1-tap tangent-projected depth parallax so fracture seams & mineral grain shift in 3D when
+    // orbiting close to boulders (e.g. Photo Mode) with zero extra loops.
+    float ndv_rock = max(dot(n, v), 0.0);
+    float rel_fade = (1.0 - smoothstep(0.006, 0.022, px)) * smoothstep(0.14, 0.42, ndv_rock);
+    float h_macro = clamp(0.45 * macro_ridge + 0.35 * mass_ridge + 0.20 * plate_ridge, 0.0, 1.0);
+    vec3 v_tan = v - n * dot(v, n);
+    vec3 p_rel = p + v_tan * ((h_macro - 0.52) * 0.045 * rel_fade / max(ndv_rock, 0.38));
+
     float chip_x = 0.0, flake_x = 0.0, grain = 0.0, mica = 0.0, pits_val = 0.0;
     vec3 chip_grad = vec3(0.0);
-    vec3 slope = 0.10 * mass.yzw + 0.125 * plate.yzw;
+    vec3 slope = 0.19 * macro.yzw + 0.16 * macro_r_grad
+               + 0.20 * mass.yzw  + 0.16 * mass_r_grad
+               + 0.18 * plate.yzw + 0.11 * plate_r_grad;
     float base_rough = 0.77;
     bool use_toksvig_rough = false;
 
@@ -229,10 +250,10 @@ void rockSurface(vec3 p, vec3 surface, vec3 eye, vec3 base, float px, float grou
     {
         vec3 micro_slope;
         float toksvig_r;
-        stoneMicroLut(micro_slots, p, tw, px, micro_slope, grain, chip_x, toksvig_r, mica, pits_val);
+        stoneMicroLut(micro_slots, p_rel, tw, px, micro_slope, grain, chip_x, toksvig_r, mica, pits_val);
         flake_x = chip_x;
-        chip_grad = micro_slope * 0.45;
-        slope += micro_slope;
+        chip_grad = micro_slope * 0.55;
+        slope += micro_slope * 1.18;
         base_rough = toksvig_r;
         use_toksvig_rough = true;
     }
@@ -240,33 +261,42 @@ void rockSurface(vec3 p, vec3 surface, vec3 eye, vec3 base, float px, float grou
 #endif
     {
         // Compact 1-band fallback when LUTs are unbaked
-        vec4 chip = stoneBand(p, 53.0, px);
+        vec4 chip = stoneBand(p_rel, 53.0, px);
         chip_x = chip.x;
         flake_x = chip.x * 0.6;
         chip_grad = chip.yzw;
         grain = 0.22 * chip.x;
-        slope += 0.18 * chip.yzw;
+        slope += 0.22 * chip.yzw;
         mica = smoothstep(0.35, 0.80, chip.x);
         pits_val = smoothstep(0.36, 0.75, -chip.x);
     }
 
     float bend = 0.14 * mass.x + 0.064 * plate.x + 0.028 * chip_x + 0.012 * flake_x;
 
-    // Dual-plane sedimentary bedding faults & sharp close-range fissures
-    vec3 q_st = vec3(dot(p, vec3(0.8, -0.6, 0.0)),
-                     dot(p, vec3(0.516, 0.688, -0.51)),
-                     dot(p, vec3(0.306, 0.408, 0.86)));
+    // Dual-plane sedimentary bedding faults, stepped rock ledges & sharp close-range fissures
+    vec3 q_st = vec3(dot(p_rel, vec3(0.8, -0.6, 0.0)),
+                     dot(p_rel, vec3(0.516, 0.688, -0.51)),
+                     dot(p_rel, vec3(0.306, 0.408, 0.86)));
     float fault = dot(q_st, vec3(2.7, 0.64, 0.83)) + 0.34 * mass.x + 0.12 * plate.x + 0.038 * chip_x + 0.015 * flake_x;
     float split_f = dot(q_st, vec3(-0.86, 1.84, 1.46)) + 0.26 * mass.x + 0.15 * plate.x + 0.036 * chip_x + 0.014 * flake_x;
     float df_a = abs(fract(fault) - 0.5);
     float df_b = abs(fract(split_f) - 0.5) + 0.03 * (0.5 + chip_x);
     float fissure = min(df_a, df_b);
-    float fissure_vis = 1.0 - smoothstep(0.012, 0.055, px);
-    float seam = fissure_vis * (1.0 - smoothstep(0.002, 0.024 + px * 2.0, fissure))
-               * smoothstep(-0.49, 0.26, plate.x + 0.38 * flake_x + 0.14);
-    float lip = fissure_vis * (1.0 - smoothstep(0.003, 0.072, fissure));
+    float fissure_vis = 1.0 - smoothstep(0.016, 0.068, px);
+    float seam = fissure_vis * (1.0 - smoothstep(0.002, 0.028 + px * 2.0, fissure))
+               * smoothstep(-0.49, 0.24, plate.x + 0.38 * flake_x + 0.16);
+    float lip = fissure_vis * (1.0 - smoothstep(0.004, 0.095, fissure));
     float stratum = dot(q_st, vec3(0.43, -9.3, 22.0)) + 0.92 * mass.x + 0.46 * plate.x + 0.14 * chip_x;
-    float stripe = sin(stratum * 6.2831853) * (0.65 + 0.35 * plate.x) * (1.0 - smoothstep(0.006, 0.028, px));
+    float stripe_vis = 1.0 - smoothstep(0.008, 0.036, px);
+    float stripe = sin(stratum * 6.2831853) * (0.65 + 0.35 * plate.x) * stripe_vis;
+    // Stepped sedimentary shelf normal (matching tools/rock_study/mesh.py bedding ledges)
+    float bed_s = sin(dot(q_st, vec3(0.32, 0.86, 3.85)) + 0.55 * macro.x + 0.25 * mass.x);
+    float bed_step_deriv = (1.0 - pow(tanh(3.2 * bed_s), 2.0)) * cos(dot(q_st, vec3(0.32, 0.86, 3.85)) + 0.55 * macro.x + 0.25 * mass.x);
+    vec3 bed_axis = vec3(
+        0.8 * 0.32 + 0.516 * 0.86 + 0.306 * 3.85,
+        -0.6 * 0.32 + 0.688 * 0.86 + 0.408 * 3.85,
+        -0.51 * 0.86 + 0.86 * 3.85);
+    slope += normalize(bed_axis) * (0.20 * bed_step_deriv * (1.0 - smoothstep(0.015, 0.065, px)));
     if (fissure_vis > 0.0)
     {
         bool use_a = (df_a <= df_b);
@@ -276,11 +306,11 @@ void rockSurface(vec3 p, vec3 surface, vec3 eye, vec3 base, float px, float grou
             0.8 * f_axis_q.x + 0.516 * f_axis_q.y + 0.306 * f_axis_q.z,
             -0.6 * f_axis_q.x + 0.688 * f_axis_q.y + 0.408 * f_axis_q.z,
             -0.51 * f_axis_q.y + 0.86 * f_axis_q.z);
-        slope += normalize(f_axis) * (f_sgn * (0.28 * seam + 0.14 * lip));
+        slope += normalize(f_axis) * (f_sgn * (0.40 * seam + 0.22 * lip));
     }
 
     float cut = 0.0, bevel = 0.0, tint = 0.0;
-    float visible = 1.0 - smoothstep(0.014, 0.058, px);
+    float visible = 1.0 - smoothstep(0.018, 0.072, px);
     if (visible > 0.0)
     {
         vec3 axis = plate.yzw;
@@ -289,7 +319,7 @@ void rockSurface(vec3 p, vec3 surface, vec3 eye, vec3 base, float px, float grou
         if (profile == 2) scale = vec3(2.9, 2.6, 3.9);
         if (profile == 3) scale = vec3(3.3, 2.5, 3.1);
         if (profile == 4) scale = vec3(5.4, 5.2, 2.7);
-        vec3 jq = p * scale + bend * vec3(1.0, -0.6, 1.3);
+        vec3 jq = p_rel * scale + bend * vec3(1.0, -0.6, 1.3);
         float edge = abs(plate.x + 0.5 * chip_x) * 0.25;
 #if defined(HIT_TEXTURES) && defined(PBR_MAT_WORD)
         uint vslot = rock_lut_voronoi_slot();
@@ -298,16 +328,16 @@ void rockSurface(vec3 p, vec3 surface, vec3 eye, vec3 base, float px, float grou
         else
 #endif
             tint = 0.25 * mass.x;
-        float broken = visible * smoothstep(-0.43, 0.36, mass.x + 0.7 * chip_x + 0.29 * flake_x);
+        float broken = visible * smoothstep(-0.46, 0.32, mass.x + 0.7 * chip_x + 0.29 * flake_x);
         if (profile == 3 || profile == 2)
-            broken *= 0.7;
-        float width = 0.02 + 3.5 * px;
-        cut = broken * (1.0 - smoothstep(0.002, width, edge)) * (0.02 / width);
-        bevel = broken * (1.0 - smoothstep(0.005, 0.094, edge));
+            broken *= 0.72;
+        float width = 0.024 + 3.5 * px;
+        cut = broken * (1.0 - smoothstep(0.002, width, edge)) * (0.024 / width);
+        bevel = broken * (1.0 - smoothstep(0.005, 0.125, edge));
         vec3 sc_axis = axis * scale;
         float sc_l2 = dot(sc_axis, sc_axis);
         if (sc_l2 > 1.0e-6)
-            slope += (sc_axis * inversesqrt(sc_l2)) * (0.61 * bevel + 0.52 * cut);
+            slope += (sc_axis * inversesqrt(sc_l2)) * (0.88 * bevel + 0.72 * cut);
     }
 
     // Mineral staining follows local fractures.
@@ -315,11 +345,13 @@ void rockSurface(vec3 p, vec3 surface, vec3 eye, vec3 base, float px, float grou
     float iron = smoothstep(0.11, 0.66, vein) * smoothstep(-0.2, 0.58, mass.x);
     float silica = (1.0 - smoothstep(0.018, 0.135, abs(vein)))
                  * smoothstep(0.13, 0.74, mass.x + 0.42 * flake_x) * (1.0 - smoothstep(0.003, 0.017, px));
-    slope += 0.067 * silica * plate.yzw;
-    float cavity = clamp(0.52 * cut + 0.20 * bevel + 0.36 * seam + 0.08 * lip, 0.0, 0.78);
-    // Preserve broad 2001 iron stains while letting high-frequency mineral grain & strata sharpen close-ups.
-    vec3 color = base * clamp(1.03 + 0.29 * visible * tint + 0.12 * mass.x + 0.16 * plate.x
-                              + 0.20 * chip_x + 1.35 * grain + 0.09 * stripe + 0.14 * mica, 0.36, 1.92);
+    slope += 0.085 * silica * plate.yzw;
+    float macro_cav = clamp(1.0 - smoothstep(0.15, 0.78, h_macro), 0.0, 1.0);
+    float ridge_crest = smoothstep(0.68, 0.96, h_macro) * (1.0 - cut);
+    float cavity = clamp(0.60 * cut + 0.26 * bevel + 0.44 * seam + 0.14 * lip + 0.18 * macro_cav, 0.0, 0.84);
+    // Preserve broad 2001 iron stains while letting sculpted macro-facets, crevices & strata pop in 3D.
+    vec3 color = base * clamp(1.04 + 0.30 * visible * tint + 0.14 * macro.x + 0.14 * mass.x + 0.16 * plate.x
+                              + 0.20 * chip_x + 1.25 * grain + 0.11 * stripe + 0.14 * mica + 0.11 * ridge_crest, 0.34, 1.95);
     color *= 1.0 - iron * vec3(0.115, 0.244, 0.325);
     color = mix(color, vec3(0.44, 0.38, 0.306), 0.28 * silica + 0.16 * mica);
     color *= 1.0 - cavity;
@@ -370,15 +402,19 @@ void rockSurface(vec3 p, vec3 surface, vec3 eye, vec3 base, float px, float grou
     color *= mix(vec3(1.0), vec3(0.50, 0.55, 0.59), wet);
     diffuse = clamp(mix(color, coat * (0.96 + 0.55 * grain), cover), 0.0, 1.0);
     if (use_toksvig_rough)
-        roughness = clamp(base_rough - 0.09 * silica + 0.15 * cavity - 0.33 * wet + 0.19 * cover, 0.24, 0.96);
+        roughness = clamp(base_rough - 0.09 * silica + 0.18 * cavity - 0.33 * wet + 0.19 * cover, 0.24, 0.96);
     else
-        roughness = clamp(0.77 - 0.24 * mica - 0.09 * silica + 0.15 * cavity + 0.06 * flake_x
+        roughness = clamp(0.77 - 0.24 * mica - 0.09 * silica + 0.18 * cavity + 0.06 * flake_x
                           - 0.33 * wet + 0.19 * cover, 0.24, 0.96);
-    f0 = vec3(0.033 + 0.026 * mica + 0.014 * wet - 0.009 * cover);
-    f90 = vec3(0.64 + 0.27 * wet);
+    // Physical specular occlusion inside deep fractures & recessed cavities
+    float spec_occ = 1.0 - 0.65 * cavity;
+    f0 = vec3(max(0.008, (0.033 + 0.026 * mica + 0.014 * wet - 0.009 * cover) * spec_occ));
+    f90 = vec3((0.64 + 0.27 * wet) * mix(1.0, spec_occ, 0.55));
 
     slope -= n * dot(n, slope);
-    shaded = normalize(n - slope * min(0.91, 1.1 / max(length(slope), 0.0001)) * (1.0 - 0.62 * cover));
+    shaded = normalize(n - slope * min(1.0, 1.38 / max(length(slope), 0.0001)) * (1.0 - 0.55 * cover));
+    if (dot(shaded, n) < 0.34)
+        shaded = normalize(mix(n, shaded, 0.65));
     // Preserve the visible hemisphere on grazing silhouettes.
     shaded = normalize(shaded + max(0.0, min(0.13, dot(n, v)) - dot(shaded, v)) * v);
 }

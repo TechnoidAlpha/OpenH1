@@ -265,7 +265,7 @@ void main()
                         w_sum += 1.0;
                     }
                 }
-                else if (derr < fb_err)
+                else if (derr <= 0.06 * max(depth0, 0.001) && derr < fb_err)
                 {
                     fb_err = derr;
                     fb_d = nd;

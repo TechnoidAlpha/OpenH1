@@ -29,7 +29,7 @@ struct ReflectBspConfig
     bool fp2_soft_clamp;        // true on undenoised glass to bound shadowless FP2 misses against SHaRC
 };
 
-const ReflectBspConfig REFLECT_BSP_CFG_GLASS = ReflectBspConfig(true, 4.0, 0.85, 0.06, 0.05, 0.0, 96u, 0.20, true);
+const ReflectBspConfig REFLECT_BSP_CFG_GLASS = ReflectBspConfig(true, 4.0, 0.85, 0.06, 0.05, 0.0, 180u, 0.20, true);
 const ReflectBspConfig REFLECT_BSP_CFG_WATER = ReflectBspConfig(false, 3.0, 0.45, 0.04, 0.15, 4.0, 96u, 0.55, false);
 
 // High-hit-rate, flicker-free SHaRC cell probe for reflected static BSP:
@@ -115,7 +115,7 @@ vec3 reflect_bsp_sharc_stabilize(ivec3 g0, int lod, uint norm_bin, bool has_alt,
     {
         float p_lum = lt2_luminance(cp);
         float f_lum = lt2_luminance(c0);
-        float cap = max(p_lum * 2.0, 0.08);
+        float cap = max(p_lum * 2.0, 0.04);
         if (f_lum > cap)
             c0 *= cap / f_lum;
     }
@@ -260,7 +260,8 @@ bool reflect_bsp_sharc_eval_lod(vec3 p, vec3 face, int lod, uint norm_bin, bool 
     bool need_neighbors = !ch[0] || cn[0] < 12u;
     for (int i = 1; i < 4; ++i)
     {
-        if (need_neighbors || cw[i] > 0.05)
+        float w_thresh = (i == 3) ? 0.12 : 0.05;
+        if (need_neighbors || cw[i] > w_thresh)
             ch[i] = reflect_bsp_sharc_probe_cell_alt(cg[i], norm_bin, has_alt, alt_bin, ulod, 2u, max_age, col[i], cn[i]);
     }
 
@@ -324,7 +325,7 @@ bool reflect_bsp_sharc_eval_lod(vec3 p, vec3 face, int lod, uint norm_bin, bool 
         if (conv_lum >= 0.0 && cn[i] < 8u)
         {
             float lum_i = lt2_luminance(col[i]);
-            float cap = max(conv_lum * 2.0, 0.08);
+            float cap = max(conv_lum * 2.0, 0.04);
             if (lum_i > cap)
                 col[i] *= cap / lum_i;
         }
@@ -464,7 +465,7 @@ vec3 reflect_bsp_shade(vec3 origin, vec3 ray_dir, vec2 cone, uint refl_flags, fl
             bool t_fp0 = c.t >= cfg.fp0_dist_min;
             bool w_ratio = wide >= cfg.fp0_wide_ratio * cell_sz;
             bool fp0_ok = cfg.fp0_require_footprint
-                ? ((c.t > cell_sz && wide >= cell_sz) || (a_hit && t_fp0 && w_ratio))
+                ? (a_hit && ((c.t > cell_sz && wide >= cell_sz) || (t_fp0 && w_ratio)))
                 : (t_fp0 || w_ratio || a_hit);
             if (fp0_ok)
             {

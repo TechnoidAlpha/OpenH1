@@ -3901,6 +3901,10 @@ struct lt_attached_emitter
 #define LT_PELICAN_BAY_FLAGS \
 	(LT_ATTACHED_FLAG_SKIP_DEAD | LT_ATTACHED_FLAG_SKIP_INVISIBLE | \
 	 LT_ATTACHED_FLAG_EXCLUDE_CRASHED | LT_ATTACHED_FLAG_ALLOW_SCENERY)
+/* Powered hardware emitter that remains illuminated on corpses too (e.g. Jackal wrist shield
+projector lens in lt/actor_jackal.glsl). */
+#define LT_JACKAL_PROJECTOR_FLAGS \
+	(LT_ATTACHED_FLAG_SKIP_INVISIBLE | LT_ATTACHED_FLAG_EXCLUDE_CRASHED)
 
 /* Pelican R6 interior cabin lights (exact bind-pose model coordinates verified
 against retail vehicles\pelican\pelican mesh and docs/asset-handoff-spec.md §5:
@@ -3946,12 +3950,19 @@ static struct lt_attached_emitter const lt_attached_emitters[] = {
 	{ "vehicles\\pelican\\pelican", NULL, LT_ATTACHED_SHAPE_DISK,
 		{ 4.22f, 0.0f, 1.36f }, { 0.35f, 0.0f, -0.9367f }, { 0.0f, 1.0f, 0.0f },
 		0.0f, 0.0f, 0.045f, { 0.0387f, 0.0432f, 0.0405f }, 2.4f, 0.35f, 0.05f, 0.020f, LT_PELICAN_BAY_FLAGS },
+	/* Covenant Jackal wrist shield projector orb (lt/actor_jackal.glsl glowing red emitter lens &
+	ring on node "frame shield", bind-pose coordinates verified from retail characters\jackal\jackal
+	"shield light" marker & node 26 default inverse matrix). Stays lit on dead Jackals too so
+	the glowing red wrist orb casts realistic inverse-square crimson light onto dark sand/floors. */
+	{ "characters\\jackal\\jackal", "frame shield", LT_ATTACHED_SHAPE_POINT,
+		{ -0.0490f, -0.2430f, 0.3623f }, { -0.9860f, -0.0628f, -0.1524f }, { 0.0f, 0.0f, 0.0f },
+		0.0f, 0.0f, 0.045f, { 0.140f, 0.012f, 0.003f }, 2.8f, -1.0f, -1.0f, 0.030f, LT_JACKAL_PROJECTOR_FLAGS },
 };
 
 #define LT_ATTACHED_EMITTER_COUNT ((int)(sizeof(lt_attached_emitters) / sizeof(lt_attached_emitters[0])))
 #define LT_ATTACHED_DEF_CACHE_SIZE 128
 #define LT_ATTACHED_DEF_MAX_MATCHES 24
-#define LT_ATTACHED_ACTIVE_MAX 64
+#define LT_ATTACHED_ACTIVE_MAX 128
 #define LT_ATTACHED_CAMERA_RANGE 120.0f
 
 struct lt_attached_def_entry
@@ -4140,7 +4151,7 @@ static void lt_attached_prepare_scenario(void)
 
 		if (!ti->base_address)
 			continue;
-		if (ti->group_tag != 'vehi' && ti->group_tag != 'scen')
+		if (ti->group_tag != 'vehi' && ti->group_tag != 'scen' && ti->group_tag != 'bipd')
 			continue;
 		if (lt_attached_match_def(ti->tag_index, &candidate) > 0)
 		{
@@ -4148,6 +4159,8 @@ static void lt_attached_prepare_scenario(void)
 			lt_attached_cache.has_any_def = 1;
 			if (ti->group_tag == 'vehi')
 				lt_attached_cache.matched_mask |= _object_mask_vehicle;
+			else if (ti->group_tag == 'bipd')
+				lt_attached_cache.matched_mask |= _object_mask_biped;
 			else
 				lt_attached_cache.matched_mask |= _object_mask_scenery;
 		}

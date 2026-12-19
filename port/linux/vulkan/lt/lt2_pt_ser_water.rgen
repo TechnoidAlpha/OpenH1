@@ -949,7 +949,10 @@ void main()
             (1.0 - smoothstep(0.35, 1.25, horiz_player_dist));
         float seam_hit = (1.0 - smoothstep(0.08, 0.50, hit_t)) *
             max(edge_frac, max(horizon_grazing, shallow_edge));
-        float sil_blend = max(edge_far * 0.60, edge_frac * (1.0 - grazing_fade * 0.40) * 0.70);
+        // Only blend silhouette edges toward sky at far distance (edge_far >= 18 wu), never on
+        // close-range foreground silhouettes (Chief's head, pistol, beach boulders) where forcing
+        // sky radiance onto partial 2x2 water blocks creates a bright halo outline!
+        float sil_blend = edge_far * 0.60;
         if (has_sky)
         {
             float max_sky_mix = (horizon_grazing > 0.5 || edge_far > 0.25) ? 1.0 : 0.85;

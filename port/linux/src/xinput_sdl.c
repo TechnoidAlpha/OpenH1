@@ -4359,6 +4359,42 @@ void halo_photo_mode_input(struct halo_photo_mode_input *out)
 	pthread_mutex_unlock(&mouse_lock);
 }
 
+static int weapon_inspect_pressed = 0;
+static BOOL weapon_inspect_was_down = FALSE;
+
+static void weapon_inspect_input_update(const struct platform_input_state *input, BOOL suppress)
+{
+	BOOL down;
+
+	if (suppress)
+	{
+		pthread_mutex_lock(&mouse_lock);
+		weapon_inspect_pressed = 0;
+		weapon_inspect_was_down = FALSE;
+		pthread_mutex_unlock(&mouse_lock);
+		return;
+	}
+	down = named_keys_held_state(input, config_player_string(0, "controls.inspect"));
+	pthread_mutex_lock(&mouse_lock);
+	if (down && !weapon_inspect_was_down)
+		weapon_inspect_pressed = 1;
+	weapon_inspect_was_down = down;
+	pthread_mutex_unlock(&mouse_lock);
+}
+
+int halo_weapon_inspect_consume(short controller_index)
+{
+	int pressed;
+
+	if (controller_index != 0)
+		return 0;
+	pthread_mutex_lock(&mouse_lock);
+	pressed = weapon_inspect_pressed;
+	weapon_inspect_pressed = 0;
+	pthread_mutex_unlock(&mouse_lock);
+	return pressed;
+}
+
 static void photo_mode_pad_suppress(XINPUT_GAMEPAD *pad)
 {
 	int index;
@@ -4656,6 +4692,9 @@ DWORD WINAPI XInputGetState(HANDLE device, PXINPUT_STATE state)
 		debug_camera_update(&input, console_active);
 		held = console_active ? 0 : keyboard_bound_actions(&input);
 		photo_mode_input_update(&input, port_gamepad(gamepads, count, 0) ? &physical : NULL, held, console_active);
+		weapon_inspect_input_update(&input,
+			console_active || input.menus || photo_mode_active() ||
+			scoreboard_hold == HALO_SCOREBOARD_PAD_HOLDS);
 		keyboard_screenshot(held);
 		if (!console_active)
 		{

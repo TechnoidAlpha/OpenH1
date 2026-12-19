@@ -564,7 +564,7 @@ vec3 glass_ser_sharc_stabilize(ivec3 g0, int lod, uint norm_bin, bool has_alt, u
     {
         float p_lum = wf_luminance(cp);
         float f_lum = wf_luminance(c0);
-        float cap = max(p_lum * 2.4, 0.22);
+        float cap = max(p_lum * 2.0, 0.04);
         if (f_lum > cap)
             c0 *= cap / f_lum;
     }
@@ -578,7 +578,7 @@ bool glass_ser_sharc_bilinear(vec3 p, vec3 face, vec3 eye, out vec3 rad, out flo
     if (any(isnan(p)) || any(isinf(p)) || any(isnan(eye)) || any(isinf(eye)))
         return false;
 
-    const uint max_age = 96u;
+    const uint max_age = 180u;
     float dist = length(p - eye);
     float target_cell = max(SHARC_BASE_CELL, dist * SHARC_DIST_SCALE);
     int lod = clamp(int(floor(log2(target_cell / SHARC_BASE_CELL))), 0, SHARC_MAX_LOD);
@@ -745,6 +745,74 @@ vec3 glass_ser_env_albedo(uint material, vec2 st, vec2 dx, vec2 dy)
     return pow(clamp(mat_col * clamp(r0, 0.0, 1.0), 0.0, 1.0), vec3(2.2));
 }
 
+float glass_ser_fetch_scene_depth(ivec2 pixel, ivec2 screen_size, ivec2 inputs_size, vec2 jitter_ndc, out bool is_fp)
+{
+    is_fp = false;
+    if (inputs_size == screen_size && jitter_ndc == vec2(0.0))
+    {
+        uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, clamp(pixel, ivec2(0), max(inputs_size - 1, ivec2(0))));
+        bool present = words.z != 0u;
+        is_fp = present && lt2_first_person(words.w);
+        return present ? uintBitsToFloat(words.z) : LT2_BAKE_REACH;
+    }
+
+    vec2 jitter_px = 0.5 * jitter_ndc * vec2(inputs_size);
+    vec2 inputs_f = (vec2(pixel) + 0.5) * vec2(inputs_size) / vec2(max(screen_size, ivec2(1))) + jitter_px;
+    ivec2 in_hi = max(inputs_size - 1, ivec2(0));
+    ivec2 b0 = clamp(ivec2(floor(inputs_f - 0.5)), ivec2(0), in_hi);
+    ivec2 p00 = b0;
+    ivec2 p10 = min(b0 + ivec2(1, 0), in_hi);
+    ivec2 p01 = min(b0 + ivec2(0, 1), in_hi);
+    ivec2 p11 = min(b0 + ivec2(1, 1), in_hi);
+    vec2 f = clamp(inputs_f - (vec2(b0) + 0.5), vec2(0.0), vec2(1.0));
+    float w00 = (1.0 - f.x) * (1.0 - f.y);
+    float w10 = f.x * (1.0 - f.y);
+    float w01 = (1.0 - f.x) * f.y;
+    float w11 = f.x * f.y;
+
+    uvec4 u00 = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, p00);
+    uvec4 u10 = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, p10);
+    uvec4 u01 = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, p01);
+    uvec4 u11 = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, p11);
+
+    bool fp00 = (u00.z != 0u) && lt2_first_person(u00.w);
+    bool fp10 = (u10.z != 0u) && lt2_first_person(u10.w);
+    bool fp01 = (u01.z != 0u) && lt2_first_person(u01.w);
+    bool fp11 = (u11.z != 0u) && lt2_first_person(u11.w);
+
+    float t00 = (u00.z != 0u) ? uintBitsToFloat(u00.z) : LT2_BAKE_REACH;
+    float t10 = (u10.z != 0u) ? uintBitsToFloat(u10.z) : LT2_BAKE_REACH;
+    float t01 = (u01.z != 0u) ? uintBitsToFloat(u01.z) : LT2_BAKE_REACH;
+    float t11 = (u11.z != 0u) ? uintBitsToFloat(u11.z) : LT2_BAKE_REACH;
+
+    bool all_fp = fp00 && fp10 && fp01 && fp11;
+    if (all_fp)
+    {
+        is_fp = true;
+        return 0.0;
+    }
+    bool any_fp = fp00 || fp10 || fp01 || fp11;
+    float t_min = min(min(t00, t10), min(t01, t11));
+    float t_max = max(max(t00, t10), max(t01, t11));
+    if (!any_fp && (t_max - t_min) <= 0.15 * t_min + 0.05)
+        return t00 * w00 + t10 * w10 + t01 * w01 + t11 * w11;
+
+    float fg_thresh = t_min + 0.15 * t_min + 0.05;
+    float w_fg = 0.0, t_fg_sum = 0.0, fp_w = 0.0;
+    float w_bg = 0.0, t_bg_sum = 0.0;
+    if (t00 <= fg_thresh) { w_fg += w00; t_fg_sum += t00 * w00; if (fp00) fp_w += w00; } else { w_bg += w00; t_bg_sum += t00 * w00; }
+    if (t10 <= fg_thresh) { w_fg += w10; t_fg_sum += t10 * w10; if (fp10) fp_w += w10; } else { w_bg += w10; t_bg_sum += t10 * w10; }
+    if (t01 <= fg_thresh) { w_fg += w01; t_fg_sum += t01 * w01; if (fp01) fp_w += w01; } else { w_bg += w01; t_bg_sum += t01 * w01; }
+    if (t11 <= fg_thresh) { w_fg += w11; t_fg_sum += t11 * w11; if (fp11) fp_w += w11; } else { w_bg += w11; t_bg_sum += t11 * w11; }
+    if (w_fg >= 0.5)
+    {
+        is_fp = (fp_w >= 0.5 * w_fg);
+        return t_fg_sum / max(w_fg, 1.0e-5);
+    }
+    is_fp = false;
+    return w_bg > 1.0e-5 ? (t_bg_sum / w_bg) : t_min;
+}
+
 void main()
 {
     uint gflags = own.seed.y;
@@ -782,7 +850,6 @@ void main()
         vec2 jitter_ndc = uintBitsToFloat(own.wf.xy);
         ivec2 screen_size = textureSize(lt2_float[LT2_REFLECT_GLASS_RATIO], 0);
         ivec2 inputs_size = textureSize(lt2_uint[LT2_IMAGE_FULL_INPUTS], 0);
-        vec2 jitter_px = 0.5 * jitter_ndc * vec2(inputs_size);
         vec2 vp_min = vec2(viewport.xy);
         vec2 vp_size = vec2(max(viewport.zw - viewport.xy, ivec2(1)));
         bool have_rep = false;
@@ -794,15 +861,9 @@ void main()
             ivec2 pixel = first + ivec2(int(qi & 1u), int(qi >> 1u));
             if (any(greaterThanEqual(pixel, own.full_corners.zw)))
                 continue;
-            ivec2 at = (inputs_size == screen_size && jitter_ndc == vec2(0.0)) ? pixel :
-                clamp(ivec2(floor((vec2(pixel) + 0.5) * vec2(inputs_size) / vec2(max(screen_size, ivec2(1))) + jitter_px)),
-                    ivec2(0), inputs_size - 1);
-            uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, at);
-            bool present = words.z != 0u;
-            if (present && lt2_first_person(words.w))
-                continue;
-            float t_max = present ? uintBitsToFloat(words.z) : LT2_BAKE_REACH;
-            if (!(t_max > 0.0))
+            bool is_fp = false;
+            float t_max = glass_ser_fetch_scene_depth(pixel, screen_size, inputs_size, jitter_ndc, is_fp);
+            if (is_fp || !(t_max > 0.0))
                 continue;
 
             vec2 screen_at = (vec2(pixel) + 0.5 - vp_min) * 2.0 / vp_size - 1.0 + jitter_ndc;

@@ -352,6 +352,46 @@ vec3 water_caustics_rgb(vec2 p_wu, float depth_wu, float t, vec2 wave_grad, vec2
     return clamp(ra * 0.52 + vec3(rb * 0.24) + ra * (rb * 0.68), vec3(0.0), vec3(2.4));
 }
 
+// Validate that a refracted screen-space coordinate (and its 2x2 bilinear footprint in
+// LT2_IMAGE_FULL_INPUTS, plus midpoint for long offsets) lands strictly on submerged seabed
+// or open ocean behind t_water, never pulling foreground silhouettes (helmet, gun, rocks)
+// into ocean refraction.
+bool water_refract_tap_ok(ivec2 tap, float t_water)
+{
+    uvec4 cw = texelFetch(lt2_uint[LT2_IMAGE_FULL_INPUTS], tap, 0);
+    if (cw.z == 0u)
+        return true;
+    if (lt2_first_person(cw.w))
+        return false;
+    return uintBitsToFloat(cw.z) >= t_water - 0.04;
+}
+
+bool water_refract_sample_safe(vec2 sample_px, vec2 origin_px, float t_water, vec2 jitter_px,
+    ivec2 screen_size, ivec2 inputs_size)
+{
+    vec2 scale = vec2(inputs_size) / vec2(max(screen_size, ivec2(1)));
+    vec2 sin_f = sample_px * scale + jitter_px;
+    ivec2 base = clamp(ivec2(floor(sin_f - 0.5)), ivec2(0), max(inputs_size - 2, ivec2(0)));
+    for (int dy = 0; dy < 2; ++dy)
+    {
+        for (int dx = 0; dx < 2; ++dx)
+        {
+            ivec2 tap = clamp(base + ivec2(dx, dy), ivec2(0), inputs_size - 1);
+            if (!water_refract_tap_ok(tap, t_water))
+                return false;
+        }
+    }
+    vec2 diff = sample_px - origin_px;
+    if (dot(diff, diff) > 4.0)
+    {
+        vec2 mid_f = (origin_px + diff * 0.5) * scale + jitter_px;
+        ivec2 mid_at = clamp(ivec2(floor(mid_f)), ivec2(0), inputs_size - 1);
+        if (!water_refract_tap_ok(mid_at, t_water))
+            return false;
+    }
+    return true;
+}
+
 void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
     vec2 jitter_ndc, ivec2 screen_size, ivec2 inputs_size, bool wg_near_water, bool have_refract_src)
 {
@@ -603,19 +643,24 @@ void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
     if (eye.z < p_water.z - 0.02)
         return;
 
-    // Check first-person weapon and strictly-foreground opaque surfaces at the primary tap.
-    // Use a soft transition band across [-0.06, +0.05] instead of a hard binary cutoff at -0.025
-    // so TAA/render-res jitter along cliff-meets-sea edges never strobes.
+    // Check first-person weapon and shoreline depth at the primary tap.
+    // Under DLSS / render-res upscaling (inputs_size < screen_size), LT2_WATER_LAYER has already
+    // passed the full-res Z-test on every visible ocean pixel, while the coarser LT2_IMAGE_FULL_INPUTS
+    // center tap at a foreground silhouette (Chief's helmet, gun, beach boulders) can quantize onto
+    // the adjacent foreground object (center_t < t_water - 0.14). Never early-return on that coarse
+    // quantization hit — instead fall through to the neighborhood search to recover the ocean depth,
+    // eliminating the 2-4px raw-water halo outline around foreground silhouettes!
+    bool exact_res = (inputs_size == screen_size) && (dot(jitter_ndc, jitter_ndc) < 1.0e-10);
     uvec4 center_words = texelFetch(lt2_uint[LT2_IMAGE_FULL_INPUTS], at, 0);
     bool center_present = center_words.z != 0u;
+    bool center_fp = center_present && lt2_first_person(center_words.w);
+    if (center_fp && exact_res)
+        return;
+    bool center_occluded = center_fp || (center_present && uintBitsToFloat(center_words.z) < t_water - 0.14);
     float center_front_w = 1.0;
-    if (center_present)
+    if (center_present && !center_occluded)
     {
-        if (lt2_first_person(center_words.w))
-            return;
         float center_t = uintBitsToFloat(center_words.z);
-        if (center_t < t_water - 0.14)
-            return;
         center_front_w = smoothstep(-0.06, 0.05, center_t - t_water);
     }
 
@@ -658,18 +703,17 @@ void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
     }
 
     // Sample a 2x2 bilinear footprint of LT2_IMAGE_FULL_INPUTS around the jitter-aligned coordinate,
-    // smoothly blending submerged seabed depth with missing (open-ocean) and foreground taps so
-    // grazing cliff-meets-sea silhouettes fade continuously instead of snapping between shallow
-    // rock and 10 wu deep ocean.
+    // smoothly blending submerged seabed depth with missing (open-ocean) taps while ignoring
+    // foreground occluder taps (Chief, weapons, boulders in front of the water).
     ivec2 base = clamp(ivec2(floor(inputs_f - 0.5)), ivec2(0), max(inputs_size - 2, ivec2(0)));
     uvec4 in_words = center_words;
     ivec2 best_at = at;
     float open_weight = 0.0;
     float sub_weight = 0.0;
-    float front_weight = 0.0;
     float sub_t_sum = 0.0;
     float best_sub_dist2 = 1.0e9;
     bool found_submerged = false;
+    bool all_fp = true;
     for (int dy = 0; dy < 2; ++dy)
     {
         for (int dx = 0; dx < 2; ++dx)
@@ -683,14 +727,13 @@ void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
 
             if (w.z == 0u)
             {
+                all_fp = false;
                 open_weight += bw;
                 continue;
             }
             if (lt2_first_person(w.w))
-            {
-                front_weight += bw;
                 continue;
-            }
+            all_fp = false;
 
             float t_tap = uintBitsToFloat(w.z);
             if (t_tap >= t_water - 0.06)
@@ -705,18 +748,59 @@ void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
                     best_at = tap;
                 }
             }
-            else
-            {
-                front_weight += bw;
-            }
         }
     }
+    // When all 2x2 coarse G-buffer taps quantized onto a foreground silhouette next to a valid
+    // full-res water pixel, expand to a 5x5 coarse ring (radius 2) to recover the adjacent ocean
+    // seabed/open depth cleanly.
     if (sub_weight <= 1.0e-4 && open_weight <= 1.0e-4)
-        return;
+    {
+        if (all_fp)
+            return;
+        if (exact_res && center_occluded)
+            return;
+        for (int dy = -2; dy <= 2; ++dy)
+        {
+            for (int dx = -2; dx <= 2; ++dx)
+            {
+                if (dx == 0 && dy == 0)
+                    continue;
+                ivec2 tap = clamp(at + ivec2(dx, dy), ivec2(0), inputs_size - 1);
+                uvec4 w = texelFetch(lt2_uint[LT2_IMAGE_FULL_INPUTS], tap, 0);
+                float dist2 = float(dx * dx + dy * dy);
+                float bw = 1.0 / max(dist2, 1.0);
+                if (w.z == 0u)
+                {
+                    open_weight += bw;
+                    continue;
+                }
+                if (lt2_first_person(w.w))
+                    continue;
+                float t_tap = uintBitsToFloat(w.z);
+                if (t_tap >= t_water - 0.06)
+                {
+                    sub_weight += bw;
+                    sub_t_sum += t_tap * bw;
+                    if (!found_submerged || dist2 < best_sub_dist2)
+                    {
+                        found_submerged = true;
+                        best_sub_dist2 = dist2;
+                        in_words = w;
+                        best_at = tap;
+                    }
+                }
+            }
+        }
+        if (sub_weight <= 1.0e-4 && open_weight <= 1.0e-4)
+        {
+            if (exact_res)
+                return;
+            // Thin full-res water sliver enclosed by coarse foreground G-buffer taps: shade as open water
+            open_weight = 1.0;
+        }
+    }
     at = best_at;
 
-    float total_w = max(open_weight + sub_weight + front_weight, 1.0e-4);
-    float front_frac = front_weight / total_w;
     bool deep_open = (sub_weight <= 1.0e-4 && open_weight > 1.0e-4);
     float open_frac = open_weight / max(open_weight + sub_weight, 1.0e-4);
     float mean_sub_t = sub_weight > 1.0e-4 ? (sub_t_sum / sub_weight) : (t_water + 10.0);
@@ -749,7 +833,10 @@ void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
     if (open_gate > 1.0e-4 && eye.z >= p_water.z && water_sky_available())
         horizon_ext = water_horizon_ext_eval(t_water, ndv_water, open_gate);
     float horizon_fade = (1.0 - smoothstep(35.0, 105.0, t_water)) * smoothstep(0.02, 0.095, ndv_water);
-    float submerge_w = depth_fade * center_front_w * (1.0 - front_frac * 0.75) * horizon_fade;
+    // Never attenuate submerge_w by foreground silhouette neighbors: foreground objects sit IN FRONT
+    // of full-depth ocean, not inside it; attenuating submerge_w reverts ocean silhouette pixels back
+    // to bright unabsorbed seabed + Halo's raw 5x reflection alpha!
+    float submerge_w = depth_fade * center_front_w * horizon_fade;
     float wet_w = (deep_open ? 0.0 : smoothstep(-0.05, 0.03, travel_dist)) * center_front_w;
     if (submerge_w <= 1.0e-4 && wet_w <= 1.0e-4)
     {
@@ -814,17 +901,18 @@ void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
                 float dlen = length(delta_px);
                 if (dlen > max_px)
                     delta_px *= max_px / dlen;
-                vec2 check_px = clamp(vec2(pixel) + 0.5 + delta_px,
-                    vec2(own.rectangle.xy) + 0.5, vec2(own.rectangle.zw) - 0.5);
-                vec2 check_in = check_px * vec2(inputs_size) / vec2(max(screen_size, ivec2(1))) + jitter_px;
-                ivec2 check_at = clamp(ivec2(floor(check_in)), ivec2(0), inputs_size - 1);
-                uvec4 cw = texelFetch(lt2_uint[LT2_IMAGE_FULL_INPUTS], check_at, 0);
-                if (cw.z != 0u && !lt2_first_person(cw.w) &&
-                    uintBitsToFloat(cw.z) >= t_water - 0.04)
+                float refr_fade = submerge_w * (1.0 - smoothstep(4.5, 8.0, refracted_depth));
+                vec2 cand_off = delta_px * refr_fade;
+                if (dot(cand_off, cand_off) > 0.04)
                 {
-                    float refr_fade = submerge_w * (1.0 - smoothstep(4.5, 8.0, refracted_depth));
-                    refract_off = delta_px * refr_fade;
-                    use_refract = dot(refract_off, refract_off) > 0.04;
+                    vec2 orig_px = vec2(pixel) + 0.5;
+                    vec2 sample_px = clamp(orig_px + cand_off,
+                        vec2(own.rectangle.xy) + 0.5, vec2(own.rectangle.zw) - 0.5);
+                    if (water_refract_sample_safe(sample_px, orig_px, t_water, jitter_px, screen_size, inputs_size))
+                    {
+                        refract_off = cand_off;
+                        use_refract = true;
+                    }
                 }
             }
         }
@@ -1216,9 +1304,14 @@ void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
             vec4 scr_w = (spx == pixel) ? screen : texelFetch(lt2_float[LT2_WATER_UNDER_SCREEN], spx, 0);
             if (use_refract && spx != pixel)
             {
-                vec2 ruv = clamp(vec2(spx) + 0.5 + refract_off,
-                    vec2(own.rectangle.xy) + 0.5, vec2(own.rectangle.zw) - 0.5) / vec2(max(screen_size, ivec2(1)));
-                scr_w.rgb = textureLod(sampler2D(lt2_float[LT2_WATER_REFRACT_SRC], lt2_linear), ruv, 0.0).rgb;
+                vec2 orig_s = vec2(spx) + 0.5;
+                vec2 sample_s = clamp(orig_s + refract_off,
+                    vec2(own.rectangle.xy) + 0.5, vec2(own.rectangle.zw) - 0.5);
+                if (water_refract_sample_safe(sample_s, orig_s, t_water, jitter_px, screen_size, inputs_size))
+                {
+                    vec2 ruv = sample_s / vec2(max(screen_size, ivec2(1)));
+                    scr_w.rgb = textureLod(sampler2D(lt2_float[LT2_WATER_REFRACT_SRC], lt2_linear), ruv, 0.0).rgb;
+                }
             }
             if (any(isnan(scr_w.rgb)) || any(isinf(scr_w.rgb)))
                 continue;

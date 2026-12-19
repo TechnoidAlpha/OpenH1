@@ -69,7 +69,13 @@ void pt_change_sharc_adapt(vec3 rad_old, vec3 rad_new, uint n_new, uint hist_n, 
 
     if (in_dyn)
     {
-        if (hist_n >= 2u && n_new >= 2u && (rel_div > 0.30 || (flash_ended && rel_div > 0.18)))
+        // Require a meaningful linear radiance delta so dim-corridor 2-sample MC noise never
+        // spuriously flushes converged static walls down to 2-sample history, while genuine
+        // dynamic flashes (flashlight, plasma bolt, grenade, opening door) still snap in 1-2 frames.
+        bool dyn_meaningful = any(greaterThan(delta, vec3(0.035))) ||
+            (n_new >= 4u && any(greaterThan(delta, vec3(0.020))));
+        if (hist_n >= 2u && n_new >= 2u && dyn_meaningful &&
+            (rel_div > 0.35 || (flash_ended && rel_div > 0.22)))
         {
             out_state = SHARC_CHANGED;
             out_hist_limit = (rel_div > 0.50 || flash_ended || prev_state == SHARC_CHANGED) ? 2u : 4u;
@@ -80,11 +86,11 @@ void pt_change_sharc_adapt(vec3 rad_old, vec3 rad_new, uint n_new, uint hist_n, 
         {
             // Keep voxels inside steady dynamic-light zones nimble (never lock SHARC_STABLE)
             // without collapsing steady hallway walls near static glowing fixtures down to noisy
-            // low-sample history; real flashes still snap via the rel_div > 0.30 branch above.
+            // low-sample history or disabling firefly clamping; real flashes snap via the branch above.
             out_state = SHARC_UNCERTAIN;
-            out_hist_limit = min(max_h, 16u);
+            out_hist_limit = min(max_h, 24u);
             out_max_new_w = 2u;
-            out_relax_clamp = (n_new >= 4u);
+            out_relax_clamp = false;
         }
         else if (hist_n >= 8u && max_h >= 24u && age <= 1u && n_new >= 4u &&
                  all(lessThanEqual(delta, 0.015 + 0.25 * scale)))
@@ -97,7 +103,10 @@ void pt_change_sharc_adapt(vec3 rad_old, vec3 rad_new, uint n_new, uint hist_n, 
 
     // Static voxel (no dynamic light currently in cell):
     // 1. Preserve rock-solid convergence when fresh samples agree with cached radiance.
-    if (hist_n >= 8u && max_h >= 24u && age <= 1u && n_new >= 4u &&
+    //    Once converged (SHARC_MATCH / SHARC_STABLE), 2 agreeing samples sustain stability so
+    //    sparse dark-alcove walls do not drop back to SHARC_UNCERTAIN every frame.
+    uint min_agree_n = (prev_state == SHARC_MATCH || prev_state == SHARC_STABLE) ? 2u : 4u;
+    if (hist_n >= 8u && max_h >= 24u && age <= 1u && n_new >= min_agree_n &&
         all(lessThanEqual(delta, 0.015 + 0.25 * scale)))
     {
         out_state = (prev_state == SHARC_MATCH || prev_state == SHARC_STABLE) ? SHARC_STABLE : SHARC_MATCH;

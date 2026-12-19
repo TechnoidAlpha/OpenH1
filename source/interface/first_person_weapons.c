@@ -131,6 +131,9 @@ symbols in this file:
 #include "view_fov.h" /* port: port/linux/game/view_fov.c */
 #include "lowered_reticle.h" /* port: port/linux/game/lowered_reticle.c */
 #include "motion_vectors.h" /* port: port/linux/game/motion_vectors.c */
+#include "halo_keyboard.h" /* port: port/linux/src/xinput_sdl.c (controls.inspect) */
+/* port: port/linux/game/demo.c (ignore live inspect input during demo playback) */
+extern boolean demo_playing(void);
 /* port: source/objects/object_lights.c (the enhanced flashlight) */
 #include "shaders/shader_definitions.h" /* port: (the shield's flare on the arms) */
 #include "shaders/shaders.h"
@@ -548,6 +551,12 @@ static struct first_person_weapon_blend
 	long update_pose_weapon_index;
 	real_orientation update_pose[MAXIMUM_NODES_PER_ANIMATION];
 } first_person_weapon_blends[FIRST_PERSON_WEAPON_SLOTS];
+/* port: CS2-style manual weapon inspect (controls.inspect): active while
+the player triggered _first_person_weapon_state_posing via the inspect key,
+allowing walking/strafing/looking around without cancelling while any combat,
+zoom, weapon-switch, vehicle, or death input cancels immediately. Kept beside
+the game state so it never perturbs saved games, demos, or network sync. */
+static boolean first_person_weapon_inspect_active[MAXIMUM_NUMBER_OF_LOCAL_PLAYERS];
 
 /* ---------- public code */
 
@@ -606,6 +615,10 @@ void first_person_weapons_initialize_for_new_map(
 		first_person_weapon_blends[local_player_index].update_phase= -1.0f;
 		first_person_weapon_blends[local_player_index].drawn_phase= -1.0f;
 		first_person_weapon_blends[local_player_index].update_pose_weapon_index= NONE;
+		if (!FIRST_PERSON_WEAPON_FEED_SLOT(local_player_index))
+		{
+			first_person_weapon_inspect_active[local_player_index]= FALSE;
+		}
 	}
 
 	return;
@@ -673,6 +686,7 @@ void first_person_weapons_port_effects_restart(
 	{
 		struct first_person_weapon *first_person_weapon= first_person_weapon_get(local_player_index);
 
+		first_person_weapon_inspect_active[local_player_index]= FALSE;
 		if (first_person_weapon->visible && first_person_weapon->weapon_index!=NONE &&
 			dead_spectate_eyes_unit(local_player_index)==NONE)
 		{
@@ -1413,6 +1427,12 @@ void first_person_weapons_update(
 			first_person_weapon_update(local_player_index);
 			first_person_weapon_blends[local_player_index].update_phase= -1.0f;
 		}
+		else
+		{
+			/* port: drain any queued inspect edge when this local slot has no player */
+			halo_weapon_inspect_consume(local_player_index);
+			first_person_weapon_inspect_active[local_player_index]= FALSE;
+		}
 	}
 	/* port: and the Spartan link's feeds' (first_person_weapon_feeds) */
 	first_person_weapon_feeds_update();
@@ -1590,6 +1610,10 @@ renderer shows the next weapon again) */
 static void first_person_weapon_forget_weapon(
 	short local_player_index)
 {
+	if (!FIRST_PERSON_WEAPON_FEED_SLOT(local_player_index))
+	{
+		first_person_weapon_inspect_active[local_player_index]= FALSE;
+	}
 	first_person_weapon_set_visibility(local_player_index, FALSE);
 	first_person_weapon_get(local_player_index)->weapon_index= NONE;
 
@@ -1772,6 +1796,20 @@ static void first_person_weapon_set_state(
 					interpolation_frame_count= 3;
 					break;
 
+				case _first_person_weapon_state_idle:
+					/* port: crisp CS2-style cancel out of manual inspect */
+					if (!FIRST_PERSON_WEAPON_FEED_SLOT(local_player_index) &&
+						first_person_weapon->state==_first_person_weapon_state_posing &&
+						first_person_weapon_inspect_active[local_player_index])
+					{
+						interpolation_frame_count= 3;
+					}
+					else
+					{
+						interpolation_frame_count= 6;
+					}
+					break;
+
 				default:
 					interpolation_frame_count= 6;
 					break;
@@ -1822,6 +1860,11 @@ static void first_person_weapon_set_state(
 						first_person_weapon->state= new_state;
 						first_person_weapon->state_animation.index= animation_index;
 						first_person_weapon->state_animation.frame_index= 0;
+						if (!FIRST_PERSON_WEAPON_FEED_SLOT(local_player_index) &&
+							new_state!=_first_person_weapon_state_posing)
+						{
+							first_person_weapon_inspect_active[local_player_index]= FALSE;
+						}
 						/* port: (a feed's, in debug.spartan_link_log) */
 						if (FIRST_PERSON_WEAPON_FEED_SLOT(local_player_index))
 						{
@@ -2568,6 +2611,14 @@ static void first_person_weapon_message(
 		if (state!=NONE)
 		{
 			first_person_weapon_set_state(local_player_index, state, TRUE);
+			/* port: CS2-style zero-delay cancel when a combat/action message arrives
+			for a weapon whose action animation slot is NONE (e.g. Assault Rifle
+			primary_fire): snap immediately out of posing into idle on this tick. */
+			if (first_person_weapon->state==_first_person_weapon_state_posing &&
+				state!=_first_person_weapon_state_posing)
+			{
+				first_person_weapon_set_state(local_player_index, _first_person_weapon_state_idle, TRUE);
+			}
 		}
 		switch (message_type)
 		{
@@ -2586,6 +2637,10 @@ static void first_person_weapon_switch_weapons(
 	struct first_person_weapon *first_person_weapon= first_person_weapon_get(local_player_index);
 	boolean visible= first_person_weapon->visible;
 
+	if (!FIRST_PERSON_WEAPON_FEED_SLOT(local_player_index))
+	{
+		first_person_weapon_inspect_active[local_player_index]= FALSE;
+	}
 	first_person_weapon->weapon_index= NONE;
 	if (visible)
 	{
@@ -2800,6 +2855,14 @@ static void first_person_weapon_update(
 	short local_player_index)
 {
 	struct first_person_weapon *first_person_weapon= first_person_weapon_get(local_player_index);
+	boolean inspect_pressed= FALSE;
+
+	/* port: consume any pending inspect edge every tick for local players so a
+	press while dead, in a vehicle, or reloading never fires later */
+	if (!FIRST_PERSON_WEAPON_FEED_SLOT(local_player_index))
+	{
+		inspect_pressed= halo_weapon_inspect_consume(local_player_index)!=0 && !demo_playing();
+	}
 
 	if (first_person_weapon->weapon_index!=NONE &&
 		!weapon_try_and_get(first_person_weapon->weapon_index))
@@ -3078,57 +3141,112 @@ static void first_person_weapon_update(
 		just advanced: first_person_weapon_blends) */
 		first_person_weapon_blends[local_player_index].update_phase= 0.0f;
 
-		/* port: a feed's, its teammate's zoom (their autoaim is their
-		machine's alone) */
-		if ((FIRST_PERSON_WEAPON_FEED_SLOT(local_player_index) ?
+		/* port: CS2-style manual weapon inspect (controls.inspect): trigger or
+		restart posing on press; allow walking, strafing, and looking around while
+		inspecting; immediately cancel on zoom, fire, overheat, vehicle, or death. */
+		{
+			boolean in_first_person= first_person_weapon_port_first_person(local_player_index) &&
+				dead_spectate_eyes_unit(local_player_index)==NONE;
+			boolean zoomed= FIRST_PERSON_WEAPON_FEED_SLOT(local_player_index) ?
 				unit->unit.current_zoom_level!=NONE :
-				(player_control_get_autoaim_level(local_player_index)!=0.0f ||
-				player_control_get_zoom_level(local_player_index)!=NONE)) ||
-			first_person_weapon->firing_push_back!=0.0f ||
-			first_person_weapon->position.i!=0.0f ||
-			first_person_weapon->position.j!=0.0f ||
-			first_person_weapon->turning.i!=0.0f ||
-			first_person_weapon->turning.j!=0.0f)
-		{
-			first_person_weapon->ticks_idle= 0;
-			if (first_person_weapon->state==_first_person_weapon_state_posing)
-			{
-				first_person_weapon_set_state(
-					local_player_index,
-					_first_person_weapon_state_idle,
-					TRUE);
-			}
-		}
-		else if (first_person_weapon->state==_first_person_weapon_state_idle)
-		{
-			struct game_globals_player_information *player_information= TAG_BLOCK_GET_ELEMENT(
-				&scenario_get_game_globals()->player_information,
-				0,
-				struct game_globals_player_information);
+				player_control_get_zoom_level(local_player_index)!=NONE;
+			boolean firing= first_person_weapon->firing_push_back!=0.0f ||
+				first_person_weapon->firing_push_back_velocity!=0.0f;
+			boolean overheated= TEST_FLAG(weapon->weapon.flags, _weapon_overheated_bit)!=0;
+			boolean inspect_active= !FIRST_PERSON_WEAPON_FEED_SLOT(local_player_index) &&
+				first_person_weapon_inspect_active[local_player_index];
 
-			if (!first_person_weapon->ticks_until_pose)
+			if (inspect_active &&
+				(zoomed || firing || overheated || !in_first_person || !first_person_weapon->visible ||
+					first_person_weapon->state!=_first_person_weapon_state_posing))
 			{
-				first_person_weapon->ticks_until_pose= (short)(first_person_weapon_random_range(
-					local_player_index,
-					player_information->first_person_idle_time_lower_bound,
-					player_information->first_person_idle_time_upper_bound)*TICKS_PER_SECOND);
-			}
-			first_person_weapon->ticks_idle++;
-			if (first_person_weapon->ticks_idle>first_person_weapon->ticks_until_pose)
-			{
-				first_person_weapon->ticks_until_pose= 0;
-				if (first_person_weapon_random(local_player_index)>=player_information->first_person_idle_skip_fraction)
+				if (first_person_weapon->state==_first_person_weapon_state_posing)
 				{
 					first_person_weapon_set_state(
 						local_player_index,
-						_first_person_weapon_state_posing,
+						_first_person_weapon_state_idle,
+						TRUE);
+				}
+				first_person_weapon_inspect_active[local_player_index]= FALSE;
+				inspect_active= FALSE;
+			}
+
+			if (inspect_pressed &&
+				in_first_person &&
+				first_person_weapon->visible &&
+				!zoomed &&
+				!firing &&
+				!overheated &&
+				(first_person_weapon->state==_first_person_weapon_state_idle ||
+					first_person_weapon->state==_first_person_weapon_state_posing))
+			{
+				first_person_weapon->ticks_idle= 0;
+				first_person_weapon->ticks_until_pose= 0;
+				first_person_weapon_set_state(
+					local_player_index,
+					_first_person_weapon_state_posing,
+					TRUE);
+				if (first_person_weapon->state==_first_person_weapon_state_posing)
+				{
+					first_person_weapon_inspect_active[local_player_index]= TRUE;
+					inspect_active= TRUE;
+				}
+			}
+
+			if (inspect_active)
+			{
+				first_person_weapon->ticks_idle= 0;
+			}
+			else if ((FIRST_PERSON_WEAPON_FEED_SLOT(local_player_index) ?
+					unit->unit.current_zoom_level!=NONE :
+					(player_control_get_autoaim_level(local_player_index)!=0.0f ||
+					player_control_get_zoom_level(local_player_index)!=NONE)) ||
+				first_person_weapon->firing_push_back!=0.0f ||
+				first_person_weapon->position.i!=0.0f ||
+				first_person_weapon->position.j!=0.0f ||
+				first_person_weapon->turning.i!=0.0f ||
+				first_person_weapon->turning.j!=0.0f)
+			{
+				first_person_weapon->ticks_idle= 0;
+				if (first_person_weapon->state==_first_person_weapon_state_posing)
+				{
+					first_person_weapon_set_state(
+						local_player_index,
+						_first_person_weapon_state_idle,
 						TRUE);
 				}
 			}
-		}
-		else
-		{
-			first_person_weapon->ticks_idle= 0;
+			else if (first_person_weapon->state==_first_person_weapon_state_idle)
+			{
+				struct game_globals_player_information *player_information= TAG_BLOCK_GET_ELEMENT(
+					&scenario_get_game_globals()->player_information,
+					0,
+					struct game_globals_player_information);
+
+				if (!first_person_weapon->ticks_until_pose)
+				{
+					first_person_weapon->ticks_until_pose= (short)(first_person_weapon_random_range(
+						local_player_index,
+						player_information->first_person_idle_time_lower_bound,
+						player_information->first_person_idle_time_upper_bound)*TICKS_PER_SECOND);
+				}
+				first_person_weapon->ticks_idle++;
+				if (first_person_weapon->ticks_idle>first_person_weapon->ticks_until_pose)
+				{
+					first_person_weapon->ticks_until_pose= 0;
+					if (first_person_weapon_random(local_player_index)>=player_information->first_person_idle_skip_fraction)
+					{
+						first_person_weapon_set_state(
+							local_player_index,
+							_first_person_weapon_state_posing,
+							TRUE);
+					}
+				}
+			}
+			else
+			{
+				first_person_weapon->ticks_idle= 0;
+			}
 		}
 	}
 

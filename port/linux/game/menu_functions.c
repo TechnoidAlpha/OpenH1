@@ -5947,9 +5947,10 @@ static struct
 	{ "controls.hide_hud", L"HIDE HUD", 2, FALSE },
 	{ "controls.photo_mode", L"PHOTO MODE", 2, FALSE },
 	/* (WEAPONS' last rows, after SWITCH GRENADE: MCC's steps of the zoom, in
-	and out, beside its cycle, player_control.c) */
+	and out, beside its cycle, player_control.c, and CS2-style weapon inspect) */
 	{ "controls.zoom_in", L"ZOOM IN", 1, FALSE },
 	{ "controls.zoom_out", L"ZOOM OUT", 1, FALSE },
+	{ "controls.inspect", L"INSPECT WEAPON", 1, FALSE },
 	/* (VEHICLES': a seat's, which shares its keys with the others: the right
 	click is Zoom's on foot, Vehicle Secondary's in a seat with a second
 	trigger, source/input/input_abstraction.c) */

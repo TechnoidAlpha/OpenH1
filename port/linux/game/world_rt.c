@@ -5824,11 +5824,12 @@ static int world_rt_bsp_has_water(void)
 	return 0;
 }
 
-#define BLOOD_TRACK_RING_MAX 256u
+#define BLOOD_TRACK_RING_MAX 128u
 #define BLOOD_TRACK_ACTORS_MAX 32u
-#define BLOOD_TRACK_LIFETIME_SEC 120.0f
-#define BLOOD_TRACK_FADE_START_SEC 60.0f
-#define BLOOD_TRACK_RANGE_SQ (48.0f * 48.0f)
+#define BLOOD_TRACK_LIFETIME_SEC 48.0f
+#define BLOOD_TRACK_FADE_START_SEC 18.0f
+#define BLOOD_TRACK_SOAK_MAX_AGE_SEC 35.0f
+#define BLOOD_TRACK_RANGE_SQ (40.0f * 40.0f)
 
 struct blood_track_slot
 {
@@ -5911,6 +5912,21 @@ static int blood_track_classify_vehicle(char const *name)
 	return 0;
 }
 
+static int blood_track_biped_has_boots(char const *name)
+{
+	if (!name || !*name)
+		return 0;
+	if (blood_track_stristr(name, "cyborg") ||
+		blood_track_stristr(name, "marine") ||
+		blood_track_stristr(name, "crew") ||
+		blood_track_stristr(name, "captain") ||
+		blood_track_stristr(name, "spartan") ||
+		blood_track_stristr(name, "odst") ||
+		blood_track_stristr(name, "pilot"))
+		return 1;
+	return 0;
+}
+
 #define BLOOD_TRACK_VCLASS_CACHE 32
 static struct
 {
@@ -5919,6 +5935,42 @@ static struct
 	long def[BLOOD_TRACK_VCLASS_CACHE];
 	signed char vclass[BLOOD_TRACK_VCLASS_CACHE];
 } blood_track_vclass_cache;
+
+static struct
+{
+	void const *scenario;
+	int count;
+	long def[BLOOD_TRACK_VCLASS_CACHE];
+	signed char has_boots[BLOOD_TRACK_VCLASS_CACHE];
+} blood_track_biped_cache;
+
+static int blood_track_biped_has_boots_def(long definition_index)
+{
+	void const *scenario;
+	int i, has_boots;
+
+	if (definition_index == NONE)
+		return 0;
+	scenario = global_scenario_try_and_get();
+	if (blood_track_biped_cache.scenario != scenario)
+	{
+		blood_track_biped_cache.scenario = scenario;
+		blood_track_biped_cache.count = 0;
+	}
+	for (i = 0; i < blood_track_biped_cache.count; i++)
+	{
+		if (blood_track_biped_cache.def[i] == definition_index)
+			return (int)blood_track_biped_cache.has_boots[i];
+	}
+	has_boots = blood_track_biped_has_boots(tag_get_name(definition_index));
+	if (blood_track_biped_cache.count < BLOOD_TRACK_VCLASS_CACHE)
+	{
+		i = blood_track_biped_cache.count++;
+		blood_track_biped_cache.def[i] = definition_index;
+		blood_track_biped_cache.has_boots[i] = (signed char)has_boots;
+	}
+	return has_boots;
+}
 
 static int blood_track_classify_vehicle_def(long definition_index)
 {
@@ -5964,6 +6016,8 @@ static void world_rt_blood_tracks_reset(void)
 	blood_track_inited = 1;
 	blood_track_vclass_cache.scenario = NULL;
 	blood_track_vclass_cache.count = 0;
+	blood_track_biped_cache.scenario = NULL;
+	blood_track_biped_cache.count = 0;
 }
 
 static int blood_track_actor_is_wet(struct blood_track_actor const *a)
@@ -6048,23 +6102,25 @@ static int blood_track_find_puddle(
 	float r_scale, float pad_r, float z_tol,
 	unsigned int *out_species,
 	float out_normal[3],
-	int *out_dense_center)
+	int *out_dense_center,
+	float *out_freshness)
 {
 	unsigned int i;
 	int found = 0;
 	int dense = 0;
 	float best_d2 = 1.0e20f;
+	float best_freshness = 0.0f;
 	unsigned int best_species = 0u;
 	float best_nx = 0.0f, best_ny = 0.0f, best_nz = 1.0f;
 
 	for (i = 0u; i < base_count; i++)
 	{
 		struct world_rt_blood_decal const *d = &decals[i];
-		float nz_abs, dz, dx, dy, d2, eff_r, soak_r, dense_r;
+		float nz_abs, dz, dx, dy, d2, eff_r, soak_r, dense_r, fresh;
 
 		if ((d->species_flags & (WORLD_RT_BLOOD_FLAG_BOOTPRINT | WORLD_RT_BLOOD_FLAG_TIRE)) != 0u)
 			continue;
-		if (d->intensity <= 0.18f || d->age_sec >= BLOOD_TRACK_LIFETIME_SEC)
+		if (d->intensity <= 0.28f || d->age_sec >= BLOOD_TRACK_SOAK_MAX_AGE_SEC)
 			continue;
 		nz_abs = fabsf(d->normal[2]);
 		if (nz_abs <= 0.55f)
@@ -6080,7 +6136,7 @@ static int blood_track_find_puddle(
 		if (d2 >= soak_r * soak_r)
 			continue;
 
-		dense_r = eff_r * 0.34f;
+		dense_r = eff_r * 0.36f;
 		if (d2 < dense_r * dense_r)
 			dense = 1;
 		if (!found || d2 < best_d2)
@@ -6094,8 +6150,14 @@ static int blood_track_find_puddle(
 				ny = -ny;
 				nz = -nz;
 			}
+			fresh = 1.0f - (d->age_sec / BLOOD_TRACK_SOAK_MAX_AGE_SEC);
+			if (fresh < 0.35f)
+				fresh = 0.35f;
+			else if (fresh > 1.0f)
+				fresh = 1.0f;
 			found = 1;
 			best_d2 = d2;
+			best_freshness = fresh;
 			best_species = d->species_flags & 255u;
 			best_nx = nx;
 			best_ny = ny;
@@ -6113,6 +6175,8 @@ static int blood_track_find_puddle(
 			out_normal[1] = best_ny;
 			out_normal[2] = best_nz;
 		}
+		if (out_freshness)
+			*out_freshness = best_freshness;
 	}
 	if (out_dense_center)
 		*out_dense_center = dense;
@@ -6348,6 +6412,7 @@ static unsigned int world_rt_blood_tracks_update(
 					int in_dense_center = 0;
 					unsigned int p_species = 0u;
 					float p_norm[3];
+					float p_freshness = 1.0f;
 					float boot_r = 0.062f;
 
 					if (TEST_FLAG(obj->object.damage_flags, _object_dead_bit))
@@ -6357,6 +6422,8 @@ static unsigned int world_rt_blood_tracks_update(
 						if (dist_sq > BLOOD_TRACK_RANGE_SQ)
 							continue;
 						if (TEST_FLAG(obj->object.flags, _object_invisible_bit))
+							continue;
+						if (!blood_track_biped_has_boots_def(obj->definition_index))
 							continue;
 					}
 
@@ -6391,15 +6458,17 @@ static unsigned int world_rt_blood_tracks_update(
 						in_puddle = blood_track_find_puddle(
 							decals, base_count,
 							pos.x, pos.y, pos.z,
-							0.54f, 0.02f, 0.32f,
-							&p_species, p_norm, &in_dense_center);
+							0.42f, 0.0f, 0.30f,
+							&p_species, p_norm, &in_dense_center, &p_freshness);
 						if (in_puddle)
 						{
 							actor = blood_track_actor_find(iterator.index, 1);
 							if (actor)
 							{
+								float target_wet = 0.72f * p_freshness;
 								actor->is_vehicle = 0;
-								actor->wetness = 1.0f;
+								if (target_wet > actor->wetness)
+									actor->wetness = target_wet;
 								actor->species = p_species;
 								actor->puddle_normal[0] = p_norm[0];
 								actor->puddle_normal[1] = p_norm[1];
@@ -6445,9 +6514,9 @@ static unsigned int world_rt_blood_tracks_update(
 							actor->dist_accum = 0.0f;
 							continue;
 						}
-						if (actor->wetness > 0.10f && hdist > 0.004f)
+						if (actor->wetness > 0.08f && hdist > 0.004f)
 						{
-							float stride = (biped->biped.crouch > 0.5f) ? 0.30f : 0.36f;
+							float stride = (biped->biped.crouch > 0.5f) ? 0.34f : 0.42f;
 
 							actor->dist_accum += hdist;
 							if (actor->dist_accum >= stride && !in_dense_center)
@@ -6484,15 +6553,16 @@ static unsigned int world_rt_blood_tracks_update(
 									nx, ny, nz,
 									tx, ty, 0.0f,
 									boot_r, 1.0f, 0.22f,
-									actor->wetness * 0.90f,
+									actor->wetness * 0.78f,
 									flags, seed);
 
 								actor->step_parity ^= 1u;
 								actor->dist_accum -= stride;
 								if (actor->dist_accum > stride)
 									actor->dist_accum = 0.0f;
-								actor->wetness *= 0.80f;
-								if (actor->wetness <= 0.10f)
+								/* Steep exponential fade: 3-4 visible steps out of a fresh puddle */
+								actor->wetness *= 0.48f;
+								if (actor->wetness <= 0.08f)
 									actor->wetness = 0.0f;
 							}
 						}
@@ -6629,7 +6699,7 @@ static unsigned int world_rt_blood_tracks_update(
 								decals, base_count,
 								wx, wy, wz,
 								0.54f, 0.03f, 0.34f,
-								&p_species, NULL, NULL);
+								&p_species, NULL, NULL, NULL);
 							/* Anti-tunneling midpoint soak check for fast vehicles */
 							if (!hit_puddle && actor && actor->wheel_prev_valid[w])
 							{
@@ -6640,7 +6710,7 @@ static unsigned int world_rt_blood_tracks_update(
 									decals, base_count,
 									mx, my, mz,
 									0.54f, 0.03f, 0.34f,
-									&p_species, NULL, NULL);
+									&p_species, NULL, NULL, NULL);
 							}
 							if (hit_puddle)
 							{

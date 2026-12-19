@@ -160,7 +160,7 @@ void main()
             float new_lum = pt_change_luma(rad_new);
             if (!relax_clamp && history_limit > 8u)
             {
-                float max_lum = hist_n >= 8u ? max(old_lum * 2.0, 0.08) : max(old_lum * 2.4, 0.14);
+                float max_lum = hist_n >= 8u ? max(old_lum * 2.0, 0.03) : max(old_lum * 2.4, 0.06);
                 if (new_lum > max_lum)
                     rad_new *= max_lum / new_lum;
             }
@@ -200,11 +200,11 @@ void main()
     {
         age += 1u;
         // Evict 1-sample stray buckets promptly so wide outdoor maps cannot saturate the
-        // 262K hash table, while retaining 2..3-sample off-screen reflection cells (used by
-        // undenoised wavefront glass SHaRC) for 32 frames so they never 10-frame strobe.
+        // 262K hash table, while retaining 2..11-sample off-screen reflection cells (used by
+        // post-RR wavefront glass SHaRC) long enough to prevent periodic eviction popping.
         uint eff_max_age = hist_n < SHARC_MIN_SAMPLES
-            ? (hist_n <= 1u ? 4u : 32u)
-            : (hist_n < 12u ? min(max_age, 48u) : max_age);
+            ? (hist_n <= 1u ? 4u : 64u)
+            : (hist_n < 12u ? min(max_age, 128u) : max_age);
         if (age > eff_max_age)
             sharc_clear_bucket(at);
         else
@@ -215,7 +215,7 @@ void main()
             bool next_dyn = false;
             if (fast_react && (has_dyn || had_dyn))
             {
-                kept = min(kept, has_dyn ? 12u : (age >= 3u ? SHARC_MIN_SAMPLES : 8u));
+                kept = min(kept, has_dyn ? 24u : (age >= 4u ? SHARC_MIN_SAMPLES : 12u));
                 if (hist_n >= SHARC_MIN_SAMPLES && kept < SHARC_MIN_SAMPLES)
                     kept = SHARC_MIN_SAMPLES;
                 next_dyn = has_dyn || (had_dyn && age < 6u);

@@ -395,7 +395,7 @@ void terr_eval_grass_carpet(vec2 p_m, vec2 pl_m, vec2 rq_wu, vec2 pom_ray_m,
     float border_dry = 1.0 - smoothstep(0.08, 0.50, grass_w);
     float soil_arid = smoothstep(0.62, 1.42, albedo.r / max(0.015, albedo.g));
 
-    float far_turf = smoothstep(14.0, 44.0, dist_m);
+    float far_turf = smoothstep(9.0, 30.0, dist_m);
     vec2 p_wu = p_m * TERR_M_TO_WU;
     vec3 g_macro = terr_field2_cubic(TERR_LAND_ROT * p_wu, 1.8, px);
     vec2 macro_slope = transpose(TERR_LAND_ROT) * (g_macro.yz * 0.062);
@@ -496,15 +496,15 @@ void terr_eval_grass_carpet(vec2 p_m, vec2 pl_m, vec2 rq_wu, vec2 pom_ray_m,
         float straw_tip = smoothstep(0.38, 0.84, h_turf_c + 0.24 * (straw_dir - 0.5))
                         * clamp(0.20 * dry_scale + 0.72 * max(dry_patch, border_straw), 0.0, 1.0);
 
-        vec3 green_lo = is_forest ? vec3(0.48, 1.16, 0.38) : (is_desert ? vec3(0.52, 1.10, 0.32) : vec3(0.56, 1.06, 0.42));
-        vec3 green_hi = is_forest ? vec3(0.72, 1.28, 0.45) : (is_desert ? vec3(0.76, 1.22, 0.38) : vec3(0.76, 1.16, 0.48));
+        vec3 green_lo = is_forest ? vec3(0.50, 1.18, 0.39) : (is_desert ? vec3(0.55, 1.12, 0.34) : vec3(0.64, 1.14, 0.44));
+        vec3 green_hi = is_forest ? vec3(0.74, 1.30, 0.46) : (is_desert ? vec3(0.78, 1.24, 0.40) : vec3(0.84, 1.24, 0.50));
         vec3 green_turf = albedo * mix(green_lo, green_hi, clamp(vigor + 0.18 * g_macro.x + 0.10 * (straw_dir - 0.5), 0.0, 1.0));
-        vec3 meadow_floor = is_forest ? vec3(0.044, 0.135, 0.028) : (is_desert ? vec3(0.060, 0.128, 0.023) : vec3(0.054, 0.125, 0.034));
+        vec3 meadow_floor = is_forest ? vec3(0.044, 0.135, 0.028) : (is_desert ? vec3(0.060, 0.128, 0.023) : vec3(0.060, 0.136, 0.038));
         green_turf = mix(green_turf, max(green_turf, meadow_floor), 0.34 * grass_w);
 
         vec3 straw_tint = vec3(0.38, 0.245, 0.058) * clamp(0.86 + 0.36 * (turf_mod - 1.0) + 0.20 * (straw_dir - 0.5), 0.70, 1.25);
         float straw_w_far = clamp(max(border_straw * 0.84, dry_patch * 0.30 + straw_tip * 0.46), 0.0, 0.84);
-        float canopy_ao = mix(0.82, 0.90, smoothstep(32.0, 105.0, dist_m));
+        float canopy_ao = mix(0.90, 0.96, smoothstep(28.0, 95.0, dist_m));
         far_col = mix(green_turf, straw_tint, straw_w_far);
         far_col *= thatch_ao * canopy_ao * clamp(turf_mod * (1.0 + 0.10 * g_macro.x), 0.72, 1.18);
 
@@ -518,6 +518,69 @@ void terr_eval_grass_carpet(vec2 p_m, vec2 pl_m, vec2 rq_wu, vec2 pom_ray_m,
     out_rough = clamp(mix(fg_rough, far_rough, far_turf) + 0.022 * smoothstep(18.0, 68.0, dist_m), 0.86, 0.97);
     out_f0 = vec3(mix(0.011, mix(0.011, 0.008, canopy_far) + 0.002 * h_turf_c, far_turf));
     out_f90 = vec3(mix(0.11, mix(0.12, 0.08, canopy_far), far_turf));
+}
+
+// Non-periodic world-space hash for sparse organic beach pebbles & scalloped shell chips.
+uint terr_beach_chip_hash(ivec2 cell, uint seed)
+{
+    uint h = uint(cell.x) * 1664525u + uint(cell.y) * 1013904223u + seed * 374761393u;
+    h = (h ^ (h >> 16u)) * 2246822519u;
+    h = (h ^ (h >> 13u)) * 3266489917u;
+    return h ^ (h >> 16u);
+}
+
+// Evaluate one domain-warped world-space layer of sparse organic pebbles & scalloped shell fragments.
+// Returns vec4(hit, luma_mul, rim_ao, shell_flag); out_slope is world-space tangent slope.
+vec4 terr_beach_world_chip_layer(vec2 p_m, mat2 basis, float freq, float cover, uint seed, out vec2 out_slope)
+{
+    out_slope = vec2(0.0);
+    vec2 q = (basis * p_m) * freq;
+    ivec2 cell = ivec2(floor(q));
+    uint h0 = terr_beach_chip_hash(cell, seed);
+    float r = float(h0 & 0xFFFFu) * (1.0 / 65535.0);
+    float exists = smoothstep(r, r + 0.10, cover);
+    if (exists <= 0.001)
+        return vec4(0.0);
+
+    uint h1 = h0 * 747796405u + 2891336453u;
+    uint h2 = h1 * 1597334677u + 1442695041u;
+    float f = float((h0 >> 16u) & 0xFFFFu) * (1.0 / 65535.0);
+    float rad = 0.055 + 0.105 * f * f;
+    // Full non-clipping cell jitter (0.31 + 0.16 = 0.47 < 0.50) + domain warp completely destroys any lattice
+    vec2 shift = vec2(float(h1 & 0xFFu), float((h1 >> 8u) & 0xFFu)) * (1.0 / 255.0) - 0.5;
+    vec2 dv = fract(q) - 0.5 - 0.62 * shift;
+    if (dot(dv, dv) > rad * rad * 2.25)
+        return vec4(0.0);
+
+    float ang = float((h1 >> 16u) & 0xFFu) * (6.2831853 / 255.0);
+    float ca = cos(ang), sa = sin(ang);
+    mat2 R = mat2(ca, sa, -sa, ca);
+    vec2 v = (R * dv) / rad;
+    float asp = 1.08 + 0.80 * float((h1 >> 24u) & 0xFFu) * (1.0 / 255.0);
+    v.y *= asp;
+
+    float mineral = float(h2 & 0xFFFFu) * (1.0 / 65535.0);
+    float facet = float((h2 >> 16u) & 0xFFFFu) * (1.0 / 65535.0);
+    float d = max(max(abs(v.x - 0.14 * v.y), abs(v.y + 0.19 * v.x)), 0.80 * abs(v.x + v.y));
+    d = mix(d, length(v), 0.38 + 0.46 * mineral);
+    float is_shell = (mineral > 0.56) ? 1.0 : 0.0;
+    if (is_shell > 0.5)
+    {
+        float ribs = cos((9.0 + facet * 7.0) * atan(v.y, v.x + 1.15) + 0.55 * v.x);
+        d = max(d + 0.030 * ribs + 0.12 * v.y, 0.36 + abs(v.y + 0.16 * v.x) * 0.92 - 0.22 * v.x);
+    }
+    float hit = (1.0 - smoothstep(0.84, 1.04, d)) * exists;
+    float rim = exists * exp(-16.0 * (d - 1.0) * (d - 1.0));
+    if (hit > 0.01)
+    {
+        vec2 g_loc = -v * (0.58 * hit * (0.55 + 0.45 * facet));
+        out_slope = transpose(basis) * (transpose(R) * vec2(g_loc.x, g_loc.y * asp));
+    }
+    // Natural beach tones: pale sun-bleached ivory/cream shell chips & warm weathered tan/grey pebbles
+    float luma_mul = (is_shell > 0.5)
+        ? mix(1.12, 1.38, (mineral - 0.56) * (1.0 / 0.44))
+        : mix(0.62, 0.94, mineral * (1.0 / 0.56));
+    return vec4(hit, luma_mul, rim, is_shell);
 }
 
 // Project analytical XY slope onto base_n, blend back to base_n on steep faces,
@@ -777,7 +840,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                 h_cavity = clamp(clamp(0.96 + 0.26 * (h_c - 0.50), 0.88, 1.05) * dune_cavity, 0.86, 1.08);
                 crest_c = clamp(crest_c + 0.12 * dune_crest, 0.0, 1.0);
 
-                // Toksvig-mipmapped mineral sand grain + embedded pebbles & scalloped shells (0.5wu tile)
+                // Toksvig-mipmapped isotropic mineral sand grain (0.5wu tile; zero periodic macro dots)
                 vec2 p_pom_wu = p_pom_m * TERR_M_TO_WU;
                 vec2 uv_bm = p_pom_wu * 2.0;
                 float du_bm = px * 2.0;
@@ -792,6 +855,42 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
 
                 float gran_amp = mix(0.76, 1.18, loose);
                 sand_slope = mix(sand_slope + bm_slope * gran_amp, sand_slope * 0.35 + bm_slope, chip_hit);
+
+                // Near-field world-space organic coastal pebbles & pale scalloped shell fragments:
+                // domain-warped across two incommensurate rotated scales and gathered into sparse
+                // irregular wrack-line pockets (zero square grid, zero tile repetition across the beach).
+                float chip_dist_fade = 1.0 - smoothstep(6.0, 13.0, dist_m);
+                if (chip_dist_fade > 0.001)
+                {
+                    float wrack = smoothstep(0.14, 0.72,
+                        0.62 * terr_val2(p_pom_m * 0.14 + vec2(3.1, -4.7))
+                      + 0.38 * terr_val2(t_m0 * 0.38 + vec2(-1.8, 2.9)));
+                    if (wrack > 0.01)
+                    {
+                        vec2 w_off = 0.36 * vec2(
+                            terr_val2(p_pom_m * 0.62 + vec2(4.3, -1.7)),
+                            terr_val2(p_pom_m * 0.62 + vec2(-2.9, 5.1)));
+                        vec2 p_chip = p_pom_m + w_off;
+                        float firm = 0.40 + 0.60 * (1.0 - loose);
+                        float cov_a = (0.03 + 0.16 * wrack) * firm;
+                        float cov_b = (0.04 + 0.20 * wrack) * firm;
+                        vec2 slp_a, slp_b;
+                        vec4 ca = terr_beach_world_chip_layer(p_chip, TERR_SPIN, 2.05, cov_a, 701u, slp_a);
+                        vec4 cb = terr_beach_world_chip_layer(p_chip + vec2(1.73, -0.91), TERR_LAND_ROT, 4.15, cov_b, 919u, slp_b);
+                        vec4 cw = (ca.x >= cb.x) ? ca : cb;
+                        vec2 cslp = (ca.x >= cb.x) ? slp_a : slp_b;
+                        float w_hit = cw.x * chip_dist_fade;
+                        float w_rim = max(ca.z, cb.z) * chip_dist_fade;
+                        if (w_hit > 0.001)
+                        {
+                            chip_hit = max(chip_hit, w_hit);
+                            sand_slope = mix(sand_slope, sand_slope * 0.35 + cslp, w_hit);
+                            micro_mul = mix(micro_mul, micro_mul * cw.y, w_hit);
+                            toksvig_r = mix(toksvig_r, cw.w > 0.5 ? 0.52 : 0.68, w_hit);
+                        }
+                        micro_ao *= (1.0 - 0.10 * w_rim);
+                    }
+                }
 
                 float crest_sun = smoothstep(0.50, 0.88, crest_c) * smoothstep(0.80, 0.98, micro_shadow);
                 float quartz_glint = mica * crest_sun * (1.0 - smoothstep(5.0, 16.0, dist_m));

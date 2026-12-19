@@ -806,6 +806,12 @@ int pt_rr_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass
 		groups[0] = (uint32_t)(frame.rectangle[2] - frame.rectangle[0] + 7) / 8;
 		groups[1] = (uint32_t)(frame.rectangle[3] - frame.rectangle[1] + 7) / 8;
 		groups[2] = 1;
+		/* Pre-PT G-buffer modulation: apply PBR wet blood puddles & tracks into full-res
+		 * ALBEDO / EMISSION / INPUTS (di_surf) / GUIDES (wf_mat) BEFORE scale-down, DI,
+		 * specular bounce, and DLSS-RR guide generation so wet pools reflect corpses, sky,
+		 * weapons, and gunfire through the real path tracer. */
+		lt2_pbr_blood_apply(&frame, pass,
+			inputs && inputs == lt2_pt.di_surf[lt2_pt.di_parity ^ 1] && internal.images[LT2_IMAGE_FULL_GUIDES] == lt2_pt.wf_mat);
 		/* (the scale's: the lanes' inputs at the lighting's resolution) */
 		if (frame.scale > 1)
 		{
@@ -892,8 +898,6 @@ int pt_rr_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass
 		{
 			/* (the lit air) */
 			lt2_state.volume = xgpu_vulkan_lt2_volume_draw(&frame);
-			lt2_pbr_blood_apply(&frame, pass,
-				inputs && inputs == lt2_pt.di_surf[lt2_pt.di_parity ^ 1] && internal.images[LT2_IMAGE_FULL_GUIDES] == lt2_pt.wf_mat);
 			xgpu_vulkan_lt2_reflect_draw(&frame);
 			xgpu_vulkan_lt2_effects_debug(&frame);
 		}
@@ -956,8 +960,6 @@ int pt_rr_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass
 			}
 			if (!pt_wf_model_cubes(&frame))
 				return 0;
-			lt2_pbr_blood_apply(&frame, pass,
-				inputs && inputs == lt2_pt.di_surf[lt2_pt.di_parity ^ 1] && internal.images[LT2_IMAGE_FULL_GUIDES] == lt2_pt.wf_mat);
 			memcpy(args.full_corners, pass->corners, sizeof(args.full_corners));
 			args.read[0] = frame.scale;
 			if (!air_deferred)

@@ -1817,6 +1817,10 @@ static const struct config_setting config_settings[] =
 	{ "controls.photo_mode", _config_string, "\"F4\"", "HALO_KEY_PHOTO_MODE", _environment_value, _platform_all,
 		"Path Tracing Photo Mode: freeze the world and fly a free camera with\n"
 		"progressive unbiased path tracing (campaign solo and demo playback only).", _scope_keyboard },
+	{ "controls.inspect", _config_string, "\"I\"", "HALO_KEY_INSPECT", _environment_value, _platform_all,
+		"Inspect weapon: play the weapon's first-person inspect (posing) animation;\n"
+		"press again to restart, or fire, melee, reload, zoom or switch weapons to\n"
+		"cancel immediately.", _scope_keyboard },
 
 	{ "game.console_log", _config_string, "\"important\"", "HALO_CONSOLE_LOG", _environment_value, _platform_all,
 		"What the game's console shows on screen of what it logs: \"important\"\n"

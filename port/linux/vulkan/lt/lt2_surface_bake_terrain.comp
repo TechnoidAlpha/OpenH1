@@ -298,7 +298,11 @@ void main()
 
     if (pass_id == 3u)
     {
-        // PASS 3: TERR_LUT_BEACH_MICRO (0.5wu tile: 5 mineral sand grain bands + 3-layer pebbles/shells)
+        // PASS 3: TERR_LUT_BEACH_MICRO (0.5wu tile: 5 isotropic mineral sand grain bands + ultra-fine grit).
+        // Discrete macro pebbles/shells are intentionally NOT baked into this 0.5wu periodic tile
+        // (they caused a visible square wallpaper grid across b30's beach); macro pebbles & scalloped
+        // shell fragments are evaluated in world space with domain-warped organic wrack clustering
+        // in terrain_pbr.glsl.
         vec3 b_bank  = tb_field2_sq(uv, 18, 101u);
         vec3 b_grain = tb_field2_sq(uv, 56, 103u);
         vec3 b_grit  = tb_field2_sq(uv, 128, 107u);
@@ -311,36 +315,29 @@ void main()
         float stream_v = tb_field2_p(uv, ivec2(5, 12), 127u).x;
         float streak = smoothstep(0.18, 0.76, stream_v + 0.44 * b_bank.x + 0.21 * b_grit.x);
         float mica = smoothstep(0.46, 0.92, 0.55 * b_dust.x + 0.62 * b_fine.x + 0.48 * b_grit.x);
-        float basalt = smoothstep(0.38, 0.86, -0.64 * b_grit.x - 0.42 * b_dust.x - 0.36 * b_fine.x)
-                     * (0.24 + 0.64 * streak);
+        float basalt = smoothstep(0.42, 0.88, -0.64 * b_grit.x - 0.42 * b_dust.x - 0.36 * b_fine.x)
+                     * (0.20 + 0.52 * streak);
 
-        // 3 periodic embedded pebble & scalloped shell chip layers (6, 15, 38 cells per 0.5wu tile)
-        vec2 cs_big, cs_mid, cs_sm;
-        vec4 ch_big = tb_beach_chips_p(uv, 6,  0.10, 7u,  cs_big);
-        vec4 ch_mid = tb_beach_chips_p(uv, 15, 0.16, 25u, cs_mid);
-        vec4 ch_sm  = tb_beach_chips_p(uv, 38, 0.20, 37u, cs_sm);
-        vec4 ch_win = ch_big;
-        vec2 ch_slp = cs_big;
-        if (ch_mid.x > ch_win.x) { ch_win = ch_mid; ch_slp = cs_mid; }
-        if (ch_sm.x  > ch_win.x) { ch_win = ch_sm;  ch_slp = cs_sm;  }
-        float ch_rim = max(max(ch_big.z, ch_mid.z), ch_sm.z);
-        slope = mix(slope, slope * 0.35 + ch_slp, ch_win.w);
+        // Sub-centimeter mineral sand flecks only (high frequency P=48, gentle contrast, zero macro dots)
+        vec2 cs_sm;
+        vec4 ch_sm = tb_beach_chips_p(uv, 48, 0.12, 37u, cs_sm);
+        slope = mix(slope, slope * 0.55 + cs_sm * 0.55, ch_sm.w);
 
         float scatter = 0.095 * b_grain.x + 0.165 * b_grit.x + 0.195 * b_dust.x + 0.21 * b_fine.x;
         float broad = clamp(0.055 * b_bank.x + 0.028 * b_grain.x, -0.10, 0.10);
-        float mul = clamp(1.0 + 0.72 * broad + 0.62 * scatter, 0.62, 1.42);
+        float mul = clamp(1.0 + 0.72 * broad + 0.62 * scatter, 0.68, 1.38);
         mul *= (1.0 + 0.16 * mica);
-        if (ch_win.w > 0.001)
+        if (ch_sm.w > 0.001)
         {
-            float chip_luma = (ch_win.y > 0.73)
-                ? mix(1.16, 1.66, (ch_win.y - 0.73) * (1.0 / 0.27))
-                : mix(0.34, 0.82, ch_win.y * (1.0 / 0.73));
-            mul = mix(mul, mul * chip_luma, ch_win.w);
+            float grit_luma = (ch_sm.y > 0.68)
+                ? mix(1.06, 1.24, (ch_sm.y - 0.68) * (1.0 / 0.32))
+                : mix(0.78, 0.96, ch_sm.y * (1.0 / 0.68));
+            mul = mix(mul, mul * grit_luma, ch_sm.w * 0.65);
         }
-        float ao = clamp((1.0 - 0.10 * ch_rim) * (1.0 - 0.24 * basalt - 0.05 * streak), 0.35, 1.0);
-        float rough = clamp(0.84 - 0.14 * ch_win.w + 0.02 * b_grit.x - 0.22 * mica, 0.34, 0.94);
+        float ao = clamp((1.0 - 0.05 * ch_sm.z) * (1.0 - 0.18 * basalt - 0.04 * streak), 0.48, 1.0);
+        float rough = clamp(0.84 - 0.08 * ch_sm.w + 0.02 * b_grit.x - 0.22 * mica, 0.36, 0.94);
 
-        imageStore(out_primary, xy, vec4(tb_encode_slope_normal(slope), clamp(ch_win.w, 0.0, 1.0)));
+        imageStore(out_primary, xy, vec4(tb_encode_slope_normal(slope), clamp(ch_sm.w * 0.5, 0.0, 1.0)));
         imageStore(out_orm, xy, vec4(ao, rough, clamp(mica, 0.0, 1.0), tb_pack_albedo_mod(mul)));
         return;
     }
@@ -409,14 +406,21 @@ void main()
         return;
     }
 
-    // PASS 6: TERR_LUT_ROCK_MICRO (0.25wu tile: 4-band mineral chip/flake/grit/fine for rocks & cliffs)
-    vec3 chip  = tb_field2_sq(uv, 14,  401u);
-    vec3 flake = tb_field2_sq(uv, 44,  409u);
-    vec3 grit  = tb_field2_sq(uv, 122, 419u);
-    vec3 fine  = tb_field2_sq(uv, 224, 421u);
+    // PASS 6: TERR_LUT_ROCK_MICRO (0.25wu tile: 4-band chiseled mineral chip/flake/grit/fine for rocks & cliffs).
+    // Frequencies (8, 22, 64, 144) stay well below Nyquist through mips 1..3 so mid-range boulders
+    // keep crisp sculpted micro-relief instead of collapsing to flat normals under Toksvig downsampling.
+    vec3 chip  = tb_field2_sq(uv, 8,   401u);
+    vec3 flake = tb_field2_sq(uv, 22,  409u);
+    vec3 grit  = tb_field2_sq(uv, 64,  419u);
+    vec3 fine  = tb_field2_sq(uv, 144, 421u);
 
-    vec2 slope = 0.145 * chip.yz + 0.165 * flake.yz + 0.185 * grit.yz + 0.205 * fine.yz;
-    float grain = clamp(0.175 * flake.x + 0.24 * grit.x + 0.30 * fine.x, -1.0, 1.0);
+    // Chiseled angular cleavage facet kick from ridged chip/flake planes
+    vec2 chip_ridge_g = sign(chip.x) * chip.yz;
+    vec2 flake_ridge_g = sign(flake.x) * flake.yz;
+    vec2 slope = 0.22 * chip.yz + 0.14 * chip_ridge_g
+               + 0.22 * flake.yz + 0.08 * flake_ridge_g
+               + 0.21 * grit.yz + 0.19 * fine.yz;
+    float grain = clamp(0.18 * flake.x + 0.24 * grit.x + 0.28 * fine.x, -1.0, 1.0);
     float mica = smoothstep(0.29, 0.75, flake.x + 0.42 * grit.x);
     float pits = smoothstep(0.36, 0.75, -chip.x - 0.64 * flake.x);
     float chip_pack = clamp(0.5 + 0.5 * (0.65 * chip.x + 0.35 * flake.x), 0.0, 1.0);

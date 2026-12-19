@@ -44,11 +44,12 @@ float clutter_grass_r_zero(uint tier, uint lod_q, float r_outer_zero, float r_mi
     float u = (float(lod_q) + 0.5) * (1.0 / 64.0);
     if (tier == 0u)
     {
-        float p = (r_outer_zero > 30.0) ? 2.8 : 2.3;
+        float p = (r_outer_zero > 34.0) ? 2.35 : 2.00;
         return mix(r_mid_zero, r_outer_zero, pow(u, p));
     }
-    float r1_lo = (r_outer_zero > 30.0) ? 11.50 : 10.50;
-    return mix(r1_lo, 15.50, u);
+    float r1_lo = (r_outer_zero > 34.0) ? 8.00 : 7.50;
+    float r1_hi = (r_outer_zero > 34.0) ? 15.20 : 15.00;
+    return mix(r1_lo, r1_hi, pow(u, 1.15));
 }
 
 layout(push_constant) uniform ScatterPush
@@ -502,11 +503,11 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, bool is_outer)
     float d2 = dx * dx + dy * dy;
     uint tier = is_coarse ? TIER_COARSE_GRASS : TIER_FINE_GRASS;
     float r_outer_scatter = (ubo.grid_origin.w > 1.0) ? ubo.grid_origin.w : R_OUTER_SCATTER;
-    float r_outer_zero = max(r_outer_scatter - 2.00, 18.00);
-    float r_mid_zero = (r_outer_zero > 30.0) ? 15.50 : 14.50;
-    // Strict pop-free per-cell stochastic scatter radius (r_cell_zero + 2.00 > r_cell_zero + ANCHOR_HYST 1.60):
-    // guarantees 0% pop-in while never wasting instance slots on cells outside their deterministic reach.
-    float r_cell_scatter = clutter_grass_r_zero(tier, lod_q, r_outer_zero, r_mid_zero) + 2.00;
+    float r_outer_zero = max(r_outer_scatter - 2.40, 18.00);
+    float r_mid_zero = (r_outer_zero > 34.0) ? 13.50 : 12.50;
+    // Strict pop-free per-cell stochastic scatter radius (r_cell_zero + 2.20 > r_cell_zero + ANCHOR_HYST 1.60):
+    // gives +0.60 wu high-speed Warthog margin while keeping total 360-deg instances safely under cap.
+    float r_cell_scatter = clutter_grass_r_zero(tier, lod_q, r_outer_zero, r_mid_zero) + 2.20;
     float r_cell_scatter2 = r_cell_scatter * r_cell_scatter;
 
     if (is_outer)

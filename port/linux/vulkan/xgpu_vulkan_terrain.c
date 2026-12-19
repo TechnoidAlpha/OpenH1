@@ -6326,15 +6326,15 @@ static void clutter_gpu_tier_radii(float *out_outer_scatter, float *out_outer_ze
 		if (out_outer_zero)
 			*out_outer_zero = XGPU_TERRAIN_CLUTTER_R_OUTER_ZERO;
 		if (out_mid_zero)
-			*out_mid_zero = 14.50f;
+			*out_mid_zero = 12.50f;
 		return;
 	}
 	if (out_outer_scatter)
-		*out_outer_scatter = discrete ? 38.00f : 28.00f;
+		*out_outer_scatter = discrete ? 44.40f : 32.40f;
 	if (out_outer_zero)
-		*out_outer_zero = discrete ? 36.00f : 26.00f;
+		*out_outer_zero = discrete ? 42.00f : 30.00f;
 	if (out_mid_zero)
-		*out_mid_zero = discrete ? 15.50f : 14.50f;
+		*out_mid_zero = discrete ? 13.50f : 12.50f;
 }
 
 /* Query live camera BSP PVS visibility for clutter.
@@ -7952,7 +7952,7 @@ static void clutter_gpu_proto_budgets(uint32_t biome,
 	uint32_t out_cap[XGPU_TERRAIN_CLUTTER_PROTO_COUNT])
 {
 	static const uint32_t caps_desert[12] = { 1720u, 1720u, 1652u, 1720u, 450u, 450u, 120u, 120u, 120u, 120u, 0u, 0u };
-	static const uint32_t caps_beach[12]  = { 2020u, 2020u, 1140u, 2020u, 480u, 480u, 0u, 0u, 0u, 0u, 16u, 16u };
+	static const uint32_t caps_beach[12]  = { 2180u, 2180u, 520u, 2180u, 550u, 550u, 0u, 0u, 0u, 0u, 16u, 16u };
 	static const uint32_t caps_forest[12] = { 1680u, 1680u, 1680u, 1680u, 480u, 480u, 128u, 128u, 128u, 128u, 0u, 0u };
 	static const uint32_t caps_scree[12]  = { 0u, 0u, 0u, 0u, 0u, 0u, 2048u, 2048u, 2048u, 2048u, 0u, 0u };
 	const uint32_t *caps;

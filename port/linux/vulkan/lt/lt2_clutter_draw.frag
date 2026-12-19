@@ -188,27 +188,30 @@ void main()
         float dry_total = clamp(max(blade_dry, inst_dry * 0.92), 0.0, 1.0);
         // Analytical root contact darkening grounds close-up blades into soil, gently relaxing at
         // mid-far distance so thinning blades match the aggregate terrain_pbr.glsl grass carpet.
-        float root_ao = mix(mix(0.68, 1.0, smoothstep(0.0, 0.42, h)), 1.0, 0.25 * dist_agg);
-        float tip_lift = mix(
-            mix(0.96, 1.15, smoothstep(0.12, 0.95, h)),
+        float root_ao = mix(mix(0.68, 1.0, smoothstep(0.0, 0.42, h)), 1.0, 0.28 * dist_agg);
+        float tip_lift_near = mix(
+            mix(0.96, 1.14, smoothstep(0.12, 0.95, h)),
             mix(0.94, 1.08, smoothstep(0.12, 0.95, h)),
-            dry_total) * root_ao;
+            dry_total);
+        // Converge mid/far blade luminance smoothly onto the aggregate terrain_pbr.glsl turf carpet
+        // so thinning 3D blades never form a brighter foreground ring ahead of the player/Warthog.
+        float tip_lift = mix(tip_lift_near, 0.94, 0.48 * dist_agg) * root_ao;
         // Live blades keep vibrant emerald backlit chlorophyll glow; dry straw shifts warmer/ochre so
         // thin-blade backlit sun scattering (pt_di_core.glsl) reads as warm golden amber, never neon green.
         vec3 live_tint = mix(vec3(0.96, 1.00, 0.92), vec3(1.06, 1.04, 0.90), h);
         vec3 dry_tint = mix(vec3(1.03, 0.94, 0.82), vec3(1.10, 0.97, 0.80), h);
-        vec3 sun_tint = mix(live_tint, dry_tint, dry_total);
+        vec3 sun_tint = mix(mix(live_tint, dry_tint, dry_total), vec3(0.98, 1.00, 0.96), 0.35 * dist_agg);
         albedo = clamp(albedo * tip_lift * sun_tint, vec3(0.014), vec3(0.92));
 
         // Waxy live chlorophyll up close (0.44..0.54) vs fibrous matte sun-cured straw (0.68..0.78),
         // aggregating smoothly with distance (18..73m) toward the matte turf canopy BRDF so distant
-        // blades match bare aggregate turf reflectance (r_share 0.76 -> 0.90) with zero dark edge.
+        // blades match bare aggregate turf reflectance (r_share 0.76 -> 0.90) with zero bright/dark ring.
         float green_r = mix(0.54, 0.44, h);
         float straw_r = mix(0.78, 0.68, h);
-        roughness = clamp(mix(green_r, straw_r, dry_total) + 0.36 * dist_agg, 0.44, 0.92);
+        roughness = clamp(mix(green_r, straw_r, dry_total) + 0.38 * dist_agg, 0.44, 0.92);
         f0 = vec3(mix(mix(0.028, 0.018, dry_total), 0.010, dist_agg));
         f90 = vec3(mix(mix(0.32, 0.22, dry_total), 0.11, dist_agg));
-        foliage_trans = mix(0.24, 0.10, dist_agg);
+        foliage_trans = mix(0.22, 0.06, dist_agg);
     }
     else if (is_shell)
     {

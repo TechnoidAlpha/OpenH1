@@ -272,4 +272,9 @@ struct halo_photo_mode_input
 
 void halo_photo_mode_input(struct halo_photo_mode_input *out);
 
+/* CS2-style weapon inspect (controls.inspect, port/linux/src/xinput_sdl.c):
+returns nonzero once per press edge for the local controller while in gameplay
+(not while a menu, the console, chat, scoreboard hold, or Photo Mode is up). */
+int halo_weapon_inspect_consume(short controller_index);
+
 #endif

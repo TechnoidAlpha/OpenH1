@@ -493,6 +493,80 @@ float ghost_zone_height_sample(int zone_id, vec2 px, float grey, float gloss)
     return h * 0.42;
 }
 
+// Smooth 3-octave procedural plasma turbulence for the Type-32 grav-drive core.
+float ghost_core_fbm(vec2 p)
+{
+    return 0.58 * ghost_saddle_noise(p) +
+           0.29 * ghost_saddle_noise(p * 2.07 + vec2(7.3, 13.1)) +
+           0.13 * ghost_saddle_noise(p * 4.19 + vec2(19.7, 3.9));
+}
+
+// 3-fold mirror-symmetric Covenant magnetic containment prongs (0 deg and +/-120 deg
+// around the core centerline px.y = 202.0; cy = max(px.y - 202.0, 0.0)).
+float ghost_core_prong_sdf(vec2 c)
+{
+    float d = 1.0e9;
+    // Prong 0: along +X (ang = 0, mirror-symmetric across cy = 0)
+    {
+        float u = c.x;
+        float v = sqrt(c.y * c.y + 0.04);
+        float t = clamp((u - 12.5) / 17.0, 0.0, 1.0);
+        float hw = 1.05 + 2.35 * (t * t * 0.65 + t * 0.35);
+        vec2 q = vec2(max(12.5 - u, u - 29.5), v - hw);
+        d = min(d, length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0));
+    }
+    // Prongs 1 & 2: +/-120 deg (cos = -0.5, sin = +0.8660254 in mirrored cy >= 0 half)
+    {
+        float u = -0.5 * c.x + 0.8660254 * c.y;
+        float v = abs(0.8660254 * c.x + 0.5 * c.y);
+        float t = clamp((u - 12.5) / 17.0, 0.0, 1.0);
+        float hw = 1.05 + 2.35 * (t * t * 0.65 + t * 0.35);
+        vec2 q = vec2(max(12.5 - u, u - 29.5), v - hw);
+        d = min(d, length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0));
+    }
+    return d;
+}
+
+// 3 sleek curved rear intake cooling gill louvers behind the grav-drive core collar.
+float ghost_core_gill_sdf(float px_x, float dy)
+{
+    float d = 1.0e9;
+    float dy14 = dy - 14.0;
+    float arc = 0.0085 * dy14 * dy14;
+    float ly0 = max(abs(dy - 21.0) - 5.5, 0.0);
+    float ly1 = max(abs(dy - 21.0) - 7.0, 0.0);
+    float ly2 = max(abs(dy - 21.0) - 8.0, 0.0);
+    d = min(d, length(vec2((px_x - 355.0) - arc, ly0)) - 1.35);
+    d = min(d, length(vec2((px_x - 368.0) - arc, ly1)) - 1.35);
+    d = min(d, length(vec2((px_x - 381.0) - arc, ly2)) - 1.35);
+    return d;
+}
+
+// Analytic relief height field for the Ghost grav-drive plasma core & containment bay.
+float ghost_core_height(vec2 px)
+{
+    float dy = max(px.y - 202.0, 0.0);
+    vec2 c = vec2((px.x - 434.0) / 1.04, dy);
+    float r = length(c);
+    float ang = atan(c.y, c.x);
+    float p_d = ghost_core_prong_sdf(c);
+    float prong_m = ghost_step(0.9, -0.35, p_d);
+
+    float r_norm = min(r / 21.0, 1.0);
+    float bowl = -1.35 * (1.0 - r_norm * r_norm) * ghost_step(21.5, 19.5, r);
+    float collar = 0.72 * ghost_step(19.6, 21.6, r) * ghost_step(29.8, 27.6, r);
+    float tr_t = (r - 30.2) / 1.05;
+    float or_t = (r - 41.5) / 0.85;
+    float trench = -0.85 * exp(-tr_t * tr_t);
+    float outer_ring = -0.42 * exp(-or_t * or_t);
+    float coil = -0.45 * ghost_step(0.72, 0.88, cos(6.0 * ang))
+                 * ghost_step(22.4, 23.6, r) * ghost_step(27.8, 26.6, r);
+    float prong_h = (0.85 + 0.25 * ghost_step(1.6, 0.2, abs(p_d + 1.0))) * prong_m;
+    float g_d = ghost_core_gill_sdf(px.x, dy);
+    float gill_h = -0.78 * ghost_step(0.8, -0.6, g_d);
+    return (bowl * (1.0 - prong_m) + collar + trench + outer_ring + coil + prong_h + gill_h) * 0.55;
+}
+
 // Main unified Ghost R7 PBR evaluator (compute-safe + fragment-safe).
 //
 // Parameters:
@@ -567,7 +641,7 @@ void ghost_pbr_eval(
     bool is_seat = (px.x > 451.0 && px.x < 511.5 && px.y > 264.0 && px.y < 389.0);
     bool is_rail = (px.x > 454.0 && px.x < 510.5 && px.y >= 0.0 && px.y < 90.0);
     bool is_self_illum = (profile == GHOST_PROFILE_SELF_ILLUM) ||
-                         (px.x > 326.0 && px.x < 484.0 && px.y > 200.0 && px.y < 273.0 && em_mask > 0.08);
+                         (px.x > 326.0 && px.x < 484.0 && px.y > 198.0 && px.y < 274.0 && em_mask > 0.08);
     float arc_sdf = ghost_arc_panel_sdf(px);
     bool is_arc = (px.x > 294.0 && px.x < 454.0 && px.y > 58.0 && px.y < 184.0 && arc_sdf < 1.8);
     bool is_joint = (px.x > 88.0 && px.x < 191.0 && px.y > 154.0 && px.y < 277.0) &&
@@ -579,18 +653,136 @@ void ghost_pbr_eval(
 
     if (is_self_illum)
     {
-        // Self-illuminated engine / plasma vent panel (chart 895)
-        float lamp = ghost_step(0.06, 0.22, em_mask) * ghost_step(0.14, 0.48, max(b0.b, b0.g));
-        rgb = mix(vec3(0.065, 0.072, 0.095), vec3(0.068, 0.183, 0.384), lamp);
-        spec = mix(vec3(0.045, 0.050, 0.062), vec3(0.057, 0.061, 0.085), lamp);
-        rough = mix(0.46, 0.16, lamp);
-        glow = max(lamp, em_mask * 0.85);
+        // Covenant Type-32 Grav-Drive Plasma Core (chart 895, mirrored across px.y = 202.0):
+        // Replaces the low-res 256px DXT1 self-illum orb smear with a machined titanium
+        // 3-prong containment assembly, concave sapphire lens, multi-layer parallax plasma
+        // nucleus, electric-cobalt containment tendrils, and crisp tangent-space normal relief.
+        float dy = max(px.y - 202.0, 0.0);
+        vec2 c = vec2((px.x - 434.0) / 1.04, dy);
+        float r = length(c);
+        float ang = atan(c.y, c.x);
+
+        float p_d = ghost_core_prong_sdf(c);
+        float prong_m = ghost_step(0.85, -0.35, p_d);
+        float aperture_m = ghost_step(21.0, 19.4, r) * (1.0 - prong_m);
+
+        float bezel_inner = ghost_step(19.4, 20.6, r) * ghost_step(22.4, 21.1, r);
+        float bezel_body = ghost_step(20.0, 21.5, r) * ghost_step(29.6, 27.8, r);
+        float tr_t = (r - 30.2) / 1.05;
+        float or_t = (r - 41.5) / 0.85;
+        float trench = exp(-tr_t * tr_t);
+        float outer_ring = exp(-or_t * or_t);
+        float coil_m = ghost_step(0.72, 0.88, cos(6.0 * ang))
+                     * ghost_step(22.4, 23.6, r) * ghost_step(27.8, 26.6, r);
+
+        float g_d = ghost_core_gill_sdf(px.x, dy);
+        float gill_cavity = ghost_step(0.7, -0.5, g_d);
+        float gill_core = ghost_step(-0.15, -1.25, g_d);
+
+        // Dark brushed Covenant violet-titanium containment housing
+        float c_grain = ghost_saddle_noise(vec2(px.x, dy) * 0.45);
+        float c_brush = ghost_saddle_noise(vec2(px.x * 2.1, dy * 0.25));
+        rgb = vec3(0.068 + 0.014 * c_grain + 0.010 * c_brush,
+                   0.068 + 0.013 * c_grain + 0.009 * c_brush,
+                   0.098 + 0.018 * c_grain + 0.013 * c_brush);
+        spec = vec3(0.105, 0.112, 0.140);
+        rough = 0.37 + 0.06 * c_brush + 0.04 * c_grain;
+
+        // Machined titanium collar bezel & inner chamfered lip
+        vec3 col_bezel = vec3(0.145, 0.152, 0.188);
+        rgb = mix(rgb, col_bezel, bezel_body * 0.70);
+        spec = mix(spec, vec3(0.185, 0.195, 0.228), bezel_body * 0.70);
+        rough = mix(rough, 0.27 + 0.04 * c_brush, bezel_body * 0.70);
+
+        rgb = mix(rgb, col_bezel * 1.42, bezel_inner * 0.65);
+        spec = mix(spec, vec3(0.26, 0.28, 0.33), bezel_inner * 0.65);
+        rough = mix(rough, 0.21, bezel_inner * 0.65);
+
+        // 3 sculpted dark metallic magnetic containment prongs with bright center spine
+        float prong_ridge = ghost_step(1.3, 0.0, abs(p_d + 1.0)) * prong_m;
+        vec3 col_prong = vec3(0.088, 0.094, 0.125) + vec3(0.085) * prong_ridge;
+        rgb = mix(rgb, col_prong, prong_m);
+        spec = mix(spec, vec3(0.16, 0.175, 0.215) + vec3(0.09) * prong_ridge, prong_m);
+        rough = mix(rough, 0.29 - 0.07 * prong_ridge, prong_m);
+
+        // Recessed channels, mechanical coil notches & cooling gill cavities
+        float dark_recess = max(trench * 0.82, max(outer_ring * 0.55, max(coil_m * 0.72, gill_cavity * 0.86)));
+        rgb *= (1.0 - dark_recess);
+        spec *= (1.0 - dark_recess * 0.75);
+        rough = mix(rough, 0.68, dark_recess * 0.75);
+
+        // Deep sapphire dielectric crystal lens over the plasma core aperture
+        rgb = mix(rgb, vec3(0.012, 0.022, 0.048), aperture_m);
+        spec = mix(spec, vec3(0.055, 0.068, 0.092), aperture_m);
+        rough = mix(rough, 0.09, aperture_m);
+
+        // Volumetric multi-layer parallax plasma interior (seamlessly mirror-symmetric at dy = 0)
+        float ndotv = clamp(dot(shaded_n, view_dir), 0.08, 1.0);
+        vec2 view_tb = vec2(dot(view_dir, T), dot(view_dir, B)) / (ndotv + 0.40);
+        float p_fade = ghost_step(21.0, 11.0, r);
+
+        // Layer 1: Deep concentrated incandescent white-cyan plasma nucleus
+        vec2 d1 = c - view_tb * (5.5 * p_fade);
+        float r1 = length(d1);
+        float n1 = ghost_core_fbm(vec2(d1.x, abs(d1.y)) * 0.15 + vec2(3.1, 7.4));
+        float nuc_hot = exp(-(r1 * r1) / (2.0 * 3.8 * 3.8)) * (0.90 + 0.25 * n1);
+        float nuc_mid = exp(-(r1 * r1) / (2.0 * 7.6 * 7.6)) * (0.85 + 0.30 * n1);
+
+        // Layer 2: Mid volumetric electric-cobalt containment corona & 3-prong plasma tendrils
+        vec2 d2 = c - view_tb * (2.6 * p_fade);
+        float r2 = length(d2);
+        float ang2 = atan(abs(d2.y), d2.x);
+        float n2 = ghost_core_fbm(vec2(d2.x, abs(d2.y)) * 0.13 + vec2(14.3, 5.1));
+        float n3 = ghost_core_fbm(vec2(d2.x, abs(d2.y)) * 0.28 + vec2(1.9, 18.7));
+        float prong_arc = pow(ghost_sat(0.5 + 0.5 * cos(3.0 * (ang2 + 0.28 * n2))), 4.0);
+        float ring_wave = pow(ghost_sat(0.5 + 0.5 * sin(r2 * 0.52 - 5.2 * n2 + 2.4 * n3)), 2.5);
+        float shell = exp(-(r2 * r2) / (2.0 * 11.8 * 11.8)) * ghost_step(20.6, 14.0, r);
+        float tendril = shell * (0.30 + 0.95 * ring_wave + 0.70 * prong_arc * ghost_step(2.5, 9.0, r2));
+
+        // Grazing Fresnel electric-cobalt containment aura & subtle inner bezel plasma bleed
+        float fresnel = pow(1.0 - ndotv, 2.4) * ghost_step(20.6, 16.0, r) * ghost_step(7.0, 15.5, r);
+        float lip_t = (r - 20.1) / 0.85;
+        float lip_bleed = exp(-lip_t * lip_t) * (1.0 - prong_m);
+
+        // Pinpoint ionized emitter tips at the 3 magnetic prong ends
+        float tip_d = min(length(c - vec2(13.0, 0.0)),
+                          length(c - vec2(-6.5, 11.2583)));
+        float tip_glow = exp(-(tip_d * tip_d) / (2.0 * 1.15 * 1.15)) * ghost_step(1.2, -0.2, p_d);
+
+        vec3 core_em = aperture_m * (vec3(3.20, 4.80, 6.60) * nuc_hot +
+                                     vec3(0.42, 1.65, 3.80) * nuc_mid +
+                                     vec3(0.04, 0.42, 1.95) * tendril +
+                                     vec3(0.03, 0.26, 1.25) * fresnel) +
+                       vec3(0.06, 0.42, 1.55) * lip_bleed +
+                       vec3(0.55, 1.65, 3.40) * tip_glow +
+                       vec3(0.04, 0.32, 1.35) * (gill_core * gill_core);
+
+        // Tangent-space normal relief for primary / sharp specular rays
+        vec3 n_core = shaded_n;
+        if (quality >= 2)
+        {
+            float eps = 0.45;
+            float h0 = ghost_core_height(px);
+            float hx = ghost_core_height(px + vec2(eps, 0.0));
+            float hy = ghost_core_height(px + vec2(0.0, eps));
+            vec2 c_slope = clamp(vec2(-(hx - h0), -(hy - h0)) / eps, vec2(-0.75), vec2(0.75));
+            // Smoothly damp tangent slope across the centerline symmetry seam (px.y = 202.0)
+            c_slope.y *= ghost_step(0.0, 1.2, dy);
+            if (dot(c_slope, c_slope) > 1.0e-8)
+            {
+                vec3 bump = T * c_slope.x + B * c_slope.y;
+                n_core = normalize(n_core + bump - dot(bump, n_core) * n_core);
+                if (dot(n_core, geo_n) < 0.15)
+                    n_core = normalize(mix(geo_n, n_core, 0.5));
+            }
+        }
+
         out_diffuse = pow(max(rgb, vec3(0.0)), vec3(2.2));
-        out_f0 = spec;
-        out_f90 = vec3(1.0);
-        out_rough = clamp(rough, 0.115, 0.96);
-        out_emission = max(base_em, glow * mix(vec3(0.19, 1.03, 4.4), vec3(1.2, 3.15, 5.9), glow * glow));
-        out_n = shaded_n;
+        out_f0 = clamp(spec, vec3(0.008), vec3(0.95));
+        out_f90 = mix(vec3(1.0), vec3(0.82, 0.94, 1.0), aperture_m);
+        out_rough = clamp(rough, 0.085, 0.96);
+        out_emission = max(core_em, vec3(0.0));
+        out_n = n_core;
         return;
     }
     else if (is_hub)
@@ -1007,9 +1199,11 @@ void ghost_pbr_eval(
     vec3 eff_f0 = mix(F, max(F, vec3(0.042) + 0.62 * F), coat_amt);
     vec3 eff_f90 = mix(vec3(1.0), vec3(0.82, 0.94, 1.0), clamp(pearl_w * 0.32, 0.0, 0.35));
 
-    // Exact R7 twin light-bar cyan-blue plasma emission ramp.
+    // Exact R7 twin light-bar cyan-blue plasma emission ramp (suppress DXT1 em_mask halo bleed
+    // around the engine core bay chart 895, which is shaded procedurally in is_self_illum above).
     vec3 em = glow * mix(vec3(0.19, 1.03, 4.4), vec3(1.2, 3.15, 5.9), glow * glow);
-    if (em_mask > 0.12 && !is_seat && !is_hub)
+    bool in_core_bleed = (px.x > 320.0 && px.x < 490.0 && px.y > 175.0 && px.y < 276.0);
+    if (em_mask > 0.12 && !is_seat && !is_hub && !in_core_bleed)
         em = max(em, base_em);
 
     out_diffuse = max(albedo, vec3(0.0));

@@ -60,11 +60,12 @@ float clutter_grass_r_zero(uint tier, uint lod_q, float r_outer_zero, float r_mi
     float u = (float(lod_q) + 0.5) * (1.0 / 64.0);
     if (tier == 0u)
     {
-        float p = (r_outer_zero > 30.0) ? 2.8 : 2.3;
+        float p = (r_outer_zero > 34.0) ? 2.35 : 2.00;
         return mix(r_mid_zero, r_outer_zero, pow(u, p));
     }
-    float r1_lo = (r_outer_zero > 30.0) ? 11.50 : 10.50;
-    return mix(r1_lo, 15.50, u);
+    float r1_lo = (r_outer_zero > 34.0) ? 8.00 : 7.50;
+    float r1_hi = (r_outer_zero > 34.0) ? 15.20 : 15.00;
+    return mix(r1_lo, r1_hi, pow(u, 1.15));
 }
 
 vec3 unfold_oct16(uint pk)
@@ -179,21 +180,21 @@ void main()
     float cam_d = length(inst_pos.xy - cc.cam_eye_time.xy);
     uint lod_q = (proto_flags >> 10u) & 63u;
     float r_outer_zero = (cc.trail_meta.z != 0u) ? uintBitsToFloat(cc.trail_meta.z) : 21.00;
-    float r_mid_zero   = (cc.trail_meta.w != 0u) ? uintBitsToFloat(cc.trail_meta.w) : ((r_outer_zero > 30.0) ? 15.50 : 14.50);
+    float r_mid_zero   = (cc.trail_meta.w != 0u) ? uintBitsToFloat(cc.trail_meta.w) : ((r_outer_zero > 34.0) ? 13.50 : 12.50);
     float grow;
     if (is_grass)
     {
         float r_zero = clutter_grass_r_zero(tier, lod_q, r_outer_zero, r_mid_zero);
         float r_full_blades = (tier == 1u)
-            ? min(r_zero - 1.50, max(9.50, r_zero * 0.72))
-            : min(r_zero - 2.00, max(12.00, r_zero * 0.72));
+            ? min(r_zero - 1.20, max(6.50, r_zero * 0.78))
+            : min(r_zero - 1.50, max(10.50, r_zero * 0.80));
         uint inst_h = clutter_hash_u32(
             floatBitsToUint(inst_pos.x) * 0x9e3779b1u ^
             floatBitsToUint(inst_pos.y) * 0x85ebca77u ^
             0x517cc1b7u);
         float blade_u = fract(blade_rank + float(inst_h & 0xFFFFu) * (1.0 / 65536.0));
         float r_blade = mix(r_full_blades, r_zero, blade_u);
-        float blade_fade_w = clamp(0.032 * r_blade, 0.50, 1.15);
+        float blade_fade_w = clamp(0.024 * r_blade, 0.35, 0.85);
         grow = smoothstep(r_blade, r_blade - blade_fade_w, cam_d);
     }
     else
@@ -209,21 +210,28 @@ void main()
         return;
     }
 
-    // Roots stay strictly world-locked at their true soil position for grass (never drag lpos.xy);
-    // only ease z over each individual blade's tiny personal entry micro-fade.
-    lpos.z *= grow;
-    if (!is_grass)
+    // Keep surviving grass blades at full natural height (eliminating the visible "growing up
+    // out of the ground" wavefront ahead of a moving Warthog); taper lateral width gracefully
+    // into the matched terrain carpet as individual stochastic blades retire across 8..42 wu.
+    if (is_grass)
+    {
+        lpos.z *= mix(0.84, 1.0, grow);
+    }
+    else
+    {
+        lpos.z *= grow;
         lpos.xy *= mix(0.35, 1.0, grow);
+    }
 
-    // Distance-compensated lateral blade width preservation for 3D grass (15..110m):
-    // Compensates stochastic density thinning & prevents single-sample VisBuf sub-pixel dropout
-    // while keeping close-up blades (0..15m) crisp and blade height 100% physically constant.
+    // Distance-compensated lateral blade width preservation & stochastic retirement taper (8..128m):
+    // Compensates stochastic density thinning for surviving blades while smoothly narrowing
+    // retiring blades into sub-pixel hairlines without height squashing.
     if (is_grass)
     {
         float w_near = smoothstep(5.0, 18.0, cam_d);
-        float w_far  = smoothstep(14.0, 34.0, cam_d);
-        float w_comp = (0.0038 * w_near + 0.0055 * w_far) * grow;
-        if (w_comp > 1.0e-5)
+        float w_far  = smoothstep(14.0, 38.0, cam_d);
+        float w_comp = (0.0042 * w_near + 0.0068 * w_far) * grow - 0.0018 * (1.0 - grow);
+        if (abs(w_comp) > 1.0e-5)
         {
             vec3 lside = unfold_oct16(table.words[a_at + 3u]);
             float edge_w = (1.0 - smoothstep(0.80, 0.98, uv.x)) * (1.0 - 0.25 * clamp(uv.x, 0.0, 1.0));

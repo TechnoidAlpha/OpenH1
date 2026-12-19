@@ -5539,11 +5539,11 @@ void halo_world_rt_blast(float x, float y, float z, float cutoff_radius, float d
 			radius = 1.10f;
 		if (radius > 1.75f)
 			radius = 1.75f;
-		duration = 1.45f + 0.14f * radius;
-		if (duration < 1.55f)
-			duration = 1.55f;
-		if (duration > 1.85f)
-			duration = 1.85f;
+		duration = 0.84f + 0.08f * radius;
+		if (duration < 0.90f)
+			duration = 0.90f;
+		if (duration > 1.05f)
+			duration = 1.05f;
 	}
 
 	/* Deduplicate multi-part damage events from the same detonation: keep the

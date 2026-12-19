@@ -28,9 +28,11 @@ shared uint s_warp_any[4];
 void main()
 {
     // Pillar 3: supports native 1x1 wavefront glass (own.block.y bit 10, discrete RT GPUs),
-    // clean 2x2 half-res wavefront glass, and optional 2x1 temporal checkerboard (bit 3, iGPU).
+    // full-rate 2x2 temporal-stabilized wavefront glass (bits 3 + 11, discrete RT GPUs),
+    // clean 2x2 half-res wavefront glass, and 2x1 temporal checkerboard (bit 3, iGPU).
     bool full_1x1 = (own.block.y & 1024) != 0;
     bool temporal_glass = !full_1x1 && ((own.block.y & 8) != 0);
+    bool full_rate_temporal = temporal_glass && ((own.block.y & 2048) != 0);
     uint frame_parity = uint((own.block.y >> 4) & 1);
     bool allow_direct_lights = ((own.block.y & 256) == 0) && (pass.lane[LT2_LANE_LIGHTS].y != 0u);
     ivec2 quad_min = own.rectangle.xy >> 1;
@@ -44,7 +46,7 @@ void main()
         quad_coord = base;
         in_quad_bounds = all(lessThan(base, own.rectangle.zw));
     }
-    else if (temporal_glass)
+    else if (temporal_glass && !full_rate_temporal)
     {
         int qy = quad_min.y + int(gl_GlobalInvocationID.y);
         int parity_off = int((uint(quad_min.x) ^ uint(qy) ^ frame_parity) & 1u);
