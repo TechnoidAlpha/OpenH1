@@ -2958,6 +2958,181 @@ static void test_part3_node_from_bind_and_routing(const struct xbox_map *map)
 	       total_retail_tris, total_near_tris, total_mid_tris);
 }
 
+static const char *test_warthog_mat_name_cb(uint32_t mat_id, void *user)
+{
+	(void)user;
+	if (mat_id == 10u) return "vehicles/warthog/shaders/warthog hull";
+	if (mat_id == 11u) return "vehicles/warthog/shaders/warthog tires";
+	return NULL;
+}
+
+static const char *test_null_mat_name_cb(uint32_t mat_id, void *user)
+{
+	(void)mat_id;
+	(void)user;
+	return NULL;
+}
+
+/* Verify Warthog R8 (RT_RECIPE_WARTHOG) pending preload queueing & flush when
+ * warthog_tires_3d has already displaced the wheel subparts past the legacy 20k
+ * triangle cap, AND verify high-poly displaced tires are preserved verbatim
+ * while the Warthog hull still runs rtm_warthog_refine_hull. */
+static void test_warthog_r8_pending_and_tire_preservation(void)
+{
+	const uint32_t hull_tris = 400u;
+	const uint32_t tire_tris = 24000u;
+	const uint32_t total_tris = hull_tris + tire_tris;
+	const uint32_t total_verts = total_tris * 3u;
+	float *pos = (float *)calloc((size_t)total_verts * 3u, sizeof(float));
+	float *nrm = (float *)calloc((size_t)total_verts * 3u, sizeof(float));
+	float *uv = (float *)calloc((size_t)total_verts * 2u, sizeof(float));
+	uint32_t *idx = (uint32_t *)calloc((size_t)total_tris * 3u, sizeof(uint32_t));
+	uint16_t *mats = (uint16_t *)calloc((size_t)total_tris, sizeof(uint16_t));
+	uint32_t *skin = (uint32_t *)calloc((size_t)total_verts * 2u, sizeof(uint32_t));
+	float inv_binds[18][12];
+	struct rt_refine_skinned_input in;
+	struct rt_refine_upgrade cur, upgrades[RT_CHIEF_MAX_RETRO];
+	int has_cur = 0, retro_cnt = 0, flush_cnt = 0;
+	uint32_t t, n, hull_out = 0u, tire_out = 0u;
+	float w1 = 1.0f;
+	uint32_t w1_bits = 0u;
+
+	CHECK(pos && nrm && uv && idx && mats && skin);
+	memcpy(&w1_bits, &w1, 4u);
+	memset(inv_binds, 0, sizeof(inv_binds));
+	for (n = 0u; n < 18u; n++)
+	{
+		inv_binds[n][0] = 1.0f;
+		inv_binds[n][5] = 1.0f;
+		inv_binds[n][10] = 1.0f;
+	}
+	for (t = 0u; t < total_tris; t++)
+	{
+		int is_hull = (t < hull_tris);
+		uint32_t v0 = t * 3u;
+		if (is_hull)
+		{
+			/* Connected curved 20x10 cylindrical Warthog fender patch (400 tris, shared smooth edges) */
+			uint32_t q = t / 2u;
+			uint32_t gx = q % 20u;
+			uint32_t gy = q / 20u;
+			int tri_b = (int)(t & 1u);
+			uint32_t cx[3], cy[3];
+			if (!tri_b)
+			{
+				cx[0] = gx;      cy[0] = gy;
+				cx[1] = gx + 1u; cy[1] = gy;
+				cx[2] = gx + 1u; cy[2] = gy + 1u;
+			}
+			else
+			{
+				cx[0] = gx;      cy[0] = gy;
+				cx[1] = gx + 1u; cy[1] = gy + 1u;
+				cx[2] = gx;      cy[2] = gy + 1u;
+			}
+			for (uint32_t c = 0u; c < 3u; c++)
+			{
+				uint32_t vi = v0 + c;
+				float ang = ((float)cx[c] / 20.0f - 0.5f) * 2.4f;
+				float z = ((float)cy[c] / 10.0f) * 1.2f;
+				float ca = cosf(ang), sa = sinf(ang);
+				pos[vi * 3u + 0u] = 0.6f * sa;
+				pos[vi * 3u + 1u] = 0.6f * ca;
+				pos[vi * 3u + 2u] = z;
+				nrm[vi * 3u + 0u] = sa;
+				nrm[vi * 3u + 1u] = ca;
+				nrm[vi * 3u + 2u] = 0.0f;
+				uv[vi * 2u + 0u] = 0.05f + 0.40f * ((float)cx[c] / 20.0f);
+				uv[vi * 2u + 1u] = 0.05f + 0.40f * ((float)cy[c] / 10.0f);
+				idx[v0 + c] = vi;
+				skin[vi * 2u + 0u] = 0u;
+				skin[vi * 2u + 1u] = w1_bits;
+			}
+		}
+		else
+		{
+			uint32_t tt = t - hull_tris;
+			float bx = 0.01f * (float)(tt % 100u);
+			float by = 0.01f * (float)((tt / 100u) % 100u);
+			float bz = 0.2f;
+			pos[(v0 + 0u) * 3u + 0u] = bx;        pos[(v0 + 0u) * 3u + 1u] = by;        pos[(v0 + 0u) * 3u + 2u] = bz;
+			pos[(v0 + 1u) * 3u + 0u] = bx + 0.04f; pos[(v0 + 1u) * 3u + 1u] = by;        pos[(v0 + 1u) * 3u + 2u] = bz;
+			pos[(v0 + 2u) * 3u + 0u] = bx;        pos[(v0 + 2u) * 3u + 1u] = by + 0.04f; pos[(v0 + 2u) * 3u + 2u] = bz;
+			for (uint32_t c = 0u; c < 3u; c++)
+			{
+				uint32_t vi = v0 + c;
+				nrm[vi * 3u + 2u] = 1.0f;
+				uv[vi * 2u + 0u] = 0.80f + 0.01f * (float)c;
+				uv[vi * 2u + 1u] = 0.2f + 0.02f * (float)c;
+				idx[v0 + c] = vi;
+				skin[vi * 2u + 0u] = 2u;
+				skin[vi * 2u + 1u] = w1_bits;
+			}
+		}
+		mats[t] = is_hull ? 10u : 11u;
+	}
+
+	rt_mesh_refine_reset();
+	memset(&in, 0, sizeof(in));
+	in.mesh_id = 888u;
+	in.vertex_count = total_verts;
+	in.triangle_count = total_tris;
+	in.opaque_count = total_tris;
+	in.node_count = 18u;
+	in.positions = pos;
+	in.indices = idx;
+	in.tri_materials = mats;
+	in.skin_words = skin;
+	in.inverses = &inv_binds[0][0];
+	in.uv = uv;
+	in.nrm = nrm;
+	in.material_name_fn = test_null_mat_name_cb;
+	in.is_campaign_map = 2; /* BSP 0 already identified MP, but this mesh's material names have not arrived yet */
+	in.has_mesh_meta = 1;
+	in.lod_tier = 0;
+	in.node_index = -1;
+	in.whole_model_tris = total_tris;
+	in.model_tag_hash = test_fnv1a_tag_hash("vehicles/warthog/warthog");
+
+	memset(&cur, 0, sizeof(cur));
+	CHECK(rt_mesh_refine_try_skinned(&in, &cur, &has_cur, upgrades, &retro_cnt) == 0);
+	CHECK(has_cur == 0);
+	CHECK(rt_mesh_refine_has_pending() == 1);
+
+	/* Intermediate flush before this mesh's material names arrive must keep it queued (never drop!) */
+	memset(upgrades, 0, sizeof(upgrades));
+	flush_cnt = 0;
+	CHECK(rt_mesh_refine_flush_pending_ex(2, test_null_mat_name_cb, NULL, NULL, NULL, upgrades, &flush_cnt) == 0);
+	CHECK(flush_cnt == 0);
+	CHECK(rt_mesh_refine_has_pending() == 1);
+
+	/* Flush once material names arrive */
+	memset(upgrades, 0, sizeof(upgrades));
+	CHECK(rt_mesh_refine_flush_pending_ex(2, test_warthog_mat_name_cb, NULL, NULL, NULL, upgrades, &flush_cnt) == 1);
+	CHECK(flush_cnt == 1);
+	CHECK(upgrades[0].mesh_id == 888u);
+	CHECK(upgrades[0].skinned == 1);
+	CHECK(upgrades[0].recipe_name != NULL && strcmp(upgrades[0].recipe_name, "warthog_r8") == 0);
+	for (t = 0u; t < upgrades[0].mesh.tcount; t++)
+	{
+		if (upgrades[0].mesh.mats[t] == 10u) hull_out++;
+		else if (upgrades[0].mesh.mats[t] == 11u) tire_out++;
+	}
+	CHECK(hull_out > hull_tris);    /* Warthog hull refined by rtm_warthog_refine_hull */
+	CHECK(tire_out == tire_tris);   /* Displaced 3D tires preserved verbatim (not PN-smoothed) */
+	rt_refine_upgrade_free(&upgrades[0]);
+	rt_mesh_refine_reset();
+
+	free(pos);
+	free(nrm);
+	free(uv);
+	free(idx);
+	free(mats);
+	free(skin);
+	printf("[PASS] Warthog R8: >20k displaced-tire pending enqueue & flush active (hull %u->%u, tires %u preserved)\n",
+		hull_tris, hull_out, tire_out);
+}
+
 int main(void)
 {
 	struct xbox_map map;
@@ -2973,6 +3148,7 @@ int main(void)
 	test_fp_clean_install_per_node_collector(&map);
 	test_chief_r15_knee_pose_guard(&map);
 	test_part3_node_from_bind_and_routing(&map);
+	test_warthog_r8_pending_and_tire_preservation();
 	xbox_map_free(&map);
 
 	printf("=== ALL FP RECIPE & CHIEF POSE-GUARD VERIFICATION CHECKS PASSED ===\n");

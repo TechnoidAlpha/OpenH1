@@ -987,11 +987,39 @@ void main()
                 }
 
                 bool crisp_glass = specular_path && (delta || cone.y < 0.09);
-                bool keep_glow = !spec_capture || ((packed_flags & WF_RAY_FLAG_FIRST_PERSON) == 0u && cone.y < 0.20);
-                bool want_glow_band = delta || (first_glossy && cone.y < 0.20 && keep_glow);
+                // Restrict transparent glow + Lane I effects to mirrors (delta) and genuinely
+                // reflective glossy surfaces (r < 0.30, cone.y < 0.09; includes c40 r=0.15 metal
+                // floors & r=0.24 Forerunner walls) where reflections remain distinct after DLSS-RR,
+                // avoiding combat aux.rmiss blowups on rough matte-satin walls (r >= 0.30).
+                bool keep_glow = !spec_capture || ((packed_flags & WF_RAY_FLAG_FIRST_PERSON) == 0u && cone.y < 0.09);
+                bool want_glow_band = (delta || (first_glossy && cone.y < 0.09 && keep_glow)) &&
+                    (!hit || hit_t > 0.05);
                 bool do_glow = want_glow_band && pass.scene_at.w != 0u;
                 bool do_effects = want_glow_band && pass.lane[LT2_LANE_EFFECTS].x != 0u;
                 hit_sky = !hit;
+
+                // Skip negligible (<1.5% Fresnel reflectance) glossy glow/effects aux calls when
+                // neither sky nor glass requires lt2_pt_ser_aux.rmiss (cuts dark-corridor combat spikes).
+                if ((do_glow || do_effects) && !delta && !hit_sky && !do_glass)
+                {
+                    if (SER_SPEC_INLINE_RAYGEN == 0u && !have_weight)
+                    {
+                        if (!have_w_bc)
+                        {
+                            w_bc_word = lt2_buffers[WF_BUF_RAYS].words[7u * ray_stride + ray_idx];
+                            have_w_bc = true;
+                        }
+                        weight_f = vec3(
+                            unpackHalf2x16(lt2_buffers[WF_BUF_RAYS].words[6u * ray_stride + ray_idx]),
+                            unpackHalf2x16(w_bc_word).x);
+                        have_weight = true;
+                    }
+                    if (max(weight_f.r, max(weight_f.g, weight_f.b)) < 0.015)
+                    {
+                        do_glow = false;
+                        do_effects = false;
+                    }
+                }
 
                 vec3 h_through = vec3(1.0);
                 vec3 rgb = vec3(0.0);
@@ -1010,8 +1038,8 @@ void main()
                     payload.cone_y = cone.y;
                     payload.nearest_glass = has_glass ? nearest_glass : uintBitsToFloat(0x7f800000u);
                     payload.b2_origin = vec3(
-                        crisp_glass ? hit_t : min(hit_t, 8.0),
-                        crisp_glass ? hit_t : min(hit_t, 16.0),
+                        delta ? min(hit_t, 64.0) : min(hit_t, 32.0),
+                        delta ? min(hit_t, 64.0) : min(hit_t, 36.0),
                         0.0);
                     payload.ser_flags =
                         (do_glass ? SER_AUX_FLAG_GLASS : 0u) |
@@ -1110,10 +1138,12 @@ void main()
                     bool refresh = (refresh_phase & refresh_mask) == 0u;
                     bool try_sharc = sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u &&
                         (!refresh || (!specular_path && (refresh_phase & hard_refresh_mask) != 0u));
-                    // Keep sharp mirror / crisp low-roughness reflections (r < 0.19, cone.y < 0.036)
-                    // running full rchit(spec); only evaluate glossy SHaRC on rough/brushed cones.
+                    // Keep sharp mirror reflections (r < 0.122, cone.y < 0.015) and delta rays on full
+                    // rchit(spec); brushed floors (e.g. c40 r=0.15 metal plate) use glossy SHaRC ONLY
+                    // when the physical GGX cone footprint covers a SHaRC voxel (ggx_diam >= cell_sz)
+                    // on non-emissive static matte geometry (close/door/emissive hits stay 100% rchit).
                     bool try_glossy_sharc = (is_bsp || is_still_scenery) && !sharc_eligible && !delta &&
-                        cone.y >= 0.036 && (own.seed.w & WF_FLAG_SHARC) != 0u;
+                        cone.y >= 0.015 && (own.seed.w & WF_FLAG_SHARC) != 0u;
                     uint record = mesh << 2;
                     uint attributes = table.words[record + 1u];
                     uint mat_id = 0u;
@@ -1508,7 +1538,7 @@ void main()
                         bool b2_cached = false;
 
                         bool try_sharc2 = (is_bsp2 || is_still2) && !b2_delta &&
-                            (!b2_glossy || b2_cone.y >= 0.04) &&
+                            (!b2_glossy || b2_cone.y >= 0.015) &&
                             (own.seed.w & WF_FLAG_SHARC) != 0u && attrs2 != 0u;
 
                         if ((is_bsp2 || try_sharc2) && attrs2 != 0u)

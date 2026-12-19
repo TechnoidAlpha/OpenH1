@@ -93,3 +93,148 @@ def test_scenery_finish(tmp_path, stage):
     """)
     subprocess.run(["glslangValidator", "-V", "--target-env", "vulkan1.2", "-o", output, source], check=True)
     subprocess.run(["spirv-val", "--target-env", "vulkan1.2", output], check=True)
+
+
+def test_map_biome_ground_shader_classification(tmp_path):
+    """xgpu_vulkan_scenery_detect_map_biome() classifies every stock map from its actual
+    BSP ground shaders so shared cross-map props (e.g. levels/c10/ in c40/b40 or
+    levels/d20/ in a50) never hijack a map's ground biome."""
+    cc = shutil.which("clang") or shutil.which("cc") or shutil.which("gcc")
+    if not cc:
+        pytest.skip("C compiler unavailable")
+
+    vulkan_dir = bake.ROOT.parent.parent / "port" / "linux" / "vulkan"
+    scenery_c = vulkan_dir / "xgpu_vulkan_scenery.c"
+    harness = tmp_path / "test_biome.c"
+    harness.write_text(
+        r"""
+        #include <assert.h>
+        #include <stdint.h>
+        #include "xgpu_vulkan_scenery.h"
+
+        #define ARR_LEN(a) ((uint32_t)(sizeof(a) / sizeof((a)[0])))
+
+        int main(void)
+        {
+            /* c40: shares levels/c10/ Flood & interior materials, but ground is b40 snow */
+            const char *c40[] = {
+                "levels\\c10\\shaders\\c10light 100blue",
+                "levels\\c10\\devices\\flood_door\\shaders\\door",
+                "levels\\c10\\scenery\\c10_plantclump\\shaders\\leaf",
+                "levels\\c40\\scenery\\c40_snowbush_dark\\shaders\\c40_snowbush_dark",
+                "levels\\b40\\shaders\\b40_cliff_snow",
+                "levels\\b40\\shaders\\b40_cliff_ice",
+                "levels\\b30\\shaders\\forerunner metal",
+            };
+            assert(xgpu_vulkan_scenery_detect_map_biome(c40, ARR_LEN(c40)) == XGPU_SCENERY_ROCK_SNOW);
+
+            /* b40: shares levels/c10/ and levels/b30/ interior shaders, ground is b40 snow */
+            const char *b40[] = {
+                "levels/c10/shaders/c10light bright overhead",
+                "levels/b30/shaders/metal trim",
+                "levels/b40/shaders/b40_cliff_snow",
+                "levels/b40/shaders/b40_cliff_wall",
+            };
+            assert(xgpu_vulkan_scenery_detect_map_biome(b40, ARR_LEN(b40)) == XGPU_SCENERY_ROCK_SNOW);
+
+            /* a50: references a levels/d20/ shader and levels/c10/ lights, ground is a50 desert */
+            const char *a50[] = {
+                "levels/d20/shaders/covenant inviz coolant",
+                "levels/c10/shaders/c10light 50paleblue",
+                "levels/a50/shaders/a50 cell01_ground",
+                "levels/a50/shaders/a50 cell01_top",
+            };
+            assert(xgpu_vulkan_scenery_detect_map_biome(a50, ARR_LEN(a50)) == XGPU_SCENERY_ROCK_DESERT);
+
+            /* d20: reuses a50 cliffs/interiors, ground is d20 volcanic */
+            const char *d20[] = {
+                "levels/a50/shaders/covenant plate floor",
+                "levels/a50/shaders/a50 cliff_inner",
+                "levels/b40/shaders/b40_tubeenergy",
+                "levels/d20/shaders/d20_ground",
+                "levels/d20/shaders/d20_ground_outer",
+            };
+            assert(xgpu_vulkan_scenery_detect_map_biome(d20, ARR_LEN(d20)) == XGPU_SCENERY_ROCK_VOLCANIC);
+
+            /* c10: shares a50 light_ground device + b40/b30 shaders, ground is c10 swamp/moss */
+            const char *c10[] = {
+                "levels/a50/devices/light_ground/shaders/light fixture ground",
+                "levels/b40/shaders/b40_panels generic ext",
+                "levels/c10/shaders/c10 moss",
+                "levels/c10/shaders/swamp_a",
+            };
+            assert(xgpu_vulkan_scenery_detect_map_biome(c10, ARR_LEN(c10)) == XGPU_SCENERY_ROCK_FOREST);
+
+            /* a30: Halo */
+            const char *a30[] = {
+                "levels/b30/shaders/forerunner wall",
+                "levels/a30/shaders/a30 ground",
+            };
+            assert(xgpu_vulkan_scenery_detect_map_biome(a30, ARR_LEN(a30)) == XGPU_SCENERY_ROCK_FOREST);
+
+            /* b30: Silent Cartographer */
+            const char *b30[] = {
+                "levels/b30/shaders/beach_sand",
+                "levels/b30/shaders/cliffs",
+            };
+            assert(xgpu_vulkan_scenery_detect_map_biome(b30, ARR_LEN(b30)) == XGPU_SCENERY_ROCK_BEACH);
+
+            /* bloodgulch: shares b30/b40/beavercreek shaders, ground is bloodgulch desert */
+            const char *bloodgulch[] = {
+                "levels/b30/shaders/forerunner panel",
+                "levels/b40/shaders/b40_tubeenergy",
+                "levels/test/beavercreek/shaders/beavercreek metal",
+                "levels/test/bloodgulch/shaders/blood ground",
+            };
+            assert(xgpu_vulkan_scenery_detect_map_biome(bloodgulch, ARR_LEN(bloodgulch)) == XGPU_SCENERY_ROCK_DESERT);
+
+            /* sidewinder: snow MP map */
+            const char *sidewinder[] = {
+                "levels/b30/shaders/forerunner wall",
+                "levels/test/sidewinder/shaders/sidewinder ground",
+                "levels/test/sidewinder/shaders/sidewinder ice",
+            };
+            assert(xgpu_vulkan_scenery_detect_map_biome(sidewinder, ARR_LEN(sidewinder)) == XGPU_SCENERY_ROCK_SNOW);
+
+            /* beavercreek: forest MP map */
+            const char *beavercreek[] = {
+                "levels/b30/shaders/forerunner wall",
+                "levels/test/beavercreek/shaders/beavercreek ground",
+            };
+            assert(xgpu_vulkan_scenery_detect_map_biome(beavercreek, ARR_LEN(beavercreek)) == XGPU_SCENERY_ROCK_FOREST);
+
+            /* ratrace: indoor MP map (no terrain ground shader; borrows 1 beavercreek cliff + b30/b40) */
+            const char *ratrace[] = {
+                "levels/b30/shaders/forerunner wall",
+                "levels/b40/shaders/b40_panels generic ext",
+                "levels/test/beavercreek/shaders/beavercreek cliffs",
+                "levels/test/ratrace/shaders/rat cave floor",
+                "levels/test/ratrace/shaders/ratlwhite",
+                "levels/test/ratrace/shaders/ratlred",
+            };
+            assert(xgpu_vulkan_scenery_detect_map_biome(ratrace, ARR_LEN(ratrace)) == XGPU_SCENERY_ROCK_DESERT);
+
+            return 0;
+        }
+        """,
+        encoding="utf-8",
+    )
+    binary = tmp_path / "test_biome"
+    subprocess.run(
+        [
+            cc,
+            "-std=gnu89",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-DXGPU_SCENERY_STANDALONE",
+            f"-I{vulkan_dir}",
+            str(scenery_c),
+            str(harness),
+            "-lm",
+            "-o",
+            str(binary),
+        ],
+        check=True,
+    )
+    subprocess.run([str(binary)], check=True)

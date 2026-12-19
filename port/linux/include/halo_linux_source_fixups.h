@@ -303,6 +303,10 @@ right step through, sideways (its port flag wheel_sideways) */
 unsigned char ui_widget_port_wheel_sideways(long flags);
 /* the screen's pixels to the Xbox's one (port/linux/src/d3d8_device.c) */
 float halo_screen_scale(void);
+/* active-camouflage object datum handle active during rasterizer_active_camouflage_draw
+(0 outside; encoded into draw uniforms so the Vulkan host can substitute the canonical
+posed refined RT skinned mesh instead of Halo's low-poly stock VB: port/linux/src/d3d8_device.c) */
+void halo_camo_object_key(unsigned long key);
 /* the number of the last visibility test ended (D3DDevice_EndVisibilityTest;
 0: none), which D3DDevice_GetVisibilityTestResult gives as the time stamp
 of the test a slot's count is of (port/linux/src/d3d8_device.c) */

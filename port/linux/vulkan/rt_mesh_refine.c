@@ -12273,6 +12273,10 @@ static int rtm_build_recipe_internal(
 			{
 				if (solid_surface && rtm_str_contains_ci(sname, "warthog") && rtm_str_contains_ci(sname, "hull"))
 					ref_ok = rtm_warthog_refine_hull(&sp, tier);
+				else if (solid_surface && rtm_str_contains_ci(sname, "tire") && sp.tcount >= 2000u)
+				{
+					/* Preserve warthog_tires_3d displaced 3D chevron lugs & 55-deg crease normals verbatim (ref_ok stays 1). */
+				}
 				else if (solid_surface && !rtm_shader_skip_generic(sname) && rtm_env_default_on("HALO_MODEL_TESSELLATION"))
 				{
 					int pn_mode = ha_lod ? (int)ha_lod->pn_subdiv_mode : ((tier <= 0) ? 2 : ((tier == 1) ? 1 : 0));
@@ -12638,7 +12642,7 @@ static void rtm_pending_item_free(struct rtm_pending_mesh *p)
 
 static void rtm_pending_clear(void)
 {
-	for (uint32_t i = g_rtm_pending.cursor; i < g_rtm_pending.count; i++)
+	for (uint32_t i = 0u; i < g_rtm_pending.count; i++)
 		rtm_pending_item_free(&g_rtm_pending.items[i]);
 	free(g_rtm_pending.items);
 	memset(&g_rtm_pending, 0, sizeof(g_rtm_pending));
@@ -12652,7 +12656,8 @@ static int rtm_pending_enqueue(const struct rt_refine_skinned_input *in)
 	int is_skinned = (in->skin_words != NULL && in->node_count > 0u && in->node_count <= 64u);
 	if (is_skinned)
 	{
-		if (in->triangle_count < 4u || in->triangle_count > 20000u)
+		/* Displaced vehicles (e.g. warthog_tires_3d) can exceed 20k tris before host refinement. */
+		if (in->triangle_count < 4u || in->triangle_count > 65536u)
 			return 0;
 	}
 	else
@@ -12820,8 +12825,9 @@ int rt_mesh_refine_try_skinned(
 		return 0;
 	}
 
-	/* Material names not yet sent (world_rt_preload): cache candidate until flush */
-	if (in->is_campaign_map < 0)
+	/* Material names for this mesh not yet sent (preload or mid-frame new materials):
+	 * cache candidate until its material names arrive, except on UI/menu maps (is_campaign_map == 0). */
+	if (in->is_campaign_map != 0)
 		(void)rtm_pending_enqueue(in);
 	return 0;
 }
@@ -12897,10 +12903,16 @@ int rt_mesh_refine_flush_pending_ex(
 	if (cnt < RT_CHIEF_MAX_RETRO && rtm_fp_has_pending_slots())
 		(void)rtm_fp_drain_pending_upgrades(out_upgrades, &cnt, RT_CHIEF_MAX_RETRO);
 
-	/* 3. Flush bespoke & declarative generic recipe pending snapshots */
+	/* 3. Flush bespoke & declarative generic recipe pending snapshots.
+	 * Only consume items whose material names have actually arrived; compact any
+	 * still-unnamed items in place so mid-level uploads are never dropped prematurely. */
+	uint32_t keep = 0u;
+	for (uint32_t i = 0u; i < g_rtm_pending.cursor && i < g_rtm_pending.count; i++)
+		g_rtm_pending.items[keep++] = g_rtm_pending.items[i];
 	while (cnt < RT_CHIEF_MAX_RETRO && g_rtm_pending.cursor < g_rtm_pending.count)
 	{
-		struct rtm_pending_mesh *pm = &g_rtm_pending.items[g_rtm_pending.cursor++];
+		uint32_t idx = g_rtm_pending.cursor++;
+		struct rtm_pending_mesh *pm = &g_rtm_pending.items[idx];
 		struct rt_refine_skinned_input rin;
 		memset(&rin, 0, sizeof(rin));
 		rin.mesh_id = pm->mesh_id;
@@ -12935,6 +12947,14 @@ int rt_mesh_refine_flush_pending_ex(
 			memcpy(rin.node_from_bind, pm->node_from_bind, sizeof(rin.node_from_bind));
 		rin.node_from_bind_invalid_reason = pm->node_from_bind_invalid_reason;
 
+		if (!rtm_input_has_any_mat_name(&rin))
+		{
+			if (keep != idx)
+				g_rtm_pending.items[keep] = *pm;
+			keep++;
+			continue;
+		}
+
 		int rid = RT_RECIPE_NONE;
 		const struct rt_handoff_asset_record *ha = rt_mesh_refine_match_asset(&rin, &rid);
 		if (rid > RT_RECIPE_CHIEF_R15 && rtm_asset_enabled(ha, rid))
@@ -12950,11 +12970,23 @@ int rt_mesh_refine_flush_pending_ex(
 		if (cnt < RT_CHIEF_MAX_RETRO && rtm_fp_has_pending_slots())
 			(void)rtm_fp_drain_pending_upgrades(out_upgrades, &cnt, RT_CHIEF_MAX_RETRO);
 	}
+	/* Compact any remaining unvisited tail items after the kept-unnamed prefix */
+	{
+		uint32_t new_cursor = keep;
+		for (uint32_t i = g_rtm_pending.cursor; i < g_rtm_pending.count; i++)
+		{
+			if (keep != i)
+				g_rtm_pending.items[keep] = g_rtm_pending.items[i];
+			keep++;
+		}
+		g_rtm_pending.count = keep;
+		g_rtm_pending.cursor = (cnt > 0 && new_cursor < keep) ? new_cursor : 0u;
+	}
 
 	if (cnt < RT_CHIEF_MAX_RETRO && rtm_fp_has_pending_slots())
 		(void)rtm_fp_drain_pending_upgrades(out_upgrades, &cnt, RT_CHIEF_MAX_RETRO);
 
-	if (g_rtm_pending.cursor >= g_rtm_pending.count)
+	if (g_rtm_pending.count == 0u)
 		rtm_pending_clear();
 
 	*out_count = cnt;

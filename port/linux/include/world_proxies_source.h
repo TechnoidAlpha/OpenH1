@@ -130,6 +130,11 @@ struct world_proxies_source_instance
 	holding it are not shaded by it, nor it by them). 0 and -1 otherwise */
 	int held;
 	long holder;
+	/* active-camouflaged unit or held child (world_proxies_game.c):
+	0 = opaque, 1 = partially cloaked (0 < intensity < 0.99, rendered as
+	canonical refined base in VisBuf), 2 = fully cloaked (intensity >= 0.99,
+	excluded from opaque VisBuf/TLAS and posed via WORLD_RT_CAMO). */
+	int camouflaged;
 };
 
 /* ---------- prototypes (port/linux/game/world_proxies_game.c) */

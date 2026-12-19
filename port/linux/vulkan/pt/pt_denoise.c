@@ -322,10 +322,9 @@ struct xgpu_vulkan_image *pt_denoise_run(
 		if (cd && cd->width == frame->full_width && cd->height == frame->full_height)
 			fuse_compose = 1;
 	}
-	/* Wave 42A: Keep PT_IMG_LIGHT_NOW non-interleaved (contiguous 0..W-1 in left half).
-	 * When fuse_compose == 1, only diffuse is written (for forward rt_bounce_add draws which
-	 * sample ivec2(gl_FragCoord.xy), not 2*x); contiguous writes eliminate 16.6 MB RMW DRAM
-	 * reads + 8.3 MB extra writes across the 2*W x H image while fixing rt_bounce_add coords. */
+	/* Keep PT_IMG_LIGHT_NOW in the canonical contiguous layout ([0..W-1] diffuse,
+	 * [W..2*W-1] specular) matching pt_wavefront, compose_pt.frag, lt2_light_read.glsl,
+	 * and forward rt_bounce_add draws (which sample ivec2(gl_FragCoord.xy)). */
 	interleaved_light = 0;
 
 	reblur_diff[next] = xgpu_vulkan_lt2_image(reblur_diff[next], r11_fmt, frame->width, frame->height);

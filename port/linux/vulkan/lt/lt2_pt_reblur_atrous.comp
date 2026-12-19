@@ -1070,12 +1070,12 @@ void main()
     else
     {
         ivec2 w_d = interleaved_light ? ivec2(p.x << 1, p.y) : p;
+        ivec2 w_s = interleaved_light ? ivec2((p.x << 1) | 1, p.y) : (p + gloss);
         imageStore(lt2_float_out[PT_IMG_LIGHT_NOW], w_d, vec4(diff_out, 0.0));
-        if (!fuse_compose)
-        {
-            ivec2 w_s = interleaved_light ? ivec2((p.x << 1) | 1, p.y) : (p + gloss);
-            imageStore(lt2_float_out[PT_IMG_LIGHT_NOW], w_s, vec4(spec_out, 1.0));
-        }
+        // Always populate the specular half [W..2*W-1] so post-PT DECALS COMPOSE
+        // (compose_pt.frag) and screen-space reflection consumers never read
+        // uninitialized VRAM or lose floor/wet-blood reflections under decals.
+        imageStore(lt2_float_out[PT_IMG_LIGHT_NOW], w_s, vec4(spec_out, 1.0));
         if (do_sky_compose)
         {
             if (fuse_compose)

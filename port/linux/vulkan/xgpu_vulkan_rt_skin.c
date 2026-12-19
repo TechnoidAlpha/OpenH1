@@ -1242,12 +1242,13 @@ void rt_skin(VkCommandBuffer commands)
 					blas_cadence = 2u;
 			}
 		}
-		do_blas = !object->built || full_rebuild || blas_cadence <= 1u ||
+		do_blas = !object->camo_only && (!object->built || full_rebuild || blas_cadence <= 1u ||
 			(uint32_t)(object->owner & (blas_cadence - 1u)) == (uint32_t)(serial & (blas_cadence - 1u)) ||
-			serial < object->last_blas_serial || (serial - object->last_blas_serial) >= (uint64_t)blas_cadence;
+			serial < object->last_blas_serial || (serial - object->last_blas_serial) >= (uint64_t)blas_cadence);
 		if (!object->due && !full_rebuild && object->blas_due && !do_blas)
 		{
-			rt.skin_due = 1;
+			if (!object->camo_only)
+				rt.skin_due = 1;
 			goto check_sync_copy;
 		}
 		posed++;
@@ -1255,7 +1256,7 @@ void rt_skin(VkCommandBuffer commands)
 			mesh->inv_bind_at != RT_NO_OUT && interp_ready;
 		if (use_gpu_interp)
 		{
-			int kf_same = object->built && object->out_buf_version[parity] != 0 &&
+			int kf_same = (object->built || object->camo_only) && object->out_buf_version[parity] != 0 &&
 				object->kf_generation == object->last_kf_generation &&
 				((object->kf_flags & (XGPU_WORLD_RT_KEYFRAME_SNAP | XGPU_WORLD_RT_KEYFRAME_STILL)) != 0u ||
 				fabsf(object->kf_t_frac - object->last_kf_t_frac) < 1.0e-5f);
@@ -1298,7 +1299,7 @@ void rt_skin(VkCommandBuffer commands)
 			/* (in the skinning it was last skinned in within epsilon: keep object->last
 			unchanged so slow drift accumulates cleanly, unless doing a one-shot
 			sleeping BLAS rebuild) */
-			if (object->built && object->out_buf_version[parity] != 0 &&
+			if ((object->built || object->camo_only) && object->out_buf_version[parity] != 0 &&
 				object->node_count == object->frame_count &&
 				rt_skinning_same(object->last, transforms, object->frame_count, rot_eps, pos_eps) &&
 				!(object->blas_due && do_blas))
@@ -1471,16 +1472,20 @@ void rt_skin(VkCommandBuffer commands)
 			object->last_blas_serial = serial;
 			object->blas_due = 0;
 		}
-		else
+		else if (!object->camo_only)
 		{
 			object->static_frames = 0;
 			object->blas_due = 1;
 			rt.skin_due = 1;
 		}
-		/* (its structure named from now on: rt_skinned_address) */
-		if (!object->built)
-			rt.instances_serial++;
-		object->built = 1;
+		/* (its structure named from now on: rt_skinned_address; camo-only objects
+		never build a BLAS so keep built=0 until they uncloak into the opaque TLAS) */
+		if (do_blas)
+		{
+			if (!object->built)
+				rt.instances_serial++;
+			object->built = 1;
+		}
 		object->skin_version = ++rt.skin_ver_counter;
 		object->out_buf_version[parity] = object->skin_version;
 		skinned_this_frame = 1;
@@ -1490,7 +1495,7 @@ void rt_skin(VkCommandBuffer commands)
 		/* If this object was NOT skinned this frame, ensure rt.outs[parity] holds
 		its current vertices (copied from rt.outs[prev_parity] once when transitioning
 		from moving to stationary, zero work on subsequent stationary frames). */
-		if (!skinned_this_frame && object->built && object->out_at != RT_NO_OUT &&
+		if (!skinned_this_frame && (object->built || object->camo_only) && object->out_at != RT_NO_OUT &&
 			object->out_buf_version[parity] != object->skin_version &&
 			object->out_buf_version[prev_parity] == object->skin_version &&
 			sync_copy_count < RT_SKINNED)
@@ -1877,5 +1882,34 @@ int xgpu_vulkan_rt_skinned_part_offset(uint32_t key, uint32_t vb_id,
 		}
 	}
 	return 0;
+}
+
+int xgpu_vulkan_rt_camo_mesh(uint32_t key, struct xgpu_vulkan_rt_camo_mesh *out)
+{
+	const struct rt_skinned *object;
+	const struct rt_mesh *mesh;
+	uint32_t parity;
+
+	if (!rt.ready || !key || !rt.outs[0].buffer || !rt.outs[1].buffer || !rt.hit_words)
+		return 0;
+	object = rt_skinned_find(key);
+	if (!object || object->out_at == RT_NO_OUT || !object->root_valid ||
+		object->mesh == 0u || object->mesh >= XGPU_STREAM_WORLD_AO_MESHES)
+		return 0;
+	parity = rt.outs_parity;
+	if (object->out_buf_version[parity] == 0)
+		return 0;
+	mesh = rt.meshes[object->mesh];
+	if (!mesh || !mesh->skinned || !mesh->host_refined || !mesh->count)
+		return 0;
+	if (out)
+	{
+		out->corners_at = rt.hit_words[RT_HIT_MESH + object->mesh * 4u + 0u];
+		out->skinned_at = object->out_at;
+		out->triangle_count = mesh->count;
+		out->mesh_id = object->mesh;
+		memcpy(out->root_transform, object->root_transform, sizeof(out->root_transform));
+	}
+	return 1;
 }
 

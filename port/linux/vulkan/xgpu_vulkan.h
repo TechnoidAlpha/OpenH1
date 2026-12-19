@@ -1279,6 +1279,17 @@ xgpu_spirv_ray_query_proceed_first: the capabilities' ray_query_proceed_first,
 as the device is made */
 void xgpu_vulkan_spirv_ray_query_proceed_first(int first);
 VkDescriptorSet xgpu_vulkan_rt_hit_set(void);
+/* Posed refined skinned mesh lookup for canonical Active Camouflage rendering
+(returns 1 only when the object has a live GPU-skinned host-refined mesh). */
+struct xgpu_vulkan_rt_camo_mesh
+{
+	uint32_t corners_at;
+	uint32_t skinned_at;
+	uint32_t triangle_count;
+	uint32_t mesh_id;
+	float root_transform[3][4];
+};
+int xgpu_vulkan_rt_camo_mesh(uint32_t key, struct xgpu_vulkan_rt_camo_mesh *out);
 /* the lights' gels the light pass projects (the hit set's binding 4, an
 array of cube maps: the old light pass's gels): each entry's texture slot (the
 scene's, xgpu_stream.h's xgpu_world_rt_texture; 0 none, a white cube), set

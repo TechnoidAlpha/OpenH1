@@ -682,6 +682,71 @@ int xgpu_vulkan_lt2_visibility_flush(void)
 	return drawn;
 }
 
+/* Filter out expired/invalid blasts and vertical Forerunner beam-emitter AOE damage
+ * columns (e.g. a30 beam hit stacks climbing +Z at identical x, y, radius, duration)
+ * once on CPU before screen-rect projection and GPU buffer upload, eliminating the
+ * O(N^2) per-tile GPU check and preventing beam stacks from inflating dispatch rects. */
+static uint32_t blasts_filter_active(const struct xgpu_world_rt_blast *src, uint32_t count,
+	struct xgpu_world_rt_blast *dst)
+{
+	uint32_t out_count = 0u, i, j;
+
+	if (!src || !dst || count == 0u)
+		return 0u;
+	if (count > XGPU_WORLD_RT_BLASTS)
+		count = XGPU_WORLD_RT_BLASTS;
+	for (i = 0u; i < count; i++)
+	{
+		const struct xgpu_world_rt_blast *b = &src[i];
+		int is_beam_col = 0;
+
+		if (!(b->duration > 1.0e-3f) || !(b->age >= 0.0f) || !(b->age < b->duration) || !(b->radius > 1.0e-3f))
+			continue;
+		if (!(b->pos[0] == b->pos[0] && b->pos[1] == b->pos[1] && b->pos[2] == b->pos[2]))
+			continue;
+		if (b->kind == XGPU_WORLD_RT_BLAST_FIRE && count >= 2u)
+		{
+			uint32_t col_matches = 0u;
+
+			for (j = 0u; j < count; j++)
+			{
+				const struct xgpu_world_rt_blast *o;
+				float dx, dy, dz, da;
+
+				if (j == i)
+					continue;
+				o = &src[j];
+				if (o->kind != XGPU_WORLD_RT_BLAST_FIRE || !(o->duration > 1.0e-3f) ||
+					!(o->age >= 0.0f) || !(o->age < o->duration))
+					continue;
+				if (fabsf(o->radius - b->radius) > 0.015f || fabsf(o->duration - b->duration) > 0.015f)
+					continue;
+				dx = o->pos[0] - b->pos[0];
+				dy = o->pos[1] - b->pos[1];
+				if (dx * dx + dy * dy > 0.65f * 0.65f)
+					continue;
+				dz = o->pos[2] - b->pos[2];
+				if (fabsf(dz) > 1.0f)
+				{
+					col_matches++;
+					da = b->age - o->age;
+					if (fabsf(da) > 0.01f && dz * da > 0.0f && fabsf(dz) > 4.0f * fabsf(da))
+					{
+						is_beam_col = 1;
+						break;
+					}
+				}
+			}
+			if (col_matches >= 2u)
+				is_beam_col = 1;
+		}
+		if (is_beam_col)
+			continue;
+		dst[out_count++] = *b;
+	}
+	return out_count;
+}
+
 /* Project active volumetric blast spheres into a conservative clamped screen-space
  * union bounding box within rect (matching camera_screen in lt/camera.glsl and
  * blast_geometry in lt/lt2_volumetric_blasts.comp). Returns 1 if any blast overlaps
@@ -778,9 +843,10 @@ static int blasts_screen_rect(const float camera[4][4], const int32_t rect[4],
 		}
 		rise_z = b->radius * rise_rate * powf(u, 0.82f);
 		r_fire = b->radius * (0.28f + (expand_hi - 0.28f) * powf(u, 0.34f));
-		/* Generous 1.2x + 0.25 wu margin over the shader's r_bound so plumes never clip. */
+		/* r_bound already includes the shader's outer plume (1.34*r_fire + 0.15*radius);
+		 * add a tight 4% + 0.08 wu safety margin (plus +-2px & 8px tile alignment below). */
 		r_bound = r_fire * 1.34f + 0.15f * b->radius;
-		r_vis = r_bound * 1.20f + 0.25f;
+		r_vis = r_bound * 1.04f + 0.08f;
 
 		wx = b->pos[0] - eye[0];
 		wy = b->pos[1] - eye[1];
@@ -998,16 +1064,15 @@ int xgpu_vulkan_lt2_visibility_post_async_prepare(struct xgpu_vulkan_lt2_frame *
 
 				if (!blast_half_env || blast_half_env[0] != '0')
 				{
+					struct xgpu_world_rt_blast filtered[XGPU_WORLD_RT_BLASTS];
 					int32_t blasts_rect[4], blasts_half_rect[4];
-					uint32_t count = visibility.blast_count;
-					int vis_ok = 1;
+					uint32_t count = blasts_filter_active(visibility.blasts, visibility.blast_count, filtered);
+					int vis_ok = count > 0u;
 
-					if (count > XGPU_WORLD_RT_BLASTS)
-						count = XGPU_WORLD_RT_BLASTS;
-					if (visibility.kept_camera_valid)
+					if (vis_ok && visibility.kept_camera_valid)
 						vis_ok = blasts_screen_rect(visibility.kept_camera, visibility.last_rect,
-							visibility.blasts, count, blasts_rect);
-					else
+							filtered, count, blasts_rect);
+					else if (vis_ok)
 						memcpy(blasts_rect, visibility.last_rect, sizeof(blasts_rect));
 					if (vis_ok)
 					{
@@ -1043,7 +1108,7 @@ int xgpu_vulkan_lt2_visibility_post_async_prepare(struct xgpu_vulkan_lt2_frame *
 								header[2] = half_w;
 								header[3] = half_h;
 								memcpy(packed, header, sizeof(header));
-								memcpy(packed + 16u, visibility.blasts,
+								memcpy(packed + 16u, filtered,
 									count * (uint32_t)sizeof(struct xgpu_world_rt_blast));
 								bytes = 16u + count * (uint32_t)sizeof(struct xgpu_world_rt_blast);
 								xgpu_vulkan_lt2_section_end();
@@ -1293,15 +1358,16 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 		(void)visibility_ensure_sun_buffer();
 
 	int blasts_half_async_done = 0;
+	struct xgpu_world_rt_blast blasts_filtered[XGPU_WORLD_RT_BLASTS];
+	uint32_t blasts_filtered_count = 0u;
 	if (blasts_on)
 	{
-		uint32_t count = visibility.blast_count;
-
-		if (count > XGPU_WORLD_RT_BLASTS)
-			count = XGPU_WORLD_RT_BLASTS;
-		if (visibility.kept_camera_valid)
+		blasts_filtered_count = blasts_filter_active(visibility.blasts, visibility.blast_count, blasts_filtered);
+		if (blasts_filtered_count == 0u)
+			blasts_on = 0;
+		else if (visibility.kept_camera_valid)
 		{
-			if (!blasts_screen_rect(visibility.kept_camera, rect, visibility.blasts, count, blasts_rect))
+			if (!blasts_screen_rect(visibility.kept_camera, rect, blasts_filtered, blasts_filtered_count, blasts_rect))
 				blasts_on = 0;
 		}
 		else
@@ -1312,10 +1378,7 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 		(void)visibility_ensure_blasts_buffer();
 		if (visibility.blasts_buffer)
 		{
-			uint32_t count = visibility.blast_count;
-
-			if (count > XGPU_WORLD_RT_BLASTS)
-				count = XGPU_WORLD_RT_BLASTS;
+			uint32_t count = blasts_filtered_count;
 			if (blasts_half_ready)
 			{
 				blasts_half_rect[0] = (blasts_rect[0] - rect[0]) / 2;
@@ -1357,7 +1420,7 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 				header[2] = blasts_half_ready ? weather_half_w : 0u;
 				header[3] = blasts_half_ready ? weather_half_h : 0u;
 				memcpy(packed, header, sizeof(header));
-				memcpy(packed + 16u, visibility.blasts, count * (uint32_t)sizeof(struct xgpu_world_rt_blast));
+				memcpy(packed + 16u, blasts_filtered, count * (uint32_t)sizeof(struct xgpu_world_rt_blast));
 				bytes = 16u + count * (uint32_t)sizeof(struct xgpu_world_rt_blast);
 				xgpu_vulkan_buffer_write(visibility.blasts_buffer, 0, packed, bytes, 1);
 			}

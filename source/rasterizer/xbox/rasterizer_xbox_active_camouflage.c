@@ -540,6 +540,12 @@ void rasterizer_active_camouflage_draw(
 				viewmodel_near_clip_distance(),
 				rasterizer_globals.first_person_weapon_far_clip_distance);
 		}
+		/* port: tag the active-camo draw stream with the object's datum handle so the
+		PT host can draw its canonical posed refined RT skinned mesh instead of Halo's
+		unrefined D3D8 vertex buffer. */
+		halo_camo_object_key(
+			(!TEST_FLAG(group->geometry_flags, _rasterizer_geometry_first_person_bit) &&
+				group->object_index != NONE) ? (unsigned long)group->object_index : 0UL);
 
 		if (group->effect.intensity==1.0f)
 		{
@@ -921,6 +927,7 @@ void rasterizer_active_camouflage_draw(
 		rasterizer_set_pixel_shader(&pixel_shader);
 
 		rasterizer_transparent_geometry_group_draw__internal(group, FALSE);
+		halo_camo_object_key(0UL);
 
 		if (TEST_FLAG(group->geometry_flags, _rasterizer_geometry_first_person_bit))
 		{

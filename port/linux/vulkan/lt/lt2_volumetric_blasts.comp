@@ -49,9 +49,30 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #define BLAST_KIND_VEHICLE  5u
 #define BLAST_KIND_FRAG     6u
 
-shared uint  s_tile_blasts[LT2_BLASTS_MAX];
-shared float s_tile_dists[LT2_BLASTS_MAX];
-shared uint  s_tile_count;
+struct TileBlastPrecomp
+{
+    vec4 center_rfire;   // xyz = center, w = r_fire
+    vec4 age_u_ext_invr; // x = age, y = u, z = ext_world, w = inv_r_fire
+    vec4 smoke_emit;     // rgb = smoke_albedo, w = emit_gain
+    vec4 core_en;        // rgb = core_color, w = core_energy
+    vec4 params0;        // x = boil_amp, y = uvw_scale, z = proc_freq, w = shadow_ext
+    vec4 params1;        // x = flash, y = fire_cool, z = life_env, w = z_scale
+    vec4 params2;        // x = cap_k, y = soft_depth_w, z = uintBitsToFloat(kind), w = has_sun ? 1.0 : 0.0
+    vec4 seed_v;         // xyz = seed_off, w = 0.0
+    vec4 sun_dir_v;      // xyz = sun_dir
+    vec4 sun_col_v;      // rgb = sun_col
+    vec4 sky_top_v;      // rgb = sky_top
+    vec4 sky_bot_v;      // rgb = sky_bot
+    vec4 dyn_lit_v;      // rgb = dyn_lit
+};
+
+shared uint             s_tile_blasts[LT2_BLASTS_MAX];
+shared float            s_tile_dists[LT2_BLASTS_MAX];
+shared uint             s_tile_count;
+shared uint             s_tile_max_t_u;
+shared vec4             s_tile_dir_tan; // xyz = tile_dir, w = tan_tile
+shared float            s_tile_sec;
+shared TileBlastPrecomp s_tb[LT2_BLASTS_MAX];
 
 struct BlastRecord
 {
@@ -477,56 +498,21 @@ void blast_scene_lighting(vec3 center,
         dyn_lit = vec3(0.0);
 }
 
-// Reject non-explosive vertical beam-emitter AOE damage columns (e.g. a30 Forerunner
-// beam emitter's `beam hit` damage_effect, which spawns a rapid vertical stack of
-// identical BLAST_KIND_FIRE records climbing +Z at the same (x, y) with identical
-// radius & duration). Real explosions never form a vertically aligned rising column
-// of identical-parameter fire blasts sharing (x, y).
-bool blast_is_beam_column(uint self_idx, BlastRecord b, uint blast_count)
-{
-    if (b.kind != BLAST_KIND_FIRE || blast_count < 2u)
-        return false;
-    uint col_matches = 0u;
-    for (uint j = 0u; j < blast_count; ++j)
-    {
-        if (j == self_idx)
-            continue;
-        BlastRecord o = blast_load(j);
-        if (o.kind != BLAST_KIND_FIRE || !(o.duration > 1.0e-3) || o.age < 0.0 || o.age >= o.duration)
-            continue;
-        if (abs(o.radius - b.radius) > 0.015 || abs(o.duration - b.duration) > 0.015)
-            continue;
-        vec2 dxy = o.pos.xy - b.pos.xy;
-        if (dot(dxy, dxy) > 0.65 * 0.65)
-            continue;
-        float dz = o.pos.z - b.pos.z;
-        if (abs(dz) > 1.0)
-        {
-            col_matches++;
-            float da = b.age - o.age;
-            if (abs(da) > 0.01 && dz * da > 0.0 && abs(dz) > 4.0 * abs(da))
-                return true;
-        }
-    }
-    return col_matches >= 2u;
-}
-
 void main()
 {
     ivec2 group_origin = own.dispatch_rect.xy + ivec2(gl_WorkGroupID.xy) * 8;
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + own.dispatch_rect.xy;
     uint tid = gl_LocalInvocationIndex;
-
-    // =========================================================================
-    // STAGE 0: Fast Workgroup Frustum Tile-Culling (~20 instructions for empty tiles)
-    // =========================================================================
-    if (tid == 0u)
-        s_tile_count = 0u;
-    barrier();
 
     uint blast_count = min(lt2_buffers[LT2_BUFFER_FRAME].words[0], LT2_BLASTS_MAX);
     bool half_res = (lt2_buffers[LT2_BUFFER_FRAME].words[1] & 2u) != 0u;
+    bool in_bounds = pixel.x < own.dispatch_rect.z && pixel.y < own.dispatch_rect.w;
     if (blast_count == 0u)
+    {
+        if (half_res && in_bounds)
+            imageStore(lt2_float_out[LT2_BLAST_HALF], pixel, vec4(0.0, 0.0, 0.0, 1.0));
         return;
+    }
 
     vec2 vp_size = half_res
         ? vec2(max(lt2_buffers[LT2_BUFFER_FRAME].words[2], 1u), max(lt2_buffers[LT2_BUFFER_FRAME].words[3], 1u))
@@ -534,11 +520,63 @@ void main()
     ivec2 vp_origin = half_res ? ivec2(0) : own.corners.xy;
     vec3 cam_pos = pass.camera[0].xyz;
 
+    // =========================================================================
+    // STAGE 0A: Per-Pixel Scene Depth + Tile Max-Depth & Frustum Cone Setup
+    // =========================================================================
+    vec2 uv = (vec2(pixel - vp_origin) + 0.5) / vp_size;
+    float t_surf = 0.0;
+    if (in_bounds)
+    {
+        ivec2 in_min = own.inputs_rect.xy;
+        ivec2 in_max = max(own.inputs_rect.zw - 1, in_min);
+        vec2 in_size = vec2(max(own.inputs_rect.zw - own.inputs_rect.xy, ivec2(1)));
+        ivec2 in_px = clamp(ivec2(vec2(in_min) + uv * in_size), in_min, in_max);
+        uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, in_px);
+        bool has_surface = words.z != 0u;
+        bool is_fp = has_surface && lt2_first_person(words.w);
+        t_surf = has_surface ? (is_fp ? 0.28 : uintBitsToFloat(words.z)) : 1.0e6;
+        if (isnan(t_surf) || isinf(t_surf) || !(t_surf > 0.0))
+            t_surf = 1.0e6;
+        t_surf = min(t_surf, 1.0e6);
+    }
+
+    if (tid == 0u)
+    {
+        s_tile_count = 0u;
+        s_tile_max_t_u = 0u;
+
+        // Compute conservative 8x8 tile frustum cone ONCE per workgroup (+1px apron margin).
+        vec2 uv00 = (vec2(group_origin - vp_origin) - 1.0) / vp_size;
+        vec2 uv10 = (vec2(group_origin - vp_origin) + vec2(9.0, -1.0)) / vp_size;
+        vec2 uv01 = (vec2(group_origin - vp_origin) + vec2(-1.0, 9.0)) / vp_size;
+        vec2 uv11 = (vec2(group_origin - vp_origin) + vec2(9.0, 9.0)) / vp_size;
+
+        vec3 r00 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv00 * 2.0 - 1.0, 1.0));
+        vec3 r10 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv10 * 2.0 - 1.0, 1.0));
+        vec3 r01 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv01 * 2.0 - 1.0, 1.0));
+        vec3 r11 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv11 * 2.0 - 1.0, 1.0));
+
+        vec3 tile_dir = normalize(r00 + r10 + r01 + r11);
+        float cos_tile = max(min(min(dot(tile_dir, r00), dot(tile_dir, r10)),
+                                 min(dot(tile_dir, r01), dot(tile_dir, r11))), 0.05);
+        float tan_tile = sqrt(max(1.0 - cos_tile * cos_tile, 0.0)) / cos_tile + 0.015;
+        s_tile_dir_tan = vec4(tile_dir, tan_tile);
+        s_tile_sec = 1.0 / cos_tile;
+    }
+    barrier();
+
+    // Positive IEEE-754 floats preserve order under unsigned atomicMax -> exact tile max-depth.
+    if (in_bounds)
+        atomicMax(s_tile_max_t_u, floatBitsToUint(t_surf));
+    barrier();
+
+    // =========================================================================
+    // STAGE 0B: Workgroup Frustum + Max-Depth Occlusion Tile Culling
+    // =========================================================================
     if (tid < blast_count)
     {
         BlastRecord b = blast_load(tid);
-        if (b.duration > 1.0e-3 && b.age >= 0.0 && b.age < b.duration && b.radius > 1.0e-3 &&
-            !blast_is_beam_column(tid, b, blast_count))
+        if (b.duration > 1.0e-3 && b.age >= 0.0 && b.age < b.duration && b.radius > 1.0e-3)
         {
             float u = clamp(b.age / b.duration, 0.0, 1.0);
             float rise_z, r_fire;
@@ -548,28 +586,16 @@ void main()
             float r_plume = r_fire * 1.34;
             float r_bound = r_plume + 0.15 * b.radius;
 
-            // Conservative bounding cone of this 8x8 pixel tile (+1px apron margin).
-            vec2 uv00 = (vec2(group_origin - vp_origin) - 1.0) / vp_size;
-            vec2 uv10 = (vec2(group_origin - vp_origin) + vec2(9.0, -1.0)) / vp_size;
-            vec2 uv01 = (vec2(group_origin - vp_origin) + vec2(-1.0, 9.0)) / vp_size;
-            vec2 uv11 = (vec2(group_origin - vp_origin) + vec2(9.0, 9.0)) / vp_size;
-
-            vec3 r00 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv00 * 2.0 - 1.0, 1.0));
-            vec3 r10 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv10 * 2.0 - 1.0, 1.0));
-            vec3 r01 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv01 * 2.0 - 1.0, 1.0));
-            vec3 r11 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv11 * 2.0 - 1.0, 1.0));
-
-            vec3 tile_dir = normalize(r00 + r10 + r01 + r11);
-            float cos_tile = max(min(min(dot(tile_dir, r00), dot(tile_dir, r10)),
-                                     min(dot(tile_dir, r01), dot(tile_dir, r11))), 0.05);
-            float tan_tile = sqrt(max(1.0 - cos_tile * cos_tile, 0.0)) / cos_tile + 0.015;
-            float sec_tile = 1.0 / cos_tile;
+            vec3 tile_dir = s_tile_dir_tan.xyz;
+            float tan_tile = s_tile_dir_tan.w;
+            float sec_tile = s_tile_sec;
+            float tile_max_t = uintBitsToFloat(s_tile_max_t_u);
 
             vec3 to_c = center - cam_pos;
             float dist2 = dot(to_c, to_c);
             float proj = dot(to_c, tile_dir);
             bool hit = dist2 <= r_bound * r_bound;
-            if (!hit && proj + r_bound > 0.0)
+            if (!hit && proj + r_bound > 0.0 && proj - r_bound <= tile_max_t)
             {
                 float perp2 = max(dist2 - proj * proj, 0.0);
                 float max_r = max(proj, 0.0) * tan_tile + r_bound * sec_tile;
@@ -589,10 +615,9 @@ void main()
     barrier();
 
     uint tile_n = min(s_tile_count, LT2_BLASTS_MAX);
-    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + own.dispatch_rect.xy;
     if (tile_n == 0u)
     {
-        if (half_res && pixel.x < own.dispatch_rect.z && pixel.y < own.dispatch_rect.w)
+        if (half_res && in_bounds)
             imageStore(lt2_float_out[LT2_BLAST_HALF], pixel, vec4(0.0, 0.0, 0.0, 1.0));
         return;
     }
@@ -615,32 +640,74 @@ void main()
             s_tile_dists[j + 1]  = key_d;
         }
     }
-
     barrier();
 
     // =========================================================================
-    // STAGE 1: Camera Ray, Exact Scene Depth & Spatiotemporal Blue-Noise Jitter
+    // STAGE 0C: Hoist Per-Blast Geometry, Material & Scene Lighting to LDS
+    // (Executed 1x per surviving blast per 8x8 tile instead of 64x per tile!)
     // =========================================================================
-    if (pixel.x >= own.dispatch_rect.z || pixel.y >= own.dispatch_rect.w)
+    if (tid < tile_n)
+    {
+        BlastRecord b = blast_load(s_tile_blasts[tid]);
+        float u = clamp(b.age / max(b.duration, 1.0e-3), 0.0, 1.0);
+        float rise_z, r_fire;
+        blast_geometry(b, u, rise_z, r_fire);
+
+        vec3 smoke_albedo, core_color;
+        float emit_gain, extinction_scale, cool_exp, boil_amp, uvw_scale, proc_freq;
+        blast_material_props(b.kind, smoke_albedo, core_color,
+            emit_gain, extinction_scale, cool_exp, boil_amp, uvw_scale, proc_freq);
+
+        vec3 center = b.pos + vec3(0.0, 0.0, rise_z);
+        vec3 sun_dir, sun_col, sky_top, sky_bot, dyn_lit;
+        blast_scene_lighting(center, sun_dir, sun_col, sky_top, sky_bot, dyn_lit);
+        bool has_sun = (sun_col.r + sun_col.g + sun_col.b) > 1.0e-4;
+
+        bool is_frag = (b.kind == BLAST_KIND_FRAG);
+        float flash = is_frag ? exp(-u * 20.0) : exp(-u * 10.5);
+        float fire_cool = pow(max(1.0 - u, 1.0e-5), cool_exp);
+        float frag_fade = smoothstep(1.0, 0.38, u);
+        float life_env = smoothstep(0.0, is_frag ? 0.025 : 0.03, u) *
+            (is_frag ? (frag_fade * frag_fade) : smoothstep(1.0, 0.62, u));
+        bool is_he = (b.kind == BLAST_KIND_FIRE || b.kind == BLAST_KIND_VEHICLE || is_frag);
+        float plume_stretch = is_frag ? 0.28 : (is_he ? 0.34 : 0.16);
+        float z_scale = 1.0 / (1.0 + plume_stretch * u);
+        float cap_k = is_he ? (0.20 * u) : 0.0;
+
+        float ext_world = extinction_scale / pow(max(r_fire, 0.35), 0.55);
+        float shadow_ext = ext_world * r_fire * life_env;
+        float inv_r_fire = 1.0 / max(r_fire, 1.0e-3);
+        float soft_depth_w = clamp(0.14 * r_fire, 0.08, 0.45);
+        float core_energy = is_frag ? (0.65 * fire_cool + 4.8 * flash) : (1.75 * fire_cool + 4.0 * flash);
+        vec3 seed_off = vec3(
+            fract(float(b.seed & 0xFFFFu) * 0.01317),
+            fract(float((b.seed >> 8u) & 0xFFFFu) * 0.01731),
+            fract(float((b.seed >> 16u) & 0xFFFFu) * 0.02113));
+
+        s_tb[tid].center_rfire   = vec4(center, r_fire);
+        s_tb[tid].age_u_ext_invr = vec4(b.age, u, ext_world, inv_r_fire);
+        s_tb[tid].smoke_emit     = vec4(smoke_albedo, emit_gain);
+        s_tb[tid].core_en        = vec4(core_color, core_energy);
+        s_tb[tid].params0        = vec4(boil_amp, uvw_scale, proc_freq, shadow_ext);
+        s_tb[tid].params1        = vec4(flash, fire_cool, life_env, z_scale);
+        s_tb[tid].params2        = vec4(cap_k, soft_depth_w, uintBitsToFloat(b.kind), has_sun ? 1.0 : 0.0);
+        s_tb[tid].seed_v         = vec4(seed_off, 0.0);
+        s_tb[tid].sun_dir_v      = vec4(sun_dir, 0.0);
+        s_tb[tid].sun_col_v      = vec4(sun_col, 0.0);
+        s_tb[tid].sky_top_v      = vec4(sky_top, 0.0);
+        s_tb[tid].sky_bot_v      = vec4(sky_bot, 0.0);
+        s_tb[tid].dyn_lit_v      = vec4(dyn_lit, 0.0);
+    }
+    barrier();
+
+    // =========================================================================
+    // STAGE 1: Camera Ray & Spatiotemporal Blue-Noise Jitter
+    // =========================================================================
+    if (!in_bounds)
         return;
 
-    vec2 uv = (vec2(pixel - vp_origin) + 0.5) / vp_size;
     vec2 screen = uv * 2.0 - 1.0;
-
     vec3 ray_dir = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen, 1.0));
-
-    // Exact scene surface distance from LT2_IMAGE_FULL_INPUTS.
-    ivec2 in_min = own.inputs_rect.xy;
-    ivec2 in_max = max(own.inputs_rect.zw - 1, in_min);
-    vec2 in_size = vec2(max(own.inputs_rect.zw - own.inputs_rect.xy, ivec2(1)));
-    ivec2 in_px = clamp(ivec2(vec2(in_min) + uv * in_size), in_min, in_max);
-    uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, in_px);
-    bool has_surface = words.z != 0u;
-    bool is_fp = has_surface && lt2_first_person(words.w);
-    float t_surf = has_surface ? (is_fp ? 0.28 : uintBitsToFloat(words.z)) : 1.0e6;
-    if (isnan(t_surf) || isinf(t_surf) || !(t_surf > 0.0))
-        t_surf = 1.0e6;
-    t_surf = min(t_surf, 1.0e6);
 
     bool has_atlas = textureSize(lt2_float[LT2_IMAGE_SKY_CLOUD_NOISE], 0).x >= 512;
     bool has_blue  = textureSize(lt2_float[LT2_IMAGE_BLUE_NOISE], 0).x >= 64;
@@ -664,20 +731,17 @@ void main()
     // =========================================================================
     for (uint bi = 0u; bi < tile_n; ++bi)
     {
-        if (T <= 0.015)
+        if (T <= 0.025)
             break;
 
-        BlastRecord b = blast_load(s_tile_blasts[bi]);
-        float u = clamp(b.age / max(b.duration, 1.0e-3), 0.0, 1.0);
-        float rise_z, r_fire;
-        blast_geometry(b, u, rise_z, r_fire);
+        vec4 cr = s_tb[bi].center_rfire;
+        vec4 p1 = s_tb[bi].params1;
+        float life_env = p1.z;
+        if (life_env <= 1.0e-3)
+            continue;
 
-        vec3 smoke_albedo, core_color;
-        float emit_gain, extinction_scale, cool_exp, boil_amp, uvw_scale, proc_freq;
-        blast_material_props(b.kind, smoke_albedo, core_color,
-            emit_gain, extinction_scale, cool_exp, boil_amp, uvw_scale, proc_freq);
-
-        vec3 center = b.pos + vec3(0.0, 0.0, rise_z);
+        vec3 center = cr.xyz;
+        float r_fire = cr.w;
         float r_outer = r_fire * 1.34;
         vec3 oc = cam_pos - center;
         float b_dot = dot(oc, ray_dir);
@@ -692,44 +756,51 @@ void main()
 
             if (t1 > t0)
             {
-                // Per-blast lighting & phase function (evaluated once per ray per blast).
-                vec3 sun_dir, sun_col, sky_top, sky_bot, dyn_lit;
-                blast_scene_lighting(center, sun_dir, sun_col, sky_top, sky_bot, dyn_lit);
-                bool has_sun = (sun_col.r + sun_col.g + sun_col.b) > 1.0e-4;
+                vec4 auei = s_tb[bi].age_u_ext_invr;
+                vec4 se = s_tb[bi].smoke_emit;
+                vec4 ce = s_tb[bi].core_en;
+                vec4 p0 = s_tb[bi].params0;
+                vec4 p2 = s_tb[bi].params2;
+
+                float b_age = auei.x;
+                float u = auei.y;
+                float ext_world = auei.z;
+                float inv_r_fire = auei.w;
+                vec3 smoke_albedo = se.rgb;
+                float emit_gain = se.w;
+                vec3 core_color = ce.rgb;
+                float core_energy = ce.w;
+                float boil_amp = p0.x;
+                float uvw_scale = p0.y;
+                float proc_freq = p0.z;
+                float shadow_ext = p0.w;
+                float flash = p1.x;
+                float fire_cool = p1.y;
+                float z_scale = p1.w;
+                float cap_k = p2.x;
+                float soft_depth_w = p2.y;
+                uint b_kind = floatBitsToUint(p2.z);
+                bool has_sun = p2.w > 0.5;
+                bool is_frag = (b_kind == BLAST_KIND_FRAG);
+                vec3 seed_off = s_tb[bi].seed_v.xyz;
+                vec3 sun_dir = s_tb[bi].sun_dir_v.xyz;
+                vec3 sun_col = s_tb[bi].sun_col_v.rgb;
+                vec3 sky_top = s_tb[bi].sky_top_v.rgb;
+                vec3 sky_bot = s_tb[bi].sky_bot_v.rgb;
+                vec3 dyn_lit = s_tb[bi].dyn_lit_v.rgb;
+
                 float cos_sun = dot(ray_dir, sun_dir);
                 // Dual-lobe Henyey-Greenstein: forward silver-lining + backlit billowing lobes
                 float phase_sun = min(mix(blast_hg(cos_sun, 0.54), blast_hg(cos_sun, -0.28), 0.38), 3.6);
 
-                bool is_frag = (b.kind == BLAST_KIND_FRAG);
-                float flash = is_frag ? exp(-u * 20.0) : exp(-u * 10.5);
-                float fire_cool = pow(max(1.0 - u, 1.0e-5), cool_exp);
-                float frag_fade = smoothstep(1.0, 0.38, u);
-                float life_env = smoothstep(0.0, is_frag ? 0.025 : 0.03, u) *
-                    (is_frag ? (frag_fade * frag_fade) : smoothstep(1.0, 0.62, u));
-                bool is_he = (b.kind == BLAST_KIND_FIRE || b.kind == BLAST_KIND_VEHICLE || is_frag);
-                float plume_stretch = is_frag ? 0.28 : (is_he ? 0.34 : 0.16);
-                float z_scale = 1.0 / (1.0 + plume_stretch * u);
-                // Mushroom cap widening at top, tapered rising stem below for HE/vehicle blasts
-                float cap_k = is_he ? (0.20 * u) : 0.0;
-
-                // Radius-normalized extinction so small grenades & massive tank blasts share
-                // consistent optical opacity and volumetric self-shadow depth.
-                float ext_world = extinction_scale / pow(max(r_fire, 0.35), 0.55);
-                float shadow_ext = ext_world * r_fire * life_env;
-
-                vec3 seed_off = vec3(
-                    fract(float(b.seed & 0xFFFFu) * 0.01317),
-                    fract(float((b.seed >> 8u) & 0xFFFFu) * 0.01731),
-                    fract(float((b.seed >> 16u) & 0xFFFFu) * 0.02113));
-
-                // Adaptive step count proportional to chord length through sphere (10..20 steps).
+                // Adaptive step count: crisp 8..16 steps for primary blasts, tight 7..12 steps
+                // when >=3 blasts stack in combat so multi-explosion 1% lows stay flat.
                 float chord = t1 - t0;
                 float chord_norm = clamp(chord / max(2.68 * r_fire, 1.0e-3), 0.0, 1.0);
-                int steps = int(mix(10.0, 20.0, chord_norm) + 0.5);
+                float min_steps = (tile_n <= 2u && bi == 0u) ? 8.0 : 7.0;
+                float max_steps = (tile_n <= 2u && bi == 0u) ? 16.0 : 12.0;
+                int steps = int(mix(min_steps, max_steps, chord_norm) + 0.5);
                 float dt = chord / float(steps);
-                float inv_r_fire = 1.0 / max(r_fire, 1.0e-3);
-                float soft_depth_w = clamp(0.14 * r_fire, 0.08, 0.45);
-                float core_energy = is_frag ? (0.65 * fire_cool + 4.8 * flash) : (1.75 * fire_cool + 4.0 * flash);
 
                 for (int s = 0; s < steps; ++s)
                 {
@@ -744,7 +815,7 @@ void main()
                     float r_norm = length(rel);
 
                     // Convective toroidal advection (rising core + rolling outward flank eddies)
-                    vec3 conv = blast_convection(rel, b.age, u);
+                    vec3 conv = blast_convection(rel, b_age, u);
 
                     // ---- Tap 1: Macro Cauliflower Billows + Free 3D Curl Warp ----
                     float macro_lobe, mid_billow, fine_tuft;
@@ -778,10 +849,10 @@ void main()
                         if (r_coarse > 1.06)
                             continue;
 
-                        vec3 p1 = BLAST_ROT * ((rel + conv * 0.62) * (proc_freq * 2.35))
+                        vec3 p1_n = BLAST_ROT * ((rel + conv * 0.62) * (proc_freq * 2.35))
                                 + vec3(b0 - 0.5, b1 - 0.5, (b0 - b1) * 0.7) * 0.95 + seed_off.yzx * 23.0;
-                        mid_billow = blast_billow_proc(p1);
-                        fine_tuft  = blast_billow_proc(BLAST_ROT * p1 * 2.08 + vec3(3.7, 13.1, 6.4));
+                        mid_billow = blast_billow_proc(p1_n);
+                        fine_tuft  = blast_billow_proc(BLAST_ROT * p1_n * 2.08 + vec3(3.7, 13.1, 6.4));
                     }
 
                     // ---- Sculpted Pyroclastic Density with Sharp Rim Erosion ----
@@ -819,16 +890,16 @@ void main()
                            + flash * (1.40 - 0.52 * r_norm));
                     float temp = clamp(heat_raw, 0.0, 1.65);
 
-                    vec3 emit = blast_emission_color(b.kind, temp) * (emit_gain * (1.0 + (is_frag ? 2.25 : 1.65) * flash));
+                    vec3 emit = blast_emission_color(b_kind, temp) * (emit_gain * (1.0 + (is_frag ? 2.25 : 1.65) * flash));
 
                     // ---- Volumetric Self-Shadowing: Sun + Internal Fire Core ----
                     vec3 sun_lit = vec3(0.0);
                     if (has_sun)
                     {
-                        float d_sun1 = blast_density_coarse(rel_raw + sun_dir * 0.24, z_scale, cap_k, u, b.age,
+                        float d_sun1 = blast_density_coarse(rel_raw + sun_dir * 0.24, z_scale, cap_k, u, b_age,
                             boil_amp, uvw_scale, proc_freq, seed_off, has_atlas);
-                        float d_sun2 = (d_sun1 > 0.02)
-                            ? blast_density_coarse(rel_raw + sun_dir * 0.62, z_scale, cap_k, u, b.age,
+                        float d_sun2 = (d_sun1 > 0.04 && d_sun1 * shadow_ext < 2.2)
+                            ? blast_density_coarse(rel_raw + sun_dir * 0.62, z_scale, cap_k, u, b_age,
                                 boil_amp, uvw_scale, proc_freq, seed_off, has_atlas)
                             : 0.0;
                         float tau_sun = (d_sun1 * 0.26 + d_sun2 * 0.54) * shadow_ext;
@@ -845,7 +916,7 @@ void main()
                     vec3 core_lit = vec3(0.0);
                     if (core_energy > 0.02)
                     {
-                        float d_core = blast_density_coarse(rel_raw * 0.50, z_scale, cap_k, u, b.age,
+                        float d_core = blast_density_coarse(rel_raw * 0.50, z_scale, cap_k, u, b_age,
                             boil_amp, uvw_scale, proc_freq, seed_off, has_atlas);
                         float tau_core = (0.32 * density_raw + 0.68 * d_core) * r_norm * shadow_ext * 0.62;
                         float core_trans = max(exp(-tau_core), 0.15 * exp(-tau_core * 0.24));
@@ -870,7 +941,7 @@ void main()
 
                     accum_rgb += T * step_rad;
                     T *= step_T;
-                    if (T < 0.015)
+                    if (T < 0.025)
                         break;
                 }
             }

@@ -113,6 +113,9 @@
 #ifndef PT_MAT_SCENERY_FAMILY_CHIEF
 #define PT_MAT_SCENERY_FAMILY_CHIEF       24u
 #endif
+#ifndef PT_MAT_SCENERY_FAMILY_FP_SNIPER
+#define PT_MAT_SCENERY_FAMILY_FP_SNIPER   25u
+#endif
 
 #define SCENERY_SHADE_BUCKET_TERRAIN            0u
 #define SCENERY_SHADE_BUCKET_VEHICLES_UNSC      1u
@@ -211,6 +214,7 @@ uint scenery_primary_shade_bucket(uint fam, bool has_relief_or_rm, bool is_fp)
 #ifdef SCENERY_DISPATCH_HAS_ACTORS_FP
 #include "fp_weapon_finish.glsl"
 #include "fp_launcher_finish.glsl"
+#include "fp_sniper_finish.glsl"
 #include "actor_jackal.glsl"
 #include "actor_human.glsl"
 #include "actor_chief.glsl"
@@ -445,6 +449,26 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
         fpw_apply_frag_grenade(s.sc_prof, s.uv, s.raw_diffuse, fg_wear,
             s.face_n, grad_u, grad_v, curv_studio,
             o.diffuse, o.normal, o.roughness, o.f0, o.f90);
+        return true;
+    }
+    if (s.sc_fam == PT_MAT_SCENERY_FAMILY_FP_SNIPER)
+    {
+#ifdef SCENERY_DISPATCH_FRAGMENT
+        vec3 sn_soft_b0 = textureLod(stage0, s.uv, 2.3).rgb;
+#else
+        vec3 sn_soft_b0 = s.has_albedo
+            ? textureLod(hit_textures[nonuniformEXT(min(s.albedo_slot, HIT_TEXTURES - 1u))], s.uv, 2.3).rgb
+            : s.b0.rgb;
+#endif
+        vec4 sn_orm = s.has_orm ? s.orm : vec4(1.0, 0.49, 0.0, 0.0);
+        mat3 sn_l2w = s.has_local ? mat3(s.to_world) : mat3(1.0);
+        vec3 sn_lp = s.has_local_geo
+            ? s.local_pos
+            : (s.has_local ? scenery_dispatch_world_to_local(s.to_world, s.world_pos) : vec3(0.0));
+        fp_sniper_r9_eval(s.sc_prof, s.has_local || s.has_local_geo, sn_lp, sn_l2w,
+            s.uv, s.dux, s.duy, s.dpx, s.dpy, s.has_derivs,
+            s.b0.rgb, sn_soft_b0, sn_orm, s.face_n, s.shaded_n, s.view_dir, s.tbn_t, s.tbn_b,
+            o.diffuse, o.emission, o.normal, o.roughness, o.f0, o.f90);
         return true;
     }
     if (s.sc_fam == PT_MAT_SCENERY_FAMILY_FP_LAUNCHER)

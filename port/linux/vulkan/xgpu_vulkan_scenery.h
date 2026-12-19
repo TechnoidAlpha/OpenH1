@@ -48,6 +48,7 @@ finishes (lt/fp_weapon_finish.glsl).
 #define XGPU_SCENERY_FAMILY_BUMBLEBEE    22u
 #define XGPU_SCENERY_FAMILY_HUMAN        23u
 #define XGPU_SCENERY_FAMILY_CHIEF        24u
+#define XGPU_SCENERY_FAMILY_FP_SNIPER    25u
 
 /* Rock biome profiles (matching lt/scenery_rock.glsl) */
 #define XGPU_SCENERY_ROCK_BEACH          0u
@@ -70,6 +71,10 @@ finishes (lt/fp_weapon_finish.glsl).
 #define XGPU_SCENERY_LAUNCHER_GRIP       0u
 #define XGPU_SCENERY_LAUNCHER_BODY       1u
 #define XGPU_SCENERY_LAUNCHER_TUBES      2u
+
+/* SRS99C-S2 AM Sniper Rifle R9 profiles (matching lt/fp_sniper_finish.glsl) */
+#define XGPU_SCENERY_SNIPER_METAL        0u
+#define XGPU_SCENERY_SNIPER_GRIP         1u
 
 /* Warthog R8 profiles (matching lt/vehicle_warthog.glsl) */
 #define XGPU_SCENERY_WARTHOG_HULL           0u

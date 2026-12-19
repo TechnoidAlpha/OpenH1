@@ -23,6 +23,7 @@
 #extension GL_NV_shader_invocation_reorder : require
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_ballot : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #define LT2_RAYGEN 1
 #define WF_HAVE_FP16 1
@@ -85,7 +86,10 @@ layout(location = 0) rayPayloadEXT SerPayload payload;
 #define LT2_REFLECT_GLASS_LAYER      (LT2_IMAGE_OWN_REFLECT + 1)
 #define LT2_REFLECT_GLASS_LIGHT      (LT2_IMAGE_OWN_REFLECT + 2)
 #define LT2_REFLECT_GLASS_RATIO      (LT2_IMAGE_OWN_REFLECT + 6)
-#define LT2_MASK_REFLECTIONS_GLASS   (0x1Bu & ~LT2_PATH_MASK_PLAYER)
+// Keep LT2_GLASS_MASK (0x10u) OUT of hitObjectTraceRayNV so opaque glass reflection traversal
+// runs 100% in Ada/Blackwell RT cores with zero .rahit glass ignores; glass crossings use a
+// fast TerminateOnFirstHit|Opaque query only when wf_has_glass() is true.
+#define LT2_MASK_REFLECTIONS_GLASS   (0x0Bu & ~LT2_PATH_MASK_PLAYER)
 #define LT2_GLASS_MASK               0x10u
 #define LT2_GLASS_LAYERS             4
 #define LT2_GLASS_F0                 0.04
@@ -264,9 +268,13 @@ vec3 glass_direct_lights(vec3 p, vec3 n, vec3 view_dir, float glass_alpha, uvec2
     {
         uint row = lt2_light_row(range.x + i);
         uint flags = lt2_light_flags(row);
-        if ((flags & (LT2_LIGHT_FLAG_NO_SPECULAR | LT2_LIGHT_FLAG_STILL | LT2_LIGHT_FLAG_LIGHTMAP |
-            LT2_LIGHT_FLAG_INSTANCES | 4096u)) != 0u ||
-            ((flags & LT2_LIGHT_FLAG_GLOWING) != 0u && (flags & LT2_LIGHT_FLAG_PROJECTILE) == 0u))
+        // Only evaluate genuine non-mesh directional lamps (player flashlight & vehicle headlights)
+        // analytically on glass, with hardware shadow occlusion. Projectiles, Sentinel beams,
+        // explosions, and glowing objects are already ray-traced in 3D via the reflection ray +
+        // glass_path_glow + lt2_effects_along; shading their point-light proxies here double-counts
+        // them as unshadowed circular GGX "discoball" blobs on smooth/etched glass floors.
+        if ((flags & (LT2_LIGHT_FLAG_FLASHLIGHT | LT2_LIGHT_FLAG_HEADLIGHT)) == 0u ||
+            (flags & LT2_LIGHT_FLAG_NO_SPECULAR) != 0u)
             continue;
         Lt2Light lt = lt2_light_record(row);
         int shape = int(lt.axis.w + 0.5);
@@ -293,6 +301,9 @@ vec3 glass_direct_lights(vec3 p, vec3 n, vec3 view_dir, float glass_alpha, uvec2
         vec3 L = to_l * inv_d;
         float ndl = max(dot(n, L), 1.0e-4);
         float d = d2 * inv_d;
+        float shadow_d = max(d - max(lt.extent.x, 0.15), 0.0);
+        if (shadow_d > 0.05 && pt_media_shadow_opaque(p + n * 0.02, L, shadow_d) <= 0.0)
+            continue;
         float alpha_eff = clamp(base_alpha + max(lt.extent.x, 0.0) / (2.0 * d + 0.25), 0.048, 0.55);
         vec3 H_sum = view_dir + L;
         float h2 = dot(H_sum, H_sum);
@@ -308,8 +319,8 @@ vec3 glass_direct_lights(vec3 p, vec3 n, vec3 view_dir, float glass_alpha, uvec2
         glass_thin_shell_optics(vdh, glass_alpha, f_thin_h, t_unused_h);
         bool is_flashlight = (lm.flags & LT2_LIGHT_FLAG_FLASHLIGHT) != 0u;
         vec3 glint = e * (f_thin_h * (a2 * vis / max(den * den, 1.0e-10)));
-        sum_glint += glint * (is_flashlight ? 1.0 : 0.65);
-        sum_dust += e * (dust_albedo * (is_flashlight ? 1.0 : 0.45));
+        sum_glint += glint * (is_flashlight ? 1.0 : 0.75);
+        sum_dust += e * (dust_albedo * (is_flashlight ? 1.0 : 0.55));
     }
     if (any(isnan(sum_glint)) || any(isinf(sum_glint)))
         sum_glint = vec3(0.0);
@@ -359,8 +370,11 @@ uint glass_glow_draw(uint instance, uint material)
 vec3 glass_path_glow(vec3 origin, vec3 d, float t_max, vec2 cone, float nearest_glass)
 {
     vec3 sum = vec3(0.0);
-    if (pass.scene_at.w == 0u)
+    if (pass.scene_at.w == 0u || t_max < 0.05)
         return sum;
+    vec3 pend_em = vec3(0.0);
+    float pend_t = 0.0;
+    uint glow_hits = 0u;
     rayQueryEXT q;
     LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsNoOpaqueEXT, LT2_PATH_MASK_GLOW, origin, 0.0, d, t_max))
     {
@@ -407,10 +421,18 @@ vec3 glass_path_glow(vec3 origin, vec3 d, float t_max, vec2 cone, float nearest_
         if (any(greaterThan(emission, vec3(0.0))))
         {
             if (nearest_glass <= ct)
-                emission *= wf_transmission(origin, d, ct, cone);
-            sum += emission;
+            {
+                pend_em += emission;
+                pend_t = max(pend_t, ct);
+            }
+            else
+                sum += emission;
+            if (++glow_hits >= 8u)
+                break;
         }
     }
+    if (pend_t > 0.0)
+        sum += pend_em * wf_transmission(origin, d, pend_t, cone);
     return sum;
 }
 
@@ -797,7 +819,9 @@ void main()
     int side = is_traced ? 2 : clamp(int(own.seed.z), 1, GLASS_SER_BLOCK_MOST);
 
     ivec2 first = own.full_corners.xy + ivec2(gl_LaunchIDEXT.xy) * side;
-    if (any(greaterThanEqual(first, own.full_corners.zw)))
+    bool in_bounds = all(lessThan(first, own.full_corners.zw));
+    // Defer edge-of-rect early return in Mode A side == 1 so 2x2 quad subgroup shuffles stay converged.
+    if ((is_traced || side != 1) && !in_bounds)
         return;
     ivec2 last = min(first + side, own.full_corners.zw);
 
@@ -903,35 +927,134 @@ void main()
     }
     else
     {
-        // Mode A: Forward shader_transparent_glass layer decode (1x1 native or 2x2 block).
+        // Mode A: Forward shader_transparent_glass layer decode (1x1 native or 2x2 block)
+        // with race-free etched-glass Nyquist normal band-limiting + Toksvig roughness + grazing stabilization.
+        bool have_n_macro = false;
+        vec3 n_macro = vec3(0.0, 0.0, 1.0);
+        float frost_est = 0.0;
         if (side == 1)
         {
-            uvec4 w = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], first, 0);
-            if ((w.x | w.y | w.z) == 0u)
-            {
-                if (clear_layer && w.w != 0u)
-                    imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], first, uvec4(0u));
-                if (anchored)
-                    imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], first, vec4(0.0));
-                return;
-            }
-            if (clear_layer)
+            uvec4 w = in_bounds ? texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], first, 0) : uvec4(0u);
+            bool has_data = in_bounds && ((w.x | w.y | w.z) != 0u);
+            if (in_bounds && clear_layer && (has_data || w.w != 0u))
                 imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], first, uvec4(0u));
-            p = uintBitsToFloat(w.xyz);
-            if (any(isnan(p)) || any(isinf(p)))
+            vec3 p_self = has_data ? uintBitsToFloat(w.xyz) : vec3(0.0);
+            bool valid_self = has_data && !any(isnan(p_self)) && !any(isinf(p_self));
+            vec3 l_self = valid_self ? lt2_unfold(unpackSnorm2x16(w.w)) : vec3(0.0);
+
+            // Converged 2x2 quad subgroup shuffles (zero cross-thread image reads -> race-free with clear_layer).
+            ivec2 px_h = subgroupShuffleXor(first, 1u);
+            bool ok_h = subgroupShuffleXor(valid_self, 1u);
+            vec3 p_h = subgroupShuffleXor(p_self, 1u);
+            vec3 l_h = subgroupShuffleXor(l_self, 1u);
+
+            ivec2 px_v = subgroupShuffleXor(first, 2u);
+            bool ok_v = subgroupShuffleXor(valid_self, 2u);
+            vec3 p_v = subgroupShuffleXor(p_self, 2u);
+            vec3 l_v = subgroupShuffleXor(l_self, 2u);
+
+            ivec2 px_d = subgroupShuffleXor(first, 3u);
+            bool ok_d = subgroupShuffleXor(valid_self, 3u);
+            vec3 p_d = subgroupShuffleXor(p_self, 3u);
+            vec3 l_d = subgroupShuffleXor(l_self, 3u);
+
+            if (!in_bounds)
+                return;
+            if (!valid_self)
             {
-                if (!own_glass)
+                if (has_data ? !own_glass : anchored)
                     imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], first, vec4(0.0));
                 return;
             }
-            l = lt2_unfold(unpackSnorm2x16(w.w));
+            p = p_self;
+            l = l_self;
             quad_mask = 1u;
+
+            float self_dist = length(p - eye);
+            float tol = 0.15 * self_dist + 0.10;
+            float tol2 = tol * tol;
+            vec3 l_sum = l;
+            float n_cnt = 1.0;
+            vec3 dp_x = vec3(0.0), dp_y = vec3(0.0);
+            if (ok_h && px_h.y == first.y && abs(px_h.x - first.x) == 1)
+            {
+                vec3 d = p_h - p;
+                if (dot(d, d) <= tol2)
+                {
+                    l_sum += l_h;
+                    n_cnt += 1.0;
+                    dp_x = (px_h.x > first.x) ? d : -d;
+                }
+            }
+            if (ok_v && px_v.x == first.x && abs(px_v.y - first.y) == 1)
+            {
+                vec3 d = p_v - p;
+                if (dot(d, d) <= tol2)
+                {
+                    l_sum += l_v;
+                    n_cnt += 1.0;
+                    dp_y = (px_v.y > first.y) ? d : -d;
+                }
+            }
+            if (ok_d && abs(px_d.x - first.x) == 1 && abs(px_d.y - first.y) == 1)
+            {
+                vec3 d = p_d - p;
+                if (dot(d, d) <= tol2)
+                {
+                    l_sum += l_d;
+                    n_cnt += 1.0;
+                }
+            }
+            if (n_cnt > 1.0)
+            {
+                float l_len = length(l_sum);
+                vec3 nbr_l = l_len > 1.0e-6 ? (l_sum / l_len) : l;
+                float resultant = clamp(l_len / n_cnt, 0.0, 0.9999);
+                float spread = sqrt(max(2.0 * (1.0 - resultant), 0.0));
+                frost_est = smoothstep(0.015, 0.085, spread);
+                if (frost_est > 0.005)
+                {
+                    float toksvig = sqrt(max((1.0 - resultant) / max(resultant, 0.25), 0.0));
+                    cut_alpha = clamp(max(spread * 0.55, toksvig * 0.45) * frost_est, 0.0, 0.30);
+                    bump_alpha = clamp(cut_alpha * 0.65, 0.0, 0.18);
+                    vec3 blended = mix(l, nbr_l, 0.85 * frost_est);
+                    if (dot(blended, blended) > 1.0e-8)
+                        l = normalize(blended);
+                    float dx2 = dot(dp_x, dp_x);
+                    float dy2 = dot(dp_y, dp_y);
+                    if (dx2 > 1.0e-12 && dy2 > 1.0e-12)
+                    {
+                        vec3 n_cross = cross(dp_x * inversesqrt(dx2), dp_y * inversesqrt(dy2));
+                        float nc2 = dot(n_cross, n_cross);
+                        if (nc2 > 1.0e-4)
+                        {
+                            vec3 v_self = self_dist > 1.0e-6 ? ((p - eye) / self_dist) : vec3(0.0, 0.0, -1.0);
+                            n_macro = n_cross * inversesqrt(nc2);
+                            if (dot(n_macro, -v_self) < 0.0)
+                                n_macro = -n_macro;
+                            vec3 m_nbr = nbr_l - v_self;
+                            vec3 n_nbr = dot(m_nbr, m_nbr) > 1.0e-8 ? normalize(m_nbr) : -v_self;
+                            if (dot(n_macro, n_nbr) > 0.45)
+                            {
+                                have_n_macro = true;
+                                vec3 l_geom = reflect(v_self, n_macro);
+                                float dist_band = mix(0.28, 0.92, smoothstep(2.0, 11.0, self_dist));
+                                vec3 mix_geom = mix(l, l_geom, dist_band * frost_est);
+                                if (dot(mix_geom, mix_geom) > 1.0e-8)
+                                    l = normalize(mix_geom);
+                            }
+                        }
+                    }
+                }
+            }
         }
         else
         {
             vec3 p_sum = vec3(0.0);
             vec3 l_sum = vec3(0.0);
             vec3 p_first = vec3(0.0);
+            vec3 q_p[4] = vec3[4](vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));
+            uint coplanar_mask = 0u;
             float first_tol2 = 0.0;
             float valid_count = 0.0;
             uint dirty_mask = 0u;
@@ -960,6 +1083,11 @@ void main()
                         p_sum = p_px;
                         l_sum = l_px;
                         valid_count = 1.0;
+                        if (qi < 4u)
+                        {
+                            q_p[qi] = p_px;
+                            coplanar_mask |= (1u << qi);
+                        }
                     }
                     else
                     {
@@ -969,6 +1097,11 @@ void main()
                             p_sum += p_px;
                             l_sum += l_px;
                             valid_count += 1.0;
+                            if (qi < 4u)
+                            {
+                                q_p[qi] = p_px;
+                                coplanar_mask |= (1u << qi);
+                            }
                         }
                     }
                 }
@@ -998,16 +1131,61 @@ void main()
             l = l_len > 1.0e-6 ? (l_sum / l_len) : vec3(0.0, 0.0, 1.0);
             float resultant = clamp(l_len / valid_count, 0.0, 0.9999);
             float spread = valid_count > 1.0 ? sqrt(max(2.0 * (1.0 - resultant), 0.0)) : 0.0;
-            float frost = smoothstep(0.015, 0.10, spread);
+            frost_est = smoothstep(0.015, 0.09, spread);
             float toksvig = sqrt(max((1.0 - resultant) / max(resultant, 0.25), 0.0));
-            cut_alpha = frost > 0.005 ? clamp(max(spread * 0.55, toksvig * 0.45) * frost, 0.0, 0.30) : 0.0;
+            cut_alpha = frost_est > 0.005 ? clamp(max(spread * 0.55, toksvig * 0.45) * frost_est, 0.0, 0.30) : 0.0;
             bump_alpha = clamp(cut_alpha * 0.65, 0.0, 0.18);
+            if (frost_est > 0.005)
+            {
+                vec3 dp_x = vec3(0.0), dp_y = vec3(0.0);
+                if ((coplanar_mask & 3u) == 3u)
+                    dp_x += q_p[1] - q_p[0];
+                if ((coplanar_mask & 12u) == 12u)
+                    dp_x += q_p[3] - q_p[2];
+                if ((coplanar_mask & 5u) == 5u)
+                    dp_y += q_p[2] - q_p[0];
+                if ((coplanar_mask & 10u) == 10u)
+                    dp_y += q_p[3] - q_p[1];
+                float dx2 = dot(dp_x, dp_x);
+                float dy2 = dot(dp_y, dp_y);
+                if (dx2 > 1.0e-12 && dy2 > 1.0e-12)
+                {
+                    vec3 n_cross = cross(dp_x * inversesqrt(dx2), dp_y * inversesqrt(dy2));
+                    float nc2 = dot(n_cross, n_cross);
+                    if (nc2 > 1.0e-4)
+                    {
+                        float gd_q = length(p - eye);
+                        vec3 v_q = gd_q > 1.0e-6 ? ((p - eye) / gd_q) : vec3(0.0, 0.0, -1.0);
+                        n_macro = n_cross * inversesqrt(nc2);
+                        if (dot(n_macro, -v_q) < 0.0)
+                            n_macro = -n_macro;
+                        vec3 m_q = l - v_q;
+                        vec3 n_q = dot(m_q, m_q) > 1.0e-8 ? normalize(m_q) : -v_q;
+                        if (dot(n_macro, n_q) > 0.45)
+                        {
+                            have_n_macro = true;
+                            vec3 l_geom = reflect(v_q, n_macro);
+                            float dist_band = mix(0.32, 0.90, smoothstep(2.0, 11.0, gd_q));
+                            vec3 mix_geom = mix(l, l_geom, dist_band * frost_est);
+                            if (dot(mix_geom, mix_geom) > 1.0e-8)
+                                l = normalize(mix_geom);
+                        }
+                    }
+                }
+            }
         }
         vec3 to_p = p - eye;
         float gd = length(to_p);
         vec3 v = gd > 1.0e-6 ? (to_p / gd) : vec3(0.0, 0.0, -1.0);
         vec3 m = l - v;
         n = dot(m, m) > 1.0e-8 ? normalize(m) : -v;
+        // Stabilize grazing etched-glass bump normals so grooves never dip below the pane plane.
+        float grazing_lim = frost_est > 0.005 ? 0.06 : 0.015;
+        if (have_n_macro && dot(n, -v) < grazing_lim && dot(n_macro, -v) > dot(n, -v))
+        {
+            n = n_macro;
+            l = normalize(reflect(v, n_macro));
+        }
     }
 
     // Unified single Hardware SER reflection ray trace + SHaRC fast-path + Canonical PBR .rchit.
@@ -1026,8 +1204,18 @@ void main()
 
     bool hit = !hitObjectIsMissNV(hObj);
     float hit_t = hit ? hitObjectGetRayTMaxNV(hObj) : LT2_BAKE_REACH;
-    float nearest_glass = payload.nearest_glass;
-    vec3 h_through = nearest_glass <= hit_t ? wf_transmission(r_origin, l, hit_t, r_cone) : vec3(1.0);
+    bool do_glass = false;
+    if (wf_has_glass())
+    {
+        rayQueryEXT rq_g;
+        rayQueryInitializeEXT(rq_g, scene,
+            gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+            LT2_PATH_MASK_GLASS, r_origin, 0.0, l, hit_t);
+        rayQueryProceedEXT(rq_g);
+        do_glass = rayQueryGetIntersectionTypeEXT(rq_g, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+    }
+    float nearest_glass = do_glass ? 0.0 : uintBitsToFloat(0x7f800000u);
+    vec3 h_through = do_glass ? wf_transmission(r_origin, l, hit_t, r_cone) : vec3(1.0);
 
     bool geom_hit = false;
     bool need_ser_shade = false;
@@ -1087,37 +1275,21 @@ void main()
                 ((own.seed.w & WF_FLAG_SHARC) != 0u);
             if (is_bsp || try_sharc)
             {
-                uint corners = table.words[record] + prim * 3u;
+                // 1-word precomputed oct16 face normal (Wave 63D layout, matching lt2_pt_ser_bounce.rgen):
+                // replaces 13 scattered vertex/index/position/normal SSBO loads on every SHaRC/backface hit.
                 uint triangles = (attributes - table.words[record]) / 3u;
-                uint positions = table.words[record + 2u] + (triangles + 1u) / 2u;
-                uint i0 = table.words[corners + 0u];
-                uint i1 = table.words[corners + 1u];
-                uint i2 = table.words[corners + 2u];
-                uint w0 = positions + i0 * 3u;
-                uint w1 = positions + i1 * 3u;
-                uint w2 = positions + i2 * 3u;
-                vec3 p0 = uintBitsToFloat(uvec3(table.words[w0], table.words[w0 + 1u], table.words[w0 + 2u]));
-                vec3 p1 = uintBitsToFloat(uvec3(table.words[w1], table.words[w1 + 1u], table.words[w1 + 2u]));
-                vec3 p2 = uintBitsToFloat(uvec3(table.words[w2], table.words[w2 + 1u], table.words[w2 + 2u]));
-                if (!is_bsp)
-                {
-                    p0 = h_to_world * vec4(p0, 1.0);
-                    p1 = h_to_world * vec4(p1, 1.0);
-                    p2 = h_to_world * vec4(p2, 1.0);
-                }
-                vec3 hit_face = cross(p1 - p0, p2 - p0);
-                float f2 = dot(hit_face, hit_face);
+                uint materials = table.words[record + 2u];
+                uint face_at = materials + (triangles + 1u) / 2u + ((materials - attributes) >> 1u);
+                vec3 hit_face = lt2_unfold(unpackSnorm2x16(table.words[face_at + prim]));
                 if (is_bsp)
                 {
-                    vec3 n0 = lt2_unfold(unpackSnorm2x16(table.words[attributes + i0 * 6u + 2u]));
-                    hit_face = f2 > 0.0 ? hit_face * inversesqrt(f2) : n0;
-                    if (dot(hit_face, n0) < 0.0)
-                        hit_face = -hit_face;
                     if (dot(hit_face, l) > 0.0)
                         bsp_backface = true;
                 }
                 else
                 {
+                    hit_face = mat3(h_to_world) * hit_face;
+                    float f2 = dot(hit_face, hit_face);
                     hit_face = f2 > 0.0 ? hit_face * inversesqrt(f2) : -l;
                     if (dot(hit_face, l) > 0.0)
                         hit_face = -hit_face;
@@ -1132,8 +1304,22 @@ void main()
                     if (glass_ser_sharc_bilinear(hit_p, hit_face, eye, cached_rad, sharc_cell))
                     {
                         vec3 detail_ratio = vec3(1.0);
-                        if (is_bsp && hit_wide < 0.85 * sharc_cell && (ev_bits & 15u) == EVAL_CLASS_ENVIRONMENT)
+                        // Fetch fine/coarse texture detail ratio ONLY on smooth/crisp near BSP reflections
+                        // where the ray cone resolves sub-SHaRC-voxel detail (skips 18 SSBO + 6 texGrad on frosted/far).
+                        if (is_bsp && bump_alpha < 0.05 && hit_wide < 0.65 * sharc_cell &&
+                            (ev_bits & 15u) == EVAL_CLASS_ENVIRONMENT)
                         {
+                            uint corners = table.words[record] + prim * 3u;
+                            uint positions = materials + (triangles + 1u) / 2u;
+                            uint i0 = table.words[corners + 0u];
+                            uint i1 = table.words[corners + 1u];
+                            uint i2 = table.words[corners + 2u];
+                            uint w0 = positions + i0 * 3u;
+                            uint w1 = positions + i1 * 3u;
+                            uint w2 = positions + i2 * 3u;
+                            vec3 p0 = uintBitsToFloat(uvec3(table.words[w0], table.words[w0 + 1u], table.words[w0 + 2u]));
+                            vec3 p1 = uintBitsToFloat(uvec3(table.words[w1], table.words[w1 + 1u], table.words[w1 + 2u]));
+                            vec3 p2 = uintBitsToFloat(uvec3(table.words[w2], table.words[w2 + 1u], table.words[w2 + 2u]));
                             vec3 e1 = p1 - p0;
                             vec3 e2 = p2 - p0;
                             vec3 vp = hit_p - p0;
@@ -1219,22 +1405,21 @@ void main()
     }
     else if (hit_t > 0.25)
     {
-        // Wave 22C: Unified world-space participating media along the glass reflection ray
-        // (analytic atmospheric/planar fog + 2-tap shadowed sun shafts + equi-angular local halos).
+        // Analytic noise-free atmospheric + planar fog along the undenoised post-RR glass ray:
+        // avoids 1-tap IGN-jittered local point-light fog "discoball" halos around dynamic lights
+        // and eliminates up to 5 extra rayQueryEXT shadow rays per 4K glass pixel.
         PtMediaDesc md;
         if (pt_media_load(md))
         {
-            float media_jit = fract(52.9829189 * fract(dot(vec2(gl_LaunchIDEXT.xy) + 0.5, vec2(0.06711056, 0.00583715))));
-            vec4 media_st = pt_media_eval_segment(md, r_origin, l, hit_t,
-                PT_MEDIA_FLAG_SUN_2TAP | PT_MEDIA_FLAG_LOCAL_EQUI | PT_MEDIA_FLAG_SHADOW_LOCAL, media_jit);
+            vec4 media_st = pt_media_eval_segment(md, r_origin, l, hit_t, 0u, 0.5);
             r_behind = r_behind * media_st.a + media_st.rgb;
         }
     }
 
-    vec3 r_glow = (geom_hit && pass.scene_at.w != 0u)
-        ? glass_path_glow(r_origin, l, min(hit_t, 64.0), r_cone, nearest_glass) : vec3(0.0);
-    vec4 r_eff = pass.lane[LT2_LANE_EFFECTS].x != 0u
-        ? lt2_effects_along(r_origin, l, geom_hit ? hit_t : LT2_BAKE_REACH) : vec4(0.0, 0.0, 0.0, 1.0);
+    vec3 r_glow = (geom_hit && hit_t > 0.05 && pass.scene_at.w != 0u)
+        ? glass_path_glow(r_origin, l, min(hit_t, 48.0), r_cone, nearest_glass) : vec3(0.0);
+    vec4 r_eff = (pass.lane[LT2_LANE_EFFECTS].x != 0u && (!geom_hit || hit_t > 0.05))
+        ? lt2_effects_along(r_origin, l, min(geom_hit ? hit_t : 64.0, 48.0)) : vec4(0.0, 0.0, 0.0, 1.0);
     vec3 seen_refl = r_eff.rgb + r_eff.a * (r_behind + r_glow);
     vec3 rad = glass_clamp_rad(any(isnan(seen_refl)) || any(isinf(seen_refl)) ? r_behind : seen_refl);
 

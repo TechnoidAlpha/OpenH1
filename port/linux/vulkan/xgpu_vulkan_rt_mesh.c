@@ -607,15 +607,6 @@ static int rt_mesh_upload_refined(const struct rt_refine_upgrade *u, int replace
 
 		if (!old || (old->skinned != (u->skinned ? 1 : 0)))
 			return 0;
-		if (old->skinned)
-		{
-			/* Never replace a mesh that already has live GPU-skinned instances bound */
-			for (index = 0; index < rt.skinned_count; index++)
-			{
-				if (rt.skinned[index] && rt.skinned[index]->mesh == id)
-					return 0;
-			}
-		}
 	}
 	else if (rt.meshes[id])
 	{
@@ -850,6 +841,57 @@ static int rt_mesh_upload_refined(const struct rt_refine_upgrade *u, int replace
 	rt.meshes_serial++;
 	if (!mesh->skinned)
 		rt.pending++;
+	else if (replace_existing)
+	{
+		/* Rebind any live GPU-skinned instances referencing this mesh ID cleanly:
+		 * defer-free their old BLAS, release their old skinning output slot, and
+		 * queue an immediate re-skin + fresh BLAS build on the upgraded mesh. */
+		int rebound = 0;
+
+		for (index = 0; index < rt.skinned_count; index++)
+		{
+			struct rt_skinned *obj = rt.skinned[index];
+
+			if (!obj || obj->mesh != id)
+				continue;
+			if (obj->structure)
+				rt_garbage_add_named(&obj->own, obj->structure);
+			else if (obj->own.buffer)
+				rt_garbage_add(&obj->own, VK_NULL_HANDLE);
+			rt_live_bytes(0, obj->bytes);
+			obj->structure = VK_NULL_HANDLE;
+			memset(&obj->own, 0, sizeof(obj->own));
+			obj->address = 0;
+			obj->bytes = 0;
+			obj->update_scratch = 0;
+			obj->sizes_cached = 0;
+			if (obj->out_at != RT_NO_OUT && rt.free_out_count < RT_SKINNED)
+			{
+				rt.free_outs[rt.free_out_count].at = obj->out_at;
+				rt.free_outs[rt.free_out_count].count = obj->vertex_count;
+				rt.free_out_count++;
+			}
+			obj->out_at = RT_NO_OUT;
+			obj->vertex_count = 0;
+			obj->built = 0;
+			obj->node_count = 0;
+			obj->last_kf_generation = 0;
+			obj->last_skin_serial = 0;
+			obj->last_blas_serial = 0;
+			obj->out_buf_version[0] = 0;
+			obj->out_buf_version[1] = 0;
+			obj->needs_rebuild = 0;
+			obj->blas_due = 0;
+			obj->due = 1;
+			rebound = 1;
+		}
+		if (rebound)
+		{
+			rt.skin_due = 1;
+			rt.skin_built_serial = 0;
+			rt.instances_serial++;
+		}
+	}
 	free(attrs);
 	free(skin_words);
 	free(face_normals);
@@ -895,7 +937,12 @@ void rt_mesh_refine_apply_pending(void)
 			break;
 		for (k = 0; k < count; k++)
 		{
-			(void)rt_mesh_upload_refined(&upgrades[k], 1);
+			if (!rt_mesh_upload_refined(&upgrades[k], 1))
+			{
+				host_logf(HOST_LOG_WARN, "vulkan: rt_mesh_refine: failed to upload pending %s mesh %u (%u -> %u tris, %s)",
+					upgrades[k].recipe_name ? upgrades[k].recipe_name : "mesh", upgrades[k].mesh_id,
+					upgrades[k].old_tris, upgrades[k].new_tris, upgrades[k].skinned ? "skinned" : "rigid");
+			}
 			rt_refine_upgrade_free(&upgrades[k]);
 		}
 		batches++;

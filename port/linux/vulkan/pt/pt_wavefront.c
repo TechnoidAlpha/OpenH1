@@ -765,17 +765,10 @@ int pt_wf_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], i
 	}
 	if (fuse_rr_guides)
 		wf.read[1] |= 16; /* LT2_READ_PT_RR */
-	if (use_quad_di && !rr && lt2_pt.compose_into && xgpu_vulkan_image_storage(lt2_pt.compose_into) &&
-		frame->scale == 1)
-	{
-		const struct xgpu_vulkan_image_description *cd = xgpu_vulkan_image_description(lt2_pt.compose_into);
-
-		if (cd && cd->width == frame->full_width && cd->height == frame->full_height)
-		{
-			wf.read[1] |= (int32_t)PT_READ_FLAG_INTERLEAVED;
-			lt2_pt.wf_interleaved_this_frame = 1;
-		}
-	}
+	/* PT_IMG_LIGHT_NOW always uses the canonical contiguous layout:
+	 * [0..W-1] diffuse irradiance and [W..2*W-1] specular radiance.
+	 * Never emit PT_READ_FLAG_INTERLEAVED (pt_denoise, compose_pt.frag,
+	 * lt2_light_read.glsl, and xgpu_spirv.c:rt_bounce_add all read contiguous coords). */
 	di.use_half_mat = use_half_resolve && di.use_fused_decoupled_di && pt_wf_half_mat_ready();
 	{
 		int use_ser_inline_raygen = layout.use_ser && rr && use_fused_resolve &&

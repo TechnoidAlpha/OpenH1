@@ -411,7 +411,7 @@ void xgpu_vulkan_lt2_reflect_draw(struct xgpu_vulkan_lt2_frame *frame)
 
 static int lt2_reflect_has_glass_direct_lights(const struct xgpu_vulkan_lt2_frame *frame)
 {
-	int window, listed = 0, lamp_count = 0, i;
+	int window, listed = 0, i;
 	const struct xgpu_stream_lt_light *list;
 
 	if (!frame || !frame->common || frame->common->lane[LT2_LANE_LIGHTS][1] == 0u)
@@ -419,9 +419,11 @@ static int lt2_reflect_has_glass_direct_lights(const struct xgpu_vulkan_lt2_fram
 	window = xgpu_vulkan_lt_lights_window();
 	if (window < 0)
 		return 1;
-	(void)xgpu_vulkan_lt_object_lamps(window, &lamp_count);
-	if (lamp_count > 0)
-		return 1;
+	/* Only genuine non-mesh directional lamps (player flashlight & vehicle headlights) need
+	 * analytic direct glints on smooth/etched glass. Static fixtures, glowing object emitters
+	 * (LT2_LIGHT_FLAG_INSTANCES), projectiles, and combat beams are already ray-traced in 3D
+	 * by the glass reflection ray + glass_path_glow + lt2_effects_along; evaluating point-light
+	 * proxies analytically double-counts them as unshadowed circular GGX blobs ("discoballs"). */
 	list = xgpu_vulkan_lt_lights(window, &listed, NULL);
 	if (list)
 	{
@@ -429,53 +431,13 @@ static int lt2_reflect_has_glass_direct_lights(const struct xgpu_vulkan_lt2_fram
 		{
 			const struct xgpu_stream_lt_light *r = &list[i];
 
-			if (r->kind != XGPU_LT_LIGHT_POINT && r->kind != XGPU_LT_LIGHT_SPOT &&
-				r->kind != XGPU_LT_LIGHT_PANEL)
-				continue;
-			if (!(r->power[0] > 0.0f || r->power[1] > 0.0f || r->power[2] > 0.0f))
+			if ((r->flags & (XGPU_LT_LIGHT_FLASHLIGHT | XGPU_LT_LIGHT_HEADLIGHT)) == 0u)
 				continue;
 			if ((r->flags & XGPU_LT_LIGHT_NO_SPECULAR) != 0u)
 				continue;
-			if ((r->id[1] >> 24) == XGPU_LT_LIGHT_SOURCE_FIXTURE ||
-				(r->flags & XGPU_LT_LIGHT_BAKED) != 0u)
-				continue;
-			if ((r->flags & XGPU_LT_LIGHT_GLOWING_EMITTER) != 0u &&
-				(r->flags & XGPU_LT_LIGHT_PROJECTILE) == 0u)
-				continue;
-			if (!(r->flags & XGPU_LT_LIGHT_UNSTABLE_ID) && xgpu_vulkan_lt_light_still(window, i))
+			if (!(r->power[0] > 0.0f || r->power[1] > 0.0f || r->power[2] > 0.0f))
 				continue;
 			return 1;
-		}
-	}
-	if (frame->block)
-	{
-		int row;
-
-		for (row = 0; row < XGPU_DYNAMIC_LIGHTS_MAXIMUM; row++)
-		{
-			const float *pos = frame->block->position[row];
-			const float *col = frame->block->color[row];
-			int matched = 0;
-
-			if (!(fabsf(pos[3]) > 0.0f) || !(col[0] > 0.0f || col[1] > 0.0f || col[2] > 0.0f))
-				continue;
-			if (!list)
-				return 1;
-			for (i = 0; i < listed; i++)
-			{
-				float dx = list[i].position[0] - pos[0];
-				float dy = list[i].position[1] - pos[1];
-				float dz = list[i].position[2] - pos[2];
-
-				if (list[i].kind != XGPU_LT_LIGHT_DIRECTIONAL &&
-					dx * dx + dy * dy + dz * dz < 1.0e-6f)
-				{
-					matched = 1;
-					break;
-				}
-			}
-			if (!matched)
-				return 1;
 		}
 	}
 	return 0;
@@ -615,7 +577,7 @@ static int lt2_reflect_ensure_glass_images(struct xgpu_vulkan_image *layer, int 
 	return 1;
 }
 
-static uint32_t lt2_reflect_glass_block(struct xgpu_vulkan_image *layer, int allow_block)
+static uint32_t lt2_reflect_glass_block_override(void)
 {
 	static int given;
 	static unsigned seen;
@@ -628,12 +590,19 @@ static uint32_t lt2_reflect_glass_block(struct xgpu_vulkan_image *layer, int all
 		if (given < 0 || given > 4)
 			given = 0;
 	}
+	return (uint32_t)given;
+}
+
+static uint32_t lt2_reflect_glass_block(struct xgpu_vulkan_image *layer, int allow_block)
+{
+	uint32_t given = lt2_reflect_glass_block_override();
+
 	if (!allow_block)
 		return 1u;
 	if (given)
-		return (uint32_t)given;
-	/* Native 1x1 per-pixel reflections for crisp 4K clear & etched glass (avoids 2x2 block
-	   staircases and false frosted-blur misclassification on etched floor panels). */
+		return given;
+	/* Native 1x1 default for small panes/visors; large 4K glass surfaces (e.g. c40 etched glass
+	   floors) step to 2x2 quads with exact 1x1 quad_mask silhouettes in lt2_reflect_layer_rects. */
 	(void)layer;
 	return 1u;
 }
@@ -1147,7 +1116,21 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 	}
 	if (use_ser_glass)
 	{
-		if (xgpu_vulkan_lt2_ser_glass_dispatch(&reflect.kept, rectangles, rectangle_count, vp, block,
+		uint32_t ser_block = block;
+
+		/* Adaptive SER glass resolution: keep small panes, visors, and canopies at native 1x1,
+		 * while large 4K glass floors (e.g. c40 BSP 2 > 786K rect pixels, ~9.5% of 4K) run 2x2
+		 * quads with exact 1x1 quad_mask silhouettes and race-free 2x2 etched-glass band-limiting
+		 * (4x fewer rays, SHaRC probes, and glow/effects walks). HALO_LT2_GLASS_BLOCK overrides. */
+		if (own_glass && ser_block == 1u && lt2_reflect_glass_block_override() == 0u)
+		{
+			if (total_rect_pixels > 786432u)
+				reflect.glass_last_full_1x1 = 0;
+			else if (total_rect_pixels <= 524288u)
+				reflect.glass_last_full_1x1 = 1;
+			ser_block = reflect.glass_last_full_1x1 ? 1u : 2u;
+		}
+		if (xgpu_vulkan_lt2_ser_glass_dispatch(&reflect.kept, rectangles, rectangle_count, vp, ser_block,
 			clear_layer, own_glass, anchored, reflect.kept_glass_direct_lights, 0, reflect.kept_pt_mode, NULL))
 		{
 			dispatched = 1;
@@ -1156,7 +1139,7 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 			{
 				reflect.said_glass_ser = 1;
 				host_logf(HOST_LOG_INFO, "vulkan: lt2: unified Hardware SER RT glass reflections active (%ux%u block, Canonical PBR + SHaRC)",
-					block, block);
+					ser_block, ser_block);
 			}
 		}
 		else

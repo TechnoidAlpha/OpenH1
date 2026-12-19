@@ -79,6 +79,7 @@
 #define PT_MAT_SCENERY_FAMILY_BUMBLEBEE   22u
 #define PT_MAT_SCENERY_FAMILY_HUMAN       23u
 #define PT_MAT_SCENERY_FAMILY_CHIEF       24u
+#define PT_MAT_SCENERY_FAMILY_FP_SNIPER   25u
 
 bool lt2_material_specular_tint(uint material, out vec3 tint)
 {

@@ -110,6 +110,7 @@ static struct
 
 	VkDescriptorSetLayout set_layout;
 	VkPipelineLayout pipeline_layout;
+	VkPipelineLayout camo_pipeline_layout;
 	VkDescriptorPool pools[PRIM_POOLS];
 	uint64_t pool_used[PRIM_POOLS];
 	uint32_t pool_alloc[PRIM_POOLS];
@@ -133,6 +134,13 @@ static struct
 	VkPipeline pipe_visbuf_cutout;
 	VkPipeline pipe_visbuf_fp;
 	VkFormat pipe_visbuf_fmt;
+	VkPipeline pipe_camo_refined;
+	VkFormat pipe_camo_fmt;
+	float last_vk_rows[4][4];
+	float last_camera[4][4];
+	float last_vp_min_z, last_vp_max_z;
+	int last_cam_valid;
+	int said_camo_refined;
 
 	struct
 	{
@@ -310,6 +318,25 @@ static int prim_init(void)
 	pipe_layout_info.pPushConstantRanges = &push_range;
 	if (prim.vkCreatePipelineLayout(prim.device, &pipe_layout_info, NULL, &prim.pipeline_layout) != VK_SUCCESS)
 		return 0;
+
+	{
+		VkDescriptorSetLayout hit_layout = xgpu_vulkan_rt_hit_layout();
+		VkPushConstantRange camo_push;
+		VkPipelineLayoutCreateInfo camo_layout_info;
+
+		memset(&camo_push, 0, sizeof(camo_push));
+		camo_push.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+		camo_push.offset = 0;
+		camo_push.size = 128u;
+		memset(&camo_layout_info, 0, sizeof(camo_layout_info));
+		camo_layout_info.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+		camo_layout_info.setLayoutCount = 1;
+		camo_layout_info.pSetLayouts = &hit_layout;
+		camo_layout_info.pushConstantRangeCount = 1;
+		camo_layout_info.pPushConstantRanges = &camo_push;
+		if (prim.vkCreatePipelineLayout(prim.device, &camo_layout_info, NULL, &prim.camo_pipeline_layout) != VK_SUCCESS)
+			return 0;
+	}
 
 	pool_sizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
 	pool_sizes[0].descriptorCount = PRIM_POOL_SETS;
@@ -732,7 +759,9 @@ static void prim_check_reloads(void)
 	prim_drop_pipeline(&prim.pipe_cull);
 	prim_drop_pipeline(&prim.pipe_depth);
 	prim_drop_visbuf_pipelines();
+	prim_drop_pipeline(&prim.pipe_camo_refined);
 	prim.pipe_depth_fmt = VK_FORMAT_UNDEFINED;
+	prim.pipe_camo_fmt = VK_FORMAT_UNDEFINED;
 }
 
 /* Combined DEPTH | STENCIL image view for dynamic rendering (xgpu_vulkan_image_view returns
@@ -1198,6 +1227,7 @@ void xgpu_vulkan_lt2_primary_shutdown(void)
 			if (prim.pipe_visbuf_opaque_model) prim.vkDestroyPipeline(prim.device, prim.pipe_visbuf_opaque_model, NULL);
 			if (prim.pipe_visbuf_cutout) prim.vkDestroyPipeline(prim.device, prim.pipe_visbuf_cutout, NULL);
 			if (prim.pipe_visbuf_fp) prim.vkDestroyPipeline(prim.device, prim.pipe_visbuf_fp, NULL);
+			if (prim.pipe_camo_refined) prim.vkDestroyPipeline(prim.device, prim.pipe_camo_refined, NULL);
 			for (k = 0; k < prim.dropped_count; k++)
 				if (prim.dropped[k].pipeline)
 					prim.vkDestroyPipeline(prim.device, prim.dropped[k].pipeline, NULL);
@@ -1216,6 +1246,8 @@ void xgpu_vulkan_lt2_primary_shutdown(void)
 		}
 		if (prim.pipeline_layout && prim.vkDestroyPipelineLayout)
 			prim.vkDestroyPipelineLayout(prim.device, prim.pipeline_layout, NULL);
+		if (prim.camo_pipeline_layout && prim.vkDestroyPipelineLayout)
+			prim.vkDestroyPipelineLayout(prim.device, prim.camo_pipeline_layout, NULL);
 		if (prim.set_layout && prim.vkDestroyDescriptorSetLayout)
 			prim.vkDestroyDescriptorSetLayout(prim.device, prim.set_layout, NULL);
 	}
@@ -1391,6 +1423,11 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	}
 	vp_min_z = XGPU_VULKAN_REVERSED_DEPTH ? 1.0f - far_z : near_z;
 	vp_max_z = XGPU_VULKAN_REVERSED_DEPTH ? 1.0f - near_z : far_z;
+	memcpy(prim.last_vk_rows, vk_rows, sizeof(prim.last_vk_rows));
+	memcpy(prim.last_camera, params->pass->camera, sizeof(prim.last_camera));
+	prim.last_vp_min_z = vp_min_z;
+	prim.last_vp_max_z = vp_max_z;
+	prim.last_cam_valid = 1;
 
 	scene_at = xgpu_vulkan_rt_scene_records_at();
 	scene_copy = xgpu_vulkan_rt_scene_copy();
@@ -2042,5 +2079,446 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 
 	xgpu_vulkan_outside_end(cmd);
 	xgpu_vulkan_outside_kernel(NULL);
+	return 1;
+}
+
+/* ---------- Canonical Refined-Mesh Active Camouflage Layer Raster */
+
+struct primary_camo_push
+{
+	float model_to_clip[16];
+	float view_right_refract[4];
+	float view_up_intensity[4];
+	float cam_obj_falloff[4];
+	uint32_t meta_tint[4];
+};
+_Static_assert(sizeof(struct primary_camo_push) == 128u, "CamoRefinedPush fits 128B Vulkan min push constants");
+
+static VkPipeline prim_make_camo_refined_pipeline(VkFormat depth_fmt)
+{
+	VkShaderModule vs = xgpu_vulkan_lt2_kernel("lt2_pt_camo_refined.vert");
+	VkShaderModule fs = xgpu_vulkan_lt2_kernel("lt2_pt_camo_refined.frag");
+	VkPipelineShaderStageCreateInfo stages[2];
+	VkPipelineVertexInputStateCreateInfo vi;
+	VkPipelineInputAssemblyStateCreateInfo ia;
+	VkPipelineViewportStateCreateInfo vp;
+	VkPipelineRasterizationStateCreateInfo rs;
+	VkPipelineMultisampleStateCreateInfo ms;
+	VkPipelineDepthStencilStateCreateInfo ds;
+	VkPipelineColorBlendAttachmentState cb_att;
+	VkPipelineColorBlendStateCreateInfo cb;
+	VkDynamicState dyn_states[2] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+	VkPipelineDynamicStateCreateInfo dyn;
+	VkFormat color_fmt = VK_FORMAT_R32G32B32A32_UINT;
+	VkPipelineRenderingCreateInfo rend;
+	VkGraphicsPipelineCreateInfo info;
+	VkPipeline pipe = VK_NULL_HANDLE;
+
+	if (!vs || !fs || !prim.camo_pipeline_layout || depth_fmt == VK_FORMAT_UNDEFINED)
+		return VK_NULL_HANDLE;
+
+	memset(stages, 0, sizeof(stages));
+	stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+	stages[0].module = vs;
+	stages[0].pName = "main";
+	stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+	stages[1].module = fs;
+	stages[1].pName = "main";
+
+	memset(&vi, 0, sizeof(vi));
+	vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+
+	memset(&ia, 0, sizeof(ia));
+	ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+	ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+	memset(&vp, 0, sizeof(vp));
+	vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+	vp.viewportCount = 1;
+	vp.scissorCount = 1;
+
+	memset(&rs, 0, sizeof(rs));
+	rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+	rs.polygonMode = VK_POLYGON_MODE_FILL;
+	rs.cullMode = VK_CULL_MODE_BACK_BIT;
+	rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+	/* Small self-depth nudge ensures zero ULP Z-fighting when partially cloaked
+	(0 < intensity < 0.99) over the exact same VisBuf refined mesh depth. */
+	rs.depthBiasEnable = VK_TRUE;
+	rs.depthBiasConstantFactor = XGPU_VULKAN_REVERSED_DEPTH ? 2.0f : -2.0f;
+	rs.depthBiasSlopeFactor = XGPU_VULKAN_REVERSED_DEPTH ? 1.0f : -1.0f;
+	rs.lineWidth = 1.0f;
+
+	memset(&ms, 0, sizeof(ms));
+	ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+	ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+	memset(&ds, 0, sizeof(ds));
+	ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+	ds.depthTestEnable = VK_TRUE;
+	ds.depthWriteEnable = VK_TRUE;
+	ds.depthCompareOp = XGPU_VULKAN_REVERSED_DEPTH ? VK_COMPARE_OP_GREATER_OR_EQUAL : VK_COMPARE_OP_LESS_OR_EQUAL;
+	/* Respect FP weapon stencil bit 0 so 3P cloaked units never draw over the player's hands/weapon. */
+	ds.stencilTestEnable = VK_TRUE;
+	ds.front.failOp = VK_STENCIL_OP_KEEP;
+	ds.front.depthFailOp = VK_STENCIL_OP_KEEP;
+	ds.front.passOp = VK_STENCIL_OP_KEEP;
+	ds.front.compareOp = VK_COMPARE_OP_EQUAL;
+	ds.front.compareMask = 1u;
+	ds.front.writeMask = 0u;
+	ds.front.reference = 0u;
+	ds.back = ds.front;
+
+	memset(&cb_att, 0, sizeof(cb_att));
+	cb_att.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+		VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+
+	memset(&cb, 0, sizeof(cb));
+	cb.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+	cb.attachmentCount = 1;
+	cb.pAttachments = &cb_att;
+
+	memset(&dyn, 0, sizeof(dyn));
+	dyn.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+	dyn.dynamicStateCount = 2;
+	dyn.pDynamicStates = dyn_states;
+
+	memset(&rend, 0, sizeof(rend));
+	rend.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+	rend.colorAttachmentCount = 1;
+	rend.pColorAttachmentFormats = &color_fmt;
+	rend.depthAttachmentFormat = depth_fmt;
+	rend.stencilAttachmentFormat = depth_fmt;
+
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+	info.pNext = &rend;
+	info.stageCount = 2;
+	info.pStages = stages;
+	info.pVertexInputState = &vi;
+	info.pInputAssemblyState = &ia;
+	info.pViewportState = &vp;
+	info.pRasterizationState = &rs;
+	info.pMultisampleState = &ms;
+	info.pDepthStencilState = &ds;
+	info.pColorBlendState = &cb;
+	info.pDynamicState = &dyn;
+	info.layout = prim.camo_pipeline_layout;
+
+	if (prim.vkCreateGraphicsPipelines(prim.device, prim.cache, 1, &info, NULL, &pipe) != VK_SUCCESS)
+	{
+		host_logf(HOST_LOG_WARN, "vulkan: lt2 camo: failed to build refined camo pipeline");
+		return VK_NULL_HANDLE;
+	}
+	xgpu_vulkan_pipeline_cache_grew(1);
+	return pipe;
+}
+
+static int prim_inv_3x4(const float in[3][4], float out[3][4])
+{
+	float det = in[0][0] * (in[1][1] * in[2][2] - in[1][2] * in[2][1]) -
+		in[0][1] * (in[1][0] * in[2][2] - in[1][2] * in[2][0]) +
+		in[0][2] * (in[1][0] * in[2][1] - in[1][1] * in[2][0]);
+	float inv;
+	int r, c;
+
+	if (!(fabsf(det) > 1.0e-12f))
+		return 0;
+	inv = 1.0f / det;
+	out[0][0] = (in[1][1] * in[2][2] - in[1][2] * in[2][1]) * inv;
+	out[0][1] = (in[0][2] * in[2][1] - in[0][1] * in[2][2]) * inv;
+	out[0][2] = (in[0][1] * in[1][2] - in[0][2] * in[1][1]) * inv;
+	out[1][0] = (in[1][2] * in[2][0] - in[1][0] * in[2][2]) * inv;
+	out[1][1] = (in[0][0] * in[2][2] - in[0][2] * in[2][0]) * inv;
+	out[1][2] = (in[0][2] * in[1][0] - in[0][0] * in[1][2]) * inv;
+	out[2][0] = (in[1][0] * in[2][1] - in[1][1] * in[2][0]) * inv;
+	out[2][1] = (in[0][1] * in[2][0] - in[0][0] * in[2][1]) * inv;
+	out[2][2] = (in[0][0] * in[1][1] - in[0][1] * in[1][0]) * inv;
+	for (r = 0; r < 3; r++)
+	{
+		out[r][3] = 0.0f;
+		for (c = 0; c < 3; c++)
+			out[r][3] -= out[r][c] * in[c][3];
+	}
+	return 1;
+}
+
+static uint32_t prim_pack_unorm4x8(float r, float g, float b, float a)
+{
+	float vals[4] = { r, g, b, a };
+	uint32_t out = 0u;
+	int k;
+
+	for (k = 0; k < 4; k++)
+	{
+		float v = vals[k] < 0.0f ? 0.0f : vals[k] > 1.0f ? 1.0f : vals[k];
+		uint32_t u = (uint32_t)lrintf(v * 255.0f);
+
+		if (u > 255u)
+			u = 255u;
+		out |= u << (k * 8);
+	}
+	return out;
+}
+
+int xgpu_vulkan_lt2_pt_camo_draw_refined(struct xgpu_vulkan_image *layer,
+	struct xgpu_vulkan_image *depth, const int32_t viewport[4], const int32_t scissor[4],
+	int clear_layer, const struct xgpu_vulkan_lt2_camo_refined_draw *draws, uint32_t draw_count)
+{
+	VkDescriptorSet hit_set;
+	VkFormat depth_fmt;
+	VkImageView ds_view;
+	VkCommandBuffer cmd;
+	struct xgpu_vulkan_image *imgs[2];
+	VkImageMemoryBarrier ib[2];
+	VkRenderingAttachmentInfo color_att, depth_att, stencil_att;
+	VkRenderingInfo rend;
+	VkViewport vp;
+	VkRect2D sc;
+	const struct xgpu_vulkan_image_description *desc;
+	float cam_right[3], cam_up[3], rlen, ulen;
+	uint32_t i;
+
+	if (!layer || !depth || !viewport || !scissor || !draws || !draw_count || !prim.last_cam_valid)
+		return 0;
+	if (!prim_init())
+		return 0;
+	prim_check_reloads();
+	hit_set = xgpu_vulkan_rt_hit_set();
+	if (!hit_set)
+		return 0;
+	depth_fmt = xgpu_vulkan_image_format(depth);
+	ds_view = prim_depth_stencil_view(depth);
+	if (!ds_view || depth_fmt == VK_FORMAT_UNDEFINED)
+		return 0;
+	if (!prim.pipe_camo_refined || prim.pipe_camo_fmt != depth_fmt)
+	{
+		prim_drop_pipeline(&prim.pipe_camo_refined);
+		prim.pipe_camo_refined = prim_make_camo_refined_pipeline(depth_fmt);
+		prim.pipe_camo_fmt = prim.pipe_camo_refined ? depth_fmt : VK_FORMAT_UNDEFINED;
+	}
+	if (!prim.pipe_camo_refined)
+		return 0;
+
+	desc = xgpu_vulkan_image_description(layer);
+	if (!desc || !desc->width || !desc->height)
+		return 0;
+
+	/* Normalize camera right (+X) and up (-camera[3], since camera[3] points down in Vulkan). */
+	cam_right[0] = prim.last_camera[2][0];
+	cam_right[1] = prim.last_camera[2][1];
+	cam_right[2] = prim.last_camera[2][2];
+	rlen = sqrtf(cam_right[0] * cam_right[0] + cam_right[1] * cam_right[1] + cam_right[2] * cam_right[2]);
+	if (rlen > 1.0e-6f)
+	{
+		cam_right[0] /= rlen;
+		cam_right[1] /= rlen;
+		cam_right[2] /= rlen;
+	}
+	cam_up[0] = -prim.last_camera[3][0];
+	cam_up[1] = -prim.last_camera[3][1];
+	cam_up[2] = -prim.last_camera[3][2];
+	ulen = sqrtf(cam_up[0] * cam_up[0] + cam_up[1] * cam_up[1] + cam_up[2] * cam_up[2]);
+	if (ulen > 1.0e-6f)
+	{
+		cam_up[0] /= ulen;
+		cam_up[1] /= ulen;
+		cam_up[2] /= ulen;
+	}
+
+	imgs[0] = layer;
+	imgs[1] = depth;
+	xgpu_vulkan_outside_kernel("lt2_pt_camo_refined");
+	cmd = xgpu_vulkan_outside_begin(imgs, 2u, imgs, 2u);
+	if (!cmd)
+	{
+		xgpu_vulkan_outside_kernel(NULL);
+		return 0;
+	}
+
+	memset(ib, 0, sizeof(ib));
+	ib[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	ib[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+		VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+	ib[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	ib[0].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+	ib[0].newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	ib[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	ib[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	ib[0].image = xgpu_vulkan_image_handle(layer);
+	ib[0].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	ib[0].subresourceRange.levelCount = 1u;
+	ib[0].subresourceRange.layerCount = 1u;
+
+	ib[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	ib[1].srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	ib[1].dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	ib[1].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+	ib[1].newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	ib[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	ib[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	ib[1].image = xgpu_vulkan_image_handle(depth);
+	ib[1].subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+	ib[1].subresourceRange.levelCount = 1u;
+	ib[1].subresourceRange.layerCount = 1u;
+
+	prim_image_barriers(cmd,
+		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+		VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+		VK_PIPELINE_STAGE_TRANSFER_BIT,
+		VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+		VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+		ib, 2u);
+
+	memset(&color_att, 0, sizeof(color_att));
+	color_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+	color_att.imageView = xgpu_vulkan_image_view(layer);
+	color_att.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	color_att.loadOp = clear_layer ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+	color_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+
+	memset(&depth_att, 0, sizeof(depth_att));
+	depth_att.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+	depth_att.imageView = ds_view;
+	depth_att.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	depth_att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+	depth_att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	stencil_att = depth_att;
+
+	memset(&rend, 0, sizeof(rend));
+	rend.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+	rend.renderArea.offset.x = 0;
+	rend.renderArea.offset.y = 0;
+	rend.renderArea.extent.width = desc->width;
+	rend.renderArea.extent.height = desc->height;
+	rend.layerCount = 1u;
+	rend.colorAttachmentCount = 1u;
+	rend.pColorAttachments = &color_att;
+	rend.pDepthAttachment = &depth_att;
+	rend.pStencilAttachment = &stencil_att;
+
+	vp.x = (float)viewport[0];
+	vp.y = (float)viewport[1];
+	vp.width = (float)(viewport[2] - viewport[0]);
+	vp.height = (float)(viewport[3] - viewport[1]);
+	vp.minDepth = prim.last_vp_min_z;
+	vp.maxDepth = prim.last_vp_max_z;
+
+	sc.offset.x = scissor[0];
+	sc.offset.y = scissor[1];
+	sc.extent.width = (uint32_t)(scissor[2] - scissor[0]);
+	sc.extent.height = (uint32_t)(scissor[3] - scissor[1]);
+
+	prim.vkCmdBeginRendering(cmd, &rend);
+	prim.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, prim.pipe_camo_refined);
+	prim.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, prim.camo_pipeline_layout, 0, 1, &hit_set, 0, NULL);
+	prim.vkCmdSetViewport(cmd, 0, 1, &vp);
+	prim.vkCmdSetScissor(cmd, 0, 1, &sc);
+
+	for (i = 0; i < draw_count; i++)
+	{
+		const struct xgpu_vulkan_lt2_camo_refined_draw *d = &draws[i];
+		struct primary_camo_push push;
+		float m[4][4], inv[3][4];
+		float obj_r[3], obj_u[3], l;
+		int r, c;
+
+		if (!d->triangle_count)
+			continue;
+		/* Compose row-major model_to_clip = last_vk_rows * root_transform, then pack column-major for GLSL mat4. */
+		for (r = 0; r < 4; r++)
+		{
+			for (c = 0; c < 3; c++)
+			{
+				m[r][c] = prim.last_vk_rows[r][0] * d->root_transform[0][c] +
+					prim.last_vk_rows[r][1] * d->root_transform[1][c] +
+					prim.last_vk_rows[r][2] * d->root_transform[2][c];
+			}
+			m[r][3] = prim.last_vk_rows[r][0] * d->root_transform[0][3] +
+				prim.last_vk_rows[r][1] * d->root_transform[1][3] +
+				prim.last_vk_rows[r][2] * d->root_transform[2][3] +
+				prim.last_vk_rows[r][3];
+		}
+		for (c = 0; c < 4; c++)
+			for (r = 0; r < 4; r++)
+				push.model_to_clip[c * 4 + r] = m[r][c];
+
+		if (!prim_inv_3x4(d->root_transform, inv))
+			continue;
+		/* Normal matrix inverse transpose: since N_world = M_rot * N_obj, dot(N_world, cam_axis) = dot(N_obj, M_rot^T * cam_axis). */
+		for (c = 0; c < 3; c++)
+		{
+			obj_r[c] = d->root_transform[0][c] * cam_right[0] +
+				d->root_transform[1][c] * cam_right[1] +
+				d->root_transform[2][c] * cam_right[2];
+			obj_u[c] = d->root_transform[0][c] * cam_up[0] +
+				d->root_transform[1][c] * cam_up[1] +
+				d->root_transform[2][c] * cam_up[2];
+		}
+		l = sqrtf(obj_r[0] * obj_r[0] + obj_r[1] * obj_r[1] + obj_r[2] * obj_r[2]);
+		if (l > 1.0e-6f) { obj_r[0] /= l; obj_r[1] /= l; obj_r[2] /= l; }
+		l = sqrtf(obj_u[0] * obj_u[0] + obj_u[1] * obj_u[1] + obj_u[2] * obj_u[2]);
+		if (l > 1.0e-6f) { obj_u[0] /= l; obj_u[1] /= l; obj_u[2] /= l; }
+
+		push.view_right_refract[0] = obj_r[0];
+		push.view_right_refract[1] = obj_r[1];
+		push.view_right_refract[2] = obj_r[2];
+		push.view_right_refract[3] = d->refract_scale;
+
+		push.view_up_intensity[0] = obj_u[0];
+		push.view_up_intensity[1] = obj_u[1];
+		push.view_up_intensity[2] = obj_u[2];
+		push.view_up_intensity[3] = d->intensity;
+
+		for (r = 0; r < 3; r++)
+		{
+			push.cam_obj_falloff[r] = inv[r][0] * prim.last_camera[0][0] +
+				inv[r][1] * prim.last_camera[0][1] +
+				inv[r][2] * prim.last_camera[0][2] +
+				inv[r][3];
+		}
+		push.cam_obj_falloff[3] = d->distance_falloff;
+
+		push.meta_tint[0] = d->corners_at;
+		push.meta_tint[1] = d->skinned_at;
+		push.meta_tint[2] = prim_pack_unorm4x8(d->tint[0], d->tint[1], d->tint[2], 1.0f);
+		push.meta_tint[3] = d->edge_density_tint ? 1u : 0u;
+
+		prim.vkCmdPushConstants(cmd, prim.camo_pipeline_layout,
+			VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push), &push);
+		prim.vkCmdDraw(cmd, d->triangle_count * 3u, 1u, 0u, 0u);
+	}
+
+	prim.vkCmdEndRendering(cmd);
+
+	ib[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	ib[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+		VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	ib[0].oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	ib[0].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+
+	ib[1].srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	ib[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT |
+		VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+	ib[1].oldLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+	ib[1].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+
+	prim_image_barriers(cmd,
+		VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+		VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+		VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+		VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+		ib, 2u);
+
+	xgpu_vulkan_outside_end(cmd);
+	xgpu_vulkan_outside_kernel(NULL);
+	if (!prim.said_camo_refined)
+	{
+		prim.said_camo_refined = 1;
+		host_logf(HOST_LOG_INFO, "vulkan: lt2 camo: canonical refined skinned mesh active-camo refraction active");
+	}
 	return 1;
 }

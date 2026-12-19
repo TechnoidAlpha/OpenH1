@@ -109,16 +109,21 @@ static long object_holder(long object_index)
 }
 
 /* active-camouflaged units and their held/attached child objects (weapons,
-flags) are rendered transparently via rasterizer_xbox_active_camouflage.c;
-keep them out of the opaque VisBuf/RT scene so they never Z-fight with
-active-camo refraction or cast opaque shadows while cloaked. */
-static boolean object_camouflaged(long object_index)
+flags) are rendered transparently via rasterizer_xbox_active_camouflage.c:
+  0 = not camouflaged (normal opaque VisBuf + TLAS + AO)
+  1 = partially camouflaged (0 < amount < 0.99): stays in opaque VisBuf so
+      refined characters keep their canonical refined mesh during fade/shimmer
+      while Halo's low-poly Pass 1 is suppressed on the host
+  2 = fully camouflaged (amount >= 0.99): excluded from opaque VisBuf/TLAS/AO
+      (zero self-refraction, zero opaque shadows) and posed via WORLD_RT_CAMO
+      so active-camo refraction uses the exact same refined skinned mesh. */
+static int object_camouflage_state(long object_index)
 {
 	long current = object_index;
 	int depth;
 
 	if (!rasterizer_debug_options.active_camouflage_enabled)
-		return FALSE;
+		return 0;
 	for (depth = 0; current != NONE && depth < 16; depth++)
 	{
 		struct object_datum *object = (struct object_datum *)object_try_and_get(current);
@@ -128,13 +133,16 @@ static boolean object_camouflaged(long object_index)
 		if (TEST_FLAG(_object_mask_unit, object->object.type))
 		{
 			real super_amount;
+			real amount = render_interpolation_unit_camouflage(current, &super_amount);
 
-			if (render_interpolation_unit_camouflage(current, &super_amount) > 0.0f)
-				return TRUE;
+			if (amount >= 0.99f)
+				return 2;
+			if (amount > 0.0f)
+				return 1;
 		}
 		current = object->object.parent_object_index;
 	}
-	return FALSE;
+	return 0;
 }
 
 /* an object that occludes: drawn, not a projectile or a sound (a held
@@ -143,8 +151,7 @@ static boolean object_occludes(long object_index)
 {
 	struct object_datum *object = (struct object_datum *)object_try_and_get(object_index);
 
-	if (!object || TEST_FLAG(object->object.flags, _object_invisible_bit) ||
-		object_camouflaged(object_index))
+	if (!object || TEST_FLAG(object->object.flags, _object_invisible_bit))
 		return FALSE;
 	return object->object.type != _object_type_projectile && object->object.type != _object_type_sound_scenery;
 }
@@ -445,6 +452,7 @@ long world_proxies_source_instances(struct world_proxies_source_instance *instan
 			scene[index].id);
 		instances[count].shadowless = object_shadowless(scene[index].id) ||
 			(instances[count].held && object_shadowless(instances[count].holder));
+		instances[count].camouflaged = object_camouflage_state(scene[index].id);
 		count++;
 	}
 	return count;

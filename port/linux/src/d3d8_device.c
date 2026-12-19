@@ -1195,7 +1195,7 @@ void halo_world_rt_material_frame(struct world_rt_material_frame const *frames, 
 
 _Static_assert(WORLD_RT_INSTANCE_COLOUR_ENTRIES == XGPU_WORLD_RT_INSTANCE_COLOUR_ENTRIES, "the instances' colours");
 _Static_assert(sizeof(struct world_rt_glow) == sizeof(struct xgpu_world_rt_glow) && WORLD_RT_GLOWS == XGPU_WORLD_RT_GLOWS &&
-	WORLD_RT_GLOW == XGPU_WORLD_AO_INSTANCE_GLOW, "the glows");
+	WORLD_RT_GLOW == XGPU_WORLD_AO_INSTANCE_GLOW && WORLD_RT_CAMO == XGPU_WORLD_AO_INSTANCE_CAMO, "the glows and camo");
 
 void halo_world_rt_glows(struct world_rt_glow const *glows, unsigned long count)
 {
@@ -5724,6 +5724,16 @@ structure's pass, how the draw is drawn and the view's axis, their
 uniforms' material[0] to [2] and [4] to [6]: the first three taken from the
 draw inputs (draw_material_take), the axis as the game last gave it */
 static float draw_material[8];
+static unsigned long draw_camo_object_key = 0;
+
+void halo_camo_object_key(unsigned long key)
+{
+	if (draw_camo_object_key != key)
+	{
+		draw_camo_object_key = key;
+		draw_uniform_own_dirty |= DRAW_UNIFORM_DIRTY_MATERIAL;
+	}
+}
 static BOOL sky_planet_active;
 
 /* (draw_inputs' material_kind: an environment shader drawn on a model,
@@ -5947,7 +5957,8 @@ static void draw_uniforms_update(const float texture_scale[4][4])
 		memcpy(mat, draw_material, sizeof(mat));
 		if (!sky_planet_active)
 		{
-			unsigned long object_key = world_ao.active ? world_ao.object_key : 0UL;
+			unsigned long object_key = draw_camo_object_key ? draw_camo_object_key :
+				(world_ao.active ? world_ao.object_key : 0UL);
 
 			mat[3] = (float)(object_key & 0xFFFFUL);
 			mat[7] = (float)((object_key >> 16) & 0xFFFFUL);

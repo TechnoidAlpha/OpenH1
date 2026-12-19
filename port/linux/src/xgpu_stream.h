@@ -2954,6 +2954,7 @@ every triangle of its mesh the light tree's, lit by its glow (WORLD_AO_MESH
 _GLOWS); its own mask, which no ray takes (each ray's mask is 0x1F or
 less), so nothing meets it: not the eye, nor a shadow, nor a bounce */
 #define XGPU_WORLD_AO_INSTANCE_GLOW 32u
+#define XGPU_WORLD_AO_INSTANCE_CAMO 64u
 #define XGPU_WORLD_AO_INSTANCE_OWNERS (1u << 24)
 /* (pad, a rigid object's instance: a skinned one's pad is its pose's
 key) an object whose glow's light is a light of its own, a light

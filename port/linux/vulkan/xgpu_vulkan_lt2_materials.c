@@ -48,7 +48,7 @@ aside.
 
 /* Compile-time consistency checks between xgpu_vulkan_scenery.h, xgpu_pbr_material_abi.h,
  * and the unified Astra asset study manifest (xgpu_vulkan_asset_manifest.h). */
-_Static_assert(XGPU_ASSET_FAMILY_MAX == XGPU_SCENERY_FAMILY_CHIEF,
+_Static_assert(XGPU_ASSET_FAMILY_MAX == XGPU_SCENERY_FAMILY_FP_SNIPER,
 	"XGPU_ASSET_FAMILY_MAX must track the highest XGPU_SCENERY_FAMILY_* ID");
 _Static_assert(XGPU_ASSET_FAMILY_MAX <= PBR_HDR_ASTRA_FAM_MASK,
 	"All Astra scenery family IDs must fit in PbrMaterial header astra_fam (8 bits)");

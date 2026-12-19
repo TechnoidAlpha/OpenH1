@@ -2959,6 +2959,17 @@ static int pt_camo_cache_blit_take(const struct draw_input *input)
 	return 1;
 }
 
+static uint32_t pt_camo_object_key_from_material(const float material[8])
+{
+	uint32_t lo, hi;
+
+	if (!material || material[3] < 0.0f || material[7] < 0.0f)
+		return 0u;
+	lo = (uint32_t)(material[3] + 0.5f) & 0xFFFFu;
+	hi = (uint32_t)(material[7] + 0.5f) & 0xFFFFu;
+	return lo | (hi << 16);
+}
+
 static void pt_camo_batch_flush(void)
 {
 	uint32_t count = pt_camo_batch.count;
@@ -3031,37 +3042,114 @@ static void pt_camo_batch_flush(void)
 	if (frag != VK_NULL_HANDLE && vkstream_glass.layer &&
 		batch_rect[2] > batch_rect[0] && batch_rect[3] > batch_rect[1])
 	{
+		struct xgpu_vulkan_lt2_camo_refined_draw refined_draws[32];
+		uint32_t refined_keys[32];
+		uint8_t entry_is_refined[GLASS_BATCH_MAX];
+		uint32_t refined_count = 0u, stock_count = 0u;
+		int need_clear = (!keeps_clean || !vkstream_glass.clean ||
+			vkstream_glass.clean_serial != xgpu_vulkan_serial());
+
+		memset(entry_is_refined, 0, count);
+		for (i = 0; i < count; i++)
+		{
+			const struct glass_batch_entry *e = &pt_camo_batch.entries[i];
+			uint32_t obj_key = pt_camo_object_key_from_material(e->uniforms.material);
+			struct xgpu_vulkan_rt_camo_mesh mesh_info;
+
+			if (obj_key && xgpu_vulkan_rt_camo_mesh(obj_key, &mesh_info))
+			{
+				uint32_t k;
+				int seen = 0;
+
+				entry_is_refined[i] = 1u;
+				for (k = 0; k < refined_count; k++)
+				{
+					if (refined_keys[k] == obj_key)
+					{
+						seen = 1;
+						break;
+					}
+				}
+				if (!seen && refined_count < 32u)
+				{
+					struct xgpu_vulkan_lt2_camo_refined_draw *rd = &refined_draws[refined_count];
+					uint32_t rgb0 = e->definition ? e->definition->key.pixel.combiner_state[34] : 0x04000000u;
+					float ref_px = e->constants[12][0];
+					float ref_w = e->constants[12][2] > 1.0f ? e->constants[12][2] : 320.0f;
+
+					refined_keys[refined_count] = obj_key;
+					rd->corners_at = mesh_info.corners_at;
+					rd->skinned_at = mesh_info.skinned_at;
+					rd->triangle_count = mesh_info.triangle_count;
+					memcpy(rd->root_transform, mesh_info.root_transform, sizeof(rd->root_transform));
+					rd->tint[0] = e->constants[14][0];
+					rd->tint[1] = e->constants[14][1];
+					rd->tint[2] = e->constants[14][2];
+					rd->intensity = e->uniforms.ps_final_c0[3] > 0.0f ? e->uniforms.ps_final_c0[3] : 1.0f;
+					rd->refract_scale = ref_px > 0.0f ? (ref_px / ref_w) : (0.045f * rd->intensity);
+					rd->distance_falloff = e->constants[12][1];
+					rd->edge_density_tint = ((rgb0 >> 24) != 0x04u) ? 1 : 0;
+					refined_count++;
+				}
+			}
+			else
+			{
+				stock_count++;
+			}
+		}
+
 		vkstream_coalesced_draw_flush();
 		if (vkstream_pass_trace.active)
 			vkstream_pt_pass_trace_mark("pre_pt_camo_batch", vkstream_s->bound_color, vkstream_s->bound_depth,
 				vkstream_sky.category);
-		vkstream_s->bound_mode = 3;
-		vkstream_s->bound_color = vkstream_glass.layer;
-		vkstream_s->bound_depth = depth_image;
-		vkstream_s->bound_base = 0;
-		vkstream_s->bound_views = 1;
-		xgpu_vulkan_set_target_views(vkstream_glass.layer, depth_image, 0, 1);
-		if (vkstream_pt_collapse_d3d8())
-			xgpu_vulkan_pass_next_hint(XGPU_VK_HINT_DEPTH_READ_ONLY);
-		if (!keeps_clean || !vkstream_glass.clean || vkstream_glass.clean_serial != xgpu_vulkan_serial())
-			xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS,
-				zero, 1.0f, 0);
-		vkstream_glass.clean = 0;
+
+		if (refined_count > 0u)
+		{
+			if (xgpu_vulkan_lt2_pt_camo_draw_refined(vkstream_glass.layer, depth_image,
+				batch_viewport, batch_rect, need_clear, refined_draws, refined_count))
+			{
+				any_layer = 1;
+				need_clear = 0;
+				vkstream_glass.clean = 0;
+			}
+			else
+			{
+				/* Graceful fallback if primary camera wasn't populated (e.g. non-VisBuf mode 0) */
+				memset(entry_is_refined, 0, count);
+				stock_count = count;
+			}
+		}
+
+		if (stock_count > 0u)
 		{
 			const struct glass_batch_entry *prev_applied = NULL;
 
+			vkstream_s->bound_mode = 3;
+			vkstream_s->bound_color = vkstream_glass.layer;
+			vkstream_s->bound_depth = depth_image;
+			vkstream_s->bound_base = 0;
+			vkstream_s->bound_views = 1;
+			xgpu_vulkan_set_target_views(vkstream_glass.layer, depth_image, 0, 1);
+			if (vkstream_pt_collapse_d3d8())
+				xgpu_vulkan_pass_next_hint(XGPU_VK_HINT_DEPTH_READ_ONLY);
+			if (need_clear)
+				xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS,
+					zero, 1.0f, 0);
+			vkstream_glass.clean = 0;
 			for (i = 0; i < count; i++)
 			{
 				struct draw_input input;
 
+				if (entry_is_refined[i])
+					continue;
 				glass_batch_apply(&pt_camo_batch.entries[i], prev_applied);
 				prev_applied = &pt_camo_batch.entries[i];
 				pt_camo_batch_make_input(&pt_camo_batch.entries[i], &input);
 				if (pt_custom_frag_draw(&input, frag, 1))
 					any_layer = 1;
 			}
+			vkstream_coalesced_draw_flush();
 		}
-		vkstream_coalesced_draw_flush();
 		if (vkstream_pass_trace.active)
 			vkstream_pt_pass_trace_mark("pt_camo_layer", vkstream_glass.layer, depth_image, pt_camo_batch.category);
 
@@ -3376,6 +3464,23 @@ static int pt_camo_batch_enqueue(const struct draw_input *input)
 	}
 	pt_camo_batch.count++;
 	return 1;
+}
+
+/* Suppress Halo's stock low-poly D3D8 active-camo Pass 1 (both depth-only and
+partial-cloak classic model draw) whenever the cloaked unit has a live canonical
+posed refined RT skinned mesh: partial cloak keeps its refined VisBuf base model,
+and Pass 2 rasterizes the exact refined mesh into vkstream_glass.layer + depth. */
+static int pt_camo_pass1_skip_refined(void)
+{
+	uint32_t obj_key;
+
+	if (!vkstream_pt_native_transparents_on() || vkstream_sky.category != TRACED_GLASS_CATEGORY ||
+		!xgpu_vulkan_lt2_primary_mode() || !xgpu_vulkan_lt2_reflect_glass_ready())
+		return 0;
+	obj_key = pt_camo_object_key_from_material(vkstream_s->uniforms.material);
+	if (!obj_key)
+		return 0;
+	return xgpu_vulkan_rt_camo_mesh(obj_key, NULL);
 }
 
 /* Allow multi-part active-camo Pass 1 draws (depth-only when intensity==1.0, or opaque base
@@ -5070,6 +5175,8 @@ static void draw_walk(const struct draw_input *input)
 			if (pt_camo_cache_blit_take(input))
 				return;
 			if (pt_camo_batch_enqueue(input))
+				return;
+			if (pt_camo_pass1_skip_refined())
 				return;
 			if (pt_camo_batch_allows_pass1())
 			{

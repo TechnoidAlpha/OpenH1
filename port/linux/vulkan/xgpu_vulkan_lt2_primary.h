@@ -38,4 +38,21 @@ struct xgpu_vulkan_lt2_primary_params
 
 int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *params);
 
+struct xgpu_vulkan_lt2_camo_refined_draw
+{
+	uint32_t corners_at;
+	uint32_t skinned_at;
+	uint32_t triangle_count;
+	float root_transform[3][4];
+	float tint[3];
+	float intensity;
+	float refract_scale;
+	float distance_falloff;
+	int edge_density_tint;
+};
+
+int xgpu_vulkan_lt2_pt_camo_draw_refined(struct xgpu_vulkan_image *layer,
+	struct xgpu_vulkan_image *depth, const int32_t viewport[4], const int32_t scissor[4],
+	int clear_layer, const struct xgpu_vulkan_lt2_camo_refined_draw *draws, uint32_t draw_count);
+
 #endif

@@ -392,6 +392,7 @@ struct rt_skinned
 	uint32_t refit_count, static_frames;
 	uint8_t needs_rebuild;
 	uint8_t first_person;
+	uint8_t camo_only;
 	uint8_t blas_due;
 	uint64_t last_skin_serial;
 	uint64_t last_blas_serial;

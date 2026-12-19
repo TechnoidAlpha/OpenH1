@@ -488,6 +488,13 @@ int world_rt_source_model_colours(long id, long shader, double game_time, unsign
 	return 0;
 }
 
+int world_rt_source_model_colours_with_shading(long id, long shader, double game_time,
+	struct world_rt_source_shading const *shading, unsigned int *si, unsigned int *cc)
+{
+	(void)shading;
+	return world_rt_source_model_colours(id, shader, game_time, si, cc);
+}
+
 void halo_world_rt_instance_colours(unsigned int const *words, unsigned long count)
 {
 	(void)words;
@@ -1238,6 +1245,64 @@ static void named_case(void)
 	CHECK(!world_rt_material_named(tag, 0, 0), "a material with the pass off");
 }
 
+/* Live Classic <-> Path Tracing toggle (F8 14.20.08):
+ * Starting in Classic (render_on = 0) populates world_rt.definitions[] with
+ * collision-only geometry at detail 0 and builds the collision BSP. Toggling
+ * Path Tracing ON live (render_on = 1) without unloading the map MUST upgrade
+ * BOTH the BSP AND close-up detail-0 objects to indexed render meshes (never
+ * returning stale collision-only cache slots), and toggling Classic -> PT again
+ * must reuse the resident PT render meshes with zero redundant rebuilds. */
+static void toggle_case(void)
+{
+	struct world_ao_instance const *bsp_classic, *obj_classic;
+	struct world_ao_instance const *bsp_pt, *obj_pt;
+	unsigned long bsp_classic_mesh, obj_classic_mesh;
+	unsigned long bsp_pt_mesh, obj_pt_mesh;
+	int meshes_after_pt, asked_after_pt;
+
+	render_on = 0;
+	model_on = 1;
+	world_rt_frame(1);
+	bsp_classic = instance_of(0, WORLD_RT_STRUCTURE);
+	obj_classic = instance_of(4, WORLD_RT_OBJECT);
+	CHECK(bsp_classic && obj_classic, "classic mode emitted structure and object 4");
+	bsp_classic_mesh = bsp_classic->mesh;
+	obj_classic_mesh = obj_classic->mesh;
+	CHECK(render_filled == 0 && model_asked == 0, "classic mode stayed collision-only: render=%d model=%d",
+		render_filled, model_asked);
+
+	/* Live toggle Classic -> PT (same map, no world_rt_map_unloaded!) */
+	render_on = 1;
+	world_rt_frame(2);
+	bsp_pt = instance_of(0, WORLD_RT_STRUCTURE);
+	obj_pt = instance_of(4, WORLD_RT_OBJECT);
+	CHECK(bsp_pt && obj_pt, "PT mode emitted structure and object 4");
+	bsp_pt_mesh = bsp_pt->mesh;
+	obj_pt_mesh = obj_pt->mesh;
+	CHECK(render_filled == 1 && model_asked > 0, "PT toggle built render BSP and model: render=%d model=%d",
+		render_filled, model_asked);
+	CHECK(bsp_pt_mesh != bsp_classic_mesh, "BSP upgraded from collision mesh %lu to render mesh %lu",
+		bsp_classic_mesh, bsp_pt_mesh);
+	CHECK(obj_pt_mesh != obj_classic_mesh, "detail-0 object 4 upgraded from collision mesh %lu to render mesh %lu",
+		obj_classic_mesh, obj_pt_mesh);
+	meshes_after_pt = mesh_count;
+	asked_after_pt = model_asked;
+
+	/* Toggle back PT -> Classic -> PT: zero redundant mesh uploads, exact cache hits */
+	render_on = 0;
+	world_rt_frame(3);
+	CHECK(instance_of(0, WORLD_RT_STRUCTURE)->mesh == bsp_pt_mesh, "render BSP kept across PT -> Classic toggle");
+	CHECK(instance_of(4, WORLD_RT_OBJECT)->mesh == obj_classic_mesh, "back to classic object 4 mesh");
+
+	render_on = 1;
+	world_rt_frame(4);
+	CHECK(instance_of(0, WORLD_RT_STRUCTURE)->mesh == bsp_pt_mesh, "re-entered PT BSP mesh from cache");
+	CHECK(instance_of(4, WORLD_RT_OBJECT)->mesh == obj_pt_mesh, "re-entered PT object 4 mesh from cache");
+	CHECK(mesh_count == meshes_after_pt && model_asked == asked_after_pt,
+		"second PT toggle reused resident meshes with zero rebuilds: meshes=%d/%d asked=%d/%d",
+		mesh_count, meshes_after_pt, model_asked, asked_after_pt);
+}
+
 int main(int argc, char **argv)
 {
 	const char *name = argc > 1 ? argv[1] : "";
@@ -1258,6 +1323,8 @@ int main(int argc, char **argv)
 		order_case();
 	else if (!strcmp(name, "named"))
 		named_case();
+	else if (!strcmp(name, "toggle"))
+		toggle_case();
 	else
 		return 2;
 	return 0;

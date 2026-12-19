@@ -666,3 +666,28 @@ def test_pt_registry_wave64_opt_out_and_stage_guard(tmp_path):
         check=True,
     )
     subprocess.run([str(binary)], check=True)
+
+
+def test_pt_light_now_contiguous_contract():
+    """PT_IMG_LIGHT_NOW must stay contiguous ([0..W-1] diffuse, [W..2*W-1] specular)
+    across pt_wavefront, pt_denoise, xgpu_vulkan_pt_resolve, and lt2_pt_reblur_atrous."""
+    wf_src = (PT_DIR / "pt_wavefront.c").read_text(encoding="utf-8")
+    denoise_src = (PT_DIR / "pt_denoise.c").read_text(encoding="utf-8")
+    resolve_src = (PT_DIR.parent / "xgpu_vulkan_pt_resolve.c").read_text(encoding="utf-8")
+    atrous_src = (PT_DIR.parent / "lt" / "lt2_pt_reblur_atrous.comp").read_text(encoding="utf-8")
+
+    # pt_wavefront must never emit PT_READ_FLAG_INTERLEAVED or set wf_interleaved_this_frame = 1.
+    assert "wf_interleaved_this_frame = 1" not in wf_src
+    assert not re.search(r"wf\.read\[1\]\s*\|=.*PT_READ_FLAG_INTERLEAVED", wf_src)
+
+    # Both ReBLUR and fallback resolve must keep interleaved_light = 0.
+    assert re.search(r"\binterleaved_light\s*=\s*0\s*;", denoise_src)
+    assert re.search(r"\binterleaved_light\s*=\s*0\s*;", resolve_src)
+    assert not re.search(r"\binterleaved_light\s*=\s*\(", resolve_src)
+
+    # ReBLUR SPEC_FINAL_COMPOSE must write specular (w_s) unconditionally, never gated on !fuse_compose.
+    final_idx = atrous_src.rfind("imageStore(lt2_float_out[PT_IMG_LIGHT_NOW], w_d")
+    assert final_idx != -1
+    final_tail = atrous_src[final_idx:]
+    assert "if (!fuse_compose)" not in final_tail
+    assert "imageStore(lt2_float_out[PT_IMG_LIGHT_NOW], w_s" in final_tail

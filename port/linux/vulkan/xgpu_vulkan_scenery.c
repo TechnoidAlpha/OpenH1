@@ -66,51 +66,119 @@ static int scenery_env_enabled(const char *var_name)
 
 /* ---------- Biome detection & shader classification */
 
+static int scenery_is_non_bsp_path(const char *folded)
+{
+	if (!folded || !folded[0])
+		return 1;
+	return strstr(folded, "devices/") != NULL || strstr(folded, "scenery/") != NULL ||
+		strstr(folded, "weapons/") != NULL || strstr(folded, "vehicles/") != NULL ||
+		strstr(folded, "characters/") != NULL || strstr(folded, "effects/") != NULL ||
+		strstr(folded, "decals/") != NULL || strstr(folded, "sky/") != NULL ||
+		strstr(folded, "ui/") != NULL || strstr(folded, "powerups/") != NULL ||
+		strstr(folded, "items/") != NULL;
+}
+
+static int scenery_is_terrain_pbr_shader(const char *folded);
+
+struct scenery_biome_rule
+{
+	const char *prefix;
+	uint32_t biome;
+	int is_mp;
+};
+
+static uint32_t scenery_pick_biome_tier(const struct scenery_biome_rule *rules,
+	const uint32_t *votes, size_t rule_count)
+{
+	int has_mp = 0;
+	size_t r;
+	size_t best_rule = rule_count;
+	uint32_t best_votes = 0u;
+
+	for (r = 0; r < rule_count; r++)
+	{
+		if (rules[r].is_mp && votes[r] > 0u)
+		{
+			has_mp = 1;
+			break;
+		}
+	}
+	for (r = 0; r < rule_count; r++)
+	{
+		if (has_mp && !rules[r].is_mp)
+			continue;
+		if (votes[r] > best_votes)
+		{
+			best_votes = votes[r];
+			best_rule = r;
+		}
+	}
+	return best_rule < rule_count ? rules[best_rule].biome : UINT32_MAX;
+}
+
 uint32_t xgpu_vulkan_scenery_detect_map_biome(const char *const *names, uint32_t count)
 {
-	static const struct
-	{
-		const char *prefix;
-		uint32_t biome;
-	} rules[] = {
-		{ "levels/d20/",              XGPU_SCENERY_ROCK_VOLCANIC },
-		{ "levels/test/bloodgulch/",  XGPU_SCENERY_ROCK_DESERT   },
-		{ "levels/test/sidewinder/",  XGPU_SCENERY_ROCK_SNOW     },
-		{ "levels/c10/",              XGPU_SCENERY_ROCK_FOREST   },
-		{ "levels/c40/",              XGPU_SCENERY_ROCK_SNOW     },
-		{ "levels/b40/",              XGPU_SCENERY_ROCK_SNOW     },
-		{ "levels/a30/",              XGPU_SCENERY_ROCK_FOREST   },
-		{ "levels/a50/",              XGPU_SCENERY_ROCK_DESERT   },
-		{ "levels/test/beavercreek/", XGPU_SCENERY_ROCK_FOREST   },
-		{ "levels/test/ratrace/",     XGPU_SCENERY_ROCK_DESERT   },
-		{ "levels/b30/",              XGPU_SCENERY_ROCK_BEACH    },
+	static const struct scenery_biome_rule rules[] = {
+		{ "levels/d20/",              XGPU_SCENERY_ROCK_VOLCANIC, 0 },
+		{ "levels/test/bloodgulch/",  XGPU_SCENERY_ROCK_DESERT,   1 },
+		{ "levels/test/sidewinder/",  XGPU_SCENERY_ROCK_SNOW,     1 },
+		{ "levels/c40/",              XGPU_SCENERY_ROCK_SNOW,     0 },
+		{ "levels/b40/",              XGPU_SCENERY_ROCK_SNOW,     0 },
+		{ "levels/c10/",              XGPU_SCENERY_ROCK_FOREST,   0 },
+		{ "levels/a30/",              XGPU_SCENERY_ROCK_FOREST,   0 },
+		{ "levels/a50/",              XGPU_SCENERY_ROCK_DESERT,   0 },
+		{ "levels/test/beavercreek/", XGPU_SCENERY_ROCK_FOREST,   1 },
+		{ "levels/test/ratrace/",     XGPU_SCENERY_ROCK_DESERT,   1 },
+		{ "levels/b30/",              XGPU_SCENERY_ROCK_BEACH,    0 },
 	};
-	const size_t rule_count = sizeof(rules) / sizeof(rules[0]);
-	size_t best_rule = rule_count;
-	uint32_t i;
+	enum { RULE_COUNT = sizeof(rules) / sizeof(rules[0]) };
+	uint32_t ground_votes[RULE_COUNT];
+	uint32_t bsp_votes[RULE_COUNT];
+	uint32_t all_votes[RULE_COUNT];
+	uint32_t i, biome;
 	char folded[256];
 
 	if (!names || !count)
 		return UINT32_MAX;
-	for (i = 0; i < count; i++)
+	memset(ground_votes, 0, sizeof(ground_votes));
+	memset(bsp_votes, 0, sizeof(bsp_votes));
+	memset(all_votes, 0, sizeof(all_votes));
+
+	/* Classify map biome from the BSP's actual terrain/ground shaders first, then
+	 * non-prop BSP shaders (e.g. indoor maps like ratrace), falling back to the full
+	 * material table only if no BSP shaders match. Shared cross-map props/Flood/device
+	 * materials (e.g. levels/c10/ referenced by c40/b40, or levels/d20/ by a50) can
+	 * never hijack a map's ground biome. */
+	for (i = 0u; i < count; i++)
 	{
 		size_t r;
 
 		if (!names[i] || !names[i][0])
 			continue;
 		scenery_fold_copy(names[i], folded, sizeof(folded));
-		for (r = 0; r < best_rule; r++)
+		for (r = 0; r < RULE_COUNT; r++)
 		{
 			if (strstr(folded, rules[r].prefix) != NULL)
 			{
-				best_rule = r;
+				all_votes[r]++;
+				if (!scenery_is_non_bsp_path(folded))
+				{
+					bsp_votes[r]++;
+					if (scenery_is_terrain_pbr_shader(folded))
+						ground_votes[r]++;
+				}
 				break;
 			}
 		}
-		if (best_rule == 0)
-			break;
 	}
-	return best_rule < rule_count ? rules[best_rule].biome : UINT32_MAX;
+
+	biome = scenery_pick_biome_tier(rules, ground_votes, RULE_COUNT);
+	if (biome != UINT32_MAX)
+		return biome;
+	biome = scenery_pick_biome_tier(rules, bsp_votes, RULE_COUNT);
+	if (biome != UINT32_MAX)
+		return biome;
+	return scenery_pick_biome_tier(rules, all_votes, RULE_COUNT);
 }
 
 int xgpu_vulkan_scenery_map_scope(const char *const *names, uint32_t count)
@@ -218,10 +286,7 @@ static int scenery_is_terrain_pbr_shader(const char *folded)
 	if (!folded || !folded[0])
 		return 0;
 	/* Never tag models, devices, weapons, vehicles, effects, skyboxes, or UI as terrain. */
-	if (strstr(folded, "devices/") || strstr(folded, "scenery/") || strstr(folded, "weapons/") ||
-		strstr(folded, "vehicles/") || strstr(folded, "characters/") || strstr(folded, "effects/") ||
-		strstr(folded, "decals/") || strstr(folded, "sky/") || strstr(folded, "ui/") ||
-		strstr(folded, "powerups/") || strstr(folded, "items/"))
+	if (scenery_is_non_bsp_path(folded))
 		return 0;
 	slash = strrchr(folded, '/');
 	leaf = slash ? (slash + 1) : folded;
@@ -429,6 +494,24 @@ uint32_t xgpu_vulkan_scenery_classify_shader_ex(const char *name, uint32_t map_b
 		if (out_profile)
 			*out_profile = XGPU_SCENERY_LAUNCHER_TUBES;
 		return XGPU_SCENERY_FAMILY_FP_LAUNCHER;
+	}
+	if (strcmp(folded, "weapons/sniper rifle/shaders/sniper rifle metal") == 0 ||
+		strcmp(folded, "weapons/sniper rifle/fp/shaders/sniper rifle metal") == 0)
+	{
+		if (!scenery_env_enabled("HALO_FP_FINISH"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (out_profile)
+			*out_profile = XGPU_SCENERY_SNIPER_METAL;
+		return XGPU_SCENERY_FAMILY_FP_SNIPER;
+	}
+	if (strcmp(folded, "weapons/sniper rifle/shaders/sniper rifle grip") == 0 ||
+		strcmp(folded, "weapons/sniper rifle/fp/shaders/sniper rifle grip") == 0)
+	{
+		if (!scenery_env_enabled("HALO_FP_FINISH"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (out_profile)
+			*out_profile = XGPU_SCENERY_SNIPER_GRIP;
+		return XGPU_SCENERY_FAMILY_FP_SNIPER;
 	}
 	if (strncmp(folded, "vehicles/warthog/shaders/", 25) == 0 ||
 		strncmp(folded, "vehicles/rwarthog/shaders/", 26) == 0)

@@ -60,6 +60,10 @@ enum
 	tree's emitters alone (xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_GLOW: no ray
 	meets them), lit by the frame's glows (halo_world_rt_glows) */
 	WORLD_RT_GLOW = 32,
+	/* fully active-camouflaged skinned object: posed by GPU skinning so
+	active-camo refraction renders the canonical refined mesh, while kept
+	out of opaque TLAS and opaque VisBuf (xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_CAMO) */
+	WORLD_RT_CAMO = 64,
 	/* (a GLOW instance's pad) the structure's own additive surfaces (its
 	glows), still: lt2's bake lights them, not the objects' glow lights
 	(xgpu_stream.h's XGPU_WORLD_AO_INSTANCE_STILL_GLOW) */

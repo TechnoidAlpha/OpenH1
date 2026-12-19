@@ -75,10 +75,9 @@ struct xgpu_vulkan_image *xgpu_vulkan_pt_resolve(struct xgpu_vulkan_lt2_frame *f
 		if (cd && cd->width == frame->full_width && cd->height == frame->full_height)
 			fuse_compose = 1;
 	}
-	/* Wave 73: In quad_di + fused compose mode, horizontally interleave diffuse at (2*x, y)
-	 * and specular at (2*x+1, y) inside 2*W x H R11G11B10F: hardware TMU/ROP pack/unpack
-	 * (zero software RGB9E5 ALU) AND adjacent 4-byte texels share the exact same 64B cache line! */
-	interleaved_light = (spec_wf >= 15 && fuse_compose);
+	/* Keep PT_IMG_LIGHT_NOW in the canonical contiguous layout ([0..W-1] diffuse,
+	 * [W..2*W-1] specular) matching pt_denoise, compose_pt.frag, and rt_bounce_add. */
+	interleaved_light = 0;
 	if (composed_out)
 		*composed_out = 0;
 	if (xgpu_vulkan_lt2_settings_fresh(&generation))

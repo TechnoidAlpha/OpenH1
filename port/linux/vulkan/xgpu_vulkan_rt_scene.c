@@ -978,6 +978,7 @@ void xgpu_vulkan_rt_instances(const struct xgpu_world_ao_instance *instances, ui
 	{
 		rt.skinned[index]->named = 0;
 		rt.skinned[index]->first_person = 0;
+		rt.skinned[index]->camo_only = 0;
 	}
 	for (index = 0; index < count; index++)
 	{
@@ -991,6 +992,8 @@ void xgpu_vulkan_rt_instances(const struct xgpu_world_ao_instance *instances, ui
 			object->named = 1;
 			if (instances[index].kind == XGPU_WORLD_AO_INSTANCE_FIRST_PERSON)
 				object->first_person = 1;
+			if (instances[index].kind == XGPU_WORLD_AO_INSTANCE_CAMO)
+				object->camo_only = 1;
 		}
 	}
 	for (index = 0; index < rt.skinned_count;)

@@ -256,6 +256,7 @@ struct world_rt_definition
 	/* (as drawn) the detail its model's mesh is of (world_rt_source_detail:
 	an entry each detail drawn); 0 otherwise */
 	short detail;
+	unsigned char render_geometry;
 	short node_count;
 	short boxed;
 	/* (as drawn) its meshes are its model's as drawn; or
@@ -485,6 +486,7 @@ this map, world_rt_material_of) */
 	asked), the render meshes' bytes held (estimated), the skinned objects'
 	posed this frame, and whether it was logged as past */
 	int render_geometry, budgeted;
+	int render_geometry_ready, last_render_geometry;
 	unsigned long long budget, render_bytes, skinned_bytes;
 	int past_logged;
 	/* (said: the objects traced as their own permutations; the last said) */
@@ -819,9 +821,48 @@ the collision geometry, as before it */
 static void world_rt_render_mode(void)
 {
 	const char *mode = config_string("debug.rt_render_geometry");
+	int new_render_geometry = !strcmp(mode, "on") || (!strcmp(mode, "auto") && lt_lights_pass_on());
 
-	world_rt.render_geometry = !strcmp(mode, "on") || (!strcmp(mode, "auto") && lt_lights_pass_on());
+	world_rt.render_geometry = new_render_geometry;
 	world_rt.budgeted = world_rt.render_geometry && strcmp(mode, "on") != 0;
+	if (world_rt.render_geometry_ready && world_rt.render_geometry != world_rt.last_render_geometry)
+	{
+		/* Mode transition (Classic <-> Path Tracing): invalidate all incremental
+		frame diffing and stable-instance caches so the host receives a complete,
+		consistent scene for the new geometry mode. Definitions are keyed by
+		(definition, detail, render_geometry) so prior render meshes stay resident
+		across rapid A/B toggles without ever serving stale collision-only entries. */
+		world_rt.instances_sent = 0;
+		world_rt.colours_sent = 0;
+		world_rt.glows_sent = 0;
+		world_rt.facts_valid = 0;
+		world_rt.eval_frame_sent = 0;
+		world_rt.sent_count = 0;
+		world_rt.sent_pose_count = 0;
+		world_rt.sent_colour_count = 0;
+		world_rt.sent_glow_count = 0;
+		world_rt.stable_count = 0;
+		world_rt.stable_static_end = 0;
+		world_rt.stable_age = 0;
+		world_rt.stable_active_count = 0;
+		world_rt.stable_identity_packed = 0;
+		world_rt.stable_tomb_mesh = 0;
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+		world_rt.pose_diff_ready = 0;
+#endif
+#ifndef HARNESS_H
+		world_rt.kf_sent_count = 0;
+		if (world_rt.still_xforms)
+		{
+			long sx;
+
+			for (sx = 0; sx < WORLD_RT_STILL_XFORMS; sx++)
+				world_rt.still_xforms[sx].id = -1;
+		}
+#endif
+	}
+	world_rt.last_render_geometry = world_rt.render_geometry;
+	world_rt.render_geometry_ready = 1;
 	if (!world_rt.budget)
 	{
 		char const *given = getenv("HALO_RT_GEOMETRY_BUDGET_MB");
@@ -899,6 +940,20 @@ static void world_rt_structure(void)
 	{
 		if (world_rt.render_due)
 			world_rt_structure_render();
+		else if (world_rt.render_geometry && bsp_index >= 0 && bsp_index < WORLD_RT_BSPS &&
+			world_rt.structure != world_rt.bsps[bsp_index].render)
+		{
+			world_rt.stable_count = 0;
+			world_rt.stable_static_end = 0;
+			world_rt.stable_age = 0;
+			world_rt.stable_active_count = 0;
+			world_rt.stable_identity_packed = 0;
+			world_rt.stable_tomb_mesh = 0;
+			if (world_rt.bsps[bsp_index].render)
+				world_rt.structure = world_rt.bsps[bsp_index].render;
+			else
+				world_rt_structure_render();
+		}
 		return;
 	}
 	world_rt.bsp_index = bsp_index;
@@ -2941,20 +2996,26 @@ static struct world_rt_definition *world_rt_definition(long definition, short de
 	}
 	if (!world_rt.render_geometry)
 		detail = 0;
-	slot = (((unsigned long)definition + (unsigned long)detail * 40503UL) * 2654435761UL) & (WORLD_RT_DEFINITIONS - 1);
-	for (probes = 0; probes < WORLD_RT_DEFINITIONS; probes++, slot = (slot + 1) & (WORLD_RT_DEFINITIONS - 1))
 	{
-		entry = &world_rt.definitions[slot];
-		if (entry->definition == definition && entry->detail == detail)
-			return entry;
-		if (entry->definition == -1)
-			break;
+		unsigned char mode = world_rt.render_geometry ? 1u : 0u;
+
+		slot = (((unsigned long)definition + (unsigned long)detail * 40503UL +
+			(unsigned long)mode * 1315423911UL) * 2654435761UL) & (WORLD_RT_DEFINITIONS - 1);
+		for (probes = 0; probes < WORLD_RT_DEFINITIONS; probes++, slot = (slot + 1) & (WORLD_RT_DEFINITIONS - 1))
+		{
+			entry = &world_rt.definitions[slot];
+			if (entry->definition == definition && entry->detail == detail && entry->render_geometry == mode)
+				return entry;
+			if (entry->definition == -1)
+				break;
+		}
+		if (probes == WORLD_RT_DEFINITIONS)
+			return NULL;
+		memset(entry, 0, sizeof(*entry));
+		entry->definition = definition;
+		entry->detail = detail;
+		entry->render_geometry = mode;
 	}
-	if (probes == WORLD_RT_DEFINITIONS)
-		return NULL;
-	memset(entry, 0, sizeof(*entry));
-	entry->definition = definition;
-	entry->detail = detail;
 	entry->node_count = world_rt_source_definition(definition, entry->sphere, &item);
 	if (entry->node_count > WORLD_RT_NODES)
 		entry->node_count = WORLD_RT_NODES;
@@ -3709,7 +3770,7 @@ static int world_rt_instance_facts(long count)
 		}
 		still = kind == WORLD_RT_STRUCTURE && object == -1 ? 1 :
 			kind == WORLD_RT_FIRST_PERSON || kind == WORLD_RT_PLAYER || kind == WORLD_RT_GLOW ||
-			kind == WORLD_RT_INACTIVE ? 0 :
+			kind == WORLD_RT_CAMO || kind == WORLD_RT_INACTIVE ? 0 :
 			world_rt_source_still(object);
 		world_rt.facts[index][1] = (still ? WORLD_RT_FACT_STILL : 0u) |
 			(kind == WORLD_RT_OBJECT && world_rt_source_placed(object) ? WORLD_RT_FACT_PLACED : 0u);
@@ -3892,8 +3953,9 @@ static int world_rt_preload_materials(struct world_rt_preload_count *counted, st
 /* (world_rt_definition's table) whether a definition's detail has its entry */
 static int world_rt_definition_kept(long definition, short detail)
 {
-	unsigned long slot = (((unsigned long)definition + (unsigned long)detail * 40503UL) * 2654435761UL) &
-		(WORLD_RT_DEFINITIONS - 1);
+	unsigned char mode = world_rt.render_geometry ? 1u : 0u;
+	unsigned long slot = (((unsigned long)definition + (unsigned long)detail * 40503UL +
+		(unsigned long)mode * 1315423911UL) * 2654435761UL) & (WORLD_RT_DEFINITIONS - 1);
 	long probes;
 
 	for (probes = 0; world_rt.definitions && probes < WORLD_RT_DEFINITIONS;
@@ -3901,7 +3963,8 @@ static int world_rt_definition_kept(long definition, short detail)
 	{
 		if (world_rt.definitions[slot].definition == -1)
 			return 0;
-		if (world_rt.definitions[slot].definition == definition && world_rt.definitions[slot].detail == detail)
+		if (world_rt.definitions[slot].definition == definition && world_rt.definitions[slot].detail == detail &&
+			world_rt.definitions[slot].render_geometry == mode)
 			return 1;
 	}
 	return 0;
@@ -4738,7 +4801,7 @@ void world_rt_frame(unsigned long frame)
 	world_rt_structure();
 	/* (the map's inactive campaign BSPs and object types', once, as it loads;
 	their alpha maps read with this frame's textures before rt_settle()) */
-	if (!world_rt.preloaded)
+	if (!world_rt.preloaded && world_rt.render_geometry)
 	{
 		world_rt_preload_bsps();
 		world_rt_preload();
@@ -4787,8 +4850,11 @@ void world_rt_frame(unsigned long frame)
 		int structure = object->baked || (lt_pass && world_proxies_source_lightmapped(object->id));
 		unsigned long owner = structure ? 0 : world_rt_owner(object->held ? object->holder : object->id);
 		/* (the body a local player sees from in first person: its own mask,
-		as drawn) */
-		unsigned int kind = structure ? WORLD_RT_STRUCTURE : object->first_person && world_rt.render_geometry ?
+		as drawn; a fully active-camouflaged unit in PT mode is posed via
+		WORLD_RT_CAMO so active-camo refraction renders its canonical refined
+		skinned mesh without entering opaque VisBuf or TLAS) */
+		unsigned int kind = object->camouflaged >= 2 ? WORLD_RT_CAMO :
+			structure ? WORLD_RT_STRUCTURE : object->first_person && world_rt.render_geometry ?
 			WORLD_RT_PLAYER : WORLD_RT_OBJECT;
 
 		short node_count, node_index, permutation_count;
@@ -4797,6 +4863,9 @@ void world_rt_frame(unsigned long frame)
 #if defined(HALO_GUEST) && !defined(HARNESS_H)
 		long first_inst;
 #endif
+
+		if (object->camouflaged && !world_rt.render_geometry)
+			continue;
 
 		/* (as drawn: at the detail it is drawn at, render_model's; but with
 		the ray-traced lighting an object of its still world (one the
@@ -4827,6 +4896,8 @@ void world_rt_frame(unsigned long frame)
 			}
 		}
 		if (!definition || definition->node_count <= 0)
+			continue;
+		if (kind == WORLD_RT_CAMO && !definition->skinned)
 			continue;
 		/* port: an object whose definition says it casts no shadow (b30's
 		ring overhead, foliage and trees outside the lightmap's placements)
@@ -5051,7 +5122,7 @@ void world_rt_frame(unsigned long frame)
 				{
 					long glow_save = world_rt.glow_count;
 
-					if (definition->glow_count > 0 && !sky && lt_pass &&
+					if (kind != WORLD_RT_CAMO && definition->glow_count > 0 && !sky && lt_pass &&
 						!dynamic_lights_fixture_lit(object->id))
 						world_rt_glows_add(definition, object->id, owner, node_count, &count,
 							world_rt.kf_inst_node);
@@ -5181,7 +5252,7 @@ void world_rt_frame(unsigned long frame)
 			light fixture lit live: its light is its spot, its lens's glow that
 			light seen. port: a held weapon's too, lt2's light of its own,
 			xgpu_vulkan_rt_glowing) */
-			if (definition->glow_count > 0 && !sky && lt_pass &&
+			if (kind != WORLD_RT_CAMO && definition->glow_count > 0 && !sky && lt_pass &&
 				!dynamic_lights_fixture_lit(object->id))
 				world_rt_glows_add(definition, object->id, owner, node_count, &count,
 #if defined(HALO_GUEST) && !defined(HARNESS_H)
@@ -5392,6 +5463,10 @@ void world_rt_frame(unsigned long frame)
 		world_rt_source_first_person_next();
 	}
 	world_rt_alpha_textures_flush();
+	/* Send material names & evals BEFORE poses/keyframes so host pending mesh
+	refinement (warthog_r8, chief_mp_r15, etc.) resolves before any rt.skinned[]
+	instance binds to an unrefined mesh ID on frame 0. */
+	world_rt_material_evals_frame();
 	world_rt_poses_send(pose_count);
 #ifndef HARNESS_H
 	if (gpu_interp_on)
@@ -5411,7 +5486,6 @@ void world_rt_frame(unsigned long frame)
 		world_rt.kf_sent_count = 0;
 	}
 #endif
-	world_rt_material_evals_frame();
 	count = world_rt_stable_remap(count, static_end);
 	world_rt_instance_colours(count);
 	world_rt_glows_send();
@@ -5586,6 +5660,8 @@ void world_rt_map_unloaded(void)
 	world_rt.bsp_index = -1;
 	world_rt.render_due = 0;
 	world_rt.preloaded = world_rt.preloading = 0;
+	world_rt.render_geometry_ready = 0;
+	world_rt.last_render_geometry = 0;
 	{
 		int bsp_index;
 
@@ -5859,9 +5935,9 @@ static int world_rt_bsp_has_water(void)
 
 #define BLOOD_TRACK_RING_MAX 128u
 #define BLOOD_TRACK_ACTORS_MAX 32u
-#define BLOOD_TRACK_LIFETIME_SEC 48.0f
-#define BLOOD_TRACK_FADE_START_SEC 18.0f
-#define BLOOD_TRACK_SOAK_MAX_AGE_SEC 35.0f
+#define BLOOD_TRACK_LIFETIME_SEC 90.0f
+#define BLOOD_TRACK_FADE_START_SEC 40.0f
+#define BLOOD_TRACK_SOAK_MAX_AGE_SEC 90.0f
 #define BLOOD_TRACK_RANGE_SQ (40.0f * 40.0f)
 
 struct blood_track_slot
@@ -6153,7 +6229,7 @@ static int blood_track_find_puddle(
 
 		if ((d->species_flags & (WORLD_RT_BLOOD_FLAG_BOOTPRINT | WORLD_RT_BLOOD_FLAG_TIRE)) != 0u)
 			continue;
-		if (d->intensity <= 0.28f || d->age_sec >= BLOOD_TRACK_SOAK_MAX_AGE_SEC)
+		if (d->intensity <= 0.16f || d->age_sec >= BLOOD_TRACK_SOAK_MAX_AGE_SEC)
 			continue;
 		nz_abs = fabsf(d->normal[2]);
 		if (nz_abs <= 0.55f)
@@ -6169,7 +6245,7 @@ static int blood_track_find_puddle(
 		if (d2 >= soak_r * soak_r)
 			continue;
 
-		dense_r = eff_r * 0.36f;
+		dense_r = eff_r * 0.30f;
 		if (d2 < dense_r * dense_r)
 			dense = 1;
 		if (!found || d2 < best_d2)
@@ -6184,8 +6260,8 @@ static int blood_track_find_puddle(
 				nz = -nz;
 			}
 			fresh = 1.0f - (d->age_sec / BLOOD_TRACK_SOAK_MAX_AGE_SEC);
-			if (fresh < 0.35f)
-				fresh = 0.35f;
+			if (fresh < 0.55f)
+				fresh = 0.55f;
 			else if (fresh > 1.0f)
 				fresh = 1.0f;
 			found = 1;
@@ -6491,14 +6567,14 @@ static unsigned int world_rt_blood_tracks_update(
 						in_puddle = blood_track_find_puddle(
 							decals, base_count,
 							pos.x, pos.y, pos.z,
-							0.42f, 0.0f, 0.30f,
+							0.62f, 0.04f, 0.35f,
 							&p_species, p_norm, &in_dense_center, &p_freshness);
 						if (in_puddle)
 						{
 							actor = blood_track_actor_find(iterator.index, 1);
 							if (actor)
 							{
-								float target_wet = 0.72f * p_freshness;
+								float target_wet = 1.0f * p_freshness;
 								actor->is_vehicle = 0;
 								if (target_wet > actor->wetness)
 									actor->wetness = target_wet;
@@ -6586,15 +6662,15 @@ static unsigned int world_rt_blood_tracks_update(
 									nx, ny, nz,
 									tx, ty, 0.0f,
 									boot_r, 1.0f, 0.22f,
-									actor->wetness * 0.78f,
+									actor->wetness * 0.92f,
 									flags, seed);
 
 								actor->step_parity ^= 1u;
 								actor->dist_accum -= stride;
 								if (actor->dist_accum > stride)
 									actor->dist_accum = 0.0f;
-								/* Steep exponential fade: 3-4 visible steps out of a fresh puddle */
-								actor->wetness *= 0.48f;
+								/* Gradual exponential fade: 5-6 crisp steps out of a combat blood puddle */
+								actor->wetness *= 0.74f;
 								if (actor->wetness <= 0.08f)
 									actor->wetness = 0.0f;
 							}

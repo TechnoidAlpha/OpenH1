@@ -314,7 +314,7 @@ float blood_eval_bootprint(vec2 q_iso, bool is_right, float seed_f, float intens
     // Wetness-driven pressure fade + porous sand-grain breakup: early steps leave soft damp
     // heel/ball impressions absorbed into sand grains; later steps break up into subtle smudges
     // instead of repeating crisp cookie-cutter rubber stamps.
-    float wet_fill = smoothstep(0.16, 0.78, intensity);
+    float wet_fill = smoothstep(0.12, 0.72, intensity);
     float plateau = min(sole, 0.14);
     float groove_depth = mix(0.26, 0.16, wet_fill);
     float micro_n = blood_fbm3(q_iso * 9.5 + vec2(seed_f * 3.7, seed_f * 7.1));
@@ -324,7 +324,7 @@ float blood_eval_bootprint(vec2 q_iso, bool is_right, float seed_f, float intens
     float breakup = (micro_n - 0.50) * mix(0.055, 0.115, soil_absorb)
                   + (sand_grain - 0.50) * (0.085 * soil_absorb);
     float field = plateau - (1.0 - lug_soft) * groove_depth + breakup;
-    field -= (1.0 - wet_fill) * mix(0.048, 0.085, soil_absorb);
+    field -= (1.0 - wet_fill) * mix(0.022, 0.055, soil_absorb);
     return min(field, sole + 0.015);
 }
 
@@ -821,12 +821,12 @@ void main()
         }
         else if (track_frac > 0.5 && liquid_w < 0.15)
         {
-            // Bootprints & tire tracks: restrained organic stain absorbed into sand/surface grain
-            // (never opaque bright-red paint stamps).
-            float stain_max = mix(0.64, 0.50, soil_absorb);
+            // Bootprints & tire tracks: crisp wet print on hard floors/snow, organic absorbed
+            // stain on porous sand (never opaque bright-red paint stamps).
+            float stain_max = mix(0.84, 0.62, soil_absorb);
             float stain_w = clamp(cov * stain_max, 0.0, stain_max);
             vec3 absorbed = out_alb * mix(vec3(0.55), vec3(0.36, 0.28, 0.28), soil_absorb) + fluid_alb * mix(0.55, 0.28, soil_absorb);
-            vec3 target_track = mix(fluid_alb * 0.78, absorbed, soil_absorb * 0.85);
+            vec3 target_track = mix(fluid_alb * 0.88, absorbed, soil_absorb * 0.85);
             out_alb = mix(out_alb, target_track, stain_w);
         }
         else if (soil_absorb > 0.01)
