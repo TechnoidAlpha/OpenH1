@@ -581,41 +581,72 @@ static void case_draw_endgame(void)
 		rules.phase, rules.winner);
 }
 
-/* more solos than squads: the first 64 drawn get one each, the rest are out,
-no squad past the arrays */
+/* as many solos as there are squads play alone; one more and they play in
+twos (the odd one alone), as does a full game: nobody is left out, no squad
+past the arrays */
 static void case_solos_limit(void)
 {
+	static long const counts[] = { ROYALE_RULES_MAXIMUM_SQUADS, ROYALE_RULES_MAXIMUM_SQUADS + 1,
+		ROYALE_RULES_MAXIMUM_SLOTS };
 	struct royale_rules_settings glassed = settings;
-	int seen[ROYALE_RULES_MAXIMUM_SQUADS] = { 0 };
-	long slot;
-	int in = 0;
-	int out = 0;
+	unsigned index;
 
 	glassed.squad_size = 1;
-	royale_rules_reset(&rules);
-	for (slot = 0; slot < ROYALE_RULES_MAXIMUM_SLOTS; slot++)
-		royale_rules_join(&rules, slot);
-	while (rules.phase == ROYALE_RULES_PHASE_LOBBY)
-		royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
-	CHECK(rules.squad_count == ROYALE_RULES_MAXIMUM_SQUADS && rules.squads_alive == ROYALE_RULES_MAXIMUM_SQUADS,
-		"%d squads (%d alive) of %d solos", rules.squad_count, rules.squads_alive, ROYALE_RULES_MAXIMUM_SLOTS);
-	for (slot = 0; slot < ROYALE_RULES_MAXIMUM_SLOTS; slot++)
+	for (index = 0; index < sizeof(counts) / sizeof(counts[0]); index++)
 	{
-		struct royale_rules_slot const *entry = &rules.slots[slot];
+		int seen[ROYALE_RULES_MAXIMUM_SQUADS] = { 0 };
+		long count = counts[index];
+		long size = count > ROYALE_RULES_MAXIMUM_SQUADS ? 2 : 1;
+		long squads = (count + size - 1) / size;
+		long slot;
 
-		if (entry->squad == SLOT_NONE)
+		royale_rules_reset(&rules);
+		for (slot = 0; slot < count; slot++)
+			royale_rules_join(&rules, slot);
+		while (rules.phase == ROYALE_RULES_PHASE_LOBBY)
+			royale_rules_tick(&rules, &glassed, revivers, events, 77, gulag);
+		CHECK(rules.squad_count == squads && rules.squads_alive == squads, "%d squads (%d alive) of %ld solos",
+			rules.squad_count, rules.squads_alive, count);
+		for (slot = 0; slot < count; slot++)
 		{
-			CHECK(entry->state == ROYALE_RULES_ELIMINATED, "slot %ld with no squad in state %d", slot, entry->state);
-			out++;
-			continue;
+			struct royale_rules_slot const *entry = &rules.slots[slot];
+
+			CHECK(entry->squad < squads, "slot %ld of %ld in squad %d", slot, count, entry->squad);
+			CHECK(++seen[entry->squad] <= size, "slot %ld of %ld one too many in squad %d", slot, count, entry->squad);
+			CHECK(entry->state == ROYALE_RULES_ALIVE, "slot %ld of %ld in state %d", slot, count, entry->state);
 		}
-		CHECK(entry->squad < ROYALE_RULES_MAXIMUM_SQUADS, "slot %ld squad %d past the arrays", slot, entry->squad);
-		CHECK(!seen[entry->squad]++, "slot %ld shares squad %d", slot, entry->squad);
-		CHECK(entry->state == ROYALE_RULES_ALIVE, "slot %ld in a squad in state %d", slot, entry->state);
-		in++;
 	}
-	CHECK(in == ROYALE_RULES_MAXIMUM_SQUADS && out == ROYALE_RULES_MAXIMUM_SLOTS - ROYALE_RULES_MAXIMUM_SQUADS,
-		"%d played, %d out", in, out);
+}
+
+/* (Glassed's) one out watching who leaves is out for good, so the squadmate
+is asked to call nobody back; Royale's is left as it was */
+static void case_leave_watching(void)
+{
+	struct royale_rules_settings glassed = settings;
+	long a = 0;
+	int draws;
+
+	glassed.no_downs = TRUE;
+	glassed.bring_back = TRUE;
+	for (draws = 0; draws < 2; draws++)
+	{
+		struct royale_rules before;
+		long mate;
+
+		glassed.draws = draws != 0;
+		start(6, 3);
+		mate = royale_rules_squadmate(&rules, a);
+		royale_rules_died(&rules, &glassed, a, enemy_of(a), gulag);
+		royale_rules_settle(&rules, &glassed);
+		CHECK(rules.slots[a].state == ROYALE_RULES_SPECTATING, "after the death: state %d", rules.slots[a].state);
+		before = rules;
+		royale_rules_leave(&rules, &glassed, a, gulag);
+		CHECK(rules.slots[a].state == (draws ? ROYALE_RULES_ELIMINATED : ROYALE_RULES_SPECTATING),
+			"a watcher who left: state %d, draws %d", rules.slots[a].state, draws);
+		CHECK(royale_rules_bring_back(&rules, &glassed, a) == !draws, "draws %d: one who left brought back", draws);
+		CHECK(rules.slots[mate].state == before.slots[mate].state && rules.squads_alive == before.squads_alive &&
+			rules.phase == before.phase, "the squadmate's game changed by the leave");
+	}
 }
 
 /* the lanes move only what they may: a landing never stands the downed nor
@@ -1064,6 +1095,8 @@ int main(int argc, char **argv)
 		case_solos();
 	else if (!strcmp(name, "solos-limit"))
 		case_solos_limit();
+	else if (!strcmp(name, "leave-watching"))
+		case_leave_watching();
 	else if (!strcmp(name, "draw-two"))
 		case_draw_two();
 	else if (!strcmp(name, "draw-three"))

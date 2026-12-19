@@ -472,18 +472,15 @@ reads (glassed_ai.c), so the network version was raised again. No reserved
 byte is left, and five bits of this one: an option after them changes what
 is sent. Its mode's own value
 (`_game_mode_glassed`) is new on the wire too: a client learns the mode
-from the variant's options. A build without Glassed takes that value for
-none while its host plays Glassed and sends Royale's state, so it plays a
-broken game, which the hidden setting keeps from players for now.
+from the variant's options. A build without Glassed cannot
+join an OpenH1 game of this one: its version (below) is an older one.
 Duel (`port/linux/game/duel.c`, hidden behind `game.duel`) is a mode of
 free for all Slayer with a value of its own after Glassed's
 (`_game_mode_duel`), new on the wire as Glassed's is: a client learns the
 mode from the variant's options. It takes no reserved byte and sends no
 state of its own yet (only the host runs its rounds and line, and a client
-draws none of Duel's HUD); a build without Duel takes the value for none.
-A Duel game on two machines has not been tried. Whether a new mode value
-needs a network version is the maintainers' call at review; no version was
-raised here.
+draws none of Duel's HUD). A build without Duel is kept out by the same
+version.
 
 OpenH1's own games ("OpenH1 60 Tick" and the like, below; Standard games in
 the code) have a protocol version of their own,

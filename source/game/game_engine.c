@@ -10996,7 +10996,7 @@ static void game_engine_update_item_spawn(
 	long equipment_index;
 
 	/* port: Royale has no stock netgame items: the loot lane's are its own
-	(port/linux/game/royale.c); nor has Duel, for now (duel.c) */
+	(port/linux/game/royale.c); nor has Duel (duel.c) */
 	if (royale_active() || duel_active())
 		return;
 

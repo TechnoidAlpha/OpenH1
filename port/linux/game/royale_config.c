@@ -841,6 +841,16 @@ static boolean royale_config_glassed_valid(
 	{
 		return FALSE;
 	}
+	for (index = 0; index < config->beam_stage_count; index++)
+	{
+		struct royale_beam_stage const *stage = &config->beam_stages[index];
+
+		/* (the fire never goes back: a stage ends no nearer than it starts,
+		and starts no nearer than the last one ended; the bots and the
+		Pelicans count on it) */
+		if (stage->end < stage->start || (index > 0 && stage->start < config->beam_stages[index - 1].end))
+			return FALSE;
+	}
 	for (index = 0; index < ROYALE_MAXIMUM_BEAM_STAGES; index++)
 	{
 		if (glassed->surge_stages & FLAG(index))
@@ -1012,11 +1022,6 @@ static boolean royale_config_valid(
 		{
 			return FALSE;
 		}
-		/* (the fire never goes back: a stage ends no nearer than it starts,
-		and starts no nearer than the last one ended; the bots and the
-		Pelicans count on it) */
-		if (stage->end < stage->start || (index > 0 && stage->start < config->beam_stages[index - 1].end))
-			return FALSE;
 	}
 	return TRUE;
 }

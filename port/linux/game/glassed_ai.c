@@ -180,6 +180,9 @@ they are.
 #include <stdio.h>
 #include <string.h>
 
+/* (network_test.c) the run is a network test's */
+boolean network_test_hooks(void);
+
 void platform_log(char const *format, ...);
 /* port/linux/game/network_damage.c's */
 void network_damage_deal_as_report(struct damage_data *damage, long object_index);
@@ -1074,7 +1077,7 @@ static void glassed_ai_find(
 	}
 }
 
-/* each match second, every machine: each followed unit while it lives, and
+/* (a network test's) each match second, every machine: each followed unit while it lives, and
 on the second its death or its loss shows, once (an object's index is the
 same on every machine, so two machines' lines can be set side by side) */
 static void glassed_ai_units_second(
@@ -2498,7 +2501,8 @@ static void glassed_ai_covenant_tick(
 		glassed_ai_find();
 	if (second != glassed_ai.last_second)
 	{
-		glassed_ai_units_second(second);
+		if (network_test_hooks())
+			glassed_ai_units_second(second);
 		if (!network_game_distributed_client() && glassed_ai.placed)
 			glassed_ai_hits();
 		if (!network_game_distributed_client() && glassed_ai.marines_placed)

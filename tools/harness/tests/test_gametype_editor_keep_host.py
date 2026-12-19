@@ -47,18 +47,18 @@ NEGATIVE_CONTROLS = {
     # the vehicles' byte said as the gulag's: 0, the default, shown OFF
     "vehicles-said-backwards": (SETUP, ('!strcmp(s, "vehicle_riding_spinner"))\n\t\tsnprintf(out, size, "%s", val ? '
                                         '"ON" : "OFF");\n\telse if (!strcmp(s, "shields_spinner") || '
-                                        '!strcmp(s, "gl_vehicles_spinner") || !strcmp(s, "gl_covenant_spinner"))',
+                                        '!strcmp(s, "gl_vehicles_spinner") || !strcmp(s, "gl_covenant_spinner") ||',
                                         '!strcmp(s, "vehicle_riding_spinner") || !strcmp(s, "gl_vehicles_spinner"))\n'
                                         '\t\tsnprintf(out, size, "%s", val ? "ON" : "OFF");\n'
-                                        '\telse if (!strcmp(s, "shields_spinner") || !strcmp(s, "gl_covenant_spinner"))'),
+                                        '\telse if (!strcmp(s, "shields_spinner") || !strcmp(s, "gl_covenant_spinner") ||'),
                                 "glassed-vehicles"),
     # the COVENANT row said the wrong way round, as above
     "covenant-said-backwards": (SETUP, ('!strcmp(s, "vehicle_riding_spinner"))\n\t\tsnprintf(out, size, "%s", val ? '
                                         '"ON" : "OFF");\n\telse if (!strcmp(s, "shields_spinner") || '
-                                        '!strcmp(s, "gl_vehicles_spinner") || !strcmp(s, "gl_covenant_spinner"))',
+                                        '!strcmp(s, "gl_vehicles_spinner") || !strcmp(s, "gl_covenant_spinner") ||',
                                         '!strcmp(s, "vehicle_riding_spinner") || !strcmp(s, "gl_covenant_spinner"))\n'
                                         '\t\tsnprintf(out, size, "%s", val ? "ON" : "OFF");\n'
-                                        '\telse if (!strcmp(s, "shields_spinner") || !strcmp(s, "gl_vehicles_spinner"))'),
+                                        '\telse if (!strcmp(s, "shields_spinner") || !strcmp(s, "gl_vehicles_spinner") ||'),
                                 "glassed-covenant"),
     # the row's values the wrong way round: a press leaves the byte as it is
     "vehicles-stuck": (FUNCTIONS, ('FLAG(_glassed_left_out_vehicles_bit),\n\t\t2, { TRUE, FALSE }',
@@ -73,7 +73,8 @@ NEGATIVE_CONTROLS = {
     # Glassed's rules tab without its MARINES row
     "no-marines-row": (SETUP, ('\t\t\thost_setup_row_add(HOST_SETUP_ROW_OPTION, "MARINES", "gl_marines_spinner",\n', '\t\t\tif (0) host_setup_row_add(HOST_SETUP_ROW_OPTION, "MARINES", "gl_marines_spinner",\n'), "glassed-marines"),
     # the MARINES row said the wrong way round: 0, the default, shown OFF
-    "marines-said-backwards": (SETUP, ('\telse if (!strcmp(s, "gl_marines_spinner"))\n\t\tsnprintf(out, size, "%s", val ? "OFF" : "ON");',
+    "marines-said-backwards": (SETUP, (' ||\n\t\t!strcmp(s, "gl_marines_spinner"))\n\t\tsnprintf(out, size, "%s", val ? "OFF" : "ON");',
+                                       ')\n\t\tsnprintf(out, size, "%s", val ? "OFF" : "ON");\n'
                                        '\telse if (!strcmp(s, "gl_marines_spinner"))\n\t\tsnprintf(out, size, "%s", val ? "ON" : "OFF");'),
                                "glassed-marines"),
     # the Marines' row on the Covenant's flag: a press turns the Covenant off

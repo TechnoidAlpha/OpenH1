@@ -357,11 +357,13 @@ static void royale_beam_ring_place(
 	real depth = box->maximum_y - box->minimum_y;
 	real arc = 0.5f * ROYALE_BEAM_PI * distance;
 	real along = PIN(share, 0.0f, 1.0f) * 2.0f * (width + depth + 2.0f * arc);
-	real angle = NONE;
+	real angle = 0.0f;
+	boolean round = TRUE;
 	real_point2d corner;
 
 	if (along < width)
 	{
+		round = FALSE;
 		geometry->point.x = box->minimum_x + along;
 		geometry->point.y = box->minimum_y - distance;
 	}
@@ -372,6 +374,7 @@ static void royale_beam_ring_place(
 	}
 	else if ((along -= arc) < depth)
 	{
+		round = FALSE;
 		geometry->point.x = box->maximum_x + distance;
 		geometry->point.y = box->minimum_y + along;
 	}
@@ -382,6 +385,7 @@ static void royale_beam_ring_place(
 	}
 	else if ((along -= arc) < width)
 	{
+		round = FALSE;
 		geometry->point.x = box->maximum_x - along;
 		geometry->point.y = box->maximum_y + distance;
 	}
@@ -392,6 +396,7 @@ static void royale_beam_ring_place(
 	}
 	else if ((along -= arc) < depth)
 	{
+		round = FALSE;
 		geometry->point.x = box->minimum_x - distance;
 		geometry->point.y = box->maximum_y - along;
 	}
@@ -401,7 +406,7 @@ static void royale_beam_ring_place(
 		corner.x = box->minimum_x; corner.y = box->minimum_y;
 		angle = ROYALE_BEAM_PI + (distance > 0.0f ? MIN(along, arc) / distance : 0.0f);
 	}
-	if (angle != NONE)
+	if (round)
 	{
 		geometry->point.x = corner.x + distance * cosf(angle);
 		geometry->point.y = corner.y + distance * sinf(angle);

@@ -1590,9 +1590,9 @@ static void royale_beacon_update(
 				call->slot, call->beacon, call->start, now);
 		*logged = *call;
 	}
-	/* (a test's, at second 60: the uplinks in the world, the map's own two
+	/* (a network test's, at second 60: the uplinks in the world, the map's own two
 	of bsp 0 and the beacons', each machine's own) */
-	if (now == 60 * TICKS_PER_SECOND)
+	if (now == 60 * TICKS_PER_SECOND && network_test_hooks())
 	{
 		struct object_iterator iterator;
 		long tag_index = tag_loaded('scen', ROYALE_BEACON_UPLINK_TAG);
@@ -2127,11 +2127,23 @@ boolean royale_absorb_lethal_damage(
 	return TRUE;
 }
 
+/* a downed player's controls: crawling (crouched), no shots, grenades, melee,
+jumps, swaps or equipment; the action only to leave a vehicle's seat */
+static word royale_downed_controls(
+	word flags,
+	boolean seated)
+{
+	return (word)((flags & ~(UNIT_CONTROL_GUNNER_MASK | FLAG(_unit_control_jump_bit) |
+		FLAG(_unit_control_use_equipment_bit) | (seated ? 0 : FLAG(_unit_control_action_bit)))) |
+		FLAG(_unit_control_crouch_modifier_bit));
+}
+
 void royale_player_control(
 	long player_index,
 	struct unit_control_data *control)
 {
 	long slot = royale_slot(player_index);
+	struct player_datum *player;
 
 	if (!royale_active() || slot == NONE)
 		return;
@@ -2139,11 +2151,9 @@ void royale_player_control(
 		royale.action_held[slot] = TRUE;
 	if (royale.rules.slots[slot].state != ROYALE_RULES_DOWNED)
 		return;
-	/* (crawling: crouched, slow, no shots, grenades, melee, jumps, swaps or
-	equipment) */
-	control->control_flags = (word)((control->control_flags & ~(UNIT_CONTROL_GUNNER_MASK |
-		FLAG(_unit_control_jump_bit) | FLAG(_unit_control_use_equipment_bit) | FLAG(_unit_control_action_bit))) |
-		FLAG(_unit_control_crouch_modifier_bit));
+	player = player_try_and_get(player_index);
+	control->control_flags = royale_downed_controls(control->control_flags, player && player->unit_index != NONE &&
+		object_get(player->unit_index)->object.parent_object_index != NONE);
 	control->primary_trigger = 0.0f;
 	control->throttle.i *= ROYALE_CRAWL_SPEED;
 	control->throttle.j *= ROYALE_CRAWL_SPEED;
