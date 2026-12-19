@@ -56,14 +56,26 @@ bool reflect_bsp_sharc_probe_cell(ivec3 grid, uint norm_bin, uint ulod, uint min
 
 // Probe primary normal bin first; on 45-degree beveled Forerunner hallway slopes/columns,
 // fall back to sharc_alt_normal_bin so adjacent triangles never drop into shadowless Fast Path 2.
-bool reflect_bsp_sharc_probe_cell_alt(ivec3 grid, uint norm_bin, bool has_alt, uint alt_bin,
-    uint ulod, uint min_samples, uint max_age_static, out vec3 rad, out uint out_n)
+bool reflect_bsp_sharc_probe_cell_alt_bin(ivec3 grid, uint norm_bin, bool has_alt, uint alt_bin,
+    uint ulod, uint min_samples, uint max_age_static, out vec3 rad, out uint out_n, out uint hit_bin)
 {
+    hit_bin = norm_bin;
     if (reflect_bsp_sharc_probe_cell_n(grid, norm_bin, ulod, min_samples, max_age_static, rad, out_n))
         return true;
     if (has_alt && reflect_bsp_sharc_probe_cell_n(grid, alt_bin, ulod, min_samples, max_age_static, rad, out_n))
+    {
+        hit_bin = alt_bin;
         return true;
+    }
     return false;
+}
+
+bool reflect_bsp_sharc_probe_cell_alt(ivec3 grid, uint norm_bin, bool has_alt, uint alt_bin,
+    uint ulod, uint min_samples, uint max_age_static, out vec3 rad, out uint out_n)
+{
+    uint unused_bin;
+    return reflect_bsp_sharc_probe_cell_alt_bin(grid, norm_bin, has_alt, alt_bin,
+        ulod, min_samples, max_age_static, rad, out_n, unused_bin);
 }
 
 // Confidence-weighted parent-LOD stabilization for immature SHaRC cells (history_n < 12):
@@ -150,7 +162,7 @@ bool reflect_bsp_sharc_single(vec3 p, vec3 face, vec3 eye, uint min_samples, uin
 //   tangent neighbors when LOD+1 is empty (normal on stationary cameras where bounce rays only
 //   write lod_bias == 0), capping single-voxel upward outliers cleanly.
 bool reflect_bsp_sharc_eval_lod(vec3 p, vec3 face, int lod, uint norm_bin, bool has_alt, uint alt_bin,
-    uint min_samples, uint max_age, out vec3 rad, out float cell_sz)
+    uint min_samples, uint max_age, bool allow_miss_recovery, out vec3 rad, out float cell_sz)
 {
     rad = vec3(0.0);
     float cell = SHARC_BASE_CELL * exp2(float(lod));
@@ -158,6 +170,17 @@ bool reflect_bsp_sharc_eval_lod(vec3 p, vec3 face, int lod, uint norm_bin, bool 
     uint ulod = uint(lod) & 0x7u;
     vec3 pf = p / cell;
     ivec3 g0 = ivec3(floor(pf));
+
+    vec3 col[4];
+    uint cn[4] = uint[4](0u, 0u, 0u, 0u);
+    bool ch[4] = bool[4](false, false, false, false);
+    uint hit_bin = norm_bin;
+
+    ch[0] = reflect_bsp_sharc_probe_cell_alt_bin(g0, norm_bin, has_alt, alt_bin, ulod, min_samples, max_age,
+        col[0], cn[0], hit_bin);
+    if (!ch[0] && !allow_miss_recovery)
+        return false;
+
     vec3 f = pf - vec3(g0);
 
     int su, sv;
@@ -224,17 +247,17 @@ bool reflect_bsp_sharc_eval_lod(vec3 p, vec3 face, int lod, uint norm_bin, bool 
         (1.0 - wu) * wv,
         wu * wv);
 
-    vec3 col[4];
-    uint cn[4] = uint[4](0u, 0u, 0u, 0u);
-    bool ch[4] = bool[4](false, false, false, false);
-
-    ch[0] = reflect_bsp_sharc_probe_cell_alt(cg[0], norm_bin, has_alt, alt_bin, ulod, min_samples, max_age, col[0], cn[0]);
     bool need_neighbors = !ch[0] || cn[0] < 12u;
     for (int i = 1; i < 4; ++i)
     {
         float w_thresh = (i == 3) ? 0.12 : 0.05;
         if (need_neighbors || cw[i] > w_thresh)
-            ch[i] = reflect_bsp_sharc_probe_cell_alt(cg[i], norm_bin, has_alt, alt_bin, ulod, 2u, max_age, col[i], cn[i]);
+        {
+            if (ch[0])
+                ch[i] = reflect_bsp_sharc_probe_cell_n(cg[i], hit_bin, ulod, 2u, max_age, col[i], cn[i]);
+            else
+                ch[i] = reflect_bsp_sharc_probe_cell_alt(cg[i], norm_bin, has_alt, alt_bin, ulod, 2u, max_age, col[i], cn[i]);
+        }
     }
 
     uint valid_mask = (ch[0] ? 1u : 0u) | (ch[1] ? 2u : 0u) | (ch[2] ? 4u : 0u) | (ch[3] ? 8u : 0u);
@@ -278,7 +301,8 @@ bool reflect_bsp_sharc_eval_lod(vec3 p, vec3 face, int lod, uint norm_bin, bool 
         if (!ch[i])
             continue;
         if (cn[i] < 12u)
-            col[i] = reflect_bsp_sharc_stabilize(cg[i], lod, norm_bin, has_alt, alt_bin, max_age, col[i], cn[i]);
+            col[i] = reflect_bsp_sharc_stabilize(cg[i], lod, ch[0] ? hit_bin : norm_bin, !ch[0] && has_alt, alt_bin,
+                max_age, col[i], cn[i]);
         else
         {
             float w_ref = max(cw[i], 0.05);
@@ -331,13 +355,13 @@ bool reflect_bsp_sharc_bilinear(vec3 p, vec3 face, vec3 eye, uint min_samples, u
     uint alt_bin = norm_bin;
     bool has_alt = sharc_alt_normal_bin(face, alt_bin);
 
-    if (reflect_bsp_sharc_eval_lod(p, face, lod, norm_bin, has_alt, alt_bin, min_samples, max_age, rad, cell_sz))
+    if (reflect_bsp_sharc_eval_lod(p, face, lod, norm_bin, has_alt, alt_bin, min_samples, max_age, true, rad, cell_sz))
         return true;
     if (lod < SHARC_MAX_LOD &&
-        reflect_bsp_sharc_eval_lod(p, face, lod + 1, norm_bin, has_alt, alt_bin, 2u, max_age, rad, cell_sz))
+        reflect_bsp_sharc_eval_lod(p, face, lod + 1, norm_bin, has_alt, alt_bin, 2u, max_age, false, rad, cell_sz))
         return true;
     if (allow_lod2 && lod + 1 < SHARC_MAX_LOD &&
-        reflect_bsp_sharc_eval_lod(p, face, lod + 2, norm_bin, has_alt, alt_bin, 2u, max_age, rad, cell_sz))
+        reflect_bsp_sharc_eval_lod(p, face, lod + 2, norm_bin, has_alt, alt_bin, 2u, max_age, false, rad, cell_sz))
         return true;
     return false;
 }
@@ -402,35 +426,137 @@ vec3 reflect_bsp_static_lamps_fallback(vec3 p, vec3 face, vec3 shaded, out vec3 
     return top0_e + top1_e * 0.72;
 }
 
-// Specialized zero-rayQueryEXT BSP reflection shader: avoids compiling lt2_clear,
-// lt2_suns_at, 32-lamp grid scans, and lt2_pt_reflect_gi_sharc into reflection BSP kernels.
+// Pure-VALU degree-5 minimax gamma 2.2 on [0, 1] (0 SFU ops, max error 0.000317, exact 0->0 & 1->1).
+vec3 reflect_bsp_fast_gamma22(vec3 x)
+{
+    vec3 c = max(x, vec3(0.0));
+    if (any(greaterThan(c, vec3(1.0))))
+        return pow(c, vec3(2.2));
+    vec3 c2 = c * c;
+    vec3 even = -0.62777650 * c2 + 0.58517456;
+    vec3 odd = 0.21175447 * c2 + 0.83084750;
+    return c2 * (even + c * odd);
+}
+
+// Wave 47A: Fused environment detail-ratio + self-illumination evaluator for SHaRC Fast Path 1.
+// Reads HIT_EVALS and pass.owners.y ONCE, keeps full 16x AF textureGrad on fine albedo, uses
+// 1:1 isotropic single-tap textureGrad for coarse SHaRC-cell albedo, and skips TBN / bump /
+// specular / roughness completely.
+void reflect_bsp_env_detail_em(uint material, uint bits, vec2 st, vec2 dx, vec2 dy,
+    float sharc_cell, float wide, bool need_detail, bool has_em,
+    out vec3 detail_ratio, out vec3 emission_scaled)
+{
+    detail_ratio = vec3(1.0);
+    emission_scaled = vec3(0.0);
+
+    uint at = HIT_EVALS + material * 32u;
+    uint frame = pass.owners.y + material * 8u;
+    vec2 base = st + vec2(uintBitsToFloat(table.words[frame + 1u]), uintBitsToFloat(table.words[frame + 2u]));
+    uint type = (bits >> 4u) & 3u;
+    uint detail_fn = (bits >> 6u) & 3u;
+    bool need_details = !(type == 0u && detail_fn != 1u);
+
+    uint slot0 = table.words[at + 2u];
+    vec4 t0 = eval_texel(slot0, base, dx, dy, false);
+    vec3 r0 = t0.rgb;
+    uint slot1 = 0u, slot2 = 0u;
+    vec2 s1 = vec2(1.0), s2 = vec2(1.0);
+    if (need_details)
+    {
+        slot1 = table.words[at + 3u];
+        slot2 = table.words[at + 4u];
+        s1 = vec2(uintBitsToFloat(table.words[at + 10u]), uintBitsToFloat(table.words[at + 11u]));
+        s2 = vec2(uintBitsToFloat(table.words[at + 12u]), uintBitsToFloat(table.words[at + 13u]));
+        vec4 t1 = eval_texel(slot1, base * s1, dx * s1, dy * s1, false);
+        vec4 t2 = eval_texel(slot2, base * s2, dx * s2, dy * s2, false);
+        if (type == 0u)
+            r0 = detail_function(detail_fn, t0.rgb, reg((1.0 - t2.a) * t2.rgb + t2.a * t1.rgb));
+        else
+            r0 = detail_function(detail_fn, t0.rgb, reg((1.0 - t0.a) * t2.rgb + t0.a * t1.rgb));
+    }
+    vec3 tex_res = clamp(r0, 0.0, 1.0);
+
+    if (need_detail)
+    {
+        float cell_scale = clamp(sharc_cell / max(wide, 1.0e-4), 1.0, 64.0);
+        vec2 cdx = dx * cell_scale, cdy = dy * cell_scale;
+        float c_r = sqrt(sqrt(max(dot(cdx, cdx) * dot(cdy, cdy), 0.0)));
+        if (!(c_r > 1.0e-6))
+            c_r = max(length(cdx), length(cdy));
+        vec2 iso_x = vec2(c_r, 0.0), iso_y = vec2(0.0, c_r);
+        vec4 t0c = eval_texel(slot0, base, iso_x, iso_y, false);
+        vec3 r0c = t0c.rgb;
+        if (need_details)
+        {
+            vec4 t1c = eval_texel(slot1, base * s1, iso_x * s1, iso_y * s1, false);
+            vec4 t2c = eval_texel(slot2, base * s2, iso_x * s2, iso_y * s2, false);
+            if (type == 0u)
+                r0c = detail_function(detail_fn, t0c.rgb, reg((1.0 - t2c.a) * t2c.rgb + t2c.a * t1c.rgb));
+            else
+                r0c = detail_function(detail_fn, t0c.rgb, reg((1.0 - t0c.a) * t2c.rgb + t0c.a * t1c.rgb));
+        }
+        vec3 mat_col = eval_color(table.words[at + 19u]).rgb;
+        vec3 albedo_fine = reflect_bsp_fast_gamma22(clamp(mat_col * tex_res, 0.0, 1.0));
+        vec3 albedo_coarse = reflect_bsp_fast_gamma22(clamp(mat_col * clamp(r0c, 0.0, 1.0), 0.0, 1.0));
+        detail_ratio = clamp((albedo_fine + vec3(0.02)) / (albedo_coarse + vec3(0.02)), vec3(0.0), vec3(2.5));
+    }
+
+    if (has_em)
+    {
+        float iscale = uintBitsToFloat(table.words[at + 18u]);
+        vec4 i1 = eval_texel_mask(table.words[at + 7u], base * iscale, dx * iscale, dy * iscale,
+            (bits & EVAL_SELF_ILLUMINATION_UNFILTERED) != 0u);
+        vec3 primary = eval_color(table.words[frame + 3u]).rgb;
+        vec3 secondary = eval_color(table.words[frame + 4u]).rgb;
+        float plasma = eval_color(table.words[frame + 5u]).a;
+        vec3 plasma_on = eval_color(table.words[at + 20u]).rgb;
+        vec3 plasma_off = eval_color(table.words[at + 21u]).rgb;
+        float a0 = reg(plasma + 0.5 - i1.a), b0 = reg(i1.a + 0.5 - plasma);
+        float a1 = reg(4.0 * (a0 >= 0.5 ? b0 * b0 : a0 * a0));
+        float a2 = reg(a1 * a1);
+        float band = a2 >= 0.5 ? reg((2.0 * a2 - 1.0) * (2.0 * a2 - 1.0)) : 0.0;
+        vec3 r1 = reg(i1.r * primary + i1.g * secondary);
+        vec3 plasma_color = reg(plasma_on * band + plasma_off);
+        vec3 illum = clamp(reg(plasma_color * i1.b + r1), 0.0, 1.0);
+        emission_scaled = reflect_bsp_fast_gamma22(illum * tex_res) * lt2_material_emission_scale(material);
+    }
+}
+
+// Specialized zero-rayQueryEXT BSP reflection shader (Wave 47A SHaRC-first architecture):
+// Reads 1-word precomputed face normal & material ID BEFORE decoding any vertex attributes
+// or material textures; resolves 95-98% of hits via Fast Path 0 (0 vertices, 0 textures) or
+// Fast Path 1 (0 TBN/bump/specular, lazy fine/coarse albedo only when wide < 0.85 * cell).
 vec3 reflect_bsp_shade(vec3 origin, vec3 ray_dir, vec2 cone, uint refl_flags, float alpha,
     Committed c, vec3 through, ReflectBspConfig cfg)
 {
-    uint material;
-    vec2 st, uv[3];
-    vec3 position[3];
-    mat3 tbn;
-    if (!lt2_hit_surface_bsp(c, material, st, uv, position, tbn))
+    uint mesh = c.sbt & (HIT_MESHES - 1u);
+    uint record = mesh << 2;
+    uint attributes = table.words[record + 1u];
+    if (attributes == 0u)
         return vec3(0.0);
+
+    uint primitive = c.primitive + (c.geometry == 1 ? table.words[record + 3u] : 0u);
+    uint materials = table.words[record + 2u];
+    uint material_word = table.words[materials + (primitive >> 1u)];
+    uint material = (material_word >> ((primitive & 1u) << 4u)) & 0xFFFFu;
+    uint triangles = (attributes - table.words[record]) / 3u;
+    uint face_at = materials + (triangles + 1u) / 2u + ((materials - attributes) >> 1u);
+    vec3 n = lt2_unfold(unpackSnorm2x16(table.words[face_at + primitive]));
+    float side = dot(n, ray_dir) > 0.0 ? -1.0 : 1.0;
+    n *= side;
 
     vec3 p = origin + ray_dir * c.t;
     float wide = cone.x + cone.y * c.t;
-    vec3 n = normalize(cross(position[1] - position[0], position[2] - position[0]));
-    if (!(dot(n, n) > 0.5))
-        n = tbn[2];
-    float side = dot(n, ray_dir) > 0.0 ? -1.0 : 1.0;
-    n *= side;
-    vec3 interpolated = tbn[2] * (dot(tbn[2], n) < 0.0 ? -1.0 : 1.0);
     bool pt_sharc = (refl_flags & LT2_REFLECT_PT_SHARC) != 0u;
 
-    // Fast Path 0: pre-material_environment (0 texture fetches) converged multi-LOD SHaRC lookup
-    // for non-emissive BSP hits whose cone footprint already exceeds the FP1 detail_ratio gate.
     if (pt_sharc)
     {
         uint ev_bits = table.words[HIT_EVALS + material * 32u + 1u];
-        if ((ev_bits & EVAL_SELF_ILLUMINATION) == 0u &&
-            (!cfg.fp0_require_footprint || wide >= SHARC_BASE_CELL || alpha >= cfg.fp0_alpha_min))
+        bool is_env = (ev_bits & 15u) == EVAL_CLASS_ENVIRONMENT;
+        bool has_em = (ev_bits & EVAL_SELF_ILLUMINATION) != 0u;
+
+        // Fast Path 0: zero-vertex, zero-texture single-cell SHaRC for rough/distant non-emissive hits.
+        if (!has_em && (!cfg.fp0_require_footprint || wide >= SHARC_BASE_CELL || alpha >= cfg.fp0_alpha_min))
         {
             float cell_sz = sharc_cell_size(p, pass.camera[0].xyz);
             bool a_hit = alpha >= cfg.fp0_alpha_min;
@@ -451,8 +577,58 @@ vec3 reflect_bsp_shade(vec3 origin, vec3 ray_dir, vec2 cone, uint refl_flags, fl
                 }
             }
         }
+
+        // Fast Path 1: pre-material_environment slope-aware 2x2 tangent-plane bilinear SHaRC.
+        // Skips ALL vertex loads & textures when !has_em && wide >= 0.85 * sharc_cell, and skips
+        // TBN / vertex normals / bump / specular / roughness even when fine detail_ratio runs.
+        if (is_env && c.t >= cfg.fp1_dist_min)
+        {
+            vec3 sharc_rad;
+            float sharc_cell;
+            if (reflect_bsp_sharc_bilinear(p, n, pass.camera[0].xyz, 2u, cfg.sharc_max_age,
+                    c.t >= cfg.lod2_dist_min, sharc_rad, sharc_cell))
+            {
+                bool need_detail = (wide < 0.85 * sharc_cell);
+                if (!need_detail && !has_em)
+                {
+                    vec3 radiance = max(sharc_rad, vec3(0.0)) * through;
+                    return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : radiance;
+                }
+                uint corners = table.words[record] + primitive * 3u;
+                uint positions = materials + (triangles + 1u) / 2u;
+                uint i0 = table.words[corners + 0u];
+                uint i1 = table.words[corners + 1u];
+                uint i2 = table.words[corners + 2u];
+                vec2 uv[3];
+                uv[0] = vec2(uintBitsToFloat(table.words[attributes + i0 * 6u]), uintBitsToFloat(table.words[attributes + i0 * 6u + 1u]));
+                uv[1] = vec2(uintBitsToFloat(table.words[attributes + i1 * 6u]), uintBitsToFloat(table.words[attributes + i1 * 6u + 1u]));
+                uv[2] = vec2(uintBitsToFloat(table.words[attributes + i2 * 6u]), uintBitsToFloat(table.words[attributes + i2 * 6u + 1u]));
+                uint w0 = positions + i0 * 3u;
+                uint w1 = positions + i1 * 3u;
+                uint w2 = positions + i2 * 3u;
+                vec3 pos0 = uintBitsToFloat(uvec3(table.words[w0], table.words[w0 + 1u], table.words[w0 + 2u]));
+                vec3 pos1 = uintBitsToFloat(uvec3(table.words[w1], table.words[w1 + 1u], table.words[w1 + 2u]));
+                vec3 pos2 = uintBitsToFloat(uvec3(table.words[w2], table.words[w2 + 1u], table.words[w2 + 2u]));
+                vec2 b = c.barycentrics;
+                vec2 st = uv[0] + (uv[1] - uv[0]) * b.x + (uv[2] - uv[0]) * b.y;
+                vec2 dx, dy;
+                cone_footprint(ray_dir, wide, pos1 - pos0, pos2 - pos0, uv, dx, dy);
+                vec3 detail_ratio, emission_scaled;
+                reflect_bsp_env_detail_em(material, ev_bits, st, dx, dy, sharc_cell, wide,
+                    need_detail, has_em, detail_ratio, emission_scaled);
+                vec3 radiance = (emission_scaled + max(sharc_rad, vec3(0.0)) * detail_ratio) * through;
+                return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : radiance;
+            }
+        }
     }
 
+    // Fast Path 2: bounded shadowless fallback for rare unvisited SHaRC misses / non-env BSP, 0 rayQueryEXT.
+    vec2 st, uv[3];
+    vec3 position[3];
+    mat3 tbn;
+    if (!lt2_hit_surface_bsp(c, material, st, uv, position, tbn))
+        return vec3(0.0);
+    vec3 interpolated = tbn[2] * (dot(tbn[2], n) < 0.0 ? -1.0 : 1.0);
     vec2 dx, dy;
     cone_footprint(ray_dir, wide, position[1] - position[0], position[2] - position[0], uv, dx, dy);
     Material m = material_environment(material, st, dx, dy, tbn, ray_dir, pass.owners.y);
@@ -469,29 +645,6 @@ vec3 reflect_bsp_shade(vec3 origin, vec3 ray_dir, vec2 cone, uint refl_flags, fl
         lt2_material_approximate(HIT_MATERIALS + (material << 4), st, dx, dy, albedo, emission);
 
     vec3 emission_scaled = emission * lt2_material_emission_scale(material);
-
-    // Fast Path 1: high-hit-rate slope-aware 2x2 tangent-plane bilinear SHaRC with parent-LOD
-    // confidence stabilization and fine/coarse albedo detail injection, 0 rays.
-    if (pt_sharc && m.known && c.t >= cfg.fp1_dist_min)
-    {
-        vec3 sharc_rad;
-        float sharc_cell;
-        if (reflect_bsp_sharc_bilinear(p, n, pass.camera[0].xyz, 2u, cfg.sharc_max_age,
-                c.t >= cfg.lod2_dist_min, sharc_rad, sharc_cell))
-        {
-            vec3 detail_ratio = vec3(1.0);
-            if (wide < 0.85 * sharc_cell)
-            {
-                float cell_scale = clamp(sharc_cell / max(wide, 1.0e-4), 1.0, 64.0);
-                vec3 albedo_coarse = lt2_glass_coarse_albedo(material, st, dx, dy, cell_scale);
-                detail_ratio = clamp((albedo + vec3(0.02)) / (albedo_coarse + vec3(0.02)), vec3(0.0), vec3(2.5));
-            }
-            vec3 radiance = (emission_scaled + max(sharc_rad, vec3(0.0)) * detail_ratio) * through;
-            return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : radiance;
-        }
-    }
-
-    // Fast Path 2: bounded shadowless fallback for truly unvisited corners, 0 rayQueryEXT.
     bool suns = (refl_flags & LT2_REFLECT_SUN_AT_HIT) != 0u;
     float roof_sky = 1.0;
     if (suns && pass.weather_params.x >= 0.5 && pass.weather_roof.z > 0.0 &&

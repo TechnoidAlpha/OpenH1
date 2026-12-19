@@ -91,7 +91,7 @@ static const struct pt_cfg_entry pt_cfg_table[] =
 	{ "HALO_PT_SER_SPLIT_SBT", NULL, PT_CFG_BOOL_DEFAULT_ON, PT_CFG_OFF(ser_split_sbt), 1, 0, 1, 0.0 },
 	{ "HALO_PT_SER_NO_INLINE_MB", NULL, PT_CFG_BOOL_DEFAULT_OFF, PT_CFG_OFF(ser_no_inline_mb), 0, 0, 1, 0.0 },
 	{ "HALO_PT_SER_WATER", NULL, PT_CFG_BOOL_ATOI_ON, PT_CFG_OFF(ser_water), 1, 0, 1, 0.0 },
-	{ "HALO_PT_SER_GLASS", NULL, PT_CFG_INT_ATOI, PT_CFG_OFF(ser_glass), 1, 0, 0, 0.0 },
+	{ "HALO_PT_SER_GLASS", NULL, PT_CFG_INT_ATOI, PT_CFG_OFF(ser_glass), 2, 0, 0, 0.0 },
 	{ "HALO_PT_REBLUR", NULL, PT_CFG_BOOL_DEFAULT_ON, PT_CFG_OFF(reblur), 1, 0, 1, 0.0 },
 	{ "HALO_REBLUR_PASSES", "HALO_PT_REBLUR_PASSES", PT_CFG_INT_ATOI, PT_CFG_OFF(reblur_passes), 0, 0, 0, 0.0 },
 	{ "HALO_PT_INTEGRATED_TIER", NULL, PT_CFG_TRISTATE_ATOI, PT_CFG_OFF(integrated_tier), -1, -1, 1, 0.0 },

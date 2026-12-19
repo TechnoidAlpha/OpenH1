@@ -282,6 +282,260 @@ int xgpu_vulkan_lt2_blood_active(void)
 	return blood_decals_host_enabled() && visibility.blood_decal_count > 0u;
 }
 
+/* BLOOD_SCREEN_RECT_BEGIN */
+static void blood_cross3(const float a[3], const float b[3], float out[3])
+{
+	out[0] = a[1] * b[2] - a[2] * b[1];
+	out[1] = a[2] * b[0] - a[0] * b[2];
+	out[2] = a[0] * b[1] - a[1] * b[0];
+}
+
+static float blood_dot3(const float a[3], const float b[3])
+{
+	return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+static int blood_has_valid_decal(const struct xgpu_world_rt_blood_decal *decals, uint32_t count)
+{
+	uint32_t i;
+
+	for (i = 0u; i < count; i++)
+	{
+		const struct xgpu_world_rt_blood_decal *d = &decals[i];
+
+		if (d->radius > 1.0e-4f && d->slab_depth > 1.0e-4f &&
+			d->pos[0] == d->pos[0] && d->pos[1] == d->pos[1] && d->pos[2] == d->pos[2])
+			return 1;
+	}
+	return 0;
+}
+
+/* Compute a conservative 8x8-aligned screen-space tile rectangle inside full_rect
+ * covering all active world-space blood decals in decals[0..count-1].
+ * Uses the exact inverse of the camera pinhole basis M = [right, down, middle]
+ * (matching camera_ray() in lt/camera.glsl and Stage 0/1 bounds in lt/lt2_pbr_blood.comp)
+ * and exact tangent-plane sphere projection so orthogonal, off-center jittered,
+ * asymmetric-FOV, and skewed frustums never pop or clip. */
+int xgpu_vulkan_lt2_blood_screen_rect(const float camera[4][4], const int32_t corners[4],
+	const int32_t full_rect[4], const struct xgpu_world_rt_blood_decal *decals, uint32_t count,
+	int32_t out_rect[4])
+{
+	const float *eye;
+	const float *middle;
+	const float *right;
+	const float *down;
+	float vp_w, vp_h;
+	float nx_raw[3], ny_raw[3], nz_raw[3], det, inv_det;
+	float nx[3], ny[3], nz[3], nz2, nz_len;
+	float nx_dot_nz, ny_dot_nz;
+	float cx[3], cy[3], cx2, cy2;
+	float ndc_x0, ndc_x1, ndc_y0, ndc_y1;
+	int32_t bx0, by0, bx1, by1;
+	int any_visible = 0;
+	uint32_t i;
+
+	if (!camera || !corners || !full_rect || !decals || !out_rect || count == 0u)
+		return 0;
+	vp_w = (float)(corners[2] - corners[0]);
+	vp_h = (float)(corners[3] - corners[1]);
+	if (!(vp_w > 0.0f) || !(vp_h > 0.0f) ||
+		full_rect[2] <= full_rect[0] || full_rect[3] <= full_rect[1])
+		return 0;
+
+	eye = camera[0];
+	middle = camera[1];
+	right = camera[2];
+	down = camera[3];
+
+	/* Exact inverse rows of M = [right, down, middle]:
+	 *   u = dot(w, nx), v = dot(w, ny), d = dot(w, nz)
+	 *   sx = u / d, sy = v / d for w = d * (middle + sx * right + sy * down). */
+	blood_cross3(down, middle, nx_raw);
+	blood_cross3(middle, right, ny_raw);
+	blood_cross3(right, down, nz_raw);
+	det = blood_dot3(right, nx_raw);
+	if (!(fabsf(det) > 1.0e-12f))
+	{
+		if (!blood_has_valid_decal(decals, count))
+			return 0;
+		memcpy(out_rect, full_rect, 4u * sizeof(int32_t));
+		return 1;
+	}
+	inv_det = 1.0f / det;
+	nx[0] = nx_raw[0] * inv_det;
+	nx[1] = nx_raw[1] * inv_det;
+	nx[2] = nx_raw[2] * inv_det;
+	ny[0] = ny_raw[0] * inv_det;
+	ny[1] = ny_raw[1] * inv_det;
+	ny[2] = ny_raw[2] * inv_det;
+	nz[0] = nz_raw[0] * inv_det;
+	nz[1] = nz_raw[1] * inv_det;
+	nz[2] = nz_raw[2] * inv_det;
+
+	nz2 = blood_dot3(nz, nz);
+	if (!(nz2 > 1.0e-24f))
+	{
+		if (!blood_has_valid_decal(decals, count))
+			return 0;
+		memcpy(out_rect, full_rect, 4u * sizeof(int32_t));
+		return 1;
+	}
+	nz_len = sqrtf(nz2);
+	nx_dot_nz = blood_dot3(nx, nz);
+	ny_dot_nz = blood_dot3(ny, nz);
+	blood_cross3(nx, nz, cx);
+	blood_cross3(ny, nz, cy);
+	cx2 = blood_dot3(cx, cx);
+	cy2 = blood_dot3(cy, cy);
+
+	ndc_x0 = (float)(full_rect[0] - corners[0]) * 2.0f / vp_w - 1.0f;
+	ndc_x1 = (float)(full_rect[2] - corners[0]) * 2.0f / vp_w - 1.0f;
+	ndc_y0 = (float)(full_rect[1] - corners[1]) * 2.0f / vp_h - 1.0f;
+	ndc_y1 = (float)(full_rect[3] - corners[1]) * 2.0f / vp_h - 1.0f;
+
+	bx0 = full_rect[2];
+	by0 = full_rect[3];
+	bx1 = full_rect[0];
+	by1 = full_rect[1];
+
+	for (i = 0u; i < count; i++)
+	{
+		const struct xgpu_world_rt_blood_decal *d = &decals[i];
+		float aspect, r_bound, r2, w[3];
+		float u, v, d_val, r_nz, a_coef, inv_a;
+		float kx[3], ky[3], bx_coef, by_coef, dx_disc, dy_disc, rx, ry;
+		float sx_min, sx_max, sy_min, sy_max;
+		int32_t x0, y0, x1, y1;
+
+		if (!(d->radius > 1.0e-4f) || !(d->slab_depth > 1.0e-4f))
+			continue;
+		if (!(d->pos[0] == d->pos[0] && d->pos[1] == d->pos[1] && d->pos[2] == d->pos[2]))
+			continue;
+		aspect = (d->aspect == d->aspect && d->aspect > 1.0f) ? d->aspect : 1.0f;
+		/* Matches lt2_pbr_blood.comp Stage 0 r_bound (strictly >= Stage 1 sqrt(r_max^2 + slab^2)). */
+		r_bound = d->radius * aspect * 1.35f + d->slab_depth + 0.05f;
+		if (!(r_bound > 0.0f) || !(r_bound < 1.0e30f))
+		{
+			memcpy(out_rect, full_rect, 4u * sizeof(int32_t));
+			return 1;
+		}
+
+		w[0] = d->pos[0] - eye[0];
+		w[1] = d->pos[1] - eye[1];
+		w[2] = d->pos[2] - eye[2];
+		d_val = blood_dot3(w, nz);
+		r_nz = r_bound * nz_len;
+
+		/* Entirely behind the camera plane: no forward ray can hit the bounding sphere. */
+		if (d_val + r_nz <= 0.0f)
+			continue;
+		/* Camera inside or grazing the sphere's near plane: conservatively dispatch full rect. */
+		if (d_val <= r_nz * 1.01f + 0.02f * nz_len)
+		{
+			memcpy(out_rect, full_rect, 4u * sizeof(int32_t));
+			return 1;
+		}
+
+		u = blood_dot3(w, nx);
+		v = blood_dot3(w, ny);
+		r2 = r_bound * r_bound;
+		a_coef = d_val * d_val - r2 * nz2;
+		if (!(a_coef > 1.0e-12f))
+		{
+			memcpy(out_rect, full_rect, 4u * sizeof(int32_t));
+			return 1;
+		}
+		inv_a = 1.0f / a_coef;
+
+		/* Exact tangent-plane roots of |dot(w, n - c*nz)| = R * |n - c*nz| with
+		 * algebraically cancelled discriminant D = R^2 * (|d*n - u*nz|^2 - R^2 * |n x nz|^2). */
+		kx[0] = d_val * nx[0] - u * nz[0];
+		kx[1] = d_val * nx[1] - u * nz[1];
+		kx[2] = d_val * nx[2] - u * nz[2];
+		dx_disc = r2 * (blood_dot3(kx, kx) - r2 * cx2);
+		bx_coef = u * d_val - r2 * nx_dot_nz;
+		rx = sqrtf(dx_disc > 0.0f ? dx_disc : 0.0f);
+		sx_min = (bx_coef - rx) * inv_a;
+		sx_max = (bx_coef + rx) * inv_a;
+
+		ky[0] = d_val * ny[0] - v * nz[0];
+		ky[1] = d_val * ny[1] - v * nz[1];
+		ky[2] = d_val * ny[2] - v * nz[2];
+		dy_disc = r2 * (blood_dot3(ky, ky) - r2 * cy2);
+		by_coef = v * d_val - r2 * ny_dot_nz;
+		ry = sqrtf(dy_disc > 0.0f ? dy_disc : 0.0f);
+		sy_min = (by_coef - ry) * inv_a;
+		sy_max = (by_coef + ry) * inv_a;
+
+		if (sx_max < ndc_x0 || sx_min > ndc_x1 || sy_max < ndc_y0 || sy_min > ndc_y1)
+			continue;
+		if (sx_min < ndc_x0) sx_min = ndc_x0;
+		if (sx_max > ndc_x1) sx_max = ndc_x1;
+		if (sy_min < ndc_y0) sy_min = ndc_y0;
+		if (sy_max > ndc_y1) sy_max = ndc_y1;
+
+		x0 = corners[0] + (int32_t)floorf((sx_min + 1.0f) * 0.5f * vp_w) - 1;
+		y0 = corners[1] + (int32_t)floorf((sy_min + 1.0f) * 0.5f * vp_h) - 1;
+		x1 = corners[0] + (int32_t)ceilf((sx_max + 1.0f) * 0.5f * vp_w) + 1;
+		y1 = corners[1] + (int32_t)ceilf((sy_max + 1.0f) * 0.5f * vp_h) + 1;
+
+		if (x0 < full_rect[0]) x0 = full_rect[0];
+		if (y0 < full_rect[1]) y0 = full_rect[1];
+		if (x1 > full_rect[2]) x1 = full_rect[2];
+		if (y1 > full_rect[3]) y1 = full_rect[3];
+		if (x1 <= x0 || y1 <= y0)
+			continue;
+
+		if (!any_visible)
+		{
+			bx0 = x0;
+			by0 = y0;
+			bx1 = x1;
+			by1 = y1;
+			any_visible = 1;
+		}
+		else
+		{
+			if (x0 < bx0) bx0 = x0;
+			if (y0 < by0) by0 = y0;
+			if (x1 > bx1) bx1 = x1;
+			if (y1 > by1) by1 = y1;
+		}
+	}
+
+	if (!any_visible || bx1 <= bx0 || by1 <= by0)
+		return 0;
+
+	/* Snap outward to 8x8 tile boundaries relative to full_rect origin so every
+	 * dispatched workgroup keeps identical tile-cone alignment to full-screen dispatch. */
+	bx0 = full_rect[0] + ((bx0 - full_rect[0]) & ~7);
+	by0 = full_rect[1] + ((by0 - full_rect[1]) & ~7);
+	bx1 = full_rect[0] + (((bx1 - full_rect[0]) + 7) & ~7);
+	by1 = full_rect[1] + (((by1 - full_rect[1]) + 7) & ~7);
+	if (bx1 > full_rect[2]) bx1 = full_rect[2];
+	if (by1 > full_rect[3]) by1 = full_rect[3];
+	out_rect[0] = bx0;
+	out_rect[1] = by0;
+	out_rect[2] = bx1;
+	out_rect[3] = by1;
+	return 1;
+}
+/* BLOOD_SCREEN_RECT_END */
+
+int xgpu_vulkan_lt2_blood_decals_screen_rect(const float camera[4][4], const int32_t corners[4],
+	const int32_t full_rect[4], int32_t out_rect[4])
+{
+	uint32_t count;
+
+	if (!blood_decals_host_enabled() || visibility.blood_decal_count == 0u)
+		return 0;
+	count = visibility.blood_decal_count;
+	if (count > XGPU_WORLD_RT_BLOOD_DECALS)
+		count = XGPU_WORLD_RT_BLOOD_DECALS;
+	return xgpu_vulkan_lt2_blood_screen_rect(camera, corners, full_rect,
+		visibility.blood_decals, count, out_rect);
+}
+
 uint32_t xgpu_vulkan_lt2_blood_decals_bind(struct xgpu_vulkan_lt2_frame *frame)
 {
 	static uint8_t packed[LT2_BLOOD_DECALS_BYTES];
@@ -1405,6 +1659,42 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 			bloom_ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_pt_bloom_down.comp", groups,
 				&down_own, sizeof(down_own), &written, 1);
 		}
+		if (spd_ok && visibility.bloom_w[2] >= 16u && visibility.bloom_h[2] >= 16u &&
+			visibility.bloom_w[4] >= 1u && visibility.bloom_h[4] >= 1u)
+		{
+			/* Wave 47C: Fused 2-level LDS 4-tap bilinear tent upsample:
+			 * Pass 1 (k = 2): mip 4 -> mip 3 (in LDS) -> mip 2
+			 * Pass 2 (k = 0): mip 2 -> mip 1 (in LDS) -> mip 0
+			 * Cuts upsample dispatches & GPU pipeline barriers from 4 -> 2 (-50%),
+			 * eliminates mip 3 & mip 1 VRAM write+read round-trips, and cuts TMU
+			 * texture fetches by 79.5% vs 4x 9-tap tent. */
+			for (k = PT_BLOOM_MIPS - 3; k >= 0 && bloom_ok; k -= 2)
+			{
+				struct
+				{
+					int32_t dst_size[4];
+					uint32_t params[4];
+				} up_own;
+				uint32_t groups[3];
+				int written = PT_BLOOM_SLOT_BASE + k;
+
+				memset(&up_own, 0, sizeof(up_own));
+				up_own.dst_size[0] = (int32_t)visibility.bloom_w[k];
+				up_own.dst_size[1] = (int32_t)visibility.bloom_h[k];
+				up_own.dst_size[2] = (int32_t)visibility.bloom_w[k + 1];
+				up_own.dst_size[3] = (int32_t)visibility.bloom_h[k + 1];
+				up_own.params[0] = (uint32_t)k;
+				up_own.params[1] = (uint32_t)(PT_BLOOM_SLOT_BASE + k + 2);
+				up_own.params[2] = (uint32_t)(PT_BLOOM_SLOT_BASE + k);
+				up_own.params[3] = 1u;
+				groups[0] = (visibility.bloom_w[k] + 15u) / 16u;
+				groups[1] = (visibility.bloom_h[k] + 15u) / 16u;
+				groups[2] = 1u;
+				bloom_ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_pt_bloom_up.comp", groups,
+					&up_own, sizeof(up_own), &written, 1);
+			}
+		}
+		else
 		for (k = PT_BLOOM_MIPS - 2; k >= 0 && bloom_ok; k--)
 		{
 			struct
@@ -1421,8 +1711,9 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 			up_own.params[0] = (uint32_t)k;
 			up_own.params[1] = (uint32_t)(PT_BLOOM_SLOT_BASE + k + 1);
 			up_own.params[2] = (uint32_t)(PT_BLOOM_SLOT_BASE + k);
-			groups[0] = (visibility.bloom_w[k] + 7u) / 8u;
-			groups[1] = (visibility.bloom_h[k] + 7u) / 8u;
+			up_own.params[3] = 0u;
+			groups[0] = (visibility.bloom_w[k] + 15u) / 16u;
+			groups[1] = (visibility.bloom_h[k] + 15u) / 16u;
 			groups[2] = 1u;
 			bloom_ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_pt_bloom_up.comp", groups,
 				&up_own, sizeof(up_own), &written, 1);

@@ -6,6 +6,9 @@
 // for additive glow & effects along native 1x1 glass reflection rays.
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
 #define LT2_OWN ivec4 rectangle; ivec4 block; ivec4 viewport;
 #define MATERIAL_SECONDARY_FAST
 #define LT2_REFLECT_BSP_ONLY
@@ -44,9 +47,12 @@ void main()
     bool want_glow = (pass.scene_at.w != 0u) && !integrated;
     bool want_fx = (pass.lane[LT2_LANE_EFFECTS].x != 0u);
     bool coalesce_fx = full_1x1 && (want_glow || want_fx);
+    bool coalesce_pair = !full_1x1 && (want_glow || want_fx);
 
-    if (!coalesce_fx && !active_task)
+    if (!coalesce_fx && !coalesce_pair && !active_task)
         return;
+
+    float px_ang = lt2_pixel_angle(float(own.viewport.z - own.viewport.x)) * (full_1x1 ? 1.0 : 2.0);
 
     vec3 p = vec3(0.0);
     float t_hit = 0.0;
@@ -92,8 +98,6 @@ void main()
             uintBitsToFloat(lt2_buffers[RWF_BUF_HITS].words[hb + 4u]));
         c.to_world = mat4x3(1.0);
 
-        float width = float(own.viewport.z - own.viewport.x);
-        float px_ang = lt2_pixel_angle(width) * (full_1x1 ? 1.0 : 2.0);
         vec3 to_p = p - pass.camera[0].xyz;
         float glass_dist = length(to_p);
         float wide = px_ang * glass_dist;
@@ -180,12 +184,42 @@ void main()
         glow = s_fx_glow[src];
         effects = s_fx_eff[src];
     }
-    else if (want_glow || want_fx)
+    else if (coalesce_pair)
     {
-        if (want_glow)
-            glow = lt2_reflect_glow(origin, l, min(t_hit, 64.0), refl_cone);
-        if (want_fx && (!integrated || t_hit < 8.0))
-            effects = lt2_effects_along(origin, l, t_hit);
+        // Zero-LDS, zero-barrier 2-way subgroup-shuffle pair coalescing for 2x2 / 2x1 temporal
+        // glass (Strix Halo / RDNA Wave32): odd task reuses adjacent even task's glow + effects
+        // when screen proximity, reflection ray angle, and hit depth closely agree.
+        bool is_odd = (gl_SubgroupInvocationID & 1u) != 0u;
+        bool even_active = subgroupShuffleXor(active_task, 1u);
+        uint even_px = subgroupShuffleXor(px_pack, 1u);
+        uint even_l = subgroupShuffleXor(l_pack, 1u);
+        float even_t = subgroupShuffleXor(t_hit, 1u);
+        bool reuse_even = false;
+        if (active_task && is_odd && even_active)
+        {
+            ivec2 epx = ivec2(int(even_px & 0xFFFFu), int(even_px >> 16u));
+            vec3 el = lt2_unfold(unpackSnorm2x16(even_l));
+            if (abs(pixel.y - epx.y) <= 2 && abs(pixel.x - epx.x) <= 4 &&
+                dot(l, el) > 0.996 &&
+                abs(t_hit - even_t) <= max(0.35, 0.08 * max(t_hit, even_t)))
+                reuse_even = true;
+        }
+        if (active_task && !reuse_even)
+        {
+            if (want_glow)
+                glow = lt2_reflect_glow(origin, l, min(t_hit, 64.0), refl_cone);
+            if (want_fx && (!integrated || t_hit < 8.0))
+                effects = lt2_effects_along(origin, l, t_hit);
+        }
+        vec3 pair_glow = subgroupShuffleXor(glow, 1u);
+        vec4 pair_eff = subgroupShuffleXor(effects, 1u);
+        if (!active_task)
+            return;
+        if (reuse_even)
+        {
+            glow = pair_glow;
+            effects = pair_eff;
+        }
     }
 
     vec3 seen = effects.rgb + effects.a * (behind + glow);

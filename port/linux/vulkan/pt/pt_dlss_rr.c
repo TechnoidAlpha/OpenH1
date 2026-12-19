@@ -352,6 +352,7 @@ static void lt2_pbr_blood_apply(struct xgpu_vulkan_lt2_frame *frame, const struc
 		int32_t corners[4];
 		uint32_t flags[4];
 	} blood_own;
+	int32_t blood_rect[4];
 	uint32_t blood_groups[3];
 	int blood_written[4] = {
 		LT2_IMAGE_FULL_DIFFUSE_ALBEDO,
@@ -364,6 +365,12 @@ static void lt2_pbr_blood_apply(struct xgpu_vulkan_lt2_frame *frame, const struc
 	int have_em;
 
 	if (!pt_native_gbuf)
+		return;
+	/* Wave 47C: CPU frustum cull & tight 8x8-aligned screen-space tile-rect dispatch.
+	 * Skips lt2_pbr_blood.comp completely (0.000 ms, 0 MB DRAM) when all decals are
+	 * off-screen and restricts DI_SURF/ALBEDO scans strictly to covered tiles otherwise. */
+	if (!xgpu_vulkan_lt2_blood_decals_screen_rect(pass->camera, pass->corners,
+		frame->full_rectangle, blood_rect))
 		return;
 	count = xgpu_vulkan_lt2_blood_decals_bind(frame);
 	if (count == 0u)
@@ -379,12 +386,12 @@ static void lt2_pbr_blood_apply(struct xgpu_vulkan_lt2_frame *frame, const struc
 	have_em = in->images[LT2_IMAGE_FULL_EMISSION] &&
 		xgpu_vulkan_image_storage(in->images[LT2_IMAGE_FULL_EMISSION]);
 	memset(&blood_own, 0, sizeof(blood_own));
-	memcpy(blood_own.rect, frame->full_rectangle, sizeof(blood_own.rect));
+	memcpy(blood_own.rect, blood_rect, sizeof(blood_own.rect));
 	memcpy(blood_own.corners, pass->corners, sizeof(blood_own.corners));
 	blood_own.flags[0] = 1u | (xgpu_vulkan_lt2_pt_native_flags() << 1) | (have_em ? 16u : 0u);
 	blood_own.flags[1] = count;
-	blood_groups[0] = (uint32_t)(frame->full_rectangle[2] - frame->full_rectangle[0] + 7) / 8u;
-	blood_groups[1] = (uint32_t)(frame->full_rectangle[3] - frame->full_rectangle[1] + 7) / 8u;
+	blood_groups[0] = (uint32_t)(blood_rect[2] - blood_rect[0] + 7) / 8u;
+	blood_groups[1] = (uint32_t)(blood_rect[3] - blood_rect[1] + 7) / 8u;
 	blood_groups[2] = 1u;
 	if (have_em)
 		(void)xgpu_vulkan_lt2_dispatch(frame, "lt2_pbr_blood.comp", blood_groups, &blood_own,

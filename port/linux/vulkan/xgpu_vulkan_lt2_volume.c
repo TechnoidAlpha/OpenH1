@@ -40,6 +40,7 @@ leaves it out (the grid's fog alone, the comparison).
 #include "xgpu_vulkan_lt.h"
 #include "xgpu_vulkan_scenery.h"
 #include "xgpu_vulkan_terrain.h"
+#include "pt/pt_cluster_pvs.h"
 #include "host.h"
 #include "xgpu.h"
 
@@ -188,6 +189,11 @@ static struct
 	struct xgpu_vulkan_image *grid, *edges, *sun;
 	/* unified per-frame volumetric spotlight beams buffer (LT2_BUFFER_FRAME, up to 64 beams) */
 	struct xgpu_vulkan_buffer *beams;
+	/* cached BSP clusters (apex, cone midpoint, far shaft) for static baked volume spots */
+	uint32_t spot_pvs_gen;
+	const struct xgpu_vulkan_lt2_volume_spot *spot_pvs_ptr;
+	int spot_pvs_count;
+	int16_t spot_pvs_cl[256][3];
 	int spots_on;
 	/* HALO_LT2_VOLUME_SCALE override (0 auto, 1 force full-res, 2 force half-res, 4 force quarter-res) */
 	int vol_scale;
@@ -386,23 +392,77 @@ static float volume_spot_bounds(const struct xgpu_vulkan_lt2_volume_spot *s, flo
 	}
 }
 
-/* Gather frustum-visible volumetric spotlight cones (dynamic gel beams + static emissive/fixture cones)
- * and dynamic combat point-light air glows (plasma bolts, explosions, muzzle flashes). */
+static int volume_pvs_bit(const uint32_t pvs[PT_PVS_MASK_WORDS], int cl)
+{
+	return cl >= 0 && cl < (int)PT_PVS_MAX_CLUSTERS &&
+		((pvs[(uint32_t)cl >> 5u] & (1u << ((uint32_t)cl & 31u))) != 0u);
+}
+
+static void volume_refresh_static_spot_clusters(const struct xgpu_vulkan_lt2_volume_spot *statics, int static_count)
+{
+	uint32_t gen = pt_cluster_pvs_generation();
+	int i, n;
+
+	if (static_count > 256)
+		static_count = 256;
+	if (volume.spot_pvs_gen == gen && volume.spot_pvs_ptr == statics && volume.spot_pvs_count == static_count)
+		return;
+	n = static_count;
+	for (i = 0; i < n; i++)
+	{
+		const struct xgpu_vulkan_lt2_volume_spot *s = &statics[i];
+		float range = s->range < 64.0f ? s->range : 64.0f;
+		float far_d = range * 0.85f;
+		float mid[3], far_pt[3];
+
+		if (far_d > 12.0f)
+			far_d = 12.0f;
+		mid[0] = s->pos[0] + s->axis[0] * (range * 0.5f);
+		mid[1] = s->pos[1] + s->axis[1] * (range * 0.5f);
+		mid[2] = s->pos[2] + s->axis[2] * (range * 0.5f);
+		far_pt[0] = s->pos[0] + s->axis[0] * far_d;
+		far_pt[1] = s->pos[1] + s->axis[1] * far_d;
+		far_pt[2] = s->pos[2] + s->axis[2] * far_d;
+		volume.spot_pvs_cl[i][0] = (int16_t)pt_cluster_at_lamp(s->pos, s->axis);
+		volume.spot_pvs_cl[i][1] = (int16_t)pt_cluster_at_point(mid);
+		volume.spot_pvs_cl[i][2] = (int16_t)pt_cluster_at_point(far_pt);
+	}
+	volume.spot_pvs_gen = gen;
+	volume.spot_pvs_ptr = statics;
+	volume.spot_pvs_count = n;
+}
+
+/* Gather frustum-visible & BSP-PVS-visible volumetric spotlight cones (dynamic gel beams + static
+ * emissive/fixture cones) and dynamic combat point-light air glows (plasma bolts, explosions, muzzle flashes). */
 static int volume_gather_beams(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_vulkan_lt2_volume_spot *out)
 {
 	int count = xgpu_vulkan_lt2_lights_changing_beams(out, VOLUME_BEAMS_MOST);
 	const struct xgpu_vulkan_lt2_volume_spot *statics = NULL;
 	struct volume_frustum frustum;
+	uint32_t cam_pvs[PT_PVS_MASK_WORDS];
+	int have_pvs = 0;
 	int static_count, i;
 	float scores[VOLUME_BEAMS_MOST];
 
 	memset(&frustum, 0, sizeof(frustum));
 	if (frame->pass)
+	{
 		volume_frustum_init(&frustum, frame->pass->camera);
+		if (pt_cluster_pvs_ready())
+		{
+			int cam_cl = pt_cluster_at_point(frame->pass->camera[0]);
 
-	/* Frustum-cull dynamic spotlight beams (e.g. off-screen Warthog headlights/sirens)
-	 * so out-of-view beams do not keep lt2_volume_sun.comp active or burn tile/cone work. */
-	if (frustum.valid && count > 0)
+			if (cam_cl >= 0)
+			{
+				pt_cluster_pvs_mask_for_cluster(cam_cl, cam_pvs);
+				have_pvs = 1;
+			}
+		}
+	}
+
+	/* Frustum + conservative BSP PVS cull dynamic spotlight beams (e.g. off-screen or behind-wall
+	 * Warthog headlights/sirens) so occluded beams do not keep lt2_volume_sun.comp active. */
+	if ((frustum.valid || have_pvs) && count > 0)
 	{
 		int kept = 0;
 
@@ -410,13 +470,25 @@ static int volume_gather_beams(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_
 		{
 			float center[3];
 			float bound_r = volume_spot_bounds(&out[i], center);
+			int is_fp = (out[i].meta & 0x20000u) != 0u;
 
-			if ((out[i].meta & 0x20000u) != 0u || volume_frustum_sphere(&frustum, center, bound_r))
+			if (!is_fp)
 			{
-				if (kept != i)
-					out[kept] = out[i];
-				kept++;
+				if (frustum.valid && !volume_frustum_sphere(&frustum, center, bound_r))
+					continue;
+				if (have_pvs)
+				{
+					int c0 = pt_cluster_at_lamp(out[i].pos, out[i].axis);
+					int c1 = pt_cluster_at_point(center);
+
+					if (c0 >= 0 && !volume_pvs_bit(cam_pvs, c0) &&
+						(c1 < 0 || !volume_pvs_bit(cam_pvs, c1)))
+						continue;
+				}
 			}
+			if (kept != i)
+				out[kept] = out[i];
+			kept++;
 		}
 		count = kept;
 	}
@@ -435,7 +507,7 @@ static int volume_gather_beams(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_
 	for (i = 0; i < count; i++)
 		scores[i] = 1.0e9f; /* always keep visible dynamic gel headlights/sirens */
 
-	/* Add up to 24 strongest frustum-visible active combat point glows (plasma bolts, grenades, explosions, muzzle flashes). */
+	/* Add up to 24 strongest frustum- & PVS-visible active combat point glows. */
 	if (count < VOLUME_BEAMS_MOST)
 	{
 		int room = VOLUME_BEAMS_MOST - count;
@@ -455,9 +527,19 @@ static int volume_gather_beams(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_
 			float d2 = dx * dx + dy * dy + dz * dz;
 
 			/* Non-flashlight point glows taper to zero past 78 wu in lt2_volume_sun.comp. */
-			if (!is_fp && (d2 > (78.0f + bound_r) * (78.0f + bound_r) ||
-				!volume_frustum_sphere(&frustum, center, bound_r)))
-				continue;
+			if (!is_fp)
+			{
+				if (d2 > (78.0f + bound_r) * (78.0f + bound_r) ||
+					!volume_frustum_sphere(&frustum, center, bound_r))
+					continue;
+				if (have_pvs)
+				{
+					int gcl = pt_cluster_at_point(g->pos);
+
+					if (gcl >= 0 && !volume_pvs_bit(cam_pvs, gcl))
+						continue;
+				}
+			}
 			if (kept != i)
 				out[count + kept] = *g;
 			scores[count + kept] = 1.0e8f; /* keep active combat glows ahead of static ceiling spots */
@@ -469,6 +551,8 @@ static int volume_gather_beams(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_
 	static_count = xgpu_vulkan_lt2_bake_volume_spots(&statics);
 	if (static_count <= 0 || !statics || count >= VOLUME_BEAMS_MOST)
 		return count;
+	if (have_pvs)
+		volume_refresh_static_spot_clusters(statics, static_count);
 
 	{
 		int static_start = count;
@@ -477,13 +561,28 @@ static int volume_gather_beams(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_
 		{
 			const struct xgpu_vulkan_lt2_volume_spot *s = &statics[i];
 			float center[3];
-			float bound_r = volume_spot_bounds(s, center);
-			float cx = center[0] - eye[0];
-			float cy = center[1] - eye[1];
-			float cz = center[2] - eye[2];
-			float along = cx * fx + cy * fy + cz * fz;
-			float d2 = cx * cx + cy * cy + cz * cz;
-			float lum, score;
+			float bound_r;
+			float cx, cy, cz, along, d2, lum, score;
+
+			/* Conservative BSP cluster PVS cull: reject occluded fixtures in adjacent/parallel rooms
+			 * behind solid BSP walls before uploading or tile-marching in lt2_volume_sun.comp@2. */
+			if (have_pvs && i < volume.spot_pvs_count)
+			{
+				int c0 = volume.spot_pvs_cl[i][0];
+				int c1 = volume.spot_pvs_cl[i][1];
+				int c2 = volume.spot_pvs_cl[i][2];
+
+				if (c0 >= 0 && !volume_pvs_bit(cam_pvs, c0) &&
+					(c1 < 0 || !volume_pvs_bit(cam_pvs, c1)) &&
+					(c2 < 0 || !volume_pvs_bit(cam_pvs, c2)))
+					continue;
+			}
+			bound_r = volume_spot_bounds(s, center);
+			cx = center[0] - eye[0];
+			cy = center[1] - eye[1];
+			cz = center[2] - eye[2];
+			along = cx * fx + cy * fy + cz * fz;
+			d2 = cx * cx + cy * cy + cz * cz;
 
 			/* Behind camera, outside view frustum, or too far to contribute visibly. */
 			if (along + bound_r < 0.0f || d2 > (120.0f + bound_r) * (120.0f + bound_r) ||

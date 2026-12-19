@@ -175,26 +175,20 @@ uvec2 lt2_volume_edges(ivec2 column, bool active_col, vec3 eye, vec3 axis, vec3 
         int row = s * LT2_VOLUME_H;
         if (reproj_lds)
         {
-            // Load own cell + right/bottom 1-cell halo into 9x9 LDS tile (81 cells vs 256).
-            ivec2 col_c = clamp(column, ivec2(0), ivec2(LT2_VOLUME_W - 1, LT2_VOLUME_H - 1));
-            vec4 val = lt2_volume_reproject_sun(col_c, s, stamp, eye, axis, prev_axis, near, far, pnear, pfar);
-            s_sun_slice[ly][lx] = val;
-            if (active_col)
-                imageStore(lt2_float_out[VOLUME_AIR_SUN], ivec2(column.x, row + column.y), val);
-            if (lx == 7)
+            // Load 8x8 interior + 17 right/bottom/corner halo cells into 9x9 LDS tile through ONE
+            // call site (collapses 4x inlined 12-tap reprojections -> 1, slashing SGPR pressure).
+            uint lid = gl_LocalInvocationIndex;
+            for (int pass_i = 0; pass_i < 2; pass_i++)
             {
-                ivec2 rc = clamp(ivec2(wg_base.x + 8, wg_base.y + ly), ivec2(0), ivec2(LT2_VOLUME_W - 1, LT2_VOLUME_H - 1));
-                s_sun_slice[ly][8] = lt2_volume_reproject_sun(rc, s, stamp, eye, axis, prev_axis, near, far, pnear, pfar);
-            }
-            if (ly == 7)
-            {
-                ivec2 bc = clamp(ivec2(wg_base.x + lx, wg_base.y + 8), ivec2(0), ivec2(LT2_VOLUME_W - 1, LT2_VOLUME_H - 1));
-                s_sun_slice[8][lx] = lt2_volume_reproject_sun(bc, s, stamp, eye, axis, prev_axis, near, far, pnear, pfar);
-            }
-            if (lx == 7 && ly == 7)
-            {
-                ivec2 cc_i = clamp(wg_base + ivec2(8, 8), ivec2(0), ivec2(LT2_VOLUME_W - 1, LT2_VOLUME_H - 1));
-                s_sun_slice[8][8] = lt2_volume_reproject_sun(cc_i, s, stamp, eye, axis, prev_axis, near, far, pnear, pfar);
+                if (pass_i == 1 && lid >= 17u)
+                    break;
+                int tx = (pass_i == 0) ? lx : (lid < 9u ? int(lid) : 8);
+                int ty = (pass_i == 0) ? ly : (lid < 9u ? 8 : int(lid - 9u));
+                ivec2 col_c = clamp(wg_base + ivec2(tx, ty), ivec2(0), ivec2(LT2_VOLUME_W - 1, LT2_VOLUME_H - 1));
+                vec4 val = lt2_volume_reproject_sun(col_c, s, stamp, eye, axis, prev_axis, near, far, pnear, pfar);
+                s_sun_slice[ty][tx] = val;
+                if (pass_i == 0 && active_col)
+                    imageStore(lt2_float_out[VOLUME_AIR_SUN], ivec2(column.x, row + column.y), val);
             }
             barrier();
         }
@@ -283,6 +277,100 @@ vec3 fog_lamp_albedo(vec3 colour, float open_luminance)
     return colour / max(open_luminance, max(colour.r, max(colour.g, colour.b)));
 }
 
+// Lean froxel-scale Kulla & Fajardo equi-angular dynamic-emitter scattering: evaluates point/spot/panel
+// dynamic lights directly from Lt2Light + lflags WITHOUT pulling in lt2_light_unshadowed / lt2_light_gel /
+// lt2_gel_cubes[nonuniformEXT] bindless samplerCube waterfalls or Lt2LightMore (eliminates SGPR spills).
+vec3 volume_grid_equiangular_slice_rgb(vec3 ro, vec3 rd, float t0, float t1, float phase_g)
+{
+    if (pass.lane[LT2_LANE_LIGHTS].y == 0u || !(t1 > t0 + 1.0e-4))
+        return vec3(0.0);
+    float dt = t1 - t0;
+    vec3 p_mid = ro + rd * (0.5 * (t0 + t1));
+    uvec2 range = lt2_lights_at(p_mid);
+    if (range.y == 0u)
+        return vec3(0.0);
+
+    vec3 sum = vec3(0.0);
+    uint count = min(range.y, 3u);
+    float g_eff = clamp(max(phase_g, 0.25), 0.0, 0.72);
+    for (uint i = 0u; i < count; ++i)
+    {
+        uint row = lt2_light_row(range.x + i);
+        uint lflags = lt2_light_flags(row);
+        if ((lflags & PT_MEDIA_STATIC_LIGHT_MASK) != 0u)
+            continue;
+        Lt2Light l = lt2_light_record(row);
+        int shape = int(l.axis.w + 0.5);
+        if (shape == LT2_LIGHT_SUN)
+            continue;
+        float reach = l.position.w > 0.0 ? min(l.position.w, PT_MEDIA_LOCAL_MAX_RANGE) : PT_MEDIA_LOCAL_MAX_RANGE;
+        vec3 l_pos = (shape == LT2_LIGHT_LINE) ? lt2_light_nearest(l, p_mid) : l.position.xyz;
+        float r_core = clamp(max(l.extent.x, 0.18), 0.18, 0.85);
+
+        float D, h, th0, th1, s0, s1;
+        if (!pt_media_equiangular_setup(ro, rd, t0, t1, l_pos, reach, r_core, D, h, th0, th1, s0, s1))
+            continue;
+
+        float t_eval = clamp(D, s0, s1);
+        vec3 x_eval = ro + rd * t_eval;
+        vec3 to_l = l_pos - x_eval;
+        float d2 = dot(to_l, to_l);
+        if (!(d2 > 1.0e-5))
+            continue;
+        float d = sqrt(d2);
+        vec3 ldir = to_l / d;
+        float window = lt2_range_window(d, l.position.w);
+        if (!(window > 0.0))
+            continue;
+
+        float r = max(l.extent.x, 0.0), r2 = r * r, profile;
+        if (shape == LT2_LIGHT_SPOT)
+        {
+            float e = dot(l.axis.xyz, -ldir);
+            if (!(e > 0.0))
+                continue;
+            float r_min = (lflags & LT2_LIGHT_FLAG_HEADLIGHT) != 0u ? LT2_HEADLIGHT_MIN_RADIUS :
+                (lflags & LT2_LIGHT_FLAG_FLASHLIGHT) != 0u ? LT2_FLASHLIGHT_MIN_RADIUS :
+                LT2_SPOT_MIN_RADIUS;
+            float r_eff = max(r, r_min);
+            profile = lt2_cone_ramp(e, l.extent.w, l.colour.w) * e / (d2 + r_eff * r_eff);
+        }
+        else if (shape == LT2_LIGHT_PANEL)
+        {
+            float e = dot(l.axis.xyz, -ldir);
+            if (!(e > 0.0))
+                continue;
+            profile = e * r2 / max(r2 + d2, 1.0e-8);
+        }
+        else
+        {
+            float r2_eff = (lflags & LT2_LIGHT_FLAG_PROJECTILE) != 0u ?
+                clamp(r2, LT2_PROJECTILE_MIN_RADIUS2, LT2_GLOWING_MAX_RADIUS2) :
+                (lflags & LT2_LIGHT_FLAG_GLOWING) != 0u ?
+                clamp(r2, LT2_GLOWING_MIN_RADIUS2, LT2_GLOWING_MAX_RADIUS2) :
+                max(r2, LT2_POINT_MIN_RADIUS2);
+            profile = 1.0 / (d2 + r2_eff);
+        }
+        float gain = (lflags & LT2_LIGHT_FLAG_FLASHLIGHT) != 0u ? LT2_FLASHLIGHT_GAIN :
+            (lflags & LT2_LIGHT_FLAG_HEADLIGHT) != 0u ? LT2_HEADLIGHT_GAIN :
+            ((lflags & LT2_LIGHT_FLAG_GLOWING) != 0u && (lflags & LT2_LIGHT_FLAG_PROJECTILE) == 0u) ? LT2_GLOWING_GAIN :
+            1.0;
+        vec3 e_mid = l.colour.rgb * (profile * window * gain);
+        if (!(pt_media_luma(e_mid) > 1.0e-4))
+            continue;
+
+        float d2_eff = max(d2, r_core * r_core);
+        float mean_inv_d2 = pt_media_equiangular_analytic_int(h, th0, th1) / max(dt, 1.0e-4);
+        float phase = pt_media_hg_phase(dot(rd, ldir), g_eff);
+        vec3 contrib = e_mid * (d2_eff * mean_inv_d2 * 0.25 * phase);
+        float cl = pt_media_luma(contrib);
+        if (cl > 4.0)
+            contrib *= (4.0 + 2.0 * (cl - 4.0) / (cl - 4.0 + 2.0)) / cl;
+        sum += max(contrib, vec3(0.0));
+    }
+    return sum;
+}
+
 void main()
 {
     ivec2 column = ivec2(gl_GlobalInvocationID.xy);
@@ -299,20 +387,19 @@ void main()
     // port/linux/game/lt_fog_levels.c)
     bool lit = own.mode.x > 0.0 && air && (indoor_only || max(open.r, max(open.g, open.b)) > 1.0e-6);
     open = max(open, vec3(1.0e-6));
-    Fog fog = lt2_volume_fog();
     vec3 eye = pass.camera[0].xyz;
     vec3 axis = camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz);
     vec3 prev_axis = camera_axis(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz);
     float pnear = max(pass.previous[0].w, 1.0e-4), pfar = max(pass.previous[1].w, 2.0 * pnear);
     bool reproj = (own.sun.w & 1) != 0;
-    bool grid_fresh = (own.sun.w & 2) != 0;
     vec3 d_eye = eye - pass.previous[0].xyz;
     vec3 d_ax = axis - prev_axis;
     bool cam_still = dot(d_eye, d_eye) < 1.0e-6 && dot(d_ax, d_ax) < 1.0e-8 &&
         abs(near - pnear) <= 1.0e-6 * near && abs(far - pfar) <= 1.0e-6 * far;
     vec3 carried_sun = vec3(0.0);
-    // Workgroup-uniform entry into lt2_volume_edges() so LDS halo barriers never deadlock on boundary WGs.
-    uvec2 col_edges = lit
+    // Phase 1: Workgroup-uniform entry into lt2_volume_edges() BEFORE fog/albedo setup so fog
+    // uniforms never overlap with the sun-edge reprojection loop's SGPR live range.
+    uvec2 col_edges = (lit && own.sun.x > 0)
         ? lt2_volume_edges(column, in_grid, eye, axis, prev_axis, near, far, pnear, pfar, reproj, cam_still, carried_sun)
         : uvec2(0u);
     if (column.x >= LT2_VOLUME_W || column.y > LT2_VOLUME_H)
@@ -343,6 +430,8 @@ void main()
         }
         return;
     }
+    bool grid_fresh = (own.sun.w & 2) != 0;
+    Fog fog = lt2_volume_fog();
     // Wave 43A: Read previous frame's highest written live-air slice (packed in unused upper 16 bits
     // of VOLUME_EDGES.w) BEFORE updating VOLUME_EDGES after the slice loop so occluded froxels
     // behind solid geometry skip redundant LT2_VOLUME_AIR reads and LT2_VOLUME_GRID writes.
@@ -354,20 +443,25 @@ void main()
     // z is the eye's plus it by z)
     vec3 ray = axis + pass.camera[2].xyz * screen.x + pass.camera[3].xyz * screen.y, v = normalize(ray);
     vec3 atmospheric = fog_colour(fog.planar.z), planar = fog_colour(fog.planar.w), screen_colour = fog_colour(own.screen.w);
-    // Directional horizon aerial perspective: when physical sky is active, gently infuse
-    // Hillaire Rayleigh/Mie horizon chromaticity along view ray v while preserving Halo's
-    // calibrated atmospheric fog luminance so distant cliffs dissolve seamlessly into the horizon.
+    // Directional horizon aerial perspective: read ONLY the 4 words used (night_factor + sun_dir)
+    // instead of sky_atmo_load()'s 32-word struct (saves 28 uniform SGPRs).
     if (sky_atmo_enabled() && textureSize(lt2_float[LT2_IMAGE_SKY_VIEW], 0).x >= 64)
     {
-        SkyAtmoParams atmo = sky_atmo_load();
+        float night_factor = uintBitsToFloat(lt2_buffers[LT2_BUFFER_SKY_ATMO].words[3]);
+        vec3 sun_raw = vec3(
+            uintBitsToFloat(lt2_buffers[LT2_BUFFER_SKY_ATMO].words[4]),
+            uintBitsToFloat(lt2_buffers[LT2_BUFFER_SKY_ATMO].words[5]),
+            uintBitsToFloat(lt2_buffers[LT2_BUFFER_SKY_ATMO].words[6]));
+        float sl = length(sun_raw);
+        vec3 sun_dir = sl > 1.0e-5 ? (sun_raw / sl) : vec3(0.35, 0.25, 0.90);
         vec3 phys_h = sky_atmo_sample_view(normalize(vec3(v.x, v.y, max(v.z, 0.015))));
         float atm_lum = dot(atmospheric, vec3(0.2126, 0.7152, 0.0722));
         float phys_lum = dot(phys_h, vec3(0.2126, 0.7152, 0.0722));
         if (atm_lum > 1.0e-4 && phys_lum > 1.0e-4)
         {
             vec3 phys_matched = phys_h * (atm_lum / phys_lum);
-            float sun_align = clamp(dot(v, atmo.sun_dir) * 0.5 + 0.5, 0.0, 1.0);
-            float blend_w = mix(0.18, 0.34, sun_align * sun_align) * (1.0 - 0.5 * atmo.night_factor);
+            float sun_align = clamp(dot(v, sun_dir) * 0.5 + 0.5, 0.0, 1.0);
+            float blend_w = mix(0.18, 0.34, sun_align * sun_align) * (1.0 - 0.5 * night_factor);
             atmospheric = mix(atmospheric, phys_matched, blend_w);
         }
     }
@@ -523,7 +617,7 @@ void main()
             if (has_dyn_lights && lit_share > 0.0 && z < 40.0 && (da + dp) > 1.0e-5 && step_lamps > 1.0e-4)
             {
                 float vis_gate = smoothstep(0.0, 0.025, step_lamps) * lit_share;
-                dyn_eq = pt_media_equiangular_slice_rgb(eye, v, z_prev * ray_len, z * ray_len, own.mode.z, 3u) * vis_gate;
+                dyn_eq = volume_grid_equiangular_slice_rgb(eye, v, z_prev * ray_len, z * ray_len, own.mode.z) * vis_gate;
                 float dyn_lum = pt_media_luma(dyn_eq);
                 rest_lamps = max(step_lamps - dyn_lum, 0.0);
             }

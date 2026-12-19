@@ -466,6 +466,10 @@ int pt_kernel_wants_wave32(const char *base_name)
 
 	if (!pt_name_is_compute(base_name))
 		return 0;
+	/* Wave 47B: lt2_volume_grid.comp (8x8 WG, 0 subgroup64 assumptions) runs Wave32 on RDNA
+	 * to unlock VOPD dual-issue and eliminate SGPR spills. */
+	if (!strcmp(base_name, "lt2_volume_grid.comp"))
+		return 1;
 	for (i = 0; i < (int)PT_KERNEL_COUNT; i++)
 	{
 		if (pt_kernel_table[i].base_name && !strcmp(pt_kernel_table[i].base_name, base_name))

@@ -254,6 +254,28 @@ vec3 reblur_spec_env_albedo_mat(uvec4 mat, vec3 ray_dir, float rough)
     return max(clamp(f0 * ab.x + f90 * ab.y, 0.0, 1.0), vec3(0.10));
 }
 
+// Karis split-sum specular environment BRDF albedo from MALL-hot 8 B/px WF_IMG_HALF_MAT
+// (RG32UI, 4.15 MB @ 1080p vs 33.18 MB full-res WF_IMG_PT_MAT), matching di_pack_half_mat().
+vec3 reblur_spec_env_albedo_half_mat(uvec2 hmat, uvec4 surf, vec3 ray_dir, float rough)
+{
+    if ((hmat.x & 0x80000000u) == 0u)
+        return vec3(1.0);
+    vec3 s0 = unpackUnorm4x8(hmat.x).rgb;
+    vec3 f0 = s0 * s0;
+    vec3 s90 = unpackUnorm4x8(hmat.y).rgb;
+    vec3 f90 = s90 * s90;
+    if (all(equal(max(f0, f90), vec3(0.0))))
+        return vec3(1.0);
+    vec2 oct_base = unpackSnorm4x8(surf.y >> 16u).xy;
+    vec2 oct_fine = vec2(float((hmat.x >> 24u) & 0x7Fu), float((hmat.y >> 24u) & 0x7Fu));
+    vec3 n = lt2_unfold(clamp(oct_base + (oct_fine - 64.0) * (1.0 / (124.0 * 127.0)), -1.0, 1.0));
+    float nv = max(dot(n, -ray_dir), 0.0);
+    vec4 r = rough * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+    float a = min(r.x * r.x, exp2(-9.28 * nv)) * r.x + r.y;
+    vec2 ab = vec2(-1.04, 1.04) * a + r.zw;
+    return max(clamp(f0 * ab.x + f90 * ab.y, 0.0, 1.0), vec3(0.10));
+}
+
 vec3 reblur_spec_env_albedo_ray(ivec2 px, uvec4 surf, vec3 ray_dir)
 {
     if ((surf.y & 0x20u) == 0u)
@@ -324,7 +346,7 @@ float reblur_extract_spec_res_thit(ivec2 hp, ivec2 anchor_px, uvec4 anchor_surf)
 }
 
 void pt_eval_quad_anchor(ivec2 hp, uvec4 as, uvec2 prim_raw, uvec2 ind, uint word,
-    ivec2 qoff, bool has_spec_pos,
+    ivec2 qoff, bool has_spec_pos, bool has_half_mat,
     out f16vec4 out_d_luma, out f16vec4 out_s_luma, out float out_thit, out uint out_luma_pk)
 {
     out_d_luma = f16vec4(0.0hf);
@@ -418,9 +440,11 @@ void pt_eval_quad_anchor(ivec2 hp, uvec4 as, uvec2 prim_raw, uvec2 ind, uint wor
         bool do_spos = sp_el && has_spec_pos;
         bool do_mat = has_s_val && ((as.y & 0x20u) != 0u);
         ivec2 ap = (do_spos || do_mat) ? min(pass.rectangle.xy + (hp << 1) + qoff, pass.rectangle.zw - 1) : ivec2(0);
-        // Issue WF_IMG_SPEC_RES_POS_CURR and WF_IMG_PT_MAT IN PARALLEL before ray-normalize/BRDF ALU.
+        // Issue WF_IMG_SPEC_RES_POS_CURR and MALL-hot 4.15 MB WF_IMG_HALF_MAT (8x smaller than
+        // 33.18 MB 2x2-strided cold WF_IMG_PT_MAT!) IN PARALLEL before ray-normalize/BRDF ALU.
         uvec4 spos = do_spos ? lt2_fetch_uint(WF_IMG_SPEC_RES_POS_CURR, hp) : uvec4(0u);
-        uvec4 mat = do_mat ? lt2_fetch_uint(WF_IMG_PT_MAT, ap) : uvec4(0u);
+        uvec2 hmat = (do_mat && has_half_mat) ? lt2_fetch_uint(WF_IMG_HALF_MAT, hp).xy : uvec2(0u);
+        uvec4 mat = (do_mat && !has_half_mat) ? lt2_fetch_uint(WF_IMG_PT_MAT, ap) : uvec4(0u);
         vec3 ap_ray = (do_spos || do_mat) ? lt2_pixel_ray(ap, as.w) : vec3(0.0);
         float raw_thit = raw_spec_thit_n > 0.0 ? (raw_spec_thit_sum / raw_spec_thit_n) : 0.0;
         if (do_spos)
@@ -436,7 +460,10 @@ void pt_eval_quad_anchor(ivec2 hp, uvec4 as, uvec2 prim_raw, uvec2 ind, uint wor
         if (do_mat)
         {
             float a_rough4 = float(min((((as.y >> 7u) & 0xFFu) + 8u) >> 4u, 15u)) * (1.0 / 15.0);
-            s = min(s / reblur_spec_env_albedo_mat(mat, ap_ray, a_rough4), vec3(65000.0));
+            vec3 env_alb = has_half_mat
+                ? reblur_spec_env_albedo_half_mat(hmat, as, ap_ray, a_rough4)
+                : reblur_spec_env_albedo_mat(mat, ap_ray, a_rough4);
+            s = min(s / env_alb, vec3(65000.0));
         }
     }
 
@@ -1081,6 +1108,7 @@ void main()
     uint frame_bit = phase & 1u;
     ivec2 qoff = pt_quad_offset(phase);
     bool has_spec_pos = textureSize(lt2_uint[WF_IMG_SPEC_RES_POS_CURR], 0).x > 1;
+    bool has_half_mat = quad_di && textureSize(lt2_uint[WF_IMG_HALF_MAT], 0).x > 1;
 
     ivec2 wg_origin = p - ivec2(gl_LocalInvocationID.xy);
     ivec2 h0 = (wg_origin - pass.rectangle.xy) >> 1;
@@ -1133,7 +1161,7 @@ void main()
                 f16vec4 d_luma, s_luma;
                 float thit;
                 uint luma_pk;
-                pt_eval_quad_anchor(hp, as, prim_raw, ind, pmap_word, qoff, has_spec_pos,
+                pt_eval_quad_anchor(hp, as, prim_raw, ind, pmap_word, qoff, has_spec_pos, has_half_mat,
                     d_luma, s_luma, thit, luma_pk);
                 s_half_surf[slot] = as;
                 s_half_d[slot] = d_luma;
@@ -1255,13 +1283,16 @@ void main()
                     else if (a_spec && cnt_s == 1)
                         st_mean_s = sum_s;
 
-                    s_half_stats[slot] = uvec4(
-                        packHalf2x16(vec2(clamp(st_mean_d, 0.0, 65000.0), clamp(st_std_d, 0.0, 65000.0))),
-                        packHalf2x16(vec2(clamp(max1_d, 0.0, 65000.0), clamp(st_mean_s, 0.0, 65000.0))),
-                        packHalf2x16(vec2(clamp(st_std_s, 0.0, 65000.0), clamp(max1_s, 0.0, 65000.0))),
-                        (uint(cnt_d) & 0xFFu) | ((uint(cnt_s) & 0xFFu) << 8u));
+                    if (lx >= 1 && lx < lmax_pre && ly >= 1 && ly < lmax_pre)
+                    {
+                        s_half_stats[slot] = uvec4(
+                            packHalf2x16(vec2(clamp(st_mean_d, 0.0, 65000.0), clamp(st_std_d, 0.0, 65000.0))),
+                            packHalf2x16(vec2(clamp(max1_d, 0.0, 65000.0), clamp(st_mean_s, 0.0, 65000.0))),
+                            packHalf2x16(vec2(clamp(st_std_s, 0.0, 65000.0), clamp(max1_s, 0.0, 65000.0))),
+                            (uint(cnt_d) & 0xFFu) | ((uint(cnt_s) & 0xFFu) << 8u));
+                    }
                 }
-                else
+                else if (lx >= 1 && lx < lmax_pre && ly >= 1 && ly < lmax_pre)
                     s_half_stats[slot] = uvec4(0u);
             }
             barrier();
@@ -2188,7 +2219,13 @@ void main()
                 float r_virt = 1.0 - smoothstep(0.03, 0.24, float(roughness));
                 float flat_virt = 1.0 - smoothstep(0.008, 0.06, bump_dev);
                 float virt_w = clamp(r_virt * flat_virt, 0.0, 1.0);
-                if (virt_w > 0.01 &&
+                // Zero-parallax fast-path: when at_virt lands within 0.35 px of prev_at and surface
+                // specular history is already valid, s_virt == s_hist_surf -> skip 7 cold fetches.
+                if (have_spec_hist && length(at_virt - prev_at) < 0.35)
+                {
+                    used_virt_w = virt_w;
+                }
+                else if (virt_w > 0.01 &&
                     all(greaterThanEqual(at_virt, vec2(pass.rectangle.xy))) &&
                     all(lessThan(at_virt, vec2(pass.rectangle.zw))) &&
                     all(greaterThanEqual(at_virt, vec2(pass.previous_corners.xy))) &&
@@ -2201,19 +2238,26 @@ void main()
                     ivec2 b_hi = min(pass.rectangle.zw, pass.previous_corners.zw) - ivec2(1);
                     bool v_foot_in = all(greaterThanEqual(vbase, b_lo)) && all(lessThan(vbase, b_hi));
 
-                    // Issue vlen_g and vqg0..vqg3 IN PARALLEL (eliminates serialized DRAM wait on vlen_g).
+                    // Gate 32 B/px cold random-access GUIDE_PREV reads on 2 B/px LEN_PREV having
+                    // at least one glossy tap (len_s > 0 => len_pk >= 16 => vlen_g >= 15.5/255).
                     vec4 vlen_g = vec4(0.0);
                     uvec2 vqg0 = uvec2(0u), vqg1 = uvec2(0u), vqg2 = uvec2(0u), vqg3 = uvec2(0u);
+                    bool v_any_spec = !v_foot_in;
                     if (v_foot_in)
                     {
                         vlen_g = textureGather(sampler2D(lt2_float[PT_IMG_REBLUR_LEN_PREV], lt2_linear),
                             (vec2(vbase) + 1.0) / vec2(pass.size.xy), 0);
-                        vqg0 = lt2_fetch_uint(PT_IMG_REBLUR_GUIDE_PREV, vbase).xy;
-                        vqg1 = lt2_fetch_uint(PT_IMG_REBLUR_GUIDE_PREV, vbase + ivec2(1, 0)).xy;
-                        vqg2 = lt2_fetch_uint(PT_IMG_REBLUR_GUIDE_PREV, vbase + ivec2(0, 1)).xy;
-                        vqg3 = lt2_fetch_uint(PT_IMG_REBLUR_GUIDE_PREV, vbase + ivec2(1, 1)).xy;
+                        bvec4 vhas_s = greaterThanEqual(vlen_g, vec4(15.5 / 255.0));
+                        v_any_spec = any(vhas_s);
+                        if (v_any_spec)
+                        {
+                            if (vhas_s.w) vqg0 = lt2_fetch_uint(PT_IMG_REBLUR_GUIDE_PREV, vbase).xy;
+                            if (vhas_s.z) vqg1 = lt2_fetch_uint(PT_IMG_REBLUR_GUIDE_PREV, vbase + ivec2(1, 0)).xy;
+                            if (vhas_s.x) vqg2 = lt2_fetch_uint(PT_IMG_REBLUR_GUIDE_PREV, vbase + ivec2(0, 1)).xy;
+                            if (vhas_s.y) vqg3 = lt2_fetch_uint(PT_IMG_REBLUR_GUIDE_PREV, vbase + ivec2(1, 1)).xy;
+                        }
                     }
-                    if (!v_foot_in || any(notEqual(vlen_g, vec4(0.0))))
+                    if (v_any_spec)
                     {
                         vec3 face32_p4 = vec3(face);
                         uint self_oct_v = guide_key & 0xFFFFu;

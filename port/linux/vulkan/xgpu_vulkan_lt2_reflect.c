@@ -32,6 +32,7 @@ word a pixel.
 
 #include "xgpu_vulkan_lt2.h"
 #include "pt/pt_internal.h"
+#include "pt/pt_config.h"
 #include "xgpu_vulkan_lt_lights.h"
 #include "pt/pt_registry.h"
 #include "host.h"
@@ -660,16 +661,7 @@ static int lt2_ser_water_on(void)
 
 static int lt2_ser_glass_mode(void)
 {
-	static int mode;
-	static unsigned seen;
-
-	if (xgpu_vulkan_lt2_settings_fresh(&seen))
-	{
-		const char *v = getenv("HALO_PT_SER_GLASS");
-
-		mode = (!v || !*v) ? 1 : atoi(v);
-	}
-	return mode;
+	return pt_config_get()->ser_glass;
 }
 
 static int lt2_ser_glass_on(void)
@@ -899,11 +891,10 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 	{
 		use_ser_water = 1;
 	}
-	/* Wave 17A: Route dense/non-wavefront forward glass (and all traced breakable glass panes/shards
-	 * in reflect_glass_traced_dispatch) to Hardware SER lt2_pt_ser_glass.rgen. Sparse full-res forward
-	 * glass (own_glass && block == 1, e.g. a single Pelican windshield inside a huge bounding rect)
-	 * stays on ray-compacted compute wavefront (~0.10 ms vs ~0.33 ms empty-pixel RayGen launch),
-	 * unless HALO_PT_SER_GLASS=2 forces SER on sparse forward glass too. */
+	/* Wave 47A: Unify forward 1x1 glass and breakable RT glass onto Hardware SER
+	 * (lt2_pt_ser_glass.rgen) on Ada/Blackwell via default HALO_PT_SER_GLASS=2, eliminating
+	 * the duplicate compute wavefront glass path. HALO_PT_SER_GLASS=1 or 0 still overrides
+	 * to compute wavefront for debugging; non-SER GPUs always take compute wavefront. */
 	else if (is_glass_kernel && !anchored && reflect.kept_pt_mode > 0 && lt2_ser_glass_on() &&
 		xgpu_vulkan_lt2_ser_glass_ready() && total_rect_pixels > 0u &&
 		(!own_glass || block > 1u || lt2_ser_glass_mode() >= 2))
@@ -1582,10 +1573,9 @@ int xgpu_vulkan_lt2_reflect_traced_glass(struct xgpu_vulkan_image *screen, const
 	}
 	if (!total_rect_pixels)
 		return 0;
-	/* Route breakable RT glass panes through deterministic zero-ReGIR wavefront compute
-	 * (lt2_glass_trace + lt2_reflect_glass_shade_{bsp,model}) by default to match forward
-	 * glass and avoid 1-SPP per-frame ReGIR variance from .rchit on undenoised post-RR glass;
-	 * HALO_PT_SER_GLASS=2 explicitly opts into Hardware SER on traced glass (or scratch fallback). */
+	/* Wave 47A: Default HALO_PT_SER_GLASS=2 routes breakable RT glass panes & shards through
+	 * Hardware SER (lt2_pt_ser_glass.rgen) with deterministic SHaRC + fixed-seed Light BVH
+	 * (zero per-frame ReGIR variance); HALO_PT_SER_GLASS=1/0 or non-SER GPUs use compute wavefront. */
 	if (reflect.kept_pt_mode > 0 && lt2_ser_glass_mode() >= 2 && xgpu_vulkan_lt2_ser_glass_ready())
 		use_ser_traced = 1;
 	else if (reflect.kept_pt_mode > 0 && lt2_wf_reflect_on() &&

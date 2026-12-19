@@ -777,6 +777,11 @@ XGPU_WORLD_AO_MESH_BLOOD_DECALS): up to XGPU_WORLD_RT_BLOOD_DECALS records
 bound at LT2_BUFFER_BLOOD_DECALS (slot 26) */
 void xgpu_vulkan_lt2_blood_decals_set(const void *data, uint32_t count);
 int xgpu_vulkan_lt2_blood_active(void);
+int xgpu_vulkan_lt2_blood_screen_rect(const float camera[4][4], const int32_t corners[4],
+	const int32_t full_rect[4], const struct xgpu_world_rt_blood_decal *decals, uint32_t count,
+	int32_t out_rect[4]);
+int xgpu_vulkan_lt2_blood_decals_screen_rect(const float camera[4][4], const int32_t corners[4],
+	const int32_t full_rect[4], int32_t out_rect[4]);
 uint32_t xgpu_vulkan_lt2_blood_decals_bind(struct xgpu_vulkan_lt2_frame *frame);
 void xgpu_vulkan_lt2_blood_decals_shutdown(void);
 /* destroy the persistently cached acoustic bake compute pipeline (xgpu_vulkan_acoustic.c) */
