@@ -1,0 +1,110 @@
+/* glassed_map.h: Glassed's map screen, held to look (port/linux/game/glassed_map.c, glassed_map_screen.c)
+
+While a player of a Glassed game holds the scoreboard's control (Tab, the
+controller's Back, the touch controls' Back) their view shows the island's
+map in the scoreboard's place, the game going on under it. The markers are
+the map model's (glassed_screen.h). The island's picture is made on this
+machine as the match starts, from the player's own map: one view of the
+island from above and the level's ground heights, nothing shipped and
+nothing sent. Every rule a test needs is a plain function of plain values
+(tools/harness/tests/test_glassed_map.py). */
+#ifndef HALO_GLASSED_MAP_H
+#define HALO_GLASSED_MAP_H
+
+#include "cseries.h"
+#include "math/real_math.h"
+
+struct render_camera;
+
+/* ---------- the map's box: the land box with a margin of sea about it,
+the north up, as a texture (texels from its top left) */
+
+struct glassed_map_box
+{
+	real x0; /* its west edge */
+	real y1; /* its north edge */
+	real width; /* world units, west to east */
+	real height; /* ... north to south */
+	short texels_x; /* the texture's part it fills */
+	short texels_y;
+	real texels_per_unit;
+};
+
+/* FALSE (and nothing set) for a land box with no size */
+boolean glassed_map_box_make(real const *land_minimum, real const *land_maximum, real margin, short most_texels,
+	struct glassed_map_box *box);
+/* a place of the map model's (0 to 1 over the land box, glassed_screen.h)
+in the map's box (0 to 1 across it and down it) */
+void glassed_map_place(real const *land_minimum, real const *land_maximum, struct glassed_map_box const *box, real u,
+	real v, real *across, real *down);
+/* where a world point falls in the picture taken from above (0 to 1 across
+and down it), the camera at (camera_x, camera_y, camera_z) looking straight
+down, the north up, half_x and half_y the tangents of half its angles */
+void glassed_map_picture_place(real camera_x, real camera_y, real camera_z, real half_x, real half_y, real x, real y,
+	real z, real *across, real *down);
+/* how much of a texel (0 to 1) a contour line covers: the lines every step
+of height, the first at offset, width texels wide, the ground at height
+rising slope (world units a texel) there */
+real glassed_map_contour(real height, real slope, real step, real offset, real width);
+
+/* ---------- the screen's rules */
+
+/* the map is what the scoreboard's control shows: a Glassed game, from its
+lobby to its end, before the results (phase: enum royale_phase) */
+boolean glassed_map_shown(boolean glassed, short phase);
+
+/* where the screen's parts are in a view (the HUD's units) */
+struct glassed_map_layout
+{
+	/* (a view with no room for the whole panel at a size to read, split
+	screen's: the map alone, the lines of words beside it) */
+	boolean compact;
+	real scale; /* the panel's units (the whole panel 640 by 480 in a view of that size) */
+	real text; /* the words' size (1 the HUD's own) */
+	real x0, y0, x1, y1; /* the panel */
+	real map_x0, map_y0, map_x1, map_y1; /* the map, its box's shape */
+	real units_per_world;
+	real column_x0, column_x1, column_y; /* the words beside it */
+};
+void glassed_map_layout_make(real view_width, real view_height, real box_width, real box_height,
+	struct glassed_map_layout *layout);
+
+/* ---------- the module (royale.c's) */
+
+void glassed_map_start(void);
+void glassed_map_reset(void);
+
+/* (render.c's render_frame, before a player's window) the island's picture
+from above to be drawn now, into an image of its own: its camera, then
+glassed_map_view_end once it is drawn; FALSE when none is (nearly always).
+A frame's share of the map's making is done here too */
+boolean glassed_map_view_begin(short local_player_index, struct render_camera *camera);
+void glassed_map_view_end(void);
+/* the picture's view is being drawn: no fog, no fire (render.c,
+royale_beam.c), and no state of the game's moved by it, as a Spartan link
+feed (spartan_link_drawing) */
+boolean glassed_map_drawing(void);
+
+/* (game_engine.c's, the scoreboard's control held or let go a moment ago)
+the map drawn over a local player's view, faded to alpha: FALSE, and
+nothing drawn, when the scores are to show as ever (every other game, and a
+Glassed game's results) */
+boolean glassed_map_draw(short local_player_index, real alpha);
+/* (the same, while the control is not held) what it cost, to the log */
+void glassed_map_let_go(short local_player_index);
+
+/* ---------- the island's textures (glassed_map_screen.c's) */
+
+/* the island's texture, NULL until it is made (or in no Glassed game, box
+left as it was then), its box, and how far across and down it the island
+goes (0 to 1) */
+struct bitmap_data *glassed_map_island(struct glassed_map_box *box, real *across, real *down);
+/* the rows of it (0 to 1 down it) that are a soft line's cut, clear at its
+two edges */
+void glassed_map_line_cut(real *top, real *bottom);
+/* the glassed ground's, over the island's as it lies, made again once a
+second: everything, or what is within radius (world units) of a place in
+the map's box (0 to 1 across and down it); NULL until the island's is */
+struct bitmap_data *glassed_map_wash(boolean everything, real across, real down, real radius);
+
+#endif

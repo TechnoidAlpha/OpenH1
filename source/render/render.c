@@ -235,6 +235,10 @@ void campaign_score_hud_draw(short local_player_index);
 /* port: port/linux/game/network_markers.c */
 void network_markers_render_outlines(short local_player_index);
 static boolean render_link_pass;
+/* port: Glassed's map's picture of its island (port/linux/game/glassed_map.c) */
+boolean glassed_map_view_begin(short local_player_index, struct render_camera *camera);
+void glassed_map_view_end(void);
+boolean glassed_map_drawing(void);
 
 /* ---------- public code */
 
@@ -987,6 +991,10 @@ static void render_player_frame(
 		&camera->position,
 		&render.fog);
 	structure_get_planar_fog((short)render.cluster_index, &render.fog);
+	/* port: none in Glassed's map's picture, taken from far above
+	(port/linux/game/glassed_map.c) */
+	if (glassed_map_drawing())
+		memset(&render.fog, 0, sizeof(render.fog));
 
 	if (render.fog.atmospheric_maximum_distance != 0.0f &&
 		render.visible_sky_index == NONE &&
@@ -1398,6 +1406,23 @@ void render_frame(
 				profile_scope(render_frame_spartan_link_feed_section, render_player_frame(&feed_window, NULL);)
 				render_link_pass = FALSE;
 				spartan_link_feed_end();
+			}
+			/* port: Glassed's map's picture of its island from above, into an
+			image of its own as a feed is (port/linux/game/glassed_map.c: a
+			few times as a match starts) */
+			if (screenshot_index == NULL)
+			{
+				struct render_window map_window = *window;
+
+				if (glassed_map_view_begin(window->local_player_index, &map_window.render_camera))
+				{
+					map_window.rasterizer_camera = map_window.render_camera;
+					map_window.local_player_index = NONE;
+					render_link_pass = TRUE;
+					render_player_frame(&map_window, NULL);
+					render_link_pass = FALSE;
+					glassed_map_view_end();
+				}
 			}
 			render_player_frame(
 				window,

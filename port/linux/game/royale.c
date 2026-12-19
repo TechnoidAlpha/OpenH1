@@ -70,6 +70,7 @@ the fire it models when a beacon goes dark.
 #include "units/unit_control_data.h"
 #include "game_modes.h"
 #include "glassed_ai.h"
+#include "glassed_map.h"
 #include "glassed_screen.h"
 #include "network_distributed.h"
 #include "network_standard.h"
@@ -787,6 +788,7 @@ static void royale_start_lanes(
 	royale_hud_start(config);
 	royale_vehicles_start(config);
 	glassed_screen_start(config);
+	glassed_map_start();
 }
 
 void royale_reset(
@@ -843,6 +845,7 @@ void royale_reset(
 	royale_vehicles_reset();
 	glassed_ai_reset();
 	glassed_screen_reset();
+	glassed_map_reset();
 }
 
 /* ---- the host's rules each tick */

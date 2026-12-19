@@ -68,6 +68,7 @@ top, pulsing slowly, a little brighter while this machine's player is near.
 #include "text/font_group.h"
 #include "text/unicode.h"
 #include "units/units.h"
+#include "glassed_map.h"
 #include "royale.h"
 #include "royale_beam.h"
 #include "royale_map.h"
@@ -2163,6 +2164,9 @@ void royale_beam_render(
 {
 	/* (Royale's alone: the render calls it in every game) */
 	if (!royale_active())
+		return;
+	/* (nor in Glassed's map's picture of the island) */
+	if (glassed_map_drawing())
 		return;
 	royale_beam_render_fire();
 	/* (Glassed's sealed doors: after the fire, so the two do not fight) */

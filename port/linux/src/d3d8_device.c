@@ -1953,7 +1953,9 @@ static void render_targets_evict(void);
 /* ---------- extra views
 
 A view drawn into images of its own rather than the screen: a teammate's
-feed in the HUD's Spartan link (port/linux/game/spartan_link.c). Between
+feed in the HUD's Spartan link (port/linux/game/spartan_link.c), and
+Glassed's map's picture of its island (the last, port/linux/game/
+glassed_map.c). Between
 halo_view_begin and halo_view_end the screen's targets (the back buffer,
 its depth buffer, the secondary target) are the view's: entries of their
 own, at the screen's scale, the back buffer and its depth buffer only the
@@ -1963,7 +1965,7 @@ the world's ambient occlusion, and kept from frame to frame, so that the
 view need not be drawn every frame; the HUD draws the view's image
 (halo_view_sample). Nothing on the backends is new: a view's images are
 render targets as any other. */
-#define HALO_VIEW_COUNT 17
+#define HALO_VIEW_COUNT 18
 
 static struct
 {
