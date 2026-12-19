@@ -1,0 +1,194 @@
+"""Glassed's map screen (port/linux/game/glassed_map.c, glassed_map_screen.c): the world's places on the map and in the
+picture from above, the contour lines' heights as the texture's own rows are made, the glassed ground's red, the rings, the
+screen's layout in each view, and the scoreboard's control through game_engine.c's own frame: the map while it is held in a
+Glassed game, the scores in every other."""
+
+import re
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run, structure  # noqa: E402
+
+CASES = ["box", "place", "off-map", "picture", "contours", "wash", "ring", "layout", "shown", "held-glassed", "held-royale",
+         "held-results"]
+
+# a fault, the case that must catch it, and the check's message it must fail at
+NEGATIVE_CONTROLS = {
+    # the margin of sea left out of a marker's place
+    "place-no-margin": (("- box->x0) / box->width;", "- land_minimum[0]) / box->width;"), "place", "on the map at"),
+    # the south up
+    "place-south-up": (("(box->y1 - (land_maximum[1] - v *", "(box->y1 - (land_minimum[1] + v *"), "place", "on the map at"),
+    # a marker a unit off the names and the texture
+    "marker-off": (("*view_x = view->layout.map_x0 + across *", "*view_x = view->layout.map_x0 + 2.0f + across *"), "place",
+                   "the same place's name"),
+    # the names' places with the margin left out
+    "name-off": (("(x - view->box.x0) * view->layout", "(x - view->land_minimum[0]) * view->layout"), "place",
+                 "the same place's name"),
+    # a marker left over the words
+    "off-map": (("*x = PIN(*x, layout->map_x0 + inset, layout->map_x1 - inset);", ";"), "off-map", "a marker off the map"),
+    # the picture sampled as if the island were flat
+    "picture-flat": (("real depth = MAX(camera_z - z, 1.0f);", "real depth = MAX(camera_z, 1.0f);"), "picture",
+                     "high ground not farther out"),
+    # the minor lines every 5
+    "minor-step": (("#define GLASSED_MAP_MINOR 6.0f", "#define GLASSED_MAP_MINOR 5.0f"), "contours", "no minor line at"),
+    # the major lines every 12
+    "major-step": (("#define GLASSED_MAP_MAJOR 15.0f", "#define GLASSED_MAP_MAJOR 12.0f"), "contours", "major line at"),
+    # the lines' first height left out
+    "contour-offset": (("along = (height - offset) / step;", "along = height / step;"), "contours", "no minor line at"),
+    # the minor lines as strong as the major ones
+    "minor-strength": (("#define GLASSED_MAP_MINOR_STRENGTH 0.5f", "#define GLASSED_MAP_MINOR_STRENGTH 1.0f"), "contours",
+                       "as strong as a major one"),
+    # the coast a unit up the beach
+    "coast-up": (("coast = (height - GLASSED_MAP_SEA) / slope;", "coast = (height - 1.0f) / slope;"), "contours",
+                 "the coast not lit"),
+    # the rows' contours never asked for
+    "contour-unused": (("minor = glassed_map_contour(height, slope, GLASSED_MAP_MINOR,", "minor = 0.0f * glassed_map_contour("
+                        "height, slope, GLASSED_MAP_MINOR,"), "contours", "no minor line at"),
+    # the red ahead of the fire
+    "wash-outside": (("glassed = reach - sqrtf(", "glassed = -reach + sqrtf("), "wash", "not red"),
+    # the red made once and never again
+    "wash-once": (("if (glassed_map.wash_made && now - glassed_map.wash_at < GLASSED_MAP_WASH_EVERY)",
+                   "if (glassed_map.wash_made)"), "wash", "not made again after a second"),
+    # the red made every frame
+    "wash-always": (("if (glassed_map.wash_made && now - glassed_map.wash_at < GLASSED_MAP_WASH_EVERY)", "if (0)"), "wash",
+                    "made again within the second"),
+    # the lines drawn through the markers
+    "ring-gaps": (("if (dx * dx + dy * dy < view->gap_radius[index] * view->gap_radius[index])\n\t\t\treturn FALSE;",
+                   ";"), "ring", "a piece through a marker"),
+    # the lines drawn off the map
+    "ring-off-map": (("if (x < layout->map_x0 || x > layout->map_x1 || y < layout->map_y0 || y > layout->map_y1)",
+                      "if (0)"), "ring", "a piece off the map"),
+    # the next surge's line whole
+    "ring-dashes": (("(!dashed ||\n\t\t\tfmodf(", "(1 ||\n\t\t\tfmodf("), "ring", "dashed,"),
+    # split screen given the whole panel
+    "layout-no-compact": (("layout->compact = scale < GLASSED_MAP_COMPACT_UNDER;", "layout->compact = FALSE;"), "layout",
+                          "compact"),
+    # the map stretched to its room
+    "layout-shape": (("height = box_height * layout->units_per_world;\n\t\tlayout->map_x0 = x +",
+                      "height = 350.0f * scale;\n\t\tlayout->map_x0 = x +"), "layout", "out of shape"),
+    # the map up in every game
+    "shown-royale": (("return glassed && phase > ROYALE_PHASE_NONE", "return phase > ROYALE_PHASE_NONE"), "shown",
+                     "shown in Royale"),
+    "held-in-royale": (("return glassed && phase > ROYALE_PHASE_NONE", "return phase > ROYALE_PHASE_NONE"), "held-royale",
+                       "the map drawn in Royale"),
+    # the rule not asked as the control is held
+    "rule-skipped": (("if (!glassed_map_shown(royale_glassed(), (short)royale_phase()) || !glassed ||", "if (!glassed ||"),
+                     "held-results", "the results"),
+    # the map over the results
+    "shown-results": ((" && phase < ROYALE_PHASE_RESULTS;", ";"), "shown", "shown in phase"),
+    # the control no longer brings the map
+    "hook-gone": (("if (glassed_map_draw((short)local_player_index, alpha))", "if (0)"), "held-glassed",
+                  "the map drawn in"),
+    # the scores drawn over it
+    "scores-too": (("\t\t\tgame_engine_scoreboard_closed(local_player_index);\n\t\telse\n\t\t\tgame_engine_rasterize",
+                    "\t\t\tgame_engine_scoreboard_closed(local_player_index);\n\t\tgame_engine_rasterize"), "held-glassed",
+                   "the scores drawn over the map"),
+    # the map left up with the control let go
+    "never-faded": (("fade -= 0.06666667f", "fade -= 0.0f"), "held-glassed", "not faded out"),
+}
+
+MAP = "port/linux/game/glassed_map.c"
+SCREEN = "port/linux/game/glassed_map_screen.c"
+
+
+def defines(source):
+    """the source's GLASSED_MAP_ #defines of plain values (one over two lines too)"""
+    return "".join(re.findall(r"^#define GLASSED_MAP_\w+ (?:[^\n]*\\\n)*[^\n]*\n", source, re.M))
+
+
+def definition(source, start, end="};"):
+    """a file's own definition, from its first words to its end"""
+    at = source.index(start)
+    return source[at:source.index(end, at) + len(end)] + "\n"
+
+
+def generated(fault=None):
+    header = read("port/linux/game/glassed_map.h")
+    island = read(MAP)
+    screen = read(SCREEN)
+    engine = read("source/game/game_engine.c")
+    parts = [("structures.inc", "\n\n".join([
+        defines(header), defines(island), defines(read(SCREEN).replace("(GLASSED_SCREEN_MAXIMUM_MARKERS + 2)", "20")),
+        enum_with(read("port/linux/game/royale.h"), "ROYALE_PHASE_NONE = -1"),
+        structure(header, "glassed_map_box"), structure(header, "glassed_map_layout"),
+        structure(screen, "glassed_map_view"),
+        enum_with(island, "_glassed_map_off,"), enum_with(island, "_glassed_map_shade_lines,"),
+        definition(island, "static struct\n{\n\tshort stage;", "} glassed_map;"),
+        definition(screen, "static struct\n{\n\tunsigned long frames;", "} glassed_map_held[MAXIMUM_LOCAL_PLAYERS];")])),
+        ("generated.inc", "\n\n".join([
+            function(read("port/linux/game/glassed_screen.c"), "glassed_screen_map_point"),
+            *(function(island, name) for name in (
+                "glassed_map_box_make", "glassed_map_place", "glassed_map_picture_place", "glassed_map_contour",
+                "glassed_map_spline", "glassed_map_grey", "glassed_map_picture_grey", "glassed_map_static",
+                "glassed_map_shade_lines_row", "glassed_map_wash")),
+            *(function(screen, name) for name in (
+                "glassed_map_shown", "glassed_map_layout_make", "glassed_map_world_point", "glassed_map_model_point",
+                "glassed_map_keep", "glassed_map_gap_add", "glassed_map_line_open", "glassed_map_ring", "glassed_map_draw",
+                "glassed_map_let_go")),
+            function(engine, "game_engine_post_rasterize_in_game")]))]
+    # (the harness reads the sources with CRLF as LF)
+    if fault:
+        at = [index for index, (_, text) in enumerate(parts) if fault[0] in text]
+        if len(at) != 1:
+            raise LookupError(f"negative control no longer applies (in {len(at)} parts): {fault[0]!r}")
+        parts[at[0]] = (parts[at[0]][0], mutated(parts[at[0]][1], *fault))
+    return tuple(parts)
+
+
+@pytest.mark.parametrize("case", CASES)
+def test_case(case):
+    status, output = run(build("glassed_map", generated()), case)
+    assert status == 0, output
+
+
+@pytest.mark.parametrize("control", NEGATIVE_CONTROLS)
+def test_negative_control(control):
+    fault, case, message = NEGATIVE_CONTROLS[control]
+    status, output = run(build("glassed_map", generated(fault)), case)
+    assert status == CHECK_FAILED, \
+        f"glassed_map with a fault ({control}) passed '{case}': the test cannot see it"
+    assert message in output, \
+        f"glassed_map with a fault ({control}) failed '{case}' at another check than {message!r}:\n{output}"
+
+
+# what the game must still call, and where: (the file, the function it is called in, the call). Each is taken out in turn
+# below, and must be missed
+CALLS = {
+    "the module starts with the match": ("port/linux/game/royale.c", None, "\tglassed_map_start();\n"),
+    "and stops with it": ("port/linux/game/royale.c", None, "\tglassed_map_reset();\n"),
+    "the ground is sampled": (MAP, "glassed_map_view_begin", "glassed_map_ground_rows();"),
+    "the texture is made": (MAP, "glassed_map_view_begin", "glassed_map_shade_step();"),
+    "each row has its lines": (MAP, "glassed_map_shade_step", "glassed_map_shade_lines_row(glassed_map.shade_row);"),
+    "the picture is sampled where the world is": (MAP, "glassed_map_picture_grey", "glassed_map_picture_place("),
+    "the camera is the map's box": (MAP, "glassed_map_start", "glassed_map_camera();"),
+    "the markers are placed by the rule": (SCREEN, "glassed_map_screen", "glassed_map_model_point(view, model->markers[index].u"),
+    "the markers are kept on the map": (SCREEN, "glassed_map_screen",
+                                        "glassed_map_keep(view, &marker_x[index], &marker_y[index]);"),
+    "the names are placed by the world": (SCREEN, "glassed_map_names", "glassed_map_world_point(view, name->x, name->y"),
+    "the red is refreshed": (SCREEN, "glassed_map_screen", "wash = glassed_map_wash("),
+    "the fire's front is drawn": (SCREEN, "glassed_map_screen",
+                                  "glassed_map_ring(view, ring_x, ring_y, model->radius * layout->units_per_world, FALSE,"),
+    "the next surge is drawn": (SCREEN, "glassed_map_screen",
+                                "glassed_map_ring(view, ring_x, ring_y, model->target_radius * layout->units_per_world, TRUE,"),
+    "the picture is drawn before a view": ("source/render/render.c", "render_frame",
+                                           "glassed_map_view_begin(window->local_player_index, &map_window.render_camera)"),
+    "its fog is cleared": ("source/render/render.c", "render_player_frame", "if (glassed_map_drawing())"),
+    "the fire is left out of it": ("port/linux/game/royale_beam.c", "royale_beam_render", "glassed_map_drawing()"),
+    "nothing of the game moves for it": ("port/linux/game/spartan_link.c", "spartan_link_drawing", "glassed_map_drawing()"),
+}
+
+
+def called(text, call):
+    return text.count(call) == 1
+
+
+@pytest.mark.parametrize("what", CALLS)
+def test_the_game_asks_the_rules(what):
+    path, inside, call = CALLS[what]
+    text = function(read(path), inside) if inside else read(path)
+    assert called(text, call), f"{what}: {path} no longer has {call!r} once in {inside or 'it'}"
+    # (and the test sees it gone)
+    assert not called(text.replace(call, "", 1), call)
