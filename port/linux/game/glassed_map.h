@@ -57,6 +57,11 @@ boolean glassed_map_shown(boolean glassed, short phase);
 already, the part of the fire's sweep (0 to 1) its next surge ends at, and
 how deep the player is behind the front and behind that surge's (world
 units, under 0 ahead of it) */
+/* a beacon's colour, the HUD's blue, and a supply pod's and the next
+surge's, pale; on the map and in the world (royale_hud.c) */
+#define GLASSED_MAP_BLUE 0x002896FFUL
+#define GLASSED_MAP_NEXT 0x00FFE6E6UL
+
 enum glassed_map_safety
 {
 	_glassed_map_safety_glassed, /* the whole island is */

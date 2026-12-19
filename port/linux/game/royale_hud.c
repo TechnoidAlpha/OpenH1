@@ -47,6 +47,8 @@ short hud_find_nav_point_quietly(char const *name);
 boolean hud_render_nav_point_colored(short local_player_index, real_point3d const *position, short nav_index,
 	short waypoint_type, real_rgb_color const *color, real alpha, real_point2d *drawn_position, real *half_height,
 	short *drawn_type);
+boolean hud_render_nav_point_arrow(short nav_index, short waypoint_type, real_point2d const *center, real height,
+	real_rgb_color const *color, real alpha);
 void draw_quad(rectangle2d *rectangle, pixel32 color);
 
 /* ---- the HUD's own types (hud_draw.c's; each HUD file keeps a copy) */
@@ -598,44 +600,93 @@ static void royale_hud_draw_mate(
 	}
 }
 
-/* ---- (Glassed's) the beacons: while the squadmate is out and the squad's
-call is to be had, the waypoint arrow with its distance at each lit beacon
-(a dark one has none; its uplink stays standing) */
+/* ---- (Glassed's) the beacons and the supply pods, each with the look it
+has on the map: a waypoint with its distance, in the colour given, its word
+over it, or with none its own sprite; off the screen the arrow that points
+the way, the word or the sprite beside it, towards the view's middle */
+
+static void royale_hud_draw_spot(
+	short local_player_index,
+	real_point3d const *position,
+	short nav_index,
+	short waypoint_type,
+	pixel32 pixel,
+	wchar_t const *word)
+{
+	real_argb_color text;
+	real_rgb_color color;
+	real_point2d drawn;
+	real half_height;
+	short drawn_type;
+	long font_index;
+	short line;
+
+	pixel32_to_real_argb_color(0xFF000000 | pixel, &text);
+	color.red = text.red;
+	color.green = text.green;
+	color.blue = text.blue;
+	if (!hud_render_nav_point_colored(local_player_index, position, nav_index, waypoint_type, &color, 1.0f, &drawn,
+		&half_height, &drawn_type) || !royale_hud_font(&font_index, &line))
+	{
+		return;
+	}
+	if (drawn_type == ROYALE_HUD_WAYPOINT_OFF_SCREEN)
+	{
+		real x = 0.5f * (render.camera.viewport_bounds.x1 - render.camera.viewport_bounds.x0) - drawn.x;
+		real y = 0.5f * (render.camera.viewport_bounds.y1 - render.camera.viewport_bounds.y0) - drawn.y;
+		real length = MAX(square_root(x * x + y * y), 1.0f);
+
+		/* (a word is wider than it is tall) */
+		drawn.x += x / length * (half_height + (word ? 1.5f : 0.75f) * line);
+		drawn.y += y / length * (half_height + 0.75f * line);
+	}
+	else
+		drawn.y -= half_height + 0.5f * line;
+	if (word)
+	{
+		point2d whole;
+		rectangle2d bounds;
+
+		hud_draw_mark_begin(drawn.x, drawn.y, &whole);
+		bounds.x0 = (short)(whole.x - 160);
+		bounds.x1 = (short)(whole.x + 160);
+		bounds.y0 = (short)(whole.y - line / 2);
+		bounds.y1 = (short)(bounds.y0 + line);
+		royale_hud_text(&bounds, 2, word, &text);
+		hud_draw_mark_end();
+	}
+	else if (drawn_type == ROYALE_HUD_WAYPOINT_OFF_SCREEN)
+		hud_render_nav_point_arrow(nav_index, ROYALE_HUD_WAYPOINT_ON_SCREEN, &drawn, line, &color, 1.0f);
+}
+
+/* the beacons: while the squadmate is out and the squad's call is to be
+had, the blue target ring at each lit beacon (a dark one has none; its
+uplink stays standing), through whatever is before it */
 
 static void royale_hud_draw_beacons(
 	short local_player_index,
 	long player_index)
 {
-	long own_unit = royale_hud_living_unit(player_index);
-	real_argb_color text = royale_hud_text_color(1.0f);
-	real_rgb_color color;
-	real_point3d head;
+	short ring = hud_find_nav_point_quietly("target_blue");
 	short index;
 
-	if (own_unit == NONE || !royale_beacon_may_call(player_index) || royale_hud_nav_index() == NONE)
+	if (ring == NONE)
+		ring = royale_hud_nav_index();
+	if (royale_hud_living_unit(player_index) == NONE || !royale_beacon_may_call(player_index) || ring == NONE)
 		return;
-	color.red = text.red;
-	color.green = text.green;
-	color.blue = text.blue;
-	unit_get_head_position(own_unit, &head);
 	for (index = 0; index < royale_glassed_beacon_count(); index++)
 	{
 		real_point3d position;
-		real_point2d drawn;
-		real half_height;
-		short drawn_type;
 
 		if (!royale_beacon_lit(index) || !royale_glassed_beacon(index, &position))
 			continue;
 		position.z += 1.5f;
-		hud_render_nav_point_colored(local_player_index, &position, royale_hud.nav_index,
-			hud_get_nav_point_render_type(local_player_index, &head, &position, NONE), &color, 1.0f, &drawn,
-			&half_height, &drawn_type);
+		royale_hud_draw_spot(local_player_index, &position, ring, ROYALE_HUD_WAYPOINT_ON_SCREEN, GLASSED_MAP_BLUE, NULL);
 	}
 }
 
-/* ---- (Glassed's) the supply pods: the waypoint arrow with its distance on
-a pod's spot, from its warning until a little after it lands
+/* the supply pods: the waypoint arrow, pale, with its distance and POD on a
+pod's spot, from its warning until a little after it lands
 (glassed_screen.c's, which says who is shown it) */
 
 static void royale_hud_draw_pods(
@@ -643,29 +694,20 @@ static void royale_hud_draw_pods(
 	long player_index)
 {
 	long own_unit = royale_hud_living_unit(player_index);
-	real_argb_color text = royale_hud_text_color(1.0f);
-	real_rgb_color color;
 	real_point3d head;
 	short pod;
 
 	if (own_unit == NONE || royale_hud_nav_index() == NONE)
 		return;
-	color.red = text.red;
-	color.green = text.green;
-	color.blue = text.blue;
 	unit_get_head_position(own_unit, &head);
 	for (pod = 0; pod < GLASSED_SCREEN_MAXIMUM_PODS; pod++)
 	{
 		real_point3d position;
-		real_point2d drawn;
-		real half_height;
-		short drawn_type;
 
 		if (!glassed_screen_pod_arrow_shown(local_player_index, pod, &position))
 			continue;
-		hud_render_nav_point_colored(local_player_index, &position, royale_hud.nav_index,
-			hud_get_nav_point_render_type(local_player_index, &head, &position, NONE), &color, 1.0f, &drawn,
-			&half_height, &drawn_type);
+		royale_hud_draw_spot(local_player_index, &position, royale_hud.nav_index,
+			hud_get_nav_point_render_type(local_player_index, &head, &position, NONE), GLASSED_MAP_NEXT, L"POD");
 	}
 }
 
