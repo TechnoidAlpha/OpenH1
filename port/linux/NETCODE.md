@@ -477,10 +477,12 @@ join an OpenH1 game of this one: its version (below) is an older one.
 Duel (`port/linux/game/duel.c`, hidden behind `game.duel`) is a mode of
 free for all Slayer with a value of its own after Glassed's
 (`_game_mode_duel`), new on the wire as Glassed's is: a client learns the
-mode from the variant's options. It takes no reserved byte and sends no
-state of its own yet (only the host runs its rounds and line, and a client
-draws none of Duel's HUD). A build without Duel is kept out by the same
-version.
+mode from the variant's options. It takes no reserved byte. Only the
+host runs its rounds and line; it sends them after Slayer's state (the phase,
+the round, the fighters, the last round's end and the line as they change,
+then a clock each machine counts itself, put right now and then as Royale's
+is), and a client draws its players' lines of the HUD from them. A build
+without Duel is kept out by the version.
 
 OpenH1's own games ("OpenH1 60 Tick" and the like, below; Standard games in
 the code) have a protocol version of their own,

@@ -33,7 +33,12 @@ rounds or at a time up, which the game would print as a suicide; else
 message */
 long duel_death_message(long dead_player_index, long killing_player_index, long killing_object_index, long message);
 /* each local player's HUD (hud.c): the round, the opponent, the place in
-line, the round's end (the host's local players) */
+line, the round's end */
 void duel_draw(short local_player_index);
+/* the distributed netcode (game_engine_write_network_state): Slayer's state,
+then the rounds and the line, then their clock, which is no change */
+long duel_write_network_state(byte *buffer, long size);
+long duel_network_state_clock_size(void);
+boolean duel_read_network_state(byte const *buffer, long size, boolean first);
 
 #endif

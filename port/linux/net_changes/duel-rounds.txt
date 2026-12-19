@@ -1,0 +1,3 @@
+a Duel game's state carries its rounds, its line and their clock after
+Slayer's (duel.c's duel_write_network_state), so a client's players read
+Duel's lines of the HUD; an older machine refuses the state

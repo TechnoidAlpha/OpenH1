@@ -433,3 +433,176 @@ boolean duel_rules_pick_starts(
 	}
 	return FALSE;
 }
+
+/* ---- what the host sends its clients */
+
+/* a player's slot in a byte, 0xFF for none */
+static byte duel_rules_slot_byte(
+	long slot)
+{
+	return duel_rules_valid_slot(slot) ? (byte)slot : 0xFF;
+}
+
+static boolean duel_rules_byte_slot(
+	byte value,
+	long *slot)
+{
+	*slot = value == 0xFF ? NONE : value;
+	return value == 0xFF || value < DUEL_RULES_MAXIMUM_SLOTS;
+}
+
+static void duel_rules_put_word(
+	byte *cursor,
+	long value)
+{
+	value = value < 0 ? 0 : value > 0xFFFF ? 0xFFFF : value;
+	cursor[0] = (byte)(value & 0xFF);
+	cursor[1] = (byte)(value >> 8);
+}
+
+long duel_rules_write(
+	struct duel_rules const *rules,
+	struct duel_rules_event const *end,
+	byte *buffer,
+	long size)
+{
+	unsigned long round = (unsigned long)rules->round;
+	short place;
+
+	if (size < 13 + rules->line_count)
+		return 0;
+	buffer[0] = (byte)rules->phase;
+	buffer[1] = rules->clock_started ? 1 : 0;
+	buffer[2] = (byte)(round & 0xFF);
+	buffer[3] = (byte)((round >> 8) & 0xFF);
+	buffer[4] = (byte)((round >> 16) & 0xFF);
+	buffer[5] = (byte)((round >> 24) & 0xFF);
+	buffer[6] = duel_rules_slot_byte(rules->fighter[0]);
+	buffer[7] = duel_rules_slot_byte(rules->fighter[1]);
+	buffer[8] = (byte)end->cause;
+	buffer[9] = end->tie ? 1 : 0;
+	buffer[10] = duel_rules_slot_byte(end->winner);
+	buffer[11] = duel_rules_slot_byte(end->loser);
+	buffer[12] = (byte)rules->line_count;
+	for (place = 0; place < rules->line_count; place++)
+		buffer[13 + place] = duel_rules_slot_byte(rules->line[place]);
+	return 13 + rules->line_count;
+}
+
+long duel_rules_read(
+	byte const *buffer,
+	long size,
+	struct duel_rules *rules,
+	struct duel_rules_event *end)
+{
+	boolean seen[DUEL_RULES_MAXIMUM_SLOTS];
+	short place;
+	short side;
+
+	duel_rules_reset(rules);
+	duel_rules_event_clear(end);
+	if (size < 13 || buffer[0] > DUEL_RULES_PHASE_ROUND_OVER || buffer[1] > 1 || buffer[5] > 0x7F ||
+		buffer[8] > DUEL_RULES_CAUSE_NO_SPAWN || buffer[9] > 1 || buffer[12] > DUEL_RULES_MAXIMUM_SLOTS ||
+		size < 13 + buffer[12])
+	{
+		return NONE;
+	}
+	rules->phase = buffer[0];
+	rules->clock_started = buffer[1] != 0;
+	rules->round = (long)(buffer[2] | ((unsigned long)buffer[3] << 8) | ((unsigned long)buffer[4] << 16) |
+		((unsigned long)buffer[5] << 24));
+	end->cause = buffer[8];
+	end->tie = buffer[9] != 0;
+	if (!duel_rules_byte_slot(buffer[6], &rules->fighter[0]) || !duel_rules_byte_slot(buffer[7], &rules->fighter[1]) ||
+		!duel_rules_byte_slot(buffer[10], &end->winner) || !duel_rules_byte_slot(buffer[11], &end->loser))
+	{
+		return NONE;
+	}
+	/* (a player is in one place: a fighter or once in the line) */
+	for (place = 0; place < DUEL_RULES_MAXIMUM_SLOTS; place++)
+		seen[place] = FALSE;
+	for (side = 0; side < 2; side++)
+	{
+		if (rules->fighter[side] == NONE)
+			continue;
+		if (seen[rules->fighter[side]])
+			return NONE;
+		seen[rules->fighter[side]] = TRUE;
+	}
+	for (place = 0; place < buffer[12]; place++)
+	{
+		long slot;
+
+		if (!duel_rules_byte_slot(buffer[13 + place], &slot) || slot == NONE || seen[slot])
+			return NONE;
+		seen[slot] = TRUE;
+		rules->line[place] = slot;
+	}
+	rules->line_count = buffer[12];
+	return 13 + rules->line_count;
+}
+
+long duel_rules_write_clock(
+	struct duel_rules const *rules,
+	byte *buffer,
+	long size)
+{
+	if (size < DUEL_RULES_CLOCK_SIZE)
+		return 0;
+	duel_rules_put_word(buffer, rules->phase_ticks);
+	duel_rules_put_word(buffer + 2, rules->clock_ticks);
+	return DUEL_RULES_CLOCK_SIZE;
+}
+
+long duel_rules_read_clock(
+	byte const *buffer,
+	long size,
+	struct duel_rules *rules)
+{
+	if (size < DUEL_RULES_CLOCK_SIZE)
+		return NONE;
+	rules->phase_ticks = buffer[0] | ((long)buffer[1] << 8);
+	rules->clock_ticks = buffer[2] | ((long)buffer[3] << 8);
+	return DUEL_RULES_CLOCK_SIZE;
+}
+
+/* a client's count, the host's if it is off by more than slack */
+static long duel_rules_corrected(
+	long local,
+	long host,
+	long slack)
+{
+	return local < host - slack || local > host + slack ? host : local;
+}
+
+void duel_rules_take(
+	struct duel_rules *local,
+	struct duel_rules const *host,
+	long ahead,
+	long slack)
+{
+	boolean same = local->phase == host->phase && local->round == host->round &&
+		local->clock_started == host->clock_started;
+	long phase_ticks = local->phase_ticks;
+	long clock_ticks = local->clock_ticks;
+
+	if (ahead < 0)
+		ahead = 0;
+	*local = *host;
+	local->phase_ticks += ahead;
+	if (local->clock_started)
+		local->clock_ticks += ahead;
+	if (same)
+	{
+		local->phase_ticks = duel_rules_corrected(phase_ticks, local->phase_ticks, slack);
+		local->clock_ticks = duel_rules_corrected(clock_ticks, local->clock_ticks, slack);
+	}
+}
+
+void duel_rules_advance(
+	struct duel_rules *rules)
+{
+	rules->phase_ticks++;
+	if (rules->clock_started)
+		rules->clock_ticks++;
+}
