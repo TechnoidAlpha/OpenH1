@@ -132,6 +132,9 @@ NEGATIVE_CONTROLS = {
     # (a client) never put right
     "never-put-right": (("return local < host - slack || local > host + slack ? host : local;", "return local;"),
                         "client-clock", "far off"),
+    # (a client) the fight's start passed over: its own count kept
+    "start-passed-over": (("local->round == host->round &&\n\t\tlocal->clock_started == host->clock_started;",
+                           "local->round == host->round;"), "client-clock", "a clock just started"),
     # (a client) the fight's clock counting before it starts
     "clock-before-start": (("\tif (rules->clock_started)\n\t\trules->clock_ticks++;", "\trules->clock_ticks++;"), "client-clock",
                            "a clock not started counts"),

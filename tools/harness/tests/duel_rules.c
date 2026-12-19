@@ -515,8 +515,9 @@ int main(int argc, char **argv)
 		/* (A fights B, C and D wait: each byte that no host sends) */
 		static struct { int at; byte value; char const *what; } const bad[] = {
 			{ 0, 4, "a phase past the last" }, { 1, 2, "a clock neither on nor off" }, { 5, 0x80, "a round below 0" },
-			{ 6, 128, "a fighter past the slots" }, { 7, A, "one player both fighters" }, { 8, 6, "a cause past the last" },
-			{ 9, 2, "a tie neither on nor off" }, { 10, 200, "a winner past the slots" }, { 11, 128, "a loser past the slots" },
+			{ 10, 200, "a winner past the slots" }, { 6, 128, "a fighter past the slots" }, { 7, A, "one player both fighters" },
+			{ 8, 6, "a cause past the last" },
+			{ 9, 2, "a tie neither on nor off" }, { 11, 128, "a loser past the slots" },
 			{ 12, 3, "a line longer than the bytes" }, { 12, 129, "a line past the slots" }, { 13, 0xFF, "nobody in the line" },
 			{ 13, 128, "one past the slots in the line" }, { 13, A, "a fighter in the line" }, { 14, C, "one in the line twice" } };
 		struct duel_rules had;
@@ -577,6 +578,11 @@ int main(int argc, char **argv)
 		duel_rules_take(&local, &host, 2, 7);
 		duel_rules_advance(&local);
 		CHECK(local.clock_ticks == 0, "a clock not started counts: %ld", local.clock_ticks);
+		/* (the clock started between two states: the host's, however near) */
+		host.clock_started = TRUE;
+		host.clock_ticks = 3;
+		duel_rules_take(&local, &host, 0, 7);
+		CHECK(local.clock_ticks == 3, "a clock just started put to %ld", local.clock_ticks);
 		/* (the next round's, the same phase: the host's) */
 		host.round++;
 		host.phase_ticks = local.phase_ticks + 5;

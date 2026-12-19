@@ -34,7 +34,8 @@ round's end with its cause and the score, the match's end), so two runs of
 the same seed compare line by line.
 
 Tests (a network test's run alone, royale_test_setting): HALO_DUEL_FIGHT_SECONDS
-shortens the fight's clock (time up sooner); HALO_DUEL_HUD_LOG=true logs
+shortens the fight's clock (time up sooner; the same on every machine, as it
+is not sent); HALO_DUEL_HUD_LOG=true logs
 each multiplayer message the game prints on a local player's HUD, by its
 number, and each player's Duel lines as they change, on every machine
 (lines starting "duel hud: ", so the "duel: " lines stay as they are).
@@ -825,8 +826,8 @@ static boolean duel_lines(
 	return TRUE;
 }
 
-/* (HALO_DUEL_HUD_LOG) every player's lines, as they change: every machine
-says the same of each */
+/* (HALO_DUEL_HUD_LOG) every player's lines, as they change: the same words on
+every machine once it has the host's state, a few ticks apart at most */
 static void duel_log_lines(
 	void)
 {

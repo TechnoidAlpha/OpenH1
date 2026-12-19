@@ -482,7 +482,9 @@ host runs its rounds and line; it sends them after Slayer's state (the phase,
 the round, the fighters, the last round's end and the line as they change,
 then a clock each machine counts itself, put right now and then as Royale's
 is), and a client draws its players' lines of the HUD from them. A build
-without Duel is kept out by the version.
+without Duel is kept out by the version. An OpenCE machine let in
+(`network.allow_opence`) takes neither Duel's state nor Royale's, whose
+sizes are not Slayer's: its player sees no scores, so leave it off for both.
 
 OpenH1's own games ("OpenH1 60 Tick" and the like, below; Standard games in
 the code) have a protocol version of their own,
