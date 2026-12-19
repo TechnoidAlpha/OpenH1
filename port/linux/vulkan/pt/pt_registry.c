@@ -175,7 +175,7 @@ static const struct pt_kernel_desc pt_kernel_table[PT_KERNEL_COUNT] =
 	{
 		PT_K_WF_HALF_RESOLVE,
 		"lt2_pt_wf_half_resolve.comp",
-		PT_KF_SPECIALIZED,
+		PT_KF_WAVE32 | PT_KF_SPECIALIZED,
 		{ 0x0u, 0x2u, 0x3u, 0x6u, 0x7u },
 		5
 	},

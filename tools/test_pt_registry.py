@@ -314,7 +314,7 @@ def test_pt_registry_c89_compile_and_runtime(tmp_path):
             /* Wave32 checks */
             assert(pt_kernel_wants_wave32("lt2_pt_wf_di_unified.comp") == 1);
             assert(pt_kernel_wants_wave32("lt2_volume_sun.comp") == 1);
-            assert(pt_kernel_wants_wave32("lt2_pt_wf_half_resolve.comp") == 0);
+            assert(pt_kernel_wants_wave32("lt2_pt_wf_half_resolve.comp") == 1);
             assert(pt_kernel_wants_wave32("lt2_pt_resolve_quad.comp") == 0);
 
             /* Key formatting + debug warning on un-prepared spec */

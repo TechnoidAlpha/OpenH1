@@ -143,6 +143,7 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	uint8_t r11_fmt;
 	int fuse_compose;
 	int interleaved_light;
+	int want_reactive;
 	int emit_reactive;
 	int pass_count;
 	int in_idx;
@@ -236,11 +237,17 @@ struct xgpu_vulkan_image *pt_denoise_run(
 		if (cd && cd->width == frame->full_width && cd->height == frame->full_height)
 			fuse_compose = 1;
 	}
-	interleaved_light = (spec_wf >= 15 && fuse_compose);
+	/* Wave 42A: Keep PT_IMG_LIGHT_NOW non-interleaved (contiguous 0..W-1 in left half).
+	 * When fuse_compose == 1, only diffuse is written (for forward rt_bounce_add draws which
+	 * sample ivec2(gl_FragCoord.xy), not 2*x); contiguous writes eliminate 16.6 MB RMW DRAM
+	 * reads + 8.3 MB extra writes across the 2*W x H image while fixing rt_bounce_add coords. */
+	interleaved_light = 0;
 
 	reblur_diff[next] = xgpu_vulkan_lt2_image(reblur_diff[next], r11_fmt, frame->width, frame->height);
 	reblur_spec[next] = xgpu_vulkan_lt2_image(reblur_spec[next], r11_fmt, frame->width, frame->height);
-	reblur_mom[next] = xgpu_vulkan_lt2_image(reblur_mom[next], XGPU_VULKAN_FORMAT_RGBA16F, frame->width, frame->height);
+	/* Wave 42A: Compact 4 B/px RGBA8 log2-encoded moments (halves 33.2 MB -> 16.6 MB DRAM/frame
+	 * while preserving hardware linear filtering and <0.31x sigma_lag precision across [0,1024]). */
+	reblur_mom[next] = xgpu_vulkan_lt2_image(reblur_mom[next], XGPU_VULKAN_FORMAT_RGBA8, frame->width, frame->height);
 	reblur_len[next] = xgpu_vulkan_lt2_image(reblur_len[next], len_fmt, frame->width, frame->height);
 	if (len_fmt == XGPU_VULKAN_FORMAT_RG8 && reblur_len[next] && !xgpu_vulkan_image_storage(reblur_len[next]))
 	{
@@ -251,13 +258,16 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	atrous_diff[1] = xgpu_vulkan_lt2_image(atrous_diff[1], r11_fmt, frame->width, frame->height);
 	atrous_spec[0] = xgpu_vulkan_lt2_image(atrous_spec[0], r11_fmt, frame->width, frame->height);
 	atrous_spec[1] = xgpu_vulkan_lt2_image(atrous_spec[1], r11_fmt, frame->width, frame->height);
-	atrous_var[0] = xgpu_vulkan_lt2_image(atrous_var[0], r11_fmt, frame->width, frame->height);
-	atrous_var[1] = xgpu_vulkan_lt2_image(atrous_var[1], r11_fmt, frame->width, frame->height);
+	/* Wave 42A: Compact 2 B/px RG8 log2-std variance (halves 52 MB -> 26 MB across all 4 passes). */
+	atrous_var[0] = xgpu_vulkan_lt2_image(atrous_var[0], len_fmt, frame->width, frame->height);
+	atrous_var[1] = xgpu_vulkan_lt2_image(atrous_var[1], len_fmt, frame->width, frame->height);
 	reblur_geom[next] = xgpu_vulkan_lt2_image(reblur_geom[next], XGPU_VULKAN_FORMAT_RG32_UINT, frame->width, frame->height);
-	reblur_reactive = (frame->scale == 1)
-		? xgpu_vulkan_lt2_image(reblur_reactive, XGPU_VULKAN_FORMAT_R16F, frame->width, frame->height)
-		: NULL;
-	emit_reactive = (reblur_reactive != NULL && xgpu_vulkan_image_storage(reblur_reactive));
+	/* Wave 42A: Only allocate & write 2 B/px R16F reactive mask when FSR upscaler is active
+	 * (preserves Wave 36A moving-shadow anti-smear 100% when FSR is on; saves 4.15 MB/frame when off). */
+	want_reactive = (frame->scale == 1 && lt2_state.upscaler_recent > 0);
+	if (want_reactive)
+		reblur_reactive = xgpu_vulkan_lt2_image(reblur_reactive, XGPU_VULKAN_FORMAT_R16F, frame->width, frame->height);
+	emit_reactive = (want_reactive && reblur_reactive != NULL && xgpu_vulkan_image_storage(reblur_reactive));
 	light_out = xgpu_vulkan_lt2_image(light_out, r11_fmt,
 		2u * frame->width, frame->height + (interleaved_light ? 0u : 1u));
 
@@ -312,12 +322,11 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_GUIDE_PREV, NULL);
 
 	/* Passes 2..N: Multi-pass A-Trous spatial denoising (+ fused compose on final pass).
-	 * All-odd 4-pass {1, 3, 5, 7} or wave32/iGPU 3-pass {1, 3, 7} schedule (Pass 0 reads
-	 * WF_IMG_DI_SURF_CURR into a 10x12 bank-conflict-free LDS tile with pre-decoded face/bump
-	 * normals; Pass 2 uses rotated cross (+-4,+-3)/(+-6,+-3)). Pass 0 reads directly from
-	 * pristine reblur_diff/spec[next] + atrous_var[0] (whose .b channel carries roughness so
-	 * the final wide pass skips WF_IMG_DI_SURF_CURR completely) and writes atrous_diff/spec[0]
-	 * + atrous_var[1], preserving pre-A-Trous history. */
+	 * All-odd 4-pass {1, 3, 5, 7} or wave32/iGPU 3-pass {1, 3, 7} schedule. Every pass reads
+	 * L2/MALL-hot 8 B/px PT_IMG_REBLUR_GUIDE + 2 B/px RG8 atrous_var (zero 16 B/px
+	 * WF_IMG_DI_SURF_CURR reads in A-Trous). Pass 0 reads pristine reblur_diff/spec[next] +
+	 * atrous_var[0] into a 4.0 KB bank-conflict-free 10x12 LDS tile and writes atrous_diff/spec[0]
+	 * + atrous_var[1], preserving pre-A-Trous temporal history. */
 	pass_count = pt_denoise_pass_count(frame->width, caps.pt_recommended);
 	steps = (pass_count == 4) ? steps_4 : steps_3;
 	in_idx = 1;

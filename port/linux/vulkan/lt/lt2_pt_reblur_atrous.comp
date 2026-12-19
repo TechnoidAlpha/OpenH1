@@ -2,21 +2,21 @@
 //
 // Multi-pass A-Trous spatial denoiser for Wavefront Path Tracing (ReBLUR):
 // - Specialization constant (constant_id = 0):
-//     bit 0 (1): SPEC_FINAL_COMPOSE — final pass writing PT_IMG_LIGHT_NOW (interleaved or
-//                split-half) and optionally fusing opaque/sky compose into LT2_IMAGE_COMPOSE_OUT.
+//     bit 0 (1): SPEC_FINAL_COMPOSE — final pass writing PT_IMG_LIGHT_NOW (contiguous left half
+//                for forward rt_bounce_add draws) and optionally fusing opaque/sky compose into
+//                LT2_IMAGE_COMPOSE_OUT.
 //     bit 1 (2): SPEC_STEP1_LDS — Pass 0 (step 1) 3x3 B3-spline + 3x3 Gaussian variance
-//                prefilter from a bank-conflict-free 5.6 KB 10x12 LDS tile with pre-decoded
-//                FP16 face/bump normals and luminances (eliminating 5.1x redundant inversesqrt
-//                SFU ops inside the 8-tap loop), Wave32 18+18 balanced un-serialized halo fill,
-//                and subgroup-gated split cardinal/diagonal constant-offset loops.
+//                prefilter from a bank-conflict-free 4.0 KB 10x12 LDS tile fed by L2/MALL-hot
+//                8 B/px PT_IMG_REBLUR_GUIDE + 2 B/px RG8 PT_IMG_ATROUS_VAR_IN (zero 16 B/px
+//                WF_IMG_DI_SURF_CURR reads), Wave32 18+18 balanced halo fill, and subgroup-gated
+//                split cardinal/diagonal constant-offset loops.
 //     bit 2 (4): SPEC_WIDE_DIAG — Pass 2 rotated cross ((+-4,+-3)/(+-3,+-4) for step 5,
 //                (+-6,+-3)/(+-3,+-6) for step 7, (+-step,+-step) otherwise).
 // - Push constant own.seed.z = integer A-Trous step_size (1, 3, 5, 7 default; or 1, 3, 7).
 // - Wide passes (!SPEC_STEP1_LDS) decode from L2-hot 8 B/px PT_IMG_REBLUR_GUIDE with ZERO
 //   barriers/LDS, evaluate all 4 geometric + plane-distance gates BEFORE issuing a single
 //   parallel batch of DIFF/SPEC/VAR fetches (rejecting out-of-plane zero-weight taps), and
-//   propagate exact roughness through PT_IMG_ATROUS_VAR_IN/OUT.b so SPEC_FINAL_COMPOSE
-//   eliminates the 16 B/px WF_IMG_DI_SURF_CURR fetch completely.
+//   decode roughness directly from PT_IMG_REBLUR_GUIDE (4-bit quantized, matching temporal demod).
 // - Final pass (SPEC_FINAL_COMPOSE) has a SINGLE unified sky-compose site (eliminating 3x
 //   inlining of wf_compose_sky) and re-modulates glossy specular by reblur_spec_env_albedo_mat()
 //   (issuing WF_IMG_PT_MAT in parallel with albedo) before writing PT_IMG_LIGHT_NOW / fused compose.
@@ -59,16 +59,16 @@ float wf_luminance(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 #include "lt2_pt_wf_compose.glsl"
 
 // Bank-conflict-free 10x12 LDS tile used ONLY in SPEC_STEP1_LDS (step == 1):
-// 5,776 B total (5.64 KB; dead-stripped on wide passes @0/@1/@4/@5 -> 0 B LDS).
+// 4,096 B total (4.00 KB; dead-stripped on wide passes @0/@1/@4/@5 -> 0 B LDS).
 // Stride 12 eliminates 3-way 64-bit LDS bank conflicts across Wave32 rows on RDNA 3.5.
 #define ATROUS_TILE_STRIDE 12
 #define ATROUS_TILE_ELEMS  (10 * ATROUS_TILE_STRIDE)
-shared uvec4   s_surf[ATROUS_TILE_ELEMS];
-shared f16vec4 s_diff[ATROUS_TILE_ELEMS];
-shared f16vec4 s_spec[ATROUS_TILE_ELEMS];
-shared f16vec4 s_face_yd[ATROUS_TILE_ELEMS];
-shared f16vec4 s_bump_ys[ATROUS_TILE_ELEMS];
-shared uint    s_sg_flags[4];
+shared uvec2     s_guide[ATROUS_TILE_ELEMS];
+shared f16vec4   s_diff[ATROUS_TILE_ELEMS];
+shared f16vec4   s_spec[ATROUS_TILE_ELEMS];
+shared f16vec4   s_face_yd[ATROUS_TILE_ELEMS];
+shared float16_t s_ys[ATROUS_TILE_ELEMS];
+shared uint      s_sg_flags[4];
 
 bool reblur_inside(ivec2 p, ivec4 rect)
 {
@@ -115,6 +115,22 @@ float reblur_unpack_thit8(float u)
         return 0.0;
     float l = max(u * 255.0 - 1.0, 0.0) * (1.0 / 254.0);
     return exp2(l * 20.0 - 8.0);
+}
+
+// Compact 2 B/px RG8_UNORM log2-std variance packing (matches lt2_pt_reblur_temporal.comp):
+//   u = log2(1 + sqrt(min(var, 64)) * 64) / 9 -> +-1.22% half-step on std across [0, 64] var.
+float reblur_pack_var_std(float v)
+{
+    if (!(v > 0.0))
+        return 0.0;
+    return clamp(log2(1.0 + sqrt(min(v, 64.0)) * 64.0) * (1.0 / 9.0), 0.0, 1.0);
+}
+
+float reblur_unpack_var_std(float u)
+{
+    if (!(u > 0.0))
+        return 0.0;
+    return max(exp2(clamp(u, 0.0, 1.0) * 9.0) - 1.0, 0.0) * (1.0 / 64.0);
 }
 
 // Bit-exact match with reblur_spec_env_albedo() in lt2_pt_reblur_temporal.comp and
@@ -173,27 +189,13 @@ void main()
     if (!SPEC_STEP1_LDS && !valid)
         return;
 
-    // Pass 0 (SPEC_STEP1_LDS) uses full 16 B/px WF_IMG_DI_SURF_CURR for exact 16-bit geometric
-    // face normal, 8-bit roughness, and world bump-normal specular edge-stopping; wide passes
-    // (!SPEC_STEP1_LDS) read L2-hot 8 B/px PT_IMG_REBLUR_GUIDE.
-    uvec4 surf = uvec4(0u);
-    uvec2 guide = uvec2(0u);
-    uint depth_bits = 0u;
-    if (SPEC_STEP1_LDS)
-    {
-        surf = valid ? lt2_fetch_uint(WF_IMG_DI_SURF_CURR, p) : uvec4(0u);
-        depth_bits = surf.z;
-    }
-    else
-    {
-        guide = lt2_fetch_uint(PT_IMG_REBLUR_GUIDE, p).xy;
-        depth_bits = guide.x;
-    }
+    // All A-Trous passes (Pass 0 SPEC_STEP1_LDS and wide passes) decode from L2/MALL-hot
+    // 8 B/px PT_IMG_REBLUR_GUIDE (zero 16 B/px cold WF_IMG_DI_SURF_CURR reads).
+    uvec2 guide = valid ? lt2_fetch_uint(PT_IMG_REBLUR_GUIDE, p).xy : uvec2(0u);
+    uint depth_bits = guide.x;
     float depth = uintBitsToFloat(depth_bits);
     bool present = valid && depth_bits != 0u && depth > 0.0 && !isnan(depth) && !isinf(depth);
-    bool px_has_spec = present && (SPEC_STEP1_LDS
-        ? (((surf.y & 0x60u) != 0u) || surf.w != 0u)
-        : ((guide.y & 0x80000000u) != 0u));
+    bool px_has_spec = present && ((guide.y & 0x80000000u) != 0u);
     bool fuse_compose = SPEC_FINAL_COMPOSE && ((own.seed.w & REBLUR_FLAG_COMPOSE_OUT) != 0u);
     bool interleaved_light = SPEC_FINAL_COMPOSE && ((own.seed.w & REBLUR_FLAG_INTERLEAVED) != 0u);
     ivec2 gloss = ivec2(pass.size.x, 0);
@@ -203,10 +205,10 @@ void main()
     vec3 center_spec_rgb = vec3(0.0);
     float center_var_d = 0.0;
     float center_var_s = 0.0;
-    float center_rough = 0.0;
+    float center_sd = 0.0;
+    float center_ss = 0.0;
     vec2 len_th = vec2(0.0);
     f16vec3 pre_face = f16vec3(0.0hf);
-    f16vec3 pre_wbump = f16vec3(0.0hf);
     f16vec3 pre_center_diff = f16vec3(0.0hf);
     f16vec3 pre_center_spec = f16vec3(0.0hf);
     float16_t pre_yd = 0.0hf;
@@ -222,38 +224,33 @@ void main()
         if (present)
         {
             center_diff_rgb = lt2_fetch(PT_IMG_REBLUR_DIFF_PREV, p).rgb;
-            vec3 center_var = lt2_fetch(PT_IMG_ATROUS_VAR_IN, p).rgb;
-            center_var_d = max(center_var.x, 0.0);
-            center_var_s = px_has_spec ? max(center_var.y, 0.0) : 0.0;
+            vec2 center_var_u = lt2_fetch(PT_IMG_ATROUS_VAR_IN, p).rg;
+            center_sd = reblur_unpack_var_std(center_var_u.x);
+            center_ss = px_has_spec ? reblur_unpack_var_std(center_var_u.y) : 0.0;
+            center_var_d = center_sd * center_sd;
+            center_var_s = center_ss * center_ss;
             len_th = lt2_fetch(PT_IMG_REBLUR_LEN_CURR, p).rg;
             if (px_has_spec)
                 center_spec_rgb = lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, p).rgb;
         }
 
-        // Combined workgroup ballot: pure-sky workgroups skip LDS halo fill & barrier;
-        // matte WGs skip s_spec and s_bump_ys LDS completely.
+        // Combined workgroup ballot: pure-sky workgroups skip LDS halo fill, barrier, & dead stores;
+        // matte WGs skip s_spec and s_ys LDS completely.
         uint wg_flags = wg_or_flags(present, px_has_spec);
         bool wg_any_present = (wg_flags & 1u) != 0u;
         if (!wg_any_present && !SPEC_FINAL_COMPOSE)
-        {
-            if (valid)
-            {
-                imageStore(lt2_float_out[PT_IMG_ATROUS_DIFF_OUT], p, vec4(0.0));
-                imageStore(lt2_float_out[PT_IMG_ATROUS_VAR_OUT], p, vec4(0.0));
-            }
             return;
-        }
 
         if (wg_any_present)
         {
             bool wg_spec = (wg_flags & 2u) != 0u;
 
             int self_idx = (ly + 1) * ATROUS_TILE_STRIDE + (lx + 1);
-            s_surf[self_idx] = present ? surf : uvec4(0u);
+            s_guide[self_idx] = present ? guide : uvec2(0u);
             if (present)
             {
                 pre_center_diff = f16vec3(clamp(center_diff_rgb, vec3(0.0), vec3(65000.0)));
-                pre_face = f16vec3(lt2_unfold(unpackSnorm2x16(surf.x)));
+                pre_face = f16vec3(lt2_unfold(unpackSnorm4x8(guide.y).xy));
                 pre_yd = dot(pre_center_diff, luma16);
                 s_diff[self_idx] = f16vec4(pre_center_diff, float16_t(min(center_var_d, 65000.0)));
                 s_face_yd[self_idx] = f16vec4(pre_face, pre_yd);
@@ -262,17 +259,14 @@ void main()
                     if (px_has_spec)
                     {
                         pre_center_spec = f16vec3(clamp(center_spec_rgb, vec3(0.0), vec3(65000.0)));
-                        pre_wbump = (surf.w == 0u)
-                            ? f16vec3(lt2_unfold(unpackSnorm4x8(surf.y >> 16u).xy))
-                            : pre_face;
                         pre_ys = dot(pre_center_spec, luma16);
                         s_spec[self_idx] = f16vec4(pre_center_spec, float16_t(min(center_var_s, 65000.0)));
-                        s_bump_ys[self_idx] = f16vec4(pre_wbump, pre_ys);
+                        s_ys[self_idx] = pre_ys;
                     }
                     else
                     {
                         s_spec[self_idx] = f16vec4(0.0hf);
-                        s_bump_ys[self_idx] = f16vec4(0.0hf);
+                        s_ys[self_idx] = 0.0hf;
                     }
                 }
             }
@@ -283,7 +277,7 @@ void main()
                 if (wg_spec)
                 {
                     s_spec[self_idx] = f16vec4(0.0hf);
-                    s_bump_ys[self_idx] = f16vec4(0.0hf);
+                    s_ys[self_idx] = 0.0hf;
                 }
             }
 
@@ -331,35 +325,34 @@ void main()
                 int bidx = by * ATROUS_TILE_STRIDE + bx;
                 if (reblur_inside(bq, pass.rectangle))
                 {
-                    // Issue all halo fetches IN PARALLEL (eliminates serialized DRAM wait on bs.z != 0u).
-                    uvec4 bs = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, bq);
+                    // Issue all halo fetches IN PARALLEL (8 B/px L2-hot guide + 2 B/px RG8 var).
+                    uvec2 bg = lt2_fetch_uint(PT_IMG_REBLUR_GUIDE, bq).xy;
                     vec3 bd = lt2_fetch(PT_IMG_REBLUR_DIFF_PREV, bq).rgb;
                     vec2 bv = lt2_fetch(PT_IMG_ATROUS_VAR_IN, bq).rg;
                     vec3 bsp = wg_spec ? lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, bq).rgb : vec3(0.0);
 
-                    bool b_pres = (bs.z != 0u);
-                    s_surf[bidx] = b_pres ? bs : uvec4(0u);
+                    bool b_pres = (bg.x != 0u);
+                    s_guide[bidx] = b_pres ? bg : uvec2(0u);
                     if (b_pres)
                     {
                         f16vec3 b_diff_h = f16vec3(clamp(bd, vec3(0.0), vec3(65000.0)));
-                        f16vec3 b_face = f16vec3(lt2_unfold(unpackSnorm2x16(bs.x)));
-                        s_diff[bidx] = f16vec4(b_diff_h, float16_t(min(max(bv.x, 0.0), 65000.0)));
+                        f16vec3 b_face = f16vec3(lt2_unfold(unpackSnorm4x8(bg.y).xy));
+                        float b_sd = reblur_unpack_var_std(bv.x);
+                        s_diff[bidx] = f16vec4(b_diff_h, float16_t(min(b_sd * b_sd, 65000.0)));
                         s_face_yd[bidx] = f16vec4(b_face, dot(b_diff_h, luma16));
                         if (wg_spec)
                         {
-                            if (((bs.y & 0x60u) != 0u) || bs.w != 0u)
+                            if ((bg.y & 0x80000000u) != 0u)
                             {
                                 f16vec3 b_spec_h = f16vec3(clamp(bsp, vec3(0.0), vec3(65000.0)));
-                                f16vec3 b_wbump = (bs.w == 0u)
-                                    ? f16vec3(lt2_unfold(unpackSnorm4x8(bs.y >> 16u).xy))
-                                    : b_face;
-                                s_spec[bidx] = f16vec4(b_spec_h, float16_t(min(max(bv.y, 0.0), 65000.0)));
-                                s_bump_ys[bidx] = f16vec4(b_wbump, dot(b_spec_h, luma16));
+                                float b_ss = reblur_unpack_var_std(bv.y);
+                                s_spec[bidx] = f16vec4(b_spec_h, float16_t(min(b_ss * b_ss, 65000.0)));
+                                s_ys[bidx] = dot(b_spec_h, luma16);
                             }
                             else
                             {
                                 s_spec[bidx] = f16vec4(0.0hf);
-                                s_bump_ys[bidx] = f16vec4(0.0hf);
+                                s_ys[bidx] = 0.0hf;
                             }
                         }
                     }
@@ -370,19 +363,19 @@ void main()
                         if (wg_spec)
                         {
                             s_spec[bidx] = f16vec4(0.0hf);
-                            s_bump_ys[bidx] = f16vec4(0.0hf);
+                            s_ys[bidx] = 0.0hf;
                         }
                     }
                 }
                 else
                 {
-                    s_surf[bidx] = uvec4(0u);
+                    s_guide[bidx] = uvec2(0u);
                     s_diff[bidx] = f16vec4(0.0hf);
                     s_face_yd[bidx] = f16vec4(0.0hf);
                     if (wg_spec)
                     {
                         s_spec[bidx] = f16vec4(0.0hf);
-                        s_bump_ys[bidx] = f16vec4(0.0hf);
+                        s_ys[bidx] = 0.0hf;
                     }
                 }
             }
@@ -394,11 +387,7 @@ void main()
     }
 
     if (!SPEC_FINAL_COMPOSE && !present)
-    {
-        imageStore(lt2_float_out[PT_IMG_ATROUS_DIFF_OUT], p, vec4(0.0));
-        imageStore(lt2_float_out[PT_IMG_ATROUS_VAR_OUT], p, vec4(0.0));
         return;
-    }
 
     vec3 diff_out = vec3(0.0);
     vec3 spec_out = vec3(0.0);
@@ -415,52 +404,31 @@ void main()
         if (!SPEC_STEP1_LDS)
         {
             center_diff_rgb = lt2_fetch(PT_IMG_REBLUR_DIFF_PREV, p).rgb;
-            vec3 center_var = lt2_fetch(PT_IMG_ATROUS_VAR_IN, p).rgb;
-            center_var_d = max(center_var.x, 0.0);
-            center_var_s = px_has_spec ? max(center_var.y, 0.0) : 0.0;
-            center_rough = clamp(center_var.b, 0.0, 1.0);
+            vec2 center_var_u = lt2_fetch(PT_IMG_ATROUS_VAR_IN, p).rg;
+            center_sd = reblur_unpack_var_std(center_var_u.x);
+            center_ss = px_has_spec ? reblur_unpack_var_std(center_var_u.y) : 0.0;
+            center_var_d = center_sd * center_sd;
+            center_var_s = center_ss * center_ss;
             len_th = lt2_fetch(PT_IMG_REBLUR_LEN_CURR, p).rg;
             if (px_has_spec)
                 center_spec_rgb = lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, p).rgb;
         }
 
-        // ---------- Center surface decode ----------
-        uint self_oct_pk16 = 0u;
-        uint self_id_bits = 0u;
-        uint self_mat_tag = 0u;
-        uint self_bump16 = 0u;
-        bool world;
-        bool is_fp;
-        float16_t roughness;
-        f16vec3 face;
-        if (SPEC_STEP1_LDS)
-        {
-            world = (surf.w == 0u);
-            is_fp = lt2_first_person(surf.w);
-            center_owner = surf.w;
-            self_mat_tag = surf.y & 0x3Fu;
-            self_bump16 = surf.y >> 16u;
-            center_rough = float((surf.y >> 7u) & 0xFFu) * (1.0 / 255.0);
-            roughness = float16_t(center_rough);
-            face = pre_face;
-        }
-        else
-        {
-            self_oct_pk16 = guide.y & 0xFFFFu;
-            self_id_bits = guide.y & 0x07FF0000u;
-            uint owner5 = (guide.y >> 22u) & 0x1Fu;
-            world = (owner5 == 0u);
-            is_fp = (owner5 == 31u);
-            center_owner = is_fp ? LT2_RECEIVER_FIRST_PERSON : (world ? 0u : 1u);
-            roughness = float16_t(center_rough);
-            face = f16vec3(lt2_unfold(unpackSnorm4x8(guide.y).xy));
-        }
+        // ---------- Unified center surface decode from 8 B/px PT_IMG_REBLUR_GUIDE ----------
+        uint self_oct_pk16 = guide.y & 0xFFFFu;
+        uint self_id_bits = guide.y & 0x07FF0000u;
+        uint owner5 = (guide.y >> 22u) & 0x1Fu;
+        bool world = (owner5 == 0u);
+        bool is_fp = (owner5 == 31u);
+        center_owner = is_fp ? LT2_RECEIVER_FIRST_PERSON : (world ? 0u : 1u);
+        float center_rough = float((guide.y >> 27u) & 0xFu) * (1.0 / 15.0);
+        float16_t roughness = float16_t(center_rough);
+        f16vec3 face = SPEC_STEP1_LDS
+            ? pre_face
+            : f16vec3(lt2_unfold(unpackSnorm4x8(guide.y).xy));
 
         uint len_pk = reblur_unpack_len_pk(len_th.x);
         float mom_thit_u = len_th.y;
-        if (SPEC_STEP1_LDS && !world && ((len_pk >> 4u) == 0u))
-            px_has_spec = false;
-        f16vec3 wbump = (SPEC_STEP1_LDS && world && px_has_spec) ? pre_wbump : face;
 
         int step_size = max(int(own.seed.z), 1);
 
@@ -498,8 +466,8 @@ void main()
             : f16vec3(0.0hf);
         float y_p_d = SPEC_STEP1_LDS ? float(pre_yd) : float(dot(center_diff, luma16));
         float y_p_s = px_has_spec ? (SPEC_STEP1_LDS ? float(pre_ys) : float(dot(center_spec, luma16))) : 0.0;
-        float var_d_sqrt = sqrt(max(var_d_filt, 1.0e-6));
-        float var_s_sqrt = px_has_spec ? sqrt(max(var_s_filt, 1.0e-6)) : 0.0;
+        float var_d_sqrt = SPEC_STEP1_LDS ? sqrt(max(var_d_filt, 1.0e-6)) : max(center_sd, 1.0e-3);
+        float var_s_sqrt = px_has_spec ? (SPEC_STEP1_LDS ? sqrt(max(var_s_filt, 1.0e-6)) : max(center_ss, 1.0e-3)) : 0.0;
 
         float spec_pass_w = 0.0;
         bool filter_spec = false;
@@ -695,9 +663,6 @@ void main()
                     plane_c = f_dot_r0 * inv_r0 * depth;
                 }
 
-                float bump_exp_s = (sg_spec && world && filter_spec)
-                    ? mix(8.0, 1.5, smoothstep(0.05, 0.40, float(roughness)))
-                    : 0.0;
                 int base_idx = (ly + 1) * ATROUS_TILE_STRIDE + (lx + 1);
                 bool skip_diag = false;
 #if HALO_REBLUR_FAST
@@ -711,7 +676,7 @@ void main()
                 }
 #endif
                 // Split into 4-cardinal + subgroup-gated 4-diagonal loops (compact I-cache,
-                // zero per-tap lt2_unfold inversesqrt and zero per-tap luma dot via s_face_yd/s_bump_ys).
+                // zero per-tap lt2_unfold inversesqrt and zero per-tap luma dot via s_face_yd/s_ys).
                 const ivec2 card_off[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
                 const ivec2 diag_off[4] = ivec2[4](ivec2(-1, -1), ivec2(1, -1), ivec2(-1, 1), ivec2(1, 1));
                 const int card_idx[4] = int[4](-1, 1, -ATROUS_TILE_STRIDE, ATROUS_TILE_STRIDE);
@@ -727,16 +692,16 @@ void main()
                     {
                         ivec2 od = (pass_k == 0) ? card_off[t] : diag_off[t];
                         int nidx = base_idx + ((pass_k == 0) ? card_idx[t] : diag_idx[t]);
-                        uvec4 qs = s_surf[nidx];
-                        if (qs.z == 0u || qs.w != surf.w || (qs.y & 0x3Fu) != self_mat_tag)
+                        uvec2 qg = s_guide[nidx];
+                        if (qg.x == 0u || (qg.y & 0x07FF0000u) != self_id_bits)
                             continue;
 
-                        float q_depth = uintBitsToFloat(qs.z);
+                        float q_depth = uintBitsToFloat(qg.x);
                         if (abs(q_depth - depth) > max_depth_jump)
                             continue;
 
                         f16vec4 q_fy = s_face_yd[nidx];
-                        bool same_n = (qs.x == surf.x);
+                        bool same_n = (qg.y & 0xFFFFu) == self_oct_pk16;
                         float fdot = same_n ? 1.0 : max(float(dot(face, q_fy.xyz)), 0.0);
                         if (!same_n && fdot < min_fdot)
                             continue;
@@ -771,21 +736,14 @@ void main()
                             sum_vd += (wd * wd) * float(q_diff_v.a);
                         sum_wd += wd;
 
-                        if (sg_spec && filter_spec && (((qs.y & 0x60u) != 0u) || qs.w != 0u))
+                        if (sg_spec && filter_spec && ((qg.y & 0x80000000u) != 0u))
                         {
-                            float16_t q_rough = float16_t(float((qs.y >> 7u) & 0xFFu) * (1.0 / 255.0));
+                            float16_t q_rough = float16_t(float((qg.y >> 27u) & 0xFu) * (1.0 / 15.0));
                             float log_rough = -abs(float(roughness - q_rough)) * inv_rough_sigma_ln2;
-                            f16vec4 q_by = s_bump_ys[nidx];
-                            float log_bump_s = 0.0;
-                            if (world && (qs.y >> 16u) != self_bump16)
-                            {
-                                float bdot = max(float(dot(wbump, q_by.xyz)), 1.0e-4);
-                                log_bump_s = bump_exp_s * log2(bdot);
-                            }
                             f16vec4 q_spec_v = s_spec[nidx];
                             float log_lum_s = reblur_log_lum_w(
-                                y_p_s, float(q_by.w), y_q_thr_s, rel_s_lo, phi_s, inv_phi_s_base);
-                            float ws = kw_face * exp2(log_plane + log_rough + log_bump_s + log_lum_s);
+                                y_p_s, float(s_ys[nidx]), y_q_thr_s, rel_s_lo, phi_s, inv_phi_s_base);
+                            float ws = kw_face * exp2(log_plane + log_rough + log_lum_s);
                             sum_s += float16_t(ws) * q_spec_v.rgb;
                             if (!SPEC_FINAL_COMPOSE)
                                 sum_vs += (ws * ws) * float(q_spec_v.a);
@@ -903,7 +861,7 @@ void main()
                     {
                         qd0 = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_DIFF_PREV, q0).rgb, vec3(0.0), vec3(65000.0)));
                         if (!SPEC_FINAL_COMPOSE)
-                            qv0 = f16vec2(clamp(max(lt2_fetch(PT_IMG_ATROUS_VAR_IN, q0).rg, vec2(0.0)), vec2(0.0), vec2(65000.0)));
+                            qv0 = f16vec2(lt2_fetch(PT_IMG_ATROUS_VAR_IN, q0).rg);
                         if ((spec_mask & 1u) != 0u)
                             qs0 = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, q0).rgb, vec3(0.0), vec3(65000.0)));
                     }
@@ -911,7 +869,7 @@ void main()
                     {
                         qd1 = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_DIFF_PREV, q1).rgb, vec3(0.0), vec3(65000.0)));
                         if (!SPEC_FINAL_COMPOSE)
-                            qv1 = f16vec2(clamp(max(lt2_fetch(PT_IMG_ATROUS_VAR_IN, q1).rg, vec2(0.0)), vec2(0.0), vec2(65000.0)));
+                            qv1 = f16vec2(lt2_fetch(PT_IMG_ATROUS_VAR_IN, q1).rg);
                         if ((spec_mask & 2u) != 0u)
                             qs1 = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, q1).rgb, vec3(0.0), vec3(65000.0)));
                     }
@@ -919,7 +877,7 @@ void main()
                     {
                         qd2 = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_DIFF_PREV, q2).rgb, vec3(0.0), vec3(65000.0)));
                         if (!SPEC_FINAL_COMPOSE)
-                            qv2 = f16vec2(clamp(max(lt2_fetch(PT_IMG_ATROUS_VAR_IN, q2).rg, vec2(0.0)), vec2(0.0), vec2(65000.0)));
+                            qv2 = f16vec2(lt2_fetch(PT_IMG_ATROUS_VAR_IN, q2).rg);
                         if ((spec_mask & 4u) != 0u)
                             qs2 = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, q2).rgb, vec3(0.0), vec3(65000.0)));
                     }
@@ -927,7 +885,7 @@ void main()
                     {
                         qd3 = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_DIFF_PREV, q3).rgb, vec3(0.0), vec3(65000.0)));
                         if (!SPEC_FINAL_COMPOSE)
-                            qv3 = f16vec2(clamp(max(lt2_fetch(PT_IMG_ATROUS_VAR_IN, q3).rg, vec2(0.0)), vec2(0.0), vec2(65000.0)));
+                            qv3 = f16vec2(lt2_fetch(PT_IMG_ATROUS_VAR_IN, q3).rg);
                         if ((spec_mask & 8u) != 0u)
                             qs3 = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, q3).rgb, vec3(0.0), vec3(65000.0)));
                     }
@@ -948,7 +906,10 @@ void main()
                         sum_d += float16_t(wd) * q_diff;
                         sum_wd += wd;
                         if (!SPEC_FINAL_COMPOSE)
-                            sum_vd += (wd * wd) * float(q_var.x);
+                        {
+                            float q_sd = reblur_unpack_var_std(float(q_var.x));
+                            sum_vd += (wd * wd) * (q_sd * q_sd);
+                        }
 
                         if ((spec_mask & bit) != 0u)
                         {
@@ -959,7 +920,10 @@ void main()
                             float ws = kw_face * exp2(log_plane + float(q_lr[t]) + log_lum_s);
                             sum_s += float16_t(ws) * q_spec;
                             if (!SPEC_FINAL_COMPOSE)
-                                sum_vs += (ws * ws) * float(q_var.y);
+                            {
+                                float q_ss = reblur_unpack_var_std(float(q_var.y));
+                                sum_vs += (ws * ws) * (q_ss * q_ss);
+                            }
                             sum_ws += ws;
                         }
                     }
@@ -968,8 +932,8 @@ void main()
         }
 
         // Issue compose albedo + WF_IMG_PT_MAT IN PARALLEL before post-loop normalize/clamp so
-        // DRAM/L2 latency overlaps with ALU (and zero WF_IMG_DI_SURF_CURR fetch on wide final pass!).
-        bool has_mat = SPEC_STEP1_LDS ? ((surf.y & 0x20u) != 0u) : ((guide.y & 0x00200000u) != 0u);
+        // DRAM/L2 latency overlaps with ALU (and zero WF_IMG_DI_SURF_CURR fetch on any A-Trous pass!).
+        bool has_mat = (guide.y & 0x00200000u) != 0u;
         bool want_remod = SPEC_FINAL_COMPOSE && px_has_spec && has_mat &&
             (skip_wide
                 ? any(greaterThan(center_spec, f16vec3(0.0hf)))
@@ -1043,14 +1007,17 @@ void main()
 
     if (!SPEC_FINAL_COMPOSE)
     {
-        var_d_out = (isnan(var_d_out) || isinf(var_d_out)) ? 0.0 : clamp(var_d_out, 0.0, 65000.0);
+        var_d_out = (isnan(var_d_out) || isinf(var_d_out)) ? 0.0 : clamp(var_d_out, 0.0, 64.0);
         var_s_out = px_has_spec
-            ? ((isnan(var_s_out) || isinf(var_s_out)) ? 0.0 : clamp(var_s_out, 0.0, 65000.0))
+            ? ((isnan(var_s_out) || isinf(var_s_out)) ? 0.0 : clamp(var_s_out, 0.0, 64.0))
             : 0.0;
         imageStore(lt2_float_out[PT_IMG_ATROUS_DIFF_OUT], p, vec4(diff_out, 0.0));
         if (px_has_spec)
             imageStore(lt2_float_out[PT_IMG_ATROUS_SPEC_OUT], p, vec4(spec_out, 0.0));
-        imageStore(lt2_float_out[PT_IMG_ATROUS_VAR_OUT], p, vec4(var_d_out, var_s_out, center_rough, 0.0));
+        imageStore(lt2_float_out[PT_IMG_ATROUS_VAR_OUT], p, vec4(
+            reblur_pack_var_std(var_d_out),
+            px_has_spec ? reblur_pack_var_std(var_s_out) : 0.0,
+            0.0, 0.0));
     }
     else
     {
