@@ -20,6 +20,7 @@ struct xgpu_vulkan_image;
 #define REBLUR_FLAG_CHECKER_DI     (1u << 1u)   /* 2x1 alternating checker DI (PRIM_RAD W/2 x H) */
 #define REBLUR_FLAG_HALF_UP        (1u << 2u)   /* half-res INDIRECT_HALF + PRIM_RAD + WF_BUF_RESULTS */
 #define REBLUR_FLAG_WF_SURF        (1u << 3u)   /* WF_IMG_DI_SURF_CURR / WF_IMG_PT_MAT active */
+#define REBLUR_FLAG_REACTIVE_OUT   (1u << 4u)   /* Pass 1 writes dynamic-lighting reactive mask to PT_IMG_ATROUS_DIFF_OUT */
 #define REBLUR_FLAG_COMPOSE_OUT    (1u << 15u)  /* 32768u: fuse opaque+sky compose into LT2_IMAGE_COMPOSE_OUT */
 #define REBLUR_FLAG_COMPOSE_CLEAR  (1u << 16u)  /* 65536u: clear sky with atmospheric fog */
 #define REBLUR_FLAG_COMPOSE_AIR    (1u << 17u)  /* 131072u: apply volumetric sun-in-air */

@@ -113,6 +113,62 @@ float cov_noise_aniso(vec3 p, vec3 freq, float px)
     return cov_noise_raw(p * freq) * att;
 }
 
+// 2-octave band-limited procedural grain: remains crisp at gameplay distances (1-4 m)
+// where single-frequency ultra-fine noise (>1000 WU^-1) would Nyquist-clip to zero.
+float cov_fbm2(vec3 p, float f0, float f1, float px, out float out_att)
+{
+    float a0 = cov_nyquist(f0, px);
+    float a1 = cov_nyquist(f1, px);
+    out_att = clamp(0.60 * a0 + 0.40 * a1, 0.0, 1.0);
+    float s = 0.0;
+    if (a0 > 0.001)
+        s += 0.60 * cov_noise_raw(p * f0) * a0;
+    if (a1 > 0.001)
+        s += 0.40 * cov_noise_raw(p * f1) * a1;
+    return s;
+}
+
+// 2-octave directional brushed-alloy streak noise filtered by effective isotropic/aniso footprint.
+float cov_brush2(vec3 p, vec3 f_hi, float px, out float out_att)
+{
+    vec3 f_mid = f_hi * 0.44;
+    float e_mid = sqrt(dot(f_mid, f_mid) * 0.45);
+    float e_hi  = sqrt(dot(f_hi, f_hi) * 0.45);
+    float a0 = cov_nyquist(e_mid, px);
+    float a1 = cov_nyquist(e_hi, px);
+    out_att = clamp(0.58 * a0 + 0.42 * a1, 0.0, 1.0);
+    float s = 0.0;
+    if (a0 > 0.001)
+        s += 0.58 * cov_noise_raw(p * f_mid) * a0;
+    if (a1 > 0.001)
+        s += 0.42 * cov_noise_raw(p * f_hi) * a1;
+    return s;
+}
+
+// Geometric edge curvature / bevel proxy from smooth-vs-flat normal & screen-space normal differentials
+// (matching vehicle_banshee.glsl / vehicle_shade.glsl so edges & panel bevels stay active in PT).
+float cov_edge_bevel(vec3 dpx, vec3 dpy, vec3 dnx, vec3 dny, vec3 geo_n, vec3 flat_n)
+{
+    float roll = smoothstep(0.04, 0.34, length(geo_n - flat_n));
+    float dx2 = dot(dpx, dpx);
+    float dy2 = dot(dpy, dpy);
+    float k = 0.0;
+    if (dx2 > 1.0e-10 && dot(dnx, dnx) < 0.75)
+        k = max(k, sqrt(dot(dnx, dnx) / dx2));
+    if (dy2 > 1.0e-10 && dot(dny, dny) < 0.75)
+        k = max(k, sqrt(dot(dny, dny) / dy2));
+    float curv_bevel = smoothstep(3.5, 26.0, k);
+    return clamp(max(roll, curv_bevel * 0.88), 0.0, 1.0);
+}
+
+// Toksvig-safe roughness broadening: converts filtered sub-pixel micro-relief normal variance
+// into isotropic GGX roughness so surfaces stay crisp close up and sparkle-free at distance.
+float cov_toksvig_rough(float rough, float micro_slope_rms, float resolved_att)
+{
+    float subpixel_var = (1.0 - cov_sat(resolved_att)) * micro_slope_rms * micro_slope_rms;
+    return sqrt(clamp(rough * rough + subpixel_var, 0.008, 0.9025));
+}
+
 // Exact match to Astra's integer-hashed cloud3 (value in [-1,1] + analytical gradient).
 float cov_ihash(ivec3 cell)
 {
@@ -353,7 +409,9 @@ float cov_storage_plate_sdf(vec2 st, float red_sdf)
 }
 
 // Unsigned distance to engraved panel seam paths (bake.py lines 54-69).
-float cov_storage_seam_dist(vec2 st)
+// Clipped strictly to each physical panel (red_sdf / outer cheek triangles) so accent arcs
+// never bleed across vertical panel seams into the curved front carapace or side pod.
+float cov_storage_seam_dist(vec2 st, float red_sdf)
 {
     float d = 1.0e5;
     float cx = (st.x < 282.0) ? 152.0 : 412.0;
@@ -373,8 +431,8 @@ float cov_storage_seam_dist(vec2 st)
     d = min(d, cov_seg_dist(ps, vec2(41.0, 26.0), vec2(59.0, 26.0)));
     d = min(d, cov_seg_dist(ps, vec2(33.0, 14.0), vec2(28.0, 26.0)));
 
-    // Front etched arc (152, 204) r=44, upper semicircle
-    if (st.x < 217.0 && st.y > 152.0 && st.y < 208.0)
+    // Front etched arc (152, 204) r=44, upper semicircle clipped to front carapace
+    if (st.x < 217.0 && st.y > 152.0 && st.y < 208.0 && red_sdf > -1.0)
     {
         vec2 a = st - vec2(152.0, 204.0);
         if (a.y <= 3.0)
@@ -388,11 +446,11 @@ float cov_storage_seam_dist(vec2 st)
             d = min(d, abs(length(a) - 22.0));
         d = min(d, cov_seg_dist(vec2(abs(st.x - 412.0), st.y), vec2(22.0, 57.0), vec2(22.0, 157.0)));
     }
-    // Side crown arc (281, 62) r=40, y > 73
+    // Side crown arc (281, 62) r=40, y > 72, clipped cleanly to side pod
     if (st.x > 225.0 && st.x < 337.0)
     {
         vec2 a = st - vec2(281.0, 62.0);
-        if (st.y >= 72.0)
+        if (st.y >= 72.0 && red_sdf > -1.0)
             d = min(d, abs(length(a) - 40.0));
         d = min(d, abs(length(st - vec2(281.0, 32.0)) - 12.0));
         vec2 p281 = vec2(abs(st.x - 281.0), st.y);
@@ -401,13 +459,21 @@ float cov_storage_seam_dist(vec2 st)
         d = min(d, cov_seg_dist(p281, vec2(24.0, 191.0), vec2(16.0, 207.0)));
         d = min(d, cov_seg_dist(p281, vec2(16.0, 207.0), vec2(15.0, 246.0)));
     }
-    // Cheek accent arcs
-    if (st.x > 215.0 && st.x < 275.0 && st.y > 145.0 && st.y < 188.0)
-        d = min(d, abs(length(st - vec2(247.0, 155.0)) - 24.0));
-    if (st.x > 65.0 && st.x < 120.0 && st.y > 150.0 && st.y < 200.0)
+    // Cheek accent arcs: strictly clipped to lower outer cheek triangles below diagonal slash
+    if (st.x > 210.0 && st.x < 246.0 && st.y > 145.0 && st.y < 188.0)
     {
-        d = min(d, abs(length(st - vec2(106.0, 163.0)) - 32.0));
-        d = min(d, abs(length(st - vec2(105.0, 168.0)) - 21.0));
+        float y_diag_r = 138.0 + (248.0 - st.x) * (31.0 / 42.0);
+        if (st.y > y_diag_r + 0.5)
+            d = min(d, abs(length(st - vec2(247.0, 155.0)) - 24.0));
+    }
+    if (st.x > 58.0 && st.x < 94.0 && st.y > 150.0 && st.y < 200.0)
+    {
+        float y_diag_l = 138.0 + (st.x - 56.0) * (31.0 / 42.0);
+        if (st.y > y_diag_l + 0.5)
+        {
+            d = min(d, abs(length(st - vec2(106.0, 163.0)) - 32.0));
+            d = min(d, abs(length(st - vec2(105.0, 168.0)) - 21.0));
+        }
     }
     return d;
 }
@@ -555,7 +621,7 @@ float cov_storage_total_height(vec2 uv, bool is_uplink_casing, float fw_st)
     vec2 st = fract(uv) * vec2(512.0, 256.0);
     float red_sdf = cov_storage_red_sdf(st);
     float plate_sdf = cov_storage_plate_sdf(st, red_sdf);
-    float cut_d = min(cov_storage_seam_dist(st), min(abs(plate_sdf), abs(red_sdf)));
+    float cut_d = min(cov_storage_seam_dist(st, red_sdf), min(abs(plate_sdf), abs(red_sdf)));
     float fit, hw_m;
     float h = cov_storage_height(st, red_sdf, plate_sdf, cut_d, is_uplink_casing, fit, hw_m);
     if (!is_uplink_casing)
@@ -571,14 +637,15 @@ void cov_eval_storage(
     vec3 world_pos, vec3 local_pos, bool has_local,
     vec2 uv, vec2 duv_dx, vec2 duv_dy,
     vec3 base_diffuse, vec3 in_emission,
-    vec3 geo_n, vec3 shaded_n, vec3 T, vec3 B, vec3 grad_u, vec3 grad_v,
-    float px,
+    vec3 geo_n, vec3 shaded_n, vec3 eye, vec3 T, vec3 B, vec3 grad_u, vec3 grad_v,
+    float px, float geo_bevel,
     out vec3 out_diffuse, out vec3 out_emission, out vec3 out_normal,
     out float out_roughness, out vec3 out_f0, out vec3 out_f90)
 {
     vec2 st = fract(uv) * vec2(512.0, 256.0);
     vec2 fw_uv = abs(duv_dx) + abs(duv_dy);
     float fw_st = length(fw_uv * vec2(512.0, 256.0));
+    vec3 v = normalize(eye - world_pos);
 
     // Auto-detect c_storage_large vs c_uplink casing when sharing profile 0.
     bool is_large = (profile == COV_SCENERY_STORAGE_LARGE)
@@ -593,7 +660,7 @@ void cov_eval_storage(
 
     float red_sdf = cov_storage_red_sdf(st);
     float plate_sdf = cov_storage_plate_sdf(st, red_sdf);
-    float seam_d = cov_storage_seam_dist(st);
+    float seam_d = cov_storage_seam_dist(st, red_sdf);
     float cut_d = min(seam_d, min(abs(plate_sdf), abs(red_sdf)));
 
     float fittings, hw_metal;
@@ -605,20 +672,26 @@ void cov_eval_storage(
     float enamel = r_mask * (1.0 - groove) * (1.0 - fittings);
     float alloy = p_mask * (1.0 - r_mask) * (1.0 - groove) * (1.0 - fittings);
 
-    // Procedural noise fields (Nyquist-filtered via px).
-    float grain = cov_noise(p3, 1590.0, px);
-    float cloud = cov_noise(p3, 38.0, px);
-    float patches = cov_noise(p3, 143.0, px);
-    float tooth = cov_noise(p3, 174.0, px);
-    float tint = cov_noise(p3, 17.0, px) + 0.47 * cov_noise(p3, 47.0, px);
-    float metal_flake = cov_noise(p3, 510.0, px);
-    float swirl = cov_noise_aniso(p3, vec3(70.0, 97.0, 37.0), px) + 0.54 * cov_noise(p3, 235.0, px);
-    float haze = cov_noise_aniso(p3, vec3(126.0, 83.0, 18.0), px);
-    float brush = cov_noise_aniso(p3, vec3(770.0, 618.0, 12.0), px);
-    vec4 grit = cov_cloud3(p3, vec3(1250.0), px);
+    // Band-limited multi-octave procedural micro-detail (stays crisp at 0.3-4 m gameplay range,
+    // rolls off cleanly without aliasing, and converts filtered variance into Toksvig roughness).
+    float grain_att, brush_att, flake_att;
+    float grain = cov_fbm2(p3, 340.0, 960.0, px, grain_att);
+    float cloud = cov_noise(p3, 42.0, px);
+    float patches = cov_noise(p3, 155.0, px);
+    float tooth = cov_noise(p3, 210.0, px);
+    float tint = cov_noise(p3, 24.0, px) + 0.45 * cov_noise(p3, 64.0, px);
+    float metal_flake = cov_fbm2(p3, 310.0, 740.0, px, flake_att);
+    float swirl = cov_noise_aniso(p3, vec3(92.0, 118.0, 64.0), px) + 0.48 * cov_noise(p3, 260.0, px);
+    // Balanced subtle oxidation haze (replaces coarse low-freq vertical streaks that looked like low-res DXT)
+    float haze = 0.50 * cov_noise_aniso(p3, vec3(138.0, 138.0, 74.0), px) + 0.50 * cov_noise(p3, 290.0, px);
+    float brush = cov_brush2(p3, vec3(680.0, 560.0, 48.0), px, brush_att);
+    vec4 grit_mid = cov_cloud3(p3, vec3(310.0), px);
+    vec4 grit_hi  = cov_cloud3(p3, vec3(760.0), px);
+    vec4 grit = grit_mid * 0.62 + grit_hi * 0.38;
+    float grit_att = clamp(0.62 * cov_nyquist(310.0, px) + 0.38 * cov_nyquist(760.0, px), 0.0, 1.0);
 
-    // Geometric edge curvature / bevel proxy from smooth-vs-face normal + seam border.
-    float bevel = cov_sat(length(shaded_n - geo_n) * 3.5 + 0.42 * cov_ring(cut_d - 1.25, 0.65));
+    // True geometric edge curvature / bevel from flat_n + normal differentials + machined seam lips.
+    float bevel = cov_sat(max(geo_bevel, 0.52 * cov_ring(cut_d - 1.25, 0.65)));
 
     // Base substrate -> alloy cheeks -> red oxide enamel (storage/bake.py + surface.glsl).
     float lum = 1.0 + 0.08 * cloud + 0.07 * patches + 0.06 * grain;
@@ -753,45 +826,49 @@ void cov_eval_storage(
         rough += 0.039 * top_d;
     }
 
-    // Material regions refinement (storage/regions.glsl)
-    float burnish = smoothstep(0.13, 0.43, swirl + 0.62 * grain + 0.34 * bevel);
-    float edge_c = smoothstep(0.18, 0.59, bevel + 0.26 * swirl + 0.17 * grain);
+    // Material regions refinement (storage/regions.glsl + crisp Covenant iridescent alloy carapace)
+    float edge_f = pow(1.0 - cov_sat(dot(shaded_n, v)), 3.0);
+    float burnish = smoothstep(0.16, 0.48, 0.55 * swirl + 0.62 * grain + 0.48 * bevel);
+    float edge_c = smoothstep(0.18, 0.59, bevel + 0.22 * swirl + 0.18 * grain);
     float coat_e = enamel * (1.0 - 0.81 * edge_c) * (0.65 + 0.35 * crown);
-    albedo *= 1.0 + enamel * (0.27 * haze + 0.15 * swirl);
-    rough = mix(rough, 0.335 + 0.066 * swirl + 0.089 * edge_c, coat_e);
-    F = mix(F, vec3(0.026, 0.016, 0.018), coat_e);
-    coat = mix(coat, 0.62 + 0.085 * swirl, coat_e);
+    albedo *= 1.0 + enamel * (0.14 * haze + 0.12 * swirl + 0.14 * metal_flake);
+    // Iridescent Covenant crimson-oxide carapace F0 + restrained clearcoat (prevents smeared plastic specular)
+    vec3 carapace_f0 = mix(vec3(0.036, 0.020, 0.024), vec3(0.072, 0.032, 0.052), crown * 0.45 + edge_f * 0.55);
+    carapace_f0 *= (1.0 + 0.18 * metal_flake + 0.08 * grit.x);
+    rough = mix(rough, 0.345 + 0.048 * swirl + 0.045 * metal_flake + 0.085 * edge_c, coat_e);
+    F = mix(F, carapace_f0, coat_e);
+    coat = mix(coat, 0.42 + 0.07 * crown + 0.05 * metal_flake, coat_e);
 
-    // Brushed steel armor cheeks
-    float clean = smoothstep(-0.30, 0.26, haze + 0.42 * brush + 0.39 * patches);
-    float scoured = smoothstep(0.30, 0.54, grain + 0.44 * patches + 0.26 * bevel + 0.24 * (1.0 - pz));
+    // Brushed titanium-steel armor cheeks (crisp fine directional grain, tamed blotchiness)
+    float clean = smoothstep(-0.36, 0.34, 0.42 * haze + 0.58 * brush + 0.32 * patches);
+    float scoured = smoothstep(0.24, 0.56, 0.68 * grain + 0.34 * patches + 0.42 * bevel + 0.22 * (1.0 - pz));
     float shoe = 1.0 - smoothstep(0.044, 0.275, pz);
-    float buff = cov_sat(0.16 + 0.42 * clean + 0.52 * scoured + 0.08 * shoe);
-    vec3 metal = mix(vec3(0.015, 0.014, 0.014), vec3(0.052, 0.049, 0.044), buff);
-    metal *= 1.0 + 0.30 * brush + 0.35 * swirl + 0.26 * grit.x;
-    albedo = mix(albedo, metal, alloy * 0.72);
-    F = mix(F, mix(vec3(0.032, 0.029, 0.026), vec3(0.143, 0.142, 0.145), buff), alloy);
-    rough = mix(rough, 0.651 - 0.281 * buff + 0.05 * brush, alloy);
+    float buff = cov_sat(0.22 + 0.34 * clean + 0.44 * scoured + 0.10 * shoe);
+    vec3 metal = mix(vec3(0.017, 0.017, 0.020), vec3(0.048, 0.048, 0.054), buff);
+    metal *= 1.0 + 0.28 * brush + 0.18 * swirl + 0.24 * grit.x;
+    albedo = mix(albedo, metal, alloy * 0.78);
+    F = mix(F, mix(vec3(0.058, 0.058, 0.068), vec3(0.185, 0.184, 0.202), buff), alloy);
+    rough = mix(rough, 0.54 - 0.20 * buff + 0.065 * brush + 0.04 * grit.x, alloy);
     coat *= 1.0 - alloy;
 
-    // Dark graphite top casting & corner guards
-    float graphite = (1.0 - max(max(alloy, enamel), fittings)) * smoothstep(0.092, 0.17, pigment.g);
-    float pits = smoothstep(0.20, 0.46, grit.x + 0.42 * patches);
-    albedo = mix(albedo, vec3(0.013, 0.012, 0.010) * (1.0 + 0.42 * swirl + 0.41 * grain - 0.38 * pits), graphite);
-    F = mix(F, vec3(0.037, 0.032, 0.028) + burnish * 0.041, graphite);
-    rough = mix(rough, 0.63 - 0.28 * burnish + 0.06 * grain, graphite);
+    // Dark cast-alloy top ears & corner guards (fine bead-blasted relief + edge bevel wear)
+    float graphite = (1.0 - max(max(alloy, enamel), fittings)) * smoothstep(0.085, 0.17, pigment.g);
+    float pits = smoothstep(0.18, 0.46, grit.x + 0.36 * grain + 0.28 * patches);
+    albedo = mix(albedo, vec3(0.014, 0.014, 0.016) * (1.0 + 0.24 * swirl + 0.38 * grain - 0.32 * pits), graphite);
+    F = mix(F, vec3(0.052, 0.050, 0.058) + burnish * vec3(0.068, 0.064, 0.072), graphite);
+    rough = mix(rough, 0.56 - 0.22 * burnish + 0.065 * grain + 0.04 * grit.x, graphite);
 
     float guard = max(graphite, alloy);
     float upper = smoothstep(0.39, 0.71, pz);
-    float oxidized = guard * cov_sat(0.24 + 0.46 * upper - 0.23 * haze);
-    albedo *= 1.0 - oxidized * 0.83;
-    F *= 1.0 - oxidized * 0.85;
-    float abrasion = smoothstep(0.38, 0.59, 0.44 * patches + 0.47 * grain + 0.38 * grit.x
-                                          + 0.19 * swirl + 0.23 * shoe + 0.31 * bevel);
+    float oxidized = guard * cov_sat(0.18 + 0.34 * upper - 0.10 * haze);
+    albedo *= 1.0 - oxidized * 0.52;
+    F *= 1.0 - oxidized * 0.45;
+    float abrasion = smoothstep(0.32, 0.56, 0.30 * patches + 0.45 * grain + 0.35 * grit.x
+                                          + 0.16 * swirl + 0.20 * shoe + 0.44 * bevel);
     float exposed = guard * abrasion;
-    albedo = mix(albedo, vec3(0.168, 0.134, 0.098), exposed);
-    F = mix(F, vec3(0.245, 0.221, 0.181), exposed);
-    rough = mix(rough, 0.351, exposed);
+    albedo = mix(albedo, vec3(0.145, 0.132, 0.118), exposed * 0.78);
+    F = mix(F, vec3(0.285, 0.272, 0.258), exposed);
+    rough = mix(rough, 0.31, exposed);
 
     // Lower vent slot recesses
     float slot = fittings * step(225.0, st.y);
@@ -813,25 +890,28 @@ void cov_eval_storage(
     vec4 br = is_uplink ? vec4(0.0) : cov_storage_bridge_eval(st, fw_st);
     if (br.x > 0.001)
     {
-        float edge_wear = smoothstep(0.18, 0.55, patches + 0.48 * grain + 0.24 * cloud);
-        float satin = cov_noise_aniso(p3, vec3(70.0, 1680.0, 140.0), px);
-        float ins = cov_sat(br.y + 0.28 * br.z);
-        vec3 br_alb = mix(vec3(0.004, 0.003, 0.003), vec3(0.043, 0.029, 0.014), ins) * (1.0 + 0.32 * patches + 0.32 * grain);
-        vec3 br_f0 = mix(vec3(0.021, 0.016, 0.013), vec3(0.335, 0.263, 0.143), ins) * (0.83 + 0.32 * edge_wear + 0.12 * satin);
-        float br_r = 0.56 - 0.233 * br.y - 0.131 * br.z + 0.065 * patches + 0.05 * satin - 0.08 * edge_wear;
+        float edge_wear = smoothstep(0.16, 0.52, patches + 0.48 * grain + 0.24 * cloud);
+        float satin_att;
+        float satin = cov_brush2(p3, vec3(70.0, 960.0, 140.0), px, satin_att);
+        float ins = cov_sat(br.y + 0.30 * br.z);
+        vec3 br_alb = mix(vec3(0.003, 0.003, 0.004), vec3(0.056, 0.042, 0.024), ins) * (1.0 + 0.26 * patches + 0.28 * grain);
+        vec3 br_f0 = mix(vec3(0.022, 0.018, 0.016), vec3(0.420, 0.335, 0.195), ins) * (0.85 + 0.28 * edge_wear + 0.12 * satin);
+        float br_r = 0.54 - 0.26 * br.y - 0.14 * br.z + 0.055 * patches + 0.045 * satin - 0.07 * edge_wear;
         albedo = mix(albedo, br_alb, br.x);
         F = mix(F, br_f0, br.x);
         rough = mix(rough, br_r, br.x);
         coat *= (1.0 - br.x);
     }
 
-    // Normal perturbation: UV analytical height gradient + brushed micro-grit
+    // Normal perturbation: tight-step UV analytical relief gradient + band-limited brushed micro-grit
     vec3 n = shaded_n;
+    float micro_slope_rms = 0.045 * enamel + 0.095 * alloy + 0.085 * graphite;
+    float micro_att = mix(grit_att, 0.5 * (grit_att + brush_att), alloy);
     if (quality >= 2)
     {
         if (dot(grad_u, grad_u) > 1.0e-12 && dot(grad_v, grad_v) > 1.0e-12)
         {
-            vec2 eps = clamp(0.5 * fw_uv, vec2(1.0 / 2048.0), vec2(1.0 / 128.0));
+            vec2 eps = clamp(0.28 * fw_uv, vec2(1.0 / 4096.0), vec2(1.0 / 512.0));
             vec2 fuv = fract(uv);
             float sx = (fuv.x > 1.0 - eps.x) ? -eps.x : eps.x;
             float sy = (fuv.y > 1.0 - eps.y) ? -eps.y : eps.y;
@@ -840,29 +920,29 @@ void cov_eval_storage(
             float hv = cov_storage_total_height(uv + vec2(0.0, sy), is_uplink, fw_st);
             float dh_du = (hu - h_tot) / sx;
             float dh_dv = (hv - h_tot) / sy;
-            // Scale atlas-unit height derivative into physical surface slope
-            vec3 slope = (grad_u * dh_du + grad_v * dh_dv) * 0.0011;
+            // Scale atlas-unit height derivative into crisp physical machined relief
+            vec3 slope = (grad_u * dh_du + grad_v * dh_dv) * 0.0022;
             float slen = length(slope);
             if (slen > 1.0e-6)
-                n = normalize(n - slope * min(1.0, 0.45 / slen));
+                n = normalize(n - slope * min(1.0, 0.50 / slen));
         }
-        vec3 micro_b = grit.yzw * (0.012 * enamel + 0.062 * graphite + 0.034 * alloy)
-                     + T * (0.062 * brush * alloy)
-                     + cov_cloud3(p3, vec3(780.0), px).yzw * 0.025;
+        vec3 micro_b = grit.yzw * (0.028 * enamel + 0.072 * graphite + 0.056 * alloy)
+                     + T * (0.075 * brush * alloy)
+                     + B * (0.022 * metal_flake * enamel);
         micro_b -= n * dot(n, micro_b);
         n = normalize(n + micro_b);
         if (dot(n, geo_n) < 0.15)
             n = normalize(mix(geo_n, n, 0.5));
     }
 
-    rough = clamp(rough, 0.115, 0.94);
+    rough = cov_toksvig_rough(clamp(rough, 0.14, 0.94), micro_slope_rms, micro_att);
     vec3 f90;
     cov_fold_coat(coat, albedo, F, rough, f90);
 
     out_diffuse = max(albedo, vec3(0.0));
     out_emission = max(in_emission, vec3(0.0));
     out_normal = normalize(n);
-    out_roughness = clamp(rough, 0.09, 0.95);
+    out_roughness = clamp(rough, 0.11, 0.95);
     out_f0 = cov_sat3(F);
     out_f90 = cov_sat3(f90);
 }
@@ -1015,7 +1095,7 @@ void cov_eval_uplink_mast(
     vec3 base_diffuse, vec3 in_emission,
     vec3 geo_n, vec3 shaded_n, vec3 eye,
     vec3 T, vec3 B, vec3 grad_u, vec3 grad_v,
-    float px,
+    float px, float geo_bevel,
     out vec3 out_diffuse, out vec3 out_emission, out vec3 out_normal,
     out float out_roughness, out vec3 out_f0, out vec3 out_f90)
 {
@@ -1025,11 +1105,14 @@ void cov_eval_uplink_mast(
     vec3 v = normalize(eye - world_pos);
     vec3 p3 = world_pos;
 
-    float grain = cov_noise(p3, 1590.0, px);
-    float cloud = cov_noise(p3, 38.0, px);
-    float patches = cov_noise(p3, 143.0, px);
-    float tex_noise = cov_noise(p3, 2780.0, px);
-    float bevel = cov_sat(length(shaded_n - geo_n) * 3.5);
+    float grain_att, tex_att;
+    float grain = cov_fbm2(p3, 340.0, 960.0, px, grain_att);
+    float cloud = cov_noise(p3, 42.0, px);
+    float patches = cov_noise(p3, 155.0, px);
+    float tex_noise = cov_fbm2(p3, 520.0, 1380.0, px, tex_att);
+    vec4 mast_grit = cov_cloud3(p3, vec3(340.0), px) * 0.65 + cov_cloud3(p3, vec3(820.0), px) * 0.35;
+    float mast_grit_att = clamp(0.65 * cov_nyquist(340.0, px) + 0.35 * cov_nyquist(820.0, px), 0.0, 1.0);
+    float bevel = cov_sat(geo_bevel);
 
     float disp_sdf = cov_uplink_display_sdf(a);
     float glass_m = smoothstep(-0.4, 0.4, disp_sdf);
@@ -1187,27 +1270,37 @@ void cov_eval_uplink_mast(
         n = normalize(n + T * (0.22 * grip * sign(a.x - 52.0)));
     }
 
-    // Analytical height-gradient bump for mast/bezel/slots
-    if (quality >= 2 && !is_tip && dot(grad_u, grad_u) > 1.0e-12 && dot(grad_v, grad_v) > 1.0e-12)
+    // Analytical height-gradient bump for mast/bezel/slots + band-limited brushed micro-grain
+    if (quality >= 2 && !is_tip)
     {
-        vec2 eps = clamp(0.5 * fw_uv, vec2(1.0 / 1024.0), vec2(1.0 / 128.0));
-        vec2 fuv = fract(uv);
-        float sx = (fuv.x > 1.0 - eps.x) ? -eps.x : eps.x;
-        float sy = (fuv.y > 1.0 - eps.y) ? -eps.y : eps.y;
-        float h0 = cov_uplink_mast_height(a, disp_sdf);
-        vec2 au = fract(uv + vec2(sx, 0.0)) * 256.0;
-        vec2 av = fract(uv + vec2(0.0, sy)) * 256.0;
-        float hu = cov_uplink_mast_height(au, cov_uplink_display_sdf(au));
-        float hv = cov_uplink_mast_height(av, cov_uplink_display_sdf(av));
-        vec3 slope = (grad_u * ((hu - h0) / sx) + grad_v * ((hv - h0) / sy)) * 0.0014;
-        float slen = length(slope);
-        if (slen > 1.0e-6)
-            n = normalize(n - slope * min(1.0, 0.42 / slen));
+        if (dot(grad_u, grad_u) > 1.0e-12 && dot(grad_v, grad_v) > 1.0e-12)
+        {
+            vec2 eps = clamp(0.28 * fw_uv, vec2(1.0 / 4096.0), vec2(1.0 / 512.0));
+            vec2 fuv = fract(uv);
+            float sx = (fuv.x > 1.0 - eps.x) ? -eps.x : eps.x;
+            float sy = (fuv.y > 1.0 - eps.y) ? -eps.y : eps.y;
+            float h0 = cov_uplink_mast_height(a, disp_sdf);
+            vec2 au = fract(uv + vec2(sx, 0.0)) * 256.0;
+            vec2 av = fract(uv + vec2(0.0, sy)) * 256.0;
+            float hu = cov_uplink_mast_height(au, cov_uplink_display_sdf(au));
+            float hv = cov_uplink_mast_height(av, cov_uplink_display_sdf(av));
+            vec3 slope = (grad_u * ((hu - h0) / sx) + grad_v * ((hv - h0) / sy)) * 0.0020;
+            float slen = length(slope);
+            if (slen > 1.0e-6)
+                n = normalize(n - slope * min(1.0, 0.45 / slen));
+        }
+        if (!is_display_zone)
+        {
+            vec3 mb = mast_grit.yzw * 0.042;
+            mb -= n * dot(n, mb);
+            n = normalize(n + mb);
+        }
         if (dot(n, geo_n) < 0.15)
             n = normalize(mix(geo_n, n, 0.5));
     }
 
-    rough = clamp(rough, 0.115, 0.94);
+    float mast_micro_rms = (is_display_zone || is_tip) ? 0.0 : 0.065;
+    rough = cov_toksvig_rough(clamp(rough, 0.115, 0.94), mast_micro_rms, mast_grit_att);
     vec3 f90;
     cov_fold_coat(coat, albedo, F, rough, f90);
 
@@ -1305,7 +1398,7 @@ void cov_eval_field_generator(
     vec2 uv, vec2 duv_dx, vec2 duv_dy,
     vec3 geo_n, vec3 shaded_n, vec3 eye,
     vec3 grad_u, vec3 grad_v,
-    float px,
+    float px, float geo_bevel,
     out vec3 out_diffuse, out vec3 out_emission, out vec3 out_normal,
     out float out_roughness, out vec3 out_f0, out vec3 out_f90)
 {
@@ -1318,11 +1411,12 @@ void cov_eval_field_generator(
     float seam_cut, det_a;
     float h0 = cov_field_height(q, seam_cut, det_a);
 
-    float fleck = cov_noise(p3, 1890.0, px);
-    float patina = cov_noise(p3, 52.0, px) + 0.49 * cov_noise(p3, 157.0, px);
-    float rub = cov_noise(p3, 395.0, px) + 0.29 * patina + 0.34 * fleck;
-    float bevel = cov_sat(length(shaded_n - geo_n) * 3.5);
-    float wear = smoothstep(0.58, 0.89, bevel * 0.69 + 0.63 * rub + 0.41 * fleck);
+    float fleck_att, grain_att;
+    float fleck = cov_fbm2(p3, 360.0, 1020.0, px, fleck_att);
+    float patina = cov_noise(p3, 56.0, px) + 0.49 * cov_noise(p3, 165.0, px);
+    float rub = cov_noise(p3, 340.0, px) + 0.29 * patina + 0.34 * fleck;
+    float bevel = cov_sat(geo_bevel);
+    float wear = smoothstep(0.54, 0.88, bevel * 0.72 + 0.58 * rub + 0.41 * fleck);
 
     bool dome = (!is_shell) && (q.x >= 54.0 && q.x < 109.0 && q.y >= 94.0);
     bool hose = (!is_shell) && (q.x > 183.0 && q.x < 225.0 && q.y < 27.0);
@@ -1330,7 +1424,9 @@ void cov_eval_field_generator(
         wear *= 0.39;
     float paint = (is_shell || dome) ? 1.0 : 0.0;
 
-    float grain = cov_noise_aniso(p3, vec3(140.0, 1750.0, 2250.0), px);
+    float grain = cov_brush2(p3, vec3(160.0, 760.0, 920.0), px, grain_att);
+    vec4 fg_grit = cov_cloud3(p3, vec3(320.0), px) * 0.62 + cov_cloud3(p3, vec3(780.0), px) * 0.38;
+    float fg_grit_att = clamp(0.62 * cov_nyquist(320.0, px) + 0.38 * cov_nyquist(780.0, px), 0.0, 1.0);
     float inset = smoothstep(0.18, 0.36, seam_cut);
     float burnish = smoothstep(0.54, 0.70, det_a);
     float pores = 0.15 * patina + 0.12 * fleck + 0.13 * rub + 0.08 * grain;
@@ -1445,25 +1541,32 @@ void cov_eval_field_generator(
     F = mix(F, vec3(0.230, 0.220, 0.240), wear);
     coat *= 1.0 - wear;
 
-    // Analytical relief bump normal from cov_field_height
-    if (quality >= 2 && dot(grad_u, grad_u) > 1.0e-12 && dot(grad_v, grad_v) > 1.0e-12)
+    // Analytical relief bump normal from cov_field_height + band-limited alloy micro-relief
+    if (quality >= 2)
     {
-        vec2 eps = clamp(0.5 * fw_uv, vec2(1.0 / 1024.0), vec2(1.0 / 128.0));
-        vec2 fuv = fract(uv);
-        float sx = (fuv.x > 1.0 - eps.x) ? -eps.x : eps.x;
-        float sy = (fuv.y > 1.0 - eps.y) ? -eps.y : eps.y;
-        float dc_u, da_u, dc_v, da_v;
-        float hu = cov_field_height(fract(uv + vec2(sx, 0.0)) * vec2(256.0, 128.0), dc_u, da_u);
-        float hv = cov_field_height(fract(uv + vec2(0.0, sy)) * vec2(256.0, 128.0), dc_v, da_v);
-        vec3 slope = (grad_u * ((hu - h0) / sx) + grad_v * ((hv - h0) / sy)) * 0.0018;
-        float slen = length(slope);
-        if (slen > 1.0e-6)
-            n = normalize(n - slope * min(1.0, 0.45 / slen));
+        if (dot(grad_u, grad_u) > 1.0e-12 && dot(grad_v, grad_v) > 1.0e-12)
+        {
+            vec2 eps = clamp(0.28 * fw_uv, vec2(1.0 / 4096.0), vec2(1.0 / 512.0));
+            vec2 fuv = fract(uv);
+            float sx = (fuv.x > 1.0 - eps.x) ? -eps.x : eps.x;
+            float sy = (fuv.y > 1.0 - eps.y) ? -eps.y : eps.y;
+            float dc_u, da_u, dc_v, da_v;
+            float hu = cov_field_height(fract(uv + vec2(sx, 0.0)) * vec2(256.0, 128.0), dc_u, da_u);
+            float hv = cov_field_height(fract(uv + vec2(0.0, sy)) * vec2(256.0, 128.0), dc_v, da_v);
+            vec3 slope = (grad_u * ((hu - h0) / sx) + grad_v * ((hv - h0) / sy)) * 0.0024;
+            float slen = length(slope);
+            if (slen > 1.0e-6)
+                n = normalize(n - slope * min(1.0, 0.48 / slen));
+        }
+        vec3 fg_mb = fg_grit.yzw * mix(0.048, 0.022, paint);
+        fg_mb -= n * dot(n, fg_mb);
+        n = normalize(n + fg_mb);
         if (dot(n, geo_n) < 0.15)
             n = normalize(mix(geo_n, n, 0.5));
     }
 
-    rough = clamp(rough, 0.115, 0.94);
+    float fg_rms = mix(0.075, 0.038, paint);
+    rough = cov_toksvig_rough(clamp(rough, 0.115, 0.94), fg_rms, fg_grit_att);
     vec3 f90;
     cov_fold_coat(coat, albedo, F, rough, f90);
 
@@ -1502,45 +1605,61 @@ vec4 cov_field_shield_eval(vec2 uv, float facing, float phase_sec)
     return vec4(light * coverage, transmittance);
 }
 
-// ---------- Bonus Prop: Covenant Metal Barricade / Debris Plates (c_metalwide/small/tall) ----------
+// ---------- Bonus Prop: Covenant Metal Barricade / Debris Plates & Field Torch ----------
+// Covers scenery/c_metalwide/shaders/c_metal, levels/b40/scenery/b40_metal_wide/shaders/b40_metaldamaged,
+// and levels/b40/scenery/b40_ctorch/shaders/ctorch.
 
 void cov_eval_metal_plate(
     int quality,
-    vec3 world_pos, vec3 geo_n, vec3 shaded_n, vec3 base_diffuse, vec3 in_emission,
-    vec3 T, float px,
+    vec3 world_pos, vec3 geo_n, vec3 shaded_n, vec3 eye, vec3 base_diffuse, vec3 in_emission,
+    vec3 T, vec3 B, float px, float geo_bevel,
     out vec3 out_diffuse, out vec3 out_emission, out vec3 out_normal,
     out float out_roughness, out vec3 out_f0, out vec3 out_f90)
 {
     vec3 p3 = world_pos;
-    float grain = cov_noise(p3, 1450.0, px);
-    float patches = cov_noise(p3, 110.0, px);
-    float brush = cov_noise_aniso(p3, vec3(620.0, 480.0, 18.0), px);
-    vec4 grit = cov_cloud3(p3, vec3(920.0), px);
-    float bevel = cov_sat(length(shaded_n - geo_n) * 3.5);
-    float wear = smoothstep(0.32, 0.68, bevel * 0.72 + patches * 0.55 + grain * 0.42);
+    vec3 v = normalize(eye - world_pos);
+    float grain_att, brush_att;
+    float grain = cov_fbm2(p3, 320.0, 920.0, px, grain_att);
+    float patches = cov_noise(p3, 125.0, px);
+    float brush = cov_brush2(p3, vec3(620.0, 480.0, 36.0), px, brush_att);
+    vec4 grit_mid = cov_cloud3(p3, vec3(280.0), px);
+    vec4 grit_hi  = cov_cloud3(p3, vec3(720.0), px);
+    vec4 grit = grit_mid * 0.62 + grit_hi * 0.38;
+    float grit_att = clamp(0.62 * cov_nyquist(280.0, px) + 0.38 * cov_nyquist(720.0, px), 0.0, 1.0);
 
-    float luma = dot(max(base_diffuse, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
-    vec3 cool_alloy = mix(vec3(0.022, 0.024, 0.036), vec3(0.068, 0.072, 0.094), cov_sat(luma * 2.2));
-    cool_alloy *= 1.0 + 0.26 * brush + 0.24 * patches + 0.18 * grit.x;
-    vec3 albedo = mix(cool_alloy, vec3(0.142, 0.132, 0.148), wear * 0.65);
-    vec3 F = mix(vec3(0.115, 0.122, 0.148), vec3(0.245, 0.238, 0.255), wear);
-    float rough = clamp(0.46 - 0.14 * wear + 0.07 * brush + 0.06 * patches, 0.16, 0.88);
+    float bevel = cov_sat(geo_bevel);
+    float edge_f = pow(1.0 - cov_sat(dot(shaded_n, v)), 3.0);
+    float wear = smoothstep(0.28, 0.66, bevel * 0.78 + patches * 0.42 + grain * 0.48);
+
+    // Preserve authored base chroma (cool slate-titanium for barricades, violet-indigo sheen for ctorch)
+    // while replacing stretched low-res bitmap blotches with crisp multi-octave Covenant alloy grain.
+    vec3 bd = max(base_diffuse, vec3(0.0));
+    float luma = dot(bd, vec3(0.2126, 0.7152, 0.0722));
+    vec3 chroma = (luma > 0.005) ? clamp(bd / luma, vec3(0.55), vec3(1.55)) : vec3(0.92, 0.94, 1.12);
+    vec3 cool_alloy = mix(vec3(0.020, 0.022, 0.034), vec3(0.064, 0.068, 0.090), cov_sat(luma * 2.1))
+                    * mix(vec3(1.0), chroma, 0.42);
+    cool_alloy *= 1.0 + 0.24 * brush + 0.16 * patches + 0.22 * grit.x + 0.14 * grain;
+    vec3 albedo = mix(cool_alloy, vec3(0.148, 0.140, 0.156), wear * 0.68);
+    vec3 base_f0 = mix(vec3(0.108, 0.118, 0.152), vec3(0.165, 0.132, 0.215), edge_f * 0.45);
+    vec3 F = mix(base_f0, vec3(0.295, 0.288, 0.308), wear);
+    float rough = clamp(0.45 - 0.15 * wear + 0.065 * brush + 0.05 * patches + 0.04 * grit.x, 0.16, 0.88);
     vec3 n = shaded_n;
     if (quality >= 2)
     {
-        vec3 bump = grit.yzw * 0.032 + T * (0.048 * brush);
+        vec3 bump = grit.yzw * 0.048 + T * (0.062 * brush) + B * (0.018 * grain);
         bump -= n * dot(n, bump);
         n = normalize(n + bump);
         if (dot(n, geo_n) < 0.15)
             n = normalize(mix(geo_n, n, 0.5));
     }
+    rough = cov_toksvig_rough(rough, 0.085, 0.5 * (grit_att + brush_att));
     vec3 f90;
-    cov_fold_coat(0.12 * (1.0 - wear), albedo, F, rough, f90);
+    cov_fold_coat(0.16 * (1.0 - wear), albedo, F, rough, f90);
 
     out_diffuse = max(albedo, vec3(0.0));
     out_emission = max(in_emission, vec3(0.0));
     out_normal = normalize(n);
-    out_roughness = clamp(rough, 0.10, 0.94);
+    out_roughness = clamp(rough, 0.11, 0.94);
     out_f0 = cov_sat3(F);
     out_f90 = cov_sat3(f90);
 }
@@ -1564,16 +1683,17 @@ void cov_eval_metal_plate(
 //   eye         : camera or ray origin in world space
 //   grad_u,v    : world-space UV tangent gradients (cov_tangent_grads or tbn[0], tbn[1])
 //   px          : world-space pixel or ray-cone footprint
+//   geo_bevel   : geometric edge bevel / curvature proxy [0..1] from cov_edge_bevel()
 //
 // Outputs:
 //   out_diffuse, out_emission, out_normal, out_roughness, out_f0, out_f90
-void cov_scenery_pbr_eval(
+void cov_scenery_pbr_eval_ex(
     int quality, int profile,
     vec3 world_pos, vec3 local_pos, bool has_local,
     vec2 uv, vec2 duv_dx, vec2 duv_dy,
     vec3 base_diffuse, vec3 in_emission,
     vec3 geo_n, vec3 shaded_n, vec3 eye,
-    vec3 grad_u, vec3 grad_v, float px,
+    vec3 grad_u, vec3 grad_v, float px, float geo_bevel,
     out vec3 out_diffuse, out vec3 out_emission, out vec3 out_normal,
     out float out_roughness, out vec3 out_f0, out vec3 out_f90)
 {
@@ -1603,21 +1723,21 @@ void cov_scenery_pbr_eval(
     {
         cov_eval_storage(quality, profile, world_pos, local_pos, has_local,
             uv, duv_dx, duv_dy, base_diffuse, in_emission,
-            fn, sn, T, B, grad_u, grad_v, px,
+            fn, sn, eye, T, B, grad_u, grad_v, px, geo_bevel,
             out_diffuse, out_emission, out_normal, out_roughness, out_f0, out_f90);
     }
     else if (profile == COV_SCENERY_UPLINK_MAST)
     {
         cov_eval_uplink_mast(quality, world_pos, local_pos, has_local,
             uv, duv_dx, duv_dy, base_diffuse, in_emission,
-            fn, sn, eye, T, B, grad_u, grad_v, px,
+            fn, sn, eye, T, B, grad_u, grad_v, px, geo_bevel,
             out_diffuse, out_emission, out_normal, out_roughness, out_f0, out_f90);
     }
     else if (profile == COV_SCENERY_FIELD_ENGINE || profile == COV_SCENERY_FIELD_SHELL)
     {
         cov_eval_field_generator(quality, profile == COV_SCENERY_FIELD_SHELL,
             world_pos, local_pos, has_local,
-            uv, duv_dx, duv_dy, fn, sn, eye, grad_u, grad_v, px,
+            uv, duv_dx, duv_dy, fn, sn, eye, grad_u, grad_v, px, geo_bevel,
             out_diffuse, out_emission, out_normal, out_roughness, out_f0, out_f90);
     }
     else if (profile == COV_SCENERY_FIELD_SHIELD)
@@ -1633,9 +1753,26 @@ void cov_scenery_pbr_eval(
     }
     else
     {
-        cov_eval_metal_plate(quality, world_pos, fn, sn, base_diffuse, in_emission, T, px,
+        cov_eval_metal_plate(quality, world_pos, fn, sn, eye, base_diffuse, in_emission, T, B, px, geo_bevel,
             out_diffuse, out_emission, out_normal, out_roughness, out_f0, out_f90);
     }
+}
+
+void cov_scenery_pbr_eval(
+    int quality, int profile,
+    vec3 world_pos, vec3 local_pos, bool has_local,
+    vec2 uv, vec2 duv_dx, vec2 duv_dy,
+    vec3 base_diffuse, vec3 in_emission,
+    vec3 geo_n, vec3 shaded_n, vec3 eye,
+    vec3 grad_u, vec3 grad_v, float px,
+    out vec3 out_diffuse, out vec3 out_emission, out vec3 out_normal,
+    out float out_roughness, out vec3 out_f0, out vec3 out_f90)
+{
+    float fallback_bevel = cov_sat(length(shaded_n - geo_n) * 3.5);
+    cov_scenery_pbr_eval_ex(quality, profile, world_pos, local_pos, has_local,
+        uv, duv_dx, duv_dy, base_diffuse, in_emission,
+        geo_n, shaded_n, eye, grad_u, grad_v, px, fallback_bevel,
+        out_diffuse, out_emission, out_normal, out_roughness, out_f0, out_f90);
 }
 
 #endif // SCENERY_COVENANT_GLSL

@@ -46,6 +46,11 @@ void xgpu_vulkan_fsr_prepare(void);
 glass, water, lens flares), over its rectangle: the reactive mask is where
 they changed it (the SDK's ffxFsr3UpscalerContextGenerateReactiveMask) */
 void xgpu_vulkan_fsr_opaque(int window, struct xgpu_vulkan_image *color, const int32_t rectangle[4]);
+/* optional per-frame dynamic-lighting / shadow reactivity mask (0..1 in .r)
+written by ReBLUR over the view's rectangle: fed to FSR 3.1's transparency &
+composition mask so moving shadows on static geometry break locks and clamp
+stale temporal history without colliding with transparents' auto-reactive pass */
+void xgpu_vulkan_fsr_lighting_reactive(struct xgpu_vulkan_image *mask, const int32_t rectangle[4]);
 /* the window's view upscaled into its destination; 0 if it could not be
 (nothing written) */
 int xgpu_vulkan_fsr_upscale(int window, const struct xgpu_vulkan_fsr_frame *frame);

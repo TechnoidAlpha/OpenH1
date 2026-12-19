@@ -25,12 +25,14 @@ Its rows, bindings and actions are menu_functions.c's host_server_setup_menu.inc
 		<column id="value" label="VALUE" kind="control" arrows="parts/arrow_sm" do="host_setup row" width="160" gap="16" grow="72" align="right" touch="212 7 140 72 72"/>
 	</table>
 	<panel style="plate" fill="plasma" scale="0.875">
+		<picture set="maps" frame="host_setup.panel.picture" height="120" touch-height="80"/>
+		<picture set="gametypes" frame="host_setup.panel.gametype" height="120" touch-height="80"/>
 		<heading text="{host_setup.panel.title}" lines="2"/>
 		<text text="{host_setup.panel.meta}" lines="1" if="host_setup.panel.meta"/>
 		<text text="{host_setup.panel.help}" lines="10" touch-lines="5"/>
 	</panel>
 	<buttons style="frame">
-		<button key="y" label="START GAME" side="right" do="host_setup start"/>
+		<button key="y" label="{host_setup.accept}" side="right" do="host_setup start"/>
 		<button key="back" label="BACK" side="right" do="host_setup back"/>
 	</buttons>
 </screen>

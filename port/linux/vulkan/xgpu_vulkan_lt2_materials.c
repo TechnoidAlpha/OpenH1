@@ -1353,6 +1353,26 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 		if ((hf & RT_HANDOFF_MAT_DISABLE_LEGACY_RELIEF) != 0u)
 			flags &= ~PBR_MAT_HAS_RELIEF;
 	}
+	/* Covenant Scenery R3 (c_storage, c_uplink, c_field_generator, c_metalwide, b40_metaldamaged, b40_ctorch):
+	 * disable legacy low-res bitmap Sobel/POM relief so raw 2001 DXT pixels never perturb shaded_n
+	 * before scenery_covenant.glsl, and anchor canonical secondary-bounce roughness for PBR_EVAL_NO_SCENERY. */
+	if (astra_fam == XGPU_SCENERY_FAMILY_COV_SCENERY)
+	{
+		flags &= ~PBR_MAT_HAS_RELIEF;
+		if (astra_prof != XGPU_SCENERY_COV_FIELD_SHIELD &&
+			(flags & (PBR_MAT_HAS_CURATED_ROUGH | PBR_MAT_HAS_ORM_MAP)) == 0u)
+		{
+			flags |= PBR_MAT_HAS_CURATED_ROUGH;
+			if (astra_prof == XGPU_SCENERY_COV_STORAGE ||
+				astra_prof == XGPU_SCENERY_COV_STORAGE_LARGE ||
+				astra_prof == XGPU_SCENERY_COV_UPLINK_CASING)
+				curated_rough = 0.38f;
+			else if (astra_prof == XGPU_SCENERY_COV_METAL)
+				curated_rough = 0.42f;
+			else
+				curated_rough = 0.36f;
+		}
+	}
 	/* Master Chief R15 (Campaign & Multiplayer): disable legacy POM/relief on both armor and visor,
 	 * and guarantee identical opaque reflective gold visor optical constants on MP maps even if the
 	 * built-in handoff record is campaign-scoped (keeps primary + secondary RT visor reflections identical). */
@@ -2105,7 +2125,26 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 			uint8_t fam = 0u, prof = 0u;
 
 			if (materials.names[k])
+			{
 				xgpu_vulkan_scenery_classify_shader_ex_u8(materials.names[k], new_biome, map_scope, &fam, &prof);
+				if (fam == XGPU_SCENERY_FAMILY_NONE)
+				{
+					const char *cov_env = getenv("HALO_SCENERY_COVENANT");
+
+					if (!(cov_env && strcmp(cov_env, "0") == 0))
+					{
+						char folded_sc[256];
+
+						pbr_fold_name(materials.names[k], folded_sc, sizeof(folded_sc));
+						if (strcmp(folded_sc, "levels/b40/scenery/b40_metal_wide/shaders/b40_metaldamaged") == 0 ||
+							strcmp(folded_sc, "levels/b40/scenery/b40_ctorch/shaders/ctorch") == 0)
+						{
+							fam = (uint8_t)XGPU_SCENERY_FAMILY_COV_SCENERY;
+							prof = (uint8_t)XGPU_SCENERY_COV_METAL;
+						}
+					}
+				}
+			}
 			if (materials.scenery_family[k] != fam || materials.scenery_profile[k] != prof)
 			{
 				if (materials.scenery_family[k] == XGPU_SCENERY_FAMILY_CHIEF && fam != XGPU_SCENERY_FAMILY_CHIEF)

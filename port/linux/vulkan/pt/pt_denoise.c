@@ -8,6 +8,7 @@ Strict C89 (-std=gnu89).
 
 #include "pt_denoise.h"
 #include "pt_slots.h"
+#include "xgpu_vulkan_fsr.h"
 #include "xgpu_vulkan_lt2.h"
 
 #include <stdio.h>
@@ -119,6 +120,7 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	static struct xgpu_vulkan_image *atrous_spec[2];
 	static struct xgpu_vulkan_image *atrous_var[2];
 	static struct xgpu_vulkan_image *reblur_geom[2];
+	static struct xgpu_vulkan_image *reblur_reactive;
 	static struct xgpu_vulkan_image *light_out;
 	static uint32_t width, height, parity;
 	static int32_t rectangle[4];
@@ -138,6 +140,7 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	uint8_t r11_fmt;
 	int fuse_compose;
 	int interleaved_light;
+	int emit_reactive;
 	int pass_count;
 	int in_idx;
 	int var_in_idx;
@@ -153,13 +156,14 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	 * across 2x1 checkerboard parity instead of 0% cross-parity coupling on {2, 4, 8}. */
 	const uint32_t steps_4[4] = { 1u, 3u, 5u, 7u };
 	const uint32_t *steps;
-	const int written_p1[6] = {
+	const int written_p1[7] = {
 		PT_IMG_REBLUR_DIFF_CURR,
 		PT_IMG_REBLUR_SPEC_CURR,
 		PT_IMG_REBLUR_MOM_CURR,
 		PT_IMG_REBLUR_LEN_CURR,
 		PT_IMG_ATROUS_VAR_OUT,
-		PT_IMG_REBLUR_GUIDE
+		PT_IMG_REBLUR_GUIDE,
+		PT_IMG_ATROUS_DIFF_OUT
 	};
 	const int written_mid[3] = {
 		PT_IMG_ATROUS_DIFF_OUT,
@@ -245,6 +249,10 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	atrous_var[0] = xgpu_vulkan_lt2_image(atrous_var[0], r11_fmt, frame->width, frame->height);
 	atrous_var[1] = xgpu_vulkan_lt2_image(atrous_var[1], r11_fmt, frame->width, frame->height);
 	reblur_geom[next] = xgpu_vulkan_lt2_image(reblur_geom[next], XGPU_VULKAN_FORMAT_RG32_UINT, frame->width, frame->height);
+	reblur_reactive = (frame->scale == 1)
+		? xgpu_vulkan_lt2_image(reblur_reactive, XGPU_VULKAN_FORMAT_R16F, frame->width, frame->height)
+		: NULL;
+	emit_reactive = (reblur_reactive != NULL && xgpu_vulkan_image_storage(reblur_reactive));
 	light_out = xgpu_vulkan_lt2_image(light_out, r11_fmt,
 		2u * frame->width, frame->height + (interleaved_light ? 0u : 1u));
 
@@ -261,7 +269,7 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	own.seed[0] = reuse;
 	own.seed[1] = wf_max_rays;
 	own.seed[2] = (uint32_t)frame->rectangle[1];
-	own.seed[3] = mode_flags | checker_phase;
+	own.seed[3] = mode_flags | checker_phase | (emit_reactive ? REBLUR_FLAG_REACTIVE_OUT : 0u);
 	if (full_corners)
 		memcpy(own.full_corners, full_corners, sizeof(own.full_corners));
 
@@ -278,19 +286,19 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_GUIDE_PREV, reuse ? reblur_geom[parity] : NULL);
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_VAR_OUT, atrous_var[0]);
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_GUIDE, reblur_geom[next]);
-	xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_DIFF_OUT, NULL);
+	xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_DIFF_OUT, emit_reactive ? reblur_reactive : NULL);
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_SPEC_OUT, NULL);
 
 	if (!xgpu_vulkan_lt2_dispatch(frame, temporal_key, groups,
-		&own, sizeof(own), written_p1, 6))
+		&own, sizeof(own), written_p1, emit_reactive ? 7 : 6))
 	{
 		pt_denoise_unbind_temps(frame, 0, 0);
 		return NULL;
 	}
 
-	/* Unbind write-only Pass-1 persistent color/moment slots & Pass-1-only prev guide before
-	 * A-Trous ping-pong; keep PT_IMG_REBLUR_LEN_CURR (RG8 history lengths + t_hit8) and
-	 * PT_IMG_REBLUR_GUIDE (8B/px compact geometry guide) bound. */
+	/* Unbind write-only Pass-1 persistent color/moment slots, Pass-1 reactive mask, & Pass-1-only
+	 * prev guide before A-Trous ping-pong; keep PT_IMG_REBLUR_LEN_CURR and PT_IMG_REBLUR_GUIDE bound. */
+	xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_DIFF_OUT, NULL);
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_DIFF_CURR, NULL);
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_SPEC_CURR, NULL);
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_MOM_CURR, NULL);
@@ -383,6 +391,8 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	}
 
 	pt_denoise_unbind_temps(frame, decal_light != NULL, fuse_compose);
+	if (emit_reactive)
+		xgpu_vulkan_fsr_lighting_reactive(reblur_reactive, frame->rectangle);
 	if (fuse_compose && composed_out)
 		*composed_out = 1;
 

@@ -587,12 +587,16 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
     bool glossy_shifted = (surf.y & WF_SURF_FLAG_HAS_MAT) != 0u && v.roughness < 0.40 && !prev_same_px;
     vec3 prev_ray = vec3(0.0);
     vec3 prev_p_est = v.p;
-    if (has_prev && !prev_same_pose_px)
+    bool have_prev_ray = prev_same_pose_px;
+    bool need_ver_compat = has_prev && (v.owner == 0u) && playable && ver_cadence &&
+        (cam_still_p2 || ((prev_res.y & WF_DI_PACK_VERIFIED) != 0u));
+    if (need_ver_compat && !have_prev_ray)
     {
         prev_ray = wf_prev_pixel_ray(prev, prev_surf.w);
         prev_p_est = pass.previous[0].xyz + prev_ray * uintBitsToFloat(prev_surf.z);
+        have_prev_ray = true;
     }
-    bool prev_ver_compat = has_prev && (v.owner == 0u) &&
+    bool prev_ver_compat = need_ver_compat &&
         di_prev_verified_compat(surf, prev_surf, v.p, v.face, v.n, v.roughness,
             expected, prev_p_est, prev_same_pose_px, quad_di);
 
@@ -767,15 +771,16 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
                 float d2 = dot(to_l, to_l);
                 if (!(d2 > 1.0e-12))
                     continue;
-                vec3 e = f * area_scale;
+                float e_lum = f_lum * area_scale;
                 float u_density = density * area_scale;
                 float target;
                 if (is_matte)
                 {
-                    target = wf_luminance(e * v.diffuse);
+                    target = e_lum;
                 }
                 else
                 {
+                    vec3 e = f * area_scale;
                     vec3 l_dir = to_l * inversesqrt(d2);
                     bool allow_spec = !pt_mirror(v) || is_still;
                     target = wf_unified_target(v, e, l_dir, allow_spec, false, WF_DI_CLASS_STATIC, is_still, false);
@@ -786,7 +791,7 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
                 // Physically sane playable ceiling matching lt2_pt_wf_di.comp (4*bound, 16.0).
                 float max_w = playable
                     ? min(4.0 * bound, 16.0)
-                    : (bound * min(target / max(f_lum * area_scale, 1.0e-12), 6.0)) / max(chance, 1.0e-6);
+                    : (bound * min(target / max(e_lum, 1.0e-12), 6.0)) / max(chance, 1.0e-6);
                 float w = (q > 0.0) ? min(target / q, max_w) * inv_draws : 0.0;
                 if (!(w > 0.0) || isinf(w) || isnan(w))
                     continue;
@@ -856,11 +861,12 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
             {
                 vec3 origin_v = wf_primary_origin_from_ray(v.p, v.v, uintBitsToFloat(surf.z), v.face, v.owner);
                 vec3 to_v = chosen_y - origin_v;
-                float d_v = length(to_v);
-                if (d_v > 0.0)
+                float d2_v = dot(to_v, to_v);
+                if (d2_v > 0.0)
                 {
+                    float inv_dv = inversesqrt(d2_v);
                     wf_ray_mask = wf_path_mask_fp(lt2_first_person(v.owner));
-                    vec3 through_v = wf_visible(origin_v, to_v / d_v, d_v, vec2(0.0));
+                    vec3 through_v = wf_visible(origin_v, to_v * inv_dv, d2_v * inv_dv, vec2(0.0));
                     if (!(wf_luminance(through_v) > 0.0))
                     {
                         W_curr = 0.0;
@@ -891,14 +897,21 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
         float prev_W = wf_di_rg32_W(prev_res);
         uint prev_u_pack = wf_di_rg32_u16(prev_res);
         vec3 dcam_di = pass.camera[0].xyz - pass.previous[0].xyz;
+        vec3 dmid_di = pass.camera[1].xyz - pass.previous[1].xyz;
+        float curr_z_di = uintBitsToFloat(surf.z);
+        float prev_z_di = uintBitsToFloat(prev_surf.z);
         bool same_pose_di = !glossy_shifted && !prev_lamp_animated && v.owner == 0u && dot(dcam_di, dcam_di) < 1.0e-6 &&
-            ((prev_same_px && all(equal(prev_surf, surf))) ||
+            ((prev_same_px && (all(equal(prev_surf, surf)) ||
+              (dot(dmid_di, dmid_di) < 1.0e-5 &&
+               ((surf.y & WF_SURF_FLAG_HAS_MAT) == 0u || v.roughness >= 0.40) &&
+               prev_surf.w == 0u && prev_surf.x == surf.x && prev_surf.y == surf.y &&
+               abs(prev_z_di - curr_z_di) <= 0.002 * curr_z_di))) ||
              ((checker || quad_di) &&
               (quad_di ? all(equal(prev_h, half_px)) : (prev.y == pixel.y && abs(prev.x - pixel.x) <= 1)) &&
               prev_surf.w == 0u && prev_surf.x == surf.x &&
               ((prev_surf.y & 0xFFFFu) == (surf.y & 0xFFFFu)) &&
               ((prev_surf.y >> 16u) == (surf.y >> 16u) || dot(v.n, wf_unpack_bump16(prev_surf.y >> 16u)) > 0.995) &&
-              abs(uintBitsToFloat(prev_surf.z) - uintBitsToFloat(surf.z)) <= 0.005 * uintBitsToFloat(surf.z)));
+              abs(prev_z_di - curr_z_di) <= 0.005 * curr_z_di));
 
         // Algebraic zero-eval passthrough on fresh_skip static BSP when prev_W is finite and positive.
         if (fresh_skip && prev_cls == WF_DI_CLASS_STATIC &&
@@ -931,6 +944,12 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
             }
             else
             {
+                if (!have_prev_ray)
+                {
+                    prev_ray = wf_prev_pixel_ray(prev, prev_surf.w);
+                    prev_p_est = pass.previous[0].xyz + prev_ray * prev_z_di;
+                    have_prev_ray = true;
+                }
                 PtVertex vp = v;
                 vp.p = prev_p_est;
                 vp.v = prev_same_pose_px ? v.v : -prev_ray;
@@ -1102,25 +1121,42 @@ void di_write_sky_outputs(ivec2 pixel, ivec2 di_px, bool spec_prim_rad)
 }
 
 // Geometric + plane compatibility test for a spatial neighbor BEFORE fetching its reservoir.
+// Short-circuits identical face/bump packed words to skip up to 4 redundant lt2_unfold() calls
+// per spatial tap while remaining bit-exact with wf_di_surf_match().
 bool di_spatial_surf_ok(PtVertex v, uvec4 surf0, ivec2 q, uvec4 sn, out vec3 view_n)
 {
     view_n = vec3(0.0);
-    float depth0 = uintBitsToFloat(surf0.z);
-    if (sn.z == 0u || !wf_di_surf_match(surf0, sn, depth0, v.roughness))
+    if (sn.z == 0u || surf0.w != sn.w || (surf0.y & 0x7Fu) != (sn.y & 0x7Fu))
         return false;
-    if (v.roughness < 0.35)
+    float other_depth = uintBitsToFloat(sn.z);
+    if (!(other_depth > 0.0) || isinf(other_depth) || isnan(other_depth))
+        return false;
+    float depth0 = uintBitsToFloat(surf0.z);
+    float depth_tol = (surf0.w == 0u)
+        ? (0.05 * max(depth0, 0.001))
+        : max(0.05 * depth0, 0.04);
+    if (abs(other_depth - depth0) > depth_tol)
+        return false;
+    if (v.roughness < 0.35 && abs(wf_surf_roughness(sn) - v.roughness) > 0.10)
+        return false;
+    if (surf0.x != sn.x)
     {
-        if (abs(wf_surf_roughness(sn) - v.roughness) > 0.10)
+        vec3 n0 = lt2_unfold(unpackSnorm2x16(surf0.x));
+        vec3 n1 = lt2_unfold(unpackSnorm2x16(sn.x));
+        if (!(dot(n0, n1) > 0.9))
             return false;
-        if ((surf0.y >> 16u) != (sn.y >> 16u))
-        {
-            vec3 nb1 = lt2_unfold(unpackSnorm4x8(sn.y >> 16u).xy);
-            if (dot(v.n, nb1) < mix(0.90, 0.65, v.roughness / 0.35))
-                return false;
-        }
+    }
+    if ((surf0.y >> 16u) != (sn.y >> 16u))
+    {
+        vec3 nb1 = lt2_unfold(unpackSnorm4x8(sn.y >> 16u).xy);
+        vec3 nb0 = lt2_unfold(unpackSnorm4x8(surf0.y >> 16u).xy);
+        if (dot(nb0, nb1) < (v.roughness < 0.12 ? 0.55 : 0.35))
+            return false;
+        if (v.roughness < 0.35 && dot(v.n, nb1) < mix(0.90, 0.65, v.roughness / 0.35))
+            return false;
     }
     vec3 ray_q = lt2_pixel_ray(q, sn.w);
-    vec3 pq = pass.camera[0].xyz + ray_q * uintBitsToFloat(sn.z);
+    vec3 pq = pass.camera[0].xyz + ray_q * other_depth;
     view_n = -ray_q;
     return abs(dot(pq - v.p, v.face)) <= max(0.025, 0.006 * depth0);
 }

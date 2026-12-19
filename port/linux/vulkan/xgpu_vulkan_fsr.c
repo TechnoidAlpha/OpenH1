@@ -81,6 +81,7 @@ enum
 	IMAGE_DEPTH,
 	IMAGE_MOTION,
 	IMAGE_OPAQUE,
+	IMAGE_TC_MASK,
 	IMAGE_COUNT
 };
 
@@ -178,6 +179,14 @@ static struct
 	} pools[POOLS];
 	int pool;
 	struct fsr_context contexts[XGPU_VULKAN_FSR_WINDOWS];
+	/* per-frame dynamic-lighting reactivity mask from ReBLUR (matched by
+	submission serial and source rectangle, consumed on upscale) */
+	struct
+	{
+		struct xgpu_vulkan_image *image;
+		uint64_t serial;
+		int32_t rectangle[4];
+	} lighting_reactive;
 	/* images let go of, destroyed once the submission that last used them
 	is done */
 	struct
@@ -627,7 +636,7 @@ struct dispatch_state
 {
 	struct fsr_context *context;
 	int odd, reactive;
-	VkImageView color, depth, motion, output;
+	VkImageView color, depth, motion, output, tc_mask;
 	/* cbFSR3Upscaler, cbSPD, cbGenerateReactive, cbRCAS */
 	struct xgpu_vulkan_range blocks[4];
 };
@@ -648,8 +657,10 @@ static VkImageView resource_view(const struct dispatch_state *state, int kind, i
 	case XGPU_VULKAN_FSR_INPUT_EXPOSURE: return images[IMAGE_DEFAULT_EXPOSURE].view;
 	case XGPU_VULKAN_FSR_FRAME_INFO: return images[IMAGE_FRAME_INFO].view;
 	case XGPU_VULKAN_FSR_REACTIVE_MASK:
-		return images[state->reactive ? IMAGE_REACTIVE : IMAGE_DEFAULT_REACTIVITY].view;
-	case XGPU_VULKAN_FSR_TRANSPARENCY_AND_COMPOSITION_MASK: return images[IMAGE_DEFAULT_REACTIVITY].view;
+		return state->reactive ? images[IMAGE_REACTIVE].view :
+			(state->tc_mask ? state->tc_mask : images[IMAGE_DEFAULT_REACTIVITY].view);
+	case XGPU_VULKAN_FSR_TRANSPARENCY_AND_COMPOSITION_MASK:
+		return state->tc_mask ? state->tc_mask : images[IMAGE_DEFAULT_REACTIVITY].view;
 	case XGPU_VULKAN_FSR_RECONSTRUCTED_PREVIOUS_NEAREST_DEPTH: return images[IMAGE_RECONSTRUCTED_DEPTH].view;
 	case XGPU_VULKAN_FSR_DILATED_MOTION_VECTORS: return images[IMAGE_DILATED_MOTION_VECTORS].view;
 	case XGPU_VULKAN_FSR_DILATED_DEPTH: return images[IMAGE_DILATED_DEPTH].view;
@@ -881,6 +892,15 @@ void xgpu_vulkan_fsr_opaque(int window, struct xgpu_vulkan_image *color, const i
 	context->opaque_size[1] = rectangle[3] - rectangle[1];
 }
 
+void xgpu_vulkan_fsr_lighting_reactive(struct xgpu_vulkan_image *mask, const int32_t rectangle[4])
+{
+	if (!fsr.ready || !mask || !rectangle || rectangle[2] <= rectangle[0] || rectangle[3] <= rectangle[1])
+		return;
+	fsr.lighting_reactive.image = mask;
+	fsr.lighting_reactive.serial = xgpu_vulkan_serial();
+	memcpy(fsr.lighting_reactive.rectangle, rectangle, sizeof(fsr.lighting_reactive.rectangle));
+}
+
 static int upscale(int window, const struct xgpu_vulkan_fsr_frame *frame);
 
 int xgpu_vulkan_fsr_upscale(int window, const struct xgpu_vulkan_fsr_frame *frame)
@@ -948,7 +968,8 @@ static int upscale(int window, const struct xgpu_vulkan_fsr_frame *frame)
 	struct fsr_spd_constants spd;
 	struct fsr_reactive_constants reactive;
 	struct fsr_rcas_constants rcas;
-	struct xgpu_vulkan_image *read[3], *written[1];
+	struct xgpu_vulkan_image *read[4], *written[1], *lighting_reactive = NULL;
+	uint32_t read_count;
 	const struct xgpu_vulkan_image_description *source, *destination;
 	VkCommandBuffer commands;
 	VkImageBlit blit;
@@ -1030,11 +1051,26 @@ static int upscale(int window, const struct xgpu_vulkan_fsr_frame *frame)
 		return 0;
 	}
 	xgpu_vulkan_pass_owner("FSR");
+	if (fsr.lighting_reactive.image && fsr.lighting_reactive.serial == xgpu_vulkan_serial() &&
+		!memcmp(fsr.lighting_reactive.rectangle, frame->source, sizeof(frame->source)))
+	{
+		const struct xgpu_vulkan_image_description *lr_desc =
+			xgpu_vulkan_image_description(fsr.lighting_reactive.image);
+
+		if (lr_desc && lr_desc->width == source->width && lr_desc->height == source->height &&
+			xgpu_vulkan_image_view(fsr.lighting_reactive.image))
+			lighting_reactive = fsr.lighting_reactive.image;
+		fsr.lighting_reactive.image = NULL;
+		fsr.lighting_reactive.serial = 0;
+	}
 	read[0] = frame->color;
 	read[1] = frame->depth;
 	read[2] = frame->motion;
+	read_count = 3;
+	if (lighting_reactive)
+		read[read_count++] = lighting_reactive;
 	written[0] = frame->destination;
-	commands = xgpu_vulkan_outside_begin(read, 3, written, 1);
+	commands = xgpu_vulkan_outside_begin(read, read_count, written, 1);
 	if (!context->made || context->source_width != source->width || context->source_height != source->height ||
 		context->destination_width != ctx_dst_w || context->destination_height != ctx_dst_h ||
 		context->color_format != xgpu_vulkan_image_format(frame->color) ||
@@ -1087,6 +1123,18 @@ static int upscale(int window, const struct xgpu_vulkan_fsr_frame *frame)
 			else
 				made = 1;
 		}
+		if (ok && lighting_reactive &&
+			(!context->images[IMAGE_TC_MASK].image ||
+			context->images[IMAGE_TC_MASK].format != xgpu_vulkan_image_format(lighting_reactive)))
+		{
+			image_release(&context->images[IMAGE_TC_MASK]);
+			if (!image_make(commands, &context->images[IMAGE_TC_MASK],
+				xgpu_vulkan_image_format(lighting_reactive),
+				context->source_width, context->source_height, 1))
+				lighting_reactive = NULL;
+			else
+				made = 1;
+		}
 		if (!ok)
 		{
 			xgpu_vulkan_outside_end(commands);
@@ -1104,12 +1152,20 @@ static int upscale(int window, const struct xgpu_vulkan_fsr_frame *frame)
 		state.color = context->images[IMAGE_COLOR].view;
 		state.depth = context->images[IMAGE_DEPTH].view;
 		state.motion = context->images[IMAGE_MOTION].view;
+		if (lighting_reactive)
+		{
+			copy_to_corner(commands, xgpu_vulkan_image_handle(lighting_reactive), VK_IMAGE_ASPECT_COLOR_BIT,
+				frame->source, &context->images[IMAGE_TC_MASK]);
+			state.tc_mask = context->images[IMAGE_TC_MASK].view;
+		}
 	}
 	else
 	{
 		state.color = xgpu_vulkan_image_view(frame->color);
 		state.depth = xgpu_vulkan_image_view(frame->depth);
 		state.motion = xgpu_vulkan_image_view(frame->motion);
+		if (lighting_reactive)
+			state.tc_mask = xgpu_vulkan_image_view(lighting_reactive);
 	}
 	if (direct_output)
 	{

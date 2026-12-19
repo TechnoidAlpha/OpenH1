@@ -1153,6 +1153,7 @@ static boolean lobby_board_settings(struct widget_instance *widget, boolean *wid
 {
 	if (!global_network_game_server_get())
 		return campaign_fail();
+	host_setup_mark_from_lobby();
 	ui_play_audio_feedback_sound(SOUND_FORWARD);
 	return ui_widget_port_switch(widget, SERVER_SETUP_NAME, widget_deleted);
 }
@@ -2350,7 +2351,7 @@ static void lobby_utf8(wchar_t const *wide, char *text, short size)
 }
 
 /* the game this machine is in, as Discord's activity says it: "OpenH1 120
-Tick · Slayer on Blood Gulch", "OpenH1 120 Tick · Classic · Pro Doubles on
+Tick Â· Slayer on Blood Gulch", "OpenH1 120 Tick Â· Classic Â· Pro Doubles on
 Prisoner" for a Pro 2v2 Classic game (Legacy for a game of OpenCE's netcode; a
 game of this machine alone's without either), "Campaign on Halo"; whether
 this machine hosts it for the network, and whether it is under way, its

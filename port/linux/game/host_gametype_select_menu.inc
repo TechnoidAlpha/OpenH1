@@ -19,6 +19,9 @@ struct host_gt_search_row
 
 static struct
 {
+	/* opened from host_server_setup's GAMETYPE row: selecting a gametype
+	returns straight back to host_server_setup */
+	boolean picker;
 	short bank;
 	short first;
 	short chosen;
@@ -617,6 +620,7 @@ int pc_menu_host_gt_action(struct widget_instance *widget, struct event_record *
 			ui_play_audio_feedback_sound(SOUND_BACK);
 			return TRUE;
 		}
+		host_gt.picker = FALSE;
 		menu_tags_back(widget, event, &widget_deleted);
 		*deleted = widget_deleted;
 		return TRUE;
@@ -631,7 +635,15 @@ int pc_menu_host_gt_action(struct widget_instance *widget, struct event_record *
 		gametype_setup_end();
 		if (!ui_widget_port_gametype_choose(profile_index))
 			return campaign_fail();
-		menu_tags_open(widget, event, HOST_MAP_SERVER_SETUP_SCREEN, &widget_deleted);
+		if (host_gt.picker)
+		{
+			host_gt.picker = FALSE;
+			host_setup_picker_returned_gametype();
+			ui_play_audio_feedback_sound(SOUND_FORWARD);
+			menu_tags_back(widget, event, &widget_deleted);
+		}
+		else
+			menu_tags_open(widget, event, HOST_MAP_SERVER_SETUP_SCREEN, &widget_deleted);
 		*deleted = widget_deleted;
 		return TRUE;
 	}

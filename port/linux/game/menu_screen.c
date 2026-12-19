@@ -112,6 +112,7 @@ boolean pc_menu_browser_sort(char const *word);
 boolean pc_menu_browser_favorite(short row);
 boolean pc_menu_browser_select(struct widget_instance *widget, struct event_record *event, short row,
 	boolean *deleted);
+boolean pc_menu_browser_quick_host(struct widget_instance *widget, struct event_record *event, boolean *deleted);
 /* (menu_functions.c's coop_menu.inc: co-op's screens' bindings and
 actions, WHO CAN JOIN's choice kept, the co-op list's fix a host's, co-op's
 screen opened) */
@@ -767,7 +768,7 @@ struct screen_values
 static char const *const screen_binding_names[] =
 {
 	"campaign.level", "campaign.difficulty", "browser.title", "browser.counts", "browser.empty", "browser.searched",
-	"browser.host", "browser.tab", "browser.sort", "browser.sort.title", "browser.search.server", "browser.search.map",
+	"browser.host", "browser.more", "browser.tab", "browser.sort", "browser.sort.title", "browser.search.server", "browser.search.map",
 	"browser.search.any", "browser.panel.title", "browser.panel.where", "browser.panel.kind",
 	"browser.panel.kind.tone", "browser.panel.tick", "browser.panel.opence", "browser.panel.players",
 	"browser.panel.ping", "browser.panel.status", "browser.joinable", "browser.server", "browser.link",
@@ -811,7 +812,8 @@ static char const *const screen_binding_names[] =
 	"host_gt.count", "host_gt.search", "host_gt.searched", "host_gt.tab", "host_gt.has_custom", "host_gt.empty",
 	"host_gt.can_select", "host_gt.picture", "host_gt.panel.name", "host_gt.panel.meta", "host_gt.panel.rules",
 	"host_setup.detail", "host_setup.tab", "host_setup.network", "host_setup.coop", "host_setup.mp",
-	"host_setup.empty", "host_setup.panel.title", "host_setup.panel.meta", "host_setup.panel.help",
+	"host_setup.empty", "host_setup.accept", "host_setup.panel.picture", "host_setup.panel.gametype",
+	"host_setup.panel.title", "host_setup.panel.meta", "host_setup.panel.help",
 	"host_ctrl.title", "host_ctrl.detail", "host_ctrl.tab", "host_ctrl.has_bots", "host_ctrl.empty",
 	"host_ctrl.panel.title", "host_ctrl.panel.where", "host_ctrl.panel.status",
 	"host_ctrl.act0", "host_ctrl.act0.label", "host_ctrl.act1", "host_ctrl.act1.label",
@@ -3504,8 +3506,9 @@ static boolean screen_call_browser(struct widget_instance *widget, struct event_
 	*deleted = FALSE;
 	if (!strcmp(name, "browser host"))
 	{
-		return screen_action_run(widget, event, pc_menu_browser_visit_kind() == 2 ? "open host coop" : "open host",
-			deleted);
+		if (pc_menu_browser_visit_kind() == 2)
+			return screen_action_run(widget, event, "open host coop", deleted);
+		return pc_menu_browser_quick_host(widget, event, deleted);
 	}
 	if (!strncmp(name, "browser tab ", 12))
 		return pc_menu_browser_tab(name + 12);

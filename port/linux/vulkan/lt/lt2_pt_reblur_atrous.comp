@@ -581,8 +581,13 @@ void main()
             float max_depth_jump = max(0.25 * depth, 0.5);
             float inv_rough_sigma_ln2 = REBLUR_LOG2E / max(0.06 + 0.18 * float(roughness), 0.03);
 
-            float phi_d = mix(4.8, 2.8, clamp((len_d - 1.0) * (1.0 / 10.0), 0.0, 1.0));
-            float rel_d_hi = 0.22 * y_p_d + 0.0015;
+            // Only widen luminance edge-stopping on short-history pixels that actually have
+            // high relative spatial noise; clean moving-shadow transitions (low var_d_sqrt / y_p_d)
+            // keep tight edge-stopping so A-Trous never smears sunlit sand across moving shadows.
+            float noise_frac_d = smoothstep(0.06, 0.25, var_d_sqrt / max(y_p_d, 0.05));
+            float phi_low_d = mix(2.8, 4.8, noise_frac_d);
+            float phi_d = mix(phi_low_d, 2.8, clamp((len_d - 1.0) * (1.0 / 10.0), 0.0, 1.0));
+            float rel_d_hi = mix(0.14, 0.22, noise_frac_d) * y_p_d + 0.0015;
             float rel_d_lo = 0.06 * y_p_d + 0.0015;
             float std_d_base = max(var_d_sqrt, rel_d_hi);
             float inv_phi_d_base = -REBLUR_LOG2E / (phi_d * std_d_base + 1.0e-4);

@@ -50,16 +50,18 @@ vulkan: pt_stats: b1=412100 (sky=0 0.0% sharc=210500 51.1% gsharc=12100 2.9% bac
 """
 
 SAMPLE_STRIX_HALO_C40_LOG = """\
-vulkan: kernel times: frames 60 to 89 (30 timed), timed 13.100 ms a frame, span 13.500 ms, between submissions 0.210 ms, measured 13.310 ms (98.4% timed), 36.0 timestamps a frame
-vulkan: kernel time: 3.390 ms, 1.0 a frame, LT2 lt2_pt_wf_di_fused_decoupled.comp@36
+vulkan: kernel times: frames 60 to 89 (30 timed), timed 11.780 ms a frame, span 12.100 ms, between submissions 0.210 ms, measured 11.990 ms (98.2% timed), 36.0 timestamps a frame
+vulkan: kernel time: 3.240 ms, 1.0 a frame, LT2 lt2_pt_wf_di_fused_decoupled.comp@36
+vulkan: kernel time: 0.970 ms, 1.0 a frame, LT2 lt2_pt_wf_half_resolve.comp
 vulkan: kernel time: 0.880 ms, 1.0 a frame, LT2 lt2_visbuf_shade
 vulkan: kernel time: 0.620 ms, 1.0 a frame, LT2 lt2_pt_volume.comp
 vulkan: kernel time: 0.450 ms, 1.0 a frame, LT2 lt2_reflect_water_shade_bsp.comp
 """
 
 
-def test_baselines_json_has_wave34_seeds():
+def test_baselines_json_has_wave35_seeds():
     data = gate.load_baselines(gate.DEFAULT_BASELINES)
+    assert "Wave 35" in data["seeded_from"]
     assert data["thresholds"]["max_pct"] == 3.0
     assert data["thresholds"]["max_ms"] == 0.25
 
@@ -68,16 +70,20 @@ def test_baselines_json_has_wave34_seeds():
     assert h5900["width"] == 3840 and h5900["height"] == 2160
     assert h5900["profiles"]["4k_050"]["maps"]["c40"]["frame_ms"] == 7.71
     assert h5900["profiles"]["4k_050"]["maps"]["b30"]["frame_ms"] == 8.89
-    assert h5900["profiles"]["4k_058"]["maps"]["c40"]["frame_ms"] == 9.99
-    assert h5900["profiles"]["4k_058"]["maps"]["b30"]["frame_ms"] == 10.40
+    assert h5900["profiles"]["4k_058"]["maps"]["c40"]["frame_ms"] == 9.80
+    assert h5900["profiles"]["4k_058"]["maps"]["b30"]["frame_ms"] == 8.20
     assert h5900["profiles"]["4k_058"]["maps"]["c40"]["max_anyhit"] == 0
     assert h5900["profiles"]["4k_058"]["maps"]["b30"]["max_anyhit"] == 30000
+    assert h5900["profiles"]["4k_058"]["maps"]["c40"]["scene"] == "c40_hall"
+    assert h5900["profiles"]["4k_058"]["maps"]["b30"]["scene"] == "b30_beach"
 
     hom = data["hosts"]["omarchy"]
     assert hom["require_omm"] is False
     assert hom["width"] == 1920 and hom["height"] == 1080
-    assert hom["profiles"]["1080p_100"]["maps"]["b30"]["frame_ms"] == 11.72
-    assert hom["profiles"]["1080p_100"]["maps"]["c40"]["frame_ms"] == 13.26
+    assert hom["profiles"]["1080p_100"]["maps"]["c40"]["frame_ms"] == 11.84
+    assert hom["profiles"]["1080p_100"]["maps"]["b30"]["frame_ms"] == 9.94
+    assert hom["profiles"]["1080p_100"]["maps"]["c40"]["scene"] == "c40_hall"
+    assert hom["profiles"]["1080p_100"]["maps"]["b30"]["scene"] == "b30_beach"
 
 
 def test_parse_rtx4090_host_log_metrics_and_kernels():
@@ -99,15 +105,16 @@ def test_parse_rtx4090_host_log_metrics_and_kernels():
 
 def test_parse_strix_halo_host_log_fused_di():
     parsed = gate.parse_host_log(SAMPLE_STRIX_HALO_C40_LOG, from_frame=60)
-    assert abs(parsed.frame_ms - 13.10) < 1e-6
-    assert abs(parsed.tracked_kernels["lt2_pt_wf_di_*"] - 3.39) < 1e-6
+    assert abs(parsed.frame_ms - 11.78) < 1e-6
+    assert abs(parsed.tracked_kernels["lt2_pt_wf_di_*"] - 3.24) < 1e-6
+    assert abs(parsed.tracked_kernels["lt2_pt_wf_half_resolve.comp"] - 0.97) < 1e-6
     assert parsed.ser_active is False
     res = gate.evaluate_run(
         parsed,
         host="omarchy",
         profile="1080p_100",
         map_name="c40",
-        baseline_ms=13.26,
+        baseline_ms=11.84,
         require_omm=False,
         max_anyhit=None,
     )
@@ -117,13 +124,13 @@ def test_parse_strix_halo_host_log_fused_di():
 def test_threshold_pass_and_fail_pct_and_abs_ms():
     parsed = gate.parse_host_log(SAMPLE_4090_C40_LOG, from_frame=60)
 
-    # Slight improvement passes
+    # Within +3% and +0.25 ms passes (9.97 vs 9.80 = +0.17 ms / +1.73%)
     ok = gate.evaluate_run(
         parsed,
         host="5900x",
         profile="4k_058",
         map_name="c40",
-        baseline_ms=9.99,
+        baseline_ms=9.80,
         require_omm=True,
         max_anyhit=0,
     )
@@ -146,9 +153,9 @@ def test_threshold_pass_and_fail_pct_and_abs_ms():
     assert fail_pct.passed is False
     assert any("frame regression" in f for f in fail_pct.failures)
 
-    # +0.29 ms regression (> +0.25 ms even though +2.19% < 3%) must fail
+    # +0.29 ms regression (> +0.25 ms even though +2.45% < 3%) must fail
     parsed_abs = gate.parse_host_log(
-        SAMPLE_STRIX_HALO_C40_LOG.replace("timed 13.100 ms", "timed 13.550 ms"),
+        SAMPLE_STRIX_HALO_C40_LOG.replace("timed 11.780 ms", "timed 12.130 ms"),
         from_frame=60,
     )
     fail_abs = gate.evaluate_run(
@@ -156,7 +163,7 @@ def test_threshold_pass_and_fail_pct_and_abs_ms():
         host="omarchy",
         profile="1080p_100",
         map_name="c40",
-        baseline_ms=13.26,
+        baseline_ms=11.84,
         require_omm=False,
         max_anyhit=None,
     )
@@ -222,21 +229,63 @@ def test_anyhit_invariants_c40_and_b30():
 
 
 def test_safety_rules_save_root_env_and_pgrep():
-    cmd = gate.build_remote_shell_command(
-        binary="$HOME/Applications/OpenH1/bin/openh1",
+    cmd_c40 = gate.build_remote_shell_command(
+        binary="$HOME/goat-rig/builds/pt-beta2/build/linux_x86_64/halo",
         width=3840,
         height=2160,
         render_scale=0.58,
         map_name="c40",
         profile="4k_058",
-        frames=180,
+        frames=90,
+        host="5900x",
     )
-    assert "$HOME/.cache/openh1-perf-gate/4k_058_c40" in cmd
-    assert "/tmp" not in cmd
-    assert "HALO_DEMO_RECORD=false" in cmd
-    assert "HALO_MAP_CACHE_MEGABYTES=0" in cmd
-    assert "SDL_VIDEO_DRIVER=offscreen" in cmd
-    assert "HALO_RENDER_SCALE=0.58" in cmd
+    assert "$HOME/.cache/openh1-perf-gate/4k_058_c40" in cmd_c40
+    assert "/tmp" not in cmd_c40
+    # Must NOT pass invalid CLI flags (--map / --frames) to halo
+    assert "--map" not in cmd_c40
+    assert "--frames" not in cmd_c40
+    # Must mirror exact pt_rig_bench.py headless launch contract
+    assert "HALO_NETWORK_TEST='campaign:levels\\c40\\c40'" in cmd_c40
+    assert "HALO_NETWORK_TEST_START=2" in cmd_c40
+    assert "switch_bsp 2" in cmd_c40
+    assert '363.484 -679.128 75.103 94.0 21.4 -0.0 70.0' in cmd_c40
+    assert "HALO_SKIP_CINEMATICS=1" in cmd_c40
+    assert "HALO_WINDOW_SIZE=3840x2160" in cmd_c40
+    assert "HALO_RENDER_SCALE=0.58" in cmd_c40
+    assert "HALO_TEMPORAL_AA=dlss" in cmd_c40
+    assert "HALO_DATA_ROOT=" in cmd_c40
+    assert "HALO_SAVE_ROOT=" in cmd_c40
+    assert "HALO_SCREENSHOT_AT=3.5,quit" in cmd_c40
+    assert "HALO_EXIT_AFTER=" in cmd_c40
+    assert "HALO_DEMO_RECORD=false" in cmd_c40
+    assert "HALO_MAP_CACHE_MEGABYTES=0" in cmd_c40
+    assert "SDL_VIDEO_DRIVER=offscreen" in cmd_c40
+
+    # Verify b30_beach on omarchy uses 30 Hz Pelican warmup + canonical beach pose + SMAA at 1.00
+    cmd_b30 = gate.build_remote_shell_command(
+        binary="$HOME/goat-rig/builds/pt-beta2/build/linux_x86_64/halo",
+        width=1920,
+        height=1080,
+        render_scale=1.00,
+        map_name="b30",
+        profile="1080p_100",
+        frames=90,
+        host="omarchy",
+    )
+    assert "HALO_NETWORK_TEST='campaign:levels\\b30\\b30'" in cmd_b30
+    assert "HALO_WINDOW_SIZE=1920x1080" in cmd_b30
+    assert "HALO_RENDER_SCALE=1.00" in cmd_b30
+    assert "HALO_TEMPORAL_AA=off" in cmd_b30
+    assert "HALO_ANTI_ALIASING=smaa" in cmd_b30
+    assert "-63.105 23.100 2.018 265.2 -14.1 0.0 70.0" in cmd_b30
+    assert "HALO_SCREENSHOT_AT=8.5,quit" in cmd_b30
+    assert "HALO_DEMO_RECORD=false" in cmd_b30
+    assert "HALO_MAP_CACHE_MEGABYTES=0" in cmd_b30
+    assert "/tmp" not in cmd_b30
+
+    # Fish-safe wrapper encodes cleanly for bash -lc
+    wrapped = gate.wrap_remote_bash_command(cmd_c40)
+    assert wrapped.startswith("bash -lc 'echo ") and wrapped.endswith(" | base64 -d | bash'")
 
     def fake_pgrep_busy(argv, **kwargs):
         assert argv == ["ssh", "5900x.fabric", "pgrep", "-x", "openh1"]
@@ -321,7 +370,7 @@ def test_cli_parse_log_exit_codes_and_update_baseline():
 
 def main() -> int:
     tests = [
-        test_baselines_json_has_wave34_seeds,
+        test_baselines_json_has_wave35_seeds,
         test_parse_rtx4090_host_log_metrics_and_kernels,
         test_parse_strix_halo_host_log_fused_di,
         test_threshold_pass_and_fail_pct_and_abs_ms,

@@ -770,19 +770,24 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
     if (s.sc_fam == PT_MAT_SCENERY_FAMILY_COV_SCENERY)
     {
         vec3 grad_u, grad_v;
+        float cov_bevel;
         if (s.has_derivs)
         {
             cov_tangent_grads(s.face_n, s.dpx, s.dpy, s.dux, s.duy, grad_u, grad_v);
+            cov_bevel = cov_edge_bevel(s.dpx, s.dpy, s.dnx, s.dny, s.face_n, s.flat_n);
         }
         else
         {
             grad_u = s.tbn_t;
             grad_v = s.tbn_b;
+            cov_bevel = cov_edge_bevel(vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0), s.shaded_n, s.face_n);
         }
-        vec3 obj_p = s.has_local ? cov_world_to_local(s.to_world, s.world_pos) : s.world_pos;
-        cov_scenery_pbr_eval(s.quality, s.sc_prof, s.world_pos, obj_p, s.has_local,
+        vec3 obj_p = s.has_local_geo
+            ? s.local_pos
+            : (s.has_local ? cov_world_to_local(s.to_world, s.world_pos) : s.world_pos);
+        cov_scenery_pbr_eval_ex(s.quality, s.sc_prof, s.world_pos, obj_p, s.has_local || s.has_local_geo,
             s.uv, s.dux, s.duy, s.raw_diffuse, s.emission,
-            s.face_n, s.shaded_n, s.eye_pos, grad_u, grad_v, s.px,
+            s.face_n, s.shaded_n, s.eye_pos, grad_u, grad_v, s.px, cov_bevel,
             o.diffuse, o.emission, o.normal, o.roughness, o.f0, o.f90);
         return true;
     }
