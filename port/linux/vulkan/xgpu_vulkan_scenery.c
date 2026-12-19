@@ -1741,6 +1741,15 @@ void xgpu_vulkan_scenery_scene_begin(const uint32_t *hit_words, uint32_t hit_wor
 		scenery_bsp_free();
 }
 
+void xgpu_vulkan_scenery_adopt_subdivided_bsp(uint32_t bsp_mesh_id, uint32_t new_tri_count, uint32_t mat_gen)
+{
+	if (!bsp_mesh_id || !new_tri_count)
+		return;
+	if (bsp_mesh_id == scenery.bsp_mesh_id && mat_gen == scenery.mat_gen &&
+		new_tri_count >= scenery.bsp_tri_count)
+		scenery.bsp_tri_count = new_tri_count;
+}
+
 static int scenery_mesh_is_rock(const uint32_t *hit_words, uint32_t hit_words_count,
 	uint32_t hit_mesh_base, uint32_t mesh_id, uint32_t tri_count)
 {

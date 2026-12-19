@@ -3087,6 +3087,92 @@ static int chief_transfer_charts_5d(
 
 /* ---------- build shell for one tier (using generic rt_mesh_selective_refine & rt_mesh_pose_guard) ---------- */
 
+#include "chief_knee.inc"
+
+/* Original welded bind coordinates in WU * 1000, before shell displacement.
+ * Search a full 0.1 mm ball, including points across quantization boundaries. */
+static int chief_knee_key(int tier, const double *p)
+{
+	const struct chief_knee_delta *data = chief_knees[tier].data;
+	const double radius = 0.1 / 3.048;
+	const double scale = 10000.0;
+	uint32_t lo = 0, hi = chief_knees[tier].count;
+	int match = -1;
+	if (!(p[0] >= data[0].x / scale - radius && p[0] <= data[hi-1].x / scale + radius))
+		return -1;
+	while (lo < hi)
+	{
+		uint32_t mid = lo + (hi - lo) / 2;
+		if (data[mid].x / scale < p[0] - radius) lo = mid + 1;
+		else hi = mid;
+	}
+	for (uint32_t k = lo; k < chief_knees[tier].count; ++k)
+	{
+		double dx = data[k].x / scale - p[0];
+		double dy = data[k].y / scale - p[1];
+		double dz = data[k].z / scale - p[2];
+		if (dx > radius) break;
+		if (dx*dx + dy*dy + dz*dz <= radius*radius)
+		{
+			if (match >= 0) return -2;
+			match = (int)k;
+		}
+	}
+	return match;
+}
+
+/* Validate all keys and seam copies before committing any weights. */
+static int chief_fit_knee(int tier, struct rt_refine_vert_d *verts, uint32_t count,
+	const double *pos, const uint32_t *ix, uint32_t npos)
+{
+	uint32_t hits = 0, copies = 0;
+	uint8_t seen[CHIEF_KNEE_MAX_KEYS] = {0};
+	if (tier < 0 || tier > 2) return 0;
+	const struct chief_knee_delta *data = chief_knees[tier].data;
+	int *keys = (int *)malloc((size_t)npos * sizeof(*keys));
+	if (!keys) return 0;
+	for (uint32_t i = 0; i < npos; ++i)
+	{
+		int k = chief_knee_key(tier, pos + 3u*i);
+		if (k == -2 || (k >= 0 && seen[k])) goto reject;
+		keys[i] = k;
+		if (k >= 0)
+		{
+			seen[k] = 1;
+			++hits;
+		}
+	}
+	if (hits != chief_knees[tier].count) goto reject;
+	for (uint32_t i = 0; i < count; ++i)
+	{
+		int k = keys[ix[i]];
+		if (k < 0) continue;
+		int16_t thigh = data[k].thigh;
+		double w = rtm_vert_bone_weight(&verts[i], thigh);
+		double calf = rtm_vert_bone_weight(&verts[i], thigh + 3);
+		/* Endpoints may be rigid. Canonicalization may reverse the pair. */
+		if (!(fabs(w + calf - 1.0) <= 1e-7 &&
+		      fabs(w * 65535.0 - data[k].initial) <= 2.0)) goto reject;
+	}
+	for (uint32_t i = 0; i < count; ++i)
+	{
+		int k = keys[ix[i]];
+		if (k < 0) continue;
+		++copies;
+		struct rt_refine_vert_d *v = &verts[i];
+		int16_t thigh = data[k].thigh;
+		double w = rtm_vert_bone_weight(v, thigh) + data[k].delta / 65535.0;
+		w = w < 0.0 ? 0.0 : (w > 1.0 ? 1.0 : w);
+		rtm_skin_canonicalize(thigh, w, thigh + 3, 1.0 - w, &v->n0, &v->w0, &v->n1, &v->w1);
+	}
+	fprintf(stderr, "rt_refine: chief_r15 tier=%d knee=matched keys=%u copies=%u\n", tier, hits, copies);
+	free(keys);
+	return 1;
+reject:
+	free(keys);
+	return 0;
+}
+
 static int chief_build_shell(
 	const struct chief_build_ctx *ctx,
 	const struct rt_chief_source *src,
@@ -3581,6 +3667,9 @@ static int chief_build_shell(
 		verts[i].t[0] = tv[0]; verts[i].t[1] = tv[1]; verts[i].t[2] = tv[2];
 		verts[i].b[0] = bv[0]; verts[i].b[1] = bv[1]; verts[i].b[2] = bv[2];
 	}
+
+	if (tier < 3 && !chief_fit_knee(tier, verts, vcount, pos, ix, npos))
+		fprintf(stderr, "rt_refine: chief_r15 tier=%d knee=unmatched retained_base_weights=1\n", tier);
 
 	/* Compute study face IDs (tags + 30; helmet head faces above z=601 -> 0) */
 	for (uint32_t fi = 0; fi < tcount; fi++)

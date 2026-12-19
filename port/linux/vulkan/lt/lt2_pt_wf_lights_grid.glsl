@@ -26,6 +26,27 @@ vec4 wf_lamp_vec4(uint at)
     return vec4(wf_lamp_float(at), wf_lamp_float(at + 1u), wf_lamp_float(at + 2u), wf_lamp_float(at + 3u));
 }
 
+bool wf_hot_lamps_ready()
+{
+    return lt2_buffers[LT2_BUFFER_HOT_LAMPS].words[1u] == LT2_HOT_LAMP_MAGIC;
+}
+
+uvec4 wf_hot_lamp_uvec4(uint at)
+{
+    return uvec4(
+        lt2_buffers[LT2_BUFFER_HOT_LAMPS].words[at + 0u],
+        lt2_buffers[LT2_BUFFER_HOT_LAMPS].words[at + 1u],
+        lt2_buffers[LT2_BUFFER_HOT_LAMPS].words[at + 2u],
+        lt2_buffers[LT2_BUFFER_HOT_LAMPS].words[at + 3u]);
+}
+
+uint wf_hot_lamp_kind(uint k)
+{
+    if (wf_hot_lamps_ready())
+        return lt2_buffers[LT2_BUFFER_HOT_LAMPS].words[LT2_HOT_LAMP_HEADER_WORDS + (k << 3u) + 3u];
+    return wf_lamp_word(LT2_BAKE_LAMPS_AT + (k << 4u) + 3u);
+}
+
 uint wf_near_at(uint count)
 {
     return LT2_BAKE_LAMPS_AT + count * 18u;

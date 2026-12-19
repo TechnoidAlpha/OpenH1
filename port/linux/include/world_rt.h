@@ -599,6 +599,8 @@ change colour (stage 2's c0), D3DCOLOR words quantized as uploaded (FALSE:
 not a shader a model's draw evaluates, or no such object) */
 long world_rt_source_definition_shaders(long definition, long *shaders, long maximum);
 int world_rt_source_model_colours(long id, long shader, double game_time, unsigned int *si, unsigned int *cc);
+int world_rt_source_model_colours_with_shading(long id, long shader, double game_time,
+	struct world_rt_source_shading const *shading, unsigned int *si, unsigned int *cc);
 /* the frame's instances' colours (halo_world_rt_instance_colours; as
 xgpu_stream.h's XGPU_WORLD_AO_MESH_INSTANCE_COLOURS): a word pair per
 instance, in the instances' order (its entries' first word past the pairs,
@@ -693,6 +695,7 @@ enum
 	WORLD_RT_BLAST_WRAITH = 3u,
 	WORLD_RT_BLAST_NEEDLER = 4u,
 	WORLD_RT_BLAST_VEHICLE = 5u,
+	WORLD_RT_BLAST_FRAG = 6u,
 };
 struct world_rt_blast
 {

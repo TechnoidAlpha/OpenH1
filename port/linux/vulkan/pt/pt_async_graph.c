@@ -91,6 +91,7 @@ int pt_async_graph_buffer_slot_concurrent(int slot)
 	case PT_BUF_REGIR_CELL_PVS:
 	case PT_BUF_REGIR_VIS_PREV:
 	case LT2_BUFFER_PBR_MATERIALS:
+	case LT2_BUFFER_HOT_LAMPS:
 		return 1;
 	default:
 		return 0;

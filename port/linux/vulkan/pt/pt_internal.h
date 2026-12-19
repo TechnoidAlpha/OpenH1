@@ -322,7 +322,11 @@ struct lt2_pt_state
 	uint32_t di_width, di_height;
 	int di_scale;
 	struct xgpu_vulkan_buffer *wf_counts, *wf_pixel_map, *wf_rays, *wf_ray_order, *wf_hits, *wf_model_meta,
-		*wf_results, *sharc, *lamp_grid, *regir, *regir_cell_pvs, *regir_vis[2];
+		*wf_results, *sharc, *lamp_grid, *regir, *regir_cell_pvs, *regir_vis[2], *hot_lamps;
+	const struct xgpu_vulkan_buffer *hot_lamps_src;
+	int hot_lamps_valid;
+	uint32_t hot_lamps_cap, hot_lamps_count;
+	uint64_t hot_lamps_generation;
 	struct xgpu_vulkan_buffer *vis_rb[4];
 	uint64_t vis_rb_serial[4];
 	int vis_rb_probed[4];

@@ -270,8 +270,13 @@ int xgpu_vulkan_pt_on(void)
 			xgpu_vulkan_lt2_buffer_free(lt2_pt.regir_cell_pvs);
 			xgpu_vulkan_lt2_buffer_free(lt2_pt.regir_vis[0]);
 			xgpu_vulkan_lt2_buffer_free(lt2_pt.regir_vis[1]);
+			xgpu_vulkan_lt2_buffer_free(lt2_pt.hot_lamps);
 			lt2_pt.wf_counts = lt2_pt.wf_pixel_map = lt2_pt.wf_rays = lt2_pt.wf_ray_order = lt2_pt.wf_hits = lt2_pt.wf_model_meta =
-				lt2_pt.wf_results = lt2_pt.sharc = lt2_pt.lamp_grid = lt2_pt.regir = lt2_pt.regir_cell_pvs = NULL;
+				lt2_pt.wf_results = lt2_pt.sharc = lt2_pt.lamp_grid = lt2_pt.regir = lt2_pt.regir_cell_pvs = lt2_pt.hot_lamps = NULL;
+			lt2_pt.hot_lamps_src = NULL;
+			lt2_pt.hot_lamps_valid = 0;
+			lt2_pt.hot_lamps_cap = lt2_pt.hot_lamps_count = 0;
+			lt2_pt.hot_lamps_generation = 0;
 			lt2_pt.regir_vis[0] = lt2_pt.regir_vis[1] = lt2_pt.regir_async_vis_buf = NULL;
 			lt2_pt.regir_vis_parity = lt2_pt.regir_vis_valid = lt2_pt.regir_vis_window_frames = lt2_pt.regir_pvs_valid = 0;
 			lt2_pt.regir_async_has_pvs = 0;

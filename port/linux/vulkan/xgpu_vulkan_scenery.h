@@ -231,6 +231,11 @@ uint32_t xgpu_vulkan_scenery_get_rocks(struct xgpu_scenery_rock_footprint *out, 
 void xgpu_vulkan_scenery_scene_begin(const uint32_t *hit_words, uint32_t hit_words_count,
 	uint32_t hit_mesh_base, uint32_t bsp_mesh_id, uint32_t bsp_tri_count, uint32_t mat_gen);
 
+/* Adopt a BSP's post-subdivision triangle count without invalidating the pristine-ground
+ * rock contact grid and solved rock plane cache (terrain subdivision suppresses displacement
+ * under grounded rocks, so re-scanning 10x more subdivided triangles is redundant). */
+void xgpu_vulkan_scenery_adopt_subdivided_bsp(uint32_t bsp_mesh_id, uint32_t new_tri_count, uint32_t mat_gen);
+
 /* Evaluate/cache ground-contact plane for one rigid non-skinned instance during RT scene build. */
 void xgpu_vulkan_scenery_instance(const uint32_t *hit_words, uint32_t hit_words_count,
 	uint32_t hit_mesh_base, uint32_t object_key, uint32_t mesh_id, uint32_t mesh_tri_count,

@@ -232,6 +232,17 @@ int xgpu_vulkan_terrain_clutter_pvs_visible(const float eye[3]);
 /* Reset cached pristine BSP, displaced groups, and clutter metadata on map/mesh release. */
 void xgpu_vulkan_terrain_reset(void);
 
+/* Lightweight BSP-switch reset within the same map: stashes the outgoing subdivided BSP's
+ * ground grid & shader groups into the per-BSP cache and preserves map-wide decoded base
+ * textures and static clutter prototypes so returning to a visited BSP takes 0 ms with zero
+ * double-subdivision or HitTable leaks. */
+void xgpu_vulkan_terrain_bsp_switch(void);
+
+/* If bsp_id was already subdivided in this map (matching corners_at and mat_gen), restore its
+ * cached ground spatial grid and shader groups in O(1) and return 1 (writing *out_biome). */
+int xgpu_vulkan_terrain_try_restore_bsp(uint32_t bsp_id, uint32_t corners_at, uint32_t mat_gen,
+	uint32_t *out_biome);
+
 /* Pristine BSP snapshot & change tracking (called by xgpu_vulkan_rt.c) */
 void xgpu_vulkan_terrain_capture_bsp(uint32_t bsp_id, uint32_t orig_corners_at, uint32_t orig_tri_count,
 	const uint32_t *hit_words, uint32_t hit_used, uint32_t hit_mesh_base, uint32_t clusters_at);
@@ -344,6 +355,7 @@ struct xgpu_terrain_clutter_mode2_params
 };
 
 int xgpu_vulkan_terrain_clutter_draw_mode2(const struct xgpu_terrain_clutter_mode2_params *params);
+void xgpu_vulkan_terrain_clutter_prepare(int primary_mode);
 void xgpu_vulkan_terrain_clutter_mode2_shutdown(void);
 
 /* Fill reserved clutter material entries (4080..4083) for RT HIT_MATERIALS, HIT_EVALS, and PT_MAT buffer. */

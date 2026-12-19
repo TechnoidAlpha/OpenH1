@@ -1082,6 +1082,9 @@ void xgpu_vulkan_lt2_primary_prepare(void)
 		if (depth_fmt != VK_FORMAT_UNDEFINED && prim_ensure_visbuf_pipelines(depth_fmt))
 			xgpu_vulkan_preparation_serve();
 	}
+	/* Pre-warm GPU clutter scatter/cull/draw pipelines during map load so the first outdoor
+	 * BSP transition never stalls the render thread inside the driver shader compiler. */
+	xgpu_vulkan_terrain_clutter_prepare(mode);
 }
 
 void xgpu_vulkan_lt2_primary_shutdown(void)

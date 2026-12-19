@@ -1258,7 +1258,8 @@ _Static_assert(sizeof(struct world_rt_blast) == sizeof(struct xgpu_world_rt_blas
 	WORLD_RT_BLAST_FUEL_ROD == XGPU_WORLD_RT_BLAST_FUEL_ROD &&
 	WORLD_RT_BLAST_WRAITH == XGPU_WORLD_RT_BLAST_WRAITH &&
 	WORLD_RT_BLAST_NEEDLER == XGPU_WORLD_RT_BLAST_NEEDLER &&
-	WORLD_RT_BLAST_VEHICLE == XGPU_WORLD_RT_BLAST_VEHICLE,
+	WORLD_RT_BLAST_VEHICLE == XGPU_WORLD_RT_BLAST_VEHICLE &&
+	WORLD_RT_BLAST_FRAG == XGPU_WORLD_RT_BLAST_FRAG,
 	"the renderer's volumetric blasts");
 
 extern void xgpu_backend_world_rt_blasts(const void *blasts, unsigned int count);

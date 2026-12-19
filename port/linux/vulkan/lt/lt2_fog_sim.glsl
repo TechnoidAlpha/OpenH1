@@ -222,15 +222,33 @@ float lt2_fog_sim_eval_sigma(FogSimMeta m, vec3 p, float sigma_base, out float o
     bool in_xy = all(greaterThanEqual(uvw.xy, vec2(0.0))) && all(lessThanEqual(uvw.xy, vec2(1.0)));
     bool in_z = uvw.z >= 0.0 && uvw.z <= 1.0;
 
-    // Undulating wispy vapor top surface (eliminates the flat 2001 cutoff plane)
-    vec2 top_uv = p.xy * 0.32 + vec2(m.sim_time * 0.07, -m.sim_time * 0.05);
-    float top_wave = fog_sim_noise3(vec3(top_uv, m.sim_time * 0.04)) * 0.65 +
-        fog_sim_noise3(vec3(top_uv * 2.3 + vec2(7.1, 13.4), m.sim_time * 0.06)) * 0.35;
-    float top_offset = (top_wave - 0.38) * clamp(0.32 * depth, 0.12, 0.55);
-    float h_eff = h + top_offset; // > 0 below undulating wispy crest
-
-    // Smooth C2 vertical density profile inside the resting fog slab
-    float rest_profile = fog_sim_c2_step(-0.08 * depth, 0.55 * depth, h_eff);
+    // Exact wave-envelope bounds: top_wave in [0, 1] -> top_offset in [-0.38*top_amp, +0.62*top_amp].
+    // Skip both 3D noise evaluations when deep below the crest (rest_profile == 1, edge_zone == 0)
+    // or strictly above the crest outside the 3D fluid sim box (rho_fluid == 0).
+    float top_amp = clamp(0.32 * depth, 0.12, 0.55);
+    if (!(in_xy && in_z) && h <= -0.08 * depth - 0.62 * top_amp)
+    {
+        out_rho_fluid = 0.0;
+        return 0.0;
+    }
+    float h_eff = h;
+    float rest_profile;
+    if (h >= 0.65 * depth + 0.38 * top_amp)
+    {
+        h_eff = 0.65 * depth;
+        rest_profile = 1.0;
+    }
+    else
+    {
+        // Undulating wispy vapor top surface (eliminates the flat 2001 cutoff plane)
+        vec2 top_uv = p.xy * 0.32 + vec2(m.sim_time * 0.07, -m.sim_time * 0.05);
+        float top_wave = fog_sim_noise3(vec3(top_uv, m.sim_time * 0.04)) * 0.65 +
+            fog_sim_noise3(vec3(top_uv * 2.3 + vec2(7.1, 13.4), m.sim_time * 0.06)) * 0.35;
+        float top_offset = (top_wave - 0.38) * top_amp;
+        h_eff = h + top_offset; // > 0 below undulating wispy crest
+        // Smooth C2 vertical density profile inside the resting fog slab
+        rest_profile = fog_sim_c2_step(-0.08 * depth, 0.55 * depth, h_eff);
+    }
     float bottom_hold = 1.0;
 
     vec3 vel = vec3(0.0);

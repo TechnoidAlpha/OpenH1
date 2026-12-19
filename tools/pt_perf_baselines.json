@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "seeded_from": "Wave 34 verified dual-GPU silicon numbers",
+  "thresholds": {
+    "max_pct": 3.0,
+    "max_ms": 0.25
+  },
+  "hosts": {
+    "5900x": {
+      "ssh_host": "5900x.fabric",
+      "gpu": "NVIDIA GeForce RTX 4090",
+      "width": 3840,
+      "height": 2160,
+      "require_omm": true,
+      "profiles": {
+        "4k_050": {
+          "render_scale": 0.50,
+          "maps": {
+            "c40": {
+              "frame_ms": 7.71,
+              "max_anyhit": 0,
+              "kernels_ms": {}
+            },
+            "b30": {
+              "frame_ms": 8.89,
+              "max_anyhit": 30000,
+              "kernels_ms": {}
+            }
+          }
+        },
+        "4k_058": {
+          "render_scale": 0.58,
+          "maps": {
+            "c40": {
+              "frame_ms": 9.99,
+              "max_anyhit": 0,
+              "kernels_ms": {}
+            },
+            "b30": {
+              "frame_ms": 10.40,
+              "max_anyhit": 30000,
+              "kernels_ms": {}
+            }
+          }
+        }
+      }
+    },
+    "omarchy": {
+      "ssh_host": "omarchy.fabric",
+      "gpu": "AMD Radeon 8060S (Strix Halo)",
+      "width": 1920,
+      "height": 1080,
+      "require_omm": false,
+      "profiles": {
+        "1080p_100": {
+          "render_scale": 1.00,
+          "maps": {
+            "b30": {
+              "frame_ms": 11.72,
+              "max_anyhit": null,
+              "kernels_ms": {}
+            },
+            "c40": {
+              "frame_ms": 13.26,
+              "max_anyhit": null,
+              "kernels_ms": {}
+            }
+          }
+        }
+      }
+    }
+  }
+}

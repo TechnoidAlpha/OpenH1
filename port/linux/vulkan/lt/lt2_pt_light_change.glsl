@@ -78,11 +78,13 @@ void pt_change_sharc_adapt(vec3 rad_old, vec3 rad_new, uint n_new, uint hist_n, 
         }
         else if (has_dyn)
         {
-            // Keep voxels inside active dynamic-light zones nimble (never lock SHARC_STABLE).
+            // Keep voxels inside steady dynamic-light zones nimble (never lock SHARC_STABLE)
+            // without collapsing steady hallway walls near static glowing fixtures down to noisy
+            // low-sample history; real flashes still snap via the rel_div > 0.30 branch above.
             out_state = SHARC_UNCERTAIN;
-            out_hist_limit = min(max_h, 8u);
-            out_max_new_w = 4u;
-            out_relax_clamp = (n_new >= 3u);
+            out_hist_limit = min(max_h, 16u);
+            out_max_new_w = 2u;
+            out_relax_clamp = (n_new >= 4u);
         }
         else if (hist_n >= 8u && max_h >= 24u && age <= 1u && n_new >= 4u &&
                  all(lessThanEqual(delta, 0.015 + 0.25 * scale)))
@@ -124,8 +126,9 @@ void pt_change_sharc_adapt(vec3 rad_old, vec3 rad_new, uint n_new, uint hist_n, 
     }
 
     // 3. Sharp upward jump or chromatic shift (indirect bounce from distant explosion, opening door,
-    //    flickering bridge light): require >= 4 samples to reject single-ray MC noise.
-    if (hist_n >= 4u && n_new >= 4u && rel_div > 0.35 && any(greaterThan(delta, vec3(0.035))))
+    //    flickering bridge light): require >= 6 samples and meaningful delta so dark-corridor MC
+    //    variance cannot spuriously flush converged static cells down to 2-sample history.
+    if (hist_n >= 4u && n_new >= 6u && rel_div > 0.45 && any(greaterThan(delta, vec3(0.06))))
     {
         out_state = SHARC_CHANGED;
         if (prev_state == SHARC_CHANGED)

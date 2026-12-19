@@ -1346,7 +1346,7 @@ static void lt2_obj_glow_cache_clear(void)
 	memset(&obj_glow_cache, 0, sizeof(obj_glow_cache));
 }
 
-static void lt2_obj_glow_cache_load(void)
+static int lt2_obj_glow_cache_load(void)
 {
 	char folder[1024], path[1100];
 	struct lt2_glows_o_header hdr;
@@ -1357,17 +1357,17 @@ static void lt2_obj_glow_cache_load(void)
 	int ok = 0;
 
 	if (obj_glow_cache.loaded && !memcmp(obj_glow_cache.bsp_key, bake.geometry, sizeof(bake.geometry)))
-		return;
+		return 0;
 	lt2_obj_glow_cache_clear();
 	memcpy(obj_glow_cache.bsp_key, bake.geometry, sizeof(bake.geometry));
 	obj_glow_cache.loaded = 1;
 	if (!lt2_bake_folder(folder, sizeof(folder)))
-		return;
+		return 0;
 	snprintf(path, sizeof(path), "%s/glows_o_%016llx%016llx.bin", folder,
 		(unsigned long long)bake.geometry[0], (unsigned long long)bake.geometry[1]);
 	file = fopen(path, "rb");
 	if (!file)
-		return;
+		return 0;
 	if (fread(&hdr, sizeof(hdr), 1, file) != 1 ||
 		memcmp(hdr.magic, LT2_GLOWS_O_MAGIC, 8) || hdr.version != LT2_GLOWS_O_VERSION ||
 		hdr.endian != LT2_GLOWS_ENDIAN || !hdr.entry_count || hdr.entry_count > LT2_GLOWS_O_ENTRIES_MOST ||
@@ -1375,13 +1375,13 @@ static void lt2_obj_glow_cache_load(void)
 		hdr.bsp_key[0] != bake.geometry[0] || hdr.bsp_key[1] != bake.geometry[1])
 	{
 		fclose(file);
-		return;
+		return 0;
 	}
 	entries = calloc(hdr.entry_count, sizeof(*entries));
 	if (!entries)
 	{
 		fclose(file);
-		return;
+		return 0;
 	}
 	lt2_bake_hash_start(check);
 	ok = 1;
@@ -1430,12 +1430,14 @@ static void lt2_obj_glow_cache_load(void)
 		obj_glow_cache.entries = entries;
 		obj_glow_cache.count = hdr.entry_count;
 		obj_glow_cache.capacity = hdr.entry_count;
+		return 1;
 	}
 	else
 	{
 		for (i = 0; i < hdr.entry_count; i++)
 			free(entries[i].drawn);
 		free(entries);
+		return 0;
 	}
 }
 
@@ -2032,37 +2034,43 @@ static void lt2_bake_object_glows(struct xgpu_vulkan_lt2_frame *frame)
 				free(run_mats);
 			run_start = run_end;
 		}
-		lt2_obj_glow_cache_load();
-		for (u = 0; u < unique_count; u++)
 		{
-			if (uniques[u].cacheable)
-				uniques[u].cache_index = lt2_obj_glow_cache_find(uniques[u].app_key, uniques[u].kind,
-					uniques[u].tri_count);
-			if (uniques[u].cache_index < 0)
-				missing_uniques++;
-		}
-		/* Scatter every cached appearance into object_glow_drawn[] */
-		for (g = 0; g < group_count; g++)
-		{
-			int ci = uniques[groups[g].unique_index].cache_index;
+			int loaded_from_disk = lt2_obj_glow_cache_load();
 
-			if (ci < 0)
-				continue;
-			for (j = 0; j < groups[g].tri_count; j++)
-				memcpy(object_glow_drawn[group_indices[groups[g].tri_offset + j]],
-					obj_glow_cache.entries[ci].drawn[j], sizeof(object_glow_drawn[0]));
-		}
-		if (!missing_uniques)
-		{
-			free(groups);
-			free(uniques);
-			free(group_indices);
-			memcpy(bake.object_glows_hash, now, sizeof(now));
-			host_logf(HOST_LOG_INFO,
-				"vulkan: lt2 bake: loaded %u still-object glow triangles (%u appearances) from disk cache",
-				(unsigned)bake.object_glow_count, (unsigned)unique_count);
-			lt2_bake_object_glows_finish();
-			return;
+			for (u = 0; u < unique_count; u++)
+			{
+				if (uniques[u].cacheable)
+					uniques[u].cache_index = lt2_obj_glow_cache_find(uniques[u].app_key, uniques[u].kind,
+						uniques[u].tri_count);
+				if (uniques[u].cache_index < 0)
+					missing_uniques++;
+			}
+			/* Scatter every cached appearance into object_glow_drawn[] */
+			for (g = 0; g < group_count; g++)
+			{
+				int ci = uniques[groups[g].unique_index].cache_index;
+
+				if (ci < 0)
+					continue;
+				for (j = 0; j < groups[g].tri_count; j++)
+					memcpy(object_glow_drawn[group_indices[groups[g].tri_offset + j]],
+						obj_glow_cache.entries[ci].drawn[j], sizeof(object_glow_drawn[0]));
+			}
+			if (!missing_uniques)
+			{
+				int was_measured = bake.object_glows_measured;
+
+				free(groups);
+				free(uniques);
+				free(group_indices);
+				memcpy(bake.object_glows_hash, now, sizeof(now));
+				if (loaded_from_disk || !was_measured)
+					host_logf(HOST_LOG_INFO,
+						"vulkan: lt2 bake: loaded %u still-object glow triangles (%u appearances) from disk cache",
+						(unsigned)bake.object_glow_count, (unsigned)unique_count);
+				lt2_bake_object_glows_finish();
+				return;
+			}
 		}
 		/* Partial or full miss: dispatch ONLY the missing unique appearances to GPU */
 		memcpy(bake.object_glows_hash, now, sizeof(now));

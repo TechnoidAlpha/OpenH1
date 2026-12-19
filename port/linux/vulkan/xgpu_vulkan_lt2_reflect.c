@@ -104,7 +104,7 @@ static struct
 	struct xgpu_vulkan_image *glass_curr, *glass_hist[2];
 	uint32_t glass_hist_w, glass_hist_h, glass_hist_idx, glass_frame_parity;
 	uint64_t glass_hist_frame, glass_hist_map_gen;
-	int glass_hist_has_data, glass_hist_valid_this_frame;
+	int glass_hist_has_data, glass_hist_valid_this_frame, glass_last_full_1x1;
 	int32_t glass_hist_vp[4];
 	int32_t glass_dirty_rect[2][4];
 	float glass_prev_camera[4][4];
@@ -1008,9 +1008,16 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 		int glass_full_1x1 = 0;
 
 		xgpu_vulkan_capabilities(&r_caps);
-		if (use_wf_glass && !use_temporal_glass && r_caps.pt_recommended &&
-			total_rect_pixels <= (uint64_t)wf_slots)
-			glass_full_1x1 = 1;
+		if (use_wf_glass && !use_temporal_glass && r_caps.pt_recommended)
+		{
+			uint64_t enter_thresh = ((uint64_t)wf_slots * 85u) / 100u;
+
+			if (reflect.glass_last_full_1x1)
+				glass_full_1x1 = total_rect_pixels <= (uint64_t)wf_slots ? 1 : 0;
+			else
+				glass_full_1x1 = total_rect_pixels <= enter_thresh ? 1 : 0;
+			reflect.glass_last_full_1x1 = glass_full_1x1;
+		}
 		own[5] = clear_layer | 2 | (!r_caps.pt_recommended ? 4 : 0) |
 			(use_temporal_glass ? (8 | ((int32_t)glass_parity << 4) | (glass_hist_valid ? 32 : 0)) : 0) |
 			(use_wf_glass && !reflect.kept_glass_direct_lights ? 256 : 0) |
@@ -1213,6 +1220,15 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 
 				groups[0] = (half_qx + 7u) / 8u;
 				groups[1] = ((uint32_t)(qmax_y - qmin_y) + 7u) / 8u;
+				groups[2] = 1;
+			}
+			else if (use_wf_glass && tblock == 2u)
+			{
+				int32_t ax0 = rect[0] & ~1;
+				int32_t ay0 = rect[1] & ~1;
+
+				groups[0] = ((uint32_t)(rect[2] - ax0) + 15u) / 16u;
+				groups[1] = ((uint32_t)(rect[3] - ay0) + 15u) / 16u;
 				groups[2] = 1;
 			}
 			else

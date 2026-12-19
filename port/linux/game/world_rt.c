@@ -3122,16 +3122,25 @@ static void world_rt_colour_worker(void *context, long begin, long end, int work
 	{
 		struct world_rt_colour_unique *entry = &world_rt.colour_unique[u];
 		struct world_rt_def_colour_entry const *def_entry = entry->def_entry;
+		struct world_rt_source_shading shading;
+		struct world_rt_source_shading const *shading_ptr = NULL;
+		int shading_queried = 0;
 		long shader;
 		short pairs = 0;
 
 		if (def_entry)
 		{
+			if (def_entry->count > 0)
+			{
+				shading_ptr = world_rt_source_shading(entry->object, &shading) ? &shading : NULL;
+				shading_queried = 1;
+			}
 			for (shader = 0; shader < def_entry->count; shader++)
 			{
 				unsigned int si, cc;
 
-				if (!world_rt_source_model_colours(entry->object, def_entry->shaders[shader], ctx->game_time, &si, &cc))
+				if (!world_rt_source_model_colours_with_shading(entry->object, def_entry->shaders[shader],
+						ctx->game_time, shading_ptr, &si, &cc))
 					continue;
 				entry->pairs[pairs].head = def_entry->heads[shader];
 				entry->pairs[pairs].si = si;
@@ -3152,7 +3161,13 @@ static void world_rt_colour_worker(void *context, long begin, long end, int work
 
 				if (head < 0)
 					continue;
-				if (!world_rt_source_model_colours(entry->object, shaders[shader], ctx->game_time, &si, &cc))
+				if (!shading_queried)
+				{
+					shading_ptr = world_rt_source_shading(entry->object, &shading) ? &shading : NULL;
+					shading_queried = 1;
+				}
+				if (!world_rt_source_model_colours_with_shading(entry->object, shaders[shader],
+						ctx->game_time, shading_ptr, &si, &cc))
 					continue;
 				entry->pairs[pairs].head = head;
 				entry->pairs[pairs].si = si;
@@ -3431,6 +3446,9 @@ static void world_rt_instance_colours(long count)
 	{
 		long object = world_rt.instance_objects[index][0], definition = world_rt.instance_objects[index][1];
 		struct world_rt_def_colour_entry const *def_entry;
+		struct world_rt_source_shading shading;
+		struct world_rt_source_shading const *shading_ptr = NULL;
+		int shading_queried = 0;
 		long shader_count, shader, first = entries;
 
 		/* (an object's later node's instance: its first's entries) */
@@ -3443,11 +3461,17 @@ static void world_rt_instance_colours(long count)
 		def_entry = (object != -1 && definition != -1) ? world_rt_def_colour_lookup(definition) : NULL;
 		if (def_entry)
 		{
+			if (def_entry->count > 0)
+			{
+				shading_ptr = world_rt_source_shading(object, &shading) ? &shading : NULL;
+				shading_queried = 1;
+			}
 			for (shader = 0; shader < def_entry->count; shader++)
 			{
 				unsigned int si, cc;
 
-				if (!world_rt_source_model_colours(object, def_entry->shaders[shader], game_time, &si, &cc))
+				if (!world_rt_source_model_colours_with_shading(object, def_entry->shaders[shader],
+						game_time, shading_ptr, &si, &cc))
 					continue;
 				for (listed = def_entry->heads[shader]; listed != -1; listed = world_rt.shader_mat_next[listed])
 				{
@@ -3486,7 +3510,13 @@ static void world_rt_instance_colours(long count)
 
 				if (head < 0)
 					continue;
-				if (!world_rt_source_model_colours(object, shaders[shader], game_time, &si, &cc))
+				if (!shading_queried)
+				{
+					shading_ptr = world_rt_source_shading(object, &shading) ? &shading : NULL;
+					shading_queried = 1;
+				}
+				if (!world_rt_source_model_colours_with_shading(object, shaders[shader],
+						game_time, shading_ptr, &si, &cc))
 					continue;
 				for (listed = head; listed != -1; listed = world_rt.shader_mat_next[listed])
 				{

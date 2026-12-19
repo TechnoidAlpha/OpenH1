@@ -25,6 +25,7 @@ enum pt_kernel_id
 	/* Wavefront PT DI, shade, trace, resolve, and support */
 	PT_K_WF_DI_UNIFIED = 0,
 	PT_K_WF_REGIR_BUILD,
+	PT_K_WF_HOT_LAMPS_PACK,
 	PT_K_WF_DI_SHADE_UNIFIED,
 	PT_K_WF_DI_SHADE_UNIFIED_DECOUPLED,
 	PT_K_WF_DI_VIS,

@@ -1505,10 +1505,16 @@ int xgpu_vulkan_lt2_pt_volume_draw(struct xgpu_vulkan_lt2_frame *frame, int has_
 	groups[0] = (uint32_t)(frame->rectangle[2] - frame->rectangle[0] + 7) / 8u;
 	groups[1] = (uint32_t)(frame->rectangle[3] - frame->rectangle[1] + 7) / 8u;
 	groups[2] = 1u;
-	if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_volume.comp", groups, &own, sizeof(own), written, 1))
 	{
-		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_PT_VOLUME, NULL);
-		return 0;
+		uint32_t pt_vol_spec = (has_planar ? 1u : 0u) | (has_sun_shafts ? 2u : 0u);
+		char key[40];
+
+		snprintf(key, sizeof(key), "lt2_pt_volume.comp@%x", pt_vol_spec);
+		if (!xgpu_vulkan_lt2_dispatch(frame, key, groups, &own, sizeof(own), written, 1))
+		{
+			xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_PT_VOLUME, NULL);
+			return 0;
+		}
 	}
 	volume.pt_volume_drawn = 1;
 	return 1;
@@ -1595,7 +1601,9 @@ void xgpu_vulkan_lt2_volume_prepare(void)
 	xgpu_vulkan_lt2_kernel_prepare("lt2_fog_sim.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_surface_sim.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_water_sim.comp");
-	xgpu_vulkan_lt2_kernel_prepare("lt2_pt_volume.comp");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_pt_volume.comp@1");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_pt_volume.comp@2");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_pt_volume.comp@3");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_volume_grid.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_volume_sun.comp@1");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_volume_sun.comp@2");

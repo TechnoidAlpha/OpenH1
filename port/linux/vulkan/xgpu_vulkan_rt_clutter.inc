@@ -1250,20 +1250,41 @@ static void rt_terrain_apply_if_needed(void)
 
 	if (!rt.ready || !rt.hit_words || !xgpu_vulkan_terrain_enabled())
 		return;
-	bsp_id = rt.store_mesh ? rt.store_mesh : rt_store_structure();
+	bsp_id = rt_store_structure();
+	if (!bsp_id)
+		bsp_id = rt.store_mesh;
 	if (!bsp_id || bsp_id >= XGPU_STREAM_WORLD_AO_MESHES)
 		return;
 	mesh = rt.meshes[bsp_id];
 	if (!mesh || !mesh->indexed || mesh->skinned || !mesh->count)
 		return;
 
+	mat_gen = xgpu_vulkan_lt2_materials_scenery_gen();
+	/* O(1) fast-path when revisiting a BSP already subdivided in this map: restores its
+	 * cached ground spatial grid and shader groups with zero double-subdivision or BLAS rebuild. */
+	if (xgpu_vulkan_terrain_try_restore_bsp(bsp_id,
+		rt.hit_words[RT_HIT_MESH + bsp_id * 4u], mat_gen, &biome))
+	{
+		if (!rt.clutter_mat_uploaded || rt.clutter_mat_biome != biome)
+			rt_terrain_upload_clutter_materials(biome);
+		if (xgpu_vulkan_terrain_clutter_enabled())
+		{
+			if (!rt.clutter_protos_uploaded || rt.clutter_proto_biome != biome)
+				(void)rt_terrain_upload_prototypes(biome);
+		}
+		else
+		{
+			rt_terrain_release_clutter_meshes();
+		}
+		rt.terrain_scenery_seen_bsp = bsp_id;
+		return;
+	}
+
 	/* Snapshot pristine BSP once (no-op on subsequent calls for the same BSP) */
 	xgpu_vulkan_terrain_capture_bsp(bsp_id,
 		rt.hit_words[RT_HIT_MESH + bsp_id * 4u],
 		mesh->count, rt.hit_words, rt.hit_used, RT_HIT_MESH,
 		rt.hit_words[SCENE_MESH_AT + bsp_id * SCENE_MESH_WORDS + SCENE_MESH_CLUSTERS]);
-
-	mat_gen = xgpu_vulkan_lt2_materials_scenery_gen();
 	/* Ensure grounded rocks have been scanned for this BSP BEFORE initial subdivision,
 	 * eliminating the redundant double BSP build (rocks=0 -> rocks=13) hitch on first spawn! */
 	if (rt.terrain_scenery_seen_bsp != bsp_id)
@@ -1374,6 +1395,9 @@ static void rt_terrain_apply_if_needed(void)
 	mesh->count = bsp_out.tri_count;
 	mesh->vertex_count = bsp_out.vertex_count;
 	mesh->opaque_count = bsp_out.opaque_count;
+	/* Adopt the subdivided triangle count in scenery so rt_scene_build() does not wipe
+	 * the already-solved pristine-ground rock planes and re-scan 10x more subdivided tris. */
+	xgpu_vulkan_scenery_adopt_subdivided_bsp(bsp_id, bsp_out.tri_count, mat_gen);
 	/* Refresh glass/cutout split immediately so mesh->cutout_end is never stale before
 	 * rt_omm_make() runs later in this same frame. */
 	rt_mesh_glass_release(mesh);
@@ -1440,8 +1464,9 @@ static void rt_terrain_apply_if_needed(void)
 	xgpu_vulkan_terrain_publish_bsp(bsp_id, &bsp_out, corners_at, pos_at, attrs_at,
 		rt_terrain_alloc_words_cb, rt_terrain_write_words_cb, NULL);
 
-	/* Build & upload 12 static shared BLAS prototypes ONCE per BSP + clutter materials */
-	rt_terrain_upload_clutter_materials(biome);
+	/* Build & upload 12 static shared prototypes ONCE per map biome + clutter materials */
+	if (!rt.clutter_mat_uploaded || rt.clutter_mat_biome != biome)
+		rt_terrain_upload_clutter_materials(biome);
 	xgpu_vulkan_terrain_publish_instances(0u, NULL, NULL, 0u, biome);
 	if (xgpu_vulkan_terrain_clutter_enabled())
 	{

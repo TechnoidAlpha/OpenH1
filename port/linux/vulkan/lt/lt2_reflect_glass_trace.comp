@@ -54,9 +54,10 @@ void main()
     }
     else
     {
-        quad_coord = (own.rectangle.xy + ivec2(gl_GlobalInvocationID.xy) * 2) >> 1;
-        base = own.rectangle.xy + ivec2(gl_GlobalInvocationID.xy) * 2;
-        in_quad_bounds = true;
+        ivec2 aligned_min = own.rectangle.xy & ~1;
+        base = aligned_min + ivec2(gl_GlobalInvocationID.xy) * 2;
+        quad_coord = base >> 1;
+        in_quad_bounds = all(lessThan(base, own.rectangle.zw));
     }
     ivec2 lid = ivec2(gl_LocalInvocationID.xy);
     bool clear_layer = ((own.block.y & 1) != 0) && !temporal_glass;
@@ -327,6 +328,26 @@ void main()
                         else if (dy == 2) { p_down2 = np.xyz; w_down2 = 1.0; }
                     }
                 }
+            }
+        }
+        else if (!full_1x1)
+        {
+            // Include the 4 diagonal 3x3 LDS quad neighbors so 2x2 etched-glass normal smoothing
+            // is isotropic (matching 1x1's Gaussian kernel) instead of cardinal-axis biased.
+            const ivec2 diag[4] = ivec2[4](ivec2(-1, -1), ivec2(1, -1), ivec2(-1, 1), ivec2(1, 1));
+            for (int di = 0; di < 4; ++di)
+            {
+                ivec2 nc = lid + diag[di];
+                if (nc.x < 0 || nc.x >= 8 || nc.y < 0 || nc.y >= 8)
+                    continue;
+                vec4 np = s_qpos[nc.y][nc.x];
+                if (!(np.w > 0.0))
+                    continue;
+                vec3 dp = np.xyz - p;
+                if (abs(dot(dp, n_plane)) > plane_n_tol || dot(dp, dp) > max_3d2)
+                    continue;
+                nbr_l_sum += s_qdir[nc.y][nc.x] * 0.35;
+                nbr_count += np.w * 0.35;
             }
         }
         float nbr_len = length(nbr_l_sum);

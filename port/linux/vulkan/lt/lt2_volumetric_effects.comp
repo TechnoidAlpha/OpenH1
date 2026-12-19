@@ -30,6 +30,7 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #define VOL_TARGET              (LT2_IMAGE_OWN_EFFECTS + 1)
 #define VOL_EFFECTS_MAX         512u
 #define VOL_TILE_MAX            128u
+#define VOL_PIXEL_HITS_MAX      12u
 
 #define VOL_KIND_CAPSULE        0u
 #define VOL_KIND_BEAM           1u
@@ -49,6 +50,7 @@ shared uint  s_tile_ids[VOL_TILE_MAX];
 shared float s_tile_dists[VOL_TILE_MAX];
 shared vec4  s_tile_spheres[VOL_TILE_MAX]; // xyz = midpoint, |w| = base bounding radius, sign(w) < 0 => FIRST_PERSON
 shared uint  s_tile_count;
+shared uint  s_tile_has_atten;
 
 struct VolEffect
 {
@@ -205,9 +207,13 @@ vec3 vol_smoke_light(vec3 center, vec3 ray_dir)
     if (lt2_sun_count() > 0)
     {
         Lt2Light sun = lt2_sun(0);
-        vec3 sdir = normalize(sun.position.xyz);
-        float hg = vol_hg_phase(dot(ray_dir, sdir), 0.42);
-        lit += max(sun.colour.rgb, vec3(0.0)) * (0.24 + 0.22 * hg);
+        float sl = length(sun.axis.xyz);
+        if (sl > 1.0e-4)
+        {
+            vec3 sdir = sun.axis.xyz / sl;
+            float hg = vol_hg_phase(dot(ray_dir, sdir), 0.42);
+            lit += max(sun.colour.rgb, vec3(0.0)) * (0.24 + 0.22 * hg);
+        }
     }
 
     vec3 dyn = vec3(0.0);
@@ -466,15 +472,18 @@ void main()
     {
         s_tile_count = 0u;
         s_tile_max_t_bits = 0u;
-        vec2 uv00 = (vec2(group_origin - vp_origin) - 1.0) / vp_size;
-        vec2 uv10 = (vec2(group_origin - vp_origin) + vec2(9.0, -1.0)) / vp_size;
-        vec2 uv01 = (vec2(group_origin - vp_origin) + vec2(-1.0, 9.0)) / vp_size;
-        vec2 uv11 = (vec2(group_origin - vp_origin) + vec2(9.0, 9.0)) / vp_size;
+        s_tile_has_atten = 0u;
+        // Unjittered conservative 8x8 tile cone (+2px apron strictly covers sub-pixel DLSS jitter
+        // at all render scales while keeping Stage 0 culling/sorting 100% temporally invariant).
+        vec2 uv00 = (vec2(group_origin - vp_origin) - 2.0) / vp_size;
+        vec2 uv10 = (vec2(group_origin - vp_origin) + vec2(10.0, -2.0)) / vp_size;
+        vec2 uv01 = (vec2(group_origin - vp_origin) + vec2(-2.0, 10.0)) / vp_size;
+        vec2 uv11 = (vec2(group_origin - vp_origin) + vec2(10.0, 10.0)) / vp_size;
 
-        vec3 r00 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv00 * 2.0 - 1.0 + jitter_ndc, 1.0));
-        vec3 r10 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv10 * 2.0 - 1.0 + jitter_ndc, 1.0));
-        vec3 r01 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv01 * 2.0 - 1.0 + jitter_ndc, 1.0));
-        vec3 r11 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv11 * 2.0 - 1.0 + jitter_ndc, 1.0));
+        vec3 r00 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv00 * 2.0 - 1.0, 1.0));
+        vec3 r10 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv10 * 2.0 - 1.0, 1.0));
+        vec3 r01 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv01 * 2.0 - 1.0, 1.0));
+        vec3 r11 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, uv11 * 2.0 - 1.0, 1.0));
 
         vec3 tdir = normalize(r00 + r10 + r01 + r11);
         float cos_t = max(min(min(dot(tdir, r00), dot(tdir, r10)),
@@ -534,6 +543,9 @@ void main()
         float proj;
         if (vol_capsule_hits_cone(cam_pos, tile_dir, tile_tan, tile_sec, p0, p1, r_base, inv_res_y, proj))
         {
+            if (kind == VOL_KIND_SMOKE_TUBE || (kf & VOL_FLAG_ADDITIVE) == 0u ||
+                (kind == VOL_KIND_BEAM && uintBitsToFloat(lt2_buffers[LT2_BUFFER_VOL_EFFECTS].words[b + 19u]) < 0.75))
+                atomicOr(s_tile_has_atten, 1u);
             uint slot = atomicAdd(s_tile_count, 1u);
             if (slot < VOL_TILE_MAX)
             {
@@ -551,7 +563,8 @@ void main()
     bool overflowed = raw_tile_n > VOL_TILE_MAX;
     uint tile_n = overflowed ? total_count : raw_tile_n;
 
-    // Sort front-to-back for physically accurate Beer-Lambert smoke occlusion of behind-smoke beams/orbs.
+    // Deterministic front-to-back sort (tie-broken by primitive index) so any rare overflow tail
+    // beyond VOL_PIXEL_HITS_MAX stays strictly reproducible across tiles and frames.
     if (!overflowed && tid == 0u && tile_n > 1u)
     {
         for (uint i = 1u; i < tile_n; ++i)
@@ -560,7 +573,7 @@ void main()
             float key_d = s_tile_dists[i];
             vec4 key_sph = s_tile_spheres[i];
             int j = int(i) - 1;
-            while (j >= 0 && s_tile_dists[j] > key_d)
+            while (j >= 0 && (s_tile_dists[j] > key_d || (s_tile_dists[j] == key_d && s_tile_ids[j] > key_id)))
             {
                 s_tile_ids[j + 1] = s_tile_ids[j];
                 s_tile_dists[j + 1] = s_tile_dists[j];
@@ -583,12 +596,22 @@ void main()
     vec2 screen = uv * 2.0 - 1.0 + jitter_ndc;
     vec3 ray_dir = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen, 1.0));
 
+    // Order-independent continuous per-pixel radiative transfer whenever this tile contains any
+    // absorbing/scattering primitive (e.g. rocket smoke contrail overlapping an exhaust flame capsule).
+    // Purely additive tiles (orbs, bolts, arcs) take the zero-overhead direct-sum path.
+    bool use_oi = overflowed || (s_tile_has_atten != 0u);
+    uvec4 pix_hits[VOL_PIXEL_HITS_MAX];
+    uint pix_hit_n = 0u;
+    uint pix_atten_mask = 0u;
+    vec3 overflow_rgb = vec3(0.0);
+    float overflow_tau = 0.0;
+
     vec3 accum_rgb = vec3(0.0);
     float T = 1.0;
 
     for (uint ei = 0u; ei < tile_n; ++ei)
     {
-        if (T <= 0.01)
+        if (!use_oi && T <= 0.01)
             break;
 
         // Per-ray bounding-sphere + depth early-out BEFORE loading the full 80-byte effect record
@@ -649,6 +672,12 @@ void main()
         bool turbulent = (e.kind_flags & VOL_FLAG_TURBULENT) != 0u;
         bool additive = (e.kind_flags & VOL_FLAG_ADDITIVE) != 0u;
 
+        bool hit_valid = false;
+        vec3 hit_rgb = vec3(0.0);
+        float hit_tau = 0.0;
+        float hit_t0 = 0.0;
+        float hit_t1 = 0.0;
+
         if (kind == VOL_KIND_CAPSULE || kind == VOL_KIND_BEAM)
         {
             float t, s, dist2;
@@ -705,8 +734,10 @@ void main()
                 float radial = pow(max(1.0 - q_cone, 0.0), 2.1);
                 float end_fade = smoothstep(0.0, 0.10, s) * smoothstep(1.0, 0.16, s);
                 float cone_vis = depth_vis * depth_vis;
-                vec3 rad = col * (radial * end_fade * cone_vis * alpha * 0.58);
-                accum_rgb += T * rad;
+                hit_rgb = col * (radial * end_fade * cone_vis * alpha * 0.58);
+                hit_t0 = t;
+                hit_t1 = t;
+                hit_valid = any(greaterThan(hit_rgb, vec3(1.0e-6)));
             }
             else
             {
@@ -737,14 +768,21 @@ void main()
                 float peak_c = max(col.r, max(col.g, col.b));
                 vec3 core_col = mix(col, vec3(peak_c * 1.15 + 0.06), core * 0.24);
                 float chord_boost = (kind == VOL_KIND_CAPSULE) ? (0.85 + 0.25 * view_chord) : (0.75 + 0.25 * view_chord);
-                vec3 rad = (core_col * (core * 1.35) + col * halo) * (alpha * turb_mul * aa_energy * chord_boost);
+                hit_rgb = (core_col * (core * 1.35) + col * halo) * (alpha * turb_mul * aa_energy * chord_boost);
 
-                accum_rgb += T * rad;
                 if (!additive || (kind == VOL_KIND_BEAM && e.param < 0.75))
                 {
                     float atten = clamp(core * alpha * 0.40, 0.0, 0.60);
-                    T *= (1.0 - atten);
+                    hit_tau = atten > 1.0e-5 ? -log(max(1.0 - atten, 1.0e-4)) : 0.0;
+                    hit_t0 = t0;
+                    hit_t1 = t1;
                 }
+                else
+                {
+                    hit_t0 = t;
+                    hit_t1 = t;
+                }
+                hit_valid = hit_tau > 1.0e-5 || any(greaterThan(hit_rgb, vec3(1.0e-6)));
             }
         }
         else if (kind == VOL_KIND_SMOKE_TUBE)
@@ -788,6 +826,9 @@ void main()
             vec3 seed_off = vol_seed_offset(e.seed);
             float seg_len2 = max(dot(seg, seg), 1.0e-6);
             float dt = (t1 - t0) * 0.25;
+            float seg_T = 1.0;
+            float seg_tau = 0.0;
+            vec3 seg_rgb = vec3(0.0);
 
             // Deterministic 4-step midpoint 3D FBM march (zero spatial jitter)
             for (int step = 0; step < 4; ++step)
@@ -810,14 +851,24 @@ void main()
                 float dfade = smoothstep(0.0, max(r_loc * 0.85, 0.12), t_clip - tm);
                 float density = shell * a_loc * (0.48 + 1.10 * fbm) * dfade;
                 float sigma_t = density * 1.95;
-                float step_T = exp(-sigma_t * dt / max(r_loc, 0.14));
+                float step_tau = sigma_t * dt / max(r_loc, 0.14);
+                float step_T = exp(-step_tau);
                 float step_a = 1.0 - step_T;
                 vec3 alb = max(mix(e.color0, e.color1, ps), vec3(0.04));
 
-                accum_rgb += T * (alb * smoke_lit) * step_a;
-                T *= step_T;
-                if (T <= 0.015)
+                seg_rgb += seg_T * (alb * smoke_lit) * step_a;
+                seg_tau += step_tau;
+                seg_T *= step_T;
+                if (seg_T <= 0.015)
                     break;
+            }
+            if (seg_tau > 1.0e-5 || any(greaterThan(seg_rgb, vec3(1.0e-6))))
+            {
+                hit_rgb = seg_rgb;
+                hit_tau = seg_tau;
+                hit_t0 = t0;
+                hit_t1 = t1;
+                hit_valid = true;
             }
         }
         else if (kind == VOL_KIND_ARC)
@@ -889,10 +940,84 @@ void main()
             vec3 col = max(mix(e.color0, e.color1, best_s), vec3(0.0));
             float peak_c = max(col.r, max(col.g, col.b));
             vec3 core_col = mix(col, vec3(peak_c * 1.15 + 0.20), 0.76);
-            vec3 rad = (core_col * (core * 1.45) + col * aura) * (alpha * depth_fade * aa_energy * flicker);
-
-            accum_rgb += T * rad;
+            hit_rgb = (core_col * (core * 1.45) + col * aura) * (alpha * depth_fade * aa_energy * flicker);
+            hit_t0 = best_t;
+            hit_t1 = best_t;
+            hit_valid = any(greaterThan(hit_rgb, vec3(1.0e-6)));
         }
+
+        if (hit_valid)
+        {
+            if (!use_oi)
+            {
+                accum_rgb += T * hit_rgb;
+            }
+            else if (pix_hit_n < VOL_PIXEL_HITS_MAX)
+            {
+                vec3 crgb = clamp(hit_rgb, vec3(0.0), vec3(65000.0));
+                float ctau = clamp(hit_tau, 0.0, 16.0);
+                pix_hits[pix_hit_n] = uvec4(
+                    packHalf2x16(crgb.rg),
+                    packHalf2x16(vec2(crgb.b, ctau)),
+                    floatBitsToUint(hit_t0),
+                    floatBitsToUint(hit_t1));
+                if (ctau > 1.0e-5)
+                    pix_atten_mask |= (1u << pix_hit_n);
+                pix_hit_n++;
+            }
+            else
+            {
+                overflow_rgb += exp(-overflow_tau) * hit_rgb;
+                overflow_tau += hit_tau;
+            }
+        }
+    }
+
+    // Order-independent continuous radiative transfer resolution for tiles with smoke/attenuators:
+    // Each hitting primitive i is attenuated by the exact fraction of every absorbing slab j != i
+    // strictly in front of hit i's midpoint -> 100% invariant to Stage 0 tile sort / atomicAdd order,
+    // C0-continuous across co-axial flame+smoke overlaps & contrail joints, zero 8x8 tile checkerboard.
+    if (use_oi && (pix_hit_n > 0u || overflow_tau > 0.0 || any(greaterThan(overflow_rgb, vec3(0.0)))))
+    {
+        float total_tau = overflow_tau;
+        if (pix_atten_mask == 0u)
+        {
+            for (uint i = 0u; i < pix_hit_n; ++i)
+            {
+                vec2 rg = unpackHalf2x16(pix_hits[i].x);
+                vec2 bt = unpackHalf2x16(pix_hits[i].y);
+                accum_rgb += vec3(rg, bt.x);
+            }
+        }
+        else
+        {
+            for (uint i = 0u; i < pix_hit_n; ++i)
+            {
+                vec2 rg = unpackHalf2x16(pix_hits[i].x);
+                vec2 bt = unpackHalf2x16(pix_hits[i].y);
+                vec3 h_rgb = vec3(rg, bt.x);
+                float h_tau = bt.y;
+                float t_mid_i = 0.5 * (uintBitsToFloat(pix_hits[i].z) + uintBitsToFloat(pix_hits[i].w));
+                total_tau += h_tau;
+
+                float tau_front = 0.0;
+                uint m = pix_atten_mask & ~(1u << i);
+                while (m != 0u)
+                {
+                    uint j = uint(findLSB(m));
+                    m &= m - 1u;
+                    float t0_j = uintBitsToFloat(pix_hits[j].z);
+                    float t1_j = uintBitsToFloat(pix_hits[j].w);
+                    float tau_j = unpackHalf2x16(pix_hits[j].y).y;
+                    float frac = clamp((t_mid_i - t0_j) / max(t1_j - t0_j, 0.02), 0.0, 1.0);
+                    tau_front += tau_j * frac;
+                }
+                accum_rgb += h_rgb * (tau_front > 1.0e-5 ? exp(-tau_front) : 1.0);
+            }
+        }
+        if (any(greaterThan(overflow_rgb, vec3(0.0))))
+            accum_rgb += overflow_rgb * exp(-(total_tau - overflow_tau));
+        T = total_tau > 1.0e-5 ? exp(-total_tau) : 1.0;
     }
 
     // =========================================================================

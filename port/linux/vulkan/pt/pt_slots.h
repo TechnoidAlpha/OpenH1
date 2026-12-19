@@ -34,7 +34,7 @@ shaders can #include "pt_slots.h" directly.
 /* Pass-1-only alias over slot 89 (unused until A-Trous binds var_in there after Pass 1). */
 #define PT_IMG_REBLUR_GUIDE_PREV  PT_IMG_ATROUS_VAR_IN    /* 89: RG32_UINT prev-frame compact geom guide */
 
-/* ---------- dedicated non-colliding PT buffer slots (21..23; LT2_BUFFERS = 28 in lt/lt2_slots_shared.h) */
+/* ---------- dedicated non-colliding PT buffer slots (21..23; LT2_BUFFERS = 29 in lt/lt2_slots_shared.h) */
 #define PT_BUF_REGIR_CELL_PVS     21
 #define PT_BUF_REGIR_VIS_PREV     22
 #define PT_BUF_REGIR_VIS_CURR     23

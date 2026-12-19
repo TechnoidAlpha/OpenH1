@@ -613,7 +613,7 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
     bool prev_lamp_animated = has_prev &&
         wf_di_rg32_cls(prev_res) == WF_DI_CLASS_STATIC &&
         prev_payload_hint < count &&
-        (wf_lamp_word(LT2_BAKE_LAMPS_AT + prev_payload_hint * 16u + 3u) & LT2_BAKE_LAMP_ANIMATED) != 0u;
+        (wf_hot_lamp_kind(prev_payload_hint) & LT2_BAKE_LAMP_ANIMATED) != 0u;
 
     // 8x8 tile-coherent 3-of-4 alternating fresh DI skip on converged verified static BSP
     // (prev_M >= 12), restricted to stationary camera so moving pixels always resample lamps

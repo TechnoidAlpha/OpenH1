@@ -516,6 +516,11 @@ static int blasts_screen_rect(const float camera[4][4], const int32_t rect[4],
 			rise_rate = 0.22f;
 			expand_hi = 1.05f;
 		}
+		else if (b->kind == XGPU_WORLD_RT_BLAST_FRAG)
+		{
+			rise_rate = 0.62f;
+			expand_hi = 1.30f;
+		}
 		rise_z = b->radius * rise_rate * powf(u, 0.82f);
 		r_fire = b->radius * (0.28f + (expand_hi - 0.28f) * powf(u, 0.34f));
 		/* Generous 1.2x + 0.25 wu margin over the shader's r_bound so plumes never clip. */

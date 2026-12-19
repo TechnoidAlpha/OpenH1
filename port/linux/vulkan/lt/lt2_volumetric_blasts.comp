@@ -47,6 +47,7 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #define BLAST_KIND_WRAITH   3u
 #define BLAST_KIND_NEEDLER  4u
 #define BLAST_KIND_VEHICLE  5u
+#define BLAST_KIND_FRAG     6u
 
 shared uint  s_tile_blasts[LT2_BLASTS_MAX];
 shared float s_tile_dists[LT2_BLASTS_MAX];
@@ -232,6 +233,11 @@ void blast_geometry(BlastRecord b, float u, out float rise_z, out float r_fire)
         rise_rate = 0.22;
         expand_hi = 1.05;
     }
+    else if (b.kind == BLAST_KIND_FRAG)
+    {
+        rise_rate = 0.62;
+        expand_hi = 1.30;
+    }
 
     float u_safe = max(u, 1.0e-5);
     rise_z = u > 0.0 ? b.radius * rise_rate * pow(u_safe, 0.82) : 0.0;
@@ -259,10 +265,11 @@ vec3 blast_blackbody(float kelvin)
 vec3 blast_emission_color(uint kind, float temp)
 {
     float t = clamp(temp, 0.0, 1.65);
-    if (kind == BLAST_KIND_FIRE || kind == BLAST_KIND_VEHICLE)
+    if (kind == BLAST_KIND_FIRE || kind == BLAST_KIND_VEHICLE || kind == BLAST_KIND_FRAG)
     {
-        // Map normalized thermal field [0..1.65] -> physical temperature [900K .. 5100K]
-        float k_max = (kind == BLAST_KIND_VEHICLE) ? 4750.0 : 5100.0;
+        // Map normalized thermal field [0..1.65] -> physical temperature [900K .. 5400K]
+        float k_max = (kind == BLAST_KIND_VEHICLE) ? 4750.0 :
+            (kind == BLAST_KIND_FRAG) ? 5400.0 : 5100.0;
         float kelvin = mix(880.0, k_max, clamp(t / 1.55, 0.0, 1.0));
         return blast_blackbody(kelvin);
     }
@@ -376,9 +383,23 @@ void blast_material_props(uint kind,
         uvw_scale        = 0.23;
         proc_freq        = 2.95;
     }
+    else if (kind == BLAST_KIND_FRAG)
+    {
+        // Authentic OG Halo 1 HE frag grenade: sharp white-yellow concussive flash at detonation
+        // followed immediately by a punchy, billowing dusty grey-tan dirt/smoke/debris plume
+        // with brief hot ember/spark accents (never a lingering orange hydrocarbon fireball).
+        smoke_albedo     = vec3(0.42, 0.39, 0.34);
+        core_color       = vec3(1.00, 0.82, 0.42);
+        emit_gain        = 4.2;
+        extinction_scale = 3.85;
+        cool_exp         = 6.20;
+        boil_amp         = 0.60;
+        uvw_scale        = 0.27;
+        proc_freq        = 3.45;
+    }
     else
     {
-        // BLAST_KIND_FIRE (Scorpion tank shell, rocket, frag grenade, default HE):
+        // BLAST_KIND_FIRE (Scorpion tank shell, rocket, default HE):
         // Crisp warm-charcoal dust/soot plumes catching sunlight + blazing blackbody fire.
         smoke_albedo     = vec3(0.22, 0.20, 0.18);
         core_color       = vec3(1.00, 0.40, 0.05);
@@ -679,11 +700,12 @@ void main()
                 // Dual-lobe Henyey-Greenstein: forward silver-lining + backlit billowing lobes
                 float phase_sun = min(mix(blast_hg(cos_sun, 0.54), blast_hg(cos_sun, -0.28), 0.38), 3.6);
 
-                float flash = exp(-u * 10.5);
+                bool is_frag = (b.kind == BLAST_KIND_FRAG);
+                float flash = is_frag ? exp(-u * 20.0) : exp(-u * 10.5);
                 float fire_cool = pow(max(1.0 - u, 1.0e-5), cool_exp);
                 float life_env = smoothstep(0.0, 0.03, u) * smoothstep(1.0, 0.62, u);
-                bool is_he = (b.kind == BLAST_KIND_FIRE || b.kind == BLAST_KIND_VEHICLE);
-                float plume_stretch = is_he ? 0.34 : 0.16;
+                bool is_he = (b.kind == BLAST_KIND_FIRE || b.kind == BLAST_KIND_VEHICLE || is_frag);
+                float plume_stretch = is_frag ? 0.28 : (is_he ? 0.34 : 0.16);
                 float z_scale = 1.0 / (1.0 + plume_stretch * u);
                 // Mushroom cap widening at top, tapered rising stem below for HE/vehicle blasts
                 float cap_k = is_he ? (0.20 * u) : 0.0;
@@ -705,7 +727,7 @@ void main()
                 float dt = chord / float(steps);
                 float inv_r_fire = 1.0 / max(r_fire, 1.0e-3);
                 float soft_depth_w = clamp(0.14 * r_fire, 0.08, 0.45);
-                float core_energy = 1.75 * fire_cool + 4.0 * flash;
+                float core_energy = is_frag ? (0.65 * fire_cool + 4.8 * flash) : (1.75 * fire_cool + 4.0 * flash);
 
                 for (int s = 0; s < steps; ++s)
                 {
@@ -788,11 +810,14 @@ void main()
                     float crevice = clamp(1.0 - (macro_lobe * 0.54 + mid_billow * 0.46), 0.0, 1.0);
                     float fissure = smoothstep(0.26, 0.72, crevice + 0.24 * (1.0 - fine_tuft));
                     float core_heat = smoothstep(0.94, 0.14, r_norm - 0.14 * fissure);
-                    float heat_raw = (core_heat * 0.92 + fissure * core_heat * 0.90 + fissure * 0.20 - 0.16) * fire_cool
-                                   + flash * (1.40 - 0.52 * r_norm);
+                    float heat_raw = is_frag
+                        ? ((core_heat * 0.50 + fissure * core_heat * 0.85 - 0.24) * fire_cool
+                           + flash * (1.65 - 0.65 * r_norm))
+                        : ((core_heat * 0.92 + fissure * core_heat * 0.90 + fissure * 0.20 - 0.16) * fire_cool
+                           + flash * (1.40 - 0.52 * r_norm));
                     float temp = clamp(heat_raw, 0.0, 1.65);
 
-                    vec3 emit = blast_emission_color(b.kind, temp) * (emit_gain * (1.0 + 1.65 * flash));
+                    vec3 emit = blast_emission_color(b.kind, temp) * (emit_gain * (1.0 + (is_frag ? 2.25 : 1.65) * flash));
 
                     // ---- Volumetric Self-Shadowing: Sun + Internal Fire Core ----
                     vec3 sun_lit = vec3(0.0);

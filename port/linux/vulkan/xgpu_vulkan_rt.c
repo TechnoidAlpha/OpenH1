@@ -627,6 +627,26 @@ void rt_store_forget(void)
 	rt.terrain_scenery_seen_bsp = 0u;
 }
 
+/* Lightweight BSP-switch transition within the same map: clears stale store_mesh
+ * before terrain/scene/bake run on the new BSP's first frame while preserving
+ * map-wide static clutter prototypes, decoded base textures, and subdivided BSP cache. */
+static void rt_store_forget_bsp_switch(void)
+{
+	static const uint32_t none[4] = { 0u, 0u, 0u, 0u };
+
+	if (rt.hit_words && rt.hit_buffer.mapped && rt.hit_used >= RT_HIT_DATA)
+		rt_store_header_write(0u, none, 4u);
+	rt.store_mesh = rt.store_texels = rt.store_most = 0;
+	rt.hit_version++;
+	xgpu_vulkan_scenery_reset();
+	xgpu_vulkan_terrain_bsp_switch();
+	rt.clutter_inst_count = 0u;
+	rt.clutter_built_count = 0u;
+	rt.clutter_trail_active_word = 0u;
+	rt.clutter_inst_gen++;
+	rt.terrain_scenery_seen_bsp = 0u;
+}
+
 /* a lattice of r subdivisions' texels */
 static uint64_t rt_store_points(uint32_t r)
 {
@@ -2003,6 +2023,16 @@ int xgpu_vulkan_rt_build(void)
 	rt_textures_find_run();
 	if (rt.compacted_count && xgpu_vulkan_completed() >= rt.compacted_serial)
 		rt_meshes_compact(xgpu_vulkan_early_commands());
+	/* Detect BSP switch BEFORE terrain subdivision and RT scene build so the new BSP
+	 * subdivides on Frame 1 (eliminating the 1-frame stale store_mesh lag that caused
+	 * double scenery scans, double BLAS builds, double glow/lamp/volume rebuilds, and
+	 * a 1-frame unsubdivided terrain pop). */
+	{
+		uint32_t live_bsp = rt_store_structure();
+
+		if (live_bsp && rt.store_mesh && live_bsp != rt.store_mesh)
+			rt_store_forget_bsp_switch();
+	}
 	/* Layer 1 & Layer 3: subdivide/displace walkable BSP & refresh instanced clutter (>1.60 wu anchor shift) */
 	rt_terrain_apply_if_needed();
 	rt_terrain_update_clutter();

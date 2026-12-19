@@ -167,8 +167,12 @@ def test_lt2_slot_bounds_and_uniqueness():
     shared = _parse_macro_header(SLOTS_SHARED_H)
 
     assert shared["LT2_IMAGES"] == 116
-    assert shared["LT2_BUFFERS"] == 28
+    assert shared["LT2_BUFFERS"] == 29
     assert shared["LT2_LANES"] == 8
+    assert shared["LT2_BUFFER_HOT_LAMPS"] == 28
+    assert shared["LT2_HOT_LAMP_HEADER_WORDS"] == 8
+    assert shared["LT2_HOT_LAMP_STRIDE_WORDS"] == 8
+    assert shared["LT2_HOT_LAMP_STRIDE_BYTES"] == 32
 
     # Image slots
     img_slots = {k: v for k, v in shared.items() if k.startswith("LT2_IMAGE_")}

@@ -109,8 +109,16 @@ RULES:
 #define LT2_BUFFER_SKY_ATMO             25  /* 128-byte std430 struct xgpu_world_rt_sky_atmo */
 #define LT2_BUFFER_BLOOD_DECALS         26  /* world-space path-traced PBR fluid blood decals */
 #define LT2_BUFFER_PBR_MATERIALS        27  /* canonical 128-byte PbrMaterial SSBO (xgpu_pbr_material_abi.h) */
+#define LT2_BUFFER_HOT_LAMPS            28  /* 32-byte (2x uvec4) sector-aligned hot static DI lamps */
 
-#define LT2_BUFFERS                     28
+#define LT2_BUFFERS                     29
+
+/* ---------- 32-byte sector-aligned hot static DI lamp layout (LT2_BUFFER_HOT_LAMPS) */
+#define LT2_HOT_LAMP_MAGIC              0x484C4D50u /* "HLMP" */
+#define LT2_HOT_LAMP_HEADER_WORDS       8u          /* 32-byte aligned header: [0]=count, [1]=magic, [2]=total_bits */
+#define LT2_HOT_LAMP_STRIDE_WORDS       8u          /* 32 bytes = 2x uvec4 = 1 NVIDIA 32B sector / 0.5 AMD 64B line */
+#define LT2_HOT_LAMP_STRIDE_BYTES       32u
+#define LT2_HOT_LAMP_FALLBACK_BIT       32u         /* kind_word bit 5: exact FP32 cold-record fallback */
 
 /* ---------- diagnostic views (HALO_LT2_VIEW) */
 

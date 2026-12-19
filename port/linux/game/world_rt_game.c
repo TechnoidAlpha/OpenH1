@@ -1829,7 +1829,6 @@ static struct
  * per-frame guest caches (local player pinning, object shading). */
 static unsigned long world_rt_frame_serial = 1UL;
 static void world_rt_tag_class_reset(void);
-static void world_rt_model_colours_cache_reset(void);
 
 /* a definition's list of choices (NULL: none, and none can be kept) */
 static int world_rt_permutations_slot(long definition, int make)
@@ -2032,7 +2031,6 @@ void world_rt_source_permutations_forget(void)
 	vol_bitmap_tint_cache_reset();
 	world_rt_lod_cache_reset();
 	world_rt_tag_class_reset();
-	world_rt_model_colours_cache_reset();
 }
 
 /* the geometry a model's region draws at a detail's code: its permutation
@@ -2994,7 +2992,6 @@ void world_rt_source_still_forget(void)
 	placed_forget();
 	world_rt_cluster_pvs_reset();
 	world_rt_tag_class_reset();
-	world_rt_model_colours_cache_reset();
 	world_rt_pin_frame_serial = 0UL;
 }
 
@@ -3709,29 +3706,13 @@ long world_rt_source_definition_shaders(long definition, long *shaders, long max
 	return count;
 }
 
-static struct
-{
-	unsigned long frame_serial;
-	long id;
-	double game_time;
-	int ok;
-	struct world_rt_source_shading shading;
-} model_colours_cache;
-
-static void world_rt_model_colours_cache_reset(void)
-{
-	model_colours_cache.frame_serial = 0UL;
-	model_colours_cache.id = NONE;
-	model_colours_cache.ok = FALSE;
-}
-
-int world_rt_source_model_colours(long id, long shader_index, double game_time, unsigned int *si, unsigned int *cc)
+int world_rt_source_model_colours_with_shading(long id, long shader_index, double game_time,
+	struct world_rt_source_shading const *shading, unsigned int *si, unsigned int *cc)
 {
 	struct shader const *shader = shader_index != NONE && tag_index_is_group(shader_index, SHADER_DEFINITION_TAG) ?
 		shader_definition_get(shader_index) : NULL;
 	struct world_rt_shader_model const *model = (void const *)shader;
 	byte const *tag = (byte const *)shader;
-	struct world_rt_source_shading const *shading;
 	real_rgb_color colour, change;
 	unsigned long seed = (unsigned long)id;
 	real phase, fraction;
@@ -3748,17 +3729,8 @@ int world_rt_source_model_colours(long id, long shader_index, double game_time, 
 		return TRUE;
 	if (shader->base.type != _world_rt_shader_type_model)
 		return FALSE;
-	if (model_colours_cache.frame_serial != world_rt_frame_serial ||
-		model_colours_cache.id != id || model_colours_cache.game_time != game_time)
-	{
-		model_colours_cache.frame_serial = world_rt_frame_serial;
-		model_colours_cache.id = id;
-		model_colours_cache.game_time = game_time;
-		model_colours_cache.ok = world_rt_source_shading(id, &model_colours_cache.shading);
-	}
-	if (!model_colours_cache.ok)
+	if (!shading)
 		return FALSE;
-	shading = &model_colours_cache.shading;
 	/* (rasterizer_xbox_models.c's _rasterizer_model_draw: the
 	self-illumination's phase, random by the object unless the shader says
 	not, its animation's lerp at the frame's time, by its colour source;
@@ -3790,6 +3762,15 @@ int world_rt_source_model_colours(long id, long shader_index, double game_time, 
 	}
 	*si = world_rt_eval_rgb(&colour);
 	return TRUE;
+}
+
+int world_rt_source_model_colours(long id, long shader_index, double game_time, unsigned int *si, unsigned int *cc)
+{
+	struct world_rt_source_shading shading;
+	struct world_rt_source_shading const *shading_ptr =
+		world_rt_source_shading(id, &shading) ? &shading : NULL;
+
+	return world_rt_source_model_colours_with_shading(id, shader_index, game_time, shading_ptr, si, cc);
 }
 
 /* (rasterizer_xbox_transparent_geometry.c's: a transparent generic or
@@ -5541,6 +5522,29 @@ void halo_world_rt_blast(float x, float y, float z, float cutoff_radius, float d
 
 	kind = blast_classify(effect_name, damage_name, cutoff_radius);
 	blast_params_for(kind, cutoff_radius, damage_upper, &radius, &duration);
+	/* Classify HE / frag grenades into their own blast archetype (sharp white-yellow flash +
+	 * punchy billowing dusty grey-tan smoke/debris plume) and prevent their wide zero-damage
+	 * physics shock wave (cutoff_radius ~8 wu) from masquerading as a huge vehicle fireball. */
+	if ((kind == WORLD_RT_BLAST_FIRE || kind == WORLD_RT_BLAST_VEHICLE) &&
+		(blast_stristr(effect_name, "frag") || blast_stristr(damage_name, "frag") ||
+		 blast_stristr(effect_name, "grenade") || blast_stristr(damage_name, "grenade")))
+	{
+		float frag_cutoff = cutoff_radius;
+
+		if (blast_stristr(damage_name, "shock") || (damage_upper <= 1.0f && frag_cutoff > 3.0f))
+			frag_cutoff = 2.50f;
+		kind = WORLD_RT_BLAST_FRAG;
+		radius = 0.50f + 0.34f * frag_cutoff;
+		if (radius < 1.10f)
+			radius = 1.10f;
+		if (radius > 1.75f)
+			radius = 1.75f;
+		duration = 1.45f + 0.14f * radius;
+		if (duration < 1.55f)
+			duration = 1.55f;
+		if (duration > 1.85f)
+			duration = 1.85f;
+	}
 
 	/* Deduplicate multi-part damage events from the same detonation: keep the
 	larger radius/duration and upgrade generic FIRE to a specific kind */
@@ -5556,12 +5560,29 @@ void halo_world_rt_blast(float x, float y, float z, float cutoff_radius, float d
 		if (dx * dx + dy * dy + dz * dz >= BLAST_DEDUP_DIST_SQ)
 			continue;
 
-		if (radius > rt_blasts[i].radius)
+		if (rt_blasts[i].kind == WORLD_RT_BLAST_FRAG && kind == WORLD_RT_BLAST_FRAG)
+		{
+			if (radius > rt_blasts[i].radius)
+				rt_blasts[i].radius = radius;
+			if (duration > rt_blasts[i].duration)
+				rt_blasts[i].duration = duration;
+		}
+		else if (kind == WORLD_RT_BLAST_FRAG &&
+			(rt_blasts[i].kind == WORLD_RT_BLAST_FIRE || rt_blasts[i].kind == WORLD_RT_BLAST_VEHICLE))
+		{
+			rt_blasts[i].kind = WORLD_RT_BLAST_FRAG;
 			rt_blasts[i].radius = radius;
-		if (duration > rt_blasts[i].duration)
 			rt_blasts[i].duration = duration;
-		if (rt_blasts[i].kind == WORLD_RT_BLAST_FIRE && kind != WORLD_RT_BLAST_FIRE)
-			rt_blasts[i].kind = kind;
+		}
+		else if (rt_blasts[i].kind != WORLD_RT_BLAST_FRAG)
+		{
+			if (radius > rt_blasts[i].radius)
+				rt_blasts[i].radius = radius;
+			if (duration > rt_blasts[i].duration)
+				rt_blasts[i].duration = duration;
+			if (rt_blasts[i].kind == WORLD_RT_BLAST_FIRE && kind != WORLD_RT_BLAST_FIRE)
+				rt_blasts[i].kind = kind;
+		}
 		if (rt_blasts[i].age > 0.008f)
 			rt_blasts[i].age = 0.008f;
 		return;
@@ -5629,8 +5650,10 @@ static void blast_parse_test_env(void)
 		rt_blast_test_mode = (int)WORLD_RT_BLAST_NEEDLER;
 	else if (blast_streqi(env, "vehicle"))
 		rt_blast_test_mode = (int)WORLD_RT_BLAST_VEHICLE;
+	else if (blast_streqi(env, "frag") || blast_streqi(env, "grenade") || blast_streqi(env, "he"))
+		rt_blast_test_mode = (int)WORLD_RT_BLAST_FRAG;
 	else if (blast_streqi(env, "cycle") || blast_streqi(env, "all"))
-		rt_blast_test_mode = 6;
+		rt_blast_test_mode = 7;
 	else
 		rt_blast_test_mode = (int)WORLD_RT_BLAST_FIRE;
 }
@@ -6347,6 +6370,7 @@ static void world_rt_source_sim_agents_emit(struct world_rt_blast const *blasts,
 				case WORLD_RT_BLAST_FUEL_ROD: bstrength = 3.2f; break;
 				case WORLD_RT_BLAST_PLASMA: bstrength = 2.8f; break;
 				case WORLD_RT_BLAST_NEEDLER: bstrength = 2.5f; break;
+				case WORLD_RT_BLAST_FRAG: bstrength = 2.9f; break;
 				default: bstrength = 3.0f; break;
 			}
 			sim_make_agent(&a, blasts[i].pos[0], blasts[i].pos[1], blasts[i].pos[2],
@@ -6466,23 +6490,27 @@ unsigned int world_rt_source_blasts(struct world_rt_blast *blasts, unsigned int 
 		float fx, fy, fz, flen;
 		unsigned int slot;
 
-		test_kind = (rt_blast_test_mode == 6) ? (rt_blast_test_loop % 6u) : (unsigned int)rt_blast_test_mode;
+		test_kind = (rt_blast_test_mode == 7) ? (rt_blast_test_loop % 7u) : (unsigned int)rt_blast_test_mode;
 		test_rad = (test_kind == WORLD_RT_BLAST_VEHICLE) ? 2.65f :
-			(test_kind == WORLD_RT_BLAST_NEEDLER) ? 1.25f : 1.85f;
+			(test_kind == WORLD_RT_BLAST_NEEDLER) ? 1.25f :
+			(test_kind == WORLD_RT_BLAST_FRAG) ? 1.35f : 1.85f;
 		test_dur = (test_kind == WORLD_RT_BLAST_VEHICLE) ? 2.50f :
-			(test_kind == WORLD_RT_BLAST_NEEDLER) ? 1.15f : 1.75f;
+			(test_kind == WORLD_RT_BLAST_NEEDLER) ? 1.15f :
+			(test_kind == WORLD_RT_BLAST_FRAG) ? 1.64f : 1.75f;
 		rt_blast_test_age += dt;
 		if (rt_blast_test_age >= test_dur)
 		{
 			rt_blast_test_age = 0.02f;
 			rt_blast_test_loop++;
-			if (rt_blast_test_mode == 6)
+			if (rt_blast_test_mode == 7)
 			{
-				test_kind = rt_blast_test_loop % 6u;
+				test_kind = rt_blast_test_loop % 7u;
 				test_rad = (test_kind == WORLD_RT_BLAST_VEHICLE) ? 2.65f :
-					(test_kind == WORLD_RT_BLAST_NEEDLER) ? 1.25f : 1.85f;
+					(test_kind == WORLD_RT_BLAST_NEEDLER) ? 1.25f :
+					(test_kind == WORLD_RT_BLAST_FRAG) ? 1.35f : 1.85f;
 				test_dur = (test_kind == WORLD_RT_BLAST_VEHICLE) ? 2.50f :
-					(test_kind == WORLD_RT_BLAST_NEEDLER) ? 1.15f : 1.75f;
+					(test_kind == WORLD_RT_BLAST_NEEDLER) ? 1.15f :
+					(test_kind == WORLD_RT_BLAST_FRAG) ? 1.64f : 1.75f;
 			}
 		}
 
@@ -7544,17 +7572,18 @@ unsigned int world_rt_source_vol_effects(struct world_rt_vol_effect *effects, un
 				}
 				else if (is_grenade)
 				{
-					/* Iconic plasma grenade: blazing white-cyan core wrapping the metallic casing
-					 * plus swirling electric-blue turbulent plasma flame corona pulsing with ld->radius. */
-					float pulse = vol_clampf(ld->radius > 0.1f ? (0.84f + 0.18f * ld->radius) : 1.0f,
-						0.90f, 1.24f);
-					r_halo = vol_clampf(0.098f * obj_scale * pulse, 0.088f, 0.132f);
-					r_core = vol_clampf(r_halo * 0.38f, 0.032f, 0.050f);
-					halo_gain = 4.60f * pulse * intensity_mod;
-					core_gain = 11.50f * pulse * intensity_mod;
-					halo_alpha = 0.78f * near_fade;
-					core_alpha = 0.96f * near_fade;
-					shell_off = vol_clampf(phys_r * 1.45f, 0.085f, 0.135f);
+					/* Authentic OG Halo 1 plasma grenade: tight crisp hot white-cyan core hugging
+					 * the ~11-12 cm physical casing + subtle electric cobalt-cyan corona that pulses
+					 * gently when armed/stuck (both mid-air and landed, zero oversized orb bloat). */
+					float pulse = vol_clampf(ld->radius > 0.1f ? (0.88f + 0.12f * ld->radius) : 1.0f,
+						0.90f, 1.15f);
+					r_halo = vol_clampf(0.036f * obj_scale * pulse, 0.032f, 0.046f);
+					r_core = vol_clampf(r_halo * 0.40f, 0.013f, 0.019f);
+					halo_gain = 2.10f * pulse * intensity_mod;
+					core_gain = 5.50f * pulse * intensity_mod;
+					halo_alpha = 0.52f * near_fade;
+					core_alpha = 0.88f * near_fade;
+					shell_off = vol_clampf(phys_r * 0.55f, 0.035f, 0.055f);
 					shell_flag = 0x800u; /* VOL_FLAG_SHELL_WRAP */
 					/* Deepen outer corona toward authentic electric cobalt-cyan while core stays hot white-cyan */
 					if (cb >= 0.70f && cg >= 0.70f && cr < 0.65f)

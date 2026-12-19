@@ -3718,10 +3718,8 @@ static void terrain_grid_invalidate_cache(struct terrain_grid_state *gs)
 	}
 }
 
-static void terrain_grid_free(struct terrain_grid_state *gs)
+static void terrain_grid_free_geom(struct terrain_grid_state *gs)
 {
-	uint32_t i;
-
 	free(gs->ground_tris);
 	free(gs->grid_offsets);
 	free(gs->grid_tri_ids);
@@ -3742,6 +3740,17 @@ static void terrain_grid_free(struct terrain_grid_state *gs)
 	gs->grid_h = 0u;
 	gs->grid_total_refs = 0u;
 	gs->rock_count = 0u;
+	memset(gs->mat_used_ground, 0, sizeof(gs->mat_used_ground));
+	memset(gs->ground_cluster_mask, 0, sizeof(gs->ground_cluster_mask));
+	gs->has_ground_clusters = 0;
+	gs->has_untagged_ground = 0;
+}
+
+static void terrain_grid_free(struct terrain_grid_state *gs)
+{
+	uint32_t i;
+
+	terrain_grid_free_geom(gs);
 	for (i = 0u; i < TERRAIN_MAX_BASE_TEX; i++)
 	{
 		free(gs->base_tex[i].rgba);
@@ -3750,10 +3759,6 @@ static void terrain_grid_free(struct terrain_grid_state *gs)
 	}
 	gs->base_tex_count = 0u;
 	memset(gs->mat_to_base_tex, -1, sizeof(gs->mat_to_base_tex));
-	memset(gs->mat_used_ground, 0, sizeof(gs->mat_used_ground));
-	memset(gs->ground_cluster_mask, 0, sizeof(gs->ground_cluster_mask));
-	gs->has_ground_clusters = 0;
-	gs->has_untagged_ground = 0;
 }
 
 /* Build 2D uniform CSR spatial index over displaced walkable ground triangles (runs once per BSP). */
@@ -3766,11 +3771,13 @@ static void terrain_grid_build(struct terrain_grid_state *gs, const struct xgpu_
 	float cell_sz = XGPU_TERRAIN_CLUTTER_GRID_CELL;
 	uint32_t gw, gh;
 	uint32_t *write_pos = NULL;
+	int8_t mat_is_grass[4096];
 
-	terrain_grid_free(gs);
+	terrain_grid_free_geom(gs);
 	gs->biome = biome;
 	if (!bsp || !bsp->tri_is_ground || !bsp->tri_count)
 		return;
+	memset(mat_is_grass, -1, sizeof(mat_is_grass));
 
 	/* Pass 1: count walkable clutter-eligible triangles (slope <= ~56 deg for rolling hills) and measure XY bounds */
 	for (t = 0u; t < bsp->tri_count; t++)
@@ -3880,12 +3887,22 @@ static void terrain_grid_build(struct terrain_grid_state *gs, const struct xgpu_
 				{
 					gs->has_untagged_ground = 1;
 				}
-				gt->is_grass_name = (mat < 4096u && mat_names && mat_names[mat] &&
-					(clutter_shader_has_word(mat_names[mat], "grass") ||
-					 clutter_shader_has_word(mat_names[mat], "moss"))) ? 1u : 0u;
-				gt->has_overhang = 0u;
 				if (mat < 4096u)
+				{
+					if (mat_is_grass[mat] < 0)
+					{
+						mat_is_grass[mat] = (mat_names && mat_names[mat] &&
+							(clutter_shader_has_word(mat_names[mat], "grass") ||
+							 clutter_shader_has_word(mat_names[mat], "moss"))) ? 1 : 0;
+					}
+					gt->is_grass_name = (uint8_t)mat_is_grass[mat];
 					gs->mat_used_ground[mat] = 1u;
+				}
+				else
+				{
+					gt->is_grass_name = 0u;
+				}
+				gt->has_overhang = 0u;
 			}
 		}
 		gs->ground_tri_count = wi;
@@ -5176,6 +5193,45 @@ static void terrain_fold_shader(const char *src, char *dst, size_t dst_sz)
 	dst[i] = '\0';
 }
 
+#define TERRAIN_BSP_CACHE_MAX 8
+
+struct terrain_bsp_cache_entry
+{
+	int valid;
+	uint64_t lru_stamp;
+	uint32_t bsp_id;
+	uint32_t orig_corners_at;
+	uint32_t orig_vertex_count;
+	uint32_t orig_tri_count;
+	uint32_t published_corners_at;
+	uint32_t built_tri_count;
+	uint32_t built_rock_count;
+	int built_with_rocks;
+	uint32_t built_mat_gen;
+	uint32_t biome;
+	struct xgpu_terrain_draw_group groups[XGPU_TERRAIN_MAX_GROUPS];
+	uint32_t group_count;
+	int16_t mat_to_group[4096];
+	/* Per-BSP spatial ground grid geometry (map-wide base_tex lives in g_terrain.grid) */
+	struct terrain_ground_tri *ground_tris;
+	uint32_t ground_tri_count;
+	float grid_min_x, grid_min_y, grid_cell_sz, grid_inv_cell_sz;
+	uint32_t grid_w, grid_h, grid_total_refs;
+	uint32_t *grid_offsets;
+	uint32_t *grid_tri_ids;
+	struct terrain_cell_cache_tag *grass_cache_tags;
+	struct xgpu_terrain_clutter_instance *grass_cache_insts;
+	struct terrain_cell_cache_tag *stone_cache_tags;
+	struct xgpu_terrain_clutter_instance *stone_cache_insts;
+	uint32_t cell_cache_gen;
+	struct xgpu_scenery_rock_footprint rocks[XGPU_TERRAIN_MAX_ROCKS];
+	uint32_t rock_count;
+	uint8_t mat_used_ground[4096];
+	uint32_t ground_cluster_mask[TERRAIN_PVS_MASK_WORDS];
+	int has_ground_clusters;
+	int has_untagged_ground;
+};
+
 static struct
 {
 	/* Pristine snapshot of original BSP mesh in host RAM (so a second pass once rocks arrive
@@ -5212,8 +5268,13 @@ static struct
 	uint32_t inst_base_word;
 	uint32_t inst_total_count;
 
-	/* Spatial ground grid + stage0 base textures (built once per BSP) */
+	/* Spatial ground grid + map-wide decoded stage0 base textures */
 	struct terrain_grid_state grid;
+	int base_tex_inited;
+
+	/* Per-BSP subdivided cache (cleared on full map reset, preserved across BSP switches) */
+	struct terrain_bsp_cache_entry bsp_cache[TERRAIN_BSP_CACHE_MAX];
+	uint64_t bsp_cache_stamp;
 
 	/* Anchor hysteresis: recompute instance list ONLY when player moves > 1.60 wu or BSP/base-tex changes */
 	int anchor_valid;
@@ -5221,9 +5282,135 @@ static struct
 	float last_anchor_eye[3];
 } g_terrain;
 
+static void terrain_ensure_base_tex_init(void)
+{
+	if (!g_terrain.base_tex_inited)
+	{
+		memset(g_terrain.grid.mat_to_base_tex, -1, sizeof(g_terrain.grid.mat_to_base_tex));
+		g_terrain.grid.base_tex_count = 0u;
+		g_terrain.base_tex_inited = 1;
+	}
+}
+
+static void terrain_bsp_cache_free_entry(struct terrain_bsp_cache_entry *e)
+{
+	if (!e)
+		return;
+	free(e->ground_tris);
+	free(e->grid_offsets);
+	free(e->grid_tri_ids);
+	free(e->grass_cache_tags);
+	free(e->grass_cache_insts);
+	free(e->stone_cache_tags);
+	free(e->stone_cache_insts);
+	memset(e, 0, sizeof(*e));
+}
+
+static void terrain_bsp_cache_clear(void)
+{
+	int i;
+
+	for (i = 0; i < TERRAIN_BSP_CACHE_MAX; i++)
+		terrain_bsp_cache_free_entry(&g_terrain.bsp_cache[i]);
+	g_terrain.bsp_cache_stamp = 0u;
+}
+
+static void terrain_bsp_cache_stash_current(void)
+{
+	int i, slot = -1;
+	uint64_t oldest = UINT64_MAX;
+	struct terrain_bsp_cache_entry *e;
+
+	if (!g_terrain.built || !g_terrain.built_bsp_id || !g_terrain.published_corners_at ||
+		!g_terrain.grid.ground_tri_count || !g_terrain.grid.ground_tris)
+		return;
+
+	for (i = 0; i < TERRAIN_BSP_CACHE_MAX; i++)
+	{
+		if (g_terrain.bsp_cache[i].valid && g_terrain.bsp_cache[i].bsp_id == g_terrain.built_bsp_id)
+		{
+			slot = i;
+			break;
+		}
+		if (!g_terrain.bsp_cache[i].valid && slot < 0)
+			slot = i;
+	}
+	if (slot < 0)
+	{
+		for (i = 0; i < TERRAIN_BSP_CACHE_MAX; i++)
+		{
+			if (g_terrain.bsp_cache[i].lru_stamp < oldest)
+			{
+				oldest = g_terrain.bsp_cache[i].lru_stamp;
+				slot = i;
+			}
+		}
+	}
+	if (slot < 0)
+		return;
+	e = &g_terrain.bsp_cache[slot];
+	terrain_bsp_cache_free_entry(e);
+	e->valid = 1;
+	e->lru_stamp = ++g_terrain.bsp_cache_stamp;
+	e->bsp_id = g_terrain.built_bsp_id;
+	e->orig_corners_at = g_terrain.built_corners_at;
+	e->orig_vertex_count = g_terrain.orig_vertex_count;
+	e->orig_tri_count = g_terrain.orig_tri_count;
+	e->published_corners_at = g_terrain.published_corners_at;
+	e->built_tri_count = g_terrain.built_tri_count;
+	e->built_rock_count = g_terrain.built_rock_count;
+	e->built_with_rocks = g_terrain.built_with_rocks;
+	e->built_mat_gen = g_terrain.built_mat_gen;
+	e->biome = g_terrain.biome;
+	memcpy(e->groups, g_terrain.groups, sizeof(e->groups));
+	e->group_count = g_terrain.group_count;
+	memcpy(e->mat_to_group, g_terrain.mat_to_group, sizeof(e->mat_to_group));
+	/* Transfer ownership of active BSP's spatial grid allocations in O(1) */
+	e->ground_tris = g_terrain.grid.ground_tris;
+	e->ground_tri_count = g_terrain.grid.ground_tri_count;
+	e->grid_min_x = g_terrain.grid.grid_min_x;
+	e->grid_min_y = g_terrain.grid.grid_min_y;
+	e->grid_cell_sz = g_terrain.grid.grid_cell_sz;
+	e->grid_inv_cell_sz = g_terrain.grid.grid_inv_cell_sz;
+	e->grid_w = g_terrain.grid.grid_w;
+	e->grid_h = g_terrain.grid.grid_h;
+	e->grid_total_refs = g_terrain.grid.grid_total_refs;
+	e->grid_offsets = g_terrain.grid.grid_offsets;
+	e->grid_tri_ids = g_terrain.grid.grid_tri_ids;
+	e->grass_cache_tags = g_terrain.grid.grass_cache_tags;
+	e->grass_cache_insts = g_terrain.grid.grass_cache_insts;
+	e->stone_cache_tags = g_terrain.grid.stone_cache_tags;
+	e->stone_cache_insts = g_terrain.grid.stone_cache_insts;
+	e->cell_cache_gen = g_terrain.grid.cell_cache_gen;
+	memcpy(e->rocks, g_terrain.grid.rocks, sizeof(e->rocks));
+	e->rock_count = g_terrain.grid.rock_count;
+	memcpy(e->mat_used_ground, g_terrain.grid.mat_used_ground, sizeof(e->mat_used_ground));
+	memcpy(e->ground_cluster_mask, g_terrain.grid.ground_cluster_mask, sizeof(e->ground_cluster_mask));
+	e->has_ground_clusters = g_terrain.grid.has_ground_clusters;
+	e->has_untagged_ground = g_terrain.grid.has_untagged_ground;
+
+	g_terrain.grid.ground_tris = NULL;
+	g_terrain.grid.grid_offsets = NULL;
+	g_terrain.grid.grid_tri_ids = NULL;
+	g_terrain.grid.grass_cache_tags = NULL;
+	g_terrain.grid.grass_cache_insts = NULL;
+	g_terrain.grid.stone_cache_tags = NULL;
+	g_terrain.grid.stone_cache_insts = NULL;
+	g_terrain.grid.ground_tri_count = 0u;
+	g_terrain.grid.grid_w = 0u;
+	g_terrain.grid.grid_h = 0u;
+	g_terrain.grid.grid_total_refs = 0u;
+	g_terrain.grid.rock_count = 0u;
+	g_terrain.grid.has_ground_clusters = 0;
+	g_terrain.grid.has_untagged_ground = 0;
+	memset(g_terrain.grid.mat_used_ground, 0, sizeof(g_terrain.grid.mat_used_ground));
+	memset(g_terrain.grid.ground_cluster_mask, 0, sizeof(g_terrain.grid.ground_cluster_mask));
+}
+
 static void terrain_free_ground_grid(void)
 {
 	terrain_grid_free(&g_terrain.grid);
+	g_terrain.base_tex_inited = 1;
 	g_terrain.anchor_valid = 0;
 	g_terrain.scatter_dirty = 1;
 	clutter_gpu_mark_grid_dirty();
@@ -5250,6 +5437,7 @@ static void terrain_free_pristine(void)
 
 void xgpu_vulkan_terrain_reset(void)
 {
+	terrain_bsp_cache_clear();
 	terrain_free_pristine();
 	terrain_free_ground_grid();
 	clutter_gpu_reset_static_buffers();
@@ -5270,9 +5458,114 @@ void xgpu_vulkan_terrain_reset(void)
 	memset(g_terrain.mat_to_group, -1, sizeof(g_terrain.mat_to_group));
 }
 
+void xgpu_vulkan_terrain_bsp_switch(void)
+{
+	terrain_ensure_base_tex_init();
+	terrain_bsp_cache_stash_current();
+	terrain_free_pristine();
+	terrain_grid_free_geom(&g_terrain.grid);
+	g_terrain.anchor_valid = 0;
+	g_terrain.scatter_dirty = 1;
+	clutter_gpu_mark_grid_dirty();
+	g_terrain.built = 0;
+	g_terrain.built_with_rocks = 0;
+	g_terrain.built_bsp_id = 0u;
+	g_terrain.built_corners_at = 0u;
+	g_terrain.built_tri_count = 0u;
+	g_terrain.built_rock_count = 0u;
+	g_terrain.built_mat_gen = 0u;
+	g_terrain.published_corners_at = 0u;
+	g_terrain.group_count = 0u;
+	g_terrain.inst_base_word = 0u;
+	g_terrain.inst_total_count = 0u;
+	memset(g_terrain.groups, 0, sizeof(g_terrain.groups));
+	memset(g_terrain.mat_to_group, -1, sizeof(g_terrain.mat_to_group));
+}
+
+int xgpu_vulkan_terrain_try_restore_bsp(uint32_t bsp_id, uint32_t corners_at, uint32_t mat_gen,
+	uint32_t *out_biome)
+{
+	int i;
+
+	if (!bsp_id || !corners_at)
+		return 0;
+	if (g_terrain.built && g_terrain.built_bsp_id == bsp_id &&
+		g_terrain.published_corners_at == corners_at && g_terrain.built_mat_gen == mat_gen)
+	{
+		if (out_biome)
+			*out_biome = g_terrain.biome;
+		return 1;
+	}
+	for (i = 0; i < TERRAIN_BSP_CACHE_MAX; i++)
+	{
+		struct terrain_bsp_cache_entry *e = &g_terrain.bsp_cache[i];
+
+		if (!e->valid || e->bsp_id != bsp_id || e->published_corners_at != corners_at ||
+			e->built_mat_gen != mat_gen)
+			continue;
+
+		terrain_ensure_base_tex_init();
+		terrain_free_pristine();
+		terrain_grid_free_geom(&g_terrain.grid);
+
+		g_terrain.orig_bsp_id = e->bsp_id;
+		g_terrain.orig_corners_at = e->orig_corners_at;
+		g_terrain.orig_vertex_count = e->orig_vertex_count;
+		g_terrain.orig_tri_count = e->orig_tri_count;
+		g_terrain.built = 1;
+		g_terrain.built_with_rocks = e->built_with_rocks;
+		g_terrain.built_bsp_id = e->bsp_id;
+		g_terrain.built_corners_at = e->orig_corners_at;
+		g_terrain.built_tri_count = e->built_tri_count;
+		g_terrain.built_rock_count = e->built_rock_count;
+		g_terrain.built_mat_gen = e->built_mat_gen;
+		g_terrain.published_corners_at = e->published_corners_at;
+		g_terrain.biome = e->biome;
+		memcpy(g_terrain.groups, e->groups, sizeof(g_terrain.groups));
+		g_terrain.group_count = e->group_count;
+		memcpy(g_terrain.mat_to_group, e->mat_to_group, sizeof(g_terrain.mat_to_group));
+
+		g_terrain.grid.biome = e->biome;
+		g_terrain.grid.ground_tris = e->ground_tris;
+		g_terrain.grid.ground_tri_count = e->ground_tri_count;
+		g_terrain.grid.grid_min_x = e->grid_min_x;
+		g_terrain.grid.grid_min_y = e->grid_min_y;
+		g_terrain.grid.grid_cell_sz = e->grid_cell_sz;
+		g_terrain.grid.grid_inv_cell_sz = e->grid_inv_cell_sz;
+		g_terrain.grid.grid_w = e->grid_w;
+		g_terrain.grid.grid_h = e->grid_h;
+		g_terrain.grid.grid_total_refs = e->grid_total_refs;
+		g_terrain.grid.grid_offsets = e->grid_offsets;
+		g_terrain.grid.grid_tri_ids = e->grid_tri_ids;
+		g_terrain.grid.grass_cache_tags = e->grass_cache_tags;
+		g_terrain.grid.grass_cache_insts = e->grass_cache_insts;
+		g_terrain.grid.stone_cache_tags = e->stone_cache_tags;
+		g_terrain.grid.stone_cache_insts = e->stone_cache_insts;
+		g_terrain.grid.cell_cache_gen = e->cell_cache_gen;
+		memcpy(g_terrain.grid.rocks, e->rocks, sizeof(g_terrain.grid.rocks));
+		g_terrain.grid.rock_count = e->rock_count;
+		memcpy(g_terrain.grid.mat_used_ground, e->mat_used_ground, sizeof(g_terrain.grid.mat_used_ground));
+		memcpy(g_terrain.grid.ground_cluster_mask, e->ground_cluster_mask, sizeof(g_terrain.grid.ground_cluster_mask));
+		g_terrain.grid.has_ground_clusters = e->has_ground_clusters;
+		g_terrain.grid.has_untagged_ground = e->has_untagged_ground;
+
+		memset(e, 0, sizeof(*e));
+		g_terrain.anchor_valid = 0;
+		g_terrain.scatter_dirty = 1;
+		g_terrain.inst_base_word = 0u;
+		g_terrain.inst_total_count = 0u;
+		clutter_gpu_mark_grid_dirty();
+		if (out_biome)
+			*out_biome = g_terrain.biome;
+		return 1;
+	}
+	return 0;
+}
+
 static void terrain_build_ground_grid(const struct xgpu_terrain_mesh_output *bsp,
 	const char *const *mat_names, const struct xgpu_scenery_rock_footprint *rocks, uint32_t rock_count)
 {
+	terrain_ensure_base_tex_init();
 	terrain_grid_build(&g_terrain.grid, bsp, mat_names, g_terrain.biome, rocks, rock_count);
 	g_terrain.anchor_valid = 0;
 	g_terrain.scatter_dirty = 1;
@@ -5353,7 +5646,6 @@ void xgpu_vulkan_terrain_capture_bsp(uint32_t bsp_id, uint32_t orig_corners_at, 
 	g_terrain.group_count = 0u;
 	g_terrain.inst_total_count = 0u;
 	g_terrain.inst_base_word = 0u;
-	memset(g_terrain.protos, 0, sizeof(g_terrain.protos));
 }
 
 int xgpu_vulkan_terrain_needs_build(uint32_t bsp_id, uint32_t rock_count, uint32_t mat_gen)
@@ -7197,7 +7489,8 @@ static int clutter_gpu_get_grid_buffers(VkBuffer *out_tris_vk, VkBuffer *out_gri
 static void clutter_gpu_mark_grid_dirty(void)
 {
 	g_clutter_gpu.gpu_grid_dirty = 1;
-	g_clutter_gpu.gpu_base_tex_dirty = 1;
+	if (g_clutter_gpu.uploaded_base_tex_count != g_terrain.grid.base_tex_count || !g_clutter_gpu.base_tex_buf)
+		g_clutter_gpu.gpu_base_tex_dirty = 1;
 	g_clutter_gpu.ever_scattered = 0;
 }
 
@@ -8057,6 +8350,55 @@ int xgpu_vulkan_terrain_gpu_scatter_step(const struct xgpu_terrain_clutter_gpu_s
 	if (need_trails && out_trails_written)
 		*out_trails_written = 1;
 	return 1;
+}
+
+void xgpu_vulkan_terrain_clutter_prepare(int primary_mode)
+{
+	struct xgpu_vulkan_capabilities caps;
+	VkFormat fmts[5];
+	VkFormat depth_fmt;
+
+	if (!xgpu_vulkan_terrain_enabled() || !xgpu_vulkan_terrain_clutter_enabled())
+		return;
+	if (xgpu_vulkan_terrain_clutter_gpu_scatter_enabled() && clutter_gpu_init())
+	{
+		clutter_gpu_check_reloads();
+		if (!g_clutter_gpu.pipe_scatter)
+		{
+			g_clutter_gpu.pipe_scatter = clutter_gpu_make_scatter_pipeline();
+			xgpu_vulkan_preparation_serve();
+		}
+	}
+	if (primary_mode == 2 && clutter_m2_init())
+	{
+		clutter_m2_check_reloads();
+		if (!g_clutter_m2.pipe_cull)
+		{
+			g_clutter_m2.pipe_cull = clutter_m2_make_cull_pipeline();
+			xgpu_vulkan_preparation_serve();
+		}
+		depth_fmt = xgpu_vulkan_depth_format();
+		if (depth_fmt != VK_FORMAT_UNDEFINED)
+		{
+			xgpu_vulkan_capabilities(&caps);
+			fmts[0] = caps.rgb10a2_material ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 :
+				(caps.rgba8_material ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_R16G16B16A16_SFLOAT);
+			fmts[1] = caps.r11g11b10f_material ? VK_FORMAT_B10G11R11_UFLOAT_PACK32 : VK_FORMAT_R16G16B16A16_SFLOAT;
+			fmts[2] = VK_FORMAT_R32G32B32A32_UINT;
+			fmts[3] = VK_FORMAT_R32G32B32A32_UINT;
+			fmts[4] = depth_fmt;
+			if (!g_clutter_m2.pipe_draw || memcmp(g_clutter_m2.pipe_formats, fmts, sizeof(fmts)) != 0)
+			{
+				clutter_m2_drop_pipeline(&g_clutter_m2.pipe_draw);
+				g_clutter_m2.pipe_draw = clutter_m2_make_draw_pipeline(fmts);
+				if (g_clutter_m2.pipe_draw)
+					memcpy(g_clutter_m2.pipe_formats, fmts, sizeof(fmts));
+				else
+					memset(g_clutter_m2.pipe_formats, 0, sizeof(g_clutter_m2.pipe_formats));
+				xgpu_vulkan_preparation_serve();
+			}
+		}
+	}
 }
 
 static void clutter_gpu_shutdown(void)

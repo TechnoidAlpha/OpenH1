@@ -984,7 +984,7 @@ int xgpu_vulkan_lt2_ser_water_dispatch(struct xgpu_vulkan_lt2_frame *frame,
 {
 #if defined(VK_KHR_ray_tracing_pipeline) && defined(VK_NV_ray_tracing_invocation_reorder)
 	struct lt2_internal *internal = frame ? frame->internal : NULL;
-	struct xgpu_vulkan_buffer *saved_counts, *saved_sharc, *saved_lamps, *saved_lamp_grid, *saved_regir;
+	struct xgpu_vulkan_buffer *saved_counts, *saved_sharc, *saved_lamps, *saved_lamp_grid, *saved_regir, *saved_hot_lamps;
 	struct xgpu_vulkan_buffer *lamps, *lamp_bvh, *lamp_grid, *regir_buf;
 	VkDescriptorSet sets[2];
 	VkCommandBuffer commands;
@@ -1008,6 +1008,7 @@ int xgpu_vulkan_lt2_ser_water_dispatch(struct xgpu_vulkan_lt2_frame *frame,
 	saved_lamps = internal->buffers[LT2_BUFFER_OWN_STILL + 1];
 	saved_lamp_grid = internal->buffers[LT2_BUFFER_OWN_MOVERS + 0];
 	saved_regir = internal->buffers[LT2_BUFFER_OWN_VIS];
+	saved_hot_lamps = internal->buffers[LT2_BUFFER_HOT_LAMPS];
 
 	lamps = xgpu_vulkan_lt2_bake_lamps();
 	lamp_bvh = xgpu_vulkan_lt2_bake_lamp_bvh();
@@ -1023,6 +1024,8 @@ int xgpu_vulkan_lt2_ser_water_dispatch(struct xgpu_vulkan_lt2_frame *frame,
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 1, lamps);
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_MOVERS + 0, lamp_grid);
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_VIS, regir_buf);
+	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_HOT_LAMPS,
+		(lt2_pt.hot_lamps_valid && lt2_pt.hot_lamps_src == lamps) ? lt2_pt.hot_lamps : NULL);
 
 	if (internal->uniforms_ok && !lt2_core_ensure_uniforms(frame))
 	{
@@ -1031,6 +1034,7 @@ int xgpu_vulkan_lt2_ser_water_dispatch(struct xgpu_vulkan_lt2_frame *frame,
 		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 1, saved_lamps);
 		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_MOVERS + 0, saved_lamp_grid);
 		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_VIS, saved_regir);
+		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_HOT_LAMPS, saved_hot_lamps);
 		return 0;
 	}
 	sets[0] = lt2_core_set(frame);
@@ -1042,6 +1046,7 @@ int xgpu_vulkan_lt2_ser_water_dispatch(struct xgpu_vulkan_lt2_frame *frame,
 		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 1, saved_lamps);
 		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_MOVERS + 0, saved_lamp_grid);
 		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_VIS, saved_regir);
+		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_HOT_LAMPS, saved_hot_lamps);
 		return 0;
 	}
 	commands = lt2_core_section(frame, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
@@ -1105,6 +1110,7 @@ int xgpu_vulkan_lt2_ser_water_dispatch(struct xgpu_vulkan_lt2_frame *frame,
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 1, saved_lamps);
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_MOVERS + 0, saved_lamp_grid);
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_VIS, saved_regir);
+	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_HOT_LAMPS, saved_hot_lamps);
 	return dispatched > 0u;
 #else
 	(void)frame;
@@ -1129,7 +1135,7 @@ int xgpu_vulkan_lt2_ser_glass_dispatch(struct xgpu_vulkan_lt2_frame *frame,
 {
 #if defined(VK_KHR_ray_tracing_pipeline) && defined(VK_NV_ray_tracing_invocation_reorder)
 	struct lt2_internal *internal = frame ? frame->internal : NULL;
-	struct xgpu_vulkan_buffer *saved_counts, *saved_sharc, *saved_lamps, *saved_lamp_grid, *saved_regir;
+	struct xgpu_vulkan_buffer *saved_counts, *saved_sharc, *saved_lamps, *saved_lamp_grid, *saved_regir, *saved_hot_lamps;
 	struct xgpu_vulkan_buffer *lamps, *lamp_bvh, *lamp_grid, *regir_buf;
 	VkDescriptorSet sets[2];
 	VkCommandBuffer commands;
@@ -1155,6 +1161,7 @@ int xgpu_vulkan_lt2_ser_glass_dispatch(struct xgpu_vulkan_lt2_frame *frame,
 	saved_lamps = internal->buffers[LT2_BUFFER_OWN_STILL + 1];
 	saved_lamp_grid = internal->buffers[LT2_BUFFER_OWN_MOVERS + 0];
 	saved_regir = internal->buffers[LT2_BUFFER_OWN_VIS];
+	saved_hot_lamps = internal->buffers[LT2_BUFFER_HOT_LAMPS];
 
 	lamps = xgpu_vulkan_lt2_bake_lamps();
 	lamp_bvh = xgpu_vulkan_lt2_bake_lamp_bvh();
@@ -1169,6 +1176,8 @@ int xgpu_vulkan_lt2_ser_glass_dispatch(struct xgpu_vulkan_lt2_frame *frame,
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 1, lamps);
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_MOVERS + 0, lamp_grid);
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_VIS, regir_buf);
+	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_HOT_LAMPS,
+		(lt2_pt.hot_lamps_valid && lt2_pt.hot_lamps_src == lamps) ? lt2_pt.hot_lamps : NULL);
 
 	if (internal->uniforms_ok && !lt2_core_ensure_uniforms(frame))
 	{
@@ -1177,6 +1186,7 @@ int xgpu_vulkan_lt2_ser_glass_dispatch(struct xgpu_vulkan_lt2_frame *frame,
 		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 1, saved_lamps);
 		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_MOVERS + 0, saved_lamp_grid);
 		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_VIS, saved_regir);
+		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_HOT_LAMPS, saved_hot_lamps);
 		return 0;
 	}
 	sets[0] = lt2_core_set(frame);
@@ -1188,6 +1198,7 @@ int xgpu_vulkan_lt2_ser_glass_dispatch(struct xgpu_vulkan_lt2_frame *frame,
 		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 1, saved_lamps);
 		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_MOVERS + 0, saved_lamp_grid);
 		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_VIS, saved_regir);
+		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_HOT_LAMPS, saved_hot_lamps);
 		return 0;
 	}
 	commands = lt2_core_section(frame, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
@@ -1259,6 +1270,7 @@ int xgpu_vulkan_lt2_ser_glass_dispatch(struct xgpu_vulkan_lt2_frame *frame,
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 1, saved_lamps);
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_MOVERS + 0, saved_lamp_grid);
 	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_VIS, saved_regir);
+	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_HOT_LAMPS, saved_hot_lamps);
 	return dispatched > 0u;
 #else
 	(void)frame;
@@ -1808,6 +1820,82 @@ uint32_t xgpu_vulkan_lt2_reflect_wf_slots(void)
 	return slots;
 }
 
+/* Pack cold 64-byte misaligned static lamps (LT2_BUFFER_OWN_STILL + 1) into the
+ * 32-byte sector-aligned hot DI lamp table (LT2_BUFFER_HOT_LAMPS) once per BSP
+ * generation (0.00 ms steady-state per frame). */
+static void pt_wf_ensure_hot_lamps(struct xgpu_vulkan_lt2_frame *frame)
+{
+	struct xgpu_vulkan_buffer *lamps = xgpu_vulkan_lt2_bake_lamps();
+	uint32_t count = xgpu_vulkan_lt2_bake_lamp_count();
+	uint64_t gen = xgpu_vulkan_lt2_bake_lamps_generation();
+
+	if (!frame || !lamps || !count)
+	{
+		lt2_pt.hot_lamps_valid = 0;
+		lt2_pt.hot_lamps_src = NULL;
+		if (frame)
+			xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_HOT_LAMPS, NULL);
+		return;
+	}
+	if (count > 0xFFFEu)
+		count = 0xFFFEu;
+	if (!lt2_pt.hot_lamps || lt2_pt.hot_lamps_cap < count)
+	{
+		uint32_t cap = (count + 255u) & ~255u;
+		uint32_t bytes;
+		struct xgpu_vulkan_buffer *buf;
+
+		if (cap < 1024u)
+			cap = 1024u;
+		if (cap > 0xFFFEu)
+			cap = 0xFFFEu;
+		bytes = (LT2_HOT_LAMP_HEADER_WORDS + cap * LT2_HOT_LAMP_STRIDE_WORDS) * (uint32_t)sizeof(uint32_t);
+		xgpu_vulkan_buffer_async_hint(1);
+		buf = xgpu_vulkan_lt2_buffer(bytes);
+		xgpu_vulkan_buffer_async_hint(0);
+		if (buf)
+		{
+			xgpu_vulkan_lt2_buffer_free(lt2_pt.hot_lamps);
+			lt2_pt.hot_lamps = buf;
+			lt2_pt.hot_lamps_cap = cap;
+			lt2_pt.hot_lamps_valid = 0;
+		}
+	}
+	if (!lt2_pt.hot_lamps || lt2_pt.hot_lamps_cap < count)
+	{
+		lt2_pt.hot_lamps_valid = 0;
+		lt2_pt.hot_lamps_src = NULL;
+		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_HOT_LAMPS, NULL);
+		return;
+	}
+	xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_HOT_LAMPS, lt2_pt.hot_lamps);
+	if (!lt2_pt.hot_lamps_valid || lt2_pt.hot_lamps_generation != gen ||
+		lt2_pt.hot_lamps_count != count || lt2_pt.hot_lamps_src != lamps)
+	{
+		struct lt2_internal *internal = frame->internal;
+		uint32_t groups[3] = { (count + 63u) / 64u, 1u, 1u };
+		uint32_t params[4] = { lt2_pt.hot_lamps_cap, 0u, 0u, 0u };
+		int writes[1] = { LT2_WRITES_BUFFER(LT2_BUFFER_HOT_LAMPS) };
+
+		if (internal && internal->buffers[LT2_BUFFER_OWN_STILL + 1] != lamps)
+			xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_STILL + 1, lamps);
+		if (xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_hot_lamps_pack.comp", groups, params, sizeof(params),
+			writes, 1))
+		{
+			lt2_pt.hot_lamps_valid = 1;
+			lt2_pt.hot_lamps_generation = gen;
+			lt2_pt.hot_lamps_count = count;
+			lt2_pt.hot_lamps_src = lamps;
+		}
+		else
+		{
+			lt2_pt.hot_lamps_valid = 0;
+			lt2_pt.hot_lamps_src = NULL;
+			xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_HOT_LAMPS, NULL);
+		}
+	}
+}
+
 /* Evaluate direct candidates across the frame, then process horizontal
 stripes through direct shading and bounce generation, trace, concurrent
 BSP/model shading and temporal combine. Spatial reuse runs once after
@@ -2141,6 +2229,7 @@ int pt_wf_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], i
 	xgpu_vulkan_lt2_set_buffer(frame, slot_hits, lt2_pt.wf_hits);
 	xgpu_vulkan_lt2_set_buffer(frame, slot_model_meta, lt2_pt.wf_model_meta);
 	xgpu_vulkan_lt2_set_buffer(frame, slot_results, lt2_pt.wf_results);
+	pt_wf_ensure_hot_lamps(frame);
 
 	pt_sun_vis_poll(frame, frame_history, stripe_h, rect_h, &sun_probe_this_frame);
 	int has_sun_early = 0;

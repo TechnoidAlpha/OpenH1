@@ -35,6 +35,13 @@ static const struct pt_kernel_desc pt_kernel_table[PT_KERNEL_COUNT] =
 		0
 	},
 	{
+		PT_K_WF_HOT_LAMPS_PACK,
+		"lt2_pt_hot_lamps_pack.comp",
+		PT_KF_NONE,
+		{ 0u },
+		0
+	},
+	{
 		PT_K_WF_DI_SHADE_UNIFIED,
 		"lt2_pt_wf_di_shade_unified.comp",
 		PT_KF_WAVE32,
@@ -573,9 +580,10 @@ static void pt_registry_prepare_glass_for(int pt_on, int wavefront, int sources_
 		}
 		pt_prepare_one(PT_K_REFLECT_GLASS_RESOLVE);
 		pt_prepare_one(PT_K_REFLECT_GLASS_ANCHOR);
-		/* Breakable glass panes/shards: SER replaces both compute kernels;
-		 * non-SER wavefront replaces monolithic lt2_glass.comp. */
-		if (ser_glass_mode != 0)
+		/* Breakable glass panes/shards: deterministic wavefront compute (lt2_glass_trace.comp)
+		 * runs whenever wf_reflect_on && ser_glass_mode < 2 (default ser_glass=1);
+		 * Hardware SER replaces both compute kernels only for ser_glass_mode >= 2 (or wf_reflect=0). */
+		if (ser_glass_mode >= 2)
 		{
 			skipped += 2;
 		}
@@ -583,6 +591,10 @@ static void pt_registry_prepare_glass_for(int pt_on, int wavefront, int sources_
 		{
 			skipped += 1;
 			pt_prepare_one(PT_K_GLASS_TRACE);
+		}
+		else if (ser_glass_mode != 0)
+		{
+			skipped += 2;
 		}
 		else
 		{
@@ -747,6 +759,7 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 				pt_prepare_one(PT_K_WF_REGIR_BUILD);
 			else
 				pt_prep_skipped++;
+			pt_prepare_one(PT_K_WF_HOT_LAMPS_PACK);
 
 			/* ui.map (no-lattice skybox) always dispatches shade_dec@0 to write the
 			 * 9-texel PT default-light parameter row; keep @0 prepared for zero menu stall. */

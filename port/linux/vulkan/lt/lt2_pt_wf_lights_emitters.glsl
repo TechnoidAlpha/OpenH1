@@ -238,9 +238,22 @@ vec3 pt_wf_lamp_animated_radiance(uint kind_word, float b1, float b2, vec3 col)
 vec3 pt_wf_lamp_fast_ex(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi,
     out vec3 y, out float density, out float bound, out bool is_still, out float area_scale)
 {
-    uint at = LT2_BAKE_LAMPS_AT + k * 16u;
-    vec3 p0 = vec3(wf_lamp_float(at), wf_lamp_float(at + 1u), wf_lamp_float(at + 2u));
-    uint kind_word = wf_lamp_word(at + 3u);
+    bool hot_ok = wf_hot_lamps_ready();
+    uint hat = LT2_HOT_LAMP_HEADER_WORDS + (k << 3u);
+    vec3 p0;
+    uint kind_word;
+    if (hot_ok)
+    {
+        uvec4 hw0 = wf_hot_lamp_uvec4(hat);
+        p0 = uintBitsToFloat(hw0.xyz);
+        kind_word = hw0.w;
+    }
+    else
+    {
+        uint at = LT2_BAKE_LAMPS_AT + (k << 4u);
+        p0 = vec3(wf_lamp_float(at), wf_lamp_float(at + 1u), wf_lamp_float(at + 2u));
+        kind_word = wf_lamp_word(at + 3u);
+    }
     uint kind = kind_word & ((1u << LT2_BAKE_LAMP_KIND_BITS) - 1u);
     uint base_kind = kind & LT2_BAKE_LAMP_BASE_MASK;
     bool is_quad = (kind & LT2_BAKE_LAMP_QUAD) != 0u;
@@ -252,18 +265,35 @@ vec3 pt_wf_lamp_fast_ex(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi,
     area_scale = 1.0;
     if (base_kind == LT2_BAKE_LAMP_TRIANGLE || base_kind == LT2_BAKE_LAMP_FIXTURE)
     {
-        vec4 w1 = wf_lamp_vec4(at + 4u);
-        vec3 e1 = w1.xyz;
-        float area = w1.w;
-        vec3 e2 = vec3(wf_lamp_float(at + 8u), wf_lamp_float(at + 9u), wf_lamp_float(at + 10u));
+        bool use_hot_tri = hot_ok && ((kind & LT2_HOT_LAMP_FALLBACK_BIT) == 0u);
+        vec3 e1, e2;
+        uint col_pk = 0u;
+        if (use_hot_tri)
+        {
+            uvec4 hw1 = wf_hot_lamp_uvec4(hat + 4u);
+            vec2 h0 = unpackHalf2x16(hw1.x);
+            vec2 h1 = unpackHalf2x16(hw1.y);
+            vec2 h2 = unpackHalf2x16(hw1.z);
+            e1 = vec3(h0.x, h0.y, h1.x);
+            e2 = vec3(h1.y, h2.x, h2.y);
+            col_pk = hw1.w;
+        }
+        else
+        {
+            uint at = LT2_BAKE_LAMPS_AT + (k << 4u);
+            e1 = vec3(wf_lamp_float(at + 4u), wf_lamp_float(at + 5u), wf_lamp_float(at + 6u));
+            e2 = vec3(wf_lamp_float(at + 8u), wf_lamp_float(at + 9u), wf_lamp_float(at + 10u));
+        }
         vec3 facing = cross(e1, e2);
-        vec3 rel = p - p0;
-        if (dot(facing, rel) < -1.0e-5 * (is_quad ? area : 2.0 * area))
-            return vec3(0.0);
         float f2 = dot(facing, facing);
         if (!(f2 > 1.0e-24))
             return vec3(0.0);
         float inv_f = inversesqrt(f2);
+        float mag_f = f2 * inv_f;
+        vec3 rel = p - p0;
+        if (dot(facing, rel) < -1.0e-5 * mag_f)
+            return vec3(0.0);
+        float area = is_quad ? mag_f : (0.5 * mag_f);
         float fixture_fade = 1.0;
         if (base_kind == LT2_BAKE_LAMP_FIXTURE)
         {
@@ -310,7 +340,14 @@ vec3 pt_wf_lamp_fast_ex(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi,
         if (lit <= 0.0)
             return vec3(0.0);
         y = wf_offset(y, normal);
-        vec3 col = vec3(wf_lamp_float(at + 12u), wf_lamp_float(at + 13u), wf_lamp_float(at + 14u));
+        vec3 col;
+        if (use_hot_tri)
+            col = wf_unpack_rgb9e5(col_pk);
+        else
+        {
+            uint at = LT2_BAKE_LAMPS_AT + (k << 4u);
+            col = vec3(wf_lamp_float(at + 12u), wf_lamp_float(at + 13u), wf_lamp_float(at + 14u));
+        }
         if ((kind & LT2_BAKE_LAMP_ANIMATED) != 0u)
         {
             col = pt_wf_lamp_animated_radiance(kind_word, b1_tri, b2_tri, col);
@@ -321,7 +358,9 @@ vec3 pt_wf_lamp_fast_ex(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi,
         bound = wf_luminance(col) * fixture_fade * min(1.0, area / (LT2_BAKE_PI * d2_eff));
         return col * (fixture_fade * emitting * lit / (LT2_BAKE_PI * d2_eff));
     }
-    uint index = wf_lamp_word(at + 4u);
+    uint index = hot_ok
+        ? lt2_buffers[LT2_BUFFER_HOT_LAMPS].words[hat + 4u]
+        : wf_lamp_word(LT2_BAKE_LAMPS_AT + (k << 4u) + 4u);
     if (index >= lt2_still_count())
         return vec3(0.0);
     uint row = lt2_still_row(index);
@@ -351,9 +390,22 @@ vec3 pt_wf_lamp_fast(uint k, vec3 p, vec3 n, vec3 flat_n, vec2 xi, out vec3 y, o
 vec3 pt_wf_lamp_draw_ex(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi, bool quantize_unorm16,
     bool fast_arvo, out vec3 y, out float density, out float bound, out bool is_still, out float area_scale)
 {
-    uint at = LT2_BAKE_LAMPS_AT + k * 16u;
-    vec3 p0 = vec3(wf_lamp_float(at), wf_lamp_float(at + 1u), wf_lamp_float(at + 2u));
-    uint kind_word = wf_lamp_word(at + 3u);
+    bool hot_ok = wf_hot_lamps_ready();
+    uint hat = LT2_HOT_LAMP_HEADER_WORDS + (k << 3u);
+    vec3 p0;
+    uint kind_word;
+    if (hot_ok)
+    {
+        uvec4 hw0 = wf_hot_lamp_uvec4(hat);
+        p0 = uintBitsToFloat(hw0.xyz);
+        kind_word = hw0.w;
+    }
+    else
+    {
+        uint at = LT2_BAKE_LAMPS_AT + (k << 4u);
+        p0 = vec3(wf_lamp_float(at), wf_lamp_float(at + 1u), wf_lamp_float(at + 2u));
+        kind_word = wf_lamp_word(at + 3u);
+    }
     uint kind = kind_word & ((1u << LT2_BAKE_LAMP_KIND_BITS) - 1u);
     uint base_kind = kind & LT2_BAKE_LAMP_BASE_MASK;
     bool is_quad = (kind & LT2_BAKE_LAMP_QUAD) != 0u;
@@ -365,18 +417,35 @@ vec3 pt_wf_lamp_draw_ex(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi, bool
     area_scale = 1.0;
     if (base_kind == LT2_BAKE_LAMP_TRIANGLE || base_kind == LT2_BAKE_LAMP_FIXTURE)
     {
-        vec4 w1 = wf_lamp_vec4(at + 4u);
-        vec3 e1 = w1.xyz;
-        float area = w1.w;
-        vec3 e2 = vec3(wf_lamp_float(at + 8u), wf_lamp_float(at + 9u), wf_lamp_float(at + 10u));
+        bool use_hot_tri = hot_ok && ((kind & LT2_HOT_LAMP_FALLBACK_BIT) == 0u);
+        vec3 e1, e2;
+        uint col_pk = 0u;
+        if (use_hot_tri)
+        {
+            uvec4 hw1 = wf_hot_lamp_uvec4(hat + 4u);
+            vec2 h0 = unpackHalf2x16(hw1.x);
+            vec2 h1 = unpackHalf2x16(hw1.y);
+            vec2 h2 = unpackHalf2x16(hw1.z);
+            e1 = vec3(h0.x, h0.y, h1.x);
+            e2 = vec3(h1.y, h2.x, h2.y);
+            col_pk = hw1.w;
+        }
+        else
+        {
+            uint at = LT2_BAKE_LAMPS_AT + (k << 4u);
+            e1 = vec3(wf_lamp_float(at + 4u), wf_lamp_float(at + 5u), wf_lamp_float(at + 6u));
+            e2 = vec3(wf_lamp_float(at + 8u), wf_lamp_float(at + 9u), wf_lamp_float(at + 10u));
+        }
         vec3 facing = cross(e1, e2);
-        vec3 rel = p - p0;
-        if (dot(facing, rel) < -1.0e-5 * (is_quad ? area : 2.0 * area))
-            return vec3(0.0);
         float f2 = dot(facing, facing);
         if (!(f2 > 1.0e-24))
             return vec3(0.0);
         float inv_f = inversesqrt(f2);
+        float mag_f = f2 * inv_f;
+        vec3 rel = p - p0;
+        if (dot(facing, rel) < -1.0e-5 * mag_f)
+            return vec3(0.0);
+        float area = is_quad ? mag_f : (0.5 * mag_f);
         float fixture_fade = 1.0;
         if (base_kind == LT2_BAKE_LAMP_FIXTURE)
         {
@@ -444,7 +513,14 @@ vec3 pt_wf_lamp_draw_ex(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi, bool
         if (lit <= 0.0)
             return vec3(0.0);
         y = wf_offset(y, normal);
-        vec3 col = vec3(wf_lamp_float(at + 12u), wf_lamp_float(at + 13u), wf_lamp_float(at + 14u));
+        vec3 col;
+        if (use_hot_tri)
+            col = wf_unpack_rgb9e5(col_pk);
+        else
+        {
+            uint at = LT2_BAKE_LAMPS_AT + (k << 4u);
+            col = vec3(wf_lamp_float(at + 12u), wf_lamp_float(at + 13u), wf_lamp_float(at + 14u));
+        }
         if ((kind & LT2_BAKE_LAMP_ANIMATED) != 0u)
         {
             col = pt_wf_lamp_animated_radiance(kind_word, b1_tri, b2_tri, col);
@@ -455,7 +531,9 @@ vec3 pt_wf_lamp_draw_ex(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi, bool
         bound = wf_luminance(col) * fixture_fade * min(1.0, area / (LT2_BAKE_PI * d2_eff));
         return col * (fixture_fade * emitting * lit / (LT2_BAKE_PI * d2_eff));
     }
-    uint index = wf_lamp_word(at + 4u);
+    uint index = hot_ok
+        ? lt2_buffers[LT2_BUFFER_HOT_LAMPS].words[hat + 4u]
+        : wf_lamp_word(LT2_BAKE_LAMPS_AT + (k << 4u) + 4u);
     if (index >= lt2_still_count())
         return vec3(0.0);
     uint row = lt2_still_row(index);
@@ -483,8 +561,8 @@ float pt_lamp_target(PtVertex v, vec3 f, vec3 y, uint lamp)
 {
     vec3 l = normalize(y - v.p);
     vec3 response = v.diffuse * pt_diffuse_share(v, l);
-    uint kind = wf_lamp_word(LT2_BAKE_LAMPS_AT + lamp * 16u + 3u) & 255u;
-    if (!pt_mirror(v) || kind == LT2_BAKE_LAMP_STILL)
+    uint kind = wf_hot_lamp_kind(lamp) & 255u;
+    if (!pt_mirror(v) || (kind & LT2_BAKE_LAMP_BASE_MASK) == LT2_BAKE_LAMP_STILL)
     {
         float nl_ratio = 1.0;
         if ((kind & LT2_BAKE_LAMP_BASE_MASK) != LT2_BAKE_LAMP_STILL)
@@ -508,8 +586,8 @@ float pt_lamp_target_ris(PtVertex v, vec3 f, vec3 y, uint lamp)
 {
     vec3 l = normalize(y - v.p);
     vec3 response = v.diffuse * pt_diffuse_share(v, l);
-    uint kind = wf_lamp_word(LT2_BAKE_LAMPS_AT + lamp * 16u + 3u) & 255u;
-    if (!pt_mirror(v) || kind == LT2_BAKE_LAMP_STILL)
+    uint kind = wf_hot_lamp_kind(lamp) & 255u;
+    if (!pt_mirror(v) || (kind & LT2_BAKE_LAMP_BASE_MASK) == LT2_BAKE_LAMP_STILL)
     {
         PtVertex vs = v;
         vs.roughness = max(v.roughness, 0.15);
