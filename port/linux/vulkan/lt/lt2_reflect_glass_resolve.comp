@@ -74,11 +74,43 @@ GlassReprojParams glass_reproj_params(ivec2 half_sz)
     return rp;
 }
 
+bool glass_unpack_hist_tap(uvec2 raw, uint prev_stamp, out vec3 rad, out float t_hit)
+{
+    rad = vec3(0.0);
+    t_hit = 0.0;
+    if (prev_stamp == 0u || (raw.y >> 16u) != prev_stamp)
+        return false;
+    t_hit = unpackHalf2x16(raw.y & 0xFFFFu).x;
+    if (!(t_hit > 0.0) || isnan(t_hit) || isinf(t_hit))
+        return false;
+    rad = rwf_unpack_rgb9e5(raw.x);
+    return true;
+}
+
 bool glass_reproject_history(GlassReprojParams rp, vec3 p, vec3 v, float t_est, bool check_t,
-    float t_tol_rel, float t_tol_abs, ivec2 base, out vec3 hist_rad, out float hist_t)
+    float t_tol_rel, float t_tol_abs, ivec2 base, ivec2 quad_coord, uint prev_stamp, bool cam_still,
+    out vec3 hist_rad, out float hist_t)
 {
     hist_rad = vec3(0.0);
     hist_t = 0.0;
+    if (prev_stamp == 0u)
+        return false;
+
+    if (cam_still)
+    {
+        ivec2 tq = clamp(quad_coord, ivec2(0), rp.q_hi);
+        vec3 h_rgb;
+        float h_t;
+        if (!glass_unpack_hist_tap(texelFetch(lt2_uint[LT2_REFLECT_GLASS_HIST_PREV], tq, 0).xy,
+            prev_stamp, h_rgb, h_t))
+            return false;
+        if (check_t && abs(h_t - t_est) > max(t_tol_rel * max(t_est, h_t), t_tol_abs))
+            return false;
+        hist_rad = h_rgb;
+        hist_t = h_t;
+        return true;
+    }
+
     if (!rp.ready)
         return false;
 
@@ -105,13 +137,15 @@ bool glass_reproject_history(GlassReprojParams rp, vec3 p, vec3 v, float t_est, 
     if (abs(prev_q.x - prev_r.x) < 0.03 && abs(prev_q.y - prev_r.y) < 0.03)
     {
         ivec2 tq = clamp(ivec2(prev_r), ivec2(0), rp.q_hi);
-        vec4 h = texelFetch(lt2_float[LT2_REFLECT_GLASS_HIST_PREV], tq, 0);
-        if (!(h.a > 0.0) || any(isnan(h)) || any(isinf(h)))
+        vec3 h_rgb;
+        float h_t;
+        if (!glass_unpack_hist_tap(texelFetch(lt2_uint[LT2_REFLECT_GLASS_HIST_PREV], tq, 0).xy,
+            prev_stamp, h_rgb, h_t))
             return false;
-        if (check_t && abs(h.a - t_est) > max(t_tol_rel * max(t_est, h.a), t_tol_abs))
+        if (check_t && abs(h_t - t_est) > max(t_tol_rel * max(t_est, h_t), t_tol_abs))
             return false;
-        hist_rad = max(h.rgb, vec3(0.0));
-        hist_t = h.a;
+        hist_rad = h_rgb;
+        hist_t = h_t;
         return true;
     }
     ivec2 q0 = ivec2(floor(prev_q));
@@ -132,18 +166,20 @@ bool glass_reproject_history(GlassReprojParams rp, vec3 p, vec3 v, float t_est, 
         ivec2 tq = q0 + off[i];
         if (any(lessThan(tq, ivec2(0))) || any(greaterThan(tq, rp.q_hi)))
             continue;
-        vec4 h = texelFetch(lt2_float[LT2_REFLECT_GLASS_HIST_PREV], tq, 0);
-        if (!(h.a > 0.0) || any(isnan(h)) || any(isinf(h)))
+        vec3 h_rgb;
+        float h_t;
+        if (!glass_unpack_hist_tap(texelFetch(lt2_uint[LT2_REFLECT_GLASS_HIST_PREV], tq, 0).xy,
+            prev_stamp, h_rgb, h_t))
             continue;
         if (check_t)
         {
-            float t_diff = abs(h.a - t_est);
-            if (t_diff > max(t_tol_rel * max(t_est, h.a), t_tol_abs))
+            float t_diff = abs(h_t - t_est);
+            if (t_diff > max(t_tol_rel * max(t_est, h_t), t_tol_abs))
                 continue;
         }
         float w = w_bilin[i];
-        h_acc += max(h.rgb, vec3(0.0)) * w;
-        t_acc += h.a * w;
+        h_acc += h_rgb * w;
+        t_acc += h_t * w;
         w_sum += w;
     }
     if (!(w_sum > 0.05))
@@ -153,15 +189,119 @@ bool glass_reproject_history(GlassReprojParams rp, vec3 p, vec3 v, float t_est, 
     return true;
 }
 
+// Wave 43A: Specialized glass resolve composite matching rwf_glass_composite_quad_alpha bit-for-bit
+// while skipping 64 B/quad full-res LT2_IMAGE_FULL_INPUTS reads on strictly interior glass quads
+// (where quad_mask == 15 and all 4 cardinal same-plane LDS neighbors are active, >= 2 px from any
+// opaque frame seam).
+void glass_resolve_composite_quad(ivec2 base, uint quad_mask, vec3 p, vec3 v, float glass_dist, vec3 n,
+    vec3 radiance, float glass_alpha, ivec4 viewport, int own_block_w, bool allow_direct_lights,
+    bool is_interior_quad)
+{
+    if (quad_mask == 0u)
+        return;
+    radiance = rwf_glass_clamp_rad(radiance);
+
+    bool traced_add = own_block_w < 0;
+    bool is_pure_linear = ((traced_add ? -own_block_w : own_block_w) - 1) != 0;
+
+    float ndv_abs = abs(dot(n, v));
+    float frost_t = smoothstep(0.015, 0.25, glass_alpha);
+    vec3 f_thin, t_behind;
+    rwf_glass_thin_shell_optics(clamp(-dot(v, n), 0.0, 1.0), glass_alpha, f_thin, t_behind);
+    float edge_smooth = mix(0.86, 1.0, smoothstep(0.003, 0.025, ndv_abs));
+    float edge_frosted = smoothstep(0.02, 0.08, ndv_abs);
+    float edge_fade = traced_add ? 1.0 : mix(edge_smooth, edge_frosted, frost_t);
+    if (!(max(f_thin.r, max(f_thin.g, f_thin.b)) * edge_fade > 0.0) || any(isnan(f_thin)) || any(isinf(f_thin)))
+        return;
+
+    vec3 rad_eff = frost_t > 0.005
+        ? mix(radiance, radiance / (1.0 + 0.18 * rwf_luminance(radiance)), frost_t * 0.65)
+        : radiance;
+
+    vec3 direct_light = vec3(0.0);
+    if (!traced_add && allow_direct_lights && pass.lane[LT2_LANE_LIGHTS].y != 0u)
+    {
+        uvec2 light_range = lt2_lights_at(p);
+        if (light_range.y != 0u)
+            direct_light = rwf_glass_direct_lights(p, n, -v, glass_alpha, light_range);
+    }
+
+    ivec2 full_sz = ivec2(0);
+    bool has_border_fade = !is_interior_quad && !traced_add && (glass_dist > 0.01) && all(lessThan(viewport.xy, viewport.zw));
+    if (has_border_fade)
+    {
+        full_sz = textureSize(lt2_uint[LT2_IMAGE_FULL_INPUTS], 0);
+        has_border_fade = (full_sz.x > 1 && full_sz.y > 1);
+    }
+    ivec2 full_hi = full_sz - 1;
+    vec2 vp_min = vec2(viewport.xy);
+    vec2 vp_scale = has_border_fade ? (vec2(full_sz) / max(vec2(viewport.zw - viewport.xy), vec2(1.0))) : vec2(1.0);
+    float inv_glass_dist = 1.0 / max(glass_dist, 1.0e-3);
+
+    vec4 scr[4];
+    uvec2 cw_zw[4];
+    for (uint qi = 0u; qi < 4u; ++qi)
+    {
+        if (((quad_mask >> qi) & 1u) == 0u)
+            continue;
+        ivec2 pixel = base + ivec2(int(qi & 1u), int(qi >> 1u));
+        scr[qi] = texelFetch(lt2_float[LT2_GLASS_OWN_SCREEN], pixel, 0);
+        if (has_border_fade)
+        {
+            ivec2 g_px = clamp(ivec2((vec2(pixel) + 0.5 - vp_min) * vp_scale), ivec2(0), full_hi);
+            cw_zw[qi] = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, g_px).zw;
+        }
+    }
+
+    for (uint qi = 0u; qi < 4u; ++qi)
+    {
+        if (((quad_mask >> qi) & 1u) == 0u)
+            continue;
+        float fade = traced_add ? 1.0 :
+            (edge_fade * (has_border_fade ? rwf_glass_border_fade_from_zw(cw_zw[qi], glass_dist, inv_glass_dist) : 1.0));
+        vec3 f_eff = f_thin * fade;
+        if (!(max(f_eff.r, max(f_eff.g, f_eff.b)) > 0.0) || any(isnan(f_eff)) || any(isinf(f_eff)))
+            continue;
+        vec3 refl_rgb = max(rad_eff * f_eff + direct_light * fade, vec3(0.0));
+        if (any(isnan(refl_rgb)) || any(isinf(refl_rgb)))
+            continue;
+        vec3 keep_behind = traced_add ? vec3(1.0) : mix(vec3(1.0), t_behind, fade);
+        vec4 screen = scr[qi];
+        vec3 scr_rgb = vec3(
+            (isnan(screen.r) || isinf(screen.r)) ? 0.0 : max(screen.r, 0.0),
+            (isnan(screen.g) || isinf(screen.g)) ? 0.0 : max(screen.g, 0.0),
+            (isnan(screen.b) || isinf(screen.b)) ? 0.0 : max(screen.b, 0.0));
+        vec3 behind = is_pure_linear ? scr_rgb : rwf_fast_gamma22(scr_rgb);
+        if (!traced_add && frost_t > 0.005)
+        {
+            float b_lum = rwf_luminance(behind);
+            behind = behind * (1.0 - 0.12 * frost_t) +
+                vec3(b_lum * (0.08 * frost_t) / (1.0 + 0.5 * b_lum));
+            refl_rgb += min(rad_eff, vec3(1.2)) * (0.045 * frost_t * fade);
+        }
+        vec3 seen = behind * keep_behind + refl_rgb;
+        seen = vec3(
+            (isnan(seen.r) || isinf(seen.r)) ? 0.0 : clamp(seen.r, 0.0, 512.0),
+            (isnan(seen.g) || isinf(seen.g)) ? 0.0 : clamp(seen.g, 0.0, 512.0),
+            (isnan(seen.b) || isinf(seen.b)) ? 0.0 : clamp(seen.b, 0.0, 512.0));
+        ivec2 pixel = base + ivec2(int(qi & 1u), int(qi >> 1u));
+        imageStore(lt2_float_out[LT2_GLASS_OWN_SCREEN], pixel,
+            vec4(is_pure_linear ? seen : rwf_fast_inv_gamma22(seen), screen.a));
+    }
+}
+
 void main()
 {
     if ((own.block.y & 64) != 0)
     {
         ivec2 q = own.rectangle.xy + ivec2(gl_GlobalInvocationID.xy);
         if (all(lessThan(q, own.rectangle.zw)))
-            imageStore(lt2_float_out[LT2_REFLECT_GLASS_HIST_CURR], q, vec4(0.0));
+            imageStore(lt2_uint_out[LT2_REFLECT_GLASS_HIST_CURR], q, uvec4(0u));
         return;
     }
+
+    uint curr_stamp = uint(own.block.x) >> 16u;
+    uint prev_stamp = uint(own.block.x) & 0xFFFFu;
 
     bool clear_layer = (own.block.y & 1) != 0;
     uint frame_parity = uint((own.block.y >> 4) & 1);
@@ -255,7 +395,7 @@ void main()
     }
 
     if (!active_px && zero_inactive && all(lessThan(quad_coord, quad_max)))
-        imageStore(lt2_float_out[LT2_REFLECT_GLASS_HIST_CURR], quad_coord, vec4(0.0));
+        imageStore(lt2_uint_out[LT2_REFLECT_GLASS_HIST_CURR], quad_coord, uvec4(0u));
     bool sg_active = subgroupAny(active_px);
     if (gl_SubgroupSize >= 64u && !sg_active)
         return;
@@ -303,6 +443,7 @@ void main()
     float quad_res = valid_count > 1.0 ? clamp(length(l_sum) / valid_count, 0.0, 0.9999) : 1.0;
     vec3 disp_sum = l;
     float disp_cnt = 1.0;
+    bool card_all_active = (lid.x > 0 && lid.x < 7 && lid.y > 0 && lid.y < 7);
     const ivec2 card_d[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
     for (int ci = 0; ci < 4; ++ci)
     {
@@ -311,13 +452,20 @@ void main()
             continue;
         uvec4 npd = s_pos_dir[nc.y][nc.x];
         if (npd.w == GLASS_LDS_INACTIVE)
+        {
+            card_all_active = false;
             continue;
+        }
         vec3 dp = uintBitsToFloat(npd.xyz) - p;
         if (abs(dot(dp, n_f)) > plane_n_tol || dot(dp, dp) > max_3d2)
+        {
+            card_all_active = false;
             continue;
+        }
         disp_sum += lt2_unfold(unpackSnorm2x16(npd.w)) * 0.65;
         disp_cnt += 0.65;
     }
+    bool is_interior_quad = (quad_mask == 15u) && card_all_active;
     float disp_len = length(disp_sum);
     float nbr_res = min(quad_res, clamp(disp_len / disp_cnt, 0.0, 0.9999));
     float spread = sqrt(max(2.0 * (1.0 - nbr_res), 0.0));
@@ -487,15 +635,29 @@ void main()
     // with hoisted uniform camera constants instead of 3 serialized divergent call sites.
     vec3 out_rad = base_rad;
     float out_t = t_est;
-    if (hist_valid)
+    if (hist_valid && prev_stamp != 0u)
     {
-        ivec2 half_sz = textureSize(lt2_float[LT2_REFLECT_GLASS_HIST_PREV], 0);
-        GlassReprojParams rp = glass_reproj_params(half_sz);
+        ivec2 half_sz = textureSize(lt2_uint[LT2_REFLECT_GLASS_HIST_PREV], 0);
+        bool cam_still = all(equal(pass.camera[0].xyz, pass.previous[0].xyz)) &&
+            all(equal(pass.camera[1].xyz, pass.previous[1].xyz)) &&
+            all(equal(pass.camera[2].xyz, pass.previous[2].xyz)) &&
+            all(equal(pass.camera[3].xyz, pass.previous[3].xyz));
+        GlassReprojParams rp;
+        if (cam_still)
+        {
+            rp.ready = true;
+            rp.q_hi = half_sz - 1;
+        }
+        else
+        {
+            rp = glass_reproj_params(half_sz);
+        }
         vec3 hist_rad;
         float hist_t;
         float t_tol_rel = full_rate_temporal ? 0.32 : 0.45;
         float t_tol_abs = full_rate_temporal ? 0.40 : 0.65;
-        if (glass_reproject_history(rp, p, v, t_est, check_t, t_tol_rel, t_tol_abs, base, hist_rad, hist_t))
+        if (glass_reproject_history(rp, p, v, t_est, check_t, t_tol_rel, t_tol_abs, base, quad_coord,
+            prev_stamp, cam_still, hist_rad, hist_t))
         {
             vec3 eff_hi = clamp_hi;
             float eff_blend_w = blend_w;
@@ -523,7 +685,10 @@ void main()
     }
 
     out_rad = rwf_glass_clamp_rad(out_rad);
-    imageStore(lt2_float_out[LT2_REFLECT_GLASS_HIST_CURR], quad_coord,
-        vec4(out_rad, out_t > 0.0 ? clamp(out_t, 0.01, 64.0) : 0.0));
-    rwf_glass_composite_quad_alpha(base, quad_mask, p, l, out_rad, cut_alpha, own.viewport, own.block.w, allow_direct_lights);
+    float store_t = out_t > 0.0 ? clamp(out_t, 0.01, 64.0) : 0.0;
+    uint packed_t = packHalf2x16(vec2(store_t, 0.0)) & 0xFFFFu;
+    imageStore(lt2_uint_out[LT2_REFLECT_GLASS_HIST_CURR], quad_coord,
+        uvec4(rwf_pack_rgb9e5(out_rad), packed_t | (curr_stamp << 16u), 0u, 0u));
+    glass_resolve_composite_quad(base, quad_mask, p, v, glass_dist, n_f, out_rad, cut_alpha,
+        own.viewport, own.block.w, allow_direct_lights, is_interior_quad);
 }

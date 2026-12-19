@@ -50,7 +50,6 @@ layout(set = 0, binding = 0, std140) uniform PrimaryUniforms
 layout(set = 0, binding = 2, rgba32ui) uniform writeonly uimage2D out_inputs;
 layout(set = 0, binding = 3, rgba32ui) uniform writeonly uimage2D out_guides;
 layout(set = 0, binding = 4) uniform writeonly image2D out_diffuse;
-layout(set = 0, binding = 5) uniform writeonly image2D out_specular;
 layout(set = 0, binding = 6) uniform writeonly image2D out_emission;
 layout(set = 0, binding = 9) uniform utexture2D in_visbuf;
 layout(set = 0, binding = 10, std430) readonly buffer ShadeTileQueue

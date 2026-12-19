@@ -193,6 +193,7 @@ static struct
 	int vol_scale;
 	/* the sun's image made this frame */
 	int sun_now;
+	int grid_fresh;
 	int said;
 	/* SOTA Interactive 3D Volumetric Floor Fog & Pre-DLSS-RR Sun Shafts state */
 	int fog_sim_on;
@@ -1544,6 +1545,7 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 		/* (no fog: not this lane's grid left bound from a frame before,
 		where lane D binds none of its own; the beams in the air still
 		drawn, in clear air) */
+		volume.grid_fresh = 1;
 		if (xgpu_vulkan_lt_grid_bound(volume.grid))
 			xgpu_vulkan_lt_grid_set(NULL);
 		volume.sun_now = volume_pixels(frame, &own);
@@ -1551,12 +1553,19 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 	}
 	/* Wave 61B: RGBA16F halves volume.grid VRAM & write bandwidth (59 MB -> 29.5 MB/frame);
 	 * linearized fog colours live in row-last texels 7..9 so no RGB8 uint overflows FP16. */
-	volume.grid = xgpu_vulkan_lt2_image(volume.grid, XGPU_VULKAN_FORMAT_RGBA16F, 4 * XGPU_LT_GRID_WIDTH,
-		XGPU_LT_GRID_ROWS);
-	volume.edges = xgpu_vulkan_lt2_image(volume.edges, XGPU_VULKAN_FORMAT_RGBA32_UINT, XGPU_LT_GRID_WIDTH,
-		XGPU_LT_GRID_HEIGHT);
-	if (!volume.grid || !volume.edges)
-		return 0;
+	{
+		struct xgpu_vulkan_image *prev_grid = volume.grid;
+		struct xgpu_vulkan_image *prev_edges = volume.edges;
+
+		volume.grid = xgpu_vulkan_lt2_image(volume.grid, XGPU_VULKAN_FORMAT_RGBA16F, 4 * XGPU_LT_GRID_WIDTH,
+			XGPU_LT_GRID_ROWS);
+		volume.edges = xgpu_vulkan_lt2_image(volume.edges, XGPU_VULKAN_FORMAT_RGBA32_UINT, XGPU_LT_GRID_WIDTH,
+			XGPU_LT_GRID_HEIGHT);
+		if (!volume.grid || !volume.edges)
+			return 0;
+		if (volume.grid != prev_grid || volume.edges != prev_edges || frame->cut)
+			volume.grid_fresh = 1;
+	}
 	xgpu_vulkan_lt2_set_image(frame, VOLUME_GRID, volume.grid);
 	xgpu_vulkan_lt2_set_image(frame, VOLUME_EDGES, volume.edges);
 	if (fogged)
@@ -1572,17 +1581,19 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 	own.sun[0] = (fogged && lit > 0.0f && volume.sun_on && frame->common->lane[LT2_LANE_LIGHTS][0] != 0 &&
 		!xgpu_vulkan_lt2_sky_pvs_culled() && !xgpu_vulkan_lt2_sun_absent()) ? (int32_t)xgpu_vulkan_lt2_lights_air_stamp() : 0;
 	reproj = xgpu_vulkan_lt2_lights_air_reprojected();
-	own.sun[3] = reproj ? 1 : 0;
+	own.sun[3] = (reproj ? 1 : 0) | (volume.grid_fresh ? 2 : 0);
 	groups[0] = (XGPU_LT_GRID_WIDTH + 7) / 8;
 	groups[1] = (XGPU_LT_GRID_HEIGHT + 1 + 7) / 8;
 	groups[2] = 1;
 	if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_volume_grid.comp", groups, &own, sizeof(own), written,
 		(reproj && own.sun[0] > 0) ? 3 : 2))
 	{
+		volume.grid_fresh = 1;
 		if (xgpu_vulkan_lt_grid_bound(volume.grid))
 			xgpu_vulkan_lt_grid_set(NULL);
 		return 0;
 	}
+	volume.grid_fresh = 0;
 	/* (the first sun at the lighting's resolution where the cells do not
 	agree, with fog to light and the sun's visibility lane D wrote (own.sun's
 	stamp, 0 none), and the beams) */

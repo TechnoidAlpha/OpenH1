@@ -15,7 +15,7 @@ xgpu_vulkan_lt2_prepare() compiles upfront.
 #include <stdint.h>
 
 #define PT_KF_NONE         0u
-#define PT_KF_WAVE32       (1u << 0u)
+#define PT_KF_WAVE64       (1u << 0u) /* Opt out of Wave32-by-default on RDNA (e.g. 64-lane subgroup assumption or local_size % 32 != 0) */
 #define PT_KF_SPECIALIZED  (1u << 1u)
 
 #define PT_KERNEL_PREP_SPECS_MAX 32
@@ -106,8 +106,10 @@ const struct pt_kernel_desc *pt_kernel_desc_get(enum pt_kernel_id id);
    prep_specs[] so un-prepared runtime variants are caught immediately. */
 const char *pt_kernel_key(enum pt_kernel_id id, uint32_t spec, char *buf, size_t buf_size);
 
-/* Whether base_name requests Wave32 subgroup size on RDNA (replaces the
-   ad-hoc strcmp chain in lt2_stage_wave32_setup). */
+/* Whether base_name requests Wave32 subgroup size on RDNA.
+   Registered .comp compute kernels default to Wave32 unless flagged
+   PT_KF_WAVE64; non-.comp stages (.rgen/.rchit/.rmiss/.rahit/etc.) and
+   unknown/unregistered kernels return 0. */
 int pt_kernel_wants_wave32(const char *base_name);
 
 /* Prepare all glass and water reflection kernels & specialized variants. */

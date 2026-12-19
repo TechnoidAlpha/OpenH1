@@ -304,7 +304,8 @@ void main()
     vec3 axis = camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz);
     vec3 prev_axis = camera_axis(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz);
     float pnear = max(pass.previous[0].w, 1.0e-4), pfar = max(pass.previous[1].w, 2.0 * pnear);
-    bool reproj = own.sun.w != 0;
+    bool reproj = (own.sun.w & 1) != 0;
+    bool grid_fresh = (own.sun.w & 2) != 0;
     vec3 d_eye = eye - pass.previous[0].xyz;
     vec3 d_ax = axis - prev_axis;
     bool cam_still = dot(d_eye, d_eye) < 1.0e-6 && dot(d_ax, d_ax) < 1.0e-8 &&
@@ -342,8 +343,12 @@ void main()
         }
         return;
     }
-    imageStore(lt2_uint_out[VOLUME_EDGES], column,
-        uvec4(col_edges, packHalf2x16(carried_sun.rg), packHalf2x16(vec2(carried_sun.b, 0.0))));
+    // Wave 43A: Read previous frame's highest written live-air slice (packed in unused upper 16 bits
+    // of VOLUME_EDGES.w) BEFORE updating VOLUME_EDGES after the slice loop so occluded froxels
+    // behind solid geometry skip redundant LT2_VOLUME_AIR reads and LT2_VOLUME_GRID writes.
+    int prev_high = grid_fresh
+        ? (LT2_VOLUME_D - 1)
+        : min(int(lt2_fetch_uint(VOLUME_EDGES, column).w >> 16u), LT2_VOLUME_D - 1);
     vec2 screen = (vec2(column) + 0.5) / vec2(LT2_VOLUME_W, LT2_VOLUME_H) * 2.0 - 1.0;
     // (one unit along the eye's unjittered axis a unit of z, matching lane D's froxel grid: the point at view distance
     // z is the eye's plus it by z)
@@ -391,6 +396,8 @@ void main()
     float z_prev = 0.0;
     float ray_len = length(ray);
     bool has_dyn_lights = pass.lane[LT2_LANE_LIGHTS].y != 0u;
+    bool saw_air = false;
+    int max_air_s = -1;
     for (int s = 0; s < LT2_VOLUME_D; s++, z_prev = z, z *= z_step)
     {
         ivec2 texel = ivec2(column.x, s * LT2_VOLUME_H + column.y);
@@ -400,14 +407,79 @@ void main()
             if (reproj && !cam_still)
             {
                 lt2_volume_reproject_air(column, s, eye, axis, prev_axis, near, far, pnear, pfar, a, b);
+                if (a.a > 0.5)
+                {
+                    max_air_s = s;
+                    imageStore(lt2_float_out[LT2_VOLUME_GRID], texel, a);
+                    imageStore(lt2_float_out[LT2_VOLUME_GRID], texel + ivec2(LT2_VOLUME_W, 0), b);
+                }
+                else if (s <= prev_high)
+                {
+                    imageStore(lt2_float_out[LT2_VOLUME_GRID], texel, vec4(0.0));
+                    imageStore(lt2_float_out[LT2_VOLUME_GRID], texel + ivec2(LT2_VOLUME_W, 0), vec4(0.0));
+                }
             }
             else
             {
                 a = texelFetch(lt2_float[LT2_VOLUME_AIR], texel, 0);
-                b = texelFetch(lt2_float[LT2_VOLUME_AIR], texel + ivec2(LT2_VOLUME_W, 0), 0);
+                if (a.a > 0.5)
+                {
+                    saw_air = true;
+                    max_air_s = s;
+                    b = texelFetch(lt2_float[LT2_VOLUME_AIR], texel + ivec2(LT2_VOLUME_W, 0), 0);
+                    imageStore(lt2_float_out[LT2_VOLUME_GRID], texel, a);
+                    imageStore(lt2_float_out[LT2_VOLUME_GRID], texel + ivec2(LT2_VOLUME_W, 0), b);
+                }
+                else if (saw_air)
+                {
+                    // Lane D marks a strict prefix [0 .. marked_high] with a 3x3 column halo and
+                    // +2-slice trilinear/jitter margin behind every visible surface. Once a.a drops
+                    // below 0.5 after live air, all remaining slices s..63 are behind solid geometry:
+                    // clear only newly occluded Q0/Q1 slices (s..prev_high) and skip dead DRAM traffic.
+                    for (int cs = s; cs <= prev_high; cs++)
+                    {
+                        ivec2 ctex = ivec2(column.x, cs * LT2_VOLUME_H + column.y);
+                        imageStore(lt2_float_out[LT2_VOLUME_GRID], ctex, vec4(0.0));
+                        imageStore(lt2_float_out[LT2_VOLUME_GRID], ctex + ivec2(LT2_VOLUME_W, 0), vec4(0.0));
+                    }
+                    // On outdoor maps (!indoor_only), analytically populate slice 63 for Q2/Q3 so even
+                    // a 1-pixel sky pinhole between air_mark's 3x3 taps reads exact far-plane fog.
+                    if (!indoor_only && (fogged || screened))
+                    {
+                        float lit_share_far = lit ? min(own.mode.x, 1.0) : 0.0;
+                        vec4 light_far = mix(vec4(1.0, 1.0, 1.0, 0.0), carried, lit_share_far);
+                        float z_far = lt2_volume_z(float(LT2_VOLUME_D - 1) + 0.5, near, far);
+                        ivec2 far_texel = ivec2(column.x, (LT2_VOLUME_D - 1) * LT2_VOLUME_H + column.y);
+                        if (fogged)
+                        {
+                            vec2 after_far = fog_coverage(fog, eye, eye + ray * z_far, z_far);
+                            float da_far = max(after_far.x - before.x, 0.0) * (1.0 - before.y);
+                            float dp_far = max(after_far.y - before.y, 0.0) * (1.0 - after_far.x);
+                            vec3 step_open_far = atmospheric * da_far + planar * dp_far;
+                            vec3 base_lamp_far = atmospheric_albedo * da_far + planar_albedo * dp_far;
+                            vec3 far_scat = scattered + step_open_far * light_far.rgb + base_lamp_far * light_far.a;
+                            vec3 far_open = open_scattered + step_open_far;
+                            vec4 far_cell = vec4((far_scat + vec3(1.0e-6)) / (far_open + vec3(1.0e-6)),
+                                (1.0 - after_far.x) * (1.0 - after_far.y));
+                            imageStore(lt2_float_out[LT2_VOLUME_GRID], far_texel + ivec2(2 * LT2_VOLUME_W, 0), far_cell);
+                        }
+                        if (screened)
+                        {
+                            float after_s = fog_screen_ramp(own.screen, z_far);
+                            vec3 far_scr = screen_scattered + (after_s - screen_before) *
+                                (screen_colour * light_far.rgb + screen_albedo * light_far.a);
+                            imageStore(lt2_float_out[LT2_VOLUME_GRID], far_texel + ivec2(3 * LT2_VOLUME_W, 0),
+                                vec4(after_s, far_scr));
+                        }
+                    }
+                    break;
+                }
+                else if (s <= prev_high)
+                {
+                    imageStore(lt2_float_out[LT2_VOLUME_GRID], texel, vec4(0.0));
+                    imageStore(lt2_float_out[LT2_VOLUME_GRID], texel + ivec2(LT2_VOLUME_W, 0), vec4(0.0));
+                }
             }
-            imageStore(lt2_float_out[LT2_VOLUME_GRID], texel, a);
-            imageStore(lt2_float_out[LT2_VOLUME_GRID], texel + ivec2(LT2_VOLUME_W, 0), b);
         }
         vec4 illumination;
         if (lit && lt2_volume_light(a, b, v, open, illumination))
@@ -474,4 +546,8 @@ void main()
             imageStore(lt2_float_out[LT2_VOLUME_GRID], texel + ivec2(3 * LT2_VOLUME_W, 0), vec4(screen_before, screen_scattered));
         }
     }
+    int store_high = air ? max(max_air_s, 0) : (LT2_VOLUME_D - 1);
+    uint carried_b_hi = (packHalf2x16(vec2(carried_sun.b, 0.0)) & 0xFFFFu) | (uint(store_high) << 16u);
+    imageStore(lt2_uint_out[VOLUME_EDGES], column,
+        uvec4(col_edges, packHalf2x16(carried_sun.rg), carried_b_hi));
 }

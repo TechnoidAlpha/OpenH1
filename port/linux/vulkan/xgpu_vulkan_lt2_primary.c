@@ -357,11 +357,27 @@ static int prim_init(void)
 	return 1;
 }
 
+static int prim_kernel_wants_wave32(const char *source)
+{
+	if (!source)
+		return 0;
+	/* All 7 primary shade buckets and Mode 1 primary trace use zero subgroup ops,
+	 * zero barriers, and zero LDS: Wave32 unlocks RDNA3 VOPD dual-issue, doubles
+	 * VGPR occupancy, halves material/ray divergence across 8x4 half-tiles, and
+	 * lets empty top/bottom tile halves exit uniformly on mask_lo/mask_hi == 0.
+	 * Keep lt2_visbuf_classify.comp on default Wave64 (gl_NumSubgroups == 1u
+	 * zero-LDS / zero-barrier fast path) and lt2_visbuf_cull.comp on default. */
+	return !strncmp(source, "lt2_pt_primary_shade_", 21u) ||
+		!strcmp(source, "lt2_pt_primary_trace.comp");
+}
+
 static VkPipeline prim_make_compute(const char *source)
 {
 	VkShaderModule mod = xgpu_vulkan_lt2_kernel(source);
 	VkComputePipelineCreateInfo info;
+	VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sg_info;
 	VkPipeline pipe = VK_NULL_HANDLE;
+	int capture_stats = xgpu_vulkan_pipeline_stats_on();
 
 	if (!mod)
 	{
@@ -370,17 +386,30 @@ static VkPipeline prim_make_compute(const char *source)
 	}
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+	if (capture_stats)
+		info.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
 	info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 	info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
 	info.stage.module = mod;
 	info.stage.pName = "main";
+	if (prim_kernel_wants_wave32(source) && xgpu_vulkan_prefer_wave32())
+	{
+		memset(&sg_info, 0, sizeof(sg_info));
+		sg_info.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
+		sg_info.requiredSubgroupSize = 32u;
+		info.stage.pNext = &sg_info;
+	}
 	info.layout = prim.pipeline_layout;
-	if (prim.vkCreateComputePipelines(prim.device, prim.cache, 1, &info, NULL, &pipe) != VK_SUCCESS)
+	if (prim.vkCreateComputePipelines(prim.device, capture_stats ? VK_NULL_HANDLE : prim.cache,
+		1, &info, NULL, &pipe) != VK_SUCCESS)
 	{
 		host_logf(HOST_LOG_WARN, "vulkan: lt2 primary: failed to build compute pipeline %s", source);
 		return VK_NULL_HANDLE;
 	}
-	xgpu_vulkan_pipeline_cache_grew(1);
+	if (capture_stats)
+		xgpu_vulkan_pipeline_stats_log(pipe, source);
+	else
+		xgpu_vulkan_pipeline_cache_grew(1);
 	return pipe;
 }
 
@@ -401,6 +430,7 @@ static VkPipeline prim_make_depth_pipeline(VkFormat depth_fmt)
 	VkPipelineRenderingCreateInfo rend;
 	VkGraphicsPipelineCreateInfo info;
 	VkPipeline pipe = VK_NULL_HANDLE;
+	int capture_stats = xgpu_vulkan_pipeline_stats_on();
 
 	if (!vs || !fs || depth_fmt == VK_FORMAT_UNDEFINED)
 		return VK_NULL_HANDLE;
@@ -470,6 +500,8 @@ static VkPipeline prim_make_depth_pipeline(VkFormat depth_fmt)
 
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+	if (capture_stats)
+		info.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
 	info.pNext = &rend;
 	info.stageCount = 2;
 	info.pStages = stages;
@@ -483,12 +515,16 @@ static VkPipeline prim_make_depth_pipeline(VkFormat depth_fmt)
 	info.pDynamicState = &dyn;
 	info.layout = prim.pipeline_layout;
 
-	if (prim.vkCreateGraphicsPipelines(prim.device, prim.cache, 1, &info, NULL, &pipe) != VK_SUCCESS)
+	if (prim.vkCreateGraphicsPipelines(prim.device, capture_stats ? VK_NULL_HANDLE : prim.cache,
+		1, &info, NULL, &pipe) != VK_SUCCESS)
 	{
 		host_logf(HOST_LOG_WARN, "vulkan: lt2 primary: failed to build depth pipeline");
 		return VK_NULL_HANDLE;
 	}
-	xgpu_vulkan_pipeline_cache_grew(1);
+	if (capture_stats)
+		xgpu_vulkan_pipeline_stats_log(pipe, "lt2_primary_depth.frag");
+	else
+		xgpu_vulkan_pipeline_cache_grew(1);
 	return pipe;
 }
 
@@ -513,6 +549,7 @@ static VkPipeline prim_make_visbuf_pipeline(VkFormat depth_fmt, int variant)
 	VkPipelineRenderingCreateInfo rend;
 	VkGraphicsPipelineCreateInfo info;
 	VkPipeline pipe = VK_NULL_HANDLE;
+	int capture_stats = xgpu_vulkan_pipeline_stats_on();
 
 	if (!vs || !fs || depth_fmt == VK_FORMAT_UNDEFINED)
 		return VK_NULL_HANDLE;
@@ -615,6 +652,8 @@ static VkPipeline prim_make_visbuf_pipeline(VkFormat depth_fmt, int variant)
 
 	memset(&info, 0, sizeof(info));
 	info.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+	if (capture_stats)
+		info.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
 	info.pNext = &rend;
 	info.stageCount = 2;
 	info.pStages = stages;
@@ -628,12 +667,16 @@ static VkPipeline prim_make_visbuf_pipeline(VkFormat depth_fmt, int variant)
 	info.pDynamicState = &dyn;
 	info.layout = prim.pipeline_layout;
 
-	if (prim.vkCreateGraphicsPipelines(prim.device, prim.cache, 1, &info, NULL, &pipe) != VK_SUCCESS)
+	if (prim.vkCreateGraphicsPipelines(prim.device, capture_stats ? VK_NULL_HANDLE : prim.cache,
+		1, &info, NULL, &pipe) != VK_SUCCESS)
 	{
 		host_logf(HOST_LOG_WARN, "vulkan: lt2 primary: failed to build visbuf graphics pipeline (variant %d)", variant);
 		return VK_NULL_HANDLE;
 	}
-	xgpu_vulkan_pipeline_cache_grew(1);
+	if (capture_stats)
+		xgpu_vulkan_pipeline_stats_log(pipe, fs_name);
+	else
+		xgpu_vulkan_pipeline_cache_grew(1);
 	return pipe;
 }
 

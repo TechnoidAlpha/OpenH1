@@ -59,6 +59,68 @@ void bounce_apply_ggx_multiscatter(vec3 f_ms, inout uvec4 r_pack, inout uint r_w
     r_w1 = packHalf2x16(vec2(w_comp.b, w_b_cy.y));
 }
 
+// Wave 43A: Decode primary surface vertex from MALL-hot 8 B/px WF_IMG_HALF_MAT (4.15 MB @ 1080p)
+// instead of 2x2-strided 16 B/px full-res WF_IMG_PT_MAT (33.18 MB, 4x cache-line overfetch).
+// Only lazily queries WF_IMG_PT_MAT.y[30] on two-sided / rough-dielectric non-FP pixels that could
+// carry thin-sheet foliage transmission (0% on indoor BSP, FP weapons, and metallic/glossy surfaces).
+bool bounce_primary_vertex_from_surf(ivec2 pixel, ivec2 half_px, bool use_half_mat, uvec4 surf, out PtVertex v)
+{
+    if (surf.z == 0u)
+        return false;
+    if (!use_half_mat)
+    {
+        uvec4 w_unused, g_unused;
+        return wf_primary_vertex_from_surf(pixel, surf, v, w_unused, g_unused);
+    }
+    if ((surf.y & WF_SURF_FLAG_HAS_MAT) == 0u)
+    {
+        uvec4 w_unused, g_unused;
+        return wf_primary_vertex_surf_only(pixel, surf, v, w_unused, g_unused);
+    }
+    float depth = uintBitsToFloat(surf.z);
+    if (!(depth > 0.0) || isnan(depth) || isinf(depth))
+        return false;
+    uvec2 hmat = lt2_fetch_uint(WF_IMG_HALF_MAT, half_px).xy;
+    bool two_sided = wf_surf_two_sided(surf);
+    v.owner = surf.w;
+    vec3 ray_dir = lt2_pixel_ray(pixel, v.owner);
+    v.p = pass.camera[0].xyz + ray_dir * depth;
+    v.v = -ray_dir;
+    v.face = lt2_unfold(unpackSnorm2x16(surf.x));
+    if (any(isnan(v.face)) || any(isinf(v.face)) || !(dot(v.face, v.face) > 1.0e-8))
+        v.face = v.v;
+    float fv = dot(v.face, v.v);
+    if (fv < 0.0)
+        v.face = two_sided ? -v.face : normalize(v.face + v.v * (0.02 - fv));
+    if ((hmat.x & 0x80000000u) == 0u)
+        return false;
+    vec2 oct_base = unpackSnorm4x8(surf.y >> 16u).xy;
+    vec2 oct_fine = vec2(float((hmat.x >> 24u) & 0x7Fu), float((hmat.y >> 24u) & 0x7Fu));
+    v.n = lt2_unfold(clamp(oct_base + (oct_fine - 64.0) * (1.0 / (124.0 * 127.0)), -1.0, 1.0));
+    if (any(isnan(v.n)) || any(isinf(v.n)) || !(dot(v.n, v.n) > 1.0e-8))
+        v.n = v.face;
+    float nv = dot(v.n, v.v);
+    if (nv <= 0.0)
+        v.n = normalize(v.n + v.v * (0.02 - nv));
+    if (dot(v.n, v.face) <= 0.0)
+        v.n = v.face;
+    vec3 s_f0 = unpackUnorm4x8(hmat.x).rgb;
+    vec3 s_f90 = unpackUnorm4x8(hmat.y).rgb;
+    v.f0 = s_f0 * s_f0;
+    v.f90 = s_f90 * s_f90;
+    v.roughness = wf_surf_roughness(surf);
+    v.instance = 0xffffffffu;
+    v.triangle = LT2_BAKE_NO_TRIANGLE;
+    v.diffuse = vec3(1.0);
+    v.cone = vec2(max(depth * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4), 0.0);
+    bool maybe_foliage = two_sided ||
+        (v.owner != 0u && !lt2_first_person(v.owner) &&
+         v.roughness >= 0.30 && max(v.f0.r, max(v.f0.g, v.f0.b)) <= 0.10);
+    v.foliage = maybe_foliage && ((lt2_fetch_uint(WF_IMG_PT_MAT, pixel).y & (1u << 30u)) != 0u);
+    v.foliage_trans = v.foliage ? wf_decode_foliage_trans(pixel) : 0.0;
+    return true;
+}
+
 void main()
 {
     bool checker = (own.seed.w & WF_FLAG_CHECKER_DI) != 0u;
@@ -115,12 +177,17 @@ void main()
         in_stripe = (pixel.x < pass.rectangle.z && px_y < int(own.wf.y));
     }
 
+    bool is_anchor = quad_di || (row_split ? !is_odd_wg : wf_gi_half_anchor(pixel));
+    bool use_half_mat = use_half_surf && (own.read.w & WF_READ_FLAG_HALF_MAT) != 0;
     uvec4 surf0 = uvec4(0u);
+    uint pmap_hint = 0u;
     if (in_stripe)
     {
         surf0 = use_half_surf
             ? lt2_fetch_uint(WF_IMG_HALF_SURF_CURR, half_px)
             : lt2_fetch_uint(WF_IMG_DI_SURF_CURR, pixel);
+        if (!half_res_buf || is_anchor)
+            pmap_hint = lt2_buffers[WF_BUF_PIXEL_MAP].words[wf_pmap_index(pixel)];
     }
 
     bool odd_fast_ok = is_odd_wg && SPEC_PRIM_RAD &&
@@ -173,24 +240,17 @@ void main()
         else
         {
             PtVertex v;
-            uvec4 words, guide;
-            bool present = (surf0.z != 0u) && wf_primary_vertex_from_surf(pixel, surf0, v, words, guide);
+            bool present = (surf0.z != 0u) &&
+                bounce_primary_vertex_from_surf(pixel, half_px, use_half_mat, surf0, v);
             if (!present)
             {
                 saw_sky = true;
             }
             else
             {
-                bool is_anchor = quad_di || (row_split ? !is_odd_wg : wf_gi_half_anchor(pixel));
                 skip_pmap = (surf0.w == 0u && (surf0.y & 0x8060u) == 0u && !is_anchor);
-                uint di_hist_M = 0u;
-                bool gi_defer_px = false;
-                if (!half_res_buf || is_anchor)
-                {
-                    uint hint = lt2_buffers[WF_BUF_PIXEL_MAP].words[wf_pmap_index(pixel)];
-                    di_hist_M = hint & 0x1Fu;
-                    gi_defer_px = (hint & 0x20u) != 0u;
-                }
+                uint di_hist_M = (!half_res_buf || is_anchor) ? (pmap_hint & 0x1Fu) : 0u;
+                bool gi_defer_px = (!half_res_buf || is_anchor) && ((pmap_hint & 0x20u) != 0u);
                 origin = wf_primary_origin_from_ray(v.p, v.v, uintBitsToFloat(surf0.z), v.face, v.owner);
                 di_emit_bounce_rays(v, origin, pixel, checker, quad_di, restir_gi, restir_spec, ray_sort,
                     false, gi_defer_px, di_hist_M,

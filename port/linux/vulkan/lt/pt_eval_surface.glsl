@@ -239,59 +239,42 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
     uint corners = corners_base + prim_id * 3u;
     uint mat_word = table.words[materials_base + (prim_id >> 1u)];
     uint material = (mat_word >> ((prim_id & 1u) << 4u)) & 0xFFFFu;
+    uint pbr_hdr = pbr_mat_header(material);
+    uint pbr_domain = (pbr_hdr >> PBR_HDR_DOMAIN_SHIFT) & PBR_HDR_DOMAIN_MASK;
+    uint structure_mesh = primary_u.counts.w;
+    bool is_bsp = !is_fp && ((structure_mesh != 0u) ? (mesh == structure_mesh)
+        : (kind == 0u && pbr_domain == PBR_DOMAIN_SENV));
 
-    uint owner = table.words[prev_at + SCENE_INSTANCE_PREV_OWNER];
     uint skinned = table.words[inst_at + SCENE_INSTANCE_SKINNED];
-    uint prev_skinned = table.words[prev_at + SCENE_INSTANCE_PREV_SKINNED];
-    uint prev_flags = table.words[prev_at + SCENE_INSTANCE_PREV_FLAGS];
-    bool prev_inst_valid = (prev_flags & SCENE_INSTANCE_PREV_VALID_BIT) != 0u;
     mat4x3 to_world = primary_load_xform(inst_at + SCENE_INSTANCE_TRANSFORM);
-    mat4x3 prev_to_world = primary_load_xform(prev_at + SCENE_INSTANCE_PREV_TRANSFORM);
 
-    vec3 world_pos[3], prev_world_pos[3], local_pos[3], bind_pos[3];
-    vec3 local_n[3], local_t[3];
+    // Pass 1 (before ray-triangle intersection): load ONLY vertex indices, UVs, and world positions.
+    // Deferring normals/tangents, local/bind positions, and previous-frame transforms until after
+    // world_pos[3] and uv[3] die trims ~55 VGPRs from the peak live range (critical for Wave32
+    // occupancy and avoiding scratch spills on RDNA3/3.5).
+    uvec3 v_idx;
+    vec3 world_pos[3];
     vec2 uv[3];
-    float flip = 1.0;
 
     for (int c = 0; c < 3; c++)
     {
         uint idx = table.words[corners + uint(c)];
+        v_idx[c] = idx;
         uint attr_at = attributes + idx * 6u;
         uv[c] = vec2(uintBitsToFloat(table.words[attr_at + 0u]), uintBitsToFloat(table.words[attr_at + 1u]));
-        if ((table.words[attr_at + 5u] & 1u) != 0u)
-            flip = -1.0;
 
-        uint p_at = positions + idx * 3u;
-        vec3 bpos = uintBitsToFloat(uvec3(table.words[p_at + 0u], table.words[p_at + 1u], table.words[p_at + 2u]));
         vec3 lpos;
         if (skinned != 0u)
         {
             uint sk = (skinned - 1u) + idx * PRIMARY_SKINNED_WORDS;
             lpos = uintBitsToFloat(uvec3(hit_skinned.words[sk + 0u], hit_skinned.words[sk + 1u], hit_skinned.words[sk + 2u]));
-            vec2 a = unpackHalf2x16(hit_skinned.words[sk + 3u]);
-            vec2 b = unpackHalf2x16(hit_skinned.words[sk + 4u]);
-            vec2 d = unpackHalf2x16(hit_skinned.words[sk + 5u]);
-            local_n[c] = vec3(a, b.x);
-            local_t[c] = vec3(b.y, d);
         }
         else
         {
-            lpos = bpos;
-            local_n[c] = primary_unfold(unpackSnorm2x16(table.words[attr_at + 2u]));
-            local_t[c] = primary_unfold(unpackSnorm2x16(table.words[attr_at + 3u]));
+            uint p_at = positions + idx * 3u;
+            lpos = uintBitsToFloat(uvec3(table.words[p_at + 0u], table.words[p_at + 1u], table.words[p_at + 2u]));
         }
-        bind_pos[c] = bpos;
-        local_pos[c] = lpos;
         world_pos[c] = to_world * vec4(lpos, 1.0);
-
-        vec3 prev_lpos = lpos;
-        if (prev_inst_valid && prev_skinned != 0u)
-        {
-            uint psk = (prev_skinned - 1u) + idx * PRIMARY_SKINNED_WORDS;
-            prev_lpos = uintBitsToFloat(uvec3(hit_skinned_prev.words[psk + 0u], hit_skinned_prev.words[psk + 1u],
-                hit_skinned_prev.words[psk + 2u]));
-        }
-        prev_world_pos[c] = prev_to_world * vec4(prev_lpos, 1.0);
     }
 
     // Exact ray-triangle intersection + analytical Igehy/Schied ray differentials for +X and +Y pixels
@@ -378,14 +361,45 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
         }
     }
 
-    vec3 p_prev = w.x * prev_world_pos[0] + w.y * prev_world_pos[1] + w.z * prev_world_pos[2];
+    // Pass 2 (world_pos[3] and uv[3] are now dead): accumulate interpolated surface frame (TBN)
+    // and analytical screen-space normal differentials directly from L0-hot attributes without
+    // keeping local_n[3] / local_t[3] arrays live in registers.
+    vec3 ln_sum = vec3(0.0);
+    vec3 ldx_sum = vec3(0.0);
+    vec3 ldy_sum = vec3(0.0);
+    vec3 lt_sum = vec3(0.0);
+    float flip = 1.0;
+    for (int c = 0; c < 3; c++)
+    {
+        uint idx = v_idx[c];
+        uint attr_at = attributes + idx * 6u;
+        if ((table.words[attr_at + 5u] & 1u) != 0u)
+            flip = -1.0;
 
-    // Interpolated surface frame (TBN) in world space + analytical screen-space normal differentials
+        vec3 ln, lt;
+        if (skinned != 0u)
+        {
+            uint sk = (skinned - 1u) + idx * PRIMARY_SKINNED_WORDS;
+            vec2 a = unpackHalf2x16(hit_skinned.words[sk + 3u]);
+            vec2 b = unpackHalf2x16(hit_skinned.words[sk + 4u]);
+            vec2 d = unpackHalf2x16(hit_skinned.words[sk + 5u]);
+            ln = vec3(a, b.x);
+            lt = vec3(b.y, d);
+        }
+        else
+        {
+            ln = primary_unfold(unpackSnorm2x16(table.words[attr_at + 2u]));
+            lt = primary_unfold(unpackSnorm2x16(table.words[attr_at + 3u]));
+        }
+        vec3 n_c = dot(ln, ln) > 1.0e-12 ? normalize(ln) : vec3(0.0, 0.0, 1.0);
+        ln_sum += w[c] * n_c;
+        ldx_sum += dw_dx[c] * n_c;
+        ldy_sum += dw_dy[c] * n_c;
+        lt_sum += w[c] * lt;
+    }
+
     mat3 normal_to_world = mat3(to_world);
-    vec3 n0 = dot(local_n[0], local_n[0]) > 1.0e-12 ? normalize(local_n[0]) : vec3(0.0, 0.0, 1.0);
-    vec3 n1 = dot(local_n[1], local_n[1]) > 1.0e-12 ? normalize(local_n[1]) : vec3(0.0, 0.0, 1.0);
-    vec3 n2 = dot(local_n[2], local_n[2]) > 1.0e-12 ? normalize(local_n[2]) : vec3(0.0, 0.0, 1.0);
-    vec3 raw_n = normal_to_world * (w.x * n0 + w.y * n1 + w.z * n2);
+    vec3 raw_n = normal_to_world * ln_sum;
     float raw_n2 = dot(raw_n, raw_n);
     vec3 geo_n;
     vec3 dgeo_dx = vec3(0.0), dgeo_dy = vec3(0.0);
@@ -393,8 +407,8 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
     {
         float inv_rn = inversesqrt(raw_n2);
         geo_n = raw_n * inv_rn;
-        vec3 raw_dx = normal_to_world * (dw_dx.x * n0 + dw_dx.y * n1 + dw_dx.z * n2);
-        vec3 raw_dy = normal_to_world * (dw_dy.x * n0 + dw_dy.y * n1 + dw_dy.z * n2);
+        vec3 raw_dx = normal_to_world * ldx_sum;
+        vec3 raw_dy = normal_to_world * ldy_sum;
         dgeo_dx = (raw_dx - geo_n * dot(geo_n, raw_dx)) * inv_rn;
         dgeo_dy = (raw_dy - geo_n * dot(geo_n, raw_dy)) * inv_rn;
     }
@@ -402,7 +416,7 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
     {
         geo_n = area > 1.0e-24 ? normalize(plane) : -ray_dir;
     }
-    vec3 raw_t = normal_to_world * (w.x * local_t[0] + w.y * local_t[1] + w.z * local_t[2]);
+    vec3 raw_t = normal_to_world * lt_sum;
     raw_t = raw_t - geo_n * dot(geo_n, raw_t);
     vec3 T;
     if (dot(raw_t, raw_t) > 1.0e-12)
@@ -416,29 +430,109 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
     vec3 B = cross(geo_n, T) * flip;
     mat3 tbn = mat3(T, B, geo_n);
 
-    vec3 p_local = w.x * local_pos[0] + w.y * local_pos[1] + w.z * local_pos[2];
-    vec3 p_bind = w.x * bind_pos[0] + w.y * bind_pos[1] + w.z * bind_pos[2];
-    vec3 ng_raw = cross(local_pos[1] - local_pos[0], local_pos[2] - local_pos[0]);
-    vec3 ng_obj = dot(ng_raw, ng_raw) > 1.0e-18 ? normalize(ng_raw) : vec3(0.0, 0.0, 1.0);
     vec3 flat_w = area > 1.0e-24 ? normalize(plane) : geo_n;
-    if (dot(flat_w, geo_n) < 0.0)
-    {
+    bool flip_flat = dot(flat_w, geo_n) < 0.0;
+    if (flip_flat)
         flat_w = -flat_w;
-        ng_obj = -ng_obj;
-    }
 
-    uint pbr_hdr = pbr_mat_header(material);
-    uint pbr_domain = (pbr_hdr >> PBR_HDR_DOMAIN_SHIFT) & PBR_HDR_DOMAIN_MASK;
+#ifdef SCENERY_DISPATCH_GLSL
+    vec3 p_local = vec3(0.0);
+    vec3 p_bind = vec3(0.0);
+    vec3 lp0, lp1, lp2;
+    for (int c = 0; c < 3; c++)
+    {
+        uint idx = v_idx[c];
+        uint p_at = positions + idx * 3u;
+        vec3 bp = uintBitsToFloat(uvec3(table.words[p_at + 0u], table.words[p_at + 1u], table.words[p_at + 2u]));
+        vec3 lp = bp;
+        if (skinned != 0u)
+        {
+            uint sk = (skinned - 1u) + idx * PRIMARY_SKINNED_WORDS;
+            lp = uintBitsToFloat(uvec3(hit_skinned.words[sk + 0u], hit_skinned.words[sk + 1u], hit_skinned.words[sk + 2u]));
+        }
+        p_local += w[c] * lp;
+        p_bind += w[c] * bp;
+        if (c == 0) lp0 = lp;
+        else if (c == 1) lp1 = lp;
+        else lp2 = lp;
+    }
+    vec3 ng_raw = cross(lp1 - lp0, lp2 - lp0);
+    vec3 ng_obj = dot(ng_raw, ng_raw) > 1.0e-18 ? normalize(ng_raw) : vec3(0.0, 0.0, 1.0);
+    if (flip_flat)
+        ng_obj = -ng_obj;
+#endif
+
     bool pt_playable = (primary_u.counts.z & 4u) != 0u;
     bool pt_rough_spec_fold = (primary_u.counts.z & 8u) != 0u;
-    uint structure_mesh = primary_u.counts.w;
-    bool is_bsp = !is_fp && ((structure_mesh != 0u) ? (mesh == structure_mesh)
-        : (kind == 0u && pbr_domain == PBR_DOMAIN_SENV));
-    uint out_owner = is_bsp ? 0u : owner;
+    uint out_owner = is_bsp ? 0u : table.words[prev_at + SCENE_INSTANCE_PREV_OWNER];
     bool fp_hit = is_fp || ((out_owner & 0xFFFFu) == 65535u);
     if (fp_hit && (out_owner & 0xFFFFu) != 65535u)
         out_owner = (out_owner & 0xFFFF0000u) | 65535u;
-    uint motion_w = is_bsp ? 0u : primary_motion_word(p_curr, p_prev, use_fp_cam, prev_inst_valid);
+
+#ifdef SCENERY_DISPATCH_GLSL
+    uint prev_flags = table.words[prev_at + SCENE_INSTANCE_PREV_FLAGS];
+#else
+    uint prev_flags = is_bsp ? 0u : table.words[prev_at + SCENE_INSTANCE_PREV_FLAGS];
+#endif
+    bool prev_inst_valid = (prev_flags & SCENE_INSTANCE_PREV_VALID_BIT) != 0u;
+
+    // Static BSP has zero object motion: skip prev_to_world SSBO loads (48B) and mat4x3 multiplies.
+    // Dynamic models evaluate prev_to_world * vec4(p_prev_local, 1.0) once (w.x+w.y+w.z == 1.0).
+    uint motion_w = 0u;
+    if (!is_bsp)
+    {
+        if (primary_u.counts.y == 0u)
+        {
+            motion_w = use_fp_cam ? PRIMARY_GUIDES_MOTION_FLIP : 0u;
+        }
+        else if (use_fp_cam && (primary_u.fp_depth_range.w < 0.5 || !prev_inst_valid))
+        {
+            motion_w = PRIMARY_GUIDES_MOTION_FLIP;
+        }
+        else
+        {
+            uint prev_skinned = table.words[prev_at + SCENE_INSTANCE_PREV_SKINNED];
+            vec3 p_prev_local = vec3(0.0);
+            if (prev_inst_valid && prev_skinned != 0u)
+            {
+                for (int c = 0; c < 3; c++)
+                {
+                    uint psk = (prev_skinned - 1u) + v_idx[c] * PRIMARY_SKINNED_WORDS;
+                    vec3 pl = uintBitsToFloat(uvec3(hit_skinned_prev.words[psk + 0u],
+                        hit_skinned_prev.words[psk + 1u], hit_skinned_prev.words[psk + 2u]));
+                    p_prev_local += w[c] * pl;
+                }
+            }
+            else
+            {
+#ifdef SCENERY_DISPATCH_GLSL
+                p_prev_local = p_local;
+#else
+                for (int c = 0; c < 3; c++)
+                {
+                    uint idx = v_idx[c];
+                    vec3 pl;
+                    if (skinned != 0u)
+                    {
+                        uint sk = (skinned - 1u) + idx * PRIMARY_SKINNED_WORDS;
+                        pl = uintBitsToFloat(uvec3(hit_skinned.words[sk + 0u],
+                            hit_skinned.words[sk + 1u], hit_skinned.words[sk + 2u]));
+                    }
+                    else
+                    {
+                        uint p_at = positions + idx * 3u;
+                        pl = uintBitsToFloat(uvec3(table.words[p_at + 0u],
+                            table.words[p_at + 1u], table.words[p_at + 2u]));
+                    }
+                    p_prev_local += w[c] * pl;
+                }
+#endif
+            }
+            mat4x3 prev_to_world = primary_load_xform(prev_at + SCENE_INSTANCE_PREV_TRANSFORM);
+            vec3 p_prev = prev_to_world * vec4(p_prev_local, 1.0);
+            motion_w = primary_motion_word(p_curr, p_prev, use_fp_cam, prev_inst_valid);
+        }
+    }
     uint index = material + 1u;
 
     vec3 to_eye = eye - p_curr;
@@ -450,17 +544,19 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
     ctx.is_primary = true;
     ctx.is_fp = fp_hit;
     ctx.has_derivs = true;
-    ctx.has_local = true;
-    ctx.has_local_geo = true;
-    ctx.has_bind_pos = true;
     ctx.st = st;
     ctx.dst_dx = duv_dx;
     ctx.dst_dy = duv_dy;
     ctx.world_pos = p_curr;
+#ifdef SCENERY_DISPATCH_GLSL
+    ctx.has_local = true;
+    ctx.has_local_geo = true;
+    ctx.has_bind_pos = true;
     ctx.local_pos = p_local;
     ctx.bind_pos = p_bind;
     ctx.local_geo_n = ng_obj;
     ctx.to_world = to_world;
+#endif
     ctx.geo_n = geo_n;
     ctx.flat_n = flat_w;
     ctx.tbn = tbn;
@@ -472,7 +568,9 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
     ctx.dny = dgeo_dy;
     ctx.cone_width = max(length(dpx), length(dpy));
     ctx.frame_at = primary_u.scene_at.z;
-    ctx.instance_tint = table.words[inst_at + SCENE_INSTANCE_CLUSTER];
+    if (pbr_domain == PBR_DOMAIN_CLUTTER)
+        ctx.instance_tint = table.words[inst_at + SCENE_INSTANCE_CLUSTER];
+#ifdef SCENERY_DISPATCH_GLSL
     uint inst_flags = table.words[inst_at + SCENE_INSTANCE_FLAGS];
     if ((inst_flags & SCENE_INSTANCE_ROCK_BIT) != 0u &&
         primary_u.scene_at.x > (10u * 2048u) && primary_u.scene_at.y < 10u)
@@ -492,6 +590,7 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
                 ctx.rock_ground_plane = vec4(-gplane.x, -gplane.y, 1.0, -gplane.z);
         }
     }
+#endif
     if (pbr_domain == PBR_DOMAIN_SOSO || pbr_domain == PBR_DOMAIN_SENV_ON_MODEL)
     {
         vec3 si, cc;

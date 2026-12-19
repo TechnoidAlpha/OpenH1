@@ -20,7 +20,7 @@ static const struct pt_kernel_desc pt_kernel_table[PT_KERNEL_COUNT] =
 	{
 		PT_K_WF_DI_UNIFIED,
 		"lt2_pt_wf_di_unified.comp",
-		PT_KF_WAVE32 | PT_KF_SPECIALIZED,
+		PT_KF_SPECIALIZED,
 		{
 			0x0u, 0x2u, 0x4u, 0x8u, 0xau, 0xcu,
 			0x1u, 0x3u, 0x5u, 0x9u, 0xbu, 0xdu
@@ -30,7 +30,7 @@ static const struct pt_kernel_desc pt_kernel_table[PT_KERNEL_COUNT] =
 	{
 		PT_K_WF_REGIR_BUILD,
 		"lt2_pt_regir_build.comp",
-		PT_KF_WAVE32,
+		PT_KF_NONE,
 		{ 0u },
 		0
 	},
@@ -44,14 +44,14 @@ static const struct pt_kernel_desc pt_kernel_table[PT_KERNEL_COUNT] =
 	{
 		PT_K_WF_DI_SHADE_UNIFIED,
 		"lt2_pt_wf_di_shade_unified.comp",
-		PT_KF_WAVE32,
+		PT_KF_NONE,
 		{ 0u },
 		0
 	},
 	{
 		PT_K_WF_DI_SHADE_UNIFIED_DECOUPLED,
 		"lt2_pt_wf_di_shade_unified_decoupled.comp",
-		PT_KF_WAVE32 | PT_KF_SPECIALIZED,
+		PT_KF_SPECIALIZED,
 		{
 			0x0u, 0x1u, 0x2u, 0x3u, 0x10u, 0x11u, 0x12u, 0x13u,
 			0x8u, 0x9u, 0xau, 0xbu, 0x18u, 0x19u, 0x1au, 0x1bu,
@@ -63,21 +63,21 @@ static const struct pt_kernel_desc pt_kernel_table[PT_KERNEL_COUNT] =
 	{
 		PT_K_WF_DI_VIS,
 		"lt2_pt_wf_di_vis.comp",
-		PT_KF_WAVE32 | PT_KF_SPECIALIZED,
+		PT_KF_SPECIALIZED,
 		{ 0x0u, 0x1u, 0x2u, 0x3u, 0x4u, 0x5u, 0x6u, 0x7u },
 		8
 	},
 	{
 		PT_K_WF_BOUNCE_RAYGEN,
 		"lt2_pt_wf_bounce_raygen.comp",
-		PT_KF_WAVE32 | PT_KF_SPECIALIZED,
+		PT_KF_SPECIALIZED,
 		{ 0x0u, 0x1u, 0x2u, 0x3u, 0x4u, 0x5u, 0x6u, 0x7u },
 		8
 	},
 	{
 		PT_K_WF_DI_FUSED_DECOUPLED,
 		"lt2_pt_wf_di_fused_decoupled.comp",
-		PT_KF_WAVE32 | PT_KF_SPECIALIZED,
+		PT_KF_SPECIALIZED,
 		{
 			0x0u, 0x2u, 0x6u, 0x10u, 0x12u, 0x16u,
 			0x20u, 0x22u, 0x26u, 0x30u, 0x32u, 0x36u,
@@ -119,28 +119,28 @@ static const struct pt_kernel_desc pt_kernel_table[PT_KERNEL_COUNT] =
 	{
 		PT_K_WF_TRACE,
 		"lt2_pt_wf_trace.comp",
-		PT_KF_WAVE32,
+		PT_KF_NONE,
 		{ 0u },
 		0
 	},
 	{
 		PT_K_WF_TRACE_POSFETCH,
 		"lt2_pt_wf_trace_posfetch.comp",
-		PT_KF_WAVE32,
+		PT_KF_NONE,
 		{ 0u },
 		0
 	},
 	{
 		PT_K_WF_SHADE_BSP,
 		"lt2_pt_wf_shade_bsp.comp",
-		PT_KF_WAVE32 | PT_KF_SPECIALIZED,
+		PT_KF_SPECIALIZED,
 		{ 0x0u, 0x1u, 0x2u, 0x3u },
 		4
 	},
 	{
 		PT_K_WF_SHADE_MODEL,
 		"lt2_pt_wf_shade_model.comp",
-		PT_KF_WAVE32 | PT_KF_SPECIALIZED,
+		PT_KF_SPECIALIZED,
 		{ 0x0u, 0x1u, 0x2u, 0x3u },
 		4
 	},
@@ -168,21 +168,21 @@ static const struct pt_kernel_desc pt_kernel_table[PT_KERNEL_COUNT] =
 	{
 		PT_K_WF_RESOLVE_RR,
 		"lt2_pt_wf_resolve_rr.comp",
-		PT_KF_WAVE32 | PT_KF_SPECIALIZED,
+		PT_KF_SPECIALIZED,
 		{ 0x0u, 0x1u, 0x2u, 0x3u },
 		4
 	},
 	{
 		PT_K_WF_HALF_RESOLVE,
 		"lt2_pt_wf_half_resolve.comp",
-		PT_KF_WAVE32 | PT_KF_SPECIALIZED,
+		PT_KF_SPECIALIZED,
 		{ 0x0u, 0x2u, 0x3u, 0x6u, 0x7u },
 		5
 	},
 	{
 		PT_K_WF_HALF_VIS,
 		"lt2_pt_wf_half_vis.comp",
-		PT_KF_WAVE32,
+		PT_KF_NONE,
 		{ 0u },
 		0
 	},
@@ -214,21 +214,21 @@ static const struct pt_kernel_desc pt_kernel_table[PT_KERNEL_COUNT] =
 	{
 		PT_K_RESOLVE,
 		"lt2_pt_resolve.comp",
-		PT_KF_WAVE32 | PT_KF_SPECIALIZED,
+		PT_KF_SPECIALIZED,
 		{ 0x7u, 0x3u, 0x1u, 0x0u },
 		4
 	},
 	{
 		PT_K_REBLUR_TEMPORAL,
 		"lt2_pt_reblur_temporal.comp",
-		PT_KF_WAVE32 | PT_KF_SPECIALIZED,
+		PT_KF_SPECIALIZED,
 		{ 0x0u, 0x1u, 0x2u, 0x3u },
 		4
 	},
 	{
 		PT_K_REBLUR_ATROUS,
 		"lt2_pt_reblur_atrous.comp",
-		PT_KF_WAVE32 | PT_KF_SPECIALIZED,
+		PT_KF_SPECIALIZED,
 		{ 0x0u, 0x1u, 0x2u, 0x3u, 0x4u, 0x5u },
 		6
 	},
@@ -258,35 +258,35 @@ static const struct pt_kernel_desc pt_kernel_table[PT_KERNEL_COUNT] =
 	{
 		PT_K_REFLECT_GLASS,
 		"lt2_reflect_glass.comp",
-		PT_KF_WAVE32 | PT_KF_SPECIALIZED,
+		PT_KF_SPECIALIZED,
 		{ 0x0u, 0x1u, 0x2u, 0x3u, 0x4u, 0x5u },
 		6
 	},
 	{
 		PT_K_REFLECT_GLASS_TRACE,
 		"lt2_reflect_glass_trace.comp",
-		PT_KF_WAVE32,
+		PT_KF_NONE,
 		{ 0u },
 		0
 	},
 	{
 		PT_K_REFLECT_GLASS_SHADE_BSP,
 		"lt2_reflect_glass_shade_bsp.comp",
-		PT_KF_WAVE32,
+		PT_KF_NONE,
 		{ 0u },
 		0
 	},
 	{
 		PT_K_REFLECT_GLASS_SHADE_MODEL,
 		"lt2_reflect_glass_shade_model.comp",
-		PT_KF_WAVE32,
+		PT_KF_NONE,
 		{ 0u },
 		0
 	},
 	{
 		PT_K_REFLECT_GLASS_RESOLVE,
 		"lt2_reflect_glass_resolve.comp",
-		PT_KF_WAVE32,
+		PT_KF_NONE,
 		{ 0u },
 		0
 	},
@@ -300,14 +300,14 @@ static const struct pt_kernel_desc pt_kernel_table[PT_KERNEL_COUNT] =
 	{
 		PT_K_GLASS,
 		"lt2_glass.comp",
-		PT_KF_WAVE32,
+		PT_KF_NONE,
 		{ 0u },
 		0
 	},
 	{
 		PT_K_GLASS_TRACE,
 		"lt2_glass_trace.comp",
-		PT_KF_WAVE32,
+		PT_KF_NONE,
 		{ 0u },
 		0
 	},
@@ -321,35 +321,35 @@ static const struct pt_kernel_desc pt_kernel_table[PT_KERNEL_COUNT] =
 	{
 		PT_K_REFLECT_WATER_TRACE,
 		"lt2_reflect_water_trace.comp",
-		PT_KF_WAVE32 | PT_KF_SPECIALIZED,
+		PT_KF_SPECIALIZED,
 		{ 0x1u, 0x3u, 0x5u, 0x7u },
 		4
 	},
 	{
 		PT_K_REFLECT_WATER_SHADE,
 		"lt2_reflect_water_shade.comp",
-		PT_KF_WAVE32,
+		PT_KF_NONE,
 		{ 0u },
 		0
 	},
 	{
 		PT_K_REFLECT_WATER_SHADE_BSP,
 		"lt2_reflect_water_shade_bsp.comp",
-		PT_KF_WAVE32,
+		PT_KF_NONE,
 		{ 0u },
 		0
 	},
 	{
 		PT_K_REFLECT_WATER_SHADE_MODEL,
 		"lt2_reflect_water_shade_model.comp",
-		PT_KF_WAVE32,
+		PT_KF_NONE,
 		{ 0u },
 		0
 	},
 	{
 		PT_K_WATER_UNDER,
 		"lt2_pt_water_under.comp",
-		PT_KF_WAVE32,
+		PT_KF_NONE,
 		{ 0u },
 		0
 	},
@@ -372,7 +372,7 @@ static const struct pt_kernel_desc pt_kernel_table[PT_KERNEL_COUNT] =
 	{
 		PT_K_LIGHTS_AIR,
 		"lt2_lights_air.comp",
-		PT_KF_WAVE32 | PT_KF_SPECIALIZED,
+		PT_KF_SPECIALIZED,
 		{
 			0x1u, 0x3u, 0x5u, 0x7u, 0x9u, 0xbu, 0xdu, 0xfu,
 			0x0u, 0x2u, 0x4u, 0x6u, 0x8u, 0xau, 0xcu, 0xeu
@@ -382,7 +382,7 @@ static const struct pt_kernel_desc pt_kernel_table[PT_KERNEL_COUNT] =
 	{
 		PT_K_VOLUME_SUN,
 		"lt2_volume_sun.comp",
-		PT_KF_WAVE32,
+		PT_KF_NONE,
 		{ 0u },
 		0
 	},
@@ -450,16 +450,26 @@ const char *pt_kernel_key(enum pt_kernel_id id, uint32_t spec, char *buf, size_t
 	return buf;
 }
 
+static int pt_name_is_compute(const char *base_name)
+{
+	size_t len;
+
+	if (!base_name)
+		return 0;
+	len = strlen(base_name);
+	return len > 5u && !strcmp(base_name + len - 5u, ".comp");
+}
+
 int pt_kernel_wants_wave32(const char *base_name)
 {
 	int i;
 
-	if (!base_name)
+	if (!pt_name_is_compute(base_name))
 		return 0;
 	for (i = 0; i < (int)PT_KERNEL_COUNT; i++)
 	{
 		if (pt_kernel_table[i].base_name && !strcmp(pt_kernel_table[i].base_name, base_name))
-			return (pt_kernel_table[i].flags & PT_KF_WAVE32) != 0u;
+			return (pt_kernel_table[i].flags & PT_KF_WAVE64) == 0u;
 	}
 	return 0;
 }
