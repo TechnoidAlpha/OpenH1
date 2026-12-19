@@ -70,14 +70,17 @@ footer's rules, the map's room, the words' column */
 #define GLASSED_MAP_COLUMN_X1 614.0f
 #define GLASSED_MAP_COLUMN_Y 66.0f
 #define GLASSED_MAP_ROW 23.0f
+#define GLASSED_MAP_KEY_ROW 20.0f
 #define GLASSED_MAP_RADIUS 8.0f
 /* under this scale the panel is the compact one: the map as tall as the
 view, the column so wide, in the HUD's units, its words so large */
 #define GLASSED_MAP_COMPACT_UNDER 0.75f
 #define GLASSED_MAP_COMPACT_MARGIN 8.0f
 #define GLASSED_MAP_COMPACT_COLUMN 140.0f
-#define GLASSED_MAP_COMPACT_TEXT 0.6f
+#define GLASSED_MAP_COMPACT_TEXT 0.72f
 #define GLASSED_MAP_COMPACT_SCALE 0.7f
+#define GLASSED_MAP_COMPACT_KEY_TEXT 0.6f
+#define GLASSED_MAP_COMPACT_KEY_ROW 12.0f
 
 /* the markers' sizes, their longer side (the panel's units) */
 #define GLASSED_MAP_YOU 22.0f
@@ -92,20 +95,20 @@ that the lines leave */
 /* the words' sizes in the whole panel, 1 the HUD's font's own: the title's,
 the column's; and the map's beside the column's */
 #define GLASSED_MAP_TITLE_TEXT 1.1f
-#define GLASSED_MAP_COLUMN_TEXT 0.85f
-#define GLASSED_MAP_SMALL_TEXT 0.85f
+#define GLASSED_MAP_COLUMN_TEXT 0.74f
+#define GLASSED_MAP_SMALL_TEXT 0.97f
 
 #define GLASSED_MAP_BLUE 0x002896FFUL
 #define GLASSED_MAP_PALE 0x00AAD5FFUL
 #define GLASSED_MAP_TEXT 0x0075BAFFUL
 #define GLASSED_MAP_NEXT 0x00FFE6E6UL
 #define GLASSED_MAP_RED 0x00FF552BUL
-#define GLASSED_MAP_GREY 0x006986A0UL
+#define GLASSED_MAP_GREY 0x0092A8BCUL
 /* (the glassed ground as the red over the island comes out: the key's) */
 #define GLASSED_MAP_GROUND 0x006B5A60UL
 /* the panel's fill, its top to its foot; its header and footer, darker */
-#define GLASSED_MAP_FILL_TOP 0xEE101E32UL
-#define GLASSED_MAP_FILL_FOOT 0xEE060C18UL
+#define GLASSED_MAP_FILL_TOP 0xF4101E32UL
+#define GLASSED_MAP_FILL_FOOT 0xF4060C18UL
 #define GLASSED_MAP_FILL_BAND 0x90000000UL
 
 #define GLASSED_MAP_METRES 3.048f
@@ -122,6 +125,16 @@ arrow, which points down) */
 /* the most places the lines leave room about: each marker, the beam and its
 word */
 #define GLASSED_MAP_GAPS (GLASSED_SCREEN_MAXIMUM_MARKERS + 2)
+
+/* a place's name keeps so far from what stands on the map, and stays where
+it is until it is touched; one that a player passes is this faint at the
+least, clearing over so many units */
+#define GLASSED_MAP_NAME_ROOM 3.0f
+#define GLASSED_MAP_NAME_ALPHA 0.9f
+#define GLASSED_MAP_NAME_PASSED 0.65f
+#define GLASSED_MAP_NAME_CLEARING 12.0f
+#define GLASSED_MAP_MOST_NAMES 16
+#define GLASSED_MAP_LABELS (GLASSED_SCREEN_MAXIMUM_MARKERS + 1 + GLASSED_MAP_MOST_NAMES)
 
 /* ---------- the islands' titles and their places' names (working names,
 at world places; in two lines where the second is given) */
@@ -176,6 +189,14 @@ struct hud_waypoint_arrow
 	long unused2[6];
 };
 
+/* room taken on the map, the view's units: a marker's and its words', or a
+name's */
+struct glassed_map_label
+{
+	real x0, y0, x1, y1;
+	boolean moves; /* a player's: a name under it stays */
+};
+
 /* what one view's drawing is done with */
 struct glassed_map_view
 {
@@ -191,6 +212,8 @@ struct glassed_map_view
 	real gap_x[GLASSED_MAP_GAPS];
 	real gap_y[GLASSED_MAP_GAPS];
 	real gap_radius[GLASSED_MAP_GAPS];
+	short label_count;
+	struct glassed_map_label labels[GLASSED_MAP_LABELS];
 };
 
 /* a waypoint's sprite: its arrow, its kind, and the part of its cell that
@@ -214,7 +237,21 @@ static struct glassed_map_sprite const glassed_map_crown =
 static struct glassed_map_sprite const glassed_map_pod =
 	{ "default", GLASSED_MAP_WAYPOINT_ON_SCREEN, 0.03f, 0.03f, 0.882f, 0.765f };
 
+/* where a name may go from its own place (the panel's units), the nearest
+first */
+static real const glassed_map_name_moves[][2] =
+{
+	{ 0.0f, 0.0f }, { 0.0f, -12.0f }, { 0.0f, 12.0f }, { -14.0f, 0.0f }, { 14.0f, 0.0f }, { 0.0f, -20.0f },
+	{ 0.0f, 20.0f }, { -18.0f, -14.0f }, { 18.0f, -14.0f }, { -18.0f, 14.0f }, { 18.0f, 14.0f }, { -28.0f, 0.0f },
+	{ 28.0f, 0.0f }, { 0.0f, -28.0f }, { 0.0f, 28.0f }, { -30.0f, -20.0f }, { 30.0f, -20.0f }, { -30.0f, 20.0f },
+	{ 30.0f, 20.0f }, { -42.0f, 0.0f }, { 42.0f, 0.0f }, { 0.0f, -38.0f }, { 0.0f, 38.0f }, { -44.0f, -28.0f },
+	{ 44.0f, -28.0f }, { -44.0f, 28.0f }, { 44.0f, 28.0f }, { -56.0f, 0.0f }, { 56.0f, 0.0f },
+};
+
 /* ---------- globals */
+
+/* where each view's names are (glassed_map_name_moves), so that they stay */
+static short glassed_map_name_at[MAXIMUM_LOCAL_PLAYERS][GLASSED_MAP_MOST_NAMES];
 
 /* what the map took of the game's thread while it was up, for the log's
 line once it is let go */
@@ -404,6 +441,20 @@ static real glassed_map_text_height(
 	return (real)(font->ascending_height + font->descending_height) * size;
 }
 
+/* a line of words' width at a size */
+static real glassed_map_text_width(
+	real size,
+	wchar_t const *text)
+{
+	static real_argb_color const white = { 1.0f, 1.0f, 1.0f, 1.0f };
+	rectangle2d bounds, letters, cursor;
+
+	set_rectangle2d(&bounds, 0, 0, 2000, 64);
+	draw_string_set_draw_mode(hud_get_font_index(), NONE, 0, 0, &white);
+	draw_unicode_string_compute_bounds(&bounds, text, &letters, &cursor);
+	return (real)(letters.x1 - letters.x0) * size;
+}
+
 /* a line of words from x, y (the view's units) in so much width (smaller
 where it would not fit), justified in it (0 left, 1 right, 2 centered) */
 static void glassed_map_text(
@@ -564,6 +615,89 @@ static void glassed_map_gap_add(
 	view->gap_count++;
 }
 
+static void glassed_map_label_add(
+	struct glassed_map_view *view,
+	real x0,
+	real y0,
+	real x1,
+	real y1,
+	boolean moves)
+{
+	struct glassed_map_label *label = &view->labels[view->label_count];
+
+	if (view->label_count >= GLASSED_MAP_LABELS)
+		return;
+	label->x0 = x0;
+	label->y0 = y0;
+	label->x1 = x1;
+	label->y1 = y1;
+	label->moves = moves;
+	view->label_count++;
+}
+
+/* the least room between a name, its middle at x, y, and the labels that
+move or those that do not (under 0: over one) */
+static real glassed_map_name_room(
+	struct glassed_map_view const *view,
+	real x,
+	real y,
+	real half,
+	real tall,
+	boolean moves)
+{
+	real least = 1000.0f;
+	short index;
+
+	for (index = 0; index < view->label_count; index++)
+	{
+		struct glassed_map_label const *label = &view->labels[index];
+		real across = MAX(label->x0 - (x + half), (x - half) - label->x1);
+		real down = MAX(label->y0 - (y + tall), (y - tall) - label->y1);
+
+		if (label->moves == moves)
+			least = MIN(least, MAX(across, down));
+	}
+	return least;
+}
+
+/* where a name is put (glassed_map_name_moves), half and tall half its
+size: where it was while nothing that stands touches it there, else the
+nearest place with room about it; its middle moved there */
+static short glassed_map_name_place(
+	struct glassed_map_view const *view,
+	short was,
+	real *x,
+	real *y,
+	real half,
+	real tall)
+{
+	struct glassed_map_layout const *layout = &view->layout;
+	real scale = layout->scale;
+	short result = was;
+	short index;
+
+	for (index = -1; index < (short)NUMBEROF(glassed_map_name_moves); index++)
+	{
+		short move = index < 0 ? was : index;
+		real to_x = *x + glassed_map_name_moves[move][0] * scale;
+		real to_y = *y + glassed_map_name_moves[move][1] * scale;
+
+		if (to_x - half < layout->map_x0 || to_x + half > layout->map_x1 || to_y - tall < layout->map_y0 ||
+			to_y + tall > layout->map_y1)
+		{
+			continue;
+		}
+		if (glassed_map_name_room(view, to_x, to_y, half, tall, FALSE) >= (index < 0 ? 0.0f : GLASSED_MAP_NAME_ROOM * scale))
+		{
+			result = move;
+			break;
+		}
+	}
+	*x += glassed_map_name_moves[result][0] * scale;
+	*y += glassed_map_name_moves[result][1] * scale;
+	return result;
+}
+
 /* ---------- the fire */
 
 /* a line may be drawn here: on the map, and clear of the markers */
@@ -690,9 +824,10 @@ static void glassed_map_panel(
 	menu_shape_rounded_box(layout->x0 + edge, footer, layout->x1 - edge, footer + scale, 0.0f, 0.0f, blue, 0);
 }
 
-/* the places' names: the glassed ones grey, one under a marker faint */
+/* the places' names: the glassed ones grey, each clear of what stands on
+the map, and fainter while a player passes over it */
 static void glassed_map_names(
-	struct glassed_map_view const *view,
+	struct glassed_map_view *view,
 	struct glassed_map_name const *names,
 	short count,
 	struct glassed_screen_model const *model,
@@ -703,31 +838,31 @@ static void glassed_map_names(
 	real size = GLASSED_MAP_SMALL_TEXT * layout->text;
 	real height = glassed_map_text_height(size);
 	real radius = model->radius * layout->units_per_world;
-	short index, gap;
+	short index;
 
-	for (index = 0; index < count; index++)
+	for (index = 0; index < MIN(count, GLASSED_MAP_MOST_NAMES); index++)
 	{
 		struct glassed_map_name const *name = &names[index];
-		real half = 4.0f * layout->scale * (real)MAX(ustrlen(name->line), name->line_below ? ustrlen(name->line_below) : 0);
+		real half = glassed_map_text_width(size, name->line);
 		real tall = name->line_below ? height : 0.5f * height;
-		real alpha = 0.9f;
+		short *at = &glassed_map_name_at[view->local_player_index][index];
+		real alpha;
 		boolean glassed;
 		pixel32 color;
 		real x, y;
 
+		if (name->line_below)
+			half = MAX(half, glassed_map_text_width(size, name->line_below));
+		half = 0.5f * half + layout->scale;
 		glassed_map_world_point(view, name->x, name->y, &x, &y);
 		glassed = model->fire == GLASSED_SCREEN_FIRE_ALL || (model->fire == GLASSED_SCREEN_FIRE_RING &&
 			(x - ring_x) * (x - ring_x) + (y - ring_y) * (y - ring_y) < radius * radius);
 		color = glassed ? GLASSED_MAP_GREY : GLASSED_MAP_PALE;
 		x = PIN(x, layout->map_x0 + half, layout->map_x1 - half);
-		for (gap = 0; gap < view->gap_count; gap++)
-		{
-			if (fabsf(view->gap_x[gap] - x) < half + view->gap_radius[gap] &&
-				fabsf(view->gap_y[gap] - y) < tall + view->gap_radius[gap] * 0.7f)
-			{
-				alpha = 0.3f;
-			}
-		}
+		*at = glassed_map_name_place(view, *at, &x, &y, half, tall);
+		alpha = glassed_map_name_room(view, x, y, half, tall, TRUE) / (GLASSED_MAP_NAME_CLEARING * layout->scale);
+		alpha = GLASSED_MAP_NAME_PASSED + (GLASSED_MAP_NAME_ALPHA - GLASSED_MAP_NAME_PASSED) * PIN(alpha, 0.0f, 1.0f);
+		glassed_map_label_add(view, x - half, y - tall, x + half, y + tall, FALSE);
 		glassed_map_text(view, x - 150.0f, y - tall, 300.0f, 2, size, color, alpha, name->line);
 		if (name->line_below)
 			glassed_map_text(view, x - 150.0f, y, 300.0f, 2, size, color, alpha, name->line_below);
@@ -788,6 +923,35 @@ static void glassed_map_marker(
 	}
 }
 
+/* a marker's words go to its right, or its left by the map's east edge */
+static boolean glassed_map_words_right(
+	struct glassed_map_view const *view,
+	real x)
+{
+	return x + (0.5f * GLASSED_MAP_SPRITE + 72.0f) * view->layout.scale < view->layout.map_x1;
+}
+
+/* the room a marker and its words take, the same whatever the words say */
+static void glassed_map_marker_label(
+	struct glassed_map_view *view,
+	struct glassed_screen_marker const *marker,
+	real x,
+	real y)
+{
+	real scale = view->layout.scale;
+	real half = 0.5f * GLASSED_MAP_SPRITE * scale;
+	real words = 0.0f;
+	boolean right = glassed_map_words_right(view, x);
+
+	if (marker->kind == GLASSED_SCREEN_MARKER_POD || marker->kind == GLASSED_SCREEN_MARKER_HUNTERS ||
+		marker->kind == GLASSED_SCREEN_MARKER_SQUAD)
+	{
+		words = 62.0f * scale;
+	}
+	glassed_map_label_add(view, x - half - (right ? 0.0f : words), y - half, x + half + (right ? words : 0.0f), y + half,
+		marker->kind == GLASSED_SCREEN_MARKER_YOU || marker->kind == GLASSED_SCREEN_MARKER_SQUAD);
+}
+
 /* the words beside a marker: a mate's name, a pod's count, the Hunters */
 static void glassed_map_marker_words(
 	struct glassed_map_view const *view,
@@ -832,20 +996,19 @@ static void glassed_map_marker_words(
 		return;
 	}
 	text[NUMBEROF(text) - 1] = 0;
-	/* (to its right, or its left by the map's east edge) */
-	if (x + beside + 70.0f * layout->scale < layout->map_x1)
+	if (glassed_map_words_right(view, x))
 		glassed_map_text(view, x + beside, top, layout->map_x1 - x - beside, 0, size, color, 1.0f, text);
 	else
 		glassed_map_text(view, layout->map_x0, top, x - beside - layout->map_x0, 1, size, color, 1.0f, text);
 }
 
-/* the key: each picture as it is on the map, and what it is; how far down
-it goes */
+/* the key from y down: each picture as it is on the map, and what it is;
+how far down it goes */
 static real glassed_map_key(
 	struct glassed_map_view const *view,
+	real y,
 	real beam_turn)
 {
-	/* (the first four as the map's markers) */
 	static struct
 	{
 		short kind;
@@ -856,6 +1019,8 @@ static real glassed_map_key(
 		{ GLASSED_SCREEN_MARKER_SQUAD, L"SQUAD-MATE" },
 		{ GLASSED_SCREEN_MARKER_BEACON, L"PELICAN BEACON" },
 		{ GLASSED_SCREEN_MARKER_GULAG, L"GULAG WAY IN" },
+		{ GLASSED_SCREEN_MARKER_POD, L"SUPPLY POD" },
+		{ GLASSED_SCREEN_MARKER_HUNTERS, L"HUNTERS" },
 		{ NONE, L"FIRE FRONT" },
 		{ NONE, L"NEXT SURGE" },
 		{ NONE, L"GLASSED GROUND" },
@@ -863,31 +1028,35 @@ static real glassed_map_key(
 	};
 	struct glassed_map_layout const *layout = &view->layout;
 	real scale = layout->scale;
-	real half_height = 0.5f * glassed_map_text_height(layout->text);
+	real size = layout->compact ? GLASSED_MAP_COMPACT_KEY_TEXT : layout->text;
+	real tall = layout->compact ? GLASSED_MAP_COMPACT_KEY_ROW : GLASSED_MAP_KEY_ROW * scale;
+	real half_height = 0.5f * glassed_map_text_height(size);
 	real x = layout->column_x0;
-	real y = layout->column_y;
 	short index;
 
-	for (index = 0; index < (short)NUMBEROF(rows); index++, y += GLASSED_MAP_ROW * scale)
+	/* (none in a view too small for it: split screen's on a 4:3 screen) */
+	if (y + tall * (real)NUMBEROF(rows) > layout->y1)
+		return y;
+	for (index = 0; index < (short)NUMBEROF(rows); index++, y += tall)
 	{
-		real middle = y + 0.5f * GLASSED_MAP_ROW * scale;
+		real middle = y + 0.5f * tall;
 
 		switch (index)
 		{
-		case 4:
+		case 6:
 			glassed_map_line(view, x + scale, middle, x + 17.0f * scale, middle,
 				glassed_map_color(view, GLASSED_MAP_RED, 1.0f));
 			break;
-		case 5:
+		case 7:
 			glassed_map_line(view, x, middle, x + 7.0f * scale, middle, glassed_map_color(view, GLASSED_MAP_NEXT, 1.0f));
 			glassed_map_line(view, x + 11.0f * scale, middle, x + 18.0f * scale, middle,
 				glassed_map_color(view, GLASSED_MAP_NEXT, 1.0f));
 			break;
-		case 6:
+		case 8:
 			menu_shape_rounded_box(x + scale, middle - 6.0f * scale, x + 17.0f * scale, middle + 6.0f * scale, 0.0f, 0.0f,
 				glassed_map_color(view, GLASSED_MAP_GROUND, 1.0f), 0);
 			break;
-		case 7:
+		case 9:
 			glassed_map_sprite_draw(&glassed_map_arrow, x + 9.0f * scale, middle,
 				GLASSED_MAP_SPRITE * scale, beam_turn, glassed_map_color(view, GLASSED_MAP_RED, 1.0f));
 			break;
@@ -903,7 +1072,7 @@ static real glassed_map_key(
 			break;
 		}
 		glassed_map_text(view, x + 25.0f * scale, middle - half_height, layout->column_x1 - x - 25.0f * scale, 0,
-			layout->text, GLASSED_MAP_PALE, 1.0f, rows[index].name);
+			size, GLASSED_MAP_PALE, 1.0f, rows[index].name);
 	}
 	return y;
 }
@@ -917,14 +1086,15 @@ static real glassed_map_column_line(
 {
 	struct glassed_map_layout const *layout = &view->layout;
 
-	glassed_map_text(view, layout->column_x0, y, layout->column_x1 - layout->column_x0, 0, layout->text, color, 1.0f,
-		text);
+	glassed_map_text(view, layout->column_x0, y, layout->column_x1 - layout->column_x0 - 6.0f * layout->scale, 0,
+		layout->text, color, 1.0f, text);
 	return y + (layout->compact ? glassed_map_text_height(layout->text) + 3.0f : GLASSED_MAP_ROW * layout->scale);
 }
 
 /* the column's words from y down: how far the fire is, the way to safe
-ground, the gulag's closing, the next surge and its clock */
-static void glassed_map_words(
+ground, the gulag's closing, the next surge and its clock; how far down
+they go */
+static real glassed_map_words(
 	struct glassed_map_view const *view,
 	struct glassed_screen_model const *model,
 	real y)
@@ -946,9 +1116,8 @@ static void glassed_map_words(
 		object_get_origin(unit_index, &origin);
 	if (!royale_beam_hud_state(on_island ? &origin : NULL, &beam))
 	{
-		glassed_map_column_line(view, y, GLASSED_MAP_TEXT, model->fire == GLASSED_SCREEN_FIRE_ALL ?
+		return glassed_map_column_line(view, y, GLASSED_MAP_TEXT, model->fire == GLASSED_SCREEN_FIRE_ALL ?
 			L"The whole island is glassed." : L"The fire has not come yet.");
-		return;
 	}
 	if (on_island)
 	{
@@ -977,7 +1146,7 @@ static void glassed_map_words(
 		y = glassed_map_column_line(view, y, GLASSED_MAP_TEXT, text);
 	}
 	if (beam.surge <= 0 || beam.surges <= 0)
-		return;
+		return y;
 	usnprintf(text, NUMBEROF(text) - 1, beam.holding ? L"NEXT SURGE: %d OF %d" : L"SURGE %d OF %d: NOW", beam.surge,
 		beam.surges);
 	y = glassed_map_column_line(view, y + 8.0f * layout->scale, beam.holding ? GLASSED_MAP_PALE : GLASSED_MAP_RED, text);
@@ -1000,7 +1169,9 @@ static void glassed_map_words(
 			(short)(hundredths / 100 % 60), flash, size);
 		royale_hud_timer_digits(view->local_player_index, (short)(right + 2.0f * group), (short)y,
 			(short)(hundredths % 100), flash, size);
+		y += (real)digit_height * size;
 	}
+	return y;
 }
 
 /* the whole screen; the island goes so far across and down its texture */
@@ -1037,6 +1208,7 @@ static void glassed_map_screen(
 		glassed_map_keep(view, &marker_x[index], &marker_y[index]);
 		glassed_map_gap_add(view, marker_x[index], marker_y[index],
 			model->markers[index].kind == GLASSED_SCREEN_MARKER_YOU ? GLASSED_MAP_YOU : GLASSED_MAP_SPRITE);
+		glassed_map_marker_label(view, &model->markers[index], marker_x[index], marker_y[index]);
 	}
 	if (ring)
 	{
@@ -1046,6 +1218,12 @@ static void glassed_map_screen(
 		/* (and its word beside it) */
 		glassed_map_gap_add(view, arrow_x + (arrow_x < 0.5f * (layout->map_x0 + layout->map_x1) ? 26.0f : -26.0f) * scale,
 			arrow_y, 0.8f * GLASSED_MAP_SPRITE);
+		if (arrow_x < 0.5f * (layout->map_x0 + layout->map_x1))
+			glassed_map_label_add(view, arrow_x - 10.0f * scale, arrow_y - 9.0f * scale, arrow_x + 48.0f * scale,
+				arrow_y + 9.0f * scale, FALSE);
+		else
+			glassed_map_label_add(view, arrow_x - 48.0f * scale, arrow_y - 9.0f * scale, arrow_x + 10.0f * scale,
+				arrow_y + 9.0f * scale, FALSE);
 	}
 
 	glassed_map_panel(view);
@@ -1117,7 +1295,8 @@ static void glassed_map_screen(
 		glassed_map_color(view, GLASSED_MAP_BLUE, 1.0f));
 	if (layout->compact)
 	{
-		glassed_map_words(view, model, layout->column_y);
+		/* (the key under the words) */
+		glassed_map_key(view, glassed_map_words(view, model, layout->column_y) + GLASSED_MAP_COMPACT_MARGIN, beam_turn);
 		return;
 	}
 	{
@@ -1137,7 +1316,7 @@ static void glassed_map_screen(
 		}
 		glassed_map_text(view, layout->x0 + 12.0f * scale, footer, 400.0f * scale, 0, layout->text, GLASSED_MAP_PALE, 1.0f,
 			L"LET GO TO CLOSE");
-		y = glassed_map_key(view, beam_turn) + 3.0f * scale;
+		y = glassed_map_key(view, layout->column_y, beam_turn) + 3.0f * scale;
 		menu_shape_rounded_box(layout->column_x0, y, layout->column_x1, y + scale, 0.0f, 0.0f,
 			glassed_map_color(view, GLASSED_MAP_BLUE, 1.0f), 0);
 		glassed_map_words(view, model, y + 5.0f * scale);

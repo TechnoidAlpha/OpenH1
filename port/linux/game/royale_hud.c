@@ -1047,6 +1047,10 @@ void royale_hud_draw(
 	royale_hud_draw_beacons(local_player_index, player_index);
 	if (royale_glassed())
 		royale_hud_draw_pods(local_player_index, player_index);
+	/* (the words and the counts give way to Glassed's map while its control
+	is held: glassed_map_screen.c, which has the fire's itself) */
+	if (royale_glassed() && game_engine_scoreboard_alpha(local_player_index) >= 0.5f)
+		return;
 	royale_hud_draw_state(local_player_index, player_index);
 	if (phase >= ROYALE_PHASE_INSERTION)
 		royale_hud_draw_counts(local_player_index, player_index);
