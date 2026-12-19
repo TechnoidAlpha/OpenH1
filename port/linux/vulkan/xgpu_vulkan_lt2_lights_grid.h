@@ -159,6 +159,8 @@ enum
 	                                lt/lt2_lights.glsl's LT2_HEADLIGHT_GAIN) */
 	LT2_LIGHT_STILL_COPY = 4096, /* a fixture also present in the still source list */
 	LT2_LIGHT_AREA_MRP = 16384,  /* optional Karis MRP GGX comparison mode (HALO_PT_AREA_MRP=1, default 0) */
+	LT2_LIGHT_NO_VOLUME = 32768, /* surface-only micro-emitter excluded from volumetric air grid & beams
+	                                (the list's XGPU_LT_LIGHT_NO_VOLUME) */
 	LT2_LIGHT_INSTANCES = 1024   /* an object's glow named by its emitter: texel 5's w its glowing instance's id
 	                                plus one (the ray-traced scene's; 0 none, its emitters a GLOW instance's no
 	                                ray meets), which its shadow rays pass and it leaves unlit, not its owner's

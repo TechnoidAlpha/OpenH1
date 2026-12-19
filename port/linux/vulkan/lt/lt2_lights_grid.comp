@@ -10,7 +10,7 @@
 //
 // Input buffer LT2_BUFFER_OWN_LIGHTS + 0: active_count compact 64-byte (16-word) light descriptors:
 //   words  0..3 : pos.xyz, reach
-//   words  4..7 : axis.xyz, meta (bits 0..9 slot, 10..12 shape, 13..14 prop_kind, 15 has_gel, 16 is_flashlight)
+//   words  4..7 : axis.xyz, meta (bits 0..9 slot, 10..12 shape, 13..14 prop_kind, 15 has_gel, 16 is_flashlight, 17 is_air_eligible)
 //   words  8..11: lum, floor2, inv_range2, rad
 //   word  12    : aux (half_len for LINE/RECTANGLE/CAPSULE, gel_cos for has_gel, cone_cos for SPOT without gel, else 0)
 //   words 13..15: packed int16 cell AABB (min | (max << 16)) for x, y, z
@@ -217,6 +217,7 @@ void main()
     bool has_flash = false;
     uint flash_slot = 0u;
     uint flash_prop = 0u;
+    bool flash_air = false;
     float flash_str = -1.0;
 
     for (uint bi = 0u; bi < brick_n; bi++)
@@ -249,6 +250,8 @@ void main()
         uint prop_kind = (meta >> 13u) & 3u;
         bool has_gel = ((meta >> 15u) & 1u) != 0u;
         bool is_flashlight = ((meta >> 16u) & 1u) != 0u;
+        bool is_air = ((meta >> 17u) & 1u) != 0u;
+        uint air_bit = is_air ? (1u << 18u) : 0u;
         float aux = uintBitsToFloat(lt2_buffers[LT2_GRID_META_BUFFER].words[base + 12u]);
 
         int row = int(LT2_LIGHT_ROW_CHANGING + slot);
@@ -390,22 +393,23 @@ void main()
             if (better)
             {
                 if (has_flash)
-                    grid_insert_candidate(tid, count, flash_slot | (flash_prop << 16u), flash_str);
+                    grid_insert_candidate(tid, count, flash_slot | (flash_prop << 16u) | (flash_air ? (1u << 18u) : 0u), flash_str);
                 has_flash = true;
                 flash_slot = slot;
                 flash_prop = prop_kind;
+                flash_air = is_air;
                 flash_str = strength;
             }
             else
-                grid_insert_candidate(tid, count, slot | (prop_kind << 16u), strength);
+                grid_insert_candidate(tid, count, slot | (prop_kind << 16u) | air_bit, strength);
         }
         else
-            grid_insert_candidate(tid, count, slot | (prop_kind << 16u), strength);
+            grid_insert_candidate(tid, count, slot | (prop_kind << 16u) | air_bit, strength);
     }
 
     if (has_flash)
     {
-        uint fpacked = flash_slot | (flash_prop << 16u);
+        uint fpacked = flash_slot | (flash_prop << 16u) | (flash_air ? (1u << 18u) : 0u);
         if (count < MAX_CELL_LIGHTS)
         {
             s_slot[tid][count] = fpacked;
@@ -471,8 +475,14 @@ void main()
         return;
     }
 
+    uint air_mask = 0u;
     for (uint k = 0u; k < count; k++)
-        lt2_buffers[LT2_LISTS_BUFFER].words[first + k] = s_slot[tid][k] & 0xffffu;
+    {
+        uint packed_k = s_slot[tid][k];
+        lt2_buffers[LT2_LISTS_BUFFER].words[first + k] = packed_k & 0xffffu;
+        if (k < 31u && (packed_k & (1u << 18u)) != 0u)
+            air_mask |= (1u << k);
+    }
 
     uint head_w = 0u;
     if (path_traced)
@@ -482,7 +492,7 @@ void main()
         int flash_idx = -1;
         for (uint k = 0u; k < count; k++)
         {
-            uint pk = s_slot[tid][k] >> 16u;
+            uint pk = (s_slot[tid][k] >> 16u) & 3u;
             if (pk == 1u)
                 s_str[tid][k] = -1.0;
             else if (pk >= 2u)
@@ -623,5 +633,5 @@ void main()
     }
 
     uint key = uint(c.x + 1024) | (uint(c.y + 1024) << 11u) | (uint(c.z + 512) << 22u);
-    imageStore(lt2_uint_out[LT2_IMAGE_OWN_LIGHTS], coord, uvec4(key, count, first, head_w));
+    imageStore(lt2_uint_out[LT2_IMAGE_OWN_LIGHTS], coord, uvec4(key, count, first, head_w | air_mask));
 }

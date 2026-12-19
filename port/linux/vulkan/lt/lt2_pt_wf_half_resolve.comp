@@ -1,8 +1,19 @@
-// Wavefront PT Stage 4 (Wave 38): L2/MALL-Resident True Half-Res (W/2 x H/2) ReSTIR GI + Specular Resolve.
-// Dispatched at 1/4 workgroups ((rect_w+1)/2 x (rect_h+1)/2) for 100% SIMD warp occupancy (zero idle
+// Wavefront PT Stage 4 (Wave 39C): L2/MALL-Resident True Half-Res (W/2 x H/2) ReSTIR GI + Specular Resolve.
+// Dispatched at 1/4 workgroups ((rect_w+1)/2 x (rect_h+1)/2) for 100% SIMD occupancy (zero idle
 // non-anchor lanes). Uses 4x smaller half-res GI/Spec temporal reservoirs (L2/MALL resident) and writes
 // packed indirect GI + Specular into WF_IMG_INDIRECT_HALF (RG32_UINT, W/2 x H/2) for direct fused
-// bilateral upsample + PRIM_RAD combine inside lt2_pt_resolve.comp@3 (zero LT2_IMAGE_FINAL round-trip).
+// bilateral upsample + PRIM_RAD combine inside lt2_pt_resolve.comp@3 / lt2_pt_reblur_temporal.comp@3.
+//
+// Wave 39C RDNA 3.5 Memory-Latency & Specialization Overhaul:
+//   - Collapses 11 serialized dependent global fetches into 4 overlapped parallel MLP bursts:
+//       Burst 0: {WF_BUF_PIXEL_MAP, WF_IMG_HALF_SURF_CURR}
+//       Burst 1: {WF_IMG_PT_MAT, WF_BUF_RESULTS[first_ray], WF_IMG_HALF_SURF_PREV[half_px]} overlapped with ray/face ALU
+//       Burst 2: {SPEC_INIT_POS, SPEC_INIT_RAD, SPEC_RES_POS_PREV, SPEC_RES_RAD_PREV} overlapped with f0/f90/Fresnel ALU
+//       Burst 3: {GI_INIT_POS, GI_RES_POS_PREV}
+//   - Specialization constants (HALF_SPEC_FLAGS: bit0=QUAD_DI, bit1=PLAYABLE, bit2=CAM_STILL) dead-strip
+//     checker/non-quad addressing, reference branches, and HalfReprojCam + prev_cam SGPRs on stationary cameras.
+//   - Unifies Specular & GI previous-reservoir target/Jacobian evaluation across M0==0 and M0>0 lanes (eliminates
+//     2x serialized Wave64 lockstep execution) and fuses GGX 1-fdiv BRDF + shift-Jacobian helpers across temporal/spatial.
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_basic : require
@@ -19,6 +30,17 @@
 #include "lt2_pt_wf_budget.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
+
+// Specialization constant bitmask (xgpu_vulkan_lt2.c "@<hex>"):
+//   bit 0  (0x1): QUAD_DI   - 2x2 rotating-quad anchors (strips checker/non-quad & pmap branches)
+//   bit 1  (0x2): PLAYABLE  - live playable firefly clamp/budget mode
+//   bit 2  (0x4): CAM_STILL - stationary camera & matching corners (cur_cam == prev_cam, algebraic motion reproj)
+//   bit 31      : GENERIC   - default when dispatched unspecialized (reads all mode flags at runtime)
+layout(constant_id = 0) const uint HALF_SPEC_FLAGS = 0x80000000u;
+#define HALF_SPEC_GENERIC   ((HALF_SPEC_FLAGS & 0x80000000u) != 0u)
+#define HALF_SPEC_QUAD_DI   ((HALF_SPEC_FLAGS & 1u) != 0u)
+#define HALF_SPEC_PLAYABLE  ((HALF_SPEC_FLAGS & 2u) != 0u)
+#define HALF_SPEC_CAM_STILL ((HALF_SPEC_FLAGS & 4u) != 0u)
 
 shared uvec4 s_surf[64];
 shared uvec4 s_res_pos[64];
@@ -113,75 +135,6 @@ bool half_previous_pixel(HalfReprojCam r, ivec2 p, vec3 point, uint owner, uint 
     return inside(previous, pass.rectangle) && inside(previous, pass.previous_corners);
 }
 
-// Lean primary surface decode for half_resolve: uses uniform HalfRayCam, skips unused
-// PtVertex fields and defers f0/f90 unpack via packed mat_yz (saves 4 live VGPRs across passes).
-bool half_decode_primary(HalfRayCam cur, ivec2 pixel, uvec4 surf, out PtVertex v,
-    out float depth0, out uint motion, out uvec2 mat_yz, out bool has_fresnel,
-    out bool raw_face_clean, out bool raw_n_clean)
-{
-    depth0 = uintBitsToFloat(surf.z);
-    motion = 0u;
-    mat_yz = uvec2(0u);
-    has_fresnel = false;
-    raw_face_clean = false;
-    raw_n_clean = false;
-    if (surf.z == 0u || !(depth0 > 0.0) || isnan(depth0) || isinf(depth0))
-        return false;
-
-    v.owner = surf.w;
-    v.roughness = wf_surf_roughness(surf);
-    v.diffuse = vec3(1.0);
-    v.cone = vec2(0.0);
-    v.triangle = LT2_BAKE_NO_TRIANGLE;
-    v.instance = 0xffffffffu;
-    v.foliage = false;
-    v.foliage_trans = 0.0;
-    v.f0 = vec3(0.0);
-    v.f90 = vec3(0.0);
-
-    if ((surf.y & WF_SURF_FLAG_HAS_MAT) == 0u)
-    {
-        bool two_sided = wf_surf_two_sided(surf);
-        vec3 ray_dir = half_cam_ray(cur, pixel, v.owner);
-        v.p = cur.eye + ray_dir * depth0;
-        v.v = -ray_dir;
-        v.face = lt2_unfold(unpackSnorm2x16(surf.x));
-        float fv = dot(v.face, v.v);
-        raw_face_clean = (fv >= 0.0);
-        if (fv < 0.0)
-            v.face = two_sided ? -v.face : normalize(v.face + v.v * (0.02 - fv));
-        v.n = wf_unpack_bump16(surf.y >> 16u);
-        float nv = dot(v.n, v.v);
-        raw_n_clean = (nv > 0.0);
-        if (nv <= 0.0)
-            v.n = normalize(v.n + v.v * (0.02 - nv));
-        if (dot(v.n, v.face) <= 0.0)
-        {
-            v.n = v.face;
-            raw_n_clean = false;
-        }
-        return true;
-    }
-
-    uvec4 mat = lt2_fetch_uint(WF_IMG_PT_MAT, pixel);
-    if ((mat.y & (1u << 31u)) == 0u)
-        return false;
-    bool two_sided = (mat.z & (1u << 30u)) != 0u;
-    motion = mat.w;
-    vec3 ray_dir = half_cam_ray(cur, pixel, v.owner);
-    v.p = cur.eye + ray_dir * depth0;
-    v.v = -ray_dir;
-    v.face = lt2_unfold(unpackSnorm2x16(surf.x));
-    float fv = dot(v.face, v.v);
-    raw_face_clean = (fv >= 0.0);
-    if (fv < 0.0)
-        v.face = two_sided ? -v.face : normalize(v.face + v.v * (0.02 - fv));
-    v.n = lt2_unfold(unpackSnorm2x16(mat.x));
-    mat_yz = uvec2(mat.y, mat.z);
-    has_fresnel = ((mat.y | mat.z) & 0x3FFFFFFFu) != 0u;
-    return true;
-}
-
 uvec4 wf_temporal_pos(uvec4 pos, bool glossy, bool carried)
 {
     if (carried)
@@ -218,20 +171,19 @@ float wf_pair_resolve(float w_sum, float pairs, float selected_target)
     return selected_target > 0.0 ? w_sum / (pairs * selected_target) : 0.0;
 }
 
-bool wf_needs_visibility(bool neighbor, bool glossy, uint meta, bool playable, uint owner,
-    ivec2 half_px, float t_max, bool is_sky, uint vis_stride)
+// Single-call visibility predicate: uses exact near-hit squared-distance test
+// (est_tmax < 0.12 <=> dist_v < 0.12 / 0.98 <=> dv2 < 0.01499375) so fast & slow paths never call twice.
+bool wf_needs_visibility_near(bool neighbor, bool glossy, uint meta, bool playable, uint owner,
+    ivec2 half_px, bool near_hit, uint vis_stride)
 {
     if (neighbor)
         return true;
     if ((meta & (glossy ? WF_SPEC_CARRIED : WF_GI_CARRIED)) == 0u)
         return false;
-    if (!playable || lt2_first_person(owner) || (!is_sky && t_max < 0.12))
+    if (!playable || lt2_first_person(owner) || near_hit)
         return true;
     if (vis_stride <= 1u)
         return true;
-    // Fine 4x2 Bayer interleaving on half-res anchors (no 16x16 macro-block waves):
-    // bit 0 is a 1x1 half-res checkerboard (50%/frame when moving or on dynamic objects);
-    // modulo-8 refreshes every anchor once per 8 frames when truly stationary.
     const uint b8[8] = uint[8](0u, 5u, 2u, 7u, 3u, 6u, 1u, 4u);
     uint phase = b8[((uint(half_px.y) & 1u) << 2u) | (uint(half_px.x) & 3u)] + own.seed.x;
     if (vis_stride <= 2u || owner != 0u)
@@ -239,58 +191,281 @@ bool wf_needs_visibility(bool neighbor, bool glossy, uint meta, bool playable, u
     return (phase & 7u) == 0u;
 }
 
-// Fused GI reconnection Jacobian + source-domain target evaluation: computes the source
-// and destination vectors/distances ONCE instead of calling wf_gi_jacobian + wf_gi_target twice.
-// Matches wf_gi_jacobian(x_src, x_dst, pos, n_s) and wf_gi_target(x_src, n_src, face_src, pos, n_s, L_o) identically.
+// Lean 1-fdiv GGX specular * cos(nl) evaluator matching pt_specular(vs, l) * nl verbatim for
+// spec_eligible receivers (r_eff = max(roughness, 0.10), precomputed alpha2 / nv_eff / sv_eff).
+vec3 half_spec_brdf_cos(vec3 n, vec3 v_dir, vec3 f0, vec3 f90,
+    float alpha2, float nv, float nv_eff, float sv_eff, vec3 l)
+{
+    float nl = max(dot(n, l), 0.0);
+    if (nl <= 0.0 || nv <= 0.0)
+        return vec3(0.0);
+    vec3 h_sum = v_dir + l;
+    float h_len2 = dot(h_sum, h_sum);
+    if (!(h_len2 > 1.0e-12))
+        return vec3(0.0);
+    vec3 h = h_sum * inversesqrt(h_len2);
+    float nh = max(dot(n, h), 0.0);
+    float den = (1.0 - nh * nh) + nh * nh * alpha2;
+    float denom_g = max(nl * sv_eff + nv_eff * pt_smith(nl, alpha2), 1.0e-8);
+    float denom_d = max(den * den, 1.0e-14);
+    float t = 1.0 - clamp(dot(v_dir, h), 0.0, 1.0);
+    float t2 = t * t;
+    vec3 fres = f0 + (f90 - f0) * (t2 * t2 * t);
+    vec3 spec = fres * ((0.5 * alpha2 * nl) / (denom_g * denom_d));
+    if (any(isnan(spec)) || any(isinf(spec)))
+        return vec3(0.0);
+    return max(spec, vec3(0.0));
+}
+
+// Precomputed-receiver wf_spec_response: skips redundant alpha2 / pt_smith(nv_eff) / f0==0 checks.
+vec3 half_spec_response_fast(vec3 p, vec3 n, vec3 v_dir, vec3 face, vec3 f0, vec3 f90,
+    float alpha2, float nv, float nv_eff, float sv_eff, vec4 pos, vec3 n_s, out vec3 wi)
+{
+    wi = vec3(0.0);
+    if (pos.w == 0.0)
+        return vec3(0.0);
+    if (pos.w < 0.0)
+    {
+        float l2 = dot(pos.xyz, pos.xyz);
+        if (!(l2 > 1.0e-8))
+            return vec3(0.0);
+        wi = pos.xyz * inversesqrt(l2);
+    }
+    else
+    {
+        vec3 to = pos.xyz - p;
+        float d2 = dot(to, to);
+        if (!(d2 > 1.0e-6))
+            return vec3(0.0);
+        wi = to * inversesqrt(d2);
+        if (!(dot(n_s, -wi) > 1.0e-3))
+            return vec3(0.0);
+    }
+    if (dot(face, wi) <= 0.0)
+        return vec3(0.0);
+    return half_spec_brdf_cos(n, v_dir, f0, f90, alpha2, nv, nv_eff, sv_eff, wi);
+}
+
+// Precomputed-receiver wf_spec_vndf_pdf_pi: reuses alpha2, nv, sv_vndf.
+float half_spec_vndf_pdf_pi(vec3 n, vec3 v_dir, float alpha2, float nv, float sv_vndf, vec3 wi)
+{
+    float nl = max(dot(n, wi), 0.0);
+    if (nv <= 1.0e-5 || nl <= 1.0e-5)
+        return 0.0;
+    vec3 h_sum = v_dir + wi;
+    float hl2 = dot(h_sum, h_sum);
+    if (!(hl2 > 1.0e-12))
+        return 0.0;
+    vec3 h = h_sum * inversesqrt(hl2);
+    float nh = max(dot(n, h), 0.0);
+    float den = (1.0 - nh * nh) + nh * nh * alpha2;
+    return alpha2 / max(2.0 * den * den * (nv + sv_vndf), 1.0e-14);
+}
+
+// Fused Specular shift-Jacobian (limit 2.5) + source-domain GGX target evaluation.
+// Computes to_src/to_dst and inversesqrts ONCE and evaluates half_spec_brdf_cos at a single site.
+float half_spec_shift_jac_and_src_target(vec3 x_src, vec3 n_src, vec3 v_src, vec3 face_src,
+    vec3 f0, vec3 f90, float a2_src, float nv_src, float nve_src, float sve_src,
+    vec3 x_dst, vec4 pos, vec3 n_s, vec3 L_o, out float src_target)
+{
+    src_target = 0.0;
+    if (pos.w == 0.0)
+        return 0.0;
+    vec3 wi_src;
+    float J;
+    if (pos.w < 0.0)
+    {
+        float l2 = dot(pos.xyz, pos.xyz);
+        if (!(l2 > 1.0e-8))
+            return 1.0;
+        wi_src = pos.xyz * inversesqrt(l2);
+        J = 1.0;
+    }
+    else
+    {
+        vec3 to_src = pos.xyz - x_src;
+        vec3 to_dst = pos.xyz - x_dst;
+        float d_src2 = dot(to_src, to_src);
+        float d_dst2 = dot(to_dst, to_dst);
+        if (!(d_src2 >= 1.6e-3) || !(d_dst2 >= 1.6e-3))
+            return 0.0;
+        wi_src = to_src * inversesqrt(d_src2);
+        vec3 wi_dst = to_dst * inversesqrt(d_dst2);
+        float cos_src = dot(n_s, -wi_src);
+        float cos_dst = dot(n_s, -wi_dst);
+        if (!(cos_src > 1.0e-3) || !(cos_dst > 1.0e-3))
+            return 0.0;
+        float a = cos_dst * d_src2;
+        float b = cos_src * d_dst2;
+        if (max(a, b) > 2.5 * min(a, b))
+            return 0.0;
+        J = a / b;
+    }
+    if (dot(face_src, wi_src) > 0.0)
+        src_target = wf_luminance(L_o * half_spec_brdf_cos(n_src, v_src, f0, f90, a2_src, nv_src, nve_src, sve_src, wi_src));
+    return J;
+}
+
+// Fused Specular spatial shift-Jacobian (src=neighbor q -> dst=center p) + BOTH receiver targets.
+// Rejects Jacobian failures BEFORE running either GGX BRDF and computes to_src/to_dst ONCE (saves 4x rsq + 2x GGX).
+float half_spec_shift_jac_and_both_targets(vec3 x_src, vec3 n_src, vec3 v_src, vec3 face_src,
+    float a2_src, float nv_src, float nve_src, float sve_src,
+    vec3 x_dst, vec3 n_dst, vec3 v_dst, vec3 face_dst,
+    float a2_dst, float nv_dst, float nve_dst, float sve_dst,
+    vec3 f0, vec3 f90, vec4 pos, vec3 n_s, vec3 L_o,
+    out float dst_target, out float src_target)
+{
+    dst_target = 0.0;
+    src_target = 0.0;
+    if (pos.w == 0.0)
+        return 0.0;
+    vec3 wi_src, wi_dst;
+    float J;
+    if (pos.w < 0.0)
+    {
+        float l2 = dot(pos.xyz, pos.xyz);
+        if (!(l2 > 1.0e-8))
+            return 0.0;
+        wi_src = pos.xyz * inversesqrt(l2);
+        wi_dst = wi_src;
+        J = 1.0;
+    }
+    else
+    {
+        vec3 to_src = pos.xyz - x_src;
+        vec3 to_dst = pos.xyz - x_dst;
+        float d_src2 = dot(to_src, to_src);
+        float d_dst2 = dot(to_dst, to_dst);
+        if (!(d_src2 >= 1.6e-3) || !(d_dst2 >= 1.6e-3))
+            return 0.0;
+        wi_src = to_src * inversesqrt(d_src2);
+        wi_dst = to_dst * inversesqrt(d_dst2);
+        float cos_src = dot(n_s, -wi_src);
+        float cos_dst = dot(n_s, -wi_dst);
+        if (!(cos_src > 1.0e-3) || !(cos_dst > 1.0e-3))
+            return 0.0;
+        float a = cos_dst * d_src2;
+        float b = cos_src * d_dst2;
+        if (max(a, b) > 2.5 * min(a, b))
+            return 0.0;
+        J = a / b;
+    }
+    if (dot(face_dst, wi_dst) <= 0.0)
+        return 0.0;
+    dst_target = wf_luminance(L_o * half_spec_brdf_cos(n_dst, v_dst, f0, f90, a2_dst, nv_dst, nve_dst, sve_dst, wi_dst));
+    if (!(dst_target > 0.0))
+        return 0.0;
+    if (dot(face_src, wi_src) > 0.0)
+        src_target = wf_luminance(L_o * half_spec_brdf_cos(n_src, v_src, f0, f90, a2_src, nv_src, nve_src, sve_src, wi_src));
+    return J;
+}
+
+// Fused GI reconnection Jacobian + source-domain target evaluation (single target site).
 float half_gi_shift_jac_and_src_target(vec3 x_src, vec3 n_src, vec3 face_src, vec3 x_dst,
     vec4 pos, vec3 n_s, vec3 L_o, out float src_target)
 {
     src_target = 0.0;
     if (pos.w == 0.0)
         return 0.0;
+    vec3 wi_src;
+    float J;
     if (pos.w < 0.0)
     {
         float l2 = dot(pos.xyz, pos.xyz);
-        if (l2 > 1.0e-8)
-        {
-            vec3 wi = pos.xyz * inversesqrt(l2);
-            if (dot(face_src, wi) > 0.0)
-            {
-                float cos_s = dot(n_src, wi);
-                if (cos_s > 0.0)
-                    src_target = wf_luminance(L_o) * cos_s;
-            }
-        }
-        return 1.0;
+        if (!(l2 > 1.0e-8))
+            return 1.0;
+        wi_src = pos.xyz * inversesqrt(l2);
+        J = 1.0;
     }
-    vec3 to_src = pos.xyz - x_src;
-    vec3 to_dst = pos.xyz - x_dst;
-    float d_src2 = dot(to_src, to_src);
-    float d_dst2 = dot(to_dst, to_dst);
-    if (!(d_src2 >= 1.6e-3) || !(d_dst2 >= 1.6e-3))
-        return 0.0;
-    vec3 wi_src = to_src * inversesqrt(d_src2);
-    vec3 wi_dst = to_dst * inversesqrt(d_dst2);
-    float cos_src = dot(n_s, -wi_src);
-    float cos_dst = dot(n_s, -wi_dst);
-    if (!(cos_src > 1.0e-3) || !(cos_dst > 1.0e-3))
-        return 0.0;
-    float a = cos_dst * d_src2;
-    float b = cos_src * d_dst2;
-    if (max(a, b) > 4.0 * min(a, b))
-        return 0.0;
+    else
+    {
+        vec3 to_src = pos.xyz - x_src;
+        vec3 to_dst = pos.xyz - x_dst;
+        float d_src2 = dot(to_src, to_src);
+        float d_dst2 = dot(to_dst, to_dst);
+        if (!(d_src2 >= 1.6e-3) || !(d_dst2 >= 1.6e-3))
+            return 0.0;
+        wi_src = to_src * inversesqrt(d_src2);
+        vec3 wi_dst = to_dst * inversesqrt(d_dst2);
+        float cos_src = dot(n_s, -wi_src);
+        float cos_dst = dot(n_s, -wi_dst);
+        if (!(cos_src > 1.0e-3) || !(cos_dst > 1.0e-3))
+            return 0.0;
+        float a = cos_dst * d_src2;
+        float b = cos_src * d_dst2;
+        if (max(a, b) > 4.0 * min(a, b))
+            return 0.0;
+        J = a / b;
+    }
     if (dot(face_src, wi_src) > 0.0)
     {
         float cos_v = dot(n_src, wi_src);
         if (cos_v > 0.0)
             src_target = wf_luminance(L_o) * cos_v;
     }
-    return a / b;
+    return J;
+}
+
+// Fused GI spatial shift-Jacobian + BOTH receiver targets from one pair of inversesqrts & one luminance.
+float half_gi_shift_jac_and_both_targets(vec3 x_src, vec3 n_src, vec3 face_src,
+    vec3 x_dst, vec3 n_dst, vec3 face_dst, vec4 pos, vec3 n_s, vec3 L_o,
+    out float dst_target, out float src_target)
+{
+    dst_target = 0.0;
+    src_target = 0.0;
+    if (pos.w == 0.0)
+        return 0.0;
+    vec3 wi_src, wi_dst;
+    float J;
+    if (pos.w < 0.0)
+    {
+        float l2 = dot(pos.xyz, pos.xyz);
+        if (!(l2 > 1.0e-8))
+            return 0.0;
+        wi_src = pos.xyz * inversesqrt(l2);
+        wi_dst = wi_src;
+        J = 1.0;
+    }
+    else
+    {
+        vec3 to_src = pos.xyz - x_src;
+        vec3 to_dst = pos.xyz - x_dst;
+        float d_src2 = dot(to_src, to_src);
+        float d_dst2 = dot(to_dst, to_dst);
+        if (!(d_src2 >= 1.6e-3) || !(d_dst2 >= 1.6e-3))
+            return 0.0;
+        wi_src = to_src * inversesqrt(d_src2);
+        wi_dst = to_dst * inversesqrt(d_dst2);
+        float cos_src = dot(n_s, -wi_src);
+        float cos_dst = dot(n_s, -wi_dst);
+        if (!(cos_src > 1.0e-3) || !(cos_dst > 1.0e-3))
+            return 0.0;
+        float a = cos_dst * d_src2;
+        float b = cos_src * d_dst2;
+        if (max(a, b) > 4.0 * min(a, b))
+            return 0.0;
+        J = a / b;
+    }
+    if (dot(face_dst, wi_dst) <= 0.0)
+        return 0.0;
+    float cos_dst_v = dot(n_dst, wi_dst);
+    if (!(cos_dst_v > 0.0))
+        return 0.0;
+    float lum = wf_luminance(L_o);
+    dst_target = lum * cos_dst_v;
+    if (!(dst_target > 0.0))
+        return 0.0;
+    if (dot(face_src, wi_src) > 0.0)
+    {
+        float cos_src_v = dot(n_src, wi_src);
+        if (cos_src_v > 0.0)
+            src_target = lum * cos_src_v;
+    }
+    return J;
 }
 
 // Single-pass previous-surface validation returning unpacked normals, depth, and optional ray
 // so neither Pass 1 (Specular) nor Pass 2 (GI) repeats depth/plane checks or lt2_unfold().
-// Short-circuits matching face normal words BEFORE unpacking bump normal (works on glossy HAS_MAT too).
 bool half_prev_surf_match(HalfRayCam prev_cam, uvec4 curr_surf, uvec4 prev_surf, vec3 curr_p,
     vec3 curr_n, vec3 curr_face, bool raw_face_clean, bool raw_n_clean,
     ivec2 prev_px, float depth0, float expected, bool first_person,
@@ -322,8 +497,6 @@ bool half_prev_surf_match(HalfRayCam prev_cam, uvec4 curr_surf, uvec4 prev_surf,
     }
     if (!depth_ok)
         return false;
-    // Fast path when geometric face normal matches verbatim (fires on >90% of flat walls/floors,
-    // including glossy HAS_MAT surfaces on c40).
     if (prev_surf.x == curr_surf.x && raw_face_clean)
     {
         out_depth = prev_depth;
@@ -366,8 +539,13 @@ void main()
     uint lid = gl_LocalInvocationIndex;
     ivec2 tile_half_origin = ivec2(swz_wg * gl_WorkGroupSize.xy);
     ivec2 half_px = tile_half_origin + local_xy;
-    bool checker = (own.seed.w & WF_FLAG_CHECKER_DI) != 0u;
-    bool quad_di = (own.seed.w & WF_FLAG_QUAD_DI) != 0u;
+
+    bool quad_di = HALF_SPEC_GENERIC ? ((own.seed.w & WF_FLAG_QUAD_DI) != 0u) : HALF_SPEC_QUAD_DI;
+    bool checker = quad_di ? false : ((own.seed.w & WF_FLAG_CHECKER_DI) != 0u);
+    bool playable = HALF_SPEC_GENERIC ? ((own.seed.w & WF_FLAG_PLAYABLE) != 0u) : HALF_SPEC_PLAYABLE;
+    bool restir_gi = (own.seed.w & WF_FLAG_RESTIR_GI) != 0u;
+    bool restir_spec = (own.seed.w & WF_FLAG_RESTIR_SPEC) != 0u;
+
     ivec2 rect_xy = pass.rectangle.xy;
     ivec2 rect_max = pass.rectangle.zw - 1;
     ivec2 half_size = (pass.rectangle.zw - rect_xy + 1) >> 1;
@@ -381,10 +559,6 @@ void main()
     bool in_rect = quad_di
         ? (half_px.x < half_size.x && half_px.y < half_size.y)
         : (pixel.x < pass.rectangle.z && pixel.y < pass.rectangle.w);
-
-    bool playable = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
-    bool restir_gi = (own.seed.w & WF_FLAG_RESTIR_GI) != 0u;
-    bool restir_spec = (own.seed.w & WF_FLAG_RESTIR_SPEC) != 0u;
 
     if (in_rect && half_px.x == 0 && half_px.y == 0)
     {
@@ -402,11 +576,27 @@ void main()
         imageStore(lt2_float_out[LT2_IMAGE_META], ivec2(8, 0), m8);
     }
 
-    // Precompute uniform ray camera once per dispatch (SGPR resident; reproj basis is scoped below).
+    // ---------- Burst 0: Issue PIXEL_MAP + HALF_SURF_CURR in parallel (zero data dependency)
+    uint pmap_word = 0u;
+    uvec4 surf0 = uvec4(0u);
+    if (in_rect)
+    {
+        uint local_idx = quad_di
+            ? (uint(half_px.y) * uint(half_size.x) + uint(half_px.x))
+            : wf_pmap_index(pixel);
+        pmap_word = lt2_buffers[WF_BUF_PIXEL_MAP].words[local_idx];
+        surf0 = lt2_fetch_uint(WF_IMG_HALF_SURF_CURR, half_px);
+    }
+
+    // Uniform ray camera & global camera-still check computed while Burst 0 is in flight.
     HalfRayCam cur_cam = half_make_ray_cam(pass.camera, pass.corners);
+    bool cam_still_global = HALF_SPEC_CAM_STILL || (
+        all(equal(pass.camera[0].xyz, pass.previous[0].xyz)) &&
+        all(equal(pass.camera[1].xyz, pass.previous[1].xyz)) &&
+        all(equal(pass.camera[2].xyz, pass.previous[2].xyz)) &&
+        all(equal(pass.camera[3].xyz, pass.previous[3].xyz)));
 
     PtVertex v;
-    uvec4 surf0 = uvec4(0u);
     uvec2 mat_yz = uvec2(0u);
     bool present = false;
     float depth0 = 0.0;
@@ -422,49 +612,115 @@ void main()
     bool traced_glossy = false;
     bool traced_diffuse = false;
     bool spec_zero_draw = false;
+    bool have_prefetched_prev = false;
+    uvec4 prefetched_prev_surf = uvec4(0u);
 
     if (in_rect)
     {
-        uint local_idx = wf_pmap_index(pixel);
-        uint word = lt2_buffers[WF_BUF_PIXEL_MAP].words[local_idx];
-        uint first_ray = word & WF_PMAP_FIRST_RAY_MASK;
-        spec_zero_draw = (word & WF_PMAP_FLAG_SPEC_ZERO_DRAW) != 0u;
-        uint ray_count = (word >> 24u) & 0x3u;
-        uint samples = (word >> 26u) & 0x3u;
+        uint first_ray = pmap_word & WF_PMAP_FIRST_RAY_MASK;
+        spec_zero_draw = (pmap_word & WF_PMAP_FLAG_SPEC_ZERO_DRAW) != 0u;
+        uint ray_count = (pmap_word >> 24u) & 0x3u;
+        uint samples = (pmap_word >> 26u) & 0x3u;
         single_sample = samples == 1u;
-        first_person = (word & (1u << 28u)) != 0u;
-        gi_eligible = restir_gi && (word & WF_PMAP_FLAG_GI_ELIGIBLE) != 0u;
-        spec_eligible = restir_spec && (word & WF_PMAP_FLAG_SPEC_ELIGIBLE) != 0u;
-        rough_fold = (word & WF_PMAP_FLAG_ROUGH_FOLD) != 0u;
+        first_person = (pmap_word & (1u << 28u)) != 0u;
+        gi_eligible = restir_gi && (pmap_word & WF_PMAP_FLAG_GI_ELIGIBLE) != 0u;
+        spec_eligible = restir_spec && (pmap_word & WF_PMAP_FLAG_SPEC_ELIGIBLE) != 0u;
+        rough_fold = (pmap_word & WF_PMAP_FLAG_ROUGH_FOLD) != 0u;
         bool sky_empty = (samples == 0u && ray_count == 0u);
+        depth0 = uintBitsToFloat(surf0.z);
 
-        if (!sky_empty && (gi_eligible || spec_eligible))
+        if (!sky_empty && (gi_eligible || spec_eligible) &&
+            surf0.z != 0u && depth0 > 0.0 && !isnan(depth0) && !isinf(depth0))
         {
-            surf0 = lt2_fetch_uint(WF_IMG_HALF_SURF_CURR, half_px);
-            present = half_decode_primary(cur_cam, pixel, surf0, v, depth0, motion0,
-                mat_yz, has_fresnel, raw_face_clean, raw_n_clean);
+            bool has_mat = (surf0.y & WF_SURF_FLAG_HAS_MAT) != 0u;
+            uint stride = own.wf.z;
+            bool need_res_read = (ray_count > 0u) && !(!spec_eligible && (rough_fold || !has_mat));
+            bool want_any_hist = ((spec_eligible && (own.seed.w & WF_FLAG_SPEC_HISTORY) != 0u) ||
+                                  (gi_eligible && (own.seed.w & WF_FLAG_GI_HISTORY) != 0u)) &&
+                                 (pass.size.w == 0);
+            have_prefetched_prev = cam_still_global && (surf0.w == 0u) && want_any_hist;
+
+            // ---------- Burst 1: Launch PT_MAT (full-res 33 MB), scattered WF_BUF_RESULTS[first_ray],
+            // and stationary WF_IMG_HALF_SURF_PREV[half_px] TOGETHER in one memory round-trip!
+            uvec4 mat = has_mat ? lt2_fetch_uint(WF_IMG_PT_MAT, pixel) : uvec4(0u);
+            uint res_w0 = (need_res_read && first_ray < stride)
+                ? lt2_buffers[WF_BUF_RESULTS].words[stride + first_ray] : 0u;
+            if (have_prefetched_prev)
+                prefetched_prev_surf = lt2_fetch_uint(WF_IMG_HALF_SURF_PREV, half_px);
+
+            // Hide Burst 1 latency behind primary ray & geometric face-normal decode (depends only on surf0).
+            v.owner = surf0.w;
+            v.roughness = wf_surf_roughness(surf0);
+            v.diffuse = vec3(1.0);
+            v.cone = vec2(0.0);
+            v.triangle = LT2_BAKE_NO_TRIANGLE;
+            v.instance = 0xffffffffu;
+            v.foliage = false;
+            v.foliage_trans = 0.0;
+            v.f0 = vec3(0.0);
+            v.f90 = vec3(0.0);
+            vec3 ray_dir = half_cam_ray(cur_cam, pixel, v.owner);
+            v.p = cur_cam.eye + ray_dir * depth0;
+            v.v = -ray_dir;
+            v.face = lt2_unfold(unpackSnorm2x16(surf0.x));
+            float fv = dot(v.face, v.v);
+            raw_face_clean = (fv >= 0.0);
+
+            if (!has_mat)
+            {
+                bool two_sided = wf_surf_two_sided(surf0);
+                if (fv < 0.0)
+                    v.face = two_sided ? -v.face : normalize(v.face + v.v * (0.02 - fv));
+                v.n = wf_unpack_bump16(surf0.y >> 16u);
+                float nv = dot(v.n, v.v);
+                raw_n_clean = (nv > 0.0);
+                if (nv <= 0.0)
+                    v.n = normalize(v.n + v.v * (0.02 - nv));
+                if (dot(v.n, v.face) <= 0.0)
+                {
+                    v.n = v.face;
+                    raw_n_clean = false;
+                }
+                present = true;
+            }
+            else if ((mat.y & (1u << 31u)) != 0u)
+            {
+                bool two_sided = (mat.z & (1u << 30u)) != 0u;
+                motion0 = mat.w;
+                if (fv < 0.0)
+                    v.face = two_sided ? -v.face : normalize(v.face + v.v * (0.02 - fv));
+                v.n = lt2_unfold(unpackSnorm2x16(mat.x));
+                mat_yz = uvec2(mat.y, mat.z);
+                has_fresnel = ((mat.y | mat.z) & 0x3FFFFFFFu) != 0u;
+                present = true;
+            }
+
             if (present && ray_count > 0u)
             {
-                // Matte and rough-fold surfaces have base_chance == 0 in di_emit_bounce_rays,
-                // so every emitted ray is guaranteed diffuse — skip scattered WF_BUF_RESULTS reads!
                 if (!spec_eligible && (rough_fold || !has_fresnel))
                 {
                     traced_diffuse = true;
                 }
-                else
+                else if (first_ray < stride)
                 {
-                    uint stride = own.wf.z;
-                    for (uint k = 0u; k < ray_count; ++k)
+                    if ((res_w0 & 0x80000000u) != 0u)
+                        traced_glossy = true;
+                    else
+                        traced_diffuse = true;
+                    if (ray_count > 1u && !((!spec_eligible || traced_glossy) && (!gi_eligible || traced_diffuse)))
                     {
-                        uint idx = first_ray + k;
-                        if (idx >= stride)
-                            break;
-                        if ((lt2_buffers[WF_BUF_RESULTS].words[stride + idx] & 0x80000000u) != 0u)
-                            traced_glossy = true;
-                        else
-                            traced_diffuse = true;
-                        if ((!spec_eligible || traced_glossy) && (!gi_eligible || traced_diffuse))
-                            break;
+                        for (uint k = 1u; k < ray_count; ++k)
+                        {
+                            uint idx = first_ray + k;
+                            if (idx >= stride)
+                                break;
+                            if ((lt2_buffers[WF_BUF_RESULTS].words[stride + idx] & 0x80000000u) != 0u)
+                                traced_glossy = true;
+                            else
+                                traced_diffuse = true;
+                            if ((!spec_eligible || traced_glossy) && (!gi_eligible || traced_diffuse))
+                                break;
+                        }
                     }
                 }
             }
@@ -502,17 +758,11 @@ void main()
         surf_in_lds = true;
     }
 
-    bool cam_still_global = all(equal(pass.camera[0].xyz, pass.previous[0].xyz)) &&
-        all(equal(pass.camera[1].xyz, pass.previous[1].xyz)) &&
-        all(equal(pass.camera[2].xyz, pass.previous[2].xyz)) &&
-        all(equal(pass.camera[3].xyz, pass.previous[3].xyz));
     uint vis_stride_global = 8u;
-
     bool want_spec_hist = spec_eligible && ((own.seed.w & WF_FLAG_SPEC_HISTORY) != 0u);
     bool want_gi_hist = gi_eligible && ((own.seed.w & WF_FLAG_GI_HISTORY) != 0u);
 
-    // Compact cross-pass temporal match state (9 VGPRs vs 23 VGPRs: packs half coord, drops
-    // dead surf.xzw/prev_px/prev_ray, stores oct8-derived normals in FP16 after FP32 dots).
+    // Compact cross-pass temporal match state (9 VGPRs: packs half coord, FP16 oct8 normals).
     bool cached_prev_ok = false;
     bool cached_same_px = false;
     bool cached_same_surf = false;
@@ -527,7 +777,7 @@ void main()
 
     // Strict lexical scope so prev_cam & HalfReprojCam SGPRs die completely before Pass 1 & 2.
     {
-        bool same_cam_corners = cam_still_global && all(equal(pass.corners, pass.previous_corners));
+        bool same_cam_corners = HALF_SPEC_CAM_STILL || (cam_still_global && all(equal(pass.corners, pass.previous_corners)));
         HalfRayCam prev_cam = same_cam_corners ? cur_cam : half_make_ray_cam(pass.previous, pass.previous_corners);
         if (!cam_still_global)
         {
@@ -548,8 +798,22 @@ void main()
             bool got_prev = cam_still_h;
             if (!got_prev)
             {
-                HalfReprojCam reproj = half_make_reproj_cam(pass.camera, pass.corners, pass.previous, pass.previous_corners);
-                got_prev = half_previous_pixel(reproj, pixel, v.p, v.owner, motion0, raw_prev);
+                if (same_cam_corners)
+                {
+                    // Exact algebraic cancellation when prev == cur: r.drawn & r.cur_drawn cancel identically.
+                    if (motion0 != 0u)
+                    {
+                        vec2 delta = unpackSnorm2x16(motion0 ^ 0x80008000u) * 0.25;
+                        vec2 at = vec2(pixel) + 0.5 - delta * vec2(pass.corners.zw - pass.corners.xy);
+                        raw_prev = ivec2(floor(at));
+                        got_prev = inside(raw_prev, pass.rectangle) && inside(raw_prev, pass.previous_corners);
+                    }
+                }
+                else
+                {
+                    HalfReprojCam reproj = half_make_reproj_cam(pass.camera, pass.corners, pass.previous, pass.previous_corners);
+                    got_prev = half_previous_pixel(reproj, pixel, v.p, v.owner, motion0, raw_prev);
+                }
             }
             if (got_prev)
             {
@@ -559,7 +823,6 @@ void main()
                 float exp_d = (first_person || cam_still_h) ? depth0 : length(v.p - prev_cam.eye);
                 if (inside(pa0, pass.rectangle) && inside(pa0, pass.previous_corners))
                 {
-                    ivec2 d_step = clamp(raw_prev - pa0, ivec2(-1), ivec2(1));
                     float prev_depth = 0.0;
                     vec3 prev_pn = vec3(0.0);
                     vec3 prev_pf = vec3(0.0);
@@ -568,7 +831,10 @@ void main()
                     ivec2 match_half = h0;
                     ivec2 match_px = pa0;
                     uvec4 match_surf = uvec4(0u);
-                    // Single compact 4-tap silhouette loop (replaces 4x inlined half_prev_surf_match copies).
+
+                    // Single compact 4-tap silhouette loop (1 inlined half_prev_surf_match);
+                    // t==0 reuses Burst-1 prefetched HALF_SURF_PREV on stationary world pixels (zero fetch!).
+                    ivec2 d_step = clamp(raw_prev - pa0, ivec2(-1), ivec2(1));
                     for (int t = 0; t < 4; ++t)
                     {
                         ivec2 ht;
@@ -578,31 +844,32 @@ void main()
                             ht = h0;
                             pat = pa0;
                         }
-                        else if (t == 1)
-                        {
-                            if (d_step.x == 0) continue;
-                            ht = h0 + ivec2(d_step.x, 0);
-                            if (ht.x < 0 || ht.x > half_max.x) continue;
-                            pat = half_prev_px_for(ht, rect_xy, rect_max, prev_qoff, checker, quad_di);
-                            if (!inside(pat, pass.rectangle) || !inside(pat, pass.previous_corners)) continue;
-                        }
-                        else if (t == 2)
-                        {
-                            if (d_step.y == 0) continue;
-                            ht = h0 + ivec2(0, d_step.y);
-                            if (ht.y < 0 || ht.y > half_max.y) continue;
-                            pat = half_prev_px_for(ht, rect_xy, rect_max, prev_qoff, checker, quad_di);
-                            if (!inside(pat, pass.rectangle) || !inside(pat, pass.previous_corners)) continue;
-                        }
                         else
                         {
-                            if (d_step.x == 0 || d_step.y == 0) continue;
-                            ht = h0 + d_step;
-                            if (ht.x < 0 || ht.x > half_max.x || ht.y < 0 || ht.y > half_max.y) continue;
+                            if (t == 1)
+                            {
+                                if (d_step.x == 0) continue;
+                                ht = h0 + ivec2(d_step.x, 0);
+                                if (ht.x < 0 || ht.x > half_max.x) continue;
+                            }
+                            else if (t == 2)
+                            {
+                                if (d_step.y == 0) continue;
+                                ht = h0 + ivec2(0, d_step.y);
+                                if (ht.y < 0 || ht.y > half_max.y) continue;
+                            }
+                            else
+                            {
+                                if (d_step.x == 0 || d_step.y == 0) continue;
+                                ht = h0 + d_step;
+                                if (ht.x < 0 || ht.x > half_max.x || ht.y < 0 || ht.y > half_max.y) continue;
+                            }
                             pat = half_prev_px_for(ht, rect_xy, rect_max, prev_qoff, checker, quad_di);
-                            if (!inside(pat, pass.rectangle) || !inside(pat, pass.previous_corners)) continue;
+                            if (!inside(pat, pass.rectangle) || !inside(pat, pass.previous_corners))
+                                continue;
                         }
-                        uvec4 st = lt2_fetch_uint(WF_IMG_HALF_SURF_PREV, ht);
+                        uvec4 st = (t == 0 && have_prefetched_prev) ? prefetched_prev_surf
+                            : lt2_fetch_uint(WF_IMG_HALF_SURF_PREV, ht);
                         if (half_prev_surf_match(prev_cam, surf0, st, v.p, v.n, v.face,
                             raw_face_clean, raw_n_clean, pat, depth0, exp_d, first_person,
                             prev_depth, prev_pn, prev_pf, prev_ray, have_ray))
@@ -678,22 +945,60 @@ void main()
         float spec_limit = 0.0;
         bool spec_disoccluded = false;
 
-        // Unpack f0/f90 locally inside Pass 1 so those 6 FP32 VGPRs never survive into Pass 2.
+        // Unpack f0/f90 and receiver GGX invariants locally inside Pass 1 (dead before Pass 2).
         PtVertex v_sp = v;
+        float sp_nv = 0.0, sp_nve = 0.05, sp_a2 = 0.0001, sp_sve = 0.05;
         if (present && spec_eligible)
         {
+            float n_thresh_s = first_person ? 0.65 : mix(0.55, 0.35, smoothstep(0.08, 0.30, v_sp.roughness));
+            float prev_rough = float((cached_prev_surf_y >> 7u) & 0xFFu) * (1.0 / 255.0);
+            bool can_spec_hist = want_spec_hist && cached_prev_ok && (cached_dot_v_pn >= n_thresh_s) &&
+                (abs(prev_rough - v_sp.roughness) <= (first_person ? 0.14 : 0.10));
+            ivec2 prev_half_xy = ivec2(int(cached_prev_half_pk & 0xFFFFu), int(cached_prev_half_pk >> 16u));
+
+            // ---------- Burst 2: Launch ALL 4 Specular INIT + PREV reservoir fetches in parallel!
+            uvec4 sp_init_pos_raw = uvec4(0u);
+            uvec2 sp_init_rad_raw = uvec2(0u);
+            if (traced_glossy)
+            {
+                sp_init_pos_raw = lt2_fetch_uint(WF_IMG_SPEC_INIT_POS, half_px);
+                sp_init_rad_raw = lt2_fetch_uint(WF_IMG_SPEC_INIT_RAD, half_px).xy;
+            }
+            uvec4 sp_prev_pos_raw = uvec4(0u);
+            uvec2 sp_prev_rad_raw = uvec2(0u);
+            if (can_spec_hist)
+            {
+                sp_prev_pos_raw = lt2_fetch_uint(WF_IMG_SPEC_RES_POS_PREV, prev_half_xy);
+                sp_prev_rad_raw = lt2_fetch_uint(WF_IMG_SPEC_RES_RAD_PREV, prev_half_xy).xy;
+            }
+
+            // Hide Burst 2 latency behind receiver f0/f90 unpack, GGX Smith invariants, and history_limit.
             v_sp.f0 = wf_unpack_u10_rgb(mat_yz.x);
             v_sp.f90 = wf_unpack_u10_rgb(mat_yz.y);
+            float sp_r_eff = max(v_sp.roughness, 0.10);
+            float sp_alpha = sp_r_eff * sp_r_eff;
+            sp_a2 = sp_alpha * sp_alpha;
+            sp_nv = max(dot(v_sp.n, v_sp.v), 0.0);
+            sp_nve = max(sp_nv, 0.05);
+            sp_sve = pt_smith(sp_nve, sp_a2);
+            float sp_sv_vndf = (sp_nv >= 0.05) ? sp_sve : pt_smith(sp_nv, sp_a2);
+
+            uint history_limit = 12u;
+            if (can_spec_hist && single_sample)
+            {
+                vec3 f = pt_fresnel(v_sp, sp_nv);
+                float chance = clamp(max(f.r, max(f.g, f.b)), 0.15, 0.85);
+                history_limit = max(uint(round(12.0 * chance)), 8u);
+            }
+
             vec4 s_init_pos = vec4(0.0);
             vec3 s_init_ns_f = v_sp.n;
             uint s_init_M_raw = spec_zero_draw ? 1u : 0u;
             float s_init_unused_r = 0.0;
             bool s_init_elig = spec_zero_draw;
             if (traced_glossy)
-            {
-                wf_res_unpack_pos(lt2_fetch_uint(WF_IMG_SPEC_INIT_POS, half_px),
-                    s_init_pos, s_init_ns_f, s_init_M_raw, s_init_unused_r, s_init_elig);
-            }
+                wf_res_unpack_pos(sp_init_pos_raw, s_init_pos, s_init_ns_f, s_init_M_raw, s_init_unused_r, s_init_elig);
+
             bool s_has_init = traced_glossy && (s_init_pos.w != 0.0) && s_init_elig && (s_init_M_raw > 0u);
             f16vec3 s_init_L = f16vec3(0.0);
             f16vec3 s_init_ns = wf_to_f16_nrm(v_sp.n);
@@ -702,8 +1007,7 @@ void main()
             vec3 local_fresh = vec3(0.0);
             if (s_has_init)
             {
-                uvec2 initial = lt2_fetch_uint(WF_IMG_SPEC_INIT_RAD, half_px).xy;
-                vec3 s_init_L_f = wf_unpack_rgb9e5(initial.x);
+                vec3 s_init_L_f = wf_unpack_rgb9e5(sp_init_rad_raw.x);
                 s_init_L = wf_to_f16_rad(s_init_L_f);
                 s_init_ns = wf_to_f16_nrm(s_init_ns_f);
                 bool close_crease = false;
@@ -712,49 +1016,46 @@ void main()
                 {
                     vec3 init_orig = wf_primary_origin_from_ray(v_sp.p, v_sp.v, depth0, v_sp.face, v_sp.owner);
                     vec3 to_hit = s_init_pos.xyz - init_orig;
-                    float hit_t = length(to_hit);
-                    if (hit_t > 1.0e-6)
+                    float hit_t2 = dot(to_hit, to_hit);
+                    if (hit_t2 > 1.0e-12)
                     {
-                        ray_dir = to_hit / hit_t;
+                        float inv_ht = inversesqrt(hit_t2);
+                        float hit_t = hit_t2 * inv_ht;
+                        ray_dir = to_hit * inv_ht;
                         close_crease = hit_t < max(0.04, 4.0 * length(init_orig - v_sp.p));
                     }
                 }
+                // Unified close_crease + normal initial-sample evaluation (single GGX + VNDF site).
+                vec3 s_init_wi = ray_dir;
+                vec3 response = vec3(0.0);
                 if (close_crease)
                 {
-                    float cos_r = dot(v_sp.n, ray_dir);
-                    if (dot(v_sp.face, ray_dir) > 0.0 && cos_r > 0.0 && dot(vec3(s_init_ns), -ray_dir) > 1.0e-3)
-                    {
-                        float p_src = wf_spec_vndf_pdf_pi(v_sp, ray_dir);
-                        if (p_src > 0.0)
-                        {
-                            PtVertex vs = v_sp;
-                            vs.roughness = max(v_sp.roughness, 0.10);
-                            vec3 crease_resp = pt_specular(vs, ray_dir) * cos_r;
-#if WF_DIRECTIONAL
-                            local_fresh = (vec3(s_init_L) + wf_unpack_rgb9e5(initial.y)) * (crease_resp / p_src);
-#endif
-                        }
-                    }
-                    s_init_W = 0.0;
-                    s_init_p_hat = 0.0;
+                    if (dot(v_sp.face, ray_dir) > 0.0 && dot(v_sp.n, ray_dir) > 0.0 && dot(vec3(s_init_ns), -ray_dir) > 1.0e-3)
+                        response = half_spec_brdf_cos(v_sp.n, v_sp.v, v_sp.f0, v_sp.f90, sp_a2, sp_nv, sp_nve, sp_sve, ray_dir);
                 }
                 else
                 {
-                    vec3 s_init_wi;
-                    vec3 response = wf_spec_response(v_sp, s_init_pos, vec3(s_init_ns), s_init_wi);
+                    response = half_spec_response_fast(v_sp.p, v_sp.n, v_sp.v, v_sp.face, v_sp.f0, v_sp.f90,
+                        sp_a2, sp_nv, sp_nve, sp_sve, s_init_pos, vec3(s_init_ns), s_init_wi);
                     s_init_rad_unw = vec3(s_init_L) * response;
                     s_init_p_hat = wf_luminance(s_init_rad_unw);
-                    if (s_init_p_hat > 0.0 || initial.y != 0u)
+                }
+                bool need_pdf = close_crease ? any(greaterThan(response, vec3(0.0)))
+                    : (s_init_p_hat > 0.0 || sp_init_rad_raw.y != 0u);
+                if (need_pdf)
+                {
+                    vec3 pdf_dir = (close_crease || (s_init_pos.w > 0.0 && dot(ray_dir, ray_dir) > 0.5)) ? ray_dir : s_init_wi;
+                    float p_src = half_spec_vndf_pdf_pi(v_sp.n, v_sp.v, sp_a2, sp_nv, sp_sv_vndf, pdf_dir);
+                    if (p_src > 0.0)
                     {
-                        vec3 pdf_dir = (s_init_pos.w > 0.0 && dot(ray_dir, ray_dir) > 0.5) ? ray_dir : s_init_wi;
-                        float p_src = wf_spec_vndf_pdf_pi(v_sp, pdf_dir);
-                        if (p_src > 0.0)
-                        {
-                            s_init_W = s_init_p_hat > 0.0 ? 1.0 / p_src : 0.0;
+                        if (!close_crease)
+                            s_init_W = s_init_p_hat > 0.0 ? (1.0 / p_src) : 0.0;
 #if WF_DIRECTIONAL
-                            local_fresh = wf_unpack_rgb9e5(initial.y) * (response / p_src);
+                        vec3 local_inc = wf_unpack_rgb9e5(sp_init_rad_raw.y);
+                        if (close_crease)
+                            local_inc += vec3(s_init_L);
+                        local_fresh = local_inc * (response / p_src);
 #endif
-                        }
                     }
                 }
 #if WF_DIRECTIONAL
@@ -778,58 +1079,41 @@ void main()
             f16vec3 s_prev_L = f16vec3(0.0), s_prev_ns = wf_to_f16_nrm(v_sp.n);
             float s_prev_W = 0.0;
             uint s_prev_M = 0u;
-            PtVertex svp = v_sp;
-            if (want_spec_hist && cached_prev_ok)
+            vec3 svp_p = v_sp.p, svp_v = v_sp.v, svp_face = v_sp.face, svp_n = v_sp.n;
+            float svp_rough = v_sp.roughness;
+            if (can_spec_hist)
             {
-                float n_thresh = first_person ? 0.65 : mix(0.55, 0.35, smoothstep(0.08, 0.30, v_sp.roughness));
-                if (cached_dot_v_pn >= n_thresh)
+                vec4 tmp_pos; vec3 tmp_ns; uint tmp_M; bool prev_elig;
+                wf_spec_unpack_pos(sp_prev_pos_raw, tmp_pos, tmp_ns, tmp_M, prev_elig);
+                tmp_M = min(tmp_M, history_limit);
+                if (prev_elig && tmp_M > 0u)
                 {
-                    float prev_rough = float((cached_prev_surf_y >> 7u) & 0xFFu) * (1.0 / 255.0);
-                    if (abs(prev_rough - v_sp.roughness) <= (first_person ? 0.14 : 0.10))
-                    {
-                        ivec2 prev_half_xy = ivec2(int(cached_prev_half_pk & 0xFFFFu), int(cached_prev_half_pk >> 16u));
-                        vec4 tmp_pos; vec3 tmp_ns; uint tmp_M; bool prev_elig;
-                        uvec4 prev_pos_raw = lt2_fetch_uint(WF_IMG_SPEC_RES_POS_PREV, prev_half_xy);
-                        wf_spec_unpack_pos(prev_pos_raw, tmp_pos, tmp_ns, tmp_M, prev_elig);
-                        uint history_limit = 12u;
-                        if (single_sample)
-                        {
-                            vec3 f = pt_fresnel(v_sp, dot(v_sp.n, v_sp.v));
-                            float chance = clamp(max(f.r, max(f.g, f.b)), 0.15, 0.85);
-                            history_limit = max(uint(round(12.0 * chance)), 8u);
-                        }
-                        tmp_M = min(tmp_M, history_limit);
-                        if (prev_elig && tmp_M > 0u)
-                        {
-                            s_prev_pos = tmp_pos;
-                            s_prev_ns = wf_to_f16_nrm(tmp_ns);
-                            s_prev_M = tmp_M;
-                            vec3 s_prev_L_f;
-                            uvec2 previous_rad = lt2_fetch_uint(WF_IMG_SPEC_RES_RAD_PREV, prev_half_xy).xy;
-                            wf_spec_unpack_history(previous_rad, s_prev_L_f, s_prev_W);
-                            local_previous = previous_rad.y;
-                            s_prev_L = wf_to_f16_rad(s_prev_L_f);
-                            svp.p = cached_x_prev;
-                            svp.v = cached_same_pos ? v_sp.v : normalize(pass.previous[0].xyz - cached_x_prev);
-                            svp.face = vec3(cached_prev_pf);
-                            svp.n = wf_spec_source_normal(uvec4(0u, cached_prev_surf_y, 0u, 0u), prev_pos_raw.w);
-                            float pnv = dot(svp.n, svp.v);
-                            if (pnv <= 0.0)
-                                svp.n = normalize(svp.n + svp.v * (0.02 - pnv));
-                            svp.roughness = prev_rough;
-                            s_has_prev = s_M0 > 0u || wf_spec_overlap(v_sp, svp.n, svp.v, prev_rough);
-                            vec3 dp_s = v_sp.p - svp.p;
-                            shift_s2 = dot(dp_s, dp_s);
-                            same_pose_s = s_has_prev && !first_person && v_sp.owner == 0u &&
-                                cached_same_px && cached_same_surf &&
-                                shift_s2 < 1.0e-6 &&
-                                dot(v_sp.v, svp.v) > 0.9995 && dot(v_sp.n, svp.n) > 0.9995;
-                            planar_s = same_pose_s || (s_has_prev && !first_person && v_sp.owner == 0u &&
-                                abs(dot(dp_s, v_sp.face)) < 0.002 &&
-                                dot(v_sp.v, svp.v) > 0.9995 && dot(v_sp.n, svp.n) > 0.9995 &&
-                                abs(v_sp.roughness - svp.roughness) < 0.004);
-                        }
-                    }
+                    s_prev_pos = tmp_pos;
+                    s_prev_ns = wf_to_f16_nrm(tmp_ns);
+                    s_prev_M = tmp_M;
+                    vec3 s_prev_L_f;
+                    wf_spec_unpack_history(sp_prev_rad_raw, s_prev_L_f, s_prev_W);
+                    local_previous = sp_prev_rad_raw.y;
+                    s_prev_L = wf_to_f16_rad(s_prev_L_f);
+                    svp_p = cached_x_prev;
+                    svp_v = cached_same_pos ? v_sp.v : normalize(pass.previous[0].xyz - cached_x_prev);
+                    svp_face = vec3(cached_prev_pf);
+                    svp_n = wf_spec_source_normal(uvec4(0u, cached_prev_surf_y, 0u, 0u), sp_prev_pos_raw.w);
+                    float pnv = dot(svp_n, svp_v);
+                    if (pnv <= 0.0)
+                        svp_n = normalize(svp_n + svp_v * (0.02 - pnv));
+                    svp_rough = prev_rough;
+                    s_has_prev = s_M0 > 0u || wf_spec_overlap(v_sp, svp_n, svp_v, prev_rough);
+                    vec3 dp_s = v_sp.p - svp_p;
+                    shift_s2 = dot(dp_s, dp_s);
+                    same_pose_s = s_has_prev && !first_person && v_sp.owner == 0u &&
+                        cached_same_px && cached_same_surf &&
+                        shift_s2 < 1.0e-6 &&
+                        dot(v_sp.v, svp_v) > 0.9995 && dot(v_sp.n, svp_n) > 0.9995;
+                    planar_s = same_pose_s || (s_has_prev && !first_person && v_sp.owner == 0u &&
+                        abs(dot(dp_s, v_sp.face)) < 0.002 &&
+                        dot(v_sp.v, svp_v) > 0.9995 && dot(v_sp.n, svp_n) > 0.9995 &&
+                        abs(v_sp.roughness - svp_rough) < 0.004);
                 }
             }
 
@@ -844,26 +1128,68 @@ void main()
 
             if (s_has_prev)
             {
-                if (s_M0 == 0u)
+                // Unified previous-reservoir evaluation across s_M0==0 and s_M0>0 lanes
+                // (eliminates 2x serialized Wave64 GGX/Jacobian execution when 25% trace glossy & 75% carry).
+                vec3 prev_wi = vec3(0.0);
+                vec3 prev_rad_unw = (s_prev_W > 0.0 && s_prev_pos.w != 0.0)
+                    ? (vec3(s_prev_L) * half_spec_response_fast(v_sp.p, v_sp.n, v_sp.v, v_sp.face, v_sp.f0, v_sp.f90,
+                        sp_a2, sp_nv, sp_nve, sp_sve, s_prev_pos, vec3(s_prev_ns), prev_wi))
+                    : vec3(0.0);
+                float prev_p_hat_at_p = wf_luminance(prev_rad_unw);
+                float J_q_to_p = 0.0;
+                float p_hat_prev_self = prev_p_hat_at_p;
+
+                float svp_r_eff = max(svp_rough, 0.10);
+                float svp_a2 = svp_r_eff * svp_r_eff;
+                svp_a2 *= svp_a2;
+                float svp_nv = max(dot(svp_n, svp_v), 0.0);
+                float svp_nve = max(svp_nv, 0.05);
+                float svp_sve = 0.0;
+                bool have_svp_sve = false;
+
+                if (prev_p_hat_at_p > 0.0)
                 {
-                    vec3 prev_wi = vec3(0.0);
-                    vec3 prev_rad_unw = (s_prev_W > 0.0 && s_prev_pos.w != 0.0) ?
-                        (vec3(s_prev_L) * wf_spec_response(v_sp, s_prev_pos, vec3(s_prev_ns), prev_wi)) : vec3(0.0);
-                    float p_hat_p = wf_luminance(prev_rad_unw);
                     bool unit_j_prev = same_pose_s || (planar_s &&
                         (s_prev_pos.w < 0.0 || shift_s2 < 1.0e-4 * dot(s_prev_pos.xyz - v_sp.p, s_prev_pos.xyz - v_sp.p)));
-                    float J_q_to_p = p_hat_p > 0.0 ? (unit_j_prev ? 1.0 : wf_spec_jacobian(svp.p, v_sp.p, s_prev_pos, vec3(s_prev_ns))) : 0.0;
-                    // On non-grazing planar unit-J shifts (including rotating quad/checker anchors),
-                    // p_hat_p and src_t agree within ~2%; skip the duplicate GGX evaluation.
-                    if (playable && !same_pose_s && (!unit_j_prev || dot(v_sp.n, prev_wi) < 0.15) &&
-                        p_hat_p > 0.0 && J_q_to_p > 0.0)
+                    if (unit_j_prev)
                     {
-                        vec3 unused_wi;
-                        float src_t = wf_spec_target(svp, s_prev_pos, vec3(s_prev_ns), vec3(s_prev_L), unused_wi);
-                        if (p_hat_p > 4.0 * max(src_t, 1.0e-4))
-                            J_q_to_p = 0.0;
+                        J_q_to_p = 1.0;
+                        if (s_M0 == 0u && playable && !same_pose_s && dot(v_sp.n, prev_wi) < 0.15)
+                        {
+                            svp_sve = pt_smith(svp_nve, svp_a2);
+                            have_svp_sve = true;
+                            vec3 unused_wi;
+                            p_hat_prev_self = wf_luminance(vec3(s_prev_L) * half_spec_response_fast(
+                                svp_p, svp_n, svp_v, svp_face, v_sp.f0, v_sp.f90,
+                                svp_a2, svp_nv, svp_nve, svp_sve, s_prev_pos, vec3(s_prev_ns), unused_wi));
+                            if (prev_p_hat_at_p > 4.0 * max(p_hat_prev_self, 1.0e-4))
+                                J_q_to_p = 0.0;
+                        }
                     }
-                    if (p_hat_p > 0.0 && J_q_to_p > 0.0 && s_prev_W > 0.0)
+                    else
+                    {
+                        bool need_src_t = (s_M0 > 0u) || (playable && !same_pose_s);
+                        if (need_src_t)
+                        {
+                            svp_sve = pt_smith(svp_nve, svp_a2);
+                            have_svp_sve = true;
+                            J_q_to_p = half_spec_shift_jac_and_src_target(
+                                svp_p, svp_n, svp_v, svp_face, v_sp.f0, v_sp.f90,
+                                svp_a2, svp_nv, svp_nve, svp_sve,
+                                v_sp.p, s_prev_pos, vec3(s_prev_ns), vec3(s_prev_L), p_hat_prev_self);
+                            if (s_M0 == 0u && J_q_to_p > 0.0 && prev_p_hat_at_p > 4.0 * max(p_hat_prev_self, 1.0e-4))
+                                J_q_to_p = 0.0;
+                        }
+                        else
+                        {
+                            J_q_to_p = wf_spec_jacobian(svp_p, v_sp.p, s_prev_pos, vec3(s_prev_ns));
+                        }
+                    }
+                }
+
+                if (s_M0 == 0u)
+                {
+                    if (prev_p_hat_at_p > 0.0 && J_q_to_p > 0.0 && s_prev_W > 0.0)
                     {
                         s_carried = true;
                         c_pos = s_prev_pos;
@@ -871,7 +1197,7 @@ void main()
                         c_ns = s_prev_ns;
                         c_rad_unw_f = prev_rad_unw;
                         c_W = s_prev_W * J_q_to_p;
-                        c_p_hat = p_hat_p;
+                        c_p_hat = prev_p_hat_at_p;
                         c_M = s_prev_M;
                     }
                     else
@@ -895,41 +1221,27 @@ void main()
                             (s_init_pos.w < 0.0 || shift_s2 < 1.0e-4 * dot(s_init_pos.xyz - v_sp.p, s_init_pos.xyz - v_sp.p)));
                         if (!unit_j_init)
                         {
-                            vec3 unused_wi;
-                            float p_hat_prev_of_init = wf_spec_target(svp, s_init_pos, vec3(s_init_ns), vec3(s_init_L), unused_wi);
-                            float J_p_to_prev = p_hat_prev_of_init > 0.0 ? wf_spec_jacobian(v_sp.p, svp.p, s_init_pos, vec3(s_init_ns)) : 0.0;
-                            p_prev_at_p = p_hat_prev_of_init * J_p_to_prev;
+                            if (!have_svp_sve)
+                                svp_sve = pt_smith(svp_nve, svp_a2);
+                            float p_hat_prev_of_init;
+                            float J_prev_to_p = half_spec_shift_jac_and_src_target(
+                                svp_p, svp_n, svp_v, svp_face, v_sp.f0, v_sp.f90,
+                                svp_a2, svp_nv, svp_nve, svp_sve,
+                                v_sp.p, s_init_pos, vec3(s_init_ns), vec3(s_init_L), p_hat_prev_of_init);
+                            p_prev_at_p = (p_hat_prev_of_init > 0.0 && J_prev_to_p > 0.0)
+                                ? (p_hat_prev_of_init / J_prev_to_p) : 0.0;
                         }
                         float denom0 = float(s_M0) * s_init_p_hat + float(s_prev_M) * p_prev_at_p;
                         float m0 = denom0 > 0.0 ? (float(s_M0) * s_init_p_hat / denom0) : 1.0;
                         w0 = m0 * s_init_p_hat * s_init_W;
                     }
-                    float w1 = 0.0, prev_p_hat_at_p = 0.0;
-                    vec3 prev_rad_unw = vec3(0.0);
-                    if (s_prev_W > 0.0 && s_prev_pos.w != 0.0)
+                    float w1 = 0.0;
+                    if (prev_p_hat_at_p > 0.0 && J_q_to_p > 0.0)
                     {
-                        vec3 prev_wi;
-                        prev_rad_unw = vec3(s_prev_L) * wf_spec_response(v_sp, s_prev_pos, vec3(s_prev_ns), prev_wi);
-                        prev_p_hat_at_p = wf_luminance(prev_rad_unw);
-                        if (prev_p_hat_at_p > 0.0)
-                        {
-                            bool unit_j_prev = same_pose_s || (planar_s &&
-                                (s_prev_pos.w < 0.0 || shift_s2 < 1.0e-4 * dot(s_prev_pos.xyz - v_sp.p, s_prev_pos.xyz - v_sp.p)));
-                            float J_q_to_p = unit_j_prev ? 1.0 : wf_spec_jacobian(svp.p, v_sp.p, s_prev_pos, vec3(s_prev_ns));
-                            if (J_q_to_p > 0.0)
-                            {
-                                float p_hat_prev_self = prev_p_hat_at_p;
-                                if (!unit_j_prev)
-                                {
-                                    vec3 unused_wi;
-                                    p_hat_prev_self = wf_spec_target(svp, s_prev_pos, vec3(s_prev_ns), vec3(s_prev_L), unused_wi);
-                                }
-                                float p_prev_at_p = p_hat_prev_self / J_q_to_p;
-                                float denom1 = float(s_prev_M) * p_prev_at_p + float(s_M0) * prev_p_hat_at_p;
-                                float m1 = denom1 > 0.0 ? (float(s_prev_M) * p_prev_at_p / denom1) : 0.0;
-                                w1 = m1 * prev_p_hat_at_p * J_q_to_p * s_prev_W;
-                            }
-                        }
+                        float p_prev_at_p = p_hat_prev_self / J_q_to_p;
+                        float denom1 = float(s_prev_M) * p_prev_at_p + float(s_M0) * prev_p_hat_at_p;
+                        float m1 = denom1 > 0.0 ? (float(s_prev_M) * p_prev_at_p / denom1) : 0.0;
+                        w1 = m1 * prev_p_hat_at_p * J_q_to_p * s_prev_W;
                     }
                     float w_sum = w0 + w1;
                     uint spec_max_m = own.wf.w > 0u ? own.wf.w : 12u;
@@ -962,7 +1274,7 @@ void main()
             uvec4 packed_spec = wf_spec_pack_pos(c_W > 0.0 ? c_pos : vec4(0.0), vec3(c_ns), c_M, surf0, v_sp.n);
             spec_pos_packed = wf_temporal_pos(packed_spec, true, s_carried);
 #if WF_DIRECTIONAL
-            bool overlap = s_has_prev && ((s_M0 == 0u || planar_s) || wf_spec_overlap(v_sp, svp.n, svp.v, svp.roughness));
+            bool overlap = s_has_prev && ((s_M0 == 0u || planar_s) || wf_spec_overlap(v_sp, svp_n, svp_v, svp_rough));
             vec3 local = wf_directional_mean(local_fresh, s_M0, wf_unpack_rgb9e5(local_previous),
                 overlap ? s_prev_M : 0u);
             local_packed = wf_pack_rgb9e5(local);
@@ -1070,12 +1382,10 @@ void main()
                     ivec2 q = quad_di
                         ? min(rect_xy + (nh << 1) + cur_qoff, rect_max)
                         : ivec2(rect_xy.x + nh.x * 2 + (checker ? wf_checker_parity(qy, own.seed.x) : 0), qy);
-                    vec3 q_ray = half_cam_ray(cur_cam, q, sq.w);
+                    vec3 q_ray = half_cam_ray(cur_cam, q, v_sp.owner);
                     vec3 pq = cur_cam.eye + q_ray * dq;
                     if (abs(dot(pq - v_sp.p, v_sp.face)) > plane_tol)
                         continue;
-                    // Both center and neighbor have no path radiance: preserve exact pairwise MIS
-                    // neighbor count without unpacking reservoir fields or building PtVertex vq.
                     if (c_W <= 0.0 && (source.w & 3u) == 0u && c_M > 0u)
                     {
                         pairs += 1.0;
@@ -1090,27 +1400,37 @@ void main()
                     pairs += 1.0;
                     if (c_W <= 0.0 && rpos.w == 0.0)
                         continue;
-                    PtVertex vq = v_sp;
-                    vq.p = pq; vq.v = qv; vq.face = fq; vq.n = nq;
                     float qnv = dot(nq, qv);
-                    if (qnv <= 0.0) vq.n = normalize(nq + qv * (0.02 - qnv));
-                    vq.roughness = rrough;
-                    vec3 unused_wi;
+                    if (qnv <= 0.0)
+                    {
+                        nq = normalize(nq + qv * (0.02 - qnv));
+                        qnv = max(dot(nq, qv), 0.0);
+                    }
+                    float qr_eff = max(rrough, 0.10);
+                    float qa2 = qr_eff * qr_eff;
+                    qa2 *= qa2;
+                    float qnve = max(qnv, 0.05);
+                    float qsve = pt_smith(qnve, qa2);
                     if (c_W > 0.0)
                     {
-                        float other = wf_spec_target(vq, c_pos, vec3(c_ns), vec3(c_L), unused_wi);
-                        float J = other > 0.0 ? wf_spec_jacobian(v_sp.p, pq, c_pos, vec3(c_ns)) : 0.0;
-                        center_share += wf_pair_share(center_count * c_p_hat, float(rM) * other * J);
+                        float other;
+                        float J_q_to_p = half_spec_shift_jac_and_src_target(
+                            pq, nq, qv, fq, v_sp.f0, v_sp.f90, qa2, qnv, qnve, qsve,
+                            v_sp.p, c_pos, vec3(c_ns), vec3(c_L), other);
+                        float other_shifted = (other > 0.0 && J_q_to_p > 0.0) ? (other / J_q_to_p) : 0.0;
+                        center_share += wf_pair_share(center_count * c_p_hat, float(rM) * other_shifted);
                     }
                     if (rpos.w != 0.0)
                     {
                         vec3 rL; float rW;
                         wf_spec_unpack_history(s_res_rad[qid], rL, rW);
-                        float target = wf_spec_target(v_sp, rpos, rns, rL, unused_wi);
-                        float J = target > 0.0 ? wf_spec_jacobian(pq, v_sp.p, rpos, rns) : 0.0;
+                        float target, src_t;
+                        float J = half_spec_shift_jac_and_both_targets(
+                            pq, nq, qv, fq, qa2, qnv, qnve, qsve,
+                            v_sp.p, v_sp.n, v_sp.v, v_sp.face, sp_a2, sp_nv, sp_nve, sp_sve,
+                            v_sp.f0, v_sp.f90, rpos, rns, rL, target, src_t);
                         if (J > 0.0)
                         {
-                            float src_t = wf_spec_target(vq, rpos, rns, rL, unused_wi);
                             if (c_M == 0u && playable && target > 4.0 * max(src_t, 1.0e-4))
                             {
                                 pairs -= 1.0;
@@ -1147,90 +1467,59 @@ void main()
             if (sel_W > 0.0 && sel_p_hat > 0.0 && sel_pos.w != 0.0)
             {
                 bool is_sky = sel_pos.w < 0.0;
-                // Reuse the exact GGX response already evaluated in temporal reuse whenever the
-                // center sample won and no visibility ray is due this frame (~80%+ of glossy pixels),
-                // skipping duplicate inversesqrt + 2x sqrt + 2x fdiv + Fresnel!
-                bool used_fast_spec = false;
-                if (!picked_neighbor && have_c_rad)
+                vec3 to_v = is_sky ? sel_pos.xyz : (sel_pos.xyz - v_sp.p);
+                float dv2 = dot(to_v, to_v);
+                if (is_sky ? (dv2 > 0.0) : (dv2 > 2.5e-5))
                 {
-                    float dv2_fast = is_sky ? 1.0 : dot(sel_pos.xyz - v_sp.p, sel_pos.xyz - v_sp.p);
-                    if (is_sky || dv2_fast > 2.5e-5)
+                    bool near_hit = !is_sky && (dv2 < 0.01499375);
+                    bool do_vis = wf_needs_visibility_near(picked_neighbor, true, spec_pos_packed.w,
+                        playable, v_sp.owner, half_px, near_hit, vis_stride_global);
+                    if (!do_vis && !picked_neighbor && have_c_rad)
                     {
-                        float est_tmax_fast = is_sky ? LT2_BAKE_REACH : (dv2_fast < 0.015 ? 0.0 : 1.0);
-                        if (!wf_needs_visibility(false, true, spec_pos_packed.w,
-                            playable, v_sp.owner, half_px, est_tmax_fast, is_sky, vis_stride_global))
-                        {
-                            spec_rad = vec3(c_rad_unw) * sel_W;
-                            used_fast_spec = true;
-                        }
+                        spec_rad = vec3(c_rad_unw) * sel_W;
                     }
                     else
                     {
-                        used_fast_spec = true;
-                    }
-                }
-                if (!used_fast_spec)
-                {
-                    vec3 wi = vec3(0.0);
-                    float dist_v = 0.0;
-                    if (is_sky)
-                    {
-                        wi = normalize(sel_pos.xyz);
-                        dist_v = LT2_BAKE_REACH;
-                    }
-                    else
-                    {
-                        vec3 to_v = sel_pos.xyz - v_sp.p;
-                        float dv2 = dot(to_v, to_v);
-                        if (dv2 > 2.5e-5)
+                        float inv_d = inversesqrt(dv2);
+                        vec3 wi = to_v * inv_d;
+                        float ndl = dot(v_sp.n, wi);
+                        if (dot(v_sp.face, wi) > 0.0 && ndl > 0.0)
                         {
-                            float inv_d = inversesqrt(dv2);
-                            wi = to_v * inv_d;
-                            dist_v = dv2 * inv_d;
-                        }
-                    }
-                    float ndl = dot(v_sp.n, wi);
-                    if (dist_v > 0.0 && dot(v_sp.face, wi) > 0.0 && ndl > 0.0)
-                    {
-                        vec3 cand_rad;
-                        if (!picked_neighbor && have_c_rad)
-                            cand_rad = vec3(c_rad_unw) * sel_W;
-                        else
-                        {
-                            PtVertex vs = v_sp;
-                            vs.roughness = max(v_sp.roughness, 0.10);
-                            cand_rad = vec3(sel_L) * pt_specular(vs, wi) * ndl * sel_W;
-                        }
-                        float est_tmax = is_sky ? LT2_BAKE_REACH : max(dist_v - min(0.015, 0.02 * dist_v), 0.002);
-                        if (wf_needs_visibility(picked_neighbor, true, spec_pos_packed.w,
-                            playable, v_sp.owner, half_px, est_tmax, is_sky, vis_stride_global))
-                        {
-                            vec3 ray_dir = wi;
-                            float t_max = LT2_BAKE_REACH;
-                            if (!is_sky)
+                            vec3 cand_rad = (!picked_neighbor && have_c_rad)
+                                ? (vec3(c_rad_unw) * sel_W)
+                                : (vec3(sel_L) * half_spec_brdf_cos(v_sp.n, v_sp.v, v_sp.f0, v_sp.f90,
+                                    sp_a2, sp_nv, sp_nve, sp_sve, wi) * sel_W);
+                            if (do_vis)
                             {
-                                vec3 vo = wf_primary_origin_from_ray(v_sp.p, v_sp.v, depth0, v_sp.face, v_sp.owner);
-                                vec3 to_o = sel_pos.xyz - vo;
-                                float dist_o = length(to_o);
-                                if (dist_o > 0.005)
+                                vec3 ray_dir = wi;
+                                float t_max = LT2_BAKE_REACH;
+                                if (!is_sky)
                                 {
-                                    ray_dir = to_o / dist_o;
-                                    t_max = max(dist_o - min(0.015, 0.02 * dist_o), 0.002);
+                                    vec3 vo = wf_primary_origin_from_ray(v_sp.p, v_sp.v, depth0, v_sp.face, v_sp.owner);
+                                    vec3 to_o = sel_pos.xyz - vo;
+                                    float do2 = dot(to_o, to_o);
+                                    if (do2 > 2.5e-5)
+                                    {
+                                        float inv_do = inversesqrt(do2);
+                                        float dist_o = do2 * inv_do;
+                                        ray_dir = to_o * inv_do;
+                                        t_max = max(dist_o - min(0.015, 0.02 * dist_o), 0.002);
+                                    }
+                                    else
+                                        t_max = 0.0;
                                 }
-                                else
-                                    t_max = 0.0;
+                                if (t_max > 0.0)
+                                {
+                                    spec_need_vis = true;
+                                    spec_has_pend = true;
+                                    spec_dir_pk = packSnorm2x16(wf_oct_encode(ray_dir));
+                                    spec_t_max = t_max;
+                                    spec_rad = cand_rad;
+                                }
                             }
-                            if (t_max > 0.0)
-                            {
-                                spec_need_vis = true;
-                                spec_has_pend = true;
-                                spec_dir_pk = packSnorm2x16(wf_oct_encode(ray_dir));
-                                spec_t_max = t_max;
-                                spec_rad = vec3(wf_to_f16_rad(cand_rad));
-                            }
+                            else
+                                spec_rad = cand_rad;
                         }
-                        else
-                            spec_rad = cand_rad;
                     }
                 }
             }
@@ -1242,17 +1531,15 @@ void main()
 #endif
             float spec_cap = playable ? mix(5.0, 3.0, smoothstep(0.10, 0.30, v_sp.roughness)) : 0.0;
             vec3 spec_vis = spec_rad + spec_local;
-            if (playable && wf_luminance(spec_vis) > spec_cap)
+            if (playable)
                 spec_vis = wf_gi_clamp_radiance(spec_vis, spec_cap);
-            if (any(isnan(spec_vis)) || any(isinf(spec_vis)))
+            else if (any(isnan(spec_vis)) || any(isinf(spec_vis)))
                 spec_vis = vec3(0.0);
             sp_out = wf_pack_rgb9e5(max(spec_vis, vec3(0.0)));
             if (spec_has_pend)
             {
-                vec3 spec_occ = spec_local;
-                if (playable && wf_luminance(spec_occ) > spec_cap)
-                    spec_occ = wf_gi_clamp_radiance(spec_occ, spec_cap);
-                if (any(isnan(spec_occ)) || any(isinf(spec_occ)))
+                vec3 spec_occ = playable ? wf_gi_clamp_radiance(spec_local, spec_cap) : spec_local;
+                if (!playable && (any(isnan(spec_occ)) || any(isinf(spec_occ))))
                     spec_occ = vec3(0.0);
                 spec_fallback_sp = wf_pack_rgb9e5(max(spec_occ, vec3(0.0)));
             }
@@ -1273,16 +1560,21 @@ void main()
 
         if (present && gi_eligible)
         {
+            bool can_gi_hist = want_gi_hist && cached_prev_ok;
+            ivec2 prev_half_xy = ivec2(int(cached_prev_half_pk & 0xFFFFu), int(cached_prev_half_pk >> 16u));
+
+            // ---------- Burst 3: Launch GI INIT + PREV reservoir fetches in parallel!
+            uvec4 gi_init_raw = traced_diffuse ? lt2_fetch_uint(WF_IMG_GI_INIT_POS, half_px) : uvec4(0u);
+            uvec4 gi_prev_raw = can_gi_hist ? lt2_fetch_uint(WF_IMG_GI_RES_POS_PREV, prev_half_xy) : uvec4(0u);
+
             vec4 init_pos = vec4(0.0);
             vec3 init_ns_f = v.n, init_L_norm = vec3(0.0);
             uint init_M_raw = 0u;
             float init_L_scale = 0.0;
             bool init_elig = false;
             if (traced_diffuse)
-            {
-                wf_gi_unpack(lt2_fetch_uint(WF_IMG_GI_INIT_POS, half_px), v.p,
-                    init_pos, init_ns_f, init_M_raw, init_elig, init_L_norm, init_L_scale);
-            }
+                wf_gi_unpack(gi_init_raw, v.p, init_pos, init_ns_f, init_M_raw, init_elig, init_L_norm, init_L_scale);
+
             bool has_init = traced_diffuse && (init_pos.w != 0.0) && init_elig && (init_M_raw > 0u);
             f16vec3 init_L = f16vec3(0.0);
             f16vec3 init_ns = wf_to_f16_nrm(v.n);
@@ -1310,13 +1602,11 @@ void main()
             f16vec3 prev_L = f16vec3(0.0), prev_ns = wf_to_f16_nrm(v.n);
             float prev_W = 0.0, previous_energy = 0.0;
             uint prev_M = 0u, prev_meta = 0u;
-            if (want_gi_hist && cached_prev_ok)
+            if (can_gi_hist)
             {
-                ivec2 prev_half_xy = ivec2(int(cached_prev_half_pk & 0xFFFFu), int(cached_prev_half_pk >> 16u));
                 vec4 tmp_pos; vec3 tmp_ns, tmp_L; uint tmp_M; float tmp_W; bool prev_elig;
-                uvec4 previous_gi = lt2_fetch_uint(WF_IMG_GI_RES_POS_PREV, prev_half_xy);
-                prev_meta = previous_gi.w;
-                wf_gi_unpack(previous_gi, cached_x_prev, tmp_pos, tmp_ns, tmp_M, prev_elig, tmp_L, tmp_W);
+                prev_meta = gi_prev_raw.w;
+                wf_gi_unpack(gi_prev_raw, cached_x_prev, tmp_pos, tmp_ns, tmp_M, prev_elig, tmp_L, tmp_W);
                 tmp_M = min(tmp_M, 16u);
                 if (prev_elig && tmp_M > 0u)
                 {
@@ -1350,47 +1640,56 @@ void main()
             {
                 vec3 prev_pn_f = vec3(cached_prev_pn);
                 vec3 prev_pf_f = vec3(cached_prev_pf);
-                if (M0 == 0u)
+
+                // Unified previous-reservoir GI evaluation across M0==0 and M0>0 lanes
+                // (eliminates 2x serialized Wave64 target+Jacobian execution).
+                vec3 prev_wi = vec3(0.0);
+                float prev_p_hat_at_p = (prev_W > 0.0 && prev_pos.w != 0.0)
+                    ? wf_gi_target(v.p, v.n, v.face, prev_pos, vec3(prev_ns), vec3(prev_L), prev_wi)
+                    : 0.0;
+                float prev_ndl = 0.0;
+                float J_q_to_p = 0.0;
+                float p_hat_prev_self = prev_p_hat_at_p;
+
+                if (prev_p_hat_at_p > 0.0)
                 {
-                    vec3 prev_wi = vec3(0.0);
-                    float p_hat_p = (prev_W > 0.0 && prev_pos.w != 0.0) ?
-                        wf_gi_target(v.p, v.n, v.face, prev_pos, vec3(prev_ns), vec3(prev_L), prev_wi) : 0.0;
+                    prev_ndl = dot(v.n, prev_wi);
                     bool unit_j_prev = same_pose_g || (planar_g &&
                         (prev_pos.w < 0.0 || shift_g2 < 1.0e-4 * dot(prev_pos.xyz - v.p, prev_pos.xyz - v.p)));
-                    float J_q_to_p = 0.0;
-                    if (p_hat_p > 0.0)
+                    if (unit_j_prev)
                     {
-                        if (unit_j_prev)
+                        J_q_to_p = 1.0;
+                        if (M0 == 0u && playable && !same_pose_g && prev_ndl < 0.15)
                         {
-                            J_q_to_p = 1.0;
-                            if (playable && !same_pose_g && dot(v.n, prev_wi) < 0.15)
-                            {
-                                vec3 unused_wi;
-                                float src_t = wf_gi_target(cached_x_prev, prev_pn_f, prev_pf_f, prev_pos, vec3(prev_ns), vec3(prev_L), unused_wi);
-                                if (p_hat_p > 4.0 * max(src_t, 1.0e-4))
-                                    J_q_to_p = 0.0;
-                            }
-                        }
-                        else if (playable && !same_pose_g)
-                        {
-                            float src_t;
-                            J_q_to_p = half_gi_shift_jac_and_src_target(cached_x_prev, prev_pn_f, prev_pf_f, v.p,
-                                prev_pos, vec3(prev_ns), vec3(prev_L), src_t);
-                            if (J_q_to_p > 0.0 && p_hat_p > 4.0 * max(src_t, 1.0e-4))
+                            vec3 unused_wi;
+                            p_hat_prev_self = wf_gi_target(cached_x_prev, prev_pn_f, prev_pf_f,
+                                prev_pos, vec3(prev_ns), vec3(prev_L), unused_wi);
+                            if (prev_p_hat_at_p > 4.0 * max(p_hat_prev_self, 1.0e-4))
                                 J_q_to_p = 0.0;
                         }
-                        else
-                        {
-                            J_q_to_p = wf_gi_jacobian(cached_x_prev, v.p, prev_pos, vec3(prev_ns));
-                        }
                     }
-                    if (p_hat_p > 0.0 && J_q_to_p > 0.0 && prev_W > 0.0)
+                    else if (M0 > 0u || (playable && !same_pose_g))
+                    {
+                        J_q_to_p = half_gi_shift_jac_and_src_target(cached_x_prev, prev_pn_f, prev_pf_f, v.p,
+                            prev_pos, vec3(prev_ns), vec3(prev_L), p_hat_prev_self);
+                        if (M0 == 0u && J_q_to_p > 0.0 && prev_p_hat_at_p > 4.0 * max(p_hat_prev_self, 1.0e-4))
+                            J_q_to_p = 0.0;
+                    }
+                    else
+                    {
+                        J_q_to_p = wf_gi_jacobian(cached_x_prev, v.p, prev_pos, vec3(prev_ns));
+                    }
+                }
+
+                if (M0 == 0u)
+                {
+                    if (prev_p_hat_at_p > 0.0 && J_q_to_p > 0.0 && prev_W > 0.0)
                     {
                         carried = true;
                         c_pos = prev_pos; c_L = prev_L; c_ns = prev_ns;
-                        c_ndl = float16_t(dot(v.n, prev_wi));
+                        c_ndl = float16_t(prev_ndl);
                         c_W = prev_W * J_q_to_p;
-                        c_p_hat = p_hat_p;
+                        c_p_hat = prev_p_hat_at_p;
                         c_M = prev_M;
                     }
                     else
@@ -1421,32 +1720,14 @@ void main()
                         float m0 = denom0 > 0.0 ? (float(M0) * init_p_hat / denom0) : 1.0;
                         w0 = m0 * init_p_hat * init_W;
                     }
-                    float w1 = 0.0, prev_p_hat_at_p = 0.0, prev_ndl = 0.0;
-                    if (prev_W > 0.0 && prev_pos.w != 0.0)
+                    float w1 = 0.0;
+                    if (prev_p_hat_at_p > 0.0 && J_q_to_p > 0.0)
                     {
-                        vec3 prev_wi;
-                        prev_p_hat_at_p = wf_gi_target(v.p, v.n, v.face, prev_pos, vec3(prev_ns), vec3(prev_L), prev_wi);
-                        if (prev_p_hat_at_p > 0.0)
-                        {
-                            prev_ndl = dot(v.n, prev_wi);
-                            bool unit_j_prev = same_pose_g || (planar_g &&
-                                (prev_pos.w < 0.0 || shift_g2 < 1.0e-4 * dot(prev_pos.xyz - v.p, prev_pos.xyz - v.p)));
-                            float J_q_to_p = 1.0;
-                            float p_hat_prev_self = prev_p_hat_at_p;
-                            if (!unit_j_prev)
-                            {
-                                J_q_to_p = half_gi_shift_jac_and_src_target(cached_x_prev, prev_pn_f, prev_pf_f, v.p,
-                                    prev_pos, vec3(prev_ns), vec3(prev_L), p_hat_prev_self);
-                            }
-                            if (J_q_to_p > 0.0)
-                            {
-                                previous_energy = prev_W * p_hat_prev_self;
-                                float p_prev_at_p = p_hat_prev_self / J_q_to_p;
-                                float denom1 = float(prev_M) * p_prev_at_p + float(M0) * prev_p_hat_at_p;
-                                float m1 = denom1 > 0.0 ? (float(prev_M) * p_prev_at_p / denom1) : 0.0;
-                                w1 = m1 * prev_p_hat_at_p * J_q_to_p * prev_W;
-                            }
-                        }
+                        previous_energy = prev_W * p_hat_prev_self;
+                        float p_prev_at_p = p_hat_prev_self / J_q_to_p;
+                        float denom1 = float(prev_M) * p_prev_at_p + float(M0) * prev_p_hat_at_p;
+                        float m1 = denom1 > 0.0 ? (float(prev_M) * p_prev_at_p / denom1) : 0.0;
+                        w1 = m1 * prev_p_hat_at_p * J_q_to_p * prev_W;
                     }
                     float w_sum = w0 + w1;
                     c_M = min(M0 + prev_M, 16u);
@@ -1566,7 +1847,7 @@ void main()
                     ivec2 q = quad_di
                         ? min(rect_xy + (nh << 1) + cur_qoff, rect_max)
                         : ivec2(rect_xy.x + nh.x * 2 + (checker ? wf_checker_parity(qy, own.seed.x) : 0), qy);
-                    vec3 pq = cur_cam.eye + half_cam_ray(cur_cam, q, sq.w) * dq;
+                    vec3 pq = cur_cam.eye + half_cam_ray(cur_cam, q, v.owner) * dq;
                     if (abs(dot(pq - v.p, v.face)) > plane_tol)
                         continue;
 
@@ -1575,7 +1856,6 @@ void main()
                         continue;
                     vec4 rpos; vec3 rns, rL; uint rM; float rW; bool relig;
                     wf_gi_unpack(s_raw, pq, rpos, rns, rM, relig, rL, rW);
-                    vec3 unused_wi;
                     if (c_W > 0.0)
                     {
                         float other;
@@ -1585,10 +1865,9 @@ void main()
                         center_share += wf_pair_share(center_count * c_p_hat, float(rM) * other_shifted);
                     }
                     if (rpos.w == 0.0) continue;
-                    float target = wf_gi_target(v.p, v.n, v.face, rpos, rns, rL, unused_wi);
-                    if (!(target > 0.0)) continue;
-                    float src_t;
-                    float J = half_gi_shift_jac_and_src_target(pq, nq, fq, v.p, rpos, rns, rL, src_t);
+                    float target, src_t;
+                    float J = half_gi_shift_jac_and_both_targets(pq, nq, fq, v.p, v.n, v.face,
+                        rpos, rns, rL, target, src_t);
                     if (!(J > 0.0)) continue;
                     if (c_M == 0u && playable && target > 4.0 * max(src_t, 1.0e-4))
                     {
@@ -1624,95 +1903,70 @@ void main()
             if (sel_W > 0.0 && sel_p_hat > 0.0 && sel_pos.w != 0.0)
             {
                 bool is_sky = sel_pos.w < 0.0;
-                // Matte center-winner fast path when no visibility ray is due (~87.5% of matte GI pixels):
-                // reuses c_ndl from temporal wf_gi_target with zero inversesqrt/normalize.
-                bool used_fast_gi = false;
-                if (!picked_neighbor && !has_fresnel && float(c_ndl) > 0.0)
+                vec3 to_v = is_sky ? sel_pos.xyz : (sel_pos.xyz - v.p);
+                float dv2 = dot(to_v, to_v);
+                if (is_sky ? (dv2 > 0.0) : (dv2 > 2.5e-5))
                 {
-                    float dv2_fast = is_sky ? 1.0 : dot(sel_pos.xyz - v.p, sel_pos.xyz - v.p);
-                    if (is_sky || dv2_fast > 2.5e-5)
+                    bool near_hit = !is_sky && (dv2 < 0.01499375);
+                    bool do_vis = wf_needs_visibility_near(picked_neighbor, false, gi_pos_packed.w,
+                        playable, v.owner, half_px, near_hit, vis_stride_global);
+                    if (!do_vis && !picked_neighbor && !has_fresnel && float(c_ndl) > 0.0)
                     {
-                        float est_tmax_fast = is_sky ? LT2_BAKE_REACH : (dv2_fast < 0.015 ? 0.0 : 1.0);
-                        if (!wf_needs_visibility(false, false, gi_pos_packed.w,
-                            playable, v.owner, half_px, est_tmax_fast, is_sky, vis_stride_global))
-                        {
-                            vec3 gr = vec3(sel_L) * float(c_ndl) * sel_W;
-                            gi_irrad = playable ? wf_gi_clamp_radiance(gr, 5.0) : gr;
-                            used_fast_gi = true;
-                        }
+                        vec3 gr = vec3(sel_L) * float(c_ndl) * sel_W;
+                        gi_irrad = playable ? wf_gi_clamp_radiance(gr, 5.0) : gr;
                     }
                     else
                     {
-                        used_fast_gi = true;
-                    }
-                }
-                if (!used_fast_gi)
-                {
-                    vec3 wi = vec3(0.0);
-                    float dist_v = 0.0;
-                    if (is_sky)
-                    {
-                        wi = normalize(sel_pos.xyz);
-                        dist_v = LT2_BAKE_REACH;
-                    }
-                    else
-                    {
-                        vec3 to_v = sel_pos.xyz - v.p;
-                        float dv2 = dot(to_v, to_v);
-                        if (dv2 > 2.5e-5)
+                        float inv_d = inversesqrt(dv2);
+                        vec3 wi = to_v * inv_d;
+                        float ndl = dot(v.n, wi);
+                        if (dot(v.face, wi) > 0.0 && ndl > 0.0)
                         {
-                            float inv_d = inversesqrt(dv2);
-                            wi = to_v * inv_d;
-                            dist_v = dv2 * inv_d;
-                        }
-                    }
-                    float ndl = dot(v.n, wi);
-                    if (dist_v > 0.0 && dot(v.face, wi) > 0.0 && ndl > 0.0)
-                    {
-                        vec3 gr = vec3(sel_L) * ndl * sel_W;
-                        if (has_fresnel)
-                        {
-                            PtVertex vf = v;
-                            vf.f0 = f0_gi;
-                            vf.f90 = f90_gi;
-                            gi_irrad = gr * pt_diffuse_share(vf, wi);
-                        }
-                        else
-                            gi_irrad = gr;
-                        if (playable)
-                        {
-                            gi_irrad = wf_gi_clamp_radiance(gi_irrad, 5.0);
-                            if (do_rough_fold)
-                                gi_raw = wf_gi_clamp_radiance(gr, 5.0);
-                        }
-                        else if (do_rough_fold)
-                        {
-                            gi_raw = gr;
-                        }
-                        float est_tmax = is_sky ? LT2_BAKE_REACH : max(dist_v - min(0.015, 0.02 * dist_v), 0.002);
-                        if (wf_needs_visibility(picked_neighbor, false, gi_pos_packed.w,
-                            playable, v.owner, half_px, est_tmax, is_sky, vis_stride_global))
-                        {
-                            vec3 ray_dir = wi;
-                            float t_max = LT2_BAKE_REACH;
-                            if (!is_sky)
+                            vec3 gr = vec3(sel_L) * ndl * sel_W;
+                            if (has_fresnel)
                             {
-                                vec3 vo = wf_primary_origin_from_ray(v.p, v.v, depth0, v.face, v.owner);
-                                vec3 to_o = sel_pos.xyz - vo;
-                                float dist_o = length(to_o);
-                                if (dist_o > 0.005)
-                                {
-                                    ray_dir = to_o / dist_o;
-                                    t_max = max(dist_o - min(0.015, 0.02 * dist_o), 0.002);
-                                }
-                                else
-                                    t_max = 0.0;
+                                PtVertex vf = v;
+                                vf.f0 = f0_gi;
+                                vf.f90 = f90_gi;
+                                gi_irrad = gr * pt_diffuse_share(vf, wi);
                             }
-                            if (t_max > 0.0)
+                            else
+                                gi_irrad = gr;
+                            if (playable)
                             {
-                                gi_need_vis = true;
-                                gi_dir_pk = packSnorm2x16(wf_oct_encode(ray_dir));
-                                gi_t_max = t_max;
+                                gi_irrad = wf_gi_clamp_radiance(gi_irrad, 5.0);
+                                if (do_rough_fold)
+                                    gi_raw = wf_gi_clamp_radiance(gr, 5.0);
+                            }
+                            else if (do_rough_fold)
+                            {
+                                gi_raw = gr;
+                            }
+                            if (do_vis)
+                            {
+                                vec3 ray_dir = wi;
+                                float t_max = LT2_BAKE_REACH;
+                                if (!is_sky)
+                                {
+                                    vec3 vo = wf_primary_origin_from_ray(v.p, v.v, depth0, v.face, v.owner);
+                                    vec3 to_o = sel_pos.xyz - vo;
+                                    float do2 = dot(to_o, to_o);
+                                    if (do2 > 2.5e-5)
+                                    {
+                                        float inv_do = inversesqrt(do2);
+                                        float dist_o = do2 * inv_do;
+                                        ray_dir = to_o * inv_do;
+                                        t_max = max(dist_o - min(0.015, 0.02 * dist_o), 0.002);
+                                    }
+                                    else
+                                        t_max = 0.0;
+                                }
+                                if (t_max > 0.0)
+                                {
+                                    gi_need_vis = true;
+                                    gi_dir_pk = packSnorm2x16(wf_oct_encode(ray_dir));
+                                    gi_t_max = t_max;
+                                }
                             }
                         }
                     }
@@ -1728,7 +1982,7 @@ void main()
                     : vec3(0.0);
                 if (playable)
                     fold_s = wf_gi_clamp_radiance(fold_s, 5.0);
-                if (any(isnan(fold_s)) || any(isinf(fold_s)))
+                else if (any(isnan(fold_s)) || any(isinf(fold_s)))
                     fold_s = vec3(0.0);
                 sp_out = wf_pack_rgb9e5(max(fold_s, vec3(0.0)));
                 clear_fold = true;
@@ -1736,7 +1990,7 @@ void main()
         }
     }
 
-    // Wave 48: Zero-rayQueryEXT optimistic output + subgroup-compacted indirect visibility queue
+    // Zero-rayQueryEXT optimistic output + subgroup-compacted indirect visibility queue
     // (lt2_pt_wf_half_vis.comp patches only the ~5-10% of checked anchors that are occluded).
     if (in_rect)
         imageStore(lt2_uint_out[WF_IMG_INDIRECT_HALF], half_px, uvec4(gi_out, sp_out, 0u, 0u));

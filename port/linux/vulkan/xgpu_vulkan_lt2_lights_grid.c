@@ -304,6 +304,8 @@ static uint32_t lt2_flags(const struct xgpu_stream_lt_light *light)
 		flags |= LT2_LIGHT_HEADLIGHT;
 	if (light->flags & XGPU_LT_LIGHT_SUN_FLARE)
 		flags |= LT2_LIGHT_FLAG_SUN_FLARE;
+	if (light->flags & XGPU_LT_LIGHT_NO_VOLUME)
+		flags |= LT2_LIGHT_NO_VOLUME;
 	return flags;
 }
 

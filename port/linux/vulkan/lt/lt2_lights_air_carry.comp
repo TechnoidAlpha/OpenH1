@@ -28,6 +28,7 @@ layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0u;
 #define AIR_HIST_NOW (LT2_IMAGE_OWN_LIGHTS + 5)
 #define AIR_HIST_BEFORE (LT2_IMAGE_OWN_LIGHTS + 6)
 #define AIR_LIGHTS 4u
+#define AIR_CELL_MASK ((own.air.y & 1024u) != 0u)
 
 #define AIR_WORDS lt2_buffers[LT2_BUFFER_OWN_LIGHTS].words
 #define AIR_MASKS 12u
@@ -103,7 +104,7 @@ void main()
         float pfar = max(pass.previous[1].w, 2.0 * pnear);
         float depth_range_delta = max(abs(cur_near - pnear) / pnear, abs(cur_far - pfar) / pfar);
         bool cam_cut = pass.size.w != 0 || pass.history.x == 0.0 || own.air.x == 0u || (own.air.y & 16u) != 0u ||
-            fov_delta > 0.03 || depth_range_delta > 0.05 || move_dist > 0.5 || rot_sin > 0.20;
+            fov_delta > 0.03 || depth_range_delta > 0.05 || move_dist > 5.0 || rot_sin > 0.20;
         bool cam_still = !cam_cut && rot_sin < 1.0e-5 && move_dist < 1.0e-4 &&
             fov_delta < 1.0e-4 && depth_range_delta < 1.0e-4;
 
@@ -157,12 +158,30 @@ void main()
 
             // Wave 15A: 1 L1-cached 160x90 column depth mip lookup from lt2_lights_air_mark.comp
             // replaces all 9 scattered full-res LT2_IMAGE_INPUTS G-buffer fetches per froxel.
-            if (!hist_ok || (SPEC_HAS_DYNAMIC && z < 42.0 && lt2_lights_at(p).y > 0u))
+            // Pre-query cell air_mask once so cells holding only LT2_LIGHT_FLAG_NO_VOLUME
+            // micro-emitters skip both column-depth clamping and the dynamic light loop.
+            uvec3 pre_range_ex = uvec3(0u);
+            uint pre_air_mask = 0u;
+            bool pre_queried = false;
+            if (hist_ok && SPEC_HAS_DYNAMIC && z < 42.0)
+            {
+                pre_range_ex = lt2_lights_at_ex(p);
+                pre_air_mask = pre_range_ex.y > 0u
+                    ? (AIR_CELL_MASK ? (pre_range_ex.z & 0x7FFFFFFFu)
+                                     : (pre_range_ex.y >= 31u ? 0x7FFFFFFFu : ((1u << pre_range_ex.y) - 1u)))
+                    : 0u;
+                pre_queried = true;
+            }
+            bool clamped_p = false;
+            if (!hist_ok || pre_air_mask != 0u)
             {
                 uint col_dw = AIR_WORDS[AIR_COL_DEPTH + uint(row * AIR_WIDTH + column)];
                 float col_far = unpackHalf2x16(col_dw & 0x7FFF7FFFu).x;
                 if (col_far > 0.0 && ray_z > col_far)
+                {
                     p = eye + unit * max(col_far - (0.05 + 0.002 * col_far), 0.0);
+                    clamped_p = true;
+                }
             }
 
             if (!hist_ok)
@@ -341,20 +360,72 @@ void main()
                 if (SPEC_HAS_DYNAMIC)
                 {
                     float far_dyn_fade = 1.0 - smoothstep(14.0, 42.0, z);
-                    uvec2 range = (far_dyn_fade > 1.0e-4 || z < 24.0) ? lt2_lights_at(p) : uvec2(0u);
-                    if (range.y > 0u)
+                    uvec3 range_ex = uvec3(0u);
+                    uint air_mask = 0u;
+                    if (far_dyn_fade > 1.0e-4)
                     {
-                        for (uint i = range.x; i < range.x + min(range.y, AIR_LIGHTS); i++)
+                        if (pre_queried && !clamped_p)
                         {
-                            uint light_row = lt2_light_row(i);
-                            Lt2Light l = lt2_light_record(light_row);
-                            Lt2LightMore m = lt2_light_more(light_row);
-                            bool is_fp_light = (m.flags & LT2_LIGHT_FLAG_FIRST_PERSON) != 0u;
+                            range_ex = pre_range_ex;
+                            air_mask = pre_air_mask;
+                        }
+                        else
+                        {
+                            range_ex = lt2_lights_at_ex(p);
+                            air_mask = range_ex.y > 0u
+                                ? (AIR_CELL_MASK ? (range_ex.z & 0x7FFFFFFFu)
+                                                 : (range_ex.y >= 31u ? 0x7FFFFFFFu : ((1u << range_ex.y) - 1u)))
+                                : 0u;
+                        }
+                    }
+                    if (air_mask != 0u)
+                    {
+                        for (uint air_n = 0u; air_n < AIR_LIGHTS && air_mask != 0u; air_n++)
+                        {
+                            uint k = uint(findLSB(air_mask));
+                            air_mask &= air_mask - 1u;
+                            uint light_row = lt2_light_row(range_ex.x + k);
+                            int lr = int(light_row);
+                            uint lflags = lt2_light_flags(light_row);
+                            if ((lflags & LT2_LIGHT_FLAG_NO_VOLUME) != 0u)
+                                continue;
+                            bool is_fp_light = (lflags & LT2_LIGHT_FLAG_FIRST_PERSON) != 0u;
                             if (!is_fp_light && far_dyn_fade <= 1.0e-4)
                                 continue;
-                            if (int(l.axis.w + 0.5) == LT2_LIGHT_SPOT && l.extent.y != 0.0 && !is_fp_light)
+                            vec4 l_pos = texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(0, lr), 0);
+                            vec4 l_col = texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(1, lr), 0);
+                            vec4 l_axis = texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(2, lr), 0);
+                            vec4 l_ext = texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(3, lr), 0);
+                            int l_shape = int(l_axis.w + 0.5);
+                            if (l_shape == LT2_LIGHT_SPOT && l_ext.y != 0.0 && !is_fp_light)
                                 continue;
-                            vec3 from = int(l.axis.w + 0.5) == LT2_LIGHT_LINE ? lt2_light_nearest(l, p) : lt2_light_centre(l, m, true);
+                            if (!is_fp_light && l_shape == LT2_LIGHT_POINT && l_ext.y == 0.0)
+                            {
+                                vec3 to = l_pos.xyz - p;
+                                float d2 = dot(to, to);
+                                if (!(d2 > 1.0e-8) || (l_pos.w > 0.0 && d2 >= l_pos.w * l_pos.w))
+                                    continue;
+                                float inv_d = inversesqrt(d2);
+                                float window = lt2_range_window(d2 * inv_d, l_pos.w);
+                                if (window > 0.0)
+                                {
+                                    float r = max(l_ext.x, 0.0), r2 = r * r;
+                                    float r2_eff = (lflags & LT2_LIGHT_FLAG_PROJECTILE) != 0u ?
+                                        clamp(r2, LT2_PROJECTILE_MIN_RADIUS2, LT2_GLOWING_MAX_RADIUS2) :
+                                        (lflags & LT2_LIGHT_FLAG_GLOWING) != 0u ?
+                                        clamp(r2, LT2_GLOWING_MIN_RADIUS2, LT2_GLOWING_MAX_RADIUS2) :
+                                        max(r2, LT2_POINT_MIN_RADIUS2);
+                                    float gain = ((lflags & LT2_LIGHT_FLAG_GLOWING) != 0u &&
+                                        (lflags & LT2_LIGHT_FLAG_PROJECTILE) == 0u) ? LT2_GLOWING_GAIN : 1.0;
+                                    vec3 power = l_col.rgb * ((window * gain / (d2 + r2_eff)) * far_dyn_fade);
+                                    air_add(e0_dyn, e1_dyn, power, to * inv_d);
+                                    lamps_dyn += 0.25 * lt2_luminance(max(power, vec3(0.0)));
+                                }
+                                continue;
+                            }
+                            Lt2Light l = Lt2Light(l_pos, l_col, l_axis, l_ext);
+                            Lt2LightMore m = lt2_light_more(light_row);
+                            vec3 from = l_shape == LT2_LIGHT_LINE ? lt2_light_nearest(l, p) : lt2_light_centre(l, m, true);
                             vec3 to = from - p;
                             float d2 = dot(to, to);
                             if (!(d2 > 1.0e-8))

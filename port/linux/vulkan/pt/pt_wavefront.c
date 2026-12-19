@@ -3056,6 +3056,13 @@ int pt_wf_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], i
 				1u
 			};
 			int writes_half_vis[1] = { LT2_IMAGE_OWN_MOVERS + 3 };
+			char half_key[64];
+			int half_cam_still = !memcmp(frame->pass->camera, frame->pass->previous, sizeof(frame->pass->camera)) &&
+				!memcmp(frame->pass->corners, frame->pass->previous_corners, sizeof(frame->pass->corners));
+			uint32_t half_spec = (wf.seed[3] & 1u)
+				? ((use_quad_di ? 1u : 0u) | 2u | (half_cam_still ? 4u : 0u))
+				: 0u;
+			const char *half_kernel = pt_kernel_key(PT_K_WF_HALF_RESOLVE, half_spec, half_key, sizeof(half_key));
 
 			if (!lt2_core_fill(frame, slot_counts, 0, 16u, 0, NULL))
 				return 0;
@@ -3073,7 +3080,7 @@ int pt_wf_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], i
 				writes_reuse[reuse_wc++] = img_spec_res_rad_curr;
 			}
 			wf.wf[3] = lt2_pt.spec_max_m;
-			if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_pt_wf_half_resolve.comp",
+			if (!xgpu_vulkan_lt2_dispatch(frame, half_kernel,
 				half_groups, &wf, sizeof(wf), writes_reuse, reuse_wc) ||
 				!xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_pt_wf_half_vis.comp",
 					slot_counts, 0, &wf, sizeof(wf), writes_half_vis, 1))

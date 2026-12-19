@@ -175,9 +175,9 @@ static const struct pt_kernel_desc pt_kernel_table[PT_KERNEL_COUNT] =
 	{
 		PT_K_WF_HALF_RESOLVE,
 		"lt2_pt_wf_half_resolve.comp",
-		PT_KF_NONE,
-		{ 0u },
-		0
+		PT_KF_SPECIALIZED,
+		{ 0x0u, 0x2u, 0x3u, 0x6u, 0x7u },
+		5
 	},
 	{
 		PT_K_WF_HALF_VIS,
@@ -678,6 +678,7 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 	static const uint32_t di_vis_fused_specs[4] = { 0x4u, 0x5u, 0x6u, 0x7u };
 	static const uint32_t di_vis_split_specs[4] = { 0x0u, 0x1u, 0x2u, 0x3u };
 	static const uint32_t resolve_rr_specs[2] = { 0x1u, 0x3u };
+	static const uint32_t half_resolve_live[4] = { 0x2u, 0x3u, 0x6u, 0x7u };
 	static const uint32_t reblur_temporal_half[2] = { 0x2u, 0x3u };
 	static const uint32_t reblur_atrous_4pass[4] = { 0x0u, 0x1u, 0x2u, 0x4u };
 	static const uint32_t reblur_atrous_3pass[3] = { 0x0u, 0x2u, 0x5u };
@@ -900,7 +901,15 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 						pt_prepare_spec(PT_K_WF_RESOLVE_RR, 0x0u);
 					else
 						pt_prep_skipped++;
-					pt_prepare_one(PT_K_WF_HALF_RESOLVE);
+					if (live_mode2 && scale_one)
+					{
+						pt_prepare_specs(PT_K_WF_HALF_RESOLVE, half_resolve_live, 4);
+						pt_prep_skipped++;
+					}
+					else
+					{
+						pt_prepare_all_specs(PT_K_WF_HALF_RESOLVE);
+					}
 					pt_prepare_one(PT_K_WF_HALF_VIS);
 					pt_prep_skipped++; /* compose_rr */
 				}

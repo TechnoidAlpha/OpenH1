@@ -70,6 +70,7 @@ layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 10u;
 #define AIR_HIST_BEFORE (LT2_IMAGE_OWN_LIGHTS + 6)
 #define AIR_TEMPORAL ((own.air.y & 4u) != 0u)
 #define AIR_SHARC_ON ((own.air.y & 512u) != 0u)
+#define AIR_CELL_MASK ((own.air.y & 1024u) != 0u)
 #define AIR_FRESH_STILL 0.14
 #define AIR_FRESH_PAN 0.35
 // (the marking kernel's list, lane D's buffer)
@@ -272,9 +273,10 @@ bool air_history_fetch(vec3 p_center, bool full_hist, bool skip4, bool skip8,
     float cur_near = max(pass.camera[0].w, 1.0e-4);
     float cur_far = max(pass.camera[1].w, 2.0 * cur_near);
     float depth_range_delta = max(abs(cur_near - pnear) / pnear, abs(cur_far - pfar) / pfar);
-    // Reject abrupt camera transitions (vehicle boarding/exiting, respawn, teleport, zoom snap)
-    // so fog resets cleanly to fresh 1-frame evaluation with zero stale checkerboard carry-forward.
-    if (fov_delta > 0.03 || depth_range_delta > 0.05 || move_dist > 0.5 || rot_sin > 0.20)
+    // Reject abrupt camera transitions (host already sets own.air.y bit 16 on 1P<->3P snaps,
+    // vehicle boarding/exiting, respawns, and velocity discontinuities; 5.0 wu safety cap allows
+    // continuous smooth Pelican/Banshee/Warthog motion verified by the host).
+    if (fov_delta > 0.03 || depth_range_delta > 0.05 || move_dist > 5.0 || rot_sin > 0.20)
         return false;
     // (the previous camera's cells were found along its rays without the view's jitter, as this frame's: its axis)
     vec2 was = camera_screen(prev_axis_raw,
@@ -1373,25 +1375,26 @@ void main()
     if (SPEC_HAS_DYNAMIC)
     {
         float far_dyn_fade = 1.0 - smoothstep(14.0, 42.0, z);
-        uvec2 range = (far_dyn_fade > 1.0e-4) ? lt2_lights_at(p) : uvec2(0u);
-        if (range.y > 0u)
-        LT2_DONT_UNROLL for (uint i = range.x; i < range.x + min(range.y, AIR_LIGHTS); i++)
+        uvec3 range_ex = (far_dyn_fade > 1.0e-4) ? lt2_lights_at_ex(p) : uvec3(0u);
+        uint air_mask = range_ex.y > 0u
+            ? (AIR_CELL_MASK ? (range_ex.z & 0x7FFFFFFFu)
+                             : (range_ex.y >= 31u ? 0x7FFFFFFFu : ((1u << range_ex.y) - 1u)))
+            : 0u;
+        if (air_mask != 0u)
+        LT2_DONT_UNROLL for (uint air_n = 0u; air_n < AIR_LIGHTS && air_mask != 0u; air_n++)
         {
-            uint light_row = lt2_light_row(i);
+            uint k = uint(findLSB(air_mask));
+            air_mask &= air_mask - 1u;
+            uint light_row = lt2_light_row(range_ex.x + k);
             int lr = int(light_row);
             uint lflags = lt2_light_flags(light_row);
+            if ((lflags & LT2_LIGHT_FLAG_NO_VOLUME) != 0u)
+                continue;
             bool is_fp_light = (lflags & LT2_LIGHT_FLAG_FIRST_PERSON) != 0u;
             if (!is_fp_light && far_dyn_fade <= 1.0e-4)
                 continue;
             vec4 l_pos = texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(0, lr), 0);
             vec4 l_col = texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(1, lr), 0);
-            // Wave 38A: Micro-emitter volumetric air-grid gate — short-reach low-power hardware
-            // lenses (e.g. Jackal wrist shield orb power=0.14/reach=2.8, Pelican bay LEDs
-            // power=0.04/reach=2.4) cast crisp direct/GI light onto nearby surfaces, but contribute
-            // < 0.002 to the 3D volumetric air froxel grid. Reject before fetching Lt2LightMore.
-            if (!is_fp_light && l_pos.w > 0.0 && l_pos.w <= 3.2 &&
-                max(l_col.r, max(l_col.g, l_col.b)) < 0.30)
-                continue;
             vec4 l_axis = texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(2, lr), 0);
             vec4 l_ext = texelFetch(lt2_float[LT2_IMAGE_LIGHTS], ivec2(3, lr), 0);
             int l_shape = int(l_axis.w + 0.5);

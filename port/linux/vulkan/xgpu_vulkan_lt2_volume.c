@@ -448,19 +448,10 @@ static int volume_gather_beams(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_
 			float center[3];
 			float bound_r = volume_spot_bounds(g, center);
 			int is_fp = (g->meta & 0x20000u) != 0u;
-			float max_c = g->color[0] > g->color[1] ? g->color[0] : g->color[1];
-			float dx, dy, dz, d2;
-
-			if (g->color[2] > max_c)
-				max_c = g->color[2];
-			/* Micro-emitter volumetric gate: short-reach low-power hardware lenses
-			 * (e.g. Jackal wrist shield orb, Pelican bay LEDs) never enter volumetric beams. */
-			if (!is_fp && g->range > 0.0f && g->range <= 3.2f && max_c < 0.30f)
-				continue;
-			dx = center[0] - eye[0];
-			dy = center[1] - eye[1];
-			dz = center[2] - eye[2];
-			d2 = dx * dx + dy * dy + dz * dz;
+			float dx = center[0] - eye[0];
+			float dy = center[1] - eye[1];
+			float dz = center[2] - eye[2];
+			float d2 = dx * dx + dy * dy + dz * dz;
 
 			/* Non-flashlight point glows taper to zero past 78 wu in lt2_volume_sun.comp. */
 			if (!is_fp && (d2 > (78.0f + bound_r) * (78.0f + bound_r) ||

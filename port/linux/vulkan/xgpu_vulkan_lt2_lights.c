@@ -242,6 +242,8 @@ static struct
 	uint32_t air_dlss_stamp;
 	float air_dlss_camera[4][4];
 	int32_t air_dlss_corners[4];
+	float air_dlss_prev_eye[3];
+	int air_dlss_prev_eye_valid;
 	int air_dlss_pending, air_dlss_pending_parity, air_dlss_pending_slot;
 	uint32_t air_dlss_pending_stamp;
 	struct lt2_air_mark_own air_dlss_mark;
@@ -251,6 +253,8 @@ static struct
 	char air_dlss_air_kernel[64];
 	float air_dlss_pending_camera[4][4];
 	int32_t air_dlss_pending_corners[4];
+	float air_dlss_pending_prev_eye[3];
+	int air_dlss_pending_prev_eye_valid;
 	struct xgpu_vulkan_lt2_light *still;
 	int still_count, still_capacity, cookie;
 	/* the window's object lamps as lt2 takes them (lamps_capacity of room) */
@@ -1438,9 +1442,33 @@ static int lt2d_air_camera_smooth(const float cur[4][4], const float prev[4][4])
 	float tan_h_cur, tan_h_prev, tan_v_cur, tan_v_prev;
 	int i;
 
-	/* Reject 1P<->3P vehicle enter/exit camera snaps and teleports (> 0.50 wu/frame). */
-	if (dx * dx + dy * dy + dz * dz > 0.50f * 0.50f)
-		return 0;
+	/* Reject 1P<->3P vehicle enter/exit camera snaps and teleports (> 0.50 wu/frame),
+	 * while preserving smooth continuous high-speed motion (Pelican fly-ins, Banshee,
+	 * Warthog up to 5.0 wu/frame) verified by frame-to-frame velocity continuity. */
+	{
+		float d2 = dx * dx + dy * dy + dz * dz;
+
+		if (d2 > 0.50f * 0.50f)
+		{
+			float pvx, pvy, pvz, pd2, cur_speed, prev_speed, dot_v, speed_tol;
+
+			if (d2 > 5.0f * 5.0f || !lt2d.air_dlss_valid || !lt2d.air_dlss_prev_eye_valid ||
+				memcmp(lt2d.air_dlss_camera[0], prev[0], 3 * sizeof(float)) != 0)
+				return 0;
+			pvx = lt2d.air_dlss_camera[0][0] - lt2d.air_dlss_prev_eye[0];
+			pvy = lt2d.air_dlss_camera[0][1] - lt2d.air_dlss_prev_eye[1];
+			pvz = lt2d.air_dlss_camera[0][2] - lt2d.air_dlss_prev_eye[2];
+			pd2 = pvx * pvx + pvy * pvy + pvz * pvz;
+			if (!(pd2 >= 0.25f * 0.25f))
+				return 0;
+			cur_speed = sqrtf(d2);
+			prev_speed = sqrtf(pd2);
+			speed_tol = 0.45f * prev_speed > 0.50f ? 0.45f * prev_speed : 0.50f;
+			dot_v = dx * pvx + dy * pvy + dz * pvz;
+			if (fabsf(cur_speed - prev_speed) > speed_tol || dot_v < 0.85f * cur_speed * prev_speed)
+				return 0;
+		}
+	}
 	if (!(c_r2 > 1.0e-12f && c_d2 > 1.0e-12f && p_r2 > 1.0e-12f && p_d2 > 1.0e-12f))
 		return 0;
 	if (!(cur[0][3] > 0.0f && cur[1][3] > cur[0][3] && prev[0][3] > 0.0f && prev[1][3] > prev[0][3]))
@@ -1571,6 +1599,38 @@ static int lt2d_air_async_enabled(void)
 		lt2d.air_async_on = !async_env || atoi(async_env) != 0;
 	}
 	return lt2d.air_async_on;
+}
+
+/* Whether at least one active boxed changing light can contribute to the volumetric
+ * air grid (excludes LT2_LIGHT_NO_VOLUME micro-emitters and non-FP gelled spotlights,
+ * whose beams are rendered per-pixel in lt2_volume_sun.comp). */
+static int lt2d_has_volume_dynamic_lights(void)
+{
+	int slot;
+
+	if (!lt2_lights.rows || lt2_lights.changing <= 0)
+		return 0;
+	for (slot = 0; slot < lt2_lights.top; slot++)
+	{
+		const struct lt2_lights_slot *s = &lt2_lights.slots[slot];
+		const float (*t)[4];
+		uint32_t flags;
+		int shape;
+
+		if (!s->used || !s->boxed)
+			continue;
+		t = (const float (*)[4])lt2_lights.rows[lt2_lights.changing_row + slot];
+		if (!(t[1][0] > 0.0f || t[1][1] > 0.0f || t[1][2] > 0.0f))
+			continue;
+		memcpy(&flags, &t[4][3], sizeof(flags));
+		if (flags & LT2_LIGHT_NO_VOLUME)
+			continue;
+		shape = (int)t[2][3];
+		if (shape == LT2_SHAPE_SPOT && t[3][1] != 0.0f && !(flags & LT2_LIGHT_FIRST_PERSON))
+			continue;
+		return 1;
+	}
+	return 0;
 }
 
 /* Prepare air-grid images, buffers, descriptor slots, and push-constant payloads
@@ -1774,8 +1834,11 @@ static int lt2d_air_prepare(struct xgpu_vulkan_lt2_frame *frame, struct lt2_air_
 	}
 	if (xgpu_vulkan_lt2_sky_pvs_culled())
 		own->air[1] |= 32u;
-	if (lt2_lights.changing > 0)
+	int has_vol_dyn = lt2d_has_volume_dynamic_lights();
+	if (has_vol_dyn)
 		own->air[1] |= 128u;
+	if (lt2d.gpu_grid_frame && lt2d.gpu_grid_valid)
+		own->air[1] |= 1024u;
 	int is_integrated = 0;
 	{
 		struct xgpu_vulkan_capabilities acaps;
@@ -1792,7 +1855,7 @@ static int lt2d_air_prepare(struct xgpu_vulkan_lt2_frame *frame, struct lt2_air_
 		int pure_pt = xgpu_vulkan_pt_on() != 0;
 		int sky_culled = xgpu_vulkan_lt2_sky_pvs_culled() != 0;
 		int have_sun = lt2_lights.suns > 0 && !sky_culled;
-		int has_dyn = lt2_lights.changing > 0;
+		int has_dyn = has_vol_dyn;
 		uint32_t carry_spec, air_spec;
 
 		int cam_smooth = own->air[0] != 0u && !frame->cut && frame->pass->history[0] > 0.0f &&
@@ -1894,6 +1957,8 @@ static void lt2d_air_finish_state(const struct xgpu_vulkan_lt2_frame *frame, con
 		lt2d.air_dlss_stamp = lt2d.air_stamp;
 		memcpy(lt2d.air_dlss_camera, frame->pass->camera, sizeof(lt2d.air_dlss_camera));
 		memcpy(lt2d.air_dlss_corners, frame->pass->corners, sizeof(lt2d.air_dlss_corners));
+		memcpy(lt2d.air_dlss_prev_eye, frame->pass->previous[0], sizeof(lt2d.air_dlss_prev_eye));
+		lt2d.air_dlss_prev_eye_valid = (frame->pass->history[0] > 0.0f && !frame->cut);
 	}
 	if (!lt2d.air_said)
 		host_logf(HOST_LOG_INFO, "vulkan: lt2: the light in the air (%dx%dx%d cells, those before the surfaces) "
@@ -2073,6 +2138,8 @@ int xgpu_vulkan_lt2_lights_air_queue_dlss(struct xgpu_vulkan_lt2_frame *frame)
 	lt2d.air_dlss_pending_stamp = lt2d.air_dlss_own.air[0] ? lt2d.air_dlss_own.air[0] % 1024u + 1u : 0u;
 	memcpy(lt2d.air_dlss_pending_camera, frame->pass->camera, sizeof(lt2d.air_dlss_pending_camera));
 	memcpy(lt2d.air_dlss_pending_corners, frame->pass->corners, sizeof(lt2d.air_dlss_pending_corners));
+	memcpy(lt2d.air_dlss_pending_prev_eye, frame->pass->previous[0], sizeof(lt2d.air_dlss_pending_prev_eye));
+	lt2d.air_dlss_pending_prev_eye_valid = (frame->pass->history[0] > 0.0f && !frame->cut);
 	return 1;
 }
 
@@ -2100,6 +2167,8 @@ void xgpu_vulkan_lt2_lights_air_kick_dlss(struct xgpu_vulkan_lt2_frame *kept_fra
 		lt2d.air_dlss_stamp = lt2d.air_dlss_pending_stamp;
 		memcpy(lt2d.air_dlss_camera, lt2d.air_dlss_pending_camera, sizeof(lt2d.air_dlss_camera));
 		memcpy(lt2d.air_dlss_corners, lt2d.air_dlss_pending_corners, sizeof(lt2d.air_dlss_corners));
+		memcpy(lt2d.air_dlss_prev_eye, lt2d.air_dlss_pending_prev_eye, sizeof(lt2d.air_dlss_prev_eye));
+		lt2d.air_dlss_prev_eye_valid = lt2d.air_dlss_pending_prev_eye_valid;
 		if (!lt2d.air_said)
 			host_logf(HOST_LOG_INFO, "vulkan: lt2: the light in the air (%dx%dx%d cells, those before the surfaces) "
 				"lights the transparents", XGPU_LT_GRID_WIDTH, XGPU_LT_GRID_HEIGHT, XGPU_LT_GRID_DEPTH);
@@ -2292,9 +2361,15 @@ static int lt2d_gpu_grid_prepare(struct xgpu_vulkan_lt2_frame *frame, uint32_t o
 		m->axis[0] = t[2][0];
 		m->axis[1] = t[2][1];
 		m->axis[2] = t[2][2];
-		m->meta = ((uint32_t)slot & 0x3ffu) | (((uint32_t)shape & 7u) << 10) |
-			((prop_kind & 3u) << 13) | ((uint32_t)(has_gel != 0) << 15) |
-			((uint32_t)(is_flashlight != 0) << 16);
+		{
+			int is_air_eligible = !(flags & LT2_LIGHT_NO_VOLUME) &&
+				!(shape == LT2_SHAPE_SPOT && t[3][1] != 0.0f && !(flags & LT2_LIGHT_FIRST_PERSON)) &&
+				(t[1][0] > 0.0f || t[1][1] > 0.0f || t[1][2] > 0.0f);
+
+			m->meta = ((uint32_t)slot & 0x3ffu) | (((uint32_t)shape & 7u) << 10) |
+				((prop_kind & 3u) << 13) | ((uint32_t)(has_gel != 0) << 15) |
+				((uint32_t)(is_flashlight != 0) << 16) | ((uint32_t)(is_air_eligible != 0) << 17);
+		}
 		m->lum = lt2_grid_luminance(t[1], flags);
 		m->floor2 = floor2;
 		m->inv_range2 = range > 0.0f ? 1.0f / (range * range) : 0.0f;
@@ -2541,7 +2616,7 @@ static void lt2d_lights_draw_core(struct xgpu_vulkan_lt2_frame *frame, int run_a
 			!(light[1][0] > 0.0f || light[1][1] > 0.0f || light[1][2] > 0.0f))
 			continue;
 		memcpy(&flags, &light[4][3], sizeof(flags));
-		if (flags & LT2_LIGHT_FIRST_PERSON)
+		if (flags & (LT2_LIGHT_FIRST_PERSON | LT2_LIGHT_NO_VOLUME))
 			continue;
 		if (!frame->beam_end)
 			frame->beam_first = row;
@@ -2677,7 +2752,7 @@ int xgpu_vulkan_lt2_lights_prepass_prepare(struct xgpu_vulkan_lt2_frame *frame,
 			!(light[1][0] > 0.0f || light[1][1] > 0.0f || light[1][2] > 0.0f))
 			continue;
 		memcpy(&flags, &light[4][3], sizeof(flags));
-		if (flags & LT2_LIGHT_FIRST_PERSON)
+		if (flags & (LT2_LIGHT_FIRST_PERSON | LT2_LIGHT_NO_VOLUME))
 			continue;
 		if (!frame->beam_end)
 			frame->beam_first = row;
@@ -2762,6 +2837,8 @@ int xgpu_vulkan_lt2_lights_changing_beams(struct xgpu_vulkan_lt2_volume_spot *ou
 			!(light[1][0] > 0.0f || light[1][1] > 0.0f || light[1][2] > 0.0f))
 			continue;
 		memcpy(&flags, &light[4][3], sizeof(flags));
+		if (flags & LT2_LIGHT_NO_VOLUME)
+			continue;
 		b = &out[count++];
 		memset(b, 0, sizeof(*b));
 		b->pos[0] = light[0][0];
@@ -2826,7 +2903,7 @@ int xgpu_vulkan_lt2_lights_changing_point_glows(const float eye[3], const float 
 		if (!(lum > 0.15f))
 			continue;
 		memcpy(&flags, &light[4][3], sizeof(flags));
-		if (flags & (LT2_LIGHT_STILL | LT2_LIGHT_STILL_COPY | LT2_LIGHT_LIGHTMAP | LT2_LIGHT_SKY))
+		if (flags & (LT2_LIGHT_STILL | LT2_LIGHT_STILL_COPY | LT2_LIGHT_LIGHTMAP | LT2_LIGHT_SKY | LT2_LIGHT_NO_VOLUME))
 			continue;
 		is_proj = (flags & LT2_LIGHT_PROJECTILE) != 0u;
 		is_fp = (flags & LT2_LIGHT_FIRST_PERSON) != 0u;
@@ -2906,7 +2983,7 @@ int xgpu_vulkan_lt2_lights_fog_impulses(const float center[3], float max_horiz_d
 		if (!(lum > 0.20f))
 			continue;
 		memcpy(&flags, &light[4][3], sizeof(flags));
-		if (flags & (LT2_LIGHT_STILL | LT2_LIGHT_STILL_COPY | LT2_LIGHT_LIGHTMAP | LT2_LIGHT_SKY))
+		if (flags & (LT2_LIGHT_STILL | LT2_LIGHT_STILL_COPY | LT2_LIGHT_LIGHTMAP | LT2_LIGHT_SKY | LT2_LIGHT_NO_VOLUME))
 			continue;
 		is_proj = (flags & LT2_LIGHT_PROJECTILE) != 0u;
 		is_fp = (flags & LT2_LIGHT_FIRST_PERSON) != 0u;

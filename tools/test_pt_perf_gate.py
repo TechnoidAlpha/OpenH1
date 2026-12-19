@@ -59,9 +59,9 @@ vulkan: kernel time: 0.450 ms, 1.0 a frame, LT2 lt2_reflect_water_shade_bsp.comp
 """
 
 
-def test_baselines_json_has_wave35_seeds():
+def test_baselines_json_has_wave38_seeds():
     data = gate.load_baselines(gate.DEFAULT_BASELINES)
-    assert "Wave 35" in data["seeded_from"]
+    assert "Wave 38" in data["seeded_from"]
     assert data["thresholds"]["max_pct"] == 3.0
     assert data["thresholds"]["max_ms"] == 0.25
 
@@ -70,7 +70,7 @@ def test_baselines_json_has_wave35_seeds():
     assert h5900["width"] == 3840 and h5900["height"] == 2160
     assert h5900["profiles"]["4k_050"]["maps"]["c40"]["frame_ms"] == 7.71
     assert h5900["profiles"]["4k_050"]["maps"]["b30"]["frame_ms"] == 8.89
-    assert h5900["profiles"]["4k_058"]["maps"]["c40"]["frame_ms"] == 9.80
+    assert h5900["profiles"]["4k_058"]["maps"]["c40"]["frame_ms"] == 9.71
     assert h5900["profiles"]["4k_058"]["maps"]["b30"]["frame_ms"] == 8.20
     assert h5900["profiles"]["4k_058"]["maps"]["c40"]["max_anyhit"] == 0
     assert h5900["profiles"]["4k_058"]["maps"]["b30"]["max_anyhit"] == 30000
@@ -80,8 +80,8 @@ def test_baselines_json_has_wave35_seeds():
     hom = data["hosts"]["omarchy"]
     assert hom["require_omm"] is False
     assert hom["width"] == 1920 and hom["height"] == 1080
-    assert hom["profiles"]["1080p_100"]["maps"]["c40"]["frame_ms"] == 11.84
-    assert hom["profiles"]["1080p_100"]["maps"]["b30"]["frame_ms"] == 9.94
+    assert hom["profiles"]["1080p_100"]["maps"]["c40"]["frame_ms"] == 11.40
+    assert hom["profiles"]["1080p_100"]["maps"]["b30"]["frame_ms"] == 9.36
     assert hom["profiles"]["1080p_100"]["maps"]["c40"]["scene"] == "c40_hall"
     assert hom["profiles"]["1080p_100"]["maps"]["b30"]["scene"] == "b30_beach"
 
@@ -306,7 +306,10 @@ def test_cli_parse_log_exit_codes_and_update_baseline():
     with tempfile.TemporaryDirectory() as tmp:
         td = Path(tmp)
         log_ok = td / "ok.log"
-        log_ok.write_text(SAMPLE_4090_C40_LOG, encoding="utf-8")
+        log_ok.write_text(
+            SAMPLE_4090_C40_LOG.replace("timed 9.950 ms", "timed 9.850 ms").replace("timed 9.990 ms", "timed 9.890 ms"),
+            encoding="utf-8",
+        )
         log_bad = td / "bad.log"
         log_bad.write_text(
             SAMPLE_4090_C40_LOG.replace("timed 9.950 ms", "timed 10.600 ms").replace("timed 9.990 ms", "timed 10.600 ms"),
@@ -364,13 +367,13 @@ def test_cli_parse_log_exit_codes_and_update_baseline():
         )
         assert rc_upd == 0
         updated = json.loads(base_copy.read_text(encoding="utf-8"))
-        assert updated["hosts"]["5900x"]["profiles"]["4k_058"]["maps"]["c40"]["frame_ms"] == 9.97
+        assert updated["hosts"]["5900x"]["profiles"]["4k_058"]["maps"]["c40"]["frame_ms"] == 9.87
         assert updated["hosts"]["5900x"]["profiles"]["4k_058"]["maps"]["c40"]["kernels_ms"]["lt2_pt_wf_di_*"] == 2.25
 
 
 def main() -> int:
     tests = [
-        test_baselines_json_has_wave35_seeds,
+        test_baselines_json_has_wave38_seeds,
         test_parse_rtx4090_host_log_metrics_and_kernels,
         test_parse_strix_halo_host_log_fused_di,
         test_threshold_pass_and_fail_pct_and_abs_ms,

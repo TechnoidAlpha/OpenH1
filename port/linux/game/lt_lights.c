@@ -3870,6 +3870,7 @@ enum
 	LT_ATTACHED_FLAG_NO_SPECULAR = 1u << 2,
 	LT_ATTACHED_FLAG_EXCLUDE_CRASHED = 1u << 3,
 	LT_ATTACHED_FLAG_ALLOW_SCENERY = 1u << 4,
+	LT_ATTACHED_FLAG_NO_VOLUME = 1u << 5,
 };
 
 /* Standardized physical node-attached emitter descriptor (docs/asset-handoff-spec.md §5):
@@ -3900,11 +3901,13 @@ struct lt_attached_emitter
 
 #define LT_PELICAN_BAY_FLAGS \
 	(LT_ATTACHED_FLAG_SKIP_DEAD | LT_ATTACHED_FLAG_SKIP_INVISIBLE | \
-	 LT_ATTACHED_FLAG_EXCLUDE_CRASHED | LT_ATTACHED_FLAG_ALLOW_SCENERY)
+	 LT_ATTACHED_FLAG_EXCLUDE_CRASHED | LT_ATTACHED_FLAG_ALLOW_SCENERY | \
+	 LT_ATTACHED_FLAG_NO_VOLUME)
 /* Powered hardware emitter that remains illuminated on corpses too (e.g. Jackal wrist shield
-projector lens in lt/actor_jackal.glsl). */
+projector lens in lt/actor_jackal.glsl). Surface-only micro-emitter: excluded from volumetric air. */
 #define LT_JACKAL_PROJECTOR_FLAGS \
-	(LT_ATTACHED_FLAG_SKIP_INVISIBLE | LT_ATTACHED_FLAG_EXCLUDE_CRASHED)
+	(LT_ATTACHED_FLAG_SKIP_INVISIBLE | LT_ATTACHED_FLAG_EXCLUDE_CRASHED | \
+	 LT_ATTACHED_FLAG_NO_VOLUME)
 
 /* Pelican R6 interior cabin lights (exact bind-pose model coordinates verified
 against retail vehicles\pelican\pelican mesh and docs/asset-handoff-spec.md §5:
@@ -4474,7 +4477,9 @@ static int lt_attached_emitters_append(int count)
 			memset(out, 0, sizeof(*out));
 			out->id[0] = (unsigned int)object_index;
 			out->id[1] = ((unsigned int)XGPU_LT_LIGHT_SOURCE_ATTACHED << 24) | (table_idx & 0xffffffu);
-			out->flags = sky | ((em->flags & LT_ATTACHED_FLAG_NO_SPECULAR) ? XGPU_LT_LIGHT_NO_SPECULAR : 0u);
+			out->flags = sky |
+				((em->flags & LT_ATTACHED_FLAG_NO_SPECULAR) ? XGPU_LT_LIGHT_NO_SPECULAR : 0u) |
+				((em->flags & LT_ATTACHED_FLAG_NO_VOLUME) ? XGPU_LT_LIGHT_NO_VOLUME : 0u);
 			/* Keep object/owner unset so the vehicle's own interior surfaces receive light
 			and its opaque hull, bulkheads, and benches cast watertight physical shadows. */
 			out->object = 0xffffffffu;

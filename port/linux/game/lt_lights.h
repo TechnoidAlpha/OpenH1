@@ -119,6 +119,8 @@ enum
 	XGPU_LT_LIGHT_FIXTURE_PLACEMENT = 1 << 22,
 	/* A sky directional light whose .sky tag carries a lens_flare reference. */
 	XGPU_LT_LIGHT_SUN_FLARE = 1 << 23,
+	/* Surface-only micro-emitter excluded from the 3D volumetric air grid and beams. */
+	XGPU_LT_LIGHT_NO_VOLUME = 1 << 24,
 };
 
 /* an id's source (its high word's top byte; dynamic_lights.c's keys, as

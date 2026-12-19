@@ -18,6 +18,7 @@
 #define WF_NEED_RAY_OPS
 #define WF_NO_PRIMARY_VIS
 #include "lt2_pt_wf_common.glsl"
+#include "lt2_ray_vis.glsl"
 
 /* Must match lt2_pt_wf_di_helpers.glsl (bit 30 = VERIFIED_CLEAR; bit 31 is GI_DEFER). */
 #ifndef WF_DI_PACK_VERIFIED
@@ -34,132 +35,6 @@ layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0x7u;
 #define SPEC_PRIM_RAD     ((LT2_SPEC_FLAGS & 4u) != 0u)
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
-
-// Zero-cone-footprint shadow texel lookup: direct textureLod(..., 0.0) without vertex position
-// loads, object-to-world mat4x3, or wf_cone_footprint VGPR bloat.
-vec4 di_vis_candidate_texel(rayQueryEXT q, uint at)
-{
-    uint mesh = LT2_SBT_MESH(uint(rayQueryGetIntersectionInstanceShaderBindingTableRecordOffsetEXT(q, false)));
-    uint record = mesh << 2;
-    uint primitive = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, false)) + table.words[record + 3u];
-    uint corners = table.words[record] + primitive * 3u;
-    uint attributes = table.words[record + 1u];
-    uint i0 = table.words[corners], i1 = table.words[corners + 1u], i2 = table.words[corners + 2u];
-    vec2 uv0 = vec2(uintBitsToFloat(table.words[attributes + i0 * 6u]),
-        uintBitsToFloat(table.words[attributes + i0 * 6u + 1u]));
-    vec2 uv1 = vec2(uintBitsToFloat(table.words[attributes + i1 * 6u]),
-        uintBitsToFloat(table.words[attributes + i1 * 6u + 1u]));
-    vec2 uv2 = vec2(uintBitsToFloat(table.words[attributes + i2 * 6u]),
-        uintBitsToFloat(table.words[attributes + i2 * 6u + 1u]));
-    vec2 b = rayQueryGetIntersectionBarycentricsEXT(q, false);
-    vec2 scale = vec2(uintBitsToFloat(table.words[at + 5u]), uintBitsToFloat(table.words[at + 6u]));
-    vec2 st = (uv0 + (uv1 - uv0) * b.x + (uv2 - uv0) * b.y) * scale;
-    uint slot = min(table.words[at + 4u], HIT_TEXTURES - 1u);
-    return textureLod(hit_textures[nonuniformEXT(slot)], st, 0.0);
-}
-
-bool di_vis_candidate(rayQueryEXT q, bool allow_glass, out vec3 through)
-{
-    through = vec3(1.0);
-    if (rayQueryGetIntersectionGeometryIndexEXT(q, false) != 1)
-        return true;
-    uint at = wf_candidate_material(q);
-    bool transparent = (table.words[at + 2u] & LT2_MATERIAL_TRANSPARENT) != 0u;
-    if (!transparent)
-        return di_vis_candidate_texel(q, at).a > uintBitsToFloat(table.words[at + 3u]);
-    if (!allow_glass)
-        return false;
-    vec4 texel = table.words[at + 4u] != 0u ? di_vis_candidate_texel(q, at) : vec4(1.0);
-    uint word = table.words[at + 15u], mode = word >> LT2_TRANSMISSION_MODE_SHIFT;
-    if (mode == LT2_TRANSMISSION_SHAPE && !(texel.a > uintBitsToFloat(table.words[at + 3u])))
-        return false;
-    vec3 let_through = mode == LT2_TRANSMISSION_ALPHA ? vec3(1.0 - texel.a) :
-        unpackUnorm4x8(word).rgb * (255.0 / LT2_TRANSMISSION_SCALE) *
-        (mode == LT2_TRANSMISSION_SHAPE ? vec3(1.0) : texel.rgb);
-    through = pow(max(let_through, vec3(0.0)), vec3(2.2));
-    return false;
-}
-
-// Single-rayQueryEXT fused opaque + alpha-cutout + tinted-glass shadow visibility.
-// With gl_RayFlagsTerminateOnFirstHitEXT, any opaque or cutout hit immediately terminates and
-// returns vec3(0.0); if no opaque hit occurs, t_max is never shrunk and every non-opaque glass
-// pane along [0, t_max] is visited and multiplied commutatively into `through`.
-vec3 di_vis_visible(vec3 origin, vec3 d, float t_max, bool has_glass)
-{
-    uint mask = wf_ray_mask | (has_glass ? LT2_PATH_MASK_GLASS : 0u);
-    vec3 through = vec3(1.0);
-    rayQueryEXT q;
-    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, mask, origin, 0.0, d, t_max))
-    {
-        vec3 let_through;
-        if (di_vis_candidate(q, has_glass, let_through))
-            rayQueryConfirmIntersectionEXT(q);
-        else if (has_glass)
-            through *= let_through;
-    }
-    return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT
-        ? through : vec3(0.0);
-}
-
-vec3 di_vis_path_visible(vec3 origin, vec3 d, float t_max, uvec3 skip, uint emitter, bool has_glass)
-{
-    bool has_skip = (skip.x != 0u || skip.y != 0u || skip.z != 0u || emitter != 0u);
-    if (!has_skip)
-        return di_vis_visible(origin, d, t_max, has_glass);
-    float t_min = 0.0;
-    float t_end = t_max;
-    {
-        rayQueryEXT q;
-        for (uint hop = 0u; hop < 4u; ++hop)
-        {
-            LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsNoneEXT, wf_ray_mask, origin, t_min, d, t_max))
-            {
-                uint c_cust = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false));
-                uint c_inst = uint(rayQueryGetIntersectionInstanceIdEXT(q, false));
-                if (lt2_walk_skipped(c_cust, skip) ||
-                    (wf_emitter_match(c_inst, emitter) &&
-                     rayQueryGetIntersectionTEXT(q, false) >= t_max - 0.12))
-                    continue;
-                vec3 unused_t;
-                if (di_vis_candidate(q, false, unused_t))
-                    rayQueryConfirmIntersectionEXT(q);
-            }
-            if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
-                break;
-            uint h_cust = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true));
-            uint h_inst = uint(rayQueryGetIntersectionInstanceIdEXT(q, true));
-            float t_hit = rayQueryGetIntersectionTEXT(q, true);
-            if (lt2_walk_skipped(h_cust, skip))
-            {
-                t_min = t_hit + max(0.002, t_hit * 1.0e-4);
-                if (!(t_min < t_max))
-                    break;
-                continue;
-            }
-            if (wf_emitter_match(h_inst, emitter))
-            {
-                if (t_hit >= t_max - 0.12)
-                {
-                    t_end = t_hit;
-                    break;
-                }
-                return vec3(0.0);
-            }
-            return vec3(0.0);
-        }
-    }
-    if (!has_glass)
-        return vec3(1.0);
-    vec3 through = vec3(1.0);
-    rayQueryEXT gq;
-    LT2_RAY_WALK(gq, rayQueryInitializeEXT(gq, scene, gl_RayFlagsCullOpaqueEXT, LT2_PATH_MASK_GLASS, origin, 0.0, d, t_end))
-    {
-        vec3 let_through;
-        if (!di_vis_candidate(gq, true, let_through))
-            through *= let_through;
-    }
-    return through;
-}
 
 void main()
 {
@@ -291,12 +166,12 @@ void main()
                     uint saved_mask = wf_ray_mask;
                     if (fp_self)
                         wf_ray_mask &= ~LT2_PATH_MASK_FIRST_PERSON;
-                    through = di_vis_path_visible(rorig, rdir, tmax, skip, emitter, has_glass);
+                    through = lt2_ray_vis_path_fused_glass(rorig, rdir, tmax, skip, emitter, has_glass);
                     wf_ray_mask = saved_mask;
                 }
                 else
                 {
-                    through = di_vis_visible(rorig, rdir, tmax, has_glass);
+                    through = lt2_ray_vis_fused_glass(rorig, rdir, tmax, has_glass);
                 }
             }
 

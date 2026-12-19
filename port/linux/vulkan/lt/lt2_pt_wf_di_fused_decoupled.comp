@@ -1,7 +1,8 @@
-// Single-Pass Zero-rayQueryEXT Fused Primary DI + 0-Cycle 8x8 LDS Spatial Reuse
-// + Decoupled Visibility Compaction (AMD RDNA 3.5 Wave32 Stage 1A+1B, DI-only).
+// Single-Pass Fused Primary DI + 0-Cycle 8x8 LDS Spatial Reuse
+// + Decoupled/Inline Visibility (AMD RDNA 3.5 Wave32 Stage 1A+1B, DI-only).
 //
-// Shares 100% of DI math with Ada's split path via pt_di_core.glsl while replacing
+// Shares 100% of Stage 1A math with Ada via pt_di_stage1a.glsl, Stage 1B via pt_di_core.glsl,
+// and single-rayQueryEXT zero-cone-footprint visibility via lt2_ray_vis.glsl while replacing
 // WF_IMG_DI_RES_TEMP VRAM round-trips with a 1.5 KB 8x8 LDS tile exchange.
 // Bounce raygen & compaction run in dedicated lt2_pt_wf_bounce_raygen.comp (overlapped
 // with Stage 1C lt2_pt_wf_di_vis.comp), keeping only 1.5 KB LDS and zero bounce VGPRs.
@@ -56,36 +57,18 @@ layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0xFFFFFFFFu;
 shared uvec4 s_di_surf[64];
 shared uvec2 s_di_res[64];
 
-// Single-rayQueryEXT 3-state initial candidate visibility (0=blocked, 1=clear, 2=glass ->
-// deferred to Stage 1C / inline vis for exact tinted transmission). Fuses opaque+cutout and
-// LT2_PATH_MASK_GLASS into one TLAS traversal (cutting Stage 1A lexical rayQueryEXT count 2->1
-// for lower RDNA Wave32 VGPR/RT-stack pressure and halving TLAS traversals on glass maps like c40).
-vec3 di_stage1a_visible_3state(vec3 o, vec3 d, float t)
-{
-    bool has_glass = wf_has_glass();
-    bool saw_glass = false;
-    uint mask = wf_ray_mask | (has_glass ? LT2_PATH_MASK_GLASS : 0u);
-    rayQueryEXT q;
-    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, mask, o, 0.0, d, t))
-    {
-        uint glass;
-        if (wf_blocks(q, d, glass))
-            rayQueryConfirmIntersectionEXT(q);
-        else if (glass != 0u && has_glass)
-            saw_glass = true;
-    }
-    if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT)
-        return vec3(0.0);
-    return saw_glass ? vec3(0.5) : vec3(1.0);
-}
-#define wf_visible(o, d, t, c) di_stage1a_visible_3state((o), (d), (t))
-#define PT_DI_NEED_STAGE1A
+#include "pt_di_stage1a.glsl"
 #define PT_DI_NEED_STAGE1B
 #include "pt_di_core.glsl"
-#undef wf_visible
+// Route inline DI shadow visibility (SPEC_INLINE_DI_VIS) onto the canonical zero-cone-footprint
+// single-rayQueryEXT fused-glass library (lt2_ray_vis.glsl) instead of 2-query wf_visible/wf_path_visible.
+#define wf_visible(o, d, t, c) lt2_ray_vis_fused_glass((o), (d), (t), wf_has_glass())
+#define wf_path_visible(o, d, t, c, sk, em) lt2_ray_vis_path_fused_glass((o), (d), (t), (sk), (em), wf_has_glass())
 #define WF_NEED_SER_DI_EMIT
 #define WF_NEED_INLINE_DI_VIS
 #include "lt2_pt_wf_di_helpers.glsl"
+#undef wf_path_visible
+#undef wf_visible
 
 void main()
 {

@@ -1991,6 +1991,10 @@ enum
 	/* A sky directional light whose .sky tag carries a lens_flare reference (used to
 	gate procedural sun corona/starburst so flareless night moons do not trigger it). */
 	XGPU_LT_LIGHT_SUN_FLARE = 1 << 23,
+	/* Surface-only micro-emitter (e.g. Jackal wrist shield projector orb, Pelican
+	interior cabin/cockpit lights): shades surfaces in direct/GI lighting, but is
+	excluded from the 3D volumetric air grid and volumetric beam list. */
+	XGPU_LT_LIGHT_NO_VOLUME = 1 << 24,
 };
 enum
 {

@@ -95,6 +95,9 @@ struct Lt2LightMore
 #define LT2_LIGHT_FLAG_SUN_FLARE 8192u
 // (xgpu_vulkan_lt2_lights_grid.h's LT2_LIGHT_AREA_MRP: optional Karis MRP GGX comparison mode, HALO_PT_AREA_MRP=1)
 #define LT2_LIGHT_FLAG_AREA_MRP 16384u
+// (xgpu_vulkan_lt2_lights_grid.h's LT2_LIGHT_NO_VOLUME: surface-only micro-emitter excluded from
+// volumetric air grid & beams, the list's XGPU_LT_LIGHT_NO_VOLUME)
+#define LT2_LIGHT_FLAG_NO_VOLUME 32768u
 #include "lt2_light_gain.h"
 
 // (xgpu_vulkan_lt2_lights_grid.h's: the still lights' rows after the suns', as many as there are, the changing
