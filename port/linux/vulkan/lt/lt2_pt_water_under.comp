@@ -243,17 +243,15 @@ void water_horizon_seam_heal(ivec2 spx, vec2 jitter_ndc, ivec2 screen_size, ivec
 }
 
 // Zenith sky irradiance (E / pi) from the sky map's SH harmonics row.
+// For u = (0, 0, 1), only SH bands i = 0, 2, 6 are non-zero (the other 6 vanish identically).
 vec3 water_sky_zenith()
 {
     if (textureSize(lt2_float[LT2_IMAGE_SKY], 0).x != 2 * SKY_SIZE)
         return vec3(0.0);
-    const vec3 u = vec3(0.0, 0.0, 1.0);
-    const float band[9] = float[9](1.0, 0.6666667, 0.6666667, 0.6666667, 0.25, 0.25, 0.25, 0.25, 0.25);
-    vec3 irr = vec3(0.0);
-    for (int i = 0; i < 9; ++i)
-        irr += band[i] * texelFetch(lt2_float[LT2_IMAGE_SKY], ivec2(SKY_SIZE + i, SKY_SH_ROW), 0).rgb *
-            sky_sh_basis(i, u);
-    return max(irr, vec3(0.0));
+    vec3 c0 = texelFetch(lt2_float[LT2_IMAGE_SKY], ivec2(SKY_SIZE + 0, SKY_SH_ROW), 0).rgb;
+    vec3 c2 = texelFetch(lt2_float[LT2_IMAGE_SKY], ivec2(SKY_SIZE + 2, SKY_SH_ROW), 0).rgb;
+    vec3 c6 = texelFetch(lt2_float[LT2_IMAGE_SKY], ivec2(SKY_SIZE + 6, SKY_SH_ROW), 0).rgb;
+    return max(c0 * 0.282095 + c2 * (0.6666667 * 0.488603) + c6 * (0.25 * (0.315392 * 2.0)), vec3(0.0));
 }
 
 // Analytic non-orthogonal 3-wave refracted convergence caustic layer with chromatic dispersion
@@ -322,9 +320,11 @@ float water_caustic_wave_layer(vec2 p, float t, float speed, vec2 wave_grad, flo
     return clamp(0.32 * (r0 + r1 + r2) + 0.56 * (r0 * r1 + r1 * r2 + r2 * r0), 0.0, 2.0);
 }
 
-// Dual-layer analytic refracted wave-convergence caustics with physical chromatic dispersion,
+// Dual-layer analytic refracted wave-convergence caustics with physical chromatic dispersion
+// (near field <= 16 wu; scalar wave layer beyond 16 wu where dispersion is sub-pixel),
 // depth-dependent optical defocusing, and distance-filtered fine ripples (zero fireflies).
-vec3 water_caustics_rgb(vec2 p_wu, float depth_wu, float t, vec2 wave_grad, vec2 sun_disp_dir, float fine_w)
+vec3 water_caustics_rgb(vec2 p_wu, float depth_wu, float t, vec2 wave_grad, vec2 sun_disp_dir,
+    float fine_w, bool use_chroma)
 {
     float sharp_a = mix(5.6, 2.4, smoothstep(1.0, 4.2, depth_wu));
     float sharp_b = mix(5.0, 2.2, smoothstep(0.8, 3.6, depth_wu));
@@ -335,8 +335,16 @@ vec3 water_caustics_rgb(vec2 p_wu, float depth_wu, float t, vec2 wave_grad, vec2
     const mat2 rot = mat2(0.7986355, -0.6018150, 0.6018150, 0.7986355);
     vec2 uv_b = (rot * p_wu) * 1.92 + vec2(-0.07, 0.11) * t;
 
-    vec2 disp_vec = sun_disp_dir * clamp(depth_wu * 0.018, 0.003, 0.036);
-    vec3 ra = water_caustic_wave_layer_rgb(uv_a, t, 1.00, wave_grad, sharp_a, disp_vec);
+    vec3 ra;
+    if (use_chroma)
+    {
+        vec2 disp_vec = sun_disp_dir * clamp(depth_wu * 0.018, 0.003, 0.036);
+        ra = water_caustic_wave_layer_rgb(uv_a, t, 1.00, wave_grad, sharp_a, disp_vec);
+    }
+    else
+    {
+        ra = vec3(water_caustic_wave_layer(uv_a, t, 1.00, wave_grad, sharp_a));
+    }
     float rb = fine_w > 0.01
         ? water_caustic_wave_layer(uv_b, t, 1.28, -wave_grad * 0.80, sharp_b) * fine_w
         : 0.0;
@@ -611,6 +619,44 @@ void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
         center_front_w = smoothstep(-0.06, 0.05, center_t - t_water);
     }
 
+    // Fast early-out for deep far open ocean (t_water > 115 wu, open skybox behind water):
+    // horizon_fade == 0 and shore_dist == 0 here, so only horizon extinction applies — skip
+    // the 4-tap LT2_IMAGE_FULL_INPUTS scan, refraction, wakes, sim, sun search, and caustics.
+    if (t_water > 115.0 && center_words.z == 0u)
+    {
+        float ndv_far = abs(view_dir.z);
+        float horizon_ext = (eye.z >= p_water.z && water_sky_available())
+            ? water_horizon_ext_eval(t_water, ndv_far, 1.0) : 0.0;
+        if (horizon_ext <= 1.0e-4)
+            return;
+        bool far_linear = (own.flags.x & 0xFF) != 0;
+        vec3 sky_horizon = far_linear ? water_sky_horizon_linear(view_dir) : water_sky_horizon_srgb(view_dir);
+        if (horizon_ext >= 0.9999)
+        {
+            vec4 out_v = vec4(sky_horizon, 0.0);
+            for (int sy = first.y; sy < last.y; ++sy)
+                for (int sx = first.x; sx < last.x; ++sx)
+                    imageStore(lt2_float_out[LT2_WATER_UNDER_SCREEN], ivec2(sx, sy), out_v);
+        }
+        else
+        {
+            for (int sy = first.y; sy < last.y; ++sy)
+            {
+                for (int sx = first.x; sx < last.x; ++sx)
+                {
+                    ivec2 spx = ivec2(sx, sy);
+                    vec4 far_scr = texelFetch(lt2_float[LT2_WATER_UNDER_SCREEN], spx, 0);
+                    if (any(isnan(far_scr.rgb)) || any(isinf(far_scr.rgb)))
+                        continue;
+                    vec3 out_rgb = mix(max(far_scr.rgb, vec3(0.0)), sky_horizon, horizon_ext);
+                    float out_alpha = far_scr.a * (1.0 - horizon_ext);
+                    imageStore(lt2_float_out[LT2_WATER_UNDER_SCREEN], spx, vec4(out_rgb, out_alpha));
+                }
+            }
+        }
+        return;
+    }
+
     // Sample a 2x2 bilinear footprint of LT2_IMAGE_FULL_INPUTS around the jitter-aligned coordinate,
     // smoothly blending submerged seabed depth with missing (open-ocean) and foreground taps so
     // grazing cliff-meets-sea silhouettes fade continuously instead of snapping between shallow
@@ -877,6 +923,11 @@ void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
     // walking/strafing never projects bright curved ripple rings ahead of the player's feet, while
     // keeping 3rd-person vehicle wakes (higher eye_dz & pr ~ 1.8..3.4 wu ahead of camera) untouched.
     float player_trail_mask = 1.0;
+    vec2 wake_grad_xy = vec2(0.0);
+    float wake_foam = 0.0;
+    vec2 wake_warp = vec2(0.0);
+    float wake_caustic_boost = 1.0;
+    if (t_water < 34.0)
     {
         float player_dz = eye.z - p_water.z;
         vec2 from_player = p_water.xy - eye.xy;
@@ -897,46 +948,34 @@ void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
                 player_trail_mask = mix(1.0, behind_w, move_w * near_player);
             }
         }
-    }
-    vec2 wake_grad_xy = vec2(0.0);
-    float wake_foam = 0.0;
-    vec2 wake_warp = vec2(0.0);
-    float wake_caustic_boost = 1.0;
-    if (lt2_water_wakes_count() > 0u)
-    {
-        lt2_water_wakes_eval(p_water, wake_grad_xy, wake_foam);
-        float grad_mask = mix(0.20, 1.0, player_trail_mask);
-        wake_grad_xy *= grad_mask;
-        wake_foam *= player_trail_mask;
-        wake_warp = wake_grad_xy * 0.22;
-        wake_caustic_boost = 1.0 + clamp(wake_foam * 0.45, 0.0, 0.55);
-    }
-    else
-    {
-        float player_dz = eye.z - p_water.z;
-        if (player_dz > 0.04 && player_dz < 1.35)
+        if (lt2_water_wakes_count() > 0u)
         {
-            vec2 from_player = p_water.xy - eye.xy;
-            float pr = length(from_player);
-            if (pr > 0.06 && pr < 2.8)
-            {
-                float dt = max(pass.time.y, 1.0 / 240.0);
-                float move_speed = pass.size.w == 0 ? length(eye.xy - pass.previous[0].xy) / dt : 0.0;
-                float activity = clamp(0.32 + 0.60 * smoothstep(0.08, 1.4, move_speed), 0.32, 1.05);
-                float env_r = smoothstep(0.06, 0.28, pr) * exp(-pr * 1.25) * (1.0 - smoothstep(0.50, 1.35, player_dz));
-                float w1 = sin(pr * 13.0 - pass.time.x * 8.5);
-                float w2 = sin(pr * 21.0 - pass.time.x * 12.5 + 1.3) * 0.40;
-                float grad_mask = mix(0.20, 1.0, player_trail_mask);
-                wake_grad_xy = (from_player / pr) * ((w1 + w2) * env_r * activity * 0.42 * grad_mask);
-                wake_warp = wake_grad_xy * 0.20;
-                wake_foam = pow(max(0.5 * (w1 + 1.0), 0.0), 2.2) * env_r * activity * 0.26 * player_trail_mask;
-            }
+            lt2_water_wakes_eval(p_water, wake_grad_xy, wake_foam);
+            float grad_mask = mix(0.20, 1.0, player_trail_mask);
+            wake_grad_xy *= grad_mask;
+            wake_foam *= player_trail_mask;
+            wake_warp = wake_grad_xy * 0.22;
+            wake_caustic_boost = 1.0 + clamp(wake_foam * 0.45, 0.0, 0.55);
+        }
+        else if (player_dz > 0.04 && player_dz < 1.35 && pr > 0.06 && pr < 2.8)
+        {
+            float dt = max(pass.time.y, 1.0 / 240.0);
+            float move_speed = pass.size.w == 0 ? length(eye.xy - pass.previous[0].xy) / dt : 0.0;
+            float activity = clamp(0.32 + 0.60 * smoothstep(0.08, 1.4, move_speed), 0.32, 1.05);
+            float env_r = smoothstep(0.06, 0.28, pr) * exp(-pr * 1.25) * (1.0 - smoothstep(0.50, 1.35, player_dz));
+            float w1 = sin(pr * 13.0 - pass.time.x * 8.5);
+            float w2 = sin(pr * 21.0 - pass.time.x * 12.5 + 1.3) * 0.40;
+            float grad_mask = mix(0.20, 1.0, player_trail_mask);
+            wake_grad_xy = (from_player / pr) * ((w1 + w2) * env_r * activity * 0.42 * grad_mask);
+            wake_warp = wake_grad_xy * 0.20;
+            wake_foam = pow(max(0.5 * (w1 + 1.0), 0.0), 2.2) * env_r * activity * 0.26 * player_trail_mask;
         }
     }
 
     // Blend live 2D damped wave-equation ripples, surf foam & refractive caustic convergence
     // from LT2_IMAGE_WATER_SIM (Warthog surf splashes, Ghost troughs, grenade craters, shore bounces).
     float water_sim_caustic = 0.0;
+    if (t_water < 24.0)
     {
         vec2 sim_grad;
         float sim_foam, sim_focus;
@@ -1073,9 +1112,12 @@ void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
 
             float disp_len = length(refr_in.xy);
             vec2 sun_disp_dir = disp_len > 1.0e-4 ? (refr_in.xy / disp_len) : vec2(0.7071, 0.7071);
-            vec3 c_rgb = water_caustics_rgb(caustic_p, vert_depth, pass.time.x, live_wave_grad, sun_disp_dir, fine_w);
+            vec3 c_rgb = water_caustics_rgb(caustic_p, vert_depth, pass.time.x, live_wave_grad,
+                sun_disp_dir, fine_w, t_water <= 16.0);
             // Physical wave-equation refractive caustic focusing projected from Snell entry point p_entry.xy
-            float sim_focus_entry = max(water_sim_caustic * 0.55, lt2_water_sim_caustic(p_entry.xy, p_water.z));
+            float sim_focus_entry = t_water < 24.0
+                ? max(water_sim_caustic * 0.55, lt2_water_sim_caustic(p_entry.xy, p_water.z))
+                : 0.0;
             if (sim_focus_entry > 0.01)
             {
                 // Chromatic refractive convergence: warm golden-cyan focus dancing with live ripples
@@ -1128,7 +1170,7 @@ void water_under_apply(ivec2 first, ivec2 last, ivec2 pixel, uvec4 water_words,
                 {
                     float fine_dyn = 1.0 - smoothstep(8.0, 20.0, t_water);
                     vec3 c_dyn = water_caustics_rgb(p_seabed.xy + wake_warp, vert_depth, pass.time.x,
-                        live_wave_grad, vec2(0.7071, 0.7071), fine_dyn);
+                        live_wave_grad, vec2(0.7071, 0.7071), fine_dyn, t_water <= 16.0);
                     vec3 albedo_w = texelFetch(lt2_float[LT2_IMAGE_FULL_DIFFUSE_ALBEDO], at, 0).rgb;
                     albedo_w = dot(albedo_w, vec3(1.0)) < 1.0e-3 ? clamp(behind * 0.5, vec3(0.08), vec3(0.70)) :
                         clamp(albedo_w, vec3(0.05), vec3(0.95));

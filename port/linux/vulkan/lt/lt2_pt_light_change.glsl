@@ -103,8 +103,10 @@ void pt_change_sharc_adapt(vec3 rad_old, vec3 rad_new, uint n_new, uint hist_n, 
     }
 
     // 2. Sudden drop (flash/explosion/flicker ended): multi-sample drops are never upward MC fireflies,
-    //    so flush stale bright history promptly in 1-2 frames.
-    if (hist_n >= 4u && n_new >= 3u && old_lum > 0.05 && new_lum < old_lum * 0.65)
+    //    so flush stale bright history promptly in 1-2 frames. On static cells, guard against low-sample
+    //    partial-sky crevice dropouts where 3 samples can draw zero sky hits and flush converged history.
+    if (hist_n >= 4u && n_new >= 3u && old_lum > 0.05 && new_lum < old_lum * 0.65 &&
+        (old_lum - new_lum) > 0.05 && (n_new >= 6u || old_lum > 0.20))
     {
         out_state = SHARC_CHANGED;
         if (prev_state == SHARC_CHANGED || (n_new >= 6u && new_lum < old_lum * 0.50))

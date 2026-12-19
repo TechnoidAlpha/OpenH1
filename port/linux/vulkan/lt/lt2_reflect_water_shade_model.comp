@@ -1,13 +1,15 @@
 // LT2_REFLECT_WATER_SHADE_MODEL.COMP
 //
-// Wave 66B Stage 2B: Concurrent indirect Wave32 shading for compacted Model/Object hits
+// Wave 32C Stage 2B: Concurrent indirect Wave32 shading for compacted Model/Object hits
 // in water reflections (runs _nobarrier alongside lt2_reflect_water_shade_bsp.comp).
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #define LT2_OWN ivec4 rectangle; ivec4 block;
 #define MATERIAL_SECONDARY_FAST
 #define LT2_REFLECT_WATER_FAST
+#define LT2_REFLECT_GLASS_FAST
 #define LT2_REFLECT_PT_ONLY
+#define LT2_EFFECTS_NO_PROBES
 #include "lt2_common.glsl"
 #include "lt2_reflect.glsl"
 #include "lt2_reflect_wf_common.glsl"
@@ -18,7 +20,8 @@ layout(local_size_x = 64, local_size_y = 1) in;
 void main()
 {
     uint max_slots = uint(own.block.z);
-    uint total = min(lt2_buffers[RWF_BUF_COUNTS].words[RWF_HDR_MODEL + 3u], max_slots);
+    uint mdl_cap = min(max_slots >> 2u, 65536u);
+    uint total = min(lt2_buffers[RWF_BUF_COUNTS].words[RWF_HDR_MODEL + 3u], mdl_cap);
     uint task = (gl_WorkGroupID.y * 65535u + gl_WorkGroupID.x) * 64u + gl_LocalInvocationID.x;
     if (task >= total)
         return;
@@ -57,13 +60,22 @@ void main()
         uintBitsToFloat(lt2_buffers[RWF_BUF_HITS].words[hb + 4u]));
     c.to_world = rwf_instance_to_world(instance);
 
+    bool integrated = (own.block.y & 4) != 0;
+    uint refl_flags = pass.lane[LT2_LANE_REFLECT].z;
+    if ((own.block.y & 2) != 0 && lt2_buffers[LT2_BUFFER_OWN_DIRECT].words[13] == 0u)
+        refl_flags &= ~LT2_REFLECT_SUN_AT_HIT;
+    if (integrated)
+        refl_flags = (refl_flags | LT2_REFLECT_INTEGRATED) & ~LT2_REFLECT_LIGHT_SHADOWS;
+
     uint refl_mask = LT2_MASK_REFLECTIONS & ~LT2_PATH_MASK_PLAYER;
     lt2_reflect_alpha = alpha;
     material_secondary_diffuse = true;
     vec3 r_behind = lt2_reflect_shade_committed(r_origin, r_dir, refl_mask,
-        r_cone, pass.lane[LT2_LANE_REFLECT].z, c, instance, through);
-    vec3 r_glow = (pass.scene_at.w != 0u && t_hit < 10.0) ? lt2_reflect_glow(r_origin, r_dir, t_hit, r_cone) : vec3(0.0);
-    vec4 r_eff = pass.lane[LT2_LANE_EFFECTS].x != 0u ? lt2_effects_along(r_origin, r_dir, t_hit) : vec4(0.0, 0.0, 0.0, 1.0);
+        r_cone, refl_flags, c, instance, through);
+    vec3 r_glow = (pass.scene_at.w != 0u && !integrated && t_hit < 10.0)
+        ? lt2_reflect_glow(r_origin, r_dir, t_hit, r_cone) : vec3(0.0);
+    vec4 r_eff = (pass.lane[LT2_LANE_EFFECTS].x != 0u && (!integrated || t_hit < 8.0))
+        ? lt2_effects_along(r_origin, r_dir, t_hit) : vec4(0.0, 0.0, 0.0, 1.0);
     r_eff.rgb += r_eff.a * r_glow;
     vec3 seen = r_eff.rgb + r_eff.a * r_behind;
     vec3 geom_rad = water_clamp_radiance(any(isnan(seen)) || any(isinf(seen)) ? r_behind : seen);

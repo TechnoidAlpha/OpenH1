@@ -251,8 +251,10 @@ void xgpu_vulkan_lt_sky_atmo_prepare_luts(struct xgpu_vulkan_lt2_frame *frame)
 		SKY_ATMO_MS_W, SKY_ATMO_MS_H);
 	atmo.sky_view = xgpu_vulkan_lt2_image(atmo.sky_view, XGPU_VULKAN_FORMAT_RGBA16F,
 		SKY_ATMO_VIEW_W, SKY_ATMO_VIEW_H);
+	xgpu_vulkan_image_async_hint(1);
 	atmo.cloud_noise = xgpu_vulkan_lt2_image(atmo.cloud_noise, XGPU_VULKAN_FORMAT_RGBA8,
 		SKY_ATMO_CLOUD_NOISE_SIZE, SKY_ATMO_CLOUD_NOISE_SIZE);
+	xgpu_vulkan_image_async_hint(0);
 	if (!atmo.buf || !atmo.transmittance || !atmo.multiscatter || !atmo.sky_view || !atmo.cloud_noise)
 	{
 		xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_SKY_ATMO, NULL);

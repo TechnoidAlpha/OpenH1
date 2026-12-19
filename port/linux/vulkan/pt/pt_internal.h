@@ -244,6 +244,7 @@ struct lt2_state
 	struct xgpu_vulkan_image *weather_roof;
 	/* multi-stage async compute overlap state (Window 1 prepass & Window 2 post) */
 	int air_async_has_air;
+	int post_async_has_precursors;
 	uint64_t prepass_weather_frame;
 	float prepass_weather_ox, prepass_weather_oy, prepass_weather_cam_z;
 	float prev_time_delta;
@@ -416,6 +417,48 @@ int pt_wf_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int rr,
 	int *out_fuse_rr, int *out_use_gi, int *out_use_spec, int *out_half_res);
 int pt_wf_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], int rr,
 	const struct pt_trace_args *base, int *rr_guides_done, int *air_kicked);
+
+/* Independent post-RR precursors batched into Window 2 (XGPU_VULKAN_ASYNC_STAGE_POST)
+ * behind DLSS-RR / FSR: lt2_pt_sun_vis.comp, half-res lt2_weather_precip.comp (mode=1),
+ * and half-res lt2_volumetric_blasts.comp (half_res=1). Every bound image/buffer is
+ * strictly VK_SHARING_MODE_CONCURRENT (zero EXCLUSIVE resources). */
+struct lt2_post_precursors
+{
+	int has_sun_vis;
+	uint32_t sun_vis_own[4];
+	struct xgpu_vulkan_buffer *sun_buffer;
+
+	int has_weather;
+	uint32_t weather_groups[3];
+	struct
+	{
+		int32_t corners[4];
+		int32_t inputs_rect[4];
+		uint32_t params[4];
+	} weather_own;
+	struct xgpu_vulkan_image *weather_half;
+
+	int has_blasts;
+	uint32_t blasts_groups[3];
+	struct
+	{
+		int32_t corners[4];
+		int32_t inputs_rect[4];
+		int32_t dispatch_rect[4];
+	} blasts_own;
+	struct xgpu_vulkan_buffer *blasts_buffer;
+	struct xgpu_vulkan_image *blasts_half;
+	struct xgpu_vulkan_image *blue_noise;
+};
+
+/* Window-2 post-async gate & post-RR precursor coordination (pt_dlss_rr.c <-> visibility.c). */
+int pt_async_post_allowed(void);
+void pt_post_async_wait_precursors(void);
+int xgpu_vulkan_lt2_visibility_post_async_prepare(struct xgpu_vulkan_lt2_frame *frame,
+	int pt_mode, int linear_hdr, struct lt2_post_precursors *out);
+void xgpu_vulkan_lt2_visibility_post_async_finish(uint64_t async_serial,
+	int sun_vis_done, int weather_done, int blasts_done);
+void xgpu_vulkan_lt2_visibility_post_async_cancel(void);
 
 /* DLSS-RR, async compute & frame compose entry point (defined in pt/pt_dlss_rr.c). */
 int pt_rr_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass *pass,

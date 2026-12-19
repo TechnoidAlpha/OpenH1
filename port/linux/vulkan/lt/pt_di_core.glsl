@@ -1083,9 +1083,15 @@ void di_write_metadata_row(bool default_light, bool in_stripe, uvec2 swz_gid, bo
 
 void di_write_sky_outputs(ivec2 pixel, ivec2 di_px, bool spec_prim_rad)
 {
-    imageStore(lt2_uint_out[WF_IMG_DI_RES_CURR], di_px, uvec4(0u));
     if (spec_prim_rad && (own.seed.w & WF_FLAG_PRIM_RAD) != 0u)
-        imageStore(lt2_uint_out[WF_IMG_PRIM_RAD], di_px, uvec4(0u));
+    {
+        // WF_IMG_DI_RES_CURR is never read for sky pixels (next frame's di_fetch_prev_surf
+        // rejects prev_surf.z == 0u before fetching WF_IMG_DI_RES_PREV).
+        // WF_IMG_PRIM_RAD is also never read for sky pixels EXCEPT in checker_di mode where
+        // lt2_pt_resolve.comp's isolated off-checker fallback may read the active partner's slot.
+        if ((own.seed.w & WF_FLAG_CHECKER_DI) != 0u)
+            imageStore(lt2_uint_out[WF_IMG_PRIM_RAD], di_px, uvec4(0u));
+    }
     else
     {
         ivec2 offset = ivec2(pass.size.x, 0);

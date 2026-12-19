@@ -32,6 +32,7 @@ put back after: xgpu_vulkan_lt2_effects_slots); the counts' buffer
 #include "xgpu_vulkan_lt2_effects.h"
 #include "xgpu_vulkan_lt2_visibility.h"
 #include "xgpu_vulkan_dlss.h"
+#include "pt_internal.h"
 #include "host.h"
 
 #include <math.h>
@@ -108,10 +109,31 @@ static struct
 	uint64_t blood_decals_uploaded_frame;
 	int blood_decals_dirty;
 	int blood_decals_enabled;
-	/* half-res volumetric weather Pillar 2 scratch (RGBA16F, slot LT2_WEATHER_HALF_SLOT) */
+	/* half-res volumetric weather Pillar 2 scratch (RGBA16F, CONCURRENT, slot LT2_WEATHER_HALF_SLOT) */
 	struct xgpu_vulkan_image *weather_half;
 	unsigned weather_half_seen;
 	int weather_half_enabled, weather_half_said;
+	/* separate half-res volumetric blasts scratch (RGBA16F, CONCURRENT) & 64x128 CONCURRENT blue noise */
+	struct xgpu_vulkan_image *blasts_half;
+	struct xgpu_vulkan_image *async_blue_noise;
+	/* cached output viewport rect from last sun_flare_hdr() for Window 2 half-res precursor sizing */
+	int32_t last_rect[4];
+	int last_rect_valid;
+	/* Window 2 async post-RR precursor state (verified strictly in sun_flare_hdr()) */
+	uint64_t async_sun_vis_frame;
+	int async_sun_vis_valid;
+	int async_sun_vis_reset_pending;
+	uint64_t async_weather_frame;
+	int async_weather_valid;
+	int32_t async_weather_rect[4];
+	uint32_t async_weather_half_w, async_weather_half_h;
+	uint64_t async_blasts_frame;
+	int async_blasts_valid;
+	int32_t async_blasts_rect[4];
+	int32_t async_blasts_half_rect[4];
+	uint32_t async_blasts_half_w, async_blasts_half_h;
+	uint32_t async_blasts_count;
+	int async_blasts_linear;
 } visibility;
 
 void xgpu_vulkan_lt2_blasts_set(const void *data, uint32_t count)
@@ -148,7 +170,22 @@ void xgpu_vulkan_lt2_blasts_shutdown(void)
 		xgpu_vulkan_lt2_image_free(visibility.weather_half);
 		visibility.weather_half = NULL;
 	}
+	if (visibility.blasts_half)
+	{
+		xgpu_vulkan_lt2_image_free(visibility.blasts_half);
+		visibility.blasts_half = NULL;
+	}
+	if (visibility.async_blue_noise)
+	{
+		xgpu_vulkan_lt2_image_free(visibility.async_blue_noise);
+		visibility.async_blue_noise = NULL;
+	}
 	visibility.blast_count = 0;
+	visibility.last_rect_valid = 0;
+	visibility.async_sun_vis_valid = 0;
+	visibility.async_sun_vis_reset_pending = 0;
+	visibility.async_weather_valid = 0;
+	visibility.async_blasts_valid = 0;
 }
 
 static int vol_effects_host_enabled(void)
@@ -575,6 +612,269 @@ static int blasts_screen_rect(const float camera[4][4], const int32_t rect[4],
 	return 1;
 }
 
+static struct xgpu_vulkan_buffer *visibility_ensure_sun_buffer(void)
+{
+	if (!visibility.sun_buffer)
+	{
+		static const uint32_t zeros[16];
+
+		xgpu_vulkan_buffer_async_hint(1);
+		visibility.sun_buffer = xgpu_vulkan_lt2_buffer((uint32_t)sizeof(zeros));
+		xgpu_vulkan_buffer_async_hint(0);
+		if (visibility.sun_buffer)
+		{
+			xgpu_vulkan_buffer_write(visibility.sun_buffer, 0, zeros, (uint32_t)sizeof(zeros), 1);
+			visibility.sun_reset = 1;
+		}
+	}
+	return visibility.sun_buffer;
+}
+
+static struct xgpu_vulkan_buffer *visibility_ensure_blasts_buffer(void)
+{
+	if (!visibility.blasts_buffer)
+	{
+		xgpu_vulkan_buffer_async_hint(1);
+		visibility.blasts_buffer = xgpu_vulkan_lt2_buffer(LT2_BLASTS_BYTES);
+		xgpu_vulkan_buffer_async_hint(0);
+	}
+	return visibility.blasts_buffer;
+}
+
+static struct xgpu_vulkan_image *visibility_ensure_async_blue_noise(void)
+{
+	if (!visibility.async_blue_noise && lt2_state.blue_noise)
+	{
+		int32_t bn_rect[4] = { 0, 0, 64, 128 };
+
+		xgpu_vulkan_lt2_section_end();
+		xgpu_vulkan_image_async_hint(1);
+		visibility.async_blue_noise = xgpu_vulkan_lt2_image(NULL, XGPU_VULKAN_FORMAT_RGBA8, 64u, 128u);
+		xgpu_vulkan_image_async_hint(0);
+		if (visibility.async_blue_noise)
+			xgpu_vulkan_image_copy_rectangle(lt2_state.blue_noise, 0, visibility.async_blue_noise, bn_rect);
+	}
+	return visibility.async_blue_noise;
+}
+
+int xgpu_vulkan_lt2_visibility_post_async_prepare(struct xgpu_vulkan_lt2_frame *frame,
+	int pt_mode, int linear_hdr, struct lt2_post_precursors *out)
+{
+	int weather_on, blasts_on;
+
+	if (!out)
+		return 0;
+	memset(out, 0, sizeof(*out));
+	visibility.async_sun_vis_valid = 0;
+	visibility.async_sun_vis_reset_pending = 0;
+	visibility.async_weather_valid = 0;
+	visibility.async_blasts_valid = 0;
+	if (!frame || !frame->internal || !xgpu_vulkan_lt2_bake_lattice())
+		return 0;
+
+	/* 1. lt2_pt_sun_vis.comp (64-ray Vogel-spiral sun disk visibility, 1 workgroup):
+	 * depends only on pass.camera, LT2_IMAGE_LIGHTS (CONCURRENT), TLAS, and CONCURRENT sun_buffer. */
+	if (pt_mode)
+	{
+		if (!visibility.sun_enabled)
+		{
+			const char *env = getenv("HALO_PT_SUN_FLARE");
+			visibility.sun_enabled = (!env || env[0] != '0') ? 1 : -1;
+		}
+		if (visibility.sun_enabled > 0)
+		{
+			struct xgpu_vulkan_buffer *sun_buf = visibility_ensure_sun_buffer();
+
+			if (sun_buf)
+			{
+				out->has_sun_vis = 1;
+				out->sun_vis_own[0] = visibility.sun_reset ? 1u : 0u;
+				out->sun_buffer = sun_buf;
+				visibility.async_sun_vis_reset_pending = visibility.sun_reset;
+			}
+		}
+	}
+
+	/* 2 & 3. Half-res volumetric precipitation & half-res volumetric blasts:
+	 * require a cached display output rect (verified exact in sun_flare_hdr()). */
+	if (visibility.last_rect_valid)
+	{
+		uint32_t vp_w = (uint32_t)(visibility.last_rect[2] - visibility.last_rect[0]);
+		uint32_t vp_h = (uint32_t)(visibility.last_rect[3] - visibility.last_rect[1]);
+
+		if ((uint64_t)vp_w * vp_h > 1280u * 720u && vp_w >= 2u && vp_h >= 2u)
+		{
+			uint32_t half_w = (vp_w + 1u) / 2u;
+			uint32_t half_h = (vp_h + 1u) / 2u;
+
+			weather_on = xgpu_vulkan_lt2_weather_kind() != 0 && !xgpu_vulkan_lt2_sky_pvs_culled() &&
+				lt2_state.weather_roof != NULL;
+			if (weather_on)
+			{
+				if (xgpu_vulkan_lt2_settings_fresh(&visibility.weather_half_seen))
+				{
+					const char *env = getenv("HALO_LT2_WEATHER_HALF_RES");
+					visibility.weather_half_enabled = (!env || env[0] != '0') ? 1 : -1;
+				}
+				if (visibility.weather_half_enabled > 0)
+				{
+					xgpu_vulkan_image_async_hint(1);
+					visibility.weather_half = xgpu_vulkan_lt2_image(visibility.weather_half,
+						XGPU_VULKAN_FORMAT_RGBA16F, half_w, half_h);
+					xgpu_vulkan_image_async_hint(0);
+					if (visibility.weather_half)
+					{
+						out->has_weather = 1;
+						out->weather_half = visibility.weather_half;
+						memcpy(out->weather_own.corners, visibility.last_rect, sizeof(out->weather_own.corners));
+						memcpy(out->weather_own.inputs_rect, frame->full_rectangle, sizeof(out->weather_own.inputs_rect));
+						out->weather_own.params[0] = 1u;
+						out->weather_own.params[1] = half_w;
+						out->weather_own.params[2] = half_h;
+						out->weather_own.params[3] = linear_hdr ? 1u : 0u;
+						out->weather_groups[0] = (half_w + 7u) / 8u;
+						out->weather_groups[1] = (half_h + 7u) / 8u;
+						out->weather_groups[2] = 1u;
+						memcpy(visibility.async_weather_rect, visibility.last_rect, sizeof(visibility.async_weather_rect));
+						visibility.async_weather_half_w = half_w;
+						visibility.async_weather_half_h = half_h;
+					}
+				}
+			}
+
+			if (!visibility.blasts_enabled)
+			{
+				const char *env = getenv("HALO_RT_VOLUMETRIC_BLASTS");
+				visibility.blasts_enabled = (!env || env[0] != '0') ? 1 : -1;
+			}
+			blasts_on = visibility.blasts_enabled > 0 && visibility.blast_count > 0u;
+			if (blasts_on)
+			{
+				const char *blast_half_env = getenv("HALO_LT2_BLASTS_HALF_RES");
+
+				if (!blast_half_env || blast_half_env[0] != '0')
+				{
+					int32_t blasts_rect[4], blasts_half_rect[4];
+					uint32_t count = visibility.blast_count;
+					int vis_ok = 1;
+
+					if (count > XGPU_WORLD_RT_BLASTS)
+						count = XGPU_WORLD_RT_BLASTS;
+					if (visibility.kept_camera_valid)
+						vis_ok = blasts_screen_rect(visibility.kept_camera, visibility.last_rect,
+							visibility.blasts, count, blasts_rect);
+					else
+						memcpy(blasts_rect, visibility.last_rect, sizeof(blasts_rect));
+					if (vis_ok)
+					{
+						blasts_half_rect[0] = (blasts_rect[0] - visibility.last_rect[0]) / 2;
+						if (blasts_half_rect[0] > 0)
+							blasts_half_rect[0]--;
+						blasts_half_rect[1] = (blasts_rect[1] - visibility.last_rect[1]) / 2;
+						if (blasts_half_rect[1] > 0)
+							blasts_half_rect[1]--;
+						blasts_half_rect[2] = (blasts_rect[2] - visibility.last_rect[0] + 1) / 2 + 1;
+						if (blasts_half_rect[2] > (int32_t)half_w)
+							blasts_half_rect[2] = (int32_t)half_w;
+						blasts_half_rect[3] = (blasts_rect[3] - visibility.last_rect[1] + 1) / 2 + 1;
+						if (blasts_half_rect[3] > (int32_t)half_h)
+							blasts_half_rect[3] = (int32_t)half_h;
+						if (blasts_half_rect[2] > blasts_half_rect[0] &&
+							blasts_half_rect[3] > blasts_half_rect[1])
+						{
+							struct xgpu_vulkan_buffer *blasts_buf = visibility_ensure_blasts_buffer();
+							struct xgpu_vulkan_image *bn = visibility_ensure_async_blue_noise();
+
+							xgpu_vulkan_image_async_hint(1);
+							visibility.blasts_half = xgpu_vulkan_lt2_image(visibility.blasts_half,
+								XGPU_VULKAN_FORMAT_RGBA16F, half_w, half_h);
+							xgpu_vulkan_image_async_hint(0);
+							if (blasts_buf && visibility.blasts_half)
+							{
+								uint8_t packed[LT2_BLASTS_BYTES];
+								uint32_t header[4];
+								uint32_t bytes;
+
+								header[0] = count;
+								header[1] = (linear_hdr ? 1u : 0u) | 2u;
+								header[2] = half_w;
+								header[3] = half_h;
+								memcpy(packed, header, sizeof(header));
+								memcpy(packed + 16u, visibility.blasts,
+									count * (uint32_t)sizeof(struct xgpu_world_rt_blast));
+								bytes = 16u + count * (uint32_t)sizeof(struct xgpu_world_rt_blast);
+								xgpu_vulkan_lt2_section_end();
+								xgpu_vulkan_buffer_write(blasts_buf, 0, packed, bytes, 1);
+
+								out->has_blasts = 1;
+								out->blasts_buffer = blasts_buf;
+								out->blasts_half = visibility.blasts_half;
+								out->blue_noise = bn;
+								memcpy(out->blasts_own.corners, visibility.last_rect, sizeof(out->blasts_own.corners));
+								memcpy(out->blasts_own.inputs_rect, frame->full_rectangle, sizeof(out->blasts_own.inputs_rect));
+								memcpy(out->blasts_own.dispatch_rect, blasts_half_rect, sizeof(out->blasts_own.dispatch_rect));
+								out->blasts_groups[0] = (uint32_t)(blasts_half_rect[2] - blasts_half_rect[0] + 7) / 8u;
+								out->blasts_groups[1] = (uint32_t)(blasts_half_rect[3] - blasts_half_rect[1] + 7) / 8u;
+								out->blasts_groups[2] = 1u;
+
+								memcpy(visibility.async_blasts_rect, visibility.last_rect, sizeof(visibility.async_blasts_rect));
+								memcpy(visibility.async_blasts_half_rect, blasts_half_rect, sizeof(visibility.async_blasts_half_rect));
+								visibility.async_blasts_half_w = half_w;
+								visibility.async_blasts_half_h = half_h;
+								visibility.async_blasts_count = count;
+								visibility.async_blasts_linear = linear_hdr ? 1 : 0;
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	return out->has_sun_vis || out->has_weather || out->has_blasts;
+}
+
+void xgpu_vulkan_lt2_visibility_post_async_finish(uint64_t async_serial,
+	int sun_vis_done, int weather_done, int blasts_done)
+{
+	uint64_t frame_num = xgpu_vulkan_frame_number();
+
+	if (!async_serial)
+	{
+		visibility.async_sun_vis_valid = 0;
+		visibility.async_sun_vis_reset_pending = 0;
+		visibility.async_weather_valid = 0;
+		visibility.async_blasts_valid = 0;
+		return;
+	}
+	if (sun_vis_done)
+	{
+		visibility.async_sun_vis_frame = frame_num;
+		visibility.async_sun_vis_valid = 1;
+		if (visibility.async_sun_vis_reset_pending)
+			visibility.sun_reset = 0;
+	}
+	visibility.async_sun_vis_reset_pending = 0;
+	if (weather_done)
+	{
+		visibility.async_weather_frame = frame_num;
+		visibility.async_weather_valid = 1;
+	}
+	if (blasts_done)
+	{
+		visibility.async_blasts_frame = frame_num;
+		visibility.async_blasts_valid = 1;
+	}
+}
+
+void xgpu_vulkan_lt2_visibility_post_async_cancel(void)
+{
+	visibility.async_sun_vis_valid = 0;
+	visibility.async_sun_vis_reset_pending = 0;
+	visibility.async_weather_valid = 0;
+	visibility.async_blasts_valid = 0;
+}
+
 int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_t corners[4],
 	const float hdr[4], float paper_nits, int *tone_mapped)
 {
@@ -644,6 +944,8 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 	rect[3] = corners[3] < rect[1] ? rect[1] : corners[3] > (int32_t)desc->height ? (int32_t)desc->height : corners[3];
 	if (rect[2] <= rect[0] || rect[3] <= rect[1])
 		return 0;
+	memcpy(visibility.last_rect, rect, sizeof(visibility.last_rect));
+	visibility.last_rect_valid = 1;
 	if (hdr && desc->format == XGPU_VULKAN_FORMAT_RGBA16F)
 	{
 		const char *tm_env = getenv("HALO_PT_FUSED_TONE_MAP");
@@ -659,8 +961,14 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 	vp_w = (uint32_t)(rect[2] - rect[0]);
 	vp_h = (uint32_t)(rect[3] - rect[1]);
 
-	/* Half-res Pillar 2 volumetric precipitation (default ON above 720p; HALO_LT2_WEATHER_HALF_RES=0 disables),
-	 * also shared sequentially with half-res volumetric blasts (zero extra VRAM). */
+	/* Wait for Window 2 post-RR precursors (sun_vis / half-res weather / half-res blasts)
+	 * overlapped behind DLSS-RR / FSR before reading their CONCURRENT outputs. Flushes any
+	 * open overlapped DLSS-RR / FSR command buffer first so the timeline wait attaches only
+	 * to this consumer batch (already signaled -> 0.00 ms stall). */
+	pt_post_async_wait_precursors();
+
+	/* Half-res Pillar 2 volumetric precipitation (default ON above 720p; HALO_LT2_WEATHER_HALF_RES=0 disables)
+	 * and separate half-res volumetric blasts scratch (both CONCURRENT so they can run in parallel in Window 2). */
 	if (weather_on || blasts_on)
 	{
 		if (weather_on && xgpu_vulkan_lt2_settings_fresh(&visibility.weather_half_seen))
@@ -678,13 +986,22 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 			{
 				weather_half_w = (vp_w + 1u) / 2u;
 				weather_half_h = (vp_h + 1u) / 2u;
-				visibility.weather_half = xgpu_vulkan_lt2_image(visibility.weather_half,
-					XGPU_VULKAN_FORMAT_RGBA16F, weather_half_w, weather_half_h);
-				if (visibility.weather_half)
+				if (want_weather_half)
 				{
-					if (want_weather_half)
+					xgpu_vulkan_image_async_hint(1);
+					visibility.weather_half = xgpu_vulkan_lt2_image(visibility.weather_half,
+						XGPU_VULKAN_FORMAT_RGBA16F, weather_half_w, weather_half_h);
+					xgpu_vulkan_image_async_hint(0);
+					if (visibility.weather_half)
 						weather_half_ready = 1;
-					if (want_blasts_half)
+				}
+				if (want_blasts_half)
+				{
+					xgpu_vulkan_image_async_hint(1);
+					visibility.blasts_half = xgpu_vulkan_lt2_image(visibility.blasts_half,
+						XGPU_VULKAN_FORMAT_RGBA16F, weather_half_w, weather_half_h);
+					xgpu_vulkan_image_async_hint(0);
+					if (visibility.blasts_half)
 						blasts_half_ready = 1;
 				}
 			}
@@ -728,19 +1045,9 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 	}
 
 	if (pt_mode && visibility.sun_enabled > 0)
-	{
-		if (!visibility.sun_buffer)
-		{
-			static const uint32_t zeros[16];
-			visibility.sun_buffer = xgpu_vulkan_buffer_create(sizeof(zeros));
-			if (visibility.sun_buffer)
-			{
-				xgpu_vulkan_buffer_write(visibility.sun_buffer, 0, zeros, (uint32_t)sizeof(zeros), 1);
-				visibility.sun_reset = 1;
-			}
-		}
-	}
+		(void)visibility_ensure_sun_buffer();
 
+	int blasts_half_async_done = 0;
 	if (blasts_on)
 	{
 		uint32_t count = visibility.blast_count;
@@ -757,21 +1064,13 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 	}
 	if (blasts_on)
 	{
-		if (!visibility.blasts_buffer)
-			visibility.blasts_buffer = xgpu_vulkan_buffer_create(LT2_BLASTS_BYTES);
+		(void)visibility_ensure_blasts_buffer();
 		if (visibility.blasts_buffer)
 		{
-			uint8_t packed[LT2_BLASTS_BYTES];
-			uint32_t header[4];
 			uint32_t count = visibility.blast_count;
-			uint32_t bytes;
 
 			if (count > XGPU_WORLD_RT_BLASTS)
 				count = XGPU_WORLD_RT_BLASTS;
-			header[0] = count;
-			header[1] = (linear_target ? 1u : 0u) | (blasts_half_ready ? 2u : 0u);
-			header[2] = blasts_half_ready ? weather_half_w : 0u;
-			header[3] = blasts_half_ready ? weather_half_h : 0u;
 			if (blasts_half_ready)
 			{
 				blasts_half_rect[0] = (blasts_rect[0] - rect[0]) / 2;
@@ -786,11 +1085,37 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 				blasts_half_rect[3] = (blasts_rect[3] - rect[1] + 1) / 2 + 1;
 				if (blasts_half_rect[3] > (int32_t)weather_half_h)
 					blasts_half_rect[3] = (int32_t)weather_half_h;
+				blasts_half_async_done = visibility.async_blasts_valid &&
+					visibility.async_blasts_frame == xgpu_vulkan_frame_number() &&
+					memcmp(rect, visibility.async_blasts_rect, sizeof(rect)) == 0 &&
+					memcmp(blasts_half_rect, visibility.async_blasts_half_rect, sizeof(blasts_half_rect)) == 0 &&
+					weather_half_w == visibility.async_blasts_half_w &&
+					weather_half_h == visibility.async_blasts_half_h &&
+					count == visibility.async_blasts_count;
 			}
-			memcpy(packed, header, sizeof(header));
-			memcpy(packed + 16u, visibility.blasts, count * (uint32_t)sizeof(struct xgpu_world_rt_blast));
-			bytes = 16u + count * (uint32_t)sizeof(struct xgpu_world_rt_blast);
-			xgpu_vulkan_buffer_write(visibility.blasts_buffer, 0, packed, bytes, 1);
+			if (blasts_half_async_done)
+			{
+				if (visibility.async_blasts_linear != (linear_target ? 1 : 0))
+				{
+					uint32_t header[4] = { count, (linear_target ? 1u : 0u) | 2u, weather_half_w, weather_half_h };
+					xgpu_vulkan_buffer_write(visibility.blasts_buffer, 0, header, (uint32_t)sizeof(header), 1);
+				}
+			}
+			else
+			{
+				uint8_t packed[LT2_BLASTS_BYTES];
+				uint32_t header[4];
+				uint32_t bytes;
+
+				header[0] = count;
+				header[1] = (linear_target ? 1u : 0u) | (blasts_half_ready ? 2u : 0u);
+				header[2] = blasts_half_ready ? weather_half_w : 0u;
+				header[3] = blasts_half_ready ? weather_half_h : 0u;
+				memcpy(packed, header, sizeof(header));
+				memcpy(packed + 16u, visibility.blasts, count * (uint32_t)sizeof(struct xgpu_world_rt_blast));
+				bytes = 16u + count * (uint32_t)sizeof(struct xgpu_world_rt_blast);
+				xgpu_vulkan_buffer_write(visibility.blasts_buffer, 0, packed, bytes, 1);
+			}
 			blasts_ready = 1;
 		}
 	}
@@ -813,8 +1138,10 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 		xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_IMAGE_OWN_EFFECTS + 7, linear_source);
 	if (linear_target && linear_albedo)
 		xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_IMAGE_PT_RR_DIFFUSE, linear_albedo);
-	if (weather_half_ready || blasts_half_ready)
+	if (weather_half_ready)
 		xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_WEATHER_HALF_SLOT, visibility.weather_half);
+	else if (blasts_half_ready)
+		xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_WEATHER_HALF_SLOT, visibility.blasts_half);
 	if (blasts_ready)
 		xgpu_vulkan_lt2_set_buffer(&visibility.kept, LT2_BUFFER_FRAME, visibility.blasts_buffer);
 	if (bloom_ok)
@@ -845,16 +1172,26 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 		{
 			int half_written = LT2_WEATHER_HALF_SLOT;
 			int target_written = LT2_IMAGE_OWN_EFFECTS + 1;
+			int weather_half_async_done = visibility.async_weather_valid &&
+				visibility.async_weather_frame == xgpu_vulkan_frame_number() &&
+				memcmp(rect, visibility.async_weather_rect, sizeof(rect)) == 0 &&
+				weather_half_w == visibility.async_weather_half_w &&
+				weather_half_h == visibility.async_weather_half_h;
 			int half_ok;
 
 			precip_own.params[0] = 1u;
 			precip_own.params[1] = weather_half_w;
 			precip_own.params[2] = weather_half_h;
-			precip_groups[0] = (weather_half_w + 7u) / 8u;
-			precip_groups[1] = (weather_half_h + 7u) / 8u;
-			precip_groups[2] = 1u;
-			half_ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_weather_precip.comp", precip_groups,
-				&precip_own, sizeof(precip_own), &half_written, 1);
+			if (weather_half_async_done)
+				half_ok = 1;
+			else
+			{
+				precip_groups[0] = (weather_half_w + 7u) / 8u;
+				precip_groups[1] = (weather_half_h + 7u) / 8u;
+				precip_groups[2] = 1u;
+				half_ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_weather_precip.comp", precip_groups,
+					&precip_own, sizeof(precip_own), &half_written, 1);
+			}
 			if (half_ok)
 			{
 				precip_groups[0] = (vp_w + 7u) / 8u;
@@ -906,12 +1243,18 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 			int target_written = LT2_IMAGE_OWN_EFFECTS + 1;
 			int half_ok;
 
-			memcpy(blasts_own.dispatch_rect, blasts_half_rect, sizeof(blasts_half_rect));
-			blasts_groups[0] = (uint32_t)(blasts_half_rect[2] - blasts_half_rect[0] + 7) / 8u;
-			blasts_groups[1] = (uint32_t)(blasts_half_rect[3] - blasts_half_rect[1] + 7) / 8u;
-			blasts_groups[2] = 1u;
-			half_ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_volumetric_blasts.comp", blasts_groups,
-				&blasts_own, sizeof(blasts_own), &half_written, 1);
+			xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_WEATHER_HALF_SLOT, visibility.blasts_half);
+			if (blasts_half_async_done)
+				half_ok = 1;
+			else
+			{
+				memcpy(blasts_own.dispatch_rect, blasts_half_rect, sizeof(blasts_half_rect));
+				blasts_groups[0] = (uint32_t)(blasts_half_rect[2] - blasts_half_rect[0] + 7) / 8u;
+				blasts_groups[1] = (uint32_t)(blasts_half_rect[3] - blasts_half_rect[1] + 7) / 8u;
+				blasts_groups[2] = 1u;
+				half_ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_volumetric_blasts.comp", blasts_groups,
+					&blasts_own, sizeof(blasts_own), &half_written, 1);
+			}
 			if (half_ok)
 			{
 				memcpy(blasts_own.dispatch_rect, blasts_rect, sizeof(blasts_rect));
@@ -994,13 +1337,21 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 	}
 	if (pt_mode && visibility.sun_enabled > 0 && visibility.sun_buffer)
 	{
-		memset(vis_own, 0, sizeof(vis_own));
-		vis_own[0] = visibility.sun_reset ? 1u : 0u;
-		visibility.sun_reset = 0;
 		xgpu_vulkan_lt2_set_buffer(&visibility.kept, VISIBILITY_COUNTS, visibility.sun_buffer);
-		sun_ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_pt_sun_vis.comp", vis_groups,
-			vis_own, sizeof(vis_own), &vis_written, 1);
+		if (visibility.async_sun_vis_valid && visibility.async_sun_vis_frame == xgpu_vulkan_frame_number())
+			sun_ok = 1;
+		else
+		{
+			memset(vis_own, 0, sizeof(vis_own));
+			vis_own[0] = visibility.sun_reset ? 1u : 0u;
+			visibility.sun_reset = 0;
+			sun_ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_pt_sun_vis.comp", vis_groups,
+				vis_own, sizeof(vis_own), &vis_written, 1);
+		}
 	}
+	visibility.async_sun_vis_valid = 0;
+	visibility.async_weather_valid = 0;
+	visibility.async_blasts_valid = 0;
 
 	if (bloom_ok)
 	{

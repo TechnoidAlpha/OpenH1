@@ -150,6 +150,50 @@ void ser_sharc_accumulate(vec3 p, vec3 face, vec3 cam_pos, vec3 radiance)
         sharc_add_sample(slot, rad);
 }
 
+#if !SER_BOUNCE2_TERMINAL
+float ser_sharc_b2_prob(bool playable, bool can_see_sky, bool do_sharc_acc, bool sharc_eligible,
+    float mb_albedo, vec3 direct_irr, vec3 sharc_rad, float hit_t)
+{
+    if (mb_albedo < 0.02 || !(can_see_sky || do_sharc_acc))
+        return 0.0;
+    if (!playable)
+        return 1.0;
+    float b1_irr = max(wf_luminance(direct_irr), 0.0);
+    if (can_see_sky && do_sharc_acc)
+    {
+        // Albedo-invariant variance-bounded RR for SHaRC-populating outdoor rays:
+        // shadowed crevices/overhangs (b1_irr < 0.08) keep b2_p = 1.0 (zero RR variance/bias,
+        // locks SHARC_STABLE cleanly), while sunlit terrain stays 0.25..0.35.
+        vec3 sky_dc = textureSize(lt2_float[LT2_IMAGE_SKY], 0).x == 2 * SKY_SIZE
+            ? max(texelFetch(lt2_float[LT2_IMAGE_SKY], ivec2(SKY_SIZE, SKY_SH_ROW), 0).rgb * 0.28209479, vec3(0.0))
+            : vec3(0.0);
+        float e_sky = max(wf_luminance(sky_dc), 0.12);
+        float r_sky = e_sky / (b1_irr + e_sky);
+        const float cv2 = 0.35 * 0.35;
+        float p_var = 1.0 / (1.0 + cv2 / max(r_sky * r_sky, 1.0e-4));
+        return (b1_irr < 0.08) ? 1.0 : clamp(max(p_var, mb_albedo * 0.55), 0.25, 1.0);
+    }
+    if (can_see_sky)
+    {
+        // Non-SHaRC outdoor rays: unbiased Russian Roulette weighted by albedo, direct-sun dominance,
+        // and distance.
+        float b1_direct_lum = wf_luminance(sharc_rad);
+        float sun_damp = mix(1.0, 0.45, smoothstep(0.12, 0.65, b1_direct_lum));
+        float dist_damp = mix(1.0, 0.65, smoothstep(8.0, 32.0, hit_t));
+        float dyn_damp = sharc_eligible ? 1.0 : 0.50;
+        float b2_p = clamp(mb_albedo * 1.15 * sun_damp * dist_damp * dyn_damp, 0.18, 0.70);
+        // Bound mb_albedo / b2_p <= 1.82 so b_w never clips at vec3(2.0) (preserves exact unbiased energy).
+        return max(b2_p, min(mb_albedo * 0.55, 0.70));
+    }
+    // Dark indoor alcoves (!can_see_sky && do_sharc_acc): lift b2_p floor when direct irradiance is tiny
+    // so dark indoor corners lock SHARC_STABLE cleanly without bimodal RR dropouts.
+    float b2_p = clamp(mb_albedo * 0.85, 0.18, 0.70);
+    if (b1_irr < 0.05 && mb_albedo >= 0.05)
+        b2_p = clamp(max(b2_p, 0.85), 0.18, 1.0);
+    return b2_p;
+}
+#endif
+
 // ============================================================================
 // ROLE 0: SER_DIFFUSE_ONLY (Bounce-1 Diffuse-GI, Zero Specular, Zero Inline RT)
 // ============================================================================
@@ -536,31 +580,8 @@ void sec_shade_vertex_diffuse(PtVertex v, vec3 primary_weight, vec3 ray_through,
     vec3 out_pw = vec3(pw_h);
     bool do_sharc_acc = sharc_eligible && sharc_on && all(greaterThan(out_rt, vec3(0.99)));
     float mb_albedo = max(sharc_albedo.r, max(sharc_albedo.g, sharc_albedo.b));
-    float b2_p = 0.0;
-    if (mb_albedo >= 0.02 && (can_see_sky || do_sharc_acc))
-    {
-        if (!playable)
-        {
-            b2_p = 1.0;
-        }
-        else if (can_see_sky)
-        {
-            // Outdoors (b30): unbiased Russian Roulette weighted by albedo, direct-sun dominance,
-            // and distance. Shadowed crevices keep high survival so outdoor sky GI stays bright;
-            // direct-sunlit / distant hits shed redundant Phase-2 RT rays with exact 1/p weight.
-            float b1_direct_lum = wf_luminance(sharc_rad);
-            float sun_damp = mix(1.0, 0.45, smoothstep(0.12, 0.65, b1_direct_lum));
-            float dist_damp = mix(1.0, 0.65, smoothstep(8.0, 32.0, hit_t));
-            float dyn_damp = sharc_eligible ? 1.0 : 0.50;
-            b2_p = clamp(mb_albedo * 1.15 * sun_damp * dist_damp * dyn_damp, 0.18, 0.70);
-            // Bound mb_albedo / b2_p <= 1.82 so b_w never clips at vec3(2.0) (preserves exact unbiased energy).
-            b2_p = max(b2_p, min(mb_albedo * 0.55, 0.70));
-        }
-        else
-        {
-            b2_p = clamp(mb_albedo * 0.85, 0.18, 0.70);
-        }
-    }
+    float b2_p = ser_sharc_b2_prob(playable, can_see_sky, do_sharc_acc, sharc_eligible,
+        mb_albedo, diffuse, sharc_rad, hit_t);
     bool want_b2 = b2_p >= 1.0 || (b2_p > 0.0 && wf_random(h) < b2_p);
 
     bool first_diffuse = (packed_flags & WF_RAY_FLAG_FIRST_DIFFUSE) != 0u;
@@ -591,6 +612,9 @@ void sec_shade_vertex_diffuse(PtVertex v, vec3 primary_weight, vec3 ray_through,
         if (dot(hemi_face, b_ray) > 0.0 && any(greaterThan(b_w, vec3(0.0))) &&
             !any(isnan(b_w)) && !any(isinf(b_w)))
         {
+            // Keep SHaRC strictly pre-media: when gi_cap packs media_b1.a into b2_thru,
+            // skip SHaRC accumulation under significant fog attenuation.
+            bool b2_sharc_acc = do_sharc_acc && (!gi_cap || media_b1.a > 0.95);
             vec3 leg1_rad = rad * media_b1.a + media_b1.rgb;
             if (gi_cap)
             {
@@ -600,8 +624,8 @@ void sec_shade_vertex_diffuse(PtVertex v, vec3 primary_weight, vec3 ray_through,
             else
             {
                 wf_result_add(ray_idx, out_pw * out_rt * leg1_rad);
-                payload.wt_th = ser_pack_wt_th(out_pw * out_rt * b_w * media_b1.a, do_sharc_acc ? b_w : vec3(0.0));
-                if (do_sharc_acc)
+                payload.wt_th = ser_pack_wt_th(out_pw * out_rt * b_w * media_b1.a, b2_sharc_acc ? b_w : vec3(0.0));
+                if (b2_sharc_acc)
                     payload.nearest_glass = uintBitsToFloat(wf_pack_rgb9e5(sharc_rad));
             }
             payload.b2_origin = b_origin;
@@ -614,10 +638,10 @@ void sec_shade_vertex_diffuse(PtVertex v, vec3 primary_weight, vec3 ray_through,
             payload.ser_flags = SER_PAY_FLAG_BOUNCE2_NEXT |
                 SER_PAY_FLAG_B2_SHARC_ONLY |
                 (gi_cap ? SER_PAY_FLAG_B2_DEFER_INIT : 0u) |
-                (do_sharc_acc ? SER_PAY_FLAG_B2_SHARC_ACC : 0u) |
+                (b2_sharc_acc ? SER_PAY_FLAG_B2_SHARC_ACC : 0u) |
                 (gi_cap && x2_glossy_flag ? SER_PAY_FLAG_X2_GLOSSY : 0u) |
                 (gi_cap ? (x2_r8 << SER_PAY_X2_ROUGH_SHIFT) : 0u) |
-                ((gi_cap || do_sharc_acc) ? (wf_pack_bump16(v.face) << 16u) : 0u);
+                ((gi_cap || b2_sharc_acc) ? (wf_pack_bump16(v.face) << 16u) : 0u);
             return;
         }
     }
@@ -1509,23 +1533,8 @@ void sec_shade_vertex_b1_spec(PtVertex v, vec3 emission_if_delta, vec3 primary_w
         want_sky = has_sky_scene && (v.foliage || v.face.z > -0.35);
         bool sharc_acc_ok = sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u;
         float mb_albedo = max(sharc_albedo.r, max(sharc_albedo.g, sharc_albedo.b));
-        float mb_p = 0.0;
-        if (mb_albedo >= 0.02 && (want_sky || sharc_acc_ok))
-        {
-            if (!playable)
-                mb_p = 1.0;
-            else if (want_sky)
-            {
-                float b1_direct_lum = wf_luminance(vec3(sharc_rad_h));
-                float sun_damp = mix(1.0, 0.45, smoothstep(0.12, 0.65, b1_direct_lum));
-                float dist_damp = mix(1.0, 0.65, smoothstep(8.0, 32.0, hit_t));
-                float dyn_damp = sharc_eligible ? 1.0 : 0.50;
-                mb_p = clamp(mb_albedo * 1.15 * sun_damp * dist_damp * dyn_damp, 0.18, 0.70);
-                mb_p = max(mb_p, min(mb_albedo * 0.55, 0.70));
-            }
-            else
-                mb_p = clamp(mb_albedo * 0.85, 0.18, 0.70);
-        }
+        float mb_p = ser_sharc_b2_prob(playable, want_sky, sharc_acc_ok, sharc_eligible,
+            mb_albedo, diffuse, vec3(sharc_rad_h), hit_t);
         mb_p_used = max(mb_p, 0.18);
         want_offload_mb = mb_p >= 1.0 || (mb_p > 0.0 && wf_random(h) < mb_p);
     }
@@ -1658,9 +1667,10 @@ void sec_shade_vertex_b1_spec(PtVertex v, vec3 emission_if_delta, vec3 primary_w
             bool first_diffuse = !specular_path && (packed_flags & WF_RAY_FLAG_FIRST_DIFFUSE) != 0u;
             bool gi_cap = first_diffuse && (own.seed.w & WF_FLAG_RESTIR_GI) != 0u;
             bool defer_init = gi_cap || spec_capture;
-            bool do_sharc_acc = (want_offload_mb && sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u) ||
+            bool do_sharc_acc = ((want_offload_mb && sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u) ||
                 (sharc_eligible && !glossy && (own.seed.w & WF_FLAG_SHARC) != 0u &&
-                 all(greaterThan(vec3(rt_h), vec3(0.99))));
+                 all(greaterThan(vec3(rt_h), vec3(0.99))))) &&
+                (!defer_init || media_b1.a > 0.95);
             if (defer_init)
             {
                 if (spec_capture)

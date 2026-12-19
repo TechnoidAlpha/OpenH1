@@ -884,7 +884,7 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 			total_quads <= (uint64_t)wf_max_rays)
 			use_wf_glass = 1;
 		else if (is_water_kernel && !own_glass && !anchored && block == 2u &&
-			total_rect_pixels <= (uint64_t)wf_max_rays)
+			wf_max_rays >= 65536u)
 			use_wf_water = 1;
 	}
 	memset(glass_clear_rect, 0, sizeof(glass_clear_rect));
@@ -1064,7 +1064,7 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 			/* Fall back cleanly to compute water (wavefront water when scratch fits, else lt2_reflect_water.comp). */
 			if (lt2_wf_reflect_on() &&
 				xgpu_vulkan_lt2_pt_wf_scratch(&wf_counts, &wf_rays, &wf_hits, &wf_max_rays) &&
-				block == 2u && total_rect_pixels <= (uint64_t)wf_max_rays)
+				block == 2u && wf_max_rays >= 65536u)
 			{
 				const char *spec = strchr(kernel, '@');
 				uint32_t wspec = spec ? (uint32_t)strtoul(spec + 1, NULL, 16) : 1u;

@@ -35,13 +35,27 @@ const bool SPEC_HAS_SUN = (WF_DI_SPEC & 8u) != 0u;
 // 64-bit tile-coherent Light BVH visibility mask (dead-stripped when !SPEC_VIS_MASK).
 shared uvec2 s_tile_vis_mask;
 
-// Wave 22B: Stage 1A only tests 3-state initial candidate visibility (0=blocked, 1=clear,
-// 2=glass -> deferred to Stage 1C / SER Phase 0 for exact tinted transmission). Redirecting
-// wf_visible() to wf_visible_check() strips glass texture fetches, RGB tint, and pow(2.2).
+// Single-rayQueryEXT 3-state initial candidate visibility (0=blocked, 1=clear, 2=glass ->
+// deferred to Stage 1C / SER Phase 0 for exact tinted transmission). Fuses opaque+cutout and
+// LT2_PATH_MASK_GLASS into one TLAS traversal (cutting lexical rayQueryEXT count 2->1 for lower
+// VGPR/RT-stack pressure and halving TLAS traversals on glass maps like c40).
 vec3 di_stage1a_visible_3state(vec3 o, vec3 d, float t)
 {
-    uint st = wf_visible_check(o, d, t);
-    return st == 1u ? vec3(1.0) : (st == 2u ? vec3(0.5) : vec3(0.0));
+    bool has_glass = wf_has_glass();
+    bool saw_glass = false;
+    uint mask = wf_ray_mask | (has_glass ? LT2_PATH_MASK_GLASS : 0u);
+    rayQueryEXT q;
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, mask, o, 0.0, d, t))
+    {
+        uint glass;
+        if (wf_blocks(q, d, glass))
+            rayQueryConfirmIntersectionEXT(q);
+        else if (glass != 0u && has_glass)
+            saw_glass = true;
+    }
+    if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+        return vec3(0.0);
+    return saw_glass ? vec3(0.5) : vec3(1.0);
 }
 #define wf_visible(o, d, t, c) di_stage1a_visible_3state((o), (d), (t))
 #define PT_DI_NEED_STAGE1A
@@ -87,6 +101,6 @@ void main()
     bool present = di_decode_and_temporal(pixel, swz_wg, in_bounds, checker, quad_di,
         use_grid, SPEC_RR_GUIDES, SPEC_VIS_MASK, SPEC_REGIR, SPEC_HAS_SUN,
         surf0, res0);
-    if (in_bounds)
-        imageStore(lt2_uint_out[WF_IMG_DI_RES_TEMP], wf_di_coord(pixel), present ? uvec4(res0, 0u, 0u) : uvec4(0u));
+    if (in_bounds && present)
+        imageStore(lt2_uint_out[WF_IMG_DI_RES_TEMP], wf_di_coord(pixel), uvec4(res0, 0u, 0u));
 }

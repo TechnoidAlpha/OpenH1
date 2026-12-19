@@ -986,6 +986,8 @@ int xgpu_vulkan_lt2_ser_water_dispatch(struct xgpu_vulkan_lt2_frame *frame,
 	if (!internal || !rectangles || !rectangle_count || !lt2_pt.wf_ran_this_frame || !lt2_pt.wf_counts ||
 		!pt_wf_ser_ensure() || !ser_reflect_pipeline || !ser_water_ready || !ser_vkCmdTraceRaysKHR)
 		return 0;
+	if (xgpu_vulkan_async_stage_in_flight(XGPU_VULKAN_ASYNC_STAGE_POST))
+		xgpu_vulkan_lt2_air_async_wait();
 	if (!block)
 		block = 1u;
 	if (block > 16u)
@@ -1129,6 +1131,8 @@ int xgpu_vulkan_lt2_ser_glass_dispatch(struct xgpu_vulkan_lt2_frame *frame,
 	if (!internal || !rectangles || !rectangle_count || !lt2_pt.wf_ran_this_frame || !lt2_pt.wf_counts ||
 		!pt_wf_ser_ensure() || !ser_reflect_pipeline || !ser_glass_ready || !ser_vkCmdTraceRaysKHR)
 		return 0;
+	if (xgpu_vulkan_async_stage_in_flight(XGPU_VULKAN_ASYNC_STAGE_POST))
+		xgpu_vulkan_lt2_air_async_wait();
 	if (is_traced)
 		block = 2u;
 	else if (!block)
@@ -2566,7 +2570,7 @@ int pt_wf_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], i
 					lt2_pt.regir_inline_pvs_gen = pvs_gen;
 				}
 			}
-			if (use_regir && xgpu_vulkan_async_images_available() &&
+			if (use_regir && pt_async_post_allowed() &&
 				xgpu_vulkan_lt2_bake_lamps() && xgpu_vulkan_lt2_bake_lamp_bvh())
 			{
 				struct pt_wf_args next_wf = wf;
@@ -2999,9 +3003,12 @@ int pt_wf_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], i
 			sharc_params[1] = 64u;
 			sharc_params[2] = 180u;
 		}
-		/* Wave 74: Only piggyback sharc_resolve onto the async compute batch when volumetric air
-		 * is also going async (air_kicked == 3); never split the graphics queue mid-frame for 0.04 ms. */
-		if (air_kicked && *air_kicked == 3 && xgpu_vulkan_async_images_available())
+		/* Hide sharc_resolve (+ next-frame regir_build) in Window 2 behind DLSS-RR / FSR
+		 * even when volumetric air is skipped (dry indoor c40) or ran inline (fast turns).
+		 * On native non-upscaled frames without async air, keep sharc_resolve inline so we
+		 * never split the graphics queue mid-frame for 0.04 ms. */
+		if (pt_async_post_allowed() &&
+			((air_kicked && *air_kicked == 3) || rr || lt2_state.upscaler_recent > 0))
 		{
 			memcpy(lt2_pt.sharc_async_params, sharc_params, sizeof(sharc_params));
 			lt2_pt.sharc_async_pending = 1;
