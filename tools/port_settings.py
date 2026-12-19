@@ -2948,7 +2948,7 @@ TEAMPLAY_ROWS = [
         "Players can type to each other, links too. Off\\nin a public internet game.",
         "No text chat in the game.",
     ]),
-    # (network_markers.c: in co-op and games with teams)
+    # (network_markers.c: in co-op, games with teams and Glassed)
     ("pings", "PINGS:", ["ON", "OFF"], [
         "Players can mark what they aim at for their\\nallies, with a nav point and its distance.",
         "Players cannot ping.",
