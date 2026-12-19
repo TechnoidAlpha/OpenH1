@@ -4,7 +4,10 @@ PT_INTERNAL.H
 Shared internal state and cross-translation-unit interface for the LT2 /
 Wavefront Path Tracing / DLSS-RR & async orchestration modules:
   - port/linux/vulkan/xgpu_vulkan_lt2.c  Core infrastructure, state, descriptors, dispatch
-  - port/linux/vulkan/pt/pt_wavefront.c  Wavefront PT, ReGIR, SHaRC & Hardware SER
+  - port/linux/vulkan/pt/pt_wavefront.c  Wavefront PT top-level orchestrator, bounce & resolve
+  - port/linux/vulkan/pt/pt_ser.c        Hardware SER bounce & reflection RT pipelines / SBTs
+  - port/linux/vulkan/pt/pt_wf_resources.c Wavefront buffers/images, continuity & readbacks
+  - port/linux/vulkan/pt/pt_wf_di.c      Lamp grid, ReGIR clipmap/PVS/vis & Direct Illumination
   - port/linux/vulkan/pt/pt_dlss_rr.c    DLSS-RR guide wiring, Window-1 prepass & frame compose
   - port/linux/vulkan/pt/pt_async_graph.c Declarative Window-2 async graph planner & validator
   - port/linux/vulkan/pt/pt_camera.c     Canonical per-frame camera continuity classifier
@@ -420,7 +423,7 @@ uint64_t lt2_core_wf_queue_bytes(uint64_t pixels, uint64_t rays, int sorted);
 uint32_t lt2_core_wf_stripe_height(uint32_t width, uint32_t height, uint32_t spp, int sorted,
 	uint32_t requested, uint32_t max_range, uint64_t local_vram);
 
-/* Wavefront PT & Hardware SER entry points (defined in pt/pt_wavefront.c). */
+/* Wavefront PT & Hardware SER entry points (pt_ser.c, pt_wf_resources.c, pt_wavefront.c). */
 int pt_wf_ser_ensure(void);
 int pt_wf_model_cubes(struct xgpu_vulkan_lt2_frame *frame);
 int pt_wf_use_half_res_buf(const struct xgpu_vulkan_lt2_frame *frame, int rr);

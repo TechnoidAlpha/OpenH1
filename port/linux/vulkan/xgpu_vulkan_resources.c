@@ -813,6 +813,124 @@ static void transient_clear(struct xgpu_vulkan_image *image, uint32_t layers)
 }
 
 
+static int image_fill_create_info(const struct xgpu_vulkan_image_description *description, int aliased,
+	VkFormat *format_out, VkImageAspectFlags *aspect_out, uint32_t *layers_out, int *transient_out,
+	int *interlocked_out, uint32_t queue_families[2], VkImageCreateInfo *info)
+{
+	VkFormat format = vulkan_format(description->format);
+	VkImageAspectFlags aspect = description->format == XGPU_VULKAN_FORMAT_D24S8 ?
+		VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+	uint32_t layers = 1;
+	uint32_t levels = description->levels ? description->levels : 1;
+	int interlocked, transient;
+
+	/* (a stencil alone, or the depth's format's where the device has none) */
+	if (description->format == XGPU_VULKAN_FORMAT_S8)
+		aspect = format == VK_FORMAT_S8_UINT ? VK_IMAGE_ASPECT_STENCIL_BIT :
+			VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+	memset(info, 0, sizeof(*info));
+	info->sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+	info->imageType = description->type == XGPU_VULKAN_IMAGE_3D ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
+	info->format = format;
+	info->extent.width = description->width ? description->width : 1;
+	info->extent.height = description->height ? description->height : 1;
+	info->extent.depth = description->type == XGPU_VULKAN_IMAGE_3D ? description->depth_or_layers : 1;
+	if (description->type == XGPU_VULKAN_IMAGE_CUBE)
+	{
+		layers = 6;
+		info->flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+	}
+	else if (description->type == XGPU_VULKAN_IMAGE_2D_ARRAY)
+	{
+		layers = description->depth_or_layers ? description->depth_or_layers : 1;
+	}
+	if (aliased)
+		info->flags |= VK_IMAGE_CREATE_ALIAS_BIT;
+	info->mipLevels = levels;
+	info->arrayLayers = layers;
+	info->samples = description->samples > 1 ? (VkSampleCountFlagBits)description->samples : VK_SAMPLE_COUNT_1_BIT;
+	info->tiling = VK_IMAGE_TILING_OPTIMAL;
+	info->usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+	if (description->samples <= 1)
+		info->usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+	if (description->usage & XGPU_VULKAN_USAGE_TARGET)
+		info->usage |= aspect & DEPTH_STENCIL_ASPECTS ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT :
+			VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+	if ((description->usage & XGPU_VULKAN_USAGE_INPUT) && vk.capabilities.color_read)
+		info->usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+	/* (and written by the interlocked draws as a storage image) */
+	interlocked = (description->usage & XGPU_VULKAN_USAGE_INPUT) && vk.capabilities.pixel_interlock &&
+		info->format == VK_FORMAT_R16G16B16A16_SFLOAT;
+	if (interlocked)
+		info->usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+	/* (or by compute kernels, on every device: lt2's) */
+	if ((description->usage & XGPU_VULKAN_USAGE_COMPUTE) && format_has(info->format, 0,
+		VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
+		info->usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+	/* (with discards, where the device has lazily allocated memory: a
+	multisampled target is an attachment alone, transient; never aliased) */
+	transient = !aliased && vk.transient && description->samples > 1 &&
+		(description->usage & XGPU_VULKAN_USAGE_TARGET) &&
+		!(info->usage & VK_IMAGE_USAGE_STORAGE_BIT);
+	if (transient)
+		info->usage = (info->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+			VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+	info->sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	if (async_compute_active() && vk.async_images_concurrent && vk.async_image_hint && !transient &&
+		(info->usage & (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)))
+	{
+		queue_families[0] = vk.queue_family;
+		queue_families[1] = vk.async_family;
+		info->sharingMode = VK_SHARING_MODE_CONCURRENT;
+		info->queueFamilyIndexCount = 2;
+		info->pQueueFamilyIndices = queue_families;
+	}
+	info->initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	if (format_out)
+		*format_out = format;
+	if (aspect_out)
+		*aspect_out = aspect;
+	if (layers_out)
+		*layers_out = layers;
+	if (transient_out)
+		*transient_out = transient;
+	if (interlocked_out)
+		*interlocked_out = interlocked;
+	return format != VK_FORMAT_UNDEFINED;
+}
+
+static void image_query_requirements(VkImage vk_image, VkMemoryRequirements *requirements,
+	int *requires_dedicated, int *prefers_dedicated)
+{
+	if (requires_dedicated)
+		*requires_dedicated = 0;
+	if (prefers_dedicated)
+		*prefers_dedicated = 0;
+	if (vkGetImageMemoryRequirements2_fn)
+	{
+		VkImageMemoryRequirementsInfo2 req_info;
+		VkMemoryRequirements2 req2;
+		VkMemoryDedicatedRequirements ded_req;
+
+		memset(&req_info, 0, sizeof(req_info));
+		req_info.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2;
+		req_info.image = vk_image;
+		memset(&ded_req, 0, sizeof(ded_req));
+		ded_req.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS;
+		memset(&req2, 0, sizeof(req2));
+		req2.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+		req2.pNext = &ded_req;
+		vkGetImageMemoryRequirements2_fn(vk.device, &req_info, &req2);
+		*requirements = req2.memoryRequirements;
+		if (requires_dedicated)
+			*requires_dedicated = ded_req.requiresDedicatedAllocation != VK_FALSE;
+		if (prefers_dedicated)
+			*prefers_dedicated = ded_req.prefersDedicatedAllocation != VK_FALSE;
+	}
+	else
+		vkGetImageMemoryRequirements(vk.device, vk_image, requirements);
+}
+
 struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_image_description *description)
 {
 	struct xgpu_vulkan_image *image = calloc(1, sizeof(*image));
@@ -821,7 +939,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_imag
 	VkMemoryRequirements requirements;
 	uint32_t queue_families[2];
 	uint32_t layers = 1;
-	int interlocked;
+	int interlocked = 0, transient = 0;
 
 	if (!image)
 		return NULL;
@@ -830,68 +948,9 @@ struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_imag
 	image->description = *description;
 	if (!image->description.levels)
 		image->description.levels = 1;
-	image->format = vulkan_format(description->format);
-	image->aspect = description->format == XGPU_VULKAN_FORMAT_D24S8 ?
-		VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
-	/* (a stencil alone, or the depth's format's where the device has none) */
-	if (description->format == XGPU_VULKAN_FORMAT_S8)
-		image->aspect = image->format == VK_FORMAT_S8_UINT ? VK_IMAGE_ASPECT_STENCIL_BIT :
-			VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
-	memset(&info, 0, sizeof(info));
-	info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-	info.imageType = description->type == XGPU_VULKAN_IMAGE_3D ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
-	info.format = image->format;
-	info.extent.width = description->width ? description->width : 1;
-	info.extent.height = description->height ? description->height : 1;
-	info.extent.depth = description->type == XGPU_VULKAN_IMAGE_3D ? description->depth_or_layers : 1;
-	if (description->type == XGPU_VULKAN_IMAGE_CUBE)
-	{
-		layers = 6;
-		info.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
-	}
-	else if (description->type == XGPU_VULKAN_IMAGE_2D_ARRAY)
-	{
-		layers = description->depth_or_layers ? description->depth_or_layers : 1;
-	}
-	info.mipLevels = image->description.levels;
-	info.arrayLayers = layers;
-	info.samples = description->samples > 1 ? (VkSampleCountFlagBits)description->samples : VK_SAMPLE_COUNT_1_BIT;
-	info.tiling = VK_IMAGE_TILING_OPTIMAL;
-	info.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-	if (description->samples <= 1)
-		info.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
-	if (description->usage & XGPU_VULKAN_USAGE_TARGET)
-		info.usage |= image->aspect & DEPTH_STENCIL_ASPECTS ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT :
-			VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-	if ((description->usage & XGPU_VULKAN_USAGE_INPUT) && vk.capabilities.color_read)
-		info.usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
-	/* (and written by the interlocked draws as a storage image) */
-	interlocked = (description->usage & XGPU_VULKAN_USAGE_INPUT) && vk.capabilities.pixel_interlock &&
-		info.format == VK_FORMAT_R16G16B16A16_SFLOAT;
-	if (interlocked)
-		info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-	/* (or by compute kernels, on every device: lt2's) */
-	if ((description->usage & XGPU_VULKAN_USAGE_COMPUTE) && format_has(info.format, 0,
-		VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
-		info.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-	/* (with discards, where the device has lazily allocated memory: a
-	multisampled target is an attachment alone, transient) */
-	image->transient = vk.transient && description->samples > 1 && (description->usage & XGPU_VULKAN_USAGE_TARGET) &&
-		!(info.usage & VK_IMAGE_USAGE_STORAGE_BIT);
-	if (image->transient)
-		info.usage = (info.usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
-			VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
-	info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-	if (async_compute_active() && vk.async_images_concurrent && vk.async_image_hint && !image->transient &&
-		(info.usage & (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)))
-	{
-		queue_families[0] = vk.queue_family;
-		queue_families[1] = vk.async_family;
-		info.sharingMode = VK_SHARING_MODE_CONCURRENT;
-		info.queueFamilyIndexCount = 2;
-		info.pQueueFamilyIndices = queue_families;
-	}
-	info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	(void)image_fill_create_info(description, 0, &image->format, &image->aspect, &layers, &transient,
+		&interlocked, queue_families, &info);
+	image->transient = (uint8_t)transient;
 	/* (a target the interlocked draws write as a storage image while the
 	pass draws into it, uncompressed where the device can say so: RADV's
 	DCC left specks of other colours where it was compressed, on an RDNA
@@ -914,29 +973,11 @@ struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_imag
 	image->storage = (info.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
 	{
 		int want_dedicated = memory_own(description);
+		int req_dedicated = 0, pref_dedicated = 0;
 
-		if (vkGetImageMemoryRequirements2_fn)
-		{
-			VkImageMemoryRequirementsInfo2 req_info;
-			VkMemoryRequirements2 req2;
-			VkMemoryDedicatedRequirements ded_req;
-
-			memset(&req_info, 0, sizeof(req_info));
-			req_info.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2;
-			req_info.image = image->image;
-			memset(&ded_req, 0, sizeof(ded_req));
-			ded_req.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS;
-			memset(&req2, 0, sizeof(req2));
-			req2.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
-			req2.pNext = &ded_req;
-			vkGetImageMemoryRequirements2_fn(vk.device, &req_info, &req2);
-			requirements = req2.memoryRequirements;
-			if (ded_req.requiresDedicatedAllocation ||
-				(ded_req.prefersDedicatedAllocation && (description->usage & XGPU_VULKAN_USAGE_TARGET)))
-				want_dedicated = 1;
-		}
-		else
-			vkGetImageMemoryRequirements(vk.device, image->image, &requirements);
+		image_query_requirements(image->image, &requirements, &req_dedicated, &pref_dedicated);
+		if (req_dedicated || (pref_dedicated && (description->usage & XGPU_VULKAN_USAGE_TARGET)))
+			want_dedicated = 1;
 		if (!(image->transient ? memory_transient(&requirements, image->image, &image->memory) :
 			want_dedicated ? memory_of_its_own(&requirements, image->image, &image->memory) :
 			memory_for(&requirements, &image->memory)) ||
@@ -1006,6 +1047,226 @@ struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_imag
 			VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT);
 	}
 	return image;
+}
+
+int xgpu_vulkan_image_query_alias_reqs(const struct xgpu_vulkan_image_description *description,
+	uint64_t *size_out, uint64_t *align_out, uint32_t *type_bits_out, int *requires_dedicated_out)
+{
+	VkImageCreateInfo info;
+	VkImage probe = VK_NULL_HANDLE;
+	VkMemoryRequirements requirements;
+	uint32_t queue_families[2];
+	int req_dedicated = 0;
+
+	if (!description || !vk.device || !vkCreateImage || !vkDestroyImage)
+		return 0;
+	if (!image_fill_create_info(description, 1, NULL, NULL, NULL, NULL, NULL, queue_families, &info))
+		return 0;
+	if (vkCreateImage(vk.device, &info, NULL, &probe) != VK_SUCCESS)
+		return 0;
+	image_query_requirements(probe, &requirements, &req_dedicated, NULL);
+	vkDestroyImage(vk.device, probe, NULL);
+	if (size_out)
+		*size_out = (uint64_t)requirements.size;
+	if (align_out)
+		*align_out = (uint64_t)(requirements.alignment ? requirements.alignment : 1u);
+	if (type_bits_out)
+		*type_bits_out = requirements.memoryTypeBits;
+	if (requires_dedicated_out)
+		*requires_dedicated_out = req_dedicated;
+	return 1;
+}
+
+struct xgpu_vulkan_alias_heap *xgpu_vulkan_alias_heap_create(uint64_t bytes, uint32_t memory_type_bits)
+{
+	struct xgpu_vulkan_alias_heap *heap;
+	VkMemoryAllocateInfo info;
+	int type;
+
+	if (!vk.device || !bytes || !memory_type_bits || !vkAllocateMemory)
+		return NULL;
+	type = memory_type(memory_type_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+	if (type < 0)
+		return NULL;
+	heap = calloc(1, sizeof(*heap));
+	if (!heap)
+		return NULL;
+	memset(&info, 0, sizeof(info));
+	info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	info.allocationSize = (VkDeviceSize)bytes;
+	info.memoryTypeIndex = (uint32_t)type;
+	if (vkAllocateMemory(vk.device, &info, NULL, &heap->memory) != VK_SUCCESS)
+	{
+		free(heap);
+		return NULL;
+	}
+	heap->size = bytes;
+	heap->memory_type_index = (uint32_t)type;
+	return heap;
+}
+
+void xgpu_vulkan_alias_heap_destroy(struct xgpu_vulkan_alias_heap *heap)
+{
+	if (!heap)
+		return;
+	if (heap->memory != VK_NULL_HANDLE && vk.device)
+	{
+		struct garbage item;
+
+		/* Defer vkFreeMemory until both graphics and async compute timelines
+		pass the current submission serial; _garbage_image with VK_NULL_HANDLE
+		calls vkDestroyImage(dev, NULL, NULL) (spec no-op) then memory_release(). */
+		memset(&item, 0, sizeof(item));
+		item.kind = _garbage_image;
+		item.serial = vk.serial;
+		item.image = VK_NULL_HANDLE;
+		item.memory.memory = heap->memory;
+		item.memory.size = (VkDeviceSize)heap->size;
+		garbage_add(&item);
+	}
+	free(heap);
+}
+
+struct xgpu_vulkan_image *xgpu_vulkan_image_create_aliased(const struct xgpu_vulkan_image_description *description,
+	struct xgpu_vulkan_alias_heap *heap, uint64_t offset)
+{
+	struct xgpu_vulkan_image *image;
+	VkImageCreateInfo info;
+	VkMemoryRequirements requirements;
+	uint32_t queue_families[2];
+	uint32_t layers = 1;
+	int req_dedicated = 0;
+
+	if (!description || !heap || heap->memory == VK_NULL_HANDLE || !vk.device || !vkCreateImage || !vkBindImageMemory)
+		return NULL;
+	image = calloc(1, sizeof(*image));
+	if (!image)
+		return NULL;
+	image->number = ++vk.image_number;
+	image->content = ++vk.image_contents;
+	image->description = *description;
+	if (!image->description.levels)
+		image->description.levels = 1;
+	if (!image_fill_create_info(description, 1, &image->format, &image->aspect, &layers, NULL, NULL,
+		queue_families, &info))
+	{
+		free(image);
+		return NULL;
+	}
+	if (vkCreateImage(vk.device, &info, NULL, &image->image) != VK_SUCCESS)
+	{
+		free(image);
+		return NULL;
+	}
+	image->storage = (info.usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
+	image_query_requirements(image->image, &requirements, &req_dedicated, NULL);
+	if (req_dedicated ||
+		!(requirements.memoryTypeBits & (1u << heap->memory_type_index)) ||
+		(requirements.alignment && (offset % (uint64_t)requirements.alignment) != 0) ||
+		offset > heap->size ||
+		(uint64_t)requirements.size > heap->size - offset)
+	{
+		host_logf(HOST_LOG_WARN, "vulkan: aliased %ux%u image (fmt %u) failed placement check "
+			"(req_ded=%d, type_bits=0x%x, heap_type=%u, off=%llu, align=%llu, size=%llu, heap=%llu)",
+			description->width, description->height, (unsigned)description->format, req_dedicated,
+			requirements.memoryTypeBits, heap->memory_type_index, (unsigned long long)offset,
+			(unsigned long long)requirements.alignment, (unsigned long long)requirements.size,
+			(unsigned long long)heap->size);
+		vkDestroyImage(vk.device, image->image, NULL);
+		free(image);
+		return NULL;
+	}
+	if (vkBindImageMemory(vk.device, image->image, heap->memory, (VkDeviceSize)offset) != VK_SUCCESS)
+	{
+		vkDestroyImage(vk.device, image->image, NULL);
+		free(image);
+		return NULL;
+	}
+	image->memory.block = NULL;
+	image->memory.memory = heap->memory;
+	image->memory.offset = (VkDeviceSize)offset;
+	image->memory.size = requirements.size;
+	image->aliased = 1;
+	if (description->samples <= 1)
+	{
+		VkImageViewType type = description->type == XGPU_VULKAN_IMAGE_3D ? VK_IMAGE_VIEW_TYPE_3D :
+			description->type == XGPU_VULKAN_IMAGE_CUBE ? VK_IMAGE_VIEW_TYPE_CUBE :
+			description->type == XGPU_VULKAN_IMAGE_2D_ARRAY ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+
+		image->sampled = view_make(image, type, 0, layers, 1);
+		if (!image->sampled)
+		{
+			vkDestroyImage(vk.device, image->image, NULL);
+			free(image);
+			return NULL;
+		}
+	}
+	/* CRITICAL: Do NOT issue an early_commands() clear here! Multiple aliased images
+	share the same physical heap and are transitioned UNDEFINED -> GENERAL via
+	xgpu_vulkan_image_alias_acquire() right before their producer phase writes them. */
+	return image;
+}
+
+int xgpu_vulkan_image_is_aliased(const struct xgpu_vulkan_image *image)
+{
+	return image && image->aliased;
+}
+
+void xgpu_vulkan_image_alias_acquire_batch(VkCommandBuffer cmd,
+	struct xgpu_vulkan_image *const *images, uint32_t count)
+{
+	VkImageMemoryBarrier barriers[16];
+	VkPipelineStageFlags src_stage, dst_stage;
+	uint32_t i, batch = 0;
+
+	if (!cmd || !images || !count || !vkCmdPipelineBarrier)
+		return;
+	src_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+	dst_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+#ifdef VK_KHR_ray_tracing_pipeline
+	if (vk.capabilities.ray_tracing_ser)
+	{
+		src_stage |= VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR;
+		dst_stage |= VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR;
+	}
+#endif
+	for (i = 0; i < count; i++)
+	{
+		struct xgpu_vulkan_image *img = images[i];
+
+		if (!img || !img->aliased || img->image == VK_NULL_HANDLE)
+			continue;
+		memset(&barriers[batch], 0, sizeof(barriers[batch]));
+		barriers[batch].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+		barriers[batch].srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+		barriers[batch].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+			VK_ACCESS_TRANSFER_WRITE_BIT;
+		barriers[batch].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		barriers[batch].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+		barriers[batch].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barriers[batch].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barriers[batch].image = img->image;
+		barriers[batch].subresourceRange.aspectMask = img->aspect;
+		barriers[batch].subresourceRange.baseMipLevel = 0;
+		barriers[batch].subresourceRange.levelCount = VK_REMAINING_MIP_LEVELS;
+		barriers[batch].subresourceRange.baseArrayLayer = 0;
+		barriers[batch].subresourceRange.layerCount = VK_REMAINING_ARRAY_LAYERS;
+		batch++;
+		if (batch == 16)
+		{
+			vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, 0, NULL, 0, NULL, batch, barriers);
+			batch = 0;
+		}
+	}
+	if (batch)
+		vkCmdPipelineBarrier(cmd, src_stage, dst_stage, 0, 0, NULL, 0, NULL, batch, barriers);
+}
+
+void xgpu_vulkan_image_alias_acquire(VkCommandBuffer cmd, struct xgpu_vulkan_image *image)
+{
+	if (!image)
+		return;
+	xgpu_vulkan_image_alias_acquire_batch(cmd, &image, 1);
 }
 
 void xgpu_vulkan_lt2_cache_forget(void);
@@ -1118,7 +1379,10 @@ void xgpu_vulkan_image_destroy(struct xgpu_vulkan_image *image)
 	}
 	item.kind = _garbage_image;
 	item.image = image->image;
-	item.memory = image->memory;
+	if (!image->aliased)
+		item.memory = image->memory;
+	else
+		memset(&item.memory, 0, sizeof(item.memory));
 	garbage_add(&item);
 	free(image->attachments);
 	free(image);

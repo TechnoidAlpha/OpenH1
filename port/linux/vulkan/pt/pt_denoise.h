@@ -43,6 +43,11 @@ struct xgpu_vulkan_image;
 /* Whether the native ReBLUR denoiser is active (default 1; HALO_PT_REBLUR=0 disables). */
 int pt_denoise_enabled(void);
 
+/* Pre-declare (or unreserve when rr != 0) ReBLUR's 6 A-Trous scratch images in
+ * pt_transient_pool before pt_wf_ensure_images() realises the shared alias heap,
+ * ensuring a single unified heap build at frame start with zero mid-frame rebuilds. */
+void pt_denoise_reserve_transients(const struct xgpu_vulkan_lt2_frame *frame, int rr);
+
 /* Run ReBLUR temporal accumulation + multi-pass A-Trous denoising (+ optional fused compose).
  * Exact drop-in signature matching xgpu_vulkan_pt_resolve().
  * Requires Wavefront PT surface buffers (wf_surf != 0); returns NULL on failure or legacy

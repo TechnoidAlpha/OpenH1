@@ -440,11 +440,27 @@ struct xgpu_vulkan_image_description
 };
 
 struct xgpu_vulkan_image;
+struct xgpu_vulkan_alias_heap;
 
 /* NULL if it cannot be made (logged) */
 struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_image_description *description);
 /* (after the work recorded so far that uses it) */
 void xgpu_vulkan_image_destroy(struct xgpu_vulkan_image *image);
+
+/* Physical memory-aliasing backing for non-overlapping transient images
+(VK_IMAGE_CREATE_ALIAS_BIT). Probe, heap allocation, and aliased creation fail
+cleanly (return 0 / NULL without calling xgpu_vulkan_fail) so callers can fall
+back to individual allocations. */
+int xgpu_vulkan_image_query_alias_reqs(const struct xgpu_vulkan_image_description *description,
+	uint64_t *size_out, uint64_t *align_out, uint32_t *type_bits_out, int *requires_dedicated_out);
+struct xgpu_vulkan_alias_heap *xgpu_vulkan_alias_heap_create(uint64_t bytes, uint32_t memory_type_bits);
+void xgpu_vulkan_alias_heap_destroy(struct xgpu_vulkan_alias_heap *heap);
+struct xgpu_vulkan_image *xgpu_vulkan_image_create_aliased(const struct xgpu_vulkan_image_description *description,
+	struct xgpu_vulkan_alias_heap *heap, uint64_t offset);
+int xgpu_vulkan_image_is_aliased(const struct xgpu_vulkan_image *image);
+void xgpu_vulkan_image_alias_acquire(VkCommandBuffer cmd, struct xgpu_vulkan_image *image);
+void xgpu_vulkan_image_alias_acquire_batch(VkCommandBuffer cmd,
+	struct xgpu_vulkan_image *const *images, uint32_t count);
 const struct xgpu_vulkan_image_description *xgpu_vulkan_image_description(const struct xgpu_vulkan_image *image);
 /* its texels' stamp: a number no other image or write of this one has had,
 made new as it is made and as its texels are written outside the passes

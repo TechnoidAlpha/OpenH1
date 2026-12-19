@@ -30,6 +30,7 @@ MODULE LAYOUT (3 translation units sharing pt/pt_internal.h):
 #include "pt/pt_internal.h"
 #include "pt/pt_config.h"
 #include "pt/pt_registry.h"
+#include "pt/pt_transient_pool.h"
 #include "xgpu_vulkan_dlss.h"
 #include "xgpu_vulkan_exposure.h"
 #include "xgpu_vulkan_pt_mean.h"
@@ -241,9 +242,12 @@ int xgpu_vulkan_pt_on(void)
 				lt2_pt.di_res[k] = lt2_pt.di_surf[k] = lt2_pt.half_surf[k] = NULL;
 			}
 			memset(&lt2_pt_native_view, 0, sizeof(lt2_pt_native_view));
-			xgpu_vulkan_lt2_image_free(lt2_pt.di_res_temp);
-			xgpu_vulkan_lt2_image_free(lt2_pt.wf_indirect_half);
-			lt2_pt.di_res_temp = lt2_pt.wf_indirect_half = NULL;
+			pt_transient_pool_unreserve(PT_TRANSIENT_DI_RES_TEMP);
+			pt_transient_pool_unreserve(PT_TRANSIENT_WF_PRIM_RAD);
+			pt_transient_pool_unreserve(PT_TRANSIENT_WF_HALF_MAT);
+			pt_transient_pool_unreserve(PT_TRANSIENT_WF_INDIRECT_HALF);
+			pt_transient_pool_unreserve(PT_TRANSIENT_RR_PRE_TRANSP);
+			lt2_pt.di_res_temp = lt2_pt.wf_prim_rad = lt2_pt.wf_indirect_half = lt2_pt.rr_pre_transp = NULL;
 			for (k = 0; k < 4; ++k)
 			{
 				xgpu_vulkan_lt2_buffer_free(lt2_pt.probe[k]);
@@ -1368,6 +1372,8 @@ void xgpu_vulkan_lt2_kernels_stop(void)
 	xgpu_vulkan_acoustic_shutdown();
 	xgpu_vulkan_lt2_primary_shutdown();
 	xgpu_vulkan_lt2_materials_shutdown();
+	pt_transient_pool_shutdown();
+	lt2_pt.di_res_temp = lt2_pt.wf_prim_rad = lt2_pt.wf_indirect_half = lt2_pt.rr_pre_transp = NULL;
 	if (!__atomic_load_n(&lt2_prepare_batch.running, __ATOMIC_ACQUIRE))
 		return;
 	__atomic_store_n(&lt2_prepare_batch.stop, 1, __ATOMIC_RELEASE);
@@ -1583,6 +1589,44 @@ void xgpu_vulkan_lt2_image_free(struct xgpu_vulkan_image *image)
 	lt2_cache_forget();
 	lt2_section_close();
 	xgpu_vulkan_image_destroy(image);
+}
+
+void xgpu_vulkan_lt2_alias_acquire_batch(struct xgpu_vulkan_lt2_frame *frame,
+	struct xgpu_vulkan_image *const *images, uint32_t count)
+{
+	VkCommandBuffer commands;
+	uint32_t i;
+	int any_aliased = 0;
+
+	if (!frame || !images || !count || !lt2_core_make())
+		return;
+	for (i = 0; i < count; i++)
+	{
+		if (images[i] && xgpu_vulkan_image_is_aliased(images[i]))
+		{
+			any_aliased = 1;
+			break;
+		}
+	}
+	if (!any_aliased)
+		return;
+	/* Open or reuse the active LT2 compute command section without emitting a
+	   redundant memory barrier ahead of the aliasing image barrier(s), while
+	   leaving pending_src_stages intact for non-aliased buffers/images. */
+	commands = lt2_core_section(frame,
+		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+		VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+		LT2_DISPATCH_NO_BARRIER);
+	if (!commands)
+		return;
+	xgpu_vulkan_image_alias_acquire_batch(commands, images, count);
+}
+
+void xgpu_vulkan_lt2_alias_acquire(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_vulkan_image *image)
+{
+	if (!image)
+		return;
+	xgpu_vulkan_lt2_alias_acquire_batch(frame, &image, 1);
 }
 
 void xgpu_vulkan_lt2_buffer_free(struct xgpu_vulkan_buffer *buffer)
@@ -2988,6 +3032,7 @@ int xgpu_vulkan_lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_wor
 	/* (the readers' light named only where this frame drew it: its images
 	let go of in the occlusion set where it did not) */
 	lt2_state.light_read_valid = 0;
+	pt_transient_pool_begin_frame();
 	drawn = pt_rr_draw(inputs, pass, cells, block);
 	if (!drawn || !lt2_state.light_read_valid)
 	{

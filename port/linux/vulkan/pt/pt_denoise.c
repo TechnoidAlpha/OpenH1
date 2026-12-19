@@ -9,6 +9,7 @@ Strict C89 (-std=gnu89).
 #include "pt_denoise.h"
 #include "pt_internal.h"
 #include "pt_slots.h"
+#include "pt_transient_pool.h"
 #include "xgpu_vulkan_fsr.h"
 #include "xgpu_vulkan_lt2.h"
 
@@ -102,6 +103,40 @@ static int pt_denoise_pass_count(uint32_t frame_width, int pt_recommended)
 	return 4;
 }
 
+static uint8_t denoise_len_fmt = XGPU_VULKAN_FORMAT_RG8;
+
+void pt_denoise_reserve_transients(const struct xgpu_vulkan_lt2_frame *frame, int rr)
+{
+	struct xgpu_vulkan_capabilities caps;
+	uint8_t r11_fmt;
+
+	if (rr || !pt_denoise_enabled() || !frame || !frame->width || !frame->height)
+	{
+		pt_transient_pool_unreserve(PT_TRANSIENT_ATROUS_DIFF_0);
+		pt_transient_pool_unreserve(PT_TRANSIENT_ATROUS_DIFF_1);
+		pt_transient_pool_unreserve(PT_TRANSIENT_ATROUS_SPEC_0);
+		pt_transient_pool_unreserve(PT_TRANSIENT_ATROUS_SPEC_1);
+		pt_transient_pool_unreserve(PT_TRANSIENT_ATROUS_VAR_0);
+		pt_transient_pool_unreserve(PT_TRANSIENT_ATROUS_VAR_1);
+		return;
+	}
+	xgpu_vulkan_capabilities(&caps);
+	r11_fmt = caps.r11g11b10f_material ? XGPU_VULKAN_FORMAT_R11G11B10F : XGPU_VULKAN_FORMAT_RGBA16F;
+	pt_transient_pool_reserve(PT_TRANSIENT_ATROUS_DIFF_0, r11_fmt, frame->width, frame->height,
+		PT_PHASE_DENOISE_ATROUS, PT_PHASE_DENOISE_ATROUS);
+	pt_transient_pool_reserve(PT_TRANSIENT_ATROUS_DIFF_1, r11_fmt, frame->width, frame->height,
+		PT_PHASE_DENOISE_ATROUS, PT_PHASE_DENOISE_ATROUS);
+	pt_transient_pool_reserve(PT_TRANSIENT_ATROUS_SPEC_0, r11_fmt, frame->width, frame->height,
+		PT_PHASE_DENOISE_ATROUS, PT_PHASE_DENOISE_ATROUS);
+	pt_transient_pool_reserve(PT_TRANSIENT_ATROUS_SPEC_1, r11_fmt, frame->width, frame->height,
+		PT_PHASE_DENOISE_ATROUS, PT_PHASE_DENOISE_ATROUS);
+	/* Wave 42A: Compact 2 B/px RG8 log2-std variance (halves 52 MB -> 26 MB across all 4 passes). */
+	pt_transient_pool_reserve(PT_TRANSIENT_ATROUS_VAR_0, denoise_len_fmt, frame->width, frame->height,
+		PT_PHASE_BOUNCE_TO_TEMPORAL, PT_PHASE_DENOISE_ATROUS);
+	pt_transient_pool_reserve(PT_TRANSIENT_ATROUS_VAR_1, denoise_len_fmt, frame->width, frame->height,
+		PT_PHASE_DENOISE_ATROUS, PT_PHASE_DENOISE_ATROUS);
+}
+
 struct xgpu_vulkan_image *pt_denoise_run(
 	struct xgpu_vulkan_lt2_frame *frame,
 	struct xgpu_vulkan_image *raw,
@@ -117,9 +152,6 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	static struct xgpu_vulkan_image *reblur_spec[2];
 	static struct xgpu_vulkan_image *reblur_mom[2];
 	static struct xgpu_vulkan_image *reblur_len[2];
-	static struct xgpu_vulkan_image *atrous_diff[2];
-	static struct xgpu_vulkan_image *atrous_spec[2];
-	static struct xgpu_vulkan_image *atrous_var[2];
 	static struct xgpu_vulkan_image *reblur_geom[2];
 	static struct xgpu_vulkan_image *reblur_reactive;
 	static struct xgpu_vulkan_image *light_out;
@@ -128,7 +160,10 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	static unsigned generation;
 	static uint64_t last;
 	static int valid, last_wf_surf;
-	static uint8_t len_fmt = XGPU_VULKAN_FORMAT_RG8;
+
+	struct xgpu_vulkan_image *atrous_diff[2];
+	struct xgpu_vulkan_image *atrous_spec[2];
+	struct xgpu_vulkan_image *atrous_var[2];
 
 	uint64_t number;
 	uint32_t next;
@@ -248,19 +283,28 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	/* Wave 42A: Compact 4 B/px RGBA8 log2-encoded moments (halves 33.2 MB -> 16.6 MB DRAM/frame
 	 * while preserving hardware linear filtering and <0.31x sigma_lag precision across [0,1024]). */
 	reblur_mom[next] = xgpu_vulkan_lt2_image(reblur_mom[next], XGPU_VULKAN_FORMAT_RGBA8, frame->width, frame->height);
-	reblur_len[next] = xgpu_vulkan_lt2_image(reblur_len[next], len_fmt, frame->width, frame->height);
-	if (len_fmt == XGPU_VULKAN_FORMAT_RG8 && reblur_len[next] && !xgpu_vulkan_image_storage(reblur_len[next]))
+	reblur_len[next] = xgpu_vulkan_lt2_image(reblur_len[next], denoise_len_fmt, frame->width, frame->height);
+	if (denoise_len_fmt == XGPU_VULKAN_FORMAT_RG8 && reblur_len[next] && !xgpu_vulkan_image_storage(reblur_len[next]))
 	{
-		len_fmt = XGPU_VULKAN_FORMAT_RGBA8;
-		reblur_len[next] = xgpu_vulkan_lt2_image(reblur_len[next], len_fmt, frame->width, frame->height);
+		denoise_len_fmt = XGPU_VULKAN_FORMAT_RGBA8;
+		reblur_len[next] = xgpu_vulkan_lt2_image(reblur_len[next], denoise_len_fmt, frame->width, frame->height);
 	}
-	atrous_diff[0] = xgpu_vulkan_lt2_image(atrous_diff[0], r11_fmt, frame->width, frame->height);
-	atrous_diff[1] = xgpu_vulkan_lt2_image(atrous_diff[1], r11_fmt, frame->width, frame->height);
-	atrous_spec[0] = xgpu_vulkan_lt2_image(atrous_spec[0], r11_fmt, frame->width, frame->height);
-	atrous_spec[1] = xgpu_vulkan_lt2_image(atrous_spec[1], r11_fmt, frame->width, frame->height);
-	/* Wave 42A: Compact 2 B/px RG8 log2-std variance (halves 52 MB -> 26 MB across all 4 passes). */
-	atrous_var[0] = xgpu_vulkan_lt2_image(atrous_var[0], len_fmt, frame->width, frame->height);
-	atrous_var[1] = xgpu_vulkan_lt2_image(atrous_var[1], len_fmt, frame->width, frame->height);
+	/* Wave 46A: Allocate A-Trous scratch images from the unified physical memory-aliasing pool.
+	 * Lifetime audit (lt2_pt_reblur_temporal.comp + lt2_pt_reblur_atrous.comp):
+	 *   - atrous_var[0] is written in Pass 1 (temporal, while wf_prim_rad & wf_indirect_half are
+	 *     still live) and read/written across A-Trous -> [PT_PHASE_BOUNCE_TO_TEMPORAL, PT_PHASE_DENOISE_ATROUS].
+	 *   - atrous_diff[0/1], atrous_spec[0/1], atrous_var[1] are untouched until A-Trous Pass 0
+	 *     -> [PT_PHASE_DENOISE_ATROUS, PT_PHASE_DENOISE_ATROUS].
+	 *   - Steady-state no-op when pt_wf_ensure_images() pre-reserved these 6 slots at frame start. */
+	pt_denoise_reserve_transients(frame, 0);
+	if (!pt_transient_pool_realise())
+		return NULL;
+	atrous_diff[0] = pt_transient_pool_get_image(PT_TRANSIENT_ATROUS_DIFF_0);
+	atrous_diff[1] = pt_transient_pool_get_image(PT_TRANSIENT_ATROUS_DIFF_1);
+	atrous_spec[0] = pt_transient_pool_get_image(PT_TRANSIENT_ATROUS_SPEC_0);
+	atrous_spec[1] = pt_transient_pool_get_image(PT_TRANSIENT_ATROUS_SPEC_1);
+	atrous_var[0] = pt_transient_pool_get_image(PT_TRANSIENT_ATROUS_VAR_0);
+	atrous_var[1] = pt_transient_pool_get_image(PT_TRANSIENT_ATROUS_VAR_1);
 	reblur_geom[next] = xgpu_vulkan_lt2_image(reblur_geom[next], XGPU_VULKAN_FORMAT_RG32_UINT, frame->width, frame->height);
 	/* Wave 42A: Only allocate & write 2 B/px R16F reactive mask when FSR upscaler is active
 	 * (preserves Wave 36A moving-shadow anti-smear 100% when FSR is on; saves 4.15 MB/frame when off). */
@@ -304,6 +348,9 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_DIFF_OUT, emit_reactive ? reblur_reactive : NULL);
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_SPEC_OUT, NULL);
 
+	/* Acquire aliased atrous_var[0] (UNDEFINED -> GENERAL) before Pass 1 writes it. */
+	pt_transient_pool_acquire(frame, PT_TRANSIENT_ATROUS_VAR_0);
+
 	if (!xgpu_vulkan_lt2_dispatch(frame, temporal_key, groups,
 		&own, sizeof(own), written_p1, emit_reactive ? 7 : 6))
 	{
@@ -332,6 +379,21 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	in_idx = 1;
 	var_in_idx = 0;
 	decal_light = NULL;
+
+	/* Acquire all A-Trous-only aliased scratch images in one batched barrier before Pass 0 writes them.
+	   Pass 1 has already finished consuming earlier-phase aliased images (wf_prim_rad / wf_indirect_half). */
+	{
+		static const uint32_t atrous_acquire_ids[5] = {
+			PT_TRANSIENT_ATROUS_DIFF_0,
+			PT_TRANSIENT_ATROUS_SPEC_0,
+			PT_TRANSIENT_ATROUS_VAR_1,
+			PT_TRANSIENT_ATROUS_DIFF_1,
+			PT_TRANSIENT_ATROUS_SPEC_1
+		};
+		uint32_t acquire_n = (pass_count >= 3) ? 5u : 3u;
+
+		pt_transient_pool_acquire_many(frame, atrous_acquire_ids, acquire_n);
+	}
 
 	for (i = 0; i < pass_count; ++i)
 	{

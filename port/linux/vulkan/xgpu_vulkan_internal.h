@@ -232,6 +232,13 @@ struct allocation
 	/* a dedicated allocation (block NULL): its memory is its own */
 };
 
+struct xgpu_vulkan_alias_heap
+{
+	VkDeviceMemory memory;
+	uint64_t size;
+	uint32_t memory_type_index;
+};
+
 /* ---------- resources */
 
 struct xgpu_vulkan_image
@@ -290,6 +297,9 @@ struct xgpu_vulkan_image
 	uint8_t pass_slot, clears[2], discarded[2], transient;
 	/* made with VK_IMAGE_USAGE_STORAGE_BIT (xgpu_vulkan_image_storage) */
 	uint8_t storage;
+	/* bound to a shared xgpu_vulkan_alias_heap with VK_IMAGE_CREATE_ALIAS_BIT:
+	xgpu_vulkan_image_destroy destroys VkImage + views without freeing heap memory */
+	uint8_t aliased;
 };
 
 struct xgpu_vulkan_buffer

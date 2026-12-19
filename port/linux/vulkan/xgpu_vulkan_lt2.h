@@ -333,6 +333,12 @@ recorded; no kept set names it after) */
 void xgpu_vulkan_lt2_buffer_free(struct xgpu_vulkan_buffer *buffer);
 /* a lane's image let go of, as a buffer is */
 void xgpu_vulkan_lt2_image_free(struct xgpu_vulkan_image *image);
+/* Vulkan-spec-compliant aliasing acquire barrier(s) (UNDEFINED -> GENERAL) inside
+the active LT2 compute command section before a phase's first write to aliased
+transient image(s). No-op if no passed image is aliased. */
+void xgpu_vulkan_lt2_alias_acquire(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_vulkan_image *image);
+void xgpu_vulkan_lt2_alias_acquire_batch(struct xgpu_vulkan_lt2_frame *frame,
+	struct xgpu_vulkan_image *const *images, uint32_t count);
 /* the buffer cleared (its words zero, or value) before the next dispatch */
 /* size bytes of one buffer copied into another at the frame's work (both
 from their starts): FALSE where it could not be */
