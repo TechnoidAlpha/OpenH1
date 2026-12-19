@@ -1475,7 +1475,9 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	pbr_mat_buf = xgpu_vulkan_lt2_materials_pbr_buffer();
 	if (!pbr_mat_buf)
 		pbr_mat_buf = prim.blank_pbr_mat_buf;
-	spec_img = params->specular ? params->specular : prim.dummy_spec;
+	/* None of the primary/VisBuf shaders declare or write binding 5 (out_specular);
+	 * bind dummy_spec as a read-only placeholder and keep params->specular out of written_imgs. */
+	spec_img = prim.dummy_spec;
 
 	ring_slot = prim.ring_slot++ & (PRIM_RING_SLOTS - 1u);
 	heavy_tile_offset = (VkDeviceSize)ring_slot * prim.heavy_tile_slot_bytes;
@@ -1555,11 +1557,11 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	writes[14].pBufferInfo = &buf_info[5];
 	prim.vkUpdateDescriptorSets(prim.device, 15, writes, 0, NULL);
 
-	read_imgs[0] = params->inputs;
-	read_imgs[1] = params->depth;
-	read_count = 2u;
-	if (!params->specular)
-		read_imgs[read_count++] = prim.dummy_spec;
+	read_count = 0u;
+	if (mode == 1)
+		read_imgs[read_count++] = params->inputs;
+	read_imgs[read_count++] = params->depth;
+	read_imgs[read_count++] = prim.dummy_spec;
 
 	written_imgs[0] = params->inputs;
 	written_imgs[1] = params->guides;
@@ -1568,8 +1570,6 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	written_imgs[4] = params->depth;
 	written_imgs[5] = visbuf;
 	written_count = 6u;
-	if (params->specular)
-		written_imgs[written_count++] = params->specular;
 
 	xgpu_vulkan_outside_kernel(mode == 2 ? "lt2_visbuf_cull" : "lt2_pt_primary_trace");
 	cmd = xgpu_vulkan_outside_begin(read_imgs, read_count, written_imgs, written_count);

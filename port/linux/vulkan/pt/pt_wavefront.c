@@ -21,11 +21,46 @@ Live Wavefront Path Tracing Top-Level Orchestrator:
 #include "pt_transient_pool.h"
 #include "xgpu_vulkan_dlss.h"
 #include "xgpu_vulkan_lt.h"
+#include "xgpu_vulkan_rt.h"
 #include "host.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifndef WF_READ_FLAG_SER_INLINE_RAYGEN
+#define WF_READ_FLAG_SER_INLINE_RAYGEN 2048
+#endif
+#ifndef WF_READ_FLAG_SER_GLASS_CULL
+#define WF_READ_FLAG_SER_GLASS_CULL    4096
+#endif
+
+static int pt_wf_ser_inline_raygen_enabled(void)
+{
+	static unsigned seen;
+	static int cached = 1;
+
+	if (xgpu_vulkan_lt2_settings_fresh(&seen))
+	{
+		const char *v = getenv("HALO_PT_SER_INLINE_RAYGEN");
+		cached = (!v || !*v || atoi(v) != 0) ? 1 : 0;
+	}
+	return cached;
+}
+
+static int pt_wf_ser_glass_cull_enabled(void)
+{
+	static unsigned seen;
+	static int cached = 0;
+
+	if (xgpu_vulkan_lt2_settings_fresh(&seen))
+	{
+		const char *v = getenv("HALO_PT_SER_GLASS_CULL");
+		cached = (v && *v && atoi(v) != 0) ? 1 : 0;
+	}
+	return cached;
+}
 
 static float pt_view_half_to_float(uint16_t h)
 {
@@ -321,7 +356,7 @@ static int pt_wf_dispatch_bounce_stripe(struct xgpu_vulkan_lt2_frame *frame,
 		return 0;
 	if (!pt_wf_di_dispatch_stripe(frame, di, raygen_groups, wf))
 		return 0;
-	if (di->split_bounce)
+	if (di->split_bounce && (wf->read[3] & WF_READ_FLAG_SER_INLINE_RAYGEN) == 0)
 	{
 		char bounce_key[64];
 		uint32_t bounce_groups[3];
@@ -364,6 +399,20 @@ static int pt_wf_dispatch_bounce_stripe(struct xgpu_vulkan_lt2_frame *frame,
 	{
 		struct pt_wf_args wf_ser = *wf;
 
+		/* Wave 49B: 1-workgroup exact GPU Glass AABB scanner into WF_BUF_COUNTS[16..58]
+		 * (unused in SER because ray_sort is off). Reads immutable HitTable and writes
+		 * strictly disjoint words from di_vis, so nobarrier overlaps cleanly with di_vis. */
+		if ((wf_ser.read[3] & WF_READ_FLAG_SER_GLASS_CULL) != 0)
+		{
+			uint32_t glass_groups[3] = { 1u, 1u, 1u };
+			int writes_glass[1] = { LT2_WRITES_BUFFER(PT_WF_SLOT_COUNTS) };
+			struct pt_wf_args wf_glass = *wf;
+
+			wf_glass.wf[0] = xgpu_vulkan_rt_built_instance_count();
+			if (!xgpu_vulkan_lt2_dispatch_nobarrier(frame, "lt2_pt_wf_compose_rr.comp@20",
+				glass_groups, &wf_glass, sizeof(wf_glass), writes_glass, 1))
+				wf_ser.read[3] &= ~WF_READ_FLAG_SER_GLASS_CULL;
+		}
 		if (lt2_pt.ser_bounce2_on)
 			wf_ser.seed[3] |= SER_OWN_FLAG_BOUNCE2;
 		if (lt2_pt.spec_multibounce_on)
@@ -547,6 +596,18 @@ static int pt_wf_dispatch_resolve(struct xgpu_vulkan_lt2_frame *frame, const str
 				wf->seed[3] |= PT_FLAG_DECAL_LIGHT;
 			}
 		}
+		if (di->use_fused_resolve && !di->use_restir_gi && !di->use_restir_spec)
+		{
+			uint32_t crr_spec =
+				(di->use_checker_di ? 1u : 0u) |
+				(lt2_state.light_read.reads[7] ? 2u : 0u) |
+				((lt2_state.volume || xgpu_vulkan_lt2_pt_volume_drawn()) ? 4u : 0u) |
+				(((wf->read[3] & WF_READ_FLAG_SER_INLINE_RAYGEN) != 0) ? 8u : 0u) |
+				((fuse_compose && xgpu_vulkan_lt2_decal_light()) ? 16u : 0u);
+
+			snprintf(resolve_rr_key, sizeof(resolve_rr_key), "lt2_pt_wf_compose_rr.comp@%x", crr_spec);
+			resolve_kernel = resolve_rr_key;
+		}
 		if (di->use_fused_resolve)
 			wf->wf[3] = lt2_pt.spec_max_m;
 		if (fuse_compose && di->fuse_rr_guides && lt2_pt.rr_pre_transp)
@@ -716,13 +777,24 @@ int pt_wf_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], i
 		}
 	}
 	di.use_half_mat = use_half_resolve && di.use_fused_decoupled_di && pt_wf_half_mat_ready();
-	wf.read[2] = layout.use_secondary ? lt2_pt.secondary_candidates : 4;
-	wf.read[3] = (!layout.use_secondary ? 0 : layout.sec_budget ? 4 :
-		((layout.sec_history ? 2 : 0) | (lt2_pt.secondary_mode == PT_SECONDARY_GUIDED))) |
-		(lt2_pt.restir_pt_on ? WF_READ_FLAG_RESTIR_PT : 0) |
-		(di.use_ser_di_unified ? WF_READ_FLAG_SER_DI_UNIFIED : 0) |
-		((lt2_pt.stats_on && !lt2_pt.probe_xy) ? WF_READ_FLAG_PT_STATS : 0) |
-		(di.use_half_mat ? WF_READ_FLAG_HALF_MAT : 0);
+	{
+		int use_ser_inline_raygen = layout.use_ser && rr && use_fused_resolve &&
+			!use_restir_gi && !use_restir_spec && !use_checker_di && !use_quad_di && !half_res_buf &&
+			!layout.use_ray_sort && !di.use_ser_di_unified && di.split_bounce &&
+			!lt2_pt.probe_xy && lt2_pt.samples == 0 && pt_wf_ser_inline_raygen_enabled();
+		int use_ser_glass_cull = layout.use_ser && !layout.use_ray_sort &&
+			xgpu_vulkan_rt_glass_trans_count() > 0u && pt_wf_ser_glass_cull_enabled();
+
+		wf.read[2] = layout.use_secondary ? lt2_pt.secondary_candidates : 4;
+		wf.read[3] = (!layout.use_secondary ? 0 : layout.sec_budget ? 4 :
+			((layout.sec_history ? 2 : 0) | (lt2_pt.secondary_mode == PT_SECONDARY_GUIDED))) |
+			(lt2_pt.restir_pt_on ? WF_READ_FLAG_RESTIR_PT : 0) |
+			(di.use_ser_di_unified ? WF_READ_FLAG_SER_DI_UNIFIED : 0) |
+			((lt2_pt.stats_on && !lt2_pt.probe_xy) ? WF_READ_FLAG_PT_STATS : 0) |
+			(di.use_half_mat ? WF_READ_FLAG_HALF_MAT : 0) |
+			(use_ser_inline_raygen ? WF_READ_FLAG_SER_INLINE_RAYGEN : 0) |
+			(use_ser_glass_cull ? WF_READ_FLAG_SER_GLASS_CULL : 0);
+	}
 
 	pt_wf_di_init_writes(&di);
 

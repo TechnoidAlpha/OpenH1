@@ -11,20 +11,33 @@
 //   - Mode 0 (fallback mips 1..4): 4-tap hardware-bilinear box downsample.
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_vote : require
 #define LT2_OWN ivec4 src_rect; ivec4 dst_size; uvec4 params;
 #include "lt2_common.glsl"
 #include "pt_display.glsl"
 
 layout(local_size_x = 16, local_size_y = 16) in;
 
-#define LT2_BLOOM_BASE (LT2_IMAGE_OWN_EFFECTS + 1)
+// Specialization constant (constant_id = 0):
+//   0 = generic runtime params (mode 0/1/2, linear or gamma, dynamic slots)
+//   1 = SPD linear HDR from LT2_IMAGE_OWN_EFFECTS + 1 -> LT2_IMAGE_OWN_EFFECTS + 2
+//   2 = SPD linear HDR from LT2_IMAGE_OWN_EFFECTS + 7 (RR) -> LT2_IMAGE_OWN_EFFECTS + 2
+layout(constant_id = 0) const uint BLOOM_SPEC_FLAGS = 0u;
+#define BLOOM_SPEC_SPD_LINEAR    1u
+#define BLOOM_SPEC_SPD_LINEAR_RR 2u
 
-// fp16-packed LDS halves shared-memory footprint (2,720 B vs 4,080-5,440 B) for higher
+#define LT2_BLOOM_SRC_TARGET (LT2_IMAGE_OWN_EFFECTS + 1u)
+#define LT2_BLOOM_SRC_RR     (LT2_IMAGE_OWN_EFFECTS + 7u)
+#define LT2_BLOOM_DST_BASE   (LT2_IMAGE_OWN_EFFECTS + 2u)
+
+// fp16-packed LDS halves shared-memory footprint (2,784 B vs 4,080-5,440 B) for higher
 // CU occupancy while exceeding R11G11B10F target mantissa precision.
 shared uvec2 s_m0[16][16];
 shared uvec2 s_m1[8][8];
 shared uvec2 s_m2[4][4];
 shared uvec2 s_m3[2][2];
+shared uint  s_sg_any[16];
 
 uvec2 bloom_pack(vec3 c)
 {
@@ -50,33 +63,22 @@ float bloom_luma(vec3 c)
 //   (Forerunner light strips, Covenant consoles, glowing lamps).
 // - Values > 0.975 bridge smoothly into unshouldered additive HDR transparents
 //   (plasma explosions, Needler supercombines, headlights), clamped against fireflies.
-vec3 bloom_prefilter(vec3 encoded, bool linear_target)
+vec3 bloom_prefilter_checked(vec3 encoded, bool linear_target)
 {
-    // Wave 62C: Fast early-exit BEFORE pow(2.2) / pt_unshoulder on the ~95% of pixels below
-    // threshold - knee = 0.70 linear (0.70^(1/2.2) = 0.8503 gamma) which identically return 0.
-    float raw_peak = max(encoded.r, max(encoded.g, encoded.b));
-    if (linear_target)
-    {
-        if (!(raw_peak > 0.70))
-            return vec3(0.0);
-    }
-    else
-    {
-        if (!(raw_peak > 0.850))
-            return vec3(0.0);
-    }
     vec3 lin;
     if (linear_target)
     {
-        lin = max(encoded, vec3(0.0));
-        if (any(isnan(lin)) || any(isinf(lin)))
+        if (any(isnan(encoded)) || any(isinf(encoded)))
             return vec3(0.0);
+        lin = max(encoded, vec3(0.0));
         float peak = max(lin.r, max(lin.g, lin.b));
         if (peak > 12.0)
             lin *= 12.0 / peak;
     }
     else
     {
+        if (any(isnan(encoded)) || any(isinf(encoded)))
+            return vec3(0.0);
         lin = pow(max(encoded, vec3(0.0)), vec3(2.2));
         if (any(isnan(lin)) || any(isinf(lin)))
             return vec3(0.0);
@@ -108,21 +110,32 @@ vec3 bloom_prefilter(vec3 encoded, bool linear_target)
     return max(lin * max(contrib, 0.0), vec3(0.0));
 }
 
-vec3 sample_src(uint src_slot, vec2 uv, vec2 uv_min, vec2 uv_max, bool first_mip)
+// Wave 49A: Issue all 4 bilinear fetches IN PARALLEL before any branch so adjacent
+// horizontal pairs share hot L0/L1 cache lines (kills 4x serialized vmcnt(0) stalls
+// and 1.70x DRAM overfetch on Strix Halo) and fast-exit ~95% dark 4x4 blocks in 1 test.
+vec3 bloom_karis4(uint src_slot, vec2 uv, vec2 tap_off, vec2 uv_min, vec2 uv_max, bool linear_target)
 {
-    vec3 c = textureLod(sampler2D(lt2_float[src_slot], lt2_linear),
-        clamp(uv, uv_min, uv_max), 0.0).rgb;
-    if (any(isnan(c)) || any(isinf(c)))
-        return vec3(0.0);
-    return first_mip ? bloom_prefilter(c, (own.params.w & 1u) != 0u) : max(c, vec3(0.0));
-}
+    vec2 u0 = clamp(uv + vec2(-tap_off.x, -tap_off.y), uv_min, uv_max);
+    vec2 u1 = clamp(uv + vec2( tap_off.x, -tap_off.y), uv_min, uv_max);
+    vec2 u2 = clamp(uv + vec2(-tap_off.x,  tap_off.y), uv_min, uv_max);
+    vec2 u3 = clamp(uv + vec2( tap_off.x,  tap_off.y), uv_min, uv_max);
+    vec3 r0 = textureLod(sampler2D(lt2_float[src_slot], lt2_linear), u0, 0.0).rgb;
+    vec3 r1 = textureLod(sampler2D(lt2_float[src_slot], lt2_linear), u1, 0.0).rgb;
+    vec3 r2 = textureLod(sampler2D(lt2_float[src_slot], lt2_linear), u2, 0.0).rgb;
+    vec3 r3 = textureLod(sampler2D(lt2_float[src_slot], lt2_linear), u3, 0.0).rgb;
 
-vec3 bloom_karis4(uint src_slot, vec2 uv, vec2 tap_off, vec2 uv_min, vec2 uv_max)
-{
-    vec3 d0 = sample_src(src_slot, uv + vec2(-tap_off.x, -tap_off.y), uv_min, uv_max, true);
-    vec3 e0 = sample_src(src_slot, uv + vec2( tap_off.x, -tap_off.y), uv_min, uv_max, true);
-    vec3 i0 = sample_src(src_slot, uv + vec2(-tap_off.x,  tap_off.y), uv_min, uv_max, true);
-    vec3 j0 = sample_src(src_slot, uv + vec2( tap_off.x,  tap_off.y), uv_min, uv_max, true);
+    float fast_thr = linear_target ? 0.70 : 0.850;
+    float p0 = max(r0.r, max(r0.g, r0.b));
+    float p1 = max(r1.r, max(r1.g, r1.b));
+    float p2 = max(r2.r, max(r2.g, r2.b));
+    float p3 = max(r3.r, max(r3.g, r3.b));
+    if (!(p0 > fast_thr) && !(p1 > fast_thr) && !(p2 > fast_thr) && !(p3 > fast_thr))
+        return vec3(0.0);
+
+    vec3 d0 = (p0 > fast_thr) ? bloom_prefilter_checked(r0, linear_target) : vec3(0.0);
+    vec3 e0 = (p1 > fast_thr) ? bloom_prefilter_checked(r1, linear_target) : vec3(0.0);
+    vec3 i0 = (p2 > fast_thr) ? bloom_prefilter_checked(r2, linear_target) : vec3(0.0);
+    vec3 j0 = (p3 > fast_thr) ? bloom_prefilter_checked(r3, linear_target) : vec3(0.0);
     vec3 sum4 = d0 + e0 + i0 + j0;
     if (sum4.r + sum4.g + sum4.b > 0.0)
     {
@@ -136,11 +149,32 @@ vec3 bloom_karis4(uint src_slot, vec2 uv, vec2 tap_off, vec2 uv_min, vec2 uv_max
     return vec3(0.0);
 }
 
+vec3 bloom_box4(uint src_slot, vec2 uv, vec2 tap_off, vec2 uv_min, vec2 uv_max)
+{
+    vec2 u0 = clamp(uv + vec2(-tap_off.x, -tap_off.y), uv_min, uv_max);
+    vec2 u1 = clamp(uv + vec2( tap_off.x, -tap_off.y), uv_min, uv_max);
+    vec2 u2 = clamp(uv + vec2(-tap_off.x,  tap_off.y), uv_min, uv_max);
+    vec2 u3 = clamp(uv + vec2( tap_off.x,  tap_off.y), uv_min, uv_max);
+    vec3 r0 = textureLod(sampler2D(lt2_float[src_slot], lt2_linear), u0, 0.0).rgb;
+    vec3 r1 = textureLod(sampler2D(lt2_float[src_slot], lt2_linear), u1, 0.0).rgb;
+    vec3 r2 = textureLod(sampler2D(lt2_float[src_slot], lt2_linear), u2, 0.0).rgb;
+    vec3 r3 = textureLod(sampler2D(lt2_float[src_slot], lt2_linear), u3, 0.0).rgb;
+    vec3 d0 = (any(isnan(r0)) || any(isinf(r0))) ? vec3(0.0) : max(r0, vec3(0.0));
+    vec3 e0 = (any(isnan(r1)) || any(isinf(r1))) ? vec3(0.0) : max(r1, vec3(0.0));
+    vec3 i0 = (any(isnan(r2)) || any(isinf(r2))) ? vec3(0.0) : max(r2, vec3(0.0));
+    vec3 j0 = (any(isnan(r3)) || any(isinf(r3))) ? vec3(0.0) : max(r3, vec3(0.0));
+    return 0.25 * (d0 + e0 + i0 + j0);
+}
+
 void main()
 {
-    uint mode = own.params.x;
-    uint src_slot = own.params.y;
-    uint dst_slot = own.params.z;
+    const bool spec_spd_lin = (BLOOM_SPEC_FLAGS == BLOOM_SPEC_SPD_LINEAR) ||
+        (BLOOM_SPEC_FLAGS == BLOOM_SPEC_SPD_LINEAR_RR);
+    uint mode = spec_spd_lin ? 2u : own.params.x;
+    uint src_slot = (BLOOM_SPEC_FLAGS == BLOOM_SPEC_SPD_LINEAR) ? LT2_BLOOM_SRC_TARGET :
+        ((BLOOM_SPEC_FLAGS == BLOOM_SPEC_SPD_LINEAR_RR) ? LT2_BLOOM_SRC_RR : own.params.y);
+    uint dst_slot = spec_spd_lin ? LT2_BLOOM_DST_BASE : own.params.z;
+    bool linear_target = spec_spd_lin ? true : ((own.params.w & 1u) != 0u);
 
     vec2 tex_size = vec2(max(textureSize(lt2_float[src_slot], 0), ivec2(1)));
     vec2 inv_tex = 1.0 / tex_size;
@@ -152,9 +186,9 @@ void main()
     // +/-0.5 src texel at 2:1 (exact 2x2 block), zero overlap between output pixels.
     vec2 tap_off = (0.25 * (rect_size / vec2(max(own.dst_size.xy, ivec2(1))))) * inv_tex;
 
-    // Wave 51 + 47C: Single-Pass Downsampler (SPD) computes all 5 bloom mips (0..4) in ONE
-    // 16x16 fp16-LDS workgroup dispatch with zero inter-mip VRAM round-trips, zero inter-mip
-    // GPU barriers, unified 4-tap non-overlapping Karis prefilter, and zero OOB VRAM reads.
+    // Wave 51 + 47C + 49A: Single-Pass Downsampler (SPD) computes all 5 bloom mips (0..4) in ONE
+    // 16x16 fp16-LDS workgroup dispatch with parallel 4-tap Karis prefilter, subgroup zero-tile
+    // fast-skip (skips 3 barriers & all LDS reductions on dark 64x64 tiles), and zero OOB reads.
     if (mode == 2u)
     {
         ivec2 dst0 = own.dst_size.xy;
@@ -164,19 +198,57 @@ void main()
         uint max_lx = uint(clamp(dst0.x - 1 - int(gl_WorkGroupID.x * 16u), 0, 15));
         uint max_ly = uint(clamp(dst0.y - 1 - int(gl_WorkGroupID.y * 16u), 0, 15));
 
+        bool nonzero = false;
         if (lx <= max_lx && ly <= max_ly)
         {
             vec2 uv = (rect_min + ((vec2(p0) + 0.5) / vec2(dst0)) * rect_size) * inv_tex;
-            vec3 c0 = bloom_karis4(src_slot, uv, tap_off, uv_min, uv_max);
-            s_m0[ly][lx] = bloom_pack(c0);
+            vec3 c0 = bloom_karis4(src_slot, uv, tap_off, uv_min, uv_max, linear_target);
+            nonzero = (c0.r + c0.g + c0.b) > 0.0;
+            s_m0[ly][lx] = nonzero ? bloom_pack(c0) : uvec2(0u);
             imageStore(lt2_float_out[dst_slot], p0, vec4(c0, 1.0));
         }
+        bool sg_nz = subgroupAny(nonzero);
+        if (subgroupElect() && gl_SubgroupID < 16u)
+            s_sg_any[gl_SubgroupID] = sg_nz ? 1u : 0u;
         barrier();
 
         ivec2 dst1 = (dst0 + 1) >> 1;
         ivec2 dst2 = (dst1 + 1) >> 1;
         ivec2 dst3 = (dst2 + 1) >> 1;
         ivec2 dst4 = (dst3 + 1) >> 1;
+
+        uint wg_nz = 0u;
+        uint n_sg = min(gl_NumSubgroups, 16u);
+        for (uint s = 0u; s < n_sg; ++s)
+            wg_nz |= s_sg_any[s];
+        if (wg_nz == 0u)
+        {
+            if (lx < 8u && ly < 8u)
+            {
+                ivec2 p1 = ivec2(gl_WorkGroupID.xy) * 8 + ivec2(lx, ly);
+                if (p1.x < dst1.x && p1.y < dst1.y)
+                    imageStore(lt2_float_out[dst_slot + 1u], p1, vec4(0.0, 0.0, 0.0, 1.0));
+                if (lx < 4u && ly < 4u)
+                {
+                    ivec2 p2 = ivec2(gl_WorkGroupID.xy) * 4 + ivec2(lx, ly);
+                    if (p2.x < dst2.x && p2.y < dst2.y)
+                        imageStore(lt2_float_out[dst_slot + 2u], p2, vec4(0.0, 0.0, 0.0, 1.0));
+                    if (lx < 2u && ly < 2u)
+                    {
+                        ivec2 p3 = ivec2(gl_WorkGroupID.xy) * 2 + ivec2(lx, ly);
+                        if (p3.x < dst3.x && p3.y < dst3.y)
+                            imageStore(lt2_float_out[dst_slot + 3u], p3, vec4(0.0, 0.0, 0.0, 1.0));
+                        if (lx == 0u && ly == 0u)
+                        {
+                            ivec2 p4 = ivec2(gl_WorkGroupID.xy);
+                            if (p4.x < dst4.x && p4.y < dst4.y)
+                                imageStore(lt2_float_out[dst_slot + 4u], p4, vec4(0.0, 0.0, 0.0, 1.0));
+                        }
+                    }
+                }
+            }
+            return;
+        }
 
         if (lx < 8u && ly < 8u)
         {
@@ -236,20 +308,9 @@ void main()
 
     vec2 uv = (rect_min + ((vec2(dst_px) + 0.5) / vec2(own.dst_size.xy)) * rect_size) * inv_tex;
     bool first_mip = (mode != 0u);
-    vec3 out_col;
-    if (first_mip)
-    {
-        out_col = bloom_karis4(src_slot, uv, tap_off, uv_min, uv_max);
-    }
-    else
-    {
-        // Fallback 4-tap non-overlapping bilinear box filter for mips 1..4 (3.25x fewer taps than 13-tap).
-        vec3 d0 = sample_src(src_slot, uv + vec2(-tap_off.x, -tap_off.y), uv_min, uv_max, false);
-        vec3 e0 = sample_src(src_slot, uv + vec2( tap_off.x, -tap_off.y), uv_min, uv_max, false);
-        vec3 i0 = sample_src(src_slot, uv + vec2(-tap_off.x,  tap_off.y), uv_min, uv_max, false);
-        vec3 j0 = sample_src(src_slot, uv + vec2( tap_off.x,  tap_off.y), uv_min, uv_max, false);
-        out_col = 0.25 * (d0 + e0 + i0 + j0);
-    }
+    vec3 out_col = first_mip
+        ? bloom_karis4(src_slot, uv, tap_off, uv_min, uv_max, linear_target)
+        : bloom_box4(src_slot, uv, tap_off, uv_min, uv_max);
 
     imageStore(lt2_float_out[dst_slot], dst_px, vec4(max(out_col, vec3(0.0)), 1.0));
 }

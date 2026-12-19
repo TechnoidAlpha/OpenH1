@@ -32,27 +32,26 @@ void main()
     bool clear_fold = (meta & (1u << 28u)) != 0u;
     bool first_person = (meta & (1u << 29u)) != 0u;
 
-    uint spec_dir_pk = spec_need ? lt2_buffers[WF_BUF_RAYS].words[base + 4u] : 0u;
-    float spec_tmax = spec_need ? uintBitsToFloat(lt2_buffers[WF_BUF_RAYS].words[base + 5u]) : 0.0;
-    uint gi_dir_pk = gi_need ? lt2_buffers[WF_BUF_RAYS].words[base + 6u] : 0u;
-    float gi_tmax = gi_need ? uintBitsToFloat(lt2_buffers[WF_BUF_RAYS].words[base + 7u]) : 0.0;
+    uint r0_dir_pk = lt2_buffers[WF_BUF_RAYS].words[base + 4u];
+    float r0_tmax = uintBitsToFloat(lt2_buffers[WF_BUF_RAYS].words[base + 5u]);
+    bool dual_ray = spec_need && gi_need;
+    uint r1_dir_pk = dual_ray ? lt2_buffers[WF_BUF_RAYS].words[base + 6u] : 0u;
+    float r1_tmax = dual_ray ? uintBitsToFloat(lt2_buffers[WF_BUF_RAYS].words[base + 7u]) : 0.0;
 
     wf_ray_mask = wf_path_mask_fp(first_person);
 
     bool spec_ok = true;
     bool gi_ok = true;
+    uint n_rays = dual_ray ? 2u : 1u;
 #ifdef LT_RQ_PROCEED_FIRST
     [[dont_unroll]]
 #endif
-    for (int vk = 0; vk < 2; ++vk)
+    for (uint vk = 0u; vk < n_rays; ++vk)
     {
-        bool do_vis = (vk == 0) ? spec_need : gi_need;
-        if (!do_vis)
-            continue;
-        vec3 rdir = lt2_unfold(unpackSnorm2x16((vk == 0) ? spec_dir_pk : gi_dir_pk));
-        float rtmax = (vk == 0) ? spec_tmax : gi_tmax;
+        vec3 rdir = lt2_unfold(unpackSnorm2x16((vk == 0u) ? r0_dir_pk : r1_dir_pk));
+        float rtmax = (vk == 0u) ? r0_tmax : r1_tmax;
         bool ok = wf_visible_binary(origin, rdir, rtmax);
-        if (vk == 0)
+        if (vk == 0u && spec_need)
             spec_ok = ok;
         else
             gi_ok = ok;

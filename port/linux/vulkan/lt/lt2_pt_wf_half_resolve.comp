@@ -748,14 +748,14 @@ void main()
                 bool know_both_rays = spec_eligible && gi_eligible && !spec_zero_draw && ray_count >= 2u;
                 bool know_diff_only = (!spec_eligible && (rough_fold || !has_mat)) ||
                                       (spec_eligible && spec_zero_draw);
-                bool need_res_read = (ray_count > 0u) && !know_both_rays && !know_diff_only;
                 bool want_any_hist = ((spec_eligible && (own.seed.w & WF_FLAG_SPEC_HISTORY) != 0u) ||
                                       (gi_eligible && (own.seed.w & WF_FLAG_GI_HISTORY) != 0u)) &&
                                      (pass.size.w == 0);
                 have_prefetched_prev = cam_still_global && (surf0.w == 0u) && want_any_hist;
 
-                // ---------- Burst 1: Launch compact HALF_MAT (4.15 MB RG32UI, 8x smaller than 33.2 MB PT_MAT),
-                // scattered WF_BUF_RESULTS[first_ray], and stationary WF_IMG_HALF_SURF_PREV[half_px] TOGETHER!
+                // ---------- Burst 1: Launch compact HALF_MAT (4.15 MB RG32UI, 8x smaller than 33.2 MB PT_MAT)
+                // and stationary WF_IMG_HALF_SURF_PREV[half_px] TOGETHER! Scattered WF_BUF_RESULTS reads
+                // are eliminated on ~99.6% of 1-spp glossy/diffuse anchors via exact analytical lobe recovery.
                 uvec4 mat = uvec4(0u);
                 if (has_mat)
                 {
@@ -764,8 +764,6 @@ void main()
                     else
                         mat = lt2_fetch_uint(WF_IMG_PT_MAT, pixel);
                 }
-                uint res_w0 = (need_res_read && first_ray < stride)
-                    ? lt2_buffers[WF_BUF_RESULTS].words[stride + first_ray] : 0u;
                 if (have_prefetched_prev)
                     prefetched_prev_surf = lt2_fetch_uint(WF_IMG_HALF_SURF_PREV, half_px);
 
@@ -830,35 +828,56 @@ void main()
                 {
                     bool traced_glossy = false;
                     bool traced_diffuse = false;
+                    bool resolved_lobe = false;
                     if (know_both_rays)
                     {
                         traced_glossy = true;
                         traced_diffuse = true;
+                        resolved_lobe = true;
                     }
                     else if (know_diff_only || (!spec_eligible && !has_fresnel))
                     {
                         traced_diffuse = true;
+                        resolved_lobe = true;
                     }
-                    else if (first_ray < stride)
+                    else if (samples == 1u && ray_count == 1u && spec_eligible && gi_eligible &&
+                             !spec_zero_draw && ((own.seed.w & WF_FLAG_RR) == 0u))
                     {
-                        if ((res_w0 & 0x80000000u) != 0u)
-                            traced_glossy = true;
-                        else
-                            traced_diffuse = true;
-                        if (ray_count > 1u && !((!spec_eligible || traced_glossy) && (!gi_eligible || traced_diffuse)))
+                        // Wave 49C: Exact analytical recovery of bounce_raygen's 1-spp lobe draw
+                        // (pt_di_core.glsl:644-649): eliminates ~99.6% of scattered WF_BUF_RESULTS
+                        // DRAM reads using L0-hot 32 KB blue noise + already-loaded HALF_MAT f0/f90.
+                        float nv_c = dot(v_n, v_v);
+                        if (nv_c > 0.0 && dot(v_n, v_face) > 0.0)
                         {
-                            for (uint k = 1u; k < ray_count; ++k)
+                            vec3 f0_c = half_unpack_fresnel(mat_yz.x, use_half_mat);
+                            vec3 f90_c = half_unpack_fresnel(mat_yz.y, use_half_mat);
+                            vec3 spec_env = wf_spec_env_albedo(f0_c, f90_c, wf_surf_roughness(surf0), nv_c);
+                            float e_spec = max(wf_luminance(spec_env), 0.35 * max(spec_env.r, max(spec_env.g, spec_env.b)));
+                            float e_diff = wf_luminance(max(vec3(1.0) - spec_env, vec3(0.0)));
+                            float base_chance = clamp(e_spec / max(e_spec + e_diff, 1.0e-5), 0.15, 0.85);
+                            float lobe = wf_lobe_sample(pixel);
+                            float eps = (quad_di || checker) ? 0.002 : 0.02;
+                            if (abs(lobe - base_chance) > eps)
                             {
-                                uint idx = first_ray + k;
-                                if (idx >= stride)
-                                    break;
-                                if ((lt2_buffers[WF_BUF_RESULTS].words[stride + idx] & 0x80000000u) != 0u)
-                                    traced_glossy = true;
-                                else
-                                    traced_diffuse = true;
-                                if ((!spec_eligible || traced_glossy) && (!gi_eligible || traced_diffuse))
-                                    break;
+                                traced_glossy = (lobe < base_chance);
+                                traced_diffuse = !traced_glossy;
+                                resolved_lobe = true;
                             }
+                        }
+                    }
+                    if (!resolved_lobe && first_ray < stride)
+                    {
+                        for (uint k = 0u; k < ray_count; ++k)
+                        {
+                            uint idx = first_ray + k;
+                            if (idx >= stride)
+                                break;
+                            if ((lt2_buffers[WF_BUF_RESULTS].words[stride + idx] & 0x80000000u) != 0u)
+                                traced_glossy = true;
+                            else
+                                traced_diffuse = true;
+                            if ((!spec_eligible || traced_glossy) && (!gi_eligible || traced_diffuse))
+                                break;
                         }
                     }
                     pflags |= (traced_glossy ? PF_TRACED_GLOSSY : 0u) | (traced_diffuse ? PF_TRACED_DIFFUSE : 0u);
@@ -1439,11 +1458,20 @@ void main()
                 spec_pos_packed = wf_temporal_pos(packed_spec, true, s_carried);
                 spec_meta = spec_pos_packed.w;
 #if WF_DIRECTIONAL
-                bool overlap = s_has_prev && ((s_M0 == 0u || planar_s) || half_spec_overlap(v_v, v_n, v_rough, svp_n, svp_v, svp_rough));
-                vec3 local = wf_directional_mean(local_fresh, s_M0, wf_unpack_rgb9e5(local_previous),
-                    overlap ? s_prev_M : 0u);
-                local_packed = wf_pack_rgb9e5(local);
-                spec_rad_packed = uvec2(wf_pack_weighted_radiance(vec3(c_L), c_W), local_packed);
+                if (s_M0 == 0u)
+                {
+                    local_packed = s_has_prev ? local_previous : 0u;
+                }
+                else
+                {
+                    bool overlap = s_has_prev && (planar_s || half_spec_overlap(v_v, v_n, v_rough, svp_n, svp_v, svp_rough));
+                    vec3 local = wf_directional_mean(local_fresh, s_M0, wf_unpack_rgb9e5(local_previous),
+                        overlap ? s_prev_M : 0u);
+                    local_packed = wf_pack_rgb9e5(local);
+                }
+                uint spec_rad_x = (s_M0 == 0u && s_carried && c_W > 0.0 && c_W == s_prev_W)
+                    ? sp_prev_rad_raw.x : wf_pack_weighted_radiance(vec3(c_L), c_W);
+                spec_rad_packed = uvec2(spec_rad_x, local_packed);
 #else
                 spec_rad_packed = wf_res_pack_rad(vec3(c_L), c_W).xy;
 #endif
@@ -1711,7 +1739,8 @@ void main()
             // Pack sp_out & spec_fallback_sp immediately so zero specular vec3s stay live across Pass 2.
             vec3 spec_local = vec3(0.0);
 #if WF_DIRECTIONAL
-            spec_local = wf_unpack_rgb9e5(local_packed);
+            if (local_packed != 0u)
+                spec_local = wf_unpack_rgb9e5(local_packed);
 #endif
             float spec_cap = playable ? mix(5.0, 3.0, smoothstep(0.10, 0.30, v_rough)) : 0.0;
             vec3 spec_vis = spec_rad + spec_local;
@@ -1942,7 +1971,29 @@ void main()
                 }
 
                 c_W = wf_temporal_weight(c_W, c_p_hat, playable ? 12.0 : 0.0);
-                uvec4 packed_gi = wf_gi_pack(v_p, c_W > 0.0 ? c_pos : vec4(0.0), vec3(c_ns), c_M, true, vec3(c_L), c_W);
+                uvec4 packed_gi;
+                if (M0 == 0u && carried && c_W > 0.0 && c_W == prev_W && c_pos.w != 0.0)
+                {
+                    uint g_kind = (c_pos.w > 0.0) ? WF_RES_KIND_SURFACE : WF_RES_KIND_SKY;
+                    vec3 g_rel = (g_kind == WF_RES_KIND_SURFACE) ? (c_pos.xyz - v_p) : c_pos.xyz;
+                    uint g_xy = 0u, g_z0 = 0u, g_rw = 0u;
+                    if (any(isnan(g_rel)) || any(isinf(g_rel)))
+                        g_kind = WF_RES_KIND_NONE;
+                    else
+                    {
+                        g_rel = clamp(g_rel, vec3(-65504.0), vec3(65504.0));
+                        g_xy = packHalf2x16(g_rel.xy);
+                        g_z0 = packHalf2x16(vec2(g_rel.z, 0.0)) & 0xFFFFu;
+                        g_rw = gi_prev_raw.z;
+                    }
+                    uint g_meta = g_kind | WF_RES_ELIGIBLE_BIT | (min(c_M, 31u) << 3u) |
+                        (wf_pack_bump16(vec3(c_ns)) << 16u);
+                    packed_gi = uvec4(g_xy, g_z0, g_rw, g_meta);
+                }
+                else
+                {
+                    packed_gi = wf_gi_pack(v_p, c_W > 0.0 ? c_pos : vec4(0.0), vec3(c_ns), c_M, true, vec3(c_L), c_W);
+                }
                 packed_gi.w |= wf_gi_confidence(prev_meta, M0 != 0u, previous_energy, c_W * c_p_hat);
                 gi_pos_packed = wf_temporal_pos(packed_gi, false, carried);
                 gi_meta = gi_pos_packed.w;
@@ -2242,14 +2293,20 @@ void main()
                     lt2_buffers[WF_BUF_RAYS].words[base + 1u] = floatBitsToUint(vis_origin.y);
                     lt2_buffers[WF_BUF_RAYS].words[base + 2u] = floatBitsToUint(vis_origin.z);
                     lt2_buffers[WF_BUF_RAYS].words[base + 3u] = meta;
-                    lt2_buffers[WF_BUF_RAYS].words[base + 4u] = spec_need_vis ? spec_dir_pk : 0u;
-                    lt2_buffers[WF_BUF_RAYS].words[base + 5u] = spec_need_vis ? floatBitsToUint(spec_t_max) : 0u;
-                    // Pack spec_fallback_sp into unused gi_dir_pk slot on spec-only jobs (eliminates WF_BUF_HITS
-                    // writes on ~95% of vis jobs; dual-ray jobs store only 1 word in WF_BUF_HITS[slot]).
-                    lt2_buffers[WF_BUF_RAYS].words[base + 6u] = gi_need_vis ? gi_dir_pk : spec_fallback_sp;
-                    lt2_buffers[WF_BUF_RAYS].words[base + 7u] = gi_need_vis ? floatBitsToUint(gi_t_max) : 0u;
-                    if (spec_need_vis && gi_need_vis)
-                        lt2_buffers[WF_BUF_HITS].words[slot] = spec_fallback_sp;
+                    // Wave 49C: Unify primary visibility ray into words[4..5] (spec if spec_need_vis,
+                    // else gi) so half_vis traces 100% of single-ray waves in 1 coalesced RT pass
+                    // and GI-only jobs skip writing words[6..7] completely.
+                    lt2_buffers[WF_BUF_RAYS].words[base + 4u] = spec_need_vis ? spec_dir_pk : gi_dir_pk;
+                    lt2_buffers[WF_BUF_RAYS].words[base + 5u] = spec_need_vis ? floatBitsToUint(spec_t_max) : floatBitsToUint(gi_t_max);
+                    if (spec_need_vis)
+                    {
+                        lt2_buffers[WF_BUF_RAYS].words[base + 6u] = gi_need_vis ? gi_dir_pk : spec_fallback_sp;
+                        if (gi_need_vis)
+                        {
+                            lt2_buffers[WF_BUF_RAYS].words[base + 7u] = floatBitsToUint(gi_t_max);
+                            lt2_buffers[WF_BUF_HITS].words[slot] = spec_fallback_sp;
+                        }
+                    }
                 }
             }
         }

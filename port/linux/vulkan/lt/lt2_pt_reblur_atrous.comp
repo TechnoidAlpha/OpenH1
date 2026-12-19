@@ -28,7 +28,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_vote : require
-#define LT2_OWN uvec4 seed; ivec4 full_corners;
+#define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 band;
 #include "lt2_common.glsl"
 #include "pt_slots.h"
 #include "fog.glsl"
@@ -191,8 +191,11 @@ float reblur_log_lum_w(float y_p, float y_q, float y_q_thr, float rel_lo, float 
 
 void main()
 {
-    ivec2 p;
-    bool valid = lt2_pixel(p);
+    int band_y0 = own.band.x;
+    int band_y1 = own.band.y;
+    ivec2 p = ivec2(int(gl_GlobalInvocationID.x) + pass.rectangle.x,
+        int(gl_GlobalInvocationID.y) + band_y0);
+    bool valid = p.x < pass.rectangle.z && p.y < band_y1;
     // Wide passes have no LDS/barrier so out-of-bounds threads exit immediately.
     if (!SPEC_STEP1_LDS && !valid)
         return;

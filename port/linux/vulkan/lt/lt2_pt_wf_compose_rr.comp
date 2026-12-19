@@ -16,6 +16,7 @@
 #define WF_HAVE_FP16 1
 #define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
 #include "lt2_common.glsl"
+#include "scene_records.glsl"
 #include "lt2_material.glsl"
 #include "lt2_pt_reproject.glsl"
 #include "fog.glsl"
@@ -25,12 +26,296 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
-#define COMPOSE_RR_GRASS_OWNER 0xFFFEu
+// Specialization constant bitmask (xgpu_vulkan_lt2.c "@<hex>"):
+//   bit 0 (1):  CHECKER_DI   - compile 8x8 LDS tile & 2x1 checkerboard bilateral reconstruction
+//   bit 1 (2):  COMPOSE_AIR  - compile bilateral volumetric air upsample & sky beams
+//   bit 2 (4):  VOL_GRID     - compile fog volume grid & PT floor-fog volume reads
+//   bit 3 (8):  DIRECT_SER   - compile zero-PIXEL_MAP direct WF_BUF_RESULTS read (inline SER)
+//   bit 4 (16): DECAL_LIGHT  - compile PT_IMG_DECAL_LIGHT decal/wetness path
+//   exact 32u (@20): GLASS_BOUNDS - dedicated 1-workgroup GPU Glass AABB scanner into WF_BUF_COUNTS[16..58]
+layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0xFFFFFFFFu;
+#define SPEC_CHECKER_DI   ((LT2_SPEC_FLAGS & 1u) != 0u)
+#define SPEC_COMPOSE_AIR  ((LT2_SPEC_FLAGS & 2u) != 0u)
+#define SPEC_VOL_GRID     ((LT2_SPEC_FLAGS & 4u) != 0u)
+#define SPEC_DIRECT_SER   ((LT2_SPEC_FLAGS & 8u) != 0u)
+#define SPEC_DECAL_LIGHT  ((LT2_SPEC_FLAGS & 16u) != 0u)
+#define SPEC_GLASS_BOUNDS (LT2_SPEC_FLAGS == 32u)
+const bool SPEC_DIRECT_SER_ALWAYS = (LT2_SPEC_FLAGS & 0x80000008u) == 8u;
 
-// 8x8 tile LDS used strictly when WF_FLAG_CHECKER_DI is active (dispatch-uniform branch).
+#define COMPOSE_RR_GRASS_OWNER         0xFFFEu
+#define WF_READ_FLAG_SER_INLINE_RAYGEN 2048
+#define SER_RES_FLAG_HAS_RAY           0x00010000u
+#define SER_RES_FLAG_ROUGH_FOLD        0x00020000u
+#define SER_RES_FLAG_TWO_SAMPLES       0x00040000u
+#define SER_GLASS_AABB_BASE            16u
+#define SER_GLASS_AABB_MAGIC           0x474C4153u
+#define RT_GLASS_MESH_FIRST            4048u
+#define RT_GLASS_MESH_END              4080u
+
+// 8x8 tile LDS used strictly when SPEC_CHECKER_DI is active (stripped when specialized to 0).
 shared uvec4 s_surf[64];
 shared f16vec4 s_bd_hd[64];
 shared f16vec4 s_bs_tr[64];
+
+// 1-workgroup LDS used strictly when SPEC_GLASS_BOUNDS (@20) is active (stripped from compose).
+shared uint s_glass_inst[64];
+shared uint s_glass_count;
+shared uint s_glass_overflow;
+shared vec4 s_glass_red_min[64];
+shared vec4 s_glass_red_max[64];
+
+void compose_glass_reduce_box(uint lid, vec3 lo, vec3 hi, out vec3 out_lo, out vec3 out_hi)
+{
+    s_glass_red_min[lid] = vec4(lo, 0.0);
+    s_glass_red_max[lid] = vec4(hi, 0.0);
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u)
+    {
+        if (lid < s)
+        {
+            s_glass_red_min[lid].xyz = min(s_glass_red_min[lid].xyz, s_glass_red_min[lid + s].xyz);
+            s_glass_red_max[lid].xyz = max(s_glass_red_max[lid].xyz, s_glass_red_max[lid + s].xyz);
+        }
+        barrier();
+    }
+    out_lo = s_glass_red_min[0].xyz;
+    out_hi = s_glass_red_max[0].xyz;
+}
+
+// 1-workgroup (64-thread) exact GPU world-space Glass AABB scanner (lt2_pt_wf_compose_rr.comp@20).
+// Scans all active non-skinned LT2_PATH_MASK_GLASS transparent triangles in HitTable and writes:
+//   - global AABB (words[23..28])
+//   - camera-local [-32, +32]^3 AABB (words[29..34])
+//   - 4 XY quadrant sub-AABBs around camera eye (words[35..58])
+// into WF_BUF_COUNTS[16..58] (unused in SER since ray_sort is off). 100% conservative (0 false misses).
+void compose_build_glass_bounds()
+{
+    uint lid = gl_LocalInvocationIndex;
+    uint built_count = min(own.wf.x, SCENE_INSTANCES_MOST);
+    if (lid == 0u)
+    {
+        s_glass_count = 0u;
+        s_glass_overflow = 0u;
+    }
+    barrier();
+
+    if (pass.scene_at.x != 0u && built_count > 0u)
+    {
+        uint copy_base = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY;
+        uint prev_base = copy_base + SCENE_INSTANCE_PREV_LOCAL_OFFSET;
+        for (uint i = lid; i < built_count; i += 64u)
+        {
+            uint inst_at = copy_base + i * SCENE_INSTANCE_WORDS;
+            if (table.words[inst_at + SCENE_INSTANCE_SKINNED] != 0u)
+                continue;
+            uint prev_at = prev_base + i * SCENE_INSTANCE_PREV_WORDS;
+            uint mesh_kind = table.words[prev_at + SCENE_INSTANCE_PREV_MESH_KIND];
+            uint mesh_id = mesh_kind & 0xFFFFu;
+            uint kind_code = mesh_kind >> 16u;
+            if (kind_code == 2u || kind_code == 4u || mesh_id >= RT_GLASS_MESH_END)
+                continue;
+            uint rec = mesh_id << 2u;
+            uint corners = table.words[rec + 0u];
+            uint attrs = table.words[rec + 1u];
+            uint mats = table.words[rec + 2u];
+            uint opaque_end = table.words[rec + 3u];
+            if (attrs == 0u || attrs <= corners)
+                continue;
+            uint total_tris = (attrs - corners) / 3u;
+            if (opaque_end >= total_tris)
+                continue;
+
+            bool is_glass = false;
+            if (mesh_id >= RT_GLASS_MESH_FIRST)
+            {
+                is_glass = true;
+            }
+            else if (kind_code == 3u)
+            {
+                uint flags = table.words[inst_at + SCENE_INSTANCE_FLAGS];
+                if (((flags >> SCENE_INSTANCE_GLOW_INDEX_SHIFT) & SCENE_INSTANCE_GLOW_INDEX_MASK) == 0u)
+                    is_glass = true;
+            }
+            else if (opaque_end == 0u)
+            {
+                uint m0 = table.words[mats] & 0xFFFFu;
+                if (m0 < HIT_MESHES && (table.words[HIT_MATERIALS + (m0 << 4u) + 2u] & LT2_MATERIAL_TRANSPARENT) != 0u)
+                    is_glass = true;
+            }
+            if (is_glass)
+            {
+                uint slot = atomicAdd(s_glass_count, 1u);
+                if (slot < 64u)
+                    s_glass_inst[slot] = i;
+                else
+                    s_glass_overflow = 1u;
+            }
+        }
+    }
+    barrier();
+
+    if (s_glass_overflow != 0u)
+    {
+        if (lid == 0u)
+            lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 0u] = 0u;
+        return;
+    }
+
+    const float LOCAL_R = 32.0;
+    const float INF_B = 1.0e30;
+    vec3 eye = pass.camera[0].xyz;
+    vec3 local_lo = eye - vec3(LOCAL_R);
+    vec3 local_hi = eye + vec3(LOCAL_R);
+
+    vec3 g_min = vec3(INF_B), g_max = vec3(-INF_B);
+    vec3 l_min = vec3(INF_B), l_max = vec3(-INF_B);
+    vec3 q0_min = vec3(INF_B), q0_max = vec3(-INF_B);
+    vec3 q1_min = vec3(INF_B), q1_max = vec3(-INF_B);
+    vec3 q2_min = vec3(INF_B), q2_max = vec3(-INF_B);
+    vec3 q3_min = vec3(INF_B), q3_max = vec3(-INF_B);
+
+    uint copy_base = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY;
+    uint prev_base = copy_base + SCENE_INSTANCE_PREV_LOCAL_OFFSET;
+    uint n_glass = s_glass_count;
+    for (uint gi = 0u; gi < n_glass; ++gi)
+    {
+        uint inst = s_glass_inst[gi];
+        uint inst_at = copy_base + inst * SCENE_INSTANCE_WORDS;
+        uint prev_at = prev_base + inst * SCENE_INSTANCE_PREV_WORDS;
+        uint mesh_id = table.words[prev_at + SCENE_INSTANCE_PREV_MESH_KIND] & 0xFFFFu;
+        uint rec = mesh_id << 2u;
+        uint corners = table.words[rec + 0u];
+        uint attrs = table.words[rec + 1u];
+        uint mats = table.words[rec + 2u];
+        uint opaque_end = table.words[rec + 3u];
+        uint total_tris = (attrs - corners) / 3u;
+        uint positions = mats + (total_tris + 1u) / 2u;
+
+        vec4 m0 = uintBitsToFloat(uvec4(
+            table.words[inst_at + 0u], table.words[inst_at + 1u],
+            table.words[inst_at + 2u], table.words[inst_at + 3u]));
+        vec4 m1 = uintBitsToFloat(uvec4(
+            table.words[inst_at + 4u], table.words[inst_at + 5u],
+            table.words[inst_at + 6u], table.words[inst_at + 7u]));
+        vec4 m2 = uintBitsToFloat(uvec4(
+            table.words[inst_at + 8u], table.words[inst_at + 9u],
+            table.words[inst_at + 10u], table.words[inst_at + 11u]));
+
+        for (uint t = opaque_end + lid; t < total_tris; t += 64u)
+        {
+            uint mw = table.words[mats + (t >> 1u)];
+            uint mid = (mw >> ((t & 1u) << 4u)) & 0xFFFFu;
+            if (mid >= HIT_MESHES ||
+                (table.words[HIT_MATERIALS + (mid << 4u) + 2u] & LT2_MATERIAL_TRANSPARENT) == 0u)
+                continue;
+            uint cb = corners + t * 3u;
+            uint i0 = table.words[cb + 0u];
+            uint i1 = table.words[cb + 1u];
+            uint i2 = table.words[cb + 2u];
+            uint p0_at = positions + i0 * 3u;
+            uint p1_at = positions + i1 * 3u;
+            uint p2_at = positions + i2 * 3u;
+            vec4 lp0 = vec4(uintBitsToFloat(uvec3(table.words[p0_at], table.words[p0_at + 1u], table.words[p0_at + 2u])), 1.0);
+            vec4 lp1 = vec4(uintBitsToFloat(uvec3(table.words[p1_at], table.words[p1_at + 1u], table.words[p1_at + 2u])), 1.0);
+            vec4 lp2 = vec4(uintBitsToFloat(uvec3(table.words[p2_at], table.words[p2_at + 1u], table.words[p2_at + 2u])), 1.0);
+            vec3 w0 = vec3(dot(m0, lp0), dot(m1, lp0), dot(m2, lp0));
+            vec3 w1 = vec3(dot(m0, lp1), dot(m1, lp1), dot(m2, lp1));
+            vec3 w2 = vec3(dot(m0, lp2), dot(m1, lp2), dot(m2, lp2));
+            vec3 tmin = min(w0, min(w1, w2));
+            vec3 tmax = max(w0, max(w1, w2));
+            g_min = min(g_min, tmin);
+            g_max = max(g_max, tmax);
+
+            if (all(lessThanEqual(tmin, local_hi)) && all(greaterThanEqual(tmax, local_lo)))
+            {
+                vec3 cmin = max(tmin, local_lo);
+                vec3 cmax = min(tmax, local_hi);
+                l_min = min(l_min, cmin);
+                l_max = max(l_max, cmax);
+                if (cmin.x <= eye.x && cmin.y <= eye.y)
+                {
+                    q0_min = min(q0_min, cmin);
+                    q0_max = max(q0_max, vec3(min(cmax.x, eye.x), min(cmax.y, eye.y), cmax.z));
+                }
+                if (cmax.x >= eye.x && cmin.y <= eye.y)
+                {
+                    q1_min = min(q1_min, vec3(max(cmin.x, eye.x), cmin.y, cmin.z));
+                    q1_max = max(q1_max, vec3(cmax.x, min(cmax.y, eye.y), cmax.z));
+                }
+                if (cmin.x <= eye.x && cmax.y >= eye.y)
+                {
+                    q2_min = min(q2_min, vec3(cmin.x, max(cmin.y, eye.y), cmin.z));
+                    q2_max = max(q2_max, vec3(min(cmax.x, eye.x), cmax.y, cmax.z));
+                }
+                if (cmax.x >= eye.x && cmax.y >= eye.y)
+                {
+                    q3_min = min(q3_min, vec3(max(cmin.x, eye.x), max(cmin.y, eye.y), cmin.z));
+                    q3_max = max(q3_max, cmax);
+                }
+            }
+        }
+    }
+
+    vec3 rg_min, rg_max, rl_min, rl_max;
+    vec3 rq0_min, rq0_max, rq1_min, rq1_max, rq2_min, rq2_max, rq3_min, rq3_max;
+    compose_glass_reduce_box(lid, g_min, g_max, rg_min, rg_max);
+    compose_glass_reduce_box(lid, l_min, l_max, rl_min, rl_max);
+    compose_glass_reduce_box(lid, q0_min, q0_max, rq0_min, rq0_max);
+    compose_glass_reduce_box(lid, q1_min, q1_max, rq1_min, rq1_max);
+    compose_glass_reduce_box(lid, q2_min, q2_max, rq2_min, rq2_max);
+    compose_glass_reduce_box(lid, q3_min, q3_max, rq3_min, rq3_max);
+
+    if (lid == 0u)
+    {
+        const vec3 PAD = vec3(0.02);
+        bool g_ok = rg_min.x <= rg_max.x;
+        bool l_ok = rl_min.x <= rl_max.x;
+        uint qmask = 0u;
+        if (rq0_min.x <= rq0_max.x) qmask |= 1u;
+        if (rq1_min.x <= rq1_max.x) qmask |= 2u;
+        if (rq2_min.x <= rq2_max.x) qmask |= 4u;
+        if (rq3_min.x <= rq3_max.x) qmask |= 8u;
+        if (!l_ok)
+            qmask = 0u;
+
+        lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 1u] = qmask;
+        lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 2u] = g_ok ? 1u : 0u;
+        lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 3u] = floatBitsToUint(LOCAL_R);
+        lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 4u] = floatBitsToUint(eye.x);
+        lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 5u] = floatBitsToUint(eye.y);
+        lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 6u] = floatBitsToUint(eye.z);
+
+        vec3 gp_min = rg_min - PAD, gp_max = rg_max + PAD;
+        lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 7u] = floatBitsToUint(gp_min.x);
+        lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 8u] = floatBitsToUint(gp_min.y);
+        lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 9u] = floatBitsToUint(gp_min.z);
+        lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 10u] = floatBitsToUint(gp_max.x);
+        lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 11u] = floatBitsToUint(gp_max.y);
+        lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 12u] = floatBitsToUint(gp_max.z);
+
+        vec3 lp_min = rl_min - PAD, lp_max = rl_max + PAD;
+        lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 13u] = floatBitsToUint(lp_min.x);
+        lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 14u] = floatBitsToUint(lp_min.y);
+        lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 15u] = floatBitsToUint(lp_min.z);
+        lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 16u] = floatBitsToUint(lp_max.x);
+        lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 17u] = floatBitsToUint(lp_max.y);
+        lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 18u] = floatBitsToUint(lp_max.z);
+
+        vec3 qmins[4] = vec3[4](rq0_min - PAD, rq1_min - PAD, rq2_min - PAD, rq3_min - PAD);
+        vec3 qmaxs[4] = vec3[4](rq0_max + PAD, rq1_max + PAD, rq2_max + PAD, rq3_max + PAD);
+        for (uint q = 0u; q < 4u; ++q)
+        {
+            uint qb = SER_GLASS_AABB_BASE + 19u + q * 6u;
+            lt2_buffers[WF_BUF_COUNTS].words[qb + 0u] = floatBitsToUint(qmins[q].x);
+            lt2_buffers[WF_BUF_COUNTS].words[qb + 1u] = floatBitsToUint(qmins[q].y);
+            lt2_buffers[WF_BUF_COUNTS].words[qb + 2u] = floatBitsToUint(qmins[q].z);
+            lt2_buffers[WF_BUF_COUNTS].words[qb + 3u] = floatBitsToUint(qmaxs[q].x);
+            lt2_buffers[WF_BUF_COUNTS].words[qb + 4u] = floatBitsToUint(qmaxs[q].y);
+            lt2_buffers[WF_BUF_COUNTS].words[qb + 5u] = floatBitsToUint(qmaxs[q].z);
+        }
+        lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 0u] = SER_GLASS_AABB_MAGIC;
+    }
+}
 
 struct ComposeRrFogHdr
 {
@@ -214,19 +499,19 @@ void compose_rr_sky(ivec2 pixel, bool clear_flag, bool air_on, bool rr_target)
 {
     bool sky_already_linear = (pass.sky.y & 2u) != 0u;
     vec3 pt_shafts = vec3(0.0);
-    if (lt2_pt_volume_active())
+    if (SPEC_VOL_GRID && lt2_pt_volume_active())
     {
         vec4 pt_vol = lt2_fetch(LT2_IMAGE_PT_VOLUME, pixel);
         if (pt_vol.a < 0.0)
             pt_shafts = max(pt_vol.rgb, vec3(0.0));
     }
-    if (clear_flag)
+    if (SPEC_VOL_GRID && clear_flag)
     {
         ComposeRrFogHdr fh = compose_rr_load_fog_hdr();
         if (fh.present)
         {
             float far = fh.clip.y;
-            vec3 sky_air = (air_on ? wf_compose_sky_air(pixel, false) : vec3(0.0)) + pt_shafts;
+            vec3 sky_air = (SPEC_COMPOSE_AIR && air_on ? wf_compose_sky_air(pixel, false) : vec3(0.0)) + pt_shafts;
             vec3 clear_lin = max(fh.atm_col * compose_rr_fog_ratio(fh, pixel, far) + sky_air, vec3(0.0));
             if (any(isnan(clear_lin)) || any(isinf(clear_lin)))
                 clear_lin = vec3(0.0);
@@ -236,9 +521,9 @@ void compose_rr_sky(ivec2 pixel, bool clear_flag, bool air_on, bool rr_target)
             return;
         }
     }
-    bool has_shafts = any(greaterThan(pt_shafts, vec3(1.0e-5)));
-    vec3 sky_beams = air_on ? wf_compose_sky_air(pixel, true) : vec3(0.0);
-    bool has_beams = any(greaterThan(sky_beams, vec3(1.0e-5)));
+    bool has_shafts = SPEC_VOL_GRID && any(greaterThan(pt_shafts, vec3(1.0e-5)));
+    vec3 sky_beams = (SPEC_COMPOSE_AIR && air_on) ? wf_compose_sky_air(pixel, true) : vec3(0.0);
+    bool has_beams = SPEC_COMPOSE_AIR && any(greaterThan(sky_beams, vec3(1.0e-5)));
     vec3 sky_out_lin = vec3(0.0);
     if (!sky_already_linear || has_beams || has_shafts)
     {
@@ -269,7 +554,7 @@ void compose_rr_opaque(ivec2 pixel, float depth0, uint owner, vec3 point_in, boo
 {
     vec4 dl = vec4(0.0);
     bool read_em = has_emission;
-    if ((own.seed.w & PT_FLAG_DECAL_LIGHT) != 0u)
+    if (SPEC_DECAL_LIGHT && (own.seed.w & PT_FLAG_DECAL_LIGHT) != 0u)
     {
         dl = lt2_fetch(PT_IMG_DECAL_LIGHT, pixel);
         if (dl.a > 0.0)
@@ -284,67 +569,78 @@ void compose_rr_opaque(ivec2 pixel, float depth0, uint owner, vec3 point_in, boo
     }
     vec3 pt_diff = max(diffuse, vec3(0.0));
     vec3 pt_refl = max(specular, vec3(0.0));
-    vec3 dl_rgb = dl.rgb;
-    float dl_peak = max(dl_rgb.r, max(dl_rgb.g, dl_rgb.b));
-    if (dl_peak > 2.5)
+    vec3 diff_with_decal = pt_diff;
+    if (SPEC_DECAL_LIGHT && dl.a > 0.0)
     {
-        float dl_mapped = 2.5 + 3.5 * (dl_peak - 2.5) / ((dl_peak - 2.5) + 3.5);
-        dl_rgb *= dl_mapped / dl_peak;
+        vec3 dl_rgb = dl.rgb;
+        float dl_peak = max(dl_rgb.r, max(dl_rgb.g, dl_rgb.b));
+        if (dl_peak > 2.5)
+        {
+            float dl_mapped = 2.5 + 3.5 * (dl_peak - 2.5) / ((dl_peak - 2.5) + 3.5);
+            dl_rgb *= dl_mapped / dl_peak;
+        }
+        diff_with_decal = max(diffuse + dl_rgb, vec3(0.0));
     }
-    vec3 diff_with_decal = dl.a > 0.0 ? max(diffuse + dl_rgb, vec3(0.0)) : pt_diff;
     vec3 radiance = diff_with_decal * diff_albedo + pt_refl + em;
-    if (dl.a > 16.0)
+    if (SPEC_DECAL_LIGHT && dl.a > 16.0)
     {
         float wet = clamp((dl.a - 16.0) * (1.0 / 240.0), 0.0, 1.0);
         radiance += pt_refl * (0.20 * wet + 0.16 * wet * wet);
     }
-    vec3 air = air_on ? compose_rr_air_surface(pixel, depth0, owner) : vec3(0.0);
+    vec3 air = (SPEC_COMPOSE_AIR && air_on) ? compose_rr_air_surface(pixel, depth0, owner) : vec3(0.0);
     vec3 seen = max(radiance, vec3(0.0));
-    ComposeRrFogHdr fh = compose_rr_load_fog_hdr();
-    if (fh.present)
+    if (SPEC_VOL_GRID)
     {
-        vec3 eye = pass.camera[0].xyz;
-        vec3 p = point_in;
-        if (!have_point)
+        ComposeRrFogHdr fh = compose_rr_load_fog_hdr();
+        if (fh.present)
         {
-            vec2 low = vec2(own.full_corners.xy), size = max(vec2(own.full_corners.zw) - low, vec2(1.0));
-            vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
-            float t_fp = lt2_first_person(owner) && pass.camera[2].w > 0.0 ? pass.camera[2].w : 1.0;
-            p = eye + normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz,
-                screen, t_fp)) * depth0;
-        }
-        float z;
-        camera_screen(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, p - eye, 1.0, z);
-        vec2 cov = fog_coverage(fh.fog, eye, p, z);
-        bool pt_vol_on = lt2_pt_volume_active();
-        vec4 pt_vol = pt_vol_on ? lt2_fetch(LT2_IMAGE_PT_VOLUME, pixel) : vec4(0.0, 0.0, 0.0, -1.0);
-        bool pt_vol_planar = pt_vol_on && fh.fog.planar.y > 1.0e-5 && pt_vol.a >= 0.0;
-        vec3 pt_shafts = (pt_vol_on && pt_vol.a < 0.0) ? max(pt_vol.rgb, vec3(0.0)) : vec3(0.0);
-        if (pt_vol_planar)
-        {
-            float T_pln = clamp(pt_vol.a, 0.0, 1.0);
-            vec3 S_pln = max(pt_vol.rgb, vec3(0.0));
-            float f_a = cov.x;
-            float e_a = fog_eye_share(fh.fog, eye, fh.dom);
-            float transmittance = (1.0 - f_a) * T_pln;
-            vec3 S_atm = vec3(0.0);
-            if (f_a > 1.0e-5)
-                S_atm = fh.atm_col * (f_a * (1.0 - (1.0 - e_a) * (1.0 - T_pln))) * compose_rr_fog_ratio(fh, pixel, z);
-            seen = transmittance * seen + max(S_atm + S_pln * (1.0 - e_a * f_a) + air, vec3(0.0));
-        }
-        else if (cov.x > 1.0e-5 || cov.y > 1.0e-5)
-        {
-            float transmittance = (1.0 - cov.x) * (1.0 - cov.y);
-            vec2 shares = fog_shares(cov, fog_eye_share(fh.fog, eye, fh.dom));
-            vec3 scattered = (fh.atm_col * shares.x + fh.pln_col * shares.y) *
-                compose_rr_fog_ratio(fh, pixel, z);
-            seen = transmittance * seen + max(scattered + air + pt_shafts, vec3(0.0));
+            vec3 eye = pass.camera[0].xyz;
+            vec3 p = point_in;
+            if (!have_point)
+            {
+                vec2 low = vec2(own.full_corners.xy), size = max(vec2(own.full_corners.zw) - low, vec2(1.0));
+                vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
+                float t_fp = lt2_first_person(owner) && pass.camera[2].w > 0.0 ? pass.camera[2].w : 1.0;
+                p = eye + normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz,
+                    screen, t_fp)) * depth0;
+            }
+            float z;
+            camera_screen(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, p - eye, 1.0, z);
+            vec2 cov = fog_coverage(fh.fog, eye, p, z);
+            bool pt_vol_on = lt2_pt_volume_active();
+            vec4 pt_vol = pt_vol_on ? lt2_fetch(LT2_IMAGE_PT_VOLUME, pixel) : vec4(0.0, 0.0, 0.0, -1.0);
+            bool pt_vol_planar = pt_vol_on && fh.fog.planar.y > 1.0e-5 && pt_vol.a >= 0.0;
+            vec3 pt_shafts = (pt_vol_on && pt_vol.a < 0.0) ? max(pt_vol.rgb, vec3(0.0)) : vec3(0.0);
+            if (pt_vol_planar)
+            {
+                float T_pln = clamp(pt_vol.a, 0.0, 1.0);
+                vec3 S_pln = max(pt_vol.rgb, vec3(0.0));
+                float f_a = cov.x;
+                float e_a = fog_eye_share(fh.fog, eye, fh.dom);
+                float transmittance = (1.0 - f_a) * T_pln;
+                vec3 S_atm = vec3(0.0);
+                if (f_a > 1.0e-5)
+                    S_atm = fh.atm_col * (f_a * (1.0 - (1.0 - e_a) * (1.0 - T_pln))) * compose_rr_fog_ratio(fh, pixel, z);
+                seen = transmittance * seen + max(S_atm + S_pln * (1.0 - e_a * f_a) + air, vec3(0.0));
+            }
+            else if (cov.x > 1.0e-5 || cov.y > 1.0e-5)
+            {
+                float transmittance = (1.0 - cov.x) * (1.0 - cov.y);
+                vec2 shares = fog_shares(cov, fog_eye_share(fh.fog, eye, fh.dom));
+                vec3 scattered = (fh.atm_col * shares.x + fh.pln_col * shares.y) *
+                    compose_rr_fog_ratio(fh, pixel, z);
+                seen = transmittance * seen + max(scattered + air + pt_shafts, vec3(0.0));
+            }
+            else
+                seen = seen + max(air + pt_shafts, vec3(0.0));
         }
         else
-            seen = seen + max(air + pt_shafts, vec3(0.0));
+            seen = seen + max(air, vec3(0.0));
     }
-    else
+    else if (SPEC_COMPOSE_AIR)
+    {
         seen = seen + max(air, vec3(0.0));
+    }
 
     if (any(isnan(seen)) || any(isinf(seen)))
         seen = vec3(0.0);
@@ -366,6 +662,12 @@ bool compose_rr_camera_still()
 
 void main()
 {
+    if (SPEC_GLASS_BOUNDS)
+    {
+        compose_build_glass_bounds();
+        return;
+    }
+
     uvec2 swz_wg = wf_swizzle_wg(gl_WorkGroupID.xy, gl_NumWorkGroups.xy);
     ivec2 local_xy = ivec2(gl_LocalInvocationID.xy);
     uint lid = gl_LocalInvocationIndex;
@@ -376,8 +678,10 @@ void main()
     bool rr_guides = (own.seed.w & WF_FLAG_RR_GUIDES) != 0u;
     bool compose_out = (own.seed.w & WF_FLAG_COMPOSE_OUT) != 0u;
     bool compose_clear = (own.seed.w & WF_FLAG_COMPOSE_CLEAR) != 0u;
-    bool compose_air = (own.seed.w & WF_FLAG_COMPOSE_AIR) != 0u;
-    bool checker_di = (own.seed.w & WF_FLAG_CHECKER_DI) != 0u;
+    bool compose_air = SPEC_COMPOSE_AIR && ((own.seed.w & WF_FLAG_COMPOSE_AIR) != 0u);
+    bool checker_di = SPEC_CHECKER_DI && ((own.seed.w & WF_FLAG_CHECKER_DI) != 0u);
+    bool direct_ser = !checker_di &&
+        (SPEC_DIRECT_SER_ALWAYS || (SPEC_DIRECT_SER && ((own.read.w & WF_READ_FLAG_SER_INLINE_RAYGEN) != 0)));
     bool is_active_di = !checker_di ||
         (pixel.x == (pass.rectangle.x + ((pixel.x - pass.rectangle.x) & ~1) + wf_checker_parity(pixel.y, own.seed.x)));
 
@@ -415,7 +719,76 @@ void main()
 
     if (in_rect)
     {
-        if (is_active_di)
+        if (direct_ser)
+        {
+            surf0 = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, pixel);
+            depth0 = uintBitsToFloat(surf0.z);
+            present = surf0.z != 0u && depth0 > 0.0 && !isnan(depth0) && !isinf(depth0);
+            if (present)
+            {
+                uint rect_w = uint(pass.rectangle.z - pass.rectangle.x);
+                uint local_idx = uint(pixel.y - int(own.wf.x)) * rect_w + uint(pixel.x - pass.rectangle.x);
+                uint stride = own.wf.z;
+                roughness = wf_surf_roughness(surf0);
+                first_person = lt2_first_person(surf0.w);
+                samples = 1u;
+
+                uint w0 = lt2_buffers[WF_BUF_RESULTS].words[local_idx];
+                uint w1 = lt2_buffers[WF_BUF_RESULTS].words[stride + local_idx];
+                bool is_spec = (w1 & 0x80000000u) != 0u;
+                vec2 rg = unpackHalf2x16(w0);
+                if (is_spec)
+                {
+                    vec2 bd_p = unpackHalf2x16(w1 & 0x7FFFFFFFu);
+                    vec3 rgb = vec3(rg, bd_p.x);
+                    float rd = (w1 & 0x7FFF0000u) != 0u ? bd_p.y : 0.0;
+                    ray_count = 1u;
+                    rough_fold = false;
+                    if (rd > 0.0)
+                        spec_hit_distance = rd;
+                    if (!any(isnan(rgb)) && !any(isinf(rgb)))
+                        bs = rgb;
+                }
+                else
+                {
+                    float b = unpackHalf2x16(w1 & 0xFFFFu).x;
+                    vec3 rgb = vec3(rg, b);
+                    ray_count = (w1 & SER_RES_FLAG_HAS_RAY) != 0u ? 1u : 0u;
+                    rough_fold = (w1 & SER_RES_FLAG_ROUGH_FOLD) != 0u;
+                    if (!any(isnan(rgb)) && !any(isinf(rgb)))
+                        bd = rgb;
+                }
+
+                // Rare smooth glossy first-person weapon 2-sample case (samples == 2u):
+                // second (diffuse) ray lives at WF_BUF_RESULTS[di_pixels + local_idx].
+                if ((own.seed.w & PT_FLAG_INTEGRATED_TIER) == 0u && first_person &&
+                    ((surf0.y & WF_SURF_FLAG_HAS_MAT) != 0u) && roughness < 0.30)
+                {
+                    uint di_pixels = rect_w * uint(pass.rectangle.w - pass.rectangle.y);
+                    uint idx2 = di_pixels + local_idx;
+                    uint w0_2 = lt2_buffers[WF_BUF_RESULTS].words[idx2];
+                    uint w1_2 = lt2_buffers[WF_BUF_RESULTS].words[stride + idx2];
+                    if ((w1_2 & SER_RES_FLAG_TWO_SAMPLES) != 0u)
+                    {
+                        samples = 2u;
+                        if ((w1_2 & SER_RES_FLAG_HAS_RAY) != 0u)
+                        {
+                            ray_count += 1u;
+                            vec3 rgb2 = vec3(unpackHalf2x16(w0_2), unpackHalf2x16(w1_2 & 0xFFFFu).x);
+                            if (!any(isnan(rgb2)) && !any(isinf(rgb2)))
+                                bd += rgb2;
+                        }
+                        bd *= 0.5;
+                        bs *= 0.5;
+                    }
+                }
+                if (any(isnan(bd)) || any(isinf(bd))) bd = vec3(0.0);
+                if (any(isnan(bs)) || any(isinf(bs))) bs = vec3(0.0);
+                bd = max(bd, vec3(0.0));
+                bs = max(bs, vec3(0.0));
+            }
+        }
+        else if (is_active_di)
         {
             uint local_idx = uint(pixel.y - int(own.wf.x)) * uint(pass.rectangle.z - pass.rectangle.x) +
                 uint(pixel.x - pass.rectangle.x);

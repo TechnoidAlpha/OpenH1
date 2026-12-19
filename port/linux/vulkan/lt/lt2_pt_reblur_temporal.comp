@@ -19,7 +19,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_vote : require
-#define LT2_OWN uvec4 seed; ivec4 full_corners;
+#define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 band;
 #include "lt2_common.glsl"
 #include "pt_slots.h"
 #include "lt2_pt_reproject.glsl"
@@ -1126,8 +1126,11 @@ void reblur_fetch_surface_history(
 
 void main()
 {
-    ivec2 p;
-    bool valid = lt2_pixel(p);
+    int band_y0 = own.band.x;
+    int band_y1 = own.band.y;
+    ivec2 p = ivec2(int(gl_GlobalInvocationID.x) + pass.rectangle.x,
+        int(gl_GlobalInvocationID.y) + band_y0);
+    bool valid = p.x < pass.rectangle.z && p.y < band_y1;
     uvec4 surf = valid ? lt2_fetch_uint(WF_IMG_DI_SURF_CURR, p) : uvec4(0u);
     float depth = uintBitsToFloat(surf.z);
     bool present = valid && surf.z != 0u && depth > 0.0 && !isnan(depth) && !isinf(depth);

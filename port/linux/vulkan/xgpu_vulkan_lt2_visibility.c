@@ -37,6 +37,7 @@ put back after: xgpu_vulkan_lt2_effects_slots); the counts' buffer
 #include "host.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -911,15 +912,20 @@ int xgpu_vulkan_lt2_visibility_post_async_prepare(struct xgpu_vulkan_lt2_frame *
 		return 0;
 
 	/* 1. lt2_pt_sun_vis.comp (64-ray Vogel-spiral sun disk visibility, 1 workgroup):
-	 * depends only on pass.camera, LT2_IMAGE_LIGHTS (CONCURRENT), TLAS, and CONCURRENT sun_buffer. */
+	 * depends only on pass.camera, LT2_IMAGE_LIGHTS (CONCURRENT), TLAS, and CONCURRENT sun_buffer.
+	 * Wave 49A: Skip completely on indoor/sunless rooms (sky PVS culled or zero suns). */
 	if (pt_mode)
 	{
+		int has_sun = xgpu_vulkan_lt2_lights_sun_count() > 0 && !xgpu_vulkan_lt2_sky_pvs_culled();
+
 		if (!visibility.sun_enabled)
 		{
 			const char *env = getenv("HALO_PT_SUN_FLARE");
 			visibility.sun_enabled = (!env || env[0] != '0') ? 1 : -1;
 		}
-		if (visibility.sun_enabled > 0)
+		if (!has_sun)
+			visibility.sun_reset = 1;
+		else if (visibility.sun_enabled > 0)
 		{
 			struct xgpu_vulkan_buffer *sun_buf = visibility_ensure_sun_buffer();
 
@@ -1129,6 +1135,7 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 	int vis_written = LT2_WRITES_BUFFER(VISIBILITY_COUNTS);
 	int flare_written = LT2_IMAGE_OWN_EFFECTS + 1;
 	int pt_mode = xgpu_vulkan_pt_on();
+	int has_sun = pt_mode && xgpu_vulkan_lt2_lights_sun_count() > 0 && !xgpu_vulkan_lt2_sky_pvs_culled();
 	int weather_on = xgpu_vulkan_lt2_weather_kind() != 0 && !xgpu_vulkan_lt2_sky_pvs_culled();
 	int weather_half_ready = 0;
 	uint32_t vp_w, vp_h, weather_half_w = 0u, weather_half_h = 0u;
@@ -1190,8 +1197,10 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 	int linear_mode = xgpu_vulkan_dlss_rr_take_linear(target, &linear_source, &linear_albedo);
 	int pure_linear = linear_mode == 2;
 	linear_target = linear_mode != 0;
+	if (pt_mode && !has_sun)
+		visibility.sun_reset = 1;
 	if (!linear_target && !tone_map_on && !weather_on && !blasts_on && !vol_effects_on &&
-		(!pt_mode || (visibility.sun_enabled < 0 && visibility.bloom_enabled < 0)))
+		(!pt_mode || ((!has_sun || visibility.sun_enabled < 0) && visibility.bloom_enabled < 0)))
 		return 0;
 	src_is_rr = linear_target && linear_source != NULL;
 	vp_w = (uint32_t)(rect[2] - rect[0]);
@@ -1280,7 +1289,7 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 		bloom_ok = ready;
 	}
 
-	if (pt_mode && visibility.sun_enabled > 0)
+	if (has_sun && visibility.sun_enabled > 0)
 		(void)visibility_ensure_sun_buffer();
 
 	int blasts_half_async_done = 0;
@@ -1571,7 +1580,7 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 		if (vol_effects_ok)
 			ok = 1;
 	}
-	if (pt_mode && visibility.sun_enabled > 0 && visibility.sun_buffer)
+	if (has_sun && visibility.sun_enabled > 0 && visibility.sun_buffer)
 	{
 		xgpu_vulkan_lt2_set_buffer(&visibility.kept, VISIBILITY_COUNTS, visibility.sun_buffer);
 		if (visibility.async_sun_vis_valid && visibility.async_sun_vis_frame == xgpu_vulkan_frame_number())
@@ -1611,6 +1620,10 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 				PT_BLOOM_SLOT_BASE + 3, PT_BLOOM_SLOT_BASE + 4
 			};
 
+			const char *bloom_key = linear_target
+				? (src_is_rr ? "lt2_pt_bloom_down.comp@2" : "lt2_pt_bloom_down.comp@1")
+				: "lt2_pt_bloom_down.comp";
+
 			memset(&down_own, 0, sizeof(down_own));
 			memcpy(down_own.src_rect, rect, sizeof(rect));
 			down_own.dst_size[0] = (int32_t)visibility.bloom_w[0];
@@ -1622,7 +1635,7 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 			groups[0] = (visibility.bloom_w[0] + 15u) / 16u;
 			groups[1] = (visibility.bloom_h[0] + 15u) / 16u;
 			groups[2] = 1u;
-			bloom_ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_pt_bloom_down.comp", groups,
+			bloom_ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, bloom_key, groups,
 				&down_own, sizeof(down_own), written, 5);
 		}
 		else
@@ -1723,7 +1736,15 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 	if (sun_ok || bloom_ok || linear_target || tone_map_on)
 	{
 		int flare_dispatched;
+		int sdr_neutral = pure_linear && !src_is_rr && tone_map_on && hdr &&
+			hdr[0] > 1.5f && !(hdr[1] * paper_nits >= 250.0f);
+		uint32_t flare_spec = 1u |
+			(sdr_neutral ? 2u : 0u) |
+			(sun_ok ? 4u : 0u) |
+			(bloom_ok ? 8u : 0u);
+		char flare_key[48];
 
+		snprintf(flare_key, sizeof(flare_key), "lt2_pt_sun_flare.comp@%x", flare_spec);
 		memset(&flare_own, 0, sizeof(flare_own));
 		memcpy(flare_own.corners, rect, sizeof(rect));
 		flare_own.flags[0] = bloom_ok ? 1u : 0u;
@@ -1739,7 +1760,7 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 		flare_groups[0] = (uint32_t)(rect[2] - rect[0] + 7) / 8u;
 		flare_groups[1] = (uint32_t)(rect[3] - rect[1] + 7) / 8u;
 		flare_groups[2] = 1u;
-		flare_dispatched = xgpu_vulkan_lt2_dispatch(&visibility.kept, "lt2_pt_sun_flare.comp", flare_groups,
+		flare_dispatched = xgpu_vulkan_lt2_dispatch(&visibility.kept, flare_key, flare_groups,
 			&flare_own, sizeof(flare_own), &flare_written, 1);
 		ok |= flare_dispatched;
 		if (flare_dispatched && tone_map_on && tone_mapped)
