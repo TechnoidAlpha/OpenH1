@@ -65,8 +65,8 @@ NEGATIVE_CONTROLS = {
                                    'FLAG(_glassed_left_out_vehicles_bit),\n\t\t2, { FALSE, FALSE }'), "glassed-vehicles"),
     # Glassed's rules tab without its COVENANT row
     "no-covenant-row": (SETUP, ('\t\t\thost_setup_row_add(HOST_SETUP_ROW_OPTION, "COVENANT", "gl_covenant_spinner",\n'
-                                '\t\t\t\t"Put three squads of the campaign\'s Covenant on the island, guarding loot, drawn '
-                                'for each match.", 0, 0);\n', ""), "glassed-covenant"),
+                                '\t\t\t\t"Put squads of the campaign\'s Covenant on the island, guarding loot: three, four '
+                                'past 8 players, five past 12.", 0, 0);\n', ""), "glassed-covenant"),
     # the Covenant's row on the vehicles' flag: a press turns the vehicles off
     "covenant-on-vehicles": (FUNCTIONS, ('FLAG(_glassed_left_out_covenant_bit),\n\t\t2,',
                                          'FLAG(_glassed_left_out_vehicles_bit),\n\t\t2,'), "glassed-covenant"),

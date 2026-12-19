@@ -38,9 +38,12 @@ a client takes an object's owner team in 0 to 127 alone) */
 /* the Marines' test's seconds (match seconds) */
 #define GLASSED_AI_MARINES_TEST_MAXIMUM_SECOND 900
 /* the Covenant's squads: the most the island file lists (royale.h's
-ROYALE_GLASSED_MAXIMUM_COVENANT), and how many a match draws of them */
+ROYALE_GLASSED_MAXIMUM_COVENANT), how many a match draws of them, and the
+players past which it draws one more, and another */
 #define GLASSED_AI_SQUADS_LISTED_MAXIMUM 16
 #define GLASSED_AI_SQUADS_DRAWN 3
+#define GLASSED_AI_SQUADS_PLAYERS_MORE 8
+#define GLASSED_AI_SQUADS_PLAYERS_MOST 12
 
 struct glassed_ai_test
 {
@@ -97,6 +100,9 @@ boolean glassed_ai_kill_parse(char const *value, long *seconds);
 /* a player's team while the test is on: 10 + slot for slots 0 to 117, NONE
 for any other slot */
 long glassed_ai_player_team(long slot);
+/* (the host's, at the drop) how many squads of the Covenant a match of so
+many players wants */
+short glassed_ai_squads_wanted(short players);
 /* (the host's, at the drop) the match's squads of the Covenant: wanted of
 the listed ones (fewer when fewer are listed), each from those not yet
 drawn, all as likely, written to drawn in the order drawn; returns how

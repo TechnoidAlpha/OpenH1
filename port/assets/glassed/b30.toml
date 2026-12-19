@@ -809,7 +809,8 @@ kind = "warthog"
 position = [53.35, 63.28, 1.00]
 yaw = 3.013
 
-# the Covenant's squads: at the drop the host draws 3 of these by the match's seed and places each as the campaign's
+# the Covenant's squads: at the drop the host draws 3 of these by the match's seed (4 in a game of more than 8
+# players, all 5 past 12) and places each as the campaign's
 # ai_place would, at its own starting spots, on the Covenant's team (glassed_ai.c), unless the gametype's COVENANT
 # is off. Each is one of b30's own encounters of Grunts, Jackals and an Elite on the island's outside: every
 # starting spot on the exterior BSP, none inside or within 3 units of the gulag's box or a blocked box, none
@@ -846,7 +847,7 @@ loot = [-31.50, -56.00, 2.26]
 
 # the Marines: b30's own 4 at the crashed Pelican (an armoured squad with assault rifles), placed at the drop as the
 # Covenant are, on the Marines' team (glassed_ai.c), unless the gametype's MARINES or COVENANT is off. With them on,
-# every match draws the squad they fight (covenant) as one of its 3. The two sides hold their fire until a player
+# every match draws the squad they fight (covenant) as one of its squads. The two sides hold their fire until a player
 # on the ground comes within start_radius of the two groups' middle (the Covenant's farthest spots are about 17
 # from it, so 40 is about 23 past them), then fight for the rest of the match; a hit by either side's AI on the
 # other's does ai_damage of its damage, so the fight lasts and the players decide it. A player who hurts a Marine

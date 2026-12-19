@@ -4,8 +4,8 @@ and a test on one machine (port/linux/game/glassed_ai.c)
 A campaign level played as a multiplayer map has no AI (royale_map.h). A
 Glassed game whose gametype's COVENANT is on (the default) opens the AI's
 update again on every machine, and puts every player on a team of their
-own past the AI's; its host places three of the island file's squads at
-the drop. Every machine reads the gametype alike, so they agree. A Glassed
+own past the AI's; its host places three of the island file's squads (more
+in a game of more than 8 players) at the drop. Every machine reads the gametype alike, so they agree. A Glassed
 game in a network test with HALO_GLASSED_AI_TEST set to none or an
 encounter does the same on that machine alone, its host placing that
 encounter in place of the squads; set to off, no AI at all. Every other
