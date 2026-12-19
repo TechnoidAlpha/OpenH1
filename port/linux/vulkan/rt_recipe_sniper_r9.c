@@ -1168,7 +1168,1485 @@ fail:
 	return ok;
 }
 
-/* ---------- Native C11 retail-buffer procedural fallback (zero external files) ---------- */
+/* ---------- Native C11 retail-buffer procedural R9 builder (zero external files) ---------- */
+
+static double rts_clamp(double x, double lo, double hi)
+{
+	if (x < lo) return lo;
+	if (x > hi) return hi;
+	return x;
+}
+
+static double rts_ramp(double a, double b, double x)
+{
+	double denom = b - a;
+	double t;
+	if (fabs(denom) < 1e-12)
+		return (x >= b) ? 1.0 : 0.0;
+	t = rts_clamp((x - a) / denom, 0.0, 1.0);
+	return t * t * (3.0 - 2.0 * t);
+}
+
+static double rts_unit3(double v[3])
+{
+	double len = sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+	if (len > 1e-12)
+	{
+		v[0] /= len;
+		v[1] /= len;
+		v[2] /= len;
+	}
+	return len;
+}
+
+static double rts_rr_sdf(double x, double y, double w, double h, double r)
+{
+	double ax = fabs(x) - w + r;
+	double by = fabs(y) - h + r;
+	double cx = (ax > 0.0) ? ax : 0.0;
+	double cy = (by > 0.0) ? by : 0.0;
+	double m = (ax > by) ? ax : by;
+	if (m > 0.0) m = 0.0;
+	return sqrt(cx * cx + cy * cy) + m - r;
+}
+
+/* Exact r4/build.py::height(x, y) in milli-WU for the rear optical faceplate (zone 33). */
+static double rts_faceplate_height(double x, double y)
+{
+	double d_dot = hypot(x - 340.6, y - 483.6) - 7.96;
+	double d_wave = rts_rr_sdf(x - 378.1, y - 483.5, 25.62, 7.78, 1.55);
+	double ir_r = (y < 483.1) ? 7.7 : 0.52;
+	double d_ir = rts_rr_sdf(x - 420.45, y - 483.1, 7.85, 7.72, ir_r);
+	double b = (d_dot < d_wave) ? d_dot : d_wave;
+	double a = 1e9;
+	double h;
+	int k;
+
+	if (d_ir < b)
+		b = d_ir;
+	for (k = 0; k < 4; k++)
+	{
+		double dk = hypot(x - (340.45 + 18.68 * (double)k), y - 502.0);
+		if (dk < a) a = dk;
+	}
+
+	/* Dark, turned lip around recessed shallow convex cover glass (stays behind waveform draw). */
+	h = 0.32 * rts_ramp(0.46, -0.68, b)
+	    - 0.125 * exp(-((b - 0.85) / 0.48) * ((b - 0.85) / 0.48))
+	    + 0.08 * exp(-((b - 1.52) / 0.30) * ((b - 1.52) / 0.30));
+	h -= 0.102 * rts_ramp(-0.4, -7.0, b);
+	/* 4 captive screw heads with bevel, annular seat, and inset drive. */
+	h += 0.19 * rts_ramp(3.7, 3.12, a)
+	     - 0.29 * rts_ramp(2.95, 2.17, a)
+	     + 0.16 * rts_ramp(1.25, 0.69, a);
+	return h;
+}
+
+/* Exact curve.py::round_edges polar radius + offset + blend for scope housing (x in [18.5, 67.6] mm). */
+static double rts_curve_polar(const double a[4], const double b[4], double theta)
+{
+	int j = 1;
+	double h, l, denom;
+
+	if (theta > atan2(a[1], b[1])) j = 2;
+	if (theta > atan2(a[2], b[2])) j = 3;
+	h = a[j] - a[j - 1];
+	l = b[j - 1] - b[j];
+	denom = h * cos(theta) + l * sin(theta);
+	if (fabs(denom) < 1e-12)
+		return 1.0;
+	return (h * b[j] + l * a[j]) / denom;
+}
+
+static void rts_scope_corner_eval(
+	double x_mm, double y_mm, double z_mm,
+	double out_off_mm[3], double out_guide[3], double *out_blend)
+{
+	static const double a1[4] = { 0.0, 0.515, 0.846, 1.0 };
+	static const double b1[4] = { 1.0, 0.820, 0.566, 0.0 };
+	static const double a2[4] = { 0.0, 0.480, 0.810, 1.0 };
+	static const double b2[4] = { 1.0, 0.840, 0.535, 0.0 };
+	double k = rts_ramp(26.38, 31.02, x_mm);
+	double ry = 4.33 + 1.29 * k;
+	double rz = 6.92 + 2.17 * k;
+	double cy = 14.90 + 0.97 * k;
+	double yrel = y_mm + 11.54;
+	double sy = (yrel > 0.0) ? 1.0 : ((yrel < 0.0) ? -1.0 : 0.0);
+	double u = fabs(yrel) - cy;
+	double w = (z_mm - 66.04) / rz;
+	double r, theta, radius, blend, d;
+
+	if (u < 0.0) u = 0.0;
+	u /= ry;
+	r = hypot(u, w);
+	theta = atan2(fabs(w), u);
+	radius = rts_curve_polar(a1, b1, theta) * (1.0 - k) + rts_curve_polar(a2, b2, theta) * k;
+	if (radius < 0.1) radius = 0.1;
+	blend = rts_ramp(18.5, 19.3, x_mm) * rts_ramp(67.6, 66.2, x_mm)
+	        * rts_ramp(0.57, 0.98, r) * rts_ramp(1.25, 1.03, r)
+	        * rts_ramp(0.0, 0.13, u);
+	d = (1.0 / radius - 1.0) * blend;
+	out_off_mm[0] = 0.0;
+	out_off_mm[1] = sy * ry * u * d;
+	out_off_mm[2] = rz * w * d;
+	out_guide[0] = 0.0;
+	out_guide[1] = sy * u / ry;
+	out_guide[2] = w / rz;
+	rts_unit3(out_guide);
+	if (out_blend != NULL)
+		*out_blend = blend;
+}
+
+static int rts_meta_ensure_capacity(
+	struct rt_recipe_surface_meta *meta,
+	uint32_t need_v,
+	uint32_t need_t,
+	int emit_correspondence)
+{
+	if (meta == NULL)
+		return 1;
+	if (need_v > meta->vcount)
+	{
+		float *nbuv = (float *)realloc(meta->bake_uv, (size_t)need_v * 2u * sizeof(float));
+		int8_t *ntsg = (int8_t *)realloc(meta->tan_sign, (size_t)need_v * sizeof(int8_t));
+		if (nbuv) meta->bake_uv = nbuv;
+		if (ntsg) meta->tan_sign = ntsg;
+		if (!nbuv || !ntsg)
+			return 0;
+		memset(meta->bake_uv + (size_t)meta->vcount * 2u, 0,
+		       (size_t)(need_v - meta->vcount) * 2u * sizeof(float));
+		memset(meta->tan_sign + meta->vcount, 0,
+		       (size_t)(need_v - meta->vcount) * sizeof(int8_t));
+		meta->vcount = need_v;
+	}
+	if (need_t > meta->tcount)
+	{
+		uint16_t *np = (uint16_t *)realloc(meta->part_id, (size_t)need_t * sizeof(uint16_t));
+		uint16_t *nb = (uint16_t *)realloc(meta->batch_id, (size_t)need_t * sizeof(uint16_t));
+		uint16_t *nc = (uint16_t *)realloc(meta->chart_id, (size_t)need_t * sizeof(uint16_t));
+		int16_t  *nr = (int16_t *)realloc(meta->rigid_node, (size_t)need_t * sizeof(int16_t));
+		uint32_t *nf = (uint32_t *)realloc(meta->feature_id, (size_t)need_t * sizeof(uint32_t));
+		if (np) meta->part_id = np;
+		if (nb) meta->batch_id = nb;
+		if (nc) meta->chart_id = nc;
+		if (nr) meta->rigid_node = nr;
+		if (nf) meta->feature_id = nf;
+		if (!np || !nb || !nc || !nr || !nf)
+			return 0;
+		memset(meta->part_id + meta->tcount, 0, (size_t)(need_t - meta->tcount) * sizeof(uint16_t));
+		memset(meta->batch_id + meta->tcount, 0, (size_t)(need_t - meta->tcount) * sizeof(uint16_t));
+		memset(meta->chart_id + meta->tcount, 0, (size_t)(need_t - meta->tcount) * sizeof(uint16_t));
+		memset(meta->rigid_node + meta->tcount, 0, (size_t)(need_t - meta->tcount) * sizeof(int16_t));
+		memset(meta->feature_id + meta->tcount, 0, (size_t)(need_t - meta->tcount) * sizeof(uint32_t));
+		if (emit_correspondence)
+		{
+			uint32_t *ns = (uint32_t *)realloc(meta->source_tri, (size_t)need_t * sizeof(uint32_t));
+			float *ncu = (float *)realloc(meta->source_corner_uv, (size_t)need_t * 6u * sizeof(float));
+			if (ns) meta->source_tri = ns;
+			if (ncu) meta->source_corner_uv = ncu;
+			if (!ns || !ncu)
+				return 0;
+			for (uint32_t k = meta->tcount; k < need_t; k++)
+				meta->source_tri[k] = UINT32_MAX;
+			memset(meta->source_corner_uv + (size_t)meta->tcount * 6u, 0,
+			       (size_t)(need_t - meta->tcount) * 6u * sizeof(float));
+		}
+		meta->tcount = need_t;
+	}
+	return 1;
+}
+
+static void rts_encode_clamped_bake_uv(
+	uint16_t zid,
+	const double uv512_in[2],
+	float out_buv[2],
+	double *io_max_rt_err)
+{
+	const struct rt_sniper_r9_atlas_zone *z = rt_recipe_sniper_r9_find_zone(zid);
+	double u512[2], dec[2];
+
+	if (z != NULL)
+	{
+		u512[0] = rts_clamp(uv512_in[0], z->min_uv512[0], z->max_uv512[0]);
+		u512[1] = rts_clamp(uv512_in[1], z->min_uv512[1], z->max_uv512[1]);
+	}
+	else
+	{
+		u512[0] = uv512_in[0];
+		u512[1] = uv512_in[1];
+	}
+	rt_recipe_sniper_r9_encode_uv(zid, u512, out_buv);
+	if (io_max_rt_err != NULL && rt_recipe_sniper_r9_decode_uv(zid, out_buv, dec))
+	{
+		double e0 = fabs(dec[0] - u512[0]);
+		double e1 = fabs(dec[1] - u512[1]);
+		if (e0 > *io_max_rt_err) *io_max_rt_err = e0;
+		if (e1 > *io_max_rt_err) *io_max_rt_err = e1;
+	}
+}
+
+/* Append a generated authored part into out_mesh + meta with exact per-triangle metadata. */
+static int rts_append_authored_part(
+	struct rt_refine_mesh *out_mesh,
+	struct rt_recipe_surface_meta *meta,
+	int emit_correspondence,
+	uint16_t part_id,
+	uint16_t batch_id,
+	uint16_t zone_id,
+	int16_t rigid_node,
+	uint32_t feature_id,
+	uint16_t mat_id,
+	int wmode,
+	const float *pos,
+	const float *nrm,
+	const float *uv,
+	const float *buv,
+	const uint32_t *tris,
+	uint32_t nv,
+	uint32_t nt)
+{
+	uint32_t v0 = out_mesh->vcount;
+	uint32_t t0 = out_mesh->tcount;
+	struct rt_refine_part_desc desc;
+	uint32_t i, t;
+
+	if (nv < 3u || nt == 0u)
+		return 0;
+	memset(&desc, 0, sizeof(desc));
+	desc.pos = pos;
+	desc.nrm = nrm;
+	desc.uv = buv;
+	desc.tris = tris;
+	desc.vcount = nv;
+	desc.tcount = nt;
+	desc.material_id = mat_id;
+	desc.rigid_node = (uint16_t)rigid_node;
+	desc.winding_mode = wmode;
+	if (!rt_mesh_append_part(out_mesh, &desc))
+		return 0;
+
+	if (meta != NULL)
+	{
+		if (!rts_meta_ensure_capacity(meta, out_mesh->vcount, out_mesh->tcount, emit_correspondence))
+			return 0;
+		for (i = 0u; i < nv; i++)
+		{
+			uint32_t gv = v0 + i;
+			const float *mn = out_mesh->nrm + 3u * gv;
+			const float *mt = out_mesh->tan + 3u * gv;
+			const float *mb = out_mesh->bin + 3u * gv;
+			float handed = (mn[1] * mt[2] - mn[2] * mt[1]) * mb[0] +
+			               (mn[2] * mt[0] - mn[0] * mt[2]) * mb[1] +
+			               (mn[0] * mt[1] - mn[1] * mt[0]) * mb[2];
+			out_mesh->uv[2u * gv + 0u] = uv[2u * i + 0u];
+			out_mesh->uv[2u * gv + 1u] = uv[2u * i + 1u];
+			meta->bake_uv[2u * gv + 0u] = buv[2u * i + 0u];
+			meta->bake_uv[2u * gv + 1u] = buv[2u * i + 1u];
+			meta->tan_sign[gv] = (handed < 0.0f) ? (int8_t)-1 : (int8_t)1;
+		}
+		for (t = 0u; t < nt; t++)
+		{
+			uint32_t gt = t0 + t;
+			meta->part_id[gt] = part_id;
+			meta->batch_id[gt] = batch_id;
+			meta->chart_id[gt] = zone_id;
+			meta->rigid_node[gt] = rigid_node;
+			meta->feature_id[gt] = feature_id;
+			if (meta->source_tri != NULL)
+				meta->source_tri[gt] = UINT32_MAX;
+		}
+	}
+	return 1;
+}
+
+/* ---------- Authored Scope Shell, Optical Barrel, Faceplate, Wheel & Joint Builders ---------- */
+
+/* Build r6/build.py::rounded(x, width, height, rx) contour in milli-WU:
+ * 2 * n_arc + 2 * n_flat points (default 36, 12 -> exact 96 points matching r6/build.py). */
+static uint32_t rts_build_scope_rounded_ring(
+	double x_mm, double width, double height, double rx,
+	int n_arc, int n_flat, double *out_xyz_mm)
+{
+	uint32_t cnt = 0u;
+	int i;
+	double flat_half = width - rx;
+
+	/* Right semicircular arc (-pi/2 .. +pi/2) */
+	for (i = 0; i < n_arc; i++)
+	{
+		double a = ((double)i - (double)n_arc * 0.5) * (M_PI / (double)n_arc);
+		out_xyz_mm[3u * cnt + 0u] = x_mm;
+		out_xyz_mm[3u * cnt + 1u] = (flat_half + rx * cos(a)) - 11.54;
+		out_xyz_mm[3u * cnt + 2u] = (height * sin(a)) + 66.045;
+		cnt++;
+	}
+	/* Top flat land (+flat_half -> -flat_half) */
+	for (i = 0; i < n_flat; i++)
+	{
+		double f = (double)i / (double)n_flat;
+		out_xyz_mm[3u * cnt + 0u] = x_mm;
+		out_xyz_mm[3u * cnt + 1u] = (flat_half + (-2.0 * flat_half) * f) - 11.54;
+		out_xyz_mm[3u * cnt + 2u] = height + 66.045;
+		cnt++;
+	}
+	/* Left semicircular arc (+pi/2 .. +3*pi/2) */
+	for (i = 0; i < n_arc; i++)
+	{
+		double a = ((double)i - (double)n_arc * 0.5) * (M_PI / (double)n_arc);
+		out_xyz_mm[3u * cnt + 0u] = x_mm;
+		out_xyz_mm[3u * cnt + 1u] = -(flat_half + rx * cos(a)) - 11.54;
+		out_xyz_mm[3u * cnt + 2u] = -(height * sin(a)) + 66.045;
+		cnt++;
+	}
+	/* Bottom flat land (-flat_half -> +flat_half) */
+	for (i = 0; i < n_flat; i++)
+	{
+		double f = (double)i / (double)n_flat;
+		out_xyz_mm[3u * cnt + 0u] = x_mm;
+		out_xyz_mm[3u * cnt + 1u] = (-flat_half + (2.0 * flat_half) * f) - 11.54;
+		out_xyz_mm[3u * cnt + 2u] = -height + 66.045;
+		cnt++;
+	}
+	return cnt;
+}
+
+/* Build r6/build.py::circle(x, r) contour in milli-WU. */
+static uint32_t rts_build_scope_circle_ring(
+	double x_mm, double r_mm, int n_seg, double *out_xyz_mm)
+{
+	int i;
+	for (i = 0; i < n_seg; i++)
+	{
+		double a = (double)i * (2.0 * M_PI / (double)n_seg);
+		out_xyz_mm[3u * (uint32_t)i + 0u] = x_mm;
+		out_xyz_mm[3u * (uint32_t)i + 1u] = r_mm * cos(a);
+		out_xyz_mm[3u * (uint32_t)i + 2u] = 66.054 + r_mm * sin(a);
+	}
+	return (uint32_t)n_seg;
+}
+
+/* Extract one ordered open boundary ring (low-X or high-X end) from a masked retail region,
+ * subdivided by div with round_mesh.py's q^2.4 spacing and curve.py's corner rounding so
+ * the lofted shell sews watertightly onto the subdivided body. */
+struct rts_edge_key
+{
+	uint32_t a, b;
+};
+
+static int rts_cmp_edge_key(const void *pa, const void *pb)
+{
+	const struct rts_edge_key *ea = (const struct rts_edge_key *)pa;
+	const struct rts_edge_key *eb = (const struct rts_edge_key *)pb;
+	if (ea->a != eb->a) return (ea->a < eb->a) ? -1 : 1;
+	if (ea->b != eb->b) return (ea->b < eb->b) ? -1 : 1;
+	return 0;
+}
+
+static uint32_t rts_extract_region_boundary_ring(
+	const struct rt_recipe_retail_part *rp,
+	const uint8_t *face_mask,
+	int want_high_x,
+	uint32_t div,
+	double corner_strength,
+	double *out_xyz_mm,
+	uint32_t max_pts)
+{
+	uint32_t *wmap = NULL;
+	double *wpos = NULL;
+	struct rts_edge_key *edges = NULL;
+	uint32_t nw = 0u, ec = 0u, t, i;
+	uint32_t open_a[128], open_b[128], nopen = 0u;
+	uint8_t used_e[128];
+	uint32_t best_seq[128], best_n = 0u;
+	double best_mean_x = want_high_x ? -1e9 : 1e9;
+	uint32_t out_n = 0u;
+	double lat_t[8];
+
+	if (rp == NULL || face_mask == NULL || out_xyz_mm == NULL || div < 1u || div > 7u)
+		return 0u;
+
+	for (i = 0u; i <= div; i++)
+	{
+		double q0 = pow((double)(div - i), 2.40);
+		double q1 = pow((double)i, 2.40);
+		lat_t[i] = q1 / (q0 + q1);
+	}
+
+	wmap = (uint32_t *)malloc((size_t)rp->vcount * sizeof(uint32_t));
+	wpos = (double *)malloc((size_t)rp->vcount * 3u * sizeof(double));
+	edges = (struct rts_edge_key *)malloc((size_t)rp->tcount * 3u * sizeof(*edges));
+	if (!wmap || !wpos || !edges)
+	{
+		free(wmap); free(wpos); free(edges);
+		return 0u;
+	}
+	for (i = 0u; i < rp->vcount; i++)
+		wmap[i] = UINT32_MAX;
+
+	for (t = 0u; t < rp->tcount; t++)
+	{
+		uint32_t w3[3];
+		int c;
+		if (!face_mask[t]) continue;
+		for (c = 0; c < 3; c++)
+		{
+			uint32_t vi = rp->tris[3u * t + (uint32_t)c];
+			if (wmap[vi] == UINT32_MAX)
+			{
+				double px = (double)rp->pos[3u * vi + 0u] * 1000.0;
+				double py = (double)rp->pos[3u * vi + 1u] * 1000.0;
+				double pz = (double)rp->pos[3u * vi + 2u] * 1000.0;
+				uint32_t found = UINT32_MAX;
+				for (i = 0u; i < nw; i++)
+				{
+					if (fabs(wpos[3u * i + 0u] - px) < 1e-3 &&
+					    fabs(wpos[3u * i + 1u] - py) < 1e-3 &&
+					    fabs(wpos[3u * i + 2u] - pz) < 1e-3)
+					{
+						found = i;
+						break;
+					}
+				}
+				if (found == UINT32_MAX)
+				{
+					found = nw++;
+					wpos[3u * found + 0u] = px;
+					wpos[3u * found + 1u] = py;
+					wpos[3u * found + 2u] = pz;
+				}
+				wmap[vi] = found;
+			}
+			w3[c] = wmap[vi];
+		}
+		for (c = 0; c < 3; c++)
+		{
+			uint32_t a = w3[c], b = w3[(c + 1) % 3];
+			if (a == b) continue;
+			edges[ec].a = (a < b) ? a : b;
+			edges[ec].b = (a < b) ? b : a;
+			ec++;
+		}
+	}
+
+	qsort(edges, ec, sizeof(*edges), rts_cmp_edge_key);
+	for (i = 0u; i < ec; )
+	{
+		uint32_t run = 1u;
+		while (i + run < ec && edges[i + run].a == edges[i].a && edges[i + run].b == edges[i].b)
+			run++;
+		if (run == 1u && nopen < 128u)
+		{
+			open_a[nopen] = edges[i].a;
+			open_b[nopen] = edges[i].b;
+			nopen++;
+		}
+		i += run;
+	}
+
+	memset(used_e, 0, sizeof(used_e));
+	for (i = 0u; i < nopen; i++)
+	{
+		uint32_t seq[128], sn = 0u;
+		uint32_t cur, start;
+		double mx = 0.0;
+		if (used_e[i]) continue;
+		used_e[i] = 1u;
+		start = open_a[i];
+		cur = open_b[i];
+		seq[sn++] = start;
+		while (cur != start && sn < 128u)
+		{
+			uint32_t k, found = UINT32_MAX;
+			seq[sn++] = cur;
+			for (k = 0u; k < nopen; k++)
+			{
+				if (used_e[k]) continue;
+				if (open_a[k] == cur) { found = open_b[k]; used_e[k] = 1u; break; }
+				if (open_b[k] == cur) { found = open_a[k]; used_e[k] = 1u; break; }
+			}
+			if (found == UINT32_MAX)
+				break;
+			cur = found;
+		}
+		if (cur == start && sn >= 6u)
+		{
+			uint32_t k;
+			for (k = 0u; k < sn; k++)
+				mx += wpos[3u * seq[k] + 0u];
+			mx /= (double)sn;
+			if ((want_high_x && mx > best_mean_x) || (!want_high_x && mx < best_mean_x))
+			{
+				best_mean_x = mx;
+				best_n = sn;
+				memcpy(best_seq, seq, (size_t)sn * sizeof(uint32_t));
+			}
+		}
+	}
+
+	if (best_n >= 6u && best_n * div <= max_pts)
+	{
+		for (i = 0u; i < best_n; i++)
+		{
+			uint32_t a = best_seq[i];
+			uint32_t b = best_seq[(i + 1u) % best_n];
+			uint32_t s;
+			for (s = 0u; s < div; s++)
+			{
+				double f = lat_t[s];
+				double px = wpos[3u * a + 0u] * (1.0 - f) + wpos[3u * b + 0u] * f;
+				double py = wpos[3u * a + 1u] * (1.0 - f) + wpos[3u * b + 1u] * f;
+				double pz = wpos[3u * a + 2u] * (1.0 - f) + wpos[3u * b + 2u] * f;
+				if (corner_strength > 0.0)
+				{
+					double off[3], guide[3], blend = 0.0;
+					rts_scope_corner_eval(px, py, pz, off, guide, &blend);
+					px += off[0] * corner_strength;
+					py += off[1] * corner_strength;
+					pz += off[2] * corner_strength;
+				}
+				out_xyz_mm[3u * out_n + 0u] = px;
+				out_xyz_mm[3u * out_n + 1u] = py;
+				out_xyz_mm[3u * out_n + 2u] = pz;
+				out_n++;
+			}
+		}
+	}
+
+	free(wmap);
+	free(wpos);
+	free(edges);
+	return out_n;
+}
+
+/* Exact r6/build.py::loft() in pure C11: unwraps each closed ring monotonically around
+ * (center_y, 66.045), stitches adjacent rings with angular-midpoint zipper triangulation,
+ * computes angle-weighted smooth outward normals, unwraps perimeter UV with underside seam split. */
+static int rts_build_scope_loft(
+	double *const *rings_mm,
+	const uint32_t *ring_lens,
+	uint32_t n_rings,
+	double center_y,
+	int is_rear,
+	uint16_t mat_id,
+	int wmode,
+	struct rt_refine_mesh *out_mesh,
+	struct rt_recipe_surface_meta *meta,
+	int emit_correspondence,
+	uint32_t *out_tris,
+	double *io_max_rt_err)
+{
+	uint32_t *off = NULL;
+	double *pos_mm = NULL;
+	double *ang_arr = NULL;
+	double *v_param = NULL;
+	double *u512_base = NULL;
+	double *nrm_d = NULL;
+	uint32_t *faces = NULL;
+	uint32_t *seam_map = NULL;
+	float *pos = NULL, *nrm = NULL, *uv = NULL, *buv = NULL;
+	uint32_t total_v = 0u, max_faces = 0u, nf = 0u, extra_v = 0u;
+	uint32_t r, i, f;
+	int ok = 0;
+
+	if (n_rings < 2u)
+		return 0;
+	off = (uint32_t *)malloc((size_t)(n_rings + 1u) * sizeof(uint32_t));
+	if (!off) return 0;
+	off[0] = 0u;
+	for (r = 0u; r < n_rings; r++)
+	{
+		if (ring_lens[r] < 4u) { free(off); return 0; }
+		total_v += ring_lens[r];
+		off[r + 1u] = total_v;
+		if (r + 1u < n_rings)
+			max_faces += ring_lens[r] + ring_lens[r + 1u];
+	}
+
+	pos_mm = (double *)malloc((size_t)total_v * 3u * sizeof(double));
+	ang_arr = (double *)malloc((size_t)(total_v + n_rings) * sizeof(double));
+	v_param = (double *)malloc((size_t)total_v * sizeof(double));
+	u512_base = (double *)malloc((size_t)total_v * sizeof(double));
+	nrm_d = (double *)calloc((size_t)total_v * 3u, sizeof(double));
+	faces = (uint32_t *)malloc((size_t)max_faces * 3u * sizeof(uint32_t));
+	seam_map = (uint32_t *)malloc((size_t)total_v * sizeof(uint32_t));
+	if (!pos_mm || !ang_arr || !v_param || !u512_base || !nrm_d || !faces || !seam_map)
+		goto done;
+
+	/* Normalize & unwrap each loop around (center_y, 66.045) */
+	for (r = 0u; r < n_rings; r++)
+	{
+		uint32_t n = ring_lens[r];
+		double *raw = rings_mm[r];
+		double *tmp_p = (double *)malloc((size_t)n * 3u * sizeof(double));
+		double *tmp_a = (double *)malloc((size_t)n * sizeof(double));
+		double *dst_p = pos_mm + (size_t)off[r] * 3u;
+		double *dst_a = ang_arr + (size_t)(off[r] + r);
+		double unwrap_delta = 0.0;
+		uint32_t start_idx = 0u, best_seam = 0u;
+		double best_abs_a = 1e9, best_d2 = 1e9, perim = 0.0, accum = 0.0;
+		int rev = 0;
+
+		if (!tmp_p || !tmp_a)
+		{
+			free(tmp_p); free(tmp_a);
+			goto done;
+		}
+		for (i = 0u; i < n; i++)
+		{
+			tmp_p[3u * i + 0u] = raw[3u * i + 0u];
+			tmp_p[3u * i + 1u] = raw[3u * i + 1u];
+			tmp_p[3u * i + 2u] = raw[3u * i + 2u];
+			tmp_a[i] = atan2(tmp_p[3u * i + 2u] - 66.045, tmp_p[3u * i + 1u] - center_y);
+		}
+		for (i = 1u; i < n; i++)
+		{
+			double da = tmp_a[i] - tmp_a[i - 1u];
+			while (da > M_PI) da -= 2.0 * M_PI;
+			while (da < -M_PI) da += 2.0 * M_PI;
+			unwrap_delta += da;
+		}
+		if (unwrap_delta < 0.0)
+			rev = 1;
+		for (i = 0u; i < n; i++)
+		{
+			uint32_t si = rev ? (n - 1u - i) : i;
+			double aa = fabs(tmp_a[si]);
+			if (aa < best_abs_a)
+			{
+				best_abs_a = aa;
+				start_idx = i;
+			}
+		}
+		for (i = 0u; i < n; i++)
+		{
+			uint32_t rolled = (start_idx + i) % n;
+			uint32_t si = rev ? (n - 1u - rolled) : rolled;
+			dst_p[3u * i + 0u] = tmp_p[3u * si + 0u];
+			dst_p[3u * i + 1u] = tmp_p[3u * si + 1u];
+			dst_p[3u * i + 2u] = tmp_p[3u * si + 2u];
+			dst_a[i] = tmp_a[si];
+			if (i > 0u)
+			{
+				double da = dst_a[i] - dst_a[i - 1u];
+				while (da > M_PI) da -= 2.0 * M_PI;
+				while (da < -M_PI) da += 2.0 * M_PI;
+				dst_a[i] = dst_a[i - 1u] + da;
+			}
+		}
+		dst_a[n] = dst_a[0] + 2.0 * M_PI;
+
+		/* Compute underside-seam normalized perimeter UV coordinate v in [0, 1) */
+		for (i = 0u; i < n; i++)
+		{
+			double dy = dst_p[3u * i + 1u] - center_y;
+			double dz = dst_p[3u * i + 2u] - 54.0;
+			double d2 = dy * dy + dz * dz;
+			if (d2 < best_d2)
+			{
+				best_d2 = d2;
+				best_seam = i;
+			}
+		}
+		for (i = 0u; i < n; i++)
+		{
+			uint32_t ia = (best_seam + i) % n;
+			uint32_t ib = (best_seam + i + 1u) % n;
+			double dx = dst_p[3u * ib + 0u] - dst_p[3u * ia + 0u];
+			double dy = dst_p[3u * ib + 1u] - dst_p[3u * ia + 1u];
+			double dz = dst_p[3u * ib + 2u] - dst_p[3u * ia + 2u];
+			perim += sqrt(dx * dx + dy * dy + dz * dz);
+		}
+		if (perim < 1e-9) perim = 1.0;
+		for (i = 0u; i < n; i++)
+		{
+			uint32_t ia = (best_seam + i) % n;
+			uint32_t ib = (best_seam + i + 1u) % n;
+			v_param[off[r] + ia] = accum / perim;
+			u512_base[off[r] + ia] = is_rear
+				? (318.0 + (357.0 - 318.0) * ((double)r / (double)(n_rings - 1u)))
+				: (303.0 + dst_p[3u * ia + 0u]);
+			{
+				double dx = dst_p[3u * ib + 0u] - dst_p[3u * ia + 0u];
+				double dy = dst_p[3u * ib + 1u] - dst_p[3u * ia + 1u];
+				double dz = dst_p[3u * ib + 2u] - dst_p[3u * ia + 2u];
+				accum += sqrt(dx * dx + dy * dy + dz * dz);
+			}
+		}
+		free(tmp_p);
+		free(tmp_a);
+	}
+
+	/* Zipper-triangulate adjacent rings by angular midpoints (r6/build.py lines 51-62) */
+	for (r = 0u; r + 1u < n_rings; r++)
+	{
+		uint32_t na = ring_lens[r];
+		uint32_t nb = ring_lens[r + 1u];
+		const double *aa = ang_arr + (size_t)(off[r] + r);
+		const double *ab = ang_arr + (size_t)(off[r + 1u] + r + 1u);
+		uint32_t ia = 0u, ib = 0u;
+
+		while (ia < na || ib < nb)
+		{
+			uint32_t i0 = off[r] + (ia % na);
+			uint32_t k0 = off[r + 1u] + (ib % nb);
+			if (ib == nb || (ia < na && (aa[ia + 1u] + aa[ia]) < (ab[ib + 1u] + ab[ib])))
+			{
+				ia++;
+				faces[3u * nf + 0u] = i0;
+				faces[3u * nf + 1u] = k0;
+				faces[3u * nf + 2u] = off[r] + (ia % na);
+				nf++;
+			}
+			else
+			{
+				ib++;
+				faces[3u * nf + 0u] = i0;
+				faces[3u * nf + 1u] = k0;
+				faces[3u * nf + 2u] = off[r + 1u] + (ib % nb);
+				nf++;
+			}
+		}
+	}
+
+	/* Angle-weighted outward smooth normals (r6/build.py lines 65-72: cross(g, e)) */
+	for (f = 0u; f < nf; f++)
+	{
+		uint32_t idx3[3] = { faces[3u * f + 0u], faces[3u * f + 1u], faces[3u * f + 2u] };
+		const double *p0 = pos_mm + 3u * idx3[0];
+		const double *p1 = pos_mm + 3u * idx3[1];
+		const double *p2 = pos_mm + 3u * idx3[2];
+		double e[3] = { p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2] };
+		double g[3] = { p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2] };
+		double fn[3] = {
+			g[1] * e[2] - g[2] * e[1],
+			g[2] * e[0] - g[0] * e[2],
+			g[0] * e[1] - g[1] * e[0]
+		};
+		int c;
+		if (rts_unit3(fn) <= 1e-12)
+			continue;
+		for (c = 0; c < 3; c++)
+		{
+			const double *pc = pos_mm + 3u * idx3[c];
+			const double *pa = pos_mm + 3u * idx3[(c + 1) % 3];
+			const double *pb = pos_mm + 3u * idx3[(c + 2) % 3];
+			double qv[3] = { pa[0] - pc[0], pa[1] - pc[1], pa[2] - pc[2] };
+			double rv[3] = { pb[0] - pc[0], pb[1] - pc[1], pb[2] - pc[2] };
+			double ang = 1.0;
+			if (rts_unit3(qv) > 1e-12 && rts_unit3(rv) > 1e-12)
+			{
+				double d = rts_clamp(qv[0] * rv[0] + qv[1] * rv[1] + qv[2] * rv[2], -1.0, 1.0);
+				ang = acos(d);
+			}
+			nrm_d[3u * idx3[c] + 0u] += fn[0] * ang;
+			nrm_d[3u * idx3[c] + 1u] += fn[1] * ang;
+			nrm_d[3u * idx3[c] + 2u] += fn[2] * ang;
+		}
+	}
+	for (i = 0u; i < total_v; i++)
+	{
+		if (rts_unit3(nrm_d + 3u * i) <= 1e-12)
+		{
+			nrm_d[3u * i + 0u] = 0.0;
+			nrm_d[3u * i + 1u] = 1.0;
+			nrm_d[3u * i + 2u] = 0.0;
+		}
+	}
+
+	/* Split UV wrap seam duplicates where triangle v_param span > 0.5 */
+	for (i = 0u; i < total_v; i++)
+		seam_map[i] = UINT32_MAX;
+	for (f = 0u; f < nf; f++)
+	{
+		uint32_t a = faces[3u * f + 0u];
+		uint32_t b = faces[3u * f + 1u];
+		uint32_t c = faces[3u * f + 2u];
+		double va = v_param[a], vb = v_param[b], vc = v_param[c];
+		double vmin = va, vmax = va;
+		if (vb < vmin) vmin = vb; if (vb > vmax) vmax = vb;
+		if (vc < vmin) vmin = vc; if (vc > vmax) vmax = vc;
+		if (vmax - vmin > 0.5)
+		{
+			int k;
+			for (k = 0; k < 3; k++)
+			{
+				uint32_t vi = faces[3u * f + (uint32_t)k];
+				if (v_param[vi] < 0.5)
+				{
+					if (seam_map[vi] == UINT32_MAX)
+						seam_map[vi] = total_v + extra_v++;
+					faces[3u * f + (uint32_t)k] = seam_map[vi];
+				}
+			}
+		}
+	}
+
+	{
+		uint32_t nv = total_v + extra_v;
+		pos = (float *)malloc((size_t)nv * 3u * sizeof(float));
+		nrm = (float *)malloc((size_t)nv * 3u * sizeof(float));
+		uv = (float *)malloc((size_t)nv * 2u * sizeof(float));
+		buv = (float *)malloc((size_t)nv * 2u * sizeof(float));
+		if (!pos || !nrm || !uv || !buv)
+			goto done;
+
+		for (i = 0u; i < total_v; i++)
+		{
+			double u512[2] = { u512_base[i], 366.0 + 78.0 * v_param[i] };
+			float btmp[2];
+			pos[3u * i + 0u] = (float)(pos_mm[3u * i + 0u] * 0.001);
+			pos[3u * i + 1u] = (float)(pos_mm[3u * i + 1u] * 0.001);
+			pos[3u * i + 2u] = (float)(pos_mm[3u * i + 2u] * 0.001);
+			nrm[3u * i + 0u] = (float)nrm_d[3u * i + 0u];
+			nrm[3u * i + 1u] = (float)nrm_d[3u * i + 1u];
+			nrm[3u * i + 2u] = (float)nrm_d[3u * i + 2u];
+			uv[2u * i + 0u] = (float)(u512[0] / 512.0);
+			uv[2u * i + 1u] = (float)(u512[1] / 512.0);
+			rts_encode_clamped_bake_uv(32u, u512, btmp, io_max_rt_err);
+			buv[2u * i + 0u] = btmp[0];
+			buv[2u * i + 1u] = btmp[1];
+
+			if (seam_map[i] != UINT32_MAX)
+			{
+				uint32_t di = seam_map[i];
+				double u512_s[2] = { u512_base[i], 366.0 + 78.0 * (v_param[i] + 1.0) };
+				pos[3u * di + 0u] = pos[3u * i + 0u];
+				pos[3u * di + 1u] = pos[3u * i + 1u];
+				pos[3u * di + 2u] = pos[3u * i + 2u];
+				nrm[3u * di + 0u] = nrm[3u * i + 0u];
+				nrm[3u * di + 1u] = nrm[3u * i + 1u];
+				nrm[3u * di + 2u] = nrm[3u * i + 2u];
+				uv[2u * di + 0u] = (float)(u512_s[0] / 512.0);
+				uv[2u * di + 1u] = (float)(u512_s[1] / 512.0);
+				rts_encode_clamped_bake_uv(32u, u512_s, btmp, io_max_rt_err);
+				buv[2u * di + 0u] = btmp[0];
+				buv[2u * di + 1u] = btmp[1];
+			}
+		}
+
+		if (!rts_append_authored_part(out_mesh, meta, emit_correspondence,
+			0u, 0u, 32u, 0, RT_SNIPER_R9_FEAT_SCOPE_SHELL,
+			mat_id, wmode, pos, nrm, uv, buv, faces, nv, nf))
+			goto done;
+		if (out_tris != NULL)
+			*out_tris += nf;
+		ok = 1;
+	}
+
+done:
+	free(off);
+	free(pos_mm);
+	free(ang_arr);
+	free(v_param);
+	free(u512_base);
+	free(nrm_d);
+	free(faces);
+	free(seam_map);
+	free(pos);
+	free(nrm);
+	free(uv);
+	free(buv);
+	return ok;
+}
+
+/* Build the authored rear faceplate (zone 33, r4/build.py relief + r6/panel.py exact 96-pt rim).
+ * Ring 0 matches r6/build.py::rounded(19.352, 18.78, 6.56, 5.15) vertex-for-vertex for a
+ * watertight seam against the scope bezel; interior rings contract smoothly onto the medial
+ * axis with exact r4/build.py waveform/dot/IR window lips and 4 captive screw heads. */
+static int rts_build_rear_faceplate(
+	int quality,
+	uint16_t mat_id,
+	int wmode,
+	struct rt_refine_mesh *out_mesh,
+	struct rt_recipe_surface_meta *meta,
+	int emit_correspondence,
+	uint32_t *out_tris,
+	double *io_max_rt_err)
+{
+	const int n_arc_outer = 36, n_flat_outer = 12; /* exact 96-vertex bezel rim */
+	const uint32_t rim_n = (uint32_t)(2 * n_arc_outer + 2 * n_flat_outer);
+	const int n_arc = (quality == RT_RECIPE_QUALITY_NEAR) ? 36 : 24;
+	const int n_flat = (quality == RT_RECIPE_QUALITY_NEAR) ? 48 : 32;
+	const uint32_t ring_n = (uint32_t)(2 * n_arc + 2 * n_flat);
+	const uint32_t n_inner_rings = (quality == RT_RECIPE_QUALITY_NEAR) ? 23u : 15u;
+	const uint32_t spine_n = (uint32_t)(n_flat + 1);
+	const double flat_half = 18.78 - 5.15; /* 13.63 mm */
+	const double rx = 5.15, height = 6.56;
+	const double cy_off = -11.54, cz_off = 66.045;
+	uint32_t nv = rim_n + n_inner_rings * ring_n + spine_n;
+	uint32_t max_nt = (rim_n + ring_n) + (n_inner_rings - 1u) * ring_n * 2u + (uint32_t)(2 * n_arc + 4 * n_flat);
+	double *rim_mm = NULL;
+	double *ang0 = NULL, *ang1 = NULL;
+	float *pos = NULL, *nrm = NULL, *uv = NULL, *buv = NULL;
+	uint32_t *tris = NULL;
+	uint32_t r, i, ti = 0u, vi = 0u;
+	int ok = 0;
+
+	rim_mm = (double *)malloc((size_t)rim_n * 3u * sizeof(double));
+	ang0 = (double *)malloc((size_t)(rim_n + 1u) * sizeof(double));
+	ang1 = (double *)malloc((size_t)(ring_n + 1u) * sizeof(double));
+	pos = (float *)malloc((size_t)nv * 3u * sizeof(float));
+	nrm = (float *)malloc((size_t)nv * 3u * sizeof(float));
+	uv = (float *)malloc((size_t)nv * 2u * sizeof(float));
+	buv = (float *)malloc((size_t)nv * 2u * sizeof(float));
+	tris = (uint32_t *)malloc((size_t)max_nt * 3u * sizeof(uint32_t));
+	if (!rim_mm || !ang0 || !ang1 || !pos || !nrm || !uv || !buv || !tris)
+		goto done;
+
+	/* Ring 0: exact 96-vertex constant-radius rim matching scope bezel front lip */
+	rts_build_scope_rounded_ring(19.352, 18.78, height, rx, n_arc_outer, n_flat_outer, rim_mm);
+	for (i = 0u; i < rim_n; i++)
+	{
+		double y_mm = rim_mm[3u * i + 1u];
+		double z_mm = rim_mm[3u * i + 2u];
+		double tx = (104.6 - y_mm) / 0.30436;
+		double ty = (213.25 - z_mm) / 0.30353;
+		double u512[2] = { tx, ty };
+		float btmp[2];
+		pos[3u * vi + 0u] = (float)(19.352 * 0.001);
+		pos[3u * vi + 1u] = (float)(y_mm * 0.001);
+		pos[3u * vi + 2u] = (float)(z_mm * 0.001);
+		nrm[3u * vi + 0u] = -1.0f;
+		nrm[3u * vi + 1u] = 0.0f;
+		nrm[3u * vi + 2u] = 0.0f;
+		uv[2u * vi + 0u] = (float)(tx / 512.0);
+		uv[2u * vi + 1u] = (float)(ty / 512.0);
+		rts_encode_clamped_bake_uv(33u, u512, btmp, io_max_rt_err);
+		buv[2u * vi + 0u] = btmp[0];
+		buv[2u * vi + 1u] = btmp[1];
+		ang0[i] = atan2(z_mm - cz_off, y_mm - cy_off);
+		if (i > 0u)
+		{
+			double da = ang0[i] - ang0[i - 1u];
+			while (da > M_PI) da -= 2.0 * M_PI;
+			while (da < -M_PI) da += 2.0 * M_PI;
+			ang0[i] = ang0[i - 1u] + da;
+		}
+		vi++;
+	}
+	ang0[rim_n] = ang0[0] + 2.0 * M_PI;
+
+	/* Interior concentric stadium rings contracting linearly toward medial axis (s: (K-1)/K .. 1/K) */
+	for (r = 0u; r < n_inner_rings; r++)
+	{
+		double s = (double)(n_inner_rings - r) / (double)(n_inner_rings + 1u);
+		double *ring_tmp = (double *)malloc((size_t)ring_n * 3u * sizeof(double));
+		if (!ring_tmp) goto done;
+		rts_build_scope_rounded_ring(19.352, flat_half + rx * s, height * s, rx * s,
+		                             n_arc, n_flat, ring_tmp);
+		for (i = 0u; i < ring_n; i++)
+		{
+			double y_mm = ring_tmp[3u * i + 1u];
+			double z_mm = ring_tmp[3u * i + 2u];
+			double tx = (104.6 - y_mm) / 0.30436;
+			double ty = (213.25 - z_mm) / 0.30353;
+			double h_mm = rts_faceplate_height(tx, ty);
+			const double eps = 0.086;
+			double dx = (rts_faceplate_height(tx + eps, ty) - rts_faceplate_height(tx - eps, ty)) / (2.0 * eps);
+			double dy = (rts_faceplate_height(tx, ty + eps) - rts_faceplate_height(tx, ty - eps)) / (2.0 * eps);
+			double nn[3] = { -1.0, -dx / 0.30436, -dy / 0.30353 };
+			double u512[2] = { tx, ty };
+			float btmp[2];
+			rts_unit3(nn);
+			pos[3u * vi + 0u] = (float)((19.352 + h_mm) * 0.001);
+			pos[3u * vi + 1u] = (float)(y_mm * 0.001);
+			pos[3u * vi + 2u] = (float)(z_mm * 0.001);
+			nrm[3u * vi + 0u] = (float)nn[0];
+			nrm[3u * vi + 1u] = (float)nn[1];
+			nrm[3u * vi + 2u] = (float)nn[2];
+			uv[2u * vi + 0u] = (float)(tx / 512.0);
+			uv[2u * vi + 1u] = (float)(ty / 512.0);
+			rts_encode_clamped_bake_uv(33u, u512, btmp, io_max_rt_err);
+			buv[2u * vi + 0u] = btmp[0];
+			buv[2u * vi + 1u] = btmp[1];
+			if (r == 0u)
+			{
+				ang1[i] = atan2(z_mm - cz_off, y_mm - cy_off);
+				if (i > 0u)
+				{
+					double da = ang1[i] - ang1[i - 1u];
+					while (da > M_PI) da -= 2.0 * M_PI;
+					while (da < -M_PI) da += 2.0 * M_PI;
+					ang1[i] = ang1[i - 1u] + da;
+				}
+			}
+			vi++;
+		}
+		if (r == 0u)
+			ang1[ring_n] = ang1[0] + 2.0 * M_PI;
+		free(ring_tmp);
+	}
+
+	/* Medial spine along z = 66.045 from y = +flat_half to -flat_half (spine_n = n_flat + 1 verts) */
+	{
+		uint32_t spine_base = vi;
+		for (i = 0u; i < spine_n; i++)
+		{
+			double f = (double)i / (double)n_flat;
+			double y_mm = (flat_half - 2.0 * flat_half * f) + cy_off;
+			double z_mm = cz_off;
+			double tx = (104.6 - y_mm) / 0.30436;
+			double ty = (213.25 - z_mm) / 0.30353;
+			double h_mm = rts_faceplate_height(tx, ty);
+			const double eps = 0.086;
+			double dx = (rts_faceplate_height(tx + eps, ty) - rts_faceplate_height(tx - eps, ty)) / (2.0 * eps);
+			double dy = (rts_faceplate_height(tx, ty + eps) - rts_faceplate_height(tx, ty - eps)) / (2.0 * eps);
+			double nn[3] = { -1.0, -dx / 0.30436, -dy / 0.30353 };
+			double u512[2] = { tx, ty };
+			float btmp[2];
+			rts_unit3(nn);
+			pos[3u * vi + 0u] = (float)((19.352 + h_mm) * 0.001);
+			pos[3u * vi + 1u] = (float)(y_mm * 0.001);
+			pos[3u * vi + 2u] = (float)(z_mm * 0.001);
+			nrm[3u * vi + 0u] = (float)nn[0];
+			nrm[3u * vi + 1u] = (float)nn[1];
+			nrm[3u * vi + 2u] = (float)nn[2];
+			uv[2u * vi + 0u] = (float)(tx / 512.0);
+			uv[2u * vi + 1u] = (float)(ty / 512.0);
+			rts_encode_clamped_bake_uv(33u, u512, btmp, io_max_rt_err);
+			buv[2u * vi + 0u] = btmp[0];
+			buv[2u * vi + 1u] = btmp[1];
+			vi++;
+		}
+
+		/* Stitch Ring 0 (rim_n) to Ring 1 (ring_n) via monotonic angular zipper */
+		{
+			uint32_t ia = 0u, ib = 0u;
+			while (ia < rim_n || ib < ring_n)
+			{
+				uint32_t i0 = ia % rim_n;
+				uint32_t k0 = rim_n + (ib % ring_n);
+				if (ib == ring_n || (ia < rim_n && (ang0[ia + 1u] + ang0[ia]) < (ang1[ib + 1u] + ang1[ib])))
+				{
+					ia++;
+					tris[3u * ti + 0u] = i0;
+					tris[3u * ti + 1u] = rim_n + (ib % ring_n);
+					tris[3u * ti + 2u] = ia % rim_n;
+					ti++;
+				}
+				else
+				{
+					ib++;
+					tris[3u * ti + 0u] = i0;
+					tris[3u * ti + 1u] = k0;
+					tris[3u * ti + 2u] = rim_n + (ib % ring_n);
+					ti++;
+				}
+			}
+		}
+
+		/* Connect interior concentric rings with clean quads */
+		for (r = 0u; r + 1u < n_inner_rings; r++)
+		{
+			uint32_t b0 = rim_n + r * ring_n;
+			uint32_t b1 = rim_n + (r + 1u) * ring_n;
+			for (i = 0u; i < ring_n; i++)
+			{
+				uint32_t a = b0 + i;
+				uint32_t b = b0 + ((i + 1u) % ring_n);
+				uint32_t c = b1 + i;
+				uint32_t d = b1 + ((i + 1u) % ring_n);
+				tris[3u * ti + 0u] = a;
+				tris[3u * ti + 1u] = c;
+				tris[3u * ti + 2u] = b;
+				ti++;
+				tris[3u * ti + 0u] = b;
+				tris[3u * ti + 1u] = c;
+				tris[3u * ti + 2u] = d;
+				ti++;
+			}
+		}
+
+		/* Cap innermost ring cleanly onto the medial spine */
+		{
+			uint32_t inner_base = rim_n + (n_inner_rings - 1u) * ring_n;
+			uint32_t s_right = spine_base;
+			uint32_t s_left = spine_base + (uint32_t)n_flat;
+			/* Right arc fan (0 .. n_arc) -> spine[0] */
+			for (i = 0u; i < (uint32_t)n_arc; i++)
+			{
+				tris[3u * ti + 0u] = inner_base + i;
+				tris[3u * ti + 1u] = s_right;
+				tris[3u * ti + 2u] = inner_base + i + 1u;
+				ti++;
+			}
+			/* Top flat strip (n_arc .. n_arc + n_flat) -> spine[0 .. n_flat] */
+			for (i = 0u; i < (uint32_t)n_flat; i++)
+			{
+				uint32_t a = inner_base + (uint32_t)n_arc + i;
+				uint32_t b = inner_base + (uint32_t)n_arc + i + 1u;
+				uint32_t c = spine_base + i;
+				uint32_t d = spine_base + i + 1u;
+				tris[3u * ti + 0u] = a;
+				tris[3u * ti + 1u] = c;
+				tris[3u * ti + 2u] = b;
+				ti++;
+				tris[3u * ti + 0u] = b;
+				tris[3u * ti + 1u] = c;
+				tris[3u * ti + 2u] = d;
+				ti++;
+			}
+			/* Left arc fan (n_arc + n_flat .. 2*n_arc + n_flat) -> spine[n_flat] */
+			for (i = 0u; i < (uint32_t)n_arc; i++)
+			{
+				uint32_t a = inner_base + (uint32_t)(n_arc + n_flat) + i;
+				uint32_t b = inner_base + (uint32_t)(n_arc + n_flat) + i + 1u;
+				tris[3u * ti + 0u] = a;
+				tris[3u * ti + 1u] = s_left;
+				tris[3u * ti + 2u] = b;
+				ti++;
+			}
+			/* Bottom flat strip (2*n_arc + n_flat .. ring_n) -> spine[n_flat .. 0] */
+			for (i = 0u; i < (uint32_t)n_flat; i++)
+			{
+				uint32_t a = inner_base + (uint32_t)(2 * n_arc + n_flat) + i;
+				uint32_t b = inner_base + ((uint32_t)(2 * n_arc + n_flat) + i + 1u) % ring_n;
+				uint32_t c = spine_base + (uint32_t)n_flat - i;
+				uint32_t d = spine_base + (uint32_t)n_flat - i - 1u;
+				tris[3u * ti + 0u] = a;
+				tris[3u * ti + 1u] = c;
+				tris[3u * ti + 2u] = b;
+				ti++;
+				tris[3u * ti + 0u] = b;
+				tris[3u * ti + 1u] = c;
+				tris[3u * ti + 2u] = d;
+				ti++;
+			}
+		}
+	}
+
+	if (!rts_append_authored_part(out_mesh, meta, emit_correspondence,
+		0u, 0u, 33u, 0, RT_SNIPER_R9_FEAT_REAR_FACEPLATE,
+		mat_id, wmode, pos, nrm, uv, buv, tris, vi, ti))
+		goto done;
+	if (out_tris != NULL)
+		*out_tris += ti;
+	ok = 1;
+
+done:
+	free(rim_mm);
+	free(ang0);
+	free(ang1);
+	free(pos);
+	free(nrm);
+	free(uv);
+	free(buv);
+	free(tris);
+	return ok;
+}
+
+/* Exact r7/build.py 16-flute machined closed-lathe wheel for batch 2 (frame ophandle, zone 34). */
+static int rts_build_machined_wheel(
+	int quality,
+	uint16_t mat_id,
+	int wmode,
+	struct rt_refine_mesh *out_mesh,
+	struct rt_recipe_surface_meta *meta,
+	int emit_correspondence,
+	uint32_t *out_tris,
+	double *io_max_rt_err)
+{
+	static const double rows[18][3] = {
+		{  7.400, 1.680, 0.0 }, {  7.470, 1.820, 0.0 }, { 12.550, 2.270, 0.0 },
+		{ 12.720, 2.310, 0.0 }, { 13.620, 2.890, 0.0 }, { 13.780, 2.943, 0.0 },
+		{ 14.050, 2.949, 0.2 }, { 14.400, 2.952, 1.0 }, { 18.310, 2.952, 1.0 },
+		{ 18.620, 2.948, 0.2 }, { 18.760, 2.936, 0.0 }, { 18.890, 2.860, 0.0 },
+		{ 18.936, 2.780, 0.0 }, { 18.936, 2.190, 0.0 }, { 18.860, 2.080, 0.0 },
+		{ 18.720, 2.040, 0.0 }, { 14.140, 1.310, 0.0 }, { 13.995, 1.230, 0.0 }
+	};
+	const uint32_t nrows = 18u;
+	const uint32_t L = (quality == RT_RECIPE_QUALITY_NEAR) ? 96u : 64u;
+	uint32_t base_nv = nrows * L + 2u;
+	uint32_t nv = base_nv + nrows; /* +nrows seam duplicates */
+	uint32_t nt = (nrows - 1u) * L * 2u + 2u * L;
+	double *q_mm = NULL, *a_uv = NULL, *nrm_d = NULL;
+	uint32_t *tris = NULL;
+	float *pos = NULL, *nrm = NULL, *uv = NULL, *buv = NULL;
+	uint32_t r, i, ti = 0u;
+	int ok = 0;
+
+	q_mm = (double *)malloc((size_t)nv * 3u * sizeof(double));
+	a_uv = (double *)malloc((size_t)nv * 2u * sizeof(double));
+	nrm_d = (double *)calloc((size_t)base_nv * 3u, sizeof(double));
+	tris = (uint32_t *)malloc((size_t)nt * 3u * sizeof(uint32_t));
+	pos = (float *)malloc((size_t)nv * 3u * sizeof(float));
+	nrm = (float *)malloc((size_t)nv * 3u * sizeof(float));
+	uv = (float *)malloc((size_t)nv * 2u * sizeof(float));
+	buv = (float *)malloc((size_t)nv * 2u * sizeof(float));
+	if (!q_mm || !a_uv || !nrm_d || !tris || !pos || !nrm || !uv || !buv)
+		goto done;
+
+	for (r = 0u; r < nrows; r++)
+	{
+		for (i = 0u; i < L; i++)
+		{
+			uint32_t vi = r * L + i;
+			double ang = (double)i * (2.0 * M_PI / (double)L);
+			double tc = cos(16.0 * ang);
+			double tooth = (tc > 0.0) ? (tc * tc) : 0.0;
+			double rr = rows[r][1] - 0.215 * rows[r][2] * tooth;
+			q_mm[3u * vi + 0u] = 34.58 + rr * cos(ang);
+			q_mm[3u * vi + 1u] = rows[r][0];
+			q_mm[3u * vi + 2u] = 42.307 + rr * sin(ang);
+			a_uv[2u * vi + 0u] = 12.0 + 96.0 * (double)i / (double)L;
+			a_uv[2u * vi + 1u] = 6.0 + 2.5 * (double)r;
+		}
+	}
+	/* Two end cap centers */
+	q_mm[3u * (nrows * L + 0u) + 0u] = 34.58;
+	q_mm[3u * (nrows * L + 0u) + 1u] = rows[0][0];
+	q_mm[3u * (nrows * L + 0u) + 2u] = 42.307;
+	a_uv[2u * (nrows * L + 0u) + 0u] = 60.0;
+	a_uv[2u * (nrows * L + 0u) + 1u] = 6.0;
+
+	q_mm[3u * (nrows * L + 1u) + 0u] = 34.58;
+	q_mm[3u * (nrows * L + 1u) + 1u] = rows[nrows - 1u][0];
+	q_mm[3u * (nrows * L + 1u) + 2u] = 42.307;
+	a_uv[2u * (nrows * L + 1u) + 0u] = 60.0;
+	a_uv[2u * (nrows * L + 1u) + 1u] = 6.0 + 2.5 * (double)(nrows - 1u);
+
+	for (r = 1u; r < nrows; r++)
+	{
+		for (i = 0u; i < L; i++)
+		{
+			uint32_t a = (r - 1u) * L + i;
+			uint32_t b = (r - 1u) * L + ((i + 1u) % L);
+			tris[3u * ti + 0u] = a; tris[3u * ti + 1u] = b; tris[3u * ti + 2u] = a + L; ti++;
+			tris[3u * ti + 0u] = b; tris[3u * ti + 1u] = b + L; tris[3u * ti + 2u] = a + L; ti++;
+		}
+	}
+	for (i = 0u; i < L; i++)
+	{
+		uint32_t a = i, b = (i + 1u) % L;
+		tris[3u * ti + 0u] = a; tris[3u * ti + 1u] = nrows * L + 0u; tris[3u * ti + 2u] = b; ti++;
+	}
+	for (i = 0u; i < L; i++)
+	{
+		uint32_t a = (nrows - 1u) * L + i, b = (nrows - 1u) * L + ((i + 1u) % L);
+		tris[3u * ti + 0u] = a; tris[3u * ti + 1u] = b; tris[3u * ti + 2u] = nrows * L + 1u; ti++;
+	}
+
+	/* Angle-weighted smooth normals (r7/build.py lines 65-72) */
+	for (ti = 0u; ti < nt; ti++)
+	{
+		uint32_t idx3[3] = { tris[3u * ti + 0u], tris[3u * ti + 1u], tris[3u * ti + 2u] };
+		const double *p0 = q_mm + 3u * idx3[0];
+		const double *p1 = q_mm + 3u * idx3[1];
+		const double *p2 = q_mm + 3u * idx3[2];
+		double e1[3] = { p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2] };
+		double e2[3] = { p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2] };
+		double fn[3] = {
+			e2[1] * e1[2] - e2[2] * e1[1],
+			e2[2] * e1[0] - e2[0] * e1[2],
+			e2[0] * e1[1] - e2[1] * e1[0]
+		};
+		int c;
+		if (rts_unit3(fn) <= 1e-12) continue;
+		for (c = 0; c < 3; c++)
+		{
+			const double *pc = q_mm + 3u * idx3[c];
+			const double *pa = q_mm + 3u * idx3[(c + 1) % 3];
+			const double *pb = q_mm + 3u * idx3[(c + 2) % 3];
+			double qv[3] = { pa[0] - pc[0], pa[1] - pc[1], pa[2] - pc[2] };
+			double rv[3] = { pb[0] - pc[0], pb[1] - pc[1], pb[2] - pc[2] };
+			double ang = 1.0;
+			if (rts_unit3(qv) > 1e-12 && rts_unit3(rv) > 1e-12)
+				ang = acos(rts_clamp(qv[0] * rv[0] + qv[1] * rv[1] + qv[2] * rv[2], -1.0, 1.0));
+			nrm_d[3u * idx3[c] + 0u] += fn[0] * ang;
+			nrm_d[3u * idx3[c] + 1u] += fn[1] * ang;
+			nrm_d[3u * idx3[c] + 2u] += fn[2] * ang;
+		}
+	}
+	for (i = 0u; i < base_nv; i++)
+		if (rts_unit3(nrm_d + 3u * i) <= 1e-12) { nrm_d[3u * i + 1u] = 1.0; }
+
+	/* Seam duplicates for unwrapped fluting (r7/build.py lines 76-80) */
+	for (r = 0u; r < nrows; r++)
+	{
+		uint32_t src = r * L;
+		uint32_t dst = base_nv + r;
+		q_mm[3u * dst + 0u] = q_mm[3u * src + 0u];
+		q_mm[3u * dst + 1u] = q_mm[3u * src + 1u];
+		q_mm[3u * dst + 2u] = q_mm[3u * src + 2u];
+		a_uv[2u * dst + 0u] = a_uv[2u * src + 0u] + 96.0;
+		a_uv[2u * dst + 1u] = a_uv[2u * src + 1u];
+	}
+	for (ti = 0u; ti < nt; ti++)
+	{
+		uint32_t a = tris[3u * ti + 0u], b = tris[3u * ti + 1u], c = tris[3u * ti + 2u];
+		double ua = a_uv[2u * a], ub = a_uv[2u * b], uc = a_uv[2u * c];
+		double umin = ua, umax = ua;
+		if (ub < umin) umin = ub; if (ub > umax) umax = ub;
+		if (uc < umin) umin = uc; if (uc > umax) umax = uc;
+		if (umax - umin > 60.0)
+		{
+			int k;
+			for (k = 0; k < 3; k++)
+			{
+				uint32_t vi = tris[3u * ti + (uint32_t)k];
+				if (vi < nrows * L && (vi % L) == 0u)
+					tris[3u * ti + (uint32_t)k] = base_nv + vi / L;
+			}
+		}
+	}
+
+	for (i = 0u; i < nv; i++)
+	{
+		uint32_t ni = (i < base_nv) ? i : ((i - base_nv) * L);
+		float btmp[2];
+		pos[3u * i + 0u] = (float)(q_mm[3u * i + 0u] * 0.001);
+		pos[3u * i + 1u] = (float)(q_mm[3u * i + 1u] * 0.001);
+		pos[3u * i + 2u] = (float)(q_mm[3u * i + 2u] * 0.001);
+		nrm[3u * i + 0u] = (float)nrm_d[3u * ni + 0u];
+		nrm[3u * i + 1u] = (float)nrm_d[3u * ni + 1u];
+		nrm[3u * i + 2u] = (float)nrm_d[3u * ni + 2u];
+		uv[2u * i + 0u] = (float)(a_uv[2u * i + 0u] / 512.0);
+		uv[2u * i + 1u] = (float)(a_uv[2u * i + 1u] / 512.0);
+		rts_encode_clamped_bake_uv(34u, a_uv + 2u * i, btmp, io_max_rt_err);
+		buv[2u * i + 0u] = btmp[0];
+		buv[2u * i + 1u] = btmp[1];
+	}
+
+	if (!rts_append_authored_part(out_mesh, meta, emit_correspondence,
+		0u, 2u, 34u, 2, RT_SNIPER_R9_FEAT_MACHINED_WHEEL,
+		mat_id, wmode, pos, nrm, uv, buv, tris, nv, nt))
+		goto done;
+	if (out_tris != NULL)
+		*out_tris += nt;
+	ok = 1;
+
+done:
+	free(q_mm); free(a_uv); free(nrm_d); free(tris);
+	free(pos); free(nrm); free(uv); free(buv);
+	return ok;
+}
+
+/* Exact r9/build.py::joint(side) rolled receiver-to-stock seals (both sides, batch 4, zone 35). */
+static int rts_build_joint_seals(
+	uint16_t mat_id,
+	int wmode,
+	struct rt_refine_mesh *out_mesh,
+	struct rt_recipe_surface_meta *meta,
+	int emit_correspondence,
+	uint32_t *out_tris,
+	double *io_max_rt_err)
+{
+	static const double prof[3][3] = {
+		{ -61.60, 6.71, 24.25 },
+		{ -63.13, 8.55, 36.45 },
+		{ -67.16, 6.81, 43.09 }
+	};
+	static const double bands[13][2] = {
+		{ -1.62, -0.400 }, { -1.57,  0.100 }, { -1.36,  0.350 }, { -1.17,  0.390 },
+		{ -0.92,  0.390 }, { -0.68,  0.210 }, { -0.46,  0.095 }, {  0.38,  0.106 },
+		{  0.62,  0.245 }, {  0.76,  0.359 }, {  0.98,  0.360 }, {  1.20,  0.162 },
+		{  1.30, -0.450 }
+	};
+	const uint32_t rows = 30u;
+	const uint32_t cols = 13u;
+	const uint32_t nv = rows * cols;
+	const uint32_t nt = (rows - 1u) * cols * 2u;
+	int side_idx;
+
+	for (side_idx = 0; side_idx < 2; side_idx++)
+	{
+		double side = (side_idx == 0) ? -1.0 : 1.0;
+		double *p_mm = (double *)malloc((size_t)nv * 3u * sizeof(double));
+		double *nrm_d = (double *)calloc((size_t)nv * 3u, sizeof(double));
+		float *pos = (float *)malloc((size_t)nv * 3u * sizeof(float));
+		float *nrm = (float *)malloc((size_t)nv * 3u * sizeof(float));
+		float *uv = (float *)malloc((size_t)nv * 2u * sizeof(float));
+		float *buv = (float *)malloc((size_t)nv * 2u * sizeof(float));
+		uint32_t *tris = (uint32_t *)malloc((size_t)nt * 3u * sizeof(uint32_t));
+		uint32_t r, c, ti = 0u, i;
+		int ok_side;
+
+		if (!p_mm || !nrm_d || !pos || !nrm || !uv || !buv || !tris)
+		{
+			free(p_mm); free(nrm_d); free(pos); free(nrm); free(uv); free(buv); free(tris);
+			return 0;
+		}
+		for (r = 0u; r < rows; r++)
+		{
+			double t = (r < 17u) ? ((double)r / 16.0) : (1.03 + (2.0 - 1.03) * ((double)(r - 17u) / 12.0));
+			double sp[3];
+			int d;
+			for (d = 0; d < 3; d++)
+			{
+				if (t <= 1.0) sp[d] = prof[0][d] + (prof[1][d] - prof[0][d]) * t;
+				else sp[d] = prof[1][d] + (prof[2][d] - prof[1][d]) * (t - 1.0);
+			}
+			for (c = 0u; c < cols; c++)
+			{
+				uint32_t vi = r * cols + c;
+				double py = sp[1] + bands[c][1] - ((r == 0u || r + 1u == rows) ? 0.57 : 0.0);
+				double q0 = 0.75 + bands[c][0] * 0.14;
+				double q1 = t * 0.45 + 0.05;
+				double u512[2];
+				float btmp[2];
+				p_mm[3u * vi + 0u] = sp[0] + bands[c][0];
+				p_mm[3u * vi + 1u] = py * side;
+				p_mm[3u * vi + 2u] = sp[2];
+				u512[0] = -((q0 * 0.96 + 0.02) + 0.0) * 128.0;
+				u512[1] = (((q1 * 0.96 + 0.02) + 2.0) * 0.25 - 1.0) * 512.0;
+				uv[2u * vi + 0u] = (float)q0;
+				uv[2u * vi + 1u] = (float)q1;
+				rts_encode_clamped_bake_uv(35u, u512, btmp, io_max_rt_err);
+				buv[2u * vi + 0u] = btmp[0];
+				buv[2u * vi + 1u] = btmp[1];
+			}
+		}
+		for (r = 0u; r + 1u < rows; r++)
+		{
+			for (c = 0u; c < cols; c++)
+			{
+				uint32_t a = r * cols + c;
+				uint32_t b = r * cols + ((c + 1u) % cols);
+				if (side < 0.0)
+				{
+					tris[3u * ti + 0u] = a; tris[3u * ti + 1u] = b + cols; tris[3u * ti + 2u] = b; ti++;
+					tris[3u * ti + 0u] = a; tris[3u * ti + 1u] = a + cols; tris[3u * ti + 2u] = b + cols; ti++;
+				}
+				else
+				{
+					tris[3u * ti + 0u] = a; tris[3u * ti + 1u] = b; tris[3u * ti + 2u] = b + cols; ti++;
+					tris[3u * ti + 0u] = a; tris[3u * ti + 1u] = b + cols; tris[3u * ti + 2u] = a + cols; ti++;
+				}
+			}
+		}
+		for (ti = 0u; ti < nt; ti++)
+		{
+			uint32_t a = tris[3u * ti + 0u], b = tris[3u * ti + 1u], c2 = tris[3u * ti + 2u];
+			double e1[3] = { p_mm[3u * b] - p_mm[3u * a], p_mm[3u * b + 1u] - p_mm[3u * a + 1u], p_mm[3u * b + 2u] - p_mm[3u * a + 2u] };
+			double e2[3] = { p_mm[3u * c2] - p_mm[3u * a], p_mm[3u * c2 + 1u] - p_mm[3u * a + 1u], p_mm[3u * c2 + 2u] - p_mm[3u * a + 2u] };
+			double fn[3] = { e2[1] * e1[2] - e2[2] * e1[1], e2[2] * e1[0] - e2[0] * e1[2], e2[0] * e1[1] - e2[1] * e1[0] };
+			if (rts_unit3(fn) > 1e-12)
+			{
+				nrm_d[3u * a] += fn[0]; nrm_d[3u * a + 1u] += fn[1]; nrm_d[3u * a + 2u] += fn[2];
+				nrm_d[3u * b] += fn[0]; nrm_d[3u * b + 1u] += fn[1]; nrm_d[3u * b + 2u] += fn[2];
+				nrm_d[3u * c2] += fn[0]; nrm_d[3u * c2 + 1u] += fn[1]; nrm_d[3u * c2 + 2u] += fn[2];
+			}
+		}
+		for (i = 0u; i < nv; i++)
+		{
+			if (rts_unit3(nrm_d + 3u * i) <= 1e-12) nrm_d[3u * i + 1u] = side;
+			pos[3u * i + 0u] = (float)(p_mm[3u * i + 0u] * 0.001);
+			pos[3u * i + 1u] = (float)(p_mm[3u * i + 1u] * 0.001);
+			pos[3u * i + 2u] = (float)(p_mm[3u * i + 2u] * 0.001);
+			nrm[3u * i + 0u] = (float)nrm_d[3u * i + 0u];
+			nrm[3u * i + 1u] = (float)nrm_d[3u * i + 1u];
+			nrm[3u * i + 2u] = (float)nrm_d[3u * i + 2u];
+		}
+		ok_side = rts_append_authored_part(out_mesh, meta, emit_correspondence,
+			1u, 4u, 35u, 0, RT_SNIPER_R9_FEAT_JOINT_SEAL,
+			mat_id, wmode, pos, nrm, uv, buv, tris, nv, nt);
+		free(p_mm); free(nrm_d); free(pos); free(nrm); free(uv); free(buv); free(tris);
+		if (!ok_side) return 0;
+		if (out_tris != NULL)
+			*out_tris += nt;
+	}
+	return 1;
+}
 
 static uint16_t rts_pick_zone_for_retail_face(uint16_t part_id, int16_t node, const double uv512[2])
 {
@@ -1191,6 +2669,67 @@ static uint16_t rts_pick_zone_for_retail_face(uint16_t part_id, int16_t node, co
 	return 22u; /* composite stock */
 }
 
+/* Spatial + UV region classifier on retail part 0 (order-independent across node reassembly). */
+enum
+{
+	RTS_REGION_KEEP       = 0,
+	RTS_REGION_FACEPLATE  = 1,
+	RTS_REGION_REAR_BEZEL = 2,
+	RTS_REGION_TUBE       = 3
+};
+
+static uint8_t rts_classify_metal_face(const struct rt_recipe_retail_part *rp, uint32_t st)
+{
+	uint32_t i0 = rp->tris[3u * st + 0u];
+	uint32_t i1 = rp->tris[3u * st + 1u];
+	uint32_t i2 = rp->tris[3u * st + 2u];
+	double xmin = 1e9, xmax = -1e9, zmin = 1e9, zmax = -1e9;
+	double umin = 1e9, umax = -1e9, vmin = 1e9, vmax = -1e9;
+	uint32_t idx[3] = { i0, i1, i2 };
+	int c;
+
+	if ((int16_t)rp->nodes2[2u * i0] != 0)
+		return RTS_REGION_KEEP;
+
+	for (c = 0; c < 3; c++)
+	{
+		double px = (double)rp->pos[3u * idx[c] + 0u] * 1000.0;
+		double pz = (double)rp->pos[3u * idx[c] + 2u] * 1000.0;
+		double pu = (double)rp->uv[2u * idx[c] + 0u] * 512.0;
+		double pv = (double)rp->uv[2u * idx[c] + 1u] * 512.0;
+		if (px < xmin) xmin = px; if (px > xmax) xmax = px;
+		if (pz < zmin) zmin = pz; if (pz > zmax) zmax = pz;
+		if (pu < umin) umin = pu; if (pu > umax) umax = pu;
+		if (pv < vmin) vmin = pv; if (pv > vmax) vmax = pv;
+	}
+	if (xmax < 20.5 && xmin > 18.5 && vmin > 460.0)
+		return RTS_REGION_FACEPLATE;
+	if (xmin > 18.0 && xmax < 32.0 && zmin > 55.0 && zmax < 77.0)
+		return RTS_REGION_REAR_BEZEL;
+	if (xmin > 60.0 && xmax < 127.0 && umin > 315.0 && umax < 445.0 && vmin > 352.0 && vmax < 460.0)
+		return RTS_REGION_TUBE;
+	return RTS_REGION_KEEP;
+}
+
+/* Convex-edge beveling (exact round_mesh.py parameters) + div lattice subdivision +
+ * curve.py scope rounding + r3/finish.py normal alignment + r7/build.py loop rounding. */
+struct rts_bevel_edge
+{
+	uint32_t w0, w1;
+	uint32_t face;
+	uint8_t  edge;
+	uint32_t va, vb, vc;
+};
+
+static int rts_cmp_bevel_edge(const void *pa, const void *pb)
+{
+	const struct rts_bevel_edge *ea = (const struct rts_bevel_edge *)pa;
+	const struct rts_bevel_edge *eb = (const struct rts_bevel_edge *)pb;
+	if (ea->w0 != eb->w0) return (ea->w0 < eb->w0) ? -1 : 1;
+	if (ea->w1 != eb->w1) return (ea->w1 < eb->w1) ? -1 : 1;
+	return 0;
+}
+
 static int rts_build_from_retail_only(
 	const struct rt_sniper_r9_input *in,
 	int quality,
@@ -1201,48 +2740,76 @@ static int rts_build_from_retail_only(
 	uint32_t div = (quality == RT_RECIPE_QUALITY_NEAR) ? 4u : 3u;
 	uint32_t v_per_tri = (div + 1u) * (div + 2u) / 2u;
 	uint32_t t_per_tri = div * div;
-	uint32_t batch_src_t[RT_RECIPE_SNIPER_R9_BATCH_COUNT];
-	uint32_t total_v = 0u, total_t = 0u;
-	/* Side window adds 28 * 80 + 1 = 2241 verts, 27 * 80 * 2 + 80 = 4400 tris */
-	const uint32_t win_v = 28u * 80u + 1u;
-	const uint32_t win_t = 27u * 80u * 2u + 80u;
+	uint8_t *metal_region = NULL;
+	uint8_t *rear_mask = NULL;
+	uint8_t *tube_mask = NULL;
+	uint32_t n_face_src = 0u, n_rear_src = 0u, n_tube_src = 0u;
+	int use_authored_scope = 0;
+	double corner_strength_used = 0.0;
 	struct rt_recipe_surface_meta local_meta;
 	struct rt_recipe_surface_meta *meta;
-	uint32_t bi;
+	uint32_t bi, st;
 	double max_rt_err = 0.0;
-	uint32_t scope_tris = 0u, face_tris = 0u, wheel_tris = 0u;
+	uint32_t scope_tris = 0u, face_tris = 0u, wheel_tris = 0u, joint_tris = 0u;
+	const uint32_t win_t = 27u * 80u * 2u + 80u;
 	int wmode = (in->winding_mode == RT_REFINE_WINDING_CW)
 		? RT_REFINE_WINDING_CW : RT_REFINE_WINDING_CCW;
+	double lat_w[28][3];
+	uint32_t row_off[8];
+	uint32_t y, x, li = 0u;
 
-	memset(batch_src_t, 0, sizeof(batch_src_t));
 	rt_recipe_surface_meta_init(&local_meta);
 	meta = (out_meta != NULL) ? out_meta : &local_meta;
 
-	for (bi = 0u; bi < RT_RECIPE_SNIPER_R9_BATCH_COUNT; bi++)
+	if (in->retail_part0.pos == NULL || in->retail_part0.uv == NULL ||
+	    in->retail_part0.tris == NULL || in->retail_part0.nodes2 == NULL ||
+	    in->retail_part2.pos == NULL || in->retail_part2.uv == NULL ||
+	    in->retail_part2.tris == NULL || in->retail_part2.nodes2 == NULL)
+		return 0;
+
+	/* Precompute normalized round_mesh.py barycentric lattice (q^2.40) */
+	for (y = 0u; y <= div; y++)
 	{
-		uint16_t pk = k_sniper_r9_batches[bi].part_id;
-		int16_t nd = k_sniper_r9_batches[bi].rigid_node;
-		const struct rt_recipe_retail_part *rp = (pk == 0u) ? &in->retail_part0 : &in->retail_part2;
-		uint32_t t;
-		if (rp->pos == NULL || rp->uv == NULL || rp->tris == NULL || rp->nodes2 == NULL)
-			return 0;
-		for (t = 0u; t < rp->tcount; t++)
+		row_off[y] = li;
+		for (x = 0u; x <= div - y; x++)
 		{
-			uint32_t i0 = rp->tris[3u * t];
-			if ((int16_t)rp->nodes2[2u * i0] == nd)
-				batch_src_t[bi]++;
+			uint32_t z = div - x - y;
+			double qz = pow((double)z, 2.40);
+			double qx = pow((double)x, 2.40);
+			double qy = pow((double)y, 2.40);
+			double qs = qz + qx + qy;
+			lat_w[li][0] = qz / qs;
+			lat_w[li][1] = qx / qs;
+			lat_w[li][2] = qy / qs;
+			li++;
 		}
-		total_v += batch_src_t[bi] * v_per_tri;
-		total_t += batch_src_t[bi] * t_per_tri;
 	}
 
-	total_v += win_v;
-	total_t += win_t;
-	if (!rt_refine_mesh_reserve(out_mesh, total_v, total_t))
-		return 0;
-	if (!rts_alloc_meta(meta, total_v, total_t, in->emit_correspondence))
+	/* Classify retail part 0 faces into kept body vs authored faceplate / rear bezel / barrel */
+	metal_region = (uint8_t *)calloc((size_t)in->retail_part0.tcount, 1u);
+	rear_mask = (uint8_t *)calloc((size_t)in->retail_part0.tcount, 1u);
+	tube_mask = (uint8_t *)calloc((size_t)in->retail_part0.tcount, 1u);
+	if (!metal_region || !rear_mask || !tube_mask)
 	{
-		rt_refine_mesh_free(out_mesh);
+		free(metal_region); free(rear_mask); free(tube_mask);
+		return 0;
+	}
+	for (st = 0u; st < in->retail_part0.tcount; st++)
+	{
+		uint8_t reg = rts_classify_metal_face(&in->retail_part0, st);
+		metal_region[st] = reg;
+		if (reg == RTS_REGION_FACEPLATE) n_face_src++;
+		else if (reg == RTS_REGION_REAR_BEZEL) { n_rear_src++; rear_mask[st] = 1u; }
+		else if (reg == RTS_REGION_TUBE) { n_tube_src++; tube_mask[st] = 1u; }
+	}
+	/* Require exact stock scope/faceplate/barrel region counts before replacing */
+	if (n_face_src == 12u && n_rear_src == 58u && n_tube_src == 48u)
+		use_authored_scope = 1;
+
+	/* Reserve generous initial capacity for out_mesh and meta */
+	if (!rt_refine_mesh_reserve(out_mesh, 65536u, 70000u))
+	{
+		free(metal_region); free(rear_mask); free(tube_mask);
 		return 0;
 	}
 
@@ -1251,275 +2818,801 @@ static int rts_build_from_retail_only(
 		uint16_t pk = k_sniper_r9_batches[bi].part_id;
 		int16_t nd = k_sniper_r9_batches[bi].rigid_node;
 		const struct rt_recipe_retail_part *rp = (pk == 0u) ? &in->retail_part0 : &in->retail_part2;
-		uint32_t nt_src = batch_src_t[bi];
-		uint32_t nv = nt_src * v_per_tri;
-		uint32_t nt = nt_src * t_per_tri;
-		float *pos = NULL, *nrm = NULL, *uv = NULL, *buv = NULL;
-		uint32_t *tris = NULL;
-		uint16_t *t_zones = NULL;
-		uint32_t *t_src = NULL;
-		float *t_cuv = NULL;
+		uint16_t mat_id = rp->material_id ? rp->material_id : (uint16_t)(10u + pk);
 		uint32_t v0 = out_mesh->vcount;
 		uint32_t t0 = out_mesh->tcount;
-		uint32_t vi = 0u, ti = 0u, st;
-		struct rt_refine_part_desc desc;
-		uint16_t mat_id = rp->material_id ? rp->material_id : (uint16_t)(10u + pk);
 
-		if (nt_src == 0u)
+		/* Batch 2 (metal, frame ophandle): replace stock 86-tri wheel with authored 16-flute lathe */
+		if (bi == 2u && use_authored_scope)
+		{
+			if (!rts_build_machined_wheel(quality, mat_id, wmode, out_mesh, meta,
+				in->emit_correspondence, &wheel_tris, &max_rt_err))
+				goto fail;
+			if (out_result != NULL)
+			{
+				struct rt_recipe_batch_desc *bd = &out_result->batches[bi];
+				bd->part_id = pk;
+				bd->material_id = mat_id;
+				bd->rigid_node = nd;
+				bd->reserved = 0u;
+				bd->bone_name = k_sniper_r9_node_names[nd];
+				bd->first_vert = v0;
+				bd->vcount = out_mesh->vcount - v0;
+				bd->first_tri = t0;
+				bd->tcount = out_mesh->tcount - t0;
+				bd->node_scale_hint = 1.0f;
+			}
 			continue;
-
-		pos = (float *)malloc((size_t)nv * 3u * sizeof(float));
-		nrm = (float *)malloc((size_t)nv * 3u * sizeof(float));
-		uv = (float *)malloc((size_t)nv * 2u * sizeof(float));
-		buv = (float *)malloc((size_t)nv * 2u * sizeof(float));
-		tris = (uint32_t *)malloc((size_t)nt * 3u * sizeof(uint32_t));
-		t_zones = (uint16_t *)malloc((size_t)nt * sizeof(uint16_t));
-		if (in->emit_correspondence)
-		{
-			t_src = (uint32_t *)malloc((size_t)nt * sizeof(uint32_t));
-			t_cuv = (float *)malloc((size_t)nt * 6u * sizeof(float));
-		}
-		if (pos == NULL || nrm == NULL || uv == NULL || buv == NULL ||
-		    tris == NULL || t_zones == NULL ||
-		    (in->emit_correspondence && (t_src == NULL || t_cuv == NULL)))
-		{
-			free(pos); free(nrm); free(uv); free(buv);
-			free(tris); free(t_zones); free(t_src); free(t_cuv);
-			rt_refine_mesh_free(out_mesh);
-			if (out_meta == NULL)
-				rt_recipe_surface_meta_free(&local_meta);
-			else
-				rt_recipe_surface_meta_free(out_meta);
-			return 0;
 		}
 
+		/* Count kept source triangles in this batch */
+		uint32_t nt_src = 0u;
+		uint32_t *src_faces = (uint32_t *)malloc((size_t)rp->tcount * sizeof(uint32_t));
+		if (!src_faces) goto fail;
 		for (st = 0u; st < rp->tcount; st++)
 		{
-			uint32_t idx[3];
-			double uv512_c[2];
-			uint16_t zid;
-			const struct rt_sniper_r9_atlas_zone *zinfo;
-			uint32_t base_v = vi;
-			uint32_t row_off[8];
-			uint32_t y, x;
-			double fn[3], e1[3], e2[3], flen;
-
-			idx[0] = rp->tris[3u * st + 0u];
-			idx[1] = rp->tris[3u * st + 1u];
-			idx[2] = rp->tris[3u * st + 2u];
-			if ((int16_t)rp->nodes2[2u * idx[0]] != nd)
+			uint32_t i0 = rp->tris[3u * st];
+			if ((int16_t)rp->nodes2[2u * i0] != nd)
 				continue;
+			if (pk == 0u && use_authored_scope && metal_region[st] != RTS_REGION_KEEP)
+				continue;
+			src_faces[nt_src++] = st;
+		}
 
-			uv512_c[0] = ((double)rp->uv[2u * idx[0]] + (double)rp->uv[2u * idx[1]] + (double)rp->uv[2u * idx[2]]) * (512.0 / 3.0);
-			uv512_c[1] = ((double)rp->uv[2u * idx[0] + 1u] + (double)rp->uv[2u * idx[1] + 1u] + (double)rp->uv[2u * idx[2] + 1u]) * (512.0 / 3.0);
-			zid = rts_pick_zone_for_retail_face(pk, nd, uv512_c);
-			zinfo = rt_recipe_sniper_r9_find_zone(zid);
+		if (nt_src > 0u)
+		{
+			uint32_t nv = nt_src * v_per_tri;
+			uint32_t nt = nt_src * t_per_tri;
+			uint32_t *wkey = (uint32_t *)malloc((size_t)rp->vcount * sizeof(uint32_t));
+			int64_t *wq = (int64_t *)malloc((size_t)rp->vcount * 3u * sizeof(int64_t));
+			double *fn_src = (double *)malloc((size_t)nt_src * 3u * sizeof(double));
+			struct rts_bevel_edge *bedges = (struct rts_bevel_edge *)malloc((size_t)nt_src * 3u * sizeof(*bedges));
+			uint8_t *has_bevel = (uint8_t *)calloc((size_t)nt_src * 3u, 1u);
+			double *bev_shift = (double *)calloc((size_t)nt_src * 3u * 3u, sizeof(double));
+			double *bev_mid = (double *)calloc((size_t)nt_src * 3u * 3u, sizeof(double));
+			double *v_shift_sum = NULL, *v_mid_sum = NULL;
+			uint32_t *v_bev_cnt = NULL;
+			double *base_xyz = (double *)malloc((size_t)nv * 3u * sizeof(double));
+			double *cur_xyz = (double *)malloc((size_t)nv * 3u * sizeof(double));
+			double *cur_nrm = (double *)malloc((size_t)nv * 3u * sizeof(double));
+			float *pos = (float *)malloc((size_t)nv * 3u * sizeof(float));
+			float *nrm = (float *)malloc((size_t)nv * 3u * sizeof(float));
+			float *uv = (float *)malloc((size_t)nv * 2u * sizeof(float));
+			float *buv = (float *)malloc((size_t)nv * 2u * sizeof(float));
+			uint32_t *tris = (uint32_t *)malloc((size_t)nt * 3u * sizeof(uint32_t));
+			uint16_t *t_zones = (uint16_t *)malloc((size_t)nt * sizeof(uint16_t));
+			uint32_t *t_src = in->emit_correspondence ? (uint32_t *)malloc((size_t)nt * sizeof(uint32_t)) : NULL;
+			float *t_cuv = in->emit_correspondence ? (float *)malloc((size_t)nt * 6u * sizeof(float)) : NULL;
+			uint32_t nw = 0u, fi, k, vi = 0u, ti = 0u, ec = 0u;
+			int batch_ok = 0;
 
-			e1[0] = (double)rp->pos[3u * idx[1] + 0u] - (double)rp->pos[3u * idx[0] + 0u];
-			e1[1] = (double)rp->pos[3u * idx[1] + 1u] - (double)rp->pos[3u * idx[0] + 1u];
-			e1[2] = (double)rp->pos[3u * idx[1] + 2u] - (double)rp->pos[3u * idx[0] + 2u];
-			e2[0] = (double)rp->pos[3u * idx[2] + 0u] - (double)rp->pos[3u * idx[0] + 0u];
-			e2[1] = (double)rp->pos[3u * idx[2] + 1u] - (double)rp->pos[3u * idx[0] + 1u];
-			e2[2] = (double)rp->pos[3u * idx[2] + 2u] - (double)rp->pos[3u * idx[0] + 2u];
-			fn[0] = e2[1] * e1[2] - e2[2] * e1[1];
-			fn[1] = e2[2] * e1[0] - e2[0] * e1[2];
-			fn[2] = e2[0] * e1[1] - e2[1] * e1[0];
-			flen = sqrt(fn[0] * fn[0] + fn[1] * fn[1] + fn[2] * fn[2]);
-			if (flen > 1e-12)
-			{
-				fn[0] /= flen; fn[1] /= flen; fn[2] /= flen;
-			}
-			else
-			{
-				fn[0] = 0.0; fn[1] = 0.0; fn[2] = 1.0;
-			}
+			if (!wkey || !wq || !fn_src || !bedges || !has_bevel || !bev_shift || !bev_mid ||
+			    !base_xyz || !cur_xyz || !cur_nrm || !pos || !nrm || !uv || !buv || !tris || !t_zones ||
+			    (in->emit_correspondence && (!t_src || !t_cuv)))
+				goto batch_cleanup;
 
-			for (y = 0u; y <= div; y++)
+			/* 1. Weld retail vertices by rounded 1e-6 WU position for convex edge detection */
+			for (k = 0u; k < rp->vcount; k++)
+				wkey[k] = UINT32_MAX;
+			for (fi = 0u; fi < nt_src; fi++)
 			{
-				row_off[y] = vi - base_v;
-				for (x = 0u; x <= div - y; x++)
+				uint32_t fidx = src_faces[fi];
+				uint32_t idx[3] = {
+					rp->tris[3u * fidx + 0u],
+					rp->tris[3u * fidx + 1u],
+					rp->tris[3u * fidx + 2u]
+				};
+				double e1[3], e2[3], fn[3];
+				int c;
+				for (c = 0; c < 3; c++)
 				{
-					double bx = (double)x / (double)div;
-					double by = (double)y / (double)div;
-					double bz = 1.0 - bx - by;
+					e1[c] = (double)rp->pos[3u * idx[1] + c] - (double)rp->pos[3u * idx[0] + c];
+					e2[c] = (double)rp->pos[3u * idx[2] + c] - (double)rp->pos[3u * idx[0] + c];
+				}
+				fn[0] = e2[1] * e1[2] - e2[2] * e1[1];
+				fn[1] = e2[2] * e1[0] - e2[0] * e1[2];
+				fn[2] = e2[0] * e1[1] - e2[1] * e1[0];
+				if (rts_unit3(fn) <= 1e-12) { fn[0] = 0.0; fn[1] = 0.0; fn[2] = 1.0; }
+				fn_src[3u * fi + 0u] = fn[0];
+				fn_src[3u * fi + 1u] = fn[1];
+				fn_src[3u * fi + 2u] = fn[2];
+
+				for (c = 0; c < 3; c++)
+				{
+					uint32_t rv = idx[c];
+					if (wkey[rv] == UINT32_MAX)
+					{
+						int64_t qx = llround((double)rp->pos[3u * rv + 0u] * 1e6);
+						int64_t qy = llround((double)rp->pos[3u * rv + 1u] * 1e6);
+						int64_t qz = llround((double)rp->pos[3u * rv + 2u] * 1e6);
+						uint32_t found = UINT32_MAX;
+						for (k = 0u; k < nw; k++)
+						{
+							if (wq[3u * k + 0u] == qx && wq[3u * k + 1u] == qy && wq[3u * k + 2u] == qz)
+							{
+								found = k;
+								break;
+							}
+						}
+						if (found == UINT32_MAX)
+						{
+							found = nw++;
+							wq[3u * found + 0u] = qx;
+							wq[3u * found + 1u] = qy;
+							wq[3u * found + 2u] = qz;
+						}
+						wkey[rv] = found;
+					}
+				}
+				for (c = 0; c < 3; c++)
+				{
+					uint32_t va = idx[c], vb = idx[(c + 1) % 3], vc = idx[(c + 2) % 3];
+					uint32_t wa = wkey[va], wb = wkey[vb];
+					if (wa == wb) continue;
+					bedges[ec].w0 = (wa < wb) ? wa : wb;
+					bedges[ec].w1 = (wa < wb) ? wb : wa;
+					bedges[ec].face = fi;
+					bedges[ec].edge = (uint8_t)c;
+					bedges[ec].va = va;
+					bedges[ec].vb = vb;
+					bedges[ec].vc = vc;
+					ec++;
+				}
+			}
+
+			v_shift_sum = (double *)calloc((size_t)(nw + 1u) * 3u, sizeof(double));
+			v_mid_sum = (double *)calloc((size_t)(nw + 1u) * 3u, sizeof(double));
+			v_bev_cnt = (uint32_t *)calloc((size_t)(nw + 1u), sizeof(uint32_t));
+			if (!v_shift_sum || !v_mid_sum || !v_bev_cnt)
+				goto batch_cleanup;
+
+			/* 2. Exact round_mesh.py convex 2-face edge bevel parameters */
+			qsort(bedges, ec, sizeof(*bedges), rts_cmp_bevel_edge);
+			for (k = 0u; k < ec; )
+			{
+				uint32_t run = 1u;
+				while (k + run < ec && bedges[k + run].w0 == bedges[k].w0 && bedges[k + run].w1 == bedges[k].w1)
+					run++;
+				if (run == 2u)
+				{
+					const struct rts_bevel_edge *e0 = &bedges[k];
+					const struct rts_bevel_edge *e1 = &bedges[k + 1u];
+					const double *n0 = fn_src + 3u * e0->face;
+					const double *n1 = fn_src + 3u * e1->face;
+					double dot = n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2];
+					if (dot >= -0.49 && dot <= 0.974)
+					{
+						double pa[3] = { rp->pos[3u * e0->va], rp->pos[3u * e0->va + 1u], rp->pos[3u * e0->va + 2u] };
+						double pb[3] = { rp->pos[3u * e0->vb], rp->pos[3u * e0->vb + 1u], rp->pos[3u * e0->vb + 2u] };
+						double pc[3] = { rp->pos[3u * e0->vc], rp->pos[3u * e0->vc + 1u], rp->pos[3u * e0->vc + 2u] };
+						double pcc[3] = { rp->pos[3u * e1->vc], rp->pos[3u * e1->vc + 1u], rp->pos[3u * e1->vc + 2u] };
+						double opp_depth = n1[0] * (pc[0] - pa[0]) + n1[1] * (pc[1] - pa[1]) + n1[2] * (pc[2] - pa[2]);
+						if (opp_depth < -1e-6)
+						{
+							double axis[3] = { pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2] };
+							double elen = rts_unit3(axis);
+							double dc[3] = { pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2] };
+							double dcc[3] = { pcc[0] - pa[0], pcc[1] - pa[1], pcc[2] - pa[2] };
+							double cr1[3] = { axis[1] * dc[2] - axis[2] * dc[1], axis[2] * dc[0] - axis[0] * dc[2], axis[0] * dc[1] - axis[1] * dc[0] };
+							double cr2[3] = { axis[1] * dcc[2] - axis[2] * dcc[1], axis[2] * dcc[0] - axis[0] * dcc[2], axis[0] * dcc[1] - axis[1] * dcc[0] };
+							double alt1 = sqrt(cr1[0] * cr1[0] + cr1[1] * cr1[1] + cr1[2] * cr1[2]);
+							double alt2 = sqrt(cr2[0] * cr2[0] + cr2[1] * cr2[1] + cr2[2] * cr2[2]);
+							double alt = (alt1 < alt2) ? alt1 : alt2;
+							if (alt >= 0.00018 && elen > 1e-6)
+							{
+								double mid[3] = { n0[0] + n1[0], n0[1] + n1[1], n0[2] + n1[2] };
+								if (rts_unit3(mid) > 1e-12)
+								{
+									double r = 0.00046;
+									double setback, s_mag;
+									uint32_t slot0 = e0->face * 3u + e0->edge;
+									uint32_t slot1 = e1->face * 3u + e1->edge;
+									if (0.17 * alt < r) r = 0.17 * alt;
+									if (0.10 * elen < r) r = 0.10 * elen;
+									setback = r * (1.0 / sqrt(0.5 * (1.0 + dot)) - 1.0);
+									s_mag = (setback < 0.00024) ? setback : 0.00024;
+									has_bevel[slot0] = 1u;
+									has_bevel[slot1] = 1u;
+									for (int d = 0; d < 3; d++)
+									{
+										double sh = -mid[d] * s_mag;
+										bev_shift[3u * slot0 + d] = sh;
+										bev_shift[3u * slot1 + d] = sh;
+										bev_mid[3u * slot0 + d] = mid[d];
+										bev_mid[3u * slot1 + d] = mid[d];
+										v_shift_sum[3u * e0->w0 + d] += sh;
+										v_shift_sum[3u * e0->w1 + d] += sh;
+										v_mid_sum[3u * e0->w0 + d] += mid[d];
+										v_mid_sum[3u * e0->w1 + d] += mid[d];
+									}
+									v_bev_cnt[e0->w0]++;
+									v_bev_cnt[e0->w1]++;
+								}
+							}
+						}
+					}
+				}
+				k += run;
+			}
+
+			/* 3. Build subdivided barycentric lattice with edge beveling & corner blending */
+			for (fi = 0u; fi < nt_src; fi++)
+			{
+				uint32_t fidx = src_faces[fi];
+				uint32_t idx[3] = {
+					rp->tris[3u * fidx + 0u],
+					rp->tris[3u * fidx + 1u],
+					rp->tris[3u * fidx + 2u]
+				};
+				double uv512_c[2];
+				uint16_t zid;
+				const struct rt_sniper_r9_atlas_zone *zinfo;
+				uint32_t base_v = vi;
+				uint32_t p_i;
+
+				uv512_c[0] = ((double)rp->uv[2u * idx[0]] + (double)rp->uv[2u * idx[1]] + (double)rp->uv[2u * idx[2]]) * (512.0 / 3.0);
+				uv512_c[1] = ((double)rp->uv[2u * idx[0] + 1u] + (double)rp->uv[2u * idx[1] + 1u] + (double)rp->uv[2u * idx[2] + 1u]) * (512.0 / 3.0);
+				zid = rts_pick_zone_for_retail_face(pk, nd, uv512_c);
+				zinfo = rt_recipe_sniper_r9_find_zone(zid);
+
+				for (p_i = 0u; p_i < v_per_tri; p_i++)
+				{
+					double bz = lat_w[p_i][0], bx = lat_w[p_i][1], by = lat_w[p_i][2];
 					double px = bz * rp->pos[3u * idx[0] + 0u] + bx * rp->pos[3u * idx[1] + 0u] + by * rp->pos[3u * idx[2] + 0u];
 					double py = bz * rp->pos[3u * idx[0] + 1u] + bx * rp->pos[3u * idx[1] + 1u] + by * rp->pos[3u * idx[2] + 1u];
 					double pz = bz * rp->pos[3u * idx[0] + 2u] + bx * rp->pos[3u * idx[1] + 2u] + by * rp->pos[3u * idx[2] + 2u];
-					double nx, ny, nz, nlen;
-					double ru, rv, u512[2], dec[2];
+					double nn[3];
+					double ru = bz * rp->uv[2u * idx[0] + 0u] + bx * rp->uv[2u * idx[1] + 0u] + by * rp->uv[2u * idx[2] + 0u];
+					double rv = bz * rp->uv[2u * idx[0] + 1u] + bx * rp->uv[2u * idx[1] + 1u] + by * rp->uv[2u * idx[2] + 1u];
+					double u512[2];
 					float btmp[2];
 
 					if (rp->nrm != NULL)
 					{
-						nx = bz * rp->nrm[3u * idx[0] + 0u] + bx * rp->nrm[3u * idx[1] + 0u] + by * rp->nrm[3u * idx[2] + 0u];
-						ny = bz * rp->nrm[3u * idx[0] + 1u] + bx * rp->nrm[3u * idx[1] + 1u] + by * rp->nrm[3u * idx[2] + 1u];
-						nz = bz * rp->nrm[3u * idx[0] + 2u] + bx * rp->nrm[3u * idx[1] + 2u] + by * rp->nrm[3u * idx[2] + 2u];
+						nn[0] = bz * rp->nrm[3u * idx[0] + 0u] + bx * rp->nrm[3u * idx[1] + 0u] + by * rp->nrm[3u * idx[2] + 0u];
+						nn[1] = bz * rp->nrm[3u * idx[0] + 1u] + bx * rp->nrm[3u * idx[1] + 1u] + by * rp->nrm[3u * idx[2] + 1u];
+						nn[2] = bz * rp->nrm[3u * idx[0] + 2u] + bx * rp->nrm[3u * idx[1] + 2u] + by * rp->nrm[3u * idx[2] + 2u];
 					}
 					else
 					{
-						nx = fn[0]; ny = fn[1]; nz = fn[2];
+						nn[0] = fn_src[3u * fi + 0u];
+						nn[1] = fn_src[3u * fi + 1u];
+						nn[2] = fn_src[3u * fi + 2u];
 					}
-					nlen = sqrt(nx * nx + ny * ny + nz * nz);
-					if (nlen > 1e-12)
+					if (rts_unit3(nn) <= 1e-12)
 					{
-						nx /= nlen; ny /= nlen; nz /= nlen;
-					}
-					else
-					{
-						nx = fn[0]; ny = fn[1]; nz = fn[2];
+						nn[0] = fn_src[3u * fi + 0u];
+						nn[1] = fn_src[3u * fi + 1u];
+						nn[2] = fn_src[3u * fi + 2u];
 					}
 
-					ru = bz * rp->uv[2u * idx[0] + 0u] + bx * rp->uv[2u * idx[1] + 0u] + by * rp->uv[2u * idx[2] + 0u];
-					rv = bz * rp->uv[2u * idx[0] + 1u] + bx * rp->uv[2u * idx[1] + 1u] + by * rp->uv[2u * idx[2] + 1u];
+					base_xyz[3u * vi + 0u] = px;
+					base_xyz[3u * vi + 1u] = py;
+					base_xyz[3u * vi + 2u] = pz;
+					cur_xyz[3u * vi + 0u] = px;
+					cur_xyz[3u * vi + 1u] = py;
+					cur_xyz[3u * vi + 2u] = pz;
+					cur_nrm[3u * vi + 0u] = nn[0];
+					cur_nrm[3u * vi + 1u] = nn[1];
+					cur_nrm[3u * vi + 2u] = nn[2];
+
 					if (zinfo != NULL)
 					{
-						u512[0] = zinfo->min_uv512[0] + (zinfo->max_uv512[0] - zinfo->min_uv512[0]) * (ru < 0.0 ? 0.0 : (ru > 1.0 ? 1.0 : ru));
-						u512[1] = zinfo->min_uv512[1] + (zinfo->max_uv512[1] - zinfo->min_uv512[1]) * (rv < 0.0 ? 0.0 : (rv > 1.0 ? 1.0 : rv));
+						u512[0] = zinfo->min_uv512[0] + (zinfo->max_uv512[0] - zinfo->min_uv512[0]) * rts_clamp(ru, 0.0, 1.0);
+						u512[1] = zinfo->min_uv512[1] + (zinfo->max_uv512[1] - zinfo->min_uv512[1]) * rts_clamp(rv, 0.0, 1.0);
 					}
 					else
 					{
 						u512[0] = ru * 512.0;
 						u512[1] = rv * 512.0;
 					}
-					rt_recipe_sniper_r9_encode_uv(zid, u512, btmp);
-					if (rt_recipe_sniper_r9_decode_uv(zid, btmp, dec))
-					{
-						double e0 = fabs(dec[0] - u512[0]);
-						double e1_ = fabs(dec[1] - u512[1]);
-						if (e0 > max_rt_err) max_rt_err = e0;
-						if (e1_ > max_rt_err) max_rt_err = e1_;
-					}
-
-					pos[3u * vi + 0u] = (float)px;
-					pos[3u * vi + 1u] = (float)py;
-					pos[3u * vi + 2u] = (float)pz;
-					nrm[3u * vi + 0u] = (float)nx;
-					nrm[3u * vi + 1u] = (float)ny;
-					nrm[3u * vi + 2u] = (float)nz;
+					rts_encode_clamped_bake_uv(zid, u512, btmp, &max_rt_err);
 					uv[2u * vi + 0u] = (float)ru;
 					uv[2u * vi + 1u] = (float)rv;
 					buv[2u * vi + 0u] = btmp[0];
 					buv[2u * vi + 1u] = btmp[1];
 					vi++;
 				}
-			}
 
-			for (y = 0u; y < div; y++)
-			{
-				for (x = 0u; x < div - y; x++)
+				/* Apply edge bevel falloff (round_mesh.py lines 55-65) */
+				for (int e = 0; e < 3; e++)
 				{
-					uint32_t a = base_v + row_off[y] + x;
-					uint32_t b = base_v + row_off[y] + x + 1u;
-					uint32_t c = base_v + row_off[y + 1u] + x;
-					tris[3u * ti + 0u] = a;
-					tris[3u * ti + 1u] = b;
-					tris[3u * ti + 2u] = c;
-					t_zones[ti] = zid;
-					if (in->emit_correspondence)
+					uint32_t slot = fi * 3u + (uint32_t)e;
+					int b = (e + 1) % 3, c = (e + 2) % 3;
+					double a0[3], a1[3], a2[3], axis[3], dc[3], cr[3], alt;
+					if (!has_bevel[slot]) continue;
+					for (int d = 0; d < 3; d++)
 					{
-						t_src[ti] = st;
-						t_cuv[6u * ti + 0u] = (float)x / (float)div;
-						t_cuv[6u * ti + 1u] = (float)y / (float)div;
-						t_cuv[6u * ti + 2u] = (float)(x + 1u) / (float)div;
-						t_cuv[6u * ti + 3u] = (float)y / (float)div;
-						t_cuv[6u * ti + 4u] = (float)x / (float)div;
-						t_cuv[6u * ti + 5u] = (float)(y + 1u) / (float)div;
+						a0[d] = rp->pos[3u * idx[e] + d];
+						a1[d] = rp->pos[3u * idx[b] + d];
+						a2[d] = rp->pos[3u * idx[c] + d];
+						axis[d] = a1[d] - a0[d];
+						dc[d] = a2[d] - a0[d];
 					}
-					ti++;
-					if (x + y + 1u < div)
+					if (rts_unit3(axis) <= 1e-12) continue;
+					cr[0] = axis[1] * dc[2] - axis[2] * dc[1];
+					cr[1] = axis[2] * dc[0] - axis[0] * dc[2];
+					cr[2] = axis[0] * dc[1] - axis[1] * dc[0];
+					alt = sqrt(cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]);
+					for (p_i = 0u; p_i < v_per_tri; p_i++)
 					{
-						uint32_t d = base_v + row_off[y + 1u] + x + 1u;
-						tris[3u * ti + 0u] = b;
-						tris[3u * ti + 1u] = d;
+						if (lat_w[p_i][e] > 0.0 && lat_w[p_i][b] > 0.0)
+						{
+							double fade = 1.0 - lat_w[p_i][c] * alt / 0.00059;
+							if (fade > 0.0)
+							{
+								double app = pow(fade, 1.6);
+								double *vp = cur_xyz + 3u * (base_v + p_i);
+								double *vn = cur_nrm + 3u * (base_v + p_i);
+								for (int d = 0; d < 3; d++)
+								{
+									vn[d] += (bev_mid[3u * slot + d] - vn[d]) * app;
+									vp[d] += bev_shift[3u * slot + d] * (app * app);
+								}
+								rts_unit3(vn);
+							}
+						}
+					}
+				}
+				/* Apply shared corner bevel displacement & blended normal (round_mesh.py lines 67-73) */
+				{
+					uint32_t corner_p[3] = { 0u, div, row_off[div] };
+					for (int c = 0; c < 3; c++)
+					{
+						uint32_t w = wkey[idx[c]];
+						if (v_bev_cnt[w] > 0u)
+						{
+							double inv_c = 1.0 / (double)v_bev_cnt[w];
+							double *vp = cur_xyz + 3u * (base_v + corner_p[c]);
+							double *vn = cur_nrm + 3u * (base_v + corner_p[c]);
+							double ms[3] = { v_mid_sum[3u * w], v_mid_sum[3u * w + 1u], v_mid_sum[3u * w + 2u] };
+							rts_unit3(ms);
+							for (int d = 0; d < 3; d++)
+							{
+								vp[d] += v_shift_sum[3u * w + d] * inv_c;
+								double norig = (rp->nrm != NULL) ? (double)rp->nrm[3u * idx[c] + d] : fn_src[3u * fi + d];
+								vn[d] = norig + ms[d] * 0.85;
+							}
+							rts_unit3(vn);
+						}
+					}
+				}
+
+				for (y = 0u; y < div; y++)
+				{
+					for (x = 0u; x < div - y; x++)
+					{
+						uint32_t a = base_v + row_off[y] + x;
+						uint32_t b = base_v + row_off[y] + x + 1u;
+						uint32_t c = base_v + row_off[y + 1u] + x;
+						tris[3u * ti + 0u] = a;
+						tris[3u * ti + 1u] = b;
 						tris[3u * ti + 2u] = c;
 						t_zones[ti] = zid;
 						if (in->emit_correspondence)
 						{
-							t_src[ti] = st;
-							t_cuv[6u * ti + 0u] = (float)(x + 1u) / (float)div;
+							t_src[ti] = fidx;
+							t_cuv[6u * ti + 0u] = (float)x / (float)div;
 							t_cuv[6u * ti + 1u] = (float)y / (float)div;
 							t_cuv[6u * ti + 2u] = (float)(x + 1u) / (float)div;
-							t_cuv[6u * ti + 3u] = (float)(y + 1u) / (float)div;
+							t_cuv[6u * ti + 3u] = (float)y / (float)div;
 							t_cuv[6u * ti + 4u] = (float)x / (float)div;
 							t_cuv[6u * ti + 5u] = (float)(y + 1u) / (float)div;
 						}
 						ti++;
+						if (x + y + 1u < div)
+						{
+							uint32_t d = base_v + row_off[y + 1u] + x + 1u;
+							tris[3u * ti + 0u] = b;
+							tris[3u * ti + 1u] = d;
+							tris[3u * ti + 2u] = c;
+							t_zones[ti] = zid;
+							if (in->emit_correspondence)
+							{
+								t_src[ti] = fidx;
+								t_cuv[6u * ti + 0u] = (float)(x + 1u) / (float)div;
+								t_cuv[6u * ti + 1u] = (float)y / (float)div;
+								t_cuv[6u * ti + 2u] = (float)(x + 1u) / (float)div;
+								t_cuv[6u * ti + 3u] = (float)(y + 1u) / (float)div;
+								t_cuv[6u * ti + 4u] = (float)x / (float)div;
+								t_cuv[6u * ti + 5u] = (float)(y + 1u) / (float)div;
+							}
+							ti++;
+						}
 					}
 				}
 			}
-		}
 
-		memset(&desc, 0, sizeof(desc));
-		desc.pos = pos;
-		desc.nrm = nrm;
-		desc.uv = buv;
-		desc.tris = tris;
-		desc.vcount = vi;
-		desc.tcount = ti;
-		desc.material_id = mat_id;
-		desc.rigid_node = (uint16_t)nd;
-		desc.winding_mode = wmode;
+			/* 4. Per-triangle 22-step inversion backoff (round_mesh.py lines 84-90) */
+			for (int step = 0; step < 22; step++)
+			{
+				int any_bad = 0;
+				for (uint32_t t = 0u; t < ti; t++)
+				{
+					uint32_t a = tris[3u * t + 0u], b = tris[3u * t + 1u], c = tris[3u * t + 2u];
+					const double *fn = fn_src + 3u * (t / t_per_tri);
+					double be1[3], be2[3], bcr[3], ce1[3], ce2[3], ccr[3], ba, ca;
+					for (int d = 0; d < 3; d++)
+					{
+						be1[d] = base_xyz[3u * b + d] - base_xyz[3u * a + d];
+						be2[d] = base_xyz[3u * c + d] - base_xyz[3u * a + d];
+						ce1[d] = cur_xyz[3u * b + d] - cur_xyz[3u * a + d];
+						ce2[d] = cur_xyz[3u * c + d] - cur_xyz[3u * a + d];
+					}
+					bcr[0] = be2[1] * be1[2] - be2[2] * be1[1];
+					bcr[1] = be2[2] * be1[0] - be2[0] * be1[2];
+					bcr[2] = be2[0] * be1[1] - be2[1] * be1[0];
+					ccr[0] = ce2[1] * ce1[2] - ce2[2] * ce1[1];
+					ccr[1] = ce2[2] * ce1[0] - ce2[0] * ce1[2];
+					ccr[2] = ce2[0] * ce1[1] - ce2[1] * ce1[0];
+					ba = bcr[0] * fn[0] + bcr[1] * fn[1] + bcr[2] * fn[2];
+					ca = ccr[0] * fn[0] + ccr[1] * fn[1] + ccr[2] * fn[2];
+					if (ca < ba * 0.24)
+					{
+						uint32_t vs[3] = { a, b, c };
+						for (int m = 0; m < 3; m++)
+							for (int d = 0; d < 3; d++)
+								cur_xyz[3u * vs[m] + d] = base_xyz[3u * vs[m] + d] +
+									(cur_xyz[3u * vs[m] + d] - base_xyz[3u * vs[m] + d]) * 0.45;
+						any_bad = 1;
+					}
+				}
+				if (!any_bad) break;
+			}
 
-		if (!rt_mesh_append_part(out_mesh, &desc))
-		{
+			/* 5. Batch 0 (metal, frame gun): curve.py scope rounding + r3/finish.py tapered normals + r7/build.py loop */
+			if (bi == 0u && use_authored_scope)
+			{
+				static const double strengths[7] = { 0.97, 0.84, 0.65, 0.50, 0.35, 0.20, 0.0 };
+				double *off_mm = (double *)malloc((size_t)vi * 3u * sizeof(double));
+				double *guide_v = (double *)malloc((size_t)vi * 3u * sizeof(double));
+				double *blend_v = (double *)malloc((size_t)vi * sizeof(double));
+				double *area_before = (double *)malloc((size_t)ti * 3u * sizeof(double));
+				if (off_mm && guide_v && blend_v && area_before)
+				{
+					uint32_t i, t;
+					double chosen = 0.0;
+					for (i = 0u; i < vi; i++)
+					{
+						rts_scope_corner_eval(
+							cur_xyz[3u * i + 0u] * 1000.0,
+							cur_xyz[3u * i + 1u] * 1000.0,
+							cur_xyz[3u * i + 2u] * 1000.0,
+							off_mm + 3u * i, guide_v + 3u * i, &blend_v[i]);
+					}
+					for (t = 0u; t < ti; t++)
+					{
+						uint32_t a = tris[3u * t], b = tris[3u * t + 1u], c = tris[3u * t + 2u];
+						double e1[3], e2[3];
+						for (int d = 0; d < 3; d++)
+						{
+							e1[d] = (cur_xyz[3u * b + d] - cur_xyz[3u * a + d]) * 1000.0;
+							e2[d] = (cur_xyz[3u * c + d] - cur_xyz[3u * a + d]) * 1000.0;
+						}
+						area_before[3u * t + 0u] = e1[1] * e2[2] - e1[2] * e2[1];
+						area_before[3u * t + 1u] = e1[2] * e2[0] - e1[0] * e2[2];
+						area_before[3u * t + 2u] = e1[0] * e2[1] - e1[1] * e2[0];
+					}
+					for (int si = 0; si < 7; si++)
+					{
+						double s = strengths[si];
+						int ok_s = 1;
+						for (t = 0u; t < ti; t++)
+						{
+							uint32_t a = tris[3u * t], b = tris[3u * t + 1u], c = tris[3u * t + 2u];
+							double e1[3], e2[3], cr[3], dot_ba, norm_b2;
+							for (int d = 0; d < 3; d++)
+							{
+								double pa = cur_xyz[3u * a + d] * 1000.0 + off_mm[3u * a + d] * s;
+								double pb = cur_xyz[3u * b + d] * 1000.0 + off_mm[3u * b + d] * s;
+								double pc = cur_xyz[3u * c + d] * 1000.0 + off_mm[3u * c + d] * s;
+								e1[d] = pb - pa;
+								e2[d] = pc - pa;
+							}
+							cr[0] = e1[1] * e2[2] - e1[2] * e2[1];
+							cr[1] = e1[2] * e2[0] - e1[0] * e2[2];
+							cr[2] = e1[0] * e2[1] - e1[1] * e2[0];
+							dot_ba = cr[0] * area_before[3u * t] + cr[1] * area_before[3u * t + 1u] + cr[2] * area_before[3u * t + 2u];
+							norm_b2 = area_before[3u * t] * area_before[3u * t] +
+							          area_before[3u * t + 1u] * area_before[3u * t + 1u] +
+							          area_before[3u * t + 2u] * area_before[3u * t + 2u];
+							if (dot_ba < 0.12 * norm_b2)
+							{
+								ok_s = 0;
+								break;
+							}
+						}
+						if (ok_s) { chosen = s; break; }
+					}
+					corner_strength_used = chosen;
+					for (i = 0u; i < vi; i++)
+					{
+						double *vp = cur_xyz + 3u * i;
+						double *vn = cur_nrm + 3u * i;
+						double xm, ym, zm;
+						for (int d = 0; d < 3; d++)
+							vp[d] += (off_mm[3u * i + d] * chosen) * 0.001;
+
+						/* curve.py side-wall normal smoothing */
+						{
+							double s_lat = sqrt(rts_clamp(1.0 - vn[0] * vn[0], 0.0, 1.0));
+							double g[3] = { vn[0], guide_v[3u * i + 1u] * s_lat, guide_v[3u * i + 2u] * s_lat };
+							double gn_dot, tb;
+							rts_unit3(g);
+							gn_dot = g[0] * vn[0] + g[1] * vn[1] + g[2] * vn[2];
+							tb = 0.90 * blend_v[i] * rts_ramp(0.64, 0.935, gn_dot) * rts_ramp(0.72, 0.22, fabs(vn[0]));
+							if (tb > 0.001)
+							{
+								for (int d = 0; d < 3; d++) vn[d] += tb * (g[d] - vn[d]);
+								rts_unit3(vn);
+							}
+						}
+
+						/* r3/finish.py tapered ellipse normal alignment */
+						xm = vp[0] * 1000.0; ym = vp[1] * 1000.0; zm = vp[2] * 1000.0;
+						{
+							double u_px = (double)uv[2u * i + 0u] * 512.0;
+							double v_px = (double)uv[2u * i + 1u] * 512.0;
+							if (xm > 20.0 && xm < 66.3 && u_px > 359.0 && u_px < 445.0 && v_px < 350.0 && fabs(vn[0]) < 0.58)
+							{
+								double kr = rts_clamp((xm - 26.38) / 4.64, 0.0, 1.0);
+								double ry = 4.33 + 1.29 * kr;
+								double rz = 6.92 + 2.17 * kr;
+								double dy = fabs(ym + 11.54) - 14.90 - 0.97 * kr;
+								double dz = (zm - 66.04) / rz;
+								if (dy < 0.0) dy = 0.0;
+								dy /= ry;
+								if (fabs(hypot(dy, dz) - 1.0) < 0.14)
+								{
+									double slope = rts_ramp(25.21, 27.50, xm) * rts_ramp(32.52, 29.54, xm);
+									double sy = (ym + 11.54 >= 0.0) ? 1.0 : -1.0;
+									double g[3] = {
+										-slope * ((1.29 + 0.97) * dy * dy / ry + 2.17 * dz * dz / rz) / 4.64,
+										sy * dy / ry,
+										dz / rz
+									};
+									rts_unit3(g);
+									if (g[0] * vn[0] + g[1] * vn[1] + g[2] * vn[2] > 0.72)
+									{
+										vn[0] = g[0]; vn[1] = g[1]; vn[2] = g[2];
+									}
+								}
+							}
+						}
+
+						/* r7/build.py protective front loop re-rounding (x ~ 148.81 mm) */
+						{
+							double u_px = (double)uv[2u * i + 0u] * 512.0;
+							double v_px = (double)uv[2u * i + 1u] * 512.0;
+							if (zm > 46.44 && fabs(u_px - 385.0) < 33.0 && fabs(v_px - 112.0) < 35.0)
+							{
+								double cy = (ym >= 0.0 ? 1.0 : -1.0) * 16.14;
+								double cz = rts_clamp(zm, 46.44, 71.71);
+								double dx, dy, dz, nlen;
+								if (zm > 71.71)
+								{
+									double sy = (ym >= 0.0) ? 1.0 : -1.0;
+									double dyc = ym - sy * 8.44;
+									double dzc = zm - 71.71;
+									double dl = hypot(dyc, dzc);
+									if (dl > 1e-9)
+									{
+										cy = sy * 8.44 + (dyc / dl) * 7.7;
+										cz = 71.71 + (dzc / dl) * 7.7;
+									}
+								}
+								if (fabs(ym) < 8.44 && zm > 76.5)
+								{
+									cy = ym;
+									cz = 79.41;
+								}
+								dx = xm - 148.81; dy = ym - cy; dz = zm - cz;
+								nlen = sqrt(dx * dx + dy * dy + dz * dz);
+								if (nlen > 1e-6 && nlen < 2.22)
+								{
+									double ng[3] = { dx / nlen, dy / nlen, dz / nlen };
+									double bl = rts_clamp((zm - 46.44) / 4.0, 0.0, 1.0);
+									vp[0] += (bl * (ng[0] * 1.795 - dx)) * 0.001;
+									vp[1] += (bl * (ng[1] * 1.795 - dy)) * 0.001;
+									vp[2] += (bl * (ng[2] * 1.795 - dz)) * 0.001;
+									vn[0] = ng[0] * bl + vn[0] * (1.0 - bl);
+									vn[1] = ng[1] * bl + vn[1] * (1.0 - bl);
+									vn[2] = ng[2] * bl + vn[2] * (1.0 - bl);
+									rts_unit3(vn);
+								}
+							}
+						}
+					}
+				}
+				free(off_mm); free(guide_v); free(blend_v); free(area_before);
+			}
+
+			for (k = 0u; k < vi; k++)
+			{
+				pos[3u * k + 0u] = (float)cur_xyz[3u * k + 0u];
+				pos[3u * k + 1u] = (float)cur_xyz[3u * k + 1u];
+				pos[3u * k + 2u] = (float)cur_xyz[3u * k + 2u];
+				nrm[3u * k + 0u] = (float)cur_nrm[3u * k + 0u];
+				nrm[3u * k + 1u] = (float)cur_nrm[3u * k + 1u];
+				nrm[3u * k + 2u] = (float)cur_nrm[3u * k + 2u];
+			}
+
+			{
+				struct rt_refine_part_desc desc;
+				uint32_t bv0 = out_mesh->vcount;
+				uint32_t bt0 = out_mesh->tcount;
+				memset(&desc, 0, sizeof(desc));
+				desc.pos = pos;
+				desc.nrm = nrm;
+				desc.uv = buv;
+				desc.tris = tris;
+				desc.vcount = vi;
+				desc.tcount = ti;
+				desc.material_id = mat_id;
+				desc.rigid_node = (uint16_t)nd;
+				desc.winding_mode = wmode;
+
+				if (!rt_mesh_append_part(out_mesh, &desc))
+					goto batch_cleanup;
+				if (!rts_meta_ensure_capacity(meta, out_mesh->vcount, out_mesh->tcount, in->emit_correspondence))
+					goto batch_cleanup;
+
+				for (k = 0u; k < vi; k++)
+				{
+					uint32_t gv = bv0 + k;
+					const float *mn = out_mesh->nrm + 3u * gv;
+					const float *mt = out_mesh->tan + 3u * gv;
+					const float *mb = out_mesh->bin + 3u * gv;
+					float handed = (mn[1] * mt[2] - mn[2] * mt[1]) * mb[0] +
+					               (mn[2] * mt[0] - mn[0] * mt[2]) * mb[1] +
+					               (mn[0] * mt[1] - mn[1] * mt[0]) * mb[2];
+					out_mesh->uv[2u * gv + 0u] = uv[2u * k + 0u];
+					out_mesh->uv[2u * gv + 1u] = uv[2u * k + 1u];
+					meta->bake_uv[2u * gv + 0u] = buv[2u * k + 0u];
+					meta->bake_uv[2u * gv + 1u] = buv[2u * k + 1u];
+					meta->tan_sign[gv] = (handed < 0.0f) ? (int8_t)-1 : (int8_t)1;
+				}
+				for (k = 0u; k < ti; k++)
+				{
+					uint32_t gt = bt0 + k;
+					uint16_t zid = t_zones[k];
+					meta->part_id[gt] = pk;
+					meta->batch_id[gt] = (uint16_t)bi;
+					meta->chart_id[gt] = zid;
+					meta->rigid_node[gt] = nd;
+					meta->feature_id[gt] = rts_feature_for_zone(zid);
+					if (meta->source_tri != NULL)
+					{
+						meta->source_tri[gt] = t_src[k];
+						memcpy(meta->source_corner_uv + 6u * gt, t_cuv + 6u * k, 6u * sizeof(float));
+					}
+					if (zid == 32u) scope_tris++;
+					else if (zid == 33u) face_tris++;
+					else if (zid == 34u) wheel_tris++;
+				}
+				batch_ok = 1;
+			}
+
+batch_cleanup:
+			free(wkey); free(wq); free(fn_src); free(bedges);
+			free(has_bevel); free(bev_shift); free(bev_mid);
+			free(v_shift_sum); free(v_mid_sum); free(v_bev_cnt);
+			free(base_xyz); free(cur_xyz); free(cur_nrm);
 			free(pos); free(nrm); free(uv); free(buv);
 			free(tris); free(t_zones); free(t_src); free(t_cuv);
-			rt_refine_mesh_free(out_mesh);
-			if (out_meta == NULL)
-				rt_recipe_surface_meta_free(&local_meta);
-			else
-				rt_recipe_surface_meta_free(out_meta);
-			return 0;
+			free(src_faces);
+			if (!batch_ok) goto fail;
+		}
+		else
+		{
+			free(src_faces);
 		}
 
-		for (st = 0u; st < vi; st++)
-		{
-			uint32_t gv = v0 + st;
-			const float *mn = out_mesh->nrm + 3u * gv;
-			const float *mt = out_mesh->tan + 3u * gv;
-			const float *mb = out_mesh->bin + 3u * gv;
-			float handed = (mn[1] * mt[2] - mn[2] * mt[1]) * mb[0] +
-			               (mn[2] * mt[0] - mn[0] * mt[2]) * mb[1] +
-			               (mn[0] * mt[1] - mn[1] * mt[0]) * mb[2];
-			out_mesh->uv[2u * gv + 0u] = uv[2u * st + 0u];
-			out_mesh->uv[2u * gv + 1u] = uv[2u * st + 1u];
-			meta->bake_uv[2u * gv + 0u] = buv[2u * st + 0u];
-			meta->bake_uv[2u * gv + 1u] = buv[2u * st + 1u];
-			meta->tan_sign[gv] = (handed < 0.0f) ? (int8_t)-1 : (int8_t)1;
-		}
-		for (st = 0u; st < ti; st++)
-		{
-			uint32_t gt = t0 + st;
-			uint16_t zid = t_zones[st];
-			meta->part_id[gt] = pk;
-			meta->batch_id[gt] = (uint16_t)bi;
-			meta->chart_id[gt] = zid;
-			meta->rigid_node[gt] = nd;
-			meta->feature_id[gt] = rts_feature_for_zone(zid);
-			if (meta->source_tri != NULL)
-			{
-				meta->source_tri[gt] = t_src[st];
-				memcpy(meta->source_corner_uv + 6u * gt, t_cuv + 6u * st, 6u * sizeof(float));
-			}
-			if (zid == 32u) scope_tris++;
-			else if (zid == 33u) face_tris++;
-			else if (zid == 34u) wheel_tris++;
-		}
-
-		/* Append analytical sealed side window directly into batch 0 (metal, frame gun) */
+		/* Batch 0 (metal, frame gun): append authored rear scope shell, optical barrel,
+		 * rear faceplate, and sealed analytical side status window! */
 		if (bi == 0u)
 		{
-			if (!rt_recipe_sniper_r9_build_side_window(mat_id, wmode, out_mesh, meta))
+			if (use_authored_scope)
 			{
-				free(pos); free(nrm); free(uv); free(buv);
-				free(tris); free(t_zones); free(t_src); free(t_cuv);
-				rt_refine_mesh_free(out_mesh);
-				if (out_meta == NULL)
-					rt_recipe_surface_meta_free(&local_meta);
-				else
-					rt_recipe_surface_meta_free(out_meta);
-				return 0;
+				/* 1) Rear scope bezel & flared shoulder (exact r6/build.py bezel[31] + rim + body ring) */
+				static const double k_bezel[31][4] = {
+					{ 19.343, 18.85, 6.612, 5.17 }, { 19.264, 18.93, 6.670, 5.20 },
+					{ 19.250, 19.00, 6.720, 5.22 }, { 19.324, 19.07, 6.780, 5.24 },
+					{ 19.487, 19.12, 6.820, 5.25 }, { 19.510, 19.22, 6.890, 5.28 },
+					{ 19.450, 19.30, 6.950, 5.32 }, { 19.260, 19.36, 7.010, 5.34 },
+					{ 19.130, 19.46, 7.110, 5.38 }, { 19.070, 19.54, 7.190, 5.40 },
+					{ 19.130, 19.67, 7.300, 5.45 }, { 19.250, 19.77, 7.370, 5.48 },
+					{ 19.520, 19.82, 7.410, 5.50 }, { 20.020, 19.83, 7.410, 5.49 },
+					{ 20.380, 19.84, 7.420, 5.48 }, { 20.560, 19.78, 7.370, 5.42 },
+					{ 20.680, 19.56, 7.160, 5.27 }, { 20.790, 19.53, 7.130, 5.26 },
+					{ 21.050, 19.53, 7.130, 5.26 }, { 21.150, 19.64, 7.240, 5.31 },
+					{ 21.260, 19.78, 7.380, 5.40 }, { 21.480, 19.87, 7.450, 5.44 },
+					{ 22.000, 19.89, 7.470, 5.41 }, { 23.700, 19.91, 7.490, 5.34 },
+					{ 24.550, 19.96, 7.540, 5.28 }, { 25.300, 20.08, 7.660, 5.26 },
+					{ 26.100, 20.31, 7.890, 5.28 }, { 27.100, 20.66, 8.240, 5.35 },
+					{ 28.350, 21.09, 8.680, 5.45 }, { 29.250, 21.34, 8.940, 5.53 },
+					{ 30.100, 21.46, 9.060, 5.59 }
+				};
+				double *r_ptrs[33];
+				uint32_t r_lens[33];
+				double ring_buf[32][96 * 3];
+				double body_ring[256 * 3];
+				uint32_t body_n, ri;
+
+				r_lens[0] = rts_build_scope_rounded_ring(19.352, 18.78, 6.56, 5.15, 36, 12, ring_buf[0]);
+				r_ptrs[0] = ring_buf[0];
+				for (ri = 0u; ri < 31u; ri++)
+				{
+					r_lens[ri + 1u] = rts_build_scope_rounded_ring(
+						k_bezel[ri][0], k_bezel[ri][1], k_bezel[ri][2], k_bezel[ri][3],
+						36, 12, ring_buf[ri + 1u]);
+					r_ptrs[ri + 1u] = ring_buf[ri + 1u];
+				}
+				body_n = rts_extract_region_boundary_ring(&in->retail_part0, rear_mask, 1, div,
+					corner_strength_used, body_ring, 256u);
+				if (body_n < 6u)
+					body_n = rts_build_scope_rounded_ring(31.019, 21.49, 9.09, 5.62, 36, 12, body_ring);
+				r_lens[32] = body_n;
+				r_ptrs[32] = body_ring;
+
+				if (!rts_build_scope_loft(r_ptrs, r_lens, 33u, -11.54, 1, mat_id, wmode,
+					out_mesh, meta, in->emit_correspondence, &scope_tris, &max_rt_err))
+					goto fail;
+
+				/* 2) Authored optical barrel (exact r6/build.py barrel[25] + start/end rings) */
+				{
+					static const double k_barrel[25][2] = {
+						{  65.00,  6.98 }, {  71.00,  8.64 }, {  74.00,  9.47 }, {  74.55,  9.60 },
+						{  74.82,  9.56 }, {  75.00,  9.44 }, {  75.28,  9.51 }, {  75.45,  9.82 },
+						{  75.80, 10.11 }, {  76.42, 10.34 }, {  77.35, 10.51 }, {  78.32, 10.60 },
+						{  79.56, 10.63 }, { 114.00, 10.57 }, { 117.70, 10.55 }, { 118.20, 10.51 },
+						{ 118.46, 10.32 }, { 118.60, 10.29 }, { 118.95, 10.29 }, { 119.16, 10.42 },
+						{ 119.33, 10.57 }, { 119.70, 10.62 }, { 124.40, 10.61 }, { 125.31, 10.58 },
+						{ 125.75, 10.54 }
+					};
+					int n_seg = (quality == RT_RECIPE_QUALITY_NEAR) ? 72 : 48;
+					double *t_ptrs[27];
+					uint32_t t_lens[27];
+					double t_buf[25][72 * 3];
+					double t_start[256 * 3], t_end[256 * 3];
+					uint32_t sn = rts_extract_region_boundary_ring(&in->retail_part0, tube_mask, 0, div,
+						corner_strength_used, t_start, 256u);
+					uint32_t en = rts_extract_region_boundary_ring(&in->retail_part0, tube_mask, 1, div,
+						0.0, t_end, 256u);
+					if (sn < 6u) sn = rts_build_scope_circle_ring(60.596, 5.765, n_seg, t_start);
+					if (en < 6u) en = rts_build_scope_circle_ring(126.146, 10.543, n_seg, t_end);
+					t_ptrs[0] = t_start; t_lens[0] = sn;
+					for (ri = 0u; ri < 25u; ri++)
+					{
+						t_lens[ri + 1u] = rts_build_scope_circle_ring(k_barrel[ri][0], k_barrel[ri][1], n_seg, t_buf[ri]);
+						t_ptrs[ri + 1u] = t_buf[ri];
+					}
+					t_ptrs[26] = t_end; t_lens[26] = en;
+					if (!rts_build_scope_loft(t_ptrs, t_lens, 27u, 0.0, 0, mat_id, wmode,
+						out_mesh, meta, in->emit_correspondence, &scope_tris, &max_rt_err))
+						goto fail;
+				}
+
+				/* 3) Authored rear faceplate (zone 33, r4/build.py relief + r6/panel.py 96-pt rim) */
+				if (!rts_build_rear_faceplate(quality, mat_id, wmode, out_mesh, meta,
+					in->emit_correspondence, &face_tris, &max_rt_err))
+					goto fail;
 			}
+
+			/* 4) Sealed analytical side status window (zone 8, r9/build.py window()) */
+			if (!rts_meta_ensure_capacity(meta, out_mesh->vcount + 28u * 80u + 1u,
+				out_mesh->tcount + win_t, in->emit_correspondence))
+				goto fail;
+			if (!rt_recipe_sniper_r9_build_side_window(mat_id, wmode, out_mesh, meta))
+				goto fail;
+		}
+
+		/* Batch 4 (grip, frame gun): append authored receiver-to-stock joint seals (zone 35) */
+		if (bi == 4u && use_authored_scope)
+		{
+			if (!rts_build_joint_seals(mat_id, wmode, out_mesh, meta,
+				in->emit_correspondence, &joint_tris, &max_rt_err))
+				goto fail;
 		}
 
 		if (out_result != NULL)
@@ -1536,9 +3629,6 @@ static int rts_build_from_retail_only(
 			bd->tcount = out_mesh->tcount - t0;
 			bd->node_scale_hint = 1.0f;
 		}
-
-		free(pos); free(nrm); free(uv); free(buv);
-		free(tris); free(t_zones); free(t_src); free(t_cuv);
 	}
 
 	if (out_result != NULL)
@@ -1553,16 +3643,30 @@ static int rts_build_from_retail_only(
 		out_result->scope_tris = scope_tris;
 		out_result->faceplate_tris = face_tris;
 		out_result->wheel_tris = wheel_tris;
-		out_result->joint_tris = 0u;
+		out_result->joint_tris = joint_tris;
 		out_result->total_verts = out_mesh->vcount;
 		out_result->total_tris = out_mesh->tcount;
 		rt_recipe_sniper_r9_get_optics(out_result->optics, &out_result->optic_count);
 		out_result->max_uv_roundtrip_err = max_rt_err;
 	}
 
+	free(metal_region);
+	free(rear_mask);
+	free(tube_mask);
 	if (out_meta == NULL)
 		rt_recipe_surface_meta_free(&local_meta);
 	return 1;
+
+fail:
+	free(metal_region);
+	free(rear_mask);
+	free(tube_mask);
+	rt_refine_mesh_free(out_mesh);
+	if (out_meta == NULL)
+		rt_recipe_surface_meta_free(&local_meta);
+	else
+		rt_recipe_surface_meta_free(out_meta);
+	return 0;
 }
 
 /* ---------- Public build entry point ---------- */

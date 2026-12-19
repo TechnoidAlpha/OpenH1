@@ -307,12 +307,12 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_GUIDE_PREV, NULL);
 
 	/* Passes 2..N: Multi-pass A-Trous spatial denoising (+ fused compose on final pass).
-	 * Default smooth overlapping 4-pass schedule {1, 2, 4, 8} (Pass 0 reads full 16B/px
-	 * WF_IMG_DI_SURF_CURR into LDS for exact 16-bit face normal, 8-bit roughness, and world
-	 * bump-normal specular edge-stopping; Pass 2 uses (+-4,+-4) diagonal cross);
-	 * HALO_REBLUR_PASSES=3 selects 3-pass {1, 3, 7} for A/B comparison. Pass 0 reads directly
-	 * from pristine reblur_diff/spec[next] + atrous_var[0] and writes atrous_diff/spec[0] +
-	 * atrous_var[1], preserving pre-A-Trous history. */
+	 * All-odd 4-pass {1, 3, 5, 7} or wave32/iGPU 3-pass {1, 3, 7} schedule (Pass 0 reads
+	 * WF_IMG_DI_SURF_CURR into a 10x12 bank-conflict-free LDS tile with pre-decoded face/bump
+	 * normals; Pass 2 uses rotated cross (+-4,+-3)/(+-6,+-3)). Pass 0 reads directly from
+	 * pristine reblur_diff/spec[next] + atrous_var[0] (whose .b channel carries roughness so
+	 * the final wide pass skips WF_IMG_DI_SURF_CURR completely) and writes atrous_diff/spec[0]
+	 * + atrous_var[1], preserving pre-A-Trous history. */
 	pass_count = pt_denoise_pass_count(frame->width, caps.pt_recommended);
 	steps = (pass_count == 4) ? steps_4 : steps_3;
 	in_idx = 1;

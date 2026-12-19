@@ -58,7 +58,7 @@ void main()
     vec2 scale = vec2(uintBitsToFloat(table.words[at + 5u]), uintBitsToFloat(table.words[at + 6u]));
     vec2 st = (uv[0] + (uv[1] - uv[0]) * attribs.x + (uv[2] - uv[0]) * attribs.y) * scale;
     uint slot = min(table.words[at + 4u], HIT_TEXTURES - 1u);
-    float alpha = textureGrad(hit_textures[nonuniformEXT(slot)], st, vec2(0.0), vec2(0.0)).a;
+    float alpha = textureLod(hit_textures[nonuniformEXT(slot)], st, 0.0).a;
     if (!(alpha > uintBitsToFloat(table.words[at + 3u])))
         ignoreIntersectionEXT;
 }

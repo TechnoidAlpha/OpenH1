@@ -9877,6 +9877,324 @@ static int rtm_subpart_hard_surface_bevel(
 	return rtm_subpart_hard_surface_bevel_ex(sp, target_k, max_tris, normal_profile, 0.0, -2.0, 1);
 }
 
+/* ---------- Dedicated Ghost R7 host adapter (scenery_ghost.c) ---------- */
+
+#define SCENERY_GHOST_STANDALONE
+#define SCENERY_GHOST_HOST_MATH
+#define halo_exp exp
+#define halo_cos cos
+#define halo_sin sin
+#define scenery_ghost_r7_enabled      rtm_ghost_r7_enabled
+#define scenery_ghost_is_model        rtm_ghost_is_model
+#define scenery_ghost_classify_shader rtm_ghost_classify_shader
+#define scenery_ghost_refine_part     rtm_ghost_refine_part
+#include "../game/scenery_ghost.c"
+#undef scenery_ghost_refine_part
+#undef scenery_ghost_classify_shader
+#undef scenery_ghost_is_model
+#undef scenery_ghost_r7_enabled
+#undef halo_sin
+#undef halo_cos
+#undef halo_exp
+#undef SCENERY_GHOST_HOST_MATH
+#undef SCENERY_GHOST_STANDALONE
+
+/* Exact Halo CE Ghost runtime_default_inverse_matrix (bind -> node-local) for all 5 nodes
+ * (identical across b30, b40, bloodgulch, sidewinder). */
+static const float k_ghost_r7_node_inv[5][3][4] = {
+	/* node 0: frame hull */
+	{ {  1.0000000f,  0.0000000f,  0.0000000f, -0.3927908f },
+	  {  0.0000000f,  1.0000000f,  0.0000000f,  0.0000000f },
+	  {  0.0000000f,  0.0000000f,  1.0000000f, -0.1711048f } },
+	/* node 1: frame guns */
+	{ {  1.0000000f,  0.0000000f,  0.0000000f, -0.7485600f },
+	  {  0.0000000f,  1.0000000f,  0.0000000f,  0.0005683f },
+	  {  0.0000000f,  0.0000000f,  1.0000000f, -0.0480193f } },
+	/* node 2: frame left flap */
+	{ { -0.0000014f,  1.0000000f, -0.0000005f, -0.3425304f },
+	  {  0.7071069f,  0.0000013f,  0.7071067f, -0.4602781f },
+	  {  0.7071067f,  0.0000006f, -0.7071069f, -0.3264424f } },
+	/* node 3: frame right flap */
+	{ { -0.0000014f,  1.0000000f, -0.0000005f,  0.3441639f },
+	  {  0.7071069f,  0.0000013f,  0.7071067f, -0.4602772f },
+	  {  0.7071067f,  0.0000006f, -0.7071069f, -0.3264420f } },
+	/* node 4: frame seat */
+	{ {  1.0000000f,  0.0000000f,  0.0000000f, -0.1836541f },
+	  {  0.0000000f,  1.0000000f,  0.0000000f,  0.0000000f },
+	  {  0.0000000f,  0.0000000f,  1.0000000f, -0.1001086f } }
+};
+
+static void rtm_ghost_xform3(const float m[3][4], const double in[3], int is_point, double out[3])
+{
+	double x = (double)m[0][0] * in[0] + (double)m[0][1] * in[1] + (double)m[0][2] * in[2] + (is_point ? (double)m[0][3] : 0.0);
+	double y = (double)m[1][0] * in[0] + (double)m[1][1] * in[1] + (double)m[1][2] * in[2] + (is_point ? (double)m[1][3] : 0.0);
+	double z = (double)m[2][0] * in[0] + (double)m[2][1] * in[1] + (double)m[2][2] * in[2] + (is_point ? (double)m[2][3] : 0.0);
+	if (!is_point)
+	{
+		double len = sqrt(x * x + y * y + z * z);
+		if (len > 1e-12) { x /= len; y /= len; z /= len; }
+	}
+	out[0] = x; out[1] = y; out[2] = z;
+}
+
+static void rtm_ghost_unxform3(const float m[3][4], const double in[3], int is_point, double out[3])
+{
+	double vx = is_point ? (in[0] - (double)m[0][3]) : in[0];
+	double vy = is_point ? (in[1] - (double)m[1][3]) : in[1];
+	double vz = is_point ? (in[2] - (double)m[2][3]) : in[2];
+	double x = (double)m[0][0] * vx + (double)m[1][0] * vy + (double)m[2][0] * vz;
+	double y = (double)m[0][1] * vx + (double)m[1][1] * vy + (double)m[2][1] * vz;
+	double z = (double)m[0][2] * vx + (double)m[1][2] * vy + (double)m[2][2] * vz;
+	if (!is_point)
+	{
+		double len = sqrt(x * x + y * y + z * z);
+		if (len > 1e-12) { x /= len; y /= len; z /= len; }
+	}
+	out[0] = x; out[1] = y; out[2] = z;
+}
+
+/* Dedicated host Ghost R7 refinement routing into scenery_ghost.c (R3 folded-contour
+ * hull grooves + R6 sculpted cockpit saddle + R7 machined circular drive hub).
+ * Un-transforms rigid per-node meshes into Ghost bind space before running scenery_ghost.c
+ * and maps the refined vertices back into node-local space so all AABB, saddle, and +Y hub
+ * checks operate in exact model bind coordinates. */
+static int rtm_ghost_r7_refine_subpart(
+	struct rtm_subpart_d *sp,
+	const char *sname,
+	int node_index,
+	int tier)
+{
+	int role;
+	int lod_slot;
+	int use_node_xform;
+	struct model_vertex_uncompressed *in_v = NULL;
+	unsigned short *in_t = NULL;
+	struct model_vertex_uncompressed *out_v = NULL;
+	unsigned short *out_t = NULL;
+	long out_vc = 0, out_tc = 0;
+	struct rtm_subpart_d dst = { 0 };
+	int ok = 0;
+
+	if (!sp || !sname || tier < 0 || tier > 1)
+		return 0;
+	if (!rtm_ghost_r7_enabled())
+		return 0;
+	role = rtm_ghost_classify_shader(sname);
+	if (role == SCENERY_GHOST_PART_NONE)
+		return 0;
+	if (sp->vcount < 3u || sp->tcount < 1u || (long)sp->vcount >= GHOST_MAX_VERTS)
+		return 0;
+
+	lod_slot = (tier == 0) ? 4 : 3;
+	use_node_xform = (node_index >= 0 && node_index < 5);
+
+	in_v = (struct model_vertex_uncompressed *)calloc((size_t)sp->vcount, sizeof(*in_v));
+	in_t = (unsigned short *)malloc((size_t)sp->tcount * 3u * sizeof(*in_t));
+	if (!in_v || !in_t)
+		goto done;
+
+	for (uint32_t i = 0u; i < sp->vcount; i++)
+	{
+		const struct rt_refine_vert_d *sv = &sp->verts[i];
+		double bp[3], bn[3], bt[3], bb[3];
+		if (use_node_xform)
+		{
+			rtm_ghost_unxform3(k_ghost_r7_node_inv[node_index], sv->p, 1, bp);
+			rtm_ghost_unxform3(k_ghost_r7_node_inv[node_index], sv->n, 0, bn);
+			rtm_ghost_unxform3(k_ghost_r7_node_inv[node_index], sv->t, 0, bt);
+			rtm_ghost_unxform3(k_ghost_r7_node_inv[node_index], sv->b, 0, bb);
+		}
+		else
+		{
+			for (int d = 0; d < 3; d++) { bp[d] = sv->p[d]; bn[d] = sv->n[d]; bt[d] = sv->t[d]; bb[d] = sv->b[d]; }
+		}
+		in_v[i].position.x = (real)bp[0]; in_v[i].position.y = (real)bp[1]; in_v[i].position.z = (real)bp[2];
+		in_v[i].normal.i   = (real)bn[0]; in_v[i].normal.j   = (real)bn[1]; in_v[i].normal.k   = (real)bn[2];
+		in_v[i].tangent.i  = (real)bt[0]; in_v[i].tangent.j  = (real)bt[1]; in_v[i].tangent.k  = (real)bt[2];
+		in_v[i].binormal.i = (real)bb[0]; in_v[i].binormal.j = (real)bb[1]; in_v[i].binormal.k = (real)bb[2];
+		in_v[i].texcoord.x = (real)sv->uv[0];
+		in_v[i].texcoord.y = (real)sv->uv[1];
+		in_v[i].nodes[0] = sv->n0;
+		in_v[i].nodes[1] = (sv->n1 >= 0) ? sv->n1 : sv->n0;
+		in_v[i].node_weights[0] = (real)sv->w0;
+		in_v[i].node_weights[1] = (sv->n1 >= 0) ? (real)sv->w1 : 0.0f;
+	}
+	for (uint32_t i = 0u; i < sp->tcount * 3u; i++)
+	{
+		if (sp->tris[i] >= sp->vcount)
+			goto done;
+		in_t[i] = (unsigned short)sp->tris[i];
+	}
+
+	if (!rtm_ghost_refine_part(in_v, (long)sp->vcount, in_t, (long)sp->tcount,
+	                           1.0f, 1.0f, role, lod_slot,
+	                           &out_v, &out_vc, &out_t, &out_tc))
+		goto done;
+	if (out_vc < 3 || out_tc < 1 || !rtm_subpart_reserve(&dst, (uint32_t)out_vc, (uint32_t)out_tc))
+		goto done;
+
+	dst.vcount = (uint32_t)out_vc;
+	dst.tcount = (uint32_t)out_tc;
+	dst.mat_id = sp->mat_id;
+	dst.is_opaque = sp->is_opaque;
+	dst.max_nodes = sp->max_nodes;
+	memset(dst.verts, 0, (size_t)out_vc * sizeof(*dst.verts));
+
+	for (long i = 0; i < out_vc; i++)
+	{
+		struct rt_refine_vert_d *dv = &dst.verts[i];
+		double bp[3] = { out_v[i].position.x, out_v[i].position.y, out_v[i].position.z };
+		double bn[3] = { out_v[i].normal.i,   out_v[i].normal.j,   out_v[i].normal.k };
+		double bt[3] = { out_v[i].tangent.i,  out_v[i].tangent.j,  out_v[i].tangent.k };
+		double bb[3] = { out_v[i].binormal.i, out_v[i].binormal.j, out_v[i].binormal.k };
+		if (use_node_xform)
+		{
+			rtm_ghost_xform3(k_ghost_r7_node_inv[node_index], bp, 1, dv->p);
+			rtm_ghost_xform3(k_ghost_r7_node_inv[node_index], bn, 0, dv->n);
+			rtm_ghost_xform3(k_ghost_r7_node_inv[node_index], bt, 0, dv->t);
+			rtm_ghost_xform3(k_ghost_r7_node_inv[node_index], bb, 0, dv->b);
+		}
+		else
+		{
+			for (int d = 0; d < 3; d++) { dv->p[d] = bp[d]; dv->n[d] = bn[d]; dv->t[d] = bt[d]; dv->b[d] = bb[d]; }
+		}
+		dv->uv[0] = (double)out_v[i].texcoord.x;
+		dv->uv[1] = (double)out_v[i].texcoord.y;
+		dv->n0 = out_v[i].nodes[0];
+		if (out_v[i].node_weights[1] > 1.0e-6f && out_v[i].nodes[1] != out_v[i].nodes[0])
+		{
+			dv->n1 = out_v[i].nodes[1];
+			dv->w0 = (double)out_v[i].node_weights[0];
+			dv->w1 = (double)out_v[i].node_weights[1];
+		}
+		else
+		{
+			dv->n1 = -1;
+			dv->w0 = 1.0;
+			dv->w1 = 0.0;
+		}
+		rtm_vert_reorth_tbn(dv, dv->n);
+	}
+	for (long i = 0; i < out_tc * 3; i++)
+		dst.tris[i] = (uint32_t)out_t[i];
+
+	rtm_subpart_free(sp);
+	*sp = dst;
+	ok = 1;
+
+done:
+	if (!ok) rtm_subpart_free(&dst);
+	free(in_v);
+	free(in_t);
+	free(out_v);
+	free(out_t);
+	return ok;
+}
+
+/* ---------- B30 sculpted rock study A/B path (HALO_RT_ROCK_STUDY=1, default 0) ---------- */
+
+/* Model-side B30 comparison. Reuse the standalone study implementation.
+ * The adapter is limited to these small, rigid, single-material campaign boulders.
+ * All published host buffers retain FP32 attributes and uint32 indices. */
+#define SCENERY_ROCK_STANDALONE
+#define scenery_rock_refine_mesh  rtm_study_rock_refine_mesh
+#define scenery_rock_profile_name rtm_study_rock_profile_name
+#include "../game/scenery_rock.c"
+#undef scenery_rock_profile_name
+#undef scenery_rock_refine_mesh
+#undef SCENERY_ROCK_STANDALONE
+
+static int rtm_rock_study_enabled(void)
+{
+	const char *env = getenv("HALO_RT_ROCK_STUDY");
+	return (env && env[0] && strcmp(env, "0") != 0) ? 1 : 0;
+}
+
+static int rtm_study_beach(struct rtm_subpart_d *sp, const char *shader, uint32_t tag, int campaign,
+	int tier, uint32_t max_tris)
+{
+	char path[256];
+	struct rtm_subpart_d dst = {0};
+	float xyz[320 * 3], uv[320 * 2], nrm[320 * 3];
+	unsigned short faces[100 * 3], *idx = NULL;
+	float *p = NULL, *n = NULL, *u = NULL;
+	long nv = 0, nt = 0;
+	int ok = 0;
+	if (campaign != 1 || tier < 0 || tier > 1 || sp->vcount > 320u ||
+	    sp->tcount > 100u || !sp->is_opaque) return 0;
+	rtm_fold_path(shader, path, sizeof(path));
+	if (!((sp->tcount == 84u && tag == rt_mesh_refine_tag_hash("scenery/rocks/boulder_crouch/boulder_crouch") &&
+	        !strcmp(path, "scenery/rocks/boulder_crouch/shaders/boulder_crouch")) ||
+	      (sp->tcount == 98u && tag == rt_mesh_refine_tag_hash("scenery/rocks/boulder_doublewide/boulder_doublewide") &&
+	        !strcmp(path, "scenery/rocks/boulder_doublewide/shaders/boulder_doublewide")) ||
+	      (sp->tcount == 31u && tag == rt_mesh_refine_tag_hash("scenery/rocks/boulder/boulder") &&
+	        !strcmp(path, "scenery/rocks/boulder/shaders/boulder")))) return 0;
+	int levels = tier == 0 ? 3 : 2;
+	if (sp->tcount * (1u << (2 * levels)) > max_tris) return 0;
+	for (uint32_t i = 0u; i < sp->vcount; ++i)
+	{
+		for (int d = 0; d < 3; ++d)
+		{
+			xyz[i * 3u + d] = (float)sp->verts[i].p[d];
+			nrm[i * 3u + d] = (float)sp->verts[i].n[d];
+		}
+		for (int d = 0; d < 2; ++d) uv[i * 2u + d] = (float)sp->verts[i].uv[d];
+	}
+	for (uint32_t i = 0u; i < 3u * sp->tcount; ++i)
+	{
+		if (sp->tris[i] >= sp->vcount) return 0;
+		faces[i] = (unsigned short)sp->tris[i];
+	}
+	if (!rtm_study_rock_refine_mesh(xyz, uv, nrm, (long)sp->vcount, faces, (long)sp->tcount,
+	    SCENERY_ROCK_PROFILE_BEACH, levels, (long)max_tris, &p, &n, &u, &nv, &idx, &nt)) return 0;
+	if (nt != (long)sp->tcount * (1L << (2 * levels)) ||
+	    !rtm_subpart_reserve(&dst, (uint32_t)nv, (uint32_t)nt)) goto done;
+	dst.vcount = (uint32_t)nv;
+	dst.tcount = (uint32_t)nt;
+	dst.mat_id = sp->mat_id;
+	dst.is_opaque = sp->is_opaque;
+	dst.max_nodes = sp->max_nodes;
+	memset(dst.verts, 0, (size_t)nv * sizeof(*dst.verts));
+	for (long i = 0; i < nv; ++i)
+	{
+		struct rt_refine_vert_d *v = dst.verts + i;
+		v->w0 = 1.0; v->n1 = -1;
+		for (int d = 0; d < 3; ++d) { v->p[d] = p[3 * i + d]; v->n[d] = n[3 * i + d]; }
+		v->uv[0] = u[2 * i]; v->uv[1] = u[2 * i + 1];
+	}
+	/* Accumulate tangents per chart copy, never across mirrored UV cuts. */
+	for (long i = 0; i < nt; ++i)
+	{
+		struct rt_refine_vert_d *v[3];
+		for (int j = 0; j < 3; ++j)
+		{
+			dst.tris[3 * i + j] = idx[3 * i + j];
+			v[j] = &dst.verts[idx[3 * i + j]];
+		}
+		double a = v[1]->uv[0] - v[0]->uv[0], b = v[1]->uv[1] - v[0]->uv[1];
+		double c = v[2]->uv[0] - v[0]->uv[0], d = v[2]->uv[1] - v[0]->uv[1];
+		double det = a * d - b * c;
+		if (fabs(det) < 1e-16) continue;
+		for (int k = 0; k < 3; ++k)
+		{
+			double x = v[1]->p[k] - v[0]->p[k], y = v[2]->p[k] - v[0]->p[k];
+			for (int j = 0; j < 3; ++j)
+			{
+				v[j]->t[k] += (x * d - y * b) / det;
+				v[j]->b[k] += (y * a - x * c) / det;
+			}
+		}
+	}
+	for (long i = 0; i < nv; ++i) rtm_vert_reorth_tbn(dst.verts + i, dst.verts[i].n);
+	rtm_subpart_free(sp);
+	*sp = dst;
+	ok = 1;
+done:
+	if (!ok) rtm_subpart_free(&dst);
+	free(p); free(n); free(u); free(idx);
+	return ok;
+}
+
 /* Declarative generic relief operator (RT_RECIPE_GENERIC_RELIEF, e.g. rocks/boulders):
  * 1) Crease-aware FP32 PN subdivision (driven by manifest pn_subdiv_mode/crease_angle_deg/pn_max_tris)
  * 2) Deterministic 3-octave strata/chisel surface relief along welded normals, with open-border
@@ -11274,14 +11592,28 @@ static int rtm_fp_emit_upgrade_from_slot(
 
 	out->new_tris = out->mesh.tcount;
 	sl->upgraded = 1;
-	snprintf(out->refine_log, sizeof(out->refine_log),
-		"rt_refine: tag=%s variant=first_person provider=%s v%u tier=%s source=%s node=%d match=1 batches=%u rigid_tris=%u skinned_tris=0 fallback=none",
-		sl->ha ? sl->ha->tag_path : (is_pistol ? "weapons/pistol/fp/fp" : "weapons/sniper rifle/fp/fp"),
-		is_pistol ? "pistol_r42" : "sniper_r9",
-		sl->ha ? sl->ha->recipe_version : (is_pistol ? 42u : 9u),
-		(sl->quality == RT_RECIPE_QUALITY_COMPACT) ? "compact" : "near",
-		wc->used_study ? "study_oracle" : "retail_procedural",
-		nd, replaced_batches, out->mesh.tcount);
+	if (!is_pistol)
+	{
+		const struct rt_sniper_r9_result *sr = &g_fp_cache.sniper_res;
+		int full_scope = (sr->scope_tris > 0u && sr->faceplate_tris > 0u && sr->wheel_tris > 0u) ? 1 : 0;
+		snprintf(out->refine_log, sizeof(out->refine_log),
+			"rt_refine: tag=%s variant=first_person provider=sniper_r9 v%u tier=%s source=%s node=%d match=1 batches=%u tris=%u->%u rigid_tris=%u skinned_tris=0 authored_scope=%d fallback=none",
+			sl->ha ? sl->ha->tag_path : "weapons/sniper rifle/fp/fp",
+			sl->ha ? sl->ha->recipe_version : 9u,
+			(sl->quality == RT_RECIPE_QUALITY_COMPACT) ? "compact" : "near",
+			wc->used_study ? "study_oracle" : "retail_procedural",
+			nd, replaced_batches, sl->old_tris, out->mesh.tcount, out->mesh.tcount, full_scope);
+	}
+	else
+	{
+		snprintf(out->refine_log, sizeof(out->refine_log),
+			"rt_refine: tag=%s variant=first_person provider=pistol_r42 v%u tier=%s source=%s node=%d match=1 batches=%u tris=%u->%u rigid_tris=%u skinned_tris=0 fallback=none",
+			sl->ha ? sl->ha->tag_path : "weapons/pistol/fp/fp",
+			sl->ha ? sl->ha->recipe_version : 42u,
+			(sl->quality == RT_RECIPE_QUALITY_COMPACT) ? "compact" : "near",
+			wc->used_study ? "study_oracle" : "retail_procedural",
+			nd, replaced_batches, sl->old_tris, out->mesh.tcount, out->mesh.tcount);
+	}
 	return 1;
 }
 
@@ -11651,6 +11983,11 @@ static int rtm_build_recipe_internal(
 
 	uint16_t pilot_body_mat = 0xFFFFu;
 	int pilot_already_has_visor_glass = 0;
+	int used_ghost_r7_dedicated = 0;
+	int used_ghost_r7_fallback = 0;
+	int used_rock_study = 0;
+	int is_ghost_asset = (ha && strcmp(ha->asset_id, "vehicle-ghost-r7") == 0);
+	const char *first_solid_shader = NULL;
 
 	/* Output Pass 0: opaque subparts -> record out->opaque_count
 	 * Output Pass 1: alpha-tested cutouts & transparent subparts */
@@ -11680,6 +12017,8 @@ static int rtm_build_recipe_internal(
 
 			int solid_surface = !e->is_transparent;
 			int ref_ok = 1;
+			if (solid_surface && !first_solid_shader && sname[0])
+				first_solid_shader = sname;
 
 			if (recipe_id == RT_RECIPE_MARINE_ARMORED ||
 				recipe_id == RT_RECIPE_MARINE_FIELD ||
@@ -11806,8 +12145,18 @@ static int rtm_build_recipe_internal(
 						? (double)ha_lod->max_error_wu : 0.0;
 					if (recipe_id == RT_RECIPE_GENERIC_PN)
 					{
-						int pn_mode = ha_lod ? (int)ha_lod->pn_subdiv_mode : ((tier <= 0) ? 2 : ((tier == 1) ? 1 : 0));
-						ref_ok = rtm_subpart_pn_refine_ex(&sp, pn_mode, max_t, crease_cos);
+						if (is_ghost_asset && rtm_ghost_r7_refine_subpart(&sp, sname, out->node_index, tier))
+						{
+							used_ghost_r7_dedicated = 1;
+							ref_ok = 1;
+						}
+						else
+						{
+							if (is_ghost_asset && tier <= 1)
+								used_ghost_r7_fallback = 1;
+							int pn_mode = ha_lod ? (int)ha_lod->pn_subdiv_mode : ((tier <= 0) ? 2 : ((tier == 1) ? 1 : 0));
+							ref_ok = rtm_subpart_pn_refine_ex(&sp, pn_mode, max_t, crease_cos);
+						}
 					}
 					else if (recipe_id == RT_RECIPE_GENERIC_BEVEL)
 					{
@@ -11820,8 +12169,17 @@ static int rtm_build_recipe_internal(
 					}
 					else if (recipe_id == RT_RECIPE_GENERIC_RELIEF)
 					{
-						int pn_mode = ha_lod ? (int)ha_lod->pn_subdiv_mode : ((tier <= 0) ? 2 : ((tier == 1) ? 1 : 0));
-						ref_ok = rtm_subpart_generic_relief(&sp, pn_mode, max_t, crease_cos, width_or_amp);
+						if (!is_skinned && rtm_rock_study_enabled() &&
+							rtm_study_beach(&sp, sname, in->model_tag_hash, in->is_campaign_map, tier, max_t))
+						{
+							used_rock_study = 1;
+							ref_ok = 1;
+						}
+						else
+						{
+							int pn_mode = ha_lod ? (int)ha_lod->pn_subdiv_mode : ((tier <= 0) ? 2 : ((tier == 1) ? 1 : 0));
+							ref_ok = rtm_subpart_generic_relief(&sp, pn_mode, max_t, crease_cos, width_or_amp);
+						}
 					}
 				}
 			}
@@ -11879,6 +12237,66 @@ static int rtm_build_recipe_internal(
 		return 0;
 	}
 	out->new_tris = out->mesh.tcount;
+	if (!out->refine_log[0])
+	{
+		static const char *const k_tier_names[4] = { "near", "mid", "crowd", "far" };
+		const char *tier_name = (tier >= 0 && tier < 4) ? k_tier_names[tier] : "unknown";
+		const char *log_tag = out->recipe_name ? out->recipe_name : "mesh";
+		const char *log_provider = out->recipe_name ? out->recipe_name : info->name;
+		const char *log_source = "retail_procedural";
+
+		if (ha && ha->tag_path[0])
+		{
+			size_t tlen = strlen(ha->tag_path);
+			if (tlen > 0u && ha->tag_path[tlen - 1u] != '/')
+				log_tag = ha->tag_path;
+			else if (first_solid_shader && first_solid_shader[0])
+				log_tag = first_solid_shader;
+			else
+				log_tag = ha->tag_path;
+		}
+		else if (info->model_tag && info->model_tag[0])
+		{
+			log_tag = info->model_tag;
+		}
+		else if (first_solid_shader && first_solid_shader[0])
+		{
+			log_tag = first_solid_shader;
+		}
+
+		if (used_ghost_r7_dedicated)
+		{
+			log_provider = "scenery_ghost_r7";
+			log_source = "retail_procedural";
+		}
+		else if (used_ghost_r7_fallback)
+		{
+			log_provider = "vehicle-ghost-r7";
+			log_source = "generic_pn_fallback";
+		}
+		else if (used_rock_study)
+		{
+			log_provider = "scenery_rock_study_beach";
+			log_source = "retail_procedural_study";
+		}
+		else if (recipe_id == RT_RECIPE_GENERIC_RELIEF)
+		{
+			log_source = "generic_relief";
+		}
+		else if (recipe_id == RT_RECIPE_GENERIC_BEVEL)
+		{
+			log_source = "generic_bevel";
+		}
+		else if (recipe_id == RT_RECIPE_GENERIC_PN)
+		{
+			log_source = "generic_pn";
+		}
+
+		snprintf(out->refine_log, sizeof(out->refine_log),
+			"rt_refine: tag=%s tier=%s provider=%s source=%s node=%d tris=%u->%u",
+			log_tag, tier_name, log_provider, log_source,
+			out->node_index, out->old_tris, out->new_tris);
+	}
 	return 1;
 }
 

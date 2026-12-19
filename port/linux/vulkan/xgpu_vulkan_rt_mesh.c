@@ -819,8 +819,11 @@ static int rt_mesh_upload_refined(const struct rt_refine_upgrade *u, int replace
 	free(face_normals);
 	free(mats_resolved);
 	if (u->refine_log[0])
-		host_logf(HOST_LOG_INFO, "vulkan: %s", u->refine_log);
-	if (u->node_index >= 0)
+	{
+		host_logf(HOST_LOG_INFO, "vulkan: %s (%s FP32 host, opaque=%u)",
+			u->refine_log, u->skinned ? "skinned" : "rigid", opaque_count);
+	}
+	else if (u->node_index >= 0)
 	{
 		host_logf(HOST_LOG_INFO, "vulkan: rt_mesh_refine: upgraded %s LOD %d node %d (%u -> %u tris, %s FP32 host, opaque=%u)",
 			u->recipe_name ? u->recipe_name : "mesh", u->lod, u->node_index, u->old_tris, u->new_tris,
@@ -1022,6 +1025,11 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 					if (uploaded)
 						return;
 				}
+			}
+			else if (cur_up.refine_log[0] &&
+				!strstr(cur_up.refine_log, "deferred_waiting_nodes"))
+			{
+				host_logf(HOST_LOG_INFO, "vulkan: %s", cur_up.refine_log);
 			}
 		}
 	}

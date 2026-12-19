@@ -67,6 +67,9 @@
 #endif
 #include "lt2_pt_wf_common.glsl"
 #include "lt2_pt_ser_payload.glsl"
+#if SER_DIFFUSE_ONLY || SER_BOUNCE2_TERMINAL
+#define LT2_MEDIA_NO_RAYQUERY
+#endif
 #include "lt2_pt_media.glsl"
 #if SER_MODEL_HIT
 vec3 unfold(vec2 e) { return lt2_unfold(e); }
@@ -95,6 +98,37 @@ layout(shaderRecordEXT) buffer SbtMesh
 float ser_shadow_prob(float mean_weight)
 {
     return clamp(mean_weight / 0.004, 0.01, 1.0);
+}
+
+// Role-specialized participating media helper: diffuse bounce-1 (Role 0) and terminal bounce-2
+// (Role 2) compile with LT2_MEDIA_NO_RAYQUERY and evaluate pure analytic atmospheric + planar
+// fog transmittance & open-air in-scatter with ZERO rayQueryEXT code in SPIR-V; Role 1 keeps
+// shadowed sun shafts only for crisp specular/mirror reflections (delta || cone.y < 0.09).
+vec4 ser_media_eval_bounce(vec3 ro, vec3 rd, float hit_t, float jitter, bool sun_shaft_tap)
+{
+    if (hit_t < 2.0)
+        return vec4(0.0, 0.0, 0.0, 1.0);
+    PtMediaDesc md;
+    if (!pt_media_load(md))
+        return vec4(0.0, 0.0, 0.0, 1.0);
+#if SER_DIFFUSE_ONLY || SER_BOUNCE2_TERMINAL
+    vec2 cov, shares;
+    float T_total, t_fog_start, t_p0, t_p1;
+    pt_media_segment_coverage(md, ro, rd, hit_t, false,
+        cov, shares, T_total, t_fog_start, t_p0, t_p1);
+    if ((1.0 - T_total) < 1.0e-4)
+        return vec4(0.0, 0.0, 0.0, 1.0);
+    vec3 base_scatter = md.atm_col * shares.x + md.pln_col * shares.y;
+    vec3 lit_ratio = md.indoor_only ? vec3(mix(1.0, 0.32, md.lit_share)) : vec3(1.0);
+    vec3 S_out = base_scatter * max(lit_ratio, vec3(0.0));
+    if (any(isnan(S_out)) || any(isinf(S_out)))
+        S_out = vec3(0.0);
+    if (isnan(T_total) || isinf(T_total))
+        T_total = 1.0;
+    return vec4(max(S_out, vec3(0.0)), clamp(T_total, 0.0, 1.0));
+#else
+    return pt_media_eval_segment(md, ro, rd, hit_t, sun_shaft_tap ? PT_MEDIA_FLAG_SUN_1TAP : 0u, jitter);
+#endif
 }
 
 void ser_sharc_accumulate(vec3 p, vec3 face, vec3 cam_pos, vec3 radiance)
@@ -216,11 +250,13 @@ void sec_diff_static_lamps(PtVertex v, vec3 sharc_albedo, vec3 origin, inout uin
         Lt2Light s0 = lt2_sun(0);
         float sn = max(dot(v.face, normalize(s0.axis.xyz)), 0.0);
         float sun_floor = wf_luminance(s0.colour.rgb) * sn * 0.025;
-        if (sun_floor > 0.01)
+        bool outdoor_sky = lt2_buffers[WF_BUF_COUNTS].words[12] != 0u;
+        if (sun_floor > 0.01 || outdoor_sky)
         {
             uint root_idx = lt2_buffers[WF_BUF_LAMP_GRID].words[3u];
             uint root_meta_unused;
-            if (wf_bvh_importance(root_idx, v.p, v.face, true, root_meta_unused) < max(sun_floor, 0.015))
+            float imp_floor = sun_floor > 0.01 ? max(sun_floor, 0.015) : 0.008;
+            if (wf_bvh_importance(root_idx, v.p, v.face, true, root_meta_unused) < imp_floor)
                 return;
         }
     }
@@ -324,8 +360,10 @@ void sec_diff_static_lamps(PtVertex v, vec3 sharc_albedo, vec3 origin, inout uin
     float length_to = length(ray);
     if (!(length_to > 0.0))
         return;
-    vec3 e = chosen_f * (sum / (denom_candidates * chosen_target)) *
-        wf_visible(origin, ray / length_to, length_to, v.cone);
+    vec3 lamp_vis = playable
+        ? (wf_visible_binary(origin, ray / length_to, length_to) ? vec3(1.0) : vec3(0.0))
+        : wf_visible(origin, ray / length_to, length_to, v.cone);
+    vec3 e = chosen_f * (sum / (denom_candidates * chosen_target)) * lamp_vis;
     vec3 to_l = chosen_y - v.p;
     if (dot(to_l, to_l) > 0.0)
     {
@@ -380,7 +418,10 @@ void sec_diff_direct_suns(PtVertex v, vec3 origin, inout uint h, inout vec3 diff
         {
             float back_lift = (v.owner == 0u) ? min(wf_lift(v.p), 0.0012) : wf_lift(v.p);
             vec3 s_orig = front_sun ? sun_origin : (v.p - v.face * back_lift);
-            vec3 sun_through = wf_visible(s_orig, l, lt2_sun_reach(sun), v.cone);
+            bool playable_sun = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
+            vec3 sun_through = playable_sun
+                ? (wf_visible_binary(s_orig, l, lt2_sun_reach(sun)) ? vec3(1.0) : vec3(0.0))
+                : wf_visible(s_orig, l, lt2_sun_reach(sun), v.cone);
             if (back_sun)
                 diffuse += sun.colour.rgb * ((-nl) * t_share) * sun_through * pt_diffuse_share(v, -l);
             else
@@ -587,7 +628,7 @@ void sec_shade_vertex_diffuse(PtVertex v, vec3 primary_weight, vec3 ray_through,
     bool first_diffuse = (packed_flags & WF_RAY_FLAG_FIRST_DIFFUSE) != 0u;
     bool gi_cap = first_diffuse && (own.seed.w & WF_FLAG_RESTIR_GI) != 0u;
 
-    vec4 media_b1 = pt_media_eval_bounce(gl_WorldRayOriginEXT, -v.v, hit_t, wf_random(h));
+    vec4 media_b1 = ser_media_eval_bounce(gl_WorldRayOriginEXT, -v.v, hit_t, wf_random(h), false);
 
     if (want_b2)
     {
@@ -651,7 +692,8 @@ void sec_shade_vertex_diffuse(PtVertex v, vec3 primary_weight, vec3 ray_through,
         float s_lum = wf_luminance(sharc_rad);
         vec3 s_clamped = s_lum > 8.0 ? sharc_rad * (8.0 / s_lum) : sharc_rad;
         ser_sharc_accumulate(v.p, v.face, pass.camera[0].xyz, s_clamped);
-        if (hit_t >= 0.06 && ((ray_idx ^ own.seed.x) & 31u) == 0u)
+        uint refresh_mask = (uint(pass.size.x) * uint(pass.size.y) > 4500000u) ? 63u : 31u;
+        if (hit_t >= 0.06 && ((ray_idx ^ own.seed.x) & refresh_mask) == 0u)
         {
             vec3 query_p = sharc_jitter_pos(v.p, v.face, pass.camera[0].xyz, wf_random_pair(h));
             vec3 cached_rad;
@@ -912,11 +954,13 @@ void sec_spec_static_lamps(PtVertex v, vec3 origin, inout uint h, int candidates
         Lt2Light s0 = lt2_sun(0);
         float sn = max(dot(v.face, normalize(s0.axis.xyz)), 0.0);
         float sun_floor = wf_luminance(s0.colour.rgb) * sn * 0.025;
-        if (sun_floor > 0.01)
+        bool outdoor_sky = lt2_buffers[WF_BUF_COUNTS].words[12] != 0u;
+        if (sun_floor > 0.01 || outdoor_sky)
         {
             uint root_idx = lt2_buffers[WF_BUF_LAMP_GRID].words[3u];
             uint root_meta_unused;
-            if (wf_bvh_importance(root_idx, v.p, v.face, true, root_meta_unused) < max(sun_floor, 0.015))
+            float imp_floor = sun_floor > 0.01 ? max(sun_floor, 0.015) : 0.008;
+            if (wf_bvh_importance(root_idx, v.p, v.face, true, root_meta_unused) < imp_floor)
                 return;
         }
     }
@@ -1047,8 +1091,15 @@ void sec_spec_static_lamps(PtVertex v, vec3 origin, inout uint h, int candidates
     float length_to = length(ray);
     if (!(length_to > 0.0))
         return;
+#if SER_BOUNCE2_TERMINAL
+    vec3 lamp_vis = (playable && paired)
+        ? (wf_visible_binary(origin, ray / length_to, length_to) ? vec3(1.0) : vec3(0.0))
+        : wf_visible(origin, ray / length_to, length_to, v.cone);
+    vec3 e = chosen_f * (sum / (denom_candidates * chosen_target)) * lamp_vis;
+#else
     vec3 e = chosen_f * (sum / (denom_candidates * chosen_target)) *
         wf_visible(origin, ray / length_to, length_to, v.cone);
+#endif
     vec3 to_l = chosen_y - v.p;
     float to_l2 = dot(to_l, to_l);
     if (to_l2 > 0.0)
@@ -1124,7 +1175,14 @@ void sec_direct_suns(PtVertex v, vec3 origin, bool specular_path, bool delta, in
         {
             float back_lift = (v.owner == 0u) ? min(wf_lift(v.p), 0.0012) : wf_lift(v.p);
             vec3 s_orig = front_sun ? sun_origin : (v.p - v.face * back_lift);
+#if SER_BOUNCE2_TERMINAL
+            bool fast_sun_vis = !delta && (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
+            vec3 sun_through = fast_sun_vis
+                ? (wf_visible_binary(s_orig, l, lt2_sun_reach(sun)) ? vec3(1.0) : vec3(0.0))
+                : wf_visible(s_orig, l, lt2_sun_reach(sun), v.cone);
+#else
             vec3 sun_through = wf_visible(s_orig, l, lt2_sun_reach(sun), v.cone);
+#endif
             if (back_sun)
             {
                 diffuse += sun.colour.rgb * ((-nl) * t_share) * sun_through * pt_diffuse_share(v, -l);
@@ -1420,7 +1478,7 @@ void sec_shade_vertex_b2_terminal(PtVertex v, vec3 emission_if_delta, vec3 prima
     bool b2_sharc_acc = (b2_sf & SER_PAY_FLAG_B2_SHARC_ACC) != 0u;
     if ((b2_sf & LT2_SER_PAY_FLAG_NO_MEDIA) == 0u)
     {
-        vec4 media_b2 = pt_media_eval_bounce(gl_WorldRayOriginEXT, -v.v, hit_t, wf_random(h));
+        vec4 media_b2 = ser_media_eval_bounce(gl_WorldRayOriginEXT, -v.v, hit_t, wf_random(h), false);
         rad = rad * media_b2.a + media_b2.rgb;
     }
     vec3 rad_th = max(vec3(rt_h) * rad, vec3(0.0));
@@ -1660,7 +1718,8 @@ void sec_shade_vertex_b1_spec(PtVertex v, vec3 emission_if_delta, vec3 primary_w
             vec3 b2_local_thru = want_offload_mb ? (vec3(rt_h) * handoff_w)
                 : min(vec3(rt_h) * handoff_w * inv_rr, vec3(thru_cap));
             vec3 b2_sharc_w = want_offload_mb ? handoff_w : min(handoff_w * inv_rr, vec3(2.5));
-            vec4 media_b1 = pt_media_eval_bounce(gl_WorldRayOriginEXT, -v.v, hit_t, wf_random(h));
+            vec4 media_b1 = ser_media_eval_bounce(gl_WorldRayOriginEXT, -v.v, hit_t, wf_random(h),
+                specular_path && (delta || ray_cone_y < 0.09));
             vec3 leg1_rad = vec3(rad_h) * media_b1.a + media_b1.rgb;
             b2_thru *= media_b1.a;
             b2_local_thru *= media_b1.a;
@@ -1724,7 +1783,8 @@ void sec_shade_vertex_b1_spec(PtVertex v, vec3 emission_if_delta, vec3 primary_w
             vec3 s_clamped = s_lum > 8.0 ? sharc_rad * (8.0 / s_lum) : sharc_rad;
             ser_sharc_accumulate(v.p, v.face, pass.camera[0].xyz, s_clamped);
         }
-        if (hit_t >= 0.06 && !specular_path && !is_glossy_conductor && ((ray_idx ^ own.seed.x) & 31u) == 0u)
+        uint refresh_mask = (uint(pass.size.x) * uint(pass.size.y) > 4500000u) ? 63u : 31u;
+        if (hit_t >= 0.06 && !specular_path && !is_glossy_conductor && ((ray_idx ^ own.seed.x) & refresh_mask) == 0u)
         {
             vec3 query_p = sharc_jitter_pos(v.p, v.face, pass.camera[0].xyz, wf_random_pair(h));
             vec3 cached_rad;
@@ -1736,7 +1796,8 @@ void sec_shade_vertex_b1_spec(PtVertex v, vec3 emission_if_delta, vec3 primary_w
         }
     }
     {
-        vec4 media_b1 = pt_media_eval_bounce(gl_WorldRayOriginEXT, -v.v, hit_t, wf_random(h));
+        vec4 media_b1 = ser_media_eval_bounce(gl_WorldRayOriginEXT, -v.v, hit_t, wf_random(h),
+            specular_path && (delta || ray_cone_y < 0.09));
         rad = rad * media_b1.a + media_b1.rgb;
         sharc_rad = sharc_rad * media_b1.a + media_b1.rgb;
     }
@@ -1815,7 +1876,7 @@ void main()
     vec3 position[3];
     f16vec3 normal[3], tangent[3];
     float flip = 1.0;
-    bool need_tbn = specular_path && (delta || cone.y < 0.25);
+    bool need_tbn = specular_path && (delta || cone.y < 0.16);
     for (int corner = 0; corner < 3; corner++)
     {
         uint index = table.words[corners + uint(corner)];
@@ -1855,7 +1916,7 @@ void main()
     vec3 n = tbn[2] * (dot(tbn[2], flat_n) < 0.0 ? -1.0 : 1.0);
     vec3 world_pos = bw.x * position[0] + bw.y * position[1] + bw.z * position[2];
     float wide = cone.x + cone.y * hit_t;
-    bool sharc_eligible = !specular_path || (!delta && cone.y >= 0.25);
+    bool sharc_eligible = !specular_path || (!delta && cone.y >= 0.20);
     vec2 dx, dy;
     wf_cone_footprint(dir, wide, position[1] - position[0], position[2] - position[0], uv, dx, dy);
 
@@ -1922,7 +1983,7 @@ void main()
             if (sharc_query_min(qp, v.face, pass.camera[0].xyz, SHARC_MIN_SAMPLES, cached_rad) ||
                 sharc_query_min(v.p, v.face, pass.camera[0].xyz, SHARC_MIN_SAMPLES, cached_rad))
             {
-                vec4 media_c = pt_media_eval_bounce(gl_WorldRayOriginEXT, dir, hit_t, wf_random(h));
+                vec4 media_c = ser_media_eval_bounce(gl_WorldRayOriginEXT, dir, hit_t, wf_random(h), cone.y < 0.09);
                 cached_rad = cached_rad * media_c.a + media_c.rgb;
                 if (spec_capture)
                     wf_spec_store_init(ray_pixel, v.p, max(hit_t, 1.0e-4), through_f * cached_rad, v.face);
@@ -1975,7 +2036,7 @@ void main()
         min(h_instance, SCENE_INSTANCES_MOST - 1u) * SCENE_INSTANCE_WORDS;
     bool is_still_scenery = (table.words[inst_at + SCENE_INSTANCE_FLAGS] & (SCENE_INSTANCE_STILL_BIT | SCENE_INSTANCE_SHARC_BIT)) != 0u &&
         table.words[inst_at + SCENE_INSTANCE_SKINNED] == 0u;
-    bool sharc_eligible = is_still_scenery && (!specular_path || (!delta && cone.y >= 0.25));
+    bool sharc_eligible = is_still_scenery && (!specular_path || (!delta && cone.y >= 0.20));
 
     vec2 dx, dy;
     wf_cone_footprint(dir, wide, position[1] - position[0], position[2] - position[0], uv, dx, dy);
@@ -2049,7 +2110,7 @@ void main()
             if (sharc_query_min(qp, v.face, pass.camera[0].xyz, SHARC_MIN_SAMPLES, cached_rad) ||
                 sharc_query_min(v.p, v.face, pass.camera[0].xyz, SHARC_MIN_SAMPLES, cached_rad))
             {
-                vec4 media_c = pt_media_eval_bounce(gl_WorldRayOriginEXT, dir, hit_t, wf_random(h));
+                vec4 media_c = ser_media_eval_bounce(gl_WorldRayOriginEXT, dir, hit_t, wf_random(h), cone.y < 0.09);
                 cached_rad = cached_rad * media_c.a + media_c.rgb;
                 if (spec_capture)
                     wf_spec_store_init(ray_pixel, v.p, max(hit_t, 1.0e-4), through_f * cached_rad, v.face);

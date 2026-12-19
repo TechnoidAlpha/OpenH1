@@ -42,8 +42,10 @@ struct model_vertex_uncompressed
 	short nodes[2];
 	real node_weights[2];
 };
+#ifndef SCENERY_GHOST_HOST_MATH
 #include "halo_math.h"
 extern double sqrt(double x);
+#endif
 #endif
 
 #include "scenery_ghost.h"

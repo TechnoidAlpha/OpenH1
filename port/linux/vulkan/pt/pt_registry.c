@@ -63,9 +63,9 @@ static const struct pt_kernel_desc pt_kernel_table[PT_KERNEL_COUNT] =
 	{
 		PT_K_WF_DI_VIS,
 		"lt2_pt_wf_di_vis.comp",
-		PT_KF_WAVE32,
-		{ 0u },
-		0
+		PT_KF_WAVE32 | PT_KF_SPECIALIZED,
+		{ 0x0u, 0x1u, 0x2u, 0x3u, 0x4u, 0x5u, 0x6u, 0x7u },
+		8
 	},
 	{
 		PT_K_WF_BOUNCE_RAYGEN,
@@ -675,6 +675,8 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 	static const uint32_t fused_dec_rr_noregir[4] = {
 		0xbu, 0x1bu, 0x4bu, 0x5bu
 	};
+	static const uint32_t di_vis_fused_specs[4] = { 0x4u, 0x5u, 0x6u, 0x7u };
+	static const uint32_t di_vis_split_specs[4] = { 0x0u, 0x1u, 0x2u, 0x3u };
 	static const uint32_t resolve_rr_specs[2] = { 0x1u, 0x3u };
 	static const uint32_t reblur_temporal_half[2] = { 0x2u, 0x3u };
 	static const uint32_t reblur_atrous_4pass[4] = { 0x0u, 0x1u, 0x2u, 0x4u };
@@ -833,9 +835,13 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 				pt_prep_skipped += rr_capable ? 8 : (fused_resolve_on ? 8 : 16);
 			}
 			if (!live_mode2 || (!inline_di_vis_on && !ser_di_unified_on))
-				pt_prepare_one(PT_K_WF_DI_VIS);
+			{
+				pt_prepare_specs(PT_K_WF_DI_VIS,
+					fused_resolve_on ? di_vis_fused_specs : di_vis_split_specs, 4);
+				pt_prep_skipped += 4;
+			}
 			else
-				pt_prep_skipped++;
+				pt_prep_skipped += 8;
 			/* World-space lamp grid is only dispatched when HALO_PT_LAMP_BVH=0 (fallback);
 			 * skip eager startup compile when Lamp BVH is enabled (default ON). */
 			if (!lamp_bvh_on)

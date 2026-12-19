@@ -2892,10 +2892,19 @@ int pt_wf_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], i
 				if (!xgpu_vulkan_lt2_dispatch(frame, di_shade_kernel,
 					raygen_groups, &wf, sizeof(wf), writes_di_raygen, di_raygen_wc))
 					return 0;
-				if (use_di_vis && !use_ser_di_unified && !use_inline_di_vis &&
-					!xgpu_vulkan_lt2_dispatch_indirect(frame, "lt2_pt_wf_di_vis.comp",
+				if (use_di_vis && !use_ser_di_unified && !use_inline_di_vis)
+				{
+					char di_vis_key[64];
+					uint32_t di_vis_spec = (has_sun ? 1u : 0u) |
+						(xgpu_vulkan_lt2_lights_changing_count() > 0 ? 2u : 0u) |
+						(use_fused_resolve ? 4u : 0u);
+					const char *di_vis_kernel = pt_kernel_key(PT_K_WF_DI_VIS, di_vis_spec,
+						di_vis_key, sizeof(di_vis_key));
+
+					if (!xgpu_vulkan_lt2_dispatch_indirect(frame, di_vis_kernel,
 						slot_counts, 276u * 4u, &wf, sizeof(wf), writes_di_vis, di_vis_wc))
-					return 0;
+						return 0;
+				}
 				if (split_bounce)
 				{
 					char bounce_key[64];
