@@ -2162,11 +2162,11 @@ static void royale_beam_render_fire(
 void royale_beam_render(
 	void)
 {
+	/* (not in Glassed's map's picture of the island) */
+	if (glassed_map_drawing())
+		return;
 	/* (Royale's alone: the render calls it in every game) */
 	if (!royale_active())
-		return;
-	/* (nor in Glassed's map's picture of the island) */
-	if (glassed_map_drawing())
 		return;
 	royale_beam_render_fire();
 	/* (Glassed's sealed doors: after the fire, so the two do not fight) */
