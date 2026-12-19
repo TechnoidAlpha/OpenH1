@@ -9,6 +9,41 @@ Render thread alone, as the core.
 */
 
 #include "xgpu_vulkan_rt_internal.h"
+#include "rt_mesh_report.h"
+
+static void rt_mesh_report_record_upgrade(const struct rt_refine_upgrade *u, int declined, uint64_t blas_bytes)
+{
+	struct rt_mesh_report_entry e;
+
+	if (!u)
+		return;
+	memset(&e, 0, sizeof(e));
+	snprintf(e.model, sizeof(e.model), "%s", (u->recipe_name && u->recipe_name[0]) ? u->recipe_name : "mesh");
+	snprintf(e.permutation, sizeof(e.permutation), "default");
+	e.node = (int32_t)u->node_index;
+	e.tier = (u->lod >= 0 && u->lod <= RT_MESH_REPORT_TIER_SUPERLOW) ? (int32_t)u->lod : RT_MESH_REPORT_TIER_UNKNOWN;
+	snprintf(e.expected_provider, sizeof(e.expected_provider), "%s",
+		(u->expected_provider && u->expected_provider[0]) ? u->expected_provider :
+		((u->recipe_name && u->recipe_name[0]) ? u->recipe_name : "-"));
+	snprintf(e.actual_provider, sizeof(e.actual_provider), "%s",
+		(u->actual_provider && u->actual_provider[0]) ? u->actual_provider :
+		(declined ? "none" : e.expected_provider));
+	snprintf(e.source, sizeof(e.source), "%s", declined ? "declined" : "host_recipe");
+	e.revision = 0u;
+	e.input_tris = u->old_tris;
+	e.output_tris = declined ? 0u : u->new_tris;
+	e.instance_count = declined ? 0u : 1u;
+	e.blas_id = declined ? 0u : (uint64_t)u->mesh_id;
+	e.blas_bytes = declined ? 0u : blas_bytes;
+	snprintf(e.cache_status, sizeof(e.cache_status), "n/a");
+	e.degraded = u->degraded ? 1 : 0;
+	e.declined = declined ? 1 : 0;
+	if (u->degraded_reason && u->degraded_reason[0])
+		snprintf(e.degradation_reason, sizeof(e.degradation_reason), "%s", u->degraded_reason);
+	e.resident = declined ? 0 : 1;
+	(void)rt_mesh_report_global_upsert(&e);
+	(void)rt_mesh_report_global_publish(NULL);
+}
 
 void xgpu_vulkan_rt_mesh_release(uint32_t id)
 {
@@ -96,6 +131,7 @@ void xgpu_vulkan_rt_mesh(uint32_t id, uint32_t count, const float *triangles)
 	if (!id)
 	{
 		rt_meshes_release();
+		rt_mesh_report_global_reset();
 		rt_facts_forget();
 		/* (the instances named them) */
 		rt.given_count = 0;
@@ -820,7 +856,7 @@ static int rt_mesh_upload_refined(const struct rt_refine_upgrade *u, int replace
 	free(mats_resolved);
 	if (u->refine_log[0])
 	{
-		host_logf(HOST_LOG_INFO, "vulkan: %s (%s FP32 host, opaque=%u)",
+		host_logf(u->degraded ? HOST_LOG_WARN : HOST_LOG_INFO, "vulkan: %s (%s FP32 host, opaque=%u)",
 			u->refine_log, u->skinned ? "skinned" : "rigid", opaque_count);
 	}
 	else if (u->node_index >= 0)
@@ -835,6 +871,7 @@ static int rt_mesh_upload_refined(const struct rt_refine_upgrade *u, int replace
 			u->recipe_name ? u->recipe_name : "mesh", u->lod, u->old_tris, u->new_tris,
 			u->skinned ? "skinned" : "rigid", opaque_count);
 	}
+	rt_mesh_report_record_upgrade(u, 0, (uint64_t)mesh->bytes);
 	return 1;
 }
 
@@ -876,7 +913,10 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 	struct rt_mesh *mesh;
 	uint32_t vertex_count, triangle_count, index, record[4], corners_at, attributes_at, materials_at, node_count = 0;
 	const float *inverses = NULL;
-	uint64_t expected;
+	uint64_t base_expected, expected;
+	int has_node_from_bind = 0;
+	float node_from_bind[12];
+	const char *node_from_bind_invalid_reason = NULL;
 
 	if (!rt.ready || !id || id >= XGPU_STREAM_WORLD_AO_MESHES || rt.meshes[id] || !data || size < sizeof(*header))
 		return;
@@ -887,9 +927,10 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 		triangle_count > XGPU_STREAM_WORLD_AO_MESH_TRIANGLES || header->opaque_count > triangle_count ||
 		header->material_count > XGPU_WORLD_RT_MATERIALS)
 		return;
-	expected = sizeof(*header) + (uint64_t)vertex_count * 12u + (uint64_t)triangle_count * 12u +
+	base_expected = sizeof(*header) + (uint64_t)vertex_count * 12u + (uint64_t)triangle_count * 12u +
 		(uint64_t)vertex_count * sizeof(struct xgpu_world_rt_vertex) + (((uint64_t)triangle_count * 2u + 3u) & ~(uint64_t)3u) +
 		(uint64_t)header->material_count * sizeof(struct xgpu_world_rt_material);
+	expected = base_expected;
 	/* (a skinned one's skinning after: two words a vertex; then its nodes'
 	count and their default inverses) */
 	if (skinned)
@@ -902,9 +943,44 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 			return;
 		inverses = (const float *)((const unsigned char *)data + expected + 4u);
 		expected += 4u + (uint64_t)node_count * 48u;
+		if (expected != size)
+			return;
 	}
-	if (expected != size)
-		return;
+	else
+	{
+		int has_meta = ((header->pad[0] >> 16) == XGPU_WORLD_RT_MESH_META_MAGIC);
+		int has_rigid_ext = (has_meta && (header->pad[3] & XGPU_WORLD_RT_MESH_META_FLAG_RIGID_EXT) != 0u);
+
+		if (!has_rigid_ext)
+		{
+			if (expected != size)
+				return;
+		}
+		else if (size == base_expected)
+		{
+			node_from_bind_invalid_reason = "node_from_bind_ext_truncated";
+		}
+		else
+		{
+			struct xgpu_world_rt_rigid_ext ext;
+
+			if (size < base_expected + sizeof(ext))
+				return;
+			memcpy(&ext, (const unsigned char *)data + base_expected, sizeof(ext));
+			if (ext.magic != XGPU_WORLD_RT_RIGID_EXT_MAGIC || ext.version == 0u ||
+				ext.byte_length < sizeof(ext) || base_expected + (uint64_t)ext.byte_length != size)
+				return;
+			if ((ext.flags & XGPU_WORLD_RT_RIGID_EXT_HAS_NODE_FROM_BIND) != 0u)
+			{
+				memcpy(node_from_bind, ext.node_from_bind, sizeof(node_from_bind));
+				if (rt_mesh_refine_validate_node_from_bind(node_from_bind, &node_from_bind_invalid_reason))
+				{
+					has_node_from_bind = 1;
+					node_from_bind_invalid_reason = NULL;
+				}
+			}
+		}
+	}
 	for (index = 0; index < node_count * 12u; index++)
 	{
 		if (!isfinite(inverses[index]) || fabsf(inverses[index]) > 1.0e6f)
@@ -992,7 +1068,7 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 			rin.is_campaign_map = rt_refine_campaign_status();
 			rin.node_index = -1;
 			rin.lod_tier = -1;
-			if ((header->pad[0] >> 16) == 0x5732u)
+			if ((header->pad[0] >> 16) == XGPU_WORLD_RT_MESH_META_MAGIC)
 			{
 				uint32_t raw_tier = (header->pad[0] >> 12) & 0xFu;
 				uint32_t raw_node = header->pad[0] & 0x3FFu;
@@ -1004,6 +1080,13 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 				rin.model_tag_hash = header->pad[2];
 				rin.whole_node_count = header->pad[3] & 0xFFFFu;
 				rin.is_fp_model = (int)((header->pad[3] >> 16) & 1u);
+			}
+			if (!skinned)
+			{
+				rin.has_node_from_bind = has_node_from_bind;
+				if (has_node_from_bind)
+					memcpy(rin.node_from_bind, node_from_bind, sizeof(rin.node_from_bind));
+				rin.node_from_bind_invalid_reason = node_from_bind_invalid_reason;
 			}
 
 			if (rt_mesh_refine_try_skinned(&rin, &cur_up, &has_cur, retro_up, &retro_count))
@@ -1029,7 +1112,8 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 			else if (cur_up.refine_log[0] &&
 				!strstr(cur_up.refine_log, "deferred_waiting_nodes"))
 			{
-				host_logf(HOST_LOG_INFO, "vulkan: %s", cur_up.refine_log);
+				host_logf(cur_up.degraded ? HOST_LOG_WARN : HOST_LOG_INFO, "vulkan: %s", cur_up.refine_log);
+				rt_mesh_report_record_upgrade(&cur_up, 1, 0u);
 			}
 		}
 	}

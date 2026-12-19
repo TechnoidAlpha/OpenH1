@@ -19,6 +19,7 @@ Compiles with:
 
 #include "rt_recipe_pistol_r42.h"
 #include "rt_recipe_sniper_r9.h"
+#include "rt_handoff_manifest.h"
 
 #include <ctype.h>
 #include <math.h>
@@ -1126,22 +1127,78 @@ static void test_sniper_r9_provider(const struct xbox_map *map)
 		rt_recipe_surface_meta_free(&meta);
 	}
 
-	/* Pure retail-buffer procedural path (study_tier_dir == NULL) + correspondence check */
+	/* Pure retail-buffer procedural path (study_tier_dir == NULL) for BOTH Near and Compact:
+	 * Validate every required authored feature group (scope shell, rear faceplate, machined wheel,
+	 * joint seals, and side window) against tier-specific expectations AND rt_recipe_sniper_r9.c
+	 * result counters, rejecting any omission even if the overall total matches. */
+	for (q = 0; q < 2; q++)
 	{
 		struct rt_refine_mesh mesh;
 		struct rt_recipe_surface_meta meta;
 		struct rt_sniper_r9_result res;
 		uint32_t t, mapped = 0u, generated = 0u;
+		uint32_t gen_scope = 0u, gen_faceplate = 0u, gen_wheel = 0u, gen_joint = 0u, gen_window = 0u;
+		uint32_t tot_scope = 0u, tot_faceplate = 0u, tot_wheel = 0u, tot_joint = 0u, tot_window = 0u;
+		uint32_t bi;
+		const char *label = (q == RT_RECIPE_QUALITY_NEAR)
+			? "sniper_r9_retail_proc_near" : "sniper_r9_retail_proc_compact";
+
 		in.study_tier_dir = NULL;
-		CHECK(rt_recipe_sniper_r9_build(&in, RT_RECIPE_QUALITY_NEAR, &mesh, &meta, &res) == 1);
-		CHECK(res.used_study_tier == 0 && res.batch_count == 6u && res.rigid_node_count == 4u);
-		CHECK(res.window_tris == 4400u);
-		CHECK(meta.source_tri != NULL && meta.source_corner_uv != NULL);
+		CHECK(rt_recipe_sniper_r9_build(&in, q, &mesh, &meta, &res) == 1);
+		CHECK(res.recipe_version == 9u && res.quality == q);
+		CHECK(res.used_study_tier == 0 && res.retail_fingerprint_ok == 1);
+		CHECK(res.batch_count == 6u && res.rigid_node_count == 4u);
+		CHECK(res.total_verts == mesh.vcount && res.total_tris == mesh.tcount);
+		CHECK(res.optic_count == 2u);
+		CHECK(meta.source_tri != NULL && meta.source_corner_uv != NULL &&
+		      meta.feature_id != NULL && meta.rigid_node != NULL);
+
+		for (bi = 0u; bi < 6u; bi++)
+			CHECK(res.batches[bi].rigid_node == exp_nodes[bi] && res.batches[bi].tcount > 0u);
+
 		for (t = 0u; t < mesh.tcount; t++)
 		{
+			uint32_t fid = meta.feature_id[t];
+			if (fid == RT_SNIPER_R9_FEAT_SCOPE_SHELL)
+			{
+				CHECK(meta.rigid_node[t] == 0);
+				tot_scope++;
+			}
+			else if (fid == RT_SNIPER_R9_FEAT_REAR_FACEPLATE)
+			{
+				CHECK(meta.rigid_node[t] == 0);
+				tot_faceplate++;
+			}
+			else if (fid == RT_SNIPER_R9_FEAT_MACHINED_WHEEL)
+			{
+				CHECK(meta.rigid_node[t] == 2);
+				tot_wheel++;
+			}
+			else if (fid == RT_SNIPER_R9_FEAT_JOINT_SEAL)
+			{
+				CHECK(meta.rigid_node[t] == 0);
+				tot_joint++;
+			}
+			else if (fid == RT_SNIPER_R9_FEAT_SIDE_WINDOW)
+			{
+				CHECK(meta.rigid_node[t] == 0);
+				tot_window++;
+			}
+
 			if (meta.source_tri[t] == UINT32_MAX)
 			{
-				CHECK(meta.feature_id[t] == RT_SNIPER_R9_FEAT_SIDE_WINDOW);
+				if (fid == RT_SNIPER_R9_FEAT_SCOPE_SHELL)
+					gen_scope++;
+				else if (fid == RT_SNIPER_R9_FEAT_REAR_FACEPLATE)
+					gen_faceplate++;
+				else if (fid == RT_SNIPER_R9_FEAT_MACHINED_WHEEL)
+					gen_wheel++;
+				else if (fid == RT_SNIPER_R9_FEAT_JOINT_SEAL)
+					gen_joint++;
+				else if (fid == RT_SNIPER_R9_FEAT_SIDE_WINDOW)
+					gen_window++;
+				else
+					CHECK(0 && "unexpected generated feature_id in retail-only Sniper R9");
 				generated++;
 			}
 			else
@@ -1149,8 +1206,44 @@ static void test_sniper_r9_provider(const struct xbox_map *map)
 				mapped++;
 			}
 		}
-		CHECK(generated == 4400u && mapped > 0u);
-		verify_mesh_integrity("sniper_r9_retail_proc", &mesh, &meta, 0);
+
+		/* Reject ANY omission of required feature groups, even if total matches! */
+		CHECK(gen_scope > 0u && gen_faceplate > 0u && gen_wheel > 0u &&
+		      gen_joint > 0u && gen_window > 0u);
+		CHECK(gen_scope + gen_faceplate + gen_wheel + gen_joint + gen_window == generated);
+		CHECK(generated + mapped == mesh.tcount && mapped > 0u);
+
+		/* Match rt_recipe_sniper_r9.c result counters verbatim */
+		CHECK(tot_scope == res.scope_tris);
+		CHECK(tot_faceplate == res.faceplate_tris && gen_faceplate == res.faceplate_tris);
+		CHECK(tot_wheel == res.wheel_tris && gen_wheel == res.wheel_tris);
+		CHECK(tot_joint == res.joint_tris && gen_joint == res.joint_tris);
+		CHECK(tot_window == res.window_tris && gen_window == res.window_tris);
+
+		/* Keep 4400u as the Near side-window check + exact tier-specific feature counts */
+		if (q == RT_RECIPE_QUALITY_NEAR)
+		{
+			CHECK(mesh.tcount == 59252u && mapped == 32160u && generated == 27092u);
+			CHECK(res.window_tris == 4400u && gen_window == 4400u);
+			CHECK(res.scope_tris == 23600u && gen_scope == 9808u);
+			CHECK(res.faceplate_tris == 7920u && gen_faceplate == 7920u);
+			CHECK(res.wheel_tris == 3456u && gen_wheel == 3456u);
+			CHECK(res.joint_tris == 1508u && gen_joint == 1508u);
+		}
+		else
+		{
+			CHECK(mesh.tcount == 38390u && mapped == 18090u && generated == 20300u);
+			CHECK(res.window_tris == 4400u && gen_window == 4400u);
+			CHECK(res.scope_tris == 16326u && gen_scope == 8568u);
+			CHECK(res.faceplate_tris == 3520u && gen_faceplate == 3520u);
+			CHECK(res.wheel_tris == 2304u && gen_wheel == 2304u);
+			CHECK(res.joint_tris == 1508u && gen_joint == 1508u);
+		}
+
+		printf("  [OK] %-30s total=%u mapped=%u gen=%u (scope=%u/%u face=%u wheel=%u joint=%u win=%u)\n",
+		       label, mesh.tcount, mapped, generated,
+		       gen_scope, res.scope_tris, gen_faceplate, gen_wheel, gen_joint, gen_window);
+		verify_mesh_integrity(label, &mesh, &meta, 0);
 		rt_refine_mesh_free(&mesh);
 		rt_recipe_surface_meta_free(&meta);
 	}
@@ -2174,6 +2267,697 @@ static void test_chief_r15_knee_pose_guard(const struct xbox_map *map)
 	printf("[PASS] Chief R15 hierarchical synthetic pose guard: all 4 tiers exact tris, min_area_ratio >= 0.12, 0 rear-knee folds\n");
 }
 
+/* ---------- Part 3 Proposals A & B: node_from_bind Ghost R7 5-node round-trip + routing/degraded checks ---------- */
+
+struct loaded_ghost_part
+{
+	float    *pos;
+	float    *nrm;
+	float    *tan;
+	float    *bin;
+	float    *uv;
+	uint16_t *nodes2;
+	uint32_t *tris;
+	uint32_t  vcount;
+	uint32_t  tcount;
+	uint16_t  shader_idx;
+};
+
+static void loaded_ghost_part_free(struct loaded_ghost_part *p)
+{
+	free(p->pos); free(p->nrm); free(p->tan); free(p->bin);
+	free(p->uv); free(p->nodes2); free(p->tris);
+	memset(p, 0, sizeof(*p));
+}
+
+static uint32_t xbox_extract_node_inverses(
+	const struct xbox_map *m,
+	uint32_t mode_addr,
+	float out_inv[16][12],
+	const char *out_names[16])
+{
+	const uint32_t TAG_BASE = 0x803a6000u;
+	uint32_t count = rd_u32(m->tags + (mode_addr - TAG_BASE) + 0xb8u);
+	uint32_t ptr = rd_u32(m->tags + (mode_addr - TAG_BASE) + 0xb8u + 4u);
+	uint32_t i;
+
+	if (count > 16u)
+		count = 16u;
+	for (i = 0u; i < count; i++)
+	{
+		const uint8_t *nb = m->tags + (ptr - TAG_BASE) + (size_t)i * 0x9cu;
+		float scale = rd_f32(nb + 0x68u);
+		float fwd[3] = { rd_f32(nb + 0x6cu), rd_f32(nb + 0x70u), rd_f32(nb + 0x74u) };
+		float lft[3] = { rd_f32(nb + 0x78u), rd_f32(nb + 0x7cu), rd_f32(nb + 0x80u) };
+		float up[3]  = { rd_f32(nb + 0x84u), rd_f32(nb + 0x88u), rd_f32(nb + 0x8cu) };
+		float pos[3] = { rd_f32(nb + 0x90u), rd_f32(nb + 0x94u), rd_f32(nb + 0x98u) };
+		int r;
+
+		out_names[i] = (const char *)nb;
+		for (r = 0; r < 3; r++)
+		{
+			out_inv[i][r * 4 + 0] = scale * fwd[r];
+			out_inv[i][r * 4 + 1] = scale * lft[r];
+			out_inv[i][r * 4 + 2] = scale * up[r];
+			out_inv[i][r * 4 + 3] = pos[r];
+		}
+	}
+	return count;
+}
+
+static uint32_t xbox_extract_mode_shaders(
+	const struct xbox_map *m,
+	uint32_t mode_addr,
+	const char *out_names[32])
+{
+	const uint32_t TAG_BASE = 0x803a6000u;
+	uint32_t inst_addr = rd_u32(m->tags + 0u);
+	uint32_t tag_count = rd_u32(m->tags + 12u);
+	uint32_t scount = rd_u32(m->tags + (mode_addr - TAG_BASE) + 0xdcu);
+	uint32_t sptr = rd_u32(m->tags + (mode_addr - TAG_BASE) + 0xdcu + 4u);
+	uint32_t i;
+
+	if (scount > 32u)
+		scount = 32u;
+	for (i = 0u; i < scount; i++)
+	{
+		const uint8_t *se = m->tags + (sptr - TAG_BASE) + (size_t)i * 0x20u;
+		uint32_t tag_id = rd_u32(se + 12u);
+		uint32_t idx = tag_id & 0xFFFFu;
+		out_names[i] = "";
+		if (idx < tag_count)
+		{
+			const uint8_t *ent = m->tags + (inst_addr - TAG_BASE) + (size_t)idx * 0x20u;
+			uint32_t name_addr = rd_u32(ent + 16u);
+			out_names[i] = (const char *)(m->tags + (name_addr - TAG_BASE));
+		}
+	}
+	return scount;
+}
+
+static uint32_t xbox_extract_geom0_parts_full(
+	const struct xbox_map *m,
+	uint32_t mode_addr,
+	struct loaded_ghost_part out_parts[16])
+{
+	const uint32_t TAG_BASE = 0x803a6000u;
+	uint32_t geom_ptr = rd_u32(m->tags + (mode_addr - TAG_BASE) + 0xd0u + 4u);
+	uint32_t part_cnt = rd_u32(m->tags + (geom_ptr - TAG_BASE) + 0x24u);
+	uint32_t part_base = rd_u32(m->tags + (geom_ptr - TAG_BASE) + 0x24u + 4u);
+	uint32_t pi;
+
+	if (part_cnt > 16u)
+		part_cnt = 16u;
+	for (pi = 0u; pi < part_cnt; pi++)
+	{
+		uint32_t part_ptr = part_base + pi * 0x68u;
+		uint16_t sh_idx = rd_u16(m->tags + (part_ptr - TAG_BASE) + 0x04u);
+		uint32_t nv = rd_u32(m->tags + (part_ptr - TAG_BASE) + 0x58u);
+		uint32_t ni = rd_u32(m->tags + (part_ptr - TAG_BASE) + 0x48u) + 2u;
+		uint32_t vb_hdr = rd_u32(m->tags + (part_ptr - TAG_BASE) + 0x64u);
+		uint32_t ib_hdr = rd_u32(m->tags + (part_ptr - TAG_BASE) + 0x50u);
+		uint32_t vb_addr = rd_u32(m->tags + (vb_hdr - TAG_BASE) + 4u) | 0x80000000u;
+		uint32_t ib_addr = rd_u32(m->tags + (ib_hdr - TAG_BASE) + 4u) | 0x80000000u;
+		const uint8_t *vb = m->tags + (vb_addr - TAG_BASE);
+		const uint8_t *ib = m->tags + (ib_addr - TAG_BASE);
+		struct loaded_ghost_part *gp = &out_parts[pi];
+		uint32_t i, nt = 0u;
+
+		memset(gp, 0, sizeof(*gp));
+		gp->vcount = nv;
+		gp->shader_idx = sh_idx;
+		gp->pos = (float *)malloc((size_t)nv * 3u * sizeof(float));
+		gp->nrm = (float *)malloc((size_t)nv * 3u * sizeof(float));
+		gp->tan = (float *)malloc((size_t)nv * 3u * sizeof(float));
+		gp->bin = (float *)malloc((size_t)nv * 3u * sizeof(float));
+		gp->uv  = (float *)malloc((size_t)nv * 2u * sizeof(float));
+		gp->nodes2 = (uint16_t *)malloc((size_t)nv * 2u * sizeof(uint16_t));
+		gp->tris = (uint32_t *)malloc((size_t)ni * 3u * sizeof(uint32_t));
+		CHECK(gp->pos && gp->nrm && gp->tan && gp->bin && gp->uv && gp->nodes2 && gp->tris);
+
+		for (i = 0u; i < nv; i++)
+		{
+			const uint8_t *v = vb + (size_t)i * 32u;
+			gp->pos[3u * i + 0u] = rd_f32(v + 0u);
+			gp->pos[3u * i + 1u] = rd_f32(v + 4u);
+			gp->pos[3u * i + 2u] = rd_f32(v + 8u);
+			unpack_11_11_10(rd_u32(v + 12u), gp->nrm + 3u * i);
+			unpack_11_11_10(rd_u32(v + 16u), gp->bin + 3u * i);
+			unpack_11_11_10(rd_u32(v + 20u), gp->tan + 3u * i);
+			gp->uv[2u * i + 0u] = (float)rd_i16(v + 24u) / 32767.0f;
+			gp->uv[2u * i + 1u] = (float)rd_i16(v + 26u) / 32767.0f;
+			gp->nodes2[2u * i + 0u] = (uint16_t)(v[28] / 3u);
+			gp->nodes2[2u * i + 1u] = (uint16_t)(v[29] / 3u);
+		}
+		for (i = 0u; i + 2u < ni; i++)
+		{
+			uint32_t a = rd_u16(ib + (size_t)i * 2u);
+			uint32_t b = rd_u16(ib + (size_t)(i + 1u) * 2u);
+			uint32_t c = rd_u16(ib + (size_t)(i + 2u) * 2u);
+			if ((i & 1u) != 0u)
+			{
+				uint32_t tmp = a; a = b; b = tmp;
+			}
+			if (a == b || b == c || c == a)
+				continue;
+			gp->tris[3u * nt + 0u] = a;
+			gp->tris[3u * nt + 1u] = b;
+			gp->tris[3u * nt + 2u] = c;
+			nt++;
+		}
+		gp->tcount = nt;
+	}
+	return part_cnt;
+}
+
+static void test_invert_3x4_d(const float m[12], double out_inv[3][4])
+{
+	double a[3][3], t[3], det, inv_det;
+	int r;
+	for (r = 0; r < 3; r++)
+	{
+		a[r][0] = (double)m[r * 4 + 0];
+		a[r][1] = (double)m[r * 4 + 1];
+		a[r][2] = (double)m[r * 4 + 2];
+		t[r]    = (double)m[r * 4 + 3];
+	}
+	det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+	    - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+	    + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+	CHECK(fabs(det) > 1e-6);
+	inv_det = 1.0 / det;
+	out_inv[0][0] =  (a[1][1] * a[2][2] - a[1][2] * a[2][1]) * inv_det;
+	out_inv[0][1] = -(a[0][1] * a[2][2] - a[0][2] * a[2][1]) * inv_det;
+	out_inv[0][2] =  (a[0][1] * a[1][2] - a[0][2] * a[1][1]) * inv_det;
+	out_inv[1][0] = -(a[1][0] * a[2][2] - a[1][2] * a[2][0]) * inv_det;
+	out_inv[1][1] =  (a[0][0] * a[2][2] - a[0][2] * a[2][0]) * inv_det;
+	out_inv[1][2] = -(a[0][0] * a[1][2] - a[0][2] * a[1][0]) * inv_det;
+	out_inv[2][0] =  (a[1][0] * a[2][1] - a[1][1] * a[2][0]) * inv_det;
+	out_inv[2][1] = -(a[0][0] * a[2][1] - a[0][1] * a[2][0]) * inv_det;
+	out_inv[2][2] =  (a[0][0] * a[1][1] - a[0][1] * a[1][0]) * inv_det;
+	for (r = 0; r < 3; r++)
+		out_inv[r][3] = -(out_inv[r][0] * t[0] + out_inv[r][1] * t[1] + out_inv[r][2] * t[2]);
+}
+
+struct test_ghost_mat_ctx
+{
+	const char *const *shader_names;
+	uint32_t shader_count;
+};
+
+static const char *test_ghost_mat_name_cb(uint32_t mat_id, void *user)
+{
+	const struct test_ghost_mat_ctx *ctx = (const struct test_ghost_mat_ctx *)user;
+	if (ctx && mat_id < ctx->shader_count)
+		return ctx->shader_names[mat_id];
+	return "";
+}
+
+static const char *test_generic_mat_name_cb(uint32_t mat_id, void *user)
+{
+	(void)user;
+	if (mat_id == 100u) return "vehicles/banshee/shaders/banshee hull";
+	if (mat_id == 101u) return "scenery/rocks/boulder/shaders/boulder";
+	return "";
+}
+
+static void verify_refined_tbn_and_winding(const char *label, const struct rt_refine_mesh *mesh)
+{
+	uint32_t i, t;
+	double max_nrm_err = 0.0, max_ortho_err = 0.0;
+	CHECK(mesh->vcount >= 3u && mesh->tcount >= 1u);
+	for (i = 0u; i < mesh->vcount; i++)
+	{
+		double n[3] = { mesh->nrm[3u * i], mesh->nrm[3u * i + 1u], mesh->nrm[3u * i + 2u] };
+		double tv[3] = { mesh->tan[3u * i], mesh->tan[3u * i + 1u], mesh->tan[3u * i + 2u] };
+		double bv[3] = { mesh->bin[3u * i], mesh->bin[3u * i + 1u], mesh->bin[3u * i + 2u] };
+		double ln, lt, lb, dnt, dnb, dtb, hand;
+		CHECK(isfinite(mesh->pos[3u * i]) && isfinite(mesh->pos[3u * i + 1u]) && isfinite(mesh->pos[3u * i + 2u]));
+		ln = sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+		lt = sqrt(tv[0] * tv[0] + tv[1] * tv[1] + tv[2] * tv[2]);
+		lb = sqrt(bv[0] * bv[0] + bv[1] * bv[1] + bv[2] * bv[2]);
+		CHECK(fabs(ln - 1.0) < 1e-4 && fabs(lt - 1.0) < 1e-4 && fabs(lb - 1.0) < 1e-4);
+		if (fabs(ln - 1.0) > max_nrm_err) max_nrm_err = fabs(ln - 1.0);
+		dnt = fabs(n[0] * tv[0] + n[1] * tv[1] + n[2] * tv[2]);
+		dnb = fabs(n[0] * bv[0] + n[1] * bv[1] + n[2] * bv[2]);
+		dtb = fabs(tv[0] * bv[0] + tv[1] * bv[1] + tv[2] * bv[2]);
+		CHECK(dnt < 1e-4 && dnb < 1e-4 && dtb < 1e-4);
+		if (dnt > max_ortho_err) max_ortho_err = dnt;
+		if (dnb > max_ortho_err) max_ortho_err = dnb;
+		if (dtb > max_ortho_err) max_ortho_err = dtb;
+		hand = (n[1] * tv[2] - n[2] * tv[1]) * bv[0] +
+		       (n[2] * tv[0] - n[0] * tv[2]) * bv[1] +
+		       (n[0] * tv[1] - n[1] * tv[0]) * bv[2];
+		CHECK(fabs(fabs(hand) - 1.0) < 1e-3);
+	}
+	for (t = 0u; t < mesh->tcount; t++)
+	{
+		uint32_t i0 = mesh->tris[3u * t + 0u];
+		uint32_t i1 = mesh->tris[3u * t + 1u];
+		uint32_t i2 = mesh->tris[3u * t + 2u];
+		double e1[3], e2[3], cr[3], a2;
+		CHECK(i0 < mesh->vcount && i1 < mesh->vcount && i2 < mesh->vcount);
+		CHECK(i0 != i1 && i1 != i2 && i2 != i0);
+		e1[0] = (double)mesh->pos[3u * i1] - (double)mesh->pos[3u * i0];
+		e1[1] = (double)mesh->pos[3u * i1 + 1u] - (double)mesh->pos[3u * i0 + 1u];
+		e1[2] = (double)mesh->pos[3u * i1 + 2u] - (double)mesh->pos[3u * i0 + 2u];
+		e2[0] = (double)mesh->pos[3u * i2] - (double)mesh->pos[3u * i0];
+		e2[1] = (double)mesh->pos[3u * i2 + 1u] - (double)mesh->pos[3u * i0 + 1u];
+		e2[2] = (double)mesh->pos[3u * i2 + 2u] - (double)mesh->pos[3u * i0 + 2u];
+		cr[0] = e1[1] * e2[2] - e1[2] * e2[1];
+		cr[1] = e1[2] * e2[0] - e1[0] * e2[2];
+		cr[2] = e1[0] * e2[1] - e1[1] * e2[0];
+		a2 = cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2];
+		CHECK(isfinite(a2) && a2 > 0.0);
+	}
+	(void)label;
+	(void)max_nrm_err;
+	(void)max_ortho_err;
+}
+
+static void test_part3_node_from_bind_and_routing(const struct xbox_map *map)
+{
+	uint32_t ghost_mode = xbox_find_mode(map, "vehicles\\ghost\\ghost");
+	float ghost_inv[16][12];
+	const char *ghost_node_names[16];
+	const char *ghost_shader_names[32];
+	struct loaded_ghost_part parts[16];
+	uint32_t node_count, shader_count, part_count, pi, total_retail_tris = 0u;
+	uint32_t total_near_tris = 0u, total_mid_tris = 0u;
+	double bind_min[3] = { 1e9, 1e9, 1e9 }, bind_max[3] = { -1e9, -1e9, -1e9 };
+	struct test_ghost_mat_ctx mctx;
+	int nd;
+
+	/* 1. Manifest CI gate: every built-in asset declares explicit dedicated vs generic routing
+	 * and every dedicated asset has a registered native host dispatch + required feature groups. */
+	unsetenv("HALO_HANDOFF_DIR");
+	rt_handoff_reload();
+	{
+		uint32_t ai, cnt = rt_handoff_asset_count(), ded = 0u, gen = 0u;
+		CHECK(cnt == 29u);
+		for (ai = 0u; ai < cnt; ai++)
+		{
+			const struct rt_handoff_asset_record *a = rt_handoff_asset_at(ai);
+			int is_ded = (a->flags & RT_HANDOFF_ASSET_ROUTE_DEDICATED) != 0u;
+			int is_gen = (a->flags & RT_HANDOFF_ASSET_ROUTE_GENERIC) != 0u;
+			CHECK(is_ded != is_gen);
+			if (is_ded)
+			{
+				CHECK(rt_mesh_refine_has_dedicated_dispatch(a->recipe_kind, a->recipe_version) == 1);
+				CHECK(a->feature_essential_count > 0u);
+				ded++;
+			}
+			else
+			{
+				CHECK(rt_mesh_refine_has_dedicated_dispatch(a->recipe_kind, a->recipe_version) == 0);
+				gen++;
+			}
+		}
+		CHECK(ded == 19u && gen == 10u);
+	}
+
+	/* 2. Validate node_from_bind validator directly (identity vs NaN vs singular vs non-rigid) */
+	{
+		static const float k_ident[12] = {
+			1.0f, 0.0f, 0.0f, 0.0f,
+			0.0f, 1.0f, 0.0f, 0.0f,
+			0.0f, 0.0f, 1.0f, 0.0f
+		};
+		float bad_nan[12], bad_sing[12], bad_shear[12];
+		const char *reason = NULL;
+
+		CHECK(rt_mesh_refine_validate_node_from_bind(k_ident, &reason) == 1 && reason == NULL);
+
+		memcpy(bad_nan, k_ident, sizeof(k_ident));
+		bad_nan[3] = NAN;
+		CHECK(rt_mesh_refine_validate_node_from_bind(bad_nan, &reason) == 0);
+		CHECK(reason != NULL && strcmp(reason, "node_from_bind_non_finite") == 0);
+
+		memcpy(bad_sing, k_ident, sizeof(k_ident));
+		bad_sing[0] = 0.0f; bad_sing[1] = 0.0f; bad_sing[2] = 0.0f;
+		CHECK(rt_mesh_refine_validate_node_from_bind(bad_sing, &reason) == 0);
+		CHECK(reason != NULL && strcmp(reason, "node_from_bind_singular") == 0);
+
+		memcpy(bad_shear, k_ident, sizeof(k_ident));
+		bad_shear[1] = 0.5f; /* sheared non-orthogonal column */
+		CHECK(rt_mesh_refine_validate_node_from_bind(bad_shear, &reason) == 0);
+		CHECK(reason != NULL && strcmp(reason, "node_from_bind_non_rigid") == 0);
+	}
+
+	/* 3. Extract real retail Ghost + all 5 retail runtime_default_inverse_matrix transforms from bloodgulch.map */
+	CHECK(ghost_mode != 0u);
+	node_count = xbox_extract_node_inverses(map, ghost_mode, ghost_inv, ghost_node_names);
+	CHECK(node_count == 5u);
+	/* Confirm both 45-deg rotated flaps (nodes 2 & 3) have real 45-deg rotation rows */
+	CHECK(fabsf(ghost_inv[2][4] - 0.7071068f) < 1e-4f && fabsf(ghost_inv[3][4] - 0.7071068f) < 1e-4f);
+	shader_count = xbox_extract_mode_shaders(map, ghost_mode, ghost_shader_names);
+	CHECK(shader_count > 0u);
+	part_count = xbox_extract_geom0_parts_full(map, ghost_mode, parts);
+	CHECK(part_count > 0u);
+	mctx.shader_names = ghost_shader_names;
+	mctx.shader_count = shader_count;
+
+	for (pi = 0u; pi < part_count; pi++)
+	{
+		uint32_t v;
+		total_retail_tris += parts[pi].tcount;
+		for (v = 0u; v < parts[pi].vcount; v++)
+		{
+			int d;
+			for (d = 0; d < 3; d++)
+			{
+				double val = (double)parts[pi].pos[3u * v + (uint32_t)d];
+				if (val < bind_min[d]) bind_min[d] = val;
+				if (val > bind_max[d]) bind_max[d] = val;
+			}
+		}
+	}
+
+	/* 4. Split Ghost into 5 rigid per-node meshes exactly like world_rt.c:2779-2834 and verify:
+	 *    - exact retail node_from_bind round-trip on all 5 nodes (Near + Mid)
+	 *    - round-trip position & tangent-frame accuracy on both 45-deg flaps
+	 *    - missing node_from_bind (legacy replay) -> usable fallback + degraded=1 + reason
+	 *    - invalid node_from_bind (NaN/singular/shear) -> usable fallback + degraded=1 + reason
+	 *    - deferred preload queue preserves node_from_bind */
+	unsetenv("HALO_VEHICLE_GHOST_R7");
+	unsetenv("HALO_RT_ROCK_STUDY");
+	rt_mesh_refine_reset();
+
+	for (nd = 0; nd < 5; nd++)
+	{
+		float mat3x4[3][4];
+		double inv_bind_from_node[3][4];
+		float *npos = NULL, *nnrm = NULL, *ntan = NULL, *nbin = NULL, *nuv = NULL;
+		uint32_t *ntris = NULL;
+		uint16_t *nmats = NULL;
+		uint32_t vc = 0u, tc = 0u, max_v = 1u, max_t = 1u;
+		int r, c, tier;
+
+		for (r = 0; r < 3; r++)
+			for (c = 0; c < 4; c++)
+				mat3x4[r][c] = ghost_inv[nd][r * 4 + c];
+		test_invert_3x4_d(ghost_inv[nd], inv_bind_from_node);
+
+		for (pi = 0u; pi < part_count; pi++)
+		{
+			max_v += parts[pi].vcount;
+			max_t += parts[pi].tcount;
+		}
+		npos = (float *)malloc((size_t)max_v * 3u * sizeof(float));
+		nnrm = (float *)malloc((size_t)max_v * 3u * sizeof(float));
+		ntan = (float *)malloc((size_t)max_v * 3u * sizeof(float));
+		nbin = (float *)malloc((size_t)max_v * 3u * sizeof(float));
+		nuv  = (float *)malloc((size_t)max_v * 2u * sizeof(float));
+		ntris = (uint32_t *)malloc((size_t)max_t * 3u * sizeof(uint32_t));
+		nmats = (uint16_t *)malloc((size_t)max_t * sizeof(uint16_t));
+		CHECK(npos && nnrm && ntan && nbin && nuv && ntris && nmats);
+
+		for (pi = 0u; pi < part_count; pi++)
+		{
+			const struct loaded_ghost_part *gp = &parts[pi];
+			int64_t *remap = (int64_t *)malloc((size_t)gp->vcount * sizeof(int64_t));
+			uint32_t i, t;
+			CHECK(remap != NULL);
+			for (i = 0u; i < gp->vcount; i++) remap[i] = -1;
+			for (t = 0u; t < gp->tcount; t++)
+			{
+				uint32_t i0 = gp->tris[3u * t];
+				if ((int)gp->nodes2[2u * i0] != nd)
+					continue;
+				for (c = 0; c < 3; c++)
+				{
+					uint32_t vi = gp->tris[3u * t + (uint32_t)c];
+					if (remap[vi] < 0)
+					{
+						remap[vi] = (int64_t)vc;
+						test_xform3x4(mat3x4, gp->pos + 3u * vi, 1, npos + 3u * vc);
+						test_xform3x4(mat3x4, gp->nrm + 3u * vi, 0, nnrm + 3u * vc);
+						test_xform3x4(mat3x4, gp->tan + 3u * vi, 0, ntan + 3u * vc);
+						test_xform3x4(mat3x4, gp->bin + 3u * vi, 0, nbin + 3u * vc);
+						nuv[2u * vc + 0u] = gp->uv[2u * vi + 0u];
+						nuv[2u * vc + 1u] = gp->uv[2u * vi + 1u];
+						vc++;
+					}
+					ntris[3u * tc + (uint32_t)c] = (uint32_t)remap[vi];
+				}
+				nmats[tc] = gp->shader_idx;
+				tc++;
+			}
+			free(remap);
+		}
+		CHECK(tc > 0u);
+
+		/* Verify matrix round-trip error (node -> bind -> node) on actual node vertices < 1e-5 WU */
+		{
+			uint32_t v;
+			double max_rt_pos_err = 0.0;
+			for (v = 0u; v < vc; v++)
+			{
+				double np[3] = { npos[3u * v], npos[3u * v + 1u], npos[3u * v + 2u] };
+				double bp[3], np2[3], err;
+				for (r = 0; r < 3; r++)
+					bp[r] = inv_bind_from_node[r][0] * np[0] + inv_bind_from_node[r][1] * np[1] +
+					        inv_bind_from_node[r][2] * np[2] + inv_bind_from_node[r][3];
+				for (r = 0; r < 3; r++)
+					np2[r] = (double)mat3x4[r][0] * bp[0] + (double)mat3x4[r][1] * bp[1] +
+					         (double)mat3x4[r][2] * bp[2] + (double)mat3x4[r][3];
+				err = sqrt((np[0] - np2[0]) * (np[0] - np2[0]) +
+				           (np[1] - np2[1]) * (np[1] - np2[1]) +
+				           (np[2] - np2[2]) * (np[2] - np2[2]));
+				if (err > max_rt_pos_err) max_rt_pos_err = err;
+			}
+			CHECK(max_rt_pos_err < 1e-5);
+		}
+
+		for (tier = 0; tier < 2; tier++)
+		{
+			struct rt_refine_skinned_input rin;
+			struct rt_refine_upgrade cur, retro[RT_CHIEF_MAX_RETRO];
+			int has_cur = 0, retro_cnt = 0, matched_rid = RT_RECIPE_NONE;
+			uint32_t v;
+
+			memset(&rin, 0, sizeof(rin));
+			rin.mesh_id = (uint32_t)(500 + tier * 10 + nd);
+			rin.vertex_count = vc;
+			rin.triangle_count = tc;
+			rin.opaque_count = tc;
+			rin.positions = npos;
+			rin.indices = ntris;
+			rin.tri_materials = nmats;
+			rin.uv = nuv;
+			rin.nrm = nnrm;
+			rin.tan = ntan;
+			rin.bin = nbin;
+			rin.material_name_fn = test_ghost_mat_name_cb;
+			rin.material_name_user = &mctx;
+			rin.is_campaign_map = 2;
+			rin.has_mesh_meta = 1;
+			rin.lod_tier = tier;
+			rin.node_index = nd;
+			rin.whole_model_tris = total_retail_tris;
+			rin.model_tag_hash = test_fnv1a_tag_hash("vehicles/ghost/ghost");
+			rin.whole_node_count = 5u;
+			rin.has_node_from_bind = 1;
+			memcpy(rin.node_from_bind, ghost_inv[nd], sizeof(rin.node_from_bind));
+
+			CHECK(rt_mesh_refine_match_asset(&rin, &matched_rid) != NULL);
+			CHECK(matched_rid == (int)RT_HANDOFF_RECIPE_GHOST_R7);
+
+			memset(&cur, 0, sizeof(cur));
+			memset(retro, 0, sizeof(retro));
+			CHECK(rt_mesh_refine_try_skinned(&rin, &cur, &has_cur, retro, &retro_cnt) == 1);
+			CHECK(has_cur == 1 && cur.degraded == 0);
+			CHECK(cur.expected_provider != NULL && strcmp(cur.expected_provider, "ghost_r7") == 0);
+			CHECK(cur.actual_provider != NULL && strcmp(cur.actual_provider, "ghost_r7") == 0);
+			CHECK(cur.degraded_reason == NULL);
+			CHECK(strstr(cur.refine_log, "degraded=0") != NULL);
+			verify_refined_tbn_and_winding("ghost_r7_node", &cur.mesh);
+
+			/* Un-transform refined node-local vertices back to bind space and confirm they
+			 * lie cleanly inside Ghost's retail bind-space AABB (with small sculpt margin). */
+			for (v = 0u; v < cur.mesh.vcount; v++)
+			{
+				double np[3] = { cur.mesh.pos[3u * v], cur.mesh.pos[3u * v + 1u], cur.mesh.pos[3u * v + 2u] };
+				double bp[3];
+				for (r = 0; r < 3; r++)
+					bp[r] = inv_bind_from_node[r][0] * np[0] + inv_bind_from_node[r][1] * np[1] +
+					        inv_bind_from_node[r][2] * np[2] + inv_bind_from_node[r][3];
+				for (r = 0; r < 3; r++)
+					CHECK(bp[r] >= bind_min[r] - 0.15 && bp[r] <= bind_max[r] + 0.15);
+			}
+
+			if (tier == 0) total_near_tris += cur.mesh.tcount;
+			else total_mid_tris += cur.mesh.tcount;
+			rt_refine_upgrade_free(&cur);
+		}
+
+		/* On 45-deg rotated left flap (node 2), also test missing & invalid node_from_bind + preload flush + disable toggle */
+		if (nd == 2)
+		{
+			struct rt_refine_skinned_input rin;
+			struct rt_refine_upgrade cur, retro[RT_CHIEF_MAX_RETRO];
+			int has_cur = 0, retro_cnt = 0;
+
+			memset(&rin, 0, sizeof(rin));
+			rin.mesh_id = 602u;
+			rin.vertex_count = vc;
+			rin.triangle_count = tc;
+			rin.opaque_count = tc;
+			rin.positions = npos;
+			rin.indices = ntris;
+			rin.tri_materials = nmats;
+			rin.uv = nuv;
+			rin.nrm = nnrm;
+			rin.tan = ntan;
+			rin.bin = nbin;
+			rin.material_name_fn = test_ghost_mat_name_cb;
+			rin.material_name_user = &mctx;
+			rin.is_campaign_map = 2;
+			rin.has_mesh_meta = 1;
+			rin.lod_tier = 0;
+			rin.node_index = 2;
+			rin.whole_model_tris = total_retail_tris;
+			rin.model_tag_hash = test_fnv1a_tag_hash("vehicles/ghost/ghost");
+			rin.whole_node_count = 5u;
+
+			/* Legacy replay path: has_node_from_bind == 0 -> safe generic PN fallback + degraded=1 */
+			rin.has_node_from_bind = 0;
+			memset(&cur, 0, sizeof(cur));
+			memset(retro, 0, sizeof(retro));
+			CHECK(rt_mesh_refine_try_skinned(&rin, &cur, &has_cur, retro, &retro_cnt) == 1);
+			CHECK(has_cur == 1 && cur.mesh.tcount > 0u && cur.degraded == 1);
+			CHECK(strcmp(cur.expected_provider, "ghost_r7") == 0);
+			CHECK(strcmp(cur.actual_provider, "generic_pn") == 0);
+			CHECK(strcmp(cur.degraded_reason, "missing_node_from_bind") == 0);
+			CHECK(strstr(cur.refine_log, "expected_provider=ghost_r7") != NULL);
+			CHECK(strstr(cur.refine_log, "actual_provider=generic_pn") != NULL);
+			CHECK(strstr(cur.refine_log, "degraded=1") != NULL);
+			CHECK(strstr(cur.refine_log, "reason=missing_node_from_bind") != NULL);
+			verify_refined_tbn_and_winding("ghost_r7_legacy_fallback", &cur.mesh);
+			rt_refine_upgrade_free(&cur);
+
+			/* Invalid NaN node_from_bind -> safe fallback + degraded=1 + node_from_bind_non_finite */
+			rin.has_node_from_bind = 1;
+			memcpy(rin.node_from_bind, ghost_inv[2], sizeof(rin.node_from_bind));
+			rin.node_from_bind[7] = NAN;
+			memset(&cur, 0, sizeof(cur));
+			CHECK(rt_mesh_refine_try_skinned(&rin, &cur, &has_cur, retro, &retro_cnt) == 1);
+			CHECK(has_cur == 1 && cur.degraded == 1);
+			CHECK(strcmp(cur.degraded_reason, "node_from_bind_non_finite") == 0);
+			CHECK(strstr(cur.refine_log, "reason=node_from_bind_non_finite") != NULL);
+			rt_refine_upgrade_free(&cur);
+
+			/* Invalid singular node_from_bind -> safe fallback + degraded=1 + node_from_bind_singular */
+			memset(rin.node_from_bind, 0, sizeof(rin.node_from_bind));
+			memset(&cur, 0, sizeof(cur));
+			CHECK(rt_mesh_refine_try_skinned(&rin, &cur, &has_cur, retro, &retro_cnt) == 1);
+			CHECK(has_cur == 1 && cur.degraded == 1);
+			CHECK(strcmp(cur.degraded_reason, "node_from_bind_singular") == 0);
+			rt_refine_upgrade_free(&cur);
+
+			/* Pre-flagged host extension error -> propagated cleanly */
+			rin.has_node_from_bind = 0;
+			rin.node_from_bind_invalid_reason = "node_from_bind_ext_truncated";
+			memset(&cur, 0, sizeof(cur));
+			CHECK(rt_mesh_refine_try_skinned(&rin, &cur, &has_cur, retro, &retro_cnt) == 1);
+			CHECK(has_cur == 1 && cur.degraded == 1);
+			CHECK(strcmp(cur.degraded_reason, "node_from_bind_ext_truncated") == 0);
+			rt_refine_upgrade_free(&cur);
+			rin.node_from_bind_invalid_reason = NULL;
+
+			/* Deferred preload queue preserves node_from_bind[12] across flush */
+			rt_mesh_refine_reset();
+			rin.has_node_from_bind = 1;
+			memcpy(rin.node_from_bind, ghost_inv[2], sizeof(rin.node_from_bind));
+			rin.material_name_fn = NULL;
+			rin.is_campaign_map = -1;
+			memset(&cur, 0, sizeof(cur));
+			CHECK(rt_mesh_refine_try_skinned(&rin, &cur, &has_cur, retro, &retro_cnt) == 0);
+			CHECK(rt_mesh_refine_has_pending() == 1);
+			{
+				struct rt_refine_upgrade ups[RT_CHIEF_MAX_RETRO];
+				int fcnt = 0;
+				memset(ups, 0, sizeof(ups));
+				CHECK(rt_mesh_refine_flush_pending_ex(2, test_ghost_mat_name_cb, &mctx, NULL, NULL, ups, &fcnt) == 1);
+				CHECK(fcnt == 1 && ups[0].degraded == 0);
+				CHECK(strcmp(ups[0].expected_provider, "ghost_r7") == 0 &&
+				      strcmp(ups[0].actual_provider, "ghost_r7") == 0);
+				verify_refined_tbn_and_winding("ghost_r7_deferred_flush", &ups[0].mesh);
+				rt_refine_upgrade_free(&ups[0]);
+			}
+
+			/* Disabled toggle (HALO_VEHICLE_GHOST_R7=0) -> cleanly disabled, NOT degraded */
+			CHECK(setenv("HALO_VEHICLE_GHOST_R7", "0", 1) == 0);
+			rin.material_name_fn = test_ghost_mat_name_cb;
+			rin.is_campaign_map = 2;
+			memset(&cur, 0, sizeof(cur));
+			CHECK(rt_mesh_refine_try_skinned(&rin, &cur, &has_cur, retro, &retro_cnt) == 0);
+			CHECK(has_cur == 0 && cur.degraded == 0);
+			unsetenv("HALO_VEHICLE_GHOST_R7");
+		}
+
+		free(npos); free(nnrm); free(ntan); free(nbin); free(nuv); free(ntris); free(nmats);
+	}
+
+	CHECK(total_near_tris > total_retail_tris && total_near_tris >= 11000u);
+	CHECK(total_mid_tris > total_retail_tris);
+
+	/* 5. Verify intentionally generic routes (Banshee generic_pn, Rock generic_relief with HALO_RT_ROCK_STUDY=0)
+	 *    are valid and NEVER reported as degraded=1. */
+	{
+		static const float tri_p[9] = { 0.0f, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f, 0.0f, 0.5f, 0.0f };
+		static const float tri_n[9] = { 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f };
+		static const float tri_uv[6] = { 0.1f, 0.1f, 0.9f, 0.1f, 0.1f, 0.9f };
+		static const uint32_t tri_i[3] = { 0u, 1u, 2u };
+		static const uint16_t mat_banshee[1] = { 100u };
+		static const uint16_t mat_rock[1] = { 101u };
+		struct rt_refine_skinned_input gin;
+		struct rt_refine_upgrade cur, retro[RT_CHIEF_MAX_RETRO];
+		int has_cur = 0, retro_cnt = 0;
+
+		memset(&gin, 0, sizeof(gin));
+		gin.mesh_id = 700u;
+		gin.vertex_count = 3u;
+		gin.triangle_count = 1u;
+		gin.opaque_count = 1u;
+		gin.positions = tri_p;
+		gin.indices = tri_i;
+		gin.tri_materials = mat_banshee;
+		gin.uv = tri_uv;
+		gin.nrm = tri_n;
+		gin.material_name_fn = test_generic_mat_name_cb;
+		gin.is_campaign_map = 2;
+		gin.has_mesh_meta = 1;
+		gin.lod_tier = 0;
+		gin.node_index = 0;
+		gin.whole_model_tris = 1200u;
+		gin.model_tag_hash = test_fnv1a_tag_hash("vehicles/banshee/banshee");
+		memset(&cur, 0, sizeof(cur));
+		CHECK(rt_mesh_refine_try_skinned(&gin, &cur, &has_cur, retro, &retro_cnt) == 1);
+		CHECK(has_cur == 1 && cur.degraded == 0);
+		CHECK(strcmp(cur.expected_provider, "generic_pn") == 0 &&
+		      strcmp(cur.actual_provider, "generic_pn") == 0);
+		rt_refine_upgrade_free(&cur);
+
+		gin.mesh_id = 701u;
+		gin.tri_materials = mat_rock;
+		gin.whole_model_tris = 100u;
+		gin.model_tag_hash = test_fnv1a_tag_hash("scenery/rocks/boulder/boulder");
+		memset(&cur, 0, sizeof(cur));
+		CHECK(rt_mesh_refine_try_skinned(&gin, &cur, &has_cur, retro, &retro_cnt) == 1);
+		CHECK(has_cur == 1 && cur.degraded == 0);
+		CHECK(strcmp(cur.expected_provider, "generic_relief") == 0 &&
+		      strcmp(cur.actual_provider, "generic_relief") == 0);
+		rt_refine_upgrade_free(&cur);
+	}
+
+	for (pi = 0u; pi < part_count; pi++)
+		loaded_ghost_part_free(&parts[pi]);
+
+	printf("[PASS] Part 3 Proposals A & B: Ghost R7 all 5 nodes (incl. 45-deg flaps) via forwarded node_from_bind (retail=%u -> Near=%u, Mid=%u), legacy/invalid degraded=1 fallback, generic non-degraded, 29/29 manifest dispatch verified\n",
+	       total_retail_tris, total_near_tris, total_mid_tris);
+}
+
 int main(void)
 {
 	struct xbox_map map;
@@ -2188,6 +2972,7 @@ int main(void)
 	test_sniper_r9_provider(&map);
 	test_fp_clean_install_per_node_collector(&map);
 	test_chief_r15_knee_pose_guard(&map);
+	test_part3_node_from_bind_and_routing(&map);
 	xbox_map_free(&map);
 
 	printf("=== ALL FP RECIPE & CHIEF POSE-GUARD VERIFICATION CHECKS PASSED ===\n");

@@ -53,15 +53,16 @@ int main(int argc, char **argv)
 	const char *override_dir = argv[3];
 	const char *corrupt_h1h = argv[4];
 
-	/* 1. Verify built-in compiled manifest table (8 Wave 17D + 9 Wave 21B FP + 11 Wave 22A generic = 28) */
+	/* 1. Verify built-in compiled manifest table (29 built-in assets: Campaign+MP Chief + Pistol R42 + Sniper R9 + actors/vehicles/FP/scenery) */
 	unsetenv("HALO_HANDOFF_DIR");
 	rt_handoff_reload();
-	if (rt_handoff_asset_count() != 28u)
-		return fail("expected 28 built-in approved assets");
+	if (rt_handoff_asset_count() != 29u)
+		return fail("expected 29 built-in approved assets");
 
-	/* Spot-check Wave 22A declarative generic assets */
+	/* Spot-check Ghost R7 dedicated routing + Wave 22A intentionally generic assets */
 	const struct rt_handoff_asset_record *gen_ghost = rt_handoff_find_by_tag("vehicles/ghost/ghost");
-	if (!gen_ghost || gen_ghost->recipe_kind != (uint32_t)RT_RECIPE_GENERIC_PN ||
+	if (!gen_ghost || gen_ghost->recipe_kind != (uint32_t)RT_HANDOFF_RECIPE_GHOST_R7 ||
+		(gen_ghost->flags & RT_HANDOFF_ASSET_ROUTE_DEDICATED) == 0u ||
 		gen_ghost->lods[0].pn_subdiv_mode != 2u)
 		return fail("built-in vehicle-ghost-r7 lookup mismatch");
 	const struct rt_handoff_asset_record *gen_scorp = rt_handoff_find_by_tag("vehicles/scorpion/scorpion");
@@ -146,9 +147,9 @@ int main(int argc, char **argv)
 	if (!uvs || uv_cnt != 10u)
 		return fail("Pilot R4 UV rect count mismatch");
 
-	/* Built-in Chief R15 campaign-only material override */
-	if (rt_handoff_find_material("characters/cyborg/shaders/visor", 0) != NULL)
-		return fail("Chief visor override leaked into non-campaign map");
+	/* Built-in Chief R15 material override (Campaign + MP active; Menu variant absent) */
+	if (rt_handoff_find_material_variant("characters/cyborg/shaders/visor", RT_HANDOFF_VARIANT_MENU) != NULL)
+		return fail("Chief visor override leaked into menu variant");
 	const struct rt_handoff_material_record *cvisor =
 		rt_handoff_find_material("CHARACTERS\\CYBORG\\SHADERS\\VISOR", 1);
 	if (!cvisor || !approx(cvisor->roughness_min, 0.254f, 1e-4f) ||
@@ -160,7 +161,7 @@ int main(int argc, char **argv)
 	/* 2. Corrupt .h1h file MUST be rejected cleanly without breaking built-ins */
 	if (rt_handoff_load_file(corrupt_h1h) >= 0)
 		return fail("corrupt .h1h file was accepted");
-	if (rt_handoff_asset_count() != 28u)
+	if (rt_handoff_asset_count() != 29u)
 		return fail("corrupt load mutated active asset count");
 
 	/* 3. Round-trip load of real compiled chief-r15/handoff.json (.h1h) */
@@ -186,8 +187,8 @@ int main(int argc, char **argv)
 	/* 4. Load rich custom .h1h (foliage transmission, skin SSS, capsule emitter, attachment) */
 	if (rt_handoff_load_file(custom_h1h) != 1)
 		return fail("failed to load custom_rich.h1h");
-	if (rt_handoff_asset_count() != 29u)
-		return fail("expected 29 active assets after adding new asset");
+	if (rt_handoff_asset_count() != 30u)
+		return fail("expected 30 active assets after adding new asset");
 	const struct rt_handoff_material_record *leaf_mat =
 		rt_handoff_find_material("scenery/trees/shaders/fern_leaf", 0);
 	if (!leaf_mat || (leaf_mat->flags & RT_HANDOFF_MAT_FOLIAGE) == 0u ||
@@ -313,7 +314,8 @@ def _make_rich_custom_spec() -> dict:
 
 
 def _make_chief_override_spec() -> dict:
-    spec = copy.deepcopy(dict(ch.builtin_handoff_specs())["builtin:chief-r15"])
+    spec = copy.deepcopy({item[0]: item[1] for item in ch.builtin_handoff_specs()}["builtin:chief-r15"])
+    spec.get("uv", {}).pop("membership", None)
     spec["geometry"]["lod_proposals"][0]["triangles"] = 41000
     spec["geometry"]["lod_proposals"][3]["role"] = "far"
     spec["geometry"]["lod_proposals"][3]["enabled"] = True
@@ -338,7 +340,7 @@ def test_real_astra_handoffs() -> None:
         bin2 = ch.serialize_h1h(bundle2)
         assert bin1 == bin2, f"Non-deterministic .h1h output for {rel}"
         dump_text = ch.dump_h1h(bin1)
-        assert "H1HM v1" in dump_text
+        assert "H1HM v2" in dump_text
 
     # Verify CLI --check succeeds on real chief-r15
     res = subprocess.run(

@@ -1499,6 +1499,8 @@ int rt_handoff_has_provider(uint32_t recipe_kind, uint32_t recipe_version)
 		return (recipe_version == 42u);
 	case RT_HANDOFF_RECIPE_SNIPER_R9:
 		return (recipe_version == 9u);
+	case RT_HANDOFF_RECIPE_GHOST_R7:
+		return (recipe_version == 0u || recipe_version == 7u);
 	case RT_HANDOFF_RECIPE_MARINE_ARMORED:
 	case RT_HANDOFF_RECIPE_MARINE_FIELD:
 	case RT_HANDOFF_RECIPE_CREWMAN:

@@ -1911,6 +1911,75 @@ static int report_temporal_aa_active(const char **technique_out)
 	return 0;
 }
 
+/* the most of the active refined meshes snapshot taken into report.md */
+#define REPORT_ACTIVE_MESHES_MOST (32 * 1024)
+
+/* the host's per-process active refined meshes Markdown snapshot
+(port/linux/vulkan/rt_mesh_report.c: rt_mesh_report_default_snapshot_path),
+read without crossing a new guest/host import; NULL when none was published */
+static char *report_active_refined_meshes_read(void)
+{
+	const char *override_path = getenv("HALO_RT_MESH_REPORT_PATH");
+	char path[1200];
+	unsigned long pid = (unsigned long)getpid();
+	FILE *file;
+	char *data;
+	size_t got;
+
+	path[0] = 0;
+	if (override_path && override_path[0])
+	{
+		if (snprintf(path, sizeof(path), "%s", override_path) >= (int)sizeof(path))
+			return NULL;
+	}
+	else
+	{
+#ifdef HALO_WINDOWS
+		const char *local = getenv("LOCALAPPDATA");
+
+		if (!local || !local[0])
+			return NULL;
+		if (snprintf(path, sizeof(path), "%s\\OpenH1\\rt_active_meshes_%lu.md", local, pid) >= (int)sizeof(path))
+			return NULL;
+#else
+		const char *xdg = getenv("XDG_CACHE_HOME");
+		const char *home = getenv("HOME");
+
+		if (xdg && xdg[0])
+		{
+			if (snprintf(path, sizeof(path), "%s/openh1/rt_active_meshes_%lu.md", xdg, pid) >= (int)sizeof(path))
+				return NULL;
+		}
+		else if (home && home[0])
+		{
+			if (snprintf(path, sizeof(path), "%s/.cache/openh1/rt_active_meshes_%lu.md", home, pid) >= (int)sizeof(path))
+				return NULL;
+		}
+		else
+			return NULL;
+#endif
+	}
+
+	file = fopen(path, "rb");
+	if (!file)
+		return NULL;
+	data = malloc(REPORT_ACTIVE_MESHES_MOST + 1);
+	if (!data)
+	{
+		fclose(file);
+		return NULL;
+	}
+	got = fread(data, 1, REPORT_ACTIVE_MESHES_MOST, file);
+	fclose(file);
+	if (got == 0)
+	{
+		free(data);
+		return NULL;
+	}
+	data[got] = 0;
+	return data;
+}
+
 /* report.md: a GitHub issue's body (report_send pastes it); a crash's has
 the system and settings alone, this run's time, game and frames being of no
 help (report_crash_summary heads it) */
@@ -1922,7 +1991,7 @@ static char *report_text(const char *name, int crash)
 		"display.vsync", "display.max_fps", "display.low_latency", "display.anti_aliasing", "display.hdr",
 		"display.refresh_rate", "game.sim_rate", "network.online",
 	};
-	size_t size = 64 * 1024, used = 0, index;
+	size_t size = 96 * 1024, used = 0, index;
 	char *text = malloc(size), line[2048], build[160];
 	struct report_where where;
 	uint32_t *micros, *at_ms;
@@ -2057,6 +2126,18 @@ static char *report_text(const char *name, int crash)
 	free(at_ms);
 	free(work);
 	REPORT_PRINT("```\n");
+	{
+		char *meshes = report_active_refined_meshes_read();
+
+		if (meshes)
+		{
+			if (!strncmp(meshes, "## Active refined meshes", 24))
+				REPORT_PRINT("\n%s", meshes);
+			else
+				REPORT_PRINT("\n## Active refined meshes\n\n%s", meshes);
+			free(meshes);
+		}
+	}
 #undef REPORT_PRINT
 	return text;
 }

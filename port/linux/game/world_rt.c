@@ -1725,10 +1725,13 @@ static void world_rt_mesh_submit(unsigned long id, unsigned char *owned, unsigne
 
 /* a mesh as drawn laid out as the renderer takes it (into an owned aside
 buffer when owned_out is non-NULL and size >= WORLD_RT_OWNED_THRESHOLD, else
-world_rt.blob), its materials the map's; its size (0: none, no room) */
-static unsigned long world_rt_blob_build(struct world_rt_source_mesh const *mesh, unsigned char **owned_out)
+world_rt.blob), its materials the map's; when node_from_bind is non-NULL,
+appends a versioned struct world_rt_rigid_ext carrying the exact row-major
+3x4 bind-to-node transform used for the rigid split; its size (0: none, no room) */
+static unsigned long world_rt_blob_build_ex(struct world_rt_source_mesh const *mesh, unsigned char **owned_out,
+	float const (*node_from_bind)[4])
 {
-	unsigned long size, corners_at, vertices_at, materials_at, made_at;
+	unsigned long size, corners_at, vertices_at, materials_at, made_at, ext_size, out_size;
 	struct world_rt_mesh_header *header;
 	unsigned short *triangle_materials;
 	struct world_rt_material *made;
@@ -1741,11 +1744,12 @@ static unsigned long world_rt_blob_build(struct world_rt_source_mesh const *mesh
 		*owned_out = NULL;
 	if (mesh->vertex_count <= 0 || mesh->triangle_count <= 0)
 		return 0;
+	ext_size = node_from_bind ? (unsigned long)sizeof(struct world_rt_rigid_ext) : 0UL;
 	corners_at = sizeof(*header) + (unsigned long)mesh->vertex_count * 12;
 	vertices_at = corners_at + (unsigned long)mesh->triangle_count * 12;
 	materials_at = vertices_at + (unsigned long)mesh->vertex_count * sizeof(struct world_rt_vertex);
 	made_at = materials_at + (((unsigned long)mesh->triangle_count * 2 + 3) & ~3UL);
-	size = made_at + (unsigned long)mesh->material_count * sizeof(struct world_rt_material);
+	size = made_at + (unsigned long)mesh->material_count * sizeof(struct world_rt_material) + ext_size;
 #ifndef HARNESS_H
 	if (owned_out && size >= WORLD_RT_OWNED_THRESHOLD)
 	{
@@ -1823,10 +1827,36 @@ static unsigned long world_rt_blob_build(struct world_rt_source_mesh const *mesh
 	header->triangle_count = (unsigned int)mesh->triangle_count;
 	header->opaque_count = (unsigned int)mesh->opaque_count;
 	header->material_count = (unsigned int)count;
+	out_size = made_at + (unsigned long)count * sizeof(struct world_rt_material);
+	if (node_from_bind)
+	{
+		struct world_rt_rigid_ext ext;
+		int row;
+
+		memset(&ext, 0, sizeof(ext));
+		ext.magic = WORLD_RT_RIGID_EXT_MAGIC;
+		ext.version = WORLD_RT_RIGID_EXT_VERSION;
+		ext.byte_length = (unsigned int)sizeof(ext);
+		ext.flags = WORLD_RT_RIGID_EXT_HAS_NODE_FROM_BIND;
+		for (row = 0; row < 3; row++)
+		{
+			ext.node_from_bind[row * 4 + 0] = node_from_bind[row][0];
+			ext.node_from_bind[row * 4 + 1] = node_from_bind[row][1];
+			ext.node_from_bind[row * 4 + 2] = node_from_bind[row][2];
+			ext.node_from_bind[row * 4 + 3] = node_from_bind[row][3];
+		}
+		memcpy(buffer + out_size, &ext, sizeof(ext));
+		out_size += (unsigned long)sizeof(ext);
+	}
 	if (owned_out)
 		*owned_out = owned;
 	/* (the new materials alone: the size less the rest) */
-	return made_at + (unsigned long)count * sizeof(struct world_rt_material);
+	return out_size;
+}
+
+static unsigned long world_rt_blob_build(struct world_rt_source_mesh const *mesh, unsigned char **owned_out)
+{
+	return world_rt_blob_build_ex(mesh, owned_out, NULL);
 }
 
 static unsigned long world_rt_blob(struct world_rt_source_mesh const *mesh)
@@ -2379,7 +2409,7 @@ static unsigned int world_rt_tag_hash_folded(char const *name)
 }
 
 static void world_rt_header_stamp_meta(struct world_rt_mesh_header *header, long definition, short detail,
-	int skinned, int node_index, unsigned int whole_tris, unsigned int whole_nodes)
+	int skinned, int node_index, unsigned int whole_tris, unsigned int whole_nodes, int has_rigid_ext)
 {
 	int lod_tier = 0;
 	int is_fp = 0;
@@ -2405,12 +2435,15 @@ static void world_rt_header_stamp_meta(struct world_rt_mesh_header *header, long
 		tag_hash = world_rt_tag_hash_folded(model_name);
 	node_bits = (node_index >= 0 && node_index < 1023) ? (unsigned int)node_index : 0x3FFu;
 	/* Backward-compatible metadata in reserved pad[4] (0x5732 = "W2" magic;
-	 * old .rt2 recordings have pad[0..3] == 0). */
-	header->pad[0] = (0x5732u << 16) | (((unsigned int)lod_tier & 0xFu) << 12) |
+	 * old .rt2 recordings have pad[0..3] == 0). Bit 17 of pad[3] indicates
+	 * a versioned trailing struct world_rt_rigid_ext on rigid uploads. */
+	header->pad[0] = (WORLD_RT_MESH_META_MAGIC << 16) | (((unsigned int)lod_tier & 0xFu) << 12) |
 		((skinned ? 2u : 1u) << 10) | node_bits;
 	header->pad[1] = whole_tris;
 	header->pad[2] = tag_hash;
-	header->pad[3] = (whole_nodes & 0xFFFFu) | ((is_fp ? 1u : 0u) << 16);
+	header->pad[3] = (whole_nodes & 0xFFFFu) |
+		(is_fp ? WORLD_RT_MESH_META_FLAG_FP : 0u) |
+		(has_rigid_ext ? WORLD_RT_MESH_META_FLAG_RIGID_EXT : 0u);
 }
 
 static long world_rt_definition_skinned(long definition, struct world_rt_source_mesh *mesh, float (*inverses)[3][4],
@@ -2428,7 +2461,7 @@ static long world_rt_definition_skinned(long definition, struct world_rt_source_
 	if (!size)
 		return 0;
 	world_rt_header_stamp_meta((struct world_rt_mesh_header *)world_rt.blob, definition, entry->detail,
-		1, -1, (unsigned int)mesh->triangle_count, (unsigned int)entry->node_count);
+		1, -1, (unsigned int)mesh->triangle_count, (unsigned int)entry->node_count, 0);
 	if (size + skin_size > world_rt.blob_capacity)
 	{
 		grown = realloc(world_rt.blob, size + skin_size);
@@ -2817,7 +2850,7 @@ static long world_rt_definition_render(long definition, struct world_rt_definiti
 		}
 		if (!part.triangle_count)
 			continue;
-		size = world_rt_blob_build(&part, &owned);
+		size = world_rt_blob_build_ex(&part, &owned, inverses[node_index]);
 		id = size ? world_rt_id_take() : 0;
 		if (!id)
 		{
@@ -2826,7 +2859,7 @@ static long world_rt_definition_render(long definition, struct world_rt_definiti
 		}
 		world_rt_header_stamp_meta((struct world_rt_mesh_header *)(owned ? owned : world_rt.blob),
 			definition, entry->detail, 0, (int)node_index,
-			(unsigned int)mesh.triangle_count, (unsigned int)entry->node_count);
+			(unsigned int)mesh.triangle_count, (unsigned int)entry->node_count, 1);
 		world_rt_mesh_submit(id, owned, size);
 		world_rt.count_triangles += part.triangle_count;
 		entry->meshes[node_index] = (unsigned short)id;

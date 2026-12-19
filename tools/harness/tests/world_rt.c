@@ -595,11 +595,27 @@ void halo_world_rt_mesh(unsigned long id, void const *data, unsigned long size)
 	unsigned short const *materials = (unsigned short const *)(vertices + header->vertex_count);
 	struct world_rt_material const *made = (struct world_rt_material const *)((unsigned char const *)materials +
 		((header->triangle_count * 2 + 3) & ~3u));
+	unsigned long base_size = (unsigned long)((unsigned char const *)(made + header->material_count) -
+		(unsigned char const *)data);
+	int has_rigid_ext = ((header->pad[0] >> 16) == WORLD_RT_MESH_META_MAGIC) &&
+		((header->pad[3] & WORLD_RT_MESH_META_FLAG_RIGID_EXT) != 0u);
 	int corner;
 
 	CHECK(id && mesh_count < 16, "a mesh as drawn %lu", id);
-	CHECK(size == (unsigned long)((unsigned char const *)(made + header->material_count) - (unsigned char const *)data),
-		"its size %lu", size);
+	if (has_rigid_ext)
+	{
+		struct world_rt_rigid_ext ext;
+
+		CHECK(size == base_size + sizeof(ext), "its rigid ext size %lu", size);
+		memcpy(&ext, (unsigned char const *)data + base_size, sizeof(ext));
+		CHECK(ext.magic == WORLD_RT_RIGID_EXT_MAGIC && ext.version == WORLD_RT_RIGID_EXT_VERSION &&
+			ext.byte_length == sizeof(ext) && (ext.flags & WORLD_RT_RIGID_EXT_HAS_NODE_FROM_BIND) != 0u,
+			"its rigid ext header");
+	}
+	else
+	{
+		CHECK(size == base_size, "its size %lu", size);
+	}
 	CHECK(header->triangle_count <= 3 && header->material_count <= 4, "its counts");
 	drawn = *header;
 	memcpy(drawn_materials, materials, sizeof(drawn_materials));

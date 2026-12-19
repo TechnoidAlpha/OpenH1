@@ -9899,36 +9899,129 @@ static int rtm_subpart_hard_surface_bevel(
 #undef SCENERY_GHOST_HOST_MATH
 #undef SCENERY_GHOST_STANDALONE
 
-/* Exact Halo CE Ghost runtime_default_inverse_matrix (bind -> node-local) for all 5 nodes
- * (identical across b30, b40, bloodgulch, sidewinder). */
-static const float k_ghost_r7_node_inv[5][3][4] = {
-	/* node 0: frame hull */
-	{ {  1.0000000f,  0.0000000f,  0.0000000f, -0.3927908f },
-	  {  0.0000000f,  1.0000000f,  0.0000000f,  0.0000000f },
-	  {  0.0000000f,  0.0000000f,  1.0000000f, -0.1711048f } },
-	/* node 1: frame guns */
-	{ {  1.0000000f,  0.0000000f,  0.0000000f, -0.7485600f },
-	  {  0.0000000f,  1.0000000f,  0.0000000f,  0.0005683f },
-	  {  0.0000000f,  0.0000000f,  1.0000000f, -0.0480193f } },
-	/* node 2: frame left flap */
-	{ { -0.0000014f,  1.0000000f, -0.0000005f, -0.3425304f },
-	  {  0.7071069f,  0.0000013f,  0.7071067f, -0.4602781f },
-	  {  0.7071067f,  0.0000006f, -0.7071069f, -0.3264424f } },
-	/* node 3: frame right flap */
-	{ { -0.0000014f,  1.0000000f, -0.0000005f,  0.3441639f },
-	  {  0.7071069f,  0.0000013f,  0.7071067f, -0.4602772f },
-	  {  0.7071067f,  0.0000006f, -0.7071069f, -0.3264420f } },
-	/* node 4: frame seat */
-	{ {  1.0000000f,  0.0000000f,  0.0000000f, -0.1836541f },
-	  {  0.0000000f,  1.0000000f,  0.0000000f,  0.0000000f },
-	  {  0.0000000f,  0.0000000f,  1.0000000f, -0.1001086f } }
-};
+/* ---------- Proposal A: Validated 3x4 Rigid node_from_bind Inversion & Ghost R7 ---------- */
 
-static void rtm_ghost_xform3(const float m[3][4], const double in[3], int is_point, double out[3])
+static int rtm_invert_rigid_3x4(
+	const float m[12],
+	double out_inv[3][4],
+	const char **out_reason)
 {
-	double x = (double)m[0][0] * in[0] + (double)m[0][1] * in[1] + (double)m[0][2] * in[2] + (is_point ? (double)m[0][3] : 0.0);
-	double y = (double)m[1][0] * in[0] + (double)m[1][1] * in[1] + (double)m[1][2] * in[2] + (is_point ? (double)m[1][3] : 0.0);
-	double z = (double)m[2][0] * in[0] + (double)m[2][1] * in[1] + (double)m[2][2] * in[2] + (is_point ? (double)m[2][3] : 0.0);
+	double a[3][3], t[3];
+	double c0[3], c1[3], c2[3];
+	double l0, l1, l2, lmin, lmax;
+	double u0[3], u1[3], u2[3];
+	double d01, d12, d20, det, inv_det;
+	double inv_a[3][3], inv_t[3];
+
+	if (out_reason) *out_reason = NULL;
+	if (!m)
+	{
+		if (out_reason) *out_reason = "missing_node_from_bind";
+		return 0;
+	}
+	for (int i = 0; i < 12; i++)
+	{
+		if (!isfinite(m[i]) || fabsf(m[i]) > 1.0e6f)
+		{
+			if (out_reason) *out_reason = "node_from_bind_non_finite";
+			return 0;
+		}
+	}
+	for (int r = 0; r < 3; r++)
+	{
+		a[r][0] = (double)m[r * 4 + 0];
+		a[r][1] = (double)m[r * 4 + 1];
+		a[r][2] = (double)m[r * 4 + 2];
+		t[r]    = (double)m[r * 4 + 3];
+	}
+	det = a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1])
+	    - a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0])
+	    + a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+	if (!isfinite(det) || fabs(det) < 1.0e-6)
+	{
+		if (out_reason) *out_reason = "node_from_bind_singular";
+		return 0;
+	}
+	for (int r = 0; r < 3; r++)
+	{
+		c0[r] = a[r][0];
+		c1[r] = a[r][1];
+		c2[r] = a[r][2];
+	}
+	l0 = sqrt(c0[0] * c0[0] + c0[1] * c0[1] + c0[2] * c0[2]);
+	l1 = sqrt(c1[0] * c1[0] + c1[1] * c1[1] + c1[2] * c1[2]);
+	l2 = sqrt(c2[0] * c2[0] + c2[1] * c2[1] + c2[2] * c2[2]);
+	if (!isfinite(l0) || !isfinite(l1) || !isfinite(l2) ||
+	    l0 < 1.0e-4 || l1 < 1.0e-4 || l2 < 1.0e-4)
+	{
+		if (out_reason) *out_reason = "node_from_bind_singular";
+		return 0;
+	}
+	lmin = l0 < l1 ? (l0 < l2 ? l0 : l2) : (l1 < l2 ? l1 : l2);
+	lmax = l0 > l1 ? (l0 > l2 ? l0 : l2) : (l1 > l2 ? l1 : l2);
+	if (lmax / lmin > 1.02)
+	{
+		if (out_reason) *out_reason = "node_from_bind_non_rigid";
+		return 0;
+	}
+	for (int r = 0; r < 3; r++)
+	{
+		u0[r] = c0[r] / l0;
+		u1[r] = c1[r] / l1;
+		u2[r] = c2[r] / l2;
+	}
+	d01 = fabs(u0[0] * u1[0] + u0[1] * u1[1] + u0[2] * u1[2]);
+	d12 = fabs(u1[0] * u2[0] + u1[1] * u2[1] + u1[2] * u2[2]);
+	d20 = fabs(u2[0] * u0[0] + u2[1] * u0[1] + u2[2] * u0[2]);
+	if (d01 > 1.0e-2 || d12 > 1.0e-2 || d20 > 1.0e-2)
+	{
+		if (out_reason) *out_reason = "node_from_bind_non_rigid";
+		return 0;
+	}
+	inv_det = 1.0 / det;
+	inv_a[0][0] =  (a[1][1] * a[2][2] - a[1][2] * a[2][1]) * inv_det;
+	inv_a[0][1] = -(a[0][1] * a[2][2] - a[0][2] * a[2][1]) * inv_det;
+	inv_a[0][2] =  (a[0][1] * a[1][2] - a[0][2] * a[1][1]) * inv_det;
+	inv_a[1][0] = -(a[1][0] * a[2][2] - a[1][2] * a[2][0]) * inv_det;
+	inv_a[1][1] =  (a[0][0] * a[2][2] - a[0][2] * a[2][0]) * inv_det;
+	inv_a[1][2] = -(a[0][0] * a[1][2] - a[0][2] * a[1][0]) * inv_det;
+	inv_a[2][0] =  (a[1][0] * a[2][1] - a[1][1] * a[2][0]) * inv_det;
+	inv_a[2][1] = -(a[0][0] * a[2][1] - a[0][1] * a[2][0]) * inv_det;
+	inv_a[2][2] =  (a[0][0] * a[1][1] - a[0][1] * a[1][0]) * inv_det;
+	for (int r = 0; r < 3; r++)
+	{
+		inv_t[r] = -(inv_a[r][0] * t[0] + inv_a[r][1] * t[1] + inv_a[r][2] * t[2]);
+		if (!isfinite(inv_a[r][0]) || !isfinite(inv_a[r][1]) || !isfinite(inv_a[r][2]) || !isfinite(inv_t[r]))
+		{
+			if (out_reason) *out_reason = "node_from_bind_singular";
+			return 0;
+		}
+	}
+	if (out_inv)
+	{
+		for (int r = 0; r < 3; r++)
+		{
+			out_inv[r][0] = inv_a[r][0];
+			out_inv[r][1] = inv_a[r][1];
+			out_inv[r][2] = inv_a[r][2];
+			out_inv[r][3] = inv_t[r];
+		}
+	}
+	return 1;
+}
+
+int rt_mesh_refine_validate_node_from_bind(
+	const float node_from_bind[12],
+	const char **out_reason)
+{
+	return rtm_invert_rigid_3x4(node_from_bind, NULL, out_reason);
+}
+
+static void rtm_xform_mat3x4_d(const double m[3][4], const double in[3], int is_point, double out[3])
+{
+	double x = m[0][0] * in[0] + m[0][1] * in[1] + m[0][2] * in[2] + (is_point ? m[0][3] : 0.0);
+	double y = m[1][0] * in[0] + m[1][1] * in[1] + m[1][2] * in[2] + (is_point ? m[1][3] : 0.0);
+	double z = m[2][0] * in[0] + m[2][1] * in[1] + m[2][2] * in[2] + (is_point ? m[2][3] : 0.0);
 	if (!is_point)
 	{
 		double len = sqrt(x * x + y * y + z * z);
@@ -9937,36 +10030,35 @@ static void rtm_ghost_xform3(const float m[3][4], const double in[3], int is_poi
 	out[0] = x; out[1] = y; out[2] = z;
 }
 
-static void rtm_ghost_unxform3(const float m[3][4], const double in[3], int is_point, double out[3])
+/* Transform a surface normal by the transpose of the inverse linear 3x3:
+ * i.e. given inv_m (linear part of the inverse transform), computes unit(inv_m^T * n). */
+static void rtm_xform_normal_invT_d(const double inv_m[3][4], const double in[3], double out[3])
 {
-	double vx = is_point ? (in[0] - (double)m[0][3]) : in[0];
-	double vy = is_point ? (in[1] - (double)m[1][3]) : in[1];
-	double vz = is_point ? (in[2] - (double)m[2][3]) : in[2];
-	double x = (double)m[0][0] * vx + (double)m[1][0] * vy + (double)m[2][0] * vz;
-	double y = (double)m[0][1] * vx + (double)m[1][1] * vy + (double)m[2][1] * vz;
-	double z = (double)m[0][2] * vx + (double)m[1][2] * vy + (double)m[2][2] * vz;
-	if (!is_point)
-	{
-		double len = sqrt(x * x + y * y + z * z);
-		if (len > 1e-12) { x /= len; y /= len; z /= len; }
-	}
+	double x = inv_m[0][0] * in[0] + inv_m[1][0] * in[1] + inv_m[2][0] * in[2];
+	double y = inv_m[0][1] * in[0] + inv_m[1][1] * in[1] + inv_m[2][1] * in[2];
+	double z = inv_m[0][2] * in[0] + inv_m[1][2] * in[1] + inv_m[2][2] * in[2];
+	double len = sqrt(x * x + y * y + z * z);
+	if (len > 1e-12) { x /= len; y /= len; z /= len; }
 	out[0] = x; out[1] = y; out[2] = z;
 }
 
 /* Dedicated host Ghost R7 refinement routing into scenery_ghost.c (R3 folded-contour
  * hull grooves + R6 sculpted cockpit saddle + R7 machined circular drive hub).
- * Un-transforms rigid per-node meshes into Ghost bind space before running scenery_ghost.c
- * and maps the refined vertices back into node-local space so all AABB, saddle, and +Y hub
- * checks operate in exact model bind coordinates. */
+ * Uses forwarded retail node_from_bind[12] (inverted once to recover bind space,
+ * then re-applied to return to node-local space with preserved handedness and
+ * re-orthogonalized FP32 TBN). Missing or invalid node_from_bind declines cleanly
+ * with an explicit reason so the caller retains a usable mesh and reports degraded=1. */
 static int rtm_ghost_r7_refine_subpart(
 	struct rtm_subpart_d *sp,
 	const char *sname,
-	int node_index,
-	int tier)
+	const struct rt_refine_skinned_input *in,
+	int tier,
+	const char **out_fail_reason)
 {
 	int role;
 	int lod_slot;
-	int use_node_xform;
+	double node_from_bind_d[3][4];
+	double bind_from_node_d[3][4];
 	struct model_vertex_uncompressed *in_v = NULL;
 	unsigned short *in_t = NULL;
 	struct model_vertex_uncompressed *out_v = NULL;
@@ -9975,7 +10067,8 @@ static int rtm_ghost_r7_refine_subpart(
 	struct rtm_subpart_d dst = { 0 };
 	int ok = 0;
 
-	if (!sp || !sname || tier < 0 || tier > 1)
+	if (out_fail_reason) *out_fail_reason = NULL;
+	if (!sp || !sname || !in || tier < 0 || tier > 1)
 		return 0;
 	if (!rtm_ghost_r7_enabled())
 		return 0;
@@ -9983,35 +10076,46 @@ static int rtm_ghost_r7_refine_subpart(
 	if (role == SCENERY_GHOST_PART_NONE)
 		return 0;
 	if (sp->vcount < 3u || sp->tcount < 1u || (long)sp->vcount >= GHOST_MAX_VERTS)
+	{
+		if (out_fail_reason) *out_fail_reason = "ghost_subpart_bounds";
 		return 0;
+	}
+	if (!in->has_node_from_bind)
+	{
+		if (out_fail_reason)
+			*out_fail_reason = in->node_from_bind_invalid_reason
+				? in->node_from_bind_invalid_reason : "missing_node_from_bind";
+		return 0;
+	}
+	if (!rtm_invert_rigid_3x4(in->node_from_bind, bind_from_node_d, out_fail_reason))
+		return 0;
+	for (int r = 0; r < 3; r++)
+		for (int c = 0; c < 4; c++)
+			node_from_bind_d[r][c] = (double)in->node_from_bind[r * 4 + c];
 
 	lod_slot = (tier == 0) ? 4 : 3;
-	use_node_xform = (node_index >= 0 && node_index < 5);
 
 	in_v = (struct model_vertex_uncompressed *)calloc((size_t)sp->vcount, sizeof(*in_v));
 	in_t = (unsigned short *)malloc((size_t)sp->tcount * 3u * sizeof(*in_t));
 	if (!in_v || !in_t)
+	{
+		if (out_fail_reason) *out_fail_reason = "ghost_oom";
 		goto done;
+	}
 
 	for (uint32_t i = 0u; i < sp->vcount; i++)
 	{
 		const struct rt_refine_vert_d *sv = &sp->verts[i];
-		double bp[3], bn[3], bt[3], bb[3];
-		if (use_node_xform)
-		{
-			rtm_ghost_unxform3(k_ghost_r7_node_inv[node_index], sv->p, 1, bp);
-			rtm_ghost_unxform3(k_ghost_r7_node_inv[node_index], sv->n, 0, bn);
-			rtm_ghost_unxform3(k_ghost_r7_node_inv[node_index], sv->t, 0, bt);
-			rtm_ghost_unxform3(k_ghost_r7_node_inv[node_index], sv->b, 0, bb);
-		}
-		else
-		{
-			for (int d = 0; d < 3; d++) { bp[d] = sv->p[d]; bn[d] = sv->n[d]; bt[d] = sv->t[d]; bb[d] = sv->b[d]; }
-		}
-		in_v[i].position.x = (real)bp[0]; in_v[i].position.y = (real)bp[1]; in_v[i].position.z = (real)bp[2];
-		in_v[i].normal.i   = (real)bn[0]; in_v[i].normal.j   = (real)bn[1]; in_v[i].normal.k   = (real)bn[2];
-		in_v[i].tangent.i  = (real)bt[0]; in_v[i].tangent.j  = (real)bt[1]; in_v[i].tangent.k  = (real)bt[2];
-		in_v[i].binormal.i = (real)bb[0]; in_v[i].binormal.j = (real)bb[1]; in_v[i].binormal.k = (real)bb[2];
+		struct rt_refine_vert_d bv = *sv;
+		rtm_xform_mat3x4_d(bind_from_node_d, sv->p, 1, bv.p);
+		rtm_xform_normal_invT_d(node_from_bind_d, sv->n, bv.n);
+		rtm_xform_mat3x4_d(bind_from_node_d, sv->t, 0, bv.t);
+		rtm_xform_mat3x4_d(bind_from_node_d, sv->b, 0, bv.b);
+		rtm_vert_reorth_tbn(&bv, bv.n);
+		in_v[i].position.x = (real)bv.p[0]; in_v[i].position.y = (real)bv.p[1]; in_v[i].position.z = (real)bv.p[2];
+		in_v[i].normal.i   = (real)bv.n[0]; in_v[i].normal.j   = (real)bv.n[1]; in_v[i].normal.k   = (real)bv.n[2];
+		in_v[i].tangent.i  = (real)bv.t[0]; in_v[i].tangent.j  = (real)bv.t[1]; in_v[i].tangent.k  = (real)bv.t[2];
+		in_v[i].binormal.i = (real)bv.b[0]; in_v[i].binormal.j = (real)bv.b[1]; in_v[i].binormal.k = (real)bv.b[2];
 		in_v[i].texcoord.x = (real)sv->uv[0];
 		in_v[i].texcoord.y = (real)sv->uv[1];
 		in_v[i].nodes[0] = sv->n0;
@@ -10022,16 +10126,25 @@ static int rtm_ghost_r7_refine_subpart(
 	for (uint32_t i = 0u; i < sp->tcount * 3u; i++)
 	{
 		if (sp->tris[i] >= sp->vcount)
+		{
+			if (out_fail_reason) *out_fail_reason = "ghost_bad_index";
 			goto done;
+		}
 		in_t[i] = (unsigned short)sp->tris[i];
 	}
 
 	if (!rtm_ghost_refine_part(in_v, (long)sp->vcount, in_t, (long)sp->tcount,
 	                           1.0f, 1.0f, role, lod_slot,
 	                           &out_v, &out_vc, &out_t, &out_tc))
+	{
+		if (out_fail_reason) *out_fail_reason = "ghost_refine_failed";
 		goto done;
+	}
 	if (out_vc < 3 || out_tc < 1 || !rtm_subpart_reserve(&dst, (uint32_t)out_vc, (uint32_t)out_tc))
+	{
+		if (out_fail_reason) *out_fail_reason = "ghost_output_oom";
 		goto done;
+	}
 
 	dst.vcount = (uint32_t)out_vc;
 	dst.tcount = (uint32_t)out_tc;
@@ -10047,17 +10160,10 @@ static int rtm_ghost_r7_refine_subpart(
 		double bn[3] = { out_v[i].normal.i,   out_v[i].normal.j,   out_v[i].normal.k };
 		double bt[3] = { out_v[i].tangent.i,  out_v[i].tangent.j,  out_v[i].tangent.k };
 		double bb[3] = { out_v[i].binormal.i, out_v[i].binormal.j, out_v[i].binormal.k };
-		if (use_node_xform)
-		{
-			rtm_ghost_xform3(k_ghost_r7_node_inv[node_index], bp, 1, dv->p);
-			rtm_ghost_xform3(k_ghost_r7_node_inv[node_index], bn, 0, dv->n);
-			rtm_ghost_xform3(k_ghost_r7_node_inv[node_index], bt, 0, dv->t);
-			rtm_ghost_xform3(k_ghost_r7_node_inv[node_index], bb, 0, dv->b);
-		}
-		else
-		{
-			for (int d = 0; d < 3; d++) { dv->p[d] = bp[d]; dv->n[d] = bn[d]; dv->t[d] = bt[d]; dv->b[d] = bb[d]; }
-		}
+		rtm_xform_mat3x4_d(node_from_bind_d, bp, 1, dv->p);
+		rtm_xform_normal_invT_d(bind_from_node_d, bn, dv->n);
+		rtm_xform_mat3x4_d(node_from_bind_d, bt, 0, dv->t);
+		rtm_xform_mat3x4_d(node_from_bind_d, bb, 0, dv->b);
 		dv->uv[0] = (double)out_v[i].texcoord.x;
 		dv->uv[1] = (double)out_v[i].texcoord.y;
 		dv->n0 = out_v[i].nodes[0];
@@ -10345,6 +10451,47 @@ static int rtm_recipe_is_generic(int rid)
 	return (rid == RT_RECIPE_GENERIC_PN || rid == RT_RECIPE_GENERIC_BEVEL || rid == RT_RECIPE_GENERIC_RELIEF);
 }
 
+static int rtm_recipe_is_manifest_driven(int rid)
+{
+	return rtm_recipe_is_generic(rid) || rid == (int)RT_HANDOFF_RECIPE_GHOST_R7;
+}
+
+int rt_mesh_refine_has_dedicated_dispatch(
+	uint32_t recipe_kind,
+	uint32_t recipe_version)
+{
+	switch (recipe_kind)
+	{
+	case RT_HANDOFF_RECIPE_CHIEF_R15:
+		return (recipe_version == 0u || recipe_version == 15u);
+	case RT_HANDOFF_RECIPE_MARINE_ARMORED:
+	case RT_HANDOFF_RECIPE_MARINE_FIELD:
+	case RT_HANDOFF_RECIPE_CREWMAN:
+	case RT_HANDOFF_RECIPE_PILOT_R4:
+	case RT_HANDOFF_RECIPE_JACKAL_R4:
+	case RT_HANDOFF_RECIPE_WARTHOG_R8:
+	case RT_HANDOFF_RECIPE_PELICAN_R6:
+	case RT_HANDOFF_RECIPE_FP_SNIPER_LEGACY:
+	case RT_HANDOFF_RECIPE_FP_PLASMA_RIFLE:
+	case RT_HANDOFF_RECIPE_FP_PLASMA_PISTOL:
+	case RT_HANDOFF_RECIPE_FP_NEEDLER:
+	case RT_HANDOFF_RECIPE_FP_ASSAULT_RIFLE:
+	case RT_HANDOFF_RECIPE_FP_PISTOL_LEGACY:
+	case RT_HANDOFF_RECIPE_FP_SHOTGUN:
+	case RT_HANDOFF_RECIPE_FP_ROCKET_LAUNCHER:
+	case RT_HANDOFF_RECIPE_FP_CYBORG_HANDS:
+		return 1;
+	case RT_HANDOFF_RECIPE_PISTOL_R42:
+		return (recipe_version == 42u);
+	case RT_HANDOFF_RECIPE_SNIPER_R9:
+		return (recipe_version == 9u);
+	case RT_HANDOFF_RECIPE_GHOST_R7:
+		return (recipe_version == 0u || recipe_version == 7u);
+	default:
+		return 0;
+	}
+}
+
 int rt_mesh_refine_recipe_count(void)
 {
 	return RT_RECIPE_COUNT - 1;
@@ -10402,7 +10549,9 @@ int rt_mesh_refine_recipe_enabled(int recipe_id)
 static int rtm_asset_enabled(const struct rt_handoff_asset_record *ha, int recipe_id)
 {
 	if (!rt_mesh_refine_enabled()) return 0;
-	if (rtm_recipe_is_generic(recipe_id))
+	if (recipe_id == (int)RT_HANDOFF_RECIPE_GHOST_R7)
+		return rtm_ghost_r7_enabled();
+	if (rtm_recipe_is_generic(recipe_id) || recipe_id >= RT_RECIPE_COUNT)
 	{
 		if (ha && ha->env_toggle[0])
 			return rtm_env_default_on(ha->env_toggle);
@@ -10567,7 +10716,7 @@ const struct rt_handoff_asset_record *rt_mesh_refine_match_asset(
 		for (uint32_t ai = 0u; ai < acnt; ai++)
 		{
 			const struct rt_handoff_asset_record *ha = rtm_handoff_asset_at(ai);
-			if (!ha || !rtm_recipe_is_generic((int)ha->recipe_kind)) continue;
+			if (!ha || !rtm_recipe_is_manifest_driven((int)ha->recipe_kind)) continue;
 			size_t tlen = strlen(ha->tag_path);
 			if (tlen == 0u || ha->tag_path[tlen - 1u] == '/') continue;
 			if (rt_mesh_refine_tag_hash(ha->tag_path) == in->model_tag_hash)
@@ -10644,12 +10793,12 @@ const struct rt_handoff_asset_record *rt_mesh_refine_match_asset(
 		}
 	}
 
-	/* 3. Declarative generic manifest assets (Covenant vehicles, Scorpion, rocks, flora, props, pickups, frag) */
+	/* 3. Declarative manifest assets (Ghost R7 dedicated + generic vehicles, rocks, flora, props, pickups, frag) */
 	uint32_t acnt = rtm_handoff_asset_count();
 	for (uint32_t ai = 0u; ai < acnt; ai++)
 	{
 		const struct rt_handoff_asset_record *ha = rtm_handoff_asset_at(ai);
-		if (!ha || !rtm_recipe_is_generic((int)ha->recipe_kind)) continue;
+		if (!ha || !rtm_recipe_is_manifest_driven((int)ha->recipe_kind)) continue;
 		if ((ha->flags & RT_HANDOFF_ASSET_REQUIRES_SKINNED) != 0u && !is_skinned)
 			continue;
 		if (!ha->shader_prefix[0] && !ha->shader_prefix_alt[0])
@@ -11542,6 +11691,10 @@ static int rtm_fp_emit_upgrade_from_slot(
 	out->mesh_id = sl->mesh_id;
 	out->recipe_id = sl->recipe_id;
 	out->recipe_name = is_pistol ? "pistol_r42" : "sniper_r9";
+	out->expected_provider = out->recipe_name;
+	out->actual_provider = out->recipe_name;
+	out->degraded_reason = NULL;
+	out->degraded = 0;
 	out->lod = (sl->quality == RT_RECIPE_QUALITY_COMPACT) ? (int)RT_HANDOFF_TIER_COMPACT : 0;
 	out->node_index = nd;
 	out->skinned = 0;
@@ -11597,7 +11750,7 @@ static int rtm_fp_emit_upgrade_from_slot(
 		const struct rt_sniper_r9_result *sr = &g_fp_cache.sniper_res;
 		int full_scope = (sr->scope_tris > 0u && sr->faceplate_tris > 0u && sr->wheel_tris > 0u) ? 1 : 0;
 		snprintf(out->refine_log, sizeof(out->refine_log),
-			"rt_refine: tag=%s variant=first_person provider=sniper_r9 v%u tier=%s source=%s node=%d match=1 batches=%u tris=%u->%u rigid_tris=%u skinned_tris=0 authored_scope=%d fallback=none",
+			"rt_refine: tag=%.64s variant=first_person provider=sniper_r9 v%u tier=%s source=%s node=%d match=1 batches=%u tris=%u->%u rigid_tris=%u skinned_tris=0 authored_scope=%d fallback=none",
 			sl->ha ? sl->ha->tag_path : "weapons/sniper rifle/fp/fp",
 			sl->ha ? sl->ha->recipe_version : 9u,
 			(sl->quality == RT_RECIPE_QUALITY_COMPACT) ? "compact" : "near",
@@ -11607,7 +11760,7 @@ static int rtm_fp_emit_upgrade_from_slot(
 	else
 	{
 		snprintf(out->refine_log, sizeof(out->refine_log),
-			"rt_refine: tag=%s variant=first_person provider=pistol_r42 v%u tier=%s source=%s node=%d match=1 batches=%u tris=%u->%u rigid_tris=%u skinned_tris=0 fallback=none",
+			"rt_refine: tag=%.64s variant=first_person provider=pistol_r42 v%u tier=%s source=%s node=%d match=1 batches=%u tris=%u->%u rigid_tris=%u skinned_tris=0 fallback=none",
 			sl->ha ? sl->ha->tag_path : "weapons/pistol/fp/fp",
 			sl->ha ? sl->ha->recipe_version : 42u,
 			(sl->quality == RT_RECIPE_QUALITY_COMPACT) ? "compact" : "near",
@@ -11673,14 +11826,23 @@ static void rtm_fp_log_fallback(
 	const char *reason,
 	struct rt_refine_upgrade *out)
 {
+	const char *prov = is_pistol ? "pistol_r42" : "sniper_r9";
+	const char *r = reason ? reason : "retail_mismatch";
+	int is_degraded = (strcmp(r, "deferred_waiting_nodes") != 0 &&
+	                   strcmp(r, "bullet_node_retail") != 0) ? 1 : 0;
+
 	if (!out) return;
+	out->expected_provider = prov;
+	out->actual_provider = "retail";
+	out->degraded = is_degraded;
+	out->degraded_reason = is_degraded ? r : NULL;
 	snprintf(out->refine_log, sizeof(out->refine_log),
-		"rt_refine: tag=%s variant=first_person provider=%s v%u tier=%s source=retail_stock node=%d match=0 batches=0 rigid_tris=0 skinned_tris=0 fallback=%s",
+		"rt_refine: tag=%.64s expected_provider=%s actual_provider=retail v%u tier=%s node=%d degraded=%d fallback=%.32s reason=%.32s",
 		ha ? ha->tag_path : (is_pistol ? "weapons/pistol/fp/fp" : "weapons/sniper rifle/fp/fp"),
-		is_pistol ? "pistol_r42" : "sniper_r9",
+		prov,
 		ha ? ha->recipe_version : (is_pistol ? 42u : 9u),
 		(quality == RT_RECIPE_QUALITY_COMPACT) ? "compact" : "near",
-		nd, reason ? reason : "retail_mismatch");
+		nd, is_degraded, r, r);
 }
 
 /* Native provider dispatch for authored FP weapons (RT_HANDOFF_RECIPE_PISTOL_R42 v42
@@ -11902,16 +12064,60 @@ static int rtm_build_recipe_internal(
 		!in->vertex_count || !in->triangle_count)
 		return 0;
 	const struct rt_refine_recipe_info *info = rt_mesh_refine_recipe_info(recipe_id);
-	if (!info || recipe_id == RT_RECIPE_CHIEF_R15)
+	int is_ghost_recipe = (recipe_id == (int)RT_HANDOFF_RECIPE_GHOST_R7);
+	int is_authored_fp_recipe = (recipe_id == (int)RT_HANDOFF_RECIPE_PISTOL_R42 ||
+		recipe_id == (int)RT_HANDOFF_RECIPE_SNIPER_R9);
+	if (recipe_id == RT_RECIPE_CHIEF_R15)
 		return 0;
+	if (!info && !is_ghost_recipe && !is_authored_fp_recipe)
+	{
+		if (ha && (ha->flags & RT_HANDOFF_ASSET_ROUTE_DEDICATED) != 0u)
+		{
+			memset(out, 0, sizeof(*out));
+			out->mesh_id = in->mesh_id;
+			out->recipe_id = recipe_id;
+			out->recipe_name = ha->asset_id[0] ? ha->asset_id : "dedicated";
+			out->expected_provider = out->recipe_name;
+			out->actual_provider = "retail";
+			out->degraded = 1;
+			out->degraded_reason = "missing_dedicated_dispatch";
+			out->node_index = in->has_mesh_meta ? in->node_index : -1;
+			snprintf(out->refine_log, sizeof(out->refine_log),
+				"rt_refine: tag=%.96s expected_provider=%.48s actual_provider=retail degraded=1 reason=missing_dedicated_dispatch node=%d",
+				ha->tag_path[0] ? ha->tag_path : "mesh", out->expected_provider, out->node_index);
+		}
+		return 0;
+	}
 
 	if (!ha && !rtm_recipe_is_generic(recipe_id))
-		ha = rt_mesh_refine_handoff_for_recipe(recipe_id);
+	{
+		if (is_ghost_recipe || is_authored_fp_recipe)
+			ha = rtm_handoff_find_by_recipe((uint32_t)recipe_id);
+		else
+			ha = rt_mesh_refine_handoff_for_recipe(recipe_id);
+	}
+	if (ha && (ha->flags & RT_HANDOFF_ASSET_ROUTE_DEDICATED) != 0u &&
+		!rt_mesh_refine_has_dedicated_dispatch(ha->recipe_kind, ha->recipe_version))
+	{
+		memset(out, 0, sizeof(*out));
+		out->mesh_id = in->mesh_id;
+		out->recipe_id = recipe_id;
+		out->recipe_name = ha->asset_id[0] ? ha->asset_id : "dedicated";
+		out->expected_provider = out->recipe_name;
+		out->actual_provider = "retail";
+		out->degraded = 1;
+		out->degraded_reason = "missing_dedicated_dispatch";
+		out->node_index = in->has_mesh_meta ? in->node_index : -1;
+		snprintf(out->refine_log, sizeof(out->refine_log),
+			"rt_refine: tag=%.96s expected_provider=%.48s actual_provider=retail degraded=1 reason=missing_dedicated_dispatch node=%d",
+			ha->tag_path[0] ? ha->tag_path : "mesh", out->expected_provider, out->node_index);
+		return 0;
+	}
 	const struct rt_handoff_lod_tier *ha_lod =
 		(ha && tier >= 0 && tier < (int)RT_HANDOFF_LOD_TIERS) ? &ha->lods[tier] : NULL;
 	uint32_t opaque_in = (in->opaque_count <= in->triangle_count) ? in->opaque_count : in->triangle_count;
 	int is_skinned = (in->skin_words != NULL && in->node_count > 0u && in->node_count <= 64u);
-	int requires_skinned = ha ? ((ha->flags & RT_HANDOFF_ASSET_REQUIRES_SKINNED) != 0u) : info->requires_skinned;
+	int requires_skinned = ha ? ((ha->flags & RT_HANDOFF_ASSET_REQUIRES_SKINNED) != 0u) : (info ? info->requires_skinned : 0);
 	if (requires_skinned && !is_skinned)
 		return 0;
 
@@ -11919,7 +12125,8 @@ static int rtm_build_recipe_internal(
 	rt_refine_mesh_init(&out->mesh);
 	out->mesh_id = in->mesh_id;
 	out->recipe_id = recipe_id;
-	out->recipe_name = (ha && ha->asset_id[0] && rtm_recipe_is_generic(recipe_id)) ? ha->asset_id : info->name;
+	out->recipe_name = (ha && ha->asset_id[0] && (rtm_recipe_is_generic(recipe_id) || is_ghost_recipe))
+		? ha->asset_id : (is_ghost_recipe ? "ghost_r7" : (info ? info->name : (ha ? ha->asset_id : "mesh")));
 	out->lod = tier;
 	out->node_index = in->has_mesh_meta ? in->node_index : -1;
 	out->skinned = is_skinned;
@@ -11969,9 +12176,17 @@ static int rtm_build_recipe_internal(
 			if (!rtm_build_authored_fp_weapon_node(ha, in, entries, entry_count, out))
 			{
 				char saved_log[sizeof(out->refine_log)];
+				const char *saved_exp = out->expected_provider;
+				const char *saved_act = out->actual_provider;
+				const char *saved_rsn = out->degraded_reason;
+				int saved_deg = out->degraded;
 				memcpy(saved_log, out->refine_log, sizeof(saved_log));
 				rt_refine_upgrade_free(out);
 				memcpy(out->refine_log, saved_log, sizeof(saved_log));
+				out->expected_provider = saved_exp;
+				out->actual_provider = saved_act;
+				out->degraded_reason = saved_rsn;
+				out->degraded = saved_deg;
 				return 0;
 			}
 			return 1;
@@ -11985,8 +12200,8 @@ static int rtm_build_recipe_internal(
 	int pilot_already_has_visor_glass = 0;
 	int used_ghost_r7_dedicated = 0;
 	int used_ghost_r7_fallback = 0;
+	const char *ghost_fallback_reason = NULL;
 	int used_rock_study = 0;
-	int is_ghost_asset = (ha && strcmp(ha->asset_id, "vehicle-ghost-r7") == 0);
 	const char *first_solid_shader = NULL;
 
 	/* Output Pass 0: opaque subparts -> record out->opaque_count
@@ -12131,9 +12346,36 @@ static int rtm_build_recipe_internal(
 					}
 				}
 			}
+			else if (is_ghost_recipe)
+			{
+				if (solid_surface && !rtm_shader_skip_generic_decl(sname))
+				{
+					double crease_cos = (ha_lod && ha_lod->crease_angle_deg > 0.0f)
+						? cos((double)ha_lod->crease_angle_deg * RT_REFINE_PI / 180.0) : -2.0;
+					uint32_t max_t = (ha_lod && ha_lod->pn_max_tris > 0u) ? ha_lod->pn_max_tris : 14000u;
+					const char *fail_reason = NULL;
+
+					if (tier <= 1 && rtm_ghost_r7_refine_subpart(&sp, sname, in, tier, &fail_reason))
+					{
+						used_ghost_r7_dedicated = 1;
+						ref_ok = 1;
+					}
+					else
+					{
+						if (tier <= 1 && fail_reason != NULL)
+						{
+							used_ghost_r7_fallback = 1;
+							if (!ghost_fallback_reason)
+								ghost_fallback_reason = fail_reason;
+						}
+						int pn_mode = ha_lod ? (int)ha_lod->pn_subdiv_mode : ((tier <= 0) ? 2 : ((tier == 1) ? 1 : 0));
+						ref_ok = rtm_subpart_pn_refine_ex(&sp, pn_mode, max_t, crease_cos);
+					}
+				}
+			}
 			else if (rtm_recipe_is_generic(recipe_id))
 			{
-				/* Declarative generic mesh operator driven directly by rt_handoff_manifest:
+				/* Intentionally generic mesh operator driven directly by rt_handoff_manifest:
 				 * skips transparent parts, damaged/decal/tread shaders, and alpha-tested foliage cards. */
 				int is_foliage_card = (ha && ha->category == RT_HANDOFF_CAT_SCENERY && !e->dst_opaque);
 				if (solid_surface && !is_foliage_card && !rtm_shader_skip_generic_decl(sname))
@@ -12145,18 +12387,8 @@ static int rtm_build_recipe_internal(
 						? (double)ha_lod->max_error_wu : 0.0;
 					if (recipe_id == RT_RECIPE_GENERIC_PN)
 					{
-						if (is_ghost_asset && rtm_ghost_r7_refine_subpart(&sp, sname, out->node_index, tier))
-						{
-							used_ghost_r7_dedicated = 1;
-							ref_ok = 1;
-						}
-						else
-						{
-							if (is_ghost_asset && tier <= 1)
-								used_ghost_r7_fallback = 1;
-							int pn_mode = ha_lod ? (int)ha_lod->pn_subdiv_mode : ((tier <= 0) ? 2 : ((tier == 1) ? 1 : 0));
-							ref_ok = rtm_subpart_pn_refine_ex(&sp, pn_mode, max_t, crease_cos);
-						}
+						int pn_mode = ha_lod ? (int)ha_lod->pn_subdiv_mode : ((tier <= 0) ? 2 : ((tier == 1) ? 1 : 0));
+						ref_ok = rtm_subpart_pn_refine_ex(&sp, pn_mode, max_t, crease_cos);
 					}
 					else if (recipe_id == RT_RECIPE_GENERIC_BEVEL)
 					{
@@ -12242,8 +12474,11 @@ static int rtm_build_recipe_internal(
 		static const char *const k_tier_names[4] = { "near", "mid", "crowd", "far" };
 		const char *tier_name = (tier >= 0 && tier < 4) ? k_tier_names[tier] : "unknown";
 		const char *log_tag = out->recipe_name ? out->recipe_name : "mesh";
-		const char *log_provider = out->recipe_name ? out->recipe_name : info->name;
+		const char *exp_provider = out->recipe_name ? out->recipe_name : (info ? info->name : "mesh");
+		const char *act_provider = exp_provider;
 		const char *log_source = "retail_procedural";
+		const char *deg_reason = NULL;
+		int is_degraded = 0;
 
 		if (ha && ha->tag_path[0])
 		{
@@ -12255,7 +12490,7 @@ static int rtm_build_recipe_internal(
 			else
 				log_tag = ha->tag_path;
 		}
-		else if (info->model_tag && info->model_tag[0])
+		else if (info && info->model_tag && info->model_tag[0])
 		{
 			log_tag = info->model_tag;
 		}
@@ -12264,38 +12499,71 @@ static int rtm_build_recipe_internal(
 			log_tag = first_solid_shader;
 		}
 
-		if (used_ghost_r7_dedicated)
+		if (used_ghost_r7_fallback)
 		{
-			log_provider = "scenery_ghost_r7";
+			exp_provider = "ghost_r7";
+			act_provider = "generic_pn";
+			log_source = "generic_pn_fallback";
+			is_degraded = 1;
+			deg_reason = ghost_fallback_reason ? ghost_fallback_reason : "ghost_refine_fallback";
+		}
+		else if (used_ghost_r7_dedicated)
+		{
+			exp_provider = "ghost_r7";
+			act_provider = "ghost_r7";
 			log_source = "retail_procedural";
 		}
-		else if (used_ghost_r7_fallback)
+		else if (is_ghost_recipe)
 		{
-			log_provider = "vehicle-ghost-r7";
-			log_source = "generic_pn_fallback";
+			exp_provider = "ghost_r7";
+			act_provider = (tier >= 2) ? "ghost_r7_crowd" : "ghost_r7";
+			log_source = (tier >= 2) ? "crowd_fp32_polish" : "retail_procedural";
 		}
 		else if (used_rock_study)
 		{
-			log_provider = "scenery_rock_study_beach";
+			exp_provider = "generic_relief";
+			act_provider = "scenery_rock_study_beach";
 			log_source = "retail_procedural_study";
 		}
 		else if (recipe_id == RT_RECIPE_GENERIC_RELIEF)
 		{
+			exp_provider = "generic_relief";
+			act_provider = "generic_relief";
 			log_source = "generic_relief";
 		}
 		else if (recipe_id == RT_RECIPE_GENERIC_BEVEL)
 		{
+			exp_provider = "generic_bevel";
+			act_provider = "generic_bevel";
 			log_source = "generic_bevel";
 		}
 		else if (recipe_id == RT_RECIPE_GENERIC_PN)
 		{
+			exp_provider = "generic_pn";
+			act_provider = "generic_pn";
 			log_source = "generic_pn";
 		}
 
-		snprintf(out->refine_log, sizeof(out->refine_log),
-			"rt_refine: tag=%s tier=%s provider=%s source=%s node=%d tris=%u->%u",
-			log_tag, tier_name, log_provider, log_source,
-			out->node_index, out->old_tris, out->new_tris);
+		out->expected_provider = exp_provider;
+		out->actual_provider = act_provider;
+		out->degraded = is_degraded;
+		out->degraded_reason = deg_reason;
+
+		if (is_degraded)
+		{
+			snprintf(out->refine_log, sizeof(out->refine_log),
+				"rt_refine: tag=%s tier=%s expected_provider=%s actual_provider=%s source=%s degraded=1 reason=%s node=%d tris=%u->%u",
+				log_tag, tier_name, exp_provider, act_provider, log_source,
+				deg_reason ? deg_reason : "unexpected_fallback",
+				out->node_index, out->old_tris, out->new_tris);
+		}
+		else
+		{
+			snprintf(out->refine_log, sizeof(out->refine_log),
+				"rt_refine: tag=%s tier=%s expected_provider=%s actual_provider=%s source=%s degraded=0 node=%d tris=%u->%u",
+				log_tag, tier_name, exp_provider, act_provider, log_source,
+				out->node_index, out->old_tris, out->new_tris);
+		}
 	}
 	return 1;
 }
@@ -12336,6 +12604,9 @@ struct rtm_pending_mesh
 	uint32_t                   model_tag_hash;
 	uint32_t                   whole_node_count;
 	int                        is_fp_model;
+	int                        has_node_from_bind;
+	float                      node_from_bind[12];
+	const char                *node_from_bind_invalid_reason;
 	float                     *positions;
 	uint32_t                  *indices;
 	uint16_t                  *tri_materials;
@@ -12423,6 +12694,10 @@ static int rtm_pending_enqueue(const struct rt_refine_skinned_input *in)
 	pm->model_tag_hash = in->model_tag_hash;
 	pm->whole_node_count = in->whole_node_count;
 	pm->is_fp_model = in->is_fp_model;
+	pm->has_node_from_bind = in->has_node_from_bind;
+	if (in->has_node_from_bind)
+		memcpy(pm->node_from_bind, in->node_from_bind, sizeof(pm->node_from_bind));
+	pm->node_from_bind_invalid_reason = in->node_from_bind_invalid_reason;
 
 	pm->positions = (float *)malloc((size_t)in->vertex_count * 3u * sizeof(float));
 	pm->indices = (uint32_t *)malloc((size_t)in->triangle_count * 3u * sizeof(uint32_t));
@@ -12655,6 +12930,10 @@ int rt_mesh_refine_flush_pending_ex(
 		rin.model_tag_hash = pm->model_tag_hash;
 		rin.whole_node_count = pm->whole_node_count;
 		rin.is_fp_model = pm->is_fp_model;
+		rin.has_node_from_bind = pm->has_node_from_bind;
+		if (pm->has_node_from_bind)
+			memcpy(rin.node_from_bind, pm->node_from_bind, sizeof(rin.node_from_bind));
+		rin.node_from_bind_invalid_reason = pm->node_from_bind_invalid_reason;
 
 		int rid = RT_RECIPE_NONE;
 		const struct rt_handoff_asset_record *ha = rt_mesh_refine_match_asset(&rin, &rid);

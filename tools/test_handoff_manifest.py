@@ -482,8 +482,48 @@ int main(int argc, char **argv)
 	if (!bi_sniper || bi_sniper->recipe_kind != RT_HANDOFF_RECIPE_SNIPER_R9 ||
 		bi_sniper->recipe_version != 9u ||
 		(bi_sniper->flags & RT_HANDOFF_ASSET_NO_GENERIC_BEVEL) == 0u ||
+		(bi_sniper->flags & RT_HANDOFF_ASSET_ROUTE_DEDICATED) == 0u ||
 		bi_sniper->atlas_gutter_px != 8u || bi_sniper->atlas_chart_count != 36u)
 		return fail("built-in Sniper R9 metadata mismatch");
+
+	/* Part 3 Proposal B: verify explicit dedicated vs generic routing across all built-in assets */
+	const struct rt_handoff_asset_record *bi_ghost = rt_handoff_find_by_tag("vehicles/ghost/ghost");
+	if (!bi_ghost || bi_ghost->recipe_kind != RT_HANDOFF_RECIPE_GHOST_R7 ||
+		bi_ghost->recipe_version != 7u ||
+		(bi_ghost->flags & RT_HANDOFF_ASSET_ROUTE_DEDICATED) == 0u ||
+		(bi_ghost->flags & RT_HANDOFF_ASSET_ROUTE_GENERIC) != 0u ||
+		bi_ghost->feature_essential_count < 3u)
+		return fail("built-in Ghost R7 dedicated routing mismatch");
+	if (!rt_handoff_has_provider(RT_HANDOFF_RECIPE_GHOST_R7, 7u) ||
+		rt_handoff_has_provider(RT_HANDOFF_RECIPE_GHOST_R7, 99u))
+		return fail("rt_handoff_has_provider Ghost R7 check failed");
+	for (uint32_t ai = 0u; ai < rt_handoff_asset_count(); ai++)
+	{
+		const struct rt_handoff_asset_record *a = rt_handoff_asset_at(ai);
+		int is_ded = (a->flags & RT_HANDOFF_ASSET_ROUTE_DEDICATED) != 0u;
+		int is_gen = (a->flags & RT_HANDOFF_ASSET_ROUTE_GENERIC) != 0u;
+		if (is_ded == is_gen)
+			return fail("built-in asset must set exactly one of ROUTE_DEDICATED or ROUTE_GENERIC");
+		if (is_ded)
+		{
+			if (a->recipe_kind == RT_HANDOFF_RECIPE_GENERIC_PN ||
+				a->recipe_kind == RT_HANDOFF_RECIPE_GENERIC_BEVEL ||
+				a->recipe_kind == RT_HANDOFF_RECIPE_GENERIC_RELIEF ||
+				a->recipe_kind == RT_HANDOFF_RECIPE_NONE)
+				return fail("ROUTE_DEDICATED asset cannot use generic/none recipe_kind");
+			if (!rt_handoff_has_provider(a->recipe_kind, a->recipe_version))
+				return fail("ROUTE_DEDICATED asset missing registered provider");
+			if (a->feature_essential_count == 0u)
+				return fail("ROUTE_DEDICATED asset missing required feature groups");
+		}
+		else
+		{
+			if (a->recipe_kind != RT_HANDOFF_RECIPE_GENERIC_PN &&
+				a->recipe_kind != RT_HANDOFF_RECIPE_GENERIC_BEVEL &&
+				a->recipe_kind != RT_HANDOFF_RECIPE_GENERIC_RELIEF)
+				return fail("ROUTE_GENERIC asset must use generic_pn/bevel/relief");
+		}
+	}
 
 	/* 2. Test BOTH registration orders of Campaign + Multiplayer Chief */
 	for (int order = 0; order < 2; order++)
@@ -870,6 +910,137 @@ def test_c11_runtime_harness_full_v2_and_v1_verification():
         assert "H1HM_V2_C11_HARNESS_OK" in run.stdout
 
 
+def test_reject_missing_dedicated_dispatch_and_missing_feature_groups() -> None:
+    """CI gate (Part 3 Proposal B): reject missing dedicated dispatch, misrouted generic,
+    and missing required feature groups; verify every built-in asset has explicit routing."""
+    bundle = ch.compile_bundle(ch.builtin_handoff_specs())
+    ded_count = 0
+    gen_count = 0
+    by_slug = {a.asset_id: a for a in bundle.assets}
+
+    assert "vehicle-ghost-r7" in by_slug
+    ghost = by_slug["vehicle-ghost-r7"]
+    assert ghost.recipe_kind == ch.RECIPE_KINDS["ghost_r7"] == 23
+    assert ghost.recipe_version == 7
+    assert (ghost.flags & ch.ASSET_ROUTE_DEDICATED) != 0
+    assert (ghost.flags & ch.ASSET_ROUTE_GENERIC) == 0
+    assert ghost.feature_essential_count >= 3
+
+    for a in bundle.assets:
+        is_ded = bool(a.flags & ch.ASSET_ROUTE_DEDICATED)
+        is_gen = bool(a.flags & ch.ASSET_ROUTE_GENERIC)
+        assert is_ded != is_gen, f"{a.asset_id}: must declare exactly one of dedicated or generic routing"
+        if is_ded:
+            ded_count += 1
+            assert a.recipe_kind in ch.REGISTERED_DEDICATED_PROVIDERS, f"{a.asset_id}: unregistered dedicated provider"
+            allowed = ch.REGISTERED_DEDICATED_PROVIDERS[a.recipe_kind]
+            if allowed is not None:
+                assert a.recipe_version in allowed, f"{a.asset_id}: bad version {a.recipe_version}"
+            assert a.feature_essential_count > 0, f"{a.asset_id}: missing required feature groups"
+        else:
+            gen_count += 1
+            assert a.recipe_kind in ch.GENERIC_RECIPE_KINDS, f"{a.asset_id}: generic route must use generic recipe_kind"
+
+    assert ded_count == 19 and gen_count == 10, f"expected 19 dedicated + 10 generic, got {ded_count}+{gen_count}"
+
+    # 1. Dedicated route pointing to generic_pn MUST be rejected
+    bad_generic_for_ded = {
+        "manifest": {
+            "slug": "bad-ghost-generic",
+            "asset": "vehicles/ghost/ghost",
+            "revision": "R7",
+            "category": "vehicle",
+            "recipe_kind": "generic_pn",
+            "routing": "dedicated",
+        },
+        "uv": {"atlas_px": [512, 512]},
+        "materials": {"zones": {}},
+        "geometry": {"essential": ["hull grooves"], "lods": {"near": {"enabled": True, "target_tris": 12000}}},
+    }
+    try:
+        ch.compile_handoff_dict(bad_generic_for_ded, source_name="bad_generic_for_ded")
+        raise AssertionError("expected failure when routing='dedicated' uses generic_pn")
+    except ch.HandoffValidationError:
+        pass
+
+    # 2. Dedicated route pointing to unregistered recipe_kind or wrong version MUST be rejected
+    bad_unreg = copy.deepcopy(bad_generic_for_ded)
+    bad_unreg["manifest"]["recipe_kind"] = 99
+    try:
+        ch.compile_handoff_dict(bad_unreg, source_name="bad_unreg")
+        raise AssertionError("expected failure for missing dedicated dispatch recipe_kind=99")
+    except ch.HandoffValidationError:
+        pass
+
+    bad_ver = copy.deepcopy(bad_generic_for_ded)
+    bad_ver["manifest"]["recipe_kind"] = "ghost_r7"
+    bad_ver["manifest"]["recipe_version"] = 99
+    try:
+        ch.compile_handoff_dict(bad_ver, source_name="bad_ver")
+        raise AssertionError("expected failure for missing dedicated dispatch version=99")
+    except ch.HandoffValidationError:
+        pass
+
+    # 3. Generic route pointing to dedicated recipe_kind MUST be rejected
+    bad_ded_for_gen = copy.deepcopy(bad_generic_for_ded)
+    bad_ded_for_gen["manifest"]["recipe_kind"] = "ghost_r7"
+    bad_ded_for_gen["manifest"]["routing"] = "generic"
+    try:
+        ch.compile_handoff_dict(bad_ded_for_gen, source_name="bad_ded_for_gen")
+        raise AssertionError("expected failure when routing='generic' uses ghost_r7")
+    except ch.HandoffValidationError:
+        pass
+
+    # 4. Dedicated route with empty geometry.essential MUST be rejected
+    bad_no_essential = {
+        "manifest": {
+            "slug": "bad-empty-essential",
+            "asset": "vehicles/ghost/ghost",
+            "revision": "R7",
+            "category": "vehicle",
+            "recipe_kind": "ghost_r7",
+            "recipe_version": 7,
+            "routing": "dedicated",
+        },
+        "uv": {"atlas_px": [512, 512]},
+        "materials": {"zones": {}},
+        "geometry": {"essential": [], "lods": {"near": {"enabled": True, "target_tris": 12000}}},
+    }
+    try:
+        ch.compile_handoff_dict(bad_no_essential, source_name="bad_no_essential")
+        raise AssertionError("expected failure when dedicated asset has empty geometry.essential")
+    except ch.HandoffValidationError:
+        pass
+
+    # 5. Sniper R9 dedicated manifest omitting required feature group (e.g. scope_shell) MUST be rejected
+    bad_sniper_fg = {
+        "manifest": {
+            "slug": "bad-sniper-missing-fg",
+            "asset": "weapons/sniper rifle/fp/fp",
+            "revision": "R9",
+            "variant": "first_person",
+            "category": "weapon",
+            "recipe_kind": "sniper_r9",
+            "recipe_version": 9,
+            "routing": "dedicated",
+            "required_features": ["side_window"],  # omits scope_shell, rear_faceplate, machined_wheel, joint_seals!
+            "quality_policy": "fixed_near",
+            "no_generic_bevel": True,
+        },
+        "uv": {"atlas_px": [2048, 2048]},
+        "materials": {"zones": {}},
+        "geometry": {
+            "essential": ["side window only"],
+            "tiers": {"near": {"triangles": 49897, "vertices": 31812}},
+        },
+    }
+    try:
+        ch.compile_handoff_dict(bad_sniper_fg, source_name="bad_sniper_fg")
+        raise AssertionError("expected failure when sniper_r9 omits required feature groups")
+    except ch.HandoffValidationError:
+        pass
+
+
 def main() -> int:
     tests = [
         test_builtin_inc_matches_emit_builtin_and_has_v2_assets,
@@ -878,6 +1049,7 @@ def main() -> int:
         test_sniper_r9_known_point_atlas_roundtrip,
         test_protected_face_crc_detects_different_selection_same_count,
         test_reject_missing_and_stale_atlas_and_unknown_version,
+        test_reject_missing_dedicated_dispatch_and_missing_feature_groups,
         test_cli_out_bin_and_dump_roundtrip,
         test_c11_runtime_harness_full_v2_and_v1_verification,
     ]

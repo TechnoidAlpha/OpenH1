@@ -111,7 +111,8 @@ enum
 	RT_HANDOFF_RECIPE_GENERIC_BEVEL      = 19u,
 	RT_HANDOFF_RECIPE_GENERIC_RELIEF     = 20u,
 	RT_HANDOFF_RECIPE_PISTOL_R42         = 21u, /* Revision 42 authored Pistol study provider */
-	RT_HANDOFF_RECIPE_SNIPER_R9          = 22u  /* Revision 9 authored Sniper study provider */
+	RT_HANDOFF_RECIPE_SNIPER_R9          = 22u, /* Revision 9 authored Sniper study provider */
+	RT_HANDOFF_RECIPE_GHOST_R7           = 23u  /* Revision 7 dedicated Ghost host provider */
 };
 
 /* Asset flags */
@@ -123,6 +124,8 @@ enum
 #define RT_HANDOFF_ASSET_RIGID_SPLIT_ALLOWED (1u << 5u)
 #define RT_HANDOFF_ASSET_MP_CHANGE_COLOR     (1u << 6u)
 #define RT_HANDOFF_ASSET_PROVIDER_LAYOUT     (1u << 7u)
+#define RT_HANDOFF_ASSET_ROUTE_DEDICATED     (1u << 8u) /* Manifest expects dedicated native host recipe */
+#define RT_HANDOFF_ASSET_ROUTE_GENERIC       (1u << 9u) /* Manifest intentionally routes to generic PN/bevel/relief */
 
 /* Integration gate flags (docs/asset-handoff-spec.md Section 1) */
 #define RT_HANDOFF_GATE_MATERIALS                (1u << 0u)

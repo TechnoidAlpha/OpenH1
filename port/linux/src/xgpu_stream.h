@@ -2594,10 +2594,31 @@ through it tinted by its transmission) */
 #define XGPU_WORLD_RT_VERTICES (1u << 20)
 #define XGPU_WORLD_RT_MATERIALS 4096u
 #define XGPU_WORLD_RT_TEXTURES 1024u
+#define XGPU_WORLD_RT_MESH_META_MAGIC              0x5732u
+#define XGPU_WORLD_RT_MESH_META_FLAG_FP            (1u << 16)
+#define XGPU_WORLD_RT_MESH_META_FLAG_RIGID_EXT     (1u << 17)
+#define XGPU_WORLD_RT_RIGID_EXT_MAGIC              0x52544E31u /* "RTN1" */
+#define XGPU_WORLD_RT_RIGID_EXT_VERSION            1u
+#define XGPU_WORLD_RT_RIGID_EXT_HAS_NODE_FROM_BIND (1u << 0)
 struct xgpu_world_rt_mesh
 {
 	uint32_t vertex_count, triangle_count, opaque_count, material_count;
 	uint32_t pad[4];
+};
+/* Optional versioned trailing extension appended after the materials of a
+non-skinned XGPU_WORLD_AO_MESH_INDEXED blob when header->pad[0] carries
+XGPU_WORLD_RT_MESH_META_MAGIC and header->pad[3] sets
+XGPU_WORLD_RT_MESH_META_FLAG_RIGID_EXT. Gated by both presence bit and
+exact byte_length so legacy recordings stay readable and missing data is
+strictly distinct from identity. node_from_bind is row-major FP32 3x4
+(translation in indices 3, 7, 11) in map world units. */
+struct xgpu_world_rt_rigid_ext
+{
+	uint32_t magic;
+	uint32_t version;
+	uint32_t byte_length;
+	uint32_t flags;
+	float node_from_bind[12];
 };
 /* a vertex's attributes (24 bytes): its texture coordinates (the base
 map's, unscaled), its normal and tangent (octahedral, two snorm16: x low),
@@ -2998,6 +3019,7 @@ XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_motion, 16 + 16 + 64 + 16 + 16);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_temporal_pass, sizeof(struct xgpu_motion_pass));
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_stream_world_ao_mesh, 32);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_mesh, 32);
+XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_rigid_ext, 64);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_vertex, 24);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_material, 64);
 XGPU_STREAM_ASSERT_SIZE(struct xgpu_world_rt_texture, 80);

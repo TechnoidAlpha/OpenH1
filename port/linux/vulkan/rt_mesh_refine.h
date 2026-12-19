@@ -403,6 +403,13 @@ struct rt_refine_skinned_input
 	uint32_t        model_tag_hash;  /* Folded lowercase '/' FNV-1a 32-bit hash of mode tag */
 	uint32_t        whole_node_count;/* Whole-model node count */
 	int             is_fp_model;     /* 1 if FP model tag (e.g. weapons/pistol/fp/fp, cyborg/fp/fp) */
+	/* Part 3 Proposal A: optional exact retail node_from_bind 3x4 row-major
+	 * matrix (translation in indices 3, 7, 11; map world units) forwarded from
+	 * world_rt.c inverses[node_index]. Missing data (has_node_from_bind == 0)
+	 * is strictly distinct from identity. */
+	int             has_node_from_bind;
+	float           node_from_bind[12];
+	const char     *node_from_bind_invalid_reason;
 };
 
 struct rt_refine_upgrade
@@ -410,6 +417,10 @@ struct rt_refine_upgrade
 	uint32_t              mesh_id;
 	int                   recipe_id;
 	const char           *recipe_name;
+	const char           *expected_provider;
+	const char           *actual_provider;
+	const char           *degraded_reason;
+	int                   degraded;
 	int                   lod;
 	int                   node_index;
 	int                   skinned;
@@ -428,6 +439,19 @@ void rt_refine_upgrade_free(struct rt_refine_upgrade *u);
 
 /* Compute folded lowercase '/' FNV-1a 32-bit tag hash (matches world_rt.c). */
 uint32_t rt_mesh_refine_tag_hash(const char *tag_path);
+
+/* Validate a finite, invertible rigid 3x4 row-major node_from_bind matrix
+ * (bind space -> node-local space, translation in indices 3, 7, 11).
+ * Returns 1 if valid, else 0 and writes an explicit reason to *out_reason. */
+int rt_mesh_refine_validate_node_from_bind(
+	const float node_from_bind[12],
+	const char **out_reason);
+
+/* Return 1 if (recipe_kind, recipe_version) has a dedicated native host
+ * dispatch in rt_mesh_refine.c (excluding generic PN/bevel/relief), else 0. */
+int rt_mesh_refine_has_dedicated_dispatch(
+	uint32_t recipe_kind,
+	uint32_t recipe_version);
 
 /* Clear all per-map cached retail snapshots and pending LOD slots.
  * Call from xgpu_vulkan_rt.c:rt_meshes_release(). */

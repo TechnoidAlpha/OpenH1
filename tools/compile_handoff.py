@@ -152,6 +152,8 @@ RECIPE_KINDS = {
     "generic_relief": 20,
     "pistol_r42": 21,
     "sniper_r9": 22,
+    "ghost_r7": 23,
+    "ghost": 23,
 }
 RECIPE_TO_STR = {
     0: "none",
@@ -177,6 +179,46 @@ RECIPE_TO_STR = {
     20: "generic_relief",
     21: "pistol_r42",
     22: "sniper_r9",
+    23: "ghost_r7",
+}
+
+GENERIC_RECIPE_KINDS = frozenset({
+    RECIPE_KINDS["generic_pn"],
+    RECIPE_KINDS["generic_bevel"],
+    RECIPE_KINDS["generic_relief"],
+})
+
+# Dedicated native host dispatch table (must stay in sync with
+# rt_handoff_has_provider() and rt_mesh_refine_has_dedicated_dispatch()).
+# Values are allowed recipe_version sets, or None for unversioned dedicated recipes.
+REGISTERED_DEDICATED_PROVIDERS: Dict[int, Optional[frozenset]] = {
+    1: frozenset({0, 15}),   # chief_r15
+    2: None,                 # marine_armored
+    3: None,                 # marine_field
+    4: None,                 # crewman
+    5: None,                 # pilot_r4
+    6: None,                 # jackal_r4
+    7: None,                 # warthog_r8
+    8: None,                 # pelican_r6
+    9: None,                 # fp_sniper_legacy
+    10: None,                # fp_plasma_rifle
+    11: None,                # fp_plasma_pistol
+    12: None,                # fp_needler
+    13: None,                # fp_assault_rifle
+    14: None,                # fp_pistol_legacy
+    15: None,                # fp_shotgun
+    16: None,                # fp_rocket_launcher
+    17: None,                # fp_cyborg_hands
+    21: frozenset({42}),     # pistol_r42
+    22: frozenset({9}),      # sniper_r9
+    23: frozenset({0, 7}),   # ghost_r7
+}
+
+# Required feature groups enforced when manifest.required_features is declared
+# (or for versioned authored dedicated providers that must never silently omit pieces).
+REQUIRED_FEATURE_GROUPS_BY_RECIPE: Dict[int, Tuple[str, ...]] = {
+    22: ("scope_shell", "rear_faceplate", "machined_wheel", "joint_seals", "side_window"),
+    23: ("hull_grooves", "cockpit_saddle", "drive_hub"),
 }
 
 ASSET_CAMPAIGN_ONLY = 1 << 0
@@ -187,6 +229,8 @@ ASSET_NO_GENERIC_BEVEL = 1 << 4
 ASSET_RIGID_SPLIT_ALLOWED = 1 << 5
 ASSET_MP_CHANGE_COLOR = 1 << 6
 ASSET_PROVIDER_LAYOUT = 1 << 7
+ASSET_ROUTE_DEDICATED = 1 << 8
+ASSET_ROUTE_GENERIC = 1 << 9
 
 ATLAS_COORD_NONE = 0
 ATLAS_COORD_MIN_MAX_P = 1
@@ -1083,6 +1127,8 @@ def _infer_recipe_kind(asset_id: str, tag_path: str, revision: str = "") -> int:
         return RECIPE_KINDS["fp_shotgun"]
     if "rocket launcher" in s or "rocket_launcher" in s or "rocket-launcher" in s:
         return RECIPE_KINDS["fp_rocket_launcher"]
+    if "ghost-r7" in s or "ghost_r7" in s or ("vehicles/ghost/" in s and rev == "r7"):
+        return RECIPE_KINDS["ghost_r7"]
     return 0
 
 
@@ -1096,6 +1142,8 @@ def _infer_recipe_version(revision: str, recipe_kind: int) -> int:
         return 9
     if recipe_kind == RECIPE_KINDS["chief_r15"]:
         return 15
+    if recipe_kind == RECIPE_KINDS["ghost_r7"]:
+        return 7
     return 0
 
 
@@ -1388,6 +1436,58 @@ def compile_handoff_dict(
             asset_flags |= ASSET_PROVIDER_LAYOUT
     elif raw_prov_layout is not None:
         errors.append(f"{source_name}: manifest.provider_layout must be boolean")
+
+    # Explicit dedicated vs intentionally generic routing declaration (Part 3 Proposal B)
+    raw_routing = manifest.get("routing")
+    if raw_routing is not None:
+        if not isinstance(raw_routing, str) or raw_routing.strip().lower() not in ("dedicated", "generic"):
+            errors.append(f"{source_name}: manifest.routing must be 'dedicated' or 'generic', got {raw_routing!r}")
+        else:
+            routing_mode = raw_routing.strip().lower()
+            if routing_mode == "dedicated":
+                asset_flags |= ASSET_ROUTE_DEDICATED
+                if recipe_kind in GENERIC_RECIPE_KINDS or recipe_kind == 0:
+                    errors.append(
+                        f"{source_name}: manifest.routing='dedicated' cannot use generic/none recipe_kind={recipe_kind}"
+                    )
+                elif recipe_kind not in REGISTERED_DEDICATED_PROVIDERS:
+                    errors.append(
+                        f"{source_name}: manifest.routing='dedicated' has missing dedicated dispatch for recipe_kind={recipe_kind}"
+                    )
+                else:
+                    allowed_vers = REGISTERED_DEDICATED_PROVIDERS[recipe_kind]
+                    if allowed_vers is not None and recipe_version not in allowed_vers:
+                        errors.append(
+                            f"{source_name}: manifest.routing='dedicated' recipe_kind={recipe_kind} "
+                            f"recipe_version={recipe_version} has no registered dedicated dispatch "
+                            f"(allowed: {sorted(allowed_vers)})"
+                        )
+            else:
+                asset_flags |= ASSET_ROUTE_GENERIC
+                if recipe_kind not in GENERIC_RECIPE_KINDS:
+                    errors.append(
+                        f"{source_name}: manifest.routing='generic' requires generic_pn/generic_bevel/generic_relief, "
+                        f"got recipe_kind={recipe_kind}"
+                    )
+    else:
+        if recipe_kind in GENERIC_RECIPE_KINDS:
+            asset_flags |= ASSET_ROUTE_GENERIC
+        elif recipe_kind != 0:
+            asset_flags |= ASSET_ROUTE_DEDICATED
+
+    raw_req_features = manifest.get("required_features")
+    if raw_req_features is not None:
+        if not isinstance(raw_req_features, list) or not raw_req_features or not all(
+            isinstance(f, str) and f.strip() for f in raw_req_features
+        ):
+            errors.append(f"{source_name}: manifest.required_features must be a non-empty list of non-empty strings")
+        elif recipe_kind in REQUIRED_FEATURE_GROUPS_BY_RECIPE:
+            declared = {f.strip().lower() for f in raw_req_features}
+            missing_fg = [g for g in REQUIRED_FEATURE_GROUPS_BY_RECIPE[recipe_kind] if g not in declared]
+            if missing_fg:
+                errors.append(
+                    f"{source_name}: missing required feature group(s) for recipe_kind={recipe_kind}: {missing_fg}"
+                )
 
     # Model variant (paired with folded tag_path as the registry key)
     raw_variant = manifest.get("variant")
@@ -3116,6 +3216,12 @@ def compile_handoff_dict(
                     )
                 )
 
+    if (asset_flags & ASSET_ROUTE_DEDICATED) != 0 and essential_cnt == 0:
+        if raw_routing is not None or (isinstance(geo_sec, dict) and "essential" in geo_sec):
+            errors.append(
+                f"{source_name}: dedicated asset must declare at least one required feature group in geometry.essential"
+            )
+
     if errors:
         raise HandoffValidationError(errors)
 
@@ -3364,6 +3470,8 @@ def _fmt_asset_flags(flags: int) -> str:
         (ASSET_RIGID_SPLIT_ALLOWED, "RIGID_SPLIT_ALLOWED"),
         (ASSET_MP_CHANGE_COLOR, "MP_CHANGE_COLOR"),
         (ASSET_PROVIDER_LAYOUT, "PROVIDER_LAYOUT"),
+        (ASSET_ROUTE_DEDICATED, "ROUTE_DEDICATED"),
+        (ASSET_ROUTE_GENERIC, "ROUTE_GENERIC"),
     ):
         if flags & bit:
             names.append(name)
@@ -3819,6 +3927,9 @@ def _load_study_builtin(
             man["category"] = "weapon"
             man["recipe_kind"] = recipe_kind
             man["recipe_version"] = recipe_version
+            man["routing"] = "dedicated"
+            if recipe_kind == "sniper_r9":
+                man["required_features"] = ["scope_shell", "rear_faceplate", "machined_wheel", "joint_seals", "side_window"]
             man["no_generic_bevel"] = True
             man["rigid_split_allowed"] = True
             man["env_toggle"] = env_toggle
@@ -3908,6 +4019,7 @@ def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
             "category": "weapon",
             "recipe_kind": "pistol_r42",
             "recipe_version": 42,
+            "routing": "dedicated",
             "quality_policy": "fixed_near",
             "no_generic_bevel": True,
             "rigid_split_allowed": True,
@@ -3937,6 +4049,8 @@ def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
             "category": "weapon",
             "recipe_kind": "sniper_r9",
             "recipe_version": 9,
+            "routing": "dedicated",
+            "required_features": ["scope_shell", "rear_faceplate", "machined_wheel", "joint_seals", "side_window"],
             "quality_policy": "fixed_near",
             "no_generic_bevel": True,
             "rigid_split_allowed": True,
@@ -3985,6 +4099,7 @@ def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
                 "category": "actor",
                 "recipe_kind": "chief_r15",
                 "recipe_version": 15,
+                "routing": "dedicated",
                 "quality_policy": "distance_tiered",
                 "campaign_only": True,
                 "requires_skinned": True,
@@ -4069,6 +4184,7 @@ def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
                 "category": "actor",
                 "recipe_kind": "chief_r15",
                 "recipe_version": 15,
+                "routing": "dedicated",
                 "quality_policy": "distance_tiered",
                 "campaign_only": False,
                 "requires_skinned": True,
@@ -4152,6 +4268,7 @@ def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
                 "revision": "R6",
                 "category": "actor",
                 "recipe_kind": "marine_armored",
+                "routing": "dedicated",
                 "campaign_only": False,
                 "requires_skinned": True,
                 "scenery_family": 23,
@@ -4193,6 +4310,7 @@ def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
                 "revision": "R6",
                 "category": "actor",
                 "recipe_kind": "marine_field",
+                "routing": "dedicated",
                 "campaign_only": False,
                 "requires_skinned": True,
                 "scenery_family": 23,
@@ -4233,6 +4351,7 @@ def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
                 "revision": "R4",
                 "category": "actor",
                 "recipe_kind": "crewman",
+                "routing": "dedicated",
                 "campaign_only": False,
                 "requires_skinned": True,
                 "fallback_crowd": True,
@@ -4274,6 +4393,7 @@ def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
                 "revision": "R4",
                 "category": "actor",
                 "recipe_kind": "pilot_r4",
+                "routing": "dedicated",
                 "campaign_only": False,
                 "requires_skinned": True,
                 "fallback_crowd": True,
@@ -4355,6 +4475,7 @@ def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
                 "revision": "R4",
                 "category": "actor",
                 "recipe_kind": "jackal_r4",
+                "routing": "dedicated",
                 "campaign_only": False,
                 "requires_skinned": True,
                 "scenery_family": 14,
@@ -4382,6 +4503,7 @@ def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
                 "revision": "R8",
                 "category": "vehicle",
                 "recipe_kind": "warthog_r8",
+                "routing": "dedicated",
                 "campaign_only": False,
                 "requires_skinned": True,
                 "fallback_crowd": True,
@@ -4411,6 +4533,7 @@ def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
                 "revision": "R6",
                 "category": "vehicle",
                 "recipe_kind": "pelican_r6",
+                "routing": "dedicated",
                 "campaign_only": False,
                 "requires_skinned": False,
                 "fallback_crowd": True,
@@ -4444,6 +4567,7 @@ def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
                 "revision": "R1",
                 "category": "weapon",
                 "recipe_kind": "fp_plasma_rifle",
+                "routing": "dedicated",
                 "campaign_only": False,
                 "requires_skinned": False,
                 "fallback_crowd": True,
@@ -4471,6 +4595,7 @@ def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
                 "revision": "R1",
                 "category": "weapon",
                 "recipe_kind": "fp_plasma_pistol",
+                "routing": "dedicated",
                 "campaign_only": False,
                 "requires_skinned": False,
                 "fallback_crowd": True,
@@ -4498,6 +4623,7 @@ def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
                 "revision": "R1",
                 "category": "weapon",
                 "recipe_kind": "fp_needler",
+                "routing": "dedicated",
                 "campaign_only": False,
                 "requires_skinned": False,
                 "fallback_crowd": True,
@@ -4525,6 +4651,7 @@ def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
                 "revision": "R1",
                 "category": "weapon",
                 "recipe_kind": "fp_assault_rifle",
+                "routing": "dedicated",
                 "campaign_only": False,
                 "requires_skinned": False,
                 "fallback_crowd": True,
@@ -4553,6 +4680,7 @@ def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
                 "revision": "R5",
                 "category": "weapon",
                 "recipe_kind": "fp_shotgun",
+                "routing": "dedicated",
                 "campaign_only": False,
                 "requires_skinned": False,
                 "fallback_crowd": True,
@@ -4580,6 +4708,7 @@ def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
                 "revision": "R5",
                 "category": "weapon",
                 "recipe_kind": "fp_rocket_launcher",
+                "routing": "dedicated",
                 "campaign_only": False,
                 "requires_skinned": False,
                 "fallback_crowd": True,
@@ -4607,6 +4736,7 @@ def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
                 "revision": "R1",
                 "category": "actor",
                 "recipe_kind": "fp_cyborg_hands",
+                "routing": "dedicated",
                 "campaign_only": False,
                 "requires_skinned": True,
                 "fallback_crowd": True,
@@ -4627,14 +4757,17 @@ def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
             },
             "dynamic_emitters": [],
         }),
-        # ---------- Wave 22A: Declarative Generic Mesh Operators (Retiring remaining model_tessellate.c) ----------
+        # ---------- Dedicated Vehicle Provider (Part 3 Proposal B: Ghost R7) ----------
         ("builtin:vehicle-ghost-r7", {
             "manifest": {
                 "slug": "vehicle-ghost-r7",
                 "asset": "vehicles/ghost/ghost",
                 "revision": "R7",
                 "category": "vehicle",
-                "recipe_kind": "generic_pn",
+                "recipe_kind": "ghost_r7",
+                "recipe_version": 7,
+                "routing": "dedicated",
+                "required_features": ["hull_grooves", "cockpit_saddle", "drive_hub"],
                 "campaign_only": False,
                 "requires_skinned": False,
                 "fallback_crowd": True,
@@ -4645,7 +4778,11 @@ def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
             "uv": {"atlas_px": [512, 512]},
             "materials": {"zones": {}},
             "geometry": {
-                "essential": ["crease-preserving FP32 PN subdivision on Type-32 RAV Ghost chassis and side hubs"],
+                "essential": [
+                    "R3 folded-contour hull grooves on Type-32 RAV Ghost chassis",
+                    "R6 sculpted cockpit saddle",
+                    "R7 machined circular drive hub in bind space via forwarded node_from_bind",
+                ],
                 "lods": {
                     "near": {"enabled": True, "target_tris": 12000, "stock_min_tris": 1200, "pn_subdiv_mode": 2, "pn_max_tris": 14000, "crease_angle_deg": 42.0},
                     "mid": {"enabled": True, "target_tris": 6000, "stock_min_tris": 400, "pn_subdiv_mode": 1, "pn_max_tris": 8000, "crease_angle_deg": 42.0},
@@ -4655,6 +4792,7 @@ def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
             },
             "dynamic_emitters": [],
         }),
+        # ---------- Wave 22A: Intentionally Generic Mesh Operators ----------
         ("builtin:vehicle-banshee-r3", {
             "manifest": {
                 "slug": "vehicle-banshee-r3",
@@ -4662,6 +4800,7 @@ def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
                 "revision": "R3",
                 "category": "vehicle",
                 "recipe_kind": "generic_pn",
+                "routing": "generic",
                 "campaign_only": False,
                 "requires_skinned": False,
                 "fallback_crowd": True,
@@ -4689,6 +4828,7 @@ def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
                 "revision": "R4",
                 "category": "vehicle",
                 "recipe_kind": "generic_pn",
+                "routing": "generic",
                 "campaign_only": False,
                 "requires_skinned": False,
                 "fallback_crowd": True,
@@ -4716,6 +4856,7 @@ def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
                 "revision": "R5",
                 "category": "vehicle",
                 "recipe_kind": "generic_pn",
+                "routing": "generic",
                 "campaign_only": False,
                 "requires_skinned": False,
                 "fallback_crowd": True,
@@ -4744,6 +4885,7 @@ def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
                 "revision": "R4",
                 "category": "vehicle",
                 "recipe_kind": "generic_bevel",
+                "routing": "generic",
                 "campaign_only": False,
                 "requires_skinned": False,
                 "fallback_crowd": True,
@@ -4771,6 +4913,7 @@ def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
                 "revision": "R1",
                 "category": "vehicle",
                 "recipe_kind": "generic_pn",
+                "routing": "generic",
                 "campaign_only": False,
                 "requires_skinned": False,
                 "fallback_crowd": True,
@@ -4798,6 +4941,7 @@ def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
                 "revision": "R1",
                 "category": "scenery",
                 "recipe_kind": "generic_relief",
+                "routing": "generic",
                 "campaign_only": False,
                 "requires_skinned": False,
                 "fallback_crowd": True,
@@ -4825,6 +4969,7 @@ def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
                 "revision": "R1",
                 "category": "scenery",
                 "recipe_kind": "generic_pn",
+                "routing": "generic",
                 "campaign_only": False,
                 "requires_skinned": False,
                 "fallback_crowd": True,
@@ -4853,6 +4998,7 @@ def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
                 "revision": "R3",
                 "category": "scenery",
                 "recipe_kind": "generic_bevel",
+                "routing": "generic",
                 "campaign_only": False,
                 "requires_skinned": False,
                 "fallback_crowd": True,
@@ -4881,6 +5027,7 @@ def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
                 "revision": "R3",
                 "category": "scenery",
                 "recipe_kind": "generic_bevel",
+                "routing": "generic",
                 "campaign_only": False,
                 "requires_skinned": False,
                 "fallback_crowd": True,
@@ -4908,6 +5055,7 @@ def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
                 "revision": "R2",
                 "category": "weapon",
                 "recipe_kind": "generic_pn",
+                "routing": "generic",
                 "campaign_only": False,
                 "requires_skinned": False,
                 "fallback_crowd": True,

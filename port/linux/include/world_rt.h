@@ -243,11 +243,30 @@ struct world_rt_source_mesh
 /* a mesh as drawn as the renderer takes it (halo_world_rt_mesh; as
 xgpu_stream.h's struct xgpu_world_rt_mesh, _vertex, _material, laid out
 alike): the header, then the positions, corners, vertices, triangles'
-materials (two bytes each, padded to four) and the materials named first */
+materials (two bytes each, padded to four) and the materials named first;
+for rigid per-node model uploads whose header->pad[3] sets
+WORLD_RT_MESH_META_FLAG_RIGID_EXT, a versioned struct world_rt_rigid_ext
+follows immediately after the materials */
+#define WORLD_RT_MESH_META_MAGIC              0x5732u
+#define WORLD_RT_MESH_META_FLAG_FP            (1u << 16)
+#define WORLD_RT_MESH_META_FLAG_RIGID_EXT     (1u << 17)
+
+#define WORLD_RT_RIGID_EXT_MAGIC              0x52544E31u /* "RTN1" */
+#define WORLD_RT_RIGID_EXT_VERSION            1u
+#define WORLD_RT_RIGID_EXT_HAS_NODE_FROM_BIND (1u << 0)
+
 struct world_rt_mesh_header
 {
 	unsigned int vertex_count, triangle_count, opaque_count, material_count;
 	unsigned int pad[4];
+};
+struct world_rt_rigid_ext
+{
+	unsigned int magic;
+	unsigned int version;
+	unsigned int byte_length;
+	unsigned int flags;
+	float node_from_bind[12];
 };
 struct world_rt_vertex
 {
