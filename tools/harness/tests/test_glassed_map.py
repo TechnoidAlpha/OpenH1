@@ -1,7 +1,8 @@
 """Glassed's map screen (port/linux/game/glassed_map.c, glassed_map_screen.c): the world's places on the map and in the
 picture from above, the contour lines' heights as the texture's own rows are made, the glassed ground's red, the rings, the
 screen's layout in each view, and the scoreboard's control through game_engine.c's own frame: the map while it is held in a
-Glassed game, the scores in every other."""
+Glassed game, the scores in every other; and that the game still asks each of its parts. How the island is made is
+test_glassed_map_making.py's, what the screen says test_glassed_map_words.py's."""
 
 import re
 import sys
@@ -50,10 +51,9 @@ NEGATIVE_CONTROLS = {
     # the red ahead of the fire
     "wash-outside": (("glassed = glassed_map.wash_reach - sqrtf(", "glassed = -glassed_map.wash_reach + sqrtf("), "wash", "not red"),
     # the red made once and never again
-    "wash-once": (("if (glassed_map.wash_made && now - glassed_map.wash_at < GLASSED_MAP_WASH_EVERY)",
-                   "if (glassed_map.wash_made)"), "wash", "not made again after a second"),
+    "wash-once": ((" && now - glassed_map.wash_at < GLASSED_MAP_WASH_EVERY)", ")"), "wash", "not made again after a second"),
     # the red made every frame
-    "wash-always": (("if (glassed_map.wash_made && now - glassed_map.wash_at < GLASSED_MAP_WASH_EVERY)", "if (0)"), "wash",
+    "wash-always": ((" && now - glassed_map.wash_at < GLASSED_MAP_WASH_EVERY)", " && 0)"), "wash",
                     "made again within the second"),
     # the red all made in one frame
     "wash-hitch": (("#define GLASSED_MAP_WASH_ROWS 36", "#define GLASSED_MAP_WASH_ROWS 1000"), "wash",
@@ -112,6 +112,7 @@ NEGATIVE_CONTROLS = {
 
 MAP = "port/linux/game/glassed_map.c"
 SCREEN = "port/linux/game/glassed_map_screen.c"
+RENDER = "source/render/render.c"
 
 
 def defines(source):
@@ -138,13 +139,13 @@ def generated(fault=None):
         definition(screen, "static real const glassed_map_name_moves[][2] ="),
         enum_with(island, "_glassed_map_off,"), enum_with(island, "_glassed_map_shade_lines,"),
         definition(island, "static struct\n{\n\tshort stage;", "} glassed_map;"),
-        definition(screen, "static struct\n{\n\tunsigned long frames;", "} glassed_map_held[MAXIMUM_LOCAL_PLAYERS];")])),
+        definition(screen, "static struct\n{\n\tlong frame_index;\n\treal alpha;", "} glassed_map_held[MAXIMUM_LOCAL_PLAYERS];")])),
         ("generated.inc", "\n\n".join([
             function(read("port/linux/game/glassed_screen.c"), "glassed_screen_map_point"),
             *(function(island, name) for name in (
                 "glassed_map_box_make", "glassed_map_place", "glassed_map_picture_place", "glassed_map_contour",
                 "glassed_map_spline", "glassed_map_grey", "glassed_map_picture_grey", "glassed_map_static",
-                "glassed_map_shade_lines_row", "glassed_map_wash")),
+                "glassed_map_shade_lines_row", "glassed_map_land_known", "glassed_map_land_at", "glassed_map_wash")),
             *(function(screen, name) for name in (
                 "glassed_map_shown", "glassed_map_fire_metres", "glassed_map_layout_make", "glassed_map_world_point", "glassed_map_model_point",
                 "glassed_map_keep", "glassed_map_gap_add", "glassed_map_label_add", "glassed_map_name_room",
@@ -181,11 +182,9 @@ def test_negative_control(control):
 CALLS = {
     "the module starts with the match": ("port/linux/game/royale.c", None, "\tglassed_map_start();\n"),
     "and stops with it": ("port/linux/game/royale.c", None, "\tglassed_map_reset();\n"),
-    "the ground is sampled": (MAP, "glassed_map_view_begin", "glassed_map_ground_rows();"),
-    "the texture is made": (MAP, "glassed_map_view_begin", "glassed_map_shade_step();"),
     "each row has its lines": (MAP, "glassed_map_shade_step", "glassed_map_shade_lines_row(glassed_map.shade_row);"),
     "the picture is sampled where the world is": (MAP, "glassed_map_picture_grey", "glassed_map_picture_place("),
-    "the camera is the map's box": (MAP, "glassed_map_start", "glassed_map_camera();"),
+    "the camera is the map's box": (MAP, "glassed_map_step", "glassed_map_camera();"),
     "the markers are placed by the rule": (SCREEN, "glassed_map_screen", "glassed_map_model_point(view, model->markers[index].u"),
     "the markers are kept on the map": (SCREEN, "glassed_map_screen",
                                         "glassed_map_keep(view, &marker_x[index], &marker_y[index]);"),
@@ -202,11 +201,23 @@ CALLS = {
     "the next surge is drawn": (SCREEN, "glassed_map_screen",
                                 "glassed_map_ring(view, ring_x, ring_y, model->target_radius * layout->units_per_world, TRUE,"),
     "the HUD's own words give way to it": ("port/linux/game/royale_hud.c", "royale_hud_draw",
-                                           "if (royale_glassed() && game_engine_scoreboard_alpha(local_player_index) >= 0.5f)"),
-    "the picture is drawn before a view": ("source/render/render.c", "render_frame",
-                                           "glassed_map_view_begin(window->local_player_index, &map_window.render_camera)"),
-    "its fog is cleared": ("source/render/render.c", "render_player_frame", "if (glassed_map_drawing())"),
-    "the fire is left out of it": ("port/linux/game/royale_beam.c", "royale_beam_render", "glassed_map_drawing()"),
+                                           "if (glassed_map_up(local_player_index))"),
+    "what holding action would do is the HUD's": ("port/linux/game/royale_hud.c", "royale_hud_draw_state",
+                                                  "if (royale_hud_action_words(player_index, text, (short)NUMBEROF(text), "
+                                                  "&progress))"),
+    "the picture is drawn before a view": (RENDER, "render_frame", "render_glassed_map(window);"),
+    "the VR mode's frames make it too": (RENDER, "render_frame", "glassed_map_frame_without_views();"),
+    "what moves is left out of it": ("source/render/render_objects.c", "find_rendered_objects",
+                                     "&& !glassed_map_hides_object(object_index))"),
+    "the lights of it are": ("source/objects/object_lights.c", "lights_preprocess_scene",
+                             "if (glassed_map_drawing())\n\t\tlights_globals.scene_point_light_count = 0;"),
+    "the bodies on their way out are": ("port/linux/game/render_interpolation.c", "render_interpolation_ghosts_draw",
+                                        "|| glassed_map_drawing())\n\t\treturn;"),
+    "a texture still to come is told of": ("source/cache/xbox_texture_cache.c", "_texture_cache_bitmap_get_hardware_format",
+                                           "\tif (!hardware_format && load)\n\t\tglassed_map_texture_missing();\n\n"),
+    "and the classic maps' is": ("source/cache/xbox_texture_cache.c", "_texture_cache_bitmap_get_hardware_format",
+                                 "\t\tif (!hardware_format && load)\n\t\t\tglassed_map_texture_missing();"),
+    "its fog is cleared": (RENDER, "render_player_frame", "if (glassed_map_drawing())"),
     "nothing of the game moves for it": ("port/linux/game/spartan_link.c", "spartan_link_drawing", "glassed_map_drawing()"),
 }
 
@@ -222,3 +233,17 @@ def test_the_game_asks_the_rules(what):
     assert called(text, call), f"{what}: {path} no longer has {call!r} once in {inside or 'it'}"
     # (and the test sees it gone)
     assert not called(text.replace(call, "", 1), call)
+
+
+# what is drawn of the players, their shots and the fire, none of it in the picture: the one block of render_window that the
+# picture's drawing passes over holds each
+EFFECTS = ["game_engine_post_rasterize_objects();", "weather_particle_systems_render();", "render_particles();",
+           " particle_systems_render();", "render_contrails_normal();", "royale_beam_render();", "royale_fx_render();"]
+
+
+@pytest.mark.parametrize("effect", EFFECTS)
+def test_the_picture_has_no_effects(effect):
+    window = function(read(RENDER), "render_window")
+    start = window.index("if (!glassed_map_drawing())\n\t\t{\n")
+    block = window[start:window.index("\n\t\t}\n", start)]
+    assert window.count(effect) == block.count(effect) == 1, f"{effect} drawn in the map's picture"

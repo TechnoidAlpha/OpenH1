@@ -24,14 +24,14 @@ game, the scores in every other. test_glassed_map.py takes the code
 
 typedef unsigned int pixel32;
 typedef struct { short x0, y0, x1, y1; } rectangle2d;
-struct bitmap_data { short width; short height; void *base_address; };
+struct bitmap_data { short width; short height; void *base_address; void *hardware_format; };
 struct render_camera { rectangle2d viewport_bounds; };
 
 #include "structures.inc"
 
 /* ---------- the machine, the textures given to its GPU, and its log */
 static long fake_rebuilt;
-static void bitmap_rebuild(struct bitmap_data *bitmap) { fake_rebuilt++; }
+static void bitmap_rebuild(struct bitmap_data *bitmap) { fake_rebuilt++; bitmap->hardware_format = bitmap; }
 static unsigned long fake_milliseconds;
 static unsigned long system_milliseconds(void) { return fake_milliseconds; }
 static unsigned long long fake_microseconds;
@@ -79,7 +79,7 @@ struct player_datum { long unit_index; };
 struct royale_glassed_config { real land_minimum[2]; real land_maximum[2]; };
 struct glassed_screen_model { short count; };
 struct scoreboard_view { boolean pinned; };
-static struct { short local_player_index; struct render_camera camera; } render = { 0, { { 0, 0, 853, 480 } } };
+static struct { short local_player_index; struct render_camera camera; long frame_index; } render = { 0, { { 0, 0, 853, 480 } } };
 static struct { real hud_message_timers[MAXIMUM_LOCAL_PLAYERS]; short postgame_state; } game_engine_globals;
 static struct gamepad_state fake_pad;
 static struct player_datum fake_player;
@@ -106,6 +106,8 @@ static void game_engine_rasterize_voice_speakers(void) { }
 static boolean royale_active(void) { return TRUE; }
 static boolean royale_glassed(void) { return fake_glassed; }
 static short royale_phase(void) { return fake_phase; }
+static long royale_match_time(void) { return 0; }
+static boolean glassed_map_logs(void) { return TRUE; }
 static struct royale_glassed_config const *royale_glassed_config_get(void) { return &fake_config; }
 static long hud_get_font_index(void) { return 0; }
 static boolean glassed_screen_model_build(short local_player_index, struct glassed_screen_model *model) { return TRUE; }
@@ -189,6 +191,7 @@ static void fake_map(void)
 	glassed_map.island = &fake_island_bitmap;
 	glassed_map.wash = &fake_wash_bitmap;
 	glassed_map.stage = _glassed_map_ready;
+	glassed_map.land_made = TRUE;
 	glassed_map_heights = fake_heights;
 	glassed_map_glow = fake_glow;
 	glassed_map_land = fake_land;

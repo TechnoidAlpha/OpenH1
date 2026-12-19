@@ -1,0 +1,898 @@
+/*
+GLASSED_MAP_WORDS.C (test)
+
+Glassed's map screen as it is drawn (port/linux/game/glassed_map_screen.c,
+whole but for what puts a letter, a sprite or a quad on the screen, which is
+written down here instead): its words over the whole match's clock, with
+b30's own stages (port/assets/glassed/b30.toml) and the real fire
+(royale_beam.c), for players all over the island and off it; its key; its
+markers and their words; the arrow to the beam; its lines before the island
+is made; what holding action would do, which it covers; and when it is said
+to be up. test_glassed_map_words.py takes the code (fire.inc, b30.inc,
+screen.inc).
+*/
+
+#include "harness.h"
+#include <math.h>
+#include <stddef.h>
+
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#define MAX(a, b) ((a) > (b) ? (a) : (b))
+#define PIN(x, lo, hi) ((x) < (lo) ? (lo) : (x) > (hi) ? (hi) : (x))
+#define NUMBEROF(array) ((long)(sizeof(array) / sizeof((array)[0])))
+#define MAXIMUM_LOCAL_PLAYERS 4
+#define ROYALE_MAXIMUM_PLAYERS 16
+#define ROYALE_MAXIMUM_BEAM_STAGES 8
+#define ROYALE_BEAM_PI 3.14159265f
+#define _pi 3.14159265f
+#define csmemset memset
+
+typedef unsigned int pixel32;
+typedef struct { real x, y; } real_point2d;
+typedef struct { real i, j; } real_vector2d;
+typedef struct { short y0, x0, y1, x1; } rectangle2d;
+struct bitmap_data { short width, height; };
+struct render_camera { rectangle2d viewport_bounds; };
+struct player_datum { long unit_index; };
+
+#include "fire.inc"
+#include "b30.inc"
+
+struct royale_map_config { char map_name[64]; struct royale_bounds bounds; };
+struct royale_glassed_config { real land_minimum[2]; real land_maximum[2]; short gulag_closes_at_surge; };
+
+/* ---------- the game */
+static struct { struct render_camera camera; long frame_index; } render = { { { 0, 0, 480, 853 } } };
+static int fake_there, *hud_globals = &fake_there;
+static struct royale_map_config const fake_map_config = { "b30", B30_BOUNDS };
+static struct royale_glassed_config const fake_glassed_config = { B30_LAND_MINIMUM, B30_LAND_MAXIMUM, B30_GULAG_SURGE };
+static struct player_datum fake_player;
+static real_point3d fake_place;
+static enum royale_player_state fake_state = ROYALE_PLAYER_ALIVE;
+static enum royale_player_state fake_mate_state = ROYALE_PLAYER_ALIVE;
+static short fake_phase = ROYALE_PHASE_PLAY;
+static struct royale_map_config const *royale_map_config_get(void) { return &fake_map_config; }
+static struct royale_glassed_config const *royale_glassed_config_get(void) { return &fake_glassed_config; }
+static boolean royale_glassed(void) { return TRUE; }
+static short royale_phase(void) { return fake_phase; }
+static long royale_match_time(void) { return 1234; }
+static enum royale_player_state royale_player_state(long player_index)
+{
+	return player_index ? fake_mate_state : fake_state;
+}
+static long local_player_get_player_index(short local_player_index) { return 0; }
+static struct player_datum *player_get(long player_index) { return &fake_player; }
+static void object_get_origin(long object_index, real_point3d *origin) { *origin = fake_place; }
+static long hud_get_font_index(void) { return 0; }
+static unsigned long system_milliseconds(void) { return 0; }
+static boolean fake_logs;
+static long fake_log_lines, fake_clocks;
+static char fake_log[4][256];
+unsigned long long platform_shared_clock_microseconds(void) { return (unsigned long long)++fake_clocks * 10; }
+void platform_log(char const *format, ...)
+{
+	va_list list;
+
+	va_start(list, format);
+	vsnprintf(fake_log[fake_log_lines++ & 3], sizeof(fake_log[0]), format, list);
+	va_end(list);
+}
+
+/* the squad, and what holding action would do (royale.h's) */
+static boolean fake_may_call, fake_in_reach, fake_callable;
+static short fake_calling = NONE;
+static real fake_call_progress, fake_revive;
+static long royale_squadmate_of(long player_index) { return 1; }
+static boolean royale_beacon_may_call(long player_index) { return fake_may_call; }
+static boolean royale_hud_beacon_callable(long player_index) { return fake_callable; }
+static short royale_beacon_calling(long player_index, real *progress)
+{
+	*progress = fake_call_progress;
+	return fake_calling;
+}
+static short royale_beacon_in_reach(long player_index) { return fake_in_reach ? 2 : NONE; }
+static real royale_revive_progress(long player_index) { return fake_revive; }
+static void royale_hud_player_name(long player_index, wchar_t *name, short count)
+{
+	static wchar_t const sam[] = L"SAM";
+
+	memcpy(name, sam, sizeof(sam));
+}
+static void royale_hud_digit_size(short *width, short *height) { *width = 10; *height = 16; }
+static void royale_hud_timer_digits(short local_player_index, short right, short top, short number, boolean flash,
+	real size) { }
+
+/* the game's printf for its wide characters: %s (wide), %d and %ld */
+static void usnprintf(wchar_t *text, long count, wchar_t const *format, ...)
+{
+	va_list list;
+	long at = 0;
+
+	va_start(list, format);
+	while (*format && at < count)
+	{
+		char number[32] = "", part[8] = "";
+		short length = 0, index;
+
+		if (*format != '%')
+		{
+			text[at++] = *format++;
+			continue;
+		}
+		do
+			part[length++] = (char)*format++;
+		while (part[length - 1] != 's' && part[length - 1] != 'd' && length < 7);
+		if (part[length - 1] == 's')
+		{
+			wchar_t const *word = va_arg(list, wchar_t const *);
+
+			while (*word && at < count)
+				text[at++] = *word++;
+			continue;
+		}
+		if (strchr(part, 'l'))
+			snprintf(number, sizeof(number), part, va_arg(list, long));
+		else
+			snprintf(number, sizeof(number), part, va_arg(list, int));
+		for (index = 0; number[index] && at < count; index++)
+			text[at++] = number[index];
+	}
+	va_end(list);
+	if (at < count)
+		text[at] = 0;
+}
+
+/* ---------- what is put on the screen, written down */
+struct glassed_map_view;
+struct glassed_map_sprite;
+static struct { char text[96]; real x, y, width; short justification; } fake_text[64];
+static long fake_text_count;
+static struct { struct glassed_map_sprite const *sprite; real x, y, turn; pixel32 color; } fake_sprites[96];
+static long fake_sprite_count;
+static struct { struct bitmap_data *bitmap; real x[4], y[4]; pixel32 color; } fake_quads[4096];
+static long fake_quad_count;
+static struct { real x0, y0, x1, y1; pixel32 fill; } fake_boxes[64];
+static long fake_box_count;
+static real fake_triangle_x, fake_triangle_y;
+static real glassed_map_text_height(real size) { return 18.0f * size; }
+static real glassed_map_text_width(real size, wchar_t const *text) { return 60.0f * size; }
+static void glassed_map_text(struct glassed_map_view const *view, real x, real y, real width, short justification,
+	real size, pixel32 color, real alpha, wchar_t const *text)
+{
+	short index;
+
+	if (fake_text_count >= NUMBEROF(fake_text))
+		return;
+	for (index = 0; index < 95 && text[index]; index++)
+		fake_text[fake_text_count].text[index] = (char)text[index];
+	fake_text[fake_text_count].text[index] = 0;
+	fake_text[fake_text_count].x = x;
+	fake_text[fake_text_count].y = y;
+	fake_text[fake_text_count].width = width;
+	fake_text[fake_text_count].justification = justification;
+	fake_text_count++;
+}
+static void glassed_map_sprite_draw(struct glassed_map_sprite const *sprite, real x, real y, real size, real turn,
+	pixel32 color)
+{
+	if (fake_sprite_count >= NUMBEROF(fake_sprites))
+		return;
+	fake_sprites[fake_sprite_count].sprite = sprite;
+	fake_sprites[fake_sprite_count].x = x;
+	fake_sprites[fake_sprite_count].y = y;
+	fake_sprites[fake_sprite_count].turn = turn;
+	fake_sprites[fake_sprite_count].color = color & 0xFFFFFF;
+	fake_sprite_count++;
+}
+static void glassed_map_triangle(struct glassed_map_view const *view, real x, real y, real size)
+{
+	fake_triangle_x = x;
+	fake_triangle_y = y;
+}
+static void glassed_map_quad(struct bitmap_data *bitmap, real const x[4], real const y[4], real const u[4],
+	real const v[4], pixel32 color)
+{
+	if (fake_quad_count >= NUMBEROF(fake_quads))
+		return;
+	fake_quads[fake_quad_count].bitmap = bitmap;
+	memcpy(fake_quads[fake_quad_count].x, x, sizeof(fake_quads[0].x));
+	memcpy(fake_quads[fake_quad_count].y, y, sizeof(fake_quads[0].y));
+	fake_quads[fake_quad_count].color = color & 0xFFFFFF;
+	fake_quad_count++;
+}
+static void fake_screen_clear(void)
+{
+	fake_text_count = fake_sprite_count = fake_quad_count = fake_box_count = 0;
+}
+
+#include "screen.inc"
+
+void menu_shape_rounded_box_band(real x0, real y0, real x1, real y1, real radius, real edge, pixel32 fill,
+	pixel32 color, real band_y0, real band_y1, real fade_low, real fade_high) { }
+void menu_shape_shaded_box(real x0, real y0, real x1, real y1, real radius, real edge, pixel32 top, pixel32 bottom,
+	pixel32 color) { }
+void menu_shape_rounded_box(real x0, real y0, real x1, real y1, real radius, real edge, pixel32 fill, pixel32 color)
+{
+	if (fake_box_count >= NUMBEROF(fake_boxes))
+		return;
+	fake_boxes[fake_box_count].x0 = x0;
+	fake_boxes[fake_box_count].y0 = y0;
+	fake_boxes[fake_box_count].x1 = x1;
+	fake_boxes[fake_box_count].y1 = y1;
+	fake_boxes[fake_box_count].fill = fill & 0xFFFFFF;
+	fake_box_count++;
+}
+
+/* glassed_map.c's: the textures, the island's made or not */
+static struct bitmap_data fake_island, fake_line, fake_wash;
+static boolean fake_island_made;
+static struct glassed_screen_model fake_model;
+static real const land_minimum[2] = B30_LAND_MINIMUM, land_maximum[2] = B30_LAND_MAXIMUM;
+static struct glassed_map_box const fake_box = { .x0 = -85.5f, .y1 = 81.5f, .width = 193.0f,
+	.height = 166.5f };
+struct bitmap_data *glassed_map_island(struct glassed_map_box *box, real *across, real *down)
+{
+	*box = fake_box;
+	*across = *down = 0.9f;
+	return fake_island_made ? &fake_island : NULL;
+}
+struct bitmap_data *glassed_map_line_cut(real *top, real *bottom)
+{
+	*top = 0.1f;
+	*bottom = 0.9f;
+	return &fake_line;
+}
+struct bitmap_data *glassed_map_wash(boolean everything, real across, real down, real radius) { return &fake_wash; }
+boolean glassed_map_logs(void) { return fake_logs; }
+boolean glassed_screen_model_build(short local_player_index, struct glassed_screen_model *model)
+{
+	*model = fake_model;
+	return TRUE;
+}
+static short fake_mate_count;
+short glassed_screen_squad_others(long viewer_player_index, long *others, short maximum)
+{
+	others[0] = 1;
+	return fake_mate_count;
+}
+
+/* ---------- the fire of a match, from the island file */
+#define TICKS 30
+
+/* the beam's point at a share of the way round, PLAY so many ticks old
+(under 0: still to begin) */
+static void fake_fire(real share, long ticks)
+{
+	static real const corners[4] = B30_LAND_CORNERS;
+	struct bots_royale_box land = { land_minimum[0], land_minimum[1], land_maximum[0], land_maximum[1] };
+	struct royale_bounds const bounds = B30_BOUNDS;
+
+	memset(&royale_beam, 0, sizeof(royale_beam));
+	royale_beam.running = TRUE;
+	royale_beam.bounds = bounds;
+	royale_beam.geometry.shape = ROYALE_BEAM_RING;
+	royale_beam.geometry.box.minimum_x = bounds.minimum.x;
+	royale_beam.geometry.box.minimum_y = bounds.minimum.y;
+	royale_beam.geometry.box.maximum_x = bounds.maximum.x;
+	royale_beam.geometry.box.maximum_y = bounds.maximum.y;
+	bots_royale_land_from_box(&land, corners, &royale_beam.geometry.land);
+	royale_beam_ring_place(&royale_beam.geometry, B30_RING_DISTANCE, share);
+	royale_beam.stage_count = NUMBEROF(b30_stages);
+	memcpy(royale_beam.stages, b30_stages, sizeof(b30_stages));
+	royale_beam.surges = B30_SURGES;
+	royale_beam.surge_count = B30_SURGE_COUNT;
+	royale_beam.gulag_surge = B30_GULAG_SURGE;
+	royale_beam.ticks_per_second = (real)TICKS;
+	royale_beam.play_start = ticks < 0 ? NONE : 0;
+	royale_beam.ticks = MAX(ticks, 0);
+	royale_beam_ring_status_at(royale_beam.stages, royale_beam.stage_count, royale_beam.surges, (real)TICKS,
+		royale_beam.ticks, &royale_beam.status);
+}
+
+/* the map's markers and fire as glassed_screen.c makes them of it */
+static struct glassed_screen_input fake_input;
+static void fake_model_make(void)
+{
+	memcpy(fake_input.land_minimum, land_minimum, sizeof(land_minimum));
+	memcpy(fake_input.land_maximum, land_maximum, sizeof(land_maximum));
+	fake_input.fire_running = fake_input.fire_ring = TRUE;
+	fake_input.fire_done = royale_beam.status.front >= 1.0f;
+	fake_input.ring_x = royale_beam.geometry.point.x;
+	fake_input.ring_y = royale_beam.geometry.point.y;
+	fake_input.ring_margin = -royale_beam_ring_reach(&royale_beam.geometry, royale_beam.status.front);
+	fake_input.ring_target_margin = -royale_beam_ring_reach(&royale_beam.geometry, royale_beam.status.target);
+	glassed_screen_model_make(&fake_input, &fake_model);
+}
+
+static struct glassed_map_view fake_drawn;
+/* the words alone, the whole panel's */
+static void fake_words(void)
+{
+	fake_screen_clear();
+	fake_drawn.alpha = 1.0f;
+	glassed_map_layout_make(853.0f, 480.0f, fake_box.width, fake_box.height, &fake_drawn.layout);
+	glassed_map_words(&fake_drawn, &fake_model, 100.0f);
+}
+/* the whole screen drawn once, in a view of so many units */
+static void fake_draw(real width, real height)
+{
+	struct glassed_map_view *view = &fake_drawn;
+
+	fake_screen_clear();
+	memset(view, 0, sizeof(*view));
+	view->alpha = 1.0f;
+	view->box = fake_box;
+	view->island = fake_island_made ? &fake_island : NULL;
+	memcpy(view->land_minimum, land_minimum, sizeof(land_minimum));
+	memcpy(view->land_maximum, land_maximum, sizeof(land_maximum));
+	glassed_map_layout_make(width, height, view->box.width, view->box.height, &view->layout);
+	glassed_map_screen(view, &fake_model, 0.9f, 0.9f);
+}
+
+/* the words that begin so (NONE: no such), and how often just these were */
+static long fake_said(char const *words)
+{
+	long index;
+
+	for (index = 0; index < fake_text_count; index++)
+	{
+		if (!strncmp(fake_text[index].text, words, strlen(words)))
+			return index;
+	}
+	return NONE;
+}
+static long fake_times_said(char const *words)
+{
+	long index, count = 0;
+
+	for (index = 0; index < fake_text_count; index++)
+		count += !strcmp(fake_text[index].text, words);
+	return count;
+}
+
+/* (the test's own arithmetic of the fire, from the island file) the front,
+where the next surge lands and its number, so far into PLAY */
+static void fire_at(long ticks, real *front, real *target, short *surge)
+{
+	real seconds = (real)ticks / (real)TICKS;
+	short index;
+
+	*front = *target = 1.0f;
+	*surge = 0;
+	for (index = 0; index < NUMBEROF(b30_stages); index++)
+	{
+		*surge += (B30_SURGES >> index) & 1;
+		if (seconds < b30_stages[index].duration)
+			break;
+		seconds -= b30_stages[index].duration;
+	}
+	if (index >= NUMBEROF(b30_stages))
+		return;
+	*front = b30_stages[index].start + (b30_stages[index].end - b30_stages[index].start) * seconds /
+		b30_stages[index].duration;
+	if (!((B30_SURGES >> index) & 1))
+	{
+		index++;
+		(*surge)++;
+	}
+	*target = b30_stages[index].end;
+}
+
+static real from_bounds(real x, real y)
+{
+	struct royale_bounds const bounds = B30_BOUNDS;
+	real dx = MAX(MAX(bounds.minimum.x - x, x - bounds.maximum.x), 0.0f);
+	real dy = MAX(MAX(bounds.minimum.y - y, y - bounds.maximum.y), 0.0f);
+
+	return sqrtf(dx * dx + dy * dy);
+}
+
+/* the way said (0 east, counterclockwise) in a line of words */
+static short way_said(char const *text)
+{
+	static char const *const said[8] = { "Safe ground is east.", "Safe ground is north-east.", "Safe ground is north.",
+		"Safe ground is north-west.", "Safe ground is west.", "Safe ground is south-west.", "Safe ground is south.",
+		"Safe ground is south-east." };
+	short index;
+
+	for (index = 0; index < 8 && strcmp(text, said[index]); index++)
+		;
+	CHECK(index < 8, "which way: %s", text);
+	return index;
+}
+
+static struct glassed_map_sprite const *sprite_at(real x, real y, pixel32 *color)
+{
+	long index;
+
+	for (index = fake_sprite_count - 1; index >= 0; index--)
+	{
+		if (fabsf(fake_sprites[index].x - x) < 0.5f && fabsf(fake_sprites[index].y - y) < 0.5f)
+		{
+			*color = fake_sprites[index].color;
+			return fake_sprites[index].sprite;
+		}
+	}
+	return NULL;
+}
+
+/* what is said of the fire to a player at x, y so many seconds into PLAY */
+enum { SAID_NOWHERE, SAID_AWAY, SAID_HERE, SAID_OUTSIDE, SAID_GLASSED, NUMBER_OF_SAID };
+static long said_count[NUMBER_OF_SAID];
+static void check_words(long seconds, real front, real target, real x, real y)
+{
+	real from_x = x - royale_beam.geometry.point.x, from_y = y - royale_beam.geometry.point.y;
+	real from = sqrtf(from_x * from_x + from_y * from_y);
+	real reach = royale_beam_ring_reach(&royale_beam.geometry, front);
+	real target_reach = royale_beam_ring_reach(&royale_beam.geometry, target);
+	boolean outside = from_bounds(x, y) > 0.0f;
+	real to_x, to_y;
+	short index;
+	long way;
+
+	fake_place.x = x;
+	fake_place.y = y;
+	fake_words();
+	way = fake_said("Safe ground is ");
+	if (front >= 1.0f)
+	{
+		CHECK(fake_times_said("The whole island is glassed.") == 1, "%lds, all glassed, and said: %s", seconds,
+			fake_text[0].text);
+		CHECK(way == NONE && fake_said("You are") == NONE && fake_said("The fire") == NONE && fake_said("No safe") == NONE,
+			"%lds, all glassed, and also said: %s", seconds, fake_text[1].text);
+		said_count[SAID_GLASSED]++;
+		return;
+	}
+	CHECK(fake_said("The whole island") == NONE, "%lds: all said to be glassed", seconds);
+	/* (within a step of the front, or of where it lands, either may be said) */
+	if (fabsf(from - reach) > 0.2f)
+	{
+		long metres = NONE;
+
+		sscanf(fake_text[0].text, "The fire is %ldm from you.", &metres);
+		CHECK(outside || from < reach ? fake_said("You are in the fire.") == 0 :
+			fabsf((real)metres - (from - reach) * 3.048f) < 0.6f, "%lds at %.0f %.0f, the fire %.2f away: %s", seconds, x, y,
+			from - reach, fake_text[0].text);
+	}
+	if (target >= 1.0f)
+	{
+		CHECK(fake_times_said("No safe ground is left.") == 1 && way == NONE, "%lds, the last surge takes it all: %s",
+			seconds, fake_text[1].text);
+		said_count[SAID_NOWHERE]++;
+		return;
+	}
+	CHECK(fake_said("No safe ground") == NONE, "%lds: no safe ground said to be left", seconds);
+	if (fabsf(from - target_reach) < 0.2f)
+		return;
+	if (!outside && from > target_reach)
+	{
+		CHECK(fake_times_said("You are on safe ground.") == 1 && way == NONE, "%lds at %.0f %.0f, safe: %s", seconds, x, y,
+			fake_text[1].text);
+		said_count[SAID_HERE]++;
+		return;
+	}
+	CHECK(way != NONE, "%lds at %.0f %.0f: no way to safe ground", seconds, x, y);
+	index = way_said(fake_text[way].text);
+	to_x = cosf((real)index * 0.25f * 3.14159265f);
+	to_y = sinf((real)index * 0.25f * 3.14159265f);
+	if (outside)
+	{
+		CHECK(from_bounds(x + to_x, y + to_y) <= from_bounds(x, y) + 0.001f, "%lds at %.0f %.0f, off the play area: sent "
+			"farther out: %s", seconds, x, y, fake_text[way].text);
+		said_count[SAID_OUTSIDE]++;
+		return;
+	}
+	CHECK((to_x * from_x + to_y * from_y) / from > 0.92f, "%lds at %.0f %.0f, not away from the beam: %s", seconds, x, y,
+		fake_text[way].text);
+	said_count[SAID_AWAY]++;
+}
+
+/* a point of the world in the view drawn */
+#define PLACE(world_x, world_y) (x = layout->map_x0 + ((world_x) - fake_box.x0) * layout->units_per_world, \
+	y = layout->map_y0 + (fake_box.y1 - (world_y)) * layout->units_per_world)
+
+int main(int argc, char **argv)
+{
+	char const *case_name = argc > 1 ? argv[1] : "";
+
+	CASE("clock")
+	{
+		/* every second of the match and the half minute after it, the beam
+		at sixteen places round the island, a player at places all over it
+		and off each side of it */
+		short round;
+		long seconds;
+
+		for (round = 0; round < 16; round++)
+		{
+			for (seconds = 0; seconds <= B30_SECONDS + 30; seconds++)
+			{
+				char next[32], now[32];
+				real front, target, x, y;
+				short surge;
+
+				fake_fire((real)round / 16.0f, seconds * TICKS);
+				fake_model_make();
+				fire_at(seconds * TICKS, &front, &target, &surge);
+				for (x = -125.0f + (real)(seconds % 7); x < 140.0f; x += 43.0f)
+				{
+					for (y = -115.0f + (real)(seconds % 5); y < 110.0f; y += 37.0f)
+						check_words(seconds, front, target, x, y);
+				}
+				/* the gulag, and the surge */
+				CHECK((fake_said("The gulag is closed.") != NONE) == (seconds >= B30_GULAG_SECONDS) &&
+					(fake_said("Surge 3 closes the gulag.") != NONE) == (seconds < B30_GULAG_SECONDS),
+					"%lds: the gulag's words", seconds);
+				snprintf(next, sizeof(next), "NEXT SURGE: %d OF 4", surge);
+				snprintf(now, sizeof(now), "SURGE %d OF 4: NOW", surge);
+				CHECK((fake_said(next) != NONE) + (fake_said(now) != NONE) == (seconds < B30_SECONDS), "%lds, surge %d: %s",
+					seconds, surge, fake_text[fake_text_count - 1].text);
+			}
+		}
+		for (round = 0; round < NUMBER_OF_SAID; round++)
+			CHECK(said_count[round] > 1000, "words %d met only %ld times", round, said_count[round]);
+		return 0;
+	}
+	CASE("watching")
+	{
+		/* a player out of it: no way and no distance, the island's end said;
+		and nobody is told of a fire that has not come */
+		fake_state = ROYALE_PLAYER_SPECTATING;
+		fake_fire(0.3f, 200 * TICKS);
+		fake_model_make();
+		fake_words();
+		CHECK(fake_said("Safe ground") == NONE && fake_said("You are") == NONE && fake_said("The fire") == NONE,
+			"told one watching: %s", fake_text[0].text);
+		fake_fire(0.3f, (B30_SECONDS + 5) * TICKS);
+		fake_model_make();
+		fake_words();
+		CHECK(fake_times_said("The whole island is glassed.") == 1, "the island's end not said to one watching");
+		fake_state = ROYALE_PLAYER_ALIVE;
+		fake_fire(0.3f, -1);
+		memset(&fake_model, 0, sizeof(fake_model));
+		fake_words();
+		CHECK(fake_text_count == 1 && fake_times_said("The fire has not come yet.") == 1, "before PLAY: %s",
+			fake_text[0].text);
+		return 0;
+	}
+	CASE("key")
+	{
+		/* each row's picture is the map's own for what its words say */
+		static struct { char const *words; struct glassed_map_sprite const *sprite; pixel32 color; } const rows[] =
+		{
+			{ "YOU", &glassed_map_arrow, GLASSED_MAP_BLUE }, { "SQUAD-MATE", NULL, 0 },
+			{ "PELICAN BEACON", &glassed_map_beacon, GLASSED_MAP_BLUE }, { "GULAG WAY IN", &glassed_map_skull, GLASSED_MAP_RED },
+			{ "SUPPLY POD", &glassed_map_pod, GLASSED_MAP_NEXT }, { "HUNTERS", &glassed_map_crown, GLASSED_MAP_RED },
+			{ "FIRE FRONT", NULL, GLASSED_MAP_RED }, { "NEXT SURGE", NULL, GLASSED_MAP_NEXT }, { "GLASSED GROUND", NULL, 0 },
+			{ "THE BEAM", &glassed_map_arrow, GLASSED_MAP_RED }
+		};
+		short index;
+
+		fake_fire(0.0f, 100 * TICKS);
+		fake_model_make();
+		fake_draw(853.0f, 480.0f);
+		for (index = 0; index < NUMBEROF(rows); index++)
+		{
+			long text = fake_said(rows[index].words), other, pieces = 0;
+			pixel32 color = 0;
+			real x, y;
+
+			CHECK(text != NONE, "no %s in the key", rows[index].words);
+			x = fake_text[text].x;
+			y = fake_text[text].y + 0.5f * glassed_map_text_height(fake_drawn.layout.text);
+			if (rows[index].sprite)
+			{
+				CHECK(sprite_at(x - 16.0f, y, &color) == rows[index].sprite && color == rows[index].color,
+					"another picture beside %s, in %06X", rows[index].words, color);
+			}
+			else if (index == 1)
+			{
+				CHECK(fabsf(fake_triangle_y - y) < 0.5f && fabsf(fake_triangle_x - x + 16.0f) < 0.5f, "no triangle beside %s",
+					rows[index].words);
+			}
+			else if (index == 8)
+			{
+				for (other = 0; other < fake_box_count; other++)
+				{
+					pieces += fabsf(0.5f * (fake_boxes[other].y0 + fake_boxes[other].y1) - y) < 0.5f &&
+						fake_boxes[other].fill == GLASSED_MAP_GROUND;
+				}
+				CHECK(pieces == 1, "no ground beside %s", rows[index].words);
+			}
+			else
+			{
+				for (other = 0; other < fake_quad_count; other++)
+				{
+					if (fabsf(0.5f * (fake_quads[other].y[0] + fake_quads[other].y[2]) - y) > 0.5f ||
+						fake_quads[other].x[0] < fake_drawn.layout.map_x1 || fake_quads[other].x[1] > x)
+					{
+						continue;
+					}
+					CHECK(fake_quads[other].color == rows[index].color, "%s in %06X", rows[index].words, fake_quads[other].color);
+					pieces++;
+				}
+				CHECK(pieces == index - 5, "%s in %ld pieces", rows[index].words, pieces);
+			}
+		}
+		return 0;
+	}
+	CASE("beam")
+	{
+		/* the arrow: at the map's edge, pointing the way the beam is, its
+		word beside it, the beam all the way round */
+		struct glassed_map_layout const *layout = &fake_drawn.layout;
+		short round;
+
+		for (round = 0; round < 24; round++)
+		{
+			long word, index;
+			real x, y, length, off_side;
+
+			fake_fire((real)round / 24.0f, 60 * TICKS);
+			fake_model_make();
+			fake_draw(853.0f, 480.0f);
+			for (index = fake_sprite_count - 1; index >= 0 && (fake_sprites[index].sprite != &glassed_map_arrow ||
+				fake_sprites[index].x > layout->map_x1); index--)
+				;
+			CHECK(index >= 0, "no arrow to the beam");
+			off_side = MIN(MIN(fake_sprites[index].x - layout->map_x0, layout->map_x1 - fake_sprites[index].x),
+				MIN(fake_sprites[index].y - layout->map_y0, layout->map_y1 - fake_sprites[index].y));
+			CHECK(off_side > 0.0f && off_side < 13.0f, "the arrow %.1f in from the map's edge", off_side);
+			PLACE(royale_beam.geometry.point.x, royale_beam.geometry.point.y);
+			x -= 0.5f * (layout->map_x0 + layout->map_x1);
+			y -= 0.5f * (layout->map_y0 + layout->map_y1);
+			length = sqrtf(x * x + y * y);
+			/* (the sprite points down with no turn, and is turned clockwise) */
+			CHECK(fabsf(-sinf(fake_sprites[index].turn) - x / length) < 0.01f &&
+				fabsf(cosf(fake_sprites[index].turn) - y / length) < 0.01f, "the beam %.2f %.2f, the arrow points %.2f %.2f",
+				x / length, y / length, -sinf(fake_sprites[index].turn), cosf(fake_sprites[index].turn));
+			word = fake_said("BEAM");
+			CHECK(word != NONE && (fake_text[word].justification ? fake_text[word].x + fake_text[word].width <
+				fake_sprites[index].x : fake_text[word].x > fake_sprites[index].x), "its word not beside it");
+		}
+		return 0;
+	}
+	CASE("markers")
+	{
+		/* three beacons (lit, called, taken), the gulag open and closed,
+		three pods (waiting, falling, landed), a downed squadmate */
+		struct glassed_map_layout const *layout = &fake_drawn.layout;
+		real x, y;
+		pixel32 color = 0;
+		long index, crosses;
+		short closed;
+
+		for (closed = 0; closed < 2; closed++)
+		{
+			fake_fire(0.0f, 100 * TICKS);
+			fake_input.beacon_count = 3;
+			fake_input.beacon_x[0] = 60.0f;
+			fake_input.beacon_x[1] = 0.0f;
+			fake_input.beacon_x[2] = -60.0f;
+			fake_input.beacon_called[1] = TRUE;
+			fake_input.beacon_taken[2] = TRUE;
+			fake_input.have_gulag = TRUE;
+			fake_input.gulag_x = 20.0f;
+			fake_input.gulag_y = 40.0f;
+			fake_input.gulag_closed = closed;
+			fake_input.pod_count = 3;
+			fake_input.pod_x[0] = -50.0f;
+			fake_input.pod_x[1] = 0.0f;
+			fake_input.pod_x[2] = 50.0f;
+			fake_input.pod_y[0] = fake_input.pod_y[1] = fake_input.pod_y[2] = -40.0f;
+			fake_input.now = 10000;
+			fake_input.fall_ticks = 5 * TICKS;
+			fake_input.ticks_per_second = TICKS;
+			fake_input.pod_fall_start[0] = 10000 + 65 * TICKS;
+			fake_input.pod_fall_start[1] = 10000 - TICKS;
+			fake_input.pod_fall_start[2] = 10000 - 60 * TICKS;
+			fake_input.viewer_slot = 0;
+			fake_input.squad_count = 2;
+			fake_input.squad_slot[1] = 1;
+			fake_input.squad_living[1] = fake_input.squad_downed[1] = TRUE;
+			fake_input.squad_x[1] = 30.0f;
+			fake_input.squad_y[1] = -70.0f;
+			fake_mate_count = 1;
+			fake_model_make();
+			fake_draw(853.0f, 480.0f);
+			PLACE(60.0f, 0.0f);
+			CHECK(sprite_at(x, y, &color) == &glassed_map_beacon && color == GLASSED_MAP_BLUE, "a lit beacon in %06X", color);
+			PLACE(0.0f, 0.0f);
+			CHECK(sprite_at(x, y, &color) == &glassed_map_beacon && color == GLASSED_MAP_PALE, "a called beacon in %06X",
+				color);
+			PLACE(-60.0f, 0.0f);
+			CHECK(sprite_at(x, y, &color) == &glassed_map_beacon && color == GLASSED_MAP_GREY,
+				"a beacon the fire took in %06X", color);
+			PLACE(20.0f, 40.0f);
+			CHECK(sprite_at(x, y, &color) == &glassed_map_skull && color == (closed ? GLASSED_MAP_GREY : GLASSED_MAP_RED),
+				"the gulag, closed %d, in %06X", closed, color);
+			for (index = crosses = 0; index < fake_quad_count; index++)
+			{
+				real middle_x = 0.25f * (fake_quads[index].x[0] + fake_quads[index].x[1] + fake_quads[index].x[2] +
+					fake_quads[index].x[3]);
+				real middle_y = 0.25f * (fake_quads[index].y[0] + fake_quads[index].y[1] + fake_quads[index].y[2] +
+					fake_quads[index].y[3]);
+
+				crosses += fake_quads[index].bitmap == &fake_line && fabsf(middle_x - x) < 0.5f && fabsf(middle_y - y) < 0.5f &&
+					fake_quads[index].color == GLASSED_MAP_RED;
+			}
+			CHECK(crosses == (closed ? 2 : 0), "the gulag, closed %d, crossed by %ld lines", closed, crosses);
+			CHECK(fake_times_said("POD 1:05") == 1, "the pod to come's words");
+			CHECK(fake_times_said("POD FALLING") == 1, "the falling pod's words");
+			CHECK(fake_times_said("POD") == 1, "the landed pod's words");
+			CHECK(fake_text[fake_said("POD 1:05")].x < fake_text[fake_said("POD FALLING")].x, "the pods' words swapped");
+			CHECK(fake_times_said("SAM  DOWNED") == 1, "a downed squadmate not said to be");
+		}
+		return 0;
+	}
+	CASE("hunters")
+	{
+		/* one word for the pair; the second's once the first is dead */
+		short living;
+
+		for (living = 1; living < 4; living++)
+		{
+			long crowns = 0, index;
+
+			fake_fire(0.0f, 100 * TICKS);
+			fake_input.hunter_count = 2;
+			fake_input.hunter_x[0] = 20.0f;
+			fake_input.hunter_x[1] = 50.0f;
+			fake_input.hunter_living[0] = living & 1;
+			fake_input.hunter_living[1] = living >> 1;
+			fake_model_make();
+			fake_draw(853.0f, 480.0f);
+			for (index = 0; index < fake_sprite_count; index++)
+				crowns += fake_sprites[index].sprite == &glassed_map_crown && fake_sprites[index].x < fake_drawn.layout.map_x1;
+			CHECK(crowns == (living == 3 ? 2 : 1), "living %d: %ld crowns", living, crowns);
+			/* (and the key's) */
+			CHECK(fake_times_said("HUNTERS") == 2, "living %d: HUNTERS said %ld times", living,
+				fake_times_said("HUNTERS") - 1);
+		}
+		return 0;
+	}
+	CASE("no-island")
+	{
+		/* the first second on the ground: the fire, the next surge and the
+		glassed ground, the island still to come */
+		long index, whole = 0, dashed = 0, filled = 0, washed = 0;
+
+		fake_fire(0.1f, 60 * TICKS);
+		fake_model_make();
+		fake_draw(853.0f, 480.0f);
+		for (index = 0; index < fake_quad_count; index++)
+		{
+			boolean line = fake_quads[index].bitmap == &fake_line && fake_quads[index].x[0] < fake_drawn.layout.map_x1;
+
+			whole += line && fake_quads[index].color == GLASSED_MAP_RED;
+			dashed += line && fake_quads[index].color == GLASSED_MAP_NEXT;
+			filled += fake_quads[index].bitmap == &fake_island || !fake_quads[index].bitmap;
+			washed += fake_quads[index].bitmap == &fake_wash;
+		}
+		CHECK(whole > 3 && dashed > 8, "no lines before the island is made: the fire in %ld pieces, the next surge in %ld",
+			whole, dashed);
+		CHECK(washed == 1, "the glassed ground not shown before the island is made");
+		CHECK(!filled, "an island drawn that is not made");
+		fake_island_made = TRUE;
+		fake_draw(853.0f, 480.0f);
+		CHECK(fake_quads[0].bitmap == &fake_island && fake_quads[1].bitmap == &fake_wash, "the island not under the red");
+		return 0;
+	}
+	CASE("action")
+	{
+		/* what holding action would do, which the panel covers: said on it,
+		clear of its other words, in the whole panel and the compact one */
+		static struct { real width, height; } const views[] =
+			{ { 853.0f, 480.0f }, { 1067.0f, 480.0f }, { 640.0f, 480.0f }, { 853.0f, 240.0f }, { 426.0f, 240.0f } };
+		struct glassed_map_layout const *layout = &fake_drawn.layout;
+		short index;
+
+		fake_fire(0.0f, 100 * TICKS);
+		fake_model_make();
+		for (index = 0; index < NUMBEROF(views); index++)
+		{
+			long text, other, box;
+
+			fake_may_call = fake_callable = fake_in_reach = FALSE;
+			fake_calling = NONE;
+			fake_draw(views[index].width, views[index].height);
+			CHECK(fake_said("HOLD ACTION") == NONE && fake_said("CALLING") == NONE, "an action with nothing to do");
+			fake_may_call = fake_callable = fake_in_reach = TRUE;
+			fake_draw(views[index].width, views[index].height);
+			text = fake_said("HOLD ACTION TO CALL A PELICAN");
+			CHECK(text != NONE, "%.0f x %.0f: the call for a Pelican not said", views[index].width, views[index].height);
+			CHECK(fake_text[text].x >= layout->x0 && fake_text[text].x + fake_text[text].width <= layout->x1 &&
+				fake_text[text].y >= layout->y0 && fake_text[text].y + glassed_map_text_height(layout->text) <= layout->y1,
+				"%.0f x %.0f: the call off the panel", views[index].width, views[index].height);
+			/* (the footer's fifteen letters, each at most 11 units of the HUD's font wide) */
+			other = fake_said("LET GO TO CLOSE");
+			CHECK(layout->compact || fake_text[text].x > fake_text[other].x + 15.0f * 11.0f * layout->text,
+				"%.0f x %.0f: the call over the footer's words", views[index].width, views[index].height);
+			/* (held: how far along) */
+			fake_calling = 2;
+			fake_call_progress = 0.5f;
+			fake_draw(views[index].width, views[index].height);
+			CHECK(fake_said("CALLING A PELICAN FOR SAM") != NONE, "the call held not said");
+			for (box = fake_box_count - 1; box > 0 && (fake_boxes[box].fill != GLASSED_MAP_PALE ||
+				fake_boxes[box].y0 != fake_boxes[box - 1].y0); box--)
+				;
+			CHECK(box > 0 && fabsf((fake_boxes[box].x1 - fake_boxes[box].x0) /
+				(fake_boxes[box - 1].x1 - fake_boxes[box - 1].x0) - 0.5f) < 0.01f && fake_boxes[box].y1 <= layout->y1,
+				"%.0f x %.0f: no bar half along", views[index].width, views[index].height);
+		}
+		return 0;
+	}
+	CASE("action-words")
+	{
+		/* (royale_hud.c's: the HUD's and the map's are the same) */
+		wchar_t text[96];
+		real progress;
+
+		fake_may_call = fake_callable = TRUE;
+		CHECK(royale_hud_action_words(0, text, 96, &progress) && text[0] == 'S' && progress < 0.0f,
+			"not told to call at a beacon");
+		fake_callable = FALSE;
+		CHECK(!royale_hud_action_words(0, text, 96, &progress), "told to call with no beacon lit");
+		fake_may_call = FALSE;
+		fake_mate_state = ROYALE_PLAYER_DOWNED;
+		CHECK(royale_hud_action_words(0, text, 96, &progress) && progress < 0.0f && text[0] == 'S', "not told to revive");
+		fake_revive = 0.25f;
+		CHECK(royale_hud_action_words(0, text, 96, &progress) && progress == 0.25f && text[0] == 'R', "no revive's bar");
+		fake_state = ROYALE_PLAYER_SPECTATING;
+		CHECK(!royale_hud_action_words(0, text, 96, &progress), "told to one watching");
+		return 0;
+	}
+	CASE("up")
+	{
+		/* up from its second frame to the one after its last, over half
+		shown, in its own view alone; never under the results' scores; and
+		nothing of it left after a match */
+		fake_fire(0.0f, 100 * TICKS);
+		fake_model_make();
+		render.frame_index = 500;
+		CHECK(!glassed_map_up(1), "up before it is held");
+		CHECK(glassed_map_draw(1, 0.3f) && !glassed_map_up(1), "up while it is mostly clear");
+		render.frame_index++;
+		glassed_map_draw(1, 1.0f);
+		render.frame_index++;
+		CHECK(glassed_map_up(1), "not up while it is held");
+		CHECK(!glassed_map_up(0), "up in another player's view");
+		render.frame_index++;
+		CHECK(!glassed_map_up(1), "up two frames after it was drawn");
+		glassed_map_draw(1, 1.0f);
+		fake_phase = ROYALE_PHASE_RESULTS;
+		render.frame_index++;
+		CHECK(!glassed_map_draw(1, 1.0f), "drawn over the results");
+		render.frame_index++;
+		CHECK(!glassed_map_up(1), "up over the results");
+		fake_phase = ROYALE_PHASE_PLAY;
+		glassed_map_draw(1, 1.0f);
+		glassed_map_let_go(1);
+		CHECK(!glassed_map_up(1), "up once it is let go");
+		glassed_map_draw(1, 1.0f);
+		glassed_map_name_at[1][3] = 4;
+		CHECK(!fake_clocks && !fake_log_lines, "timed with the log off");
+		glassed_map_screen_reset();
+		CHECK(!glassed_map_up(1) && !glassed_map_name_at[1][3], "kept after the match");
+		return 0;
+	}
+	CASE("log")
+	{
+		/* (a network test's) opened and closed, once each */
+		short index;
+
+		fake_fire(0.0f, 100 * TICKS);
+		fake_model_make();
+		fake_logs = TRUE;
+		for (index = 0; index < 10; index++, render.frame_index++)
+			glassed_map_draw(0, 1.0f);
+		glassed_map_let_go(0);
+		glassed_map_let_go(0);
+		CHECK(fake_log_lines == 2 && strstr(fake_log[0], "open for local player 0 at match tick 1234") &&
+			strstr(fake_log[1], "closed for local player 0 at match tick 1234: up for 10 frames"), "%ld lines: %s",
+			fake_log_lines, fake_log[0]);
+		return 0;
+	}
+	fprintf(stderr, "no case %s\n", case_name);
+	return 2;
+}
