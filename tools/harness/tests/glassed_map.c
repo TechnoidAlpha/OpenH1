@@ -526,6 +526,17 @@ int main(int argc, char **argv)
 		}
 		return 0;
 	}
+	CASE("fire-metres")
+	{
+		/* b30's ring at its start, and a player on the east beach: far from
+		the fire, however near the island's bounds are */
+		CHECK(glassed_map_fire_metres(-140.0f, 42.7f, 60.3f, 62.0f, -6.0f) == 450, "the fire %ldm away",
+			glassed_map_fire_metres(-140.0f, 42.7f, 60.3f, 62.0f, -6.0f));
+		CHECK(glassed_map_fire_metres(-140.0f, 42.7f, 60.3f, -69.7f, 42.7f) == 30, "10 units ahead of the fire %ldm",
+			glassed_map_fire_metres(-140.0f, 42.7f, 60.3f, -69.7f, 42.7f));
+		CHECK(glassed_map_fire_metres(-140.0f, 42.7f, 60.3f, -100.0f, 42.7f) == 0, "inside the fire, and some way off it");
+		return 0;
+	}
 	CASE("layout")
 	{
 		/* the views: 1080p, 1440 by 900, a phone's 2400 by 1080, 4:3, and

@@ -271,6 +271,18 @@ boolean glassed_map_shown(
 	return glassed && phase > ROYALE_PHASE_NONE && phase < ROYALE_PHASE_RESULTS;
 }
 
+long glassed_map_fire_metres(
+	real ring_x,
+	real ring_y,
+	real radius,
+	real x,
+	real y)
+{
+	real away = sqrtf((x - ring_x) * (x - ring_x) + (y - ring_y) * (y - ring_y)) - radius;
+
+	return (long)(PIN(away, 0.0f, 3000.0f) * GLASSED_MAP_METRES + 0.5f);
+}
+
 void glassed_map_layout_make(
 	real view_width,
 	real view_height,
@@ -1108,6 +1120,7 @@ static real glassed_map_words(
 	enum royale_player_state state = royale_player_state(player_index);
 	struct royale_beam_hud_state beam;
 	real_point3d origin;
+	real_point2d ring;
 	boolean on_island = unit_index != NONE && (state == ROYALE_PLAYER_ALIVE || state == ROYALE_PLAYER_DOWNED);
 	wchar_t text[64];
 
@@ -1123,10 +1136,10 @@ static real glassed_map_words(
 	{
 		if (beam.depth > 0.0f)
 			y = glassed_map_column_line(view, y, GLASSED_MAP_RED, L"You are in the fire.");
-		else
+		else if (royale_beam_ring_point(&ring))
 		{
-			usnprintf(text, NUMBEROF(text) - 1, L"The fire is %dm from you.",
-				(int)(MIN(-beam.depth, 3000.0f) * GLASSED_MAP_METRES + 0.5f));
+			usnprintf(text, NUMBEROF(text) - 1, L"The fire is %ldm from you.",
+				glassed_map_fire_metres(ring.x, ring.y, model->radius, origin.x, origin.y));
 			y = glassed_map_column_line(view, y, GLASSED_MAP_TEXT, text);
 		}
 		/* (safe: past where the next surge lands) */

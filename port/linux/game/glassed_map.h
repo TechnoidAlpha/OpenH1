@@ -53,6 +53,11 @@ real glassed_map_contour(real height, real slope, real step, real offset, real w
 lobby to its end, before the results (phase: enum royale_phase) */
 boolean glassed_map_shown(boolean glassed, short phase);
 
+/* how far (metres) a place is from the fire's front, a ring of a radius
+about its point; 0 inside it (the beam's own depth is the nearer of this
+and the island's bounds, which glass as well: royale_beam.c) */
+long glassed_map_fire_metres(real ring_x, real ring_y, real radius, real x, real y);
+
 /* where the screen's parts are in a view (the HUD's units) */
 struct glassed_map_layout
 {

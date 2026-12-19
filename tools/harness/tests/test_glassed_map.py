@@ -12,8 +12,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run, structure  # noqa: E402
 
-CASES = ["box", "place", "off-map", "picture", "contours", "wash", "ring", "names", "facing", "layout", "shown", "held-glassed", "held-royale",
-         "held-results"]
+CASES = ["box", "place", "off-map", "picture", "contours", "wash", "ring", "names", "facing", "fire-metres",
+         "layout", "shown", "held-glassed", "held-royale", "held-results"]
 
 # a fault, the case that must catch it, and the check's message it must fail at
 NEGATIVE_CONTROLS = {
@@ -80,6 +80,9 @@ NEGATIVE_CONTROLS = {
     # ... and a quarter turn off
     "facing-turned": (("return atan2f(down, across) - 0.5f * GLASSED_MAP_PI;", "return atan2f(down, across);"), "facing",
                       "the arrow points"),
+    # the way to the ring's point given for the way to the fire
+    "fire-from-point": (("(y - ring_y) * (y - ring_y)) - radius;", "(y - ring_y) * (y - ring_y));"), "fire-metres",
+                        "the fire"),
     # split screen given the whole panel
     "layout-no-compact": (("layout->compact = scale < GLASSED_MAP_COMPACT_UNDER;", "layout->compact = FALSE;"), "layout",
                           "compact"),
@@ -143,7 +146,7 @@ def generated(fault=None):
                 "glassed_map_spline", "glassed_map_grey", "glassed_map_picture_grey", "glassed_map_static",
                 "glassed_map_shade_lines_row", "glassed_map_wash")),
             *(function(screen, name) for name in (
-                "glassed_map_shown", "glassed_map_layout_make", "glassed_map_world_point", "glassed_map_model_point",
+                "glassed_map_shown", "glassed_map_fire_metres", "glassed_map_layout_make", "glassed_map_world_point", "glassed_map_model_point",
                 "glassed_map_keep", "glassed_map_gap_add", "glassed_map_label_add", "glassed_map_name_room",
                 "glassed_map_name_place", "glassed_map_turn", "glassed_map_marker", "glassed_map_line_open",
                 "glassed_map_ring", "glassed_map_draw", "glassed_map_let_go")),
@@ -191,6 +194,8 @@ CALLS = {
                                             "*at = glassed_map_name_place(view, *at, &x, &y, half, tall);"),
     "every marker takes its room": (SCREEN, "glassed_map_screen",
                                     "glassed_map_marker_label(view, &model->markers[index], marker_x[index], marker_y[index]);"),
+    "the fire's distance is the ring's": (SCREEN, "glassed_map_words",
+                                          "glassed_map_fire_metres(ring.x, ring.y, model->radius, origin.x, origin.y)"),
     "the red is refreshed": (SCREEN, "glassed_map_screen", "wash = glassed_map_wash("),
     "the fire's front is drawn": (SCREEN, "glassed_map_screen",
                                   "glassed_map_ring(view, ring_x, ring_y, model->radius * layout->units_per_world, FALSE,"),
