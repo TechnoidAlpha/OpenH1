@@ -792,11 +792,11 @@ void terr_eval_snow_surface(vec2 p_m, vec2 pom_ray_m, vec3 v, vec3 sun_dir, floa
     float crust = smoothstep(0.24, 0.78, 0.54 * crust_tex + 0.36 * macro.z + 0.30 * ice_hue);
     float glint = terr_snow_glint(p_m, v, sun_dir, px_m, dist_m, crust, sun_vis);
 
-    // Sculpted sastrugi self-shadowing + cool glacial cyan-blue subsurface scattering in troughs
-    float trough_occ = clamp((1.0 - sun_vis) * 1.15 + (1.0 - sh_ao) * 0.85 + max(0.0, 0.50 - h_s) * 0.55, 0.0, 1.0);
-    vec3 crest_sun = mix(vec3(1.00, 1.00, 1.01), vec3(1.06, 1.04, 1.01), smoothstep(0.54, 0.86, h_s) * sun_vis);
-    vec3 sss_tint = mix(crest_sun, vec3(0.56, 0.77, 0.98), trough_occ * 0.76);
-    vec3 crust_tint = mix(vec3(1.02, 1.015, 1.01), vec3(0.90, 0.96, 1.05), crust * 0.52);
+    // Sculpted sastrugi self-shadowing + natural cool subsurface tint in troughs (preserving retail albedo)
+    float trough_occ = clamp((1.0 - sun_vis) * 1.05 + (1.0 - sh_ao) * 0.75 + max(0.0, 0.50 - h_s) * 0.45, 0.0, 1.0);
+    vec3 crest_sun = mix(vec3(1.00, 1.00, 1.00), vec3(1.04, 1.03, 1.01), smoothstep(0.54, 0.86, h_s) * sun_vis);
+    vec3 sss_tint = mix(crest_sun, vec3(0.76, 0.87, 0.98), trough_occ * 0.42);
+    vec3 crust_tint = mix(vec3(1.01, 1.01, 1.00), vec3(0.95, 0.98, 1.02), crust * 0.38);
 
     out_col = albedo * snow_mul * macro.w * sss_tint * crust_tint * mix(0.68, 1.04, sun_vis);
     // Band-limited direct-sun crystal sparkle lift (clamped cleanly -> zero ReBLUR fireflies)
@@ -870,20 +870,24 @@ void terr_eval_glacial_ice(vec2 p_m, vec3 v, vec3 sun_dir, float px_m, float dis
     float snow_collar = smoothstep(0.62, 0.84, 0.60 * macro.z + 0.24 * drift_h + 0.22 * frost_tex);
     float glint = terr_snow_glint(p_m, v, sun_dir, px_m, dist_m, 0.70, 1.0) * (0.20 + 0.80 * snow_collar);
 
-    // Deep sapphire/cyan Beer-Lambert subsurface absorption + 3-depth internal fracture planes
-    float ice_luma = max(dot(albedo, TERR_LUM), 0.16);
-    vec3 abyss = mix(vec3(0.05, 0.24, 0.46), vec3(0.16, 0.48, 0.72), cloud_deep);
-    vec3 mid_sapphire = mix(albedo * vec3(0.42, 0.78, 1.04), vec3(0.24, 0.64, 0.90) * ice_luma * 1.45, 0.45);
-    vec3 col = mix(abyss, mid_sapphire, 0.45 + 0.45 * cloud_mid) * macro.w;
-    // Deep cyan-blue internal fracture sheets + bright crisp shallow stress cracks
-    col = mix(col, vec3(0.14, 0.54, 0.84) * (0.55 + 0.85 * ice_luma), vein_deep * 0.65);
-    col = mix(col, vec3(0.46, 0.84, 1.00) * (0.65 + 0.55 * ice_luma), vein_mid * 0.62);
-    col = mix(col, vec3(0.84, 0.95, 1.00), vein_shallow * 0.58);
+    // Albedo-faithful Beer-Lambert optical modulation + 3-depth internal frost fracture planes:
+    // preserves Bungie's exact retail slate/ice color while letting glossy Fresnel + path-traced sky
+    // reflections carry real physical ice appearance (zero synthetic blue-paint override!).
+    float ice_luma = max(dot(albedo, TERR_LUM), 0.14);
+    vec3 depth_mod = mix(vec3(0.84, 0.91, 0.97), vec3(1.03, 1.03, 1.02), 0.45 + 0.55 * cloud_mid);
+    vec3 col = albedo * depth_mod * mix(0.90, 1.04, cloud_deep) * macro.w;
+    // Subtle internal parallax stress fractures (pale frost-white / cool-grey, never neon cyan)
+    vec3 deep_crack = mix(albedo * vec3(0.82, 0.92, 1.02), vec3(0.55, 0.66, 0.76) * (0.65 + 0.65 * ice_luma), 0.30);
+    vec3 mid_crack  = mix(albedo * 1.16, vec3(0.76, 0.83, 0.89), 0.25);
+    vec3 top_crack  = mix(albedo * 1.28, vec3(0.88, 0.92, 0.96), 0.38);
+    col = mix(col, deep_crack, vein_deep * 0.34);
+    col = mix(col, mid_crack,  vein_mid * 0.36);
+    col = mix(col, top_crack,  vein_shallow * 0.42);
 
-    // Powdery white-cyan snow-drift collar overlay
-    vec3 collar_col = mix(vec3(0.76, 0.87, 0.96), vec3(0.92, 0.96, 1.00), smoothstep(0.40, 0.85, drift_h)) * macro.w;
-    col = mix(col, collar_col, snow_collar * 0.88);
-    col += vec3(0.04, 0.05, 0.065) * glint;
+    // Subtle powdery frost/snow-drift collar overlay anchored to retail luminance
+    vec3 collar_col = mix(albedo * 1.12, vec3(0.84, 0.88, 0.92), 0.50) * macro.w;
+    col = mix(col, collar_col, snow_collar * 0.52);
+    col += vec3(0.035, 0.042, 0.050) * glint;
 
     out_col = clamp(col, 0.0, 1.0);
     // Mirror-smooth top ice glaze (minimal normal tilt) vs sculpted powdery snow collars
@@ -2233,15 +2237,16 @@ void cliff_pbr_eval(int quality, int profile, vec3 p, vec3 face_n, vec3 base_n, 
         float ice_r;
         terr_eval_glacial_ice(ice_p_m, v_wall, sun_dir, px_m, dist_m, base, macro,
             ice_col, ice_slp, ice_r, ice_f0, ice_f90);
-        // Glacial ice wall uses smooth glaze/collar normals (never wavy sedimentary rock shelves)
+        // Glacial ice wall preserves Bungie's exact retail cliff palette + smooth glaze normals
         world_slope = (tw.x >= tw.y) ? vec3(0.0, ice_slp.x, ice_slp.y) : vec3(ice_slp.x, 0.0, ice_slp.y);
-        col = mix(ice_col, base * vec3(0.76, 0.92, 1.05), 0.28);
+        col = mix(base * macro.w, ice_col, 0.65);
 
         float snow_cap = smoothstep(0.48, 0.82, fn.z + 0.12 * macro.x);
         float glint = terr_snow_glint(p_m, v, sun_dir, px_m, dist_m, 0.62, sun_vis) * snow_cap;
-        vec3 cap_col = mix(vec3(0.68, 0.82, 0.96), vec3(0.88, 0.94, 0.99), sun_vis) * macro.w;
-        col = mix(col, cap_col, snow_cap * 0.84) + vec3(0.04, 0.05, 0.065) * glint;
-        rough = clamp(mix(ice_r, 0.72 - 0.22 * glint, snow_cap), 0.04, 0.88);
+        vec3 cap_col = mix(vec3(0.76, 0.82, 0.89), vec3(0.90, 0.93, 0.97), sun_vis) * macro.w;
+        col = mix(col, cap_col, snow_cap * 0.78) + vec3(0.035, 0.042, 0.050) * glint;
+        // Frosted alpine ice cliff wall: crisp icy specular (0.14..0.28) without turning into a mirror-blue wall
+        rough = clamp(mix(max(ice_r + 0.10, 0.14), 0.74 - 0.20 * glint, snow_cap), 0.12, 0.88);
         f0 = mix(ice_f0, vec3(0.042 + 0.05 * glint), snow_cap);
         f90 = mix(ice_f90, vec3(0.78), snow_cap);
     }

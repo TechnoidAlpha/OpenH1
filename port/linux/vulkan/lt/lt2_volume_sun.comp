@@ -272,10 +272,14 @@ vec3 volume_sun(ivec2 pixel, ivec2 texel, float seen, bool surface_present)
         uint bit = 1u << uint(s & 31);
         if (weighed && (edges[s >> 5] & bit) != 0u)
         {
-            // Continuous C0 feather across the outer ring of the 3x3 VOLUME_EDGES footprint so temporal lag
-            // residual never creates 24px block steps at the boundary during camera pans.
+            // Full 1.0 cancellation whenever ANY of the 4 active bilinear footprint cells
+            // (base, base+(1,0), base+(0,1), base+(1,1) = edge_nbr[4,5,7,8]) carries the shadow edge,
+            // so (1 - edge_w) never leaves a raw 160x90 froxel stair-step uncancelled.
+            // Feather smoothly only across the outer guard ring (edge_nbr[0,1,2,3,6]).
             float edge_w = 0.0;
-            if ((edge_nbr[4][s >> 5] & bit) != 0u)
+            uint bil_mask = (edge_nbr[4][s >> 5] | edge_nbr[5][s >> 5] |
+                             edge_nbr[7][s >> 5] | edge_nbr[8][s >> 5]);
+            if ((bil_mask & bit) != 0u)
                 edge_w = 1.0;
             else
             {

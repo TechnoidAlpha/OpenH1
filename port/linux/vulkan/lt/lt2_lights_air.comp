@@ -959,44 +959,26 @@ void main()
                 }
 
                 // Pure-PT air lighting (probes disabled):
-                // 1. Sky canopy occlusion: skip completely when sky ambient is black (indoor maps).
+                // 1. Sky canopy occlusion: pure geometric property of the upper hemisphere (NEVER branched
+                //    on direct sun visibility `sun0_open_air`! Branching sky ambient on `sun0_open_air`
+                //    injected a 160x90 froxel stair-step in e0_sky along every diagonal sun-shadow edge
+                //    that lt2_volume_sun.comp cannot cancel). The 3x3 LDS [1,2,1]x[1,2,1] binomial filter
+                //    in lt2_volume_grid.comp annihilates the 4-state diagonal hash cleanly to 0.000 residual.
                 if (any(greaterThan(still, vec3(1.0e-5))))
                 {
                     if (!wf_sky_seen)
                     {
                         still *= 0.15;
                     }
-                    else if (SPEC_PURE_PT && AIR_SHARC_ON && sun0_open_air && z > 12.0)
-                    {
-                        // Mid/far open sunlit air: already confirmed open to the sun -> skip zenith ray.
-                    }
-                    else if (SPEC_PURE_PT && AIR_SHARC_ON && sharc_hit && sharc_conf >= 12u && z > 12.0)
-                    {
-                        // Mid/far shaded/mixed froxel with high-confidence SHaRC entry: infer smooth
-                        // canopy factor from multi-bounce SHaRC radiance instead of 2 BVH sky rays.
-                        float sky_vis_f = clamp(lt2_luminance(sharc_rad) / max(lt2_luminance(still) * 1.5, 0.08), 0.15, 1.0);
-                        still *= mix(0.15, 1.0, sky_vis_f);
-                    }
                     else
                     {
-                        // Fast hardware opaque-only upper-hemisphere sky canopy probe:
-                        // - Open-air sunlit froxels: 1 opaque zenith ray
-                        // - Shaded/mixed froxels: opaque zenith + 1 spatial-hashed 42-deg diagonal (2 rays)
                         float sky_zen = air_lamp_shadow(p, vec3(0.0, 0.0, 1.0), 64.0);
-                        float sky_vis_f;
-                        if (sun0_open_air)
-                        {
-                            sky_vis_f = sky_zen;
-                        }
-                        else
-                        {
-                            uint diag = uint((column + row * 2 + slice) & 3);
-                            vec3 ddir = vec3(
-                                (diag & 1u) != 0u ? 0.4731468 : -0.4731468,
-                                (diag & 2u) != 0u ? 0.4731468 : -0.4731468,
-                                0.7431448);
-                            sky_vis_f = sky_zen * 0.40 + air_lamp_shadow(p, ddir, 64.0) * 0.60;
-                        }
+                        uint diag = uint((column + row * 2 + slice) & 3);
+                        vec3 ddir = vec3(
+                            (diag & 1u) != 0u ? 0.4731468 : -0.4731468,
+                            (diag & 2u) != 0u ? 0.4731468 : -0.4731468,
+                            0.7431448);
+                        float sky_vis_f = sky_zen * 0.40 + air_lamp_shadow(p, ddir, 64.0) * 0.60;
                         still *= mix(0.15, 1.0, clamp(sky_vis_f, 0.0, 1.0));
                     }
                 }
