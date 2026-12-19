@@ -63,6 +63,7 @@ NEGATIVE_CONTROLS = {
     "squads-more-early": (("players > GLASSED_AI_SQUADS_PLAYERS_MORE ?", "players >= GLASSED_AI_SQUADS_PLAYERS_MORE ?"),
                           "squads_wanted", "8 players want 4"),
     "squads-never-more": (("players > GLASSED_AI_SQUADS_PLAYERS_MOST ?", "FALSE ?"), "squads_wanted", "13 players want 4"),
+    "squads-fourth-never": (("players > GLASSED_AI_SQUADS_PLAYERS_MORE ?", "FALSE ?"), "squads_wanted", "9 players want 3"),
     # the match's seed not taken: every match draws the same squads
     "squads-unseeded": (("unsigned long squads_seed = seed ^ 0x636F766EUL;", "unsigned long squads_seed = 0x636F766EUL;"),
                         "squads_draw", "every seed draws alike"),
@@ -207,6 +208,24 @@ def test_every_function_taken():
     source = read("port/linux/game/glassed_ai_rules.c")
     defined = set(re.findall(r"^(?:static )?\w[\w *]*?\b(glassed_ai_\w+)\(\s*$", source, re.M))
     assert defined == set(FUNCTIONS + HELPERS), f"defined but not taken, or taken but gone: {defined ^ set(FUNCTIONS + HELPERS)}"
+
+
+# the host's drop (glassed_ai.c): as many squads as the players in the match want, nobody who only watches among them
+DROP_CALLS = {
+    "the players are counted": ("glassed_ai_squads_place", "short players = glassed_ai_players();"),
+    "and the squads drawn by them": ("glassed_ai_squads_place",
+                                     "glassed_ai_squads_draw(royale_match_seed(), glassed->covenant_count, "
+                                     "glassed_ai_squads_wanted(players), forced,"),
+    "nobody not in the match or watching": ("glassed_ai_players", "count += state != ROYALE_PLAYER_NONE && state != "
+                                            "ROYALE_PLAYER_SPECTATING && state != ROYALE_PLAYER_ELIMINATED;"),
+}
+
+
+@pytest.mark.parametrize("what", DROP_CALLS)
+def test_the_drop_asks_the_rules(what):
+    inside, call = DROP_CALLS[what]
+    text = function(read("port/linux/game/glassed_ai.c"), inside)
+    assert text.count(call) == 1, f"{what}: {inside} no longer has {call!r} once"
 
 
 @pytest.mark.parametrize("case", CASES)
