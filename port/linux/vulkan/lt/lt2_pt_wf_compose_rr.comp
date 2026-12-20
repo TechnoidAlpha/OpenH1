@@ -33,6 +33,7 @@ layout(local_size_x = 8, local_size_y = 8) in;
 //   bit 3 (8):  DIRECT_SER   - compile zero-PIXEL_MAP direct WF_BUF_RESULTS read (inline SER)
 //   bit 4 (16): DECAL_LIGHT  - compile PT_IMG_DECAL_LIGHT decal/wetness path
 //   exact 32u (@20): GLASS_BOUNDS - dedicated 1-workgroup GPU Glass AABB scanner into WF_BUF_COUNTS[16..58]
+//   bit 6 (64): GUIDE_PREV   - Wave 61A: read canonical 8 B/px PT_IMG_REBLUR_GUIDE_PREV (0 DI_SURF_PREV reads)
 layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0xFFFFFFFFu;
 #define SPEC_CHECKER_DI   ((LT2_SPEC_FLAGS & 1u) != 0u)
 #define SPEC_COMPOSE_AIR  ((LT2_SPEC_FLAGS & 2u) != 0u)
@@ -40,6 +41,7 @@ layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0xFFFFFFFFu;
 #define SPEC_DIRECT_SER   ((LT2_SPEC_FLAGS & 8u) != 0u)
 #define SPEC_DECAL_LIGHT  ((LT2_SPEC_FLAGS & 16u) != 0u)
 #define SPEC_GLASS_BOUNDS (LT2_SPEC_FLAGS == 32u)
+#define SPEC_GUIDE_PREV   ((LT2_SPEC_FLAGS & 0x80000040u) == 64u)
 const bool SPEC_DIRECT_SER_ALWAYS = (LT2_SPEC_FLAGS & 0x80000008u) == 8u;
 
 #define COMPOSE_RR_GRASS_OWNER         0xFFFEu
@@ -1172,10 +1174,20 @@ void main()
                 float prev_d = lt2_fetch(WF_IMG_RR_DIST_PREV, prev).r;
                 if (prev_d > 0.0 && prev_d <= 65000.0 && !isnan(prev_d) && !isinf(prev_d))
                 {
-                    uvec4 prev_surf = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, prev);
                     float expected = (cam_still_static || lt2_first_person(owner))
                         ? depth0 : length(world_p - pass.previous[0].xyz);
-                    if (wf_di_surf_match(surf0, prev_surf, expected, roughness))
+                    bool prev_ok;
+                    if (SPEC_GUIDE_PREV)
+                    {
+                        uvec2 prev_guide = lt2_fetch_uint(PT_IMG_REBLUR_GUIDE_PREV, prev).xy;
+                        prev_ok = wf_guide_prev_match(surf0, prev_guide, expected, roughness);
+                    }
+                    else
+                    {
+                        uvec4 prev_surf = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, prev);
+                        prev_ok = wf_di_surf_match(surf0, prev_surf, expected, roughness);
+                    }
+                    if (prev_ok)
                         hit_distance = prev_d;
                 }
             }

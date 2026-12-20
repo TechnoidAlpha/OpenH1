@@ -17,10 +17,12 @@ Live Wavefront Path Tracing Top-Level Orchestrator:
 
 #include "pt_wf_internal.h"
 #include "pt_config.h"
+#include "pt_denoise.h"
 #include "pt_registry.h"
 #include "pt_transient_pool.h"
 #include "xgpu_vulkan_dlss.h"
 #include "xgpu_vulkan_lt.h"
+#include "xgpu_vulkan_lt2_primary.h"
 #include "xgpu_vulkan_rt.h"
 #include "host.h"
 
@@ -364,9 +366,20 @@ static int pt_wf_dispatch_bounce_stripe(struct xgpu_vulkan_lt2_frame *frame,
 		uint32_t bounce_groups[3];
 		uint32_t bounce_spec = (di->use_fused_resolve ? 1u : 0u) |
 			(layout->use_ray_sort ? 2u : 0u) |
-			(di->rr ? 4u : 0u);
-		const char *bounce_kernel = pt_kernel_key(PT_K_WF_BOUNCE_RAYGEN, bounce_spec,
-			bounce_key, sizeof(bounce_key));
+			(di->rr ? 4u : 0u) |
+			((di->use_quad_di && di->use_half_mat) ? 8u : 0u);
+		const char *bounce_kernel;
+
+		if (di->use_quad_di && di->use_half_mat)
+		{
+			snprintf(bounce_key, sizeof(bounce_key), "lt2_pt_wf_bounce_raygen.comp@%x", bounce_spec);
+			bounce_kernel = bounce_key;
+		}
+		else
+		{
+			bounce_kernel = pt_kernel_key(PT_K_WF_BOUNCE_RAYGEN, bounce_spec,
+				bounce_key, sizeof(bounce_key));
+		}
 
 		if (!di->rr && di->half_res_buf && di->use_checker_di && !di->use_quad_di)
 		{
@@ -529,7 +542,17 @@ static int pt_wf_dispatch_resolve(struct xgpu_vulkan_lt2_frame *frame, const str
 		uint32_t half_spec = (wf->seed[3] & 1u)
 			? ((di->use_quad_di ? 1u : 0u) | 2u | (half_cam_still ? 4u : 0u))
 			: 0u;
-		const char *half_kernel = pt_kernel_key(PT_K_WF_HALF_RESOLVE, half_spec, half_key, sizeof(half_key));
+		const char *half_kernel;
+
+		if (!(di->use_half_mat && di->use_half_reproj && di->use_guide_prev))
+		{
+			snprintf(half_key, sizeof(half_key), "lt2_pt_wf_half_resolve.comp@%x", half_spec | 8u);
+			half_kernel = half_key;
+		}
+		else
+		{
+			half_kernel = pt_kernel_key(PT_K_WF_HALF_RESOLVE, half_spec, half_key, sizeof(half_key));
+		}
 
 		if (!lt2_core_fill(frame, PT_WF_SLOT_COUNTS, 0, 16u, 0, NULL))
 			return 0;
@@ -606,7 +629,8 @@ static int pt_wf_dispatch_resolve(struct xgpu_vulkan_lt2_frame *frame, const str
 				(lt2_state.light_read.reads[7] ? 2u : 0u) |
 				((lt2_state.volume || xgpu_vulkan_lt2_pt_volume_drawn()) ? 4u : 0u) |
 				(((wf->read[3] & WF_READ_FLAG_SER_INLINE_RAYGEN) != 0) ? 8u : 0u) |
-				((fuse_compose && xgpu_vulkan_lt2_decal_light()) ? 16u : 0u);
+				((fuse_compose && xgpu_vulkan_lt2_decal_light()) ? 16u : 0u) |
+				(di->use_guide_prev ? 64u : 0u);
 
 			snprintf(resolve_rr_key, sizeof(resolve_rr_key), "lt2_pt_wf_compose_rr.comp@%x", crr_spec);
 			resolve_kernel = resolve_rr_key;
@@ -773,6 +797,27 @@ int pt_wf_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], i
 	 * Never emit PT_READ_FLAG_INTERLEAVED (pt_denoise, compose_pt.frag,
 	 * lt2_light_read.glsl, and xgpu_spirv.c:rt_bounce_add all read contiguous coords). */
 	di.use_half_mat = use_half_resolve && di.use_fused_decoupled_di && pt_wf_half_mat_ready();
+	/* Wave 61A: Bind canonical 8 B/px previous-frame REBLUR_GUIDE (slot 89) for single-surface
+	 * history across Stage 1A DI, Stage 4 half_resolve, and DLSS-RR compose_rr. */
+	{
+		struct xgpu_vulkan_image *guide_curr_prim = (frame->scale == 1)
+			? xgpu_vulkan_lt2_primary_reblur_guide(frame->width, frame->height, frame->rectangle, number)
+			: NULL;
+		struct xgpu_vulkan_image *guide_prev = NULL;
+
+		if (frame_history && frame->scale == 1)
+		{
+			guide_prev = xgpu_vulkan_lt2_primary_reblur_guide_prev(
+				frame->width, frame->height, frame->rectangle, number);
+			if (!guide_prev && !rr)
+				guide_prev = pt_denoise_prev_guide(frame->width, frame->height, frame->rectangle, number);
+			if (guide_prev && guide_prev == guide_curr_prim)
+				guide_prev = NULL;
+		}
+		xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_GUIDE_PREV, guide_prev);
+		di.use_guide_prev = frame_history ? (guide_prev != NULL) : (guide_curr_prim != NULL || (!rr && pt_denoise_enabled()));
+		di.use_half_reproj = half_res_buf && di.use_guide_prev;
+	}
 	{
 		int use_ser_inline_raygen = layout.use_ser && rr && use_fused_resolve &&
 			!use_restir_gi && !use_restir_spec && !use_checker_di && !use_quad_di && !half_res_buf &&
@@ -817,9 +862,15 @@ int pt_wf_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], i
 	}
 
 	if (layout.use_lamp_grid && !layout.use_lamp_bvh && !pt_wf_di_update_lamp_grid(frame, &wf))
+	{
+		xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_GUIDE_PREV, NULL);
 		return 0;
+	}
 	if (layout.use_sharc && !pt_wf_sharc_prepare(frame, generation))
+	{
+		xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_GUIDE_PREV, NULL);
 		return 0;
+	}
 
 	pt_wf_di_prepare_regir(frame, &di, &wf);
 
@@ -827,7 +878,10 @@ int pt_wf_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], i
 	 * air runs either via 1-frame reprojected DLSS-RR async compute (overlapped with Tensor
 	 * Cores) or inline right before lt2_pt_wf_reuse.comp. */
 	if (!pt_wf_di_dispatch_stage1a(frame, &di, groups, rect_w, rect_h, layout.hits_cap, &wf))
+	{
+		xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_GUIDE_PREV, NULL);
 		return 0;
+	}
 
 	/* Acquire Phase 1 transient scratch targets ONCE per frame before stripe 0 writes them. */
 	{
@@ -858,7 +912,10 @@ int pt_wf_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], i
 		wf.wf[2] = layout.max_rays;
 		if (!pt_wf_dispatch_bounce_stripe(frame, &di, &layout, y0, y1, raygen_groups, combine_groups,
 			writes_bounce, bounce_wc, writes_trace, trace_wc, &wf))
+		{
+			xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_GUIDE_PREV, NULL);
 			return 0;
+		}
 	}
 	if (sun_probe_this_frame && !lt2_pt.sun_absent_this_frame)
 		pt_wf_sun_vis_capture(frame);
@@ -869,13 +926,17 @@ int pt_wf_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], i
 	{
 		if (!pt_wf_dispatch_resolve(frame, &di, &layout, groups, rect_w, rect_h,
 			fuse_compose_ready, use_half_resolve, air_kicked, &wf))
+		{
+			xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_GUIDE_PREV, NULL);
 			return 0;
+		}
 	}
 	else
 	{
 		lt2_pt.gi_valid = 0;
 		lt2_pt.spec_valid = 0;
 	}
+	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_GUIDE_PREV, NULL);
 	if (lt2_pt.probe_xy)
 		pt_wf_probe_read(frame);
 	lt2_pt.sharc_async_pending = 0;

@@ -28,13 +28,15 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 
 // Specialization constant bitmask (xgpu_vulkan_lt2.c "@<hex>"):
-//   bit 0 (1): PRIM_RAD - skip non-anchor matte/sky WF_BUF_PIXEL_MAP writes
-//   bit 1 (2): RAY_SORT - compile 128-bin global ray-sort histogram path
-//   bit 2 (4): RR       - compile DLSS-RR path (disables half-res row-split)
+//   bit 0 (1): PRIM_RAD      - skip non-anchor matte/sky WF_BUF_PIXEL_MAP writes
+//   bit 1 (2): RAY_SORT      - compile 128-bin global ray-sort histogram path
+//   bit 2 (4): RR            - compile DLSS-RR path (disables half-res row-split)
+//   bit 3 (8): QUAD_HALF_MAT - Wave 61A: quad_di + compact WF_IMG_HALF_MAT (0 DI_SURF_CURR, 0 PT_MAT reads)
 layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0xFFFFFFFFu;
-#define SPEC_PRIM_RAD ((LT2_SPEC_FLAGS & 1u) != 0u)
-#define SPEC_RAY_SORT ((LT2_SPEC_FLAGS & 2u) != 0u)
-#define SPEC_RR       ((LT2_SPEC_FLAGS & 4u) != 0u)
+#define SPEC_PRIM_RAD      ((LT2_SPEC_FLAGS & 1u) != 0u)
+#define SPEC_RAY_SORT      ((LT2_SPEC_FLAGS & 2u) != 0u)
+#define SPEC_RR            ((LT2_SPEC_FLAGS & 4u) != 0u)
+#define SPEC_QUAD_HALF_MAT ((LT2_SPEC_FLAGS & 0x80000008u) == 8u)
 
 shared uint s_bucket_base[WF_RAY_BUCKETS];
 shared uint s_hist[WF_RAY_SORT_BINS];
@@ -113,24 +115,23 @@ bool bounce_primary_vertex_from_surf(ivec2 pixel, ivec2 half_px, bool use_half_m
     v.triangle = LT2_BAKE_NO_TRIANGLE;
     v.diffuse = vec3(1.0);
     v.cone = vec2(max(depth * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4), 0.0);
-    bool maybe_foliage = two_sided ||
-        (v.owner != 0u && !lt2_first_person(v.owner) &&
-         v.roughness >= 0.30 && max(v.f0.r, max(v.f0.g, v.f0.b)) <= 0.10);
-    v.foliage = maybe_foliage && ((lt2_fetch_uint(WF_IMG_PT_MAT, pixel).y & (1u << 30u)) != 0u);
+    // Wave 61A: is_foliage is packed directly in WF_IMG_HALF_MAT.y[31] by di_fused_decoupled
+    // (eliminating the cold full-res WF_IMG_PT_MAT read completely on half-res anchors).
+    v.foliage = (hmat.y & 0x80000000u) != 0u;
     v.foliage_trans = v.foliage ? wf_decode_foliage_trans(pixel) : 0.0;
     return true;
 }
 
 void main()
 {
-    bool checker = (own.seed.w & WF_FLAG_CHECKER_DI) != 0u;
-    bool quad_di = (own.seed.w & WF_FLAG_QUAD_DI) != 0u;
-    bool half_res_buf = !SPEC_RR && (own.seed.w & WF_FLAG_HALF_RES_BUF) != 0u;
+    bool checker = SPEC_QUAD_HALF_MAT ? true : ((own.seed.w & WF_FLAG_CHECKER_DI) != 0u);
+    bool quad_di = SPEC_QUAD_HALF_MAT ? true : ((own.seed.w & WF_FLAG_QUAD_DI) != 0u);
+    bool half_res_buf = SPEC_QUAD_HALF_MAT ? true : (!SPEC_RR && (own.seed.w & WF_FLAG_HALF_RES_BUF) != 0u);
     bool ray_sort = SPEC_RAY_SORT && (own.seed.w & WF_FLAG_RAY_SORT) != 0u;
     bool restir_gi = (own.seed.w & WF_FLAG_RESTIR_GI) != 0u;
     bool restir_spec = (own.seed.w & WF_FLAG_RESTIR_SPEC) != 0u;
     ivec2 half_size = (pass.rectangle.zw - pass.rectangle.xy + 1) >> 1;
-    bool row_split = half_res_buf && checker && !quad_di;
+    bool row_split = !SPEC_QUAD_HALF_MAT && half_res_buf && checker && !quad_di;
 
     ivec2 pixel;
     ivec2 half_px = ivec2(0);
@@ -177,13 +178,13 @@ void main()
         in_stripe = (pixel.x < pass.rectangle.z && px_y < int(own.wf.y));
     }
 
-    bool is_anchor = quad_di || (row_split ? !is_odd_wg : wf_gi_half_anchor(pixel));
-    bool use_half_mat = use_half_surf && (own.read.w & WF_READ_FLAG_HALF_MAT) != 0;
+    bool is_anchor = SPEC_QUAD_HALF_MAT ? true : (quad_di || (row_split ? !is_odd_wg : wf_gi_half_anchor(pixel)));
+    bool use_half_mat = SPEC_QUAD_HALF_MAT ? true : (use_half_surf && (own.read.w & WF_READ_FLAG_HALF_MAT) != 0);
     uvec4 surf0 = uvec4(0u);
     uint pmap_hint = 0u;
     if (in_stripe)
     {
-        surf0 = use_half_surf
+        surf0 = (SPEC_QUAD_HALF_MAT || use_half_surf)
             ? lt2_fetch_uint(WF_IMG_HALF_SURF_CURR, half_px)
             : lt2_fetch_uint(WF_IMG_DI_SURF_CURR, pixel);
         if (!half_res_buf || is_anchor)

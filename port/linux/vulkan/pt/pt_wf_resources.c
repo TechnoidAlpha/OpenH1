@@ -153,7 +153,7 @@ int pt_wf_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int rr,
 	const int img_prim_rad = LT2_IMAGE_OWN_DIRECT + 5;
 	const int img_pre_transp = LT2_IMAGE_OWN_DIRECT + 6;
 	const int img_res_temp = LT2_IMAGE_OWN_DIRECT + 7;
-	const int img_half_surf_prev = LT2_IMAGE_OWN_MOVERS + 0;
+	const int img_half_reproj = LT2_IMAGE_OWN_MOVERS + 0;
 	const int img_half_surf_curr = LT2_IMAGE_OWN_MOVERS + 1;
 	const int img_gi_res_pos_prev = LT2_IMAGE_OWN_MOVERS + 2;
 	const int img_indirect_half = LT2_IMAGE_OWN_MOVERS + 3;
@@ -207,11 +207,20 @@ int pt_wf_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int rr,
 	{
 		lt2_pt.di_res[k] = xgpu_vulkan_lt2_image(lt2_pt.di_res[k], di_res_fmt, di_w, di_h);
 		lt2_pt.di_surf[k] = lt2_core_pt_gbuf_image(lt2_pt.di_surf[k], frame->width, frame->height, 1, need_gbuf_storage);
-		if (half_res)
-			lt2_pt.half_surf[k] = xgpu_vulkan_lt2_image(lt2_pt.half_surf[k], XGPU_VULKAN_FORMAT_RGBA32_UINT, half_w, half_h);
 		if (!lt2_pt.di_res[k] || !lt2_pt.di_surf[k] || !xgpu_vulkan_image_storage(lt2_pt.di_res[k]) ||
-			(need_gbuf_storage && !xgpu_vulkan_image_storage(lt2_pt.di_surf[k])) ||
-			(half_res && (!lt2_pt.half_surf[k] || !xgpu_vulkan_image_storage(lt2_pt.half_surf[k]))))
+			(need_gbuf_storage && !xgpu_vulkan_image_storage(lt2_pt.di_surf[k])))
+			return 0;
+	}
+	if (half_res)
+	{
+		/* Wave 61A: half_surf[0] is the single non-ping-ponged current half-res surface
+		 * (HALF_SURF_PREV deleted); half_surf[1] holds self-contained 8 B/anchor RG32_UINT
+		 * WF_IMG_HALF_REPROJ (2x smaller than deleted 16 B/anchor HALF_SURF_PREV and carries
+		 * prev_depth_f16 + prev_face_oct16 so wf_half_resolve reads zero full-res REBLUR_GUIDE_PREV). */
+		lt2_pt.half_surf[0] = xgpu_vulkan_lt2_image(lt2_pt.half_surf[0], XGPU_VULKAN_FORMAT_RGBA32_UINT, half_w, half_h);
+		lt2_pt.half_surf[1] = xgpu_vulkan_lt2_image(lt2_pt.half_surf[1], XGPU_VULKAN_FORMAT_RG32_UINT, half_w, half_h);
+		if (!lt2_pt.half_surf[0] || !xgpu_vulkan_image_storage(lt2_pt.half_surf[0]) ||
+			!lt2_pt.half_surf[1] || !xgpu_vulkan_image_storage(lt2_pt.half_surf[1]))
 			return 0;
 	}
 	lt2_pt.wf_mat = lt2_core_pt_gbuf_image(lt2_pt.wf_mat, frame->width, frame->height, 0, need_gbuf_storage);
@@ -221,8 +230,8 @@ int pt_wf_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int rr,
 	xgpu_vulkan_lt2_set_image(frame, img_res_curr, lt2_pt.di_res[curr_idx]);
 	xgpu_vulkan_lt2_set_image(frame, img_surf_prev, lt2_pt.di_surf[prev_idx]);
 	xgpu_vulkan_lt2_set_image(frame, img_surf_curr, lt2_pt.di_surf[curr_idx]);
-	xgpu_vulkan_lt2_set_image(frame, img_half_surf_prev, half_res ? lt2_pt.half_surf[prev_idx] : NULL);
-	xgpu_vulkan_lt2_set_image(frame, img_half_surf_curr, half_res ? lt2_pt.half_surf[curr_idx] : NULL);
+	xgpu_vulkan_lt2_set_image(frame, img_half_reproj, half_res ? lt2_pt.half_surf[1] : NULL);
+	xgpu_vulkan_lt2_set_image(frame, img_half_surf_curr, half_res ? lt2_pt.half_surf[0] : NULL);
 	xgpu_vulkan_lt2_set_image(frame, img_pt_mat, lt2_pt.wf_mat);
 
 	if (rr && frame->scale == 1)

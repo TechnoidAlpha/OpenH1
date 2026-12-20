@@ -42,8 +42,9 @@ layout(local_size_x = 8, local_size_y = 8) in;
 //   bit 2 (4):  INLINE_DI_VIS - Wave 24B: trace DI/sun/changing shadow rays inline (skips lt2_pt_wf_di_vis.comp)
 //   bit 3 (8):  RR            - compile DLSS-RR path
 //   bit 4 (16): HAS_CHANGING  - compile changing-light cell loop & flashlight check
-//   bit 5 (32): REGIR         - compile World-Space ReGIR 2-cascade clipmap O(1) lookup
-//   bit 6 (64): HAS_SUN       - compile sun shadow ray emission & outdoor_sun_dom
+//   bit 5 (32):  REGIR            - compile World-Space ReGIR 2-cascade clipmap O(1) lookup
+//   bit 6 (64):  HAS_SUN          - compile sun shadow ray emission & outdoor_sun_dom
+//   bit 7 (128): LEGACY_SURF_PREV - fallback to 16 B/px WF_IMG_DI_SURF_PREV (0 = canonical 8 B/px REBLUR_GUIDE_PREV)
 layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0xFFFFFFFFu;
 #define SPEC_RR_GUIDES         ((LT2_SPEC_FLAGS & 1u) != 0u)
 #define SPEC_PRIM_RAD          ((LT2_SPEC_FLAGS & 2u) != 0u)
@@ -52,6 +53,7 @@ layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0xFFFFFFFFu;
 #define SPEC_HAS_CHANGING      ((LT2_SPEC_FLAGS & 16u) != 0u)
 #define SPEC_REGIR             ((LT2_SPEC_FLAGS & 32u) != 0u)
 #define SPEC_HAS_SUN           ((LT2_SPEC_FLAGS & 64u) != 0u)
+#define SPEC_LEGACY_SURF_PREV  ((LT2_SPEC_FLAGS & 128u) != 0u)
 // Compile-time invariants when specialized (bit 31 clear; pt_wavefront.c):
 //   - SPEC_PRIM_RAD_ALWAYS => prim_rad == true && default_light == false (fused DI never runs default_light)
 //   - SPEC_RR_ALWAYS / SPEC_RR_NEVER => exact compile-time rr; SPEC_RR_GUIDES_ALWAYS => exact fuse_rr_guides
@@ -63,6 +65,7 @@ const bool SPEC_REGIR_ALWAYS     = (LT2_SPEC_FLAGS & 0x80000020u) == 32u;
 #define PT_DI_PRIM_RAD_ALWAYS  SPEC_PRIM_RAD_ALWAYS
 #define PT_DI_IS_RR            (SPEC_RR_ALWAYS || (!SPEC_RR_NEVER && (own.seed.w & WF_FLAG_RR) != 0u))
 #define PT_DI_RR_GUIDES_ALWAYS SPEC_RR_GUIDES_ALWAYS
+#define PT_DI_USE_GUIDE_PREV   (!SPEC_LEGACY_SURF_PREV)
 
 // 1.5 KB 0-cycle 8x8 LDS tile for spatial reuse (zero VRAM neighbor reads, zero ray-compaction LDS).
 shared uvec4 s_di_surf[64];
@@ -88,8 +91,9 @@ shared uvec2 s_di_res[64];
 //   x[31]     = valid (1u)
 //   y[0..23]  = 8-8-8 sqrt-encoded f90 RGB
 //   y[24..30] = 7-bit fine oct.y residual around surf.y[24..31]
-//   y[31]     = has_motion (1u iff mat.w != 0u; 0u on all static BSP/scenery -> zero PT_MAT reads)
-uvec2 di_pack_half_mat(uvec4 surf, vec3 f0, vec3 f90, uint mat_x, uint mat_w)
+//   y[31]     = is_foliage (Wave 61A: eliminates WF_IMG_PT_MAT from wf_bounce_raygen;
+//               half_resolve uses WF_IMG_HALF_REPROJ and no longer needs has_motion!)
+uvec2 di_pack_half_mat(uvec4 surf, vec3 f0, vec3 f90, uint mat_x, bool is_foliage)
 {
     vec2 oct_base = unpackSnorm4x8(surf.y >> 16u).xy;
     vec2 oct_err = (unpackSnorm2x16(mat_x) - oct_base) * 127.0;
@@ -97,7 +101,7 @@ uvec2 di_pack_half_mat(uvec4 surf, vec3 f0, vec3 f90, uint mat_x, uint mat_w)
     uint hm_x = (packUnorm4x8(vec4(sqrt(clamp(f0, 0.0, 1.0)), 0.0)) & 0x00FFFFFFu) |
         (oct_fine.x << 24u) | 0x80000000u;
     uint hm_y = (packUnorm4x8(vec4(sqrt(clamp(f90, 0.0, 1.0)), 0.0)) & 0x00FFFFFFu) |
-        (oct_fine.y << 24u) | (mat_w != 0u ? 0x80000000u : 0u);
+        (oct_fine.y << 24u) | (is_foliage ? 0x80000000u : 0u);
     return uvec2(hm_x, hm_y);
 }
 
@@ -149,7 +153,7 @@ void main()
             {
                 uvec4 m_off = lt2_fetch_uint(WF_IMG_PT_MAT, partner);
                 uvec2 hm_off = ((m_off.y & (1u << 31u)) != 0u)
-                    ? di_pack_half_mat(s_off, wf_unpack_u10_rgb(m_off.y), wf_unpack_u10_rgb(m_off.z), m_off.x, m_off.w)
+                    ? di_pack_half_mat(s_off, wf_unpack_u10_rgb(m_off.y), wf_unpack_u10_rgb(m_off.z), m_off.x, (m_off.y & (1u << 30u)) != 0u)
                     : uvec2(0u);
                 imageStore(lt2_uint_out[WF_IMG_HALF_MAT], partner_hp, uvec4(hm_off, 0u, 0u));
             }
@@ -190,7 +194,7 @@ void main()
         if (is_half_anchor)
         {
             ivec2 half_px = quad_di ? ivec2(swz_gid) : ((pixel - pass.rectangle.xy) >> 1);
-            uvec2 hm = present ? di_pack_half_mat(surf0, v.f0, v.f90, g_unused.x, g_unused.w) : uvec2(0u);
+            uvec2 hm = present ? di_pack_half_mat(surf0, v.f0, v.f90, g_unused.x, v.foliage) : uvec2(0u);
             imageStore(lt2_uint_out[WF_IMG_HALF_MAT], half_px, uvec4(hm, 0u, 0u));
         }
     }

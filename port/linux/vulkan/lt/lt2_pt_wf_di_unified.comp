@@ -29,13 +29,15 @@ layout(local_size_x = 8, local_size_y = 8) in;
 //   bit 1 (2):  VIS_MASK  - 64-subtree tile visibility mask (stripped on compact arenas / ReGIR)
 //   bit 2 (4):  REGIR     - World-Space ReGIR 2-cascade clipmap O(1) lookup
 //   bit 3 (8):  HAS_SUN   - enable outdoor_sun_dom fast-path only when sun is actually visible
-//   bit 4 (16): IS_RR     - DLSS-RR active with VisBuf pre-written RR guides (0 RR writes, 0 half-res reads)
+//   bit 4 (16): IS_RR      - DLSS-RR active with VisBuf pre-written RR guides (0 RR writes, 0 half-res reads)
+//   bit 5 (32): GUIDE_PREV - read canonical 8 B/px PT_IMG_REBLUR_GUIDE_PREV (0 16 B/px DI_SURF_PREV reads)
 layout(constant_id = 0) const uint WF_DI_SPEC = 3u;
 const bool SPEC_RR_GUIDES = (WF_DI_SPEC & 1u) != 0u;
 const bool SPEC_VIS_MASK = (WF_DI_SPEC & 2u) != 0u;
 const bool SPEC_REGIR = (WF_DI_SPEC & 4u) != 0u;
 const bool SPEC_HAS_SUN = (WF_DI_SPEC & 8u) != 0u;
 const bool SPEC_IS_RR = (WF_DI_SPEC & 16u) != 0u;
+const bool SPEC_GUIDE_PREV = (WF_DI_SPEC & 32u) != 0u;
 
 // 64-bit tile-coherent Light BVH visibility mask (dead-stripped when !SPEC_VIS_MASK).
 shared uvec2 s_tile_vis_mask;
@@ -45,6 +47,7 @@ shared uvec2 s_tile_vis_mask;
 // under DLSS-RR, di_camera_still(), half_res_buf, and quad_di are compile-time false.
 #define PT_DI_IS_RR            (SPEC_RR_GUIDES || SPEC_IS_RR || ((own.seed.w & WF_FLAG_RR) != 0u))
 #define PT_DI_RR_GUIDES_ALWAYS SPEC_RR_GUIDES
+#define PT_DI_USE_GUIDE_PREV   SPEC_GUIDE_PREV
 #include "pt_di_stage1a.glsl"
 
 void main()

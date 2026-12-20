@@ -92,6 +92,25 @@ static struct
 	struct xgpu_vulkan_image *bloom_mips[PT_BLOOM_MIPS];
 	uint32_t bloom_w[PT_BLOOM_MIPS], bloom_h[PT_BLOOM_MIPS];
 	int bloom_enabled, bloom_said;
+	/* Wave 61B: producer-folded bloom mip 0 (Tier 1) & pre-upscale FSR source (Tier 2) */
+	struct xgpu_vulkan_image *bloom_producer;
+	uint32_t bloom_producer_w, bloom_producer_h;
+	int bloom_fold_enabled;
+	unsigned bloom_fold_seen;
+	int bloom_mip0_valid;
+	int bloom_mip0_direct;
+	int bloom_mip0_written_tracked;
+	uint64_t bloom_mip0_frame;
+	struct xgpu_vulkan_image *bloom_mip0_image;
+	uint32_t bloom_mip0_w, bloom_mip0_h;
+	struct xgpu_vulkan_image *bloom_mip0_target;
+	uint32_t bloom_mip0_target_written;
+	int bloom_pre_upscale_valid;
+	uint64_t bloom_pre_upscale_frame;
+	struct xgpu_vulkan_image *bloom_pre_upscale_src;
+	int32_t bloom_pre_upscale_rect[4];
+	struct xgpu_vulkan_image *bloom_pre_upscale_dst;
+	uint32_t bloom_pre_upscale_dst_written;
 	/* procedural 3D volumetric explosions & refractive shockwaves */
 	struct xgpu_world_rt_blast blasts[XGPU_WORLD_RT_BLASTS];
 	uint32_t blast_count;
@@ -176,12 +195,275 @@ void xgpu_vulkan_lt2_blasts_shutdown(void)
 		xgpu_vulkan_lt2_image_free(visibility.blasts_half);
 		visibility.blasts_half = NULL;
 	}
+	if (visibility.bloom_producer)
+	{
+		xgpu_vulkan_lt2_image_free(visibility.bloom_producer);
+		visibility.bloom_producer = NULL;
+	}
+	visibility.bloom_producer_w = 0u;
+	visibility.bloom_producer_h = 0u;
+	xgpu_vulkan_lt2_bloom_invalidate_mip0();
 	visibility.blast_count = 0;
 	visibility.last_rect_valid = 0;
 	visibility.async_sun_vis_valid = 0;
 	visibility.async_sun_vis_reset_pending = 0;
 	visibility.async_weather_valid = 0;
 	visibility.async_blasts_valid = 0;
+}
+
+static int bloom_host_enabled(void)
+{
+	if (!visibility.bloom_enabled)
+	{
+		const char *env = getenv("HALO_PT_BLOOM");
+		const char *ref = getenv("HALO_PT_REFERENCE");
+
+		visibility.bloom_enabled = ((!env || env[0] != '0') && (!ref || atoi(ref) == 0)) ? 1 : -1;
+	}
+	return visibility.bloom_enabled > 0;
+}
+
+static int bloom_fold_host_enabled(void)
+{
+	if (xgpu_vulkan_lt2_settings_fresh(&visibility.bloom_fold_seen) || !visibility.bloom_fold_enabled)
+	{
+		const char *env = getenv("HALO_PT_BLOOM_FOLD");
+
+		visibility.bloom_fold_enabled = (!env || env[0] != '0') ? 1 : -1;
+	}
+	return visibility.bloom_fold_enabled > 0;
+}
+
+void xgpu_vulkan_lt2_bloom_invalidate_mip0(void)
+{
+	visibility.bloom_mip0_valid = 0;
+	visibility.bloom_mip0_direct = 0;
+	visibility.bloom_mip0_written_tracked = 0;
+	visibility.bloom_mip0_image = NULL;
+	visibility.bloom_mip0_target = NULL;
+	visibility.bloom_mip0_w = 0u;
+	visibility.bloom_mip0_h = 0u;
+	visibility.bloom_pre_upscale_valid = 0;
+	visibility.bloom_pre_upscale_src = NULL;
+	visibility.bloom_pre_upscale_dst = NULL;
+}
+
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_bloom_prepare_for_compose(
+	const struct xgpu_vulkan_lt2_frame *frame,
+	struct xgpu_vulkan_image *compose_into,
+	uint32_t *out_flags,
+	int *out_slot)
+{
+	const struct xgpu_vulkan_image_description *cd;
+	struct xgpu_vulkan_capabilities caps;
+	struct xgpu_vulkan_image *target_img;
+	uint8_t bloom_fmt;
+	uint32_t rect_w, rect_h, prod_w, prod_h;
+	int sg32_ok, upscaling_expected, use_4x4, direct;
+
+	if (out_flags)
+		*out_flags = 0u;
+	if (out_slot)
+		*out_slot = PT_BLOOM_SLOT_BASE;
+	visibility.bloom_mip0_valid = 0;
+	visibility.bloom_mip0_direct = 0;
+	visibility.bloom_mip0_written_tracked = 0;
+	visibility.bloom_mip0_image = NULL;
+	visibility.bloom_mip0_target = NULL;
+	if (!frame || !compose_into || frame->scale != 1)
+		return NULL;
+	if (!xgpu_vulkan_pt_on() || !xgpu_vulkan_lt2_bake_lattice() ||
+		!bloom_host_enabled() || !bloom_fold_host_enabled())
+		return NULL;
+	cd = xgpu_vulkan_image_description(compose_into);
+	if (!cd || cd->format != XGPU_VULKAN_FORMAT_RGBA16F || !xgpu_vulkan_image_storage(compose_into))
+		return NULL;
+	if (frame->rectangle[2] <= frame->rectangle[0] || frame->rectangle[3] <= frame->rectangle[1])
+		return NULL;
+	rect_w = (uint32_t)(frame->rectangle[2] - frame->rectangle[0]);
+	rect_h = (uint32_t)(frame->rectangle[3] - frame->rectangle[1]);
+	if (rect_w < 32u || rect_h < 32u)
+		return NULL;
+
+	xgpu_vulkan_capabilities(&caps);
+	bloom_fmt = caps.r11g11b10f_material ? XGPU_VULKAN_FORMAT_R11G11B10F : XGPU_VULKAN_FORMAT_RGBA16F;
+	/* 4x4 register reduction requires gl_SubgroupSize >= 32 (AMD Wave32/64 & NVIDIA Warp32);
+	 * 2x2 works universally on gl_SubgroupSize >= 16. */
+	sg32_ok = xgpu_vulkan_prefer_wave32() || caps.dlss_gpu || caps.ray_query_proceed_first;
+	upscaling_expected = lt2_state.upscaler_recent > 0;
+	if (visibility.last_rect_valid)
+	{
+		uint32_t disp_w = (uint32_t)(visibility.last_rect[2] - visibility.last_rect[0]);
+		uint32_t disp_h = (uint32_t)(visibility.last_rect[3] - visibility.last_rect[1]);
+
+		if (disp_w == rect_w && disp_h == rect_h)
+			upscaling_expected = 0;
+		else if (disp_w > rect_w || disp_h > rect_h)
+			upscaling_expected = 1;
+	}
+	if (!upscaling_expected && rect_w >= 1600u && rect_h >= 900u && sg32_ok)
+	{
+		use_4x4 = 1;
+		prod_w = (rect_w + 3u) / 4u;
+		prod_h = (rect_h + 3u) / 4u;
+	}
+	else
+	{
+		use_4x4 = 0;
+		prod_w = (rect_w + 1u) / 2u;
+		prod_h = (rect_h + 1u) / 2u;
+	}
+
+	/* Write directly into bloom_mips[0] when last_rect is known and dimensions match
+	 * sun_flare_hdr()'s exact mip-0 size (native 1080p/1440p/4K/720p, or 1080p->4K FSR);
+	 * otherwise write into persistent bloom_producer (e.g. 640x360 for 720p->1080p FSR)
+	 * so bloom_mips[0..4] never resize or pop radius when combat triggers fallback. */
+	direct = 0;
+	if (visibility.last_rect_valid)
+	{
+		uint32_t ew = (uint32_t)(visibility.last_rect[2] - visibility.last_rect[0]);
+		uint32_t eh = (uint32_t)(visibility.last_rect[3] - visibility.last_rect[1]);
+
+		if (ew >= 1600u && eh >= 900u)
+		{
+			ew = (ew + 1u) / 2u;
+			eh = (eh + 1u) / 2u;
+		}
+		ew = ew > 1u ? (ew + 1u) / 2u : 1u;
+		eh = eh > 1u ? (eh + 1u) / 2u : 1u;
+		if (prod_w == ew && prod_h == eh)
+			direct = 1;
+	}
+	if (direct)
+	{
+		visibility.bloom_mips[0] = xgpu_vulkan_lt2_image(visibility.bloom_mips[0], bloom_fmt, prod_w, prod_h);
+		visibility.bloom_w[0] = prod_w;
+		visibility.bloom_h[0] = prod_h;
+		target_img = visibility.bloom_mips[0];
+	}
+	else
+	{
+		visibility.bloom_producer = xgpu_vulkan_lt2_image(visibility.bloom_producer, bloom_fmt, prod_w, prod_h);
+		visibility.bloom_producer_w = prod_w;
+		visibility.bloom_producer_h = prod_h;
+		target_img = visibility.bloom_producer;
+	}
+	if (!target_img || !xgpu_vulkan_image_storage(target_img))
+		return NULL;
+
+	visibility.bloom_mip0_image = target_img;
+	visibility.bloom_mip0_w = prod_w;
+	visibility.bloom_mip0_h = prod_h;
+	visibility.bloom_mip0_direct = direct;
+	if (out_flags)
+		*out_flags = LT2_BLOOM_COMPOSE_FLAG_MIP0 | (use_4x4 ? LT2_BLOOM_COMPOSE_FLAG_4X4 : 0u);
+	if (out_slot)
+		*out_slot = PT_BLOOM_SLOT_BASE;
+	return target_img;
+}
+
+void xgpu_vulkan_lt2_bloom_mark_mip0_ready(
+	struct xgpu_vulkan_image *compose_into,
+	const int32_t rect[4],
+	struct xgpu_vulkan_image *bloom_image)
+{
+	(void)rect;
+	if (!compose_into || !bloom_image || bloom_image != visibility.bloom_mip0_image)
+	{
+		visibility.bloom_mip0_valid = 0;
+		return;
+	}
+	visibility.bloom_mip0_valid = 1;
+	visibility.bloom_mip0_written_tracked = 0;
+	visibility.bloom_mip0_frame = xgpu_vulkan_frame_number();
+	visibility.bloom_mip0_target = compose_into;
+	visibility.bloom_mip0_target_written = 0u;
+}
+
+void xgpu_vulkan_lt2_bloom_sync_target(struct xgpu_vulkan_image *target, uint32_t written)
+{
+	if (!target || !visibility.bloom_mip0_valid || visibility.bloom_mip0_written_tracked)
+		return;
+	if (visibility.bloom_mip0_frame != xgpu_vulkan_frame_number() ||
+		visibility.bloom_mip0_target != target)
+		return;
+	visibility.bloom_mip0_target_written = written;
+	visibility.bloom_mip0_written_tracked = 1;
+}
+
+void xgpu_vulkan_lt2_bloom_on_upscale(
+	struct xgpu_vulkan_image *src,
+	uint32_t src_written,
+	const int32_t src_rect[4],
+	int src_linear,
+	struct xgpu_vulkan_image *dst,
+	uint32_t dst_written,
+	int dst_linear)
+{
+	uint64_t fnum = xgpu_vulkan_frame_number();
+	int tier1_clean = 0;
+
+	visibility.bloom_pre_upscale_valid = 0;
+	visibility.bloom_pre_upscale_src = NULL;
+	visibility.bloom_pre_upscale_dst = NULL;
+
+	if (visibility.bloom_mip0_valid && visibility.bloom_mip0_written_tracked &&
+		visibility.bloom_mip0_frame == fnum && visibility.bloom_mip0_target == src &&
+		visibility.bloom_mip0_target_written == src_written && src_linear && dst_linear && dst)
+	{
+		/* Zero draws modified src between ReBLUR compose and FSR upscale:
+		 * preserve Tier 1 producer-folded bloom across the upscale! */
+		visibility.bloom_mip0_target = dst;
+		visibility.bloom_mip0_target_written = dst_written;
+		tier1_clean = 1;
+	}
+	else
+	{
+		visibility.bloom_mip0_valid = 0;
+		visibility.bloom_mip0_written_tracked = 0;
+	}
+
+	if (!tier1_clean && src && dst && src != dst && src_linear && dst_linear && src_rect &&
+		src_rect[2] > src_rect[0] && src_rect[3] > src_rect[1] && bloom_fold_host_enabled())
+	{
+		const struct xgpu_vulkan_image_description *sd = xgpu_vulkan_image_description(src);
+
+		if (sd && sd->samples <= 1u && sd->format == XGPU_VULKAN_FORMAT_RGBA16F)
+		{
+			visibility.bloom_pre_upscale_valid = 1;
+			visibility.bloom_pre_upscale_frame = fnum;
+			visibility.bloom_pre_upscale_src = src;
+			memcpy(visibility.bloom_pre_upscale_rect, src_rect, sizeof(visibility.bloom_pre_upscale_rect));
+			visibility.bloom_pre_upscale_dst = dst;
+			visibility.bloom_pre_upscale_dst_written = dst_written;
+		}
+	}
+}
+
+void xgpu_vulkan_lt2_bloom_validate_target(struct xgpu_vulkan_image *target, uint32_t written)
+{
+	uint64_t fnum = xgpu_vulkan_frame_number();
+
+	if (visibility.bloom_mip0_valid)
+	{
+		if (!visibility.bloom_mip0_written_tracked || visibility.bloom_mip0_frame != fnum ||
+			visibility.bloom_mip0_target != target || visibility.bloom_mip0_target_written != written)
+		{
+			visibility.bloom_mip0_valid = 0;
+			visibility.bloom_mip0_written_tracked = 0;
+		}
+	}
+	if (visibility.bloom_pre_upscale_valid)
+	{
+		if (visibility.bloom_pre_upscale_frame != fnum ||
+			visibility.bloom_pre_upscale_dst != target ||
+			visibility.bloom_pre_upscale_dst_written != written)
+		{
+			visibility.bloom_pre_upscale_valid = 0;
+			visibility.bloom_pre_upscale_src = NULL;
+			visibility.bloom_pre_upscale_dst = NULL;
+		}
+	}
 }
 
 static int vol_effects_host_enabled(void)
@@ -1236,12 +1518,7 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 			const char *env = getenv("HALO_PT_SUN_FLARE");
 			visibility.sun_enabled = (!env || env[0] != '0') ? 1 : -1;
 		}
-		if (!visibility.bloom_enabled)
-		{
-			const char *env = getenv("HALO_PT_BLOOM");
-			const char *ref = getenv("HALO_PT_REFERENCE");
-			visibility.bloom_enabled = ((!env || env[0] != '0') && (!ref || atoi(ref) == 0)) ? 1 : -1;
-		}
+		(void)bloom_host_enabled();
 	}
 	desc = xgpu_vulkan_image_description(target);
 	if (!desc || !desc->width || !desc->height || !xgpu_vulkan_image_storage(target))
@@ -1341,12 +1618,25 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 			bloom_fmt = caps.r11g11b10f_material ? XGPU_VULKAN_FORMAT_R11G11B10F : XGPU_VULKAN_FORMAT_RGBA16F;
 			for (k = 0; k < PT_BLOOM_MIPS && ready; k++)
 			{
+				struct xgpu_vulkan_image *prev_mip = visibility.bloom_mips[k];
+
 				w = w > 1u ? (w + 1u) / 2u : 1u;
 				h = h > 1u ? (h + 1u) / 2u : 1u;
+				if (k == 0 && visibility.bloom_mip0_direct &&
+					(visibility.bloom_mip0_w != w || visibility.bloom_mip0_h != h))
+				{
+					visibility.bloom_mip0_valid = 0;
+					visibility.bloom_mip0_image = NULL;
+				}
 				visibility.bloom_mips[k] = xgpu_vulkan_lt2_image(visibility.bloom_mips[k],
 					bloom_fmt, w, h);
 				visibility.bloom_w[k] = w;
 				visibility.bloom_h[k] = h;
+				if (k == 0 && visibility.bloom_mip0_direct && visibility.bloom_mips[0] != prev_mip)
+				{
+					visibility.bloom_mip0_valid = 0;
+					visibility.bloom_mip0_image = NULL;
+				}
 				if (!visibility.bloom_mips[k])
 					ready = 0;
 			}
@@ -1438,12 +1728,50 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 		xgpu_vulkan_image_copy_rectangle(linear_source, 0, target, rect);
 		src_is_rr = 0;
 	}
-	xgpu_vulkan_pass_owner("LT2");
-	/* Bind target, blasts buffer (slot 0, free in sun_flare), half-res weather scratch, and all 5 bloom mips
-	 * up front so the entire post-process runs in one LT2 descriptor set & compute section. */
-	xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_IMAGE_OWN_EFFECTS + 1, target);
-	if (src_is_rr)
-		xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_IMAGE_OWN_EFFECTS + 7, linear_source);
+	/* Wave 61B: Check Tier 1 (producer-folded bloom mip 0) and Tier 2 (pre-upscale render-res
+	 * linear HDR source for FSR) up front so any alternate source binds to slot
+	 * LT2_IMAGE_OWN_EFFECTS + 7 before opening the post-process compute section. */
+	{
+		uint64_t fnum = xgpu_vulkan_frame_number();
+		int can_fast_bloom = bloom_ok && linear_target && !src_is_rr &&
+			!weather_on && !blasts_ready && !vol_effects_ready && bloom_fold_host_enabled();
+		struct xgpu_vulkan_image *bloom_alt_src = NULL;
+
+		if (can_fast_bloom)
+		{
+			if (visibility.bloom_mip0_valid && visibility.bloom_mip0_written_tracked &&
+				visibility.bloom_mip0_frame == fnum && visibility.bloom_mip0_target == target &&
+				visibility.bloom_mip0_image != NULL)
+			{
+				if (!visibility.bloom_mip0_direct &&
+					visibility.bloom_mip0_image == visibility.bloom_producer &&
+					visibility.bloom_mip0_w >= visibility.bloom_w[0] &&
+					visibility.bloom_mip0_h >= visibility.bloom_h[0])
+					bloom_alt_src = visibility.bloom_producer;
+			}
+			else if (visibility.bloom_pre_upscale_valid &&
+				visibility.bloom_pre_upscale_frame == fnum &&
+				visibility.bloom_pre_upscale_dst == target &&
+				visibility.bloom_pre_upscale_src != NULL &&
+				visibility.bloom_pre_upscale_src != target)
+			{
+				uint32_t pu_w = (uint32_t)(visibility.bloom_pre_upscale_rect[2] - visibility.bloom_pre_upscale_rect[0]);
+				uint32_t pu_h = (uint32_t)(visibility.bloom_pre_upscale_rect[3] - visibility.bloom_pre_upscale_rect[1]);
+
+				if (pu_w >= visibility.bloom_w[0] && pu_h >= visibility.bloom_h[0] &&
+					(pu_w < vp_w || pu_h < vp_h))
+					bloom_alt_src = visibility.bloom_pre_upscale_src;
+			}
+		}
+		xgpu_vulkan_pass_owner("LT2");
+		/* Bind target, blasts buffer (slot 0, free in sun_flare), half-res weather scratch, and all 5 bloom mips
+		 * up front so the entire post-process runs in one LT2 descriptor set & compute section. */
+		xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_IMAGE_OWN_EFFECTS + 1, target);
+		if (src_is_rr)
+			xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_IMAGE_OWN_EFFECTS + 7, linear_source);
+		else if (bloom_alt_src)
+			xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_IMAGE_OWN_EFFECTS + 7, bloom_alt_src);
+	}
 	if (linear_target && linear_albedo)
 		xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_IMAGE_PT_RR_DIFFUSE, linear_albedo);
 	if (weather_half_ready)
@@ -1668,6 +1996,48 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 			visibility.bloom_w[2] == ((visibility.bloom_w[1] + 1u) >> 1) && visibility.bloom_h[2] == ((visibility.bloom_h[1] + 1u) >> 1) &&
 			visibility.bloom_w[3] == ((visibility.bloom_w[2] + 1u) >> 1) && visibility.bloom_h[3] == ((visibility.bloom_h[2] + 1u) >> 1) &&
 			visibility.bloom_w[4] == ((visibility.bloom_w[3] + 1u) >> 1) && visibility.bloom_h[4] == ((visibility.bloom_h[3] + 1u) >> 1);
+		int post_fx_modified = weather_ok || blasts_ok || vol_effects_ok;
+		int use_folded_mip0 = 0;
+		int use_folded_prefilter = 0;
+		int use_pre_upscale = 0;
+
+		if (spd_ok && linear_target && !src_is_rr && !post_fx_modified && bloom_fold_host_enabled())
+		{
+			uint64_t fnum = xgpu_vulkan_frame_number();
+
+			if (visibility.bloom_mip0_valid && visibility.bloom_mip0_written_tracked &&
+				visibility.bloom_mip0_frame == fnum && visibility.bloom_mip0_target == target &&
+				visibility.bloom_mip0_image != NULL)
+			{
+				if (visibility.bloom_mip0_direct &&
+					visibility.bloom_mip0_image == visibility.bloom_mips[0] &&
+					visibility.bloom_mip0_w == visibility.bloom_w[0] &&
+					visibility.bloom_mip0_h == visibility.bloom_h[0])
+				{
+					use_folded_mip0 = 1;
+				}
+				else if (!visibility.bloom_mip0_direct &&
+					visibility.bloom_mip0_image == visibility.bloom_producer &&
+					visibility.bloom_mip0_w >= visibility.bloom_w[0] &&
+					visibility.bloom_mip0_h >= visibility.bloom_h[0])
+				{
+					use_folded_prefilter = 1;
+				}
+			}
+			else if (visibility.bloom_pre_upscale_valid &&
+				visibility.bloom_pre_upscale_frame == fnum &&
+				visibility.bloom_pre_upscale_dst == target &&
+				visibility.bloom_pre_upscale_src != NULL &&
+				visibility.bloom_pre_upscale_src != target)
+			{
+				uint32_t pu_w = (uint32_t)(visibility.bloom_pre_upscale_rect[2] - visibility.bloom_pre_upscale_rect[0]);
+				uint32_t pu_h = (uint32_t)(visibility.bloom_pre_upscale_rect[3] - visibility.bloom_pre_upscale_rect[1]);
+
+				if (pu_w >= visibility.bloom_w[0] && pu_h >= visibility.bloom_h[0] &&
+					(pu_w < vp_w || pu_h < vp_h))
+					use_pre_upscale = 1;
+			}
+		}
 
 		if (spd_ok)
 		{
@@ -1682,24 +2052,64 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 				PT_BLOOM_SLOT_BASE + 0, PT_BLOOM_SLOT_BASE + 1, PT_BLOOM_SLOT_BASE + 2,
 				PT_BLOOM_SLOT_BASE + 3, PT_BLOOM_SLOT_BASE + 4
 			};
-
-			const char *bloom_key = linear_target
-				? (src_is_rr ? "lt2_pt_bloom_down.comp@2" : "lt2_pt_bloom_down.comp@1")
-				: "lt2_pt_bloom_down.comp";
+			const char *bloom_key;
+			int written_offset = 0;
+			int written_count = 5;
 
 			memset(&down_own, 0, sizeof(down_own));
-			memcpy(down_own.src_rect, rect, sizeof(rect));
 			down_own.dst_size[0] = (int32_t)visibility.bloom_w[0];
 			down_own.dst_size[1] = (int32_t)visibility.bloom_h[0];
-			down_own.params[0] = 2u;
-			down_own.params[1] = (uint32_t)(src_is_rr ? (LT2_IMAGE_OWN_EFFECTS + 7) : (LT2_IMAGE_OWN_EFFECTS + 1));
 			down_own.params[2] = (uint32_t)PT_BLOOM_SLOT_BASE;
 			down_own.params[3] = linear_target ? 1u : 0u;
+
+			if (use_folded_mip0)
+			{
+				/* Tier 1 direct: ReBLUR final pass already wrote bloom_mips[0]; read mip 0
+				 * via 4-byte texelFetch and emit mips 1..4 only (zero full-res HDR read). */
+				bloom_key = "lt2_pt_bloom_down.comp@3";
+				down_own.params[0] = 3u;
+				down_own.params[1] = (uint32_t)PT_BLOOM_SLOT_BASE;
+				written_offset = 1;
+				written_count = 4;
+			}
+			else if (use_folded_prefilter)
+			{
+				/* Tier 1 resampled (e.g. 720p+FSR): resample pre-filtered bloom_producer
+				 * (640x360 R11G11B10F) into mip 0..4 in one SPD pass (zero full-res HDR read). */
+				xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_IMAGE_OWN_EFFECTS + 7, visibility.bloom_producer);
+				bloom_key = "lt2_pt_bloom_down.comp@4";
+				down_own.src_rect[2] = (int32_t)visibility.bloom_mip0_w;
+				down_own.src_rect[3] = (int32_t)visibility.bloom_mip0_h;
+				down_own.params[0] = 4u;
+				down_own.params[1] = (uint32_t)(LT2_IMAGE_OWN_EFFECTS + 7);
+			}
+			else if (use_pre_upscale)
+			{
+				/* Tier 2 (FSR frames with forward transparents/water/glass/shields): read
+				 * MALL-hot render-res linear-HDR target instead of 2.25x larger display target. */
+				xgpu_vulkan_lt2_set_image(&visibility.kept, LT2_IMAGE_OWN_EFFECTS + 7, visibility.bloom_pre_upscale_src);
+				bloom_key = "lt2_pt_bloom_down.comp@2";
+				memcpy(down_own.src_rect, visibility.bloom_pre_upscale_rect, sizeof(down_own.src_rect));
+				down_own.params[0] = 2u;
+				down_own.params[1] = (uint32_t)(LT2_IMAGE_OWN_EFFECTS + 7);
+			}
+			else
+			{
+				/* Tier 3 fallback: full display-resolution Karis SPD (explosions/blasts/
+				 * vol_effects/weather, native transparents, or NVIDIA DLSS-RR). */
+				bloom_key = linear_target
+					? (src_is_rr ? "lt2_pt_bloom_down.comp@2" : "lt2_pt_bloom_down.comp@1")
+					: "lt2_pt_bloom_down.comp";
+				memcpy(down_own.src_rect, rect, sizeof(rect));
+				down_own.params[0] = 2u;
+				down_own.params[1] = (uint32_t)(src_is_rr ? (LT2_IMAGE_OWN_EFFECTS + 7) : (LT2_IMAGE_OWN_EFFECTS + 1));
+			}
+
 			groups[0] = (visibility.bloom_w[0] + 15u) / 16u;
 			groups[1] = (visibility.bloom_h[0] + 15u) / 16u;
 			groups[2] = 1u;
 			bloom_ok = xgpu_vulkan_lt2_dispatch(&visibility.kept, bloom_key, groups,
-				&down_own, sizeof(down_own), written, 5);
+				&down_own, sizeof(down_own), written + written_offset, written_count);
 		}
 		else
 		for (k = 0; k < PT_BLOOM_MIPS && bloom_ok; k++)
@@ -1839,6 +2249,7 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 		xgpu_vulkan_lt2_set_image(&visibility.kept, PT_BLOOM_SLOT_BASE + k, NULL);
 	xgpu_vulkan_lt2_effects_slots(&visibility.kept);
 	xgpu_vulkan_pass_owner(NULL);
+	xgpu_vulkan_lt2_bloom_invalidate_mip0();
 	if (ok)
 	{
 		visibility.sun_frame = xgpu_vulkan_frame_number();

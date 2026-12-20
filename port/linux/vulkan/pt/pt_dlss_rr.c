@@ -1124,6 +1124,7 @@ int pt_rr_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass
 					(void)xgpu_vulkan_lt2_dispatch(&frame, "lt2_fog_screen.comp", fs_groups,
 						&fs_own, sizeof(fs_own), &fs_written, 1);
 					xgpu_vulkan_lt2_set_image(&frame, LT2_IMAGE_COMPOSE_OUT, NULL);
+					xgpu_vulkan_lt2_bloom_invalidate_mip0();
 				}
 			}
 			if (resolved)

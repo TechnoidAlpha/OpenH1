@@ -156,7 +156,20 @@ extern void vkstream_hud_batch_on_clear(uint32_t color_id, uint32_t depth_id);
 static void prepass_prepare(void) { vkstream_prepass_prepare(); }
 static void rt_shadows_prepare(void) { vkstream_rt_shadows_prepare(); }
 static void glass_batch_flush(void) { vkstream_glass_batch_flush(); }
-static void pt_deferred_flush(void) { vkstream_pt_deferred_flush(); }
+static void pt_deferred_flush(void)
+{
+	int was_deferred = material.pt_deferred;
+	uint32_t color_id = material.pt_snap.color_id;
+
+	vkstream_pt_deferred_flush();
+	if (was_deferred)
+	{
+		struct stream_target *color = vkstream_target_get(color_id ? color_id : stream.color);
+
+		if (color && color->image)
+			xgpu_vulkan_lt2_bloom_sync_target(color->image, color->written);
+	}
+}
 
 struct coalesced_draw vkstream_coalesced;
 
@@ -1043,6 +1056,7 @@ static void target_forget(uint32_t number)
 		vkstream_prepass.direct_depth = 0;
 		vkstream_prepass.motion_depth_snapshotted = 0;
 	}
+	xgpu_vulkan_lt2_bloom_invalidate_mip0();
 	if (!target->borrowed)
 		xgpu_vulkan_image_destroy(target->image);
 	xgpu_vulkan_image_destroy(target->ping_pong);
@@ -1263,6 +1277,7 @@ void xgpu_vulkan_stream_set_vr_target(uint32_t number, struct xgpu_vulkan_image 
 		return;
 	if (target->image != image)
 	{
+		xgpu_vulkan_lt2_bloom_invalidate_mip0();
 		if (!target->borrowed)
 			xgpu_vulkan_image_destroy(target->image);
 		target->image = image;
@@ -3135,6 +3150,7 @@ static void stream_tone_map(void *context, const struct xgpu_stream_tone_map *re
 	peak, 0 none) */
 	hdr[2] = frame.ui;
 	hdr[3] = frame.full_frame;
+	xgpu_vulkan_lt2_bloom_validate_target(color_image, target->written);
 	target->written++;
 	if (color_image == target->multisampled)
 		target->unresolved = 1;
@@ -3345,6 +3361,7 @@ static void stream_frame_end(void *context)
 		targets_bind();
 	/* (lt2's effects: this frame's are the next one's) */
 	xgpu_vulkan_lt2_effects_frame_end();
+	xgpu_vulkan_lt2_bloom_invalidate_mip0();
 	material.walk_depth = 0;
 	material.walk_depth_image = NULL;
 	material.models_motion_skipped = 0;

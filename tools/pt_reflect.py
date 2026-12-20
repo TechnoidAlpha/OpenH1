@@ -174,6 +174,7 @@ _EXPLICIT_IMAGE_ALIASES: dict[int, tuple[str, ...]] = {
     58: ("LT2_REFLECT_GLASS_LIGHT",),
     62: ("LT2_REFLECT_GLASS_RATIO",),
     73: ("LT2_WEATHER_TARGET", "LT2_BLAST_TARGET"),
+    74: ("REBLUR_BLOOM_OUT_SLOT",),
     82: ("WF_COMPOSE_VOL_SUN", "VOLUME_SUN"),
     84: ("LT2_WEATHER_HALF",),
 }
@@ -716,6 +717,16 @@ DECLARED_WRITE_CHECKS: tuple[DeclaredWriteCheckSpec, ...] = (
         sources=((PT / "pt_wf_di.c", "pt_wf_di_dispatch_stage1a", "writes_di_prebuilt"),),
     ),
     DeclaredWriteCheckSpec(
+        name="wf_di_unified@34",
+        kernel=KernelSpec("lt2_pt_wf_di_unified.comp", spec=0x34),
+        sources=((PT / "pt_wf_di.c", "pt_wf_di_dispatch_stage1a", "writes_di_prebuilt"),),
+    ),
+    DeclaredWriteCheckSpec(
+        name="wf_di_unified@3c",
+        kernel=KernelSpec("lt2_pt_wf_di_unified.comp", spec=0x3C),
+        sources=((PT / "pt_wf_di.c", "pt_wf_di_dispatch_stage1a", "writes_di_prebuilt"),),
+    ),
+    DeclaredWriteCheckSpec(
         name="wf_di_shade_unified_decoupled@1a",
         kernel=KernelSpec("lt2_pt_wf_di_shade_unified.comp", defines=("WF_DECOUPLED_VIS",), spec=0x1A),
         sources=(
@@ -750,6 +761,11 @@ DECLARED_WRITE_CHECKS: tuple[DeclaredWriteCheckSpec, ...] = (
     DeclaredWriteCheckSpec(
         name="wf_bounce_raygen@1",
         kernel=KernelSpec("lt2_pt_wf_bounce_raygen.comp", spec=0x1),
+        sources=((PT / "pt_wavefront.c", "pt_wf_trace", "writes_bounce"),),
+    ),
+    DeclaredWriteCheckSpec(
+        name="wf_bounce_raygen@9",
+        kernel=KernelSpec("lt2_pt_wf_bounce_raygen.comp", spec=0x9),
         sources=((PT / "pt_wavefront.c", "pt_wf_trace", "writes_bounce"),),
     ),
     DeclaredWriteCheckSpec(
@@ -788,6 +804,11 @@ DECLARED_WRITE_CHECKS: tuple[DeclaredWriteCheckSpec, ...] = (
         sources=((PT / "pt_wavefront.c", "pt_wf_dispatch_resolve", "writes_reuse"),),
     ),
     DeclaredWriteCheckSpec(
+        name="wf_compose_rr@46",
+        kernel=KernelSpec("lt2_pt_wf_compose_rr.comp", spec=0x46),
+        sources=((PT / "pt_wavefront.c", "pt_wf_dispatch_resolve", "writes_reuse"),),
+    ),
+    DeclaredWriteCheckSpec(
         name="wf_compose_rr@20",
         kernel=KernelSpec("lt2_pt_wf_compose_rr.comp", spec=0x20),
         sources=((PT / "pt_wavefront.c", "pt_wf_dispatch_bounce_stripe", "writes_glass"),),
@@ -816,15 +837,15 @@ DECLARED_WRITE_CHECKS: tuple[DeclaredWriteCheckSpec, ...] = (
         name="reblur_atrous@1",
         kernel=KernelSpec("lt2_pt_reblur_atrous.comp", spec=0x1),
         sources=((PT / "pt_denoise.c", "pt_denoise_run", "written_last"),),
-        # Slot 46 (WF_IMG_PRE_TRANSP) in shared lt2_pt_wf_compose.glsl is gated by WF_FLAG_PRE_TRANSP
-        # (DLSS-RR only); pt_denoise.c never sets WF_FLAG_PRE_TRANSP.
-        gated_off_img_w=frozenset({46}),
+        # Slot 46 (WF_IMG_PRE_TRANSP) is DLSS-RR only; slot 74 (REBLUR_BLOOM_OUT_SLOT = PT_BLOOM_SLOT_BASE)
+        # is appended dynamically via bloom_slot when REBLUR_FLAG_BLOOM_MIP0 is active (Wave 61B).
+        gated_off_img_w=frozenset({46, 74}),
     ),
     DeclaredWriteCheckSpec(
         name="reblur_atrous@5",
         kernel=KernelSpec("lt2_pt_reblur_atrous.comp", spec=0x5),
         sources=((PT / "pt_denoise.c", "pt_denoise_run", "written_last"),),
-        gated_off_img_w=frozenset({46}),
+        gated_off_img_w=frozenset({46, 74}),
     ),
     DeclaredWriteCheckSpec(
         name="pt_regir_build",
@@ -993,7 +1014,7 @@ BASE_IMAGE_FORMATS: dict[int, ImageFormatSpec] = {
     45: ImageFormatSpec(8, "di", 0, "PRIM_RAD RG32_UINT"),
     46: ImageFormatSpec(4, "full", 0, "PRE_TRANSP RGBA8"),
     47: ImageFormatSpec(8, "di", 0, "DI_RES_TEMP RG32_UINT"),
-    48: ImageFormatSpec(16, "half", 0, "HALF_SURF_PREV RGBA32_UINT"),
+    48: ImageFormatSpec(8, "half", 0, "HALF_REPROJ RG32_UINT"),
     49: ImageFormatSpec(16, "half", 0, "HALF_SURF_CURR RGBA32_UINT"),
     50: ImageFormatSpec(16, "half", 0, "GI_RES_POS_PREV RGBA32_UINT"),
     51: ImageFormatSpec(8, "half", 0, "INDIRECT_HALF RG32_UINT"),
@@ -1113,8 +1134,8 @@ def build_standard_chains() -> tuple[ChainConfig, ...]:
                 queue_scale=0.25,
             ),
             ChainPass(
-                label="wf_bounce_raygen@1",
-                kernel=KernelSpec("lt2_pt_wf_bounce_raygen.comp", spec=0x1),
+                label="wf_bounce_raygen@9",
+                kernel=KernelSpec("lt2_pt_wf_bounce_raygen.comp", spec=0x9),
                 dispatch_scale=0.25,
                 queue_scale=0.25,
             ),
@@ -1166,8 +1187,8 @@ def build_standard_chains() -> tuple[ChainConfig, ...]:
     def nvidia_passes() -> tuple[ChainPass, ...]:
         return (
             ChainPass(
-                label="wf_di_unified@14",
-                kernel=KernelSpec("lt2_pt_wf_di_unified.comp", spec=0x14),
+                label="wf_di_unified@34",
+                kernel=KernelSpec("lt2_pt_wf_di_unified.comp", spec=0x34),
                 dispatch_scale=1.0,
             ),
             ChainPass(
@@ -1197,8 +1218,8 @@ def build_standard_chains() -> tuple[ChainConfig, ...]:
                 ),
             ),
             ChainPass(
-                label="wf_compose_rr@6",
-                kernel=KernelSpec("lt2_pt_wf_compose_rr.comp", spec=0x6),
+                label="wf_compose_rr@46",
+                kernel=KernelSpec("lt2_pt_wf_compose_rr.comp", spec=0x46),
                 dispatch_scale=1.0,
                 slot_overrides=((28, ImageFormatSpec(2, "full", 0, "RR_DIST_PREV R16F")),),
                 queue_scale=1.0,
@@ -1214,7 +1235,7 @@ def build_standard_chains() -> tuple[ChainConfig, ...]:
             di_scale=0.25,
             half_scale=0.25,
             passes=amd_passes(native_1080p=False),
-            budget_total_mib=351.0,
+            budget_total_mib=335.0,
         ),
         ChainConfig(
             name="strix_1080p_native",
@@ -1224,7 +1245,7 @@ def build_standard_chains() -> tuple[ChainConfig, ...]:
             di_scale=0.25,
             half_scale=0.25,
             passes=amd_passes(native_1080p=True),
-            budget_total_mib=843.0,
+            budget_total_mib=807.0,
         ),
         ChainConfig(
             name="rtx4090_720p_dlss_rr",
@@ -1234,7 +1255,7 @@ def build_standard_chains() -> tuple[ChainConfig, ...]:
             di_scale=1.0,
             half_scale=1.0,
             passes=nvidia_passes(),
-            budget_total_mib=376.0,
+            budget_total_mib=362.0,
         ),
         ChainConfig(
             name="rtx4090_1080p_dlss_rr",
@@ -1244,7 +1265,7 @@ def build_standard_chains() -> tuple[ChainConfig, ...]:
             di_scale=1.0,
             half_scale=1.0,
             passes=nvidia_passes(),
-            budget_total_mib=845.0,
+            budget_total_mib=813.0,
         ),
     )
 

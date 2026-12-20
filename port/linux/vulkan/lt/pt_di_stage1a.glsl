@@ -26,6 +26,9 @@
 #ifndef PT_DI_RR_GUIDES_ALWAYS
 #define PT_DI_RR_GUIDES_ALWAYS false
 #endif
+#ifndef PT_DI_USE_GUIDE_PREV
+#define PT_DI_USE_GUIDE_PREV false
+#endif
 
 #ifndef PT_DI_CAMERA_STILL_DEFINED
 #define PT_DI_CAMERA_STILL_DEFINED
@@ -43,42 +46,6 @@ bool di_camera_still()
         all(equal(pass.camera[3].xyz, pass.previous[3].xyz));
 }
 #endif
-
-// Short-circuit identical face/bump packed words before calling lt2_unfold() (bit-exact with wf_di_surf_match).
-bool di_stage1a_surf_match(uvec4 curr, uvec4 other, float expected_depth, float rough0)
-{
-    float other_depth = uintBitsToFloat(other.z);
-    if (!(other_depth > 0.0) || isinf(other_depth) || isnan(other_depth))
-        return false;
-    if (curr.w != other.w || (curr.y & 0x7Fu) != (other.y & 0x7Fu))
-        return false;
-    if (curr.w == 0u)
-    {
-        if (abs(other_depth - expected_depth) > 0.05 * max(expected_depth, 0.001))
-            return false;
-    }
-    else
-    {
-        float curr_depth = uintBitsToFloat(curr.z);
-        if (min(abs(other_depth - expected_depth), abs(other_depth - curr_depth)) >
-            max(0.05 * max(expected_depth, curr_depth), 0.04))
-            return false;
-    }
-    if (curr.x != other.x)
-    {
-        vec3 n0 = lt2_unfold(unpackSnorm2x16(curr.x));
-        vec3 n1 = lt2_unfold(unpackSnorm2x16(other.x));
-        if (!(dot(n0, n1) > 0.9))
-            return false;
-    }
-    if ((curr.y >> 16u) != (other.y >> 16u))
-    {
-        vec3 nb0 = lt2_unfold(unpackSnorm4x8(curr.y >> 16u).xy);
-        vec3 nb1 = lt2_unfold(unpackSnorm4x8(other.y >> 16u).xy);
-        return dot(nb0, nb1) >= (rough0 < 0.12 ? 0.55 : 0.35);
-    }
-    return true;
-}
 
 void di_write_rr_guides_empty(ivec2 pixel)
 {
@@ -156,60 +123,65 @@ void di_write_rr_guides_full(ivec2 pixel, PtVertex v)
     }
 }
 
-bool di_fetch_prev_surf(uvec4 surf, ivec2 prev_in, float expected, float rough,
-    bool checker, bool quad_di, out ivec2 prev_out, out ivec2 prev_h, out uvec4 prev_surf)
+// Wave 61A: Canonical 8 B/px REBLUR_GUIDE_PREV previous-surface fetch & geometric match
+// (replaces deleted WF_IMG_HALF_SURF_PREV; dead-strips 16 B/px WF_IMG_DI_SURF_PREV when
+// PT_DI_USE_GUIDE_PREV is specialized true).
+bool di_fetch_prev_guide(uvec4 surf, ivec2 prev_in, float expected, float rough,
+    bool checker, bool quad_di, bool allow_coplanar, vec3 curr_p, vec3 curr_face,
+    out ivec2 prev_out, out ivec2 prev_h, out uvec2 prev_guide)
 {
     prev_out = prev_in;
     prev_h = ivec2(0);
-    prev_surf = uvec4(0u);
+    prev_guide = uvec2(0u);
     if (quad_di)
-        return wf_quad_prev_surf(surf, prev_in, expected, rough, own.seed.x - 1u, prev_out, prev_h, prev_surf);
+        return wf_quad_prev_guide(PT_DI_USE_GUIDE_PREV, surf, prev_in, expected, rough,
+            own.seed.x - 1u, allow_coplanar, curr_p, curr_face, prev_out, prev_h, prev_guide);
     if (checker)
     {
         int pp = wf_checker_parity(prev_in.y, own.seed.x - 1u);
         ivec2 pa = ivec2(pass.rectangle.x + ((prev_in.x - pass.rectangle.x) & ~1) + pp, prev_in.y);
         if (pa.x >= pass.rectangle.z)
             pa.x -= 2;
-        // On even rows in half-res checker_di mode, active previous-frame surfaces live in the
-        // 4x smaller L2-hot WF_IMG_HALF_SURF_PREV (33 MB vs 132 MB WF_IMG_DI_SURF_PREV).
-        bool use_half_prev = !PT_DI_IS_RR && (own.seed.w & WF_FLAG_HALF_RES_BUF) != 0u &&
-            ((prev_in.y - pass.rectangle.y) & 1) == 0;
-        int hy = (prev_in.y - pass.rectangle.y) >> 1;
         bool ok = false;
         if (pa.x >= pass.rectangle.x)
         {
-            prev_surf = use_half_prev
-                ? lt2_fetch_uint(WF_IMG_HALF_SURF_PREV, ivec2((pa.x - pass.rectangle.x) >> 1, hy))
-                : lt2_fetch_uint(WF_IMG_DI_SURF_PREV, pa);
-            ok = di_stage1a_surf_match(surf, prev_surf, expected, rough);
+            prev_guide = PT_DI_USE_GUIDE_PREV
+                ? lt2_fetch_uint(PT_IMG_REBLUR_GUIDE_PREV, pa).xy
+                : wf_guide_from_surf(lt2_fetch_uint(WF_IMG_DI_SURF_PREV, pa));
+            ok = wf_guide_prev_match_ex(surf, prev_guide, expected, rough, allow_coplanar, curr_p, curr_face, pa);
         }
         if (!ok && pa.x != prev_in.x)
         {
             int ax = prev_in.x + (prev_in.x - pa.x);
             if (ax >= pass.rectangle.x && ax < pass.rectangle.z)
             {
-                uvec4 as = use_half_prev
-                    ? lt2_fetch_uint(WF_IMG_HALF_SURF_PREV, ivec2((ax - pass.rectangle.x) >> 1, hy))
-                    : lt2_fetch_uint(WF_IMG_DI_SURF_PREV, ivec2(ax, prev_in.y));
-                if (di_stage1a_surf_match(surf, as, expected, rough))
+                ivec2 aq = ivec2(ax, prev_in.y);
+                uvec2 ag = PT_DI_USE_GUIDE_PREV
+                    ? lt2_fetch_uint(PT_IMG_REBLUR_GUIDE_PREV, aq).xy
+                    : wf_guide_from_surf(lt2_fetch_uint(WF_IMG_DI_SURF_PREV, aq));
+                if (wf_guide_prev_match_ex(surf, ag, expected, rough, allow_coplanar, curr_p, curr_face, aq))
                 {
                     pa.x = ax;
-                    prev_surf = as;
+                    prev_guide = ag;
                     ok = true;
                 }
             }
         }
         prev_out = pa;
+        prev_h = (pa - pass.rectangle.xy) >> 1;
         return ok;
     }
-    prev_surf = lt2_fetch_uint(WF_IMG_DI_SURF_PREV, prev_in);
-    return di_stage1a_surf_match(surf, prev_surf, expected, rough);
+    prev_guide = PT_DI_USE_GUIDE_PREV
+        ? lt2_fetch_uint(PT_IMG_REBLUR_GUIDE_PREV, prev_in).xy
+        : wf_guide_from_surf(lt2_fetch_uint(WF_IMG_DI_SURF_PREV, prev_in));
+    prev_h = (prev_in - pass.rectangle.xy) >> 1;
+    return wf_guide_prev_match_ex(surf, prev_guide, expected, rough, allow_coplanar, curr_p, curr_face, prev_in);
 }
 
-bool di_check_gi_defer(ivec2 pixel, ivec2 prev_px, uvec4 prev_surf, float expected, uint owner,
+bool di_check_gi_defer(ivec2 pixel, ivec2 prev_px, uvec2 prev_guide, float expected, uint owner,
     uint m_est, bool quad_di)
 {
-    if (!di_camera_still() || WF_GI_REFRESH == 0 || owner != 0u || prev_surf.w != 0u)
+    if (!di_camera_still() || WF_GI_REFRESH == 0 || owner != 0u || ((prev_guide.y >> 22u) & 0x1Fu) != 0u)
         return false;
     if ((own.seed.w & (WF_FLAG_AUTO_SPP | WF_FLAG_GI_HISTORY | WF_FLAG_RESTIR_GI)) !=
         (WF_FLAG_AUTO_SPP | WF_FLAG_GI_HISTORY | WF_FLAG_RESTIR_GI))
@@ -230,7 +202,7 @@ bool di_check_gi_defer(ivec2 pixel, ivec2 prev_px, uvec4 prev_surf, float expect
                 return false;
         }
     }
-    if (abs(uintBitsToFloat(prev_surf.z) - expected) > 0.005 * expected)
+    if (abs(uintBitsToFloat(prev_guide.x) - expected) > 0.005 * expected)
         return false;
     const uint b4[4] = uint[4](0u, 3u, 1u, 2u);
     ivec2 gi_rel = (pixel - pass.rectangle.xy) >> (playable ? 1 : 0);
@@ -241,21 +213,20 @@ bool di_check_gi_defer(ivec2 pixel, ivec2 prev_px, uvec4 prev_surf, float expect
     return wf_gi_defer(lt2_fetch_uint(WF_IMG_GI_RES_POS_PREV, wf_res_coord(gi_prev_px)).w, phase);
 }
 
-bool di_prev_verified_compat(uvec4 surf, uvec4 prev_surf, vec3 p_curr, vec3 face_curr,
-    vec3 n_curr, float rough_curr, float exp_d, vec3 p_prev, bool same_px, bool quad_di)
+bool di_prev_verified_compat(uvec4 surf, uvec2 prev_guide, vec3 p_curr, vec3 face_curr,
+    float rough_curr, float exp_d, vec3 p_prev, bool same_px)
 {
-    if (prev_surf.w != 0u)
+    if (((prev_guide.y >> 22u) & 0x1Fu) != 0u)
         return false;
-    if (abs(wf_surf_roughness(prev_surf) - rough_curr) > 0.08)
+    if (abs(wf_guide_roughness(prev_guide.y) - rough_curr) > 0.10)
         return false;
-    float prev_depth = uintBitsToFloat(prev_surf.z);
+    float prev_depth = uintBitsToFloat(prev_guide.x);
     if (abs(prev_depth - exp_d) > 0.01 * max(exp_d, 0.001))
         return false;
-    vec3 prev_face = (prev_surf.x == surf.x) ? face_curr : lt2_unfold(unpackSnorm2x16(prev_surf.x));
-    if (prev_surf.x != surf.x && dot(face_curr, prev_face) <= 0.99)
-        return false;
-    if ((prev_surf.y >> 16u) != (surf.y >> 16u) &&
-        dot(n_curr, wf_unpack_bump16(prev_surf.y >> 16u)) <= (quad_di ? 0.98 : 0.96))
+    uint curr_f8 = wf_guide_face_oct8(surf.x);
+    vec3 prev_face = ((prev_guide.y & 0xFFFFu) == curr_f8)
+        ? face_curr : lt2_unfold(unpackSnorm4x8(prev_guide.y).xy);
+    if ((prev_guide.y & 0xFFFFu) != curr_f8 && dot(face_curr, prev_face) <= 0.99)
         return false;
     if (!same_px)
     {
@@ -271,12 +242,12 @@ bool di_prev_verified_compat(uvec4 surf, uvec4 prev_surf, vec3 p_curr, vec3 face
 
 // Early zero-PT_MAT passthrough for converged static BSP (matte OR rough glossy r >= 0.40,
 // verified static lamp OR confirmed empty cell). On a miss, exports the already-fetched
-// previous surface/reservoir so di_decode_and_temporal never repeats reprojection or DRAM reads.
-bool di_try_static_fast_skip(ivec2 pixel, uvec4 surf, float depth_m, float rough_m, uint b16,
+// previous guide/reservoir so di_decode_and_temporal never repeats reprojection or DRAM reads.
+bool di_try_static_fast_skip(ivec2 pixel, uvec4 surf, float depth_m, float rough_m,
     uint count, float total, bool ver_cadence, bool checker, bool quad_di,
     inout vec3 vp_m, inout bool have_vp_m,
     out bool prev_cached, out bool prev_ok, out bool have_pr,
-    out ivec2 prev_m, out ivec2 prev_hm, out uvec4 ps, out uvec2 pr, out float exp_m,
+    out ivec2 prev_m, out ivec2 prev_hm, out uvec2 pg, out uvec2 pr, out float exp_m,
     out uvec2 res_out)
 {
     prev_cached = false;
@@ -284,7 +255,7 @@ bool di_try_static_fast_skip(ivec2 pixel, uvec4 surf, float depth_m, float rough
     have_pr = false;
     prev_m = ivec2(0);
     prev_hm = ivec2(0);
-    ps = uvec4(0u);
+    pg = uvec2(0u);
     pr = uvec2(WF_DI_PACK_NONE, 0u);
     exp_m = 0.0;
     res_out = uvec2(WF_DI_PACK_NONE, 0u);
@@ -297,7 +268,9 @@ bool di_try_static_fast_skip(ivec2 pixel, uvec4 surf, float depth_m, float rough
     prev_m = pixel;
     exp_m = depth_m;
     prev_cached = true;
-    prev_ok = di_fetch_prev_surf(surf, prev_m, exp_m, rough_m, checker, quad_di, prev_m, prev_hm, ps);
+    vec3 face_m = lt2_unfold(unpackSnorm2x16(surf.x));
+    prev_ok = di_fetch_prev_guide(surf, prev_m, exp_m, rough_m, checker, quad_di,
+        have_vp_m, vp_m, face_m, prev_m, prev_hm, pg);
     if (!prev_ok)
         return false;
     pr = lt2_fetch_uint(WF_IMG_DI_RES_PREV, quad_di ? prev_hm : wf_di_coord(prev_m)).xy;
@@ -311,18 +284,16 @@ bool di_try_static_fast_skip(ivec2 pixel, uvec4 surf, float depth_m, float rough
             vp_m = pass.camera[0].xyz + lt2_pixel_ray(pixel, 0u) * depth_m;
             have_vp_m = true;
         }
-        prev_pm = pass.previous[0].xyz + wf_prev_pixel_ray(prev_m, 0u) * uintBitsToFloat(ps.z);
+        prev_pm = pass.previous[0].xyz + wf_prev_pixel_ray(prev_m, 0u) * uintBitsToFloat(pg.x);
     }
-    vec3 face_m = lt2_unfold(unpackSnorm2x16(surf.x));
-    vec3 n_m = wf_unpack_bump16(b16);
-    if (!di_prev_verified_compat(surf, ps, vp_m, face_m, n_m, rough_m, exp_m, prev_pm, same_px_m, quad_di))
+    if (!di_prev_verified_compat(surf, pg, vp_m, face_m, rough_m, exp_m, prev_pm, same_px_m))
         return false;
     uint pm = wf_di_rg32_M(pr);
     uint pcls = wf_di_rg32_cls(pr);
     if (pm > 0u && pcls == WF_DI_CLASS_NONE && (pr.y & WF_DI_PACK_EMPTY_CELL) != 0u)
     {
         uint next_m = min(pm + 1u, 16u);
-        bool gd = di_check_gi_defer(pixel, prev_m, ps, exp_m, 0u, next_m, quad_di);
+        bool gd = di_check_gi_defer(pixel, prev_m, pg, exp_m, 0u, next_m, quad_di);
         res_out = uvec2(WF_DI_PACK_NONE,
             ((next_m & 0x1Fu) << 25u) | WF_DI_PACK_EMPTY_CELL | (gd ? WF_DI_PACK_GI_DEFER : 0u));
         return true;
@@ -335,7 +306,7 @@ bool di_try_static_fast_skip(ivec2 pixel, uvec4 surf, float depth_m, float rough
         return false;
     if ((wf_hot_lamp_kind(pidx) & LT2_BAKE_LAMP_ANIMATED) != 0u)
         return false;
-    bool gd = di_check_gi_defer(pixel, prev_m, ps, exp_m, 0u, min(pm, 16u), quad_di);
+    bool gd = di_check_gi_defer(pixel, prev_m, pg, exp_m, 0u, min(pm, 16u), quad_di);
     uint out_y = (pr.y & ~WF_DI_PACK_GI_DEFER) | (gd ? WF_DI_PACK_GI_DEFER : 0u);
     WF_RECORD(pixel, 2u, vec4(pcls, pidx, pm, pW));
     res_out = uvec2(pr.x, out_y);
@@ -664,7 +635,10 @@ void di_unpack_checker_partner(uvec2 swz_gid, int px_y, int px_par, int y_limit,
         bool p_ok = s_off.z != 0u && all(greaterThanEqual(partner, pass.corners.xy)) &&
             all(lessThan(partner, pass.corners.zw));
         if (partner_half)
+        {
             imageStore(lt2_uint_out[WF_IMG_HALF_SURF_CURR], partner_hp, p_ok ? s_off : uvec4(0u));
+            imageStore(lt2_uint_out[WF_IMG_HALF_REPROJ], partner_hp, uvec4(0u));
+        }
         if (rr_guides)
         {
             if (!p_ok)
@@ -728,7 +702,10 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
         if (!px_present)
         {
             if (is_half_anchor)
+            {
                 imageStore(lt2_uint_out[WF_IMG_HALF_SURF_CURR], half_px, uvec4(0u));
+                imageStore(lt2_uint_out[WF_IMG_HALF_REPROJ], half_px, uvec4(0u));
+            }
             if (rr_guides)
                 di_write_rr_guides_empty(pixel);
             // Fast sky early-exit before touching LT2_BUFFER_LAMPS or cadence state.
@@ -756,7 +733,7 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
     bool have_pr_c = false;
     ivec2 prev_c = ivec2(0);
     ivec2 prev_hc = ivec2(0);
-    uvec4 prev_surf_c = uvec4(0u);
+    uvec2 prev_guide_c = uvec2(0u);
     uvec2 prev_res_c = uvec2(WF_DI_PACK_NONE, 0u);
     float expected_c = 0.0;
 
@@ -773,18 +750,25 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
         if (static_fast_bsp)
         {
             float depth_m = uintBitsToFloat(surf.z);
-            uint b16 = surf.y >> 16u;
             if (!has_mat && rr_guides)
             {
                 di_write_rr_guides_matte(pixel, surf, rough_m, depth_m, vp_m, have_vp_m);
                 wrote_rr = true;
             }
             uvec2 fast_res;
-            if (di_try_static_fast_skip(pixel, surf, depth_m, rough_m, b16, count, total,
+            if (di_try_static_fast_skip(pixel, surf, depth_m, rough_m, count, total,
                     ver_cadence, checker, quad_di, vp_m, have_vp_m,
-                    prev_cached, prev_ok_c, have_pr_c, prev_c, prev_hc, prev_surf_c, prev_res_c,
+                    prev_cached, prev_ok_c, have_pr_c, prev_c, prev_hc, prev_guide_c, prev_res_c,
                     expected_c, fast_res))
             {
+                if (is_half_anchor)
+                {
+                    bool half_row_ok = quad_di || (((prev_c.y - pass.rectangle.y) & 1) == 0);
+                    imageStore(lt2_uint_out[WF_IMG_HALF_REPROJ], half_px,
+                        half_row_ok
+                            ? wf_pack_half_reproj(prev_hc, wf_half_reproj_flags(surf, pixel, prev_c, prev_guide_c, rough_m), prev_guide_c)
+                            : uvec4(0u));
+                }
                 surf_out = surf;
                 res_out = fast_res;
                 return true;
@@ -800,7 +784,10 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
         else
         {
             if (is_half_anchor)
+            {
                 imageStore(lt2_uint_out[WF_IMG_HALF_SURF_CURR], half_px, uvec4(0u));
+                imageStore(lt2_uint_out[WF_IMG_HALF_REPROJ], half_px, uvec4(0u));
+            }
             if (rr_guides)
                 di_write_rr_guides_empty(pixel);
             if (!spec_vis_mask)
@@ -823,19 +810,20 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
     bool gi_defer = false;
     ivec2 prev = ivec2(0);
     ivec2 prev_h = ivec2(0);
-    uvec4 prev_surf = uvec4(0u);
+    uvec2 prev_guide = uvec2(0u);
     uvec2 prev_res = uvec2(WF_DI_PACK_NONE, 0u);
     float expected = 0.0;
 
-    bool cam_still_p2 = di_camera_still() && active_px && v.owner == 0u;
+    bool cam_still_p2 = di_camera_still() && present && v.owner == 0u;
     bool prev_surf_ok = false;
-    if (active_px && (own.seed.w & WF_FLAG_DI_HISTORY) != 0u && pass.size.w == 0)
+    bool want_any_hist = (own.seed.w & (WF_FLAG_DI_HISTORY | WF_FLAG_GI_HISTORY | WF_FLAG_SPEC_HISTORY)) != 0u;
+    if (present && (active_px || is_half_anchor) && want_any_hist && pass.size.w == 0)
     {
         if (prev_cached)
         {
             prev = prev_c;
             prev_h = prev_hc;
-            prev_surf = prev_surf_c;
+            prev_guide = prev_guide_c;
             expected = expected_c;
             prev_surf_ok = prev_ok_c;
         }
@@ -853,11 +841,20 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
             {
                 float depth = uintBitsToFloat(surf.z);
                 expected = (cam_still_p2 || lt2_first_person(v.owner)) ? depth : length(v.p - pass.previous[0].xyz);
-                prev_surf_ok = di_fetch_prev_surf(surf, prev, expected, v.roughness, checker, quad_di, prev, prev_h, prev_surf);
+                prev_surf_ok = di_fetch_prev_guide(surf, prev, expected, v.roughness, checker, quad_di,
+                    is_half_anchor, v.p, v.face, prev, prev_h, prev_guide);
             }
         }
     }
-    if (prev_surf_ok)
+    if (is_half_anchor && present)
+    {
+        bool half_row_ok = prev_surf_ok && (quad_di || (((prev.y - pass.rectangle.y) & 1) == 0));
+        imageStore(lt2_uint_out[WF_IMG_HALF_REPROJ], half_px,
+            half_row_ok
+                ? wf_pack_half_reproj(prev_h, wf_half_reproj_flags(surf, pixel, prev, prev_guide, v.roughness), prev_guide)
+                : uvec4(0u));
+    }
+    if (prev_surf_ok && active_px && (own.seed.w & WF_FLAG_DI_HISTORY) != 0u)
     {
         prev_res = have_pr_c ? prev_res_c
             : lt2_fetch_uint(WF_IMG_DI_RES_PREV, quad_di ? prev_h : wf_di_coord(prev)).xy;
@@ -878,7 +875,7 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
                 atomicOr(s_tile_vis_mask.y, 1u << (sid - 32u));
         }
 #endif
-        gi_defer = di_check_gi_defer(pixel, prev, prev_surf, expected, v.owner, has_prev ? pr_m : 0u, quad_di);
+        gi_defer = di_check_gi_defer(pixel, prev, prev_guide, expected, v.owner, has_prev ? pr_m : 0u, quad_di);
     }
 
 #ifdef PT_DI_HAS_VIS_MASK
@@ -908,13 +905,13 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
         (cam_still_p2 || ((prev_res.y & WF_DI_PACK_VERIFIED) != 0u));
     if (need_ver_compat && !have_prev_ray)
     {
-        prev_ray = wf_prev_pixel_ray(prev, prev_surf.w);
-        prev_p_est = pass.previous[0].xyz + prev_ray * uintBitsToFloat(prev_surf.z);
+        prev_ray = wf_prev_pixel_ray(prev, v.owner);
+        prev_p_est = pass.previous[0].xyz + prev_ray * uintBitsToFloat(prev_guide.x);
         have_prev_ray = true;
     }
     bool prev_ver_compat = need_ver_compat &&
-        di_prev_verified_compat(surf, prev_surf, v.p, v.face, v.n, v.roughness,
-            expected, prev_p_est, prev_same_pose_px, quad_di);
+        di_prev_verified_compat(surf, prev_guide, v.p, v.face, v.roughness,
+            expected, prev_p_est, prev_same_pose_px);
 
     bool prev_empty_cell = has_prev && wf_di_rg32_cls(prev_res) == WF_DI_CLASS_NONE &&
         ((prev_res.y & WF_DI_PACK_EMPTY_CELL) != 0u);
@@ -970,8 +967,9 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
         float w_sum = 0.0;
         vec3 chosen_y = vec3(0.0);
 
+        float prev_rough_hint = has_prev ? wf_guide_roughness(prev_guide.y) : 1.0;
         int draws = wf_di_static_draws(playable, v.owner,
-            v.roughness, wf_surf_roughness(prev_surf), prev_M_hint);
+            v.roughness, prev_rough_hint, prev_M_hint);
         uint regir_base = 0u;
         bool use_regir_cell = false;
         if (spec_regir && use_bvh && playable)
@@ -987,7 +985,7 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
         if (!empty_static_cell && use_bvh && playable)
         {
             bool bsp_stable = (v.owner == 0u &&
-                abs(wf_surf_roughness(prev_surf) - v.roughness) <= 0.08);
+                abs(prev_rough_hint - v.roughness) <= 0.10);
             bool outdoor_sun_dom = false;
             // Wave 38A fix: always evaluate outdoor_sun_dom on spec_has_sun scenes (even when
             // ReGIR is active and converged!) so sunlit open terrain drops to 1 draw AND enables
@@ -1206,21 +1204,17 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
         vec3 dcam_di = pass.camera[0].xyz - pass.previous[0].xyz;
         vec3 dmid_di = pass.camera[1].xyz - pass.previous[1].xyz;
         float curr_z_di = uintBitsToFloat(surf.z);
-        float prev_z_di = uintBitsToFloat(prev_surf.z);
+        float prev_z_di = uintBitsToFloat(prev_guide.x);
+        uint curr_gkey31 = wf_guide_key31_from_surf(surf);
+        bool same_gkey_di = (prev_guide.y & 0x7FFFFFFFu) == curr_gkey31;
         bool same_pose_di = !glossy_shifted && !prev_lamp_animated && v.owner == 0u && dot(dcam_di, dcam_di) < 1.0e-6 &&
-            ((prev_same_px && (all(equal(prev_surf, surf)) ||
+            same_gkey_di &&
+            ((prev_same_px && (prev_guide.x == surf.z ||
               (dot(dmid_di, dmid_di) < 1.0e-5 &&
                ((surf.y & WF_SURF_FLAG_HAS_MAT) == 0u || v.roughness >= 0.16) &&
-               prev_surf.w == 0u && prev_surf.x == surf.x &&
-               ((prev_surf.y & 0xFFFFu) == (surf.y & 0xFFFFu)) &&
-               ((prev_surf.y >> 16u) == (surf.y >> 16u) ||
-                dot(v.n, wf_unpack_bump16(prev_surf.y >> 16u)) > (v.roughness < 0.40 ? 0.999 : 0.998)) &&
                abs(prev_z_di - curr_z_di) <= 0.002 * curr_z_di))) ||
              ((checker || quad_di) &&
               (quad_di ? all(equal(prev_h, half_px)) : (prev.y == pixel.y && abs(prev.x - pixel.x) <= 1)) &&
-              prev_surf.w == 0u && prev_surf.x == surf.x &&
-              ((prev_surf.y & 0xFFFFu) == (surf.y & 0xFFFFu)) &&
-              ((prev_surf.y >> 16u) == (surf.y >> 16u) || dot(v.n, wf_unpack_bump16(prev_surf.y >> 16u)) > 0.995) &&
               abs(prev_z_di - curr_z_di) <= 0.005 * curr_z_di));
 
         // Algebraic zero-eval passthrough on fresh_skip static BSP when prev_W is finite and positive.
@@ -1250,18 +1244,20 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
             {
                 if (!have_prev_ray)
                 {
-                    prev_ray = wf_prev_pixel_ray(prev, prev_surf.w);
+                    prev_ray = wf_prev_pixel_ray(prev, v.owner);
                     prev_p_est = pass.previous[0].xyz + prev_ray * prev_z_di;
                     have_prev_ray = true;
                 }
                 PtVertex vp = v;
                 vp.p = prev_p_est;
                 vp.v = prev_same_pose_px ? v.v : -prev_ray;
-                vec3 pface = (prev_same_pose_px && prev_surf.x == surf.x) ? v.face : lt2_unfold(unpackSnorm2x16(prev_surf.x));
+                uint curr_f8 = curr_gkey31 & 0xFFFFu;
+                vec3 pface = (prev_same_pose_px && (prev_guide.y & 0xFFFFu) == curr_f8)
+                    ? v.face : lt2_unfold(unpackSnorm4x8(prev_guide.y).xy);
                 float pfv = dot(pface, vp.v);
                 if (pfv < 0.0)
-                    pface = wf_surf_two_sided(prev_surf) ? -pface : normalize(pface + vp.v * (0.02 - pfv));
-                vec3 pn = (prev_same_pose_px && (prev_surf.y >> 16u) == (surf.y >> 16u)) ? v.n : wf_unpack_bump16(prev_surf.y >> 16u);
+                    pface = wf_surf_two_sided(surf) ? -pface : normalize(pface + vp.v * (0.02 - pfv));
+                vec3 pn = (dot(v.face, pface) > 0.98 && dot(v.n, pface) > 0.0) ? v.n : pface;
                 float pnv = dot(pn, vp.v);
                 if (pnv <= 0.0)
                     pn = normalize(pn + vp.v * (0.02 - pnv));
@@ -1269,7 +1265,7 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
                     pn = pface;
                 vp.face = pface;
                 vp.n = pn;
-                vp.roughness = wf_surf_roughness(prev_surf);
+                vp.roughness = wf_guide_roughness(prev_guide.y);
                 float unused_b0;
                 di_stage1a_eval_static_target(vp, di_brdf_ctx_init(vp), chosen_payload, count,
                     unpackUnorm2x16(chosen_u_pack), hot_ok, p1_of_0, unused_b0);

@@ -168,10 +168,14 @@ static struct
 	struct xgpu_vulkan_image *dummy_spec;
 	struct xgpu_vulkan_image *reblur_guide[2];
 	struct xgpu_vulkan_image *reblur_guide_curr;
+	struct xgpu_vulkan_image *reblur_guide_prev;
 	uint32_t reblur_guide_slot;
 	uint64_t reblur_guide_frame;
 	uint32_t reblur_guide_w, reblur_guide_h;
 	int32_t reblur_guide_rect[4];
+	uint64_t reblur_guide_prev_frame;
+	uint32_t reblur_guide_prev_w, reblur_guide_prev_h;
+	int32_t reblur_guide_prev_rect[4];
 	uint64_t rr_guides_frame;
 	uint32_t rr_guides_w, rr_guides_h;
 	int32_t rr_guides_rect[4];
@@ -1217,6 +1221,7 @@ void xgpu_vulkan_lt2_primary_shutdown(void)
 		}
 	}
 	prim.reblur_guide_curr = NULL;
+	prim.reblur_guide_prev = NULL;
 	prim.rr_guides_valid = 0;
 	prim.visbuf_w = prim.visbuf_h = 0;
 	prim.visbuf_storage = 0;
@@ -1307,6 +1312,23 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_primary_reblur_guide(uint32_t width, u
 	return prim.reblur_guide_curr;
 }
 
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_primary_reblur_guide_prev(uint32_t width, uint32_t height,
+	const int32_t rectangle[4], uint64_t frame_number)
+{
+	if (!prim.reblur_guide_prev || !rectangle || frame_number == 0)
+		return NULL;
+	if (prim.reblur_guide_prev_frame + 1 != frame_number ||
+		prim.reblur_guide_prev_w != width || prim.reblur_guide_prev_h != height)
+		return NULL;
+	if (rectangle[0] < prim.reblur_guide_prev_rect[0] || rectangle[1] < prim.reblur_guide_prev_rect[1] ||
+		rectangle[2] > prim.reblur_guide_prev_rect[2] || rectangle[3] > prim.reblur_guide_prev_rect[3])
+		return NULL;
+	if (prim.reblur_guide_curr && prim.reblur_guide_frame == frame_number &&
+		prim.reblur_guide_prev == prim.reblur_guide_curr)
+		return NULL;
+	return prim.reblur_guide_prev;
+}
+
 int xgpu_vulkan_lt2_primary_rr_guides_ready(uint32_t width, uint32_t height,
 	const int32_t rectangle[4], uint64_t frame_number)
 {
@@ -1360,6 +1382,19 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	VkDeviceSize heavy_tile_offset, indirect_offset, count_offset, heavy_indirect_offset;
 	int c, log_tag;
 
+	frame_number = xgpu_vulkan_frame_number();
+	if (prim.reblur_guide_curr && prim.reblur_guide_frame + 1 == frame_number)
+	{
+		prim.reblur_guide_prev = prim.reblur_guide_curr;
+		prim.reblur_guide_prev_frame = prim.reblur_guide_frame;
+		prim.reblur_guide_prev_w = prim.reblur_guide_w;
+		prim.reblur_guide_prev_h = prim.reblur_guide_h;
+		memcpy(prim.reblur_guide_prev_rect, prim.reblur_guide_rect, sizeof(prim.reblur_guide_prev_rect));
+	}
+	else if (prim.reblur_guide_prev && prim.reblur_guide_prev_frame + 1 != frame_number)
+	{
+		prim.reblur_guide_prev = NULL;
+	}
 	prim.reblur_guide_curr = NULL;
 	prim.rr_guides_valid = 0;
 
@@ -1489,10 +1524,11 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 			if (!blood_on_screen)
 			{
 				if (pt_wf_rr_guides_for_primary(width, height, params->pass->corners, rr_imgs, &rr_flags))
-				{
 					emit_rr_guides = 1;
-				}
-				else if (pt_denoise_enabled())
+				/* Wave 61A: Emit canonical 8 B/px REBLUR_GUIDE on BOTH AMD ReBLUR and NVIDIA DLSS-RR
+				 * so wf_di_unified and wf_compose_rr share the single 8 B/px previous-frame geometric
+				 * surface (-16 B/px read vs +8 B/px write = -8 B/px net DRAM on RTX 4090). */
+				if (emit_rr_guides || pt_denoise_enabled())
 				{
 					uint32_t slot;
 
@@ -1880,7 +1916,7 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 		VkBuffer heavy_indirect_vk = xgpu_vulkan_buffer_handle(prim.heavy_indirect_buf);
 		VkDeviceSize stream_stride_bytes = (VkDeviceSize)SCENE_INSTANCES_MOST * 16u;
 		VkBufferMemoryBarrier bb[2];
-		VkImageMemoryBarrier ib[6];
+		VkImageMemoryBarrier ib[8];
 		VkRenderingAttachmentInfo color_att, depth_att, stencil_att;
 		VkRenderingInfo rend;
 		VkViewport vp, vp_fp;

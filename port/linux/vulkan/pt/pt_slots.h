@@ -62,7 +62,8 @@ shaders can #include "pt_slots.h" directly.
 #define WF_IMG_PRE_TRANSP         46
 #define WF_IMG_DI_RES_TEMP        47
 /* LT2_IMAGE_OWN_MOVERS = 48..53 */
-#define WF_IMG_HALF_SURF_PREV     48
+/* Wave 61A: Single-reprojection half-res handoff (RGBA8, 4 B/anchor = 1 B/px; replaces deleted 16 B/anchor HALF_SURF_PREV). */
+#define WF_IMG_HALF_REPROJ        48
 #define WF_IMG_HALF_SURF_CURR     49
 #define WF_IMG_GI_RES_POS_PREV    50
 #define WF_IMG_INDIRECT_HALF      51

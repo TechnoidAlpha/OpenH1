@@ -39,9 +39,12 @@ struct xgpu_vulkan_lt2_primary_params
 
 int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *params);
 
-/* Wave 60A: Direct canonical guide outputs emitted during Mode 2 VisBuf shade
- * (eliminating redundant G-buffer -> guide materialization in reblur_temporal and wf_di_unified). */
+/* Wave 60A/61A: Direct canonical guide outputs emitted during Mode 2 VisBuf shade
+ * (eliminating redundant G-buffer -> guide materialization and unifying previous-frame
+ * geometric surface history onto 8 B/px REBLUR_GUIDE across AMD ReBLUR and NVIDIA DLSS-RR). */
 struct xgpu_vulkan_image *xgpu_vulkan_lt2_primary_reblur_guide(uint32_t width, uint32_t height,
+	const int32_t rectangle[4], uint64_t frame_number);
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_primary_reblur_guide_prev(uint32_t width, uint32_t height,
 	const int32_t rectangle[4], uint64_t frame_number);
 int xgpu_vulkan_lt2_primary_rr_guides_ready(uint32_t width, uint32_t height,
 	const int32_t rectangle[4], uint64_t frame_number);

@@ -10,9 +10,11 @@ Strict C89 (-std=gnu89).
 #include "pt_internal.h"
 #include "pt_slots.h"
 #include "pt_transient_pool.h"
+#include "pt_wf_internal.h"
 #include "xgpu_vulkan_fsr.h"
 #include "xgpu_vulkan_lt2.h"
 #include "xgpu_vulkan_lt2_primary.h"
+#include "xgpu_vulkan_lt2_visibility.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,7 +30,8 @@ struct pt_reblur_own
 	int32_t band[4]; /* [0]=band_y0 (8-px aligned rel rect.y), [1]=band_y1 (excl), [2..3]=0 */
 };
 
-static void pt_denoise_unbind_temps(struct xgpu_vulkan_lt2_frame *frame, int unbind_decal, int unbind_compose)
+static void pt_denoise_unbind_temps(struct xgpu_vulkan_lt2_frame *frame, int unbind_decal,
+	int unbind_compose, int bloom_slot)
 {
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_DIFF_PREV, NULL);
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_SPEC_PREV, NULL);
@@ -47,6 +50,8 @@ static void pt_denoise_unbind_temps(struct xgpu_vulkan_lt2_frame *frame, int unb
 		xgpu_vulkan_lt2_set_image(frame, PT_IMG_DECAL_LIGHT, NULL);
 	if (unbind_compose)
 		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_COMPOSE_OUT, NULL);
+	if (bloom_slot >= 0)
+		xgpu_vulkan_lt2_set_image(frame, bloom_slot, NULL);
 }
 
 int pt_denoise_enabled(void)
@@ -188,6 +193,25 @@ void pt_denoise_reserve_transients(const struct xgpu_vulkan_lt2_frame *frame, in
 		atrous_first_phase, PT_PHASE_DENOISE_ATROUS);
 }
 
+static struct xgpu_vulkan_image *denoise_owned_geom_prev;
+static uint64_t denoise_owned_geom_frame;
+static uint32_t denoise_owned_geom_w, denoise_owned_geom_h;
+static int32_t denoise_owned_geom_rect[4];
+
+struct xgpu_vulkan_image *pt_denoise_prev_guide(uint32_t width, uint32_t height,
+	const int32_t rectangle[4], uint64_t frame_number)
+{
+	if (!denoise_owned_geom_prev || !rectangle || frame_number == 0)
+		return NULL;
+	if (denoise_owned_geom_frame + 1 != frame_number ||
+		denoise_owned_geom_w != width || denoise_owned_geom_h != height)
+		return NULL;
+	if (rectangle[0] < denoise_owned_geom_rect[0] || rectangle[1] < denoise_owned_geom_rect[1] ||
+		rectangle[2] > denoise_owned_geom_rect[2] || rectangle[3] > denoise_owned_geom_rect[3])
+		return NULL;
+	return denoise_owned_geom_prev;
+}
+
 struct xgpu_vulkan_image *pt_denoise_run(
 	struct xgpu_vulkan_lt2_frame *frame,
 	struct xgpu_vulkan_image *raw,
@@ -247,6 +271,9 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	int32_t pass_halo[4];
 	int32_t temp_shift;
 	struct xgpu_vulkan_image *decal_light;
+	struct xgpu_vulkan_image *bloom_out = NULL;
+	uint32_t bloom_flags = 0u;
+	int bloom_slot = -1;
 	struct xgpu_vulkan_image *prebuilt_guide = NULL;
 	struct xgpu_vulkan_image *guide_curr;
 	int use_prebuilt_guide = 0;
@@ -269,7 +296,7 @@ struct xgpu_vulkan_image *pt_denoise_run(
 		PT_IMG_ATROUS_SPEC_OUT,
 		PT_IMG_ATROUS_VAR_OUT
 	};
-	int written_last[2];
+	int written_last[3];
 	int written_last_count;
 
 	if (composed_out)
@@ -468,6 +495,10 @@ struct xgpu_vulkan_image *pt_denoise_run(
 		written_p1[written_p1_count++] = PT_IMG_ATROUS_DIFF_OUT;
 
 	decal_light = fuse_compose ? xgpu_vulkan_lt2_decal_light() : NULL;
+	if (fuse_compose)
+		bloom_out = xgpu_vulkan_lt2_bloom_prepare_for_compose(frame, compose_into, &bloom_flags, &bloom_slot);
+	if (bloom_out && bloom_slot >= 0)
+		xgpu_vulkan_lt2_set_image(frame, bloom_slot, bloom_out);
 
 	/* When band_count > 1, acquire all A-Trous aliased scratch images ONCE before the band loop.
 	 * pt_denoise_reserve_transients() reserves [PT_PHASE_BOUNCE_TO_TEMPORAL, PT_PHASE_DENOISE_ATROUS]
@@ -562,7 +593,7 @@ struct xgpu_vulkan_image *pt_denoise_run(
 			if (!xgpu_vulkan_lt2_dispatch(frame, temporal_key, groups,
 				&own, sizeof(own), written_p1, written_p1_count))
 			{
-				pt_denoise_unbind_temps(frame, 0, 0);
+				pt_denoise_unbind_temps(frame, 0, 0, bloom_slot);
 				return NULL;
 			}
 
@@ -672,7 +703,7 @@ struct xgpu_vulkan_image *pt_denoise_run(
 				if (!xgpu_vulkan_lt2_dispatch(frame, atrous_key, groups,
 					&own, sizeof(own), written_mid, 3))
 				{
-					pt_denoise_unbind_temps(frame, 0, 0);
+					pt_denoise_unbind_temps(frame, 0, 0, bloom_slot);
 					return NULL;
 				}
 				in_idx = out_idx;
@@ -705,19 +736,26 @@ struct xgpu_vulkan_image *pt_denoise_run(
 						xgpu_vulkan_lt2_set_image(frame, PT_IMG_DECAL_LIGHT, decal_light);
 					xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_COMPOSE_OUT, compose_into);
 					written_last[written_last_count++] = LT2_IMAGE_COMPOSE_OUT;
+					if (bloom_out && bloom_slot >= 0)
+					{
+						own.seed[3] |= bloom_flags;
+						written_last[written_last_count++] = bloom_slot;
+					}
 				}
 
 				if (!xgpu_vulkan_lt2_dispatch(frame, atrous_key, groups,
 					&own, sizeof(own), written_last, written_last_count))
 				{
-					pt_denoise_unbind_temps(frame, decal_light != NULL, fuse_compose);
+					pt_denoise_unbind_temps(frame, decal_light != NULL, fuse_compose, bloom_slot);
 					return NULL;
 				}
 			}
 		}
 	}
 
-	pt_denoise_unbind_temps(frame, decal_light != NULL, fuse_compose);
+	pt_denoise_unbind_temps(frame, decal_light != NULL, fuse_compose, bloom_slot);
+	if (fuse_compose && bloom_out)
+		xgpu_vulkan_lt2_bloom_mark_mip0_ready(compose_into, frame->rectangle, bloom_out);
 	if (emit_reactive)
 		xgpu_vulkan_fsr_lighting_reactive(reblur_reactive, frame->rectangle);
 	if (fuse_compose && composed_out)
@@ -725,6 +763,18 @@ struct xgpu_vulkan_image *pt_denoise_run(
 
 	parity = next;
 	reblur_geom_last = guide_curr;
+	if (!use_prebuilt_guide)
+	{
+		denoise_owned_geom_prev = guide_curr;
+		denoise_owned_geom_frame = number;
+		denoise_owned_geom_w = frame->width;
+		denoise_owned_geom_h = frame->height;
+		memcpy(denoise_owned_geom_rect, frame->rectangle, sizeof(denoise_owned_geom_rect));
+	}
+	else
+	{
+		denoise_owned_geom_prev = NULL;
+	}
 	width = frame->width;
 	height = frame->height;
 	memcpy(rectangle, frame->rectangle, sizeof(rectangle));

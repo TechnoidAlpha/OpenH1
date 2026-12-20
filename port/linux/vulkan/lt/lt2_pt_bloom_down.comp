@@ -2,10 +2,16 @@
 //
 // Single-Pass Downsampler (SPD) + 4-tap non-overlapping Karis bilinear prefilter for
 // native-resolution linear-HDR optical emissive bloom:
-//   - Mode 2 (SPD, default): computes all 5 bloom mips (0..4) in ONE 16x16 fp16-LDS
-//     workgroup dispatch with zero inter-mip VRAM round-trips, zero inter-mip GPU
-//     barriers, unified branchless 4-tap non-overlapping Karis prefilter (exact 4x4 or
-//     2x2 source block coverage), fast zero-tile Karis skip, and zero out-of-bounds
+//   - Mode 4 (SPD from pre-filtered producer): resamples pre-filtered linear bloom
+//     producer (e.g. 640x360 from 720p ReBLUR) into mip 0..4 in ONE 16x16 fp16-LDS
+//     dispatch with zero full-resolution HDR target reads.
+//   - Mode 3 (SPD from pre-produced mip 0): reads pre-produced mip 0 via 4-byte
+//     texelFetch and computes mips 1..4 in ONE 16x16 fp16-LDS dispatch with zero
+//     full-resolution HDR target reads and zero mip-0 overwrite.
+//   - Mode 2 (SPD, full-res fallback): computes all 5 bloom mips (0..4) in ONE 16x16
+//     fp16-LDS workgroup dispatch with zero inter-mip VRAM round-trips, zero inter-mip
+//     GPU barriers, unified branchless 4-tap non-overlapping Karis prefilter (exact 4x4
+//     or 2x2 source block coverage), fast zero-tile Karis skip, and zero out-of-bounds
 //     edge VRAM fetches.
 //   - Mode 1 (fallback mip 0): 4-tap non-overlapping Karis bilinear prefilter.
 //   - Mode 0 (fallback mips 1..4): 4-tap hardware-bilinear box downsample.
@@ -20,12 +26,16 @@
 layout(local_size_x = 16, local_size_y = 16) in;
 
 // Specialization constant (constant_id = 0):
-//   0 = generic runtime params (mode 0/1/2, linear or gamma, dynamic slots)
+//   0 = generic runtime params (mode 0/1/2/3/4, linear or gamma, dynamic slots)
 //   1 = SPD linear HDR from LT2_IMAGE_OWN_EFFECTS + 1 -> LT2_IMAGE_OWN_EFFECTS + 2
-//   2 = SPD linear HDR from LT2_IMAGE_OWN_EFFECTS + 7 (RR) -> LT2_IMAGE_OWN_EFFECTS + 2
+//   2 = SPD linear HDR from LT2_IMAGE_OWN_EFFECTS + 7 (RR / pre-upscale) -> LT2_IMAGE_OWN_EFFECTS + 2
+//   3 = SPD from pre-produced mip 0 at LT2_IMAGE_OWN_EFFECTS + 2 -> mips 1..4 only
+//   4 = SPD from pre-filtered producer at LT2_IMAGE_OWN_EFFECTS + 7 -> LT2_IMAGE_OWN_EFFECTS + 2 (mips 0..4)
 layout(constant_id = 0) const uint BLOOM_SPEC_FLAGS = 0u;
-#define BLOOM_SPEC_SPD_LINEAR    1u
-#define BLOOM_SPEC_SPD_LINEAR_RR 2u
+#define BLOOM_SPEC_SPD_LINEAR         1u
+#define BLOOM_SPEC_SPD_LINEAR_RR      2u
+#define BLOOM_SPEC_SPD_FROM_MIP0      3u
+#define BLOOM_SPEC_SPD_FROM_PREFILTER 4u
 
 #define LT2_BLOOM_SRC_TARGET (LT2_IMAGE_OWN_EFFECTS + 1u)
 #define LT2_BLOOM_SRC_RR     (LT2_IMAGE_OWN_EFFECTS + 7u)
@@ -170,26 +180,25 @@ void main()
 {
     const bool spec_spd_lin = (BLOOM_SPEC_FLAGS == BLOOM_SPEC_SPD_LINEAR) ||
         (BLOOM_SPEC_FLAGS == BLOOM_SPEC_SPD_LINEAR_RR);
-    uint mode = spec_spd_lin ? 2u : own.params.x;
+    const bool spec_from_mip0 = (BLOOM_SPEC_FLAGS == BLOOM_SPEC_SPD_FROM_MIP0);
+    const bool spec_from_prefilter = (BLOOM_SPEC_FLAGS == BLOOM_SPEC_SPD_FROM_PREFILTER);
+    const bool spec_any_spd = spec_spd_lin || spec_from_mip0 || spec_from_prefilter;
+
+    uint mode = spec_from_mip0 ? 3u :
+        (spec_from_prefilter ? 4u : (spec_spd_lin ? 2u : own.params.x));
     uint src_slot = (BLOOM_SPEC_FLAGS == BLOOM_SPEC_SPD_LINEAR) ? LT2_BLOOM_SRC_TARGET :
-        ((BLOOM_SPEC_FLAGS == BLOOM_SPEC_SPD_LINEAR_RR) ? LT2_BLOOM_SRC_RR : own.params.y);
-    uint dst_slot = spec_spd_lin ? LT2_BLOOM_DST_BASE : own.params.z;
+        ((BLOOM_SPEC_FLAGS == BLOOM_SPEC_SPD_LINEAR_RR || spec_from_prefilter) ? LT2_BLOOM_SRC_RR :
+        (spec_from_mip0 ? LT2_BLOOM_DST_BASE : own.params.y));
+    uint dst_slot = spec_any_spd ? LT2_BLOOM_DST_BASE : own.params.z;
     bool linear_target = spec_spd_lin ? true : ((own.params.w & 1u) != 0u);
 
-    vec2 tex_size = vec2(max(textureSize(lt2_float[src_slot], 0), ivec2(1)));
-    vec2 inv_tex = 1.0 / tex_size;
-    vec2 rect_min = vec2(own.src_rect.xy);
-    vec2 rect_size = vec2(max(own.src_rect.zw - own.src_rect.xy, ivec2(1)));
-    vec2 uv_min = (rect_min + 0.5) * inv_tex;
-    vec2 uv_max = (vec2(own.src_rect.zw) - 0.5) * inv_tex;
-    // Exact non-overlapping 4-tap offset: +/-1.0 src texel at 4:1 (exact 4x4 block),
-    // +/-0.5 src texel at 2:1 (exact 2x2 block), zero overlap between output pixels.
-    vec2 tap_off = (0.25 * (rect_size / vec2(max(own.dst_size.xy, ivec2(1))))) * inv_tex;
-
-    // Wave 51 + 47C + 49A: Single-Pass Downsampler (SPD) computes all 5 bloom mips (0..4) in ONE
-    // 16x16 fp16-LDS workgroup dispatch with parallel 4-tap Karis prefilter, subgroup zero-tile
-    // fast-skip (skips 3 barriers & all LDS reductions on dark 64x64 tiles), and zero OOB reads.
-    if (mode == 2u)
+    // Wave 51 + 47C + 49A + 61B: Single-Pass Downsampler (SPD) computes bloom mips in ONE
+    // 16x16 fp16-LDS workgroup dispatch with subgroup zero-tile fast-skip (skips 3 barriers &
+    // all LDS reductions on dark 64x64 tiles) and zero OOB reads:
+    //   - mode 3: read pre-produced mip 0 directly via texelFetch -> mips 1..4 (0 full-res reads)
+    //   - mode 4: resample pre-filtered producer via bloom_box4 -> mips 0..4 (0 full-res reads)
+    //   - mode 2: full-res 4-tap Karis prefilter -> mips 0..4
+    if (mode >= 2u)
     {
         ivec2 dst0 = own.dst_size.xy;
         ivec2 p0 = ivec2(gl_GlobalInvocationID.xy);
@@ -201,11 +210,34 @@ void main()
         bool nonzero = false;
         if (lx <= max_lx && ly <= max_ly)
         {
-            vec2 uv = (rect_min + ((vec2(p0) + 0.5) / vec2(dst0)) * rect_size) * inv_tex;
-            vec3 c0 = bloom_karis4(src_slot, uv, tap_off, uv_min, uv_max, linear_target);
-            nonzero = (c0.r + c0.g + c0.b) > 0.0;
-            s_m0[ly][lx] = nonzero ? bloom_pack(c0) : uvec2(0u);
-            imageStore(lt2_float_out[dst_slot], p0, vec4(c0, 1.0));
+            vec3 c0;
+            if (spec_from_mip0 || mode == 3u)
+            {
+                c0 = texelFetch(lt2_float[dst_slot], p0, 0).rgb;
+                if (any(isnan(c0)) || any(isinf(c0)))
+                    c0 = vec3(0.0);
+                else
+                    c0 = max(c0, vec3(0.0));
+                nonzero = (c0.r + c0.g + c0.b) > 0.0;
+                s_m0[ly][lx] = nonzero ? bloom_pack(c0) : uvec2(0u);
+            }
+            else
+            {
+                vec2 tex_size = vec2(max(textureSize(lt2_float[src_slot], 0), ivec2(1)));
+                vec2 inv_tex = 1.0 / tex_size;
+                vec2 rect_min = vec2(own.src_rect.xy);
+                vec2 rect_size = vec2(max(own.src_rect.zw - own.src_rect.xy, ivec2(1)));
+                vec2 uv_min = (rect_min + 0.5) * inv_tex;
+                vec2 uv_max = (vec2(own.src_rect.zw) - 0.5) * inv_tex;
+                vec2 tap_off = (0.25 * (rect_size / vec2(max(dst0, ivec2(1))))) * inv_tex;
+                vec2 uv = (rect_min + ((vec2(p0) + 0.5) / vec2(dst0)) * rect_size) * inv_tex;
+                c0 = (spec_from_prefilter || mode == 4u)
+                    ? bloom_box4(src_slot, uv, tap_off, uv_min, uv_max)
+                    : bloom_karis4(src_slot, uv, tap_off, uv_min, uv_max, linear_target);
+                nonzero = (c0.r + c0.g + c0.b) > 0.0;
+                s_m0[ly][lx] = nonzero ? bloom_pack(c0) : uvec2(0u);
+                imageStore(lt2_float_out[dst_slot], p0, vec4(c0, 1.0));
+            }
         }
         bool sg_nz = subgroupAny(nonzero);
         if (subgroupElect() && gl_SubgroupID < 16u)
@@ -306,6 +338,15 @@ void main()
     if (any(greaterThanEqual(dst_px, own.dst_size.xy)))
         return;
 
+    vec2 tex_size = vec2(max(textureSize(lt2_float[src_slot], 0), ivec2(1)));
+    vec2 inv_tex = 1.0 / tex_size;
+    vec2 rect_min = vec2(own.src_rect.xy);
+    vec2 rect_size = vec2(max(own.src_rect.zw - own.src_rect.xy, ivec2(1)));
+    vec2 uv_min = (rect_min + 0.5) * inv_tex;
+    vec2 uv_max = (vec2(own.src_rect.zw) - 0.5) * inv_tex;
+    // Exact non-overlapping 4-tap offset: +/-1.0 src texel at 4:1 (exact 4x4 block),
+    // +/-0.5 src texel at 2:1 (exact 2x2 block), zero overlap between output pixels.
+    vec2 tap_off = (0.25 * (rect_size / vec2(max(own.dst_size.xy, ivec2(1))))) * inv_tex;
     vec2 uv = (rect_min + ((vec2(dst_px) + 0.5) / vec2(own.dst_size.xy)) * rect_size) * inv_tex;
     bool first_mip = (mode != 0u);
     vec3 out_col = first_mip

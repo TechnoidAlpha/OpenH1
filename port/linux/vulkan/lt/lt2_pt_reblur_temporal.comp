@@ -320,20 +320,28 @@ uint reblur_owner_tag5(uint owner)
     return 1u + (m >= 30u ? (m - 30u) : m);
 }
 
-float reblur_extract_spec_res_thit_spos(uvec4 spos, uvec4 anchor_surf, vec3 anchor_ray)
+float reblur_extract_spec_res_thit_spos(uvec4 spos, uvec4 anchor_surf, vec3 anchor_ray, bool is_half_rel)
 {
     uint kind = spos.w & 3u;
     if (kind == 1u)
     {
-        float a_depth = uintBitsToFloat(anchor_surf.z);
-        if (a_depth > 0.0 && !isnan(a_depth) && !isinf(a_depth))
+        float d;
+        if (is_half_rel)
         {
+            vec3 rel = vec3(unpackHalf2x16(spos.x), unpackHalf2x16(spos.y & 0xFFFFu).x);
+            d = length(rel);
+        }
+        else
+        {
+            float a_depth = uintBitsToFloat(anchor_surf.z);
+            if (!(a_depth > 0.0) || isnan(a_depth) || isinf(a_depth))
+                return 0.0;
             vec3 anchor_p = pass.camera[0].xyz + anchor_ray * a_depth;
             vec3 hit_p = uintBitsToFloat(spos.xyz);
-            float d = length(hit_p - anchor_p);
-            if (!isnan(d) && !isinf(d) && d > 0.0)
-                return clamp(d, 0.001, 65000.0);
+            d = length(hit_p - anchor_p);
         }
+        if (!isnan(d) && !isinf(d) && d > 0.0)
+            return clamp(d, 0.001, 65000.0);
         return 0.0;
     }
     if (kind == 2u)
@@ -346,15 +354,15 @@ float reblur_extract_spec_res_thit_spos(uvec4 spos, uvec4 anchor_surf, vec3 anch
     return 0.0;
 }
 
-float reblur_extract_spec_res_thit_ray(ivec2 hp, uvec4 anchor_surf, vec3 anchor_ray)
+float reblur_extract_spec_res_thit_ray(ivec2 hp, uvec4 anchor_surf, vec3 anchor_ray, bool is_half_rel)
 {
     uvec4 spos = lt2_fetch_uint(WF_IMG_SPEC_RES_POS_CURR, hp);
-    return reblur_extract_spec_res_thit_spos(spos, anchor_surf, anchor_ray);
+    return reblur_extract_spec_res_thit_spos(spos, anchor_surf, anchor_ray, is_half_rel);
 }
 
 float reblur_extract_spec_res_thit(ivec2 hp, ivec2 anchor_px, uvec4 anchor_surf)
 {
-    return reblur_extract_spec_res_thit_ray(hp, anchor_surf, lt2_pixel_ray(anchor_px, anchor_surf.w));
+    return reblur_extract_spec_res_thit_ray(hp, anchor_surf, lt2_pixel_ray(anchor_px, anchor_surf.w), true);
 }
 
 void pt_eval_quad_anchor(ivec2 hp, uvec4 as, uvec2 prim_raw, uvec2 ind, uint word,
@@ -468,7 +476,7 @@ void pt_eval_quad_anchor(ivec2 hp, uvec4 as, uvec2 prim_raw, uvec2 ind, uint wor
         float raw_thit = raw_spec_thit_n > 0.0 ? (raw_spec_thit_sum / raw_spec_thit_n) : 0.0;
         if (do_spos)
         {
-            out_thit = reblur_extract_spec_res_thit_spos(spos, as, ap_ray);
+            out_thit = reblur_extract_spec_res_thit_spos(spos, as, ap_ray, true);
             if (!(out_thit > 0.0))
                 out_thit = raw_thit;
         }
@@ -488,8 +496,8 @@ void pt_eval_quad_anchor(ivec2 hp, uvec4 as, uvec2 prim_raw, uvec2 ind, uint wor
             if (want_half_env && as.w == 0u)
             {
                 bool env_valid = has_half_mat ? ((hmat.x & 0x80000000u) != 0u) : ((mat.y & (1u << 31u)) != 0u);
-                bool env_motion = has_half_mat ? ((hmat.y & 0x80000000u) != 0u) : (mat.w != 0u);
-                if (env_valid && !env_motion)
+                bool env_skip = has_half_mat ? ((hmat.y & 0x80000000u) != 0u) : (mat.w != 0u);
+                if (env_valid && !env_skip)
                 {
                     uint a_guide_key = (packSnorm4x8(vec4(unpackSnorm2x16(as.x), 0.0, 0.0)) & 0xFFFFu) |
                         ((as.y & 0x3Fu) << 16u) |
@@ -2207,8 +2215,9 @@ void main()
             if (px_has_spec && has_spec_pos)
             {
                 ivec2 sp_sz = textureSize(lt2_uint[WF_IMG_SPEC_RES_POS_CURR], 0);
-                ivec2 sp_c = (sp_sz.x < pass.size.x) ? clamp((p - pass.rectangle.xy) >> 1, ivec2(0), sp_sz - 1) : p;
-                curr_thit = reblur_extract_spec_res_thit_ray(sp_c, surf, view_ray);
+                bool sp_is_half = (sp_sz.x < pass.size.x);
+                ivec2 sp_c = sp_is_half ? clamp((p - pass.rectangle.xy) >> 1, ivec2(0), sp_sz - 1) : p;
+                curr_thit = reblur_extract_spec_res_thit_ray(sp_c, surf, view_ray, sp_is_half);
             }
             for (int idx = 0; idx < 4; ++idx)
             {

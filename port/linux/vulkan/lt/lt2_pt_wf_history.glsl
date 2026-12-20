@@ -515,6 +515,225 @@ bool wf_spec_overlap(PtVertex v, vec3 source_n, vec3 source_v, float source_r)
     return dot(shift, shift) <= tol;
 }
 
+// ---------- Wave 61A: Canonical 8 B/px REBLUR_GUIDE (RG32_UINT) & WF_IMG_HALF_REPROJ helpers ----------
+// Bit-exact with pt_eval_surface.glsl, lt2_clutter_draw.frag, and lt2_pt_reblur_temporal.comp:
+//   .x = floatBitsToUint(depth)
+//   .y = guide_key:
+//        bits  0..15 = face_oct8 (packSnorm4x8(vec4(unpackSnorm2x16(face_oct16), 0, 0)) & 0xFFFFu)
+//        bits 16..21 = mat_tag & 0x3Fu  (bits 0..4 = mat hash, bit 5 = WF_SURF_FLAG_HAS_MAT)
+//        bits 22..26 = owner_tag5       (0 = world, 31 = first-person, 1..30 = model hash)
+//        bits 27..30 = rough4           (min((rough8 + 8u) >> 4u, 15u))
+//        bit  31     = px_has_spec
+uint wf_guide_owner_tag5(uint owner)
+{
+    if (owner == 0u)
+        return 0u;
+    if (lt2_first_person(owner))
+        return 31u;
+    uint h = (owner ^ (owner >> 7u) ^ (owner >> 14u)) * 2654435761u;
+    uint m = h >> 27u;
+    return 1u + (m >= 30u ? (m - 30u) : m);
+}
+
+uint wf_guide_face_oct8(uint surf_x)
+{
+    return packSnorm4x8(vec4(unpackSnorm2x16(surf_x), 0.0, 0.0)) & 0xFFFFu;
+}
+
+uint wf_guide_rough4(uint surf_y)
+{
+    return min((((surf_y >> 7u) & 0xFFu) + 8u) >> 4u, 15u);
+}
+
+float wf_guide_roughness(uint guide_key)
+{
+    return float((guide_key >> 27u) & 15u) * (1.0 / 15.0);
+}
+
+uint wf_guide_key31_from_surf(uvec4 surf)
+{
+    return wf_guide_face_oct8(surf.x) |
+        ((surf.y & 0x3Fu) << 16u) |
+        (wf_guide_owner_tag5(surf.w) << 22u) |
+        (wf_guide_rough4(surf.y) << 27u);
+}
+
+uvec2 wf_guide_from_surf(uvec4 surf)
+{
+    if (surf.z == 0u)
+        return uvec2(0u);
+    uint k31 = wf_guide_key31_from_surf(surf);
+    uint has_spec = (surf.w == 0u && (surf.y & 0x60u) != 0u) ? 0x80000000u : 0u;
+    return uvec2(surf.z, k31 | has_spec);
+}
+
+bool wf_guide_prev_match_ex(uvec4 curr, uvec2 prev_guide, float expected_depth, float rough0,
+    bool allow_coplanar, vec3 curr_p, vec3 curr_face, ivec2 prev_px)
+{
+    if (prev_guide.x == 0u)
+        return false;
+    float other_depth = uintBitsToFloat(prev_guide.x);
+    if (!(other_depth > 0.0) || isinf(other_depth) || isnan(other_depth))
+        return false;
+    uint curr_id = ((curr.y & 0x3Fu) << 16u) | (wf_guide_owner_tag5(curr.w) << 22u);
+    if (((prev_guide.y ^ curr_id) & 0x07FF0000u) != 0u)
+        return false;
+    bool is_fp = lt2_first_person(curr.w);
+    bool depth_ok;
+    if (is_fp)
+    {
+        depth_ok = abs(other_depth - expected_depth) <= 0.14 * max(expected_depth, 0.001);
+    }
+    else if (curr.w == 0u)
+    {
+        depth_ok = abs(other_depth - expected_depth) <= 0.05 * max(expected_depth, 0.001);
+        if (!depth_ok && allow_coplanar &&
+            abs(other_depth - expected_depth) <= 0.25 * max(expected_depth, 0.001))
+        {
+            vec3 prev_p = pass.previous[0].xyz + wf_prev_pixel_ray(prev_px, 0u) * other_depth;
+            depth_ok = abs(dot(prev_p - curr_p, curr_face)) <= max(0.025, 0.015 * expected_depth);
+        }
+    }
+    else
+    {
+        float curr_depth = uintBitsToFloat(curr.z);
+        depth_ok = min(abs(other_depth - expected_depth), abs(other_depth - curr_depth)) <=
+            max(0.05 * max(expected_depth, curr_depth), 0.04);
+    }
+    if (!depth_ok)
+        return false;
+    uint curr_f8 = wf_guide_face_oct8(curr.x);
+    if ((prev_guide.y & 0xFFFFu) != curr_f8)
+    {
+        vec3 n0 = lt2_unfold(unpackSnorm2x16(curr.x));
+        vec3 n1 = lt2_unfold(unpackSnorm4x8(prev_guide.y).xy);
+        float f_thresh = is_fp ? 0.82 : 0.90;
+        if (!(dot(n0, n1) > f_thresh))
+            return false;
+    }
+    float prev_r = wf_guide_roughness(prev_guide.y);
+    return abs(prev_r - rough0) <= (is_fp ? 0.25 : 0.20);
+}
+
+bool wf_guide_prev_match(uvec4 curr, uvec2 prev_guide, float expected_depth, float rough0)
+{
+    return wf_guide_prev_match_ex(curr, prev_guide, expected_depth, rough0,
+        false, vec3(0.0), vec3(0.0), ivec2(0));
+}
+
+// Wave 61A: Compact 4 B/anchor (RGBA8) single-reprojection handoff from Stage 1A -> wf_half_resolve.
+#define WF_HREPROJ_VALID        1u
+#define WF_HREPROJ_SAME_PX      2u
+#define WF_HREPROJ_SAME_KEY     4u
+#define WF_HREPROJ_SAME_DEPTH   8u
+#define WF_HREPROJ_SPEC_OK      16u
+#define WF_HREPROJ_FACE_ALIGNED 32u
+#define WF_HREPROJ_PREV_WORLD   64u
+
+uvec4 wf_pack_half_reproj(ivec2 match_half, uint flags, uvec2 prev_guide)
+{
+    uint hx = uint(clamp(match_half.x, 0, 4095));
+    uint hy = uint(clamp(match_half.y, 0, 4095));
+    uint w0 = (hx & 0xFFFu) | ((hy & 0xFFFu) << 12u) | ((flags & 0xFFu) << 24u);
+    float pd = clamp(uintBitsToFloat(prev_guide.x), 0.0, 65504.0);
+    uint pd_h = packHalf2x16(vec2(pd, 0.0)) & 0xFFFFu;
+    uint w1 = pd_h | ((prev_guide.y & 0xFFFFu) << 16u);
+    return uvec4(w0, w1, 0u, 0u);
+}
+
+void wf_unpack_half_reproj(uvec2 raw, out ivec2 match_half, out uint flags,
+    out float prev_depth, out uint prev_face_oct16)
+{
+    match_half = ivec2(int(raw.x & 0xFFFu), int((raw.x >> 12u) & 0xFFFu));
+    flags = raw.x >> 24u;
+    prev_depth = unpackHalf2x16(raw.y & 0xFFFFu).x;
+    prev_face_oct16 = raw.y >> 16u;
+}
+
+uint wf_half_reproj_flags(uvec4 curr_surf, ivec2 pixel, ivec2 match_px, uvec2 prev_guide, float curr_rough)
+{
+    uint curr_k31 = wf_guide_key31_from_surf(curr_surf);
+    bool same_px = all(equal(match_px, pixel));
+    bool same_key = (prev_guide.y & 0x7FFFFFFFu) == curr_k31;
+    bool same_depth = prev_guide.x == curr_surf.z;
+    bool face_aligned = (prev_guide.y & 0xFFFFu) == (curr_k31 & 0xFFFFu);
+    bool is_fp = lt2_first_person(curr_surf.w);
+    float prev_r = wf_guide_roughness(prev_guide.y);
+    bool spec_ok = abs(prev_r - curr_rough) <= (is_fp ? 0.18 : 0.14);
+    bool prev_world = ((prev_guide.y >> 22u) & 0x1Fu) == 0u;
+    return WF_HREPROJ_VALID |
+        (same_px ? WF_HREPROJ_SAME_PX : 0u) |
+        (same_key ? WF_HREPROJ_SAME_KEY : 0u) |
+        (same_depth ? WF_HREPROJ_SAME_DEPTH : 0u) |
+        (spec_ok ? WF_HREPROJ_SPEC_OK : 0u) |
+        (face_aligned ? WF_HREPROJ_FACE_ALIGNED : 0u) |
+        (prev_world ? WF_HREPROJ_PREV_WORLD : 0u);
+}
+
+// Wave 61A: 2D half-res previous-surface lookup for 2x2 rotating-quad DI against canonical
+// 8 B/px PT_IMG_REBLUR_GUIDE_PREV (zero WF_IMG_HALF_SURF_PREV; compile-time dead-strips
+// WF_IMG_DI_SURF_PREV when use_guide_prev is specialized true).
+bool wf_quad_prev_guide(bool use_guide_prev, uvec4 curr_surf, ivec2 prev_full, float exp_d,
+    float curr_rough, uint prev_frame_idx, bool allow_coplanar, vec3 curr_p, vec3 curr_face,
+    out ivec2 out_px, out ivec2 out_half, out uvec2 out_guide)
+{
+    ivec2 rect_xy = pass.rectangle.xy;
+    ivec2 rect_max = pass.rectangle.zw - 1;
+    ivec2 half_max = max(((pass.rectangle.zw - rect_xy + 1) >> 1) - 1, ivec2(0));
+    ivec2 prev_off = wf_quad_offset(prev_frame_idx);
+    ivec2 h0 = clamp((prev_full - rect_xy) >> 1, ivec2(0), half_max);
+    ivec2 pa0 = min(rect_xy + (h0 << 1) + prev_off, rect_max);
+    ivec2 d = clamp(prev_full - pa0, ivec2(-1), ivec2(1));
+    uvec2 g0 = uvec2(0u);
+    for (int t = 0; t < 4; ++t)
+    {
+        ivec2 ht;
+        ivec2 pat;
+        if (t == 0)
+        {
+            ht = h0;
+            pat = pa0;
+        }
+        else if (t == 1)
+        {
+            if (d.x == 0) continue;
+            ht = h0 + ivec2(d.x, 0);
+            if (ht.x < 0 || ht.x > half_max.x) continue;
+            pat = min(rect_xy + (ht << 1) + prev_off, rect_max);
+        }
+        else if (t == 2)
+        {
+            if (d.y == 0) continue;
+            ht = h0 + ivec2(0, d.y);
+            if (ht.y < 0 || ht.y > half_max.y) continue;
+            pat = min(rect_xy + (ht << 1) + prev_off, rect_max);
+        }
+        else
+        {
+            if (d.x == 0 || d.y == 0) continue;
+            ht = h0 + d;
+            if (ht.x < 0 || ht.x > half_max.x || ht.y < 0 || ht.y > half_max.y) continue;
+            pat = min(rect_xy + (ht << 1) + prev_off, rect_max);
+        }
+        uvec2 gt = use_guide_prev
+            ? lt2_fetch_uint(PT_IMG_REBLUR_GUIDE_PREV, pat).xy
+            : wf_guide_from_surf(lt2_fetch_uint(WF_IMG_DI_SURF_PREV, pat));
+        if (t == 0)
+            g0 = gt;
+        if (wf_guide_prev_match_ex(curr_surf, gt, exp_d, curr_rough, allow_coplanar, curr_p, curr_face, pat))
+        {
+            out_px = pat;
+            out_half = ht;
+            out_guide = gt;
+            return true;
+        }
+    }
+    out_px = pa0;
+    out_half = h0;
+    out_guide = g0;
+    return false;
+}
+
 bool wf_di_surf_match(uvec4 curr, uvec4 other, float expected_depth, float rough0)
 {
     float other_depth = uintBitsToFloat(other.z);
@@ -544,78 +763,6 @@ bool wf_di_surf_match(uvec4 curr, uvec4 other, float expected_depth, float rough
     // hemisphere sanity check on per-texel bump normals so subpixel jitter on bump-mapped
     // Forerunner walls doesn't reset M to 1 every frame (p_hat evaluates the exact bump normal).
     return dot(nb0, nb1) >= (rough0 < 0.12 ? 0.55 : 0.35);
-}
-
-// Wave 65: 2D half-res previous-surface lookup for 2x2 rotating-quad DI.
-// Reads ONLY L2-hot WF_IMG_HALF_SURF_PREV (33 MB vs 132 MB DI_SURF_PREV) with
-// 2D silhouette fallback (horizontal, vertical, diagonal) on edge pixels.
-bool wf_quad_prev_surf(uvec4 curr_surf, ivec2 prev_full, float exp_d, float curr_rough,
-    uint prev_frame_idx, out ivec2 out_px, out ivec2 out_half, out uvec4 out_surf)
-{
-    ivec2 rect_xy = pass.rectangle.xy;
-    ivec2 rect_max = pass.rectangle.zw - 1;
-    ivec2 half_max = max(((pass.rectangle.zw - rect_xy + 1) >> 1) - 1, ivec2(0));
-    ivec2 prev_off = wf_quad_offset(prev_frame_idx);
-    ivec2 h0 = clamp((prev_full - rect_xy) >> 1, ivec2(0), half_max);
-    ivec2 pa0 = min(rect_xy + (h0 << 1) + prev_off, rect_max);
-    uvec4 s0 = lt2_fetch_uint(WF_IMG_HALF_SURF_PREV, h0);
-    if (s0.z != 0u && wf_di_surf_match(curr_surf, s0, exp_d, curr_rough))
-    {
-        out_px = pa0;
-        out_half = h0;
-        out_surf = s0;
-        return true;
-    }
-    ivec2 d = clamp(prev_full - pa0, ivec2(-1), ivec2(1));
-    if (d.x != 0)
-    {
-        ivec2 h1 = h0 + ivec2(d.x, 0);
-        if (h1.x >= 0 && h1.x <= half_max.x)
-        {
-            uvec4 s1 = lt2_fetch_uint(WF_IMG_HALF_SURF_PREV, h1);
-            if (s1.z != 0u && wf_di_surf_match(curr_surf, s1, exp_d, curr_rough))
-            {
-                out_px = min(rect_xy + (h1 << 1) + prev_off, rect_max);
-                out_half = h1;
-                out_surf = s1;
-                return true;
-            }
-        }
-    }
-    if (d.y != 0)
-    {
-        ivec2 h2 = h0 + ivec2(0, d.y);
-        if (h2.y >= 0 && h2.y <= half_max.y)
-        {
-            uvec4 s2 = lt2_fetch_uint(WF_IMG_HALF_SURF_PREV, h2);
-            if (s2.z != 0u && wf_di_surf_match(curr_surf, s2, exp_d, curr_rough))
-            {
-                out_px = min(rect_xy + (h2 << 1) + prev_off, rect_max);
-                out_half = h2;
-                out_surf = s2;
-                return true;
-            }
-        }
-    }
-    if (d.x != 0 && d.y != 0)
-    {
-        ivec2 h3 = h0 + d;
-        if (h3.x >= 0 && h3.x <= half_max.x && h3.y >= 0 && h3.y <= half_max.y)
-        {
-            uvec4 s3 = lt2_fetch_uint(WF_IMG_HALF_SURF_PREV, h3);
-            if (s3.z != 0u && wf_di_surf_match(curr_surf, s3, exp_d, curr_rough))
-            {
-                out_px = min(rect_xy + (h3 << 1) + prev_off, rect_max);
-                out_half = h3;
-                out_surf = s3;
-                return true;
-            }
-        }
-    }
-    out_px = pa0;
-    out_half = h0;
-    out_surf = s0;
-    return false;
 }
 
 bool wf_spec_capture(uint flags, float spread)

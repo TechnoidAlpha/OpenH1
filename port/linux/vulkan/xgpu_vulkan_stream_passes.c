@@ -648,6 +648,7 @@ void vkstream_dynamic_lights_halos(void *context, const struct xgpu_stream_dynam
 	if (color->multisampled)
 		color->unresolved = 1;
 	color->written++;
+	xgpu_vulkan_lt2_bloom_invalidate_mip0();
 	vkstream_coalesced_draw_flush();
 	if (vkstream_pending_clear.active)
 		vkstream_pending_clear_flush(1, 1, 0);
@@ -1016,6 +1017,7 @@ void vkstream_rt_shadows(void *context, const struct xgpu_stream_rt_shadows *rec
 	if (multisampled)
 		color->unresolved = 1;
 	color->written++;
+	xgpu_vulkan_lt2_bloom_invalidate_mip0();
 	vkstream_coalesced_draw_flush();
 	if (vkstream_pending_clear.active)
 		vkstream_pending_clear_flush(1, 1, 0);
@@ -1346,6 +1348,7 @@ void vkstream_cmd_motion(void *context, const struct xgpu_stream_motion *record)
 			{
 				const struct xgpu_vulkan_image_description *desc = xgpu_vulkan_image_description(target->image);
 				int32_t full_rect[4] = { 0, 0, (int32_t)desc->width, (int32_t)desc->height };
+				xgpu_vulkan_lt2_bloom_validate_target(target->image, target->written);
 				if (xgpu_vulkan_image_storage(target->image))
 					xgpu_vulkan_lt2_sun_flare(target->image, full_rect);
 				else
@@ -1462,7 +1465,13 @@ void vkstream_cmd_motion(void *context, const struct xgpu_stream_motion *record)
 		int32_t rectangle[4];
 		int axis;
 
-		vkstream_pt_deferred_flush();
+		{
+			int was_deferred = vkstream_material->pt_deferred;
+
+			vkstream_pt_deferred_flush();
+			if (was_deferred && target && target->image)
+				xgpu_vulkan_lt2_bloom_sync_target(target->image, target->written);
+		}
 		if (vkstream_pending_clear.active)
 			vkstream_pending_clear_flush(1, 1, 0);
 		vkstream_decal_compose_again();
@@ -1555,6 +1564,7 @@ void vkstream_cmd_motion(void *context, const struct xgpu_stream_motion *record)
 			if (record->pass.jitter[2] != 0.0f)
 			{
 				target->written++;
+				xgpu_vulkan_lt2_bloom_invalidate_mip0();
 				motion_pass_draw(vkstream_motion.view, target->image, 7, rectangle, vkstream_motion.motion, NULL,
 					NULL, NULL, NULL, &uniforms);
 			}
@@ -1573,6 +1583,8 @@ void vkstream_cmd_motion(void *context, const struct xgpu_stream_motion *record)
 		int32_t rectangle[4];
 
 		vkstream_pt_deferred_flush();
+		if (target && target->image)
+			xgpu_vulkan_lt2_bloom_sync_target(target->image, target->written);
 		if (vkstream_pending_clear.active)
 			vkstream_pending_clear_flush(1, 1, 0);
 		if (!target || target->depth || target->samples > 1 || !motion_rectangle(target, record->pass.corners, rectangle))
@@ -1589,7 +1601,13 @@ void vkstream_cmd_motion(void *context, const struct xgpu_stream_motion *record)
 		struct xgpu_vulkan_fsr_frame frame;
 		struct stream_target *depth, *dest_depth, *destination = vkstream_target_get(record->pad);
 
-		vkstream_pt_deferred_flush();
+		{
+			int was_deferred = vkstream_material->pt_deferred;
+
+			vkstream_pt_deferred_flush();
+			if (was_deferred && target && target->image)
+				xgpu_vulkan_lt2_bloom_sync_target(target->image, target->written);
+		}
 		if (vkstream_pending_clear.active)
 			vkstream_pending_clear_flush(1, 1, 0);
 		vkstream_decal_compose_again();
@@ -1641,6 +1659,11 @@ void vkstream_cmd_motion(void *context, const struct xgpu_stream_motion *record)
 				destination->pt_linear = 0;
 				vkstream_s->pt_linear_3d = 0;
 			}
+			if (pass.technique != 2)
+				xgpu_vulkan_lt2_bloom_on_upscale(target->image, target->written, frame.source, target->pt_linear,
+					destination->image, destination->written, destination->pt_linear);
+			else
+				xgpu_vulkan_lt2_bloom_invalidate_mip0();
 		}
 		/* (display.frame_generation: the view's depth, motion and camera,
 		and the back buffer before the HUD, xgpu_vulkan_framegen.c) */

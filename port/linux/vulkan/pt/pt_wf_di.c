@@ -41,7 +41,10 @@ void pt_wf_di_init_writes(struct pt_wf_di_ctx *di)
 
 	di->writes_di[di_wc++] = PT_WF_IMG_RES_TEMP;
 	if (di->half_res_buf)
+	{
 		di->writes_di[di_wc++] = PT_WF_IMG_HALF_SURF_CURR;
+		di->writes_di[di_wc++] = PT_WF_IMG_HALF_REPROJ;
+	}
 	if (di->fuse_rr_guides)
 	{
 		di->writes_di[di_wc++] = LT2_IMAGE_PT_RR_NORMAL;
@@ -76,7 +79,10 @@ void pt_wf_di_init_writes(struct pt_wf_di_ctx *di)
 	if (di->use_fused_decoupled_di)
 	{
 		if (di->half_res_buf)
+		{
 			di->writes_di_raygen[di_raygen_wc++] = PT_WF_IMG_HALF_SURF_CURR;
+			di->writes_di_raygen[di_raygen_wc++] = PT_WF_IMG_HALF_REPROJ;
+		}
 		if (di->use_half_mat)
 			di->writes_di_raygen[di_raygen_wc++] = WF_IMG_HALF_MAT;
 		if (di->fuse_rr_guides)
@@ -475,7 +481,7 @@ int pt_wf_di_dispatch_stage1a(struct xgpu_vulkan_lt2_frame *frame, const struct 
 			di->use_quad_di ? (((rect_h + 1u) / 2u + 7u) / 8u) : groups[1], 1u
 		};
 		const char *di_kernel;
-		int writes_di_prebuilt[2];
+		int writes_di_prebuilt[3];
 		const int *di_writes;
 		int di_wc;
 
@@ -502,7 +508,8 @@ int pt_wf_di_dispatch_stage1a(struct xgpu_vulkan_lt2_frame *frame, const struct 
 			((!di->use_regir && di->use_lamp_bvh && di->regir_lamp_count > 512u) ? 2u : 0u) |
 			(di->use_regir ? 4u : 0u) |
 			(di->has_sun_early ? 8u : 0u) |
-			(primary_rr_guides ? 16u : 0u);
+			(primary_rr_guides ? 16u : 0u) |
+			(di->use_guide_prev ? 32u : 0u);
 		if (primary_rr_guides)
 		{
 			snprintf(di_key, sizeof(di_key), "lt2_pt_wf_di_unified.comp@%x", di_spec);
@@ -510,8 +517,18 @@ int pt_wf_di_dispatch_stage1a(struct xgpu_vulkan_lt2_frame *frame, const struct 
 			di_wc = 0;
 			writes_di_prebuilt[di_wc++] = PT_WF_IMG_RES_TEMP;
 			if (di->half_res_buf)
+			{
 				writes_di_prebuilt[di_wc++] = PT_WF_IMG_HALF_SURF_CURR;
+				writes_di_prebuilt[di_wc++] = PT_WF_IMG_HALF_REPROJ;
+			}
 			di_writes = writes_di_prebuilt;
+		}
+		else if (di->use_guide_prev)
+		{
+			snprintf(di_key, sizeof(di_key), "lt2_pt_wf_di_unified.comp@%x", di_spec);
+			di_kernel = di_key;
+			di_writes = di->writes_di;
+			di_wc = di->di_wc;
 		}
 		else
 		{
@@ -566,8 +583,17 @@ int pt_wf_di_dispatch_stripe(struct xgpu_vulkan_lt2_frame *frame, const struct p
 			(di->use_regir ? 32u : 0u) |
 			(has_sun ? 64u : 0u);
 
-		di_shade_kernel = pt_kernel_key(PT_K_WF_DI_FUSED_DECOUPLED, fused_dec_spec,
-			di_shade_key, sizeof(di_shade_key));
+		if (!di->use_guide_prev)
+		{
+			snprintf(di_shade_key, sizeof(di_shade_key), "lt2_pt_wf_di_fused_decoupled.comp@%x",
+				fused_dec_spec | 128u);
+			di_shade_kernel = di_shade_key;
+		}
+		else
+		{
+			di_shade_kernel = pt_kernel_key(PT_K_WF_DI_FUSED_DECOUPLED, fused_dec_spec,
+				di_shade_key, sizeof(di_shade_key));
+		}
 	}
 	else
 	{
