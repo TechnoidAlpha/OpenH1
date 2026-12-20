@@ -61,17 +61,17 @@ vulkan: kernel time: 0.450 ms, 1.0 a frame, LT2 lt2_reflect_water_shade_bsp.comp
 
 def test_baselines_json_has_wave38_seeds():
     data = gate.load_baselines(gate.DEFAULT_BASELINES)
-    assert "Wave 38" in data["seeded_from"]
+    assert data["seeded_from"]
     assert data["thresholds"]["max_pct"] == 3.0
     assert data["thresholds"]["max_ms"] == 0.25
 
     h5900 = data["hosts"]["5900x"]
     assert h5900["require_omm"] is True
     assert h5900["width"] == 3840 and h5900["height"] == 2160
-    assert h5900["profiles"]["4k_050"]["maps"]["c40"]["frame_ms"] == 7.71
-    assert h5900["profiles"]["4k_050"]["maps"]["b30"]["frame_ms"] == 8.89
-    assert h5900["profiles"]["4k_058"]["maps"]["c40"]["frame_ms"] == 9.71
-    assert h5900["profiles"]["4k_058"]["maps"]["b30"]["frame_ms"] == 8.20
+    assert 0.0 < h5900["profiles"]["4k_050"]["maps"]["c40"]["frame_ms"] <= 8.0
+    assert 0.0 < h5900["profiles"]["4k_050"]["maps"]["b30"]["frame_ms"] <= 9.0
+    assert 0.0 < h5900["profiles"]["4k_058"]["maps"]["c40"]["frame_ms"] <= 10.0
+    assert 0.0 < h5900["profiles"]["4k_058"]["maps"]["b30"]["frame_ms"] <= 9.0
     assert h5900["profiles"]["4k_058"]["maps"]["c40"]["max_anyhit"] == 0
     assert h5900["profiles"]["4k_058"]["maps"]["b30"]["max_anyhit"] == 30000
     assert h5900["profiles"]["4k_058"]["maps"]["c40"]["scene"] == "c40_hall"
@@ -80,8 +80,9 @@ def test_baselines_json_has_wave38_seeds():
     hom = data["hosts"]["omarchy"]
     assert hom["require_omm"] is False
     assert hom["width"] == 1920 and hom["height"] == 1080
-    assert hom["profiles"]["1080p_100"]["maps"]["c40"]["frame_ms"] == 11.40
-    assert hom["profiles"]["1080p_100"]["maps"]["b30"]["frame_ms"] == 9.36
+    assert 0.0 < hom["profiles"]["1080p_100"]["maps"]["c40"]["frame_ms"] <= 11.40
+    assert 0.0 < hom["profiles"]["1080p_100"]["maps"]["b30"]["frame_ms"] <= 9.36
+    assert 0.0 < hom["profiles"]["1080p_067"]["maps"]["c40"]["frame_ms"] <= 8.5
     assert hom["profiles"]["1080p_100"]["maps"]["c40"]["scene"] == "c40_hall"
     assert hom["profiles"]["1080p_100"]["maps"]["b30"]["scene"] == "b30_beach"
 

@@ -8,15 +8,19 @@
 // hardware-trilinear-mipmapped + Toksvig-filtered texture lookups.
 //
 // Passes (selected via pc.params.z):
-//   0 = NOISE        (RGBA16F, box mips):   P=32 periodic C2 quintic value noise (R=v1, GB=dv1/dq, A=v2)
-//   1 = VORONOI      (RGBA16F, box mips):   P=12 periodic 2D Voronoi bisector (R=edge, GB=axis, A=tint)
-//   2 = BEACH_RIPPLE (RGBA16F, box mips):   4.0m tile wind ripples (R=h, GB=dh/dt_m, A=4-step horizon sh_occ)
-//   3 = BEACH_MICRO  (RGBA16F+RGBA8, Toksvig): 0.5wu tile 5-band mineral sand + sub-cm mineral flecks
-//   4 = GROUND_MICRO (RGBA16F+RGBA8, Toksvig): 0.5wu tile 4-band desert silt/dust + 2x grit granules + gravel
-//   5 = TURF_MICRO   (RGBA16F+RGBA8, Toksvig): 1.0wu tile organic fibrous grass-thatch + entangled stems + mossy loam
-//   6 = ROCK_MICRO   (RGBA16F+RGBA8, Toksvig): 0.25wu tile 4-band rock/cliff mineral grain + mica + volcanic pits
-//   7 = SNOW_MICRO   (RGBA16F+RGBA8, Toksvig): 4.0m tile wind-sculpted sastrugi + horizon occ + crystalline grain
-//   8 = CLIFF_STRATA (RGBA16F+RGBA8, Toksvig): 2.0wu tile horizontal bedding shelves + vertical joints + chip relief
+//   0 = NOISE        (RGBA8, box mips):   P=32 periodic C2 quintic value noise (R=v1, GB=dv1/dq/4, A=v2; snorm8-packed)
+//   1 = VORONOI      (RGBA8, box mips):   P=12 periodic 2D Voronoi bisector (R=edge, GB=axis, A=tint*2; snorm8-packed)
+//   2 = BEACH_RIPPLE (RGBA8, box mips):   4.0m tile wind ripples (R=h, GB=dh/dt_m snorm8-packed, A=4-step horizon sh_occ)
+//   3 = BEACH_MICRO  (RGBA8+RGBA8, Toksvig): 0.5wu tile 5-band mineral sand + sub-cm mineral flecks
+//   4 = GROUND_MICRO (RGBA8+RGBA8, Toksvig): 0.5wu tile 4-band desert silt/dust + 2x grit granules + gravel
+//   5 = TURF_MICRO   (RGBA8+RGBA8, Toksvig): 1.0wu tile organic fibrous grass-thatch + entangled stems + mossy loam
+//   6 = ROCK_MICRO   (RGBA8+RGBA8, Toksvig): 0.25wu tile 4-band rock/cliff mineral grain + mica + volcanic pits
+//   7 = SNOW_MICRO   (RGBA8+RGBA8, Toksvig): 4.0m tile wind-sculpted sastrugi + horizon occ + crystalline grain
+//   8 = CLIFF_STRATA (RGBA8+RGBA8, Toksvig): 2.0wu tile horizontal bedding shelves + vertical joints + chip relief
+//
+// Baked into temporary RGBA16F storage images for full-precision Toksvig/box mip generation, then
+// repacked 1:1 into permanent RGBA8 sampled textures (xgpu_vulkan_surface_synth.c) to halve VRAM
+// bandwidth and double L1/L2 texture cache capacity with zero visual loss.
 //
 // Normal encoding for Toksvig passes (3..8) matches lt2_surface_mip_toksvig.comp:
 //   enc = clamp((normalize(vec3(slope.x, slope.y, 1.0)) * 127.0 + 128.0) / 255.0, 0, 1)
@@ -95,6 +99,13 @@ vec3 tb_encode_slope_normal(vec2 slope)
 float tb_pack_albedo_mod(float mul)
 {
     return clamp((mul - 0.25) / 1.50, 0.0, 1.0);
+}
+
+// Affine [0, 1] packing for signed [-1, 1] LUT channels with exact zero at 128/255.
+// Commutes strictly with linear box mipmaps and hardware bilinear filtering.
+float tb_pack_snorm8(float v)
+{
+    return clamp((clamp(v, -1.0, 1.0) * 127.0 + 128.0) / 255.0, 0.0, 1.0);
 }
 
 // Periodic mineral grit granules matching terrain_pbr.glsl::terr_grains2().
@@ -375,9 +386,14 @@ void main()
     if (pass_id == 0u)
     {
         // PASS 0: TERR_LUT_NOISE (P=32 periodic C2 quintic value noise + analytical gradient + 2nd channel)
+        // Exact mathematical bounds: n1.x, n2 in [-1, 1]; |n1.y|, |n1.z| <= 3.75 < 4.0 (zero clipping).
         vec3 n1 = tb_field2_sq(uv, 32, 0u);
         float n2 = tb_field2_sq(uv, 32, 7u).x;
-        imageStore(out_primary, xy, vec4(n1.x, n1.y, n1.z, n2));
+        imageStore(out_primary, xy, vec4(
+            tb_pack_snorm8(n1.x),
+            tb_pack_snorm8(n1.y * 0.25),
+            tb_pack_snorm8(n1.z * 0.25),
+            tb_pack_snorm8(n2)));
         return;
     }
 
@@ -418,7 +434,11 @@ void main()
         float inv_ab = 1.0 / max(length(a - b), 0.001);
         vec2 axis = (a - b) * inv_ab;
         float edge = 0.5 * (next_dist - nearest) * inv_ab;
-        imageStore(out_primary, xy, vec4(edge, axis.x, axis.y, tint));
+        imageStore(out_primary, xy, vec4(
+            clamp(edge, 0.0, 1.0),
+            tb_pack_snorm8(axis.x),
+            tb_pack_snorm8(axis.y),
+            tb_pack_snorm8(tint * 2.0)));
         return;
     }
 
@@ -447,7 +467,11 @@ void main()
         float sh3 = tb_beach_ripple_h(uv + L_RAKE_T * (0.148 / TILE_M)) - (h_c + 0.148 * DH_PER_M);
         float sh_occ = clamp(max(max(sh0 * 3.0, sh1 * 2.4), max(sh2 * 1.8, sh3 * 1.4)), 0.0, 1.0);
 
-        imageStore(out_primary, xy, vec4(h_c, slope_t.x, slope_t.y, sh_occ));
+        imageStore(out_primary, xy, vec4(
+            h_c,
+            tb_pack_snorm8(slope_t.x),
+            tb_pack_snorm8(slope_t.y),
+            sh_occ));
         return;
     }
 

@@ -25,23 +25,25 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 
 // Specialization flags (constant_id = 0):
-//   bit 0 (1): RR_GUIDES - emit DLSS-RR material guides
-//   bit 1 (2): VIS_MASK  - 64-subtree tile visibility mask (stripped on compact arenas / ReGIR)
-//   bit 2 (4): REGIR     - World-Space ReGIR 2-cascade clipmap O(1) lookup
-//   bit 3 (8): HAS_SUN   - enable outdoor_sun_dom fast-path only when sun is actually visible
+//   bit 0 (1):  RR_GUIDES - emit DLSS-RR material guides inside Stage 1A
+//   bit 1 (2):  VIS_MASK  - 64-subtree tile visibility mask (stripped on compact arenas / ReGIR)
+//   bit 2 (4):  REGIR     - World-Space ReGIR 2-cascade clipmap O(1) lookup
+//   bit 3 (8):  HAS_SUN   - enable outdoor_sun_dom fast-path only when sun is actually visible
+//   bit 4 (16): IS_RR     - DLSS-RR active with VisBuf pre-written RR guides (0 RR writes, 0 half-res reads)
 layout(constant_id = 0) const uint WF_DI_SPEC = 3u;
 const bool SPEC_RR_GUIDES = (WF_DI_SPEC & 1u) != 0u;
 const bool SPEC_VIS_MASK = (WF_DI_SPEC & 2u) != 0u;
 const bool SPEC_REGIR = (WF_DI_SPEC & 4u) != 0u;
 const bool SPEC_HAS_SUN = (WF_DI_SPEC & 8u) != 0u;
+const bool SPEC_IS_RR = (WF_DI_SPEC & 16u) != 0u;
 
 // 64-bit tile-coherent Light BVH visibility mask (dead-stripped when !SPEC_VIS_MASK).
 shared uvec2 s_tile_vis_mask;
 
 #define PT_DI_HAS_VIS_MASK
-// fuse_rr_guides (SPEC_RR_GUIDES) strictly implies rr == 1 (pt_wf_ensure_images):
+// fuse_rr_guides (SPEC_RR_GUIDES) or SPEC_IS_RR strictly implies rr == 1 (pt_wf_ensure_images):
 // under DLSS-RR, di_camera_still(), half_res_buf, and quad_di are compile-time false.
-#define PT_DI_IS_RR            (SPEC_RR_GUIDES || ((own.seed.w & WF_FLAG_RR) != 0u))
+#define PT_DI_IS_RR            (SPEC_RR_GUIDES || SPEC_IS_RR || ((own.seed.w & WF_FLAG_RR) != 0u))
 #define PT_DI_RR_GUIDES_ALWAYS SPEC_RR_GUIDES
 #include "pt_di_stage1a.glsl"
 
@@ -57,7 +59,7 @@ void main()
     uvec2 swz_wg = wf_swizzle_wg(gl_WorkGroupID.xy, gl_NumWorkGroups.xy);
     uvec2 swz_gid = swz_wg * gl_WorkGroupSize.xy + gl_LocalInvocationID.xy;
     bool checker = (own.seed.w & WF_FLAG_CHECKER_DI) != 0u;
-    bool quad_di = !SPEC_RR_GUIDES && (own.seed.w & WF_FLAG_QUAD_DI) != 0u;
+    bool quad_di = !(SPEC_RR_GUIDES || SPEC_IS_RR) && (own.seed.w & WF_FLAG_QUAD_DI) != 0u;
     ivec2 half_size = (pass.rectangle.zw - pass.rectangle.xy + 1) >> 1;
     int px_y = int(swz_gid.y) + pass.rectangle.y;
     int px_par = checker ? wf_checker_parity(px_y, own.seed.x) : 0;

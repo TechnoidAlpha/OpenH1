@@ -13,7 +13,9 @@
 //     Phase 5: Unified soft firefly clamp, dual-EMA antilag, variance estimation (matte waves
 //              skip all specular stats/clamp/EMA), and 8 B/px guide + 2 B/px RG8 len/thit write.
 // - Specialization constant REBLUR_SPEC_MODE (constant_id = 0):
-//     0 = FULL, 1 = HALF, 2 = CHECKER, 3 = QUAD (dead modes stripped at compile time).
+//     bits 0..1: 0 = FULL, 1 = HALF, 2 = CHECKER, 3 = QUAD (dead modes stripped at compile time).
+//     bit  2 (4): PREBUILT_GUIDE - VisBuf shade already wrote canonical 8 B/px PT_IMG_REBLUR_GUIDE;
+//                 reads PT_IMG_REBLUR_GUIDE directly (0 DI_SURF_CURR reads, 0 REBLUR_GUIDE writes).
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
@@ -35,6 +37,8 @@ layout(constant_id = 0) const uint REBLUR_SPEC_MODE = 0u;
 #define REBLUR_MODE_HALF    1u
 #define REBLUR_MODE_CHECKER 2u
 #define REBLUR_MODE_QUAD    3u
+const uint REBLUR_BASE_MODE = REBLUR_SPEC_MODE & 3u;
+const bool SPEC_PREBUILT_GUIDE = (REBLUR_SPEC_MODE & 4u) != 0u;
 
 #define REBLUR_FLAG_QUAD_DI        (1u << 0u)
 #define REBLUR_FLAG_CHECKER_DI     (1u << 1u)
@@ -1131,9 +1135,22 @@ void main()
     ivec2 p = ivec2(int(gl_GlobalInvocationID.x) + pass.rectangle.x,
         int(gl_GlobalInvocationID.y) + band_y0);
     bool valid = p.x < pass.rectangle.z && p.y < band_y1;
-    uvec4 surf = valid ? lt2_fetch_uint(WF_IMG_DI_SURF_CURR, p) : uvec4(0u);
-    float depth = uintBitsToFloat(surf.z);
-    bool present = valid && surf.z != 0u && depth > 0.0 && !isnan(depth) && !isinf(depth);
+    uvec4 surf = uvec4(0u);
+    uvec2 pre_guide = uvec2(0u);
+    float depth;
+    bool present;
+    if (SPEC_PREBUILT_GUIDE)
+    {
+        pre_guide = valid ? lt2_fetch_uint(PT_IMG_REBLUR_GUIDE, p).xy : uvec2(0u);
+        depth = uintBitsToFloat(pre_guide.x);
+        present = valid && pre_guide.x != 0u && depth > 0.0 && !isnan(depth) && !isinf(depth);
+    }
+    else
+    {
+        surf = valid ? lt2_fetch_uint(WF_IMG_DI_SURF_CURR, p) : uvec4(0u);
+        depth = uintBitsToFloat(surf.z);
+        present = valid && surf.z != 0u && depth > 0.0 && !isnan(depth) && !isinf(depth);
+    }
 
     // Pure-sky workgroup fast-skip: zero LEN + GUIDE (and reactive if active);
     // DIFF/MOM/VAR are never read when LEN == 0 || GUIDE.x == 0.
@@ -1142,15 +1159,16 @@ void main()
         if (!valid)
             return;
         imageStore(lt2_float_out[PT_IMG_REBLUR_LEN_CURR], p, vec4(0.0));
-        imageStore(lt2_uint_out[PT_IMG_REBLUR_GUIDE], p, uvec4(0u));
+        if (!SPEC_PREBUILT_GUIDE)
+            imageStore(lt2_uint_out[PT_IMG_REBLUR_GUIDE], p, uvec4(0u));
         if ((own.seed.w & REBLUR_FLAG_REACTIVE_OUT) != 0u)
             imageStore(lt2_float_out[PT_IMG_ATROUS_DIFF_OUT], p, vec4(0.0));
         return;
     }
 
-    const bool quad_di = (REBLUR_SPEC_MODE == REBLUR_MODE_QUAD);
-    const bool checker_di = (REBLUR_SPEC_MODE == REBLUR_MODE_CHECKER);
-    const bool half_up = (REBLUR_SPEC_MODE != REBLUR_MODE_FULL);
+    const bool quad_di = (REBLUR_BASE_MODE == REBLUR_MODE_QUAD);
+    const bool checker_di = (REBLUR_BASE_MODE == REBLUR_MODE_CHECKER);
+    const bool half_up = (REBLUR_BASE_MODE != REBLUR_MODE_FULL);
     uint phase = (own.seed.w >> REBLUR_PHASE_SHIFT) & 3u;
     uint frame_bit = phase & 1u;
     ivec2 qoff = pt_quad_offset(phase);
@@ -1513,7 +1531,8 @@ void main()
     if (!present)
     {
         imageStore(lt2_float_out[PT_IMG_REBLUR_LEN_CURR], p, vec4(0.0));
-        imageStore(lt2_uint_out[PT_IMG_REBLUR_GUIDE], p, uvec4(0u));
+        if (!SPEC_PREBUILT_GUIDE)
+            imageStore(lt2_uint_out[PT_IMG_REBLUR_GUIDE], p, uvec4(0u));
         if ((own.seed.w & REBLUR_FLAG_REACTIVE_OUT) != 0u)
             imageStore(lt2_float_out[PT_IMG_ATROUS_DIFF_OUT], p, vec4(0.0));
         return;
@@ -1521,31 +1540,56 @@ void main()
 
     // ---------- Per-pixel center geometry decode (compact live set across Phases 2..5) ----------
     const f16vec3 luma16 = f16vec3(0.2126hf, 0.7152hf, 0.0722hf);
-    bool world = surf.w == 0u;
-    bool is_fp = lt2_first_person(surf.w);
-    vec2 face_oct = unpackSnorm2x16(surf.x);
-    f16vec3 face = f16vec3(lt2_unfold(face_oct));
-    float16_t roughness = float16_t(float((surf.y >> 7u) & 0xFFu) * (1.0 / 255.0));
-
+    bool world;
+    bool is_fp;
+    uint owner_for_ray;
+    uint self_owner_tag5;
+    vec2 face_oct;
+    f16vec3 face;
+    float16_t roughness;
     bool px_has_spec;
     uint motion_word = 0u;
-    if (world)
-        px_has_spec = (surf.y & 0x60u) != 0u;
+    uint guide_key;
+    if (SPEC_PREBUILT_GUIDE)
+    {
+        guide_key = pre_guide.y;
+        self_owner_tag5 = (guide_key >> 22u) & 31u;
+        world = (self_owner_tag5 == 0u);
+        is_fp = (self_owner_tag5 == 31u);
+        owner_for_ray = is_fp ? 65535u : (world ? 0u : 1u);
+        face_oct = unpackSnorm4x8(guide_key).xy;
+        face = f16vec3(lt2_unfold(face_oct));
+        roughness = float16_t(float((guide_key >> 27u) & 0xFu) * (1.0 / 15.0));
+        px_has_spec = (guide_key & 0x80000000u) != 0u;
+        if (!world)
+            motion_word = lt2_fetch_uint(WF_IMG_PT_MAT, p).w;
+    }
     else
     {
-        uvec4 mat = lt2_fetch_uint(WF_IMG_PT_MAT, p);
-        px_has_spec = ((mat.y & 0x3FFFFFFFu) != 0u) || ((mat.z & 0x3FFFFFFFu) != 0u);
-        motion_word = mat.w;
+        world = surf.w == 0u;
+        is_fp = lt2_first_person(surf.w);
+        owner_for_ray = surf.w;
+        self_owner_tag5 = reblur_owner_tag5(surf.w);
+        face_oct = unpackSnorm2x16(surf.x);
+        face = f16vec3(lt2_unfold(face_oct));
+        roughness = float16_t(float((surf.y >> 7u) & 0xFFu) * (1.0 / 255.0));
+        if (world)
+            px_has_spec = (surf.y & 0x60u) != 0u;
+        else
+        {
+            uvec4 mat = lt2_fetch_uint(WF_IMG_PT_MAT, p);
+            px_has_spec = ((mat.y & 0x3FFFFFFFu) != 0u) || ((mat.z & 0x3FFFFFFFu) != 0u);
+            motion_word = mat.w;
+        }
+        // Pack final 32-bit PT_IMG_REBLUR_GUIDE.y immediately so self_oct_pk16, self_id_bits,
+        // mat_tag, and rough4 occupy ONE live VGPR instead of four across Phases 2..5.
+        uint rough4 = min((((surf.y >> 7u) & 0xFFu) + 8u) >> 4u, 15u);
+        guide_key = (packSnorm4x8(vec4(face_oct, 0.0, 0.0)) & 0xFFFFu) |
+            ((surf.y & 0x3Fu) << 16u) |
+            (self_owner_tag5 << 22u) |
+            (rough4 << 27u) |
+            (px_has_spec ? 0x80000000u : 0u);
     }
-
-    // Pack final 32-bit PT_IMG_REBLUR_GUIDE.y immediately so self_oct_pk16, self_id_bits,
-    // mat_tag, and rough4 occupy ONE live VGPR instead of four across Phases 2..5.
-    uint rough4 = min((((surf.y >> 7u) & 0xFFu) + 8u) >> 4u, 15u);
-    uint guide_key = (packSnorm4x8(vec4(face_oct, 0.0, 0.0)) & 0xFFFFu) |
-        ((surf.y & 0x3Fu) << 16u) |
-        (reblur_owner_tag5(surf.w) << 22u) |
-        (rough4 << 27u) |
-        (px_has_spec ? 0x80000000u : 0u);
 
     bool sg_has_spec = subgroupAny(px_has_spec);
 
@@ -1555,7 +1599,7 @@ void main()
         all(equal(pass.camera[2].xyz, pass.previous[2].xyz)) &&
         all(equal(pass.camera[3].xyz, pass.previous[3].xyz));
     bool need_view_point = !quad_di || !cam_still_r;
-    vec3 view_ray = need_view_point ? lt2_pixel_ray(p, surf.w) : vec3(0.0);
+    vec3 view_ray = need_view_point ? lt2_pixel_ray(p, owner_for_ray) : vec3(0.0);
     float expected = (cam_still_r || is_fp)
         ? depth
         : length((pass.camera[0].xyz + view_ray * depth) - pass.previous[0].xyz);
@@ -1565,7 +1609,7 @@ void main()
     f16vec3 curr_d = f16vec3(0.0hf), curr_s = f16vec3(0.0hf);
     float curr_thit = 0.0;
     // Bits 0..3 = RECON_HAS_* flags; bits 16..31 = surf.y >> 16u (bump16 for Phase 4 flat_virt).
-    uint recon_flags = surf.y & 0xFFFF0000u;
+    uint recon_flags = SPEC_PREBUILT_GUIDE ? 0u : (surf.y & 0xFFFF0000u);
 
     // Compact FP16 neighborhood summary: (.x = rob_mean, .y = rob_std, .z = raw_var, .w = max1).
     // In quad_di (@3), populated BEFORE Phase 3 so 14 FP32 accumulator VGPRs die before history fetch!
@@ -1689,12 +1733,14 @@ void main()
                     continue;
                 int hslot = lxy.y * 7 + lxy.x;
                 uvec4 as = s_half_surf[hslot];
-                if (as.z == 0u || as.w != surf.w)
+                if (as.z == 0u || (SPEC_PREBUILT_GUIDE ? (reblur_owner_tag5(as.w) != self_owner_tag5) : (as.w != surf.w)))
                     continue;
                 float ad = uintBitsToFloat(as.z);
                 float dd = abs(ad - depth);
                 f16vec4 a_fr = s_half_face[hslot];
-                float16_t fdot = (as.x == surf.x) ? 1.0hf : dot(face, a_fr.xyz);
+                float16_t fdot = SPEC_PREBUILT_GUIDE
+                    ? dot(face, a_fr.xyz)
+                    : ((as.x == surf.x) ? 1.0hf : dot(face, a_fr.xyz));
                 ivec2 ap = min(pass.rectangle.xy + (nh << 1) + qoff, pass.rectangle.zw - 1);
                 ivec2 dxy = ap - p;
                 float w = 1.0 / (0.25 + float(dxy.x * dxy.x + dxy.y * dxy.y));
@@ -1843,7 +1889,7 @@ void main()
         if (cam_still_r)
             got_prev = true;
         else
-            got_prev = previous_pixel_subpixel(p, point_p3, surf.w, motion_word, prev_at);
+            got_prev = previous_pixel_subpixel(p, point_p3, owner_for_ray, motion_word, prev_at);
     }
     if (got_prev)
     {
@@ -2281,7 +2327,9 @@ void main()
             bool want_virt = (t_hit_eff > 0.0 && roughness < 0.24hf && at_virt_finite);
             if (subgroupAny(want_virt) && want_virt)
             {
-                f16vec3 wnorm = f16vec3(lt2_unfold(unpackSnorm4x8(recon_flags >> 16u).xy));
+                f16vec3 wnorm = SPEC_PREBUILT_GUIDE
+                    ? f16vec3(lt2_unfold(unpackSnorm2x16(lt2_fetch_uint(WF_IMG_PT_MAT, p).x)))
+                    : f16vec3(lt2_unfold(unpackSnorm4x8(recon_flags >> 16u).xy));
                 float bump_dev = 1.0 - clamp(float(dot(wnorm, face)), 0.0, 1.0);
                 float r_virt = 1.0 - smoothstep(0.03, 0.24, float(roughness));
                 float flat_virt = 1.0 - smoothstep(0.008, 0.06, bump_dev);
@@ -2771,7 +2819,8 @@ void main()
     imageStore(lt2_float_out[PT_IMG_REBLUR_DIFF_CURR], p, vec4(d_store, 0.0));
     imageStore(lt2_float_out[PT_IMG_REBLUR_MOM_CURR],  p, mom_out);
     imageStore(lt2_float_out[PT_IMG_REBLUR_LEN_CURR],  p, len_out);
-    imageStore(lt2_uint_out[PT_IMG_REBLUR_GUIDE],      p, uvec4(floatBitsToUint(depth), guide_key, 0u, 0u));
+    if (!SPEC_PREBUILT_GUIDE)
+        imageStore(lt2_uint_out[PT_IMG_REBLUR_GUIDE],  p, uvec4(floatBitsToUint(depth), guide_key, 0u, 0u));
     if (px_has_spec)
         imageStore(lt2_float_out[PT_IMG_REBLUR_SPEC_CURR], p, vec4(s_store, 0.0));
     if ((own.seed.w & REBLUR_FLAG_REACTIVE_OUT) != 0u)

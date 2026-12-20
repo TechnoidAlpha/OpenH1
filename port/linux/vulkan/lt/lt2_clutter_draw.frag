@@ -44,6 +44,18 @@ layout(location = 1) out vec4 emission;
 layout(location = 2) out uvec4 inputs;
 layout(location = 3) out uvec4 guides;
 
+// Wave 60A: Optional direct canonical guide writes (storage images bound when fragmentStoresAndAtomics is active).
+// Controlled by bits 2..5 of v_pt_flags (cc.global_meta.w):
+//   bit 2 (4u)  = WRITE_REBLUR_GUIDE (8 B/px RG32_UINT canonical ReBLUR guide)
+//   bit 3 (8u)  = WRITE_RR_GUIDES    (20 B/px DLSS-RR guides)
+//   bit 4 (16u) = RR_CLEAN_GUIDES
+//   bit 5 (32u) = RR_RESTIR_SPEC
+layout(set = 0, binding = 6, rg32ui) uniform writeonly uimage2D out_reblur_guide;
+layout(set = 0, binding = 7) uniform writeonly image2D out_rr_normal;
+layout(set = 0, binding = 8) uniform writeonly image2D out_rr_diffuse;
+layout(set = 0, binding = 9) uniform writeonly image2D out_rr_specular;
+layout(set = 0, binding = 10) uniform writeonly image2D out_rr_depth;
+
 #define PT_SURF_FLAG_HAS_MAT 0x20u
 #define GUIDES_MATERIAL_MARK 0x8000u
 #define GUIDES_MOTION_FLIP   0x80008000u
@@ -520,19 +532,71 @@ void main()
     float diffuse_a = foliage
         ? clamp(0.75 - 0.48 * clamp(foliage_trans, 0.0, 0.50), 0.51, 0.75)
         : 0.75;
+    uint face_oct16 = octahedral(raw_face);
     diffuse_albedo = vec4(albedo, diffuse_a);
     emission = vec4(0.0, 0.0, 0.0, 1.0);
-    inputs = uvec4(octahedral(raw_face), mat_tag | (rough8 << 7u) | ts_bit | (b16 << 16u),
+    inputs = uvec4(face_oct16, mat_tag | (rough8 << 7u) | ts_bit | (b16 << 16u),
         floatBitsToUint(depth), out_owner);
+    uint f0_w = 0u;
+    uint f90_w = 0u;
     if (has_mat)
     {
         uint nx = octahedral(n);
-        uint f0_w = pt_pack_u10_rgb(f0) | (foliage ? (1u << 30u) : 0u) | (1u << 31u);
-        uint f90_w = pt_pack_u10_rgb(f90) | (two_sided ? (1u << 30u) : 0u);
+        f0_w = pt_pack_u10_rgb(f0) | (foliage ? (1u << 30u) : 0u) | (1u << 31u);
+        f90_w = pt_pack_u10_rgb(f90) | (two_sided ? (1u << 30u) : 0u);
         guides = uvec4(nx, f0_w, f90_w, motion_w);
     }
     else
     {
         guides = uvec4(0u);
+    }
+
+    // Wave 60A: Keep canonical ReBLUR guide & DLSS-RR guides bit-exact across 3D terrain clutter pixels.
+    if ((v_pt_flags & 4u) != 0u)
+    {
+        ivec2 pixel = ivec2(gl_FragCoord.xy);
+        uint owner_tag5 = 0u;
+        if (out_owner != 0u)
+        {
+            uint h_own = (out_owner ^ (out_owner >> 7u) ^ (out_owner >> 14u)) * 2654435761u;
+            uint m_own = h_own >> 27u;
+            owner_tag5 = 1u + (m_own >= 30u ? (m_own - 30u) : m_own);
+        }
+        uint rough4 = min((rough8 + 8u) >> 4u, 15u);
+        bool px_has_spec = (out_owner == 0u)
+            ? ((mat_tag & 0x60u) != 0u)
+            : (((f0_w & 0x3FFFFFFFu) != 0u) || ((f90_w & 0x3FFFFFFFu) != 0u));
+        uint guide_key = (packSnorm4x8(vec4(unpackSnorm2x16(face_oct16), 0.0, 0.0)) & 0xFFFFu) |
+            ((mat_tag & 0x3Fu) << 16u) |
+            (owner_tag5 << 22u) |
+            (rough4 << 27u) |
+            (px_has_spec ? 0x80000000u : 0u);
+        imageStore(out_reblur_guide, pixel, uvec4(floatBitsToUint(depth), guide_key, 0u, 0u));
+    }
+    if ((v_pt_flags & 8u) != 0u)
+    {
+        ivec2 pixel = ivec2(gl_FragCoord.xy);
+        bool restir_spec_on = (v_pt_flags & 32u) != 0u;
+        float q_rough = float(rough8) * (1.0 / 255.0);
+        bool spec_r_floor = restir_spec_on && glossy_s && q_rough >= 0.045;
+        float eff_r = spec_r_floor ? max(q_rough, 0.10) : q_rough;
+        float nr_w = clamp(playable ? eff_r : 1.0, 0.0, 1.0);
+        vec3 rr_diff = clamp(albedo, 0.0, 1.0);
+        vec3 gs = vec3(0.0);
+        if (glossy_s)
+        {
+            float nv_rr = max(dot(n, V), 0.0);
+            vec4 kr = nr_w * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+            float ka = min(kr.x * kr.x, exp2(-9.28 * nv_rr)) * kr.x + kr.y;
+            vec2 kab = vec2(-1.04, 1.04) * ka + kr.zw;
+            gs = clamp(f0 * kab.x + f90 * kab.y, 0.0, 1.0);
+        }
+        // world_to_clip[3].xyz is Halo's positive-W perspective forward axis.
+        vec3 cam_fwd = normalize(cc.world_to_clip[3].xyz);
+        float z_view = max(dot((-V) * depth, cam_fwd), 1.0e-4);
+        imageStore(out_rr_normal, pixel, vec4(n, nr_w));
+        imageStore(out_rr_diffuse, pixel, vec4(rr_diff, 1.0));
+        imageStore(out_rr_specular, pixel, vec4(gs, 1.0));
+        imageStore(out_rr_depth, pixel, vec4(z_view, 0.0, 0.0, 0.0));
     }
 }

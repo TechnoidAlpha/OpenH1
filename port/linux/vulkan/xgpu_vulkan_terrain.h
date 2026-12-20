@@ -395,6 +395,12 @@ struct xgpu_terrain_clutter_mode2_params
 	int32_t rectangle[4];
 	int prev_valid;
 	int inputs_depth_valid;            /* non-zero when params->inputs already holds current-frame opaque depth */
+	/* Wave 60A: Optional canonical guide storage images (written in-register alongside MRT G-buffer):
+	 * guide_flags bit 0 = write reblur_guide, bit 1 = write rr_guides[0..3],
+	 * bit 2 = clean_guides, bit 3 = restir_spec_on. */
+	struct xgpu_vulkan_image *reblur_guide;
+	struct xgpu_vulkan_image *rr_guides[4];
+	uint32_t guide_flags;
 };
 
 int xgpu_vulkan_terrain_clutter_draw_mode2(const struct xgpu_terrain_clutter_mode2_params *params);

@@ -62,7 +62,8 @@ Track 4 — Unified GPU PBR Surface Derivation Layer:
 	F(vkCmdBindDescriptorSets) \
 	F(vkCmdPushConstants) \
 	F(vkCmdDispatch) \
-	F(vkCmdPipelineBarrier)
+	F(vkCmdPipelineBarrier) \
+	F(vkCmdBlitImage)
 
 /* Compile-time contract checks against the unified asset study manifest. */
 _Static_assert(XGPU_ASSET_BAKE_MANIFEST_COUNT == 24u,
@@ -1518,20 +1519,20 @@ static void surface_synth_query_terrain_env(int *out_has_sun, float out_sun_dir[
 static int surface_synth_publish_terrain_luts(void)
 {
 	static const uint32_t usages[SURFACE_TERRAIN_LUT_COUNT] = {
-		XGPU_VULKAN_RT_HOST_TEX_NORMAL, /* 0: noise (RGBA16F) */
-		XGPU_VULKAN_RT_HOST_TEX_NORMAL, /* 1: voronoi (RGBA16F) */
-		XGPU_VULKAN_RT_HOST_TEX_NORMAL, /* 2: beach_ripple (RGBA16F) */
-		XGPU_VULKAN_RT_HOST_TEX_NORMAL, /* 3: beach_micro_norm (RGBA16F) */
+		XGPU_VULKAN_RT_HOST_TEX_NORMAL, /* 0: noise (RGBA8, snorm8-packed) */
+		XGPU_VULKAN_RT_HOST_TEX_NORMAL, /* 1: voronoi (RGBA8, snorm8-packed) */
+		XGPU_VULKAN_RT_HOST_TEX_NORMAL, /* 2: beach_ripple (RGBA8, snorm8-packed) */
+		XGPU_VULKAN_RT_HOST_TEX_NORMAL, /* 3: beach_micro_norm (RGBA8) */
 		XGPU_VULKAN_RT_HOST_TEX_MASK,   /* 4: beach_micro_orm (RGBA8) */
-		XGPU_VULKAN_RT_HOST_TEX_NORMAL, /* 5: ground_micro_norm (RGBA16F) */
+		XGPU_VULKAN_RT_HOST_TEX_NORMAL, /* 5: ground_micro_norm (RGBA8) */
 		XGPU_VULKAN_RT_HOST_TEX_MASK,   /* 6: ground_micro_orm (RGBA8) */
-		XGPU_VULKAN_RT_HOST_TEX_NORMAL, /* 7: turf_micro_norm (RGBA16F: clumped canopy normals + POM height) */
+		XGPU_VULKAN_RT_HOST_TEX_NORMAL, /* 7: turf_micro_norm (RGBA8: clumped canopy normals + POM height) */
 		XGPU_VULKAN_RT_HOST_TEX_MASK,   /* 8: turf_micro_orm (RGBA8: thatch cavity AO, waxy-tip rough, tip density, albedo mod) */
-		XGPU_VULKAN_RT_HOST_TEX_NORMAL, /* 9: rock_micro_norm (RGBA16F) */
+		XGPU_VULKAN_RT_HOST_TEX_NORMAL, /* 9: rock_micro_norm (RGBA8) */
 		XGPU_VULKAN_RT_HOST_TEX_MASK,   /* 10: rock_micro_orm (RGBA8) */
-		XGPU_VULKAN_RT_HOST_TEX_NORMAL, /* 11: snow_micro_norm (RGBA16F) */
+		XGPU_VULKAN_RT_HOST_TEX_NORMAL, /* 11: snow_micro_norm (RGBA8) */
 		XGPU_VULKAN_RT_HOST_TEX_MASK,   /* 12: snow_micro_orm (RGBA8) */
-		XGPU_VULKAN_RT_HOST_TEX_NORMAL, /* 13: cliff_strata_norm (RGBA16F) */
+		XGPU_VULKAN_RT_HOST_TEX_NORMAL, /* 13: cliff_strata_norm (RGBA8) */
 		XGPU_VULKAN_RT_HOST_TEX_MASK,   /* 14: cliff_strata_orm (RGBA8) */
 	};
 	struct xgpu_pbr_material lut_mat;
@@ -1707,6 +1708,91 @@ static int surface_synth_bake_terrain_all(void)
 	surface_synth_generate_mips(imgs[9], imgs[10]);
 	surface_synth_generate_mips(imgs[11], imgs[12]);
 	surface_synth_generate_mips(imgs[13], imgs[14]);
+
+	/* Wave 60B: Repack all 9 primary terrain LUTs from temporary RGBA16F (8 B/texel) into
+	 * permanent RGBA8 sampled textures (4 B/texel, 24 MB -> 12 MB VRAM, 2x L1/L2 cache capacity).
+	 * Preserves full FP16 precision during baking + Toksvig/box mip generation with zero changes
+	 * to lt2_surface_mip_toksvig.comp; falls back cleanly to RGBA16F if allocation fails. */
+	if (synth.vkCmdBlitImage && idesc.levels <= 16u)
+	{
+		struct xgpu_vulkan_image_description pdesc;
+		struct xgpu_vulkan_image *src_list[SURFACE_TERRAIN_PASS_COUNT];
+		struct xgpu_vulkan_image *dst_list[SURFACE_TERRAIN_PASS_COUNT];
+		uint32_t levels = idesc.levels;
+		int pack_ok = 1;
+
+		memset(&pdesc, 0, sizeof(pdesc));
+		pdesc.type = XGPU_VULKAN_IMAGE_2D;
+		pdesc.format = XGPU_VULKAN_FORMAT_RGBA8;
+		pdesc.usage = XGPU_VULKAN_USAGE_SAMPLED;
+		pdesc.width = bake_size;
+		pdesc.height = bake_size;
+		pdesc.depth_or_layers = 1u;
+		pdesc.levels = levels;
+		memset(dst_list, 0, sizeof(dst_list));
+
+		for (p = 0u; p < SURFACE_TERRAIN_PASS_COUNT; p++)
+		{
+			src_list[p] = imgs[pass_primary[p]];
+			dst_list[p] = xgpu_vulkan_image_create(&pdesc);
+			if (!dst_list[p])
+			{
+				pack_ok = 0;
+				break;
+			}
+		}
+
+		if (pack_ok)
+		{
+			VkImageBlit regions[16];
+			uint32_t L;
+
+			memset(regions, 0, sizeof(regions));
+			for (L = 0u; L < levels; L++)
+			{
+				uint32_t mw = bake_size >> L;
+
+				if (mw < 1u)
+					mw = 1u;
+				regions[L].srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+				regions[L].srcSubresource.mipLevel = L;
+				regions[L].srcSubresource.baseArrayLayer = 0u;
+				regions[L].srcSubresource.layerCount = 1u;
+				regions[L].srcOffsets[1].x = (int32_t)mw;
+				regions[L].srcOffsets[1].y = (int32_t)mw;
+				regions[L].srcOffsets[1].z = 1;
+				regions[L].dstSubresource = regions[L].srcSubresource;
+				regions[L].dstOffsets[1] = regions[L].srcOffsets[1];
+			}
+
+			xgpu_vulkan_outside_kernel("terrain_lut_pack_rgba8");
+			cmd = xgpu_vulkan_outside_begin(src_list, SURFACE_TERRAIN_PASS_COUNT,
+				dst_list, SURFACE_TERRAIN_PASS_COUNT);
+			xgpu_vulkan_outside_kernel(NULL);
+			for (p = 0u; p < SURFACE_TERRAIN_PASS_COUNT; p++)
+			{
+				synth.vkCmdBlitImage(cmd,
+					xgpu_vulkan_image_handle(src_list[p]), VK_IMAGE_LAYOUT_GENERAL,
+					xgpu_vulkan_image_handle(dst_list[p]), VK_IMAGE_LAYOUT_GENERAL,
+					levels, regions, VK_FILTER_NEAREST);
+			}
+			xgpu_vulkan_outside_end(cmd);
+
+			for (p = 0u; p < SURFACE_TERRAIN_PASS_COUNT; p++)
+			{
+				xgpu_vulkan_image_destroy(imgs[pass_primary[p]]);
+				imgs[pass_primary[p]] = dst_list[p];
+			}
+		}
+		else
+		{
+			for (p = 0u; p < SURFACE_TERRAIN_PASS_COUNT; p++)
+			{
+				if (dst_list[p])
+					xgpu_vulkan_image_destroy(dst_list[p]);
+			}
+		}
+	}
 
 	for (i = 0u; i < SURFACE_TERRAIN_LUT_COUNT; i++)
 		synth.terrain_imgs[i] = imgs[i];

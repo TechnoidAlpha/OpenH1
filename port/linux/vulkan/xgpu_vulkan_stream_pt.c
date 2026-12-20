@@ -1746,6 +1746,7 @@ void vkstream_pt_primary_flush(const struct xgpu_world_ao_pass *end_pass)
 	memcpy(p.rectangle, pass_use.corners, sizeof(p.rectangle));
 	p.structure_mesh = vkstream_prepass.structure_mesh;
 	p.prev_valid = prev_same_viewport;
+	p.fp_d3d8_drawn = vkstream_prepass.fp_d3d8_drawn;
 
 	{
 		int visbuf_clears_depth = (xgpu_vulkan_lt2_primary_mode() == 2) && fp_valid &&

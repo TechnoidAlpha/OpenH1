@@ -20,6 +20,7 @@ Stage 3 primary visibility & shared bindless surface evaluation:
 #include "xgpu_vulkan_lt2.h"
 #include "xgpu_vulkan_lt2_materials.h"
 #include "xgpu_vulkan_terrain.h"
+#include "pt_denoise.h"
 #include "xgpu_stream.h"
 #include "host.h"
 #include "lt/scene_records.glsl"
@@ -165,6 +166,16 @@ static struct
 	VkImageLayout visbuf_layout;
 	struct xgpu_vulkan_image *dummy_visbuf;
 	struct xgpu_vulkan_image *dummy_spec;
+	struct xgpu_vulkan_image *reblur_guide[2];
+	struct xgpu_vulkan_image *reblur_guide_curr;
+	uint32_t reblur_guide_slot;
+	uint64_t reblur_guide_frame;
+	uint32_t reblur_guide_w, reblur_guide_h;
+	int32_t reblur_guide_rect[4];
+	uint64_t rr_guides_frame;
+	uint32_t rr_guides_w, rr_guides_h;
+	int32_t rr_guides_rect[4];
+	int rr_guides_valid;
 	struct xgpu_vulkan_buffer *indirect_buf;
 	struct xgpu_vulkan_buffer *count_buf;
 	struct xgpu_vulkan_buffer *heavy_tile_buf;
@@ -233,7 +244,7 @@ static int prim_init(void)
 {
 	struct xgpu_vulkan_fsr_device dev;
 	struct xgpu_vulkan_image_description dummy_desc;
-	VkDescriptorSetLayoutBinding bindings[15];
+	VkDescriptorSetLayoutBinding bindings[19];
 	VkDescriptorSetLayoutCreateInfo set_info;
 	VkDescriptorSetLayout layouts[2];
 	VkPushConstantRange push_range;
@@ -296,10 +307,18 @@ static int prim_init(void)
 		bindings[k].descriptorCount = 1;
 		bindings[k].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
 	}
+	/* 15..18: direct DLSS-RR guide storage images (out_rr_normal, out_rr_diffuse, out_rr_specular, out_rr_depth) */
+	for (k = 15; k <= 18; k++)
+	{
+		bindings[k].binding = (uint32_t)k;
+		bindings[k].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+		bindings[k].descriptorCount = 1;
+		bindings[k].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+	}
 
 	memset(&set_info, 0, sizeof(set_info));
 	set_info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-	set_info.bindingCount = 15;
+	set_info.bindingCount = 19;
 	set_info.pBindings = bindings;
 	if (prim.vkCreateDescriptorSetLayout(prim.device, &set_info, NULL, &prim.set_layout) != VK_SUCCESS)
 		return 0;
@@ -344,7 +363,7 @@ static int prim_init(void)
 	pool_sizes[1].type = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
 	pool_sizes[1].descriptorCount = PRIM_POOL_SETS;
 	pool_sizes[2].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-	pool_sizes[2].descriptorCount = PRIM_POOL_SETS * 6u;
+	pool_sizes[2].descriptorCount = PRIM_POOL_SETS * 10u;
 	pool_sizes[3].type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
 	pool_sizes[3].descriptorCount = PRIM_POOL_SETS * 2u;
 	pool_sizes[4].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -1189,6 +1208,16 @@ void xgpu_vulkan_lt2_primary_shutdown(void)
 		xgpu_vulkan_image_destroy(prim.dummy_spec);
 		prim.dummy_spec = NULL;
 	}
+	for (k = 0; k < 2; k++)
+	{
+		if (prim.reblur_guide[k])
+		{
+			xgpu_vulkan_image_destroy(prim.reblur_guide[k]);
+			prim.reblur_guide[k] = NULL;
+		}
+	}
+	prim.reblur_guide_curr = NULL;
+	prim.rr_guides_valid = 0;
 	prim.visbuf_w = prim.visbuf_h = 0;
 	prim.visbuf_storage = 0;
 	prim.visbuf_layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -1264,6 +1293,34 @@ void xgpu_vulkan_lt2_primary_shutdown(void)
 	memset(&prim, 0, sizeof(prim));
 }
 
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_primary_reblur_guide(uint32_t width, uint32_t height,
+	const int32_t rectangle[4], uint64_t frame_number)
+{
+	if (!prim.reblur_guide_curr || !rectangle)
+		return NULL;
+	if (prim.reblur_guide_frame != frame_number ||
+		prim.reblur_guide_w != width || prim.reblur_guide_h != height)
+		return NULL;
+	if (rectangle[0] < prim.reblur_guide_rect[0] || rectangle[1] < prim.reblur_guide_rect[1] ||
+		rectangle[2] > prim.reblur_guide_rect[2] || rectangle[3] > prim.reblur_guide_rect[3])
+		return NULL;
+	return prim.reblur_guide_curr;
+}
+
+int xgpu_vulkan_lt2_primary_rr_guides_ready(uint32_t width, uint32_t height,
+	const int32_t rectangle[4], uint64_t frame_number)
+{
+	if (!prim.rr_guides_valid || !rectangle)
+		return 0;
+	if (prim.rr_guides_frame != frame_number ||
+		prim.rr_guides_w != width || prim.rr_guides_h != height)
+		return 0;
+	if (rectangle[0] < prim.rr_guides_rect[0] || rectangle[1] < prim.rr_guides_rect[1] ||
+		rectangle[2] > prim.rr_guides_rect[2] || rectangle[3] > prim.rr_guides_rect[3])
+		return 0;
+	return 1;
+}
+
 int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *params)
 {
 	int mode = xgpu_vulkan_lt2_primary_mode();
@@ -1273,7 +1330,8 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	VkFormat depth_fmt;
 	VkImageView ds_view;
 	struct xgpu_vulkan_image *visbuf;
-	struct xgpu_vulkan_image *spec_img;
+	struct xgpu_vulkan_image *reblur_guide_img = NULL;
+	struct xgpu_vulkan_image *rr_imgs[4] = { NULL, NULL, NULL, NULL };
 	struct xgpu_vulkan_buffer *pbr_mat_buf;
 	struct xgpu_vulkan_range u_range;
 	struct primary_uniforms *u;
@@ -1284,20 +1342,26 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	uint32_t built_count, width, height, rect_w, rect_h, tiles_x, tiles_y;
 	uint32_t scene_at, scene_copy, scene_inst_base, scene_prev_base, struct_mesh;
 	uint32_t pt_flags;
-	int fp_active;
+	uint32_t rr_flags = 0u;
+	uint64_t frame_number;
+	int fp_active, full_rect, do_clutter;
+	int emit_reblur_guide = 0, emit_rr_guides = 0;
 	int32_t x0, y0, x1, y1;
-	struct xgpu_vulkan_image *read_imgs[3];
-	struct xgpu_vulkan_image *written_imgs[7];
+	struct xgpu_vulkan_image *read_imgs[4];
+	struct xgpu_vulkan_image *written_imgs[11];
 	uint32_t read_count, written_count;
 	VkCommandBuffer cmd;
 	VkDescriptorBufferInfo buf_info[6];
-	VkDescriptorImageInfo img_info[8];
+	VkDescriptorImageInfo img_info[12];
 	VkWriteDescriptorSetAccelerationStructureKHR as_write;
-	VkWriteDescriptorSet writes[15];
+	VkWriteDescriptorSet writes[19];
 	VkDescriptorSet sets[2];
 	uint32_t ring_slot;
 	VkDeviceSize heavy_tile_offset, indirect_offset, count_offset, heavy_indirect_offset;
 	int c, log_tag;
+
+	prim.reblur_guide_curr = NULL;
+	prim.rr_guides_valid = 0;
 
 	if (!mode || !params || !params->pass || !params->depth || !params->diffuse ||
 		!params->emission || !params->inputs || !params->guides)
@@ -1395,6 +1459,57 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	}
 
 	fp_active = (mode == 2 && params->fp_valid);
+	full_rect = (x0 == 0 && y0 == 0 && rect_w == width && rect_h == height);
+	do_clutter = (mode == 2) && xgpu_vulkan_terrain_clutter_enabled() &&
+		(!xgpu_vulkan_terrain_clutter_gpu_cull_enabled() ||
+		 xgpu_vulkan_terrain_clutter_pvs_visible(params->pass->camera[0]));
+	frame_number = xgpu_vulkan_frame_number();
+	{
+		struct xgpu_vulkan_capabilities caps;
+
+		xgpu_vulkan_capabilities(&caps);
+		if (mode == 2 && !params->fp_d3d8_drawn && full_rect &&
+			(!do_clutter || caps.fragment_stores) &&
+			xgpu_vulkan_pt_on() && !xgpu_vulkan_lt2_rain_active())
+		{
+			int blood_on_screen = 0;
+
+			if (xgpu_vulkan_lt2_blood_active())
+			{
+				int32_t full_r[4];
+				int32_t blood_r[4];
+
+				full_r[0] = x0;
+				full_r[1] = y0;
+				full_r[2] = x1;
+				full_r[3] = y1;
+				blood_on_screen = xgpu_vulkan_lt2_blood_decals_screen_rect(
+					params->pass->camera, params->pass->corners, full_r, blood_r);
+			}
+			if (!blood_on_screen)
+			{
+				if (pt_wf_rr_guides_for_primary(width, height, params->pass->corners, rr_imgs, &rr_flags))
+				{
+					emit_rr_guides = 1;
+				}
+				else if (pt_denoise_enabled())
+				{
+					uint32_t slot;
+
+					if (frame_number != prim.reblur_guide_frame)
+						prim.reblur_guide_slot ^= 1u;
+					slot = prim.reblur_guide_slot & 1u;
+					prim.reblur_guide[slot] = xgpu_vulkan_lt2_image(
+						prim.reblur_guide[slot], XGPU_VULKAN_FORMAT_RG32_UINT, width, height);
+					if (prim.reblur_guide[slot] && xgpu_vulkan_image_storage(prim.reblur_guide[slot]))
+					{
+						reblur_guide_img = prim.reblur_guide[slot];
+						emit_reblur_guide = 1;
+					}
+				}
+			}
+		}
+	}
 	log_tag = mode | 4 | (fp_active ? 8 : 0);
 	if (prim.logged_mode != log_tag)
 	{
@@ -1495,7 +1610,11 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	u->counts[2] = (xgpu_vulkan_pt_on() ? 1u : 0u) | 2u |
 		((pt_flags & 1u) ? 4u : 0u) |
 		((pt_flags & 2u) ? 8u : 0u) |
-		(fp_active ? 16u : 0u);
+		(fp_active ? 16u : 0u) |
+		(emit_reblur_guide ? 32u : 0u) |
+		(emit_rr_guides ? 64u : 0u) |
+		((emit_rr_guides && (rr_flags & 1u)) ? 128u : 0u) |
+		((emit_rr_guides && (rr_flags & 2u)) ? 256u : 0u);
 	u->counts[3] = struct_mesh;
 	if (fp_active)
 	{
@@ -1524,9 +1643,6 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	pbr_mat_buf = xgpu_vulkan_lt2_materials_pbr_buffer();
 	if (!pbr_mat_buf)
 		pbr_mat_buf = prim.blank_pbr_mat_buf;
-	/* None of the primary/VisBuf shaders declare or write binding 5 (out_specular);
-	 * bind dummy_spec as a read-only placeholder and keep params->specular out of written_imgs. */
-	spec_img = prim.dummy_spec;
 
 	ring_slot = prim.ring_slot++ & (PRIM_RING_SLOTS - 1u);
 	heavy_tile_offset = (VkDeviceSize)ring_slot * prim.heavy_tile_slot_bytes;
@@ -1554,12 +1670,13 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	buf_info[5].range = VK_WHOLE_SIZE;
 
 	memset(img_info, 0, sizeof(img_info));
-	for (c = 0; c < 8; c++)
+	for (c = 0; c < 12; c++)
 		img_info[c].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
 	img_info[0].imageView = xgpu_vulkan_image_view(params->inputs);
 	img_info[1].imageView = xgpu_vulkan_image_view(params->guides);
 	img_info[2].imageView = xgpu_vulkan_image_view(params->diffuse);
-	img_info[3].imageView = xgpu_vulkan_image_view(spec_img);
+	/* Binding 5 (out_reblur_guide, rg32ui): canonical 8 B/px ReBLUR guide (dummy_visbuf when inactive). */
+	img_info[3].imageView = xgpu_vulkan_image_view(emit_reblur_guide ? reblur_guide_img : prim.dummy_visbuf);
 	img_info[4].imageView = xgpu_vulkan_image_view(params->emission);
 	/* Mode 2 visbuf has no STORAGE_BIT (enabling DCC); bind dummy_visbuf to unused binding 7. */
 	img_info[5].imageView = xgpu_vulkan_image_view(mode == 2 ? prim.dummy_visbuf : visbuf);
@@ -1567,6 +1684,9 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	img_info[7].imageView = xgpu_vulkan_image_view(visbuf);
 	if (mode == 2)
 		img_info[7].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+	/* Bindings 15..18 (out_rr_normal/diffuse/specular/depth): direct DLSS-RR guides (dummy_spec when inactive). */
+	for (c = 0; c < 4; c++)
+		img_info[8 + c].imageView = xgpu_vulkan_image_view(emit_rr_guides ? rr_imgs[c] : prim.dummy_spec);
 
 	memset(&as_write, 0, sizeof(as_write));
 	as_write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;
@@ -1574,7 +1694,7 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	as_write.pAccelerationStructures = &tlas;
 
 	memset(writes, 0, sizeof(writes));
-	for (c = 0; c < 15; c++)
+	for (c = 0; c < 19; c++)
 	{
 		writes[c].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
 		writes[c].dstSet = set0;
@@ -1604,13 +1724,19 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	writes[13].pBufferInfo = &buf_info[4];
 	writes[14].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	writes[14].pBufferInfo = &buf_info[5];
-	prim.vkUpdateDescriptorSets(prim.device, 15, writes, 0, NULL);
+	for (c = 0; c < 4; c++)
+	{
+		writes[15 + c].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+		writes[15 + c].pImageInfo = &img_info[8 + c];
+	}
+	prim.vkUpdateDescriptorSets(prim.device, 19, writes, 0, NULL);
 
 	read_count = 0u;
 	if (mode == 1)
 		read_imgs[read_count++] = params->inputs;
 	read_imgs[read_count++] = params->depth;
 	read_imgs[read_count++] = prim.dummy_spec;
+	read_imgs[read_count++] = prim.dummy_visbuf;
 
 	written_imgs[0] = params->inputs;
 	written_imgs[1] = params->guides;
@@ -1619,6 +1745,13 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	written_imgs[4] = params->depth;
 	written_imgs[5] = visbuf;
 	written_count = 6u;
+	if (emit_reblur_guide)
+		written_imgs[written_count++] = reblur_guide_img;
+	if (emit_rr_guides)
+	{
+		for (c = 0; c < 4; c++)
+			written_imgs[written_count++] = rr_imgs[c];
+	}
 
 	xgpu_vulkan_outside_kernel(mode == 2 ? "lt2_visbuf_cull" : "lt2_pt_primary_trace");
 	cmd = xgpu_vulkan_outside_begin(read_imgs, read_count, written_imgs, written_count);
@@ -1747,20 +1880,18 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 		VkBuffer heavy_indirect_vk = xgpu_vulkan_buffer_handle(prim.heavy_indirect_buf);
 		VkDeviceSize stream_stride_bytes = (VkDeviceSize)SCENE_INSTANCES_MOST * 16u;
 		VkBufferMemoryBarrier bb[2];
-		VkImageMemoryBarrier ib[2];
+		VkImageMemoryBarrier ib[6];
 		VkRenderingAttachmentInfo color_att, depth_att, stencil_att;
 		VkRenderingInfo rend;
 		VkViewport vp, vp_fp;
 		VkRect2D scissor;
-		int full_rect = (x0 == 0 && y0 == 0 && rect_w == width && rect_h == height);
 		int clear_em = (x0 == 0 && y0 == 0);
-		int do_clutter;
+		uint32_t ib_count;
 		int row, col;
 
 		/* 1. [lt2_visbuf_cull] Reset 4-stream draw counts, 8-bucket shade indirects, and fast-clear
-		 * emission target together (hoisted out of raster->classify handoff to remove mid-frame
-		 * transfer bubble; guarantees emission is cleanly 0 on all matte/sky pixels for decals,
-		 * PBR blood, and DLSS-RR guides while VisBuf shade still skips matte emission stores). */
+		 * emission + direct guide targets together (hoisted out of raster->classify handoff to
+		 * remove mid-frame transfer bubbles; guarantees exact sky constants on all sky pixels). */
 		prim.vkCmdFillBuffer(cmd, count_vk, count_offset, 16, 0u);
 		prim_init_shade_indirect(cmd, heavy_indirect_offset);
 		if (clear_em)
@@ -1775,6 +1906,30 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 			em_range.layerCount = 1u;
 			prim.vkCmdClearColorImage(cmd, xgpu_vulkan_image_handle(params->emission),
 				VK_IMAGE_LAYOUT_GENERAL, &em_zero, 1u, &em_range);
+			if (emit_reblur_guide)
+			{
+				prim.vkCmdClearColorImage(cmd, xgpu_vulkan_image_handle(reblur_guide_img),
+					VK_IMAGE_LAYOUT_GENERAL, &em_zero, 1u, &em_range);
+			}
+			if (emit_rr_guides)
+			{
+				VkClearColorValue rr_clear[4];
+
+				memset(rr_clear, 0, sizeof(rr_clear));
+				/* Exact match to di_write_rr_guides_empty() sky constants:
+				 *   normal=(0,0,0,1), diffuse=(0.5,0.5,0.5,0), spec=(0,0,0,1), depth=(65504,0,0,0). */
+				rr_clear[0].float32[3] = 1.0f;
+				rr_clear[1].float32[0] = 0.5f;
+				rr_clear[1].float32[1] = 0.5f;
+				rr_clear[1].float32[2] = 0.5f;
+				rr_clear[2].float32[3] = 1.0f;
+				rr_clear[3].float32[0] = 65504.0f;
+				for (c = 0; c < 4; c++)
+				{
+					prim.vkCmdClearColorImage(cmd, xgpu_vulkan_image_handle(rr_imgs[c]),
+						VK_IMAGE_LAYOUT_GENERAL, &rr_clear[c], 1u, &em_range);
+				}
+			}
 		}
 
 		memset(bb, 0, sizeof(bb));
@@ -1989,23 +2144,40 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 		ib[0].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 		ib[0].subresourceRange.levelCount = 1u;
 		ib[0].subresourceRange.layerCount = 1u;
+		ib_count = 1u;
 		if (clear_em)
 		{
-			ib[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-			ib[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-			ib[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-			ib[1].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-			ib[1].newLayout = VK_IMAGE_LAYOUT_GENERAL;
-			ib[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-			ib[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-			ib[1].image = xgpu_vulkan_image_handle(params->emission);
-			ib[1].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-			ib[1].subresourceRange.levelCount = 1u;
-			ib[1].subresourceRange.layerCount = 1u;
+			ib[ib_count].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+			ib[ib_count].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+			ib[ib_count].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+			ib[ib_count].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+			ib[ib_count].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+			ib[ib_count].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			ib[ib_count].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			ib[ib_count].image = xgpu_vulkan_image_handle(params->emission);
+			ib[ib_count].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+			ib[ib_count].subresourceRange.levelCount = 1u;
+			ib[ib_count].subresourceRange.layerCount = 1u;
+			ib_count++;
+			if (emit_reblur_guide)
+			{
+				ib[ib_count] = ib[1];
+				ib[ib_count].image = xgpu_vulkan_image_handle(reblur_guide_img);
+				ib_count++;
+			}
+			if (emit_rr_guides)
+			{
+				for (c = 0; c < 4; c++)
+				{
+					ib[ib_count] = ib[1];
+					ib[ib_count].image = xgpu_vulkan_image_handle(rr_imgs[c]);
+					ib_count++;
+				}
+			}
 		}
 		prim_image_barriers(cmd,
 			VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | (clear_em ? VK_PIPELINE_STAGE_TRANSFER_BIT : 0u),
-			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ib, clear_em ? 2u : 1u);
+			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ib, ib_count);
 		prim.visbuf_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 		xgpu_vulkan_work_timed(cmd, NULL, 1);
 
@@ -2014,9 +2186,6 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 
 		/* 4. Restore params->depth -> VK_IMAGE_LAYOUT_GENERAL for clutter & downstream passes, and
 		 * run Mode 2 GPU-indirect 3D terrain micro-clutter under its own kernel timer when PVS visible. */
-		do_clutter = xgpu_vulkan_terrain_clutter_enabled() &&
-			(!xgpu_vulkan_terrain_clutter_gpu_cull_enabled() ||
-			 xgpu_vulkan_terrain_clutter_pvs_visible(params->pass->camera[0]));
 
 		memset(&ib[0], 0, sizeof(ib[0]));
 		ib[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -2042,7 +2211,7 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 			memset(&mb, 0, sizeof(mb));
 			mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
 			mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-			mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT |
+			mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
 				VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
 			prim.vkCmdPipelineBarrier(cmd,
 				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
@@ -2059,6 +2228,16 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 			clutter.emission = params->emission;
 			clutter.inputs = params->inputs;
 			clutter.guides = params->guides;
+			clutter.reblur_guide = emit_reblur_guide ? reblur_guide_img : NULL;
+			if (emit_rr_guides)
+			{
+				for (c = 0; c < 4; c++)
+					clutter.rr_guides[c] = rr_imgs[c];
+			}
+			clutter.guide_flags = (emit_reblur_guide ? 1u : 0u) |
+				(emit_rr_guides ? 2u : 0u) |
+				((emit_rr_guides && (rr_flags & 1u)) ? 4u : 0u) |
+				((emit_rr_guides && (rr_flags & 2u)) ? 8u : 0u);
 			memcpy(clutter.world_to_clip, vk_rows, sizeof(clutter.world_to_clip));
 			memcpy(clutter.prev_world_to_clip, params->prev_world_to_clip, sizeof(clutter.prev_world_to_clip));
 			memcpy(clutter.frustum, u->frustum, sizeof(clutter.frustum));
@@ -2091,6 +2270,28 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 
 	xgpu_vulkan_outside_end(cmd);
 	xgpu_vulkan_outside_kernel(NULL);
+	if (emit_reblur_guide)
+	{
+		prim.reblur_guide_frame = frame_number;
+		prim.reblur_guide_w = width;
+		prim.reblur_guide_h = height;
+		prim.reblur_guide_rect[0] = x0;
+		prim.reblur_guide_rect[1] = y0;
+		prim.reblur_guide_rect[2] = x1;
+		prim.reblur_guide_rect[3] = y1;
+		prim.reblur_guide_curr = reblur_guide_img;
+	}
+	if (emit_rr_guides)
+	{
+		prim.rr_guides_frame = frame_number;
+		prim.rr_guides_w = width;
+		prim.rr_guides_h = height;
+		prim.rr_guides_rect[0] = x0;
+		prim.rr_guides_rect[1] = y0;
+		prim.rr_guides_rect[2] = x1;
+		prim.rr_guides_rect[3] = y1;
+		prim.rr_guides_valid = 1;
+	}
 	return 1;
 }
 

@@ -110,11 +110,16 @@ vec4 stoneBand(vec3 p, float rate, float px)
         float uz = fz * fz * (3.0 - 2.0 * fz);
         float duz = 6.0 * fz * (1.0 - fz);
         const float INV_P = 1.0 / 32.0;
+        const float SN8_S = 255.0 / 127.0;
+        const float SN8_B = 128.0 / 127.0;
         vec2 uv0 = (q.xy + iz * vec2(17.0, 31.0)) * INV_P;
         vec2 uv1 = uv0 + vec2(17.0 * INV_P, 31.0 * INV_P);
-        float d = px * rate * INV_P;
-        vec3 s0 = textureGrad(hit_textures[nslot], uv0, vec2(d, 0.0), vec2(0.0, d)).rgb;
-        vec3 s1 = textureGrad(hit_textures[nslot], uv1, vec2(d, 0.0), vec2(0.0, d)).rgb;
+        // Floor footprint at mip 1 (256^2 = 8 texels/cell = 4x Nyquist for P=32 C2 noise)
+        float d = max(px * rate * INV_P, 1.0 / 256.0);
+        vec3 r0 = textureGrad(hit_textures[nslot], uv0, vec2(d, 0.0), vec2(0.0, d)).rgb;
+        vec3 r1 = textureGrad(hit_textures[nslot], uv1, vec2(d, 0.0), vec2(0.0, d)).rgb;
+        vec3 s0 = vec3(r0.x * SN8_S - SN8_B, (r0.yz * SN8_S - SN8_B) * 4.0);
+        vec3 s1 = vec3(r1.x * SN8_S - SN8_B, (r1.yz * SN8_S - SN8_B) * 4.0);
         float val = mix(s0.x, s1.x, uz);
         vec3 gradient = vec3(mix(s0.yz, s1.yz, uz), duz * (s1.x - s0.x));
         return weight * vec4(val, gradient);
@@ -137,6 +142,8 @@ vec4 stoneBand(vec3 p, float rate, float px)
 float stoneJointLut(uint vslot, vec3 q, vec3 tw, vec3 scale, float px, out vec3 axis, out float tint)
 {
     const float INV_P = 1.0 / 12.0;
+    const float SN8_S = 255.0 / 127.0;
+    const float SN8_B = 128.0 / 127.0;
     float best_edge = 1.0;
     vec3 best_axis = vec3(1.0, 0.0, 0.0);
     tint = 0.0;
@@ -144,35 +151,38 @@ float stoneJointLut(uint vslot, vec3 q, vec3 tw, vec3 scale, float px, out vec3 
     if (tw.x > 0.02)
     {
         vec4 s = textureLod(hit_textures[vslot], q.yz * INV_P, 0.0);
+        vec2 ax = s.yz * SN8_S - SN8_B;
         float e = mix(1.0, s.x, smoothstep(0.02, 0.25, tw.x));
         if (e < best_edge)
         {
             best_edge = e;
-            best_axis = vec3(0.0, s.y, s.z);
+            best_axis = vec3(0.0, ax.x, ax.y);
         }
-        tint += tw.x * s.w;
+        tint += tw.x * ((s.w * SN8_S - SN8_B) * 0.5);
     }
     if (tw.y > 0.02)
     {
         vec4 s = textureLod(hit_textures[vslot], (q.xz + vec2(3.7, -2.3)) * INV_P, 0.0);
+        vec2 ax = s.yz * SN8_S - SN8_B;
         float e = mix(1.0, s.x, smoothstep(0.02, 0.25, tw.y));
         if (e < best_edge)
         {
             best_edge = e;
-            best_axis = vec3(s.y, 0.0, s.z);
+            best_axis = vec3(ax.x, 0.0, ax.y);
         }
-        tint += tw.y * s.w;
+        tint += tw.y * ((s.w * SN8_S - SN8_B) * 0.5);
     }
     if (tw.z > 0.02)
     {
         vec4 s = textureLod(hit_textures[vslot], (q.xy + vec2(-4.1, 5.3)) * INV_P, 0.0);
+        vec2 ax = s.yz * SN8_S - SN8_B;
         float e = mix(1.0, s.x, smoothstep(0.02, 0.25, tw.z));
         if (e < best_edge)
         {
             best_edge = e;
-            best_axis = vec3(s.y, s.z, 0.0);
+            best_axis = vec3(ax.x, ax.y, 0.0);
         }
-        tint += tw.z * s.w;
+        tint += tw.z * ((s.w * SN8_S - SN8_B) * 0.5);
     }
     float al2 = dot(best_axis, best_axis);
     axis = al2 > 1.0e-6 ? (best_axis * inversesqrt(al2)) : vec3(1.0, 0.0, 0.0);

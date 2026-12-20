@@ -20,6 +20,7 @@ Wavefront PT Persistent & Transient Resources, Continuity & Readbacks:
 #include "pt_transient_pool.h"
 #include "xgpu_vulkan_dlss.h"
 #include "xgpu_vulkan_loading.h"
+#include "xgpu_vulkan_lt2_primary.h"
 #include "xgpu_vulkan_rt.h"
 #include "host.h"
 
@@ -408,6 +409,47 @@ int pt_wf_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int rr,
 		*out_use_spec = use_spec;
 	if (out_half_res)
 		*out_half_res = half_res;
+	return 1;
+}
+
+/* Wave 60A: Prepare DLSS-RR guide images before Mode 2 VisBuf shade so pt_eval_surface.glsl
+ * writes PT_RR_NORMAL / PT_RR_DIFFUSE / PT_RR_SPECULAR / PT_RR_DEPTH directly while diffuse,
+ * emission, f0/f90, normal, and depth are live in registers (eliminating wf_di_unified's
+ * 20 B/px guide write + 8 B/px albedo/emission re-read on NVIDIA RTX 4090). */
+int pt_wf_rr_guides_for_primary(uint32_t width, uint32_t height, const int32_t corners[4],
+	struct xgpu_vulkan_image *out_imgs[4], uint32_t *out_flags)
+{
+	int k;
+	int use_restir_spec;
+
+	if (!out_imgs || !width || !height || !corners)
+		return 0;
+	if (!lt2_pt.enabled || !lt2_pt.rr || !lt2_pt.wavefront || lt2_pt.reference ||
+		lt2_photo_mode.active || lt2_pt.bounces != 1 || lt2_pt.samples > 3)
+		return 0;
+	if (!xgpu_vulkan_lt2_pt_native_gbuffer() || !xgpu_vulkan_lt2_bake_lattice())
+		return 0;
+	if (!xgpu_vulkan_dlss_pt_enabled(corners, width, height))
+		return 0;
+
+	for (k = 0; k < 3; ++k)
+	{
+		uint8_t rr_fmt = (k == 0) ? XGPU_VULKAN_FORMAT_RGBA16F : XGPU_VULKAN_FORMAT_RGBA8;
+
+		lt2_pt.rr_guides[k] = (k == 1 || k == 2) ?
+			lt2_core_rr_target_image(lt2_pt.rr_guides[k], rr_fmt, width, height) :
+			xgpu_vulkan_lt2_image(lt2_pt.rr_guides[k], rr_fmt, width, height);
+		if (!lt2_pt.rr_guides[k] || !xgpu_vulkan_image_storage(lt2_pt.rr_guides[k]))
+			return 0;
+		out_imgs[k] = lt2_pt.rr_guides[k];
+	}
+	lt2_pt.rr_depth = xgpu_vulkan_lt2_image(lt2_pt.rr_depth, XGPU_VULKAN_FORMAT_R32F, width, height);
+	if (!lt2_pt.rr_depth || !xgpu_vulkan_image_storage(lt2_pt.rr_depth))
+		return 0;
+	out_imgs[3] = lt2_pt.rr_depth;
+	use_restir_spec = lt2_pt.restir_spec_on && (lt2_pt.restir_spec_explicit || lt2_pt.restir_pt_explicit);
+	if (out_flags)
+		*out_flags = (lt2_pt.clean_guides_on ? 1u : 0u) | (use_restir_spec ? 2u : 0u);
 	return 1;
 }
 

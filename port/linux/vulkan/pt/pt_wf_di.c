@@ -19,8 +19,10 @@ Direct Illumination, 3D Lamp Grid & World-Space ReGIR Orchestration:
 #include "pt_registry.h"
 #include "pt_cluster_pvs.h"
 #include "pt_transient_pool.h"
+#include "xgpu_vulkan_lt2_primary.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 
 /* Wave 24B: Inline DI shadow visibility inside lt2_pt_wf_di_fused_decoupled.comp on
@@ -460,26 +462,69 @@ int pt_wf_di_dispatch_stage1a(struct xgpu_vulkan_lt2_frame *frame, const struct 
 		return 0;
 
 	/* Select one producer/consumer pair. Specialize lt2_pt_wf_di_unified.comp on
-	 * (rr_guides | (use_vis_mask << 1) | (use_regir << 2) | (has_sun << 3)) so AMD/non-RR drops
-	 * dead DLSS-RR VGPRs, ReGIR compiles out the 8x8 tile visibility barrier, and indoor scenes
-	 * compile out outdoor_sun_dom completely. */
+	 * (rr_guides | (use_vis_mask << 1) | (use_regir << 2) | (has_sun << 3) | (is_rr_prebuilt << 4))
+	 * so AMD/non-RR drops dead DLSS-RR VGPRs, VisBuf-prebuilt DLSS-RR drops 20 B/px guide writes +
+	 * 8 B/px albedo/emission reads while keeping IS_RR compile-time true, ReGIR compiles out the
+	 * 8x8 tile visibility barrier, and indoor scenes compile out outdoor_sun_dom completely. */
 	{
 		char di_key[64];
-		uint32_t di_spec = (di->fuse_rr_guides ? 1u : 0u) |
-			((!di->use_regir && di->use_lamp_bvh && di->regir_lamp_count > 512u) ? 2u : 0u) |
-			(di->use_regir ? 4u : 0u) |
-			(di->has_sun_early ? 8u : 0u);
+		int primary_rr_guides = 0;
+		uint32_t di_spec;
 		uint32_t di_groups[3] = {
 			di->use_checker_di ? (((rect_w + 1u) / 2u + 7u) / 8u) : groups[0],
 			di->use_quad_di ? (((rect_h + 1u) / 2u + 7u) / 8u) : groups[1], 1u
 		};
-		const char *di_kernel = pt_kernel_key(PT_K_WF_DI_UNIFIED, di_spec, di_key, sizeof(di_key));
+		const char *di_kernel;
+		int writes_di_prebuilt[2];
+		const int *di_writes;
+		int di_wc;
+
+		if (!di->use_fused_decoupled_di && di->fuse_rr_guides && frame->scale == 1 &&
+			!xgpu_vulkan_lt2_rain_active())
+		{
+			int blood_on_screen = 0;
+
+			if (xgpu_vulkan_lt2_blood_active() && frame->pass)
+			{
+				int32_t blood_rect[4];
+
+				blood_on_screen = xgpu_vulkan_lt2_blood_decals_screen_rect(
+					frame->pass->camera, frame->pass->corners, frame->full_rectangle, blood_rect);
+			}
+			if (!blood_on_screen)
+			{
+				primary_rr_guides = xgpu_vulkan_lt2_primary_rr_guides_ready(
+					frame->full_width, frame->full_height, frame->rectangle, xgpu_vulkan_frame_number());
+			}
+		}
+
+		di_spec = ((di->fuse_rr_guides && !primary_rr_guides) ? 1u : 0u) |
+			((!di->use_regir && di->use_lamp_bvh && di->regir_lamp_count > 512u) ? 2u : 0u) |
+			(di->use_regir ? 4u : 0u) |
+			(di->has_sun_early ? 8u : 0u) |
+			(primary_rr_guides ? 16u : 0u);
+		if (primary_rr_guides)
+		{
+			snprintf(di_key, sizeof(di_key), "lt2_pt_wf_di_unified.comp@%x", di_spec);
+			di_kernel = di_key;
+			di_wc = 0;
+			writes_di_prebuilt[di_wc++] = PT_WF_IMG_RES_TEMP;
+			if (di->half_res_buf)
+				writes_di_prebuilt[di_wc++] = PT_WF_IMG_HALF_SURF_CURR;
+			di_writes = writes_di_prebuilt;
+		}
+		else
+		{
+			di_kernel = pt_kernel_key(PT_K_WF_DI_UNIFIED, di_spec, di_key, sizeof(di_key));
+			di_writes = di->writes_di;
+			di_wc = di->di_wc;
+		}
 
 		if (!di->use_fused_decoupled_di)
 		{
 			pt_transient_pool_acquire(frame, PT_TRANSIENT_DI_RES_TEMP);
 			if (!xgpu_vulkan_lt2_dispatch(frame, di_kernel,
-				di_groups, wf, sizeof(*wf), di->writes_di, di->di_wc))
+				di_groups, wf, sizeof(*wf), di_writes, di_wc))
 				return 0;
 		}
 	}

@@ -37,6 +37,20 @@
 #define PRIMARY_PT_SURF_FLAG_HAS_MAT 0x20u
 #define PRIMARY_PT_SURF_FLAG_SPEC 0x40u
 
+// Wave 60A: Direct canonical guide outputs written in-register during Mode 2 VisBuf shade:
+//   - binding 5  (out_reblur_guide): 8 B/px RG32_UINT ReBLUR geometric guide (AMD / ReBLUR path)
+//   - bindings 15..18 (out_rr_*):    20 B/px DLSS-RR guides (NVIDIA RTX 4090 DLSS-RR path)
+#define PRIMARY_FLAG_WRITE_REBLUR_GUIDE 32u
+#define PRIMARY_FLAG_WRITE_RR_GUIDES    64u
+#define PRIMARY_FLAG_RR_CLEAN_GUIDES    128u
+#define PRIMARY_FLAG_RR_RESTIR_SPEC     256u
+
+layout(set = 0, binding = 5, rg32ui) uniform writeonly uimage2D out_reblur_guide;
+layout(set = 0, binding = 15) uniform writeonly image2D out_rr_normal;
+layout(set = 0, binding = 16) uniform writeonly image2D out_rr_diffuse;
+layout(set = 0, binding = 17) uniform writeonly image2D out_rr_specular;
+layout(set = 0, binding = 18) uniform writeonly image2D out_rr_depth;
+
 vec3 primary_unfold(vec2 e)
 {
     vec2 a = abs(e);
@@ -113,16 +127,19 @@ void primary_pt_native_store(ivec2 pixel, vec3 raw_face, vec3 raw_n, float rough
     uint b16 = packSnorm4x8(vec4(primary_octahedral_vec2(n), 0.0, 0.0)) & 0xFFFFu;
 
     // Channel-aligned DI_SURF: (face_oct16, meta|bump8, depth, owner)
+    uint face_oct16 = primary_octahedral(raw_face);
     imageStore(out_inputs, pixel, uvec4(
-        primary_octahedral(raw_face),
+        face_oct16,
         mat_tag | (rough8 << 7u) | ts_bit | (b16 << 16u),
         floatBitsToUint(depth),
         store_owner));
+    uint f0_w = 0u;
+    uint f90_w = 0u;
     if (has_mat)
     {
         uint nx = primary_octahedral(n);
-        uint f0_w = primary_pt_pack_u10_rgb(f0) | (foliage ? (1u << 30u) : 0u) | (1u << 31u);
-        uint f90_w = primary_pt_pack_u10_rgb(f90) | (two_sided ? (1u << 30u) : 0u);
+        f0_w = primary_pt_pack_u10_rgb(f0) | (foliage ? (1u << 30u) : 0u) | (1u << 31u);
+        f90_w = primary_pt_pack_u10_rgb(f90) | (two_sided ? (1u << 30u) : 0u);
         imageStore(out_guides, pixel, uvec4(nx, f0_w, f90_w, motion_w));
     }
 
@@ -152,6 +169,64 @@ void primary_pt_native_store(ivec2 pixel, vec3 raw_face, vec3 raw_n, float rough
     imageStore(out_diffuse, pixel, vec4(diffuse, diffuse_a));
     if (has_em)
         imageStore(out_emission, pixel, vec4(emission, 1.0));
+
+    // Wave 60A: Direct 8 B/px canonical ReBLUR geometric guide (bit-exact with lt2_pt_reblur_temporal.comp).
+    if ((primary_u.counts.z & PRIMARY_FLAG_WRITE_REBLUR_GUIDE) != 0u)
+    {
+        uint owner_tag5 = 0u;
+        if (store_owner != 0u)
+        {
+            if (is_fp)
+                owner_tag5 = 31u;
+            else
+            {
+                uint h = (store_owner ^ (store_owner >> 7u) ^ (store_owner >> 14u)) * 2654435761u;
+                uint m = h >> 27u;
+                owner_tag5 = 1u + (m >= 30u ? (m - 30u) : m);
+            }
+        }
+        uint rough4 = min((rough8 + 8u) >> 4u, 15u);
+        bool px_has_spec = (store_owner == 0u)
+            ? ((mat_tag & 0x60u) != 0u)
+            : (((f0_w & 0x3FFFFFFFu) != 0u) || ((f90_w & 0x3FFFFFFFu) != 0u));
+        uint guide_key = (packSnorm4x8(vec4(unpackSnorm2x16(face_oct16), 0.0, 0.0)) & 0xFFFFu) |
+            ((mat_tag & 0x3Fu) << 16u) |
+            (owner_tag5 << 22u) |
+            (rough4 << 27u) |
+            (px_has_spec ? 0x80000000u : 0u);
+        imageStore(out_reblur_guide, pixel, uvec4(floatBitsToUint(depth), guide_key, 0u, 0u));
+    }
+
+    // Wave 60A: Direct DLSS-RR guide write (bit-exact with pt_di_stage1a.glsl di_write_rr_guides_*).
+    if ((primary_u.counts.z & PRIMARY_FLAG_WRITE_RR_GUIDES) != 0u)
+    {
+        bool clean_g = (primary_u.counts.z & PRIMARY_FLAG_RR_CLEAN_GUIDES) != 0u;
+        bool restir_spec_on = (primary_u.counts.z & PRIMARY_FLAG_RR_RESTIR_SPEC) != 0u;
+        vec3 em_rr = (!clean_g && has_em) ? max(emission, vec3(0.0)) : vec3(0.0);
+        float em_l = max(em_rr.r, max(em_rr.g, em_rr.b));
+        float q_rough = float(rough8) * (1.0 / 255.0);
+        bool spec_r_floor = restir_spec_on && glossy_s && !mirror_s && q_rough >= 0.045;
+        float eff_r = spec_r_floor ? max(q_rough, 0.10) : q_rough;
+        float base_r = clamp(playable ? eff_r : 1.0, 0.0, 1.0);
+        float nr_w = clean_g ? base_r : mix(base_r, 1.0, smoothstep(0.25, 1.5, em_l));
+        vec3 alb_c = clamp(diffuse, 0.0, 1.0);
+        vec3 rr_diff = clamp(clean_g ? alb_c : max(alb_c, em_rr / (1.0 + em_rr)), 0.0, 1.0);
+        vec3 gs = vec3(0.0);
+        if (glossy_s)
+        {
+            float nv_rr = max(dot(n, V), 0.0);
+            vec4 kr = nr_w * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+            float ka = min(kr.x * kr.x, exp2(-9.28 * nv_rr)) * kr.x + kr.y;
+            vec2 kab = vec2(-1.04, 1.04) * ka + kr.zw;
+            gs = clamp(f0 * kab.x + f90 * kab.y, 0.0, 1.0);
+        }
+        vec3 cam_axis = camera_axis(primary_u.camera[1].xyz, primary_u.camera[2].xyz, primary_u.camera[3].xyz);
+        float z_view = max(dot((-V) * depth, normalize(cam_axis)), 1.0e-4);
+        imageStore(out_rr_normal, pixel, vec4(n, nr_w));
+        imageStore(out_rr_diffuse, pixel, vec4(rr_diff, 1.0));
+        imageStore(out_rr_specular, pixel, vec4(gs, 1.0));
+        imageStore(out_rr_depth, pixel, vec4(z_view, 0.0, 0.0, 0.0));
+    }
 }
 
 vec3 primary_pixel_ray(vec2 px, bool use_fp_cam)

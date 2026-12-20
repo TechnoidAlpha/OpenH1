@@ -12,12 +12,14 @@ Strict C89 (-std=gnu89).
 #include "pt_transient_pool.h"
 #include "xgpu_vulkan_fsr.h"
 #include "xgpu_vulkan_lt2.h"
+#include "xgpu_vulkan_lt2_primary.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define REBLUR_FLAG_HALF_ENV (1u << 5u)
+#define REBLUR_TEMPORAL_SPEC_PREBUILT_GUIDE 4u
 
 struct pt_reblur_own
 {
@@ -133,11 +135,13 @@ static int pt_denoise_band_count(uint32_t frame_height, int pt_recommended)
 		return 1;
 	if (env_override > 0)
 		return env_override;
-	/* Wave 49A: Horizontal cache-resident banded scheduling keeps each band's
-	 * temporal + A-Trous working set (~23 MB @ 1080p, N=4) strictly inside
-	 * Strix Halo's 32 MB MALL (and 4090's 72 MB L2 at 1440p/4K). */
+	/* Wave 49A + 60A: Horizontal cache-resident banded scheduling.
+	 * Empirical 3x sweep on Strix Halo (32 MB MALL):
+	 *   - height <= 960 (720p+FSR, 1440p+FSR): 2 bands beats 1/4/8/16 (-0.11 ms at 720p).
+	 *   - height > 960 (1080p native, 4K): 4 bands keeps each band's working set strictly
+	 *     inside MALL/L2. */
 	if (!pt_recommended || xgpu_vulkan_prefer_wave32() || frame_height >= 720u)
-		return 4;
+		return (frame_height <= 960u) ? 2 : 4;
 	return 1;
 }
 
@@ -200,6 +204,7 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	static struct xgpu_vulkan_image *reblur_mom[2];
 	static struct xgpu_vulkan_image *reblur_len[2];
 	static struct xgpu_vulkan_image *reblur_geom[2];
+	static struct xgpu_vulkan_image *reblur_geom_last;
 	static struct xgpu_vulkan_image *reblur_reactive;
 	static struct xgpu_vulkan_image *reblur_half_env;
 	static struct xgpu_vulkan_image *light_out;
@@ -242,8 +247,13 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	int32_t pass_halo[4];
 	int32_t temp_shift;
 	struct xgpu_vulkan_image *decal_light;
+	struct xgpu_vulkan_image *prebuilt_guide = NULL;
+	struct xgpu_vulkan_image *guide_curr;
+	int use_prebuilt_guide = 0;
+	int blood_on_screen = 0;
 	uint32_t groups[3];
 	uint32_t temporal_mode;
+	uint32_t temporal_spec;
 	char temporal_key[48];
 	char atrous_key[48];
 	const uint32_t steps_3[3] = { 1u, 3u, 7u };
@@ -295,7 +305,27 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	}
 	else
 		temporal_mode = REBLUR_TEMPORAL_MODE_FULL;
-	snprintf(temporal_key, sizeof(temporal_key), "lt2_pt_reblur_temporal.comp@%x", temporal_mode);
+
+	if (frame->scale == 1 && temporal_mode == REBLUR_TEMPORAL_MODE_QUAD &&
+		!xgpu_vulkan_lt2_rain_active())
+	{
+		if (xgpu_vulkan_lt2_blood_active() && frame->pass)
+		{
+			int32_t blood_rect[4];
+
+			blood_on_screen = xgpu_vulkan_lt2_blood_decals_screen_rect(
+				frame->pass->camera, frame->pass->corners, frame->full_rectangle, blood_rect);
+		}
+		if (!blood_on_screen)
+		{
+			prebuilt_guide = xgpu_vulkan_lt2_primary_reblur_guide(
+				frame->width, frame->height, frame->rectangle, number);
+			if (prebuilt_guide && prebuilt_guide != reblur_geom_last)
+				use_prebuilt_guide = 1;
+		}
+	}
+	temporal_spec = temporal_mode | (use_prebuilt_guide ? REBLUR_TEMPORAL_SPEC_PREBUILT_GUIDE : 0u);
+	snprintf(temporal_key, sizeof(temporal_key), "lt2_pt_reblur_temporal.comp@%x", temporal_spec);
 
 	cam_cont = pt_camera_continuity_current();
 	cam_cut = frame->cut || (cam_cont && cam_cont->initialized && cam_cont->is_cut);
@@ -305,7 +335,7 @@ struct xgpu_vulkan_image *pt_denoise_run(
 		!memcmp(rectangle, frame->rectangle, sizeof(rectangle)) &&
 		reblur_diff[parity] != NULL && reblur_spec[parity] != NULL &&
 		reblur_mom[parity] != NULL && reblur_len[parity] != NULL &&
-		reblur_geom[parity] != NULL);
+		reblur_geom_last != NULL);
 
 	if (xgpu_vulkan_lt2_settings_fresh(&generation))
 		reuse = 0u;
@@ -354,7 +384,13 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	atrous_spec[1] = pt_transient_pool_get_image(PT_TRANSIENT_ATROUS_SPEC_1);
 	atrous_var[0] = pt_transient_pool_get_image(PT_TRANSIENT_ATROUS_VAR_0);
 	atrous_var[1] = pt_transient_pool_get_image(PT_TRANSIENT_ATROUS_VAR_1);
-	reblur_geom[next] = xgpu_vulkan_lt2_image(reblur_geom[next], XGPU_VULKAN_FORMAT_RG32_UINT, frame->width, frame->height);
+	if (use_prebuilt_guide)
+		guide_curr = prebuilt_guide;
+	else
+	{
+		reblur_geom[next] = xgpu_vulkan_lt2_image(reblur_geom[next], XGPU_VULKAN_FORMAT_RG32_UINT, frame->width, frame->height);
+		guide_curr = reblur_geom[next];
+	}
 	/* Wave 42A: Only allocate & write 2 B/px R16F reactive mask when FSR upscaler is active
 	 * (preserves Wave 36A moving-shadow anti-smear 100% when FSR is on; saves 4.15 MB/frame when off). */
 	want_reactive = (frame->scale == 1 && lt2_state.upscaler_recent > 0);
@@ -373,7 +409,7 @@ struct xgpu_vulkan_image *pt_denoise_run(
 
 	if (!reblur_diff[next] || !reblur_spec[next] || !reblur_mom[next] || !reblur_len[next] ||
 		!atrous_diff[0] || !atrous_diff[1] || !atrous_spec[0] || !atrous_spec[1] ||
-		!atrous_var[0] || !atrous_var[1] || !reblur_geom[next] || !light_out)
+		!atrous_var[0] || !atrous_var[1] || !guide_curr || !light_out)
 		return NULL;
 
 	rect_y0 = frame->rectangle[1];
@@ -424,7 +460,8 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	written_p1[written_p1_count++] = PT_IMG_REBLUR_SPEC_CURR;
 	written_p1[written_p1_count++] = PT_IMG_REBLUR_MOM_CURR;
 	written_p1[written_p1_count++] = PT_IMG_REBLUR_LEN_CURR;
-	written_p1[written_p1_count++] = PT_IMG_REBLUR_GUIDE;
+	if (!use_prebuilt_guide)
+		written_p1[written_p1_count++] = PT_IMG_REBLUR_GUIDE;
 	if (emit_half_env)
 		written_p1[written_p1_count++] = PT_IMG_ATROUS_SPEC_OUT;
 	if (emit_reactive)
@@ -453,7 +490,7 @@ struct xgpu_vulkan_image *pt_denoise_run(
 
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_FINAL, raw);
 	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_LEN_CURR, reblur_len[next]);
-	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_GUIDE, reblur_geom[next]);
+	xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_GUIDE, guide_curr);
 
 	for (b = 0; b < band_count; ++b)
 	{
@@ -517,7 +554,7 @@ struct xgpu_vulkan_image *pt_denoise_run(
 			xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_DIFF_CURR, reblur_diff[next]);
 			xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_SPEC_CURR, reblur_spec[next]);
 			xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_MOM_CURR, reblur_mom[next]);
-			xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_GUIDE_PREV, reuse ? reblur_geom[parity] : NULL);
+			xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_GUIDE_PREV, reuse ? reblur_geom_last : NULL);
 			xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_VAR_OUT, NULL);
 			xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_DIFF_OUT, emit_reactive ? reblur_reactive : NULL);
 			xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_SPEC_OUT, emit_half_env ? reblur_half_env : NULL);
@@ -687,6 +724,7 @@ struct xgpu_vulkan_image *pt_denoise_run(
 		*composed_out = 1;
 
 	parity = next;
+	reblur_geom_last = guide_curr;
 	width = frame->width;
 	height = frame->height;
 	memcpy(rectangle, frame->rectangle, sizeof(rectangle));

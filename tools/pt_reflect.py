@@ -706,6 +706,16 @@ DECLARED_WRITE_CHECKS: tuple[DeclaredWriteCheckSpec, ...] = (
         sources=((PT / "pt_wf_di.c", "pt_wf_di_init_writes", "writes_di"),),
     ),
     DeclaredWriteCheckSpec(
+        name="wf_di_unified@14",
+        kernel=KernelSpec("lt2_pt_wf_di_unified.comp", spec=0x14),
+        sources=((PT / "pt_wf_di.c", "pt_wf_di_dispatch_stage1a", "writes_di_prebuilt"),),
+    ),
+    DeclaredWriteCheckSpec(
+        name="wf_di_unified@1c",
+        kernel=KernelSpec("lt2_pt_wf_di_unified.comp", spec=0x1C),
+        sources=((PT / "pt_wf_di.c", "pt_wf_di_dispatch_stage1a", "writes_di_prebuilt"),),
+    ),
+    DeclaredWriteCheckSpec(
         name="wf_di_shade_unified_decoupled@1a",
         kernel=KernelSpec("lt2_pt_wf_di_shade_unified.comp", defines=("WF_DECOUPLED_VIS",), spec=0x1A),
         sources=(
@@ -785,6 +795,11 @@ DECLARED_WRITE_CHECKS: tuple[DeclaredWriteCheckSpec, ...] = (
     DeclaredWriteCheckSpec(
         name="reblur_temporal@3",
         kernel=KernelSpec("lt2_pt_reblur_temporal.comp", spec=0x3),
+        sources=((PT / "pt_denoise.c", "pt_denoise_run", "written_p1"),),
+    ),
+    DeclaredWriteCheckSpec(
+        name="reblur_temporal@7",
+        kernel=KernelSpec("lt2_pt_reblur_temporal.comp", spec=0x7),
         sources=((PT / "pt_denoise.c", "pt_denoise_run", "written_p1"),),
     ),
     DeclaredWriteCheckSpec(
@@ -1134,8 +1149,8 @@ def build_standard_chains() -> tuple[ChainConfig, ...]:
                 queue_scale=0.125,
             ),
             ChainPass(
-                label="reblur_temporal@3",
-                kernel=KernelSpec("lt2_pt_reblur_temporal.comp", spec=0x3),
+                label="reblur_temporal@7",
+                kernel=KernelSpec("lt2_pt_reblur_temporal.comp", spec=0x7),
                 dispatch_scale=1.0,
                 slot_overrides=(
                     (89, ImageFormatSpec(8, "full", 0, "reblur_guide_prev RG32_UINT")),
@@ -1151,8 +1166,8 @@ def build_standard_chains() -> tuple[ChainConfig, ...]:
     def nvidia_passes() -> tuple[ChainPass, ...]:
         return (
             ChainPass(
-                label="wf_di_unified@5",
-                kernel=KernelSpec("lt2_pt_wf_di_unified.comp", spec=0x5),
+                label="wf_di_unified@14",
+                kernel=KernelSpec("lt2_pt_wf_di_unified.comp", spec=0x14),
                 dispatch_scale=1.0,
             ),
             ChainPass(
@@ -1199,7 +1214,7 @@ def build_standard_chains() -> tuple[ChainConfig, ...]:
             di_scale=0.25,
             half_scale=0.25,
             passes=amd_passes(native_1080p=False),
-            budget_total_mib=365.0,
+            budget_total_mib=351.0,
         ),
         ChainConfig(
             name="strix_1080p_native",
@@ -1209,7 +1224,7 @@ def build_standard_chains() -> tuple[ChainConfig, ...]:
             di_scale=0.25,
             half_scale=0.25,
             passes=amd_passes(native_1080p=True),
-            budget_total_mib=875.0,
+            budget_total_mib=843.0,
         ),
         ChainConfig(
             name="rtx4090_720p_dlss_rr",
@@ -1219,7 +1234,7 @@ def build_standard_chains() -> tuple[ChainConfig, ...]:
             di_scale=1.0,
             half_scale=1.0,
             passes=nvidia_passes(),
-            budget_total_mib=401.0,
+            budget_total_mib=376.0,
         ),
         ChainConfig(
             name="rtx4090_1080p_dlss_rr",
@@ -1229,7 +1244,7 @@ def build_standard_chains() -> tuple[ChainConfig, ...]:
             di_scale=1.0,
             half_scale=1.0,
             passes=nvidia_passes(),
-            budget_total_mib=900.0,
+            budget_total_mib=845.0,
         ),
     )
 

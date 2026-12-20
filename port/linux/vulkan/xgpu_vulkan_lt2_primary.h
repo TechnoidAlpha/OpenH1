@@ -34,9 +34,19 @@ struct xgpu_vulkan_lt2_primary_params
 	int prev_valid;
 	int fp_valid;
 	int fp_prev_valid;
+	int fp_d3d8_drawn;
 };
 
 int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *params);
+
+/* Wave 60A: Direct canonical guide outputs emitted during Mode 2 VisBuf shade
+ * (eliminating redundant G-buffer -> guide materialization in reblur_temporal and wf_di_unified). */
+struct xgpu_vulkan_image *xgpu_vulkan_lt2_primary_reblur_guide(uint32_t width, uint32_t height,
+	const int32_t rectangle[4], uint64_t frame_number);
+int xgpu_vulkan_lt2_primary_rr_guides_ready(uint32_t width, uint32_t height,
+	const int32_t rectangle[4], uint64_t frame_number);
+int pt_wf_rr_guides_for_primary(uint32_t width, uint32_t height, const int32_t corners[4],
+	struct xgpu_vulkan_image *out_imgs[4], uint32_t *out_flags);
 
 struct xgpu_vulkan_lt2_camo_refined_draw
 {

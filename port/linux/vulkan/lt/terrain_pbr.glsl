@@ -5,16 +5,16 @@
 //   - XGPU_SCENERY_FAMILY_CLIFF   = 7u  (archetypes 0..6)
 //
 // Consumes load-time seamless tileable LUTs baked ONCE by lt2_surface_bake_terrain.comp
-// and published in PbrMaterials[4095]:
-//   - TERR_LUT_NOISE        (512^2 RGBA16F, box mips):   P=32 periodic noise + analytical gradient
-//   - TERR_LUT_VORONOI      (512^2 RGBA16F, box mips):   P=12 periodic Voronoi cracks/grains
-//   - TERR_LUT_BEACH_RIPPLE (512^2 RGBA16F, box mips):   4.0m wind ripples + exact slope + 4-step shadow
-//   - TERR_LUT_BEACH_MICRO  (512^2 Toksvig norm+ORM):    0.5wu coastal mineral sand + sub-cm flecks
-//   - TERR_LUT_GROUND_MICRO (512^2 Toksvig norm+ORM):    0.5wu desert silt/loam/mud + grit + gravel
-//   - TERR_LUT_TURF_MICRO   (512^2 Toksvig norm+ORM):    1.0wu organic fibrous grass-thatch + entangled stems + mossy loam
-//   - TERR_LUT_ROCK_MICRO   (512^2 Toksvig norm+ORM):    0.25wu chiseled rock/basalt mineral grain
-//   - TERR_LUT_SNOW_MICRO   (512^2 Toksvig norm+ORM):    4.0m sastrugi ripples + horizon occ + snow grain
-//   - TERR_LUT_CLIFF_STRATA (512^2 Toksvig norm+ORM):    2.0wu horizontal bedding shelves + vertical joints
+// (repacked to RGBA8 4 B/texel in xgpu_vulkan_surface_synth.c) and published in PbrMaterials[4095]:
+//   - TERR_LUT_NOISE        (512^2 RGBA8, box mips):     P=32 periodic noise + analytical gradient (snorm8)
+//   - TERR_LUT_VORONOI      (512^2 RGBA8, box mips):     P=12 periodic Voronoi cracks/grains (snorm8)
+//   - TERR_LUT_BEACH_RIPPLE (512^2 RGBA8, box mips):     4.0m wind ripples + exact slope (snorm8) + 4-step shadow
+//   - TERR_LUT_BEACH_MICRO  (512^2 RGBA8 Toksvig+ORM):   0.5wu coastal mineral sand + sub-cm flecks
+//   - TERR_LUT_GROUND_MICRO (512^2 RGBA8 Toksvig+ORM):   0.5wu desert silt/loam/mud + grit + gravel
+//   - TERR_LUT_TURF_MICRO   (512^2 RGBA8 Toksvig+ORM):   1.0wu organic fibrous grass-thatch + entangled stems + mossy loam
+//   - TERR_LUT_ROCK_MICRO   (512^2 RGBA8 Toksvig+ORM):   0.25wu chiseled rock/basalt mineral grain
+//   - TERR_LUT_SNOW_MICRO   (512^2 RGBA8 Toksvig+ORM):   4.0m sastrugi ripples + horizon occ + snow grain
+//   - TERR_LUT_CLIFF_STRATA (512^2 RGBA8 Toksvig+ORM):   2.0wu horizontal bedding shelves + vertical joints
 //
 // Terrain Archetypes (matching xgpu_vulkan_scenery.h XGPU_SCENERY_TERRAIN_*):
 //   0 = BEACH_SAND     (b30: waterline porosity darkening + thin-film wet sand -> rippled dry dunes + coastal turf)
@@ -184,16 +184,24 @@ vec2 terr_decode_slope(vec3 enc)
     return n.xy / max(n.z, 0.25);
 }
 
-// Clean band-limited 5-step linear + 1-step secant-refinement Parallax Occlusion Mapping.
-// Samples baked LUT height channel (R if use_r, else A) with fixed-bound loop.
-vec2 terr_pom_march(uint slot, vec2 uv0, vec2 ray_uv, float depth_scale, float amp, bool use_r,
-                    out float out_h, out float out_t)
+const float TERR_SNORM8_SCALE = 255.0 / 127.0;
+const float TERR_SNORM8_BIAS  = 128.0 / 127.0;
+
+float terr_pom_lod(float du_uv)
 {
-    const int STEPS = 5;
-    const float INV_STEPS = 0.2;
+    return clamp(log2(max(du_uv * 512.0, 1.0)), 0.0, 2.5);
+}
+
+// Clean band-limited 3-step linear + linear-root Parallax Occlusion Mapping.
+// Samples baked RGBA8 LUT height channel (R if use_r, else A) at footprint-matched pom_lod.
+vec2 terr_pom_march(uint slot, vec2 uv0, vec2 ray_uv, float depth_scale, float amp, bool use_r,
+                    float pom_lod, out float out_h, out float out_t)
+{
+    const int STEPS = 3;
+    const float INV_STEPS = 1.0 / 3.0;
     vec2 step_uv = ray_uv * (depth_scale * INV_STEPS);
     float prev_l = 1.0, cur_l = 1.0;
-    vec4 s0 = textureLod(hit_textures[slot], uv0, 0.0);
+    vec4 s0 = textureLod(hit_textures[slot], uv0, pom_lod);
     float raw0 = use_r ? s0.r : s0.a;
     float prev_h = clamp(0.5 + (raw0 - 0.5) * amp, 0.0, 1.0);
     float cur_h = prev_h;
@@ -208,7 +216,7 @@ vec2 terr_pom_march(uint slot, vec2 uv0, vec2 ray_uv, float depth_scale, float a
         cur_l -= INV_STEPS;
         cur_t += INV_STEPS;
         cur_u += step_uv;
-        vec4 si = textureLod(hit_textures[slot], cur_u, 0.0);
+        vec4 si = textureLod(hit_textures[slot], cur_u, pom_lod);
         float rawi = use_r ? si.r : si.a;
         cur_h = clamp(0.5 + (rawi - 0.5) * amp, 0.0, 1.0);
     }
@@ -216,33 +224,17 @@ vec2 terr_pom_march(uint slot, vec2 uv0, vec2 ray_uv, float depth_scale, float a
     float d0 = max(prev_l - prev_h, 0.0);
     float d1 = max(cur_h - cur_l, 0.0);
     float w0 = (d0 + d1 > 1.0e-5) ? clamp(d0 / (d0 + d1), 0.0, 1.0) : 0.0;
-    vec2 mid_u = mix(prev_u, cur_u, w0);
-    float mid_l = mix(prev_l, cur_l, w0);
-    vec4 sm = textureLod(hit_textures[slot], mid_u, 0.0);
-    float rawm = use_r ? sm.r : sm.a;
-    float mid_h = clamp(0.5 + (rawm - 0.5) * amp, 0.0, 1.0);
-
-    float w1 = w0;
-    if (mid_h < mid_l)
-    {
-        float dd = (mid_l - mid_h) + d1;
-        w1 = dd > 1.0e-5 ? mix(w0, 1.0, clamp((mid_l - mid_h) / dd, 0.0, 1.0)) : w0;
-    }
-    else
-    {
-        float dd = d0 + (mid_h - mid_l);
-        w1 = dd > 1.0e-5 ? mix(0.0, w0, clamp(d0 / dd, 0.0, 1.0)) : w0;
-    }
-    out_h = mid_h;
-    out_t = mix(prev_t, cur_t, w1);
-    return mix(prev_u, cur_u, w1);
+    out_h = mix(prev_h, cur_h, w0);
+    out_t = mix(prev_t, cur_t, w0);
+    return mix(prev_u, cur_u, w0);
 }
 
-// Fast 3-tap analytic horizon self-shadowing along live sun direction in tangent UV space.
+// Fast distance-adaptive 1..2-tap analytic horizon self-shadowing along live sun direction.
 // sun_uv_dir = (L_ts.x * uv_scale_x, L_ts.y * uv_scale_y), lz = L_ts.z.
 // Returns visibility in [1 - strength, 1]. Skips all taps when fade <= 0.001 or back-facing sun.
 float terr_horizon_shadow(uint slot, vec2 uv, float h0, vec2 sun_uv_dir, float lz,
-                          float depth_scale, float amp, bool use_r, float strength, float fade)
+                          float depth_scale, float amp, bool use_r, float strength, float fade,
+                          float pom_lod, bool two_tap)
 {
     if (fade <= 0.001 || lz <= 0.03)
         return 1.0;
@@ -253,17 +245,16 @@ float terr_horizon_shadow(uint slot, vec2 uv, float h0, vec2 sun_uv_dir, float l
     if (slen > max_step)
         sun_uv *= (max_step / slen);
 
-    vec4 s1 = textureLod(hit_textures[slot], uv + sun_uv * 0.28, 0.0);
-    vec4 s2 = textureLod(hit_textures[slot], uv + sun_uv * 0.64, 0.0);
-    vec4 s3 = textureLod(hit_textures[slot], uv + sun_uv * 1.08, 0.0);
+    vec4 s1 = textureLod(hit_textures[slot], uv + sun_uv * 0.42, pom_lod);
     float h1 = clamp(0.5 + ((use_r ? s1.r : s1.a) - 0.5) * amp, 0.0, 1.0);
-    float h2 = clamp(0.5 + ((use_r ? s2.r : s2.a) - 0.5) * amp, 0.0, 1.0);
-    float h3 = clamp(0.5 + ((use_r ? s3.r : s3.a) - 0.5) * amp, 0.0, 1.0);
-
-    float o1 = max(h1 - (h0 + 0.24), 0.0) * 3.4;
-    float o2 = max(h2 - (h0 + 0.54), 0.0) * 2.5;
-    float o3 = max(h3 - (h0 + 0.92), 0.0) * 1.8;
-    float occ = clamp(max(o1, max(o2, o3)), 0.0, 1.0);
+    float occ = max(h1 - (h0 + 0.34), 0.0) * 3.0;
+    if (two_tap)
+    {
+        vec4 s2 = textureLod(hit_textures[slot], uv + sun_uv * 0.96, pom_lod);
+        float h2 = clamp(0.5 + ((use_r ? s2.r : s2.a) - 0.5) * amp, 0.0, 1.0);
+        occ = max(occ, max(h2 - (h0 + 0.78), 0.0) * 2.1);
+    }
+    occ = clamp(occ, 0.0, 1.0);
     return 1.0 - occ * strength * fade * sun_gate;
 }
 #endif
@@ -293,24 +284,48 @@ const vec2 TERR_WIND_R0 = vec2(0.8480481, -0.5299193);
 const vec2 TERR_WIND_R1 = vec2(0.5299193,  0.8480481);
 const vec3 TERR_LUM = vec3(0.25, 0.62, 0.13);
 
-// Fast value-only 2D noise in [-1, 1] (1-tap hardware-filtered LUT, compact zero-hash fallback).
-float terr_val2(vec2 q)
+// Select Nyquist-matched mip >= 1.0 for P=32 C2 noise on a 512^2 RGBA8 LUT:
+// mip 1 (256^2 = 8 texels/cell = 4x Nyquist) keeps the entire noise working set <= 256 KB in L1/L2!
+float terr_noise_lod(float px_lattice)
+{
+    return clamp(log2(max(px_lattice * 16.0, 2.0)), 1.0, 5.0);
+}
+
+// Fast value-only 2D noise in [-1, 1] at explicit mip level (1-tap hardware-filtered RGBA8 LUT).
+float terr_val2_lod(vec2 q, float lod)
 {
 #if defined(HIT_TEXTURES) && defined(PBR_MAT_WORD)
     uint nslot = terr_lut_noise_slot();
     if (nslot != 0u)
-        return textureLod(hit_textures[nslot], q * (1.0 / 32.0), 0.0).r;
+        return textureLod(hit_textures[nslot], q * (1.0 / 32.0), lod).r * TERR_SNORM8_SCALE - TERR_SNORM8_BIAS;
 #endif
     return 0.5 * (sin(q.x * 1.9 + q.y * 0.8) + sin(q.y * 2.1 - q.x * 0.7));
+}
+
+// Two independent value-noise channels (.r = seed 0, .a = seed 7) in [-1, 1]^2 from ONE texture tap.
+vec2 terr_val2_pair_lod(vec2 q, float lod)
+{
+#if defined(HIT_TEXTURES) && defined(PBR_MAT_WORD)
+    uint nslot = terr_lut_noise_slot();
+    if (nslot != 0u)
+        return textureLod(hit_textures[nslot], q * (1.0 / 32.0), lod).ra * TERR_SNORM8_SCALE - TERR_SNORM8_BIAS;
+#endif
+    return vec2(0.5 * (sin(q.x * 1.9 + q.y * 0.8) + sin(q.y * 2.1 - q.x * 0.7)),
+                0.5 * (sin(q.x * 1.3 - q.y * 1.7) + sin(q.y * 1.5 + q.x * 1.1)));
+}
+
+float terr_val2(vec2 q)
+{
+    return terr_val2_lod(q, 1.0);
 }
 
 // Universal 2-octave world-space macro tiling breakup (~3.6m + ~19.2m from baked NOISE LUT).
 // Breaks up 2001 256x256 wallpaper repetition across 100m spans while preserving Bungie's palette.
 // Returns: x = broad macro [-1,1], y = mid-scale [-1,1], z = moisture/frost/dust [0,1], w = albedo_mul [0.90,1.10].
-vec4 terr_macro_breakup(vec2 p_m)
+vec4 terr_macro_breakup(vec2 p_m, float px_m)
 {
-    float mid = terr_val2(p_m * 0.28 + vec2(1.7, -3.1));
-    float mac = terr_val2((TERR_SPIN * p_m) * 0.052 + vec2(-4.3, 2.9));
+    float mid = terr_val2_lod(p_m * 0.28 + vec2(1.7, -3.1), terr_noise_lod(px_m * 0.28));
+    float mac = terr_val2_lod((TERR_SPIN * p_m) * 0.052 + vec2(-4.3, 2.9), 1.0);
     float accum = clamp(0.50 + 0.34 * mac + 0.24 * mid, 0.0, 1.0);
     float mul = clamp(1.0 + 0.055 * mac + 0.038 * mid, 0.90, 1.10);
     return vec4(mac, mid, accum, mul);
@@ -327,8 +342,11 @@ vec3 terr_field2_cubic(vec2 p, float rate, float px)
     if (nslot != 0u)
     {
         const float INV_P = 1.0 / 32.0;
-        float d = px * rate * INV_P;
-        return textureGrad(hit_textures[nslot], p * (rate * INV_P), vec2(d, 0.0), vec2(0.0, d)).rgb * w;
+        // Floor footprint at mip 1 (256^2 = 8 texels/cell) so noise never spills mip 0 into L1/L2
+        float d = max(px * rate * INV_P, 1.0 / 256.0);
+        vec3 raw = textureGrad(hit_textures[nslot], p * (rate * INV_P), vec2(d, 0.0), vec2(0.0, d)).rgb;
+        return vec3(raw.x * TERR_SNORM8_SCALE - TERR_SNORM8_BIAS,
+                    (raw.yz * TERR_SNORM8_SCALE - TERR_SNORM8_BIAS) * 4.0) * w;
     }
 #endif
     vec2 q = p * rate;
@@ -563,30 +581,37 @@ void terr_eval_grass_canopy(vec2 p_m, vec2 pl_m, vec2 rq_wu, vec2 pom_ray_m,
     bool is_forest = (grass_biome == 2);
 
     // 1. Broad-scale living meadow variation (10..40m hollows/crests + wind-bent sweeps + 2..5m mottling)
-    float vigor = clamp(0.49 + 0.56 * terr_val2(pl_m * vec2(2.20, 1.38))
-                      + 0.32 * terr_val2(pl_m * 4.92)
-                      + 0.16 * terr_val2(pl_m * 13.4), 0.0, 1.0);
+    float vigor_hi = (px_m * 13.4 < 0.78)
+        ? terr_val2_lod(pl_m * 13.4, terr_noise_lod(px_m * 13.4))
+        : 0.0;
+    float vigor = clamp(0.49 + 0.56 * terr_val2_lod(pl_m * vec2(2.20, 1.38), terr_noise_lod(px_m * 2.20))
+                      + 0.32 * terr_val2_lod(pl_m * 4.92, terr_noise_lod(px_m * 4.92))
+                      + 0.16 * vigor_hi, 0.0, 1.0);
     // Exact rotated-lattice dry patch field aligned 1:1 with xgpu_vulkan_terrain.c (0.68 & 2.45 wu^-1)
-    float patch_dry = 0.62 * (0.5 + 0.5 * terr_val2(rq_wu * 0.68))
-                    + 0.38 * (0.5 + 0.5 * terr_val2(rq_wu * 2.45));
+    float patch_hi = (px * 2.45 < 0.78)
+        ? terr_val2_lod(rq_wu * 2.45, terr_noise_lod(px * 2.45))
+        : 0.0;
+    float patch_dry = 0.62 * (0.5 + 0.5 * terr_val2_lod(rq_wu * 0.68, terr_noise_lod(px * 0.68)))
+                    + 0.38 * (0.5 + 0.5 * patch_hi);
     float border_dry = 1.0 - smoothstep(0.08, 0.50, grass_w);
     float soil_arid = smoothstep(0.62, 1.42, albedo.r / max(0.015, albedo.g));
 
-    // Broad (~34m + ~19m) moisture hollow vs sun-warmed dry crest modulation
-    float broad_hollow = terr_val2(p_m * 0.029 + vec2(-3.7, 5.1));
+    // Broad (~23m..34m) dual-channel noise reused for both moisture hollow and turf UV low-freq warp
+    vec2 broad_pair = terr_val2_pair_lod(p_m * 0.043 + vec2(-5.3, 1.9), 1.0);
+    float broad_hollow = broad_pair.x;
     float hollow_lush = clamp(0.50 + 0.30 * broad_hollow + 0.22 * macro.x
                             + 0.12 * (bn.z - 0.85) * 2.5, 0.0, 1.0);
     float dry_crest = clamp(1.0 - hollow_lush + 0.22 * (patch_dry - 0.5), 0.0, 1.0);
 
     // Mid-scale (~2.2m..4.5m) soft meadow mottling keeps 35..120m hills organically varied, never flat paint
-    float tussock_m = 0.50 + 0.28 * terr_val2(pl_m * 0.46 + vec2(2.3, -1.9))
+    float tussock_m = 0.50 + 0.28 * terr_val2_lod(pl_m * 0.46 + vec2(2.3, -1.9), terr_noise_lod(px_m * 0.46))
                     + 0.18 * macro.y;
     float tussock_patch = clamp(tussock_m, 0.0, 1.0);
 
     // Anisotropic 10..38m wind-bent meadow sweeps (stretched ~3.2:1 across breeze axis)
     vec2 w_m = vec2(dot(p_m, TERR_WIND_R0), dot(p_m, TERR_WIND_R1));
     vec3 w_band0 = terr_field2_cubic(w_m * vec2(0.032, 0.105) + vec2(1.4, -2.6), 1.0, px_m * 0.06);
-    float w_band1 = terr_val2(w_m * vec2(0.068, 0.210) + vec2(-4.1, 3.3));
+    float w_band1 = terr_val2_lod(w_m * vec2(0.068, 0.210) + vec2(-4.1, 3.3), terr_noise_lod(px_m * 0.21));
     float wind_wave = clamp(0.66 * w_band0.x + 0.34 * w_band1, -1.0, 1.0);
     // Coherent wind-combed canopy normal lean survives FSR + ReBLUR across entire valleys
     vec2 wind_slope = (TERR_WIND_R0 * (0.080 + 0.095 * wind_wave)
@@ -596,7 +621,7 @@ void terr_eval_grass_canopy(vec2 p_m, vec2 pl_m, vec2 rq_wu, vec2 pom_ray_m,
     vec3 g_macro = terr_field2_cubic(TERR_LAND_ROT * p_wu, 1.8, px);
     vec2 macro_slope = transpose(TERR_LAND_ROT) * (g_macro.yz * 0.072);
 
-    // 2. Near/Mid Fibrous Turf-Thatch Parallax Depth (0..32m) + Live-Sun Horizon Self-Shadowing
+    // 2. Near/Mid Fibrous Turf-Thatch Parallax Depth + Live-Sun Horizon Self-Shadowing
     vec2 micro_slope = vec2(0.0);
     float h_canopy = 0.52;
     float thatch_ao = 0.82;
@@ -613,24 +638,26 @@ void terr_eval_grass_canopy(vec2 p_m, vec2 pl_m, vec2 rq_wu, vec2 pom_ray_m,
     {
         const float POM_DEPTH_TURF_M = 0.068;
         canopy_pom_fade = (1.0 - smoothstep(18.0, 32.0, dist_m))
+                        * (1.0 - smoothstep(10.0, 16.0, dist_m))
                         * (1.0 - smoothstep(0.040, 0.120, px_m))
-                        * slope_fade * smoothstep(0.08, 0.26, vz_abs);
-        // Two-scale low-frequency warp (~8m + ~23m) breaks any 3.05m tile repetition across open slopes
-        vec2 uv_warp = vec2(terr_val2(p_m * 0.120 + vec2(4.1, -2.3)),
-                            terr_val2(p_m * 0.120 + vec2(-2.9, 5.7))) * 0.11
-                     + vec2(terr_val2(p_m * 0.043 + vec2(-5.3, 1.9)),
-                            terr_val2(p_m * 0.043 + vec2(2.7, -4.8))) * 0.07;
+                        * slope_fade * smoothstep(0.08, 0.26, vz_abs)
+                        * smoothstep(0.15, 0.40, grass_w);
+        // Two-scale low-frequency warp (~8m + ~23m) from 1 packed pair + reused broad_pair
+        vec2 uv_warp = terr_val2_pair_lod(p_m * 0.120 + vec2(4.1, -2.3), terr_noise_lod(px_m * 0.120)) * 0.11
+                     + broad_pair * 0.07;
         vec2 uv_turf = TERR_LAND_ROT * p_wu + uv_warp;
         if (canopy_pom_fade > 0.001)
         {
+            float turf_lod = terr_pom_lod(px);
             vec2 ray_uv = TERR_LAND_ROT * (pom_ray_m * TERR_M_TO_WU);
             float h_hit, t_hit;
             uv_turf = terr_pom_march(turf_slots.x, uv_turf, ray_uv,
-                POM_DEPTH_TURF_M * canopy_pom_fade, 1.0, false, h_hit, t_hit);
+                POM_DEPTH_TURF_M * canopy_pom_fade, 1.0, false, turf_lod, h_hit, t_hit);
             ray_depth_t = t_hit;
             vec2 sun_uv_dir = TERR_LAND_ROT * (sun_dir.xy * TERR_M_TO_WU);
             turf_sun_vis = terr_horizon_shadow(turf_slots.x, uv_turf, h_hit,
-                sun_uv_dir, sun_dir.z, POM_DEPTH_TURF_M * 1.35, 1.0, false, 0.36, canopy_pom_fade);
+                sun_uv_dir, sun_dir.z, POM_DEPTH_TURF_M * 1.35, 1.0, false, 0.36, canopy_pom_fade,
+                turf_lod, false);
         }
 
         vec4 tn = textureGrad(hit_textures[turf_slots.x], uv_turf, vec2(px, 0.0), vec2(0.0, px));
@@ -843,8 +870,7 @@ void terr_eval_snow_surface(vec2 p_m, vec2 pom_ray_m, vec3 v, vec3 sun_dir, floa
 {
     vec2 t_m = vec2(dot(p_m, TERR_SNOW_R0), dot(p_m, TERR_SNOW_R1));
     // Gentle low-frequency warp eliminates any visible 4.0m periodicity across wide snow canyons
-    vec2 warp = vec2(terr_val2(p_m * 0.042 + vec2(3.1, -2.7)),
-                     terr_val2(p_m * 0.042 + vec2(-1.9, 4.3)));
+    vec2 warp = terr_val2_pair_lod(p_m * 0.042 + vec2(3.1, -2.7), 1.0);
     const float INV_TILE_M = 0.25; // 4.0m seamless sastrugi tile
     vec2 uv_s = t_m * INV_TILE_M + warp * 0.13;
 
@@ -861,18 +887,20 @@ void terr_eval_snow_surface(vec2 p_m, vec2 pom_ray_m, vec3 v, vec3 sun_dir, floa
     if (sm_slots.x != 0u)
     {
         const float POM_DEPTH_SNOW_M = 0.040;
+        float du = px_m * INV_TILE_M;
         if (near_pom > 0.001)
         {
+            float snow_lod = terr_pom_lod(du);
             vec2 ray_t = vec2(dot(pom_ray_m, TERR_SNOW_R0), dot(pom_ray_m, TERR_SNOW_R1));
             float h_hit, t_hit;
             uv_s = terr_pom_march(sm_slots.x, uv_s, ray_t * INV_TILE_M,
-                POM_DEPTH_SNOW_M * near_pom, 1.0, false, h_hit, t_hit);
+                POM_DEPTH_SNOW_M * near_pom, 1.0, false, snow_lod, h_hit, t_hit);
             vec2 sun_t = vec2(dot(sun_dir.xy, TERR_SNOW_R0), dot(sun_dir.xy, TERR_SNOW_R1));
             sun_vis = terr_horizon_shadow(sm_slots.x, uv_s, h_hit,
-                sun_t * INV_TILE_M, sun_dir.z, POM_DEPTH_SNOW_M * 1.30, 1.0, false, 0.40, near_pom);
+                sun_t * INV_TILE_M, sun_dir.z, POM_DEPTH_SNOW_M * 1.30, 1.0, false, 0.40, near_pom,
+                snow_lod, dist_m < 10.0);
         }
 
-        float du = px_m * INV_TILE_M;
         vec4 sn = textureGrad(hit_textures[sm_slots.x], uv_s, vec2(du, 0.0), vec2(0.0, du));
         vec4 so = textureGrad(hit_textures[sm_slots.y], uv_s, vec2(du, 0.0), vec2(0.0, du));
         vec2 sl_t = terr_decode_slope(sn.rgb);
@@ -936,8 +964,8 @@ void terr_eval_glacial_ice(vec2 p_m, vec3 v, vec3 sun_dir, float px_m, float dis
     vec2 p_d0 = p_m + refr_xy * 0.055;
     vec2 p_d1 = p_m + refr_xy * 0.180;
     vec2 p_d2 = p_m + refr_xy * 0.390;
-    float cloud_mid  = 0.5 + 0.5 * terr_val2((TERR_SPIN * p_d1) * 0.52 + vec2(2.1, -3.4));
-    float cloud_deep = 0.5 + 0.5 * terr_val2((TERR_LAND_ROT * p_d2) * 0.28 + vec2(-4.7, 1.9));
+    float cloud_mid  = 0.5 + 0.5 * terr_val2_lod((TERR_SPIN * p_d1) * 0.52 + vec2(2.1, -3.4), terr_noise_lod(px_m * 0.52));
+    float cloud_deep = 0.5 + 0.5 * terr_val2_lod((TERR_LAND_ROT * p_d2) * 0.28 + vec2(-4.7, 1.9), terr_noise_lod(px_m * 0.28));
 
 #if defined(HIT_TEXTURES) && defined(PBR_MAT_WORD)
     uint vslot = terr_lut_voronoi_slot();
@@ -945,12 +973,11 @@ void terr_eval_glacial_ice(vec2 p_m, vec3 v, vec3 sun_dir, float px_m, float dis
     {
         // Strong multi-scale organic domain warp + broad thermal-stress gating eliminates uniform
         // hexagonal/Voronoi tiling mosaic and creates delicate sporadic glacial stress fractures!
-        vec2 w_lo = 0.52 * vec2(terr_val2(p_d0 * 0.28 + vec2(-3.1, 1.7)),
-                                terr_val2(p_d0 * 0.28 + vec2(4.2, -2.3)));
-        vec2 w_hi = 0.22 * vec2(terr_val2(p_d0 * 1.15), terr_val2(p_d0 * 1.15 + vec2(5.3, -2.7)));
+        vec2 w_lo = 0.52 * terr_val2_pair_lod(p_d0 * 0.28 + vec2(-3.1, 1.7), terr_noise_lod(px_m * 0.28));
+        vec2 w_hi = 0.22 * terr_val2_pair_lod(p_d0 * 1.15, terr_noise_lod(px_m * 1.15));
         vec2 w_tot = w_lo + w_hi;
-        float stress_a = smoothstep(0.26, 0.78, 0.50 + 0.38 * macro.x + 0.28 * terr_val2(p_d0 * 0.24 + vec2(1.9, -4.1)));
-        float stress_b = smoothstep(0.32, 0.82, 0.50 - 0.32 * macro.x + 0.34 * terr_val2(p_d1 * 0.34 + vec2(-2.7, 3.3)));
+        float stress_a = smoothstep(0.26, 0.78, 0.50 + 0.38 * macro.x + 0.28 * terr_val2_lod(p_d0 * 0.24 + vec2(1.9, -4.1), terr_noise_lod(px_m * 0.24)));
+        float stress_b = smoothstep(0.32, 0.82, 0.50 - 0.32 * macro.x + 0.34 * terr_val2_lod(p_d1 * 0.34 + vec2(-2.7, 3.3), terr_noise_lod(px_m * 0.34)));
 
         float e0 = textureLod(hit_textures[vslot], (p_d0 * 0.78 + w_tot) * (1.0 / 12.0), 0.0).r;
         float e1 = textureLod(hit_textures[vslot], ((TERR_SPIN * p_d1) * 0.54 + w_tot * 0.72) * (1.0 / 12.0), 0.0).r;
@@ -1056,7 +1083,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
     vec3 v = to_eye * inversesqrt(max(dot(to_eye, to_eye), 1.0e-10));
     float a_clamped = clamp(blend_a, 0.0, 1.0);
     vec2 p_m = p.xy * TERR_WU_TO_M;
-    vec4 macro = terr_macro_breakup(p_m);
+    vec4 macro = terr_macro_breakup(p_m, px_m);
 
     // Lightweight single-step path for secondary RT bounces (wavefront / SER BSP hits)
     if (quality == 1)
@@ -1219,9 +1246,10 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                         * smoothstep(-1.45, -0.05, z_above_m) * sand_w;
         float shore_damp = (1.0 - smoothstep(0.18, 1.05, z_cap_m))
                          * smoothstep(-1.45, -0.05, z_above_m) * sand_w;
-        float foam_line = smoothstep(-0.03, 0.02, z_cap_m) * (1.0 - smoothstep(0.03, 0.11, z_cap_m))
-                        * smoothstep(0.28, 0.78, 0.50 + 0.50 * terr_val2(p_m * 2.4 + vec2(1.7, -3.3)))
-                        * sand_w;
+        float foam_band = smoothstep(-0.03, 0.02, z_cap_m) * (1.0 - smoothstep(0.03, 0.11, z_cap_m)) * sand_w;
+        float foam_line = (foam_band > 0.001)
+            ? (foam_band * smoothstep(0.28, 0.78, 0.50 + 0.50 * terr_val2_lod(p_m * 2.4 + vec2(1.7, -3.3), terr_noise_lod(px_m * 2.4))))
+            : 0.0;
         float flat_beach = smoothstep(0.76, 0.94, fn.z);
 
         vec3 sand_col = albedo;
@@ -1232,19 +1260,25 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         float h_cavity = 0.95;
         float wave_puddle = 0.0;
 
-        if (sand_w > 0.001)
+        if (sand_w > 0.01)
         {
             const vec2 B_R0 = vec2(0.82, -0.572);
             const vec2 B_R1 = vec2(0.572, 0.82);
             vec2 t_m0 = vec2(dot(p_m, B_R0), dot(p_m, B_R1));
+            float loose_hi = (px_m * 4.2 < 0.78)
+                ? terr_val2_lod(p_m * 4.2, terr_noise_lod(px_m * 4.2))
+                : 0.0;
             float loose = smoothstep(-0.60, 0.62,
-                terr_val2(t_m0 * 1.15) + 0.58 * terr_val2(t_m0 * vec2(1.45, 2.75)) + 0.34 * terr_val2(p_m * 4.2));
+                terr_val2_lod(t_m0 * 1.15, terr_noise_lod(px_m * 1.15))
+              + 0.58 * terr_val2_lod(t_m0 * vec2(1.45, 2.75), terr_noise_lod(px_m * 2.75))
+              + 0.34 * loose_hi);
             loose *= (1.0 - 0.75 * shore_wet);
             float px_rip_m = mix(px_m, dist_m * 0.0018, 0.45);
 
             const float POM_DEPTH_BEACH_M = 0.044;
             float beach_pom_fade = terr_pom_fade(dist_m, px_rip_m, vz_abs)
-                                 * slope_fade * smoothstep(0.02, 0.25, sand_w)
+                                 * (1.0 - smoothstep(10.0, 18.0, dist_m))
+                                 * slope_fade * smoothstep(0.15, 0.35, sand_w)
                                  * (1.0 - 0.68 * shore_wet);
 
             vec2 p_pom_m = p_m;
@@ -1258,10 +1292,9 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
             if (rip_slot != 0u && bm_slots.x != 0u)
             {
                 const float INV_TILE_M = 0.25; // 4.0m seamless ripple tile
-                vec2 drift_w = vec2(terr_val2(p_m * 0.032 + vec2(3.7, -1.9)),
-                                    terr_val2(p_m * 0.032 + vec2(-2.4, 5.1)));
-                float drift_fbm = 0.65 * terr_val2(p_m * 0.040 + 0.85 * drift_w)
-                                + 0.35 * terr_val2(t_m0 * 0.092 + 0.45 * drift_w);
+                vec2 drift_w = terr_val2_pair_lod(p_m * 0.032 + vec2(3.7, -1.9), 1.0);
+                float drift_fbm = 0.65 * terr_val2_lod(p_m * 0.040 + 0.85 * drift_w, 1.0)
+                                + 0.35 * terr_val2_lod(t_m0 * 0.092 + 0.45 * drift_w, terr_noise_lod(px_m * 0.092));
                 float drift_patch = smoothstep(-0.22, 0.46, drift_fbm);
                 float rip_env = (0.14 + 0.86 * drift_patch) * mix(1.0, 0.22, shore_wet) * mix(1.0, 0.35, trail_compact);
                 float rip_amp = (0.38 + 0.62 * loose) * rip_env;
@@ -1269,14 +1302,16 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                 vec2 uv_rip = t_m0 * INV_TILE_M + drift_w * 0.14;
                 if (beach_pom_fade > 0.001)
                 {
+                    float rip_lod = terr_pom_lod(px_rip_m * INV_TILE_M);
                     vec2 ray_t = vec2(dot(pom_ray_m, B_R0), dot(pom_ray_m, B_R1));
                     float h_hit, hit_frac;
                     uv_rip = terr_pom_march(rip_slot, uv_rip, ray_t * INV_TILE_M,
-                        POM_DEPTH_BEACH_M * beach_pom_fade, rip_amp, true, h_hit, hit_frac);
+                        POM_DEPTH_BEACH_M * beach_pom_fade, rip_amp, true, rip_lod, h_hit, hit_frac);
                     p_pom_m = p_m + pom_ray_m * (POM_DEPTH_BEACH_M * beach_pom_fade * hit_frac);
                     vec2 sun_t = vec2(dot(sun_dir.xy, B_R0), dot(sun_dir.xy, B_R1));
                     micro_shadow = terr_horizon_shadow(rip_slot, uv_rip, h_hit,
-                        sun_t * INV_TILE_M, sun_dir.z, POM_DEPTH_BEACH_M * 1.40, rip_amp, true, 0.48, beach_pom_fade);
+                        sun_t * INV_TILE_M, sun_dir.z, POM_DEPTH_BEACH_M * 1.40, rip_amp, true, 0.48, beach_pom_fade,
+                        rip_lod, dist_m < 10.0);
                 }
 
                 if (px_rip_m < 0.155)
@@ -1287,22 +1322,25 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                     h_c = clamp(0.50 + rip_delta, 0.0, 1.0);
                     crest_c = clamp(0.50 + rip_delta * 1.45, 0.0, 1.0);
                     float rip_fd_fade = 1.0 - smoothstep(0.115, 0.155, px_rip_m);
-                    vec2 st = rtex.gb * (rip_amp * 1.12 * rip_fd_fade);
+                    vec2 st = (rtex.gb * TERR_SNORM8_SCALE - TERR_SNORM8_BIAS) * (rip_amp * 1.12 * rip_fd_fade);
                     sand_slope = st.x * B_R0 + st.y * B_R1;
 
-                    // Blend baked raking shadow seamlessly past 22m where live sun_dir taps fade out
+                    // Blend baked raking shadow seamlessly past 18m where live sun_dir taps fade out
                     float baked_sh = clamp(1.0 - rtex.a * rip_amp * 0.28 * rip_fd_fade, 0.70, 1.0);
                     micro_shadow = min(micro_shadow, mix(baked_sh, 1.0, beach_pom_fade * 0.65));
                 }
 
                 // Recessed wet-sand puddles & thin wave-wash water film in low height basins near water_z
-                float swash_basin = 0.52 * (0.5 + 0.5 * terr_val2(p_m * 0.18 + vec2(-1.4, 2.8)))
-                                  + 0.24 * (0.5 + 0.5 * macro.y)
-                                  + 0.24 * h_c;
-                float puddle_thresh = shore_wet * 0.62 + shore_damp * 0.14;
-                wave_puddle = smoothstep(puddle_thresh + 0.055, puddle_thresh - 0.095, swash_basin)
-                            * smoothstep(0.08, 0.45, shore_wet + 0.55 * shore_damp)
-                            * flat_beach * sand_w * smoothstep(-0.35, -0.02, z_above);
+                float puddle_gate = smoothstep(0.08, 0.45, shore_wet + 0.55 * shore_damp)
+                                  * flat_beach * sand_w * smoothstep(-0.35, -0.02, z_above);
+                if (puddle_gate > 0.001)
+                {
+                    float swash_basin = 0.52 * (0.5 + 0.5 * terr_val2_lod(p_m * 0.18 + vec2(-1.4, 2.8), terr_noise_lod(px_m * 0.18)))
+                                      + 0.24 * (0.5 + 0.5 * macro.y)
+                                      + 0.24 * h_c;
+                    float puddle_thresh = shore_wet * 0.62 + shore_damp * 0.14;
+                    wave_puddle = smoothstep(puddle_thresh + 0.055, puddle_thresh - 0.095, swash_basin) * puddle_gate;
+                }
 
                 vec2 dune_slope;
                 float dune_crest, dune_cavity, dune_tint;
@@ -1333,13 +1371,11 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                 if (chip_dist_fade > 0.001)
                 {
                     float wrack = smoothstep(0.14, 0.72,
-                        0.62 * terr_val2(p_pom_m * 0.14 + vec2(3.1, -4.7))
-                      + 0.38 * terr_val2(t_m0 * 0.38 + vec2(-1.8, 2.9)));
+                        0.62 * terr_val2_lod(p_pom_m * 0.14 + vec2(3.1, -4.7), terr_noise_lod(px_m * 0.14))
+                      + 0.38 * terr_val2_lod(t_m0 * 0.38 + vec2(-1.8, 2.9), terr_noise_lod(px_m * 0.38)));
                     if (wrack > 0.01)
                     {
-                        vec2 w_off = 0.36 * vec2(
-                            terr_val2(p_pom_m * 0.62 + vec2(4.3, -1.7)),
-                            terr_val2(p_pom_m * 0.62 + vec2(-2.9, 5.1)));
+                        vec2 w_off = 0.36 * terr_val2_pair_lod(p_pom_m * 0.62 + vec2(4.3, -1.7), terr_noise_lod(px_m * 0.62));
                         vec2 p_chip = p_pom_m + w_off;
                         float firm = 0.40 + 0.60 * (1.0 - loose);
                         float cov_a = (0.03 + 0.16 * wrack) * firm;
@@ -1398,8 +1434,11 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                 sand_f0 = vec3(mix(mix(dry_f0, 0.034 + 0.006 * chip_hit, shore_wet), 0.020, wave_puddle));
                 sand_f90 = vec3(mix(mix(0.46 + 0.12 * mica + 0.12 * crest_sun + 0.08 * chip_hit, 0.90, shore_wet),
                                     0.95, wave_puddle));
-                vec2 wave_film_rip = terr_field2_cubic(p_m, 3.0, px_m).yz * 0.003;
-                sand_slope = mix(sand_slope, wave_film_rip, wave_puddle);
+                if (wave_puddle > 0.001)
+                {
+                    vec2 wave_film_rip = terr_field2_cubic(p_m, 3.0, px_m).yz * 0.003;
+                    sand_slope = mix(sand_slope, wave_film_rip, wave_puddle);
+                }
             }
             else
 #endif
@@ -1425,7 +1464,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         float grass_rough = sand_rough;
         vec3 grass_f0 = sand_f0;
         vec3 grass_f90 = sand_f90;
-        if (grass_w > 0.001)
+        if (grass_w > 0.01)
         {
             terr_eval_grass_canopy(p_m, TERR_LAND_ROT * p_m, TERR_SPIN * p.xy, pom_ray_m,
                 bn, v, sun_dir, macro, dist_m, px, px_m, slope_fade, vz_abs,
@@ -1433,11 +1472,12 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                 grass_col, grass_slope, grass_rough, grass_f0, grass_f90);
         }
 
-        res_col = mix(grass_col, sand_col, sand_w);
-        res_slope = mix(grass_slope, sand_slope, sand_w);
-        res_rough = mix(grass_rough, sand_rough, sand_w);
-        res_f0 = mix(grass_f0, sand_f0, sand_w);
-        res_f90 = mix(grass_f90, sand_f90, sand_w);
+        float blend_s = (sand_w <= 0.01) ? 0.0 : ((grass_w <= 0.01) ? 1.0 : sand_w);
+        res_col = mix(grass_col, sand_col, blend_s);
+        res_slope = mix(grass_slope, sand_slope, blend_s);
+        res_rough = mix(grass_rough, sand_rough, blend_s);
+        res_f0 = mix(grass_f0, sand_f0, blend_s);
+        res_f90 = mix(grass_f90, sand_f90, blend_s);
         if (wave_puddle > 0.01)
             bn = normalize(mix(bn, vec3(0.0, 0.0, 1.0), wave_puddle * 0.88));
     }
@@ -1469,26 +1509,30 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         vec3 dirt_f90 = vec3(0.28);
         float h_cavity = 0.96;
 
-        if (dirt_w > 0.001)
+        if (dirt_w > 0.01)
         {
             // Broad macro zone variation (~6m..24m): fine wind-swept silt vs packed canyon hardpan vs fine gravel wash
-            float loose = clamp(0.50 + 0.48 * macro.x + 0.28 * terr_val2(pl_m * 0.34)
-                              + 0.18 * terr_val2(pl_m * 1.15), 0.02, 1.0);
+            float loose = clamp(0.50 + 0.48 * macro.x
+                              + 0.28 * terr_val2_lod(pl_m * 0.34, terr_noise_lod(px_m * 0.34))
+                              + 0.18 * terr_val2_lod(pl_m * 1.15, terr_noise_lod(px_m * 1.15)), 0.02, 1.0);
             float sand_pocket = smoothstep(0.42, 0.82, loose) * dirt_w;
-            float gravel_wash = smoothstep(0.34, 0.80, -macro.x * 0.55 + 0.48 * macro.y + 0.24 * terr_val2(pl_m * 0.68))
+            float gravel_wash = smoothstep(0.34, 0.80, -macro.x * 0.55 + 0.48 * macro.y
+                              + 0.24 * terr_val2_lod(pl_m * 0.68, terr_noise_lod(px_m * 0.68)))
                               * (1.0 - 0.65 * sand_pocket) * dirt_w;
-            float packed0 = clamp(0.52 + 0.58 * terr_val2(pl_m * vec2(1.57, 1.10))
-                                + 0.26 * terr_val2(pl_m * 4.59)
+            float packed0 = clamp(0.52 + 0.58 * terr_val2_lod(pl_m * vec2(1.57, 1.10), terr_noise_lod(px_m * 1.57))
+                                + 0.26 * terr_val2_lod(pl_m * 4.59, terr_noise_lod(px_m * 4.59))
                                 - 0.50 * (loose - 0.48), 0.0, 1.0) * dirt_w;
-            float packed = clamp(0.76 * packed0 + 0.18 * terr_val2(pl_m * 9.19), 0.0, 0.88) * dirt_w;
+            float packed_hi = (px_m * 9.19 < 0.78) ? terr_val2_lod(pl_m * 9.19, terr_noise_lod(px_m * 9.19)) : 0.0;
+            float packed = clamp(0.76 * packed0 + 0.18 * packed_hi, 0.0, 0.88) * dirt_w;
             float sand = 1.0 - packed;
-            float mineral = terr_val2(pl_m * vec2(2.03, 0.75)) + 0.40 * terr_val2(pl_m * vec2(8.86, 4.78));
+            float min_hi = (px_m * 8.86 < 0.78) ? terr_val2_lod(pl_m * vec2(8.86, 4.78), terr_noise_lod(px_m * 8.86)) : 0.0;
+            float mineral = terr_val2_lod(pl_m * vec2(2.03, 0.75), terr_noise_lod(px_m * 2.03)) + 0.40 * min_hi;
 
             float crack_w = (1.0 - smoothstep(10.0, 22.0, dist_m))
                           * (1.0 - smoothstep(0.010, 0.028, px_m))
                           * smoothstep(0.15, 0.45, dirt_w);
 
-            float pom_fade = near_pom * smoothstep(0.05, 0.35, dirt_w);
+            float pom_fade = near_pom * (1.0 - smoothstep(10.0, 18.0, dist_m)) * smoothstep(0.15, 0.35, dirt_w);
             float sun_vis = 1.0;
             float rip_h = 0.50;
             vec2 rip_slope = vec2(0.0);
@@ -1505,26 +1549,27 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                 const float INV_RIP_M = 0.26;
                 const float POM_DEPTH_RIP_M = 0.014;
                 vec2 t_dm = vec2(dot(p_m, D_R0), dot(p_m, D_R1));
-                vec2 d_warp = vec2(terr_val2(p_m * 0.038 + vec2(-2.1, 4.3)),
-                                   terr_val2(p_m * 0.038 + vec2(3.4, -1.7)));
+                vec2 d_warp = terr_val2_pair_lod(p_m * 0.038 + vec2(-2.1, 4.3), 1.0);
                 vec2 uv_dr = t_dm * INV_RIP_M + d_warp * 0.14;
                 float dr_amp = (0.35 + 0.45 * sand_pocket);
+                float du_dr = px_m * INV_RIP_M;
                 if (pom_fade > 0.001)
                 {
+                    float dr_lod = terr_pom_lod(du_dr);
                     vec2 ray_dr = vec2(dot(pom_ray_m, D_R0), dot(pom_ray_m, D_R1));
                     float h_r, t_r;
                     uv_dr = terr_pom_march(rip_slot, uv_dr, ray_dr * INV_RIP_M,
-                        POM_DEPTH_RIP_M * pom_fade * sand_pocket, dr_amp, true, h_r, t_r);
+                        POM_DEPTH_RIP_M * pom_fade * sand_pocket, dr_amp, true, dr_lod, h_r, t_r);
                     p_pom_m = p_m + pom_ray_m * (POM_DEPTH_RIP_M * pom_fade * sand_pocket * t_r);
                     vec2 sun_dr = vec2(dot(sun_dir.xy, D_R0), dot(sun_dir.xy, D_R1));
                     float r_vis = terr_horizon_shadow(rip_slot, uv_dr, h_r,
-                        sun_dr * INV_RIP_M, sun_dir.z, POM_DEPTH_RIP_M * 1.30, dr_amp, true, 0.18, pom_fade * sand_pocket);
+                        sun_dr * INV_RIP_M, sun_dir.z, POM_DEPTH_RIP_M * 1.30, dr_amp, true, 0.18, pom_fade * sand_pocket,
+                        dr_lod, false);
                     sun_vis = min(sun_vis, r_vis);
                 }
-                float du_dr = px_m * INV_RIP_M;
                 vec4 rtex = textureGrad(hit_textures[rip_slot], uv_dr, vec2(du_dr, 0.0), vec2(0.0, du_dr));
                 rip_h = clamp(0.50 + (rtex.r - 0.50) * dr_amp, 0.0, 1.0);
-                vec2 st = rtex.gb * (dr_amp * 0.30 * sand_pocket * (1.0 - smoothstep(0.08, 0.16, px_m)));
+                vec2 st = (rtex.gb * TERR_SNORM8_SCALE - TERR_SNORM8_BIAS) * (dr_amp * 0.30 * sand_pocket * (1.0 - smoothstep(0.08, 0.16, px_m)));
                 rip_slope = st.x * D_R0 + st.y * D_R1;
                 float baked_sh = clamp(1.0 - rtex.a * dr_amp * 0.12 * sand_pocket, 0.86, 1.0);
                 sun_vis = min(sun_vis, mix(baked_sh, 1.0, pom_fade * 0.60));
@@ -1541,19 +1586,21 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                 vec2 p_pom_wu = p_pom_m * TERR_M_TO_WU;
                 vec2 q = p_pom_wu + vec2(0.44, -0.68) * p.z;
                 vec2 uv_gm = q * 2.0;
+                float du_gm = px * 2.0;
                 float gm_vis = 1.0;
                 if (pom_fade > 0.001)
                 {
+                    float gm_lod = terr_pom_lod(du_gm);
                     vec2 ray_gm = (pom_ray_m * TERR_M_TO_WU) * 2.0;
                     float h_g, t_g;
                     uv_gm = terr_pom_march(gm_slots.x, uv_gm, ray_gm,
-                        POM_DEPTH_GM_WU * pom_fade * (1.0 - 0.45 * sand_pocket), 1.0, false, h_g, t_g);
+                        POM_DEPTH_GM_WU * pom_fade * (1.0 - 0.45 * sand_pocket), 1.0, false, gm_lod, h_g, t_g);
                     gm_vis = terr_horizon_shadow(gm_slots.x, uv_gm, h_g,
-                        sun_dir.xy * 2.0, sun_dir.z, POM_DEPTH_GM_WU * 1.40, 1.0, false, 0.18, pom_fade);
+                        sun_dir.xy * 2.0, sun_dir.z, POM_DEPTH_GM_WU * 1.40, 1.0, false, 0.18, pom_fade,
+                        gm_lod, dist_m < 10.0);
                     sun_vis = min(sun_vis, gm_vis);
                 }
 
-                float du_gm = px * 2.0;
                 vec4 gmn = textureGrad(hit_textures[gm_slots.x], uv_gm, vec2(du_gm, 0.0), vec2(0.0, du_gm));
                 vec4 gmo = textureGrad(hit_textures[gm_slots.y], uv_gm, vec2(du_gm, 0.0), vec2(0.0, du_gm));
                 float h_g_c = gmn.a;
@@ -1631,7 +1678,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         float grass_rough = dirt_rough;
         vec3 grass_f0 = dirt_f0;
         vec3 grass_f90 = dirt_f90;
-        if (grass_w > 0.001)
+        if (grass_w > 0.01)
         {
             terr_eval_grass_canopy(p_m, pl_m, TERR_SPIN * p.xy, pom_ray_m,
                 bn, v, sun_dir, macro, dist_m, px, px_m, slope_fade, vz_abs,
@@ -1639,11 +1686,12 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                 grass_col, grass_slope, grass_rough, grass_f0, grass_f90);
         }
 
-        res_col = mix(grass_col, dirt_col, dirt_w);
-        res_slope = mix(grass_slope, dirt_slope, dirt_w);
-        res_rough = mix(grass_rough, dirt_rough, dirt_w);
-        res_f0 = mix(grass_f0, dirt_f0, dirt_w);
-        res_f90 = mix(grass_f90, dirt_f90, dirt_w);
+        float blend_d = (dirt_w <= 0.01) ? 0.0 : ((grass_w <= 0.01) ? 1.0 : dirt_w);
+        res_col = mix(grass_col, dirt_col, blend_d);
+        res_slope = mix(grass_slope, dirt_slope, blend_d);
+        res_rough = mix(grass_rough, dirt_rough, blend_d);
+        res_f0 = mix(grass_f0, dirt_f0, blend_d);
+        res_f90 = mix(grass_f90, dirt_f90, blend_d);
     }
     else if (biome == 2)
     {
@@ -1671,9 +1719,9 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         vec3 soil_f90 = vec3(0.42);
         float h_cavity = 0.94;
 
-        if (moss_w < 0.999)
+        if (moss_w < 0.99)
         {
-            float damp_field = smoothstep(0.26, 0.76, macro.z + 0.24 * terr_val2(p_m * 0.65))
+            float damp_field = smoothstep(0.26, 0.76, macro.z + 0.24 * terr_val2_lod(p_m * 0.65, terr_noise_lod(px_m * 0.65)))
                              * mix(1.0, 0.40, path_compact);
             float damp = damp_field * (1.0 - 0.35 * moss_w);
             vec2 p_wu = p.xy;
@@ -1688,18 +1736,21 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
             {
                 const float POM_DEPTH_LOAM_WU = 0.020;
                 vec2 uv_gm = p_wu * 2.0;
-                float loam_pom = near_pom * (1.0 - moss_w) * mix(1.0, 0.55, path_compact);
+                float du_gm = px * 2.0;
+                float loam_pom = near_pom * (1.0 - smoothstep(10.0, 18.0, dist_m))
+                               * smoothstep(0.15, 0.35, 1.0 - moss_w) * mix(1.0, 0.55, path_compact);
                 if (loam_pom > 0.001)
                 {
+                    float gm_lod = terr_pom_lod(du_gm);
                     vec2 ray_gm = (pom_ray_m * TERR_M_TO_WU) * 2.0;
                     float h_l, t_l;
                     uv_gm = terr_pom_march(gm_slots.x, uv_gm, ray_gm,
-                        POM_DEPTH_LOAM_WU * loam_pom, 1.0, false, h_l, t_l);
+                        POM_DEPTH_LOAM_WU * loam_pom, 1.0, false, gm_lod, h_l, t_l);
                     soil_sun_vis = terr_horizon_shadow(gm_slots.x, uv_gm, h_l,
-                        sun_dir.xy * 2.0, sun_dir.z, POM_DEPTH_LOAM_WU * 1.50, 1.0, false, 0.40, loam_pom);
+                        sun_dir.xy * 2.0, sun_dir.z, POM_DEPTH_LOAM_WU * 1.50, 1.0, false, 0.40, loam_pom,
+                        gm_lod, dist_m < 10.0);
                 }
 
-                float du_gm = px * 2.0;
                 vec4 gmn = textureGrad(hit_textures[gm_slots.x], uv_gm, vec2(du_gm, 0.0), vec2(0.0, du_gm));
                 vec4 gmo = textureGrad(hit_textures[gm_slots.y], uv_gm, vec2(du_gm, 0.0), vec2(0.0, du_gm));
                 vec2 gm_slope = terr_decode_slope(gmn.rgb);
@@ -1738,7 +1789,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         float moss_rough = soil_rough;
         vec3 moss_f0 = soil_f0;
         vec3 moss_f90 = soil_f90;
-        if (moss_w > 0.001)
+        if (moss_w > 0.01)
         {
             terr_eval_grass_canopy(p_m, TERR_LAND_ROT * p_m, TERR_SPIN * p.xy, pom_ray_m,
                 bn, v, sun_dir, macro, dist_m, px, px_m, slope_fade, vz_abs,
@@ -1746,11 +1797,12 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                 moss_col, moss_slope, moss_rough, moss_f0, moss_f90);
         }
 
-        res_col = mix(soil_col, moss_col, moss_w);
-        res_slope = mix(soil_slope, moss_slope, moss_w);
-        res_rough = mix(soil_rough, moss_rough, moss_w);
-        res_f0 = mix(soil_f0, moss_f0, moss_w);
-        res_f90 = mix(soil_f90, moss_f90, moss_w);
+        float blend_m = (moss_w <= 0.01) ? 0.0 : ((moss_w >= 0.99) ? 1.0 : moss_w);
+        res_col = mix(soil_col, moss_col, blend_m);
+        res_slope = mix(soil_slope, moss_slope, blend_m);
+        res_rough = mix(soil_rough, moss_rough, blend_m);
+        res_f0 = mix(soil_f0, moss_f0, blend_m);
+        res_f90 = mix(soil_f90, moss_f90, blend_m);
     }
     else if (biome == 3)
     {
@@ -1775,9 +1827,10 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         float snow_rough = 0.64;
         vec3 snow_f0 = vec3(0.040);
         vec3 snow_f90 = vec3(0.76);
-        if (snow_w > 0.001)
+        if (snow_w > 0.01)
         {
-            terr_eval_snow_surface(p_m, pom_ray_m, v, sun_dir, px_m, dist_m, near_pom * snow_w,
+            terr_eval_snow_surface(p_m, pom_ray_m, v, sun_dir, px_m, dist_m,
+                near_pom * (1.0 - smoothstep(10.0, 18.0, dist_m)) * snow_w,
                 albedo, macro, snow_col, snow_slope, snow_rough, snow_f0, snow_f90);
         }
 
@@ -1805,7 +1858,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
 #endif
 
         // Exposed dark frozen rock, compacted gravel, and trodden packed-ice Warthog tracks (snow_w < 1.0)
-        if (snow_w < 0.999)
+        if (snow_w < 0.99)
         {
             vec3 rock_col = albedo * mix(1.0, macro.w, 0.65);
             vec2 rock_slope = vec2(0.0);
@@ -1875,16 +1928,19 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         {
             const float POM_DEPTH_VOLC_WU = 0.026;
             vec2 uv_r = p_wu * 3.2;
-            if (near_pom > 0.001)
+            float du_r = px * 3.2;
+            float volc_pom = near_pom * (1.0 - smoothstep(10.0, 18.0, dist_m));
+            if (volc_pom > 0.001)
             {
+                float r_lod = terr_pom_lod(du_r);
                 vec2 ray_r = (pom_ray_m * TERR_M_TO_WU) * 3.2;
                 float h_v, t_v;
                 uv_r = terr_pom_march(rm_slots.x, uv_r, ray_r,
-                    POM_DEPTH_VOLC_WU * near_pom, 1.0, false, h_v, t_v);
+                    POM_DEPTH_VOLC_WU * volc_pom, 1.0, false, r_lod, h_v, t_v);
                 volc_sun_vis = terr_horizon_shadow(rm_slots.x, uv_r, h_v,
-                    sun_dir.xy * 3.2, sun_dir.z, POM_DEPTH_VOLC_WU * 1.50, 1.0, false, 0.54, near_pom);
+                    sun_dir.xy * 3.2, sun_dir.z, POM_DEPTH_VOLC_WU * 1.50, 1.0, false, 0.54, volc_pom,
+                    r_lod, dist_m < 10.0);
             }
-            float du_r = px * 3.2;
             vec4 rn = textureGrad(hit_textures[rm_slots.x], uv_r, vec2(du_r, 0.0), vec2(0.0, du_r));
             vec4 ro = textureGrad(hit_textures[rm_slots.y], uv_r, vec2(du_r, 0.0), vec2(0.0, du_r));
             rock_slope += terr_decode_slope(rn.rgb) * 1.10;
@@ -1951,8 +2007,8 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         float flat_mask = smoothstep(0.78, 0.94, fn.z);
 
         // Broad organic terrain depression field (~2.8m + ~9.5m)
-        float basin_macro = 0.50 + 0.34 * terr_val2(p_m * 0.105 + vec2(2.3, -4.1))
-                          + 0.24 * terr_val2((TERR_SPIN * p_m) * 0.36 + vec2(-1.7, 3.2));
+        float basin_macro = 0.50 + 0.34 * terr_val2_lod(p_m * 0.105 + vec2(2.3, -4.1), terr_noise_lod(px_m * 0.105))
+                          + 0.24 * terr_val2_lod((TERR_SPIN * p_m) * 0.36 + vec2(-1.7, 3.2), terr_noise_lod(px_m * 0.36));
 
         vec2 p_wu = p.xy;
         vec2 mud_slope = vec2(0.0);
@@ -1968,16 +2024,19 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         {
             const float POM_DEPTH_MUD_WU = 0.024;
             vec2 uv_gm = p_wu * 2.0;
-            if (near_pom > 0.001)
+            float du_gm = px * 2.0;
+            float mud_pom = near_pom * (1.0 - smoothstep(10.0, 18.0, dist_m));
+            if (mud_pom > 0.001)
             {
+                float gm_lod = terr_pom_lod(du_gm);
                 vec2 ray_gm = (pom_ray_m * TERR_M_TO_WU) * 2.0;
                 float h_m, t_m;
                 uv_gm = terr_pom_march(gm_slots.x, uv_gm, ray_gm,
-                    POM_DEPTH_MUD_WU * near_pom, 1.0, false, h_m, t_m);
+                    POM_DEPTH_MUD_WU * mud_pom, 1.0, false, gm_lod, h_m, t_m);
                 mud_sun_vis = terr_horizon_shadow(gm_slots.x, uv_gm, h_m,
-                    sun_dir.xy * 2.0, sun_dir.z, POM_DEPTH_MUD_WU * 1.50, 1.0, false, 0.44, near_pom);
+                    sun_dir.xy * 2.0, sun_dir.z, POM_DEPTH_MUD_WU * 1.50, 1.0, false, 0.44, mud_pom,
+                    gm_lod, dist_m < 10.0);
             }
-            float du_gm = px * 2.0;
             vec4 gmn = textureGrad(hit_textures[gm_slots.x], uv_gm, vec2(du_gm, 0.0), vec2(0.0, du_gm));
             vec4 gmo = textureGrad(hit_textures[gm_slots.y], uv_gm, vec2(du_gm, 0.0), vec2(0.0, du_gm));
             mud_slope = terr_decode_slope(gmn.rgb);
@@ -2013,7 +2072,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         vec3 mud_f90 = vec3(mix(0.44, 0.78, damp_rim));
 
         // Mossy hummocks evaluated through unified volumetric grass-canopy evaluator
-        if (moss_w > 0.001)
+        if (moss_w > 0.01)
         {
             vec3 moss_col, moss_f0, moss_f90;
             vec2 moss_slope;
@@ -2032,7 +2091,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         // Stagnant mirror-smooth swamp puddles: flat horizontal normal (0,0,1), roughness 0.03,
         // pure dielectric water Fresnel (IOR 1.333 -> F0 0.020), dark tea-stained submerged silt
         vec3 puddle_col = dry_mud * vec3(0.32, 0.36, 0.28);
-        vec2 calm_ripple = terr_field2_cubic(p_m, 2.4, px_m).yz * 0.002;
+        vec2 calm_ripple = (puddle_w > 0.001) ? (terr_field2_cubic(p_m, 2.4, px_m).yz * 0.002) : vec2(0.0);
         res_col = mix(mud_col, puddle_col, puddle_w);
         res_slope = mix(mud_slope, calm_ripple, puddle_w);
         res_rough = mix(mud_rough, 0.03, puddle_w);
@@ -2069,9 +2128,9 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
     if (biome == 0 || biome == 1 || biome == 2 || biome == 6)
     {
         float bank_band = smoothstep(0.42, 0.56, fn.z) * (1.0 - smoothstep(0.74, 0.85, fn.z));
-        if (bank_band > 0.001)
+        if (bank_band > 0.01)
         {
-            float talus_n = 0.50 + 0.50 * terr_val2(p_m * 0.72 + vec2(3.1, -2.7));
+            float talus_n = 0.50 + 0.50 * terr_val2_lod(p_m * 0.72 + vec2(3.1, -2.7), terr_noise_lod(px_m * 0.72));
             float scree_w = clamp(bank_band * (0.48 + 0.52 * talus_n) * (0.78 + 0.22 * macro.z), 0.0, 1.0);
             vec2 scree_slope = vec2(0.0);
             float scree_ao = 1.0;
@@ -2171,7 +2230,7 @@ void cliff_pbr_eval(int quality, int profile, vec3 p, vec3 face_n, vec3 base_n, 
 
     vec2 p_m = p.xy * TERR_WU_TO_M;
     float px_m = px * TERR_WU_TO_M;
-    vec4 macro = terr_macro_breakup(p_m + vec2(0.0, p.z * 0.85));
+    vec4 macro = terr_macro_breakup(p_m + vec2(0.0, p.z * 0.85), px_m);
     bool has_sun = false;
     bool has_water_z = false;
     vec3 sun_dir = normalize(vec3(0.42, 0.35, 0.837));
@@ -2253,7 +2312,7 @@ void cliff_pbr_eval(int quality, int profile, vec3 p, vec3 face_n, vec3 base_n, 
     float scale_v = (profile == 1 || profile == 0) ? 0.24 : (profile == 4 ? 0.20 : 0.22);
     float strata_amp = is_ice ? 0.0 : (profile == 1 ? 0.96 : (profile == 0 ? 0.88 : (profile == 4 ? 0.94 : 0.84)));
 
-    vec3 tw = pow(max(abs(bn) - 0.18, 0.0), vec3(4.0));
+    vec3 tw = pow(max(abs(bn) - 0.24, 0.0), vec3(4.0));
     tw /= max(tw.x + tw.y + tw.z, 1.0e-5);
 
     vec3 world_slope = vec3(0.0);
@@ -2271,9 +2330,10 @@ void cliff_pbr_eval(int quality, int profile, vec3 p, vec3 face_n, vec3 base_n, 
     float z_warp = p.z + 0.58 * macro.x + 0.22 * macro.y;
     float z_pom = z_warp;
 
-    // Grazing-safe tangent-space POM depth & sun horizon self-shadowing (skips >= 30m cleanly!)
+    // Grazing-safe tangent-space POM depth & sun horizon self-shadowing (skips >= 24m cleanly!)
     float ndv_wall = abs(dot(v, bn));
-    float wall_pom_fade = is_ice ? 0.0 : (terr_pom_fade(dist_m, px_m, ndv_wall) * smoothstep(0.22, 0.62, tw.x + tw.y));
+    float wall_pom_fade = is_ice ? 0.0
+        : (terr_pom_fade(dist_m, px_m, ndv_wall) * (1.0 - smoothstep(14.0, 24.0, dist_m)) * smoothstep(0.22, 0.62, tw.x + tw.y));
     float shelf_depth_wu = is_ice ? 0.0 : (profile == 1 ? 0.092 : (profile == 4 ? 0.088 : 0.078));
 
 #if defined(HIT_TEXTURES) && defined(PBR_MAT_WORD)
@@ -2283,6 +2343,7 @@ void cliff_pbr_eval(int quality, int profile, vec3 p, vec3 face_n, vec3 base_n, 
     {
         float d_u = px * scale_u;
         float d_v = px * scale_v;
+        float cs_lod = terr_pom_lod(max(d_u, d_v));
         vec2 gx = vec2(d_u, 0.0);
         vec2 gy = vec2(0.0, d_v);
         float wall_w = tw.x + tw.y;
@@ -2301,12 +2362,12 @@ void cliff_pbr_eval(int quality, int profile, vec3 p, vec3 face_n, vec3 base_n, 
                 vec2 ray_uv = -vec2(v.y * scale_u, v.z * scale_v) / v_vz;
                 float h_hit, t_hit;
                 vec2 uv_p = terr_pom_march(cs_slots.x, uv, ray_uv,
-                    shelf_depth_wu * wall_pom_fade, 1.0, false, h_hit, t_hit);
+                    shelf_depth_wu * wall_pom_fade, 1.0, false, cs_lod, h_hit, t_hit);
                 z_pom = z_warp + (uv_p.y - uv.y) / max(scale_v, 1.0e-4);
                 uv = uv_p;
                 sun_vis = terr_horizon_shadow(cs_slots.x, uv, h_hit,
                     vec2(sun_dir.y * scale_u, sun_dir.z * scale_v), l_wall,
-                    shelf_depth_wu * 1.45, 1.0, false, 0.60, wall_pom_fade);
+                    shelf_depth_wu * 1.45, 1.0, false, 0.60, wall_pom_fade, cs_lod, dist_m < 12.0);
             }
             vec4 nt = textureGrad(hit_textures[cs_slots.x], uv, gx, gy);
             vec4 ot = textureGrad(hit_textures[cs_slots.y], uv, gx, gy);
@@ -2326,12 +2387,12 @@ void cliff_pbr_eval(int quality, int profile, vec3 p, vec3 face_n, vec3 base_n, 
                 vec2 ray_uv = -vec2(v.x * scale_u, v.z * scale_v) / v_vz;
                 float h_hit, t_hit;
                 vec2 uv_p = terr_pom_march(cs_slots.x, uv, ray_uv,
-                    shelf_depth_wu * wall_pom_fade, 1.0, false, h_hit, t_hit);
+                    shelf_depth_wu * wall_pom_fade, 1.0, false, cs_lod, h_hit, t_hit);
                 z_pom = z_warp + (uv_p.y - uv.y) / max(scale_v, 1.0e-4);
                 uv = uv_p;
                 sun_vis = terr_horizon_shadow(cs_slots.x, uv, h_hit,
                     vec2(sun_dir.x * scale_u, sun_dir.z * scale_v), l_wall,
-                    shelf_depth_wu * 1.45, 1.0, false, 0.60, wall_pom_fade);
+                    shelf_depth_wu * 1.45, 1.0, false, 0.60, wall_pom_fade, cs_lod, dist_m < 12.0);
             }
             vec4 nt = textureGrad(hit_textures[cs_slots.x], uv, gx, gy);
             vec4 ot = textureGrad(hit_textures[cs_slots.y], uv, gx, gy);
