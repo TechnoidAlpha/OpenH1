@@ -282,6 +282,8 @@ objectives' five) */
 #define BOX_MAXIMUM_PARTS 8
 /* a widget definition's flag: the game paused while it is open */
 #define SCREEN_PAUSE_GAME_FLAG 0x2
+/* the campaign's pause screen, its maps' own */
+#define SCREEN_CAMPAIGN_PAUSE "ui\\shell\\solo_game\\pause_game\\pause_game"
 /* the Xbox's legend row under its pause menu, which a <legend> shows */
 #define BOX_LEGENDS "ui\\shell\\main_menu\\button_key_sm"
 /* the Xbox's pause menu's rows' frame, framing the focused one */
@@ -2791,7 +2793,10 @@ static boolean screen_call_photo_mode(struct widget_instance *widget, struct eve
 pause screen): under the menu engine, the hand-written one in its place, a
 campaign's or a multiplayer game's, pausing the game as the map's does or
 not (screens/blocks.xml's stand-ins), its focus on its first row; else the
-game's own (the classic engine; a file or its blocks missing or refused) */
+game's own (the classic engine; a file or its blocks missing or refused). A
+multiplayer game on a campaign level (Royale's and Glassed's island), whose
+map has no multiplayer pause screen: the hand-written one, else the
+campaign's */
 char const *menu_screen_pause_name(char const *name)
 {
 	long tag_index = name ? tag_loaded(UI_WIDGET_DEFINITION_TAG, name) : NONE;
@@ -2799,13 +2804,21 @@ char const *menu_screen_pause_name(char const *name)
 	char const *stand_in;
 	long index;
 
-	if (tag_index == NONE || !menu_engine_looks())
+	if (name && tag_index == NONE && !campaign &&
+		tag_loaded(UI_WIDGET_DEFINITION_TAG, SCREEN_CAMPAIGN_PAUSE) != NONE)
+	{
+		name = SCREEN_CAMPAIGN_PAUSE;
+		stand_in = "pc\\screens\\pause_live";
+	}
+	else if (tag_index == NONE)
 		return name;
-	if (campaign)
+	else if (campaign)
 		stand_in = menu_tags_flags(tag_index) & SCREEN_PAUSE_GAME_FLAG ? "pc\\screens\\pause_campaign" :
 			"pc\\screens\\pause_campaign_live";
 	else
 		stand_in = menu_tags_flags(tag_index) & SCREEN_PAUSE_GAME_FLAG ? "pc\\screens\\pause" : "pc\\screens\\pause_live";
+	if (!menu_engine_looks())
+		return name;
 	screens_names_give();
 	menu_screens_poll(ui_widget_port_milliseconds());
 	if (tag_loaded(UI_WIDGET_DEFINITION_TAG, stand_in) == NONE ||

@@ -42,6 +42,7 @@ looks", below).
 #include "bitmaps/bitmap_group.h"
 #include "cache/cache_files.h"
 #include "game/game.h"
+#include "game/game_engine.h"
 #include "tag_files/tag_groups.h"
 #include "text/font_group.h"
 #include "text/text_group.h"
@@ -3634,8 +3635,9 @@ unsigned long menu_tags_pause_rows(
 	short local_player_index)
 {
 	struct host_controls_pause_view view;
-	/* (a network co-op game's map: its pause menu's FRIENDLY FIRE too) */
-	boolean coop = network_coop_campaign_map();
+	/* (a network co-op game's map: its pause menu's FRIENDLY FIRE too; not a
+	multiplayer game's on a campaign level, Royale's and Glassed's island) */
+	boolean coop = network_coop_campaign_map() && !game_engine_running();
 	/* (the screens by their tags: the menus' files are let go of once their
 	tags are made) */
 	boolean host_controls = tag_loaded(UI_WIDGET_DEFINITION_TAG,
