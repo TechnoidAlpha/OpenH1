@@ -704,7 +704,7 @@ void terr_eval_grass_canopy(vec2 p_m, vec2 pl_m, vec2 rq_wu, vec2 pom_ray_m,
     float straw_tip = smoothstep(0.42, 0.88, canopy_elev + 0.16 * (tip_density - 0.5))
                     * clamp(0.10 * dry_scale + 0.54 * max(dry_patch, border_straw), 0.0, 1.0);
     float straw_w = clamp(max(border_straw * 0.68, dry_patch * 0.22 + straw_tip * 0.32)
-                        * mix(0.65, 1.0, 1.0 - carpet_bed_w * 0.45), 0.0, 0.56);
+                        * mix(1.0, 0.35, carpet_bed_w), 0.0, 0.56);
     vec3 straw_col = mix(albedo * vec3(1.08, 0.96, 0.60), vec3(0.30, 0.23, 0.080), 0.26)
                    * clamp(0.90 + 0.20 * (turf_mod - 1.0) + 0.08 * wind_wave, 0.78, 1.14);
 
@@ -715,6 +715,20 @@ void terr_eval_grass_canopy(vec2 p_m, vec2 pl_m, vec2 rq_wu, vec2 pom_ray_m,
     canopy_col = mix(canopy_col, straw_col, straw_w);
     float macro_tussock = clamp(0.92 + 0.16 * tussock_patch + 0.05 * wind_wave, 0.84, 1.12);
     canopy_col *= cavity_occ * clamp(turf_mod, 0.78, 1.18) * macro_tussock * macro.w;
+
+    // Wave 57A: Radiometric Shadowed Chlorophyll Humus Ground Coupling (0..68m)
+    // Blood Gulch's turf texture mixes pale canyon sand; darkening tan sand still leaves beige-tan
+    // dirt showing between emerald 3D blades. Shift the under-canopy bed toward deep shadowed
+    // chlorophyll humus/thatch whose hue & value physically match the shaded 3D blade roots (0.16..0.28)!
+    float humus_luma = max(dot(albedo, TERR_LUM), 0.035);
+    vec3 deep_emerald_humus = (is_forest
+        ? vec3(0.022, 0.072, 0.013)
+        : (is_desert ? vec3(0.028, 0.076, 0.014) : vec3(0.026, 0.078, 0.015)))
+        * clamp(pow(humus_luma / 0.14, 0.45), 0.65, 1.35)
+        * mix(0.72, 1.12, crown_mask)
+        * macro.w;
+    float humus_bed_w = carpet_bed_w * smoothstep(0.12, 0.36, grass_w) * mix(0.76, 0.56, crown_mask);
+    canopy_col = mix(canopy_col, deep_emerald_humus, humus_bed_w * 0.65);
 
     // (B) Restrained Sun-Gated Grazing Velvet & Backlit Translucency:
     //     Strictly gated by ndl_canopy so shaded slopes stay clean and grounded with ZERO chalk-white
@@ -1166,13 +1180,18 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         float grass_w = 1.0 - sand_w;
         max_slope = 0.56;
 
-        // Continuous wave-warped shoreline water-table elevation above live map water_z
+        // Wave 57A: Crisp physical capillary wet-shoreline band (0..0.45 m above live water_z)
+        // plus soft swash damp fade (0.18..1.05 m) and delicate waterline micro-foam meniscus.
         float z_above = p.z - water_z;
-        float z_shore = z_above + 0.052 * macro.x + 0.028 * macro.y;
-        float shore_wet = (1.0 - smoothstep(-0.04, 0.50, z_shore))
-                        * smoothstep(-1.45, -0.08, z_above) * sand_w;
-        float shore_damp = (1.0 - smoothstep(0.20, 0.86, z_shore))
-                         * smoothstep(-1.45, -0.08, z_above) * sand_w;
+        float z_above_m = z_above * TERR_WU_TO_M;
+        float z_cap_m = z_above_m + 0.052 * macro.x + 0.026 * macro.y;
+        float shore_wet = (1.0 - smoothstep(-0.02, 0.45, z_cap_m))
+                        * smoothstep(-1.45, -0.05, z_above_m) * sand_w;
+        float shore_damp = (1.0 - smoothstep(0.18, 1.05, z_cap_m))
+                         * smoothstep(-1.45, -0.05, z_above_m) * sand_w;
+        float foam_line = smoothstep(-0.03, 0.02, z_cap_m) * (1.0 - smoothstep(0.03, 0.11, z_cap_m))
+                        * smoothstep(0.28, 0.78, 0.50 + 0.50 * terr_val2(p_m * 2.4 + vec2(1.7, -3.3)))
+                        * sand_w;
         float flat_beach = smoothstep(0.76, 0.94, fn.z);
 
         vec3 sand_col = albedo;
@@ -1327,24 +1346,27 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                 sand_col *= mix(vec3(1.0), vec3(1.045, 1.018, 0.955), sand_w * loose);
                 sand_col += vec3(0.036, 0.031, 0.022) * quartz_glint;
 
-                // Physical capillary porosity darkening (water fills pores -> rich deep wet-sand chroma)
-                vec3 wet_sand_col = pow(max(sand_col, vec3(0.001)), vec3(1.32)) * vec3(0.56, 0.55, 0.53);
+                // Wave 57A: Physical capillary wet darkening (n_water^2 internal reflection:
+                // pow(albedo, 1.35) * 0.52) + low capillary roughness (0.10..0.22) + subtle meniscus foam
+                vec3 wet_sand_col = pow(max(sand_col, vec3(0.001)), vec3(1.35)) * vec3(0.52, 0.52, 0.50);
                 vec3 puddle_sand_col = pow(max(sand_col, vec3(0.001)), vec3(1.38)) * vec3(0.42, 0.44, 0.45);
-                sand_col = mix(sand_col, mix(sand_col * 0.78, wet_sand_col, shore_wet), shore_damp);
+                sand_col = mix(sand_col, mix(sand_col * 0.80, wet_sand_col, shore_wet), shore_damp);
                 sand_col = mix(sand_col, puddle_sand_col, wave_puddle);
+                sand_col = mix(sand_col, vec3(0.68, 0.72, 0.74) * macro.w, foam_line * 0.16);
 
                 float dry_rough = clamp(toksvig_r + 0.045 * loose + 0.03 * (macro.x * 0.5)
                                       - 0.025 * crest_sun - 0.020 * dune_crest
                                       - 0.14 * quartz_glint + 0.05 * (1.0 - micro_shadow), 0.36, 0.94);
-                // Capillary wet sand (0.14..0.30) + recessed wave-wash puddles (mirror-smooth 0.03..0.075)
-                float wet_rough = clamp(0.14 + 0.14 * (1.0 - shore_wet) + 0.06 * (1.0 - micro_ao), 0.12, 0.36);
+                // Crisp capillary wet sand (0.10..0.22) + recessed wave-wash puddles (mirror-smooth 0.03..0.075)
+                float wet_rough = clamp(mix(0.22, 0.10, shore_wet) + 0.04 * (1.0 - micro_ao), 0.10, 0.24);
                 float film_rough = mix(0.072, 0.032, shore_wet);
-                sand_rough = mix(mix(dry_rough, dry_rough * 0.70, shore_damp * 0.65), wet_rough, shore_wet);
+                sand_rough = mix(mix(dry_rough, dry_rough * 0.74, shore_damp * 0.65), wet_rough, shore_wet);
                 sand_rough = mix(sand_rough, film_rough, wave_puddle);
+                sand_rough = mix(sand_rough, 0.52, foam_line * 0.25);
 
                 float dry_f0 = (0.018 + 0.014 * chip_hit + 0.026 * mica + 0.032 * quartz_glint) * mix(0.65, 1.0, micro_shadow);
-                sand_f0 = vec3(mix(mix(dry_f0, 0.032, shore_wet), 0.020, wave_puddle));
-                sand_f90 = vec3(mix(mix(0.46 + 0.12 * mica + 0.12 * crest_sun + 0.08 * chip_hit, 0.86, shore_wet),
+                sand_f0 = vec3(mix(mix(dry_f0, 0.034 + 0.006 * chip_hit, shore_wet), 0.020, wave_puddle));
+                sand_f90 = vec3(mix(mix(0.46 + 0.12 * mica + 0.12 * crest_sun + 0.08 * chip_hit, 0.90, shore_wet),
                                     0.95, wave_puddle));
                 vec2 wave_film_rip = terr_field2_cubic(p_m, 3.0, px_m).yz * 0.003;
                 sand_slope = mix(sand_slope, wave_film_rip, wave_puddle);
@@ -1949,6 +1971,80 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         bn = normalize(mix(bn, vec3(0.0, 0.0, 1.0), puddle_w * 0.92));
     }
 
+    // Wave 57A: Physical capillary wet shoreline band (0..0.45 m above live map water_z) on
+    // marsh/swamp/woodland banks (c10_swamp, a30 riverbed): pow(albedo, 1.35) * 0.52 + roughness 0.10..0.22
+    if (has_water_z && (biome == 2 || biome == 6))
+    {
+        float z_above_m = (p.z - water_z) * TERR_WU_TO_M;
+        float z_cap_m = z_above_m + 0.045 * macro.x + 0.022 * macro.y;
+        float cap_wet = (1.0 - smoothstep(-0.02, 0.45, z_cap_m))
+                      * smoothstep(-1.35, -0.04, z_above_m);
+        if (cap_wet > 0.001)
+        {
+            float foam_m = smoothstep(-0.03, 0.02, z_cap_m) * (1.0 - smoothstep(0.03, 0.09, z_cap_m))
+                         * smoothstep(0.32, 0.80, 0.50 + 0.50 * terr_val2(p_m * 2.6 + vec2(-2.1, 4.3)));
+            vec3 cap_col = pow(max(res_col, vec3(0.001)), vec3(1.35)) * 0.52;
+            res_col = mix(res_col, cap_col, cap_wet);
+            res_col = mix(res_col, vec3(0.48, 0.52, 0.44) * macro.w, foam_m * 0.10);
+            res_rough = mix(res_rough, mix(0.22, 0.10, cap_wet), cap_wet);
+            res_f0 = mix(res_f0, vec3(0.028), cap_wet);
+            res_f90 = mix(res_f90, vec3(0.90), cap_wet);
+            res_slope *= mix(1.0, 0.45, cap_wet);
+        }
+    }
+
+    // Wave 57A: Cliff-to-floor slope-transition scree & moss apron (0.42 < fn.z < 0.85)
+    // Softens sharp 2001 canyon/valley floor-to-cliff creases across bloodgulch, a30, and b30
+    // while keeping snow (3) and glacial ice (5) 100% untouched.
+    if (biome == 0 || biome == 1 || biome == 2 || biome == 6)
+    {
+        float bank_band = smoothstep(0.42, 0.56, fn.z) * (1.0 - smoothstep(0.74, 0.85, fn.z));
+        if (bank_band > 0.001)
+        {
+            float talus_n = 0.50 + 0.50 * terr_val2(p_m * 0.72 + vec2(3.1, -2.7));
+            float scree_w = clamp(bank_band * (0.48 + 0.52 * talus_n) * (0.78 + 0.22 * macro.z), 0.0, 1.0);
+            vec2 scree_slope = vec2(0.0);
+            float scree_ao = 1.0;
+#if defined(HIT_TEXTURES) && defined(PBR_MAT_WORD)
+            uvec2 rm_slots = terr_lut_rock_micro_slots();
+            if (rm_slots.x != 0u)
+            {
+                vec2 uv_sc = p.xy * 3.0;
+                float d_sc = px * 3.0;
+                vec4 rn = textureGrad(hit_textures[rm_slots.x], uv_sc, vec2(d_sc, 0.0), vec2(0.0, d_sc));
+                vec4 ro = textureGrad(hit_textures[rm_slots.y], uv_sc, vec2(d_sc, 0.0), vec2(0.0, d_sc));
+                scree_slope = terr_decode_slope(rn.rgb) * 0.62;
+                scree_ao = clamp(ro.r, 0.55, 1.0);
+            }
+#endif
+            if (biome == 1)
+            {
+                // Desert gravelly sandstone talus scree (Blood Gulch / a50 cliff bases)
+                vec3 scree_col = albedo * vec3(0.84, 0.78, 0.72) * (0.86 + 0.24 * talus_n) * scree_ao * macro.w;
+                res_col = mix(res_col, scree_col, scree_w * 0.55);
+                res_rough = mix(res_rough, 0.88, scree_w * 0.58);
+                res_f0 = mix(res_f0, vec3(0.026), scree_w * 0.50);
+            }
+            else if (biome == 2 || biome == 6)
+            {
+                // Woodland/swamp mossy damp stone & dark cliff-base humus (a30 / c10 / beavercreek)
+                vec3 moss_stone = mix(albedo * vec3(0.76, 0.82, 0.72), vec3(0.048, 0.095, 0.026), 0.38 * talus_n)
+                                * scree_ao * macro.w;
+                res_col = mix(res_col, moss_stone, scree_w * 0.58);
+                res_rough = mix(res_rough, 0.80, scree_w * 0.52);
+                res_f0 = mix(res_f0, vec3(0.024), scree_w * 0.45);
+            }
+            else
+            {
+                // Coastal sandstone pebble & damp stone bank (b30)
+                vec3 coast_scree = albedo * vec3(0.86, 0.82, 0.76) * (0.88 + 0.22 * talus_n) * scree_ao * macro.w;
+                res_col = mix(res_col, coast_scree, scree_w * 0.50);
+                res_rough = mix(res_rough, 0.84, scree_w * 0.50);
+            }
+            res_slope = mix(res_slope, res_slope * 0.55 + scree_slope, scree_w * 0.65);
+        }
+    }
+
     out_diffuse = clamp(mix(albedo, res_col, slope_fade), 0.0, 1.0);
     out_normal = terr_apply_slope(bn, fn, v, res_slope, slope_fade, max_slope);
     out_roughness = mix(0.88, res_rough, slope_fade);
@@ -2245,21 +2341,30 @@ void cliff_pbr_eval(int quality, int profile, vec3 p, vec3 face_n, vec3 base_n, 
 
     vec3 col = base * strata_mul * total_occ * macro.w;
 
+    // Wave 57A: Cliff-base crease & slope-transition detector (smooth normal vs geometric face_n
+    // divergence + transition slope 0.36..0.86) softens razor-sharp 2001 cliff-to-floor seams!
+    float crease_div = smoothstep(0.015, 0.14, 1.0 - clamp(dot(fn, bn), 0.0, 1.0));
+    float skirt_slope = smoothstep(0.36, 0.56, max(fn.z, bn.z)) * (1.0 - smoothstep(0.76, 0.88, fn.z));
+    float seam_apron = clamp(max(skirt_slope * 0.85, crease_div * smoothstep(0.10, 0.55, bn.z) * 0.90)
+                           * (0.65 + 0.35 * macro.z), 0.0, 1.0);
+
     if (profile == 0)
     {
         // COASTAL_SANDSTONE (b30, deathisland cliffs): warm stratified coastal ochre beds + wet waterline base
         vec3 band_lo = vec3(0.76, 0.70, 0.64);
         vec3 band_hi = vec3(1.18, 1.10, 0.96);
         col *= mix(band_lo, band_hi, strata_comb);
-        float z_above = p.z - water_z;
-        float wet_base = (1.0 - smoothstep(-0.04, 0.72, z_above + 0.08 * macro.x)) * smoothstep(-1.5, -0.05, z_above);
-        col *= mix(vec3(1.0), vec3(0.42, 0.47, 0.52), wet_base);
-        rough = clamp(mix(mix(toksvig_r + 0.10, toksvig_r - 0.12, strata_comb), 0.22, wet_base), 0.18, 0.96);
-        f0 = vec3(mix((0.032 + 0.014 * mica) * mix(0.55, 1.0, total_occ), 0.044, wet_base));
-        f90 = vec3(mix(0.54, 0.86, wet_base));
+        float z_above_m = (p.z - water_z) * TERR_WU_TO_M;
+        float wet_base = (1.0 - smoothstep(-0.04, 0.72, z_above_m + 0.08 * macro.x)) * smoothstep(-1.5, -0.05, z_above_m);
+        vec3 wet_cliff = pow(max(col, vec3(0.001)), vec3(1.35)) * vec3(0.46, 0.50, 0.54);
+        col = mix(col, wet_cliff, wet_base);
+        rough = clamp(mix(mix(toksvig_r + 0.10, toksvig_r - 0.12, strata_comb), 0.18, wet_base), 0.14, 0.96);
+        f0 = vec3(mix((0.032 + 0.014 * mica) * mix(0.55, 1.0, total_occ), 0.042, wet_base));
+        f90 = vec3(mix(0.54, 0.88, wet_base));
         float ledge = smoothstep(0.58, 0.88, fn.z + 0.08 * macro.x) * (1.0 - wet_base);
-        col = mix(col, vec3(0.30, 0.25, 0.17) * macro.w, ledge * 0.30);
-        rough = mix(rough, 0.92, ledge * 0.50);
+        col = mix(col, vec3(0.30, 0.25, 0.17) * macro.w, max(ledge * 0.30, seam_apron * 0.42 * (1.0 - wet_base)));
+        rough = mix(rough, 0.90, max(ledge * 0.50, seam_apron * 0.50 * (1.0 - wet_base)));
+        world_slope *= mix(1.0, 0.72, seam_apron);
     }
     else if (profile == 1)
     {
@@ -2275,25 +2380,30 @@ void cliff_pbr_eval(int quality, int profile, vec3 p, vec3 face_n, vec3 base_n, 
             : mix(iron_mid, buff_hi, (strata_comb - 0.5) * 2.0);
         col *= luma_bal * band_tint;
         col *= mix(vec3(1.0), vec3(0.82, 0.72, 0.64), weather * 0.38);
-        // Dusty desert silt cap on upward canyon shelves (fn.z > 0.58)
+        // Dusty desert silt cap on upward canyon shelves + gravelly sandstone talus scree on floor seams
         float dust_cap = smoothstep(0.58, 0.88, fn.z + 0.09 * macro.x) * clamp(crevice_ao + 0.25, 0.0, 1.0);
+        vec3 talus_col = base * vec3(0.86, 0.76, 0.64) * macro.w * (0.86 + 0.22 * macro.z);
         col = mix(col, vec3(0.31, 0.20, 0.11) * macro.w, dust_cap * 0.42);
+        col = mix(col, talus_col, seam_apron * 0.48);
         // Distinct roughness per rock bed: hard quartz-sandstone (0.60) vs soft dusty siltstone (0.94)
         float bed_r = mix(toksvig_r + 0.12, toksvig_r - 0.14, strata_comb) + 0.12 * bed_crev;
-        rough = clamp(mix(bed_r, 0.94, dust_cap), 0.52, 0.97);
-        f0 = vec3(mix((0.032 + 0.012 * mica) * mix(0.45, 1.0, total_occ), 0.016, dust_cap));
-        f90 = vec3(mix(0.48, 0.26, dust_cap));
+        rough = clamp(mix(bed_r, 0.94, max(dust_cap, seam_apron * 0.68)), 0.52, 0.97);
+        f0 = vec3(mix((0.032 + 0.012 * mica) * mix(0.45, 1.0, total_occ), 0.018, max(dust_cap, seam_apron * 0.55)));
+        f90 = vec3(mix(0.48, 0.28, max(dust_cap, seam_apron * 0.55)));
+        world_slope *= mix(1.0, 0.70, seam_apron);
     }
     else if (profile == 2)
     {
-        // GRANITE_SLATE (a30, beavercreek, timberland, infinity): bold cool alpine granite + mossy ledges
+        // GRANITE_SLATE (a30, beavercreek, timberland, infinity): bold cool alpine granite + mossy ledges & skirts
         vec3 band_tint = mix(vec3(0.76, 0.81, 0.87), vec3(1.14, 1.12, 1.08), strata_comb);
         col *= band_tint;
         float moss_cap = smoothstep(0.58, 0.88, fn.z + 0.10 * macro.x) * smoothstep(0.20, 0.72, macro.z + 0.28 * weather);
-        col = mix(col, vec3(0.062, 0.122, 0.030) * macro.w, moss_cap * 0.68);
-        rough = clamp(mix(toksvig_r - 0.06 * mica, 0.93, moss_cap), 0.40, 0.96);
-        f0 = vec3(mix((0.040 + 0.016 * mica) * mix(0.50, 1.0, total_occ), 0.011, moss_cap));
-        f90 = vec3(mix(0.62, 0.15, moss_cap));
+        float moss_seam = max(moss_cap * 0.68, seam_apron * 0.58);
+        col = mix(col, vec3(0.056, 0.114, 0.028) * macro.w, moss_seam);
+        rough = clamp(mix(toksvig_r - 0.06 * mica, 0.90, max(moss_cap, seam_apron * 0.60)), 0.40, 0.96);
+        f0 = vec3(mix((0.040 + 0.016 * mica) * mix(0.50, 1.0, total_occ), 0.014, max(moss_cap, seam_apron * 0.55)));
+        f90 = vec3(mix(0.62, 0.18, max(moss_cap, seam_apron * 0.55)));
+        world_slope *= mix(1.0, 0.74, seam_apron);
     }
     else if (profile == 3)
     {

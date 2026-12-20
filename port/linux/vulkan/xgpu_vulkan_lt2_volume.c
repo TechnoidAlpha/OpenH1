@@ -1711,23 +1711,38 @@ static void volume_biome_profile_get(uint32_t biome, float day_factor, int dense
 		out->aerial_lift = 0.30f;
 	}
 
+	/* Nighttime snow canyons (e.g. c40 Two Betrayals): smoothly relax floor-hugging stratification
+	 * so deep dark snow chasms stay crisp without over-weighting occluded floor slices; b40 daytime
+	 * snow (day_factor ~ 1.0, night < 0.15) stays 100% untouched. */
+	if (biome == XGPU_SCENERY_ROCK_SNOW && night > 0.15f)
+	{
+		float nw = fog_sim_clampf((night - 0.15f) / 0.65f, 0.0f, 1.0f);
+
+		out->strat_ground *= (1.0f - 0.45f * nw);
+		out->aerial_lift *= (1.0f - 0.40f * nw);
+	}
+
 	/* Forest biome with dense authored BSP fog/planar swamp mist (e.g. c10):
-	 * deepen height-stratified ground mist & forward canopy shaft anisotropy. */
+	 * daytime dense forests deepen height-stratified ground mist & forward canopy shaft anisotropy;
+	 * dark overcast night swamps (c10, day_factor = 0) smoothly preserve Bungie's cool blue-violet
+	 * mist chromaticity (instead of emerald-green shift) and avoid 2.15x dark floor over-weighting. */
 	if (biome == XGPU_SCENERY_ROCK_FOREST && dense_fog)
 	{
-		out->grid_g = 0.27f;
-		out->mie_g = 0.78f;
-		out->rayleigh_tint[0] = 0.86f;
-		out->rayleigh_tint[1] = 1.02f;
-		out->rayleigh_tint[2] = 1.06f;
-		out->mie_tint[0] = 0.96f;
-		out->mie_tint[1] = 1.04f;
-		out->mie_tint[2] = 0.96f;
+		float nw = fog_sim_clampf((night - 0.15f) / 0.65f, 0.0f, 1.0f);
+
+		out->grid_g = 0.27f * (1.0f - nw) + 0.20f * nw;
+		out->mie_g = 0.78f * (1.0f - nw) + 0.68f * nw;
+		out->rayleigh_tint[0] = 0.86f * (1.0f - nw) + 0.98f * nw;
+		out->rayleigh_tint[1] = 1.02f * (1.0f - nw) + 0.97f * nw;
+		out->rayleigh_tint[2] = 1.06f * (1.0f - nw) + 1.05f * nw;
+		out->mie_tint[0] = 0.96f * (1.0f - nw) + 0.98f * nw;
+		out->mie_tint[1] = 1.04f * (1.0f - nw) + 0.98f * nw;
+		out->mie_tint[2] = 0.96f * (1.0f - nw) + 1.04f * nw;
 		out->shaft_gain = 0.34f;
 		out->cone_min = 0.22f;
-		out->strat_ground = 1.15f;
+		out->strat_ground = 1.15f * (1.0f - nw) + 0.45f * nw;
 		out->strat_scale_h = 10.0f;
-		out->aerial_lift = 0.34f;
+		out->aerial_lift = 0.34f * (1.0f - nw) + 0.18f * nw;
 	}
 
 	/* Desert/canyon biome on dark starlit night skies (e.g. a50): transition smoothly from warm
@@ -1890,6 +1905,17 @@ int xgpu_vulkan_lt2_pt_volume_draw(struct xgpu_vulkan_lt2_frame *frame, int has_
 		{
 			indoor_only = 1;
 			own.planar_col[3] = 1.0f;
+		}
+		/* Sunless dense outdoor planar mist (e.g. c10 swamp fog): lt2_pt_volume.comp weights the
+		 * diffuse sky hemisphere by 0.45 * sky_vis assuming a narrow sun carries the remaining 0.55.
+		 * With no narrow sun (suns=0), open sky loses 55% and canopy-shaded mist loses 90% of Halo's
+		 * authored planar mist radiance; compensate cleanly (planar_albedo stays scale-invariant for
+		 * local lamps since max_ch(pln_col) >> open_lum on c10). */
+		if (!indoor_only && !has_sun && dense_fog)
+		{
+			own.planar_col[0] *= 1.85f;
+			own.planar_col[1] *= 1.85f;
+			own.planar_col[2] *= 1.85f;
 		}
 		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_FOG_SIM, volume.fog_sim[volume.fog_sim_parity]);
 	}

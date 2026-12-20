@@ -10,9 +10,10 @@
 // XGPU_TERRAIN_CLUTTER_MAX_INSTANCES (65536) so lt2_clutter_cull.comp & lt2_clutter_draw.vert work with zero
 // sorting, zero CPU readback, zero staging uploads, and ZERO RT TLAS bloat.
 //
-// Wave 56B 3-LOD Concentric Grass Blade Carpet (push_constant pc.phase):
+// Wave 57A View-Weighted 4-Tier Grass Blade Carpet (push_constant pc.phase):
 //   0: Clear all 65,536 instance slots (proto_flags = 0xFFu, pos = 1e9) and zero 16 atomic counters
-//   1: LOD0 Near Fine Blade Carpet (d <= 11.60 wu, STEP = 0.10 wu, ALL cells, protos 0, 1, 4, 5)
+//   7: Ultra-Near Micro-Ring (d <= 4.25 wu, MICRO_STEP = 0.06 wu = 18.3 cm, protos 0, 1, tier 2)
+//   1: LOD0 Near Fine Blade Carpet (d <= 11.60 wu, STEP = 0.10 wu, view-weighted, protos 0, 1, 4, 5)
 //   2: Near Hero Stone/Cobble/Wrack Disk (d <= 9.50 wu, stone_step)
 //   6: LOD1 Mid Seamless Blade Carpet (3.20 <= d <= 24.90 wu, 2x2 checkerboard 0.283 wu, proto 2)
 //   4: Mid/Far Coarse Stone/Rock Ring (9.50 < d <= 17.50 wu, checkerboard)
@@ -27,12 +28,16 @@ const uint BIOME_FOREST   = 2u;
 const uint BIOME_SNOW     = 3u;
 const uint BIOME_VOLCANIC = 4u;
 
-const uint TIER_COARSE_GRASS = 0u;
-const uint TIER_FINE_GRASS   = 1u;
-const uint TIER_FINE_STONE   = 2u;
-const uint TIER_COARSE_SCREE = 3u;
+const uint TIER_COARSE_GRASS     = 0u;
+const uint TIER_FINE_GRASS       = 1u;
+const uint TIER_ULTRA_NEAR_GRASS = 2u;
+const uint TIER_FINE_STONE       = 2u;
+const uint TIER_COARSE_SCREE     = 3u;
 
 const uint  MAX_CLUTTER_INSTS    = 65536u;
+const float MICRO_STEP           = 0.06;
+const float MICRO_SCATTER_MARGIN = 1.25;
+const float R_MICRO_SCATTER      = 4.25;
 const float GRASS_STEP           = 0.10;
 const float SCATTER_MARGIN       = 2.40;
 const float R_NEAR_HERO          = 11.60;
@@ -53,6 +58,8 @@ const float TWO_PI               = 6.28318530718;
 float clutter_near_grass_r_zero(uint tier, uint lod_q)
 {
     float u = (float(lod_q) + 0.5) * (1.0 / 64.0);
+    if (tier == 2u)
+        return mix(2.20, 3.00, pow(u, 1.10));
     if (tier == 0u)
         return mix(6.60, 9.20, pow(u, 1.15));
     return mix(5.20, 7.80, pow(u, 1.10));
@@ -216,6 +223,7 @@ struct GroundHit
     vec3 fn;
     uint mat;
     uint is_grass_name;
+    float shade_canopy;
 };
 
 bool query_ground(float px, float py, out GroundHit hit)
@@ -270,6 +278,7 @@ bool query_ground(float px, float py, out GroundHit hit)
             hit.fn = v3.xyz;
             hit.mat = mat_flags & 0xFFFFu;
             hit.is_grass_name = (mat_flags >> 16u) & 1u;
+            hit.shade_canopy = float((mat_flags >> 24u) & 0xFFu) * (1.0 / 255.0);
             return true;
         }
         if (!found || z > best_z)
@@ -282,6 +291,7 @@ bool query_ground(float px, float py, out GroundHit hit)
             hit.fn = v3.xyz;
             hit.mat = mat_flags & 0xFFFFu;
             hit.is_grass_name = (mat_flags >> 16u) & 1u;
+            hit.shade_canopy = float((mat_flags >> 24u) & 0xFFu) * (1.0 / 255.0);
         }
     }
     return found;
@@ -557,39 +567,80 @@ void emit_instance(vec3 pos, vec3 surf_n, float yaw, float scale, uint packed_ti
 void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
 {
     uint biome = ubo.meta.x;
-    uint jh = terrain_hash_2i(gx, gy, 3101u);
+    bool is_micro = (ring_mode == 3u);
+    uint jh = terrain_hash_2i(gx, gy, is_micro ? 3109u : 3101u);
     uint lod_q = (terrain_hash_u32(jh ^ 0x517cc1b7u) >> 26u) & 63u;
     uint lod_q_mid = (terrain_hash_u32(jh ^ 0x7f4a7c15u) >> 26u) & 63u;
     uint lod_q_macro = (terrain_hash_u32(jh ^ 0xa54ff53au) >> 26u) & 63u;
     float jx = float(jh & 0xFFFFu) * (1.0 / 65535.0);
     float jy = float(jh >> 16u) * (1.0 / 65535.0);
-    float px = (float(gx) + 0.08 + 0.84 * jx) * GRASS_STEP;
-    float py = (float(gy) + 0.08 + 0.84 * jy) * GRASS_STEP;
+    float cell_step = is_micro ? MICRO_STEP : GRASS_STEP;
+    float px = (float(gx) + 0.08 + 0.84 * jx) * cell_step;
+    float py = (float(gy) + 0.08 + 0.84 * jy) * cell_step;
     float dx = px - ubo.eye_step.x;
     float dy = py - ubo.eye_step.y;
     float d2 = dx * dx + dy * dy;
-    uint tier = is_coarse ? TIER_COARSE_GRASS : TIER_FINE_GRASS;
+
+    bool has_cam_fwd = (ubo.proto_slice[3].z != 0u);
+    vec2 cam_fwd = vec2(uintBitsToFloat(ubo.proto_slice[1].z), uintBitsToFloat(ubo.proto_slice[1].w));
+    vec2 live_eye = has_cam_fwd
+        ? vec2(uintBitsToFloat(ubo.proto_slice[2].z), uintBitsToFloat(ubo.proto_slice[2].w))
+        : ubo.eye_step.xy;
+    vec2 to_live = vec2(px - live_eye.x, py - live_eye.y);
+    float d2_live = dot(to_live, to_live);
+
+    uint tier = is_micro ? TIER_ULTRA_NEAR_GRASS : (is_coarse ? TIER_COARSE_GRASS : TIER_FINE_GRASS);
     float r_outer_scatter = (ubo.grid_origin.w > 1.0) ? ubo.grid_origin.w : R_OUTER_SCATTER;
     float r_outer_zero = max(r_outer_scatter - SCATTER_MARGIN, 18.00);
     float r_mid_zero = (r_outer_zero > 44.0) ? 22.50 : 19.50;
 
-    if (ring_mode == 0u)
+    if (is_micro)
+    {
+        float r_micro_scatter = clutter_near_grass_r_zero(TIER_ULTRA_NEAR_GRASS, lod_q) + MICRO_SCATTER_MARGIN;
+        if (!has_cam_fwd)
+            r_micro_scatter = min(r_micro_scatter, 3.20);
+        if (d2_live > r_micro_scatter * r_micro_scatter || d2_live > R_MICRO_SCATTER * R_MICRO_SCATTER)
+            return;
+        // 360-deg safety inner halo (0..2.20 wu = 6.7m) + 203-deg forward+peripheral cone beyond 2.20 wu
+        if (has_cam_fwd && d2_live > 2.20 * 2.20)
+        {
+            if (dot(to_live, cam_fwd) < -0.20 * sqrt(d2_live))
+                return;
+        }
+    }
+    else if (ring_mode == 0u)
     {
         float r_near_scatter = clutter_near_grass_r_zero(tier, lod_q) + SCATTER_MARGIN;
         if (d2 > r_near_scatter * r_near_scatter || d2 > R_NEAR_HERO * R_NEAR_HERO)
             return;
+        // 360-deg safety inner halo (0..3.60 wu = 11.0m) + 221-deg forward+side cone beyond 3.60 wu
+        if (has_cam_fwd && d2_live > 3.60 * 3.60)
+        {
+            if (dot(to_live, cam_fwd) < -0.35 * sqrt(d2_live))
+                return;
+        }
     }
     else if (ring_mode == 1u)
     {
         float r_mid_scatter = clutter_mid_grass_r_zero(lod_q_mid, r_mid_zero) + SCATTER_MARGIN;
         if (d2 < R_LOD1_IN_SCATTER * R_LOD1_IN_SCATTER || d2 > r_mid_scatter * r_mid_scatter)
             return;
+        if (has_cam_fwd && d2_live > 3.60 * 3.60)
+        {
+            if (dot(to_live, cam_fwd) < -0.35 * sqrt(d2_live))
+                return;
+        }
     }
     else
     {
         float r_macro_scatter = clutter_macro_r_zero(lod_q_macro, r_outer_zero) + SCATTER_MARGIN;
         if (d2 < R_MACRO_IN_SCATTER * R_MACRO_IN_SCATTER || d2 > r_macro_scatter * r_macro_scatter)
             return;
+        if (has_cam_fwd && d2_live > 3.60 * 3.60)
+        {
+            if (dot(to_live, cam_fwd) < -0.35 * sqrt(d2_live))
+                return;
+        }
     }
 
     GroundHit gt;
@@ -767,18 +818,39 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
         straw_w = clamp(0.05 * (1.0 - vigor) + 0.08 * border_dry, 0.0, 0.14);
     }
 
-    // Wave 56B: proto 2 = LOD1 Mid Carpet, proto 3 = LOD2 Far Macro; LOD0 uses {0, 1, 4, 5}.
+    // Wave 57A: proto 2 = LOD1 Mid Carpet, proto 3 = LOD2 Far Macro;
+    // Phase 7 Ultra-Near micro-ring emits fine grass {0, 1} only (never duplicates ferns at 0.06 wu);
+    // Phase 1 LOD0 uses {0, 1, 4, 5} with ecological shade-gated FOREST ferns!
     uint proto_id;
-    if (biome == BIOME_FOREST)
+    float fern_scale_mul = 1.0;
+    if (is_micro)
     {
-        float bog_w = 1.0 - smoothstep(0.05, 0.13, soil_lin.g);
-        float fern_env = smoothstep(0.44, 0.82, macro_clump) * 0.40 + rock_collar * 0.52 + bog_w * 0.28;
-        if ((fern_env > 0.32 && r_type < fern_env * 0.24) || (rock_collar > 0.24 && (cell_h & 7u) == 0u))
+        proto_id = cell_h & 1u;
+    }
+    else if (biome == BIOME_FOREST)
+    {
+        float bog_w = 1.0 - smoothstep(0.045, 0.115, soil_lin.g);
+        float fern_patch = smoothstep(0.56, 0.86,
+            0.65 * (0.5 + 0.5 * terrain_noise2(plx * 0.24 + 3.7, ply * 0.24 - 2.1, 821u)) +
+            0.35 * macro_clump);
+        float understory_shade = clamp(gt.shade_canopy * 0.88 + rock_collar * 0.85 + bog_w * 0.55, 0.0, 1.0);
+        float shade_fern = smoothstep(0.24, 0.72, understory_shade) * (0.35 + 0.65 * fern_patch);
+        float open_pocket = smoothstep(0.76, 0.94, fern_patch) * 0.18;
+        float fern_prob = clamp(shade_fern * 0.30 + open_pocket * 0.16, 0.0, 0.34);
+
+        if (r_type < fern_prob || (rock_collar > 0.28 && (cell_h & 7u) == 0u))
+        {
             proto_id = 4u;
-        else if ((grass_mask > 0.40 || bog_w > 0.35) && macro_clump > 0.52 && r_type < 0.08)
+            fern_scale_mul = mix(0.78, 1.18, clamp(understory_shade * 0.70 + r_sz * 0.45, 0.0, 1.0));
+        }
+        else if ((grass_mask > 0.42 || bog_w > 0.35) && macro_clump > 0.56 && r_type < fern_prob + 0.06)
+        {
             proto_id = 5u;
+        }
         else
+        {
             proto_id = cell_h & 1u;
+        }
     }
     else if (biome == BIOME_DESERT)
     {
@@ -798,15 +870,15 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
     float edge_f = 0.68 + 0.32 * smoothstep(0.08, 0.34, grass_mask);
     float clump_h = 0.80 + 0.44 * (0.55 * macro_clump + 0.45 * clump);
     float dry_scale = 1.0 - (biome == BIOME_DESERT ? 0.08 : 0.05) * straw_w;
-    float base_scale = is_coarse ? (1.04 + 0.26 * r_sz) : (0.92 + 0.24 * r_sz);
+    float base_scale = is_micro ? (0.86 + 0.22 * r_sz) : (is_coarse ? (1.04 + 0.26 * r_sz) : (0.92 + 0.24 * r_sz));
     float slope_cov = 1.0 / clamp(gt.fn.z, 0.78, 1.0);
-    float scale = base_scale * edge_f * clump_h * dry_scale * slope_cov;
+    float scale = base_scale * edge_f * clump_h * dry_scale * slope_cov * fern_scale_mul;
     uint tint = compute_grass_tint(soil_lin, biome, proto_id, straw_w, r_pal, r_luma);
 
     emit_instance(vec3(px, py, gt.z), gt.fn, yaw, scale, tint, proto_id, tier, lod_q, soil_pk);
 
-    // Steep grassy hillside slope-projection companion clump (d < 5.5 wu, slope > ~36 deg / gt.fn.z < 0.80)
-    if (grass_mask > 0.14 && gt.fn.z < 0.80 && d2 < 5.50 * 5.50)
+    // Steep grassy hillside slope-projection companion clump (Phase 1 LOD0 only; Phase 7 is already 0.06 wu dense)
+    if (!is_micro && grass_mask > 0.14 && gt.fn.z < 0.80 && d2 < 5.50 * 5.50)
     {
         float gxy_len = length(gt.fn.xy);
         if (gxy_len > 1.0e-4)
@@ -1149,7 +1221,14 @@ void main()
     if (ix >= count_x || iy >= count_y)
         return;
 
-    if (pc.phase == 1u)
+    if (pc.phase == 7u)
+    {
+        // Phase 7: Wave 57A View-Weighted Ultra-Near Micro-Ring (MICRO_STEP = 0.06 wu = 18.3 cm, tier 2)
+        int gx = pc.gx0 + int(ix);
+        int gy = pc.gy0 + int(iy);
+        eval_grass_cell(gx, gy, false, 3u);
+    }
+    else if (pc.phase == 1u)
     {
         // Phase 1: LOD0 Near Fine Blade Carpet (d <= 11.60 wu, STEP = 0.10 wu, ALL cells)
         int gx = pc.gx0 + int(ix);

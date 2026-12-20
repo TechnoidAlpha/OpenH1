@@ -234,10 +234,10 @@ void main()
                     : (is_forest_fern ? 0.22 : mix(0.30, 0.48, dist_far)));
             albedo = mix(albedo, turf_target, soil_w * (1.0 - 0.30 * dry_total));
 
-            // Ground blade roots into dark shadowed humus matching terrain_pbr.glsl's darkened turf bed
+            // Ground blade roots into deep shadowed chlorophyll humus matching terrain_pbr.glsl's turf bed
             float root_ground = 1.0 - smoothstep(0.0, 0.36, h);
-            vec3 dark_humus = soil_lin * vec3(0.34, 0.42, 0.28);
-            albedo = mix(albedo, dark_humus, root_ground * (is_macro_tuft ? 0.62 : 0.48));
+            vec3 dark_humus = mix(soil_lin * vec3(0.30, 0.44, 0.22), bio_body * 0.38, 0.55);
+            albedo = mix(albedo, dark_humus, root_ground * (is_macro_tuft ? 0.62 : 0.50));
         }
 
         // Softly cure border / rock-collar blades toward warm sun-cured meadow straw (never chalk-tan)

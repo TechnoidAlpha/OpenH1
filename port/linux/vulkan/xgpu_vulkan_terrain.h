@@ -49,20 +49,27 @@ uint32_t xgpu_vulkan_scenery_get_rocks(struct xgpu_scenery_rock_footprint *out, 
 #define XGPU_TERRAIN_CLUTTER_ANCHOR_HYST   1.60f
 #define XGPU_TERRAIN_CLUTTER_ANCHOR_HYST_Z 5.00f
 
-/* Unified world-locked hierarchical foliage/stone tiers (stored in proto_flags bits 8..9) */
-#define XGPU_TERRAIN_CLUTTER_TIER_COARSE_GRASS 0u
-#define XGPU_TERRAIN_CLUTTER_TIER_FINE_GRASS   1u
-#define XGPU_TERRAIN_CLUTTER_TIER_FINE_STONE   2u
-#define XGPU_TERRAIN_CLUTTER_TIER_COARSE_SCREE 3u
+/* Unified world-locked hierarchical foliage/stone tiers (stored in proto_flags bits 8..9):
+ *   Grass (proto_id < 6):  0 = coarse LOD0/LOD1/LOD2, 1 = fine LOD0, 2 = ultra-near 0.06 wu micro-ring
+ *   Stones (proto_id >= 6): 1 = hero coarse, 2 = fine near, 3 = medium coarse scree */
+#define XGPU_TERRAIN_CLUTTER_TIER_COARSE_GRASS     0u
+#define XGPU_TERRAIN_CLUTTER_TIER_FINE_GRASS       1u
+#define XGPU_TERRAIN_CLUTTER_TIER_ULTRA_NEAR_GRASS 2u
+#define XGPU_TERRAIN_CLUTTER_TIER_FINE_STONE       2u
+#define XGPU_TERRAIN_CLUTTER_TIER_COARSE_SCREE     3u
 
 /* Mathematically pop-free radial distances (world units; 1 wu = 3.048m):
  *   R_SCATTER > R_ZERO + ANCHOR_HYST (1.60) (and GPU_HYST 0.85 + VEL_LEAD 1.20 < SCATTER_MARGIN 2.40)
- *   for every tier -> 0% pop-in guaranteed in all 360 degrees!
- *   Wave 56B 64K Multi-LOD Grass Blade Carpet (raster-only VisBuf, zero RT TLAS bloat):
+ *   for every tier -> 0% pop-free guaranteed!
+ *   Wave 57A View-Weighted 64K 4-Tier Grass Blade Carpet (raster-only VisBuf, zero RT TLAS bloat):
+ *     - Ultra-Near Micro-Ring (protos 0, 1, tier 2): MICRO_STEP = 0.06 wu (18.3 cm), 0..3.0 wu (0..9.1 m)
+ *       with 360-deg safety inner halo (0..2.2 wu) + 203-deg forward cone (funded by trimming behind-camera)
  *     - LOD0 Fine Near Carpet (protos 0, 1, 4, 5): STEP = 0.10 wu (30.5 cm), 0..9.2 wu (0..28 m)
  *     - LOD1 Mid Seamless Carpet (proto 2): 2x2 checkerboard (0.283 wu = 86 cm), 5.6..22.5 wu (17..68.6 m)
  *     - LOD2 Far Macro Meadow Mats (proto 3): 4x4 checkerboard (0.566 wu = 1.72 m), 16.0..48.0 wu (49..146 m)
  *     - Stones/Cobbles/Wrack/Talus (protos 6..11): 0..15.2 wu. */
+#define XGPU_TERRAIN_CLUTTER_MICRO_STEP           0.06f
+#define XGPU_TERRAIN_CLUTTER_R_MICRO_SCATTER      4.25f
 #define XGPU_TERRAIN_CLUTTER_GRASS_STEP           0.10f
 #define XGPU_TERRAIN_CLUTTER_R_NEAR_HERO         11.60f
 #define XGPU_TERRAIN_CLUTTER_R_LOD1_IN_SCATTER    3.20f

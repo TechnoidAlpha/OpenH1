@@ -64,6 +64,8 @@ const float R_MACRO_IN_FULL  = 21.50;
 float clutter_near_grass_r_zero(uint tier, uint lod_q)
 {
     float u = (float(lod_q) + 0.5) * (1.0 / 64.0);
+    if (tier == 2u)
+        return mix(2.20, 3.00, pow(u, 1.10));
     if (tier == 0u)
         return mix(6.60, 9.20, pow(u, 1.15));
     return mix(5.20, 7.80, pow(u, 1.10));
@@ -259,16 +261,20 @@ void main()
     else if (is_grass)
     {
         float r_zero = clutter_near_grass_r_zero(tier, lod_q);
-        float r_full_blades = (tier == 1u)
-            ? max(3.60, r_zero - 1.80)
-            : max(4.60, r_zero - 2.10);
+        float r_full_blades = (tier == 2u)
+            ? max(1.40, r_zero - 0.85)
+            : ((tier == 1u)
+                ? max(3.60, r_zero - 1.80)
+                : max(4.60, r_zero - 2.10));
         uint inst_h = clutter_hash_u32(
             floatBitsToUint(inst_pos.x) * 0x9e3779b1u ^
             floatBitsToUint(inst_pos.y) * 0x85ebca77u ^
             0x517cc1b7u);
         float blade_u = fract(blade_rank + float(inst_h & 0xFFFFu) * (1.0 / 65536.0));
         float r_blade = mix(r_full_blades, r_zero, blade_u);
-        float blade_fade_w = clamp(0.24 * r_blade, 1.50, 2.40);
+        float blade_fade_w = (tier == 2u)
+            ? clamp(0.28 * r_blade, 0.55, 0.90)
+            : clamp(0.24 * r_blade, 1.50, 2.40);
         grow = smoothstep(r_blade, r_blade - blade_fade_w, cam_d);
     }
     else
@@ -314,6 +320,18 @@ void main()
     else if (is_grass)
     {
         float arch_h = is_forest_fern ? 0.96 : (biome == 2u ? 1.00 : (biome == 1u ? 0.92 : 0.96));
+        if (is_forest_fern)
+        {
+            // Organic per-rosette frond pitch & asymmetry so understory ferns never look like identical flat stars
+            uint fh = clutter_hash_u32(
+                floatBitsToUint(inst_pos.x) * 0x9e3779b1u ^
+                floatBitsToUint(inst_pos.y) * 0x85ebca77u ^ 0x3c6ef372u);
+            float f_pitch = 0.84 + 0.34 * (float(fh & 0xFFu) * (1.0 / 255.0));
+            float f_tilt_x = (float((fh >> 8u) & 0xFFu) * (1.0 / 255.0) - 0.5) * 0.24;
+            float f_tilt_y = (float((fh >> 16u) & 0xFFu) * (1.0 / 255.0) - 0.5) * 0.24;
+            lpos.z += (lpos.x * f_tilt_x + lpos.y * f_tilt_y);
+            arch_h *= f_pitch;
+        }
         lpos.z *= arch_h * grow;
         lpos.xy *= mix(0.72, 1.0, grow);
     }

@@ -141,6 +141,8 @@ const float R_MACRO_IN_ZERO       = 16.00;
 float clutter_near_grass_r_zero(uint tier, uint lod_q)
 {
     float u = (float(lod_q) + 0.5) * (1.0 / 64.0);
+    if (tier == 2u)
+        return mix(2.20, 3.00, pow(u, 1.10));
     if (tier == 0u)
         return mix(6.60, 9.20, pow(u, 1.15));
     return mix(5.20, 7.80, pow(u, 1.10));

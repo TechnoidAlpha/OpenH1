@@ -733,3 +733,238 @@ def test_arch_soso_door_classification_and_specular_aa_invariants(tmp_path):
                 ["spirv-val", "--target-env", "vulkan1.2", str(spv_path)],
                 check=True,
             )
+
+
+def test_wave57a_ecological_field_micro_ring_and_humus_coupling(tmp_path):
+    """Verify Wave 57A:
+    1. Load-time BSP ecological shade_canopy field gates FOREST ferns (proto 4) strictly into
+       shaded cliff/boulder pockets instead of wall-to-wall open sunlit a30 meadows.
+    2. View-weighted world-locked 0.06 wu Ultra-Near micro-ring (Phase 7, tier 2) with 360-deg
+       inner safety halo and exact 65,536-instance budget sums across all 5 biomes.
+    3. Shadowed chlorophyll humus ground coupling, cliff-to-floor scree/moss seams, and
+       physical 0..0.45 m capillary wet shorelines with zero [[dont_unroll]]."""
+    vulkan_dir = bake.ROOT.parent.parent / "port" / "linux" / "vulkan"
+    lt_dir = vulkan_dir / "lt"
+
+    terrain_h = (vulkan_dir / "xgpu_vulkan_terrain.h").read_text(encoding="utf-8")
+    terrain_c = (vulkan_dir / "xgpu_vulkan_terrain.c").read_text(encoding="utf-8")
+    scatter_src = (lt_dir / "lt2_clutter_scatter.comp").read_text(encoding="utf-8")
+    cull_src = (lt_dir / "lt2_clutter_cull.comp").read_text(encoding="utf-8")
+    vert_src = (lt_dir / "lt2_clutter_draw.vert").read_text(encoding="utf-8")
+    frag_src = (lt_dir / "lt2_clutter_draw.frag").read_text(encoding="utf-8")
+    terrain_pbr = (lt_dir / "terrain_pbr.glsl").read_text(encoding="utf-8")
+
+    # Zero [[dont_unroll]] in all touched shaders
+    for name, src in [
+        ("lt2_clutter_scatter.comp", scatter_src),
+        ("lt2_clutter_cull.comp", cull_src),
+        ("lt2_clutter_draw.vert", vert_src),
+        ("lt2_clutter_draw.frag", frag_src),
+        ("terrain_pbr.glsl", terrain_pbr),
+    ]:
+        assert "dont_unroll" not in src, f"{name} must never use [[dont_unroll]]"
+
+    # View-weighted world-locked Ultra-Near 0.06 wu Micro-Ring (Phase 7, tier 2) bit-identical across shaders
+    assert "#define XGPU_TERRAIN_CLUTTER_MICRO_STEP           0.06f" in terrain_h
+    assert "#define XGPU_TERRAIN_CLUTTER_TIER_ULTRA_NEAR_GRASS 2u" in terrain_h
+    assert "const float MICRO_STEP           = 0.06;" in scatter_src
+    assert "if (pc.phase == 7u)" in scatter_src
+    for name, src in [
+        ("lt2_clutter_scatter.comp", scatter_src),
+        ("lt2_clutter_cull.comp", cull_src),
+        ("lt2_clutter_draw.vert", vert_src),
+    ]:
+        assert "if (tier == 2u)\n        return mix(2.20, 3.00, pow(u, 1.10));" in src, (
+            f"{name} missing bit-identical tier-2 ultra-near dropout radius"
+        )
+    assert "cam_fwd_xy" in terrain_c
+    assert "shade_canopy" in terrain_c and "gt.shade_canopy" in scatter_src
+
+    # Radiometric shadowed chlorophyll humus ground coupling + cliff-base scree/moss + 0..0.45 m wet shoreline
+    assert "deep_emerald_humus" in terrain_pbr
+    assert "humus_bed_w" in terrain_pbr
+    assert "smoothstep(-0.02, 0.45, z_cap_m)" in terrain_pbr
+    assert "pow(max(res_col, vec3(0.001)), vec3(1.35)) * 0.52" in terrain_pbr
+    assert "crease_div" in terrain_pbr and "seam_apron" in terrain_pbr and "bank_band" in terrain_pbr
+
+    # Standalone C test verifying load-time shade_canopy cliff gating & 65536 budget sums
+    cc = shutil.which("clang") or shutil.which("cc") or shutil.which("gcc")
+    if not cc:
+        pytest.skip("C compiler unavailable")
+
+    harness = tmp_path / "test_wave57a_terrain.c"
+    harness.write_text(
+        r"""
+        #include <assert.h>
+        #include <math.h>
+        #include <stdint.h>
+        #include <stdlib.h>
+        #include <string.h>
+        #include "xgpu_vulkan_terrain.h"
+
+        static void build_test_mesh(struct xgpu_terrain_mesh_output *out, int add_cliffs)
+        {
+            const uint32_t N = 12u;
+            const float step = 1.0f;
+            uint32_t ground_verts = (N + 1u) * (N + 1u);
+            uint32_t ground_tris = N * N * 2u;
+            uint32_t wall_verts = add_cliffs ? 16u : 0u;
+            uint32_t wall_tris = add_cliffs ? 8u : 0u;
+            uint32_t x, y, t = 0u, v;
+
+            memset(out, 0, sizeof(*out));
+            out->vertex_count = ground_verts + wall_verts;
+            out->tri_count = ground_tris + wall_tris;
+            out->opaque_count = out->tri_count;
+            out->ground_tri_count = ground_tris;
+            out->positions = (float *)calloc((size_t)out->vertex_count * 3u, sizeof(float));
+            out->attrs = (struct xgpu_terrain_rt_vertex *)calloc(out->vertex_count, sizeof(*out->attrs));
+            out->indices = (uint32_t *)calloc((size_t)out->tri_count * 3u, sizeof(uint32_t));
+            out->tri_materials = (uint16_t *)calloc(out->tri_count, sizeof(uint16_t));
+            out->tri_is_ground = (uint8_t *)calloc(out->tri_count, 1u);
+
+            for (y = 0u; y <= N; y++)
+            {
+                for (x = 0u; x <= N; x++)
+                {
+                    v = y * (N + 1u) + x;
+                    out->positions[v * 3u + 0u] = (float)x * step - 6.0f;
+                    out->positions[v * 3u + 1u] = (float)y * step - 6.0f;
+                    out->positions[v * 3u + 2u] = 0.0f;
+                    out->attrs[v].uv[0] = (float)x * 0.25f;
+                    out->attrs[v].uv[1] = (float)y * 0.25f;
+                }
+            }
+            for (y = 0u; y < N; y++)
+            {
+                for (x = 0u; x < N; x++)
+                {
+                    uint32_t v00 = y * (N + 1u) + x;
+                    uint32_t v10 = v00 + 1u;
+                    uint32_t v01 = v00 + (N + 1u);
+                    uint32_t v11 = v01 + 1u;
+                    out->indices[t * 3u + 0u] = v00;
+                    out->indices[t * 3u + 1u] = v10;
+                    out->indices[t * 3u + 2u] = v11;
+                    out->tri_materials[t] = 0u;
+                    out->tri_is_ground[t] = 1u;
+                    t++;
+                    out->indices[t * 3u + 0u] = v00;
+                    out->indices[t * 3u + 1u] = v11;
+                    out->indices[t * 3u + 2u] = v01;
+                    out->tri_materials[t] = 0u;
+                    out->tri_is_ground[t] = 1u;
+                    t++;
+                }
+            }
+            if (add_cliffs)
+            {
+                /* 4 steep vertical cliff walls (height 8 wu) enclosing the 4x4 wu pocket */
+                static const float walls[4][4] = {
+                    { -2.2f, -2.2f,  2.2f, -2.2f },
+                    {  2.2f, -2.2f,  2.2f,  2.2f },
+                    {  2.2f,  2.2f, -2.2f,  2.2f },
+                    { -2.2f,  2.2f, -2.2f, -2.2f }
+                };
+                uint32_t w;
+                for (w = 0u; w < 4u; w++)
+                {
+                    uint32_t bv = ground_verts + w * 4u;
+                    out->positions[(bv + 0u) * 3u + 0u] = walls[w][0];
+                    out->positions[(bv + 0u) * 3u + 1u] = walls[w][1];
+                    out->positions[(bv + 0u) * 3u + 2u] = 0.0f;
+                    out->positions[(bv + 1u) * 3u + 0u] = walls[w][2];
+                    out->positions[(bv + 1u) * 3u + 1u] = walls[w][3];
+                    out->positions[(bv + 1u) * 3u + 2u] = 0.0f;
+                    out->positions[(bv + 2u) * 3u + 0u] = walls[w][2];
+                    out->positions[(bv + 2u) * 3u + 1u] = walls[w][3];
+                    out->positions[(bv + 2u) * 3u + 2u] = 8.0f;
+                    out->positions[(bv + 3u) * 3u + 0u] = walls[w][0];
+                    out->positions[(bv + 3u) * 3u + 1u] = walls[w][1];
+                    out->positions[(bv + 3u) * 3u + 2u] = 8.0f;
+
+                    out->indices[t * 3u + 0u] = bv + 0u;
+                    out->indices[t * 3u + 1u] = bv + 1u;
+                    out->indices[t * 3u + 2u] = bv + 2u;
+                    out->tri_materials[t] = 1u;
+                    out->tri_is_ground[t] = 0u;
+                    t++;
+                    out->indices[t * 3u + 0u] = bv + 0u;
+                    out->indices[t * 3u + 1u] = bv + 2u;
+                    out->indices[t * 3u + 2u] = bv + 3u;
+                    out->tri_materials[t] = 1u;
+                    out->tri_is_ground[t] = 0u;
+                    t++;
+                }
+            }
+        }
+
+        int main(void)
+        {
+            const char *mat_names[2] = { "levels/a30/shaders/a30_grass", "levels/a30/shaders/cliff_rock" };
+            struct xgpu_terrain_mesh_output open_bsp, cliff_bsp;
+            struct xgpu_terrain_clutter_instance *insts;
+            uint32_t pf[XGPU_TERRAIN_CLUTTER_PROTO_COUNT], pc[XGPU_TERRAIN_CLUTTER_PROTO_COUNT];
+            float eye[3] = { 0.0f, 0.0f, 0.5f };
+            float fwd[3] = { 1.0f, 0.0f, 0.0f };
+            uint32_t b, p, n_open, n_cliff, open_ferns, cliff_ferns, open_grass, cliff_grass;
+
+            /* 1. Every biome prototype budget must strictly sum to 65536 */
+            for (b = 0u; b < 5u; b++)
+            {
+                uint32_t sum = 0u;
+                xgpu_terrain_compute_proto_budgets(b, 0.65f, pf, pc);
+                for (p = 0u; p < XGPU_TERRAIN_CLUTTER_PROTO_COUNT; p++)
+                    sum += pc[p];
+                assert(sum == XGPU_TERRAIN_CLUTTER_MAX_INSTANCES);
+            }
+
+            insts = (struct xgpu_terrain_clutter_instance *)calloc(
+                XGPU_TERRAIN_CLUTTER_MAX_INSTANCES, sizeof(*insts));
+            assert(insts != NULL);
+
+            /* 2. Open sunlit meadow: ferns must stay sparse (< 3% of grass), NOT wall-to-wall */
+            build_test_mesh(&open_bsp, 0);
+            n_open = xgpu_terrain_standalone_scatter(&open_bsp, mat_names, XGPU_SCENERY_ROCK_FOREST,
+                NULL, 0u, eye, fwd, insts, XGPU_TERRAIN_CLUTTER_MAX_INSTANCES, pf, pc);
+            open_ferns = pc[4];
+            open_grass = pc[0] + pc[1] + pc[4] + pc[5];
+            assert(n_open > 1000u && open_grass > 1000u);
+            assert((double)open_ferns / (double)open_grass < 0.03);
+
+            /* 3. Shaded cliff-enclosed pocket: ferns must cluster strongly (> 3x open meadow density) */
+            build_test_mesh(&cliff_bsp, 1);
+            n_cliff = xgpu_terrain_standalone_scatter(&cliff_bsp, mat_names, XGPU_SCENERY_ROCK_FOREST,
+                NULL, 0u, eye, fwd, insts, XGPU_TERRAIN_CLUTTER_MAX_INSTANCES, pf, pc);
+            cliff_ferns = pc[4];
+            cliff_grass = pc[0] + pc[1] + pc[4] + pc[5];
+            assert(n_cliff > 1000u && cliff_grass > 1000u);
+            assert(cliff_ferns > open_ferns * 3u);
+
+            free(insts);
+            xgpu_terrain_mesh_output_free(&open_bsp);
+            xgpu_terrain_mesh_output_free(&cliff_bsp);
+            return 0;
+        }
+        """,
+        encoding="utf-8",
+    )
+    binary = tmp_path / "test_wave57a_terrain"
+    subprocess.run(
+        [
+            cc,
+            "-std=gnu89",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-DXGPU_TERRAIN_STANDALONE",
+            f"-I{vulkan_dir}",
+            str(vulkan_dir / "xgpu_vulkan_terrain.c"),
+            str(harness),
+            "-lm",
+            "-o",
+            str(binary),
+        ],
+        check=True,
+    )
+    subprocess.run([str(binary)], check=True)

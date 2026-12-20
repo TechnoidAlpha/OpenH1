@@ -3948,13 +3948,13 @@ void xgpu_terrain_compute_proto_budgets(uint32_t biome, float grass_ratio,
 	}
 	else if (biome == XGPU_SCENERY_ROCK_DESERT)
 	{
-		/* Wave 56B: 100% of Blood Gulch's 65,536 slots serve dense 3-LOD Halo CE canyon
-		 * emerald meadow grass strictly on green turf (zero tan pebble blocks, zero bare-dirt scrub). */
+		/* Wave 57A: 100% of Blood Gulch's 65,536 slots serve view-weighted 4-tier Halo CE canyon
+		 * emerald meadow grass (Phase 7 0.06 wu ultra-near + LOD0/LOD1/LOD2) strictly on green turf. */
 		(void)grass_ratio;
-		cap[0] = (MAX_INST * 25u) / 100u; /* LOD0 Near A: ~16,384 */
-		cap[1] = (MAX_INST * 25u) / 100u; /* LOD0 Near B: ~16,384 */
-		cap[2] = (MAX_INST * 26u) / 100u; /* LOD1 Mid Carpet: ~17,039 */
-		cap[3] = (MAX_INST * 21u) / 100u; /* LOD2 Far Macro: ~13,762 */
+		cap[0] = (MAX_INST * 26u) / 100u; /* Ultra-Near + LOD0 Near A: ~17,039 */
+		cap[1] = (MAX_INST * 26u) / 100u; /* Ultra-Near + LOD0 Near B: ~17,039 */
+		cap[2] = (MAX_INST * 25u) / 100u; /* LOD1 Mid Carpet: ~16,384 */
+		cap[3] = (MAX_INST * 20u) / 100u; /* LOD2 Far Macro: ~13,107 */
 		cap[4] = (MAX_INST * 15u) / 1000u;
 		cap[5] = MAX_INST - cap[0] - cap[1] - cap[2] - cap[3] - cap[4];
 		cap[6] = 0u;
@@ -3966,14 +3966,14 @@ void xgpu_terrain_compute_proto_budgets(uint32_t biome, float grass_ratio,
 	}
 	else if (biome == XGPU_SCENERY_ROCK_BEACH)
 	{
-		/* Wave 56B: 64K 3-LOD coastal island emerald carpet (~95-97% grass, ~3-5% cobbles/wrack)
-		 * so LOD0 near, LOD1 mid, and LOD2 far NEVER starve at 0..146 m! */
+		/* Wave 57A: View-weighted 64K 4-tier coastal island emerald carpet (~95-97% grass, ~3-5% cobbles/wrack)
+		 * so ultra-near 0.06 wu, LOD0 near, LOD1 mid, and LOD2 far NEVER starve at 0..146 m! */
 		float g = (grass_ratio >= 0.0f) ? terrain_clampf(grass_ratio, 0.0f, 1.0f) : 0.45f;
 		uint32_t grass_n = (uint32_t)lrintf((float)MAX_INST * terrain_clampf(0.945f + 0.025f * g, 0.945f, 0.970f));
 		uint32_t min_n = MAX_INST - grass_n;
-		uint32_t g_mid = (grass_n * 28u) / 100u;
-		uint32_t g_macro = (grass_n * 23u) / 100u;
-		uint32_t g_tall = (grass_n * 16u) / 1000u;
+		uint32_t g_mid = (grass_n * 26u) / 100u;
+		uint32_t g_macro = (grass_n * 22u) / 100u;
+		uint32_t g_tall = (grass_n * 15u) / 1000u;
 		uint32_t g_main = (grass_n - g_mid - g_macro - g_tall * 2u) / 2u;
 		uint32_t m_q = min_n / 4u;
 
@@ -3992,13 +3992,14 @@ void xgpu_terrain_compute_proto_budgets(uint32_t biome, float grass_ratio,
 	}
 	else /* BIOME_FOREST (a30, c10, beavercreek, timberland, infinity) */
 	{
+		/* Wave 57A: Shade-gated understory ferns (~2.8%) + ultra-near fine highland grass (~46.4% proto 0+1). */
 		float g = (grass_ratio >= 0.0f) ? terrain_clampf(grass_ratio, 0.0f, 1.0f) : 0.72f;
 		uint32_t grass_n = (uint32_t)lrintf((float)MAX_INST * terrain_clampf(0.950f + 0.020f * g, 0.950f, 0.970f));
 		uint32_t stone_n = MAX_INST - grass_n;
-		uint32_t g_mid = (grass_n * 29u) / 100u;
-		uint32_t g_macro = (grass_n * 23u) / 100u;
-		uint32_t g_fern = (grass_n * 45u) / 1000u;
-		uint32_t g_tall = (grass_n * 25u) / 1000u;
+		uint32_t g_mid = (grass_n * 27u) / 100u;
+		uint32_t g_macro = (grass_n * 22u) / 100u;
+		uint32_t g_fern = (grass_n * 28u) / 1000u;
+		uint32_t g_tall = (grass_n * 20u) / 1000u;
 		uint32_t g_main = (grass_n - g_mid - g_macro - g_fern - g_tall) / 2u;
 		uint32_t s_reg = (stone_n * 16u) / 100u;
 		uint32_t s_hvy = (stone_n - s_reg * 4u) / 2u;
@@ -5191,6 +5192,8 @@ struct terrain_ground_tri
 	uint16_t cluster;
 	uint8_t is_grass_name;
 	uint8_t has_overhang;
+	uint8_t shade_canopy; /* 0..255: load-time BSP horizon obstruction + cliff/boulder skirt shade */
+	uint8_t pad_eco;
 };
 
 struct terrain_base_tex_entry
@@ -5297,6 +5300,7 @@ static void terrain_grid_build(struct terrain_grid_state *gs, const struct xgpu_
 {
 	uint32_t t, count = 0u, cell_total, total_refs = 0u, c;
 	float min_x = FLT_MAX, min_y = FLT_MAX, max_x = -FLT_MAX, max_y = -FLT_MAX;
+	float max_ground_z = -FLT_MAX;
 	float cell_sz = XGPU_TERRAIN_CLUTTER_GRID_CELL;
 	uint32_t gw, gh;
 	uint32_t *write_pos = NULL;
@@ -5341,6 +5345,7 @@ static void terrain_grid_build(struct terrain_grid_state *gs, const struct xgpu_
 				if (pts[k][0] > max_x) max_x = pts[k][0];
 				if (pts[k][1] < min_y) min_y = pts[k][1];
 				if (pts[k][1] > max_y) max_y = pts[k][1];
+				if (pts[k][2] > max_ground_z) max_ground_z = pts[k][2];
 			}
 		}
 		count++;
@@ -5432,6 +5437,8 @@ static void terrain_grid_build(struct terrain_grid_state *gs, const struct xgpu_
 					gt->is_grass_name = 0u;
 				}
 				gt->has_overhang = 0u;
+				gt->shade_canopy = 0u;
+				gt->pad_eco = 0u;
 			}
 		}
 		gs->ground_tri_count = wi;
@@ -5509,6 +5516,242 @@ static void terrain_grid_build(struct terrain_grid_state *gs, const struct xgpu_
 			}
 	}
 	free(write_pos);
+
+	/* Wave 57A: Load-Time Ecological & Geometric Field (< 3 ms once per BSP, 0.00 ms per frame).
+	 * Builds a 2D cliff/wall/boulder elevation grid over the ground spatial cells, then evaluates
+	 * 8-direction horizon obstruction + immediate cliff/boulder skirt proximity + steep bank shade
+	 * per ground triangle, packing shade_canopy [0..255] into terrain_ground_tri with zero bloat. */
+	{
+		float *cell_wall_z = (float *)malloc((size_t)cell_total * sizeof(float));
+		uint8_t *cell_steep = (uint8_t *)calloc((size_t)cell_total, 1u);
+
+		if (cell_wall_z && cell_steep)
+		{
+			uint32_t wall_tri_limit = (bsp->opaque_count > 0u && bsp->opaque_count <= bsp->tri_count)
+				? bsp->opaque_count : bsp->tri_count;
+			float inv_cell = 1.0f / cell_sz;
+			int8_t mat_is_sky[4096];
+			uint32_t r;
+
+			memset(mat_is_sky, -1, sizeof(mat_is_sky));
+			for (c = 0u; c < cell_total; c++)
+				cell_wall_z[c] = -FLT_MAX;
+
+			for (t = 0u; t < wall_tri_limit; t++)
+			{
+				uint16_t tm = bsp->tri_materials ? bsp->tri_materials[t] : 0u;
+				uint32_t i0, i1, i2;
+				const float *p0, *p1, *p2;
+				float tx0, tx1, ty0, ty1, tz_min, tz_max;
+				int is_wall = !bsp->tri_is_ground[t];
+
+				if (tm < 4096u)
+				{
+					if (mat_is_sky[tm] < 0)
+						mat_is_sky[tm] = (mat_names && mat_names[tm] &&
+							clutter_shader_has_word(mat_names[tm], "sky")) ? 1 : 0;
+					if (mat_is_sky[tm])
+						continue;
+				}
+				i0 = bsp->indices[t * 3u + 0u];
+				i1 = bsp->indices[t * 3u + 1u];
+				i2 = bsp->indices[t * 3u + 2u];
+				if (i0 >= bsp->vertex_count || i1 >= bsp->vertex_count || i2 >= bsp->vertex_count)
+					continue;
+				p0 = &bsp->positions[i0 * 3u];
+				p1 = &bsp->positions[i1 * 3u];
+				p2 = &bsp->positions[i2 * 3u];
+
+				if (!is_wall)
+				{
+					float e1x = p1[0] - p0[0], e1y = p1[1] - p0[1], e1z = p1[2] - p0[2];
+					float e2x = p2[0] - p0[0], e2y = p2[1] - p0[1], e2z = p2[2] - p0[2];
+					float fx = e1y * e2z - e1z * e2y;
+					float fy = e1z * e2x - e1x * e2z;
+					float fz = e1x * e2y - e1y * e2x;
+					float flen = sqrtf(fx * fx + fy * fy + fz * fz);
+					if (!(flen > 1.0e-8f) || fabsf(fz) >= 0.65f * flen)
+						continue;
+				}
+
+				tx0 = fminf(p0[0], fminf(p1[0], p2[0]));
+				tx1 = fmaxf(p0[0], fmaxf(p1[0], p2[0]));
+				ty0 = fminf(p0[1], fminf(p1[1], p2[1]));
+				ty1 = fmaxf(p0[1], fmaxf(p1[1], p2[1]));
+				tz_min = fminf(p0[2], fminf(p1[2], p2[2]));
+				tz_max = fmaxf(p0[2], fmaxf(p1[2], p2[2]));
+
+				/* Skip giant skybox caps / high ceiling planes unrelated to local cliff occlusion */
+				if (tx1 - tx0 > 48.0f || ty1 - ty0 > 48.0f || tz_min > max_ground_z + 18.0f)
+					continue;
+				if (tx1 < min_x || tx0 > max_x || ty1 < min_y || ty0 > max_y)
+					continue;
+
+				{
+					int32_t cx0 = (int32_t)floorf((tx0 - min_x) * inv_cell);
+					int32_t cx1 = (int32_t)floorf((tx1 - min_x) * inv_cell);
+					int32_t cy0 = (int32_t)floorf((ty0 - min_y) * inv_cell);
+					int32_t cy1 = (int32_t)floorf((ty1 - min_y) * inv_cell);
+
+					if (cx0 < 0) cx0 = 0;
+					if (cy0 < 0) cy0 = 0;
+					if (cx1 >= (int32_t)gw) cx1 = (int32_t)gw - 1;
+					if (cy1 >= (int32_t)gh) cy1 = (int32_t)gh - 1;
+
+					if ((cx1 - cx0) <= 16 && (cy1 - cy0) <= 16)
+					{
+						int32_t cx, cy;
+						for (cy = cy0; cy <= cy1; cy++)
+						{
+							for (cx = cx0; cx <= cx1; cx++)
+							{
+								uint32_t ci = (uint32_t)cy * gw + (uint32_t)cx;
+								if (tz_max > cell_wall_z[ci])
+									cell_wall_z[ci] = tz_max;
+								cell_steep[ci] = 1u;
+							}
+						}
+					}
+					else
+					{
+						float samples[7][2];
+						int si;
+						samples[0][0] = p0[0]; samples[0][1] = p0[1];
+						samples[1][0] = p1[0]; samples[1][1] = p1[1];
+						samples[2][0] = p2[0]; samples[2][1] = p2[1];
+						samples[3][0] = 0.5f * (p0[0] + p1[0]); samples[3][1] = 0.5f * (p0[1] + p1[1]);
+						samples[4][0] = 0.5f * (p1[0] + p2[0]); samples[4][1] = 0.5f * (p1[1] + p2[1]);
+						samples[5][0] = 0.5f * (p2[0] + p0[0]); samples[5][1] = 0.5f * (p2[1] + p0[1]);
+						samples[6][0] = (p0[0] + p1[0] + p2[0]) * (1.0f / 3.0f);
+						samples[6][1] = (p0[1] + p1[1] + p2[1]) * (1.0f / 3.0f);
+						for (si = 0; si < 7; si++)
+						{
+							int32_t sx = (int32_t)floorf((samples[si][0] - min_x) * inv_cell);
+							int32_t sy = (int32_t)floorf((samples[si][1] - min_y) * inv_cell);
+							if (sx >= 0 && sy >= 0 && sx < (int32_t)gw && sy < (int32_t)gh)
+							{
+								uint32_t ci = (uint32_t)sy * gw + (uint32_t)sx;
+								if (tz_max > cell_wall_z[ci])
+									cell_wall_z[ci] = tz_max;
+								cell_steep[ci] = 1u;
+							}
+						}
+					}
+				}
+			}
+
+			/* Stamp grounded boulders/rocks into the ecological shade field as local understory cover */
+			if (rocks && rock_count > 0u)
+			{
+				uint32_t rc = rock_count > XGPU_TERRAIN_MAX_ROCKS ? XGPU_TERRAIN_MAX_ROCKS : rock_count;
+				for (r = 0u; r < rc; r++)
+				{
+					float rad = rocks[r].radius;
+					float r_reach = rad + 0.50f;
+					float z_top = rocks[r].cz + rad * 1.15f;
+					int32_t cx0, cx1, cy0, cy1, cx, cy;
+
+					if (!(rad > 0.10f))
+						continue;
+					cx0 = (int32_t)floorf((rocks[r].cx - r_reach - min_x) * inv_cell);
+					cx1 = (int32_t)floorf((rocks[r].cx + r_reach - min_x) * inv_cell);
+					cy0 = (int32_t)floorf((rocks[r].cy - r_reach - min_y) * inv_cell);
+					cy1 = (int32_t)floorf((rocks[r].cy + r_reach - min_y) * inv_cell);
+					if (cx1 < 0 || cy1 < 0 || cx0 >= (int32_t)gw || cy0 >= (int32_t)gh)
+						continue;
+					if (cx0 < 0) cx0 = 0;
+					if (cy0 < 0) cy0 = 0;
+					if (cx1 >= (int32_t)gw) cx1 = (int32_t)gw - 1;
+					if (cy1 >= (int32_t)gh) cy1 = (int32_t)gh - 1;
+					for (cy = cy0; cy <= cy1; cy++)
+					{
+						for (cx = cx0; cx <= cx1; cx++)
+						{
+							uint32_t ci = (uint32_t)cy * gw + (uint32_t)cx;
+							if (z_top > cell_wall_z[ci])
+								cell_wall_z[ci] = z_top;
+							cell_steep[ci] = 1u;
+						}
+					}
+				}
+			}
+
+			/* Evaluate per-ground-triangle horizon obstruction + cliff-base proximity + bank shade */
+			{
+				static const int8_t dirs[8][2] = {
+					{  1,  0 }, { -1,  0 }, {  0,  1 }, {  0, -1 },
+					{  1,  1 }, { -1,  1 }, {  1, -1 }, { -1, -1 }
+				};
+				static const int8_t steps[3] = { 1, 2, 4 };
+
+				for (t = 0u; t < gs->ground_tri_count; t++)
+				{
+					struct terrain_ground_tri *gt = &gs->ground_tris[t];
+					float mx = 0.5f * (gt->x0 + gt->x1);
+					float my = 0.5f * (gt->y0 + gt->y1);
+					float mz = gt->p0[2] + (gt->dz1 + gt->dz2) * (1.0f / 3.0f);
+					int32_t cx = (int32_t)floorf((mx - min_x) * inv_cell);
+					int32_t cy = (int32_t)floorf((my - min_y) * inv_cell);
+					float occ_sum = 0.0f, cliff_hits = 0.0f, self_bonus = 0.0f;
+					int d;
+
+					if (cx < 0) cx = 0;
+					if (cy < 0) cy = 0;
+					if (cx >= (int32_t)gw) cx = (int32_t)gw - 1;
+					if (cy >= (int32_t)gh) cy = (int32_t)gh - 1;
+
+					{
+						uint32_t ci0 = (uint32_t)cy * gw + (uint32_t)cx;
+						if (cell_steep[ci0] && cell_wall_z[ci0] > mz + 0.35f)
+						{
+							cliff_hits += 1.50f;
+							self_bonus = 0.30f;
+						}
+					}
+
+					for (d = 0; d < 8; d++)
+					{
+						float ray_tan = 0.0f;
+						float diag_m = (dirs[d][0] != 0 && dirs[d][1] != 0) ? 1.41421356f : 1.0f;
+						int si;
+
+						for (si = 0; si < 3; si++)
+						{
+							int32_t st = (int32_t)steps[si];
+							int32_t nx = cx + (int32_t)dirs[d][0] * st;
+							int32_t ny = cy + (int32_t)dirs[d][1] * st;
+							float hz;
+
+							if (nx < 0 || ny < 0 || nx >= (int32_t)gw || ny >= (int32_t)gh)
+								continue;
+							hz = cell_wall_z[(uint32_t)ny * gw + (uint32_t)nx];
+							if (hz > mz + 0.30f)
+							{
+								float d_xy = diag_m * (float)st * cell_sz;
+								float tan_e = (hz - mz) / fmaxf(d_xy, 0.50f);
+								if (tan_e > ray_tan)
+									ray_tan = tan_e;
+								if (st <= 2 && cell_steep[(uint32_t)ny * gw + (uint32_t)nx] && hz > mz + 0.35f)
+									cliff_hits += (st == 1) ? 1.00f : 0.45f;
+							}
+						}
+						occ_sum += terrain_smoothstep(0.22f, 1.05f, ray_tan);
+					}
+
+					{
+						float horizon_occ = occ_sum * 0.125f;
+						float cliff_prox = terrain_smoothstep(0.0f, 2.20f, cliff_hits);
+						float bank_shade = (1.0f - terrain_smoothstep(0.60f, 0.86f, gt->fn[2])) * 0.32f;
+						float shade = terrain_clampf(
+							horizon_occ * 0.72f + cliff_prox * 0.56f + bank_shade + self_bonus, 0.0f, 1.0f);
+						gt->shade_canopy = (uint8_t)lrintf(shade * 255.0f);
+					}
+				}
+			}
+		}
+		free(cell_wall_z);
+		free(cell_steep);
+	}
 
 	/* Detect true multi-layer overhangs (e.g. bridges over terrain) once per BSP so 99.9% of
 	 * single-sheet terrain triangles enable O(1) last-hit cache + instant early exit. */
@@ -6092,15 +6335,23 @@ static int terrain_emit_grass_cell(const struct terrain_grid_state *gs,
 		straw_w = terrain_clampf(0.08f * (1.0f - vigor) + 0.10f * border_dry, 0.0f, 0.18f);
 	}
 
-	/* Wave 56B: proto_id = 2 is RESERVED for LOD1 Mid Carpet and proto_id = 3 for LOD2 Far Macro;
-	 * LOD0 Near-Hero cells distribute across {0, 1} meadow + {4} fern/seed + {5} tall seed. */
+	/* Wave 57A: proto_id = 2 is RESERVED for LOD1 Mid Carpet and proto_id = 3 for LOD2 Far Macro;
+	 * LOD0 Near-Hero cells distribute across {0, 1} meadow + shade-gated {4} fern + {5} tall seed. */
 	if (biome == XGPU_SCENERY_ROCK_FOREST)
 	{
-		float bog_w = 1.0f - terrain_smoothstep(0.05f, 0.13f, soil_lin[1]);
-		float fern_env = terrain_smoothstep(0.42f, 0.80f, macro_clump) * 0.42f + rock_collar * 0.55f + bog_w * 0.30f;
-		if ((fern_env > 0.32f && r_type < fern_env * 0.30f) || (rock_collar > 0.24f && (cell_h & 7u) == 0u))
+		float bog_w = 1.0f - terrain_smoothstep(0.045f, 0.115f, soil_lin[1]);
+		float shade_canopy = (float)gt->shade_canopy * (1.0f / 255.0f);
+		float fern_patch = terrain_smoothstep(0.56f, 0.86f,
+			0.65f * (0.5f + 0.5f * terrain_noise2(plx * 0.24f + 3.7f, ply * 0.24f - 2.1f, 821u)) +
+			0.35f * macro_clump);
+		float understory_shade = terrain_clampf(shade_canopy * 0.88f + rock_collar * 0.85f + bog_w * 0.55f, 0.0f, 1.0f);
+		float shade_fern = terrain_smoothstep(0.24f, 0.72f, understory_shade) * (0.35f + 0.65f * fern_patch);
+		float open_pocket = terrain_smoothstep(0.76f, 0.94f, fern_patch) * 0.18f;
+		float fern_prob = terrain_clampf(shade_fern * 0.30f + open_pocket * 0.16f, 0.0f, 0.34f);
+
+		if (r_type < fern_prob || (rock_collar > 0.28f && (cell_h & 7u) == 0u))
 			proto_id = 4u;
-		else if ((grass_mask > 0.38f || bog_w > 0.35f) && macro_clump > 0.50f && r_type < 0.12f)
+		else if ((grass_mask > 0.42f || bog_w > 0.35f) && macro_clump > 0.56f && r_type < fern_prob + 0.06f)
 			proto_id = 5u;
 		else
 			proto_id = cell_h & 1u;
@@ -6996,13 +7247,18 @@ static struct
 	struct terrain_bsp_cache_entry bsp_cache[TERRAIN_BSP_CACHE_MAX];
 	uint64_t bsp_cache_stamp;
 
-	/* Anchor hysteresis: recompute instance list on tight GPU threshold (0.85 wu) + smooth travel-velocity lead */
+	/* Anchor hysteresis: recompute instance list on tight GPU threshold (0.85 wu), > 30 deg turn,
+	 * + smooth travel-velocity lead, and view-weighted ultra-near micro-ring forward direction. */
 	int anchor_valid;
 	int scatter_dirty;
 	float last_anchor_eye[3];
 	int prev_eye_valid;
 	float prev_eye[3];
 	float vel_lead_xy[2];
+	float cam_fwd_xy[2];
+	int cam_fwd_valid;
+	float last_anchor_fwd[2];
+	int last_anchor_fwd_valid;
 } g_terrain;
 
 static void terrain_ensure_base_tex_init(void)
@@ -7141,6 +7397,7 @@ static void terrain_free_ground_grid(void)
 	g_terrain.prev_eye_valid = 0;
 	g_terrain.vel_lead_xy[0] = 0.0f;
 	g_terrain.vel_lead_xy[1] = 0.0f;
+	g_terrain.last_anchor_fwd_valid = 0;
 	clutter_gpu_mark_grid_dirty();
 }
 
@@ -7200,6 +7457,7 @@ void xgpu_vulkan_terrain_bsp_switch(void)
 	g_terrain.prev_eye_valid = 0;
 	g_terrain.vel_lead_xy[0] = 0.0f;
 	g_terrain.vel_lead_xy[1] = 0.0f;
+	g_terrain.last_anchor_fwd_valid = 0;
 	clutter_gpu_mark_grid_dirty();
 	g_terrain.built = 0;
 	g_terrain.built_with_rocks = 0;
@@ -7291,6 +7549,7 @@ int xgpu_vulkan_terrain_try_restore_bsp(uint32_t bsp_id, uint32_t corners_at, ui
 		memset(e, 0, sizeof(*e));
 		g_terrain.anchor_valid = 0;
 		g_terrain.scatter_dirty = 1;
+		g_terrain.last_anchor_fwd_valid = 0;
 		g_terrain.inst_base_word = 0u;
 		g_terrain.inst_total_count = 0u;
 		clutter_gpu_mark_grid_dirty();
@@ -7311,6 +7570,7 @@ static void terrain_build_ground_grid(const struct xgpu_terrain_mesh_output *bsp
 	g_terrain.prev_eye_valid = 0;
 	g_terrain.vel_lead_xy[0] = 0.0f;
 	g_terrain.vel_lead_xy[1] = 0.0f;
+	g_terrain.last_anchor_fwd_valid = 0;
 	clutter_gpu_mark_grid_dirty();
 }
 
@@ -8804,6 +9064,36 @@ int xgpu_vulkan_terrain_clutter_draw_mode2(const struct xgpu_terrain_clutter_mod
 	eye_use[1] = use_param_eye ? params->cam_eye[1] : live_eye[1];
 	eye_use[2] = use_param_eye ? params->cam_eye[2] : live_eye[2];
 
+	/* Wave 57A: Derive exact live horizontal camera forward vector from Vulkan projection row 3
+	 * (clip.w = dot(world_to_clip[3].xyz, p) + w increases strictly along +cam_fwd).
+	 * Triggers view-weighted re-scatter cleanly when camera rotates > 30 deg (dot < 0.866)
+	 * while the 203..221 deg kept forward cone + 360 deg inner safety halo guarantee 0% pop-in! */
+	{
+		float fx = params->world_to_clip[3][0];
+		float fy = params->world_to_clip[3][1];
+		float flen = sqrtf(fx * fx + fy * fy);
+		if (isfinite(flen) && flen > 1.0e-4f)
+		{
+			g_terrain.cam_fwd_xy[0] = fx / flen;
+			g_terrain.cam_fwd_xy[1] = fy / flen;
+			g_terrain.cam_fwd_valid = 1;
+			if (g_terrain.anchor_valid)
+			{
+				if (!g_terrain.last_anchor_fwd_valid)
+				{
+					g_terrain.scatter_dirty = 1;
+				}
+				else
+				{
+					float fdot = g_terrain.cam_fwd_xy[0] * g_terrain.last_anchor_fwd[0] +
+						g_terrain.cam_fwd_xy[1] * g_terrain.last_anchor_fwd[1];
+					if (fdot < 0.866f)
+						g_terrain.scatter_dirty = 1;
+				}
+			}
+		}
+	}
+
 	/* Self-heal anchor tracking if live render camera moved (e.g. Photo Mode / debug_camera_set / teleport) */
 	if (g_terrain.anchor_valid && isfinite(eye_use[0]) && isfinite(eye_use[1]))
 	{
@@ -9713,7 +10003,8 @@ static int clutter_gpu_upload_static_grid(const struct terrain_grid_state *gs)
 		float *dst = tri_pack + (size_t)i * 20u;
 		uint32_t mat_flags = (uint32_t)gt->mat |
 			((uint32_t)(gt->is_grass_name ? 1u : 0u) << 16u) |
-			((uint32_t)(gt->has_overhang ? 1u : 0u) << 17u);
+			((uint32_t)(gt->has_overhang ? 1u : 0u) << 17u) |
+			((uint32_t)gt->shade_canopy << 24u);
 
 		dst[0]  = gt->p0[0];
 		dst[1]  = gt->p0[1];
@@ -10007,9 +10298,17 @@ int xgpu_vulkan_terrain_gpu_scatter_step(const struct xgpu_terrain_clutter_gpu_s
 		u->proto_slice[p][0] = proto_first[p];
 		u->proto_slice[p][1] = proto_cap[p];
 	}
-	/* Pack optional waterline elevation into unused proto_slice[0].zw (zero UBO growth) */
+	/* Pack optional waterline elevation into unused proto_slice[0].zw, live camera forward XY into
+	 * proto_slice[1].zw, un-leaded live eye XY into proto_slice[2].zw, and cam_fwd_valid into
+	 * proto_slice[3].z (zero UBO size growth: stays 418 * 16 = 6688 bytes). */
 	u->proto_slice[0][2] = gs->has_water_z ? 1u : 0u;
 	u->proto_slice[0][3] = terrain_f32_bits(gs->water_z);
+	u->proto_slice[1][2] = terrain_f32_bits(g_terrain.cam_fwd_valid ? g_terrain.cam_fwd_xy[0] : 0.0f);
+	u->proto_slice[1][3] = terrain_f32_bits(g_terrain.cam_fwd_valid ? g_terrain.cam_fwd_xy[1] : 0.0f);
+	u->proto_slice[2][2] = terrain_f32_bits(params->eye[0]);
+	u->proto_slice[2][3] = terrain_f32_bits(params->eye[1]);
+	u->proto_slice[3][2] = g_terrain.cam_fwd_valid ? 1u : 0u;
+	u->proto_slice[3][3] = 0u;
 	memcpy(u->base_tex_meta, g_clutter_gpu.base_tex_meta, sizeof(u->base_tex_meta));
 
 	if (need_scatter)
@@ -10139,7 +10438,37 @@ int xgpu_vulkan_terrain_gpu_scatter_step(const struct xgpu_terrain_clutter_gpu_s
 			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
 			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 
-		/* Ring 0 — Phase 1: LOD0 Fine Near Blade Carpet (d <= 11.60 wu, STEP = 0.10 wu, ALL cells) */
+		/* Wave 57A — Phase 7: View-Weighted Ultra-Near Micro-Ring (MICRO_STEP = 0.06 wu = 18.3 cm,
+		 * centered on un-leaded live eye, r <= 4.25 wu; 360-deg safety halo 0..2.2 wu + 203-deg forward cone).
+		 * Dispatched FIRST so immediate foreground tufts ALWAYS claim proto 0/1 slots before outer LOD0! */
+		if (has_grass)
+		{
+			const float MICRO_STEP = XGPU_TERRAIN_CLUTTER_MICRO_STEP;
+			const float INV_MICRO_STEP = 1.0f / MICRO_STEP;
+			const float GPU_R_MICRO = g_terrain.cam_fwd_valid ? XGPU_TERRAIN_CLUTTER_R_MICRO_SCATTER : 3.20f;
+			const float live_x = params->eye[0];
+			const float live_y = params->eye[1];
+			int32_t gx0 = (int32_t)floorf((live_x - GPU_R_MICRO) * INV_MICRO_STEP) - 1;
+			int32_t gx1 = (int32_t)floorf((live_x + GPU_R_MICRO) * INV_MICRO_STEP) + 1;
+			int32_t gy0 = (int32_t)floorf((live_y - GPU_R_MICRO) * INV_MICRO_STEP) - 1;
+			int32_t gy1 = (int32_t)floorf((live_y + GPU_R_MICRO) * INV_MICRO_STEP) + 1;
+			uint32_t cx = (uint32_t)(gx1 - gx0 + 1);
+			uint32_t cy = (uint32_t)(gy1 - gy0 + 1);
+
+			pc.phase = 7u;
+			pc.gx0 = gx0;
+			pc.gy0 = gy0;
+			pc.dims = (cx & 0xFFFFu) | ((cy & 0xFFFFu) << 16u);
+			g_clutter_gpu.vkCmdPushConstants(cmd, g_clutter_gpu.pipeline_layout, VK_SHADER_STAGE_COMPUTE_BIT,
+				0, (uint32_t)sizeof(pc), &pc);
+			g_clutter_gpu.vkCmdDispatch(cmd, (cx + 7u) / 8u, (cy + 7u) / 8u, 1u);
+
+			clutter_gpu_barrier(cmd,
+				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+		}
+
+		/* Ring 0 — Phase 1: LOD0 Fine Near Blade Carpet (d <= 11.60 wu, STEP = 0.10 wu, view-weighted) */
 		if (has_grass)
 		{
 			int32_t gx0 = (int32_t)floorf((anchor_x - GPU_R_LOD0_SCATTER) * INV_STEP) - 1;
@@ -10286,6 +10615,16 @@ int xgpu_vulkan_terrain_gpu_scatter_step(const struct xgpu_terrain_clutter_gpu_s
 		g_terrain.last_anchor_eye[1] = params->eye[1];
 		g_terrain.last_anchor_eye[2] = params->eye[2];
 		g_terrain.anchor_valid = 1;
+		if (g_terrain.cam_fwd_valid)
+		{
+			g_terrain.last_anchor_fwd[0] = g_terrain.cam_fwd_xy[0];
+			g_terrain.last_anchor_fwd[1] = g_terrain.cam_fwd_xy[1];
+			g_terrain.last_anchor_fwd_valid = 1;
+		}
+		else
+		{
+			g_terrain.last_anchor_fwd_valid = 0;
+		}
 		g_terrain.scatter_dirty = 0;
 		g_clutter_gpu.last_hit_ssbo_gen = params->hit_ssbo_gen;
 		g_clutter_gpu.ever_scattered = 1;
