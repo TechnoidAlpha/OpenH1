@@ -997,12 +997,12 @@ int main(int argc, char **argv)
 	}
 	CASE("lobby-words")
 	{
-		CHECK_WORDS(limits(game_of(GLASSED, 0, 15, 10)), L"Last squad alive", "Glassed's limits");
-		CHECK_WORDS(limits(game_of(GLASSED, 1, 15, 0)), L"Last player alive", "solos' limits");
+		CHECK_WORDS(limits(game_of(GLASSED, 0, 15, 10)), L"Twos", "Glassed's limits");
+		CHECK_WORDS(limits(game_of(GLASSED, 1, 15, 0)), L"Solos", "solos' limits");
 		CHECK_WORDS(description(game_of(GLASSED, 0, 15, 0)),
-			L"Drop in, find weapons, outrun the fire. The last squad alive wins.", "Glassed's words");
+			L"Find weapons, outrun the fire, be the last squad alive.", "Glassed's words");
 		CHECK_WORDS(description(game_of(GLASSED, 1, 15, 0)),
-			L"Drop in, find weapons, outrun the fire. The last player alive wins.", "solos' words");
+			L"Find weapons, outrun the fire, be the last player alive.", "solos' words");
 		CHECK_WORDS(limits(game_of(DUEL, 0, 3, 0)), L"First to 3 rounds", "Duel's limits");
 		CHECK_WORDS(limits(game_of(DUEL, 0, 1, 0)), L"First to 1 round", "Duel's limits");
 		/* (the others' as they were) */

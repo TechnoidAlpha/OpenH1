@@ -463,9 +463,10 @@ static void lobby_board_limits_text(struct network_game const *game, wchar_t *te
 	case _game_mode_duel:
 		usnprintf(text, size - 1, score == 1 ? L"First to 1 round" : L"First to %ld rounds", score);
 		break;
-	/* (Glassed: no score or time ends it, whatever the gametype has) */
+	/* (Glassed: no score or time ends it, whatever the gametype has; short,
+	after its map's long name) */
 	case _game_mode_glassed:
-		usnprintf(text, size - 1, game->variant_options.glassed_squad == 1 ? L"Last player alive" : L"Last squad alive");
+		usnprintf(text, size - 1, game->variant_options.glassed_squad == 1 ? L"Solos" : L"Twos");
 		minutes = 0;
 		break;
 	default:
@@ -1409,8 +1410,8 @@ static void lobby_gametype_description(struct network_game const *game, wchar_t 
 			L"No shields, no radar, one headshot kills. The most kills wins.";
 	else if (mode == _game_mode_glassed)
 		words = game->variant_options.glassed_squad == 1 ?
-			L"Drop in, find weapons, outrun the fire. The last player alive wins." :
-			L"Drop in, find weapons, outrun the fire. The last squad alive wins.";
+			L"Find weapons, outrun the fire, be the last player alive." :
+			L"Find weapons, outrun the fire, be the last squad alive.";
 	/* (Duel: the rounds to win are on the limits line above, "First to N";
 	with them here too the words outran the panel's two lines) */
 	else if (mode == _game_mode_duel)
