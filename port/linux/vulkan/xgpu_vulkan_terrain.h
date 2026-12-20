@@ -32,7 +32,7 @@ uint32_t xgpu_vulkan_scenery_get_rocks(struct xgpu_scenery_rock_footprint *out, 
 /* Reserved RT mesh and material slots for TLAS-instanced 3D micro-clutter prototypes */
 #define XGPU_TERRAIN_CLUTTER_MESH_BASE     4080u
 #define XGPU_TERRAIN_CLUTTER_PROTO_COUNT   12u
-#define XGPU_TERRAIN_CLUTTER_MAX_INSTANCES 8192u
+#define XGPU_TERRAIN_CLUTTER_MAX_INSTANCES 65536u
 #define XGPU_TERRAIN_CLUTTER_INST_WORDS    16u
 #define XGPU_TERRAIN_CLUTTER_MAX_CHUNKS    16u
 #define XGPU_TERRAIN_CLUTTER_MAT_BASE      4080u
@@ -56,24 +56,27 @@ uint32_t xgpu_vulkan_scenery_get_rocks(struct xgpu_scenery_rock_footprint *out, 
 #define XGPU_TERRAIN_CLUTTER_TIER_COARSE_SCREE 3u
 
 /* Mathematically pop-free radial distances (world units; 1 wu = 3.048m):
- *   R_SCATTER > R_ZERO + ANCHOR_HYST (1.60) for every tier -> 0% pop-in guaranteed!
- *   Camera-centric stratified rings dispatch R_NEAR_HERO first so foreground 0..26m NEVER starves!
- *   Multi-Scale 3D Grass Continuum (Wave 53B):
- *     - Tier 1 Near Hero Grass/Fern Clumps (protos 0, 1, 2, 4, 5): 0..15.5 wu (0..47m)
- *     - Tier 2 Midfield & Far Merged Macro-Tufts (proto 3): smooth pop-free grow-in across
- *       7.0..11.2 wu (scattered from R_MACRO_IN_SCATTER = 5.0 wu < 7.0 - 1.60) out to 38..42 wu (~128m)!
- *     - Stones/Scree/Snow-Ridges/Ice-Shards (protos 6..11): 0..15.2 wu. */
-#define XGPU_TERRAIN_CLUTTER_GRASS_STEP           0.45f
-#define XGPU_TERRAIN_CLUTTER_R_NEAR_HERO          8.50f
-#define XGPU_TERRAIN_CLUTTER_R_MACRO_IN_SCATTER   5.00f
-#define XGPU_TERRAIN_CLUTTER_R_MACRO_IN_ZERO      7.00f
-#define XGPU_TERRAIN_CLUTTER_R_MACRO_IN_FULL     11.20f
-#define XGPU_TERRAIN_CLUTTER_R_OUTER_SCATTER     23.00f
-#define XGPU_TERRAIN_CLUTTER_R_OUTER_ZERO        21.00f
-#define XGPU_TERRAIN_CLUTTER_R_OUTER_FULL        15.00f
-#define XGPU_TERRAIN_CLUTTER_R_INNER_SCATTER     17.50f
-#define XGPU_TERRAIN_CLUTTER_R_INNER_ZERO        15.50f
-#define XGPU_TERRAIN_CLUTTER_R_INNER_FULL         9.50f
+ *   R_SCATTER > R_ZERO + ANCHOR_HYST (1.60) (and GPU_HYST 0.85 + VEL_LEAD 1.20 < SCATTER_MARGIN 2.40)
+ *   for every tier -> 0% pop-in guaranteed in all 360 degrees!
+ *   Wave 56B 64K Multi-LOD Grass Blade Carpet (raster-only VisBuf, zero RT TLAS bloat):
+ *     - LOD0 Fine Near Carpet (protos 0, 1, 4, 5): STEP = 0.10 wu (30.5 cm), 0..9.2 wu (0..28 m)
+ *     - LOD1 Mid Seamless Carpet (proto 2): 2x2 checkerboard (0.283 wu = 86 cm), 5.6..22.5 wu (17..68.6 m)
+ *     - LOD2 Far Macro Meadow Mats (proto 3): 4x4 checkerboard (0.566 wu = 1.72 m), 16.0..48.0 wu (49..146 m)
+ *     - Stones/Cobbles/Wrack/Talus (protos 6..11): 0..15.2 wu. */
+#define XGPU_TERRAIN_CLUTTER_GRASS_STEP           0.10f
+#define XGPU_TERRAIN_CLUTTER_R_NEAR_HERO         11.60f
+#define XGPU_TERRAIN_CLUTTER_R_LOD1_IN_SCATTER    3.20f
+#define XGPU_TERRAIN_CLUTTER_R_LOD1_IN_ZERO       5.60f
+#define XGPU_TERRAIN_CLUTTER_R_LOD1_IN_FULL       8.40f
+#define XGPU_TERRAIN_CLUTTER_R_MACRO_IN_SCATTER  13.00f
+#define XGPU_TERRAIN_CLUTTER_R_MACRO_IN_ZERO     16.00f
+#define XGPU_TERRAIN_CLUTTER_R_MACRO_IN_FULL     21.50f
+#define XGPU_TERRAIN_CLUTTER_R_OUTER_SCATTER     27.00f
+#define XGPU_TERRAIN_CLUTTER_R_OUTER_ZERO        24.60f
+#define XGPU_TERRAIN_CLUTTER_R_OUTER_FULL        18.00f
+#define XGPU_TERRAIN_CLUTTER_R_INNER_SCATTER     24.90f
+#define XGPU_TERRAIN_CLUTTER_R_INNER_ZERO        22.50f
+#define XGPU_TERRAIN_CLUTTER_R_INNER_FULL        15.00f
 #define XGPU_TERRAIN_CLUTTER_R_STONE_SCATTER      9.50f
 #define XGPU_TERRAIN_CLUTTER_R_STONE_ZERO         7.60f
 #define XGPU_TERRAIN_CLUTTER_R_STONE_FULL         5.00f

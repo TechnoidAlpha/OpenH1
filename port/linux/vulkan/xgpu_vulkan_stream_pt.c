@@ -1591,16 +1591,47 @@ static void stream_pt_build_fp_camera(float out[4][4], const float world_cam[4][
 	out[2][3] = t;
 }
 
+/* Defensive viewport invariant for Mode 2 VisBuf / pre-pass capture: every valid
+ * full-screen or split-screen viewport lies within [0, width] x [0, height] of the
+ * pre-pass target. A stale display-scale viewport on a render-scale target (e.g.
+ * 1920x1080 on a 1280x720 target) fails this check and must never feed vkCmdSetViewport
+ * or xgpu_vulkan_lt_drawn(). */
+static int prepass_viewport_within_target(const int32_t viewport[4], uint32_t width, uint32_t height)
+{
+	if (!viewport || width == 0 || height == 0)
+		return 0;
+	return viewport[0] >= 0 && viewport[1] >= 0 && viewport[2] > 0 && viewport[3] > 0 &&
+		(int64_t)viewport[0] + (int64_t)viewport[2] <= (int64_t)width &&
+		(int64_t)viewport[1] + (int64_t)viewport[3] <= (int64_t)height;
+}
+
 void vkstream_pt_primary_flush(const struct xgpu_world_ao_pass *end_pass)
 {
 	struct xgpu_world_ao_pass pass_use;
 	struct xgpu_vulkan_image *depth_img;
 	struct xgpu_vulkan_lt2_primary_params p;
-	int prev_same_viewport, fp_valid, fp_prev_same;
+	int32_t active_viewport[4];
+	int drawn_valid, prev_same_viewport, fp_valid, fp_prev_same;
 	int axis;
 
 	if (vkstream_prepass.primary_drawn || !vkstream_pt_primary_active() || !vkstream_prepass.world_camera_captured)
 		return;
+	drawn_valid = vkstream_prepass.drawn_set &&
+		prepass_viewport_within_target(vkstream_prepass.drawn_viewport, vkstream_prepass.width, vkstream_prepass.height);
+	if (vkstream_prepass.drawn_set && !drawn_valid)
+	{
+		static int warned;
+
+		if (!warned)
+		{
+			warned = 1;
+			host_logf(HOST_LOG_WARN,
+				"vulkan: pt_primary_flush drawn_viewport (%d,%d %dx%d) exceeds prepass target (%ux%u); falling back to pass corners",
+				vkstream_prepass.drawn_viewport[0], vkstream_prepass.drawn_viewport[1],
+				vkstream_prepass.drawn_viewport[2], vkstream_prepass.drawn_viewport[3],
+				vkstream_prepass.width, vkstream_prepass.height);
+		}
+	}
 	if (end_pass)
 	{
 		pass_use = *end_pass;
@@ -1611,7 +1642,7 @@ void vkstream_pt_primary_flush(const struct xgpu_world_ao_pass *end_pass)
 			return;
 		memset(&pass_use, 0, sizeof(pass_use));
 		memcpy(pass_use.camera, vkstream_prepass.begin_camera, sizeof(pass_use.camera));
-		if (vkstream_prepass.drawn_set && vkstream_prepass.drawn_viewport[2] > 0 && vkstream_prepass.drawn_viewport[3] > 0)
+		if (drawn_valid)
 		{
 			pass_use.corners[0] = vkstream_prepass.drawn_viewport[0];
 			pass_use.corners[1] = vkstream_prepass.drawn_viewport[1];
@@ -1625,7 +1656,7 @@ void vkstream_pt_primary_flush(const struct xgpu_world_ao_pass *end_pass)
 			pass_use.corners[2] = (int32_t)vkstream_prepass.width;
 			pass_use.corners[3] = (int32_t)vkstream_prepass.height;
 		}
-		if (vkstream_prepass.drawn_set)
+		if (drawn_valid)
 		{
 			float drawn[4];
 
@@ -1638,6 +1669,17 @@ void vkstream_pt_primary_flush(const struct xgpu_world_ao_pass *end_pass)
 		}
 		xgpu_vulkan_rt_set_camera(pass_use.camera);
 	}
+	if (drawn_valid)
+	{
+		memcpy(active_viewport, vkstream_prepass.drawn_viewport, sizeof(active_viewport));
+	}
+	else
+	{
+		active_viewport[0] = pass_use.corners[0];
+		active_viewport[1] = pass_use.corners[1];
+		active_viewport[2] = pass_use.corners[2] - pass_use.corners[0];
+		active_viewport[3] = pass_use.corners[3] - pass_use.corners[1];
+	}
 
 	depth_img = vkstream_prepass_depth_image();
 	if (end_pass)
@@ -1647,7 +1689,7 @@ void vkstream_pt_primary_flush(const struct xgpu_world_ao_pass *end_pass)
 		return;
 
 	prev_same_viewport = vkstream_prepass.prev_world_camera_valid &&
-		!memcmp(vkstream_prepass.prev_world_viewport, vkstream_prepass.drawn_viewport, sizeof(vkstream_prepass.prev_world_viewport));
+		!memcmp(vkstream_prepass.prev_world_viewport, active_viewport, sizeof(vkstream_prepass.prev_world_viewport));
 	{
 		/* Wave 24A (Window 1: Prepass/VisBuf overlap): in Mode 2 VisBuf, none of the raster/shade
 		 * shaders read the TLAS, light grid, glow summaries, or weather roof. Batch AS scene +
@@ -1674,7 +1716,7 @@ void vkstream_pt_primary_flush(const struct xgpu_world_ao_pass *end_pass)
 	}
 	fp_valid = (xgpu_vulkan_lt2_primary_mode() == 2) && vkstream_prepass.fp_camera_captured && !vkstream_prepass.fp_d3d8_drawn;
 	fp_prev_same = fp_valid && vkstream_prepass.fp_prev_camera_valid &&
-		!memcmp(vkstream_prepass.prev_fp_viewport, vkstream_prepass.drawn_viewport, sizeof(vkstream_prepass.prev_fp_viewport));
+		!memcmp(vkstream_prepass.prev_fp_viewport, active_viewport, sizeof(vkstream_prepass.prev_fp_viewport));
 
 	memset(&p, 0, sizeof(p));
 	p.pass = &pass_use;
@@ -1700,7 +1742,7 @@ void vkstream_pt_primary_flush(const struct xgpu_world_ao_pass *end_pass)
 		p.fp_prev_valid = fp_prev_same;
 	}
 	for (axis = 0; axis < 4; axis++)
-		p.viewport[axis] = (float)vkstream_prepass.drawn_viewport[axis];
+		p.viewport[axis] = (float)active_viewport[axis];
 	memcpy(p.rectangle, pass_use.corners, sizeof(p.rectangle));
 	p.structure_mesh = vkstream_prepass.structure_mesh;
 	p.prev_valid = prev_same_viewport;
@@ -1726,12 +1768,12 @@ void vkstream_pt_primary_flush(const struct xgpu_world_ao_pass *end_pass)
 		}
 	}
 	memcpy(vkstream_prepass.prev_world_to_clip, vkstream_prepass.world_to_clip, sizeof(vkstream_prepass.prev_world_to_clip));
-	memcpy(vkstream_prepass.prev_world_viewport, vkstream_prepass.drawn_viewport, sizeof(vkstream_prepass.prev_world_viewport));
+	memcpy(vkstream_prepass.prev_world_viewport, active_viewport, sizeof(vkstream_prepass.prev_world_viewport));
 	vkstream_prepass.prev_world_camera_valid = 1;
 	if (fp_valid)
 	{
 		memcpy(vkstream_prepass.fp_prev_world_to_clip, vkstream_prepass.fp_world_to_clip, sizeof(vkstream_prepass.fp_prev_world_to_clip));
-		memcpy(vkstream_prepass.prev_fp_viewport, vkstream_prepass.drawn_viewport, sizeof(vkstream_prepass.prev_fp_viewport));
+		memcpy(vkstream_prepass.prev_fp_viewport, active_viewport, sizeof(vkstream_prepass.prev_fp_viewport));
 		vkstream_prepass.fp_prev_camera_valid = 1;
 	}
 	else
@@ -2037,16 +2079,35 @@ void vkstream_world_ao_prepass(void *context, const struct xgpu_stream_world_ao_
 							vkstream_s->dynamic.viewport[3] > 0 &&
 							vkstream_draw_depth_line(vkstream_prepass.world_depth_line))
 						{
-							memcpy(vkstream_prepass.drawn_conversion, vkstream_s->constants[SCREEN_CONVERSION],
-								sizeof(vkstream_prepass.drawn_conversion));
-							memcpy(vkstream_prepass.drawn_scale, vkstream_s->uniforms.viewport_scale,
-								sizeof(vkstream_prepass.drawn_scale));
-							memcpy(vkstream_prepass.drawn_offset, vkstream_s->uniforms.viewport_offset,
-								sizeof(vkstream_prepass.drawn_offset));
-							vkstream_prepass.drawn_screen_offset = vkstream_s->uniforms.screen_offset;
-							memcpy(vkstream_prepass.drawn_viewport, vkstream_s->dynamic.viewport,
-								sizeof(vkstream_prepass.drawn_viewport));
-							vkstream_prepass.drawn_set = 1;
+							if (prepass_viewport_within_target(vkstream_s->dynamic.viewport, target->width, target->height))
+							{
+								memcpy(vkstream_prepass.drawn_conversion, vkstream_s->constants[SCREEN_CONVERSION],
+									sizeof(vkstream_prepass.drawn_conversion));
+								memcpy(vkstream_prepass.drawn_scale, vkstream_s->uniforms.viewport_scale,
+									sizeof(vkstream_prepass.drawn_scale));
+								memcpy(vkstream_prepass.drawn_offset, vkstream_s->uniforms.viewport_offset,
+									sizeof(vkstream_prepass.drawn_offset));
+								vkstream_prepass.drawn_screen_offset = vkstream_s->uniforms.screen_offset;
+								memcpy(vkstream_prepass.drawn_viewport, vkstream_s->dynamic.viewport,
+									sizeof(vkstream_prepass.drawn_viewport));
+								vkstream_prepass.drawn_set = 1;
+							}
+							else
+							{
+								static int warned;
+
+								if (!warned)
+								{
+									warned = 1;
+									host_logf(HOST_LOG_WARN,
+										"vulkan: prepass_begin viewport (%d,%d %dx%d) exceeds target (%ux%u); ignoring stale viewport",
+										vkstream_s->dynamic.viewport[0], vkstream_s->dynamic.viewport[1],
+										vkstream_s->dynamic.viewport[2], vkstream_s->dynamic.viewport[3],
+										target->width, target->height);
+								}
+								vkstream_prepass.drawn_set = 0;
+								memset(vkstream_prepass.drawn_viewport, 0, sizeof(vkstream_prepass.drawn_viewport));
+							}
 							memcpy(vkstream_prepass.world_to_clip, vkstream_s->constants[XGPU_VERTEX_CONSTANT_BIAS - 96],
 								sizeof(vkstream_prepass.world_to_clip));
 							vkstream_prepass.world_depth_range[0] = vkstream_s->dynamic.depth_range[0];
@@ -2163,7 +2224,8 @@ void vkstream_world_ao_prepass(void *context, const struct xgpu_stream_world_ao_
 		pixel with a surface: the cameras as given) */
 		struct xgpu_world_ao_pass lt_pass = record->pass;
 
-		if (vkstream_prepass.drawn_set)
+		if (vkstream_prepass.drawn_set &&
+			prepass_viewport_within_target(vkstream_prepass.drawn_viewport, vkstream_prepass.width, vkstream_prepass.height))
 		{
 			float drawn[4];
 

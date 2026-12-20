@@ -176,149 +176,143 @@ void main()
 
     if (is_grass)
     {
-        // Curved grass blades, coastal dune grass, desert sagebrush scrub & woodland ferns:
-        //   v_uv.x          = root-to-tip height t [0..1]
+        // Wave 56B: Physical Halo 1 Chlorophyll Blade BRDF + Deep Root-to-Tip AO + Backlit SSS.
+        //   v_uv.x          = root-to-tip height tip_t [0..1]
         //   v_uv.y          = per-blade dry straw weight [0..1]
         //   v_color_kind.a  = per-instance border / moisture / boulder-collar dryness [0..1]
         float blade_dry = clamp(v_uv.y, 0.0, 1.0);
         float inst_dry = clamp(v_color_kind.a, 0.0, 1.0);
-        float dist_agg = smoothstep(6.0, 24.0, depth);
-        bool is_desert_scrub = (biome == BIOME_DESERT && proto_id == 2u);
-        bool is_forest_fern  = (biome == BIOME_FOREST && (proto_id == 2u || proto_id == 4u));
+        float dist_agg = smoothstep(6.0, 26.0, depth);
+        float dist_far = smoothstep(14.0, 40.0, depth);
+        bool is_forest_fern = (biome == BIOME_FOREST && proto_id == 4u);
+        bool is_mid_carpet  = (proto_id == 2u);
+        bool is_macro_tuft  = (proto_id == 3u);
+        float tip_curve = smoothstep(0.10, 0.96, h);
+        float dry_total = clamp(max(blade_dry * 0.75, inst_dry * 0.85), 0.0, 0.78);
 
-        // Smoothly cure remaining green blades inside dry borders / boulder collars toward
-        // Bungie-faithful sun-warmed golden canyon straw without double-tinting cured scrub or forest ferns.
-        float extra_dry = (is_forest_fern || is_desert_scrub) ? 0.0 :
-            (max(0.0, inst_dry - blade_dry) * smoothstep(0.06, 0.85, inst_dry));
-        float cure_w = clamp(extra_dry * mix(0.54, 1.0, h), 0.0, 0.88);
-        if (cure_w > 0.001)
+        // Classic Halo 1 deep emerald-forest chlorophyll gradient (root -> rich body -> warm sunlit tip)
+        // modulated cleanly by Bungie's underlying BSP terrain soil_lin so a30, b30, bloodgulch, c10,
+        // deathisland, and timberland each preserve their authentic biome hue while banning dusty sage-grey!
+        vec3 bio_body;
+        vec3 bio_tip;
+        if (biome == BIOME_FOREST)
         {
-            float st_var = clutter_noise3(v_world_pos * 18.0);
-            float st_hue = clutter_noise3(v_world_pos * 42.0 + vec3(7.3, -4.1, 2.9));
-            float st_val = 0.84 + 0.22 * (0.5 + 0.5 * st_var);
-            vec3 straw_col = (vec3(0.36, 0.235, 0.058) + st_hue * vec3(0.032, 0.034, 0.020)) * st_val;
-            straw_col *= mix(0.46, 1.06, h);
-            albedo = mix(albedo, straw_col, cure_w);
+            bio_body = is_forest_fern ? vec3(0.040, 0.165, 0.026) : vec3(0.048, 0.188, 0.030);
+            bio_tip  = is_forest_fern ? vec3(0.095, 0.275, 0.042) : vec3(0.118, 0.305, 0.046);
+        }
+        else if (biome == BIOME_BEACH)
+        {
+            bio_body = vec3(0.062, 0.195, 0.034);
+            bio_tip  = vec3(0.145, 0.310, 0.050);
+        }
+        else /* BIOME_DESERT (Blood Gulch lush canyon emerald turf) */
+        {
+            bio_body = vec3(0.068, 0.182, 0.030);
+            bio_tip  = vec3(0.155, 0.290, 0.044);
         }
 
-        // Wave 53.5B: Bungie Halo CE wild-meadow palette anchoring & seamless turf value lock.
-        // Ground roots deeply into dark recessed thatch (soil_lin * 0.64), and harmonize mid/far
-        // proto 3 meadow mats tightly to underlying soil_lin luminance & earthy olive warmth so
-        // 15-40m hillsides read as one continuous undulating meadow instead of pale polka-dot stars!
-        bool is_macro_tuft = (proto_id == 3u);
-        float dist_far = smoothstep(10.0, 36.0, depth);
-        float dry_total = clamp(max(blade_dry, inst_dry * 0.92), 0.0, 1.0);
-        float tip_curve = smoothstep(0.14, 0.95, h);
+        // Preserve vertex chlorophyll variation while lifting desaturated vertices into rich Halo 1 emerald
+        float v_luma = max(dot(albedo, vec3(0.2126, 0.7152, 0.0722)), 0.015);
+        float var_mul = clamp(v_luma / 0.135, 0.68, 1.32);
+        vec3 emerald_grad = mix(bio_body, bio_tip, tip_curve) * var_mul;
+        albedo = mix(albedo, emerald_grad, 0.62);
 
         if (has_soil)
         {
-            float root_ground = 1.0 - smoothstep(0.0, 0.42, h);
-            float base_blend = is_macro_tuft ? 0.88 : ((biome == BIOME_DESERT) ? 0.84 : 0.74);
-            albedo = mix(albedo, soil_lin * 0.68, root_ground * base_blend);
+            // Modulate biome emerald by Bungie's painted BSP terrain luminance & subtle hue
+            // (darker bog/shade patches stay deeper green; bright sunlit meadows stay vibrant)
+            vec3 soil_chroma = vec3(
+                soil_lin.r * 0.72,
+                max(soil_lin.g * 1.18, soil_lin.r * 0.95),
+                soil_lin.b * 0.65);
+            vec3 turf_target = soil_chroma * mix(vec3(0.70, 0.98, 0.60), vec3(1.16, 1.32, 0.68), tip_curve);
 
-            vec3 turf_target = (biome == BIOME_DESERT)
-                ? (soil_lin * mix(vec3(0.80, 0.88, 0.64), vec3(0.98, 1.01, 0.72), tip_curve))
-                : (soil_lin * mix(vec3(0.78, 0.86, 0.68), vec3(1.00, 1.04, 0.78), tip_curve));
-            if (is_macro_tuft)
-            {
-                float macro_soil_w = (biome == BIOME_DESERT)
-                    ? mix(0.74, 0.90, dist_far)
-                    : mix(0.64, 0.86, dist_far);
-                albedo = mix(albedo, turf_target, macro_soil_w);
-            }
-            else if (!is_desert_scrub && !is_forest_fern)
-            {
-                float near_soil_w = ((biome == BIOME_DESERT)
-                    ? mix(0.56, 0.84, dist_far)
-                    : mix(0.26, 0.62, dist_far)) * (1.0 - 0.30 * dry_total);
-                albedo = mix(albedo, turf_target, near_soil_w);
-            }
+            float soil_w = is_macro_tuft
+                ? mix(0.46, 0.64, dist_far)
+                : (is_mid_carpet
+                    ? mix(0.36, 0.54, dist_far)
+                    : (is_forest_fern ? 0.22 : mix(0.30, 0.48, dist_far)));
+            albedo = mix(albedo, turf_target, soil_w * (1.0 - 0.30 * dry_total));
+
+            // Ground blade roots into dark shadowed humus matching terrain_pbr.glsl's darkened turf bed
+            float root_ground = 1.0 - smoothstep(0.0, 0.36, h);
+            vec3 dark_humus = soil_lin * vec3(0.34, 0.42, 0.28);
+            albedo = mix(albedo, dark_humus, root_ground * (is_macro_tuft ? 0.62 : 0.48));
         }
 
-        // Shadowed thatch root AO rising smoothly to sun-warmed tips (restrained tip lift avoids
-        // double-brightening prototype vertex lum_prof and eliminates pale sage tip blowout!)
-        float root_ao_near = mix(0.50, 1.0, smoothstep(0.0, 0.42, h));
-        float root_ao_far  = mix(0.58, 1.0, smoothstep(0.0, 0.40, h));
+        // Softly cure border / rock-collar blades toward warm sun-cured meadow straw (never chalk-tan)
+        float extra_dry = is_forest_fern ? 0.0 :
+            (max(0.0, inst_dry - blade_dry * 0.5) * smoothstep(0.08, 0.78, inst_dry));
+        float cure_w = clamp(extra_dry * mix(0.42, 0.85, h), 0.0, 0.68);
+        if (cure_w > 0.001)
+        {
+            float st_var = clutter_noise3(v_world_pos * 18.0);
+            float st_val = 0.86 + 0.20 * (0.5 + 0.5 * st_var);
+            vec3 straw_col = vec3(0.30, 0.22, 0.055) * st_val * mix(0.42, 1.12, h);
+            albedo = mix(albedo, straw_col, cure_w);
+        }
+
+        // Deep physical root-to-tip canopy AO (0.18 at dark soil roots -> 1.00 at sunlit tips):
+        // guarantees blades rise organically OUT of the darker shadowed turf bed (zero "stickers"!).
+        float root_ao_near = mix(0.18, 1.00, smoothstep(0.0, 0.52, h));
+        float root_ao_far  = mix(0.30, 1.00, smoothstep(0.0, 0.44, h));
         float root_ao = mix(root_ao_near, root_ao_far, dist_far);
 
-        float tip_lift_near = is_forest_fern
-            ? mix(0.88, 1.06, tip_curve)
-            : mix(
-                mix(0.88, 1.02, tip_curve),
-                mix(0.86, 0.98, tip_curve),
-                dry_total);
-        float tip_lift_far = mix(0.84, 0.98, tip_curve);
-        float tip_lift = mix(tip_lift_near, tip_lift_far, is_macro_tuft ? mix(0.55, 1.0, dist_far) : (0.50 * dist_far)) * root_ao;
-
-        // Earthy Halo CE olive-chlorophyll base -> warm sun-kissed olive-gold tips (low blue prevents chalky glare)
-        vec3 live_tint = is_forest_fern
-            ? mix(vec3(0.84, 0.96, 0.80), vec3(1.02, 1.08, 0.76), tip_curve)
-            : ((biome == BIOME_DESERT)
-                ? mix(vec3(0.86, 0.94, 0.68), vec3(1.00, 1.00, 0.68), tip_curve)
-                : mix(vec3(0.84, 0.92, 0.76), vec3(1.04, 1.02, 0.74), tip_curve));
-        vec3 dry_tint = mix(vec3(0.92, 0.82, 0.64), vec3(1.02, 0.88, 0.64), tip_curve);
-        vec3 sun_tint = mix(mix(live_tint, dry_tint, dry_total), vec3(0.96, 0.98, 0.86), 0.28 * dist_far);
+        float tip_lift = mix(0.92, 1.24, tip_curve * tip_curve) * root_ao;
+        vec3 sun_tint = mix(
+            mix(vec3(0.86, 1.04, 0.78), vec3(1.08, 1.16, 0.72), tip_curve),
+            mix(vec3(0.96, 0.88, 0.64), vec3(1.06, 0.94, 0.64), tip_curve),
+            dry_total * 0.75);
         albedo = albedo * tip_lift * sun_tint;
 
-        // Tight value-lock to Bungie's underlying turf luminance so mid/far proto 3 mats and sunlit
-        // Blood Gulch / coastal blades melt invisibly into the hill beneath them.
-        if (has_soil && !is_desert_scrub)
+        // Generous ceiling anchored to soil_luma so sunlit tips stay genuinely brighter than the
+        // darkened humus bed below while preventing neon over-exposure on bright maps.
+        if (has_soil)
         {
-            float soil_luma = max(dot(soil_lin, vec3(0.2126, 0.7152, 0.0722)), 0.015);
+            float soil_luma = max(dot(soil_lin, vec3(0.2126, 0.7152, 0.0722)), 0.020);
             float alb_luma = dot(albedo, vec3(0.2126, 0.7152, 0.0722));
             float max_luma = is_macro_tuft
-                ? (soil_luma * mix(0.66, 1.04, tip_curve))
-                : ((biome == BIOME_DESERT)
-                    ? (soil_luma * mix(0.74, 1.18, tip_curve))
-                    : (soil_luma * mix(0.78, 1.34, tip_curve)));
+                ? (soil_luma * mix(0.68, 1.28, tip_curve))
+                : (soil_luma * mix(0.76, 1.62, tip_curve));
             if (alb_luma > max_luma && alb_luma > 1.0e-5)
-                albedo *= mix(1.0, max_luma / alb_luma, is_macro_tuft ? 0.88 : ((biome == BIOME_DESERT) ? 0.82 : 0.62));
+                albedo *= mix(1.0, max_luma / alb_luma, is_macro_tuft ? 0.72 : 0.52);
         }
-        albedo = clamp(albedo, vec3(0.012), vec3(0.76));
+        albedo = clamp(albedo, vec3(0.008), vec3(0.68));
 
-        // Physical waxy-matte ribbed cuticle BRDF (Wave 53.5B):
-        //   - Realistic cuticle roughness (~0.62..0.88 near, 0.74..0.92 on proto 3 / far) eliminates
-        //     blinding chalk-white GGX mirror glints on sunlit hills!
-        //   - Modest chlorophyll-warmed f0 (<= 0.025) & olive-gold f90 (never neutral-white mirror sheets!)
-        //   - Height-modulated backlit chlorophyll translucency for warm sunlit Halo meadow glow.
-        float tip_trans = smoothstep(0.18, 0.92, h);
+        // Living waxy-chlorophyll cuticle BRDF (Wave 56B):
+        //   - Healthy living blade roughness (~0.48..0.74 near, 0.62..0.82 far) replaces dusty matte
+        //     cardboard with crisp organic luster while restrained chlorophyll f0/f90 prevents white glare!
+        //   - Rich tip-weighted chlorophyll translucency (foliage_trans in [0.14..0.44]) feeds pt_di_core.glsl's
+        //     RT-shadow-gated backlit subsurface scattering!
+        float tip_trans = smoothstep(0.12, 0.88, h);
         float rib_micro = clutter_noise3(v_world_pos * 28.0) * (1.0 - smoothstep(4.0, 16.0, depth));
-        if (is_desert_scrub)
+        if (is_forest_fern)
         {
-            // Woody-stemmed dry canyon sagebrush / arid scrub: matte fibrous cuticle
-            roughness = clamp(mix(0.88, 0.74, h) + 0.03 * rib_micro + 0.08 * dist_agg, 0.72, 0.94);
-            f0 = vec3(0.017, 0.016, 0.012) * mix(1.0, 0.65, dist_agg);
-            f90 = mix(vec3(0.14, 0.13, 0.08), vec3(0.08, 0.08, 0.05), dist_agg);
-            foliage_trans = mix(0.05, 0.14, tip_trans) * mix(1.0, 0.50, dist_far);
-        }
-        else if (is_forest_fern)
-        {
-            // Broad woodland fern / sedge rosettes: waxy-matte cuticle + emerald backlit translucency
-            roughness = clamp(mix(0.76, 0.62, h) + 0.03 * rib_micro + 0.14 * dist_agg, 0.60, 0.90);
-            f0 = vec3(0.022, 0.025, 0.017) * mix(1.0, 0.62, dist_agg);
-            f90 = mix(vec3(0.20, 0.26, 0.11), vec3(0.12, 0.15, 0.07), dist_agg);
-            foliage_trans = mix(0.12, 0.34, tip_trans) * mix(1.0, 0.60, dist_far);
+            roughness = clamp(mix(0.70, 0.48, h) + 0.03 * rib_micro + 0.14 * dist_agg, 0.46, 0.84);
+            f0 = vec3(0.022, 0.027, 0.017) * mix(1.0, 0.68, dist_agg);
+            f90 = mix(vec3(0.20, 0.28, 0.11), vec3(0.13, 0.17, 0.07), dist_agg);
+            foliage_trans = mix(0.16, 0.42, tip_trans) * mix(1.0, 0.65, dist_far);
         }
         else
         {
-            float green_r = mix(0.84, 0.66, h) + 0.04 * rib_micro;
-            float straw_r = mix(0.90, 0.76, h) + 0.03 * rib_micro;
-            float macro_r_bias = is_macro_tuft ? 0.08 : 0.0;
-            roughness = clamp(mix(green_r, straw_r, dry_total) + macro_r_bias + 0.14 * dist_far, 0.62, 0.92);
+            float green_r = mix(0.74, 0.48, h) + 0.04 * rib_micro;
+            float straw_r = mix(0.84, 0.66, h) + 0.03 * rib_micro;
+            float macro_r_bias = is_macro_tuft ? 0.12 : (is_mid_carpet ? 0.06 : 0.0);
+            roughness = clamp(mix(green_r, straw_r, dry_total) + macro_r_bias + 0.14 * dist_far, 0.46, 0.86);
 
-            float far_spec_t = max(dist_far, is_macro_tuft ? 0.58 : 0.0);
-            float f0_s = mix(mix(0.022, 0.015, dry_total), 0.013, far_spec_t);
-            f0 = vec3(f0_s * 0.96, f0_s * 1.02, f0_s * 0.78);
+            float far_spec_t = max(dist_far, is_macro_tuft ? 0.55 : (is_mid_carpet ? 0.25 : 0.0));
+            float f0_s = mix(mix(0.025, 0.017, dry_total), 0.015, far_spec_t);
+            f0 = vec3(f0_s * 0.90, f0_s * 1.08, f0_s * 0.72);
 
-            vec3 f90_live  = vec3(0.18, 0.22, 0.09);
-            vec3 f90_straw = vec3(0.18, 0.14, 0.06);
-            vec3 f90_far   = vec3(0.11, 0.13, 0.06);
+            vec3 f90_live  = vec3(0.19, 0.27, 0.10);
+            vec3 f90_straw = vec3(0.20, 0.16, 0.07);
+            vec3 f90_far   = vec3(0.12, 0.16, 0.06);
             f90 = mix(mix(f90_live, f90_straw, dry_total), f90_far, far_spec_t);
 
-            float live_tr = mix(0.08, 0.30, tip_trans);
-            float dry_tr  = mix(0.05, 0.16, tip_trans);
-            foliage_trans = mix(live_tr, dry_tr, dry_total) * mix(1.0, 0.52, dist_far) *
-                (is_macro_tuft ? 0.76 : 1.0);
+            float live_tr = mix(0.14, 0.44, tip_trans);
+            float dry_tr  = mix(0.08, 0.24, tip_trans);
+            foliage_trans = mix(live_tr, dry_tr, dry_total) * mix(1.0, 0.60, dist_far) *
+                (is_macro_tuft ? 0.78 : 1.0);
         }
     }
     else if (biome == BIOME_SNOW)

@@ -10422,6 +10422,21 @@ int halo_world_rt_prepass_lightmap_skips(void const *shader, short permutation)
 	return world_rt_material_named(shader_index, permutation, 0) != 0 ? 1 : 0;
 }
 
+static int world_rt_pt_prepass_draw_state_needed(const struct render_target_entry *target)
+{
+#if !defined(HALO_VULKAN) || defined(HALO_VR)
+	(void)target;
+	return 0;
+#else
+	if (!target || target->target.samples > 1 || target->target.layers > 1 ||
+		!pt_fast_path_on() || !device.gl_ready || preparation.active || journal_recording ||
+		journal_playing || xgpu_manifest_recording() || device.immediate_active || sky_planet_active ||
+		!world_rt_material_pass_on() || !compose_lights() || !halo_world_ao_prepass_found())
+		return 0;
+	return 1;
+#endif
+}
+
 int halo_world_ao_prepass_begin(void)
 {
 	struct render_target_entry *target;
@@ -10450,11 +10465,17 @@ int halo_world_ao_prepass_begin(void)
 			memset(&begin_pass.corners, 0, sizeof(begin_pass) - sizeof(begin_pass.camera));
 			pass_ptr = &begin_pass;
 		}
-		if (world_ao.walk && halo_world_rt_pt_skip_d3d8_bsp())
+		if (world_ao.walk && world_rt_pt_prepass_draw_state_needed(target))
 		{
 			struct xgpu_pipeline_key scratch;
 			struct xgpu_dynamic_state dynamic;
 
+			/* Sync target_scale from the 3D back buffer before computing dynamic.viewport:
+			 * bind_targets() may not have run since the previous frame's display-scale pass,
+			 * and halo_world_rt_pt_skip_d3d8_bsp() cannot be queried here because
+			 * xgpu_backend_world_ao_walk(PREPASS_BEGIN) has not set compose.walking yet. */
+			target_scale[0] = target->target.scale[0];
+			target_scale[1] = target->target.scale[1];
 			memset(&scratch, 0, sizeof(scratch));
 			memset(&dynamic, 0, sizeof(dynamic));
 			pipeline_state_describe(TRUE, &scratch, &dynamic);
@@ -10578,6 +10599,31 @@ it) stretched over the window into the screen's back buffer at the
 display's scale (xgpu_stream.h's MOTION _UPSCALE, technique 0: the backend
 scales it as its presentation scales a smaller frame, on Vulkan sharply),
 where the HUD and menus are drawn after it */
+/* Keep the guest's draw-state delta cache synchronized after XGPU_MOTION_UPSCALE:
+ * the Vulkan host updates vkstream_s->dynamic.viewport/scissor to destination's
+ * rectangle. Without syncing guest state here, a frame with no post-upscale draws
+ * (e.g. HUD hidden / debug camera / FSR) would leave guest stream.dynamic at the
+ * render-scale viewport, causing the next frame's xgpu_backend_draw_state() delta
+ * check to skip resending it before PREPASS_BEGIN. */
+static void temporal_sync_dynamic_viewport(const struct render_target_entry *destination, const int32_t rect[4])
+{
+	struct xgpu_pipeline_key scratch;
+	struct xgpu_dynamic_state dynamic;
+
+	if (!destination || !draw_uniforms_serial || rect[2] <= rect[0] || rect[3] <= rect[1])
+		return;
+	target_scale[0] = destination->target.scale[0];
+	target_scale[1] = destination->target.scale[1];
+	memset(&scratch, 0, sizeof(scratch));
+	memset(&dynamic, 0, sizeof(dynamic));
+	pipeline_state_describe(TRUE, &scratch, &dynamic);
+	dynamic.viewport[0] = dynamic.scissor[0] = (long)rect[0];
+	dynamic.viewport[1] = dynamic.scissor[1] = (long)rect[1];
+	dynamic.viewport[2] = dynamic.scissor[2] = (long)(rect[2] - rect[0]);
+	dynamic.viewport[3] = dynamic.scissor[3] = (long)(rect[3] - rect[1]);
+	xgpu_backend_draw_state(&dynamic, &draw_uniforms, draw_uniforms_serial);
+}
+
 void halo_screen_view_end(int drawn, short x0, short y0, short x1, short y1)
 {
 	struct render_target_entry *source, *destination;
@@ -10606,6 +10652,7 @@ void halo_screen_view_end(int drawn, short x0, short y0, short x1, short y1)
 	if (source->target.samples)
 		render_target_resolve(&source->target);
 	xgpu_backend_temporal(source->target.number, destination->target.number, &pass);
+	temporal_sync_dynamic_viewport(destination, pass.destination);
 	destination->target.written = ++render_target_write_serial;
 	destination->last_rendered = device.frame + 1;
 }
@@ -10797,6 +10844,8 @@ static void temporal_upscale(struct render_target_entry *source, short x0, short
 	pass.sharpness = (float)config_real("display.temporal_aa_sharpness");
 	pass.sharpness = pass.sharpness > 0.0f ? (pass.sharpness < 1.0f ? pass.sharpness : 1.0f) : 0.0f;
 	xgpu_backend_temporal(source->target.number, destination->target.number, &pass);
+	if (destination != source)
+		temporal_sync_dynamic_viewport(destination, pass.destination);
 	destination->target.written = ++render_target_write_serial;
 	destination->last_rendered = device.frame + 1;
 	if (destination_depth && destination_depth != depth)

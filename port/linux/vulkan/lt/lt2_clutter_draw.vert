@@ -55,35 +55,32 @@ uint clutter_hash_u32(uint x)
     return x;
 }
 
-const uint BIOME_DESERT      = 1u;
-const float R_MACRO_IN_ZERO  =  9.00;
-const float R_MACRO_IN_FULL  = 14.50;
+const float R_LOD1_IN_ZERO   =  5.60;
+const float R_LOD1_IN_FULL   =  8.40;
+const float R_MACRO_IN_ZERO  = 16.00;
+const float R_MACRO_IN_FULL  = 21.50;
 
 // Exact world-locked stochastic per-clump dropout radii (bit-identical with scatter & cull.comp)
 float clutter_near_grass_r_zero(uint tier, uint lod_q)
 {
     float u = (float(lod_q) + 0.5) * (1.0 / 64.0);
     if (tier == 0u)
-        return mix(13.50, 19.50, pow(u, 1.15));
-    return mix(9.50, 15.00, pow(u, 1.10));
+        return mix(6.60, 9.20, pow(u, 1.15));
+    return mix(5.20, 7.80, pow(u, 1.10));
 }
 
-float clutter_scrub_r_zero(uint tier, uint lod_q, float r_outer_zero)
+float clutter_mid_grass_r_zero(uint lod_q, float r_mid_zero)
 {
     float u = (float(lod_q) + 0.5) * (1.0 / 64.0);
-    if (tier == 0u)
-    {
-        float r_hi = min(r_outer_zero, 34.00);
-        float r_lo = min(14.50, max(10.50, r_hi - 5.00));
-        return mix(r_lo, r_hi, pow(u, 1.45));
-    }
-    return mix(8.00, 15.20, pow(u, 1.15));
+    float r_hi = max(r_mid_zero, 18.00);
+    float r_lo = max(r_hi - 6.00, 12.50);
+    return mix(r_lo, r_hi, pow(u, 1.20));
 }
 
 float clutter_macro_r_zero(uint lod_q, float r_outer_zero)
 {
     float u = (float(lod_q) + 0.5) * (1.0 / 64.0);
-    float r_lo = (r_outer_zero > 43.0) ? 28.00 : min(24.00, max(16.00, r_outer_zero - 5.00));
+    float r_lo = (r_outer_zero > 43.0) ? 30.00 : min(26.00, max(19.00, r_outer_zero - 6.00));
     return mix(r_lo, r_outer_zero, pow(u, 1.25));
 }
 
@@ -216,19 +213,20 @@ void main()
         table.words[inst_at + 8u], table.words[inst_at + 9u],
         table.words[inst_at + 10u], table.words[inst_at + 11u]));
     bool is_grass = (proto_id < 6u);
+    bool is_mid_carpet = (proto_id == 2u);
     bool is_macro_tuft = (proto_id == 3u);
     uint biome = cc.global_meta.z;
     float inst_alpha = is_grass ? 0.0 : blade_rank;
 
-    // World-locked multi-scale continuum (Wave 53B):
-    //   - Tier 1 Near-Hero grass/ferns (protos 0, 1, 2, 4, 5): full natural height 0..10 wu,
-    //     per-blade stochastic thinning across 7.2..15.5 wu (desert scrub proto 2 out to 34 wu).
-    //   - Tier 2 Midfield/Far Macro-Tufts (proto 3): smooth grow-in across 7.0..11.2 wu tucked
-    //     inside the Tier 1 canopy, full silhouettes across 11.2..23 wu, retiring smoothly to 38..42 wu.
+    // World-locked 3-LOD Grass Blade Carpet Continuum (Wave 56B):
+    //   - LOD0 Near Fine Carpet (protos 0, 1, 4, 5): 0..9.2 wu (0..28 m), slender 3-segment blades
+    //   - LOD1 Mid Seamless Carpet (proto 2): smooth 0->1 emerge 5.6..8.4 wu -> retire 16.5..22.5 wu (17..68.6 m)
+    //   - LOD2 Far Macro Turf Mats (proto 3): smooth 0->1 emerge 16.0..21.5 wu -> retire 30.0..48.0 wu (49..146 m)
     vec3 inst_pos = vec3(r0.w, r1.w, r2.w);
     float cam_d = length(inst_pos.xy - cc.cam_eye_time.xy);
     uint lod_q = (proto_flags >> 10u) & 63u;
-    float r_outer_zero = (cc.trail_meta.z != 0u) ? uintBitsToFloat(cc.trail_meta.z) : 21.00;
+    float r_outer_zero = (cc.trail_meta.z != 0u) ? uintBitsToFloat(cc.trail_meta.z) : 24.60;
+    float r_mid_zero = (cc.trail_meta.w != 0u) ? uintBitsToFloat(cc.trail_meta.w) : 22.50;
     float grow;
     if (is_macro_tuft)
     {
@@ -239,27 +237,38 @@ void main()
             floatBitsToUint(inst_pos.y) * 0x85ebca77u ^
             0xa54ff53au);
         float blade_u = fract(blade_rank + float(inst_h & 0xFFFFu) * (1.0 / 65536.0));
-        float r_blade = mix(max(r_zero - 2.40, R_MACRO_IN_FULL), r_zero, blade_u);
-        float fade_w = clamp(0.12 * r_blade, 2.20, 4.80);
+        float r_blade = mix(max(r_zero - 2.60, R_MACRO_IN_FULL), r_zero, blade_u);
+        float fade_w = clamp(0.13 * r_blade, 2.40, 5.20);
+        float grow_out = smoothstep(r_blade, r_blade - fade_w, cam_d);
+        grow = grow_in * grow_out;
+    }
+    else if (is_mid_carpet)
+    {
+        float grow_in = smoothstep(R_LOD1_IN_ZERO, R_LOD1_IN_FULL, cam_d);
+        float r_zero = clutter_mid_grass_r_zero(lod_q, r_mid_zero);
+        uint inst_h = clutter_hash_u32(
+            floatBitsToUint(inst_pos.x) * 0x9e3779b1u ^
+            floatBitsToUint(inst_pos.y) * 0x85ebca77u ^
+            0x7f4a7c15u);
+        float blade_u = fract(blade_rank + float(inst_h & 0xFFFFu) * (1.0 / 65536.0));
+        float r_blade = mix(max(r_zero - 2.20, R_LOD1_IN_FULL), r_zero, blade_u);
+        float fade_w = clamp(0.16 * r_blade, 2.00, 3.60);
         float grow_out = smoothstep(r_blade, r_blade - fade_w, cam_d);
         grow = grow_in * grow_out;
     }
     else if (is_grass)
     {
-        float r_zero = (biome == BIOME_DESERT && proto_id == 2u)
-            ? clutter_scrub_r_zero(tier, lod_q, r_outer_zero)
-            : clutter_near_grass_r_zero(tier, lod_q);
+        float r_zero = clutter_near_grass_r_zero(tier, lod_q);
         float r_full_blades = (tier == 1u)
-            ? min(r_zero - 2.40, max(6.80, r_zero * 0.72))
-            : min(r_zero - 3.00, max(10.00, r_zero * 0.74));
+            ? max(3.60, r_zero - 1.80)
+            : max(4.60, r_zero - 2.10);
         uint inst_h = clutter_hash_u32(
             floatBitsToUint(inst_pos.x) * 0x9e3779b1u ^
             floatBitsToUint(inst_pos.y) * 0x85ebca77u ^
             0x517cc1b7u);
         float blade_u = fract(blade_rank + float(inst_h & 0xFFFFu) * (1.0 / 65536.0));
         float r_blade = mix(r_full_blades, r_zero, blade_u);
-        // Wide, gentle 6.7..12.8m fade window so Warthog driving NEVER sees sudden sprouting!
-        float blade_fade_w = clamp(0.16 * r_blade, 2.20, 4.20);
+        float blade_fade_w = clamp(0.24 * r_blade, 1.50, 2.40);
         grow = smoothstep(r_blade, r_blade - blade_fade_w, cam_d);
     }
     else
@@ -290,20 +299,23 @@ void main()
         return;
     }
 
-    // True 0->1 continuous vertical emergence (eliminates binary 84% height pop when grow crosses 0.001!)
-    // plus Bungie Halo CE meadow height profile (short canyon turf on DESERT, lush coastal/forest elsewhere).
-    bool is_desert_scrub = (biome == 1u && proto_id == 2u);
-    bool is_forest_fern  = (biome == 2u && (proto_id == 2u || proto_id == 4u));
+    // True 0->1 continuous vertical emergence (zero binary pop-in!) + biome-authentic Halo 1 meadow heights
+    bool is_forest_fern = (biome == 2u && proto_id == 4u);
     if (is_macro_tuft)
     {
         lpos.z *= grow;
-        lpos.xy *= mix(0.60, 1.0, grow);
+        lpos.xy *= mix(0.64, 1.0, grow);
+    }
+    else if (is_mid_carpet)
+    {
+        lpos.z *= grow;
+        lpos.xy *= mix(0.68, 1.0, grow);
     }
     else if (is_grass)
     {
-        float arch_h = is_desert_scrub ? 0.72 : (is_forest_fern ? 0.90 : (biome == 2u ? 0.86 : (biome == 1u ? 0.72 : 0.80)));
+        float arch_h = is_forest_fern ? 0.96 : (biome == 2u ? 1.00 : (biome == 1u ? 0.92 : 0.96));
         lpos.z *= arch_h * grow;
-        lpos.xy *= mix(0.70, 1.0, grow);
+        lpos.xy *= mix(0.72, 1.0, grow);
     }
     else
     {
@@ -311,9 +323,8 @@ void main()
         lpos.xy *= mix(0.42, 1.0, grow);
     }
 
-    // Distance-compensated lateral ribbon width preservation so blades survive 0.58x FSR + ReBLUR
-    // at >= 1.3 px wide all the way out to 40+ wu with zero subpixel aliasing or dropout.
-    // Also retain lside (left edge = -right, right edge = +right) for cross-blade normal rounding below.
+    // Restrained distance-compensated lateral blade width floor: keeps near LOD0 blades razor-slender
+    // while ensuring LOD1/LOD2 blades survive 0.58x FSR + ReBLUR cleanly out to 48 wu with zero dropout.
     vec3 lside = vec3(1.0, 0.0, 0.0);
     if (is_grass)
     {
@@ -321,19 +332,23 @@ void main()
         float w_comp;
         if (is_macro_tuft)
         {
-            float w_mid = smoothstep(14.0, 28.0, cam_d);
-            float w_far = smoothstep(24.0, 42.0, cam_d);
-            w_comp = (0.0042 * w_mid + 0.0068 * w_far) * grow;
+            float w_mid = smoothstep(16.0, 30.0, cam_d);
+            float w_far = smoothstep(26.0, 44.0, cam_d);
+            w_comp = (0.0036 * w_mid + 0.0052 * w_far) * grow;
+        }
+        else if (is_mid_carpet)
+        {
+            float w_mid = smoothstep(7.0, 18.0, cam_d);
+            w_comp = (0.0028 * w_mid) * grow;
         }
         else
         {
-            float w_near = smoothstep(4.0, 14.0, cam_d);
-            float w_far  = smoothstep(12.0, 30.0, cam_d);
-            w_comp = (0.0048 * w_near + 0.0055 * w_far) * grow - 0.0018 * (1.0 - grow);
+            float w_near = smoothstep(4.2, 9.2, cam_d);
+            w_comp = (0.0014 * w_near) * grow;
         }
         if (abs(w_comp) > 1.0e-5)
         {
-            float edge_w = (1.0 - smoothstep(0.82, 0.99, uv.x)) * (1.0 - 0.20 * clamp(uv.x, 0.0, 1.0));
+            float edge_w = (1.0 - smoothstep(0.78, 0.99, uv.x)) * (1.0 - 0.28 * clamp(uv.x, 0.0, 1.0));
             lpos += lside * (w_comp * edge_w);
         }
     }
@@ -419,12 +434,10 @@ void main()
             wnorm = normalize(wnorm + vec3(bend_dir * (0.55 * max(bend_len, sim_flatten) * h), 0.35 * sim_flatten * h));
         }
 
-        // Per-archetype wind stiffness: woody desert scrub trembles softly, woodland ferns sway gracefully,
-        // coastal sea-oats & macro-tufts ride coherent hill-scale gusts (identical wind_amp -> exact motion vectors).
+        // Per-archetype wind stiffness: woodland ferns sway gracefully, coastal sea-oats &
+        // meadow waves ride coherent hill-scale gusts (identical wind_amp -> exact motion vectors).
         float arch_wind = 1.0;
-        if (biome == 1u && proto_id == 2u)
-            arch_wind = 0.38;
-        else if (biome == 2u && (proto_id == 2u || proto_id == 4u))
+        if (is_forest_fern)
             arch_wind = 0.68;
         else if (biome == 0u && proto_id >= 4u)
             arch_wind = 1.18;
@@ -480,19 +493,24 @@ void main()
         }
         wpos_prev += bend_delta;
 
-        // Harmonize mid/far meadow normals smoothly with terrain slope normal so proto 3 mats share
-        // the exact solar irradiance (N.L) of the underlying hill instead of popping as bright dots!
+        // Harmonize mid/far meadow normals smoothly with terrain slope normal so LOD1/LOD2 share
+        // coherent sky-bent solar irradiance with the hills without losing blade curvature.
         if (is_macro_tuft)
         {
-            float macro_agg = mix(0.46, 0.80, smoothstep(8.0, 34.0, cam_d));
+            float macro_agg = mix(0.46, 0.78, smoothstep(14.0, 38.0, cam_d));
             wnorm = normalize(mix(wnorm, inst_up, macro_agg));
+        }
+        else if (is_mid_carpet)
+        {
+            float mid_agg = mix(0.24, 0.56, smoothstep(6.0, 20.0, cam_d));
+            wnorm = normalize(mix(wnorm, inst_up, mid_agg));
         }
         else
         {
-            float norm_agg = smoothstep(7.0, 18.0, cam_d);
+            float norm_agg = smoothstep(5.0, 10.0, cam_d);
             if (norm_agg > 0.001)
             {
-                float agg_k = (is_desert_scrub || is_forest_fern) ? 0.45 : 0.58;
+                float agg_k = is_forest_fern ? 0.35 : 0.42;
                 wnorm = normalize(mix(wnorm, inst_up, agg_k * norm_agg));
             }
         }

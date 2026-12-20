@@ -3,9 +3,9 @@
 
 // LT2_CLUTTER_CULL.COMP
 //
-// Wave 3D + Wave 15C: Mode 2 (HALO_PT_VISBUF=1) GPU-indirect radius, frustum, BSP PVS cluster,
+// Wave 3D + Wave 15C + Wave 56B: Mode 2 (HALO_PT_VISBUF=1) GPU-indirect radius, frustum, BSP PVS cluster,
 // and current-frame exact opaque depth occlusion culler for 3D terrain micro-clutter.
-// Runs 64 threads per workgroup over total_insts (up to XGPU_TERRAIN_CLUTTER_MAX_INSTANCES = 8192).
+// Runs 64 threads per workgroup over total_insts (up to XGPU_TERRAIN_CLUTTER_MAX_INSTANCES = 65536).
 // Compacts surviving instance indices directly into each prototype's pre-reserved slice
 // [proto_first[p] .. proto_first[p] + proto_count[p]) in VisibleIndices (zero prefix-sum pass!).
 
@@ -134,34 +134,30 @@ uint lookup_ground_cluster(vec3 pos)
     return best_cluster;
 }
 
-const uint BIOME_DESERT           = 1u;
-const float R_MACRO_IN_ZERO       = 9.00;
+const float R_LOD1_IN_ZERO        =  5.60;
+const float R_MACRO_IN_ZERO       = 16.00;
 
 // Exact world-locked stochastic per-clump dropout radii (bit-identical with scatter & draw.vert)
 float clutter_near_grass_r_zero(uint tier, uint lod_q)
 {
     float u = (float(lod_q) + 0.5) * (1.0 / 64.0);
     if (tier == 0u)
-        return mix(13.50, 19.50, pow(u, 1.15));
-    return mix(9.50, 15.00, pow(u, 1.10));
+        return mix(6.60, 9.20, pow(u, 1.15));
+    return mix(5.20, 7.80, pow(u, 1.10));
 }
 
-float clutter_scrub_r_zero(uint tier, uint lod_q, float r_outer_zero)
+float clutter_mid_grass_r_zero(uint lod_q, float r_mid_zero)
 {
     float u = (float(lod_q) + 0.5) * (1.0 / 64.0);
-    if (tier == 0u)
-    {
-        float r_hi = min(r_outer_zero, 34.00);
-        float r_lo = min(14.50, max(10.50, r_hi - 5.00));
-        return mix(r_lo, r_hi, pow(u, 1.45));
-    }
-    return mix(8.00, 15.20, pow(u, 1.15));
+    float r_hi = max(r_mid_zero, 18.00);
+    float r_lo = max(r_hi - 6.00, 12.50);
+    return mix(r_lo, r_hi, pow(u, 1.20));
 }
 
 float clutter_macro_r_zero(uint lod_q, float r_outer_zero)
 {
     float u = (float(lod_q) + 0.5) * (1.0 / 64.0);
-    float r_lo = (r_outer_zero > 43.0) ? 28.00 : min(24.00, max(16.00, r_outer_zero - 5.00));
+    float r_lo = (r_outer_zero > 43.0) ? 30.00 : min(26.00, max(19.00, r_outer_zero - 6.00));
     return mix(r_lo, r_outer_zero, pow(u, 1.25));
 }
 
@@ -214,23 +210,27 @@ void main()
 
     // 1. Radius cull synced 1:1 with lt2_clutter_scatter.comp & lt2_clutter_draw.vert stochastic LOD thresholds
     uint lod_q = (proto_flags >> 10u) & 63u;
-    uint biome = cc.global_meta.z;
-    float r_outer_zero = (cc.trail_meta.z != 0u) ? uintBitsToFloat(cc.trail_meta.z) : 21.00;
+    float r_outer_zero = (cc.trail_meta.z != 0u) ? uintBitsToFloat(cc.trail_meta.z) : 24.60;
+    float r_mid_zero = (cc.trail_meta.w != 0u) ? uintBitsToFloat(cc.trail_meta.w) : 22.50;
     float cam_d = length(inst_pos.xy - cc.cam_eye_time.xy);
     float r_zero;
     if (proto_id == 3u)
     {
-        // Tier 2 Midfield/Far Macro-Tuft: skip inside R_MACRO_IN_ZERO (7.0 wu) where Tier 1 Near-Hero owns foreground
+        // LOD2 Far Macro Turf Mat: skip inside R_MACRO_IN_ZERO (16.0 wu) where LOD0/LOD1 own the carpet
         if (cam_d <= R_MACRO_IN_ZERO)
             return;
         r_zero = clutter_macro_r_zero(lod_q, r_outer_zero);
     }
+    else if (proto_id == 2u)
+    {
+        // LOD1 Mid Seamless Carpet: skip inside R_LOD1_IN_ZERO (5.6 wu) where LOD0 owns foreground
+        if (cam_d <= R_LOD1_IN_ZERO)
+            return;
+        r_zero = clutter_mid_grass_r_zero(lod_q, r_mid_zero);
+    }
     else if (proto_id < 6u)
     {
-        if (biome == BIOME_DESERT && proto_id == 2u)
-            r_zero = clutter_scrub_r_zero(tier, lod_q, r_outer_zero);
-        else
-            r_zero = clutter_near_grass_r_zero(tier, lod_q);
+        r_zero = clutter_near_grass_r_zero(tier, lod_q);
     }
     else if (tier == 1u)
     {
@@ -247,17 +247,17 @@ void main()
     if (cam_d >= r_zero)
         return;
 
-    // 2. Frustum cull: conservative bounding sphere centered at clump mid-height along ground normal
-    //    (local_radius * max_scale + 0.35 wu margin covers blade height, wind sway, and trail lean).
+    // 2. Frustum cull: tight bounding sphere centered at clump mid-height along ground normal
+    //    (local_radius * max_scale + 0.22 wu margin covers blade height, wind sway, and trail lean).
     float max_scale = max(length(r0.xyz), max(length(r1.xyz), length(r2.xyz)));
     float safe_scale = max(max_scale, 1.0e-4);
     float local_radius = max(uintBitsToFloat(cc.proto_extra[proto_id].w), 0.0);
     vec3 up_dir = vec3(r0.z, r1.z, r2.z) / safe_scale;
     float up_len = length(up_dir);
     up_dir = (up_len > 1.0e-4) ? (up_dir / up_len) : vec3(0.0, 0.0, 1.0);
-    float center_lift = (proto_id == 3u) ? min(local_radius, 0.22) : local_radius;
+    float center_lift = (proto_id == 3u) ? min(local_radius, 0.20) : min(local_radius, 0.16);
     vec3 box_center = inst_pos + up_dir * (center_lift * safe_scale);
-    float world_radius = local_radius * safe_scale + 0.35;
+    float world_radius = local_radius * safe_scale + ((proto_id < 6u) ? 0.22 : 0.28);
     for (int f = 0; f < 6; f++)
     {
         vec4 plane = cc.frustum[f];

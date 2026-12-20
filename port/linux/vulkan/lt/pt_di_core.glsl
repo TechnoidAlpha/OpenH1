@@ -513,14 +513,29 @@ bool di_eval_sun_ray(PtVertex v, ivec2 pixel, uint s,
     vec3 sd;
     if (v.foliage)
     {
-        // Astra energy-conserving thin-sheet Lambertian diffuse + transmission (docs/asset-handoff-spec.md §3):
-        // R_share = 1 - T_share, T_share = foliage_trans; zero ambient fill, strictly non-emissive when shadowed,
-        // transmitted hue derived purely from retail linear albedo at compose.
+        // Wave 56B physical thin-sheet chlorophyll translucent BRDF (strictly RT shadow-ray gated!):
+        //   - Front-lit reflection: soft wrap diffuse + N.L weighted by R_share = 1 - T_share.
+        //   - Forward-scattered backlit chlorophyll subsurface transmission: pow(max(dot(V, -L), 0), 3)
+        //     passes through thin vertical blades even when upward canopy normal has fl >= 0, tinted warm
+        //     emerald-gold (chlorophyll transmits green/yellow-green and absorbs blue).
+        //   - Zero ambient fill: di_vis multiplies sd by 0 when sun ray is occluded -> rich deep forest
+        //     green in shadow and living sunlit chlorophyll glow in direct sun!
         float r_share = 1.0 - t_share;
+        float v_back = pow(max(dot(v.v, -l_dir), 0.0), 3.0);
+        vec3 chloro_sss = vec3(0.95, 1.32, 0.42);
         if (front_sun)
-            sd = sun_col * (max(nl, 0.0) * r_share) * pt_diffuse_share(v, l_dir);
+        {
+            float wrap_front = max(0.0, (nl + 0.25) / 1.25);
+            float front_term = mix(max(nl, 0.0), wrap_front, 0.45) * r_share;
+            vec3 back_sss = chloro_sss * (t_share * (0.28 + 0.92 * v_back));
+            sd = sun_col * (vec3(front_term) + back_sss) * pt_diffuse_share(v, l_dir);
+        }
         else
-            sd = sun_col * (max(-nl, 0.0) * t_share) * pt_diffuse_share(v, -l_dir);
+        {
+            float back_wrap = max(0.0, (-nl + 0.35) / 1.35);
+            vec3 back_sss = chloro_sss * (t_share * (0.55 * back_wrap + 0.95 * v_back));
+            sd = sun_col * back_sss * pt_diffuse_share(v, -l_dir);
+        }
     }
     else
     {

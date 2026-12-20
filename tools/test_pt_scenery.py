@@ -462,7 +462,8 @@ def test_volumetric_grass_canopy_invariants():
 
 
 def test_clutter_grass_brdf_slope_and_macro_mat_invariants(tmp_path):
-    """Verify Wave 53.5B physical grass cuticle BRDF, transverse cross-blade normal rounding,
+    """Verify Wave 56B 64K 3-LOD grass blade carpet, living chlorophyll backlit SSS BRDF,
+    deep root-to-tip AO, shadowed turf bed, transverse cross-blade normal rounding,
     continuous grassy slope coverage, wide asymmetric proto 3 meadow mats, and SPIR-V validity."""
     vulkan_dir = bake.ROOT.parent.parent / "port" / "linux" / "vulkan"
     lt_dir = vulkan_dir / "lt"
@@ -471,25 +472,40 @@ def test_clutter_grass_brdf_slope_and_macro_mat_invariants(tmp_path):
     vert_src = (lt_dir / "lt2_clutter_draw.vert").read_text(encoding="utf-8")
     scatter_src = (lt_dir / "lt2_clutter_scatter.comp").read_text(encoding="utf-8")
     cull_src = (lt_dir / "lt2_clutter_cull.comp").read_text(encoding="utf-8")
+    di_core_src = (lt_dir / "pt_di_core.glsl").read_text(encoding="utf-8")
+    terrain_pbr_src = (lt_dir / "terrain_pbr.glsl").read_text(encoding="utf-8")
+    terrain_h_src = (vulkan_dir / "xgpu_vulkan_terrain.h").read_text(encoding="utf-8")
     inc_src = (vulkan_dir / "xgpu_vulkan_rt_clutter.inc").read_text(encoding="utf-8")
 
-    # Zero [[dont_unroll]] in all clutter shaders
+    # Zero [[dont_unroll]] in all clutter, terrain, and DI shaders
     for name, src in [
         ("lt2_clutter_draw.frag", frag_src),
         ("lt2_clutter_draw.vert", vert_src),
         ("lt2_clutter_scatter.comp", scatter_src),
         ("lt2_clutter_cull.comp", cull_src),
+        ("pt_di_core.glsl", di_core_src),
+        ("terrain_pbr.glsl", terrain_pbr_src),
     ]:
         assert "dont_unroll" not in src, f"{name} must never use [[dont_unroll]]"
 
-    # Physical waxy-matte cuticle BRDF + Bungie soil_lin luminance anchoring (no chalk-white specular blowout)
-    assert "mix(0.84, 0.66, h)" in frag_src
-    assert "0.62, 0.92)" in frag_src
+    # 64K 3-LOD GPU-driven grass carpet (raster-only VisBuf, zero TLAS bloat)
+    assert "#define XGPU_TERRAIN_CLUTTER_MAX_INSTANCES 65536u" in terrain_h_src
+    assert "MAX_CLUTTER_INSTS    = 65536u" in scatter_src
+    assert "clutter_mid_grass_r_zero(" in scatter_src
+    assert "clutter_mid_grass_r_zero(" in cull_src
+    assert "clutter_mid_grass_r_zero(" in vert_src
+
+    # Living Halo 1 chlorophyll BRDF + deep root-to-tip AO + backlit SSS + shadowed turf bed
+    assert "mix(0.18, 1.00, smoothstep(0.0, 0.52, h))" in frag_src
+    assert "mix(0.74, 0.48, h)" in frag_src
     assert "vec3 f90_live" in frag_src
-    assert "vec3(0.18, 0.22, 0.09)" in frag_src
     assert "turf_target" in frag_src
     assert "max_luma" in frag_src
     assert "macro_r_bias" in frag_src
+    assert "pow(max(dot(v.v, -l_dir), 0.0), 3.0)" in di_core_src
+    assert "chloro_sss" in di_core_src
+    assert "carpet_bed_w" in terrain_pbr_src
+    assert "bed_canopy_ao" in terrain_pbr_src
 
     # Transverse cross-blade cylindrical normal rounding + per-blade pitch scatter + macro normal alignment
     assert "rib_curve" in vert_src

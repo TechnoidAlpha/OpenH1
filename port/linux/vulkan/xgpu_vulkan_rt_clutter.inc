@@ -272,10 +272,10 @@ static void rt_terrain_upload_clutter_materials(uint32_t biome)
 		memcpy(&refl, &pt_mats[k][5], sizeof(refl));
 		if (mid == XGPU_TERRAIN_CLUTTER_MAT_GRASS)
 		{
-			if (rough < 0.72f)
-				rough = 0.72f;
-			if (refl > 0.022f)
-				refl = 0.022f;
+			if (rough < 0.50f)
+				rough = 0.50f;
+			if (refl > 0.028f)
+				refl = 0.028f;
 		}
 		r = powf((float)((ev_def.material_color >> 16u) & 0xFFu) * (1.0f / 255.0f), 2.2f);
 		g = powf((float)((ev_def.material_color >> 8u) & 0xFFu) * (1.0f / 255.0f), 2.2f);
@@ -356,16 +356,16 @@ static uint32_t rt_clutter_pack_unorm2x16(float a, float b)
 	return (qa & 0xFFFFu) | ((qb & 0xFFFFu) << 16u);
 }
 
-/* Wave 53.5B: Rebuild proto 3 (Tier 2 mid/far meadow grass) from a tight symmetrical spiky starburst
- * into a wide, low-profile, asymmetric 3-subpatch wind-swept wild meadow mat (8 ribbons = 24 tris /
- * 40 verts — exact same lean triangle budget as Wave 53B, zero polka-dot starburst separation!). */
+/* Wave 56B: Rebuild proto 3 (LOD2 far meadow grass mat, 49..146 m) as a sleek, asymmetric
+ * 3-subpatch wind-swept Halo 1 emerald meadow mat (8 tapered arching ribbons = 24 tris / 40 verts)
+ * with deep root AO and slenderer graceful silhouettes (zero chunky banana-leaf slabs!). */
 static void rt_terrain_rebuild_macro_tuft_proto(uint32_t biome,
 	struct xgpu_terrain_clutter_chunk_mesh *dst)
 {
 	static const float t_prof[5]   = { 0.0f, 0.0f, 0.54f, 0.54f, 1.0f };
 	static const float s_prof[5]   = { -1.0f, 1.0f, -1.0f, 1.0f, 0.0f };
-	static const float w_prof[5]   = { 1.00f, 1.00f, 0.78f, 0.78f, 0.0f };
-	static const float lum_prof[5] = { 0.44f, 0.44f, 0.88f, 0.88f, 1.04f };
+	static const float w_prof[5]   = { 0.92f, 0.92f, 0.56f, 0.56f, 0.0f };
+	static const float lum_prof[5] = { 0.24f, 0.24f, 0.86f, 0.86f, 1.06f };
 	static const uint8_t btri[3][3] = {
 		{ 0u, 1u, 2u }, { 1u, 3u, 2u }, { 2u, 3u, 4u }
 	};
@@ -409,23 +409,23 @@ static void rt_terrain_rebuild_macro_tuft_proto(uint32_t biome,
 		return;
 	}
 
-	/* Bungie Halo CE wild meadow palette: earthy olive-green with subdued sun-warmed straw tips */
+	/* Classic Halo 1 deep emerald-forest chlorophyll palette (rich green body, low blue, restrained straw) */
 	if (biome == XGPU_SCENERY_ROCK_FOREST)
 	{
-		base_r = 0.068f; base_g = 0.146f; base_b = 0.034f;
-		dry_base = 0.10f; footprint_r = 0.50f; h_min = 0.082f; h_span = 0.054f;
+		base_r = 0.048f; base_g = 0.175f; base_b = 0.028f;
+		dry_base = 0.05f; footprint_r = 0.50f; h_min = 0.078f; h_span = 0.052f;
 		seed = 0x7d8e9fa2u;
 	}
 	else if (biome == XGPU_SCENERY_ROCK_BEACH)
 	{
-		base_r = 0.092f; base_g = 0.148f; base_b = 0.044f;
-		dry_base = 0.24f; footprint_r = 0.48f; h_min = 0.076f; h_span = 0.048f;
+		base_r = 0.062f; base_g = 0.178f; base_b = 0.032f;
+		dry_base = 0.10f; footprint_r = 0.48f; h_min = 0.072f; h_span = 0.048f;
 		seed = 0x7d8e9fa0u;
 	}
-	else /* BIOME_DESERT (Blood Gulch wild canyon meadow) */
+	else /* BIOME_DESERT (Blood Gulch lush canyon emerald turf) */
 	{
-		base_r = 0.088f; base_g = 0.142f; base_b = 0.038f;
-		dry_base = 0.28f; footprint_r = 0.46f; h_min = 0.068f; h_span = 0.046f;
+		base_r = 0.066f; base_g = 0.168f; base_b = 0.028f;
+		dry_base = 0.12f; footprint_r = 0.46f; h_min = 0.060f; h_span = 0.042f;
 		seed = 0x7d8e9fa1u;
 	}
 
@@ -456,8 +456,8 @@ static void rt_terrain_rebuild_macro_tuft_proto(uint32_t biome,
 		float rt_x = -sphi, rt_y = cphi;
 
 		float bh = (h_min + h_span * r2) * hub_h[hi_idx] * (1.0f - 0.14f * rad_u);
-		float bw = 0.036f + 0.020f * r3;
-		float dry = rt_clutter_clampf(dry_base * (0.45f + 0.85f * r5), 0.0f, 0.64f);
+		float bw = 0.022f + 0.012f * r3;
+		float dry = rt_clutter_clampf(dry_base * (0.40f + 0.75f * r5), 0.0f, 0.38f);
 		float droop = 0.26f + 0.26f * r5;
 		float lean_mag = 0.58f + 0.40f * r1;
 		float lean_lx = bh * (cphi * lean_mag + 0.26f);
@@ -469,9 +469,9 @@ static void rt_terrain_rebuild_macro_tuft_proto(uint32_t biome,
 		float gr_g = base_g * var_shade;
 		float gr_b = base_b * var_shade;
 		float straw_val = 0.84f + 0.22f * r2;
-		float st_r = 0.285f * straw_val;
-		float st_g = 0.195f * straw_val;
-		float st_b = 0.058f * straw_val;
+		float st_r = 0.265f * straw_val;
+		float st_g = 0.205f * straw_val;
+		float st_b = 0.052f * straw_val;
 		uint32_t base_v = b * 5u;
 		uint32_t k, ti;
 
