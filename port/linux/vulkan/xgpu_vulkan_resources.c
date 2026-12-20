@@ -646,6 +646,7 @@ XGPU_VK_HIDDEN VkFormat vulkan_format(uint8_t format)
 	case XGPU_VULKAN_FORMAT_RG8_SNORM: return VK_FORMAT_R8G8_SNORM;
 	case XGPU_VULKAN_FORMAT_RG8: return VK_FORMAT_R8G8_UNORM;
 	case XGPU_VULKAN_FORMAT_RGBA16: return VK_FORMAT_R16G16B16A16_UNORM;
+	case XGPU_VULKAN_FORMAT_BC7: return VK_FORMAT_BC7_UNORM_BLOCK;
 	default: return VK_FORMAT_UNDEFINED;
 	}
 }
@@ -653,7 +654,7 @@ XGPU_VK_HIDDEN VkFormat vulkan_format(uint8_t format)
 static int format_blocks(uint8_t format)
 {
 	return format == XGPU_VULKAN_FORMAT_DXT1 || format == XGPU_VULKAN_FORMAT_DXT3 || format == XGPU_VULKAN_FORMAT_DXT5 ||
-		format == XGPU_VULKAN_FORMAT_ASTC;
+		format == XGPU_VULKAN_FORMAT_ASTC || format == XGPU_VULKAN_FORMAT_BC7;
 }
 
 static VkComponentSwizzle swizzle_of(uint32_t source)

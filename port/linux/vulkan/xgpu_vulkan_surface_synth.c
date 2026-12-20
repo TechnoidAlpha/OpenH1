@@ -23,6 +23,10 @@ Track 4 — Unified GPU PBR Surface Derivation Layer:
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__linux__)
+#include <dlfcn.h>
+#include <unistd.h>
+#endif
 
 #define SURFACE_SYNTH_CACHE_SIZE 128
 #define SURFACE_SYNTH_UNIFORMS_SIZE ((uint32_t)sizeof(struct xgpu_spirv_uniforms))
@@ -2125,10 +2129,13 @@ static const char *surface_synth_trellis_rocks_dir(void)
 	static int checked = 0;
 	const char *env = getenv("HALO_RT_TRELLIS_ROCKS");
 
-	if (!env || !env[0] || strcmp(env, "0") == 0)
-		return NULL;
-	if (strcmp(env, "1") != 0 && strcmp(env, "on") != 0 && strcmp(env, "true") != 0)
-		return env;
+	if (env && env[0])
+	{
+		if (strcmp(env, "0") == 0 || strcmp(env, "off") == 0 || strcmp(env, "false") == 0)
+			return NULL;
+		if (strcmp(env, "1") != 0 && strcmp(env, "on") != 0 && strcmp(env, "true") != 0)
+			return env;
+	}
 	if (!checked)
 	{
 		const char *data_root = getenv("HALO_DATA_ROOT");
@@ -2147,8 +2154,130 @@ static const char *surface_synth_trellis_rocks_dir(void)
 			snprintf(resolved, sizeof(resolved), "%s", "assets/trellis_rocks");
 		if (!resolved[0] && surface_synth_trellis_probe_dir("share/openh1/trellis_rocks"))
 			snprintf(resolved, sizeof(resolved), "%s", "share/openh1/trellis_rocks");
+#if defined(__linux__)
+		if (!resolved[0])
+		{
+			char exe[1024];
+			ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1u);
+
+			if (n > 0)
+			{
+				char *slash;
+
+				exe[n] = '\0';
+				slash = strrchr(exe, '/');
+				if (slash)
+				{
+					char cand[1200];
+
+					*slash = '\0';
+					if (snprintf(cand, sizeof(cand), "%s/../share/openh1/trellis_rocks", exe) < (int)sizeof(cand) &&
+					    surface_synth_trellis_probe_dir(cand))
+						snprintf(resolved, sizeof(resolved), "%s", cand);
+					else if (snprintf(cand, sizeof(cand), "%s/assets/trellis_rocks", exe) < (int)sizeof(cand) &&
+					         surface_synth_trellis_probe_dir(cand))
+						snprintf(resolved, sizeof(resolved), "%s", cand);
+				}
+			}
+		}
+#endif
 	}
 	return resolved[0] ? resolved : NULL;
+}
+
+static int synth_zstd_decompress(void *dst, size_t dst_cap, const void *src, size_t src_size)
+{
+#if defined(__linux__)
+	typedef size_t (*zstd_dec_fn)(void *, size_t, const void *, size_t);
+	typedef unsigned (*zstd_iserr_fn)(size_t);
+	static zstd_dec_fn fn_dec = NULL;
+	static zstd_iserr_fn fn_iserr = NULL;
+	static int loaded = 0;
+
+	if (!loaded)
+	{
+		void *lib = dlopen("libzstd.so.1", RTLD_NOW | RTLD_LOCAL);
+
+		loaded = 1;
+		if (!lib)
+			lib = dlopen("libzstd.so", RTLD_NOW | RTLD_LOCAL);
+		if (lib)
+		{
+			fn_dec = (zstd_dec_fn)dlsym(lib, "ZSTD_decompress");
+			fn_iserr = (zstd_iserr_fn)dlsym(lib, "ZSTD_isError");
+		}
+	}
+	if (!fn_dec || !fn_iserr)
+		return 0;
+	{
+		size_t r = fn_dec(dst, dst_cap, src, src_size);
+
+		return (!fn_iserr(r) && r == dst_cap) ? 1 : 0;
+	}
+#else
+	(void)dst; (void)dst_cap; (void)src; (void)src_size;
+	return 0;
+#endif
+}
+
+static size_t surface_synth_bc7_mip_bytes(uint32_t w, uint32_t h)
+{
+	return (size_t)((w + 3u) / 4u) * (size_t)((h + 3u) / 4u) * 16u;
+}
+
+static size_t surface_synth_bc7_chain_bytes(uint32_t w, uint32_t h, uint32_t levels)
+{
+	size_t total = 0u;
+	uint32_t lv;
+
+	for (lv = 0u; lv < levels; lv++)
+	{
+		uint32_t mw = w >> lv;
+		uint32_t mh = h >> lv;
+
+		if (mw == 0u) mw = 1u;
+		if (mh == 0u) mh = 1u;
+		total += surface_synth_bc7_mip_bytes(mw, mh);
+	}
+	return total;
+}
+
+static struct xgpu_vulkan_image *surface_synth_upload_bc7_mips(uint32_t w, uint32_t h, uint32_t levels,
+	const unsigned char *bc7_data, size_t bc7_bytes)
+{
+	struct xgpu_vulkan_image_description idesc;
+	struct xgpu_vulkan_image *img;
+	size_t off = 0u;
+	uint32_t lv;
+
+	if (levels == 0u || levels > 16u || bc7_bytes != surface_synth_bc7_chain_bytes(w, h, levels))
+		return NULL;
+	memset(&idesc, 0, sizeof(idesc));
+	idesc.type = XGPU_VULKAN_IMAGE_2D;
+	idesc.width = w;
+	idesc.height = h;
+	idesc.depth_or_layers = 1u;
+	idesc.levels = levels;
+	idesc.format = XGPU_VULKAN_FORMAT_BC7;
+	idesc.usage = XGPU_VULKAN_USAGE_SAMPLED;
+	img = xgpu_vulkan_image_create(&idesc);
+	if (!img)
+		return NULL;
+	for (lv = 0u; lv < levels; lv++)
+	{
+		uint32_t mw = w >> lv;
+		uint32_t mh = h >> lv;
+		size_t mb;
+		uint32_t rb;
+
+		if (mw == 0u) mw = 1u;
+		if (mh == 0u) mh = 1u;
+		mb = surface_synth_bc7_mip_bytes(mw, mh);
+		rb = ((mw + 3u) / 4u) * 16u;
+		xgpu_vulkan_image_upload(img, lv, 0u, 0u, 0u, 0u, mw, mh, 1u, bc7_data + off, rb, (uint32_t)mb);
+		off += mb;
+	}
+	return img;
 }
 
 static int surface_synth_load_tpbr_file(const char *path, struct xgpu_vulkan_image *out_imgs[3])
@@ -2165,12 +2294,52 @@ static int surface_synth_load_tpbr_file(const char *path, struct xgpu_vulkan_ima
 
 	if (!fp)
 		return 0;
-	if (fread(hdr, sizeof(uint32_t), 4u, fp) != 4u || hdr[0] != 0x54504252u || hdr[1] != 1u)
+	if (fread(hdr, sizeof(uint32_t), 4u, fp) != 4u || hdr[0] != 0x54504252u || (hdr[1] != 1u && hdr[1] != 2u))
 		goto done;
 	w = hdr[2];
 	h = hdr[3];
 	if (w < 64u || w > 4096u || h < 64u || h > 4096u)
 		goto done;
+
+	if (hdr[1] == 2u)
+	{
+		/* v2: pre-mipmapped RDO-BC7 + zstd (5.3x less VRAM, 0 ms GPU mip bake) */
+		uint32_t ext[4];
+		size_t plane_bc7, total_bc7;
+		unsigned char *comp_buf = NULL, *bc7_all = NULL;
+
+		if (fread(ext, sizeof(uint32_t), 4u, fp) != 4u)
+			goto done;
+		levels = ext[0];
+		plane_bc7 = (size_t)ext[2];
+		total_bc7 = plane_bc7 * 3u;
+		if (levels == 0u || levels > 16u ||
+		    plane_bc7 != surface_synth_bc7_chain_bytes(w, h, levels) ||
+		    ext[3] == 0u || ext[3] > 128u * 1024u * 1024u)
+			goto done;
+		comp_buf = (unsigned char *)malloc((size_t)ext[3]);
+		bc7_all = (unsigned char *)malloc(total_bc7);
+		if (comp_buf && bc7_all &&
+		    fread(comp_buf, 1u, (size_t)ext[3], fp) == (size_t)ext[3] &&
+		    synth_zstd_decompress(bc7_all, total_bc7, comp_buf, (size_t)ext[3]))
+		{
+			img_alb = surface_synth_upload_bc7_mips(w, h, levels, bc7_all, plane_bc7);
+			img_nrm = surface_synth_upload_bc7_mips(w, h, levels, bc7_all + plane_bc7, plane_bc7);
+			img_orm = surface_synth_upload_bc7_mips(w, h, levels, bc7_all + plane_bc7 * 2u, plane_bc7);
+			if (img_alb && img_nrm && img_orm)
+			{
+				out_imgs[0] = img_alb;
+				out_imgs[1] = img_nrm;
+				out_imgs[2] = img_orm;
+				img_alb = img_nrm = img_orm = NULL;
+				ok = 1;
+			}
+		}
+		free(comp_buf);
+		free(bc7_all);
+		goto done;
+	}
+
 	texels = (size_t)w * (size_t)h;
 	bytes = texels * 4u;
 	albedo_u8 = (unsigned char *)malloc(bytes);
@@ -2242,34 +2411,61 @@ static struct xgpu_vulkan_image *surface_synth_load_timg_file(const char *path)
 
 	if (!fp)
 		return NULL;
-	if (fread(hdr, sizeof(uint32_t), 4u, fp) == 4u && hdr[0] == 0x54494D47u && hdr[1] == 1u &&
+	if (fread(hdr, sizeof(uint32_t), 4u, fp) == 4u && hdr[0] == 0x54494D47u &&
+	    (hdr[1] == 1u || hdr[1] == 2u) &&
 	    hdr[2] >= 64u && hdr[2] <= 4096u && hdr[3] >= 64u && hdr[3] <= 4096u)
 	{
 		w = hdr[2];
 		h = hdr[3];
-		levels = mip_count(w, h);
-		bytes = (size_t)w * (size_t)h * 4u;
-		buf = (unsigned char *)malloc(bytes);
-		if (buf && fread(buf, 1u, bytes, fp) == bytes)
+		if (hdr[1] == 2u)
 		{
-			struct xgpu_vulkan_image_description idesc;
+			/* v2: pre-mipmapped RDO-BC7 + zstd (4.0x less VRAM) */
+			uint32_t ext[4];
+			unsigned char *comp_buf = NULL;
 
-			memset(&idesc, 0, sizeof(idesc));
-			idesc.type = XGPU_VULKAN_IMAGE_2D;
-			idesc.width = w;
-			idesc.height = h;
-			idesc.depth_or_layers = 1u;
-			idesc.levels = levels;
-			idesc.format = XGPU_VULKAN_FORMAT_RGBA8;
-			idesc.usage = XGPU_VULKAN_USAGE_SAMPLED;
-			img = xgpu_vulkan_image_create(&idesc);
-			if (img)
+			if (fread(ext, sizeof(uint32_t), 4u, fp) == 4u &&
+			    ext[0] > 0u && ext[0] <= 16u &&
+			    (size_t)ext[2] == surface_synth_bc7_chain_bytes(w, h, ext[0]) &&
+			    ext[3] > 0u && ext[3] <= 64u * 1024u * 1024u)
 			{
-				xgpu_vulkan_image_upload(img, 0u, 0u, 0u, 0u, 0u, w, h, 1u, buf, w * 4u, w * h * 4u);
-				xgpu_vulkan_image_make_levels(img, 1u);
+				comp_buf = (unsigned char *)malloc((size_t)ext[3]);
+				buf = (unsigned char *)malloc((size_t)ext[2]);
+				if (comp_buf && buf &&
+				    fread(comp_buf, 1u, (size_t)ext[3], fp) == (size_t)ext[3] &&
+				    synth_zstd_decompress(buf, (size_t)ext[2], comp_buf, (size_t)ext[3]))
+				{
+					img = surface_synth_upload_bc7_mips(w, h, ext[0], buf, (size_t)ext[2]);
+				}
+				free(comp_buf);
+				free(buf);
 			}
 		}
-		free(buf);
+		else
+		{
+			levels = mip_count(w, h);
+			bytes = (size_t)w * (size_t)h * 4u;
+			buf = (unsigned char *)malloc(bytes);
+			if (buf && fread(buf, 1u, bytes, fp) == bytes)
+			{
+				struct xgpu_vulkan_image_description idesc;
+
+				memset(&idesc, 0, sizeof(idesc));
+				idesc.type = XGPU_VULKAN_IMAGE_2D;
+				idesc.width = w;
+				idesc.height = h;
+				idesc.depth_or_layers = 1u;
+				idesc.levels = levels;
+				idesc.format = XGPU_VULKAN_FORMAT_RGBA8;
+				idesc.usage = XGPU_VULKAN_USAGE_SAMPLED;
+				img = xgpu_vulkan_image_create(&idesc);
+				if (img)
+				{
+					xgpu_vulkan_image_upload(img, 0u, 0u, 0u, 0u, 0u, w, h, 1u, buf, w * 4u, w * h * 4u);
+					xgpu_vulkan_image_make_levels(img, 1u);
+				}
+			}
+			free(buf);
+		}
 	}
 	fclose(fp);
 	return img;

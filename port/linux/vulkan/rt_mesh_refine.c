@@ -29,6 +29,10 @@ Architecture:
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__linux__)
+#include <dlfcn.h>
+#include <unistd.h>
+#endif
 
 #if !defined(HALO_VULKAN) && !defined(RT_HANDOFF_LINKED)
 /* Standalone build (e.g. tools/test_rt_mesh_refine.py compiling rt_mesh_refine.c
@@ -10446,7 +10450,7 @@ done:
 #undef scenery_rock_refine_mesh
 #undef SCENERY_ROCK_STANDALONE
 
-/* ---------- Opt-in TRELLIS.2 multi-biome rock sidecar loader (HALO_RT_TRELLIS_ROCKS) ---------- */
+/* ---------- Opt-in/Auto-discovered TRELLIS.2 multi-biome rock sidecar loader ---------- */
 
 static int rtm_trellis_probe_dir(const char *cand)
 {
@@ -10466,32 +10470,105 @@ static int rtm_trellis_probe_dir(const char *cand)
 static const char *rtm_trellis_rocks_dir(void)
 {
 	static char resolved[1024];
-	static int checked = 0;
+	static int state = 0; /* 0=uninit, 1=probing, 2=ready */
 	const char *env = getenv("HALO_RT_TRELLIS_ROCKS");
-	if (!env || !env[0] || strcmp(env, "0") == 0)
-		return NULL;
-	if (strcmp(env, "1") != 0 && strcmp(env, "on") != 0 && strcmp(env, "true") != 0)
-		return env;
-	if (!checked)
+	if (env && env[0])
 	{
-		const char *data_root = getenv("HALO_DATA_ROOT");
-		checked = 1;
-		resolved[0] = '\0';
-		if (data_root && data_root[0])
+		if (strcmp(env, "0") == 0 || strcmp(env, "off") == 0 || strcmp(env, "false") == 0)
+			return NULL;
+		if (strcmp(env, "1") != 0 && strcmp(env, "on") != 0 && strcmp(env, "true") != 0)
+			return env;
+	}
+	if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != 2)
+	{
+		int expected = 0;
+		if (__atomic_compare_exchange_n(&state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
 		{
-			char cand[1024];
-			if (snprintf(cand, sizeof(cand), "%s/trellis_rocks", data_root) < (int)sizeof(cand) &&
-			    rtm_trellis_probe_dir(cand))
+			const char *data_root = getenv("HALO_DATA_ROOT");
+			resolved[0] = '\0';
+			if (data_root && data_root[0])
 			{
-				snprintf(resolved, sizeof(resolved), "%s", cand);
+				char cand[1024];
+				if (snprintf(cand, sizeof(cand), "%s/trellis_rocks", data_root) < (int)sizeof(cand) &&
+				    rtm_trellis_probe_dir(cand))
+					snprintf(resolved, sizeof(resolved), "%s", cand);
+			}
+			if (!resolved[0] && rtm_trellis_probe_dir("assets/trellis_rocks"))
+				snprintf(resolved, sizeof(resolved), "%s", "assets/trellis_rocks");
+			if (!resolved[0] && rtm_trellis_probe_dir("share/openh1/trellis_rocks"))
+				snprintf(resolved, sizeof(resolved), "%s", "share/openh1/trellis_rocks");
+#if defined(__linux__)
+			if (!resolved[0])
+			{
+				char exe[1024];
+				ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1u);
+				if (n > 0)
+				{
+					exe[n] = '\0';
+					char *slash = strrchr(exe, '/');
+					if (slash)
+					{
+						char cand[1200];
+						*slash = '\0';
+						if (snprintf(cand, sizeof(cand), "%s/../share/openh1/trellis_rocks", exe) < (int)sizeof(cand) &&
+						    rtm_trellis_probe_dir(cand))
+							snprintf(resolved, sizeof(resolved), "%s", cand);
+						else if (snprintf(cand, sizeof(cand), "%s/assets/trellis_rocks", exe) < (int)sizeof(cand) &&
+						         rtm_trellis_probe_dir(cand))
+							snprintf(resolved, sizeof(resolved), "%s", cand);
+					}
+				}
+			}
+#endif
+			__atomic_store_n(&state, 2, __ATOMIC_RELEASE);
+		}
+		else
+		{
+			while (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != 2)
+			{
 			}
 		}
-		if (!resolved[0] && rtm_trellis_probe_dir("assets/trellis_rocks"))
-			snprintf(resolved, sizeof(resolved), "%s", "assets/trellis_rocks");
-		if (!resolved[0] && rtm_trellis_probe_dir("share/openh1/trellis_rocks"))
-			snprintf(resolved, sizeof(resolved), "%s", "share/openh1/trellis_rocks");
 	}
 	return resolved[0] ? resolved : NULL;
+}
+
+static int rtm_zstd_decompress(void *dst, size_t dst_cap, const void *src, size_t src_size)
+{
+#if defined(__linux__)
+	typedef size_t (*zstd_dec_fn)(void *, size_t, const void *, size_t);
+	typedef unsigned (*zstd_iserr_fn)(size_t);
+	static zstd_dec_fn fn_dec = NULL;
+	static zstd_iserr_fn fn_iserr = NULL;
+	static int zstate = 0; /* 0=uninit, 1=loading, 2=ready */
+	if (__atomic_load_n(&zstate, __ATOMIC_ACQUIRE) != 2)
+	{
+		int expected = 0;
+		if (__atomic_compare_exchange_n(&zstate, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+		{
+			void *lib = dlopen("libzstd.so.1", RTLD_NOW | RTLD_LOCAL);
+			if (!lib) lib = dlopen("libzstd.so", RTLD_NOW | RTLD_LOCAL);
+			if (lib)
+			{
+				fn_dec = (zstd_dec_fn)dlsym(lib, "ZSTD_decompress");
+				fn_iserr = (zstd_iserr_fn)dlsym(lib, "ZSTD_isError");
+			}
+			__atomic_store_n(&zstate, 2, __ATOMIC_RELEASE);
+		}
+		else
+		{
+			while (__atomic_load_n(&zstate, __ATOMIC_ACQUIRE) != 2)
+			{
+			}
+		}
+	}
+	if (!fn_dec || !fn_iserr)
+		return 0;
+	size_t r = fn_dec(dst, dst_cap, src, src_size);
+	return (!fn_iserr(r) && r == dst_cap) ? 1 : 0;
+#else
+	(void)dst; (void)dst_cap; (void)src; (void)src_size;
+	return 0;
+#endif
 }
 
 static int rtm_trellis_log_once(uint64_t key)
@@ -10683,21 +10760,169 @@ static int rtm_load_trellis_rock(struct rtm_subpart_d *sp, const char *shader, u
 			fprintf(stderr, "[trellis-rock] manifest %s -> %s.trock (missing, fallback)\n", best->model_tag, best->slug);
 		return 0;
 	}
-	if (fread(hdr, sizeof(uint32_t), 4u, fp) != 4u || hdr[0] != 0x54524B31u || (hdr[1] != 1u && hdr[1] != 2u))
+	if (fread(hdr, sizeof(uint32_t), 4u, fp) != 4u || hdr[0] != 0x54524B31u ||
+	    (hdr[1] != 1u && hdr[1] != 2u && hdr[1] != 3u && hdr[1] != 4u))
 		goto done;
-	uint32_t vstride = (hdr[1] == 2u) ? 11u : 9u;
+	uint32_t eff_ver = hdr[1];
+	uint32_t vstride = 0u;
 	vert_count = hdr[2];
 	tri_count = hdr[3];
 	if (vert_count == 0u || vert_count > 500000u || tri_count == 0u || tri_count > 500000u)
 		goto done;
 
-	vdata = (float *)malloc((size_t)vert_count * vstride * sizeof(float));
-	idata = (uint32_t *)malloc((size_t)tri_count * 3u * sizeof(uint32_t));
-	if (!vdata || !idata)
-		goto done;
-	if (fread(vdata, sizeof(float), (size_t)vert_count * vstride, fp) != (size_t)vert_count * vstride ||
-	    fread(idata, sizeof(uint32_t), (size_t)tri_count * 3u, fp) != (size_t)tri_count * 3u)
-		goto done;
+	if (hdr[1] == 4u)
+	{
+		/* v4: quantized 16-bit attrs + delta-coded uint16/uint32 tris + 2-byte lane shuffle + zstd:
+		 * ext: [orig_ver, raw_bytes, comp_bytes], bbox[6] (min_xyz, max_xyz), uv_bbox[4] (min_uv, max_uv) */
+		uint32_t v4ext[3];
+		float bbox[10];
+		if (fread(v4ext, sizeof(uint32_t), 3u, fp) != 3u ||
+		    fread(bbox, sizeof(float), 10u, fp) != 10u)
+			goto done;
+		eff_ver = v4ext[0];
+		uint32_t raw_bytes = v4ext[1];
+		uint32_t comp_bytes = v4ext[2];
+		if ((eff_ver != 1u && eff_ver != 2u) || comp_bytes == 0u || comp_bytes > 64u * 1024u * 1024u)
+			goto done;
+		vstride = (eff_ver == 2u) ? 11u : 9u;
+		uint32_t idx_u16 = (vert_count <= 65535u) ? 1u : 0u;
+		size_t qv_bytes = (size_t)vert_count * vstride * sizeof(uint16_t);
+		size_t qi_bytes = (size_t)tri_count * 3u * (idx_u16 ? sizeof(uint16_t) : sizeof(uint32_t));
+		if ((size_t)raw_bytes != qv_bytes + qi_bytes)
+			goto done;
+		unsigned char *comp_buf = (unsigned char *)malloc((size_t)comp_bytes);
+		unsigned char *shuf_buf = (unsigned char *)malloc((size_t)raw_bytes);
+		unsigned char *raw_buf = (unsigned char *)malloc((size_t)raw_bytes);
+		if (!comp_buf || !shuf_buf || !raw_buf ||
+		    fread(comp_buf, 1u, (size_t)comp_bytes, fp) != (size_t)comp_bytes ||
+		    !rtm_zstd_decompress(shuf_buf, (size_t)raw_bytes, comp_buf, (size_t)comp_bytes))
+		{
+			free(comp_buf); free(shuf_buf); free(raw_buf);
+			goto done;
+		}
+		free(comp_buf);
+		size_t n16 = (size_t)raw_bytes / 2u;
+		const unsigned char *lo = shuf_buf;
+		const unsigned char *hi = shuf_buf + n16;
+		for (size_t wi = 0u; wi < n16; ++wi)
+		{
+			raw_buf[wi * 2u + 0u] = lo[wi];
+			raw_buf[wi * 2u + 1u] = hi[wi];
+		}
+		free(shuf_buf);
+		vdata = (float *)malloc((size_t)vert_count * vstride * sizeof(float));
+		idata = (uint32_t *)malloc((size_t)tri_count * 3u * sizeof(uint32_t));
+		if (!vdata || !idata)
+		{
+			free(raw_buf);
+			goto done;
+		}
+		const uint16_t *qv = (const uint16_t *)raw_buf;
+		const float inv65535 = 1.0f / 65535.0f;
+		const float inv32767 = 1.0f / 32767.0f;
+		for (uint32_t i = 0u; i < vert_count; ++i)
+		{
+			const uint16_t *q = qv + (size_t)i * vstride;
+			float *sv = vdata + (size_t)i * vstride;
+			sv[0] = bbox[0] + (float)q[0] * inv65535 * (bbox[3] - bbox[0]);
+			sv[1] = bbox[1] + (float)q[1] * inv65535 * (bbox[4] - bbox[1]);
+			sv[2] = bbox[2] + (float)q[2] * inv65535 * (bbox[5] - bbox[2]);
+			sv[3] = (float)(int16_t)q[3] * inv32767;
+			sv[4] = (float)(int16_t)q[4] * inv32767;
+			sv[5] = (float)(int16_t)q[5] * inv32767;
+			sv[6] = bbox[6] + (float)q[6] * inv65535 * (bbox[8] - bbox[6]);
+			sv[7] = bbox[7] + (float)q[7] * inv65535 * (bbox[9] - bbox[7]);
+			sv[8] = (float)q[8] * inv65535;
+			if (eff_ver == 2u)
+			{
+				sv[9] = (float)q[9] * inv65535;
+				sv[10] = (float)q[10] * inv65535;
+			}
+		}
+		if (idx_u16)
+		{
+			const uint16_t *qi = (const uint16_t *)(raw_buf + qv_bytes);
+			uint16_t prev = 0u;
+			for (uint32_t i = 0u; i < tri_count * 3u; ++i)
+			{
+				prev = (uint16_t)(prev + qi[i]);
+				idata[i] = (uint32_t)prev;
+			}
+		}
+		else
+		{
+			const uint32_t *qi = (const uint32_t *)(raw_buf + qv_bytes);
+			uint32_t prev = 0u;
+			for (uint32_t i = 0u; i < tri_count * 3u; ++i)
+			{
+				prev += qi[i];
+				idata[i] = prev;
+			}
+		}
+		free(raw_buf);
+	}
+	else if (hdr[1] == 3u)
+	{
+		/* v3: [orig_ver, raw_bytes, comp_bytes] + zstd(4-byte-lane shuffled payload) */
+		uint32_t v3ext[3];
+		if (fread(v3ext, sizeof(uint32_t), 3u, fp) != 3u)
+			goto done;
+		eff_ver = v3ext[0];
+		uint32_t raw_bytes = v3ext[1];
+		uint32_t comp_bytes = v3ext[2];
+		if (eff_ver != 1u && eff_ver != 2u)
+			goto done;
+		vstride = (eff_ver == 2u) ? 11u : 9u;
+		size_t vbytes = (size_t)vert_count * vstride * sizeof(float);
+		size_t ibytes = (size_t)tri_count * 3u * sizeof(uint32_t);
+		if ((size_t)raw_bytes != vbytes + ibytes || comp_bytes == 0u || comp_bytes > 64u * 1024u * 1024u)
+			goto done;
+		unsigned char *comp_buf = (unsigned char *)malloc((size_t)comp_bytes);
+		unsigned char *shuf_buf = (unsigned char *)malloc((size_t)raw_bytes);
+		unsigned char *raw_buf = (unsigned char *)malloc((size_t)raw_bytes);
+		if (!comp_buf || !shuf_buf || !raw_buf ||
+		    fread(comp_buf, 1u, (size_t)comp_bytes, fp) != (size_t)comp_bytes ||
+		    !rtm_zstd_decompress(shuf_buf, (size_t)raw_bytes, comp_buf, (size_t)comp_bytes))
+		{
+			free(comp_buf); free(shuf_buf); free(raw_buf);
+			goto done;
+		}
+		free(comp_buf);
+		size_t nwords = (size_t)raw_bytes / 4u;
+		const unsigned char *p0 = shuf_buf;
+		const unsigned char *p1 = shuf_buf + nwords;
+		const unsigned char *p2 = shuf_buf + nwords * 2u;
+		const unsigned char *p3 = shuf_buf + nwords * 3u;
+		for (size_t wi = 0u; wi < nwords; ++wi)
+		{
+			raw_buf[wi * 4u + 0u] = p0[wi];
+			raw_buf[wi * 4u + 1u] = p1[wi];
+			raw_buf[wi * 4u + 2u] = p2[wi];
+			raw_buf[wi * 4u + 3u] = p3[wi];
+		}
+		free(shuf_buf);
+		vdata = (float *)malloc(vbytes);
+		idata = (uint32_t *)malloc(ibytes);
+		if (!vdata || !idata)
+		{
+			free(raw_buf);
+			goto done;
+		}
+		memcpy(vdata, raw_buf, vbytes);
+		memcpy(idata, raw_buf + vbytes, ibytes);
+		free(raw_buf);
+	}
+	else
+	{
+		vstride = (eff_ver == 2u) ? 11u : 9u;
+		vdata = (float *)malloc((size_t)vert_count * vstride * sizeof(float));
+		idata = (uint32_t *)malloc((size_t)tri_count * 3u * sizeof(uint32_t));
+		if (!vdata || !idata)
+			goto done;
+		if (fread(vdata, sizeof(float), (size_t)vert_count * vstride, fp) != (size_t)vert_count * vstride ||
+		    fread(idata, sizeof(uint32_t), (size_t)tri_count * 3u, fp) != (size_t)tri_count * 3u)
+			goto done;
+	}
 	for (uint32_t i = 0u; i < tri_count * 3u; ++i)
 	{
 		if (idata[i] >= vert_count)
@@ -10711,9 +10936,9 @@ static int rtm_load_trellis_rock(struct rtm_subpart_d *sp, const char *shader, u
 	dst.mat_id = sp->mat_id;
 	dst.is_opaque = sp->is_opaque;
 	dst.max_nodes = sp->max_nodes;
-	dst.has_ao = (hdr[1] == 2u) ? 2u : 1u;
+	dst.has_ao = (eff_ver == 2u) ? 2u : 1u;
 	dst.osnm_path[0] = '\0';
-	if (hdr[1] == 2u)
+	if (eff_ver == 2u)
 		snprintf(dst.osnm_path, sizeof(dst.osnm_path), "%s/%s_osnm.timg", dir, best->slug);
 	memset(dst.verts, 0, (size_t)vert_count * sizeof(*dst.verts));
 	for (uint32_t i = 0u; i < vert_count; ++i)
@@ -10741,14 +10966,14 @@ static int rtm_load_trellis_rock(struct rtm_subpart_d *sp, const char *shader, u
 		v->uv[0] = (double)sv[6];
 		v->uv[1] = (double)sv[7];
 		v->ao = rtm_clamp((double)sv[8], 0.0, 1.0);
-		if (hdr[1] == 2u)
+		if (eff_ver == 2u)
 		{
 			v->t[0] = rtm_clamp((double)sv[9], 0.0, 1.0);
 			v->t[1] = rtm_clamp((double)sv[10], 0.0, 1.0);
 			v->t[2] = 0.0;
 		}
 	}
-	if (hdr[1] == 2u)
+	if (eff_ver == 2u)
 	{
 		for (uint32_t i = 0u; i < tri_count * 3u; ++i)
 			dst.tris[i] = idata[i];

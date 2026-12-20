@@ -2131,7 +2131,15 @@ static double w22_verify_mesh(const char *label, const struct rt_refine_mesh *m,
 		double bl = sqrt(bx*bx + by*by + bz*bz);
 		double nerr = fabs(nl - 1.0);
 		if (nerr > max_nerr) max_nerr = nerr;
-		if (nerr >= 1e-6 || fabs(tl - 1.0) >= 1e-5 || fabs(bl - 1.0) >= 1e-5 || fabs(nx*tx+ny*ty+nz*tz) > 1e-5)
+		if (m->has_ao == 2u)
+		{
+			if (nerr >= 1e-6 || tx < -1e-5 || tx > 1.0 + 1e-5 || ty < -1e-5 || ty > 1.0 + 1e-5)
+			{
+				fprintf(stderr, "FAIL %s v=%u: bad OSNM uv2 nl=%.8f u2=%.6f v2=%.6f\n", label, i, nl, tx, ty);
+				exit(62);
+			}
+		}
+		else if (nerr >= 1e-6 || fabs(tl - 1.0) >= 1e-5 || fabs(bl - 1.0) >= 1e-5 || fabs(nx*tx+ny*ty+nz*tz) > 1e-5)
 		{
 			fprintf(stderr, "FAIL %s v=%u: bad TBN nl=%.8f tl=%.8f bl=%.8f\n", label, i, nl, tl, bl);
 			exit(62);
