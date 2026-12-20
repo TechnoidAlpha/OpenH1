@@ -495,6 +495,7 @@ void p2p_set_game_bots(int count);
 /* port: game_engine.c's (a player's score as the game type has it) */
 long game_engine_network_player_score(long player_index);
 #include "network_standard.h" /* port: port/linux/game/network_standard.c */
+#include "glassed_island.h" /* port: port/linux/game/glassed_island.c */
 #include "network_party.h" /* port: port/linux/game/network_party.c */
 
 /* ---------- constants */
@@ -1700,6 +1701,9 @@ struct network_game_server *network_game_server_create(
 			/* port: whether its games are OpenH1's Standard ones or Legacy
 			(network.game_mode), for as long as it hosts */
 			network_standard_server_created();
+			/* port: its gametype not picked in the menus yet
+			(port/linux/game/glassed_island.c) */
+			glassed_island_server_created();
 
 			network_connection_set_connection_rejection_procedure(
 				server->connection,

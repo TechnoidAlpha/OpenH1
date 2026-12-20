@@ -129,6 +129,7 @@ their handlers open opens.
 #include "../src/workshop_authors.h" /* port: a Workshop map's author, lobby_menu.inc's lobby.author */
 #include "custom_edition_maps.h"
 #include "game_modes.h"
+#include "glassed_island.h"
 #include "royale.h"
 #include "network_voice.h"
 #include "network_chat.h"

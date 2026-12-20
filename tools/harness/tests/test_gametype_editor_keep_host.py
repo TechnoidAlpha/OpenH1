@@ -17,7 +17,8 @@ FUNCTIONS = "port/linux/game/menu_functions.c"
 SETUP = "port/linux/game/host_server_setup_menu.inc"
 SELECT = "port/linux/game/host_gametype_select_menu.inc"
 
-CASES = ["glassed-mode", "duel-mode", "glassed-rows", "glassed-vehicles", "glassed-covenant", "glassed-marines", "offered",
+CASES = ["glassed-mode", "duel-mode", "glassed-rows", "glassed-vehicles", "glassed-covenant", "glassed-marines", "map-and-limits",
+         "offered",
          "select"]
 
 # a fault in the code, and the case that must catch it
@@ -37,6 +38,15 @@ NEGATIVE_CONTROLS = {
     # Glassed's rules tab without its rows
     "no-glassed-rows": (SETUP, ("else if (options->mode == _game_mode_glassed)",
                                 "else if (options->mode == NUMBER_OF_GAME_MODES)"), "glassed-rows"),
+    # Glassed without its MAP row
+    "no-map-row": (SETUP, ("\t\tif (mode == _game_mode_glassed)\n\t\t{\n\t\t\thost_setup_row_add(HOST_SETUP_ROW_MAP",
+                           "\t\tif (FALSE)\n\t\t{\n\t\t\thost_setup_row_add(HOST_SETUP_ROW_MAP"), "map-and-limits"),
+    # ... with a score to win
+    "kills-for-glassed": (SETUP, ("else if (mode != _game_mode_glassed)", "else"), "map-and-limits"),
+    # Duel's rounds said as kills
+    "duel-kills": (SETUP, ("if (mode == _game_mode_duel)", "if (FALSE)"), "map-and-limits"),
+    # SPECIAL MODE's help of modes its row cannot step to
+    "help-offers-modes": (SETUP, ("\t\t\toptions->mode == _game_mode_glassed ?\n", "\t\t\tFALSE ?\n"), "map-and-limits"),
     # solos said as squads
     "solos-as-squads": (FUNCTIONS, ('glassed_squad == 1 ? "SOLOS" : "SQUADS OF TWO"', '"SQUADS OF TWO"'),
                         "glassed-rows"),
@@ -65,8 +75,13 @@ NEGATIVE_CONTROLS = {
                                    'FLAG(_glassed_left_out_vehicles_bit),\n\t\t2, { FALSE, FALSE }'), "glassed-vehicles"),
     # Glassed's rules tab without its COVENANT row
     "no-covenant-row": (SETUP, ('\t\t\thost_setup_row_add(HOST_SETUP_ROW_OPTION, "COVENANT", "gl_covenant_spinner",\n'
-                                '\t\t\t\t"Put squads of the campaign\'s Covenant on the island, guarding loot: three, four '
-                                'past 8 players, five past 12.", 0, 0);\n', ""), "glassed-covenant"),
+                                '\t\t\t\t"Put three to five squads of the campaign\'s Covenant on the island, by the number '
+                                'of players, guarding"\n\t\t\t\t" loot. Two Hunters hold the middle: kill both for a prize. '
+                                'OFF takes them out too.", 0, 0);\n', ""), "glassed-covenant"),
+    # Glassed's GULAG said as Royale's
+    "gulag-of-royale": (SETUP, ('"Your first death sends you to a 1v1 in the gulag. Win and you go back. It closes at the '
+                                'third surge."', '"Give eliminated players a 1v1 second chance in the Gulag."'),
+                        "map-and-limits"),
     # the Covenant's row on the vehicles' flag: a press turns the vehicles off
     "covenant-on-vehicles": (FUNCTIONS, ('FLAG(_glassed_left_out_covenant_bit),\n\t\t2,',
                                          'FLAG(_glassed_left_out_vehicles_bit),\n\t\t2,'), "glassed-covenant"),

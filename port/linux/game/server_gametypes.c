@@ -17,6 +17,7 @@ bad gametype never reaches the wire, where the clients play by it.
 #include "saved games/saved_game_files.h"
 #include "text/unicode.h"
 #include "game_modes.h"
+#include "glassed_island.h"
 #include "server_gametypes.h"
 
 #include "../src/server_toml.h" /* port: port/linux/src/server_toml.c */
@@ -659,6 +660,8 @@ void server_gametype_check_entry(
 		sizeof(reason)))
 	{
 		snprintf(entry->rejected, sizeof(entry->rejected), "%s", reason);
+		return;
 	}
+	glassed_island_check_entry(entry, &variant, &options);
 }
 

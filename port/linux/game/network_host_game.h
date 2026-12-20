@@ -80,6 +80,9 @@ struct host_game_gametype
 {
 	char name[SERVER_GAMETYPE_SIZE];
 	wchar_t shown[HOST_GAME_GAMETYPE_SHOWN_SIZE];
+	/* Glassed, or a saved gametype of it: played on its island alone
+	(glassed_island.h) */
+	boolean glassed;
 };
 
 /* ---------- prototypes/NETWORK_HOST_GAME.C */
@@ -176,6 +179,10 @@ short network_host_game_maps(struct host_game_map const **maps);
 /* the maps past MAXIMUM_HOST_GAME_MAPS the list leaves out */
 long network_host_game_maps_left_out(void);
 short network_host_game_gametypes(struct host_game_gametype const **gametypes);
+/* the maps MAPS lists for the gametype chosen there (an index of
+network_host_game_gametypes; NONE: the game's own): every multiplayer map,
+or for Glassed the island alone (none, on a machine without it) */
+short network_host_game_gametype_maps(short gametype, struct host_game_map const **maps);
 /* (a co-op game's host) the campaign's levels there are (the Xbox's ten
 whose maps there are, then Custom Edition's campaign maps), read once a
 while, and their count; the game's difficulty (_game_difficulty_level_*) */

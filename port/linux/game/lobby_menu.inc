@@ -461,7 +461,12 @@ static void lobby_board_limits_text(struct network_game const *game, wchar_t *te
 		break;
 	/* (Duel: Slayer's score to win counts rounds, duel.c) */
 	case _game_mode_duel:
-		usnprintf(text, size - 1, score == 1 ? L"1 round" : L"%ld rounds", score);
+		usnprintf(text, size - 1, score == 1 ? L"First to 1 round" : L"First to %ld rounds", score);
+		break;
+	/* (Glassed: no score or time ends it, whatever the gametype has) */
+	case _game_mode_glassed:
+		usnprintf(text, size - 1, game->variant_options.glassed_squad == 1 ? L"Last player alive" : L"Last squad alive");
+		minutes = 0;
 		break;
 	default:
 		switch (variant->game_engine_index)
@@ -1402,7 +1407,11 @@ static void lobby_gametype_description(struct network_game const *game, wchar_t 
 	else if (mode == _game_mode_swat)
 		words = teams ? L"No shields, no radar, one headshot kills. The team with the most kills wins." :
 			L"No shields, no radar, one headshot kills. The most kills wins.";
-	/* (Duel: the rounds to win are on the limits line above, "N rounds";
+	else if (mode == _game_mode_glassed)
+		words = game->variant_options.glassed_squad == 1 ?
+			L"Drop in, find weapons, outrun the fire. The last player alive wins." :
+			L"Drop in, find weapons, outrun the fire. The last squad alive wins.";
+	/* (Duel: the rounds to win are on the limits line above, "First to N";
 	with them here too the words outran the panel's two lines) */
 	else if (mode == _game_mode_duel)
 		words = L"Two fight, one life a round. The winner stays on.";

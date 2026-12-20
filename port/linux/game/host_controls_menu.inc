@@ -636,7 +636,9 @@ static void host_game_rows_read(void)
 			break;
 		case _host_game_score_limit:
 		case _host_game_time_limit:
-			shown = network_host_game_hosting() && host_game() && host_game()->variant.game_engine_index;
+			/* (Glassed ends with its last squad, whatever they say) */
+			shown = network_host_game_hosting() && host_game() && host_game()->variant.game_engine_index &&
+				!glassed_island_hosting();
 			break;
 		case _host_game_lock_teams:
 			shown = teams;
@@ -1568,7 +1570,7 @@ static void host_entries_read(void)
 	if (host_menu.tab == _host_tab_maps)
 	{
 		host_menu.map_count = host_cooperative() ? network_host_game_levels(&host_menu.maps) :
-			network_host_game_maps(&host_menu.maps);
+			network_host_game_gametype_maps(host_menu.gametype, &host_menu.maps);
 	}
 	if (host_menu.tab == _host_tab_bans && (!host_menu.bans_read || now - host_menu.bans_time >= HOST_CONTROLS_BANS_INTERVAL))
 	{

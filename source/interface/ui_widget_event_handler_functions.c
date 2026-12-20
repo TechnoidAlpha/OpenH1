@@ -929,6 +929,7 @@ symbols in this file:
 #include "saved games/player_profile.h"
 #include "interface/ui_widget_definitions.h"
 #include "custom_edition_maps.h" /* port: port/linux/game/custom_edition_maps.c */
+#include "glassed_island.h" /* port: port/linux/game/glassed_island.c */
 #include "saved games/saved_game_files.h"
 #include "text/unicode.h"
 #include "halo_menus.h" /* port: PC_MENU_FUNCTION_BASE */
@@ -6027,10 +6028,14 @@ boolean ui_widget_port_multiplayer_map_choose(
 			return FALSE;
 		}
 	}
-	main_set_multiplayer_map_name(map_name);
-	game_engine_override_map_name(map_name);
-	if (server)
-		network_game_server_change_map_name(server, map_name);
+	/* (Glassed stays on its island: the map is the next gametype's) */
+	if (!glassed_island_map_chosen(map_name))
+	{
+		main_set_multiplayer_map_name(map_name);
+		game_engine_override_map_name(map_name);
+		if (server)
+			network_game_server_change_map_name(server, map_name);
+	}
 	saved_game_file_remember_last_used_multiplayer_map(map_name);
 	return TRUE;
 }
@@ -6093,6 +6098,7 @@ boolean ui_widget_port_gametype_choose(
 	long profile_index)
 {
 	struct game_variant profile;
+	struct game_variant_options options;
 	char directory_path[256];
 	void *server;
 
@@ -6103,17 +6109,16 @@ boolean ui_widget_port_gametype_choose(
 	}
 	if (!playlist_profile_get(profile_index, &profile))
 		return FALSE;
+	playlist_profile_get_options(profile_index, &options);
+	/* (its map first: Glassed's island, or the host's own back) */
+	if (!glassed_island_gametype_chosen(&profile, &options))
+		return FALSE;
 	server = global_network_game_server_get();
 	if (saved_game_file_get_path_to_enclosing_directory(profile_index, directory_path))
 		saved_game_file_remember_last_used_multiplayer_variant_directory(directory_path);
 	player_ui_set_game_variant(&profile);
 	/* (and its PC options: game_engine.h) */
-	{
-		struct game_variant_options options;
-
-		playlist_profile_get_options(profile_index, &options);
-		player_ui_set_game_variant_options(&options);
-	}
+	player_ui_set_game_variant_options(&options);
 	if (server)
 		network_game_server_change_game_variant(server, &profile);
 	return TRUE;
@@ -6322,6 +6327,8 @@ boolean ui_widget_port_game_variant_set(
 {
 	void *server = global_network_game_server_get();
 
+	if (!glassed_island_gametype_chosen(variant, options))
+		return FALSE;
 	player_ui_set_game_variant(variant);
 	player_ui_set_game_variant_options(options);
 	if (server)

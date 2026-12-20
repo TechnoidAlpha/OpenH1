@@ -35,6 +35,9 @@ enum
 	HOST_SETUP_ROW_PASSWORD,
 	HOST_SETUP_ROW_INVITE,
 	HOST_SETUP_ROW_ENGINE,
+	/* Glassed's map, which its gametype brings (glassed_island.c): shown, and
+	no other to step to */
+	HOST_SETUP_ROW_MAP,
 	HOST_SETUP_ROW_OPTION,
 	HOST_SETUP_ROW_SETTING,
 	HOST_SETUP_ROW_VEHICLE_PRESET,
@@ -125,6 +128,7 @@ static void host_setup_rows_build(void)
 {
 	struct game_variant *variant = edit_variant();
 	struct game_variant_options *options = edit_options();
+	short mode = variant && options ? game_modes_variant_mode(variant, options) : _game_mode_none;
 	boolean local = server_settings_local_game();
 	boolean internet = server_settings_internet_host();
 	boolean is_private = server_settings_private();
@@ -223,6 +227,11 @@ static void host_setup_rows_build(void)
 		host_setup_row_add(HOST_SETUP_ROW_HEADING, "GAME RULES", NULL, NULL, 0, 0);
 		host_setup_row_add(HOST_SETUP_ROW_ENGINE, "GAME ENGINE", NULL,
 			"Base multiplayer game mode: Capture the Flag, Slayer, Oddball, King of the Hill, or Race.", 0, 0);
+		if (mode == _game_mode_glassed)
+		{
+			host_setup_row_add(HOST_SETUP_ROW_MAP, "MAP", NULL,
+				"Glassed is always played on The Silent Cartographer. Another gametype gets your own map back.", 0, 0);
+		}
 		switch (variant->game_engine_index)
 		{
 		case game_engine_ctf:
@@ -254,12 +263,25 @@ static void host_setup_rows_build(void)
 				"Only score when killing your designated target.", 0, 0);
 			host_setup_row_add(HOST_SETUP_ROW_OPTION, "KILL PENALTY", "kill_in_order_spinner",
 				"Slow down players slightly each time they score a kill.", 0, 0);
-			host_setup_row_add(HOST_SETUP_ROW_OPTION, "KILLS TO WIN", "kills_to_win_spinner",
-				"Number of kills required to win the match.", 0, 0);
+			/* (Duel's score to win counts rounds; Glassed ends with its last
+			squad, whatever the score and the time) */
+			if (mode == _game_mode_duel)
+			{
+				host_setup_row_add(HOST_SETUP_ROW_OPTION, "ROUNDS TO WIN", "kills_to_win_spinner",
+					"Number of rounds a player must win to win the match.", 0, 0);
+			}
+			else if (mode != _game_mode_glassed)
+			{
+				host_setup_row_add(HOST_SETUP_ROW_OPTION, "KILLS TO WIN", "kills_to_win_spinner",
+					"Number of kills required to win the match.", 0, 0);
+			}
 			host_setup_row_add(HOST_SETUP_ROW_OPTION, "TEAM PLAY", "team_play_spinner",
 				"Play on Red vs. Blue teams or Free for All.", 0, 0);
-			host_setup_row_add(HOST_SETUP_ROW_OPTION, "TIME LIMIT", "time_limit_spinner",
-				"Match duration in minutes, or Unlimited.", 0, 0);
+			if (mode != _game_mode_glassed)
+			{
+				host_setup_row_add(HOST_SETUP_ROW_OPTION, "TIME LIMIT", "time_limit_spinner",
+					"Match duration in minutes, or Unlimited.", 0, 0);
+			}
 			break;
 
 		case game_engine_oddball:
@@ -311,6 +333,11 @@ static void host_setup_rows_build(void)
 		}
 		host_setup_row_add(HOST_SETUP_ROW_HEADING, "GOAT H1 MODE", NULL, NULL, 0, 0);
 		host_setup_row_add(HOST_SETUP_ROW_OPTION, "SPECIAL MODE", "oce_mode_spinner",
+			/* (Glassed's and Duel's row does not step: gametype_option_kept_name) */
+			options->mode == _game_mode_glassed ?
+			"This gametype is Glassed. For another mode, pick another gametype." :
+			options->mode == _game_mode_duel ?
+			"This gametype is Duel. For another mode, pick another gametype." :
 			"Enable GOAT H1 special modes (SWAT, Infection, Gun Game) on Slayer gametypes.", 0, 0);
 		host_setup_row_add(HOST_SETUP_ROW_OPTION, "HARDCORE", "oce_hardcore_spinner",
 			"Disables HUD elements and increases lethality for hardcore play.", 0, 0);
@@ -348,13 +375,15 @@ static void host_setup_rows_build(void)
 		else if (options->mode == _game_mode_glassed)
 		{
 			host_setup_row_add(HOST_SETUP_ROW_OPTION, "SQUADS", "gl_squad_spinner",
-				"Play in squads of two, or solos: every player on their own.", 0, 0);
+				"Play in squads of two, or solos. Solos with more than 64 players play in twos.", 0, 0);
 			host_setup_row_add(HOST_SETUP_ROW_OPTION, "GULAG", "br_gulag_spinner",
-				"Give eliminated players a 1v1 second chance in the Gulag.", 0, 0);
+				"Your first death sends you to a 1v1 in the gulag. Win and you go back. It closes at the third surge.",
+				0, 0);
 			host_setup_row_add(HOST_SETUP_ROW_OPTION, "VEHICLES", "gl_vehicles_spinner",
 				"Put three Warthogs and three Ghosts on the island, at spots drawn for each match.", 0, 0);
 			host_setup_row_add(HOST_SETUP_ROW_OPTION, "COVENANT", "gl_covenant_spinner",
-				"Put squads of the campaign's Covenant on the island, guarding loot: three, four past 8 players, five past 12.", 0, 0);
+				"Put three to five squads of the campaign's Covenant on the island, by the number of players, guarding"
+				" loot. Two Hunters hold the middle: kill both for a prize. OFF takes them out too.", 0, 0);
 			host_setup_row_add(HOST_SETUP_ROW_OPTION, "MARINES", "gl_marines_spinner",
 				"Put the campaign's Marines at the crashed Pelican, fighting the Covenant there once a player comes"
 				" near. Hurt one and they turn on you. Needs COVENANT on.", 0, 0);
@@ -902,6 +931,21 @@ static void host_setup_cell(short index, char const *column, int focused, struct
 		long engine = variant ? PIN(variant->game_engine_index, 1, 5) : game_engine_slayer;
 
 		snprintf(text, sizeof(text), "%s", engine_labels[engine]);
+		break;
+	}
+
+	case HOST_SETUP_ROW_MAP:
+	{
+		wchar_t wide[ROW_TEXT_LENGTH];
+		short i;
+
+		lobby_board_map_text(GLASSED_ISLAND_LEVEL, wide, NUMBEROF(wide));
+		host_map_wide_to_utf8(wide, text, sizeof(text), FALSE);
+		for (i = 0; text[i]; i++)
+		{
+			if (text[i] >= 'a' && text[i] <= 'z')
+				text[i] = (char)(text[i] - 'a' + 'A');
+		}
 		break;
 	}
 
