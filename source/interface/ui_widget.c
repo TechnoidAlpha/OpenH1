@@ -654,6 +654,7 @@ struct widget_instance;
 #include "interface/progress_bar.h"
 #include "interface/ui_widget_game_data_input_functions.h"
 #include "custom_edition_maps.h" /* port: port/linux/game/custom_edition_maps.c */
+#include "glassed_island.h" /* port: port/linux/game/glassed_island.c */
 #include "menu_layout.h" /* port: port/linux/game/menu_layout.c */
 #include "menu_engine.h" /* port: port/linux/game/menu_engine.c */
 #include "menu_view.h" /* port: port/linux/game/menu_view.c */
@@ -2243,10 +2244,14 @@ boolean ui_widget_port_mcc_multiplayer_map_choose(char const *level_name)
 
 	if (index == NONE || mcc_maps_campaign(index))
 		return FALSE;
-	main_set_multiplayer_map_name(level_name);
-	game_engine_override_map_name(level_name);
-	if (server)
-		network_game_server_change_map_name(server, level_name);
+	/* (Glassed stays on its island: the map is the next gametype's) */
+	if (!glassed_island_map_chosen(level_name))
+	{
+		main_set_multiplayer_map_name(level_name);
+		game_engine_override_map_name(level_name);
+		if (server)
+			network_game_server_change_map_name(server, level_name);
+	}
 	saved_game_file_remember_last_used_multiplayer_map(level_name);
 	return TRUE;
 }

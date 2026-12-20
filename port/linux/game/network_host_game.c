@@ -52,6 +52,8 @@ is tools/harness/tests/test_host_game.py's.
 #include "network_standard.h"
 #include "network_host_controls.h"
 #include "game_modes.h"
+#include "royale.h"
+#include "glassed_island.h"
 #include "network_coop.h"
 #include "custom_edition_maps.h"
 #include "bots.h"
@@ -101,6 +103,9 @@ static struct
 	struct server_rotation playlist;
 	char playlist_text[SERVER_ROTATION_MAXIMUM_TEXT];
 	boolean playlist_read;
+	/* (game.glassed as it was when the playlist was read: it says whether a
+	Glassed entry can be played) */
+	boolean playlist_glassed;
 	/* its entry played last (NONE: none yet) */
 	long index;
 	/* a change asked for: now or after this game, and the playlist's entry
@@ -626,6 +631,7 @@ static boolean host_game_apply(
 	/* (its map and gametype again: either may have gone since it was read) */
 	checked.rejected[0] = 0;
 	checked.map_missing = 0;
+	checked.island = 0;
 	server_rotation_resolve(&checked);
 	if (checked.rejected[0])
 	{
@@ -642,7 +648,19 @@ static boolean host_game_apply(
 		error(_error_log, "host: %s cannot be played: %s", entry->text, reason);
 		return FALSE;
 	}
+	/* (Glassed and its island go together, the gametype kept or not; and not
+	in a Legacy game, which would play Slayer on it) */
+	glassed_island_check_entry(&checked, &variant, &options);
+	if (!checked.rejected[0] && checked.island && !glassed_island_variant(&variant, &options))
+		snprintf(checked.rejected, sizeof(checked.rejected), "Glassed is not played in a Legacy game");
+	if (checked.rejected[0])
+	{
+		console_warning("host: %s cannot be played: %s", entry->text, checked.rejected);
+		error(_error_log, "host: %s cannot be played: %s", entry->text, checked.rejected);
+		return FALSE;
+	}
 	host_game_apply_limits(&variant, &options);
+	glassed_island_map_left(entry->level);
 	main_set_multiplayer_map_name(entry->level);
 	network_game_server_change_map_name(server, entry->level);
 	player_ui_set_game_variant(&variant);
@@ -692,7 +710,8 @@ struct server_rotation const *network_host_game_playlist(
 	char const *text = config_string("network.host_playlist");
 	long index;
 
-	if (host_game.playlist_read && !strcmp(text, host_game.playlist_text))
+	if (host_game.playlist_read && !strcmp(text, host_game.playlist_text) &&
+		host_game.playlist_glassed == royale_glassed_enabled())
 		return &host_game.playlist;
 	snprintf(host_game.playlist_text, sizeof(host_game.playlist_text), "%s", text);
 	server_rotation_parse(text, &host_game.playlist);
@@ -709,6 +728,7 @@ struct server_rotation const *network_host_game_playlist(
 	if (host_game.index >= host_game.playlist.count)
 		host_game.index = NONE;
 	host_game.playlist_read = TRUE;
+	host_game.playlist_glassed = royale_glassed_enabled();
 	return &host_game.playlist;
 }
 
@@ -886,6 +906,8 @@ boolean network_host_game_change(
 	struct server_entry entry;
 	char notice[128];
 	char shown[96];
+	char asked[SERVER_ENTRY_TEXT_SIZE + 16];
+	boolean keeps = playlist_index == NONE && network_host_game_entry_keeps(text);
 
 	if (!network_host_game_hosting())
 	{
@@ -894,13 +916,27 @@ boolean network_host_game_change(
 			"only the host of a network game changes its map");
 		return FALSE;
 	}
+	/* (a map alone keeps the game's gametype: Glassed's is asked for with it,
+	which only its island plays, not as Slayer, which the island does not) */
+	if (keeps && glassed_island_hosting())
+	{
+		snprintf(asked, sizeof(asked), "%s:glassed", text);
+		text = asked;
+	}
 	if (!host_game_entry(text, &entry, reason, reason_size))
 		return FALSE;
 	/* (a map alone, not a playlist's: the game's gametype, score to win,
 	time limit and rules kept, as the lobby has them when it is set:
 	host_game_apply) */
-	if (playlist_index == NONE && network_host_game_entry_keeps(text))
+	if (keeps)
 		entry.gametype[0] = 0;
+	/* (said now, not once this game has ended for it; a lobby can change its
+	GAME MODE until it starts: host_game_apply) */
+	if (entry.island && !network_host_game_in_lobby() && !network_standard_hosting())
+	{
+		snprintf(reason, (size_t)reason_size, "Glassed is not played in a Legacy game");
+		return FALSE;
+	}
 	/* (in the lobby: at once, whenever it was asked for) */
 	if (network_host_game_in_lobby())
 	{
@@ -1343,6 +1379,19 @@ void network_host_game_entry_shown(
 	text[size - 1] = 0;
 }
 
+/* whether a gametype is Glassed, by its variant: a saved one's name does
+not say */
+static boolean host_game_gametype_glassed(
+	char const *name)
+{
+	struct game_variant variant;
+	struct game_variant_options options;
+	char reason[SERVER_REASON_SIZE];
+
+	return server_gametype_build(name, NULL, 0, &variant, &options, reason, sizeof(reason)) &&
+		glassed_island_variant(&variant, &options);
+}
+
 static void host_game_map_listed(
 	void *context,
 	char const *name,
@@ -1395,6 +1444,15 @@ static void host_game_lists_read(
 		}
 	}
 	host_game.gametype_count = host_game.builtin_gametype_count;
+	/* (Glassed beside them while game.glassed offers it, as the menus' list) */
+	if (royale_glassed_enabled() && host_game.gametype_count < MAXIMUM_HOST_GAME_GAMETYPES)
+	{
+		struct host_game_gametype *gametype = &host_game.gametypes[host_game.gametype_count++];
+
+		snprintf(gametype->name, sizeof(gametype->name), "glassed");
+		host_game_gametype_shown(gametype->name, NULL, 0, gametype->shown, NUMBEROF(gametype->shown));
+		gametype->glassed = TRUE;
+	}
 	{
 		static char names[MAXIMUM_HOST_GAME_GAMETYPES][SERVER_GAMETYPE_SIZE];
 		static wchar_t shown[MAXIMUM_HOST_GAME_GAMETYPES][SERVER_GAMETYPE_SHOWN_SIZE];
@@ -1408,6 +1466,7 @@ static void host_game_lists_read(
 			snprintf(gametype->name, sizeof(gametype->name), "%s", names[index]);
 			ustrncpy(gametype->shown, shown[index], NUMBEROF(gametype->shown) - 1);
 			gametype->shown[NUMBEROF(gametype->shown) - 1] = 0;
+			gametype->glassed = host_game_gametype_glassed(gametype->name);
 		}
 	}
 }
@@ -1432,6 +1491,32 @@ short network_host_game_gametypes(
 	host_game_lists_read();
 	*gametypes = host_game.gametypes;
 	return host_game.gametype_count;
+}
+
+short network_host_game_gametype_maps(
+	short gametype,
+	struct host_game_map const **maps)
+{
+	static struct host_game_map const island = { GLASSED_ISLAND_MAP, GLASSED_ISLAND_LEVEL, FALSE };
+	static unsigned long asked_time;
+	static boolean asked, present;
+	unsigned long now = system_milliseconds();
+
+	host_game_lists_read();
+	if (gametype >= 0 && gametype < host_game.gametype_count ? !host_game.gametypes[gametype].glassed :
+		!glassed_island_hosting())
+	{
+		return network_host_game_maps(maps);
+	}
+	/* (the menus ask each frame: its file looked for as often as the maps') */
+	if (!asked || now - asked_time >= HOST_GAME_LISTS_INTERVAL)
+	{
+		present = glassed_island_present();
+		asked = TRUE;
+		asked_time = now;
+	}
+	*maps = &island;
+	return present ? 1 : 0;
 }
 
 /* ---------- the players: the lobby's, and what the host does to them */

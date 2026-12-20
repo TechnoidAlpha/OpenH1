@@ -80,6 +80,7 @@ tools/harness/tests/test_host_controls.py's.
 #include "units/units.h"
 #include "network_distributed.h"
 #include "network_standard.h"
+#include "glassed_island.h"
 #include "network_votekick.h"
 #include "network_chat.h"
 #include "network_host_controls.h"
@@ -1431,6 +1432,7 @@ void network_host_controls_update(
 		host_controls.teams_locked = FALSE;
 	network_host_game_update();
 	network_host_rules_update();
+	glassed_island_update();
 	/* (a game played, its lobby reached after it by the host's A on its
 	scores: the next game, a change asked for or the playlist's, set there
 	and started; none, and the host picks it as before) */

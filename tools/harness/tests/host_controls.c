@@ -309,6 +309,9 @@ static short network_host_game_lobby_players(struct host_controls_player *player
 static void network_host_game_update(void) { }
 /* network_host_rules.c's */
 static void network_host_rules_update(void) { }
+/* glassed_island.c's: the lobby's map put right, asked each frame */
+static long glassed_island_updates;
+static void glassed_island_update(void) { glassed_island_updates++; }
 static boolean network_host_game_lobby_take(boolean restarting)
 {
 	boolean taken = world.next_waiting && (!restarting || world.next_waiting);
@@ -909,7 +912,9 @@ static void case_next(void)
 {
 	world_reset();
 	world.next_waiting = TRUE;
+	glassed_island_updates = 0;
 	network_host_controls_update();
+	CHECK(glassed_island_updates == 1, "Glassed's map asked of %ld times a frame", glassed_island_updates);
 	CHECK(!world.taken, "not while the game is played");
 	world.playing = FALSE;
 	network_host_controls_update();

@@ -115,6 +115,10 @@ struct server_entry
 	char rejected[SERVER_REASON_SIZE];
 	/* rejected because its map is missing (not because of what it says) */
 	int map_missing;
+	/* resolved to The Silent Cartographer with a gametype that is not co-op:
+	Glassed's alone, so whoever resolves an entry asks its gametype too
+	(server_gametype_check_entry) */
+	int island;
 };
 
 struct server_rotation

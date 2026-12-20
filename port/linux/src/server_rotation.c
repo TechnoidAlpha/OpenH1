@@ -641,7 +641,9 @@ static int map_file(const char *folder, const char *name, char *path, int size)
 
 /* a campaign level plays only as co-op, a multiplayer map never so, and
 the main menu's not at all (the scenario's type in its header); the maps
-folder's an Xbox cache file, custom_maps' a Custom Edition one (version) */
+folder's an Xbox cache file, custom_maps' a Custom Edition one (version).
+The Silent Cartographer plays as Glassed too, which the gametype's own check
+decides (server_gametypes.c: a saved gametype's name does not say) */
 static void server_rotation_check_kind(struct server_entry *entry, long type, long version)
 {
 	int coop = !strcmp(entry->gametype, "coop");
@@ -652,6 +654,12 @@ static void server_rotation_check_kind(struct server_entry *entry, long type, lo
 			entry->map_name, wanted == 5 ? "an Xbox" : "a Custom Edition", version, wanted);
 	else if (type == 2)
 		snprintf(entry->rejected, sizeof(entry->rejected), "%s is the main menu's map", entry->map_name);
+	else if (type == 0 && !coop && entry->map_kind != _server_map_custom && !strcmp(entry->map_name, "b30"))
+	{
+		/* (by its path: a name alone was read as a multiplayer map's) */
+		snprintf(entry->level, sizeof(entry->level), "levels\\b30\\b30");
+		entry->island = 1;
+	}
 	else if (type == 0 && !coop)
 		snprintf(entry->rejected, sizeof(entry->rejected), "%s is a campaign level (as co-op: %s:coop)",
 			entry->map_name, entry->map);

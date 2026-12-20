@@ -57,6 +57,8 @@ NEGATIVE_CONTROLS = {
     "lock-outlives-server": (("\tif (!server)\n\t\thost_controls.teams_locked = FALSE;", ""), "lock"),
     "end-by-client": (("if (!network_host_controls_available() || !game_engine_running() || !game_engine_can_score())",
                        "if (!game_engine_running() || !game_engine_can_score())"), "end"),
+    # Glassed's lobby never put right as a setting changes under it
+    "glassed-map-not-asked": (("\tglassed_island_update();\n", ""), "next"),
     "restart-skips-scores": (("\t\tif (!view->postgame)\n\t\t\treturn stage;", ""), "end"),
     "restart-skips-lobby": (("\t\tif (!view->menu_loaded || !view->pregame)\n\t\t\treturn stage;", ""), "end"),
     "restart-held": (("\tnetwork_game_server_pause_countdown(server, FALSE);\n", ""), "end"),
