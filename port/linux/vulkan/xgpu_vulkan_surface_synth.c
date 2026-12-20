@@ -204,6 +204,24 @@ static struct
 	int arch_logged;
 	struct xgpu_vulkan_image *arch_imgs[SURFACE_ARCH_LUT_COUNT];
 	uint16_t arch_slots[SURFACE_ARCH_LUT_COUNT];
+
+	/* Opt-in TRELLIS.2 2K biome rock PBR + per-rock 1024px OSNM cache (PbrMaterials[4093]) */
+	uint32_t trellis_scenery_gen;
+	int trellis_attempted;
+	int trellis_loaded;
+	int trellis_published;
+	int trellis_logged;
+	struct xgpu_vulkan_image *trellis_rock_imgs[3];
+	struct xgpu_vulkan_image *trellis_sandstone_imgs[3];
+	struct xgpu_vulkan_image *trellis_snow_imgs[3];
+	struct xgpu_vulkan_image *trellis_moss_imgs[3];
+	struct xgpu_vulkan_image *trellis_osnm_fallback_img;
+	struct {
+		char path[256];
+		struct xgpu_vulkan_image *img;
+		uint16_t slot;
+	} trellis_osnm_cache[64];
+	uint32_t trellis_osnm_cache_count;
 } synth;
 
 static int surface_synth_enabled(void)
@@ -2065,6 +2083,315 @@ static void surface_synth_bake_arch_frame(void)
 	synth.arch_scan_done = 1;
 }
 
+/* ---------- Opt-in TRELLIS.2 2K Biome Rock PBR + Per-Rock OSNM (PbrMaterials[4093]) ---------- */
+
+static uint16_t synth_f32_to_f16(float f)
+{
+	uint32_t bits;
+	uint32_t sign, exp, mant;
+
+	memcpy(&bits, &f, 4u);
+	sign = (bits >> 16u) & 0x8000u;
+	exp = (bits >> 23u) & 0xFFu;
+	mant = bits & 0x007FFFFFu;
+	if (exp == 0xFFu)
+		return (uint16_t)(sign | 0x7C00u | (mant ? 1u : 0u));
+	if (exp <= 112u)
+		return (uint16_t)sign;
+	if (exp >= 143u)
+		return (uint16_t)(sign | 0x7BFFu);
+	return (uint16_t)(sign | ((exp - 112u) << 10u) | (mant >> 13u));
+}
+
+static int surface_synth_trellis_probe_dir(const char *cand)
+{
+	char fpath[1024];
+	FILE *fp;
+
+	if (!cand || !cand[0])
+		return 0;
+	if (snprintf(fpath, sizeof(fpath), "%s/rock_face_03_pbr.tpbr", cand) >= (int)sizeof(fpath))
+		return 0;
+	fp = fopen(fpath, "rb");
+	if (!fp)
+		return 0;
+	fclose(fp);
+	return 1;
+}
+
+static const char *surface_synth_trellis_rocks_dir(void)
+{
+	static char resolved[1024];
+	static int checked = 0;
+	const char *env = getenv("HALO_RT_TRELLIS_ROCKS");
+
+	if (!env || !env[0] || strcmp(env, "0") == 0)
+		return NULL;
+	if (strcmp(env, "1") != 0 && strcmp(env, "on") != 0 && strcmp(env, "true") != 0)
+		return env;
+	if (!checked)
+	{
+		const char *data_root = getenv("HALO_DATA_ROOT");
+
+		checked = 1;
+		resolved[0] = '\0';
+		if (data_root && data_root[0])
+		{
+			char cand[1024];
+
+			if (snprintf(cand, sizeof(cand), "%s/trellis_rocks", data_root) < (int)sizeof(cand) &&
+			    surface_synth_trellis_probe_dir(cand))
+				snprintf(resolved, sizeof(resolved), "%s", cand);
+		}
+		if (!resolved[0] && surface_synth_trellis_probe_dir("assets/trellis_rocks"))
+			snprintf(resolved, sizeof(resolved), "%s", "assets/trellis_rocks");
+		if (!resolved[0] && surface_synth_trellis_probe_dir("share/openh1/trellis_rocks"))
+			snprintf(resolved, sizeof(resolved), "%s", "share/openh1/trellis_rocks");
+	}
+	return resolved[0] ? resolved : NULL;
+}
+
+static int surface_synth_load_tpbr_file(const char *path, struct xgpu_vulkan_image *out_imgs[3])
+{
+	FILE *fp = fopen(path, "rb");
+	uint32_t hdr[4];
+	uint32_t w, h, levels;
+	size_t texels, bytes, k;
+	unsigned char *albedo_u8 = NULL, *normal_u8 = NULL, *orm_u8 = NULL;
+	uint16_t *normal_f16 = NULL;
+	struct xgpu_vulkan_image_description idesc;
+	struct xgpu_vulkan_image *img_alb = NULL, *img_nrm = NULL, *img_orm = NULL;
+	int ok = 0;
+
+	if (!fp)
+		return 0;
+	if (fread(hdr, sizeof(uint32_t), 4u, fp) != 4u || hdr[0] != 0x54504252u || hdr[1] != 1u)
+		goto done;
+	w = hdr[2];
+	h = hdr[3];
+	if (w < 64u || w > 4096u || h < 64u || h > 4096u)
+		goto done;
+	texels = (size_t)w * (size_t)h;
+	bytes = texels * 4u;
+	albedo_u8 = (unsigned char *)malloc(bytes);
+	normal_u8 = (unsigned char *)malloc(bytes);
+	orm_u8 = (unsigned char *)malloc(bytes);
+	normal_f16 = (uint16_t *)malloc(texels * 4u * sizeof(uint16_t));
+	if (!albedo_u8 || !normal_u8 || !orm_u8 || !normal_f16)
+		goto done;
+	if (fread(albedo_u8, 1u, bytes, fp) != bytes ||
+	    fread(normal_u8, 1u, bytes, fp) != bytes ||
+	    fread(orm_u8, 1u, bytes, fp) != bytes)
+		goto done;
+	for (k = 0u; k < texels * 4u; k++)
+		normal_f16[k] = synth_f32_to_f16((float)normal_u8[k] * (1.0f / 255.0f));
+
+	levels = mip_count(w, h);
+	memset(&idesc, 0, sizeof(idesc));
+	idesc.type = XGPU_VULKAN_IMAGE_2D;
+	idesc.width = w;
+	idesc.height = h;
+	idesc.depth_or_layers = 1u;
+	idesc.levels = levels;
+
+	idesc.format = XGPU_VULKAN_FORMAT_RGBA8;
+	idesc.usage = XGPU_VULKAN_USAGE_SAMPLED;
+	img_alb = xgpu_vulkan_image_create(&idesc);
+
+	idesc.format = XGPU_VULKAN_FORMAT_RGBA16F;
+	idesc.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_COMPUTE;
+	img_nrm = xgpu_vulkan_image_create(&idesc);
+
+	idesc.format = XGPU_VULKAN_FORMAT_RGBA8;
+	idesc.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_COMPUTE;
+	img_orm = xgpu_vulkan_image_create(&idesc);
+	if (!img_alb || !img_nrm || !img_orm)
+		goto done;
+
+	xgpu_vulkan_image_upload(img_alb, 0u, 0u, 0u, 0u, 0u, w, h, 1u, albedo_u8, w * 4u, w * h * 4u);
+	xgpu_vulkan_image_upload(img_nrm, 0u, 0u, 0u, 0u, 0u, w, h, 1u, normal_f16, w * 8u, w * h * 8u);
+	xgpu_vulkan_image_upload(img_orm, 0u, 0u, 0u, 0u, 0u, w, h, 1u, orm_u8, w * 4u, w * h * 4u);
+	xgpu_vulkan_image_make_levels(img_alb, 1u);
+	surface_synth_generate_mips(img_nrm, img_orm);
+
+	out_imgs[0] = img_alb;
+	out_imgs[1] = img_nrm;
+	out_imgs[2] = img_orm;
+	img_alb = img_nrm = img_orm = NULL;
+	ok = 1;
+done:
+	if (img_alb) xgpu_vulkan_image_destroy(img_alb);
+	if (img_nrm) xgpu_vulkan_image_destroy(img_nrm);
+	if (img_orm) xgpu_vulkan_image_destroy(img_orm);
+	free(albedo_u8);
+	free(normal_u8);
+	free(orm_u8);
+	free(normal_f16);
+	fclose(fp);
+	return ok;
+}
+
+static struct xgpu_vulkan_image *surface_synth_load_timg_file(const char *path)
+{
+	FILE *fp = fopen(path, "rb");
+	uint32_t hdr[4];
+	uint32_t w, h, levels;
+	size_t bytes;
+	unsigned char *buf = NULL;
+	struct xgpu_vulkan_image *img = NULL;
+
+	if (!fp)
+		return NULL;
+	if (fread(hdr, sizeof(uint32_t), 4u, fp) == 4u && hdr[0] == 0x54494D47u && hdr[1] == 1u &&
+	    hdr[2] >= 64u && hdr[2] <= 4096u && hdr[3] >= 64u && hdr[3] <= 4096u)
+	{
+		w = hdr[2];
+		h = hdr[3];
+		levels = mip_count(w, h);
+		bytes = (size_t)w * (size_t)h * 4u;
+		buf = (unsigned char *)malloc(bytes);
+		if (buf && fread(buf, 1u, bytes, fp) == bytes)
+		{
+			struct xgpu_vulkan_image_description idesc;
+
+			memset(&idesc, 0, sizeof(idesc));
+			idesc.type = XGPU_VULKAN_IMAGE_2D;
+			idesc.width = w;
+			idesc.height = h;
+			idesc.depth_or_layers = 1u;
+			idesc.levels = levels;
+			idesc.format = XGPU_VULKAN_FORMAT_RGBA8;
+			idesc.usage = XGPU_VULKAN_USAGE_SAMPLED;
+			img = xgpu_vulkan_image_create(&idesc);
+			if (img)
+			{
+				xgpu_vulkan_image_upload(img, 0u, 0u, 0u, 0u, 0u, w, h, 1u, buf, w * 4u, w * h * 4u);
+				xgpu_vulkan_image_make_levels(img, 1u);
+			}
+		}
+		free(buf);
+	}
+	fclose(fp);
+	return img;
+}
+
+static void surface_synth_publish_trellis_rocks_frame(void)
+{
+	const char *dir = surface_synth_trellis_rocks_dir();
+	uint32_t gen;
+	char fpath[1024];
+	struct xgpu_pbr_material rock_mat;
+	uint16_t r0, r1, r2, s0, s1, s2, n0, n1, n2, m0, m1, m2, o0;
+
+	if (!dir || !xgpu_vulkan_rt_ready() || xgpu_vulkan_lt_mode() == XGPU_VULKAN_LT_OFF)
+		return;
+	gen = xgpu_vulkan_lt2_materials_scenery_gen();
+	if (gen == 0u)
+		return;
+	if (synth.trellis_published && synth.trellis_scenery_gen == gen)
+		return;
+
+	if (!synth.trellis_loaded)
+	{
+		if (synth.trellis_attempted)
+			return;
+		synth.trellis_attempted = 1;
+		if (snprintf(fpath, sizeof(fpath), "%s/rock_face_03_pbr.tpbr", dir) >= (int)sizeof(fpath) ||
+		    !surface_synth_load_tpbr_file(fpath, synth.trellis_rock_imgs))
+		{
+			host_logf(HOST_LOG_WARN, "surface_synth: [trellis-rock] failed to load %s", fpath);
+			return;
+		}
+		if (snprintf(fpath, sizeof(fpath), "%s/sandstone_pbr.tpbr", dir) < (int)sizeof(fpath))
+			surface_synth_load_tpbr_file(fpath, synth.trellis_sandstone_imgs);
+		if (snprintf(fpath, sizeof(fpath), "%s/snow_pbr.tpbr", dir) < (int)sizeof(fpath))
+			surface_synth_load_tpbr_file(fpath, synth.trellis_snow_imgs);
+		if (snprintf(fpath, sizeof(fpath), "%s/moss_pbr.tpbr", dir) < (int)sizeof(fpath))
+			surface_synth_load_tpbr_file(fpath, synth.trellis_moss_imgs);
+		if (snprintf(fpath, sizeof(fpath), "%s/a50_osnm.timg", dir) < (int)sizeof(fpath))
+			synth.trellis_osnm_fallback_img = surface_synth_load_timg_file(fpath);
+		synth.trellis_loaded = 1;
+	}
+
+	r0 = xgpu_vulkan_rt_register_host_image(synth.trellis_rock_imgs[0], XGPU_VULKAN_RT_HOST_TEX_COLOR);
+	r1 = xgpu_vulkan_rt_register_host_image(synth.trellis_rock_imgs[1], XGPU_VULKAN_RT_HOST_TEX_NORMAL);
+	r2 = xgpu_vulkan_rt_register_host_image(synth.trellis_rock_imgs[2], XGPU_VULKAN_RT_HOST_TEX_MASK);
+	if (!r0 || !r1 || !r2)
+		return;
+	o0 = synth.trellis_osnm_fallback_img
+		? xgpu_vulkan_rt_register_host_image(synth.trellis_osnm_fallback_img, XGPU_VULKAN_RT_HOST_TEX_NORMAL) : 0u;
+	s0 = synth.trellis_sandstone_imgs[0] ? xgpu_vulkan_rt_register_host_image(synth.trellis_sandstone_imgs[0], XGPU_VULKAN_RT_HOST_TEX_COLOR) : 0u;
+	s1 = synth.trellis_sandstone_imgs[1] ? xgpu_vulkan_rt_register_host_image(synth.trellis_sandstone_imgs[1], XGPU_VULKAN_RT_HOST_TEX_NORMAL) : 0u;
+	s2 = synth.trellis_sandstone_imgs[2] ? xgpu_vulkan_rt_register_host_image(synth.trellis_sandstone_imgs[2], XGPU_VULKAN_RT_HOST_TEX_MASK) : 0u;
+	n0 = synth.trellis_snow_imgs[0] ? xgpu_vulkan_rt_register_host_image(synth.trellis_snow_imgs[0], XGPU_VULKAN_RT_HOST_TEX_COLOR) : 0u;
+	n1 = synth.trellis_snow_imgs[1] ? xgpu_vulkan_rt_register_host_image(synth.trellis_snow_imgs[1], XGPU_VULKAN_RT_HOST_TEX_NORMAL) : 0u;
+	n2 = synth.trellis_snow_imgs[2] ? xgpu_vulkan_rt_register_host_image(synth.trellis_snow_imgs[2], XGPU_VULKAN_RT_HOST_TEX_MASK) : 0u;
+	m0 = synth.trellis_moss_imgs[0] ? xgpu_vulkan_rt_register_host_image(synth.trellis_moss_imgs[0], XGPU_VULKAN_RT_HOST_TEX_COLOR) : 0u;
+	m1 = synth.trellis_moss_imgs[1] ? xgpu_vulkan_rt_register_host_image(synth.trellis_moss_imgs[1], XGPU_VULKAN_RT_HOST_TEX_NORMAL) : 0u;
+	m2 = synth.trellis_moss_imgs[2] ? xgpu_vulkan_rt_register_host_image(synth.trellis_moss_imgs[2], XGPU_VULKAN_RT_HOST_TEX_MASK) : 0u;
+
+	memset(&rock_mat, 0, sizeof(rock_mat));
+	rock_mat.header = XGPU_SURFACE_SYNTH_ROCK_PBR_MAGIC;
+	rock_mat.slots_01 = (uint32_t)r0 | ((uint32_t)r1 << 16u);
+	rock_mat.slots_23 = (uint32_t)r2 | ((uint32_t)o0 << 16u);
+	rock_mat.slots_45 = (uint32_t)s0 | ((uint32_t)s1 << 16u);
+	rock_mat.slots_67 = (uint32_t)s2 | ((uint32_t)n0 << 16u);
+	rock_mat.slots_89 = (uint32_t)n1 | ((uint32_t)n2 << 16u);
+	rock_mat.f0_perp_rg = (uint32_t)m0 | ((uint32_t)m1 << 16u);
+	rock_mat.f0_perp_b_rough = (uint32_t)m2;
+	xgpu_vulkan_lt2_materials_set_synthetic(XGPU_SURFACE_SYNTH_ROCK_PBR_MAT_ID, &rock_mat);
+
+	synth.trellis_published = 1;
+	synth.trellis_scenery_gen = gen;
+	if (!synth.trellis_logged)
+	{
+		host_logf(HOST_LOG_INFO,
+			"surface_synth: [trellis-rock] PbrMaterials[%u] rock(%u,%u,%u) sandstone(%u,%u,%u) snow(%u,%u,%u) moss(%u,%u,%u)",
+			(unsigned)XGPU_SURFACE_SYNTH_ROCK_PBR_MAT_ID,
+			(unsigned)r0, (unsigned)r1, (unsigned)r2,
+			(unsigned)s0, (unsigned)s1, (unsigned)s2,
+			(unsigned)n0, (unsigned)n1, (unsigned)n2,
+			(unsigned)m0, (unsigned)m1, (unsigned)m2);
+		synth.trellis_logged = 1;
+	}
+}
+
+uint16_t xgpu_vulkan_surface_synth_register_trellis_osnm(const char *timg_path)
+{
+	uint32_t i;
+	struct xgpu_vulkan_image *oi;
+	uint16_t slot;
+
+	if (!timg_path || !timg_path[0] || !xgpu_vulkan_rt_ready())
+		return 0u;
+	for (i = 0u; i < synth.trellis_osnm_cache_count; i++)
+	{
+		if (strcmp(synth.trellis_osnm_cache[i].path, timg_path) == 0)
+			return synth.trellis_osnm_cache[i].slot;
+	}
+	if (synth.trellis_osnm_cache_count >= 64u)
+		return 0u;
+	oi = surface_synth_load_timg_file(timg_path);
+	if (!oi)
+		return 0u;
+	slot = xgpu_vulkan_rt_register_host_image(oi, XGPU_VULKAN_RT_HOST_TEX_NORMAL);
+	if (!slot)
+	{
+		xgpu_vulkan_image_destroy(oi);
+		return 0u;
+	}
+	{
+		uint32_t idx = synth.trellis_osnm_cache_count++;
+
+		snprintf(synth.trellis_osnm_cache[idx].path, sizeof(synth.trellis_osnm_cache[idx].path), "%s", timg_path);
+		synth.trellis_osnm_cache[idx].img = oi;
+		synth.trellis_osnm_cache[idx].slot = slot;
+		host_logf(HOST_LOG_INFO, "surface_synth: [trellis-rock] registered per-rock OSNM %s -> slot %u",
+			timg_path, (unsigned)slot);
+	}
+	return slot;
+}
+
 void xgpu_vulkan_surface_synth_reset(void)
 {
 	int i;
@@ -2197,6 +2524,63 @@ void xgpu_vulkan_surface_synth_reset(void)
 	synth.arch_scenery_gen = 0u;
 	synth.arch_retry_frames = 0u;
 	synth.arch_scan_done = 0;
+	if (synth.trellis_published)
+	{
+		struct xgpu_pbr_material zero_lut;
+
+		memset(&zero_lut, 0, sizeof(zero_lut));
+		xgpu_vulkan_lt2_materials_set_synthetic(XGPU_SURFACE_SYNTH_ROCK_PBR_MAT_ID, &zero_lut);
+	}
+	for (p = 0u; p < 3u; p++)
+	{
+		if (synth.trellis_rock_imgs[p])
+		{
+			xgpu_vulkan_rt_unregister_host_image(synth.trellis_rock_imgs[p]);
+			xgpu_vulkan_image_destroy(synth.trellis_rock_imgs[p]);
+			synth.trellis_rock_imgs[p] = NULL;
+		}
+		if (synth.trellis_sandstone_imgs[p])
+		{
+			xgpu_vulkan_rt_unregister_host_image(synth.trellis_sandstone_imgs[p]);
+			xgpu_vulkan_image_destroy(synth.trellis_sandstone_imgs[p]);
+			synth.trellis_sandstone_imgs[p] = NULL;
+		}
+		if (synth.trellis_snow_imgs[p])
+		{
+			xgpu_vulkan_rt_unregister_host_image(synth.trellis_snow_imgs[p]);
+			xgpu_vulkan_image_destroy(synth.trellis_snow_imgs[p]);
+			synth.trellis_snow_imgs[p] = NULL;
+		}
+		if (synth.trellis_moss_imgs[p])
+		{
+			xgpu_vulkan_rt_unregister_host_image(synth.trellis_moss_imgs[p]);
+			xgpu_vulkan_image_destroy(synth.trellis_moss_imgs[p]);
+			synth.trellis_moss_imgs[p] = NULL;
+		}
+	}
+	if (synth.trellis_osnm_fallback_img)
+	{
+		xgpu_vulkan_rt_unregister_host_image(synth.trellis_osnm_fallback_img);
+		xgpu_vulkan_image_destroy(synth.trellis_osnm_fallback_img);
+		synth.trellis_osnm_fallback_img = NULL;
+	}
+	for (p = 0u; p < synth.trellis_osnm_cache_count; p++)
+	{
+		if (synth.trellis_osnm_cache[p].img)
+		{
+			xgpu_vulkan_rt_unregister_host_image(synth.trellis_osnm_cache[p].img);
+			xgpu_vulkan_image_destroy(synth.trellis_osnm_cache[p].img);
+			synth.trellis_osnm_cache[p].img = NULL;
+		}
+		synth.trellis_osnm_cache[p].slot = 0u;
+		synth.trellis_osnm_cache[p].path[0] = '\0';
+	}
+	synth.trellis_osnm_cache_count = 0u;
+	synth.trellis_scenery_gen = 0u;
+	synth.trellis_attempted = 0;
+	synth.trellis_loaded = 0;
+	synth.trellis_published = 0;
+	synth.trellis_logged = 0;
 	synth.vertex_shader = VK_NULL_HANDLE;
 	synth.fragment_shader = VK_NULL_HANDLE;
 	synth.sampler = VK_NULL_HANDLE;
@@ -2213,6 +2597,7 @@ void xgpu_vulkan_surface_synth_frame(uint64_t frame)
 	surface_synth_bake_weapons_frame();
 	surface_synth_bake_terrain_frame();
 	surface_synth_bake_arch_frame();
+	surface_synth_publish_trellis_rocks_frame();
 }
 
 static int surface_synth_ready(void)

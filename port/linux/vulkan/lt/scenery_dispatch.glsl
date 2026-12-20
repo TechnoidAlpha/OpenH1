@@ -295,6 +295,13 @@ struct ScenerySurfaceIn
     float b2_mask;        // multipurpose R / specular mask
     float b2_detail;      // multipurpose B / detail mask
     vec3 ill_rgb;         // classic self-illumination RGB (for secondary multi_est)
+    bool has_vertex_ao;   // true when baked per-vertex AO (TRELLIS rock) is present
+    float vertex_ao;      // interpolated baked per-vertex AO in [0, 1]
+    bool has_osnm_uv;     // true when per-rock 1024px OSNM UV2 is packed in tangent slot
+    uint osnm_slot;       // bindless hit_textures[] slot for per-rock OSNM
+    vec2 osnm_uv;
+    vec2 osnm_dux;
+    vec2 osnm_duy;
 #ifndef SCENERY_DISPATCH_FRAGMENT
     bool has_albedo;      // true when albedo_slot is valid in hit_textures[] (compute mode)
     uint albedo_slot;     // bindless hit_textures[] slot for LOD/gradient taps (pistol/glove)
@@ -349,6 +356,39 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
 #ifdef SCENERY_DISPATCH_HAS_TERRAIN
     if (s.sc_fam == PT_MAT_SCENERY_FAMILY_ROCK)
     {
+#if defined(HIT_TEXTURES) && defined(PBR_MAT_WORD)
+        if (s.has_vertex_ao && scenery_rock_trellis_available())
+        {
+            vec3 lp = s.has_local_geo ? s.local_pos
+                : (s.has_local ? scenery_dispatch_world_to_local(s.to_world, s.world_pos) : s.world_pos);
+            vec3 rock_base = s.raw_diffuse;
+#ifndef SCENERY_DISPATCH_FRAGMENT
+            if (s.sc_prof != 0 && s.has_albedo && s.albedo_slot > 0u && s.albedo_slot < HIT_TEXTURES)
+            {
+                // High-mip smooth retail sample: keeps Halo 1's exact per-rock/per-map color palette
+                // while eliminating 2001 blurry cow-spots and UV-island sawtooth seams.
+                uint a_slot = min(s.albedo_slot, HIT_TEXTURES - 1u);
+                vec3 m4 = pow(clamp(textureLod(hit_textures[nonuniformEXT(a_slot)], s.uv, 4.0).rgb, 0.0, 1.0), vec3(2.2));
+                vec3 m5 = pow(clamp(textureLod(hit_textures[nonuniformEXT(a_slot)], s.uv, 5.0).rgb, 0.0, 1.0), vec3(2.2));
+                vec3 smooth_col = mix(m4, m5, 0.5);
+                float sl = max(dot(smooth_col, vec3(0.2126, 0.7152, 0.0722)), 0.02);
+                float rl = max(dot(s.raw_diffuse, vec3(0.2126, 0.7152, 0.0722)), 0.02);
+                vec3 raw_chroma = clamp(s.raw_diffuse / rl, vec3(0.4), vec3(2.2));
+                vec3 sm_chroma  = clamp(smooth_col / sl, vec3(0.4), vec3(2.2));
+                rock_base = (s.sc_prof == 1)
+                    ? sl * mix(sm_chroma, raw_chroma, 0.45)
+                    : mix(m5, s.raw_diffuse, 0.15);
+            }
+#endif
+            scenery_rock_trellis_eval(s.quality, s.world_pos, lp, s.to_world, s.has_local,
+                s.face_n, s.eye_pos, rock_base, s.px, s.has_derivs, s.dpx, s.dpy,
+                s.ground_h, s.sc_prof, s.vertex_ao,
+                s.has_osnm_uv, s.osnm_slot, s.osnm_uv, s.osnm_dux, s.osnm_duy,
+                o.diffuse, o.normal, o.roughness, o.f0, o.f90);
+            o.disable_toksvig = true;
+            return true;
+        }
+#endif
         scenery_rock_eval(s.quality, s.world_pos, s.face_n, s.eye_pos,
             s.raw_diffuse, s.px, s.ground_h, s.sc_prof,
             o.diffuse, o.normal, o.roughness, o.f0, o.f90);

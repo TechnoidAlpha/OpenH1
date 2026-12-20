@@ -105,11 +105,16 @@ int xgpu_vulkan_surface_synth_resolve(const char *material_name,
 #define XGPU_SURFACE_SYNTH_ARCH_BAKE_SIZE 512u
 #define XGPU_SURFACE_SYNTH_ARCH_LUT_MAT_ID 4094u
 #define XGPU_SURFACE_SYNTH_ARCH_LUT_MAGIC 0x41524300u
+#define XGPU_SURFACE_SYNTH_ROCK_PBR_MAT_ID 4093u
+#define XGPU_SURFACE_SYNTH_ROCK_PBR_MAGIC 0x54524B32u
 
 /* Advance the LRU frame counter and run bounded load-time Human, Chief, FP weapon/hand,
  * and tileable terrain/rock PBR LUT baking with Toksvig mips once per scenery_gen (called
  * once per frame on the render thread). */
 void xgpu_vulkan_surface_synth_frame(uint64_t frame);
+
+/* Register a per-rock 1024px OSNM .timg into the bindless host texture table (cached per map, freed on reset). */
+uint16_t xgpu_vulkan_surface_synth_register_trellis_osnm(const char *timg_path);
 
 /* Free all cached synthesized textures (called on map unload / device reset / shader reload). */
 void xgpu_vulkan_surface_synth_reset(void);

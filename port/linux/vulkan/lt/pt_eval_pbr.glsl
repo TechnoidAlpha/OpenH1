@@ -415,6 +415,13 @@ struct PbrEvalContext
     uint instance_tint;    // packed RGBA8 instance tint (SCENE_INSTANCE_CLUSTER for clutter, 0 if none)
     vec3 inst_si;          // model instance self-illumination color (gamma RGB)
     vec3 inst_cc;          // model instance change color (gamma RGB, vec3(1.0) default)
+    bool has_vertex_ao;    // true when per-vertex baked AO (0xA000 tag) is present
+    float vertex_ao;       // interpolated per-vertex AO in [0, 1] (default 1.0)
+    bool has_osnm_uv;      // true when per-rock 1024px OSNM UV2 is packed in tangent slot
+    uint osnm_slot;        // bindless hit_textures[] slot for per-rock OSNM (0 = fallback)
+    vec2 osnm_uv;
+    vec2 osnm_dux;
+    vec2 osnm_duy;
 };
 
 PbrEvalContext pbr_eval_context_init()
@@ -454,6 +461,13 @@ PbrEvalContext pbr_eval_context_init()
     ctx.instance_tint = 0u;
     ctx.inst_si = vec3(0.0);
     ctx.inst_cc = vec3(1.0);
+    ctx.has_vertex_ao = false;
+    ctx.vertex_ao = 1.0;
+    ctx.has_osnm_uv = false;
+    ctx.osnm_slot = 0u;
+    ctx.osnm_uv = vec2(0.0);
+    ctx.osnm_dux = vec2(0.0);
+    ctx.osnm_duy = vec2(0.0);
     return ctx;
 }
 
@@ -1649,6 +1663,13 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             sc_in.b2_mask = b2.r;
             sc_in.b2_detail = b2.b;
             sc_in.ill_rgb = glow;
+            sc_in.has_vertex_ao = ctx.has_vertex_ao;
+            sc_in.vertex_ao = ctx.vertex_ao;
+            sc_in.has_osnm_uv = ctx.has_osnm_uv;
+            sc_in.osnm_slot = ctx.osnm_slot;
+            sc_in.osnm_uv = ctx.osnm_uv;
+            sc_in.osnm_dux = ctx.osnm_dux;
+            sc_in.osnm_duy = ctx.osnm_duy;
 #ifndef SCENERY_DISPATCH_FRAGMENT
             sc_in.has_albedo = has_albedo;
             sc_in.albedo_slot = hot.albedo_slot;

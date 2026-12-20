@@ -376,12 +376,44 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
     vec3 ldy_sum = vec3(0.0);
     vec3 lt_sum = vec3(0.0);
     float flip = 1.0;
+#ifdef SCENERY_DISPATCH_HAS_TERRAIN
+    float v_ao_sum = 0.0;
+    bool has_v_ao = false;
+    bool has_osnm_uv = false;
+    uint osnm_slot = 0u;
+    vec2 osnm_uv_sum = vec2(0.0);
+    vec2 osnm_dux_sum = vec2(0.0);
+    vec2 osnm_duy_sum = vec2(0.0);
+#endif
     for (int c = 0; c < 3; c++)
     {
         uint idx = v_idx[c];
         uint attr_at = attributes + idx * 6u;
         if ((table.words[attr_at + 5u] & 1u) != 0u)
             flip = -1.0;
+#ifdef SCENERY_DISPATCH_HAS_TERRAIN
+        uint w4 = table.words[attr_at + 4u];
+        uint w4_hi = w4 >> 16u;
+        if ((w4_hi & 0xF000u) == 0xA000u)
+        {
+            has_v_ao = true;
+            v_ao_sum += w[c] * (float(w4 & 0xFFFFu) * (1.0 / 65535.0));
+            uint os_id = w4_hi & 0x0FFFu;
+            if (os_id != 0u)
+            {
+                has_osnm_uv = true;
+                osnm_slot = os_id;
+                vec2 u2 = unpackUnorm2x16(table.words[attr_at + 3u]);
+                osnm_uv_sum += w[c] * u2;
+                osnm_dux_sum += dw_dx[c] * u2;
+                osnm_duy_sum += dw_dy[c] * u2;
+            }
+        }
+        else
+        {
+            v_ao_sum += w[c];
+        }
+#endif
 
         vec3 ln, lt;
         if (skinned != 0u)
@@ -576,6 +608,15 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
     ctx.dny = dgeo_dy;
     ctx.cone_width = max(length(dpx), length(dpy));
     ctx.frame_at = primary_u.scene_at.z;
+#ifdef SCENERY_DISPATCH_HAS_TERRAIN
+    ctx.has_vertex_ao = has_v_ao;
+    ctx.vertex_ao = has_v_ao ? clamp(v_ao_sum, 0.0, 1.0) : 1.0;
+    ctx.has_osnm_uv = has_osnm_uv;
+    ctx.osnm_slot = osnm_slot;
+    ctx.osnm_uv = osnm_uv_sum;
+    ctx.osnm_dux = osnm_dux_sum;
+    ctx.osnm_duy = osnm_duy_sum;
+#endif
     if (pbr_domain == PBR_DOMAIN_CLUTTER)
         ctx.instance_tint = table.words[inst_at + SCENE_INSTANCE_CLUSTER];
 #ifdef SCENERY_DISPATCH_GLSL

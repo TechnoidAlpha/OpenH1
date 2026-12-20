@@ -415,6 +415,7 @@ void rt_refine_mesh_free(struct rt_refine_mesh *mesh)
 	free(mesh->uv);
 	free(mesh->nodes2);
 	free(mesh->weights2);
+	free(mesh->ao);
 	free(mesh->tris);
 	free(mesh->mats);
 	memset(mesh, 0, sizeof(*mesh));
@@ -439,6 +440,13 @@ int rt_refine_mesh_reserve(struct rt_refine_mesh *mesh, uint32_t vcap, uint32_t 
 		float    *nu = (float *)realloc(mesh->uv,  (size_t)cap * 2u * sizeof(float));
 		uint16_t *n2 = (uint16_t *)realloc(mesh->nodes2, (size_t)cap * 2u * sizeof(uint16_t));
 		float    *nw = (float *)realloc(mesh->weights2, (size_t)cap * 2u * sizeof(float));
+		int       need_ao = (mesh->has_ao || mesh->ao) ? 1 : 0;
+		float    *na = NULL;
+		if (need_ao)
+		{
+			na = (float *)realloc(mesh->ao, (size_t)cap * sizeof(float));
+			if (na) mesh->ao = na;
+		}
 		if (np) mesh->pos = np;
 		if (nn) mesh->nrm = nn;
 		if (nt) mesh->tan = nt;
@@ -446,9 +454,17 @@ int rt_refine_mesh_reserve(struct rt_refine_mesh *mesh, uint32_t vcap, uint32_t 
 		if (nu) mesh->uv  = nu;
 		if (n2) mesh->nodes2 = n2;
 		if (nw) mesh->weights2 = nw;
-		if (!np || !nn || !nt || !nb || !nu || !n2 || !nw)
+		if (!np || !nn || !nt || !nb || !nu || !n2 || !nw || (need_ao && !na))
 			return 0;
 		mesh->vcap = cap;
+	}
+	if (mesh->has_ao && !mesh->ao && mesh->vcap > 0u)
+	{
+		mesh->ao = (float *)malloc((size_t)mesh->vcap * sizeof(float));
+		if (!mesh->ao)
+			return 0;
+		for (uint32_t i = 0u; i < mesh->vcount; i++)
+			mesh->ao[i] = -1.0f;
 	}
 	if (tcap > mesh->tcap)
 	{
@@ -6117,6 +6133,8 @@ struct rtm_subpart_d
 	uint16_t                 mat_id;
 	int                      is_opaque;
 	int                      max_nodes;
+	uint8_t                  has_ao;
+	char                     osnm_path[256];
 };
 
 static void rtm_subpart_free(struct rtm_subpart_d *sp)
@@ -6322,8 +6340,18 @@ static int rtm_append_subpart_to_mesh(struct rt_refine_mesh *dst, const struct r
 		return 1;
 	uint32_t vbase = dst->vcount;
 	uint32_t tbase = dst->tcount;
+	int dst_had_ao = dst->has_ao ? 1 : 0;
+	if (sp->has_ao > dst->has_ao)
+		dst->has_ao = sp->has_ao;
+	if (sp->osnm_path[0] && !dst->osnm_path[0])
+		snprintf(dst->osnm_path, sizeof(dst->osnm_path), "%s", sp->osnm_path);
 	if (!rt_refine_mesh_reserve(dst, vbase + sp->vcount, tbase + sp->tcount))
 		return 0;
+	if (dst->has_ao && !dst_had_ao && dst->ao)
+	{
+		for (uint32_t i = 0u; i < vbase; i++)
+			dst->ao[i] = -1.0f;
+	}
 
 	for (uint32_t i = 0; i < sp->vcount; i++)
 	{
@@ -6333,19 +6361,27 @@ static int rtm_append_subpart_to_mesh(struct rt_refine_mesh *dst, const struct r
 		double t[3] = { sv->t[0], sv->t[1], sv->t[2] };
 		double b[3] = { sv->b[0], sv->b[1], sv->b[2] };
 		if (v3_unit(n) <= 1e-12) { n[0] = 0.0; n[1] = 0.0; n[2] = 1.0; }
-		double dnt = v3_dot(n, t);
-		t[0] -= n[0] * dnt; t[1] -= n[1] * dnt; t[2] -= n[2] * dnt;
-		if (v3_unit(t) <= 1e-8)
+		if (sp->has_ao == 2u)
 		{
-			double ref[3] = { fabs(n[0]) < 0.9 ? 1.0 : 0.0, fabs(n[0]) < 0.9 ? 0.0 : 1.0, 0.0 };
-			v3_cross(n, ref, t);
-			v3_unit(t);
+			/* Preserve raw OSNM UV2 [0,1] untouched (do NOT Gram-Schmidt or normalize). */
+			b[0] = 0.0; b[1] = 0.0; b[2] = 1.0;
 		}
-		double cn[3];
-		v3_cross(n, t, cn);
-		double hand = (v3_dot(cn, b) < 0.0) ? -1.0 : 1.0;
-		b[0] = cn[0] * hand; b[1] = cn[1] * hand; b[2] = cn[2] * hand;
-		v3_unit(b);
+		else
+		{
+			double dnt = v3_dot(n, t);
+			t[0] -= n[0] * dnt; t[1] -= n[1] * dnt; t[2] -= n[2] * dnt;
+			if (v3_unit(t) <= 1e-8)
+			{
+				double ref[3] = { fabs(n[0]) < 0.9 ? 1.0 : 0.0, fabs(n[0]) < 0.9 ? 0.0 : 1.0, 0.0 };
+				v3_cross(n, ref, t);
+				v3_unit(t);
+			}
+			double cn[3];
+			v3_cross(n, t, cn);
+			double hand = (v3_dot(cn, b) < 0.0) ? -1.0 : 1.0;
+			b[0] = cn[0] * hand; b[1] = cn[1] * hand; b[2] = cn[2] * hand;
+			v3_unit(b);
+		}
 
 		dst->pos[vi * 3u + 0u] = (float)sv->p[0];
 		dst->pos[vi * 3u + 1u] = (float)sv->p[1];
@@ -6371,6 +6407,8 @@ static int rtm_append_subpart_to_mesh(struct rt_refine_mesh *dst, const struct r
 		dst->nodes2[vi * 2u + 1u]   = n1;
 		dst->weights2[vi * 2u + 0u] = w0;
 		dst->weights2[vi * 2u + 1u] = w1;
+		if (dst->has_ao && dst->ao)
+			dst->ao[vi] = sp->has_ao ? (float)rtm_clamp(sv->ao, 0.0, 1.0) : -1.0f;
 	}
 
 	for (uint32_t t = 0; t < sp->tcount; t++)
@@ -10408,6 +10446,362 @@ done:
 #undef scenery_rock_refine_mesh
 #undef SCENERY_ROCK_STANDALONE
 
+/* ---------- Opt-in TRELLIS.2 multi-biome rock sidecar loader (HALO_RT_TRELLIS_ROCKS) ---------- */
+
+static int rtm_trellis_probe_dir(const char *cand)
+{
+	char mpath[1024];
+	FILE *fp;
+	if (!cand || !cand[0])
+		return 0;
+	if (snprintf(mpath, sizeof(mpath), "%s/rocks.manifest", cand) >= (int)sizeof(mpath))
+		return 0;
+	fp = fopen(mpath, "r");
+	if (!fp)
+		return 0;
+	fclose(fp);
+	return 1;
+}
+
+static const char *rtm_trellis_rocks_dir(void)
+{
+	static char resolved[1024];
+	static int checked = 0;
+	const char *env = getenv("HALO_RT_TRELLIS_ROCKS");
+	if (!env || !env[0] || strcmp(env, "0") == 0)
+		return NULL;
+	if (strcmp(env, "1") != 0 && strcmp(env, "on") != 0 && strcmp(env, "true") != 0)
+		return env;
+	if (!checked)
+	{
+		const char *data_root = getenv("HALO_DATA_ROOT");
+		checked = 1;
+		resolved[0] = '\0';
+		if (data_root && data_root[0])
+		{
+			char cand[1024];
+			if (snprintf(cand, sizeof(cand), "%s/trellis_rocks", data_root) < (int)sizeof(cand) &&
+			    rtm_trellis_probe_dir(cand))
+			{
+				snprintf(resolved, sizeof(resolved), "%s", cand);
+			}
+		}
+		if (!resolved[0] && rtm_trellis_probe_dir("assets/trellis_rocks"))
+			snprintf(resolved, sizeof(resolved), "%s", "assets/trellis_rocks");
+		if (!resolved[0] && rtm_trellis_probe_dir("share/openh1/trellis_rocks"))
+			snprintf(resolved, sizeof(resolved), "%s", "share/openh1/trellis_rocks");
+	}
+	return resolved[0] ? resolved : NULL;
+}
+
+static int rtm_trellis_log_once(uint64_t key)
+{
+	static uint64_t seen[128];
+	static uint32_t seen_count = 0u;
+	for (uint32_t i = 0u; i < seen_count; ++i)
+	{
+		if (seen[i] == key)
+			return 0;
+	}
+	if (seen_count < 128u)
+		seen[seen_count++] = key;
+	return 1;
+}
+
+struct rtm_rock_manifest_entry
+{
+	uint32_t tag_hash;
+	uint32_t tcount;
+	double   ref_size[3];
+	double   ref_ctr[3];
+	double   slug_size[3];
+	double   slug_ctr[3];
+	char     model_tag[128];
+	char     slug[64];
+};
+
+static struct rtm_rock_manifest_entry g_rock_manifest[256];
+static uint32_t g_rock_manifest_count = 0u;
+static int g_rock_manifest_state = 0; /* 0=unloaded, 1=loading, 2=ready */
+
+static void rtm_ensure_rock_manifest_loaded(const char *dir)
+{
+	int st = __atomic_load_n(&g_rock_manifest_state, __ATOMIC_ACQUIRE);
+	if (st == 2)
+		return;
+	int expected = 0;
+	if (__atomic_compare_exchange_n(&g_rock_manifest_state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+	{
+		char mpath[1024];
+		g_rock_manifest_count = 0u;
+		if (dir && snprintf(mpath, sizeof(mpath), "%s/rocks.manifest", dir) < (int)sizeof(mpath))
+		{
+			FILE *fp = fopen(mpath, "r");
+			if (fp)
+			{
+				char line[512];
+				while (fgets(line, sizeof(line), fp) && g_rock_manifest_count < 256u)
+				{
+					struct rtm_rock_manifest_entry e;
+					if (line[0] == '#' || line[0] == '\n' || line[0] == '\r')
+						continue;
+					memset(&e, 0, sizeof(e));
+					if (sscanf(line, "%127s %u %lf %lf %lf %lf %lf %lf %63s %lf %lf %lf %lf %lf %lf",
+						e.model_tag, &e.tcount,
+						&e.ref_size[0], &e.ref_size[1], &e.ref_size[2],
+						&e.ref_ctr[0], &e.ref_ctr[1], &e.ref_ctr[2],
+						e.slug,
+						&e.slug_size[0], &e.slug_size[1], &e.slug_size[2],
+						&e.slug_ctr[0], &e.slug_ctr[1], &e.slug_ctr[2]) == 15)
+					{
+						e.tag_hash = rt_mesh_refine_tag_hash(e.model_tag);
+						g_rock_manifest[g_rock_manifest_count++] = e;
+					}
+				}
+				fclose(fp);
+				fprintf(stderr, "[trellis-rock] loaded %u entries from %s\n", g_rock_manifest_count, mpath);
+			}
+		}
+		__atomic_store_n(&g_rock_manifest_state, 2, __ATOMIC_RELEASE);
+	}
+	else
+	{
+		while (__atomic_load_n(&g_rock_manifest_state, __ATOMIC_ACQUIRE) != 2)
+		{
+		}
+	}
+}
+
+static int rtm_load_trellis_rock(struct rtm_subpart_d *sp, const char *shader, uint32_t tag,
+	int campaign, int tier)
+{
+	const char *dir = rtm_trellis_rocks_dir();
+	const struct rtm_rock_manifest_entry *best = NULL;
+	double best_d2 = 1e30;
+	int perm_idx = 0;
+	double sp_min[3], sp_max[3], sp_size[3], sp_ctr[3];
+	double fit_scale[3] = { 1.0, 1.0, 1.0 };
+	double fit_shift[3] = { 0.0, 0.0, 0.0 };
+	int do_fit = 0;
+	int use_lod1 = (tier >= 1) ? 1 : 0;
+	char fpath[1024];
+	FILE *fp = NULL;
+	uint32_t hdr[4];
+	uint32_t vert_count = 0u, tri_count = 0u;
+	float *vdata = NULL;
+	uint32_t *idata = NULL;
+	struct rtm_subpart_d dst = { 0 };
+	int ok = 0;
+
+	(void)campaign;
+	(void)shader;
+	if (!dir || tier < 0 || tier > 2 || !sp || !sp->is_opaque || sp->vcount == 0u)
+		return 0;
+
+	rtm_ensure_rock_manifest_loaded(dir);
+	if (g_rock_manifest_count == 0u)
+		return 0;
+
+	sp_min[0] = sp_max[0] = sp->verts[0].p[0];
+	sp_min[1] = sp_max[1] = sp->verts[0].p[1];
+	sp_min[2] = sp_max[2] = sp->verts[0].p[2];
+	for (uint32_t i = 1u; i < sp->vcount; ++i)
+	{
+		for (int d = 0; d < 3; ++d)
+		{
+			double c = sp->verts[i].p[d];
+			if (c < sp_min[d]) sp_min[d] = c;
+			if (c > sp_max[d]) sp_max[d] = c;
+		}
+	}
+	for (int d = 0; d < 3; ++d)
+	{
+		sp_size[d] = sp_max[d] - sp_min[d];
+		sp_ctr[d] = 0.5 * (sp_min[d] + sp_max[d]);
+	}
+
+	/* Data-driven match: exact (model_tag hash, triangle count), disambiguating multi-perm
+	 * models by nearest node-0 AABB size + center. */
+	for (uint32_t i = 0u; i < g_rock_manifest_count; ++i)
+	{
+		const struct rtm_rock_manifest_entry *e = &g_rock_manifest[i];
+		if (e->tag_hash != tag || e->tcount != sp->tcount)
+			continue;
+		double d2 = 0.0;
+		for (int d = 0; d < 3; ++d)
+		{
+			double ds = sp_size[d] - e->ref_size[d];
+			double dc = sp_ctr[d] - e->ref_ctr[d];
+			d2 += ds * ds + 0.5 * dc * dc;
+		}
+		if (d2 < best_d2)
+		{
+			best_d2 = d2;
+			best = e;
+			perm_idx = (int)(i & 0x7Fu);
+		}
+	}
+	if (!best)
+		return 0;
+
+	/* Auto-fit canonical slug mesh if incoming variant is scaled/shifted (e.g. small/gigantic/snowrock). */
+	if (sp_size[0] > 1e-4 && sp_size[1] > 1e-4 && sp_size[2] > 1e-4 &&
+	    best->slug_size[0] > 1e-4 && best->slug_size[1] > 1e-4 && best->slug_size[2] > 1e-4)
+	{
+		double sx = sp_size[0] / best->slug_size[0];
+		double sy = sp_size[1] / best->slug_size[1];
+		double sz = sp_size[2] / best->slug_size[2];
+		int scale_diff = (fabs(sx - 1.0) > 0.035 || fabs(sy - 1.0) > 0.035 || fabs(sz - 1.0) > 0.035);
+		if (!scale_diff) { sx = 1.0; sy = 1.0; sz = 1.0; }
+		double tx = sp_ctr[0] - best->slug_ctr[0] * sx;
+		double ty = sp_ctr[1] - best->slug_ctr[1] * sy;
+		double tz = sp_ctr[2] - best->slug_ctr[2] * sz;
+		int shift_diff = (fabs(tx) > 0.02 || fabs(ty) > 0.02 || fabs(tz) > 0.02);
+		if (!shift_diff) { tx = 0.0; ty = 0.0; tz = 0.0; }
+		if (scale_diff || shift_diff)
+		{
+			fit_scale[0] = sx; fit_scale[1] = sy; fit_scale[2] = sz;
+			fit_shift[0] = tx; fit_shift[1] = ty; fit_shift[2] = tz;
+			do_fit = 1;
+		}
+	}
+
+	/* Tier-aware LOD selection: tier >= 1 tries <slug>_lod1.trock (~4.5K tris) first. */
+	if (use_lod1 && snprintf(fpath, sizeof(fpath), "%s/%s_lod1.trock", dir, best->slug) < (int)sizeof(fpath))
+		fp = fopen(fpath, "rb");
+	if (!fp)
+	{
+		use_lod1 = 0;
+		if (snprintf(fpath, sizeof(fpath), "%s/%s.trock", dir, best->slug) >= (int)sizeof(fpath))
+			return 0;
+		fp = fopen(fpath, "rb");
+	}
+	if (!fp)
+	{
+		uint64_t mkey = ((uint64_t)tag << 8) | (uint64_t)(perm_idx & 0x7F) | (1ULL << 7);
+		if (rtm_trellis_log_once(mkey))
+			fprintf(stderr, "[trellis-rock] manifest %s -> %s.trock (missing, fallback)\n", best->model_tag, best->slug);
+		return 0;
+	}
+	if (fread(hdr, sizeof(uint32_t), 4u, fp) != 4u || hdr[0] != 0x54524B31u || (hdr[1] != 1u && hdr[1] != 2u))
+		goto done;
+	uint32_t vstride = (hdr[1] == 2u) ? 11u : 9u;
+	vert_count = hdr[2];
+	tri_count = hdr[3];
+	if (vert_count == 0u || vert_count > 500000u || tri_count == 0u || tri_count > 500000u)
+		goto done;
+
+	vdata = (float *)malloc((size_t)vert_count * vstride * sizeof(float));
+	idata = (uint32_t *)malloc((size_t)tri_count * 3u * sizeof(uint32_t));
+	if (!vdata || !idata)
+		goto done;
+	if (fread(vdata, sizeof(float), (size_t)vert_count * vstride, fp) != (size_t)vert_count * vstride ||
+	    fread(idata, sizeof(uint32_t), (size_t)tri_count * 3u, fp) != (size_t)tri_count * 3u)
+		goto done;
+	for (uint32_t i = 0u; i < tri_count * 3u; ++i)
+	{
+		if (idata[i] >= vert_count)
+			goto done;
+	}
+
+	if (!rtm_subpart_reserve(&dst, vert_count, tri_count))
+		goto done;
+	dst.vcount = vert_count;
+	dst.tcount = tri_count;
+	dst.mat_id = sp->mat_id;
+	dst.is_opaque = sp->is_opaque;
+	dst.max_nodes = sp->max_nodes;
+	dst.has_ao = (hdr[1] == 2u) ? 2u : 1u;
+	dst.osnm_path[0] = '\0';
+	if (hdr[1] == 2u)
+		snprintf(dst.osnm_path, sizeof(dst.osnm_path), "%s/%s_osnm.timg", dir, best->slug);
+	memset(dst.verts, 0, (size_t)vert_count * sizeof(*dst.verts));
+	for (uint32_t i = 0u; i < vert_count; ++i)
+	{
+		const float *sv = vdata + (size_t)i * vstride;
+		struct rt_refine_vert_d *v = dst.verts + i;
+		v->w0 = 1.0;
+		v->n0 = 0;
+		v->n1 = -1;
+		if (do_fit)
+		{
+			v->p[0] = (double)sv[0] * fit_scale[0] + fit_shift[0];
+			v->p[1] = (double)sv[1] * fit_scale[1] + fit_shift[1];
+			v->p[2] = (double)sv[2] * fit_scale[2] + fit_shift[2];
+			v->n[0] = (double)sv[3] / fit_scale[0];
+			v->n[1] = (double)sv[4] / fit_scale[1];
+			v->n[2] = (double)sv[5] / fit_scale[2];
+		}
+		else
+		{
+			v->p[0] = (double)sv[0]; v->p[1] = (double)sv[1]; v->p[2] = (double)sv[2];
+			v->n[0] = (double)sv[3]; v->n[1] = (double)sv[4]; v->n[2] = (double)sv[5];
+		}
+		if (v3_unit(v->n) <= 1e-12) { v->n[0] = 0.0; v->n[1] = 0.0; v->n[2] = 1.0; }
+		v->uv[0] = (double)sv[6];
+		v->uv[1] = (double)sv[7];
+		v->ao = rtm_clamp((double)sv[8], 0.0, 1.0);
+		if (hdr[1] == 2u)
+		{
+			v->t[0] = rtm_clamp((double)sv[9], 0.0, 1.0);
+			v->t[1] = rtm_clamp((double)sv[10], 0.0, 1.0);
+			v->t[2] = 0.0;
+		}
+	}
+	if (hdr[1] == 2u)
+	{
+		for (uint32_t i = 0u; i < tri_count * 3u; ++i)
+			dst.tris[i] = idata[i];
+	}
+	else
+	{
+		for (uint32_t i = 0u; i < tri_count; ++i)
+		{
+			struct rt_refine_vert_d *v[3];
+			for (int j = 0; j < 3; ++j)
+			{
+				uint32_t vi = idata[i * 3u + (uint32_t)j];
+				dst.tris[i * 3u + (uint32_t)j] = vi;
+				v[j] = &dst.verts[vi];
+			}
+			double a = v[1]->uv[0] - v[0]->uv[0], b = v[1]->uv[1] - v[0]->uv[1];
+			double c = v[2]->uv[0] - v[0]->uv[0], d = v[2]->uv[1] - v[0]->uv[1];
+			double det = a * d - b * c;
+			if (fabs(det) < 1e-16) continue;
+			for (int k = 0; k < 3; ++k)
+			{
+				double x = v[1]->p[k] - v[0]->p[k], y = v[2]->p[k] - v[0]->p[k];
+				for (int j = 0; j < 3; ++j)
+				{
+					v[j]->t[k] += (x * d - y * b) / det;
+					v[j]->b[k] += (y * a - x * c) / det;
+				}
+			}
+		}
+		for (uint32_t i = 0u; i < vert_count; ++i)
+			rtm_vert_reorth_tbn(dst.verts + i, dst.verts[i].n);
+	}
+	rtm_subpart_free(sp);
+	*sp = dst;
+	ok = 1;
+	{
+		uint64_t lkey = ((uint64_t)tag << 8) | (uint64_t)(perm_idx & 0x3F) | ((uint64_t)(use_lod1 & 1) << 6);
+		if (rtm_trellis_log_once(lkey))
+		{
+			fprintf(stderr,
+				"[trellis-rock] %s tier=%d -> %s%s.trock (%u verts, %u tris%s)\n",
+				best->model_tag, tier, best->slug, use_lod1 ? "_lod1" : "",
+				vert_count, tri_count, do_fit ? ", fitted" : "");
+		}
+	}
+done:
+	if (!ok) rtm_subpart_free(&dst);
+	free(vdata);
+	free(idata);
+	if (fp) fclose(fp);
+	return ok;
+}
+
 static int rtm_rock_study_enabled(void)
 {
 	const char *env = getenv("HALO_RT_ROCK_STUDY");
@@ -13153,6 +13547,7 @@ static int rtm_build_recipe_internal(
 	int used_ghost_r7_fallback = 0;
 	const char *ghost_fallback_reason = NULL;
 	int used_rock_study = 0;
+	int used_trellis_rock = 0;
 	int used_pickups_r3 = 0;
 	int used_health_pack_r3 = 0;
 	const char *first_solid_shader = NULL;
@@ -13370,7 +13765,13 @@ static int rtm_build_recipe_internal(
 						}
 						else if (recipe_id == RT_RECIPE_GENERIC_RELIEF)
 						{
-							if (!is_skinned && rtm_rock_study_enabled() &&
+							if (!is_skinned && rtm_trellis_rocks_dir() &&
+								rtm_load_trellis_rock(&sp, sname, in->model_tag_hash, in->is_campaign_map, tier))
+							{
+								used_trellis_rock = 1;
+								ref_ok = 1;
+							}
+							else if (!is_skinned && rtm_rock_study_enabled() &&
 								rtm_study_beach(&sp, sname, in->model_tag_hash, in->is_campaign_map, tier, max_t))
 							{
 								used_rock_study = 1;
@@ -13500,6 +13901,12 @@ static int rtm_build_recipe_internal(
 			exp_provider = "scenery_pickups_r3";
 			act_provider = "scenery_pickups_r3";
 			log_source = "retail_procedural";
+		}
+		else if (used_trellis_rock)
+		{
+			exp_provider = "generic_relief";
+			act_provider = "trellis_rock";
+			log_source = "sidecar_trock";
 		}
 		else if (used_rock_study)
 		{

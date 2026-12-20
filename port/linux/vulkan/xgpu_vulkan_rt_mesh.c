@@ -10,6 +10,7 @@ Render thread alone, as the core.
 
 #include "xgpu_vulkan_rt_internal.h"
 #include "rt_mesh_report.h"
+#include "xgpu_vulkan_surface_synth.h"
 
 static void rt_mesh_report_record_upgrade(const struct rt_refine_upgrade *u, int declined, uint64_t blas_bytes)
 {
@@ -644,6 +645,10 @@ static int rt_mesh_upload_refined(const struct rt_refine_upgrade *u, int replace
 		tri_mats = mats_resolved;
 	}
 
+	uint16_t osnm_slot = (rm->has_ao == 2u && rm->osnm_path[0])
+		? xgpu_vulkan_surface_synth_register_trellis_osnm(rm->osnm_path) : 0u;
+	uint32_t osnm_hi = 0xA000u | (osnm_slot ? (uint32_t)(osnm_slot & 0x0FFFu) : 1u);
+
 	/* Pack full FP32 UVs and FP32-derived oct16 normals/tangents with preserved handedness */
 	for (index = 0; index < vertex_count; index++)
 	{
@@ -657,8 +662,29 @@ static int rt_mesh_upload_refined(const struct rt_refine_upgrade *u, int replace
 		attrs[index].uv[0] = rm->uv[index * 2u + 0u];
 		attrs[index].uv[1] = rm->uv[index * 2u + 1u];
 		attrs[index].normal = rt_fold_oct16(n);
-		attrs[index].tangent = rt_fold_oct16(tv);
-		attrs[index].lightmap_uv = 0u;
+		if (rm->has_ao == 2u && rm->ao && rm->ao[index] >= 0.0f)
+		{
+			float ao = rm->ao[index];
+			float u2 = tv[0], v2 = tv[1];
+			if (ao < 0.0f) ao = 0.0f; else if (ao > 1.0f) ao = 1.0f;
+			if (u2 < 0.0f) u2 = 0.0f; else if (u2 > 1.0f) u2 = 1.0f;
+			if (v2 < 0.0f) v2 = 0.0f; else if (v2 > 1.0f) v2 = 1.0f;
+			attrs[index].tangent = (uint32_t)lroundf(u2 * 65535.0f) | ((uint32_t)lroundf(v2 * 65535.0f) << 16u);
+			attrs[index].lightmap_uv = (osnm_hi << 16u) | (uint32_t)lroundf(ao * 65535.0f);
+		}
+		else if (rm->has_ao && rm->ao && rm->ao[index] >= 0.0f)
+		{
+			float ao = rm->ao[index];
+			if (ao < 0.0f) ao = 0.0f;
+			else if (ao > 1.0f) ao = 1.0f;
+			attrs[index].tangent = rt_fold_oct16(tv);
+			attrs[index].lightmap_uv = (0xA000u << 16u) | (uint32_t)lroundf(ao * 65535.0f);
+		}
+		else
+		{
+			attrs[index].tangent = rt_fold_oct16(tv);
+			attrs[index].lightmap_uv = 0u;
+		}
 		attrs[index].flags = (cx * b[0] + cy * b[1] + cz * b[2] < 0.0f) ?
 			XGPU_WORLD_RT_VERTEX_BITANGENT_NEGATIVE : 0u;
 

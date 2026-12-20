@@ -65,9 +65,12 @@ struct rt_refine_mesh
 	float    *uv;       /* 2 * vcount (unscaled [0, 1] UVs, FP32) */
 	uint16_t *nodes2;   /* 2 * vcount (bone indices) */
 	float    *weights2; /* 2 * vcount (w0, w1 with w0 + w1 = 1) */
+	float    *ao;       /* vcount (optional baked vertex AO in [0, 1], -1 for non-trellis subparts, NULL if absent) */
 	uint32_t *tris;     /* 3 * tcount (32-bit triangle indices) */
 	uint16_t *mats;     /* tcount (per-triangle material ID) */
 	uint32_t  vcount;
+	uint8_t   has_ao;   /* 1 if ao[] is populated, 2 if OSNM uv2 packed */
+	char      osnm_path[256]; /* optional per-rock <slug>_osnm.timg */
 	uint32_t  tcount;
 	uint32_t  vcap;
 	uint32_t  tcap;
@@ -90,6 +93,7 @@ struct rt_refine_vert_d
 	int16_t  n1;    /* secondary bone index (-1 if rigid single-bone) */
 	double   w0;
 	double   w1;
+	double   ao;    /* optional baked vertex AO in [0, 1] */
 };
 
 /* ---------- generic C11 SHA-256 & retail UV fingerprinting ---------- */
