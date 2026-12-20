@@ -88,9 +88,10 @@ enum royale_loot_kit_action
 /* the host's look at a player's unit each tick: phase and state (royale.h's
 enums), whether this unit had the kit (or was kept), whether it holds a
 weapon. The start kit goes to a unit of the lobby or the drop, again to one
-that fell out of its Pelican with none (the seat drops what a rider holds);
-a gulag fighter's and a gulag winner's weapons, and a redeployed one's, are
-theirs */
+that fell out of its Pelican with none; a gulag fighter's and a gulag
+winner's weapons, and a redeployed one's, are theirs (a rider keeps what
+they hold: a winner comes down with the gulag's pistol and the rounds left
+in it) */
 short royale_loot_kit_action(short phase, short state, boolean kitted, boolean armed);
 
 /* the lobby's and the drop's sweep: a loose item is the map's own (deleted)

@@ -1969,11 +1969,14 @@ static const struct config_setting config_settings[] =
 		"Experimental and unfinished, for testing: an extra game type in the\n"
 		"menus. Leave it false." },
 	{ "game.glassed", _config_boolean, "false", "HALO_GLASSED", _environment_value, _platform_all,
-		"Experimental and unfinished, for testing: another extra game type in\n"
-		"the menus. Leave it false." },
+		"Glassed, for testing: a battle royale on The Silent Cartographer, for\n"
+		"squads of two or solos. Fire takes the island, a first death is fought\n"
+		"out in the gulag, and the last squad wins. true: adds its game type to\n"
+		"the menus. The host's counts." },
 	{ "game.duel", _config_boolean, "false", "HALO_DUEL", _environment_value, _platform_all,
-		"Experimental and unfinished, for testing: a round-based extra game\n"
-		"type in the menus. Leave it false." },
+		"Duel, for testing: two players fight with one life a round, the winner\n"
+		"stays on and the rest wait in line. true: adds its game type to the\n"
+		"menus. The host's counts." },
 	{ "game.spectate_on_death", _config_string, "\"off\"", "HALO_SPECTATE_ON_DEATH", _environment_value,
 		_platform_all,
 		"While you are dead in co-op or a team game, waiting to respawn:\n"
