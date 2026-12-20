@@ -182,9 +182,7 @@ void main()
         //   v_color_kind.a  = per-instance border / moisture / boulder-collar dryness [0..1]
         float blade_dry = clamp(v_uv.y, 0.0, 1.0);
         float inst_dry = clamp(v_color_kind.a, 0.0, 1.0);
-        float dist_agg = smoothstep(6.0, 26.0, depth);
         float dist_far = smoothstep(14.0, 40.0, depth);
-        bool is_forest_fern = (biome == BIOME_FOREST && proto_id == 4u);
         bool is_mid_carpet  = (proto_id == 2u);
         bool is_macro_tuft  = (proto_id == 3u);
         float tip_curve = smoothstep(0.10, 0.96, h);
@@ -197,8 +195,8 @@ void main()
         vec3 bio_tip;
         if (biome == BIOME_FOREST)
         {
-            bio_body = is_forest_fern ? vec3(0.040, 0.165, 0.026) : vec3(0.048, 0.188, 0.030);
-            bio_tip  = is_forest_fern ? vec3(0.095, 0.275, 0.042) : vec3(0.118, 0.305, 0.046);
+            bio_body = vec3(0.048, 0.188, 0.030);
+            bio_tip  = vec3(0.118, 0.305, 0.046);
         }
         else if (biome == BIOME_BEACH)
         {
@@ -231,7 +229,7 @@ void main()
                 ? mix(0.46, 0.64, dist_far)
                 : (is_mid_carpet
                     ? mix(0.36, 0.54, dist_far)
-                    : (is_forest_fern ? 0.22 : mix(0.30, 0.48, dist_far)));
+                    : mix(0.30, 0.48, dist_far));
             albedo = mix(albedo, turf_target, soil_w * (1.0 - 0.30 * dry_total));
 
             // Ground blade roots into deep shadowed chlorophyll humus matching terrain_pbr.glsl's turf bed
@@ -241,8 +239,7 @@ void main()
         }
 
         // Softly cure border / rock-collar blades toward warm sun-cured meadow straw (never chalk-tan)
-        float extra_dry = is_forest_fern ? 0.0 :
-            (max(0.0, inst_dry - blade_dry * 0.5) * smoothstep(0.08, 0.78, inst_dry));
+        float extra_dry = max(0.0, inst_dry - blade_dry * 0.5) * smoothstep(0.08, 0.78, inst_dry);
         float cure_w = clamp(extra_dry * mix(0.42, 0.85, h), 0.0, 0.68);
         if (cure_w > 0.001)
         {
@@ -286,34 +283,24 @@ void main()
         //     RT-shadow-gated backlit subsurface scattering!
         float tip_trans = smoothstep(0.12, 0.88, h);
         float rib_micro = clutter_noise3(v_world_pos * 28.0) * (1.0 - smoothstep(4.0, 16.0, depth));
-        if (is_forest_fern)
-        {
-            roughness = clamp(mix(0.70, 0.48, h) + 0.03 * rib_micro + 0.14 * dist_agg, 0.46, 0.84);
-            f0 = vec3(0.022, 0.027, 0.017) * mix(1.0, 0.68, dist_agg);
-            f90 = mix(vec3(0.20, 0.28, 0.11), vec3(0.13, 0.17, 0.07), dist_agg);
-            foliage_trans = mix(0.16, 0.42, tip_trans) * mix(1.0, 0.65, dist_far);
-        }
-        else
-        {
-            float green_r = mix(0.74, 0.48, h) + 0.04 * rib_micro;
-            float straw_r = mix(0.84, 0.66, h) + 0.03 * rib_micro;
-            float macro_r_bias = is_macro_tuft ? 0.12 : (is_mid_carpet ? 0.06 : 0.0);
-            roughness = clamp(mix(green_r, straw_r, dry_total) + macro_r_bias + 0.14 * dist_far, 0.46, 0.86);
+        float green_r = mix(0.74, 0.48, h) + 0.04 * rib_micro;
+        float straw_r = mix(0.84, 0.66, h) + 0.03 * rib_micro;
+        float macro_r_bias = is_macro_tuft ? 0.12 : (is_mid_carpet ? 0.06 : 0.0);
+        roughness = clamp(mix(green_r, straw_r, dry_total) + macro_r_bias + 0.14 * dist_far, 0.46, 0.86);
 
-            float far_spec_t = max(dist_far, is_macro_tuft ? 0.55 : (is_mid_carpet ? 0.25 : 0.0));
-            float f0_s = mix(mix(0.025, 0.017, dry_total), 0.015, far_spec_t);
-            f0 = vec3(f0_s * 0.90, f0_s * 1.08, f0_s * 0.72);
+        float far_spec_t = max(dist_far, is_macro_tuft ? 0.55 : (is_mid_carpet ? 0.25 : 0.0));
+        float f0_s = mix(mix(0.025, 0.017, dry_total), 0.015, far_spec_t);
+        f0 = vec3(f0_s * 0.90, f0_s * 1.08, f0_s * 0.72);
 
-            vec3 f90_live  = vec3(0.19, 0.27, 0.10);
-            vec3 f90_straw = vec3(0.20, 0.16, 0.07);
-            vec3 f90_far   = vec3(0.12, 0.16, 0.06);
-            f90 = mix(mix(f90_live, f90_straw, dry_total), f90_far, far_spec_t);
+        vec3 f90_live  = vec3(0.19, 0.27, 0.10);
+        vec3 f90_straw = vec3(0.20, 0.16, 0.07);
+        vec3 f90_far   = vec3(0.12, 0.16, 0.06);
+        f90 = mix(mix(f90_live, f90_straw, dry_total), f90_far, far_spec_t);
 
-            float live_tr = mix(0.14, 0.44, tip_trans);
-            float dry_tr  = mix(0.08, 0.24, tip_trans);
-            foliage_trans = mix(live_tr, dry_tr, dry_total) * mix(1.0, 0.60, dist_far) *
-                (is_macro_tuft ? 0.78 : 1.0);
-        }
+        float live_tr = mix(0.14, 0.44, tip_trans);
+        float dry_tr  = mix(0.08, 0.24, tip_trans);
+        foliage_trans = mix(live_tr, dry_tr, dry_total) * mix(1.0, 0.60, dist_far) *
+            (is_macro_tuft ? 0.78 : 1.0);
     }
     else if (biome == BIOME_SNOW)
     {

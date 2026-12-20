@@ -923,23 +923,23 @@ def test_wave57a_ecological_field_micro_ring_and_humus_coupling(tmp_path):
                 XGPU_TERRAIN_CLUTTER_MAX_INSTANCES, sizeof(*insts));
             assert(insts != NULL);
 
-            /* 2. Open sunlit meadow: ferns must stay sparse (< 3% of grass), NOT wall-to-wall */
+            /* 2. Open sunlit meadow: pure fine-blade grass ONLY (Wave 58 retired ferns & tall seed stalks) */
             build_test_mesh(&open_bsp, 0);
             n_open = xgpu_terrain_standalone_scatter(&open_bsp, mat_names, XGPU_SCENERY_ROCK_FOREST,
                 NULL, 0u, eye, fwd, insts, XGPU_TERRAIN_CLUTTER_MAX_INSTANCES, pf, pc);
-            open_ferns = pc[4];
-            open_grass = pc[0] + pc[1] + pc[4] + pc[5];
+            open_ferns = pc[4] + pc[5];
+            open_grass = pc[0] + pc[1];
             assert(n_open > 1000u && open_grass > 1000u);
-            assert((double)open_ferns / (double)open_grass < 0.03);
+            assert(open_ferns == 0u);
 
-            /* 3. Shaded cliff-enclosed pocket: ferns must cluster strongly (> 3x open meadow density) */
+            /* 3. Shaded cliff-enclosed pocket: pure fine-blade grass ONLY, zero fern rosettes */
             build_test_mesh(&cliff_bsp, 1);
             n_cliff = xgpu_terrain_standalone_scatter(&cliff_bsp, mat_names, XGPU_SCENERY_ROCK_FOREST,
                 NULL, 0u, eye, fwd, insts, XGPU_TERRAIN_CLUTTER_MAX_INSTANCES, pf, pc);
-            cliff_ferns = pc[4];
-            cliff_grass = pc[0] + pc[1] + pc[4] + pc[5];
+            cliff_ferns = pc[4] + pc[5];
+            cliff_grass = pc[0] + pc[1];
             assert(n_cliff > 1000u && cliff_grass > 1000u);
-            assert(cliff_ferns > open_ferns * 3u);
+            assert(cliff_ferns == 0u);
 
             free(insts);
             xgpu_terrain_mesh_output_free(&open_bsp);
@@ -950,6 +950,287 @@ def test_wave57a_ecological_field_micro_ring_and_humus_coupling(tmp_path):
         encoding="utf-8",
     )
     binary = tmp_path / "test_wave57a_terrain"
+    subprocess.run(
+        [
+            cc,
+            "-std=gnu89",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-DXGPU_TERRAIN_STANDALONE",
+            f"-I{vulkan_dir}",
+            str(vulkan_dir / "xgpu_vulkan_terrain.c"),
+            str(harness),
+            "-lm",
+            "-o",
+            str(binary),
+        ],
+        check=True,
+    )
+    subprocess.run([str(binary)], check=True)
+
+
+def test_wave58_pure_blade_meadow_and_worn_path_preservation(tmp_path):
+    """Verify Wave 58:
+    1. CLUTTER_ARCH_WOODLAND_FERN and CLUTTER_ARCH_TALL_SEED_GRASS are retired from all biome
+       meadow slots (cap[4] == 0, cap[5] == 0) with budgets reallocated cleanly to pure slender
+       Halo 1 fine-blade grass summing to exact 65536u across all 5 biomes.
+    2. Worn dirt, sand, red-ochre, grey gravel, and mud paths on BEACH, DESERT, and FOREST —
+       even on shaders named 'grass' and even with inverted c10 alpha — produce grass_mask == 0.0
+       and zero grass instances on the path, while green meadow pixels produce lush grass with
+       natural verge height tapering.
+    3. All 5 biomes in terrain_pbr.glsl preserve worn paths with zero [[dont_unroll]]."""
+    vulkan_dir = bake.ROOT.parent.parent / "port" / "linux" / "vulkan"
+    lt_dir = vulkan_dir / "lt"
+
+    terrain_c = (vulkan_dir / "xgpu_vulkan_terrain.c").read_text(encoding="utf-8")
+    scatter_src = (lt_dir / "lt2_clutter_scatter.comp").read_text(encoding="utf-8")
+    cull_src = (lt_dir / "lt2_clutter_cull.comp").read_text(encoding="utf-8")
+    vert_src = (lt_dir / "lt2_clutter_draw.vert").read_text(encoding="utf-8")
+    frag_src = (lt_dir / "lt2_clutter_draw.frag").read_text(encoding="utf-8")
+    terrain_pbr = (lt_dir / "terrain_pbr.glsl").read_text(encoding="utf-8")
+
+    # Zero [[dont_unroll]] in any touched shader
+    for name, src in [
+        ("lt2_clutter_scatter.comp", scatter_src),
+        ("lt2_clutter_cull.comp", cull_src),
+        ("lt2_clutter_draw.vert", vert_src),
+        ("lt2_clutter_draw.frag", frag_src),
+        ("terrain_pbr.glsl", terrain_pbr),
+    ]:
+        assert "dont_unroll" not in src, f"{name} must never use [[dont_unroll]]"
+
+    # Zero active WOODLAND_FERN or TALL_SEED_GRASS entries in g_biome_clutter_specs
+    specs_start = terrain_c.index("g_biome_clutter_specs[5]")
+    specs_end = terrain_c.index("terrain_biome_clutter_spec_get", specs_start)
+    specs_block = terrain_c[specs_start:specs_end]
+    assert "CLUTTER_ARCH_WOODLAND_FERN" not in specs_block
+    assert "CLUTTER_ARCH_TALL_SEED_GRASS" not in specs_block
+
+    # Path verge tapering + flat road stone clearance + all-biome path preservation in shaders
+    assert "float verge_h = mix(0.38, 1.0, smoothstep(0.16, 0.58, grass_mask));" in scatter_src
+    assert "flat_path_center" in scatter_src
+    assert "max(0.85, gdom)" not in scatter_src
+    assert "max(0.80, gdom_desert)" not in scatter_src
+    assert "trail_compact" in terrain_pbr
+    assert "path_compact" in terrain_pbr
+    assert "path_tread" in terrain_pbr
+    assert "warm_trail" in terrain_pbr
+    assert "moss_apron_ok" in terrain_pbr
+
+    cc = shutil.which("clang") or shutil.which("cc") or shutil.which("gcc")
+    if not cc:
+        pytest.skip("C compiler unavailable")
+
+    harness = tmp_path / "test_wave58_paths.c"
+    harness.write_text(
+        r"""
+        #include <assert.h>
+        #include <math.h>
+        #include <stdint.h>
+        #include <stdlib.h>
+        #include <string.h>
+        #include "xgpu_vulkan_terrain.h"
+
+        static void build_plane_mesh(struct xgpu_terrain_mesh_output *out)
+        {
+            const uint32_t N = 16u;
+            uint32_t x, y, t = 0u, v;
+
+            memset(out, 0, sizeof(*out));
+            out->vertex_count = (N + 1u) * (N + 1u);
+            out->tri_count = N * N * 2u;
+            out->opaque_count = out->tri_count;
+            out->ground_tri_count = out->tri_count;
+            out->positions = (float *)calloc((size_t)out->vertex_count * 3u, sizeof(float));
+            out->attrs = (struct xgpu_terrain_rt_vertex *)calloc(out->vertex_count, sizeof(*out->attrs));
+            out->indices = (uint32_t *)calloc((size_t)out->tri_count * 3u, sizeof(uint32_t));
+            out->tri_materials = (uint16_t *)calloc(out->tri_count, sizeof(uint16_t));
+            out->tri_is_ground = (uint8_t *)calloc(out->tri_count, 1u);
+
+            for (y = 0u; y <= N; y++)
+            {
+                for (x = 0u; x <= N; x++)
+                {
+                    v = y * (N + 1u) + x;
+                    out->positions[v * 3u + 0u] = (float)x - 8.0f;
+                    out->positions[v * 3u + 1u] = (float)y - 8.0f;
+                    out->positions[v * 3u + 2u] = 0.0f;
+                    out->attrs[v].uv[0] = (float)x / (float)N;
+                    out->attrs[v].uv[1] = (float)y / (float)N;
+                }
+            }
+            for (y = 0u; y < N; y++)
+            {
+                for (x = 0u; x < N; x++)
+                {
+                    uint32_t v00 = y * (N + 1u) + x;
+                    uint32_t v10 = v00 + 1u;
+                    uint32_t v01 = v00 + (N + 1u);
+                    uint32_t v11 = v01 + 1u;
+                    out->indices[t * 3u + 0u] = v00;
+                    out->indices[t * 3u + 1u] = v10;
+                    out->indices[t * 3u + 2u] = v11;
+                    out->tri_materials[t] = 0u;
+                    out->tri_is_ground[t] = 1u;
+                    t++;
+                    out->indices[t * 3u + 0u] = v00;
+                    out->indices[t * 3u + 1u] = v11;
+                    out->indices[t * 3u + 2u] = v01;
+                    out->tri_materials[t] = 0u;
+                    out->tri_is_ground[t] = 1u;
+                    t++;
+                }
+            }
+        }
+
+        int main(void)
+        {
+            uint32_t pf[XGPU_TERRAIN_CLUTTER_PROTO_COUNT], pc[XGPU_TERRAIN_CLUTTER_PROTO_COUNT];
+            uint32_t b, p;
+
+            /* 1. Exact 65536 budget sums & zero WOODLAND_FERN / TALL_SEED_GRASS budgets across all 5 biomes */
+            for (b = 0u; b < 5u; b++)
+            {
+                float ratios[3] = { -1.0f, 0.20f, 0.85f };
+                int ri;
+                for (ri = 0; ri < 3; ri++)
+                {
+                    uint32_t sum = 0u;
+                    xgpu_terrain_compute_proto_budgets(b, ratios[ri], pf, pc);
+                    assert(pc[4] == 0u);
+                    assert(pc[5] == 0u);
+                    for (p = 0u; p < XGPU_TERRAIN_CLUTTER_PROTO_COUNT; p++)
+                        sum += pc[p];
+                    assert(sum == XGPU_TERRAIN_CLUTTER_MAX_INSTANCES);
+                }
+            }
+
+            /* 2. Worn-path grass_mask == 0.0 across BEACH, DESERT, FOREST — even on shaders named "grass",
+             *    both has_blend_a = 0 and has_blend_a = 1, including inverted c10 mud alpha (a = 0)! */
+            for (b = 0u; b < 3u; b++)
+            {
+                int hb;
+                for (hb = 0; hb <= 1; hb++)
+                {
+                    /* Brown dirt Warthog road (a30/beavercreek) */
+                    assert(xgpu_terrain_standalone_sample_grass_mask(b, 1, hb, 120u, 96u, 62u, 220u) == 0.0f);
+                    assert(xgpu_terrain_standalone_sample_grass_mask(b, 1, hb, 120u, 96u, 62u, 110u) == 0.0f);
+                    /* Tan sandy cliffside trail (b30) */
+                    assert(xgpu_terrain_standalone_sample_grass_mask(b, 1, hb, 148u, 126u, 82u, 180u) == 0.0f);
+                    assert(xgpu_terrain_standalone_sample_grass_mask(b, 1, hb, 148u, 126u, 82u, 20u) == 0.0f);
+                    /* Red-ochre canyon road (bloodgulch/a50) */
+                    assert(xgpu_terrain_standalone_sample_grass_mask(b, 1, hb, 145u, 96u, 60u, 200u) == 0.0f);
+                    assert(xgpu_terrain_standalone_sample_grass_mask(b, 1, hb, 145u, 96u, 60u, 10u) == 0.0f);
+                    /* Neutral grey gravel/rock path */
+                    assert(xgpu_terrain_standalone_sample_grass_mask(b, 1, hb, 110u, 110u, 108u, 10u) == 0.0f);
+                    /* Green meadow pixels MUST produce strong grass_mask */
+                    assert(xgpu_terrain_standalone_sample_grass_mask(b, 1, hb, 62u, 105u, 36u, 12u) >= 0.80f);
+                }
+            }
+            /* c10 swamp_a inverted alpha: brown mud at a=0 stays 0.0; green fungal moss at a=220 grows grass! */
+            assert(xgpu_terrain_standalone_sample_grass_mask(XGPU_SCENERY_ROCK_FOREST, 1, 1, 96u, 92u, 42u, 0u) == 0.0f);
+            assert(xgpu_terrain_standalone_sample_grass_mask(XGPU_SCENERY_ROCK_FOREST, 1, 1, 48u, 74u, 22u, 220u) >= 0.70f);
+            /* Blood Gulch olive-green grass hill (a=10, g/r ~ 0.82) grows lush grass while bare red sand stays 0.0 */
+            assert(xgpu_terrain_standalone_sample_grass_mask(XGPU_SCENERY_ROCK_DESERT, 0, 1, 98u, 88u, 52u, 10u) >= 0.75f);
+            /* SNOW & VOLCANIC always 0.0 even on green-tinted pixels */
+            assert(xgpu_terrain_standalone_sample_grass_mask(XGPU_SCENERY_ROCK_SNOW, 1, 1, 60u, 120u, 40u, 0u) == 0.0f);
+            assert(xgpu_terrain_standalone_sample_grass_mask(XGPU_SCENERY_ROCK_VOLCANIC, 1, 1, 60u, 120u, 40u, 0u) == 0.0f);
+
+            /* 3. End-to-end scatter on a shader named "grass" with a brown worn path down the middle (u in 0.35..0.65):
+             *    ZERO grass instances inside x in [-1.8, +1.8], lush pure fine-blade grass on meadow flanks,
+             *    ZERO proto 4/5 instances, and shorter verge scale near trail edges vs deep meadow! */
+            {
+                const char *mat_names[1] = { "levels/a30/shaders/a30_grass" };
+                struct xgpu_terrain_mesh_output bsp;
+                struct xgpu_terrain_clutter_instance *insts;
+                uint8_t tex[64u * 4u * 4u];
+                uint32_t tx, ty, i, n;
+                float eye[3] = { 0.0f, 0.0f, 0.5f };
+                float fwd[3] = { 1.0f, 0.0f, 0.0f };
+
+                build_plane_mesh(&bsp);
+                insts = (struct xgpu_terrain_clutter_instance *)calloc(
+                    XGPU_TERRAIN_CLUTTER_MAX_INSTANCES, sizeof(*insts));
+                assert(insts != NULL);
+
+                for (ty = 0u; ty < 4u; ty++)
+                {
+                    for (tx = 0u; tx < 64u; tx++)
+                    {
+                        uint8_t *px = tex + (ty * 64u + tx) * 4u;
+                        float u = ((float)tx + 0.5f) / 64.0f;
+                        float d_mid = fabsf(u - 0.5f);
+                        if (d_mid < 0.14f)
+                        {
+                            /* Worn brown dirt Warthog road center (x in [-2.24, +2.24]) */
+                            px[0] = 128u; px[1] = 102u; px[2] = 68u; px[3] = 220u;
+                        }
+                        else if (d_mid < 0.25f)
+                        {
+                            /* Trampled trail-edge verge (grass_mask ~ 0.17..0.32 -> short tapered blades) */
+                            px[0] = 98u; px[1] = 102u; px[2] = 54u; px[3] = 165u;
+                        }
+                        else
+                        {
+                            /* Rich green Halo 1 highland meadow (grass_mask = 1.0 -> full blade height) */
+                            px[0] = 64u; px[1] = 108u; px[2] = 38u; px[3] = 10u;
+                        }
+                    }
+                }
+
+                for (b = 0u; b < 3u; b++)
+                {
+                    int hb;
+                    for (hb = 0; hb <= 1; hb++)
+                    {
+                        uint32_t path_grass = 0u, meadow_grass = 0u, verge_n = 0u, deep_n = 0u;
+                        double verge_s = 0.0, deep_s = 0.0;
+
+                        n = xgpu_terrain_standalone_scatter_with_tex(&bsp, mat_names, b, NULL, 0u,
+                            0u, tex, 64u, 4u, hb, eye, fwd, insts, XGPU_TERRAIN_CLUTTER_MAX_INSTANCES, pf, pc);
+                        assert(n > 500u);
+                        assert(pc[4] == 0u && pc[5] == 0u);
+                        for (i = 0u; i < n; i++)
+                        {
+                            uint32_t pid = insts[i].proto_flags & 0xFFu;
+                            float px_w = insts[i].xform[0][3];
+                            float sc = sqrtf(
+                                insts[i].xform[0][0] * insts[i].xform[0][0] +
+                                insts[i].xform[1][0] * insts[i].xform[1][0] +
+                                insts[i].xform[2][0] * insts[i].xform[2][0]);
+                            if (pid >= 6u)
+                                continue;
+                            assert(pid <= 3u);
+                            if (fabsf(px_w) < 1.8f)
+                                path_grass++;
+                            else if (fabsf(px_w) > 4.6f)
+                            {
+                                meadow_grass++;
+                                if (pid <= 1u) { deep_s += sc; deep_n++; }
+                            }
+                            else if (fabsf(px_w) >= 2.5f && fabsf(px_w) <= 3.7f && pid <= 1u)
+                            {
+                                verge_s += sc;
+                                verge_n++;
+                            }
+                        }
+                        assert(path_grass == 0u);
+                        assert(meadow_grass > 300u);
+                        if (verge_n > 20u && deep_n > 20u)
+                            assert((verge_s / (double)verge_n) < (deep_s / (double)deep_n) * 0.85);
+                    }
+                }
+
+                free(insts);
+                xgpu_terrain_mesh_output_free(&bsp);
+            }
+            return 0;
+        }
+        """,
+        encoding="utf-8",
+    )
+    binary = tmp_path / "test_wave58_paths"
     subprocess.run(
         [
             cc,

@@ -64,9 +64,10 @@ uint32_t xgpu_vulkan_scenery_get_rocks(struct xgpu_scenery_rock_footprint *out, 
  *   Wave 57A View-Weighted 64K 4-Tier Grass Blade Carpet (raster-only VisBuf, zero RT TLAS bloat):
  *     - Ultra-Near Micro-Ring (protos 0, 1, tier 2): MICRO_STEP = 0.06 wu (18.3 cm), 0..3.0 wu (0..9.1 m)
  *       with 360-deg safety inner halo (0..2.2 wu) + 203-deg forward cone (funded by trimming behind-camera)
- *     - LOD0 Fine Near Carpet (protos 0, 1, 4, 5): STEP = 0.10 wu (30.5 cm), 0..9.2 wu (0..28 m)
+ *     - LOD0 Fine Near Carpet (protos 0, 1): STEP = 0.10 wu (30.5 cm), 0..9.2 wu (0..28 m)
  *     - LOD1 Mid Seamless Carpet (proto 2): 2x2 checkerboard (0.283 wu = 86 cm), 5.6..22.5 wu (17..68.6 m)
  *     - LOD2 Far Macro Meadow Mats (proto 3): 4x4 checkerboard (0.566 wu = 1.72 m), 16.0..48.0 wu (49..146 m)
+ *     - Protos 4..5 retired (CLUTTER_ARCH_NONE; Bungie's authored bush/pine scenery provides larger flora)
  *     - Stones/Cobbles/Wrack/Talus (protos 6..11): 0..15.2 wu. */
 #define XGPU_TERRAIN_CLUTTER_MICRO_STEP           0.06f
 #define XGPU_TERRAIN_CLUTTER_R_MICRO_SCATTER      4.25f
@@ -193,11 +194,11 @@ int xgpu_terrain_subdivide_and_displace(const struct xgpu_terrain_mesh_input *in
 void xgpu_terrain_mesh_output_free(struct xgpu_terrain_mesh_output *out);
 
 /* Build all 12 data-driven local-space BLAS prototypes for the active outdoor biome:
- *   BEACH:    0..2 near coastal dune grass, 3 mid/far dune macro-tuft, 4..5 sea-oats, 6..7 cobbles, 10..11 wrack
- *   DESERT:   0..1 near meadow grass, 2 arid canyon scrub, 3 mid/far meadow macro-tuft, 4..5 seed grass, 6..11 sandstone
- *   FOREST:   0..1 near woodland grass, 2,4 fern/sedge rosettes, 3 mid/far meadow macro-tuft, 5 tall reed, 6..11 mossy stones
- *   SNOW:     0..5 empty (0 grass), 6..7 snow/ice crust ridges, 8..9 glacial ice shards, 10..11 frost slate
- *   VOLCANIC: 0..5 empty (0 grass), 6..9 fractured basalt/obsidian shards, 10..11 charred volcanic talus */
+ *   BEACH:    0..1 fine coastal dune grass, 2 mid carpet, 3 far macro-tuft, 4..5 empty, 6..7 cobbles, 10..11 wrack
+ *   DESERT:   0..1 fine meadow grass, 2 mid carpet, 3 far macro-tuft, 4..11 empty
+ *   FOREST:   0..1 fine highland grass, 2 mid carpet, 3 far macro-tuft, 4..5 empty, 6..11 mossy stones
+ *   SNOW:     0..9 empty (0 grass), 10..11 frost slate
+ *   VOLCANIC: 0..5 empty (0 grass), 6..11 fractured basalt/obsidian shards */
 int xgpu_terrain_build_prototypes(uint32_t biome,
 	struct xgpu_terrain_clutter_chunk_mesh out_protos[XGPU_TERRAIN_CLUTTER_PROTO_COUNT]);
 void xgpu_terrain_prototypes_free(
@@ -210,8 +211,20 @@ int xgpu_terrain_generate_clutter(const struct xgpu_terrain_mesh_output *bsp,
 void xgpu_terrain_clutter_output_free(struct xgpu_terrain_clutter_output *out);
 
 #ifdef XGPU_TERRAIN_STANDALONE
-/* Standalone verification helper: builds ground spatial grid from bsp and runs the exact
- * production two-zone instance scatterer around (eye, cam_fwd). */
+/* Standalone verification helpers: evaluate exact grass_mask on a single stage0 RGBA8 texel and
+ * run the exact production scatterer around (eye, cam_fwd) with optional stage0 base texture. */
+float xgpu_terrain_standalone_sample_grass_mask(uint32_t biome, int is_grass_name, int has_blend_a,
+	uint8_t r, uint8_t g, uint8_t b, uint8_t a);
+
+uint32_t xgpu_terrain_standalone_scatter_with_tex(const struct xgpu_terrain_mesh_output *bsp,
+	const char *const *material_names, uint32_t biome,
+	const struct xgpu_scenery_rock_footprint *rocks, uint32_t rock_count,
+	uint16_t tex_mat, const uint8_t *tex_rgba, uint32_t tex_w, uint32_t tex_h, int tex_has_blend_a,
+	const float eye[3], const float cam_fwd[3],
+	struct xgpu_terrain_clutter_instance *out_insts, uint32_t max_insts,
+	uint32_t out_proto_first[XGPU_TERRAIN_CLUTTER_PROTO_COUNT],
+	uint32_t out_proto_count[XGPU_TERRAIN_CLUTTER_PROTO_COUNT]);
+
 uint32_t xgpu_terrain_standalone_scatter(const struct xgpu_terrain_mesh_output *bsp,
 	const char *const *material_names, uint32_t biome,
 	const struct xgpu_scenery_rock_footprint *rocks, uint32_t rock_count,

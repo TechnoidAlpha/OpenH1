@@ -388,36 +388,66 @@ void sample_base_tex(int ti, uint is_grass_name, float u, float v, uint biome, f
             vec4 c = mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
             vec3 rgb = clamp(c.rgb, 0.0, 1.0);
             soil_lin = rgb * rgb * (0.82 + 0.18 * rgb);
+            // Wave 58: Chrominance-gated worn-path preservation across ALL biomes (bit-identical with
+            // xgpu_vulkan_terrain.c & terrain_pbr.glsl). Never lets is_grass_name or inverted c10 alpha
+            // overgrow Bungie's painted brown/tan/ochre/mud Warthog roads & footpaths!
             if (biome == BIOME_SNOW || biome == BIOME_VOLCANIC)
             {
                 grass_mask = 0.0;
             }
             else if (biome == BIOME_DESERT)
             {
-                // Strict Halo CE Blood Gulch green-turf chrominance gate (1:1 with terrain_pbr.glsl):
-                // ZERO grass ever spawns on bare red-orange canyon sand/dirt!
-                float gdom_desert = smoothstep(0.005, 0.065, soil_lin.g - soil_lin.r * 0.92);
+                float max_rb = max(soil_lin.r, soil_lin.b);
+                float g_ratio = soil_lin.g / max(soil_lin.r, 0.008);
+                float g_ratio_rb = soil_lin.g / max(max_rb, 0.008);
+                float gdom_desert = smoothstep(1.02, 1.18, g_ratio_rb) *
+                    smoothstep(0.004, 0.025, soil_lin.g - max_rb);
                 if (has_blend_a)
                 {
-                    float blend_g = smoothstep(0.22, 0.58, 1.0 - c.a);
-                    float chroma_ok = smoothstep(-0.04, 0.03, soil_lin.g - soil_lin.r * 0.72);
+                    float blend_g = smoothstep(0.30, 0.66, 1.0 - c.a);
+                    float chroma_ok = smoothstep(0.66, 0.78, g_ratio) *
+                        smoothstep(0.002, 0.018, soil_lin.g - soil_lin.b * 1.15) *
+                        (1.0 - smoothstep(0.22, 0.30, soil_lin.r));
                     grass_mask = clamp(max(blend_g * chroma_ok, gdom_desert), 0.0, 1.0);
                 }
                 else
                 {
-                    grass_mask = (is_grass_name != 0u) ? max(0.80, gdom_desert) : gdom_desert;
+                    grass_mask = gdom_desert;
                 }
             }
-            else
+            else if (biome == BIOME_BEACH)
             {
-                // Match terrain_pbr.glsl 1:1 on BEACH & FOREST
-                float gdom = (biome == BIOME_BEACH)
-                    ? smoothstep(0.015, 0.08, soil_lin.g - max(soil_lin.r, soil_lin.b) * 0.96)
-                    : smoothstep(0.012, 0.09, soil_lin.g - max(soil_lin.r, soil_lin.b) * 0.90);
+                float max_rb = max(soil_lin.r, soil_lin.b);
+                float green_ex = soil_lin.g - max_rb;
+                float g_ratio = soil_lin.g / max(max_rb, 0.008);
+                float chroma_ok = smoothstep(1.01, 1.14, g_ratio) * smoothstep(0.002, 0.012, green_ex);
+                float gdom = smoothstep(1.04, 1.22, g_ratio) * smoothstep(0.004, 0.018, green_ex);
                 if (has_blend_a)
-                    grass_mask = clamp(max(1.0 - c.a, gdom), 0.0, 1.0);
+                {
+                    float blend_g = smoothstep(0.22, 0.62, 1.0 - c.a);
+                    grass_mask = clamp(max(blend_g * chroma_ok, gdom), 0.0, 1.0);
+                }
                 else
-                    grass_mask = (is_grass_name != 0u) ? max(0.85, gdom) : gdom;
+                {
+                    grass_mask = gdom;
+                }
+            }
+            else // BIOME_FOREST (a30, c10, beavercreek, timberland, infinity)
+            {
+                float max_rb = max(soil_lin.r, soil_lin.b);
+                float green_ex = soil_lin.g - max_rb;
+                float g_ratio = soil_lin.g / max(max_rb, 0.008);
+                float chroma_ok = smoothstep(1.00, 1.12, g_ratio) * smoothstep(0.001, 0.010, green_ex);
+                float gdom = smoothstep(1.03, 1.18, g_ratio) * smoothstep(0.003, 0.016, green_ex);
+                if (has_blend_a)
+                {
+                    float blend_g = smoothstep(0.20, 0.58, 1.0 - c.a);
+                    grass_mask = clamp(max(blend_g * chroma_ok, gdom), 0.0, 1.0);
+                }
+                else
+                {
+                    grass_mask = gdom;
+                }
             }
             return;
         }
@@ -673,34 +703,36 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
     float slope_hill = 1.0 - smoothstep(0.58, 0.88, gt.fn.z);
     float grass_p = 0.0;
 
-    // Wave 56B: Continuous carpet coverage directly following Bungie's retail grass_mask!
-    // Uses macro_clump/clump ONLY for organic height undulation & wind-wave variety, NEVER
-    // punching bald circular "mowed island" noise holes out of green Halo 1 meadows.
-    // Preserves 100% strict zero-grass on bare Blood Gulch sand, beach sand, snow, and volcanic rock!
+    // Wave 58: Continuous carpet coverage directly following Bungie's retail grass_mask with
+    // organic path verge density & height tapering (0% grass on worn dirt/sand/ochre/mud paths,
+    // short sparse trampled verge tufts along borders, 100% lush emerald carpet across meadows).
     if (biome == BIOME_DESERT)
     {
         if (grass_mask <= 0.14)
             return;
-        grass_p = mix(0.62, 1.0, smoothstep(0.14, 0.34, grass_mask));
+        grass_p = mix(0.24, 1.0, smoothstep(0.14, 0.48, grass_mask));
         if (slope_hill > 0.01)
-            grass_p = max(grass_p, smoothstep(0.15, 0.30, grass_mask) * 0.96);
+            grass_p = max(grass_p, smoothstep(0.16, 0.42, grass_mask) * 0.96);
     }
     else if (biome == BIOME_BEACH)
     {
-        if (grass_mask <= 0.09)
+        if (grass_mask <= 0.11)
             return;
-        grass_p = mix(0.64, 1.0, smoothstep(0.09, 0.28, grass_mask));
+        grass_p = mix(0.24, 1.0, smoothstep(0.11, 0.44, grass_mask));
         if (slope_hill > 0.01)
-            grass_p = max(grass_p, smoothstep(0.10, 0.24, grass_mask) * 0.96);
+            grass_p = max(grass_p, smoothstep(0.13, 0.38, grass_mask) * 0.96);
     }
     else
     {
-        if (grass_mask <= 0.06)
+        if (grass_mask <= 0.10)
             return;
-        grass_p = mix(0.68, 1.0, smoothstep(0.06, 0.24, grass_mask));
+        grass_p = mix(0.22, 1.0, smoothstep(0.10, 0.42, grass_mask));
         if (slope_hill > 0.01)
-            grass_p = max(grass_p, smoothstep(0.08, 0.22, grass_mask) * 0.96);
+            grass_p = max(grass_p, smoothstep(0.12, 0.36, grass_mask) * 0.96);
     }
+
+    // Natural Path Verge Tapering (Carmack Polish): smooth trampled transition along trail borders
+    float verge_h = mix(0.38, 1.0, smoothstep(0.16, 0.58, grass_mask));
 
     uint soil_pk = pack_soil_meta(soil_lin, rock_collar);
 
@@ -722,7 +754,7 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
         // Coherent valley wind-flow yaw with broad organic swirl + per-mat variation (breaks grid!)
         float swirl = terrain_noise2(plx * 0.22, ply * 0.22, 701u) * 0.95;
         float m_yaw = -0.608 + swirl + (float(mh3 >> 16u) * (1.0 / 65535.0) - 0.5) * 1.15;
-        float mb_dry = 1.0 - smoothstep(0.10, 0.36, grass_mask);
+        float mb_dry = 1.0 - smoothstep(0.12, 0.42, grass_mask);
         float m_straw;
         if (biome == BIOME_DESERT)
             m_straw = clamp(0.04 + 0.24 * mb_dry + 0.14 * rock_collar, 0.0, 0.36);
@@ -731,7 +763,7 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
         else
             m_straw = clamp(0.02 + 0.08 * mb_dry, 0.0, 0.12);
 
-        float m_edge = mix(0.68, 1.0, smoothstep(0.09, 0.36, grass_mask));
+        float m_edge = mix(0.45, 1.0, smoothstep(0.18, 0.58, grass_mask));
         float m_clump_h = 0.84 + 0.36 * macro_clump;
         float m_slope_cov = 1.0 / clamp(gt.fn.z, 0.78, 1.0);
         float m_base = (biome == BIOME_DESERT) ? (0.90 + 0.42 * mr_sz) : (0.96 + 0.44 * mr_sz);
@@ -755,7 +787,7 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
         float r_pal  = float(mh2 & 0xFFFFu) * (1.0 / 65535.0);
         float r_luma = float(mh2 >> 16u) * (1.0 / 65535.0);
         float yaw    = float(mh3 >> 16u) * (TWO_PI / 65535.0);
-        float border_dry = 1.0 - smoothstep(0.09, 0.34, grass_mask);
+        float border_dry = 1.0 - smoothstep(0.12, 0.40, grass_mask);
         float mid_straw;
         if (biome == BIOME_DESERT)
             mid_straw = clamp(0.04 + 0.26 * border_dry + 0.16 * rock_collar, 0.0, 0.36);
@@ -764,7 +796,7 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
         else
             mid_straw = clamp(0.02 + 0.08 * border_dry, 0.0, 0.12);
 
-        float edge_f = mix(0.70, 1.0, smoothstep(0.09, 0.34, grass_mask));
+        float edge_f = mix(0.42, 1.0, smoothstep(0.16, 0.58, grass_mask));
         float clump_h = 0.82 + 0.38 * (0.60 * macro_clump + 0.40 * clump);
         float slope_cov = 1.0 / clamp(gt.fn.z, 0.78, 1.0);
         float scale = (0.94 + 0.34 * r_sz) * edge_f * clump_h * slope_cov;
@@ -818,67 +850,23 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
         straw_w = clamp(0.05 * (1.0 - vigor) + 0.08 * border_dry, 0.0, 0.14);
     }
 
-    // Wave 57A: proto 2 = LOD1 Mid Carpet, proto 3 = LOD2 Far Macro;
-    // Phase 7 Ultra-Near micro-ring emits fine grass {0, 1} only (never duplicates ferns at 0.06 wu);
-    // Phase 1 LOD0 uses {0, 1, 4, 5} with ecological shade-gated FOREST ferns!
-    uint proto_id;
-    float fern_scale_mul = 1.0;
-    if (is_micro)
-    {
-        proto_id = cell_h & 1u;
-    }
-    else if (biome == BIOME_FOREST)
-    {
-        float bog_w = 1.0 - smoothstep(0.045, 0.115, soil_lin.g);
-        float fern_patch = smoothstep(0.56, 0.86,
-            0.65 * (0.5 + 0.5 * terrain_noise2(plx * 0.24 + 3.7, ply * 0.24 - 2.1, 821u)) +
-            0.35 * macro_clump);
-        float understory_shade = clamp(gt.shade_canopy * 0.88 + rock_collar * 0.85 + bog_w * 0.55, 0.0, 1.0);
-        float shade_fern = smoothstep(0.24, 0.72, understory_shade) * (0.35 + 0.65 * fern_patch);
-        float open_pocket = smoothstep(0.76, 0.94, fern_patch) * 0.18;
-        float fern_prob = clamp(shade_fern * 0.30 + open_pocket * 0.16, 0.0, 0.34);
+    // Wave 58: Pure slender Halo 1 fine-blade grass carpet (protos 0, 1); ferns & tall seed stalks
+    // (protos 4, 5) retired. Bungie's authored bush/pine scenery tags own larger flora while our
+    // 3D carpet stays crisp fine blades with subtle organic height/shade variation and verge taper.
+    uint proto_id = cell_h & 1u;
+    float shade_boost = (biome == BIOME_FOREST) ? (1.0 + 0.10 * gt.shade_canopy) : 1.0;
 
-        if (r_type < fern_prob || (rock_collar > 0.28 && (cell_h & 7u) == 0u))
-        {
-            proto_id = 4u;
-            fern_scale_mul = mix(0.78, 1.18, clamp(understory_shade * 0.70 + r_sz * 0.45, 0.0, 1.0));
-        }
-        else if ((grass_mask > 0.42 || bog_w > 0.35) && macro_clump > 0.56 && r_type < fern_prob + 0.06)
-        {
-            proto_id = 5u;
-        }
-        else
-        {
-            proto_id = cell_h & 1u;
-        }
-    }
-    else if (biome == BIOME_DESERT)
-    {
-        proto_id = (grass_mask > 0.50 && straw_w < 0.28 && r_type < 0.06)
-            ? (4u + (cell_h & 1u))
-            : (cell_h & 1u);
-    }
-    else if (grass_mask > 0.42 && straw_w < 0.34 && r_type < 0.07)
-    {
-        proto_id = 4u + (cell_h & 1u);
-    }
-    else
-    {
-        proto_id = cell_h & 1u;
-    }
-
-    float edge_f = 0.68 + 0.32 * smoothstep(0.08, 0.34, grass_mask);
-    float clump_h = 0.80 + 0.44 * (0.55 * macro_clump + 0.45 * clump);
+    float clump_h = (0.80 + 0.44 * (0.55 * macro_clump + 0.45 * clump)) * shade_boost;
     float dry_scale = 1.0 - (biome == BIOME_DESERT ? 0.08 : 0.05) * straw_w;
     float base_scale = is_micro ? (0.86 + 0.22 * r_sz) : (is_coarse ? (1.04 + 0.26 * r_sz) : (0.92 + 0.24 * r_sz));
     float slope_cov = 1.0 / clamp(gt.fn.z, 0.78, 1.0);
-    float scale = base_scale * edge_f * clump_h * dry_scale * slope_cov * fern_scale_mul;
+    float scale = base_scale * verge_h * clump_h * dry_scale * slope_cov;
     uint tint = compute_grass_tint(soil_lin, biome, proto_id, straw_w, r_pal, r_luma);
 
     emit_instance(vec3(px, py, gt.z), gt.fn, yaw, scale, tint, proto_id, tier, lod_q, soil_pk);
 
     // Steep grassy hillside slope-projection companion clump (Phase 1 LOD0 only; Phase 7 is already 0.06 wu dense)
-    if (!is_micro && grass_mask > 0.14 && gt.fn.z < 0.80 && d2 < 5.50 * 5.50)
+    if (!is_micro && grass_mask > 0.16 && gt.fn.z < 0.80 && d2 < 5.50 * 5.50)
     {
         float gxy_len = length(gt.fn.xy);
         if (gxy_len > 1.0e-4)
@@ -902,11 +890,12 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
                     vec3 soil2;
                     float gm2;
                     sample_base_tex(bt2, gt2.is_grass_name, gt2.u, gt2.v, biome, pn2, soil2, gm2);
-                    if (gm2 > 0.14)
+                    if (gm2 > 0.16)
                     {
                         uint p2 = (proto_id ^ 1u) & 1u;
                         float yaw2 = fract(yaw * (1.0 / TWO_PI) + 0.37) * TWO_PI;
-                        float scale2 = clamp(scale * 0.92, 0.78, 1.38);
+                        float verge2 = mix(0.38, 1.0, smoothstep(0.16, 0.58, gm2));
+                        float scale2 = clamp(base_scale * verge2 * clump_h * dry_scale * slope_cov * 0.92, 0.42, 1.38);
                         uint tint2 = compute_grass_tint(soil2, biome, p2, straw_w * 0.85, r_luma, r_sz);
                         uint soil_pk2 = pack_soil_meta(soil2, rc2);
                         emit_instance(vec3(px2, py2, gt2.z), gt2.fn, yaw2, scale2, tint2, p2, TIER_FINE_GRASS, lod_q, soil_pk2);
@@ -1045,7 +1034,10 @@ void eval_stone_cell(int gx, int gy, bool is_outer)
         }
         else if (berm_band > 0.08)
         {
-            float berm_p = berm_band * smoothstep(0.36, 0.82, macro_clump) * 0.34;
+            float coast_keep = has_water_z
+                ? mix(0.25, 1.0, max(slope_w, 1.0 - smoothstep(0.80, 2.40, gt.z - water_z)))
+                : mix(0.35, 1.0, slope_w);
+            float berm_p = berm_band * smoothstep(0.36, 0.82, macro_clump) * 0.34 * coast_keep;
             if (roll >= berm_p)
                 return;
             proto_id = ((cell_h & 1u) == 0u) ? (6u + ((cell_h >> 1u) & 1u)) : (10u + ((cell_h >> 1u) & 1u));
@@ -1061,7 +1053,14 @@ void eval_stone_cell(int gx, int gy, bool is_outer)
     {
         float bog_w = 1.0 - smoothstep(0.05, 0.13, soil_lin.g);
         float geo_w = max(rock_talus * 0.90, slope_w * 0.60);
-        float floor_w = smoothstep(0.32, 0.82, macro_clump) * (0.28 + 0.18 * bog_w);
+        // Keep flat worn Warthog road centers clear of random stones; cluster stones along
+        // boulder aprons, cliff skirts/banks, path margins, and dark mossy bog beds!
+        float flat_path_center = (1.0 - smoothstep(0.02, 0.14, grass_mask))
+                               * smoothstep(0.90, 0.96, gt.fn.z)
+                               * (1.0 - smoothstep(0.04, 0.20, rock_talus))
+                               * smoothstep(0.07, 0.12, soil_lin.r);
+        float floor_w = smoothstep(0.32, 0.82, macro_clump) * (0.26 + 0.18 * bog_w)
+                      * (1.0 - 0.92 * flat_path_center);
         float stone_p = clamp(floor_w + geo_w * (0.48 + 0.52 * macro_clump), 0.0, 0.84);
         if (roll >= stone_p)
             return;
@@ -1087,9 +1086,10 @@ void eval_stone_cell(int gx, int gy, bool is_outer)
     }
     else
     {
-        // VOLCANIC: jagged dark basalt & glassy obsidian shards across ash flats, ridges & rock bases
+        // VOLCANIC: jagged dark basalt & glassy obsidian shards concentrated on ridges, cliff skirts & rock bases
         float geo_w = max(rock_talus * 0.92, steep_talus * 0.82);
-        float band_w = smoothstep(0.28, 0.78, macro_clump) * (0.32 + 0.20 * wash_n);
+        float flat_open = smoothstep(0.93, 0.98, gt.fn.z) * (1.0 - smoothstep(0.05, 0.22, rock_talus));
+        float band_w = smoothstep(0.28, 0.78, macro_clump) * (0.32 + 0.20 * wash_n) * (1.0 - 0.55 * flat_open);
         float stone_p = clamp(band_w + geo_w * (0.50 + 0.50 * macro_clump), 0.0, 0.90);
         if (roll >= stone_p)
             return;

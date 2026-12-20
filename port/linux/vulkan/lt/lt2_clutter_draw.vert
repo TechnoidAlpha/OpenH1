@@ -306,7 +306,6 @@ void main()
     }
 
     // True 0->1 continuous vertical emergence (zero binary pop-in!) + biome-authentic Halo 1 meadow heights
-    bool is_forest_fern = (biome == 2u && proto_id == 4u);
     if (is_macro_tuft)
     {
         lpos.z *= grow;
@@ -319,19 +318,7 @@ void main()
     }
     else if (is_grass)
     {
-        float arch_h = is_forest_fern ? 0.96 : (biome == 2u ? 1.00 : (biome == 1u ? 0.92 : 0.96));
-        if (is_forest_fern)
-        {
-            // Organic per-rosette frond pitch & asymmetry so understory ferns never look like identical flat stars
-            uint fh = clutter_hash_u32(
-                floatBitsToUint(inst_pos.x) * 0x9e3779b1u ^
-                floatBitsToUint(inst_pos.y) * 0x85ebca77u ^ 0x3c6ef372u);
-            float f_pitch = 0.84 + 0.34 * (float(fh & 0xFFu) * (1.0 / 255.0));
-            float f_tilt_x = (float((fh >> 8u) & 0xFFu) * (1.0 / 255.0) - 0.5) * 0.24;
-            float f_tilt_y = (float((fh >> 16u) & 0xFFu) * (1.0 / 255.0) - 0.5) * 0.24;
-            lpos.z += (lpos.x * f_tilt_x + lpos.y * f_tilt_y);
-            arch_h *= f_pitch;
-        }
+        float arch_h = (biome == 2u ? 1.00 : (biome == 1u ? 0.92 : 0.96));
         lpos.z *= arch_h * grow;
         lpos.xy *= mix(0.72, 1.0, grow);
     }
@@ -452,17 +439,9 @@ void main()
             wnorm = normalize(wnorm + vec3(bend_dir * (0.55 * max(bend_len, sim_flatten) * h), 0.35 * sim_flatten * h));
         }
 
-        // Per-archetype wind stiffness: woodland ferns sway gracefully, coastal sea-oats &
-        // meadow waves ride coherent hill-scale gusts (identical wind_amp -> exact motion vectors).
-        float arch_wind = 1.0;
-        if (is_forest_fern)
-            arch_wind = 0.68;
-        else if (biome == 0u && proto_id >= 4u)
-            arch_wind = 1.18;
-
         // Coherent hill-scale wind-wave gusts + blade flutter (strictly rooted at h = 0; damped when flattened).
         vec3 wpos_base = wpos;
-        float wind_amp = cc.fade_params.x * arch_wind * (1.0 - 0.82 * sim_flatten);
+        float wind_amp = cc.fade_params.x * (1.0 - 0.82 * sim_flatten);
         float gust_wave_curr = 0.0;
         float gust_wave_prev = 0.0;
         wpos = apply_grass_wind(wpos_base, inst_pos.xy, h, flex, grow, wind_amp,
@@ -527,10 +506,7 @@ void main()
         {
             float norm_agg = smoothstep(5.0, 10.0, cam_d);
             if (norm_agg > 0.001)
-            {
-                float agg_k = is_forest_fern ? 0.35 : 0.42;
-                wnorm = normalize(mix(wnorm, inst_up, agg_k * norm_agg));
-            }
+                wnorm = normalize(mix(wnorm, inst_up, 0.42 * norm_agg));
         }
     }
     else

@@ -1070,8 +1070,14 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
 
         if (biome == 0)
         {
-            float grass_hue = smoothstep(0.015, 0.08, albedo.g - max(albedo.r, albedo.b) * 0.96);
-            float sand_w = a_clamped * (1.0 - 0.85 * grass_hue);
+            float max_rb = max(albedo.r, albedo.b);
+            float green_ex = albedo.g - max_rb;
+            float g_ratio = albedo.g / max(max_rb, 0.008);
+            float chroma_ok = smoothstep(1.01, 1.14, g_ratio) * smoothstep(0.002, 0.012, green_ex);
+            float gdom = smoothstep(1.04, 1.22, g_ratio) * smoothstep(0.004, 0.018, green_ex);
+            float blend_g = smoothstep(0.22, 0.62, 1.0 - a_clamped);
+            float grass_w = clamp(max(blend_g * chroma_ok, gdom), 0.0, 1.0);
+            float sand_w = 1.0 - grass_w;
             float z_sh = p.z + 0.04 * macro.x;
             float shore_wet = (1.0 - smoothstep(-0.02, 0.44, z_sh)) * smoothstep(-1.4, -0.10, p.z) * sand_w;
             float luma = dot(col, TERR_LUM);
@@ -1085,9 +1091,13 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         }
         else if (biome == 1)
         {
-            float grass_dom = smoothstep(0.005, 0.065, albedo.g - albedo.r * 0.92);
-            float blend_g = smoothstep(0.22, 0.58, 1.0 - a_clamped) * smoothstep(-0.04, 0.03, albedo.g - albedo.r * 0.72);
-            float grass_w = clamp(max(blend_g, grass_dom), 0.0, 1.0);
+            float max_rb = max(albedo.r, albedo.b);
+            float g_ratio = albedo.g / max(albedo.r, 0.008);
+            float g_ratio_rb = albedo.g / max(max_rb, 0.008);
+            float grass_dom = smoothstep(1.02, 1.18, g_ratio_rb) * smoothstep(0.004, 0.025, albedo.g - max_rb);
+            float blend_g = smoothstep(0.30, 0.66, 1.0 - a_clamped);
+            float chroma_ok = smoothstep(0.66, 0.78, g_ratio) * smoothstep(0.002, 0.018, albedo.g - albedo.b * 1.15) * (1.0 - smoothstep(0.22, 0.30, albedo.r));
+            float grass_w = clamp(max(blend_g * chroma_ok, grass_dom), 0.0, 1.0);
             vec3 grass_c = col * vec3(0.95, 1.01, 0.87);
             col = mix(col, grass_c, grass_w);
             r = mix(0.90, 0.78, grass_w);
@@ -1096,18 +1106,27 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         }
         else if (biome == 2)
         {
-            float moss_dom = smoothstep(0.015, 0.10, albedo.g - max(albedo.r, albedo.b) * 0.92);
-            float moss_w = clamp(max(1.0 - a_clamped, moss_dom), 0.0, 1.0);
-            r = mix(0.80, 0.76, moss_w);
-            f0 = vec3(mix(0.025, 0.020, moss_w));
-            f90 = vec3(mix(0.44, 0.24, moss_w));
+            float max_rb = max(albedo.r, albedo.b);
+            float green_ex = albedo.g - max_rb;
+            float g_ratio = albedo.g / max(max_rb, 0.008);
+            float chroma_ok = smoothstep(1.00, 1.12, g_ratio) * smoothstep(0.001, 0.010, green_ex);
+            float moss_dom = smoothstep(1.03, 1.18, g_ratio) * smoothstep(0.003, 0.016, green_ex);
+            float blend_g = smoothstep(0.20, 0.58, 1.0 - a_clamped);
+            float moss_w = clamp(max(blend_g * chroma_ok, moss_dom), 0.0, 1.0);
+            r = mix(0.82, 0.76, moss_w);
+            f0 = vec3(mix(0.024, 0.020, moss_w));
+            f90 = vec3(mix(0.40, 0.24, moss_w));
         }
         else if (biome == 3)
         {
-            col *= vec3(0.96, 0.99, 1.03);
-            r = 0.58;
-            f0 = vec3(0.042);
-            f90 = vec3(0.78);
+            float snow_luma = dot(albedo, TERR_LUM);
+            float luma_snow = smoothstep(0.18, 0.42, snow_luma);
+            float warm_dirt = smoothstep(0.012, 0.055, albedo.r - albedo.b);
+            float snow_w = clamp(a_clamped * luma_snow * (1.0 - 0.85 * warm_dirt), 0.0, 1.0);
+            col *= mix(vec3(1.0), vec3(0.96, 0.99, 1.03), snow_w);
+            r = mix(0.74, 0.58, snow_w);
+            f0 = vec3(mix(0.036, 0.042, snow_w));
+            f90 = vec3(mix(0.58, 0.78, snow_w));
         }
         else if (biome == 5)
         {
@@ -1175,15 +1194,26 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         // wave-wash mirror sheen (roughness 0.03..0.08) -> 5-step POM dry golden
         // wind-rippled sand + live sun-direction horizon self-shadowing.
         // =========================================================================
-        float grass_hue = smoothstep(0.015, 0.08, albedo.g - max(albedo.r, albedo.b) * 0.96);
-        float sand_w = a_clamped * (1.0 - 0.85 * grass_hue);
-        float grass_w = 1.0 - sand_w;
+        // Wave 58: Chrominance-gated coastal grass vs bare beach sand & cliffside worn dirt/sand trails
+        // (1:1 with lt2_clutter_scatter.comp: zero green humus over worn Warthog paths!).
+        float max_rb = max(albedo.r, albedo.b);
+        float green_ex = albedo.g - max_rb;
+        float g_ratio = albedo.g / max(max_rb, 0.008);
+        float chroma_ok = smoothstep(1.01, 1.14, g_ratio) * smoothstep(0.002, 0.012, green_ex);
+        float gdom = smoothstep(1.04, 1.22, g_ratio) * smoothstep(0.004, 0.018, green_ex);
+        float blend_g = smoothstep(0.22, 0.62, 1.0 - a_clamped);
+        float grass_w = clamp(max(blend_g * chroma_ok, gdom), 0.0, 1.0);
+        float sand_w = 1.0 - grass_w;
         max_slope = 0.56;
 
         // Wave 57A: Crisp physical capillary wet-shoreline band (0..0.45 m above live water_z)
         // plus soft swash damp fade (0.18..1.05 m) and delicate waterline micro-foam meniscus.
         float z_above = p.z - water_z;
         float z_above_m = z_above * TERR_WU_TO_M;
+        // Inland compacted sandy/dirt cliffside Warthog paths above the coastal beach zone
+        float trail_compact = has_water_z
+            ? (smoothstep(3.2, 6.5, z_above_m) * sand_w * smoothstep(0.72, 0.92, fn.z))
+            : 0.0;
         float z_cap_m = z_above_m + 0.052 * macro.x + 0.026 * macro.y;
         float shore_wet = (1.0 - smoothstep(-0.02, 0.45, z_cap_m))
                         * smoothstep(-1.45, -0.05, z_above_m) * sand_w;
@@ -1233,7 +1263,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                 float drift_fbm = 0.65 * terr_val2(p_m * 0.040 + 0.85 * drift_w)
                                 + 0.35 * terr_val2(t_m0 * 0.092 + 0.45 * drift_w);
                 float drift_patch = smoothstep(-0.22, 0.46, drift_fbm);
-                float rip_env = (0.14 + 0.86 * drift_patch) * mix(1.0, 0.22, shore_wet);
+                float rip_env = (0.14 + 0.86 * drift_patch) * mix(1.0, 0.22, shore_wet) * mix(1.0, 0.35, trail_compact);
                 float rip_amp = (0.38 + 0.62 * loose) * rip_env;
 
                 vec2 uv_rip = t_m0 * INV_TILE_M + drift_w * 0.14;
@@ -1419,9 +1449,15 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         // subtle wind-silt drift, fine dry gravel grit & matte dusty Oren-Nayar sheen
         // (zero bubbly orange-foam crater bumps!) + strict green-turf canyon meadows.
         // =========================================================================
-        float grass_dom = smoothstep(0.005, 0.065, albedo.g - albedo.r * 0.92);
-        float blend_g = smoothstep(0.22, 0.58, 1.0 - a_clamped) * smoothstep(-0.04, 0.03, albedo.g - albedo.r * 0.72);
-        float grass_w = clamp(max(blend_g, grass_dom), 0.0, 1.0);
+        // Wave 58: 1:1 with lt2_clutter_scatter.comp — preserves red-ochre Blood Gulch / a50 canyon
+        // Warthog tracks & worn dirt roads with zero green turf wash!
+        float max_rb = max(albedo.r, albedo.b);
+        float g_ratio = albedo.g / max(albedo.r, 0.008);
+        float g_ratio_rb = albedo.g / max(max_rb, 0.008);
+        float grass_dom = smoothstep(1.02, 1.18, g_ratio_rb) * smoothstep(0.004, 0.025, albedo.g - max_rb);
+        float blend_g = smoothstep(0.30, 0.66, 1.0 - a_clamped);
+        float chroma_ok = smoothstep(0.66, 0.78, g_ratio) * smoothstep(0.002, 0.018, albedo.g - albedo.b * 1.15) * (1.0 - smoothstep(0.22, 0.30, albedo.r));
+        float grass_w = clamp(max(blend_g * chroma_ok, grass_dom), 0.0, 1.0);
         float dirt_w = 1.0 - grass_w;
         max_slope = 0.42;
 
@@ -1616,25 +1652,34 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         // 5-step POM loam/pebble soil + live sun horizon shadowing + rich humus &
         // damp organic soil hollows contrasting with lush mossy root-thatch carpet.
         // =========================================================================
-        float moss_dom = smoothstep(0.015, 0.10, albedo.g - max(albedo.r, albedo.b) * 0.92);
-        float moss_w = clamp(max(1.0 - a_clamped, moss_dom), 0.0, 1.0);
+        // Wave 58: Chrominance-gated woodland meadow vs worn brown Warthog roads & dirt paths
+        // (1:1 with lt2_clutter_scatter.comp: zero green humus over a30 dirt roads or c10 mud!).
+        float max_rb = max(albedo.r, albedo.b);
+        float green_ex = albedo.g - max_rb;
+        float g_ratio = albedo.g / max(max_rb, 0.008);
+        float chroma_ok = smoothstep(1.00, 1.12, g_ratio) * smoothstep(0.001, 0.010, green_ex);
+        float moss_dom = smoothstep(1.03, 1.18, g_ratio) * smoothstep(0.003, 0.016, green_ex);
+        float blend_g = smoothstep(0.20, 0.58, 1.0 - a_clamped);
+        float moss_w = clamp(max(blend_g * chroma_ok, moss_dom), 0.0, 1.0);
+        float path_compact = (1.0 - smoothstep(0.02, 0.25, moss_w)) * smoothstep(0.60, 0.92, fn.z);
         max_slope = 0.58;
 
         vec3 soil_col = albedo;
         vec2 soil_slope = vec2(0.0);
-        float soil_rough = 0.82;
-        vec3 soil_f0 = vec3(0.025);
-        vec3 soil_f90 = vec3(0.46);
+        float soil_rough = 0.84;
+        vec3 soil_f0 = vec3(0.024);
+        vec3 soil_f90 = vec3(0.42);
         float h_cavity = 0.94;
 
         if (moss_w < 0.999)
         {
-            float damp_field = smoothstep(0.26, 0.76, macro.z + 0.24 * terr_val2(p_m * 0.65));
+            float damp_field = smoothstep(0.26, 0.76, macro.z + 0.24 * terr_val2(p_m * 0.65))
+                             * mix(1.0, 0.40, path_compact);
             float damp = damp_field * (1.0 - 0.35 * moss_w);
             vec2 p_wu = p.xy;
             vec3 mound = terr_field2_cubic(p_wu, 2.2, px);
-            vec2 mound_slope = mound.yz * 0.088;
-            h_cavity = clamp(0.90 + 0.18 * mound.x, 0.72, 1.08);
+            vec2 mound_slope = mound.yz * mix(0.088, 0.044, path_compact);
+            h_cavity = clamp(0.90 + 0.18 * mound.x, 0.76, 1.08);
             float soil_sun_vis = 1.0;
 
 #if defined(HIT_TEXTURES) && defined(PBR_MAT_WORD)
@@ -1643,7 +1688,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
             {
                 const float POM_DEPTH_LOAM_WU = 0.020;
                 vec2 uv_gm = p_wu * 2.0;
-                float loam_pom = near_pom * (1.0 - moss_w);
+                float loam_pom = near_pom * (1.0 - moss_w) * mix(1.0, 0.55, path_compact);
                 if (loam_pom > 0.001)
                 {
                     vec2 ray_gm = (pom_ray_m * TERR_M_TO_WU) * 2.0;
@@ -1651,7 +1696,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                     uv_gm = terr_pom_march(gm_slots.x, uv_gm, ray_gm,
                         POM_DEPTH_LOAM_WU * loam_pom, 1.0, false, h_l, t_l);
                     soil_sun_vis = terr_horizon_shadow(gm_slots.x, uv_gm, h_l,
-                        sun_dir.xy * 2.0, sun_dir.z, POM_DEPTH_LOAM_WU * 1.50, 1.0, false, 0.44, loam_pom);
+                        sun_dir.xy * 2.0, sun_dir.z, POM_DEPTH_LOAM_WU * 1.50, 1.0, false, 0.40, loam_pom);
                 }
 
                 float du_gm = px * 2.0;
@@ -1659,19 +1704,21 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                 vec4 gmo = textureGrad(hit_textures[gm_slots.y], uv_gm, vec2(du_gm, 0.0), vec2(0.0, du_gm));
                 vec2 gm_slope = terr_decode_slope(gmn.rgb);
                 float h_loam = gmn.a;
-                float micro_ao = clamp(gmo.r, 0.44, 1.0);
+                float micro_ao = mix(1.0, clamp(gmo.r, 0.48, 1.0), mix(1.0, 0.65, path_compact));
                 float toksvig_r = gmo.g;
-                float micro_mul = mix(0.25, 1.75, gmo.a);
+                float micro_mul = mix(1.0, mix(0.25, 1.75, gmo.a), mix(0.85, 0.52, path_compact));
 
-                // Damp humus concentrates in low crevices & ruts
-                float damp_crev = clamp(damp + (1.0 - h_loam) * 0.45 * damp_field, 0.0, 1.0);
-                soil_slope = mound_slope + gm_slope * mix(1.05, 0.56, damp_crev);
-                soil_col = albedo * micro_mul * micro_ao * macro.w * h_cavity * soil_sun_vis;
-                vec3 damp_soil = pow(max(soil_col, vec3(0.001)), vec3(1.24)) * vec3(0.60, 0.62, 0.54);
-                soil_col = mix(soil_col * vec3(1.04, 1.00, 0.94), damp_soil, damp_crev * 0.82);
-                soil_rough = clamp(mix(toksvig_r, 0.34 + 0.14 * (1.0 - micro_ao), damp_crev) + 0.03 * (macro.x * 0.5), 0.32, 0.94);
-                soil_f0 = vec3(mix(0.022, 0.038, damp_crev) * mix(0.65, 1.0, soil_sun_vis));
-                soil_f90 = vec3(mix(0.38, 0.72, damp_crev));
+                // Preserve Bungie's warm brown/earth Warthog road albedo & compacted-earth roughness
+                // while keeping damp organic brown loam in off-trail woodland hollows (never green mud!).
+                float damp_crev = clamp(damp + (1.0 - h_loam) * 0.42 * damp_field, 0.0, 1.0);
+                soil_slope = mound_slope + gm_slope * mix(1.00, 0.52, max(damp_crev, path_compact * 0.65));
+                soil_col = albedo * micro_mul * micro_ao * macro.w * mix(h_cavity, 1.0, path_compact * 0.45) * soil_sun_vis;
+                vec3 damp_soil = pow(max(soil_col, vec3(0.001)), vec3(1.22)) * vec3(0.68, 0.63, 0.56);
+                soil_col = mix(soil_col * vec3(1.03, 1.00, 0.96), damp_soil, damp_crev * 0.72);
+                float packed_r = clamp(mix(toksvig_r, 0.80, path_compact * 0.45), 0.68, 0.92);
+                soil_rough = clamp(mix(packed_r, 0.38 + 0.14 * (1.0 - micro_ao), damp_crev) + 0.03 * (macro.x * 0.5), 0.36, 0.94);
+                soil_f0 = vec3(mix(0.022, 0.036, damp_crev) * mix(0.65, 1.0, soil_sun_vis));
+                soil_f90 = vec3(mix(0.36, 0.68, damp_crev));
             }
             else
 #endif
@@ -1679,10 +1726,10 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                 vec3 f1 = terr_field2_cubic(TERR_SPIN * p_wu, 28.0, px);
                 soil_slope = mound_slope + (transpose(TERR_SPIN) * f1.yz) * 0.06;
                 soil_col = albedo * macro.w * h_cavity * clamp(1.0 + 0.08 * f1.x, 0.86, 1.14)
-                         * mix(vec3(1.0), vec3(0.68, 0.70, 0.64), damp * 0.70);
-                soil_rough = clamp(mix(0.84, 0.44, damp), 0.40, 0.90);
-                soil_f0 = vec3(mix(0.024, 0.036, damp));
-                soil_f90 = vec3(mix(0.42, 0.68, damp));
+                         * mix(vec3(1.0), vec3(0.72, 0.68, 0.62), damp * 0.65);
+                soil_rough = clamp(mix(0.84, 0.46, damp), 0.42, 0.90);
+                soil_f0 = vec3(mix(0.024, 0.034, damp));
+                soil_f90 = vec3(mix(0.40, 0.64, damp));
             }
         }
 
@@ -1713,15 +1760,26 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         // powder/crust specular contrast + direct-sun glints + snow tracks.
         // =========================================================================
         max_slope = 0.58;
+        // Wave 58: Preserve dark-grey/brown/packed-ice Warthog tracks & rock-cut trails through snowfields
+        // (b40, c40, sidewinder, icefields): require BOTH alpha AND bright cool snow luminance for deep
+        // sastrugi snow so trodden dark/warm paths are never bleached white or erased by procedural snow noise!
         float snow_luma = dot(albedo, TERR_LUM);
-        float snow_w = clamp(max(a_clamped, smoothstep(0.32, 0.56, snow_luma) * 0.85), 0.0, 1.0);
+        float luma_snow = smoothstep(0.18, 0.42, snow_luma);
+        float warm_dirt = smoothstep(0.012, 0.055, albedo.r - albedo.b);
+        float snow_chroma = 1.0 - 0.85 * warm_dirt;
+        float snow_w = clamp(a_clamped * luma_snow * snow_chroma, 0.0, 1.0);
+        float path_tread = (1.0 - snow_w) * smoothstep(0.08, 0.30, snow_luma);
 
-        vec3 snow_col;
-        vec2 snow_slope;
-        float snow_rough;
-        vec3 snow_f0, snow_f90;
-        terr_eval_snow_surface(p_m, pom_ray_m, v, sun_dir, px_m, dist_m, near_pom * snow_w,
-            albedo, macro, snow_col, snow_slope, snow_rough, snow_f0, snow_f90);
+        vec3 snow_col = albedo;
+        vec2 snow_slope = vec2(0.0);
+        float snow_rough = 0.64;
+        vec3 snow_f0 = vec3(0.040);
+        vec3 snow_f90 = vec3(0.76);
+        if (snow_w > 0.001)
+        {
+            terr_eval_snow_surface(p_m, pom_ray_m, v, sun_dir, px_m, dist_m, near_pom * snow_w,
+                albedo, macro, snow_col, snow_slope, snow_rough, snow_f0, snow_f90);
+        }
 
 #ifdef LT2_COMMON_GLSL
         // Persistent GPU Snow Tracks, Warthog Tire Ruts, Scorpion Treads & Blast Craters
@@ -1746,12 +1804,12 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         }
 #endif
 
-        // Exposed dark frozen rock patches where snow thins out (a_clamped < 1.0)
+        // Exposed dark frozen rock, compacted gravel, and trodden packed-ice Warthog tracks (snow_w < 1.0)
         if (snow_w < 0.999)
         {
-            vec3 rock_col = albedo * macro.w;
+            vec3 rock_col = albedo * mix(1.0, macro.w, 0.65);
             vec2 rock_slope = vec2(0.0);
-            float rock_rough = 0.76;
+            float rock_rough = mix(0.76, 0.46, path_tread * 0.55);
 #if defined(HIT_TEXTURES) && defined(PBR_MAT_WORD)
             uvec2 rm_slots = terr_lut_rock_micro_slots();
             if (rm_slots.x != 0u)
@@ -1760,17 +1818,18 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                 float du_r = px * 4.0;
                 vec4 rn = textureGrad(hit_textures[rm_slots.x], uv_r, vec2(du_r, 0.0), vec2(0.0, du_r));
                 vec4 ro = textureGrad(hit_textures[rm_slots.y], uv_r, vec2(du_r, 0.0), vec2(0.0, du_r));
-                rock_slope = terr_decode_slope(rn.rgb) * 0.88;
+                rock_slope = terr_decode_slope(rn.rgb) * mix(0.84, 0.42, path_tread);
                 float gr = rn.a * 2.0 - 1.0;
-                rock_col = albedo * macro.w * clamp(1.0 + 0.28 * gr, 0.65, 1.32) * mix(0.76, 1.06, ro.r);
-                rock_rough = clamp(ro.g, 0.42, 0.92);
+                rock_col = albedo * mix(1.0, macro.w, 0.65)
+                         * clamp(1.0 + 0.18 * gr, 0.78, 1.22) * mix(0.84, 1.04, ro.r);
+                rock_rough = clamp(mix(ro.g, 0.42, path_tread * 0.55), 0.34, 0.92);
             }
 #endif
             res_col = mix(rock_col, snow_col, snow_w);
             res_slope = mix(rock_slope, snow_slope, snow_w);
             res_rough = mix(rock_rough, snow_rough, snow_w);
-            res_f0 = mix(vec3(0.036), snow_f0, snow_w);
-            res_f90 = mix(vec3(0.62), snow_f90, snow_w);
+            res_f0 = mix(vec3(mix(0.036, 0.044, path_tread)), snow_f0, snow_w);
+            res_f90 = mix(vec3(mix(0.60, 0.74, path_tread)), snow_f90, snow_w);
         }
         else
         {
@@ -1791,8 +1850,12 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         max_slope = 0.64;
         vec2 p_wu = p.xy;
         vec3 broad = terr_field2_cubic(p_wu, 2.8, px);
-        float ash_macro = clamp(smoothstep(-0.18, 0.55, macro.x * 0.55 + broad.x * 0.62)
-                              * mix(1.0, 0.60, a_clamped * 0.4), 0.0, 1.0);
+        // Wave 58: Respect Bungie's worn cracked-mud/ash trail mask (a_clamped) & warm trail albedo
+        // so worn volcanic paths stay super readable without procedural basalt washout!
+        float path_w = smoothstep(0.42, 0.82, a_clamped);
+        float warm_trail = smoothstep(1.12, 1.45, albedo.r / max(albedo.b, 0.015));
+        float ash_macro = clamp(max(path_w * 0.82, smoothstep(-0.18, 0.55, macro.x * 0.55 + broad.x * 0.62)
+                              * mix(0.85, 0.45, path_w)), 0.0, 1.0);
 
         vec2 rock_slope = broad.yz * 0.10;
         float rock_r = 0.44;
@@ -1843,15 +1906,19 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         }
 #endif
 
-        // Ash collects naturally inside recessed basalt crevices (low h_volc & pits)
+        // Ash collects naturally inside recessed basalt crevices & Bungie's worn cracked-mud trails
         float ash = clamp(max(ash_macro * 0.85, smoothstep(0.46, 0.16, h_volc) * 0.72 + pits * 0.35), 0.0, 1.0);
-        // Glassy obsidian cleavage micro-facets on exposed high basalt ridges
-        float obsidian = smoothstep(0.48, 0.86, mica * (0.55 + 0.65 * h_volc)) * (1.0 - ash);
+        // Glassy obsidian cleavage micro-facets on exposed dark basalt ridges (damped on worn trails)
+        float obsidian = smoothstep(0.48, 0.86, mica * (0.55 + 0.65 * h_volc)) * (1.0 - ash) * (1.0 - 0.75 * path_w);
 
-        vec3 basalt_col = albedo * macro.w * rock_mul * volc_sun_vis * mix(vec3(0.86, 0.88, 0.96), vec3(0.66, 0.70, 0.80), obsidian * 0.55);
-        vec3 ash_col = albedo * macro.w * ash_ao * mix(0.68, 1.0, volc_sun_vis) * vec3(0.84, 0.81, 0.78);
+        vec3 basalt_tint = mix(vec3(0.86, 0.88, 0.96), vec3(0.98, 0.96, 0.93), warm_trail * 0.85);
+        vec3 basalt_col = albedo * mix(1.0, macro.w, 0.72) * mix(rock_mul, clamp(rock_mul, 0.80, 1.16), path_w)
+                        * volc_sun_vis * mix(basalt_tint, vec3(0.66, 0.70, 0.80), obsidian * 0.55);
+        vec3 ash_tint = mix(vec3(0.88, 0.85, 0.82), vec3(1.00, 0.98, 0.95), max(path_w, warm_trail) * 0.75);
+        vec3 ash_col = albedo * mix(1.0, macro.w, 0.72) * mix(ash_ao, 1.0, path_w * 0.45)
+                     * mix(0.76, 1.0, volc_sun_vis) * ash_tint;
         res_col = mix(basalt_col, ash_col, ash);
-        res_slope = mix(rock_slope, ash_slope, ash * 0.78);
+        res_slope = mix(rock_slope, ash_slope * mix(1.0, 0.65, path_w), ash * 0.78);
         // Unmistakable contrast: glassy obsidian micro-facets (0.14..0.28) vs fractured basalt (0.34..0.56) vs matte ash (0.92..0.96)
         float basalt_r = mix(rock_r + 0.12 * pits, 0.16 + 0.10 * (1.0 - obsidian), obsidian);
         res_rough = clamp(mix(basalt_r, ash_r, ash), 0.14, 0.97);
@@ -1877,7 +1944,10 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         // darkened wet-mud rim) + mossy hummocks.
         // =========================================================================
         max_slope = 0.56;
-        float moss_hue = smoothstep(0.015, 0.095, albedo.g - max(albedo.r, albedo.b) * 0.90);
+        // Wave 58: Exact ratio-gated moss hue (1:1 with biome 2 & scatter) so c10 brown mud trails stay pure mud
+        float max_rb_m = max(albedo.r, albedo.b);
+        float moss_hue = smoothstep(1.03, 1.18, albedo.g / max(max_rb_m, 0.008))
+                       * smoothstep(0.003, 0.016, albedo.g - max_rb_m);
         float flat_mask = smoothstep(0.78, 0.94, fn.z);
 
         // Broad organic terrain depression field (~2.8m + ~9.5m)
@@ -2027,11 +2097,13 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
             }
             else if (biome == 2 || biome == 6)
             {
-                // Woodland/swamp mossy damp stone & dark cliff-base humus (a30 / c10 / beavercreek)
+                // Woodland/swamp mossy damp stone on green banks; clean brown talus gravel on sloping dirt roads!
+                float moss_apron_ok = smoothstep(0.98, 1.10, albedo.g / max(max(albedo.r, albedo.b), 0.008));
+                vec3 earth_talus = albedo * vec3(0.86, 0.82, 0.76) * scree_ao * macro.w;
                 vec3 moss_stone = mix(albedo * vec3(0.76, 0.82, 0.72), vec3(0.048, 0.095, 0.026), 0.38 * talus_n)
                                 * scree_ao * macro.w;
-                res_col = mix(res_col, moss_stone, scree_w * 0.58);
-                res_rough = mix(res_rough, 0.80, scree_w * 0.52);
+                res_col = mix(res_col, mix(earth_talus, moss_stone, moss_apron_ok), scree_w * 0.55);
+                res_rough = mix(res_rough, 0.82, scree_w * 0.52);
                 res_f0 = mix(res_f0, vec3(0.024), scree_w * 0.45);
             }
             else
