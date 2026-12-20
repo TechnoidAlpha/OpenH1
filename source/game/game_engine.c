@@ -11442,7 +11442,12 @@ boolean game_engine_get_state_message(
 			have not (the string is the map's, which names the button in
 			words) */
 			if (result)
+			{
+				/* port: holding Back is Glassed's map (glassed_map_screen.c) */
+				if (royale_glassed())
+					ustrncpy(message, L"Hold BACK for the map", message_character_count);
 				hud_key_prompt_score_hint(player->local_player_index, message, message_character_count);
+			}
 		}
 		else if (player->state_message != NONE)
 		{
