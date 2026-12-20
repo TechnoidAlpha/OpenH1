@@ -54,15 +54,15 @@ int main(int argc, char **argv)
 		strcpy(screens.focused[1], "leave");
 		CHECK_OPENS(MULTIPLAYER, "pc\\screens\\pause_live", "on the island");
 		CHECK(!screens.focused[1][0], "not on its first row");
-		/* (the port's not there: the map's one, rather than none) */
+		/* (the port's not there: never the campaign's) */
 		file_there = FALSE;
-		CHECK_OPENS(MULTIPLAYER, SOLO, "without its file");
+		CHECK_OPENS(MULTIPLAYER, MULTIPLAYER, "without its file");
 		file_there = TRUE;
 		stand_ins = FALSE;
-		CHECK_OPENS(MULTIPLAYER, SOLO, "without the port's screens");
+		CHECK_OPENS(MULTIPLAYER, MULTIPLAYER, "without the port's screens");
 		stand_ins = TRUE;
 		looks = FALSE;
-		CHECK_OPENS(MULTIPLAYER, SOLO, "with the classic menus");
+		CHECK_OPENS(MULTIPLAYER, MULTIPLAYER, "with the classic menus");
 		return 0;
 	}
 	CASE("others")

@@ -14,8 +14,10 @@ TAGS = "port/linux/game/menu_tags.c"
 NEGATIVE_CONTROLS = {
     # as it was: the name the map has not
     "opens-nothing": (("name && tag_index == NONE && !campaign &&", "FALSE &&"), "island", "on the island"),
-    # the campaign's screen given up with the port's
-    "no-fallback": (("\t\tname = SCREEN_CAMPAIGN_PAUSE;\n", ""), "island", "without its file"),
+    # the campaign's in its place, which pauses the match
+    "campaigns": (("\t\tstand_in = \"pc\\\\screens\\\\pause_live\";\n\t}\n",
+                   "\t\tname = SCREEN_CAMPAIGN_PAUSE;\n\t\tstand_in = \"pc\\\\screens\\\\pause_live\";\n\t}\n"), "island",
+                  "without its file"),
 }
 
 

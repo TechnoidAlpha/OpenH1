@@ -2795,8 +2795,8 @@ campaign's or a multiplayer game's, pausing the game as the map's does or
 not (screens/blocks.xml's stand-ins), its focus on its first row; else the
 game's own (the classic engine; a file or its blocks missing or refused). A
 multiplayer game on a campaign level (Royale's and Glassed's island), whose
-map has no multiplayer pause screen: the hand-written one, else the
-campaign's */
+map has no multiplayer pause screen: the hand-written one (never the
+campaign's, which pauses the game and goes back to its checkpoints) */
 char const *menu_screen_pause_name(char const *name)
 {
 	long tag_index = name ? tag_loaded(UI_WIDGET_DEFINITION_TAG, name) : NONE;
@@ -2807,7 +2807,6 @@ char const *menu_screen_pause_name(char const *name)
 	if (name && tag_index == NONE && !campaign &&
 		tag_loaded(UI_WIDGET_DEFINITION_TAG, SCREEN_CAMPAIGN_PAUSE) != NONE)
 	{
-		name = SCREEN_CAMPAIGN_PAUSE;
 		stand_in = "pc\\screens\\pause_live";
 	}
 	else if (tag_index == NONE)
