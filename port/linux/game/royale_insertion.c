@@ -14,7 +14,9 @@ Who does what:
   The network carries the Pelicans, the seats and the bipeds to the clients.
 - Every machine steers its falling players (a client predicts its own),
   keeps them from falling damage and shows a landing's impact to its own
-  players.
+  players. In a Glassed game it keeps a landed player from falling damage
+  too, until they have stood steady: the ground they first touch may be a
+  cliff's edge or a steep slope, which slides them off.
 */
 
 #include "cseries.h"
@@ -111,6 +113,12 @@ struct insertion_player
 	/* the unit this machine saw land, until the host's state says it is
 	no longer falling (a client's land comes before the host's ALIVE) */
 	long landed_unit;
+	/* (Glassed's) the landed unit still kept from falling damage (NONE: none),
+	the ticks since its landing, and those at one height, counted from steady_z */
+	long steady_unit;
+	long steady_landed_ticks;
+	long steady_ticks;
+	real steady_z;
 	/* (Glassed's ride back, the host's) the ride aboard, NONE when none;
 	the ride's spot, kept until the landing (royale_insertion_ride_spot) */
 	short ride;
@@ -447,6 +455,22 @@ boolean royale_insertion_landed_on_ground(long ticks_falling, long ground_ticks,
 	return royale_insertion_landed(ticks_falling, ground_ticks) &&
 		(on_structure || ground_ticks >= ROYALE_INSERTION_PERCHED_TICKS ||
 		ticks_falling >= ROYALE_INSERTION_FALL_LIMIT_TICKS);
+}
+
+long royale_insertion_steady_ticks(long steady_ticks, real *steady_z, real z, boolean airborne)
+{
+	if (airborne || fabsf(z - *steady_z) > ROYALE_INSERTION_STEADY_HEIGHT)
+	{
+		*steady_z = z;
+		return 0;
+	}
+	return steady_ticks + 1;
+}
+
+boolean royale_insertion_steady(long ticks_landed, long steady_ticks, boolean airborne)
+{
+	return steady_ticks >= ROYALE_INSERTION_STEADY_TICKS ||
+		ticks_landed >= (airborne ? ROYALE_INSERTION_STEADY_AIR_LIMIT_TICKS : ROYALE_INSERTION_STEADY_LIMIT_TICKS);
 }
 
 void royale_insertion_safe_area(struct royale_bounds const *bounds, short side, real target_fraction,
@@ -1054,6 +1078,28 @@ static boolean insertion_seat_ends_fall(long parent_index)
 	return parent && parent->object.type == _object_type_vehicle && parent->definition_index != insertion_pelican_tag();
 }
 
+/* (Glassed's) a landed player kept from falling damage until they have stood
+steady, or the limit; a death, a seat or a new unit ends it */
+static void insertion_steady(struct player_datum *player, struct insertion_player *state)
+{
+	struct biped_datum *biped = biped_try_and_get(state->steady_unit);
+	boolean over = !biped || player->unit_index != state->steady_unit ||
+		TEST_FLAG(biped->object.damage_flags, _object_dead_bit) || biped->object.parent_object_index != NONE;
+
+	if (!over)
+	{
+		boolean airborne = TEST_FLAG(biped->biped.flags, _biped_airborne_bit) != 0;
+
+		state->steady_landed_ticks++;
+		state->steady_ticks = royale_insertion_steady_ticks(state->steady_ticks, &state->steady_z,
+			biped->object.position.z, airborne);
+		over = royale_insertion_steady(state->steady_landed_ticks, state->steady_ticks, airborne);
+	}
+	insertion_set_falling_immunity(state->steady_unit, !over);
+	if (over)
+		state->steady_unit = NONE;
+}
+
 /* every machine's falling players: steering, the immunity, the landing */
 static void insertion_fall(void)
 {
@@ -1083,9 +1129,14 @@ static void insertion_fall(void)
 			state->perched = FALSE;
 			state->impact_shown = FALSE;
 			state->unit_index = player->unit_index;
+			state->steady_unit = NONE;
 		}
 		if (!state->falling)
+		{
+			if (state->steady_unit != NONE)
+				insertion_steady(player, state);
 			continue;
+		}
 		if (player->unit_index != state->unit_index || !(biped = biped_try_and_get(state->unit_index)) ||
 			TEST_FLAG(biped->object.damage_flags, _object_dead_bit))
 		{
@@ -1144,7 +1195,17 @@ static void insertion_fall(void)
 		}
 		if (landed)
 		{
-			insertion_set_falling_immunity(state->unit_index, FALSE);
+			if (royale_glassed())
+			{
+				state->steady_unit = state->unit_index;
+				state->steady_landed_ticks = 0;
+				state->steady_ticks = 0;
+				state->steady_z = biped->object.position.z;
+			}
+			else
+			{
+				insertion_set_falling_immunity(state->unit_index, FALSE);
+			}
 			state->falling = FALSE;
 			state->landed_unit = state->unit_index;
 			state->ride_spot_known = FALSE;
@@ -1673,6 +1734,7 @@ void royale_insertion_start(struct royale_map_config const *config)
 		insertion.players[index].pelican = NONE;
 		insertion.players[index].unit_index = NONE;
 		insertion.players[index].landed_unit = NONE;
+		insertion.players[index].steady_unit = NONE;
 		insertion.players[index].ride = NONE;
 	}
 	for (index = 0; index < ROYALE_INSERTION_MAXIMUM_PELICANS; index++)

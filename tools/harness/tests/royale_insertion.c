@@ -206,6 +206,40 @@ static void case_landed_ground(void)
 		"landed in the air past the fall's limit");
 }
 
+/* (Glassed's) a landed player's immunity: over once they stand at one height,
+not while they slide down a slope (3.4 units a second, as seen on the east
+ledge) or drop off its edge, and over at the limits whatever they do */
+static void case_steady(void)
+{
+	real from = 18.0f;
+	long ticks = 0;
+	long tick;
+
+	for (tick = 1; tick < ROYALE_INSERTION_STEADY_TICKS; tick++)
+	{
+		ticks = royale_insertion_steady_ticks(ticks, &from, 18.0f, FALSE);
+		CHECK(!royale_insertion_steady(tick, ticks, FALSE), "steady after %ld ticks", tick);
+	}
+	ticks = royale_insertion_steady_ticks(ticks, &from, 18.0f, FALSE);
+	CHECK(royale_insertion_steady(tick, ticks, FALSE), "never steady on flat ground");
+	CHECK(!royale_insertion_steady_ticks(ticks, &from, 18.0f, TRUE), "steady in the air");
+	/* (the slide, then the drop) */
+	ticks = 0;
+	from = 7.3f;
+	for (tick = 1; tick <= 60; tick++)
+	{
+		ticks = royale_insertion_steady_ticks(ticks, &from, 7.3f - 3.4f * (real)tick / 30.0f, FALSE);
+		CHECK(!royale_insertion_steady(tick, ticks, FALSE), "steady sliding, tick %ld", tick);
+	}
+	ticks = royale_insertion_steady_ticks(ticks, &from, 0.4f, TRUE);
+	CHECK(ticks == 0 && !royale_insertion_steady(tick, ticks, TRUE), "steady dropping off the slope");
+	CHECK(!royale_insertion_steady(ROYALE_INSERTION_STEADY_LIMIT_TICKS - 1, 0, FALSE), "over before the limit");
+	CHECK(royale_insertion_steady(ROYALE_INSERTION_STEADY_LIMIT_TICKS, 0, FALSE), "immune for good");
+	/* (a slide off an edge just before the limit still lands unhurt) */
+	CHECK(!royale_insertion_steady(ROYALE_INSERTION_STEADY_LIMIT_TICKS, 0, TRUE), "over in the middle of a drop");
+	CHECK(royale_insertion_steady(ROYALE_INSERTION_STEADY_AIR_LIMIT_TICKS, 0, TRUE), "immune in the air for good");
+}
+
 /* the safe area: what the beam has not reached, and redeploys inside it */
 static void case_safe(void)
 {
@@ -401,6 +435,7 @@ int main(int argc, char **argv)
 	else if (!strcmp(name, "air")) case_air();
 	else if (!strcmp(name, "landed")) case_landed();
 	else if (!strcmp(name, "landed-ground")) case_landed_ground();
+	else if (!strcmp(name, "steady")) case_steady();
 	else if (!strcmp(name, "safe")) case_safe();
 	else if (!strcmp(name, "ring-spot")) case_ring_spot();
 	else if (!strcmp(name, "ring-spot-steady")) case_ring_spot_steady();
