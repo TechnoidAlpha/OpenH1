@@ -2417,8 +2417,8 @@ static int clutter_emit_grass_tuft_hero(struct clutter_builder *cb,
 {
 	static const float t_prof[5]   = { 0.0f, 0.0f, 0.54f, 0.54f, 1.0f };
 	static const float s_prof[5]   = { -1.0f, 1.0f, -1.0f, 1.0f, 0.0f };
-	static const float w_prof[5]   = { 1.0f, 1.0f, 0.66f, 0.66f, 0.0f };
-	static const float lum_prof[5] = { 0.42f, 0.42f, 1.00f, 1.00f, 1.32f };
+	static const float w_prof[5]   = { 1.0f, 1.0f, 0.72f, 0.72f, 0.0f };
+	static const float lum_prof[5] = { 0.34f, 0.34f, 0.96f, 0.96f, 1.36f };
 	static const uint8_t btri[3][3] = {
 		{ 0, 1, 2 }, { 1, 3, 2 }, { 2, 3, 4 }
 	};
@@ -2464,15 +2464,15 @@ static int clutter_emit_grass_tuft_hero(struct clutter_builder *cb,
 		float cphi = cosf(phi), sphi = sinf(phi);
 		float dr_x = cphi, dr_y = sphi;
 		float rt_x = -sphi, rt_y = cphi;
-		float root_r = 0.0020f + 0.0155f * sqrtf(r1);
+		float root_r = 0.0024f + 0.0175f * sqrtf(r1);
 		float root_lx = dr_x * root_r;
 		float root_ly = dr_y * root_r;
 
-		/* Natural meadow height variation + ~8% tall flowering/seed-head stalks up to 0.24 wu
+		/* Natural tall meadow height variation + ~10% tall flowering/seed-head stalks up to 0.25 wu
 		 * (suppressed on dry straw border/collar prototype where aridity > 1.20) */
-		float bh = base_height * (0.68f + 0.64f * r2);
-		if (r5 > 0.92f && grass_mask > 0.45f && aridity <= 1.20f)
-			bh = terrain_clampf(bh * 1.32f, 0.14f, 0.24f);
+		float bh = base_height * (0.72f + 0.58f * r2);
+		if (r5 > 0.90f && grass_mask > 0.45f && aridity <= 1.20f)
+			bh = terrain_clampf(bh * 1.32f, 0.15f, 0.25f);
 
 		/* Astra tools/scenery/grass.py:37-44 deterministic rotated-lattice dry straw cure */
 		float rq_x = (origin[0] + root_lx) * 0.8f + (origin[1] + root_ly) * 0.6f;
@@ -2480,8 +2480,8 @@ static int clutter_emit_grass_tuft_hero(struct clutter_builder *cb,
 		float local_patch = 0.62f * (0.5f + 0.5f * terrain_noise2(rq_x * 2.94f, rq_y * 2.94f, 931u)) +
 			0.38f * (0.5f + 0.5f * terrain_noise2(rq_x * 11.9f, rq_y * 11.9f, 937u));
 		float patch_eff = 0.55f * local_patch + 0.45f * patch_dry;
-		float h_lo = (aridity > 1.20f) ? 0.045f : 0.032f;
-		float h_hi = (aridity > 1.20f) ? 0.115f : 0.090f;
+		float h_lo = (aridity > 1.20f) ? 0.055f : 0.042f;
+		float h_hi = (aridity > 1.20f) ? 0.135f : 0.115f;
 		float short_f = 1.0f - terrain_smoothstep(h_lo, h_hi, bh);
 		float arid_eff = terrain_clampf(aridity * (1.0f + 0.35f * (1.0f - grass_mask)) +
 			0.25f * (1.0f - vigor), 0.0f, 1.85f);
@@ -2498,11 +2498,12 @@ static int clutter_emit_grass_tuft_hero(struct clutter_builder *cb,
 			bh *= (1.0f - 0.12f * dry);
 		}
 
-		/* Fuller blade half-width (0.0038..0.0068 wu) so curved silhouettes read cleanly out to 35m */
-		float bw = (0.0038f + 0.0030f * r3) * (1.0f - 0.14f * dry);
+		/* Wider, FSR-safe curved blade half-width (0.0046..0.0080 wu = 2.8..4.9 cm full width at root)
+		 * tapering smoothly to curved tips so blades survive 0.58x FSR + ReBLUR cleanly with zero noise. */
+		float bw = (0.0046f + 0.0034f * r3) * (1.0f - 0.12f * dry);
 
-		float droop = terrain_clampf(0.36f * r5 * r5 + 0.64f * dry, 0.0f, 1.0f);
-		float lean_mag = 0.28f + 0.40f * r0 + 0.50f * droop;
+		float droop = terrain_clampf(0.36f * r5 * r5 + 0.60f * dry, 0.0f, 1.0f);
+		float lean_mag = 0.30f + 0.42f * r0 + 0.48f * droop;
 		float lean_lx = bh * (dr_x * lean_mag + wind_x * (0.55f + 0.45f * clump));
 		float lean_ly = bh * (dr_y * lean_mag + wind_y * (0.55f + 0.45f * clump));
 		float twist = (r3 - 0.5f) * 0.85f;
@@ -2538,13 +2539,13 @@ static int clutter_emit_grass_tuft_hero(struct clutter_builder *cb,
 			float w_t = bw * side * w_prof[k];
 			float lx = root_lx + lean_lx * curve + (rt_x + dr_x * twist * t) * w_t;
 			float ly = root_ly + lean_ly * curve + (rt_y + dr_y * twist * t) * w_t;
-			float lz = -0.0060f + bh * (1.32f * t - 0.30f * t * t - 0.84f * droop * t * t * t);
+			float lz = -0.0080f + bh * (1.32f * t - 0.30f * t * t - 0.80f * droop * t * t * t);
 			/* Astra grass.py:50 root-to-tip straw weight ramp (0.54 at root -> 1.0 at tip) */
 			float dry_w = dry * (0.54f + 0.46f * t);
 			float lum = lum_prof[k];
-			float cr = terrain_clampf((gr_r * (1.0f - dry_w) + st_r * dry_w) * lum, 0.014f, 0.94f);
-			float cg = terrain_clampf((gr_g * (1.0f - dry_w) + st_g * dry_w) * lum, 0.020f, 0.94f);
-			float cb_c = terrain_clampf((gr_b * (1.0f - dry_w) + st_b * dry_w) * lum, 0.008f, 0.94f);
+			float cr = terrain_clampf((gr_r * (1.0f - dry_w) + st_r * dry_w) * lum, 0.012f, 0.94f);
+			float cg = terrain_clampf((gr_g * (1.0f - dry_w) + st_g * dry_w) * lum, 0.018f, 0.94f);
+			float cb_c = terrain_clampf((gr_b * (1.0f - dry_w) + st_b * dry_w) * lum, 0.007f, 0.94f);
 			float nw[3], tw[3], nlen;
 			struct xgpu_terrain_rt_vertex *a;
 
@@ -2577,6 +2578,155 @@ static int clutter_emit_grass_tuft_hero(struct clutter_builder *cb,
 				 * anti-dropout width preservation in lt2_clutter_draw.vert (side = -1 left, +1 right). */
 				if (slen > 1.0e-8f) { tw[0] = sx / slen; tw[1] = sy / slen; tw[2] = sz / slen; }
 				else { tw[0] = tx[0]; tw[1] = tx[1]; tw[2] = tx[2]; }
+			}
+
+			a = &cb->attr[base_v + k];
+			a->uv[0] = t;
+			a->uv[1] = dry;
+			a->normal = terrain_encode_oct16(nw[0], nw[1], nw[2]);
+			a->tangent = terrain_encode_oct16(tw[0], tw[1], tw[2]);
+			a->lightmap_uv = terrain_pack_unorm2x16(cr, cg);
+			a->flags = terrain_pack_unorm2x16(cb_c, blade_rank);
+		}
+		cb->v_count += 5u;
+
+		for (ti = 0u; ti < 3u; ti++)
+		{
+			uint32_t idx_t = cb->t_count++;
+			cb->idx[idx_t * 3u + 0u] = base_v + btri[ti][0];
+			cb->idx[idx_t * 3u + 1u] = base_v + btri[ti][1];
+			cb->idx[idx_t * 3u + 2u] = base_v + btri[ti][2];
+			cb->mat[idx_t] = XGPU_TERRAIN_CLUTTER_MAT_GRASS;
+		}
+	}
+	return 1;
+}
+
+/* Tier 2 Midfield & Far Merged Macro-Tuft Clump (Wave 53B, proto_id = 3):
+ * Broad, chunky, low-poly merged meadow-tuft silhouette (8 clustered arching ribbons = 40 verts / 24 tris!)
+ * spanning 0.44..0.60 wu footprint x 0.12..0.20 wu tall. Each ribbon represents a merged sheaf of 4-6 blades
+ * (0.052..0.088 wu wide at base/mid-height) so silhouettes stay >= 1.3 px wide out to 40+ wu under 0.58x FSR
+ * + ReBLUR, catching sunlit highlights and coherent wind waves across entire Halo valleys at 35x fewer tris! */
+static int clutter_emit_macro_tuft(struct clutter_builder *cb,
+	uint32_t biome, float footprint_r, float height_scale, float dry_base, uint32_t seed)
+{
+	static const float t_prof[5]   = { 0.0f, 0.0f, 0.52f, 0.52f, 1.0f };
+	static const float s_prof[5]   = { -1.0f, 1.0f, -1.0f, 1.0f, 0.0f };
+	static const float w_prof[5]   = { 0.88f, 0.88f, 0.94f, 0.94f, 0.0f };
+	static const float lum_prof[5] = { 0.30f, 0.30f, 0.94f, 0.94f, 1.38f };
+	static const uint8_t btri[3][3] = {
+		{ 0, 1, 2 }, { 1, 3, 2 }, { 2, 3, 4 }
+	};
+	static const float up[3] = { 0.0f, 0.0f, 1.0f };
+	const int NUM_RIBBONS = 8;
+	float base_r, base_g, base_b;
+	int b;
+
+	if (!clutter_builder_reserve(cb, (uint32_t)(NUM_RIBBONS * 5), (uint32_t)(NUM_RIBBONS * 3)))
+		return 0;
+
+	/* Biome-matched lush chlorophyll palette harmonized with near-hero grass & Wave 53A volumetric turf */
+	if (biome == XGPU_SCENERY_ROCK_FOREST)
+	{
+		base_r = 0.088f; base_g = 0.215f; base_b = 0.036f;
+	}
+	else if (biome == XGPU_SCENERY_ROCK_BEACH)
+	{
+		base_r = 0.118f; base_g = 0.198f; base_b = 0.044f;
+	}
+	else /* DESERT (Blood Gulch green valleys) */
+	{
+		base_r = 0.112f; base_g = 0.195f; base_b = 0.038f;
+	}
+
+	for (b = 0; b < NUM_RIBBONS; b++)
+	{
+		uint32_t bs = terrain_hash_u32(seed ^ ((uint32_t)b * 0x9e3779b1u + 0x243f6a88u));
+		float r0 = (float)(bs & 0xFFFFu) * (1.0f / 65535.0f);
+		float r1 = (float)((bs >> 16) & 0xFFFFu) * (1.0f / 65535.0f);
+		uint32_t bs2 = terrain_hash_u32(bs ^ 0x85ebca6bu);
+		float r2 = (float)(bs2 & 0xFFFFu) * (1.0f / 65535.0f);
+		float r3 = (float)((bs2 >> 16) & 0xFFFFu) * (1.0f / 65535.0f);
+		uint32_t bs3 = terrain_hash_u32(bs2 ^ 0xc2b2ae35u);
+		float r4 = (float)(bs3 & 0xFFFFu) * (1.0f / 65535.0f);
+		float r5 = (float)((bs3 >> 16) & 0xFFFFu) * (1.0f / 65535.0f);
+		int is_crown = (b < 2);
+		/* Inner crown blades survive slightly longer in per-blade retirement stagger */
+		float blade_rank = is_crown ? (0.72f + 0.28f * r4) : (0.10f + 0.68f * r4);
+
+		float phi = is_crown
+			? ((float)b * (float)M_PI + 0.85f * r0)
+			: (((float)(b - 2) + 0.28f * (r0 - 0.5f)) * (2.0f * (float)M_PI / 6.0f) + 0.35f);
+		float cphi = cosf(phi), sphi = sinf(phi);
+		float rt_x = -sphi, rt_y = cphi;
+		float root_r = is_crown
+			? (footprint_r * (0.06f + 0.14f * r1))
+			: (footprint_r * (0.24f + 0.36f * r1));
+		float root_lx = cphi * root_r;
+		float root_ly = sphi * root_r;
+
+		float bh = (is_crown ? (0.195f + 0.052f * r2) : (0.152f + 0.054f * r2)) * height_scale;
+		float bw = (is_crown ? (0.028f + 0.012f * r3) : (0.032f + 0.014f * r3));
+		float dry = terrain_clampf(dry_base * (0.55f + 0.75f * r5) - (is_crown ? 0.12f : 0.0f), 0.0f, 0.78f);
+		float droop = is_crown ? (0.16f + 0.14f * r5) : (0.28f + 0.26f * r5);
+		float lean_mag = is_crown ? (0.24f + 0.22f * r0) : (0.52f + 0.36f * r0);
+		float lean_lx = bh * (cphi * lean_mag + (biome == XGPU_SCENERY_ROCK_BEACH ? 0.28f : 0.14f));
+		float lean_ly = bh * (sphi * lean_mag + (biome == XGPU_SCENERY_ROCK_BEACH ? 0.14f : 0.06f));
+		float twist = (r3 - 0.5f) * 0.65f;
+
+		float var_shade = 0.84f + 0.32f * r1;
+		float gr_r = base_r * var_shade;
+		float gr_g = base_g * var_shade;
+		float gr_b = base_b * var_shade;
+		float straw_val = 0.86f + 0.24f * r2;
+		float st_r = 0.44f * straw_val;
+		float st_g = 0.29f * straw_val;
+		float st_b = 0.072f * straw_val;
+		uint32_t base_v = cb->v_count;
+		uint32_t k, ti;
+
+		for (k = 0u; k < 5u; k++)
+		{
+			float t = t_prof[k];
+			float side = s_prof[k];
+			float curve = t * t * 0.64f + t * 0.36f;
+			float w_t = bw * side * w_prof[k];
+			float lx = root_lx + lean_lx * curve + (rt_x + cphi * twist * t) * w_t;
+			float ly = root_ly + lean_ly * curve + (rt_y + sphi * twist * t) * w_t;
+			/* Deeply buried root (-0.018 wu) so macro-tufts never float on 35-deg valley hillsides */
+			float lz = -0.0180f + bh * (1.30f * t - 0.28f * t * t - 0.62f * droop * t * t * t);
+			float dry_w = dry * (0.42f + 0.58f * t);
+			float lum = lum_prof[k];
+			float cr = terrain_clampf((gr_r * (1.0f - dry_w) + st_r * dry_w) * lum, 0.010f, 0.94f);
+			float cg = terrain_clampf((gr_g * (1.0f - dry_w) + st_g * dry_w) * lum, 0.016f, 0.94f);
+			float cb_c = terrain_clampf((gr_b * (1.0f - dry_w) + st_b * dry_w) * lum, 0.006f, 0.94f);
+			float nw[3], tw[3], nlen;
+			struct xgpu_terrain_rt_vertex *a;
+
+			if (t > 0.0f && lz < 0.0040f)
+				lz = 0.0040f;
+
+			cb->pos[(base_v + k) * 3u + 0u] = lx;
+			cb->pos[(base_v + k) * 3u + 1u] = ly;
+			cb->pos[(base_v + k) * 3u + 2u] = lz;
+
+			{
+				float lat_x = rt_x + cphi * twist * t;
+				float lat_y = rt_y + sphi * twist * t;
+				float lat_s = (side < -0.5f) ? -1.0f : 1.0f;
+				float sx = lat_x * lat_s;
+				float sy = lat_y * lat_s;
+				float slen = sqrtf(sx * sx + sy * sy);
+
+				/* Distinct outward-arching ribbon normal for crisp sunlit vs shaded 3D clump contrast */
+				nw[0] = cphi * (0.58f - 0.22f * t) + sx * 0.16f;
+				nw[1] = sphi * (0.58f - 0.22f * t) + sy * 0.16f;
+				nw[2] = up[2] * (0.52f + 0.36f * t);
+				nlen = sqrtf(nw[0] * nw[0] + nw[1] * nw[1] + nw[2] * nw[2]);
+				if (nlen > 1.0e-8f) { nw[0] /= nlen; nw[1] /= nlen; nw[2] /= nlen; }
+				else { nw[0] = 0.0f; nw[1] = 0.0f; nw[2] = 1.0f; }
+				if (slen > 1.0e-8f) { tw[0] = sx / slen; tw[1] = sy / slen; tw[2] = 0.0f; }
+				else { tw[0] = 1.0f; tw[1] = 0.0f; tw[2] = 0.0f; }
 			}
 
 			a = &cb->attr[base_v + k];
@@ -3500,9 +3650,10 @@ void xgpu_terrain_prototypes_free(
 enum terrain_clutter_archetype
 {
 	CLUTTER_ARCH_NONE = 0,
-	CLUTTER_ARCH_MEADOW_GRASS,        /* Multi-tier grass carpet with organic sub-clumps + dry straw */
-	CLUTTER_ARCH_TALL_SEED_GRASS,     /* Tall sunlit meadow / sea-oats + arching seed-head stalks */
-	CLUTTER_ARCH_DUNE_GRASS,          /* Wind-swept coastal dune grass tufts + beach straw */
+	CLUTTER_ARCH_MEADOW_GRASS,        /* Tier 1 near-hero grass carpet with tall arching blades + straw */
+	CLUTTER_ARCH_TALL_SEED_GRASS,     /* Tier 1 tall sunlit meadow / sea-oats + arching seed-head stalks */
+	CLUTTER_ARCH_DUNE_GRASS,          /* Tier 1 wind-swept coastal dune grass tufts + beach straw */
+	CLUTTER_ARCH_MACRO_TUFT,          /* Tier 2 mid/far broad low-poly merged meadow-tuft silhouette (proto 3) */
 	CLUTTER_ARCH_ARID_SCRUB,          /* Dry desert sagebrush / arid canyon scrub + golden straw */
 	CLUTTER_ARCH_WOODLAND_FERN,       /* Broad radial woodland fern / sedge rosettes + forest grass */
 	CLUTTER_ARCH_SANDSTONE_TALUS,     /* Stratified angular canyon sandstone talus slabs & gravel */
@@ -3537,58 +3688,58 @@ struct terrain_biome_clutter_spec
 };
 
 static const struct terrain_biome_clutter_spec g_biome_clutter_specs[5] = {
-	/* 0: BIOME_BEACH (b30, deathisland): coastal dune grass/sea-oats + tide-worn cobbles & shoreline wrack/driftwood */
+	/* 0: BIOME_BEACH (b30, deathisland): coastal dune grass/sea-oats + dune macro-tuft + cobbles & wrack */
 	{
 		1u, 1u, 0.78f, 1.18f,
 		{
-			{ CLUTTER_ARCH_DUNE_GRASS,      0u, 1300u, 0.36f, 1.08f, 0.42f, 0.26f, 0x1a2b3c4du },
-			{ CLUTTER_ARCH_DUNE_GRASS,      1u, 1300u, 0.36f, 1.18f, 0.36f, 0.22f, 0x3b4c5d6eu },
-			{ CLUTTER_ARCH_DUNE_GRASS,      2u,  420u, 0.34f, 0.90f, 1.15f, 0.68f, 0x5c6d7e8fu },
-			{ CLUTTER_ARCH_DUNE_GRASS,      3u, 1300u, 0.36f, 1.00f, 0.34f, 0.22f, 0x7d8e9fa0u },
-			{ CLUTTER_ARCH_TALL_SEED_GRASS, 0u,  360u, 0.30f, 1.12f, 0.56f, 0.38f, 0x5f3759dfu },
-			{ CLUTTER_ARCH_TALL_SEED_GRASS, 1u,  360u, 0.30f, 1.18f, 0.52f, 0.34f, 0x71486ae0u },
-			{ CLUTTER_ARCH_COASTAL_COBBLE,  0u,  788u, 0.36f, 1.00f, 0.00f, 0.00f, 0x243f6a88u },
-			{ CLUTTER_ARCH_COASTAL_COBBLE,  1u,  788u, 0.36f, 1.14f, 0.00f, 0.00f, 0x45607b99u },
+			{ CLUTTER_ARCH_DUNE_GRASS,      0u, 1110u, 0.36f, 1.12f, 0.40f, 0.24f, 0x1a2b3c4du },
+			{ CLUTTER_ARCH_DUNE_GRASS,      1u, 1110u, 0.36f, 1.24f, 0.34f, 0.20f, 0x3b4c5d6eu },
+			{ CLUTTER_ARCH_DUNE_GRASS,      2u,  353u, 0.34f, 0.94f, 1.15f, 0.68f, 0x5c6d7e8fu },
+			{ CLUTTER_ARCH_MACRO_TUFT,      0u, 1917u, 0.29f, 1.06f, 0.40f, 0.26f, 0x7d8e9fa0u },
+			{ CLUTTER_ARCH_TALL_SEED_GRASS, 0u,  278u, 0.30f, 1.16f, 0.54f, 0.36f, 0x5f3759dfu },
+			{ CLUTTER_ARCH_TALL_SEED_GRASS, 1u,  278u, 0.30f, 1.22f, 0.50f, 0.32f, 0x71486ae0u },
+			{ CLUTTER_ARCH_COASTAL_COBBLE,  0u,  787u, 0.36f, 1.00f, 0.00f, 0.00f, 0x243f6a88u },
+			{ CLUTTER_ARCH_COASTAL_COBBLE,  1u,  787u, 0.36f, 1.14f, 0.00f, 0.00f, 0x45607b99u },
 			{ CLUTTER_ARCH_NONE,            0u,    0u, 0.00f, 0.00f, 0.00f, 0.00f, 0x00000000u },
 			{ CLUTTER_ARCH_NONE,            0u,    0u, 0.00f, 0.00f, 0.00f, 0.00f, 0x00000000u },
-			{ CLUTTER_ARCH_COASTAL_WRACK,   0u,  788u, 0.38f, 1.04f, 0.00f, 0.00f, 0xdeadbeefu },
-			{ CLUTTER_ARCH_COASTAL_WRACK,   1u,  788u, 0.38f, 1.12f, 0.00f, 0.00f, 0xcafebabeu },
+			{ CLUTTER_ARCH_COASTAL_WRACK,   0u,  786u, 0.38f, 1.04f, 0.00f, 0.00f, 0xdeadbeefu },
+			{ CLUTTER_ARCH_COASTAL_WRACK,   1u,  786u, 0.38f, 1.12f, 0.00f, 0.00f, 0xcafebabeu },
 		}
 	},
-	/* 1: BIOME_DESERT (bloodgulch, a50, ratrace): meadow grass + arid sagebrush scrub + chunky sandstone rocks/talus */
+	/* 1: BIOME_DESERT (bloodgulch, a50, ratrace): near meadow grass + 40-WU valley macro-tuft + arid scrub + sandstone */
 	{
-		1u, 1u, 0.72f, 1.00f,
+		1u, 1u, 0.72f, 1.05f,
 		{
-			{ CLUTTER_ARCH_MEADOW_GRASS,    0u,  800u, 0.36f, 1.06f, 0.78f, 0.46f, 0x1a2b3c4du },
-			{ CLUTTER_ARCH_MEADOW_GRASS,    1u,  800u, 0.36f, 1.14f, 0.70f, 0.40f, 0x3b4c5d6eu },
-			{ CLUTTER_ARCH_ARID_SCRUB,      0u, 2240u, 0.36f, 1.08f, 1.55f, 0.88f, 0x5c6d7e8fu },
-			{ CLUTTER_ARCH_MEADOW_GRASS,    3u,  800u, 0.36f, 0.96f, 0.64f, 0.36f, 0x7d8e9fa0u },
-			{ CLUTTER_ARCH_TALL_SEED_GRASS, 0u,  240u, 0.30f, 1.08f, 0.68f, 0.44f, 0x5f3759dfu },
-			{ CLUTTER_ARCH_TALL_SEED_GRASS, 1u,  240u, 0.30f, 1.14f, 0.64f, 0.40f, 0x71486ae0u },
-			{ CLUTTER_ARCH_SANDSTONE_TALUS, 0u,  520u, 0.38f, 1.00f, 0.00f, 0.00f, 0x243f6a88u },
-			{ CLUTTER_ARCH_SANDSTONE_TALUS, 1u,  520u, 0.38f, 1.10f, 0.00f, 0.00f, 0x45607b99u },
-			{ CLUTTER_ARCH_SANDSTONE_TALUS, 2u,  520u, 0.38f, 0.94f, 0.00f, 0.00f, 0x66818caau },
-			{ CLUTTER_ARCH_SANDSTONE_TALUS, 3u,  520u, 0.38f, 1.14f, 0.00f, 0.00f, 0x87a29dbbu },
-			{ CLUTTER_ARCH_SANDSTONE_TALUS, 4u,  496u, 0.44f, 1.26f, 0.35f, 0.00f, 0xa8c3aeccu },
-			{ CLUTTER_ARCH_SANDSTONE_TALUS, 5u,  496u, 0.44f, 1.34f, 0.35f, 0.00f, 0xc9e4bfddu },
+			{ CLUTTER_ARCH_MEADOW_GRASS,    0u,  540u, 0.36f, 1.12f, 0.72f, 0.40f, 0x1a2b3c4du },
+			{ CLUTTER_ARCH_MEADOW_GRASS,    1u,  540u, 0.36f, 1.22f, 0.64f, 0.34f, 0x3b4c5d6eu },
+			{ CLUTTER_ARCH_ARID_SCRUB,      0u, 1972u, 0.36f, 1.08f, 1.55f, 0.88f, 0x5c6d7e8fu },
+			{ CLUTTER_ARCH_MACRO_TUFT,      1u, 1362u, 0.28f, 1.04f, 0.58f, 0.30f, 0x7d8e9fa0u },
+			{ CLUTTER_ARCH_TALL_SEED_GRASS, 0u,  191u, 0.30f, 1.14f, 0.64f, 0.40f, 0x5f3759dfu },
+			{ CLUTTER_ARCH_TALL_SEED_GRASS, 1u,  191u, 0.30f, 1.20f, 0.60f, 0.36f, 0x71486ae0u },
+			{ CLUTTER_ARCH_SANDSTONE_TALUS, 0u,  578u, 0.38f, 1.00f, 0.00f, 0.00f, 0x243f6a88u },
+			{ CLUTTER_ARCH_SANDSTONE_TALUS, 1u,  578u, 0.38f, 1.10f, 0.00f, 0.00f, 0x45607b99u },
+			{ CLUTTER_ARCH_SANDSTONE_TALUS, 2u,  578u, 0.38f, 0.94f, 0.00f, 0.00f, 0x66818caau },
+			{ CLUTTER_ARCH_SANDSTONE_TALUS, 3u,  578u, 0.38f, 1.14f, 0.00f, 0.00f, 0x87a29dbbu },
+			{ CLUTTER_ARCH_SANDSTONE_TALUS, 4u,  542u, 0.44f, 1.26f, 0.35f, 0.00f, 0xa8c3aeccu },
+			{ CLUTTER_ARCH_SANDSTONE_TALUS, 5u,  542u, 0.44f, 1.34f, 0.35f, 0.00f, 0xc9e4bfddu },
 		}
 	},
-	/* 2: BIOME_FOREST (a30, c10, beavercreek, timberland): tall woodland grass + lush ferns + mossy stones & bog roots */
+	/* 2: BIOME_FOREST (a30, c10, beavercreek, timberland): tall woodland grass + ferns + 40-WU macro-tuft + mossy stones */
 	{
-		1u, 1u, 0.80f, 0.85f,
+		1u, 1u, 0.80f, 0.95f,
 		{
-			{ CLUTTER_ARCH_MEADOW_GRASS,    0u, 1220u, 0.38f, 1.14f, 0.14f, 0.10f, 0x1a2b3c4du },
-			{ CLUTTER_ARCH_MEADOW_GRASS,    1u, 1220u, 0.38f, 1.24f, 0.10f, 0.08f, 0x3b4c5d6eu },
-			{ CLUTTER_ARCH_WOODLAND_FERN,   0u, 1220u, 0.38f, 1.08f, 0.12f, 0.08f, 0x5c6d7e8fu },
-			{ CLUTTER_ARCH_MEADOW_GRASS,    3u, 1220u, 0.38f, 1.06f, 0.12f, 0.10f, 0x7d8e9fa0u },
-			{ CLUTTER_ARCH_WOODLAND_FERN,   1u,  680u, 0.36f, 1.22f, 0.08f, 0.06f, 0x5f3759dfu },
-			{ CLUTTER_ARCH_TALL_SEED_GRASS, 1u,  560u, 0.30f, 1.18f, 0.12f, 0.10f, 0x71486ae0u },
-			{ CLUTTER_ARCH_MOSSY_STONE,     0u,  350u, 0.36f, 1.00f, 0.65f, 0.00f, 0x243f6a88u },
-			{ CLUTTER_ARCH_MOSSY_STONE,     1u,  350u, 0.36f, 1.10f, 0.72f, 0.00f, 0x45607b99u },
-			{ CLUTTER_ARCH_MOSSY_STONE,     2u,  350u, 0.36f, 0.96f, 0.68f, 0.00f, 0x66818caau },
-			{ CLUTTER_ARCH_MOSSY_STONE,     3u,  350u, 0.36f, 1.16f, 0.75f, 0.00f, 0x87a29dbbu },
-			{ CLUTTER_ARCH_MOSSY_STONE,     4u,  336u, 0.40f, 1.26f, 0.85f, 0.00f, 0xa8c3aeccu },
-			{ CLUTTER_ARCH_MOSSY_STONE,     5u,  336u, 0.40f, 1.32f, 0.85f, 0.00f, 0xc9e4bfddu },
+			{ CLUTTER_ARCH_MEADOW_GRASS,    0u, 1121u, 0.38f, 1.18f, 0.14f, 0.10f, 0x1a2b3c4du },
+			{ CLUTTER_ARCH_MEADOW_GRASS,    1u, 1121u, 0.38f, 1.28f, 0.10f, 0.08f, 0x3b4c5d6eu },
+			{ CLUTTER_ARCH_WOODLAND_FERN,   0u,  809u, 0.38f, 1.10f, 0.12f, 0.08f, 0x5c6d7e8fu },
+			{ CLUTTER_ARCH_MACRO_TUFT,      2u, 2241u, 0.30f, 1.10f, 0.12f, 0.10f, 0x7d8e9fa0u },
+			{ CLUTTER_ARCH_WOODLAND_FERN,   1u,  498u, 0.36f, 1.24f, 0.08f, 0.06f, 0x5f3759dfu },
+			{ CLUTTER_ARCH_TALL_SEED_GRASS, 1u,  436u, 0.30f, 1.22f, 0.12f, 0.10f, 0x71486ae0u },
+			{ CLUTTER_ARCH_MOSSY_STONE,     0u,  334u, 0.36f, 1.00f, 0.65f, 0.00f, 0x243f6a88u },
+			{ CLUTTER_ARCH_MOSSY_STONE,     1u,  334u, 0.36f, 1.10f, 0.72f, 0.00f, 0x45607b99u },
+			{ CLUTTER_ARCH_MOSSY_STONE,     2u,  334u, 0.36f, 0.96f, 0.68f, 0.00f, 0x66818caau },
+			{ CLUTTER_ARCH_MOSSY_STONE,     3u,  334u, 0.36f, 1.16f, 0.75f, 0.00f, 0x87a29dbbu },
+			{ CLUTTER_ARCH_MOSSY_STONE,     4u,  315u, 0.40f, 1.26f, 0.85f, 0.00f, 0xa8c3aeccu },
+			{ CLUTTER_ARCH_MOSSY_STONE,     5u,  315u, 0.40f, 1.32f, 0.85f, 0.00f, 0xc9e4bfddu },
 		}
 	},
 	/* 3: BIOME_SNOW (b40, c40, sidewinder): ZERO grass! Bold snow-crust ridges + glacial ice shards + frost-rimed slate */
@@ -3651,28 +3802,30 @@ void xgpu_terrain_compute_proto_budgets(uint32_t biome, float grass_ratio,
 	}
 	else if (biome == XGPU_SCENERY_ROCK_DESERT)
 	{
-		/* Adaptive per-surface allocation: on arid maps like bloodgulch (grass_ratio = 0.193),
-		 * ~2032 slots serve the 19% green grass valleys, ~2400 serve open canyon sagebrush scrub,
-		 * and ~3760 serve chunky sandstone rocks/talus across the 81% orange dirt canyon floor! */
+		/* Wave 53B adaptive per-surface allocation: on bloodgulch (grass_ratio = 0.193),
+		 * ~2725 slots serve green valleys (~1362 dedicated 38-42 wu macro-tufts in proto 3 +
+		 * ~1363 near hero clumps in 0,1,4,5), ~1972 serve desert sagebrush scrub (proto 2),
+		 * and ~3495 serve chunky sandstone rocks & talus across the 80.7% orange canyon dirt! */
 		float g = (grass_ratio >= 0.0f) ? terrain_clampf(grass_ratio, 0.0f, 1.0f) : 0.35f;
-		uint32_t green_n = (uint32_t)lrintf((float)MAX_INST * terrain_clampf(0.14f + 0.56f * g, 0.14f, 0.64f));
-		uint32_t scrub_n = (uint32_t)lrintf((float)MAX_INST * terrain_clampf(0.32f - 0.14f * g, 0.18f, 0.34f));
+		uint32_t green_n = (uint32_t)lrintf((float)MAX_INST * terrain_clampf(0.24f + 0.48f * g, 0.24f, 0.66f));
+		uint32_t scrub_n = (uint32_t)lrintf((float)MAX_INST * terrain_clampf(0.26f - 0.10f * g, 0.16f, 0.28f));
 		uint32_t stone_n;
-		uint32_t g_main, g_tall, s_reg, s_hvy;
+		uint32_t g_macro, g_tall, g_near, s_reg, s_hvy;
 
 		if (green_n + scrub_n > MAX_INST - 1536u)
 			green_n = MAX_INST - 1536u - scrub_n;
 		stone_n = MAX_INST - green_n - scrub_n;
 
-		g_tall = (green_n * 8u) / 100u;
+		g_macro = (green_n * 50u) / 100u;
+		g_tall = (green_n * 7u) / 100u;
 		if (g_tall < 64u) g_tall = 64u;
-		g_main = (green_n - g_tall * 2u) / 3u;
-		cap[0] = g_main;
-		cap[1] = g_main;
-		cap[3] = green_n - g_main * 2u - g_tall * 2u;
+		g_near = (green_n - g_macro - g_tall * 2u) / 2u;
+		cap[0] = g_near;
+		cap[1] = green_n - g_macro - g_tall * 2u - g_near;
+		cap[2] = scrub_n;
+		cap[3] = g_macro;
 		cap[4] = g_tall;
 		cap[5] = g_tall;
-		cap[2] = scrub_n;
 
 		s_reg = (stone_n * 17u) / 100u;
 		s_hvy = (stone_n - s_reg * 4u) / 2u;
@@ -3686,17 +3839,18 @@ void xgpu_terrain_compute_proto_budgets(uint32_t biome, float grass_ratio,
 	else if (biome == XGPU_SCENERY_ROCK_BEACH)
 	{
 		float g = (grass_ratio >= 0.0f) ? terrain_clampf(grass_ratio, 0.0f, 1.0f) : 0.40f;
-		uint32_t grass_n = (uint32_t)lrintf((float)MAX_INST * terrain_clampf(0.45f + 0.38f * g, 0.45f, 0.80f));
+		uint32_t grass_n = (uint32_t)lrintf((float)MAX_INST * terrain_clampf(0.48f + 0.34f * g, 0.48f, 0.80f));
 		uint32_t min_n = MAX_INST - grass_n;
-		uint32_t g_dry = (grass_n * 8u) / 100u;
-		uint32_t g_tall = (grass_n * 7u) / 100u;
-		uint32_t g_main = (grass_n - g_dry - g_tall * 2u) / 3u;
+		uint32_t g_macro = (grass_n * 38u) / 100u;
+		uint32_t g_dry = (grass_n * 7u) / 100u;
+		uint32_t g_tall = (grass_n * 55u) / 1000u;
+		uint32_t g_main = (grass_n - g_macro - g_dry - g_tall * 2u) / 2u;
 		uint32_t m_q = min_n / 4u;
 
 		cap[0] = g_main;
-		cap[1] = g_main;
+		cap[1] = grass_n - g_macro - g_dry - g_tall * 2u - g_main;
 		cap[2] = g_dry;
-		cap[3] = grass_n - g_main * 2u - g_dry - g_tall * 2u;
+		cap[3] = g_macro;
 		cap[4] = g_tall;
 		cap[5] = g_tall;
 		cap[6] = m_q;
@@ -3706,22 +3860,23 @@ void xgpu_terrain_compute_proto_budgets(uint32_t biome, float grass_ratio,
 		cap[10] = m_q;
 		cap[11] = min_n - m_q * 3u;
 	}
-	else /* BIOME_FOREST (a30, c10, beavercreek) */
+	else /* BIOME_FOREST (a30, c10, beavercreek, timberland, infinity) */
 	{
 		float g = (grass_ratio >= 0.0f) ? terrain_clampf(grass_ratio, 0.0f, 1.0f) : 0.72f;
-		uint32_t grass_n = (uint32_t)lrintf((float)MAX_INST * terrain_clampf(0.55f + 0.28f * g, 0.55f, 0.80f));
+		uint32_t grass_n = (uint32_t)lrintf((float)MAX_INST * terrain_clampf(0.58f + 0.25f * g, 0.58f, 0.82f));
 		uint32_t stone_n = MAX_INST - grass_n;
-		uint32_t g_main = (grass_n * 20u) / 100u;
-		uint32_t g_fern0 = (grass_n * 20u) / 100u;
-		uint32_t g_fern1 = (grass_n * 11u) / 100u;
-		uint32_t g_tall = grass_n - g_main * 3u - g_fern0 - g_fern1;
+		uint32_t g_macro = (grass_n * 36u) / 100u;
+		uint32_t g_main = (grass_n * 18u) / 100u;
+		uint32_t g_fern0 = (grass_n * 13u) / 100u;
+		uint32_t g_fern1 = (grass_n * 8u) / 100u;
+		uint32_t g_tall = grass_n - g_macro - g_main * 2u - g_fern0 - g_fern1;
 		uint32_t s_reg = (stone_n * 17u) / 100u;
 		uint32_t s_hvy = (stone_n - s_reg * 4u) / 2u;
 
 		cap[0] = g_main;
 		cap[1] = g_main;
 		cap[2] = g_fern0;
-		cap[3] = g_main;
+		cap[3] = g_macro;
 		cap[4] = g_fern1;
 		cap[5] = g_tall;
 		cap[6] = s_reg;
@@ -3784,13 +3939,15 @@ static int clutter_build_proto_from_spec(uint32_t biome, const struct terrain_pr
 		const int is_dune = (spec->archetype == CLUTTER_ARCH_DUNE_GRASS);
 		const int is_forest = (biome == XGPU_SCENERY_ROCK_FOREST);
 		const float R = spec->radius;
-		const uint32_t NUM_CLUMPS = is_forest ? 62u : 66u;
-		const uint32_t num_straw = is_forest ? 8u : (is_dune ? (spec->variant == 2u ? 20u : 12u) : 18u);
+		/* Wave 53B: leaner 48-tuft near-hero clump with taller, wider FSR-safe arching blades
+		 * (0.08..0.17 wu tall, ~630 tris vs 927 tris -> 32% faster near raster + fuller silhouette!) */
+		const uint32_t NUM_CLUMPS = is_forest ? 46u : 48u;
+		const uint32_t num_straw = is_forest ? 6u : (is_dune ? (spec->variant == 2u ? 16u : 10u) : 14u);
 		const uint32_t seed0 = spec->seed_salt;
 		/* 3 asymmetric internal sub-clump hubs break up circular stamp regularity */
 		float hub_x[3], hub_y[3], hub_h[3];
 
-		(void)clutter_builder_reserve(&cb, 2200u, 1300u);
+		(void)clutter_builder_reserve(&cb, 1500u, 920u);
 		for (i = 0u; i < 3u; i++)
 		{
 			uint32_t hh = terrain_hash_u32(seed0 ^ (i * 0x517cc1b7u + 0x99u));
@@ -3798,7 +3955,7 @@ static int clutter_build_proto_from_spec(uint32_t biome, const struct terrain_pr
 			float hr = R * (0.22f + 0.24f * ((float)(hh >> 16) * (1.0f / 65535.0f)));
 			hub_x[i] = cosf(ha) * hr;
 			hub_y[i] = sinf(ha) * hr;
-			hub_h[i] = 0.86f + 0.34f * ((float)(terrain_hash_u32(hh ^ 0x1357u) & 0xFFFFu) * (1.0f / 65535.0f));
+			hub_h[i] = 0.88f + 0.30f * ((float)(terrain_hash_u32(hh ^ 0x1357u) & 0xFFFFu) * (1.0f / 65535.0f));
 		}
 
 		for (i = 0u; i < NUM_CLUMPS; i++)
@@ -3818,21 +3975,21 @@ static int clutter_build_proto_from_spec(uint32_t biome, const struct terrain_pr
 			float oy = sinf(theta) * r * 0.78f + hub_y[hi] * (0.45f * (1.0f - 0.5f * rad_u));
 			float origin[3];
 			float clump_v = 0.55f + 0.45f * (1.0f - 0.55f * rad_u * rad_u);
-			/* Tall multi-blade curved grass silhouettes (0.045..0.14 wu blades across 0.36..0.48 wu clump) */
-			float tier_h = (r2 > 0.76f) ? (1.18f + 0.34f * (r2 - 0.76f) * 4.2f) : (0.74f + 0.48f * r2);
-			float base_h = (is_dune ? 0.046f : 0.042f) + (is_dune ? 0.068f : 0.062f) * r2;
+			/* Tall multi-blade curved grass silhouettes (0.08..0.17 wu = 25..52 cm tall!) */
+			float tier_h = (r2 > 0.74f) ? (1.16f + 0.30f * (r2 - 0.74f) * 3.85f) : (0.78f + 0.44f * r2);
+			float base_h = (is_dune ? 0.064f : 0.060f) + (is_dune ? 0.072f : 0.068f) * r2;
 			float yaw = r3 * (2.0f * (float)M_PI);
 			float wind_x = is_dune ? (0.42f + 0.16f * cosf(theta * 0.5f)) : (0.22f + 0.18f * cosf(theta * 0.5f + (float)spec->variant));
 			float wind_y = is_dune ? (0.22f + 0.12f * sinf(theta * 0.5f)) : (0.10f + 0.14f * sinf(theta * 0.5f + (float)spec->variant));
-			int blades = (rad_u < 0.68f) ? 5 : 4;
+			int blades = (rad_u < 0.62f) ? 5 : 4;
 
-			base_h *= spec->height_scale * hub_h[hi] * tier_h * (1.0f - 0.14f * rad_u * rad_u);
+			base_h *= spec->height_scale * hub_h[hi] * tier_h * (1.0f - 0.12f * rad_u * rad_u);
 			origin[0] = ox;
 			origin[1] = oy;
-			origin[2] = -0.0050f - 0.0030f * rad_u * rad_u;
+			origin[2] = -0.0065f - 0.0030f * rad_u * rad_u;
 
 			(void)clutter_emit_grass_tuft_hero(&cb, origin, up_z, base_h, yaw, grass_ref_soil,
-				0.92f, clump_v, 0.68f + 0.24f * r1, wind_x, wind_y, spec->dry_base,
+				0.92f, clump_v, 0.70f + 0.24f * r1, wind_x, wind_y, spec->dry_base,
 				spec->aridity, hs ^ 0x336699u, blades);
 		}
 
@@ -3845,21 +4002,29 @@ static int clutter_build_proto_from_spec(uint32_t biome, const struct terrain_pr
 			float r = R * 0.92f * sqrtf(fmaxf(0.0f, 1.0f - sqrtf(fmaxf(0.0f, 1.0f - v))));
 			float theta = (float)i * 2.39996323f + r1 * 0.6f;
 			float origin[3] = { cosf(theta) * r, sinf(theta) * r, -0.0030f };
-			float slen = 0.042f + 0.055f * r0;
+			float slen = 0.045f + 0.055f * r0;
 			(void)clutter_emit_straw(&cb, origin, up_z, slen, r1 * (2.0f * (float)M_PI), hs);
 		}
+		break;
+	}
+
+	case CLUTTER_ARCH_MACRO_TUFT:
+	{
+		/* Tier 2 Midfield & Far Merged Macro-Tuft Clump (proto_id = 3, only 24 tris / 40 verts!) */
+		(void)clutter_emit_macro_tuft(&cb, biome, spec->radius, spec->height_scale,
+			spec->dry_base, spec->seed_salt);
 		break;
 	}
 
 	case CLUTTER_ARCH_TALL_SEED_GRASS:
 	{
 		const float R = spec->radius;
-		const uint32_t NUM_CLUMPS = 44u;
-		const uint32_t NUM_STALKS = (biome == XGPU_SCENERY_ROCK_BEACH) ? 20u : 16u;
-		const uint32_t num_straw = (biome == XGPU_SCENERY_ROCK_FOREST) ? 6u : 12u;
+		const uint32_t NUM_CLUMPS = 36u;
+		const uint32_t NUM_STALKS = (biome == XGPU_SCENERY_ROCK_BEACH) ? 18u : 15u;
+		const uint32_t num_straw = (biome == XGPU_SCENERY_ROCK_FOREST) ? 5u : 10u;
 		const uint32_t seed0 = spec->seed_salt;
 
-		(void)clutter_builder_reserve(&cb, 1400u, 880u);
+		(void)clutter_builder_reserve(&cb, 1100u, 700u);
 		for (i = 0u; i < NUM_CLUMPS; i++)
 		{
 			uint32_t hs = terrain_hash_u32(seed0 ^ (i * 0x85ebca6bu + 0x7f4a7c15u));
@@ -3873,17 +4038,17 @@ static int clutter_build_proto_from_spec(uint32_t biome, const struct terrain_pr
 			float r = R * rad_u;
 			float theta = (float)i * 2.39996323f + (r1 - 0.5f) * 0.50f + (float)spec->variant * 0.9f;
 			float origin[3];
-			float base_h = (0.068f + 0.068f * r2) * spec->height_scale * (1.0f - 0.18f * rad_u * rad_u);
+			float base_h = (0.082f + 0.072f * r2) * spec->height_scale * (1.0f - 0.16f * rad_u * rad_u);
 			float wind_x = (biome == XGPU_SCENERY_ROCK_BEACH ? 0.38f : 0.26f) + 0.18f * cosf(theta * 0.5f);
 			float wind_y = (biome == XGPU_SCENERY_ROCK_BEACH ? 0.20f : 0.14f) + 0.14f * sinf(theta * 0.5f);
-			int blades = (rad_u < 0.65f) ? 5 : 4;
+			int blades = (rad_u < 0.62f) ? 5 : 4;
 
 			origin[0] = cosf(theta) * r;
 			origin[1] = sinf(theta) * r;
-			origin[2] = -0.0055f - 0.0030f * rad_u * rad_u;
+			origin[2] = -0.0065f - 0.0030f * rad_u * rad_u;
 
 			(void)clutter_emit_grass_tuft_hero(&cb, origin, up_z, base_h, r3 * (2.0f * (float)M_PI),
-				grass_ref_soil, 0.96f, 0.85f, 0.72f + 0.22f * r1, wind_x, wind_y,
+				grass_ref_soil, 0.96f, 0.85f, 0.74f + 0.22f * r1, wind_x, wind_y,
 				spec->dry_base, spec->aridity, hs ^ 0x55aa33u, blades);
 		}
 		for (i = 0u; i < NUM_STALKS; i++)
@@ -3894,7 +4059,7 @@ static int clutter_build_proto_from_spec(uint32_t biome, const struct terrain_pr
 			float r = R * 0.72f * sqrtf(((float)i + 0.5f * r0) / (float)NUM_STALKS);
 			float theta = (float)i * 2.39996323f + r1 * 0.6f;
 			float origin[3] = { cosf(theta) * r, sinf(theta) * r, -0.0080f };
-			float sh = (0.115f + 0.075f * r0) * spec->height_scale;
+			float sh = (0.130f + 0.080f * r0) * spec->height_scale;
 			(void)clutter_emit_seed_stalk(&cb, origin, up_z, sh, r1 * (2.0f * (float)M_PI), 0.26f, 0.14f, hs);
 		}
 		for (i = 0u; i < num_straw; i++)
@@ -5859,15 +6024,15 @@ static int terrain_emit_grass_cell(const struct terrain_grid_state *gs,
 	yaw = (float)(h3 >> 16) * (2.0f * (float)M_PI / 65535.0f);
 
 	vigor = terrain_clampf(0.52f + 0.48f * terrain_noise2(plx * 0.55f, ply * 0.38f, 223u), 0.0f, 1.0f);
-	border_dry = 1.0f - terrain_smoothstep(0.08f, 0.48f, grass_mask);
+	border_dry = 1.0f - terrain_smoothstep(0.08f, 0.36f, grass_mask);
 	soil_arid = terrain_smoothstep(0.62f, 1.42f, soil_lin[0] / fmaxf(0.015f, soil_lin[1]));
 
 	if (biome == XGPU_SCENERY_ROCK_DESERT)
 	{
-		float interior_dry = terrain_smoothstep(0.46f, 0.88f,
-			(1.0f - vigor) * 0.52f + patch_dry * 0.58f + 0.18f * soil_arid) * 0.54f;
-		float edge_dry = border_dry * (0.58f + 0.42f * patch_dry) + 0.20f * border_dry * soil_arid;
-		float collar_dry = rock_collar * (0.72f + 0.28f * patch_dry);
+		float interior_dry = terrain_smoothstep(0.50f, 0.90f,
+			(1.0f - vigor) * 0.50f + patch_dry * 0.56f + 0.16f * soil_arid) * 0.46f;
+		float edge_dry = border_dry * (0.52f + 0.40f * patch_dry) + 0.18f * border_dry * soil_arid;
+		float collar_dry = rock_collar * (0.70f + 0.28f * patch_dry);
 		straw_w = terrain_clampf(fmaxf(fmaxf(edge_dry, collar_dry), interior_dry), 0.0f, 0.96f);
 		if (is_collar_skirt)
 			straw_w = terrain_clampf(0.80f + 0.16f * patch_dry, 0.78f, 0.96f);
@@ -5882,6 +6047,8 @@ static int terrain_emit_grass_cell(const struct terrain_grid_state *gs,
 		straw_w = terrain_clampf(0.08f * (1.0f - vigor) + 0.10f * border_dry, 0.0f, 0.18f);
 	}
 
+	/* Wave 53B: proto_id = 3 is reserved EXCLUSIVELY for Tier 2 Midfield/Far Macro-Tufts;
+	 * Near-Hero cells distribute across {0, 1} meadow + {2} scrub/fern/dry + {4, 5} tall/fern. */
 	if (is_collar_skirt)
 	{
 		proto_id = 2u;
@@ -5895,38 +6062,29 @@ static int terrain_emit_grass_cell(const struct terrain_grid_state *gs,
 		else if ((grass_mask > 0.38f || bog_w > 0.35f) && macro_clump > 0.46f && r_type < 0.22f)
 			proto_id = 5u;
 		else
-		{
-			uint32_t k3 = cell_h % 3u;
-			proto_id = (k3 == 2u) ? 3u : k3;
-		}
+			proto_id = cell_h & 1u;
 	}
-	else if (biome == XGPU_SCENERY_ROCK_DESERT && straw_w > 0.54f)
+	else if (biome == XGPU_SCENERY_ROCK_DESERT && straw_w > 0.70f && grass_mask < 0.22f)
 	{
-		proto_id = ((cell_h & 3u) != 3u) ? 2u : (cell_h & 3u);
+		proto_id = ((cell_h & 3u) != 3u) ? 2u : (cell_h & 1u);
 	}
-	else if (grass_mask > 0.40f && straw_w < 0.36f && r_type < 0.18f)
+	else if (grass_mask > 0.38f && straw_w < 0.42f && r_type < 0.20f)
 	{
 		proto_id = 4u + (cell_h & 1u);
 	}
-	else if (grass_mask < 0.28f && (cell_h & 3u) == 0u)
+	else if (biome == XGPU_SCENERY_ROCK_BEACH && grass_mask < 0.28f && (cell_h & 3u) == 0u)
 	{
 		proto_id = 2u;
 	}
 	else
 	{
-		proto_id = cell_h & 3u;
-		if (proto_id == 2u && ((biome == XGPU_SCENERY_ROCK_DESERT && straw_w < 0.28f) ||
-			(biome == XGPU_SCENERY_ROCK_BEACH && straw_w < 0.24f)))
-		{
-			uint32_t k3 = (cell_h >> 2u) % 3u;
-			proto_id = (k3 == 2u) ? 3u : k3;
-		}
+		proto_id = cell_h & 1u;
 	}
 
-	edge_f = 0.64f + 0.36f * terrain_smoothstep(0.08f, 0.44f, grass_mask);
-	clump_h = 0.84f + 0.36f * (0.55f * macro_clump + 0.45f * clump);
-	dry_scale = 1.0f - (biome == XGPU_SCENERY_ROCK_DESERT ? 0.12f : 0.06f) * straw_w;
-	base_scale = is_coarse ? (1.14f + 0.30f * r_sz) : (0.94f + 0.28f * r_sz);
+	edge_f = 0.72f + 0.28f * terrain_smoothstep(0.08f, 0.40f, grass_mask);
+	clump_h = 0.86f + 0.34f * (0.55f * macro_clump + 0.45f * clump);
+	dry_scale = 1.0f - (biome == XGPU_SCENERY_ROCK_DESERT ? 0.10f : 0.06f) * straw_w;
+	base_scale = is_coarse ? (1.12f + 0.28f * r_sz) : (0.96f + 0.26f * r_sz);
 	scale = is_collar_skirt ? (base_scale * (0.78f + 0.36f * clump)) : (base_scale * edge_f * clump_h * dry_scale);
 	pos[0] = px; pos[1] = py; pos[2] = pz;
 
@@ -5935,6 +6093,89 @@ static int terrain_emit_grass_cell(const struct terrain_grid_state *gs,
 	terrain_build_rigid_xform(pos, gt->fn, yaw, scale, inst->xform);
 	inst->packed_tint = terrain_compute_grass_tint(soil_lin, biome, proto_id, straw_w, r_pal, r_luma);
 	inst->proto_flags = proto_id | (tier << 8u) | (lod_q << 10u);
+	inst->pad[0] = (uint32_t)gt->cluster + 1u;
+	inst->pad[1] = terrain_pack_soil_meta(soil_lin, rock_collar);
+	return 1;
+}
+
+/* Wave 53B: Evaluate one deterministic world-locked Tier 2 Midfield/Far Macro-Tuft cell (proto_id = 3).
+ * Strictly placed on green valley/meadow turf (0 wasted on bare desert dirt, 0 on wet beach sand,
+ * 0 on snow/volcanic) with smooth pop-free scale handoff across 7.0..11.2 wu -> 38..42 wu. */
+static int terrain_emit_macro_grass_cell(const struct terrain_grid_state *gs,
+	const uint32_t *near_rocks, uint32_t near_count, uint32_t biome,
+	uint32_t jh, float px, float py,
+	const struct terrain_ground_tri **last_gt,
+	struct xgpu_terrain_clutter_instance *inst)
+{
+	float pz, u, v, rock_near = 0.0f, rock_collar = 0.0f;
+	const struct terrain_ground_tri *gt;
+	float soil_lin[3], grass_mask, plx, ply, macro_clump, patch_n;
+	float border_dry, straw_w, macro_p, roll, r_sz, r_pal, r_luma, yaw, scale;
+	uint32_t cell_h, h2, h3, lod_q;
+	float pos[3];
+
+	gt = terrain_grid_query_point(gs, px, py, last_gt, &pz, &u, &v);
+	if (!gt)
+		return 0;
+	if (biome == XGPU_SCENERY_ROCK_BEACH && gs->has_water_z && pz < gs->water_z + 0.25f)
+		return 0;
+	if (near_count && terrain_check_rocks(gs, near_rocks, near_count, px, py, pz, 0.20f, &rock_near, &rock_collar))
+		return 0;
+
+	patch_n = (gt->mat < 4096u && gs->mat_to_base_tex[gt->mat] >= 0) ? 0.0f :
+		terrain_noise2(px * 0.18f, py * 0.18f, 743u);
+	terrain_grid_sample_base(gs, gt->mat, gt->is_grass_name, u, v, biome, patch_n, soil_lin, &grass_mask);
+
+	if (biome == XGPU_SCENERY_ROCK_DESERT && grass_mask <= 0.10f)
+		return 0;
+	if (biome == XGPU_SCENERY_ROCK_BEACH && grass_mask <= 0.09f)
+		return 0;
+
+	plx = px * 0.79f + py * 0.613f;
+	ply = -px * 0.613f + py * 0.79f;
+	macro_clump = terrain_clampf(
+		0.62f * (0.5f + 0.5f * terrain_noise2(plx * 0.16f, ply * 0.16f, 613u)) +
+		0.38f * (0.5f + 0.5f * terrain_noise2(plx * 0.52f, ply * 0.52f, 619u)), 0.0f, 1.0f);
+
+	if (biome == XGPU_SCENERY_ROCK_DESERT)
+		macro_p = terrain_clampf((grass_mask - 0.10f) * 3.40f, 0.0f, 1.0f) * (0.82f + 0.18f * macro_clump);
+	else if (biome == XGPU_SCENERY_ROCK_BEACH)
+		macro_p = terrain_clampf((grass_mask - 0.09f) * 3.20f, 0.0f, 1.0f) * (0.80f + 0.20f * macro_clump);
+	else
+		macro_p = terrain_clampf(0.45f + 0.55f * grass_mask, 0.0f, 0.98f) * (0.82f + 0.18f * macro_clump);
+
+	cell_h = terrain_hash_u32(jh ^ 0x6a09e667u);
+	roll = (float)(cell_h & 0xFFFFu) * (1.0f / 65535.0f);
+	if (roll >= macro_p)
+		return 0;
+
+	h2 = terrain_hash_u32(cell_h ^ 0xbb67ae85u);
+	h3 = terrain_hash_u32(h2 ^ 0x3c6ef372u);
+	r_sz = (float)(cell_h >> 16) * (1.0f / 65535.0f);
+	r_pal = (float)(h2 & 0xFFFFu) * (1.0f / 65535.0f);
+	r_luma = (float)(h2 >> 16) * (1.0f / 65535.0f);
+	yaw = (float)(h3 >> 16) * (2.0f * (float)M_PI / 65535.0f);
+
+	border_dry = 1.0f - terrain_smoothstep(0.10f, 0.42f, grass_mask);
+	if (biome == XGPU_SCENERY_ROCK_DESERT)
+		straw_w = terrain_clampf(0.14f + 0.42f * border_dry + 0.24f * rock_collar, 0.0f, 0.68f);
+	else if (biome == XGPU_SCENERY_ROCK_BEACH)
+		straw_w = terrain_clampf(0.12f + 0.34f * border_dry + 0.18f * rock_collar, 0.0f, 0.52f);
+	else
+		straw_w = terrain_clampf(0.06f + 0.10f * border_dry, 0.0f, 0.16f);
+
+	{
+		float edge_f = 0.78f + 0.22f * terrain_smoothstep(0.10f, 0.42f, grass_mask);
+		float clump_h = 0.88f + 0.28f * macro_clump;
+		float base_scale = (biome == XGPU_SCENERY_ROCK_DESERT) ? (0.94f + 0.28f * r_sz) : (1.04f + 0.32f * r_sz);
+		scale = base_scale * edge_f * clump_h;
+	}
+	pos[0] = px; pos[1] = py; pos[2] = pz;
+
+	lod_q = (terrain_hash_u32(jh ^ 0xa54ff53au) >> 26u) & 63u;
+	terrain_build_rigid_xform(pos, gt->fn, yaw, scale, inst->xform);
+	inst->packed_tint = terrain_compute_grass_tint(soil_lin, biome, 3u, straw_w, r_pal, r_luma);
+	inst->proto_flags = 3u | (XGPU_TERRAIN_CLUTTER_TIER_COARSE_GRASS << 8u) | (lod_q << 10u);
 	inst->pad[0] = (uint32_t)gt->cluster + 1u;
 	inst->pad[1] = terrain_pack_soil_meta(soil_lin, rock_collar);
 	return 1;
@@ -6154,6 +6395,8 @@ _Static_assert((int)(XGPU_TERRAIN_CLUTTER_R_SCREE_SCATTER * 100.0f) - (int)(XGPU
 	(int)(XGPU_TERRAIN_CLUTTER_R_SCREE_ZERO * 100.0f), "Tier 3 coarse scree pop-free invariant");
 _Static_assert((int)(XGPU_TERRAIN_CLUTTER_R_HERO_STONE_SCATTER * 100.0f) - (int)(XGPU_TERRAIN_CLUTTER_ANCHOR_HYST * 100.0f) >
 	1520, "Tier 1 hero stone pop-free invariant");
+_Static_assert((int)(XGPU_TERRAIN_CLUTTER_R_MACRO_IN_ZERO * 100.0f) - (int)(XGPU_TERRAIN_CLUTTER_ANCHOR_HYST * 100.0f) >
+	(int)(XGPU_TERRAIN_CLUTTER_R_MACRO_IN_SCATTER * 100.0f), "Tier 2 macro-tuft inner pop-free invariant");
 
 /* Zero-popping unified world-locked hierarchical radial scatterer (< 0.15 ms every ~4.9m):
  *   Pure radial disks (NO cam_fwd wedge distortion -> turning camera NEVER pops side grass!).
@@ -6393,11 +6636,12 @@ static uint32_t terrain_scatter_instances_core(struct terrain_grid_state *gs,
 		}
 	}
 
-	/* ---- PASS 2A: Outer Annulus Coarse Grass (R_INNER < d <= R_OUTER = 23.00 wu, checkerboard ((gx^gy)&1)==0) ---- */
+	/* ---- PASS 2A: Mid/Far Macro-Tuft Continuum (R_MACRO_IN_SCATTER = 5.00 < d <= R_OUTER, proto_id = 3) ---- */
 	if (has_grass && raw_count < limit)
 	{
 		const float STEP = XGPU_TERRAIN_CLUTTER_GRASS_STEP;
 		const float INV_STEP = 1.0f / STEP;
+		const float R_MIN2 = XGPU_TERRAIN_CLUTTER_R_MACRO_IN_SCATTER * XGPU_TERRAIN_CLUTTER_R_MACRO_IN_SCATTER;
 		int32_t gy0 = (int32_t)floorf((eye[1] - R_OUTER) * INV_STEP) - 1;
 		int32_t gy1 = (int32_t)floorf((eye[1] + R_OUTER) * INV_STEP) + 1;
 		int32_t gx, gy;
@@ -6407,40 +6651,30 @@ static uint32_t terrain_scatter_instances_core(struct terrain_grid_state *gs,
 			float row_abs_dy = fabsf(((float)gy + 0.5f) * STEP - eye[1]);
 			float dy_out = row_abs_dy - STEP;
 			float dy_eff = dy_out > 0.0f ? dy_out : 0.0f;
-			float dy_in = row_abs_dy + STEP;
 			float x_span;
-			int32_t gx0, gx1, skip_lo = 1, skip_hi = 0;
+			int32_t gx0, gx1;
 
+			if (biome != XGPU_SCENERY_ROCK_DESERT && (gy & 1) != 0)
+				continue;
 			if (dy_eff > R_OUTER)
 				continue;
 			x_span = sqrtf(fmaxf(0.0f, R_OUTER2 - dy_eff * dy_eff)) + STEP;
 			gx0 = (int32_t)floorf((eye[0] - x_span) * INV_STEP) - 2;
 			gx1 = (int32_t)floorf((eye[0] + x_span) * INV_STEP) + 2;
-			if ((((uint32_t)gx0 ^ (uint32_t)gy) & 1u) != 0u)
-				gx0--;
-			if (dy_in < R_INNER)
+			if (biome != XGPU_SCENERY_ROCK_DESERT)
 			{
-				float x_in = sqrtf(fmaxf(0.0f, R_INNER2 - dy_in * dy_in)) - STEP;
-				if (x_in > 0.0f)
-				{
-					skip_lo = (int32_t)ceilf((eye[0] - x_in) * INV_STEP);
-					skip_hi = (int32_t)floorf((eye[0] + x_in) * INV_STEP);
-					if ((((uint32_t)skip_lo ^ (uint32_t)gy) & 1u) != 0u)
-						skip_lo++;
-					if ((((uint32_t)skip_hi ^ (uint32_t)gy) & 1u) != 0u)
-						skip_hi--;
-				}
+				if ((gx0 & 1) != 0)
+					gx0--;
+			}
+			else if ((((uint32_t)gx0 ^ (uint32_t)gy) & 1u) != 0u)
+			{
+				gx0--;
 			}
 			for (gx = gx0; gx <= gx1 && raw_count < limit; gx += 2)
 			{
 				uint32_t jh;
 				float jx, jy, px, py, dx, dy, d2;
 
-				if (gx >= skip_lo && gx <= skip_hi)
-				{
-					gx = skip_hi;
-					continue;
-				}
 				jh = terrain_hash_2i(gx, gy, 3101u);
 				jx = (float)(jh & 0xFFFFu) * (1.0f / 65535.0f);
 				jy = (float)(jh >> 16) * (1.0f / 65535.0f);
@@ -6449,14 +6683,12 @@ static uint32_t terrain_scatter_instances_core(struct terrain_grid_state *gs,
 				dx = px - eye[0]; dy = py - eye[1];
 				d2 = dx * dx + dy * dy;
 
-				if (d2 <= R_INNER2 || d2 > R_OUTER2)
+				if (d2 < R_MIN2 || d2 > R_OUTER2)
 					continue;
-				if (terrain_lookup_or_emit_grass(gs, near_rocks, near_count, biome,
-					gx, gy, jh, 1, px, py, &last_gt, &g_scatter_scratch[raw_count]))
+				if (terrain_emit_macro_grass_cell(gs, near_rocks, near_count, biome,
+					jh, px, py, &last_gt, &g_scatter_scratch[raw_count]))
 				{
-					uint32_t pid = g_scatter_scratch[raw_count].proto_flags & 0xFFu;
-					if (pid < XGPU_TERRAIN_CLUTTER_PROTO_COUNT)
-						p_counts[pid]++;
+					p_counts[3u]++;
 					raw_count++;
 				}
 			}
@@ -7845,9 +8077,9 @@ static void clutter_gpu_tier_radii(float *out_outer_scatter, float *out_outer_ze
 		return;
 	}
 	if (out_outer_scatter)
-		*out_outer_scatter = discrete ? 44.40f : 32.40f;
+		*out_outer_scatter = discrete ? 44.40f : 40.40f;
 	if (out_outer_zero)
-		*out_outer_zero = discrete ? 42.00f : 30.00f;
+		*out_outer_zero = discrete ? 42.00f : 38.00f;
 	if (out_mid_zero)
 		*out_mid_zero = discrete ? 13.50f : 12.50f;
 }

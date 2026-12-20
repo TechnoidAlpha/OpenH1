@@ -182,12 +182,10 @@ vec3 volume_sun(ivec2 pixel, ivec2 texel, float seen, bool surface_present)
     // (the slices of an edge up to the last the read takes: the edges of the four cells the read blends and of those
     // about them, since an edge can cut the corner of the four's square with each of them whole on one side of it)
     uvec2 edges = uvec2(0u);
-    uvec2 edge_nbr[9];
     for (int k = 0; k < 9; k++)
     {
-        edge_nbr[k] = lt2_fetch_uint(VOLUME_EDGES, clamp(base.xy + ivec2(k % 3, k / 3) - 1, ivec2(0),
+        edges |= lt2_fetch_uint(VOLUME_EDGES, clamp(base.xy + ivec2(k % 3, k / 3) - 1, ivec2(0),
             ivec2(LT2_VOLUME_W - 1, LT2_VOLUME_H - 1))).xy;
-        edges |= edge_nbr[k];
     }
     if (last < 32)
         edges = uvec2(edges.x & (last == 31 ? 0xffffffffu : (2u << uint(last)) - 1u), 0u);
@@ -272,40 +270,29 @@ vec3 volume_sun(ivec2 pixel, ivec2 texel, float seen, bool surface_present)
         uint bit = 1u << uint(s & 31);
         if (weighed && (edges[s >> 5] & bit) != 0u)
         {
-            // Full 1.0 cancellation whenever ANY of the 4 active bilinear footprint cells
-            // (base, base+(1,0), base+(0,1), base+(1,1) = edge_nbr[4,5,7,8]) carries the shadow edge,
-            // so (1 - edge_w) never leaves a raw 160x90 froxel stair-step uncancelled.
-            // Feather smoothly only across the outer guard ring (edge_nbr[0,1,2,3,6]).
-            float edge_w = 0.0;
-            uint bil_mask = (edge_nbr[4][s >> 5] | edge_nbr[5][s >> 5] |
-                             edge_nbr[7][s >> 5] | edge_nbr[8][s >> 5]);
-            if ((bil_mask & bit) != 0u)
-                edge_w = 1.0;
-            else
-            {
-                float wx[3] = float[3](1.0 - f.x, 1.0, f.x);
-                float wy[3] = float[3](1.0 - f.y, 1.0, f.y);
-                for (int k = 0; k < 9; k++)
-                    if ((edge_nbr[k][s >> 5] & bit) != 0u)
-                        edge_w = max(edge_w, wx[k % 3] * wy[k / 3]);
-            }
-            if (edge_w > 1.0e-4)
-            {
-                float t = float(s), o = fract(offset + 0.618034 * t);
-                if (start_at != s)
-                    start = volume_sun_at(eye, ray, unit, seen, t, near, far, d, reach);
-                vec3 middle = volume_sun_at(eye, ray, unit, seen, t + 0.5, near, far, d, reach);
-                vec3 end = volume_sun_at(eye, ray, unit, seen, t + 1.0, near, far, d, reach);
-                vec3 pixel_light =
-                    volume_sun_span(eye, ray, unit, seen, t, t + 0.5, start, middle, o, near, far, d, reach) +
-                    volume_sun_span(eye, ray, unit, seen, t + 0.5, t + 1.0, middle, end, o, near, far, d, reach);
-                start = end;
-                start_at = s + 1;
-                vec3 cell_light = volume_sun_cells(base.xy, f.xy, s, stamp);
-                difference = relative * (pixel_light - cell_light) * edge_w;
-                if (any(isnan(difference)) || any(isinf(difference)))
-                    difference = vec3(0.0);
-            }
+            // Phase-jitter the 0.5-slice sampling lattice per pixel (j in [-0.25, +0.25), zero mean
+            // shift -> unbiased around slice center s + 0.5, exact start=end reuse across consecutive
+            // slices -> 0 extra rays!) so thin sunlit shafts/grazing shadows (< 0.5 log slices thick)
+            // never alias against fixed world-space z(k * 0.5) slabs into tilted 3D stair-steps.
+            float t = float(s), o = fract(offset + 0.618034 * t);
+            float j = (offset - 0.5) * 0.5;
+            float t0 = max(t + j, 0.0);
+            float t1 = t + 0.5 + j;
+            float t2 = t + 1.0 + j;
+            if (start_at != s)
+                start = volume_sun_at(eye, ray, unit, seen, t0, near, far, d, reach);
+            vec3 middle = volume_sun_at(eye, ray, unit, seen, t1, near, far, d, reach);
+            vec3 end = volume_sun_at(eye, ray, unit, seen, t2, near, far, d, reach);
+            vec3 pixel_light = (
+                volume_sun_span(eye, ray, unit, seen, t0, t1, start, middle, o, near, far, d, reach) +
+                volume_sun_span(eye, ray, unit, seen, t1, t2, middle, end, o, near, far, d, reach)) /
+                max(t2 - t0, 1.0e-4);
+            start = end;
+            start_at = s + 1;
+            vec3 cell_light = volume_sun_cells(base.xy, f.xy, s, stamp);
+            difference = relative * (pixel_light - cell_light);
+            if (any(isnan(difference)) || any(isinf(difference)))
+                difference = vec3(0.0);
         }
         before = after;
         after = next;

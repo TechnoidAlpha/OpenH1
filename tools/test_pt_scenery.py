@@ -421,3 +421,40 @@ def test_terrain_pom_and_material_invariants():
     assert "vec4(tb_encode_slope_normal(total_slope), st_c.x)" in bake_src
     # Exact Track 4 15-slot terrain LUT budget preserved
     assert "#define SURFACE_TERRAIN_LUT_COUNT 15u" in synth_src
+
+
+def test_volumetric_grass_canopy_invariants():
+    """Verify Wave 53A volumetric grass-canopy BRDF, multi-layer parallax turf depth,
+    and upgraded clumped turf canopy LUT invariants across all grassy biomes."""
+    vulkan_dir = bake.ROOT.parent.parent / "port" / "linux" / "vulkan"
+    lt_dir = vulkan_dir / "lt"
+
+    terrain_src = (lt_dir / "terrain_pbr.glsl").read_text(encoding="utf-8")
+    bake_src = (lt_dir / "lt2_surface_bake_terrain.comp").read_text(encoding="utf-8")
+    synth_src = (vulkan_dir / "xgpu_vulkan_surface_synth.c").read_text(encoding="utf-8")
+
+    # Shared volumetric grass-canopy evaluator invoked across all 4 grassy biome paths (beach, desert, forest, swamp)
+    assert "void terr_eval_grass_canopy(" in terrain_src
+    assert terrain_src.count("terr_eval_grass_canopy(") >= 5, (
+        "terr_eval_grass_canopy must be defined once and called across beach, desert, forest, and swamp grass"
+    )
+    assert "terr_eval_grass_carpet(" not in terrain_src
+
+    # Near/mid POM + live-sun horizon shadowing into turf canopy with 20..36m smooth fade-out
+    assert "POM_DEPTH_TURF_M" in terrain_src
+    assert "smoothstep(20.0, 36.0, dist_m)" in terrain_src
+
+    # All-distance physical volumetric canopy optics: Beer-Lambert thatch reveal, velvet sheen, backlit SSS, wind sweeps
+    assert "exp(-tau_canopy / max(mu_v, 0.12))" in terrain_src
+    assert "pow(clamp(1.0 - mu_v, 0.0, 1.0), 3.5)" in terrain_src
+    assert "pow(max(dot(-v, sun_dir), 0.0), 3.0)" in terrain_src
+    assert "TERR_WIND_R0" in terrain_src and "TERR_WIND_R1" in terrain_src
+
+    # Upgraded clumped turf canopy LUT baked inside existing 15-slot Track 4 budget
+    assert "tb_turf_clump_layer(" in bake_src
+    assert "tb_turf_canopy_eval(" in bake_src
+    assert "vec4(tb_encode_slope_normal(total_slope), h_canopy)" in bake_src
+    assert "vec4(thatch_ao, rough, tip_density, tb_pack_albedo_mod(mul))" in bake_src
+    assert "#define SURFACE_TERRAIN_LUT_COUNT 15u" in synth_src
+    assert "dont_unroll" not in terrain_src
+    assert "dont_unroll" not in bake_src

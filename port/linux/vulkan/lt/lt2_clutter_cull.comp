@@ -134,15 +134,40 @@ uint lookup_ground_cluster(vec3 pos)
     return best_cluster;
 }
 
-// Exact world-locked stochastic per-clump dropout radius (bit-identical with lt2_clutter_scatter.comp & lt2_clutter_draw.vert)
-float clutter_grass_r_zero(uint tier, uint lod_q, float r_outer_zero, float r_mid_zero)
+const uint BIOME_DESERT           = 1u;
+const float R_MACRO_IN_ZERO       = 7.00;
+
+// Exact world-locked stochastic per-clump dropout radii (bit-identical with scatter & draw.vert)
+float clutter_near_grass_r_zero(uint tier, uint lod_q)
+{
+    float u = (float(lod_q) + 0.5) * (1.0 / 64.0);
+    if (tier == 0u)
+        return mix(10.50, 15.50, pow(u, 1.15));
+    return mix(7.20, 12.80, pow(u, 1.10));
+}
+
+float clutter_scrub_r_zero(uint tier, uint lod_q, float r_outer_zero)
 {
     float u = (float(lod_q) + 0.5) * (1.0 / 64.0);
     if (tier == 0u)
     {
-        float p = (r_outer_zero > 34.0) ? 2.35 : 2.00;
-        return mix(r_mid_zero, r_outer_zero, pow(u, p));
+        float r_hi = min(r_outer_zero, 34.00);
+        float r_lo = min(14.50, max(10.50, r_hi - 5.00));
+        return mix(r_lo, r_hi, pow(u, 1.45));
     }
+    return mix(8.00, 15.20, pow(u, 1.15));
+}
+
+float clutter_macro_r_zero(uint lod_q, float r_outer_zero)
+{
+    float u = (float(lod_q) + 0.5) * (1.0 / 64.0);
+    float r_lo = (r_outer_zero > 39.0) ? 23.00 : min(20.50, max(14.00, r_outer_zero - 4.50));
+    return mix(r_lo, r_outer_zero, pow(u, 1.25));
+}
+
+float clutter_hero_stone_r_zero(uint lod_q, float r_outer_zero)
+{
+    float u = (float(lod_q) + 0.5) * (1.0 / 64.0);
     float r1_lo = (r_outer_zero > 34.0) ? 8.00 : 7.50;
     float r1_hi = (r_outer_zero > 34.0) ? 15.20 : 15.00;
     return mix(r1_lo, r1_hi, pow(u, 1.15));
@@ -189,12 +214,27 @@ void main()
 
     // 1. Radius cull synced 1:1 with lt2_clutter_scatter.comp & lt2_clutter_draw.vert stochastic LOD thresholds
     uint lod_q = (proto_flags >> 10u) & 63u;
+    uint biome = cc.global_meta.z;
     float r_outer_zero = (cc.trail_meta.z != 0u) ? uintBitsToFloat(cc.trail_meta.z) : 21.00;
-    float r_mid_zero   = (cc.trail_meta.w != 0u) ? uintBitsToFloat(cc.trail_meta.w) : ((r_outer_zero > 34.0) ? 13.50 : 12.50);
+    float cam_d = length(inst_pos.xy - cc.cam_eye_time.xy);
     float r_zero;
-    if (tier == 0u || tier == 1u)
+    if (proto_id == 3u)
     {
-        r_zero = clutter_grass_r_zero(tier, lod_q, r_outer_zero, r_mid_zero);
+        // Tier 2 Midfield/Far Macro-Tuft: skip inside R_MACRO_IN_ZERO (7.0 wu) where Tier 1 Near-Hero owns foreground
+        if (cam_d <= R_MACRO_IN_ZERO)
+            return;
+        r_zero = clutter_macro_r_zero(lod_q, r_outer_zero);
+    }
+    else if (proto_id < 6u)
+    {
+        if (biome == BIOME_DESERT && proto_id == 2u)
+            r_zero = clutter_scrub_r_zero(tier, lod_q, r_outer_zero);
+        else
+            r_zero = clutter_near_grass_r_zero(tier, lod_q);
+    }
+    else if (tier == 1u)
+    {
+        r_zero = clutter_hero_stone_r_zero(lod_q, r_outer_zero);
     }
     else if (tier == 2u)
     {
@@ -204,7 +244,6 @@ void main()
     {
         r_zero = 11.50;
     }
-    float cam_d = length(inst_pos.xy - cc.cam_eye_time.xy);
     if (cam_d >= r_zero)
         return;
 

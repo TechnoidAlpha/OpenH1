@@ -201,56 +201,75 @@ void main()
             albedo = mix(albedo, straw_col, cure_w);
         }
 
-        // Physical root-to-ground albedo grounding + mid/far harmonization with terrain_pbr.glsl soil
+        // Physical root-to-ground thatch anchoring + seamless blend into Wave 53A volumetric turf canopy:
+        // Deeply ground base (h = 0..0.34) into local terrain soil_lin while letting upper tips retain
+        // full chlorophyll vibrancy across entire 40-WU valleys!
+        bool is_macro_tuft = (proto_id == 3u);
+        float dist_far = smoothstep(10.0, 38.0, depth);
         if (has_soil)
         {
-            float root_ground = (1.0 - smoothstep(0.0, 0.28, h)) * (1.0 - 0.35 * dist_agg);
-            albedo = mix(albedo, soil_lin * 0.92, root_ground * 0.56);
-            albedo = mix(albedo, mix(albedo, soil_lin, 0.22), dist_agg * 0.65);
+            float root_ground = (1.0 - smoothstep(0.0, 0.34, h));
+            float base_blend = is_macro_tuft ? 0.72 : 0.64;
+            albedo = mix(albedo, soil_lin * 0.78, root_ground * base_blend);
+            // Gentle mid-blade harmonization at distance (never washes out sunlit tips!)
+            float soil_harm = (1.0 - 0.65 * smoothstep(0.35, 0.90, h)) * dist_far * 0.24;
+            albedo = mix(albedo, soil_lin, soil_harm);
         }
 
         float dry_total = clamp(max(blade_dry, inst_dry * 0.92), 0.0, 1.0);
-        // Root contact crevice AO grounds close-up blades into soil, gently relaxing at mid-far distance
-        float root_ao = mix(mix(0.58, 1.0, smoothstep(0.0, 0.40, h)), 1.0, 0.34 * dist_agg);
+        // Deep shadowed thatch root AO rising to bright sunlit tips (preserved on macro-tufts so distant
+        // valleys read as crisp 3D serrated grass clumps instead of flat green wallpaper!)
+        float root_ao_near = mix(0.42, 1.0, smoothstep(0.0, 0.46, h));
+        float root_ao_far  = mix(0.54, 1.0, smoothstep(0.0, 0.44, h));
+        float root_ao = mix(root_ao_near, root_ao_far, dist_far);
+
+        float tip_curve = smoothstep(0.14, 0.95, h);
         float tip_lift_near = is_forest_fern
-            ? mix(0.92, 1.16, smoothstep(0.10, 0.95, h))
+            ? mix(0.90, 1.24, tip_curve)
             : mix(
-                mix(0.96, 1.14, smoothstep(0.12, 0.95, h)),
-                mix(0.94, 1.08, smoothstep(0.12, 0.95, h)),
+                mix(0.92, 1.22, tip_curve),
+                mix(0.92, 1.12, tip_curve),
                 dry_total);
-        float tip_lift = mix(tip_lift_near, 0.94, 0.48 * dist_agg) * root_ao;
+        float tip_lift_far = mix(0.84, 1.18, tip_curve);
+        float tip_lift = mix(tip_lift_near, tip_lift_far, 0.42 * dist_far) * root_ao;
 
+        // Cool shadowed deep-chlorophyll base -> warm sunlit translucent yellow-green tips
         vec3 live_tint = is_forest_fern
-            ? mix(vec3(0.90, 1.00, 0.88), vec3(1.04, 1.10, 0.86), h)
-            : mix(vec3(0.96, 1.00, 0.92), vec3(1.06, 1.04, 0.90), h);
-        vec3 dry_tint = mix(vec3(1.03, 0.94, 0.82), vec3(1.10, 0.97, 0.80), h);
-        vec3 sun_tint = mix(mix(live_tint, dry_tint, dry_total), vec3(0.98, 1.00, 0.96), 0.35 * dist_agg);
-        albedo = clamp(albedo * tip_lift * sun_tint, vec3(0.014), vec3(0.92));
+            ? mix(vec3(0.84, 0.98, 0.84), vec3(1.08, 1.14, 0.82), tip_curve)
+            : mix(vec3(0.86, 0.96, 0.84), vec3(1.12, 1.10, 0.80), tip_curve);
+        vec3 dry_tint = mix(vec3(0.98, 0.90, 0.78), vec3(1.14, 1.00, 0.78), tip_curve);
+        vec3 sun_tint = mix(mix(live_tint, dry_tint, dry_total), vec3(1.00, 1.02, 0.94), 0.22 * dist_far);
+        albedo = clamp(albedo * tip_lift * sun_tint, vec3(0.012), vec3(0.92));
 
+        // Height-modulated backlit chlorophyll translucency: opaque shadowed roots -> crisp glowing tips!
+        float tip_trans = smoothstep(0.18, 0.92, h);
         if (is_desert_scrub)
         {
             // Woody-stemmed dry canyon sagebrush / arid scrub: matte fibrous cuticle with crisp rim translucency
-            roughness = clamp(mix(0.84, 0.66, h) + 0.14 * dist_agg, 0.64, 0.94);
+            roughness = clamp(mix(0.84, 0.66, h) + 0.12 * dist_agg, 0.64, 0.94);
             f0 = vec3(mix(0.020, 0.012, dist_agg));
             f90 = vec3(mix(0.22, 0.11, dist_agg));
-            foliage_trans = mix(0.15, 0.05, dist_agg);
+            foliage_trans = mix(0.06, 0.18, tip_trans) * mix(1.0, 0.55, dist_far);
         }
         else if (is_forest_fern)
         {
-            // Broad woodland fern / sedge rosettes: waxy cuticle sheen + lush emerald translucency
-            roughness = clamp(mix(0.50, 0.38, h) + 0.34 * dist_agg, 0.36, 0.86);
-            f0 = vec3(mix(0.036, 0.015, dist_agg));
-            f90 = vec3(mix(0.40, 0.15, dist_agg));
-            foliage_trans = mix(0.30, 0.09, dist_agg);
+            // Broad woodland fern / sedge rosettes: waxy cuticle sheen + lush emerald backlit translucency
+            roughness = clamp(mix(0.50, 0.36, h) + 0.28 * dist_agg, 0.34, 0.84);
+            f0 = vec3(mix(0.036, 0.018, dist_agg));
+            f90 = vec3(mix(0.42, 0.18, dist_agg));
+            foliage_trans = mix(0.14, 0.42, tip_trans) * mix(1.0, 0.65, dist_far);
         }
         else
         {
-            float green_r = mix(0.52, 0.42, h);
-            float straw_r = mix(0.76, 0.66, h);
-            roughness = clamp(mix(green_r, straw_r, dry_total) + 0.36 * dist_agg, 0.42, 0.92);
-            f0 = vec3(mix(mix(0.030, 0.020, dry_total), 0.011, dist_agg));
-            f90 = vec3(mix(mix(0.34, 0.24, dry_total), 0.12, dist_agg));
-            foliage_trans = mix(0.26, 0.08, dist_agg);
+            float green_r = mix(0.54, 0.40, h);
+            float straw_r = mix(0.78, 0.64, h);
+            roughness = clamp(mix(green_r, straw_r, dry_total) + 0.26 * dist_far, 0.38, 0.88);
+            f0 = vec3(mix(mix(0.032, 0.020, dry_total), 0.014, dist_far));
+            f90 = vec3(mix(mix(0.36, 0.24, dry_total), 0.16, dist_far));
+            // Live blade tips retain crisp backlit chlorophyll glow (0.38 near -> 0.24 far) across valleys!
+            float live_tr = mix(0.10, 0.38, tip_trans);
+            float dry_tr  = mix(0.06, 0.20, tip_trans);
+            foliage_trans = mix(live_tr, dry_tr, dry_total) * mix(1.0, 0.65, dist_far);
         }
     }
     else if (biome == BIOME_SNOW)

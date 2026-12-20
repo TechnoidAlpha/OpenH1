@@ -172,6 +172,7 @@ uvec2 lt2_volume_edges(ivec2 column, bool active_col, vec3 eye, vec3 axis, vec3 
     // Start unstamped/disoccluded carried sun at 0.0 (shadowed sky ambient), matching
     // ambient_fallback in LT2_VOLUME_GRID so lt2_volume_sun.comp cancels algebraically.
     vec3 ca = vec3(0.0), cb = vec3(0.0), cc = vec3(0.0), cd = vec3(0.0);
+    vec3 prev_ca = vec3(0.0);
     bool reproj_lds = reproj && !cam_still;
     for (int s = 0; s < LT2_VOLUME_D; s++)
     {
@@ -232,13 +233,20 @@ uvec2 lt2_volume_edges(ivec2 column, bool active_col, vec3 eye, vec3 axis, vec3 
                 cc = c.rgb;
             if (d.a == stamp)
                 cd = d.rgb;
-            // Wave 56A: Only flag a volumetric sun-shadow edge where the 4 column corners'
-            // carried/stamped sun visibility actually differs! Previously `(valid > 0 && valid < 4)`
-            // flagged every sunlit cliff/tree depth silhouette even when ca == cb == cc == cd == 1.0,
-            // wasting 50-65% of lt2_volume_sun RT rays on zero-contrast edges.
+            // Flag a volumetric sun-shadow edge wherever either:
+            //   1. The 4 XY column corners' carried sun visibility differs across the quad, OR
+            //   2. This column's carried sun visibility transitions in depth Z between slice s-1 and s
+            //      (prevents gentle slanted shadow planes from slipping between XY corners unflagged).
+            // Uniform sunlit/shadowed regions (ca == cb == cc == cd == prev_ca) remain zero-cost.
             vec3 low = min(min(ca, cb), min(cc, cd)), high = max(max(ca, cb), max(cc, cd));
             if (any(greaterThan(high - low, vec3(VOLUME_EDGE))))
                 edges[s >> 5] |= 1u << uint(s & 31);
+            if (s > 0 && any(greaterThan(abs(ca - prev_ca), vec3(VOLUME_EDGE))))
+            {
+                edges[(s - 1) >> 5] |= 1u << uint((s - 1) & 31);
+                edges[s >> 5] |= 1u << uint(s & 31);
+            }
+            prev_ca = ca;
         }
         if (reproj_lds)
             barrier();

@@ -40,9 +40,9 @@ vec4 wf_compose_fog_cells(ivec2 pixel, float z)
     return max(mix(s0, s1, fz), vec4(0.0));
 }
 
-vec3 wf_compose_fog_ratio(ivec2 pixel, float z)
+vec3 wf_compose_fog_knee(vec3 r)
 {
-    vec3 r = max(wf_compose_fog_cells(pixel, z).rgb, vec3(0.0));
+    r = max(r, vec3(0.0));
     float peak = max(r.r, max(r.g, r.b));
     if (peak > 1.15)
     {
@@ -50,6 +50,27 @@ vec3 wf_compose_fog_ratio(ivec2 pixel, float z)
         r *= mapped / peak;
     }
     return r;
+}
+
+vec3 wf_compose_fog_ratio(ivec2 pixel, float z)
+{
+    return wf_compose_fog_knee(wf_compose_fog_cells(pixel, z).rgb);
+}
+
+// Combine linear froxel ratio r_raw with per-pixel volume_sun correction BEFORE applying the
+// 1.15 soft knee so coarse 160x90 froxel sun visibility cancels algebraically to machine precision
+// even in bright forward-scattered sunlit fog (peak > 1.15), while leaving volumetric spotlight
+// beams in thin/clear air uncrushed.
+vec3 wf_compose_fog_combine(vec3 open_exact, vec3 r_raw, vec3 air)
+{
+    vec3 fog_lin = open_exact * r_raw;
+    vec3 max_fog_air = max(open_exact * 2.5 - fog_lin, vec3(0.0));
+    vec3 air_fog = min(air, max_fog_air);
+    vec3 air_beam = max(air - air_fog, vec3(0.0));
+    vec3 r_tot = (fog_lin + air_fog) / max(open_exact, vec3(1.0e-6));
+    vec3 fog_out = open_exact * wf_compose_fog_knee(r_tot) + air_beam;
+    vec3 active_ch = vec3(greaterThan(open_exact, vec3(1.0e-5)));
+    return mix(max(air, vec3(0.0)), fog_out, active_ch);
 }
 
 vec3 wf_compose_air_surface(ivec2 pixel, uvec4 words)
@@ -84,7 +105,7 @@ vec3 wf_compose_air_surface(ivec2 pixel, uvec4 words)
         if (s.a == 0.0 || abs(s.a) > WF_COMPOSE_SKY_ALPHA)
             continue;
         any_valid = true;
-        float apart = abs(s.a - dist) / (0.05 * dist + 1.0e-4);
+        float apart = abs(s.a - dist) / (0.10 * dist + 1.0e-4);
         vec2 d = vec2(o) - f;
         float wb = max(0.0, 1.0 - abs(d.x)) * max(0.0, 1.0 - abs(d.y)) * exp(-apart * apart);
         air_sum += wb * s.rgb;
@@ -232,9 +253,10 @@ void wf_compose_sky(ivec2 pixel, bool clear_flag, bool air_on, bool rr_target)
         if (fog_present(fog))
         {
             float far = texelFetch(lt2_float[WF_COMPOSE_VOL_GRID], ivec2(1, last), 0).y;
-            vec3 sky_air = (air_on ? wf_compose_sky_air(pixel, false) : vec3(0.0)) + pt_shafts;
+            vec3 sky_sun = air_on ? wf_compose_sky_air(pixel, false) : vec3(0.0);
             vec3 atm_col = texelFetch(lt2_float[WF_COMPOSE_VOL_GRID], ivec2(WF_COMPOSE_FOG_TEXEL + 5, last), 0).rgb;
-            vec3 clear_lin = max(atm_col * wf_compose_fog_ratio(pixel, far) + sky_air, vec3(0.0));
+            vec3 r_raw = max(wf_compose_fog_cells(pixel, far).rgb, vec3(0.0));
+            vec3 clear_lin = max(wf_compose_fog_combine(atm_col, r_raw, sky_sun) + pt_shafts, vec3(0.0));
             if (any(isnan(clear_lin)) || any(isinf(clear_lin)))
                 clear_lin = vec3(0.0);
             vec3 out_lin = clamp(clear_lin, vec3(0.0), vec3(512.0));
@@ -353,9 +375,13 @@ void wf_compose_opaque_at_em(ivec2 pixel, uvec4 words, vec3 point_in, bool have_
                 if (f_a > 1.0e-5)
                 {
                     vec3 atm_col = texelFetch(lt2_float[WF_COMPOSE_VOL_GRID], ivec2(WF_COMPOSE_FOG_TEXEL + 5, last), 0).rgb;
-                    S_atm = atm_col * (f_a * (1.0 - (1.0 - e_a) * (1.0 - T_pln))) * wf_compose_fog_ratio(pixel, z);
+                    vec3 open_atm = atm_col * (f_a * (1.0 - (1.0 - e_a) * (1.0 - T_pln)));
+                    vec3 r_raw = max(wf_compose_fog_cells(pixel, z).rgb, vec3(0.0));
+                    S_atm = wf_compose_fog_combine(open_atm, r_raw, air);
+                    seen = transmittance * seen + max(S_atm + S_pln * (1.0 - e_a * f_a), vec3(0.0));
                 }
-                seen = transmittance * seen + max(S_atm + S_pln * (1.0 - e_a * f_a) + air, vec3(0.0));
+                else
+                    seen = transmittance * seen + max(S_pln * (1.0 - e_a * f_a) + air, vec3(0.0));
             }
             else if (cov.x > 1.0e-5 || cov.y > 1.0e-5)
             {
@@ -364,9 +390,10 @@ void wf_compose_opaque_at_em(ivec2 pixel, uvec4 words, vec3 point_in, bool have_
                 vec2 shares = fog_shares(cov, fog_eye_share(fog, eye, dom));
                 vec3 atm_col = texelFetch(lt2_float[WF_COMPOSE_VOL_GRID], ivec2(WF_COMPOSE_FOG_TEXEL + 5, last), 0).rgb;
                 vec3 pln_col = texelFetch(lt2_float[WF_COMPOSE_VOL_GRID], ivec2(WF_COMPOSE_FOG_TEXEL + 6, last), 0).rgb;
-                vec3 scattered = (atm_col * shares.x + pln_col * shares.y) *
-                    wf_compose_fog_ratio(pixel, z);
-                seen = transmittance * seen + max(scattered + air + pt_shafts, vec3(0.0));
+                vec3 open_exact = atm_col * shares.x + pln_col * shares.y;
+                vec3 r_raw = max(wf_compose_fog_cells(pixel, z).rgb, vec3(0.0));
+                vec3 scattered = wf_compose_fog_combine(open_exact, r_raw, air);
+                seen = transmittance * seen + max(scattered + pt_shafts, vec3(0.0));
             }
             else
                 seen = seen + max(air + pt_shafts, vec3(0.0));

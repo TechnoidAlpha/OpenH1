@@ -34,6 +34,7 @@ const uint TIER_COARSE_SCREE = 3u;
 
 const float GRASS_STEP           = 0.45;
 const float R_NEAR_HERO          =  8.50;
+const float R_MACRO_IN_SCATTER   =  5.00;
 const float R_OUTER_SCATTER      = 23.00;
 const float R_INNER_SCATTER      = 17.50;
 const float R_STONE_SCATTER      =  9.50;
@@ -41,15 +42,41 @@ const float R_SCREE_SCATTER      = 13.50;
 const float R_HERO_STONE_SCATTER = 17.50;
 const float TWO_PI               = 6.28318530718;
 
-// Exact world-locked stochastic per-clump dropout radius (bit-identical with lt2_clutter_cull.comp & lt2_clutter_draw.vert)
-float clutter_grass_r_zero(uint tier, uint lod_q, float r_outer_zero, float r_mid_zero)
+// Exact world-locked stochastic per-clump dropout radii (bit-identical across scatter, cull & draw.vert):
+//   - Tier 1 Near-Hero grass/fern clumps (protos 0, 1, 4, 5; and 2 on BEACH/FOREST): 0..15.5 wu
+//   - Desert open-dirt arid canyon scrub (DESERT proto 2): 0..34.0 wu
+//   - Tier 2 Midfield & Far Merged Macro-Tufts (proto 3): 7.0..11.2 wu grow-in -> 20.5/23.0..38/42 wu!
+//   - Hero coarse stones/sandstone/snow-ridges/ice-shards (protos 6..11, tier 1): preserved Wave 52B reach.
+float clutter_near_grass_r_zero(uint tier, uint lod_q)
+{
+    float u = (float(lod_q) + 0.5) * (1.0 / 64.0);
+    if (tier == 0u)
+        return mix(10.50, 15.50, pow(u, 1.15));
+    return mix(7.20, 12.80, pow(u, 1.10));
+}
+
+float clutter_scrub_r_zero(uint tier, uint lod_q, float r_outer_zero)
 {
     float u = (float(lod_q) + 0.5) * (1.0 / 64.0);
     if (tier == 0u)
     {
-        float p = (r_outer_zero > 34.0) ? 2.35 : 2.00;
-        return mix(r_mid_zero, r_outer_zero, pow(u, p));
+        float r_hi = min(r_outer_zero, 34.00);
+        float r_lo = min(14.50, max(10.50, r_hi - 5.00));
+        return mix(r_lo, r_hi, pow(u, 1.45));
     }
+    return mix(8.00, 15.20, pow(u, 1.15));
+}
+
+float clutter_macro_r_zero(uint lod_q, float r_outer_zero)
+{
+    float u = (float(lod_q) + 0.5) * (1.0 / 64.0);
+    float r_lo = (r_outer_zero > 39.0) ? 23.00 : min(20.50, max(14.00, r_outer_zero - 4.50));
+    return mix(r_lo, r_outer_zero, pow(u, 1.25));
+}
+
+float clutter_hero_stone_r_zero(uint lod_q, float r_outer_zero)
+{
+    float u = (float(lod_q) + 0.5) * (1.0 / 64.0);
     float r1_lo = (r_outer_zero > 34.0) ? 8.00 : 7.50;
     float r1_hi = (r_outer_zero > 34.0) ? 15.20 : 15.00;
     return mix(r1_lo, r1_hi, pow(u, 1.15));
@@ -503,8 +530,10 @@ void emit_instance(vec3 pos, vec3 surf_n, float yaw, float scale, uint packed_ti
 
 void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
 {
+    uint biome = ubo.meta.x;
     uint jh = terrain_hash_2i(gx, gy, 3101u);
     uint lod_q = (terrain_hash_u32(jh ^ 0x517cc1b7u) >> 26u) & 63u;
+    uint lod_q_macro = (terrain_hash_u32(jh ^ 0xa54ff53au) >> 26u) & 63u;
     float jx = float(jh & 0xFFFFu) * (1.0 / 65535.0);
     float jy = float(jh >> 16u) * (1.0 / 65535.0);
     float px = (float(gx) + 0.08 + 0.84 * jx) * GRASS_STEP;
@@ -515,33 +544,54 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
     uint tier = is_coarse ? TIER_COARSE_GRASS : TIER_FINE_GRASS;
     float r_outer_scatter = (ubo.grid_origin.w > 1.0) ? ubo.grid_origin.w : R_OUTER_SCATTER;
     float r_outer_zero = max(r_outer_scatter - 2.40, 18.00);
-    float r_mid_zero = (r_outer_zero > 34.0) ? 13.50 : 12.50;
-    // Strict pop-free per-cell stochastic scatter radius (r_cell_zero + 2.20 > r_cell_zero + ANCHOR_HYST 1.60):
-    // gives +0.60 wu high-speed Warthog margin while keeping total 360-deg instances safely under cap.
-    float r_cell_scatter = clutter_grass_r_zero(tier, lod_q, r_outer_zero, r_mid_zero) + 2.20;
-    float r_cell_scatter2 = r_cell_scatter * r_cell_scatter;
+
+    // World-locked Tier 2 macro-tuft lattice:
+    //   DESERT (sparse 19% green valleys): checkerboard ((gx^gy)&1)==0 (0.636 wu spacing)
+    //   FOREST/BEACH (40-85% green turf):  quarter-grid (gx&1)==0 && (gy&1)==0 (0.90 wu spacing)
+    bool is_macro_cell = (biome == BIOME_DESERT)
+        ? is_coarse
+        : (((gx & 1) == 0) && ((gy & 1) == 0));
+
+    float r_near_scatter = clutter_near_grass_r_zero(tier, lod_q) + 2.00;
+    float r_scrub_scatter = clutter_scrub_r_zero(tier, lod_q, r_outer_zero) + 2.20;
+    float r_macro_scatter = clutter_macro_r_zero(lod_q_macro, r_outer_zero) + 2.20;
+
+    bool want_near = false;
+    bool want_scrub = false;
+    bool want_macro = false;
 
     if (ring_mode == 0u)
     {
-        if (d2 > R_NEAR_HERO * R_NEAR_HERO || d2 > r_cell_scatter2)
+        if (d2 > R_NEAR_HERO * R_NEAR_HERO)
             return;
+        want_near = (d2 <= r_near_scatter * r_near_scatter);
+        want_scrub = (biome == BIOME_DESERT) && (d2 <= r_scrub_scatter * r_scrub_scatter);
+        want_macro = is_macro_cell && (d2 >= R_MACRO_IN_SCATTER * R_MACRO_IN_SCATTER) &&
+                     (d2 <= r_macro_scatter * r_macro_scatter);
     }
     else if (ring_mode == 1u)
     {
-        if (d2 <= R_NEAR_HERO * R_NEAR_HERO || d2 > R_INNER_SCATTER * R_INNER_SCATTER || d2 > r_cell_scatter2)
+        if (d2 <= R_NEAR_HERO * R_NEAR_HERO || d2 > R_INNER_SCATTER * R_INNER_SCATTER)
             return;
+        want_near = (d2 <= r_near_scatter * r_near_scatter);
+        want_scrub = (biome == BIOME_DESERT) && (d2 <= r_scrub_scatter * r_scrub_scatter);
+        want_macro = is_macro_cell && (d2 <= r_macro_scatter * r_macro_scatter);
     }
     else
     {
-        if (d2 <= R_INNER_SCATTER * R_INNER_SCATTER || d2 > r_cell_scatter2 || d2 > r_outer_scatter * r_outer_scatter)
+        if (d2 <= R_INNER_SCATTER * R_INNER_SCATTER || d2 > r_outer_scatter * r_outer_scatter)
             return;
+        want_scrub = (biome == BIOME_DESERT) && (d2 <= r_scrub_scatter * r_scrub_scatter);
+        want_macro = is_macro_cell && (d2 <= r_macro_scatter * r_macro_scatter);
     }
+
+    if (!want_near && !want_scrub && !want_macro)
+        return;
 
     GroundHit gt;
     if (!query_ground(px, py, gt))
         return;
 
-    uint biome = ubo.meta.x;
     bool has_water_z = (ubo.proto_slice[0].z != 0u);
     float water_z = uintBitsToFloat(ubo.proto_slice[0].w);
     if (biome == BIOME_BEACH && has_water_z && gt.z < water_z + 0.25)
@@ -574,6 +624,9 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
     {
         if (grass_mask <= 0.08)
         {
+            want_macro = false;
+            if (!want_scrub)
+                return;
             // Organic clumped dry desert sagebrush / arid canyon scrub across open canyon dirt
             // (never bare flat orange sand!), denser along boulder collars & sheltered slope crevices.
             float rqx = px * 0.8 + py * 0.6;
@@ -611,6 +664,8 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
                 float collar_p = rock_collar * 0.62 * (0.38 + 0.62 * clump);
                 grass_p = max(grass_p, collar_p);
             }
+            if (grass_mask <= 0.10)
+                want_macro = false;
         }
     }
     else if (biome == BIOME_BEACH)
@@ -630,6 +685,58 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
         float border_p = clamp(0.38 + 0.62 * grass_mask, 0.0, 0.96) * (0.68 + 0.32 * clump);
         float meadow_p = (0.78 + 0.22 * macro_clump) * (0.90 + 0.10 * clump);
         grass_p = mix(border_p, meadow_p, interior);
+    }
+
+    uint soil_pk = pack_soil_meta(soil_lin, rock_collar);
+
+    // --- Emit Tier 2 Midfield/Far Macro-Tuft (proto_id = 3) into its own dedicated HitTable slice ---
+    if (want_macro && !is_collar_skirt)
+    {
+        float macro_p;
+        if (biome == BIOME_DESERT)
+            macro_p = clamp((grass_mask - 0.10) * 3.40, 0.0, 1.0) * (0.82 + 0.18 * macro_clump);
+        else if (biome == BIOME_BEACH)
+            macro_p = clamp((grass_mask - 0.09) * 3.20, 0.0, 1.0) * (0.80 + 0.20 * macro_clump);
+        else
+            macro_p = clamp(0.45 + 0.55 * grass_mask, 0.0, 0.98) * (0.82 + 0.18 * macro_clump);
+
+        uint mc_h = terrain_hash_u32(jh ^ 0x6a09e667u);
+        float mc_roll = float(mc_h & 0xFFFFu) * (1.0 / 65535.0);
+        if (mc_roll < macro_p)
+        {
+            uint mh2 = terrain_hash_u32(mc_h ^ 0xbb67ae85u);
+            uint mh3 = terrain_hash_u32(mh2 ^ 0x3c6ef372u);
+            float mr_sz   = float(mc_h >> 16u) * (1.0 / 65535.0);
+            float mr_pal  = float(mh2 & 0xFFFFu) * (1.0 / 65535.0);
+            float mr_luma = float(mh2 >> 16u) * (1.0 / 65535.0);
+            float m_yaw   = float(mh3 >> 16u) * (TWO_PI / 65535.0);
+            float mb_dry  = 1.0 - smoothstep(0.10, 0.42, grass_mask);
+            float m_straw;
+            if (biome == BIOME_DESERT)
+                m_straw = clamp(0.14 + 0.42 * mb_dry + 0.24 * rock_collar, 0.0, 0.68);
+            else if (biome == BIOME_BEACH)
+                m_straw = clamp(0.12 + 0.34 * mb_dry + 0.18 * rock_collar, 0.0, 0.52);
+            else
+                m_straw = clamp(0.06 + 0.10 * mb_dry, 0.0, 0.16);
+
+            float m_edge = 0.78 + 0.22 * smoothstep(0.10, 0.42, grass_mask);
+            float m_clump_h = 0.88 + 0.28 * macro_clump;
+            float m_base = (biome == BIOME_DESERT) ? (0.94 + 0.28 * mr_sz) : (1.04 + 0.32 * mr_sz);
+            float m_scale = m_base * m_edge * m_clump_h;
+            uint m_tint = compute_grass_tint(soil_lin, biome, 3u, m_straw, mr_pal, mr_luma);
+            emit_instance(vec3(px, py, gt.z), gt.fn, m_yaw, m_scale, m_tint, 3u, TIER_COARSE_GRASS, lod_q_macro, soil_pk);
+        }
+    }
+
+    // --- Emit Tier 1 Near-Hero Grass/Fern Clump or Desert Open-Dirt Sagebrush ---
+    if (is_collar_skirt)
+    {
+        if (!want_scrub)
+            return;
+    }
+    else if (!want_near)
+    {
+        return;
     }
 
     uint cell_h = terrain_hash_u32(jh ^ 0x9e3779b9u);
@@ -654,16 +761,16 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
     float yaw    = float(h3 >> 16u) * (TWO_PI / 65535.0);
 
     float vigor = clamp(0.52 + 0.48 * terrain_noise2(plx * 0.55, ply * 0.38, 223u), 0.0, 1.0);
-    float border_dry = 1.0 - smoothstep(0.08, 0.48, grass_mask);
+    float border_dry = 1.0 - smoothstep(0.08, 0.36, grass_mask);
     float soil_arid = smoothstep(0.62, 1.42, soil_lin.r / max(0.015, soil_lin.g));
 
     float straw_w;
     if (biome == BIOME_DESERT)
     {
-        float interior_dry = smoothstep(0.46, 0.88,
-            (1.0 - vigor) * 0.52 + patch_dry * 0.58 + 0.18 * soil_arid) * 0.54;
-        float edge_dry = border_dry * (0.58 + 0.42 * patch_dry) + 0.20 * border_dry * soil_arid;
-        float collar_dry = rock_collar * (0.72 + 0.28 * patch_dry);
+        float interior_dry = smoothstep(0.50, 0.90,
+            (1.0 - vigor) * 0.50 + patch_dry * 0.56 + 0.16 * soil_arid) * 0.46;
+        float edge_dry = border_dry * (0.52 + 0.40 * patch_dry) + 0.18 * border_dry * soil_arid;
+        float collar_dry = rock_collar * (0.70 + 0.28 * patch_dry);
         straw_w = clamp(max(max(edge_dry, collar_dry), interior_dry), 0.0, 0.96);
         if (is_collar_skirt)
             straw_w = clamp(0.76 + 0.18 * patch_dry, 0.72, 0.94);
@@ -678,6 +785,7 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
         straw_w = clamp(0.08 * (1.0 - vigor) + 0.10 * border_dry, 0.0, 0.18);
     }
 
+    // Wave 53B: proto_id = 3 is RESERVED exclusively for Tier 2 Macro-Tufts; Near-Hero uses {0, 1, 2, 4, 5}.
     uint proto_id;
     if (is_collar_skirt)
     {
@@ -698,40 +806,32 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
         }
         else
         {
-            uint k3 = cell_h % 3u;
-            proto_id = (k3 == 2u) ? 3u : k3;
+            proto_id = cell_h & 1u;
         }
     }
-    else if (biome == BIOME_DESERT && straw_w > 0.54)
+    else if (biome == BIOME_DESERT && straw_w > 0.70 && grass_mask < 0.22)
     {
-        proto_id = ((cell_h & 3u) != 3u) ? 2u : (cell_h & 3u);
+        proto_id = ((cell_h & 3u) != 3u) ? 2u : (cell_h & 1u);
     }
-    else if (grass_mask > 0.40 && straw_w < 0.36 && r_type < 0.18)
+    else if (grass_mask > 0.38 && straw_w < 0.42 && r_type < 0.20)
     {
         proto_id = 4u + (cell_h & 1u);
     }
-    else if (grass_mask < 0.28 && (cell_h & 3u) == 0u)
+    else if (biome == BIOME_BEACH && grass_mask < 0.28 && (cell_h & 3u) == 0u)
     {
         proto_id = 2u;
     }
     else
     {
-        proto_id = cell_h & 3u;
-        if (proto_id == 2u && ((biome == BIOME_DESERT && straw_w < 0.28) ||
-            (biome == BIOME_BEACH && straw_w < 0.24)))
-        {
-            uint k3 = (cell_h >> 2u) % 3u;
-            proto_id = (k3 == 2u) ? 3u : k3;
-        }
+        proto_id = cell_h & 1u;
     }
 
-    float edge_f = 0.64 + 0.36 * smoothstep(0.08, 0.44, grass_mask);
-    float clump_h = 0.84 + 0.36 * (0.55 * macro_clump + 0.45 * clump);
-    float dry_scale = 1.0 - (biome == BIOME_DESERT ? 0.12 : 0.06) * straw_w;
-    float base_scale = is_coarse ? (1.14 + 0.30 * r_sz) : (0.94 + 0.28 * r_sz);
+    float edge_f = 0.72 + 0.28 * smoothstep(0.08, 0.40, grass_mask);
+    float clump_h = 0.86 + 0.34 * (0.55 * macro_clump + 0.45 * clump);
+    float dry_scale = 1.0 - (biome == BIOME_DESERT ? 0.10 : 0.06) * straw_w;
+    float base_scale = is_coarse ? (1.12 + 0.28 * r_sz) : (0.96 + 0.26 * r_sz);
     float scale = is_collar_skirt ? (base_scale * (0.78 + 0.36 * clump)) : (base_scale * edge_f * clump_h * dry_scale);
     uint tint = compute_grass_tint(soil_lin, biome, proto_id, straw_w, r_pal, r_luma);
-    uint soil_pk = pack_soil_meta(soil_lin, rock_collar);
 
     emit_instance(vec3(px, py, gt.z), gt.fn, yaw, scale, tint, proto_id, tier, lod_q, soil_pk);
 }
@@ -755,9 +855,8 @@ void eval_stone_cell(int gx, int gy, bool is_outer)
 
     float r_outer_scatter = (ubo.grid_origin.w > 1.0) ? ubo.grid_origin.w : R_OUTER_SCATTER;
     float r_outer_zero = max(r_outer_scatter - 2.40, 18.00);
-    float r_mid_zero = (r_outer_zero > 34.0) ? 13.50 : 12.50;
     float r_hero_scatter = is_hero_coarse
-        ? min(R_HERO_STONE_SCATTER, clutter_grass_r_zero(1u, stone_lod_q, r_outer_zero, r_mid_zero) + 2.00)
+        ? min(R_HERO_STONE_SCATTER, clutter_hero_stone_r_zero(stone_lod_q, r_outer_zero) + 2.00)
         : R_SCREE_SCATTER;
 
     if (is_outer)

@@ -58,22 +58,28 @@ uint32_t xgpu_vulkan_scenery_get_rocks(struct xgpu_scenery_rock_footprint *out, 
 /* Mathematically pop-free radial distances (world units; 1 wu = 3.048m):
  *   R_SCATTER > R_ZERO + ANCHOR_HYST (1.60) for every tier -> 0% pop-in guaranteed!
  *   Camera-centric stratified rings dispatch R_NEAR_HERO first so foreground 0..26m NEVER starves!
- *   Tier 0 (checkerboard 50% of lattice, larger patches) forms a continuous carpet to ~64-128m;
- *   Tier 1 gently enriches inner grass & hero coarse rocks/snow ridges/ice shards across 24..46m. */
-#define XGPU_TERRAIN_CLUTTER_GRASS_STEP        0.45f
-#define XGPU_TERRAIN_CLUTTER_R_NEAR_HERO        8.50f
-#define XGPU_TERRAIN_CLUTTER_R_OUTER_SCATTER   23.00f
-#define XGPU_TERRAIN_CLUTTER_R_OUTER_ZERO      21.00f
-#define XGPU_TERRAIN_CLUTTER_R_OUTER_FULL      15.00f
-#define XGPU_TERRAIN_CLUTTER_R_INNER_SCATTER   17.50f
-#define XGPU_TERRAIN_CLUTTER_R_INNER_ZERO      15.50f
-#define XGPU_TERRAIN_CLUTTER_R_INNER_FULL       9.50f
-#define XGPU_TERRAIN_CLUTTER_R_STONE_SCATTER    9.50f
-#define XGPU_TERRAIN_CLUTTER_R_STONE_ZERO       7.60f
-#define XGPU_TERRAIN_CLUTTER_R_STONE_FULL       5.00f
-#define XGPU_TERRAIN_CLUTTER_R_SCREE_SCATTER   13.50f
-#define XGPU_TERRAIN_CLUTTER_R_SCREE_ZERO      11.50f
-#define XGPU_TERRAIN_CLUTTER_R_SCREE_FULL       7.80f
+ *   Multi-Scale 3D Grass Continuum (Wave 53B):
+ *     - Tier 1 Near Hero Grass/Fern Clumps (protos 0, 1, 2, 4, 5): 0..15.5 wu (0..47m)
+ *     - Tier 2 Midfield & Far Merged Macro-Tufts (proto 3): smooth pop-free grow-in across
+ *       7.0..11.2 wu (scattered from R_MACRO_IN_SCATTER = 5.0 wu < 7.0 - 1.60) out to 38..42 wu (~128m)!
+ *     - Stones/Scree/Snow-Ridges/Ice-Shards (protos 6..11): 0..15.2 wu. */
+#define XGPU_TERRAIN_CLUTTER_GRASS_STEP           0.45f
+#define XGPU_TERRAIN_CLUTTER_R_NEAR_HERO          8.50f
+#define XGPU_TERRAIN_CLUTTER_R_MACRO_IN_SCATTER   5.00f
+#define XGPU_TERRAIN_CLUTTER_R_MACRO_IN_ZERO      7.00f
+#define XGPU_TERRAIN_CLUTTER_R_MACRO_IN_FULL     11.20f
+#define XGPU_TERRAIN_CLUTTER_R_OUTER_SCATTER     23.00f
+#define XGPU_TERRAIN_CLUTTER_R_OUTER_ZERO        21.00f
+#define XGPU_TERRAIN_CLUTTER_R_OUTER_FULL        15.00f
+#define XGPU_TERRAIN_CLUTTER_R_INNER_SCATTER     17.50f
+#define XGPU_TERRAIN_CLUTTER_R_INNER_ZERO        15.50f
+#define XGPU_TERRAIN_CLUTTER_R_INNER_FULL         9.50f
+#define XGPU_TERRAIN_CLUTTER_R_STONE_SCATTER      9.50f
+#define XGPU_TERRAIN_CLUTTER_R_STONE_ZERO         7.60f
+#define XGPU_TERRAIN_CLUTTER_R_STONE_FULL         5.00f
+#define XGPU_TERRAIN_CLUTTER_R_SCREE_SCATTER     13.50f
+#define XGPU_TERRAIN_CLUTTER_R_SCREE_ZERO        11.50f
+#define XGPU_TERRAIN_CLUTTER_R_SCREE_FULL         7.80f
 #define XGPU_TERRAIN_CLUTTER_R_HERO_STONE_SCATTER 17.50f
 
 #define XGPU_TERRAIN_MAX_GROUPS          64u
@@ -177,9 +183,9 @@ int xgpu_terrain_subdivide_and_displace(const struct xgpu_terrain_mesh_input *in
 void xgpu_terrain_mesh_output_free(struct xgpu_terrain_mesh_output *out);
 
 /* Build all 12 data-driven local-space BLAS prototypes for the active outdoor biome:
- *   BEACH:    0..5 coastal dune grass/sea-oats, 6..7 tide-worn cobbles, 10..11 shells & driftwood
- *   DESERT:   0..1,3 meadow grass, 2 arid canyon scrub, 4..5 tall seed grass, 6..11 sandstone talus
- *   FOREST:   0..1,3 woodland grass, 2,4 fern/sedge rosettes, 5 tall woodland, 6..11 mossy stones/roots
+ *   BEACH:    0..2 near coastal dune grass, 3 mid/far dune macro-tuft, 4..5 sea-oats, 6..7 cobbles, 10..11 wrack
+ *   DESERT:   0..1 near meadow grass, 2 arid canyon scrub, 3 mid/far meadow macro-tuft, 4..5 seed grass, 6..11 sandstone
+ *   FOREST:   0..1 near woodland grass, 2,4 fern/sedge rosettes, 3 mid/far meadow macro-tuft, 5 tall reed, 6..11 mossy stones
  *   SNOW:     0..5 empty (0 grass), 6..7 snow/ice crust ridges, 8..9 glacial ice shards, 10..11 frost slate
  *   VOLCANIC: 0..5 empty (0 grass), 6..9 fractured basalt/obsidian shards, 10..11 charred volcanic talus */
 int xgpu_terrain_build_prototypes(uint32_t biome,

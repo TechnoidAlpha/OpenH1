@@ -13,7 +13,7 @@
 //   2 = BEACH_RIPPLE (RGBA16F, box mips):   4.0m tile wind ripples (R=h, GB=dh/dt_m, A=4-step horizon sh_occ)
 //   3 = BEACH_MICRO  (RGBA16F+RGBA8, Toksvig): 0.5wu tile 5-band mineral sand + sub-cm mineral flecks
 //   4 = GROUND_MICRO (RGBA16F+RGBA8, Toksvig): 0.5wu tile 4-band desert silt/dust + 2x grit granules + gravel
-//   5 = TURF_MICRO   (RGBA16F+RGBA8, Toksvig): 1.0wu tile root-thatch + swept meadow grass blades + soil grit
+//   5 = TURF_MICRO   (RGBA16F+RGBA8, Toksvig): 1.0wu tile clumped volumetric turf canopy (thatch voids -> curved blade tufts)
 //   6 = ROCK_MICRO   (RGBA16F+RGBA8, Toksvig): 0.25wu tile 4-band rock/cliff mineral grain + mica + volcanic pits
 //   7 = SNOW_MICRO   (RGBA16F+RGBA8, Toksvig): 4.0m tile wind-sculpted sastrugi + horizon occ + crystalline grain
 //   8 = CLIFF_STRATA (RGBA16F+RGBA8, Toksvig): 2.0wu tile horizontal bedding shelves + vertical joints + chip relief
@@ -276,6 +276,117 @@ vec4 tb_cliff_strata_eval(vec2 uv)
     return vec4(h, band, notch, joint);
 }
 
+// Smooth maximum for organic grass-clump silhouette merging without hard Voronoi creases.
+float tb_smax(float a, float b, float k)
+{
+    float h = clamp(0.5 + 0.5 * (b - a) / max(k, 1.0e-4), 0.0, 1.0);
+    return mix(a, b, h) + k * h * (1.0 - h);
+}
+
+// Periodic cellular turf-tussock rosette layer modulo P (zero tile seams).
+// Each clump has an organically jittered center, wind-swept crown lean, radial arching blade ribs,
+// and deep interstitial root-thatch gaps between neighboring tufts.
+// Returns vec4(tuft_height, blade_rib_crest, clump_coverage, clump_vigor).
+vec4 tb_turf_clump_layer(vec2 uv, int P, uint seed)
+{
+    vec2 q = uv * float(P);
+    ivec2 cell = ivec2(floor(q));
+    vec2 f = fract(q);
+
+    float h_best = 0.0;
+    float rib_best = 0.0;
+    float cov_sum = 0.0;
+    float vig_best = 0.5;
+
+    for (int cy = -1; cy <= 1; cy++)
+    {
+        for (int cx = -1; cx <= 1; cx++)
+        {
+            ivec2 off = ivec2(cx, cy);
+            ivec2 cid = cell + off;
+            uint h0 = tb_hash2_u(cid, P, seed);
+            uint h1 = h0 * 747796405u + 2891336453u;
+
+            float jx = float(h0 & 0xFFu) * (1.0 / 255.0);
+            float jy = float((h0 >> 8u) & 0xFFu) * (1.0 / 255.0);
+            float r_sz = float((h0 >> 16u) & 0xFFu) * (1.0 / 255.0);
+            float r_amp = float((h0 >> 24u) & 0xFFu) * (1.0 / 255.0);
+            float r_ang = float(h1 & 0xFFu) * (TB_TWO_PI / 255.0);
+            float r_ribs = 5.0 + floor(float((h1 >> 8u) & 0xFFu) * (5.0 / 256.0));
+            float r_vig = float((h1 >> 16u) & 0xFFu) * (1.0 / 255.0);
+
+            // Organic jittered tussock center inside cell
+            vec2 center = vec2(off) + vec2(0.16 + 0.68 * jx, 0.16 + 0.68 * jy);
+            vec2 d = f - center;
+            // Subtle wind-swept anisotropy (elongates tuft crown gently along prevailing breeze)
+            vec2 dw = vec2(d.x * 0.90 + d.y * 0.24, -d.x * 0.22 + d.y * 1.12);
+            float rad = 0.44 + 0.24 * r_sz;
+            float dist = length(dw) / rad;
+            if (dist < 1.25)
+            {
+                float crown = clamp(1.0 - dist, 0.0, 1.0);
+                // Steeper tussock shoulder drops sharply into deep shadowed root-thatch voids
+                float profile = crown * crown * (1.55 - 0.55 * crown);
+                float ang = atan(dw.y, dw.x);
+                // Radial curved blade-bundle ribs fanning outward from clump crown
+                float rib_wave = 0.5 + 0.5 * cos(r_ribs * ang + 2.35 * dist + r_ang);
+                float rib_mask = smoothstep(0.08, 0.65, dist) * (1.0 - smoothstep(0.75, 1.18, dist));
+                float amp = 0.64 + 0.36 * r_amp;
+                float h_cell = amp * clamp(profile * (0.76 + 0.38 * rib_wave) + 0.14 * rib_wave * rib_mask, 0.0, 1.15);
+
+                if (h_cell > h_best)
+                    vig_best = r_vig;
+                h_best = tb_smax(h_best, h_cell, 0.09);
+                rib_best = max(rib_best, rib_wave * crown * amp);
+                cov_sum += smoothstep(1.05, 0.25, dist) * amp;
+            }
+        }
+    }
+    return vec4(clamp(h_best, 0.0, 1.0), clamp(rib_best, 0.0, 1.0), clamp(cov_sum, 0.0, 1.0), vig_best);
+}
+
+// Seamless periodic multi-scale clumped volumetric turf canopy heightfield on a 1.0wu (3.048m) tile.
+// Encodes genuine deep shadowed thatch voids (0.04..0.35) between tall organically clumped curved
+// blade-tip tufts (0.55..0.98) for POM, live-sun horizon self-shadowing, and Toksvig mip filtering.
+// Returns vec4(h_canopy, tip_density, blade_dir, clump_var).
+vec4 tb_turf_canopy_eval(vec2 uv)
+{
+    vec2 u = fract(uv);
+    // Low-frequency periodic warp breaks any lattice regularity across clumps
+    vec2 warp = vec2(tb_field2_sq(u, 4, 301u).x, tb_field2_sq(u, 4, 305u).x) * 0.042;
+    vec2 uw = fract(u + warp);
+
+    // Primary (~43cm) and secondary (~20cm) clumped tussock rosettes
+    vec4 clump_a = tb_turf_clump_layer(uw, 7, 307u);
+    vec4 clump_b = tb_turf_clump_layer(fract(uw + vec2(0.37, 0.61)), 15, 319u);
+
+    // Swept directional grass-blade strata (anisotropic wind-combed streaks + cross-blades)
+    float s_main  = tb_field2_p(uw, ivec2(14, 48), 331u).x;
+    float s_cross = tb_field2_p(uw, ivec2(42, 16), 337u).x;
+    float s_fine1 = tb_field2_p(uw, ivec2(36, 112), 347u).x;
+    float s_fine2 = tb_field2_p(uw, ivec2(104, 38), 353u).x;
+
+    // Combine tussocks with smooth-max so tall tufts crest cleanly above deep interstitial thatch voids
+    float tuft_base = tb_smax(clump_a.x * 0.94, clump_b.x * 0.80, 0.10);
+    float tuft_crown = smoothstep(0.22, 0.72, tuft_base);
+    float blade_rib = clamp(0.60 * clump_a.y + 0.40 * clump_b.y, 0.0, 1.0);
+    float blade_sweep = 0.58 * s_main + 0.42 * s_cross;
+    float blade_fine = 0.56 * s_fine1 + 0.44 * s_fine2;
+
+    // Deep recessed root-thatch voids sit in [0.04..0.34]; tall curved blade-tip tufts rise to [0.56..0.98]
+    float void_floor = 0.14 + 0.07 * blade_sweep + 0.03 * blade_fine;
+    float crown_lift = 0.56 * tuft_base + 0.18 * blade_rib
+                     + (0.11 * blade_sweep + 0.07 * blade_fine) * (0.28 + 0.72 * tuft_crown);
+    float h_canopy = clamp(mix(void_floor, 0.24 + crown_lift, smoothstep(0.06, 0.88, tuft_base)), 0.04, 0.98);
+
+    // Upper blade-tip exposure density (0 in dark thatch cavities, 0.65..1.0 on curved blade crests)
+    float tip_density = clamp(smoothstep(0.30, 0.82, h_canopy) * (0.58 + 0.42 * blade_rib)
+                            + smoothstep(0.18, 0.82, max(s_fine1, s_fine2)) * tuft_crown * 0.26, 0.0, 1.0);
+    float blade_dir = clamp(0.50 + 0.36 * blade_sweep + 0.28 * max(s_fine1, s_fine2), 0.0, 1.0);
+    float clump_var = clamp(0.62 * clump_a.w + 0.38 * clump_b.w, 0.0, 1.0);
+    return vec4(h_canopy, tip_density, blade_dir, clump_var);
+}
+
 void main()
 {
     ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
@@ -458,33 +569,61 @@ void main()
 
     if (pass_id == 5u)
     {
-        // PASS 5: TERR_LUT_TURF_MICRO (1.0wu tile: root-thatch + swept directional grass blades + soil grit)
-        vec3 g_clump  = tb_field2_sq(uv, 12, 307u);
-        vec3 g_clod   = tb_field2_sq(uv, 29, 311u);
-        vec3 g_stroke = tb_field2_p(uv, ivec2(6, 20), 313u);
-        vec3 g_cross  = tb_field2_p(uv, ivec2(18, 6), 317u);
-        vec3 g_tuft   = tb_field2_p(uv, ivec2(24, 52), 331u);
-        vec3 g_thatch = tb_field2_p(uv, ivec2(44, 118), 337u);
-        vec3 g_blade  = tb_field2_p(uv, ivec2(126, 46), 347u);
+        // PASS 5: TERR_LUT_TURF_MICRO (1.0wu / 3.048m tile: multi-scale clumped volumetric turf canopy).
+        // Primary RGBA16F: RGB = Toksvig-encoded directional blade-clump normals, A = true canopy POM height
+        //                  (deep shadowed thatch voids 0.04..0.35 between tall curved blade tufts 0.55..0.98).
+        // ORM RGBA8:       R = multi-directional thatch cavity AO, G = waxy-blade-tip vs matte-thatch roughness,
+        //                  B = upper blade-tip density, A = packed canopy clump/thatch luminance modulation.
+        const float TILE_M = 3.048;
+        const float CANOPY_DEPTH_M = 0.145;
+
+        vec4 tc = tb_turf_canopy_eval(uv);
+        float h_canopy = tc.x;
+        float tip_density = tc.y;
+        float blade_dir = tc.z;
+        float clump_var = tc.w;
+
+        // Exact central-difference canopy relief slope matching h_canopy for physically consistent POM lighting
+        float eps_uv = inv_sz.x * 1.5;
+        float eps_m = eps_uv * TILE_M;
+        float hx_p = tb_turf_canopy_eval(uv + vec2(eps_uv, 0.0)).x;
+        float hx_m = tb_turf_canopy_eval(uv - vec2(eps_uv, 0.0)).x;
+        float hy_p = tb_turf_canopy_eval(uv + vec2(0.0, eps_uv)).x;
+        float hy_m = tb_turf_canopy_eval(uv - vec2(0.0, eps_uv)).x;
+        vec2 canopy_slope = vec2(hx_p - hx_m, hy_p - hy_m) * (0.5 * CANOPY_DEPTH_M / eps_m);
+
+        // Crisp directional micro-blade normals on crowns + organic humus grit inside deep thatch voids
+        vec3 g_blade1 = tb_field2_p(uv, ivec2(36, 112), 347u);
+        vec3 g_blade2 = tb_field2_p(uv, ivec2(104, 38), 353u);
         vec4 s_grit   = tb_grains2_p(uv, 156, 349u);
+        float crown_w = smoothstep(0.24, 0.72, h_canopy);
+        vec2 blade_slope = (g_blade1.yz * vec2(0.11, 0.22) + g_blade2.yz * vec2(0.20, 0.10)) * (0.35 + 0.85 * crown_w)
+                         + s_grit.xy * (0.14 * (1.0 - 0.65 * crown_w));
+        vec2 total_slope = clamp(canopy_slope * 1.35 + blade_slope, vec2(-1.55), vec2(1.55));
 
-        float dir_stroke = 0.62 * g_stroke.x + 0.38 * g_cross.x;
-        float h_turf = clamp(0.50 + 0.16 * g_clump.x + 0.10 * g_clod.x + 0.14 * dir_stroke
-                           + 0.12 * g_tuft.x + 0.09 * (0.56 * g_thatch.x + 0.44 * g_blade.x), 0.0, 1.0);
+        // 4-directional canopy cavity occlusion: detects deep shadowed root pockets surrounded by tall tufts
+        const float AO_R = 0.018;
+        float h_n0 = tb_turf_canopy_eval(uv + vec2( AO_R,  0.0)).x;
+        float h_n1 = tb_turf_canopy_eval(uv + vec2(-AO_R,  0.0)).x;
+        float h_n2 = tb_turf_canopy_eval(uv + vec2( 0.0,  AO_R)).x;
+        float h_n3 = tb_turf_canopy_eval(uv + vec2( 0.0, -AO_R)).x;
+        float surround = 0.25 * (max(h_n0 - h_canopy, 0.0) + max(h_n1 - h_canopy, 0.0)
+                               + max(h_n2 - h_canopy, 0.0) + max(h_n3 - h_canopy, 0.0));
+        float depth_ao = mix(0.32, 1.00, smoothstep(0.06, 0.78, h_canopy));
+        float thatch_ao = clamp(depth_ao * (1.0 - 1.35 * surround), 0.24, 1.0);
 
-        vec2 slope = g_clump.yz * 0.11 + g_clod.yz * 0.10
-                   + g_stroke.yz * vec2(0.055, 0.105) + g_cross.yz * vec2(0.085, 0.045)
-                   + g_tuft.yz * vec2(0.080, 0.130) + g_thatch.yz * vec2(0.090, 0.145)
-                   + g_blade.yz * vec2(0.110, 0.055) + s_grit.xy * 0.09;
+        // Waxy epicuticular grass blade tips (0.56..0.68) vs matte root-thatch voids (0.90..0.95);
+        // Toksvig mip filtering automatically broadens sub-pixel blade variance into shimmer-free mid/far roughness.
+        float rough = clamp(mix(0.94, 0.56, smoothstep(0.18, 0.84, h_canopy) * (0.65 + 0.35 * tip_density))
+                          + 0.03 * (1.0 - blade_dir), 0.54, 0.96);
 
-        float thatch_ao = clamp(mix(0.52, 1.0, smoothstep(0.18, 0.82, h_turf)), 0.46, 1.0);
-        float straw_dir = clamp(0.5 + 0.5 * max(g_thatch.x, g_blade.x) + 0.25 * dir_stroke, 0.0, 1.0);
-        float mul = clamp(1.0 + 0.10 * dir_stroke + 0.09 * g_tuft.x + 0.07 * g_blade.x
-                        + 0.06 * g_clump.x + 0.12 * s_grit.z, 0.68, 1.24);
-        float rough = clamp(mix(0.94, 0.87, h_turf * 0.65), 0.86, 0.96);
+        // Crisp clump-crown vs recessed-thatch luminance modulation packed into ORM.a
+        float mul = clamp(0.76 + 0.34 * smoothstep(0.12, 0.86, h_canopy)
+                        + 0.12 * (tip_density - 0.45) + 0.08 * (clump_var - 0.5)
+                        + 0.08 * s_grit.z * (1.0 - crown_w), 0.62, 1.28);
 
-        imageStore(out_primary, xy, vec4(tb_encode_slope_normal(slope), h_turf));
-        imageStore(out_orm, xy, vec4(thatch_ao, rough, straw_dir, tb_pack_albedo_mod(mul)));
+        imageStore(out_primary, xy, vec4(tb_encode_slope_normal(total_slope), h_canopy));
+        imageStore(out_orm, xy, vec4(thatch_ao, rough, tip_density, tb_pack_albedo_mod(mul)));
         return;
     }
 

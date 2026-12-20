@@ -55,15 +55,41 @@ uint clutter_hash_u32(uint x)
     return x;
 }
 
-// Exact world-locked stochastic per-clump dropout radius (bit-identical with lt2_clutter_scatter.comp & lt2_clutter_cull.comp)
-float clutter_grass_r_zero(uint tier, uint lod_q, float r_outer_zero, float r_mid_zero)
+const uint BIOME_DESERT      = 1u;
+const float R_MACRO_IN_ZERO  =  7.00;
+const float R_MACRO_IN_FULL  = 11.20;
+
+// Exact world-locked stochastic per-clump dropout radii (bit-identical with scatter & cull.comp)
+float clutter_near_grass_r_zero(uint tier, uint lod_q)
+{
+    float u = (float(lod_q) + 0.5) * (1.0 / 64.0);
+    if (tier == 0u)
+        return mix(10.50, 15.50, pow(u, 1.15));
+    return mix(7.20, 12.80, pow(u, 1.10));
+}
+
+float clutter_scrub_r_zero(uint tier, uint lod_q, float r_outer_zero)
 {
     float u = (float(lod_q) + 0.5) * (1.0 / 64.0);
     if (tier == 0u)
     {
-        float p = (r_outer_zero > 34.0) ? 2.35 : 2.00;
-        return mix(r_mid_zero, r_outer_zero, pow(u, p));
+        float r_hi = min(r_outer_zero, 34.00);
+        float r_lo = min(14.50, max(10.50, r_hi - 5.00));
+        return mix(r_lo, r_hi, pow(u, 1.45));
     }
+    return mix(8.00, 15.20, pow(u, 1.15));
+}
+
+float clutter_macro_r_zero(uint lod_q, float r_outer_zero)
+{
+    float u = (float(lod_q) + 0.5) * (1.0 / 64.0);
+    float r_lo = (r_outer_zero > 39.0) ? 23.00 : min(20.50, max(14.00, r_outer_zero - 4.50));
+    return mix(r_lo, r_outer_zero, pow(u, 1.25));
+}
+
+float clutter_hero_stone_r_zero(uint lod_q, float r_outer_zero)
+{
+    float u = (float(lod_q) + 0.5) * (1.0 / 64.0);
     float r1_lo = (r_outer_zero > 34.0) ? 8.00 : 7.50;
     float r1_hi = (r_outer_zero > 34.0) ? 15.20 : 15.00;
     return mix(r1_lo, r1_hi, pow(u, 1.15));
@@ -88,21 +114,39 @@ vec4 project_point(vec4 m[4], vec3 p)
         dot(m[3].xyz, p) + m[3].w);
 }
 
-vec3 apply_grass_wind(vec3 base_pos, vec2 inst_xy, float h, float flex, float grow, float wind_amp, float t)
+// Coherent hill-scale rolling wind waves + blade flutter (strictly damped to 0 at root h = 0!).
+// Evaluates identically for current & previous time so TAA/FSR/ReBLUR motion vectors are bit-exact.
+vec3 apply_grass_wind(vec3 base_pos, vec2 inst_xy, float h, float flex, float grow,
+    float wind_amp, float t, float cam_d, bool is_macro_tuft, out float out_gust_wave)
 {
+    out_gust_wave = 0.0;
     if (!(wind_amp > 0.001 && flex > 1.0e-5))
         return base_pos;
     vec2 wind_dir = vec2(0.82, -0.57);
     vec2 wind_perp = vec2(0.57, 0.82);
-    float gust_phase = dot(base_pos.xy, wind_dir) * 0.42 - t * 2.15;
-    float gust = 0.55 + 0.45 * sin(gust_phase + 0.70 * sin(dot(base_pos.xy, wind_perp) * 0.28 - t * 0.85));
-    float flutter = sin(t * 3.40 + dot(inst_xy, vec2(2.7, 1.9)) + dot(base_pos.xy, vec2(5.1, -3.7)));
-    float sway_len = (0.011 * gust + 0.0045 * flutter) * flex * grow * wind_amp;
-    float cross_len = 0.0032 * cos(t * 2.60 + dot(base_pos.xy, vec2(3.3, 4.1))) * flex * grow * wind_amp;
+
+    // Broad valley-scale sweeping wind-wave gust (~24 wu wavelength) phase-locked in world XY + time
+    float swell_phase = dot(inst_xy, wind_dir) * 0.26 - t * 1.65 +
+                        0.68 * sin(dot(inst_xy, wind_perp) * 0.16 - t * 0.58);
+    float swell = 0.50 + 0.50 * sin(swell_phase);
+    float gust_wave = swell * swell; // crisp gust crests separated by calmer troughs
+
+    // Mid-scale gust ripple + high-frequency blade flutter (damped cleanly with distance to avoid FSR shimmer)
+    float gust_phase = dot(base_pos.xy, wind_dir) * 0.48 - t * 2.35;
+    float gust_mid = 0.55 + 0.45 * sin(gust_phase + 0.65 * sin(dot(base_pos.xy, wind_perp) * 0.28 - t * 0.85));
+    float flutter_fade = is_macro_tuft ? 0.20 : (1.0 - 0.68 * smoothstep(10.0, 22.0, cam_d));
+    float flutter = sin(t * 3.40 + dot(inst_xy, vec2(2.7, 1.9)) + dot(base_pos.xy, vec2(5.1, -3.7))) * flutter_fade;
+
+    float gust_scale = is_macro_tuft ? 1.45 : 1.00;
+    float sway_len = ((0.022 * gust_wave + 0.011 * gust_mid) * gust_scale + 0.0048 * flutter) * flex * grow * wind_amp;
+    float cross_len = (0.0042 * cos(swell_phase * 0.7 + 1.1) + 0.0030 * cos(t * 2.60 + dot(base_pos.xy, vec2(3.3, 4.1))) * flutter_fade) *
+                      flex * grow * wind_amp;
+
     vec3 out_pos = base_pos;
     out_pos.xy += wind_dir * sway_len + wind_perp * cross_len;
-    // Arc-length preservation: tips dip slightly as they lean so blades never stretch
-    out_pos.z -= 0.28 * abs(sway_len) * h;
+    // Arc-length preservation: tips dip gracefully as they lean so blades never stretch
+    out_pos.z -= 0.30 * abs(sway_len) * h;
+    out_gust_wave = gust_wave * wind_amp;
     return out_pos;
 }
 
@@ -172,31 +216,49 @@ void main()
         table.words[inst_at + 8u], table.words[inst_at + 9u],
         table.words[inst_at + 10u], table.words[inst_at + 11u]));
     bool is_grass = (proto_id < 6u);
+    bool is_macro_tuft = (proto_id == 3u);
+    uint biome = cc.global_meta.z;
     float inst_alpha = is_grass ? 0.0 : blade_rank;
 
-    // World-locked two-stage stochastic density thinning (per-clump + per-blade) with zero
-    // uniform height-growing wave: surviving blades keep 100% natural height and root placement
-    // while individual blades enter smoothly across their own personal deterministic dropout
-    // distance r_blade (no circular clump sprouting, no lateral root sliding, 0% pop-in!).
+    // World-locked multi-scale continuum (Wave 53B):
+    //   - Tier 1 Near-Hero grass/ferns (protos 0, 1, 2, 4, 5): full natural height 0..10 wu,
+    //     per-blade stochastic thinning across 7.2..15.5 wu (desert scrub proto 2 out to 34 wu).
+    //   - Tier 2 Midfield/Far Macro-Tufts (proto 3): smooth grow-in across 7.0..11.2 wu tucked
+    //     inside the Tier 1 canopy, full silhouettes across 11.2..23 wu, retiring smoothly to 38..42 wu.
     vec3 inst_pos = vec3(r0.w, r1.w, r2.w);
     float cam_d = length(inst_pos.xy - cc.cam_eye_time.xy);
     uint lod_q = (proto_flags >> 10u) & 63u;
     float r_outer_zero = (cc.trail_meta.z != 0u) ? uintBitsToFloat(cc.trail_meta.z) : 21.00;
-    float r_mid_zero   = (cc.trail_meta.w != 0u) ? uintBitsToFloat(cc.trail_meta.w) : ((r_outer_zero > 34.0) ? 13.50 : 12.50);
     float grow;
-    if (is_grass)
+    if (is_macro_tuft)
     {
-        float r_zero = clutter_grass_r_zero(tier, lod_q, r_outer_zero, r_mid_zero);
+        float grow_in = smoothstep(R_MACRO_IN_ZERO, R_MACRO_IN_FULL, cam_d);
+        float r_zero = clutter_macro_r_zero(lod_q, r_outer_zero);
+        uint inst_h = clutter_hash_u32(
+            floatBitsToUint(inst_pos.x) * 0x9e3779b1u ^
+            floatBitsToUint(inst_pos.y) * 0x85ebca77u ^
+            0xa54ff53au);
+        float blade_u = fract(blade_rank + float(inst_h & 0xFFFFu) * (1.0 / 65536.0));
+        float r_blade = mix(max(r_zero - 2.40, R_MACRO_IN_FULL), r_zero, blade_u);
+        float fade_w = clamp(0.12 * r_blade, 2.20, 4.80);
+        float grow_out = smoothstep(r_blade, r_blade - fade_w, cam_d);
+        grow = grow_in * grow_out;
+    }
+    else if (is_grass)
+    {
+        float r_zero = (biome == BIOME_DESERT && proto_id == 2u)
+            ? clutter_scrub_r_zero(tier, lod_q, r_outer_zero)
+            : clutter_near_grass_r_zero(tier, lod_q);
         float r_full_blades = (tier == 1u)
-            ? min(r_zero - 1.20, max(6.50, r_zero * 0.78))
-            : min(r_zero - 1.50, max(10.50, r_zero * 0.80));
+            ? min(r_zero - 1.20, max(5.80, r_zero * 0.76))
+            : min(r_zero - 1.50, max(8.50, r_zero * 0.78));
         uint inst_h = clutter_hash_u32(
             floatBitsToUint(inst_pos.x) * 0x9e3779b1u ^
             floatBitsToUint(inst_pos.y) * 0x85ebca77u ^
             0x517cc1b7u);
         float blade_u = fract(blade_rank + float(inst_h & 0xFFFFu) * (1.0 / 65536.0));
         float r_blade = mix(r_full_blades, r_zero, blade_u);
-        float blade_fade_w = clamp(0.024 * r_blade, 0.35, 0.85);
+        float blade_fade_w = clamp(0.032 * r_blade, 0.40, 1.00);
         grow = smoothstep(r_blade, r_blade - blade_fade_w, cam_d);
     }
     else
@@ -205,7 +267,7 @@ void main()
         float r_full;
         if (tier == 1u)
         {
-            r_zero = clutter_grass_r_zero(1u, lod_q, r_outer_zero, r_mid_zero);
+            r_zero = clutter_hero_stone_r_zero(lod_q, r_outer_zero);
             r_full = r_zero * 0.68;
         }
         else if (tier == 3u)
@@ -227,10 +289,16 @@ void main()
         return;
     }
 
-    // Keep surviving grass blades at full natural height (eliminating the visible "growing up
-    // out of the ground" wavefront ahead of a moving Warthog); taper lateral width gracefully
-    // into the matched terrain carpet as individual stochastic blades retire across 8..42 wu.
-    if (is_grass)
+    // Pop-free vertical & lateral handoff:
+    //   - Tier 1 Near-Hero keeps full natural height while individual blades retire smoothly.
+    //   - Tier 2 Macro-Tufts rise gently inside the Tier 1 canopy (7..11.2 wu) and sink seamlessly
+    //     into distant volumetric turf (23..42 wu).
+    if (is_macro_tuft)
+    {
+        lpos.z *= mix(0.22, 1.0, grow);
+        lpos.xy *= mix(0.74, 1.0, grow);
+    }
+    else if (is_grass)
     {
         lpos.z *= mix(0.84, 1.0, grow);
     }
@@ -240,18 +308,27 @@ void main()
         lpos.xy *= mix(0.42, 1.0, grow);
     }
 
-    // Distance-compensated lateral blade width preservation & stochastic retirement taper (8..128m):
-    // Compensates stochastic density thinning for surviving blades while smoothly narrowing
-    // retiring blades into sub-pixel hairlines without height squashing.
+    // Distance-compensated lateral ribbon width preservation so blades survive 0.58x FSR + ReBLUR
+    // at >= 1.3 px wide all the way out to 40+ wu with zero subpixel aliasing or dropout.
     if (is_grass)
     {
-        float w_near = smoothstep(5.0, 18.0, cam_d);
-        float w_far  = smoothstep(14.0, 38.0, cam_d);
-        float w_comp = (0.0042 * w_near + 0.0068 * w_far) * grow - 0.0018 * (1.0 - grow);
+        float w_comp;
+        if (is_macro_tuft)
+        {
+            float w_mid = smoothstep(14.0, 28.0, cam_d);
+            float w_far = smoothstep(24.0, 42.0, cam_d);
+            w_comp = (0.0065 * w_mid + 0.0095 * w_far) * grow;
+        }
+        else
+        {
+            float w_near = smoothstep(4.0, 14.0, cam_d);
+            float w_far  = smoothstep(12.0, 30.0, cam_d);
+            w_comp = (0.0048 * w_near + 0.0055 * w_far) * grow - 0.0018 * (1.0 - grow);
+        }
         if (abs(w_comp) > 1.0e-5)
         {
             vec3 lside = unfold_oct16(table.words[a_at + 3u]);
-            float edge_w = (1.0 - smoothstep(0.80, 0.98, uv.x)) * (1.0 - 0.25 * clamp(uv.x, 0.0, 1.0));
+            float edge_w = (1.0 - smoothstep(0.82, 0.99, uv.x)) * (1.0 - 0.20 * clamp(uv.x, 0.0, 1.0));
             lpos += lside * (w_comp * edge_w);
         }
     }
@@ -283,7 +360,6 @@ void main()
     vec3 wnorm = dot(wn, wn) > 1.0e-12 ? normalize(wn) : vec3(0.0, 0.0, 1.0);
     vec3 inst_up_raw = vec3(r0.z, r1.z, r2.z);
     vec3 inst_up = (dot(inst_up_raw, inst_up_raw) > 1.0e-12) ? normalize(inst_up_raw) : vec3(0.0, 0.0, 1.0);
-    uint biome = cc.global_meta.z;
 
     vec3 wpos_prev = wpos;
 
@@ -314,7 +390,7 @@ void main()
         }
 
         // Per-archetype wind stiffness: woody desert scrub trembles softly, woodland ferns sway gracefully,
-        // coastal sea-oats lean into ocean breeze (identical wind_amp for current & prev -> exact motion vectors).
+        // coastal sea-oats & macro-tufts ride coherent hill-scale gusts (identical wind_amp -> exact motion vectors).
         float arch_wind = 1.0;
         if (biome == 1u && proto_id == 2u)
             arch_wind = 0.38;
@@ -323,13 +399,24 @@ void main()
         else if (biome == 0u && proto_id >= 4u)
             arch_wind = 1.18;
 
-        // Subtle organic travelling breeze + blade flutter (strictly rooted at h = 0; damped when flattened).
+        // Coherent hill-scale wind-wave gusts + blade flutter (strictly rooted at h = 0; damped when flattened).
         vec3 wpos_base = wpos;
         float wind_amp = cc.fade_params.x * arch_wind * (1.0 - 0.82 * sim_flatten);
-        wpos = apply_grass_wind(wpos_base, inst_pos.xy, h, flex, grow, wind_amp, cc.cam_eye_time.w);
+        float gust_wave_curr = 0.0;
+        float gust_wave_prev = 0.0;
+        wpos = apply_grass_wind(wpos_base, inst_pos.xy, h, flex, grow, wind_amp,
+            cc.cam_eye_time.w, cam_d, is_macro_tuft, gust_wave_curr);
         wpos_prev = (cc.trail_meta.y != 0u)
-            ? apply_grass_wind(wpos_base, inst_pos.xy, h, flex, grow, wind_amp, cc.fade_params.y)
+            ? apply_grass_wind(wpos_base, inst_pos.xy, h, flex, grow, wind_amp,
+                cc.fade_params.y, cam_d, is_macro_tuft, gust_wave_prev)
             : wpos;
+
+        // Tilt blade normals subtly with sweeping gust crests so rolling wind waves shimmer across hills!
+        if (gust_wave_curr > 0.001 && h > 0.05)
+        {
+            vec2 wind_dir = vec2(0.82, -0.57);
+            wnorm = normalize(wnorm + vec3(wind_dir * (gust_wave_curr * 0.24 * h), 0.0));
+        }
 
         // Live player boots + up to 3 nearest moving vehicles/bipeds grass bending
         vec3 bend_delta = vec3(0.0);
@@ -363,14 +450,13 @@ void main()
         }
         wpos_prev += bend_delta;
 
-        // Aggregate distant blade normals smoothly toward exact ground surface normal inst_up
-        // so thinning 3D blades match the underlying terrain_pbr.glsl grass carpet lighting;
-        // preserve crisper 3D bush/frond silhouette shading on desert sagebrush & woodland ferns.
-        float norm_agg = smoothstep(6.0, 24.0, cam_d);
+        // Preserve crisp 3D sunlit-vs-shaded silhouette normal contrast on macro-tufts & near blades
+        // (gentle aggregation toward inst_up so tufts blend seamlessly into terrain without flattening!).
+        float norm_agg = is_macro_tuft ? smoothstep(16.0, 42.0, cam_d) : smoothstep(7.0, 20.0, cam_d);
         if (norm_agg > 0.001)
         {
-            float agg_k = ((biome == 1u && proto_id == 2u) ||
-                (biome == 2u && (proto_id == 2u || proto_id == 4u))) ? 0.50 : 0.82;
+            float agg_k = is_macro_tuft ? 0.42 :
+                (((biome == 1u && proto_id == 2u) || (biome == 2u && (proto_id == 2u || proto_id == 4u))) ? 0.45 : 0.55);
             wnorm = normalize(mix(wnorm, inst_up, agg_k * norm_agg));
         }
     }

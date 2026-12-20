@@ -1457,8 +1457,8 @@ static int surface_synth_publish_terrain_luts(void)
 		XGPU_VULKAN_RT_HOST_TEX_MASK,   /* 4: beach_micro_orm (RGBA8) */
 		XGPU_VULKAN_RT_HOST_TEX_NORMAL, /* 5: ground_micro_norm (RGBA16F) */
 		XGPU_VULKAN_RT_HOST_TEX_MASK,   /* 6: ground_micro_orm (RGBA8) */
-		XGPU_VULKAN_RT_HOST_TEX_NORMAL, /* 7: turf_micro_norm (RGBA16F) */
-		XGPU_VULKAN_RT_HOST_TEX_MASK,   /* 8: turf_micro_orm (RGBA8) */
+		XGPU_VULKAN_RT_HOST_TEX_NORMAL, /* 7: turf_micro_norm (RGBA16F: clumped canopy normals + POM height) */
+		XGPU_VULKAN_RT_HOST_TEX_MASK,   /* 8: turf_micro_orm (RGBA8: thatch cavity AO, waxy-tip rough, tip density, albedo mod) */
 		XGPU_VULKAN_RT_HOST_TEX_NORMAL, /* 9: rock_micro_norm (RGBA16F) */
 		XGPU_VULKAN_RT_HOST_TEX_MASK,   /* 10: rock_micro_orm (RGBA8) */
 		XGPU_VULKAN_RT_HOST_TEX_NORMAL, /* 11: snow_micro_norm (RGBA16F) */

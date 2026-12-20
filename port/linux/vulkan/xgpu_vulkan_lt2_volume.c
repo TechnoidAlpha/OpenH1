@@ -680,13 +680,24 @@ static int volume_pixels(struct xgpu_vulkan_lt2_frame *frame, struct volume_own 
 		}
 	}
 
-	/* Pure PT runs at scale 1 (full render res); trace sun-in-fog / volumetric beams at
-	   half-res (>= 540p), third-res (>= 900p / 1440p FSR, 569x320), or quarter-res (>= 4K, 960x540)
-	   so lower resolutions never dispatch MORE volumetric rays than 1440p/4K.
+	/* Pure PT runs at scale 1 (full render res). When sun-in-fog edge refinement is active
+	   (vol_spec & 1), keep pixel-locked vol_scale = 1 at <= 720p internal render res (e.g.
+	   1080p FSR Quality 1114x627) and vol_scale = 2 up to 1080p native so diagonal sun-shadow
+	   edges cancel 160x90 froxels algebraically with zero coarse-grid stair-steps or cliff-edge
+	   depth-upsample notches (and wf_compose_air_surface takes its 1-tap direct fast path).
+	   Indoor beam-only passes (vol_spec == 2, e.g. c40_hall) keep the existing coarse vol_scale.
 	   HALO_LT2_VOLUME_SCALE=1|2|3|4 overrides for A/B comparison. */
 	{
 		struct xgpu_vulkan_capabilities vcaps;
+		const char *sun_env = getenv("HALO_LT2_VOLUME_SUN");
+		int allow_sun_refine = (sun_env && *sun_env) ? (atoi(sun_env) != 0) : 1;
+		uint32_t vol_spec = ((allow_sun_refine && own->sun[0] > 0 && frame->common->lane[LT2_LANE_LIGHTS][0] != 0 &&
+			!xgpu_vulkan_lt2_sky_pvs_culled() && !xgpu_vulkan_lt2_sun_absent()) ? 1u : 0u) |
+			(beam_count_u32 > 0u ? 2u : 0u);
+		char key[40];
 
+		if (!vol_spec)
+			return 0;
 		xgpu_vulkan_capabilities(&vcaps);
 		if (frame->scale == 1)
 		{
@@ -695,11 +706,21 @@ static int volume_pixels(struct xgpu_vulkan_lt2_frame *frame, struct volume_own 
 			else
 			{
 				uint64_t px_area = (uint64_t)frame->width * frame->height;
-				vol_scale = (px_area >= 3840u * 2160u) ? 4 :
-					(px_area >= 1600u * 900u) ? 3 :
-					(px_area >= 960u * 540u) ? 2 : 1;
-				if (!vcaps.pt_recommended && vol_scale < 3 && px_area >= 960u * 540u)
-					vol_scale = 3;
+				if ((vol_spec & 1u) != 0u)
+				{
+					/* Sun-edge refinement at half-res (557x314 on 1080p FSR, 1114x627 on 4K DLSS-RR)
+					 * keeps Strix Halo b30/b40 fast (~0.28 ms) while avoiding vol_scale=3 5px blocks. */
+					vol_scale = (px_area >= 3840u * 2160u) ? 4 :
+						(px_area >= 960u * 540u) ? 2 : 1;
+				}
+				else
+				{
+					vol_scale = (px_area >= 3840u * 2160u) ? 4 :
+						(px_area >= 1600u * 900u) ? 3 :
+						(px_area >= 960u * 540u) ? 2 : 1;
+					if (!vcaps.pt_recommended && vol_scale < 3 && px_area >= 960u * 540u)
+						vol_scale = 3;
+				}
 			}
 		}
 		else
@@ -712,29 +733,18 @@ static int volume_pixels(struct xgpu_vulkan_lt2_frame *frame, struct volume_own 
 		ry1 = (frame->rectangle[3] + vol_scale - 1) / vol_scale;
 		own->sun[3] = vol_scale;
 
-		{
-			const char *sun_env = getenv("HALO_LT2_VOLUME_SUN");
-			int allow_sun_refine = (sun_env && *sun_env) ? (atoi(sun_env) != 0) : 1;
-			uint32_t vol_spec = ((allow_sun_refine && own->sun[0] > 0 && frame->common->lane[LT2_LANE_LIGHTS][0] != 0 &&
-				!xgpu_vulkan_lt2_sky_pvs_culled() && !xgpu_vulkan_lt2_sun_absent()) ? 1u : 0u) |
-				(beam_count_u32 > 0u ? 2u : 0u);
-			char key[40];
-
-			if (!vol_spec)
-				return 0;
-			volume.edges = xgpu_vulkan_lt2_image(volume.edges, XGPU_VULKAN_FORMAT_RGBA32_UINT, XGPU_LT_GRID_WIDTH,
-				XGPU_LT_GRID_HEIGHT);
-			volume.sun = xgpu_vulkan_lt2_image(volume.sun, XGPU_VULKAN_FORMAT_RGBA16F, vol_w, vol_h);
-			if (!volume.edges || !volume.sun)
-				return 0;
-			xgpu_vulkan_lt2_set_image(frame, VOLUME_EDGES, volume.edges);
-			xgpu_vulkan_lt2_set_image(frame, VOLUME_SUN, volume.sun);
-			groups[0] = (uint32_t)(rx1 - rx0 + 7) / 8;
-			groups[1] = (uint32_t)(ry1 - ry0 + 7) / 8;
-			groups[2] = 1;
-			snprintf(key, sizeof(key), "lt2_volume_sun.comp@%x", vol_spec);
-			return xgpu_vulkan_lt2_dispatch(frame, key, groups, own, sizeof(*own), written, 1);
-		}
+		volume.edges = xgpu_vulkan_lt2_image(volume.edges, XGPU_VULKAN_FORMAT_RGBA32_UINT, XGPU_LT_GRID_WIDTH,
+			XGPU_LT_GRID_HEIGHT);
+		volume.sun = xgpu_vulkan_lt2_image(volume.sun, XGPU_VULKAN_FORMAT_RGBA16F, vol_w, vol_h);
+		if (!volume.edges || !volume.sun)
+			return 0;
+		xgpu_vulkan_lt2_set_image(frame, VOLUME_EDGES, volume.edges);
+		xgpu_vulkan_lt2_set_image(frame, VOLUME_SUN, volume.sun);
+		groups[0] = (uint32_t)(rx1 - rx0 + 7) / 8;
+		groups[1] = (uint32_t)(ry1 - ry0 + 7) / 8;
+		groups[2] = 1;
+		snprintf(key, sizeof(key), "lt2_volume_sun.comp@%x", vol_spec);
+		return xgpu_vulkan_lt2_dispatch(frame, key, groups, own, sizeof(*own), written, 1);
 	}
 }
 
