@@ -688,6 +688,20 @@ int main(int argc, char **argv)
 		lobby_again();
 		CHECK(network_host_game_lobby_take(TRUE) && glassed_island_hosting(), "the same map again refused");
 		CHECK(test_server.game.variant_options.glassed_squad == 4, "the same map again with other options");
+		/* ... after the game, as the next one */
+		play();
+		CHECK(network_host_game_change("b30", _host_game_after, NONE, reason, sizeof(reason)), "refused: %s", reason);
+		lobby_again();
+		CHECK(network_host_game_lobby_take(FALSE) && glassed_island_hosting(), "the same map after the game refused");
+		CHECK(test_server.game.variant_options.glassed_squad == 4, "the same map after the game with other options");
+		/* a game of one machine: its round starts over, and is not taken after it */
+		splitscreen = TRUE;
+		play();
+		lobby_again();
+		CHECK(!network_host_game_lobby_take(FALSE) && !glassed_island_hosting(), "an offline game not asked for");
+		CHECK(network_host_game_lobby_take(TRUE) && glassed_island_hosting() &&
+			!strcmp(lobby_map(), GLASSED_ISLAND_LEVEL), "the offline round started over on %s", lobby_map());
+		splitscreen = FALSE;
 		/* another gametype's round: left as it was */
 		ui_widget_port_gametype_choose(PICK(SLAYER));
 		play();

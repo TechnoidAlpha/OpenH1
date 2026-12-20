@@ -147,6 +147,9 @@ NEGATIVE_CONTROLS = {
     # Host Controls' Restart round, and its CURRENT map now, in a Glassed match: a lobby with no gametype
     "restart-without": ((HOST, "\tif (!applied && restarting)\n\t\tapplied = host_game_apply_island_again();\n", ""),
                         "played-again", "the round started over"),
+    # ... and offline, which has no changes of game
+    "restart-offline": ((HOST, "return restarting && !halo_server_mode() && host_game_apply_island_again();",
+                         "return FALSE;"), "played-again", "the offline round"),
     "current-without": ((HOST, "if (!(checked.island && !entry->gametype[0] && !glassed_island_hosting() &&\n"
                          "\t\tglassed_island_played(&variant, &options)) &&\n\t\t!", "if (!"), "played-again",
                         "the round started over"),

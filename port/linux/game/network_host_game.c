@@ -1011,8 +1011,10 @@ boolean network_host_game_lobby_take(
 	unsigned long takes = network_host_game_lobby_takes(network_host_game_cooperative(), host_game.has_next,
 		host_game.next_now, restarting);
 
+	/* (a game of one machine, offline or split screen, has no change nor
+	playlist: but its round starts over too) */
 	if (!host_game_hosting_any())
-		return FALSE;
+		return restarting && !halo_server_mode() && host_game_apply_island_again();
 	/* (co-op's: the level changed now, set up as the lobby was reached
 	(network_game_server_port_cooperative_change), started) */
 	if (network_host_game_cooperative())
