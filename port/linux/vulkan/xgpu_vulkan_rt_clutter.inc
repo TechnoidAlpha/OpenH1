@@ -1702,9 +1702,17 @@ static void rt_terrain_apply_if_needed(void)
 	 * the already-solved pristine-ground rock planes and re-scan 10x more subdivided tris. */
 	xgpu_vulkan_scenery_adopt_subdivided_bsp(bsp_id, bsp_out.tri_count, mat_gen);
 	/* Refresh glass/cutout split immediately so mesh->cutout_end is never stale before
-	 * rt_omm_make() runs later in this same frame. */
+	 * rt_omm_make() runs later in this same frame. Also release any stale pristine-BSP
+	 * OMM already built during rt_settle() so it is cleanly rebuilt for the subdivided
+	 * triangle topology in the same rt_build() pass. */
 	rt_mesh_glass_release(mesh);
 	rt_mesh_prepare_glass_split(bsp_id, mesh);
+	if (mesh->omm == RT_OMM_MADE)
+	{
+		rt_omm_free(mesh);
+		if (rt.micromaps && mesh->opaque_count < mesh->cutout_end)
+			mesh->omm = RT_OMM_WANTED;
+	}
 	if (mesh->omm == RT_OMM_WANTED)
 	{
 		free(mesh->omm_uvs);
@@ -1754,12 +1762,14 @@ static void rt_terrain_apply_if_needed(void)
 		rt.pending++;
 	}
 
-	/* Invalidate lt2 bake lattice header without wiping scenery's solved rock footprints */
+	/* Invalidate lt2 bake metadata without wiping scenery's solved rock footprints
+	 * or zeroing RT_STORE_HEADER[1] (table.words[1] = bsp_id) before VisBuf runs on
+	 * this same frame. */
 	if (rt.store_mesh == bsp_id)
 	{
-		static const uint32_t none[4] = { 0u, 0u, 0u, 0u };
+		uint32_t updated[4] = { 0u, bsp_id, bsp_out.tri_count, 1u };
 		if (rt.hit_words && rt.hit_buffer.mapped && rt.hit_used >= RT_HIT_DATA)
-			rt_store_header_write(0u, none, 4u);
+			rt_store_header_write(0u, updated, 4u);
 		rt.store_mesh = rt.store_texels = rt.store_most = 0u;
 	}
 

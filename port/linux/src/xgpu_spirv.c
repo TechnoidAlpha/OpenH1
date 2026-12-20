@@ -6416,6 +6416,22 @@ shader's result as the game's blend takes it): blended here with the pixel
 drawn over and the key's blend, a glow brightened toward its ceiling, no
 channel taken past what the pixel had or the ceiling, nor below 0,
 destination alpha not past 1 */
+/* Shared 2x double-multiply factor in Halo's gamma space: deadbands +/-0.045 around
+neutral 1.0 (2 * 0.5) so DXT RGB565 / A8Y8 quantized grey borders (15/31=0.484,
+16/31=0.516, 127/255=0.498, 128/255=0.502) evaluate to exact multiplicative identity 1.0
+(zero dark/bright rectangular quad boxes), preserves full carbonized darkening below
+0.955, and softly caps brightening above 1.045 so stacked scorch decals never bleach. */
+static unsigned int double_multiply_factor(struct module *m, unsigned int colour, float boost_gain, float max_factor)
+{
+	unsigned int raw2 = fmul(m, 3, colour, constant_splat(m, 3, 2.0f));
+	unsigned int pos = fmax_scalar(m, 3, fsub(m, 3, raw2, constant_splat(m, 3, 1.045f)), 0.0f);
+	unsigned int neg = fmax_scalar(m, 3, fsub(m, 3, constant_splat(m, 3, 0.955f), raw2), 0.0f);
+	unsigned int boost = fmul(m, 3, pos, constant_splat(m, 3, boost_gain));
+	unsigned int darken = fmul(m, 3, neg, constant_splat(m, 3, 1.0f / 0.955f));
+
+	return fclamp(m, 3, fsub(m, 3, fadd(m, 3, constant_splat(m, 3, 1.0f), boost), darken), 0.0f, max_factor);
+}
+
 static unsigned int linearize_result(struct module *m, unsigned char mode, unsigned int result)
 {
 	unsigned int rgb = xyz(m, result), alpha = extract(m, result, 3);
@@ -6428,10 +6444,11 @@ static unsigned int linearize_result(struct module *m, unsigned char mode, unsig
 			constant_splat(m, 3, 1.0f / 2.2f)), alpha);
 	if (mode == XGPU_SPIRV_LINEAR_DOUBLE_MUL)
 	{
-		unsigned int doubled_rgb = fscale(m, 3, pos, constant_float(m, 2.0f));
-		unsigned int doubled_a = fmul(m, 1, fmax_scalar(m, 1, alpha, 0.0f), constant_float(m, 2.0f));
+		unsigned int factor = double_multiply_factor(m, pos, 0.12f, 1.15f);
+		unsigned int doubled_a = fclamp(m, 1, fmul(m, 1, fmax_scalar(m, 1, alpha, 0.0f),
+			constant_float(m, 2.0f)), 0.0f, 1.0f);
 
-		return vec4_of(m, ext2(m, GLSL_POW, m->t_v3, doubled_rgb, constant_splat(m, 3, 2.2f)), doubled_a);
+		return vec4_of(m, ext2(m, GLSL_POW, m->t_v3, factor, constant_splat(m, 3, 2.2f)), doubled_a);
 	}
 	/* XGPU_SPIRV_LINEAR_RGB (and legacy XGPU_SPIRV_LINEAR_PREMULT): Halo's
 	 * alpha_multiply_add (ONE, ONE_MINUS_SRC_ALPHA) adds an sRGB reflection/glow
@@ -6893,30 +6910,40 @@ static void decal_outputs(struct module *m, int mode, unsigned int result, unsig
 	case XGPU_SPIRV_DECAL_DOUBLE_MULTIPLY:
 	case XGPU_SPIRV_DECAL_UNDER:
 		/* (the factor in Halo's gamma: C, 2C or lerp(1, C, a); its mask's
-		a or 2a) */
+		a or 2a; discard exact no-op border texels so they never touch
+		decal_light.a and force a full-quad re-compose) */
 		if (mode == XGPU_SPIRV_DECAL_MULTIPLY)
 		{
+			unsigned int neutral_rgb = op1(m, OP_ALL, m->t_bool,
+				op2(m, OP_F_ORD_GREATER_THAN_EQUAL, m->t_bv3, colour, constant_splat(m, 3, 0.996f)));
+			unsigned int neutral_a = compare(m, OP_F_ORD_GREATER_THAN_EQUAL, alpha, constant_float(m, 0.996f));
+
+			discard_if(m, op2(m, OP_LOGICAL_AND, m->t_bool, neutral_rgb, neutral_a));
 			factor = colour;
 			mask = alpha;
 		}
 		else if (mode == XGPU_SPIRV_DECAL_DOUBLE_MULTIPLY)
 		{
-			/* Deadband +/-0.045 around neutral 1.0 (2 * 0.5) so DXT RGB565
-			quantized grey borders (15/31=0.484, 16/31=0.516, 128/255=0.502)
-			evaluate to exact multiplicative identity 1.0 (zero dark/bright
-			rectangular quad boxes), and softly cap brightening above 1.0 so
-			stacked rapid-fire plasma scorches never bleach diffuse albedo to
-			white while preserving full carbonized darkening below 1.0. */
-			unsigned int raw2 = fmul(m, 3, colour, constant_splat(m, 3, 2.0f));
-			unsigned int pos = fmax_scalar(m, 3, fsub(m, 3, raw2, constant_splat(m, 3, 1.045f)), 0.0f);
-			unsigned int neg = fmax_scalar(m, 3, fsub(m, 3, constant_splat(m, 3, 0.955f), raw2), 0.0f);
-			unsigned int boost = fmul(m, 3, pos, constant_splat(m, 3, 0.06f));
-			unsigned int darken = fmul(m, 3, neg, constant_splat(m, 3, 1.0f / 0.955f));
-			factor = fclamp(m, 3, fsub(m, 3, fadd(m, 3, constant_splat(m, 3, 1.0f), boost), darken), 0.0f, 1.06f);
-			mask = fmul(m, 1, alpha, constant_float(m, 2.0f));
+			unsigned int raw2_a = fmul(m, 1, fmax_scalar(m, 1, alpha, 0.0f), constant_float(m, 2.0f));
+			unsigned int pos_a = fmax_scalar(m, 1, fsub(m, 1, raw2_a, constant_float(m, 1.045f)), 0.0f);
+			unsigned int neg_a = fmax_scalar(m, 1, fsub(m, 1, constant_float(m, 0.955f), raw2_a), 0.0f);
+			unsigned int mask_val = fclamp(m, 1, fsub(m, 1, fadd(m, 1, one, fmul(m, 1, pos_a,
+				constant_float(m, 0.06f))), fmul(m, 1, neg_a, constant_float(m, 1.0f / 0.955f))), 0.0f, 1.06f);
+			unsigned int neutral_rgb, neutral_a;
+
+			factor = double_multiply_factor(m, colour, 0.06f, 1.06f);
+			mask = mask_val;
+			neutral_rgb = op1(m, OP_ALL, m->t_bool,
+				op2(m, OP_F_ORD_LESS_THAN_EQUAL, m->t_bv3,
+					ext1(m, GLSL_F_ABS, m->t_v3, fsub(m, 3, factor, constant_splat(m, 3, 1.0f))),
+					constant_splat(m, 3, 1.0e-4f)));
+			neutral_a = compare(m, OP_F_ORD_LESS_THAN_EQUAL,
+				ext1(m, GLSL_F_ABS, m->t_float, fsub(m, 1, mask, one)), constant_float(m, 1.0e-4f));
+			discard_if(m, op2(m, OP_LOGICAL_AND, m->t_bool, neutral_rgb, neutral_a));
 		}
 		else
 		{
+			discard_if(m, compare(m, OP_F_ORD_LESS_THAN_EQUAL, alpha, constant_float(m, 1.0f / 510.0f)));
 			factor = fadd(m, 3, splat(m, 3, fsub(m, 1, one, alpha)), fmul(m, 3, colour, splat(m, 3, alpha)));
 			mask = one;
 		}
@@ -6927,12 +6954,17 @@ static void decal_outputs(struct module *m, int mode, unsigned int result, unsig
 		store(m, decal[2], drew);
 		return;
 	case XGPU_SPIRV_DECAL_OVER:
+		discard_if(m, compare(m, OP_F_ORD_LESS_THAN_EQUAL, alpha, constant_float(m, 1.0f / 510.0f)));
 		store(m, albedo, vec4_of(m, linear, alpha));
 		store(m, decal[0], vec4_of(m, none, alpha));
 		break;
 	case XGPU_SPIRV_DECAL_EMISSION:
 	{
-		unsigned int emit_mark = fclamp(m, 1,
+		unsigned int emit_mark;
+
+		discard_if(m, op1(m, OP_ALL, m->t_bool,
+			op2(m, OP_F_ORD_LESS_THAN_EQUAL, m->t_bv3, linear, constant_splat(m, 3, 1.0e-5f))));
+		emit_mark = fclamp(m, 1,
 			fmul(m, 1, fdot(m, linear, constant_splat(m, 3, 1.0f)), constant_float(m, 10000.0f)),
 			0.0f, 1.0f);
 		store(m, albedo, vec4_of(m, none, emit_mark));
@@ -6940,10 +6972,20 @@ static void decal_outputs(struct module *m, int mode, unsigned int result, unsig
 		break;
 	}
 	case XGPU_SPIRV_DECAL_PREMULTIPLIED:
+		discard_if(m, compare(m, OP_F_ORD_LESS_THAN_EQUAL, alpha, constant_float(m, 1.0f / 510.0f)));
 		store(m, albedo, vec4_of(m, none, alpha));
 		store(m, decal[0], vec4_of(m, linear, alpha));
 		break;
 	default:
+	{
+		unsigned int no_light = op1(m, OP_ALL, m->t_bool,
+			op2(m, OP_F_ORD_LESS_THAN_EQUAL, m->t_bv3, linear, constant_splat(m, 3, 1.0e-5f)));
+
+		if (mode == XGPU_SPIRV_DECAL_PREMULTIPLIED_LIGHT)
+			discard_if(m, op2(m, OP_LOGICAL_AND, m->t_bool, no_light,
+				compare(m, OP_F_ORD_LESS_THAN_EQUAL, alpha, constant_float(m, 1.0f / 510.0f))));
+		else
+			discard_if(m, no_light);
 		/* (LIGHT, LIGHT_SUBTRACT, PREMULTIPLIED_LIGHT: the albedo and emission
 		x (1 - a) for the last, as they are for the others (added 0)) */
 		store(m, albedo, vec4_of(m, none, mode == XGPU_SPIRV_DECAL_PREMULTIPLIED_LIGHT ? alpha : zero));
@@ -6952,6 +6994,7 @@ static void decal_outputs(struct module *m, int mode, unsigned int result, unsig
 		store(m, decal[2], vec4_of(m, mode == XGPU_SPIRV_DECAL_LIGHT_SUBTRACT ?
 			fsub(m, 3, none, linear) : linear, constant_float(m, 0.01f)));
 		return;
+	}
 	}
 	/* (the specular left: unwritten) */
 	store(m, decal[1], constant_v4(m, 0.0f, 0.0f, 0.0f, 0.0f));

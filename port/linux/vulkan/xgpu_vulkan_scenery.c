@@ -1104,13 +1104,68 @@ void xgpu_vulkan_scenery_classify_shader_u8(const char *name, uint32_t map_biome
 
 /* ---------- Deterministic Halo CE Architecture Classifier (XGPU_SCENERY_FAMILY_ARCH = 26u) */
 
+/* Return 1 if a devices/ or scenery/ path is an architectural structural surface (doors,
+ * platforms, elevators, bridges, metallic light housings, MP flag/teleporter bases),
+ * strictly excluding characters, weapons, vehicles, pickups, foliage, rocks, and non-arch props. */
+static int scenery_is_arch_device_or_base(const char *folded, const char *leaf)
+{
+	if (strstr(folded, "scenery/flag_base/") != NULL ||
+		strstr(folded, "scenery/teleporter_base/") != NULL)
+		return 1;
+	if (strstr(folded, "devices/") != NULL)
+	{
+		if (strstr(folded, "door") != NULL || strstr(folded, "gate") != NULL ||
+			strstr(folded, "hatch") != NULL || strstr(folded, "lift") != NULL ||
+			strstr(folded, "elevator") != NULL || strstr(folded, "platform") != NULL ||
+			strstr(folded, "bridge") != NULL || strstr(folded, "ramp") != NULL ||
+			strstr(folded, "piston") != NULL || strstr(folded, "louvre") != NULL ||
+			strstr(folded, "light fixture") != NULL || strstr(folded, "light_ceiling") != NULL ||
+			strstr(folded, "light_ground") != NULL ||
+			strstr(leaf, "door") != NULL || strstr(leaf, "frame") != NULL ||
+			strstr(leaf, "fixture") != NULL || strstr(leaf, "panel") != NULL ||
+			strstr(leaf, "metal") != NULL || strstr(leaf, "strip") != NULL ||
+			strstr(leaf, "platform") != NULL || strstr(leaf, "bridge") != NULL ||
+			strstr(leaf, "bulkhead") != NULL)
+			return 1;
+	}
+	return 0;
+}
+
 static int scenery_is_arch_excluded(const char *folded, const char *leaf)
 {
+	int is_light_housing;
+
 	if (!folded || !folded[0] || !leaf || !leaf[0])
 		return 1;
-	if (scenery_is_non_bsp_path(folded))
+	/* Never classify actors, weapons, vehicles, pickups, VFX, decals, sky, UI, or cinematics. */
+	if (strstr(folded, "weapons/") != NULL || strstr(folded, "vehicles/") != NULL ||
+		strstr(folded, "characters/") != NULL || strstr(folded, "effects/") != NULL ||
+		strstr(folded, "decals/") != NULL || strstr(folded, "sky/") != NULL ||
+		strstr(folded, "ui/") != NULL || strstr(folded, "powerups/") != NULL ||
+		strstr(folded, "items/") != NULL || strstr(folded, "cinematics/") != NULL ||
+		strncmp(folded, "levels/ui/", 10) == 0)
 		return 1;
-	if (strncmp(folded, "levels/ui/", 10) == 0 || strstr(folded, "cinematics/") != NULL)
+	/* For devices/ and scenery/, admit ONLY explicit structural architectural doors/platforms/
+	 * bridges/housings/bases; reject all flora, rocks, Covenant R3 props, and decorative clutter. */
+	if (strstr(folded, "devices/") != NULL || strstr(folded, "scenery/") != NULL)
+	{
+		if (!scenery_is_arch_device_or_base(folded, leaf))
+			return 1;
+	}
+	/* Reject non-architectural object/prop shader leaves (e.g. a10 props under levels/a10/shaders/). */
+	if (scenery_has_token(leaf, "chair") || strstr(leaf, "oxy tank") != NULL ||
+		strstr(leaf, "bulletin") != NULL || strstr(leaf, "eye test") != NULL ||
+		strstr(leaf, "symbols") != NULL || strstr(leaf, "blinker") != NULL ||
+		strstr(leaf, "screen") != NULL || strstr(leaf, "display") != NULL ||
+		strstr(leaf, "monitor") != NULL || scenery_has_token(leaf, "crate") ||
+		scenery_has_token(leaf, "barrel") || strstr(leaf, "debris") != NULL ||
+		scenery_has_token(leaf, "pod") || strstr(leaf, "casket") != NULL ||
+		strstr(leaf, "baton") != NULL || strstr(leaf, "implant") != NULL ||
+		scenery_has_token(leaf, "chip") || strstr(leaf, "lockpick") != NULL ||
+		strstr(leaf, "tubewire") != NULL || strstr(leaf, "invisible") != NULL ||
+		strstr(leaf, "snowbush") != NULL || strstr(leaf, "lilypad") != NULL ||
+		strstr(leaf, "plantclump") != NULL || strstr(leaf, "ctorch") != NULL ||
+		strstr(leaf, "metaldamaged") != NULL)
 		return 1;
 	/* Never override sky, backdrop, water, glass, mirrors, energy fields, or lamp fixtures. */
 	if (strstr(leaf, "domesky") != NULL || strstr(leaf, "skybox") != NULL ||
@@ -1124,18 +1179,23 @@ static int scenery_is_arch_excluded(const char *folded, const char *leaf)
 		return 1;
 	if (strstr(leaf, "shaftenergy") != NULL || strstr(leaf, "tubeenergy") != NULL ||
 		strstr(leaf, "forcefield") != NULL || strstr(leaf, "holo") != NULL ||
+		strstr(leaf, "volumetric") != NULL ||
 		scenery_has_token(leaf, "energy") || scenery_has_token(leaf, "shield"))
 		return 1;
-	if (scenery_has_token(leaf, "light") || scenery_has_token(leaf, "lights") ||
-		strstr(leaf, "light_") != NULL || strstr(leaf, "_light") != NULL ||
-		strstr(leaf, "c10light") != NULL || strstr(leaf, "c20light") != NULL ||
-		strstr(leaf, "a30light") != NULL || strstr(leaf, "greenlight") != NULL ||
-		strstr(leaf, "circlelight") != NULL || strstr(leaf, "spacelight") != NULL ||
-		strstr(leaf, "pitlights") != NULL || strstr(leaf, "crevlight") != NULL ||
-		strstr(leaf, "flashlight") != NULL || strstr(leaf, "foglamp") != NULL ||
-		strstr(leaf, "flourescent") != NULL || strstr(leaf, "fluorescent") != NULL ||
-		strstr(leaf, "halogen") != NULL || strstr(leaf, "siren") != NULL ||
-		strstr(leaf, "flare") != NULL)
+	/* Metallic light-fixture housings (light frame, light fixture metal/ground) get Arch metal;
+	 * glowing bulbs, lock lights, sirens, and area lights stay strictly excluded. */
+	is_light_housing = (strstr(leaf, "light frame") != NULL || strstr(leaf, "light fixture") != NULL);
+	if (!is_light_housing &&
+		(scenery_has_token(leaf, "light") || scenery_has_token(leaf, "lights") ||
+		 strstr(leaf, "light_") != NULL || strstr(leaf, "_light") != NULL ||
+		 strstr(leaf, "c10light") != NULL || strstr(leaf, "c20light") != NULL ||
+		 strstr(leaf, "a30light") != NULL || strstr(leaf, "greenlight") != NULL ||
+		 strstr(leaf, "circlelight") != NULL || strstr(leaf, "spacelight") != NULL ||
+		 strstr(leaf, "pitlights") != NULL || strstr(leaf, "crevlight") != NULL ||
+		 strstr(leaf, "flashlight") != NULL || strstr(leaf, "foglamp") != NULL ||
+		 strstr(leaf, "flourescent") != NULL || strstr(leaf, "fluorescent") != NULL ||
+		 strstr(leaf, "halogen") != NULL || strstr(leaf, "siren") != NULL ||
+		 scenery_has_token(leaf, "signal") || strstr(leaf, "flare") != NULL))
 		return 1;
 	/* Never hijack outdoor terrain or cliff shaders even if HALO_SCENERY_TERRAIN/CLIFFS=0. */
 	if (scenery_is_terrain_pbr_shader(folded) || scenery_classify_cliff_shader(folded, UINT32_MAX, NULL))
@@ -1291,18 +1351,19 @@ static uint32_t scenery_resolve_arch_archetype(const char *leaf, uint32_t factio
 		 scenery_has_token(leaf, "pad") || strstr(leaf, "landing") != NULL))
 		return XGPU_ARCH_TYPE_POLISHED_FLOOR;
 
-	/* 5. Structural trim strips, beams, girders, columns, conduits, pipes (reflective or metal) */
-	if ((is_reflective || strstr(leaf, "metal") != NULL || strstr(leaf, "steel") != NULL ||
-		 strstr(leaf, "pipe") != NULL || strstr(leaf, "conduit") != NULL ||
-		 strstr(leaf, "girder") != NULL || strstr(leaf, "beam") != NULL) &&
-		(strstr(leaf, "strip") != NULL || scenery_has_token(leaf, "trim") ||
-		 strstr(leaf, "border") != NULL || strstr(leaf, "frame") != NULL ||
-		 strstr(leaf, "bezel") != NULL || scenery_has_token(leaf, "beam") ||
-		 strstr(leaf, "girder") != NULL || strstr(leaf, "strut") != NULL ||
-		 strstr(leaf, "column") != NULL || scenery_has_token(leaf, "pillar") ||
-		 strstr(leaf, "conduit") != NULL || scenery_has_token(leaf, "pipe") ||
-		 scenery_has_token(leaf, "pipes") || scenery_has_token(leaf, "duct") ||
-		 scenery_has_token(leaf, "vent")))
+	/* 5. Structural trim strips, beams, girders, columns, conduits, pipes, fixture frames */
+	if (strstr(leaf, "light frame") != NULL || strstr(leaf, "rack") != NULL ||
+		((is_reflective || strstr(leaf, "metal") != NULL || strstr(leaf, "steel") != NULL ||
+		  strstr(leaf, "pipe") != NULL || strstr(leaf, "conduit") != NULL ||
+		  strstr(leaf, "girder") != NULL || strstr(leaf, "beam") != NULL) &&
+		 (strstr(leaf, "strip") != NULL || scenery_has_token(leaf, "trim") ||
+		  strstr(leaf, "border") != NULL || strstr(leaf, "frame") != NULL ||
+		  strstr(leaf, "bezel") != NULL || scenery_has_token(leaf, "beam") ||
+		  strstr(leaf, "girder") != NULL || strstr(leaf, "strut") != NULL ||
+		  strstr(leaf, "column") != NULL || scenery_has_token(leaf, "pillar") ||
+		  strstr(leaf, "conduit") != NULL || scenery_has_token(leaf, "pipe") ||
+		  scenery_has_token(leaf, "pipes") || scenery_has_token(leaf, "duct") ||
+		  scenery_has_token(leaf, "vent"))))
 		return XGPU_ARCH_TYPE_TRIM_STRIP;
 
 	/* 6. Concrete, stone, masonry, Blood Gulch bases/roofs/teleporters */
@@ -1313,14 +1374,17 @@ static uint32_t scenery_resolve_arch_archetype(const char *leaf, uint32_t factio
 		(scenery_has_token(leaf, "ramp") && !is_reflective))
 		return XGPU_ARCH_TYPE_CONCRETE_STONE;
 
-	/* 7. Architectural metal panels, walls, bulkheads, doors, ceilings, hull plates.
-	 * Require Bungie's retail reflection/specular flag (or explicit metal/steel/hull/bulkhead/door)
-	 * so non-reflective weathered stone/concrete walls never turn into sun-blinding chrome! */
+	/* 7. Architectural metal panels, walls, bulkheads, doors, platforms, bridges, ceilings, hull plates.
+	 * Require Bungie's retail reflection/specular flag (or explicit metal/steel/hull/bulkhead/door/
+	 * platform/fixture/bridge) so non-reflective weathered stone/concrete walls stay matte stone while
+	 * SOSO doors & platforms (which carry no bump_map) always receive crisp metallic panel PBR. */
 	if (is_reflective ||
 		strstr(leaf, "metal") != NULL || scenery_has_token(leaf, "steel") ||
 		strstr(leaf, "bulkhead") != NULL || strstr(leaf, "hull") != NULL ||
-		strstr(leaf, "generator") != NULL ||
-		(has_normal && (strstr(leaf, "panel") != NULL || strstr(leaf, "door") != NULL)))
+		strstr(leaf, "generator") != NULL || strstr(leaf, "door") != NULL ||
+		strstr(leaf, "platform") != NULL || strstr(leaf, "fixture") != NULL ||
+		scenery_has_token(leaf, "bridge") ||
+		(has_normal && strstr(leaf, "panel") != NULL))
 		return XGPU_ARCH_TYPE_METAL_PANEL;
 
 	/* 8. Matte structural / weathered stone fallback (preserves Bungie Sobel seams + micro-grain) */

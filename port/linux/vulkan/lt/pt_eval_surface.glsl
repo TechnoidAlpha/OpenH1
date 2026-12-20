@@ -555,6 +555,8 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
     ctx.dst_dx = duv_dx;
     ctx.dst_dy = duv_dy;
     ctx.world_pos = p_curr;
+    ctx.has_local = !is_bsp;
+    ctx.to_world = to_world;
 #ifdef SCENERY_DISPATCH_GLSL
     ctx.has_local = true;
     ctx.has_local_geo = true;
@@ -562,7 +564,6 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
     ctx.local_pos = p_local;
     ctx.bind_pos = p_bind;
     ctx.local_geo_n = ng_obj;
-    ctx.to_world = to_world;
 #endif
     ctx.geo_n = geo_n;
     ctx.flat_n = flat_w;

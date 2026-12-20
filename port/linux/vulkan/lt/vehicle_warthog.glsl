@@ -1349,16 +1349,33 @@ void wh_tires_and_rim(vec2 uv, vec3 base, vec3 fn, vec3 shaded_n, vec3 T, vec3 B
 
     if (is_tread || r > 0.104)
     {
-        // Rubber tire tread & sidewall (R5 + R8 tactile tread lug/groove & sidewall depth)
+        // Military vulcanized rubber tire tread & sidewall (Wave 55D: crisp 16-lug off-road
+        // chevron/shoulder tread aligned 1-to-1 with host 3D geometry, deep charcoal-black
+        // matte rubber, subtle dry matte dust tucked strictly inside recessed tread grooves).
         float m = r * 1000.0;
         float side = is_tread ? 0.0 : smoothstep(104.0, 114.0, m);
-        float base_luma = dot(base, vec3(0.26, 0.62, 0.12));
-        // On warthog_tires_3d displaced lugs, sloped lug flanks deviate from face normal
-        // while raised lug crowns carry higher base_map luma than recessed tread valleys.
-        float tread_flank = is_tread ? (1.0 - smoothstep(0.58, 0.96, abs(dot(shaded_n, fn)))) : 0.0;
-        float lug_crown = is_tread ? smoothstep(0.085, 0.245, base_luma) * (1.0 - 0.55 * tread_flank) : 0.0;
-        float tread_groove = is_tread ? (1.0 - lug_crown) : 0.0;
-        float dust = smoothstep(0.009, 0.115, base.r - base.b);
+        float lat_norm = is_tread ? clamp(((fuv.x - 0.745) / 0.250 - 0.5) * 2.0, -1.0, 1.0) : 0.0;
+
+        // Analytic 16-lug chevron + staggered shoulder block mask (exact phase match to rt_mesh_refine.c)
+        float tread_flank = is_tread ? (1.0 - smoothstep(0.62, 0.96, abs(dot(shaded_n, fn)))) : 0.0;
+        float lug_geo = 0.0;
+        if (is_tread)
+        {
+            float abs_lat = abs(lat_norm);
+            float stagger = (lat_norm >= 0.0) ? 0.5 : 0.0;
+            float base_ang = uv.y * 8.0; // 16 lug pairs per full revolution (uv.y wraps 2.0)
+            float f_in = fract(base_ang + 0.36 * abs_lat + stagger);
+            float lug_in = 1.0 - smoothstep(0.22, 0.30, abs(f_in - 0.5));
+            float inner_band = smoothstep(0.08, 0.16, abs_lat) * (1.0 - smoothstep(0.50, 0.58, abs_lat));
+            float f_sh = fract(base_ang + 0.14 * abs_lat + stagger + 0.25);
+            float lug_sh = 1.0 - smoothstep(0.23, 0.31, abs(f_sh - 0.5));
+            float shoulder_band = smoothstep(0.54, 0.63, abs_lat) * (1.0 - smoothstep(0.92, 1.01, abs_lat));
+            lug_geo = clamp(lug_in * inner_band + lug_sh * shoulder_band, 0.0, 1.0);
+        }
+        float lug_crown = is_tread ? smoothstep(0.45, 0.85, lug_geo) * (1.0 - 0.40 * tread_flank) : 0.0;
+        float lug_bevel = is_tread ? clamp(smoothstep(0.10, 0.50, lug_geo) - lug_crown + 0.35 * tread_flank, 0.0, 1.0) : 0.0;
+        float tread_groove = is_tread ? (1.0 - smoothstep(0.08, 0.45, lug_geo)) : 0.0;
+
         float t = theta * 16.0 / (2.0 * WH_PI);
         float phase = fract(t + 0.5) - 0.5;
         float shoulder = smoothstep(158.0, 176.0, m);
@@ -1378,41 +1395,50 @@ void wh_tires_and_rim(vec2 uv, vec3 base, vec3 fn, vec3 shaded_n, vec3 T, vec3 B
         float ny_sipe = wh_nyquist(150.0, px);
         float sipe_wave = sin(uv.y * 190.0 + abs(fuv.x - 0.86) * 28.0);
         float sipe_cut = is_tread ? smoothstep(0.86, 0.98, sipe_wave) * lug_crown * ny_sipe : 0.0;
-        vec4 rub_peb = wh_aggregate(w_local * 420.0) * wh_nyquist(170.0, px);
+        vec4 rub_peb = wh_aggregate(w_local * 440.0) * wh_nyquist(175.0, px);
 
         float flow = wh_noise(w_local * vec3(38.0, 96.0, 38.0));
-        float buff = side * (0.28 + 0.42 * bead + 0.30 * molding + 0.42 * shoulder_rib)
-                   + (is_tread ? (0.34 * lug_crown - 0.16 * tread_groove) : 0.0);
-        float contrast = 1.0 + 0.16 * flow + 0.24 * grain
-                       + side * (0.14 * knurl - 0.58 * ring - 0.44 * bead + 0.24 * molding + 0.24 * shoulder_rib)
-                       + (is_tread ? (0.18 * lug_crown - 0.38 * tread_groove - 0.26 * sipe_cut - 0.14 * tread_flank) : 0.0);
-        color = vec3(0.0135, 0.0150, 0.0175) * max(contrast, 0.25);
-        F = vec3(0.025, 0.026, 0.028) * (1.0 + 0.18 * lug_crown - 0.28 * tread_groove);
-        f90 = vec3(0.24 + 0.15 * max(buff, 0.0));
-        rough = clamp(0.645 + 0.055 * grain + 0.056 * flow - 0.19 * buff
-                      + (is_tread ? (0.16 * tread_groove + 0.08 * tread_flank - 0.07 * lug_crown) : 0.0),
-                      0.40, 0.92);
+        float buff = side * (0.18 + 0.28 * bead + 0.22 * molding + 0.30 * shoulder_rib)
+                   + (is_tread ? (0.28 * lug_crown - 0.18 * tread_groove) : 0.0);
+        float contrast = 1.0 + 0.12 * flow + 0.18 * grain
+                       + side * (0.12 * knurl - 0.42 * ring - 0.34 * bead + 0.18 * molding + 0.22 * shoulder_rib)
+                       + (is_tread ? (0.24 * lug_crown - 0.52 * tread_groove - 0.28 * sipe_cut - 0.16 * lug_bevel) : 0.0);
+        // Deep charcoal-black vulcanized carbon-black rubber
+        color = vec3(0.0155, 0.0165, 0.0185) * max(contrast, 0.28);
+        F = vec3(0.024, 0.025, 0.027) * (1.0 + 0.14 * lug_crown - 0.38 * tread_groove);
+        f90 = vec3(0.24 + 0.08 * max(buff, 0.0));
+        // True matte vulcanized off-road rubber roughness: 0.66-0.74 on lug crowns, 0.72-0.82 sidewall, 0.86-0.93 grooves
+        rough = clamp(0.755 + 0.048 * grain + 0.036 * flow - 0.11 * buff
+                      + (is_tread ? (0.13 * tread_groove + 0.06 * lug_bevel - 0.065 * lug_crown) : 0.0),
+                      0.58, 0.94);
 
-        float bend = 0.46 * wh_raised(m - 111.9, 1.5) + 0.44 * wh_raised(m - 119.3, 0.74)
-                   + 0.35 * wh_raised(m - 155.7, 0.78) - 0.36 * wh_raised(m - 123.0, 0.87)
-                   - 0.38 * wh_raised(m - 152.6, 0.93);
-        vec3 slope_w = radial_w * bend + axis_w * (0.075 * knurl
-                     + 0.34 * (phase >= 0.0 ? 1.0 : -1.0) * wh_raised(abs(phase) - 0.18, 0.039) * shoulder);
-        vec3 micro_w = T * (rub_peb.y * (is_tread ? 0.095 : 0.055))
-                     + B * (rub_peb.z * (is_tread ? 0.095 : 0.055) + 0.14 * sipe_cut);
+        float bend = 0.42 * wh_raised(m - 111.9, 1.5) + 0.38 * wh_raised(m - 119.3, 0.74)
+                   + 0.32 * wh_raised(m - 155.7, 0.78) - 0.32 * wh_raised(m - 123.0, 0.87)
+                   - 0.34 * wh_raised(m - 152.6, 0.93);
+        vec3 slope_w = radial_w * bend + axis_w * (0.068 * knurl
+                     + 0.30 * (phase >= 0.0 ? 1.0 : -1.0) * wh_raised(abs(phase) - 0.18, 0.039) * shoulder);
+        vec3 micro_w = T * (rub_peb.y * (is_tread ? 0.085 : 0.048))
+                     + B * (rub_peb.z * (is_tread ? 0.085 : 0.048) + 0.14 * sipe_cut);
         n = wh_tilt_safe(n, fn, -side * slope_w + micro_w);
 
-        vec4 loose = wh_aggregate(w_local * 260.0) * wh_nyquist(120.0, px);
-        float gather = smoothstep(0.23, 0.77, 0.82 * dust + 0.18 * smoothstep(0.084, 0.319, base.r) + 0.21 * loose.x + 0.11 * grain);
-        float packed = 0.114 + 0.321 * gather + 0.224 * dust + 0.082 * flow + 0.108 * loose.x + 0.04 * grain;
-        packed += side * (0.015 * knurl - 0.22 * bead - 0.26 * ring - 0.13 * molding - 0.07 * shoulder_rib);
-        // On tread, pack dry soil into recessed lug grooves & beveled flanks while keeping raised lug crowns cleaner
-        packed *= is_tread ? (0.28 + 0.92 * tread_groove + 0.36 * tread_flank) : (0.63 + 0.37 * side);
-
-        // Wheel-local tangent frame for soil normal tilt (spins with wheel!)
-        mat3 wheel_l2w = mat3(-T, fn, -B);
-        wh_soil_layer(w_local, packed, 0.38, vec3(0.109, 0.081, 0.040), 1.25,
-                      true, wheel_l2w, T, B, fn, px, color, F, f90, rough, n);
+        // Subtle dry matte mineral dust tucked ONLY into recessed tread valleys & micro-crevices
+        // (clean scrubbed charcoal rubber on raised lug crowns & taut sidewall — zero clay blobs).
+        vec4 grit = wh_aggregate(w_local * 380.0) * wh_nyquist(160.0, px);
+        float grit_var = clamp(0.50 + 0.35 * grit.x + 0.25 * grain_mid + 0.15 * flow, 0.0, 1.0);
+        float groove_dust = is_tread
+            ? (tread_groove * 0.26 + lug_bevel * 0.07) * (0.45 + 0.55 * grit_var)
+            : (0.025 + 0.055 * (ring + 0.5 * bead + 0.4 * shoulder * (1.0 - shoulder_rib))) * grit_var;
+        float dust_w = clamp(groove_dust, 0.0, 0.30);
+        vec3 dry_dust = vec3(0.072, 0.062, 0.044) * (0.82 + 0.24 * grit.x + 0.16 * grain_mid);
+        color = mix(color, dry_dust, dust_w);
+        rough = mix(rough, 0.925, dust_w);
+        F = mix(F, vec3(0.017, 0.016, 0.014), dust_w);
+        f90 = mix(f90, vec3(0.18, 0.17, 0.15), dust_w);
+        if (dust_w > 0.02)
+        {
+            vec3 dust_slope = (T * grit.y + B * grit.z) * (0.035 * dust_w);
+            n = wh_tilt_safe(n, fn, dust_slope);
+        }
     }
     else
     {

@@ -56,16 +56,16 @@ uint clutter_hash_u32(uint x)
 }
 
 const uint BIOME_DESERT      = 1u;
-const float R_MACRO_IN_ZERO  =  7.00;
-const float R_MACRO_IN_FULL  = 11.20;
+const float R_MACRO_IN_ZERO  =  9.00;
+const float R_MACRO_IN_FULL  = 14.50;
 
 // Exact world-locked stochastic per-clump dropout radii (bit-identical with scatter & cull.comp)
 float clutter_near_grass_r_zero(uint tier, uint lod_q)
 {
     float u = (float(lod_q) + 0.5) * (1.0 / 64.0);
     if (tier == 0u)
-        return mix(10.50, 15.50, pow(u, 1.15));
-    return mix(7.20, 12.80, pow(u, 1.10));
+        return mix(13.50, 19.50, pow(u, 1.15));
+    return mix(9.50, 15.00, pow(u, 1.10));
 }
 
 float clutter_scrub_r_zero(uint tier, uint lod_q, float r_outer_zero)
@@ -83,7 +83,7 @@ float clutter_scrub_r_zero(uint tier, uint lod_q, float r_outer_zero)
 float clutter_macro_r_zero(uint lod_q, float r_outer_zero)
 {
     float u = (float(lod_q) + 0.5) * (1.0 / 64.0);
-    float r_lo = (r_outer_zero > 39.0) ? 23.00 : min(20.50, max(14.00, r_outer_zero - 4.50));
+    float r_lo = (r_outer_zero > 43.0) ? 28.00 : min(24.00, max(16.00, r_outer_zero - 5.00));
     return mix(r_lo, r_outer_zero, pow(u, 1.25));
 }
 
@@ -250,15 +250,16 @@ void main()
             ? clutter_scrub_r_zero(tier, lod_q, r_outer_zero)
             : clutter_near_grass_r_zero(tier, lod_q);
         float r_full_blades = (tier == 1u)
-            ? min(r_zero - 1.20, max(5.80, r_zero * 0.76))
-            : min(r_zero - 1.50, max(8.50, r_zero * 0.78));
+            ? min(r_zero - 2.40, max(6.80, r_zero * 0.72))
+            : min(r_zero - 3.00, max(10.00, r_zero * 0.74));
         uint inst_h = clutter_hash_u32(
             floatBitsToUint(inst_pos.x) * 0x9e3779b1u ^
             floatBitsToUint(inst_pos.y) * 0x85ebca77u ^
             0x517cc1b7u);
         float blade_u = fract(blade_rank + float(inst_h & 0xFFFFu) * (1.0 / 65536.0));
         float r_blade = mix(r_full_blades, r_zero, blade_u);
-        float blade_fade_w = clamp(0.032 * r_blade, 0.40, 1.00);
+        // Wide, gentle 6.7..12.8m fade window so Warthog driving NEVER sees sudden sprouting!
+        float blade_fade_w = clamp(0.16 * r_blade, 2.20, 4.20);
         grow = smoothstep(r_blade, r_blade - blade_fade_w, cam_d);
     }
     else
@@ -289,22 +290,20 @@ void main()
         return;
     }
 
-    // Pop-free vertical & lateral handoff + Bungie Halo CE wild-meadow height profile:
-    //   - Tier 1 Near-Hero keeps natural low-to-medium wild meadow height that hugs rolling hills
-    //     without tall jagged spikes blocking sightlines, while individual blades retire smoothly.
-    //   - Tier 2 Macro-Mats (proto 3) rise gently inside the Tier 1 canopy (7.0..11.2 wu) and sink
-    //     seamlessly into distant volumetric turf (23..42 wu).
+    // True 0->1 continuous vertical emergence (eliminates binary 84% height pop when grow crosses 0.001!)
+    // plus Bungie Halo CE meadow height profile (short canyon turf on DESERT, lush coastal/forest elsewhere).
     bool is_desert_scrub = (biome == 1u && proto_id == 2u);
     bool is_forest_fern  = (biome == 2u && (proto_id == 2u || proto_id == 4u));
     if (is_macro_tuft)
     {
-        lpos.z *= mix(0.20, 1.0, grow);
-        lpos.xy *= mix(0.76, 1.0, grow);
+        lpos.z *= grow;
+        lpos.xy *= mix(0.60, 1.0, grow);
     }
     else if (is_grass)
     {
-        float arch_h = is_desert_scrub ? 0.94 : (is_forest_fern ? 0.92 : (biome == 2u ? 0.86 : 0.78));
-        lpos.z *= arch_h * mix(0.84, 1.0, grow);
+        float arch_h = is_desert_scrub ? 0.72 : (is_forest_fern ? 0.90 : (biome == 2u ? 0.86 : (biome == 1u ? 0.72 : 0.80)));
+        lpos.z *= arch_h * grow;
+        lpos.xy *= mix(0.70, 1.0, grow);
     }
     else
     {

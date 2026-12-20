@@ -124,24 +124,24 @@ vec4 ab_forerunner_eval(vec2 uv)
     vec2 u = fract(uv);
 
     // Multi-frequency machined anisotropic brushing + subtle crystalline titanium/basalt mottling
-    float brush_lo  = ab_field2_p(u, ivec2(5,  48), 107u).x;
-    float brush_mid = ab_field2_p(u, ivec2(13, 128), 113u).x;
-    float brush_hi  = ab_field2_p(u, ivec2(27, 224), 127u).x;
-    float grain_lo  = ab_field2_sq(u, 11, 101u).x;
-    float grain_mid = ab_field2_sq(u, 37, 131u).x;
-    float grain_hi  = ab_field2_sq(u, 112, 137u).x;
+    // Strictly band-limited <= 96 cycles / 512 px (>= 5.3 texels/cycle) for zero mip-0 Nyquist glitter.
+    float brush_lo  = ab_field2_p(u, ivec2(6,  48), 107u).x;
+    float brush_hi  = ab_field2_p(u, ivec2(14, 96), 113u).x;
+    float grain_lo  = ab_field2_sq(u, 12, 101u).x;
+    float grain_mid = ab_field2_sq(u, 32, 131u).x;
+    float grain_hi  = ab_field2_sq(u, 76, 137u).x;
 
-    // Subtle organic mineral/oxidation micro-pitting (zero geometric grid repetition)
-    float patina = smoothstep(-0.25, 0.70, 0.62 * grain_lo + 0.38 * grain_mid);
-    float micro_pit = smoothstep(0.58, 0.92, -grain_hi) * (0.35 + 0.65 * patina);
-    float fine_scr = ab_oriented_ridge(u, mat2(1.0, 0.0, 0.0, 1.0), ivec2(6, 72), 149u, 0.80, 0.97) * 0.45;
+    // Subtle organic mineral/oxidation micro-pitting (zero geometric grid repetition, zero razor spikes)
+    float patina = smoothstep(-0.25, 0.72, 0.60 * grain_lo + 0.40 * grain_mid);
+    float micro_pit = smoothstep(0.54, 0.92, -grain_hi) * (0.30 + 0.70 * patina);
+    float fine_scr = ab_oriented_ridge(u, mat2(1.0, 0.0, 0.0, 1.0), ivec2(6, 52), 149u, 0.72, 0.95) * 0.35;
 
-    float brush = 0.46 * brush_lo + 0.34 * brush_mid + 0.20 * brush_hi;
-    float aniso = clamp(0.50 + 0.32 * brush + 0.18 * fine_scr - 0.25 * patina, 0.08, 0.96);
+    float brush = 0.56 * brush_lo + 0.44 * brush_hi;
+    float aniso = clamp(0.50 + 0.32 * brush + 0.14 * fine_scr - 0.24 * patina, 0.10, 0.96);
 
-    float h = 0.56 + 0.060 * brush + 0.048 * grain_lo + 0.042 * grain_mid + 0.032 * grain_hi
-            - 0.11 * micro_pit - 0.030 * fine_scr;
-    return vec4(clamp(h, 0.12, 0.92), clamp(micro_pit + 0.35 * patina * 0.35, 0.0, 1.0), aniso, brush);
+    float h = 0.56 + 0.052 * brush + 0.044 * grain_lo + 0.038 * grain_mid + 0.026 * grain_hi
+            - 0.085 * micro_pit - 0.022 * fine_scr;
+    return vec4(clamp(h, 0.14, 0.90), clamp(micro_pit + 0.32 * patina * 0.35, 0.0, 1.0), aniso, brush);
 }
 
 // ---------- PASS 1: COVENANT (Pure Micro-Scale Silky Nanolaminate & Iridescent Sheen)
@@ -160,14 +160,14 @@ vec4 ab_covenant_eval(vec2 uv)
         0.016 * sin(2.0 * tx - 0.6 * cos(ty)) + 0.007 * sin(3.0 * tx + 2.0 * ty));
     vec2 uw = fract(u + warp);
 
-    float flow_a = ab_field2_p(uw, ivec2(6, 24), 211u).x;
-    float flow_b = ab_field2_p(uw, ivec2(18, 72), 223u).x;
-    float micro_lam = ab_field2_sq(u, 48, 233u).x * 0.55 + ab_field2_sq(u, 136, 239u).x * 0.45;
+    float flow_a = ab_field2_p(uw, ivec2(6, 28), 211u).x;
+    float flow_b = ab_field2_p(uw, ivec2(16, 68), 223u).x;
+    float micro_lam = ab_field2_sq(u, 36, 233u).x * 0.58 + ab_field2_sq(u, 80, 239u).x * 0.42;
     float satin_wave = 0.5 + 0.5 * sin(4.0 * tx + 2.0 * ty + 1.45 * ab_field2_sq(u, 5, 229u).x);
-    float micro_pore = smoothstep(0.65, 0.95, -micro_lam) * 0.45;
+    float micro_pore = smoothstep(0.62, 0.95, -micro_lam) * 0.38;
 
-    float h = 0.54 + 0.050 * flow_a + 0.036 * flow_b + 0.028 * micro_lam + 0.032 * (satin_wave - 0.5)
-            - 0.06 * micro_pore;
+    float h = 0.54 + 0.044 * flow_a + 0.030 * flow_b + 0.022 * micro_lam + 0.028 * (satin_wave - 0.5)
+            - 0.048 * micro_pore;
 
     float sheen = clamp(0.48 + 0.28 * (satin_wave - 0.5) + 0.22 * flow_a + 0.12 * flow_b, 0.12, 0.96);
     return vec4(clamp(h, 0.16, 0.90), micro_pore, sheen, micro_lam);
@@ -181,20 +181,21 @@ vec4 ab_unsc_eval(vec2 uv)
 {
     vec2 u = fract(uv);
 
-    // Directional rolled military steel grain + industrial paint orange-peel & cast pitting
-    float roll_a = ab_field2_p(u, ivec2(10, 44), 307u).x;
-    float roll_b = ab_field2_p(u, ivec2(28, 104), 311u).x;
-    float peel   = ab_field2_sq(u, 42, 313u).x * 0.58 + ab_field2_sq(u, 128, 317u).x * 0.42;
+    // Directional rolled military steel grain + fine matte powder-coat micro-pebble & cast pitting
+    // Band-limited <= 80 cycles / 512 px (>= 6.4 texels/cycle) for zero mip-0 specular aliasing.
+    float roll_a = ab_field2_p(u, ivec2(8, 36), 307u).x;
+    float roll_b = ab_field2_p(u, ivec2(20, 80), 311u).x;
+    float peel   = ab_field2_sq(u, 32, 313u).x * 0.58 + ab_field2_sq(u, 80, 317u).x * 0.42;
 
-    // Multi-angle utility scuffs & abrasion scratches (periodic integer-matrix strata)
-    float scr0 = ab_oriented_ridge(u, mat2(1.0,  1.0, -1.0, 1.0), ivec2(9, 44), 331u, 0.78, 0.96);
-    float scr1 = ab_oriented_ridge(u, mat2(2.0, -1.0,  1.0, 2.0), ivec2(7, 36), 337u, 0.80, 0.97);
+    // Multi-angle utility scuffs & abrasion scratches (band-limited periodic integer-matrix strata)
+    float scr0 = ab_oriented_ridge(u, mat2(1.0,  1.0, -1.0, 1.0), ivec2(8, 36), 331u, 0.70, 0.94);
+    float scr1 = ab_oriented_ridge(u, mat2(2.0, -1.0,  1.0, 2.0), ivec2(6, 30), 337u, 0.72, 0.95);
     float scuff_patch = smoothstep(-0.20, 0.65, ab_field2_sq(u, 7, 347u).x + 0.48 * ab_field2_sq(u, 17, 349u).x);
-    float scratches = clamp((0.62 * scr0 + 0.52 * scr1) * (0.30 + 0.70 * scuff_patch), 0.0, 1.0);
-    float pit = smoothstep(0.60, 0.92, -peel) * 0.55;
+    float scratches = clamp((0.60 * scr0 + 0.50 * scr1) * (0.28 + 0.72 * scuff_patch), 0.0, 1.0);
+    float pit = smoothstep(0.58, 0.92, -peel) * 0.45;
 
-    float h = 0.56 + 0.052 * roll_a + 0.036 * roll_b + 0.044 * peel
-            - 0.095 * pit - 0.045 * scratches;
+    float h = 0.56 + 0.046 * roll_a + 0.032 * roll_b + 0.036 * peel
+            - 0.075 * pit - 0.035 * scratches;
 
     float wear_metal = clamp(0.28 + 0.46 * scratches + 0.22 * scuff_patch + 0.14 * roll_a - 0.22 * pit, 0.06, 0.96);
     return vec4(clamp(h, 0.12, 0.92), pit, wear_metal, scuff_patch);
@@ -261,8 +262,8 @@ vec4 ab_flood_eval(vec2 uv)
     float cell_seam = 1.0 - smoothstep(0.03, 0.22, dist2 - dist1);
     float pustule = smoothstep(0.46, 0.04, dist1) * nodule_h;
 
-    // Fine wet tissue pore grain
-    float pores = ab_field2_sq(u, 64, 487u).x * 0.6 + ab_field2_sq(u, 144, 491u).x * 0.4;
+    // Fine wet tissue pore grain (band-limited <= 84 cycles / 512 px)
+    float pores = ab_field2_sq(u, 44, 487u).x * 0.62 + ab_field2_sq(u, 84, 491u).x * 0.38;
 
     float flesh_base = 0.28 + 0.26 * sinew;
     float h_organ = ab_smax(flesh_base, 0.34 + 0.52 * pustule, 0.14);
@@ -294,15 +295,15 @@ void main()
         float hxm = ab_forerunner_eval(uv - vec2(eps, 0.0)).x;
         float hyp = ab_forerunner_eval(uv + vec2(0.0, eps)).x;
         float hym = ab_forerunner_eval(uv - vec2(0.0, eps)).x;
-        vec2 slope = clamp(vec2(hxp - hxm, hyp - hym) * (0.5 * 14.0), vec2(-1.25), vec2(1.25));
+        vec2 slope = clamp(vec2(hxp - hxm, hyp - hym) * (0.5 * 8.5), vec2(-0.80), vec2(0.80));
 
-        float ao = clamp(1.0 - 0.54 * c.y + 0.04 * c.z, 0.42, 1.0);
-        // Clean crisp roughness contrast [0.18..0.44]
-        float rough = clamp(0.26 - 0.065 * c.z + 0.16 * c.y + 0.055 * c.w, 0.18, 0.44);
+        float ao = clamp(1.0 - 0.48 * c.y + 0.04 * c.z, 0.50, 1.0);
+        // Clean crisp roughness contrast [0.18..0.42]
+        float rough = clamp(0.26 - 0.060 * c.z + 0.14 * c.y + 0.050 * c.w, 0.18, 0.42);
         // Brushed-metal aniso / chamfer mask
-        float fmask = clamp(0.56 + 0.36 * c.z + 0.16 * c.w - 0.40 * c.y, 0.10, 1.0);
-        // Energy-preserving albedo micro-modulation (mean ~1.0, [0.84..1.14])
-        float mul = clamp(1.01 + 0.065 * c.z + 0.045 * c.w - 0.14 * c.y, 0.84, 1.14);
+        float fmask = clamp(0.56 + 0.36 * c.z + 0.16 * c.w - 0.36 * c.y, 0.12, 1.0);
+        // Energy-preserving albedo micro-modulation (mean ~1.0, [0.86..1.14])
+        float mul = clamp(1.01 + 0.065 * c.z + 0.045 * c.w - 0.12 * c.y, 0.86, 1.14);
 
         imageStore(out_primary, xy, vec4(ab_encode_slope_normal(slope), c.x));
         imageStore(out_orm, xy, vec4(ao, rough, fmask, ab_pack_albedo_mod(mul)));
@@ -318,9 +319,9 @@ void main()
         float hxm = ab_covenant_eval(uv - vec2(eps, 0.0)).x;
         float hyp = ab_covenant_eval(uv + vec2(0.0, eps)).x;
         float hym = ab_covenant_eval(uv - vec2(0.0, eps)).x;
-        vec2 slope = clamp(vec2(hxp - hxm, hyp - hym) * (0.5 * 11.5), vec2(-1.10), vec2(1.10));
+        vec2 slope = clamp(vec2(hxp - hxm, hyp - hym) * (0.5 * 7.2), vec2(-0.70), vec2(0.70));
 
-        float ao = clamp(1.0 - 0.42 * c.y + 0.03 * c.z, 0.50, 1.0);
+        float ao = clamp(1.0 - 0.38 * c.y + 0.03 * c.z, 0.56, 1.0);
         // Glossy-satin nanolaminate roughness [0.14..0.34]
         float rough = clamp(0.20 - 0.045 * c.z + 0.13 * c.y + 0.025 * c.w, 0.14, 0.34);
         // Nanolaminate iridescent sheen mask
@@ -342,9 +343,9 @@ void main()
         float hxm = ab_unsc_eval(uv - vec2(eps, 0.0)).x;
         float hyp = ab_unsc_eval(uv + vec2(0.0, eps)).x;
         float hym = ab_unsc_eval(uv - vec2(0.0, eps)).x;
-        vec2 slope = clamp(vec2(hxp - hxm, hyp - hym) * (0.5 * 14.5), vec2(-1.30), vec2(1.30));
+        vec2 slope = clamp(vec2(hxp - hxm, hyp - hym) * (0.5 * 9.0), vec2(-0.85), vec2(0.85));
 
-        float ao = clamp(1.0 - 0.56 * c.y - 0.08 * c.w, 0.38, 1.0);
+        float ao = clamp(1.0 - 0.50 * c.y - 0.07 * c.w, 0.44, 1.0);
         // Rolled steel & utility painted roughness [0.28..0.68]
         float rough = clamp(0.54 - 0.24 * max(c.z - 0.35, 0.0) + 0.12 * c.w + 0.14 * c.y, 0.28, 0.68);
         // Edge-wear / rolled-steel metallic mask
@@ -364,7 +365,7 @@ void main()
     float hxm = ab_flood_eval(uv - vec2(eps, 0.0)).x;
     float hyp = ab_flood_eval(uv + vec2(0.0, eps)).x;
     float hym = ab_flood_eval(uv - vec2(0.0, eps)).x;
-    vec2 slope = clamp(vec2(hxp - hxm, hyp - hym) * (0.5 * 16.0), vec2(-1.45), vec2(1.45));
+    vec2 slope = clamp(vec2(hxp - hxm, hyp - hym) * (0.5 * 11.5), vec2(-1.05), vec2(1.05));
 
     // Warm deep cavity AO [0.35..1.0]
     float ao = clamp(1.0 - 0.62 * c.y + 0.06 * c.z, 0.35, 1.0);

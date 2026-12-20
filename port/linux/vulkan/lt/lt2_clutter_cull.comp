@@ -135,15 +135,15 @@ uint lookup_ground_cluster(vec3 pos)
 }
 
 const uint BIOME_DESERT           = 1u;
-const float R_MACRO_IN_ZERO       = 7.00;
+const float R_MACRO_IN_ZERO       = 9.00;
 
 // Exact world-locked stochastic per-clump dropout radii (bit-identical with scatter & draw.vert)
 float clutter_near_grass_r_zero(uint tier, uint lod_q)
 {
     float u = (float(lod_q) + 0.5) * (1.0 / 64.0);
     if (tier == 0u)
-        return mix(10.50, 15.50, pow(u, 1.15));
-    return mix(7.20, 12.80, pow(u, 1.10));
+        return mix(13.50, 19.50, pow(u, 1.15));
+    return mix(9.50, 15.00, pow(u, 1.10));
 }
 
 float clutter_scrub_r_zero(uint tier, uint lod_q, float r_outer_zero)
@@ -161,7 +161,7 @@ float clutter_scrub_r_zero(uint tier, uint lod_q, float r_outer_zero)
 float clutter_macro_r_zero(uint lod_q, float r_outer_zero)
 {
     float u = (float(lod_q) + 0.5) * (1.0 / 64.0);
-    float r_lo = (r_outer_zero > 39.0) ? 23.00 : min(20.50, max(14.00, r_outer_zero - 4.50));
+    float r_lo = (r_outer_zero > 43.0) ? 28.00 : min(24.00, max(16.00, r_outer_zero - 5.00));
     return mix(r_lo, r_outer_zero, pow(u, 1.25));
 }
 

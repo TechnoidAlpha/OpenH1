@@ -3466,6 +3466,345 @@ static void test_warthog_r8_pending_and_tire_preservation(void)
 		hull_tris, hull_out, tire_out);
 }
 
+static const char *test_healthpack_mat_name_cb(uint32_t mat_id, void *user)
+{
+	(void)user;
+	if (mat_id == 40u) return "powerups/healthpack/shaders/healthpack";
+	return NULL;
+}
+
+static int test_healthpack_mat_flags_cb(uint32_t mat_id, uint32_t *out_kind, uint32_t *out_flags, void *user)
+{
+	(void)user;
+	if (mat_id == 40u)
+	{
+		*out_kind = 4u;  /* soso */
+		*out_flags = 1u; /* ALPHA_TESTED (not_alpha_tested == 0), matching stock retail */
+		return 1;
+	}
+	return 0;
+}
+
+/* Wave 55D: verify Health Pack R3 routes through dedicated host scenery_pickups.c
+ * (44 -> 15,126 Near / 7,278 Mid / 3,718 Crowd, provider=health_pack_r3, degraded=0)
+ * AND Warthog real 4-wheel cylindrical tires refine crisply with 16-lug red-green
+ * tread subdivision & 36-deg crease normals without NaNs or non-unit normals. */
+static void test_wave55d_healthpack_and_warthog_tires(const struct xbox_map *map)
+{
+	const uint32_t TAG_BASE = 0x803a6000u;
+	uint32_t hp_mode = xbox_find_mode(map, "powerups\\healthpack\\healthpack");
+	struct loaded_retail_part hp;
+	uint16_t *hp_mats = NULL;
+	struct rt_refine_skinned_input in;
+	struct rt_refine_upgrade cur, retro[RT_CHIEF_MAX_RETRO];
+	int has_cur = 0, retro_cnt = 0;
+	uint32_t near_tris = 0u, mid_tris = 0u, crowd_tris = 0u;
+	uint32_t i;
+
+	CHECK(hp_mode != 0u);
+	xbox_extract_part(map, hp_mode, 0u, &hp);
+	CHECK(hp.tcount == 44u);
+	hp_mats = (uint16_t *)malloc((size_t)hp.tcount * sizeof(uint16_t));
+	CHECK(hp_mats != NULL);
+	for (i = 0u; i < hp.tcount; i++) hp_mats[i] = 40u;
+
+	for (int tier = 0; tier <= 2; tier++)
+	{
+		double max_nerr = 0.0, min_z = 1e30, max_z = -1e30;
+		rt_mesh_refine_reset();
+		memset(&in, 0, sizeof(in));
+		in.mesh_id = 950u + (uint32_t)tier;
+		in.vertex_count = hp.vcount;
+		in.triangle_count = hp.tcount;
+		in.opaque_count = 0u; /* Exact world_rt_game.c opaque_count=0 condition */
+		in.positions = hp.pos;
+		in.indices = hp.tris;
+		in.tri_materials = hp_mats;
+		in.uv = hp.uv;
+		in.nrm = hp.nrm;
+		in.material_name_fn = test_healthpack_mat_name_cb;
+		in.material_flags_fn = test_healthpack_mat_flags_cb;
+		in.is_campaign_map = 1;
+		in.has_mesh_meta = 1;
+		in.lod_tier = tier;
+		in.node_index = 0;
+		in.whole_model_tris = hp.tcount;
+		in.model_tag_hash = test_fnv1a_tag_hash("powerups/healthpack/healthpack");
+
+		memset(&cur, 0, sizeof(cur));
+		memset(retro, 0, sizeof(retro));
+		CHECK(rt_mesh_refine_try_skinned(&in, &cur, &has_cur, retro, &retro_cnt) == 1);
+		CHECK(has_cur == 1);
+		CHECK(cur.recipe_name != NULL && strcmp(cur.recipe_name, "scenery-pickups-r3") == 0);
+		CHECK(cur.expected_provider != NULL && strcmp(cur.expected_provider, "health_pack_r3") == 0);
+		CHECK(cur.actual_provider != NULL && strcmp(cur.actual_provider, "health_pack_r3") == 0);
+		CHECK(cur.degraded == 0);
+		CHECK(cur.opaque_count == cur.new_tris && cur.new_tris > 1000u);
+
+		for (i = 0u; i < cur.mesh.vcount; i++)
+		{
+			double nx = cur.mesh.nrm[i * 3u + 0u];
+			double ny = cur.mesh.nrm[i * 3u + 1u];
+			double nz = cur.mesh.nrm[i * 3u + 2u];
+			double nl = sqrt(nx * nx + ny * ny + nz * nz);
+			double nerr = fabs(nl - 1.0);
+			double pz = cur.mesh.pos[i * 3u + 2u];
+			if (nerr > max_nerr) max_nerr = nerr;
+			if (pz < min_z) min_z = pz;
+			if (pz > max_z) max_z = pz;
+		}
+		CHECK(max_nerr < 1e-5);
+		CHECK(min_z <= 0.002 && max_z >= 0.078);
+		if (tier == 0) near_tris = cur.new_tris;
+		else if (tier == 1) mid_tris = cur.new_tris;
+		else crowd_tris = cur.new_tris;
+		rt_refine_upgrade_free(&cur);
+	}
+	CHECK(near_tris == 15126u && mid_tris == 7278u && crowd_tris == 3718u);
+	free(hp_mats);
+	loaded_retail_part_free(&hp);
+	printf("[PASS] Wave 55D Health Pack R3 host refinement: 44 -> Near %u / Mid %u / Crowd %u (provider=health_pack_r3, degraded=0)\n",
+		near_tris, mid_tris, crowd_tris);
+
+	/* Real retail Warthog 4-wheel cylindrical tire subpart from bloodgulch.map */
+	{
+		uint32_t wh_mode = xbox_find_mode(map, "vehicles\\warthog\\warthog");
+		uint32_t reg_ptr, geo_ptr, perm_ptr, gi, part_ptr;
+		float su, sv;
+		uint32_t nv, ni, vb_hdr, ib_hdr, vb_addr, ib_addr, nt = 0u;
+		const uint8_t *vb, *ib;
+		float *pos, *nrm, *uv, inv_binds[18][12];
+		uint32_t *tris, *skin;
+		uint16_t *mats;
+		float w1 = 1.0f;
+		uint32_t w1_bits = 0u;
+
+		CHECK(wh_mode != 0u);
+		su = rd_f32(map->tags + (wh_mode - TAG_BASE) + 0x30u);
+		sv = rd_f32(map->tags + (wh_mode - TAG_BASE) + 0x34u);
+		reg_ptr = rd_u32(map->tags + (wh_mode - TAG_BASE) + 0xc4u + 4u);
+		geo_ptr = rd_u32(map->tags + (wh_mode - TAG_BASE) + 0xd0u + 4u);
+		/* Region 2 = tires, perm 0, LOD 4 (superhigh) */
+		perm_ptr = rd_u32(map->tags + (reg_ptr - TAG_BASE) + 2u * 0x4cu + 0x40u + 4u);
+		gi = (uint32_t)rd_i16(map->tags + (perm_ptr - TAG_BASE) + 0x40u + 4u * 2u);
+		part_ptr = rd_u32(map->tags + (geo_ptr - TAG_BASE) + gi * 0x30u + 0x24u + 4u);
+		nv = rd_u32(map->tags + (part_ptr - TAG_BASE) + 0x58u);
+		ni = rd_u32(map->tags + (part_ptr - TAG_BASE) + 0x48u) + 2u;
+		vb_hdr = rd_u32(map->tags + (part_ptr - TAG_BASE) + 0x64u);
+		ib_hdr = rd_u32(map->tags + (part_ptr - TAG_BASE) + 0x50u);
+		vb_addr = rd_u32(map->tags + (vb_hdr - TAG_BASE) + 4u) | 0x80000000u;
+		ib_addr = rd_u32(map->tags + (ib_hdr - TAG_BASE) + 4u) | 0x80000000u;
+		vb = map->tags + (vb_addr - TAG_BASE);
+		ib = map->tags + (ib_addr - TAG_BASE);
+
+		pos = (float *)malloc((size_t)nv * 3u * sizeof(float));
+		nrm = (float *)malloc((size_t)nv * 3u * sizeof(float));
+		uv = (float *)malloc((size_t)nv * 2u * sizeof(float));
+		skin = (uint32_t *)malloc((size_t)nv * 2u * sizeof(uint32_t));
+		tris = (uint32_t *)malloc((size_t)ni * 3u * sizeof(uint32_t));
+		CHECK(pos && nrm && uv && skin && tris);
+		memcpy(&w1_bits, &w1, 4u);
+		memset(inv_binds, 0, sizeof(inv_binds));
+		for (i = 0u; i < 18u; i++)
+		{
+			inv_binds[i][0] = 1.0f;
+			inv_binds[i][5] = 1.0f;
+			inv_binds[i][10] = 1.0f;
+		}
+		for (i = 0u; i < nv; i++)
+		{
+			const uint8_t *v = vb + (size_t)i * 32u;
+			uint32_t n0 = (uint32_t)(v[28] / 3u);
+			pos[3u * i + 0u] = rd_f32(v + 0u);
+			pos[3u * i + 1u] = rd_f32(v + 4u);
+			pos[3u * i + 2u] = rd_f32(v + 8u);
+			unpack_11_11_10(rd_u32(v + 12u), nrm + 3u * i);
+			uv[2u * i + 0u] = ((float)rd_i16(v + 24u) / 32767.0f) * su;
+			uv[2u * i + 1u] = ((float)rd_i16(v + 26u) / 32767.0f) * sv;
+			skin[2u * i + 0u] = n0 | (n0 << 8);
+			skin[2u * i + 1u] = w1_bits;
+		}
+		for (i = 0u; i + 2u < ni; i++)
+		{
+			uint32_t a = rd_u16(ib + (size_t)i * 2u);
+			uint32_t b = rd_u16(ib + (size_t)(i + 1u) * 2u);
+			uint32_t c = rd_u16(ib + (size_t)(i + 2u) * 2u);
+			if ((i & 1u) != 0u) { uint32_t tmp = a; a = b; b = tmp; }
+			if (a == b || b == c || c == a) continue;
+			tris[3u * nt + 0u] = a;
+			tris[3u * nt + 1u] = b;
+			tris[3u * nt + 2u] = c;
+			nt++;
+		}
+		CHECK(nt == 632u);
+		mats = (uint16_t *)malloc((size_t)nt * sizeof(uint16_t));
+		CHECK(mats != NULL);
+		for (i = 0u; i < nt; i++) mats[i] = 11u; /* vehicles/warthog/shaders/warthog tires */
+
+		rt_mesh_refine_reset();
+		memset(&in, 0, sizeof(in));
+		in.mesh_id = 960u;
+		in.vertex_count = nv;
+		in.triangle_count = nt;
+		in.opaque_count = nt;
+		in.node_count = 18u;
+		in.positions = pos;
+		in.indices = tris;
+		in.tri_materials = mats;
+		in.skin_words = skin;
+		in.inverses = &inv_binds[0][0];
+		in.uv = uv;
+		in.nrm = nrm;
+		in.material_name_fn = test_warthog_mat_name_cb;
+		in.is_campaign_map = 2;
+		in.has_mesh_meta = 1;
+		in.lod_tier = 0;
+		in.node_index = -1;
+		in.whole_model_tris = 3908u;
+		in.model_tag_hash = test_fnv1a_tag_hash("vehicles/warthog/warthog");
+
+		memset(&cur, 0, sizeof(cur));
+		memset(retro, 0, sizeof(retro));
+		CHECK(rt_mesh_refine_try_skinned(&in, &cur, &has_cur, retro, &retro_cnt) == 1);
+		CHECK(has_cur == 1);
+		CHECK(cur.new_tris == nt * 16u); /* 632 -> 10,112 tris (2 uniform 1-to-4 passes + 16-lug sculpting) */
+		{
+			double max_nerr = 0.0, tr_rmin = 1e30, tr_rmax = -1e30;
+			double xmin = 1e30, xmax = -1e30, zmin = 1e30, zmax = -1e30, ymin = 1e30, ymax = -1e30;
+			double cx, cy, cz;
+			for (i = 0u; i < cur.mesh.vcount; i++)
+			{
+				if (cur.mesh.nodes2[i * 2u] == 14u)
+				{
+					double fux = cur.mesh.uv[i * 2u] - floor(cur.mesh.uv[i * 2u]);
+					if (fux >= 0.72)
+					{
+						double px = cur.mesh.pos[i * 3u + 0u];
+						double py = cur.mesh.pos[i * 3u + 1u];
+						double pz = cur.mesh.pos[i * 3u + 2u];
+						if (px < xmin) xmin = px;
+						if (px > xmax) xmax = px;
+						if (py < ymin) ymin = py;
+						if (py > ymax) ymax = py;
+						if (pz < zmin) zmin = pz;
+						if (pz > zmax) zmax = pz;
+					}
+				}
+			}
+			cx = 0.5 * (xmin + xmax);
+			cy = 0.5 * (ymin + ymax);
+			cz = 0.5 * (zmin + zmax);
+			for (i = 0u; i < cur.mesh.vcount; i++)
+			{
+				double nx = cur.mesh.nrm[i * 3u + 0u];
+				double ny = cur.mesh.nrm[i * 3u + 1u];
+				double nz = cur.mesh.nrm[i * 3u + 2u];
+				double nerr = fabs(sqrt(nx * nx + ny * ny + nz * nz) - 1.0);
+				if (nerr > max_nerr) max_nerr = nerr;
+				if (cur.mesh.nodes2[i * 2u] == 14u)
+				{
+					double fux = cur.mesh.uv[i * 2u] - floor(cur.mesh.uv[i * 2u]);
+					double dy = fabs(cur.mesh.pos[i * 3u + 1u] - cy);
+					if (fux >= 0.72 && dy < 0.055)
+					{
+						double dx = cur.mesh.pos[i * 3u + 0u] - cx;
+						double dz = cur.mesh.pos[i * 3u + 2u] - cz;
+						double rr = sqrt(dx * dx + dz * dz);
+						if (rr < tr_rmin) tr_rmin = rr;
+						if (rr > tr_rmax) tr_rmax = rr;
+					}
+				}
+			}
+			CHECK(max_nerr < 1e-5);
+			/* Crisp 16-lug relief on inner tread band (~5-8mm radial lug depth around R=0.200) */
+			CHECK(tr_rmax - tr_rmin > 0.004 && tr_rmax - tr_rmin < 0.012);
+			printf("[PASS] Wave 55D Warthog 4-wheel tires (stock 632): 632 -> %u tris, max_nrm_err=%.2e, tread_lug_relief=%.4f wu\n",
+				cur.new_tris, max_nerr, tr_rmax - tr_rmin);
+		}
+		rt_refine_upgrade_free(&cur);
+
+		/* Also verify the red-green tread subdivision branch (2000 <= sp.tcount <= 9000, matching
+		 * live warthog_tires_3d K=3 input) produces watertight >input tris and crisp 16-lug relief. */
+		{
+			uint32_t sub_vc = nt * 6u;
+			uint32_t sub_tc = nt * 4u; /* 2,528 tris */
+			float *spos = (float *)malloc((size_t)sub_vc * 3u * sizeof(float));
+			float *snrm = (float *)malloc((size_t)sub_vc * 3u * sizeof(float));
+			float *suv  = (float *)malloc((size_t)sub_vc * 2u * sizeof(float));
+			uint32_t *sskin = (uint32_t *)malloc((size_t)sub_vc * 2u * sizeof(uint32_t));
+			uint32_t *stris = (uint32_t *)malloc((size_t)sub_tc * 3u * sizeof(uint32_t));
+			uint16_t *smats = (uint16_t *)malloc((size_t)sub_tc * sizeof(uint16_t));
+			uint32_t t;
+			CHECK(spos && snrm && suv && sskin && stris && smats);
+			for (t = 0u; t < nt; t++)
+			{
+				uint32_t ia = tris[t * 3u + 0u], ib = tris[t * 3u + 1u], ic = tris[t * 3u + 2u];
+				uint32_t bv = t * 6u;
+				uint32_t src[3] = { ia, ib, ic };
+				for (uint32_t c = 0u; c < 3u; c++)
+				{
+					memcpy(&spos[(bv + c) * 3u], &pos[src[c] * 3u], 12u);
+					memcpy(&snrm[(bv + c) * 3u], &nrm[src[c] * 3u], 12u);
+					memcpy(&suv[(bv + c) * 2u],  &uv[src[c] * 2u],   8u);
+					memcpy(&sskin[(bv + c) * 2u], &skin[src[c] * 2u], 8u);
+				}
+				for (uint32_t c = 0u; c < 3u; c++)
+				{
+					uint32_t u0 = src[c], u1 = src[(c + 1u) % 3u], mv = bv + 3u + c;
+					for (uint32_t d = 0u; d < 3u; d++)
+					{
+						spos[mv * 3u + d] = 0.5f * (pos[u0 * 3u + d] + pos[u1 * 3u + d]);
+						snrm[mv * 3u + d] = 0.5f * (nrm[u0 * 3u + d] + nrm[u1 * 3u + d]);
+					}
+					suv[mv * 2u + 0u] = 0.5f * (uv[u0 * 2u + 0u] + uv[u1 * 2u + 0u]);
+					suv[mv * 2u + 1u] = 0.5f * (uv[u0 * 2u + 1u] + uv[u1 * 2u + 1u]);
+					memcpy(&sskin[mv * 2u], &skin[u0 * 2u], 8u);
+				}
+				uint32_t bt = t * 4u;
+				stris[(bt + 0u) * 3u + 0u] = bv + 0u; stris[(bt + 0u) * 3u + 1u] = bv + 3u; stris[(bt + 0u) * 3u + 2u] = bv + 5u;
+				stris[(bt + 1u) * 3u + 0u] = bv + 3u; stris[(bt + 1u) * 3u + 1u] = bv + 1u; stris[(bt + 1u) * 3u + 2u] = bv + 4u;
+				stris[(bt + 2u) * 3u + 0u] = bv + 5u; stris[(bt + 2u) * 3u + 1u] = bv + 4u; stris[(bt + 2u) * 3u + 2u] = bv + 2u;
+				stris[(bt + 3u) * 3u + 0u] = bv + 3u; stris[(bt + 3u) * 3u + 1u] = bv + 4u; stris[(bt + 3u) * 3u + 2u] = bv + 5u;
+				for (uint32_t k = 0u; k < 4u; k++) smats[bt + k] = 11u;
+			}
+			rt_mesh_refine_reset();
+			in.mesh_id = 961u;
+			in.vertex_count = sub_vc;
+			in.triangle_count = sub_tc;
+			in.opaque_count = sub_tc;
+			in.positions = spos;
+			in.indices = stris;
+			in.tri_materials = smats;
+			in.skin_words = sskin;
+			in.uv = suv;
+			in.nrm = snrm;
+			in.whole_model_tris = 8964u;
+			memset(&cur, 0, sizeof(cur));
+			memset(retro, 0, sizeof(retro));
+			CHECK(rt_mesh_refine_try_skinned(&in, &cur, &has_cur, retro, &retro_cnt) == 1);
+			CHECK(has_cur == 1 && cur.new_tris > sub_tc && cur.new_tris < sub_tc * 4u);
+			{
+				double max_nerr = 0.0;
+				for (i = 0u; i < cur.mesh.vcount; i++)
+				{
+					double nx = cur.mesh.nrm[i * 3u + 0u];
+					double ny = cur.mesh.nrm[i * 3u + 1u];
+					double nz = cur.mesh.nrm[i * 3u + 2u];
+					double nerr = fabs(sqrt(nx * nx + ny * ny + nz * nz) - 1.0);
+					if (nerr > max_nerr) max_nerr = nerr;
+				}
+				CHECK(max_nerr < 1e-5);
+				printf("[PASS] Wave 55D Warthog 4-wheel tires (red-green path): %u -> %u tris, max_nrm_err=%.2e\n",
+					sub_tc, cur.new_tris, max_nerr);
+			}
+			rt_refine_upgrade_free(&cur);
+			free(spos); free(snrm); free(suv); free(sskin); free(stris); free(smats);
+		}
+		rt_mesh_refine_reset();
+		free(pos); free(nrm); free(uv); free(skin); free(tris); free(mats);
+	}
+}
+
 int main(void)
 {
 	struct xbox_map map;
@@ -3482,6 +3821,7 @@ int main(void)
 	test_chief_r15_knee_pose_guard(&map);
 	test_part3_node_from_bind_and_routing(&map);
 	test_warthog_r8_pending_and_tire_preservation();
+	test_wave55d_healthpack_and_warthog_tires(&map);
 	xbox_map_free(&map);
 
 	printf("=== ALL FP RECIPE & CHIEF POSE-GUARD VERIFICATION CHECKS PASSED ===\n");

@@ -6,8 +6,10 @@
 // queued by lt2_visbuf_classify.comp with a precomputed 64-bit pixel mask, isolated from Bucket 6
 // (fast) so plain geometry stays ultra-lean and indoor maps pay minimal VGPR overhead.
 //
-// Compiles pt_eval_surface.glsl with PBR_EVAL_BSP_ONLY + PBR_EVAL_NO_TERRAIN +
-// PBR_EVAL_NO_SCENERY + PBR_EVAL_NO_RELIEF so ONLY arch_pbr.glsl is compiled in.
+// Compiles pt_eval_surface.glsl with PBR_EVAL_NO_TERRAIN + PBR_EVAL_NO_SCENERY +
+// PBR_EVAL_NO_RELIEF + PBR_EVAL_NO_CHIEF so ONLY arch_pbr.glsl is compiled in (covering
+// both BSP PBR_DOMAIN_SENV architecture and PBR_DOMAIN_SOSO / PBR_DOMAIN_SENV_ON_MODEL
+// architectural doors, platforms, bridges, and fixture housings).
 
 #version 460
 #extension GL_EXT_nonuniform_qualifier : require
@@ -17,10 +19,10 @@
 #define HIT_TEXTURES 1024u
 #define MATERIAL_NO_HITS
 #define MATERIAL_PT ((primary_u.counts.z & 1u) != 0u)
-#define PBR_EVAL_BSP_ONLY
 #define PBR_EVAL_NO_TERRAIN
 #define PBR_EVAL_NO_SCENERY
 #define PBR_EVAL_NO_RELIEF
+#define PBR_EVAL_NO_CHIEF
 #define SHADE_BUCKET_INDEX 7u
 #define SHADE_BUCKET_COUNT 8u
 

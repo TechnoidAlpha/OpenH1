@@ -528,3 +528,192 @@ def test_clutter_grass_brdf_slope_and_macro_mat_invariants(tmp_path):
                 ["spirv-val", "--target-env", "vulkan1.3", str(spv_path)],
                 check=True,
             )
+
+
+def test_arch_soso_door_classification_and_specular_aa_invariants(tmp_path):
+    """Verify Wave 55A architectural SOSO/SENV_ON_MODEL door classification (Forerunner, Covenant,
+    UNSC, Flood) with zero false positives on actors/weapons/vehicles/pickups/flora/lights, plus
+    Kaplanyan-Hill specular AA, frequency separation, dual-scale LUT, and SPIR-V validity."""
+    cc = shutil.which("clang") or shutil.which("cc") or shutil.which("gcc")
+    if not cc:
+        pytest.skip("C compiler unavailable")
+
+    vulkan_dir = bake.ROOT.parent.parent / "port" / "linux" / "vulkan"
+    lt_dir = vulkan_dir / "lt"
+    scenery_c = vulkan_dir / "xgpu_vulkan_scenery.c"
+    harness = tmp_path / "test_arch_doors.c"
+    harness.write_text(
+        r"""
+        #include <assert.h>
+        #include <stdint.h>
+        #include "xgpu_vulkan_scenery.h"
+
+        static void assert_arch(const char *name, uint32_t eval_bits, float spec_bright, int has_normal,
+            uint32_t want_faction, uint32_t want_type)
+        {
+            uint32_t prof = 0u;
+            int ok = xgpu_vulkan_scenery_classify_arch_shader(name, eval_bits, spec_bright, has_normal, &prof);
+            assert(ok == 1);
+            assert(((prof >> 5u) & 3u) == want_faction);
+            assert((prof & 0x1Fu) == want_type);
+        }
+
+        static void assert_not_arch(const char *name)
+        {
+            uint32_t prof = 0xFFu;
+            int ok = xgpu_vulkan_scenery_classify_arch_shader(name, 0u, 0.5f, 0, &prof);
+            assert(ok == 0);
+        }
+
+        int main(void)
+        {
+            /* Forerunner SOSO doors, platforms, bridges, and fixture frames (b30, b40, a30, c20) */
+            assert_arch("levels/b40/devices/b40_outerdoor/shaders/b40_doorlock", 0u, 0.60f, 0,
+                XGPU_ARCH_FACTION_FORERUNNER, XGPU_ARCH_TYPE_METAL_PANEL);
+            assert_arch("levels/b30/devices/light fixtures/shaders/light frame", 0u, 0.0f, 0,
+                XGPU_ARCH_FACTION_FORERUNNER, XGPU_ARCH_TYPE_TRIM_STRIP);
+            assert_arch("levels/a30/devices/torpedo_bridge/shaders/metal flat generic bridge", 0u, 0.30f, 0,
+                XGPU_ARCH_FACTION_FORERUNNER, XGPU_ARCH_TYPE_METAL_PANEL);
+            assert_arch("levels/a30/devices/torpedo_bridge/shaders/metal strips narrow bridge", 0u, 0.30f, 0,
+                XGPU_ARCH_FACTION_FORERUNNER, XGPU_ARCH_TYPE_TRIM_STRIP);
+            assert_arch("levels/c20/devices/door_mainshaft/shaders/door_mainshaft", 0u, 1.0f, 0,
+                XGPU_ARCH_FACTION_FORERUNNER, XGPU_ARCH_TYPE_METAL_PANEL);
+            assert_arch("levels/c20/devices/door_large/shaders/metal flat generic-copper door", 0u, 0.0f, 0,
+                XGPU_ARCH_FACTION_FORERUNNER, XGPU_ARCH_TYPE_COPPER_ALLOY);
+            assert_arch("levels/c20/devices/door_large/shaders/metal panels generic door", 0u, 0.0f, 0,
+                XGPU_ARCH_FACTION_FORERUNNER, XGPU_ARCH_TYPE_METAL_PANEL);
+            assert_arch("levels/c20/devices/door_large/shaders/metal strips narrow door", 0u, 0.0f, 0,
+                XGPU_ARCH_FACTION_FORERUNNER, XGPU_ARCH_TYPE_TRIM_STRIP);
+            assert_arch("levels/c20/devices/platform/shaders/c20 platform", 0u, 0.68f, 0,
+                XGPU_ARCH_FACTION_FORERUNNER, XGPU_ARCH_TYPE_METAL_PANEL);
+            assert_arch("levels/c20/devices/platform/shaders/platform generator-copper", 0u, 0.0f, 0,
+                XGPU_ARCH_FACTION_FORERUNNER, XGPU_ARCH_TYPE_COPPER_ALLOY);
+
+            /* Covenant SOSO doors and light fixture housings (a50, d20) */
+            assert_arch("levels/a50/devices/small door/shaders/covenant small door", 0u, 0.67f, 0,
+                XGPU_ARCH_FACTION_COVENANT, XGPU_ARCH_TYPE_METAL_PANEL);
+            assert_arch("levels/a50/devices/mustering_door/shaders/mustering door", 0u, 0.60f, 0,
+                XGPU_ARCH_FACTION_COVENANT, XGPU_ARCH_TYPE_METAL_PANEL);
+            assert_arch("levels/a50/devices/light_ceiling/shaders/light fixture metal", 0u, 0.54f, 0,
+                XGPU_ARCH_FACTION_COVENANT, XGPU_ARCH_TYPE_METAL_PANEL);
+            assert_arch("levels/a50/devices/light_ground/shaders/light fixture ground", 0u, 0.42f, 0,
+                XGPU_ARCH_FACTION_COVENANT, XGPU_ARCH_TYPE_METAL_PANEL);
+
+            /* UNSC SOSO doors and structural rack mounts (a10, d40) */
+            assert_arch("levels/a10/shaders/obj-door small", 0u, 0.39f, 0,
+                XGPU_ARCH_FACTION_UNSC, XGPU_ARCH_TYPE_METAL_PANEL);
+            assert_arch("levels/a10/shaders/obj-door cryo", 0u, 0.39f, 0,
+                XGPU_ARCH_FACTION_UNSC, XGPU_ARCH_TYPE_METAL_PANEL);
+            assert_arch("levels/a10/shaders/obj-tech rack mount", 0u, 0.50f, 0,
+                XGPU_ARCH_FACTION_UNSC, XGPU_ARCH_TYPE_TRIM_STRIP);
+
+            /* Flood architectural door */
+            assert_arch("levels/c10/devices/flood_door/shaders/door", 0u, 0.20f, 0,
+                XGPU_ARCH_FACTION_FLOOD, XGPU_ARCH_TYPE_BIOMASS_FLESH);
+
+            /* Structural MP flag/teleporter bases */
+            assert_arch("scenery/teleporter_base/shaders/teleporter_base", 0u, 0.0f, 0,
+                XGPU_ARCH_FACTION_FORERUNNER, XGPU_ARCH_TYPE_CONCRETE_STONE);
+
+            /* Strict exclusions: glowing lock lights, symbols, sirens, holo, non-arch props,
+             * characters, weapons, vehicles, pickups, flora, rocks, and Covenant R3 scenery */
+            assert_not_arch("levels/b30/devices/doors/door small/shaders/door lock light");
+            assert_not_arch("levels/a50/devices/small door/shaders/floor levels symbols");
+            assert_not_arch("levels/b30/devices/light fixtures/shaders/area lights");
+            assert_not_arch("levels/b30/devices/interior tech objects/holo control/shaders/holo control");
+            assert_not_arch("levels/test/wizard/devices/wiz_alert_light/wizard light siren");
+            assert_not_arch("levels/a10/shaders/obj-chair");
+            assert_not_arch("levels/a10/shaders/obj oxy tank");
+            assert_not_arch("levels/a10/shaders/bulletin board");
+            assert_not_arch("levels/a10/shaders/obj-light lock");
+            assert_not_arch("levels/a10/shaders/obj-shield charge");
+            assert_not_arch("levels/a10/shaders/light-eye test");
+            assert_not_arch("characters/cyborg/shaders/armor");
+            assert_not_arch("weapons/pistol/fp/shaders/silver");
+            assert_not_arch("vehicles/warthog/shaders/warthog hull");
+            assert_not_arch("powerups/healthpack/shaders/healthpack");
+            assert_not_arch("scenery/trees/tree_pine/shaders/pine_trunk");
+            assert_not_arch("scenery/rocks/boulder/shaders/boulder");
+            assert_not_arch("scenery/c_storage/shaders/c_storage");
+            assert_not_arch("levels/b40/scenery/b40_snowbush/shaders/b40_snowbush");
+            assert_not_arch("levels/c10/scenery/c10_lilypad/shaders/c10_lilypad");
+            assert_not_arch("levels/b40/scenery/b40_metal_wide/shaders/b40_metaldamaged");
+            assert_not_arch("levels/b40/scenery/b40_ctorch/shaders/ctorch");
+            return 0;
+        }
+        """,
+        encoding="utf-8",
+    )
+    binary = tmp_path / "test_arch_doors"
+    subprocess.run(
+        [
+            cc,
+            "-std=gnu89",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-DXGPU_SCENERY_STANDALONE",
+            f"-I{vulkan_dir}",
+            str(scenery_c),
+            str(harness),
+            "-lm",
+            "-o",
+            str(binary),
+        ],
+        check=True,
+    )
+    subprocess.run([str(binary)], check=True)
+
+    # Verify Wave 55A signal-processing invariants & zero [[dont_unroll]]
+    arch_pbr = (lt_dir / "arch_pbr.glsl").read_text(encoding="utf-8")
+    bake_arch = (lt_dir / "lt2_surface_bake_arch.comp").read_text(encoding="utf-8")
+    shade_arch = (lt_dir / "lt2_pt_primary_shade_arch.comp").read_text(encoding="utf-8")
+    eval_pbr = (lt_dir / "pt_eval_pbr.glsl").read_text(encoding="utf-8")
+
+    for name, src in [
+        ("arch_pbr.glsl", arch_pbr),
+        ("lt2_surface_bake_arch.comp", bake_arch),
+        ("lt2_pt_primary_shade_arch.comp", shade_arch),
+    ]:
+        assert "dont_unroll" not in src, f"{name} must never use [[dont_unroll]]"
+
+    # Kaplanyan-Hill specular AA over final combined normal + physical world-texel frequency separation
+    assert "var_bump_deriv" in arch_pbr
+    assert "var_bump_mip" in arch_pbr
+    assert "var_bevel" in arch_pbr
+    assert "var_lut" in arch_pbr
+    assert "a2_aa = clamp(r2 * r2 + min(2.0 * var_total, 0.28)" in arch_pbr
+    assert "w_bump_cm" in arch_pbr
+    assert "w_alb_cm" in arch_pbr
+    assert "arch_project_surface(" in arch_pbr
+    assert "PBR_EVAL_BSP_ONLY" not in shade_arch
+    assert "hot.astra_fam == PT_MAT_SCENERY_FAMILY_ARCH" in eval_pbr
+
+    if all(shutil.which(t) for t in ["glslangValidator", "spirv-val"]):
+        pt_dir = vulkan_dir / "pt"
+        for shader_name in [
+            "lt2_surface_bake_arch.comp",
+            "lt2_pt_primary_shade_arch.comp",
+            "lt2_pt_primary_shade_fast.comp",
+            "lt2_visbuf_classify.comp",
+        ]:
+            src_path = lt_dir / shader_name
+            spv_path = tmp_path / (shader_name + ".spv")
+            subprocess.run(
+                [
+                    "glslangValidator",
+                    "-V",
+                    "--target-env",
+                    "vulkan1.2",
+                    f"-I{lt_dir}",
+                    f"-I{pt_dir}",
+                    "-o",
+                    str(spv_path),
+                    str(src_path),
+                ],
+                check=True,
+            )
+            subprocess.run(
+                ["spirv-val", "--target-env", "vulkan1.2", str(spv_path)],
+                check=True,
+            )

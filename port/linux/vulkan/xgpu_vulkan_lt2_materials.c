@@ -1768,9 +1768,12 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 	else
 		surf = PBR_SURF_OPAQUE;
 
-	/* Deterministic Halo Architecture classification (PBR_DOMAIN_SENV only; never overrides
-	 * TERRAIN, CLIFF, WATER, MIRROR, GLASS, EMISSIVE_LAMP, FOLIAGE_THIN, or model shaders). */
-	if (domain == PBR_DOMAIN_SENV && astra_fam == XGPU_SCENERY_FAMILY_NONE &&
+	/* Deterministic Halo Architecture classification (BSP PBR_DOMAIN_SENV plus structural
+	 * architectural doors/platforms/bridges/housings on PBR_DOMAIN_SENV_ON_MODEL and PBR_DOMAIN_SOSO;
+	 * never overrides TERRAIN, CLIFF, WATER, MIRROR, GLASS, EMISSIVE_LAMP, FOLIAGE_THIN, or any
+	 * classified actor/vehicle/weapon/pickup/scenery study). */
+	if ((domain == PBR_DOMAIN_SENV || domain == PBR_DOMAIN_SENV_ON_MODEL || domain == PBR_DOMAIN_SOSO) &&
+		astra_fam == XGPU_SCENERY_FAMILY_NONE &&
 		(surf == PBR_SURF_OPAQUE || surf == PBR_SURF_ALPHA_TEST) &&
 		materials.names[mid] && materials.names[mid][0])
 	{
@@ -1784,7 +1787,7 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 		{
 			astra_fam = XGPU_SCENERY_FAMILY_ARCH & PBR_HDR_ASTRA_FAM_MASK;
 			astra_prof = arch_prof & PBR_HDR_ASTRA_PROF_MASK;
-			flags &= ~PBR_MAT_ALLOW_MICRO_ROCK;
+			flags &= ~(PBR_MAT_ALLOW_MICRO_ROCK | PBR_MAT_HAS_RELIEF);
 		}
 	}
 

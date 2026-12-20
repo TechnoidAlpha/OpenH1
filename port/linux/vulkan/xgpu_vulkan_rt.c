@@ -612,6 +612,14 @@ static void rt_terrain_release_clutter_meshes(void);
 
 /* the lattice let go of (its structure's mesh gone, the map's end): its
 header says none */
+/* Serial of the first frame that latched RT_STORE_HEADER via metadata-only bind
+ * on a fresh map load (0 until latched, cleared on full map unload, preserved across
+ * mid-level BSP switches). Deferring structure glow preload on this single latch frame
+ * guarantees lt2_bake_hold never drops the loading screen on Frame 1 (where pt_wait_lattice
+ * skipped VisBuf/BSP while sky & ocean drew), so Frame 2 finishes VisBuf + DLSS-RR +
+ * terrain subdivision behind the loading screen with zero sky+ocean island pop-in. */
+static uint64_t rt_store_map_first_serial;
+
 void rt_store_forget(void)
 {
 	static const uint32_t none[4] = { 0u, 0u, 0u, 0u };
@@ -619,6 +627,7 @@ void rt_store_forget(void)
 	if (rt.hit_words && rt.hit_buffer.mapped && rt.hit_used >= RT_HIT_DATA)
 		rt_store_header_write(0u, none, 4u);
 	rt.store_mesh = rt.store_texels = rt.store_most = 0;
+	rt_store_map_first_serial = 0;
 	rt.hit_version++;
 	xgpu_vulkan_scenery_reset();
 	xgpu_vulkan_terrain_reset();
@@ -1147,7 +1156,11 @@ uint32_t xgpu_vulkan_rt_store_metadata_only(uint64_t *made)
 		return rt.store_texels;
 	}
 	if (rt.store_mesh)
+	{
+		uint64_t prev_first = rt_store_map_first_serial;
 		rt_store_forget();
+		rt_store_map_first_serial = prev_first;
+	}
 	count = rt.meshes[id]->count;
 	header[0] = 0u;
 	header[1] = id;
@@ -1158,6 +1171,8 @@ uint32_t xgpu_vulkan_rt_store_metadata_only(uint64_t *made)
 	rt.store_texels = 1u;
 	rt.store_most = 1u;
 	rt.store_by_lightmap = 1;
+	if (!rt_store_map_first_serial)
+		rt_store_map_first_serial = xgpu_vulkan_serial();
 	rt.hit_version++;
 	*made = ++rt_store_making;
 	return rt.store_texels;
@@ -1412,6 +1427,8 @@ material (their bits), its radiance the intensity (0 a glow's) and word 15
 its radiosity power (0 a glow's). The count of them all, as above */
 int xgpu_vulkan_rt_store_glows(float (*out)[16], int most)
 {
+	if (rt_store_map_first_serial && rt_store_map_first_serial == xgpu_vulkan_serial())
+		return 0;
 	return rt_store_self_lit(out, most, 1);
 }
 
@@ -1482,6 +1499,8 @@ int xgpu_vulkan_rt_store_still_glows(float (*out)[16], uint32_t (*jobs)[4], int 
 	int found = 0;
 
 	if (!rt.ready || !rt.hit_words)
+		return 0;
+	if (rt_store_map_first_serial && rt_store_map_first_serial == xgpu_vulkan_serial())
 		return 0;
 	for (index = 0; index < rt.given_count; index++)
 	{

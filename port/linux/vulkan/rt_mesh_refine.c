@@ -10499,6 +10499,759 @@ done:
 	return ok;
 }
 
+/* ---------- Dedicated Pickups R3 host adapter (scenery_pickups.c) ---------- */
+
+#define SCENERY_PICKUPS_STANDALONE
+#define real                      pk_real
+#define real_point2d              pk_real_point2d
+#define real_point3d              pk_real_point3d
+#define real_vector3d             pk_real_vector3d
+#define model_vertex_uncompressed pk_model_vertex_uncompressed
+#define scenery_pickups_enabled     rtm_pickups_r3_enabled
+#define scenery_pickups_is_model    rtm_pickups_is_model
+#define scenery_pickups_part_kind   rtm_pickups_part_kind
+#define scenery_pickups_part_name   rtm_pickups_part_name
+#define scenery_pickups_refine_mesh rtm_pickups_refine_mesh
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#endif
+#include "../game/scenery_pickups.c"
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+#undef scenery_pickups_refine_mesh
+#undef scenery_pickups_part_name
+#undef scenery_pickups_part_kind
+#undef scenery_pickups_is_model
+#undef scenery_pickups_enabled
+#undef model_vertex_uncompressed
+#undef real_vector3d
+#undef real_point3d
+#undef real_point2d
+#undef real
+#undef SCENERY_PICKUPS_STANDALONE
+
+/* Dedicated host Pickups R3 refinement routing into scenery_pickups.c:
+ * - Health Pack R3 (powerups/healthpack/shaders/healthpack): watertight sculpted
+ *   octagonal case (~15.1k tris Near / ~7.3k Mid / ~3.7k Crowd) with beveled lid
+ *   shoulders, twin finger relief cups, recessed trough + raised 3D resin medical
+ *   cross, elastomer latch channel, S-curved rubber gasket seam, triple end-face
+ *   grip ribs, and closed octagonal bottom tray.
+ * - Active Camouflage & Overshield: subdivided spherical emissive core, double-walled
+ *   beveled glass prism/cube, and eased metallic corner frame. */
+static int rtm_pickups_refine_subpart(
+	struct rtm_subpart_d *sp,
+	const char *sname,
+	const struct rt_refine_skinned_input *in,
+	int tier,
+	int *out_part_kind)
+{
+	int pkind;
+	int lod_slot;
+	int use_nfb = 0;
+	double node_from_bind_d[3][4];
+	double bind_from_node_d[3][4];
+	struct pk_model_vertex_uncompressed *in_v = NULL;
+	unsigned short *in_t = NULL;
+	struct pk_model_vertex_uncompressed *out_v = NULL;
+	unsigned short *out_t = NULL;
+	long out_vc = 0, out_tc = 0;
+	struct rtm_subpart_d dst = { 0 };
+	const char *model_hint = "";
+	int ok = 0;
+
+	if (out_part_kind) *out_part_kind = SCENERY_PICKUP_PART_NONE;
+	if (!sp || !sname || !in || !rtm_pickups_r3_enabled())
+		return 0;
+	if (sp->vcount < 3u || sp->tcount < 1u || (long)sp->vcount >= PK_MAX_VERTS)
+		return 0;
+
+	if (in->has_mesh_meta && in->model_tag_hash != 0u)
+	{
+		if (in->model_tag_hash == rt_mesh_refine_tag_hash("powerups/over shield/over shield"))
+			model_hint = "powerups/over shield/over shield";
+		else if (in->model_tag_hash == rt_mesh_refine_tag_hash("powerups/active camoflage/active camoflage"))
+			model_hint = "powerups/active camoflage/active camoflage";
+		else if (in->model_tag_hash == rt_mesh_refine_tag_hash("powerups/healthpack/healthpack"))
+			model_hint = "powerups/healthpack/healthpack";
+	}
+
+	pkind = rtm_pickups_part_kind(model_hint, sname);
+	if (pkind == SCENERY_PICKUP_PART_NONE)
+		return 0;
+
+	if (in->has_node_from_bind)
+	{
+		const char *inv_reason = NULL;
+		if (rtm_invert_rigid_3x4(in->node_from_bind, bind_from_node_d, &inv_reason))
+		{
+			for (int r = 0; r < 3; r++)
+				for (int c = 0; c < 4; c++)
+					node_from_bind_d[r][c] = (double)in->node_from_bind[r * 4 + c];
+			use_nfb = 1;
+		}
+	}
+
+	lod_slot = (tier <= 0) ? 4 : ((tier == 1) ? 3 : 2);
+
+	in_v = (struct pk_model_vertex_uncompressed *)calloc((size_t)sp->vcount, sizeof(*in_v));
+	in_t = (unsigned short *)malloc((size_t)sp->tcount * 3u * sizeof(*in_t));
+	if (!in_v || !in_t)
+		goto done;
+
+	for (uint32_t i = 0u; i < sp->vcount; i++)
+	{
+		const struct rt_refine_vert_d *sv = &sp->verts[i];
+		struct rt_refine_vert_d bv = *sv;
+		if (use_nfb)
+		{
+			rtm_xform_mat3x4_d(bind_from_node_d, sv->p, 1, bv.p);
+			rtm_xform_normal_invT_d(node_from_bind_d, sv->n, bv.n);
+			rtm_xform_mat3x4_d(bind_from_node_d, sv->t, 0, bv.t);
+			rtm_xform_mat3x4_d(bind_from_node_d, sv->b, 0, bv.b);
+			rtm_vert_reorth_tbn(&bv, bv.n);
+		}
+		in_v[i].position.x = (pk_real)bv.p[0]; in_v[i].position.y = (pk_real)bv.p[1]; in_v[i].position.z = (pk_real)bv.p[2];
+		in_v[i].normal.i   = (pk_real)bv.n[0]; in_v[i].normal.j   = (pk_real)bv.n[1]; in_v[i].normal.k   = (pk_real)bv.n[2];
+		in_v[i].tangent.i  = (pk_real)bv.t[0]; in_v[i].tangent.j  = (pk_real)bv.t[1]; in_v[i].tangent.k  = (pk_real)bv.t[2];
+		in_v[i].binormal.i = (pk_real)bv.b[0]; in_v[i].binormal.j = (pk_real)bv.b[1]; in_v[i].binormal.k = (pk_real)bv.b[2];
+		in_v[i].texcoord.x = (pk_real)sv->uv[0];
+		in_v[i].texcoord.y = (pk_real)sv->uv[1];
+		in_v[i].nodes[0] = sv->n0;
+		in_v[i].nodes[1] = (sv->n1 >= 0) ? sv->n1 : sv->n0;
+		in_v[i].node_weights[0] = (pk_real)sv->w0;
+		in_v[i].node_weights[1] = (sv->n1 >= 0) ? (pk_real)sv->w1 : 0.0f;
+	}
+	for (uint32_t i = 0u; i < sp->tcount * 3u; i++)
+	{
+		if (sp->tris[i] >= sp->vcount)
+			goto done;
+		in_t[i] = (unsigned short)sp->tris[i];
+	}
+
+	/* Host UVs are already scaled (scenery_pickups.glsl expects uv * 256.0). */
+	if (!rtm_pickups_refine_mesh(in_v, (long)sp->vcount, in_t, (long)sp->tcount,
+	                             1.0f, 1.0f, pkind, lod_slot,
+	                             &out_v, &out_vc, &out_t, &out_tc))
+		goto done;
+	if (out_vc < 3 || out_tc < 1 || !rtm_subpart_reserve(&dst, (uint32_t)out_vc, (uint32_t)out_tc))
+		goto done;
+
+	dst.vcount = (uint32_t)out_vc;
+	dst.tcount = (uint32_t)out_tc;
+	dst.mat_id = sp->mat_id;
+	dst.is_opaque = sp->is_opaque;
+	dst.max_nodes = sp->max_nodes;
+	memset(dst.verts, 0, (size_t)out_vc * sizeof(*dst.verts));
+
+	for (long i = 0; i < out_vc; i++)
+	{
+		struct rt_refine_vert_d *dv = &dst.verts[i];
+		double bp[3] = { out_v[i].position.x, out_v[i].position.y, out_v[i].position.z };
+		double bn[3] = { out_v[i].normal.i,   out_v[i].normal.j,   out_v[i].normal.k };
+		double bt[3] = { out_v[i].tangent.i,  out_v[i].tangent.j,  out_v[i].tangent.k };
+		double bb[3] = { out_v[i].binormal.i, out_v[i].binormal.j, out_v[i].binormal.k };
+		if (use_nfb)
+		{
+			rtm_xform_mat3x4_d(node_from_bind_d, bp, 1, dv->p);
+			rtm_xform_normal_invT_d(bind_from_node_d, bn, dv->n);
+			rtm_xform_mat3x4_d(node_from_bind_d, bt, 0, dv->t);
+			rtm_xform_mat3x4_d(node_from_bind_d, bb, 0, dv->b);
+		}
+		else
+		{
+			memcpy(dv->p, bp, sizeof(bp));
+			memcpy(dv->n, bn, sizeof(bn));
+			memcpy(dv->t, bt, sizeof(bt));
+			memcpy(dv->b, bb, sizeof(bb));
+		}
+		dv->uv[0] = (double)out_v[i].texcoord.x;
+		dv->uv[1] = (double)out_v[i].texcoord.y;
+		dv->n0 = out_v[i].nodes[0];
+		if (out_v[i].node_weights[1] > 1.0e-6f && out_v[i].nodes[1] != out_v[i].nodes[0])
+		{
+			dv->n1 = out_v[i].nodes[1];
+			dv->w0 = (double)out_v[i].node_weights[0];
+			dv->w1 = (double)out_v[i].node_weights[1];
+		}
+		else
+		{
+			dv->n1 = -1;
+			dv->w0 = 1.0;
+			dv->w1 = 0.0;
+		}
+		rtm_vert_reorth_tbn(dv, dv->n);
+	}
+	for (long i = 0; i < out_tc * 3; i++)
+		dst.tris[i] = (uint32_t)out_t[i];
+
+	rtm_subpart_free(sp);
+	*sp = dst;
+	if (out_part_kind) *out_part_kind = pkind;
+	ok = 1;
+
+done:
+	if (!ok) rtm_subpart_free(&dst);
+	free(in_v);
+	free(in_t);
+	free(out_v);
+	free(out_t);
+	return ok;
+}
+
+/* ---------- Warthog Tire 3D Tread & Sidewall Host Refinement (Wave 55D) ---------- */
+
+struct rtm_wh_wheel_info
+{
+	int16_t bone;
+	int     valid;
+	int     ax_idx;
+	int     u_idx;
+	int     v_idx;
+	double  center[3];
+	double  r_outer;
+	double  half_w_tread;
+	double  half_w_full;
+};
+
+static inline double rtm_wh_smoothstep(double e0, double e1, double x)
+{
+	if (fabs(e1 - e0) < 1e-12) return (x >= e1) ? 1.0 : 0.0;
+	return rtm_smooth((x - e0) / (e1 - e0));
+}
+
+/* Crisp flat-topped 16-pair off-road chevron + staggered shoulder block lug height in [0, 1].
+ * Aligned bit-for-bit in phase with vehicle_warthog.glsl (16 lug pairs, theta_tread = uv.y * PI
+ * == -atan2(dz, dx) + PI/2; integer shift +4 drops out of fract). */
+static double rtm_wh_tread_lug_height(double theta_tread, double axial_norm)
+{
+	double abs_a = fabs(axial_norm);
+	double stagger = (axial_norm >= 0.0) ? 0.5 : 0.0;
+	double base_ang = theta_tread * (16.0 / (2.0 * RT_REFINE_PI));
+
+	/* Inner chevron lug blocks: flat plateau across [0, 0.23], steep 45-deg bevel across [0.23, 0.30] */
+	double p_in = base_ang + 0.36 * abs_a + stagger;
+	double f_in = p_in - floor(p_in);
+	double lug_in = 1.0 - rtm_wh_smoothstep(0.22, 0.30, fabs(f_in - 0.5));
+	double inner_band = rtm_wh_smoothstep(0.08, 0.16, abs_a) * (1.0 - rtm_wh_smoothstep(0.50, 0.58, abs_a));
+
+	/* Aggressive staggered outer shoulder blocks */
+	double p_sh = base_ang + 0.14 * abs_a + stagger + 0.25;
+	double f_sh = p_sh - floor(p_sh);
+	double lug_sh = 1.0 - rtm_wh_smoothstep(0.23, 0.31, fabs(f_sh - 0.5));
+	double shoulder_band = rtm_wh_smoothstep(0.54, 0.63, abs_a) * (1.0 - rtm_wh_smoothstep(0.92, 1.01, abs_a));
+
+	double h = lug_in * inner_band + lug_sh * shoulder_band;
+	return rtm_clamp(h, 0.0, 1.0);
+}
+
+static int rtm_wh_detect_wheels(
+	const struct rtm_subpart_d *sp,
+	struct rtm_wh_wheel_info wheels[16],
+	int *out_count)
+{
+	int nw = 0;
+	*out_count = 0;
+	if (!sp || sp->vcount < 40u || sp->tcount < 40u)
+		return 0;
+
+	/* Collect distinct dominant bones (up to 16) */
+	for (uint32_t i = 0u; i < sp->vcount; i++)
+	{
+		int16_t b = sp->verts[i].n0;
+		int found = 0;
+		for (int k = 0; k < nw; k++)
+			if (wheels[k].bone == b) { found = 1; break; }
+		if (!found && nw < 16)
+		{
+			memset(&wheels[nw], 0, sizeof(wheels[nw]));
+			wheels[nw].bone = b;
+			nw++;
+		}
+	}
+
+	int valid_wheels = 0;
+	for (int k = 0; k < nw; k++)
+	{
+		struct rtm_wh_wheel_info *w = &wheels[k];
+		double amin[3] = { 1e30, 1e30, 1e30 }, amax[3] = { -1e30, -1e30, -1e30 };
+		double tmin[3] = { 1e30, 1e30, 1e30 }, tmax[3] = { -1e30, -1e30, -1e30 };
+		uint32_t vcnt = 0u, tcnt = 0u;
+		for (uint32_t i = 0u; i < sp->vcount; i++)
+		{
+			if (sp->verts[i].n0 != w->bone) continue;
+			vcnt++;
+			double fux = sp->verts[i].uv[0] - floor(sp->verts[i].uv[0]);
+			int is_tr = (fux >= 0.72);
+			for (int d = 0; d < 3; d++)
+			{
+				double v = sp->verts[i].p[d];
+				if (v < amin[d]) amin[d] = v;
+				if (v > amax[d]) amax[d] = v;
+				if (is_tr)
+				{
+					if (v < tmin[d]) tmin[d] = v;
+					if (v > tmax[d]) tmax[d] = v;
+				}
+			}
+			if (is_tr) tcnt++;
+		}
+		if (vcnt < 40u) continue;
+		double span[3] = { amax[0] - amin[0], amax[1] - amin[1], amax[2] - amin[2] };
+		int ax = 0;
+		if (span[1] < span[ax]) ax = 1;
+		if (span[2] < span[ax]) ax = 2;
+		int u_idx = (ax == 0) ? 1 : 0;
+		int v_idx = (ax == 2) ? 1 : 2;
+		double su = span[u_idx], sv = span[v_idx], sa = span[ax];
+		double smax = (su > sv) ? su : sv;
+		double smin = (su < sv) ? su : sv;
+		/* Strict cylindrical wheel validation: circular cross-section & realistic tire proportions */
+		if (su < 0.20 || su > 0.90 || sv < 0.20 || sv > 0.90 || sa < 0.08 || sa > 0.50)
+			continue;
+		if (fabs(su - sv) > 0.14 * smax || smin < sa * 1.25)
+			continue;
+
+		w->ax_idx = ax;
+		w->u_idx = u_idx;
+		w->v_idx = v_idx;
+		if (tcnt >= 24u)
+		{
+			/* Bounding-box midpoint of outer tread ring recovers exact rotational axis to <0.5 mm */
+			for (int d = 0; d < 3; d++)
+				w->center[d] = 0.5 * (tmin[d] + tmax[d]);
+			w->half_w_tread = 0.5 * (tmax[ax] - tmin[ax]);
+		}
+		else
+		{
+			for (int d = 0; d < 3; d++)
+				w->center[d] = 0.5 * (amin[d] + amax[d]);
+			w->half_w_tread = 0.40 * sa;
+		}
+		w->half_w_full = 0.5 * sa;
+		if (w->half_w_tread < 0.03) w->half_w_tread = 0.40 * sa;
+
+		/* Compute clean carcass outer radius as mean radius of tread vertices (cancels lug oscillation) */
+		double r_sum = 0.0;
+		uint32_t r_cnt = 0u;
+		for (uint32_t i = 0u; i < sp->vcount; i++)
+		{
+			if (sp->verts[i].n0 != w->bone) continue;
+			double fux = sp->verts[i].uv[0] - floor(sp->verts[i].uv[0]);
+			double du = sp->verts[i].p[u_idx] - w->center[u_idx];
+			double dv = sp->verts[i].p[v_idx] - w->center[v_idx];
+			double r = sqrt(du * du + dv * dv);
+			if (tcnt >= 24u ? (fux >= 0.72) : (r > 0.42 * smin))
+			{
+				r_sum += r;
+				r_cnt++;
+			}
+		}
+		w->r_outer = (r_cnt > 0u) ? (r_sum / (double)r_cnt) : (0.5 * smax);
+		if (w->r_outer < 0.10 || w->r_outer > 0.45)
+			continue;
+		w->valid = 1;
+		valid_wheels++;
+	}
+
+	*out_count = nw;
+	return valid_wheels;
+}
+
+static inline struct rt_refine_vert_d rtm_wh_lerp_vert(
+	const struct rt_refine_vert_d *a,
+	const struct rt_refine_vert_d *b)
+{
+	struct rt_refine_vert_d m;
+	memset(&m, 0, sizeof(m));
+	for (int d = 0; d < 3; d++)
+	{
+		m.p[d] = 0.5 * (a->p[d] + b->p[d]);
+		m.n[d] = 0.5 * (a->n[d] + b->n[d]);
+		m.t[d] = 0.5 * (a->t[d] + b->t[d]);
+		m.b[d] = 0.5 * (a->b[d] + b->b[d]);
+	}
+	m.uv[0] = 0.5 * (a->uv[0] + b->uv[0]);
+	m.uv[1] = 0.5 * (a->uv[1] + b->uv[1]);
+	m.n0 = a->n0;
+	m.n1 = a->n1;
+	m.w0 = a->w0;
+	m.w1 = a->w1;
+	return m;
+}
+
+/* Watertight red-green 1-to-4 subdivision on tread/outer-shoulder edges (zero T-junctions).
+ * Splits every edge whose both endpoints are flagged in v_flag (or all edges if uniform != 0).
+ * Seam-adjacent sidewall triangles with 1 or 2 split edges get exact 1-to-2 / 1-to-3 green splits. */
+static int rtm_wh_subdivide_red_green(
+	struct rtm_subpart_d *sp,
+	const uint8_t *v_flag,
+	int uniform)
+{
+	uint32_t vc = sp->vcount, tc = sp->tcount;
+	uint32_t max_new_v = vc + tc * 3u;
+	uint32_t max_new_t = tc * 4u;
+	struct rtm_subpart_d dst;
+	memset(&dst, 0, sizeof(dst));
+	dst.mat_id = sp->mat_id;
+	dst.is_opaque = sp->is_opaque;
+	dst.max_nodes = sp->max_nodes;
+	if (!rtm_subpart_reserve(&dst, max_new_v, max_new_t))
+		return 0;
+
+	/* Copy existing vertices verbatim so shared indices remain exact */
+	memcpy(dst.verts, sp->verts, (size_t)vc * sizeof(*dst.verts));
+	dst.vcount = vc;
+
+	/* Hash table mapping ordered (va, vb) vertex-index pairs -> midpoint vertex index.
+	 * Keying on raw vertex indices preserves UV seams cleanly while sharing midpoints within charts;
+	 * welded displacement afterwards keeps UV seam copies bit-identical in 3D space. */
+	uint64_t cap = 64u;
+	while (cap < (uint64_t)tc * 8u) cap <<= 1;
+	uint64_t mask = cap - 1u;
+	uint64_t *keys = (uint64_t *)malloc((size_t)cap * sizeof(uint64_t));
+	uint32_t *vals = (uint32_t *)malloc((size_t)cap * sizeof(uint32_t));
+	if (!keys || !vals)
+	{
+		free(keys); free(vals); rtm_subpart_free(&dst);
+		return 0;
+	}
+	memset(keys, 0xFF, (size_t)cap * sizeof(uint64_t));
+
+	for (uint32_t t = 0u; t < tc; t++)
+	{
+		uint32_t vi[3] = { sp->tris[t * 3u + 0u], sp->tris[t * 3u + 1u], sp->tris[t * 3u + 2u] };
+		uint32_t mid[3] = { UINT32_MAX, UINT32_MAX, UINT32_MAX };
+		int split_cnt = 0;
+		for (int e = 0; e < 3; e++)
+		{
+			uint32_t a = vi[e], b = vi[(e + 1) % 3];
+			int do_split = uniform ? 1 : (v_flag[a] && v_flag[b]);
+			if (!do_split) continue;
+			uint32_t lo = (a < b) ? a : b;
+			uint32_t hi = (a < b) ? b : a;
+			uint64_t key = ((uint64_t)lo << 32) | (uint64_t)hi;
+			uint64_t h = (key * 0x9E3779B97F4A7C15ull) >> 32;
+			uint64_t slot = h & mask;
+			while (keys[slot] != UINT64_MAX && keys[slot] != key)
+				slot = (slot + 1u) & mask;
+			if (keys[slot] == UINT64_MAX)
+			{
+				uint32_t nv = dst.vcount++;
+				dst.verts[nv] = rtm_wh_lerp_vert(&sp->verts[a], &sp->verts[b]);
+				keys[slot] = key;
+				vals[slot] = nv;
+			}
+			mid[e] = vals[slot];
+			split_cnt++;
+		}
+
+		if (split_cnt == 0)
+		{
+			uint32_t dt = dst.tcount++;
+			dst.tris[dt * 3u + 0u] = vi[0];
+			dst.tris[dt * 3u + 1u] = vi[1];
+			dst.tris[dt * 3u + 2u] = vi[2];
+		}
+		else if (split_cnt == 3)
+		{
+			uint32_t m01 = mid[0], m12 = mid[1], m20 = mid[2];
+			uint32_t dt = dst.tcount;
+			dst.tris[(dt + 0u) * 3u + 0u] = vi[0]; dst.tris[(dt + 0u) * 3u + 1u] = m01;  dst.tris[(dt + 0u) * 3u + 2u] = m20;
+			dst.tris[(dt + 1u) * 3u + 0u] = m01;   dst.tris[(dt + 1u) * 3u + 1u] = vi[1]; dst.tris[(dt + 1u) * 3u + 2u] = m12;
+			dst.tris[(dt + 2u) * 3u + 0u] = m20;   dst.tris[(dt + 2u) * 3u + 1u] = m12;  dst.tris[(dt + 2u) * 3u + 2u] = vi[2];
+			dst.tris[(dt + 3u) * 3u + 0u] = m01;   dst.tris[(dt + 3u) * 3u + 1u] = m12;  dst.tris[(dt + 3u) * 3u + 2u] = m20;
+			dst.tcount += 4u;
+		}
+		else if (split_cnt == 1)
+		{
+			int se = (mid[0] != UINT32_MAX) ? 0 : ((mid[1] != UINT32_MAX) ? 1 : 2);
+			uint32_t va = vi[se], vb = vi[(se + 1) % 3], vc_v = vi[(se + 2) % 3];
+			uint32_t m = mid[se];
+			uint32_t dt = dst.tcount;
+			dst.tris[(dt + 0u) * 3u + 0u] = va; dst.tris[(dt + 0u) * 3u + 1u] = m;  dst.tris[(dt + 0u) * 3u + 2u] = vc_v;
+			dst.tris[(dt + 1u) * 3u + 0u] = m;  dst.tris[(dt + 1u) * 3u + 1u] = vb; dst.tris[(dt + 1u) * 3u + 2u] = vc_v;
+			dst.tcount += 2u;
+		}
+		else /* split_cnt == 2 */
+		{
+			int ue = (mid[0] == UINT32_MAX) ? 0 : ((mid[1] == UINT32_MAX) ? 1 : 2);
+			/* Unsplit edge is (vi[ue], vi[(ue+1)%3]); apex opposite it is vi[(ue+2)%3] */
+			uint32_t va = vi[ue], vb = vi[(ue + 1) % 3], vc_v = vi[(ue + 2) % 3];
+			uint32_t mbc = mid[(ue + 1) % 3];
+			uint32_t mca = mid[(ue + 2) % 3];
+			uint32_t dt = dst.tcount;
+			dst.tris[(dt + 0u) * 3u + 0u] = vc_v; dst.tris[(dt + 0u) * 3u + 1u] = mca; dst.tris[(dt + 0u) * 3u + 2u] = mbc;
+			dst.tris[(dt + 1u) * 3u + 0u] = mca;  dst.tris[(dt + 1u) * 3u + 1u] = va;  dst.tris[(dt + 1u) * 3u + 2u] = mbc;
+			dst.tris[(dt + 2u) * 3u + 0u] = va;   dst.tris[(dt + 2u) * 3u + 1u] = vb;  dst.tris[(dt + 2u) * 3u + 2u] = mbc;
+			dst.tcount += 3u;
+		}
+	}
+
+	free(keys);
+	free(vals);
+	rtm_subpart_free(sp);
+	*sp = dst;
+	return 1;
+}
+
+/* Host-side Warthog tire refinement: eliminates Nyquist aliasing (26 lugs on 48x3 grid) and
+ * muddy-texture displacement blobs by re-projecting onto an exact circular carcass with
+ * watertight red-green 96x6 tread subdivision (Near), crisp flat-topped 16-pair chevron +
+ * staggered shoulder lugs aligned with vehicle_warthog.glsl, taut sidewall with 16 aligned
+ * shoulder buttresses, and 36-degree crease normals. Non-wheel meshes pass through untouched. */
+static int rtm_warthog_refine_tires(struct rtm_subpart_d *sp, int tier)
+{
+	struct rtm_wh_wheel_info wheels[16];
+	int nw = 0;
+	if (rtm_wh_detect_wheels(sp, wheels, &nw) <= 0)
+		return 1;
+
+	/* 1. Ensure tread resolution is well above Nyquist for 16 lug pairs + center channel (Near) */
+	if (tier <= 0)
+	{
+		if (sp->tcount < 2000u)
+		{
+			/* Raw stock 632-tri wheels: 2 uniform 1-to-4 passes (632 -> 2528 -> 10112) */
+			if (!rtm_wh_subdivide_red_green(sp, NULL, 1) ||
+			    !rtm_wh_subdivide_red_green(sp, NULL, 1))
+				return 0;
+		}
+		else if (sp->tcount <= 9000u)
+		{
+			/* warthog_tires_3d K=3 wheels (5688 tris, 48x3 tread): 1 watertight red-green pass
+			 * on the tread & outer shoulder ring -> 96x6 tread grid (exact 6:1 ratio for 16 lugs).
+			 * Propagate flags via welded vertex ID so UV seam copies ALWAYS make identical edge-split
+			 * decisions (zero T-junctions guaranteed by construction). */
+			uint32_t *pre_vw = (uint32_t *)malloc((size_t)sp->vcount * sizeof(uint32_t));
+			double *pre_wpos = (double *)malloc((size_t)sp->vcount * 3u * sizeof(double));
+			int16_t *pre_wbone = (int16_t *)malloc((size_t)sp->vcount * sizeof(int16_t));
+			if (!pre_vw || !pre_wpos || !pre_wbone)
+			{
+				free(pre_vw); free(pre_wpos); free(pre_wbone);
+				return 0;
+			}
+			int64_t pre_nw = rtm_weld_pos_bone(sp->verts, sp->vcount, 1.0e-4, 1, pre_vw, pre_wpos, pre_wbone);
+			uint8_t *w_flag = (pre_nw > 0) ? (uint8_t *)calloc((size_t)pre_nw, 1u) : NULL;
+			uint8_t *v_flag = (uint8_t *)calloc((size_t)sp->vcount, 1u);
+			if (!w_flag || !v_flag)
+			{
+				free(pre_vw); free(pre_wpos); free(pre_wbone); free(w_flag); free(v_flag);
+				return 0;
+			}
+			for (uint32_t i = 0u; i < sp->vcount; i++)
+			{
+				const struct rtm_wh_wheel_info *w = NULL;
+				for (int k = 0; k < nw; k++)
+					if (wheels[k].bone == sp->verts[i].n0 && wheels[k].valid) { w = &wheels[k]; break; }
+				if (!w) continue;
+				double fux = sp->verts[i].uv[0] - floor(sp->verts[i].uv[0]);
+				double du = sp->verts[i].p[w->u_idx] - w->center[w->u_idx];
+				double dv = sp->verts[i].p[w->v_idx] - w->center[w->v_idx];
+				double r_norm = sqrt(du * du + dv * dv) / w->r_outer;
+				if (fux >= 0.72 || r_norm > 0.84)
+					w_flag[pre_vw[i]] = 1u;
+			}
+			for (uint32_t i = 0u; i < sp->vcount; i++)
+				v_flag[i] = w_flag[pre_vw[i]];
+			free(pre_vw); free(pre_wpos); free(pre_wbone); free(w_flag);
+			int ok_sub = rtm_wh_subdivide_red_green(sp, v_flag, 0);
+			free(v_flag);
+			if (!ok_sub) return 0;
+		}
+	}
+
+	/* 2. Weld by (position, bone) so UV seams move bit-identically */
+	uint32_t vc = sp->vcount, tc = sp->tcount;
+	uint32_t *vw = (uint32_t *)malloc((size_t)vc * sizeof(uint32_t));
+	double *wpos = (double *)malloc((size_t)vc * 3u * sizeof(double));
+	int16_t *wbone = (int16_t *)malloc((size_t)vc * sizeof(int16_t));
+	if (!vw || !wpos || !wbone) { free(vw); free(wpos); free(wbone); return 0; }
+	int64_t nweld = rtm_weld_pos_bone(sp->verts, vc, 1.0e-4, 1, vw, wpos, wbone);
+	if (nweld <= 0) { free(vw); free(wpos); free(wbone); return 0; }
+
+	/* Determine whether each welded vertex belongs to the tread UV strip */
+	uint8_t *w_is_tread = (uint8_t *)calloc((size_t)nweld, 1u);
+	if (!w_is_tread) { free(vw); free(wpos); free(wbone); return 0; }
+	for (uint32_t i = 0u; i < vc; i++)
+	{
+		double fux = sp->verts[i].uv[0] - floor(sp->verts[i].uv[0]);
+		if (fux >= 0.72)
+			w_is_tread[vw[i]] = 1u;
+	}
+
+	/* 3. Clean cylindrical re-projection + crisp flat-topped 16-lug chevron tread + taut sidewall */
+	for (int64_t wi = 0; wi < nweld; wi++)
+	{
+		const struct rtm_wh_wheel_info *w = NULL;
+		for (int k = 0; k < nw; k++)
+			if (wheels[k].bone == wbone[wi] && wheels[k].valid) { w = &wheels[k]; break; }
+		if (!w) continue;
+
+		double *p = &wpos[wi * 3];
+		double du = p[w->u_idx] - w->center[w->u_idx];
+		double dv = p[w->v_idx] - w->center[w->v_idx];
+		double da = p[w->ax_idx] - w->center[w->ax_idx];
+		double r = sqrt(du * du + dv * dv);
+		double r_norm = r / w->r_outer;
+		double a_norm_full = rtm_clamp(da / w->half_w_full, -1.0, 1.0);
+		double a_norm_tr = rtm_clamp(da / w->half_w_tread, -1.0, 1.0);
+		double s_axial = fabs(a_norm_full);
+		double sign_a = (da >= 0.0) ? 1.0 : -1.0;
+
+		if (r <= 1e-6) continue;
+		double ux = du / r, vx = dv / r;
+		/* theta_tread = -atan2(dv, du) + PI/2 aligns 1-to-1 with vehicle_warthog.glsl (uv.y * PI) */
+		double theta_tread = -atan2(dv, du) + 0.5 * RT_REFINE_PI;
+
+		double r_final = r;
+		double a_final = da;
+
+		/* A. True circular carcass + crisp 16-pair flat-topped chevron & shoulder block lugs */
+		if (r_norm > 0.78 || w_is_tread[wi])
+		{
+			double s_crown = rtm_wh_smoothstep(0.72, 1.0, fabs(a_norm_tr));
+			double r_carcass = w->r_outer * (1.0 - 0.042 * s_crown * s_crown);
+			double w_round = w_is_tread[wi] ? 1.0 : rtm_wh_smoothstep(0.78, 0.94, r_norm);
+			double r_new = r + (r_carcass - r) * w_round;
+
+			double tread_mask = w_is_tread[wi] ? 1.0 : rtm_wh_smoothstep(0.84, 0.94, r_norm);
+			double sh_taper = 1.0 - 0.35 * rtm_wh_smoothstep(0.90, 1.02, fabs(a_norm_tr));
+			double h_lug = rtm_wh_tread_lug_height(theta_tread, a_norm_tr);
+			double dr_lug = (tier <= 1 ? 0.032 : 0.018) * w->r_outer * (h_lug - 0.30) * tread_mask * sh_taper;
+			r_final = r_new + dr_lug;
+		}
+
+		/* B. Taut pneumatic sidewall + 16 crisp radial shoulder buttresses + rim-protector bead lip
+		 *    (C1-continuous fade to 0 at both r_norm=0.56 rim join and r_norm=0.90 tread join). */
+		if (!w_is_tread[wi] && r_norm > 0.56 && r_norm < 0.90)
+		{
+			double side_face = rtm_wh_smoothstep(0.45, 0.75, s_axial);
+			double side_env = rtm_wh_smoothstep(0.56, 0.62, r_norm) * (1.0 - rtm_wh_smoothstep(0.84, 0.90, r_norm));
+			double t_sw = rtm_clamp((r_norm - 0.56) / (0.90 - 0.56), 0.0, 1.0);
+			/* Clean axisymmetric pneumatic sidewall profile (erases 26-buttress aliasing) */
+			double sin_sw = sin(RT_REFINE_PI * t_sw);
+			double base_a = sign_a * (w->half_w_tread + (w->half_w_full - w->half_w_tread) * sin_sw);
+			double bulge = 0.016 * w->half_w_full * sin_sw;
+			double b_phase = theta_tread * (16.0 / (2.0 * RT_REFINE_PI)) + ((da >= 0.0) ? 0.5 : 0.0) + 0.25;
+			double bf = b_phase - floor(b_phase);
+			double b_wave = 1.0 - rtm_wh_smoothstep(0.20, 0.29, fabs(bf - 0.5));
+			double b_env = rtm_wh_smoothstep(0.48, 0.74, t_sw) * (1.0 - rtm_wh_smoothstep(0.88, 1.0, t_sw));
+			double buttress = 0.022 * w->half_w_full * b_wave * b_env;
+			double lip_env = rtm_wh_smoothstep(0.56, 0.60, r_norm) * (1.0 - rtm_wh_smoothstep(0.60, 0.67, r_norm));
+			double rim_lip = 0.024 * w->half_w_full * lip_env;
+			double target_a = base_a + sign_a * (bulge + buttress + rim_lip);
+			a_final = da + (target_a - da) * (side_face * side_env);
+		}
+
+		if (r_final < 0.0) r_final = 0.0;
+		p[w->u_idx]  = w->center[w->u_idx]  + ux * r_final;
+		p[w->v_idx]  = w->center[w->v_idx]  + vx * r_final;
+		p[w->ax_idx] = w->center[w->ax_idx] + a_final;
+	}
+
+	for (uint32_t i = 0u; i < vc; i++)
+		memcpy(sp->verts[i].p, &wpos[vw[i] * 3u], 3u * sizeof(double));
+
+	/* 4. Recompute crisp crease-aware smooth normals (36-deg crease = cos 0.809) & TBN */
+	double w_acc = 0.0;
+	for (uint32_t t = 0u; t < tc; t++)
+	{
+		uint32_t i0 = sp->tris[t * 3u + 0u], i1 = sp->tris[t * 3u + 1u], i2 = sp->tris[t * 3u + 2u];
+		double g[3];
+		double na[3] = {
+			sp->verts[i0].n[0] + sp->verts[i1].n[0] + sp->verts[i2].n[0],
+			sp->verts[i0].n[1] + sp->verts[i1].n[1] + sp->verts[i2].n[1],
+			sp->verts[i0].n[2] + sp->verts[i1].n[2] + sp->verts[i2].n[2]
+		};
+		v3_tri_area(sp->verts[i0].p, sp->verts[i1].p, sp->verts[i2].p, g);
+		w_acc += v3_dot(g, na);
+	}
+	double wsign = (w_acc < 0.0) ? -1.0 : 1.0;
+
+	double *farea = (double *)malloc((size_t)tc * 3u * sizeof(double));
+	double *funit = (double *)malloc((size_t)tc * 3u * sizeof(double));
+	uint32_t *v_off = (uint32_t *)calloc((size_t)vc + 1u, sizeof(uint32_t));
+	uint32_t *v_tri = (uint32_t *)malloc((size_t)tc * 3u * sizeof(uint32_t));
+	uint32_t *w_off = (uint32_t *)calloc((size_t)nweld + 1u, sizeof(uint32_t));
+	uint32_t *w_tri = (uint32_t *)malloc((size_t)tc * 3u * sizeof(uint32_t));
+	uint32_t *cur   = (uint32_t *)malloc((size_t)(vc > (uint32_t)nweld ? vc : (uint32_t)nweld) * sizeof(uint32_t));
+	if (farea && funit && v_off && v_tri && w_off && w_tri && cur)
+	{
+		for (uint32_t t = 0u; t < tc; t++)
+		{
+			uint32_t i0 = sp->tris[t * 3u + 0u], i1 = sp->tris[t * 3u + 1u], i2 = sp->tris[t * 3u + 2u];
+			double fn[3], un[3];
+			v3_tri_area(sp->verts[i0].p, sp->verts[i1].p, sp->verts[i2].p, fn);
+			fn[0] *= wsign; fn[1] *= wsign; fn[2] *= wsign;
+			memcpy(&farea[t * 3u], fn, sizeof(fn));
+			memcpy(un, fn, sizeof(un));
+			if (v3_unit(un) <= 1e-10) { un[0] = un[1] = un[2] = 0.0; }
+			memcpy(&funit[t * 3u], un, sizeof(un));
+			v_off[i0 + 1u]++; v_off[i1 + 1u]++; v_off[i2 + 1u]++;
+			w_off[vw[i0] + 1u]++; w_off[vw[i1] + 1u]++; w_off[vw[i2] + 1u]++;
+		}
+		for (uint32_t i = 0u; i < vc; i++) v_off[i + 1u] += v_off[i];
+		for (int64_t wi = 0; wi < nweld; wi++) w_off[wi + 1] += w_off[wi];
+
+		memcpy(cur, v_off, (size_t)vc * sizeof(uint32_t));
+		for (uint32_t t = 0u; t < tc; t++)
+		{
+			v_tri[cur[sp->tris[t * 3u + 0u]]++] = t;
+			v_tri[cur[sp->tris[t * 3u + 1u]]++] = t;
+			v_tri[cur[sp->tris[t * 3u + 2u]]++] = t;
+		}
+		memcpy(cur, w_off, (size_t)nweld * sizeof(uint32_t));
+		for (uint32_t t = 0u; t < tc; t++)
+		{
+			w_tri[cur[vw[sp->tris[t * 3u + 0u]]]++] = t;
+			w_tri[cur[vw[sp->tris[t * 3u + 1u]]]++] = t;
+			w_tri[cur[vw[sp->tris[t * 3u + 2u]]]++] = t;
+		}
+
+		/* 36-deg crease on tread lugs (crisp flat crowns & sharp flanks), 48-deg on smooth sidewall/rim */
+		for (uint32_t i = 0u; i < vc; i++)
+		{
+			double ref_n[3] = { 0.0, 0.0, 0.0 };
+			for (uint32_t k = v_off[i]; k < v_off[i + 1u]; k++)
+			{
+				uint32_t ti = v_tri[k];
+				ref_n[0] += farea[ti * 3u + 0u];
+				ref_n[1] += farea[ti * 3u + 1u];
+				ref_n[2] += farea[ti * 3u + 2u];
+			}
+			if (v3_unit(ref_n) <= 1e-8)
+			{
+				memcpy(ref_n, sp->verts[i].n, sizeof(ref_n));
+				if (v3_unit(ref_n) <= 1e-8) { ref_n[0] = 0.0; ref_n[1] = 0.0; ref_n[2] = 1.0; }
+			}
+			uint32_t wi = vw[i];
+			double crease_cos = w_is_tread[wi] ? 0.809017 : 0.669131; /* cos(36 deg) vs cos(48 deg) */
+			double acc[3] = { 0.0, 0.0, 0.0 };
+			for (uint32_t k = w_off[wi]; k < w_off[wi + 1u]; k++)
+			{
+				uint32_t ti = w_tri[k];
+				if (v3_dot(&funit[ti * 3u], ref_n) >= crease_cos)
+				{
+					acc[0] += farea[ti * 3u + 0u];
+					acc[1] += farea[ti * 3u + 1u];
+					acc[2] += farea[ti * 3u + 2u];
+				}
+			}
+			if (v3_unit(acc) <= 1e-8)
+				memcpy(acc, ref_n, sizeof(acc));
+			double old_n[3] = { sp->verts[i].n[0], sp->verts[i].n[1], sp->verts[i].n[2] };
+			memcpy(sp->verts[i].n, acc, sizeof(acc));
+			rtm_vert_reorth_tbn(&sp->verts[i], old_n);
+		}
+	}
+
+	free(farea); free(funit); free(v_off); free(v_tri); free(w_off); free(w_tri); free(cur);
+	free(w_is_tread); free(vw); free(wpos); free(wbone);
+	return 1;
+}
+
 /* Declarative generic relief operator (RT_RECIPE_GENERIC_RELIEF, e.g. rocks/boulders):
  * 1) Crease-aware FP32 PN subdivision (driven by manifest pn_subdiv_mode/crease_angle_deg/pn_max_tris)
  * 2) Deterministic 3-octave strata/chisel surface relief along welded normals, with open-border
@@ -12400,6 +13153,8 @@ static int rtm_build_recipe_internal(
 	int used_ghost_r7_fallback = 0;
 	const char *ghost_fallback_reason = NULL;
 	int used_rock_study = 0;
+	int used_pickups_r3 = 0;
+	int used_health_pack_r3 = 0;
 	const char *first_solid_shader = NULL;
 
 	/* Output Pass 0: opaque subparts -> record out->opaque_count
@@ -12471,10 +13226,8 @@ static int rtm_build_recipe_internal(
 			{
 				if (solid_surface && rtm_str_contains_ci(sname, "warthog") && rtm_str_contains_ci(sname, "hull"))
 					ref_ok = rtm_warthog_refine_hull(&sp, tier);
-				else if (solid_surface && rtm_str_contains_ci(sname, "tire") && sp.tcount >= 2000u)
-				{
-					/* Preserve warthog_tires_3d displaced 3D chevron lugs & 55-deg crease normals verbatim (ref_ok stays 1). */
-				}
+				else if (solid_surface && rtm_str_contains_ci(sname, "tire"))
+					ref_ok = rtm_warthog_refine_tires(&sp, tier);
 				else if (solid_surface && !rtm_shader_skip_generic(sname) && rtm_env_default_on("HALO_MODEL_TESSELLATION"))
 				{
 					int pn_mode = ha_lod ? (int)ha_lod->pn_subdiv_mode : ((tier <= 0) ? 2 : ((tier == 1) ? 1 : 0));
@@ -12577,42 +13330,57 @@ static int rtm_build_recipe_internal(
 			}
 			else if (rtm_recipe_is_generic(recipe_id))
 			{
-				/* Intentionally generic mesh operator driven directly by rt_handoff_manifest:
-				 * skips transparent parts, damaged/decal/tread shaders, and alpha-tested foliage cards. */
-				int is_foliage_card = (ha && ha->category == RT_HANDOFF_CAT_SCENERY && !e->dst_opaque);
-				if (solid_surface && !is_foliage_card && !rtm_shader_skip_generic_decl(sname))
+				/* Dedicated Pickups R3 study path (Health Pack R3 sculpted octagonal case +
+				 * Active Camo / Overshield core, double-walled beveled glass & eased frame)
+				 * runs before generic bevel so powerup pickups never degrade to flat boxes. */
+				int pickup_part = SCENERY_PICKUP_PART_NONE;
+				if (recipe_id == RT_RECIPE_GENERIC_BEVEL && !is_skinned && rtm_pickups_r3_enabled() &&
+					rtm_pickups_refine_subpart(&sp, sname, in, tier, &pickup_part))
 				{
-					double crease_cos = (ha_lod && ha_lod->crease_angle_deg > 0.0f)
-						? cos((double)ha_lod->crease_angle_deg * RT_REFINE_PI / 180.0) : -2.0;
-					uint32_t max_t = (ha_lod && ha_lod->pn_max_tris > 0u) ? ha_lod->pn_max_tris : 12000u;
-					double width_or_amp = (ha_lod && ha_lod->max_error_wu > 0.0f)
-						? (double)ha_lod->max_error_wu : 0.0;
-					if (recipe_id == RT_RECIPE_GENERIC_PN)
+					used_pickups_r3 = 1;
+					if (pickup_part == SCENERY_PICKUP_PART_HEALTH_PACK)
+						used_health_pack_r3 = 1;
+					ref_ok = 1;
+				}
+				else
+				{
+					/* Intentionally generic mesh operator driven directly by rt_handoff_manifest:
+					 * skips transparent parts, damaged/decal/tread shaders, and alpha-tested foliage cards. */
+					int is_foliage_card = (ha && ha->category == RT_HANDOFF_CAT_SCENERY && !e->dst_opaque);
+					if (solid_surface && !is_foliage_card && !rtm_shader_skip_generic_decl(sname))
 					{
-						int pn_mode = ha_lod ? (int)ha_lod->pn_subdiv_mode : ((tier <= 0) ? 2 : ((tier == 1) ? 1 : 0));
-						ref_ok = rtm_subpart_pn_refine_ex(&sp, pn_mode, max_t, crease_cos);
-					}
-					else if (recipe_id == RT_RECIPE_GENERIC_BEVEL)
-					{
-						int bev_k = ha_lod ? (int)ha_lod->pn_subdiv_mode : ((tier <= 0) ? 4 : ((tier == 1) ? 2 : 0));
-						if (bev_k < 2)
-							ref_ok = rtm_subpart_pn_refine_ex(&sp, 0, 0u, crease_cos);
-						else
-							ref_ok = rtm_subpart_hard_surface_bevel_ex(&sp, bev_k, max_t, RTM_FP_PROF_NONE,
-								width_or_amp, crease_cos, 0);
-					}
-					else if (recipe_id == RT_RECIPE_GENERIC_RELIEF)
-					{
-						if (!is_skinned && rtm_rock_study_enabled() &&
-							rtm_study_beach(&sp, sname, in->model_tag_hash, in->is_campaign_map, tier, max_t))
-						{
-							used_rock_study = 1;
-							ref_ok = 1;
-						}
-						else
+						double crease_cos = (ha_lod && ha_lod->crease_angle_deg > 0.0f)
+							? cos((double)ha_lod->crease_angle_deg * RT_REFINE_PI / 180.0) : -2.0;
+						uint32_t max_t = (ha_lod && ha_lod->pn_max_tris > 0u) ? ha_lod->pn_max_tris : 12000u;
+						double width_or_amp = (ha_lod && ha_lod->max_error_wu > 0.0f)
+							? (double)ha_lod->max_error_wu : 0.0;
+						if (recipe_id == RT_RECIPE_GENERIC_PN)
 						{
 							int pn_mode = ha_lod ? (int)ha_lod->pn_subdiv_mode : ((tier <= 0) ? 2 : ((tier == 1) ? 1 : 0));
-							ref_ok = rtm_subpart_generic_relief(&sp, pn_mode, max_t, crease_cos, width_or_amp);
+							ref_ok = rtm_subpart_pn_refine_ex(&sp, pn_mode, max_t, crease_cos);
+						}
+						else if (recipe_id == RT_RECIPE_GENERIC_BEVEL)
+						{
+							int bev_k = ha_lod ? (int)ha_lod->pn_subdiv_mode : ((tier <= 0) ? 4 : ((tier == 1) ? 2 : 0));
+							if (bev_k < 2)
+								ref_ok = rtm_subpart_pn_refine_ex(&sp, 0, 0u, crease_cos);
+							else
+								ref_ok = rtm_subpart_hard_surface_bevel_ex(&sp, bev_k, max_t, RTM_FP_PROF_NONE,
+									width_or_amp, crease_cos, 0);
+						}
+						else if (recipe_id == RT_RECIPE_GENERIC_RELIEF)
+						{
+							if (!is_skinned && rtm_rock_study_enabled() &&
+								rtm_study_beach(&sp, sname, in->model_tag_hash, in->is_campaign_map, tier, max_t))
+							{
+								used_rock_study = 1;
+								ref_ok = 1;
+							}
+							else
+							{
+								int pn_mode = ha_lod ? (int)ha_lod->pn_subdiv_mode : ((tier <= 0) ? 2 : ((tier == 1) ? 1 : 0));
+								ref_ok = rtm_subpart_generic_relief(&sp, pn_mode, max_t, crease_cos, width_or_amp);
+							}
 						}
 					}
 				}
@@ -12720,6 +13488,18 @@ static int rtm_build_recipe_internal(
 			exp_provider = "ghost_r7";
 			act_provider = (tier >= 2) ? "ghost_r7_crowd" : "ghost_r7";
 			log_source = (tier >= 2) ? "crowd_fp32_polish" : "retail_procedural";
+		}
+		else if (used_health_pack_r3)
+		{
+			exp_provider = "health_pack_r3";
+			act_provider = "health_pack_r3";
+			log_source = "retail_procedural";
+		}
+		else if (used_pickups_r3)
+		{
+			exp_provider = "scenery_pickups_r3";
+			act_provider = "scenery_pickups_r3";
+			log_source = "retail_procedural";
 		}
 		else if (used_rock_study)
 		{

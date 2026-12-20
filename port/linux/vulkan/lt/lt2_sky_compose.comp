@@ -149,8 +149,20 @@ void main()
         vec3 cel_alpha_lin, cel_add_lin;
         float cel_cov;
         sky_atmo_decode_layer(cel_raw, cel_alpha_lin, cel_add_lin, cel_cov);
-        cel_mask = cel_cov;
-        if (cel_cov > 1.0e-4)
+        // b30 (Silent Cartographer) stock 'clear afternoon' Halo Ring mesh extends slightly
+        // below the sea horizon with a stretched brown/tan vertically-striped lower rim that
+        // the suppressed stock Xbox water/fog-band skirt used to cover. Strictly on coastal
+        // daytime skies (b30), smoothly dissolve celestials into the physical marine horizon
+        // haze across view_dir.z in [0.002, 0.026] so the iconic Halo Ring rises cleanly out
+        // of the ocean mist with zero brown horizon ribbon.
+        float coastal_seam = 1.0;
+        if (sky_atmo_biome(atmo) == SKY_ATMO_BIOME_COASTAL)
+        {
+            float day_w = 1.0 - smoothstep(0.18, 0.65, atmo.night_factor);
+            coastal_seam = mix(1.0, smoothstep(0.002, 0.026, view_dir.z), day_w);
+        }
+        cel_mask = cel_cov * coastal_seam;
+        if (cel_mask > 1.0e-4)
         {
             // Keep Halo's iconic celestial bodies (Halo Ring, Threshold, Basis) bold and readable
             // in the upper sky & deeply dark on night shadow sides (a50 Threshold), while letting the
@@ -161,12 +173,12 @@ void main()
             vec3 cel_clean = max(cel_alpha_lin - veil_sub, vec3(0.0));
             vec3 cel_t = mix(vec3(1.0), T_atmo, mix(0.34, 0.72, horiz_veil));
             vec3 L_behind = veil_atmo * mix(mix(0.32, 0.76, horiz_veil), 0.04, atmo.night_factor) + cel_clean * cel_t;
-            L = mix(L, L_behind, cel_cov);
+            L = mix(L, L_behind, cel_mask);
         }
         if (any(greaterThan(cel_add_lin, vec3(1.0e-6))))
         {
             float star_vis = smoothstep(0.22, 0.62, atmo.night_factor);
-            L += cel_add_lin * mix(vec3(1.0), T_atmo, 0.80) * star_vis;
+            L += cel_add_lin * mix(vec3(1.0), T_atmo, 0.80) * (star_vis * coastal_seam);
         }
     }
     // Crisp native-resolution starfield on night skies (behind clouds & masked by opaque celestials)

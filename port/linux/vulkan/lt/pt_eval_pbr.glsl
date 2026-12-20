@@ -360,7 +360,7 @@ PbrMatCold pbr_mat_load_cold(uint mat_id)
 #include "terrain_pbr.glsl"
 #endif
 
-#if !defined(PBR_EVAL_NO_ARCH) && !defined(PBR_EVAL_MODEL_ONLY)
+#if !defined(PBR_EVAL_NO_ARCH)
 #include "arch_pbr.glsl"
 #endif
 
@@ -634,7 +634,7 @@ void pbr_apply_synth_pbr(vec4 orm, inout vec3 diffuse, inout vec3 specular, inou
         emission *= mix(0.45, 1.25, ao);
 }
 
-#ifndef PBR_EVAL_BSP_ONLY
+#if !defined(PBR_EVAL_BSP_ONLY) && !defined(PBR_EVAL_NO_CHIEF)
 // Multiplayer Chief R15 per-instance paint policy helpers (shared single bake across Red/Blue/FFA).
 // Converts Halo's retail gamma-space inst_cc into physically calibrated satin-enamel armor albedo
 // (preserving dark charcoal separation over the 0.0046 undersuit for Black and clean neutral white
@@ -799,7 +799,7 @@ void pbr_apply_chief_mp_paint_secondary(
         f90 = mix(f90, vec3(0.92) * mix(1.0, ao, 0.45), paint_w);
     }
 }
-#endif // !PBR_EVAL_BSP_ONLY
+#endif // !PBR_EVAL_BSP_ONLY && !PBR_EVAL_NO_CHIEF
 
 #ifdef SCENERY_DISPATCH_FRAGMENT
 float pbr_toksvig_quad(vec3 shaded)
@@ -1076,6 +1076,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
         // Normal / bump map ONLY if PBR_MAT_HAS_NORMAL_MAP
         vec3 shaded = ctx.geo_n;
         float bump_var = 0.0;
+        vec3 senv_bump_rgb = vec3(0.5, 0.5, 1.0);
         vec2 nuv = base_uv;
         vec2 ndx = ctx.dst_dx;
         vec2 ndy = ctx.dst_dy;
@@ -1089,6 +1090,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
                 ndy = ctx.dst_dy * cold.uv_scale_3;
             }
             vec4 b_tex = pbr_texel(hot.normal_slot, nuv, ndx, ndy, false);
+            senv_bump_rgb = b_tex.rgb;
             if (is_dx_tan)
             {
                 shaded = ctx.has_derivs
@@ -1147,10 +1149,13 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             float arch_rough;
             arch_pbr_eval(
                 arch_quality, hot.astra_prof,
-                has_albedo, hot.albedo_slot, has_normal, has_spec_flag,
+                has_albedo, hot.albedo_slot,
+                has_normal, hot.normal_slot, is_dx_tan, senv_bump_rgb, nuv, ndx, ndy, bump_var,
+                has_spec_flag,
                 base_uv, ctx.dst_dx, ctx.dst_dy, ctx.has_derivs,
+                false, mat4x3(1.0),
                 ctx.world_pos, ctx.eye, ctx.view_dir, ctx.geo_n, shaded,
-                ctx.tbn, ctx.dpx, ctx.dpy, max(ctx.cone_width, 1.0e-5),
+                ctx.tbn, ctx.dpx, ctx.dpy, ctx.dnx, ctx.dny, max(ctx.cone_width, 1.0e-5),
                 t0.rgb, max(diffuse, vec3(0.0)), max(emission, vec3(0.0)),
                 raw_mask, hot.f0_perp, hot.base_roughness, cur_r, cur_refl, spec_tint,
                 arch_diff, arch_n, arch_rough, arch_f0, arch_f90);
@@ -1534,6 +1539,58 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             ? ((cold.clearcoat_or_trans > 0.001) ? clamp(cold.clearcoat_or_trans, 0.0, 0.50) : 0.16)
             : 0.0;
 
+#ifdef ARCH_PBR_GLSL
+        if (hot.astra_fam == PT_MAT_SCENERY_FAMILY_ARCH &&
+            (hot.flags & PBR_MAT_IS_DYNAMIC_MIRROR) == 0u &&
+            !orm_is_synth &&
+            (ctx.is_primary || ctx.is_specular_path))
+        {
+            int arch_quality = ctx.is_primary ? 2 : 1;
+            bool has_spec_flag = (hot.flags & PBR_MAT_HAS_SPECULAR) != 0u;
+            float raw_mask = env_on_model
+                ? clamp(r1_b, 0.0, 1.0)
+                : (has_multi ? clamp(b2.r, 0.0, 1.0) : (has_spec_flag ? 0.72 : 0.0));
+            float cur_r = ((hot.flags & PBR_MAT_HAS_CURATED_ROUGH) != 0u) ? hot.curated_rough : -1.0;
+            float cur_refl = ((hot.flags & PBR_MAT_HAS_CURATED_REFL) != 0u) ? hot.curated_refl : -1.0;
+            vec4 spec_tint = ((hot.flags & PBR_MAT_HAS_SPEC_TINT) != 0u) ? hot.spec_tint : vec4(0.0);
+
+            vec3 arch_diff, arch_n, arch_f0, arch_f90;
+            float arch_rough;
+            arch_pbr_eval(
+                arch_quality, hot.astra_prof,
+                has_albedo, hot.albedo_slot,
+                has_normal, hot.normal_slot, true, norm_rgb, uv0, dux0, duy0, 0.0,
+                has_spec_flag,
+                uv0, dux0, duy0, ctx.has_derivs,
+                ctx.has_local, ctx.to_world,
+                ctx.world_pos, ctx.eye, ctx.view_dir, ctx.geo_n, shaded,
+                ctx.tbn, ctx.dpx, ctx.dpy, ctx.dnx, ctx.dny, max(ctx.cone_width, 1.0e-5),
+                b0.rgb, max(diffuse, vec3(0.0)), max(emission, vec3(0.0)),
+                raw_mask, hot.f0_perp, hot.base_roughness, cur_r, cur_refl, spec_tint,
+                arch_diff, arch_n, arch_rough, arch_f0, arch_f90);
+
+            vec3 final_arch_n = normalize(arch_n);
+            if (!ctx.is_primary)
+            {
+                vec3 bumped = final_arch_n * (dot(final_arch_n, ctx.flat_n) < 0.0 ? -1.0 : 1.0);
+                final_arch_n = dot(bumped, bumped) > 0.5 ? normalize(bumped) : ctx.geo_n;
+                if (dot(final_arch_n, ctx.view_dir) <= 0.0)
+                    final_arch_n = ctx.flat_n;
+            }
+
+            surf.diffuse = max(arch_diff, vec3(0.0));
+            surf.f0 = clamp(arch_f0, vec3(0.0), vec3(1.0));
+            surf.f90 = clamp(arch_f90, vec3(0.0), vec3(1.0));
+            surf.emission = max(emission, vec3(0.0));
+            surf.normal = final_arch_n;
+            surf.roughness = clamp(arch_rough, 0.0, 1.0);
+            surf.toksvig_a2 = 0.0;
+            surf.aux_weight = mat_foliage_trans;
+            surf.disable_toksvig = true;
+            return surf;
+        }
+#endif
+
         // Astra procedural study dispatch with TRUE raw b0, b2, orm (zero fake b2 hacks!)
 #ifdef SCENERY_DISPATCH_GLSL
         if (hot.astra_fam != PT_MAT_SCENERY_FAMILY_NONE)
@@ -1730,11 +1787,13 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             }
         }
 
+#ifndef PBR_EVAL_NO_CHIEF
         if (is_chief_mp_armor)
         {
             pbr_apply_chief_mp_paint_secondary(uv0, orm_is_synth, orm_tex, norm_a, b2.b,
                 ctx.inst_cc, diffuse, f0, f90, emission);
         }
+#endif
 
         vec3 final_n = normalize(shaded);
         if (!ctx.is_primary)
@@ -1755,7 +1814,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
         surf.aux_weight = mat_foliage_trans;
         return surf;
     }
-#endif // !PBR_EVAL_BSP_ONLY
+#endif // !PBR_EVAL_BSP_ONLY && !PBR_EVAL_NO_CHIEF
 
     // ===== 4. Fallback for CUTOUT / SGLA / SWAT =====
     {

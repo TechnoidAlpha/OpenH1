@@ -516,25 +516,25 @@ void main()
         vec4 dust_g = tb_grains2_p(uv, 192, 239u);
         vec3 gravel = tb_pebble_cell_p(uv, 44, 241u);
 
-        vec2 slope = (0.095 * f_broad.yz + 0.088 * fa.yz + 0.105 * fb.yz + 0.115 * fc.yz + 0.120 * fd.yz) * 0.85
-                   - 0.78 * (grit.xy * 0.44 + dust_g.xy * 0.36)
-                   + gravel.yz * 0.082
-                   - rut_grad * 0.11;
+        vec2 slope = (0.055 * f_broad.yz + 0.060 * fa.yz + 0.088 * fb.yz + 0.105 * fc.yz + 0.115 * fd.yz) * 0.78
+                   - 0.68 * (grit.xy * 0.44 + dust_g.xy * 0.36)
+                   + gravel.yz * 0.045
+                   - rut_grad * 0.065;
 
-        // True multi-scale POM height channel (0 = deep rut/collar, 0.5 = flat bed, 1.0 = pebble/clod crest)
-        float h_ground = clamp(0.54 + 0.17 * f_broad.x + 0.13 * fa.x + 0.065 * fb.x
-                             + 0.18 * gravel.x + 0.045 * grit.w - 0.24 * rut, 0.0, 1.0);
+        // Multi-scale dusty ground height channel (restrained clods & gravel -> zero bubbly orange foam!)
+        float h_ground = clamp(0.52 + 0.10 * f_broad.x + 0.08 * fa.x + 0.055 * fb.x
+                             + 0.09 * gravel.x + 0.042 * grit.w - 0.13 * rut, 0.0, 1.0);
 
-        float fine = 0.082 * fa.x + 0.125 * fb.x + 0.180 * fc.x + 0.215 * fd.x;
-        float tone = clamp(1.0 + 0.82 * fine * 0.90 + 0.78 * (grit.z + dust_g.z) * 0.75 + 0.08 * f_broad.x, 0.46, 1.54);
+        float fine = 0.072 * fa.x + 0.115 * fb.x + 0.170 * fc.x + 0.205 * fd.x;
+        float tone = clamp(1.0 + 0.64 * fine * 0.90 + 0.62 * (grit.z + dust_g.z) * 0.75 + 0.05 * f_broad.x, 0.58, 1.42);
         float clump = smoothstep(0.09, 0.72, 0.55 * fb.x + 0.20 * fd.x + 0.61 * fc.x);
         float coarse_raw = fc.x + 0.34 * fb.x + 0.23 * fd.x;
-        float coarse = smoothstep(0.12, 0.81, abs(coarse_raw)) * 0.85;
-        float mul = tone * (1.0 + 0.20 * (clump - 0.33)) * (1.0 + coarse * sign(coarse_raw) * 0.34);
+        float coarse = smoothstep(0.12, 0.81, abs(coarse_raw)) * 0.70;
+        float mul = tone * (1.0 + 0.14 * (clump - 0.33)) * (1.0 + coarse * sign(coarse_raw) * 0.24);
 
-        float quartz_fleck = clamp((grit.w + 0.65 * dust_g.w) * 0.62 + max(0.0, gravel.x) * 0.52, 0.0, 1.0);
-        float ao = clamp(1.0 - max(0.0, -gravel.x) * 0.55 - 0.32 * rut + 0.06 * f_broad.x, 0.48, 1.0);
-        float rough = clamp(0.86 + 0.032 * fc.x + 0.05 * rut - 0.06 * quartz_fleck, 0.74, 0.94);
+        float quartz_fleck = clamp((grit.w + 0.65 * dust_g.w) * 0.58 + max(0.0, gravel.x) * 0.38, 0.0, 1.0);
+        float ao = clamp(1.0 - max(0.0, -gravel.x) * 0.34 - 0.20 * rut + 0.04 * f_broad.x, 0.60, 1.0);
+        float rough = clamp(0.88 + 0.028 * fc.x + 0.04 * rut - 0.05 * quartz_fleck, 0.78, 0.95);
 
         imageStore(out_primary, xy, vec4(tb_encode_slope_normal(slope), h_ground));
         imageStore(out_orm, xy, vec4(ao, rough, quartz_fleck, tb_pack_albedo_mod(mul)));
@@ -643,7 +643,7 @@ void main()
         // PASS 7: TERR_LUT_SNOW_MICRO (4.0m wind-aligned tile: deep sastrugi ridges + horizon self-shadowing
         // + crystalline snow grain/crust normal variance for Toksvig roughness broadening).
         const float TILE_M = 4.0;
-        const float SNOW_DEPTH_M = 0.058;
+        const float SNOW_DEPTH_M = 0.044;
         float h_c = tb_snow_sastrugi_h(uv);
         float eps_uv = inv_sz.x;
         float eps_m = eps_uv * TILE_M;
@@ -670,9 +670,9 @@ void main()
 
         float crust = clamp(smoothstep(0.40, 0.80, h_c) * 0.66
                           + smoothstep(-0.10, 0.70, 0.58 * s_crust.x + 0.42 * s_grain.x) * 0.46, 0.0, 1.0);
-        vec2 micro_slope = (0.052 * s_crust.yz + 0.060 * s_grain.yz + 0.052 * s_cryst.yz)
+        vec2 micro_slope = (0.046 * s_crust.yz + 0.054 * s_grain.yz + 0.048 * s_cryst.yz)
                          * mix(1.0, 0.42, crust);
-        vec2 total_slope = sast_slope * 1.25 + micro_slope;
+        vec2 total_slope = sast_slope * 0.95 + micro_slope;
 
         float ao = clamp(1.0 - 0.52 * sh_occ - 0.18 * max(0.0, 0.50 - h_c), 0.36, 1.0);
         float rough = clamp(mix(0.84, 0.34, crust) + 0.04 * s_grain.x - 0.03 * s_cryst.x, 0.30, 0.90);

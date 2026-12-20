@@ -212,57 +212,67 @@ void main()
 
         if (has_soil)
         {
-            float root_ground = 1.0 - smoothstep(0.0, 0.38, h);
-            float base_blend = is_macro_tuft ? 0.84 : 0.72;
-            albedo = mix(albedo, soil_lin * 0.64, root_ground * base_blend);
+            float root_ground = 1.0 - smoothstep(0.0, 0.42, h);
+            float base_blend = is_macro_tuft ? 0.88 : ((biome == BIOME_DESERT) ? 0.84 : 0.74);
+            albedo = mix(albedo, soil_lin * 0.68, root_ground * base_blend);
 
-            vec3 turf_target = soil_lin * mix(vec3(0.76, 0.84, 0.66), vec3(1.00, 1.04, 0.78), tip_curve);
+            vec3 turf_target = (biome == BIOME_DESERT)
+                ? (soil_lin * mix(vec3(0.80, 0.88, 0.64), vec3(0.98, 1.01, 0.72), tip_curve))
+                : (soil_lin * mix(vec3(0.78, 0.86, 0.68), vec3(1.00, 1.04, 0.78), tip_curve));
             if (is_macro_tuft)
             {
-                float macro_soil_w = mix(0.60, 0.82, dist_far);
+                float macro_soil_w = (biome == BIOME_DESERT)
+                    ? mix(0.74, 0.90, dist_far)
+                    : mix(0.64, 0.86, dist_far);
                 albedo = mix(albedo, turf_target, macro_soil_w);
             }
             else if (!is_desert_scrub && !is_forest_fern)
             {
-                float near_soil_w = mix(0.22, 0.56, dist_far) * (1.0 - 0.35 * dry_total);
+                float near_soil_w = ((biome == BIOME_DESERT)
+                    ? mix(0.56, 0.84, dist_far)
+                    : mix(0.26, 0.62, dist_far)) * (1.0 - 0.30 * dry_total);
                 albedo = mix(albedo, turf_target, near_soil_w);
             }
         }
 
         // Shadowed thatch root AO rising smoothly to sun-warmed tips (restrained tip lift avoids
         // double-brightening prototype vertex lum_prof and eliminates pale sage tip blowout!)
-        float root_ao_near = mix(0.46, 1.0, smoothstep(0.0, 0.44, h));
-        float root_ao_far  = mix(0.54, 1.0, smoothstep(0.0, 0.42, h));
+        float root_ao_near = mix(0.50, 1.0, smoothstep(0.0, 0.42, h));
+        float root_ao_far  = mix(0.58, 1.0, smoothstep(0.0, 0.40, h));
         float root_ao = mix(root_ao_near, root_ao_far, dist_far);
 
         float tip_lift_near = is_forest_fern
-            ? mix(0.88, 1.08, tip_curve)
+            ? mix(0.88, 1.06, tip_curve)
             : mix(
-                mix(0.88, 1.05, tip_curve),
-                mix(0.86, 1.00, tip_curve),
+                mix(0.88, 1.02, tip_curve),
+                mix(0.86, 0.98, tip_curve),
                 dry_total);
-        float tip_lift_far = mix(0.82, 0.98, tip_curve);
+        float tip_lift_far = mix(0.84, 0.98, tip_curve);
         float tip_lift = mix(tip_lift_near, tip_lift_far, is_macro_tuft ? mix(0.55, 1.0, dist_far) : (0.50 * dist_far)) * root_ao;
 
         // Earthy Halo CE olive-chlorophyll base -> warm sun-kissed olive-gold tips (low blue prevents chalky glare)
         vec3 live_tint = is_forest_fern
             ? mix(vec3(0.84, 0.96, 0.80), vec3(1.02, 1.08, 0.76), tip_curve)
-            : mix(vec3(0.84, 0.92, 0.76), vec3(1.04, 1.02, 0.74), tip_curve);
-        vec3 dry_tint = mix(vec3(0.92, 0.82, 0.66), vec3(1.04, 0.90, 0.68), tip_curve);
+            : ((biome == BIOME_DESERT)
+                ? mix(vec3(0.86, 0.94, 0.68), vec3(1.00, 1.00, 0.68), tip_curve)
+                : mix(vec3(0.84, 0.92, 0.76), vec3(1.04, 1.02, 0.74), tip_curve));
+        vec3 dry_tint = mix(vec3(0.92, 0.82, 0.64), vec3(1.02, 0.88, 0.64), tip_curve);
         vec3 sun_tint = mix(mix(live_tint, dry_tint, dry_total), vec3(0.96, 0.98, 0.86), 0.28 * dist_far);
         albedo = albedo * tip_lift * sun_tint;
 
-        // Soft value-lock to Bungie's underlying turf luminance so mid/far proto 3 mats and sunlit
-        // blades never pop brighter/paler than the hill beneath them.
+        // Tight value-lock to Bungie's underlying turf luminance so mid/far proto 3 mats and sunlit
+        // Blood Gulch / coastal blades melt invisibly into the hill beneath them.
         if (has_soil && !is_desert_scrub)
         {
             float soil_luma = max(dot(soil_lin, vec3(0.2126, 0.7152, 0.0722)), 0.015);
             float alb_luma = dot(albedo, vec3(0.2126, 0.7152, 0.0722));
             float max_luma = is_macro_tuft
-                ? (soil_luma * mix(0.60, 1.06, tip_curve))
-                : (soil_luma * mix(0.78, 1.48, tip_curve));
+                ? (soil_luma * mix(0.66, 1.04, tip_curve))
+                : ((biome == BIOME_DESERT)
+                    ? (soil_luma * mix(0.74, 1.18, tip_curve))
+                    : (soil_luma * mix(0.78, 1.34, tip_curve)));
             if (alb_luma > max_luma && alb_luma > 1.0e-5)
-                albedo *= mix(1.0, max_luma / alb_luma, is_macro_tuft ? 0.85 : 0.55);
+                albedo *= mix(1.0, max_luma / alb_luma, is_macro_tuft ? 0.88 : ((biome == BIOME_DESERT) ? 0.82 : 0.62));
         }
         albedo = clamp(albedo, vec3(0.012), vec3(0.76));
 

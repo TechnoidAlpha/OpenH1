@@ -4966,6 +4966,16 @@ int vkstream_decal_draw(const struct draw_input *input)
 	mode = decal_mode(&vkstream_s->definition->key, under);
 	if (!mode)
 		return 0;
+	/* When Wavefront PT already fused inline compose into the linear HDR framebuffer
+	 * without populating LT2_IMAGE_FINAL's right-half specular buffer (spec_half_unwritten),
+	 * running the deferred DECALS COMPOSE pass re-runs compose_pt.frag with no_spec_half=1,
+	 * which zeroes reflected_light and out_rr_specular across every pixel of the decal quad
+	 * (turning bullet holes and scorch marks on metallic walls into solid black squares).
+	 * Fall through to draw_walk() so non-UNDER decals blend directly onto the linear HDR
+	 * target (preserving full specular + DLSS-RR guides, terrain draping, and saving a 4K pass). */
+	if (vkstream_material->composed && !vkstream_material->pt_deferred &&
+		xgpu_vulkan_lt2_pt_spec_half_unwritten() && mode != XGPU_SPIRV_DECAL_UNDER)
+		return 0;
 	color = vkstream_target_get(vkstream_s->color);
 	depth = vkstream_target_get(vkstream_s->depth);
 	if (!color || color->image != vkstream_decal->color || !depth || !depth->image || vkstream_s->samples > 1 || vkstream_s->views > 1)

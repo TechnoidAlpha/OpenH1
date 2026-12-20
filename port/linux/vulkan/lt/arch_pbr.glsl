@@ -126,6 +126,48 @@ float arch_lut_inv_tile(uint faction, uint archetype)
     return 1.18;
 }
 
+// Dominant-axis architectural projection with exact screen-space differentials.
+// Static BSP projects in world space; moving architectural devices/doors (`has_local`) project
+// in rigid object-local space so micro-grain stays locked to moving doors with zero swimming.
+void arch_project_surface(
+    bool has_local, mat4x3 to_world,
+    vec3 world_pos, vec3 geo_n, vec3 dpx, vec3 dpy, mat3 tbn, float inv_tile,
+    out vec2 p_uv, out vec2 duv_dx, out vec2 duv_dy, out vec3 lut_t, out vec3 lut_b)
+{
+    if (!has_local)
+    {
+        arch_project_world(world_pos, geo_n, dpx, dpy, inv_tile, p_uv, duv_dx, duv_dy, lut_t, lut_b);
+        return;
+    }
+
+    vec3 c0 = to_world[0];
+    vec3 c1 = to_world[1];
+    vec3 c2 = to_world[2];
+    float ic0 = 1.0 / max(dot(c0, c0), 1.0e-12);
+    float ic1 = 1.0 / max(dot(c1, c1), 1.0e-12);
+    float ic2 = 1.0 / max(dot(c2, c2), 1.0e-12);
+    vec3 dp = world_pos - to_world[3];
+    vec3 pos_l = vec3(dot(dp, c0) * ic0, dot(dp, c1) * ic1, dot(dp, c2) * ic2);
+    vec3 dpx_l = vec3(dot(dpx, c0) * ic0, dot(dpx, c1) * ic1, dot(dpx, c2) * ic2);
+    vec3 dpy_l = vec3(dot(dpy, c0) * ic0, dot(dpy, c1) * ic1, dot(dpy, c2) * ic2);
+    vec3 n_raw = vec3(dot(geo_n, c0), dot(geo_n, c1), dot(geo_n, c2));
+    float nl2 = dot(n_raw, n_raw);
+    vec3 n_l = (nl2 > 1.0e-12) ? (n_raw * inversesqrt(nl2)) : geo_n;
+
+    vec3 lut_t_l, lut_b_l;
+    arch_project_world(pos_l, n_l, dpx_l, dpy_l, inv_tile, p_uv, duv_dx, duv_dy, lut_t_l, lut_b_l);
+
+    mat3 rot_w = mat3(c0, c1, c2);
+    vec3 tw = rot_w * lut_t_l;
+    tw -= geo_n * dot(tw, geo_n);
+    float tw2 = dot(tw, tw);
+    lut_t = (tw2 > 1.0e-12) ? (tw * inversesqrt(tw2)) : tbn[0];
+    vec3 bw = rot_w * lut_b_l;
+    bw -= geo_n * dot(bw, geo_n) + lut_t * dot(bw, lut_t);
+    float bw2 = dot(bw, bw);
+    lut_b = (bw2 > 1.0e-12) ? (bw * inversesqrt(bw2)) : normalize(cross(geo_n, lut_t));
+}
+
 // Compute world-space +U and +V unit tangent directions from screen-space Igehy differentials,
 // compensating for screen handedness (Vulkan Y-down) and UV mirroring so Sobel bevels always
 // tilt into dark painted grooves and out along bright chamfered lips.
@@ -150,11 +192,20 @@ void arch_pbr_eval(
     bool has_albedo,
     uint albedo_slot,
     bool has_normal,
+    uint normal_slot,
+    bool is_dx_tan,
+    vec3 retail_bump_rgb,
+    vec2 norm_uv,
+    vec2 norm_dx,
+    vec2 norm_dy,
+    float raw_bump_var,
     bool has_spec_flag,
     vec2 base_uv,
     vec2 dst_dx,
     vec2 dst_dy,
     bool has_derivs,
+    bool has_local,
+    mat4x3 to_world,
     vec3 world_pos,
     vec3 eye,
     vec3 view_dir,
@@ -163,6 +214,8 @@ void arch_pbr_eval(
     mat3 tbn,
     vec3 dpx,
     vec3 dpy,
+    vec3 dnx,
+    vec3 dny,
     float cone_width,
     vec3 t0_rgb,
     vec3 retail_diffuse,
@@ -186,8 +239,10 @@ void arch_pbr_eval(
     // Gently damp normal relief on bright emissive light strips/fixtures so light panels stay crisp.
     float em_peak = max(emission.r, max(emission.g, emission.b));
     float em_damp = 1.0 - smoothstep(0.05, 0.50, em_peak);
+    float cam_dist = length(eye - world_pos);
+    float world_px2 = dot(dpx, dpx) + dot(dpy, dpy);
 
-    // ---------- 1. Pre-Baked 4-Faction Toksvig Micro-Detail LUT (PbrMaterials[4094]) ----------
+    // ---------- 1. Pre-Baked 4-Faction Dual-Scale Toksvig Micro-Detail LUT (PbrMaterials[4094]) ----------
     uvec2 lut_slots = arch_lut_slots(faction);
     bool has_lut = (lut_slots.x != 0u && lut_slots.y != 0u);
 
@@ -196,6 +251,8 @@ void arch_pbr_eval(
     float lut_rough = 0.5;
     float lut_mask = 0.5;
     float lut_alb_mul = 1.0;
+    float lut_fp0 = 0.0;
+    float lut_len_var = 0.0;
     vec3 lut_t = tbn[0];
     vec3 lut_b = tbn[1];
 
@@ -204,7 +261,8 @@ void arch_pbr_eval(
     {
         float inv_tile = arch_lut_inv_tile(faction, archetype);
         vec2 p_uv, duv_dx, duv_dy;
-        arch_project_world(world_pos, geo_n, dpx, dpy, inv_tile, p_uv, duv_dx, duv_dy, lut_t, lut_b);
+        arch_project_surface(has_local, to_world, world_pos, geo_n, dpx, dpy, tbn, inv_tile,
+            p_uv, duv_dx, duv_dy, lut_t, lut_b);
 
         if (quality >= 2 && has_derivs)
         {
@@ -218,6 +276,33 @@ void arch_pbr_eval(
             lut_rough   = clamp(lut_o.g, 0.0, 1.0);
             lut_mask    = clamp(lut_o.b, 0.0, 1.0);
             lut_alb_mul = clamp(0.5 + lut_o.a, 0.5, 1.5);
+            lut_fp0     = max(length(duv_dx * 512.0), length(duv_dy * 512.0));
+            lut_len_var = max(1.0 - dot(dec_n, dec_n), 0.0);
+
+            // Close-up millimeter-scale micro-grain octave (4x frequency, 90 deg rotated + shifted
+            // to eliminate beat patterns; zero taps beyond 5.5 WU ~ 17 m). Drives crisp 4K milled
+            // metal / mineral aggregate micro-structure even on coarse 256x256 2001 retail walls.
+            float micro_w = (1.0 - smoothstep(1.8, 5.5, cam_dist)) * em_damp;
+            if (micro_w > 0.01)
+            {
+                vec2 p_uv1   = vec2(-p_uv.y, p_uv.x) * 4.0 + vec2(0.37, 0.61);
+                vec2 duv1_dx = vec2(-duv_dx.y, duv_dx.x) * 4.0;
+                vec2 duv1_dy = vec2(-duv_dy.y, duv_dy.x) * 4.0;
+                vec4 lut_n1  = textureGrad(hit_textures[nonuniformEXT(lut_slots.x)], p_uv1, duv1_dx, duv1_dy);
+                vec4 lut_o1  = textureGrad(hit_textures[nonuniformEXT(lut_slots.y)], p_uv1, duv1_dx, duv1_dy);
+                vec3 dec_n1  = (lut_n1.rgb * 255.0 - vec3(128.0)) * (1.0 / 127.0);
+                vec2 s1_raw  = clamp(dec_n1.xy / max(dec_n1.z, 0.35), vec2(-1.0), vec2(1.0));
+                // Exact Jacobian of (u1, v1) = (-4*v, 4*u): (dh/du, dh/dv) aligns with (s1.y, -s1.x)
+                vec2 s1_rot  = vec2(s1_raw.y, -s1_raw.x);
+                float m_norm_w = (archetype == ARCH_MAT_CONCRETE_STONE || archetype == ARCH_MAT_MATTE_STRUCT)
+                    ? 0.58 : (archetype == ARCH_MAT_POLISHED_FLOOR ? 0.32 : 0.46);
+                lut_slope   += s1_rot * (m_norm_w * micro_w);
+                lut_ao      *= mix(1.0, clamp(lut_o1.r, 0.35, 1.0), 0.38 * micro_w);
+                float r1     = clamp(lut_o1.g, 0.0, 1.0);
+                lut_rough    = max(mix(lut_rough, 0.65 * lut_rough + 0.35 * r1, micro_w), r1 * 0.72 * micro_w);
+                lut_alb_mul *= mix(1.0, clamp(0.5 + lut_o1.a, 0.65, 1.35), 0.45 * micro_w);
+                lut_len_var += max(1.0 - dot(dec_n1, dec_n1), 0.0) * (m_norm_w * m_norm_w * micro_w * micro_w);
+            }
         }
         else
         {
@@ -233,27 +318,36 @@ void arch_pbr_eval(
     }
 #endif
 
-    // ---------- 2. Retail-Albedo Luminance Sobel / Laplacian Bevels & Seam Cavity AO ----------
+    // ---------- 2. High-Pass Contrast-Gated Retail Albedo Sobel (Panel Seams Only, Zero Grime Lumps) ----------
     vec2 bevel_slope = vec2(0.0);
     float seam_depth = 0.0;
     float edge_ridge = 0.0;
     float relief_w   = 0.0;
+    float alb_res_att = 1.0;
+    float var_bevel  = 0.0;
 
 #ifdef HIT_TEXTURES
     if (quality >= 2 && has_albedo && has_derivs)
     {
-        float cam_dist = length(eye - world_pos);
         float sobel_fade = 1.0 - smoothstep(14.0, 28.0, cam_dist);
         if (sobel_fade > 0.01)
         {
             uint a_slot = min(albedo_slot, HIT_TEXTURES - 1u);
             vec2 tex_sz = max(vec2(textureSize(hit_textures[nonuniformEXT(a_slot)], 0)), vec2(1.0));
-            float texel_fp = max(length(dst_dx * tex_sz), length(dst_dy * tex_sz));
+            vec2 a_tx = dst_dx * tex_sz;
+            vec2 a_ty = dst_dy * tex_sz;
+            float texel_fp = max(length(a_tx), length(a_ty));
             float alias_fade = 1.0 - smoothstep(1.2, 3.0, texel_fp);
             relief_w = sobel_fade * alias_fade * em_damp;
 
             if (relief_w > 0.01)
             {
+                // Exact camera-invariant world size of 1 retail albedo texel (cm/texel)
+                float a_tx2 = dot(a_tx, a_tx) + dot(a_ty, a_ty);
+                float w_alb_cm = (world_px2 > 1.0e-12 && a_tx2 > 1.0e-10)
+                    ? (sqrt(world_px2 / a_tx2) * 304.8) : 0.8;
+                alb_res_att = mix(1.0, 0.30, smoothstep(0.45, 2.0, w_alb_cm));
+
                 float step_k = clamp(texel_fp * 0.85, 0.75, 1.5);
                 vec2 inv_sz = 1.0 / tex_sz;
                 vec2 off_u = vec2(inv_sz.x * step_k, 0.0);
@@ -270,56 +364,127 @@ void arch_pbr_eval(
                 float gy = (lq - ln) * 0.5;
                 float l_avg = 0.25 * (lp + lm + lq + ln);
                 float lap = lc - l_avg;
-                float denom = max(l_avg, 0.14);
+                float denom = max(l_avg, 0.16);
 
+                // Strict relative-contrast edge gate: extracts true painted panel seams & bevel borders
+                // while rejecting low-contrast 2001 DXT grime / weathered concrete mottling -> zero orange-peel!
                 float g_len = length(vec2(gx, gy));
-                float g_gate = smoothstep(0.012, 0.050, g_len);
-                bevel_slope = clamp(vec2(gx, gy) * (g_gate / max(denom, 0.20)), vec2(-1.15), vec2(1.15));
-                seam_depth  = smoothstep(0.04, 0.52, clamp(-lap / denom, 0.0, 1.0));
-                edge_ridge  = smoothstep(0.04, 0.52, clamp( lap / denom, 0.0, 1.0));
+                float rel_g = g_len / denom;
+                float g_gate = smoothstep(0.14, 0.42, rel_g);
+                bevel_slope = clamp(vec2(gx, gy) * (g_gate / max(denom, 0.20)), vec2(-0.85), vec2(0.85));
+                seam_depth  = smoothstep(0.08, 0.52, clamp(-lap / denom, 0.0, 1.0));
+                edge_ridge  = smoothstep(0.12, 0.55, clamp( lap / denom, 0.0, 1.0));
+
+                // Analytic second-derivative curvature of the Sobel bevel across the pixel footprint
+                float d2u = lp - 2.0 * lc + lm;
+                float d2v = lq - 2.0 * lc + ln;
+                float bv_s = has_normal ? 0.18 : 0.40;
+                if (archetype == ARCH_MAT_POLISHED_FLOOR)
+                    bv_s *= 0.65;
+                else if (archetype == ARCH_MAT_CONCRETE_STONE || archetype == ARCH_MAT_MATTE_STRUCT)
+                    bv_s *= 0.72;
+                float bv_k = bv_s * relief_w * alb_res_att * g_gate / max(denom, 0.20);
+                var_bevel = 0.5 * (d2u * d2u + d2v * d2v) * (bv_k * bv_k) * min(texel_fp * texel_fp, 2.0);
             }
         }
     }
 #endif
 
-    // ---------- 3. Combine Retail Normal + Chamfered Bevel + Toksvig LUT Micro-Normal ----------
-    vec3 n_out = retail_shaded_n;
+    // ---------- 3. Frequency-Separated Retail Bump + Bevel + Dual-Scale LUT Normal + Exact Specular AA Variance ----------
+    vec3 n_out = geo_n;
+    float var_bump_deriv = 0.0;
+    float var_bump_mip   = 0.0;
+    float var_lut        = 0.0;
+
+    if (has_normal)
+    {
+        vec3 bump_tan = retail_shaded_n - geo_n * dot(retail_shaded_n, geo_n);
+        float bump_att = (archetype == ARCH_MAT_CONCRETE_STONE || archetype == ARCH_MAT_MATTE_STRUCT) ? 0.25 : 0.45;
+
+#ifdef HIT_TEXTURES
+        if (quality >= 2 && has_derivs && normal_slot > 0u && normal_slot < HIT_TEXTURES)
+        {
+            uint n_slot = min(normal_slot, HIT_TEXTURES - 1u);
+            vec2 b_sz = max(vec2(textureSize(hit_textures[nonuniformEXT(n_slot)], 0)), vec2(1.0));
+            vec2 b_tx = norm_dx * b_sz;
+            vec2 b_ty = norm_dy * b_sz;
+            float b_tx2 = dot(b_tx, b_tx) + dot(b_ty, b_ty);
+            float w_bump_cm = (world_px2 > 1.0e-12 && b_tx2 > 1.0e-10)
+                ? (sqrt(world_px2 / b_tx2) * 304.8) : 0.8;
+
+            // Frequency separation by physical world texel size (cm/texel):
+            // Crisp 512/1024 panel/circuit bump (<= 0.45 cm) retains 0.62x engraved relief;
+            // coarse 256x256 DXT wall bump (>= 1.8 cm, e.g. metal flat generic) attenuates to 0.22x
+            // (0.16x on concrete) so bloated 10-15 cm orange-peel lumps vanish while crisp 1mm LUT grain takes over.
+            float coarse_t = smoothstep(0.45, 1.80, w_bump_cm);
+            float att_fine = (archetype == ARCH_MAT_POLISHED_FLOOR) ? 0.56 : 0.62;
+            float att_coarse = (archetype == ARCH_MAT_CONCRETE_STONE || archetype == ARCH_MAT_MATTE_STRUCT)
+                ? 0.16 : (archetype == ARCH_MAT_POLISHED_FLOOR ? 0.28 : 0.22);
+            bump_att = mix(att_fine, att_coarse, coarse_t) * em_damp;
+
+            // Exact screen-space retail bump Jacobian across the pixel footprint (kills mip-0 disco-ball fireflies!)
+            if (dot(norm_dx, norm_dx) + dot(norm_dy, norm_dy) > 0.0)
+            {
+                vec3 bx_rgb = textureGrad(hit_textures[nonuniformEXT(n_slot)], norm_uv + norm_dx, norm_dx, norm_dy).rgb;
+                vec3 by_rgb = textureGrad(hit_textures[nonuniformEXT(n_slot)], norm_uv + norm_dy, norm_dx, norm_dy).rgb;
+                vec2 tc_xy = is_dx_tan ? ((retail_bump_rgb.xy * 255.0 - vec2(128.0)) * (1.0 / 127.0)) : (2.0 * retail_bump_rgb.xy - 1.0);
+                vec2 tx_xy = is_dx_tan ? ((bx_rgb.xy * 255.0 - vec2(128.0)) * (1.0 / 127.0)) : (2.0 * bx_rgb.xy - 1.0);
+                vec2 ty_xy = is_dx_tan ? ((by_rgb.xy * 255.0 - vec2(128.0)) * (1.0 / 127.0)) : (2.0 * by_rgb.xy - 1.0);
+                vec2 ds_x = (tx_xy - tc_xy) * bump_att;
+                vec2 ds_y = (ty_xy - tc_xy) * bump_att;
+                var_bump_deriv = 0.5 * (dot(ds_x, ds_x) + dot(ds_y, ds_y));
+            }
+        }
+#endif
+        n_out = geo_n + bump_tan * bump_att;
+        // Dead-zoned sub-pixel mip Toksvig variance: strips DXT 5:6:5 mip-0 quantization noise (< 0.035)
+        // while capturing true mip-1+ normal shortening at mid/far distance (primary & secondary parity).
+        var_bump_mip = (bump_att * bump_att) * max(raw_bump_var - 0.035, 0.0);
+    }
+
     if (quality >= 2)
     {
-        // Retail painted panel bevels (dialed back when Bungie already authored a dedicated bump map)
+        // Retail painted panel bevels (contrast-gated + world-texel attenuated)
         if (relief_w > 0.01 && dot(bevel_slope, bevel_slope) > 1.0e-6)
         {
             vec3 tu, tv;
             arch_uv_tangent_axes(geo_n, dpx, dpy, dst_dx, dst_dy, tbn, tu, tv);
-            float bevel_scale = has_normal ? 0.36 : 0.72;
+            float bevel_scale = has_normal ? 0.18 : 0.40;
             if (archetype == ARCH_MAT_POLISHED_FLOOR)
                 bevel_scale *= 0.65;
-            else if (archetype == ARCH_MAT_CONCRETE_STONE || archetype == ARCH_MAT_GRATE_CUTOUT)
-                bevel_scale *= 1.15;
-            n_out -= (tu * bevel_slope.x + tv * bevel_slope.y) * (bevel_scale * relief_w);
+            else if (archetype == ARCH_MAT_CONCRETE_STONE || archetype == ARCH_MAT_MATTE_STRUCT)
+                bevel_scale *= 0.72;
+            n_out -= (tu * bevel_slope.x + tv * bevel_slope.y) * (bevel_scale * relief_w * alb_res_att);
         }
 
-        // Pre-baked 4-faction LUT micro-detail slope
+        // Pre-baked 4-faction dual-scale Toksvig LUT micro-detail slope
         if (has_lut && dot(lut_slope, lut_slope) > 1.0e-6)
         {
             float lut_n_scale;
             if (is_biomass)
-                lut_n_scale = 0.56;
+                lut_n_scale = 0.52;
             else if (archetype == ARCH_MAT_CONCRETE_STONE)
-                lut_n_scale = 0.64;
+                lut_n_scale = 0.56;
             else if (archetype == ARCH_MAT_POLISHED_FLOOR)
-                lut_n_scale = 0.24;
+                lut_n_scale = 0.22;
             else if (faction == ARCH_FACTION_COVENANT)
-                lut_n_scale = 0.32;
+                lut_n_scale = 0.30;
             else if (faction == ARCH_FACTION_UNSC)
-                lut_n_scale = 0.46;
+                lut_n_scale = 0.42;
             else
-                lut_n_scale = 0.40;
+                lut_n_scale = 0.38;
 
             float ndv_guard = smoothstep(0.06, 0.28, max(dot(geo_n, view_dir), 0.0));
-            n_out += (lut_t * lut_slope.x + lut_b * lut_slope.y) * (lut_n_scale * ndv_guard * em_damp);
-        }
+            float eff_lut_scale = lut_n_scale * ndv_guard * em_damp;
+            n_out += (lut_t * lut_slope.x + lut_b * lut_slope.y) * eff_lut_scale;
 
+            vec2 eff_s = lut_slope * eff_lut_scale;
+            var_lut = lut_len_var * (eff_lut_scale * eff_lut_scale)
+                    + 0.30 * dot(eff_s, eff_s) * smoothstep(0.28, 1.35, lut_fp0);
+        }
+    }
+
+    {
         float n2 = dot(n_out, n_out);
         n_out = (n2 > 1.0e-8) ? (n_out * inversesqrt(n2)) : geo_n;
         if (dot(n_out, geo_n) < 0.15)
@@ -575,9 +740,9 @@ void arch_pbr_eval(
         alloy_f90 = mix(vec3(1.0), spec_tint.rgb, 0.25);
     }
 
-    // ---------- 6. Final Roughness, F0/F90 & Energy-Conserving Diffuse ----------
+    // ---------- 6. Final Roughness, Exact Kaplanyan-Hill Specular AA, F0/F90 & Diffuse ----------
     // Map Toksvig-mipped LUT micro-roughness across archetype [r_lo, r_hi] while honoring
-    // Toksvig mip broadening at distance (zero DXT bump_var bloat, zero distance shimmer).
+    // Toksvig mip broadening at distance.
     float lut_var = clamp((lut_rough - 0.16) * 2.4, 0.0, 1.0);
     float r_lut = max(mix(r_lo, r_hi, lut_var), lut_rough * 0.85);
     if (curated_rough >= 0.0)
@@ -586,9 +751,21 @@ void arch_pbr_eval(
         r_lut = max(clamp(cr + (lut_var - 0.5) * 0.12, max(cr * 0.88, 0.08), min(cr + 0.14, 0.95)),
                     lut_rough * 0.85);
     }
-    // Seams & grooves trap dust/oxidation (rougher); raised bevel lips catch crisp specular highlights (smoother)
-    float r_seam_delta = (0.14 * seam_depth - 0.06 * edge_ridge) * relief_w;
+    // Seams & grooves trap dust/oxidation (rougher); never sharpen 1-pixel ridges (prevents edge fireflies)
+    float r_seam_delta = 0.12 * seam_depth * relief_w;
     out_roughness = clamp(r_lut + r_seam_delta, max(r_lo * 0.85, 0.08), min(r_hi + 0.12, 0.95));
+
+    // Exact combined Kaplanyan-Hill (2016) + Toksvig normal-variance specular AA over the FINAL
+    // combined normal (geometry curvature + retail bump Jacobian + dead-zoned mip variance +
+    // Sobel bevel curvature + dual-scale LUT slope variance): alpha'^2 = alpha^2 + min(2 * var, cap).
+    float var_geo = (quality >= 2 && has_derivs) ? (0.5 * (dot(dnx, dnx) + dot(dny, dny))) : 0.0;
+    float var_total = var_geo + var_bump_deriv + var_bump_mip + var_bevel + var_lut;
+    if (!isnan(var_total) && !isinf(var_total) && var_total > 1.0e-6)
+    {
+        float r2 = out_roughness * out_roughness;
+        float a2_aa = clamp(r2 * r2 + min(2.0 * var_total, 0.28), 0.0, 1.0);
+        out_roughness = clamp(sqrt(sqrt(a2_aa)), out_roughness, 0.95);
+    }
 
     // Recessed seams slightly reduce metallic response (dirt/oxide in panel gaps)
     float eff_metal = clamp(metal_w * (1.0 - 0.40 * seam_depth * relief_w), 0.0, 0.98);
