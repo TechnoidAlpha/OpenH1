@@ -250,10 +250,10 @@ bool query_ground(float px, float py, out GroundHit hit)
         float rx = px - v0.x;
         float ry = py - v0.y;
         float bu = rx * v4.z - ry * v4.y;
-        if (bu < -1.0e-5 || bu > 1.00001)
+        if (bu < -2.0e-4 || bu > 1.0002)
             continue;
         float bv = v3.w * ry - v4.x * rx;
-        if (bv < -1.0e-5 || bu + bv > 1.00001)
+        if (bv < -2.0e-4 || bu + bv > 1.0002)
             continue;
 
         vec4 v1 = ground_tris.data[base + 1u];
@@ -379,14 +379,22 @@ void sample_base_tex(int ti, uint is_grass_name, float u, float v, uint biome, f
             vec4 c = mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
             vec3 rgb = clamp(c.rgb, 0.0, 1.0);
             soil_lin = rgb * rgb * (0.82 + 0.18 * rgb);
-            if (has_blend_a)
+            if (biome == BIOME_SNOW || biome == BIOME_VOLCANIC)
             {
-                grass_mask = clamp(1.0 - c.a, 0.0, 1.0);
+                grass_mask = 0.0;
             }
             else
             {
-                float gdom = smoothstep(0.012, 0.09, soil_lin.g - max(soil_lin.r, soil_lin.b) * 0.90);
-                grass_mask = (is_grass_name != 0u) ? max(0.85, gdom) : gdom;
+                // Match terrain_pbr.glsl 1:1: detect green-dominant turf pixels even when blend alpha
+                // is high on painted slope transitions so 3D grass never leaves bald holes where the
+                // underlying terrain shader renders grass canopy (zero leak onto orange dirt/sand!).
+                float gdom = (biome == BIOME_BEACH)
+                    ? smoothstep(0.015, 0.08, soil_lin.g - max(soil_lin.r, soil_lin.b) * 0.96)
+                    : smoothstep(0.012, 0.09, soil_lin.g - max(soil_lin.r, soil_lin.b) * 0.90);
+                if (has_blend_a)
+                    grass_mask = clamp(max(1.0 - c.a, gdom), 0.0, 1.0);
+                else
+                    grass_mask = (is_grass_name != 0u) ? max(0.85, gdom) : gdom;
             }
             return;
         }
@@ -430,15 +438,28 @@ uint compute_grass_tint(vec3 soil_lin, uint biome, uint proto_id, float straw_w,
         mg = clamp((0.97 + 0.08 * hue_j) * luma_j, 0.80, 1.15);
         mb = clamp((0.95 - 0.10 * hue_j) * luma_j, 0.76, 1.14);
     }
+    else if (proto_id == 3u)
+    {
+        // Tight value control for mid/far proto 3 meadow mats so distant hillsides stay unified
+        // with Bungie's underlying turf luminance instead of popping out as bright dots.
+        float mluma = 0.90 + 0.18 * r_luma;
+        float sr = clamp(soil_lin.r / 0.16, 0.80, 1.14);
+        float sg = clamp(soil_lin.g / 0.20, 0.82, 1.14);
+        float sb = clamp(soil_lin.b / 0.08, 0.76, 1.10);
+        float shift_w = (biome == BIOME_FOREST) ? (straw_w * 0.16) : (straw_w * 0.72);
+        mr = clamp((0.68 + 0.32 * sr + 0.18 * shift_w + 0.65 * hue_j) * mluma, 0.76, 1.12);
+        mg = clamp((0.70 + 0.30 * sg - 0.05 * shift_w - 0.05 * hue_j) * mluma, 0.76, 1.10);
+        mb = clamp((0.70 + 0.30 * sb - 0.05 * shift_w - 0.08 * hue_j) * mluma, 0.68, 1.06);
+    }
     else
     {
-        float sr = clamp(soil_lin.r / 0.16, 0.78, 1.32);
-        float sg = clamp(soil_lin.g / 0.20, 0.82, 1.32);
-        float sb = clamp(soil_lin.b / 0.08, 0.75, 1.28);
+        float sr = clamp(soil_lin.r / 0.16, 0.78, 1.24);
+        float sg = clamp(soil_lin.g / 0.20, 0.82, 1.24);
+        float sb = clamp(soil_lin.b / 0.08, 0.75, 1.18);
         float shift_w = (biome == BIOME_FOREST) ? (straw_w * 0.20) : straw_w;
-        mr = clamp((0.65 + 0.35 * sr + 0.34 * shift_w + hue_j) * luma_j, 0.78, 1.48);
-        mg = clamp((0.68 + 0.32 * sg - 0.06 * shift_w - 0.06 * hue_j) * luma_j, 0.76, 1.32);
-        mb = clamp((0.70 + 0.30 * sb - 0.04 * shift_w - 0.10 * hue_j) * luma_j, 0.70, 1.26);
+        mr = clamp((0.66 + 0.34 * sr + 0.28 * shift_w + hue_j) * luma_j, 0.76, 1.32);
+        mg = clamp((0.68 + 0.32 * sg - 0.06 * shift_w - 0.06 * hue_j) * luma_j, 0.76, 1.24);
+        mb = clamp((0.70 + 0.30 * sb - 0.05 * shift_w - 0.10 * hue_j) * luma_j, 0.68, 1.16);
     }
     return terrain_pack_tint_rgba8(mr, mg, mb, straw_w);
 }
@@ -614,6 +635,8 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
         0.62 * (0.5 + 0.5 * terrain_noise2(plx * 0.16, ply * 0.16, 613u)) +
         0.38 * (0.5 + 0.5 * terrain_noise2(plx * 0.52, ply * 0.52, 619u)), 0.0, 1.0);
     float slope_w = 1.0 - smoothstep(0.80, 0.965, gt.fn.z);
+    // Rolling grassy hillside factor (ramps 0..1 across 28..55 deg slopes where XY grid stretches)
+    float slope_hill = 1.0 - smoothstep(0.58, 0.88, gt.fn.z);
     float clump = 0.0;
     float grass_p = 0.0;
     float patch_dry = 0.0;
@@ -655,10 +678,12 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
         {
             clump = clamp(0.46 + 0.60 * terrain_noise2(plx * 1.15, ply * 0.72, 251u) +
                           0.28 * terrain_noise2(plx * 2.60, ply * 2.60, 257u), 0.0, 1.0);
-            float interior = smoothstep(0.24, 0.44, grass_mask);
-            float border_p = clamp((grass_mask - 0.08) * 3.10, 0.0, 1.0) * (0.34 + 0.66 * clump);
-            float meadow_p = (0.78 + 0.22 * macro_clump) * (0.92 + 0.08 * clump);
+            float interior = smoothstep(0.18, 0.36, grass_mask);
+            float border_p = smoothstep(0.07, 0.30, grass_mask) * (0.50 + 0.50 * clump);
+            float meadow_p = mix(0.92, 1.0, 0.55 * macro_clump + 0.45 * clump);
             grass_p = mix(border_p, meadow_p, interior);
+            if (slope_hill > 0.01)
+                grass_p = max(grass_p, smoothstep(0.10, 0.28, grass_mask) * (0.94 + 0.06 * slope_hill));
             if (rock_collar > 0.05)
             {
                 float collar_p = rock_collar * 0.62 * (0.38 + 0.62 * clump);
@@ -673,32 +698,37 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
         if (grass_mask <= 0.09)
             return;
         clump = clamp(0.48 + 0.55 * terrain_noise2(plx * 1.20, ply * 0.80, 251u), 0.0, 1.0);
-        float interior = smoothstep(0.24, 0.42, grass_mask);
-        float border_p = clamp((grass_mask - 0.09) * 3.00, 0.0, 1.0) * (0.32 + 0.68 * clump);
-        float meadow_p = (0.78 + 0.22 * macro_clump) * (0.92 + 0.08 * clump);
+        float interior = smoothstep(0.18, 0.36, grass_mask);
+        float border_p = smoothstep(0.08, 0.30, grass_mask) * (0.48 + 0.52 * clump);
+        float meadow_p = mix(0.92, 1.0, 0.55 * macro_clump + 0.45 * clump);
         grass_p = mix(border_p, meadow_p, interior);
+        if (slope_hill > 0.01)
+            grass_p = max(grass_p, smoothstep(0.11, 0.28, grass_mask) * (0.94 + 0.06 * slope_hill));
     }
     else
     {
         clump = clamp(0.56 + 0.44 * terrain_noise2(plx * 1.35, ply * 1.35, 251u), 0.25, 1.0);
-        float interior = smoothstep(0.22, 0.40, grass_mask);
-        float border_p = clamp(0.38 + 0.62 * grass_mask, 0.0, 0.96) * (0.68 + 0.32 * clump);
-        float meadow_p = (0.78 + 0.22 * macro_clump) * (0.90 + 0.10 * clump);
+        float interior = smoothstep(0.18, 0.34, grass_mask);
+        float border_p = clamp(0.46 + 0.54 * grass_mask, 0.0, 0.98) * (0.76 + 0.24 * clump);
+        float meadow_p = mix(0.92, 1.0, 0.55 * macro_clump + 0.45 * clump);
         grass_p = mix(border_p, meadow_p, interior);
+        if (slope_hill > 0.01)
+            grass_p = max(grass_p, smoothstep(0.10, 0.26, grass_mask) * (0.94 + 0.06 * slope_hill));
     }
 
     uint soil_pk = pack_soil_meta(soil_lin, rock_collar);
 
-    // --- Emit Tier 2 Midfield/Far Macro-Tuft (proto_id = 3) into its own dedicated HitTable slice ---
+    // --- Emit Tier 2 Midfield/Far Wild Meadow Mat (proto_id = 3) into its own dedicated HitTable slice ---
     if (want_macro && !is_collar_skirt)
     {
+        float macro_border = smoothstep(0.09, 0.36, grass_mask);
         float macro_p;
         if (biome == BIOME_DESERT)
-            macro_p = clamp((grass_mask - 0.10) * 3.40, 0.0, 1.0) * (0.82 + 0.18 * macro_clump);
+            macro_p = mix(macro_border * (0.55 + 0.45 * macro_clump), 0.90 + 0.10 * macro_clump, smoothstep(0.20, 0.42, grass_mask));
         else if (biome == BIOME_BEACH)
-            macro_p = clamp((grass_mask - 0.09) * 3.20, 0.0, 1.0) * (0.80 + 0.20 * macro_clump);
+            macro_p = mix(macro_border * (0.52 + 0.48 * macro_clump), 0.88 + 0.12 * macro_clump, smoothstep(0.20, 0.42, grass_mask));
         else
-            macro_p = clamp(0.45 + 0.55 * grass_mask, 0.0, 0.98) * (0.82 + 0.18 * macro_clump);
+            macro_p = clamp(0.52 + 0.48 * grass_mask, 0.0, 0.98) * (0.88 + 0.12 * macro_clump);
 
         uint mc_h = terrain_hash_u32(jh ^ 0x6a09e667u);
         float mc_roll = float(mc_h & 0xFFFFu) * (1.0 / 65535.0);
@@ -709,20 +739,24 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
             float mr_sz   = float(mc_h >> 16u) * (1.0 / 65535.0);
             float mr_pal  = float(mh2 & 0xFFFFu) * (1.0 / 65535.0);
             float mr_luma = float(mh2 >> 16u) * (1.0 / 65535.0);
-            float m_yaw   = float(mh3 >> 16u) * (TWO_PI / 65535.0);
-            float mb_dry  = 1.0 - smoothstep(0.10, 0.42, grass_mask);
+            // Coherent valley wind-flow yaw with broad organic swirl + per-mat variation (breaks starburst grid!)
+            float swirl = terrain_noise2(plx * 0.22, ply * 0.22, 701u) * 0.95;
+            float m_yaw = -0.608 + swirl + (float(mh3 >> 16u) * (1.0 / 65535.0) - 0.5) * 1.15;
+            float mb_dry = 1.0 - smoothstep(0.10, 0.40, grass_mask);
             float m_straw;
             if (biome == BIOME_DESERT)
-                m_straw = clamp(0.14 + 0.42 * mb_dry + 0.24 * rock_collar, 0.0, 0.68);
+                m_straw = clamp(0.08 + 0.34 * mb_dry + 0.20 * rock_collar, 0.0, 0.54);
             else if (biome == BIOME_BEACH)
-                m_straw = clamp(0.12 + 0.34 * mb_dry + 0.18 * rock_collar, 0.0, 0.52);
+                m_straw = clamp(0.08 + 0.28 * mb_dry + 0.16 * rock_collar, 0.0, 0.44);
             else
-                m_straw = clamp(0.06 + 0.10 * mb_dry, 0.0, 0.16);
+                m_straw = clamp(0.04 + 0.10 * mb_dry, 0.0, 0.14);
 
-            float m_edge = 0.78 + 0.22 * smoothstep(0.10, 0.42, grass_mask);
-            float m_clump_h = 0.88 + 0.28 * macro_clump;
-            float m_base = (biome == BIOME_DESERT) ? (0.94 + 0.28 * mr_sz) : (1.04 + 0.32 * mr_sz);
-            float m_scale = m_base * m_edge * m_clump_h;
+            // Wide overlapping meadow mats with organic scale clustering & smooth trail-edge taper
+            float m_edge = mix(0.62, 1.0, smoothstep(0.09, 0.38, grass_mask));
+            float m_clump_h = 0.82 + 0.38 * macro_clump;
+            float m_slope_cov = 1.0 / clamp(gt.fn.z, 0.78, 1.0);
+            float m_base = (biome == BIOME_DESERT) ? (0.86 + 0.48 * mr_sz) : (0.94 + 0.50 * mr_sz);
+            float m_scale = m_base * m_edge * m_clump_h * m_slope_cov;
             uint m_tint = compute_grass_tint(soil_lin, biome, 3u, m_straw, mr_pal, mr_luma);
             emit_instance(vec3(px, py, gt.z), gt.fn, m_yaw, m_scale, m_tint, 3u, TIER_COARSE_GRASS, lod_q_macro, soil_pk);
         }
@@ -826,14 +860,57 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
         proto_id = cell_h & 1u;
     }
 
-    float edge_f = 0.72 + 0.28 * smoothstep(0.08, 0.40, grass_mask);
-    float clump_h = 0.86 + 0.34 * (0.55 * macro_clump + 0.45 * clump);
+    float edge_f = 0.72 + 0.28 * smoothstep(0.08, 0.38, grass_mask);
+    float clump_h = 0.86 + 0.30 * (0.55 * macro_clump + 0.45 * clump);
     float dry_scale = 1.0 - (biome == BIOME_DESERT ? 0.10 : 0.06) * straw_w;
     float base_scale = is_coarse ? (1.12 + 0.28 * r_sz) : (0.96 + 0.26 * r_sz);
-    float scale = is_collar_skirt ? (base_scale * (0.78 + 0.36 * clump)) : (base_scale * edge_f * clump_h * dry_scale);
+    float slope_cov = is_collar_skirt ? 1.0 : (1.0 / clamp(gt.fn.z, 0.76, 1.0));
+    float scale = is_collar_skirt ? (base_scale * (0.78 + 0.36 * clump)) : (base_scale * edge_f * clump_h * dry_scale * slope_cov);
     uint tint = compute_grass_tint(soil_lin, biome, proto_id, straw_w, r_pal, r_luma);
 
     emit_instance(vec3(px, py, gt.z), gt.fn, yaw, scale, tint, proto_id, tier, lod_q, soil_pk);
+
+    // Wave 53.5B: Slope-projection area compensation on near foreground grassy hillsides (d < 7.5 wu,
+    // slope > ~30 deg / gt.fn.z < 0.86). Horizontal XY stepping stretches surface spacing by 1/fn.z;
+    // emitting one verified companion clump 0.48*GRASS_STEP along the slope gradient closes bald
+    // hillside gaps without ever leaking onto bare dirt, cliffs, snow, or volcanic rock!
+    if (ring_mode == 0u && !is_collar_skirt && grass_mask > 0.14 && gt.fn.z < 0.86 && d2 < 7.50 * 7.50)
+    {
+        float gxy_len = length(gt.fn.xy);
+        if (gxy_len > 1.0e-4)
+        {
+            vec2 sdir = gt.fn.xy / gxy_len;
+            vec2 sperp = vec2(-sdir.y, sdir.x);
+            float sgn = (((uint(gx) ^ uint(gy)) & 1u) == 0u) ? 1.0 : -1.0;
+            float lat_j = (r_pal - 0.5) * 0.28 * GRASS_STEP;
+            float px2 = px + sdir.x * (sgn * 0.48 * GRASS_STEP) + sperp.x * lat_j;
+            float py2 = py + sdir.y * (sgn * 0.48 * GRASS_STEP) + sperp.y * lat_j;
+            GroundHit gt2;
+            if (query_ground(px2, py2, gt2) && gt2.fn.z >= 0.55)
+            {
+                bool water_ok = !(biome == BIOME_BEACH && has_water_z && gt2.z < water_z + 0.25);
+                float rn2 = 0.0, rc2 = 0.0;
+                bool rock_ok = (ubo.target_words.z == 0u) || !check_rocks(px2, py2, gt2.z, 0.18, rn2, rc2);
+                if (water_ok && rock_ok)
+                {
+                    int bt2 = find_base_tex(gt2.mat);
+                    float pn2 = (bt2 >= 0) ? 0.0 : terrain_noise2(px2 * 0.18, py2 * 0.18, 743u);
+                    vec3 soil2;
+                    float gm2;
+                    sample_base_tex(bt2, gt2.is_grass_name, gt2.u, gt2.v, biome, pn2, soil2, gm2);
+                    if (gm2 > 0.14)
+                    {
+                        uint p2 = (proto_id ^ 1u) & 1u;
+                        float yaw2 = fract(yaw * (1.0 / TWO_PI) + 0.37) * TWO_PI;
+                        float scale2 = clamp(scale * 0.90, 0.80, 1.42);
+                        uint tint2 = compute_grass_tint(soil2, biome, p2, straw_w * 0.85, r_luma, r_sz);
+                        uint soil_pk2 = pack_soil_meta(soil2, rc2);
+                        emit_instance(vec3(px2, py2, gt2.z), gt2.fn, yaw2, scale2, tint2, p2, TIER_FINE_GRASS, lod_q, soil_pk2);
+                    }
+                }
+            }
+        }
+    }
 }
 
 void eval_stone_cell(int gx, int gy, bool is_outer)

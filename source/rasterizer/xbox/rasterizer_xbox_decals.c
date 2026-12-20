@@ -365,6 +365,16 @@ struct decal_draw_kept
 	place in that cluster's list */
 	unsigned long order_serial;
 	long order_position;
+	/* port: cached PBR blood classification & static world-space geometry
+	computed once in rasterizer_decal_draw_kept instead of scanning tag names
+	and quad geometry on all 8192 decals every frame.
+	blood_flags: bit 0 = is_blood, bit 1 = is_smear, bits 4..7 = species. */
+	byte blood_flags;
+	float blood_normal[3];
+	float blood_tangent[3];
+	float blood_radius;
+	float blood_slab_depth;
+	float blood_aspect;
 };
 
 static struct decal_draw_kept decal_draw_kepts[MAXIMUM_DECALS_PER_MAP];
@@ -529,6 +539,9 @@ static boolean rasterizer_decal_blend_function_commutes(
 		framebuffer_blend_function == _shader_framebuffer_blend_function_reverse_subtract;
 }
 
+static boolean rasterizer_decal_is_blood_bitmap(long bitmap_group_index);
+static boolean rasterizer_decal_name_has_ci(char const *hay, char const *needle);
+
 /* port: what is kept of the decal for drawing it (decal_draw_kept), made
 again if what is kept is another's or none */
 static struct decal_draw_kept *rasterizer_decal_draw_kept(
@@ -562,6 +575,7 @@ static struct decal_draw_kept *rasterizer_decal_draw_kept(
 			0xFFFFFFFF;
 		kept->vertex_slot = NONE;
 		kept->order_serial = 0;
+		kept->blood_flags = 0;
 		IDirect3DVertexBuffer8_Lock(local_d3d_vertex_buffer, 0, 0, &vertex_data, D3DLOCK_READONLY);
 		if (vertex_data && vertex_count > 0 && vertex_offset % sizeof(struct decal_vertex) == 0 &&
 			vertex_offset / sizeof(struct decal_vertex) + vertex_count <= DECAL_VERTEX_SLOTS)
@@ -584,6 +598,124 @@ static struct decal_draw_kept *rasterizer_decal_draw_kept(
 				floats[5] = (real)(short)(vertex->texcoord >> 16) / 32767.0f;
 				floats[6] = 0.0f;
 				floats[7] = 1.0f;
+			}
+		}
+		if (rasterizer_decal_is_blood_bitmap(kept->map_index))
+		{
+			char const *bname = tag_get_name(kept->map_index);
+			char const *dname = decal->definition_index != NONE ? tag_get_name(decal->definition_index) : NULL;
+			unsigned int species = 0u;
+			byte flags = 1u;
+			float aspect = 1.0f;
+
+			if (rasterizer_decal_name_has_ci(bname, "elite") || rasterizer_decal_name_has_ci(dname, "elite"))
+				species = 1u; /* ELITE */
+			else if (rasterizer_decal_name_has_ci(bname, "grunt") || rasterizer_decal_name_has_ci(dname, "grunt"))
+				species = 2u; /* GRUNT */
+			else if (rasterizer_decal_name_has_ci(bname, "hunter glow") || rasterizer_decal_name_has_ci(dname, "hunter glow") ||
+				rasterizer_decal_name_has_ci(bname, "glowingdrip") || rasterizer_decal_name_has_ci(dname, "glowingdrip"))
+				species = 4u; /* HUNTER_GLOW */
+			else if (rasterizer_decal_name_has_ci(bname, "hunter") || rasterizer_decal_name_has_ci(dname, "hunter"))
+				species = 3u; /* HUNTER */
+			else if (rasterizer_decal_name_has_ci(bname, "flood") || rasterizer_decal_name_has_ci(dname, "flood"))
+				species = 5u; /* FLOOD */
+			else if (rasterizer_decal_name_has_ci(bname, "engineer") || rasterizer_decal_name_has_ci(bname, "jackal") ||
+				rasterizer_decal_name_has_ci(dname, "engineer") || rasterizer_decal_name_has_ci(dname, "jackal"))
+				species = 6u; /* JACKAL / ENGINEER */
+			if (rasterizer_decal_name_has_ci(bname, "smear") || rasterizer_decal_name_has_ci(dname, "smear"))
+			{
+				flags |= 2u;
+				aspect = 1.80f;
+			}
+			kept->blood_flags = (byte)(flags | ((species & 0xFu) << 4));
+			kept->blood_aspect = aspect;
+
+			if (kept->vertex_slot != NONE)
+			{
+				float nx = 0.0f, ny = 0.0f, nz = 0.0f;
+				float tx = 1.0f, ty = 0.0f, tz = 0.0f;
+				float nlen, tlen, dot_tn;
+				float dx, dy, dz, span, radius, slab_depth;
+				long q, vbase = kept->vertex_slot;
+
+				for (q = 0; q < (long)decal->quad_count && q < 16; q++)
+				{
+					float const *v0 = decal_vertex_floats[vbase + q * 4 + 0];
+					float const *v1 = decal_vertex_floats[vbase + q * 4 + 1];
+					float const *v2 = decal_vertex_floats[vbase + q * 4 + 2];
+					float e1x = v1[0] - v0[0], e1y = v1[1] - v0[1], e1z = v1[2] - v0[2];
+					float e2x = v2[0] - v0[0], e2y = v2[1] - v0[1], e2z = v2[2] - v0[2];
+
+					nx += e1y * e2z - e1z * e2y;
+					ny += e1z * e2x - e1x * e2z;
+					nz += e1x * e2y - e1y * e2x;
+					if (q == 0)
+					{
+						tx = e1x;
+						ty = e1y;
+						tz = e1z;
+					}
+				}
+				nlen = sqrtf(nx * nx + ny * ny + nz * nz);
+				if (nlen > 1.0e-6f)
+				{
+					nx /= nlen;
+					ny /= nlen;
+					nz /= nlen;
+				}
+				else
+				{
+					nx = 0.0f;
+					ny = 0.0f;
+					nz = 1.0f;
+				}
+				dot_tn = tx * nx + ty * ny + tz * nz;
+				tx -= nx * dot_tn;
+				ty -= ny * dot_tn;
+				tz -= nz * dot_tn;
+				tlen = sqrtf(tx * tx + ty * ty + tz * tz);
+				if (tlen > 1.0e-5f)
+				{
+					tx /= tlen;
+					ty /= tlen;
+					tz /= tlen;
+				}
+				else if (fabsf(nz) < 0.9f)
+				{
+					float il = 1.0f / sqrtf(nx * nx + ny * ny);
+					tx = -ny * il;
+					ty = nx * il;
+					tz = 0.0f;
+				}
+				else
+				{
+					tx = 1.0f;
+					ty = 0.0f;
+					tz = 0.0f;
+				}
+				dx = kept->bounds[1] - kept->bounds[0];
+				dy = kept->bounds[3] - kept->bounds[2];
+				dz = kept->bounds[5] - kept->bounds[4];
+				span = dx > dy ? (dx > dz ? dx : dz) : (dy > dz ? dy : dz);
+				radius = (0.50f * span) / aspect;
+				if (radius < 0.06f)
+					radius = 0.06f;
+				if (radius > 0.36f)
+					radius = 0.36f;
+				slab_depth = radius * 0.34f;
+				if (slab_depth < 0.045f)
+					slab_depth = 0.045f;
+				if (slab_depth > 0.13f)
+					slab_depth = 0.13f;
+
+				kept->blood_normal[0] = nx;
+				kept->blood_normal[1] = ny;
+				kept->blood_normal[2] = nz;
+				kept->blood_tangent[0] = tx;
+				kept->blood_tangent[1] = ty;
+				kept->blood_tangent[2] = tz;
+				kept->blood_radius = radius;
+				kept->blood_slab_depth = slab_depth;
 			}
 		}
 	}
@@ -1200,9 +1332,12 @@ static boolean rasterizer_decal_name_has_ci(char const *hay, char const *needle)
 }
 
 /* port: world-space path-traced PBR blood collector (Track 3).
-Reads live blood decals from global_decal_data + cached quad geometry into out_decals
-(struct world_rt_blood_decal: 16 floats/uint32s = 64 bytes each) and enables suppression
-of Halo's 2001 2D sprite-sheet blood quads in _rasterizer_decals_draw(). */
+Reads live blood decals from global_decal_data + cached blood metadata in
+decal_draw_kepts into out_decals (struct world_rt_blood_decal: 16 floats/uint32s
+= 64 bytes each) using an O(log K) max-heap on age_sec to keep the K newest
+decals, and enables suppression of Halo's 2001 2D sprite-sheet blood quads in
+_rasterizer_decals_draw(). */
+#define DECAL_PBR_BLOOD_HEAP_MAX 512u
 unsigned int rasterizer_decals_port_collect_blood_pbr(void *out_decals, unsigned int maximum, int enable)
 {
 	struct pbr_blood_record
@@ -1218,7 +1353,15 @@ unsigned int rasterizer_decals_port_collect_blood_pbr(void *out_decals, unsigned
 		float intensity;
 		float slab_depth;
 	};
+	struct pbr_blood_heap_item
+	{
+		float age_sec;
+		float intensity;
+		long decal_index;
+	};
 	struct pbr_blood_record *dst = (struct pbr_blood_record *)out_decals;
+	struct pbr_blood_heap_item heap[DECAL_PBR_BLOOD_HEAP_MAX];
+	unsigned int use_heap;
 	unsigned int count = 0u;
 	unsigned int oldest_slot = 0u;
 	float oldest_age = -1.0f;
@@ -1233,6 +1376,7 @@ unsigned int rasterizer_decals_port_collect_blood_pbr(void *out_decals, unsigned
 
 	rasterizer_decal_pbr_blood_active = 1;
 	now_ticks = game_time_get();
+	use_heap = (maximum <= DECAL_PBR_BLOOD_HEAP_MAX) ? 1u : 0u;
 
 	for (decal_index = data_next_index(global_decal_data, NONE);
 		decal_index != NONE;
@@ -1240,25 +1384,15 @@ unsigned int rasterizer_decals_port_collect_blood_pbr(void *out_decals, unsigned
 	{
 		struct decal_datum *decal = DECAL_GET(decal_index);
 		struct decal_draw_kept *kept;
-		char const *bname;
-		char const *dname;
-		unsigned int species = 0u;
-		unsigned int flags = 0u;
-		unsigned int slot;
 		unsigned long alpha_byte;
 		float intensity_f;
-		float nx = 0.0f, ny = 0.0f, nz = 0.0f;
-		float tx = 1.0f, ty = 0.0f, tz = 0.0f;
-		float nlen, tlen, dot_tn;
-		float dx, dy, dz, span, radius, aspect, slab_depth;
-		float cx, cy, cz, age_sec;
-		long q, vbase;
+		float age_sec;
 
 		if (!decal || decal->cluster_index == NONE || decal->quad_count <= 0 ||
 			decal->definition_index == NONE)
 			continue;
 		kept = rasterizer_decal_draw_kept(decal_index);
-		if (!kept || kept->vertex_slot == NONE || !rasterizer_decal_is_blood_bitmap(kept->map_index))
+		if (!kept || kept->vertex_slot == NONE || !(kept->blood_flags & 1u))
 			continue;
 
 		alpha_byte = (decal->intensity * (decal->color >> 24) + 127ul) >> 8;
@@ -1269,166 +1403,133 @@ unsigned int rasterizer_decals_port_collect_blood_pbr(void *out_decals, unsigned
 		age_sec = (float)(now_ticks - decal->creation_time) * (1.0f / 30.0f);
 		if (age_sec < 0.0f)
 			age_sec = 0.0f;
-		if (count >= maximum && age_sec >= oldest_age)
-			continue;
 
-		bname = tag_get_name(kept->map_index);
-		dname = tag_get_name(decal->definition_index);
-
-		if (rasterizer_decal_name_has_ci(bname, "elite") || rasterizer_decal_name_has_ci(dname, "elite"))
-			species = 1u; /* ELITE */
-		else if (rasterizer_decal_name_has_ci(bname, "grunt") || rasterizer_decal_name_has_ci(dname, "grunt"))
-			species = 2u; /* GRUNT */
-		else if (rasterizer_decal_name_has_ci(bname, "hunter glow") || rasterizer_decal_name_has_ci(dname, "hunter glow") ||
-			rasterizer_decal_name_has_ci(bname, "glowingdrip") || rasterizer_decal_name_has_ci(dname, "glowingdrip"))
-			species = 4u; /* HUNTER_GLOW */
-		else if (rasterizer_decal_name_has_ci(bname, "hunter") || rasterizer_decal_name_has_ci(dname, "hunter"))
-			species = 3u; /* HUNTER */
-		else if (rasterizer_decal_name_has_ci(bname, "flood") || rasterizer_decal_name_has_ci(dname, "flood"))
-			species = 5u; /* FLOOD */
-		else if (rasterizer_decal_name_has_ci(bname, "engineer") || rasterizer_decal_name_has_ci(bname, "jackal") ||
-			rasterizer_decal_name_has_ci(dname, "engineer") || rasterizer_decal_name_has_ci(dname, "jackal"))
-			species = 6u; /* JACKAL / ENGINEER */
-		else
-			species = 0u; /* HUMAN */
-
-		aspect = 1.0f;
-		if (rasterizer_decal_name_has_ci(bname, "smear") || rasterizer_decal_name_has_ci(dname, "smear"))
+		if (use_heap)
 		{
-			flags |= (1u << 8); /* WORLD_RT_BLOOD_FLAG_SMEAR */
-			aspect = 1.80f;
-		}
-
-		/* Area-weighted world-space surface normal & UV-aligned smear tangent from clipped quads */
-		vbase = kept->vertex_slot;
-		for (q = 0; q < (long)decal->quad_count && q < 16; q++)
-		{
-			float const *v0 = decal_vertex_floats[vbase + q * 4 + 0];
-			float const *v1 = decal_vertex_floats[vbase + q * 4 + 1];
-			float const *v2 = decal_vertex_floats[vbase + q * 4 + 2];
-			float e1x = v1[0] - v0[0], e1y = v1[1] - v0[1], e1z = v1[2] - v0[2];
-			float e2x = v2[0] - v0[0], e2y = v2[1] - v0[1], e2z = v2[2] - v0[2];
-			float qnx = e1y * e2z - e1z * e2y;
-			float qny = e1z * e2x - e1x * e2z;
-			float qnz = e1x * e2y - e1y * e2x;
-
-			nx += qnx;
-			ny += qny;
-			nz += qnz;
-			if (q == 0)
+			if (count < maximum)
 			{
-				tx = e1x;
-				ty = e1y;
-				tz = e1z;
-			}
-		}
-		nlen = sqrtf(nx * nx + ny * ny + nz * nz);
-		if (nlen > 1.0e-6f)
-		{
-			nx /= nlen;
-			ny /= nlen;
-			nz /= nlen;
-		}
-		else
-		{
-			nx = 0.0f;
-			ny = 0.0f;
-			nz = 1.0f;
-		}
-		/* Orthogonalize tangent against surface normal */
-		dot_tn = tx * nx + ty * ny + tz * nz;
-		tx -= nx * dot_tn;
-		ty -= ny * dot_tn;
-		tz -= nz * dot_tn;
-		tlen = sqrtf(tx * tx + ty * ty + tz * tz);
-		if (tlen > 1.0e-5f)
-		{
-			tx /= tlen;
-			ty /= tlen;
-			tz /= tlen;
-		}
-		else if (fabsf(nz) < 0.9f)
-		{
-			/* fallback horizontal tangent */
-			float il = 1.0f / sqrtf(nx * nx + ny * ny);
-			tx = -ny * il;
-			ty = nx * il;
-			tz = 0.0f;
-		}
-		else
-		{
-			tx = 1.0f;
-			ty = 0.0f;
-			tz = 0.0f;
-		}
-
-		dx = kept->bounds[1] - kept->bounds[0];
-		dy = kept->bounds[3] - kept->bounds[2];
-		dz = kept->bounds[5] - kept->bounds[4];
-		span = dx > dy ? (dx > dz ? dx : dz) : (dy > dz ? dy : dz);
-		radius = (0.50f * span) / aspect;
-		if (radius < 0.06f)
-			radius = 0.06f;
-		if (radius > 0.36f)
-			radius = 0.36f;
-		slab_depth = radius * 0.34f;
-		if (slab_depth < 0.045f)
-			slab_depth = 0.045f;
-		if (slab_depth > 0.13f)
-			slab_depth = 0.13f;
-
-		cx = decal->position.x;
-		cy = decal->position.y;
-		cz = decal->position.z;
-
-		if (count < maximum)
-		{
-			slot = count;
-			count++;
-			if (age_sec > oldest_age)
-			{
-				oldest_age = age_sec;
-				oldest_slot = slot;
-			}
-		}
-		else
-		{
-			slot = oldest_slot;
-		}
-
-		dst[slot].pos[0] = cx;
-		dst[slot].pos[1] = cy;
-		dst[slot].pos[2] = cz;
-		dst[slot].radius = radius;
-		dst[slot].normal[0] = nx;
-		dst[slot].normal[1] = ny;
-		dst[slot].normal[2] = nz;
-		dst[slot].age_sec = age_sec;
-		dst[slot].tangent[0] = tx;
-		dst[slot].tangent[1] = ty;
-		dst[slot].tangent[2] = tz;
-		dst[slot].aspect = aspect;
-		dst[slot].species_flags = species | flags;
-		dst[slot].seed = ((unsigned int)DATUM_INDEX_TO_ABSOLUTE_INDEX(decal_index) * 2654435761u) ^
-			((unsigned int)decal->creation_time * 2246822519u) ^
-			((unsigned int)decal->sprite_index * 3266489917u) ^ 1u;
-		dst[slot].intensity = intensity_f;
-		dst[slot].slab_depth = slab_depth;
-
-		if (slot == oldest_slot && count >= maximum)
-		{
-			unsigned int i;
-
-			oldest_slot = 0u;
-			oldest_age = dst[0].age_sec;
-			for (i = 1u; i < count; i++)
-			{
-				if (dst[i].age_sec > oldest_age)
+				unsigned int pos = count++;
+				while (pos > 0u)
 				{
-					oldest_age = dst[i].age_sec;
-					oldest_slot = i;
+					unsigned int parent = (pos - 1u) >> 1;
+					if (heap[parent].age_sec >= age_sec)
+						break;
+					heap[pos] = heap[parent];
+					pos = parent;
+				}
+				heap[pos].age_sec = age_sec;
+				heap[pos].intensity = intensity_f;
+				heap[pos].decal_index = decal_index;
+			}
+			else if (age_sec < heap[0].age_sec)
+			{
+				unsigned int pos = 0u;
+				for (;;)
+				{
+					unsigned int left = pos * 2u + 1u;
+					unsigned int right = left + 1u;
+					unsigned int largest = left;
+
+					if (left >= count)
+						break;
+					if (right < count && heap[right].age_sec > heap[left].age_sec)
+						largest = right;
+					if (heap[largest].age_sec <= age_sec)
+						break;
+					heap[pos] = heap[largest];
+					pos = largest;
+				}
+				heap[pos].age_sec = age_sec;
+				heap[pos].intensity = intensity_f;
+				heap[pos].decal_index = decal_index;
+			}
+		}
+		else
+		{
+			unsigned int slot;
+
+			if (count >= maximum && age_sec >= oldest_age)
+				continue;
+			if (count < maximum)
+			{
+				slot = count++;
+				if (age_sec > oldest_age)
+				{
+					oldest_age = age_sec;
+					oldest_slot = slot;
 				}
 			}
+			else
+			{
+				slot = oldest_slot;
+			}
+			dst[slot].pos[0] = decal->position.x;
+			dst[slot].pos[1] = decal->position.y;
+			dst[slot].pos[2] = decal->position.z;
+			dst[slot].radius = kept->blood_radius;
+			dst[slot].normal[0] = kept->blood_normal[0];
+			dst[slot].normal[1] = kept->blood_normal[1];
+			dst[slot].normal[2] = kept->blood_normal[2];
+			dst[slot].age_sec = age_sec;
+			dst[slot].tangent[0] = kept->blood_tangent[0];
+			dst[slot].tangent[1] = kept->blood_tangent[1];
+			dst[slot].tangent[2] = kept->blood_tangent[2];
+			dst[slot].aspect = kept->blood_aspect;
+			dst[slot].species_flags = ((unsigned int)(kept->blood_flags >> 4) & 0xFu) |
+				((kept->blood_flags & 2u) ? (1u << 8) : 0u);
+			dst[slot].seed = ((unsigned int)DATUM_INDEX_TO_ABSOLUTE_INDEX(decal_index) * 2654435761u) ^
+				((unsigned int)decal->creation_time * 2246822519u) ^
+				((unsigned int)decal->sprite_index * 3266489917u) ^ 1u;
+			dst[slot].intensity = intensity_f;
+			dst[slot].slab_depth = kept->blood_slab_depth;
+
+			if (slot == oldest_slot && count >= maximum)
+			{
+				unsigned int i;
+
+				oldest_slot = 0u;
+				oldest_age = dst[0].age_sec;
+				for (i = 1u; i < count; i++)
+				{
+					if (dst[i].age_sec > oldest_age)
+					{
+						oldest_age = dst[i].age_sec;
+						oldest_slot = i;
+					}
+				}
+			}
+		}
+	}
+
+	if (use_heap)
+	{
+		unsigned int i;
+
+		for (i = 0u; i < count; i++)
+		{
+			long idx = heap[i].decal_index;
+			struct decal_datum const *decal = DECAL_GET(idx);
+			struct decal_draw_kept const *kept = &decal_draw_kepts[DATUM_INDEX_TO_ABSOLUTE_INDEX(idx)];
+
+			dst[i].pos[0] = decal->position.x;
+			dst[i].pos[1] = decal->position.y;
+			dst[i].pos[2] = decal->position.z;
+			dst[i].radius = kept->blood_radius;
+			dst[i].normal[0] = kept->blood_normal[0];
+			dst[i].normal[1] = kept->blood_normal[1];
+			dst[i].normal[2] = kept->blood_normal[2];
+			dst[i].age_sec = heap[i].age_sec;
+			dst[i].tangent[0] = kept->blood_tangent[0];
+			dst[i].tangent[1] = kept->blood_tangent[1];
+			dst[i].tangent[2] = kept->blood_tangent[2];
+			dst[i].aspect = kept->blood_aspect;
+			dst[i].species_flags = ((unsigned int)(kept->blood_flags >> 4) & 0xFu) |
+				((kept->blood_flags & 2u) ? (1u << 8) : 0u);
+			dst[i].seed = ((unsigned int)DATUM_INDEX_TO_ABSOLUTE_INDEX(idx) * 2654435761u) ^
+				((unsigned int)decal->creation_time * 2246822519u) ^
+				((unsigned int)decal->sprite_index * 3266489917u) ^ 1u;
+			dst[i].intensity = heap[i].intensity;
+			dst[i].slab_depth = kept->blood_slab_depth;
 		}
 	}
 
@@ -1463,7 +1564,7 @@ void _rasterizer_decals_draw(
 		pixel32 color;
 		unsigned long intensity;
 
-		if (rasterizer_decal_pbr_blood_active && rasterizer_decal_is_blood_bitmap(kept->map_index))
+		if (rasterizer_decal_pbr_blood_active && (kept->blood_flags & 1u))
 			continue;
 
 		if (local_framebuffer_blend_function != framebuffer_blend_function)
@@ -1478,7 +1579,7 @@ void _rasterizer_decals_draw(
 			rasterizer_decal_cached_bitmap_group_index = kept->map_index;
 			rasterizer_decal_cached_bitmap_index = (char)decal->bitmap_index;
 			halo_decal_blood_draw(
-				rasterizer_decal_is_blood_bitmap(rasterizer_decal_cached_bitmap_group_index)
+				(kept->blood_flags & 1u)
 					? ((int)rasterizer_decal_cached_bitmap_index & 63) : -1);
 			rasterizer_set_texture(
 				0,

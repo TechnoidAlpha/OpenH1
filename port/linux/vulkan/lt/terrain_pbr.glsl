@@ -11,7 +11,7 @@
 //   - TERR_LUT_BEACH_RIPPLE (512^2 RGBA16F, box mips):   4.0m wind ripples + exact slope + 4-step shadow
 //   - TERR_LUT_BEACH_MICRO  (512^2 Toksvig norm+ORM):    0.5wu coastal mineral sand + sub-cm flecks
 //   - TERR_LUT_GROUND_MICRO (512^2 Toksvig norm+ORM):    0.5wu desert silt/loam/mud + grit + gravel
-//   - TERR_LUT_TURF_MICRO   (512^2 Toksvig norm+ORM):    1.0wu clumped volumetric turf canopy (thatch voids -> blade tufts)
+//   - TERR_LUT_TURF_MICRO   (512^2 Toksvig norm+ORM):    1.0wu organic fibrous grass-thatch + entangled stems + mossy loam
 //   - TERR_LUT_ROCK_MICRO   (512^2 Toksvig norm+ORM):    0.25wu chiseled rock/basalt mineral grain
 //   - TERR_LUT_SNOW_MICRO   (512^2 Toksvig norm+ORM):    4.0m sastrugi ripples + horizon occ + snow grain
 //   - TERR_LUT_CLIFF_STRATA (512^2 Toksvig norm+ORM):    2.0wu horizontal bedding shelves + vertical joints
@@ -541,17 +541,16 @@ void terr_beach_dunes(vec2 p_m, float loose, float px_m, float dist_m,
     out_tint   = clamp(0.50 * sw_val + 0.50 * bm_val, -1.0, 1.0);
 }
 
-// Unified Volumetric Grass-Canopy BRDF + Multi-Layer Parallax Turf Depth (Wave 53A):
-// Replaces flat Lambertian green ground with a multi-scale fibrous canopy model across ALL grassy
+// Unified Organic Grass-Canopy BRDF + Fibrous Turf-Thatch Depth (Wave 53.5A):
+// Faithfully realizes Bungie's iconic Halo CE wild olive/sage-gold ringworld turf across ALL grassy
 // biomes (0 = BEACH coastal turf, 1 = DESERT Blood Gulch valleys, 2 = FOREST/SWAMP a30/beavercreek/
-// timberland/infinity/c10 meadows), strictly albedo-faithful to Bungie's retail turf colors:
-//   1. Near/mid (0..36m): 5-step band-limited POM + 3-tap live-sun horizon self-shadowing into the
-//      clumped turf canopy heightfield (loop-skipped >= 36m for zero distant cost).
-//   2. All-distance (0..inf): Beer-Lambert view-angle thatch reveal (steep view peeks into dark
-//      root-thatch voids; grazing view sees across sunlit upper blade tips), grazing microfiber
-//      velvet sheen, backlit chlorophyll blade-tip translucency, and 10..40m anisotropic wind-wave
-//      meadow sweeps + hollow/crest moisture variation.
-//   3. Seamless luminance/chroma handoff into 3D grass clumps with zero near/far pop boundary.
+// timberland/infinity/c10 meadows), strictly albedo-faithful to Bungie's retail diffuse:
+//   1. Near/mid (0..32m): 5-step band-limited POM + 3-tap live-sun horizon self-shadowing into the
+//      organic fibrous thatch/loam heightfield (loop-skipped >= 32m for zero distant cost).
+//   2. All-distance (0..inf): subtle view-angle thatch reveal, sun-gated warm velvet & backlit
+//      chlorophyll sheen (zero chalk-white grazing blowout on slopes), and 10..40m wind-swept
+//      meadow waves + hollow/crest moisture variation.
+//   3. Seamless value, hue, and matte-waxy roughness handoff with 3D grass blades (zero dark mud pits).
 void terr_eval_grass_canopy(vec2 p_m, vec2 pl_m, vec2 rq_wu, vec2 pom_ray_m,
                             vec3 bn, vec3 v, vec3 sun_dir, vec4 macro,
                             float dist_m, float px, float px_m,
@@ -563,7 +562,7 @@ void terr_eval_grass_canopy(vec2 p_m, vec2 pl_m, vec2 rq_wu, vec2 pom_ray_m,
     bool is_desert = (grass_biome == 1);
     bool is_forest = (grass_biome == 2);
 
-    // 1. Broad-scale living meadow variation (10..40m hollows/crests + wind-bent sweeps + 2..5m clumps)
+    // 1. Broad-scale living meadow variation (10..40m hollows/crests + wind-bent sweeps + 2..5m mottling)
     float vigor = clamp(0.49 + 0.56 * terr_val2(pl_m * vec2(2.20, 1.38))
                       + 0.32 * terr_val2(pl_m * 4.92)
                       + 0.16 * terr_val2(pl_m * 13.4), 0.0, 1.0);
@@ -575,13 +574,13 @@ void terr_eval_grass_canopy(vec2 p_m, vec2 pl_m, vec2 rq_wu, vec2 pom_ray_m,
 
     // Broad (~34m + ~19m) moisture hollow vs sun-warmed dry crest modulation
     float broad_hollow = terr_val2(p_m * 0.029 + vec2(-3.7, 5.1));
-    float hollow_lush = clamp(0.50 + 0.32 * broad_hollow + 0.24 * macro.x
-                            + 0.16 * (bn.z - 0.85) * 3.0, 0.0, 1.0);
-    float dry_crest = clamp(1.0 - hollow_lush + 0.25 * (patch_dry - 0.5), 0.0, 1.0);
+    float hollow_lush = clamp(0.50 + 0.30 * broad_hollow + 0.22 * macro.x
+                            + 0.12 * (bn.z - 0.85) * 2.5, 0.0, 1.0);
+    float dry_crest = clamp(1.0 - hollow_lush + 0.22 * (patch_dry - 0.5), 0.0, 1.0);
 
-    // Mid-scale (~2.2m..4.5m) tussock patch mottling keeps 35..120m hills visibly tufted, never flat paint
-    float tussock_m = 0.50 + 0.32 * terr_val2(pl_m * 0.46 + vec2(2.3, -1.9))
-                    + 0.20 * macro.y;
+    // Mid-scale (~2.2m..4.5m) soft meadow mottling keeps 35..120m hills organically varied, never flat paint
+    float tussock_m = 0.50 + 0.28 * terr_val2(pl_m * 0.46 + vec2(2.3, -1.9))
+                    + 0.18 * macro.y;
     float tussock_patch = clamp(tussock_m, 0.0, 1.0);
 
     // Anisotropic 10..38m wind-bent meadow sweeps (stretched ~3.2:1 across breeze axis)
@@ -590,18 +589,18 @@ void terr_eval_grass_canopy(vec2 p_m, vec2 pl_m, vec2 rq_wu, vec2 pom_ray_m,
     float w_band1 = terr_val2(w_m * vec2(0.068, 0.210) + vec2(-4.1, 3.3));
     float wind_wave = clamp(0.66 * w_band0.x + 0.34 * w_band1, -1.0, 1.0);
     // Coherent wind-combed canopy normal lean survives FSR + ReBLUR across entire valleys
-    vec2 wind_slope = (TERR_WIND_R0 * (0.095 + 0.115 * wind_wave)
-                     + TERR_WIND_R1 * (0.045 * w_band0.z)) * (0.55 + 0.45 * grass_w);
+    vec2 wind_slope = (TERR_WIND_R0 * (0.080 + 0.095 * wind_wave)
+                     + TERR_WIND_R1 * (0.038 * w_band0.z)) * (0.55 + 0.45 * grass_w);
 
     vec2 p_wu = p_m * TERR_M_TO_WU;
     vec3 g_macro = terr_field2_cubic(TERR_LAND_ROT * p_wu, 1.8, px);
-    vec2 macro_slope = transpose(TERR_LAND_ROT) * (g_macro.yz * 0.088);
+    vec2 macro_slope = transpose(TERR_LAND_ROT) * (g_macro.yz * 0.072);
 
-    // 2. Near/Mid Multi-Layer Parallax Turf Depth (0..36m) + Live-Sun Horizon Self-Shadowing
+    // 2. Near/Mid Fibrous Turf-Thatch Parallax Depth (0..32m) + Live-Sun Horizon Self-Shadowing
     vec2 micro_slope = vec2(0.0);
     float h_canopy = 0.52;
-    float thatch_ao = 0.78;
-    float toksvig_r = 0.74;
+    float thatch_ao = 0.82;
+    float toksvig_r = 0.76;
     float tip_density = 0.54;
     float turf_mod = 1.0;
     float turf_sun_vis = 1.0;
@@ -612,14 +611,16 @@ void terr_eval_grass_canopy(vec2 p_m, vec2 pl_m, vec2 rq_wu, vec2 pom_ray_m,
     uvec2 turf_slots = terr_lut_turf_micro_slots();
     if (turf_slots.x != 0u)
     {
-        const float POM_DEPTH_TURF_M = 0.135;
-        canopy_pom_fade = (1.0 - smoothstep(20.0, 36.0, dist_m))
-                        * (1.0 - smoothstep(0.045, 0.135, px_m))
-                        * slope_fade * smoothstep(0.06, 0.24, vz_abs);
-        // Gentle low-frequency warp (~8m) eliminates any visible 3.05m tile repetition across wide meadows
-        vec2 uv_warp = vec2(terr_val2(p_m * 0.125 + vec2(4.1, -2.3)),
-                            terr_val2(p_m * 0.125 + vec2(-2.9, 5.7)));
-        vec2 uv_turf = TERR_LAND_ROT * p_wu + uv_warp * 0.11;
+        const float POM_DEPTH_TURF_M = 0.068;
+        canopy_pom_fade = (1.0 - smoothstep(18.0, 32.0, dist_m))
+                        * (1.0 - smoothstep(0.040, 0.120, px_m))
+                        * slope_fade * smoothstep(0.08, 0.26, vz_abs);
+        // Two-scale low-frequency warp (~8m + ~23m) breaks any 3.05m tile repetition across open slopes
+        vec2 uv_warp = vec2(terr_val2(p_m * 0.120 + vec2(4.1, -2.3)),
+                            terr_val2(p_m * 0.120 + vec2(-2.9, 5.7))) * 0.11
+                     + vec2(terr_val2(p_m * 0.043 + vec2(-5.3, 1.9)),
+                            terr_val2(p_m * 0.043 + vec2(2.7, -4.8))) * 0.07;
+        vec2 uv_turf = TERR_LAND_ROT * p_wu + uv_warp;
         if (canopy_pom_fade > 0.001)
         {
             vec2 ray_uv = TERR_LAND_ROT * (pom_ray_m * TERR_M_TO_WU);
@@ -629,15 +630,15 @@ void terr_eval_grass_canopy(vec2 p_m, vec2 pl_m, vec2 rq_wu, vec2 pom_ray_m,
             ray_depth_t = t_hit;
             vec2 sun_uv_dir = TERR_LAND_ROT * (sun_dir.xy * TERR_M_TO_WU);
             turf_sun_vis = terr_horizon_shadow(turf_slots.x, uv_turf, h_hit,
-                sun_uv_dir, sun_dir.z, POM_DEPTH_TURF_M * 1.45, 1.0, false, 0.62, canopy_pom_fade);
+                sun_uv_dir, sun_dir.z, POM_DEPTH_TURF_M * 1.35, 1.0, false, 0.36, canopy_pom_fade);
         }
 
         vec4 tn = textureGrad(hit_textures[turf_slots.x], uv_turf, vec2(px, 0.0), vec2(0.0, px));
         vec4 to = textureGrad(hit_textures[turf_slots.y], uv_turf, vec2(px, 0.0), vec2(0.0, px));
         micro_slope = transpose(TERR_LAND_ROT) * terr_decode_slope(tn.rgb);
         h_canopy = tn.a;
-        thatch_ao = clamp(to.r, 0.24, 1.0);
-        toksvig_r = clamp(to.g, 0.54, 0.96);
+        thatch_ao = clamp(to.r, 0.32, 1.0);
+        toksvig_r = clamp(to.g, 0.62, 0.90);
         tip_density = to.b;
         turf_mod = mix(0.25, 1.75, to.a);
     }
@@ -645,112 +646,115 @@ void terr_eval_grass_canopy(vec2 p_m, vec2 pl_m, vec2 rq_wu, vec2 pom_ray_m,
 #endif
     {
         vec3 g_fb = terr_field2_cubic(TERR_LAND_ROT * p_wu, 12.0, px);
-        micro_slope = transpose(TERR_LAND_ROT) * (g_fb.yz * 0.18);
-        h_canopy = clamp(0.50 + 0.32 * g_fb.x, 0.04, 0.98);
-        thatch_ao = clamp(0.68 + 0.28 * g_fb.x, 0.30, 1.0);
-        tip_density = clamp(0.50 + 0.45 * g_fb.x, 0.0, 1.0);
-        turf_mod = clamp(1.0 + 0.16 * g_fb.x, 0.72, 1.24);
+        micro_slope = transpose(TERR_LAND_ROT) * (g_fb.yz * 0.14);
+        h_canopy = clamp(0.52 + 0.26 * g_fb.x, 0.16, 0.94);
+        thatch_ao = clamp(0.76 + 0.20 * g_fb.x, 0.36, 1.0);
+        tip_density = clamp(0.50 + 0.40 * g_fb.x, 0.0, 1.0);
+        turf_mod = clamp(1.0 + 0.12 * g_fb.x, 0.80, 1.18);
     }
 
-    // 3. All-Distance Volumetric Grass-Canopy Reflectance (0..inf m)
-    // (A) Beer-Lambert depth-dependent cavity parallax (view-angle thatch reveal):
-    //     Steep downward gaze (N.V -> 1) sees between vertical blades into dark shadowed root-thatch;
-    //     grazing gaze (N.V -> 0) sees across overlapping sunlit upper blade tips!
-    float mu_v = clamp(dot(bn, v), 0.04, 1.0);
-    float tau_canopy = mix(0.68, 1.90, clamp(grass_w * (0.48 + 0.52 * vigor), 0.0, 1.0));
-    float tip_view = clamp(1.0 - exp(-tau_canopy / max(mu_v, 0.12)), 0.0, 1.0);
-    float thatch_reveal = clamp((1.0 - tip_view) * 1.45, 0.0, 1.0);
+    // 3. All-Distance Organic Grass-Canopy Reflectance (0..inf m)
+    // (A) Subtle Beer-Lambert view-angle thatch reveal (steep gaze sees slightly deeper into
+    //     warm root-thatch/loam pores; grazing gaze sees across upper matted grass fibers).
+    float mu_v = clamp(dot(bn, v), 0.06, 1.0);
+    float tau_canopy = mix(0.80, 1.65, clamp(grass_w * (0.50 + 0.50 * vigor), 0.0, 1.0));
+    float tip_view = clamp(1.0 - exp(-tau_canopy / max(mu_v, 0.16)), 0.0, 1.0);
+    float thatch_reveal = clamp((1.0 - tip_view) * 1.15, 0.0, 1.0);
 
-    // Volumetric ray penetration attenuation inside POM cavities (0..36m) + view-angle cavity depth
-    float vol_ray_ao = mix(1.0, exp(-0.85 * ray_depth_t), canopy_pom_fade * 0.72);
-    float canopy_elev = clamp(mix(h_canopy, max(h_canopy, 0.38 + 0.52 * tip_density),
-                                  1.0 - thatch_reveal * 0.78) * (0.82 + 0.32 * tussock_patch), 0.0, 1.0);
-    // Smooth fg_bed grounding under close 3D blades (0..20m) with zero hard near/far color pop
-    float fg_bed = 1.0 - smoothstep(6.0, 22.0, dist_m);
-    float crown_mask = smoothstep(mix(0.18, 0.28, fg_bed), mix(0.76, 0.84, fg_bed), canopy_elev);
+    // Smooth canopy elevation without aggressive near-field shadow-pit crushing
+    float fg_bed = 1.0 - smoothstep(6.0, 20.0, dist_m);
+    float canopy_elev = clamp(mix(h_canopy, max(h_canopy, 0.36 + 0.48 * tip_density),
+                                  1.0 - thatch_reveal * 0.65) * (0.88 + 0.22 * tussock_patch), 0.0, 1.0);
+    float crown_mask = smoothstep(0.20, 0.80, canopy_elev);
 
-    // Deep root-thatch cavity occlusion: stronger looking down into voids, lifting cleanly across tips
-    float cavity_occ = mix(mix(0.38, 0.58, 1.0 - thatch_reveal), 1.06, crown_mask)
-                     * mix(thatch_ao, mix(thatch_ao, 1.0, 0.45), tip_view * (1.0 - fg_bed * 0.55))
-                     * vol_ray_ao * turf_sun_vis * mix(0.80, 1.04, soil_cavity);
-    cavity_occ = clamp(cavity_occ, 0.26, 1.14);
+    // Single unified physical cavity occlusion (no multiplicative shadow-pit stacking on slopes!):
+    // keeps bare and transitional hillsides cleanly matched in value with 3D grass blades.
+    float vol_ray_ao = mix(1.0, exp(-0.36 * ray_depth_t), canopy_pom_fade * 0.55);
+    float ao_base = mix(0.62, 1.00, clamp((thatch_ao - 0.32) * (1.0 / 0.68), 0.0, 1.0));
+    float ao_view = mix(ao_base, 1.0, tip_view * 0.28);
+    float root_ground = mix(1.0, 0.94, fg_bed * (1.0 - crown_mask));
+    float cavity_occ = clamp(ao_view * vol_ray_ao * turf_sun_vis * root_ground
+                           * mix(0.88, 1.04, soil_cavity), 0.56, 1.08);
 
-    // Albedo-faithful turf strata anchored cleanly to Bungie's retail colors (NEVER neon green!)
-    vec3 thatch_scale = is_desert ? vec3(0.46, 0.48, 0.36)
-                      : (is_forest ? vec3(0.40, 0.48, 0.34) : vec3(0.46, 0.50, 0.38));
-    vec3 lush_mod = is_desert ? vec3(0.86, 1.04, 0.78)
-                  : (is_forest ? vec3(0.82, 1.05, 0.78) : vec3(0.88, 1.04, 0.82));
-    vec3 warm_mod = is_desert ? vec3(1.10, 1.02, 0.74)
-                  : (is_forest ? vec3(1.04, 1.03, 0.78) : vec3(1.08, 1.02, 0.80));
+    // 100% albedo-faithful Bungie Halo CE turf strata (wild olive/sage-gold, zero synthetic green paint):
+    // Thatch floor anchored cleanly to ~0.76x retail diffuse (matching 3D grass root grounding!).
+    vec3 thatch_scale = is_desert ? vec3(0.80, 0.78, 0.66)
+                      : (is_forest ? vec3(0.74, 0.78, 0.64) : vec3(0.79, 0.79, 0.68));
+    vec3 lush_mod = is_desert ? vec3(0.96, 1.02, 0.90)
+                  : (is_forest ? vec3(0.94, 1.03, 0.89) : vec3(0.96, 1.02, 0.91));
+    vec3 warm_mod = is_desert ? vec3(1.06, 1.01, 0.84)
+                  : (is_forest ? vec3(1.03, 1.02, 0.87) : vec3(1.05, 1.01, 0.87));
 
     vec3 thatch_col = albedo * thatch_scale;
-    float wave_warm = clamp(dry_crest * 0.68 + 0.18 * (1.0 - vigor) + 0.16 * wind_wave, 0.0, 1.0);
+    float wave_warm = clamp(dry_crest * 0.65 + 0.18 * (1.0 - vigor) + 0.15 * wind_wave, 0.0, 1.0);
     vec3 blade_body = albedo * mix(lush_mod, warm_mod, wave_warm);
-    vec3 blade_tip  = blade_body * vec3(1.09, 1.11, 0.89);
+    vec3 blade_tip  = blade_body * vec3(1.05, 1.05, 0.92);
 
-    // Organic cured dry-straw flecks on arid borders, dry patches & upper tuft tips
-    float dry_scale = is_desert ? 1.0 : (is_forest ? 0.14 : 0.46);
-    float border_scale = is_desert ? 0.86 : (is_forest ? 0.10 : 0.40);
-    float dry_patch = smoothstep(0.18, 0.84, (1.0 - vigor) * 0.54 + 0.42 * (patch_dry - 0.5)
-                               + 0.20 * soil_arid + 0.22 * g_macro.x) * dry_scale;
-    float border_straw = border_dry * (0.55 + 0.45 * patch_dry + 0.16 * soil_arid) * border_scale;
-    float straw_tip = smoothstep(0.36, 0.84, canopy_elev + 0.20 * (tip_density - 0.5))
-                    * clamp(0.16 * dry_scale + 0.68 * max(dry_patch, border_straw), 0.0, 1.0);
-    float straw_w = clamp(max(border_straw * 0.78, dry_patch * 0.28 + straw_tip * 0.44)
-                        * mix(0.65, 1.0, 1.0 - fg_bed * 0.35), 0.0, 0.80);
-    vec3 straw_col = mix(albedo * vec3(1.24, 0.96, 0.54), vec3(0.36, 0.235, 0.058), 0.48)
-                   * clamp(0.84 + 0.28 * (turf_mod - 1.0) + 0.12 * wind_wave, 0.72, 1.24);
+    // Subtle cured dry-straw wisps on arid borders, dry patches & upper thatch fibers
+    float dry_scale = is_desert ? 0.90 : (is_forest ? 0.14 : 0.42);
+    float border_scale = is_desert ? 0.78 : (is_forest ? 0.10 : 0.36);
+    float dry_patch = smoothstep(0.22, 0.86, (1.0 - vigor) * 0.52 + 0.40 * (patch_dry - 0.5)
+                               + 0.18 * soil_arid + 0.20 * g_macro.x) * dry_scale;
+    float border_straw = border_dry * (0.52 + 0.48 * patch_dry + 0.15 * soil_arid) * border_scale;
+    float straw_tip = smoothstep(0.38, 0.86, canopy_elev + 0.18 * (tip_density - 0.5))
+                    * clamp(0.14 * dry_scale + 0.62 * max(dry_patch, border_straw), 0.0, 1.0);
+    float straw_w = clamp(max(border_straw * 0.72, dry_patch * 0.26 + straw_tip * 0.38)
+                        * mix(0.72, 1.0, 1.0 - fg_bed * 0.25), 0.0, 0.72);
+    vec3 straw_col = mix(albedo * vec3(1.16, 0.98, 0.64), vec3(0.34, 0.25, 0.095), 0.30)
+                   * clamp(0.90 + 0.20 * (turf_mod - 1.0) + 0.08 * wind_wave, 0.78, 1.16);
 
-    // Layered vertical canopy blend: dark recessed thatch bed -> mid blade body -> sunlit curved tips
-    vec3 canopy_col = mix(thatch_col, mix(blade_body, blade_tip, smoothstep(0.40, 0.88, canopy_elev)), crown_mask);
+    // Layered vertical canopy blend: earthy thatch/loam bed -> olive blade body -> sun-warmed tips
+    vec3 canopy_col = mix(thatch_col, mix(blade_body, blade_tip, smoothstep(0.42, 0.88, canopy_elev)), crown_mask);
     canopy_col = mix(canopy_col, straw_col, straw_w);
-    // Apply clump modulation, volumetric cavity AO, broad hollow/wind tonal sweeps & macro breakup
-    float macro_tussock = clamp(0.88 + 0.24 * tussock_patch + 0.07 * wind_wave, 0.76, 1.18);
-    canopy_col *= cavity_occ * clamp(turf_mod, 0.70, 1.24) * macro_tussock * macro.w;
+    float macro_tussock = clamp(0.92 + 0.16 * tussock_patch + 0.05 * wind_wave, 0.84, 1.12);
+    canopy_col *= cavity_occ * clamp(turf_mod, 0.78, 1.18) * macro_tussock * macro.w;
 
-    // (B) Physical Grazing Velvet Sheen & Backlit Subsurface Blade-Tip Translucency:
-    //     Sun-gated so shadowed hillsides stay deeply grounded while sunlit slopes catch silky velvet
-    //     rim sheen + warm forward-scattered chlorophyll translucency at ALL distances!
-    float sun_up = smoothstep(0.02, 0.22, sun_dir.z);
-    float ndl_canopy = clamp(dot(bn, sun_dir), 0.0, 1.0);
-    float graze_velvet = pow(clamp(1.0 - mu_v, 0.0, 1.0), 3.5);
-    float backlit = pow(max(dot(-v, sun_dir), 0.0), 3.0);
-    float sun_gate = sun_up * mix(0.35, 1.0, turf_sun_vis);
+    // (B) Restrained Sun-Gated Grazing Velvet & Backlit Translucency:
+    //     Strictly gated by ndl_canopy so shaded slopes stay clean and grounded with ZERO chalk-white
+    //     grazing sheen blowout, while sunlit wind-swept crests catch subtle warm Halo velvet.
+    float sun_up = smoothstep(0.04, 0.24, sun_dir.z);
+    float ndl_canopy = smoothstep(0.06, 0.38, dot(bn, sun_dir));
+    float graze_velvet = pow(clamp(1.0 - mu_v, 0.0, 1.0), 4.0) * smoothstep(0.04, 0.22, mu_v);
+    float backlit = pow(max(dot(-v, sun_dir), 0.0), 3.2);
+    float sun_gate = sun_up * ndl_canopy * mix(0.45, 1.0, turf_sun_vis);
 
-    vec3 sss_tint = mix(blade_tip * vec3(1.20, 1.24, 0.72), straw_col * vec3(1.20, 1.08, 0.76), straw_w);
-    vec3 velvet_tint = mix(blade_tip * vec3(1.12, 1.13, 1.00), straw_col * vec3(1.14, 1.06, 0.90), straw_w);
+    vec3 sss_tint = mix(blade_tip * vec3(1.12, 1.14, 0.76), straw_col * vec3(1.12, 1.04, 0.78), straw_w);
+    vec3 velvet_tint = mix(blade_tip * vec3(1.04, 1.06, 0.86), straw_col * vec3(1.06, 1.00, 0.84), straw_w);
 
-    float velvet_w = graze_velvet * tip_view * (0.20 + 0.80 * crown_mask)
-                   * (0.24 + 0.76 * ndl_canopy) * sun_gate * (0.88 + 0.22 * wind_wave);
-    float backlit_w = backlit * tip_view * (0.25 + 0.75 * crown_mask)
-                    * (0.30 + 0.70 * ndl_canopy) * sun_gate;
+    float velvet_w = graze_velvet * tip_view * (0.25 + 0.75 * crown_mask)
+                   * sun_gate * (0.90 + 0.18 * wind_wave);
+    float backlit_w = backlit * tip_view * (0.25 + 0.75 * crown_mask) * sun_gate;
 
-    canopy_col += velvet_tint * (0.24 * velvet_w) + sss_tint * (0.28 * backlit_w);
+    canopy_col += velvet_tint * (0.08 * velvet_w) + sss_tint * (0.15 * backlit_w);
 
-    // 4. Canopy Slope, Wind-Anisotropic Roughness (0.58..0.88) & Waxy-Cuticle / Velvet Fresnel
+    // 4. Canopy Slope, Matte-Waxy Roughness (0.62..0.90) & Restrained Cuticle Fresnel
     float dist_blend = smoothstep(14.0, 52.0, dist_m);
     out_col = clamp(canopy_col, 0.0, 1.0);
-    out_slope = wind_slope + macro_slope + micro_slope * mix(1.24, 0.82, dist_blend);
+    out_slope = wind_slope + macro_slope + micro_slope * mix(0.95, 0.68, dist_blend);
 
-    // Wind-combed flat-lying grass bands align waxy blade cuticles (roughness ~0.58..0.68);
-    // upright turbulent tufts stay ~0.76..0.88; recessed soil/thatch voids stay matte ~0.88..0.92.
-    float tip_smooth = crown_mask * tip_view * (0.55 + 0.45 * tip_density);
+    // Matte-waxy continuity with 3D grass blades: upper wind-combed fibers (0.62..0.74),
+    // entangled dry stems (0.76..0.84), recessed mossy loam pockets (0.84..0.90).
+    float tip_smooth = crown_mask * tip_view * (0.50 + 0.50 * tip_density);
     float wind_align = clamp(0.5 + 0.5 * wind_wave, 0.0, 1.0);
-    float base_r = mix(max(toksvig_r, 0.82), clamp(toksvig_r, 0.58, 0.84), tip_smooth);
-    base_r = base_r - 0.085 * wind_align * tip_smooth + 0.070 * straw_w + 0.035 * dist_blend;
-    out_rough = clamp(mix(0.91, base_r, 0.35 + 0.65 * crown_mask), 0.58, 0.92);
+    float base_r = toksvig_r - 0.045 * wind_align * tip_smooth + 0.055 * straw_w + 0.040 * dist_blend;
+    out_rough = clamp(mix(0.89, base_r, 0.45 + 0.55 * crown_mask), 0.62, 0.90);
 
-    // Physical waxy blade cuticle F0 (0.014..0.030) + grazing velvet microfiber sheen F90 (0.20..0.48)
-    float f0_val = mix(0.013, 0.024 + 0.006 * wind_align, tip_smooth) * mix(0.55, 1.0, turf_sun_vis);
-    f0_val = mix(f0_val, 0.016, straw_w * 0.65);
-    out_f0 = vec3(clamp(f0_val, 0.012, 0.032));
+    // Physical waxy cuticle F0 (0.012..0.028) + restrained olive/straw F90 (0.12..0.30) matching 3D blades
+    // with grazing silhouette damping so steep/grazing grass slopes never blow out chalk-white.
+    float f0_val = mix(0.014, 0.024 + 0.004 * wind_align, tip_smooth) * mix(0.65, 1.0, turf_sun_vis);
+    f0_val = mix(f0_val, 0.015, straw_w * 0.65);
+    f0_val = mix(f0_val, 0.014, dist_blend * 0.55);
+    out_f0 = vec3(clamp(f0_val, 0.012, 0.028));
 
-    vec3 f90_green = vec3(0.40, 0.46, 0.28);
-    vec3 f90_straw = vec3(0.36, 0.30, 0.18);
+    vec3 f90_green = vec3(0.24, 0.28, 0.17);
+    vec3 f90_straw = vec3(0.24, 0.20, 0.12);
+    float graze_damp = smoothstep(0.04, 0.26, mu_v);
     vec3 f90_sheen = mix(f90_green, f90_straw, straw_w)
-                   * (0.48 + 0.52 * tip_view * (0.40 + 0.60 * crown_mask))
-                   * (0.85 + 0.22 * wind_align) * mix(0.65, 1.0, turf_sun_vis);
-    out_f90 = clamp(f90_sheen, vec3(0.16), vec3(0.54));
+                   * mix(0.55, 1.0, crown_mask)
+                   * mix(0.70, 1.0, graze_damp)
+                   * mix(1.0, 0.68, dist_blend)
+                   * mix(0.70, 1.0, turf_sun_vis);
+    out_f90 = clamp(f90_sheen, vec3(0.12), vec3(0.30));
 }
 
 // Evaluate one domain-warped world-space layer of sparse organic beach pebbles & scalloped shell chips.
@@ -1047,29 +1051,29 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
             float luma = dot(col, TERR_LUM);
             vec3 sand_c = mix(col, vec3(luma), 0.08) * vec3(1.05, 1.02, 0.96);
             sand_c *= mix(vec3(1.0), vec3(0.56, 0.58, 0.62), shore_wet);
-            vec3 grass_c = col * vec3(0.86, 1.02, 0.78);
+            vec3 grass_c = col * vec3(0.94, 1.01, 0.88);
             col = mix(grass_c, sand_c, sand_w);
             r = mix(0.78, mix(0.79, 0.24, shore_wet), sand_w);
-            f0 = vec3(mix(0.020, mix(0.024, 0.036, shore_wet), sand_w));
-            f90 = vec3(mix(0.32, mix(0.50, 0.84, shore_wet), sand_w));
+            f0 = vec3(mix(0.018, mix(0.024, 0.036, shore_wet), sand_w));
+            f90 = vec3(mix(0.24, mix(0.50, 0.84, shore_wet), sand_w));
         }
         else if (biome == 1)
         {
             float grass_dom = smoothstep(0.012, 0.09, albedo.g - max(albedo.r, albedo.b) * 0.90);
             float grass_w = clamp(max(1.0 - a_clamped, grass_dom), 0.0, 1.0);
-            vec3 grass_c = col * vec3(0.88, 1.02, 0.76);
+            vec3 grass_c = col * vec3(0.95, 1.01, 0.87);
             col = mix(col, grass_c, grass_w);
             r = mix(0.88, 0.78, grass_w);
-            f0 = vec3(mix(0.019, 0.020, grass_w));
-            f90 = vec3(mix(0.32, 0.30, grass_w));
+            f0 = vec3(mix(0.019, 0.018, grass_w));
+            f90 = vec3(mix(0.32, 0.24, grass_w));
         }
         else if (biome == 2)
         {
             float moss_dom = smoothstep(0.015, 0.10, albedo.g - max(albedo.r, albedo.b) * 0.92);
             float moss_w = clamp(max(1.0 - a_clamped, moss_dom), 0.0, 1.0);
             r = mix(0.80, 0.76, moss_w);
-            f0 = vec3(mix(0.025, 0.022, moss_w));
-            f90 = vec3(mix(0.44, 0.32, moss_w));
+            f0 = vec3(mix(0.025, 0.020, moss_w));
+            f90 = vec3(mix(0.44, 0.24, moss_w));
         }
         else if (biome == 3)
         {

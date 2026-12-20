@@ -7658,6 +7658,8 @@ int xgpu_vulkan_terrain_clutter_ready(uint32_t *out_biome)
 		g_terrain.grid.ground_tri_count > 0u && g_terrain.grid.grid_offsets != NULL) ? 1 : 0;
 }
 
+static uint32_t g_terrain_drape_grid_gen = 1u;
+
 int xgpu_vulkan_terrain_has_ground_grid(void)
 {
 	return (g_terrain.built && g_terrain.grid.ground_tri_count > 0u &&
@@ -7665,22 +7667,83 @@ int xgpu_vulkan_terrain_has_ground_grid(void)
 		g_terrain.grid.grid_h > 0u) ? 1 : 0;
 }
 
+uint32_t xgpu_vulkan_terrain_ground_grid_gen(void)
+{
+	return xgpu_vulkan_terrain_has_ground_grid() ? g_terrain_drape_grid_gen : 0u;
+}
+
+/* Inline helper: evaluate displaced ground triangle at (px, py) within vertical tolerance. */
+static inline int terrain_drape_eval_tri(const struct terrain_ground_tri *gt,
+	float px, float py, float z_ref, float max_dz, float *out_z, float *out_nz, float *out_adz)
+{
+	float rx, ry, bu, bv, z, adz;
+
+	if (px < gt->x0 - 1.0e-4f || px > gt->x1 + 1.0e-4f ||
+		py < gt->y0 - 1.0e-4f || py > gt->y1 + 1.0e-4f)
+		return 0;
+	rx = px - gt->p0[0];
+	ry = py - gt->p0[1];
+	bu = rx * gt->e2y_inv - ry * gt->e2x_inv;
+	if (bu < -1.0e-4f || bu > 1.0001f)
+		return 0;
+	bv = gt->e1x_inv * ry - gt->e1y_inv * rx;
+	if (bv < -1.0e-4f || bu + bv > 1.0001f)
+		return 0;
+	if (bu < 0.0f) bu = 0.0f;
+	if (bv < 0.0f) bv = 0.0f;
+	if (bu + bv > 1.0f)
+	{
+		float inv_s = 1.0f / (bu + bv);
+		bu *= inv_s;
+		bv *= inv_s;
+	}
+	z = gt->p0[2] + bu * gt->dz1 + bv * gt->dz2;
+	adz = fabsf(z - z_ref);
+	if (adz > max_dz)
+		return 0;
+	*out_z = z;
+	*out_nz = gt->fn[2];
+	*out_adz = adz;
+	return 1;
+}
+
 /* Query exact displaced terrain surface Z at world (px, py) closest to retail BSP
- * reference z_ref within vertical tolerance max_dz. Returns 1 when a walkable displaced
- * ground triangle matches (writing *out_z and optional *out_nz), 0 otherwise. */
-int xgpu_vulkan_terrain_drape_point(float px, float py, float z_ref, float max_dz,
-	float *out_z, float *out_nz)
+ * reference z_ref within vertical tolerance max_dz, with O(1) last-hit triangle fast path
+ * and single-sheet early exit. When out_single_tri is non-NULL, writes the unique
+ * non-overhang ground triangle index (or UINT32_MAX if the triangle has overhangs / missed). */
+int xgpu_vulkan_terrain_drape_point_hint(float px, float py, float z_ref, float max_dz,
+	float *out_z, float *out_nz, uint32_t *hint_tri_io, uint32_t *out_single_tri)
 {
 	const struct terrain_grid_state *gs = &g_terrain.grid;
+	uint32_t hint_id = hint_tri_io ? *hint_tri_io : UINT32_MAX;
 	int32_t cx, cy;
 	uint32_t ci, start, end, k;
 	int found = 0;
 	float best_abs_dz = max_dz;
 	float best_z = z_ref;
 	float best_nz = 1.0f;
+	uint32_t best_tri = UINT32_MAX;
 
+	if (out_single_tri)
+		*out_single_tri = UINT32_MAX;
 	if (!g_terrain.built || !gs->ground_tri_count || !gs->grid_offsets || !gs->grid_w || !gs->grid_h)
 		return 0;
+
+	/* Fast path: spatial coherence hits the previous non-overhang triangle with ZERO grid lookup. */
+	if (hint_id < gs->ground_tri_count)
+	{
+		const struct terrain_ground_tri *cached = &gs->ground_tris[hint_id];
+		float z, nz, adz;
+
+		if (!cached->has_overhang && terrain_drape_eval_tri(cached, px, py, z_ref, max_dz, &z, &nz, &adz))
+		{
+			if (out_z) *out_z = z;
+			if (out_nz) *out_nz = nz;
+			if (out_single_tri) *out_single_tri = hint_id;
+			return 1;
+		}
+	}
+
 	cx = (int32_t)floorf((px - gs->grid_min_x) * gs->grid_inv_cell_sz);
 	cy = (int32_t)floorf((py - gs->grid_min_y) * gs->grid_inv_cell_sz);
 	if (cx < 0 || cy < 0 || cx >= (int32_t)gs->grid_w || cy >= (int32_t)gs->grid_h)
@@ -7691,45 +7754,43 @@ int xgpu_vulkan_terrain_drape_point(float px, float py, float z_ref, float max_d
 
 	for (k = start; k < end; k++)
 	{
-		const struct terrain_ground_tri *gt = &gs->ground_tris[gs->grid_tri_ids[k]];
-		float rx, ry, bu, bv, z, adz;
+		uint32_t tid = gs->grid_tri_ids[k];
+		const struct terrain_ground_tri *gt = &gs->ground_tris[tid];
+		float z, nz, adz;
 
-		if (px < gt->x0 - 1.0e-4f || px > gt->x1 + 1.0e-4f ||
-			py < gt->y0 - 1.0e-4f || py > gt->y1 + 1.0e-4f)
+		if (tid == hint_id && !gt->has_overhang)
 			continue;
-		rx = px - gt->p0[0];
-		ry = py - gt->p0[1];
-		bu = rx * gt->e2y_inv - ry * gt->e2x_inv;
-		if (bu < -1.0e-4f || bu > 1.0001f)
+		if (!terrain_drape_eval_tri(gt, px, py, z_ref, best_abs_dz, &z, &nz, &adz))
 			continue;
-		bv = gt->e1x_inv * ry - gt->e1y_inv * rx;
-		if (bv < -1.0e-4f || bu + bv > 1.0001f)
-			continue;
-		if (bu < 0.0f) bu = 0.0f;
-		if (bv < 0.0f) bv = 0.0f;
-		if (bu + bv > 1.0f)
+		if (!gt->has_overhang)
 		{
-			float inv_s = 1.0f / (bu + bv);
-			bu *= inv_s;
-			bv *= inv_s;
+			if (hint_tri_io) *hint_tri_io = tid;
+			if (out_z) *out_z = z;
+			if (out_nz) *out_nz = nz;
+			if (out_single_tri) *out_single_tri = tid;
+			return 1;
 		}
-		z = gt->p0[2] + bu * gt->dz1 + bv * gt->dz2;
-		adz = fabsf(z - z_ref);
-		if (adz <= best_abs_dz)
-		{
-			best_abs_dz = adz;
-			best_z = z;
-			best_nz = gt->fn[2];
-			found = 1;
-		}
+		best_abs_dz = adz;
+		best_z = z;
+		best_nz = nz;
+		best_tri = tid;
+		found = 1;
 	}
 	if (!found)
 		return 0;
+	if (hint_tri_io && best_tri != UINT32_MAX)
+		*hint_tri_io = best_tri;
 	if (out_z)
 		*out_z = best_z;
 	if (out_nz)
 		*out_nz = best_nz;
 	return 1;
+}
+
+int xgpu_vulkan_terrain_drape_point(float px, float py, float z_ref, float max_dz,
+	float *out_z, float *out_nz)
+{
+	return xgpu_vulkan_terrain_drape_point_hint(px, py, z_ref, max_dz, out_z, out_nz, NULL, NULL);
 }
 
 uint32_t xgpu_vulkan_terrain_missing_base_mats(uint16_t *out_mats, uint32_t max_out)
@@ -9239,6 +9300,9 @@ static int clutter_gpu_get_grid_buffers(VkBuffer *out_tris_vk, VkBuffer *out_gri
 
 static void clutter_gpu_mark_grid_dirty(void)
 {
+	g_terrain_drape_grid_gen++;
+	if (!g_terrain_drape_grid_gen)
+		g_terrain_drape_grid_gen = 1u;
 	g_clutter_gpu.gpu_grid_dirty = 1;
 	if (g_clutter_gpu.uploaded_base_tex_count != g_terrain.grid.base_tex_count || !g_clutter_gpu.base_tex_buf)
 		g_clutter_gpu.gpu_base_tex_dirty = 1;

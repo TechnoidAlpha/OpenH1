@@ -110,10 +110,10 @@ uint lookup_ground_cluster(vec3 pos)
         float rx = pos.x - v0.x;
         float ry = pos.y - v0.y;
         float bu = rx * v4.z - ry * v4.y;
-        if (bu < -1.0e-4 || bu > 1.0001)
+        if (bu < -2.0e-4 || bu > 1.0002)
             continue;
         float bv = v3.w * ry - v4.x * rx;
-        if (bv < -1.0e-4 || bu + bv > 1.0001)
+        if (bv < -2.0e-4 || bu + bv > 1.0002)
             continue;
 
         vec4 v1 = ground_tris.data[base + 1u];
@@ -255,7 +255,8 @@ void main()
     vec3 up_dir = vec3(r0.z, r1.z, r2.z) / safe_scale;
     float up_len = length(up_dir);
     up_dir = (up_len > 1.0e-4) ? (up_dir / up_len) : vec3(0.0, 0.0, 1.0);
-    vec3 box_center = inst_pos + up_dir * (local_radius * safe_scale);
+    float center_lift = (proto_id == 3u) ? min(local_radius, 0.22) : local_radius;
+    vec3 box_center = inst_pos + up_dir * (center_lift * safe_scale);
     float world_radius = local_radius * safe_scale + 0.35;
     for (int f = 0; f < 6; f++)
     {

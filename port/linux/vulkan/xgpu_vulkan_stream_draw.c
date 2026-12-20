@@ -25,8 +25,9 @@ extern int vkstream_pt_collapse_d3d8(void);
 extern void vkstream_pt_prepass_depth_clear_flush(int needed);
 extern int vkstream_post_3d_view;
 extern int xgpu_vulkan_terrain_has_ground_grid(void);
-extern int xgpu_vulkan_terrain_drape_point(float px, float py, float z_ref, float max_dz,
-	float *out_z, float *out_nz);
+extern uint32_t xgpu_vulkan_terrain_ground_grid_gen(void);
+extern int xgpu_vulkan_terrain_drape_point_hint(float px, float py, float z_ref, float max_dz,
+	float *out_z, float *out_nz, uint32_t *hint_tri_io, uint32_t *out_single_tri);
 
 static void draw_walk(const struct draw_input *input);
 static int sky_capture_would_skip(void);
@@ -4380,9 +4381,53 @@ static int decal_variant_draw(const struct draw_input *input, int under, int mod
  * +0.055 wu rock sand-collars), flat retail decal quads intersect the displaced terrain
  * triangles in the VisBuf depth buffer along razor-sharp straight triangle edges.
  * Wall/cliff decals (|fn.z| <= 0.50) and decals off the displaced ground grid are left
- * untouched so nothing floats through walls, ceilings, or bridges. */
+ * untouched so nothing floats through walls, ceilings, or bridges.
+ *
+ * Wave 53.5C: static world-space decal positions never move after creation, so draped Z
+ * solutions are cached per world triangle in a 4-way set-associative cache keyed by
+ * (v0.xyz, v1.xyz, v2.xyz) and invalidated automatically on terrain grid rebuild; single-
+ * triangle and flat-ground decals collapse to N=1; subdivided output is emitted indexed
+ * (uint16_t) to cut staging-ring bandwidth and VS invocations ~4-5x. */
+#define DECAL_DRAPE_CACHE_SETS  8192u
+#define DECAL_DRAPE_CACHE_WAYS  4u
+#define DECAL_DRAPE_Z_POOL_CAP  524288u
+#define DECAL_DRAPE_MAX_N       10u
+#define DECAL_DRAPE_BASE_STEP   0.22f
+
+enum
+{
+	DECAL_DRAPE_EMPTY = 0,
+	DECAL_DRAPE_UNTOUCHED = 1,
+	DECAL_DRAPE_N1 = 2,
+	DECAL_DRAPE_SUBDIV = 3
+};
+
+struct decal_drape_entry
+{
+	float key[9];
+	uint32_t hash;
+	uint32_t epoch;
+	uint32_t z_off;
+	float z[3];
+	uint8_t state;
+	uint8_t N;
+	uint16_t pad;
+};
+
+static struct
+{
+	struct decal_drape_entry *entries;
+	uint8_t *way_clock;
+	float *z_pool;
+	uint32_t z_pool_used;
+	uint32_t grid_gen;
+	uint32_t epoch;
+} decal_drape_cache;
+
 static float *decal_drape_scratch = NULL;
 static size_t decal_drape_scratch_cap = 0;
+static uint16_t *decal_drape_indices = NULL;
+static size_t decal_drape_indices_cap = 0;
 
 static int decal_drape_reserve(size_t floats_needed)
 {
@@ -4402,16 +4447,335 @@ static int decal_drape_reserve(size_t floats_needed)
 	return 1;
 }
 
+static int decal_drape_reserve_indices(size_t count_needed)
+{
+	size_t cap;
+	uint16_t *grown;
+
+	if (count_needed <= decal_drape_indices_cap)
+		return 1;
+	cap = decal_drape_indices_cap ? decal_drape_indices_cap : 16384u;
+	while (cap < count_needed)
+		cap *= 2u;
+	grown = realloc(decal_drape_indices, cap * sizeof(uint16_t));
+	if (!grown)
+		return 0;
+	decal_drape_indices = grown;
+	decal_drape_indices_cap = cap;
+	return 1;
+}
+
+static int decal_drape_cache_ensure(uint32_t grid_gen)
+{
+	if (!decal_drape_cache.entries)
+	{
+		decal_drape_cache.entries = calloc((size_t)DECAL_DRAPE_CACHE_SETS * DECAL_DRAPE_CACHE_WAYS,
+			sizeof(*decal_drape_cache.entries));
+		decal_drape_cache.way_clock = calloc(DECAL_DRAPE_CACHE_SETS, sizeof(*decal_drape_cache.way_clock));
+		decal_drape_cache.z_pool = malloc((size_t)DECAL_DRAPE_Z_POOL_CAP * sizeof(float));
+		if (!decal_drape_cache.entries || !decal_drape_cache.way_clock || !decal_drape_cache.z_pool)
+		{
+			free(decal_drape_cache.entries);
+			free(decal_drape_cache.way_clock);
+			free(decal_drape_cache.z_pool);
+			decal_drape_cache.entries = NULL;
+			decal_drape_cache.way_clock = NULL;
+			decal_drape_cache.z_pool = NULL;
+			return 0;
+		}
+		decal_drape_cache.epoch = 1u;
+		decal_drape_cache.grid_gen = grid_gen;
+		decal_drape_cache.z_pool_used = 0u;
+		return 1;
+	}
+	if (decal_drape_cache.grid_gen != grid_gen)
+	{
+		decal_drape_cache.grid_gen = grid_gen;
+		decal_drape_cache.z_pool_used = 0u;
+		decal_drape_cache.epoch++;
+		if (!decal_drape_cache.epoch)
+		{
+			memset(decal_drape_cache.entries, 0,
+				(size_t)DECAL_DRAPE_CACHE_SETS * DECAL_DRAPE_CACHE_WAYS * sizeof(*decal_drape_cache.entries));
+			decal_drape_cache.epoch = 1u;
+		}
+	}
+	return 1;
+}
+
+static inline float decal_drape_canon(float x)
+{
+	return x == 0.0f ? 0.0f : x;
+}
+
+static inline uint32_t decal_drape_hash_key(const float k[9])
+{
+	uint32_t h = 2166136261u;
+	uint32_t i, w;
+
+	for (i = 0u; i < 9u; i++)
+	{
+		memcpy(&w, &k[i], sizeof(w));
+		h ^= w;
+		h *= 16777619u;
+	}
+	h ^= h >> 16;
+	h *= 0x85ebca6bu;
+	h ^= h >> 13;
+	h *= 0xc2b2ae35u;
+	h ^= h >> 16;
+	return h;
+}
+
+static inline float decal_drape_lift(float gz, float gnz)
+{
+	return gz + 0.0045f / fmaxf(gnz, 0.55f);
+}
+
+static const struct decal_drape_entry *decal_drape_lookup_or_build(
+	const float *v0, const float *v1, const float *v2, uint32_t *hint_tri)
+{
+	float key[9];
+	uint32_t h, set, w, epoch = decal_drape_cache.epoch;
+	struct decal_drape_entry *base, *slot = NULL;
+	float e1x, e1y, e1z, e2x, e2y, e2z, fx, fy, fz, flen;
+	float gz0 = 0.0f, gnz0 = 1.0f, gz1 = 0.0f, gnz1 = 1.0f, gz2 = 0.0f, gnz2 = 1.0f, gzc = 0.0f, gnzc = 1.0f;
+	uint32_t tri0 = UINT32_MAX, tri1 = UINT32_MAX, tri2 = UINT32_MAX, tric = UINT32_MAX;
+	int h0 = 0, h1 = 0, h2 = 0, hc = 0;
+
+	key[0] = decal_drape_canon(v0[0]); key[1] = decal_drape_canon(v0[1]); key[2] = decal_drape_canon(v0[2]);
+	key[3] = decal_drape_canon(v1[0]); key[4] = decal_drape_canon(v1[1]); key[5] = decal_drape_canon(v1[2]);
+	key[6] = decal_drape_canon(v2[0]); key[7] = decal_drape_canon(v2[1]); key[8] = decal_drape_canon(v2[2]);
+	h = decal_drape_hash_key(key);
+	set = h & (DECAL_DRAPE_CACHE_SETS - 1u);
+	base = &decal_drape_cache.entries[(size_t)set * DECAL_DRAPE_CACHE_WAYS];
+
+	for (w = 0u; w < DECAL_DRAPE_CACHE_WAYS; w++)
+	{
+		struct decal_drape_entry *e = &base[w];
+
+		if (e->epoch == epoch && e->hash == h && memcmp(e->key, key, sizeof(key)) == 0)
+			return e;
+		if (!slot && e->epoch != epoch)
+			slot = e;
+	}
+	if (!slot)
+	{
+		uint8_t vic = decal_drape_cache.way_clock[set];
+		decal_drape_cache.way_clock[set] = (uint8_t)((vic + 1u) & (DECAL_DRAPE_CACHE_WAYS - 1u));
+		slot = &base[vic];
+	}
+
+	e1x = v1[0] - v0[0]; e1y = v1[1] - v0[1]; e1z = v1[2] - v0[2];
+	e2x = v2[0] - v0[0]; e2y = v2[1] - v0[1]; e2z = v2[2] - v0[2];
+	fx = e1y * e2z - e1z * e2y;
+	fy = e1z * e2x - e1x * e2z;
+	fz = e1x * e2y - e1y * e2x;
+	flen = sqrtf(fx * fx + fy * fy + fz * fz);
+
+	/* Only drape walkable-ground triangles (|fn.z| > 0.50); keep vertical walls untouched. */
+	if (flen > 1.0e-8f && fabsf(fz) > 0.50f * flen)
+	{
+		float cx = (v0[0] + v1[0] + v2[0]) * (1.0f / 3.0f);
+		float cy = (v0[1] + v1[1] + v2[1]) * (1.0f / 3.0f);
+		float cz = (v0[2] + v1[2] + v2[2]) * (1.0f / 3.0f);
+
+		h0 = xgpu_vulkan_terrain_drape_point_hint(v0[0], v0[1], v0[2], 0.32f, &gz0, &gnz0, hint_tri, &tri0);
+		h1 = xgpu_vulkan_terrain_drape_point_hint(v1[0], v1[1], v1[2], 0.32f, &gz1, &gnz1, hint_tri, &tri1);
+		h2 = xgpu_vulkan_terrain_drape_point_hint(v2[0], v2[1], v2[2], 0.32f, &gz2, &gnz2, hint_tri, &tri2);
+		hc = xgpu_vulkan_terrain_drape_point_hint(cx, cy, cz, 0.32f, &gzc, &gnzc, hint_tri, &tric);
+	}
+
+	memcpy(slot->key, key, sizeof(key));
+	slot->hash = h;
+	slot->z_off = 0u;
+	slot->pad = 0u;
+
+	if (!(h0 || h1 || h2 || hc))
+	{
+		slot->epoch = epoch;
+		slot->state = DECAL_DRAPE_UNTOUCHED;
+		slot->N = 1u;
+		return slot;
+	}
+
+	{
+		float dz0 = h0 ? decal_drape_lift(gz0, gnz0) : v0[2];
+		float dz1 = h1 ? decal_drape_lift(gz1, gnz1) : v1[2];
+		float dz2 = h2 ? decal_drape_lift(gz2, gnz2) : v2[2];
+		float d01 = sqrtf(e1x * e1x + e1y * e1y);
+		float d02 = sqrtf(e2x * e2x + e2y * e2y);
+		float e3x = v2[0] - v1[0], e3y = v2[1] - v1[1];
+		float d12 = sqrtf(e3x * e3x + e3y * e3y);
+		float max_e = fmaxf(d01, fmaxf(d02, d12));
+		uint32_t N = (uint32_t)ceilf(max_e / DECAL_DRAPE_BASE_STEP);
+
+		if (N < 1u) N = 1u;
+		if (N > DECAL_DRAPE_MAX_N) N = DECAL_DRAPE_MAX_N;
+
+		/* Exact planar fast path: all 3 corners lie on the same non-overhang terrain triangle,
+		 * so linear interpolation across (dz0, dz1, dz2) is mathematically identical to N>1. */
+		if (N > 1u && h0 && h1 && h2 && tri0 != UINT32_MAX && tri0 == tri1 && tri1 == tri2)
+		{
+			N = 1u;
+		}
+		else if (N > 1u && h0 && h1 && h2 && hc && max_e <= 1.5f)
+		{
+			/* Near-planar check: if centroid and all 3 edge midpoints lie within 3mm (< 4.5mm
+			 * lift bias) of the (dz0, dz1, dz2) plane, N=1 is visually indistinguishable. */
+			float pred_c = (dz0 + dz1 + dz2) * (1.0f / 3.0f);
+			float act_c = decal_drape_lift(gzc, gnzc);
+
+			if (fabsf(act_c - pred_c) <= 0.003f)
+			{
+				float gzm, gnzm;
+				int m01 = xgpu_vulkan_terrain_drape_point_hint(
+					0.5f * (v0[0] + v1[0]), 0.5f * (v0[1] + v1[1]), 0.5f * (v0[2] + v1[2]),
+					0.32f, &gzm, &gnzm, hint_tri, NULL);
+				if (m01 && fabsf(decal_drape_lift(gzm, gnzm) - 0.5f * (dz0 + dz1)) <= 0.003f)
+				{
+					int m12 = xgpu_vulkan_terrain_drape_point_hint(
+						0.5f * (v1[0] + v2[0]), 0.5f * (v1[1] + v2[1]), 0.5f * (v1[2] + v2[2]),
+						0.32f, &gzm, &gnzm, hint_tri, NULL);
+					if (m12 && fabsf(decal_drape_lift(gzm, gnzm) - 0.5f * (dz1 + dz2)) <= 0.003f)
+					{
+						int m20 = xgpu_vulkan_terrain_drape_point_hint(
+							0.5f * (v2[0] + v0[0]), 0.5f * (v2[1] + v0[1]), 0.5f * (v2[2] + v0[2]),
+							0.32f, &gzm, &gnzm, hint_tri, NULL);
+						if (m20 && fabsf(decal_drape_lift(gzm, gnzm) - 0.5f * (dz2 + dz0)) <= 0.003f)
+							N = 1u;
+					}
+				}
+			}
+		}
+
+		slot->z[0] = dz0;
+		slot->z[1] = dz1;
+		slot->z[2] = dz2;
+
+		if (N == 1u)
+		{
+			slot->epoch = epoch;
+			slot->state = DECAL_DRAPE_N1;
+			slot->N = 1u;
+			return slot;
+		}
+
+		{
+			uint32_t nv = (N + 1u) * (N + 2u) / 2u;
+			float *z_dst;
+			uint32_t r, c, idx = 0u;
+			float inv_n = 1.0f / (float)N;
+
+			if (decal_drape_cache.z_pool_used + nv > DECAL_DRAPE_Z_POOL_CAP)
+			{
+				decal_drape_cache.z_pool_used = 0u;
+				decal_drape_cache.epoch++;
+				if (!decal_drape_cache.epoch)
+				{
+					memset(decal_drape_cache.entries, 0,
+						(size_t)DECAL_DRAPE_CACHE_SETS * DECAL_DRAPE_CACHE_WAYS * sizeof(*decal_drape_cache.entries));
+					decal_drape_cache.epoch = 1u;
+				}
+				epoch = decal_drape_cache.epoch;
+				slot = &base[0];
+				memcpy(slot->key, key, sizeof(key));
+				slot->hash = h;
+				slot->z[0] = dz0;
+				slot->z[1] = dz1;
+				slot->z[2] = dz2;
+				slot->pad = 0u;
+			}
+			slot->z_off = decal_drape_cache.z_pool_used;
+			decal_drape_cache.z_pool_used += nv;
+			z_dst = decal_drape_cache.z_pool + slot->z_off;
+
+			for (r = 0u; r <= N; r++)
+			{
+				for (c = 0u; c <= N - r; c++)
+				{
+					if (r == 0u && c == 0u)
+					{
+						z_dst[idx++] = dz0;
+					}
+					else if (r == 0u && c == N)
+					{
+						z_dst[idx++] = dz1;
+					}
+					else if (r == N && c == 0u)
+					{
+						z_dst[idx++] = dz2;
+					}
+					else
+					{
+						float w1 = (float)c * inv_n;
+						float w2 = (float)r * inv_n;
+						float w0 = 1.0f - w1 - w2;
+						float px = w0 * v0[0] + w1 * v1[0] + w2 * v2[0];
+						float py = w0 * v0[1] + w1 * v1[1] + w2 * v2[1];
+						float pz = w0 * v0[2] + w1 * v1[2] + w2 * v2[2];
+						float gz, gnz;
+
+						if (xgpu_vulkan_terrain_drape_point_hint(px, py, pz, 0.32f, &gz, &gnz, hint_tri, NULL))
+							z_dst[idx++] = decal_drape_lift(gz, gnz);
+						else
+							z_dst[idx++] = pz;
+					}
+				}
+			}
+			slot->epoch = epoch;
+			slot->state = DECAL_DRAPE_SUBDIV;
+			slot->N = (uint8_t)N;
+			return slot;
+		}
+	}
+}
+
+static int decal_drape_emit_tri(const float *v0, const float *v1, const float *v2,
+	uint32_t stride, uint32_t nfloats, const float *z_override,
+	uint32_t *out_verts, uint32_t *out_indices)
+{
+	uint32_t base = *out_verts;
+	uint32_t idx_base = *out_indices;
+	float *d0, *d1, *d2;
+
+	if (base + 3u > 65535u || idx_base + 3u > 262144u ||
+		!decal_drape_reserve((size_t)(base + 3u) * nfloats) ||
+		!decal_drape_reserve_indices((size_t)(idx_base + 3u)))
+		return 0;
+	d0 = decal_drape_scratch + (size_t)base * nfloats;
+	d1 = d0 + nfloats;
+	d2 = d1 + nfloats;
+	memcpy(d0, v0, stride);
+	memcpy(d1, v1, stride);
+	memcpy(d2, v2, stride);
+	if (z_override)
+	{
+		d0[2] = z_override[0];
+		d1[2] = z_override[1];
+		d2[2] = z_override[2];
+	}
+	decal_drape_indices[idx_base + 0u] = (uint16_t)(base + 0u);
+	decal_drape_indices[idx_base + 1u] = (uint16_t)(base + 1u);
+	decal_drape_indices[idx_base + 2u] = (uint16_t)(base + 2u);
+	*out_verts = base + 3u;
+	*out_indices = idx_base + 3u;
+	return 1;
+}
+
 static int decal_drape_terrain(const struct draw_input *in, struct draw_input *out,
 	struct vertex_source *out_source)
 {
 	const float *src_floats;
-	uint32_t stride, nfloats, src_verts, tri_count, t, out_verts = 0u;
-	uint32_t max_out_verts = 65536u;
-	float base_step;
+	uint32_t stride, nfloats, src_verts, tri_count, t, grid_gen;
+	uint32_t out_verts = 0u, out_indices = 0u;
+	uint32_t hint_tri = UINT32_MAX;
 	int any_draped = 0;
 
-	if (!in || vkstream_s->preparing || !xgpu_vulkan_terrain_has_ground_grid())
+	if (!in || vkstream_s->preparing)
+		return 0;
+	grid_gen = xgpu_vulkan_terrain_ground_grid_gen();
+	if (!grid_gen)
 		return 0;
 	if (in->primitive != _primitive_triangles || in->count < 3u || (in->count % 3u) != 0u)
 		return 0;
@@ -4429,10 +4793,10 @@ static int decal_drape_terrain(const struct draw_input *in, struct draw_input *o
 	src_verts = (uint32_t)(in->sources[0].bytes / stride);
 	if (src_verts < 3u)
 		return 0;
+	if (!decal_drape_cache_ensure(grid_gen))
+		return 0;
 	src_floats = (const float *)in->sources[0].data;
 	tri_count = in->count / 3u;
-	/* Adapt sub-edge density cleanly if a huge batch arrives so output stays bounded. */
-	base_step = tri_count > 256u ? 0.30f : (tri_count > 96u ? 0.22f : 0.16f);
 
 	for (t = 0u; t < tri_count; t++)
 	{
@@ -4440,9 +4804,7 @@ static int decal_drape_terrain(const struct draw_input *in, struct draw_input *o
 		uint32_t i1 = in->indices ? (uint32_t)in->indices[t * 3u + 1u] : (t * 3u + 1u);
 		uint32_t i2 = in->indices ? (uint32_t)in->indices[t * 3u + 2u] : (t * 3u + 2u);
 		const float *v0, *v1, *v2;
-		float e1x, e1y, e1z, e2x, e2y, e2z, fx, fy, fz, flen;
-		float gz0, gnz0, gz1, gnz1, gz2, gnz2, gzc, gnzc;
-		int h0 = 0, h1 = 0, h2 = 0, hc = 0, drape_tri = 0;
+		const struct decal_drape_entry *e;
 
 		if (i0 >= src_verts || i1 >= src_verts || i2 >= src_verts)
 			continue;
@@ -4450,135 +4812,121 @@ static int decal_drape_terrain(const struct draw_input *in, struct draw_input *o
 		v1 = src_floats + (size_t)i1 * nfloats;
 		v2 = src_floats + (size_t)i2 * nfloats;
 
-		e1x = v1[0] - v0[0]; e1y = v1[1] - v0[1]; e1z = v1[2] - v0[2];
-		e2x = v2[0] - v0[0]; e2y = v2[1] - v0[1]; e2z = v2[2] - v0[2];
-		fx = e1y * e2z - e1z * e2y;
-		fy = e1z * e2x - e1x * e2z;
-		fz = e1x * e2y - e1y * e2x;
-		flen = sqrtf(fx * fx + fy * fy + fz * fz);
-
-		/* Only drape walkable-ground triangles (|fn.z| > 0.50); keep vertical walls untouched. */
-		if (flen > 1.0e-8f && fabsf(fz) > 0.50f * flen)
+		e = decal_drape_lookup_or_build(v0, v1, v2, &hint_tri);
+		if (e->state == DECAL_DRAPE_UNTOUCHED)
 		{
-			float cx = (v0[0] + v1[0] + v2[0]) * (1.0f / 3.0f);
-			float cy = (v0[1] + v1[1] + v2[1]) * (1.0f / 3.0f);
-			float cz = (v0[2] + v1[2] + v2[2]) * (1.0f / 3.0f);
-
-			h0 = xgpu_vulkan_terrain_drape_point(v0[0], v0[1], v0[2], 0.32f, &gz0, &gnz0);
-			h1 = xgpu_vulkan_terrain_drape_point(v1[0], v1[1], v1[2], 0.32f, &gz1, &gnz1);
-			h2 = xgpu_vulkan_terrain_drape_point(v2[0], v2[1], v2[2], 0.32f, &gz2, &gnz2);
-			hc = xgpu_vulkan_terrain_drape_point(cx, cy, cz, 0.32f, &gzc, &gnzc);
-			if (h0 || h1 || h2 || hc)
-				drape_tri = 1;
-		}
-
-		if (!drape_tri)
-		{
-			if (out_verts + 3u > max_out_verts || !decal_drape_reserve((size_t)(out_verts + 3u) * nfloats))
+			if (!any_draped)
+				continue;
+			if (!decal_drape_emit_tri(v0, v1, v2, stride, nfloats, NULL, &out_verts, &out_indices))
 				return 0;
-			memcpy(decal_drape_scratch + (size_t)out_verts * nfloats, v0, stride);
-			memcpy(decal_drape_scratch + (size_t)(out_verts + 1u) * nfloats, v1, stride);
-			memcpy(decal_drape_scratch + (size_t)(out_verts + 2u) * nfloats, v2, stride);
-			out_verts += 3u;
 			continue;
 		}
 
-		any_draped = 1;
+		if (!any_draped)
 		{
-			float d01 = sqrtf(e1x * e1x + e1y * e1y);
-			float d02 = sqrtf(e2x * e2x + e2y * e2y);
-			float e3x = v2[0] - v1[0], e3y = v2[1] - v1[1];
-			float d12 = sqrtf(e3x * e3x + e3y * e3y);
-			float max_e = fmaxf(d01, fmaxf(d02, d12));
-			uint32_t N = (uint32_t)ceilf(max_e / base_step);
-			uint32_t add_verts;
+			uint32_t p;
 
-			if (N < 1u) N = 1u;
-			if (N > 12u) N = 12u;
-			while (N > 1u && out_verts + N * N * 3u > max_out_verts)
-				N--;
-			add_verts = N * N * 3u;
-			if (out_verts + add_verts > max_out_verts ||
-				!decal_drape_reserve((size_t)(out_verts + add_verts) * nfloats))
-				return 0;
-
-			if (N == 1u)
+			any_draped = 1;
+			/* Backfill earlier untouched triangles in this batch so mixed wall/ground batches stay intact. */
+			for (p = 0u; p < t; p++)
 			{
-				float *d0 = decal_drape_scratch + (size_t)out_verts * nfloats;
-				float *d1 = d0 + nfloats;
-				float *d2 = d1 + nfloats;
+				uint32_t p0 = in->indices ? (uint32_t)in->indices[p * 3u + 0u] : (p * 3u + 0u);
+				uint32_t p1 = in->indices ? (uint32_t)in->indices[p * 3u + 1u] : (p * 3u + 1u);
+				uint32_t p2 = in->indices ? (uint32_t)in->indices[p * 3u + 2u] : (p * 3u + 2u);
 
-				memcpy(d0, v0, stride);
-				memcpy(d1, v1, stride);
-				memcpy(d2, v2, stride);
-				if (h0) d0[2] = gz0 + 0.0045f / fmaxf(gnz0, 0.55f);
-				if (h1) d1[2] = gz1 + 0.0045f / fmaxf(gnz1, 0.55f);
-				if (h2) d2[2] = gz2 + 0.0045f / fmaxf(gnz2, 0.55f);
-				out_verts += 3u;
+				if (p0 >= src_verts || p1 >= src_verts || p2 >= src_verts)
+					continue;
+				if (!decal_drape_emit_tri(
+					src_floats + (size_t)p0 * nfloats,
+					src_floats + (size_t)p1 * nfloats,
+					src_floats + (size_t)p2 * nfloats,
+					stride, nfloats, NULL, &out_verts, &out_indices))
+					return 0;
 			}
-			else
+		}
+
+		if (e->state == DECAL_DRAPE_N1 || e->N <= 1u)
+		{
+			if (!decal_drape_emit_tri(v0, v1, v2, stride, nfloats, e->z, &out_verts, &out_indices))
+				return 0;
+		}
+		else
+		{
+			uint32_t N = (uint32_t)e->N;
+			uint32_t nv = (N + 1u) * (N + 2u) / 2u;
+			uint32_t ni = N * N * 3u;
+
+			if (out_verts + nv > 65535u || out_indices + ni > 262144u)
 			{
-				/* (N+1)*(N+2)/2 <= 91 vertices for N <= 12, nfloats <= 32 */
-				float grid[91][32];
-				uint32_t row_off[14];
-				uint32_t r, c, f, idx = 0u;
+				/* Extreme batch overflow guard: fall back cleanly to corner-draped N=1. */
+				if (!decal_drape_emit_tri(v0, v1, v2, stride, nfloats, e->z, &out_verts, &out_indices))
+					return 0;
+				continue;
+			}
+			if (!decal_drape_reserve((size_t)(out_verts + nv) * nfloats) ||
+				!decal_drape_reserve_indices((size_t)(out_indices + ni)))
+				return 0;
+			{
+				const float *z_vals = decal_drape_cache.z_pool + e->z_off;
+				float *v_dst = decal_drape_scratch + (size_t)out_verts * nfloats;
+				uint16_t *i_dst = decal_drape_indices + out_indices;
+				uint32_t base_v = out_verts;
+				uint32_t row_off[DECAL_DRAPE_MAX_N + 2u];
+				uint32_t r, c, f, idx = 0u, iw = 0u;
 				float inv_n = 1.0f / (float)N;
 
 				for (r = 0u; r <= N; r++)
 				{
-					row_off[r] = idx;
+					row_off[r] = base_v + idx;
 					for (c = 0u; c <= N - r; c++)
 					{
 						float w1 = (float)c * inv_n;
 						float w2 = (float)r * inv_n;
 						float w0 = 1.0f - w1 - w2;
-						float *p = grid[idx++];
-						float gz, gnz;
+						float *p = v_dst + (size_t)idx * nfloats;
 
 						for (f = 0u; f < nfloats; f++)
 							p[f] = w0 * v0[f] + w1 * v1[f] + w2 * v2[f];
-						if (xgpu_vulkan_terrain_drape_point(p[0], p[1], p[2], 0.32f, &gz, &gnz))
-							p[2] = gz + 0.0045f / fmaxf(gnz, 0.55f);
+						p[2] = z_vals[idx];
+						idx++;
 					}
 				}
 				for (r = 0u; r < N; r++)
 				{
 					for (c = 0u; c < N - r; c++)
 					{
-						uint32_t a = row_off[r] + c;
-						uint32_t b = row_off[r] + c + 1u;
-						uint32_t cv = row_off[r + 1u] + c;
-						float *dst = decal_drape_scratch + (size_t)out_verts * nfloats;
+						uint16_t a = (uint16_t)(row_off[r] + c);
+						uint16_t b = (uint16_t)(row_off[r] + c + 1u);
+						uint16_t cv = (uint16_t)(row_off[r + 1u] + c);
 
-						memcpy(dst, grid[a], stride);
-						memcpy(dst + nfloats, grid[b], stride);
-						memcpy(dst + (size_t)2u * nfloats, grid[cv], stride);
-						out_verts += 3u;
-
+						i_dst[iw++] = a;
+						i_dst[iw++] = b;
+						i_dst[iw++] = cv;
 						if (c + 1u < N - r)
 						{
-							uint32_t d = row_off[r + 1u] + c + 1u;
-							dst = decal_drape_scratch + (size_t)out_verts * nfloats;
-							memcpy(dst, grid[b], stride);
-							memcpy(dst + nfloats, grid[d], stride);
-							memcpy(dst + (size_t)2u * nfloats, grid[cv], stride);
-							out_verts += 3u;
+							uint16_t d = (uint16_t)(row_off[r + 1u] + c + 1u);
+							i_dst[iw++] = b;
+							i_dst[iw++] = d;
+							i_dst[iw++] = cv;
 						}
 					}
 				}
+				out_verts += nv;
+				out_indices += iw;
 			}
 		}
 	}
 
-	if (!any_draped || !out_verts)
+	if (!any_draped || !out_verts || !out_indices)
 		return 0;
 	*out = *in;
 	memset(out_source, 0, sizeof(*out_source));
 	out_source->data = decal_drape_scratch;
 	out_source->bytes = (size_t)out_verts * stride;
 	out->sources = out_source;
-	out->indices = NULL;
-	out->count = out_verts;
+	memset(&out->index_range, 0, sizeof(out->index_range));
+	out->indices = decal_drape_indices;
+	out->count = out_indices;
 	return 1;
 }
 

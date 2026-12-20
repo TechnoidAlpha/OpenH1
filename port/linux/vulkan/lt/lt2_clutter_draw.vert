@@ -289,18 +289,22 @@ void main()
         return;
     }
 
-    // Pop-free vertical & lateral handoff:
-    //   - Tier 1 Near-Hero keeps full natural height while individual blades retire smoothly.
-    //   - Tier 2 Macro-Tufts rise gently inside the Tier 1 canopy (7..11.2 wu) and sink seamlessly
-    //     into distant volumetric turf (23..42 wu).
+    // Pop-free vertical & lateral handoff + Bungie Halo CE wild-meadow height profile:
+    //   - Tier 1 Near-Hero keeps natural low-to-medium wild meadow height that hugs rolling hills
+    //     without tall jagged spikes blocking sightlines, while individual blades retire smoothly.
+    //   - Tier 2 Macro-Mats (proto 3) rise gently inside the Tier 1 canopy (7.0..11.2 wu) and sink
+    //     seamlessly into distant volumetric turf (23..42 wu).
+    bool is_desert_scrub = (biome == 1u && proto_id == 2u);
+    bool is_forest_fern  = (biome == 2u && (proto_id == 2u || proto_id == 4u));
     if (is_macro_tuft)
     {
-        lpos.z *= mix(0.22, 1.0, grow);
-        lpos.xy *= mix(0.74, 1.0, grow);
+        lpos.z *= mix(0.20, 1.0, grow);
+        lpos.xy *= mix(0.76, 1.0, grow);
     }
     else if (is_grass)
     {
-        lpos.z *= mix(0.84, 1.0, grow);
+        float arch_h = is_desert_scrub ? 0.94 : (is_forest_fern ? 0.92 : (biome == 2u ? 0.86 : 0.78));
+        lpos.z *= arch_h * mix(0.84, 1.0, grow);
     }
     else
     {
@@ -310,14 +314,17 @@ void main()
 
     // Distance-compensated lateral ribbon width preservation so blades survive 0.58x FSR + ReBLUR
     // at >= 1.3 px wide all the way out to 40+ wu with zero subpixel aliasing or dropout.
+    // Also retain lside (left edge = -right, right edge = +right) for cross-blade normal rounding below.
+    vec3 lside = vec3(1.0, 0.0, 0.0);
     if (is_grass)
     {
+        lside = unfold_oct16(table.words[a_at + 3u]);
         float w_comp;
         if (is_macro_tuft)
         {
             float w_mid = smoothstep(14.0, 28.0, cam_d);
             float w_far = smoothstep(24.0, 42.0, cam_d);
-            w_comp = (0.0065 * w_mid + 0.0095 * w_far) * grow;
+            w_comp = (0.0042 * w_mid + 0.0068 * w_far) * grow;
         }
         else
         {
@@ -327,7 +334,6 @@ void main()
         }
         if (abs(w_comp) > 1.0e-5)
         {
-            vec3 lside = unfold_oct16(table.words[a_at + 3u]);
             float edge_w = (1.0 - smoothstep(0.82, 0.99, uv.x)) * (1.0 - 0.20 * clamp(uv.x, 0.0, 1.0));
             lpos += lside * (w_comp * edge_w);
         }
@@ -367,10 +373,35 @@ void main()
     {
         float flex = h * h;
 
+        // Wave 53.5B: Transverse cross-blade cylindrical normal rounding + per-blade pitch/roll
+        // micro-scatter + arching tip curvature. Real grass blades are ribbed curved cylinders, not
+        // flat planar mirrors — tilting left/right edges outward along wside and varying blade pitch
+        // breaks up coherent sunlit specular sheets across hillsides!
+        vec3 ws_raw = vec3(dot(r0.xyz, lside), dot(r1.xyz, lside), dot(r2.xyz, lside));
+        vec3 wside = dot(ws_raw, ws_raw) > 1.0e-12 ? normalize(ws_raw) : vec3(1.0, 0.0, 0.0);
+        float rib_curve = is_macro_tuft ? 0.16 : 0.30;
+        float rib_taper = 1.0 - 0.55 * smoothstep(0.58, 1.0, h);
+
+        uint blade_h = clutter_hash_u32(
+            floatBitsToUint(inst_pos.x) * 0x9e3779b1u ^
+            floatBitsToUint(inst_pos.y) * 0x85ebca77u ^
+            uint(round(blade_rank * 65535.0)) * 0x27d4eb2du);
+        float b_j0 = float(blade_h & 0xFFu) * (1.0 / 255.0) - 0.5;
+        float b_j1 = float((blade_h >> 8u) & 0xFFu) * (1.0 / 255.0) - 0.5;
+        vec3 inst_tx_raw = vec3(r0.x, r1.x, r2.x);
+        vec3 inst_ty_raw = vec3(r0.y, r1.y, r2.y);
+        vec3 inst_tx = dot(inst_tx_raw, inst_tx_raw) > 1.0e-12 ? normalize(inst_tx_raw) : vec3(1.0, 0.0, 0.0);
+        vec3 inst_ty = dot(inst_ty_raw, inst_ty_raw) > 1.0e-12 ? normalize(inst_ty_raw) : vec3(0.0, 1.0, 0.0);
+        float scatter_k = is_macro_tuft ? 0.12 : 0.24;
+        wnorm = normalize(wnorm
+            + wside * (rib_curve * rib_taper)
+            + (inst_tx * b_j0 + inst_ty * b_j1) * (scatter_k * (0.45 + 0.55 * h))
+            + inst_up * (0.14 * h * h));
+
         // Root-to-ground normal grounding: base of every tuft/scrub/fern aligns smoothly with terrain normal
-        float root_n_w = 1.0 - smoothstep(0.0, 0.30, h);
+        float root_n_w = 1.0 - smoothstep(0.0, 0.32, h);
         if (root_n_w > 0.001)
-            wnorm = normalize(mix(wnorm, inst_up, 0.65 * root_n_w));
+            wnorm = normalize(mix(wnorm, inst_up, 0.68 * root_n_w));
 
         // Persistent trail arc-length lateral lean along tire/boot/hover wake direction
         if ((sim_flatten > 1.0e-3 || dot(sim_bend, sim_bend) > 1.0e-6) && h_w > 1.0e-5)
@@ -450,14 +481,21 @@ void main()
         }
         wpos_prev += bend_delta;
 
-        // Preserve crisp 3D sunlit-vs-shaded silhouette normal contrast on macro-tufts & near blades
-        // (gentle aggregation toward inst_up so tufts blend seamlessly into terrain without flattening!).
-        float norm_agg = is_macro_tuft ? smoothstep(16.0, 42.0, cam_d) : smoothstep(7.0, 20.0, cam_d);
-        if (norm_agg > 0.001)
+        // Harmonize mid/far meadow normals smoothly with terrain slope normal so proto 3 mats share
+        // the exact solar irradiance (N.L) of the underlying hill instead of popping as bright dots!
+        if (is_macro_tuft)
         {
-            float agg_k = is_macro_tuft ? 0.42 :
-                (((biome == 1u && proto_id == 2u) || (biome == 2u && (proto_id == 2u || proto_id == 4u))) ? 0.45 : 0.55);
-            wnorm = normalize(mix(wnorm, inst_up, agg_k * norm_agg));
+            float macro_agg = mix(0.46, 0.80, smoothstep(8.0, 34.0, cam_d));
+            wnorm = normalize(mix(wnorm, inst_up, macro_agg));
+        }
+        else
+        {
+            float norm_agg = smoothstep(7.0, 18.0, cam_d);
+            if (norm_agg > 0.001)
+            {
+                float agg_k = (is_desert_scrub || is_forest_fern) ? 0.45 : 0.58;
+                wnorm = normalize(mix(wnorm, inst_up, agg_k * norm_agg));
+            }
         }
     }
     else

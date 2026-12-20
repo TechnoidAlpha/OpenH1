@@ -270,6 +270,13 @@ static void rt_terrain_upload_clutter_materials(uint32_t biome)
 		memcpy(&ev_def, hit_evals[k], sizeof(ev_def));
 		memcpy(&rough, &pt_mats[k][1], sizeof(rough));
 		memcpy(&refl, &pt_mats[k][5], sizeof(refl));
+		if (mid == XGPU_TERRAIN_CLUTTER_MAT_GRASS)
+		{
+			if (rough < 0.72f)
+				rough = 0.72f;
+			if (refl > 0.022f)
+				refl = 0.022f;
+		}
 		r = powf((float)((ev_def.material_color >> 16u) & 0xFFu) * (1.0f / 255.0f), 2.2f);
 		g = powf((float)((ev_def.material_color >> 8u) & 0xFFu) * (1.0f / 255.0f), 2.2f);
 		b = powf((float)(ev_def.material_color & 0xFFu) * (1.0f / 255.0f), 2.2f);
@@ -305,6 +312,299 @@ static void rt_terrain_upload_clutter_materials(uint32_t biome)
 	rt.clutter_mat_uploaded = 1;
 }
 
+static uint32_t rt_clutter_hash_u32(uint32_t x)
+{
+	x ^= x >> 16u;
+	x *= 0x7feb352du;
+	x ^= x >> 15u;
+	x *= 0x846ca68bu;
+	x ^= x >> 16u;
+	return x;
+}
+
+static float rt_clutter_clampf(float x, float lo, float hi)
+{
+	return x < lo ? lo : (x > hi ? hi : x);
+}
+
+static uint32_t rt_clutter_encode_oct16(float nx, float ny, float nz)
+{
+	float s = fabsf(nx) + fabsf(ny) + fabsf(nz);
+	float ox, oy;
+
+	if (!(s > 1.0e-12f))
+		return 0u;
+	ox = nx / s;
+	oy = ny / s;
+	if (nz < 0.0f)
+	{
+		float tx = (1.0f - fabsf(oy)) * (ox >= 0.0f ? 1.0f : -1.0f);
+		float ty = (1.0f - fabsf(ox)) * (oy >= 0.0f ? 1.0f : -1.0f);
+		ox = tx;
+		oy = ty;
+	}
+	ox = rt_clutter_clampf(ox, -1.0f, 1.0f);
+	oy = rt_clutter_clampf(oy, -1.0f, 1.0f);
+	return ((uint32_t)(uint16_t)(int16_t)lrintf(ox * 32767.0f)) |
+		(((uint32_t)(uint16_t)(int16_t)lrintf(oy * 32767.0f)) << 16u);
+}
+
+static uint32_t rt_clutter_pack_unorm2x16(float a, float b)
+{
+	uint32_t qa = (uint32_t)lrintf(rt_clutter_clampf(a, 0.0f, 1.0f) * 65535.0f);
+	uint32_t qb = (uint32_t)lrintf(rt_clutter_clampf(b, 0.0f, 1.0f) * 65535.0f);
+	return (qa & 0xFFFFu) | ((qb & 0xFFFFu) << 16u);
+}
+
+/* Wave 53.5B: Rebuild proto 3 (Tier 2 mid/far meadow grass) from a tight symmetrical spiky starburst
+ * into a wide, low-profile, asymmetric 3-subpatch wind-swept wild meadow mat (8 ribbons = 24 tris /
+ * 40 verts — exact same lean triangle budget as Wave 53B, zero polka-dot starburst separation!). */
+static void rt_terrain_rebuild_macro_tuft_proto(uint32_t biome,
+	struct xgpu_terrain_clutter_chunk_mesh *dst)
+{
+	static const float t_prof[5]   = { 0.0f, 0.0f, 0.54f, 0.54f, 1.0f };
+	static const float s_prof[5]   = { -1.0f, 1.0f, -1.0f, 1.0f, 0.0f };
+	static const float w_prof[5]   = { 1.00f, 1.00f, 0.78f, 0.78f, 0.0f };
+	static const float lum_prof[5] = { 0.44f, 0.44f, 0.88f, 0.88f, 1.04f };
+	static const uint8_t btri[3][3] = {
+		{ 0u, 1u, 2u }, { 1u, 3u, 2u }, { 2u, 3u, 4u }
+	};
+	/* 3 asymmetric sub-patch hubs spanning the wide mat footprint (breaks radial cabbage symmetry) */
+	static const float hub_xy[3][2] = {
+		{ -0.44f, -0.22f },
+		{  0.48f, -0.14f },
+		{ -0.06f,  0.46f }
+	};
+	static const float hub_h[3] = { 0.94f, 1.08f, 0.86f };
+	static const uint8_t rib_hub[8] = { 0u, 0u, 0u, 1u, 1u, 1u, 2u, 2u };
+	const uint32_t NUM_RIBBONS = 8u;
+	const uint32_t vcount = NUM_RIBBONS * 5u;
+	const uint32_t tcount = NUM_RIBBONS * 3u;
+	float *pos;
+	struct xgpu_terrain_rt_vertex *attrs;
+	uint32_t *idx;
+	uint16_t *mats;
+	uint32_t *fnorms;
+	float base_r, base_g, base_b, dry_base, footprint_r, h_min, h_span;
+	float lo[3], hi[3], ctr[3], r2 = 0.0f;
+	uint32_t seed, b, v, t;
+
+	if (!dst || dst->tri_count == 0u)
+		return;
+	if (biome == XGPU_SCENERY_ROCK_SNOW || biome == XGPU_SCENERY_ROCK_VOLCANIC)
+		return;
+
+	pos = (float *)malloc((size_t)vcount * 3u * sizeof(float));
+	attrs = (struct xgpu_terrain_rt_vertex *)malloc((size_t)vcount * sizeof(*attrs));
+	idx = (uint32_t *)malloc((size_t)tcount * 3u * sizeof(uint32_t));
+	mats = (uint16_t *)malloc((size_t)tcount * sizeof(uint16_t));
+	fnorms = (uint32_t *)malloc((size_t)tcount * sizeof(uint32_t));
+	if (!pos || !attrs || !idx || !mats || !fnorms)
+	{
+		free(pos);
+		free(attrs);
+		free(idx);
+		free(mats);
+		free(fnorms);
+		return;
+	}
+
+	/* Bungie Halo CE wild meadow palette: earthy olive-green with subdued sun-warmed straw tips */
+	if (biome == XGPU_SCENERY_ROCK_FOREST)
+	{
+		base_r = 0.068f; base_g = 0.146f; base_b = 0.034f;
+		dry_base = 0.10f; footprint_r = 0.50f; h_min = 0.082f; h_span = 0.054f;
+		seed = 0x7d8e9fa2u;
+	}
+	else if (biome == XGPU_SCENERY_ROCK_BEACH)
+	{
+		base_r = 0.092f; base_g = 0.148f; base_b = 0.044f;
+		dry_base = 0.24f; footprint_r = 0.48f; h_min = 0.076f; h_span = 0.048f;
+		seed = 0x7d8e9fa0u;
+	}
+	else /* BIOME_DESERT (Blood Gulch wild canyon meadow) */
+	{
+		base_r = 0.088f; base_g = 0.142f; base_b = 0.038f;
+		dry_base = 0.28f; footprint_r = 0.46f; h_min = 0.068f; h_span = 0.046f;
+		seed = 0x7d8e9fa1u;
+	}
+
+	for (b = 0u; b < NUM_RIBBONS; b++)
+	{
+		uint32_t bs = rt_clutter_hash_u32(seed ^ (b * 0x9e3779b1u + 0x243f6a88u));
+		float r0 = (float)(bs & 0xFFFFu) * (1.0f / 65535.0f);
+		float r1 = (float)((bs >> 16u) & 0xFFFFu) * (1.0f / 65535.0f);
+		uint32_t bs2 = rt_clutter_hash_u32(bs ^ 0x85ebca6bu);
+		float r2 = (float)(bs2 & 0xFFFFu) * (1.0f / 65535.0f);
+		float r3 = (float)((bs2 >> 16u) & 0xFFFFu) * (1.0f / 65535.0f);
+		uint32_t bs3 = rt_clutter_hash_u32(bs2 ^ 0xc2b2ae35u);
+		float r4 = (float)(bs3 & 0xFFFFu) * (1.0f / 65535.0f);
+		float r5 = (float)((bs3 >> 16u) & 0xFFFFu) * (1.0f / 65535.0f);
+		uint32_t hi_idx = (uint32_t)rib_hub[b];
+		float blade_rank = 0.08f + 0.90f * r4;
+
+		/* Asymmetric sub-patch root placement across the wide mat (no central starburst hub) */
+		float sub_ang = (float)b * 2.39996323f + (r0 - 0.5f) * 1.10f;
+		float sub_r = footprint_r * (0.14f + 0.34f * sqrtf(r1));
+		float root_lx = hub_xy[hi_idx][0] * footprint_r + cosf(sub_ang) * sub_r;
+		float root_ly = hub_xy[hi_idx][1] * footprint_r + sinf(sub_ang) * sub_r;
+		float rad_u = rt_clutter_clampf(sqrtf(root_lx * root_lx + root_ly * root_ly) / footprint_r, 0.0f, 1.25f);
+
+		/* Sweeping wind-combed flow axis (+X local with organic +/-36 deg natural splay) */
+		float phi = (r0 - 0.5f) * 1.26f + ((b & 1u) ? 0.24f : -0.20f) + 0.18f * (float)hi_idx;
+		float cphi = cosf(phi), sphi = sinf(phi);
+		float rt_x = -sphi, rt_y = cphi;
+
+		float bh = (h_min + h_span * r2) * hub_h[hi_idx] * (1.0f - 0.14f * rad_u);
+		float bw = 0.036f + 0.020f * r3;
+		float dry = rt_clutter_clampf(dry_base * (0.45f + 0.85f * r5), 0.0f, 0.64f);
+		float droop = 0.26f + 0.26f * r5;
+		float lean_mag = 0.58f + 0.40f * r1;
+		float lean_lx = bh * (cphi * lean_mag + 0.26f);
+		float lean_ly = bh * (sphi * lean_mag + 0.08f * (r3 - 0.5f));
+		float twist = (r3 - 0.5f) * 0.55f;
+
+		float var_shade = 0.84f + 0.28f * r1;
+		float gr_r = base_r * var_shade;
+		float gr_g = base_g * var_shade;
+		float gr_b = base_b * var_shade;
+		float straw_val = 0.84f + 0.22f * r2;
+		float st_r = 0.285f * straw_val;
+		float st_g = 0.195f * straw_val;
+		float st_b = 0.058f * straw_val;
+		uint32_t base_v = b * 5u;
+		uint32_t k, ti;
+
+		for (k = 0u; k < 5u; k++)
+		{
+			float tv = t_prof[k];
+			float side = s_prof[k];
+			float curve = tv * tv * 0.62f + tv * 0.38f;
+			float w_t = bw * side * w_prof[k];
+			float lx = root_lx + lean_lx * curve + (rt_x + cphi * twist * tv) * w_t;
+			float ly = root_ly + lean_ly * curve + (rt_y + sphi * twist * tv) * w_t;
+			/* Deep root burial + gentle outer dish drop so wide mats hug 35-50 deg hills flush */
+			float lz_base = -0.0240f - 0.0140f * rad_u * rad_u;
+			float lz = lz_base + bh * (1.24f * tv - 0.28f * tv * tv - 0.56f * droop * tv * tv * tv);
+			float dry_w = dry * (0.36f + 0.64f * tv);
+			float lum = lum_prof[k];
+			float cr = rt_clutter_clampf((gr_r * (1.0f - dry_w) + st_r * dry_w) * lum, 0.010f, 0.72f);
+			float cg = rt_clutter_clampf((gr_g * (1.0f - dry_w) + st_g * dry_w) * lum, 0.016f, 0.72f);
+			float cb_c = rt_clutter_clampf((gr_b * (1.0f - dry_w) + st_b * dry_w) * lum, 0.006f, 0.64f);
+			float lat_x = rt_x + cphi * twist * tv;
+			float lat_y = rt_y + sphi * twist * tv;
+			float lat_s = (side < -0.5f) ? -1.0f : 1.0f;
+			float sx = lat_x * lat_s;
+			float sy = lat_y * lat_s;
+			float slen = sqrtf(sx * sx + sy * sy);
+			float nw[3], tw[3], nlen;
+			struct xgpu_terrain_rt_vertex *a;
+
+			if (tv > 0.0f && lz < 0.0025f)
+				lz = 0.0025f;
+
+			pos[(base_v + k) * 3u + 0u] = lx;
+			pos[(base_v + k) * 3u + 1u] = ly;
+			pos[(base_v + k) * 3u + 2u] = lz;
+
+			if (slen > 1.0e-8f) { tw[0] = sx / slen; tw[1] = sy / slen; tw[2] = 0.0f; }
+			else { tw[0] = 1.0f; tw[1] = 0.0f; tw[2] = 0.0f; }
+
+			/* Terrain-hugging upward meadow normal + transverse cross-blade cylindrical rounding */
+			nw[0] = cphi * (0.30f - 0.12f * tv) + tw[0] * (0.24f * (1.0f - 0.50f * tv));
+			nw[1] = sphi * (0.30f - 0.12f * tv) + tw[1] * (0.24f * (1.0f - 0.50f * tv));
+			nw[2] = 0.78f + 0.14f * tv;
+			nlen = sqrtf(nw[0] * nw[0] + nw[1] * nw[1] + nw[2] * nw[2]);
+			if (nlen > 1.0e-8f) { nw[0] /= nlen; nw[1] /= nlen; nw[2] /= nlen; }
+			else { nw[0] = 0.0f; nw[1] = 0.0f; nw[2] = 1.0f; }
+
+			a = &attrs[base_v + k];
+			a->uv[0] = tv;
+			a->uv[1] = dry;
+			a->normal = rt_clutter_encode_oct16(nw[0], nw[1], nw[2]);
+			a->tangent = rt_clutter_encode_oct16(tw[0], tw[1], tw[2]);
+			a->lightmap_uv = rt_clutter_pack_unorm2x16(cr, cg);
+			a->flags = rt_clutter_pack_unorm2x16(cb_c, blade_rank);
+		}
+
+		for (ti = 0u; ti < 3u; ti++)
+		{
+			uint32_t idx_t = b * 3u + ti;
+			idx[idx_t * 3u + 0u] = base_v + (uint32_t)btri[ti][0];
+			idx[idx_t * 3u + 1u] = base_v + (uint32_t)btri[ti][1];
+			idx[idx_t * 3u + 2u] = base_v + (uint32_t)btri[ti][2];
+			mats[idx_t] = XGPU_TERRAIN_CLUTTER_MAT_GRASS;
+		}
+	}
+
+	lo[0] = lo[1] = lo[2] = 1.0e30f;
+	hi[0] = hi[1] = hi[2] = -1.0e30f;
+	for (v = 0u; v < vcount; v++)
+	{
+		const float *p = &pos[v * 3u];
+		if (p[0] < lo[0]) lo[0] = p[0];
+		if (p[1] < lo[1]) lo[1] = p[1];
+		if (p[2] < lo[2]) lo[2] = p[2];
+		if (p[0] > hi[0]) hi[0] = p[0];
+		if (p[1] > hi[1]) hi[1] = p[1];
+		if (p[2] > hi[2]) hi[2] = p[2];
+	}
+	ctr[0] = 0.5f * (lo[0] + hi[0]);
+	ctr[1] = 0.5f * (lo[1] + hi[1]);
+	ctr[2] = 0.5f * (lo[2] + hi[2]);
+	for (v = 0u; v < vcount; v++)
+	{
+		float dx = pos[v * 3u + 0u] - ctr[0];
+		float dy = pos[v * 3u + 1u] - ctr[1];
+		float dz = pos[v * 3u + 2u] - ctr[2];
+		float d2 = dx * dx + dy * dy + dz * dz;
+		if (d2 > r2)
+			r2 = d2;
+	}
+	for (t = 0u; t < tcount; t++)
+	{
+		uint32_t i0 = idx[t * 3u + 0u];
+		uint32_t i1 = idx[t * 3u + 1u];
+		uint32_t i2 = idx[t * 3u + 2u];
+		const float *p0 = &pos[i0 * 3u];
+		const float *p1 = &pos[i1 * 3u];
+		const float *p2 = &pos[i2 * 3u];
+		float e1x = p1[0] - p0[0], e1y = p1[1] - p0[1], e1z = p1[2] - p0[2];
+		float e2x = p2[0] - p0[0], e2y = p2[1] - p0[1], e2z = p2[2] - p0[2];
+		float fx = e1y * e2z - e1z * e2y;
+		float fy = e1z * e2x - e1x * e2z;
+		float fz = e1x * e2y - e1y * e2x;
+		float f2 = fx * fx + fy * fy + fz * fz;
+		if (f2 > 1.0e-20f)
+		{
+			float inv = 1.0f / sqrtf(f2);
+			if (fz < 0.0f) { fx = -fx; fy = -fy; fz = -fz; }
+			fnorms[t] = rt_clutter_encode_oct16(fx * inv, fy * inv, fz * inv);
+		}
+		else
+		{
+			fnorms[t] = attrs[i0].normal;
+		}
+	}
+
+	free(dst->positions);
+	free(dst->attrs);
+	free(dst->indices);
+	free(dst->tri_materials);
+	free(dst->face_normals);
+	dst->positions = pos;
+	dst->attrs = attrs;
+	dst->indices = idx;
+	dst->tri_materials = mats;
+	dst->face_normals = fnorms;
+	dst->vertex_count = vcount;
+	dst->tri_count = tcount;
+	dst->centre[0] = ctr[0];
+	dst->centre[1] = ctr[1];
+	dst->centre[2] = ctr[2];
+	dst->radius = sqrtf(r2);
+}
+
 /* Build & upload all 12 static micro-clutter prototypes ONCE per BSP into HitTable for Mode 0
  * hardware-instanced G-buffer rasterization (NOT added to RT BLAS/TLAS -> zero BLAS build/VRAM
  * overhead and zero grass BLAS traversal cost on secondary/shadow rays!). */
@@ -317,6 +617,9 @@ static int rt_terrain_upload_prototypes(uint32_t biome)
 		return 0;
 	if (!xgpu_terrain_build_prototypes(biome, protos))
 		return 0;
+
+	/* Replace proto 3 starburst with Wave 53.5B wide low-profile asymmetric wild meadow mat */
+	rt_terrain_rebuild_macro_tuft_proto(biome, &protos[3]);
 
 	rt_terrain_release_clutter_meshes();
 

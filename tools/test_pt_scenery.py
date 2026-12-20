@@ -440,21 +440,91 @@ def test_volumetric_grass_canopy_invariants():
     )
     assert "terr_eval_grass_carpet(" not in terrain_src
 
-    # Near/mid POM + live-sun horizon shadowing into turf canopy with 20..36m smooth fade-out
+    # Near/mid POM + live-sun horizon shadowing into turf canopy with 18..32m smooth fade-out
     assert "POM_DEPTH_TURF_M" in terrain_src
-    assert "smoothstep(20.0, 36.0, dist_m)" in terrain_src
+    assert "smoothstep(18.0, 32.0, dist_m)" in terrain_src
 
     # All-distance physical volumetric canopy optics: Beer-Lambert thatch reveal, velvet sheen, backlit SSS, wind sweeps
-    assert "exp(-tau_canopy / max(mu_v, 0.12))" in terrain_src
-    assert "pow(clamp(1.0 - mu_v, 0.0, 1.0), 3.5)" in terrain_src
-    assert "pow(max(dot(-v, sun_dir), 0.0), 3.0)" in terrain_src
+    assert "exp(-tau_canopy / max(mu_v, 0.16))" in terrain_src
+    assert "pow(clamp(1.0 - mu_v, 0.0, 1.0), 4.0)" in terrain_src
+    assert "pow(max(dot(-v, sun_dir), 0.0), 3.2)" in terrain_src
     assert "TERR_WIND_R0" in terrain_src and "TERR_WIND_R1" in terrain_src
 
-    # Upgraded clumped turf canopy LUT baked inside existing 15-slot Track 4 budget
-    assert "tb_turf_clump_layer(" in bake_src
+    # Upgraded organic fibrous thatch canopy LUT (no radial Voronoi starfish rosettes) inside 15-slot Track 4 budget
+    assert "tb_turf_clump_layer(" not in bake_src
+    assert "tb_turf_fiber_stratum(" in bake_src
     assert "tb_turf_canopy_eval(" in bake_src
     assert "vec4(tb_encode_slope_normal(total_slope), h_canopy)" in bake_src
     assert "vec4(thatch_ao, rough, tip_density, tb_pack_albedo_mod(mul))" in bake_src
     assert "#define SURFACE_TERRAIN_LUT_COUNT 15u" in synth_src
     assert "dont_unroll" not in terrain_src
     assert "dont_unroll" not in bake_src
+
+
+def test_clutter_grass_brdf_slope_and_macro_mat_invariants(tmp_path):
+    """Verify Wave 53.5B physical grass cuticle BRDF, transverse cross-blade normal rounding,
+    continuous grassy slope coverage, wide asymmetric proto 3 meadow mats, and SPIR-V validity."""
+    vulkan_dir = bake.ROOT.parent.parent / "port" / "linux" / "vulkan"
+    lt_dir = vulkan_dir / "lt"
+
+    frag_src = (lt_dir / "lt2_clutter_draw.frag").read_text(encoding="utf-8")
+    vert_src = (lt_dir / "lt2_clutter_draw.vert").read_text(encoding="utf-8")
+    scatter_src = (lt_dir / "lt2_clutter_scatter.comp").read_text(encoding="utf-8")
+    cull_src = (lt_dir / "lt2_clutter_cull.comp").read_text(encoding="utf-8")
+    inc_src = (vulkan_dir / "xgpu_vulkan_rt_clutter.inc").read_text(encoding="utf-8")
+
+    # Zero [[dont_unroll]] in all clutter shaders
+    for name, src in [
+        ("lt2_clutter_draw.frag", frag_src),
+        ("lt2_clutter_draw.vert", vert_src),
+        ("lt2_clutter_scatter.comp", scatter_src),
+        ("lt2_clutter_cull.comp", cull_src),
+    ]:
+        assert "dont_unroll" not in src, f"{name} must never use [[dont_unroll]]"
+
+    # Physical waxy-matte cuticle BRDF + Bungie soil_lin luminance anchoring (no chalk-white specular blowout)
+    assert "mix(0.84, 0.66, h)" in frag_src
+    assert "0.62, 0.92)" in frag_src
+    assert "vec3 f90_live" in frag_src
+    assert "vec3(0.18, 0.22, 0.09)" in frag_src
+    assert "turf_target" in frag_src
+    assert "max_luma" in frag_src
+    assert "macro_r_bias" in frag_src
+
+    # Transverse cross-blade cylindrical normal rounding + per-blade pitch scatter + macro normal alignment
+    assert "rib_curve" in vert_src
+    assert "wside" in vert_src
+    assert "scatter_k" in vert_src
+    assert "macro_agg" in vert_src
+
+    # Continuous grassy slope coverage + 1:1 terrain_pbr gdom match + Snow/Volcanic grass=0 + swirling proto 3 mats
+    assert "biome == BIOME_SNOW || biome == BIOME_VOLCANIC" in scatter_src
+    assert "slope_hill" in scatter_src
+    assert "slope_cov" in scatter_src
+    assert "vec2 sdir = gt.fn.xy / gxy_len;" in scatter_src
+    assert "float swirl = terrain_noise2(" in scatter_src
+
+    # Wide, low-profile, asymmetric 3-subpatch proto 3 meadow mat (24 tris / 40 verts) in xgpu_vulkan_rt_clutter.inc
+    assert "rt_terrain_rebuild_macro_tuft_proto(" in inc_src
+    assert "const uint32_t NUM_RIBBONS = 8u;" in inc_src
+    assert "hub_xy[3][2]" in inc_src
+    assert "XGPU_SCENERY_ROCK_SNOW" in inc_src and "XGPU_SCENERY_ROCK_VOLCANIC" in inc_src
+
+    # Compile & validate all 4 clutter shaders against Vulkan 1.3 SPIR-V when tools are available
+    if all(shutil.which(t) for t in ["glslangValidator", "spirv-val"]):
+        for shader_name in [
+            "lt2_clutter_draw.frag",
+            "lt2_clutter_draw.vert",
+            "lt2_clutter_scatter.comp",
+            "lt2_clutter_cull.comp",
+        ]:
+            src_path = lt_dir / shader_name
+            spv_path = tmp_path / (shader_name + ".spv")
+            subprocess.run(
+                ["glslangValidator", "-V", "--target-env", "vulkan1.3", "-o", str(spv_path), str(src_path)],
+                check=True,
+            )
+            subprocess.run(
+                ["spirv-val", "--target-env", "vulkan1.3", str(spv_path)],
+                check=True,
+            )
