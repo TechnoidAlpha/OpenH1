@@ -36,6 +36,8 @@ Live Wavefront Path Tracing Top-Level Orchestrator:
 #define WF_READ_FLAG_SER_GLASS_CULL    4096
 #endif
 
+extern void xgpu_vulkan_lt2_volume_set_sky_drawn(int drawn);
+
 static int pt_wf_ser_inline_raygen_enabled(void)
 {
 	static unsigned seen;
@@ -499,6 +501,7 @@ static int pt_wf_dispatch_resolve(struct xgpu_vulkan_lt2_frame *frame, const str
 			xgpu_vulkan_lt2_lights_air(frame);
 			*air_kicked = 2;
 		}
+		xgpu_vulkan_lt2_volume_set_sky_drawn(!lt2_pt.compose_clear);
 		lt2_state.volume = xgpu_vulkan_lt2_bake_lattice() ? xgpu_vulkan_lt2_volume_draw(frame) : 0;
 		if (!lt2_state.volume)
 			xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_OWN_VOLUME + 0, NULL);
@@ -773,7 +776,8 @@ int pt_wf_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], i
 	{
 		int use_ser_inline_raygen = layout.use_ser && rr && use_fused_resolve &&
 			!use_restir_gi && !use_restir_spec && !use_checker_di && !use_quad_di && !half_res_buf &&
-			!layout.use_ray_sort && !di.use_ser_di_unified && di.split_bounce &&
+			!layout.use_ray_sort && !di.use_ser_di_unified && lt2_pt.unified_di_on &&
+			(base->read[1] & 32) == 0 &&
 			!lt2_pt.probe_xy && lt2_pt.samples == 0 && pt_wf_ser_inline_raygen_enabled();
 		int use_ser_glass_cull = layout.use_ser && !layout.use_ray_sort &&
 			xgpu_vulkan_rt_glass_trans_count() > 0u && pt_wf_ser_glass_cull_enabled();
@@ -919,7 +923,7 @@ int pt_wf_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], i
 		uint64_t wf_bytes = lt2_core_wf_queue_bytes(lt2_pt.wf_stripe_pixels, lt2_pt.wf_stripe_rays, layout.use_ray_sort) +
 			(lt2_pt.wf_stripe_hits > lt2_pt.wf_stripe_rays ?
 				(uint64_t)(lt2_pt.wf_stripe_hits - lt2_pt.wf_stripe_rays) * PT_WF_HIT_BYTES : 0u);
-		host_logf(HOST_LOG_INFO, "vulkan: PT wavefront pipeline active (%s%s%s%s + %s%u-row%s, %.1f MiB queues, %s, %s%s%s%s)",
+		host_logf(HOST_LOG_INFO, "vulkan: PT wavefront pipeline active (%s%s%s%s + %s%u-row%s, %.1f MiB queues, %s, %s%s%s%s%s)",
 			di.use_inline_di_vis ? "Fused ReSTIR DI (inline vis)" :
 			(di.use_fused_decoupled_di ? "Fused ReSTIR DI" : "Unified ReSTIR DI"),
 			use_restir_gi ? " + ReSTIR GI" : "", use_restir_spec ? " + ReSTIR Glossy" : "",
@@ -928,7 +932,8 @@ int pt_wf_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], i
 			stripe_h >= rect_h ? " stripe" : " stripes",
 			(double)wf_bytes / (1024.0 * 1024.0), layout.use_ray_sort ? "128-bin ray sort" : "8 ray buckets",
 			rr ? "RR" : "local resolve", layout.use_secondary ? ", secondary guided" : "",
-			(di.use_regir && lt2_pt.secondary_regir_on) ? ", Sec-ReGIR" : "", layout.use_sharc ? ", SHaRC" : "");
+			(di.use_regir && lt2_pt.secondary_regir_on) ? ", Sec-ReGIR" : "", layout.use_sharc ? ", SHaRC" : "",
+			layout.use_ser ? ((wf.read[3] & WF_READ_FLAG_SER_INLINE_RAYGEN) ? ", SER inline-rgen" : ", SER queue-rgen") : "");
 		lt2_pt.wavefront_logged = 1;
 	}
 	return 1;

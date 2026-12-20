@@ -99,13 +99,9 @@ int pt_async_graph_buffer_slot_concurrent(int slot)
 	case LT2_BUFFER_OWN_LIGHTS + 2:   /* lists */
 	case LT2_BUFFER_OWN_DIRECT + 0:   /* wf_counts */
 	case LT2_BUFFER_OWN_MOVERS + 0:   /* bake_lamp_bvh / lamp_grid */
-	case LT2_BUFFER_OWN_EFFECTS + 0:  /* effects spheres */
-	case LT2_BUFFER_OWN_EFFECTS + 1:  /* effects data */
 	case LT2_BUFFER_OWN_EFFECTS + 3:  /* sun_buffer */
 	case PT_BUF_REGIR_CELL_PVS:
 	case PT_BUF_REGIR_VIS_PREV:
-	case LT2_BUFFER_PBR_MATERIALS:
-	case LT2_BUFFER_HOT_LAMPS:
 		return 1;
 	default:
 		return 0;
@@ -577,11 +573,8 @@ uint32_t pt_async_graph_arm(struct xgpu_vulkan_lt2_frame *frame,
 	{
 		g->kept_internal.images[LT2_IMAGE_INPUTS] = src_internal->images[LT2_IMAGE_INPUTS];
 		g->kept_internal.images[LT2_IMAGE_PREVIOUS_INPUTS] = src_internal->images[LT2_IMAGE_PREVIOUS_INPUTS];
-		g->kept_internal.buffers[LT2_BUFFER_OWN_EFFECTS + 0] = src_internal->buffers[LT2_BUFFER_OWN_EFFECTS + 0];
-		g->kept_internal.buffers[LT2_BUFFER_OWN_EFFECTS + 1] = src_internal->buffers[LT2_BUFFER_OWN_EFFECTS + 1];
-		g->kept_internal.buffers[LT2_BUFFER_PBR_MATERIALS] = src_internal->buffers[LT2_BUFFER_PBR_MATERIALS];
 	}
-	if (air_allowed || want_precursors)
+	if (air_allowed || want_precursors || lt2_pt.sharc_async_pending)
 	{
 		g->kept_internal.images[LT2_IMAGE_LIGHTS] = src_internal->images[LT2_IMAGE_LIGHTS];
 		g->kept_internal.images[LT2_IMAGE_OWN_LIGHTS] = src_internal->images[LT2_IMAGE_OWN_LIGHTS];
@@ -626,10 +619,7 @@ uint32_t pt_async_graph_arm(struct xgpu_vulkan_lt2_frame *frame,
 			g->kept_internal.images[LT2_IMAGE_OWN_LIGHTS + 5] = NULL;
 			g->kept_internal.images[LT2_IMAGE_OWN_LIGHTS + 6] = NULL;
 			g->kept_internal.buffers[LT2_BUFFER_OWN_LIGHTS + 0] = NULL;
-			g->kept_internal.buffers[LT2_BUFFER_OWN_EFFECTS + 0] = NULL;
-			g->kept_internal.buffers[LT2_BUFFER_OWN_EFFECTS + 1] = NULL;
-			g->kept_internal.buffers[LT2_BUFFER_PBR_MATERIALS] = NULL;
-			if (!want_precursors)
+			if (!want_precursors && !lt2_pt.sharc_async_pending)
 			{
 				g->kept_internal.images[LT2_IMAGE_LIGHTS] = NULL;
 				g->kept_internal.images[LT2_IMAGE_OWN_LIGHTS] = NULL;

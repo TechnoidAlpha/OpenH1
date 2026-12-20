@@ -31,17 +31,13 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
-// (the RADV form's loops kept rolled, lt/lt2_direct.glsl's LT2_DONT_UNROLL: AMD's registers; NVIDIA's faster unrolled)
-#ifdef LT_RQ_PROCEED_FIRST
-#extension GL_EXT_control_flow_attributes : require
-#define LT2_ROLLED
-#endif
 #define LT2_OWN vec4 plane; vec4 atmospheric; vec4 planar; vec4 mode; vec4 screen; ivec4 corners; ivec4 sun; vec4 sky;
 #include "lt2_common.glsl"
 #include "lt2_volume.glsl"
 #include "lt2_lights.glsl"
 #define LT2_DIRECT_NO_TILES
 #include "lt2_direct.glsl"
+#include "lt2_ray_vis.glsl"
 #include "lt2_pt_media.glsl"
 
 layout(local_size_x = 8, local_size_y = 8) in;
@@ -86,42 +82,77 @@ vec3 volume_sun_cells(ivec2 base, vec2 f, int s, float stamp)
     return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
 }
 
-// the first sun's visibility at slice coordinate t along the texel's ray (the eye's plus ray z, z its view distance;
-// its surface at distance seen along the unit): behind the surface, moved onto it, in front (as lane D's points are,
-// so that where the cells agree the pixel's ray agrees with them)
-vec3 volume_sun_at(vec3 eye, vec3 ray, vec3 unit, float seen, float t, float near, float far, vec3 d, float reach)
+// 8-workgroup-wide vertical strip swizzle for 2D BVH & froxel L2 cache locality across CUs.
+uvec2 volume_swizzle_wg(uvec2 wg, uvec2 num_wg)
 {
-    float z = lt2_volume_z(t, near, far);
-    vec3 q = length(ray) * z > seen ? eye + unit * max(seen - (0.05 + 0.002 * seen), 0.0) : eye + ray * z;
-    return lt2_through(q, d, reach, LT2_MASK_SUN, uvec3(LT2_SKIP_NONE));
-}
-
-// the visibility's integral over [a, b] (slice coordinates) from its ends' values: where they agree, the whole of it
-// theirs; else the shadow's edge found between them by halving SUN_HALVINGS times, its place within the last half
-// the offset's (a pixel's own, the same every frame: the halvings' steps a fine grain, not bands), each side the
-// value at its end
-vec3 volume_sun_span(vec3 eye, vec3 ray, vec3 unit, float seen, float a, float b, vec3 at_a, vec3 at_b, float offset,
-    float near, float far, vec3 d, float reach)
-{
-    if (all(equal(at_a, at_b)))
-        return at_a * (b - a);
-    float low = a, high = b;
-    for (int k = 0; k < SUN_HALVINGS; k++)
+    uint linear = wg.y * num_wg.x + wg.x;
+    const uint TILE_W = 8u;
+    uint full_strips = num_wg.x / TILE_W;
+    uint full_wgs = full_strips * TILE_W * num_wg.y;
+    if (linear < full_wgs)
     {
-        float middle = 0.5 * (low + high);
-        if (all(equal(volume_sun_at(eye, ray, unit, seen, middle, near, far, d, reach), at_a)))
-            low = middle;
-        else
-            high = middle;
+        uint strip_size = TILE_W * num_wg.y;
+        uint strip = linear / strip_size;
+        uint rem = linear - strip * strip_size;
+        uint y = rem / TILE_W;
+        uint x = strip * TILE_W + (rem - y * TILE_W);
+        return uvec2(x, y);
     }
-    float edge = mix(low, high, offset);
-    return at_a * (edge - a) + at_b * (b - edge);
+    uint rem = linear - full_wgs;
+    uint tail_w = max(num_wg.x - full_strips * TILE_W, 1u);
+    uint y = rem / tail_w;
+    uint x = full_strips * TILE_W + (rem - y * tail_w);
+    return uvec2(x, y);
 }
 
-// the fog's coverage (atmospheric, planar) along the ray at slice s's middle
-vec2 volume_sun_coverage(Fog fog, vec3 eye, vec3 ray, int s, float near, float far)
+// Lean sun visibility query matching lt2_lights_air.comp:air_sun_through() verbatim:
+//   - Past z > 48 wu (where froxels span > 2 m), pure hardware-opaque rayQueryEXT (0 hit_textures,
+//     0 material/UV/position loads -> eliminates L2 thrashing on 75%+ of outdoor fog slices).
+//   - Within z <= 48 wu, single-walk fused opaque + alpha-cutout + tinted-glass at LOD-0
+//     (0 vertex positions, mat4x3 ObjectToWorld, lt2_cone_footprint, textureGrad, or 2-walk loop).
+vec3 volume_sun_trace(vec3 q, float z, vec3 d, float reach)
 {
-    float z = lt2_volume_z(float(s) + 0.5, near, far);
+    if (z > 48.0)
+        return lt2_ray_vis_opaque(q, d, 0.0, reach, LT2_MASK_SUN) ? vec3(1.0) : vec3(0.0);
+    return lt2_ray_vis_fused_glass_masked(q, d, reach, LT2_MASK_SUN | LT2_PATH_MASK_GLASS);
+}
+
+// Lean beam visibility query (zero vertex positions, mat4x3, lt2_cone_footprint, or textureGrad):
+// uses a single lexical rayQueryEXT site and skips walk 1 & lt2_passed when !has_skip.
+vec3 volume_beam_through(vec3 origin, vec3 d, float t_max, uvec3 skip, uint emitter)
+{
+    if (!(t_max > 0.0))
+        return vec3(1.0);
+    bool has_skip = (skip.x != 0u || skip.y != 0u || skip.z != 0u || emitter != 0u);
+    rayQueryEXT q;
+    for (uint walk = 0u; walk < 2u; walk++)
+    {
+        vec3 through = vec3(1.0);
+        LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT |
+            (walk == 1u ? gl_RayFlagsNoOpaqueEXT : 0u), LT2_MASK_SHADOW, origin, 0.0, d, t_max))
+        {
+            if (has_skip && lt2_passed(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false)),
+                uint(rayQueryGetIntersectionInstanceIdEXT(q, false)), skip, emitter))
+                continue;
+            vec3 let_through;
+            if (lt2_ray_vis_glass_candidate(q, true, let_through))
+                rayQueryConfirmIntersectionEXT(q);
+            else
+                through *= let_through;
+        }
+        if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+            return through;
+        if (walk == 1u || !has_skip || !lt2_passed(uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true)),
+            uint(rayQueryGetIntersectionInstanceIdEXT(q, true)), skip, emitter))
+            return vec3(0.0);
+    }
+    return vec3(0.0);
+}
+
+// the fog's coverage (atmospheric, planar) along the ray at slice s's middle (using precomputed log2_step)
+vec2 volume_sun_coverage_fast(Fog fog, vec3 eye, vec3 ray, int s, float near, float log2_step)
+{
+    float z = near * exp2((float(s) + 0.5) * log2_step);
     return fog_coverage(fog, eye, eye + ray * z, z);
 }
 
@@ -149,20 +180,24 @@ vec3 volume_sun(ivec2 pixel, ivec2 texel, float seen, bool surface_present)
     vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
     vec3 eye = pass.camera[0].xyz;
     vec3 ray = camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen, 1.0);
-    vec3 unit = normalize(ray);
+    float ray_len = length(ray);
+    vec3 unit = ray / max(ray_len, 1.0e-6);
     float near = max(pass.camera[0].w, 1.0e-4);
     float far = max(pass.camera[1].w, 2.0 * near);
+    float log2_ratio = log2(far / near);
+    float log2_step = log2_ratio * (1.0 / float(LT2_VOLUME_D));
+    float inv_log2_step = 1.0 / max(log2_step, 1.0e-6);
     float z;
     camera_screen(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, unit * seen, 1.0, z);
     vec3 cell = vec3((vec2(pixel) + 0.5 - low) / size * vec2(LT2_VOLUME_W, LT2_VOLUME_H),
-        log2(max(z, near) / near) / log2(far / near) * float(LT2_VOLUME_D)) - 0.5;
+        log2(max(z, near) / near) * inv_log2_step) - 0.5;
     cell = clamp(cell, vec3(0.0), vec3(LT2_VOLUME_W - 1, LT2_VOLUME_H - 1, LT2_VOLUME_D - 1));
     ivec3 base = ivec3(floor(cell));
     vec3 f = cell - vec3(base);
     int last = min(base.z + 1, LT2_VOLUME_D - 1);
     // Skip sun-edge tracing cleanly when fog coverage along the entire pixel ray (0..seen) is negligible (< 0.002).
+    float z_end = near * exp2((float(last) + 0.5) * log2_step);
     {
-        float z_end = lt2_volume_z(float(last) + 0.5, near, far);
         vec3 p_end = eye + ray * z_end;
         vec2 cov_end = fog_coverage(fog, eye, p_end, z_end);
         float max_cov = cov_end.x + cov_end.y;
@@ -191,23 +226,45 @@ vec3 volume_sun(ivec2 pixel, ivec2 texel, float seen, bool surface_present)
         edges = uvec2(edges.x & (last == 31 ? 0xffffffffu : (2u << uint(last)) - 1u), 0u);
     else if (last < 63)
         edges.y &= (2u << uint(last - 32)) - 1u;
-    // In purely atmospheric fog, mask out edge slices strictly in front of fog.atmospheric.x so clear near air
-    // never drags the slice loop through zero-weight slices.
+    // Exact near-air slice masking for BOTH atmospheric and planar fog: compute the earliest
+    // view distance z_fog_start where either fog medium can become nonzero along this ray.
+    // On maps with a low underwater/pit planar fog plane (e.g. b30_beach z=0 ocean plane), dry rays
+    // strictly above the plane have planar == 0 everywhere, and rays entering the plane have planar == 0
+    // before z_cross, so slices 0..fog_first-1 (near-field rocks/cliffs/foliage) are cleanly masked out.
     int prefix_start = 0;
-    if (fog.planar.y <= 0.0 && fog.atmospheric.x > near)
     {
-        float t_fog = log2(fog.atmospheric.x / near) / log2(far / near) * float(LT2_VOLUME_D);
-        int fog_first = max(int(floor(t_fog)) - 2, 0);
-        prefix_start = fog_first;
-        if (fog_first >= 64)
-            edges = uvec2(0u);
-        else if (fog_first >= 32)
+        float z_atmo_start = (fog.atmospheric.z > 0.0) ? max(fog.atmospheric.x, 0.0) : (far * 2.0);
+        float z_planar_start = far * 2.0;
+        if (fog.planar.y > 0.0)
         {
-            edges.x = 0u;
-            edges.y &= ~((1u << uint(fog_first - 32)) - 1u);
+            float d_eye = dot(fog.plane.xyz, eye) - fog.plane.w;
+            if (d_eye <= 0.0)
+            {
+                z_planar_start = 0.0;
+            }
+            else
+            {
+                float d_dir = dot(fog.plane.xyz, ray);
+                if (d_dir < 0.0 && d_eye < (-d_dir) * z_end)
+                    z_planar_start = max(d_eye / (-d_dir), 0.0);
+            }
         }
-        else if (fog_first > 0)
-            edges.x &= ~((1u << uint(fog_first)) - 1u);
+        float z_fog_start = min(z_atmo_start, z_planar_start);
+        if (z_fog_start > near)
+        {
+            float t_fog = log2(z_fog_start / near) * inv_log2_step;
+            int fog_first = max(int(floor(t_fog)) - 2, 0);
+            prefix_start = fog_first;
+            if (fog_first >= 64)
+                edges = uvec2(0u);
+            else if (fog_first >= 32)
+            {
+                edges.x = 0u;
+                edges.y &= ~((1u << uint(fog_first - 32)) - 1u);
+            }
+            else if (fog_first > 0)
+                edges.x &= ~((1u << uint(fog_first)) - 1u);
+        }
     }
     if (edges.x == 0u && edges.y == 0u)
         return vec3(0.0);
@@ -238,18 +295,26 @@ vec3 volume_sun(ivec2 pixel, ivec2 texel, float seen, bool surface_present)
     vec2 before = vec2(0.0);
     for (int ps = prefix_start; ps < first; ps++)
     {
-        vec2 zb = lt2_volume_slice_z_bounds(ps, near, far);
-        vec2 cov_s = fog_coverage(fog, eye, eye + ray * zb.y, zb.y);
-        Lt2VolumeStep ws = lt2_volume_step_weights(before, cov_s, eye.z, ray.z, zb.x, zb.y, strat);
+        float z_prev = ps > 0 ? near * exp2((float(ps) - 0.5) * log2_step) : 0.0;
+        float z_cur = near * exp2((float(ps) + 0.5) * log2_step);
+        vec2 cov_s = fog_coverage(fog, eye, eye + ray * z_cur, z_cur);
+        Lt2VolumeStep ws = lt2_volume_step_weights(before, cov_s, eye.z, ray.z, z_prev, z_cur, strat);
         open_strat += lt2_volume_step_open(atmospheric, planar, ws);
         before = cov_s;
         if (ps == base.z)
             open_strat_base = open_strat;
     }
-    vec2 after = volume_sun_coverage(fog, eye, ray, first, near, far);
+    vec2 after = volume_sun_coverage_fast(fog, eye, ray, first, near, log2_step);
     // (the visibility at the slice's start, kept from the slice before's end where it was traced)
     vec3 start = vec3(0.0);
     int start_at = -1;
+    // Lazy cache of sun visibility at the clamped surface point q_surf: eliminates 2-3 duplicate
+    // TLAS shadow rays on base.z / last when t0, t1, t2 all clamp behind seen.
+    float surf_dist = max(seen - (0.05 + 0.002 * seen), 0.0);
+    vec3 q_surf = eye + unit * surf_dist;
+    float z_surf = surf_dist / max(ray_len, 1.0e-6);
+    vec3 surf_vis = vec3(0.0);
+    bool surf_vis_valid = false;
     // (the subgroup's texels go through the same slices together, so that their marked slices' rays are traced at
     // once: their marks are their columns', alike across a group, but their first and stop slices are not)
     int lowest = subgroupMin(first), highest = subgroupMax(stop);
@@ -257,15 +322,16 @@ vec3 volume_sun(ivec2 pixel, ivec2 texel, float seen, bool surface_present)
     {
         if (s < first || s > stop)
             continue;
-        vec2 next = s < stop ? volume_sun_coverage(fog, eye, ray, s + 1, near, far) : after;
-        vec2 zb = lt2_volume_slice_z_bounds(s, near, far);
-        Lt2VolumeStep ws = lt2_volume_step_weights(before, after, eye.z, ray.z, zb.x, zb.y, strat);
+        vec2 next = s < stop ? volume_sun_coverage_fast(fog, eye, ray, s + 1, near, log2_step) : after;
+        float z_prev = s > 0 ? near * exp2((float(s) - 0.5) * log2_step) : 0.0;
+        float z_cur = near * exp2((float(s) + 0.5) * log2_step);
+        Lt2VolumeStep ws = lt2_volume_step_weights(before, after, eye.z, ray.z, z_prev, z_cur, strat);
         vec2 next_change = vec2(max(next.x - after.x, 0.0) * (1.0 - after.y),
             max(next.y - after.y, 0.0) * (1.0 - next.x));
         // (a slice's light is taken by the step into it and the one out of it (the last's by the step into it alone):
         // where the fog adds nothing over both, none of the slice's light is seen, where the fog is not yet begun or
         // is already whole in front of it, and it is not traced)
-        bool weighed = (ws.da > 0.0 || ws.dp > 0.0) || any(greaterThan(next_change, vec2(0.0)));
+        bool weighed = max(ws.da_eff + ws.dp, next_change.x + next_change.y) > 1.0e-5;
         vec3 difference = vec3(0.0);
         uint bit = 1u << uint(s & 31);
         if (weighed && (edges[s >> 5] & bit) != 0u)
@@ -274,19 +340,99 @@ vec3 volume_sun(ivec2 pixel, ivec2 texel, float seen, bool surface_present)
             // shift -> unbiased around slice center s + 0.5, exact start=end reuse across consecutive
             // slices -> 0 extra rays!) so thin sunlit shafts/grazing shadows (< 0.5 log slices thick)
             // never alias against fixed world-space z(k * 0.5) slabs into tilted 3D stair-steps.
+            // Single-site trace state machine keeps ONE volume_sun_trace() call site in SPIR-V
+            // (cutting 5x inlined rayQueryEXT / 10x textureGrad VGPR bloat down to 1 lean site).
             float t = float(s), o = fract(offset + 0.618034 * t);
             float j = (offset - 0.5) * 0.5;
             float t0 = max(t + j, 0.0);
             float t1 = t + 0.5 + j;
             float t2 = t + 1.0 + j;
-            if (start_at != s)
-                start = volume_sun_at(eye, ray, unit, seen, t0, near, far, d, reach);
-            vec3 middle = volume_sun_at(eye, ray, unit, seen, t1, near, far, d, reach);
-            vec3 end = volume_sun_at(eye, ray, unit, seen, t2, near, far, d, reach);
-            vec3 pixel_light = (
-                volume_sun_span(eye, ray, unit, seen, t0, t1, start, middle, o, near, far, d, reach) +
-                volume_sun_span(eye, ray, unit, seen, t1, t2, middle, end, o, near, far, d, reach)) /
-                max(t2 - t0, 1.0e-4);
+            float low0 = t0, high0 = t1, low1 = t1, high1 = t2;
+            vec3 middle = vec3(0.0), end = vec3(0.0);
+            int phase = (start_at != s) ? 0 : 1;
+            const int PHASE_LEFT_END = 3 + SUN_HALVINGS;
+            const int PHASE_RIGHT_END = PHASE_LEFT_END + SUN_HALVINGS;
+            while (phase < PHASE_RIGHT_END)
+            {
+                float t_eval;
+                if (phase == 0)
+                    t_eval = t0;
+                else if (phase == 1)
+                    t_eval = t1;
+                else if (phase == 2)
+                    t_eval = t2;
+                else if (phase < PHASE_LEFT_END)
+                    t_eval = 0.5 * (low0 + high0);
+                else
+                    t_eval = 0.5 * (low1 + high1);
+
+                float z_eval = near * exp2(t_eval * log2_step);
+                bool clamped = (ray_len * z_eval > seen);
+                vec3 vis;
+                if (clamped && surf_vis_valid)
+                {
+                    vis = surf_vis;
+                }
+                else
+                {
+                    vec3 q = clamped ? q_surf : (eye + ray * z_eval);
+                    float z_q = clamped ? z_surf : z_eval;
+                    vis = volume_sun_trace(q, z_q, d, reach);
+                    if (clamped)
+                    {
+                        surf_vis = vis;
+                        surf_vis_valid = true;
+                    }
+                }
+
+                if (phase == 0)
+                {
+                    start = vis;
+                    phase = 1;
+                }
+                else if (phase == 1)
+                {
+                    middle = vis;
+                    phase = 2;
+                }
+                else if (phase == 2)
+                {
+                    end = vis;
+                    if (any(notEqual(start, middle)))
+                        phase = 3;
+                    else if (any(notEqual(middle, end)))
+                        phase = PHASE_LEFT_END;
+                    else
+                        phase = PHASE_RIGHT_END;
+                }
+                else if (phase < PHASE_LEFT_END)
+                {
+                    if (all(equal(vis, start)))
+                        low0 = t_eval;
+                    else
+                        high0 = t_eval;
+                    phase++;
+                    if (phase == PHASE_LEFT_END && all(equal(middle, end)))
+                        phase = PHASE_RIGHT_END;
+                }
+                else
+                {
+                    if (all(equal(vis, middle)))
+                        low1 = t_eval;
+                    else
+                        high1 = t_eval;
+                    phase++;
+                }
+            }
+            float edge0 = mix(low0, high0, o);
+            float edge1 = mix(low1, high1, o);
+            vec3 span0 = all(equal(start, middle))
+                ? (start * (t1 - t0))
+                : (start * (edge0 - t0) + middle * (t1 - edge0));
+            vec3 span1 = all(equal(middle, end))
+                ? (middle * (t2 - t1))
+                : (middle * (edge1 - t1) + end * (t2 - edge1));
+            vec3 pixel_light = (span0 + span1) / max(t2 - t0, 1.0e-4);
             start = end;
             start_at = s + 1;
             vec3 cell_light = volume_sun_cells(base.xy, f.xy, s, stamp);
@@ -315,9 +461,10 @@ vec3 volume_sun(ivec2 pixel, ivec2 texel, float seen, bool surface_present)
     // so open_strat_base and open_strat_last remain exact when all sun edges lie strictly in front of base.z/last.
     for (int ss = stop + 1; ss <= last; ss++)
     {
-        vec2 zb = lt2_volume_slice_z_bounds(ss, near, far);
-        vec2 cov_s = fog_coverage(fog, eye, eye + ray * zb.y, zb.y);
-        Lt2VolumeStep ws = lt2_volume_step_weights(before, cov_s, eye.z, ray.z, zb.x, zb.y, strat);
+        float z_prev = ss > 0 ? near * exp2((float(ss) - 0.5) * log2_step) : 0.0;
+        float z_cur = near * exp2((float(ss) + 0.5) * log2_step);
+        vec2 cov_s = fog_coverage(fog, eye, eye + ray * z_cur, z_cur);
+        Lt2VolumeStep ws = lt2_volume_step_weights(before, cov_s, eye.z, ray.z, z_prev, z_cur, strat);
         open_strat += lt2_volume_step_open(atmospheric, planar, ws);
         before = cov_s;
         if (ss == base.z)
@@ -717,7 +864,7 @@ vec3 volume_beams(ivec2 pixel, ivec2 texel, float seen)
                 // to shadow their own point lights at distance so lights cannot bleed through solid hulls.
                 uvec3 skip = (is_proj || d_mid <= max(radius * 2.0, 0.6)) ?
                     uvec3(m.owner, m.carrier, LT2_SKIP_NONE) : uvec3(LT2_SKIP_NONE);
-                through = lt2_through(x_mid, to_lamp / max(d_mid, 1.0e-5), shadow_d, LT2_MASK_SHADOW, skip, m.emitter);
+                through = volume_beam_through(x_mid, to_lamp / max(d_mid, 1.0e-5), shadow_d, skip, m.emitter);
             }
             // Soft highlight knee keeps huge explosions colorful without clipping to flat white.
             vec3 glow_col = c_outer.rgb / (1.0 + 0.04 * lt2_luminance(c_outer.rgb));
@@ -808,7 +955,7 @@ vec3 volume_beams(ivec2 pixel, ivec2 texel, float seen)
             // to the lamp is collinear with the already-unoccluded primary ray, visibility is 1.
             bool skip_collinear = is_flashlight && (-cos_v > 0.9985);
             vec3 through = (!skip_collinear && shadow_d > 0.02) ?
-                lt2_through(x, dir, shadow_d, LT2_MASK_SHADOW, skip, emitter) : vec3(1.0);
+                volume_beam_through(x, dir, shadow_d, skip, emitter) : vec3(1.0);
             light_sum += e * through * (sigma * transmittance * phase * h * (1.0 + along * along));
         }
             sum += 0.25 * light_sum * ((a1 - a0) / float(steps));
@@ -826,10 +973,11 @@ void main()
     ivec4 vol_corners = ivec4(
         pass.corners.xy / vol_scale,
         (pass.corners.zw + vol_scale - 1) / vol_scale);
-    ivec2 group_origin = ivec2(gl_WorkGroupID.xy * 8u) + vol_rect.xy;
+    uvec2 swz_wg = volume_swizzle_wg(gl_WorkGroupID.xy, gl_NumWorkGroups.xy);
+    ivec2 group_origin = ivec2(swz_wg * 8u) + vol_rect.xy;
     uint beam_count = min(floatBitsToUint(own.mode.w), 64u);
 
-    ivec2 texel = ivec2(gl_GlobalInvocationID.xy) + vol_rect.xy;
+    ivec2 texel = group_origin + ivec2(gl_LocalInvocationID.xy);
     bool in_bounds = all(lessThan(texel, vol_rect.zw));
     ivec2 pixel = own.corners.xy;
     bool surface_present = false;
@@ -866,11 +1014,10 @@ void main()
         return;
     }
     vec3 sun_diff = vec3(0.0);
-    if (VOL_SPEC_SUN)
+    // Drawn skyboxes (own.sky.w > 0.5, i.e. compose_clear == 0) never read VOLUME_SKY_CLEAR_ALPHA
+    // sun_diff in compose, so skip full-depth 64-slice sky sun-edge tracing on drawn-sky outdoor views.
+    if (VOL_SPEC_SUN && (surface_present || !(own.sky.w > 0.5)))
     {
-        // Evaluate volume_sun() for BOTH surface and sky/undrawn pixels in one warp-coherent pass so
-        // subgroupMin/subgroupMax stay converged across cliff/sky silhouettes and open canyon sky behind
-        // cliffs cancels 24px froxel stairsteps cleanly.
         float sun_seen = seen;
         if (!surface_present)
         {

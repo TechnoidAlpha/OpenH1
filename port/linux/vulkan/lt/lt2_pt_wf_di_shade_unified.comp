@@ -53,6 +53,10 @@ const bool SPEC_RR_NEVER        = (LT2_SPEC_FLAGS & 0x80000008u) == 0u;
 #define PT_DI_PRIM_RAD_ALWAYS SPEC_PRIM_RAD_ALWAYS
 #define PT_DI_IS_RR           (SPEC_RR_ALWAYS || (!SPEC_RR_NEVER && (own.seed.w & WF_FLAG_RR) != 0u))
 
+#ifndef WF_READ_FLAG_SER_INLINE_RAYGEN
+#define WF_READ_FLAG_SER_INLINE_RAYGEN 2048
+#endif
+
 shared uint s_bucket_base[WF_RAY_BUCKETS];
 shared uint s_hist[WF_RAY_SORT_BINS];
 shared uint s_sg_any[4];
@@ -101,6 +105,7 @@ void main()
     bool restir_gi = (own.seed.w & WF_FLAG_RESTIR_GI) != 0u;
     bool restir_spec = (own.seed.w & WF_FLAG_RESTIR_SPEC) != 0u;
     bool ser_di_unified = (own.read.w & WF_READ_FLAG_SER_DI_UNIFIED) != 0;
+    bool ser_inline_raygen = SPEC_RR && ((own.read.w & WF_READ_FLAG_SER_INLINE_RAYGEN) != 0);
     uint lid = gl_LocalInvocationIndex;
     ivec2 local_xy = ivec2(gl_LocalInvocationID.xy);
     ivec2 wg_base = ivec2(swz_wg * gl_WorkGroupSize.xy);
@@ -307,41 +312,49 @@ void main()
                     ser_di_unified, transient);
             }
 
-            // Fast matte static-BSP DLSS-RR bounce path: skips wf_lobe_sample blue-noise fetch
-            // and all glossy/VNDF/foliage/ReSTIR branches on ~65-75% of 4K DLSS-RR world pixels.
-            if (SPEC_RR && !checker && !quad_di && !restir_gi && !restir_spec &&
-                own.seed.y > 0u && own.seed.z == 1u &&
-                surf0.w == 0u && (surf0.y & WF_SURF_FLAG_HAS_MAT) == 0u &&
-                (own.seed.w & PT_FLAG_INTEGRATED_TIER) == 0u)
+            // When Ada Hardware SER inline raygen is active, lt2_pt_ser_bounce.rgen (SBT slot 1)
+            // generates primary bounce rays directly from WF_IMG_DI_SURF_CURR + WF_IMG_PT_MAT:
+            // skip all bounce raygen ALU, compaction barriers, WF_BUF_RAYS & WF_BUF_PIXEL_MAP writes.
+            if (!ser_inline_raygen)
             {
-                samples = 1u;
-                uint rh = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0u)).x;
-                vec2 u_diff = wf_sample_pair(pixel, 1u);
-                vec3 ray = wf_cosine(v.n, u_diff);
-                if (dot(v.face, ray) <= 0.0)
-                    ray = wf_cosine(v.face, u_diff);
-                if (dot(v.face, ray) > 0.0)
+                // Fast matte static-BSP DLSS-RR bounce path: skips wf_lobe_sample blue-noise fetch
+                // and all glossy/VNDF/foliage/ReSTIR branches on ~65-75% of 4K DLSS-RR world pixels.
+                if (SPEC_RR && !checker && !quad_di && !restir_gi && !restir_spec &&
+                    own.seed.y > 0u && own.seed.z == 1u &&
+                    surf0.w == 0u && (surf0.y & WF_SURF_FLAG_HAS_MAT) == 0u &&
+                    (own.seed.w & PT_FLAG_INTEGRATED_TIER) == 0u)
                 {
-                    uint p_flags = (uint(pixel.x) & 0x3FFFu) | ((uint(pixel.y) & 0x3FFFu) << 14u);
-                    float cy_clamped = clamp(wf_cone_spread(1.0 / LT2_BAKE_PI), 0.0, 65504.0);
-                    r0 = uvec4(p_flags, packSnorm2x16(wf_oct_encode(ray)), rh, packHalf2x16(vec2(1.0, 1.0)));
-                    r0_w1 = packHalf2x16(vec2(1.0, cy_clamped));
-                    if (!ray_sort)
-                        ray_bucket = wf_ray_bucket(false, false, v.roughness, ray);
-                    ray_count = 1u;
+                    samples = 1u;
+                    uint rh = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0u)).x;
+                    vec2 u_diff = wf_sample_pair(pixel, 1u);
+                    vec3 ray = wf_cosine(v.n, u_diff);
+                    if (dot(v.face, ray) <= 0.0)
+                        ray = wf_cosine(v.face, u_diff);
+                    if (dot(v.face, ray) > 0.0)
+                    {
+                        uint p_flags = (uint(pixel.x) & 0x3FFFu) | ((uint(pixel.y) & 0x3FFFu) << 14u);
+                        float cy_clamped = clamp(wf_cone_spread(1.0 / LT2_BAKE_PI), 0.0, 65504.0);
+                        r0 = uvec4(p_flags, packSnorm2x16(wf_oct_encode(ray)), rh, packHalf2x16(vec2(1.0, 1.0)));
+                        r0_w1 = packHalf2x16(vec2(1.0, cy_clamped));
+                        if (!ray_sort)
+                            ray_bucket = wf_ray_bucket(false, false, v.roughness, ray);
+                        ray_count = 1u;
+                    }
                 }
-            }
-            else
-            {
-                di_emit_bounce_rays(v, origin, pixel, checker, quad_di, restir_gi, restir_spec, ray_sort,
-                    transient, gi_defer_px, di_hist_M,
-                    ray_count, samples, ray_bucket, is_fp_pixel, gi_eligible, spec_eligible,
-                    rough_spec_fold, zero_spec_draw, r0, r1, r2, r0_w1, r1_w1, r2_w1);
+                else
+                {
+                    di_emit_bounce_rays(v, origin, pixel, checker, quad_di, restir_gi, restir_spec, ray_sort,
+                        transient, gi_defer_px, di_hist_M,
+                        ray_count, samples, ray_bucket, is_fp_pixel, gi_eligible, spec_eligible,
+                        rough_spec_fold, zero_spec_draw, r0, r1, r2, r0_w1, r1_w1, r2_w1);
+                }
             }
         }
     }
 
     di_record_saw_sky(saw_sky);
+    if (ser_inline_raygen)
+        return;
 
     if (lid < WF_RAY_BUCKETS)
         s_bucket_count[lid] = 0u;

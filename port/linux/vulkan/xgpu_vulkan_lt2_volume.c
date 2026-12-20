@@ -204,6 +204,8 @@ static struct
 	int vol_scale;
 	/* the sun's image made this frame */
 	int sun_now;
+	/* 1 when a skybox was drawn this frame (compose_clear == 0), so lt2_volume_sun skips unused sky sun_diff */
+	int sky_drawn_hint;
 	int grid_fresh;
 	int said;
 	/* SOTA Interactive 3D Volumetric Floor Fog & Pre-DLSS-RR Sun Shafts state */
@@ -639,6 +641,13 @@ static int volume_gather_beams(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_
 	return count;
 }
 
+void xgpu_vulkan_lt2_volume_set_sky_drawn(int drawn);
+
+void xgpu_vulkan_lt2_volume_set_sky_drawn(int drawn)
+{
+	volume.sky_drawn_hint = drawn ? 1 : 0;
+}
+
 /* the pixel kernel (lt/lt2_volume_sun.comp): the first sun in the fog where
 the grid's cells do not agree, and the unified volumetric spotlight beams
 (dynamic gel spots + static emissive/fixture cones), whether or not the window has fog; 1 dispatched */
@@ -732,6 +741,7 @@ static int volume_pixels(struct xgpu_vulkan_lt2_frame *frame, struct volume_own 
 		rx1 = (frame->rectangle[2] + vol_scale - 1) / vol_scale;
 		ry1 = (frame->rectangle[3] + vol_scale - 1) / vol_scale;
 		own->sun[3] = vol_scale;
+		own->sky[3] = volume.sky_drawn_hint ? 1.0f : 0.0f;
 
 		volume.edges = xgpu_vulkan_lt2_image(volume.edges, XGPU_VULKAN_FORMAT_RGBA32_UINT, XGPU_LT_GRID_WIDTH,
 			XGPU_LT_GRID_HEIGHT);
@@ -2057,6 +2067,7 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 		if (xgpu_vulkan_lt_grid_bound(volume.grid))
 			xgpu_vulkan_lt_grid_set(NULL);
 		volume.sun_now = volume_pixels(frame, &own);
+		volume.sky_drawn_hint = 0;
 		return 0;
 	}
 	/* Wave 61B: RGBA16F halves volume.grid VRAM & write bandwidth (59 MB -> 29.5 MB/frame);
@@ -2123,6 +2134,7 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 	agree, with fog to light and the sun's visibility lane D wrote (own.sun's
 	stamp, 0 none), and the beams) */
 	volume.sun_now = volume_pixels(frame, &own);
+	volume.sky_drawn_hint = 0;
 	xgpu_vulkan_lt_grid_set(volume.grid);
 	if (!volume.said || lit != volume.said_lit)
 		host_logf(HOST_LOG_INFO, "vulkan: lt2: the lit air drawn (biome %s, %s, g %.2f, mie %.2f, strat %.2f/%.0fwu, "

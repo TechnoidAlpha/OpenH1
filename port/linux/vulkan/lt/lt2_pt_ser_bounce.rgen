@@ -362,7 +362,8 @@ bool ser_inline_gen_ray(ivec2 pixel, uint local_idx, uint di_pixels, uint ray_st
     vec3 origin = wf_primary_origin_from_ray(v.p, v.v, uintBitsToFloat(surf0.z), v.face, v.owner);
     uint rh = pcg4d(uvec4(uvec2(pixel), own.seed.x, si)).x;
     float chance = base_chance;
-    bool glossy = wf_draw_glossy(pixel, si, samples, samples, false, false, chance, rh);
+    bool glossy = (chance >= 1.0) ? true :
+        ((chance > 0.0) && wf_draw_glossy(pixel, si, samples, samples, false, false, chance, rh));
     bool delta = glossy && pt_mirror(v);
 
     vec3 ray;
@@ -1134,7 +1135,9 @@ void main()
                     uint px_area = uint(pass.size.x) * uint(pass.size.y);
                     uint refresh_mask = px_area > 4500000u ? 63u : 31u;
                     uint hard_refresh_mask = px_area > 4500000u ? 255u : 127u;
-                    uint refresh_phase = (ray_idx >> 5u) ^ own.seed.x;
+                    uint refresh_phase = (SER_SPEC_INLINE_RAYGEN != 0u)
+                        ? (((gl_LaunchIDEXT.x >> 3u) + (gl_LaunchIDEXT.y >> 2u) * 37u) ^ own.seed.x)
+                        : ((ray_idx >> 5u) ^ own.seed.x);
                     bool refresh = (refresh_phase & refresh_mask) == 0u;
                     bool try_sharc = sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u &&
                         (!refresh || (!specular_path && (refresh_phase & hard_refresh_mask) != 0u));

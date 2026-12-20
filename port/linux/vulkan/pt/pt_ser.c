@@ -659,8 +659,9 @@ int pt_wf_ser_ensure(void)
 	ser_inline_rgen_ready = 1;
 	/* Build separate Water & Glass Reflection RT pipeline so Water/Glass never bloat Bounce SER. */
 	lt2_ser_reflect_ensure(handle_size, base_align, handle_align);
-	host_logf(HOST_LOG_INFO, "vulkan: lt2: Dedicated Lean Bounce SER pipeline active (3-role SBT: diff %s, b2 %s, inline-rgen on, hit stride %u, spec multi-bounce %s, full 2-bounce %s, SER DI unified %s, omm=%s; separate reflect pipeline: water %s, glass %s, omm=%s)",
+	host_logf(HOST_LOG_INFO, "vulkan: lt2: Dedicated Lean Bounce SER pipeline active (3-role SBT: diff %s, b2 %s, inline-rgen %s, hit stride %u, spec multi-bounce %s, full 2-bounce %s, SER DI unified %s, omm=%s; separate reflect pipeline: water %s, glass %s, omm=%s)",
 		ser_split_sbt_ready ? "on" : "off", ser_b2_sbt_ready ? "on" : "off",
+		(ser_inline_rgen_ready && ser_vkCmdTraceRaysKHR != NULL) ? "ready" : "off",
 		hit_stride, lt2_pt.spec_multibounce_on ? "on" : "off", lt2_pt.ser_bounce2_on ? "on" : "off",
 		ser_pipeline_di_unified ? "on" : "off", bounce_omm ? "on" : "off",
 		ser_water_ready ? "on" : "off", ser_glass_ready ? "on" : "off",
