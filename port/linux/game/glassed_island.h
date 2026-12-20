@@ -49,6 +49,9 @@ boolean glassed_island_variant(struct game_variant const *variant, struct game_v
 /* whether the game this machine hosts, its lobby's or the one played, is
 Glassed */
 boolean glassed_island_hosting(void);
+/* the gametype of this server's last match, if that was Glassed: the lobby
+after it has none */
+boolean glassed_island_played(struct game_variant *variant, struct game_variant_options *options);
 
 /* the menus' (source/interface/ui_widget_event_handler_functions.c): a
 gametype about to be the lobby's, its map set first. FALSE (said) if it is

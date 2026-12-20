@@ -26,7 +26,7 @@ SERVER = "source/networking/network_server_manager.c"
 WIDGET = "source/interface/ui_widget.c"
 CONTROLS = "port/linux/game/host_controls_menu.inc"
 
-CASES = ["pick", "map-back", "map-while-glassed", "others-untouched", "both-off", "lobby-after", "mcc-map", "lists",
+CASES = ["pick", "map-back", "map-while-glassed", "others-untouched", "both-off", "lobby-after", "played-again", "mcc-map", "lists",
          "playlist", "no-island", "setup", "setting-changed", "test-setting", "rotation", "host-map", "host-map-legacy",
          "lobby-words"]
 
@@ -144,6 +144,13 @@ NEGATIVE_CONTROLS = {
                      "b30:glassed not refused"),
     # a map alone: the gametype kept not asked for
     "kept-unasked": ((HOST, "if (keeps && glassed_island_hosting())", "if (FALSE)"), "host-map", "Glassed kept elsewhere"),
+    # Host Controls' Restart round, and its CURRENT map now, in a Glassed match: a lobby with no gametype
+    "restart-without": ((HOST, "\tif (!applied && restarting)\n\t\tapplied = host_game_apply_island_again();\n", ""),
+                        "played-again", "the round started over"),
+    "current-without": ((HOST, "if (!(checked.island && !entry->gametype[0] && !glassed_island_hosting() &&\n"
+                         "\t\tglassed_island_played(&variant, &options)) &&\n\t\t!", "if (!"), "played-again",
+                        "the round started over"),
+    "played-elsewhere": ((ISLAND, "\tglassed_island.played = FALSE;\n", ""), "played-again", "another server's match"),
     # a Legacy host's game ended for a Glassed its lobby then refuses
     "legacy-game-ended": ((HOST, "if (entry.island && !network_host_game_in_lobby() && !network_standard_hosting())",
                            "if (FALSE)"), "host-map-legacy", "a Legacy game ended for Glassed"),
@@ -193,7 +200,7 @@ def generated(fault=None):
             "network_host_game_cooperative", "network_host_game_hosting", "network_host_game_in_lobby", "host_game_entry",
             "host_game_apply_limits", "host_game_apply", "host_game_apply_entry", "host_game_apply_limits_to_lobby",
             "network_host_game_playlist", "network_host_game_cancel", "network_host_game_change",
-            "network_host_game_lobby_take", "host_game_gametype_glassed", "host_game_map_listed", "host_game_lists_read",
+            "host_game_apply_island_again", "network_host_game_lobby_take", "host_game_gametype_glassed", "host_game_map_listed", "host_game_lists_read",
             "network_host_game_maps", "network_host_game_gametypes", "network_host_game_gametype_maps")),
         LOBBY: "\n\n".join(function(source(LOBBY), name) for name in (
             "lobby_board_limits_text", "lobby_gametype_description")),

@@ -64,6 +64,10 @@ static struct
 	boolean put;
 	/* this server's gametype was picked in the menus */
 	boolean picked;
+	/* the last match of this server was Glassed: its gametype, as it ended */
+	boolean played;
+	struct game_variant played_variant;
+	struct game_variant_options played_options;
 } glassed_island;
 
 /* ---------- the rules */
@@ -136,6 +140,17 @@ boolean glassed_island_hosting(
 	struct network_game *game = server ? network_game_server_get_game(server) : NULL;
 
 	return game && glassed_island_variant(&game->variant, &game->variant_options);
+}
+
+boolean glassed_island_played(
+	struct game_variant *variant,
+	struct game_variant_options *options)
+{
+	if (!glassed_island.played || !glassed_island_variant(&glassed_island.played_variant, &glassed_island.played_options))
+		return FALSE;
+	*variant = glassed_island.played_variant;
+	*options = glassed_island.played_options;
+	return TRUE;
 }
 
 /* ---------- the lobby's map */
@@ -346,6 +361,7 @@ void glassed_island_server_created(
 	}
 	glassed_island.picked = FALSE;
 	glassed_island.put = FALSE;
+	glassed_island.played = FALSE;
 }
 
 void glassed_island_update(
@@ -356,6 +372,14 @@ void glassed_island_update(
 	struct game_variant variant;
 	struct game_variant_options options;
 
+	/* (the lobby after the match has none of it) */
+	if (server && network_game_server_playing(server))
+	{
+		game = network_game_server_get_game(server);
+		glassed_island.played = glassed_island_variant(&game->variant, &game->variant_options);
+		glassed_island.played_variant = game->variant;
+		glassed_island.played_options = game->variant_options;
+	}
 	if (!server || !glassed_island.picked || halo_server_mode() || !main_menu_is_loaded() ||
 		network_game_server_playing(server) || network_game_server_port_start_sent(server))
 	{

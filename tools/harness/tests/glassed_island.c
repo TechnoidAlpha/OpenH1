@@ -660,6 +660,47 @@ int main(int argc, char **argv)
 		CHECK_MAP(CHILL_OUT, "host_map's Glassed, and after it %s", lobby_map());
 		return 0;
 	}
+	CASE("played-again")
+	{
+		char reason[160] = "";
+
+		/* a Glassed of the host's own, for squads of four */
+		gametypes[GLASSED].options.glassed_squad = 4;
+		host(2);
+		ui_widget_port_gametype_choose(PICK(GLASSED));
+		play();
+		/* Restart round */
+		lobby_again();
+		network_host_game_lobby_take(TRUE);
+		CHECK(glassed_island_hosting() && !strcmp(lobby_map(), GLASSED_ISLAND_LEVEL), "the round started over on %s",
+			lobby_map());
+		CHECK(test_server.game.variant_options.glassed_squad == 4, "the round started over with other options");
+		/* ... and the lobby after that one on the host's own map still */
+		play();
+		lobby_again();
+		CHECK_MAP(CHILL_OUT, "the lobby after both on %s", lobby_map());
+		/* (a match ended as any: nothing taken) */
+		CHECK(!network_host_game_lobby_take(FALSE) && !test_server.game.variant.game_engine_index, "a round not asked for");
+		/* MAPS' CURRENT, now */
+		ui_widget_port_gametype_choose(PICK(GLASSED));
+		play();
+		CHECK(network_host_game_change("b30", _host_game_now, NONE, reason, sizeof(reason)), "refused: %s", reason);
+		lobby_again();
+		CHECK(network_host_game_lobby_take(TRUE) && glassed_island_hosting(), "the same map again refused");
+		CHECK(test_server.game.variant_options.glassed_squad == 4, "the same map again with other options");
+		/* another gametype's round: left as it was */
+		ui_widget_port_gametype_choose(PICK(SLAYER));
+		play();
+		lobby_again();
+		map_changes = 0;
+		CHECK(!network_host_game_lobby_take(TRUE) && !map_changes, "Slayer's round started over as Glassed");
+		/* a server made since */
+		ui_widget_port_gametype_choose(PICK(GLASSED));
+		play();
+		new_server();
+		CHECK(!network_host_game_lobby_take(TRUE), "another server's match started over");
+		return 0;
+	}
 	CASE("mcc-map")
 	{
 		char const *mcc = "mcc_maps\\2898867177\\Lava_Lab";

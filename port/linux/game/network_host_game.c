@@ -639,8 +639,11 @@ static boolean host_game_apply(
 		error(_error_log, "host: %s cannot be played: %s", entry->text, checked.rejected);
 		return FALSE;
 	}
-	/* (a map alone: the lobby's own gametype, score, time and rules kept) */
-	if (!network_host_game_variant_kept(entry, network_game_server_get_game(server), &variant, &options) &&
+	/* (a map alone: the lobby's own gametype, score, time and rules kept; the
+	island's alone, in the lobby after a Glassed match, that match's) */
+	if (!(checked.island && !entry->gametype[0] && !glassed_island_hosting() &&
+		glassed_island_played(&variant, &options)) &&
+		!network_host_game_variant_kept(entry, network_game_server_get_game(server), &variant, &options) &&
 		!server_gametype_build(entry->gametype, entry->rules, entry->rule_count, &variant, &options, reason,
 		sizeof(reason)))
 	{
@@ -669,6 +672,26 @@ static boolean host_game_apply(
 	error(_error_log, "host: the lobby's game is %s (%s)", entry->map_name,
 		entry->gametype[0] ? entry->gametype : "its gametype kept");
 	return TRUE;
+}
+
+/* a Glassed match's lobby set to the match again, for a round that starts
+over: the lobby after it is on the host's own map, with no gametype; FALSE if
+the match was not Glassed */
+static boolean host_game_apply_island_again(
+	void)
+{
+	struct server_entry entry;
+	struct game_variant variant;
+	struct game_variant_options options;
+	char reason[SERVER_REASON_SIZE];
+
+	if (glassed_island_hosting() || !glassed_island_played(&variant, &options) ||
+		!host_game_entry(GLASSED_ISLAND_MAP ":glassed", &entry, reason, sizeof(reason)))
+	{
+		return FALSE;
+	}
+	entry.gametype[0] = 0;
+	return host_game_apply(&entry);
 }
 
 /* (network_host_game_playlist_try's) */
@@ -1007,6 +1030,8 @@ boolean network_host_game_lobby_take(
 		if (!applied)
 			index = NONE;
 	}
+	if (!applied && restarting)
+		applied = host_game_apply_island_again();
 	/* (no change, or one that can no longer be played: the playlist's
 	next that can, each tried once) */
 	if (!applied && TEST_FLAG(takes, _host_game_take_playlist))
