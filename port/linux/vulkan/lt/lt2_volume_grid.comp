@@ -35,7 +35,10 @@ layout(local_size_x = 8, local_size_y = 8) in;
 // (col + 2*row + slice) & 3 diagonal-ray waffle pattern to exact 0.000 residual while leaving
 // direct sun and local lamps untouched).
 shared vec4 s_tile[10][10];
-shared uint s_wg_any_live;
+// Double-buffered across alternating slices (s & 1) so thread 0 clears the next slice's slot
+// AFTER the mid-slice barrier, when every wave has finished reading the prior slice's break flag
+// (eliminates multi-wave Wave32/warp32 WAR race that could deadlock the workgroup barrier).
+shared uint s_wg_any_live[2];
 
 // Reproject current-frame froxel (col, s) into continuous coordinates of the previous frame's
 // froxel grid when lane D's air pass ran asynchronously during the prior frame's DLSS RR.
@@ -619,7 +622,14 @@ void main()
     uint lid = gl_LocalInvocationIndex;
     ivec2 wg_base = ivec2(gl_WorkGroupID.xy * gl_WorkGroupSize.xy);
     if (do_sky_filter)
+    {
+        if (lid == 0u)
+        {
+            s_wg_any_live[0] = 0u;
+            s_wg_any_live[1] = 0u;
+        }
         barrier();
+    }
     for (int s = 0; s < LT2_VOLUME_D; s++, z_prev = z, z *= z_step)
     {
         ivec2 texel = ivec2(column.x, s * LT2_VOLUME_H + column.y);
@@ -628,8 +638,6 @@ void main()
         float lum_rest_self = 0.0, lamps_self = 0.0;
         if (do_sky_filter)
         {
-            if (lid == 0u)
-                s_wg_any_live = 0u;
             // Single-call-site 10x10 LDS tile load: pass 0 loads 8x8 interior, pass 1 loads 36 border halo cells.
             for (int pass_i = 0; pass_i < 2; pass_i++)
             {
@@ -681,6 +689,8 @@ void main()
                 }
             }
             barrier();
+            if (lid == 0u)
+                s_wg_any_live[(s + 1) & 1] = 0u;
         }
         else if (!col_done && air)
         {
@@ -897,9 +907,9 @@ void main()
         if (do_sky_filter)
         {
             if (!col_done)
-                atomicOr(s_wg_any_live, 1u);
+                atomicOr(s_wg_any_live[s & 1], 1u);
             barrier();
-            if (s_wg_any_live == 0u)
+            if (s_wg_any_live[s & 1] == 0u)
                 break;
         }
     }
