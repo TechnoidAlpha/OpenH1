@@ -67,6 +67,13 @@ enum
 	any settled stand ends it: no one is kept falling and immune for good */
 	ROYALE_INSERTION_PERCHED_TICKS = 300,
 	ROYALE_INSERTION_FALL_LIMIT_TICKS = 900,
+	/* (Glassed's) ticks at one height on the ground that end a landed player's
+	immunity (a cliff's edge or a steep slope slides them off again), the most
+	it lasts after the landing for one on the ground, and for one in the air
+	(a slide late on still lands unhurt) */
+	ROYALE_INSERTION_STEADY_TICKS = 30,
+	ROYALE_INSERTION_STEADY_LIMIT_TICKS = 240,
+	ROYALE_INSERTION_STEADY_AIR_LIMIT_TICKS = 480,
 	/* (Glassed's) the Pelicans flying riders back after the drop at once:
 	two gulag winners close together and a beacon's call */
 	ROYALE_INSERTION_MAXIMUM_RIDES = 4,
@@ -80,6 +87,8 @@ enum royale_insertion_ride_reason
 	NUMBER_OF_ROYALE_INSERTION_RIDE_REASONS
 };
 
+/* (Glassed's) how far up or down a landed player may move and still stand (world units) */
+#define ROYALE_INSERTION_STEADY_HEIGHT 0.25f
 /* the Pelican's speed (world units a second) when the path gives none, and
 its flight's length over the play area it aims for (seconds) */
 #define ROYALE_INSERTION_DEFAULT_CROSSING_SECONDS 32.0f
@@ -162,6 +171,12 @@ boolean royale_insertion_landed(long ticks_falling, long ground_ticks);
 on an object only after the perched ticks, or once the fall is past its
 limit */
 boolean royale_insertion_landed_on_ground(long ticks_falling, long ground_ticks, boolean on_structure);
+/* (Glassed's) the ticks a landed player has been at one height, with this
+tick's: 0 in the air, or once they are more than the steady height from
+*steady_z, where they were last counted from */
+long royale_insertion_steady_ticks(long steady_ticks, real *steady_z, real z, boolean airborne);
+/* (Glassed's) whether a landed player's immunity from falling damage is over */
+boolean royale_insertion_steady(long ticks_landed, long steady_ticks, boolean airborne);
 /* the safe area: the play area less the part the beam has glassed or will by
 the current stage's end (side NONE: all of it) */
 void royale_insertion_safe_area(struct royale_bounds const *bounds, short side, real target_fraction,
