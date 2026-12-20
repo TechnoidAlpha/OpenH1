@@ -12,6 +12,7 @@ takes the code (under_test_types.inc, under_test.inc).
 */
 
 #include <stddef.h>
+#include <wchar.h>
 
 #include "harness.h"
 
@@ -182,7 +183,22 @@ static struct { short search_matches; char search[32]; short bank; short chosen;
 #define gametype_picture_frame(engine) 0
 #define gametype_display_name(profile, wide) ((wide)[0] = 0)
 #define gametype_rules_text(profile, wide, size) ((wide)[0] = 0)
-#define host_map_wide_to_utf8(wide, text, size, lines) ((void)0)
+static void host_map_wide_to_utf8(wchar_t const *wide, char *text, unsigned long size, boolean lines)
+{
+	unsigned long i;
+
+	for (i = 0; wide[i] && i + 1 < size; i++)
+		text[i] = (char)wide[i];
+	text[i] = 0;
+}
+
+/* (the lobby's name of a map: the level's file here, but the island's) */
+#define GLASSED_ISLAND_LEVEL "levels\\b30\\b30"
+static void lobby_board_map_text(char const *level, wchar_t *text, short size)
+{
+	wcscpy(text, !strcmp(level, GLASSED_ISLAND_LEVEL) ? L"The Silent Cartographer" : L"?");
+}
+
 #define game_variant_options_default(variant, options) ((void)0)
 
 static boolean playlist_profile_get(long profile, struct game_variant *variant)
@@ -427,6 +443,53 @@ int main(int argc, char **argv)
 			"the MARINES row changed another option");
 		gametype(_game_mode_royale, 0);
 		CHECK(row_labelled("MARINES") == NONE, "Royale given Glassed's MARINES row");
+		return 0;
+	}
+	/* Glassed's MAP row, locked; no score or time, which do not end it; and
+	Duel's score, which counts rounds */
+	CASE("map-and-limits")
+	{
+		struct game_variant_options before;
+		short map, mode;
+
+		royale_on = FALSE;
+		gametype(_game_mode_glassed, 0);
+		map = row_labelled("MAP");
+		CHECK(map != NONE && map == row_labelled("GAME ENGINE") + 1, "Glassed's MAP row at %d", map);
+		CHECK(!strcmp(value_of(map), "THE SILENT CARTOGRAPHER"), "the map shown as %s", value_of(map));
+		before = test_options;
+		CHECK(!host_setup_step_row(NULL, map, 1, FALSE) && !host_setup_step_row(NULL, map, -1, FALSE) &&
+			!host_setup_step_row(NULL, map, 1, TRUE), "the MAP row stepped");
+		CHECK(!memcmp(&before, &test_options, sizeof(before)), "the MAP row changed an option");
+		CHECK(row_labelled("KILLS TO WIN") == NONE && row_labelled("ROUNDS TO WIN") == NONE &&
+			row_labelled("TIME LIMIT") == NONE, "Glassed given a score or time limit");
+		CHECK(!strstr(host_setup.rows[row_labelled("SPECIAL MODE")].help, "SWAT"), "Glassed's SPECIAL MODE offers SWAT");
+		CHECK(strstr(host_setup.rows[row_labelled("COVENANT")].help, "Hunters"), "COVENANT without its Hunters");
+		CHECK(strstr(host_setup.rows[row_labelled("COVENANT")].help, "OFF takes them out too"), "COVENANT without its OFF");
+		CHECK(strstr(host_setup.rows[row_labelled("GULAG")].help, "closes at the third surge"), "GULAG without its close");
+		CHECK(strstr(host_setup.rows[row_labelled("SQUADS")].help, "more than 64 players play in twos"),
+			"SQUADS without its big games");
+		gametype(_game_mode_duel, 0);
+		CHECK(row_labelled("ROUNDS TO WIN") != NONE && row_labelled("KILLS TO WIN") == NONE, "Duel's score not rounds");
+		CHECK(row_labelled("TIME LIMIT") != NONE && row_labelled("MAP") == NONE, "Duel's rows not its own");
+		/* (Glassed's mode on teams is Slayer) */
+		gametype(_game_mode_glassed, 0);
+		test_variant.universal_variant.teams = TRUE;
+		host_setup_rows_build();
+		CHECK(row_labelled("MAP") == NONE && row_labelled("KILLS TO WIN") != NONE, "Team Slayer's rows Glassed's");
+		for (mode = _game_mode_none; mode < NUMBER_OF_GAME_MODES; mode++)
+		{
+			if (mode == _game_mode_glassed || mode == _game_mode_duel)
+				continue;
+			gametype(mode, 0);
+			CHECK(row_labelled("MAP") == NONE && row_labelled("KILLS TO WIN") != NONE && row_labelled("TIME LIMIT") != NONE,
+				"mode %d's rows changed", mode);
+			CHECK(strstr(host_setup.rows[row_labelled("SPECIAL MODE")].help, "SWAT"), "mode %d's SPECIAL MODE", mode);
+		}
+		/* (Royale's GULAG row as it was) */
+		gametype(_game_mode_royale, 0);
+		CHECK(!strcmp(host_setup.rows[row_labelled("GULAG")].help,
+			"Give eliminated players a 1v1 second chance in the Gulag."), "Royale's GULAG row changed");
 		return 0;
 	}
 	CASE("offered")
