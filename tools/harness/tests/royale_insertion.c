@@ -390,6 +390,39 @@ static void case_ride_window(void)
 	}
 }
 
+/* a Pelican over the play area, as any machine tells one from its place: so
+on every tick of the jump window, and on none outside it but the two at its
+ends (the window's whole ticks) */
+static void case_over(void)
+{
+	struct royale_bounds bounds = island();
+	unsigned long seed = 7;
+	int index;
+
+	for (index = 0; index < 64; index++)
+	{
+		struct royale_flight_path path;
+		real_point3d position;
+		real_vector3d velocity;
+		long enter;
+		long leave;
+		long tick;
+
+		royale_insertion_path_draw(&bounds, 50.0f, 0.0f, &seed, &path);
+		CHECK(royale_insertion_path_window(&path, &bounds, &enter, &leave), "no window");
+		for (tick = 0; tick <= leave + 60; tick++)
+		{
+			boolean over;
+
+			royale_insertion_path_point(&path, tick, &position, &velocity);
+			over = royale_insertion_over_play_area(&bounds, &position);
+			CHECK(over || tick < enter || tick > leave, "path %d tick %ld: in the window, not over it", index, tick);
+			CHECK(!over || (tick >= enter - 1 && tick <= leave + 1), "path %d tick %ld: over it, the window %ld to %ld",
+				index, tick, enter, leave);
+		}
+	}
+}
+
 int main(int argc, char **argv)
 {
 	const char *name = argc > 1 ? argv[1] : "";
@@ -407,6 +440,7 @@ int main(int argc, char **argv)
 	else if (!strcmp(name, "spot-steady")) case_spot_steady();
 	else if (!strcmp(name, "ride-path")) case_ride_path();
 	else if (!strcmp(name, "ride-window")) case_ride_window();
+	else if (!strcmp(name, "over")) case_over();
 	else
 	{
 		fprintf(stderr, "no case %s\n", name);

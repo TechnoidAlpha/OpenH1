@@ -1120,12 +1120,12 @@ static real glassed_map_key(
 		{ GLASSED_SCREEN_MARKER_YOU, L"YOU" },
 		{ GLASSED_SCREEN_MARKER_SQUAD, L"SQUAD-MATE" },
 		{ GLASSED_SCREEN_MARKER_BEACON, L"PELICAN BEACON" },
-		{ GLASSED_SCREEN_MARKER_GULAG, L"GULAG WAY IN" },
+		{ GLASSED_SCREEN_MARKER_GULAG, L"GULAG" },
 		{ GLASSED_SCREEN_MARKER_POD, L"SUPPLY POD" },
 		{ GLASSED_SCREEN_MARKER_HUNTERS, L"HUNTERS" },
-		{ NONE, L"FIRE FRONT" },
+		{ NONE, L"EDGE OF THE FIRE" },
 		{ NONE, L"NEXT SURGE" },
-		{ NONE, L"GLASSED GROUND" },
+		{ NONE, L"BURNING GROUND" },
 		{ NONE, L"THE BEAM" },
 	};
 	struct glassed_map_layout const *layout = &view->layout;
@@ -1279,7 +1279,7 @@ static real glassed_map_words(
 	safety = glassed_map_safety(model->fire == GLASSED_SCREEN_FIRE_ALL, royale_beam_target(), beam.depth,
 		beam.target_depth);
 	if (safety == _glassed_map_safety_glassed)
-		y = glassed_map_column_line(view, y, GLASSED_MAP_RED, L"The whole island is glassed.");
+		y = glassed_map_column_line(view, y, GLASSED_MAP_RED, L"The whole island is on fire.");
 	else if (on_island)
 	{
 		if (beam.depth > 0.0f)
@@ -1293,7 +1293,7 @@ static real glassed_map_words(
 		if (safety == _glassed_map_safety_nowhere)
 			y = glassed_map_column_line(view, y, GLASSED_MAP_TEXT, L"No safe ground is left.");
 		else if (safety == _glassed_map_safety_here)
-			y = glassed_map_column_line(view, y, GLASSED_MAP_TEXT, L"You are on safe ground.");
+			y = glassed_map_column_line(view, y, GLASSED_MAP_TEXT, L"You are safe from the next surge.");
 		else
 		{
 			glassed_map_safe_way(view->local_player_index, &origin, &beam);
@@ -1544,7 +1544,7 @@ static void glassed_map_screen(
 		if (!glassed_map_action(view))
 		{
 			glassed_map_text(view, layout->x1 - 412.0f * scale, footer, 400.0f * scale, 1, layout->text, GLASSED_MAP_PALE,
-				1.0f, L"DOUBLE TAP FOR SCORES");
+				1.0f, L"TAP, THEN HOLD FOR SCORES");
 		}
 		y = glassed_map_key(view, layout->column_y, beam_turn) + 3.0f * scale;
 		menu_shape_rounded_box(layout->column_x0, y, layout->column_x1, y + scale, 0.0f, 0.0f,

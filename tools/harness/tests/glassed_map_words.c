@@ -568,7 +568,7 @@ static void check_words(long seconds, real front, real target, real x, real y)
 	way = fake_said("Safe ground is ");
 	if (front >= 1.0f)
 	{
-		CHECK(fake_times_said("The whole island is glassed.") == 1, "%lds, all glassed, and said: %s", seconds,
+		CHECK(fake_times_said("The whole island is on fire.") == 1, "%lds, all glassed, and said: %s", seconds,
 			fake_text[0].text);
 		CHECK(way == NONE && fake_said("You are") == NONE && fake_said("The fire") == NONE && fake_said("No safe") == NONE,
 			"%lds, all glassed, and also said: %s", seconds, fake_text[1].text);
@@ -598,7 +598,7 @@ static void check_words(long seconds, real front, real target, real x, real y)
 		return;
 	if (!outside && from > target_reach)
 	{
-		CHECK(fake_times_said("You are on safe ground.") == 1 && way == NONE, "%lds at %.0f %.0f, safe: %s", seconds, x, y,
+		CHECK(fake_times_said("You are safe from the next surge.") == 1 && way == NONE, "%lds at %.0f %.0f, safe: %s", seconds, x, y,
 			fake_text[1].text);
 		said_count[SAID_HERE]++;
 		return;
@@ -716,7 +716,7 @@ int main(int argc, char **argv)
 							x += cosf(angle);
 							y += sinf(angle);
 						}
-						CHECK(fake_times_said("You are on safe ground.") == 1, "surge %d from %.0f %.0f: %s", surge, start_x, start_y,
+						CHECK(fake_times_said("You are safe from the next surge.") == 1, "surge %d from %.0f %.0f: %s", surge, start_x, start_y,
 							fake_text[1].text);
 						if (walked > 0.0f)
 						{
@@ -1020,7 +1020,7 @@ int main(int argc, char **argv)
 		fake_fire(0.3f, (B30_SECONDS + 5) * TICKS);
 		fake_model_make();
 		fake_words();
-		CHECK(fake_times_said("The whole island is glassed.") == 1, "the island's end not said to one watching");
+		CHECK(fake_times_said("The whole island is on fire.") == 1, "the island's end not said to one watching");
 		fake_state = ROYALE_PLAYER_ALIVE;
 		fake_fire(0.3f, -1);
 		memset(&fake_model, 0, sizeof(fake_model));
@@ -1035,9 +1035,9 @@ int main(int argc, char **argv)
 		static struct { char const *words; struct glassed_map_sprite const *sprite; pixel32 color; } const rows[] =
 		{
 			{ "YOU", &glassed_map_arrow, GLASSED_MAP_BLUE }, { "SQUAD-MATE", NULL, 0 },
-			{ "PELICAN BEACON", &glassed_map_beacon, GLASSED_MAP_BLUE }, { "GULAG WAY IN", &glassed_map_skull, GLASSED_MAP_RED },
+			{ "PELICAN BEACON", &glassed_map_beacon, GLASSED_MAP_BLUE }, { "GULAG", &glassed_map_skull, GLASSED_MAP_RED },
 			{ "SUPPLY POD", &glassed_map_pod, GLASSED_MAP_NEXT }, { "HUNTERS", &glassed_map_crown, GLASSED_MAP_RED },
-			{ "FIRE FRONT", NULL, GLASSED_MAP_RED }, { "NEXT SURGE", NULL, GLASSED_MAP_NEXT }, { "GLASSED GROUND", NULL, 0 },
+			{ "EDGE OF THE FIRE", NULL, GLASSED_MAP_RED }, { "NEXT SURGE", NULL, GLASSED_MAP_NEXT }, { "BURNING GROUND", NULL, 0 },
 			{ "THE BEAM", &glassed_map_arrow, GLASSED_MAP_RED }
 		};
 		short index;
@@ -1272,20 +1272,20 @@ int main(int argc, char **argv)
 			fake_draw(views[index].width, views[index].height);
 			CHECK(fake_said("HOLD ACTION") == NONE && fake_said("CALLING") == NONE, "an action with nothing to do");
 			/* (the footer: how to have the scores, in its place) */
-			text = fake_said("DOUBLE TAP FOR SCORES");
+			text = fake_said("TAP, THEN HOLD FOR SCORES");
 			other = fake_said("LET GO TO CLOSE");
 			CHECK((text == NONE) == layout->compact && (other == NONE) == layout->compact,
 				"%.0f x %.0f: the footer does not say how to have the scores", views[index].width, views[index].height);
-			/* (21 letters from its right edge, the other's fifteen from its left, each at most 11 units wide) */
+			/* (25 letters from its right edge, the other's fifteen from its left, each at most 11 units wide) */
 			CHECK(text == NONE || (fake_text[text].y == fake_text[other].y && fake_text[text].justification == 1 &&
 				fake_text[text].x + fake_text[text].width <= layout->x1 && fake_text[text].x + fake_text[text].width -
-				21.0f * 11.0f * layout->text > fake_text[other].x + 15.0f * 11.0f * layout->text),
+				25.0f * 11.0f * layout->text > fake_text[other].x + 15.0f * 11.0f * layout->text),
 				"%.0f x %.0f: how to have the scores over the footer's words", views[index].width, views[index].height);
 			fake_may_call = fake_callable = fake_in_reach = TRUE;
 			fake_draw(views[index].width, views[index].height);
 			text = fake_said("HOLD ACTION TO CALL A PELICAN");
 			CHECK(text != NONE, "%.0f x %.0f: the call for a Pelican not said", views[index].width, views[index].height);
-			CHECK(fake_said("DOUBLE TAP FOR SCORES") == NONE, "%.0f x %.0f: the scores' words under the call",
+			CHECK(fake_said("TAP, THEN HOLD FOR SCORES") == NONE, "%.0f x %.0f: the scores' words under the call",
 				views[index].width, views[index].height);
 			CHECK(fake_text[text].x >= layout->x0 && fake_text[text].x + fake_text[text].width <= layout->x1 &&
 				fake_text[text].y >= layout->y0 && fake_text[text].y + glassed_map_text_height(layout->text) <= layout->y1,
@@ -1328,7 +1328,7 @@ int main(int argc, char **argv)
 			fake_draw(views[index].width, views[index].height);
 			text = fake_said("DOWNED  -  HOLD ON FOR A REVIVE  16");
 			CHECK(text != NONE && fake_text[text].color == GLASSED_MAP_RED, "a downed player not told how long is left");
-			CHECK(fake_said("DOUBLE TAP") == NONE && fake_said("SAM IS") == NONE, "a downed player told another thing too");
+			CHECK(fake_said("TAP, THEN") == NONE && fake_said("SAM IS") == NONE, "a downed player told another thing too");
 			for (box = fake_box_count - 1; box > 0 && (fake_boxes[box].fill != GLASSED_MAP_RED ||
 				fake_boxes[box].y0 != fake_boxes[box - 1].y0); box--)
 				;

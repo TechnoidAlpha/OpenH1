@@ -1,5 +1,5 @@
 """Royale's insertion (port/linux/game/royale_insertion.c): the Pelicans' paths from seeded random directions across
-the play area, their jump windows, air control in the free fall, the landing rule, and the redeploy's safe area."""
+the play area, their jump windows (and a Pelican over the play area, as a client tells one), air control in the free fall, the landing rule, and the redeploy's safe area."""
 import re
 import sys
 from pathlib import Path
@@ -10,12 +10,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, function, mutated, read, run
 
 CASES = ['crosses', 'seeded', 'point', 'window', 'air', 'landed', 'landed-ground', 'safe', 'ring-spot',
-         'ring-spot-steady', 'spot-steady', 'ride-path', 'ride-window']
+         'ring-spot-steady', 'spot-steady', 'ride-path', 'ride-window', 'over']
 FUNCTIONS = ['path_length', 'line_box2d', 'royale_insertion_path_draw', 'royale_insertion_path_speed',
              'royale_insertion_path_point', 'royale_insertion_path_window', 'royale_insertion_air_control',
              'royale_insertion_landed', 'royale_insertion_landed_on_ground', 'royale_insertion_safe_area',
              'royale_insertion_redeploy_point', 'royale_insertion_ring_spot', 'royale_insertion_ring_spot_steady',
-             'royale_insertion_spot_steady', 'royale_insertion_ride_path', 'royale_insertion_ride_window']
+             'royale_insertion_spot_steady', 'royale_insertion_ride_path', 'royale_insertion_ride_window',
+             'royale_insertion_over_play_area']
 CONTROLS = [
     # (no margin: the Pelicans start over the island)
     ('line_box2d(cx, cy, dx, dy, bounds, ROYALE_INSERTION_PATH_MARGIN, &t0, &t1)',
@@ -63,6 +64,11 @@ CONTROLS = [
     ('\tif (past < *leave_ticks)\n\t\t*leave_ticks = past;\n', '', 'ride-window'),
     # (Glassed's ride back: the window open from the path's start, out over the sea)
     ('\tif (past < *leave_ticks)\n', '\t*enter_ticks = 0;\n\tif (past < *leave_ticks)\n', 'ride-window'),
+    # (PRESS JUMP said out over the sea, before a jump does anything)
+    ('return position->x >= bounds->minimum.x - ROYALE_INSERTION_EDGE_SLACK &&',
+     'return position->x >= bounds->minimum.x - 20.0f &&', 'over'),
+    # (never said on one half of the island)
+    ('position->y <= bounds->maximum.y + ROYALE_INSERTION_EDGE_SLACK;', 'position->y <= 0.0f;', 'over'),
     # (the jump window past the island's edge)
     ('*leave_ticks = (long)floorf(t1 / per_tick);', '*leave_ticks = (long)floorf(t1 / per_tick) + 10;', 'window'),
 ]

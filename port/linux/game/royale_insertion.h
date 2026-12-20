@@ -92,6 +92,8 @@ its flight's length over the play area it aims for (seconds) */
 #define ROYALE_INSERTION_PATH_MARGIN 12.0f
 /* the share of the play area's size a path's middle may stray from its center */
 #define ROYALE_INSERTION_PATH_SPREAD 0.3f
+/* a Pelican this near the play area's edge counts as over it (world units) */
+#define ROYALE_INSERTION_EDGE_SLACK 0.01f
 /* air control: the horizontal speed steered toward (world units a second)
 and how fast it is reached (world units a second, a second) */
 #define ROYALE_INSERTION_AIR_SPEED 3.5f
@@ -137,6 +139,9 @@ boolean royale_insertion_path_point(struct royale_flight_path const *path, long 
 out): FALSE if it never crosses it */
 boolean royale_insertion_path_window(struct royale_flight_path const *path, struct royale_bounds const *bounds,
 	long *enter_ticks, long *leave_ticks);
+/* a Pelican at a place is over the play area: from its jump window's first
+tick to its last (the edge counts, with a little room for rounding) */
+boolean royale_insertion_over_play_area(struct royale_bounds const *bounds, real_point3d const *position);
 /* (Glassed's ride back) a Pelican's path to a spot: in from the play area's
 side nearest it (enum royale_side, returned), ROYALE_INSERTION_PATH_MARGIN
 outside it, at height, straight over the spot and on until the margin past

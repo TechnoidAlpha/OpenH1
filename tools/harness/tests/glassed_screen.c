@@ -528,6 +528,40 @@ int main(int argc, char **argv)
 		}
 		return 0;
 	}
+	CASE("callout-early")
+	{
+		/* ENDGAME at second 40, the first pod warned of and down: the other two
+		sent at once, with one warning between them, for the first of the two;
+		none for a pod that had its own */
+		struct glassed_screen_callout callout;
+		long drop_ticks[3] = { 30 * TICKS, 75 * TICKS, 120 * TICKS };
+		long fall_start[3], second;
+		short lines[3], none = 0, early = 0;
+
+		memset(&callout, 0, sizeof(callout));
+		for (second = 0; second <= 130; second++)
+		{
+			boolean warned[3];
+			boolean endgame = second >= 40;
+			short unwarned;
+
+			memcpy(warned, callout.warned, sizeof(warned));
+			glassed_screen_callout_step(&callout, second * TICKS, endgame ? ROYALE_PHASE_ENDGAME : ROYALE_PHASE_PLAY,
+				(endgame ? second - 40 : second) * TICKS, 0, drop_ticks, 3, GLASSED_SCREEN_POD_WARNING_SECONDS * TICKS,
+				FALL_TICKS, fall_start, lines);
+			unwarned = glassed_screen_pods_unwarned(warned, lines, 3);
+			if (second == 40)
+			{
+				CHECK(lines[1] == GLASSED_SCREEN_POD_LINE_FALL && lines[2] == GLASSED_SCREEN_POD_LINE_FALL,
+					"the pods left not sent early");
+				CHECK(unwarned != NONE, "no warning for pods sent early, or not the pods left");
+				CHECK(unwarned == 1, "pod %d warned of, not the first of the pods left", unwarned);
+			}
+			else
+				CHECK(unwarned == NONE, "second %ld: pod %d warned of again", second, unwarned);
+		}
+		return 0;
+	}
 	CASE("callout-late")
 	{
 		/* this machine's first tick in PLAY or ENDGAME: a pod already landed

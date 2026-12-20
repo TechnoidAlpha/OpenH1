@@ -246,6 +246,47 @@ static real_argb_color royale_hud_text_color(
 	return color;
 }
 
+/* (pure) the size, 1 the font's own, that a line so wide takes in so much
+room */
+static real royale_hud_text_fit(
+	real room,
+	real width)
+{
+	return width > room && room > 0.0f ? room / width : 1.0f;
+}
+
+void royale_hud_fitted_text(
+	rectangle2d const *bounds,
+	wchar_t const *text,
+	real_argb_color const *color)
+{
+	long font_index = hud_get_font_index();
+	rectangle2d layout = *bounds;
+	rectangle2d open, letters, cursor;
+	real scale;
+
+	if (font_index == NONE)
+		return;
+	set_rectangle2d(&open, 0, 0, 2000, 64);
+	draw_string_set_draw_mode(font_index, NONE, 0, 0, color);
+	draw_unicode_string_compute_bounds(&open, text, &letters, &cursor);
+	scale = royale_hud_text_fit((real)(bounds->x1 - bounds->x0), (real)(letters.x1 - letters.x0 + 1));
+	if (scale < 1.0f)
+	{
+		/* (laid out in the font's own units, about the middle) */
+		real middle = 0.5f * (real)(bounds->x0 + bounds->x1);
+		real half = 0.5f * (real)(letters.x1 - letters.x0) + 2.0f;
+
+		layout.x0 = (short)(middle - half);
+		layout.x1 = (short)(middle + half);
+		rasterizer_text_set_scale(scale, middle, (real)bounds->y0);
+	}
+	draw_string_set_draw_mode(font_index, NONE, 2, 0, color);
+	rasterizer_draw_unicode_string(&layout, NULL, NULL, 0, text);
+	if (scale < 1.0f)
+		rasterizer_text_set_scale(1.0f, 0.0f, 0.0f);
+}
+
 static void royale_hud_text(
 	rectangle2d const *bounds,
 	short justification,
@@ -256,6 +297,11 @@ static void royale_hud_text(
 
 	if (font_index == NONE)
 		return;
+	if (justification == 2 && royale_glassed())
+	{
+		royale_hud_fitted_text(bounds, text, color);
+		return;
+	}
 	draw_string_set_draw_mode(font_index, NONE, justification, 0, color);
 	rasterizer_draw_unicode_string(bounds, NULL, NULL, 0, text);
 }
@@ -418,7 +464,8 @@ static void royale_hud_draw_counts(
 	values[1] = players;
 	values[2] = kills;
 	royale_hud_digit_size(&digit_width, &digit_height);
-	for (row = 0; row < 3; row++)
+	/* (solos: the squads are the players) */
+	for (row = royale_solos() ? 1 : 0; row < 3; row++)
 	{
 		/* (from the bottom: kills lowest, squads on top; the match clock's
 		row under them stays free) */
@@ -896,14 +943,16 @@ static void royale_hud_draw_state(
 	case ROYALE_PLAYER_SPECTATING:
 		royale_hud_player_name(mate, name, NUMBEROF(name));
 		/* (whom they watch is the game's line: dead_spectate.c) */
-		royale_hud_text(&bounds, 2, L"ELIMINATED", &color);
+		royale_hud_text(&bounds, 2, royale_beacon_may_return(player_index) ?
+			L"OUT  -  YOUR SQUAD-MATE CAN CALL YOU BACK" : L"ELIMINATED", &color);
 		break;
 	case ROYALE_PLAYER_ELIMINATED:
 	{
 		short squad = royale_squad_of(player_index);
 
 		if (squad != NONE && royale_squad_placement(squad))
-			usnprintf(text, NUMBEROF(text) - 1, L"ELIMINATED  -  YOUR SQUAD PLACED #%d", royale_squad_placement(squad));
+			usnprintf(text, NUMBEROF(text) - 1, royale_solos() ? L"ELIMINATED  -  YOU PLACED #%d" :
+				L"ELIMINATED  -  YOUR SQUAD PLACED #%d", royale_squad_placement(squad));
 		else
 			usnprintf(text, NUMBEROF(text) - 1, L"ELIMINATED");
 		text[NUMBEROF(text) - 1] = 0;

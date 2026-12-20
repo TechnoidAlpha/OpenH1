@@ -326,6 +326,40 @@ boolean royale_glassed(
 	return game_modes_mode() == _game_mode_glassed;
 }
 
+/* (pure) the squads are of one player each: the gametype's solos, unless two
+share a squad or, before the draw, more have joined than there are squads
+(royale_rules_draw_squads pairs them) */
+static boolean royale_solos_rule(
+	struct royale_rules const *rules,
+	short squad_size)
+{
+	boolean taken[ROYALE_RULES_MAXIMUM_SQUADS];
+	long joined = 0;
+	long slot;
+
+	if (squad_size != 1)
+		return FALSE;
+	csmemset(taken, 0, sizeof(taken));
+	for (slot = 0; slot < ROYALE_RULES_MAXIMUM_SLOTS; slot++)
+	{
+		byte squad = rules->slots[slot].squad;
+
+		joined += rules->slots[slot].state != ROYALE_RULES_NONE ? 1 : 0;
+		if (squad >= ROYALE_RULES_MAXIMUM_SQUADS)
+			continue;
+		if (taken[squad])
+			return FALSE;
+		taken[squad] = TRUE;
+	}
+	return rules->phase != ROYALE_RULES_PHASE_LOBBY || joined <= ROYALE_RULES_MAXIMUM_SQUADS;
+}
+
+boolean royale_solos(
+	void)
+{
+	return royale_glassed() && royale_solos_rule(&royale.rules, royale.settings.squad_size);
+}
+
 enum royale_phase royale_phase(
 	void)
 {
@@ -1004,6 +1038,23 @@ static boolean royale_beacon_call_allowed(
 	return state == ROYALE_RULES_ALIVE && mate_state == ROYALE_RULES_SPECTATING && !spent && lit;
 }
 
+/* (pure) a player out of the fight may be called back: in play, they are out
+watching, their squadmate lives on the island or rides or falls to it, the
+squad's call of the match is not spent, and a beacon is lit. A squadmate in
+the gulag has to win first */
+static boolean royale_beacon_return_open(
+	byte phase,
+	byte state,
+	byte mate_state,
+	boolean spent,
+	boolean lit)
+{
+	if (phase != ROYALE_RULES_PHASE_PLAY && phase != ROYALE_RULES_PHASE_ENDGAME)
+		return FALSE;
+	return state == ROYALE_RULES_SPECTATING && (mate_state == ROYALE_RULES_ALIVE ||
+		mate_state == ROYALE_RULES_IN_PELICAN || mate_state == ROYALE_RULES_FALLING) && !spent && lit;
+}
+
 /* (pure) a call held through this tick: done once held hold_ticks from its
 start, and the squad's one call of the match spent */
 static boolean royale_beacon_call_done(
@@ -1230,6 +1281,27 @@ boolean royale_beacon_returning(
 	long slot = royale_slot(player_index);
 
 	return royale_glassed() && slot != NONE && royale.returning[slot];
+}
+
+boolean royale_beacon_may_return(
+	long player_index)
+{
+	long slot = royale_slot(player_index);
+	boolean lit = FALSE;
+	long mate;
+	byte squad;
+	short index;
+
+	if (!royale_glassed() || slot == NONE)
+		return FALSE;
+	mate = royale_rules_squadmate(&royale.rules, slot);
+	squad = royale.rules.slots[slot].squad;
+	if (mate == NONE || squad == 0xFF)
+		return FALSE;
+	for (index = 0; index < royale.glassed.beacon_count && !lit; index++)
+		lit = royale_beacon_lit(index);
+	return royale_beacon_return_open(royale.rules.phase, royale.rules.slots[slot].state, royale.rules.slots[mate].state,
+		royale.beacon_spent[squad], lit);
 }
 
 short royale_beacon_in_reach(
@@ -1930,7 +2002,7 @@ static wchar_t *royale_format_player_score(
 static wchar_t *royale_format_score_name(
 	wchar_t *text)
 {
-	usprintf(text, L"Squad kills");
+	usprintf(text, royale_solos() ? L"Kills" : L"Squad kills");
 	return text;
 }
 
@@ -1996,7 +2068,7 @@ boolean royale_winners_label(
 	screens say) */
 	if (royale_active() && royale_round_none_left() && count >= 2)
 	{
-		usnprintf(text, count - 1, L"NO SQUAD LEFT");
+		usnprintf(text, count - 1, royale_solos() ? L"NO ONE LEFT" : L"NO SQUAD LEFT");
 		text[count - 1] = 0;
 		return TRUE;
 	}
@@ -2358,6 +2430,12 @@ static void royale_text(
 	color.red = red;
 	color.green = green;
 	color.blue = blue;
+	/* (Glassed's: smaller where the view is too narrow for the line) */
+	if (justification == 2 && royale_glassed())
+	{
+		royale_hud_fitted_text(bounds, text, &color);
+		return;
+	}
 	draw_string_set_draw_mode(font_index, NONE, justification, 0, &color);
 	rasterizer_draw_unicode_string(bounds, NULL, NULL, 0, text);
 }
@@ -2411,9 +2489,10 @@ static void royale_door_text(
 }
 
 /* the line at the top: the lobby's countdown, DROP while this player is
-aboard or falling, RECLAIMED while a gulag winner rides or falls back, and
-(Glassed's) a sealed door's line while this player stands at it (once down,
-the squads left and the kills are the HUD's: royale_hud.c) */
+aboard or falling (Glassed's says to press jump once that takes them out),
+RECLAIMED, or Glassed's BACK FROM THE GULAG, while a gulag winner rides or
+falls back, and (Glassed's) a sealed door's line while this player stands at
+it (once down, the squads left and the kills are the HUD's: royale_hud.c) */
 static void royale_draw_banner(
 	long player_index)
 {
@@ -2428,7 +2507,9 @@ static void royale_draw_banner(
 	{
 	case ROYALE_RULES_PHASE_LOBBY:
 		seconds = MAX(royale.settings.lobby_ticks - royale.rules.phase_time, 0) / TICKS_PER_SECOND;
-		if (royale_glassed())
+		if (royale_solos())
+			usnprintf(text, NUMBEROF(text) - 1, L"GLASSED  -  THE DROP IS IN %ld", seconds + 1);
+		else if (royale_glassed())
 			usnprintf(text, NUMBEROF(text) - 1, L"GLASSED  -  SQUADS DRAWN IN %ld", seconds + 1);
 		else
 			usnprintf(text, NUMBEROF(text) - 1, L"ROYALE  -  SQUADS DRAWN IN %ld", seconds + 1);
@@ -2438,19 +2519,22 @@ static void royale_draw_banner(
 			royale_door_text(door_line, text, NUMBEROF(text));
 		else if (state != ROYALE_PLAYER_IN_PELICAN && state != ROYALE_PLAYER_FALLING)
 			return;
+		else if (royale_glassed() && royale_insertion_may_jump(player_index))
+			usnprintf(text, NUMBEROF(text) - 1, ROYALE_PRESS_JUMP_LINE);
 		else
-			usnprintf(text, NUMBEROF(text) - 1, L"DROP  -  %d SQUADS", royale.rules.squads_alive);
+			usnprintf(text, NUMBEROF(text) - 1, royale_solos() ? L"DROP  -  %d PLAYERS" : L"DROP  -  %d SQUADS",
+				royale.rules.squads_alive);
 		break;
 	case ROYALE_RULES_PHASE_PLAY:
 	case ROYALE_RULES_PHASE_ENDGAME:
-		/* (a Reclaimer's winner riding back to the island, Glassed's, then
+		/* (a gulag's winner riding back to the island, Glassed's, then
 		falling back to it) */
 		if (state == ROYALE_PLAYER_IN_PELICAN && royale_glassed())
 			usnprintf(text, NUMBEROF(text) - 1, royale_beacon_returning(player_index) ? L"CALLED BACK  -  JUMP WHEN READY" :
-				L"RECLAIMED  -  JUMP WHEN READY");
+				L"BACK FROM THE GULAG  -  JUMP WHEN READY");
 		else if (state == ROYALE_PLAYER_FALLING)
 			usnprintf(text, NUMBEROF(text) - 1, royale_beacon_returning(player_index) ? L"CALLED BACK  -  DROPPING IN" :
-				L"RECLAIMED  -  REDEPLOYING");
+				royale_glassed() ? L"BACK FROM THE GULAG  -  DROPPING IN" : L"RECLAIMED  -  REDEPLOYING");
 		else if (door_line)
 			royale_door_text(door_line, text, NUMBEROF(text));
 		else

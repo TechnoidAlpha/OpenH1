@@ -5,8 +5,9 @@ Glassed's beacons (port/linux/game/royale.c): when a squad's call for a
 Pelican may be held (royale_beacon_call_allowed: in play, the caller ALIVE,
 the mate out watching them and not in the gulag, the squad's one call not
 spent, the beacon lit, not reached by the fire), a call held to its end
-spending the squad's call (royale_beacon_call_done), and the beacons' part
-of the host's state, written and read (royale_beacon_write, _read).
+spending the squad's call (royale_beacon_call_done), when a player out is
+told they can be called back (royale_beacon_return_open), and the beacons'
+part of the host's state, written and read (royale_beacon_write, _read).
 test_royale_beacon.py takes the code (under_test.inc).
 */
 
@@ -65,6 +66,32 @@ int main(int argc, char **argv)
 		CHECK(spent, "the squad's call not spent by a done call");
 		CHECK(!royale_beacon_call_allowed(ROYALE_RULES_PHASE_PLAY, ROYALE_RULES_ALIVE, ROYALE_RULES_SPECTATING, spent,
 			TRUE), "a second call allowed after the first was done");
+		return 0;
+	}
+	CASE("return")
+	{
+		byte phase, state;
+
+		/* (one out, watching: told only while their mate is on the island or
+		on the way to it, in play, with the call left and a beacon lit) */
+		for (state = ROYALE_RULES_IN_PELICAN; state <= ROYALE_RULES_ELIMINATED; state++)
+		{
+			boolean there = state == ROYALE_RULES_ALIVE || state == ROYALE_RULES_IN_PELICAN || state == ROYALE_RULES_FALLING;
+
+			CHECK(royale_beacon_return_open(ROYALE_RULES_PHASE_PLAY, ROYALE_RULES_SPECTATING, state, FALSE, TRUE) == there,
+				"a mate in state %d: can%s call", state, there ? "" : "not");
+			CHECK(royale_beacon_return_open(ROYALE_RULES_PHASE_PLAY, state, ROYALE_RULES_ALIVE, FALSE, TRUE) ==
+				(state == ROYALE_RULES_SPECTATING), "a player in state %d told", state);
+		}
+		for (phase = ROYALE_RULES_PHASE_LOBBY; phase <= ROYALE_RULES_PHASE_OVER; phase++)
+		{
+			CHECK(royale_beacon_return_open(phase, ROYALE_RULES_SPECTATING, ROYALE_RULES_ALIVE, FALSE, TRUE) ==
+				(phase == ROYALE_RULES_PHASE_PLAY || phase == ROYALE_RULES_PHASE_ENDGAME), "phase %d", phase);
+		}
+		CHECK(!royale_beacon_return_open(ROYALE_RULES_PHASE_PLAY, ROYALE_RULES_SPECTATING, ROYALE_RULES_ALIVE, TRUE, TRUE),
+			"told with the call spent");
+		CHECK(!royale_beacon_return_open(ROYALE_RULES_PHASE_PLAY, ROYALE_RULES_SPECTATING, ROYALE_RULES_ALIVE, FALSE,
+			FALSE), "told with no beacon lit");
 		return 0;
 	}
 	CASE("wire")

@@ -69,6 +69,10 @@ NEGATIVE_CONTROLS = {
                      "watching", "the island's end not said"),
     "watching-told": (("boolean on_island = unit_index != NONE && (state == ROYALE_PLAYER_ALIVE || state == "
                        "ROYALE_PLAYER_DOWNED);", "boolean on_island = TRUE;"), "watching", "told one watching"),
+    # (the words) the old ones: a press that does not say to hold, ground said to be safe whatever comes
+    "scores-no-hold": (("L\"TAP, THEN HOLD FOR SCORES\"", "L\"DOUBLE TAP FOR SCORES\""), "action", "how to have the scores"),
+    "safe-for-good": (("L\"You are safe from the next surge.\"", "L\"You are on safe ground.\""), "clock", "safe: "),
+    "gulag-way-in": (("L\"GULAG\" }", "L\"THE WAY IN\" }"), "key", "no GULAG in the key"),
     # (the key) a row's picture another's, the next surge's line whole
     "key-swapped": (("{ GLASSED_SCREEN_MARKER_POD, L\"SUPPLY POD\" }", "{ GLASSED_SCREEN_MARKER_HUNTERS, L\"SUPPLY POD\" }"), "key",
                     "beside SUPPLY POD"),

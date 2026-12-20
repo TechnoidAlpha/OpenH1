@@ -17,6 +17,13 @@ void royale_hud_tick(void);
 /* the screen's drawing for this local player (after the world) */
 void royale_hud_draw(short local_player_index);
 
+/* (Glassed's and Duel's) a line centered in bounds, in the HUD's font at its
+own size, or smaller where the view is too narrow for it (a split screen's) */
+void royale_hud_fitted_text(rectangle2d const *bounds, wchar_t const *text, real_argb_color const *color);
+/* (Glassed's) how to leave the Pelican, once jump does: the title's and the
+banner's */
+#define ROYALE_PRESS_JUMP_LINE L"PRESS JUMP TO DROP"
+
 /* the HUD's hooks (hud_unit.c, motion_sensor.c): the motion tracker is
 shown in Royale (its squadmate alone on it: the game type draws no other
 units); the squadmate's blip (where the view's player's mate is drawn,

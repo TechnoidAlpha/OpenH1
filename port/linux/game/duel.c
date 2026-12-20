@@ -64,6 +64,7 @@ number, and each player's Duel lines as they change, on every machine
 #include "game_modes.h"
 #include "network_standard.h"
 #include "royale.h"
+#include "royale_hud.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -705,25 +706,22 @@ static void duel_name(
 	name[index] = 0;
 }
 
-/* a line of the HUD's top rows (royale.c's rows, the Reclaimer's look):
-centred, in the HUD's font */
+/* a line of the HUD's top rows (royale.c's rows, the gulag's look): centred,
+in the HUD's font, smaller where the view is too narrow for it */
 static void duel_text(
 	short row,
 	wchar_t *text,
 	short count,
 	real_argb_color const *color)
 {
-	long font_index = hud_get_font_index();
 	rectangle2d bounds = render.camera.window_bounds;
 
 	text[count - 1] = 0;
-	if (font_index == NONE)
+	if (hud_get_font_index() == NONE)
 		return;
 	offset_rectangle2d(&bounds, (short)-render.camera.viewport_bounds.x0, (short)-render.camera.viewport_bounds.y0);
 	royale_hud_row(row, &bounds.y0, &bounds.y1);
-	/* draw mode 2: centred */
-	draw_string_set_draw_mode(font_index, NONE, 2, 0, color);
-	rasterizer_draw_unicode_string(&bounds, NULL, NULL, 0, text);
+	royale_hud_fitted_text(&bounds, text, color);
 }
 
 static wchar_t const *duel_ordinal(
@@ -772,9 +770,9 @@ static boolean duel_lines(
 		{
 			usnprintf(first, DUEL_LINE_SIZE - 1, L"TIME UP");
 			if (end->tie)
-				usnprintf(second, DUEL_LINE_SIZE - 1, L"A TIE: %s STAYS ON", name);
+				usnprintf(second, DUEL_LINE_SIZE - 1, L"A TIE: %s STAYS ON AND TAKES THE POINT", name);
 			else
-				usnprintf(second, DUEL_LINE_SIZE - 1, L"%s WAS HEALTHIER", name);
+				usnprintf(second, DUEL_LINE_SIZE - 1, L"%s WINS ON HEALTH", name);
 		}
 		else if (end->winner != NONE)
 		{
@@ -785,7 +783,7 @@ static boolean duel_lines(
 		{
 			usnprintf(first, DUEL_LINE_SIZE - 1, L"NO POINT");
 			usnprintf(second, DUEL_LINE_SIZE - 1, L"%s", end->cause == DUEL_RULES_CAUSE_BOTH_DIED ?
-				L"BOTH FIGHTERS DOWN" : end->cause == DUEL_RULES_CAUSE_LEFT ? L"A FIGHTER LEFT" :
+				L"BOTH FIGHTERS DIED" : end->cause == DUEL_RULES_CAUSE_LEFT ? L"A FIGHTER LEFT" :
 				L"A FIGHTER NEVER SPAWNED");
 		}
 		return TRUE;
@@ -807,7 +805,8 @@ static boolean duel_lines(
 		else
 		{
 			seconds = (duel.timing.fight_ticks - (rules->clock_started ? rules->clock_ticks : 0)) / TICKS_PER_SECOND;
-			usnprintf(first, DUEL_LINE_SIZE - 1, L"DUEL  ROUND %ld   %ld", rules->round, MAX(seconds, 0L));
+			seconds = MAX(seconds, 0L);
+			usnprintf(first, DUEL_LINE_SIZE - 1, L"DUEL  ROUND %ld   %ld:%02ld", rules->round, seconds / 60, seconds % 60);
 		}
 		duel_name(rules->fighter[1 - side], name, NUMBEROF(name));
 		usnprintf(second, DUEL_LINE_SIZE - 1, L"VS %s", name);
@@ -872,7 +871,7 @@ void duel_draw(
 	real_argb_color gold;
 	real_argb_color white;
 
-	/* (the Reclaimer's: gold, then white) */
+	/* (the gulag's: gold, then white) */
 	gold.alpha = 1.0f;
 	gold.red = 1.0f;
 	gold.green = 0.85f;
