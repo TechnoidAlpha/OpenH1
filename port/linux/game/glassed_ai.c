@@ -13,10 +13,10 @@ off in every game.
 The Covenant (the gametype's COVENANT, glassed_left_out's Covenant flag
 clear): every machine reads the gametype at the new map, so every machine
 opens the gate and puts each player on team 10 + slot (below) alike, with
-one line. At the drop (INSERTION's first tick) the host draws three of the
-island file's [[covenant]] squads (more in a game of more than 8 players:
-glassed_ai_squads_wanted) by the match's seed on a seed of their
-own (glassed_ai_squads_draw), and places each as the test places its
+one line. At the drop (INSERTION's first tick) the host draws three, four
+or five of the island file's [[covenant]] squads (more in a game of more
+than 8 players: glassed_ai_squads_wanted) by the match's seed on a seed of
+their own (glassed_ai_squads_draw), and places each as the test places its
 encounter (below), each with its actors' lines. Every machine logs each
 unit each match second (a client finds them as they reach it: bipeds no
 player has on the Covenant's team), and counts them at second 60 and at

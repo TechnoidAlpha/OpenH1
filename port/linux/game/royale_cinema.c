@@ -5,8 +5,10 @@ Royale's presentation moments (royale_cinema.h), drawn from Halo's own
 fonts and the director's cameras, as a campaign cutscene would be:
 
 - The flyover: the first seconds of the drop, while the squads ride in from
-  past the island's edge (no one can jump yet), a slow letterboxed sweep of
-  the island with the match's title and this player's squad.
+  past the island's edge, a slow letterboxed sweep of the island with the
+  match's title and this player's squad. A player's Pelican may reach the
+  island before it ends, and a jump then ends it for them: Glassed's says so
+  from that moment.
 - The victory: the first seconds of the results, the camera orbiting the
   winning squad, VICTORY for them and DEFEAT with the place for the rest
   (Glassed's draw: about where the last of the drawn squads fell, DRAW for
@@ -42,6 +44,7 @@ every machine shows the same moment from its own copy of the game.
 
 #include "royale.h"
 #include "royale_cinema.h"
+#include "royale_hud.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -747,6 +750,14 @@ static void cinema_squad_names(
 	text[count - 1] = 0;
 }
 
+/* (Glassed's) one player's squad, named alone: the words about them are one's
+(Royale's are as they were) */
+static boolean cinema_squad_alone(
+	short squad)
+{
+	return royale_glassed() && royale_squad_member(squad, 1) == NONE;
+}
+
 /* the level's name as its players know it */
 static wchar_t const *cinema_map_title(
 	void)
@@ -808,7 +819,15 @@ static void cinema_draw_flyover(
 	cinema_text(&bounds, large, 2, 1.5f, text, 1.0f, 0.85f, 0.35f, fade);
 	bounds.y1 = bounds.y0;
 	bounds.y0 = (short)(bounds.y1 - line * 3 / 2);
-	usnprintf(text, NUMBEROF(text) - 1, L"YOUR SQUAD  -  %d SQUADS DROP", royale_squad_count());
+	/* (Glassed's: how to leave, once a press of jump does, for as long as the
+	title stays) */
+	if (royale_glassed() && royale_insertion_may_jump(player_index))
+	{
+		cinema_text(&bounds, small, 2, 1.0f, ROYALE_PRESS_JUMP_LINE, 1.0f, 0.85f, 0.4f, 1.0f);
+		return;
+	}
+	usnprintf(text, NUMBEROF(text) - 1, royale_solos() ? L"%d PLAYERS DROP" : L"YOUR SQUAD  -  %d SQUADS DROP",
+		royale_squad_count());
 	text[NUMBEROF(text) - 1] = 0;
 	cinema_text(&bounds, small, 2, 1.0f, text, 0.62f, 0.78f, 1.0f, fade);
 }
@@ -851,11 +870,12 @@ static void cinema_draw_victory(
 		bounds.y0 = (short)(bounds.y0 + cinema_font_height(large) * 3);
 		bounds.y1 = (short)(bounds.y0 + line * 2);
 		if (royale_squad_drew(squad))
-			cinema_text(&bounds, small, 2, 1.0f, L"THE LAST SQUADS FELL TOGETHER", 0.62f, 0.78f, 1.0f, fade);
+			cinema_text(&bounds, small, 2, 1.0f, royale_solos() ? L"THE LAST PLAYERS FELL TOGETHER" :
+				L"THE LAST SQUADS FELL TOGETHER", 0.62f, 0.78f, 1.0f, fade);
 		else if (squad != NONE && royale_squad_placement(squad))
 		{
-			usnprintf(text, NUMBEROF(text) - 1, L"YOUR SQUAD PLACED #%d OF %d", royale_squad_placement(squad),
-				royale_squad_count());
+			usnprintf(text, NUMBEROF(text) - 1, royale_solos() ? L"YOU PLACED #%d OF %d" :
+				L"YOUR SQUAD PLACED #%d OF %d", royale_squad_placement(squad), royale_squad_count());
 			text[NUMBEROF(text) - 1] = 0;
 			cinema_text(&bounds, small, 2, 1.0f, text, 0.62f, 0.78f, 1.0f, fade);
 		}
@@ -898,13 +918,14 @@ static void cinema_draw_victory(
 	bounds.y1 = (short)(bounds.y0 + line * 2);
 	if (!won && squad != NONE && royale_squad_placement(squad))
 	{
-		usnprintf(text, NUMBEROF(text) - 1, L"YOUR SQUAD PLACED #%d OF %d", royale_squad_placement(squad),
-			royale_squad_count());
+		usnprintf(text, NUMBEROF(text) - 1, royale_solos() ? L"YOU PLACED #%d OF %d" : L"YOUR SQUAD PLACED #%d OF %d",
+			royale_squad_placement(squad), royale_squad_count());
 		text[NUMBEROF(text) - 1] = 0;
 		cinema_text(&bounds, small, 2, 1.0f, text, 0.62f, 0.78f, 1.0f, fade);
 	}
 	else if (won)
-		cinema_text(&bounds, small, 2, 1.0f, L"LAST SQUAD STANDING", 0.62f, 0.78f, 1.0f, fade);
+		cinema_text(&bounds, small, 2, 1.0f, royale_solos() ? L"LAST PLAYER STANDING" : L"LAST SQUAD STANDING", 0.62f,
+			0.78f, 1.0f, fade);
 	if (winners == NONE)
 		return;
 	bounds.y1 = (short)(window.y1 - bar - height / 18);
@@ -913,15 +934,16 @@ static void cinema_draw_victory(
 	cinema_text(&bounds, large, 2, 1.5f, names, 1.0f, 0.85f, 0.35f, fade);
 	bounds.y1 = bounds.y0;
 	bounds.y0 = (short)(bounds.y1 - line * 3 / 2);
-	cinema_text(&bounds, small, 2, 1.0f, L"WINNERS", 0.62f, 0.78f, 1.0f, fade);
+	cinema_text(&bounds, small, 2, 1.0f, cinema_squad_alone(winners) ? L"WINNER" : L"WINNERS", 0.62f, 0.78f, 1.0f,
+		fade);
 }
 
 /* the carnage report, as the game's own after a game (game_engine.c's
 carnage report): its panel and palette, laid out in its 640 by 480 and
 scaled to the view, the game's line, the result's banner,
 then a table of the squads by place: their players, each one's kills and
-the squad's. This player's squad's row lit, and shown last if below the
-rows */
+the squad's (solos: one player a row, their kills once). This player's
+squad's row lit, and shown last if below the rows */
 #define CARNAGE_TEXT 0xE6EFFF
 #define CARNAGE_TEXT_LIT 0xFFFFFF
 #define CARNAGE_INFO 0x9CBBE6
@@ -1024,7 +1046,7 @@ static void report_place(
 }
 
 /* a player's kills as the game's own report counts them (its statistics:
-the Reclaimer's too), so the two reports agree */
+the gulag's too), so the two reports agree */
 static short cinema_kills(
 	long player_index)
 {
@@ -1033,7 +1055,7 @@ static short cinema_kills(
 	return player ? (short)player->statistics.kills[0] : 0;
 }
 
-/* a player's Reclaimer (the gulag): WON, LOST, or nothing */
+/* a player's gulag (Royale's Reclaimer): WON, LOST, or nothing */
 static void cinema_reclaimer(
 	struct cinema_report const *report,
 	long player_index,
@@ -1069,6 +1091,8 @@ static void cinema_draw_report(
 	short my_squad = royale_squad_of(player_index);
 	short winners = royale_winning_squad();
 	boolean none_left = royale_round_none_left();
+	boolean solos = royale_solos();
+	wchar_t const *gulag = royale_glassed() ? L"GULAG" : L"RECLAIMER";
 	/* (Glassed's lone squad taken by the fire: no place shown) */
 	short my_place = my_squad != NONE && !none_left ? royale_squad_placement(my_squad) : 0;
 	short rows = (short)MIN(squad_count, CARNAGE_ROWS);
@@ -1119,8 +1143,9 @@ static void cinema_draw_report(
 
 		if (royale_glassed())
 		{
-			usnprintf(text, NUMBEROF(text) - 1, L"GLASSED   \x00B7   %s   \x00B7   %ld:%02ld   \x00B7   %d SQUADS",
-				cinema_map_title(), match_seconds / 60, match_seconds % 60, squad_count);
+			usnprintf(text, NUMBEROF(text) - 1, solos ? L"GLASSED   \x00B7   %s   \x00B7   %ld:%02ld   \x00B7   %d PLAYERS" :
+				L"GLASSED   \x00B7   %s   \x00B7   %ld:%02ld   \x00B7   %d SQUADS", cinema_map_title(),
+				match_seconds / 60, match_seconds % 60, squad_count);
 		}
 		else
 		{
@@ -1144,7 +1169,7 @@ static void cinema_draw_report(
 		if (winners != NONE)
 		{
 			cinema_squad_names(winners, name, NUMBEROF(name));
-			usnprintf(text, NUMBEROF(text) - 1, L"%s WIN", name);
+			usnprintf(text, NUMBEROF(text) - 1, cinema_squad_alone(winners) ? L"%s WINS" : L"%s WIN", name);
 		}
 		else if (royale_round_drawn())
 		{
@@ -1164,7 +1189,7 @@ static void cinema_draw_report(
 			}
 		}
 		else
-			usnprintf(text, NUMBEROF(text) - 1, L"NO SQUAD LEFT");
+			usnprintf(text, NUMBEROF(text) - 1, solos ? L"NO ONE LEFT" : L"NO SQUAD LEFT");
 		text[NUMBEROF(text) - 1] = 0;
 		report_text(&report, report.left + 12, 92, report.right - 12, 122, text, small, 0, 15.0f, CARNAGE_BLUE);
 	}
@@ -1220,11 +1245,15 @@ static void cinema_draw_report(
 	report_text(&report, column_place, top, column_a, top + 18, L"#", small, 0, 8.0f, CARNAGE_HEADING);
 	report_text(&report, column_a, top, column_a_kills, top + 18, L"PLAYER", small, 0, 8.0f, CARNAGE_HEADING);
 	report_text(&report, column_a, top, column_a_kills, top + 18, L"KILLS", small, 1, 8.0f, CARNAGE_HEADING);
-	report_text(&report, column_a, top, column_a_kills - 44, top + 18, L"RECLAIMER", small, 1, 8.0f, CARNAGE_HEADING);
-	report_text(&report, column_b, top, column_b_kills - 44, top + 18, L"RECLAIMER", small, 1, 8.0f, CARNAGE_HEADING);
-	report_text(&report, column_b, top, column_b_kills, top + 18, L"PLAYER", small, 0, 8.0f, CARNAGE_HEADING);
-	report_text(&report, column_b, top, column_b_kills, top + 18, L"KILLS", small, 1, 8.0f, CARNAGE_HEADING);
-	report_text(&report, column_b_kills, top, column_total, top + 18, L"SQUAD KILLS", small, 1, 8.0f, CARNAGE_HEADING);
+	report_text(&report, column_a, top, column_a_kills - 44, top + 18, gulag, small, 1, 8.0f, CARNAGE_HEADING);
+	if (!solos)
+	{
+		report_text(&report, column_b, top, column_b_kills - 44, top + 18, gulag, small, 1, 8.0f, CARNAGE_HEADING);
+		report_text(&report, column_b, top, column_b_kills, top + 18, L"PLAYER", small, 0, 8.0f, CARNAGE_HEADING);
+		report_text(&report, column_b, top, column_b_kills, top + 18, L"KILLS", small, 1, 8.0f, CARNAGE_HEADING);
+		report_text(&report, column_b_kills, top, column_total, top + 18, L"SQUAD KILLS", small, 1, 8.0f,
+			CARNAGE_HEADING);
+	}
 	top += 18.0f;
 	report_quad(&report, report.left + 10, top - 1, report.right - 10, top, CARNAGE_RULE);
 	for (index = 0; index < body_rows; index++)
@@ -1261,10 +1290,13 @@ static void cinema_draw_report(
 			text[NUMBEROF(text) - 1] = 0;
 			report_text(&report, column_b, top, column_b_kills, top + row_height, text, small, 1, text_height, rgb);
 		}
-		usnprintf(text, NUMBEROF(text) - 1, L"%d", kills_a + kills_b);
-		text[NUMBEROF(text) - 1] = 0;
-		report_text(&report, column_b_kills, top, column_total, top + row_height, text, small, 1, text_height,
-			CARNAGE_TEXT_LIT);
+		if (!solos)
+		{
+			usnprintf(text, NUMBEROF(text) - 1, L"%d", kills_a + kills_b);
+			text[NUMBEROF(text) - 1] = 0;
+			report_text(&report, column_b_kills, top, column_total, top + row_height, text, small, 1, text_height,
+				CARNAGE_TEXT_LIT);
+		}
 		top += row_height;
 		if (index + 1 < body_rows)
 			report_quad(&report, report.left + 10, top - 1, report.right - 10, top, CARNAGE_ROW_RULE);

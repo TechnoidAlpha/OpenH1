@@ -1341,6 +1341,65 @@ take them as `kills_score`, `points_per_capture` (`[ctf]`), `multi_hill`
 (`[king]`) and `force_team_spawns` (`[options]`):
 `bloodgulch:ctf+kills_score=true+points_per_capture=10`.
 
+## Glassed
+
+Glassed (`game.glassed`) is a battle royale on the island of The Silent
+Cartographer, for squads of two or for solos, up to 128 players with bots.
+The last squad with anyone left wins.
+
+- The drop. The lobby counts 20 seconds and draws the squads. Pelicans bring
+  them in; press jump to leave yours once it is over the island, or it puts
+  you out at the end of its run. You steer as you fall, and the landing does
+  not hurt. You start with a pistol and two magazines.
+- Loot. Weapons, grenades and power-ups lie about the island. Three supply
+  pods fall in the first two and a half minutes, each with three of the
+  better items; the HUD says when and points to them. Once three squads are
+  left, every pod still to come falls at once.
+- The fire. A glassing beam stands off one side of the island, a new one each
+  match, and the burning ground grows from it. It creeps, and four times it
+  surges: at 2:30, 4:00, 5:30 and 6:45 from the start of play. By 7:30
+  everything burns. It hurts more after each surge.
+- The gulag. Your first death sends you there, once a match: a fight of one
+  against one with pistols. Win and a Pelican brings you back; lose and you
+  are out. After 60 seconds the one with the most health and shields wins.
+  With nobody to fight for 20 seconds, you go back. It closes at the third
+  surge.
+- Beacons. Three Pelican beacons stand on the beaches. If your squad-mate is
+  out, stand at one and hold the action button for four seconds: a Pelican
+  brings them back. A squad has one call a match. Letting go, being hit or
+  stepping away breaks the call, and a beacon is gone once the fire reaches
+  it.
+- The Covenant. Three to five of the level's own squads guard the island, more
+  of them in a bigger game. Two Hunters hold the valley in the middle: kill
+  both and a rare weapon or a power-up drops by the last one. Four Marines
+  fight at a crashed Pelican. They leave players alone, until you hurt one.
+- Vehicles. Three Warthogs and three Ghosts, in new places each match. The
+  fire destroys the empty ones.
+- The map. Hold the scoreboard's control for the island's map. For the scores,
+  tap it, then press again at once and hold. A ping (the middle mouse button,
+  or right on the D-pad) marks a place for your squad alone.
+
+New Server Setup's rules choose squads of two or solos, and turn the gulag,
+the vehicles, the Covenant (with its Hunters) and the Marines off. The
+island's file, `port/assets/glassed/b30.toml`, holds its places and times.
+`NETCODE.md` has what it sends.
+
+## Duel
+
+Duel (`game.duel`) is one against one, in rounds, on any multiplayer map with
+Slayer starts. Two players fight and the rest wait in line, watching.
+
+- A round is a countdown of 3 seconds, then up to 60 seconds of fight. Both
+  have a pistol and one life; there is nothing to pick up.
+- If your opponent dies, you take the point and stay on. The loser goes to the
+  back of the line, and the next in line comes in.
+- At time up, the one with the most health and shields takes the point. If
+  they are equal, the player who was already on stays on and takes it.
+- If both die at once, nobody takes the point, and the player who was already
+  on stays on.
+- The first to win 3 rounds wins the game. The host can change the number, and
+  bots can play.
+
 ## Settings
 
 The settings are in `config.toml` in the game's folder (the release's
@@ -1606,8 +1665,8 @@ the setting for one start of the game. It has priority over the file.
 | `game.vehicle_hijack` | `true` | `HALO_VEHICLE_HIJACK` | Halo 2's boarding, in the campaign and multiplayer alike (`port/linux/game/vehicle_hijack.c`). A player on foot within about an arm and a lunge (1.5 world units) of an enemy's seat they could get into were it empty (a Ghost's or a Warthog's driver, a Warthog's gunner, a Banshee's pilot low or hovering, the Scorpion's driver; never a turret or a passenger's seat; the vehicle upright, from either side of a side seat, and moving past them no faster than 6 world units a second, nor coming at them faster than a walk) sees "Hold [action] to hijack" in place of entering's prompt; holding the button as for a weapon swap leaps at where the seat will be, holds on, strikes, throws the rider out (alive and unhurt, clear of the vehicle: an AI fights on foot, a player gets their controls back on landing) and takes the seat, in about a second, from the game's own animations. The Scorpion is boarded instead: the jacker rides its top, each melee a blow on the hatch (about three kill its driver at full health, who drives and fights on meanwhile), takes the seat once the driver dies, and jumps off with jump. An enemy is another team's (free for all: anyone else's; the campaign: the Covenant's, never a marine or another player). Games of this computer alone take this computer's, as their map begins; an OpenH1 network game takes its host's, as read in the lobby, and the lobby's HIJACK (the host's) or Host Controls' VEHICLE HIJACKING changes it, and this setting, for everyone (`network_standard_vehicle_hijack`). A Legacy game never hijacks, as OpenCE plays. VEHICLE HIJACKING in Settings > Online > Gameplay. |
 | `game.ally_weapon_swap` | `true` | `HALO_ALLY_WEAPON_SWAP` | Halo 2's weapon swap with an ally, in the campaign (`port/linux/game/ally_weapon_swap.c`). A player on foot facing an armed ally (an AI on the player's side: a marine, the crew, Sergeant Johnson, whoever the level's scripts make one), close enough to touch, sees "Hold [action] to swap weapons"; holding the button as for a weapon swap trades the weapons in their hands: the player takes the ally's, rounds and all, and the ally the player's. As in Halo 2, an ally takes any weapon, one its animations have none for too (a marine has none for the plasma pistol, nor crouching for the plasma rifle), and holds and fires it with the animations of the first weapon of the like class it has there (the pistol's for a pistol, the assault rifle's for a rifle); only a weapon from the swap: the ally's other weapons are as the original has them. Never an unarmed ally, one riding or driving, a player in a vehicle, two weapons alike, an empty weapon, or a flag, ball or bomb; any other action on offer (a weapon on the ground, a vehicle) comes first. Games of this computer alone take this computer's, as their map begins; in an OpenH1 co-op game the host decides (`network_standard_ally_weapon_swap`), as for a weapon on the ground. A Legacy game never swaps. SWAP WEAPONS in Settings > Campaign. |
 | `game.max_bodies` | `12` | `HALO_MAX_BODIES` | The most dead bodies a multiplayer game keeps on the ground (`port/linux/game/garbage_bodies.c`). The game collects its garbage only once 50 objects per 16 players are on the ground (118 in a game of 38 players, bots included), down to 30 per 16, and never one any player sees, every bot's view included, so a big game's ground filled with bodies, each drawn. Past this many, the oldest body that no person sees goes, each tick: a person sees a body as the game judges a player's view (in their view's clusters, within 45 degrees of their aim, or around them), and while they are dead, their own body, which their death camera watches; a bot's view does not count. A body someone sees stays until nobody does, so none vanishes in front of anyone. `12` is the ragdolls' budget (`display.ragdolls` keeps twelve: past them a body is drawn in the game's death pose again), so every body on the ground is drawn as it fell and their cost stays bounded with them. `0`: the game's own collection only, as the Xbox's. The campaign keeps the game's own either way. It is game state: only the host collects (a client deletes the host's objects on its word), so its setting decides, read as the map begins (`network_standard_max_bodies`), and a demo plays by its recording's. No Settings row. |
-| `game.glassed` | `false` | `HALO_GLASSED` | Experimental and unfinished, for testing: Glassed, a battle royale game type of its own built from Royale's parts (`port/linux/game/royale.c`), last in the gametype lists. Leave it false. |
-| `game.duel` | `false` | `HALO_DUEL` | Experimental and unfinished, for testing: Duel, a free-for-all game type of rounds on the normal multiplayer maps (`port/linux/game/duel.c`): two players fight with one life a round, the winner stays on and the rest wait in line and watch. Last in the gametype lists. Leave it false. |
+| `game.glassed` | `false` | `HALO_GLASSED` | For testing: `true` adds Glassed to the end of the gametype lists, a battle royale on The Silent Cartographer built from Royale's parts (`port/linux/game/royale.c`; refer to "Glassed"). The host's counts: a player who joins takes the host's game. |
+| `game.duel` | `false` | `HALO_DUEL` | For testing: `true` adds Duel to the end of the gametype lists, a free-for-all game type of rounds on the normal multiplayer maps (`port/linux/game/duel.c`; refer to "Duel"): two players fight with one life a round, the winner stays on and the rest wait in line and watch. The host's counts: a player who joins takes the host's game. |
 | `game.spectate_on_death` | `"off"` | `HALO_SPECTATE_ON_DEATH` | While a player is dead and waiting to respawn in co-op (network or split screen) or a team game: `"teammates"` shows a living teammate's view through their eyes, full screen in that player's window (their eye, their aim eased over a few frames as the host sends a far player's less often, their weapon's zoom, their first-person weapon and arms, their body hidden), with WATCHING and the teammate's name and the button for the next (A, or the jump key) at the bottom; a teammate in a seat whose camera follows the vehicle is watched from behind. It is drawn from this computer's copy of the game: nothing is sent. A free-for-all game shows nobody's view (the game's death camera), nor does one with no teammate alive; when the one watched dies the view goes to the next. Respawning, a cutscene and the game's end hand the view back (`port/linux/game/dead_spectate.c`). `"off"`: the game's death camera, and network co-op's view of a teammate from behind, as before. WHILE DEAD in Settings > Online > Gameplay. |
 | `game.sim_rate` | `60` | `HALO_SIM_RATE` | How many steps a second the game takes for what moves: a player's own movement and aim, the vehicle they drive, the AI's bipeds, projectiles, thrown items, and the VR mode's throws and grabs. `30` (as the game was made), `60` or `120`: 1, 2 or 4 steps inside each of the game's 30 ticks a second. A player tracking a moving target can hit it more often at `60` and `120`, since the aim and the shot are taken at each step, but a hit does the same damage at every rate. Everything else keeps the 30 ticks: the AI's decisions, scripts, cinematics, animations, timers, other vehicles (the AI's, empty ones), saved games and the network. Any other value is `30` (refer to "Simulation rate" in "How the port operates"). It applies to games of this computer alone: the campaign, split screen and games with bots (a split screen game runs as a network game of one computer that takes no other). Network games with other computers use the rate the game agreed on, hosting or joining: `30` in a Legacy game (OpenCE's netcode steps at 30), and the host's `network.sim_rate` in an OpenH1 game. The playback of a saved film is always `30`. TICK RATE in Settings > Online > Gameplay: ORIGINAL (30), 60 or 120. A change applies from the next tick. Where the game sets the setting aside (a network game with other computers, a film's playback), the row is locked: dimmed, at the game's rate (ORIGINAL (30) in a Legacy game), passed over, and OK leaves the setting as it was. |
 | `game.priority` | `"normal"` | `HALO_PRIORITY` | Linux: the game's CPU priority as it starts. `"normal"` runs it at the normal priority (nice 0) whatever its launcher ran at: a new program takes its launcher's niceness, and a launcher may run low (CachyOS's `ananicy-cpp` runs Steam at nice 16, so the games Steam starts did too, behind every other program's work). Raising it back needs `RLIMIT_NICE` or RealtimeKit, which a desktop has; the host logs `priority: started at nice <n> (the launcher's), now 0`, or says it could not. `"inherit"` keeps the launcher's. The audio threads raise their own as before. Read by the host as it starts (`port/android/host/host_common.c`). |

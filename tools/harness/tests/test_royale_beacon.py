@@ -1,7 +1,8 @@
 """Glassed's beacons (port/linux/game/royale.c): a squad's call for a Pelican may be held only in play, by an ALIVE
 caller whose squadmate is out watching them (not in the gulag), with the squad's one call not spent and the fire not
 on the beacon (royale_beacon_call_allowed); a call held to its end spends the squad's call
-(royale_beacon_call_done); and the beacons' part of the host's state reads back as written (royale_beacon_write,
+(royale_beacon_call_done); a player out is told they can be called back while a squadmate on the island, or on the way
+to it, has the call and a beacon is lit (royale_beacon_return_open); and the beacons' part of the host's state reads back as written (royale_beacon_write,
 royale_beacon_read)."""
 
 import sys
@@ -12,18 +13,26 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, constant, enum_with, function, mutated, read, run, structure  # noqa: E402
 
-CASES = ["allowed", "spent", "wire"]
+CASES = ["allowed", "spent", "return", "wire"]
 
 # a fault, the case that must catch it, and the check's message it must fail at
 NEGATIVE_CONTROLS = {
     # no fire check: a beacon the fire has reached still calls
-    "no-fire-check": (("&& !spent && lit;", "&& !spent;"), "allowed", "a dark beacon"),
+    "no-fire-check": (("mate_state == ROYALE_RULES_SPECTATING && !spent && lit;", "mate_state == ROYALE_RULES_SPECTATING && !spent;"), "allowed", "a dark beacon"),
     # the squad's call not spent: a second call works
     "call-not-spent": (("\t*spent = TRUE;\n", ""), "spent", "not spent by a done call"),
     # a mate still in the gulag called for
     "mate-in-gulag": (("mate_state == ROYALE_RULES_SPECTATING &&",
                        "(mate_state == ROYALE_RULES_SPECTATING || mate_state == ROYALE_RULES_GULAG) &&"),
                       "allowed", "a mate in the gulag"),
+    # told of a call with the beacons all dark, with it spent, or with the mate in the gulag or out; not with them falling
+    "return-dark": (("mate_state == ROYALE_RULES_FALLING) && !spent && lit;",
+                     "mate_state == ROYALE_RULES_FALLING) && !spent;"), "return", "no beacon lit"),
+    "return-spent": (("mate_state == ROYALE_RULES_FALLING) && !spent && lit;",
+                      "mate_state == ROYALE_RULES_FALLING) && lit;"), "return", "the call spent"),
+    "return-any-mate": (("state == ROYALE_RULES_SPECTATING && (mate_state == ROYALE_RULES_ALIVE ||",
+                         "state == ROYALE_RULES_SPECTATING && (mate_state != ROYALE_RULES_ALIVE ||"), "return", "mate in state"),
+    "return-mate-falling": ((" || mate_state == ROYALE_RULES_FALLING) &&", ") &&"), "return", "mate in state"),
     # the spent calls lost on the way (a client passing over them)
     "spent-dropped": (("spent[index] = index < squad_count &&", "spent[index] = FALSE &&"), "wire",
                       "spent call read as"),
@@ -39,6 +48,7 @@ def generated(fault=None):
         ("ROYALE_GLASSED_MAXIMUM_BEACONS", header), ("ROYALE_BEACON_MAXIMUM_CALLS", royale)))
     code = "\n\n".join([enum_with(rules, "ROYALE_RULES_PHASE_PLAY"), enum_with(rules, "ROYALE_RULES_SPECTATING"),
                         structure(royale, "royale_beacon_call"), function(royale, "royale_beacon_call_allowed"),
+                        function(royale, "royale_beacon_return_open"),
                         function(royale, "royale_beacon_call_done"), function(royale, "royale_beacon_write"),
                         function(royale, "royale_beacon_read")])
     if fault:

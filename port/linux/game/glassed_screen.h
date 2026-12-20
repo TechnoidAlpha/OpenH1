@@ -164,8 +164,9 @@ boolean glassed_screen_model_build(short local_player_index, struct glassed_scre
 
 /* ---------- the pods' call-out */
 
-/* the warning: this long before a pod's fall (while ENDGAME has not begun:
-ENDGAME drops every pod still waiting at once, with no warning) */
+/* the warning: this long before a pod's fall (ENDGAME drops every pod still
+waiting at once: their warning then comes as they start to fall, once for
+all of them, glassed_screen_pods_unwarned) */
 #define GLASSED_SCREEN_POD_WARNING_SECONDS 5
 /* the arrow stays on the pod's spot this long after it lands */
 #define GLASSED_SCREEN_POD_ARROW_AFTER_SECONDS 5
@@ -212,6 +213,10 @@ fall's line comes on the first tick the clock reaches the fall's start,
 the tick the loot's crate starts to fall */
 short glassed_screen_pod_line(long now, long fall_start, long planned, long warning_ticks, boolean warned,
 	boolean called);
+/* a fall's line is due (lines) for a pod never warned of (warned: before this
+tick's step): the first such pod's index, NONE for none. Its warning's line
+goes before the falls' lines, once for them all (a HUD shows four lines) */
+short glassed_screen_pods_unwarned(boolean const *warned, short const *lines, short count);
 /* the pod's arrow is shown at the tick now: from its warning (or its fall,
 if that comes first) until after_ticks past its landing */
 boolean glassed_screen_pod_arrow(long now, long fall_start, long planned, long warning_ticks, long fall_ticks,

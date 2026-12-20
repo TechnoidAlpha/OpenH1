@@ -1,7 +1,7 @@
 """Glassed's screen, its data (port/linux/game/glassed_screen.c): the map's world-to-map transform and each marker's rule
 (you, the squad but you, the fire's ring in its three cases, the beacons, the gulag, the pods, the Hunters while they
 live), the supply pods' call-out (the fall's line on the tick the loot's crate starts to fall, royale_loot.c's
-royale_loot_pod_fall_start, on a host's clock and a client's, ENDGAME's drop with no warning), who is told, the eight
+royale_loot_pod_fall_start, on a host's clock and a client's, ENDGAME's drop with one warning for all its pods), who is told, the eight
 ways, the squad's tags (squads of two: Royale's one squadmate, royale_rules.c's royale_rules_squadmate), and pings in a
 game without teams (network_markers.c's markers_available and markers_sees: a Glassed game's squads, never Royale's)."""
 
@@ -14,7 +14,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, constant, enum_with, function, mutated, read, run, structure  # noqa: E402
 
-CASES = ["map", "fire", "pod-state", "model", "callout-host", "callout-client", "callout-late", "pod-falls", "arrow",
+CASES = ["map", "fire", "pod-state", "model", "callout-host", "callout-client", "callout-late", "callout-early", "pod-falls", "arrow",
          "told", "words", "way", "tags", "squad-others", "squad-shown", "squadmate", "enemy", "pings-gate",
          "pings-host", "pings-sees", "pings-late"]
 
@@ -57,6 +57,14 @@ NEGATIVE_CONTROLS = {
     # the guard passing over a pod that has only begun to fall (a late ENDGAME's lines lost)
     "guard-fallen": (("now >= fall_start[index] + fall_ticks)", "now > fall_start[index])"), "callout-late",
                      "ENDGAME at PLAY's start, seen a tick late"),
+    # pods sent early: no warning, one on every fall, or none for a pod past the first
+    "early-unwarned": (("if (lines[index] == GLASSED_SCREEN_POD_LINE_FALL && !warned[index])", "if (0)"), "callout-early",
+                       "no warning for pods sent early"),
+    "early-always": (("if (lines[index] == GLASSED_SCREEN_POD_LINE_FALL && !warned[index])",
+                      "if (lines[index] == GLASSED_SCREEN_POD_LINE_FALL)"), "callout-early", "warned of again"),
+    "early-first-only": (("if (lines[index] == GLASSED_SCREEN_POD_LINE_FALL && !warned[index])",
+                          "if (index == 0 && lines[index] == GLASSED_SCREEN_POD_LINE_FALL && !warned[index])"), "callout-early",
+                         "the pods left"),
     # ENDGAME's start taken as the tick now, not from the phase's ticks
     "endgame-start-now": (("phase == ROYALE_PHASE_ENDGAME ? now - phase_time : NONE",
                            "phase == ROYALE_PHASE_ENDGAME ? now : NONE"), "pod-falls", "the fall's start in ENDGAME"),
@@ -178,6 +186,7 @@ def generated(fault=None):
         function(screen, "glassed_screen_map_point"), function(screen, "glassed_screen_fire"),
         function(screen, "glassed_screen_pod_state"), function(screen, "glassed_screen_add"),
         function(screen, "glassed_screen_model_make"), function(screen, "glassed_screen_pod_line"),
+        function(screen, "glassed_screen_pods_unwarned"),
         function(screen, "glassed_screen_pod_arrow"), function(screen, "glassed_screen_pod_told"),
         function(screen, "glassed_screen_pod_word"), function(screen, "glassed_screen_way"),
         function(screen, "glassed_screen_tag_slots"),

@@ -38,6 +38,7 @@ objects go to clients through the network.
 #include "units/units.h"
 #include "royale.h"
 #include "royale_gulag.h"
+#include "royale_hud.h"
 #include "royale_insertion.h"
 
 #include <stdlib.h>
@@ -973,6 +974,12 @@ static void royale_gulag_text(
 		return;
 	offset_rectangle2d(&bounds, (short)-render.camera.viewport_bounds.x0, (short)-render.camera.viewport_bounds.y0);
 	royale_hud_row(row, &bounds.y0, &bounds.y1);
+	/* (Glassed's: smaller where the view is too narrow for the line) */
+	if (royale_glassed())
+	{
+		royale_hud_fitted_text(&bounds, text, color);
+		return;
+	}
 	/* draw mode 2: centered */
 	draw_string_set_draw_mode(font_index, NONE, 2, 0, color);
 	rasterizer_draw_unicode_string(&bounds, NULL, NULL, 0, text);
@@ -980,7 +987,9 @@ static void royale_gulag_text(
 
 /* a local gulag player's lines, in the HUD's top rows (all a gulag player
 sees of Royale's HUD): the fight's clock and the opponent, or their place
-in line and the fight they watch */
+in line and the fight they watch. Royale calls the gulag the Reclaimer;
+Glassed calls it the gulag, as its map does, and says who wins at time up
+and that a player nobody comes to fight goes back */
 void royale_gulag_draw(
 	void)
 {
@@ -1002,22 +1011,36 @@ void royale_gulag_draw(
 		long seconds = (royale_seconds_to_ticks(ROYALE_GULAG_FIGHT_SECONDS) - royale_gulag.queue.fight_ticks) /
 			MAX(royale_seconds_to_ticks(1.0f), 1);
 
-		usnprintf(text, NUMBEROF(text) - 1, L"RECLAIMER: WIN TO REDEPLOY   %ld", MAX(seconds, 0L));
+		usnprintf(text, NUMBEROF(text) - 1, royale_glassed() ? L"GULAG: WIN TO GO BACK   %ld" :
+			L"RECLAIMER: WIN TO REDEPLOY   %ld", MAX(seconds, 0L));
 		text[NUMBEROF(text) - 1] = 0;
 		royale_gulag_text(0, text, &gold);
 		royale_gulag_name(royale_gulag.queue.fighter[1 - side], name, NUMBEROF(name));
 		usnprintf(text, NUMBEROF(text) - 1, L"VS %s", name);
 		text[NUMBEROF(text) - 1] = 0;
 		royale_gulag_text(1, text, &white);
+		if (royale_glassed())
+			royale_gulag_text(2, L"AT TIME UP, MOST HEALTH AND SHIELDS WINS", &white);
 	}
 	else if (place != NONE)
 	{
-		if (place == 0 && royale_gulag.queue.fighter[0] == NONE)
-			usnprintf(text, NUMBEROF(text) - 1, L"RECLAIMER: WAITING FOR AN OPPONENT");
+		boolean alone = place == 0 && royale_gulag.queue.fighter[0] == NONE;
+
+		if (alone)
+			usnprintf(text, NUMBEROF(text) - 1, royale_glassed() ? L"GULAG: WAITING FOR AN OPPONENT" :
+				L"RECLAIMER: WAITING FOR AN OPPONENT");
 		else
-			usnprintf(text, NUMBEROF(text) - 1, L"RECLAIMER: YOU FIGHT %s", place < 2 ? L"NEXT" : L"SOON");
+			usnprintf(text, NUMBEROF(text) - 1, royale_glassed() ? L"GULAG: YOU FIGHT %s" : L"RECLAIMER: YOU FIGHT %s",
+				place < 2 ? L"NEXT" : L"SOON");
 		text[NUMBEROF(text) - 1] = 0;
 		royale_gulag_text(0, text, &gold);
+		if (alone && royale_glassed())
+		{
+			usnprintf(text, NUMBEROF(text) - 1, L"IF NO ONE COMES IN %ld SECONDS, YOU GO BACK",
+				(long)ROYALE_GULAG_ALONE_SECONDS);
+			text[NUMBEROF(text) - 1] = 0;
+			royale_gulag_text(1, text, &white);
+		}
 		if (royale_gulag.queue.fighter[0] != NONE)
 		{
 			wchar_t other[16];

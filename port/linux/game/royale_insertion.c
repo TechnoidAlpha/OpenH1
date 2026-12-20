@@ -332,6 +332,14 @@ boolean royale_insertion_path_window(struct royale_flight_path const *path, stru
 	return *leave_ticks >= *enter_ticks;
 }
 
+boolean royale_insertion_over_play_area(struct royale_bounds const *bounds, real_point3d const *position)
+{
+	return position->x >= bounds->minimum.x - ROYALE_INSERTION_EDGE_SLACK &&
+		position->x <= bounds->maximum.x + ROYALE_INSERTION_EDGE_SLACK &&
+		position->y >= bounds->minimum.y - ROYALE_INSERTION_EDGE_SLACK &&
+		position->y <= bounds->maximum.y + ROYALE_INSERTION_EDGE_SLACK;
+}
+
 short royale_insertion_ride_path(struct royale_bounds const *bounds, real height, real speed, real spot_x,
 	real spot_y, struct royale_flight_path *path)
 {
@@ -1899,6 +1907,22 @@ boolean royale_insertion_on_ground(long player_index)
 	struct insertion_player *state = insertion_player_get(player_index);
 
 	return state && state->pelican == NONE && state->ride == NONE && !state->falling;
+}
+
+/* (the jump windows are the host's: a client knows its Pelican by the seat
+its player's unit is in) */
+boolean royale_insertion_may_jump(long player_index)
+{
+	struct object_datum *pelican;
+	long unit_index;
+
+	if (!insertion.started || royale_player_state(player_index) != ROYALE_PLAYER_IN_PELICAN)
+		return FALSE;
+	unit_index = insertion_player_unit(player_index);
+	if (unit_index == NONE || object_get(unit_index)->object.parent_object_index == NONE)
+		return FALSE;
+	pelican = object_try_and_get(object_get(unit_index)->object.parent_object_index);
+	return pelican && royale_insertion_over_play_area(&insertion.bounds, &pelican->object.position);
 }
 
 boolean royale_insertion_running(void)

@@ -23,7 +23,8 @@ in metres and the way (eight) from the local player's unit to the pod's
 spot, flat on the map; and the waypoint arrow on the spot from the warning
 until GLASSED_SCREEN_POD_ARROW_AFTER_SECONDS after it lands (royale_hud.c
 draws it). ENDGAME drops every waiting pod at once (a game of 2 or 3 squads
-at PLAY's start): then no warning, the fall's line alone. Told to a local
+at PLAY's start): then the warning line comes as they start to fall, once
+for them all, before the falls' lines. Told to a local
 player alive or down, on the island or riding to it; never to a gulag
 fighter, a spectator or one out (they see the crate fall in the view they
 watch, and no line). The words are glassed_screen_pod_words' alone.
@@ -351,6 +352,21 @@ void glassed_screen_callout_step(
 		if (lines[index] == GLASSED_SCREEN_POD_LINE_FALL)
 			callout->called[index] = TRUE;
 	}
+}
+
+short glassed_screen_pods_unwarned(
+	boolean const *warned,
+	short const *lines,
+	short count)
+{
+	short index;
+
+	for (index = 0; index < count; index++)
+	{
+		if (lines[index] == GLASSED_SCREEN_POD_LINE_FALL && !warned[index])
+			return index;
+	}
+	return NONE;
 }
 
 boolean glassed_screen_pod_arrow(
@@ -851,8 +867,10 @@ static void glassed_screen_pods_tick(
 	struct royale_loot_plan const *plan = royale_loot_plan_get();
 	long drop_ticks[GLASSED_SCREEN_MAXIMUM_PODS];
 	long fall_start[GLASSED_SCREEN_MAXIMUM_PODS];
+	boolean warned[GLASSED_SCREEN_MAXIMUM_PODS];
 	short lines[GLASSED_SCREEN_MAXIMUM_PODS];
 	short count;
+	short unwarned;
 	short index;
 
 	if (!config || !plan)
@@ -860,9 +878,17 @@ static void glassed_screen_pods_tick(
 	count = (short)MIN(plan->pod_count, GLASSED_SCREEN_MAXIMUM_PODS);
 	for (index = 0; index < count; index++)
 		drop_ticks[index] = royale_seconds_to_ticks((real)plan->pods[index].drop_second);
+	memcpy(warned, glassed_screen.callout.warned, sizeof(warned));
 	glassed_screen_callout_step(&glassed_screen.callout, royale_match_time(), (short)royale_phase(), royale_phase_time(),
 		royale_play_start_time(), drop_ticks, count, royale_seconds_to_ticks((real)GLASSED_SCREEN_POD_WARNING_SECONDS),
 		MAX(royale_seconds_to_ticks(ROYALE_LOOT_POD_FALL_SECONDS), 1), fall_start, lines);
+	/* (pods sent early: their warning now, the fall itself as it is) */
+	unwarned = glassed_screen_pods_unwarned(warned, lines, count);
+	if (unwarned != NONE && plan->pods[unwarned].spot >= 0 && plan->pods[unwarned].spot < config->pod_spot_count)
+	{
+		glassed_screen_pod_tell(unwarned, GLASSED_SCREEN_POD_LINE_WARNING, fall_start[unwarned],
+			&config->pod_spots[plan->pods[unwarned].spot]);
+	}
 	for (index = 0; index < count; index++)
 	{
 		short spot = plan->pods[index].spot;

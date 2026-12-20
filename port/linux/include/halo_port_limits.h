@@ -222,8 +222,9 @@ oldest no person sees first (garbage_bodies.c); its game state differs from an
 older host's; 44: a Glassed gametype's last options byte is glassed_left_out,
 a flag for its vehicles and one for its Covenant; with the Covenant's clear
 every machine opens the AI's gate and puts each player on team 10 + slot, and
-the host places three squads of b30's Covenant at the drop (glassed_ai.c); an
-older machine keeps the gate shut and the slot teams; 45: a Glassed game's
+the host places squads of b30's Covenant at the drop (glassed_ai.c: three,
+four past 8 players, five past 12); an older machine keeps the gate shut
+and the slot teams; 45: a Glassed game's
 Royale state carries, after the map config's hash, each squad's beacon call
 spent and the calls being held: the caller, the beacon and the match tick it
 began (royale.c's royale_beacon_write); an older machine refuses the state;

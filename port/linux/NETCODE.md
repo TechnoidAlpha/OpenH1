@@ -466,9 +466,18 @@ network version was raised with it; a build from before it would keep the
 gate shut and the slot teams. A third flag leaves out its Marines (b30's
 own, at the crashed Pelican, which the host places beside the Covenant's
 squads while both flags are clear). A Glassed game's Royale network state
-carries, after the config's hash, a byte for the Marines' fight and 15 for
-the players they have turned on (zero while they are out), which every machine's game_team_is_enemy
-reads (glassed_ai.c), so the network version was raised again. No reserved
+carries three parts after the config's hash, each of which raised the
+network version. First the Pelican beacons' calls (`royale_beacon_write` in
+royale.c): a byte for the squads' count, a bit for each squad whose one
+call is spent (in whole bytes), a byte for the count of the calls being
+held, then 6 bytes a call (the caller's slot, the beacon, and the match
+tick it began in 4, the low byte first). Then the Marines': a byte for
+their fight and 15 for the players they have turned on (zero while they are
+out), which every machine's game_team_is_enemy reads. Then the two Hunters'
+22 bytes: a byte for both being dead, one for the killer's slot plus 1 (0
+for none), 4 for their prize, then for each Hunter 4 for its unit and 4 for
+the match tick it died (`glassed_ai_write_network_state` in glassed_ai.c has
+both). No reserved
 byte is left, and five bits of this one: an option after them changes what
 is sent. Its mode's own value
 (`_game_mode_glassed`) is new on the wire too: a client learns the mode

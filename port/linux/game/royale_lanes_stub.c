@@ -84,6 +84,8 @@ ROYALE_WEAK boolean royale_insertion_ride_spot(long player_index, real *x, real 
 	return FALSE;
 }
 
+ROYALE_WEAK boolean royale_insertion_may_jump(long player_index) { (void)player_index; return FALSE; }
+
 ROYALE_WEAK long royale_gulag_opponent(long player_index) { (void)player_index; return NONE; }
 
 ROYALE_WEAK void royale_loot_postspawn(long player_index) { (void)player_index; }
