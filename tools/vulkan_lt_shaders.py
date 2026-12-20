@@ -39,10 +39,12 @@ PT_FOLDER = ROOT / "port/linux/vulkan/pt"
 # (the build's output, which the tree no longer keeps: a copy left beside the GLSL would be the one
 # xgpu_vulkan_lt.c's quoted include finds first)
 STALE = FOLDER / "xgpu_vulkan_lt_shaders.inc"
+STALE_GRAPH = FOLDER / "xgpu_vulkan_lt_graph.inc"
 DEFAULT_OUTPUT = ROOT / "build/lt/xgpu_vulkan_lt_shaders.inc"
 # (the compiler: --glslang, else GLSLANG_VALIDATOR, else the build's pinned one (tools/vulkan_build.py's
 # GLSLANG_BINARY) when it is made, else the PATH's)
 sys.path.insert(0, str(ROOT))
+from tools import pt_reflect  # noqa: E402
 from tools.vulkan_build import GLSLANG_BINARY  # noqa: E402
 PINNED = ROOT / GLSLANG_BINARY
 GLSLANG = os.environ.get("GLSLANG_VALIDATOR") or (str(PINNED) if PINNED.is_file() else "glslangValidator")
@@ -213,7 +215,8 @@ def spirv(source: Path, defines=(), glslang=None, validate=True) -> bytes:
         return output.read_bytes()
 
 
-def text(glslang=None, validate=True) -> str:
+def build_outputs(glslang=None, validate=True) -> tuple[str, str, int]:
+    """Compile all kernels and reflect LT2 compute SPIR-V into (shaders_inc, graph_inc, hazard_count)."""
     lines = [
         "/*",
         "XGPU_VULKAN_LT_SHADERS.INC",
@@ -250,7 +253,19 @@ def text(glslang=None, validate=True) -> str:
         lines.append(f'\t{{ "{kernel_name(source, defines)}", {name}, {radv}, sizeof({name}) / sizeof(uint32_t), '
                      f'sizeof({radv}) / sizeof(uint32_t) }},')
     lines += ["\t{ NULL, NULL, NULL, 0, 0 }", "};", ""]
-    return "\n".join(lines)
+
+    # Reflect the already-compiled LT2 compute SPIR-V into xgpu_vulkan_lt_graph.inc (zero extra build rules).
+    lt2_compiled = {
+        kernel_name(source, defines): plain_by_name[name]
+        for name, source, defines in LT2_KERNELS
+        if source.endswith(".comp")
+    }
+    graph_inc, entries, _ = pt_reflect.generate_lt_graph_inc(lt2_compiled)
+    return "\n".join(lines), graph_inc, len(entries)
+
+
+def text(glslang=None, validate=True) -> str:
+    return build_outputs(glslang, validate)[0]
 
 
 def depfile_text(output: str) -> str:
@@ -269,8 +284,10 @@ def depfile_text(output: str) -> str:
             pt_deps.append(pt_slots)
         pt_deps.append(PT_FOLDER)
     # (the output as the build named it; the sources relative to where it runs, the checkout)
-    return f"{escaped(output)}: " + " ".join(escaped(os.path.relpath(path)) for path in [*sources, FOLDER, *pt_deps, Path(__file__)]) + \
-        "\n"
+    reflect_script = Path(__file__).with_name("pt_reflect.py")
+    return f"{escaped(output)}: " + " ".join(
+        escaped(os.path.relpath(path)) for path in [*sources, FOLDER, *pt_deps, Path(__file__), reflect_script]
+    ) + "\n"
 
 
 def main() -> int:
@@ -297,11 +314,12 @@ def main() -> int:
               "pinned one (tools/vulkan_build.py; it needs to be online once, and git, CMake and a C++ compiler "
               "outside Windows): run configure.py again", file=sys.stderr)
         return 1
-    if STALE.exists():
-        print(f"tools/vulkan_lt_shaders.py: {STALE.relative_to(ROOT)} is made by the build now and not kept in the "
-              "tree (xgpu_vulkan_lt.c would include it instead of the build's): delete it (git rm, when a merge "
-              "brought it back)", file=sys.stderr)
-        return 1
+    for stale in (STALE, STALE_GRAPH):
+        if stale.exists():
+            print(f"tools/vulkan_lt_shaders.py: {stale.relative_to(ROOT)} is made by the build now and not kept in the "
+                  "tree (xgpu_vulkan_lt*.c would include it instead of the build's): delete it (git rm, when a merge "
+                  "brought it back)", file=sys.stderr)
+            return 1
     glslang = args.glslang or GLSLANG
     if not shutil.which(glslang):
         print(f"tools/vulkan_lt_shaders.py: {glslang} not found", file=sys.stderr)
@@ -326,19 +344,22 @@ def main() -> int:
         print(f"{len(kernels)} kernels' SPIR-V in {args.spv}")
         return 0
     try:
-        made = text(glslang, validate=args.check)
+        made, graph_made, hazard_count = build_outputs(glslang, validate=args.check)
     except subprocess.CalledProcessError:
         return 1
     if args.check:
-        print(f"{len(KERNELS)} kernels and {len(LT2_KERNELS)} lt2 kernels compile ({len(LT2_RADV_KERNELS)} RADV variants)")
+        print(f"{len(KERNELS)} kernels and {len(LT2_KERNELS)} lt2 kernels compile "
+              f"({len(LT2_RADV_KERNELS)} RADV variants, {hazard_count} graph hazard entries)")
         return 0
     args.out.parent.mkdir(parents=True, exist_ok=True)
+    graph_out = args.out.with_name("xgpu_vulkan_lt_graph.inc")
     # (written only when it changed: with the rule's restat, an edit that leaves the SPIR-V the same rebuilds
     # nothing that includes it)
-    if not args.out.exists() or args.out.read_text() != made:
-        partial = args.out.with_name(args.out.name + ".tmp")
-        partial.write_text(made)
-        partial.replace(args.out)
+    for target, content in ((args.out, made), (graph_out, graph_made)):
+        if not target.exists() or target.read_text() != content:
+            partial = target.with_name(target.name + ".tmp")
+            partial.write_text(content)
+            partial.replace(target)
     if args.depfile:
         args.depfile.write_text(depfile_text(str(args.out)))
     return 0

@@ -777,8 +777,6 @@ struct vk_state
 	double gpl_fast_link_seconds;
 	int gpl_last_fast_linked;
 	double gpl_last_fast_link_ms;
-	/* (display.temporal_aa "fsr": the device has what AMD FSR's passes need) */
-	int fsr_features;
 	uint64_t pipeline_count;
 	/* the pipelines made (their compilation finished), and their count
 	when the cache was last written */

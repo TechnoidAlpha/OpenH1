@@ -3563,8 +3563,8 @@ static void stream_initialize(void *context, struct xgpu_stream_capabilities *ca
 #ifndef __ANDROID__
 	capabilities->soft_effects = 1;
 #endif
-	/* (display.temporal_aa "fsr": xgpu_vulkan_fsr.c) */
-	capabilities->temporal_upscale = (uint8_t)stream.capabilities.temporal_fsr;
+	/* (display.temporal_aa "fsr": AMD FSR 4, xgpu_vulkan_fsr4.c) */
+	capabilities->temporal_upscale = (uint8_t)(stream.capabilities.temporal_fsr != 0);
 	/* (display.temporal_aa "dlss": xgpu_vulkan_dlss.c; its bit 2
 	display.frame_generation "dlss", xgpu_vulkan_framegen.h: a game that
 	knows only the first takes either as DLSS) */

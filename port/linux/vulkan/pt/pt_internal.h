@@ -24,6 +24,8 @@ Wavefront Path Tracing / DLSS-RR & async orchestration modules:
 #include <stdint.h>
 #include <time.h>
 
+struct lt2_graph_hazard;
+
 /* Lane D & Primary helpers shared across LT2 / Wavefront PT / DLSS-RR modules. */
 extern int xgpu_vulkan_lt2_primary_mode(void);
 extern void xgpu_vulkan_lt2_lights_draw_deferred(struct xgpu_vulkan_lt2_frame *frame);
@@ -142,6 +144,9 @@ struct lt2_state
 		change to another was given: xgpu_vulkan_lt2_kernels_stamp) */
 		VkShaderModule drawn;
 		unsigned stamp;
+		/* Wave 62A: cached pointer into generated lt2_graph_hazards[] table. */
+		const struct lt2_graph_hazard *hazard;
+		int hazard_resolved;
 	} kernels[LT2_KERNELS_MOST];
 	/* the stamps given so far (xgpu_vulkan_lt2_kernels_stamp) */
 	unsigned stamps;
@@ -211,6 +216,24 @@ struct lt2_state
 	uint64_t section_serial;
 	VkPipelineStageFlags pending_src_stages;
 	VkAccessFlags pending_src_access;
+	/* Wave 62A: SPIR-V-derived exact barrier hazard tracking for the open lt2_section. */
+	uint64_t dirty_img_w[2];
+	uint64_t dirty_img_r[2];
+	uint32_t dirty_buf_w;
+	uint32_t dirty_buf_r;
+	uint32_t dirty_indirect_buf_w;
+	VkPipelineStageFlags pending_indirect_stages;
+	VkAccessFlags pending_indirect_access;
+	int dirty_unknown;
+	struct xgpu_vulkan_image *dirty_img_ptr[LT2_IMAGES];
+	struct xgpu_vulkan_buffer *dirty_buf_ptr[LT2_BUFFERS];
+	int derived_barriers_on;
+	int log_barriers_on;
+	int logged_barriers_once;
+	uint32_t frame_barriers_checked;
+	uint32_t frame_barriers_emitted;
+	uint32_t frame_barriers_elided_derived;
+	uint32_t frame_barriers_elided_explicit;
 	VkDescriptorSet bound_set0, bound_set1;
 	uint32_t bound_dynamic;
 	int bound_valid;
@@ -413,6 +436,7 @@ VkDescriptorSet lt2_core_set_ex(struct xgpu_vulkan_lt2_frame *frame, struct lt2_
 VkDescriptorSet lt2_core_set(struct xgpu_vulkan_lt2_frame *frame);
 VkCommandBuffer lt2_core_section(struct xgpu_vulkan_lt2_frame *frame,
 	VkPipelineStageFlags dst_stages, VkAccessFlags dst_access, uint32_t flags);
+void lt2_core_hazard_mark_all_dirty(void);
 int lt2_core_ensure_uniforms(struct xgpu_vulkan_lt2_frame *frame);
 int lt2_core_fill(struct xgpu_vulkan_lt2_frame *frame, int buffer_slot, uint32_t offset, uint32_t size,
 	uint32_t value, const char *timer);

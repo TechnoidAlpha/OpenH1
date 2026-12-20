@@ -856,6 +856,7 @@ int pt_ser_dispatch_bounce(struct xgpu_vulkan_lt2_frame *frame, int counts_slot,
 		lt2_state.bound_valid = 0;
 		lt2_state.pending_src_stages |= VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR;
 		lt2_state.pending_src_access |= VK_ACCESS_SHADER_WRITE_BIT;
+		lt2_core_hazard_mark_all_dirty();
 		return 1;
 	}
 	copy.srcOffset = (VkDeviceSize)count_word * 4u;
@@ -883,6 +884,7 @@ int pt_ser_dispatch_bounce(struct xgpu_vulkan_lt2_frame *frame, int counts_slot,
 	lt2_state.bound_valid = 0;
 	lt2_state.pending_src_stages |= VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
 	lt2_state.pending_src_access |= VK_ACCESS_SHADER_WRITE_BIT;
+	lt2_core_hazard_mark_all_dirty();
 	return 1;
 #else
 	(void)frame;
@@ -1011,6 +1013,7 @@ int xgpu_vulkan_lt2_ser_water_dispatch(struct xgpu_vulkan_lt2_frame *frame,
 		lt2_state.bound_valid = 0;
 		lt2_state.pending_src_stages |= VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR;
 		lt2_state.pending_src_access |= VK_ACCESS_SHADER_WRITE_BIT;
+		lt2_core_hazard_mark_all_dirty();
 	}
 	pt_ser_reflect_restore_buffers(frame, &saved);
 	return dispatched > 0u;
@@ -1135,6 +1138,7 @@ int xgpu_vulkan_lt2_ser_glass_dispatch(struct xgpu_vulkan_lt2_frame *frame,
 		lt2_state.bound_valid = 0;
 		lt2_state.pending_src_stages |= VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR;
 		lt2_state.pending_src_access |= VK_ACCESS_SHADER_WRITE_BIT;
+		lt2_core_hazard_mark_all_dirty();
 	}
 	pt_ser_reflect_restore_buffers(frame, &saved);
 	return dispatched > 0u;

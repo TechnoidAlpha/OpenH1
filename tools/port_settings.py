@@ -1858,33 +1858,29 @@ PAGES = {
              "The performance overlay, the benchmark, and timings and logs of where each frame's time goes, for "
              "finding what slows the game down.", None),
             # (display.temporal_aa: shown where the renderer has a technique,
-            # Vulkan's AMD FSR, and NVIDIA DLSS where its module and an NVIDIA
+            # Vulkan's AMD FSR 4, NVIDIA DLSS 4.5 where its module and an NVIDIA
             # GPU are, and Metal's MetalFX (a row of its own each in the same
             # place: SETTINGS_ROW_WHEN). Advanced Graphics, beside Render
             # Resolution, has no room)
             (SECTION, "UPSCALING"),
-            ("UPSCALER", "display.temporal_aa", [("OFF", "off"), ("FSR 3.1", "fsr")],
-             "AMD FSR 3.1 builds each frame from the frames before it: smooth edges, and a sharp picture at a Render "
-             "Resolution below 100% for more frames. While it is on, it replaces Anti-Aliasing.", "desktop android"),
             ("UPSCALER", "display.temporal_aa", [("OFF", "off"), ("FSR 4", "fsr")],
              "AMD FSR 4 builds each frame from the frames before it: smooth edges, and a sharp picture at a Render "
-             "Resolution below 100% for more frames. While it is on, it replaces Anti-Aliasing.", "desktop",
-             "temporal_aa_fsr4"),
-            ("UPSCALER", "display.temporal_aa", [("OFF", "off"), ("FSR 3.1", "fsr"), ("DLSS 4.5", "dlss")],
-             "AMD FSR 3.1 and NVIDIA DLSS 4.5 build each frame from the frames before it: smooth edges, and a sharp "
-             "picture at a Render Resolution below 100% for more frames (DLSS at 100% is DLAA). While one is on, it "
-             "replaces Anti-Aliasing.", "desktop", "temporal_aa_dlss"),
+             "Resolution below 100% for more frames. While it is on, it replaces Anti-Aliasing.", "desktop"),
+            ("UPSCALER", "display.temporal_aa", [("OFF", "off"), ("DLSS 4.5", "dlss")],
+             "NVIDIA DLSS 4.5 builds each frame from the frames before it: smooth edges, and a sharp picture at a "
+             "Render Resolution below 100% for more frames (DLSS at 100% is DLAA). While it is on, it replaces "
+             "Anti-Aliasing.", "desktop", "temporal_aa_dlss"),
             ("UPSCALER", "display.temporal_aa", [("OFF", "off"), ("APPLE METALFX", "metalfx")],
              "Apple MetalFX builds each frame from the frames before it: smooth edges, and a sharp picture at a "
              "Render Resolution below 100% for more frames. While it is on, it replaces Anti-Aliasing.", "desktop",
              "temporal_aa_metalfx"),
-            # (display.temporal_aa_sharpness: FSR's RCAS, after FSR's and
+            # (display.temporal_aa_sharpness: FSR 4's RCAS, after FSR 4's and
             # MetalFX's upscale; where either is, as the Upscaler rows:
             # SETTINGS_ROW_WHEN; DLSS sharpens its own)
             ("SHARPNESS", "display.temporal_aa_sharpness", UPSCALER_SHARPNESS,
-             "How much AMD FSR or Apple MetalFX sharpens its picture, which offsets the softness of a Render "
+             "How much AMD FSR 4 or Apple MetalFX sharpens its picture, which offsets the softness of a Render "
              "Resolution below 100%. Higher is crisper; too high outlines edges. Off adds no sharpening.",
-             "desktop android"),
+             "desktop"),
             # (display.frame_generation: where NVIDIA DLSS Frame Generation can
             # run, an RTX 40 or later with the DLSS add-on: SETTINGS_ROW_WHEN,
             # settings_condition_term's frame_generation_dlss)
@@ -3280,7 +3276,7 @@ def _settings_platform(rows: list, start: int):
 # the rows in the place of the row before them, each platform having one of
 # them at most, or the model's conditions showing one (SETTINGS_ROW_WHEN):
 # Window Size in Resolution's, Android's anti-aliasing in the desktop's
-SETTINGS_SAME_PLACE = {"window_size", "about_copy", "left_stick_dead_zone_tested", "right_stick_dead_zone_tested", "stick_test_tested", "render_resolution_metalfx", "render_resolution_dlss", "anti_aliasing_msaa", "anti_aliasing_android", "temporal_aa_fsr4", "temporal_aa_dlss", "temporal_aa_metalfx",
+SETTINGS_SAME_PLACE = {"window_size", "about_copy", "left_stick_dead_zone_tested", "right_stick_dead_zone_tested", "stick_test_tested", "render_resolution_metalfx", "render_resolution_dlss", "anti_aliasing_msaa", "anti_aliasing_android", "temporal_aa_dlss", "temporal_aa_metalfx",
 "touch_gyro_sensitivity",
                        "touch_gyro_vertical_sensitivity", "touch_gyro_smoothing"}
 # the rows hidden while VR Setup's row is shown (the game in the headset),
@@ -3356,9 +3352,9 @@ SETTINGS_ROW_WHEN = {
     # those the mode does not use dimmed: GOAT_ROW_ENABLED)
     "resolution": "!mode=windowed goat_menus", "window_size": "mode=windowed goat_menus",
     # (Render Resolution's AUTO where Metal has MetalFX: settings_condition_term's temporal_metalfx)
-    # (... and AUTO with standard upscaling modes where Vulkan has FSR or DLSS: temporal_upscale)
-    "render_resolution": "!temporal_metalfx+!temporal_upscale", "render_resolution_metalfx": "temporal_metalfx",
-    "render_resolution_dlss": "temporal_upscale+!temporal_metalfx",
+    # (... and AUTO with standard upscaling modes where Vulkan has FSR 4 or DLSS: temporal_upscale / temporal_dlss)
+    "render_resolution": "!temporal_metalfx+!temporal_upscale+!temporal_dlss", "render_resolution_metalfx": "temporal_metalfx",
+    "render_resolution_dlss": "temporal_upscale+!temporal_metalfx temporal_dlss+!temporal_metalfx",
     "refresh_rate": "mode=fullscreen+refresh_rates goat_menus+refresh_rates",
     "hud_button_style": "high_res_hud=true",
     # (with vsync on the display paces the frames)
@@ -3380,13 +3376,12 @@ SETTINGS_ROW_WHEN = {
     # (display.soft_particles: where the renderer draws it, Vulkan's;
     # settings_condition_term's soft_effects)
     "soft_particles": "soft_effects+!vr",
-    # (display.temporal_aa: where the renderer upscales, Vulkan's AMD FSR 3.1
-    # or FSR 4 when AMD's DLLs and an eligible GPU are present; with NVIDIA
-    # DLSS 4.5 too where the renderer has it, its own row:
-    # settings_condition_term's temporal_upscale, temporal_fsr4 and
-    # temporal_dlss; Metal's MetalFX, temporal_metalfx; not in the headset)
-    "temporal_aa": "temporal_upscale+!temporal_fsr4+!temporal_dlss+!vr",
-    "temporal_aa_fsr4": "temporal_fsr4+!temporal_dlss+!vr",
+    # (display.temporal_aa: where the renderer upscales, Vulkan's AMD FSR 4
+    # when AMD's DLLs and an eligible AMD GPU are present, or NVIDIA DLSS 4.5
+    # where its module and an NVIDIA GPU are present: settings_condition_term's
+    # temporal_upscale and temporal_dlss; Metal's MetalFX, temporal_metalfx;
+    # not in the headset)
+    "temporal_aa": "temporal_upscale+!temporal_dlss+!vr",
     "temporal_aa_dlss": "temporal_dlss+!vr",
     "temporal_aa_metalfx": "temporal_metalfx+!vr",
     # (display.anti_aliasing's best choice marked: a computer's SMAA, the
@@ -10403,7 +10398,6 @@ GOAT_TABS = [
     ("GRAPHICS", [("QUALITY", [("video_settings", "graphics", "GRAPHICS PRESET"),
                                ("video_settings", "ray_traced_lighting"),
                                ("video_settings/frame_rate", "temporal_aa"),
-                               ("video_settings/frame_rate", "temporal_aa_fsr4"),
                                ("video_settings/frame_rate", "temporal_aa_dlss"),
                                ("video_settings/frame_rate", "temporal_aa_metalfx"),
                                ("video_settings/advanced", "render_resolution"),

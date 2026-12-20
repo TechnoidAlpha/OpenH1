@@ -47,6 +47,8 @@ MODULE LAYOUT (3 translation units sharing pt/pt_internal.h):
 #include <unistd.h>
 
 #include "lt/lt2_blue_noise.inc"
+#define LT2_GRAPH_DEFINE_TABLE 1
+#include "lt/xgpu_vulkan_lt_graph.inc"
 
 _Static_assert(sizeof(struct xgpu_world_ao_pass) == 15 * 16, "the world AO pass as lt2_common.glsl's rows");
 _Static_assert(sizeof(struct xgpu_vulkan_lt2_common) == (15 + 6 + LT2_LANES + 4) * 16, "the uniforms as lt2_common.glsl's");
@@ -67,6 +69,302 @@ const struct pt_camera_continuity *pt_camera_continuity_current(void)
 
 static void lt2_cache_forget(void);
 static void lt2_section_close(void);
+
+static int lt2_ctz64(uint64_t v)
+{
+#if defined(__GNUC__) || defined(__clang__)
+	return __builtin_ctzll(v);
+#else
+	int n = 0;
+
+	while ((v & 1ull) == 0ull)
+	{
+		v >>= 1u;
+		n++;
+	}
+	return n;
+#endif
+}
+
+static int lt2_ctz32(uint32_t v)
+{
+#if defined(__GNUC__) || defined(__clang__)
+	return __builtin_ctz(v);
+#else
+	int n = 0;
+
+	while ((v & 1u) == 0u)
+	{
+		v >>= 1u;
+		n++;
+	}
+	return n;
+#endif
+}
+
+static void lt2_derived_barriers_refresh(void)
+{
+	static unsigned seen;
+
+	if (xgpu_vulkan_lt2_settings_fresh(&seen))
+	{
+		const char *env = getenv("HALO_PT_DERIVED_BARRIERS");
+		const char *log_env = getenv("HALO_VK_LOG_BARRIERS");
+
+		lt2_state.derived_barriers_on = !env || atoi(env) != 0;
+		lt2_state.log_barriers_on = log_env && atoi(log_env) != 0;
+		lt2_state.logged_barriers_once = 0;
+	}
+}
+
+static const struct lt2_graph_hazard *lt2_graph_hazard_bsearch(const char *key)
+{
+	size_t lo = 0u, hi = (size_t)LT2_GRAPH_HAZARD_COUNT;
+
+	while (lo < hi)
+	{
+		size_t mid = lo + (hi - lo) / 2u;
+		int cmp = strcmp(lt2_graph_hazards[mid].kernel, key);
+
+		if (cmp == 0)
+			return &lt2_graph_hazards[mid];
+		if (cmp < 0)
+			lo = mid + 1u;
+		else
+			hi = mid;
+	}
+	return NULL;
+}
+
+static const struct lt2_graph_hazard *lt2_graph_hazard_lookup(const char *kernel)
+{
+	const struct lt2_graph_hazard *exact;
+	const char *at;
+
+	if (!kernel || !kernel[0])
+		return NULL;
+	exact = lt2_graph_hazard_bsearch(kernel);
+	if (exact)
+		return exact;
+	at = strchr(kernel, '@');
+	if (at)
+	{
+		char base[128];
+		size_t len = (size_t)(at - kernel);
+
+		if (len >= sizeof(base))
+			len = sizeof(base) - 1u;
+		memcpy(base, kernel, len);
+		base[len] = '\0';
+		return lt2_graph_hazard_bsearch(base);
+	}
+	return NULL;
+}
+
+static const struct lt2_graph_hazard *lt2_kernel_hazard(int k)
+{
+	if (k < 0 || k >= LT2_KERNELS_MOST || !lt2_state.kernels[k].source)
+		return NULL;
+	if (!lt2_state.kernels[k].hazard_resolved)
+	{
+		lt2_state.kernels[k].hazard = lt2_graph_hazard_lookup(lt2_state.kernels[k].source);
+		lt2_state.kernels[k].hazard_resolved = 1;
+	}
+	return lt2_state.kernels[k].hazard;
+}
+
+static void lt2_hazard_reset_all(void)
+{
+	lt2_state.dirty_img_w[0] = 0ull;
+	lt2_state.dirty_img_w[1] = 0ull;
+	lt2_state.dirty_img_r[0] = 0ull;
+	lt2_state.dirty_img_r[1] = 0ull;
+	lt2_state.dirty_buf_w = 0u;
+	lt2_state.dirty_buf_r = 0u;
+	lt2_state.dirty_indirect_buf_w = 0u;
+	lt2_state.pending_indirect_stages = 0;
+	lt2_state.pending_indirect_access = 0;
+	lt2_state.dirty_unknown = 0;
+}
+
+static void lt2_hazard_reset_compute(int cleared_indirect)
+{
+	lt2_state.dirty_img_w[0] = 0ull;
+	lt2_state.dirty_img_w[1] = 0ull;
+	lt2_state.dirty_img_r[0] = 0ull;
+	lt2_state.dirty_img_r[1] = 0ull;
+	lt2_state.dirty_buf_w = 0u;
+	lt2_state.dirty_buf_r = 0u;
+	lt2_state.dirty_unknown = 0;
+	if (cleared_indirect)
+	{
+		lt2_state.dirty_indirect_buf_w = 0u;
+		lt2_state.pending_indirect_stages = 0;
+		lt2_state.pending_indirect_access = 0;
+	}
+}
+
+void lt2_core_hazard_mark_all_dirty(void)
+{
+	lt2_state.dirty_unknown = 1;
+	lt2_state.dirty_indirect_buf_w = ~0u;
+	lt2_state.pending_indirect_stages |= lt2_state.pending_src_stages;
+	lt2_state.pending_indirect_access |= lt2_state.pending_src_access;
+}
+
+static int lt2_hazard_img_ptr_matches(const struct lt2_internal *internal, uint64_t dirty_lo, uint64_t dirty_hi,
+	uint64_t acc_lo, uint64_t acc_hi)
+{
+	int word;
+	uint64_t dirty_words[2];
+	uint64_t acc_words[2];
+
+	dirty_words[0] = dirty_lo;
+	dirty_words[1] = dirty_hi;
+	acc_words[0] = acc_lo;
+	acc_words[1] = acc_hi;
+	for (word = 0; word < 2; word++)
+	{
+		uint64_t dm = dirty_words[word];
+
+		while (dm)
+		{
+			int bit = lt2_ctz64(dm);
+			int s = (word << 6) + bit;
+			const struct xgpu_vulkan_image *dp;
+
+			dm &= dm - 1ull;
+			if (s >= LT2_IMAGES)
+				break;
+			dp = lt2_state.dirty_img_ptr[s];
+			if (!dp)
+				continue;
+			{
+				int aw;
+
+				for (aw = 0; aw < 2; aw++)
+				{
+					uint64_t am = acc_words[aw];
+
+					while (am)
+					{
+						int abit = lt2_ctz64(am);
+						int t = (aw << 6) + abit;
+
+						am &= am - 1ull;
+						if (t >= LT2_IMAGES)
+							break;
+						if (internal->images[t] == dp)
+							return 1;
+					}
+				}
+			}
+		}
+	}
+	return 0;
+}
+
+static int lt2_hazard_buf_ptr_matches(const struct lt2_internal *internal, uint32_t dirty_mask, uint32_t acc_mask)
+{
+	uint32_t dm = dirty_mask;
+
+	while (dm)
+	{
+		int s = lt2_ctz32(dm);
+		const struct xgpu_vulkan_buffer *dp;
+
+		dm &= dm - 1u;
+		if (s >= LT2_BUFFERS)
+			break;
+		dp = lt2_state.dirty_buf_ptr[s];
+		if (!dp)
+			continue;
+		{
+			uint32_t am = acc_mask;
+
+			while (am)
+			{
+				int t = lt2_ctz32(am);
+
+				am &= am - 1u;
+				if (t >= LT2_BUFFERS)
+					break;
+				if (internal->buffers[t] == dp)
+					return 1;
+			}
+		}
+	}
+	return 0;
+}
+
+static int lt2_hazard_single_buf_ptr_dirty(const struct xgpu_vulkan_buffer *buf)
+{
+	uint32_t dm = lt2_state.dirty_buf_w | lt2_state.dirty_buf_r;
+
+	if (!buf)
+		return 0;
+	while (dm)
+	{
+		int s = lt2_ctz32(dm);
+
+		dm &= dm - 1u;
+		if (s >= LT2_BUFFERS)
+			break;
+		if (lt2_state.dirty_buf_ptr[s] == buf)
+			return 1;
+	}
+	return 0;
+}
+
+static void lt2_hazard_record_ptrs(const struct lt2_internal *internal, uint64_t img_lo, uint64_t img_hi, uint32_t buf_mask)
+{
+	uint64_t prev_img[2];
+	uint64_t cur_img[2];
+	uint32_t prev_buf = lt2_state.dirty_buf_w | lt2_state.dirty_buf_r;
+	int word;
+
+	prev_img[0] = lt2_state.dirty_img_w[0] | lt2_state.dirty_img_r[0];
+	prev_img[1] = lt2_state.dirty_img_w[1] | lt2_state.dirty_img_r[1];
+	cur_img[0] = img_lo;
+	cur_img[1] = img_hi;
+	for (word = 0; word < 2; word++)
+	{
+		uint64_t m = cur_img[word];
+
+		if (m == ~0ull)
+			continue;
+		while (m)
+		{
+			int bit = lt2_ctz64(m);
+			int s = (word << 6) + bit;
+
+			m &= m - 1ull;
+			if (s >= LT2_IMAGES)
+				break;
+			if ((prev_img[word] & (1ull << (unsigned)bit)) != 0ull &&
+				lt2_state.dirty_img_ptr[s] && lt2_state.dirty_img_ptr[s] != internal->images[s])
+				lt2_state.dirty_unknown = 1;
+			lt2_state.dirty_img_ptr[s] = internal->images[s];
+		}
+	}
+	if (buf_mask != ~0u)
+	{
+		uint32_t bm = buf_mask;
+
+		while (bm)
+		{
+			int s = lt2_ctz32(bm);
+
+			bm &= bm - 1u;
+			if (s >= LT2_BUFFERS)
+				break;
+			if ((prev_buf & (1u << (unsigned)s)) != 0u &&
+				lt2_state.dirty_buf_ptr[s] && lt2_state.dirty_buf_ptr[s] != internal->buffers[s])
+				lt2_state.dirty_unknown = 1;
+			lt2_state.dirty_buf_ptr[s] = internal->buffers[s];
+		}
+	}
+}
 
 int xgpu_vulkan_lt2_settings_fresh(unsigned *seen)
 {
@@ -2420,6 +2718,7 @@ static void lt2_section_close(void)
 	lt2_state.named_count = 0;
 	lt2_state.pending_src_stages = 0;
 	lt2_state.pending_src_access = 0;
+	lt2_hazard_reset_all();
 	lt2_state.bound_valid = 0;
 	lt2_state.bound_set0 = VK_NULL_HANDLE;
 	lt2_state.bound_set1 = VK_NULL_HANDLE;
@@ -2459,20 +2758,29 @@ VkCommandBuffer lt2_core_section(struct xgpu_vulkan_lt2_frame *frame,
 			all = 0;
 	if (all)
 	{
-		if (!(flags & LT2_DISPATCH_NO_BARRIER) && lt2_state.pending_src_stages != 0)
+		VkPipelineStageFlags src_stages = lt2_state.pending_src_stages;
+		VkAccessFlags src_access = lt2_state.pending_src_access;
+
+		if (dst_stages & VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT)
+		{
+			src_stages |= lt2_state.pending_indirect_stages;
+			src_access |= lt2_state.pending_indirect_access;
+		}
+		if (!(flags & LT2_DISPATCH_NO_BARRIER) && src_stages != 0)
 		{
 			VkMemoryBarrier barrier;
 
 			memset(&barrier, 0, sizeof(barrier));
 			barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-			barrier.srcAccessMask = lt2_state.pending_src_access;
+			barrier.srcAccessMask = src_access;
 			barrier.dstAccessMask = dst_access;
-			lt2_state.vkCmdPipelineBarrier(lt2_state.section, lt2_state.pending_src_stages, dst_stages,
+			lt2_state.vkCmdPipelineBarrier(lt2_state.section, src_stages, dst_stages,
 				0, 1, &barrier, 0, NULL, 0, NULL);
 			if (dst_stages & VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)
 			{
 				lt2_state.pending_src_stages = 0;
 				lt2_state.pending_src_access = 0;
+				lt2_hazard_reset_compute((dst_stages & VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT) != 0);
 			}
 			else
 			{
@@ -2499,6 +2807,7 @@ VkCommandBuffer lt2_core_section(struct xgpu_vulkan_lt2_frame *frame,
 	lt2_state.open = 1;
 	lt2_state.pending_src_stages = 0;
 	lt2_state.pending_src_access = 0;
+	lt2_hazard_reset_all();
 	lt2_state.bound_valid = 0;
 	lt2_state.bound_set0 = VK_NULL_HANDLE;
 	lt2_state.bound_set1 = VK_NULL_HANDLE;
@@ -2548,6 +2857,13 @@ static int lt2_dispatch_any(struct xgpu_vulkan_lt2_frame *frame, const char *ker
 {
 	struct lt2_internal *internal = frame->internal;
 	int k = lt2_core_kernel_index(kernel, 1), w, dispatched = 0;
+	const struct lt2_graph_hazard *hz;
+	uint64_t img_r[2] = { 0ull, 0ull };
+	uint64_t img_w[2] = { 0ull, 0ull };
+	uint32_t buf_r = 0u, buf_w = 0u;
+	uint8_t dyn_flags = 0u;
+	int unknown_kernel = 0;
+	uint32_t dispatch_flags = flags;
 	VkDescriptorSet sets[2];
 	VkCommandBuffer commands;
 	VkPipelineStageFlags dst_stages;
@@ -2556,6 +2872,7 @@ static int lt2_dispatch_any(struct xgpu_vulkan_lt2_frame *frame, const char *ker
 
 	if (k < 0 || !internal || own_bytes > LT2_OWN_BYTES)
 		return 0;
+	lt2_derived_barriers_refresh();
 	/* Re-upload frame->common into the current submission's transient ring whenever
 	 * a submission boundary (e.g. DLSS-RR or an upload flush) happened since the last
 	 * upload so post-RR dispatches never read a stale ring offset. */
@@ -2565,18 +2882,55 @@ static int lt2_dispatch_any(struct xgpu_vulkan_lt2_frame *frame, const char *ker
 	the stand-in, lost; said once a slot, as an AMD GPU's black world was
 	not: its images made without storage, xgpu_vulkan.h's
 	XGPU_VULKAN_USAGE_COMPUTE) */
+	hz = lt2_kernel_hazard(k);
+	if (hz)
+	{
+		img_r[0] = hz->img_r[0];
+		img_r[1] = hz->img_r[1];
+		img_w[0] = hz->img_w[0];
+		img_w[1] = hz->img_w[1];
+		buf_r = hz->buf_r;
+		buf_w = hz->buf_w;
+		dyn_flags = hz->dynamic_slots;
+	}
+	else
+		unknown_kernel = 1;
 	for (w = 0; written && w < written_count; w++)
 	{
 		int slot = written[w];
 
-		if (slot >= 0 && slot < LT2_IMAGES && internal->images[slot] &&
-			!xgpu_vulkan_image_storage(internal->images[slot]) &&
-			!(lt2_state.said_unwritable[slot / 32] & (1u << (slot % 32))))
+		if (slot >= 0 && slot < LT2_IMAGES)
 		{
-			lt2_state.said_unwritable[slot / 32] |= 1u << (slot % 32);
-			host_logf(HOST_LOG_WARN, "vulkan: lt2: %s writes slot %d, whose image is no storage image: its writes lost",
-				kernel, slot);
+			img_w[slot >> 6] |= 1ull << (unsigned)(slot & 63);
+			if (internal->images[slot] &&
+				!xgpu_vulkan_image_storage(internal->images[slot]) &&
+				!(lt2_state.said_unwritable[slot / 32] & (1u << (slot % 32))))
+			{
+				lt2_state.said_unwritable[slot / 32] |= 1u << (slot % 32);
+				host_logf(HOST_LOG_WARN, "vulkan: lt2: %s writes slot %d, whose image is no storage image: its writes lost",
+					kernel, slot);
+			}
 		}
+		else if (slot >= 256 && (slot - 256) < LT2_BUFFERS)
+			buf_w |= 1u << (unsigned)(slot - 256);
+	}
+	if (!groups && buffer_slot >= 0 && buffer_slot < LT2_BUFFERS)
+		buf_r |= 1u << (unsigned)buffer_slot;
+	if (dyn_flags != 0u)
+	{
+		if (dyn_flags & LT2_GRAPH_DYN_IMG_R)
+			img_r[0] = img_r[1] = ~0ull;
+		if (dyn_flags & LT2_GRAPH_DYN_IMG_W)
+			img_w[0] = img_w[1] = ~0ull;
+		if (dyn_flags & LT2_GRAPH_DYN_BUF_R)
+			buf_r = ~0u;
+		if (dyn_flags & LT2_GRAPH_DYN_BUF_W)
+			buf_w = ~0u;
+	}
+	if (unknown_kernel)
+	{
+		img_r[0] = img_r[1] = img_w[0] = img_w[1] = ~0ull;
+		buf_r = buf_w = ~0u;
 	}
 	sets[0] = lt2_core_set(frame);
 	sets[1] = xgpu_vulkan_rt_hit_set();
@@ -2586,7 +2940,68 @@ static int lt2_dispatch_any(struct xgpu_vulkan_lt2_frame *frame, const char *ker
 		(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT);
 	dst_access = groups ? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT) :
 		(VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
-	commands = lt2_core_section(frame, dst_stages, dst_access, flags);
+	/* Wave 62A: Derived exact barrier check (RAW + WAW + WAR + dynamic + indirect + cross-slot alias). */
+	{
+		int section_open = lt2_state.open && lt2_state.section_serial == xgpu_vulkan_serial() &&
+			xgpu_vulkan_outside_current(lt2_state.section);
+		int has_pending = section_open && (lt2_state.pending_src_stages != 0 ||
+			(!groups && lt2_state.pending_indirect_stages != 0));
+		int derived_on = lt2_state.derived_barriers_on && lt2_state.reloads_seen == 0u;
+
+		if (has_pending)
+		{
+			uint64_t img_rw0 = img_r[0] | img_w[0];
+			uint64_t img_rw1 = img_r[1] | img_w[1];
+			uint32_t buf_rw = buf_r | buf_w;
+			int need_indirect = (!groups && buffer_slot >= 0 && buffer_slot < LT2_BUFFERS) &&
+				((lt2_state.dirty_indirect_buf_w & (1u << (unsigned)buffer_slot)) != 0u);
+			int hazard = unknown_kernel || dyn_flags != 0u || lt2_state.dirty_unknown || need_indirect ||
+				((lt2_state.dirty_img_w[0] & img_rw0) != 0ull) ||
+				((lt2_state.dirty_img_w[1] & img_rw1) != 0ull) ||
+				((lt2_state.dirty_img_r[0] & img_w[0]) != 0ull) ||
+				((lt2_state.dirty_img_r[1] & img_w[1]) != 0ull) ||
+				((lt2_state.dirty_buf_w & buf_rw) != 0u) ||
+				((lt2_state.dirty_buf_r & buf_w) != 0u);
+
+			if (!hazard)
+			{
+				if (lt2_hazard_img_ptr_matches(internal, lt2_state.dirty_img_w[0], lt2_state.dirty_img_w[1],
+						img_rw0, img_rw1) ||
+					lt2_hazard_img_ptr_matches(internal, lt2_state.dirty_img_r[0], lt2_state.dirty_img_r[1],
+						img_w[0], img_w[1]) ||
+					lt2_hazard_buf_ptr_matches(internal, lt2_state.dirty_buf_w, buf_rw) ||
+					lt2_hazard_buf_ptr_matches(internal, lt2_state.dirty_buf_r, buf_w))
+					hazard = 1;
+			}
+			lt2_state.frame_barriers_checked++;
+			if (flags & LT2_DISPATCH_NO_BARRIER)
+			{
+				dispatch_flags = LT2_DISPATCH_NO_BARRIER;
+				if (!hazard && derived_on)
+					lt2_state.frame_barriers_elided_derived++;
+				else
+					lt2_state.frame_barriers_elided_explicit++;
+			}
+			else if (derived_on && !hazard)
+			{
+				dispatch_flags = LT2_DISPATCH_NO_BARRIER;
+				lt2_state.frame_barriers_elided_derived++;
+				if (lt2_state.log_barriers_on && !lt2_state.logged_barriers_once)
+					host_logf(HOST_LOG_INFO, "vulkan: lt2: barrier ELIDED %s -> %s",
+						lt2_state.section_kernel ? lt2_state.section_kernel : "(start)", kernel);
+			}
+			else
+			{
+				dispatch_flags = 0u;
+				lt2_state.frame_barriers_emitted++;
+				if (lt2_state.log_barriers_on && !lt2_state.logged_barriers_once)
+					host_logf(HOST_LOG_INFO, "vulkan: lt2: barrier EMITTED %s -> %s (dyn=%u unk=%d ind=%d)",
+						lt2_state.section_kernel ? lt2_state.section_kernel : "(start)", kernel,
+						(unsigned)dyn_flags, unknown_kernel, need_indirect);
+			}
+		}
+	}
+	commands = lt2_core_section(frame, dst_stages, dst_access, dispatch_flags);
 	lt2_state.section_kernel = kernel;
 	/* (the effects' structure in the set: its slot read by this submission) */
 	xgpu_vulkan_lt2_effects_used(frame->effects);
@@ -2622,6 +3037,21 @@ static int lt2_dispatch_any(struct xgpu_vulkan_lt2_frame *frame, const char *ker
 	}
 	if (dispatched)
 	{
+		lt2_hazard_record_ptrs(internal, img_r[0] | img_w[0], img_r[1] | img_w[1], buf_r | buf_w);
+		lt2_state.dirty_img_w[0] |= img_w[0];
+		lt2_state.dirty_img_w[1] |= img_w[1];
+		lt2_state.dirty_img_r[0] |= img_r[0];
+		lt2_state.dirty_img_r[1] |= img_r[1];
+		lt2_state.dirty_buf_w |= buf_w;
+		lt2_state.dirty_buf_r |= buf_r;
+		if (buf_w != 0u || unknown_kernel || (dyn_flags & LT2_GRAPH_DYN_BUF_W))
+		{
+			lt2_state.dirty_indirect_buf_w |= (unknown_kernel || (dyn_flags & LT2_GRAPH_DYN_BUF_W)) ? ~0u : buf_w;
+			lt2_state.pending_indirect_stages |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+			lt2_state.pending_indirect_access |= VK_ACCESS_SHADER_WRITE_BIT;
+		}
+		if (unknown_kernel || (dyn_flags & (LT2_GRAPH_DYN_IMG_W | LT2_GRAPH_DYN_BUF_W)))
+			lt2_state.dirty_unknown = 1;
 		lt2_state.pending_src_stages |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
 		lt2_state.pending_src_access |= VK_ACCESS_SHADER_WRITE_BIT;
 	}
@@ -2667,7 +3097,20 @@ int lt2_core_fill(struct xgpu_vulkan_lt2_frame *frame, int buffer_slot, uint32_t
 	if (!buffer || !lt2_core_make() || !(handle = xgpu_vulkan_buffer_handle(buffer)))
 		return 0;
 	/* (in the frame's piece, its barrier before the work after it) */
-	commands = lt2_core_section(frame, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, 0u);
+	{
+		uint32_t fill_flags = 0u;
+
+		lt2_derived_barriers_refresh();
+		if (lt2_state.derived_barriers_on && lt2_state.reloads_seen == 0u && !lt2_state.dirty_unknown)
+		{
+			uint32_t bit = 1u << (unsigned)buffer_slot;
+
+			if (((lt2_state.dirty_buf_w | lt2_state.dirty_buf_r) & bit) == 0u &&
+				!lt2_hazard_single_buf_ptr_dirty(buffer))
+				fill_flags = LT2_DISPATCH_NO_BARRIER;
+		}
+		commands = lt2_core_section(frame, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, fill_flags);
+	}
 	if (!commands)
 		return 0;
 	lt2_state.section_kernel = timer ? timer : "a buffer's fill";
@@ -2675,6 +3118,18 @@ int lt2_core_fill(struct xgpu_vulkan_lt2_frame *frame, int buffer_slot, uint32_t
 		xgpu_vulkan_work_timed(commands, timer, 0);
 	lt2_state.vkCmdFillBuffer(commands, handle, (VkDeviceSize)xgpu_vulkan_buffer_offset(buffer) + offset,
 		size ? size : VK_WHOLE_SIZE, value);
+	{
+		uint32_t bit = 1u << (unsigned)buffer_slot;
+
+		if (((lt2_state.dirty_buf_w | lt2_state.dirty_buf_r) & bit) != 0u &&
+			lt2_state.dirty_buf_ptr[buffer_slot] && lt2_state.dirty_buf_ptr[buffer_slot] != buffer)
+			lt2_state.dirty_unknown = 1;
+		lt2_state.dirty_buf_ptr[buffer_slot] = buffer;
+		lt2_state.dirty_buf_w |= bit;
+		lt2_state.dirty_indirect_buf_w |= bit;
+		lt2_state.pending_indirect_stages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+		lt2_state.pending_indirect_access |= VK_ACCESS_TRANSFER_WRITE_BIT;
+	}
 	lt2_state.pending_src_stages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
 	lt2_state.pending_src_access |= VK_ACCESS_TRANSFER_WRITE_BIT;
 	if (timer)
@@ -2707,6 +3162,7 @@ int xgpu_vulkan_lt2_copy(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_vulkan
 	lt2_state.vkCmdCopyBuffer(commands, xgpu_vulkan_buffer_handle(from), xgpu_vulkan_buffer_handle(to), 1, &copy);
 	lt2_state.pending_src_stages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
 	lt2_state.pending_src_access |= VK_ACCESS_TRANSFER_WRITE_BIT;
+	lt2_core_hazard_mark_all_dirty();
 	return 1;
 }
 
@@ -2755,6 +3211,7 @@ int xgpu_vulkan_lt2_buffer_write(struct xgpu_vulkan_lt2_frame *frame, struct xgp
 	lt2_state.vkCmdCopyBuffer(commands, range.buffer, dst, 1, &copy);
 	lt2_state.pending_src_stages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
 	lt2_state.pending_src_access |= VK_ACCESS_TRANSFER_WRITE_BIT;
+	lt2_core_hazard_mark_all_dirty();
 	return 1;
 }
 
@@ -3031,9 +3488,24 @@ int xgpu_vulkan_lt2_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_wor
 	}
 	/* (the readers' light named only where this frame drew it: its images
 	let go of in the occlusion set where it did not) */
+	lt2_derived_barriers_refresh();
+	lt2_state.frame_barriers_checked = 0u;
+	lt2_state.frame_barriers_emitted = 0u;
+	lt2_state.frame_barriers_elided_derived = 0u;
+	lt2_state.frame_barriers_elided_explicit = 0u;
 	lt2_state.light_read_valid = 0;
 	pt_transient_pool_begin_frame();
 	drawn = pt_rr_draw(inputs, pass, cells, block);
+	if (drawn && lt2_state.frame_barriers_checked > 0u &&
+		(lt2_state.log_barriers_on || (!lt2_state.logged_barriers_once && lt2_state.drawn_frames >= 16u)))
+	{
+		host_logf(HOST_LOG_INFO,
+			"vulkan: lt2: derived barriers %s (checked=%u emitted=%u elided_derived=%u elided_explicit=%u)",
+			(lt2_state.derived_barriers_on && lt2_state.reloads_seen == 0u) ? "on" : "off",
+			lt2_state.frame_barriers_checked, lt2_state.frame_barriers_emitted,
+			lt2_state.frame_barriers_elided_derived, lt2_state.frame_barriers_elided_explicit);
+		lt2_state.logged_barriers_once = 1;
+	}
 	if (!drawn || !lt2_state.light_read_valid)
 	{
 		lt2_state.light_read_valid = 0;

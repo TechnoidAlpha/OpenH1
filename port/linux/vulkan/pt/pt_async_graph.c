@@ -7,6 +7,7 @@ and resource-concurrency validator for Wavefront PT / DLSS-RR / FSR overlap.
 
 #include "pt_async_graph.h"
 #include "host.h"
+#include "lt/xgpu_vulkan_lt_graph.inc"
 
 #include <stdlib.h>
 #include <string.h>
@@ -63,49 +64,18 @@ int pt_async_post_allowed(void)
 
 int pt_async_graph_image_slot_concurrent(int slot)
 {
-	switch (slot)
-	{
-	case LT2_IMAGE_INPUTS:
-	case LT2_IMAGE_PREVIOUS_INPUTS:
-	case LT2_IMAGE_SKY:
-	case LT2_IMAGE_LIGHTS:
-	case LT2_IMAGE_OWN_LIGHTS + 0: /* lt2d.grid */
-	case LT2_IMAGE_OWN_LIGHTS + 1: /* LT2_AIR_IMAGE */
-	case LT2_IMAGE_OWN_LIGHTS + 3: /* LT2_AIR_SUN_NOW */
-	case LT2_IMAGE_OWN_LIGHTS + 4: /* LT2_AIR_SUN_BEFORE */
-	case LT2_IMAGE_OWN_LIGHTS + 5: /* LT2_AIR_HIST_NOW */
-	case LT2_IMAGE_OWN_LIGHTS + 6: /* LT2_AIR_HIST_BEFORE */
-	case LT2_IMAGE_FULL_INPUTS:
-	case LT2_IMAGE_WEATHER_ROOF:
-	case LT2_IMAGE_OWN_VOLUME + 4: /* weather_half / blasts_half */
-	case LT2_IMAGE_BLUE_NOISE:
-	case LT2_IMAGE_SKY_MIP:
-	case LT2_IMAGE_SKY_CLOUD_NOISE:
-		return 1;
-	default:
+	if (slot < 0 || slot >= LT2_IMAGES)
 		return 0;
-	}
+	if (slot < 64)
+		return (PT_ASYNC_IMG_MASK_LO & (1ull << (unsigned)slot)) != 0ull;
+	return (PT_ASYNC_IMG_MASK_HI & (1ull << (unsigned)(slot - 64))) != 0ull;
 }
 
 int pt_async_graph_buffer_slot_concurrent(int slot)
 {
-	switch (slot)
-	{
-	case LT2_BUFFER_FRAME:            /* blasts_buffer */
-	case LT2_BUFFER_PT_SECONDARY_READ: /* regir */
-	case LT2_BUFFER_OWN_STILL + 0:    /* sharc */
-	case LT2_BUFFER_OWN_STILL + 1:    /* bake_lamps */
-	case LT2_BUFFER_OWN_LIGHTS + 0:   /* air_buffer */
-	case LT2_BUFFER_OWN_LIGHTS + 2:   /* lists */
-	case LT2_BUFFER_OWN_DIRECT + 0:   /* wf_counts */
-	case LT2_BUFFER_OWN_MOVERS + 0:   /* bake_lamp_bvh / lamp_grid */
-	case LT2_BUFFER_OWN_EFFECTS + 3:  /* sun_buffer */
-	case PT_BUF_REGIR_CELL_PVS:
-	case PT_BUF_REGIR_VIS_PREV:
-		return 1;
-	default:
+	if (slot < 0 || slot >= LT2_BUFFERS)
 		return 0;
-	}
+	return (PT_ASYNC_BUF_MASK & (1u << (unsigned)slot)) != 0u;
 }
 
 int pt_async_graph_assert_resources(const struct xgpu_vulkan_lt2_frame *frame)

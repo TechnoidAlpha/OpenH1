@@ -26,6 +26,7 @@ from pathlib import Path
 import re
 import shutil
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -503,6 +504,219 @@ def parse_spirv_disassembly(kernel: KernelSpec, dis: str, spirv_bytes: int = 0) 
     )
 
 
+# SPIR-V binary opcode / decoration constants (zero external tool dependency).
+_SPV_MAGIC = 0x07230203
+_SPV_OP_TYPE_INT = 21
+_SPV_OP_TYPE_ARRAY = 28
+_SPV_OP_TYPE_POINTER = 32
+_SPV_OP_CONSTANT = 43
+_SPV_OP_CONSTANT_NULL = 46
+_SPV_OP_VARIABLE = 59
+_SPV_OP_LOAD = 61
+_SPV_OP_STORE = 62
+_SPV_OP_ACCESS_CHAIN = 65
+_SPV_OP_IN_BOUNDS_ACCESS_CHAIN = 66
+_SPV_OP_PTR_ACCESS_CHAIN = 67
+_SPV_OP_DECORATE = 71
+_SPV_OP_COPY_OBJECT = 83
+_SPV_OP_IMAGE_READ = 98
+_SPV_OP_SELECT = 169
+_SPV_OP_PHI = 245
+_SPV_OP_RAY_QUERY_INIT_KHR = 4473
+_SPV_DEC_BINDING = 33
+_SPV_DEC_DESCRIPTOR_SET = 34
+_SPV_ATOMIC_OPCODES = frozenset(range(227, 243)) | frozenset({318, 319, 5614, 5615, 6035})
+
+# Dynamic-slot hazard flags emitted into xgpu_vulkan_lt_graph.inc.
+DYN_IMG_R = 1 << 0
+DYN_IMG_W = 1 << 1
+DYN_BUF_R = 1 << 2
+DYN_BUF_W = 1 << 3
+
+
+def parse_spirv_binary(kernel: KernelSpec, spv_bytes: bytes) -> ReflectionResult:
+    """Reflect descriptor-set-0 image/buffer slot accesses directly from raw SPIR-V binary words."""
+    if len(spv_bytes) < 20 or (len(spv_bytes) % 4) != 0:
+        raise ValueError(f"Invalid SPIR-V binary length ({len(spv_bytes)}) for {kernel.display_name}")
+    words = struct.unpack(f"<{len(spv_bytes) // 4}I", spv_bytes)
+    if words[0] != _SPV_MAGIC:
+        raise ValueError(f"Bad SPIR-V magic 0x{words[0]:08x} for {kernel.display_name}")
+
+    # Decode instruction stream once.
+    insns: list[tuple[int, tuple[int, ...]]] = []
+    pos = 5
+    n_words = len(words)
+    while pos < n_words:
+        w0 = words[pos]
+        wcount = w0 >> 16
+        opcode = w0 & 0xFFFF
+        if wcount < 1 or pos + wcount > n_words:
+            raise ValueError(f"Truncated SPIR-V instruction at word {pos} in {kernel.display_name}")
+        insns.append((opcode, words[pos + 1 : pos + wcount]))
+        pos += wcount
+
+    binding: dict[int, int] = {}
+    dset: dict[int, int] = {}
+    int_types: dict[int, tuple[int, int]] = {}  # type_id -> (width, signedness)
+    array_types: set[int] = set()
+    ptr_pointee: dict[int, int] = {}
+    var_type: dict[int, int] = {}
+    consts: dict[int, int] = {}
+    selects: dict[int, tuple[int, int]] = {}
+    phis: dict[int, list[int]] = {}
+
+    for op, ops in insns:
+        if op == _SPV_OP_DECORATE and len(ops) >= 3:
+            if ops[1] == _SPV_DEC_BINDING:
+                binding[ops[0]] = ops[2]
+            elif ops[1] == _SPV_DEC_DESCRIPTOR_SET:
+                dset[ops[0]] = ops[2]
+        elif op == _SPV_OP_TYPE_INT and len(ops) >= 3:
+            int_types[ops[0]] = (ops[1], ops[2])
+        elif op == _SPV_OP_TYPE_ARRAY and len(ops) >= 3:
+            array_types.add(ops[0])
+        elif op == _SPV_OP_TYPE_POINTER and len(ops) >= 3:
+            ptr_pointee[ops[0]] = ops[2]
+        elif op == _SPV_OP_VARIABLE and len(ops) >= 3:
+            var_type[ops[1]] = ops[0]
+        elif op == _SPV_OP_CONSTANT and len(ops) == 3:
+            itype = int_types.get(ops[0])
+            if itype is not None and itype[0] == 32:
+                val = ops[2]
+                if itype[1] == 1 and val >= 0x80000000:
+                    val -= 0x100000000
+                consts[ops[1]] = val
+        elif op == _SPV_OP_CONSTANT_NULL and len(ops) >= 2:
+            consts[ops[1]] = 0
+        elif op == _SPV_OP_SELECT and len(ops) >= 5:
+            selects[ops[1]] = (ops[3], ops[4])
+        elif op == _SPV_OP_PHI and len(ops) >= 4:
+            phis[ops[1]] = [ops[i] for i in range(2, len(ops), 2)]
+
+    arrays = {
+        v: BINDINGS[b] + (b,)
+        for v, b in binding.items()
+        if dset.get(v) == 0 and b in BINDINGS and ptr_pointee.get(var_type.get(v, -1)) in array_types
+    }
+
+    def resolve(ident: int, depth: int = 0) -> set[int] | None:
+        if ident in consts:
+            return {consts[ident]}
+        if depth > 6:
+            return None
+        parts = selects.get(ident) or phis.get(ident)
+        if not parts:
+            return None
+        got: set[int] = set()
+        for p in parts:
+            r = resolve(p, depth + 1)
+            if r is None:
+                return None
+            got |= r
+        return got
+
+    img_r: set[int] = set()
+    img_w: set[int] = set()
+    buf_r: set[int] = set()
+    buf_w: set[int] = set()
+    dyn: list[tuple[int, str]] = []
+    chains: dict[int, set[int]] = {}
+    img_ptr_slots: dict[int, tuple[set[int], str]] = {}
+    img_loaded_slots: dict[int, tuple[set[int], str]] = {}
+
+    for op, ops in insns:
+        if op in (_SPV_OP_ACCESS_CHAIN, _SPV_OP_IN_BOUNDS_ACCESS_CHAIN, _SPV_OP_PTR_ACCESS_CHAIN) and len(ops) >= 4:
+            res_id, base = ops[1], ops[2]
+            if base in arrays:
+                idx_id = ops[3] if op != _SPV_OP_PTR_ACCESS_CHAIN else (ops[4] if len(ops) >= 5 else ops[3])
+                kind, access, bind = arrays[base]
+                slots = resolve(idx_id)
+                if slots is None:
+                    dyn.append((bind, f"%{idx_id}"))
+                    continue
+                if kind == "img":
+                    (img_r if access == "r" else img_w).update(slots)
+                    img_ptr_slots[res_id] = (set(slots), access)
+                else:
+                    chains[res_id] = set(slots)
+                continue
+            if base in chains:
+                chains[res_id] = set(chains[base])
+                continue
+        elif op == _SPV_OP_COPY_OBJECT and len(ops) >= 3:
+            if ops[2] in chains:
+                chains[ops[1]] = set(chains[ops[2]])
+            elif ops[2] in img_ptr_slots:
+                img_ptr_slots[ops[1]] = img_ptr_slots[ops[2]]
+
+    rq = 0
+    for op, ops in insns:
+        if op == _SPV_OP_LOAD and len(ops) >= 3:
+            ptr = ops[2]
+            if ptr in chains:
+                buf_r |= chains[ptr]
+            elif ptr in img_ptr_slots:
+                img_loaded_slots[ops[1]] = img_ptr_slots[ptr]
+        elif op == _SPV_OP_STORE and len(ops) >= 2:
+            if ops[0] in chains:
+                buf_w |= chains[ops[0]]
+        elif op == _SPV_OP_IMAGE_READ and len(ops) >= 3:
+            info = img_loaded_slots.get(ops[2])
+            if info is not None:
+                img_r |= info[0]
+        elif op in _SPV_ATOMIC_OPCODES:
+            for tok in ops:
+                if tok in chains:
+                    buf_r |= chains[tok]
+                    buf_w |= chains[tok]
+        elif op == _SPV_OP_RAY_QUERY_INIT_KHR:
+            rq += 1
+
+    return ReflectionResult(
+        kernel=kernel,
+        img_r=frozenset(img_r),
+        img_w=frozenset(img_w),
+        buf_r=frozenset(buf_r),
+        buf_w=frozenset(buf_w),
+        dyn=tuple(dyn),
+        spirv_bytes=len(spv_bytes),
+        ray_query_inits=rq,
+    )
+
+
+def reflect_spirv_bytes(
+    kernel: KernelSpec,
+    spv_bytes: bytes,
+    spirv_opt: str | None = None,
+) -> ReflectionResult:
+    """Reflect already-compiled SPIR-V bytes, optionally folding specialization constant 0 via spirv-opt."""
+    if kernel.spec is not None and spirv_opt:
+        target_env = "vulkan1.3" if kernel.source.endswith(RT_SUFFIXES) else "vulkan1.2"
+        with tempfile.TemporaryDirectory() as folder:
+            inp = Path(folder) / "in.spv"
+            out = Path(folder) / "out.spv"
+            inp.write_bytes(spv_bytes)
+            opt_cmd = [
+                spirv_opt,
+                f"--target-env={target_env}",
+                "--set-spec-const-default-value",
+                f"0:{kernel.spec}",
+                "--freeze-spec-const",
+                "--fold-spec-const-op-composite",
+                "-O",
+                str(inp),
+                "-o",
+                str(out),
+            ]
+            opt = subprocess.run(opt_cmd, capture_output=True, text=True)
+            if opt.returncode != 0:
+                raise RuntimeError(
+                    f"spirv-opt failed for {kernel.display_name}:\n{opt.stdout[-2000:]}{opt.stderr[-2000:]}"
+                )
+            return parse_spirv_binary(kernel, out.read_bytes())
+    return parse_spirv_binary(kernel, spv_bytes)
+
+
 def reflect_many(kernels: list[KernelSpec], toolchain: Toolchain) -> dict[tuple[str, tuple[str, ...], int | None], ReflectionResult]:
     """Reflect a list of unique KernelSpecs in parallel."""
     unique: dict[tuple[str, tuple[str, ...], int | None], KernelSpec] = {}
@@ -540,11 +754,62 @@ def _extract_c_function_body(text: str, func_name: str) -> str:
     return text[start : i - 1]
 
 
-def parse_async_graph_concurrent_slots(tables: SlotTables, path: Path | None = None) -> tuple[set[int], set[int]]:
-    """Parse `pt_async_graph_image_slot_concurrent` and `pt_async_graph_buffer_slot_concurrent` switch cases."""
+def _find_generated_graph_inc() -> Path | None:
+    """Locate a build-generated xgpu_vulkan_lt_graph.inc if present on disk."""
+    candidates = [
+        *sorted(ROOT.glob("build/*/host/shared/lt/xgpu_vulkan_lt_graph.inc")),
+        ROOT / "build/lt/xgpu_vulkan_lt_graph.inc",
+    ]
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
+def parse_graph_inc_async_masks(graph_inc: Path) -> tuple[set[int], set[int]]:
+    """Decode PT_ASYNC_IMG_MASK_LO/HI and PT_ASYNC_BUF_MASK from a generated xgpu_vulkan_lt_graph.inc."""
+    text = graph_inc.read_text(encoding="utf-8", errors="replace")
+
+    def grab(name: str) -> int:
+        m = re.search(rf"^\s*#\s*define\s+{name}\s+(0x[0-9a-fA-F]+|\d+)[uUlL]*", text, re.MULTILINE)
+        if not m:
+            raise ValueError(f"{name} not found in {graph_inc}")
+        return int(m.group(1), 0)
+
+    lo = grab("PT_ASYNC_IMG_MASK_LO")
+    hi = grab("PT_ASYNC_IMG_MASK_HI")
+    bm = grab("PT_ASYNC_BUF_MASK")
+    imgs = {s for s in range(64) if (lo >> s) & 1} | {64 + s for s in range(64) if (hi >> s) & 1}
+    bufs = {s for s in range(32) if (bm >> s) & 1}
+    return imgs, bufs
+
+
+def parse_async_graph_concurrent_slots(
+    tables: SlotTables,
+    path: Path | None = None,
+    reflected: dict[tuple[str, tuple[str, ...], int | None], ReflectionResult] | None = None,
+) -> tuple[set[int], set[int]]:
+    """Parse `pt_async_graph_image_slot_concurrent` and `pt_async_graph_buffer_slot_concurrent`.
+
+    Supports both the generated bitmask implementation (`PT_ASYNC_IMG_MASK_LO`/`HI`,
+    `PT_ASYNC_BUF_MASK` from `lt/xgpu_vulkan_lt_graph.inc`) and legacy switch cases.
+    """
     src = (path or (PT / "pt_async_graph.c")).read_text(encoding="utf-8", errors="replace")
     img_body = _extract_c_function_body(src, "pt_async_graph_image_slot_concurrent")
     buf_body = _extract_c_function_body(src, "pt_async_graph_buffer_slot_concurrent")
+
+    if "PT_ASYNC_IMG_MASK_LO" in img_body and "PT_ASYNC_BUF_MASK" in buf_body:
+        if "PT_ASYNC_IMG_MASK_HI" not in img_body:
+            raise ValueError("pt_async_graph_image_slot_concurrent uses PT_ASYNC_IMG_MASK_LO without PT_ASYNC_IMG_MASK_HI")
+        if '#include "lt/xgpu_vulkan_lt_graph.inc"' not in src:
+            raise ValueError('pt_async_graph.c must #include "lt/xgpu_vulkan_lt_graph.inc"')
+        graph_inc = _find_generated_graph_inc()
+        if graph_inc is not None:
+            return parse_graph_inc_async_masks(graph_inc)
+        if reflected is not None:
+            imgs, bufs = compute_async_window2_slot_sets(reflected)
+            return imgs, bufs
+        raise ValueError("pt_async_graph.c uses generated bitmasks but no xgpu_vulkan_lt_graph.inc or reflection set provided")
 
     def parse_cases(body: str) -> set[int]:
         slots: set[int] = set()
@@ -667,6 +932,255 @@ ASYNC_NON_HALF_RES_ONLY_IMAGES: dict[str, frozenset[int]] = {
     "lt2_weather_precip.comp": frozenset({65, 66, 73}),
     "lt2_volumetric_blasts.comp": frozenset({73}),
 }
+
+
+def compute_async_window2_slot_sets(
+    reflected: dict[tuple[str, tuple[str, ...], int | None], ReflectionResult],
+) -> tuple[set[int], set[int]]:
+    """Compute the exact Window-2 async image & buffer slot sets from reflected ASYNC_WINDOW2_KERNELS."""
+    refl_img: set[int] = set()
+    refl_buf: set[int] = set()
+    for kspec in ASYNC_WINDOW2_KERNELS:
+        res = reflected[kspec.cache_key]
+        skip_img = ASYNC_NON_HALF_RES_ONLY_IMAGES.get(kspec.source, frozenset())
+        refl_img |= (res.img_r | res.img_w) - skip_img
+        refl_buf |= res.buf_r | res.buf_w
+    return refl_img, refl_buf
+
+
+def slots_to_img_masks(slots: set[int] | frozenset[int]) -> tuple[int, int]:
+    """Pack image slot indices (0..127) into (lo_u64, hi_u64)."""
+    lo = 0
+    hi = 0
+    for s in slots:
+        if s < 0 or s >= 128:
+            raise ValueError(f"Image slot out of 128-bit mask range: {s}")
+        if s < 64:
+            lo |= 1 << s
+        else:
+            hi |= 1 << (s - 64)
+    return lo, hi
+
+
+def slots_to_buf_mask(slots: set[int] | frozenset[int]) -> int:
+    """Pack buffer slot indices (0..31) into a uint32 mask."""
+    mask = 0
+    for s in slots:
+        if s < 0 or s >= 32:
+            raise ValueError(f"Buffer slot out of 32-bit mask range: {s}")
+        mask |= 1 << s
+    return mask
+
+
+@dataclass(frozen=True)
+class HazardEntry:
+    kernel: str
+    img_r_lo: int
+    img_r_hi: int
+    img_w_lo: int
+    img_w_hi: int
+    buf_r: int
+    buf_w: int
+    dynamic_slots: int
+
+
+def dynamic_flags_from_dyn(dyn: tuple[tuple[int, str], ...]) -> int:
+    """Convert reflected dynamic binding list into LT2_GRAPH_DYN_* bitmask."""
+    flags = 0
+    for bind, _ in dyn:
+        if bind in (2, 3):
+            flags |= DYN_IMG_R
+        elif bind in (4, 5):
+            flags |= DYN_IMG_W
+        elif bind == 6:
+            flags |= DYN_BUF_R | DYN_BUF_W
+    return flags
+
+
+def hazard_from_reflection(kernel_key: str, res: ReflectionResult) -> HazardEntry:
+    """Build a compact C-table HazardEntry from a ReflectionResult."""
+    ir_lo, ir_hi = slots_to_img_masks(res.img_r)
+    iw_lo, iw_hi = slots_to_img_masks(res.img_w)
+    return HazardEntry(
+        kernel=kernel_key,
+        img_r_lo=ir_lo,
+        img_r_hi=ir_hi,
+        img_w_lo=iw_lo,
+        img_w_hi=iw_hi,
+        buf_r=slots_to_buf_mask(res.buf_r),
+        buf_w=slots_to_buf_mask(res.buf_w),
+        dynamic_slots=dynamic_flags_from_dyn(res.dyn),
+    )
+
+
+def hazards_conflict(prev: HazardEntry, nxt: HazardEntry) -> bool:
+    """True iff `nxt` requires a compute barrier after `prev` (RAW, WAW, WAR, or dynamic slot access)."""
+    if prev.dynamic_slots or nxt.dynamic_slots:
+        return True
+    nxt_img_rw_lo = nxt.img_r_lo | nxt.img_w_lo
+    nxt_img_rw_hi = nxt.img_r_hi | nxt.img_w_hi
+    if (prev.img_w_lo & nxt_img_rw_lo) or (prev.img_w_hi & nxt_img_rw_hi):
+        return True
+    if (prev.img_r_lo & nxt.img_w_lo) or (prev.img_r_hi & nxt.img_w_hi):
+        return True
+    if prev.buf_w & (nxt.buf_r | nxt.buf_w):
+        return True
+    if prev.buf_r & nxt.buf_w:
+        return True
+    return False
+
+
+# Specialized compute kernel variants reflected during the shader build into xgpu_vulkan_lt_graph.inc.
+# Keys are C backend kernel_name() strings paired with specialization-constant-0 values.
+GRAPH_SPECIALIZED_SPECS: dict[str, tuple[int, ...]] = {
+    "lt2_lights_air_carry.comp": (0x0, 0x2, 0x8, 0xA),
+    "lt2_lights_air.comp": (0x1, 0x3, 0x5, 0x7, 0x9, 0xB, 0xD, 0xF),
+    "lt2_pt_wf_di_unified.comp": (0x0, 0x1, 0x2, 0x3, 0x4, 0x5, 0x8, 0x9, 0xA, 0xB, 0xC, 0xD, 0x14, 0x1C, 0x34, 0x3C),
+    "lt2_pt_wf_di_shade_unified_decoupled.comp": (0x0, 0x2, 0x3, 0xA, 0xB, 0x12, 0x13, 0x1A, 0x1B),
+    "lt2_pt_wf_di_fused_decoupled.comp": (
+        0x2, 0x6, 0xB, 0x12, 0x16, 0x1B, 0x22, 0x26, 0x2B, 0x32, 0x36, 0x3B,
+        0x42, 0x46, 0x4B, 0x52, 0x56, 0x5B, 0x62, 0x66, 0x6B, 0x72, 0x76, 0x7B,
+    ),
+    "lt2_pt_wf_di_vis.comp": (0x0, 0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7),
+    "lt2_pt_wf_bounce_raygen.comp": (0x0, 0x1, 0x2, 0x3, 0x8, 0x9),
+    "lt2_pt_wf_shade_bsp.comp": (0x0, 0x1, 0x2, 0x3),
+    "lt2_pt_wf_shade_model.comp": (0x0, 0x1, 0x2, 0x3),
+    "lt2_pt_wf_half_resolve.comp": (0x0, 0x2, 0x3, 0x6, 0x7, 0xA, 0xB, 0xE, 0xF),
+    "lt2_pt_wf_compose_rr.comp": (0x0, 0x2, 0x4, 0x6, 0xE, 0x16, 0x20, 0x40, 0x42, 0x44, 0x46, 0x4E, 0x56),
+    "lt2_pt_wf_resolve_rr.comp": (0x0, 0x1, 0x2, 0x3),
+    "lt2_pt_reblur_temporal.comp": (0x0, 0x1, 0x2, 0x3, 0x6, 0x7),
+    "lt2_pt_reblur_atrous.comp": (0x0, 0x1, 0x2, 0x3, 0x4, 0x5),
+    "lt2_pt_resolve.comp": (0x0, 0x1, 0x3, 0x7),
+    "lt2_pt_volume.comp": (0x1, 0x2, 0x3),
+    "lt2_volume_sun.comp": (0x1, 0x2, 0x3),
+    "lt2_pt_sun_flare.comp": (0x0, 0x1, 0x2, 0x3),
+    "lt2_pt_bloom_down.comp": (0x1, 0x2, 0x3, 0x4),
+    "lt2_reflect_water_trace.comp": (0x1, 0x3, 0x5, 0x7),
+    "lt2_reflect_glass.comp": (0x1, 0x3, 0x5),
+}
+
+
+def generate_lt_graph_inc(
+    compiled_spv: dict[str, bytes],
+    spirv_opt: str | None = None,
+) -> tuple[str, list[HazardEntry], tuple[int, int, int]]:
+    """Generate `xgpu_vulkan_lt_graph.inc` from already-compiled LT2 compute SPIR-V binaries.
+
+    Returns `(inc_text, sorted_entries, (async_img_lo, async_img_hi, async_buf))`.
+    Base kernels are reflected directly in-memory via `parse_spirv_binary` (zero subprocesses);
+    specialized variants fold spec constant 0 via `spirv-opt` when available (or fall back
+    soundly to the base kernel's unspecialized superset masks).
+    """
+    if spirv_opt is None and not os.environ.get("HALO_NO_SPIRV_OPT"):
+        spirv_opt = shutil.which("spirv-opt")
+
+    base_results: dict[str, ReflectionResult] = {}
+    for kname, spv_bytes in sorted(compiled_spv.items()):
+        if not kname.endswith(".comp"):
+            continue
+        base_results[kname] = parse_spirv_binary(KernelSpec(kname), spv_bytes)
+
+    # Reflect specialized variants in parallel (only spirv-opt + in-memory binary parse, zero glslang).
+    spec_jobs: list[tuple[str, KernelSpec, bytes]] = []
+    for kname, specs in GRAPH_SPECIALIZED_SPECS.items():
+        spv_bytes = compiled_spv.get(kname)
+        if spv_bytes is None:
+            continue
+        for spec_val in specs:
+            spec_jobs.append((f"{kname}@{spec_val:x}", KernelSpec(kname, spec=spec_val), spv_bytes))
+
+    spec_results: dict[str, ReflectionResult] = {}
+    if spec_jobs:
+        if spirv_opt:
+            workers = min(len(spec_jobs), max(1, os.cpu_count() or 4))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = {
+                    pool.submit(reflect_spirv_bytes, kspec, spv_bytes, spirv_opt): full_key
+                    for full_key, kspec, spv_bytes in spec_jobs
+                }
+                for fut in concurrent.futures.as_completed(futs):
+                    spec_results[futs[fut]] = fut.result()
+        else:
+            # Sound conservative fallback when spirv-opt is absent: unspecialized base masks are supersets.
+            for full_key, kspec, _ in spec_jobs:
+                spec_results[full_key] = base_results[kspec.source]
+
+    # Build sorted hazard table covering every base LT2 compute kernel and every specialized variant.
+    entries_by_key: dict[str, HazardEntry] = {}
+    for kname, res in base_results.items():
+        entries_by_key[kname] = hazard_from_reflection(kname, res)
+    for full_key, res in spec_results.items():
+        entries_by_key[full_key] = hazard_from_reflection(full_key, res)
+    entries = [entries_by_key[k] for k in sorted(entries_by_key)]
+
+    # Derive Window-2 async-safe slot bitmasks directly from ASYNC_WINDOW2_KERNELS.
+    async_img: set[int] = set()
+    async_buf: set[int] = set()
+    for kspec in ASYNC_WINDOW2_KERNELS:
+        lookup_key = f"{kspec.source}@{kspec.spec:x}" if kspec.spec is not None else kspec.source
+        res = spec_results.get(lookup_key) or base_results.get(kspec.source)
+        if res is None:
+            raise RuntimeError(f"Window-2 async kernel missing from compiled LT2 SPIR-V: {lookup_key}")
+        skip_img = ASYNC_NON_HALF_RES_ONLY_IMAGES.get(kspec.source, frozenset())
+        async_img |= (res.img_r | res.img_w) - skip_img
+        async_buf |= res.buf_r | res.buf_w
+    async_img_lo, async_img_hi = slots_to_img_masks(async_img)
+    async_buf_mask = slots_to_buf_mask(async_buf)
+
+    lines: list[str] = [
+        "/*",
+        "XGPU_VULKAN_LT_GRAPH.INC",
+        "",
+        "Made by the build (tools/vulkan_lt_shaders.py + tools/pt_reflect.py):",
+        "SPIR-V-derived per-kernel image/buffer hazard masks and Window-2 async-safe",
+        "slot bitmasks for xgpu_vulkan_lt2.c and pt/pt_async_graph.c. Not kept in the tree.",
+        "*/",
+        "",
+        "#ifndef XGPU_VULKAN_LT_GRAPH_INC_TYPES",
+        "#define XGPU_VULKAN_LT_GRAPH_INC_TYPES",
+        "",
+        "#include <stdint.h>",
+        "",
+        "/* Dynamic descriptor-array index hazard flags (conservative barrier required). */",
+        f"#define LT2_GRAPH_DYN_IMG_R {DYN_IMG_R}u",
+        f"#define LT2_GRAPH_DYN_IMG_W {DYN_IMG_W}u",
+        f"#define LT2_GRAPH_DYN_BUF_R {DYN_BUF_R}u",
+        f"#define LT2_GRAPH_DYN_BUF_W {DYN_BUF_W}u",
+        "",
+        f"/* Window-2 async-safe slot masks derived from {len(ASYNC_WINDOW2_KERNELS)} SPIR-V kernels "
+        f"({len(async_img)} images, {len(async_buf)} buffers). */",
+        f"#define PT_ASYNC_IMG_MASK_LO 0x{async_img_lo:016x}ULL",
+        f"#define PT_ASYNC_IMG_MASK_HI 0x{async_img_hi:016x}ULL",
+        f"#define PT_ASYNC_BUF_MASK    0x{async_buf_mask:08x}u",
+        "",
+        "struct lt2_graph_hazard",
+        "{",
+        "\tconst char *kernel;",
+        "\tuint64_t img_r[2];",
+        "\tuint64_t img_w[2];",
+        "\tuint32_t buf_r;",
+        "\tuint32_t buf_w;",
+        "\tuint8_t dynamic_slots;",
+        "};",
+        "",
+        "#endif /* XGPU_VULKAN_LT_GRAPH_INC_TYPES */",
+        "",
+        "#ifdef LT2_GRAPH_DEFINE_TABLE",
+        f"static const struct lt2_graph_hazard lt2_graph_hazards[{len(entries)}] = {{",
+    ]
+    for e in entries:
+        lines.append(
+            f'\t{{ "{e.kernel}", {{ 0x{e.img_r_lo:016x}ULL, 0x{e.img_r_hi:016x}ULL }}, '
+            f'{{ 0x{e.img_w_lo:016x}ULL, 0x{e.img_w_hi:016x}ULL }}, '
+            f'0x{e.buf_r:08x}u, 0x{e.buf_w:08x}u, {e.dynamic_slots}u }},'
+        )
+    lines += [
+        "};",
+        f"#define LT2_GRAPH_HAZARD_COUNT {len(entries)}u",
+        "#endif /* LT2_GRAPH_DEFINE_TABLE */",
+        "",
+    ]
+    return "\n".join(lines), entries, (async_img_lo, async_img_hi, async_buf_mask)
 
 
 @dataclass(frozen=True)
@@ -930,17 +1444,11 @@ def run_soundness_checks(
             report.declared_write_errors.append(f"{chk.name}: undeclared buffer write(s): {names}")
             report.ok = False
 
-    # 3. Cross-check pt_async_graph.c concurrent switch lists against all 8 Window-2 async kernels
-    decl_async_img, decl_async_buf = parse_async_graph_concurrent_slots(tables)
+    # 3. Cross-check pt_async_graph.c concurrent slots against all 8 Window-2 async kernels
+    decl_async_img, decl_async_buf = parse_async_graph_concurrent_slots(tables, reflected=reflected)
     arm_img, arm_buf = parse_async_graph_arm_bindings(tables)
 
-    refl_async_img: set[int] = set()
-    refl_async_buf: set[int] = set()
-    for kspec in ASYNC_WINDOW2_KERNELS:
-        res = reflected[kspec.cache_key]
-        skip_img = ASYNC_NON_HALF_RES_ONLY_IMAGES.get(kspec.source, frozenset())
-        refl_async_img |= (res.img_r | res.img_w) - skip_img
-        refl_async_buf |= res.buf_r | res.buf_w
+    refl_async_img, refl_async_buf = compute_async_window2_slot_sets(reflected)
 
     report.async_reflected_images = sorted(refl_async_img)
     report.async_reflected_buffers = sorted(refl_async_buf)
@@ -1229,7 +1737,7 @@ def build_standard_chains() -> tuple[ChainConfig, ...]:
     return (
         ChainConfig(
             name="strix_720p_fsr",
-            description="AMD Strix Halo (8060S) — 1280x720 internal + FSR 3.1 (shipped 1080p)",
+            description="AMD Strix Halo (8060S) — 1280x720 internal + FSR 4 Lite (shipped 1080p)",
             width=1280,
             height=720,
             di_scale=0.25,

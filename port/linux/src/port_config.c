@@ -364,14 +364,15 @@ static const struct config_setting config_settings[] =
 		"display.supersampling." GRAPHICS_CHOOSES },
 	{ "display.temporal_aa", _config_string, TEMPORAL_AA_DEFAULT, "HALO_TEMPORAL_AA", _environment_value, _platform_all,
 		"A temporal technique over the 3D view, at any render scale (the native\n"
-		"one too): \"off\"; \"fsr\", AMD FSR 3.1's upscaler (Vulkan: Linux,\n"
-		"Windows, Android), which takes display.anti_aliasing's place and draws\n"
-		"the HUD at the display's resolution; \"dlss\", NVIDIA DLSS (DLAA at\n"
-		"render scale 1), the same way, on Vulkan with an NVIDIA GPU where the\n"
-		"game has its DLSS module (else off); \"metalfx\", Apple MetalFX's\n"
-		"temporal scaler, the same way, on Metal (macOS, iOS; else off). Not in\n"
-		"VR (docs/temporal-aa.md). Commented out: \"metalfx\" where the GPU has\n"
-		"MetalFX's temporal scaler (Apple silicon, an A14 or later), else \"off\"." },
+		"one too): \"off\"; \"fsr\", AMD FSR 4's upscaler (Vulkan: Linux,\n"
+		"Windows, on eligible AMD GPUs), which takes display.anti_aliasing's\n"
+		"place and draws the HUD at the display's resolution; \"dlss\", NVIDIA\n"
+		"DLSS (DLAA at render scale 1), the same way, on Vulkan with an NVIDIA\n"
+		"GPU where the game has its DLSS module (else off); \"metalfx\", Apple\n"
+		"MetalFX's temporal scaler, the same way, on Metal (macOS, iOS; else\n"
+		"off). Not in VR (docs/temporal-aa.md). Commented out: \"metalfx\" where\n"
+		"the GPU has MetalFX's temporal scaler (Apple silicon, an A14 or later),\n"
+		"else \"off\"." },
 	{ "display.frame_generation", _config_string, "\"off\"", "HALO_FRAME_GENERATION", _environment_value,
 		_platform_desktop,
 		"A frame generated between each two the game draws, shown between them,\n"

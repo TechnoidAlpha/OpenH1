@@ -13,13 +13,13 @@ FidelityFX API (its headers: ffx-vk-linux's copy, the SDK 2.4.0's):
   to the DLLs' calling convention. HALO_VULKAN_NO_FSR4 as without them.
 - The version: the upscaler's versions are asked for (ffxQuery's
   GET_VERSIONS) and the newest FSR 4 (a name "4.") taken, as an override of
-  the version the context is made with: none, and FSR 3.1 (ours) upscales,
+  the version the context is made with: none, and FSR 4 is disabled,
   which is said once. The version the context got is logged.
 - Each window (split screen's four) has its own context, made for its
   colour's and destination's sizes and made again (the GPU idle first) when
   they change or the colour's range does (display.hdr's linear light, else
   an SDR picture, which FSR 4 is told is sRGB's curve).
-- The inputs are FSR 3.1's (xgpu_vulkan_fsr.h's frame): the colour, the
+- The inputs are xgpu_vulkan_fsr.h's frame: the colour, the
   depth (reversed), the motion (a fraction of the view: scaled by the
   render's size into its pixels), the jitter, the reset, the camera; the
   exposure 1, a frame 1/60 s; no reactive mask (FSR 4's network finds
@@ -28,9 +28,9 @@ FidelityFX API (its headers: ffx-vk-linux's copy, the SDK 2.4.0's):
   the inputs' top left corner is copied there first. The output is the
   context's own RGBA16F storage image, blitted into the destination's
   rectangle. The sharpening is the SDK's RCAS (display.temporal_aa_sharpness).
-- On the core's command buffer between wide barriers, as FSR 3.1's work.
+- On the core's command buffer between wide barriers.
 - Any failure (a context not made, a dispatch refused) and FSR 4 is let go
-  of for good, said once: FSR 3.1 upscales from the next frame.
+  of for good, said once: native linear blit fallback from the next frame.
 - Its picture checked once (fsr4_check_*): AMD's DLLs offer FSR 4 to a GPU
   by their own test of its family, and a context made and dispatches taken
   do not say that its picture comes out (issue #1838: an RX 6600 on AMD's
@@ -230,7 +230,7 @@ static void fsr4_message(uint32_t type, const wchar_t *message)
 static void fsr4_give_up(const char *why)
 {
 	if (!fsr4.failed)
-		host_logf(HOST_LOG_WARN, "vulkan: display.temporal_aa \"fsr\": FSR 4 %s: FSR 3.1 upscales", why);
+		host_logf(HOST_LOG_WARN, "vulkan: display.temporal_aa \"fsr\": FSR 4 %s: disabled", why);
 	fsr4.failed = 1;
 	fsr4.ready = 0;
 }
@@ -378,8 +378,8 @@ static int fsr4_begin(void)
 	/* (the folder found as the device was made: else not wanted) */
 	if (!fsr4.folder[0] || !fsr4_load())
 		return 0;
-	/* Query on the real GPU first so unsupported pre-RDNA 2 GPUs cleanly fall back
-	to FSR 3.1.6; AMD's SDK DLL natively accepts Steam Deck / Van Gogh (0x90),
+	/* Query on the real GPU first so unsupported pre-RDNA 2 GPUs cleanly
+	disable FSR 4; AMD's SDK DLL natively accepts Steam Deck / Van Gogh (0x90),
 	Strix Point/Halo (0x96), RDNA 2 (0x8F) and RDNA 3/4. FSR4L-i8 uses DP4A
 	(shaderIntegerDotProduct + shaderFloat16) and zero cooperative matrix ops. */
 	if (!fsr4_version_choose())
@@ -782,7 +782,7 @@ static int fsr4_check_read(void)
 		"its input all black where shown; %u black in FSR 4's own output)", lit, (uint32_t)(FSR4_CHECK * FSR4_CHECK),
 		output_black);
 	fsr4_give_up("gave a black picture");
-	/* (its contexts let go of, the GPU idle first: FSR 3.1's from now) */
+	/* (its contexts let go of, the GPU idle first: linear fallback from now) */
 	xgpu_vulkan_wait(xgpu_vulkan_fence());
 	for (index = 0; index < XGPU_VULKAN_FSR_WINDOWS; index++)
 		fsr4_context_free(&fsr4.contexts[index]);
@@ -809,7 +809,7 @@ int xgpu_vulkan_fsr4_upscale(int window, const struct xgpu_vulkan_fsr_frame *fra
 	render[1] = frame->source[3] - frame->source[1];
 	upscale[0] = frame->destination_rectangle[2] - frame->destination_rectangle[0];
 	upscale[1] = frame->destination_rectangle[3] - frame->destination_rectangle[1];
-	/* (as FSR 3.1's: a rectangle inside its images, the inputs of one size) */
+	/* (a rectangle inside its images, the inputs of one size) */
 	if (render[0] < 8 || render[1] < 8 || upscale[0] < 8 || upscale[1] < 8 || frame->source[0] < 0 ||
 		frame->source[1] < 0 || frame->source[2] > (int32_t)source->width || frame->source[3] > (int32_t)source->height ||
 		frame->destination_rectangle[0] < 0 || frame->destination_rectangle[1] < 0 ||

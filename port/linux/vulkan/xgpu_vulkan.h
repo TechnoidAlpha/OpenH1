@@ -308,9 +308,8 @@ struct xgpu_vulkan_capabilities
 	/* material pass G-buffer compression: A2B10G10R10_UNORM and RGBA8_UNORM
 	usable as sampled, storage (write-without-format), color attachment, and blended */
 	int rgb10a2_material, rgba8_material, r11g11b10f_material;
-	/* display.temporal_aa "fsr": AMD FSR 3.1's upscaler's compute passes
-	(xgpu_vulkan_fsr.c): its storage images' formats, and storage images
-	written and read without a format */
+	/* display.temporal_aa "fsr": AMD FSR 4 (xgpu_vulkan_fsr4.c: AMD's DLLs
+	beside the game, an eligible AMD GPU) */
 	int temporal_fsr;
 	/* display.temporal_aa "dlss": NVIDIA DLSS Super Resolution through NGX
 	(xgpu_vulkan_dlss.c: its module beside the game, an NVIDIA GPU) */

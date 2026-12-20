@@ -70,7 +70,6 @@ NAMES: Dict[str, Tuple[str, str, str]] = {
     "jsmn-LICENSE.txt": ("JSMN", "MIT", "Reads the server lists."),
     "smaa-LICENSE.txt": ("SMAA", "MIT", "Smooths the edges (anti-aliasing)."),
     "tomlc17-LICENSE.txt": ("TOMLC17", "MIT", "Reads and writes config.toml."),
-    "fidelityfx-fsr3-LICENSE.txt": ("AMD FIDELITYFX FSR 3", "MIT", "The FSR upscaler."),
     "musl-COPYRIGHT.txt": ("MUSL", "MIT", "The C library the game is built on."),
     SDL: ("SDL3", "ZLIB", "The game's window, sound and controllers."),
     "mbedtls-LICENSE.txt": ("MBED TLS", "APACHE 2.0 OR GPL 2.0", "The self-updater's downloads."),

@@ -159,6 +159,21 @@ int xgpu_vulkan_fsr4_wanted(uint32_t vendor)
 	return 0;
 }
 
+void xgpu_vulkan_fsr4_device(const struct xgpu_vulkan_fsr_device *device, VkPhysicalDevice physical,
+	int matrix_conversions, int has_dot, int integrated)
+{
+	(void)device;
+	(void)physical;
+	(void)matrix_conversions;
+	(void)has_dot;
+	(void)integrated;
+}
+
+int xgpu_vulkan_fsr4_available(void)
+{
+	return 0;
+}
+
 void xgpu_vulkan_fsr4_stop(void)
 {
 }

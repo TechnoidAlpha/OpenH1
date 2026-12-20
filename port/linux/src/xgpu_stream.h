@@ -612,8 +612,7 @@ struct xgpu_stream_capabilities
 	(the pixel key's vr_effect: xgpu_backend_capabilities' soft_effects) */
 	uint8_t soft_effects;
 	/* display.temporal_aa "fsr": the backend upscales a window's view with
-	AMD FSR (MOTION's _UPSCALE: xgpu_backend_capabilities' temporal_upscale;
-	bit 0 = FSR 3.1, bit 1 = AMD FSR 4 available) */
+	AMD FSR 4 (MOTION's _UPSCALE: xgpu_backend_capabilities' temporal_upscale) */
 	uint8_t temporal_upscale;
 	/* display.temporal_aa "dlss": the backend upscales a window's view with
 	NVIDIA DLSS (MOTION's _UPSCALE, technique 2: xgpu_backend_capabilities'

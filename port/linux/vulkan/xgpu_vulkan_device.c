@@ -1894,8 +1894,8 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	features.features.textureCompressionASTC_LDR = available.features.textureCompressionASTC_LDR;
 	features.features.fragmentStoresAndAtomics = available.features.fragmentStoresAndAtomics;
 	features.features.shaderImageGatherExtended = VK_FALSE;
-	/* (display.temporal_aa "fsr": AMD FSR's compute passes' storage images,
-	of the extended formats, written and read without a format) */
+	/* (compute passes' storage images of extended formats, written and read
+	without a format: material pass, path tracing, post passes) */
 	features.features.shaderStorageImageExtendedFormats = available.features.shaderStorageImageExtendedFormats;
 	features.features.shaderStorageImageReadWithoutFormat = available.features.shaderStorageImageReadWithoutFormat;
 	features.features.shaderStorageImageWriteWithoutFormat = available.features.shaderStorageImageWriteWithoutFormat;
@@ -2651,22 +2651,6 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
 		VK_FORMAT_FEATURE_TRANSFER_DST_BIT);
 	vk.capabilities.fragment_stores = available.features.fragmentStoresAndAtomics;
-	/* (display.temporal_aa "fsr": its images' formats written as storage
-	images, the depth's sampled, the colour's blitted; xgpu_vulkan_fsr.c) */
-	vk.fsr_features = available.features.shaderStorageImageExtendedFormats &&
-		available.features.shaderStorageImageReadWithoutFormat &&
-		available.features.shaderStorageImageWriteWithoutFormat &&
-		format_has(VK_FORMAT_R8_UNORM, 0, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) &&
-		format_has(VK_FORMAT_R16_SFLOAT, 0, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) &&
-		format_has(VK_FORMAT_R16G16_SFLOAT, 0, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) &&
-		format_has(VK_FORMAT_R16G16B16A16_SFLOAT, 0, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
-			VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT) &&
-		format_has(VK_FORMAT_R8G8B8A8_UNORM, 0, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) &&
-		format_has(VK_FORMAT_R32_SFLOAT, 0, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) &&
-		format_has(VK_FORMAT_R32G32B32A32_SFLOAT, 0, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) &&
-		format_has(VK_FORMAT_R32_UINT, 0, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
-			VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT) &&
-		format_has(VK_FORMAT_B8G8R8A8_UNORM, 0, VK_FORMAT_FEATURE_BLIT_DST_BIT);
 	vk.capabilities.deep_sdr = format_has(VK_FORMAT_R16G16B16A16_UNORM, 0, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
 		VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
 		VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_BLIT_SRC_BIT |
@@ -3750,10 +3734,10 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 		return 0;
 	vk.schema_hash = pipeline_cache_schema_hash();
 	pipeline_cache_make(options->cache_path);
-	/* (display.temporal_aa "fsr": AMD FSR 3.1's upscaler, where the device
-	writes and reads its storage images: xgpu_vulkan_fsr.c) */
+	/* (display.temporal_aa "fsr": AMD FSR 4, where AMD's DLLs and an eligible
+	AMD GPU are present: xgpu_vulkan_fsr4.c) */
 	vk.capabilities.temporal_fsr = 0;
-	if (vk.fsr_features && !getenv("HALO_VULKAN_NO_FSR"))
+	if (!getenv("HALO_VULKAN_NO_FSR") && !getenv("HALO_VULKAN_NO_FSR4"))
 	{
 		struct xgpu_vulkan_fsr_device device;
 
@@ -3762,14 +3746,10 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 		device.get_device_proc_addr = vkGetDeviceProcAddr;
 		device.memory = vk.memory_properties;
 		device.cache = vk.pipeline_cache;
-		vk.capabilities.temporal_fsr = xgpu_vulkan_fsr_create(&device);
-		/* (and AMD's FSR 4, where its DLLs are: xgpu_vulkan_fsr4.c; bit 1 =
-		FSR 4 available, bit 0 = FSR 3.1) */
-		if (vk.capabilities.temporal_fsr)
+		if (xgpu_vulkan_fsr_create(&device))
 		{
 			xgpu_vulkan_fsr4_device(&device, vk.physical, vk.fsr4_conversions, vk.fsr4_dot, vk.uma);
-			if (xgpu_vulkan_fsr4_available())
-				vk.capabilities.temporal_fsr |= 2;
+			vk.capabilities.temporal_fsr = xgpu_vulkan_fsr4_available();
 		}
 	}
 	{

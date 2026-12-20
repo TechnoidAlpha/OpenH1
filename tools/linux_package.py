@@ -169,12 +169,10 @@ def notices(platform: str) -> List[Tuple[Path, str]]:
         (ROOT / "port/third_party/tomlc17/LICENSE", "tomlc17-LICENSE.txt"),
     ]
     if platform in ("windows", "android") or platform.startswith("linux"):
-        # display.temporal_aa "fsr"'s passes (port/third_party/fidelityfx-fsr3,
-        # in the Vulkan builds) and musl's C library (the Windows and Linux
-        # guests link the release configure downloads, Android its maths,
-        # port/third_party/musl-math, whose COPYRIGHT is the same), whose MIT
-        # licenses ask copies to carry their notices
-        pairs.append((ROOT / "port/third_party/fidelityfx-fsr3/LICENSE.txt", "fidelityfx-fsr3-LICENSE.txt"))
+        # musl's C library (the Windows and Linux guests link the release
+        # configure downloads, Android its maths, port/third_party/musl-math,
+        # whose COPYRIGHT is the same), whose MIT license asks copies to carry
+        # its notice
         pairs.append((ROOT / "port/third_party/musl-math/COPYRIGHT", "musl-COPYRIGHT.txt"))
     if platform.startswith("linux") or platform in ("macos", "ios", "android"):
         # the self-updater's and the master servers' TLS

@@ -108,8 +108,8 @@ struct xgpu_backend_capabilities
 	soft against the scene's depth, as the VR mode's eyes draw it (the pixel
 	key's vr_effect at 1: d3d8_device.c's soft_effect_key) */
 	BOOL soft_effects;
-	/* display.temporal_aa "fsr": a window's view upscaled with AMD FSR
-	(xgpu_backend_temporal; bit 0 = FSR 3.1, bit 1 = AMD FSR 4 available) */
+	/* display.temporal_aa "fsr": a window's view upscaled with AMD FSR 4
+	(xgpu_backend_temporal) */
 	BOOL temporal_upscale;
 	/* display.temporal_aa "dlss": a window's view upscaled with NVIDIA DLSS
 	(xgpu_backend_temporal, technique 2) */

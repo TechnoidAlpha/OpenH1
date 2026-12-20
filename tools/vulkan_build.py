@@ -213,8 +213,8 @@ def dlss_module_windows(n: Writer, build: Path, host_cflags: str, cross_prefix: 
 
 # AMD FSR 4 on Linux (port/linux/vulkan/xgpu_vulkan_fsr4.c): ffx-vk-linux (port/third_party/ffx-vk-linux), a loader
 # of AMD's signed Windows DLLs with no Wine, built beside the game as libffx_vk_linux.so where the computer has what it
-# links (OpenSSL's libcrypto, libdrm and libdrm_amdgpu, SPIRV-Tools: pkg-config's); else not, and the game's FSR is
-# FSR 3.1 alone. Its two files from Khronos the Vulkan headers do not have, fetched at the headers' tag: the registry
+# links (OpenSSL's libcrypto, libdrm and libdrm_amdgpu, SPIRV-Tools: pkg-config's); else not, and FSR 4 is
+# unavailable. Its two files from Khronos the Vulkan headers do not have, fetched at the headers' tag: the registry
 # its thunks are made from, and SPIR-V's C++ header
 FFX_BRIDGE_DIR = Path("port/third_party/ffx-vk-linux/ffx-vk-linux")
 FFX_BRIDGE_SOURCES = ["pe.cpp", "teb.cpp", "win32.cpp", "win32_runtime.cpp", "win32_security.cpp", "adapter.cpp",

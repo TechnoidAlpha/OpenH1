@@ -483,6 +483,7 @@ int pt_wf_copy_range(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_vulkan_buf
 	lt2_state.vkCmdCopyBuffer(commands, xgpu_vulkan_buffer_handle(from), xgpu_vulkan_buffer_handle(to), 1, &copy);
 	lt2_state.pending_src_stages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
 	lt2_state.pending_src_access |= VK_ACCESS_TRANSFER_WRITE_BIT;
+	lt2_core_hazard_mark_all_dirty();
 	return 1;
 }
 
