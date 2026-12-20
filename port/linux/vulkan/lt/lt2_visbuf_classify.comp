@@ -4,7 +4,7 @@
 //
 // Excludes all PBR / shading / texture code (~16 VGPRs, max GPU occupancy):
 //   - Discards pure-sky tiles with zero SSBO reads, zero LDS traffic, and zero atomics.
-//   - Classifies every non-sky pixel into 1 of 7 disjoint shade buckets:
+//   - Classifies every non-sky pixel into 1 of 8 disjoint shade buckets:
 //       0 = terrain / cliff / rock / flora
 //       1 = vehicles_unsc (warthog / pelican / scorpion / bumblebee)
 //       2 = vehicles_cov_light (ghost / banshee)
@@ -12,9 +12,10 @@
 //       4 = props_cov (covenant scenery / pickups)
 //       5 = actors / FP weapon / relief / rubber-metal / catch-all
 //       6 = fast (plain BSP / plain models)
+//       7 = arch (BSP architecture: Forerunner / Covenant / UNSC / Flood)
 //   - Packs (packed_wg, mask_lo, mask_hi) per active bucket via subgroup ballot/or so:
 //       1. Wave64 GPUs (AMD RDNA) use ZERO shared memory and ZERO workgroup barriers.
-//       2. All 7 shade buckets overlap concurrently on the GPU (no fast->heavy barrier!).
+//       2. All 8 shade buckets overlap concurrently on the GPU (no fast->heavy barrier!).
 //       3. Every shade bucket skips shade_tile_bucket() completely and skips visbuf fetches
 //          on non-member lanes in mixed tiles.
 //       4. Cache-line-separated indirect commands (64B stride) + single atomicAdd when
@@ -43,8 +44,9 @@
 #define CLASSIFY_PBR_MAT_RUBBER_METAL (1u << 26u)
 
 #define CLASSIFY_BUCKET_FAST 6u
-#define CLASSIFY_BUCKET_NONE 7u
-#define CLASSIFY_BUCKET_COUNT 7u
+#define CLASSIFY_BUCKET_ARCH 7u
+#define CLASSIFY_BUCKET_NONE 8u
+#define CLASSIFY_BUCKET_COUNT 8u
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -261,7 +263,7 @@ void main()
     }
     barrier();
 
-    // Parallel enqueue across lanes 0..6 (no serial loop in lane 0!)
+    // Parallel enqueue across lanes 0..7 (no serial loop in lane 0!)
     if (lid < CLASSIFY_BUCKET_COUNT && ((s_bucket_mask & (1u << lid)) != 0u))
         enqueue_bucket_tile(lid, packed_wg, s_lo[lid], s_hi[lid], tile_cap, single_row);
 }

@@ -34,7 +34,7 @@ Stage 3 primary visibility & shared bindless surface evaluation:
 #define PRIM_POOL_SETS 16
 #define PRIM_DS_VIEWS 8
 #define PRIM_DROPPED_MOST 32
-#define PRIM_SHADE_BUCKETS 7u        /* 0=terrain, 1=vehicles_unsc, 2=vehicles_cov_light, 3=vehicles_cov_heavy, 4=props_cov, 5=actors/FP/relief, 6=fast */
+#define PRIM_SHADE_BUCKETS 8u        /* 0=terrain, 1=vehicles_unsc, 2=vehicles_cov_light, 3=vehicles_cov_heavy, 4=props_cov, 5=actors/FP/relief, 6=fast, 7=arch */
 #define PRIM_HEAVY_TILES_MAX 262144u /* 8x8 tiles per bucket max (covers up to 5K+; 4K = 129,600 tiles) */
 #define PRIM_SHADE_TILE_WORDS 3u     /* packed_wg, mask_lo (lanes 0..31), mask_hi (lanes 32..63) */
 #define PRIM_BUCKET_INDIRECT_STRIDE 64u /* 64B cache-line stride prevents L2 atomic false sharing across buckets */
@@ -120,6 +120,7 @@ static struct
 	VkPipeline pipe_trace;
 	VkPipeline pipe_classify;
 	VkPipeline pipe_shade_fast;
+	VkPipeline pipe_shade_arch;
 	VkPipeline pipe_shade_terrain;
 	VkPipeline pipe_shade_vehicles_unsc;
 	VkPipeline pipe_shade_vehicles_cov_light;
@@ -388,7 +389,7 @@ static int prim_kernel_wants_wave32(const char *source)
 {
 	if (!source)
 		return 0;
-	/* All 7 primary shade buckets and Mode 1 primary trace use zero subgroup ops,
+	/* All 8 primary shade buckets and Mode 1 primary trace use zero subgroup ops,
 	 * zero barriers, and zero LDS: Wave32 unlocks RDNA3 VOPD dual-issue, doubles
 	 * VGPR occupancy, halves material/ray divergence across 8x4 half-tiles, and
 	 * lets empty top/bottom tile halves exit uniformly on mask_lo/mask_hi == 0.
@@ -750,6 +751,7 @@ static void prim_check_reloads(void)
 	prim_drop_pipeline(&prim.pipe_trace);
 	prim_drop_pipeline(&prim.pipe_classify);
 	prim_drop_pipeline(&prim.pipe_shade_fast);
+	prim_drop_pipeline(&prim.pipe_shade_arch);
 	prim_drop_pipeline(&prim.pipe_shade_terrain);
 	prim_drop_pipeline(&prim.pipe_shade_vehicles_unsc);
 	prim_drop_pipeline(&prim.pipe_shade_vehicles_cov_light);
@@ -951,6 +953,7 @@ static void prim_init_shade_indirect(VkCommandBuffer cmd, VkDeviceSize heavy_ind
 		{ 0u, 1u, 1u, 0u },
 		{ 0u, 1u, 1u, 0u },
 		{ 0u, 1u, 1u, 0u },
+		{ 0u, 1u, 1u, 0u },
 		{ 0u, 1u, 1u, 0u }
 	};
 
@@ -965,9 +968,9 @@ static void prim_dispatch_classify_and_shade(VkCommandBuffer cmd, const VkDescri
 	VkBuffer heavy_indirect_vk = xgpu_vulkan_buffer_handle(prim.heavy_indirect_buf);
 	VkBufferMemoryBarrier bb[2];
 	uint32_t shade_push[4];
-	/* Dispatch largest buckets first (fast + terrain) so heavy waves saturate CUs immediately;
-	 * all 7 buckets write strictly disjoint pixels and overlap with ZERO barriers between them. */
-	const uint32_t order[PRIM_SHADE_BUCKETS] = { 6u, 0u, 5u, 4u, 1u, 2u, 3u };
+	/* Dispatch largest buckets first (arch + fast + terrain) so heavy waves saturate CUs immediately;
+	 * all 8 buckets write strictly disjoint pixels and overlap with ZERO barriers between them. */
+	const uint32_t order[PRIM_SHADE_BUCKETS] = { 7u, 6u, 0u, 5u, 4u, 1u, 2u, 3u };
 	VkPipeline bucket_pipes[PRIM_SHADE_BUCKETS];
 	uint32_t i;
 
@@ -978,6 +981,7 @@ static void prim_dispatch_classify_and_shade(VkCommandBuffer cmd, const VkDescri
 	bucket_pipes[4] = prim.pipe_shade_props_cov;
 	bucket_pipes[5] = prim.pipe_shade_actors;
 	bucket_pipes[6] = prim.pipe_shade_fast;
+	bucket_pipes[7] = prim.pipe_shade_arch;
 
 	shade_push[0] = prim.heavy_tile_cap;
 	shade_push[1] = 0u;
@@ -1023,10 +1027,10 @@ static void prim_dispatch_classify_and_shade(VkCommandBuffer cmd, const VkDescri
 		prim.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bucket_pipes[k]);
 		prim.vkCmdDispatchIndirect(cmd, heavy_indirect_vk,
 			heavy_indirect_offset + (VkDeviceSize)k * PRIM_BUCKET_INDIRECT_STRIDE);
-		/* On high-SM discrete GPUs (non-wave32/NVIDIA), isolate the two large texture-heavy
-		 * buckets (fast & terrain) with a zero-flush execution barrier so they don't thrash
+		/* On high-SM discrete GPUs (non-wave32/NVIDIA), isolate the large texture-heavy
+		 * buckets (arch, fast, terrain) with a zero-flush execution barrier so they don't thrash
 		 * L1/L2 texture caches concurrently across SMs. */
-		if (!xgpu_vulkan_prefer_wave32() && (i == 0u || i == 1u))
+		if (!xgpu_vulkan_prefer_wave32() && (i == 0u || i == 1u || i == 2u))
 			prim.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 0, NULL);
 	}
@@ -1096,6 +1100,11 @@ void xgpu_vulkan_lt2_primary_prepare(void)
 	if (!prim.pipe_shade_fast)
 	{
 		prim.pipe_shade_fast = prim_make_compute("lt2_pt_primary_shade_fast.comp");
+		xgpu_vulkan_preparation_serve();
+	}
+	if (!prim.pipe_shade_arch)
+	{
+		prim.pipe_shade_arch = prim_make_compute("lt2_pt_primary_shade_arch.comp");
 		xgpu_vulkan_preparation_serve();
 	}
 	if (!prim.pipe_shade_terrain)
@@ -1215,6 +1224,7 @@ void xgpu_vulkan_lt2_primary_shutdown(void)
 			if (prim.pipe_trace) prim.vkDestroyPipeline(prim.device, prim.pipe_trace, NULL);
 			if (prim.pipe_classify) prim.vkDestroyPipeline(prim.device, prim.pipe_classify, NULL);
 			if (prim.pipe_shade_fast) prim.vkDestroyPipeline(prim.device, prim.pipe_shade_fast, NULL);
+			if (prim.pipe_shade_arch) prim.vkDestroyPipeline(prim.device, prim.pipe_shade_arch, NULL);
 			if (prim.pipe_shade_terrain) prim.vkDestroyPipeline(prim.device, prim.pipe_shade_terrain, NULL);
 			if (prim.pipe_shade_vehicles_unsc) prim.vkDestroyPipeline(prim.device, prim.pipe_shade_vehicles_unsc, NULL);
 			if (prim.pipe_shade_vehicles_cov_light) prim.vkDestroyPipeline(prim.device, prim.pipe_shade_vehicles_cov_light, NULL);
@@ -1343,6 +1353,8 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 		prim.pipe_classify = prim_make_compute("lt2_visbuf_classify.comp");
 	if (!prim.pipe_shade_fast)
 		prim.pipe_shade_fast = prim_make_compute("lt2_pt_primary_shade_fast.comp");
+	if (!prim.pipe_shade_arch)
+		prim.pipe_shade_arch = prim_make_compute("lt2_pt_primary_shade_arch.comp");
 	if (!prim.pipe_shade_terrain)
 		prim.pipe_shade_terrain = prim_make_compute("lt2_pt_primary_shade_terrain.comp");
 	if (!prim.pipe_shade_vehicles_unsc)
@@ -1355,7 +1367,7 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 		prim.pipe_shade_props_cov = prim_make_compute("lt2_pt_primary_shade_props_cov.comp");
 	if (!prim.pipe_shade_actors)
 		prim.pipe_shade_actors = prim_make_compute("lt2_pt_primary_shade_actors.comp");
-	if (!prim.pipe_classify || !prim.pipe_shade_fast || !prim.pipe_shade_terrain ||
+	if (!prim.pipe_classify || !prim.pipe_shade_fast || !prim.pipe_shade_arch || !prim.pipe_shade_terrain ||
 		!prim.pipe_shade_vehicles_unsc || !prim.pipe_shade_vehicles_cov_light ||
 		!prim.pipe_shade_vehicles_cov_heavy || !prim.pipe_shade_props_cov ||
 		!prim.pipe_shade_actors)
@@ -1387,7 +1399,7 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	if (prim.logged_mode != log_tag)
 	{
 		prim.logged_mode = log_tag;
-		host_logf(HOST_LOG_INFO, "vulkan: lt2 primary: %s [PT-native]%s [Classify/7-Bucket] active (%ux%u, %u instances)",
+		host_logf(HOST_LOG_INFO, "vulkan: lt2 primary: %s [PT-native]%s [Classify/8-Bucket] active (%ux%u, %u instances)",
 			mode == 2 ? "GPU-driven VisBuf (HALO_PT_VISBUF=1)" : "Primary-Ray PT (HALO_PT_PRIMARY_RAYS=1)",
 			fp_active ? " [FP-VisBuf]" : "",
 			rect_w, rect_h, built_count);
@@ -1631,7 +1643,7 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 		VkImageSubresourceRange em_range;
 		int clear_em = (x0 == 0 && y0 == 0);
 
-		/* 1. Reset 7-bucket indirect counts, fast-clear emission target (prevents stale emission
+		/* 1. Reset 8-bucket indirect counts, fast-clear emission target (prevents stale emission
 		 * feedback in decals, PBR blood, and DLSS-RR guides while VisBuf skips matte writes),
 		 * and trace primary camera rays -> RG32_UINT visbuf. */
 		prim_init_shade_indirect(cmd, heavy_indirect_offset);
@@ -1684,7 +1696,7 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 		}
 		xgpu_vulkan_work_timed(cmd, NULL, 1);
 
-		/* 2. Classify & 7-bucket concurrent indirect compute shade -> G-buffer targets */
+		/* 2. Classify & 8-bucket concurrent indirect compute shade -> G-buffer targets */
 		prim_dispatch_classify_and_shade(cmd, sets, tiles_x, tiles_y, heavy_tile_offset, heavy_indirect_offset);
 
 		xgpu_vulkan_work_timed(cmd, "lt2_pt_primary_depth", 0);
@@ -1745,7 +1757,7 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 		int do_clutter;
 		int row, col;
 
-		/* 1. [lt2_visbuf_cull] Reset 4-stream draw counts, 7-bucket shade indirects, and fast-clear
+		/* 1. [lt2_visbuf_cull] Reset 4-stream draw counts, 8-bucket shade indirects, and fast-clear
 		 * emission target together (hoisted out of raster->classify handoff to remove mid-frame
 		 * transfer bubble; guarantees emission is cleanly 0 on all matte/sky pixels for decals,
 		 * PBR blood, and DLSS-RR guides while VisBuf shade still skips matte emission stores). */
@@ -1997,7 +2009,7 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 		prim.visbuf_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 		xgpu_vulkan_work_timed(cmd, NULL, 1);
 
-		/* 3. [lt2_visbuf_classify + lt2_visbuf_shade] Lean tile classification -> 7 concurrent buckets */
+		/* 3. [lt2_visbuf_classify + lt2_visbuf_shade] Lean tile classification -> 8 concurrent buckets */
 		prim_dispatch_classify_and_shade(cmd, sets, tiles_x, tiles_y, heavy_tile_offset, heavy_indirect_offset);
 
 		/* 4. Restore params->depth -> VK_IMAGE_LAYOUT_GENERAL for clutter & downstream passes, and

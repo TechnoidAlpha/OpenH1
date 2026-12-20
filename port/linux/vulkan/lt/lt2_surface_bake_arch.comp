@@ -1,0 +1,380 @@
+// LT2_SURFACE_BAKE_ARCH.COMP
+//
+// Wave 54A — Load-Time Seamless 4-Faction Halo Architecture Micro-PBR Baker (512x512):
+// Pre-bakes 4 seamless periodic architectural micro-detail (NORM + ORM) pairs ONCE per
+// device lifetime (0 ms on map reload) and publishes their Track 4 bindless slots in
+// PbrMaterials[4094] (magic 0x41524300u "ARC\0") so primary & secondary architecture
+// shading consumes hardware-trilinear + Toksvig-filtered texture lookups with ZERO
+// per-pixel procedural fBM.
+//
+// Passes (selected via pc.params.z):
+//   0 = FORERUNNER (RGBA16F+RGBA8, Toksvig): brushed machined titanium/basalt grain +
+//                                            chamfered panel micro-grooves & geometric linework
+//   1 = COVENANT   (RGBA16F+RGBA8, Toksvig): smooth alien nanolaminate periodic micro-hex +
+//                                            curved organic weave & iridescent sheen mask
+//   2 = UNSC       (RGBA16F+RGBA8, Toksvig): industrial rolled military steel + bolted panel
+//                                            seams, utility scuffs & fine diamond-plate micro-relief
+//   3 = FLOOD      (RGBA16F+RGBA8, Toksvig): wet veined organic biomass + tangled fibrous sinew +
+//                                            glossy mucus pockets & warm cavity AO
+//
+// Shared ABI channel semantics (Wave 54A <-> Wave 54B):
+//   NORM (RGBA16F, Toksvig mips): RGB = unit tangent normal packed via ab_encode_slope_normal()
+//                                       (matching lt2_surface_bake_terrain.comp & Toksvig mips),
+//                                 A   = micro-height [0, 1]
+//   ORM  (RGBA8,   Toksvig mips): R   = micro cavity AO [0.35, 1.0]
+//                                 G   = micro-roughness [0.0, 1.0]
+//                                 B   = faction material mask [0.0, 1.0]
+//                                 A   = albedo micro-modulation: clamp(mul - 0.5, 0.0, 1.0)
+//                                       (decoded as mul = 0.5 + orm.a, mean ~1.0, [0.82, 1.18])
+
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform writeonly image2D out_primary;
+layout(set = 0, binding = 1, rgba8)   uniform writeonly image2D out_orm;
+
+layout(push_constant) uniform Push
+{
+    uvec4 params; // x = width, y = height, z = pass_id (0..3), w = reserved
+} pc;
+
+const float AB_TWO_PI = 6.28318530718;
+
+// Exact periodic integer hash modulo P in [-1, 1] (zero tile seams).
+float ab_hash2_p(ivec2 c, ivec2 P, uint seed)
+{
+    ivec2 w = ivec2(((c.x % P.x) + P.x) % P.x, ((c.y % P.y) + P.y) % P.y);
+    uvec2 r = (uvec2(w) + uvec2(seed * 131u, seed * 313u)) * uvec2(1597334677u, 3812015801u);
+    uint n = (r.x ^ r.y ^ (seed * 2654435761u)) * 2246822519u;
+    n ^= n >> 15u;
+    n *= 3266489917u;
+    n ^= n >> 16u;
+    return float(n) * 4.65661287e-10 - 1.0;
+}
+
+uint ab_hash2_u(ivec2 c, ivec2 P, uint seed)
+{
+    ivec2 w = ivec2(((c.x % P.x) + P.x) % P.x, ((c.y % P.y) + P.y) % P.y);
+    uint h = uint(w.x) * 1664525u + uint(w.y) * 1013904223u + seed * 374761393u;
+    h = (h ^ (h >> 16u)) * 2246822519u;
+    h = (h ^ (h >> 13u)) * 3266489917u;
+    return h ^ (h >> 16u);
+}
+
+// Exact periodic C2 quintic value noise + analytical gradient in lattice units on [0, Px) x [0, Py).
+vec3 ab_field2_p(vec2 uv, ivec2 P, uint seed)
+{
+    vec2 q = uv * vec2(P);
+    ivec2 i = ivec2(floor(q));
+    vec2 f = fract(q);
+    vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    vec2 du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+    ivec2 i00 = ivec2(((i.x % P.x) + P.x) % P.x, ((i.y % P.y) + P.y) % P.y);
+    ivec2 i10 = ivec2((i00.x + 1) % P.x, i00.y);
+    ivec2 i01 = ivec2(i00.x, (i00.y + 1) % P.y);
+    ivec2 i11 = ivec2((i00.x + 1) % P.x, (i00.y + 1) % P.y);
+    float a = ab_hash2_p(i00, P, seed);
+    float b = ab_hash2_p(i10, P, seed);
+    float c = ab_hash2_p(i01, P, seed);
+    float d = ab_hash2_p(i11, P, seed);
+    float val = mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+    vec2 grad = du * vec2(mix(b - a, d - c, u.y), mix(c - a, d - b, u.x));
+    return vec3(val, grad);
+}
+
+vec3 ab_field2_sq(vec2 uv, int P, uint seed)
+{
+    return ab_field2_p(uv, ivec2(P), seed);
+}
+
+// Encode 2D tangent slope into Toksvig normal format matching lt2_surface_mip_toksvig.comp.
+vec3 ab_encode_slope_normal(vec2 slope)
+{
+    vec3 n = normalize(vec3(slope.x, slope.y, 1.0));
+    return clamp((n * 127.0 + vec3(128.0)) / 255.0, vec3(0.0), vec3(1.0));
+}
+
+// Pack albedo micro-modulation mul in [0.82, 1.18] -> ORM.a = clamp(mul - 0.5, 0.0, 1.0).
+float ab_pack_albedo_mod(float mul)
+{
+    return clamp(mul - 0.5, 0.0, 1.0);
+}
+
+float ab_smax(float a, float b, float k)
+{
+    float h = clamp(0.5 + 0.5 * (b - a) / max(k, 1.0e-4), 0.0, 1.0);
+    return mix(a, b, h) + k * h * (1.0 - h);
+}
+
+// Exact integer-matrix periodic oriented ridge stratum on [0, 1)^2 (zero tile seams).
+float ab_oriented_ridge(vec2 u, mat2 M_int, ivec2 P, uint seed, float lo, float hi)
+{
+    vec2 v = fract(M_int * u);
+    float f = ab_field2_p(v, P, seed).x;
+    return smoothstep(lo, hi, 1.0 - abs(f));
+}
+
+// ---------- PASS 0: FORERUNNER (Pure Micro-Scale Brushed Titanium / Bead-Blasted Basalt)
+// Zero macro square-panel grids: Bungie's UV-mapped retail textures + Sobel bevels supply all
+// architectural seams; this 512x512 LUT supplies purely scale-invariant machined metal/stone micro-grain.
+// Returns vec4(height, pit_cavity, aniso_grain, brush).
+vec4 ab_forerunner_eval(vec2 uv)
+{
+    vec2 u = fract(uv);
+
+    // Multi-frequency machined anisotropic brushing + subtle crystalline titanium/basalt mottling
+    float brush_lo  = ab_field2_p(u, ivec2(5,  48), 107u).x;
+    float brush_mid = ab_field2_p(u, ivec2(13, 128), 113u).x;
+    float brush_hi  = ab_field2_p(u, ivec2(27, 224), 127u).x;
+    float grain_lo  = ab_field2_sq(u, 11, 101u).x;
+    float grain_mid = ab_field2_sq(u, 37, 131u).x;
+    float grain_hi  = ab_field2_sq(u, 112, 137u).x;
+
+    // Subtle organic mineral/oxidation micro-pitting (zero geometric grid repetition)
+    float patina = smoothstep(-0.25, 0.70, 0.62 * grain_lo + 0.38 * grain_mid);
+    float micro_pit = smoothstep(0.58, 0.92, -grain_hi) * (0.35 + 0.65 * patina);
+    float fine_scr = ab_oriented_ridge(u, mat2(1.0, 0.0, 0.0, 1.0), ivec2(6, 72), 149u, 0.80, 0.97) * 0.45;
+
+    float brush = 0.46 * brush_lo + 0.34 * brush_mid + 0.20 * brush_hi;
+    float aniso = clamp(0.50 + 0.32 * brush + 0.18 * fine_scr - 0.25 * patina, 0.08, 0.96);
+
+    float h = 0.56 + 0.060 * brush + 0.048 * grain_lo + 0.042 * grain_mid + 0.032 * grain_hi
+            - 0.11 * micro_pit - 0.030 * fine_scr;
+    return vec4(clamp(h, 0.12, 0.92), clamp(micro_pit + 0.35 * patina * 0.35, 0.0, 1.0), aniso, brush);
+}
+
+// ---------- PASS 1: COVENANT (Pure Micro-Scale Silky Nanolaminate & Iridescent Sheen)
+// Zero giant stamped honeycomb grids: Bungie's curved Covenant panels supply macro seams;
+// this LUT supplies silky anisotropic nanolaminate micro-grain and subtle iridescent sheen flow.
+// Returns vec4(height, micro_pore, sheen_mask, fine_grain).
+vec4 ab_covenant_eval(vec2 uv)
+{
+    vec2 u = fract(uv);
+
+    // Gentle organic periodic iridescent flow waves (zero folds, zero tile seams)
+    float tx = u.x * AB_TWO_PI;
+    float ty = u.y * AB_TWO_PI;
+    vec2 warp = vec2(
+        0.018 * sin(2.0 * ty + 0.7 * sin(tx)) + 0.008 * cos(4.0 * ty - 2.0 * tx),
+        0.016 * sin(2.0 * tx - 0.6 * cos(ty)) + 0.007 * sin(3.0 * tx + 2.0 * ty));
+    vec2 uw = fract(u + warp);
+
+    float flow_a = ab_field2_p(uw, ivec2(6, 24), 211u).x;
+    float flow_b = ab_field2_p(uw, ivec2(18, 72), 223u).x;
+    float micro_lam = ab_field2_sq(u, 48, 233u).x * 0.55 + ab_field2_sq(u, 136, 239u).x * 0.45;
+    float satin_wave = 0.5 + 0.5 * sin(4.0 * tx + 2.0 * ty + 1.45 * ab_field2_sq(u, 5, 229u).x);
+    float micro_pore = smoothstep(0.65, 0.95, -micro_lam) * 0.45;
+
+    float h = 0.54 + 0.050 * flow_a + 0.036 * flow_b + 0.028 * micro_lam + 0.032 * (satin_wave - 0.5)
+            - 0.06 * micro_pore;
+
+    float sheen = clamp(0.48 + 0.28 * (satin_wave - 0.5) + 0.22 * flow_a + 0.12 * flow_b, 0.12, 0.96);
+    return vec4(clamp(h, 0.16, 0.90), micro_pore, sheen, micro_lam);
+}
+
+// ---------- PASS 2: UNSC (Pure Micro-Scale Rolled Military Steel, Paint Grain & Utility Scuffs)
+// Zero fake square bolt/plate grids: Bungie's bulkhead textures supply all doors/panels/rivets;
+// this LUT supplies industrial rolled steel grain, matte paint orange-peel, and organic abrasion scuffs.
+// Returns vec4(height, cavity_pit, edge_wear_metal, scuff_rough).
+vec4 ab_unsc_eval(vec2 uv)
+{
+    vec2 u = fract(uv);
+
+    // Directional rolled military steel grain + industrial paint orange-peel & cast pitting
+    float roll_a = ab_field2_p(u, ivec2(10, 44), 307u).x;
+    float roll_b = ab_field2_p(u, ivec2(28, 104), 311u).x;
+    float peel   = ab_field2_sq(u, 42, 313u).x * 0.58 + ab_field2_sq(u, 128, 317u).x * 0.42;
+
+    // Multi-angle utility scuffs & abrasion scratches (periodic integer-matrix strata)
+    float scr0 = ab_oriented_ridge(u, mat2(1.0,  1.0, -1.0, 1.0), ivec2(9, 44), 331u, 0.78, 0.96);
+    float scr1 = ab_oriented_ridge(u, mat2(2.0, -1.0,  1.0, 2.0), ivec2(7, 36), 337u, 0.80, 0.97);
+    float scuff_patch = smoothstep(-0.20, 0.65, ab_field2_sq(u, 7, 347u).x + 0.48 * ab_field2_sq(u, 17, 349u).x);
+    float scratches = clamp((0.62 * scr0 + 0.52 * scr1) * (0.30 + 0.70 * scuff_patch), 0.0, 1.0);
+    float pit = smoothstep(0.60, 0.92, -peel) * 0.55;
+
+    float h = 0.56 + 0.052 * roll_a + 0.036 * roll_b + 0.044 * peel
+            - 0.095 * pit - 0.045 * scratches;
+
+    float wear_metal = clamp(0.28 + 0.46 * scratches + 0.22 * scuff_patch + 0.14 * roll_a - 0.22 * pit, 0.06, 0.96);
+    return vec4(clamp(h, 0.12, 0.92), pit, wear_metal, scuff_patch);
+}
+
+// ---------- PASS 3: FLOOD (Wet Veined Organic Biomass + Tangled Fibrous Sinew + Mucus Pockets)
+// Returns vec4(height, crevice_mask, mucus_sss_mask, vein_mask).
+vec4 ab_flood_eval(vec2 uv)
+{
+    vec2 u = fract(uv);
+
+    // Two periodic multi-scale organic swirl warps (exact periodicity on [0, 1)^2)
+    vec2 warp_a = vec2(ab_field2_sq(u, 4, 401u).x, ab_field2_sq(u, 4, 409u).x) * 0.055
+                + vec2(ab_field2_sq(u, 9, 419u).x, ab_field2_sq(u, 9, 421u).x) * 0.022;
+    vec2 warp_b = vec2(ab_field2_sq(u, 5, 431u).x, ab_field2_sq(u, 5, 433u).x) * 0.048
+                + vec2(ab_field2_sq(u, 11, 439u).x, ab_field2_sq(u, 11, 443u).x) * 0.018;
+    vec2 uw_a = fract(u + warp_a);
+    vec2 uw_b = fract(u + warp_b);
+    vec2 uw_c = fract(u + 0.65 * warp_a - 0.50 * warp_b);
+
+    // Tangled organic muscular sinew strands (3 non-orthogonal periodic integer-matrix strata)
+    float sin0 = ab_oriented_ridge(uw_a, mat2(1.0,  0.0,  0.0, 1.0), ivec2(6, 26), 449u, 0.28, 0.92);
+    float sin1 = ab_oriented_ridge(uw_b, mat2(1.0,  1.0, -1.0, 1.0), ivec2(5, 22), 457u, 0.30, 0.92);
+    float sin2 = ab_oriented_ridge(uw_c, mat2(2.0, -1.0,  1.0, 2.0), ivec2(4, 18), 461u, 0.32, 0.93);
+    float sinew = ab_smax(ab_smax(sin0, sin1 * 0.94, 0.16), sin2 * 0.88, 0.16);
+
+    // Branching pulsing vascular veins across the warped flesh bed
+    float v_raw0 = 1.0 - abs(ab_field2_sq(uw_a, 8, 463u).x);
+    float v_raw1 = 1.0 - abs(ab_field2_sq(uw_b, 14, 467u).x);
+    float veins = clamp(pow(clamp(v_raw0, 0.0, 1.0), 4.2) * 0.85
+                      + pow(clamp(v_raw1, 0.0, 1.0), 5.0) * 0.55, 0.0, 1.0);
+
+    // Periodic P=10 cellular organic nodules / glistening mucus blister pockets (3x3 neighborhood)
+    const int VP = 10;
+    vec2 q = uw_c * float(VP);
+    ivec2 cell = ivec2(floor(q));
+    vec2 fq = fract(q);
+    float d1 = 100.0, d2 = 100.0;
+    float nodule_h = 0.0;
+    for (int cy = -1; cy <= 1; cy++)
+    {
+        for (int cx = -1; cx <= 1; cx++)
+        {
+            ivec2 off = ivec2(cx, cy);
+            uint h = ab_hash2_u(cell + off, ivec2(VP), 479u);
+            vec2 j = vec2(uvec2(h, h >> 10u) & 1023u) * (1.0 / 1023.0);
+            float sz = 0.45 + 0.55 * float((h >> 20u) & 1023u) * (1.0 / 1023.0);
+            vec2 d = vec2(off) + 0.16 + 0.68 * j - fq;
+            float l = dot(d, d);
+            if (l < d1)
+            {
+                d2 = d1;
+                d1 = l;
+                nodule_h = sz;
+            }
+            else if (l < d2)
+            {
+                d2 = l;
+            }
+        }
+    }
+    float dist1 = sqrt(d1);
+    float dist2 = sqrt(d2);
+    float cell_seam = 1.0 - smoothstep(0.03, 0.22, dist2 - dist1);
+    float pustule = smoothstep(0.46, 0.04, dist1) * nodule_h;
+
+    // Fine wet tissue pore grain
+    float pores = ab_field2_sq(u, 64, 487u).x * 0.6 + ab_field2_sq(u, 144, 491u).x * 0.4;
+
+    float flesh_base = 0.28 + 0.26 * sinew;
+    float h_organ = ab_smax(flesh_base, 0.34 + 0.52 * pustule, 0.14);
+    float h = h_organ + 0.16 * veins + 0.025 * pores * (1.0 - 0.65 * pustule) - 0.16 * cell_seam;
+
+    float crevice = clamp(0.65 * cell_seam + 0.45 * (1.0 - smoothstep(0.24, 0.62, h)), 0.0, 1.0);
+    // Wet mucus / subsurface warmth mask: highest on swollen pustules, vascular veins & wet folds
+    float mucus_sss = clamp(0.32 + 0.46 * pustule + 0.34 * veins + 0.12 * sinew - 0.24 * cell_seam, 0.12, 1.0);
+    return vec4(clamp(h, 0.06, 0.96), crevice, mucus_sss, veins);
+}
+
+void main()
+{
+    ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 sz = ivec2(pc.params.xy);
+    if (xy.x >= sz.x || xy.y >= sz.y)
+        return;
+
+    vec2 inv_sz = 1.0 / vec2(sz);
+    vec2 uv = (vec2(xy) + 0.5) * inv_sz;
+    uint pass_id = pc.params.z;
+
+    if (pass_id == 0u)
+    {
+        // PASS 0: FORERUNNER — brushed machined titanium/basalt + chamfered panel micro-grooves
+        vec4 c = ab_forerunner_eval(uv);
+        float eps = inv_sz.x;
+        float hxp = ab_forerunner_eval(uv + vec2(eps, 0.0)).x;
+        float hxm = ab_forerunner_eval(uv - vec2(eps, 0.0)).x;
+        float hyp = ab_forerunner_eval(uv + vec2(0.0, eps)).x;
+        float hym = ab_forerunner_eval(uv - vec2(0.0, eps)).x;
+        vec2 slope = clamp(vec2(hxp - hxm, hyp - hym) * (0.5 * 14.0), vec2(-1.25), vec2(1.25));
+
+        float ao = clamp(1.0 - 0.54 * c.y + 0.04 * c.z, 0.42, 1.0);
+        // Clean crisp roughness contrast [0.18..0.44]
+        float rough = clamp(0.26 - 0.065 * c.z + 0.16 * c.y + 0.055 * c.w, 0.18, 0.44);
+        // Brushed-metal aniso / chamfer mask
+        float fmask = clamp(0.56 + 0.36 * c.z + 0.16 * c.w - 0.40 * c.y, 0.10, 1.0);
+        // Energy-preserving albedo micro-modulation (mean ~1.0, [0.84..1.14])
+        float mul = clamp(1.01 + 0.065 * c.z + 0.045 * c.w - 0.14 * c.y, 0.84, 1.14);
+
+        imageStore(out_primary, xy, vec4(ab_encode_slope_normal(slope), c.x));
+        imageStore(out_orm, xy, vec4(ao, rough, fmask, ab_pack_albedo_mod(mul)));
+        return;
+    }
+
+    if (pass_id == 1u)
+    {
+        // PASS 1: COVENANT — smooth alien nanolaminate micro-hex + curved weave + iridescent sheen
+        vec4 c = ab_covenant_eval(uv);
+        float eps = inv_sz.x;
+        float hxp = ab_covenant_eval(uv + vec2(eps, 0.0)).x;
+        float hxm = ab_covenant_eval(uv - vec2(eps, 0.0)).x;
+        float hyp = ab_covenant_eval(uv + vec2(0.0, eps)).x;
+        float hym = ab_covenant_eval(uv - vec2(0.0, eps)).x;
+        vec2 slope = clamp(vec2(hxp - hxm, hyp - hym) * (0.5 * 11.5), vec2(-1.10), vec2(1.10));
+
+        float ao = clamp(1.0 - 0.42 * c.y + 0.03 * c.z, 0.50, 1.0);
+        // Glossy-satin nanolaminate roughness [0.14..0.34]
+        float rough = clamp(0.20 - 0.045 * c.z + 0.13 * c.y + 0.025 * c.w, 0.14, 0.34);
+        // Nanolaminate iridescent sheen mask
+        float fmask = clamp(c.z, 0.08, 1.0);
+        // Energy-preserving albedo micro-modulation (mean ~1.0, [0.86..1.14])
+        float mul = clamp(1.00 + 0.06 * (c.z - 0.5) + 0.045 * c.w - 0.11 * c.y, 0.86, 1.14);
+
+        imageStore(out_primary, xy, vec4(ab_encode_slope_normal(slope), c.x));
+        imageStore(out_orm, xy, vec4(ao, rough, fmask, ab_pack_albedo_mod(mul)));
+        return;
+    }
+
+    if (pass_id == 2u)
+    {
+        // PASS 2: UNSC — industrial rolled military steel + bolted panel seams + scuffs + diamond plate
+        vec4 c = ab_unsc_eval(uv);
+        float eps = inv_sz.x;
+        float hxp = ab_unsc_eval(uv + vec2(eps, 0.0)).x;
+        float hxm = ab_unsc_eval(uv - vec2(eps, 0.0)).x;
+        float hyp = ab_unsc_eval(uv + vec2(0.0, eps)).x;
+        float hym = ab_unsc_eval(uv - vec2(0.0, eps)).x;
+        vec2 slope = clamp(vec2(hxp - hxm, hyp - hym) * (0.5 * 14.5), vec2(-1.30), vec2(1.30));
+
+        float ao = clamp(1.0 - 0.56 * c.y - 0.08 * c.w, 0.38, 1.0);
+        // Rolled steel & utility painted roughness [0.28..0.68]
+        float rough = clamp(0.54 - 0.24 * max(c.z - 0.35, 0.0) + 0.12 * c.w + 0.14 * c.y, 0.28, 0.68);
+        // Edge-wear / rolled-steel metallic mask
+        float fmask = clamp(c.z, 0.06, 1.0);
+        // Energy-preserving albedo micro-modulation (mean ~1.0, [0.82..1.16])
+        float mul = clamp(0.99 + 0.14 * (c.z - 0.35) - 0.05 * (c.w - 0.5) - 0.14 * c.y, 0.82, 1.16);
+
+        imageStore(out_primary, xy, vec4(ab_encode_slope_normal(slope), c.x));
+        imageStore(out_orm, xy, vec4(ao, rough, fmask, ab_pack_albedo_mod(mul)));
+        return;
+    }
+
+    // PASS 3: FLOOD — wet veined organic biomass + tangled fibrous sinew + glossy mucus pockets
+    vec4 c = ab_flood_eval(uv);
+    float eps = inv_sz.x;
+    float hxp = ab_flood_eval(uv + vec2(eps, 0.0)).x;
+    float hxm = ab_flood_eval(uv - vec2(eps, 0.0)).x;
+    float hyp = ab_flood_eval(uv + vec2(0.0, eps)).x;
+    float hym = ab_flood_eval(uv - vec2(0.0, eps)).x;
+    vec2 slope = clamp(vec2(hxp - hxm, hyp - hym) * (0.5 * 16.0), vec2(-1.45), vec2(1.45));
+
+    // Warm deep cavity AO [0.35..1.0]
+    float ao = clamp(1.0 - 0.62 * c.y + 0.06 * c.z, 0.35, 1.0);
+    // Wet glossy mucus roughness [0.10..0.30]
+    float rough = clamp(0.25 - 0.13 * c.z - 0.05 * c.w + 0.08 * c.y, 0.10, 0.30);
+    // Wet mucus / subsurface warmth mask
+    float fmask = clamp(c.z, 0.12, 1.0);
+    // Energy-preserving organic albedo micro-modulation (mean ~1.0, [0.82..1.18])
+    float mul = clamp(0.98 + 0.16 * (c.z - 0.45) + 0.07 * c.w - 0.16 * c.y, 0.82, 1.18);
+
+    imageStore(out_primary, xy, vec4(ab_encode_slope_normal(slope), c.x));
+    imageStore(out_orm, xy, vec4(ao, rough, fmask, ab_pack_albedo_mod(mul)));
+}

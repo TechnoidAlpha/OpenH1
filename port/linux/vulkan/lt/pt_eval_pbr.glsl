@@ -16,6 +16,7 @@
 //   PBR_EVAL_BSP_ONLY      : clutter + senv + terrain/cliff only (no scenery_dispatch / relief)
 //   PBR_EVAL_MODEL_ONLY    : clutter + soso/senv_on_model + scenery_dispatch (no terrain_pbr)
 //   PBR_EVAL_NO_TERRAIN    : omit terrain_pbr.glsl
+//   PBR_EVAL_NO_ARCH       : omit arch_pbr.glsl
 //   PBR_EVAL_NO_SCENERY    : omit scenery_dispatch.glsl
 //   PBR_EVAL_NO_RELIEF     : omit material_relief.glsl (secondary model shaders)
 //   PBR_EVAL_FAST_TIER     : slim fast-tier compute variant (skips scenery_dispatch, terrain/cliff, relief, fp_weapon)
@@ -333,6 +334,9 @@ PbrMatCold pbr_mat_load_cold(uint mat_id)
 #ifndef PT_MAT_SCENERY_FAMILY_CHIEF
 #define PT_MAT_SCENERY_FAMILY_CHIEF   24u
 #endif
+#ifndef PT_MAT_SCENERY_FAMILY_ARCH
+#define PT_MAT_SCENERY_FAMILY_ARCH    26u
+#endif
 #define PT_CHIEF_PROF_ARMOR           0u
 #define PT_CHIEF_PROF_VISOR           1u
 #define PT_CHIEF_PROF_ARMOR_MP        2u
@@ -340,6 +344,9 @@ PbrMatCold pbr_mat_load_cold(uint mat_id)
 #ifdef PBR_EVAL_FAST_TIER
 #ifndef PBR_EVAL_NO_TERRAIN
 #define PBR_EVAL_NO_TERRAIN
+#endif
+#ifndef PBR_EVAL_NO_ARCH
+#define PBR_EVAL_NO_ARCH
 #endif
 #ifndef PBR_EVAL_NO_SCENERY
 #define PBR_EVAL_NO_SCENERY
@@ -351,6 +358,10 @@ PbrMatCold pbr_mat_load_cold(uint mat_id)
 
 #if !defined(PBR_EVAL_NO_TERRAIN) && !defined(PBR_EVAL_MODEL_ONLY)
 #include "terrain_pbr.glsl"
+#endif
+
+#if !defined(PBR_EVAL_NO_ARCH) && !defined(PBR_EVAL_MODEL_ONLY)
+#include "arch_pbr.glsl"
 #endif
 
 #if !defined(PBR_EVAL_NO_SCENERY) && !defined(PBR_EVAL_BSP_ONLY)
@@ -1114,6 +1125,55 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             surf.toksvig_a2 = 0.0;
             surf.aux_weight = 0.0;
             surf.foliage = false;
+            surf.disable_toksvig = true;
+            return surf;
+        }
+#endif
+
+#ifdef ARCH_PBR_GLSL
+        if (hot.astra_fam == PT_MAT_SCENERY_FAMILY_ARCH &&
+            (hot.flags & PBR_MAT_IS_DYNAMIC_MIRROR) == 0u &&
+            (ctx.is_primary || ctx.is_specular_path))
+        {
+            int arch_quality = ctx.is_primary ? 2 : 1;
+            float raw_mask = clamp(mask * bump_alpha *
+                (bump_is_spec ? dot(bump_spec.rgb, vec3(0.2126, 0.7152, 0.0722)) : 1.0), 0.0, 1.0);
+            float cur_r = ((hot.flags & PBR_MAT_HAS_CURATED_ROUGH) != 0u) ? hot.curated_rough : -1.0;
+            float cur_refl = ((hot.flags & PBR_MAT_HAS_CURATED_REFL) != 0u) ? hot.curated_refl : -1.0;
+            vec4 spec_tint = ((hot.flags & PBR_MAT_HAS_SPEC_TINT) != 0u) ? hot.spec_tint : vec4(0.0);
+            bool has_spec_flag = (hot.flags & PBR_MAT_HAS_SPECULAR) != 0u;
+
+            vec3 arch_diff, arch_n, arch_f0, arch_f90;
+            float arch_rough;
+            arch_pbr_eval(
+                arch_quality, hot.astra_prof,
+                has_albedo, hot.albedo_slot, has_normal, has_spec_flag,
+                base_uv, ctx.dst_dx, ctx.dst_dy, ctx.has_derivs,
+                ctx.world_pos, ctx.eye, ctx.view_dir, ctx.geo_n, shaded,
+                ctx.tbn, ctx.dpx, ctx.dpy, max(ctx.cone_width, 1.0e-5),
+                t0.rgb, max(diffuse, vec3(0.0)), max(emission, vec3(0.0)),
+                raw_mask, hot.f0_perp, hot.base_roughness, cur_r, cur_refl, spec_tint,
+                arch_diff, arch_n, arch_rough, arch_f0, arch_f90);
+
+            vec3 final_arch_n = normalize(arch_n);
+            if (!ctx.is_primary)
+            {
+                vec3 bumped = final_arch_n * (dot(final_arch_n, ctx.flat_n) < 0.0 ? -1.0 : 1.0);
+                final_arch_n = dot(bumped, bumped) > 0.5 ? normalize(bumped) : ctx.geo_n;
+                if (dot(final_arch_n, ctx.view_dir) <= 0.0)
+                    final_arch_n = ctx.flat_n;
+            }
+
+            surf.diffuse = max(arch_diff, vec3(0.0));
+            surf.f0 = clamp(arch_f0, vec3(0.0), vec3(1.0));
+            surf.f90 = clamp(arch_f90, vec3(0.0), vec3(1.0));
+            surf.emission = max(emission, vec3(0.0));
+            surf.normal = final_arch_n;
+            surf.roughness = clamp(arch_rough, 0.0, 1.0);
+            surf.toksvig_a2 = 0.0;
+            surf.aux_weight = surf.foliage
+                ? ((cold.clearcoat_or_trans > 0.001) ? clamp(cold.clearcoat_or_trans, 0.0, 0.50) : 0.16)
+                : 0.0;
             surf.disable_toksvig = true;
             return surf;
         }

@@ -5,4 +5,5 @@
 #extension GL_GOOGLE_include_directive : require
 #define SER_MODEL_HIT 0
 #define SER_DIFFUSE_ONLY 1
+#define PBR_EVAL_NO_ARCH
 #include "lt2_pt_ser_shade_core.glsl"

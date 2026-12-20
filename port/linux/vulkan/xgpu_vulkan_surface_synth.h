@@ -102,6 +102,9 @@ int xgpu_vulkan_surface_synth_resolve(const char *material_name,
 #define XGPU_SURFACE_SYNTH_TERRAIN_BAKE_SIZE 512u
 #define XGPU_SURFACE_SYNTH_TERRAIN_LUT_MAT_ID 4095u
 #define XGPU_SURFACE_SYNTH_TERRAIN_LUT_MAGIC 0x54455200u
+#define XGPU_SURFACE_SYNTH_ARCH_BAKE_SIZE 512u
+#define XGPU_SURFACE_SYNTH_ARCH_LUT_MAT_ID 4094u
+#define XGPU_SURFACE_SYNTH_ARCH_LUT_MAGIC 0x41524300u
 
 /* Advance the LRU frame counter and run bounded load-time Human, Chief, FP weapon/hand,
  * and tileable terrain/rock PBR LUT baking with Toksvig mips once per scenery_gen (called

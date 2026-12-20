@@ -396,6 +396,7 @@ def test_glsl_bucket_and_family_parity(manifest_data):
         "VEHICLES_COV_HEAVY": "3",
         "PROPS_COV": "4",
         "ACTORS_FP": "5",
+        "ARCH": "7",
     }
 
     c_fams = {

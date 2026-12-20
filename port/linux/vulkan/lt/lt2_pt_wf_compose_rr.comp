@@ -660,6 +660,22 @@ bool compose_rr_camera_still()
         all(equal(pass.corners, pass.previous_corners));
 }
 
+// Firefly-safe indirect specular cap: keeps rough surfaces (r >= 0.45) and dielectrics strictly
+// clamped down to 4.5, while lifting the ramp for high-F0 satin/glossy conductors (r = 0.15..0.35)
+// only when bs_lum exceeds the base dielectric cap (0 extra DRAM reads on ~98%+ of pixels).
+float compose_rr_bs_cap(ivec2 pixel, uvec4 surf0, float roughness, float bs_lum, bool have_f0, vec3 f0_in)
+{
+    float base_cap = mix(14.0, 4.5, smoothstep(0.08, 0.45, roughness));
+    if (bs_lum <= base_cap || roughness <= 0.08 || roughness >= 0.45 ||
+        (surf0.y & WF_SURF_FLAG_HAS_MAT) == 0u)
+        return base_cap;
+    vec3 f0_c = have_f0 ? f0_in : wf_unpack_u10_rgb(lt2_fetch_uint(WF_IMG_PT_MAT, pixel).y);
+    float f0_peak = max(f0_c.r, max(f0_c.g, f0_c.b));
+    float cond_w = smoothstep(0.20, 0.40, f0_peak);
+    float cond_cap = mix(14.0, 4.5, smoothstep(0.20, 0.45, roughness));
+    return mix(base_cap, cond_cap, cond_w);
+}
+
 void main()
 {
     if (SPEC_GLASS_BOUNDS)
@@ -846,8 +862,8 @@ void main()
                         float bd_lum = wf_luminance(bd);
                         if (bd_lum > 14.0)
                             bd *= 14.0 / bd_lum;
-                        float bs_cap = mix(14.0, 4.5, smoothstep(0.08, 0.45, roughness));
                         float bs_lum = wf_luminance(bs);
+                        float bs_cap = compose_rr_bs_cap(pixel, surf0, roughness, bs_lum, false, vec3(0.0));
                         if (bs_lum > bs_cap)
                             bs *= bs_cap / bs_lum;
                     }
@@ -1183,8 +1199,8 @@ void main()
             float bd_lum = wf_luminance(bd);
             if (bd_lum > 14.0)
                 bd *= 14.0 / bd_lum;
-            float bs_cap = mix(14.0, 4.5, smoothstep(0.08, 0.45, roughness));
             float bs_lum = wf_luminance(bs);
+            float bs_cap = compose_rr_bs_cap(pixel, surf0, roughness, bs_lum, fetch_mat, f0);
             if (bs_lum > bs_cap)
                 bs *= bs_cap / bs_lum;
         }

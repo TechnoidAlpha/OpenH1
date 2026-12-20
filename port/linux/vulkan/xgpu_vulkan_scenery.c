@@ -21,6 +21,13 @@ tools/rock_study/contact.py).
 #include "host.h"
 #endif
 
+#ifndef XGPU_WORLD_RT_EVAL_BIT_ALPHA_TESTED
+#define XGPU_WORLD_RT_EVAL_BIT_ALPHA_TESTED         (1u << 10u)
+#define XGPU_WORLD_RT_EVAL_BIT_SPECULAR_EXTRA_SHINY (1u << 17u)
+#define XGPU_WORLD_RT_EVAL_BIT_REFLECTION           (1u << 19u)
+#define XGPU_WORLD_RT_EVAL_BIT_DYNAMIC_MIRROR       (1u << 21u)
+#endif
+
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -1093,6 +1100,262 @@ void xgpu_vulkan_scenery_classify_shader_u8(const char *name, uint32_t map_biome
 	uint8_t *out_family, uint8_t *out_profile)
 {
 	xgpu_vulkan_scenery_classify_shader_ex_u8(name, map_biome, 0, out_family, out_profile);
+}
+
+/* ---------- Deterministic Halo CE Architecture Classifier (XGPU_SCENERY_FAMILY_ARCH = 26u) */
+
+static int scenery_is_arch_excluded(const char *folded, const char *leaf)
+{
+	if (!folded || !folded[0] || !leaf || !leaf[0])
+		return 1;
+	if (scenery_is_non_bsp_path(folded))
+		return 1;
+	if (strncmp(folded, "levels/ui/", 10) == 0 || strstr(folded, "cinematics/") != NULL)
+		return 1;
+	/* Never override sky, backdrop, water, glass, mirrors, energy fields, or lamp fixtures. */
+	if (strstr(leaf, "domesky") != NULL || strstr(leaf, "skybox") != NULL ||
+		strstr(leaf, "backdrop") != NULL || scenery_has_token(leaf, "sky"))
+		return 1;
+	if (strstr(leaf, "water") != NULL || strstr(leaf, "icefall") != NULL ||
+		strstr(leaf, "coolant") != NULL)
+		return 1;
+	if (strstr(leaf, "glass") != NULL || strstr(leaf, "window") != NULL ||
+		strstr(leaf, "mirror") != NULL)
+		return 1;
+	if (strstr(leaf, "shaftenergy") != NULL || strstr(leaf, "tubeenergy") != NULL ||
+		strstr(leaf, "forcefield") != NULL || strstr(leaf, "holo") != NULL ||
+		scenery_has_token(leaf, "energy") || scenery_has_token(leaf, "shield"))
+		return 1;
+	if (scenery_has_token(leaf, "light") || scenery_has_token(leaf, "lights") ||
+		strstr(leaf, "light_") != NULL || strstr(leaf, "_light") != NULL ||
+		strstr(leaf, "c10light") != NULL || strstr(leaf, "c20light") != NULL ||
+		strstr(leaf, "a30light") != NULL || strstr(leaf, "greenlight") != NULL ||
+		strstr(leaf, "circlelight") != NULL || strstr(leaf, "spacelight") != NULL ||
+		strstr(leaf, "pitlights") != NULL || strstr(leaf, "crevlight") != NULL ||
+		strstr(leaf, "flashlight") != NULL || strstr(leaf, "foglamp") != NULL ||
+		strstr(leaf, "flourescent") != NULL || strstr(leaf, "fluorescent") != NULL ||
+		strstr(leaf, "halogen") != NULL || strstr(leaf, "siren") != NULL ||
+		strstr(leaf, "flare") != NULL)
+		return 1;
+	/* Never hijack outdoor terrain or cliff shaders even if HALO_SCENERY_TERRAIN/CLIFFS=0. */
+	if (scenery_is_terrain_pbr_shader(folded) || scenery_classify_cliff_shader(folded, UINT32_MAX, NULL))
+		return 1;
+	return 0;
+}
+
+static uint32_t scenery_resolve_arch_faction(const char *folded, const char *leaf)
+{
+	static const char *const cov_prefixes[] = {
+		"levels/a50/",
+		"levels/d20/",
+		"levels/test/chillout/",
+		"levels/test/boardingaction/",
+	};
+	static const char *const unsc_prefixes[] = {
+		"levels/a10/",
+		"levels/d40/",
+		"levels/test/longest/",
+		"levels/test/ratrace/",
+		"levels/test/prisoner/",
+		"levels/test/hangemhigh/",
+	};
+	static const char *const forerunner_prefixes[] = {
+		"levels/a30/",
+		"levels/b30/",
+		"levels/b40/",
+		"levels/c10/",
+		"levels/c20/",
+		"levels/c40/",
+		"levels/test/bloodgulch/",
+		"levels/test/sidewinder/",
+		"levels/test/beavercreek/",
+		"levels/test/battlecreek/",
+		"levels/test/wizard/",
+		"levels/test/carousel/",
+		"levels/test/derelict/",
+		"levels/test/damnation/",
+		"levels/test/icefields/",
+		"levels/test/timberland/",
+		"levels/test/infinity/",
+		"levels/test/deathisland/",
+		"levels/test/gephyrophobia/",
+		"levels/test/dangercanyon/",
+		"levels/test/danger_canyon/",
+	};
+	size_t i;
+
+	/* 1. Flood biomass (highest priority; overrides c10/c20/d20 host prefixes, never bloodgulch/). */
+	if (strstr(leaf, "flood") != NULL || strstr(folded, "/flood") != NULL ||
+		strstr(leaf, "flesh") != NULL || strstr(leaf, "biomass") != NULL ||
+		strstr(leaf, "tendril") != NULL || strstr(leaf, "pustule") != NULL ||
+		strstr(leaf, "slime") != NULL || strstr(leaf, "organic") != NULL ||
+		strstr(leaf, "spore") != NULL || strstr(leaf, "infection") != NULL ||
+		strstr(leaf, "infest") != NULL || scenery_has_token(leaf, "guts") ||
+		scenery_has_token(leaf, "meat"))
+		return XGPU_ARCH_FACTION_FLOOD;
+
+	/* 2. Explicit unambiguous faction shader tokens override level prefix. */
+	if (strstr(leaf, "covenant") != NULL || strstr(leaf, "cov_") != NULL ||
+		strstr(leaf, "cov ") != NULL || strstr(leaf, "c_metal") != NULL ||
+		strstr(leaf, "c_floor") != NULL || strstr(leaf, "c_wall") != NULL ||
+		strstr(leaf, "c_trim") != NULL || strstr(leaf, "purple") != NULL ||
+		strstr(leaf, "plasma") != NULL || strstr(leaf, "chillout") != NULL ||
+		strstr(leaf, "boardingaction") != NULL || strstr(leaf, "boarding ") != NULL)
+		return XGPU_ARCH_FACTION_COVENANT;
+
+	if (scenery_has_token(leaf, "human") || scenery_has_token(leaf, "unsc") ||
+		scenery_has_token(leaf, "poa") || strstr(leaf, "autumn") != NULL ||
+		strstr(leaf, "bulkhead") != NULL || strstr(leaf, "cargo") != NULL ||
+		strstr(leaf, "hangar") != NULL || strstr(leaf, "cryo") != NULL ||
+		strstr(leaf, "cafeteria") != NULL || strstr(leaf, "armory") != NULL ||
+		scenery_has_token(leaf, "steel") || strstr(leaf, "diamond") != NULL ||
+		strstr(leaf, "tread") != NULL || scenery_has_token(leaf, "duct") ||
+		scenery_has_token(leaf, "vent") || strstr(leaf, "hazard") != NULL ||
+		strstr(leaf, "stripe") != NULL || strstr(leaf, "caution") != NULL ||
+		strstr(leaf, "longest") != NULL || strstr(leaf, "ratrace") != NULL ||
+		strstr(leaf, "prisoner") != NULL)
+		return XGPU_ARCH_FACTION_UNSC;
+
+	if (strstr(leaf, "forerunner") != NULL || strstr(leaf, "basalt") != NULL ||
+		strstr(leaf, "obelisk") != NULL || strstr(leaf, "teleporter") != NULL ||
+		strstr(leaf, "library") != NULL || strstr(leaf, "copper") != NULL)
+		return XGPU_ARCH_FACTION_FORERUNNER;
+
+	/* 3. Level-prefix architectural faction prior. */
+	for (i = 0; i < sizeof(cov_prefixes) / sizeof(cov_prefixes[0]); i++)
+	{
+		if (strstr(folded, cov_prefixes[i]) != NULL)
+			return XGPU_ARCH_FACTION_COVENANT;
+	}
+	for (i = 0; i < sizeof(unsc_prefixes) / sizeof(unsc_prefixes[0]); i++)
+	{
+		if (strstr(folded, unsc_prefixes[i]) != NULL)
+			return XGPU_ARCH_FACTION_UNSC;
+	}
+	for (i = 0; i < sizeof(forerunner_prefixes) / sizeof(forerunner_prefixes[0]); i++)
+	{
+		if (strstr(folded, forerunner_prefixes[i]) != NULL)
+			return XGPU_ARCH_FACTION_FORERUNNER;
+	}
+
+	/* 4. Secondary architectural tokens (Custom Edition maps without retail level prefixes). */
+	if (scenery_has_token(leaf, "pillar") || scenery_has_token(leaf, "deck") ||
+		scenery_has_token(leaf, "bridge") || strstr(leaf, "corridor") != NULL ||
+		scenery_has_token(leaf, "pipe") || scenery_has_token(leaf, "pipes"))
+		return XGPU_ARCH_FACTION_UNSC;
+
+	if (strstr(leaf, "metal plate") != NULL || strstr(leaf, "metal flat") != NULL ||
+		strstr(leaf, "metal panels") != NULL || strstr(leaf, "metal strips") != NULL ||
+		strstr(leaf, "metal_") != NULL || scenery_has_token(leaf, "ramp") ||
+		scenery_has_token(leaf, "base") || scenery_has_token(leaf, "pad") ||
+		strstr(leaf, "control") != NULL || strstr(leaf, "shaft") != NULL ||
+		scenery_has_token(leaf, "gold") || scenery_has_token(leaf, "trim") ||
+		strstr(leaf, "bevel") != NULL || scenery_has_token(leaf, "beam") ||
+		strstr(leaf, "concrete") != NULL)
+		return XGPU_ARCH_FACTION_FORERUNNER;
+
+	return XGPU_ARCH_FACTION_FORERUNNER;
+}
+
+static uint32_t scenery_resolve_arch_archetype(const char *leaf, uint32_t faction,
+	uint32_t eval_bits, float spec_bright, int has_normal)
+{
+	int is_alpha_tested = (eval_bits & XGPU_WORLD_RT_EVAL_BIT_ALPHA_TESTED) != 0u;
+	int is_reflective = (eval_bits & (XGPU_WORLD_RT_EVAL_BIT_REFLECTION |
+		XGPU_WORLD_RT_EVAL_BIT_SPECULAR_EXTRA_SHINY)) != 0u || spec_bright > 0.02f;
+	int has_masonry_word = strstr(leaf, "concrete") != NULL || strstr(leaf, "stone") != NULL ||
+		strstr(leaf, "brick") != NULL || strstr(leaf, "cement") != NULL ||
+		strstr(leaf, "plaster") != NULL || strstr(leaf, "stucco") != NULL ||
+		scenery_has_token(leaf, "tile") || strstr(leaf, "masonry") != NULL;
+
+	/* 1. Flood organic biomass */
+	if (faction == XGPU_ARCH_FACTION_FLOOD)
+		return XGPU_ARCH_TYPE_BIOMASS_FLESH;
+
+	/* 2. Alpha-tested grates, catwalks, grills, railings, fences */
+	if (is_alpha_tested || strstr(leaf, "grate") != NULL || strstr(leaf, "grill") != NULL ||
+		scenery_has_token(leaf, "mesh") || strstr(leaf, "catwalk") != NULL ||
+		strstr(leaf, "fence") != NULL || strstr(leaf, "railing") != NULL ||
+		strstr(leaf, "alpha test") != NULL || strstr(leaf, "alpha_test") != NULL)
+		return XGPU_ARCH_TYPE_GRATE_CUTOUT;
+
+	/* 3. Forerunner copper/bronze/gold alloy panels (e.g. c20) */
+	if (strstr(leaf, "copper") != NULL || strstr(leaf, "bronze") != NULL ||
+		scenery_has_token(leaf, "gold"))
+		return XGPU_ARCH_TYPE_COPPER_ALLOY;
+
+	/* 4. Reflective/metallic floors, decks, pads, landings — honor Bungie's reflection flag so
+	 * non-reflective stone/concrete roofs/floors (e.g. Blood Gulch base roof) stay matte stone! */
+	if (!has_masonry_word && is_reflective &&
+		(strstr(leaf, "floor") != NULL || scenery_has_token(leaf, "deck") ||
+		 scenery_has_token(leaf, "pad") || strstr(leaf, "landing") != NULL))
+		return XGPU_ARCH_TYPE_POLISHED_FLOOR;
+
+	/* 5. Structural trim strips, beams, girders, columns, conduits, pipes (reflective or metal) */
+	if ((is_reflective || strstr(leaf, "metal") != NULL || strstr(leaf, "steel") != NULL ||
+		 strstr(leaf, "pipe") != NULL || strstr(leaf, "conduit") != NULL ||
+		 strstr(leaf, "girder") != NULL || strstr(leaf, "beam") != NULL) &&
+		(strstr(leaf, "strip") != NULL || scenery_has_token(leaf, "trim") ||
+		 strstr(leaf, "border") != NULL || strstr(leaf, "frame") != NULL ||
+		 strstr(leaf, "bezel") != NULL || scenery_has_token(leaf, "beam") ||
+		 strstr(leaf, "girder") != NULL || strstr(leaf, "strut") != NULL ||
+		 strstr(leaf, "column") != NULL || scenery_has_token(leaf, "pillar") ||
+		 strstr(leaf, "conduit") != NULL || scenery_has_token(leaf, "pipe") ||
+		 scenery_has_token(leaf, "pipes") || scenery_has_token(leaf, "duct") ||
+		 scenery_has_token(leaf, "vent")))
+		return XGPU_ARCH_TYPE_TRIM_STRIP;
+
+	/* 6. Concrete, stone, masonry, Blood Gulch bases/roofs/teleporters */
+	if (has_masonry_word || strstr(leaf, "foundation") != NULL ||
+		strstr(leaf, "base_wall") != NULL || strstr(leaf, "base wall") != NULL ||
+		scenery_has_token(leaf, "roof") || strstr(leaf, "teleporter") != NULL ||
+		(scenery_has_token(leaf, "base") && !is_reflective) ||
+		(scenery_has_token(leaf, "ramp") && !is_reflective))
+		return XGPU_ARCH_TYPE_CONCRETE_STONE;
+
+	/* 7. Architectural metal panels, walls, bulkheads, doors, ceilings, hull plates.
+	 * Require Bungie's retail reflection/specular flag (or explicit metal/steel/hull/bulkhead/door)
+	 * so non-reflective weathered stone/concrete walls never turn into sun-blinding chrome! */
+	if (is_reflective ||
+		strstr(leaf, "metal") != NULL || scenery_has_token(leaf, "steel") ||
+		strstr(leaf, "bulkhead") != NULL || strstr(leaf, "hull") != NULL ||
+		strstr(leaf, "generator") != NULL ||
+		(has_normal && (strstr(leaf, "panel") != NULL || strstr(leaf, "door") != NULL)))
+		return XGPU_ARCH_TYPE_METAL_PANEL;
+
+	/* 8. Matte structural / weathered stone fallback (preserves Bungie Sobel seams + micro-grain) */
+	if (faction == XGPU_ARCH_FACTION_FORERUNNER)
+		return XGPU_ARCH_TYPE_CONCRETE_STONE;
+	return XGPU_ARCH_TYPE_MATTE_STRUCT;
+}
+
+int xgpu_vulkan_scenery_classify_arch_shader(const char *name, uint32_t eval_bits,
+	float spec_bright, int has_normal, uint32_t *out_profile)
+{
+	char folded[256];
+	const char *slash, *leaf;
+	uint32_t faction, archetype;
+
+	if (out_profile)
+		*out_profile = 0u;
+	if (!scenery_env_enabled("HALO_SCENERY_ARCH"))
+		return 0;
+	if (!name || !name[0])
+		return 0;
+	if ((eval_bits & XGPU_WORLD_RT_EVAL_BIT_DYNAMIC_MIRROR) != 0u)
+		return 0;
+
+	scenery_fold_copy(name, folded, sizeof(folded));
+	slash = strrchr(folded, '/');
+	leaf = slash ? (slash + 1) : folded;
+	if (scenery_is_arch_excluded(folded, leaf))
+		return 0;
+
+	faction = scenery_resolve_arch_faction(folded, leaf);
+	archetype = scenery_resolve_arch_archetype(leaf, faction, eval_bits, spec_bright, has_normal);
+	if (out_profile)
+		*out_profile = XGPU_ARCH_PACK_PROFILE(faction, archetype);
+	return 1;
 }
 
 int xgpu_vulkan_scenery_is_ground_shader(const char *name)

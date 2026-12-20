@@ -73,6 +73,12 @@ vec3 sec_back_origin(PtVertex v)
 
 vec3 sec_sharc_albedo(vec3 diffuse, vec3 orig_f0, float roughness)
 {
+    float f0_peak = max(orig_f0.r, max(orig_f0.g, orig_f0.b));
+    if (f0_peak >= 0.20)
+    {
+        float metal_w = mix(0.22, 0.55, smoothstep(0.18, 0.50, roughness));
+        return min(diffuse + orig_f0 * metal_w, vec3(0.95));
+    }
     float rough_metal_w = smoothstep(0.35, 0.65, roughness);
     return diffuse + orig_f0 * (0.45 * rough_metal_w);
 }

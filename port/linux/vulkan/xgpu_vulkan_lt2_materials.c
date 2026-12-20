@@ -48,7 +48,7 @@ aside.
 
 /* Compile-time consistency checks between xgpu_vulkan_scenery.h, xgpu_pbr_material_abi.h,
  * and the unified Astra asset study manifest (xgpu_vulkan_asset_manifest.h). */
-_Static_assert(XGPU_ASSET_FAMILY_MAX == XGPU_SCENERY_FAMILY_FP_SNIPER,
+_Static_assert(XGPU_ASSET_FAMILY_MAX == XGPU_SCENERY_FAMILY_ARCH,
 	"XGPU_ASSET_FAMILY_MAX must track the highest XGPU_SCENERY_FAMILY_* ID");
 _Static_assert(XGPU_ASSET_FAMILY_MAX <= PBR_HDR_ASTRA_FAM_MASK,
 	"All Astra scenery family IDs must fit in PbrMaterial header astra_fam (8 bits)");
@@ -1768,6 +1768,26 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 	else
 		surf = PBR_SURF_OPAQUE;
 
+	/* Deterministic Halo Architecture classification (PBR_DOMAIN_SENV only; never overrides
+	 * TERRAIN, CLIFF, WATER, MIRROR, GLASS, EMISSIVE_LAMP, FOLIAGE_THIN, or model shaders). */
+	if (domain == PBR_DOMAIN_SENV && astra_fam == XGPU_SCENERY_FAMILY_NONE &&
+		(surf == PBR_SURF_OPAQUE || surf == PBR_SURF_ALPHA_TEST) &&
+		materials.names[mid] && materials.names[mid][0])
+	{
+		uint32_t arch_prof = 0u;
+		uint32_t arch_eval_bits = eval_bits;
+
+		if ((flags & PBR_MAT_ALPHA_TESTED) != 0u)
+			arch_eval_bits |= XGPU_WORLD_RT_EVAL_BIT_ALPHA_TESTED;
+		if (xgpu_vulkan_scenery_classify_arch_shader(materials.names[mid], arch_eval_bits,
+			spec_bright, normal_slot != 0u, &arch_prof))
+		{
+			astra_fam = XGPU_SCENERY_FAMILY_ARCH & PBR_HDR_ASTRA_FAM_MASK;
+			astra_prof = arch_prof & PBR_HDR_ASTRA_PROF_MASK;
+			flags &= ~PBR_MAT_ALLOW_MICRO_ROCK;
+		}
+	}
+
 	/* Pack Cache Line 0 (bytes 0..63) */
 	out.header =
 		((domain     & PBR_HDR_DOMAIN_MASK)     << PBR_HDR_DOMAIN_SHIFT)     |
@@ -2214,9 +2234,27 @@ uint32_t xgpu_vulkan_lt2_material_scenery(uint32_t material, uint32_t *out_profi
 			*out_profile = 0u;
 		return 0u;
 	}
+	if (materials.scenery_family[material] != 0u)
+	{
+		if (out_profile)
+			*out_profile = (uint32_t)materials.scenery_profile[material];
+		return (uint32_t)materials.scenery_family[material];
+	}
+	if (!materials.pbr_synthetic[material])
+	{
+		uint32_t hdr = materials.pbr[material].header;
+		uint32_t fam = (hdr >> PBR_HDR_ASTRA_FAM_SHIFT) & PBR_HDR_ASTRA_FAM_MASK;
+
+		if (fam == XGPU_SCENERY_FAMILY_ARCH)
+		{
+			if (out_profile)
+				*out_profile = (hdr >> PBR_HDR_ASTRA_PROF_SHIFT) & PBR_HDR_ASTRA_PROF_MASK;
+			return fam;
+		}
+	}
 	if (out_profile)
-		*out_profile = (uint32_t)materials.scenery_profile[material];
-	return (uint32_t)materials.scenery_family[material];
+		*out_profile = 0u;
+	return 0u;
 }
 
 uint32_t xgpu_vulkan_lt2_materials_scenery_gen(void)

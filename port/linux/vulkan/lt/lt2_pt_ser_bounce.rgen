@@ -1239,16 +1239,20 @@ void main()
                                     uint mat_pbr_flags = mat_id < LT2_MATERIALS_MOST ? LT2_PBR_WORD(mat_id, 1u) : 0u;
                                     bool mat_can_sharc = (mat_id >= LT2_MATERIALS_MOST) ||
                                         ((mat_pbr_flags & (1u << 28u)) != 0u);
-                                    // Hit-surface roughness from Cache Line 0 of PbrMaterial: brushed/satin Forerunner
-                                    // walls (roughness >= 0.30) carry EVAL_REFLECTION in Halo tags, yet their
-                                    // secondary radiance is diffuse + broad rough-metal already stored in SHaRC.
+                                    // Hit-surface roughness from Cache Line 0 of PbrMaterial: rough/matte dielectric
+                                    // walls (roughness >= 0.30) resolve cleanly from SHaRC, while brushed/satin
+                                    // conductors (IS_CONDUCTOR && hit_rough < 0.40) stay on rchit unless wide_blur
+                                    // so reflected corridor walls keep direct lamp specular and Bounce-2 reflections.
                                     float hit_rough = mat_id < LT2_MATERIALS_MOST
                                         ? ((mat_pbr_flags & LT2_PBR_FLAG_HAS_CURATED_ROUGH) != 0u
                                             ? unpackHalf2x16(LT2_PBR_WORD(mat_id, 11u)).x
                                             : unpackHalf2x16(LT2_PBR_WORD(mat_id, 8u)).y)
                                         : 0.0;
-                                    bool allow_refl_hit = wide_blur || (mat_id < LT2_MATERIALS_MOST && hit_rough >= 0.30);
-                                    bool can_cache = mat_can_sharc && (ev_class == EVAL_CLASS_ENVIRONMENT
+                                    bool hit_satin_conductor = (mat_id < LT2_MATERIALS_MOST) &&
+                                        ((mat_pbr_flags & LT2_PBR_FLAG_IS_CONDUCTOR) != 0u) && hit_rough < 0.40;
+                                    bool allow_refl_hit = wide_blur ||
+                                        (mat_id < LT2_MATERIALS_MOST && !hit_satin_conductor && hit_rough >= 0.30);
+                                    bool can_cache = mat_can_sharc && (wide_blur || !hit_satin_conductor) && (ev_class == EVAL_CLASS_ENVIRONMENT
                                         ? ((ev_bits & (EVAL_DYNAMIC_MIRROR | EVAL_SELF_ILLUMINATION)) == 0u &&
                                             !(uintBitsToFloat(table.words[ev_at + 31u]) > 0.0) &&
                                             (allow_refl_hit || ((ev_bits & EVAL_REFLECTION) == 0u &&

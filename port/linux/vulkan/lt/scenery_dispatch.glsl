@@ -116,6 +116,9 @@
 #ifndef PT_MAT_SCENERY_FAMILY_FP_SNIPER
 #define PT_MAT_SCENERY_FAMILY_FP_SNIPER   25u
 #endif
+#ifndef PT_MAT_SCENERY_FAMILY_ARCH
+#define PT_MAT_SCENERY_FAMILY_ARCH        26u
+#endif
 
 #define SCENERY_SHADE_BUCKET_TERRAIN            0u
 #define SCENERY_SHADE_BUCKET_VEHICLES_UNSC      1u
@@ -123,10 +126,11 @@
 #define SCENERY_SHADE_BUCKET_VEHICLES_COV_HEAVY 3u
 #define SCENERY_SHADE_BUCKET_PROPS_COV          4u
 #define SCENERY_SHADE_BUCKET_ACTORS_FP          5u
+#define SCENERY_SHADE_BUCKET_ARCH               7u
 #define SCENERY_SHADE_BUCKET_FAST               (~0u)
 
 // Primary compute shade bucket classifier (single source of truth shared across
-// lt2_pt_primary_shade_{fast,terrain,vehicles_unsc,vehicles_cov_light,vehicles_cov_heavy,props_cov,actors}.comp):
+// lt2_pt_primary_shade_{fast,arch,terrain,vehicles_unsc,vehicles_cov_light,vehicles_cov_heavy,props_cov,actors}.comp):
 //   0u  = TERRAIN            (TERRAIN, CLIFF, ROCK, FLORA_BARK, FLORA_LEAF)
 //   1u  = VEHICLES_UNSC      (WARTHOG, PELICAN, SCORPION, BUMBLEBEE)
 //   2u  = VEHICLES_COV_LIGHT (GHOST, BANSHEE)
@@ -134,6 +138,7 @@
 //   4u  = PROPS_COV          (COV_SCENERY, PICKUPS)
 //   5u  = ACTORS_FP          (is_fp, FP weapons, FRAG_GRENADE, JACKAL, HUMAN,
 //                             relief/rubber-metal, or any future unrecognized astra_fam != 0)
+//   7u  = ARCH               (BSP architecture: Forerunner / Covenant / UNSC / Flood)
 //   ~0u = FAST               (plain pixel: non-FP, astra_fam == 0, no relief/rubber-metal)
 uint scenery_primary_shade_bucket(uint fam, bool has_relief_or_rm, bool is_fp)
 {
@@ -141,6 +146,8 @@ uint scenery_primary_shade_bucket(uint fam, bool has_relief_or_rm, bool is_fp)
         return SCENERY_SHADE_BUCKET_ACTORS_FP;
     if (fam == PT_MAT_SCENERY_FAMILY_NONE)
         return has_relief_or_rm ? SCENERY_SHADE_BUCKET_ACTORS_FP : SCENERY_SHADE_BUCKET_FAST;
+    if (fam == PT_MAT_SCENERY_FAMILY_ARCH)
+        return SCENERY_SHADE_BUCKET_ARCH;
     if (fam == PT_MAT_SCENERY_FAMILY_TERRAIN ||
         fam == PT_MAT_SCENERY_FAMILY_CLIFF ||
         fam == PT_MAT_SCENERY_FAMILY_ROCK ||

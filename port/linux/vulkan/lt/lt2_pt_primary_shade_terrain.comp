@@ -16,9 +16,10 @@
 #define MATERIAL_NO_HITS
 #define MATERIAL_PT ((primary_u.counts.z & 1u) != 0u)
 #define SCENERY_DISPATCH_ONLY_TERRAIN
+#define PBR_EVAL_NO_ARCH
 #define PBR_EVAL_NO_RELIEF
 #define SHADE_BUCKET_INDEX 0u
-#define SHADE_BUCKET_COUNT 7u
+#define SHADE_BUCKET_COUNT 8u
 
 layout(local_size_x = 8, local_size_y = 8) in;
 

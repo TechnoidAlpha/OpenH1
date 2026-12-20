@@ -49,6 +49,31 @@ finishes (lt/fp_weapon_finish.glsl).
 #define XGPU_SCENERY_FAMILY_HUMAN        23u
 #define XGPU_SCENERY_FAMILY_CHIEF        24u
 #define XGPU_SCENERY_FAMILY_FP_SNIPER    25u
+#define XGPU_SCENERY_FAMILY_ARCH         26u
+
+/* Halo Architecture (PBR_DOMAIN_SENV) 8-bit astra_prof encoding:
+ *   bits 5..7: faction   (0..3 = XGPU_ARCH_FACTION_*)
+ *   bits 0..4: archetype (0..7 = XGPU_ARCH_TYPE_*) */
+#define XGPU_ARCH_FACTION_SHIFT          5u
+#define XGPU_ARCH_FACTION_MASK           0x07u
+#define XGPU_ARCH_TYPE_MASK              0x1Fu
+#define XGPU_ARCH_PACK_PROFILE(faction, archetype) \
+	((((uint32_t)(faction) & XGPU_ARCH_FACTION_MASK) << XGPU_ARCH_FACTION_SHIFT) | \
+	 ((uint32_t)(archetype) & XGPU_ARCH_TYPE_MASK))
+
+#define XGPU_ARCH_FACTION_FORERUNNER     0u
+#define XGPU_ARCH_FACTION_COVENANT       1u
+#define XGPU_ARCH_FACTION_UNSC           2u
+#define XGPU_ARCH_FACTION_FLOOD          3u
+
+#define XGPU_ARCH_TYPE_METAL_PANEL       0u
+#define XGPU_ARCH_TYPE_POLISHED_FLOOR    1u
+#define XGPU_ARCH_TYPE_TRIM_STRIP        2u
+#define XGPU_ARCH_TYPE_CONCRETE_STONE    3u
+#define XGPU_ARCH_TYPE_COPPER_ALLOY      4u
+#define XGPU_ARCH_TYPE_GRATE_CUTOUT      5u
+#define XGPU_ARCH_TYPE_BIOMASS_FLESH     6u
+#define XGPU_ARCH_TYPE_MATTE_STRUCT      7u
 
 /* Rock biome profiles (matching lt/scenery_rock.glsl, 0..4 backward-compatible with clutter/terrain) */
 #define XGPU_SCENERY_ROCK_BEACH              0u
@@ -232,6 +257,13 @@ void xgpu_vulkan_scenery_classify_shader_u8(const char *name, uint32_t map_biome
 
 void xgpu_vulkan_scenery_classify_shader_ex_u8(const char *name, uint32_t map_biome,
 	int is_campaign, uint8_t *out_family, uint8_t *out_profile);
+
+/* Classify an unclassified PBR_DOMAIN_SENV architectural shader tag path into
+ * XGPU_SCENERY_FAMILY_ARCH (26u) with 8-bit astra_prof = (faction << 5) | archetype.
+ * Guarded by HALO_SCENERY_ARCH (default ON = 1). Returns 1 on match and writes
+ * *out_profile if non-NULL; returns 0 for non-BSP, sky, water, glass, mirror, or lamps. */
+int xgpu_vulkan_scenery_classify_arch_shader(const char *name, uint32_t eval_bits,
+	float spec_bright, int has_normal, uint32_t *out_profile);
 
 /* Return 1 if shader name is a walkable ground/terrain shader for rock contact. */
 int xgpu_vulkan_scenery_is_ground_shader(const char *name);

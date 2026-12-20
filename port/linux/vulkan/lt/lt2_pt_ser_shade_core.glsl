@@ -14,7 +14,7 @@
 //     - lt2_pt_ser_model.rchit      (SER_MODEL_HIT = 1)
 //     Bounce-1 specular/glossy hit groups: Canonical PBR (PBR_EVAL_NO_TERRAIN + PBR_EVAL_NO_RELIEF,
 //     keeps full normal maps), Kulla-Conty GGX energy compensation, ReGIR -> Light BVH static
-//     lamps + sun/changing, SHaRC, smooth glossy (<0.22) handoff to Hardware SER Phase 2 (Role 2).
+//     lamps + sun/changing, SHaRC, smooth glossy (<0.22) & brushed conductor (<0.36) handoff to Phase 2 (Role 2).
 //
 //   Role 2 (SER_BOUNCE2_TERMINAL = 1):
 //     - lt2_pt_ser_bsp_b2.rchit     (SER_MODEL_HIT = 0)
@@ -324,7 +324,7 @@ void sec_shade_vertex_b2_terminal(PtVertex v, vec3 emission_if_delta, vec3 prima
 
     float f0_peak = max(v.f0.r, max(v.f0.g, v.f0.b));
     bool glossy_surface = any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
-    bool need_direct_spec = glossy_surface && v.roughness < 0.35 && f0_peak >= 0.15;
+    bool need_direct_spec = glossy_surface && v.roughness < 0.36 && f0_peak >= 0.15;
 
     // Fast SHaRC check FIRST: diffuse/rough terminal hits early-out immediately with ZERO shadow rays!
     vec3 cached2 = vec3(0.0);
@@ -450,12 +450,15 @@ void sec_shade_vertex_b1_spec(PtVertex v, vec3 emission_if_delta, vec3 primary_w
     float fresnel_peak = max(sec_fresnel.r, max(sec_fresnel.g, sec_fresnel.b));
     vec3 spec_thru_est = vec3(pw_h) * vec3(rt_h) * sec_fresnel;
     float spec_thru_peak = max(spec_thru_est.r, max(spec_thru_est.g, spec_thru_est.b));
-    // Smooth glossy (<0.22) hands off cleanly to coherent Hardware SER Phase 2 (Role 2 Terminal Bounce-2);
-    // satin/rough glossy (>=0.22) terminates cleanly after Bounce-1 direct light + SHaRC (ZERO inline rayQueryEXT!).
-    bool smooth_spec_b2 = spec_mb_on && glossy_surface && v.roughness < 0.22 &&
-        fresnel_peak >= 0.04 && spec_thru_peak >= 0.022;
+    // Smooth glossy (<0.22) and crisp brushed conductors (f0 >= 0.30, <0.30 on specular paths,
+    // tightly throughput-gated >= 0.045) hand off cleanly to coherent Hardware SER Phase 2 (Role 2
+    // Terminal Bounce-2); rougher ceilings (>0.30) and matte walls pay 0 extra Bounce-2 rays.
+    bool smooth_spec_b2 = spec_mb_on && glossy_surface &&
+        ((v.roughness < 0.22 && fresnel_peak >= 0.04 && spec_thru_peak >= 0.022) ||
+         (specular_path && f0_peak >= 0.30 && v.roughness < 0.30 && spec_thru_peak >= 0.045));
 
-    bool is_glossy_conductor = f0_peak >= 0.20 && v.roughness < 0.22;
+    bool is_glossy_conductor = (f0_peak >= 0.20 && v.roughness < 0.22) ||
+        (f0_peak >= 0.30 && v.roughness < 0.30);
     if ((specular_path && is_glossy_conductor) || smooth_spec_b2)
         sharc_eligible = false;
 

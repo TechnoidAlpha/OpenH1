@@ -672,7 +672,9 @@ reason = "shared Forerunner hologram scenery projections: soft cyan holographic 
 
 ["levels/b40/shaders/b40_metal panels generator"]
 glow_light = 36
-reason = "b40/c40 animated cyan wall light strips draw at ~0.016 average radiance (x1 was invisible): x36 casts a clean cyan glow onto the corridor walls beside them"
+roughness = 0.28
+reflectance = 0.30
+reason = "b40/c40 animated cyan wall light strips draw at ~0.016 average radiance (x1 was invisible): x36 casts a clean cyan glow onto the corridor walls beside them; satin brushed metal finish matches sibling b30 metal panels generator"
 
 # ---------- the objects' glows' light (glow_light: lane D's moving glows and
 # the bake's still objects'; xgpu_vulkan_lt2_materials.c's
@@ -882,6 +884,12 @@ reflectance = 0.3
 body = 1
 reason = "the Covenant ship's narrow trim strips (a50, d20): as the wide ones"
 
+["levels/a50/shaders/covenant rounded caripace"]
+roughness = 0.22
+reflectance = 0.32
+body = 1
+reason = "the Covenant ship's curved violet carapace bulkheads and arches (a50, d20): glossy metal sheen over classic's purple body"
+
 ["levels/b30/shaders/metal plate floor"]
 roughness = 0.15
 reflectance = 0.50
@@ -931,6 +939,65 @@ reason = "the Forerunner trim strips (second set): as metal strips wide"
 roughness = 0.24
 reflectance = 0.28
 reason = "the Forerunner narrow trim strips: as metal strips wide"
+
+["levels/b30/shaders/metal strips decorative wide"]
+roughness = 0.26
+reflectance = 0.32
+reason = "Forerunner engraved circular-medallion trim bands (b30, b40, c10, c40, bloodgulch): brushed metal matching metal strips wide"
+
+["levels/b40/shaders/b40_bridgeramp"]
+roughness = 0.20
+reflectance = 0.42
+reason = "b40/c40 Forerunner bridge and corridor ramp decking: glossy brushed metal that catches overhead hall and bridge lighting"
+
+["levels/b40/shaders/b40_bridgeramp_mid"]
+roughness = 0.20
+reflectance = 0.42
+reason = "b40/c40 Forerunner bridge ramp center deck plates: matches b40_bridgeramp"
+
+["levels/b40/shaders/b40_metal plate floor ext"]
+roughness = 0.22
+reflectance = 0.40
+reason = "b40/c40 Forerunner threshold and walkway metal floor plates: slightly more weathered sibling of interior metal plate floor"
+
+["levels/b40/shaders/b40_metal strips narrow ext"]
+roughness = 0.28
+reflectance = 0.32
+reason = "b40/c40 Forerunner narrow perimeter trim strips: brushed Forerunner alloy matching metal strips narrow"
+
+["levels/c20/shaders/c20metal flat generic-x"]
+roughness = 0.24
+reflectance = 0.38
+reason = "c20 Library flat Forerunner metal walls and floors: brushed alloy sibling of metal flat generic-copper"
+
+["levels/c20/shaders/metal strips wide b"]
+roughness = 0.24
+reflectance = 0.34
+reason = "c20 Library wide metallic trim bands: brushed alloy matching b30 metal strips wide"
+
+["levels/a10/shaders/c board floor"]
+roughness = 0.22
+reflectance = 0.42
+body = 1
+reason = "a10 Pillar of Autumn bridge and command deck metal flooring (pb=0.75 in tag): glossy UNSC deck that reflects overhead fluorescents and consoles while keeping deck markings"
+
+["levels/a10/shaders/c board wall"]
+roughness = 0.28
+reflectance = 0.34
+body = 1
+reason = "a10 Pillar of Autumn bridge and command bulkhead metal panels (pb=0.75 in tag): satin brushed UNSC bulkhead sheen"
+
+["levels/a10/shaders/steel light"]
+roughness = 0.30
+reflectance = 0.36
+body = 1
+reason = "a10/d40 Pillar of Autumn light-steel structural plating and framing: satin brushed UNSC alloy"
+
+["levels/d40/shaders/large lt steel"]
+roughness = 0.30
+reflectance = 0.36
+body = 1
+reason = "a10/d40 Pillar of Autumn heavy light-steel bulkhead beams and deck framing: matches steel light"
 
 # ---------- Model relief mapping (host-fed POM + Sobel normals + cavity AO +
 # rubber/metal dual roughness in lt/material_draw.frag's MODEL path; zero cost

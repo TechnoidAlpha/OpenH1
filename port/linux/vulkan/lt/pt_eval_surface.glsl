@@ -100,8 +100,8 @@ void primary_pt_native_store(ivec2 pixel, vec3 raw_face, vec3 raw_n, float rough
         roughness = sqrt(sqrt(clamp(r2 * r2 + min(toksvig_a2, cap), 0.0, 1.0)));
     }
     float f0_peak = max(f0.r, max(f0.g, f0.b));
-    bool rough_fold = glossy_s && !mirror_s && !is_fp && rough_spec_fold_on && playable &&
-        roughness >= 0.65 && f0_peak < 0.25;
+    bool rough_fold = glossy_s && !mirror_s && !is_fp && rough_spec_fold_on &&
+        ((roughness >= 0.55 && f0_peak <= 0.15) || roughness >= 0.72);
     bool spec_el = glossy_s && !mirror_s && !rough_fold && roughness >= 0.045;
     bool has_mat = (store_owner != 0u) || glossy_s || foliage || (motion_w != 0u);
 
