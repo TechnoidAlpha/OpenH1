@@ -516,9 +516,13 @@ void main()
                 col = mix(col, soil_lin * mix(0.88, 0.44, wet), root_ground * 0.44);
             albedo = clamp(col * root_ao, vec3(0.022), vec3(0.66));
 
-            float dry_r = clamp(0.70 + 0.09 * grain + 0.04 * fleck - 0.08 * h, 0.58, 0.82);
+            // A scanned stone (xgpu_vulkan_terrain.c's clutter_emit_scan_stone) carries its scan's
+            // roughness as -uv.y, and its albedo pattern in the vertex colour
+            float dry_r = (v_uv.y < 0.0)
+                ? clamp(-v_uv.y + 0.04 * grain, 0.30, 0.97)
+                : clamp(0.70 + 0.09 * grain + 0.04 * fleck - 0.08 * h, 0.58, 0.82);
             float wet_r = mix(0.20, 0.085, film) + 0.025 * grain;
-            roughness = clamp(mix(dry_r, wet_r, max(wet * 0.88, film)), 0.08, 0.84);
+            roughness = clamp(mix(dry_r, wet_r, max(wet * 0.88, film)), 0.08, 0.97);
             f0 = vec3(mix(0.034, mix(0.044, 0.052, film), max(wet, film)));
             f90 = vec3(mix(0.42, mix(0.84, 0.96, film), max(wet, film)));
         }

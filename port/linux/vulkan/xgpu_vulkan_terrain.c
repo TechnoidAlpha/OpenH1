@@ -3700,6 +3700,222 @@ static int clutter_emit_wood_chip(struct clutter_builder *cb,
 	return 1;
 }
 
+/* The beach's scanned stones: Poly Haven's CC0 stone scans, each split into its stones, laid on its
+ * flattest side a third buried, as the scan (angular) and smoothed as the sea wears it (worn), at two
+ * details. beach_stones.bin, in HALO_PT_BEACH_SCAN's folder: u32 magic 'BSTN', u32 version 2, u32
+ * count, then per stone u32 flags (CLUTTER_SCAN_STONE_WORN, _COBBLE), u32 vertex and triangle counts,
+ * the vertices as 8 floats (position with half-length 1 and the ground at z 0, normal, the albedo's
+ * luminance relative to the stone's mean, roughness: both from the scan's maps around the vertex),
+ * the triangles as 3 u16. Without the file the beach keeps its procedural stones. */
+#define CLUTTER_SCAN_STONE_WORN    1u
+#define CLUTTER_SCAN_STONE_COBBLE  2u
+#define CLUTTER_SCAN_STONES_MAX    256u
+#define CLUTTER_SCAN_STONE_VERTS   1024u
+#define CLUTTER_SCAN_STONE_TRIS    2048u
+
+struct clutter_scan_stone
+{
+	uint32_t flags, v_count, t_count;
+	float *v;        /* 8 floats a vertex */
+	uint16_t *t;
+};
+
+static struct
+{
+	int tried;
+	uint32_t count;
+	struct clutter_scan_stone s[CLUTTER_SCAN_STONES_MAX];
+} g_scan_stones;
+
+static uint32_t clutter_scan_read_u32(const unsigned char *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void clutter_scan_stones_load(void)
+{
+	const char *dir = getenv("HALO_PT_BEACH_SCAN");
+	char path[1024];
+	unsigned char *blob = NULL;
+	long size;
+	size_t at, n;
+	uint32_t count, k;
+	FILE *f;
+
+	if (g_scan_stones.tried)
+		return;
+	g_scan_stones.tried = 1;
+	if (!dir || !dir[0] || snprintf(path, sizeof(path), "%s/beach_stones.bin", dir) >= (int)sizeof(path))
+		return;
+	f = fopen(path, "rb");
+	if (!f)
+		return;
+	if (fseek(f, 0, SEEK_END) == 0 && (size = ftell(f)) >= 12 && size <= (8L << 20) && fseek(f, 0, SEEK_SET) == 0)
+	{
+		blob = (unsigned char *)malloc((size_t)size);
+		if (blob && fread(blob, 1, (size_t)size, f) != (size_t)size)
+		{
+			free(blob);
+			blob = NULL;
+		}
+	}
+	fclose(f);
+	if (!blob)
+		return;
+	n = (size_t)size;
+	count = clutter_scan_read_u32(blob + 8);
+	if (clutter_scan_read_u32(blob) != 0x4E545342u || clutter_scan_read_u32(blob + 4) != 2u ||
+		count > CLUTTER_SCAN_STONES_MAX)
+		count = 0u;
+	at = 12u;
+	for (k = 0u; k < count; k++)
+	{
+		struct clutter_scan_stone *s = &g_scan_stones.s[g_scan_stones.count];
+		uint32_t vc, tc, i;
+		size_t vbytes, tbytes;
+		int ok = 1;
+
+		if (n - at < 12u)
+			break;
+		s->flags = clutter_scan_read_u32(blob + at);
+		vc = clutter_scan_read_u32(blob + at + 4u);
+		tc = clutter_scan_read_u32(blob + at + 8u);
+		at += 12u;
+		if (vc < 4u || vc > CLUTTER_SCAN_STONE_VERTS || tc < 4u || tc > CLUTTER_SCAN_STONE_TRIS)
+			break;
+		vbytes = (size_t)vc * 32u;
+		tbytes = (size_t)tc * 6u;
+		if (n - at < vbytes + tbytes)
+			break;
+		s->v = (float *)malloc(vbytes);
+		s->t = (uint16_t *)malloc(tbytes);
+		if (!s->v || !s->t)
+			ok = 0;
+		if (ok)
+		{
+			memcpy(s->v, blob + at, vbytes);
+			memcpy(s->t, blob + at + vbytes, tbytes);
+			for (i = 0u; ok && i < vc * 8u; i++)
+			{
+				float x = s->v[i];
+				uint32_t c = i & 7u;
+				if (!(x == x) || fabsf(x) > 4.0f || (c == 6u && !(x >= 0.2f && x <= 2.0f)) ||
+					(c == 7u && !(x >= 0.0f && x <= 1.0f)))
+					ok = 0;
+			}
+			for (i = 0u; ok && i < tc * 3u; i++)
+			{
+				if (s->t[i] >= vc)
+					ok = 0;
+			}
+		}
+		at += vbytes + tbytes;
+		if (!ok)
+		{
+			free(s->v);
+			free(s->t);
+			s->v = NULL;
+			s->t = NULL;
+			break;
+		}
+		s->v_count = vc;
+		s->t_count = tc;
+		g_scan_stones.count++;
+	}
+	free(blob);
+	fprintf(stderr, "[beach-scan] stones: %u of %u loaded from %s\n", g_scan_stones.count, count, path);
+}
+
+/* One scanned stone, chosen by seed among those of its kind (worn or angular; cobble detail above
+ * 2.2 cm of half-length), resting on surf_n at origin with half-length radius. Its vertices carry
+ * what the path tracer shades it with: the albedo (the tint's colour and level times the scan's
+ * relative luminance) in the colour words, and its roughness as -uv.y (procedural clutter keeps a
+ * seed in 0..1 there: a negative uv.y marks a scanned stone). 0 without the library. */
+static int clutter_emit_scan_stone(struct clutter_builder *cb,
+	const float origin[3], const float surf_n[3], float radius, float yaw,
+	const float tint[3], uint32_t seed, int worn, uint16_t mat_id)
+{
+	uint32_t want = (worn ? CLUTTER_SCAN_STONE_WORN : 0u) | (radius > 0.022f ? CLUTTER_SCAN_STONE_COBBLE : 0u);
+	uint32_t matches = 0u, pick, i, k;
+	const struct clutter_scan_stone *s = NULL;
+	float tx[3], ty[3], up[3] = { surf_n[0], surf_n[1], surf_n[2] };
+	float zmax = 1.0e-4f, mirror;
+	uint32_t base_v;
+
+	clutter_scan_stones_load();
+	for (k = 0u; k < g_scan_stones.count; k++)
+		matches += (g_scan_stones.s[k].flags == want) ? 1u : 0u;
+	if (matches == 0u)
+		return 0;
+	pick = terrain_hash_u32(seed ^ 0x5bd1e995u) % matches;
+	for (k = 0u; k < g_scan_stones.count; k++)
+	{
+		if (g_scan_stones.s[k].flags != want)
+			continue;
+		if (pick-- == 0u)
+		{
+			s = &g_scan_stones.s[k];
+			break;
+		}
+	}
+	if (!s || !clutter_builder_reserve(cb, s->v_count, s->t_count))
+		return 0;
+	{
+		float ref[3] = { cosf(yaw), sinf(yaw), 0.0f };
+		terrain_ortho_tangent(up, ref, tx);
+		ty[0] = up[1] * tx[2] - up[2] * tx[1];
+		ty[1] = up[2] * tx[0] - up[0] * tx[2];
+		ty[2] = up[0] * tx[1] - up[1] * tx[0];
+	}
+	/* Its mirror image half the time: twice the shapes */
+	mirror = (terrain_hash_u32(seed ^ 0x2f6b9e1du) & 1u) ? -1.0f : 1.0f;
+	for (i = 0u; i < s->v_count; i++)
+		if (s->v[i * 8u + 2u] > zmax)
+			zmax = s->v[i * 8u + 2u];
+
+	base_v = cb->v_count;
+	for (i = 0u; i < s->v_count; i++)
+	{
+		const float *sv = &s->v[i * 8u];
+		float lx = sv[0] * radius, ly = sv[1] * radius * mirror, lz = sv[2] * radius;
+		float nw[3], tw[3], nlen;
+		float rel = sv[6], rough = sv[7];
+		struct xgpu_terrain_rt_vertex *a = &cb->attr[base_v + i];
+
+		cb->pos[(base_v + i) * 3u + 0u] = origin[0] + tx[0] * lx + ty[0] * ly + up[0] * lz;
+		cb->pos[(base_v + i) * 3u + 1u] = origin[1] + tx[1] * lx + ty[1] * ly + up[1] * lz;
+		cb->pos[(base_v + i) * 3u + 2u] = origin[2] + tx[2] * lx + ty[2] * ly + up[2] * lz;
+		nw[0] = tx[0] * sv[3] + ty[0] * sv[4] * mirror + up[0] * sv[5];
+		nw[1] = tx[1] * sv[3] + ty[1] * sv[4] * mirror + up[1] * sv[5];
+		nw[2] = tx[2] * sv[3] + ty[2] * sv[4] * mirror + up[2] * sv[5];
+		nlen = sqrtf(nw[0] * nw[0] + nw[1] * nw[1] + nw[2] * nw[2]);
+		if (nlen > 1.0e-8f) { nw[0] /= nlen; nw[1] /= nlen; nw[2] /= nlen; }
+		else { nw[0] = up[0]; nw[1] = up[1]; nw[2] = up[2]; }
+		terrain_ortho_tangent(nw, tx, tw);
+
+		a->uv[0] = terrain_clampf(sv[2] / zmax, 0.0f, 1.0f);
+		a->uv[1] = -terrain_clampf(rough, 0.02f, 1.0f);
+		a->normal = terrain_encode_oct16(nw[0], nw[1], nw[2]);
+		a->tangent = terrain_encode_oct16(tw[0], tw[1], tw[2]);
+		/* Linear albedo below 0.6: word 4's high half then never reads as the terrain's AO tag (0xA000) */
+		a->lightmap_uv = terrain_pack_unorm2x16(terrain_clampf(tint[0] * rel, 0.015f, 0.60f),
+			terrain_clampf(tint[1] * rel, 0.015f, 0.60f));
+		/* Bit 0 of word 5 is the bitangent's sign (XGPU_WORLD_RT_VERTEX_BITANGENT_NEGATIVE): kept clear */
+		a->flags = terrain_pack_unorm2x16(terrain_clampf(tint[2] * rel, 0.015f, 0.60f), 0.0f) & ~1u;
+	}
+	cb->v_count += s->v_count;
+	for (i = 0u; i < s->t_count; i++)
+	{
+		uint32_t ti = cb->t_count++;
+		uint32_t a0 = s->t[i * 3u + 0u], a1 = s->t[i * 3u + 1u], a2 = s->t[i * 3u + 2u];
+		cb->idx[ti * 3u + 0u] = base_v + a0;
+		cb->idx[ti * 3u + 1u] = base_v + (mirror < 0.0f ? a2 : a1);
+		cb->idx[ti * 3u + 2u] = base_v + (mirror < 0.0f ? a1 : a2);
+		cb->mat[ti] = mat_id;
+	}
+	return 1;
+}
+
 /* Primitive 9b: Astra-inspired weathered coastal pebble (nacre/land.py:97-208).
  * 3-ring rounded stone + apex (sides=6: 19 verts/30 tris; sides=7: 22 verts/35 tris) intersected
  * with two tilted fracture planes, bevel-relaxed along the upper rings, deeply buried at the base
@@ -4915,8 +5131,11 @@ static int clutter_build_proto_from_spec(uint32_t biome, const struct terrain_pr
 			float rad = (0.0130f + 0.0340f * (r0 * r0 * r0)) * spec->height_scale;
 			float tint[3];
 			clutter_coastal_stone_tint(hs2, tint);
-			(void)clutter_emit_coastal_pebble(&cb, origin, up_z, rad, 0.60f + 0.36f * r1,
-				0.36f + 0.22f * r2, r2 * (2.0f * (float)M_PI), tint, hs, 7, XGPU_TERRAIN_CLUTTER_MAT_PEBBLE);
+			/* By the boulders: the scans as they are, broken and angular */
+			if (!clutter_emit_scan_stone(&cb, origin, up_z, rad, r2 * (2.0f * (float)M_PI), tint, hs, 0,
+					XGPU_TERRAIN_CLUTTER_MAT_PEBBLE))
+				(void)clutter_emit_coastal_pebble(&cb, origin, up_z, rad, 0.60f + 0.36f * r1,
+					0.36f + 0.22f * r2, r2 * (2.0f * (float)M_PI), tint, hs, 7, XGPU_TERRAIN_CLUTTER_MAT_PEBBLE);
 		}
 		for (i = 0u; i < NUM_PEBBLES; i++)
 		{
@@ -4931,8 +5150,10 @@ static int clutter_build_proto_from_spec(uint32_t biome, const struct terrain_pr
 			float rad = (0.0070f + 0.0110f * (r0 * r0)) * spec->height_scale;
 			float tint[3];
 			clutter_coastal_stone_tint(hs2, tint);
-			(void)clutter_emit_coastal_pebble(&cb, origin, up_z, rad, 0.58f + 0.38f * r1,
-				0.38f + 0.24f * r2, r1 * (2.0f * (float)M_PI), tint, hs, 6, XGPU_TERRAIN_CLUTTER_MAT_PEBBLE);
+			if (!clutter_emit_scan_stone(&cb, origin, up_z, rad, r1 * (2.0f * (float)M_PI), tint, hs, 0,
+					XGPU_TERRAIN_CLUTTER_MAT_PEBBLE))
+				(void)clutter_emit_coastal_pebble(&cb, origin, up_z, rad, 0.58f + 0.38f * r1,
+					0.38f + 0.24f * r2, r1 * (2.0f * (float)M_PI), tint, hs, 6, XGPU_TERRAIN_CLUTTER_MAT_PEBBLE);
 		}
 		for (i = 0u; i < NUM_GRAVEL; i++)
 		{
@@ -4989,8 +5210,11 @@ static int clutter_build_proto_from_spec(uint32_t biome, const struct terrain_pr
 			float rad = (0.0075f + 0.0150f * (r0 * r0)) * spec->height_scale;
 			float tint[3];
 			clutter_coastal_stone_tint(hs2, tint);
-			(void)clutter_emit_coastal_pebble(&cb, origin, up_z, rad, 0.60f + 0.36f * r1,
-				0.46f + 0.22f * r2, r2 * (2.0f * (float)M_PI), tint, hs, 6, XGPU_TERRAIN_CLUTTER_MAT_PEBBLE);
+			/* At the waterline: the sea-worn copies */
+			if (!clutter_emit_scan_stone(&cb, origin, up_z, rad, r2 * (2.0f * (float)M_PI), tint, hs, 1,
+					XGPU_TERRAIN_CLUTTER_MAT_PEBBLE))
+				(void)clutter_emit_coastal_pebble(&cb, origin, up_z, rad, 0.60f + 0.36f * r1,
+					0.46f + 0.22f * r2, r2 * (2.0f * (float)M_PI), tint, hs, 6, XGPU_TERRAIN_CLUTTER_MAT_PEBBLE);
 		}
 		for (i = 0u; i < NUM_GRAVEL; i++)
 		{

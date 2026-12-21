@@ -809,6 +809,17 @@ Material material_environment(uint material, vec2 uv, vec2 dx, vec2 dy, mat3 tbn
         frame_at);
 }
 
+// A scanned clutter stone's linear albedo at a hit, from its corners' colour words (words 4 and 5:
+// red and green, blue; xgpu_vulkan_terrain.c's clutter_emit_scan_stone) and the hit's weights
+vec3 hit_vertex_albedo(uint attributes, uint i0, uint i1, uint i2, vec3 w)
+{
+    uint a0 = attributes + i0 * 6u, a1 = attributes + i1 * 6u, a2 = attributes + i2 * 6u;
+    vec3 c0 = vec3(unpackUnorm2x16(table.words[a0 + 4u]), unpackUnorm2x16(table.words[a0 + 5u]).x);
+    vec3 c1 = vec3(unpackUnorm2x16(table.words[a1 + 4u]), unpackUnorm2x16(table.words[a1 + 5u]).x);
+    vec3 c2 = vec3(unpackUnorm2x16(table.words[a2 + 4u]), unpackUnorm2x16(table.words[a2 + 5u]).x);
+    return w.x * c0 + w.y * c1 + w.z * c2;
+}
+
 #ifndef MATERIAL_NO_HITS
 #include "hit_skinned.glsl"
 
@@ -900,6 +911,18 @@ bool hit_surface_ex(Committed c, bool need_tangent, out uint material, out vec2 
     else
         tbn = mat3(vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), nn);
     return true;
+}
+
+// (the same, of a committed hit)
+vec3 hit_vertex_albedo(Committed c)
+{
+    uint mesh = c.sbt & (HIT_MESHES - 1u);
+    uint record = mesh << 2, attributes = table.words[record + 1u];
+    uint primitive = c.primitive + (c.geometry == 1 ? table.words[record + 3u] : 0u);
+    uint corners = table.words[record] + primitive * 3u;
+    vec2 b = c.barycentrics;
+    return hit_vertex_albedo(attributes, table.words[corners], table.words[corners + 1u], table.words[corners + 2u],
+        vec3(1.0 - b.x - b.y, b.x, b.y));
 }
 
 bool hit_surface(Committed c, out uint material, out vec2 st, out vec2 uv[3], out vec3 position[3], out mat3 tbn)

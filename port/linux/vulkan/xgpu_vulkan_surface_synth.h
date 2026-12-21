@@ -107,6 +107,8 @@ int xgpu_vulkan_surface_synth_resolve(const char *material_name,
 #define XGPU_SURFACE_SYNTH_ARCH_LUT_MAGIC 0x41524300u
 #define XGPU_SURFACE_SYNTH_ROCK_PBR_MAT_ID 4093u
 #define XGPU_SURFACE_SYNTH_ROCK_PBR_MAGIC 0x54524B32u
+#define XGPU_SURFACE_SYNTH_BEACH_SCAN_MAT_ID 4092u
+#define XGPU_SURFACE_SYNTH_BEACH_SCAN_MAGIC 0x42534331u
 
 /* Advance the LRU frame counter and run bounded load-time Human, Chief, FP weapon/hand,
  * and tileable terrain/rock PBR LUT baking with Toksvig mips once per scenery_gen (called

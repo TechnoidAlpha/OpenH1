@@ -693,7 +693,11 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
     ctx.osnm_duy = osnm_duy_sum;
 #endif
     if (pbr_domain == PBR_DOMAIN_CLUTTER)
+    {
         ctx.instance_tint = table.words[inst_at + SCENE_INSTANCE_CLUSTER];
+        if (st.y < 0.0)
+            ctx.vertex_albedo = hit_vertex_albedo(attributes, v_idx[0], v_idx[1], v_idx[2], w);
+    }
 #ifdef SCENERY_DISPATCH_GLSL
     uint inst_flags = table.words[inst_at + SCENE_INSTANCE_FLAGS];
     if ((inst_flags & SCENE_INSTANCE_ROCK_BIT) != 0u &&

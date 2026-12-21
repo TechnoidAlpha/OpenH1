@@ -40,6 +40,7 @@ Track 4 — Unified GPU PBR Surface Derivation Layer:
 #define SURFACE_RETIRE_MAX 64u
 #define SURFACE_MAX_MIP_VIEWS 32u
 #define SURFACE_TERRAIN_LUT_COUNT 15u
+#define SURFACE_BEACH_SCAN_COUNT 11u
 #define SURFACE_TERRAIN_PASS_COUNT 9u
 #define SURFACE_ARCH_LUT_COUNT 8u
 #define SURFACE_ARCH_PASS_COUNT 4u
@@ -227,6 +228,16 @@ static struct
 		uint16_t slot;
 	} trellis_osnm_cache[64];
 	uint32_t trellis_osnm_cache_count;
+
+	/* Opt-in scanned (CC0) beach ground: ripple height, sand grain normal, grain ORM
+	 * (PbrMaterials[4092], HALO_PT_BEACH_SCAN=<dir>) */
+	uint32_t beach_scenery_gen;
+	int beach_attempted;
+	int beach_published;
+	struct xgpu_vulkan_image *beach_imgs[SURFACE_BEACH_SCAN_COUNT];
+	struct xgpu_vulkan_image *beach_mask_img;
+	uint32_t beach_mask_rocks;
+	float beach_mask_box[4];
 } synth;
 
 static int surface_synth_enabled(void)
@@ -2557,6 +2568,232 @@ static struct xgpu_vulkan_image *surface_synth_load_timg_file(const char *path)
 	return img;
 }
 
+/* The scanned beach ground (CC0 scans in place of the procedural beach LUTs), from
+ * HALO_PT_BEACH_SCAN=<dir>: beach_ripple.timg (R height, GB slope snorm8, A raking occlusion, as
+ * the ripple LUT) and, for the dry grain and the four layers over it (damp sand, grit drifts, shell
+ * wrack, swash pebbles), <name>_n.timg (slope normal, A height) and <name>_o.timg (AO, roughness,
+ * glint, luminance multiplier). Words 2..7 carry the slots in that order, two to a word; words
+ * 16..21 the tiles' sizes in metres. A missing layer is slot 0 and is skipped. */
+/* The beach's boulders as a mask over the sand near water level, in world units: R the collar
+ * of grit and broken shell gathered at a boulder's foot, G the sand drifted into its lee (the
+ * terrain's bank side, xgpu_terrain_eval_displacement's wind), B the scour ring at its foot. */
+#define BEACH_MASK_MAX_ROCKS 2048u
+#define BEACH_MASK_MAX_SIZE 2048u
+static struct xgpu_vulkan_image *surface_synth_bake_beach_rock_mask(float water_z, int has_water_z,
+	uint32_t *out_rocks, float box[4])
+{
+	static struct xgpu_scenery_rock_footprint rocks[BEACH_MASK_MAX_ROCKS];
+	const float wu = 1.0f / 3.048f;  /* metres to world units */
+	const float wx = 0.82f, wy = -0.572f;
+	struct xgpu_vulkan_image_description idesc;
+	struct xgpu_vulkan_image *img;
+	unsigned char *buf;
+	float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f, cell;
+	uint32_t n, i, used = 0u, w, h;
+
+	n = xgpu_vulkan_scenery_get_rocks(rocks, BEACH_MASK_MAX_ROCKS);
+	for (i = 0u; i < n; i++)
+	{
+		float reach = rocks[i].radius * 3.2f + 2.0f * wu;
+
+		if (has_water_z && rocks[i].cz - rocks[i].radius > water_z + 4.0f * wu)
+			continue;
+		rocks[used++] = rocks[i];
+		if (rocks[i].cx - reach < x0) x0 = rocks[i].cx - reach;
+		if (rocks[i].cy - reach < y0) y0 = rocks[i].cy - reach;
+		if (rocks[i].cx + reach > x1) x1 = rocks[i].cx + reach;
+		if (rocks[i].cy + reach > y1) y1 = rocks[i].cy + reach;
+	}
+	*out_rocks = n;
+	if (used == 0u)
+		return NULL;
+	cell = fmaxf(0.10f * wu, fmaxf(x1 - x0, y1 - y0) / (float)BEACH_MASK_MAX_SIZE);
+	w = (uint32_t)ceilf((x1 - x0) / cell);
+	h = (uint32_t)ceilf((y1 - y0) / cell);
+	if (w < 64u) w = 64u;
+	if (h < 64u) h = 64u;
+	if (w > BEACH_MASK_MAX_SIZE) w = BEACH_MASK_MAX_SIZE;
+	if (h > BEACH_MASK_MAX_SIZE) h = BEACH_MASK_MAX_SIZE;
+	buf = (unsigned char *)calloc((size_t)w * h, 4u);
+	if (!buf)
+		return NULL;
+	for (i = 0u; i < used; i++)
+	{
+		const struct xgpu_scenery_rock_footprint *rk = &rocks[i];
+		float rad = rk->radius, reach = rad * 3.2f + 2.0f * wu;
+		int ix0 = (int)((rk->cx - reach - x0) / cell), ix1 = (int)((rk->cx + reach - x0) / cell);
+		int iy0 = (int)((rk->cy - reach - y0) / cell), iy1 = (int)((rk->cy + reach - y0) / cell);
+		int ix, iy;
+
+		for (iy = iy0 < 0 ? 0 : iy0; iy <= iy1 && iy < (int)h; iy++)
+		for (ix = ix0 < 0 ? 0 : ix0; ix <= ix1 && ix < (int)w; ix++)
+		{
+			float dx = x0 + ((float)ix + 0.5f) * cell - rk->cx;
+			float dy = y0 + ((float)iy + 0.5f) * cell - rk->cy;
+			float dist = sqrtf(dx * dx + dy * dy);
+			float d_m = (dist - rad) * 3.048f, rad_m = rad * 3.048f;
+			float q = (dx * wx + dy * wy) * 3.048f - rad_m * 0.6f;   /* metres downwind of its lee face */
+			float lat = fabsf(dx * wy - dy * wx) * 3.048f;
+			float len = rad_m * 2.6f + 0.6f;
+			float collar = 0.0f, tail = 0.0f, scour = 0.0f, t;
+			unsigned char *o = buf + ((size_t)iy * w + ix) * 4u;
+
+			if (d_m > -0.15f)
+			{
+				t = fminf(fmaxf(d_m / 1.1f, 0.0f), 1.0f);
+				collar = 1.0f - t * t * (3.0f - 2.0f * t);
+				t = (d_m - 0.14f) / 0.09f;
+				scour = expf(-t * t);
+			}
+			if (q > 0.0f && q < len)
+			{
+				float half_w = rad_m * 0.85f * (1.0f - q / len) + 0.05f;
+				t = fminf(fmaxf(1.0f - lat / half_w, 0.0f), 1.0f);
+				tail = t * t * (3.0f - 2.0f * t) * fminf(q / 0.3f, 1.0f);
+			}
+			if ((unsigned char)(collar * 255.0f) > o[0]) o[0] = (unsigned char)(collar * 255.0f);
+			if ((unsigned char)(tail * 255.0f) > o[1]) o[1] = (unsigned char)(tail * 255.0f);
+			if ((unsigned char)(scour * 255.0f) > o[2]) o[2] = (unsigned char)(scour * 255.0f);
+			o[3] = 255u;
+		}
+	}
+	memset(&idesc, 0, sizeof(idesc));
+	idesc.type = XGPU_VULKAN_IMAGE_2D;
+	idesc.width = w;
+	idesc.height = h;
+	idesc.depth_or_layers = 1u;
+	idesc.levels = mip_count(w, h);
+	idesc.format = XGPU_VULKAN_FORMAT_RGBA8;
+	idesc.usage = XGPU_VULKAN_USAGE_SAMPLED;
+	img = xgpu_vulkan_image_create(&idesc);
+	if (img)
+	{
+		xgpu_vulkan_image_upload(img, 0u, 0u, 0u, 0u, 0u, w, h, 1u, buf, w * 4u, w * h * 4u);
+		xgpu_vulkan_image_make_levels(img, 1u);
+		box[0] = x0;
+		box[1] = y0;
+		box[2] = 1.0f / ((float)w * cell);
+		box[3] = 1.0f / ((float)h * cell);
+		host_logf(HOST_LOG_INFO, "surface_synth: [beach-scan] boulder mask: %u of %u boulders, %ux%u at %.2f m",
+			(unsigned)used, (unsigned)n, (unsigned)w, (unsigned)h, (double)(cell * 3.048f));
+	}
+	free(buf);
+	return img;
+}
+
+static void surface_synth_publish_beach_scan_frame(void)
+{
+	static const char *const names[SURFACE_BEACH_SCAN_COUNT] = {
+		"beach_ripple.timg",
+		"beach_grain_n.timg", "beach_grain_o.timg",
+		"beach_damp_n.timg", "beach_damp_o.timg",
+		"beach_drift_n.timg", "beach_drift_o.timg",
+		"beach_shell_n.timg", "beach_shell_o.timg",
+		"beach_pebble_n.timg", "beach_pebble_o.timg"
+	};
+	/* the scans' sizes on the ground: Poly Haven's, the ripples a 30 m scan at a third */
+	static const float tiles_m[6] = { 10.0f, 2.0f, 1.87f, 3.94f, 3.0f, 2.17f };
+	const char *dir = getenv("HALO_PT_BEACH_SCAN");
+	struct xgpu_pbr_material mat;
+	uint32_t words[32];
+	uint16_t slots[SURFACE_BEACH_SCAN_COUNT];
+	char fpath[1024];
+	uint32_t gen, i;
+
+	if (!dir || !dir[0] || !xgpu_vulkan_rt_ready() || xgpu_vulkan_lt_mode() == XGPU_VULKAN_LT_OFF)
+		return;
+	gen = xgpu_vulkan_lt2_materials_scenery_gen();
+	if (gen == 0u)
+		return;
+	if (synth.beach_published && synth.beach_scenery_gen == gen)
+	{
+		/* the boulders are solved over the first frames of a map: the mask follows them */
+		if ((synth.frame & 63u) != 0u || xgpu_vulkan_scenery_get_rocks(NULL, 0u) == synth.beach_mask_rocks)
+			return;
+	}
+	if (!synth.beach_attempted)
+	{
+		synth.beach_attempted = 1;
+		for (i = 0u; i < SURFACE_BEACH_SCAN_COUNT; i++)
+		{
+			if (snprintf(fpath, sizeof(fpath), "%s/%s", dir, names[i]) >= (int)sizeof(fpath))
+				continue;
+			synth.beach_imgs[i] = surface_synth_load_timg_file(fpath);
+			if (!synth.beach_imgs[i])
+				host_logf(i < 3u ? HOST_LOG_WARN : HOST_LOG_INFO,
+					"surface_synth: [beach-scan] no %s", fpath);
+		}
+	}
+	if (!synth.beach_imgs[0] || !synth.beach_imgs[1] || !synth.beach_imgs[2])
+		return;
+	for (i = 0u; i < SURFACE_BEACH_SCAN_COUNT; i++)
+	{
+		slots[i] = 0u;
+		if (synth.beach_imgs[i])
+		{
+			slots[i] = xgpu_vulkan_rt_register_host_image(synth.beach_imgs[i],
+				(i == 0u || (i & 1u)) ? XGPU_VULKAN_RT_HOST_TEX_NORMAL : XGPU_VULKAN_RT_HOST_TEX_MASK);
+			if (slots[i] == 0u && i < 3u)
+				return;
+		}
+	}
+	/* a layer is both its textures or neither */
+	for (i = 3u; i + 1u < SURFACE_BEACH_SCAN_COUNT; i += 2u)
+	{
+		if (!slots[i] || !slots[i + 1u])
+			slots[i] = slots[i + 1u] = 0u;
+	}
+	{
+		uint32_t nrocks = 0u;
+		float box[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+		struct xgpu_vulkan_image *mask = surface_synth_bake_beach_rock_mask(synth.terrain_water_z,
+			synth.terrain_has_water_z, &nrocks, box);
+
+		if (synth.beach_mask_img)
+		{
+			xgpu_vulkan_rt_unregister_host_image(synth.beach_mask_img);
+			xgpu_vulkan_image_destroy(synth.beach_mask_img);  /* deferred: its garbage list */
+		}
+		synth.beach_mask_img = mask;
+		synth.beach_mask_rocks = nrocks;
+		memcpy(synth.beach_mask_box, box, sizeof(box));
+	}
+	memset(words, 0, sizeof(words));
+	words[0] = XGPU_SURFACE_SYNTH_BEACH_SCAN_MAGIC;
+	if (synth.beach_mask_img)
+	{
+		uint16_t ms = xgpu_vulkan_rt_register_host_image(synth.beach_mask_img, XGPU_VULKAN_RT_HOST_TEX_MASK);
+
+		words[7] |= (uint32_t)ms << 16u;
+		memcpy(&words[22], synth.beach_mask_box, sizeof(synth.beach_mask_box));
+	}
+	for (i = 0u; i < SURFACE_BEACH_SCAN_COUNT; i++)
+		words[2u + i / 2u] |= (uint32_t)slots[i] << ((i & 1u) ? 16u : 0u);
+	for (i = 0u; i < 6u; i++)
+		memcpy(&words[16u + i], &tiles_m[i], sizeof(float));
+	{
+		const char *tiles = getenv("HALO_PT_BEACH_SCAN_TILES");  /* "<ripple m>,<grain m>" */
+		float rip_m, grain_m;
+
+		if (tiles && sscanf(tiles, "%f,%f", &rip_m, &grain_m) == 2 &&
+		    rip_m >= 1.0f && rip_m <= 64.0f && grain_m >= 0.25f && grain_m <= 16.0f)
+		{
+			memcpy(&words[16], &rip_m, sizeof(float));
+			memcpy(&words[17], &grain_m, sizeof(float));
+		}
+	}
+	memcpy(&mat, words, sizeof(mat));
+	xgpu_vulkan_lt2_materials_set_synthetic(XGPU_SURFACE_SYNTH_BEACH_SCAN_MAT_ID, &mat);
+	if (!synth.beach_published)
+		host_logf(HOST_LOG_INFO, "surface_synth: [beach-scan] PbrMaterials[%u] ripple %u grain %u,%u "
+			"damp %u drift %u shell %u pebble %u from %s",
+			(unsigned)XGPU_SURFACE_SYNTH_BEACH_SCAN_MAT_ID, (unsigned)slots[0], (unsigned)slots[1],
+			(unsigned)slots[2], (unsigned)slots[3], (unsigned)slots[5], (unsigned)slots[7],
+			(unsigned)slots[9], dir);
+	synth.beach_published = 1;
+	synth.beach_scenery_gen = gen;
+}
+
 static void surface_synth_publish_trellis_rocks_frame(void)
 {
 	const char *dir = surface_synth_trellis_rocks_dir();
@@ -2858,6 +3095,32 @@ void xgpu_vulkan_surface_synth_reset(void)
 		synth.trellis_osnm_cache[p].path[0] = '\0';
 	}
 	synth.trellis_osnm_cache_count = 0u;
+	if (synth.beach_published)
+	{
+		struct xgpu_pbr_material zero_mat;
+
+		memset(&zero_mat, 0, sizeof(zero_mat));
+		xgpu_vulkan_lt2_materials_set_synthetic(XGPU_SURFACE_SYNTH_BEACH_SCAN_MAT_ID, &zero_mat);
+	}
+	for (p = 0u; p < SURFACE_BEACH_SCAN_COUNT; p++)
+	{
+		if (synth.beach_imgs[p])
+		{
+			xgpu_vulkan_rt_unregister_host_image(synth.beach_imgs[p]);
+			xgpu_vulkan_image_destroy(synth.beach_imgs[p]);
+			synth.beach_imgs[p] = NULL;
+		}
+	}
+	if (synth.beach_mask_img)
+	{
+		xgpu_vulkan_rt_unregister_host_image(synth.beach_mask_img);
+		xgpu_vulkan_image_destroy(synth.beach_mask_img);
+		synth.beach_mask_img = NULL;
+	}
+	synth.beach_mask_rocks = 0u;
+	synth.beach_scenery_gen = 0u;
+	synth.beach_attempted = 0;
+	synth.beach_published = 0;
 	synth.trellis_scenery_gen = 0u;
 	synth.trellis_attempted = 0;
 	synth.trellis_loaded = 0;
@@ -2880,6 +3143,7 @@ void xgpu_vulkan_surface_synth_frame(uint64_t frame)
 	surface_synth_bake_terrain_frame();
 	surface_synth_bake_arch_frame();
 	surface_synth_publish_trellis_rocks_frame();
+	surface_synth_publish_beach_scan_frame();
 }
 
 static int surface_synth_ready(void)

@@ -417,6 +417,7 @@ struct PbrEvalContext
     vec3 inst_cc;          // model instance change color (gamma RGB, vec3(1.0) default)
     bool has_vertex_ao;    // true when per-vertex baked AO (0xA000 tag) is present
     float vertex_ao;       // interpolated per-vertex AO in [0, 1] (default 1.0)
+    vec3 vertex_albedo;    // a scanned clutter stone's interpolated linear albedo (its st.y < 0); x < 0 if none
     bool has_osnm_uv;      // true when per-rock 1024px OSNM UV2 is packed in tangent slot
     uint osnm_slot;        // bindless hit_textures[] slot for per-rock OSNM (0 = fallback)
     vec2 osnm_uv;
@@ -463,6 +464,7 @@ PbrEvalContext pbr_eval_context_init()
     ctx.inst_cc = vec3(1.0);
     ctx.has_vertex_ao = false;
     ctx.vertex_ao = 1.0;
+    ctx.vertex_albedo = vec3(-1.0);
     ctx.has_osnm_uv = false;
     ctx.osnm_slot = 0u;
     ctx.osnm_uv = vec2(0.0);
@@ -861,7 +863,10 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
     // ===== 1. PBR_DOMAIN_CLUTTER (zero texture fetches, zero Cold CL1 load, zero hardcoded 4080..4083) =====
     if (hot.domain == PBR_DOMAIN_CLUTTER)
     {
-        vec3 diff = max(hot.base_tint, vec3(0.0));
+        // A scanned stone (xgpu_vulkan_terrain.c's clutter_emit_scan_stone): its own albedo and
+        // roughness from its vertices, as the raster pass draws it, not the material's average
+        bool scan_stone = ctx.st.y < 0.0 && ctx.vertex_albedo.x >= 0.0;
+        vec3 diff = scan_stone ? ctx.vertex_albedo : max(hot.base_tint, vec3(0.0));
         if ((hot.flags & PBR_MAT_INSTANCE_TINT) != 0u &&
             ctx.instance_tint != 0u && ctx.instance_tint != 0xFFFFFFFFu)
         {
@@ -873,6 +878,8 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
         float rough = ((hot.flags & PBR_MAT_HAS_CURATED_ROUGH) != 0u && hot.curated_rough >= 0.0)
             ? clamp(hot.curated_rough, 0.0, 1.0)
             : clamp(hot.base_roughness, 0.0, 1.0);
+        if (scan_stone)
+            rough = clamp(-ctx.st.y, 0.02, 1.0);
         vec3 n = ctx.geo_n;
         if (!ctx.is_primary)
         {

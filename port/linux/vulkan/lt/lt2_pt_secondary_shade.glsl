@@ -1071,7 +1071,12 @@ PbrSurface sec_eval_model_pbr(Committed c, uint material, bool specular_path, ve
     ctx.frame_at = pass.owners.y;
     pbr_hdr = pbr_mat_header(material);
     if ((pbr_mat_flags(material) & PBR_MAT_INSTANCE_TINT) != 0u)
+    {
         ctx.instance_tint = table.words[inst_at + SCENE_INSTANCE_CLUSTER];
+        // a scanned clutter stone's albedo from its vertices (pt_eval_pbr.glsl's clutter domain)
+        if (st.y < 0.0 && ((pbr_hdr >> PBR_HDR_DOMAIN_SHIFT) & PBR_HDR_DOMAIN_MASK) == PBR_DOMAIN_CLUTTER)
+            ctx.vertex_albedo = hit_vertex_albedo(c);
+    }
     else
     {
         uint pbr_dom = (pbr_hdr >> PBR_HDR_DOMAIN_SHIFT) & PBR_HDR_DOMAIN_MASK;
