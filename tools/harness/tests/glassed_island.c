@@ -973,6 +973,25 @@ int main(int argc, char **argv)
 		CHECK(!strcmp(lobby_map(), BLOOD_GULCH), "CTF on %s", lobby_map());
 		return 0;
 	}
+	CASE("host-map-first")
+	{
+		/* (host_map's Glassed on a new server, no gametype picked in the PC
+		menus first (the Xbox menus, a matchmaking host, the console): a map
+		picked after it waits for the next gametype, and a Legacy game is
+		put right, as after a pick) */
+		char reason[160] = "";
+
+		host(1);
+		CHECK(network_host_game_change("b30:glassed", _host_game_now, NONE, reason, sizeof(reason)), "refused: %s", reason);
+		CHECK(!strcmp(lobby_map(), GLASSED_ISLAND_LEVEL) && glassed_island_hosting(), "Glassed on %s", lobby_map());
+		CHECK(ui_widget_port_multiplayer_map_choose(2), "the map refused");
+		CHECK_ISLAND(CHILL_OUT, "a map picked after host_map's Glassed took it to %s", lobby_map());
+		standard = FALSE;
+		glassed_island_update();
+		CHECK_MAP(CHILL_OUT, "a Legacy game after host_map's Glassed on %s", lobby_map());
+		standard = TRUE;
+		return 0;
+	}
 	CASE("host-map-legacy")
 	{
 		char reason[160] = "";

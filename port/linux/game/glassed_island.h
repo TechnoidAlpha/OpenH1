@@ -62,7 +62,8 @@ for the gametype picked next, the lobby's left on the island; FALSE, the map
 the caller's to set */
 boolean glassed_island_map_chosen(char const *level);
 /* a lobby's map about to become level, by a host's change of both
-(network_host_game.c): the map left for the island kept, as above */
+(network_host_game.c): the map left for the island kept, as above, and the
+lobby put right from then on as if Glassed was picked in the menus */
 void glassed_island_map_left(char const *level);
 
 /* a rotation's entry, resolved, with its gametype built: rejected, and why,

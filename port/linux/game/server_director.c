@@ -44,6 +44,7 @@ Called from the main loop every frame (main.c).
 #include "mcc_server.h"
 #include "mcc_ui_network.h"
 #include "server_gametypes.h"
+#include "glassed_island.h"
 
 #include "../src/p2p.h" /* port: port/linux/src/p2p.c, p2p_lobby.c */
 #include "../src/server_console.h" /* port: port/linux/src/server_console.c */
@@ -413,7 +414,18 @@ static void server_game_mode_update(
 		network_standard_server_mode_read();
 		server_director_game_mode(NULL, 0, after, sizeof(after), NULL);
 		if (strcmp(before, after))
+		{
 			server_log(_server_log_info, "lobby", "hosting: %s (server.game_mode)", after);
+			/* (the lobby's entry set again, and checked again for the new kind
+			of game: a Legacy game would play Glassed as Slayer on its island.
+			The rotation's entry it is goes on from there, as sv_map's now) */
+			if (server.entry_applied && server.current_set && server.current_index != NONE && server.rotation.count)
+			{
+				server.index = (server.current_index + server.rotation.count - 1) % server.rotation.count;
+				server.index_anchored = TRUE;
+			}
+			server.entry_applied = FALSE;
+		}
 	}
 	rate = network_standard_server_hosted(NULL);
 	server_mode_set_minimum_frame_rate(network_server ? rate : 0);
@@ -667,6 +679,7 @@ static boolean server_apply_entry(
 	struct network_game_server *network_server = global_network_game_server_get();
 	struct game_variant variant;
 	struct game_variant_options options;
+	struct server_entry checked;
 	char reason[SERVER_REASON_SIZE];
 	char variant_name[32] = "Co-op";
 
@@ -705,6 +718,17 @@ static boolean server_apply_entry(
 			sizeof(reason)))
 		{
 			server_log(_server_log_warning, "lobby", "%s cannot be played: %s", entry->text, reason);
+			return FALSE;
+		}
+		/* (Glassed and its island checked again here, as a player's host
+		does: server.game_mode may have changed since the rotation was read,
+		and a Legacy game would play Slayer on the island) */
+		checked = *entry;
+		checked.rejected[0] = 0;
+		glassed_island_check_entry(&checked, &variant, &options);
+		if (checked.rejected[0])
+		{
+			server_log(_server_log_warning, "lobby", "%s cannot be played: %s", entry->text, checked.rejected);
 			return FALSE;
 		}
 		main_set_multiplayer_map_name(entry->level);

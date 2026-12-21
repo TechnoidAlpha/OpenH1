@@ -296,6 +296,10 @@ void glassed_island_map_left(
 
 	if (!glassed_island_level(level))
 		return;
+	/* (the map rule on, as a pick in the PC menus turns it on: a lobby they
+	did not set up (the Xbox menus, a matchmaking host, the console before
+	the first pick) is put right too) */
+	glassed_island.picked = TRUE;
 	if (!glassed_island_level(current))
 	{
 		glassed_island_earlier_keep(current);

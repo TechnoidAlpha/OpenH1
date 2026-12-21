@@ -25,9 +25,10 @@ ENGINE = "source/game/game_engine.c"
 SERVER = "source/networking/network_server_manager.c"
 WIDGET = "source/interface/ui_widget.c"
 CONTROLS = "port/linux/game/host_controls_menu.inc"
+DIRECTOR = "port/linux/game/server_director.c"
 
 CASES = ["pick", "map-back", "map-while-glassed", "others-untouched", "both-off", "lobby-after", "played-again", "mcc-map", "lists",
-         "playlist", "no-island", "setup", "setting-changed", "test-setting", "rotation", "host-map", "host-map-legacy",
+         "playlist", "no-island", "setup", "setting-changed", "test-setting", "rotation", "host-map", "host-map-first", "host-map-legacy",
          "lobby-words"]
 
 # a fault in the code, the case that must catch it, and the message of the check it must fail at
@@ -142,6 +143,9 @@ NEGATIVE_CONTROLS = {
     # ... and on a Legacy server
     "legacy-plays": ((ISLAND, "\tif (legacy)\n\t\treturn _glassed_island_entry_legacy;\n", ""), "rotation",
                      "b30:glassed not refused"),
+    # host_map's Glassed on a lobby the PC menus did not set up: the map rule off
+    "host-map-unpicked": ((ISLAND, "too) */\n\tglassed_island.picked = TRUE;\n", "too) */\n"), "host-map-first",
+                          "a map picked after host_map's Glassed took it"),
     # a map alone: the gametype kept not asked for
     "kept-unasked": ((HOST, "if (keeps && glassed_island_hosting())", "if (FALSE)"), "host-map", "Glassed kept elsewhere"),
     # Host Controls' Restart round, and its CURRENT map now, in a Glassed match: a lobby with no gametype
@@ -242,6 +246,16 @@ WIRING = {
     # ... and its MAPS, the chosen gametype's
     "maps-by-gametype": (CONTROLS, "host_entries_read", "network_host_game_gametype_maps(host_menu.gametype,", (
         "network_host_game_gametype_maps(host_menu.gametype, &host_menu.maps)",)),
+    # a dedicated server's entry checked again where its game is set up, after its gametype is built and before
+    # the lobby's map is set: server.game_mode may have turned Legacy since the rotation was read
+    "server-checks-again": (DIRECTOR, "server_apply_entry", "glassed_island_check_entry(&checked, &variant, &options);", (
+        "server_gametype_build(entry->gametype", "checked = *entry;", "checked.rejected[0] = 0;",
+        "glassed_island_check_entry(&checked, &variant, &options);", "if (checked.rejected[0])", "return FALSE;",
+        "main_set_multiplayer_map_name(entry->level);")),
+    # ... and the lobby's entry set up, and so checked, again when the kind of game hosted changes
+    "server-mode-sets-again": (DIRECTOR, "server_game_mode_update", "server.entry_applied = FALSE;", (
+        "if (strcmp(before, after))", "server.index = (server.current_index + server.rotation.count - 1) %",
+        "server.entry_applied = FALSE;")),
 }
 
 
