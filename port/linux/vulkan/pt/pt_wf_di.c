@@ -488,20 +488,10 @@ int pt_wf_di_dispatch_stage1a(struct xgpu_vulkan_lt2_frame *frame, const struct 
 		if (!di->use_fused_decoupled_di && di->fuse_rr_guides && frame->scale == 1 &&
 			!xgpu_vulkan_lt2_rain_active())
 		{
-			int blood_on_screen = 0;
-
-			if (xgpu_vulkan_lt2_blood_active() && frame->pass)
-			{
-				int32_t blood_rect[4];
-
-				blood_on_screen = xgpu_vulkan_lt2_blood_decals_screen_rect(
-					frame->pass->camera, frame->pass->corners, frame->full_rectangle, blood_rect);
-			}
-			if (!blood_on_screen)
-			{
-				primary_rr_guides = xgpu_vulkan_lt2_primary_rr_guides_ready(
-					frame->full_width, frame->full_height, frame->rectangle, xgpu_vulkan_frame_number());
-			}
+			/* Wave 63A: lt2_pbr_blood.comp patches DLSS-RR guides on blood-covered pixels,
+			 * so direct primary RR guides stay active during combat (no screen-wide fallback). */
+			primary_rr_guides = xgpu_vulkan_lt2_primary_rr_guides_ready(
+				frame->full_width, frame->full_height, frame->rectangle, xgpu_vulkan_frame_number());
 		}
 
 		di_spec = ((di->fuse_rr_guides && !primary_rr_guides) ? 1u : 0u) |

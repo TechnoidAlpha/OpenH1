@@ -277,7 +277,6 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	struct xgpu_vulkan_image *prebuilt_guide = NULL;
 	struct xgpu_vulkan_image *guide_curr;
 	int use_prebuilt_guide = 0;
-	int blood_on_screen = 0;
 	uint32_t groups[3];
 	uint32_t temporal_mode;
 	uint32_t temporal_spec;
@@ -336,20 +335,12 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	if (frame->scale == 1 && temporal_mode == REBLUR_TEMPORAL_MODE_QUAD &&
 		!xgpu_vulkan_lt2_rain_active())
 	{
-		if (xgpu_vulkan_lt2_blood_active() && frame->pass)
-		{
-			int32_t blood_rect[4];
-
-			blood_on_screen = xgpu_vulkan_lt2_blood_decals_screen_rect(
-				frame->pass->camera, frame->pass->corners, frame->full_rectangle, blood_rect);
-		}
-		if (!blood_on_screen)
-		{
-			prebuilt_guide = xgpu_vulkan_lt2_primary_reblur_guide(
-				frame->width, frame->height, frame->rectangle, number);
-			if (prebuilt_guide && prebuilt_guide != reblur_geom_last)
-				use_prebuilt_guide = 1;
-		}
+		/* Wave 63A: lt2_pbr_blood.comp patches canonical 8 B/px REBLUR_GUIDE on blood-covered
+		 * pixels, keeping reblur_temporal@7 (SPEC_PREBUILT_GUIDE) active during combat. */
+		prebuilt_guide = xgpu_vulkan_lt2_primary_reblur_guide(
+			frame->width, frame->height, frame->rectangle, number);
+		if (prebuilt_guide && prebuilt_guide != reblur_geom_last)
+			use_prebuilt_guide = 1;
 	}
 	temporal_spec = temporal_mode | (use_prebuilt_guide ? REBLUR_TEMPORAL_SPEC_PREBUILT_GUIDE : 0u);
 	snprintf(temporal_key, sizeof(temporal_key), "lt2_pt_reblur_temporal.comp@%x", temporal_spec);

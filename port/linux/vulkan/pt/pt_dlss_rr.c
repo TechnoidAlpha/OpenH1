@@ -17,6 +17,7 @@ DLSS-RR Guide Wiring, Window-1 Prepass Async Overlap & Frame Compose:
 #include "pt_async_graph.h"
 #include "pt_config.h"
 #include "xgpu_vulkan_lt2_visibility.h"
+#include "xgpu_vulkan_lt2_primary.h"
 #include "xgpu_vulkan_dlss.h"
 #include "xgpu_vulkan_exposure.h"
 #include "xgpu_vulkan_pt_resolve.h"
@@ -354,15 +355,14 @@ static void lt2_pbr_blood_apply(struct xgpu_vulkan_lt2_frame *frame, const struc
 	} blood_own;
 	int32_t blood_rect[4];
 	uint32_t blood_groups[3];
-	int blood_written[4] = {
-		LT2_IMAGE_FULL_DIFFUSE_ALBEDO,
-		LT2_IMAGE_FULL_EMISSION,
-		LT2_IMAGE_FULL_INPUTS,
-		LT2_IMAGE_FULL_GUIDES
-	};
+	int blood_written[8];
+	int blood_wc = 0;
 	uint32_t count;
 	struct lt2_internal *in;
-	int have_em;
+	struct xgpu_vulkan_image *reblur_guide = NULL;
+	uint64_t frame_num;
+	int have_em, have_reblur_guide = 0, have_rr_guides = 0;
+	int use_restir_spec;
 
 	if (!pt_native_gbuf)
 		return;
@@ -385,23 +385,60 @@ static void lt2_pbr_blood_apply(struct xgpu_vulkan_lt2_frame *frame, const struc
 		return;
 	have_em = in->images[LT2_IMAGE_FULL_EMISSION] &&
 		xgpu_vulkan_image_storage(in->images[LT2_IMAGE_FULL_EMISSION]);
+	frame_num = xgpu_vulkan_frame_number();
+	/* Wave 63A: Patch direct canonical REBLUR_GUIDE and/or DLSS-RR guides in place on
+	 * blood-covered pixels so Mode 2 VisBuf/Clutter direct guide emission stays active
+	 * during combat without any screen-wide fallback. */
+	if (frame->scale == 1)
+	{
+		reblur_guide = xgpu_vulkan_lt2_primary_reblur_guide(
+			frame->width, frame->height, frame->rectangle, frame_num);
+		if (reblur_guide && xgpu_vulkan_image_storage(reblur_guide))
+		{
+			xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_GUIDE, reblur_guide);
+			have_reblur_guide = 1;
+		}
+		if (xgpu_vulkan_lt2_primary_rr_guides_ready(
+				frame->full_width, frame->full_height, frame->rectangle, frame_num) &&
+			in->images[LT2_IMAGE_PT_RR_NORMAL] && xgpu_vulkan_image_storage(in->images[LT2_IMAGE_PT_RR_NORMAL]) &&
+			in->images[LT2_IMAGE_PT_RR_DIFFUSE] && xgpu_vulkan_image_storage(in->images[LT2_IMAGE_PT_RR_DIFFUSE]) &&
+			in->images[LT2_IMAGE_PT_RR_SPECULAR] && xgpu_vulkan_image_storage(in->images[LT2_IMAGE_PT_RR_SPECULAR]))
+		{
+			have_rr_guides = 1;
+		}
+	}
+	use_restir_spec = lt2_pt.restir_spec_on && (lt2_pt.restir_spec_explicit || lt2_pt.restir_pt_explicit);
 	memset(&blood_own, 0, sizeof(blood_own));
 	memcpy(blood_own.rect, blood_rect, sizeof(blood_own.rect));
 	memcpy(blood_own.corners, pass->corners, sizeof(blood_own.corners));
-	blood_own.flags[0] = 1u | (xgpu_vulkan_lt2_pt_native_flags() << 1) | (have_em ? 16u : 0u);
+	blood_own.flags[0] = 1u |
+		(xgpu_vulkan_lt2_pt_native_flags() << 1) |
+		(have_em ? 16u : 0u) |
+		(have_reblur_guide ? 32u : 0u) |
+		(have_rr_guides ? 64u : 0u) |
+		((have_rr_guides && lt2_pt.clean_guides_on) ? 128u : 0u) |
+		((have_rr_guides && use_restir_spec) ? 256u : 0u);
 	blood_own.flags[1] = count;
 	blood_groups[0] = (uint32_t)(blood_rect[2] - blood_rect[0] + 7) / 8u;
 	blood_groups[1] = (uint32_t)(blood_rect[3] - blood_rect[1] + 7) / 8u;
 	blood_groups[2] = 1u;
+	blood_written[blood_wc++] = LT2_IMAGE_FULL_DIFFUSE_ALBEDO;
 	if (have_em)
-		(void)xgpu_vulkan_lt2_dispatch(frame, "lt2_pbr_blood.comp", blood_groups, &blood_own,
-			sizeof(blood_own), blood_written, 4);
-	else
+		blood_written[blood_wc++] = LT2_IMAGE_FULL_EMISSION;
+	blood_written[blood_wc++] = LT2_IMAGE_FULL_INPUTS;
+	blood_written[blood_wc++] = LT2_IMAGE_FULL_GUIDES;
+	if (have_reblur_guide)
+		blood_written[blood_wc++] = PT_IMG_REBLUR_GUIDE;
+	if (have_rr_guides)
 	{
-		int w3[3] = { LT2_IMAGE_FULL_DIFFUSE_ALBEDO, LT2_IMAGE_FULL_INPUTS, LT2_IMAGE_FULL_GUIDES };
-		(void)xgpu_vulkan_lt2_dispatch(frame, "lt2_pbr_blood.comp", blood_groups, &blood_own,
-			sizeof(blood_own), w3, 3);
+		blood_written[blood_wc++] = LT2_IMAGE_PT_RR_NORMAL;
+		blood_written[blood_wc++] = LT2_IMAGE_PT_RR_DIFFUSE;
+		blood_written[blood_wc++] = LT2_IMAGE_PT_RR_SPECULAR;
 	}
+	(void)xgpu_vulkan_lt2_dispatch(frame, "lt2_pbr_blood.comp", blood_groups, &blood_own,
+		sizeof(blood_own), blood_written, blood_wc);
+	if (have_reblur_guide)
+		xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_GUIDE, NULL);
 }
 
 struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_pt_sharc(void)

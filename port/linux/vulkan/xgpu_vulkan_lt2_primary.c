@@ -1507,41 +1507,26 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 			(!do_clutter || caps.fragment_stores) &&
 			xgpu_vulkan_pt_on() && !xgpu_vulkan_lt2_rain_active())
 		{
-			int blood_on_screen = 0;
-
-			if (xgpu_vulkan_lt2_blood_active())
+			/* Wave 63A: Always emit direct canonical REBLUR_GUIDE & DLSS-RR guides even when
+			 * blood decals are on screen; lt2_pbr_blood.comp patches guides strictly on blood-covered pixels. */
+			if (pt_wf_rr_guides_for_primary(width, height, params->pass->corners, rr_imgs, &rr_flags))
+				emit_rr_guides = 1;
+			/* Wave 61A: Emit canonical 8 B/px REBLUR_GUIDE on BOTH AMD ReBLUR and NVIDIA DLSS-RR
+			 * so wf_di_unified and wf_compose_rr share the single 8 B/px previous-frame geometric
+			 * surface (-16 B/px read vs +8 B/px write = -8 B/px net DRAM on RTX 4090). */
+			if (emit_rr_guides || pt_denoise_enabled())
 			{
-				int32_t full_r[4];
-				int32_t blood_r[4];
+				uint32_t slot;
 
-				full_r[0] = x0;
-				full_r[1] = y0;
-				full_r[2] = x1;
-				full_r[3] = y1;
-				blood_on_screen = xgpu_vulkan_lt2_blood_decals_screen_rect(
-					params->pass->camera, params->pass->corners, full_r, blood_r);
-			}
-			if (!blood_on_screen)
-			{
-				if (pt_wf_rr_guides_for_primary(width, height, params->pass->corners, rr_imgs, &rr_flags))
-					emit_rr_guides = 1;
-				/* Wave 61A: Emit canonical 8 B/px REBLUR_GUIDE on BOTH AMD ReBLUR and NVIDIA DLSS-RR
-				 * so wf_di_unified and wf_compose_rr share the single 8 B/px previous-frame geometric
-				 * surface (-16 B/px read vs +8 B/px write = -8 B/px net DRAM on RTX 4090). */
-				if (emit_rr_guides || pt_denoise_enabled())
+				if (frame_number != prim.reblur_guide_frame)
+					prim.reblur_guide_slot ^= 1u;
+				slot = prim.reblur_guide_slot & 1u;
+				prim.reblur_guide[slot] = xgpu_vulkan_lt2_image(
+					prim.reblur_guide[slot], XGPU_VULKAN_FORMAT_RG32_UINT, width, height);
+				if (prim.reblur_guide[slot] && xgpu_vulkan_image_storage(prim.reblur_guide[slot]))
 				{
-					uint32_t slot;
-
-					if (frame_number != prim.reblur_guide_frame)
-						prim.reblur_guide_slot ^= 1u;
-					slot = prim.reblur_guide_slot & 1u;
-					prim.reblur_guide[slot] = xgpu_vulkan_lt2_image(
-						prim.reblur_guide[slot], XGPU_VULKAN_FORMAT_RG32_UINT, width, height);
-					if (prim.reblur_guide[slot] && xgpu_vulkan_image_storage(prim.reblur_guide[slot]))
-					{
-						reblur_guide_img = prim.reblur_guide[slot];
-						emit_reblur_guide = 1;
-					}
+					reblur_guide_img = prim.reblur_guide[slot];
+					emit_reblur_guide = 1;
 				}
 			}
 		}

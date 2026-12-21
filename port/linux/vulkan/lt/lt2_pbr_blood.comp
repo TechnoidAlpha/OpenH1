@@ -18,6 +18,7 @@
 #extension GL_GOOGLE_include_directive : require
 #define LT2_OWN ivec4 rect; ivec4 corners; uvec4 flags;
 #include "lt2_common.glsl"
+#include "pt_slots.h"
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -28,12 +29,18 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #define BLOOD_FLAG_BOOT_RIGHT  1024u
 #define BLOOD_FLAG_TIRE        2048u
 
+// Wave 63A: Direct canonical guide patch flags (match pt_eval_surface.glsl PRIMARY_FLAG_*):
+#define BLOOD_OWN_FLAG_WRITE_REBLUR_GUIDE 32u
+#define BLOOD_OWN_FLAG_WRITE_RR_GUIDES    64u
+#define BLOOD_OWN_FLAG_RR_CLEAN_GUIDES    128u
+#define BLOOD_OWN_FLAG_RR_RESTIR_SPEC     256u
+
 shared uint s_tile_count;
 shared uint s_tile_ids[BLOOD_TILE_MAX];
 shared vec3 s_tile_dir;
 shared float s_tile_sin;
-shared uint s_tile_min_d;
-shared uint s_tile_max_d;
+shared uint s_cone_min_d;
+shared uint s_cone_max_d;
 
 struct BloodDecal
 {
@@ -466,35 +473,16 @@ void main()
     uint tid = gl_LocalInvocationIndex;
     vec3 cam_pos = pass.camera[0].xyz;
 
-    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + own.rect.xy;
-    bool px_valid = all(lessThan(pixel, own.rect.zw));
-    uvec4 words = uvec4(0u);
-    vec4 alb = vec4(0.0);
-    float depth = 0.0;
-    if (px_valid)
-    {
-        words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, pixel);
-        if (words.z == 0u || lt2_first_person(words.w))
-        {
-            px_valid = false;
-        }
-        else
-        {
-            alb = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, pixel);
-            depth = uintBitsToFloat(words.z);
-            if (alb.a < 0.5 || !(depth > 0.0) || isnan(depth) || isinf(depth))
-                px_valid = false;
-        }
-    }
-
     // =========================================================================
-    // STAGE 0: 8x8 Tile Frustum Cone + Spherical Depth-Shell Culling in Shared Memory
+    // STAGE 0A: Zero-G-Buffer 8x8 Tile Frustum Cone Cull in Shared Memory
     // =========================================================================
+    // Cull all decals against the tile's camera-ray cone BEFORE fetching any full-res
+    // G-buffer image: empty tiles return immediately with 0 B/px DRAM reads.
     if (tid == 0u)
     {
         s_tile_count = 0u;
-        s_tile_min_d = 0x7F7FFFFFu;
-        s_tile_max_d = 0u;
+        s_cone_min_d = 0x7F7FFFFFu;
+        s_cone_max_d = 0u;
         vec2 uv00 = (vec2(group_origin - vp_origin) - 1.0) / vp_size;
         vec2 uv10 = (vec2(group_origin - vp_origin) + vec2(9.0, -1.0)) / vp_size;
         vec2 uv01 = (vec2(group_origin - vp_origin) + vec2(-1.0, 9.0)) / vp_size;
@@ -513,39 +501,26 @@ void main()
     }
     barrier();
 
-    if (px_valid)
-    {
-        uint du = floatBitsToUint(depth);
-        atomicMin(s_tile_min_d, du);
-        atomicMax(s_tile_max_d, du);
-    }
-    barrier();
-
-    if (s_tile_min_d > s_tile_max_d)
-        return;
-
     vec3 tile_dir = s_tile_dir;
     float tile_tan = s_tile_sin;
-    float tile_min_d = uintBitsToFloat(s_tile_min_d);
-    float tile_max_d = uintBitsToFloat(s_tile_max_d);
 
     for (uint idx = tid; idx < total_count; idx += 64u)
     {
         uint b = 4u + idx * 16u;
+        float rad = uintBitsToFloat(lt2_buffers[LT2_BUFFER_BLOOD_DECALS].words[b + 3u]);
+        float slab = uintBitsToFloat(lt2_buffers[LT2_BUFFER_BLOOD_DECALS].words[b + 15u]);
+        if (!(rad > 1.0e-4) || !(slab > 1.0e-4))
+            continue;
         vec3 pos = vec3(
             uintBitsToFloat(lt2_buffers[LT2_BUFFER_BLOOD_DECALS].words[b + 0u]),
             uintBitsToFloat(lt2_buffers[LT2_BUFFER_BLOOD_DECALS].words[b + 1u]),
             uintBitsToFloat(lt2_buffers[LT2_BUFFER_BLOOD_DECALS].words[b + 2u]));
-        float rad = uintBitsToFloat(lt2_buffers[LT2_BUFFER_BLOOD_DECALS].words[b + 3u]);
-        float aspect = max(uintBitsToFloat(lt2_buffers[LT2_BUFFER_BLOOD_DECALS].words[b + 11u]), 1.0);
-        float slab = uintBitsToFloat(lt2_buffers[LT2_BUFFER_BLOOD_DECALS].words[b + 15u]);
-        float r_bound = rad * aspect * 1.35 + max(slab, 0.0) + 0.05;
+        float raw_asp = uintBitsToFloat(lt2_buffers[LT2_BUFFER_BLOOD_DECALS].words[b + 11u]);
+        float aspect = (raw_asp > 1.0) ? raw_asp : 1.0;
+        float r_bound = rad * aspect * 1.35 + slab + 0.05;
 
         vec3 to_c = pos - cam_pos;
         float dist2 = dot(to_c, to_c);
-        float dist = sqrt(dist2);
-        if (dist + r_bound < tile_min_d || dist - r_bound > tile_max_d)
-            continue;
         float proj = dot(to_c, tile_dir);
         bool hit = dist2 <= r_bound * r_bound;
         if (!hit && proj + r_bound > 0.0)
@@ -556,6 +531,9 @@ void main()
         }
         if (hit)
         {
+            float dist = sqrt(dist2);
+            atomicMin(s_cone_min_d, floatBitsToUint(max(dist - r_bound, 0.0)));
+            atomicMax(s_cone_max_d, floatBitsToUint(dist + r_bound));
             uint slot = atomicAdd(s_tile_count, 1u);
             if (slot < BLOOD_TILE_MAX)
                 s_tile_ids[slot] = idx;
@@ -564,7 +542,24 @@ void main()
     barrier();
 
     uint tile_n = min(s_tile_count, BLOOD_TILE_MAX);
-    if (tile_n == 0u || !px_valid)
+    if (tile_n == 0u)
+        return;
+
+    // =========================================================================
+    // STAGE 0B: Per-Pixel Depth-Shell Reject Before ALBEDO / PT_MAT Fetches
+    // =========================================================================
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + own.rect.xy;
+    bool px_valid = all(lessThan(pixel, own.rect.zw));
+    if (!px_valid)
+        return;
+
+    uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, pixel);
+    if (words.z == 0u || lt2_first_person(words.w))
+        return;
+    float depth = uintBitsToFloat(words.z);
+    float cone_min_d = uintBitsToFloat(s_cone_min_d);
+    float cone_max_d = uintBitsToFloat(s_cone_max_d);
+    if (!(depth > 0.0) || isnan(depth) || isinf(depth) || depth < cone_min_d || depth > cone_max_d)
         return;
 
     vec2 low = vec2(own.corners.xy);
@@ -576,27 +571,18 @@ void main()
     if (dot(n_geom, -ray) < 0.0)
         n_geom = -n_geom;
 
-    // Fetch underlying surface shading normal & roughness early for crevice pooling + porosity
-    bool had_mat = (words.y & 0x20u) != 0u;
-    uvec4 mat = had_mat ? lt2_fetch_uint(LT2_IMAGE_FULL_GUIDES, pixel) : uvec4(0u);
-    vec3 n_sh = had_mat
-        ? lt2_unfold(unpackSnorm2x16(mat.x))
-        : lt2_unfold(unpackSnorm4x8(words.y >> 16u).xy);
-    if (dot(n_sh, n_sh) < 0.5 || dot(n_sh, n_geom) < 0.0)
-        n_sh = n_geom;
-    float cur_rough = float((words.y >> 7u) & 0xFFu) * (1.0 / 255.0);
-
-    // Surface micro-relief crevice bias: bump edges & panel grooves collect slightly more liquid
-    float bump_dev = clamp(1.0 - dot(n_sh, n_geom), 0.0, 0.35);
-    float alb_luma = dot(max(alb.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
-    float seam_groove = smoothstep(0.012, 0.10, bump_dev) * 0.14 - smoothstep(0.55, 0.90, alb_luma) * 0.03;
-    // Detect 3D grass/foliage blades (lt2_clutter_draw.frag sets PT_MAT bit 30 & two-sided bit 15)
-    // and porous natural soil/turf so blood stains grass bases organically and soaks into dirt
-    // instead of painting grass tips opaque glossy red or floating like a wax disk.
-    bool is_foliage = (had_mat && ((mat.y & (1u << 30u)) != 0u)) || ((words.y & 0x8000u) != 0u);
-    float soil_absorb = !is_foliage ? smoothstep(0.68, 0.88, cur_rough) : 0.0;
-    // Porous surfaces (snow, dirt, matte stone) show a wider soft capillary soak halo around the liquid
-    float porosity = smoothstep(0.25, 0.78, cur_rough);
+    // Lazily fetch FULL_DIFFUSE_ALBEDO & FULL_GUIDES (20 B/px) ONLY on pixels that actually
+    // fall inside at least one decal's 3D sphere + normal-dot + slab volume.
+    bool loaded_mat = false;
+    vec4 alb = vec4(0.0);
+    bool had_mat = false;
+    uvec4 mat = uvec4(0u);
+    vec3 n_sh = n_geom;
+    float cur_rough = 0.0;
+    float seam_groove = 0.0;
+    bool is_foliage = false;
+    float soil_absorb = 0.0;
+    float porosity = 0.0;
 
     float px_world = max(depth * 2.2 / max(size.y, 1.0), 0.0015);
 
@@ -663,6 +649,27 @@ void main()
             continue;
         if (is_tire && (abs(q.x) > 1.08 || abs(q.y) > 1.08))
             continue;
+        if (!loaded_mat)
+        {
+            alb = lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, pixel);
+            if (alb.a < 0.5)
+                return;
+            had_mat = (words.y & 0x20u) != 0u;
+            mat = had_mat ? lt2_fetch_uint(LT2_IMAGE_FULL_GUIDES, pixel) : uvec4(0u);
+            n_sh = had_mat
+                ? lt2_unfold(unpackSnorm2x16(mat.x))
+                : lt2_unfold(unpackSnorm4x8(words.y >> 16u).xy);
+            if (dot(n_sh, n_sh) < 0.5 || dot(n_sh, n_geom) < 0.0)
+                n_sh = n_geom;
+            cur_rough = float((words.y >> 7u) & 0xFFu) * (1.0 / 255.0);
+            float bump_dev = clamp(1.0 - dot(n_sh, n_geom), 0.0, 0.35);
+            float alb_luma = dot(max(alb.rgb, vec3(0.0)), vec3(0.2126, 0.7152, 0.0722));
+            seam_groove = smoothstep(0.012, 0.10, bump_dev) * 0.14 - smoothstep(0.55, 0.90, alb_luma) * 0.03;
+            is_foliage = (had_mat && ((mat.y & (1u << 30u)) != 0u)) || ((words.y & 0x8000u) != 0u);
+            soil_absorb = !is_foliage ? smoothstep(0.68, 0.88, cur_rough) : 0.0;
+            porosity = smoothstep(0.25, 0.78, cur_rough);
+            loaded_mat = true;
+        }
         float track_fade = is_tire ? smoothstep(1.0, 0.42, abs(q.x)) : 1.0;
         float foliage_fade = 1.0;
         if (is_foliage)
@@ -846,14 +853,33 @@ void main()
     }
 
     bool have_em = (own.flags.x & 16u) != 0u;
+    bool write_reblur_guide = (own.flags.x & BLOOD_OWN_FLAG_WRITE_REBLUR_GUIDE) != 0u;
+    bool write_rr_guides = (own.flags.x & BLOOD_OWN_FLAG_WRITE_RR_GUIDES) != 0u;
+    bool rr_clean_g = (own.flags.x & BLOOD_OWN_FLAG_RR_CLEAN_GUIDES) != 0u;
     bool wrote_em = have_em && any(greaterThan(accum_em, vec3(1.0e-4)));
     imageStore(lt2_float_out[LT2_IMAGE_FULL_DIFFUSE_ALBEDO], pixel, vec4(out_alb, wrote_em ? 1.0 : alb.a));
 
+    vec3 em_final = vec3(0.0);
+    bool has_em_final = wrote_em || (alb.a > 0.875);
     if (wrote_em)
     {
         vec4 cur_em = (alb.a > 0.875) ? lt2_fetch(LT2_IMAGE_FULL_EMISSION, pixel) : vec4(0.0);
-        vec3 out_em = max(cur_em.rgb, vec3(0.0)) + min(accum_em, vec3(1.2));
-        imageStore(lt2_float_out[LT2_IMAGE_FULL_EMISSION], pixel, vec4(out_em, max(cur_em.a, cov)));
+        em_final = max(cur_em.rgb, vec3(0.0)) + min(accum_em, vec3(1.2));
+        imageStore(lt2_float_out[LT2_IMAGE_FULL_EMISSION], pixel, vec4(em_final, max(cur_em.a, cov)));
+    }
+
+    vec3 em_rr = vec3(0.0);
+    if (write_rr_guides)
+    {
+        if (!rr_clean_g && has_em_final)
+        {
+            if (!wrote_em)
+                em_final = max(lt2_fetch(LT2_IMAGE_FULL_EMISSION, pixel).rgb, vec3(0.0));
+            em_rr = em_final;
+        }
+        vec3 alb_c = clamp(out_alb, 0.0, 1.0);
+        vec3 rr_diff = clamp(rr_clean_g ? alb_c : max(alb_c, em_rr / (1.0 + em_rr)), 0.0, 1.0);
+        imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DIFFUSE], pixel, vec4(rr_diff, 1.0));
     }
 
     if (cov <= 0.008 && total_soak <= 0.08)
@@ -920,13 +946,63 @@ void main()
     words.y = (words.y & 0x801Fu) | (has_mat ? 0x20u : 0u) | (spec_el ? 0x40u : 0u) |
         (rough8 << 7u) | (b16 << 16u);
     imageStore(lt2_uint_out[LT2_IMAGE_FULL_INPUTS], pixel, words);
+    uint f0_w = 0u;
+    uint f90_w = 0u;
     if (has_mat)
     {
+        f0_w = blood_pack_u10_rgb(out_f0) | (foliage ? (1u << 30u) : 0u) | (1u << 31u);
+        f90_w = blood_pack_u10_rgb(out_f90) | (two_sided ? (1u << 30u) : 0u);
         uvec4 out_mat = uvec4(
             packSnorm2x16(blood_oct_encode(n_wet)),
-            blood_pack_u10_rgb(out_f0) | (foliage ? (1u << 30u) : 0u) | (1u << 31u),
-            blood_pack_u10_rgb(out_f90) | (two_sided ? (1u << 30u) : 0u),
+            f0_w,
+            f90_w,
             had_mat ? mat.w : 0u);
         imageStore(lt2_uint_out[LT2_IMAGE_FULL_GUIDES], pixel, out_mat);
+    }
+
+    // Wave 63A: Patch canonical 8 B/px REBLUR_GUIDE in place on blood-covered pixels
+    // (bit-exact with pt_eval_surface.glsl, lt2_clutter_draw.frag & lt2_pt_reblur_temporal.comp).
+    if (write_reblur_guide)
+    {
+        uint owner_tag5 = 0u;
+        if (words.w != 0u)
+        {
+            uint h_own = (words.w ^ (words.w >> 7u) ^ (words.w >> 14u)) * 2654435761u;
+            uint m_own = h_own >> 27u;
+            owner_tag5 = 1u + (m_own >= 30u ? (m_own - 30u) : m_own);
+        }
+        uint rough4 = min((rough8 + 8u) >> 4u, 15u);
+        bool px_has_spec = (words.w == 0u)
+            ? ((words.y & 0x60u) != 0u)
+            : (((f0_w & 0x3FFFFFFFu) != 0u) || ((f90_w & 0x3FFFFFFFu) != 0u));
+        uint guide_key = (packSnorm4x8(vec4(unpackSnorm2x16(words.x), 0.0, 0.0)) & 0xFFFFu) |
+            ((words.y & 0x3Fu) << 16u) |
+            (owner_tag5 << 22u) |
+            (rough4 << 27u) |
+            (px_has_spec ? 0x80000000u : 0u);
+        imageStore(lt2_uint_out[PT_IMG_REBLUR_GUIDE], pixel, uvec4(words.z, guide_key, 0u, 0u));
+    }
+
+    // Wave 63A: Patch canonical DLSS-RR normal/roughness & specular albedo guides in place on
+    // blood-covered pixels (bit-exact with pt_eval_surface.glsl & pt_di_stage1a.glsl; depth/hit_dist unchanged).
+    if (write_rr_guides)
+    {
+        bool restir_spec_on = (own.flags.x & BLOOD_OWN_FLAG_RR_RESTIR_SPEC) != 0u;
+        float em_l = max(em_rr.r, max(em_rr.g, em_rr.b));
+        bool spec_r_floor = restir_spec_on && glossy_s && !mirror_s && q_rough >= 0.045;
+        float eff_r = spec_r_floor ? max(q_rough, 0.10) : q_rough;
+        float base_r = clamp(playable ? eff_r : 1.0, 0.0, 1.0);
+        float nr_w = rr_clean_g ? base_r : mix(base_r, 1.0, smoothstep(0.25, 1.5, em_l));
+        vec3 gs = vec3(0.0);
+        if (glossy_s)
+        {
+            float nv_rr = max(dot(n_wet, -ray), 0.0);
+            vec4 kr = nr_w * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+            float ka = min(kr.x * kr.x, exp2(-9.28 * nv_rr)) * kr.x + kr.y;
+            vec2 kab = vec2(-1.04, 1.04) * ka + kr.zw;
+            gs = clamp(out_f0 * kab.x + out_f90 * kab.y, 0.0, 1.0);
+        }
+        imageStore(lt2_float_out[LT2_IMAGE_PT_RR_NORMAL], pixel, vec4(n_wet, nr_w));
+        imageStore(lt2_float_out[LT2_IMAGE_PT_RR_SPECULAR], pixel, vec4(gs, 1.0));
     }
 }
