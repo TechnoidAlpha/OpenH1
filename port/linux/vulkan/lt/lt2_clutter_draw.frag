@@ -200,9 +200,12 @@ void main()
         float tip_curve = smoothstep(0.10, 0.96, h);
         float dry_total = clamp(max(blade_dry * 0.75, inst_dry * 0.85), 0.0, 0.78);
 
-        // Classic Halo 1 deep emerald-forest chlorophyll gradient (root -> rich body -> warm sunlit tip)
-        // modulated cleanly by Bungie's underlying BSP terrain soil_lin so a30, b30, bloodgulch, c10,
-        // deathisland, and timberland each preserve their authentic biome hue while banning dusty sage-grey!
+        // Classic Halo 1 chlorophyll gradient modulated cleanly by Bungie's underlying BSP terrain soil_lin.
+        // Wave 63C: On BIOME_DESERT (Blood Gulch), the blades of the bands where Bungie's ground texture
+        // blends grass into dirt are yellow-olive; the scatter finds those bands at patch scale and
+        // sends them as the instance's dryness (lt2_clutter_scatter.comp's bg_yellow). A lawn's
+        // interior (inst_dry under 0.18) keeps its emerald. BIOME_FOREST & BIOME_BEACH stay untouched!
+        float desert_yellow = 0.0;
         vec3 bio_body;
         vec3 bio_tip;
         if (biome == BIOME_FOREST)
@@ -215,13 +218,18 @@ void main()
             bio_body = vec3(0.062, 0.195, 0.034);
             bio_tip  = vec3(0.145, 0.310, 0.050);
         }
-        else /* BIOME_DESERT (Blood Gulch lush canyon emerald turf) */
+        else /* BIOME_DESERT (Blood Gulch warm yellow-olive & muted canyon olive-green turf) */
         {
-            bio_body = vec3(0.068, 0.182, 0.030);
-            bio_tip  = vec3(0.155, 0.290, 0.044);
+            desert_yellow = smoothstep(0.18, 0.46, inst_dry);
+            vec3 bg_green_body = vec3(0.068, 0.182, 0.030);
+            vec3 bg_green_tip  = vec3(0.155, 0.290, 0.044);
+            vec3 bg_yel_body   = vec3(0.148, 0.142, 0.036);
+            vec3 bg_yel_tip    = vec3(0.245, 0.220, 0.056);
+            bio_body = mix(bg_green_body, bg_yel_body, desert_yellow);
+            bio_tip  = mix(bg_green_tip,  bg_yel_tip,  desert_yellow);
         }
 
-        // Preserve vertex chlorophyll variation while lifting desaturated vertices into rich Halo 1 emerald
+        // Preserve vertex chlorophyll variation while lifting desaturated vertices into biome-faithful turf
         float v_luma = max(dot(albedo, vec3(0.2126, 0.7152, 0.0722)), 0.015);
         float var_mul = clamp(v_luma / 0.135, 0.68, 1.32);
         vec3 emerald_grad = mix(bio_body, bio_tip, tip_curve) * var_mul;
@@ -229,13 +237,28 @@ void main()
 
         if (has_soil)
         {
-            // Modulate biome emerald by Bungie's painted BSP terrain luminance & subtle hue
-            // (darker bog/shade patches stay deeper green; bright sunlit meadows stay vibrant)
-            vec3 soil_chroma = vec3(
-                soil_lin.r * 0.72,
-                max(soil_lin.g * 1.18, soil_lin.r * 0.95),
-                soil_lin.b * 0.65);
-            vec3 turf_target = soil_chroma * mix(vec3(0.70, 0.98, 0.60), vec3(1.16, 1.32, 0.68), tip_curve);
+            // Modulate biome turf by Bungie's painted BSP terrain luminance & hue
+            vec3 soil_chroma;
+            vec3 turf_target;
+            if (biome == BIOME_DESERT)
+            {
+                soil_chroma = vec3(
+                    soil_lin.r * mix(0.72, 1.16, desert_yellow),
+                    max(soil_lin.g * mix(1.18, 1.08, desert_yellow), soil_lin.r * mix(0.95, 0.88, desert_yellow)),
+                    soil_lin.b * mix(0.65, 0.72, desert_yellow));
+                turf_target = soil_chroma * mix(
+                    mix(vec3(0.70, 0.98, 0.60), vec3(0.92, 0.90, 0.56), desert_yellow),
+                    mix(vec3(1.16, 1.32, 0.68), vec3(1.30, 1.20, 0.62), desert_yellow),
+                    tip_curve);
+            }
+            else
+            {
+                soil_chroma = vec3(
+                    soil_lin.r * 0.72,
+                    max(soil_lin.g * 1.18, soil_lin.r * 0.95),
+                    soil_lin.b * 0.65);
+                turf_target = soil_chroma * mix(vec3(0.70, 0.98, 0.60), vec3(1.16, 1.32, 0.68), tip_curve);
+            }
 
             float soil_w = is_macro_tuft
                 ? mix(0.46, 0.64, dist_far)
@@ -244,9 +267,12 @@ void main()
                     : mix(0.30, 0.48, dist_far));
             albedo = mix(albedo, turf_target, soil_w * (1.0 - 0.30 * dry_total));
 
-            // Ground blade roots into deep shadowed chlorophyll humus matching terrain_pbr.glsl's turf bed
+            // Ground blade roots into deep shadowed humus matching terrain_pbr.glsl's turf bed
             float root_ground = 1.0 - smoothstep(0.0, 0.36, h);
-            vec3 dark_humus = mix(soil_lin * vec3(0.30, 0.44, 0.22), bio_body * 0.38, 0.55);
+            vec3 humus_scale = (biome == BIOME_DESERT)
+                ? mix(vec3(0.30, 0.44, 0.22), vec3(0.44, 0.40, 0.20), desert_yellow)
+                : vec3(0.30, 0.44, 0.22);
+            vec3 dark_humus = mix(soil_lin * humus_scale, bio_body * 0.38, 0.55);
             albedo = mix(albedo, dark_humus, root_ground * (is_macro_tuft ? 0.62 : 0.50));
         }
 
@@ -268,10 +294,13 @@ void main()
         float root_ao = mix(root_ao_near, root_ao_far, dist_far);
 
         float tip_lift = mix(0.92, 1.24, tip_curve * tip_curve) * root_ao;
+        float warm_tint_w = (biome == BIOME_DESERT)
+            ? max(dry_total * 0.75, desert_yellow * 0.65)
+            : (dry_total * 0.75);
         vec3 sun_tint = mix(
             mix(vec3(0.86, 1.04, 0.78), vec3(1.08, 1.16, 0.72), tip_curve),
             mix(vec3(0.96, 0.88, 0.64), vec3(1.06, 0.94, 0.64), tip_curve),
-            dry_total * 0.75);
+            warm_tint_w);
         albedo = albedo * tip_lift * sun_tint;
 
         // Generous ceiling anchored to soil_luma so sunlit tips stay genuinely brighter than the
@@ -302,11 +331,18 @@ void main()
 
         float far_spec_t = max(dist_far, is_macro_tuft ? 0.55 : (is_mid_carpet ? 0.25 : 0.0));
         float f0_s = mix(mix(0.025, 0.017, dry_total), 0.015, far_spec_t);
-        f0 = vec3(f0_s * 0.90, f0_s * 1.08, f0_s * 0.72);
+        vec3 f0_hue = (biome == BIOME_DESERT)
+            ? mix(vec3(0.90, 1.08, 0.72), vec3(1.06, 0.98, 0.68), desert_yellow)
+            : vec3(0.90, 1.08, 0.72);
+        f0 = f0_s * f0_hue;
 
-        vec3 f90_live  = vec3(0.19, 0.27, 0.10);
+        vec3 f90_live  = (biome == BIOME_DESERT)
+            ? mix(vec3(0.19, 0.27, 0.10), vec3(0.22, 0.19, 0.08), desert_yellow)
+            : vec3(0.19, 0.27, 0.10);
         vec3 f90_straw = vec3(0.20, 0.16, 0.07);
-        vec3 f90_far   = vec3(0.12, 0.16, 0.06);
+        vec3 f90_far   = (biome == BIOME_DESERT)
+            ? mix(vec3(0.12, 0.16, 0.06), vec3(0.15, 0.13, 0.05), desert_yellow)
+            : vec3(0.12, 0.16, 0.06);
         f90 = mix(mix(f90_live, f90_straw, dry_total), f90_far, far_spec_t);
 
         float live_tr = mix(0.14, 0.44, tip_trans);

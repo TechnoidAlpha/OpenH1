@@ -708,49 +708,68 @@ void terr_eval_grass_canopy(vec2 p_m, vec2 pl_m, vec2 rq_wu, vec2 pom_ray_m,
     float cavity_occ = clamp(ao_view * vol_ray_ao * turf_sun_vis * root_ground * bed_canopy_ao
                            * mix(0.86, 1.04, soil_cavity), 0.26, 1.06);
 
-    // Classic Halo 1 deep emerald-forest turf strata modulated by Bungie's retail diffuse:
-    // Rich dark shaded humus/chlorophyll thatch bed -> deep emerald blade body -> sunlit warm-green tips!
-    vec3 thatch_scale = is_desert ? vec3(0.56, 0.68, 0.42)
-                      : (is_forest ? vec3(0.48, 0.66, 0.38) : vec3(0.54, 0.68, 0.42));
-    vec3 lush_mod = is_desert ? vec3(0.82, 1.12, 0.72)
-                  : (is_forest ? vec3(0.76, 1.14, 0.70) : vec3(0.80, 1.12, 0.72));
-    vec3 warm_mod = is_desert ? vec3(0.96, 1.10, 0.68)
-                  : (is_forest ? vec3(0.90, 1.12, 0.70) : vec3(0.94, 1.10, 0.70));
+    // Classic Halo 1 turf strata modulated by Bungie's retail diffuse:
+    // On DESERT_HARDPAN (Blood Gulch), Bungie's ground texture is yellow-olive in the bands where
+    // the grass blends into the dirt and deep green inside the lawns. A texel's g/r follows the
+    // painted blades (0.8 to 1.25 inside one lawn), so desert_yellow answers only to the low end
+    // (under 0.86, the margins' texels) and to border_dry: the lawns' interior turf is as it was.
+    // FOREST & BEACH remain 100% unchanged!
+    float desert_gr = albedo.g / max(albedo.r, 0.008);
+    float desert_yellow = is_desert
+        ? clamp(smoothstep(0.86, 0.72, desert_gr) * 0.85 + border_dry * 0.40, 0.0, 1.0)
+        : 0.0;
+
+    vec3 thatch_scale = is_desert
+        ? mix(vec3(0.56, 0.68, 0.42), vec3(0.66, 0.62, 0.36), desert_yellow)
+        : (is_forest ? vec3(0.48, 0.66, 0.38) : vec3(0.54, 0.68, 0.42));
+    vec3 lush_mod = is_desert
+        ? mix(vec3(0.82, 1.12, 0.72), vec3(1.06, 1.00, 0.62), desert_yellow)
+        : (is_forest ? vec3(0.76, 1.14, 0.70) : vec3(0.80, 1.12, 0.72));
+    vec3 warm_mod = is_desert
+        ? mix(vec3(0.96, 1.10, 0.68), vec3(1.14, 1.02, 0.60), desert_yellow)
+        : (is_forest ? vec3(0.90, 1.12, 0.70) : vec3(0.94, 1.10, 0.70));
 
     vec3 thatch_col = albedo * thatch_scale;
-    float wave_warm = clamp(dry_crest * 0.55 + 0.16 * (1.0 - vigor) + 0.16 * wind_wave, 0.0, 1.0);
+    float wave_warm = clamp(dry_crest * 0.55 + 0.16 * (1.0 - vigor) + 0.16 * wind_wave
+                          + (is_desert ? 0.30 * desert_yellow : 0.0), 0.0, 1.0);
     vec3 blade_body = albedo * mix(lush_mod, warm_mod, wave_warm);
-    vec3 blade_tip  = blade_body * vec3(1.08, 1.12, 0.82);
+    vec3 blade_tip  = blade_body * (is_desert
+        ? mix(vec3(1.08, 1.12, 0.82), vec3(1.16, 1.08, 0.72), desert_yellow)
+        : vec3(1.08, 1.12, 0.82));
 
     // Restrained cured dry-straw wisps strictly on arid dirt/sand border transitions (keep lush interiors emerald!)
-    float dry_scale = is_desert ? 0.16 : (is_forest ? 0.08 : 0.18);
-    float border_scale = is_desert ? 0.30 : (is_forest ? 0.08 : 0.26);
+    float dry_scale = is_desert ? mix(0.16, 0.28, desert_yellow) : (is_forest ? 0.08 : 0.18);
+    float border_scale = is_desert ? mix(0.30, 0.42, desert_yellow) : (is_forest ? 0.08 : 0.26);
     float dry_patch = smoothstep(0.32, 0.88, (1.0 - vigor) * 0.48 + 0.36 * (patch_dry - 0.5)
-                               + 0.16 * soil_arid + 0.18 * g_macro.x) * dry_scale;
+                               + 0.16 * soil_arid + 0.18 * g_macro.x
+                               + (is_desert ? 0.24 * desert_yellow : 0.0)) * dry_scale;
     float border_straw = border_dry * (0.48 + 0.46 * patch_dry + 0.14 * soil_arid) * border_scale;
     float straw_tip = smoothstep(0.42, 0.88, canopy_elev + 0.16 * (tip_density - 0.5))
                     * clamp(0.10 * dry_scale + 0.54 * max(dry_patch, border_straw), 0.0, 1.0);
     float straw_w = clamp(max(border_straw * 0.68, dry_patch * 0.22 + straw_tip * 0.32)
-                        * mix(1.0, 0.35, carpet_bed_w), 0.0, 0.56);
+                        * mix(1.0, is_desert ? mix(0.35, 0.62, desert_yellow) : 0.35, carpet_bed_w), 0.0, 0.56);
     vec3 straw_col = mix(albedo * vec3(1.08, 0.96, 0.60), vec3(0.30, 0.23, 0.080), 0.26)
                    * clamp(0.90 + 0.20 * (turf_mod - 1.0) + 0.08 * wind_wave, 0.78, 1.14);
 
-    // Layered vertical canopy blend: dark humus/thatch bed -> rich emerald body -> sunlit tips
+    // Layered vertical canopy blend: dark humus/thatch bed -> blade body -> sunlit tips
     vec3 canopy_col = mix(thatch_col, mix(blade_body, blade_tip, smoothstep(0.42, 0.88, canopy_elev)), crown_mask);
-    // Deepen soil bed chlorophyll richness where dense 3D grass sits overhead
-    canopy_col *= mix(vec3(1.0), vec3(0.84, 1.02, 0.80), carpet_bed_w * 0.75);
+    // Deepen soil bed chlorophyll richness where dense 3D grass sits overhead (keep Blood Gulch yellow-olive warm!)
+    vec3 bed_chroma_mul = is_desert
+        ? mix(vec3(0.84, 1.02, 0.80), vec3(1.00, 0.94, 0.72), desert_yellow)
+        : vec3(0.84, 1.02, 0.80);
+    canopy_col *= mix(vec3(1.0), bed_chroma_mul, carpet_bed_w * 0.75);
     canopy_col = mix(canopy_col, straw_col, straw_w);
     float macro_tussock = clamp(0.92 + 0.16 * tussock_patch + 0.05 * wind_wave, 0.84, 1.12);
     canopy_col *= cavity_occ * clamp(turf_mod, 0.78, 1.18) * macro_tussock * macro.w;
 
     // Wave 57A: Radiometric Shadowed Chlorophyll Humus Ground Coupling (0..68m)
-    // Blood Gulch's turf texture mixes pale canyon sand; darkening tan sand still leaves beige-tan
-    // dirt showing between emerald 3D blades. Shift the under-canopy bed toward deep shadowed
-    // chlorophyll humus/thatch whose hue & value physically match the shaded 3D blade roots (0.16..0.28)!
+    // Shift the under-canopy bed toward deep shadowed humus/thatch whose hue & value physically
+    // match the shaded 3D blade roots (preserving Blood Gulch's warm yellow-olive vs olive-green patches!).
     float humus_luma = max(dot(albedo, TERR_LUM), 0.035);
+    vec3 desert_humus_base = mix(vec3(0.028, 0.076, 0.014), vec3(0.056, 0.054, 0.016), desert_yellow);
     vec3 deep_emerald_humus = (is_forest
         ? vec3(0.022, 0.072, 0.013)
-        : (is_desert ? vec3(0.028, 0.076, 0.014) : vec3(0.026, 0.078, 0.015)))
+        : (is_desert ? desert_humus_base : vec3(0.026, 0.078, 0.015)))
         * clamp(pow(humus_luma / 0.14, 0.45), 0.65, 1.35)
         * mix(0.72, 1.12, crown_mask)
         * macro.w;
@@ -759,15 +778,21 @@ void terr_eval_grass_canopy(vec2 p_m, vec2 pl_m, vec2 rq_wu, vec2 pom_ray_m,
 
     // (B) Restrained Sun-Gated Grazing Velvet & Backlit Translucency:
     //     Strictly gated by ndl_canopy so shaded slopes stay clean and grounded with ZERO chalk-white
-    //     grazing sheen blowout, while sunlit wind-swept crests catch subtle warm Halo emerald velvet.
+    //     grazing sheen blowout, while sunlit wind-swept crests catch subtle warm Halo velvet.
     float sun_up = smoothstep(0.04, 0.24, sun_dir.z);
     float ndl_canopy = smoothstep(0.06, 0.38, dot(bn, sun_dir));
     float graze_velvet = pow(clamp(1.0 - mu_v, 0.0, 1.0), 4.0) * smoothstep(0.04, 0.22, mu_v);
     float backlit = pow(max(dot(-v, sun_dir), 0.0), 3.2);
     float sun_gate = sun_up * ndl_canopy * mix(0.45, 1.0, turf_sun_vis);
 
-    vec3 sss_tint = mix(blade_tip * vec3(1.04, 1.24, 0.64), straw_col * vec3(1.10, 1.04, 0.72), straw_w);
-    vec3 velvet_tint = mix(blade_tip * vec3(0.98, 1.12, 0.76), straw_col * vec3(1.04, 0.98, 0.78), straw_w);
+    vec3 sss_live = is_desert
+        ? (blade_tip * mix(vec3(1.04, 1.24, 0.64), vec3(1.16, 1.10, 0.62), desert_yellow))
+        : (blade_tip * vec3(1.04, 1.24, 0.64));
+    vec3 vel_live = is_desert
+        ? (blade_tip * mix(vec3(0.98, 1.12, 0.76), vec3(1.08, 1.02, 0.70), desert_yellow))
+        : (blade_tip * vec3(0.98, 1.12, 0.76));
+    vec3 sss_tint = mix(sss_live, straw_col * vec3(1.10, 1.04, 0.72), straw_w);
+    vec3 velvet_tint = mix(vel_live, straw_col * vec3(1.04, 0.98, 0.78), straw_w);
 
     // Suppress grazing glow on the shadowed bed right under 3D grass; full velvet/backlit on distant hills
     float canopy_glow_w = mix(1.0, 0.28, carpet_bed_w);
@@ -796,7 +821,9 @@ void terr_eval_grass_canopy(vec2 p_m, vec2 pl_m, vec2 rq_wu, vec2 pom_ray_m,
     f0_val = mix(f0_val, 0.014, dist_blend * 0.55);
     out_f0 = vec3(clamp(f0_val, 0.012, 0.028));
 
-    vec3 f90_green = vec3(0.24, 0.28, 0.17);
+    vec3 f90_green = is_desert
+        ? mix(vec3(0.24, 0.28, 0.17), vec3(0.26, 0.23, 0.13), desert_yellow)
+        : vec3(0.24, 0.28, 0.17);
     vec3 f90_straw = vec3(0.24, 0.20, 0.12);
     float graze_damp = smoothstep(0.04, 0.26, mu_v);
     vec3 f90_sheen = mix(f90_green, f90_straw, straw_w)
@@ -1125,7 +1152,8 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
             float blend_g = smoothstep(0.30, 0.66, 1.0 - a_clamped);
             float chroma_ok = smoothstep(0.66, 0.78, g_ratio) * smoothstep(0.002, 0.018, albedo.g - albedo.b * 1.15) * (1.0 - smoothstep(0.22, 0.30, albedo.r));
             float grass_w = clamp(max(blend_g * chroma_ok, grass_dom), 0.0, 1.0);
-            vec3 grass_c = col * vec3(0.95, 1.01, 0.87);
+            float bg_yel_b = smoothstep(0.86, 0.72, g_ratio);
+            vec3 grass_c = col * mix(vec3(0.95, 1.01, 0.87), vec3(1.03, 0.98, 0.80), bg_yel_b);
             col = mix(col, grass_c, grass_w);
             r = mix(0.90, 0.78, grass_w);
             f0 = vec3(mix(0.018, 0.018, grass_w));
@@ -2273,7 +2301,7 @@ void cliff_pbr_eval(int quality, int profile, vec3 p, vec3 face_n, vec3 base_n, 
         shaded = normalize(shaded + max(0.0, min(0.10, dot(fn, v)) - dot(shaded, v)) * v);
         if (dot(shaded, fn) < 0.25)
             shaded = normalize(mix(fn, shaded, 0.5));
-        out_diffuse = clamp(mix(s_col, base * macro.w * 0.72, rock_peek), 0.0, 1.0);
+        out_diffuse = clamp(mix(s_col, base * macro.w * 0.82, rock_peek), 0.0, 1.0);
         out_normal = shaded;
         out_roughness = clamp(mix(s_rough, 0.84, rock_peek), 0.18, 0.94);
         out_f0 = mix(s_f0, vec3(0.034), rock_peek);
@@ -2307,10 +2335,11 @@ void cliff_pbr_eval(int quality, int profile, vec3 p, vec3 face_n, vec3 base_n, 
     }
 
     // ---- Full primary G-buffer cliff evaluation (quality >= 2) ----
-    // Per-archetype world-Z bedding scale & POM shelf depth
-    float scale_u = (profile == 1 || profile == 0) ? 0.18 : (profile == 4 ? 0.25 : 0.20);
-    float scale_v = (profile == 1 || profile == 0) ? 0.24 : (profile == 4 ? 0.20 : 0.22);
-    float strata_amp = is_ice ? 0.0 : (profile == 1 ? 0.96 : (profile == 0 ? 0.88 : (profile == 4 ? 0.94 : 0.84)));
+    // Per-archetype world-Z bedding scale & POM shelf depth (Wave 63C: tame SNOW_ROCK & SANDSTONE relief)
+    float scale_u = (profile == 1 || profile == 0) ? 0.18 : (profile == 4 ? 0.25 : (profile == 3 ? 0.14 : 0.20));
+    float scale_v = (profile == 1 || profile == 0) ? 0.24 : (profile == 4 ? 0.20 : (profile == 3 ? 0.14 : 0.22));
+    float strata_amp = is_ice ? 0.0
+        : (profile == 1 ? 0.80 : (profile == 0 ? 0.88 : (profile == 4 ? 0.94 : (profile == 3 ? 0.46 : 0.84))));
 
     vec3 tw = pow(max(abs(bn) - 0.24, 0.0), vec3(4.0));
     tw /= max(tw.x + tw.y + tw.z, 1.0e-5);
@@ -2327,14 +2356,16 @@ void cliff_pbr_eval(int quality, int profile, vec3 p, vec3 face_n, vec3 base_n, 
     float obsidian = 0.0;
 
     // Broad macro geological warp along world Z breaks horizontal band periodicity across huge canyon walls
-    float z_warp = p.z + 0.58 * macro.x + 0.22 * macro.y;
+    float z_warp = p.z + (profile == 3 ? 0.36 : 0.58) * macro.x + (profile == 3 ? 0.14 : 0.22) * macro.y;
     float z_pom = z_warp;
 
     // Grazing-safe tangent-space POM depth & sun horizon self-shadowing (skips >= 24m cleanly!)
     float ndv_wall = abs(dot(v, bn));
     float wall_pom_fade = is_ice ? 0.0
         : (terr_pom_fade(dist_m, px_m, ndv_wall) * (1.0 - smoothstep(14.0, 24.0, dist_m)) * smoothstep(0.22, 0.62, tw.x + tw.y));
-    float shelf_depth_wu = is_ice ? 0.0 : (profile == 1 ? 0.092 : (profile == 4 ? 0.088 : 0.078));
+    float shelf_depth_wu = is_ice ? 0.0
+        : (profile == 1 ? 0.082 : (profile == 4 ? 0.088 : (profile == 3 ? 0.044 : 0.078)));
+    float hsh_strength = (profile == 3) ? 0.30 : (profile == 1 ? 0.48 : 0.60);
 
 #if defined(HIT_TEXTURES) && defined(PBR_MAT_WORD)
     uvec2 cs_slots = terr_lut_cliff_strata_slots();
@@ -2367,7 +2398,7 @@ void cliff_pbr_eval(int quality, int profile, vec3 p, vec3 face_n, vec3 base_n, 
                 uv = uv_p;
                 sun_vis = terr_horizon_shadow(cs_slots.x, uv, h_hit,
                     vec2(sun_dir.y * scale_u, sun_dir.z * scale_v), l_wall,
-                    shelf_depth_wu * 1.45, 1.0, false, 0.60, wall_pom_fade, cs_lod, dist_m < 12.0);
+                    shelf_depth_wu * 1.45, 1.0, false, hsh_strength, wall_pom_fade, cs_lod, dist_m < 12.0);
             }
             vec4 nt = textureGrad(hit_textures[cs_slots.x], uv, gx, gy);
             vec4 ot = textureGrad(hit_textures[cs_slots.y], uv, gx, gy);
@@ -2392,7 +2423,7 @@ void cliff_pbr_eval(int quality, int profile, vec3 p, vec3 face_n, vec3 base_n, 
                 uv = uv_p;
                 sun_vis = terr_horizon_shadow(cs_slots.x, uv, h_hit,
                     vec2(sun_dir.x * scale_u, sun_dir.z * scale_v), l_wall,
-                    shelf_depth_wu * 1.45, 1.0, false, 0.60, wall_pom_fade, cs_lod, dist_m < 12.0);
+                    shelf_depth_wu * 1.45, 1.0, false, hsh_strength, wall_pom_fade, cs_lod, dist_m < 12.0);
             }
             vec4 nt = textureGrad(hit_textures[cs_slots.x], uv, gx, gy);
             vec4 ot = textureGrad(hit_textures[cs_slots.y], uv, gx, gy);
@@ -2447,11 +2478,11 @@ void cliff_pbr_eval(int quality, int profile, vec3 p, vec3 face_n, vec3 base_n, 
             float dc = px * 3.2;
             vec4 rn = textureGrad(hit_textures[rm_slots.x], uv_c, vec2(dc, 0.0), vec2(0.0, dc));
             vec4 ro = textureGrad(hit_textures[rm_slots.y], uv_c, vec2(dc, 0.0), vec2(0.0, dc));
-            vec2 rsl = terr_decode_slope(rn.rgb) * (0.58 * close_rock * (is_ice ? 0.30 : 1.0));
+            vec2 rsl = terr_decode_slope(rn.rgb) * ((profile == 3 ? 0.34 : 0.58) * close_rock * (is_ice ? 0.30 : 1.0));
             world_slope += (tw.x >= tw.y) ? vec3(0.0, rsl.x, rsl.y) : vec3(rsl.x, 0.0, rsl.y);
             mica = max(mica, ro.b * close_rock);
             obsidian = max(obsidian, smoothstep(0.45, 0.85, ro.b * (0.5 + 0.7 * rn.a)) * close_rock);
-            strata_mul *= mix(1.0, clamp(0.82 + 0.36 * rn.a, 0.72, 1.24), close_rock * 0.70);
+            strata_mul *= mix(1.0, clamp(0.82 + 0.36 * rn.a, 0.72, 1.24), close_rock * (profile == 3 ? 0.40 : 0.70));
         }
     }
     else
@@ -2470,9 +2501,36 @@ void cliff_pbr_eval(int quality, int profile, vec3 p, vec3 face_n, vec3 base_n, 
     float bed_crev = exp(-14.0 * pow(sin(z_geo * 0.82 + 1.15 * macro.x), 2.0)) * smoothstep(0.20, 0.65, tw.x + tw.y);
     float macro_strata = clamp(0.58 * bed_a + 0.42 * bed_b, 0.0, 1.0);
     float strata_comb = clamp(0.52 * strata_band + 0.48 * macro_strata, 0.0, 1.0);
-    float total_occ = clamp(crevice_ao * sun_vis * (1.0 - 0.34 * bed_crev), 0.18, 1.0);
 
-    vec3 col = base * strata_mul * total_occ * macro.w;
+    // Wave 63C: Physical sun-vs-sky crevice fill & profile-calibrated cliff relief (#01, #10):
+    //   - Direct-sun walls keep crisp geological shelf contrast.
+    //   - Shadowed walls lit by diffuse sky/ground bounce soften narrow crevice occlusion so
+    //     Blood Gulch overhangs & c40 cyan-lit alpine cliffs stay readable without dark wavy stripes.
+    float ndl_wall = smoothstep(-0.15, 0.38, dot(bn, sun_dir));
+    float eff_crev_ao = crevice_ao;
+    float eff_strata_mul = strata_mul;
+    float eff_sun_vis = sun_vis;
+    float bed_crev_w = 0.34;
+    float occ_floor = 0.18;
+    if (profile == 3)
+    {
+        eff_crev_ao = mix(mix(0.72, 0.58, ndl_wall), 1.0, clamp((crevice_ao - 0.24) * (1.0 / 0.76), 0.0, 1.0));
+        eff_strata_mul = mix(1.0, strata_mul, 0.50);
+        eff_sun_vis = mix(mix(0.86, 1.0, sun_vis), sun_vis, ndl_wall);
+        bed_crev_w = mix(0.06, 0.12, ndl_wall);
+        occ_floor = mix(0.56, 0.46, ndl_wall);
+    }
+    else if (profile == 1)
+    {
+        eff_crev_ao = mix(mix(0.62, 0.42, ndl_wall), 1.0, clamp((crevice_ao - 0.24) * (1.0 / 0.76), 0.0, 1.0));
+        eff_strata_mul = mix(1.0, strata_mul, mix(0.76, 0.92, ndl_wall));
+        eff_sun_vis = mix(mix(0.84, 1.0, sun_vis), sun_vis, ndl_wall);
+        bed_crev_w = mix(0.12, 0.24, ndl_wall);
+        occ_floor = mix(0.52, 0.34, ndl_wall);
+    }
+    float total_occ = clamp(eff_crev_ao * eff_sun_vis * (1.0 - bed_crev_w * bed_crev), occ_floor, 1.0);
+
+    vec3 col = base * eff_strata_mul * total_occ * macro.w;
 
     // Wave 57A: Cliff-base crease & slope-transition detector (smooth normal vs geometric face_n
     // divergence + transition slope 0.36..0.86) softens razor-sharp 2001 cliff-to-floor seams!
@@ -2502,26 +2560,29 @@ void cliff_pbr_eval(int quality, int profile, vec3 p, vec3 face_n, vec3 base_n, 
     else if (profile == 1)
     {
         // SANDSTONE (bloodgulch, a50): unmistakable physical sedimentary canyon stratification
-        // Alternating warm ironstone/terracotta, pale buff sandstone, and dark siltstone ledges!
+        // Alternating warm ironstone/terracotta, pale buff sandstone, and readable siltstone ledges!
         float y = dot(base, vec3(0.27, 0.62, 0.11));
         float luma_bal = clamp(pow(0.21 / max(y, 0.018), 0.30), 0.76, 1.40);
-        vec3 silt_dark = vec3(0.68, 0.58, 0.50);
+        vec3 silt_dark = mix(vec3(0.84, 0.74, 0.66), vec3(0.76, 0.66, 0.58), ndl_wall);
         vec3 iron_mid  = vec3(1.16, 0.92, 0.74);
         vec3 buff_hi   = vec3(1.22, 1.10, 0.90);
         vec3 band_tint = (strata_comb < 0.5)
             ? mix(silt_dark, iron_mid, strata_comb * 2.0)
             : mix(iron_mid, buff_hi, (strata_comb - 0.5) * 2.0);
         col *= luma_bal * band_tint;
-        col *= mix(vec3(1.0), vec3(0.82, 0.72, 0.64), weather * 0.38);
+        col *= mix(vec3(1.0), vec3(0.86, 0.77, 0.70), weather * mix(0.16, 0.24, ndl_wall));
+        // Shadowed-overhang terracotta floor so shaded Blood Gulch cliffs stay readable under sky bounce
+        vec3 shade_floor = base * luma_bal * vec3(0.56, 0.52, 0.48) * (1.0 - 0.45 * ndl_wall);
+        col = max(col, shade_floor);
         // Dusty desert silt cap on upward canyon shelves + gravelly sandstone talus scree on floor seams
-        float dust_cap = smoothstep(0.58, 0.88, fn.z + 0.09 * macro.x) * clamp(crevice_ao + 0.25, 0.0, 1.0);
+        float dust_cap = smoothstep(0.58, 0.88, fn.z + 0.09 * macro.x) * clamp(eff_crev_ao + 0.25, 0.0, 1.0);
         vec3 talus_col = base * vec3(0.86, 0.76, 0.64) * macro.w * (0.86 + 0.22 * macro.z);
         col = mix(col, vec3(0.31, 0.20, 0.11) * macro.w, dust_cap * 0.42);
         col = mix(col, talus_col, seam_apron * 0.48);
         // Distinct roughness per rock bed: hard quartz-sandstone (0.60) vs soft dusty siltstone (0.94)
-        float bed_r = mix(toksvig_r + 0.12, toksvig_r - 0.14, strata_comb) + 0.12 * bed_crev;
-        rough = clamp(mix(bed_r, 0.94, max(dust_cap, seam_apron * 0.68)), 0.52, 0.97);
-        f0 = vec3(mix((0.032 + 0.012 * mica) * mix(0.45, 1.0, total_occ), 0.018, max(dust_cap, seam_apron * 0.55)));
+        float bed_r = mix(toksvig_r + 0.10, toksvig_r - 0.12, strata_comb) + 0.09 * bed_crev;
+        rough = clamp(mix(bed_r, 0.94, max(dust_cap, seam_apron * 0.68)), 0.54, 0.97);
+        f0 = vec3(mix((0.032 + 0.012 * mica) * mix(0.55, 1.0, total_occ), 0.018, max(dust_cap, seam_apron * 0.55)));
         f90 = vec3(mix(0.48, 0.28, max(dust_cap, seam_apron * 0.55)));
         world_slope *= mix(1.0, 0.70, seam_apron);
     }
@@ -2540,16 +2601,19 @@ void cliff_pbr_eval(int quality, int profile, vec3 p, vec3 face_n, vec3 base_n, 
     }
     else if (profile == 3)
     {
-        // SNOW_ROCK (b40_cliff_wall, gephyrophobia): dark fractured alpine slate + crisp snow cap + cyan SSS
-        vec3 band_tint = mix(vec3(0.74, 0.80, 0.90), vec3(1.12, 1.12, 1.14), strata_comb);
+        // SNOW_ROCK (b40_cliff_wall, c40, gephyrophobia): clean alpine slate + crisp snow cap + Toksvig AA
+        vec3 band_tint = mix(vec3(0.86, 0.90, 0.96), vec3(1.10, 1.12, 1.15), strata_comb);
         col *= band_tint;
+        col = max(col, base * vec3(0.56, 0.58, 0.62) * (1.0 - 0.35 * ndl_wall));
         float snow_cap = smoothstep(0.50, 0.84, fn.z + 0.13 * macro.x + 0.08 * weather);
-        vec3 cap_col = mix(vec3(0.66, 0.80, 0.95), vec3(0.88, 0.93, 0.98), sun_vis) * macro.w;
-        float glint = terr_snow_glint(p_m, v, sun_dir, px_m, dist_m, 0.58, sun_vis) * snow_cap;
+        vec3 cap_col = mix(vec3(0.66, 0.80, 0.95), vec3(0.88, 0.93, 0.98), eff_sun_vis) * macro.w;
+        float glint = terr_snow_glint(p_m, v, sun_dir, px_m, dist_m, 0.58, eff_sun_vis) * snow_cap;
         col = mix(col, cap_col, snow_cap * 0.84) + vec3(0.04, 0.05, 0.065) * glint;
-        rough = clamp(mix(toksvig_r - 0.06 * mica, 0.66 - 0.24 * glint, snow_cap), 0.24, 0.95);
-        f0 = vec3(mix((0.038 + 0.014 * mica) * mix(0.50, 1.0, total_occ), 0.046 + 0.05 * glint, snow_cap));
-        f90 = vec3(mix(0.60, 0.82, snow_cap));
+        float slope_var = dot(world_slope, world_slope);
+        float base_r_aa = sqrt(clamp(toksvig_r * toksvig_r + 0.14 * slope_var, 0.0, 0.92));
+        rough = clamp(mix(max(base_r_aa, 0.58) - 0.04 * mica, 0.66 - 0.24 * glint, snow_cap), 0.24, 0.95);
+        f0 = vec3(mix((0.036 + 0.012 * mica) * mix(0.62, 1.0, total_occ), 0.046 + 0.05 * glint, snow_cap));
+        f90 = vec3(mix(0.56, 0.82, snow_cap));
     }
     else if (profile == 4)
     {
@@ -2581,21 +2645,25 @@ void cliff_pbr_eval(int quality, int profile, vec3 p, vec3 face_n, vec3 base_n, 
             ice_col, ice_slp, ice_r, ice_f0, ice_f90);
         // Glacial ice wall preserves Bungie's exact retail cliff palette + smooth glaze normals
         world_slope = (tw.x >= tw.y) ? vec3(0.0, ice_slp.x, ice_slp.y) : vec3(ice_slp.x, 0.0, ice_slp.y);
-        col = mix(base * macro.w, ice_col, 0.65);
+        col = mix(base * macro.w, ice_col, 0.62);
+        col = max(col, base * vec3(0.58, 0.62, 0.68) * (1.0 - 0.35 * ndl_wall));
 
         float snow_cap = smoothstep(0.48, 0.82, fn.z + 0.12 * macro.x);
-        float glint = terr_snow_glint(p_m, v, sun_dir, px_m, dist_m, 0.62, sun_vis) * snow_cap;
-        vec3 cap_col = mix(vec3(0.76, 0.82, 0.89), vec3(0.90, 0.93, 0.97), sun_vis) * macro.w;
+        float glint = terr_snow_glint(p_m, v, sun_dir, px_m, dist_m, 0.62, eff_sun_vis) * snow_cap;
+        vec3 cap_col = mix(vec3(0.76, 0.82, 0.89), vec3(0.90, 0.93, 0.97), eff_sun_vis) * macro.w;
         col = mix(col, cap_col, snow_cap * 0.78) + vec3(0.035, 0.042, 0.050) * glint;
-        // Frosted alpine ice cliff wall: crisp icy specular (0.14..0.28) without turning into a mirror-blue wall
-        rough = clamp(mix(max(ice_r + 0.10, 0.14), 0.74 - 0.20 * glint, snow_cap), 0.12, 0.88);
+        // Frosted alpine ice cliff wall: crisp icy specular with Toksvig AA without mirror-noise shimmer
+        float ice_slope_var = dot(world_slope, world_slope);
+        float ice_r_aa = sqrt(clamp(max(ice_r + 0.12, 0.16) * max(ice_r + 0.12, 0.16) + 0.10 * ice_slope_var, 0.0, 0.90));
+        rough = clamp(mix(ice_r_aa, 0.74 - 0.20 * glint, snow_cap), 0.14, 0.88);
         f0 = mix(ice_f0, vec3(0.042 + 0.05 * glint), snow_cap);
         f90 = mix(ice_f90, vec3(0.78), snow_cap);
     }
 
     vec3 s_tan = world_slope;
     s_tan -= bn * dot(bn, s_tan);
-    vec3 shaded = normalize(bn - s_tan * min(0.95, 1.15 / max(length(s_tan), 1.0e-4)));
+    float max_cliff_slope = (profile == 3) ? 0.62 : (profile == 1 ? 0.84 : 0.95);
+    vec3 shaded = normalize(bn - s_tan * min(max_cliff_slope, 1.15 / max(length(s_tan), 1.0e-4)));
     shaded = normalize(shaded + max(0.0, min(0.10, dot(fn, v)) - dot(shaded, v)) * v);
     if (dot(shaded, fn) < 0.25)
         shaded = normalize(mix(fn, shaded, 0.5));

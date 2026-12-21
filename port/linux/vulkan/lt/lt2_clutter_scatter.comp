@@ -346,6 +346,53 @@ int find_base_tex(uint mat)
     return -1;
 }
 
+// Blood Gulch's grass cover at patch scale: sample_base_tex's desert grass mask (Bungie's blend
+// alpha with its chroma gates) at eight point samples on two rings, 6 and 13 texels out. One
+// texel's mask follows the painted blades; the mean is 1 inside a lawn and falls through the
+// bands where the texture blends grass into dirt, which are the yellow-olive ones.
+float desert_grass_cover(int ti, float u, float v)
+{
+    if (ti < 0)
+        return 1.0;
+    uvec4 m = ubo.base_tex_meta[ti];
+    uint off = m.x;
+    int w = int(m.y & 0xFFFFu);
+    int h = int(m.y >> 16u);
+    bool has_blend_a = ((m.z >> 16u) & 1u) != 0u;
+    if (w <= 0 || h <= 0)
+        return 1.0;
+    int cx = int(floor(u * float(w)));
+    int cy = int(floor(v * float(h)));
+    const ivec2 ring[8] = ivec2[8](
+        ivec2(6, 1), ivec2(-1, 6), ivec2(-6, -1), ivec2(1, -6),
+        ivec2(9, 9), ivec2(-9, 9), ivec2(-9, -9), ivec2(9, -9));
+    float cover = 0.0;
+    for (int i = 0; i < 8; i++)
+    {
+        int x = ((cx + ring[i].x) % w + w) % w;
+        int y = ((cy + ring[i].y) % h + h) % h;
+        vec4 c = unpackUnorm4x8(base_tex.pixels[off + uint(y * w + x)]);
+        vec3 rgb = clamp(c.rgb, 0.0, 1.0);
+        vec3 lin = rgb * rgb * (0.82 + 0.18 * rgb);
+        float max_rb = max(lin.r, lin.b);
+        float g_ratio = lin.g / max(lin.r, 0.008);
+        float gdom = smoothstep(1.02, 1.18, lin.g / max(max_rb, 0.008)) * smoothstep(0.004, 0.025, lin.g - max_rb);
+        if (has_blend_a)
+        {
+            float blend_g = smoothstep(0.30, 0.66, 1.0 - c.a);
+            float chroma_ok = smoothstep(0.66, 0.78, g_ratio) *
+                smoothstep(0.002, 0.018, lin.g - lin.b * 1.15) *
+                (1.0 - smoothstep(0.22, 0.30, lin.r));
+            cover += clamp(max(blend_g * chroma_ok, gdom), 0.0, 1.0);
+        }
+        else
+        {
+            cover += gdom;
+        }
+    }
+    return cover * 0.125;
+}
+
 void sample_base_tex(int ti, uint is_grass_name, float u, float v, uint biome, float patch_noise,
     out vec3 soil_lin, out float grass_mask)
 {
@@ -491,20 +538,20 @@ uint compute_grass_tint(vec3 soil_lin, uint biome, uint proto_id, float straw_w,
         float sr = clamp(soil_lin.r / 0.14, 0.78, 1.14);
         float sg = clamp(soil_lin.g / 0.18, 0.84, 1.18);
         float sb = clamp(soil_lin.b / 0.07, 0.72, 1.08);
-        float shift_w = (biome == BIOME_FOREST) ? (straw_w * 0.14) : (straw_w * 0.42);
-        mr = clamp((0.68 + 0.32 * sr + 0.14 * shift_w + 0.55 * hue_j) * mluma, 0.74, 1.14);
+        float shift_w = (biome == BIOME_FOREST) ? (straw_w * 0.14) : (biome == BIOME_DESERT ? (straw_w * 0.62) : (straw_w * 0.42));
+        mr = clamp((0.68 + 0.32 * sr + 0.16 * shift_w + 0.55 * hue_j) * mluma, 0.74, 1.20);
         mg = clamp((0.72 + 0.28 * sg - 0.03 * shift_w + 0.06 * hue_j) * mluma, 0.80, 1.18);
-        mb = clamp((0.68 + 0.32 * sb - 0.05 * shift_w - 0.08 * hue_j) * mluma, 0.64, 1.04);
+        mb = clamp((0.68 + 0.32 * sb - 0.06 * shift_w - 0.08 * hue_j) * mluma, 0.62, 1.04);
     }
     else
     {
         float sr = clamp(soil_lin.r / 0.14, 0.76, 1.20);
         float sg = clamp(soil_lin.g / 0.18, 0.84, 1.24);
         float sb = clamp(soil_lin.b / 0.07, 0.70, 1.12);
-        float shift_w = (biome == BIOME_FOREST) ? (straw_w * 0.16) : (straw_w * 0.50);
-        mr = clamp((0.66 + 0.34 * sr + 0.18 * shift_w + hue_j) * luma_j, 0.74, 1.24);
+        float shift_w = (biome == BIOME_FOREST) ? (straw_w * 0.16) : (biome == BIOME_DESERT ? (straw_w * 0.70) : (straw_w * 0.50));
+        mr = clamp((0.66 + 0.34 * sr + 0.22 * shift_w + hue_j) * luma_j, 0.74, 1.30);
         mg = clamp((0.72 + 0.28 * sg - 0.04 * shift_w + 0.06 * hue_j) * luma_j, 0.80, 1.28);
-        mb = clamp((0.68 + 0.32 * sb - 0.05 * shift_w - 0.10 * hue_j) * luma_j, 0.64, 1.12);
+        mb = clamp((0.68 + 0.32 * sb - 0.06 * shift_w - 0.10 * hue_j) * luma_j, 0.62, 1.12);
     }
     return terrain_pack_tint_rgba8(mr, mg, mb, straw_w);
 }
@@ -734,6 +781,13 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
     // Natural Path Verge Tapering (Carmack Polish): smooth trampled transition along trail borders
     float verge_h = mix(0.38, 1.0, smoothstep(0.16, 0.58, grass_mask));
 
+    // Wave 63C: Blood Gulch (BIOME_DESERT ONLY) shorter yellow-olive grass in the bands where
+    // Bungie's painted ground texture blends grass into dirt (patch cover under 0.9); 0 inside
+    // the lawns, whose grass stays as tall and green as it was.
+    // Strictly 0.0 on BEACH, FOREST, SNOW, VOLCANIC!
+    float bg_yellow = (biome == BIOME_DESERT)
+        ? (1.0 - smoothstep(0.50, 0.90, desert_grass_cover(bt, gt.u, gt.v))) : 0.0;
+
     uint soil_pk = pack_soil_meta(soil_lin, rock_collar);
 
     // --- Ring 2 (Phase 3): Emit LOD2 Far Macro Meadow Mat (proto_id = 3) ---
@@ -757,7 +811,7 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
         float mb_dry = 1.0 - smoothstep(0.12, 0.42, grass_mask);
         float m_straw;
         if (biome == BIOME_DESERT)
-            m_straw = clamp(0.04 + 0.24 * mb_dry + 0.14 * rock_collar, 0.0, 0.36);
+            m_straw = clamp(max(0.04 + 0.24 * mb_dry + 0.14 * rock_collar, bg_yellow * 0.44), 0.0, 0.54);
         else if (biome == BIOME_BEACH)
             m_straw = clamp(0.04 + 0.22 * mb_dry + 0.12 * rock_collar, 0.0, 0.32);
         else
@@ -766,8 +820,9 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
         float m_edge = mix(0.45, 1.0, smoothstep(0.18, 0.58, grass_mask));
         float m_clump_h = 0.84 + 0.36 * macro_clump;
         float m_slope_cov = 1.0 / clamp(gt.fn.z, 0.78, 1.0);
+        float m_desert_short = (biome == BIOME_DESERT) ? mix(1.0, 0.78, bg_yellow) : 1.0;
         float m_base = (biome == BIOME_DESERT) ? (0.90 + 0.42 * mr_sz) : (0.96 + 0.44 * mr_sz);
-        float m_scale = m_base * m_edge * m_clump_h * m_slope_cov;
+        float m_scale = m_base * m_edge * m_clump_h * m_slope_cov * m_desert_short;
         uint m_tint = compute_grass_tint(soil_lin, biome, 3u, m_straw, mr_pal, mr_luma);
         emit_instance(vec3(px, py, gt.z), gt.fn, m_yaw, m_scale, m_tint, 3u, TIER_COARSE_GRASS, lod_q_macro, soil_pk);
         return;
@@ -790,7 +845,7 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
         float border_dry = 1.0 - smoothstep(0.12, 0.40, grass_mask);
         float mid_straw;
         if (biome == BIOME_DESERT)
-            mid_straw = clamp(0.04 + 0.26 * border_dry + 0.16 * rock_collar, 0.0, 0.36);
+            mid_straw = clamp(max(0.04 + 0.26 * border_dry + 0.16 * rock_collar, bg_yellow * 0.48), 0.0, 0.58);
         else if (biome == BIOME_BEACH)
             mid_straw = clamp(0.04 + 0.24 * border_dry + 0.14 * rock_collar, 0.0, 0.34);
         else
@@ -799,7 +854,8 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
         float edge_f = mix(0.42, 1.0, smoothstep(0.16, 0.58, grass_mask));
         float clump_h = 0.82 + 0.38 * (0.60 * macro_clump + 0.40 * clump);
         float slope_cov = 1.0 / clamp(gt.fn.z, 0.78, 1.0);
-        float scale = (0.94 + 0.34 * r_sz) * edge_f * clump_h * slope_cov;
+        float mid_desert_short = (biome == BIOME_DESERT) ? mix(1.0, 0.70, bg_yellow) : 1.0;
+        float scale = (0.94 + 0.34 * r_sz) * edge_f * clump_h * slope_cov * mid_desert_short;
         uint tint = compute_grass_tint(soil_lin, biome, 2u, mid_straw, r_pal, r_luma);
         emit_instance(vec3(px, py, gt.z), gt.fn, yaw, scale, tint, 2u, TIER_COARSE_GRASS, lod_q_mid, soil_pk);
         return;
@@ -834,11 +890,12 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
     float straw_w;
     if (biome == BIOME_DESERT)
     {
-        // Lush Blood Gulch emerald-olive turf interior, curing softly ONLY at bare sand borders & rock collars
+        // Data-driven Blood Gulch sun-baked yellow-olive patches vs muted olive-green pockets
         float edge_dry = border_dry * (0.24 + 0.22 * patch_dry);
         float collar_dry = rock_collar * (0.28 + 0.16 * patch_dry);
         float interior_dry = smoothstep(0.68, 0.96, (1.0 - vigor) * 0.45 + patch_dry * 0.45) * 0.14;
-        straw_w = clamp(max(max(edge_dry, collar_dry), interior_dry), 0.0, 0.36);
+        float yellow_dry = bg_yellow * (0.38 + 0.18 * patch_dry);
+        straw_w = clamp(max(max(edge_dry, collar_dry), max(interior_dry, yellow_dry)), 0.0, 0.62);
     }
     else if (biome == BIOME_BEACH)
     {
@@ -858,9 +915,10 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
 
     float clump_h = (0.80 + 0.44 * (0.55 * macro_clump + 0.45 * clump)) * shade_boost;
     float dry_scale = 1.0 - (biome == BIOME_DESERT ? 0.08 : 0.05) * straw_w;
+    float desert_short = (biome == BIOME_DESERT) ? mix(1.0, 0.60, bg_yellow) : 1.0;
     float base_scale = is_micro ? (0.86 + 0.22 * r_sz) : (is_coarse ? (1.04 + 0.26 * r_sz) : (0.92 + 0.24 * r_sz));
     float slope_cov = 1.0 / clamp(gt.fn.z, 0.78, 1.0);
-    float scale = base_scale * verge_h * clump_h * dry_scale * slope_cov;
+    float scale = base_scale * verge_h * clump_h * dry_scale * slope_cov * desert_short;
     uint tint = compute_grass_tint(soil_lin, biome, proto_id, straw_w, r_pal, r_luma);
 
     emit_instance(vec3(px, py, gt.z), gt.fn, yaw, scale, tint, proto_id, tier, lod_q, soil_pk);
@@ -895,7 +953,11 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
                         uint p2 = (proto_id ^ 1u) & 1u;
                         float yaw2 = fract(yaw * (1.0 / TWO_PI) + 0.37) * TWO_PI;
                         float verge2 = mix(0.38, 1.0, smoothstep(0.16, 0.58, gm2));
-                        float scale2 = clamp(base_scale * verge2 * clump_h * dry_scale * slope_cov * 0.92, 0.42, 1.38);
+                        float bg_yel2 = (biome == BIOME_DESERT)
+                            ? (1.0 - smoothstep(0.50, 0.90, desert_grass_cover(bt2, gt2.u, gt2.v)))
+                            : 0.0;
+                        float dshort2 = (biome == BIOME_DESERT) ? mix(1.0, 0.60, bg_yel2) : 1.0;
+                        float scale2 = clamp(base_scale * verge2 * clump_h * dry_scale * slope_cov * dshort2 * 0.92, 0.32, 1.38);
                         uint tint2 = compute_grass_tint(soil2, biome, p2, straw_w * 0.85, r_luma, r_sz);
                         uint soil_pk2 = pack_soil_meta(soil2, rc2);
                         emit_instance(vec3(px2, py2, gt2.z), gt2.fn, yaw2, scale2, tint2, p2, TIER_FINE_GRASS, lod_q, soil_pk2);
