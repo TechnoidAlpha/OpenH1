@@ -83,7 +83,7 @@ float reblur_soft_firefly_scale(float y, float ff_cap, float floor_c)
     if (!(y > ff_cap && y > 1.0e-5))
         return 1.0;
     float excess = y - ff_cap;
-    float k = max(0.5 * ff_cap, floor_c);
+    float k = max(0.35 * ff_cap, floor_c);
     float mapped = ff_cap + (excess * k) / (k + excess);
     return mapped / y;
 }
@@ -1317,7 +1317,7 @@ void main()
                             sum_d += yd; sum2_d += yd * yd; max1_d = max(max1_d, yd); cnt_d += 1;
                             if (sg_a_spec && a_spec && (((ns.y & 0x60u) != 0u) || ns.w != 0u))
                             {
-                                if (abs(n_fr.w - a_rough) <= 0.14hf)
+                                if (abs(n_fr.w - a_rough) <= 0.22hf)
                                 {
                                     float ys = nlum.y;
                                     sum_s += ys; sum2_s += ys * ys; max1_s = max(max1_s, ys); cnt_s += 1;
@@ -1337,18 +1337,28 @@ void main()
                         float rob_std = sqrt(max(0.0, rm2 * inv_rn - rob_mean * rob_mean));
                         st_mean_d = rob_mean;
                         st_std_d = rob_std;
-                        float ff_cap = max(rob_mean + 2.5 * max(rob_std, 0.15 * rob_mean + 0.004),
-                            2.5 * rob_mean + 0.005);
+                        float ff_cap = max(rob_mean + 2.2 * max(rob_std, 0.14 * rob_mean + 0.004),
+                            2.2 * rob_mean + 0.005);
                         if (self_lum.x > ff_cap && self_lum.x > 1.0e-5)
                         {
-                            float sc_f = reblur_soft_firefly_scale(self_lum.x, ff_cap, 0.015);
+                            float sc_f = reblur_soft_firefly_scale(self_lum.x, ff_cap, 0.012);
                             if (sc_f < 1.0)
                                 s_half_d[slot] = f16vec4(max(d_self.rgb * float16_t(sc_f), f16vec3(0.0hf)),
                                     float16_t(self_lum.x * sc_f));
                         }
                     }
                     else if (cnt_d == 1)
+                    {
                         st_mean_d = sum_d;
+                        float ff_cap1 = 5.0 * sum_d + 0.12;
+                        if (self_lum.x > ff_cap1 && self_lum.x > 1.0e-5)
+                        {
+                            float sc_f = reblur_soft_firefly_scale(self_lum.x, ff_cap1, 0.02);
+                            if (sc_f < 1.0)
+                                s_half_d[slot] = f16vec4(max(d_self.rgb * float16_t(sc_f), f16vec3(0.0hf)),
+                                    float16_t(self_lum.x * sc_f));
+                        }
+                    }
 
                     if (a_spec && cnt_s >= 2)
                     {
@@ -1359,18 +1369,28 @@ void main()
                         float rob_std = sqrt(max(0.0, rm2 * inv_rn - rob_mean * rob_mean));
                         st_mean_s = rob_mean;
                         st_std_s = rob_std;
-                        float ff_cap = max(rob_mean + 2.5 * max(rob_std, 0.15 * rob_mean + 0.004),
-                            2.5 * rob_mean + 0.005);
+                        float ff_cap = max(rob_mean + 2.2 * max(rob_std, 0.14 * rob_mean + 0.004),
+                            2.2 * rob_mean + 0.005);
                         if (self_lum.y > ff_cap && self_lum.y > 1.0e-5)
                         {
-                            float sc_f = reblur_soft_firefly_scale(self_lum.y, ff_cap, 0.02);
+                            float sc_f = reblur_soft_firefly_scale(self_lum.y, ff_cap, 0.015);
                             if (sc_f < 1.0)
                                 s_half_s[slot] = f16vec4(max(s_self.rgb * float16_t(sc_f), f16vec3(0.0hf)),
                                     float16_t(self_lum.y * sc_f));
                         }
                     }
                     else if (a_spec && cnt_s == 1)
+                    {
                         st_mean_s = sum_s;
+                        float ff_cap1 = 5.0 * sum_s + 0.15;
+                        if (self_lum.y > ff_cap1 && self_lum.y > 1.0e-5)
+                        {
+                            float sc_f = reblur_soft_firefly_scale(self_lum.y, ff_cap1, 0.025);
+                            if (sc_f < 1.0)
+                                s_half_s[slot] = f16vec4(max(s_self.rgb * float16_t(sc_f), f16vec3(0.0hf)),
+                                    float16_t(self_lum.y * sc_f));
+                        }
+                    }
 
                     if (lx >= 1 && lx < lmax_pre && ly >= 1 && ly < lmax_pre)
                     {
@@ -1786,7 +1806,7 @@ void main()
                     if (a_has_sp)
                     {
                         dr = abs(a_fr.w - roughness);
-                        if ((want_fb && dr <= 0.25hf) || (want_strict && dr <= 0.14hf))
+                        if ((want_fb && dr <= 0.35hf) || (want_strict && dr <= 0.22hf))
                             sc = vec3(s_h.rgb);
                     }
                 }
@@ -1796,10 +1816,12 @@ void main()
                     float fbw = w / (1.0 + dd * 4.0);
                     sum_d_fb += fbw * dc;
                     taps_fb += fbw;
-                    if (sg_has_spec && a_has_sp && dr <= 0.25hf)
+                    if (sg_has_spec && a_has_sp && dr <= 0.35hf)
                     {
-                        sum_s_fb += fbw * sc;
-                        gloss_fb += fbw;
+                        float dr_f = float(dr);
+                        float fbw_s = fbw / (1.0 + 36.0 * dr_f * dr_f);
+                        sum_s_fb += fbw_s * sc;
+                        gloss_fb += fbw_s;
                     }
                 }
                 if (!want_strict)
@@ -1812,17 +1834,19 @@ void main()
                 float yd = float(d_h.a);
                 m1_d += yd; m2_d += yd * yd; max1_d = max(max1_d, yd); cnt_d += 1u;
 
-                if (sg_has_spec && a_has_sp && dr <= 0.14hf)
+                if (sg_has_spec && a_has_sp && dr <= 0.22hf)
                 {
-                    sum_s += wb * sc;
-                    gloss_taps += wb;
+                    float dr_f = float(dr);
+                    float wb_s = wb / (1.0 + 36.0 * dr_f * dr_f);
+                    sum_s += wb_s * sc;
+                    gloss_taps += wb_s;
                     float ys = float(s_h.a);
                     m1_s += ys; m2_s += ys * ys; max1_s = max(max1_s, ys); cnt_s += 1u;
                     float ah = s_half_thit[hslot];
                     if (ah > 0.0)
                     {
-                        th_sum += wb * ah;
-                        th_w += wb;
+                        th_sum += wb_s * ah;
+                        th_w += wb_s;
                     }
                 }
             }
@@ -2341,7 +2365,7 @@ void main()
                     : f16vec3(lt2_unfold(unpackSnorm4x8(recon_flags >> 16u).xy));
                 float bump_dev = 1.0 - clamp(float(dot(wnorm, face)), 0.0, 1.0);
                 float r_virt = 1.0 - smoothstep(0.03, 0.24, float(roughness));
-                float flat_virt = 1.0 - smoothstep(0.008, 0.06, bump_dev);
+                float flat_virt = 1.0 - smoothstep(0.015, 0.10, bump_dev);
                 float virt_w = clamp(r_virt * flat_virt, 0.0, 1.0);
                 // Zero-parallax fast-path: when at_virt lands within 0.35 px of prev_at and surface
                 // specular history is already valid, s_virt == s_hist_surf -> skip 7 cold fetches.
@@ -2540,9 +2564,9 @@ void main()
             {
                 float parallax_px = at_virt_finite ? length(at_virt - prev_at) : 8.0;
                 float r_f = float(roughness);
-                float par_norm = parallax_px / max(r_f * r_f * 16.0 + 0.35, 0.35);
-                float min_cap = mix(2.0, 10.0, smoothstep(0.04, 0.45, r_f));
-                float par_t = (1.0 - used_virt_w) * smoothstep(0.6, 4.5, par_norm);
+                float par_norm = parallax_px / max(r_f * r_f * 48.0 + 0.75, 0.75);
+                float min_cap = mix(quad_di ? 4.5 : 3.0, 12.0, smoothstep(0.05, 0.38, r_f));
+                float par_t = (1.0 - used_virt_w) * smoothstep(1.0, 5.5, par_norm);
                 float max_cap = mix(18.0, min_cap, par_t);
                 len_s_hist = min(len_s_hist, max_cap);
             }
@@ -2566,16 +2590,24 @@ void main()
         if (nbr_cnt_d >= 2)
         {
             float ref_d = have_hist ? min(max(rob_mean_d, slow_Y_d), 2.0 * rob_mean_d + 0.003) : rob_mean_d;
-            ff_cap_d = max(rob_mean_d + 2.4 * max(rob_std_d, 0.14 * rob_mean_d + 0.003),
-                2.4 * ref_d + 0.005);
+            ff_cap_d = max(rob_mean_d + 2.3 * max(rob_std_d, 0.14 * rob_mean_d + 0.003),
+                2.3 * ref_d + 0.005);
         }
         else
         {
             float ref_d = 0.5 * (rob_mean_d + slow_Y_d);
-            ff_cap_d = max(ref_d + 2.4 * max(abs(rob_mean_d - slow_Y_d), 0.14 * ref_d + 0.003),
-                2.4 * ref_d + 0.005);
+            ff_cap_d = max(ref_d + 2.3 * max(abs(rob_mean_d - slow_Y_d), 0.14 * ref_d + 0.003),
+                2.3 * ref_d + 0.005);
         }
-        float sc_d = reblur_soft_firefly_scale(y_curr_d, ff_cap_d, 0.015);
+        float sc_d = reblur_soft_firefly_scale(y_curr_d, ff_cap_d, 0.012);
+        if (sc_d < 1.0)
+            curr_d *= float16_t(sc_d);
+    }
+    else if (have_hist && len_d_hist >= 3.0)
+    {
+        float y_curr_d = float(dot(curr_d, luma16));
+        float ff_cap_d = max(3.5 * slow_Y_d + 0.04, slow_Y_d + 4.0 * sqrt(max(float(mom_hist.y), 0.0)));
+        float sc_d = reblur_soft_firefly_scale(y_curr_d, ff_cap_d, 0.02);
         if (sc_d < 1.0)
             curr_d *= float16_t(sc_d);
     }
@@ -2584,40 +2616,52 @@ void main()
     float max_len_d = is_fp ? 6.0 : (world ? vel_cap_d : min(12.0, vel_cap_d));
     float len_d_next = have_hist ? min(len_d_hist + 1.0, max_len_d) : 1.0;
     float alpha_slow_d = 1.0 / max(len_d_next, 1.0);
-    float alpha_fast_d = max(alpha_slow_d, 0.45);
+    float alpha_fast_d = max(alpha_slow_d, 0.35);
 
     float Y_curr_d = float(dot(curr_d, luma16));
-    float Y_inst_d = (nbr_cnt_d >= 2) ? mix(Y_curr_d, rob_mean_d, 0.65) : Y_curr_d;
     if (!have_hist)
         slow_Y_d = Y_curr_d;
-    float fast_Y_d = have_hist ? mix(max(float(mom_hist.x), 0.0), Y_inst_d, alpha_fast_d) : Y_inst_d;
     float var_d_prev = have_hist ? max(float(mom_hist.y), 0.0) : rob_var_d;
-    float peak_Y_d = max(slow_Y_d, fast_Y_d);
-    float est_var_d = max(rob_var_d, min(raw_var_d, 4.0 * max(rob_var_d, 0.04 * peak_Y_d * peak_Y_d + 0.001)));
+    float ref_peak_d = max(slow_Y_d, max(rob_mean_d, Y_curr_d));
+    float est_var_d = max(rob_var_d, min(raw_var_d, 4.0 * max(rob_var_d, 0.04 * ref_peak_d * ref_peak_d + 0.001)));
+    float sp_std_d = sqrt(max(est_var_d, 0.0));
+    // Winsorized spatial mean prevents systematic downward bias vs slow_Y_d on skewed MC
+    // distributions (shadowed walls, sparse indirect lights) while still capping fireflies.
+    float win_mean_d = rob_mean_d;
+    if (nbr_cnt_d >= 3)
+    {
+        float rn_d = float(nbr_cnt_d - 1);
+        float max1_win_d = min(float(stats_d.w),
+            rob_mean_d + 3.0 * max(sp_std_d, 0.20 * max(rob_mean_d, slow_Y_d) + 0.008));
+        win_mean_d = (rob_mean_d * rn_d + max1_win_d) / float(nbr_cnt_d);
+    }
+    float Y_inst_d = (nbr_cnt_d >= 2) ? mix(Y_curr_d, win_mean_d, 0.65) : Y_curr_d;
+    float fast_Y_d = have_hist ? mix(max(float(mom_hist.x), 0.0), Y_inst_d, alpha_fast_d) : Y_inst_d;
 
-    // NRD-style unpoisoned anti-lag: normalize |fast - slow| by current-frame spatial spread
-    // (NEVER by temporal lag variance var_d_prev, which creates a self-suppressing feedback loop
-    // on moving shadows across static receivers!). Combine fast-vs-slow divergence with an
-    // instantaneous spatially-coherent step test when pixel + neighborhood jump on the same side.
+    // Statistically calibrated NRD-style unpoisoned anti-lag: normalize |fast - slow| by
+    // unbiased current-frame spatial spread (never temporal var_d_prev on moving shadows)
+    // with a 2.2..4.0 sigma threshold so stationary quad_di MC noise never nukes history,
+    // while spatially-coherent steps (muzzle flash, moving shadow, door light) snap in 1-2 frames.
     float avg_Y_d = 0.5 * (slow_Y_d + fast_Y_d);
-    float sigma_lag_d = ((nbr_cnt_d >= 2) ? (0.40 * rob_std_d) : (0.50 * sqrt(max(var_d_prev, 1.0e-5))))
-        + 0.07 * avg_Y_d + 0.008;
-    float lag_fast_d = have_hist ? smoothstep(1.0 * sigma_lag_d, 2.2 * sigma_lag_d, abs(fast_Y_d - slow_Y_d)) : 0.0;
+    float sigma_lag_d = ((nbr_cnt_d >= 2) ? (0.55 * sp_std_d) : (0.65 * sqrt(max(var_d_prev, 1.0e-5))))
+        + 0.08 * avg_Y_d + 0.012;
+    float lag_fast_d = have_hist ? smoothstep(2.2 * sigma_lag_d, 4.0 * sigma_lag_d, abs(fast_Y_d - slow_Y_d)) : 0.0;
     float lag_coh_d = 0.0;
     if (have_hist && nbr_cnt_d >= 2)
     {
         float dc_d = Y_curr_d - slow_Y_d;
-        float dm_d = rob_mean_d - slow_Y_d;
+        float dm_d = win_mean_d - slow_Y_d;
         if (dc_d * dm_d > 0.0)
         {
             float coh_delta_d = min(abs(dc_d), abs(dm_d));
-            float sigma_coh_d = 0.65 * rob_std_d + 0.10 * max(slow_Y_d, rob_mean_d) + 0.015;
-            lag_coh_d = smoothstep(1.2 * sigma_coh_d, 2.4 * sigma_coh_d, coh_delta_d);
+            float sigma_coh_d = max(sp_std_d, 0.35 * sqrt(max(var_d_prev, 1.0e-5)))
+                + 0.14 * max(slow_Y_d, win_mean_d) + 0.025;
+            lag_coh_d = smoothstep(1.8 * sigma_coh_d, 3.5 * sigma_coh_d, coh_delta_d);
         }
     }
     float lag_d = max(lag_fast_d, lag_coh_d);
-    float alpha_eff_d = mix(alpha_slow_d, max(alpha_fast_d, 0.85), lag_d);
-    len_d_next = mix(len_d_next, min(len_d_next, 1.5), lag_d);
+    float alpha_eff_d = mix(alpha_slow_d, max(alpha_fast_d, 0.78), lag_d);
+    len_d_next = mix(len_d_next, min(len_d_next, quad_di ? 2.0 : 1.5), lag_d);
     if (have_hist && lag_d > 0.0)
         fast_Y_d = mix(fast_Y_d, Y_inst_d, 0.55 * lag_d);
 
@@ -2639,15 +2683,15 @@ void main()
             }
         }
         else if (len_d_hist >= 4.0)
-            alpha_eff_d = mix(0.65 * alpha_slow_d, max(alpha_fast_d, 0.85), lag_d);
+            alpha_eff_d = mix(0.65 * alpha_slow_d, max(alpha_fast_d, 0.78), lag_d);
     }
 
     f16vec3 d_hist_eff = d_hist;
-    if (have_hist && lag_d > 0.10 && nbr_cnt_d >= 2)
+    if (have_hist && lag_d > 0.25 && nbr_cnt_d >= 2)
     {
-        float h_pad = 1.5 * max(rob_std_d, 0.08 * rob_mean_d + 0.003);
-        float y_lo = max(0.0, rob_mean_d - h_pad);
-        float y_hi = rob_mean_d + h_pad;
+        float h_pad = 2.0 * max(sp_std_d, 0.10 * win_mean_d + 0.005);
+        float y_lo = max(0.0, win_mean_d - h_pad);
+        float y_hi = win_mean_d + h_pad;
         if (slow_Y_d > y_hi && slow_Y_d > 1.0e-5)
             d_hist_eff = mix(d_hist, d_hist * float16_t(y_hi / slow_Y_d), float16_t(lag_d));
         else if (slow_Y_d < y_lo)
@@ -2698,16 +2742,24 @@ void main()
             if (nbr_cnt_s >= 2)
             {
                 float ref_s = have_spec_hist ? min(max(rob_mean_s, slow_Y_s), 2.0 * rob_mean_s + 0.004) : rob_mean_s;
-                ff_cap_s = max(rob_mean_s + 2.2 * max(rob_std_s, 0.15 * rob_mean_s + 0.004),
-                    2.3 * ref_s + 0.006);
+                ff_cap_s = max(rob_mean_s + 2.1 * max(rob_std_s, 0.15 * rob_mean_s + 0.004),
+                    2.2 * ref_s + 0.006);
             }
             else
             {
                 float ref_s = 0.5 * (rob_mean_s + slow_Y_s);
-                ff_cap_s = max(ref_s + 2.2 * max(abs(rob_mean_s - slow_Y_s), 0.15 * ref_s + 0.004),
-                    2.3 * ref_s + 0.006);
+                ff_cap_s = max(ref_s + 2.1 * max(abs(rob_mean_s - slow_Y_s), 0.15 * ref_s + 0.004),
+                    2.2 * ref_s + 0.006);
             }
-            float sc_s = reblur_soft_firefly_scale(y_curr_s, ff_cap_s, 0.02);
+            float sc_s = reblur_soft_firefly_scale(y_curr_s, ff_cap_s, 0.015);
+            if (sc_s < 1.0)
+                curr_s *= float16_t(sc_s);
+        }
+        else if (have_spec_hist && len_s_hist >= 3.0)
+        {
+            float y_curr_s = float(dot(curr_s, luma16));
+            float ff_cap_s = max(3.5 * slow_Y_s + 0.05, slow_Y_s + 4.0 * sqrt(max(var_s_hist, 0.0)));
+            float sc_s = reblur_soft_firefly_scale(y_curr_s, ff_cap_s, 0.025);
             if (sc_s < 1.0)
                 curr_s *= float16_t(sc_s);
         }
@@ -2715,35 +2767,46 @@ void main()
         float max_len_s = is_fp ? 6.0 : mix(cam_still_r ? 16.0 : 12.0, 24.0, clamp(float(roughness), 0.0, 1.0));
         len_s_next = have_spec_hist ? min(len_s_hist + 1.0, max_len_s) : 1.0;
         float alpha_slow_s = 1.0 / max(len_s_next, 1.0);
-        float alpha_fast_s = max(alpha_slow_s, 0.42);
+        float alpha_fast_s = max(alpha_slow_s, 0.32);
 
         float Y_curr_s = float(dot(curr_s, luma16));
-        float Y_inst_s = (nbr_cnt_s >= 2) ? mix(Y_curr_s, rob_mean_s, 0.65) : Y_curr_s;
         if (!have_spec_hist)
             slow_Y_s = Y_curr_s;
-        fast_Y_s = have_spec_hist ? mix(fast_Ys_hist, Y_inst_s, alpha_fast_s) : Y_inst_s;
         float var_s_prev = have_spec_hist ? max(var_s_hist, 0.0) : rob_var_s;
-        float peak_Y_s = max(slow_Y_s, fast_Y_s);
-        float est_var_s = max(rob_var_s, min(raw_var_s, 4.0 * max(rob_var_s, 0.04 * peak_Y_s * peak_Y_s + 0.001)));
+        float ref_peak_s = max(slow_Y_s, max(rob_mean_s, Y_curr_s));
+        float est_var_s = max(rob_var_s, min(raw_var_s, 4.0 * max(rob_var_s, 0.04 * ref_peak_s * ref_peak_s + 0.001)));
+        float sp_std_s = sqrt(max(est_var_s, 0.0));
+        float win_mean_s = rob_mean_s;
+        if (nbr_cnt_s >= 3)
+        {
+            float rn_s = float(nbr_cnt_s - 1);
+            float max1_win_s = min(float(stats_s.w),
+                rob_mean_s + 3.0 * max(sp_std_s, 0.22 * max(rob_mean_s, slow_Y_s) + 0.010));
+            win_mean_s = (rob_mean_s * rn_s + max1_win_s) / float(nbr_cnt_s);
+        }
+        float Y_inst_s = (nbr_cnt_s >= 2) ? mix(Y_curr_s, win_mean_s, 0.65) : Y_curr_s;
+        fast_Y_s = have_spec_hist ? mix(fast_Ys_hist, Y_inst_s, alpha_fast_s) : Y_inst_s;
+
         float avg_Y_s = 0.5 * (slow_Y_s + fast_Y_s);
-        float sigma_lag_s = ((nbr_cnt_s >= 2) ? (0.45 * rob_std_s) : (0.55 * sqrt(max(var_s_prev, 1.0e-5))))
-            + 0.10 * avg_Y_s + 0.010;
-        float lag_fast_s = have_spec_hist ? smoothstep(1.1 * sigma_lag_s, 2.4 * sigma_lag_s, abs(fast_Y_s - slow_Y_s)) : 0.0;
+        float sigma_lag_s = ((nbr_cnt_s >= 2) ? (0.65 * sp_std_s) : (0.75 * sqrt(max(var_s_prev, 1.0e-5))))
+            + 0.12 * avg_Y_s + 0.015;
+        float lag_fast_s = have_spec_hist ? smoothstep(2.2 * sigma_lag_s, 4.2 * sigma_lag_s, abs(fast_Y_s - slow_Y_s)) : 0.0;
         float lag_coh_s = 0.0;
         if (have_spec_hist && nbr_cnt_s >= 2)
         {
             float dc_s = Y_curr_s - slow_Y_s;
-            float dm_s = rob_mean_s - slow_Y_s;
+            float dm_s = win_mean_s - slow_Y_s;
             if (dc_s * dm_s > 0.0)
             {
                 float coh_delta_s = min(abs(dc_s), abs(dm_s));
-                float sigma_coh_s = 0.70 * rob_std_s + 0.12 * max(slow_Y_s, rob_mean_s) + 0.018;
-                lag_coh_s = smoothstep(1.3 * sigma_coh_s, 2.6 * sigma_coh_s, coh_delta_s);
+                float sigma_coh_s = max(sp_std_s, 0.40 * sqrt(max(var_s_prev, 1.0e-5)))
+                    + 0.16 * max(slow_Y_s, win_mean_s) + 0.028;
+                lag_coh_s = smoothstep(2.0 * sigma_coh_s, 3.8 * sigma_coh_s, coh_delta_s);
             }
         }
         lag_s = max(lag_fast_s, lag_coh_s);
-        float alpha_eff_s = mix(alpha_slow_s, max(alpha_fast_s, 0.80), lag_s);
-        len_s_next = mix(len_s_next, min(len_s_next, 1.5), lag_s);
+        float alpha_eff_s = mix(alpha_slow_s, max(alpha_fast_s, 0.72), lag_s);
+        len_s_next = mix(len_s_next, min(len_s_next, quad_di ? 2.5 : 1.5), lag_s);
         if (have_spec_hist && lag_s > 0.0)
             fast_Y_s = mix(fast_Y_s, Y_inst_s, 0.55 * lag_s);
 
@@ -2765,15 +2828,15 @@ void main()
                 }
             }
             else if (len_s_hist >= 3.0)
-                alpha_eff_s = mix(0.60 * alpha_slow_s, max(alpha_fast_s, 0.80), lag_s);
+                alpha_eff_s = mix(0.60 * alpha_slow_s, max(alpha_fast_s, 0.72), lag_s);
         }
 
         f16vec3 s_hist_eff = s_hist;
-        if (have_spec_hist && lag_s > 0.10 && nbr_cnt_s >= 2)
+        if (have_spec_hist && lag_s > 0.25 && nbr_cnt_s >= 2)
         {
-            float h_pad = 1.5 * max(rob_std_s, 0.08 * rob_mean_s + 0.004);
-            float y_lo = max(0.0, rob_mean_s - h_pad);
-            float y_hi = rob_mean_s + h_pad;
+            float h_pad = 2.0 * max(sp_std_s, 0.12 * win_mean_s + 0.006);
+            float y_lo = max(0.0, win_mean_s - h_pad);
+            float y_hi = win_mean_s + h_pad;
             if (slow_Y_s > y_hi && slow_Y_s > 1.0e-5)
                 s_hist_eff = mix(s_hist, s_hist * float16_t(y_hi / slow_Y_s), float16_t(lag_s));
             else if (slow_Y_s < y_lo)

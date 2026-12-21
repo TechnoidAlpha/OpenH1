@@ -777,7 +777,9 @@ void main()
                 float spec_scale = clamp(hit_factor * rough_factor, 0.0, 1.0);
                 float spec_noise_thr = 0.18 * y_p_s + 0.002;
                 float spec_noise_boost = smoothstep(spec_noise_thr, 2.0 * spec_noise_thr, var_s_sqrt);
-                spec_scale = mix(spec_scale, max(spec_scale, 0.85), spec_noise_boost);
+                float spec_unconv = 1.0 - smoothstep(2.0, 10.0, len_s);
+                float spec_boost = max(spec_noise_boost, spec_unconv * smoothstep(0.03, 0.16, float(roughness)));
+                spec_scale = mix(spec_scale, max(spec_scale, 0.90), spec_boost);
                 if (spec_scale >= 0.02)
                 {
                     if (SPEC_STEP1_LDS || step_size <= 1)
@@ -817,8 +819,8 @@ void main()
         // Wave 24B + 47B: Independent diffuse & specular converged adaptive tap skip
         // (HALO_REBLUR_FAST=1 default ON; own.seed.w bit 26 REBLUR_FLAG_NO_FAST disables).
         // Decoupling skip_diff from skip_spec lets converged diffuse skip all 4 wide DIFF_PREV
-        // taps even when specular filters (and vice versa), while aligning step >= 5 length gates
-        // (len_d >= 8, len_s >= 6) with temporal motion caps so smooth camera motion still triggers.
+        // taps even when specular filters (and vice versa), while keeping dark-end additive floors
+        // tight so noisy low-luma shadowed surfaces still receive wide filtering.
         bool skip_diff = false;
         bool skip_wide = false;
 #if HALO_REBLUR_FAST
@@ -828,15 +830,15 @@ void main()
             if (step_size >= 5)
             {
                 if (len_d >= 8.0)
-                    skip_diff = (center_sd <= 0.045 * y_p_d + 0.0015);
-                if (filter_spec && len_s >= 6.0 && center_ss <= 0.050 * y_p_s + 0.0020)
+                    skip_diff = (center_sd <= 0.045 * y_p_d + 0.0004);
+                if (filter_spec && len_s >= 8.0 && center_ss <= 0.045 * y_p_s + 0.0005)
                     filter_spec = false;
             }
             else if (step_size >= 2)
             {
                 if (len_d >= 14.0)
-                    skip_diff = (center_sd <= 0.028 * y_p_d + 0.0008);
-                if (filter_spec && len_s >= 12.0 && center_ss <= 0.032 * y_p_s + 0.0012)
+                    skip_diff = (center_sd <= 0.028 * y_p_d + 0.00025);
+                if (filter_spec && len_s >= 12.0 && center_ss <= 0.032 * y_p_s + 0.0003)
                     filter_spec = false;
             }
             skip_wide = skip_diff && !filter_spec;
@@ -852,6 +854,16 @@ void main()
         f16vec3 sum_s = float16_t(w_center) * center_spec;
         float sum_ws = w_center;
         float sum_vs = (w_center * w_center) * center_var_s;
+
+        // Pass-0 (SPEC_STEP1_LDS) same-plane neighbor stats for isolated 1-pixel firefly suppression
+        // (dead-stripped on all wide passes).
+        f16vec3 nbr_rgb_d = f16vec3(0.0hf);
+        float nbr_w_d = 0.0, nbr_sum_d = 0.0, nbr_max_d = 0.0;
+        int nbr_n_d = 0;
+        f16vec3 nbr_rgb_s = f16vec3(0.0hf);
+        float nbr_w_s = 0.0, nbr_sum_s = 0.0, nbr_max_s = 0.0;
+        int nbr_n_s = 0;
+        int min_nbr_spike = 5;
 
         if (!subgroupAll(skip_wide) && !skip_wide)
         {
@@ -917,10 +929,10 @@ void main()
             // Only widen luminance edge-stopping on short-history pixels that actually have
             // high relative spatial noise; clean moving-shadow transitions (low var_d_sqrt / y_p_d)
             // keep tight edge-stopping so A-Trous never smears sunlit sand across moving shadows.
-            float noise_frac_d = smoothstep(0.06, 0.25, var_d_sqrt / max(y_p_d, 0.05));
+            float noise_frac_d = smoothstep(0.06, 0.25, var_d_sqrt / max(y_p_d, 0.015));
             float phi_low_d = mix(2.8, 4.8, noise_frac_d);
             float phi_d = mix(phi_low_d, 2.8, clamp((len_d - 1.0) * (1.0 / 10.0), 0.0, 1.0));
-            float rel_d_hi = mix(0.14, 0.22, noise_frac_d) * y_p_d + 0.0015;
+            float rel_d_hi = mix(0.14, 0.24, noise_frac_d) * y_p_d + 0.0020;
             float rel_d_lo = 0.06 * y_p_d + 0.0015;
             float std_d_base = max(var_d_sqrt, rel_d_hi);
             float inv_phi_d_base = -REBLUR_LOG2E / (phi_d * std_d_base + 1.0e-4);
@@ -930,9 +942,12 @@ void main()
             float phi_s = 0.0, rel_s_lo = 0.0, inv_phi_s_base = 0.0, y_q_thr_s = 1.0e30;
             if (sg_spec && filter_spec)
             {
-                phi_s = mix(4.2, 2.4, clamp((len_s - 1.0) * (1.0 / 8.0), 0.0, 1.0)) *
-                    mix(0.75, 1.35, clamp(float(roughness), 0.0, 1.0));
-                float rel_s_hi = 0.22 * y_p_s + 0.002;
+                float noise_frac_s = smoothstep(0.08, 0.30, var_s_sqrt / max(y_p_s, 0.02));
+                float unconv_s = 1.0 - clamp((len_s - 1.0) * (1.0 / 9.0), 0.0, 1.0);
+                float phi_s_low = mix(4.2, 6.2, max(noise_frac_s, 0.65 * unconv_s));
+                phi_s = mix(2.4, phi_s_low, unconv_s) *
+                    mix(0.82, 1.35, clamp(float(roughness), 0.0, 1.0));
+                float rel_s_hi = mix(0.22, 0.36, max(noise_frac_s, 0.55 * unconv_s)) * y_p_s + 0.0025;
                 rel_s_lo = 0.06 * y_p_s + 0.002;
                 float std_s_base = max(var_s_sqrt, rel_s_hi);
                 inv_phi_s_base = -REBLUR_LOG2E / (phi_s * std_s_base + 1.0e-4);
@@ -974,9 +989,9 @@ void main()
 #if HALO_REBLUR_FAST
                 if (fast_on && len_d >= 10.0)
                 {
-                    float td = 0.038 * y_p_d + 0.0010;
+                    float td = 0.038 * y_p_d + 0.0003;
                     bool d_ok = var_d_filt <= (td * td);
-                    float ts = 0.042 * y_p_s + 0.0014;
+                    float ts = 0.042 * y_p_s + 0.0004;
                     bool s_ok = !filter_spec || (len_s >= 10.0 && var_s_filt <= (ts * ts));
                     skip_diag = d_ok && s_ok;
                 }
@@ -989,6 +1004,7 @@ void main()
                 const int diag_idx[4] = int[4](-ATROUS_TILE_STRIDE - 1, -ATROUS_TILE_STRIDE + 1,
                     ATROUS_TILE_STRIDE - 1, ATROUS_TILE_STRIDE + 1);
                 bool run_diag = !subgroupAll(skip_diag) && !skip_diag;
+                min_nbr_spike = run_diag ? 5 : 4;
                 for (int pass_k = 0; pass_k < 2; ++pass_k)
                 {
                     if (pass_k == 1 && !run_diag)
@@ -1032,10 +1048,20 @@ void main()
                             w_face = same_n ? 1.0 : pow8(fdot);
                         }
                         float kw_face = kw_base * w_face;
+                        bool same_plane = (log_plane >= -2.5) && (fdot >= 0.90);
 
                         f16vec4 q_diff_v = s_diff[nidx];
+                        float yq_d = float(q_fy.w);
+                        if (same_plane)
+                        {
+                            nbr_rgb_d += float16_t(kw_face) * q_diff_v.rgb;
+                            nbr_w_d += kw_face;
+                            nbr_sum_d += yq_d;
+                            nbr_max_d = max(nbr_max_d, yq_d);
+                            nbr_n_d += 1;
+                        }
                         float log_lum_d = reblur_log_lum_w(
-                            y_p_d, float(q_fy.w), y_q_thr_d, rel_d_lo, phi_d, inv_phi_d_base);
+                            y_p_d, yq_d, y_q_thr_d, rel_d_lo, phi_d, inv_phi_d_base);
                         float wd = kw_face * exp2(log_plane + log_lum_d);
                         sum_d += float16_t(wd) * q_diff_v.rgb;
                         if (!SPEC_FINAL_COMPOSE)
@@ -1056,10 +1082,20 @@ void main()
                                     log_lobe = -(1.0 - sdot) * inv_lobe2_s;
                                 }
                             }
-                            float log_rough = -abs(float(roughness - q_rough)) * inv_rough_sigma_ln2 + log_lobe;
+                            float dr_s = abs(float(roughness - q_rough));
+                            float log_rough = -dr_s * inv_rough_sigma_ln2 + log_lobe;
                             f16vec4 q_spec_v = s_spec[nidx];
+                            float yq_s = float(s_ys[nidx]);
+                            if (same_plane && dr_s <= 0.18)
+                            {
+                                nbr_rgb_s += float16_t(kw_face) * q_spec_v.rgb;
+                                nbr_w_s += kw_face;
+                                nbr_sum_s += yq_s;
+                                nbr_max_s = max(nbr_max_s, yq_s);
+                                nbr_n_s += 1;
+                            }
                             float log_lum_s = reblur_log_lum_w(
-                                y_p_s, float(s_ys[nidx]), y_q_thr_s, rel_s_lo, phi_s, inv_phi_s_base);
+                                y_p_s, yq_s, y_q_thr_s, rel_s_lo, phi_s, inv_phi_s_base);
                             float ws = kw_face * exp2(log_plane + log_rough + log_lum_s);
                             sum_s += float16_t(ws) * q_spec_v.rgb;
                             if (!SPEC_FINAL_COMPOSE)
@@ -1317,6 +1353,45 @@ void main()
                 float wc_eff = (1.0 - spec_pass_w) + spec_pass_w * (w_center * inv_ws);
                 float var_s_nbr = max(0.0, sum_vs - (w_center * w_center) * center_var_s) * (inv_ws * inv_ws);
                 var_s_out = (wc_eff * wc_eff) * center_var_s + (spec_pass_w * spec_pass_w) * var_s_nbr;
+            }
+        }
+
+        // Pass-0 isolated 1-pixel firefly suppressor (0 extra VRAM/LDS reads, dead-stripped on wide passes):
+        // A single bright outlier pixel self-isolates in reblur_log_lum_w because |y_p - y_q| is huge
+        // for all 8 neighbors. When >= min_nbr_spike same-plane neighbors exist and EVERY neighbor is
+        // less than half as bright as center, blend the isolated spike smoothly into the same-plane
+        // neighbor average (preserving all real >=2-pixel highlights and thin geometric edges intact).
+        if (SPEC_STEP1_LDS)
+        {
+            if (nbr_n_d >= min_nbr_spike && nbr_w_d > 1.0e-5)
+            {
+                float nbr_mean_d = nbr_sum_d / float(nbr_n_d);
+                float spike_thr_d = max(2.2 * nbr_max_d + 0.015, 3.0 * nbr_mean_d + 0.020);
+                float y_out_d = wf_luminance(diff_out);
+                if (y_p_d > spike_thr_d && y_out_d > spike_thr_d)
+                {
+                    float cap_d = max(1.5 * nbr_max_d + 0.010, 2.0 * nbr_mean_d + 0.015);
+                    float keep_d = clamp(cap_d / max(y_out_d, 1.0e-5), 0.0, 1.0);
+                    vec3 nbr_avg_d = vec3(nbr_rgb_d) / nbr_w_d;
+                    diff_out = mix(nbr_avg_d, diff_out, keep_d);
+                    if (!SPEC_FINAL_COMPOSE)
+                        var_d_out = min(var_d_out, max(cap_d * cap_d, 0.002));
+                }
+            }
+            if (px_has_spec && filter_spec && nbr_n_s >= min_nbr_spike && nbr_w_s > 1.0e-5)
+            {
+                float nbr_mean_s = nbr_sum_s / float(nbr_n_s);
+                float spike_thr_s = max(2.2 * nbr_max_s + 0.015, 3.0 * nbr_mean_s + 0.020);
+                float y_out_s = wf_luminance(spec_out);
+                if (y_p_s > spike_thr_s && y_out_s > spike_thr_s)
+                {
+                    float cap_s = max(1.5 * nbr_max_s + 0.010, 2.0 * nbr_mean_s + 0.015);
+                    float keep_s = clamp(cap_s / max(y_out_s, 1.0e-5), 0.0, 1.0);
+                    vec3 nbr_avg_s = vec3(nbr_rgb_s) / nbr_w_s;
+                    spec_out = mix(nbr_avg_s, spec_out, keep_s);
+                    if (!SPEC_FINAL_COMPOSE)
+                        var_s_out = min(var_s_out, max(cap_s * cap_s, 0.002));
+                }
             }
         }
 
