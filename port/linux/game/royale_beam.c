@@ -2188,6 +2188,29 @@ static pixel32 royale_beam_hud_pixel(
 		(pixel32)(PIN(blue, 0.0f, 1.0f) * 255.0f + 0.5f);
 }
 
+/* (the burning edges) a band of the glow, band strips in from the screen's
+edges: its four strips (top, bottom, left, right), the top and bottom as
+short at their ends as the sides are long, so each point of the edges is
+under one band alone, its nearest edge's, and the bands' corners meet square
+(a strip laid across another's end drew its corner twice, in steps) */
+static void royale_beam_glow_band(
+	rectangle2d const *screen,
+	short band,
+	short thickness,
+	rectangle2d *strips)
+{
+	short inset = (short)(band * thickness);
+
+	strips[0].x0 = (short)(screen->x0 + inset); strips[0].x1 = (short)(screen->x1 - inset);
+	strips[0].y0 = (short)(screen->y0 + inset); strips[0].y1 = (short)(strips[0].y0 + thickness);
+	strips[1].x0 = strips[0].x0; strips[1].x1 = strips[0].x1;
+	strips[1].y1 = (short)(screen->y1 - inset); strips[1].y0 = (short)(strips[1].y1 - thickness);
+	strips[2].y0 = (short)(screen->y0 + inset + thickness); strips[2].y1 = (short)(screen->y1 - inset - thickness);
+	strips[2].x0 = (short)(screen->x0 + inset); strips[2].x1 = (short)(strips[2].x0 + thickness);
+	strips[3].y0 = strips[2].y0; strips[3].y1 = strips[2].y1;
+	strips[3].x1 = (short)(screen->x1 - inset); strips[3].x0 = (short)(strips[3].x1 - thickness);
+}
+
 void royale_beam_draw(
 	void)
 {
@@ -2248,20 +2271,12 @@ void royale_beam_draw(
 		{
 			real alpha = strength * (0.5f + 0.25f * pulse) * (1.0f - (real)band / (real)bands);
 			pixel32 color = royale_beam_hud_pixel(1.0f, 0.18f + 0.02f * band, 0.04f, alpha * 0.55f);
-			rectangle2d edge;
-			short inset = (short)(band * thickness);
+			rectangle2d strips[4];
+			short strip;
 
-			edge.x0 = screen.x0; edge.x1 = screen.x1;
-			edge.y0 = (short)(screen.y0 + inset); edge.y1 = (short)(edge.y0 + thickness);
-			draw_quad(&edge, color);
-			edge.y1 = (short)(screen.y1 - inset); edge.y0 = (short)(edge.y1 - thickness);
-			draw_quad(&edge, color);
-			edge.y0 = (short)(screen.y0 + (band + 1) * thickness);
-			edge.y1 = (short)(screen.y1 - (band + 1) * thickness);
-			edge.x0 = (short)(screen.x0 + inset); edge.x1 = (short)(edge.x0 + thickness);
-			draw_quad(&edge, color);
-			edge.x1 = (short)(screen.x1 - inset); edge.x0 = (short)(edge.x1 - thickness);
-			draw_quad(&edge, color);
+			royale_beam_glow_band(&screen, band, thickness, strips);
+			for (strip = 0; strip < 4; strip++)
+				draw_quad(&strips[strip], color);
 		}
 	}
 

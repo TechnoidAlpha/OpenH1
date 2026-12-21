@@ -27,6 +27,7 @@ under_test_ahead.inc).
 
 typedef struct { real x, y; } real_point2d;
 typedef struct { real i, j; } real_vector2d;
+typedef struct { short y0, x0, y1, x1; } rectangle2d;
 
 #include "under_test.inc"
 
@@ -786,6 +787,60 @@ int main(int argc, char **argv)
 			"a long side's next column broke the strip");
 		CHECK(royale_beam_door_apart(ROYALE_SIDE_WEST, &far_b, &far_c, 40.0f / 95.0f), "%s",
 			"a long side's column left out did not break the strip");
+		return 0;
+	}
+	CASE("glow-bands")
+	{
+		/* (the burning edges) the eight bands' strips, on a screen larger
+		than the window as the HUD's is: each point within eight bands of an
+		edge under one strip alone, of the band of its nearest edge (the
+		corners square, not drawn twice in steps), and nothing further in */
+		static unsigned char under[300][400];
+		static signed char of_band[300][400];
+		rectangle2d screen;
+		short const bands = 8;
+		short const thickness = 9;
+		short band;
+		short strip;
+		int x;
+		int y;
+
+		screen.x0 = -20; screen.y0 = -12; screen.x1 = 420; screen.y1 = 312;
+		memset(under, 0, sizeof(under));
+		memset(of_band, -1, sizeof(of_band));
+		for (band = 0; band < bands; band++)
+		{
+			rectangle2d strips[4];
+
+			royale_beam_glow_band(&screen, band, thickness, strips);
+			for (strip = 0; strip < 4; strip++)
+			{
+				for (y = MAX(strips[strip].y0, 0); y < MIN(strips[strip].y1, 300); y++)
+				{
+					for (x = MAX(strips[strip].x0, 0); x < MIN(strips[strip].x1, 400); x++)
+					{
+						under[y][x]++;
+						of_band[y][x] = (signed char)band;
+					}
+				}
+			}
+		}
+		for (y = 0; y < 300; y++)
+		{
+			for (x = 0; x < 400; x++)
+			{
+				int in = MIN(MIN(x - screen.x0, screen.x1 - 1 - x), MIN(y - screen.y0, screen.y1 - 1 - y)) / thickness;
+
+				if (in < bands)
+				{
+					CHECK(under[y][x] == 1, "(%d, %d), band %d in, drawn %d times", x, y, in, under[y][x]);
+					CHECK(of_band[y][x] == in, "(%d, %d) drawn as band %d, not %d (its nearest edge's)", x, y,
+						of_band[y][x], in);
+				}
+				else
+					CHECK(under[y][x] == 0, "(%d, %d), past the bands, drawn %d times", x, y, under[y][x]);
+			}
+		}
 		return 0;
 	}
 	fprintf(stderr, "no case %s\n", case_name);

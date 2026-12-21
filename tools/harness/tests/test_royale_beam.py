@@ -6,7 +6,8 @@ lands), its point off the map from the seed, its questions from each side and a 
 fire kept off the gulag's players; its reach over the land (a box with its corners cut), the land sweep on b30 (land ahead
 of the fire at each surge, all round), its refuge always on the land and the nearest safe point, and the HUD's way out
 past the farther of the creep and the surge. And Glassed's sealed door: its glow's columns kept on the passage's floor,
-a pocket over it left out, and its strip broken only where a column was left out."""
+a pocket over it left out, and its strip broken only where a column was left out. And the burning edges' eight bands:
+each point of the edges under one band alone, its nearest edge's, the corners square."""
 
 import re
 import sys
@@ -19,7 +20,7 @@ from harness import CHECK_FAILED, build, enum_with, function, mutated, read, run
 
 CASES = ["hold", "move", "end", "depth", "damage", "side", "line-questions", "ring-status", "ring-point",
          "ring-questions", "ring-arc", "gulag-no-fire", "land-reach", "land-sweep", "land-refuge", "hud-away", "margin-ahead",
-         "door-keep", "door-apart"]
+         "door-keep", "door-apart", "glow-bands"]
 
 # the code taken apart, and the case that must catch each fault
 NEGATIVE_CONTROLS = {
@@ -113,6 +114,22 @@ NEGATIVE_CONTROLS = {
     "door-apart-across": (("return fabsf(along) > 1.5f * spacing;",
                            "return fabsf(b->x - a->x) + fabsf(b->y - a->y) > 1.5f * spacing;"),
                           "door-apart"),
+    # (the burning edges) the top and bottom strips across the whole screen, as before: the corners drawn twice, in steps
+    "glow-top-whole-width": (("strips[0].x0 = (short)(screen->x0 + inset); strips[0].x1 = (short)(screen->x1 - inset);",
+                              "strips[0].x0 = screen->x0; strips[0].x1 = screen->x1;"), "glow-bands"),
+    # the sides from the band's own edge: their ends under the top and bottom strips too
+    "glow-sides-overlap": (("strips[2].y0 = (short)(screen->y0 + inset + thickness); "
+                            "strips[2].y1 = (short)(screen->y1 - inset - thickness);",
+                            "strips[2].y0 = (short)(screen->y0 + inset); strips[2].y1 = (short)(screen->y1 - inset);"),
+                           "glow-bands"),
+    # the sides short of the top and bottom: a gap at each corner
+    "glow-sides-short": (("strips[2].y0 = (short)(screen->y0 + inset + thickness); "
+                          "strips[2].y1 = (short)(screen->y1 - inset - thickness);",
+                          "strips[2].y0 = (short)(screen->y0 + inset + 2 * thickness); "
+                          "strips[2].y1 = (short)(screen->y1 - inset - 2 * thickness);"), "glow-bands"),
+    # the bands not stepped in: all on the screen's very edge
+    "glow-not-inset": (("\tshort inset = (short)(band * thickness);\n", "\tshort inset = (short)(0 * band * thickness);\n"),
+                       "glow-bands"),
 }
 
 
@@ -152,6 +169,7 @@ def generated(fault=None):
         *re.findall(r"^#define ROYALE_BEAM_DOOR_(?:HEADROOM|FLOOR_SLACK) .*$", source, re.M),
         function(source, "royale_beam_door_keep"),
         function(source, "royale_beam_door_apart"),
+        function(source, "royale_beam_glow_band"),
     ])
     ahead = function(source, "royale_beam_margin_ahead")
     if fault and fault[0] in ahead:
