@@ -9,6 +9,7 @@
 #define LT2_PT_WF_BRDF_GLSL
 
 #include "lt2_pt_wf_layout.glsl"
+#include "pt_eon.glsl"
 
 uint wf_next(inout uint h)
 {
@@ -193,7 +194,9 @@ vec3 pt_specular(PtVertex v, vec3 l)
     return max(spec, vec3(0.0));
 }
 
-vec3 pt_diffuse_share(PtVertex v, vec3 l)
+// The diffuse lobe's response to light from l, per unit albedo: what the specular layer lets through,
+// times EON's rough-diffuse factor (pt_eon.glsl; Lambert for foliage)
+vec3 pt_diffuse_share_layer(PtVertex v, vec3 l)
 {
     if (all(equal(max(v.f0, v.f90), vec3(0.0))))
         return vec3(1.0);
@@ -212,6 +215,12 @@ vec3 pt_diffuse_share(PtVertex v, vec3 l)
     float f0_peak = max(v.f0.r, max(v.f0.g, v.f0.b));
     float diff_floor = mix(0.18, 0.02, smoothstep(0.75, 0.92, f0_peak) * smoothstep(0.14, 0.06, v.roughness));
     return clamp(vec3(1.0) - f, vec3(diff_floor), vec3(1.0));
+}
+
+vec3 pt_diffuse_share(PtVertex v, vec3 l)
+{
+    vec3 share = pt_diffuse_share_layer(v, l);
+    return v.foliage ? share : share * pt_eon_factor(v.n, v.v, l, pt_eon_roughness(v.roughness));
 }
 
 bool pt_mirror(PtVertex v)

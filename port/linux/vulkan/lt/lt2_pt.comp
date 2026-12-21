@@ -12,6 +12,8 @@
 uint pt_mask;
 #include "lt2_still.glsl"
 
+#include "pt_eon.glsl"
+
 struct PtVertex
 {
     vec3 p, n, face, v, diffuse, f0, f90;
@@ -78,15 +80,17 @@ vec3 pt_specular(PtVertex v, vec3 l)
 // from crushing their diffuse layer to black while remaining energy-bounded.
 vec3 pt_diffuse_share(PtVertex v, vec3 l)
 {
+    // EON's rough-diffuse factor (pt_eon.glsl), as the wavefront path tracer's
+    float eon = pt_eon_factor(v.n, v.v, l, pt_eon_roughness(v.roughness));
     if (all(equal(max(v.f0, v.f90), vec3(0.0))))
-        return vec3(1.0);
+        return vec3(eon);
     vec3 f90_eff = mix(v.f90, v.f0, v.roughness * v.roughness * 0.65);
     vec3 h_sum = v.v + l;
     float h_len2 = dot(h_sum, h_sum);
     vec3 h = h_len2 > 1.0e-12 ? h_sum * inversesqrt(h_len2) : v.n;
     float vh = clamp(dot(v.v, h), 0.0, 1.0);
     vec3 f = v.f0 + (f90_eff - v.f0) * pow(1.0 - vh, 5.0);
-    return clamp(vec3(1.0) - f, vec3(0.18), vec3(1.0));
+    return clamp(vec3(1.0) - f, vec3(0.18), vec3(1.0)) * eon;
 }
 
 // A perfectly smooth tag has a delta lobe; its specular path sees the actual emitting surface.

@@ -234,9 +234,11 @@ DiBrdfCtx di_brdf_ctx_init(PtVertex v)
 void di_brdf_eval_static(PtVertex v, DiBrdfCtx ctx, vec3 l_dir, float nl, float lit, bool is_still,
     out vec3 diff_share, out vec3 spec_brdf)
 {
+    // (pt_diffuse_share's EON factor, as it is)
+    float eon = v.foliage ? 1.0 : pt_eon_factor(v.n, v.v, l_dir, pt_eon_roughness(v.roughness));
     if (ctx.is_matte)
     {
-        diff_share = vec3(1.0);
+        diff_share = vec3(eon);
         spec_brdf = vec3(0.0);
         return;
     }
@@ -255,7 +257,7 @@ void di_brdf_eval_static(PtVertex v, DiBrdfCtx ctx, vec3 l_dir, float nl, float 
     else
     {
         vec3 fd = v.f0 + (ctx.f90_eff - v.f0) * omvh5;
-        diff_share = clamp(vec3(1.0) - fd, vec3(ctx.diff_floor), vec3(1.0));
+        diff_share = clamp(vec3(1.0) - fd, vec3(ctx.diff_floor), vec3(1.0)) * eon;
     }
     spec_brdf = vec3(0.0);
     bool do_spec = is_still ? ctx.allow_still_spec : ctx.allow_area_spec;
