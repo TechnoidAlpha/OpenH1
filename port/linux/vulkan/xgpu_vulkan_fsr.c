@@ -20,6 +20,11 @@ Render thread alone, as the core.
 static struct
 {
 	PFN_vkCmdBlitImage vkCmdBlitImage;
+	/* per-frame dynamic-lighting reactive mask published by ReBLUR temporal
+	for the matching window rectangle and frame number */
+	struct xgpu_vulkan_image *reactive;
+	int32_t reactive_rectangle[4];
+	uint64_t reactive_frame;
 	/* (debug.pass_times: the render thread's time recording the frames'
 	work, and the frames) */
 	double recording;
@@ -61,6 +66,8 @@ static void fallback_blit(const struct xgpu_vulkan_fsr_frame *frame)
 
 void xgpu_vulkan_fsr_prepare(void)
 {
+	fsr.reactive = NULL;
+	fsr.reactive_frame = 0;
 }
 
 void xgpu_vulkan_fsr_opaque(int window, struct xgpu_vulkan_image *color, const int32_t rectangle[4])
@@ -72,8 +79,34 @@ void xgpu_vulkan_fsr_opaque(int window, struct xgpu_vulkan_image *color, const i
 
 void xgpu_vulkan_fsr_lighting_reactive(struct xgpu_vulkan_image *mask, const int32_t rectangle[4])
 {
-	(void)mask;
-	(void)rectangle;
+	fsr.reactive = mask;
+	fsr.reactive_frame = mask ? xgpu_vulkan_frame_number() : 0;
+	if (mask && rectangle)
+		memcpy(fsr.reactive_rectangle, rectangle, sizeof(fsr.reactive_rectangle));
+	else
+		memset(fsr.reactive_rectangle, 0, sizeof(fsr.reactive_rectangle));
+}
+
+struct xgpu_vulkan_image *xgpu_vulkan_fsr_take_reactive(const int32_t source[4], uint32_t width, uint32_t height)
+{
+	struct xgpu_vulkan_image *mask = fsr.reactive;
+	const struct xgpu_vulkan_image_description *desc;
+
+	if (!mask || !source)
+		return NULL;
+	if (fsr.reactive_frame != xgpu_vulkan_frame_number())
+	{
+		fsr.reactive = NULL;
+		fsr.reactive_frame = 0;
+		return NULL;
+	}
+	desc = xgpu_vulkan_image_description(mask);
+	if (!desc || desc->width != width || desc->height != height ||
+		memcmp(fsr.reactive_rectangle, source, sizeof(fsr.reactive_rectangle)) != 0)
+		return NULL;
+	fsr.reactive = NULL;
+	fsr.reactive_frame = 0;
+	return mask;
 }
 
 int xgpu_vulkan_fsr_upscale(int window, const struct xgpu_vulkan_fsr_frame *frame)

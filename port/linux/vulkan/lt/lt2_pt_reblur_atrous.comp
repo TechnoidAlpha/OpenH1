@@ -855,6 +855,14 @@ void main()
 
         if (!subgroupAll(skip_wide) && !skip_wide)
         {
+            bool sg_spec = subgroupAny(filter_spec);
+            bool want_obj_spec = !world && sg_spec && filter_spec;
+            bool sg_obj_spec = subgroupAny(want_obj_spec);
+            // Issue center object shading normal (b16 in WF_IMG_DI_SURF_CURR.y[16..31]) in parallel
+            // with wide guide fetches; pure-world waves pay 0 extra fetches.
+            uint self_shade_pk16 = (sg_obj_spec && want_obj_spec)
+                ? (lt2_fetch_uint(WF_IMG_DI_SURF_CURR, p).y >> 16u) : 0u;
+
             // Wide passes: all 4 cross/rotated-cross offsets derive from a single SGPR vector o0:
             //   t=0: o0, t=1: -o0, t=2: (-o0.y, o0.x), t=3: (o0.y, -o0.x).
             // Issue all 4 neighbor PT_IMG_REBLUR_GUIDE fetches in parallel BEFORE scalar setup.
@@ -892,10 +900,13 @@ void main()
             float inv_plane_sigma_ln2 = REBLUR_LOG2E / max(0.015 * depth * float(step_size), 1.0e-4);
             float inv_model_depth_sigma_ln2 = REBLUR_LOG2E / max(0.04 * depth * float(step_size), 0.015);
             float min_fdot = world ? 0.70 : 0.55;
-            // (an object's guide normal is its shading normal: a specular tap whose normal turns further
-            // than the lobe is wide (GGX alpha) reflects something else, as its bump map's highlights do)
+            // PT_IMG_REBLUR_GUIDE keeps pure geometric face normals (for diffuse & temporal reuse).
+            // Object specular taps additionally weight by shading normal divergence (b16 from
+            // WF_IMG_DI_SURF_CURR.y[16..31]) against GGX lobe width so bump-mapped highlights stay crisp.
             float lobe_a = max(float(roughness) * float(roughness), 0.05);
             float inv_lobe2_s = world ? 0.0 : 8.0 / (lobe_a * lobe_a);
+            f16vec3 shade_p = (sg_obj_spec && want_obj_spec)
+                ? f16vec3(lt2_unfold(unpackSnorm4x8(self_shade_pk16).xy)) : face;
             float max_depth_jump = max(0.25 * depth, 0.5);
             float inv_rough_sigma_ln2 = REBLUR_LOG2E / max(0.06 + 0.18 * float(roughness), 0.03);
 
@@ -912,7 +923,6 @@ void main()
             float d_diff_thr = (std_d_base - rel_d_lo) * (1.0 / 0.16);
             float y_q_thr_d = (y_p_d > 1.0e-10) ? ((d_diff_thr * d_diff_thr) / y_p_d) : 1.0e30;
 
-            bool sg_spec = subgroupAny(filter_spec);
             float phi_s = 0.0, rel_s_lo = 0.0, inv_phi_s_base = 0.0, y_q_thr_s = 1.0e30;
             if (sg_spec && filter_spec)
             {
@@ -1031,7 +1041,18 @@ void main()
                         if (sg_spec && filter_spec && ((qg.y & 0x80000000u) != 0u))
                         {
                             float16_t q_rough = float16_t(float((qg.y >> 27u) & 0xFu) * (1.0 / 15.0));
-                            float log_rough = -abs(float(roughness - q_rough)) * inv_rough_sigma_ln2 - (1.0 - fdot) * inv_lobe2_s;
+                            float log_lobe = 0.0;
+                            if (sg_obj_spec && !world)
+                            {
+                                uint q_shade_pk16 = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, p + od).y >> 16u;
+                                if (q_shade_pk16 != self_shade_pk16)
+                                {
+                                    float sdot = max(float(dot(shade_p,
+                                        f16vec3(lt2_unfold(unpackSnorm4x8(q_shade_pk16).xy)))), 0.0);
+                                    log_lobe = -(1.0 - sdot) * inv_lobe2_s;
+                                }
+                            }
+                            float log_rough = -abs(float(roughness - q_rough)) * inv_rough_sigma_ln2 + log_lobe;
                             f16vec4 q_spec_v = s_spec[nidx];
                             float log_lum_s = reblur_log_lum_w(
                                 y_p_s, float(s_ys[nidx]), y_q_thr_s, rel_s_lo, phi_s, inv_phi_s_base);
@@ -1076,7 +1097,7 @@ void main()
                     {
                         spec_cand |= bit;
                         float16_t q_rough = float16_t(float((qg.y >> 27u) & 0xFu) * (1.0 / 15.0));
-                        q_lr[t] = float16_t(max(-abs(float(roughness - q_rough)) * inv_rough_sigma_ln2 - (1.0 - fdot) * inv_lobe2_s, -30.0));
+                        q_lr[t] = float16_t(-abs(float(roughness - q_rough)) * inv_rough_sigma_ln2);
                     }
                 }
 
@@ -1151,6 +1172,7 @@ void main()
                     f16vec3 qd0 = f16vec3(0.0hf), qd1 = f16vec3(0.0hf), qd2 = f16vec3(0.0hf), qd3 = f16vec3(0.0hf);
                     f16vec2 qv0 = f16vec2(0.0hf), qv1 = f16vec2(0.0hf), qv2 = f16vec2(0.0hf), qv3 = f16vec2(0.0hf);
                     f16vec3 qs0 = f16vec3(0.0hf), qs1 = f16vec3(0.0hf), qs2 = f16vec3(0.0hf), qs3 = f16vec3(0.0hf);
+                    uint qsh0 = self_shade_pk16, qsh1 = self_shade_pk16, qsh2 = self_shade_pk16, qsh3 = self_shade_pk16;
 
                     if ((active_mask & 1u) != 0u)
                     {
@@ -1159,7 +1181,11 @@ void main()
                         if ((var_mask & 1u) != 0u)
                             qv0 = f16vec2(lt2_fetch(PT_IMG_ATROUS_VAR_IN, q0).rg);
                         if (sg_spec && (spec_mask & 1u) != 0u)
+                        {
                             qs0 = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, q0).rgb, vec3(0.0), vec3(65000.0)));
+                            if (sg_obj_spec && !world)
+                                qsh0 = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, q0).y >> 16u;
+                        }
                     }
                     if ((active_mask & 2u) != 0u)
                     {
@@ -1168,7 +1194,11 @@ void main()
                         if ((var_mask & 2u) != 0u)
                             qv1 = f16vec2(lt2_fetch(PT_IMG_ATROUS_VAR_IN, q1).rg);
                         if (sg_spec && (spec_mask & 2u) != 0u)
+                        {
                             qs1 = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, q1).rgb, vec3(0.0), vec3(65000.0)));
+                            if (sg_obj_spec && !world)
+                                qsh1 = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, q1).y >> 16u;
+                        }
                     }
                     if ((active_mask & 4u) != 0u)
                     {
@@ -1177,7 +1207,11 @@ void main()
                         if ((var_mask & 4u) != 0u)
                             qv2 = f16vec2(lt2_fetch(PT_IMG_ATROUS_VAR_IN, q2).rg);
                         if (sg_spec && (spec_mask & 4u) != 0u)
+                        {
                             qs2 = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, q2).rgb, vec3(0.0), vec3(65000.0)));
+                            if (sg_obj_spec && !world)
+                                qsh2 = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, q2).y >> 16u;
+                        }
                     }
                     if ((active_mask & 8u) != 0u)
                     {
@@ -1186,7 +1220,11 @@ void main()
                         if ((var_mask & 8u) != 0u)
                             qv3 = f16vec2(lt2_fetch(PT_IMG_ATROUS_VAR_IN, q3).rg);
                         if (sg_spec && (spec_mask & 8u) != 0u)
+                        {
                             qs3 = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, q3).rgb, vec3(0.0), vec3(65000.0)));
+                            if (sg_obj_spec && !world)
+                                qsh3 = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, q3).y >> 16u;
+                        }
                     }
 
                     for (int t = 0; t < 4; ++t)
@@ -1219,7 +1257,18 @@ void main()
                             float ys_q = float(dot(q_spec, luma16));
                             float log_lum_s = reblur_log_lum_w(
                                 y_p_s, ys_q, y_q_thr_s, rel_s_lo, phi_s, inv_phi_s_base);
-                            float ws = kw_face * exp2(log_plane + float(q_lr[t]) + log_lum_s);
+                            float log_lobe = 0.0;
+                            if (sg_obj_spec && !world)
+                            {
+                                uint q_shade_pk16 = (t == 0) ? qsh0 : ((t == 1) ? qsh1 : ((t == 2) ? qsh2 : qsh3));
+                                if (q_shade_pk16 != self_shade_pk16)
+                                {
+                                    float sdot = max(float(dot(shade_p,
+                                        f16vec3(lt2_unfold(unpackSnorm4x8(q_shade_pk16).xy)))), 0.0);
+                                    log_lobe = -(1.0 - sdot) * inv_lobe2_s;
+                                }
+                            }
+                            float ws = kw_face * exp2(log_plane + float(q_lr[t]) + log_lobe + log_lum_s);
                             sum_s += float16_t(ws) * q_spec;
                             if (!SPEC_FINAL_COMPOSE)
                             {

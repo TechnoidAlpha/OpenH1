@@ -77,6 +77,9 @@ struct motion_window
 {
 	/* the frame its camera is of (0 none) */
 	unsigned long frame;
+	unsigned long settings_gen;
+	int jitter_phases;
+	int technique;
 	real world_to_view[4][3];
 	real projection[4][4];
 	real_point3d position;
@@ -303,6 +306,8 @@ boolean motion_vectors_window_begin(short local_player_index, boolean eligible, 
 	technique, at the technique's place or else the tone map's, so its
 	draws jittered and its objects' motion drawn as a technique's) */
 	int reconstructed = halo_motion_ray_reconstructed();
+	unsigned long settings_gen = halo_gpu_settings_taken();
+	int jitter_phases = halo_motion_jitter_phases();
 
 	motion_vectors.active = FALSE;
 	motion_vectors.drawing = NULL;
@@ -322,8 +327,12 @@ boolean motion_vectors_window_begin(short local_player_index, boolean eligible, 
 		return FALSE;
 	slot = &motion_vectors.windows[local_player_index];
 	window_camera(&motion_vectors.now, camera, frustum);
+	motion_vectors.now.settings_gen = settings_gen;
+	motion_vectors.now.jitter_phases = jitter_phases;
+	motion_vectors.now.technique = technique;
 	motion_vectors.history = slot->frame && slot->frame + 1 == motion_vectors.frame &&
-		!camera_cut(slot, &motion_vectors.now);
+		slot->settings_gen == settings_gen && slot->jitter_phases == jitter_phases &&
+		slot->technique == technique && !camera_cut(slot, &motion_vectors.now);
 	/* (none before: the frame before's camera this frame's) */
 	motion_vectors.before = motion_vectors.history ? *slot : motion_vectors.now;
 	*slot = motion_vectors.now;

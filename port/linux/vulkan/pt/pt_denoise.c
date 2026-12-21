@@ -151,6 +151,7 @@ static int pt_denoise_band_count(uint32_t frame_height, int pt_recommended)
 }
 
 static uint8_t denoise_len_fmt = XGPU_VULKAN_FORMAT_RG8;
+static uint8_t denoise_reactive_fmt = XGPU_VULKAN_FORMAT_COVERAGE;
 
 void pt_denoise_reserve_transients(const struct xgpu_vulkan_lt2_frame *frame, int rr)
 {
@@ -409,11 +410,20 @@ struct xgpu_vulkan_image *pt_denoise_run(
 		reblur_geom[next] = xgpu_vulkan_lt2_image(reblur_geom[next], XGPU_VULKAN_FORMAT_RG32_UINT, frame->width, frame->height);
 		guide_curr = reblur_geom[next];
 	}
-	/* Wave 42A: Only allocate & write 2 B/px R16F reactive mask when FSR upscaler is active
-	 * (preserves Wave 36A moving-shadow anti-smear 100% when FSR is on; saves 4.15 MB/frame when off). */
+	/* Allocate 1 B/px R8_UNORM (XGPU_VULKAN_FORMAT_COVERAGE) reactive mask matching
+	 * FFX_API_QUERY_RESOURCE_INPUT_REACTIVEMASK when FSR upscaler is active (fallback to R16F
+	 * if a GPU lacks R8_UNORM storage image support; 0 B allocated when upscaler is off). */
 	want_reactive = (frame->scale == 1 && lt2_state.upscaler_recent > 0);
 	if (want_reactive)
-		reblur_reactive = xgpu_vulkan_lt2_image(reblur_reactive, XGPU_VULKAN_FORMAT_R16F, frame->width, frame->height);
+	{
+		reblur_reactive = xgpu_vulkan_lt2_image(reblur_reactive, denoise_reactive_fmt, frame->width, frame->height);
+		if (denoise_reactive_fmt == XGPU_VULKAN_FORMAT_COVERAGE && reblur_reactive &&
+			!xgpu_vulkan_image_storage(reblur_reactive))
+		{
+			denoise_reactive_fmt = XGPU_VULKAN_FORMAT_R16F;
+			reblur_reactive = xgpu_vulkan_lt2_image(reblur_reactive, denoise_reactive_fmt, frame->width, frame->height);
+		}
+	}
 	emit_reactive = (want_reactive && reblur_reactive != NULL && xgpu_vulkan_image_storage(reblur_reactive));
 	/* Wave 48C: Compact half-res 8 B/px RG32UI EnvBRDF cache (4.15 MB @ 1080p vs 33.18 MB
 	 * cold WF_IMG_PT_MAT), written by temporal@3 inner 4x4 anchors and read by atrous@5. */

@@ -717,9 +717,13 @@ static int volume_pixels(struct xgpu_vulkan_lt2_frame *frame, struct volume_own 
 				uint64_t px_area = (uint64_t)frame->width * frame->height;
 				if ((vol_spec & 1u) != 0u)
 				{
-					/* Sun-edge refinement at half-res (557x314 on 1080p FSR, 1114x627 on 4K DLSS-RR)
-					 * keeps Strix Halo b30/b40 fast (~0.28 ms) while avoiding vol_scale=3 5px blocks. */
+					/* Keep sun-edge refinement density consistent across resolutions:
+					 *   - <= 540p:      vol_scale=1
+					 *   - 720p..1080p:  vol_scale=2 (640x360..960x540)
+					 *   - 1440p native: vol_scale=3 (854x480, 2.25x fewer threads than 1280x720)
+					 *   - 4K native:    vol_scale=4 (960x540) */
 					vol_scale = (px_area >= 3840u * 2160u) ? 4 :
+						(px_area >= 2560u * 1440u) ? 3 :
 						(px_area >= 960u * 540u) ? 2 : 1;
 				}
 				else

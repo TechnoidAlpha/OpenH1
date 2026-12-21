@@ -2602,8 +2602,9 @@ static int device_make(const struct xgpu_vulkan_options *options)
 			/* Recommend Path Tracing by default only on discrete NVIDIA RTX
 			(>= 8 GB VRAM, 7 GiB threshold for driver carveout) and select newer
 			discrete AMD RDNA 3/4 cards (RX 7700/7800/7900, RX 9000, W7700+, >= 12 GB).
-			Integrated GPUs (Steam Deck, Snapdragon/Adreno, laptop iGPUs) and older
-			cards default to Enhanced while keeping Path Tracing selectable. */
+			Integrated GPUs (Steam Deck, Strix Halo, Snapdragon/Adreno, laptop iGPUs)
+			and older cards keep the tuned integrated PT tier (half-res / quad_di /
+			prebuilt ReBLUR guide) for 120+ FPS on APUs. */
 			vk.capabilities.pt_recommended = 0;
 			if (discrete)
 			{

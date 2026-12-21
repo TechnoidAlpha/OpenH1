@@ -85,10 +85,12 @@ struct fsr4_context
 	int made;
 	/* the sizes and range it was made for */
 	uint32_t source_width, source_height, destination_width, destination_height;
+	/* the last dispatched render/upscale rectangle sizes (forces reset on live change) */
+	uint32_t last_render_width, last_render_height, last_upscale_width, last_upscale_height;
 	int hdr;
 	/* its output (RGBA16F, the destination's size, a storage image) and the
 	inputs copied to the top left corner (made as a window needs them) */
-	struct xgpu_vulkan_image *output, *color, *depth, *motion;
+	struct xgpu_vulkan_image *output, *color, *depth, *motion, *reactive;
 	/* the frames it upscaled (its picture's check from the third) */
 	uint32_t frames;
 };
@@ -438,6 +440,8 @@ static void fsr4_context_free(struct fsr4_context *context)
 		xgpu_vulkan_image_destroy(context->depth);
 	if (context->motion)
 		xgpu_vulkan_image_destroy(context->motion);
+	if (context->reactive)
+		xgpu_vulkan_image_destroy(context->reactive);
 	memset(context, 0, sizeof(*context));
 }
 
@@ -521,6 +525,8 @@ static uint32_t fsr4_format(VkFormat format)
 	case VK_FORMAT_B8G8R8A8_UNORM: return FFX_API_SURFACE_FORMAT_B8G8R8A8_UNORM;
 	case VK_FORMAT_A2B10G10R10_UNORM_PACK32: return FFX_API_SURFACE_FORMAT_R10G10B10A2_UNORM;
 	case VK_FORMAT_B10G11R11_UFLOAT_PACK32: return FFX_API_SURFACE_FORMAT_R11G11B10_FLOAT;
+	case VK_FORMAT_R8_UNORM: return FFX_API_SURFACE_FORMAT_R8_UNORM;
+	case VK_FORMAT_R16_SFLOAT: return FFX_API_SURFACE_FORMAT_R16_FLOAT;
 	case VK_FORMAT_D24_UNORM_S8_UINT: case VK_FORMAT_X8_D24_UNORM_PACK32: return FFX_API_SURFACE_FORMAT_R32_UINT;
 	case VK_FORMAT_D32_SFLOAT: case VK_FORMAT_D32_SFLOAT_S8_UINT: return FFX_API_SURFACE_FORMAT_R32_FLOAT;
 	default: return FFX_API_SURFACE_FORMAT_UNKNOWN;
@@ -608,7 +614,8 @@ FFX_API_SURFACE_FORMAT_UNKNOWN and viewed by AMD's backend as
 VK_FORMAT_UNDEFINED (the validation layers' VUID-VkImageViewCreateInfo-
 image-12397 and -None-02273), a view no driver need read (#1838) */
 static int fsr4_inputs(VkCommandBuffer commands, struct fsr4_context *context, const struct xgpu_vulkan_fsr_frame *frame,
-	struct xgpu_vulkan_image **color, struct xgpu_vulkan_image **depth, struct xgpu_vulkan_image **motion)
+	struct xgpu_vulkan_image *reactive_in, struct xgpu_vulkan_image **color, struct xgpu_vulkan_image **depth,
+	struct xgpu_vulkan_image **motion, struct xgpu_vulkan_image **reactive)
 {
 	const struct xgpu_vulkan_image_description *source = xgpu_vulkan_image_description(frame->color);
 	int corner = !frame->source[0] && !frame->source[1];
@@ -618,6 +625,7 @@ static int fsr4_inputs(VkCommandBuffer commands, struct fsr4_context *context, c
 	*color = frame->color;
 	*depth = frame->depth;
 	*motion = frame->motion;
+	*reactive = reactive_in;
 	if (corner && !convert)
 		return 1;
 	/* (a colour of another format than the copy's: made again) */
@@ -634,6 +642,18 @@ static int fsr4_inputs(VkCommandBuffer commands, struct fsr4_context *context, c
 	if (!corner && !context->motion)
 		context->motion = fsr4_image(xgpu_vulkan_image_description(frame->motion)->format, source->width,
 			source->height, 0);
+	if (!corner && reactive_in)
+	{
+		uint8_t r_fmt = xgpu_vulkan_image_description(reactive_in)->format;
+
+		if (context->reactive && xgpu_vulkan_image_description(context->reactive)->format != r_fmt)
+		{
+			xgpu_vulkan_image_destroy(context->reactive);
+			context->reactive = NULL;
+		}
+		if (!context->reactive)
+			context->reactive = fsr4_image(r_fmt, source->width, source->height, 0);
+	}
 	if (!context->color || (!corner && (!context->depth || !context->motion)))
 		return 0;
 	if (convert)
@@ -647,6 +667,13 @@ static int fsr4_inputs(VkCommandBuffer commands, struct fsr4_context *context, c
 		fsr4_copy_to_corner(commands, frame->motion, VK_IMAGE_ASPECT_COLOR_BIT, frame->source, context->motion);
 		*depth = context->depth;
 		*motion = context->motion;
+		if (reactive_in && context->reactive)
+		{
+			fsr4_copy_to_corner(commands, reactive_in, VK_IMAGE_ASPECT_COLOR_BIT, frame->source, context->reactive);
+			*reactive = context->reactive;
+		}
+		else
+			*reactive = NULL;
 	}
 	fsr4_memory_barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 	return 1;
@@ -793,12 +820,13 @@ int xgpu_vulkan_fsr4_upscale(int window, const struct xgpu_vulkan_fsr_frame *fra
 {
 	struct fsr4_context *context = window >= 0 && window < XGPU_VULKAN_FSR_WINDOWS ? &fsr4.contexts[window] : NULL;
 	const struct xgpu_vulkan_image_description *source, *destination;
-	struct xgpu_vulkan_image *read[3], *written[2], *color, *depth, *motion, *check;
+	struct xgpu_vulkan_image *read[4], *written[2], *color, *depth, *motion, *reactive_in, *reactive, *check;
 	struct ffxDispatchDescUpscale dispatch;
 	VkCommandBuffer commands;
 	VkImageBlit blit;
 	int32_t render[2], upscale[2];
-	int hdr = frame->hdr != 0, ok, format, direct_out = 0;
+	int hdr = frame->hdr != 0, ok, format, direct_out = 0, size_changed;
+	uint32_t read_count;
 
 	if (!context || fsr4.failed || !frame->color || !frame->depth || !frame->motion || !frame->destination ||
 		!fsr4_begin() || !fsr4_check_read())
@@ -832,14 +860,29 @@ int xgpu_vulkan_fsr4_upscale(int window, const struct xgpu_vulkan_fsr_frame *fra
 	}
 	xgpu_vulkan_pass_owner("FSR");
 	context->frames++;
+	size_changed = (uint32_t)render[0] != context->last_render_width ||
+		(uint32_t)render[1] != context->last_render_height ||
+		(uint32_t)upscale[0] != context->last_upscale_width ||
+		(uint32_t)upscale[1] != context->last_upscale_height;
+	context->last_render_width = (uint32_t)render[0];
+	context->last_render_height = (uint32_t)render[1];
+	context->last_upscale_width = (uint32_t)upscale[0];
+	context->last_upscale_height = (uint32_t)upscale[1];
 	check = fsr4_check_due(context);
+	reactive_in = xgpu_vulkan_fsr_take_reactive(frame->source, source->width, source->height);
+	/* FFX_API_QUERY_RESOURCE_INPUT_REACTIVEMASK specifies R8_UNORM at render resolution. */
+	if (reactive_in && fsr4_format(xgpu_vulkan_image_format(reactive_in)) != FFX_API_SURFACE_FORMAT_R8_UNORM)
+		reactive_in = NULL;
 	read[0] = frame->color;
 	read[1] = frame->depth;
 	read[2] = frame->motion;
+	read_count = 3;
+	if (reactive_in)
+		read[read_count++] = reactive_in;
 	written[0] = frame->destination;
 	written[1] = check;
-	commands = xgpu_vulkan_outside_begin(read, 3, written, check ? 2 : 1);
-	ok = fsr4_inputs(commands, context, frame, &color, &depth, &motion);
+	commands = xgpu_vulkan_outside_begin(read, read_count, written, check ? 2 : 1);
+	ok = fsr4_inputs(commands, context, frame, reactive_in, &color, &depth, &motion, &reactive);
 	if (ok)
 	{
 		VkFormat dst_fmt = xgpu_vulkan_image_format(frame->destination);
@@ -860,6 +903,8 @@ int xgpu_vulkan_fsr4_upscale(int window, const struct xgpu_vulkan_fsr_frame *fra
 			(xgpu_vulkan_image_format(depth) == VK_FORMAT_D24_UNORM_S8_UINT ||
 			xgpu_vulkan_image_format(depth) == VK_FORMAT_D32_SFLOAT_S8_UINT ? FFX_API_RESOURCE_USAGE_STENCILTARGET : 0));
 		dispatch.motionVectors = fsr4_resource(motion, FFX_API_RESOURCE_USAGE_READ_ONLY);
+		if (reactive)
+			dispatch.reactive = fsr4_resource(reactive, FFX_API_RESOURCE_USAGE_READ_ONLY);
 		dispatch.output = fsr4_resource(direct_out ? frame->destination : context->output, FFX_API_RESOURCE_USAGE_UAV);
 		dispatch.jitterOffset.x = frame->jitter[0];
 		dispatch.jitterOffset.y = frame->jitter[1];
@@ -874,7 +919,7 @@ int xgpu_vulkan_fsr4_upscale(int window, const struct xgpu_vulkan_fsr_frame *fra
 		dispatch.sharpness = frame->sharpness > 1.0f ? 1.0f : frame->sharpness;
 		dispatch.frameTimeDelta = 1000.0f / 60.0f;
 		dispatch.preExposure = 1.0f;
-		dispatch.reset = frame->reset != 0;
+		dispatch.reset = frame->reset != 0 || context->frames == 1 || size_changed;
 		dispatch.cameraNear = frame->near_plane;
 		dispatch.cameraFar = frame->far_plane;
 		dispatch.cameraFovAngleVertical = frame->field_of_view;

@@ -178,7 +178,7 @@ int pt_wf_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int rr,
 		xgpu_vulkan_lt2_pt_native_gbuffer() &&
 		(lt2_pt.rr_checker_di_on > 0 || (lt2_pt.rr_checker_di_on < 0 && !caps.pt_recommended));
 	checker_di = (half_res || rr_checker_di) && lt2_pt.checker_di_on;
-	quad_di = half_res && checker_di && xgpu_vulkan_lt2_pt_native_gbuffer() &&
+	quad_di = half_res && checker_di && !lt2_photo_mode.active && xgpu_vulkan_lt2_pt_native_gbuffer() &&
 		(lt2_pt.quad_di_on > 0 || (lt2_pt.quad_di_on < 0 && !caps.pt_recommended));
 	res_w = half_res ? (frame->width + 1u) / 2u : frame->width;
 	res_h = half_res ? (frame->height + 1u) / 2u : frame->height;

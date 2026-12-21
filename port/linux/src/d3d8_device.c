@@ -118,7 +118,15 @@ static struct
 	float factor;
 	float display[2];
 	BOOL rendering, upscaled;
-} temporal = { 1.0f, { 1.0f, 1.0f }, FALSE, FALSE };
+	unsigned int reset_mask;
+	struct
+	{
+		BOOL valid;
+		float factor;
+		unsigned long target_number;
+		long corners[4];
+	} history[4];
+} temporal = { 1.0f, { 1.0f, 1.0f }, FALSE, FALSE, 0u };
 static long ui_offset;
 #define UI_OFFSET ((long)ui_offset)
 /* display.temporal_aa's technique (port/linux/game/motion_vectors.c: 0
@@ -3838,6 +3846,9 @@ long halo_screen_commit(void)
 	it) */
 	temporal_scale_display();
 	screen_mode_choose(&width, scale);
+	if (temporal.factor != temporal_factor || width != screen_width || scale[0] != screen_scale[0] ||
+		scale[1] != screen_scale[1])
+		temporal.reset_mask = 0xFu;
 	if (temporal.factor != temporal_factor && width == screen_width && scale[0] == screen_scale[0] &&
 		scale[1] == screen_scale[1])
 		render_targets_evict();
@@ -10856,7 +10867,7 @@ void halo_motion_resolve(short x0, short y0, short x1, short y1, float const rep
 	struct xgpu_motion_pass pass;
 	long corners[4];
 	float width = (float)(x1 - x0), height = (float)(y1 - y0);
-	int index;
+	int index, slot;
 
 	halo_motion_objects(FALSE);
 	if (!motion.on || motion.previous_only || !(target = render_target_get(&device.back_buffer)) || !(width > 0.0f) ||
@@ -10864,9 +10875,23 @@ void halo_motion_resolve(short x0, short y0, short x1, short y1, float const rep
 		return;
 	memset(&pass, 0, sizeof(pass));
 	view_corners(target, x0, y0, x1, y1, corners);
+	slot = window < 0 ? 0 : window > 3 ? 3 : window;
+	if ((temporal.reset_mask & (1u << slot)) != 0u || !temporal.history[slot].valid ||
+		temporal.history[slot].factor != temporal.factor ||
+		temporal.history[slot].target_number != target->target.number ||
+		memcmp(temporal.history[slot].corners, corners, sizeof(corners)) != 0)
+	{
+		history = 0;
+	}
+	temporal.reset_mask &= ~(1u << slot);
+	temporal.history[slot].valid = TRUE;
+	temporal.history[slot].factor = temporal.factor;
+	temporal.history[slot].target_number = target->target.number;
+	memcpy(temporal.history[slot].corners, corners, sizeof(corners));
 	for (index = 0; index < 4; index++)
 		pass.corners[index] = (int32_t)corners[index];
-	memcpy(pass.reproject, reproject, sizeof(pass.reproject));
+	if (history)
+		memcpy(pass.reproject, reproject, sizeof(pass.reproject));
 	/* (the drawn pixels' offset from their clip positions, as normalized
 	coordinates: the screen conversion's half pixel and the jitter, x right,
 	y up) */

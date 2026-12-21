@@ -1705,9 +1705,14 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
                 surf.aux_weight = sc_out.foliage
                     ? clamp(sc_out.foliage_trans, 0.0, 0.50)
                     : clamp(sc_out.skin_sss, 0.0, 1.0);
-                surf.disable_toksvig = sc_out.disable_toksvig;
+                // Master Chief R15 with Track 4 synth bake already folds baked Toksvig mip roughness
+                // inside actor_chief.glsl; avoid double-Toksvig that pushes undersuit valleys past
+                // the 0.55 rough_spec_fold cliff.
+                bool sc_disable_toksvig = sc_out.disable_toksvig ||
+                    (hot.astra_fam == PT_MAT_SCENERY_FAMILY_CHIEF && orm_is_synth);
+                surf.disable_toksvig = sc_disable_toksvig;
                 float sc_toksvig = 0.0;
-                if (!sc_out.disable_toksvig && ctx.is_primary && ctx.has_derivs)
+                if (!sc_disable_toksvig && ctx.is_primary && ctx.has_derivs)
                 {
 #ifdef SCENERY_DISPATCH_FRAGMENT
                     sc_toksvig = pbr_toksvig_quad(sc_n);

@@ -105,16 +105,28 @@ uvec2 volume_swizzle_wg(uvec2 wg, uvec2 num_wg)
     return uvec2(x, y);
 }
 
-// Lean sun visibility query matching lt2_lights_air.comp:air_sun_through() verbatim:
-//   - Past z > 48 wu (where froxels span > 2 m), pure hardware-opaque rayQueryEXT (0 hit_textures,
-//     0 material/UV/position loads -> eliminates L2 thrashing on 75%+ of outdoor fog slices).
-//   - Within z <= 48 wu, single-walk fused opaque + alpha-cutout + tinted-glass at LOD-0
-//     (0 vertex positions, mat4x3 ObjectToWorld, lt2_cone_footprint, textureGrad, or 2-walk loop).
+// Lean single-site sun visibility query matching lt2_lights_air.comp:air_sun_through() bit-exact:
+//   - Past z > 48 wu, gl_RayFlagsOpaqueEXT forces pure hardware-opaque termination (0 candidate
+//     callbacks, 0 hit_textures/UV loads) inside the same single rayQueryEXT state machine as z <= 48,
+//     eliminating duplicate SPIR-V RT traversal state and Wave32 branch-divergence serialization on RADV.
+//   - Within z <= 48 wu, fused opaque + alpha-cutout + tinted-glass at LOD-0.
 vec3 volume_sun_trace(vec3 q, float z, vec3 d, float reach)
 {
-    if (z > 48.0)
-        return lt2_ray_vis_opaque(q, d, 0.0, reach, LT2_MASK_SUN) ? vec3(1.0) : vec3(0.0);
-    return lt2_ray_vis_fused_glass_masked(q, d, reach, LT2_MASK_SUN | LT2_PATH_MASK_GLASS);
+    bool far_opaque = (z > 48.0);
+    uint flags = gl_RayFlagsTerminateOnFirstHitEXT | (far_opaque ? gl_RayFlagsOpaqueEXT : 0u);
+    uint mask = far_opaque ? LT2_MASK_SUN : (LT2_MASK_SUN | LT2_PATH_MASK_GLASS);
+    vec3 through = vec3(1.0);
+    rayQueryEXT rq;
+    LT2_RAY_WALK(rq, rayQueryInitializeEXT(rq, scene, flags, mask, q, 0.0, d, reach))
+    {
+        vec3 let_through;
+        if (lt2_ray_vis_glass_candidate(rq, true, let_through))
+            rayQueryConfirmIntersectionEXT(rq);
+        else
+            through *= let_through;
+    }
+    return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT
+        ? through : vec3(0.0);
 }
 
 // Lean beam visibility query (zero vertex positions, mat4x3, lt2_cone_footprint, or textureGrad):
@@ -214,14 +226,15 @@ vec3 volume_sun(ivec2 pixel, ivec2 texel, float seen, bool surface_present)
         if (max_cov < 0.002)
             return vec3(0.0);
     }
-    // (the slices of an edge up to the last the read takes: the edges of the four cells the read blends and of those
-    // about them, since an edge can cut the corner of the four's square with each of them whole on one side of it)
-    uvec2 edges = uvec2(0u);
-    for (int k = 0; k < 9; k++)
-    {
-        edges |= lt2_fetch_uint(VOLUME_EDGES, clamp(base.xy + ivec2(k % 3, k / 3) - 1, ivec2(0),
-            ivec2(LT2_VOLUME_W - 1, LT2_VOLUME_H - 1))).xy;
-    }
+    // VOLUME_EDGES[col] already records disagreement across the 2x2 square col + {0,1}x{0,1}.
+    // Checking the 5-tap cross (base and its 4 edge-adjacent 2x2 squares) catches any shadow edge
+    // crossing any boundary of the pixel's 2x2 bilinear cell without 4 diagonal false-positive columns.
+    ivec2 edge_hi = ivec2(LT2_VOLUME_W - 1, LT2_VOLUME_H - 1);
+    uvec2 edges = lt2_fetch_uint(VOLUME_EDGES, clamp(base.xy, ivec2(0), edge_hi)).xy
+        | lt2_fetch_uint(VOLUME_EDGES, clamp(base.xy + ivec2(-1, 0), ivec2(0), edge_hi)).xy
+        | lt2_fetch_uint(VOLUME_EDGES, clamp(base.xy + ivec2(1, 0), ivec2(0), edge_hi)).xy
+        | lt2_fetch_uint(VOLUME_EDGES, clamp(base.xy + ivec2(0, -1), ivec2(0), edge_hi)).xy
+        | lt2_fetch_uint(VOLUME_EDGES, clamp(base.xy + ivec2(0, 1), ivec2(0), edge_hi)).xy;
     if (last < 32)
         edges = uvec2(edges.x & (last == 31 ? 0xffffffffu : (2u << uint(last)) - 1u), 0u);
     else if (last < 63)
@@ -329,9 +342,10 @@ vec3 volume_sun(ivec2 pixel, ivec2 texel, float seen, bool surface_present)
         vec2 next_change = vec2(max(next.x - after.x, 0.0) * (1.0 - after.y),
             max(next.y - after.y, 0.0) * (1.0 - next.x));
         // (a slice's light is taken by the step into it and the one out of it (the last's by the step into it alone):
-        // where the fog adds nothing over both, none of the slice's light is seen, where the fog is not yet begun or
-        // is already whole in front of it, and it is not traced)
-        bool weighed = max(ws.da_eff + ws.dp, next_change.x + next_change.y) > 1.0e-5;
+        // skip slices whose fog weight < 2e-4 (< 0.05/255 contribution), and use 1 bisection halving on subtle
+        // slices (< 0.004) while keeping full SUN_HALVINGS (2) precision on visible god-rays / fog banks)
+        float slice_w = max(ws.da_eff + ws.dp, next_change.x + next_change.y);
+        bool weighed = slice_w > 2.0e-4;
         vec3 difference = vec3(0.0);
         uint bit = 1u << uint(s & 31);
         if (weighed && (edges[s >> 5] & bit) != 0u)
@@ -350,9 +364,10 @@ vec3 volume_sun(ivec2 pixel, ivec2 texel, float seen, bool surface_present)
             float low0 = t0, high0 = t1, low1 = t1, high1 = t2;
             vec3 middle = vec3(0.0), end = vec3(0.0);
             int phase = (start_at != s) ? 0 : 1;
-            const int PHASE_LEFT_END = 3 + SUN_HALVINGS;
-            const int PHASE_RIGHT_END = PHASE_LEFT_END + SUN_HALVINGS;
-            while (phase < PHASE_RIGHT_END)
+            int halvings = (slice_w >= 0.004) ? SUN_HALVINGS : 1;
+            int phase_left_end = 3 + halvings;
+            int phase_right_end = phase_left_end + halvings;
+            while (phase < phase_right_end)
             {
                 float t_eval;
                 if (phase == 0)
@@ -361,7 +376,7 @@ vec3 volume_sun(ivec2 pixel, ivec2 texel, float seen, bool surface_present)
                     t_eval = t1;
                 else if (phase == 2)
                     t_eval = t2;
-                else if (phase < PHASE_LEFT_END)
+                else if (phase < phase_left_end)
                     t_eval = 0.5 * (low0 + high0);
                 else
                     t_eval = 0.5 * (low1 + high1);
@@ -401,19 +416,19 @@ vec3 volume_sun(ivec2 pixel, ivec2 texel, float seen, bool surface_present)
                     if (any(notEqual(start, middle)))
                         phase = 3;
                     else if (any(notEqual(middle, end)))
-                        phase = PHASE_LEFT_END;
+                        phase = phase_left_end;
                     else
-                        phase = PHASE_RIGHT_END;
+                        phase = phase_right_end;
                 }
-                else if (phase < PHASE_LEFT_END)
+                else if (phase < phase_left_end)
                 {
                     if (all(equal(vis, start)))
                         low0 = t_eval;
                     else
                         high0 = t_eval;
                     phase++;
-                    if (phase == PHASE_LEFT_END && all(equal(middle, end)))
-                        phase = PHASE_RIGHT_END;
+                    if (phase == phase_left_end && all(equal(middle, end)))
+                        phase = phase_right_end;
                 }
                 else
                 {
@@ -855,6 +870,11 @@ vec3 volume_beams(ivec2 pixel, ivec2 texel, float seen)
                     beam_atm_transmittance(fog, eye, unit, t_mid);
                 sigma += beam_fog_sigma(fog, eye, unit, t_mid, pt0, pt1, use_planar) * (0.55 * dens_scale);
             }
+            // Soft highlight knee keeps huge explosions colorful without clipping to flat white.
+            vec3 glow_col = c_outer.rgb / (1.0 + 0.04 * lt2_luminance(c_outer.rgb));
+            vec3 glow_unshadowed = glow_col * (0.25 * sigma * transmittance * win * integral);
+            if (!(lt2_luminance(glow_unshadowed) > 1.0e-4))
+                continue;
             vec3 through = vec3(1.0);
             float shadow_d = max(d_mid - max(radius * 1.25, 0.12), 0.0);
             if (shadow_d > 0.04 && row < 65535u)
@@ -866,9 +886,7 @@ vec3 volume_beams(ivec2 pixel, ivec2 texel, float seen)
                     uvec3(m.owner, m.carrier, LT2_SKIP_NONE) : uvec3(LT2_SKIP_NONE);
                 through = volume_beam_through(x_mid, to_lamp / max(d_mid, 1.0e-5), shadow_d, skip, m.emitter);
             }
-            // Soft highlight knee keeps huge explosions colorful without clipping to flat white.
-            vec3 glow_col = c_outer.rgb / (1.0 + 0.04 * lt2_luminance(c_outer.rgb));
-            sum += glow_col * through * (0.25 * sigma * transmittance * win * integral);
+            sum += glow_unshadowed * through;
             continue;
         }
 
@@ -950,13 +968,16 @@ vec3 volume_beams(ivec2 pixel, ivec2 texel, float seen)
             float phase = is_flashlight ? max(0.55 + 0.85 * g * max(-cos_v, 0.0), 0.35) :
                 has_gel ? max(1.0 + 3.0 * g * cos_v, 0.0) :
                 (0.65 + 0.55 * pt_media_hg_phase(cos_v, g));
+            float step_weight = sigma * transmittance * phase * h * (1.0 + along * along);
+            if (!(lt2_luminance(e) * step_weight * ((a1 - a0) / float(steps)) > 1.0e-5))
+                continue;
             float shadow_d = max(d - max(radius, 0.08), 0.0);
             // A first-person flashlight sits beside the camera eye; when the shadow ray back
             // to the lamp is collinear with the already-unoccluded primary ray, visibility is 1.
             bool skip_collinear = is_flashlight && (-cos_v > 0.9985);
             vec3 through = (!skip_collinear && shadow_d > 0.02) ?
                 volume_beam_through(x, dir, shadow_d, skip, emitter) : vec3(1.0);
-            light_sum += e * through * (sigma * transmittance * phase * h * (1.0 + along * along));
+            light_sum += e * through * step_weight;
         }
             sum += 0.25 * light_sum * ((a1 - a0) / float(steps));
         }

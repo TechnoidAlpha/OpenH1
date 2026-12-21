@@ -1592,7 +1592,7 @@ void main()
         // Pack final 32-bit PT_IMG_REBLUR_GUIDE.y immediately so self_oct_pk16, self_id_bits,
         // mat_tag, and rough4 occupy ONE live VGPR instead of four across Phases 2..5.
         uint rough4 = min((((surf.y >> 7u) & 0xFFu) + 8u) >> 4u, 15u);
-        guide_key = (world ? (packSnorm4x8(vec4(face_oct, 0.0, 0.0)) & 0xFFFFu) : (surf.y >> 16u)) |
+        guide_key = (packSnorm4x8(vec4(face_oct, 0.0, 0.0)) & 0xFFFFu) |
             ((surf.y & 0x3Fu) << 16u) |
             (self_owner_tag5 << 22u) |
             (rough4 << 27u) |
