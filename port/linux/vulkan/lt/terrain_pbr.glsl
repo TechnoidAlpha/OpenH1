@@ -867,7 +867,7 @@ vec4 terr_beach_world_chip_layer(vec2 p_m, mat2 basis, float freq, float cover, 
     float facet = float((h2 >> 16u) & 0xFFFFu) * (1.0 / 65535.0);
     float d = max(max(abs(v.x - 0.14 * v.y), abs(v.y + 0.19 * v.x)), 0.80 * abs(v.x + v.y));
     d = mix(d, length(v), 0.38 + 0.46 * mineral);
-    float is_shell = (mineral > 0.56) ? 1.0 : 0.0;
+    float is_shell = (mineral > 0.72) ? 1.0 : 0.0;
     if (is_shell > 0.5)
     {
         float ribs = cos((9.0 + facet * 7.0) * atan(v.y, v.x + 1.15) + 0.55 * v.x);
@@ -881,8 +881,8 @@ vec4 terr_beach_world_chip_layer(vec2 p_m, mat2 basis, float freq, float cover, 
         out_slope = transpose(basis) * (transpose(R) * vec2(g_loc.x, g_loc.y * asp));
     }
     float luma_mul = (is_shell > 0.5)
-        ? mix(1.12, 1.38, (mineral - 0.56) * (1.0 / 0.44))
-        : mix(0.62, 0.94, mineral * (1.0 / 0.56));
+        ? mix(1.16, 1.44, (mineral - 0.72) * (1.0 / 0.28))
+        : mix(0.42, 0.84, mineral * (1.0 / 0.72));
     return vec4(hit, luma_mul, rim, is_shell);
 }
 
@@ -1133,15 +1133,15 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
             float grass_w = clamp(max(blend_g * chroma_ok, gdom), 0.0, 1.0);
             float sand_w = 1.0 - grass_w;
             float z_sh = p.z + 0.04 * macro.x;
-            float shore_wet = (1.0 - smoothstep(-0.02, 0.44, z_sh)) * smoothstep(-1.4, -0.10, p.z) * sand_w;
+            float shore_wet = (1.0 - smoothstep(-0.02, 0.48, z_sh)) * smoothstep(-1.4, -0.10, p.z) * sand_w;
             float luma = dot(col, TERR_LUM);
             vec3 sand_c = mix(col, vec3(luma), 0.08) * vec3(1.05, 1.02, 0.96);
-            sand_c *= mix(vec3(1.0), vec3(0.56, 0.58, 0.62), shore_wet);
+            sand_c *= mix(vec3(1.0), vec3(0.46, 0.49, 0.53), shore_wet);
             vec3 grass_c = col * vec3(0.94, 1.01, 0.88);
             col = mix(grass_c, sand_c, sand_w);
-            r = mix(0.78, mix(0.79, 0.24, shore_wet), sand_w);
-            f0 = vec3(mix(0.018, mix(0.024, 0.036, shore_wet), sand_w));
-            f90 = vec3(mix(0.24, mix(0.50, 0.84, shore_wet), sand_w));
+            r = mix(0.78, mix(0.79, 0.20, shore_wet), sand_w);
+            f0 = vec3(mix(0.018, mix(0.024, 0.042, shore_wet), sand_w));
+            f90 = vec3(mix(0.24, mix(0.50, 0.88, shore_wet), sand_w));
         }
         else if (biome == 1)
         {
@@ -1261,23 +1261,27 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         float sand_w = 1.0 - grass_w;
         max_slope = 0.56;
 
-        // Wave 57A: Crisp physical capillary wet-shoreline band (0..0.45 m above live water_z)
-        // plus soft swash damp fade (0.18..1.05 m) and delicate waterline micro-foam meniscus.
+        // Wave 63D: Astra two-zone waterline wash (glossy thin-film wet surf -> darker capillary
+        // damp sand -> broken double pale mineral tide-rim line) with ZERO extra texture taps!
         float z_above = p.z - water_z;
         float z_above_m = z_above * TERR_WU_TO_M;
         // Inland compacted sandy/dirt cliffside Warthog paths above the coastal beach zone
         float trail_compact = has_water_z
             ? (smoothstep(3.2, 6.5, z_above_m) * sand_w * smoothstep(0.72, 0.92, fn.z))
             : 0.0;
-        float z_cap_m = z_above_m + 0.052 * macro.x + 0.026 * macro.y;
-        float shore_wet = (1.0 - smoothstep(-0.02, 0.45, z_cap_m))
-                        * smoothstep(-1.45, -0.05, z_above_m) * sand_w;
-        float shore_damp = (1.0 - smoothstep(0.18, 1.05, z_cap_m))
-                         * smoothstep(-1.45, -0.05, z_above_m) * sand_w;
-        float foam_band = smoothstep(-0.03, 0.02, z_cap_m) * (1.0 - smoothstep(0.03, 0.11, z_cap_m)) * sand_w;
-        float foam_line = (foam_band > 0.001)
-            ? (foam_band * smoothstep(0.28, 0.78, 0.50 + 0.50 * terr_val2_lod(p_m * 2.4 + vec2(1.7, -3.3), terr_noise_lod(px_m * 2.4))))
-            : 0.0;
+        float swash_wave = 0.020 * sin(p_m.x * 1.45 + p_m.y * 0.95 + 1.6 * macro.x)
+                         + 0.009 * sin(p_m.x * 4.30 - p_m.y * 2.80 + 2.2 * macro.y);
+        float z_cap_m = z_above_m + 0.056 * macro.x + 0.028 * macro.y + swash_wave;
+        float sub_gate = smoothstep(-1.45, -0.05, z_above_m) * sand_w;
+        float shore_film = (1.0 - smoothstep(0.04, 0.34, z_cap_m + 0.014 * macro.y)) * sub_gate;
+        float shore_wet  = (1.0 - smoothstep(0.14, 0.62, z_cap_m)) * sub_gate;
+        float shore_damp = (1.0 - smoothstep(0.32, 1.12, z_cap_m)) * sub_gate;
+        // Delicate interrupted double pale mineral run-up line along the upper capillary margin
+        float rim_a = exp(-pow((z_cap_m - 0.42) * 16.5, 2.0));
+        float rim_b = 0.58 * exp(-pow((z_cap_m - 0.29) * 20.0, 2.0));
+        float rim_break = smoothstep(-0.35, 0.45,
+            macro.y + 0.55 * sin(p_m.x * 3.1 - p_m.y * 2.4 + 2.5 * macro.x));
+        float tide_rim = (rim_a + rim_b) * rim_break * sub_gate * smoothstep(0.02, 0.14, z_above_m);
         float flat_beach = smoothstep(0.76, 0.94, fn.z);
 
         vec3 sand_col = albedo;
@@ -1323,11 +1327,14 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                 vec2 drift_w = terr_val2_pair_lod(p_m * 0.032 + vec2(3.7, -1.9), 1.0);
                 float drift_fbm = 0.65 * terr_val2_lod(p_m * 0.040 + 0.85 * drift_w, 1.0)
                                 + 0.35 * terr_val2_lod(t_m0 * 0.092 + 0.45 * drift_w, terr_noise_lod(px_m * 0.092));
-                float drift_patch = smoothstep(-0.22, 0.46, drift_fbm);
-                float rip_env = (0.14 + 0.86 * drift_patch) * mix(1.0, 0.22, shore_wet) * mix(1.0, 0.35, trail_compact);
-                float rip_amp = (0.38 + 0.62 * loose) * rip_env;
+                // Ripples in fields with smooth sand between them, and their lines meandering over a
+                // few metres: one 4 m tile at full strength everywhere reads as a printed pattern.
+                float drift_patch = smoothstep(-0.02, 0.58, drift_fbm);
+                float rip_env = (0.05 + 0.95 * drift_patch) * mix(1.0, 0.22, shore_wet) * mix(1.0, 0.35, trail_compact);
+                float rip_amp = (0.30 + 0.58 * loose) * rip_env;
+                vec2 meander = terr_val2_pair_lod(p_m * 0.105 + vec2(-5.3, 8.1), terr_noise_lod(px_m * 0.105));
 
-                vec2 uv_rip = t_m0 * INV_TILE_M + drift_w * 0.14;
+                vec2 uv_rip = t_m0 * INV_TILE_M + drift_w * 0.14 + meander * 0.075;
                 if (beach_pom_fade > 0.001)
                 {
                     float rip_lod = terr_pom_lod(px_rip_m * INV_TILE_M);
@@ -1426,8 +1433,31 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                     }
                 }
 
-                float crest_sun = smoothstep(0.50, 0.88, crest_c) * smoothstep(0.75, 0.98, micro_shadow) * (1.0 - shore_wet);
+                float crest_sun = smoothstep(0.48, 0.86, crest_c) * smoothstep(0.72, 0.98, micro_shadow) * (1.0 - shore_wet);
+                // Zero-tap close-range Nyquist-band-limited quartz crystal micro-glint
                 float quartz_glint = mica * crest_sun * (1.0 - smoothstep(6.0, 18.0, dist_m));
+                float q_aa = (1.0 - smoothstep(0.06, 0.22, px_m * 26.0)) * (1.0 - smoothstep(4.5, 11.5, dist_m))
+                           * smoothstep(0.06, 0.24, sun_dir.z) * (1.0 - shore_wet) * micro_shadow;
+                if (q_aa > 0.001)
+                {
+                    vec2 qq = (TERR_SPIN * p_pom_m) * 26.0;
+                    ivec2 qcell = ivec2(floor(qq));
+                    uint qh0 = terr_cell_hash(qcell, 1307u);
+                    float qprob = float(qh0 & 0xFFFFu) * (1.0 / 65535.0);
+                    if (qprob > 0.80)
+                    {
+                        uint qh1 = qh0 * 747796405u + 2891336453u;
+                        vec2 qsh = vec2(float(qh1 & 0xFFu), float((qh1 >> 8u) & 0xFFu)) * (1.0 / 255.0) - 0.5;
+                        vec2 qdv = fract(qq) - 0.5 - 0.52 * qsh;
+                        float qspot = exp(-26.0 * dot(qdv, qdv));
+                        vec2 qtilt = (vec2(float((qh1 >> 16u) & 0xFFu), float((qh1 >> 24u) & 0xFFu)) * (1.0 / 255.0) - 0.5) * 0.85;
+                        vec3 qn = normalize(vec3(qtilt.x, qtilt.y, 1.0));
+                        vec3 h_sun = normalize(v + sun_dir);
+                        float qspec = pow(max(dot(qn, h_sun), 0.0), 12.0);
+                        float qspark = clamp(qspot * qspec * (0.45 + 0.55 * mica) * q_aa, 0.0, 1.0);
+                        quartz_glint = max(quartz_glint, qspark * 0.92);
+                    }
+                }
 
                 float luma = dot(albedo, TERR_LUM);
                 float luma_comp = clamp(pow(0.30 / max(luma, 0.025), 0.28), 0.82, 1.24);
@@ -1438,30 +1468,39 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                 sand_col *= mix(1.0, micro_mul, sand_w) * mix(1.0, micro_ao, sand_w)
                           * crest_lift * h_cavity * dune_hue * trough_shadow_tint * macro.w;
                 sand_col *= mix(vec3(1.0), vec3(1.045, 1.018, 0.955), sand_w * loose);
-                sand_col += vec3(0.036, 0.031, 0.022) * quartz_glint;
+                // Delicate pale sun-dried salt/shell-flour tide-rim mineral streak (Astra surface.glsl:229)
+                sand_col *= (1.0 + 0.34 * tide_rim);
+                sand_col += vec3(0.042, 0.036, 0.026) * quartz_glint;
 
-                // Wave 57A: Physical capillary wet darkening (n_water^2 internal reflection:
-                // pow(albedo, 1.35) * 0.52) + low capillary roughness (0.10..0.22) + subtle meniscus foam
-                vec3 wet_sand_col = pow(max(sand_col, vec3(0.001)), vec3(1.35)) * vec3(0.52, 0.52, 0.50);
-                vec3 puddle_sand_col = pow(max(sand_col, vec3(0.001)), vec3(1.38)) * vec3(0.42, 0.44, 0.45);
-                sand_col = mix(sand_col, mix(sand_col * 0.80, wet_sand_col, shore_wet), shore_damp);
-                sand_col = mix(sand_col, puddle_sand_col, wave_puddle);
-                sand_col = mix(sand_col, vec3(0.68, 0.72, 0.74) * macro.w, foam_line * 0.16);
+                // Wave 63D: Astra two-zone wet waterline darkening (capillary damp cool-slate sand ->
+                // glossy thin-film wet surf wash & recessed puddles; matches weatheredslope40.png)
+                vec3 damp_sand_col = sand_col * vec3(0.76, 0.78, 0.80);
+                vec3 wet_sand_col = sand_col * vec3(0.42, 0.455, 0.495);
+                vec3 puddle_sand_col = sand_col * vec3(0.37, 0.405, 0.445);
+                sand_col = mix(sand_col, mix(damp_sand_col, wet_sand_col, shore_wet), shore_damp);
+                sand_col = mix(sand_col, puddle_sand_col, max(wave_puddle, shore_film * 0.45));
+                sand_col = mix(sand_col, sand_col * vec3(1.06, 1.04, 0.98) + vec3(0.035, 0.034, 0.030), tide_rim * 0.28);
 
                 float dry_rough = clamp(toksvig_r + 0.045 * loose + 0.03 * (macro.x * 0.5)
                                       - 0.025 * crest_sun - 0.020 * dune_crest
-                                      - 0.14 * quartz_glint + 0.05 * (1.0 - micro_shadow), 0.36, 0.94);
-                // Crisp capillary wet sand (0.10..0.22) + recessed wave-wash puddles (mirror-smooth 0.03..0.075)
-                float wet_rough = clamp(mix(0.22, 0.10, shore_wet) + 0.04 * (1.0 - micro_ao), 0.10, 0.24);
-                float film_rough = mix(0.072, 0.032, shore_wet);
-                sand_rough = mix(mix(dry_rough, dry_rough * 0.74, shore_damp * 0.65), wet_rough, shore_wet);
-                sand_rough = mix(sand_rough, film_rough, wave_puddle);
-                sand_rough = mix(sand_rough, 0.52, foam_line * 0.25);
+                                      - 0.16 * quartz_glint + 0.05 * (1.0 - micro_shadow), 0.36, 0.94);
+                // Two-zone waterline roughness: capillary damp (0.24..0.46) -> glossy thin-film surf (0.08..0.14)
+                float damp_rough = clamp(mix(dry_rough * 0.72, 0.30, shore_wet) + 0.04 * (1.0 - micro_ao), 0.22, 0.72);
+                float surf_film_r = mix(0.14, 0.082, shore_film);
+                float puddle_r = mix(0.070, 0.032, shore_wet);
+                sand_rough = mix(dry_rough, damp_rough, shore_damp);
+                sand_rough = mix(sand_rough, surf_film_r, shore_film);
+                sand_rough = mix(sand_rough, puddle_r, wave_puddle);
+                sand_rough = mix(sand_rough, 0.62, tide_rim * 0.25);
 
-                float dry_f0 = (0.018 + 0.014 * chip_hit + 0.026 * mica + 0.032 * quartz_glint) * mix(0.65, 1.0, micro_shadow);
-                sand_f0 = vec3(mix(mix(dry_f0, 0.034 + 0.006 * chip_hit, shore_wet), 0.020, wave_puddle));
-                sand_f90 = vec3(mix(mix(0.46 + 0.12 * mica + 0.12 * crest_sun + 0.08 * chip_hit, 0.90, shore_wet),
+                float dry_f0 = (0.018 + 0.014 * chip_hit + 0.026 * mica + 0.040 * quartz_glint) * mix(0.65, 1.0, micro_shadow);
+                float wet_f0 = mix(0.030 + 0.008 * chip_hit, 0.050, shore_film);
+                sand_f0 = vec3(mix(mix(dry_f0, wet_f0, max(shore_wet, shore_film)), 0.020, wave_puddle));
+                sand_f90 = vec3(mix(mix(0.46 + 0.12 * mica + 0.12 * crest_sun + 0.08 * chip_hit,
+                                        mix(0.84, 0.94, shore_film), max(shore_wet, shore_film)),
                                     0.95, wave_puddle));
+                // Thin-film water smooths sand micro-ripple normals gently in the glossy surf band
+                sand_slope *= mix(1.0, 0.32, shore_film);
                 if (wave_puddle > 0.001)
                 {
                     vec2 wave_film_rip = terr_field2_cubic(p_m, 3.0, px_m).yz * 0.003;

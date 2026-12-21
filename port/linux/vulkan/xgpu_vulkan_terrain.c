@@ -3700,6 +3700,478 @@ static int clutter_emit_wood_chip(struct clutter_builder *cb,
 	return 1;
 }
 
+/* Primitive 9b: Astra-inspired weathered coastal pebble (nacre/land.py:97-208).
+ * 3-ring rounded stone + apex (sides=6: 19 verts/30 tris; sides=7: 22 verts/35 tris) intersected
+ * with two tilted fracture planes, bevel-relaxed along the upper rings, deeply buried at the base
+ * so zero stones float on beach slopes, with smooth outward area-weighted vertex normals. */
+static int clutter_emit_coastal_pebble(struct clutter_builder *cb,
+	const float origin[3], const float surf_n[3],
+	float radius, float aspect_y, float aspect_z, float yaw,
+	const float tint[3], uint32_t seed, int sides, uint16_t mat_id)
+{
+	float tx[3], ty[3], up[3] = { surf_n[0], surf_n[1], surf_n[2] };
+	float cy = cosf(yaw), sy = sinf(yaw);
+	float rx = radius, ry = radius * aspect_y, h = radius * aspect_z;
+	float lpos[22][3], rpos[22][3], wpos[22][3], vnorm[22][3], vh[22];
+	uint8_t tris[35][3];
+	uint32_t vcount, tcount, base_v, i, t, ap;
+	float shift_x, shift_y, az;
+
+	if (sides < 6) sides = 6;
+	if (sides > 7) sides = 7;
+	vcount = (uint32_t)(sides * 3 + 1);
+	tcount = (uint32_t)(sides * 5);
+	ap = (uint32_t)(sides * 3);
+
+	if (!clutter_builder_reserve(cb, vcount, tcount))
+		return 0;
+	{
+		float ref[3] = { cy, sy, 0.0f };
+		terrain_ortho_tangent(up, ref, tx);
+		ty[0] = up[1] * tx[2] - up[2] * tx[1];
+		ty[1] = up[2] * tx[0] - up[0] * tx[2];
+		ty[2] = up[0] * tx[1] - up[1] * tx[0];
+	}
+
+	shift_x = ((float)(terrain_hash_u32(seed ^ 0x13579bdfu) & 0xFFFFu) * (1.0f / 65535.0f) - 0.5f) * 0.36f;
+	shift_y = ((float)(terrain_hash_u32(seed ^ 0x2468ace0u) & 0xFFFFu) * (1.0f / 65535.0f) - 0.5f) * 0.36f;
+	az = ((float)(terrain_hash_u32(seed ^ 0x55aa33ccu) & 0xFFFFu) * (1.0f / 65535.0f)) * (2.0f * (float)M_PI);
+
+	/* Three irregular rings: buried base (0), rounded belly (1), beveled crown (2), plus dome apex */
+	for (i = 0u; i < (uint32_t)sides; i++)
+	{
+		float r_phi = (float)(terrain_hash_u32(seed + i * 97u + 11u) & 0xFFFFu) * (1.0f / 65535.0f);
+		float r_rad = (float)(terrain_hash_u32(seed + i * 193u + 29u) & 0xFFFFu) * (1.0f / 65535.0f);
+		float r_wob = (float)(terrain_hash_u32(seed + i * 389u + 53u) & 0xFFFFu) * (1.0f / 65535.0f);
+		float r_z   = (float)(terrain_hash_u32(seed + i * 769u + 71u) & 0xFFFFu) * (1.0f / 65535.0f);
+		float phi = ((float)i + 0.34f * (r_phi - 0.5f)) * (2.0f * (float)M_PI / (float)sides);
+		float rj = 0.80f + 0.38f * r_rad;
+		float cphi = cosf(phi), sphi = sinf(phi);
+		float wob = 0.90f + 0.20f * r_wob;
+		uint32_t i0 = i;
+		uint32_t i1 = (uint32_t)sides + i;
+		uint32_t i2 = (uint32_t)(sides * 2) + i;
+
+		/* Ring 0: deeply seated buried base so stones never float on sloped sand */
+		lpos[i0][0] = (cphi * rj * 0.84f) * rx;
+		lpos[i0][1] = (sphi * rj * 0.84f) * ry;
+		lpos[i0][2] = -0.46f * h - 0.0055f;
+
+		/* Ring 1: rounded coastal belly */
+		lpos[i1][0] = (cphi * rj * 1.00f * wob + shift_x * 0.16f) * rx;
+		lpos[i1][1] = (sphi * rj * 1.00f * wob + shift_y * 0.16f) * ry;
+		lpos[i1][2] = (0.20f + 0.16f * (r_z - 0.5f)) * h;
+
+		/* Ring 2: beveled upper shoulder */
+		lpos[i2][0] = (cphi * rj * 0.62f * wob + shift_x * 0.48f) * rx;
+		lpos[i2][1] = (sphi * rj * 0.62f * wob + shift_y * 0.48f) * ry;
+		lpos[i2][2] = (0.78f + 0.18f * (r_wob - 0.5f)) * h;
+	}
+	lpos[ap][0] = shift_x * 0.65f * rx;
+	lpos[ap][1] = shift_y * 0.65f * ry;
+	lpos[ap][2] = 1.00f * h;
+
+	/* Intersect upper rings with two tilted fracture planes along rays from interior center
+	 * (nacre/land.py:187-198), preserving strict star-convexity & CCW winding. */
+	{
+		static const float cut_turns[2]  = { 0.0f, 2.20f };
+		static const float cut_slopes[2] = { 0.36f, 1.15f };
+		float ctr[3] = { shift_x * 0.18f * rx, shift_y * 0.18f * ry, 0.04f * h };
+		float lim[22];
+		int p_idx;
+
+		for (i = 0u; i < vcount; i++)
+			lim[i] = 1.0f;
+
+		for (p_idx = 0; p_idx < 2; p_idx++)
+		{
+			float rj0 = (float)(terrain_hash_u32(seed ^ (uint32_t)(0x771199eeu + p_idx * 0x27d4eb2du)) & 0xFFFFu) * (1.0f / 65535.0f);
+			float rj1 = (float)(terrain_hash_u32(seed ^ (uint32_t)(0x993355bbu + p_idx * 0x165667b1u)) & 0xFFFFu) * (1.0f / 65535.0f);
+			float yaw_p = az + cut_turns[p_idx] + (rj0 - 0.5f) * 0.72f;
+			float px = cut_slopes[p_idx] * cosf(yaw_p);
+			float py = cut_slopes[p_idx] * sinf(yaw_p);
+			float pz = 1.0f;
+			float max_proj = 1.0e-6f;
+			float reach;
+
+			for (i = (uint32_t)sides; i < vcount; i++)
+			{
+				float proj = (lpos[i][0] - ctr[0]) * px + (lpos[i][1] - ctr[1]) * py + (lpos[i][2] - ctr[2]) * pz;
+				if (proj > max_proj)
+					max_proj = proj;
+			}
+			reach = max_proj * (0.68f + 0.24f * rj1);
+			for (i = (uint32_t)sides; i < vcount; i++)
+			{
+				float proj = (lpos[i][0] - ctr[0]) * px + (lpos[i][1] - ctr[1]) * py + (lpos[i][2] - ctr[2]) * pz;
+				if (proj > 1.0e-6f)
+				{
+					float ratio = reach / proj;
+					float mn = ratio < lim[i] ? ratio : lim[i];
+					float d = 0.08f - fabsf(ratio - lim[i]);
+					if (d > 0.0f)
+						mn -= (d * d) * (1.0f / 0.32f);
+					if (mn < 0.32f)
+						mn = 0.32f;
+					lim[i] = mn;
+				}
+			}
+		}
+		for (i = (uint32_t)sides; i < vcount; i++)
+		{
+			lpos[i][0] = ctr[0] + (lpos[i][0] - ctr[0]) * lim[i];
+			lpos[i][1] = ctr[1] + (lpos[i][1] - ctr[1]) * lim[i];
+			lpos[i][2] = ctr[2] + (lpos[i][2] - ctr[2]) * lim[i];
+		}
+	}
+
+	/* One gentle bevel-relaxation pass on upper rings so wave-worn stones read smooth & tactile */
+	for (i = 0u; i < vcount; i++)
+	{
+		rpos[i][0] = lpos[i][0];
+		rpos[i][1] = lpos[i][1];
+		rpos[i][2] = lpos[i][2];
+	}
+	for (i = 0u; i < (uint32_t)sides; i++)
+	{
+		uint32_t prev = (i + (uint32_t)sides - 1u) % (uint32_t)sides;
+		uint32_t next = (i + 1u) % (uint32_t)sides;
+		uint32_t i1 = (uint32_t)sides + i;
+		uint32_t i2 = (uint32_t)(sides * 2) + i;
+		int c;
+		for (c = 0; c < 3; c++)
+		{
+			float avg1 = 0.25f * (lpos[(uint32_t)sides + prev][c] + lpos[(uint32_t)sides + next][c] +
+				lpos[i][c] + lpos[i2][c]);
+			float avg2 = 0.25f * (lpos[(uint32_t)(sides * 2) + prev][c] + lpos[(uint32_t)(sides * 2) + next][c] +
+				lpos[i1][c] + lpos[ap][c]);
+			rpos[i1][c] = 0.72f * lpos[i1][c] + 0.28f * avg1;
+			rpos[i2][c] = 0.68f * lpos[i2][c] + 0.32f * avg2;
+		}
+	}
+
+	{
+		float max_z = fmaxf(h * 0.5f, 1.0e-4f);
+		for (i = 0u; i < vcount; i++)
+		{
+			if (rpos[i][2] > max_z)
+				max_z = rpos[i][2];
+		}
+		for (i = 0u; i < vcount; i++)
+		{
+			vh[i] = (i < (uint32_t)sides) ? 0.0f : terrain_clampf(rpos[i][2] / max_z, 0.08f, 1.0f);
+			wpos[i][0] = origin[0] + tx[0] * rpos[i][0] + ty[0] * rpos[i][1] + up[0] * rpos[i][2];
+			wpos[i][1] = origin[1] + tx[1] * rpos[i][0] + ty[1] * rpos[i][1] + up[1] * rpos[i][2];
+			wpos[i][2] = origin[2] + tx[2] * rpos[i][0] + ty[2] * rpos[i][1] + up[2] * rpos[i][2];
+			vnorm[i][0] = vnorm[i][1] = vnorm[i][2] = 0.0f;
+		}
+	}
+
+	/* Strictly outward CCW side bands (0->1, 1->2) + dome cap fan (2->ap) */
+	t = 0u;
+	for (i = 0u; i < (uint32_t)sides; i++)
+	{
+		uint32_t j = (i + 1u) % (uint32_t)sides;
+		uint8_t r0a = (uint8_t)i, r0b = (uint8_t)j;
+		uint8_t r1a = (uint8_t)((uint32_t)sides + i), r1b = (uint8_t)((uint32_t)sides + j);
+		uint8_t r2a = (uint8_t)((uint32_t)(sides * 2) + i), r2b = (uint8_t)((uint32_t)(sides * 2) + j);
+		tris[t][0] = r0a; tris[t][1] = r0b; tris[t][2] = r1b; t++;
+		tris[t][0] = r0a; tris[t][1] = r1b; tris[t][2] = r1a; t++;
+		tris[t][0] = r1a; tris[t][1] = r1b; tris[t][2] = r2b; t++;
+		tris[t][0] = r1a; tris[t][1] = r2b; tris[t][2] = r2a; t++;
+		tris[t][0] = r2a; tris[t][1] = r2b; tris[t][2] = (uint8_t)ap; t++;
+	}
+
+	for (i = 0u; i < tcount; i++)
+	{
+		const float *p0 = wpos[tris[i][0]], *p1 = wpos[tris[i][1]], *p2 = wpos[tris[i][2]];
+		float e1x = p1[0] - p0[0], e1y = p1[1] - p0[1], e1z = p1[2] - p0[2];
+		float e2x = p2[0] - p0[0], e2y = p2[1] - p0[1], e2z = p2[2] - p0[2];
+		float fnx = e1y * e2z - e1z * e2y;
+		float fny = e1z * e2x - e1x * e2z;
+		float fnz = e1x * e2y - e1y * e2x;
+		int k;
+		for (k = 0; k < 3; k++)
+		{
+			uint8_t vi = tris[i][k];
+			vnorm[vi][0] += fnx; vnorm[vi][1] += fny; vnorm[vi][2] += fnz;
+		}
+	}
+
+	base_v = cb->v_count;
+	for (i = 0u; i < vcount; i++)
+	{
+		float nw[3] = { vnorm[i][0], vnorm[i][1], vnorm[i][2] };
+		float nlen = sqrtf(nw[0] * nw[0] + nw[1] * nw[1] + nw[2] * nw[2]);
+		float tw[3];
+		float vj = 0.88f + 0.22f * ((float)(terrain_hash_u32(seed + i * 1013u + 7u) & 0xFFFFu) * (1.0f / 65535.0f));
+		float shade_v = (0.80f + 0.24f * vh[i]) * vj;
+		float cr = terrain_clampf(tint[0] * shade_v, 0.015f, 0.45f);
+		float cg = terrain_clampf(tint[1] * shade_v, 0.015f, 0.45f);
+		float cb_c = terrain_clampf(tint[2] * shade_v, 0.015f, 0.45f);
+		struct xgpu_terrain_rt_vertex *a;
+
+		if (nlen > 1.0e-8f) { nw[0] /= nlen; nw[1] /= nlen; nw[2] /= nlen; }
+		else { nw[0] = up[0]; nw[1] = up[1]; nw[2] = up[2]; }
+		if (i < (uint32_t)sides)
+		{
+			nw[0] = nw[0] * 0.78f + up[0] * 0.22f;
+			nw[1] = nw[1] * 0.78f + up[1] * 0.22f;
+			nw[2] = nw[2] * 0.78f + up[2] * 0.22f;
+			nlen = sqrtf(nw[0] * nw[0] + nw[1] * nw[1] + nw[2] * nw[2]);
+			if (nlen > 1.0e-8f) { nw[0] /= nlen; nw[1] /= nlen; nw[2] /= nlen; }
+		}
+		terrain_ortho_tangent(nw, tx, tw);
+
+		cb->pos[(base_v + i) * 3u + 0u] = wpos[i][0];
+		cb->pos[(base_v + i) * 3u + 1u] = wpos[i][1];
+		cb->pos[(base_v + i) * 3u + 2u] = wpos[i][2];
+
+		a = &cb->attr[base_v + i];
+		a->uv[0] = vh[i];
+		a->uv[1] = (float)(seed & 0xFFu) * (1.0f / 255.0f);
+		a->normal = terrain_encode_oct16(nw[0], nw[1], nw[2]);
+		a->tangent = terrain_encode_oct16(tw[0], tw[1], tw[2]);
+		a->lightmap_uv = terrain_pack_unorm2x16(cr, cg);
+		a->flags = terrain_pack_unorm2x16(cb_c, 0.0f);
+	}
+	cb->v_count += vcount;
+
+	for (i = 0u; i < tcount; i++)
+	{
+		uint32_t ti = cb->t_count++;
+		cb->idx[ti * 3u + 0u] = base_v + tris[i][0];
+		cb->idx[ti * 3u + 1u] = base_v + tris[i][1];
+		cb->idx[ti * 3u + 2u] = base_v + tris[i][2];
+		cb->mat[ti] = mat_id;
+	}
+	return 1;
+}
+
+/* Primitive 9c: Astra-inspired broken ribbed scalloped fan-shell (nacre/land.py:214-265).
+ * 11 angular columns x 4 radial rings = 44 verts / 60 tris with phase-aligned sinusoidal ribs,
+ * natural chipped outer lip, arched dome seated into the sand (hinge & outer rim z < 0 so nothing
+ * floats on slopes), warm ivory/coral-hinge vertex coloration, and smooth outward area-weighted normals. */
+static int clutter_emit_scallop_shell(struct clutter_builder *cb,
+	const float origin[3], const float surf_n[3],
+	float radius, float yaw, uint32_t seed)
+{
+	enum { SHELL_SEG = 11, SHELL_NR = 4, SHELL_V = 44, SHELL_T = 60 };
+	float tx[3], ty[3], up[3] = { surf_n[0], surf_n[1], surf_n[2] };
+	float cy = cosf(yaw), sy = sinf(yaw);
+	float lpos[SHELL_V][3], wpos[SHELL_V][3], vnorm[SHELL_V][3];
+	float vh[SHELL_V], vrib[SHELL_V], vf[SHELL_V];
+	uint8_t tris[SHELL_T][3];
+	float base_col[3];
+	float sweep, side, tilt, nick, nick_depth, rib_j, max_lz;
+	uint32_t base_v, i, j, t;
+
+	if (!clutter_builder_reserve(cb, (uint32_t)SHELL_V, (uint32_t)SHELL_T))
+		return 0;
+	{
+		float ref[3] = { cy, sy, 0.0f };
+		terrain_ortho_tangent(up, ref, tx);
+		ty[0] = up[1] * tx[2] - up[2] * tx[1];
+		ty[1] = up[2] * tx[0] - up[0] * tx[2];
+		ty[2] = up[0] * tx[1] - up[1] * tx[0];
+	}
+
+	{
+		uint32_t h0 = terrain_hash_u32(seed ^ 0x3731a55au);
+		uint32_t h1 = terrain_hash_u32(h0 ^ 0x9e3779b9u);
+		uint32_t h2 = terrain_hash_u32(h1 ^ 0x85ebca6bu);
+		float r_sw   = (float)(h0 & 0xFFFFu) * (1.0f / 65535.0f);
+		float r_tilt = (float)((h0 >> 16) & 0xFFFFu) * (1.0f / 65535.0f);
+		float r_nick = (float)(h1 & 0xFFFFu) * (1.0f / 65535.0f);
+		float r_chip = (float)((h1 >> 16) & 0xFFFFu) * (1.0f / 65535.0f);
+		float r_pal  = (float)(h2 & 0xFFFFu) * (1.0f / 65535.0f);
+		float r_val  = (float)((h2 >> 16) & 0xFFFFu) * (1.0f / 65535.0f);
+		float val_mul = 0.86f + 0.22f * r_val;
+
+		sweep = 1.08f + 0.64f * r_sw;
+		side = ((h0 & 1u) != 0u) ? 1.0f : -1.0f;
+		tilt = r_tilt - 0.44f;
+		nick = sweep * side * (0.13f + 0.24f * r_nick);
+		nick_depth = 0.16f + 0.22f * r_chip;
+		rib_j = (r_chip - 0.5f) * 0.26f;
+
+		/* Warm bleached-ivory / cream / coral-tinted coastal scallop shell palette */
+		if (r_pal < 0.38f)
+		{
+			base_col[0] = 0.87f * val_mul;
+			base_col[1] = 0.80f * val_mul;
+			base_col[2] = 0.70f * val_mul;
+		}
+		else if (r_pal < 0.74f)
+		{
+			base_col[0] = 0.83f * val_mul;
+			base_col[1] = 0.74f * val_mul;
+			base_col[2] = 0.62f * val_mul;
+		}
+		else
+		{
+			base_col[0] = 0.89f * val_mul;
+			base_col[1] = 0.76f * val_mul;
+			base_col[2] = 0.65f * val_mul;
+		}
+	}
+
+	max_lz = 1.0e-4f;
+	for (i = 0u; i < (uint32_t)SHELL_SEG; i++)
+	{
+		float u = (float)i / (float)(SHELL_SEG - 1);
+		float phi_raw = (u - 0.5f) * sweep;
+		float phi = phi_raw + 0.045f * sinf(4.1f * phi_raw) * side;
+		float ribphase = (float)i * (float)M_PI + rib_j;
+		float ridge = cosf(ribphase);
+		float r_edge = (float)(terrain_hash_u32(seed + i * 193u + 17u) & 0xFFFFu) * (1.0f / 65535.0f);
+		float d_nick = (phi - nick) / fmaxf(0.14f * sweep, 0.08f);
+		float corner = terrain_clampf(0.28f + 1.55f * side * phi / fmaxf(sweep, 0.20f), 0.0f, 1.0f);
+		float outer = 1.0f - 0.042f * r_edge + 0.055f * ridge
+			- expf(-(d_nick * d_nick)) * nick_depth
+			- 0.22f * corner * corner;
+		outer = terrain_clampf(outer, 0.42f, 1.08f);
+
+		for (j = 0u; j < (uint32_t)SHELL_NR; j++)
+		{
+			float f = (float)j / (float)(SHELL_NR - 1);
+			float r = 0.14f + (outer - 0.14f) * f;
+			float x1 = r * cosf(phi) - 0.56f;
+			float y1 = r * sinf(phi) + 0.068f * side * f * f;
+			float sin_f = sinf((float)M_PI * f);
+			float rib_wave = cosf(ribphase + 0.28f * f);
+			float edge_tuck = (j == 0u || j == (uint32_t)(SHELL_NR - 1)) ? -0.115f : 0.0f;
+			float side_tuck = (i == 0u || i == (uint32_t)(SHELL_SEG - 1)) ? -0.055f : 0.0f;
+			float z1 = -0.042f + 0.39f * sin_f - 0.26f * y1 * y1
+				+ 0.068f * rib_wave * (0.28f + 0.72f * f)
+				+ 0.11f * tilt * x1 + 0.055f * side * y1
+				+ edge_tuck + side_tuck;
+			float lz = radius * z1 - ((j == 0u || j == (uint32_t)(SHELL_NR - 1)) ? 0.0032f : 0.0f);
+			uint32_t idx = j * (uint32_t)SHELL_SEG + i;
+
+			lpos[idx][0] = radius * x1;
+			lpos[idx][1] = radius * y1;
+			lpos[idx][2] = lz;
+			vrib[idx] = 0.5f + 0.5f * rib_wave;
+			vf[idx] = f;
+			if (lz > max_lz)
+				max_lz = lz;
+		}
+	}
+
+	for (i = 0u; i < (uint32_t)SHELL_V; i++)
+	{
+		vh[i] = terrain_clampf((lpos[i][2] + 0.0018f) / (max_lz + 0.0018f), 0.0f, 1.0f);
+		wpos[i][0] = origin[0] + tx[0] * lpos[i][0] + ty[0] * lpos[i][1] + up[0] * lpos[i][2];
+		wpos[i][1] = origin[1] + tx[1] * lpos[i][0] + ty[1] * lpos[i][1] + up[1] * lpos[i][2];
+		wpos[i][2] = origin[2] + tx[2] * lpos[i][0] + ty[2] * lpos[i][1] + up[2] * lpos[i][2];
+		vnorm[i][0] = vnorm[i][1] = vnorm[i][2] = 0.0f;
+	}
+
+	/* Strictly CCW upward (+Z) fan grid triangles */
+	t = 0u;
+	for (j = 0u; j + 1u < (uint32_t)SHELL_NR; j++)
+	{
+		for (i = 0u; i + 1u < (uint32_t)SHELL_SEG; i++)
+		{
+			uint8_t a = (uint8_t)(j * (uint32_t)SHELL_SEG + i);
+			uint8_t b = (uint8_t)((j + 1u) * (uint32_t)SHELL_SEG + i);
+			uint8_t c = (uint8_t)(a + 1u);
+			uint8_t d = (uint8_t)(b + 1u);
+			tris[t][0] = a; tris[t][1] = b; tris[t][2] = c; t++;
+			tris[t][0] = c; tris[t][1] = b; tris[t][2] = d; t++;
+		}
+	}
+
+	for (i = 0u; i < (uint32_t)SHELL_T; i++)
+	{
+		const float *p0 = wpos[tris[i][0]], *p1 = wpos[tris[i][1]], *p2 = wpos[tris[i][2]];
+		float e1x = p1[0] - p0[0], e1y = p1[1] - p0[1], e1z = p1[2] - p0[2];
+		float e2x = p2[0] - p0[0], e2y = p2[1] - p0[1], e2z = p2[2] - p0[2];
+		float fnx = e1y * e2z - e1z * e2y;
+		float fny = e1z * e2x - e1x * e2z;
+		float fnz = e1x * e2y - e1y * e2x;
+		int k;
+		for (k = 0; k < 3; k++)
+		{
+			uint8_t vi = tris[i][k];
+			vnorm[vi][0] += fnx; vnorm[vi][1] += fny; vnorm[vi][2] += fnz;
+		}
+	}
+
+	base_v = cb->v_count;
+	for (i = 0u; i < (uint32_t)SHELL_V; i++)
+	{
+		float nw[3] = { vnorm[i][0], vnorm[i][1], vnorm[i][2] };
+		float nlen = sqrtf(nw[0] * nw[0] + nw[1] * nw[1] + nw[2] * nw[2]);
+		float tw[3];
+		float hinge_w = (1.0f - vf[i]) * (1.0f - vf[i]);
+		float rib_shade = 0.84f + 0.22f * vrib[i];
+		/* Subtle warm coral-peach / ochre umbo hinge blending into creamy bleached-ivory ribs */
+		float hr = 1.0f + 0.04f * hinge_w;
+		float hg = 1.0f - 0.16f * hinge_w;
+		float hb = 1.0f - 0.30f * hinge_w;
+		float cr = terrain_clampf(base_col[0] * hr * rib_shade, 0.04f, 0.96f);
+		float cg = terrain_clampf(base_col[1] * hg * rib_shade, 0.04f, 0.95f);
+		float cb_c = terrain_clampf(base_col[2] * hb * rib_shade, 0.03f, 0.92f);
+		struct xgpu_terrain_rt_vertex *a;
+
+		if (nlen > 1.0e-8f) { nw[0] /= nlen; nw[1] /= nlen; nw[2] /= nlen; }
+		else { nw[0] = up[0]; nw[1] = up[1]; nw[2] = up[2]; }
+		if (nw[0] * up[0] + nw[1] * up[1] + nw[2] * up[2] < 0.0f)
+		{
+			nw[0] = -nw[0]; nw[1] = -nw[1]; nw[2] = -nw[2];
+		}
+		terrain_ortho_tangent(nw, tx, tw);
+
+		cb->pos[(base_v + i) * 3u + 0u] = wpos[i][0];
+		cb->pos[(base_v + i) * 3u + 1u] = wpos[i][1];
+		cb->pos[(base_v + i) * 3u + 2u] = wpos[i][2];
+
+		a = &cb->attr[base_v + i];
+		a->uv[0] = vh[i];
+		a->uv[1] = vrib[i]; /* rib trough (0) -> crest (1) for nacre & valley tint in frag shader */
+		a->normal = terrain_encode_oct16(nw[0], nw[1], nw[2]);
+		a->tangent = terrain_encode_oct16(tw[0], tw[1], tw[2]);
+		a->lightmap_uv = terrain_pack_unorm2x16(cr, cg);
+		a->flags = terrain_pack_unorm2x16(cb_c, 0.33f);
+	}
+	cb->v_count += (uint32_t)SHELL_V;
+
+	for (i = 0u; i < (uint32_t)SHELL_T; i++)
+	{
+		uint32_t ti = cb->t_count++;
+		cb->idx[ti * 3u + 0u] = base_v + tris[i][0];
+		cb->idx[ti * 3u + 1u] = base_v + tris[i][1];
+		cb->idx[ti * 3u + 2u] = base_v + tris[i][2];
+		cb->mat[ti] = XGPU_TERRAIN_CLUTTER_MAT_SHELL;
+	}
+	return 1;
+}
+
+/* A beach's stones are a mixed lot, mostly paler than wet sand is dark: buff sandstone, grey
+ * granite, brown ironstone, a few of dark basalt and of pale quartz. Stones all of one dark
+ * colour read as specks on the sand. */
+static void clutter_coastal_stone_tint(uint32_t seed, float out[3])
+{
+	static const float palette[5][3] = {
+		{ 0.400f, 0.340f, 0.250f },  /* buff sandstone */
+		{ 0.300f, 0.295f, 0.280f },  /* grey granite */
+		{ 0.215f, 0.160f, 0.110f },  /* brown ironstone */
+		{ 0.092f, 0.096f, 0.106f },  /* dark basalt */
+		{ 0.560f, 0.540f, 0.500f },  /* pale quartz */
+	};
+	uint32_t h0 = terrain_hash_u32(seed ^ 0x6a09e667u);
+	float r_cls = (float)(h0 & 0xFFFFu) * (1.0f / 65535.0f);
+	float r_val = (float)((h0 >> 16) & 0xFFFFu) * (1.0f / 65535.0f);
+	float shade = 0.80f + 0.40f * r_val;
+	uint32_t cls = (r_cls < 0.32f) ? 0u : (r_cls < 0.58f) ? 1u : (r_cls < 0.78f) ? 2u : (r_cls < 0.91f) ? 3u : 4u;
+
+	out[0] = terrain_clampf(palette[cls][0] * shade, 0.05f, 0.66f);
+	out[1] = terrain_clampf(palette[cls][1] * shade, 0.05f, 0.64f);
+	out[2] = terrain_clampf(palette[cls][2] * shade, 0.05f, 0.60f);
+}
+
 /* Finalize a clutter_builder into a HitTable-ready local-space prototype mesh with face normals & bounds. */
 static int clutter_finalize_proto(struct clutter_builder *cb, struct xgpu_terrain_clutter_chunk_mesh *dst)
 {
@@ -3831,9 +4303,9 @@ struct terrain_biome_clutter_spec
 };
 
 static const struct terrain_biome_clutter_spec g_biome_clutter_specs[5] = {
-	/* 0: BIOME_BEACH (b30, deathisland): Wave 58 pure slender coastal dune grass carpet + cobbles & wrack */
+	/* 0: BIOME_BEACH (b30, deathisland): Wave 58 pure slender coastal dune grass carpet + Wave 63D Astra pebbles & scallop shells */
 	{
-		1u, 1u, 0.84f, 1.15f,
+		1u, 1u, 0.76f, 1.15f,
 		{
 			{ CLUTTER_ARCH_DUNE_GRASS,      0u, 15500u, 0.12f, 1.02f, 0.24f, 0.12f, 0x1a2b3c4du },
 			{ CLUTTER_ARCH_DUNE_GRASS,      1u, 15500u, 0.12f, 1.12f, 0.20f, 0.10f, 0x3b4c5d6eu },
@@ -3841,12 +4313,12 @@ static const struct terrain_biome_clutter_spec g_biome_clutter_specs[5] = {
 			{ CLUTTER_ARCH_MACRO_TUFT,      0u, 14536u, 0.48f, 1.00f, 0.20f, 0.12f, 0x7d8e9fa0u },
 			{ CLUTTER_ARCH_NONE,            0u,     0u, 0.00f, 0.00f, 0.00f, 0.00f, 0x00000000u },
 			{ CLUTTER_ARCH_NONE,            0u,     0u, 0.00f, 0.00f, 0.00f, 0.00f, 0x00000000u },
-			{ CLUTTER_ARCH_COASTAL_COBBLE,  0u,   625u, 0.36f, 1.00f, 0.00f, 0.00f, 0x243f6a88u },
-			{ CLUTTER_ARCH_COASTAL_COBBLE,  1u,   625u, 0.36f, 1.14f, 0.00f, 0.00f, 0x45607b99u },
+			{ CLUTTER_ARCH_COASTAL_COBBLE,  0u,   625u, 0.44f, 1.60f, 0.00f, 0.00f, 0x243f6a88u },
+			{ CLUTTER_ARCH_COASTAL_COBBLE,  1u,   625u, 0.46f, 1.90f, 0.00f, 0.00f, 0x45607b99u },
 			{ CLUTTER_ARCH_NONE,            0u,     0u, 0.00f, 0.00f, 0.00f, 0.00f, 0x00000000u },
 			{ CLUTTER_ARCH_NONE,            0u,     0u, 0.00f, 0.00f, 0.00f, 0.00f, 0x00000000u },
-			{ CLUTTER_ARCH_COASTAL_WRACK,   0u,   625u, 0.38f, 1.04f, 0.00f, 0.00f, 0xdeadbeefu },
-			{ CLUTTER_ARCH_COASTAL_WRACK,   1u,   625u, 0.38f, 1.12f, 0.00f, 0.00f, 0xcafebabeu },
+			{ CLUTTER_ARCH_COASTAL_WRACK,   0u,   625u, 0.42f, 1.50f, 0.00f, 0.00f, 0xdeadbeefu },
+			{ CLUTTER_ARCH_COASTAL_WRACK,   1u,   625u, 0.44f, 1.70f, 0.00f, 0.00f, 0xcafebabeu },
 		}
 	},
 	/* 1: BIOME_DESERT (bloodgulch, a50, ratrace): Wave 58 pure slender Halo CE canyon emerald meadow grass
@@ -4419,13 +4891,15 @@ static int clutter_build_proto_from_spec(uint32_t biome, const struct terrain_pr
 
 	case CLUTTER_ARCH_COASTAL_COBBLE:
 	{
-		/* Weathered tide-worn coastal cobbles & pebbles for shoreline / dune-toe / boulder aprons */
+		/* Wave 63D: Astra weathered boulder-apron & beach cobble/pebble/gravel cluster
+		 * (4 small cobbles + 5 medium pebbles + 7 fine gravel chips = 211 verts / 318 tris). */
 		const float R = spec->radius;
-		const uint32_t NUM_COBBLES = 5u;
-		const uint32_t NUM_PEBBLES = 9u;
+		const uint32_t NUM_COBBLES = 4u;
+		const uint32_t NUM_PEBBLES = 5u;
+		const uint32_t NUM_GRAVEL  = 7u;
 		const uint32_t seed0 = spec->seed_salt;
 
-		(void)clutter_builder_reserve(&cb, 220u, 220u);
+		(void)clutter_builder_reserve(&cb, 224u, 336u);
 		for (i = 0u; i < NUM_COBBLES; i++)
 		{
 			uint32_t hs = terrain_hash_u32(seed0 ^ (i * 0x85ebca6bu + 0x1122u));
@@ -4433,89 +4907,104 @@ static int clutter_build_proto_from_spec(uint32_t biome, const struct terrain_pr
 			float r1 = (float)((hs >> 16) & 0xFFFFu) * (1.0f / 65535.0f);
 			uint32_t hs2 = terrain_hash_u32(hs ^ 0xc2b2ae35u);
 			float r2 = (float)(hs2 & 0xFFFFu) * (1.0f / 65535.0f);
-			float r = R * 0.76f * sqrtf(((float)i + 0.25f + 0.50f * r0) / (float)NUM_COBBLES);
-			float th = (float)i * 2.39996323f + r1 * 0.8f;
-			float origin[3] = { cosf(th) * r, sinf(th) * r, -0.0070f };
-			float rad = (0.032f + 0.044f * r0) * spec->height_scale;
-			float shade = 0.82f + 0.30f * r2;
-			float tint[3] = {
-				terrain_clampf(0.46f * shade, 0.24f, 0.84f),
-				terrain_clampf(0.43f * shade, 0.22f, 0.82f),
-				terrain_clampf(0.38f * shade, 0.20f, 0.78f)
-			};
-			(void)clutter_emit_weathered_stone(&cb, origin, up_z, rad, 0.70f + 0.28f * r1,
-				0.42f + 0.24f * r2, r2 * (2.0f * (float)M_PI), tint, 0.0f, hs, 6, XGPU_TERRAIN_CLUTTER_MAT_PEBBLE);
+			/* Gathered toward the cluster's middle, at any angle: an even spiral reads as sprinkled */
+			float r = R * 0.62f * ((float)i + 0.20f + 0.80f * r2) / (float)NUM_COBBLES;
+			float th = r1 * (2.0f * (float)M_PI) + (float)i * 1.7f;
+			float origin[3] = { cosf(th) * r, sinf(th) * r, 0.0f };
+			/* Mostly small cobbles, a few two or three times their size (ring 0 is under the sand) */
+			float rad = (0.0130f + 0.0340f * (r0 * r0 * r0)) * spec->height_scale;
+			float tint[3];
+			clutter_coastal_stone_tint(hs2, tint);
+			(void)clutter_emit_coastal_pebble(&cb, origin, up_z, rad, 0.60f + 0.36f * r1,
+				0.36f + 0.22f * r2, r2 * (2.0f * (float)M_PI), tint, hs, 7, XGPU_TERRAIN_CLUTTER_MAT_PEBBLE);
 		}
 		for (i = 0u; i < NUM_PEBBLES; i++)
 		{
 			uint32_t hs = terrain_hash_u32(seed0 ^ 0x55aa55aau ^ (i * 0x9e3779b1u));
 			float r0 = (float)(hs & 0xFFFFu) * (1.0f / 65535.0f);
 			float r1 = (float)((hs >> 16) & 0xFFFFu) * (1.0f / 65535.0f);
-			float r = R * 0.92f * sqrtf(((float)i + 0.20f + 0.60f * r0) / (float)NUM_PEBBLES);
-			float th = (float)i * 2.39996323f + r1 * 0.9f;
-			float origin[3] = { cosf(th) * r, sinf(th) * r, -0.0050f };
-			float rad = 0.016f + 0.020f * r0;
-			float shade = 0.88f + 0.24f * r1;
-			float tint[3] = { 0.50f * shade, 0.46f * shade, 0.40f * shade };
-			(void)clutter_emit_scree_medium(&cb, origin, up_z, rad, 0.68f + 0.30f * r0,
-				0.34f + 0.22f * r1, r1 * (2.0f * (float)M_PI), tint, 0.0f, hs, XGPU_TERRAIN_CLUTTER_MAT_PEBBLE);
+			uint32_t hs2 = terrain_hash_u32(hs ^ 0x27d4eb2du);
+			float r2 = (float)(hs2 & 0xFFFFu) * (1.0f / 65535.0f);
+			float r = R * 0.86f * powf(((float)i + 0.20f + 0.60f * r2) / (float)NUM_PEBBLES, 1.3f);
+			float th = r1 * (2.0f * (float)M_PI) + (float)i * 2.1f;
+			float origin[3] = { cosf(th) * r, sinf(th) * r, 0.0f };
+			float rad = (0.0070f + 0.0110f * (r0 * r0)) * spec->height_scale;
+			float tint[3];
+			clutter_coastal_stone_tint(hs2, tint);
+			(void)clutter_emit_coastal_pebble(&cb, origin, up_z, rad, 0.58f + 0.38f * r1,
+				0.38f + 0.24f * r2, r1 * (2.0f * (float)M_PI), tint, hs, 6, XGPU_TERRAIN_CLUTTER_MAT_PEBBLE);
+		}
+		for (i = 0u; i < NUM_GRAVEL; i++)
+		{
+			uint32_t hs = terrain_hash_u32(seed0 ^ 0x336699ccu ^ (i * 0x165667b1u));
+			float r0 = (float)(hs & 0xFFFFu) * (1.0f / 65535.0f);
+			float r1 = (float)((hs >> 16) & 0xFFFFu) * (1.0f / 65535.0f);
+			float r = R * 0.98f * sqrtf(((float)i + 0.15f + 0.70f * r0) / (float)NUM_GRAVEL);
+			float th = (float)i * 2.39996323f + r1 * 1.25f + 1.4f;
+			float origin[3] = { cosf(th) * r, sinf(th) * r, 0.0f };
+			/* 0.5..1.2 cm fine coastal gravel chips (0.0038..0.0066 wu radius) */
+			float rad = 0.0038f + 0.0028f * r0;
+			float tint[3];
+			clutter_coastal_stone_tint(hs, tint);
+			(void)clutter_emit_gravel_chip(&cb, origin, up_z, rad, 0.62f + 0.34f * r1,
+				0.48f + 0.22f * r0, r1 * (2.0f * (float)M_PI), tint, 0.0f, hs, XGPU_TERRAIN_CLUTTER_MAT_PEBBLE);
 		}
 		break;
 	}
 
 	case CLUTTER_ARCH_COASTAL_WRACK:
 	{
-		/* Sun-bleached shells + weathered driftwood pieces + tide-line coastal cobbles */
+		/* Wave 63D: Astra broken ribbed scalloped fan-shells + dark weathered coastal pebbles + gravel
+		 * (2..3 ribbed scallop shells + 3 rounded pebbles + 6 gravel chips = 169..213 verts / 234..294 tris).
+		 * ZERO rectangular driftwood planks/sticks! */
 		const float R = spec->radius;
-		const uint32_t NUM_SHELLS = 5u;
-		const uint32_t NUM_DRIFTWOOD = 4u;
-		const uint32_t NUM_PEBBLES = 7u;
+		const uint32_t NUM_SHELLS  = (spec->variant == 0u) ? 2u : 3u;
+		const uint32_t NUM_PEBBLES = 3u;
+		const uint32_t NUM_GRAVEL  = 6u;
 		const uint32_t seed0 = spec->seed_salt;
 
-		(void)clutter_builder_reserve(&cb, 220u, 220u);
+		(void)clutter_builder_reserve(&cb, 224u, 304u);
 		for (i = 0u; i < NUM_SHELLS; i++)
 		{
 			uint32_t hs = terrain_hash_u32(seed0 ^ (i * 0x85ebca6bu + 0x1234u));
 			float r0 = (float)(hs & 0xFFFFu) * (1.0f / 65535.0f);
 			float r1 = (float)((hs >> 16) & 0xFFFFu) * (1.0f / 65535.0f);
-			float r = R * 0.80f * sqrtf(((float)i + 0.30f + 0.40f * r0) / (float)NUM_SHELLS);
-			float th = (float)i * 2.39996323f + r1 * 0.7f;
-			float origin[3] = { cosf(th) * r, sinf(th) * r, -0.0040f };
-			float rad = (0.022f + 0.024f * r0) * spec->height_scale;
-			float tint[3] = { 0.82f + 0.12f * r1, 0.76f + 0.12f * r1, 0.67f + 0.12f * r1 };
-			(void)clutter_emit_weathered_stone(&cb, origin, up_z, rad, 0.76f + 0.24f * r0,
-				0.24f + 0.14f * r1, r1 * (2.0f * (float)M_PI), tint, 0.33f, hs, 5, XGPU_TERRAIN_CLUTTER_MAT_SHELL);
-		}
-		for (i = 0u; i < NUM_DRIFTWOOD; i++)
-		{
-			uint32_t hs = terrain_hash_u32(seed0 ^ 0x336699ccu ^ (i * 0x27d4eb2du));
-			float r0 = (float)(hs & 0xFFFFu) * (1.0f / 65535.0f);
-			float r1 = (float)((hs >> 16) & 0xFFFFu) * (1.0f / 65535.0f);
-			float r = R * 0.82f * sqrtf(((float)i + 0.25f + 0.50f * r0) / (float)NUM_DRIFTWOOD);
-			float th = (float)i * 2.39996323f + r1 * 0.8f;
-			float origin[3] = { cosf(th) * r, sinf(th) * r, -0.0050f };
-			float len = (0.125f + 0.145f * r0) * spec->height_scale;
-			float wid = 0.030f + 0.024f * r1;
-			float h = 0.026f + 0.022f * r0;
-			float shade = 0.86f + 0.24f * r1;
-			/* Sun-bleached silver-tan coastal driftwood */
-			float tint[3] = { 0.44f * shade, 0.39f * shade, 0.32f * shade };
-			(void)clutter_emit_wood_chip(&cb, origin, up_z, len, wid, h, r1 * (2.0f * (float)M_PI),
-				tint, hs, XGPU_TERRAIN_CLUTTER_MAT_SCREE);
+			float r = R * 0.78f * sqrtf(((float)i + 0.28f + 0.44f * r0) / (float)NUM_SHELLS);
+			float th = (float)i * 2.39996323f + r1 * 1.10f;
+			float origin[3] = { cosf(th) * r, sinf(th) * r, 0.0f };
+			/* Shells a player on foot can see: about the cobbles' size */
+			float rad = (0.0260f + 0.0200f * r0) * spec->height_scale;
+			(void)clutter_emit_scallop_shell(&cb, origin, up_z, rad, r1 * (2.0f * (float)M_PI), hs);
 		}
 		for (i = 0u; i < NUM_PEBBLES; i++)
 		{
 			uint32_t hs = terrain_hash_u32(seed0 ^ 0x55aa55aau ^ (i * 0x9e3779b1u));
 			float r0 = (float)(hs & 0xFFFFu) * (1.0f / 65535.0f);
 			float r1 = (float)((hs >> 16) & 0xFFFFu) * (1.0f / 65535.0f);
-			float r = R * 0.92f * sqrtf(((float)i + 0.25f + 0.50f * r0) / (float)NUM_PEBBLES);
-			float th = (float)i * 2.39996323f + r1 * 0.9f;
-			float origin[3] = { cosf(th) * r, sinf(th) * r, -0.0045f };
-			float rad = 0.015f + 0.020f * r0;
-			float shade = 0.90f + 0.22f * r1;
-			float tint[3] = { 0.54f * shade, 0.50f * shade, 0.43f * shade };
-			(void)clutter_emit_scree_medium(&cb, origin, up_z, rad, 0.66f + 0.32f * r0,
-				0.34f + 0.22f * r1, r1 * (2.0f * (float)M_PI), tint, 0.0f, hs, XGPU_TERRAIN_CLUTTER_MAT_PEBBLE);
+			uint32_t hs2 = terrain_hash_u32(hs ^ 0x27d4eb2du);
+			float r2 = (float)(hs2 & 0xFFFFu) * (1.0f / 65535.0f);
+			float r = R * 0.88f * sqrtf(((float)i + 0.22f + 0.56f * r0) / (float)NUM_PEBBLES);
+			float th = (float)i * 2.39996323f + r1 * 1.05f + 0.9f;
+			float origin[3] = { cosf(th) * r, sinf(th) * r, 0.0f };
+			float rad = (0.0075f + 0.0150f * (r0 * r0)) * spec->height_scale;
+			float tint[3];
+			clutter_coastal_stone_tint(hs2, tint);
+			(void)clutter_emit_coastal_pebble(&cb, origin, up_z, rad, 0.60f + 0.36f * r1,
+				0.46f + 0.22f * r2, r2 * (2.0f * (float)M_PI), tint, hs, 6, XGPU_TERRAIN_CLUTTER_MAT_PEBBLE);
+		}
+		for (i = 0u; i < NUM_GRAVEL; i++)
+		{
+			uint32_t hs = terrain_hash_u32(seed0 ^ 0x778899aau ^ (i * 0x27d4eb2du));
+			float r0 = (float)(hs & 0xFFFFu) * (1.0f / 65535.0f);
+			float r1 = (float)((hs >> 16) & 0xFFFFu) * (1.0f / 65535.0f);
+			float r = R * 0.96f * sqrtf(((float)i + 0.18f + 0.64f * r0) / (float)NUM_GRAVEL);
+			float th = (float)i * 2.39996323f + r1 * 1.20f + 1.8f;
+			float origin[3] = { cosf(th) * r, sinf(th) * r, 0.0f };
+			float rad = 0.0038f + 0.0028f * r0;
+			float tint[3];
+			clutter_coastal_stone_tint(hs, tint);
+			(void)clutter_emit_gravel_chip(&cb, origin, up_z, rad, 0.62f + 0.34f * r1,
+				0.48f + 0.20f * r0, r1 * (2.0f * (float)M_PI), tint, 0.0f, hs, XGPU_TERRAIN_CLUTTER_MAT_PEBBLE);
 		}
 		break;
 	}
@@ -6174,7 +6663,7 @@ static uint32_t terrain_compute_stone_tint(const float soil_lin[3], uint32_t bio
 {
 	float mr, mg, mb, dust_a;
 
-	if (biome == XGPU_SCENERY_ROCK_DESERT || biome == XGPU_SCENERY_ROCK_BEACH)
+	if (biome == XGPU_SCENERY_ROCK_DESERT)
 	{
 		/* Strictly sunlit >= 0.85 so desert sandstone cobbles stay pale & dusty, NEVER dark spots */
 		float luma_j = 0.92f + 0.22f * r_luma;
@@ -6185,6 +6674,15 @@ static uint32_t terrain_compute_stone_tint(const float soil_lin[3], uint32_t bio
 		mg = terrain_clampf(sg * luma_j, 0.85f, 1.28f);
 		mb = terrain_clampf(sb * luma_j, 0.85f, 1.26f);
 		dust_a = 0.22f + 0.28f * wash;
+	}
+	else if (biome == XGPU_SCENERY_ROCK_BEACH)
+	{
+		/* Restrained per-instance coastal mineral variation so dark basalt & cream shells stay true */
+		float luma_j = 0.88f + 0.24f * r_luma;
+		mr = terrain_clampf(luma_j * 1.01f, 0.84f, 1.15f);
+		mg = terrain_clampf(luma_j * 1.00f, 0.84f, 1.14f);
+		mb = terrain_clampf(luma_j * 0.99f, 0.82f, 1.12f);
+		dust_a = 0.18f + 0.22f * wash;
 	}
 	else if (biome == XGPU_SCENERY_ROCK_FOREST)
 	{
@@ -6546,53 +7044,56 @@ static int terrain_emit_stone_cell(const struct terrain_grid_state *gs,
 	}
 	else if (biome == XGPU_SCENERY_ROCK_BEACH)
 	{
+		/* Wave 63D: Organic Astra coastal pebble & scalloped shell scatter across boulder aprons,
+		 * wet/damp waterline, and open dry beach sand (tapering off on high inland cliff roads). */
+		float dz = gs->has_water_z ? (pz - gs->water_z) : pz;
 		float shore_band = 0.0f;
-		float berm_band = 0.0f;
-		float wetness = 0.0f;
+		float beach_keep = 1.0f;
+		float water_prox;
+
 		if (gs->has_water_z)
 		{
-			float dz = pz - gs->water_z;
-			if (dz < -0.02f)
+			if (dz < -0.015f)
 				return 0;
-			shore_band = terrain_smoothstep(-0.02f, 0.12f, dz) * (1.0f - terrain_smoothstep(0.55f, 1.55f, dz));
-			berm_band = terrain_smoothstep(0.45f, 1.20f, dz) * (1.0f - terrain_smoothstep(2.40f, 4.20f, dz));
-			wetness = 1.0f - terrain_smoothstep(0.04f, 0.52f, dz);
+			shore_band = terrain_smoothstep(-0.015f, 0.05f, dz) * (1.0f - terrain_smoothstep(0.28f, 0.85f, dz));
+			beach_keep = 1.0f - terrain_smoothstep(2.60f, 5.20f, dz);
 		}
 		else
 		{
-			shore_band = terrain_smoothstep(0.45f, 0.82f, patch_n) * 0.72f;
-			berm_band = terrain_smoothstep(0.32f, 0.76f, macro_clump) * 0.40f;
-			wetness = shore_band * 0.55f;
+			shore_band = terrain_smoothstep(0.45f, 0.82f, patch_n) * 0.65f;
 		}
-		if (rock_talus > 0.16f)
+		/* Encode exact normalized height above water_z in [0..0.45 wu] cleanly into ctx_w */
+		water_prox = terrain_clampf(1.0f - dz * (1.0f / 0.45f), 0.0f, 1.0f);
+		ctx_w = water_prox;
+
+		if (rock_talus > 0.14f)
 		{
-			float cob_p = terrain_clampf(rock_talus * (0.48f + 0.45f * macro_clump), 0.0f, 0.84f);
+			/* Denser dark coastal cobble/gravel apron around TRELLIS.2 boulder footholds */
+			float cob_p = terrain_clampf(0.34f + rock_talus * (0.56f + 0.34f * macro_clump), 0.0f, 0.95f);
 			if (roll >= cob_p)
 				return 0;
-			proto_id = ((cell_h & 3u) == 0u) ? (10u + (cell_h & 1u)) : (6u + (cell_h & 1u));
-			scale = (is_hero_coarse || is_med_coarse) ? (0.94f + 0.40f * r_sz) : (0.76f + 0.36f * r_sz);
-			ctx_w = fmaxf(wetness, rock_near * 0.35f);
+			proto_id = ((cell_h & 3u) == 0u) ? (10u + ((cell_h >> 2u) & 1u)) : (6u + ((cell_h >> 2u) & 1u));
+			scale = (is_hero_coarse || is_med_coarse) ? (0.94f + 0.34f * r_sz) : (0.78f + 0.34f * r_sz);
 		}
-		else if (shore_band > 0.08f)
+		else if (shore_band > 0.06f)
 		{
-			float wrack_p = shore_band * (0.24f + 0.40f * terrain_smoothstep(0.30f, 0.80f, macro_clump));
+			/* Wet surf & capillary damp waterline: ribbed scallop shells + glossy dark pebbles */
+			float wrack_p = shore_band * (0.24f + 0.56f * terrain_smoothstep(0.30f, 0.75f, macro_clump));
 			if (roll >= wrack_p)
 				return 0;
-			proto_id = ((cell_h & 3u) == 0u && wetness > 0.35f) ? (6u + (cell_h & 1u)) : (10u + (cell_h & 1u));
-			scale = (is_hero_coarse || is_med_coarse) ? (0.92f + 0.38f * r_sz) : (0.74f + 0.34f * r_sz);
-			ctx_w = wetness;
+			proto_id = ((cell_h & 7u) < 5u) ? (10u + ((cell_h >> 3u) & 1u)) : (6u + ((cell_h >> 3u) & 1u));
+			scale = (is_hero_coarse || is_med_coarse) ? (0.90f + 0.34f * r_sz) : (0.76f + 0.32f * r_sz);
 		}
-		else if (berm_band > 0.08f)
+		else if (beach_keep > 0.04f)
 		{
-			float coast_keep = gs->has_water_z
-				? (0.25f + 0.75f * fmaxf(slope_w, 1.0f - terrain_smoothstep(0.80f, 2.40f, pz - gs->water_z)))
-				: (0.35f + 0.65f * slope_w);
-			float berm_p = berm_band * terrain_smoothstep(0.36f, 0.82f, macro_clump) * 0.34f * coast_keep;
-			if (roll >= berm_p)
+			/* Open dry beach sand: tasteful understated scatter of dark pebbles & sparse shells */
+			float rhythm = 0.55f * macro_clump + 0.45f * wash_n;
+			/* Drifts of stones with bare sand between them, not an even sprinkle */
+			float open_p = beach_keep * (0.04f + 0.70f * terrain_smoothstep(0.46f, 0.74f, rhythm));
+			if (roll >= open_p)
 				return 0;
-			proto_id = ((cell_h & 1u) == 0u) ? (6u + ((cell_h >> 1u) & 1u)) : (10u + ((cell_h >> 1u) & 1u));
-			scale = (is_hero_coarse || is_med_coarse) ? (0.90f + 0.36f * r_sz) : (0.72f + 0.32f * r_sz);
-			ctx_w = wetness * 0.30f;
+			proto_id = ((cell_h & 7u) < 3u) ? (10u + ((cell_h >> 3u) & 1u)) : (6u + ((cell_h >> 3u) & 1u));
+			scale = (is_hero_coarse || is_med_coarse) ? (0.88f + 0.32f * r_sz) : (0.74f + 0.32f * r_sz);
 		}
 		else
 		{

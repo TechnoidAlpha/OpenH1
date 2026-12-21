@@ -437,23 +437,95 @@ void main()
             f90 = vec3(0.34);
         }
     }
-    else if (biome == BIOME_BEACH && is_shell)
+    else if (biome == BIOME_BEACH)
     {
-        // Sun-bleached scalloped coastal shell chip with pearlescent sheen + sand-rooted collar
-        float sheen = 0.90 + 0.16 * h;
-        vec3 col = albedo * sheen;
-        float root_ground = 1.0 - smoothstep(0.0, 0.24, h);
-        if (has_soil)
-            col = mix(col, soil_lin * 0.96, root_ground * 0.45);
-        float root_ao = mix(0.74, 1.0, smoothstep(0.0, 0.26, h));
-        albedo = clamp(col * root_ao, vec3(0.04), vec3(0.94));
-        roughness = mix(0.54, 0.40, h);
-        f0 = vec3(0.048);
-        f90 = vec3(0.72);
+        // Wave 63D: Astra dry-vs-wet waterline nacre shells & dark coastal mineral pebbles (zero extra taps!)
+        const mat2 BEACH_SPIN = mat2(0.8, 0.6, -0.6, 0.8);
+        float dist_aa = 1.0 - smoothstep(3.5, 11.5, depth);
+        // Reconstruct live height above beach waterline from ctx_w (0..0.45 wu) or v_world_pos.z fallback
+        float dz = has_soil ? ((1.0 - clamp(ctx_w, 0.0, 1.0)) * 0.45) : max(v_world_pos.z, 0.0);
+        float wet = 0.0;
+        float film = 0.0;
+        if (dz < 0.32)
+        {
+            vec2 tp = v_world_pos.xy;
+            float eddy = clutter_noise3(vec3((BEACH_SPIN * tp) * vec2(9.1, 3.8), 1.73));
+            float tide = dz
+                + 0.013 * clutter_noise3(vec3(tp * 1.37, 0.437))
+                + 0.004 * clutter_noise3(vec3((BEACH_SPIN * tp) * 5.7, 1.13))
+                + 0.004 * eddy;
+            wet  = 1.0 - smoothstep(0.055, 0.215, tide);
+            film = 1.0 - smoothstep(0.032, 0.118, tide + 0.004 * clutter_noise3(vec3(tp * 3.8, 2.71)) + 0.002 * eddy);
+        }
+
+        if (is_shell)
+        {
+            // Broken ribbed scalloped shell: warm coral-tan rib valleys, bleached-ivory crests,
+            // subtle pearlescent nacre Fresnel sheen (dry) -> glossy thin-film wet surf reflection (wet).
+            float rib_crest = clamp(v_uv.y, 0.0, 1.0);
+            float stria = clutter_noise3(v_world_pos * 240.0) * dist_aa;
+            float nv_s = clamp(dot(n, V), 0.0, 1.0);
+            float nacre_fres = pow(1.0 - nv_s, 3.0);
+
+            vec3 valley_tint = vec3(0.85, 0.77, 0.69);
+            vec3 crest_tint  = vec3(1.06, 1.04, 1.00);
+            vec3 col = albedo * mix(valley_tint, crest_tint, rib_crest) * (0.96 + 0.07 * stria);
+            col *= mix(vec3(1.0), vec3(0.76, 0.78, 0.80), wet * 0.78);
+
+            float root_ground = 1.0 - smoothstep(0.0, 0.18, h);
+            if (has_soil)
+                col = mix(col, soil_lin * mix(0.92, 0.46, wet), root_ground * 0.42);
+            float root_ao = mix(0.74, 1.0, smoothstep(0.0, 0.22, h));
+            albedo = clamp(col * root_ao, vec3(0.04), vec3(0.95));
+
+            float dry_r = clamp(mix(0.46, 0.34, rib_crest * 0.65 + h * 0.35) + 0.03 * stria, 0.32, 0.50);
+            float wet_r = mix(0.16, 0.085, film) + 0.015 * stria;
+            roughness = clamp(mix(dry_r, wet_r, max(wet * 0.85, film)), 0.08, 0.52);
+
+            vec3 dry_f0 = vec3(0.056, 0.054, 0.052) + vec3(0.008, 0.004, 0.010) * nacre_fres;
+            f0 = mix(dry_f0, vec3(0.046, 0.048, 0.052), film);
+            f90 = mix(vec3(0.78, 0.76, 0.74), vec3(0.95, 0.96, 0.98), max(wet * 0.65, film));
+        }
+        else
+        {
+            // Weathered dark coastal basalt / iron-stone / granite pebbles & gravel:
+            // rock micro-grain normal perturbation, capillary wet darkening, glossy wet surf film.
+            float grain = clutter_noise3(v_world_pos * 195.0) * dist_aa;
+            float fleck = clutter_noise3(v_world_pos * 460.0 + vec3(7.3, -4.1, 2.9)) * dist_aa;
+            if (dist_aa > 0.01)
+            {
+                vec3 gp = v_world_pos * 195.0;
+                const float ge = 0.18;
+                vec3 g = vec3(
+                    clutter_noise3(gp + vec3(ge, 0.0, 0.0)) - grain,
+                    clutter_noise3(gp + vec3(0.0, ge, 0.0)) - grain,
+                    clutter_noise3(gp + vec3(0.0, 0.0, ge)) - grain);
+                g -= n * dot(g, n);
+                float bump_amp = mix(0.26, 0.08, max(wet, film)) * dist_aa;
+                n = normalize(n - g * bump_amp);
+                if (dot(n, face) < 0.15)
+                    n = normalize(mix(face, n, 0.5));
+            }
+
+            float root_ground = 1.0 - smoothstep(0.0, 0.24, h);
+            float root_ao = mix(0.68, 1.0, smoothstep(0.0, 0.28, h));
+            vec3 col = albedo * (0.93 + 0.14 * grain + 0.08 * fleck);
+            col *= mix(vec3(1.0), vec3(0.45, 0.49, 0.54), wet);
+            col *= mix(vec3(1.0), vec3(0.84, 0.87, 0.90), film * 0.45);
+            if (has_soil)
+                col = mix(col, soil_lin * mix(0.88, 0.44, wet), root_ground * 0.44);
+            albedo = clamp(col * root_ao, vec3(0.022), vec3(0.66));
+
+            float dry_r = clamp(0.70 + 0.09 * grain + 0.04 * fleck - 0.08 * h, 0.58, 0.82);
+            float wet_r = mix(0.20, 0.085, film) + 0.025 * grain;
+            roughness = clamp(mix(dry_r, wet_r, max(wet * 0.88, film)), 0.08, 0.84);
+            f0 = vec3(mix(0.034, mix(0.044, 0.052, film), max(wet, film)));
+            f90 = vec3(mix(0.42, mix(0.84, 0.96, film), max(wet, film)));
+        }
     }
-    else if ((biome == BIOME_BEACH || biome == BIOME_FOREST) && is_scree)
+    else if (biome == BIOME_FOREST && is_scree)
     {
-        // Weathered coastal driftwood (BEACH) or damp woodland bark/root chip (FOREST)
+        // Damp woodland bark/root chip (FOREST)
         float dist_aa = 1.0 - smoothstep(4.0, 12.0, depth);
         float grain = clutter_noise3(v_world_pos * vec3(120.0, 120.0, 320.0)) * dist_aa;
         float root_ground = 1.0 - smoothstep(0.0, 0.26, h);
@@ -462,7 +534,7 @@ void main()
         if (has_soil)
             col = mix(col, soil_lin * 0.92, root_ground * 0.52);
         albedo = clamp(col * root_ao, vec3(0.028), vec3(0.78));
-        roughness = clamp(0.86 + 0.05 * grain - 0.16 * (biome == BIOME_BEACH ? ctx_w : 0.0), 0.62, 0.94);
+        roughness = clamp(0.86 + 0.05 * grain, 0.62, 0.94);
         f0 = vec3(0.024);
         f90 = vec3(0.24);
     }
@@ -483,22 +555,6 @@ void main()
         roughness = clamp(mix(0.60 + 0.08 * broad, 0.91, up_moss), 0.50, 0.95);
         f0 = vec3(mix(0.036, 0.022, up_moss));
         f90 = vec3(mix(0.38, 0.22, up_moss));
-    }
-    else if (biome == BIOME_BEACH)
-    {
-        // Tide-worn coastal cobbles (mat 4080): physical shoreline wet-vs-dry roughness contrast
-        float dist_aa = 1.0 - smoothstep(4.0, 12.0, depth);
-        float grain = clutter_noise3(v_world_pos * 170.0) * dist_aa;
-        float wet = clamp(ctx_w, 0.0, 1.0);
-        float root_ground = 1.0 - smoothstep(0.0, 0.26, h);
-        float root_ao = mix(0.72, 1.0, smoothstep(0.0, 0.28, h));
-        vec3 col = albedo * (0.96 + 0.10 * grain) * mix(1.0, 0.68, wet);
-        if (has_soil)
-            col = mix(col, soil_lin * mix(0.98, 0.74, wet), root_ground * 0.52);
-        albedo = clamp(col * root_ao, vec3(0.035), vec3(0.88));
-        roughness = clamp(mix(0.76 + 0.06 * grain, 0.26 + 0.06 * grain, wet), 0.20, 0.86);
-        f0 = vec3(mix(0.032, 0.048, wet));
-        f90 = vec3(mix(0.36, 0.64, wet));
     }
     else
     {

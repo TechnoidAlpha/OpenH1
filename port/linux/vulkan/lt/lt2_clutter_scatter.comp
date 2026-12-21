@@ -559,7 +559,7 @@ uint compute_grass_tint(vec3 soil_lin, uint biome, uint proto_id, float straw_w,
 uint compute_stone_tint(vec3 soil_lin, uint biome, float wash, float r_luma)
 {
     float mr, mg, mb, dust_a;
-    if (biome == BIOME_DESERT || biome == BIOME_BEACH)
+    if (biome == BIOME_DESERT)
     {
         float luma_j = 0.92 + 0.22 * r_luma;
         float sr = clamp(0.55 + 0.45 * (soil_lin.r / 0.30), 0.88, 1.28);
@@ -569,6 +569,15 @@ uint compute_stone_tint(vec3 soil_lin, uint biome, float wash, float r_luma)
         mg = clamp(sg * luma_j, 0.85, 1.28);
         mb = clamp(sb * luma_j, 0.85, 1.26);
         dust_a = 0.22 + 0.28 * wash;
+    }
+    else if (biome == BIOME_BEACH)
+    {
+        // Restrained per-instance coastal mineral variation so dark basalt & cream shells stay true
+        float luma_j = 0.88 + 0.24 * r_luma;
+        mr = clamp(luma_j * 1.01, 0.84, 1.15);
+        mg = clamp(luma_j * 1.00, 0.84, 1.14);
+        mb = clamp(luma_j * 0.99, 0.82, 1.12);
+        dust_a = 0.18 + 0.22 * wash;
     }
     else if (biome == BIOME_FOREST)
     {
@@ -1054,57 +1063,55 @@ void eval_stone_cell(int gx, int gy, bool is_outer)
     }
     else if (biome == BIOME_BEACH)
     {
-        // Weathered coastal cobbles, shells & sun-bleached driftwood along shoreline wrack,
-        // dry-sand dune-toe berms, and boulder aprons!
+        // Wave 63D: Organic Astra coastal pebble & scalloped shell scatter across boulder aprons,
+        // wet/damp waterline, and open dry beach sand (tapering off on high inland cliff roads).
         bool has_water_z = (ubo.proto_slice[0].z != 0u);
         float water_z = uintBitsToFloat(ubo.proto_slice[0].w);
+        float dz = has_water_z ? (gt.z - water_z) : gt.z;
         float shore_band = 0.0;
-        float berm_band = 0.0;
-        float wetness = 0.0;
+        float beach_keep = 1.0;
         if (has_water_z)
         {
-            float dz = gt.z - water_z;
-            if (dz < -0.02)
+            if (dz < -0.015)
                 return;
-            shore_band = smoothstep(-0.02, 0.12, dz) * (1.0 - smoothstep(0.55, 1.55, dz));
-            berm_band = smoothstep(0.45, 1.20, dz) * (1.0 - smoothstep(2.40, 4.20, dz));
-            wetness = 1.0 - smoothstep(0.04, 0.52, dz);
+            shore_band = smoothstep(-0.015, 0.05, dz) * (1.0 - smoothstep(0.28, 0.85, dz));
+            beach_keep = 1.0 - smoothstep(2.60, 5.20, dz);
         }
         else
         {
-            shore_band = smoothstep(0.45, 0.82, patch_n) * 0.72;
-            berm_band = smoothstep(0.32, 0.76, macro_clump) * 0.40;
-            wetness = shore_band * 0.55;
+            shore_band = smoothstep(0.45, 0.82, patch_n) * 0.65;
         }
-        if (rock_talus > 0.16)
+        // Encode exact normalized height above water_z in [0..0.45 wu] cleanly into ctx_w
+        ctx_w = clamp(1.0 - dz * (1.0 / 0.45), 0.0, 1.0);
+
+        if (rock_talus > 0.14)
         {
-            float cob_p = clamp(rock_talus * (0.48 + 0.45 * macro_clump), 0.0, 0.84);
+            // Denser dark coastal cobble/gravel apron around TRELLIS.2 boulder footholds
+            float cob_p = clamp(0.34 + rock_talus * (0.56 + 0.34 * macro_clump), 0.0, 0.95);
             if (roll >= cob_p)
                 return;
-            proto_id = ((cell_h & 3u) == 0u) ? (10u + (cell_h & 1u)) : (6u + (cell_h & 1u));
-            scale = is_coarse ? (0.94 + 0.40 * r_sz) : (0.76 + 0.36 * r_sz);
-            ctx_w = max(wetness, rock_near * 0.35);
+            proto_id = ((cell_h & 3u) == 0u) ? (10u + ((cell_h >> 2u) & 1u)) : (6u + ((cell_h >> 2u) & 1u));
+            scale = is_coarse ? (0.94 + 0.34 * r_sz) : (0.78 + 0.34 * r_sz);
         }
-        else if (shore_band > 0.08)
+        else if (shore_band > 0.06)
         {
-            float wrack_p = shore_band * (0.24 + 0.40 * smoothstep(0.30, 0.80, macro_clump));
+            // Wet surf & capillary damp waterline: ribbed scallop shells + glossy dark pebbles
+            float wrack_p = shore_band * (0.24 + 0.56 * smoothstep(0.30, 0.75, macro_clump));
             if (roll >= wrack_p)
                 return;
-            proto_id = ((cell_h & 3u) == 0u && wetness > 0.35) ? (6u + (cell_h & 1u)) : (10u + (cell_h & 1u));
-            scale = is_coarse ? (0.92 + 0.38 * r_sz) : (0.74 + 0.34 * r_sz);
-            ctx_w = wetness;
+            proto_id = ((cell_h & 7u) < 5u) ? (10u + ((cell_h >> 3u) & 1u)) : (6u + ((cell_h >> 3u) & 1u));
+            scale = is_coarse ? (0.90 + 0.34 * r_sz) : (0.76 + 0.32 * r_sz);
         }
-        else if (berm_band > 0.08)
+        else if (beach_keep > 0.04)
         {
-            float coast_keep = has_water_z
-                ? mix(0.25, 1.0, max(slope_w, 1.0 - smoothstep(0.80, 2.40, gt.z - water_z)))
-                : mix(0.35, 1.0, slope_w);
-            float berm_p = berm_band * smoothstep(0.36, 0.82, macro_clump) * 0.34 * coast_keep;
-            if (roll >= berm_p)
+            // Open dry beach sand: tasteful understated scatter of dark pebbles & sparse shells
+            float rhythm = 0.55 * macro_clump + 0.45 * wash_n;
+            // Drifts of stones with bare sand between them, not an even sprinkle
+            float open_p = beach_keep * (0.04 + 0.70 * smoothstep(0.46, 0.74, rhythm));
+            if (roll >= open_p)
                 return;
-            proto_id = ((cell_h & 1u) == 0u) ? (6u + ((cell_h >> 1u) & 1u)) : (10u + ((cell_h >> 1u) & 1u));
-            scale = is_coarse ? (0.90 + 0.36 * r_sz) : (0.72 + 0.32 * r_sz);
-            ctx_w = wetness * 0.30;
+            proto_id = ((cell_h & 7u) < 3u) ? (10u + ((cell_h >> 3u) & 1u)) : (6u + ((cell_h >> 3u) & 1u));
+            scale = is_coarse ? (0.88 + 0.32 * r_sz) : (0.74 + 0.32 * r_sz);
         }
         else
         {
