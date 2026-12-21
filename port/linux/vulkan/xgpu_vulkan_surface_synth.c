@@ -1843,7 +1843,7 @@ static void surface_synth_bake_terrain_frame(void)
 		return;
 	if (!xgpu_vulkan_rt_ready() || xgpu_vulkan_lt_mode() == XGPU_VULKAN_LT_OFF)
 		return;
-	gen = xgpu_vulkan_lt2_materials_scenery_gen();
+	gen = xgpu_vulkan_lt2_materials_class_gen();
 	if (gen == 0u)
 		return;
 
@@ -2102,7 +2102,7 @@ static void surface_synth_bake_arch_frame(void)
 		return;
 	if (!xgpu_vulkan_rt_ready() || xgpu_vulkan_lt_mode() == XGPU_VULKAN_LT_OFF)
 		return;
-	gen = xgpu_vulkan_lt2_materials_scenery_gen();
+	gen = xgpu_vulkan_lt2_materials_class_gen();
 	if (gen == 0u)
 		return;
 
@@ -2702,7 +2702,7 @@ static void surface_synth_publish_beach_scan_frame(void)
 
 	if (!dir || !dir[0] || !xgpu_vulkan_rt_ready() || xgpu_vulkan_lt_mode() == XGPU_VULKAN_LT_OFF)
 		return;
-	gen = xgpu_vulkan_lt2_materials_scenery_gen();
+	gen = xgpu_vulkan_lt2_materials_class_gen();
 	if (gen == 0u)
 		return;
 	if (synth.beach_published && synth.beach_scenery_gen == gen)
@@ -2804,7 +2804,7 @@ static void surface_synth_publish_trellis_rocks_frame(void)
 
 	if (!dir || !xgpu_vulkan_rt_ready() || xgpu_vulkan_lt_mode() == XGPU_VULKAN_LT_OFF)
 		return;
-	gen = xgpu_vulkan_lt2_materials_scenery_gen();
+	gen = xgpu_vulkan_lt2_materials_class_gen();
 	if (gen == 0u)
 		return;
 	if (synth.trellis_published && synth.trellis_scenery_gen == gen)

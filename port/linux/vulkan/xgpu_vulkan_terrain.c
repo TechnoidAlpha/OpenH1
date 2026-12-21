@@ -8453,6 +8453,18 @@ void xgpu_vulkan_terrain_capture_bsp(uint32_t bsp_id, uint32_t orig_corners_at, 
 	g_terrain.inst_base_word = 0u;
 }
 
+int xgpu_vulkan_terrain_shader_shapes(const char *name)
+{
+	char folded[256];
+
+	if (!name || !name[0])
+		return 0;
+	if (xgpu_vulkan_scenery_is_ground_shader(name))
+		return 1;
+	terrain_fold_shader(name, folded, sizeof(folded));
+	return strstr(folded, "water") != NULL || strstr(folded, "ocean") != NULL;
+}
+
 int xgpu_vulkan_terrain_needs_build(uint32_t bsp_id, uint32_t rock_count, uint32_t mat_gen)
 {
 	if (!xgpu_vulkan_terrain_enabled())

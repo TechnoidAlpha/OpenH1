@@ -621,7 +621,7 @@ static void rt_scene_records(const struct rt_scene *scene)
 			rt.meshes[bsp_mesh]->count : 0u;
 
 		xgpu_vulkan_scenery_scene_begin(rt.hit_words, rt.hit_used, RT_HIT_MESH,
-			bsp_mesh, bsp_tris, xgpu_vulkan_lt2_materials_scenery_gen());
+			bsp_mesh, bsp_tris, xgpu_vulkan_lt2_materials_class_gen());
 	}
 	for (index = 0; index < rt.given_count && index < XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM; index++)
 	{

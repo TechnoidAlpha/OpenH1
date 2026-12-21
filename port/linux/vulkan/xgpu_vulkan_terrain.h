@@ -292,6 +292,9 @@ void xgpu_vulkan_terrain_capture_bsp(uint32_t bsp_id, uint32_t orig_corners_at, 
 
 /* Returns 1 if BSP subdivision/displacement should run now for (bsp_id, rock_count, mat_gen). */
 int xgpu_vulkan_terrain_needs_build(uint32_t bsp_id, uint32_t rock_count, uint32_t mat_gen);
+/* Whether a shader's name is one the terrain is built from: its ground, or
+   the water whose level it finds (xgpu_vulkan_terrain_build). */
+int xgpu_vulkan_terrain_shader_shapes(const char *name);
 
 /* Build displaced BSP and ground spatial index from cached pristine BSP and grounded rocks. */
 int xgpu_vulkan_terrain_build(uint32_t bsp_id, uint32_t mat_gen,

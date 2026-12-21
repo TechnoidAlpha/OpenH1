@@ -809,5 +809,9 @@ int xgpu_vulkan_lt2_ser_glass_dispatch(struct xgpu_vulkan_lt2_frame *frame,
 uint32_t xgpu_vulkan_lt2_material_scenery(uint32_t material, uint32_t *out_profile);
 /* Monotonic generation counter incremented whenever scenery material classifications refresh. */
 uint32_t xgpu_vulkan_lt2_materials_scenery_gen(void);
+/* Its count of only the classifications' changes: what the geometry made from
+   the scenery (the terrain, the rocks' contacts, the clutter, the beach's
+   masks) follows, so that a material arriving in play rebuilds none of it. */
+uint32_t xgpu_vulkan_lt2_materials_class_gen(void);
 
 #endif
