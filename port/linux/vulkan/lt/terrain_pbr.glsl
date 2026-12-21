@@ -581,8 +581,8 @@ void terr_beach_dunes(vec2 p_m, float loose, float px_m, float dist_m,
     vec2 s_m = vec2(dot(p_m, SW_R0), dot(p_m, SW_R1));
 
     float px_mid_m = mix(px_m, dist_m * 0.0022, 0.45);
-    float sw_w    = 1.0 - smoothstep(0.14, 0.42, px_mid_m);
-    float sw_h2_w = 1.0 - smoothstep(0.08, 0.24, px_mid_m);
+    float sw_w    = 1.0 - smoothstep(0.22, 0.60, px_mid_m);
+    float sw_h2_w = 1.0 - smoothstep(0.11, 0.32, px_mid_m);
 
     vec2 sw_slope = vec2(0.0);
     float sw_val = 0.0;
@@ -604,8 +604,8 @@ void terr_beach_dunes(vec2 p_m, float loose, float px_m, float dist_m,
         float sw_wave  = sin(sw_phase) + (0.22 * sw_h2_w) * sin(sw_phase * 2.0 - 0.55);
         float dsw_dphi = cos(sw_phase) + (0.44 * sw_h2_w) * cos(sw_phase * 2.0 - 0.55);
 
-        float sw_amp_m = (0.011 + 0.006 * loose) * sw_env * sw_w;
-        vec2 grad_s = (sw_amp_m * dsw_dphi) * dphi_ds + sw_mound.yz * (0.014 * sw_w);
+        float sw_amp_m = (0.022 + 0.012 * loose) * sw_env * sw_w;
+        vec2 grad_s = (sw_amp_m * dsw_dphi) * dphi_ds + sw_mound.yz * (0.022 * sw_w);
         sw_slope = grad_s.x * SW_R0 + grad_s.y * SW_R1;
         sw_val = (0.72 * sw_wave * sw_env + 0.28 * sw_mound.x) * sw_w;
     }
@@ -638,15 +638,15 @@ void terr_beach_dunes(vec2 p_m, float loose, float px_m, float dist_m,
         float bm_wave  = sin(bm_phase) + (0.18 * bm_h2_w) * sin(bm_phase * 2.0 - 0.45);
         float dbm_dphi = cos(bm_phase) + (0.36 * bm_h2_w) * cos(bm_phase * 2.0 - 0.45);
 
-        float bm_amp_m = (0.042 + 0.014 * loose) * bm_env * bm_w;
-        vec2 grad_b = (bm_amp_m * dbm_dphi) * dbm_ds + bm_bank.yz * (0.020 * bm_w);
+        float bm_amp_m = (0.078 + 0.026 * loose) * bm_env * bm_w;
+        vec2 grad_b = (bm_amp_m * dbm_dphi) * dbm_ds + bm_bank.yz * (0.032 * bm_w);
         bm_slope = grad_b.x * BM_R0 + grad_b.y * BM_R1;
         bm_val = (0.68 * bm_wave * bm_env + 0.32 * bm_bank.x) * bm_w;
     }
 
     out_slope  = sw_slope + bm_slope;
     out_crest  = clamp(0.58 * sw_val + 0.42 * bm_val, -1.0, 1.0);
-    out_cavity = clamp(1.0 + 0.055 * sw_val + 0.045 * bm_val, 0.89, 1.10);
+    out_cavity = clamp(1.0 + 0.085 * sw_val + 0.070 * bm_val, 0.84, 1.16);
     out_tint   = clamp(0.50 * sw_val + 0.50 * bm_val, -1.0, 1.0);
 }
 
@@ -1402,12 +1402,14 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
               + 0.58 * terr_val2_lod(t_m0 * vec2(1.45, 2.75), terr_noise_lod(px_m * 2.75))
               + 0.34 * loose_hi);
             loose *= (1.0 - 0.75 * shore_wet);
-            float px_rip_m = mix(px_m, dist_m * 0.0018, 0.45);
+            float px_rip_m = mix(px_m, dist_m * 0.0018, 0.55);
 
-            const float POM_DEPTH_BEACH_M = 0.044;
-            float beach_pom_fade = terr_pom_fade(dist_m, px_rip_m, vz_abs)
-                                 * (1.0 - smoothstep(10.0, 18.0, dist_m))
-                                 * slope_fade * smoothstep(0.15, 0.35, sand_w)
+            // Keep wind-ripple POM and live horizon shadows active across standing mid-beach (5..26 m)
+            const float POM_DEPTH_BEACH_M = 0.052;
+            float beach_pom_fade = (1.0 - smoothstep(16.0, 26.0, dist_m))
+                                 * (1.0 - smoothstep(0.060, 0.145, px_rip_m))
+                                 * slope_fade * smoothstep(0.06, 0.22, vz_abs)
+                                 * smoothstep(0.15, 0.35, sand_w)
                                  * (1.0 - 0.68 * shore_wet);
 
             vec2 p_pom_m = p_m;
@@ -1437,16 +1439,16 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                 vec2 drift_w = terr_val2_pair_lod(p_m * 0.032 + vec2(3.7, -1.9), 1.0);
                 float drift_fbm = 0.65 * terr_val2_lod(p_m * 0.040 + 0.85 * drift_w, 1.0)
                                 + 0.35 * terr_val2_lod(t_m0 * 0.092 + 0.45 * drift_w, terr_noise_lod(px_m * 0.092));
-                // Ripples in fields with smooth sand between them, and their lines meandering over a
-                // few metres: one 4 m tile at full strength everywhere reads as a printed pattern.
-                float drift_patch = smoothstep(-0.02, 0.58, drift_fbm);
-                float rip_env = (0.05 + 0.95 * drift_patch) * mix(1.0, (inv_grain_m > 0.0) ? 0.55 : 0.22, shore_wet) * mix(1.0, 0.35, trail_compact);
+                // Vary ripple strength organically from calm sheltered patches (0.28) to wind-carved
+                // banks (1.15) without flattening half the beach into uniform wallpaper.
+                float drift_patch = smoothstep(-0.40, 0.46, drift_fbm);
+                float rip_env = mix(0.28, 1.15, drift_patch) * mix(1.0, (inv_grain_m > 0.0) ? 0.55 : 0.22, shore_wet) * mix(1.0, 0.35, trail_compact);
                 rip_env *= 1.0 - 0.85 * max(rock_m.g, rock_m.r * rock_m.r * 0.70);
-                float rip_amp = (0.30 + 0.58 * loose) * rip_env;
+                float rip_amp = (0.48 + 0.58 * loose) * rip_env;
                 vec2 meander = terr_val2_pair_lod(p_m * 0.105 + vec2(-5.3, 8.1), terr_noise_lod(px_m * 0.105));
 
-                // A scan's ripples meander already
-                vec2 uv_rip = t_m0 * INV_TILE_M + drift_w * 0.14 + meander * (inv_grain_m > 0.0 ? 0.0 : 0.075);
+                // Gentle meander breaks 10m scan periodicity as well as 4m procedural ripples
+                vec2 uv_rip = t_m0 * INV_TILE_M + drift_w * 0.14 + meander * (inv_grain_m > 0.0 ? 0.035 : 0.075);
                 if (beach_pom_fade > 0.001)
                 {
                     float rip_lod = terr_pom_lod(px_rip_m * INV_TILE_M);
@@ -1457,24 +1459,25 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                     p_pom_m = p_m + pom_ray_m * (POM_DEPTH_BEACH_M * beach_pom_fade * hit_frac);
                     vec2 sun_t = vec2(dot(sun_dir.xy, B_R0), dot(sun_dir.xy, B_R1));
                     micro_shadow = terr_horizon_shadow(rip_slot, uv_rip, h_hit,
-                        sun_t * INV_TILE_M, sun_dir.z, POM_DEPTH_BEACH_M * 1.40, rip_amp, true, 0.48, beach_pom_fade,
-                        rip_lod, dist_m < 10.0);
+                        sun_t * INV_TILE_M, sun_dir.z, POM_DEPTH_BEACH_M * 1.45, rip_amp, true, 0.62, beach_pom_fade,
+                        rip_lod, dist_m < 14.0);
                 }
 
-                if (px_rip_m < 0.155)
+                if (px_rip_m < 0.245)
                 {
                     float du_rip = px_rip_m * INV_TILE_M;
                     vec4 rtex = textureGrad(hit_textures[rip_slot], uv_rip, vec2(du_rip, 0.0), vec2(0.0, du_rip));
                     float rip_delta = (rtex.r - 0.50) * rip_amp;
                     h_c = clamp(0.50 + rip_delta, 0.0, 1.0);
-                    crest_c = clamp(0.50 + rip_delta * 1.45, 0.0, 1.0);
-                    float rip_fd_fade = 1.0 - smoothstep(0.115, 0.155, px_rip_m);
-                    vec2 st = (rtex.gb * TERR_SNORM8_SCALE - TERR_SNORM8_BIAS) * (rip_amp * 1.12 * rip_fd_fade);
+                    crest_c = clamp(0.50 + rip_delta * 1.55, 0.0, 1.0);
+                    float rip_fd_fade = 1.0 - smoothstep(0.165, 0.245, px_rip_m);
+                    float rip_slope_gain = (inv_grain_m > 0.0) ? 1.65 : 1.48;
+                    vec2 st = (rtex.gb * TERR_SNORM8_SCALE - TERR_SNORM8_BIAS) * (rip_amp * rip_slope_gain * rip_fd_fade);
                     sand_slope = st.x * B_R0 + st.y * B_R1;
 
-                    // Blend baked raking shadow seamlessly past 18m where live sun_dir taps fade out
-                    float baked_sh = clamp(1.0 - rtex.a * rip_amp * 0.28 * rip_fd_fade, 0.70, 1.0);
-                    micro_shadow = min(micro_shadow, mix(baked_sh, 1.0, beach_pom_fade * 0.65));
+                    // Blend baked raking shadow seamlessly past 22m where live sun_dir taps fade out
+                    float baked_sh = clamp(1.0 - rtex.a * rip_amp * 0.52 * rip_fd_fade, 0.54, 1.0);
+                    micro_shadow = min(micro_shadow, mix(baked_sh, 1.0, beach_pom_fade * 0.55));
                 }
 
                 // Recessed wet-sand puddles & thin wave-wash water film in low height basins near water_z
@@ -1494,12 +1497,16 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                 terr_beach_dunes(p_pom_m, loose, px_m, dist_m, dune_slope, dune_crest, dune_cavity, dune_tint);
                 sand_slope += dune_slope * mix(1.0, 0.25, shore_wet);
 
-                h_cavity = clamp(clamp(0.94 + 0.34 * (h_c - 0.50), 0.80, 1.08) * dune_cavity, 0.78, 1.12);
-                crest_c = clamp(crest_c + 0.14 * dune_crest, 0.0, 1.0);
+                h_cavity = clamp(clamp(0.94 + 0.38 * (h_c - 0.50), 0.78, 1.10) * dune_cavity, 0.74, 1.16);
+                crest_c = clamp(crest_c + 0.18 * dune_crest, 0.0, 1.0);
 
-                // Toksvig-mipmapped isotropic mineral sand grain (0.5wu tile)
+                // Toksvig-mipmapped mineral sand grain with low-frequency domain warp (reusing
+                // drift_w & meander, zero extra taps) to eliminate 2.0m / 0.5wu wallpaper tiling.
                 vec2 p_pom_wu = p_pom_m * TERR_M_TO_WU;
-                vec2 uv_bm = (inv_grain_m > 0.0) ? p_pom_m * inv_grain_m : p_pom_wu * 2.0;
+                vec2 grain_warp = drift_w * 0.22 + meander * 0.075;
+                vec2 uv_bm = (inv_grain_m > 0.0)
+                    ? (p_pom_m * inv_grain_m + grain_warp)
+                    : (p_pom_wu * 2.0 + grain_warp);
                 float du_bm = (inv_grain_m > 0.0) ? px_m * inv_grain_m : px * 2.0;
                 vec4 bmn = textureGrad(hit_textures[bm_slots.x], uv_bm, vec2(du_bm, 0.0), vec2(0.0, du_bm));
                 vec4 bmo = textureGrad(hit_textures[bm_slots.y], uv_bm, vec2(du_bm, 0.0), vec2(0.0, du_bm));
@@ -1535,10 +1542,11 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                     float n_b = 0.5 + 0.5 * (0.70 * terr_val2_lod(p_m * 0.19 + vec2(-8.2, 4.4), n_lod)
                                            + 0.30 * terr_val2_lod(p_m * 1.10 + vec2(2.6, 7.9), terr_noise_lod(px_m * 1.10)));
                     float w_damp = smoothstep(0.10, 0.55, shore_damp);
-                    // grit in thin drifts a metre or so long, never a full cover
+                    // Wind-sorted coarse grit streaks settling slightly in shallow dune troughs
                     float n_c = 0.5 + 0.5 * terr_val2_lod(TERR_SPIN * p_m * vec2(0.9, 2.6) + vec2(1.9, -6.1),
                                                           terr_noise_lod(px_m * 2.6));
-                    float w_drift = (1.0 - shore_damp) * smoothstep(0.58, 0.80, n_b) * smoothstep(0.50, 0.78, n_c) * 0.80;
+                    float trough_bias = clamp(-dune_crest * 0.18, -0.10, 0.14);
+                    float w_drift = (1.0 - shore_damp) * smoothstep(0.46, 0.76, n_b + trough_bias) * smoothstep(0.42, 0.74, n_c) * 0.90;
                     // grit and broken shell gathered at a boulder's foot, less in its lee's drift
                     float collar = rock_m.r * (1.0 - 0.60 * rock_m.g);
                     w_drift = max(w_drift, clamp(collar * (0.80 + 0.40 * n_c) * 1.15, 0.0, 1.0) * (1.0 - 0.5 * shore_wet));
@@ -1546,7 +1554,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                     float w_peb = smoothstep(0.18, 0.62, shore_wet) * smoothstep(0.40, 0.66, n_a);
                     terr_beach_scan_layer(TERR_BEACH_LAYER_DAMP, 0.55, w_damp, p_pom_m, px_m,
                         bm_slope, micro_ao, toksvig_r, mica, micro_mul);
-                    float b_drift = terr_beach_scan_layer(TERR_BEACH_LAYER_DRIFT, mix(0.45, 0.80, collar), w_drift, p_pom_m, px_m,
+                    float b_drift = terr_beach_scan_layer(TERR_BEACH_LAYER_DRIFT, mix(0.55, 0.85, collar), w_drift, p_pom_m, px_m,
                         bm_slope, micro_ao, toksvig_r, mica, micro_mul);
                     b_shell = terr_beach_scan_layer(TERR_BEACH_LAYER_SHELL, 0.75, w_shell, p_pom_m, px_m,
                         bm_slope, micro_ao, toksvig_r, mica, micro_mul);
@@ -1558,8 +1566,8 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                     toksvig_r = mix(toksvig_r, toksvig_r * 0.90, rock_m.b);
                     micro_mul *= 1.0 + 0.07 * rock_m.g - 0.10 * rock_m.b;
                     bm_slope *= 1.0 - 0.35 * rock_m.g;
-                    // coarse layers lie over the ripples, not in them
-                    sand_slope *= 1.0 - 0.85 * max(max(b_drift * 0.70, b_shell * 0.85), b_peb);
+                    // shells and pebbles cover ripples; coarse grit drifts let ripples undulate beneath
+                    sand_slope *= 1.0 - 0.85 * max(max(b_drift * 0.40, b_shell * 0.85), b_peb);
                 }
 
                 float gran_amp = mix(0.78, 1.24, loose) * mix(1.0, (inv_grain_m > 0.0) ? 0.75 : 0.28, shore_wet);
@@ -1601,11 +1609,17 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                 float luma = dot(albedo, TERR_LUM);
                 float luma_comp = clamp(pow(0.30 / max(luma, 0.025), 0.28), 0.82, 1.24);
                 sand_col = mix(albedo, vec3(luma), 0.20 * sand_w) * mix(1.0, luma_comp, 0.55 * sand_w) * vec3(1.05, 1.015, 0.945);
-                float crest_lift = mix(0.92, 1.09, crest_c);
-                vec3 dune_hue = vec3(1.0 + 0.035 * dune_tint, 1.0 + 0.012 * dune_tint, 1.0 - 0.030 * dune_tint);
-                vec3 trough_shadow_tint = mix(vec3(0.56, 0.52, 0.48), vec3(1.0), clamp((micro_shadow - 0.50) * 2.0, 0.0, 1.0));
+                // Zero-mean macro drift & dune tonal sorting (no sun-direction albedo brightening)
+                float sand_drift_var = clamp(0.55 * drift_fbm + 0.45 * macro.x, -1.0, 1.0);
+                float macro_sand_mul = clamp(1.0 + 0.095 * sand_drift_var + 0.045 * macro.y, 0.84, 1.16);
+                float crest_lift = mix(0.88, 1.10, crest_c);
+                vec3 dune_hue = vec3(1.0 + 0.055 * dune_tint + 0.025 * sand_drift_var,
+                                     1.0 + 0.020 * dune_tint + 0.008 * sand_drift_var,
+                                     1.0 - 0.048 * dune_tint - 0.022 * sand_drift_var);
+                vec3 trough_shadow_tint = mix(vec3(0.46, 0.42, 0.39), vec3(1.0), clamp((micro_shadow - 0.42) * (1.0 / 0.58), 0.0, 1.0));
                 sand_col *= mix(1.0, micro_mul, sand_w) * mix(1.0, micro_ao, sand_w)
-                          * crest_lift * h_cavity * dune_hue * trough_shadow_tint * macro.w;
+                          * crest_lift * h_cavity * dune_hue * trough_shadow_tint
+                          * mix(macro.w, macro_sand_mul, sand_w * (1.0 - shore_wet));
                 sand_col *= mix(vec3(1.0), vec3(1.045, 1.018, 0.955), sand_w * loose);
                 // swash pebbles are greyer than the sand they lie in; shells paler
                 float l_sc = dot(sand_col, TERR_LUM);
@@ -1623,8 +1637,8 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                 sand_col = mix(sand_col, puddle_sand_col, max(wave_puddle, shore_film * 0.45));
                 sand_col = mix(sand_col, sand_col * vec3(1.06, 1.04, 0.98) + vec3(0.035, 0.034, 0.030), tide_rim * 0.28);
 
-                float dry_rough = clamp(toksvig_r + 0.045 * loose + 0.03 * (macro.x * 0.5)
-                                      - 0.020 * dune_crest + 0.05 * (1.0 - micro_shadow), 0.36, 0.94);
+                float dry_rough = clamp(toksvig_r + 0.065 * loose + 0.055 * sand_drift_var
+                                      - 0.040 * dune_crest + 0.07 * (1.0 - micro_shadow), 0.36, 0.94);
                 // Two-zone waterline roughness: capillary damp (0.24..0.46) -> glossy thin-film surf (0.08..0.14)
                 float damp_rough = clamp(mix(dry_rough * 0.72, 0.30, shore_wet) + 0.04 * (1.0 - micro_ao), 0.22, 0.72);
                 float surf_film_r = mix(0.14, 0.082, shore_film);

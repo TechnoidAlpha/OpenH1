@@ -542,9 +542,16 @@ bool di_eval_sun_ray(PtVertex v, ivec2 pixel, uint s,
         sd = sun_col * nl * pt_diffuse_share(v, l_dir);
     }
     vec3 ss = (nl > 0.0 && fl > 0.0) ? (sun_col * nl * pt_specular(v, l_dir)) : vec3(0.0);
-    // dry sand: the sun's highlight as the grains that face it (pt_glint.glsl)
+    // dry sand: the sun's highlight as the grains that face it (pt_glint.glsl).
+    // Use deterministic sun_axis (not temporally jittered l_dir) so glints stay world-locked
+    // across frames instead of strobing across angular cells and getting blurred by DLSS-RR/ReBLUR.
     if (v.glint && any(greaterThan(ss, vec3(0.0))))
-        ss *= pt_glint_ratio(v.p, v.n, v.v, normalize(v.v + l_dir), max(v.roughness * v.roughness, 0.001), v.cone.x);
+    {
+        vec3 h_sum = v.v + sun_axis;
+        float h_len2 = dot(h_sum, h_sum);
+        if (h_len2 > 1.0e-12)
+            ss *= pt_glint_ratio(v.p, v.n, v.v, h_sum * inversesqrt(h_len2), max(v.roughness * v.roughness, 0.001), v.cone.x);
+    }
     sd_pk = wf_pack_rgb9e5(max(sd, vec3(0.0)));
     ss_pk = wf_pack_rgb9e5(max(ss, vec3(0.0)));
     if (sd_pk == 0u && ss_pk == 0u)
