@@ -903,6 +903,7 @@ def run_rig(
         "rig": rig,
         "host": host,
         "binary": remote_bin,
+        "binary_sha256": None,
         "aa": effective_aa,
         "status": "ok",
         "status_detail": "",
@@ -935,6 +936,9 @@ def run_rig(
             result["status_detail"] = f"Failed to create remote tmp dir {remote_root}: {detail}"
             return result
         created_tmp = True
+        # The binary's hash names the build, shaders included (they are compiled into it), so that
+        # a comparison can tell two captures of the same build apart from a change
+        result["binary_sha256"] = remote_sha256(host, remote_bin)
 
         for scene in scenes:
             # Re-verify openh1 is still not running before every scene on 5900x
@@ -1065,8 +1069,17 @@ def run_rig(
                 except Exception:
                     pass
 
+    if result["binary_sha256"] is not None and remote_sha256(host, remote_bin) != result["binary_sha256"]:
+        result["status"] = "error"
+        result["status_detail"] = f"{remote_bin} changed during the run"
     result["wall_seconds"] = round(time.monotonic() - rig_t0, 2)
     return result
+
+
+def remote_sha256(host: str, path: str) -> Optional[str]:
+    res = ssh_run(host, f"sha256sum {shlex.quote(path)}", timeout=30)
+    words = (res.stdout or "").split()
+    return words[0] if res.returncode == 0 and words else None
 
 
 # ---------- Terminal Formatting & Comparison
@@ -1203,6 +1216,9 @@ def format_comparison_report(baseline: Dict[str, Any], candidate: Dict[str, Any]
         shared = [s for s in c_scenes if s in b_scenes]
 
         out.append(f"RIG: {rig_label}")
+        b_sha, c_sha = bdata.get("binary_sha256"), cdata.get("binary_sha256")
+        if b_sha and b_sha == c_sha:
+            out.append(f"WARNING: the same build as the baseline ({c_sha[:12]}): any difference is noise")
         if not shared:
             out.append("  (no overlapping scenes to compare)")
             continue

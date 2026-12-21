@@ -1597,8 +1597,6 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                     }
                 }
 
-                float crest_sun = smoothstep(0.48, 0.86, crest_c) * smoothstep(0.72, 0.98, micro_shadow) * (1.0 - shore_wet);
-                float quartz_glint = mica * crest_sun * (1.0 - smoothstep(6.0, 18.0, dist_m));
 
                 float luma = dot(albedo, TERR_LUM);
                 float luma_comp = clamp(pow(0.30 / max(luma, 0.025), 0.28), 0.82, 1.24);
@@ -1615,7 +1613,6 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                 sand_col = mix(sand_col, vec3(l_sc) * vec3(1.04, 1.01, 0.95), 0.30 * b_shell);
                 // Delicate pale sun-dried salt/shell-flour tide-rim mineral streak (Astra surface.glsl:229)
                 sand_col *= (1.0 + 0.34 * tide_rim);
-                sand_col += vec3(0.042, 0.036, 0.026) * quartz_glint;
 
                 // Wave 63D: Astra two-zone wet waterline darkening (capillary damp cool-slate sand ->
                 // glossy thin-film wet surf wash & recessed puddles; matches weatheredslope40.png)
@@ -1627,8 +1624,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                 sand_col = mix(sand_col, sand_col * vec3(1.06, 1.04, 0.98) + vec3(0.035, 0.034, 0.030), tide_rim * 0.28);
 
                 float dry_rough = clamp(toksvig_r + 0.045 * loose + 0.03 * (macro.x * 0.5)
-                                      - 0.025 * crest_sun - 0.020 * dune_crest
-                                      - 0.16 * quartz_glint + 0.05 * (1.0 - micro_shadow), 0.36, 0.94);
+                                      - 0.020 * dune_crest + 0.05 * (1.0 - micro_shadow), 0.36, 0.94);
                 // Two-zone waterline roughness: capillary damp (0.24..0.46) -> glossy thin-film surf (0.08..0.14)
                 float damp_rough = clamp(mix(dry_rough * 0.72, 0.30, shore_wet) + 0.04 * (1.0 - micro_ao), 0.22, 0.72);
                 float surf_film_r = mix(0.14, 0.082, shore_film);
@@ -1647,10 +1643,10 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                     sand_rough = mix(sand_rough, 0.52, swash_foam);
                 }
 
-                float dry_f0 = (0.018 + 0.014 * chip_hit + 0.026 * mica + 0.040 * quartz_glint) * mix(0.65, 1.0, micro_shadow);
+                float dry_f0 = (0.018 + 0.014 * chip_hit + 0.026 * mica) * mix(0.65, 1.0, micro_shadow);
                 float wet_f0 = mix(0.030 + 0.008 * chip_hit, 0.050, shore_film);
                 sand_f0 = vec3(mix(mix(dry_f0, wet_f0, max(shore_wet, shore_film)), 0.020, wave_puddle));
-                sand_f90 = vec3(mix(mix(0.46 + 0.12 * mica + 0.12 * crest_sun + 0.08 * chip_hit,
+                sand_f90 = vec3(mix(mix(0.46 + 0.12 * mica + 0.08 * chip_hit,
                                         mix(0.84, 0.94, shore_film), max(shore_wet, shore_film)),
                                     0.95, wave_puddle));
                 // Thin-film water smooths sand micro-ripple normals gently in the glossy surf band
