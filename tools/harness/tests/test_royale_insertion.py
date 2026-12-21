@@ -126,3 +126,22 @@ def test_case(case):
 def test_negative_control(before, after, case):
     status, output = run(build('royale_insertion', generated((before, after))), case)
     assert status == CHECK_FAILED, output
+
+
+# the ride's use of the two rules (royale_insertion_ride): the other rides only, with their own lead counted (a third
+# at once is otherwise put inside the second), and its path begun further out by the lead it was given
+RIDE_CALLS = {
+    'others only': 'if (other == index || !insertion.rides[other].used)',
+    'their lead counted': 'other_start[others] = insertion.rides[other].pelican.start_tick + '
+                          'insertion.rides[other].lead_ticks;',
+    'the start asked': 'ride->lead_ticks = royale_insertion_ride_start(ride->pelican.start_tick, '
+                       'ride->pelican.path.end.x,\n\t\t\tride->pelican.path.end.y, other_x, other_y, other_start, '
+                       'others) - ride->pelican.start_tick;',
+    'the path led': 'royale_insertion_ride_lead(&ride->pelican.path, ride->lead_ticks);',
+}
+
+
+@pytest.mark.parametrize('what', RIDE_CALLS)
+def test_the_ride_asks_the_rules(what):
+    text = function(read('port/linux/game/royale_insertion.c'), 'royale_insertion_ride')
+    assert text.count(RIDE_CALLS[what]) == 1, f'{what}: royale_insertion_ride no longer has {RIDE_CALLS[what]!r} once'
