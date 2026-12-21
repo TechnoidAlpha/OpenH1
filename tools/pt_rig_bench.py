@@ -60,9 +60,7 @@ DEFAULT_SIZE = "1920x1080"
 DEFAULT_STEADY_FRAMES = 90
 DEFAULT_KERNEL_TIMES = 1
 FIXED_FRAME_TIME = 1.0 / 60.0        # 60 Hz deterministic simulation step (does not cap GPU FPS)
-B30_FRAME_TIME = 1.0 / 30.0          # 30 Hz step for b30 so Pelican intro finishes fast before steady-state PT
 WARMUP_SIM_SECONDS = 2.0             # camera cues complete at 1.6s; steady-state starts at 2.0s
-B30_WARMUP_SIM_SECONDS = 5.5         # b30 Pelican drop settles before 5.5s
 PLAYTEST_PROCESS_NAME = "openh1"
 SSH_CONNECT_TIMEOUT = 8
 MAX_NETWORK_TEST_CUES = 32
@@ -109,8 +107,8 @@ CANONICAL_SCENES: Dict[str, SceneSpec] = {
         camera="-63.105 23.100 2.018 265.2 -14.1 0.0 70.0",
         source_report="F8 2026-12-18_11.24.27",
         description="b30 BSP 0 sunlit beach ground pose",
-        warmup_s=B30_WARMUP_SIM_SECONDS,
-        frame_time=B30_FRAME_TIME,
+        # The standard warm-up: b30's Pelican cutscene takes the camera back from the cue after
+        # about 5 s of the level, so a longer warm-up measures and pictures the cutscene's ocean.
     ),
     "bloodgulch": SceneSpec(
         name="bloodgulch",
@@ -430,7 +428,6 @@ def compute_timing(
     """Return (shot_at_sim_seconds, warmup_sim_seconds, frame_time, exit_after_wall_seconds).
 
     - Standard scenes (frame_time=1/60, warmup_s=2.0): default frames=90 -> shot_at=3.5s (210 frames).
-    - b30_beach (frame_time=1/30, warmup_s=5.5): clears Pelican drop intro, default frames=90 -> shot_at=8.5s (255 frames).
     - `--seconds S`: shot_at=max(warmup_s + 0.5, S) sim seconds.
     `HALO_SCREENSHOT_AT=<shot_at>,quit` exits cleanly the frame after saving the screenshot;
     `HALO_EXIT_AFTER` is only a safety ceiling so the process can never hang.
