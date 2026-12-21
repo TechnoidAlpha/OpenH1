@@ -1180,7 +1180,8 @@ void rt_skin(VkCommandBuffer commands)
 		struct rt_mesh *mesh = object->mesh < XGPU_STREAM_WORLD_AO_MESHES ? rt.meshes[object->mesh] : NULL;
 		uint32_t node, primitives[2], cadence = 1u, blas_cadence = 1u;
 		float transforms[XGPU_WORLD_RT_POSE_NODES][3][4];
-		float rot_eps = 1.5e-3f, pos_eps = 1.0e-3f;
+		float rot_eps = object->first_person ? 0.0f : 1.5e-3f;
+		float pos_eps = object->first_person ? 0.0f : 1.0e-3f;
 		VkAccelerationStructureBuildSizesInfoKHR sizes;
 		int full_rebuild = 0, use_gpu_interp = 0, skinned_this_frame = 0, do_blas = 1;
 

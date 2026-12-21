@@ -796,6 +796,18 @@ real render_objects_port_level_of_detail_pixels(
 	return object_get_level_of_detail_pixels(object_index);
 }
 
+/* port: whether object_index is drawn in this window as the local first-person
+camera's legs (custom pose with upper body collapsed, differing from the full
+3P RT skinned mesh: rasterizer_xbox_active_camouflage.c) */
+boolean render_objects_port_first_person_legs(
+	long object_index)
+{
+	return object_index != NONE &&
+		!render.camera.mirrored &&
+		object_is_first_person_camera(object_index) &&
+		first_person_legs_wanted(object_index);
+}
+
 static void render_object_list(
 	struct object_render_data *data,
 	struct render_model_effect const *parent_model_effect,

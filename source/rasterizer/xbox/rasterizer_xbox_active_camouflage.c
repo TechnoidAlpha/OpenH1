@@ -251,6 +251,9 @@ typedef char verify_transparent_geometry_group_animation_offset[
 
 /* ---------- prototypes */
 
+/* port: source/render/render_objects.c */
+extern boolean render_objects_port_first_person_legs(long object_index);
+
 /* ---------- globals */
 
 
@@ -542,10 +545,14 @@ void rasterizer_active_camouflage_draw(
 		}
 		/* port: tag the active-camo draw stream with the object's datum handle so the
 		PT host can draw its canonical posed refined RT skinned mesh instead of Halo's
-		unrefined D3D8 vertex buffer. */
+		unrefined D3D8 vertex buffer. Skip when drawing the local first-person
+		camera's legs (custom pose with upper body collapsed; substituting the full
+		3P RT biped places a giant translucent torso/arms inside the camera). */
 		halo_camo_object_key(
 			(!TEST_FLAG(group->geometry_flags, _rasterizer_geometry_first_person_bit) &&
-				group->object_index != NONE) ? (unsigned long)group->object_index : 0UL);
+				group->object_index != NONE &&
+				!render_objects_port_first_person_legs(group->object_index)) ?
+				(unsigned long)group->object_index : 0UL);
 
 		if (group->effect.intensity>=1.0f)
 		{

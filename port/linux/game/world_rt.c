@@ -3661,10 +3661,12 @@ static void world_rt_instance_colours(long count)
 ragdoll micro-shiver without blocking real motion) */
 #define WORLD_RT_POSE_EPSILON 5.0e-4f
 
-/* whether a skinned pose's transforms agree with what was last handed within
-WORLD_RT_POSE_EPSILON; when within tolerance but not bit-identical, copy the
-sent transforms back into current so slow motion accumulates without drifting */
-static int world_rt_pose_same(float const (*sent)[3][4], float (*current)[3][4], unsigned int node_count)
+/* whether a skinned pose's transforms agree with what was last handed (exact
+bit-identical match when exact != 0, e.g. first-person viewmodels and hands
+where sub-mm breathing motion spans multiple pixels; within
+WORLD_RT_POSE_EPSILON otherwise, copying the sent transforms back into current
+so slow motion accumulates without drifting) */
+static int world_rt_pose_same(float const (*sent)[3][4], float (*current)[3][4], unsigned int node_count, int exact)
 {
 	float const *a = &sent[0][0][0];
 	float *b = &current[0][0][0];
@@ -3672,6 +3674,8 @@ static int world_rt_pose_same(float const (*sent)[3][4], float (*current)[3][4],
 
 	if (!memcmp(a, b, (size_t)count * sizeof(float)))
 		return 1;
+	if (exact)
+		return 0;
 	for (i = 0; i < count; i++)
 	{
 		if (!(fabsf(a[i] - b[i]) < WORLD_RT_POSE_EPSILON))
@@ -3729,7 +3733,8 @@ static void world_rt_poses_send(long pose_count)
 		if (last >= 0 && !camo_changed && world_rt.sent_poses[last].mesh == pose->mesh &&
 			world_rt.sent_poses[last].owner == pose->owner &&
 			world_rt.sent_poses[last].node_count == pose->node_count &&
-			world_rt_pose_same(world_rt.sent_poses[last].transforms, world_rt.poses[index].transforms, pose->node_count))
+			world_rt_pose_same(world_rt.sent_poses[last].transforms, world_rt.poses[index].transforms,
+				pose->node_count, pose->owner >= WORLD_RT_FIRST_PERSON_OWNER))
 			continue;
 		memcpy(&world_rt.pose_changes[changes], pose, 16 + pose->node_count * sizeof(pose->transforms[0]));
 		memset(world_rt.pose_changes[changes].transforms[pose->node_count], 0,
@@ -4700,7 +4705,8 @@ static void world_rt_node_jobs_worker(void *context, long begin, long end, int w
 				world_rt.sent_poses[last].mesh == pose->mesh &&
 				world_rt.sent_poses[last].owner == pose->owner &&
 				world_rt.sent_poses[last].node_count == pose->node_count &&
-				world_rt_pose_same(world_rt.sent_poses[last].transforms, pose->transforms, pose->node_count))
+				world_rt_pose_same(world_rt.sent_poses[last].transforms, pose->transforms,
+					pose->node_count, pose->owner >= WORLD_RT_FIRST_PERSON_OWNER))
 			{
 				world_rt.pose_diff_state[pose_idx] = 1;
 			}

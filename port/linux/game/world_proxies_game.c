@@ -207,15 +207,27 @@ static int object_camouflage_state(long object_index)
 	return 0;
 }
 
-/* an object that occludes: drawn, not a projectile or a sound (a held
-weapon or equipment too: object_holder says which) */
+/* an object that may enter the ray-traced scene or occlude: drawn, not a
+sound scenery; projectiles only when they have a render model (grenades,
+rockets, needles — skipped by world_proxies.c's AO proxies via
+_world_proxies_source_none, drawn by world_rt.c in RT/VisBuf; a held weapon
+or equipment too: object_holder says which) */
 static boolean object_occludes(long object_index)
 {
 	struct object_datum *object = (struct object_datum *)object_try_and_get(object_index);
 
 	if (!object || TEST_FLAG(object->object.flags, _object_invisible_bit))
 		return FALSE;
-	return object->object.type != _object_type_projectile && object->object.type != _object_type_sound_scenery;
+	if (object->object.type == _object_type_sound_scenery)
+		return FALSE;
+	if (object->object.type == _object_type_projectile)
+	{
+		struct object_definition const *definition = object->definition_index != NONE ?
+			object_definition_get(object->definition_index) : NULL;
+
+		return definition && definition->object.model.index != NONE;
+	}
+	return TRUE;
 }
 
 /* a static scenery placement found among found's placements: scenery or
@@ -389,12 +401,14 @@ int world_proxies_source_definition(long definition, struct world_proxies_source
 	object_definition = object_definition_get(definition);
 	if (!object_definition || object_definition->object.model.index == NONE)
 		return FALSE;
+	source->shape_class = shape_class_of(object_definition->object.type);
+	if (source->shape_class == _world_proxies_source_none)
+		return FALSE;
 	model = model_definition_get(object_definition->object.model.index);
 	if (!model || !model->nodes.address || model->nodes.count <= 0)
 		return FALSE;
 	collision_model = object_definition->object.collision_model.index != NONE ?
 		collision_model_definition_get(object_definition->object.collision_model.index) : NULL;
-	source->shape_class = shape_class_of(object_definition->object.type);
 	source->bounding_radius = object_definition->object.bounding_radius;
 	source->bounding_center[0] = object_definition->object.bounding_offset.x;
 	source->bounding_center[1] = object_definition->object.bounding_offset.y;
