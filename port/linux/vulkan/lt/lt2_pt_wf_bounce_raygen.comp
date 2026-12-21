@@ -119,6 +119,7 @@ bool bounce_primary_vertex_from_surf(ivec2 pixel, ivec2 half_px, bool use_half_m
     // (eliminating the cold full-res WF_IMG_PT_MAT read completely on half-res anchors).
     v.foliage = (hmat.y & 0x80000000u) != 0u;
     v.foliage_trans = v.foliage ? wf_decode_foliage_trans(pixel) : 0.0;
+    v.glint = false;
     return true;
 }
 

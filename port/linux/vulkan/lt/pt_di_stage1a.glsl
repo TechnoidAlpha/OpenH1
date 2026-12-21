@@ -614,6 +614,7 @@ bool di_stage1a_primary_vertex(ivec2 pixel, uvec4 surf, out PtVertex v, out uvec
     v.cone = vec2(max(depth * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4), 0.0);
     v.foliage = false;
     v.foliage_trans = 0.0;
+    v.glint = (mat.z & (1u << 31u)) != 0u;
     return true;
 }
 

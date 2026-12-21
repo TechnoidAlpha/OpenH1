@@ -1174,11 +1174,16 @@ vec3 terr_apply_slope(vec3 base_n, vec3 face_n, vec3 v, vec2 slope_xy, float slo
 //          1 = secondary RT bounce (lightweight fast physical bounce),
 //          0 = passthrough.
 // blend_a: Halo's authored base.a blend mask (e.g. 1.0 = sand/dirt/snow, 0.0 = grass/rock; 1.0 on non-blended)
+// How much of the surface terrain_pbr_eval last shaded has grains that glint (0..1): read by
+// its one caller, pt_eval_canonical_pbr, beside its outputs
+float terr_out_glint = 0.0;
+
 void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, vec3 eye,
                       vec3 base_diffuse, float blend_a, float px,
                       out vec3 out_diffuse, out vec3 out_normal,
                       out float out_roughness, out vec3 out_f0, out vec3 out_f90)
 {
+    terr_out_glint = 0.0;
     vec3 fn = dot(face_n, face_n) > 1.0e-8 ? normalize(face_n) : vec3(0.0, 0.0, 1.0);
     vec3 bn = dot(base_n, base_n) > 1.0e-8 ? normalize(base_n) : fn;
     vec3 albedo = clamp(base_diffuse, 0.0, 1.0);
@@ -1382,6 +1387,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         vec3 sand_f90 = vec3(0.52);
         float h_cavity = 0.95;
         float wave_puddle = 0.0;
+        float sand_glint = 0.0;
 
         if (sand_w > 0.01)
         {
@@ -1592,30 +1598,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                 }
 
                 float crest_sun = smoothstep(0.48, 0.86, crest_c) * smoothstep(0.72, 0.98, micro_shadow) * (1.0 - shore_wet);
-                // Zero-tap close-range Nyquist-band-limited quartz crystal micro-glint
                 float quartz_glint = mica * crest_sun * (1.0 - smoothstep(6.0, 18.0, dist_m));
-                float q_aa = (1.0 - smoothstep(0.06, 0.22, px_m * 26.0)) * (1.0 - smoothstep(4.5, 11.5, dist_m))
-                           * smoothstep(0.06, 0.24, sun_dir.z) * (1.0 - shore_wet) * micro_shadow;
-                if (q_aa > 0.001)
-                {
-                    vec2 qq = (TERR_SPIN * p_pom_m) * 26.0;
-                    ivec2 qcell = ivec2(floor(qq));
-                    uint qh0 = terr_cell_hash(qcell, 1307u);
-                    float qprob = float(qh0 & 0xFFFFu) * (1.0 / 65535.0);
-                    if (qprob > 0.80)
-                    {
-                        uint qh1 = qh0 * 747796405u + 2891336453u;
-                        vec2 qsh = vec2(float(qh1 & 0xFFu), float((qh1 >> 8u) & 0xFFu)) * (1.0 / 255.0) - 0.5;
-                        vec2 qdv = fract(qq) - 0.5 - 0.52 * qsh;
-                        float qspot = exp(-26.0 * dot(qdv, qdv));
-                        vec2 qtilt = (vec2(float((qh1 >> 16u) & 0xFFu), float((qh1 >> 24u) & 0xFFu)) * (1.0 / 255.0) - 0.5) * 0.85;
-                        vec3 qn = normalize(vec3(qtilt.x, qtilt.y, 1.0));
-                        vec3 h_sun = normalize(v + sun_dir);
-                        float qspec = pow(max(dot(qn, h_sun), 0.0), 12.0);
-                        float qspark = clamp(qspot * qspec * (0.45 + 0.55 * mica) * q_aa, 0.0, 1.0);
-                        quartz_glint = max(quartz_glint, qspark * 0.92);
-                    }
-                }
 
                 float luma = dot(albedo, TERR_LUM);
                 float luma_comp = clamp(pow(0.30 / max(luma, 0.025), 0.28), 0.82, 1.24);
@@ -1680,6 +1663,8 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                 }
                 sand_f0 = mix(sand_f0, vec3(0.020), swash_foam);
                 sand_f90 = mix(sand_f90, vec3(0.50), swash_foam);
+                // dry sand's grains glint in the sun (pt_glint.glsl); damp sand, water and stones do not
+                sand_glint = (1.0 - shore_damp) * (1.0 - wave_puddle) * (1.0 - swash_foam) * (1.0 - b_peb);
                 if (wave_puddle > 0.001)
                 {
                     vec2 wave_film_rip = terr_field2_cubic(p_m, 3.0, px_m).yz * 0.003;
@@ -1724,6 +1709,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         res_rough = mix(grass_rough, sand_rough, blend_s);
         res_f0 = mix(grass_f0, sand_f0, blend_s);
         res_f90 = mix(grass_f90, sand_f90, blend_s);
+        terr_out_glint = sand_glint * blend_s;
         if (wave_puddle > 0.01)
             bn = normalize(mix(bn, vec3(0.0, 0.0, 1.0), wave_puddle * 0.88));
     }
@@ -2427,6 +2413,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
     out_roughness = mix(0.88, res_rough, slope_fade);
     out_f0 = mix(vec3(0.022), res_f0, slope_fade);
     out_f90 = mix(vec3(0.42), res_f90, slope_fade);
+    terr_out_glint *= slope_fade;
 }
 
 // =========================================================================

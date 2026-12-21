@@ -13,6 +13,7 @@
 
 #include "scene_records.glsl"
 #include "pt_eval_pbr.glsl"
+#include "pt_glint.glsl"
 
 #ifndef SCENE_MESH_TRI_COUNT
 #define SCENE_MESH_TRI_COUNT 1u
@@ -84,7 +85,7 @@ uint primary_pt_pack_u10_rgb(vec3 c)
 void primary_pt_native_store(ivec2 pixel, vec3 raw_face, vec3 raw_n, float roughness, vec3 f0, vec3 f90,
     vec3 diffuse, vec3 emission, uint owner, uint gz_key, bool two_sided, bool foliage,
     float toksvig_a2, float aux_weight, uint motion_w, vec3 p_curr, vec3 eye, bool playable,
-    bool rough_spec_fold_on, bool is_fp_hit)
+    bool rough_spec_fold_on, bool is_fp_hit, bool glint)
 {
     bool is_fp = is_fp_hit || ((owner & 0xFFFFu) == 65535u);
     uint store_owner = (is_fp && (owner & 0xFFFFu) != 65535u) ? ((owner & 0xFFFF0000u) | 65535u) : owner;
@@ -139,7 +140,7 @@ void primary_pt_native_store(ivec2 pixel, vec3 raw_face, vec3 raw_n, float rough
     {
         uint nx = primary_octahedral(n);
         f0_w = primary_pt_pack_u10_rgb(f0) | (foliage ? (1u << 30u) : 0u) | (1u << 31u);
-        f90_w = primary_pt_pack_u10_rgb(f90) | (two_sided ? (1u << 30u) : 0u);
+        f90_w = primary_pt_pack_u10_rgb(f90) | (two_sided ? (1u << 30u) : 0u) | (glint ? (1u << 31u) : 0u);
         imageStore(out_guides, pixel, uvec4(nx, f0_w, f90_w, motion_w));
     }
 
@@ -733,7 +734,7 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
     {
         primary_pt_native_store(pixel, geo_n, geo_n, 1.0, vec3(0.0), vec3(0.0),
             vec3(0.0), vec3(0.0), out_owner, 0u, false, false, 0.0, 0.0,
-            motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold, fp_hit);
+            motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold, fp_hit, false);
         return;
     }
     uint gz_key = (index != 0u && index < PRIMARY_GUIDES_MATERIAL_AUTHORED)
@@ -742,7 +743,8 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
     float toksvig = surf.disable_toksvig ? 0.0 : surf.toksvig_a2;
     primary_pt_native_store(pixel, geo_n, surf.normal, surf.roughness, surf.f0, surf.f90,
         surf.diffuse, surf.emission, out_owner, gz_key, surf.two_sided, surf.foliage,
-        toksvig, surf.aux_weight, motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold, fp_hit);
+        toksvig, surf.aux_weight, motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold, fp_hit,
+        pt_glint_place(p_curr, surf.glint));
 }
 
 #endif

@@ -490,6 +490,7 @@ struct PbrSurface
     bool foliage;
     bool authored_rough;
     bool disable_toksvig;
+    float glint;         // how much of it glints (0..1): dry sand (terrain_pbr.glsl, pt_glint.glsl)
 };
 
 // ---------- Internal Math, Combiner, Texture, ORM, and Reflectance Helpers
@@ -849,6 +850,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
     surf.foliage = false;
     surf.authored_rough = false;
     surf.disable_toksvig = false;
+    surf.glint = 0.0;
 
     PbrMatHot hot = pbr_mat_load_hot(ctx.mat_id);
     if ((hot.flags & PBR_MAT_VALID) == 0u || hot.domain == PBR_DOMAIN_NONE)
@@ -1076,6 +1078,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             surf.aux_weight = 0.0;
             surf.foliage = false;
             surf.disable_toksvig = true;
+            surf.glint = ctx.is_primary ? terr_out_glint : 0.0;
             return surf;
         }
 #else

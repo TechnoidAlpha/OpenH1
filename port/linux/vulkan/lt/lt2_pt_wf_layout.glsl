@@ -440,6 +440,7 @@ struct PtVertex
     float foliage_trans;
     uint triangle, owner, instance;
     bool foliage;
+    bool glint;     // dry sand's grains glint in the sun (pt_glint.glsl; WF_IMG_PT_MAT.z bit 31)
 };
 
 vec2 wf_oct_encode(vec3 n)
@@ -532,7 +533,8 @@ uvec4 wf_pt_mat_pack(PtVertex v, uvec4 words, uvec4 guide)
 {
     uint nx = packSnorm2x16(wf_oct_encode(v.n));
     uint f0_w = wf_pack_u10_rgb(v.f0) | (v.foliage ? (1u << 30u) : 0u) | (1u << 31u);
-    uint f90_w = wf_pack_u10_rgb(v.f90) | ((words.y & LT2_INPUT_CARDS) != 0u ? (1u << 30u) : 0u);
+    uint f90_w = wf_pack_u10_rgb(v.f90) | ((words.y & LT2_INPUT_CARDS) != 0u ? (1u << 30u) : 0u) |
+        (v.glint ? (1u << 31u) : 0u);
     return uvec4(nx, f0_w, f90_w, guide.w);
 }
 
@@ -747,6 +749,7 @@ bool wf_primary_vertex_from_words(ivec2 pixel, uvec4 words, uvec4 guide, bool ne
         v.foliage = wf_is_foliage_material(material);
         v.foliage_trans = v.foliage ? wf_decode_foliage_trans(pixel) : 0.0;
     }
+    v.glint = false;
     // Hardware-derivative Toksvig / Kaplanyan-Hill specular AA computed in material_draw.frag
     // via 1-cycle dFdxFine/dFdyFine quad shuffles and packed into words.y[16..23] (bit 31 marker).
     // Replaces 8 neighbor G-buffer texture fetches (128 B/px) with zero memory bandwidth.
@@ -904,6 +907,7 @@ bool wf_primary_vertex_surf_only(ivec2 pixel, uvec4 surf, out PtVertex v, out uv
     v.cone = vec2(max(depth * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4), 0.0);
     v.foliage = false;
     v.foliage_trans = 0.0;
+    v.glint = false;
     return true;
 }
 
@@ -964,6 +968,7 @@ bool wf_primary_vertex_from_surf(ivec2 pixel, uvec4 surf, out PtVertex v, out uv
     v.cone = vec2(max(depth * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4), 0.0);
     v.foliage = (mat.y & (1u << 30u)) != 0u;
     v.foliage_trans = v.foliage ? wf_decode_foliage_trans(pixel) : 0.0;
+    v.glint = (mat.z & (1u << 31u)) != 0u;
     return true;
 }
 

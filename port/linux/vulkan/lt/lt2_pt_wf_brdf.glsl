@@ -10,6 +10,7 @@
 
 #include "lt2_pt_wf_layout.glsl"
 #include "pt_eon.glsl"
+#include "pt_glint.glsl"
 
 uint wf_next(inout uint h)
 {
