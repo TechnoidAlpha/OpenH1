@@ -250,12 +250,22 @@ WIRING = {
     # the lobby's map is set: server.game_mode may have turned Legacy since the rotation was read
     "server-checks-again": (DIRECTOR, "server_apply_entry", "glassed_island_check_entry(&checked, &variant, &options);", (
         "server_gametype_build(entry->gametype", "checked = *entry;", "checked.rejected[0] = 0;",
-        "glassed_island_check_entry(&checked, &variant, &options);", "if (checked.rejected[0])", "return FALSE;",
+        "glassed_island_check_entry(&checked, &variant, &options);", "if (checked.rejected[0])",
+        "snprintf(server.rotation.entries[index].rejected", '"%s", checked.rejected);', "return FALSE;",
         "main_set_multiplayer_map_name(entry->level);")),
+    # ... its reason kept on the rotation's entry, not "could not be set up" over it
+    "server-reason-kept": (DIRECTOR, "server_lobby", "else if (!server.rotation.entries[index].rejected[0])", (
+        "if (!server_apply_entry(entry, index))", "server.has_interposed = FALSE;",
+        "else if (!server.rotation.entries[index].rejected[0])", '"could not be set up");')),
     # ... and the lobby's entry set up, and so checked, again when the kind of game hosted changes
     "server-mode-sets-again": (DIRECTOR, "server_game_mode_update", "server.entry_applied = FALSE;", (
-        "if (strcmp(before, after))", "server.index = (server.current_index + server.rotation.count - 1) %",
-        "server.entry_applied = FALSE;")),
+        "if (strcmp(before, after))", "if (server.state == _server_state_lobby && server.entry_applied",
+        "server.index = (server.current_index + server.rotation.count - 1) %", "server.entry_applied = FALSE;")),
+    # ... the rotation stepped back in the lobby only, as sv_map's now: a change caught as a game ends, before the
+    # lobby, would otherwise play that game again
+    "server-mode-lobby-only": (DIRECTOR, "server_game_mode_update", "server.state == _server_state_lobby && ", (
+        "if (strcmp(before, after))", "if (server.state == _server_state_lobby && server.entry_applied",
+        "server.index = (server.current_index + server.rotation.count - 1) %")),
 }
 
 

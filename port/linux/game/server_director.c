@@ -418,8 +418,10 @@ static void server_game_mode_update(
 			server_log(_server_log_info, "lobby", "hosting: %s (server.game_mode)", after);
 			/* (the lobby's entry set again, and checked again for the new kind
 			of game: a Legacy game would play Glassed as Slayer on its island.
-			The rotation's entry it is goes on from there, as sv_map's now) */
-			if (server.entry_applied && server.current_set && server.current_index != NONE && server.rotation.count)
+			The rotation's entry it is goes on from there, as sv_map's now, in
+			the lobby only: as a game ends the lobby takes the next anyway) */
+			if (server.state == _server_state_lobby && server.entry_applied && server.current_set &&
+				server.current_index != NONE && server.rotation.count)
 			{
 				server.index = (server.current_index + server.rotation.count - 1) % server.rotation.count;
 				server.index_anchored = TRUE;
@@ -729,6 +731,10 @@ static boolean server_apply_entry(
 		if (checked.rejected[0])
 		{
 			server_log(_server_log_warning, "lobby", "%s cannot be played: %s", entry->text, checked.rejected);
+			/* (the rotation's entry marked with why, until sv_reload) */
+			if (index != NONE)
+				snprintf(server.rotation.entries[index].rejected, sizeof(server.rotation.entries[index].rejected),
+					"%s", checked.rejected);
 			return FALSE;
 		}
 		main_set_multiplayer_map_name(entry->level);
@@ -1995,10 +2001,11 @@ static void server_lobby(
 		}
 		if (!server_apply_entry(entry, index))
 		{
-			/* (its map gone since: the next) */
+			/* (its map gone since, or refused by the kind of game hosted now:
+			the next) */
 			if (index == NONE)
 				server.has_interposed = FALSE;
-			else
+			else if (!server.rotation.entries[index].rejected[0])
 				snprintf(server.rotation.entries[index].rejected, sizeof(server.rotation.entries[index].rejected),
 					"could not be set up");
 			server.lobby_seconds = 0.0f;

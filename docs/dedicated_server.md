@@ -1101,7 +1101,8 @@ a rotation that long is saved whole and read back after a restart.
   played as co-op only: `<level>:coop`, at `server.coop_difficulty`.
   Glassed is the one exception: `b30:glassed`, with `game.glassed = true`
   and not in a Legacy game (`server.game_mode`), which also refuses it when
-  the mode changes to Legacy after the rotation was read.
+  the mode changes to Legacy after the rotation was read. An entry refused
+  that way stays refused, with its reason, until `sv_reload`.
 - The gametype (`slayer` when there is none) is a built-in's name
   (`slayer`, `team_slayer`, `slayer_pro`, `elimination`, `phantoms`,
   `endurance`, `rockets`, `snipers`, `stalker`, `ctf`, `ironctf`,
