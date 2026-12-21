@@ -401,6 +401,18 @@ float wf_cone_spread(float omega)
     return 2.0 * sqrt(max(omega, 0.0) / 3.14159265);
 }
 
+// Vertical pixel-cone spread per unit distance: exact 2 * tan(fov_y / 2) / height,
+// scaled by first-person projection tangent camera[2].w when applicable.
+// Reflects true pixel footprint under sniper scope zoom (8.7-20 deg) as well as unscoped FOVs.
+float wf_pixel_cone_slope(bool first_person)
+{
+    float axis_len = max(length(camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz)), 1.0e-4);
+    float tan_y = length(pass.camera[3].xyz) / axis_len;
+    if (first_person && pass.camera[2].w > 0.0)
+        tan_y *= pass.camera[2].w;
+    return max(2.0 * tan_y / max(float(pass.size.y), 1.0), 1.0e-6);
+}
+
 uint wf_path_mask_fp(bool first_person)
 {
     return LT2_PATH_MASK_PHYSICAL & ~(first_person ? LT2_PATH_MASK_PLAYER : LT2_PATH_MASK_FIRST_PERSON);
@@ -771,7 +783,7 @@ bool wf_primary_vertex_from_words(ivec2 pixel, uvec4 words, uvec4 guide, bool ne
             v.n = v.face;
     }
     v.diffuse = vec3(1.0);
-    v.cone = vec2(max(depth * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4), 0.0);
+    v.cone = vec2(max(depth * wf_pixel_cone_slope(lt2_first_person(v.owner)), 1.0e-4), 0.0);
     return true;
 }
 
@@ -904,7 +916,7 @@ bool wf_primary_vertex_surf_only(ivec2 pixel, uvec4 surf, out PtVertex v, out uv
     v.instance = 0xffffffffu;
     v.triangle = LT2_BAKE_NO_TRIANGLE;
     v.diffuse = vec3(1.0);
-    v.cone = vec2(max(depth * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4), 0.0);
+    v.cone = vec2(max(depth * wf_pixel_cone_slope(lt2_first_person(v.owner)), 1.0e-4), 0.0);
     v.foliage = false;
     v.foliage_trans = 0.0;
     v.glint = false;
@@ -965,7 +977,7 @@ bool wf_primary_vertex_from_surf(ivec2 pixel, uvec4 surf, out PtVertex v, out uv
     v.instance = 0xffffffffu;
     v.triangle = LT2_BAKE_NO_TRIANGLE;
     v.diffuse = vec3(1.0);
-    v.cone = vec2(max(depth * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4), 0.0);
+    v.cone = vec2(max(depth * wf_pixel_cone_slope(lt2_first_person(v.owner)), 1.0e-4), 0.0);
     v.foliage = (mat.y & (1u << 30u)) != 0u;
     v.foliage_trans = v.foliage ? wf_decode_foliage_trans(pixel) : 0.0;
     v.glint = (mat.z & (1u << 31u)) != 0u;
@@ -1017,7 +1029,7 @@ void wf_ray_read(uint ray_idx, out vec3 origin, out uint packed_flags, out vec3 
     vec2 w_rg = unpackHalf2x16(lt2_buffers[WF_BUF_RAYS].words[6u * s + ray_idx]);
     vec2 w_bc = unpackHalf2x16(lt2_buffers[WF_BUF_RAYS].words[7u * s + ray_idx]);
     weight = vec3(w_rg, w_bc.x);
-    float cx = max(length(pass.camera[0].xyz - origin) * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4);
+    float cx = max(length(pass.camera[0].xyz - origin) * wf_pixel_cone_slope((packed_flags & WF_RAY_FLAG_FIRST_PERSON) != 0u), 1.0e-4);
     cone = vec2(cx, w_bc.y);
 }
 

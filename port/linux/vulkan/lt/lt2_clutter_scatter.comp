@@ -451,10 +451,14 @@ void sample_base_tex(int ti, uint is_grass_name, float u, float v, uint biome, f
                     smoothstep(0.004, 0.025, soil_lin.g - max_rb);
                 if (has_blend_a)
                 {
-                    float blend_g = smoothstep(0.30, 0.66, 1.0 - c.a);
-                    float chroma_ok = smoothstep(0.66, 0.78, g_ratio) *
-                        smoothstep(0.002, 0.018, soil_lin.g - soil_lin.b * 1.15) *
-                        (1.0 - smoothstep(0.22, 0.30, soil_lin.r));
+                    // Allow sunlit yellow-olive grass-to-dirt transition slopes (g_ratio >= 0.58,
+                    // 1 - c.a >= 0.20, red up to 0.32..0.42) to feather short sparse 3D tufts across
+                    // Bungie's entire painted transition band while keeping pure red/tan dirt paths
+                    // (g_ratio ~0.42..0.54, 1 - c.a < 0.18) strictly at 0.0.
+                    float blend_g = smoothstep(0.20, 0.60, 1.0 - c.a);
+                    float chroma_ok = smoothstep(0.58, 0.74, g_ratio) *
+                        smoothstep(0.002, 0.016, soil_lin.g - soil_lin.b * 1.15) *
+                        (1.0 - smoothstep(0.32, 0.42, soil_lin.r));
                     grass_mask = clamp(max(blend_g * chroma_ok, gdom_desert), 0.0, 1.0);
                 }
                 else
@@ -764,11 +768,11 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
     // short sparse trampled verge tufts along borders, 100% lush emerald carpet across meadows).
     if (biome == BIOME_DESERT)
     {
-        if (grass_mask <= 0.14)
+        if (grass_mask <= 0.06)
             return;
-        grass_p = mix(0.24, 1.0, smoothstep(0.14, 0.48, grass_mask));
+        grass_p = mix(0.14, 1.0, smoothstep(0.06, 0.46, grass_mask));
         if (slope_hill > 0.01)
-            grass_p = max(grass_p, smoothstep(0.16, 0.42, grass_mask) * 0.96);
+            grass_p = max(grass_p, smoothstep(0.08, 0.40, grass_mask) * 0.94);
     }
     else if (biome == BIOME_BEACH)
     {
@@ -788,7 +792,9 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
     }
 
     // Natural Path Verge Tapering (Carmack Polish): smooth trampled transition along trail borders
-    float verge_h = mix(0.38, 1.0, smoothstep(0.16, 0.58, grass_mask));
+    float verge_h = (biome == BIOME_DESERT)
+        ? mix(0.30, 1.0, smoothstep(0.08, 0.56, grass_mask))
+        : mix(0.38, 1.0, smoothstep(0.16, 0.58, grass_mask));
 
     // Wave 63C: Blood Gulch (BIOME_DESERT ONLY) shorter yellow-olive grass in the bands where
     // Bungie's painted ground texture blends grass into dirt (patch cover under 0.9); 0 inside
@@ -802,7 +808,7 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
     // --- Ring 2 (Phase 3): Emit LOD2 Far Macro Meadow Mat (proto_id = 3) ---
     if (ring_mode == 2u)
     {
-        if (biome == BIOME_DESERT && grass_mask <= 0.16)
+        if (biome == BIOME_DESERT && grass_mask <= 0.10)
             return;
         uint mc_h = terrain_hash_u32(jh ^ 0x6a09e667u);
         float mc_roll = float(mc_h & 0xFFFFu) * (1.0 / 65535.0);
@@ -933,7 +939,8 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
     emit_instance(vec3(px, py, gt.z), gt.fn, yaw, scale, tint, proto_id, tier, lod_q, soil_pk);
 
     // Steep grassy hillside slope-projection companion clump (Phase 1 LOD0 only; Phase 7 is already 0.06 wu dense)
-    if (!is_micro && grass_mask > 0.16 && gt.fn.z < 0.80 && d2 < 5.50 * 5.50)
+    float hill_min = (biome == BIOME_DESERT) ? 0.08 : 0.16;
+    if (!is_micro && grass_mask > hill_min && gt.fn.z < 0.80 && d2 < 5.50 * 5.50)
     {
         float gxy_len = length(gt.fn.xy);
         if (gxy_len > 1.0e-4)
@@ -957,11 +964,13 @@ void eval_grass_cell(int gx, int gy, bool is_coarse, uint ring_mode)
                     vec3 soil2;
                     float gm2;
                     sample_base_tex(bt2, gt2.is_grass_name, gt2.u, gt2.v, biome, pn2, soil2, gm2);
-                    if (gm2 > 0.16)
+                    if (gm2 > hill_min)
                     {
                         uint p2 = (proto_id ^ 1u) & 1u;
                         float yaw2 = fract(yaw * (1.0 / TWO_PI) + 0.37) * TWO_PI;
-                        float verge2 = mix(0.38, 1.0, smoothstep(0.16, 0.58, gm2));
+                        float verge2 = (biome == BIOME_DESERT)
+                            ? mix(0.30, 1.0, smoothstep(0.08, 0.56, gm2))
+                            : mix(0.38, 1.0, smoothstep(0.16, 0.58, gm2));
                         float bg_yel2 = (biome == BIOME_DESERT)
                             ? (1.0 - smoothstep(0.50, 0.90, desert_grass_cover(bt2, gt2.u, gt2.v)))
                             : 0.0;

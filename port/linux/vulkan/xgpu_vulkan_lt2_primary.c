@@ -1531,7 +1531,9 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 			}
 		}
 	}
-	log_tag = mode | 4 | (fp_active ? 8 : 0);
+	/* Deduplicate by primary mode only (exclude transient fp_active so sniper scope
+	 * toggles, vehicle entry, or death cams do not spam logs every transition). */
+	log_tag = mode | 4;
 	if (prim.logged_mode != log_tag)
 	{
 		prim.logged_mode = log_tag;

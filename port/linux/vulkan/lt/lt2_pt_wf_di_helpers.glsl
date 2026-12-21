@@ -785,7 +785,8 @@ void di_emit_decoupled_vis_v2(PtVertex v, vec3 origin, ivec2 pixel, ivec2 di_px,
             if (nl > 0.0 && fl > 0.0 && vtmax > 0.0)
             {
                 float cloud_sun_t = di_cloud_sun_transmittance(v.p, sun_axis);
-                uint sd_pk = wf_pack_rgb9e5(max(sun.colour.rgb * (cloud_sun_t * nl), vec3(0.0)));
+                float eon = pt_eon_factor(v.n, v.v, l_dir, pt_eon_roughness(v.roughness));
+                uint sd_pk = wf_pack_rgb9e5(max(sun.colour.rgb * (cloud_sun_t * nl * eon), vec3(0.0)));
                 if (sd_pk != 0u)
                 {
                     sun0_dir_pk = packSnorm2x16(wf_oct_encode(l_dir));
@@ -1419,7 +1420,8 @@ void di_emit_inline_vis(PtVertex v, vec3 origin, ivec2 pixel, ivec2 di_px, uvec2
                     if (nl > 0.0 && fl > 0.0 && vtmax > 0.0)
                     {
                         float cloud_sun_t = di_cloud_sun_transmittance(v.p, sun_axis);
-                        uint sd_pk = wf_pack_rgb9e5(max(sun.colour.rgb * (cloud_sun_t * nl), vec3(0.0)));
+                        float eon = pt_eon_factor(v.n, v.v, l_dir, pt_eon_roughness(v.roughness));
+                        uint sd_pk = wf_pack_rgb9e5(max(sun.colour.rgb * (cloud_sun_t * nl * eon), vec3(0.0)));
                         if (sd_pk != 0u)
                         {
                             r_orig = origin + v.face * sun_lift_delta;

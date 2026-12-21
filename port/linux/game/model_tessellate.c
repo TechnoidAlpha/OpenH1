@@ -49,6 +49,7 @@ tires and Scorpion 3D track cleats are preserved untouched):
 #include "actor_chief_geo.h"
 #include "mcc_sha256.h"
 #include "model_tessellate.h"
+#include "../src/port_config.h"
 #include "scenery_rock.h"
 #include "scenery_frag.h"
 #include "scenery_flora.h"
@@ -737,12 +738,21 @@ static boolean mtess_match_shade(char const *raw_name, char const *folded_name, 
 	return scenery_shade_is_model(folded_name) ? TRUE : FALSE;
 }
 
+static boolean mtess_frag_host_decal_only(void)
+{
+	return (mtess_host_refine_active() && config_boolean("display.ray_traced_lighting")) ? TRUE : FALSE;
+}
+
 static boolean mtess_match_frag_grenade(char const *raw_name, char const *folded_name, int *out_variant)
 {
 	(void)raw_name;
 	(void)out_variant;
-	/* Wave 22A: Migrated to 64-bit Vulkan host FP32 declarative generic PN */
-	if (mtess_host_refine_active())
+	/* Wave 22A: Opaque frag metal/plastic parts moved to 64-bit Vulkan host refine
+	 * (rt_mesh_refine.c), and fp_weapon_finish.glsl renders the stencil directly on
+	 * the opaque body in RT/PT mode. Keep matching frag grenade in RT/PT mode ONLY
+	 * to collapse the redundant transparent frag decal quad; in Classic mode leave
+	 * the stock decal intact. */
+	if (mtess_host_refine_active() && !config_boolean("display.ray_traced_lighting"))
 		return FALSE;
 	return (strcmp(folded_name, "weapons/frag grenade/frag grenade") == 0 ||
 		strcmp(folded_name, "weapons/frag grenade/fp/fp") == 0) ? TRUE : FALSE;
@@ -1012,12 +1022,15 @@ static int mtess_shader_frag_grenade(
 	(void)is_transparent;
 	(void)is_decal;
 	fold_tag_name(shader_name, folded_s, sizeof(folded_s));
-	if (strcmp(folded_s, "weapons/frag grenade/shaders/frag metal") == 0)
-		return _mtess_frag_role_body;
-	if (strcmp(folded_s, "weapons/frag grenade/shaders/frag plastic") == 0)
-		return _mtess_frag_role_upper;
 	if (strcmp(folded_s, "weapons/frag grenade/shaders/frag decal") == 0)
 		return _mtess_frag_role_decal;
+	if (!mtess_frag_host_decal_only())
+	{
+		if (strcmp(folded_s, "weapons/frag grenade/shaders/frag metal") == 0)
+			return _mtess_frag_role_body;
+		if (strcmp(folded_s, "weapons/frag grenade/shaders/frag plastic") == 0)
+			return _mtess_frag_role_upper;
+	}
 	*out_skip = TRUE;
 	return _mtess_frag_role_none;
 }
@@ -6399,6 +6412,8 @@ static boolean mtess_refine_frag_grenade(
 	}
 	if (shader_role == _mtess_frag_role_none)
 		return FALSE;
+	if (mtess_host_refine_active() && shader_role != _mtess_frag_role_decal)
+		return FALSE;
 	if (!process_frag_grenade_part(part, shader_role, lod_slot,
 			ctx->frag_lod0_upper_pos, ctx->frag_lod0_upper_vcount,
 			ctx->frag_lod0_upper_tris, ctx->frag_lod0_upper_tcount,
@@ -6770,15 +6785,23 @@ void model_tessellate_tags_loaded(void)
 {
 	struct mtess_global_stats global_stats;
 	struct mtess_study_stats study_stats[MTESS_STUDY_COUNT];
+	boolean host_refine = mtess_host_refine_active();
 	boolean tess_on = model_tessellation_enabled();
-	boolean attach_on = model_attachments_enabled();
+	boolean attach_on = host_refine ? FALSE : model_attachments_enabled();
 	long tag_idx;
 	size_t si;
 
-	if (mtess_host_refine_active())
+	if (host_refine)
+	{
+		/* Opaque geometry refinement runs on the 64-bit host; only collapse the
+		 * redundant transparent frag grenade decal when RT/PT + Frag R2 are active. */
+		if (!tess_on || !frag_grenade_r2_enabled() || !config_boolean("display.ray_traced_lighting"))
+			return;
+	}
+	else if (!tess_on && !attach_on)
+	{
 		return;
-	if (!tess_on && !attach_on)
-		return;
+	}
 	if (!global_d3d_device || !global_tag_instances || global_tag_count <= 0)
 		return;
 
@@ -6814,6 +6837,8 @@ void model_tessellate_tags_loaded(void)
 		{
 			struct mtess_study_desc const *cand = &g_mtess_studies[si];
 
+			if (host_refine && strcmp(cand->name, "scenery_frag") != 0)
+				continue;
 			if (cand->is_enabled && !cand->is_enabled())
 				continue;
 			if (cand->prefix && strncmp(ctx.folded_name, cand->prefix, strlen(cand->prefix)) != 0)
@@ -6905,7 +6930,7 @@ void model_tessellate_tags_loaded(void)
 
 				if (!perm)
 					continue;
-				for (lod_slot = (long)study->max_lod; lod_slot >= (long)study->min_lod; lod_slot--)
+				for (lod_slot = (long)study->max_lod; lod_slot >= (host_refine ? 0L : (long)study->min_lod); lod_slot--)
 				{
 					short geom_idx = perm->geometry_indices[lod_slot];
 					struct mtess_model_geometry *geom;
@@ -7001,8 +7026,11 @@ void model_tessellate_tags_loaded(void)
 		}
 		else if (strcmp(study->name, "scenery_frag") == 0)
 		{
-			platform_log("scenery_frag: rebuilt %ld frag grenade R2 parts (%ld -> %ld tris)",
-				st->parts, st->old_tris, st->new_tris);
+			platform_log("scenery_frag: %s %ld frag grenade R2 %s (%ld -> %ld tris)",
+				host_refine ? "collapsed" : "rebuilt",
+				st->parts,
+				host_refine ? "decal parts" : "parts",
+				st->old_tris, st->new_tris);
 		}
 		else if (!(study->flags & MTESS_STUDY_FLAG_CUSTOM_LOG))
 		{
@@ -7019,7 +7047,7 @@ void model_tessellate_tags_loaded(void)
 
 	/* Campaign Master Chief R15 multi-tier procedural geometry & bone attachments.
 	Runs after generic tessellation and shares LIFO backup/unload lifecycle. */
-	if (tess_on && actor_chief_geo_enabled())
+	if (!host_refine && tess_on && actor_chief_geo_enabled())
 	{
 		long initial_tag_count = global_tag_count;
 

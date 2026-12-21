@@ -163,24 +163,38 @@ void main()
     vec3 surf_n = normalize(-view_ray + cam_r * (n_view.x * 0.85) - cam_d * (n_view.y * 0.85));
     vec3 refl_dir = reflect(view_ray, surf_n);
 
-    float fresnel_pow = pow(fresnel_edge, 3.2);
-    float schlick = 0.025 + 0.34 * fresnel_pow;
+    // Authored camo tint chromaticity (standard vs hyper-stealth). Halo's active_camouflage_tint_color
+    // (~0.35-0.55 sRGB blue-grey) was authored for a gamma-space framebuffer multiply, not a linear
+    // absorption coefficient; raising it to pow(..., 2.2) crushes linear transmission to ~0.10-0.20
+    // (a dark charcoal ghost at close FP viewmodel range where dist_falloff ~= 1.0). Extract the
+    // authored hue and map to physically bright optical glass transmission (76%-94% clear, deepening
+    // gently toward the authored cool tint along thicker grazing edges).
+    vec3 tint_srgb = clamp(tint_w.rgb, 0.0, 1.0);
+    float tint_peak = max(tint_srgb.r, max(tint_srgb.g, tint_srgb.b));
+    vec3 tint_hue = (tint_peak > 1.0e-3) ? (tint_srgb / tint_peak) : vec3(1.0);
+    float tint_luma = dot(tint_srgb, vec3(0.2126, 0.7152, 0.0722));
+    float clarity = mix(0.76, 0.94, clamp(tint_luma, 0.0, 1.0));
+    float chroma_w = mix(0.22, 0.48, fresnel_edge);
+    vec3 glass_trans = clarity * mix(vec3(1.0), tint_hue, chroma_w);
+    vec3 transmittance = mix(vec3(1.0), glass_trans, clamp(tint_w.a, 0.0, 1.0));
+
+    // Dielectric metamaterial Schlick Fresnel (F0 ~= 0.04, smooth rim ramp across curved bevels)
+    // + indoor-safe PT sky/environment and local bounce grazing shimmer.
+    float fresnel_rim = pow(fresnel_edge, 2.2);
+    float schlick = 0.04 + 0.42 * fresnel_rim;
     vec3 sky_env = camo_sample_sky(refl_dir);
     // Modulate sky specular by local refracted scene brightness so indoor cloaked units
     // don't glow with bright outdoor sky reflections inside dark corridors.
     float bg_lum = sky_luminance(refracted_hdr);
-    float env_cap = clamp(bg_lum * 0.65 + 0.08, 0.08, 2.5);
+    float env_cap = clamp(bg_lum * 1.15 + 0.14, 0.14, 3.0);
     float sky_lum = sky_luminance(sky_env);
     vec3 env_spec = (sky_lum > env_cap) ? (sky_env * (env_cap / max(sky_lum, 1.0e-5))) : sky_env;
-    // Blend with cool refracted local ambient bounce for authentic metamaterial rim sheen indoors & out.
-    vec3 local_bounce = refracted_hdr * 0.35 + vec3(0.015, 0.025, 0.038) * clamp(bg_lum + 0.25, 0.25, 2.0);
-    vec3 spec_hdr = mix(local_bounce, env_spec, 0.55) * (schlick * intensity);
+    // Blend with cool refracted local ambient bounce for crisp refractive glass shimmer indoors & out.
+    vec3 local_bounce = refracted_hdr * 0.55 + tint_hue * (0.045 * clamp(bg_lum * 1.2 + 0.35, 0.35, 2.5));
+    vec3 spec_hdr = mix(local_bounce, env_spec, 0.50) * (schlick * intensity);
 
-    // Linearized Halo authored active-camo tint (preserves standard vs hyper-stealth art direction).
-    vec3 tint_lin = pow(clamp(tint_w.rgb, 0.0, 1.0), vec3(2.2));
-    vec3 transmittance = mix(vec3(1.0), tint_lin, clamp(tint_w.a, 0.0, 1.0));
-    // Energy-conserving refraction transmission + grazing specular sheen.
-    vec3 camo_hdr = refracted_hdr * transmittance * (1.0 - 0.28 * schlick) + spec_hdr;
+    // Energy-conserving refraction transmission + grazing dielectric glass sheen.
+    vec3 camo_hdr = refracted_hdr * transmittance * (1.0 - 0.18 * schlick) + spec_hdr;
 
     // Composite into linear HDR screen target (full cloak replaces, partial cloak blends over base model).
     vec4 cur_scr = texelFetch(lt2_float[LT2_TRANSP_SCREEN], pixel, 0);

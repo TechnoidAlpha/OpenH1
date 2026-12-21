@@ -112,6 +112,17 @@ bool sharc_alt_normal_bin(vec3 face, out uint alt_bin)
     return a.y >= 0.65 * a.z;
 }
 
+// Scale SHaRC effective distance by vertical FOV (1.0 across all standard unscoped FOVs
+// >= 70 deg H-FOV at 16:9 where tan(fov_y/2) >= 0.38; shrinks down to 0.25 under 4x-10x
+// sniper scope zoom) so zoomed distant terrain/foliage gets appropriately finer voxels
+// instead of collapsing the entire zoomed viewport into a few giant 2.4-4.8 wu buckets.
+float sharc_fov_scale()
+{
+    float axis_len = max(length(camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz)), 1.0e-4);
+    float tan_y = length(pass.camera[3].xyz) / axis_len;
+    return clamp(tan_y * (1.0 / 0.38), 0.25, 1.0);
+}
+
 // Compute adaptive distance-based 64-bit collision-free spatial key and initial bucket index
 // for an explicit quantized normal bin and LOD bias.
 // Returns uvec3(key_lo, key_hi, base_idx):
@@ -120,7 +131,7 @@ bool sharc_alt_normal_bin(vec3 face, out uint alt_bin)
 //   .z = base_idx in [0, SHARC_BUCKETS - 1]
 uvec3 sharc_hash_key_bin(vec3 p, uint norm_bin, vec3 cam_pos, int lod_bias)
 {
-    float dist = length(p - cam_pos);
+    float dist = length(p - cam_pos) * sharc_fov_scale();
     float target_cell = max(SHARC_BASE_CELL, dist * SHARC_DIST_SCALE);
     int lod = clamp(int(floor(log2(target_cell / SHARC_BASE_CELL))) + lod_bias, 0, SHARC_MAX_LOD);
     float cell = SHARC_BASE_CELL * exp2(float(lod));
@@ -163,7 +174,7 @@ vec3 sharc_decode_cell_center(uint key_lo, uint key_hi, out float cell_size)
 
 float sharc_cell_size(vec3 p, vec3 cam_pos)
 {
-    float dist = length(p - cam_pos);
+    float dist = length(p - cam_pos) * sharc_fov_scale();
     float target_cell = max(SHARC_BASE_CELL, dist * SHARC_DIST_SCALE);
     int lod = clamp(int(floor(log2(target_cell / SHARC_BASE_CELL))), 0, SHARC_MAX_LOD);
     return SHARC_BASE_CELL * exp2(float(lod));

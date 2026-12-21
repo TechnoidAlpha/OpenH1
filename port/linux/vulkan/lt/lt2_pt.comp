@@ -20,6 +20,7 @@ struct PtVertex
     vec2 cone;
     float roughness;
     uint triangle, owner, instance;
+    bool foliage;
 };
 
 float pt_lamp_target(PtVertex v, vec3 f, vec3 y, uint lamp);
@@ -76,12 +77,24 @@ vec3 pt_specular(PtVertex v, vec3 l)
     return pt_fresnel(v, dot(v.v, h)) * (alpha2 * vis / max(den * den, 1.0e-14));
 }
 
+// Authoritative foliage leaf test matching wf_is_foliage_material (lt2_pt_wf_layout.glsl).
+bool pt_is_foliage_material(uint material)
+{
+    if (material >= LT2_MATERIALS_MOST)
+        return false;
+    uint pbr_flags = LT2_PBR_WORD(material, 1u);
+    if ((pbr_flags & 1u) != 0u)
+        return (pbr_flags & (1u << 3u)) != 0u;
+    uint at = HIT_MATERIALS + (material << 4);
+    return table.words[at + 1u] == 4u && (table.words[at + 2u] & 3u) == 3u;
+}
+
 // Roughness-attenuated single-interface transmission keeps bumped/satin metals and grazing walls
 // from crushing their diffuse layer to black while remaining energy-bounded.
 vec3 pt_diffuse_share(PtVertex v, vec3 l)
 {
-    // EON's rough-diffuse factor (pt_eon.glsl), as the wavefront path tracer's
-    float eon = pt_eon_factor(v.n, v.v, l, pt_eon_roughness(v.roughness));
+    // EON's rough-diffuse factor (pt_eon.glsl; Lambert for foliage, matching lt2_pt_wf_brdf.glsl)
+    float eon = v.foliage ? 1.0 : pt_eon_factor(v.n, v.v, l, pt_eon_roughness(v.roughness));
     if (all(equal(max(v.f0, v.f90), vec3(0.0))))
         return vec3(eon);
     vec3 f90_eff = mix(v.f90, v.f0, v.roughness * v.roughness * 0.65);
@@ -327,6 +340,7 @@ void pt_path(PtVertex v, uint primary_paths, uint path_index, inout uint h, inou
                 m.environment_mask.r < 0.0 ? m.mask : -1.0, v.f0, v.f90);
             pt_cube_tint(material, v.f0, v.f90);
             v.roughness = pt_roughness(material, m.roughness, m.authored_roughness, max(m.environment_mask.r, 0.0));
+            v.foliage = pt_is_foliage_material(material);
         }
         if (specular_path) specular_sum += weight * emission;
         else diffuse_sum += weight * emission;
@@ -365,6 +379,7 @@ void pt_shade(ivec2 pixel, out vec4 result_d, out vec4 result_s)
         lt2_pt_guide_reflectance(material, guide, lt2_fetch(LT2_IMAGE_SPECULAR_ALBEDO, pixel), v.f0, v.f90);
         pt_cube_tint(material, v.f0, v.f90);
         v.roughness = pt_roughness(material, float((guide.z >> 16) & 255u)/255.0, (guide.z & 0xc000u) == 0xc000u, pt_guide_coverage(guide));
+        v.foliage = pt_is_foliage_material(material);
         primary_roughness = v.roughness;
         v.diffuse = vec3(1.0);
         v.cone = vec2(max(length(pass.camera[0].xyz - v.p) * 2.0 / max(float(pass.size.y),1.0), 1.0e-4), 0.0);

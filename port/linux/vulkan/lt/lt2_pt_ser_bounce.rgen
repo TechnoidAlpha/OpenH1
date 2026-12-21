@@ -89,9 +89,9 @@ layout(location = 0) rayPayloadEXT SerPayload payload;
 
 // Single-eval SHaRC LOD + cell size + key helpers (bit-identical to lt2_pt_sharc.glsl,
 // avoiding 3-6 redundant SFU sqrt/log2/exp2 chains per ray across jitter/center/alt/LOD+1).
-int ser_sharc_cell_lod(vec3 p, vec3 eye, out float cell_sz)
+int ser_sharc_cell_lod(vec3 p, vec3 eye, float fov_scale, out float cell_sz)
 {
-    float dist = length(p - eye);
+    float dist = length(p - eye) * fov_scale;
     float target_cell = max(SHARC_BASE_CELL, dist * SHARC_DIST_SCALE);
     int lod = clamp(int(floor(log2(target_cell / SHARC_BASE_CELL))), 0, SHARC_MAX_LOD);
     cell_sz = SHARC_BASE_CELL * exp2(float(lod));
@@ -121,7 +121,7 @@ vec3 ser_sharc_jitter_with_cell(vec3 p, vec3 face, float cell, vec2 xi)
 }
 
 bool ser_sharc_bounce(vec3 p, vec3 jittered, vec3 face, vec3 eye, int base_lod, float cell_sz,
-    bool refresh, bool allow_fallback, bool allow_coarse, out vec3 radiance)
+    float fov_scale, bool refresh, bool allow_fallback, bool allow_coarse, out vec3 radiance)
 {
     radiance = vec3(0.0);
     if (any(isnan(jittered)) || any(isinf(jittered)) || any(isnan(eye)) || any(isinf(eye)))
@@ -142,7 +142,8 @@ bool ser_sharc_bounce(vec3 p, vec3 jittered, vec3 face, vec3 eye, int base_lod, 
     // On sloped outdoor terrain/cliffs/foliage, tangent-plane jitter frequently steps into an
     // empty neighbor voxel: fall back to the exact unjittered cell with the same age/sample
     // policy, then bridge 45-degree cube-face normal bin seams (zero indoor corner leak),
-    // and finally try the coarser LOD+1 cell when far enough away.
+    // and finally try the coarser LOD+1 (and LOD+2 when sniper-zoomed so newly scoped frames
+    // immediately reuse warm unscoped voxels with zero cold-cache rchit spike).
     uvec3 center = ser_sharc_key_from_lod(p, norm_bin, base_lod, cell_sz);
     if (any(notEqual(key.xy, center.xy)) &&
         sharc_query_key(center, SHARC_MIN_SAMPLES, 255u, radiance, stable))
@@ -161,8 +162,17 @@ bool ser_sharc_bounce(vec3 p, vec3 jittered, vec3 face, vec3 eye, int base_lod, 
         return false;
     int coarse_lod = min(base_lod + 1, SHARC_MAX_LOD);
     float coarse_cell = (coarse_lod == base_lod) ? cell_sz : (cell_sz * 2.0);
-    return sharc_query_key(ser_sharc_key_from_lod(p, norm_bin, coarse_lod, coarse_cell),
-        SHARC_MIN_SAMPLES, 64u, radiance, stable);
+    if (sharc_query_key(ser_sharc_key_from_lod(p, norm_bin, coarse_lod, coarse_cell),
+        SHARC_MIN_SAMPLES, 64u, radiance, stable))
+        return true;
+    if (fov_scale < 0.65 && base_lod + 2 <= SHARC_MAX_LOD)
+    {
+        int zoom_lod = base_lod + 2;
+        float zoom_cell = cell_sz * 4.0;
+        return sharc_query_key(ser_sharc_key_from_lod(p, norm_bin, zoom_lod, zoom_cell),
+            SHARC_MIN_SAMPLES, 64u, radiance, stable);
+    }
+    return false;
 }
 
 // 6-FMA branchless ray-AABB slab test against [bmin, bmax] over segment [0, tmax].
@@ -439,7 +449,7 @@ bool ser_inline_gen_ray(ivec2 pixel, uint local_idx, uint di_pixels, uint ray_st
         return false;
     }
 
-    float glossy_cy = max(v.roughness * v.roughness, min(2.0 / max(float(pass.size.y), 1.0), 0.006));
+    float glossy_cy = max(v.roughness * v.roughness, min(wf_pixel_cone_slope(first_person), 0.006));
     float cy = clamp(glossy ? glossy_cy : wf_cone_spread(1.0 / LT2_BAKE_PI), 0.0, 65504.0);
     out_origin = origin;
     out_dir = ray;
@@ -1032,7 +1042,7 @@ void main()
                 {
                     if (!have_cone_x && (crisp_glass || do_glow))
                     {
-                        cone.x = max(length(pass.camera[0].xyz - origin) * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4);
+                        cone.x = max(length(pass.camera[0].xyz - origin) * wf_pixel_cone_slope((packed_flags & WF_RAY_FLAG_FIRST_PERSON) != 0u), 1.0e-4);
                         have_cone_x = true;
                     }
                     payload.cone_x = cone.x;
@@ -1130,11 +1140,18 @@ void main()
                     // share isotropic diffuse SHaRC directly without extra material-table reads.
                     bool sharc_eligible = (is_bsp || is_still_scenery) && (!specular_path || (!delta && cone.y >= 0.20));
                     // Warp-coherent SHaRC refresh: keeps exact 1/32 soft + 1/128 hard refresh rate (1/64 + 1/256
-                    // above 4.5M px) while letting 31/32 warps stay 100% warm-SHaRC without single-lane rchit spills
-                    // and activating subgroup atomic coalescing inside sharc_add_sample on refresh warps.
+                    // above 4.5M px, or under deep sniper zoom where pixels concentrate into 16x-64x smaller
+                    // solid angle) while letting 31/32 (or 63/64) warps stay 100% warm-SHaRC without single-lane
+                    // rchit spills and activating subgroup atomic coalescing inside sharc_add_sample on refresh warps.
+                    float fov_scale = sharc_fov_scale();
                     uint px_area = uint(pass.size.x) * uint(pass.size.y);
                     uint refresh_mask = px_area > 4500000u ? 63u : 31u;
                     uint hard_refresh_mask = px_area > 4500000u ? 255u : 127u;
+                    if (fov_scale < 0.50)
+                    {
+                        refresh_mask = (refresh_mask << 1u) | 1u;
+                        hard_refresh_mask = (hard_refresh_mask << 1u) | 1u;
+                    }
                     uint refresh_phase = (SER_SPEC_INLINE_RAYGEN != 0u)
                         ? (((gl_LaunchIDEXT.x >> 3u) + (gl_LaunchIDEXT.y >> 2u) * 37u) ^ own.seed.x)
                         : ((ray_idx >> 5u) ^ own.seed.x);
@@ -1183,7 +1200,7 @@ void main()
                         {
                             vec3 eye = pass.camera[0].xyz;
                             float cell_sz;
-                            int base_lod = ser_sharc_cell_lod(b1_hit_p, eye, cell_sz);
+                            int base_lod = ser_sharc_cell_lod(b1_hit_p, eye, fov_scale, cell_sz);
 
                             bool do_sharc_probe = false;
                             bool probe_refresh = false;
@@ -1195,20 +1212,20 @@ void main()
                             if (try_sharc)
                             {
                                 // Outdoors (sun + sky active), downward grass-blade transmission rays and
-                                // low-blade bounce rays hit upward BSP soil / foliage canopy at 0.005..0.06 wu;
-                                // allow those diffuse hits to resolve directly from SHaRC while preserving
-                                // exact hit_t >= 0.06 on all indoor rooms and vertical/ceiling corners.
+                                // intra-canopy foliage bounce rays hit upward BSP soil / pine scenery at
+                                // 0.005..0.06 wu; allow those diffuse hits to resolve directly from SHaRC
+                                // while preserving exact hit_t >= 0.06 on indoor rooms and vertical/ceiling corners.
                                 bool outdoor_diff = !specular_path && lt2_sun_count() > 0 &&
                                     lt2_buffers[WF_BUF_COUNTS].words[12] != 0u;
                                 float min_t = 0.06;
                                 if (outdoor_diff)
-                                    min_t = (is_bsp && hit_face.z > 0.35) ? 0.005 : (is_still_scenery ? 0.015 : 0.06);
+                                    min_t = (is_bsp && hit_face.z > 0.35) ? 0.005 : (is_still_scenery ? 0.005 : 0.06);
                                 bool footprint_ok = hit_t >= min_t;
                                 if (footprint_ok && specular_path)
                                 {
                                     if (!have_cone_x)
                                     {
-                                        cone.x = max(length(eye - origin) * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4);
+                                        cone.x = max(length(eye - origin) * wf_pixel_cone_slope((packed_flags & WF_RAY_FLAG_FIRST_PERSON) != 0u), 1.0e-4);
                                         have_cone_x = true;
                                     }
                                     footprint_ok = (cone.x + 2.0 * cone.y * hit_t) >= cell_sz;
@@ -1218,14 +1235,17 @@ void main()
                                     do_sharc_probe = true;
                                     probe_refresh = refresh;
                                     probe_allow_fallback = !specular_path;
-                                    probe_allow_coarse = hit_t >= ((outdoor_diff && hit_face.z > 0.20) ? cell_sz : (2.0 * cell_sz));
+                                    probe_allow_coarse = (outdoor_diff && is_still_scenery && fov_scale < 0.75) ||
+                                        hit_t >= ((outdoor_diff && (hit_face.z > 0.20 || is_still_scenery))
+                                            ? (is_still_scenery ? 0.5 * cell_sz : cell_sz)
+                                            : (2.0 * cell_sz));
                                 }
                             }
                             else if (try_glossy_sharc)
                             {
                                 if (!have_cone_x)
                                 {
-                                    cone.x = max(length(eye - origin) * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4);
+                                    cone.x = max(length(eye - origin) * wf_pixel_cone_slope((packed_flags & WF_RAY_FLAG_FIRST_PERSON) != 0u), 1.0e-4);
                                     have_cone_x = true;
                                 }
                                 // cone.y stores GGX alpha = r^2; physical GGX lobe footprint diameter is ~2 * alpha * hit_t.
@@ -1288,7 +1308,7 @@ void main()
                                 vec3 query_p = ser_sharc_jitter_with_cell(b1_hit_p, hit_face, cell_sz, jxi);
                                 vec3 cached_rad;
                                 if (ser_sharc_bounce(b1_hit_p, query_p, hit_face, eye, base_lod, cell_sz,
-                                    probe_refresh, probe_allow_fallback, probe_allow_coarse, cached_rad))
+                                    fov_scale, probe_refresh, probe_allow_fallback, probe_allow_coarse, cached_rad))
                                 {
                                     if (gi_capture)
                                         wf_gi_store_init(ray_pixel, b1_hit_p - origin, max(hit_t, 1.0e-4), h_through * cached_rad, hit_face);
@@ -1342,7 +1362,7 @@ void main()
                                     unpackHalf2x16(w_bc_word).x);
                             }
                             if (!have_cone_x)
-                                cone.x = max(length(pass.camera[0].xyz - origin) * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4);
+                                cone.x = max(length(pass.camera[0].xyz - origin) * wf_pixel_cone_slope((packed_flags & WF_RAY_FLAG_FIRST_PERSON) != 0u), 1.0e-4);
                         }
 
                         ser_hint = mat_id & 63u;
@@ -1572,13 +1592,16 @@ void main()
                             {
                                 vec3 hit2_p = b2_origin + b2_dir * hit2_t;
                                 vec3 eye2 = pass.camera[0].xyz;
+                                float fov2 = sharc_fov_scale();
                                 float cell2;
-                                int lod2 = ser_sharc_cell_lod(hit2_p, eye2, cell2);
+                                int lod2 = ser_sharc_cell_lod(hit2_p, eye2, fov2, cell2);
+                                bool b2_far = length(b2_origin - eye2) > 40.0;
                                 bool b2_sharc_ok = !b2_glossy;
                                 if (b2_glossy)
                                 {
                                     float ggx_diam2 = b2_cone.x + 2.0 * b2_cone.y * hit2_t;
-                                    if (hit2_t > 0.55 * cell2 && ggx_diam2 >= cell2)
+                                    float min_t2 = (playable && b2_far) ? (0.35 * cell2) : (0.55 * cell2);
+                                    if (hit2_t > min_t2 && (ggx_diam2 >= cell2 || (playable && b2_far && b2_cone.y >= 0.04)))
                                     {
                                         uint m2w = table.words[mats2 + (prim2 >> 1u)];
                                         uint m2 = (m2w >> ((prim2 & 1u) << 4u)) & 0xFFFFu;
@@ -1618,7 +1641,7 @@ void main()
                                         if (any(notEqual(qk2.xy, ck2.xy)))
                                             hit_s2 = sharc_query_key(ck2, SHARC_MIN_SAMPLES, 255u, cached2, unused_s2);
                                     }
-                                    if (!hit_s2 && !b2_glossy)
+                                    if (!hit_s2 && (!b2_glossy || (!b2_delta && (b2_cone.y >= 0.04 || b2_far))))
                                     {
                                         uint alt2;
                                         if (sharc_alt_normal_bin(face2, alt2))
@@ -1633,6 +1656,11 @@ void main()
                                             int clod2 = min(lod2 + 1, SHARC_MAX_LOD);
                                             float ccell2 = (clod2 == lod2) ? cell2 : (cell2 * 2.0);
                                             hit_s2 = sharc_query_key(ser_sharc_key_from_lod(hit2_p, nbin2, clod2, ccell2),
+                                                SHARC_MIN_SAMPLES, 255u, cached2, unused_s2);
+                                        }
+                                        if (!hit_s2 && fov2 < 0.65 && lod2 + 2 <= SHARC_MAX_LOD)
+                                        {
+                                            hit_s2 = sharc_query_key(ser_sharc_key_from_lod(hit2_p, nbin2, lod2 + 2, cell2 * 4.0),
                                                 SHARC_MIN_SAMPLES, 255u, cached2, unused_s2);
                                         }
                                     }
@@ -1664,7 +1692,9 @@ void main()
                             }
                         }
 
-                        if (full_b2_active && !b2_cached && !b2_backface && attrs2 != 0u && !b2_sharc_only)
+                        bool skip_far_b2_rchit = playable && !b2_delta && b2_glossy &&
+                            length(b2_origin - pass.camera[0].xyz) > 40.0;
+                        if (full_b2_active && !b2_cached && !b2_backface && attrs2 != 0u && !b2_sharc_only && !skip_far_b2_rchit)
                         {
                             uint mat2_word = table.words[table.words[rec2 + 2u] + (prim2 >> 1u)];
                             uint mat2_id = (mat2_word >> ((prim2 & 1u) << 4u)) & 0xFFFFu;
