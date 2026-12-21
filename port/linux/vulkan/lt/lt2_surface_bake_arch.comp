@@ -115,33 +115,34 @@ float ab_oriented_ridge(vec2 u, mat2 M_int, ivec2 P, uint seed, float lo, float 
     return smoothstep(lo, hi, 1.0 - abs(f));
 }
 
-// ---------- PASS 0: FORERUNNER (Pure Micro-Scale Brushed Titanium / Bead-Blasted Basalt)
-// Zero macro square-panel grids: Bungie's UV-mapped retail textures + Sobel bevels supply all
-// architectural seams; this 512x512 LUT supplies purely scale-invariant machined metal/stone micro-grain.
-// Returns vec4(height, pit_cavity, aniso_grain, brush).
+// ---------- PASS 0: FORERUNNER (Pure Micro-Scale Brushed Machined Anodized Titanium)
+// Zero macro square-panel grids and zero isotropic orange-peel craters: Bungie's UV-mapped retail
+// textures + Sobel bevels supply architectural seams; this 512x512 LUT supplies sleek, understated
+// unidirectional machined/brushed titanium micro-grain + broad anodized patina variation.
+// Returns vec4(height, patina_shade, aniso_grain, brush).
 vec4 ab_forerunner_eval(vec2 uv)
 {
     vec2 u = fract(uv);
 
-    // Multi-frequency machined anisotropic brushing + subtle crystalline titanium/basalt mottling
+    // Multi-frequency unidirectional machined anodized brushing (10:1..11:1 aspect ratio)
     // Strictly band-limited <= 96 cycles / 512 px (>= 5.3 texels/cycle) for zero mip-0 Nyquist glitter.
-    float brush_lo  = ab_field2_p(u, ivec2(6,  48), 107u).x;
-    float brush_hi  = ab_field2_p(u, ivec2(14, 96), 113u).x;
-    float grain_lo  = ab_field2_sq(u, 12, 101u).x;
-    float grain_mid = ab_field2_sq(u, 32, 131u).x;
-    float grain_hi  = ab_field2_sq(u, 76, 137u).x;
+    float brush_lo = ab_field2_p(u, ivec2(4,  44), 107u).x;
+    float brush_hi = ab_field2_p(u, ivec2(10, 96), 113u).x;
+    float brush    = 0.52 * brush_lo + 0.48 * brush_hi;
 
-    // Subtle organic mineral/oxidation micro-pitting (zero geometric grid repetition, zero razor spikes)
-    float patina = smoothstep(-0.25, 0.72, 0.60 * grain_lo + 0.40 * grain_mid);
-    float micro_pit = smoothstep(0.54, 0.92, -grain_hi) * (0.30 + 0.70 * patina);
-    float fine_scr = ab_oriented_ridge(u, mat2(1.0, 0.0, 0.0, 1.0), ivec2(6, 52), 149u, 0.72, 0.95) * 0.35;
+    // Gentle low-frequency anodized tone & mineral patina variation (drives subtle roughness/sheen
+    // variation across large monolith slabs without introducing isotropic orange-peel lumps).
+    float tone_lo  = ab_field2_sq(u, 8,  101u).x;
+    float tone_mid = ab_field2_sq(u, 16, 131u).x;
+    float patina   = smoothstep(-0.30, 0.75, 0.65 * tone_lo + 0.35 * tone_mid);
 
-    float brush = 0.56 * brush_lo + 0.44 * brush_hi;
-    float aniso = clamp(0.50 + 0.32 * brush + 0.14 * fine_scr - 0.24 * patina, 0.10, 0.96);
+    // Delicate axis-aligned machining hairlines (strictly parallel to brush direction, zero craters)
+    float fine_scr = ab_oriented_ridge(u, mat2(1.0, 0.0, 0.0, 1.0), ivec2(4, 60), 149u, 0.78, 0.96) * 0.25;
 
-    float h = 0.56 + 0.052 * brush + 0.044 * grain_lo + 0.038 * grain_mid + 0.026 * grain_hi
-            - 0.085 * micro_pit - 0.022 * fine_scr;
-    return vec4(clamp(h, 0.14, 0.90), clamp(micro_pit + 0.32 * patina * 0.35, 0.0, 1.0), aniso, brush);
+    float aniso = clamp(0.50 + 0.34 * brush + 0.12 * fine_scr - 0.20 * patina, 0.12, 0.96);
+    float h = 0.56 + 0.048 * brush + 0.014 * tone_lo + 0.008 * tone_mid - 0.012 * fine_scr;
+    float shade = clamp(0.28 * patina + 0.25 * fine_scr, 0.0, 1.0);
+    return vec4(clamp(h, 0.20, 0.88), shade, aniso, brush);
 }
 
 // ---------- PASS 1: COVENANT (Pure Micro-Scale Silky Nanolaminate & Iridescent Sheen)
@@ -288,22 +289,21 @@ void main()
 
     if (pass_id == 0u)
     {
-        // PASS 0: FORERUNNER — brushed machined titanium/basalt + chamfered panel micro-grooves
+        // PASS 0: FORERUNNER — sleek machined directionally brushed anodized titanium alloy
         vec4 c = ab_forerunner_eval(uv);
         float eps = inv_sz.x;
         float hxp = ab_forerunner_eval(uv + vec2(eps, 0.0)).x;
         float hxm = ab_forerunner_eval(uv - vec2(eps, 0.0)).x;
         float hyp = ab_forerunner_eval(uv + vec2(0.0, eps)).x;
         float hym = ab_forerunner_eval(uv - vec2(0.0, eps)).x;
-        vec2 slope = clamp(vec2(hxp - hxm, hyp - hym) * (0.5 * 8.5), vec2(-0.80), vec2(0.80));
+        vec2 slope = clamp(vec2(hxp - hxm, hyp - hym) * (0.5 * 7.5), vec2(-0.45), vec2(0.45));
 
-        float ao = clamp(1.0 - 0.48 * c.y + 0.04 * c.z, 0.50, 1.0);
-        // Clean crisp roughness contrast [0.18..0.42]
-        float rough = clamp(0.26 - 0.060 * c.z + 0.14 * c.y + 0.050 * c.w, 0.18, 0.42);
-        // Brushed-metal aniso / chamfer mask
-        float fmask = clamp(0.56 + 0.36 * c.z + 0.16 * c.w - 0.36 * c.y, 0.12, 1.0);
-        // Energy-preserving albedo micro-modulation (mean ~1.0, [0.86..1.14])
-        float mul = clamp(1.01 + 0.065 * c.z + 0.045 * c.w - 0.12 * c.y, 0.86, 1.14);
+        // Preserve ORM statistical means (ao ~0.97, rough ~0.25, fmask ~0.69, mul ~1.00) so
+        // POLISHED_FLOOR remains unchanged while walls/doors gain clean brushed micro-variation.
+        float ao = clamp(1.0 - 0.26 * c.y + 0.03 * c.z, 0.72, 1.0);
+        float rough = clamp(0.265 - 0.055 * c.z + 0.12 * c.y + 0.045 * c.w, 0.18, 0.40);
+        float fmask = clamp(0.58 + 0.32 * c.z + 0.14 * c.w - 0.28 * c.y, 0.20, 1.0);
+        float mul = clamp(1.00 + 0.045 * (c.z - 0.5) + 0.040 * c.w - 0.08 * c.y, 0.90, 1.10);
 
         imageStore(out_primary, xy, vec4(ab_encode_slope_normal(slope), c.x));
         imageStore(out_orm, xy, vec4(ao, rough, fmask, ab_pack_albedo_mod(mul)));

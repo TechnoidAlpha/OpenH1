@@ -235,6 +235,11 @@ void arch_pbr_eval(
     uint faction   = min(astra_prof >> 5u, 3u);
     uint archetype = astra_prof & 0x1Fu;
     bool is_biomass = (archetype == ARCH_MAT_BIOMASS_FLESH) || (faction == ARCH_FACTION_FLOOD);
+    // Non-floor Forerunner plated architecture (walls, exterior monoliths, doors, trims, copper):
+    // strictly excludes ARCH_MAT_POLISHED_FLOOR (c40/b40 floors stay 100% untouched) and stone/concrete.
+    bool is_forerunner_wall_metal = (faction == ARCH_FACTION_FORERUNNER) &&
+        (archetype == ARCH_MAT_METAL_PANEL || archetype == ARCH_MAT_TRIM_STRIP ||
+         archetype == ARCH_MAT_COPPER_ALLOY || archetype == ARCH_MAT_GRATE_CUTOUT);
 
     // Gently damp normal relief on bright emissive light strips/fixtures so light panels stay crisp.
     float em_peak = max(emission.r, max(emission.g, emission.b));
@@ -279,23 +284,28 @@ void arch_pbr_eval(
             lut_fp0     = max(length(duv_dx * 512.0), length(duv_dy * 512.0));
             lut_len_var = max(1.0 - dot(dec_n, dec_n), 0.0);
 
-            // Close-up millimeter-scale micro-grain octave (4x frequency, 90 deg rotated + shifted
-            // to eliminate beat patterns; zero taps beyond 5.5 WU ~ 17 m). Drives crisp 4K milled
-            // metal / mineral aggregate micro-structure even on coarse 256x256 2001 retail walls.
+            // Close-up millimeter-scale micro-grain octave (zero taps beyond 5.5 WU ~ 17 m).
+            // Forerunner machined metal walls/doors keep an aligned 3x harmonic octave so directional
+            // brushed titanium stays coherent (never cross-hatched orange-peel); concrete/stone, floors,
+            // and other factions retain the 90 deg rotated 4x octave.
             float micro_w = (1.0 - smoothstep(1.8, 5.5, cam_dist)) * em_damp;
             if (micro_w > 0.01)
             {
-                vec2 p_uv1   = vec2(-p_uv.y, p_uv.x) * 4.0 + vec2(0.37, 0.61);
-                vec2 duv1_dx = vec2(-duv_dx.y, duv_dx.x) * 4.0;
-                vec2 duv1_dy = vec2(-duv_dy.y, duv_dy.x) * 4.0;
+                vec2 p_uv1   = is_forerunner_wall_metal
+                    ? (p_uv * 3.0 + vec2(0.37, 0.61))
+                    : (vec2(-p_uv.y, p_uv.x) * 4.0 + vec2(0.37, 0.61));
+                vec2 duv1_dx = is_forerunner_wall_metal ? (duv_dx * 3.0) : (vec2(-duv_dx.y, duv_dx.x) * 4.0);
+                vec2 duv1_dy = is_forerunner_wall_metal ? (duv_dy * 3.0) : (vec2(-duv_dy.y, duv_dy.x) * 4.0);
                 vec4 lut_n1  = textureGrad(hit_textures[nonuniformEXT(lut_slots.x)], p_uv1, duv1_dx, duv1_dy);
                 vec4 lut_o1  = textureGrad(hit_textures[nonuniformEXT(lut_slots.y)], p_uv1, duv1_dx, duv1_dy);
                 vec3 dec_n1  = (lut_n1.rgb * 255.0 - vec3(128.0)) * (1.0 / 127.0);
                 vec2 s1_raw  = clamp(dec_n1.xy / max(dec_n1.z, 0.35), vec2(-1.0), vec2(1.0));
-                // Exact Jacobian of (u1, v1) = (-4*v, 4*u): (dh/du, dh/dv) aligns with (s1.y, -s1.x)
-                vec2 s1_rot  = vec2(s1_raw.y, -s1_raw.x);
+                // Exact Jacobian: aligned 3x keeps (s1.x, s1.y); rotated (-4*v, 4*u) maps to (s1.y, -s1.x)
+                vec2 s1_rot  = is_forerunner_wall_metal ? s1_raw : vec2(s1_raw.y, -s1_raw.x);
                 float m_norm_w = (archetype == ARCH_MAT_CONCRETE_STONE || archetype == ARCH_MAT_MATTE_STRUCT)
-                    ? 0.58 : (archetype == ARCH_MAT_POLISHED_FLOOR ? 0.32 : 0.46);
+                    ? 0.58
+                    : (archetype == ARCH_MAT_POLISHED_FLOOR ? 0.32
+                    : (is_forerunner_wall_metal ? 0.26 : 0.46));
                 lut_slope   += s1_rot * (m_norm_w * micro_w);
                 lut_ao      *= mix(1.0, clamp(lut_o1.r, 0.35, 1.0), 0.38 * micro_w);
                 float r1     = clamp(lut_o1.g, 0.0, 1.0);
@@ -399,7 +409,8 @@ void arch_pbr_eval(
     if (has_normal)
     {
         vec3 bump_tan = retail_shaded_n - geo_n * dot(retail_shaded_n, geo_n);
-        float bump_att = (archetype == ARCH_MAT_CONCRETE_STONE || archetype == ARCH_MAT_MATTE_STRUCT) ? 0.25 : 0.45;
+        float bump_att = (archetype == ARCH_MAT_CONCRETE_STONE || archetype == ARCH_MAT_MATTE_STRUCT)
+            ? 0.25 : 0.45;
 
 #ifdef HIT_TEXTURES
         if (quality >= 2 && has_derivs && normal_slot > 0u && normal_slot < HIT_TEXTURES)
@@ -472,7 +483,7 @@ void arch_pbr_eval(
             else if (faction == ARCH_FACTION_UNSC)
                 lut_n_scale = 0.42;
             else
-                lut_n_scale = 0.38;
+                lut_n_scale = 0.22;
 
             float ndv_guard = smoothstep(0.06, 0.28, max(dot(geo_n, view_dir), 0.0));
             float eff_lut_scale = lut_n_scale * ndv_guard * em_damp;
@@ -645,19 +656,21 @@ void arch_pbr_eval(
     }
     else
     {
-        // Faction 0: Forerunner — brushed titanium/basalt monoliths, polished floors, copper conduits,
-        // and weathered megalithic concrete/stone (Blood Gulch bases, roofs, teleporters).
+        // Faction 0: Forerunner — sleek machined anodized titanium walls & doors, polished floors
+        // (untouched), copper conduits, and weathered megalithic concrete/stone (Blood Gulch bases).
         if (archetype == ARCH_MAT_POLISHED_FLOOR)
         {
             r_lo = 0.14; r_hi = 0.28;
             metal_w = mix(0.65, 0.88, clamp(smask * 0.78 + lut_mask * 0.22, 0.0, 1.0));
             alloy_f0 = mix(vec3(0.62, 0.65, 0.70), retail_metal_tint * 0.80, 0.50);
+            alloy_f90 = mix(vec3(1.0), alloy_f0, 0.25);
         }
         else if (archetype == ARCH_MAT_TRIM_STRIP)
         {
-            r_lo = 0.18; r_hi = 0.34;
-            metal_w = mix(0.70, 0.90, smask);
-            alloy_f0 = mix(vec3(0.64, 0.66, 0.72), retail_metal_tint * 0.82, 0.52);
+            r_lo = 0.28; r_hi = 0.42;
+            metal_w = mix(0.62, 0.84, smask);
+            alloy_f0 = mix(vec3(0.54, 0.57, 0.63), retail_metal_tint * 0.76, 0.52);
+            alloy_f90 = mix(vec3(0.90), alloy_f0, 0.28);
         }
         else if (archetype == ARCH_MAT_CONCRETE_STONE)
         {
@@ -665,18 +678,21 @@ void arch_pbr_eval(
             metal_w = 0.0;
             diel_f0 = vec3(0.042);
             diel_f90 = vec3(0.72);
+            alloy_f90 = mix(vec3(1.0), alloy_f0, 0.25);
         }
         else if (archetype == ARCH_MAT_COPPER_ALLOY)
         {
-            r_lo = 0.18; r_hi = 0.36;
-            metal_w = mix(0.78, 0.94, smask);
-            alloy_f0 = mix(vec3(0.86, 0.56, 0.34), retail_metal_tint * vec3(0.92, 0.74, 0.50), 0.45);
+            r_lo = 0.26; r_hi = 0.42;
+            metal_w = mix(0.72, 0.90, smask);
+            alloy_f0 = mix(vec3(0.82, 0.54, 0.32), retail_metal_tint * vec3(0.90, 0.72, 0.48), 0.45);
+            alloy_f90 = mix(vec3(0.92), alloy_f0, 0.28);
         }
         else if (archetype == ARCH_MAT_GRATE_CUTOUT)
         {
             r_lo = 0.28; r_hi = 0.48;
             metal_w = mix(0.68, 0.88, smask);
             alloy_f0 = mix(vec3(0.54, 0.57, 0.62), retail_metal_tint * 0.74, 0.48);
+            alloy_f90 = mix(vec3(1.0), alloy_f0, 0.25);
         }
         else if (archetype == ARCH_MAT_MATTE_STRUCT)
         {
@@ -685,14 +701,16 @@ void arch_pbr_eval(
             diel_f0 = vec3(0.038);
             diel_f90 = vec3(0.62);
             alloy_f0 = mix(vec3(0.46, 0.49, 0.53), retail_metal_tint * 0.66, 0.50);
+            alloy_f90 = mix(vec3(1.0), alloy_f0, 0.25);
         }
-        else // ARCH_MAT_METAL_PANEL
+        else // ARCH_MAT_METAL_PANEL: satin anodized titanium walls, exterior monoliths & blast doors
         {
-            r_lo = 0.22; r_hi = 0.44;
-            metal_w = mix(0.55, 0.82, clamp(smask * 0.78 + lut_mask * 0.22, 0.0, 1.0));
-            alloy_f0 = mix(vec3(0.56, 0.59, 0.64), retail_metal_tint * 0.76, 0.54);
+            r_lo = 0.36; r_hi = 0.52;
+            metal_w = mix(0.46, 0.70, clamp(smask * 0.78 + lut_mask * 0.22, 0.0, 1.0));
+            alloy_f0 = mix(vec3(0.44, 0.47, 0.52), retail_metal_tint * 0.66, 0.56);
+            alloy_f90 = mix(vec3(0.84), alloy_f0, 0.30);
+            diel_f90 = vec3(0.82);
         }
-        alloy_f90 = mix(vec3(1.0), alloy_f0, 0.25);
     }
 
     // Honor curated materials.toml reflectance / specular tint cleanly without double-gamma crushing.
@@ -748,12 +766,23 @@ void arch_pbr_eval(
     if (curated_rough >= 0.0)
     {
         float cr = clamp(curated_rough, 0.06, 0.95);
+        // Enforce satin anodized titanium floor on Forerunner walls/doors/trims so legacy
+        // Lane-H materials.toml roughness (0.24..0.28) does not clip to white glare in direct sun;
+        // POLISHED_FLOOR is excluded so c40 floors remain untouched.
+        if (faction == ARCH_FACTION_FORERUNNER &&
+            (archetype == ARCH_MAT_METAL_PANEL || archetype == ARCH_MAT_TRIM_STRIP))
+        {
+            cr = max(cr, r_lo + 0.04);
+        }
         r_lut = max(clamp(cr + (lut_var - 0.5) * 0.12, max(cr * 0.88, 0.08), min(cr + 0.14, 0.95)),
                     lut_rough * 0.85);
     }
     // Seams & grooves trap dust/oxidation (rougher); never sharpen 1-pixel ridges (prevents edge fireflies)
     float r_seam_delta = 0.12 * seam_depth * relief_w;
-    out_roughness = clamp(r_lut + r_seam_delta, max(r_lo * 0.85, 0.08), min(r_hi + 0.12, 0.95));
+    float r_floor = (faction == ARCH_FACTION_FORERUNNER &&
+        (archetype == ARCH_MAT_METAL_PANEL || archetype == ARCH_MAT_TRIM_STRIP))
+        ? r_lo : max(r_lo * 0.85, 0.08);
+    out_roughness = clamp(r_lut + r_seam_delta, r_floor, min(r_hi + 0.12, 0.95));
 
     // Exact combined Kaplanyan-Hill (2016) + Toksvig normal-variance specular AA over the FINAL
     // combined normal (geometry curvature + retail bump Jacobian + dead-zoned mip variance +
