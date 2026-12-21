@@ -424,6 +424,102 @@ static void case_ride_window(void)
 	}
 }
 
+/* (Glassed's ride back) two squads' calls done on one tick at one beacon: the
+second ride comes in the gap behind the first, its path begun further out,
+and the two Pelicans stay apart all the way; a third comes in behind both, a
+later call behind the one still on its way in. A ride another way, one that
+came in long before, or one far enough to the side is not waited for */
+static void case_ride_start(void)
+{
+	struct royale_bounds bounds = island();
+	struct royale_flight_path first_path;
+	struct royale_flight_path second_path;
+	struct royale_flight_path other_path;
+	real x[3];
+	real y[3];
+	long starts[3];
+	real_point3d usual;
+	real_point3d at;
+	real_vector3d velocity;
+	long first;
+	long second;
+	long third;
+	long tick;
+	real closest = REAL_MAX;
+
+	royale_insertion_ride_path(&bounds, 60.0f, 9.0f, 65.7f, 45.1f, &first_path);
+	royale_insertion_ride_path(&bounds, 60.0f, 9.0f, 65.7f, 45.1f, &second_path);
+	usual = second_path.start;
+	x[0] = first_path.end.x;
+	y[0] = first_path.end.y;
+	first = royale_insertion_ride_start(1181, first_path.end.x, first_path.end.y, x, y, starts, 0);
+	CHECK(first == 1181, "the first ride did not come in at once (%ld)", first);
+	starts[0] = first;
+	second = royale_insertion_ride_start(1181, second_path.end.x, second_path.end.y, x, y, starts, 1);
+	CHECK(second == 1181 + ROYALE_INSERTION_RIDE_GAP_TICKS, "the second ride at one beacon comes in at %ld, not the gap"
+		" behind the first", second);
+	/* (both Pelicans made on one tick, the second's path begun the gap
+	further out: it comes past the usual start the gap later, at the same
+	speed, and the two stay apart all the way) */
+	royale_insertion_ride_lead(&second_path, second - 1181);
+	royale_insertion_path_point(&second_path, second - 1181, &at, &velocity);
+	CHECK(fabsf(at.x - usual.x) < 0.01f && fabsf(at.y - usual.y) < 0.01f && fabsf(at.z - usual.z) < 0.01f,
+		"the second Pelican at (%.2f %.2f %.2f) when it should come past the usual start", at.x, at.y, at.z);
+	CHECK(royale_insertion_path_speed(&second_path) == 9.0f && second_path.end.x == first_path.end.x &&
+		second_path.end.y == first_path.end.y, "%s", "the second path's speed or end changed");
+	for (tick = 0; tick < 600; tick++)
+	{
+		real_point3d a;
+		real_point3d b;
+		real dx;
+		real dy;
+
+		royale_insertion_path_point(&first_path, tick, &a, &velocity);
+		royale_insertion_path_point(&second_path, tick, &b, &velocity);
+		dx = a.x - b.x;
+		dy = a.y - b.y;
+		if (sqrtf(dx * dx + dy * dy) < closest)
+			closest = sqrtf(dx * dx + dy * dy);
+	}
+	CHECK(closest >= 20.0f, "the two Pelicans came %.1f apart", closest);
+	/* (a third at once: behind both, the one still on its way in listed
+	first) */
+	x[1] = x[0];
+	y[1] = y[0];
+	starts[1] = first;
+	x[0] = second_path.end.x;
+	y[0] = second_path.end.y;
+	starts[0] = second;
+	third = royale_insertion_ride_start(1181, first_path.end.x, first_path.end.y, x, y, starts, 2);
+	CHECK(third == 1181 + 2 * ROYALE_INSERTION_RIDE_GAP_TICKS, "a third ride comes in at %ld, not behind both", third);
+	/* (a call done 1 s later, the first ride's Pelican gone: inside the
+	gap before the one still on its way in) */
+	third = royale_insertion_ride_start(1211, first_path.end.x, first_path.end.y, x, y, starts, 1);
+	CHECK(third == 1181 + 2 * ROYALE_INSERTION_RIDE_GAP_TICKS, "a later ride comes in at %ld, inside the gap of the one"
+		" on its way in", third);
+	x[0] = x[1];
+	y[0] = y[1];
+	starts[0] = starts[1];
+	/* (the gap's end: a ride that came in the gap before is not waited for) */
+	CHECK(royale_insertion_ride_start(1181 + ROYALE_INSERTION_RIDE_GAP_TICKS, first_path.end.x, first_path.end.y, x, y,
+		starts, 1) == 1181 + ROYALE_INSERTION_RIDE_GAP_TICKS, "%s", "a ride that came in the whole gap before waited for");
+	CHECK(royale_insertion_ride_start(1181 + 400, first_path.end.x, first_path.end.y, x, y, starts, 1) == 1581, "%s",
+		"a ride that came in long before waited for");
+	/* (another way: in from the south, or from the north but well to the side) */
+	royale_insertion_ride_path(&bounds, 60.0f, 9.0f, 20.0f, -55.0f, &other_path);
+	CHECK(royale_insertion_ride_start(1181, other_path.end.x, other_path.end.y, x, y, starts, 1) == 1181, "%s",
+		"a ride in from another side waited for");
+	royale_insertion_ride_path(&bounds, 60.0f, 9.0f, 65.7f + ROYALE_INSERTION_RIDE_APART + 0.5f, 45.1f, &other_path);
+	CHECK(royale_insertion_ride_start(1181, other_path.end.x, other_path.end.y, x, y, starts, 1) == 1181, "%s",
+		"a ride well to the side waited for");
+	royale_insertion_ride_path(&bounds, 60.0f, 9.0f, 65.7f + 2.0f, 45.1f, &other_path);
+	CHECK(royale_insertion_ride_start(1181, other_path.end.x, other_path.end.y, x, y, starts, 1) ==
+		1181 + ROYALE_INSERTION_RIDE_GAP_TICKS, "%s", "a ride 2 units to the side not waited for");
+	/* (no lead: the path as it was) */
+	royale_insertion_ride_lead(&other_path, 0);
+	CHECK(other_path.start.y == bounds.maximum.y + ROYALE_INSERTION_PATH_MARGIN, "%s", "a path with no lead moved");
+}
+
 /* a Pelican over the play area, as any machine tells one from its place: so
 on every tick of the jump window, and on none outside it but the two at its
 ends (the window's whole ticks) */
@@ -475,6 +571,7 @@ int main(int argc, char **argv)
 	else if (!strcmp(name, "spot-steady")) case_spot_steady();
 	else if (!strcmp(name, "ride-path")) case_ride_path();
 	else if (!strcmp(name, "ride-window")) case_ride_window();
+	else if (!strcmp(name, "ride-start")) case_ride_start();
 	else if (!strcmp(name, "over")) case_over();
 	else
 	{

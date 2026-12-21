@@ -77,6 +77,10 @@ enum
 	/* (Glassed's) the Pelicans flying riders back after the drop at once:
 	two gulag winners close together and a beacon's call */
 	ROYALE_INSERTION_MAXIMUM_RIDES = 4,
+	/* (Glassed's) the ticks a ride comes in behind another flying the same
+	way that came in less than this before it (two squads' calls done
+	together at one beacon): 3 s, 27 world units at b30's speed */
+	ROYALE_INSERTION_RIDE_GAP_TICKS = 90,
 };
 
 /* (Glassed's) why a Pelican flies a rider back */
@@ -121,6 +125,9 @@ more than the drop within the reach of it (world units) */
 /* (Glassed's ride back) a rider still aboard is put out this far past the
 spot (world units) */
 #define ROYALE_INSERTION_RIDE_PAST 1.0f
+/* (Glassed's ride back) two rides' paths are the same way when they end
+nearer than this (world units): each flies straight in from the nearest side */
+#define ROYALE_INSERTION_RIDE_APART 8.0f
 
 /* (a ring's redeploy) of count loot spots, each margins ahead of where the
 next surge lands: the first drawn (draws, each 0 to 1, a spot's share) that
@@ -161,6 +168,18 @@ short royale_insertion_ride_path(struct royale_bounds const *bounds, real height
 is ROYALE_INSERTION_RIDE_PAST beyond the spot; FALSE if it never crosses */
 boolean royale_insertion_ride_window(struct royale_flight_path const *path, struct royale_bounds const *bounds,
 	real spot_x, real spot_y, long *enter_ticks, long *leave_ticks);
+/* (Glassed's ride back) the match tick a ride comes in past a ride path's
+usual start (ROYALE_INSERTION_PATH_MARGIN out) on its path (ending at end_x,
+end_y): earliest, unless one of count rides already flying (each its path's
+end and the tick it came, or comes, past that start) flies the same way and
+comes in less than ROYALE_INSERTION_RIDE_GAP_TICKS before or after it; then
+the gap after that one, until none does */
+long royale_insertion_ride_start(long earliest, real end_x, real end_y, real const *other_x, real const *other_y,
+	long const *other_start, short count);
+/* (Glassed's ride back) the path begun further out along its line by ticks
+of its flight, at the speed it had: a ride behind another flying the same
+way flies in that much behind it, never inside it */
+void royale_insertion_ride_lead(struct royale_flight_path *path, long ticks);
 /* the speed a path flies at: its own, else its length over the crossing time
 within the limits */
 real royale_insertion_path_speed(struct royale_flight_path const *path);

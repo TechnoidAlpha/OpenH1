@@ -137,6 +137,7 @@ struct insertion_ride
 	boolean seated;
 	boolean respawn; /* the rider's unit lost: a new one asked for, waited for */
 	long seated_time; /* the match tick the rider sat */
+	long lead_ticks; /* its path begun this much further out: behind another flying the same way */
 	short side; /* the side it comes in from (enum royale_side) */
 	short spot_index; /* the loot spot, NONE for a point that is none */
 	real spot_x, spot_y;
@@ -403,6 +404,50 @@ boolean royale_insertion_ride_window(struct royale_flight_path const *path, stru
 	if (past < *leave_ticks)
 		*leave_ticks = past;
 	return *leave_ticks >= *enter_ticks;
+}
+
+long royale_insertion_ride_start(long earliest, real end_x, real end_y, real const *other_x, real const *other_y,
+	long const *other_start, short count)
+{
+	long start = earliest;
+	boolean moved = TRUE;
+	short pass;
+	short index;
+
+	/* (it only moves later, past one ride at a time: each moves it once at
+	most, so a pass more than the rides settles it) */
+	for (pass = 0; moved && pass <= count; pass++)
+	{
+		moved = FALSE;
+		for (index = 0; index < count; index++)
+		{
+			real dx = other_x[index] - end_x;
+			real dy = other_y[index] - end_y;
+
+			if (dx * dx + dy * dy < ROYALE_INSERTION_RIDE_APART * ROYALE_INSERTION_RIDE_APART &&
+				start > other_start[index] - ROYALE_INSERTION_RIDE_GAP_TICKS &&
+				start < other_start[index] + ROYALE_INSERTION_RIDE_GAP_TICKS)
+			{
+				start = other_start[index] + ROYALE_INSERTION_RIDE_GAP_TICKS;
+				moved = TRUE;
+			}
+		}
+	}
+	return start;
+}
+
+void royale_insertion_ride_lead(struct royale_flight_path *path, long ticks)
+{
+	real_vector3d direction;
+	real speed = royale_insertion_path_speed(path);
+	real back = speed / (real)TICKS_PER_SECOND * (real)ticks;
+
+	path_length(path, &direction);
+	path->start.x -= direction.i * back;
+	path->start.y -= direction.j * back;
+	path->start.z -= direction.k * back;
+	/* (kept: a path with no speed of its own flies by its length) */
+	path->speed = speed;
 }
 
 void royale_insertion_air_control(real_vector3d *velocity, real throttle_forward, real throttle_left,
@@ -2071,6 +2116,30 @@ void royale_insertion_ride(long player_index, short reason, short beacon)
 	ride->pelican.start_tick = royale_match_time() + 1;
 	ride->side = royale_insertion_ride_path(&insertion.bounds, insertion.height, insertion_ride_speed(), point.x,
 		point.y, &ride->pelican.path);
+	/* (a ride flying the same way that came in less than the gap before:
+	two squads' calls done together at one beacon. This one's path begins
+	further out, so it comes in the gap behind, its Pelican never inside the
+	other) */
+	{
+		real other_x[ROYALE_INSERTION_MAXIMUM_RIDES];
+		real other_y[ROYALE_INSERTION_MAXIMUM_RIDES];
+		long other_start[ROYALE_INSERTION_MAXIMUM_RIDES];
+		short others = 0;
+		short other;
+
+		for (other = 0; other < ROYALE_INSERTION_MAXIMUM_RIDES; other++)
+		{
+			if (other == index || !insertion.rides[other].used)
+				continue;
+			other_x[others] = insertion.rides[other].pelican.path.end.x;
+			other_y[others] = insertion.rides[other].pelican.path.end.y;
+			other_start[others] = insertion.rides[other].pelican.start_tick + insertion.rides[other].lead_ticks;
+			others++;
+		}
+		ride->lead_ticks = royale_insertion_ride_start(ride->pelican.start_tick, ride->pelican.path.end.x,
+			ride->pelican.path.end.y, other_x, other_y, other_start, others) - ride->pelican.start_tick;
+		royale_insertion_ride_lead(&ride->pelican.path, ride->lead_ticks);
+	}
 	if (!royale_insertion_ride_window(&ride->pelican.path, &insertion.bounds, point.x, point.y,
 		&ride->pelican.enter_ticks, &ride->pelican.leave_ticks))
 	{
@@ -2085,6 +2154,12 @@ void royale_insertion_ride(long player_index, short reason, short beacon)
 		spot != NONE && insertion.steady[spot] ? ", steady" : "", insertion_side_name(ride->side),
 		ride->pelican.path.start.x, ride->pelican.path.start.y, ride->pelican.enter_ticks, ride->pelican.leave_ticks,
 		royale_match_time());
+	if (ride->lead_ticks > 0)
+	{
+		platform_log("royale insertion: slot %ld's ride %d comes in %.1f s behind another flying the same way, match "
+			"tick %ld", DATUM_INDEX_TO_ABSOLUTE_INDEX(player_index), index, (real)ride->lead_ticks / TICKS_PER_SECOND,
+			royale_match_time());
+	}
 }
 
 /* (royale.h) not started: no Pelicans, no one aboard or falling */

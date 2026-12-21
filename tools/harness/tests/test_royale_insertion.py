@@ -1,5 +1,7 @@
 """Royale's insertion (port/linux/game/royale_insertion.c): the Pelicans' paths from seeded random directions across
-the play area, their jump windows (and a Pelican over the play area, as a client tells one), air control in the free fall, the landing rule, and the redeploy's safe area."""
+the play area, their jump windows (and a Pelican over the play area, as a client tells one), air control in the free fall, the landing rule, and the redeploy's safe area.
+Glassed's rides back: a second ride flying the same way as one that came in less than the gap before comes in behind it,
+its path begun further out."""
 import re
 import sys
 from pathlib import Path
@@ -10,14 +12,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, function, mutated, read, run
 
 CASES = ['crosses', 'seeded', 'point', 'window', 'air', 'landed', 'landed-ground', 'steady', 'safe', 'ring-spot',
-         'ring-spot-steady', 'spot-steady', 'ride-path', 'ride-window', 'over']
+         'ring-spot-steady', 'spot-steady', 'ride-path', 'ride-window', 'ride-start', 'over']
 FUNCTIONS = ['path_length', 'line_box2d', 'royale_insertion_path_draw', 'royale_insertion_path_speed',
              'royale_insertion_path_point', 'royale_insertion_path_window', 'royale_insertion_air_control',
              'royale_insertion_landed', 'royale_insertion_landed_on_ground', 'royale_insertion_steady_ticks',
              'royale_insertion_steady', 'royale_insertion_safe_area',
              'royale_insertion_redeploy_point', 'royale_insertion_ring_spot', 'royale_insertion_ring_spot_steady',
              'royale_insertion_spot_steady', 'royale_insertion_ride_path', 'royale_insertion_ride_window',
-             'royale_insertion_over_play_area']
+             'royale_insertion_ride_start', 'royale_insertion_ride_lead', 'royale_insertion_over_play_area']
 CONTROLS = [
     # (no margin: the Pelicans start over the island)
     ('line_box2d(cx, cy, dx, dy, bounds, ROYALE_INSERTION_PATH_MARGIN, &t0, &t1)',
@@ -78,6 +80,20 @@ CONTROLS = [
      'return position->x >= bounds->minimum.x - 20.0f &&', 'over'),
     # (never said on one half of the island)
     ('position->y <= bounds->maximum.y + ROYALE_INSERTION_EDGE_SLACK;', 'position->y <= 0.0f;', 'over'),
+    # (Glassed's ride back: two rides at one beacon flown inside each other, as before)
+    ('\t\t\t\tstart = other_start[index] + ROYALE_INSERTION_RIDE_GAP_TICKS;\n\t\t\t\tmoved = TRUE;\n', '', 'ride-start'),
+    # (a ride waited for only once it has begun: the one waiting behind it passed by a later call)
+    ('start > other_start[index] - ROYALE_INSERTION_RIDE_GAP_TICKS &&', 'start >= other_start[index] &&', 'ride-start'),
+    # (one pass only: a third ride let into the second's gap)
+    ('moved && pass <= count;', 'moved && pass < 1;', 'ride-start'),
+    # (every ride waited for, whichever way it flies)
+    ('dx * dx + dy * dy < ROYALE_INSERTION_RIDE_APART * ROYALE_INSERTION_RIDE_APART &&', '', 'ride-start'),
+    # (a ride waited for long after it came in)
+    ('start < other_start[index] + ROYALE_INSERTION_RIDE_GAP_TICKS)', 'TRUE)', 'ride-start'),
+    # (the lead not taken: the second Pelican made inside the first)
+    ('\tpath->start.y -= direction.j * back;\n', '', 'ride-start'),
+    # (the lead the wrong way: the second Pelican made ahead of the first, over the island)
+    ('\tpath->start.y -= direction.j * back;\n', '\tpath->start.y += direction.j * back;\n', 'ride-start'),
     # (the jump window past the island's edge)
     ('*leave_ticks = (long)floorf(t1 / per_tick);', '*leave_ticks = (long)floorf(t1 / per_tick) + 10;', 'window'),
 ]
