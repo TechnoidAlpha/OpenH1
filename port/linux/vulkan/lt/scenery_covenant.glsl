@@ -693,66 +693,67 @@ void cov_eval_storage(
     // True geometric edge curvature / bevel from flat_n + normal differentials + machined seam lips.
     float bevel = cov_sat(max(geo_bevel, 0.52 * cov_ring(cut_d - 1.25, 0.65)));
 
-    // Base substrate -> alloy cheeks -> red oxide enamel (storage/bake.py + surface.glsl).
+    // Base substrate -> iridescent Covenant violet-purple alloy cheeks -> deep plum-aubergine carapace pods
+    // (calibrated to Classic Halo CE c_storage / c_uplink palette with physical PBR energy conservation).
     float lum = 1.0 + 0.08 * cloud + 0.07 * patches + 0.06 * grain;
-    vec3 pigment = vec3(0.248, 0.231, 0.199) * lum;
+    vec3 pigment = vec3(0.165, 0.105, 0.215) * lum;
     float spec_r = 0.048;
-    float rough = 0.56 + 0.042 * patches;
+    float rough = 0.54 + 0.040 * patches;
     float coat = 0.03;
 
-    pigment = mix(pigment, vec3(0.318, 0.301, 0.281) * (1.0 + 0.04 * cloud + 0.04 * brush + 0.05 * grain), p_mask);
-    spec_r = mix(spec_r, 0.059, p_mask);
-    rough = mix(rough, 0.453 + 0.041 * grain + 0.02 * cloud, p_mask);
-    coat = mix(coat, 0.08, p_mask);
+    pigment = mix(pigment, vec3(0.275, 0.078, 0.375) * (1.0 + 0.04 * cloud + 0.04 * brush + 0.05 * grain), p_mask);
+    spec_r = mix(spec_r, 0.065, p_mask);
+    rough = mix(rough, 0.395 + 0.038 * grain + 0.02 * cloud, p_mask);
+    coat = mix(coat, 0.04, p_mask);
 
-    float pat_b = 0.46 * cloud + 0.37 * tint + 0.27 * patches + 0.18 * grain;
-    pigment = mix(pigment, vec3(0.207, 0.086, 0.066) * (1.0 + 0.29 * pat_b + 0.042 * grain), r_mask);
-    spec_r = mix(spec_r, 0.024, r_mask);
-    rough = mix(rough, 0.505 + 0.05 * patches, r_mask);
-    coat = mix(coat, 0.16 + 0.06 * cloud, r_mask);
+    float pat_b = 0.42 * cloud + 0.34 * tint + 0.24 * patches + 0.16 * grain;
+    pigment = mix(pigment, vec3(0.195, 0.052, 0.168) * (1.0 + 0.24 * pat_b + 0.038 * grain), r_mask);
+    spec_r = mix(spec_r, 0.028, r_mask);
+    rough = mix(rough, 0.465 + 0.045 * patches, r_mask);
+    coat = mix(coat, 0.15 + 0.05 * cloud, r_mask);
 
     // Panel join grooves & stamped hardware fittings
-    pigment = mix(pigment, vec3(0.069, 0.053, 0.046) * lum, groove);
+    pigment = mix(pigment, vec3(0.042, 0.026, 0.058) * lum, groove);
     spec_r = mix(spec_r, 0.016, groove);
     rough = mix(rough, 0.73, groove);
     coat *= (1.0 - groove);
 
     if (fittings > 0.001)
     {
-        vec3 hw_col = mix(vec3(0.071, 0.060, 0.052), vec3(0.339, 0.318, 0.262), hw_metal) * (0.98 + 0.10 * grain);
+        vec3 hw_col = mix(vec3(0.065, 0.046, 0.082), vec3(0.285, 0.245, 0.315), hw_metal) * (0.98 + 0.10 * grain);
         pigment = mix(pigment, hw_col, fittings);
-        spec_r = mix(spec_r, mix(0.020, 0.115, hw_metal), fittings);
-        rough = mix(rough, mix(0.69, 0.343, hw_metal), fittings);
+        spec_r = mix(spec_r, mix(0.022, 0.125, hw_metal), fittings);
+        rough = mix(rough, mix(0.67, 0.335, hw_metal), fittings);
         coat *= (1.0 - fittings);
     }
 
-    // Surface compression (storage/surface.glsl lines 15-40)
-    float paint_m = smoothstep(0.177, 0.4, (pigment.r - pigment.g) / max(0.05, pigment.r));
+    // Surface compression (uses analytical region masks directly so violet alloy & plum enamel stay cleanly separated)
+    float paint_m = enamel;
     float luma = dot(pigment, vec3(0.34, 0.51, 0.15));
-    vec3 substrate = vec3(0.145, 0.134, 0.113) * (1.0 + 0.28 * (luma - 0.25) + 0.074 * tooth + 0.051 * grain);
-    float wall = smoothstep(0.049, 0.058, spec_r) * smoothstep(0.009, 0.068, coat);
-    vec3 alloy_s = vec3(0.263, 0.248, 0.236) * (1.0 + 0.84 * (luma - 0.322) + 0.078 * tooth);
-    vec3 oxide_s = vec3(0.156, 0.071, 0.05) * (1.0 + 1.56 * (pigment.r - 0.207) + 0.069 * tooth + 0.10 * patches);
+    vec3 substrate = vec3(0.135, 0.088, 0.175) * (1.0 + 0.24 * (luma - 0.14) + 0.068 * tooth + 0.048 * grain);
+    float wall = alloy;
+    vec3 alloy_s = vec3(0.265, 0.072, 0.365) * (1.0 + 0.65 * (luma - 0.19) + 0.072 * tooth);
+    vec3 oxide_s = vec3(0.172, 0.044, 0.150) * (1.0 + 1.35 * (pigment.r - 0.195) + 0.064 * tooth + 0.09 * patches);
     vec3 base_p = mix(mix(substrate, alloy_s, wall), oxide_s, paint_m);
-    float recess = 1.0 - smoothstep(0.025, 0.099, max(pigment.r, pigment.g));
+    float recess = 1.0 - smoothstep(0.035, 0.105, max(pigment.r, pigment.b));
     float key_metal = smoothstep(0.082, 0.113, spec_r);
     float det_p = clamp(recess + 0.79 * key_metal * (1.0 - smoothstep(0.115, 0.124, spec_r)), 0.0, 1.0);
-    pigment = mix(base_p, pigment * 0.78, det_p);
-    spec_r *= 0.70;
+    pigment = mix(base_p, pigment * 0.80, det_p);
+    spec_r *= 0.74;
     coat *= 0.62;
 
-    vec3 albedo = pow(max(pigment, vec3(0.0)), vec3(2.2)) * (1.0 + 0.16 * grain + 0.085 * patches);
-    vec3 F = vec3(spec_r) * (1.0 + 0.19 * cloud + 0.13 * grain);
-    rough = rough + 0.058 * grain + 0.047 * patches;
+    vec3 albedo = pow(max(pigment, vec3(0.0)), vec3(2.2)) * (1.0 + 0.15 * grain + 0.08 * patches);
+    vec3 F = vec3(spec_r) * vec3(1.06, 0.72, 1.24) * (1.0 + 0.16 * cloud + 0.11 * grain);
+    rough = rough + 0.052 * grain + 0.042 * patches;
 
-    float scar = smoothstep(0.29, 0.52, patches + 0.37 * grain + 0.32 * bevel);
+    float scar = smoothstep(0.38, 0.64, patches + 0.34 * grain + 0.38 * bevel);
     float wear0 = scar * bevel;
-    albedo = mix(albedo, vec3(0.133, 0.106, 0.081), wear0 * 0.6);
-    F = mix(F, vec3(0.205, 0.181, 0.151), wear0);
-    rough = mix(rough, 0.333, wear0);
+    albedo = mix(albedo, vec3(0.092, 0.062, 0.125), wear0 * 0.45);
+    F = mix(F, vec3(0.225, 0.145, 0.285), wear0 * 0.75);
+    rough = mix(rough, 0.325, wear0);
 
-    // Front etched arc & crown oxidation gradient (storage/surface.glsl lines 43-92)
-    float pigment_mask = smoothstep(0.24, 0.44, (pigment.r - pigment.g) / max(0.09, pigment.r));
+    // Front etched arc & crown patina gradient (plum-aubergine carapace finish)
+    float pigment_mask = r_mask * (1.0 - fittings);
     vec2 arc = st - vec2(152.0, 204.0);
     float d_arc = length(arc) - 44.0;
     float catches = 1.0 - smoothstep(2.85, 3.87, min(abs(arc.x), abs(abs(arc.x) * 0.711 + arc.y * 0.703)));
@@ -762,10 +763,10 @@ void cov_eval_storage(
     {
         float gloss_line = exp(-pow((d_arc + 0.996) / 0.356, 2.0));
         float cut_a = 1.0 - smoothstep(0.13, 0.81, abs(d_arc));
-        vec3 patina = vec3(0.0168, 0.0033, 0.00195) * (1.0 + 0.28 * tint + 0.23 * patches + 0.18 * metal_flake);
+        vec3 patina = vec3(0.0155, 0.0030, 0.0145) * (1.0 + 0.26 * tint + 0.20 * patches + 0.16 * metal_flake);
         patina *= 1.0 - 0.82 * cut_a + 0.18 * gloss_line;
         albedo = mix(albedo, patina, arc_mask);
-        F = mix(F, vec3(0.016 + 0.005 * gloss_line - 0.011 * cut_a), arc_mask);
+        F = mix(F, vec3(0.020, 0.010, 0.024) + vec3(0.007, 0.004, 0.009) * gloss_line - vec3(0.013, 0.007, 0.015) * cut_a, arc_mask);
         rough = mix(rough, 0.545 - 0.029 * gloss_line + 0.19 * cut_a, arc_mask);
         coat = mix(coat, 0.066 * (1.0 - cut_a), arc_mask);
         pigment_mask = mix(pigment_mask, 1.0, arc_mask);
@@ -781,26 +782,26 @@ void cov_eval_storage(
     if (join > 0.001)
     {
         float inner = 1.0 - smoothstep(0.12, 0.73, abs(crown_rim));
-        albedo = mix(albedo, vec3(0.015, 0.0034, 0.002) * (1.0 - 0.78 * inner + 0.15 * metal_flake), join);
-        F = mix(F, vec3(0.015 - 0.008 * inner), join);
+        albedo = mix(albedo, vec3(0.014, 0.0030, 0.013) * (1.0 - 0.78 * inner + 0.15 * metal_flake), join);
+        F = mix(F, vec3(0.018, 0.009, 0.022) * (1.0 - 0.55 * inner), join);
         rough = mix(rough, 0.57 + 0.098 * inner, join);
         pigment_mask = max(pigment_mask, join);
     }
 
     float temper = smoothstep(-0.32, 0.36, tint);
-    float ox = clamp(0.197 + 1.05 * crown + 0.138 * temper - 0.072 * cap, 0.085, 1.41);
-    albedo *= mix(vec3(1.0), vec3(1.26, 0.95, 0.86) * ox, pigment_mask);
-    albedo.r += pigment_mask * pow(max(0.0, 0.35 + 0.89 * temper), 2.0) * (0.0043 * crown + 0.0023 * float(side));
-    F *= 1.0 - pigment_mask * (0.64 - 0.43 * crown);
-    rough += pigment_mask * (0.074 - 0.154 * crown);
-    coat *= 1.0 - pigment_mask * (0.73 - 0.65 * crown);
+    float ox = clamp(0.24 + 1.02 * crown + 0.12 * temper - 0.065 * cap, 0.12, 1.42);
+    albedo *= mix(vec3(1.0), vec3(1.18, 0.78, 1.14) * ox, pigment_mask);
+    albedo += vec3(0.0036, 0.0005, 0.0032) * (pigment_mask * pow(max(0.0, 0.35 + 0.85 * temper), 2.0) * (crown + 0.55 * float(side)));
+    F *= 1.0 - pigment_mask * (0.52 - 0.36 * crown);
+    rough += pigment_mask * (0.062 - 0.135 * crown);
+    coat *= 1.0 - pigment_mask * (0.68 - 0.58 * crown);
 
-    // Cool silver edges between outer plates
+    // Subtle tonal shading on upright plated lips (preserves violet saturation)
     float plated = (1.0 - pigment_mask) * (1.0 - catches * arc_mask);
     float upright = 1.0 - smoothstep(0.14, 0.72, abs(shaded_n.z));
     float lip = smoothstep(0.078, 0.241, pz) * upright * plated;
-    albedo *= mix(vec3(1.0), vec3(0.64, 0.67, 0.69), lip);
-    F *= 1.0 - 0.39 * lip;
+    albedo *= mix(vec3(1.0), vec3(0.82, 0.76, 0.88), lip);
+    F *= 1.0 - 0.22 * lip;
 
     // Large crate position-dependent housing variation (large/casting.glsl)
     if (is_large)
@@ -811,63 +812,65 @@ void cov_eval_storage(
         float lpat = med.x * 0.45 + cov_noise(p3, 17.0, px) * 0.63 + patches * 0.24 + dots.x * 0.17;
         float ledge = clamp(bevel * 1.35 + 0.87 * (1.0 - smoothstep(0.02, 0.105, pz)), 0.0, 1.0);
         float lbrush = cov_noise_aniso(p3, vec3(794.0, 491.0, 21.0), px);
-        float lpolish = smoothstep(0.12, 0.39, rubbed + lpat * 0.38 + grain * 0.39) * ledge;
-        vec3 mottled = albedo * vec3(1.01, 0.97, 0.96) * (1.0 + 0.26 * lpat + 0.13 * dots.x);
+        float lpolish = smoothstep(0.20, 0.48, rubbed + lpat * 0.38 + grain * 0.39) * ledge;
+        vec3 mottled = albedo * vec3(1.02, 0.94, 1.04) * (1.0 + 0.22 * lpat + 0.11 * dots.x);
         albedo = mix(albedo, mottled, enamel);
-        albedo *= 1.0 + alloy * (0.115 * lbrush + 0.119 * lpat);
-        albedo = mix(albedo, vec3(0.105, 0.095, 0.073), lpolish * 0.69);
-        F = mix(F, F * vec3(1.15, 1.02, 0.89), alloy);
-        F = mix(F, vec3(0.218, 0.187, 0.151), lpolish * 0.81);
-        rough = rough + 0.065 * lpat + 0.048 * alloy * lbrush - 0.146 * lpolish;
-        coat = clamp(coat + 0.038 * enamel, 0.0, 1.0) * (1.0 - lpolish);
+        albedo *= 1.0 + alloy * (0.105 * lbrush + 0.105 * lpat);
+        albedo = mix(albedo, vec3(0.088, 0.048, 0.132), lpolish * 0.55);
+        F = mix(F, F * vec3(1.06, 0.92, 1.12), alloy);
+        F = mix(F, vec3(0.225, 0.145, 0.285), lpolish * 0.70);
+        rough = rough + 0.055 * lpat + 0.042 * alloy * lbrush - 0.125 * lpolish;
+        coat = clamp(coat + 0.032 * enamel, 0.0, 1.0) * (1.0 - lpolish);
         float top_d = smoothstep(0.73, 0.815, pz);
-        F *= 1.0 - 0.29 * top_d;
-        albedo *= 1.0 - 0.32 * top_d;
-        rough += 0.039 * top_d;
+        F *= 1.0 - 0.22 * top_d;
+        albedo *= 1.0 - 0.24 * top_d;
+        rough += 0.035 * top_d;
     }
 
-    // Material regions refinement (storage/regions.glsl + crisp Covenant iridescent alloy carapace)
+    // Material regions refinement (crisp Covenant iridescent violet-purple alloy & deep plum carapace)
     float edge_f = pow(1.0 - cov_sat(dot(shaded_n, v)), 3.0);
-    float burnish = smoothstep(0.16, 0.48, 0.55 * swirl + 0.62 * grain + 0.48 * bevel);
-    float edge_c = smoothstep(0.18, 0.59, bevel + 0.22 * swirl + 0.18 * grain);
+    float burnish = smoothstep(0.18, 0.52, 0.52 * swirl + 0.58 * grain + 0.48 * bevel);
+    float edge_c = smoothstep(0.20, 0.62, bevel + 0.20 * swirl + 0.16 * grain);
     float coat_e = enamel * (1.0 - 0.81 * edge_c) * (0.65 + 0.35 * crown);
-    albedo *= 1.0 + enamel * (0.14 * haze + 0.12 * swirl + 0.14 * metal_flake);
-    // Iridescent Covenant crimson-oxide carapace F0 + restrained clearcoat (prevents smeared plastic specular)
-    vec3 carapace_f0 = mix(vec3(0.036, 0.020, 0.024), vec3(0.072, 0.032, 0.052), crown * 0.45 + edge_f * 0.55);
-    carapace_f0 *= (1.0 + 0.18 * metal_flake + 0.08 * grit.x);
-    rough = mix(rough, 0.345 + 0.048 * swirl + 0.045 * metal_flake + 0.085 * edge_c, coat_e);
+    albedo *= 1.0 + enamel * (0.09 * haze + 0.08 * swirl + 0.10 * metal_flake);
+    // Deep plum / aubergine-violet Covenant carapace F0 + restrained clearcoat
+    vec3 carapace_f0 = mix(vec3(0.048, 0.016, 0.064), vec3(0.105, 0.030, 0.132), crown * 0.45 + edge_f * 0.55);
+    carapace_f0 *= (1.0 + 0.14 * metal_flake + 0.06 * grit.x);
+    rough = mix(rough, 0.355 + 0.042 * swirl + 0.035 * metal_flake + 0.075 * edge_c, coat_e);
     F = mix(F, carapace_f0, coat_e);
-    coat = mix(coat, 0.42 + 0.07 * crown + 0.05 * metal_flake, coat_e);
+    coat = mix(coat, 0.28 + 0.06 * crown + 0.04 * metal_flake, coat_e);
 
-    // Brushed titanium-steel armor cheeks (crisp fine directional grain, tamed blotchiness)
-    float clean = smoothstep(-0.36, 0.34, 0.42 * haze + 0.58 * brush + 0.32 * patches);
-    float scoured = smoothstep(0.24, 0.56, 0.68 * grain + 0.34 * patches + 0.42 * bevel + 0.22 * (1.0 - pz));
+    // Rich iridescent Covenant violet-purple anodized metallic cheek plates
+    float clean = smoothstep(-0.36, 0.34, 0.38 * haze + 0.58 * brush + 0.30 * patches);
+    float scoured = smoothstep(0.24, 0.56, 0.64 * grain + 0.32 * patches + 0.40 * bevel + 0.18 * (1.0 - pz));
     float shoe = 1.0 - smoothstep(0.044, 0.275, pz);
-    float buff = cov_sat(0.22 + 0.34 * clean + 0.44 * scoured + 0.10 * shoe);
-    vec3 metal = mix(vec3(0.017, 0.017, 0.020), vec3(0.048, 0.048, 0.054), buff);
-    metal *= 1.0 + 0.28 * brush + 0.18 * swirl + 0.24 * grit.x;
-    albedo = mix(albedo, metal, alloy * 0.78);
-    F = mix(F, mix(vec3(0.058, 0.058, 0.068), vec3(0.185, 0.184, 0.202), buff), alloy);
-    rough = mix(rough, 0.54 - 0.20 * buff + 0.065 * brush + 0.04 * grit.x, alloy);
+    float buff = cov_sat(0.26 + 0.34 * clean + 0.40 * scoured + 0.08 * shoe);
+    vec3 metal = mix(vec3(0.048, 0.009, 0.098), vec3(0.118, 0.022, 0.215), buff);
+    metal *= 1.0 + 0.22 * brush + 0.14 * swirl + 0.18 * grit.x;
+    albedo = mix(albedo, metal, alloy * 0.80);
+    vec3 alloy_f0 = mix(vec3(0.125, 0.026, 0.205), vec3(0.320, 0.068, 0.455), buff);
+    alloy_f0 = mix(alloy_f0, vec3(0.240, 0.075, 0.520), edge_f * 0.30);
+    F = mix(F, alloy_f0, alloy);
+    rough = mix(rough, 0.42 - 0.16 * buff + 0.055 * brush + 0.035 * grit.x, alloy);
     coat *= 1.0 - alloy;
 
-    // Dark cast-alloy top ears & corner guards (fine bead-blasted relief + edge bevel wear)
-    float graphite = (1.0 - max(max(alloy, enamel), fittings)) * smoothstep(0.085, 0.17, pigment.g);
+    // Dark anodized charcoal-violet top housing, ears & corner guards
+    float graphite = (1.0 - max(max(alloy, enamel), max(fittings, groove)));
     float pits = smoothstep(0.18, 0.46, grit.x + 0.36 * grain + 0.28 * patches);
-    albedo = mix(albedo, vec3(0.014, 0.014, 0.016) * (1.0 + 0.24 * swirl + 0.38 * grain - 0.32 * pits), graphite);
-    F = mix(F, vec3(0.052, 0.050, 0.058) + burnish * vec3(0.068, 0.064, 0.072), graphite);
-    rough = mix(rough, 0.56 - 0.22 * burnish + 0.065 * grain + 0.04 * grit.x, graphite);
+    albedo = mix(albedo, vec3(0.020, 0.010, 0.034) * (1.0 + 0.22 * swirl + 0.30 * grain - 0.28 * pits), graphite);
+    F = mix(F, vec3(0.065, 0.038, 0.092) + burnish * vec3(0.065, 0.042, 0.095), graphite);
+    rough = mix(rough, 0.49 - 0.18 * burnish + 0.055 * grain + 0.035 * grit.x, graphite);
 
     float guard = max(graphite, alloy);
     float upper = smoothstep(0.39, 0.71, pz);
-    float oxidized = guard * cov_sat(0.18 + 0.34 * upper - 0.10 * haze);
-    albedo *= 1.0 - oxidized * 0.52;
-    F *= 1.0 - oxidized * 0.45;
-    float abrasion = smoothstep(0.32, 0.56, 0.30 * patches + 0.45 * grain + 0.35 * grit.x
-                                          + 0.16 * swirl + 0.20 * shoe + 0.44 * bevel);
+    float oxidized = (graphite + 0.30 * alloy) * cov_sat(0.16 + 0.30 * upper - 0.10 * haze);
+    albedo *= 1.0 - oxidized * 0.36;
+    F *= 1.0 - oxidized * 0.28;
+    float abrasion = smoothstep(0.46, 0.72, 0.24 * patches + 0.38 * grain + 0.28 * grit.x
+                                          + 0.12 * swirl + 0.16 * shoe + 0.56 * bevel);
     float exposed = guard * abrasion;
-    albedo = mix(albedo, vec3(0.145, 0.132, 0.118), exposed * 0.78);
-    F = mix(F, vec3(0.285, 0.272, 0.258), exposed);
+    albedo = mix(albedo, vec3(0.085, 0.058, 0.118), exposed * 0.58);
+    F = mix(F, vec3(0.245, 0.175, 0.315), exposed * 0.78);
     rough = mix(rough, 0.31, exposed);
 
     // Lower vent slot recesses
@@ -875,14 +878,14 @@ void cov_eval_storage(
     if (is_uplink && slot > 0.001)
     {
         float rail = cov_strip(mod(st.y - 232.25 + 1.075, 2.15) - 1.075, 0.22, 0.38);
-        albedo = mix(albedo, vec3(0.001) + rail * vec3(0.028, 0.026, 0.025) * (1.0 + 0.25 * grain), slot);
-        F = mix(F, vec3(0.009) + rail * 0.112, slot);
+        albedo = mix(albedo, vec3(0.001) + rail * vec3(0.024, 0.018, 0.032) * (1.0 + 0.25 * grain), slot);
+        F = mix(F, vec3(0.009) + rail * vec3(0.105, 0.085, 0.128), slot);
         rough = mix(rough, 0.68 - 0.27 * rail, slot);
     }
     else if (slot > 0.001)
     {
-        albedo = mix(albedo, vec3(0.0038, 0.004, 0.005), slot);
-        F = mix(F, vec3(0.012), slot);
+        albedo = mix(albedo, vec3(0.0038, 0.0032, 0.0062), slot);
+        F = mix(F, vec3(0.012, 0.010, 0.016), slot);
         rough = mix(rough, 0.79, slot);
     }
 
@@ -894,8 +897,8 @@ void cov_eval_storage(
         float satin_att;
         float satin = cov_brush2(p3, vec3(70.0, 960.0, 140.0), px, satin_att);
         float ins = cov_sat(br.y + 0.30 * br.z);
-        vec3 br_alb = mix(vec3(0.003, 0.003, 0.004), vec3(0.056, 0.042, 0.024), ins) * (1.0 + 0.26 * patches + 0.28 * grain);
-        vec3 br_f0 = mix(vec3(0.022, 0.018, 0.016), vec3(0.420, 0.335, 0.195), ins) * (0.85 + 0.28 * edge_wear + 0.12 * satin);
+        vec3 br_alb = mix(vec3(0.003, 0.002, 0.005), vec3(0.048, 0.036, 0.058), ins) * (1.0 + 0.24 * patches + 0.24 * grain);
+        vec3 br_f0 = mix(vec3(0.022, 0.016, 0.028), vec3(0.320, 0.255, 0.345), ins) * (0.85 + 0.26 * edge_wear + 0.12 * satin);
         float br_r = 0.54 - 0.26 * br.y - 0.14 * br.z + 0.055 * patches + 0.045 * satin - 0.07 * edge_wear;
         albedo = mix(albedo, br_alb, br.x);
         F = mix(F, br_f0, br.x);
@@ -938,6 +941,8 @@ void cov_eval_storage(
     rough = cov_toksvig_rough(clamp(rough, 0.14, 0.94), micro_slope_rms, micro_att);
     vec3 f90;
     cov_fold_coat(coat, albedo, F, rough, f90);
+    // Keep anodized Covenant violet alloy grazing specular richly violet instead of chrome-white
+    f90 = mix(f90, vec3(0.84, 0.68, 0.96), alloy * 0.72);
 
     out_diffuse = max(albedo, vec3(0.0));
     out_emission = max(in_emission, vec3(0.0));
@@ -1130,15 +1135,15 @@ void cov_eval_uplink_mast(
     float rib_m = cov_ring(u_m - 15.0, 0.61) * step(80.0, a.y) * step(a.y, 163.0);
 
     bool is_bronze = ((a.x > 123.0 && a.x < 159.0) || (a.x > 159.0 && a.y > 60.0)) && (disp_sdf <= 0.0);
-    vec3 paint = is_bronze ? vec3(0.126, 0.116, 0.130) : vec3(0.098, 0.102, 0.116);
-    paint *= 1.0 + 0.053 * cloud + 0.059 * patches + 0.076 * grain - 0.76 * cut_m - 0.83 * groove_m - 0.57 * rib_m + 0.34 * polish_m;
-    float edge_wear = smoothstep(0.15, 0.65, patches * 0.52 + cloud * 0.33 + grain * 0.42) * cov_sat(polish_m + 0.44 * rib_m);
-    paint += edge_wear * vec3(0.151, 0.145, 0.130);
+    vec3 paint = is_bronze ? vec3(0.088, 0.056, 0.118) : vec3(0.072, 0.054, 0.106);
+    paint *= 1.0 + 0.053 * cloud + 0.059 * patches + 0.076 * grain - 0.76 * cut_m - 0.83 * groove_m - 0.57 * rib_m + 0.28 * polish_m;
+    float edge_wear = smoothstep(0.24, 0.72, patches * 0.52 + cloud * 0.33 + grain * 0.42) * cov_sat(polish_m + 0.44 * rib_m);
+    paint += edge_wear * vec3(0.068, 0.046, 0.092);
 
     vec3 albedo = pow(max(paint, vec3(0.0)), vec3(2.2)) * (1.0 + 0.086 * tex_noise + 0.087 * patches + 0.052 * cloud);
-    vec3 F = vec3(0.062 + 0.06 * polish_m + 0.14 * edge_wear + (is_bronze ? 0.0 : 0.017));
-    float rough = 0.405 + 0.12 * cut_m + 0.22 * groove_m + 0.054 * grain + 0.035 * patches - 0.11 * edge_wear;
-    float coat = 0.125;
+    vec3 F = vec3(0.048, 0.032, 0.068) + (0.036 * polish_m + 0.068 * edge_wear + (is_bronze ? 0.0 : 0.012)) * vec3(0.88, 0.70, 1.06);
+    float rough = 0.435 + 0.12 * cut_m + 0.22 * groove_m + 0.054 * grain + 0.035 * patches - 0.09 * edge_wear;
+    float coat = 0.065;
     vec3 emission = vec3(0.0);
     vec3 n = shaded_n;
 
@@ -1174,14 +1179,14 @@ void cov_eval_uplink_mast(
     bool is_hinge = (!is_tip && !is_display_zone && !is_upper_mast)
         && (a.x > 25.0 && a.x < 88.0 && a.y > 53.0 && a.y < 90.0);
 
-    // Brushed alloy wear & central armored spine (uplink/surface.glsl lines 25-44)
+    // Brushed dark gunmetal-violet alloy wear & central armored spine
     if (!is_display_zone && !is_tip)
     {
         float brush_u = cov_noise_raw(vec3(a.x * 4.17, a.y * 0.077, 1.8)) * cov_nyquist(4.17, fw_a);
-        float mark = smoothstep(0.26, 0.68, 0.67 * grain + 0.48 * tex_noise + patches + 0.81 * bevel + 0.27 * brush_u);
-        albedo = mix(albedo * (1.0 + 0.16 * brush_u), vec3(0.095, 0.085, 0.074), mark * 0.64);
-        F += mark * vec3(0.072, 0.067, 0.063);
-        rough -= 0.102 * mark;
+        float mark = smoothstep(0.46, 0.86, 0.62 * grain + 0.44 * tex_noise + patches + 0.68 * bevel + 0.25 * brush_u);
+        albedo = mix(albedo * (1.0 + 0.14 * brush_u), vec3(0.032, 0.022, 0.046), mark * 0.52);
+        F += mark * vec3(0.038, 0.026, 0.054);
+        rough -= 0.082 * mark;
 
         if (a.x > 124.0 && a.x < 151.0 && a.y > 54.0 && a.y < 202.0)
         {
@@ -1189,15 +1194,15 @@ void cov_eval_uplink_mast(
             float strip_core = cov_strip(a.x - 140.1, 4.4, max(0.7, 0.5 * fw_a));
             float collared = cov_strip(a.y - 186.0, 6.0, 1.0);
             float rings = cov_strip(mod(a.y, 4.71) - 2.355, 0.52, max(0.37, 0.5 * fw_a)) * collared;
-            float rubbed = smoothstep(0.13, 0.63, grain * 0.54 + patches + 0.38 * brush_u + 0.51 * bevel);
-            albedo = mix(vec3(0.005, 0.004, 0.006), vec3(0.010, 0.006, 0.014), strip_core) * (1.0 + 0.21 * patches + 0.24 * brush_u);
-            albedo += vec3(0.039, 0.024, 0.007) * rubbed * (0.35 + 0.65 * strip_core);
-            F = mix(vec3(0.028), vec3(0.065, 0.049, 0.047), strip_core) * (0.81 + 0.19 * brush_u);
-            rough = 0.497 - 0.19 * rubbed + 0.037 * grain;
+            float rubbed = smoothstep(0.18, 0.68, grain * 0.54 + patches + 0.38 * brush_u + 0.45 * bevel);
+            albedo = mix(vec3(0.005, 0.003, 0.009), vec3(0.012, 0.006, 0.020), strip_core) * (1.0 + 0.21 * patches + 0.24 * brush_u);
+            albedo += vec3(0.026, 0.014, 0.034) * rubbed * (0.35 + 0.65 * strip_core);
+            F = mix(vec3(0.028, 0.020, 0.038), vec3(0.058, 0.038, 0.078), strip_core) * (0.81 + 0.19 * brush_u);
+            rough = 0.497 - 0.16 * rubbed + 0.037 * grain;
             albedo *= 1.0 - 0.74 * seam;
             n = normalize(n + T * (0.18 * seam * sign(a.x - 140.1)));
-            F += vec3(0.112, 0.10, 0.093) * rings;
-            albedo += vec3(0.014, 0.012, 0.011) * rings;
+            F += vec3(0.088, 0.068, 0.108) * rings;
+            albedo += vec3(0.012, 0.009, 0.016) * rings;
         }
     }
 
@@ -1246,26 +1251,26 @@ void cov_eval_uplink_mast(
     }
     else if (is_upper_mast)
     {
-        // Cast three-way collar tapering into dark brushed antenna blades (optics.glsl lines 31-38)
+        // Cast three-way collar tapering into dark anodized gunmetal-violet antenna blades
         float taper = has_local ? smoothstep(0.817, 0.936, local_pos.z) : 0.65;
-        vec3 metal = vec3(0.035, 0.032, 0.038) * (1.0 + 0.32 * patches + 0.15 * grain);
-        float rub = smoothstep(0.32, 0.66, patches + 0.29 * grain + 0.27 * bevel);
-        albedo = mix(metal, albedo * 0.68, taper);
-        F = mix(vec3(0.077, 0.070, 0.074), F * 0.68, taper);
-        rough = mix(0.39 + 0.076 * grain, 0.509 - 0.141 * rub, taper);
-        coat = 0.033;
+        vec3 metal = vec3(0.014, 0.009, 0.022) * (1.0 + 0.24 * patches + 0.14 * grain);
+        float rub = smoothstep(0.38, 0.72, patches + 0.26 * grain + 0.24 * bevel);
+        albedo = mix(metal, albedo * 0.55, taper);
+        F = mix(vec3(0.055, 0.036, 0.078), F * 0.62, taper);
+        rough = mix(0.42 + 0.072 * grain, 0.49 - 0.11 * rub, taper);
+        coat = 0.04;
     }
     else if (is_hinge)
     {
-        // Armored hinged display support (optics.glsl lines 39-49)
+        // Armored hinged display support (dark gunmetal-violet)
         float bands = cov_strip(abs(a.y - 72.0) - 9.0, 0.89, max(0.55, 0.5 * fw_a));
         float fastener = cov_strip(length(vec2(abs(a.x - 52.0) - 9.0, a.y - 70.0)) - 2.0, 0.32, max(0.58, 0.5 * fw_a));
         float grip = cov_strip(abs(a.x - 52.0) - 13.0, 0.35, max(0.65, 0.5 * fw_a));
         float cut_h = max(grip, fastener);
         float rub = cov_noise_raw(vec3(a.x * 0.13, a.y * 3.92, 0.12)) * cov_nyquist(3.92, fw_a);
-        albedo = (vec3(0.030, 0.027, 0.026) + 0.09 * bands) * (1.0 + 0.29 * rub) * (1.0 - 0.95 * cut_h);
-        F = vec3(0.075 + 0.028 * rub + 0.084 * bands) * (1.0 - 0.88 * cut_h);
-        rough = 0.427 - 0.19 * bands + 0.22 * cut_h;
+        albedo = (vec3(0.020, 0.014, 0.030) + vec3(0.055, 0.040, 0.072) * bands) * (1.0 + 0.26 * rub) * (1.0 - 0.95 * cut_h);
+        F = (vec3(0.058, 0.042, 0.078) + vec3(0.024, 0.018, 0.030) * rub + vec3(0.072, 0.055, 0.090) * bands) * (1.0 - 0.88 * cut_h);
+        rough = 0.44 - 0.17 * bands + 0.22 * cut_h;
         coat = 0.0;
         n = normalize(n + T * (0.22 * grip * sign(a.x - 52.0)));
     }

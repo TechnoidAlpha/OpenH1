@@ -63,17 +63,30 @@ void main()
             float t_bg = clamp(raw.a, 0.0, 1.0);
             float cov = clamp(1.0 - t_bg, 0.0, 1.0);
             vec3 raw_lin = max(raw.rgb, vec3(0.0));
-            if (cov > 1.0e-4)
+            // Match lt2_sky_compose.comp's coastal daytime horizon dissolve (with octahedral
+            // mip-guard margin) so b30's stretched brown/tan Halo Ring lower rim dissolves into
+            // the physical marine horizon mist and never bleeds into reflections or ocean horizon.
+            float coastal_seam = 1.0;
+            if (sky_atmo_biome(atmo) == SKY_ATMO_BIOME_COASTAL)
+            {
+                float day_w = 1.0 - smoothstep(0.18, 0.65, atmo.night_factor);
+                coastal_seam = mix(1.0, smoothstep(0.010, 0.036, dir.z), day_w);
+            }
+            float eff_cov = cov * coastal_seam;
+            if (eff_cov > 1.0e-4)
             {
                 // Attenuate celestials/scenery smoothly by atmosphere transmittance near horizon
+                // and include in-scattered marine/aerial veil matching lt2_sky_compose.comp.
                 float horiz_veil = smoothstep(0.12, 0.0, dir.z) * (1.0 - smoothstep(0.25, 0.75, atmo.night_factor));
-                vec3 L_cap = L_atmo * mix(mix(0.45, 0.76, horiz_veil), 0.14, atmo.night_factor) * (1.0 - cov) +
-                    raw_lin * mix(vec3(1.0), T_atmo, mix(0.35, 0.72, horiz_veil));
-                L = L * t_bg + L_cap;
+                vec3 veil_atmo = min(L_atmo, vec3(mix(0.68, 1.35, horiz_veil)));
+                vec3 cel_t = mix(vec3(1.0), T_atmo, mix(0.35, 0.72, horiz_veil));
+                vec3 L_cap = veil_atmo * mix(mix(0.32, 0.76, horiz_veil), 0.04, atmo.night_factor) * eff_cov +
+                    raw_lin * cel_t * coastal_seam;
+                L = L * (1.0 - eff_cov) + L_cap;
             }
             else if (any(greaterThan(raw_lin, vec3(1.0e-6))))
             {
-                L += raw_lin * mix(vec3(1.0), T_atmo, 0.70);
+                L += raw_lin * mix(vec3(1.0), T_atmo, 0.70) * coastal_seam;
             }
         }
 

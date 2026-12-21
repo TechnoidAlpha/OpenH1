@@ -48,8 +48,11 @@ vec3 water_sky_horizon_rad(vec3 view_px)
 {
     vec2 hxy = view_px.xy;
     float hlen = length(hxy);
-    vec3 hdir = hlen > 1.0e-5 ? normalize(vec3(hxy / hlen, 0.018)) : vec3(0.0, 0.0, 1.0);
-    return lt2_sky_radiance_lod(hdir, 1.5);
+    bool atmo_on = (lt2_buffers[LT2_BUFFER_SKY_ATMO].words[0] & 1u) != 0u;
+    float hz = atmo_on ? 0.001 : 0.018;
+    float lod = atmo_on ? 0.0 : 1.5;
+    vec3 hdir = hlen > 1.0e-5 ? normalize(vec3(hxy / hlen, hz)) : vec3(0.0, 0.0, 1.0);
+    return lt2_sky_radiance_lod(hdir, lod);
 }
 
 vec3 water_sky_filtered(vec3 dir, float alpha, float cone_ang)

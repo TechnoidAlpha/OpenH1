@@ -62,15 +62,20 @@ float water_horizon_ext(float px_dist, float ndv_px, float open_gate)
     return h * h * (3.0 - 2.0 * h);
 }
 
-// Smooth upper-horizon atmospheric sky radiance just above the octahedral equator (z = +0.018,
-// filtered at mip 1.5) so far ocean converges to the exact skybox colour visible immediately above
-// the horizon instead of the darker lower-hemisphere skybox skirt or z=0 equator discontinuity.
+// Smooth upper-horizon atmospheric sky radiance: when physical sky atmosphere is active,
+// sample LT2_IMAGE_SKY_MIP right at the clean horizon (z = +0.001, mip 0) where coastal
+// Halo Ring lower-rim dissolve (z < 0.010) and lower-hemisphere bounce (z < -0.055) guarantee
+// an exact, stripe-free match to lt2_sky_compose.comp; otherwise fall back to z = +0.018 at
+// mip 1.5 to stay above classic Xbox skybox lower-hemisphere skirts.
 vec3 water_sky_horizon_rad(vec3 view_px)
 {
     vec2 hxy = view_px.xy;
     float hlen = length(hxy);
-    vec3 hdir = hlen > 1.0e-5 ? normalize(vec3(hxy / hlen, 0.018)) : vec3(0.0, 0.0, 1.0);
-    return lt2_sky_radiance_lod(hdir, 1.5);
+    bool atmo_on = (lt2_buffers[LT2_BUFFER_SKY_ATMO].words[0] & 1u) != 0u;
+    float hz = atmo_on ? 0.001 : 0.018;
+    float lod = atmo_on ? 0.0 : 1.5;
+    vec3 hdir = hlen > 1.0e-5 ? normalize(vec3(hxy / hlen, hz)) : vec3(0.0, 0.0, 1.0);
+    return lt2_sky_radiance_lod(hdir, lod);
 }
 
 // Hardware trilinear-prefiltered sky lookup via LT2_IMAGE_SKY_MIP (lt2_sky_lobe).
