@@ -165,10 +165,11 @@ static struct
 	int is_campaign;
 	int is_multiplayer;
 	uint32_t scenery_gen;
-	/* (scenery_gen's, but only when a material's scenery family or profile
-	changes: what the ground, the rocks and the terrain are made from; a
-	material that arrives in play, a weapon's or a character's, leaves it) */
-	uint32_t class_gen;
+	/* Domain-specific generation counters so late weapons, actors, vehicles,
+	   and non-world props never rebuild terrain, refit rocks, leak rt_hit_buffer,
+	   or trigger mid-play glow / beach-mask rebakes. */
+	uint32_t terrain_gen;
+	uint32_t arch_gen;
 	uint64_t evals_serial;
 	int pbr_dirty;
 	/* Canonical 128-byte PbrMaterial table (xgpu_pbr_material_abi.h, 512 KB GPU buffer) */
@@ -1831,6 +1832,17 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 	out.relief_ao_cutoff = pbr_pack_f16x2(materials.relief[mid][2], alpha_cutoff);
 	out.coat_bump_scale = pbr_pack_f16x2(body, bump_scale);
 
+	{
+		uint32_t old_hdr = materials.pbr[mid].header;
+		uint32_t old_fam = (old_hdr >> PBR_HDR_ASTRA_FAM_SHIFT) & PBR_HDR_ASTRA_FAM_MASK;
+		uint32_t old_prof = (old_hdr >> PBR_HDR_ASTRA_PROF_SHIFT) & PBR_HDR_ASTRA_PROF_MASK;
+		uint32_t new_fam = (out.header >> PBR_HDR_ASTRA_FAM_SHIFT) & PBR_HDR_ASTRA_FAM_MASK;
+		uint32_t new_prof = (out.header >> PBR_HDR_ASTRA_PROF_SHIFT) & PBR_HDR_ASTRA_PROF_MASK;
+
+		if ((old_fam == XGPU_SCENERY_FAMILY_ARCH || new_fam == XGPU_SCENERY_FAMILY_ARCH) &&
+			(old_fam != new_fam || old_prof != new_prof))
+			materials.arch_gen++;
+	}
 	materials.pbr[mid] = out;
 }
 
@@ -2056,6 +2068,15 @@ static int materials_match(uint32_t material)
 		materials.relief[material][2] > 0.0f;
 }
 
+static int materials_is_terrain_family(uint8_t fam)
+{
+	return fam == XGPU_SCENERY_FAMILY_TERRAIN ||
+		fam == XGPU_SCENERY_FAMILY_CLIFF ||
+		fam == XGPU_SCENERY_FAMILY_ROCK ||
+		fam == XGPU_SCENERY_FAMILY_FLORA_BARK ||
+		fam == XGPU_SCENERY_FAMILY_FLORA_LEAF;
+}
+
 void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names *record, const void *data)
 {
 	const struct xgpu_lt_material_name *names = data;
@@ -2091,7 +2112,8 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 		materials.is_campaign = 0;
 		materials.is_multiplayer = 0;
 		materials.scenery_gen++;
-		materials.class_gen++;
+		materials.terrain_gen++;
+		materials.arch_gen++;
 		xgpu_vulkan_lt2_materials_reset();
 		return;
 	}
@@ -2101,11 +2123,16 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 	{
 		uint32_t material = names[k].index;
 		char name[XGPU_LT_MATERIAL_NAME_BYTES];
+		int name_changed;
 
 		if (material >= MATERIALS_MOST)
 			continue;
 		memcpy(name, names[k].name, sizeof(name));
 		name[sizeof(name) - 1] = 0;
+		name_changed = (!materials.names[material] || strcmp(materials.names[material], name) != 0);
+		if (name_changed && ((materials.names[material] && xgpu_vulkan_terrain_shader_shapes(materials.names[material])) ||
+			xgpu_vulkan_terrain_shader_shapes(name)))
+			terrain_named = 1;
 		free(materials.names[material]);
 		materials.names[material] = strdup(name);
 		if (materials_match(material))
@@ -2135,8 +2162,6 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 			host_logf(HOST_LOG_INFO, "vulkan: lt2 materials: material %u is %s", material, name);
 		low = material < low ? material : low;
 		high = material > high ? material : high;
-		if (xgpu_vulkan_terrain_shader_shapes(name))
-			terrain_named = 1;
 	}
 	/* Re-detect map biome & campaign/multiplayer scope across all loaded names (multiple batches may arrive)
 	and refresh canonical PbrMaterial Astra header bits on all classified materials. */
@@ -2145,9 +2170,11 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 		int map_scope = xgpu_vulkan_scenery_map_scope((const char *const *)materials.names, MATERIALS_MOST);
 		int new_campaign = (map_scope == 1);
 		int new_multiplayer = (map_scope == 2);
-		int scenery_changed = (new_biome != materials.map_biome ||
+		int scope_changed = (new_biome != materials.map_biome ||
 			new_campaign != materials.is_campaign ||
 			new_multiplayer != materials.is_multiplayer);
+		int scenery_changed = scope_changed;
+		int terrain_changed = scope_changed || terrain_named;
 
 		materials.map_biome = new_biome;
 		materials.is_campaign = new_campaign;
@@ -2179,11 +2206,15 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 			}
 			if (materials.scenery_family[k] != fam || materials.scenery_profile[k] != prof)
 			{
-				if (materials.scenery_family[k] == XGPU_SCENERY_FAMILY_CHIEF && fam != XGPU_SCENERY_FAMILY_CHIEF)
+				uint8_t old_fam = materials.scenery_family[k];
+
+				if (old_fam == XGPU_SCENERY_FAMILY_CHIEF && fam != XGPU_SCENERY_FAMILY_CHIEF)
 				{
 					materials.pbr_synth_norm[k] = 0u;
 					materials.pbr_synth_orm[k] = 0u;
 				}
+				if (materials_is_terrain_family(old_fam) || materials_is_terrain_family(fam))
+					terrain_changed = 1;
 				materials.scenery_family[k] = fam;
 				materials.scenery_profile[k] = prof;
 				scenery_changed = 1;
@@ -2197,7 +2228,10 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 					materials_bake_canonical_pbr_one(k);
 			}
 			materials.scenery_gen++;
-			materials.class_gen++;
+			if (terrain_changed)
+				materials.terrain_gen++;
+			if (scope_changed)
+				materials.arch_gen++;
 			materials.pbr_dirty = 1;
 			materials.pbr_buffer_dirty = 1;
 			low = 0u;
@@ -2211,10 +2245,8 @@ void xgpu_vulkan_lt2_materials_names(const struct xgpu_stream_lt_material_names 
 					materials_bake_canonical_pbr_one(k);
 			}
 			materials.scenery_gen++;
-			/* (the ground the rocks are fitted to and the water are found by
-			their shaders' names, which can come in a later batch) */
-			if (terrain_named)
-				materials.class_gen++;
+			if (terrain_changed)
+				materials.terrain_gen++;
 		}
 	}
 	if (low <= high)
@@ -2279,9 +2311,24 @@ uint32_t xgpu_vulkan_lt2_materials_scenery_gen(void)
 	return materials.scenery_gen;
 }
 
+uint32_t xgpu_vulkan_lt2_materials_terrain_gen(void)
+{
+	return materials.terrain_gen;
+}
+
+uint32_t xgpu_vulkan_lt2_materials_arch_gen(void)
+{
+	return materials.arch_gen;
+}
+
 uint32_t xgpu_vulkan_lt2_materials_class_gen(void)
 {
-	return materials.class_gen;
+	return materials.terrain_gen;
+}
+
+uint32_t xgpu_vulkan_lt2_materials_map_biome(void)
+{
+	return materials.map_biome;
 }
 
 void xgpu_vulkan_lt2_materials_frame(struct xgpu_vulkan_lt2_frame *frame)
@@ -2477,7 +2524,8 @@ void xgpu_vulkan_lt2_materials_reset(void)
 	memset(materials.pbr_eval_mask, 0, sizeof(materials.pbr_eval_mask));
 	memset(materials.default_slots, 0, sizeof(materials.default_slots));
 	materials.scenery_gen++;
-	materials.class_gen++;
+	materials.terrain_gen++;
+	materials.arch_gen++;
 	materials.pbr_dirty = 1;
 	materials.pbr_buffer_dirty = 0;
 	if (materials.pbr_buffer)

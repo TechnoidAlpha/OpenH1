@@ -994,7 +994,7 @@ static uint32_t rt_clutter_collect_trails(float out_pos[XGPU_TERRAIN_CLUTTER_TRA
 	static uint64_t last_frame = 0u;
 	struct xgpu_world_rt_sim_agent sim_agents[XGPU_WORLD_RT_SIM_AGENTS];
 	uint32_t sim_count, i, w, out_n = 0u;
-	uint32_t map_gen = xgpu_vulkan_lt2_materials_class_gen();
+	uint32_t map_gen = xgpu_vulkan_lt2_materials_terrain_gen();
 	uint64_t frame_num = xgpu_vulkan_frame_number();
 	double now = host_load_trace_clock(CLOCK_MONOTONIC);
 
@@ -1562,7 +1562,7 @@ static void rt_terrain_apply_if_needed(void)
 	if (!mesh || !mesh->indexed || mesh->skinned || !mesh->count)
 		return;
 
-	mat_gen = xgpu_vulkan_lt2_materials_scenery_gen();
+	mat_gen = xgpu_vulkan_lt2_materials_terrain_gen();
 	/* O(1) fast-path when revisiting a BSP already subdivided in this map: restores its
 	 * cached ground spatial grid and shader groups with zero double-subdivision or BLAS rebuild. */
 	if (xgpu_vulkan_terrain_try_restore_bsp(bsp_id,
@@ -1595,7 +1595,7 @@ static void rt_terrain_apply_if_needed(void)
 		if (!rt.given_count || !rt.facts_known || !rt.facts)
 			return;
 		xgpu_vulkan_scenery_scene_begin(rt.hit_words, rt.hit_used, RT_HIT_MESH,
-			bsp_id, mesh->count, xgpu_vulkan_lt2_materials_class_gen());
+			bsp_id, mesh->count, mat_gen);
 		for (i = 0u; i < rt.given_count && i < rt.facts_capacity &&
 			i < XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM; i++)
 		{

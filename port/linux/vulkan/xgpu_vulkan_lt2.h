@@ -807,11 +807,18 @@ int xgpu_vulkan_lt2_ser_glass_dispatch(struct xgpu_vulkan_lt2_frame *frame,
 	int is_traced, int pt_mode, const float jitter_ndc[2]);
 /* Host scenery / FP weapon classification (xgpu_vulkan_lt2_materials.c): returns XGPU_SCENERY_FAMILY_* and optional profile. */
 uint32_t xgpu_vulkan_lt2_material_scenery(uint32_t material, uint32_t *out_profile);
-/* Monotonic generation counter incremented whenever scenery material classifications refresh. */
+/* Monotonic generation counter incremented whenever any scenery material classifications refresh. */
 uint32_t xgpu_vulkan_lt2_materials_scenery_gen(void);
-/* Its count of only the classifications' changes: what the geometry made from
-   the scenery (the terrain, the rocks' contacts, the clutter, the beach's
-   masks) follows, so that a material arriving in play rebuilds none of it. */
+/* Domain-specific generation counter incremented ONLY on map reset, biome/scope
+   change, ground/water shader arrival, or materials entering/leaving world terrain/
+   cliff/rock/flora families (never on late weapons, actors, vehicles, or props). */
+uint32_t xgpu_vulkan_lt2_materials_terrain_gen(void);
+/* Domain-specific generation counter incremented ONLY on map reset, biome/scope
+   change, or materials entering/leaving XGPU_SCENERY_FAMILY_ARCH. */
+uint32_t xgpu_vulkan_lt2_materials_arch_gen(void);
+/* Alias of terrain_gen kept for callers that track world scenery classifications. */
 uint32_t xgpu_vulkan_lt2_materials_class_gen(void);
+/* Detected map biome (XGPU_SCENERY_ROCK_* 0..4, or UINT32_MAX if unknown/custom). */
+uint32_t xgpu_vulkan_lt2_materials_map_biome(void);
 
 #endif

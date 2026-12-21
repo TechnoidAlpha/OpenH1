@@ -282,7 +282,7 @@ uint32_t xgpu_vulkan_scenery_get_rocks(struct xgpu_scenery_rock_footprint *out, 
  * hit_words: RT hit table CPU mirror (rt.hit_words), hit_words_count: rt.hit_used.
  * hit_mesh_base: RT_HIT_MESH offset in hit_words.
  * bsp_mesh_id / bsp_tri_count: active structure BSP mesh (0 if none).
- * mat_gen: monotonic generation from xgpu_vulkan_lt2_materials_scenery_gen(). */
+ * mat_gen: monotonic generation from xgpu_vulkan_lt2_materials_terrain_gen(). */
 void xgpu_vulkan_scenery_scene_begin(const uint32_t *hit_words, uint32_t hit_words_count,
 	uint32_t hit_mesh_base, uint32_t bsp_mesh_id, uint32_t bsp_tri_count, uint32_t mat_gen);
 

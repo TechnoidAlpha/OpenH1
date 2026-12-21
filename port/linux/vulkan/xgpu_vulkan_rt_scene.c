@@ -621,7 +621,7 @@ static void rt_scene_records(const struct rt_scene *scene)
 			rt.meshes[bsp_mesh]->count : 0u;
 
 		xgpu_vulkan_scenery_scene_begin(rt.hit_words, rt.hit_used, RT_HIT_MESH,
-			bsp_mesh, bsp_tris, xgpu_vulkan_lt2_materials_class_gen());
+			bsp_mesh, bsp_tris, xgpu_vulkan_lt2_materials_terrain_gen());
 	}
 	for (index = 0; index < rt.given_count && index < XGPU_STREAM_WORLD_AO_INSTANCES_MAXIMUM; index++)
 	{
@@ -905,7 +905,7 @@ static void rt_scene_records(const struct rt_scene *scene)
 		uint32_t bsp_mesh = rt.store_mesh ? rt.store_mesh : rt_store_structure();
 		uint32_t rock_count = xgpu_vulkan_scenery_get_rocks(terrain_rocks_chk, XGPU_TERRAIN_MAX_ROCKS);
 
-		if (bsp_mesh && xgpu_vulkan_terrain_needs_build(bsp_mesh, rock_count, xgpu_vulkan_lt2_materials_scenery_gen()))
+		if (bsp_mesh && xgpu_vulkan_terrain_needs_build(bsp_mesh, rock_count, xgpu_vulkan_lt2_materials_terrain_gen()))
 			rt.given_new = 1;
 	}
 }

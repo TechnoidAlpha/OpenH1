@@ -3732,6 +3732,25 @@ static uint32_t clutter_scan_read_u32(const unsigned char *p)
 	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+static void clutter_scan_stones_free(int reset_tried)
+{
+	uint32_t k;
+
+	for (k = 0u; k < g_scan_stones.count && k < CLUTTER_SCAN_STONES_MAX; k++)
+	{
+		free(g_scan_stones.s[k].v);
+		free(g_scan_stones.s[k].t);
+		g_scan_stones.s[k].v = NULL;
+		g_scan_stones.s[k].t = NULL;
+		g_scan_stones.s[k].v_count = 0u;
+		g_scan_stones.s[k].t_count = 0u;
+		g_scan_stones.s[k].flags = 0u;
+	}
+	g_scan_stones.count = 0u;
+	if (reset_tried)
+		g_scan_stones.tried = 0;
+}
+
 static void clutter_scan_stones_load(void)
 {
 	const char *dir = getenv("HALO_PT_BEACH_SCAN");
@@ -3740,6 +3759,7 @@ static void clutter_scan_stones_load(void)
 	long size;
 	size_t at, n;
 	uint32_t count, k;
+	int failed = 0;
 	FILE *f;
 
 	if (g_scan_stones.tried)
@@ -3765,8 +3785,11 @@ static void clutter_scan_stones_load(void)
 	n = (size_t)size;
 	count = clutter_scan_read_u32(blob + 8);
 	if (clutter_scan_read_u32(blob) != 0x4E545342u || clutter_scan_read_u32(blob + 4) != 2u ||
-		count > CLUTTER_SCAN_STONES_MAX)
+		count == 0u || count > CLUTTER_SCAN_STONES_MAX)
+	{
+		failed = 1;
 		count = 0u;
+	}
 	at = 12u;
 	for (k = 0u; k < count; k++)
 	{
@@ -3776,17 +3799,26 @@ static void clutter_scan_stones_load(void)
 		int ok = 1;
 
 		if (n - at < 12u)
+		{
+			failed = 1;
 			break;
+		}
 		s->flags = clutter_scan_read_u32(blob + at);
 		vc = clutter_scan_read_u32(blob + at + 4u);
 		tc = clutter_scan_read_u32(blob + at + 8u);
 		at += 12u;
 		if (vc < 4u || vc > CLUTTER_SCAN_STONE_VERTS || tc < 4u || tc > CLUTTER_SCAN_STONE_TRIS)
+		{
+			failed = 1;
 			break;
+		}
 		vbytes = (size_t)vc * 32u;
 		tbytes = (size_t)tc * 6u;
 		if (n - at < vbytes + tbytes)
+		{
+			failed = 1;
 			break;
+		}
 		s->v = (float *)malloc(vbytes);
 		s->t = (uint16_t *)malloc(tbytes);
 		if (!s->v || !s->t)
@@ -3816,6 +3848,7 @@ static void clutter_scan_stones_load(void)
 			free(s->t);
 			s->v = NULL;
 			s->t = NULL;
+			failed = 1;
 			break;
 		}
 		s->v_count = vc;
@@ -3823,7 +3856,25 @@ static void clutter_scan_stones_load(void)
 		g_scan_stones.count++;
 	}
 	free(blob);
-	fprintf(stderr, "[beach-scan] stones: %u of %u loaded from %s\n", g_scan_stones.count, count, path);
+	if (failed || g_scan_stones.count != count)
+	{
+		uint32_t partial = g_scan_stones.count;
+
+		/* Atomic rollback: reject partial/corrupt stone library and fall back to procedural stones. */
+		clutter_scan_stones_free(0);
+#ifndef XGPU_TERRAIN_STANDALONE
+		host_logf(HOST_LOG_WARN,
+			"vulkan: terrain: [beach-scan] rejected %s (validated %u of %u); using procedural stones",
+			path, (unsigned)partial, (unsigned)count);
+#else
+		(void)partial;
+#endif
+		return;
+	}
+#ifndef XGPU_TERRAIN_STANDALONE
+	host_logf(HOST_LOG_INFO, "vulkan: terrain: [beach-scan] stones: %u loaded from %s",
+		(unsigned)g_scan_stones.count, path);
+#endif
 }
 
 /* One scanned stone, chosen by seed among those of its kind (worn or angular; cobble detail above
@@ -8228,6 +8279,7 @@ void xgpu_vulkan_terrain_reset(void)
 	terrain_bsp_cache_clear();
 	terrain_free_pristine();
 	terrain_free_ground_grid();
+	clutter_scan_stones_free(1);
 	clutter_gpu_reset_static_buffers();
 	g_terrain.built = 0;
 	g_terrain.built_with_rocks = 0;
@@ -10380,6 +10432,7 @@ void xgpu_vulkan_terrain_clutter_mode2_shutdown(void)
 {
 	int k;
 
+	clutter_scan_stones_free(1);
 	clutter_gpu_shutdown();
 	if (g_clutter_m2.indirect_buf)
 	{

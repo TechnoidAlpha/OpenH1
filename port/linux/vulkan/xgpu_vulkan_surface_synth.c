@@ -234,6 +234,8 @@ static struct
 	uint32_t beach_scenery_gen;
 	int beach_attempted;
 	int beach_published;
+	int beach_mask_has_water_z;
+	float beach_mask_water_z;
 	struct xgpu_vulkan_image *beach_imgs[SURFACE_BEACH_SCAN_COUNT];
 	struct xgpu_vulkan_image *beach_mask_img;
 	uint32_t beach_mask_rocks;
@@ -1843,7 +1845,7 @@ static void surface_synth_bake_terrain_frame(void)
 		return;
 	if (!xgpu_vulkan_rt_ready() || xgpu_vulkan_lt_mode() == XGPU_VULKAN_LT_OFF)
 		return;
-	gen = xgpu_vulkan_lt2_materials_class_gen();
+	gen = xgpu_vulkan_lt2_materials_terrain_gen();
 	if (gen == 0u)
 		return;
 
@@ -2102,7 +2104,7 @@ static void surface_synth_bake_arch_frame(void)
 		return;
 	if (!xgpu_vulkan_rt_ready() || xgpu_vulkan_lt_mode() == XGPU_VULKAN_LT_OFF)
 		return;
-	gen = xgpu_vulkan_lt2_materials_class_gen();
+	gen = xgpu_vulkan_lt2_materials_arch_gen();
 	if (gen == 0u)
 		return;
 
@@ -2698,17 +2700,47 @@ static void surface_synth_publish_beach_scan_frame(void)
 	uint32_t words[32];
 	uint16_t slots[SURFACE_BEACH_SCAN_COUNT];
 	char fpath[1024];
-	uint32_t gen, i;
+	uint32_t gen, biome, i;
+	int has_water_z = 0, water_changed;
+	float water_z = 0.0f;
 
 	if (!dir || !dir[0] || !xgpu_vulkan_rt_ready() || xgpu_vulkan_lt_mode() == XGPU_VULKAN_LT_OFF)
 		return;
-	gen = xgpu_vulkan_lt2_materials_class_gen();
+	gen = xgpu_vulkan_lt2_materials_terrain_gen();
 	if (gen == 0u)
 		return;
-	if (synth.beach_published && synth.beach_scenery_gen == gen)
+	/* Gate strictly to beach-sand maps so non-beach maps (e.g. b40 snow) never upload
+	 * 62 MB BC7 beach textures or bake a 21 MB boulder mask. */
+	biome = xgpu_vulkan_lt2_materials_map_biome();
+	if (biome != XGPU_SCENERY_TERRAIN_BEACH_SAND)
 	{
+		if (synth.beach_published)
+		{
+			struct xgpu_pbr_material zero_mat;
+
+			memset(&zero_mat, 0, sizeof(zero_mat));
+			xgpu_vulkan_lt2_materials_set_synthetic(XGPU_SURFACE_SYNTH_BEACH_SCAN_MAT_ID, &zero_mat);
+			synth.beach_published = 0;
+		}
+		return;
+	}
+	if (xgpu_vulkan_scenery_water_z(&water_z))
+		has_water_z = 1;
+	else if (synth.terrain_has_water_z)
+	{
+		has_water_z = 1;
+		water_z = synth.terrain_water_z;
+	}
+	water_changed = (has_water_z != synth.beach_mask_has_water_z) ||
+		(has_water_z && fabsf(water_z - synth.beach_mask_water_z) > 1.0e-3f);
+	if (synth.beach_published && synth.beach_scenery_gen == gen && !water_changed)
+	{
+		uint32_t cur_rocks = xgpu_vulkan_scenery_get_rocks(NULL, 0u);
+
 		/* the boulders are solved over the first frames of a map: the mask follows them */
-		if ((synth.frame & 63u) != 0u || xgpu_vulkan_scenery_get_rocks(NULL, 0u) == synth.beach_mask_rocks)
+		if (cur_rocks == synth.beach_mask_rocks)
+			return;
+		if (synth.beach_mask_rocks > 0u && (synth.frame & 63u) != 0u)
 			return;
 	}
 	if (!synth.beach_attempted)
@@ -2746,8 +2778,8 @@ static void surface_synth_publish_beach_scan_frame(void)
 	{
 		uint32_t nrocks = 0u;
 		float box[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-		struct xgpu_vulkan_image *mask = surface_synth_bake_beach_rock_mask(synth.terrain_water_z,
-			synth.terrain_has_water_z, &nrocks, box);
+		struct xgpu_vulkan_image *mask = surface_synth_bake_beach_rock_mask(water_z,
+			has_water_z, &nrocks, box);
 
 		if (synth.beach_mask_img)
 		{
@@ -2756,6 +2788,8 @@ static void surface_synth_publish_beach_scan_frame(void)
 		}
 		synth.beach_mask_img = mask;
 		synth.beach_mask_rocks = nrocks;
+		synth.beach_mask_has_water_z = has_water_z;
+		synth.beach_mask_water_z = water_z;
 		memcpy(synth.beach_mask_box, box, sizeof(box));
 	}
 	memset(words, 0, sizeof(words));
@@ -2804,7 +2838,7 @@ static void surface_synth_publish_trellis_rocks_frame(void)
 
 	if (!dir || !xgpu_vulkan_rt_ready() || xgpu_vulkan_lt_mode() == XGPU_VULKAN_LT_OFF)
 		return;
-	gen = xgpu_vulkan_lt2_materials_class_gen();
+	gen = xgpu_vulkan_lt2_materials_terrain_gen();
 	if (gen == 0u)
 		return;
 	if (synth.trellis_published && synth.trellis_scenery_gen == gen)
@@ -3118,6 +3152,8 @@ void xgpu_vulkan_surface_synth_reset(void)
 		synth.beach_mask_img = NULL;
 	}
 	synth.beach_mask_rocks = 0u;
+	synth.beach_mask_has_water_z = 0;
+	synth.beach_mask_water_z = 0.0f;
 	synth.beach_scenery_gen = 0u;
 	synth.beach_attempted = 0;
 	synth.beach_published = 0;

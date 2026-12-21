@@ -524,6 +524,14 @@ static void pt_prepare_specs(enum pt_kernel_id id, const uint32_t *specs, int co
 		pt_prepare_spec(id, specs[i]);
 }
 
+static void pt_prepare_specs_or(enum pt_kernel_id id, const uint32_t *specs, int count, uint32_t or_mask)
+{
+	int i;
+
+	for (i = 0; i < count; i++)
+		pt_prepare_spec(id, specs[i] | or_mask);
+}
+
 static void pt_prepare_all_specs(enum pt_kernel_id id)
 {
 	const struct pt_kernel_desc *desc = pt_kernel_desc_get(id);
@@ -677,6 +685,11 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 	static const uint32_t di_unified_rr[6] = { 0x1u, 0x3u, 0x5u, 0x9u, 0xbu, 0xdu };
 	static const uint32_t di_unified_rr_regir[4] = { 0x1u, 0x5u, 0x9u, 0xdu };
 	static const uint32_t di_unified_rr_noregir[4] = { 0x1u, 0x3u, 0x9u, 0xbu };
+	static const uint32_t di_unified_rr_prim[6] = { 0x10u, 0x12u, 0x14u, 0x18u, 0x1au, 0x1cu };
+	static const uint32_t di_unified_rr_prim_regir[4] = { 0x10u, 0x14u, 0x18u, 0x1cu };
+	static const uint32_t di_unified_rr_prim_noregir[4] = { 0x10u, 0x12u, 0x18u, 0x1au };
+	static const uint32_t crr_dyn[8] = { 0x0u, 0x2u, 0x4u, 0x6u, 0x10u, 0x12u, 0x14u, 0x16u };
+	static const uint32_t sun_flare_specs[8] = { 0x1u, 0x3u, 0x5u, 0x7u, 0x9u, 0xbu, 0xdu, 0xfu };
 	static const uint32_t shade_dec_base_fused[4] = { 0x2u, 0x3u, 0x12u, 0x13u };
 	static const uint32_t shade_dec_base_split[4] = { 0x0u, 0x1u, 0x10u, 0x11u };
 	static const uint32_t shade_dec_rr_fused[4] = { 0xau, 0xbu, 0x1au, 0x1bu };
@@ -766,13 +779,23 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 			{
 				if (live_mode2)
 				{
-					pt_prepare_specs(PT_K_WF_DI_UNIFIED,
-						regir_on ? di_unified_rr_regir : di_unified_rr_noregir, 4);
+					const uint32_t *rr_s = regir_on ? di_unified_rr_regir : di_unified_rr_noregir;
+					const uint32_t *prim_s = regir_on ? di_unified_rr_prim_regir : di_unified_rr_prim_noregir;
+
+					/* Prewarm both GUIDE_PREV (0x20) and VisBuf primary-RR-guide (0x10 vs 0x01)
+					 * variants for sunlit & sunless frames (e.g. @3c outdoors and @34 indoors)
+					 * so walking into an indoor corridor never hits libnvidia-gpucomp.so. */
+					pt_prepare_specs(PT_K_WF_DI_UNIFIED, rr_s, 4);
+					pt_prepare_specs(PT_K_WF_DI_UNIFIED, prim_s, 4);
+					pt_prepare_specs_or(PT_K_WF_DI_UNIFIED, rr_s, 4, 0x20u);
+					pt_prepare_specs_or(PT_K_WF_DI_UNIFIED, prim_s, 4, 0x20u);
 					pt_prep_skipped += 8;
 				}
 				else
 				{
 					pt_prepare_specs(PT_K_WF_DI_UNIFIED, di_unified_rr, 6);
+					pt_prepare_specs_or(PT_K_WF_DI_UNIFIED, di_unified_rr, 6, 0x20u);
+					pt_prepare_specs_or(PT_K_WF_DI_UNIFIED, di_unified_rr_prim, 6, 0x20u);
 					pt_prep_skipped += 6;
 				}
 			}
@@ -780,13 +803,16 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 			{
 				if (live_mode2)
 				{
-					pt_prepare_specs(PT_K_WF_DI_UNIFIED,
-						regir_on ? di_unified_base_regir : di_unified_base_noregir, 4);
+					const uint32_t *base_s = regir_on ? di_unified_base_regir : di_unified_base_noregir;
+
+					pt_prepare_specs(PT_K_WF_DI_UNIFIED, base_s, 4);
+					pt_prepare_specs_or(PT_K_WF_DI_UNIFIED, base_s, 4, 0x20u);
 					pt_prep_skipped += 8;
 				}
 				else
 				{
 					pt_prepare_specs(PT_K_WF_DI_UNIFIED, di_unified_base, 6);
+					pt_prepare_specs_or(PT_K_WF_DI_UNIFIED, di_unified_base, 6, 0x20u);
 					pt_prep_skipped += 6;
 				}
 			}
@@ -806,18 +832,17 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 			}
 			else
 			{
+				const uint32_t *shade_s;
+
 				if (rr_capable || fused_resolve_on)
 					pt_prepare_spec(PT_K_WF_DI_SHADE_UNIFIED_DECOUPLED, 0x0u);
 				if (rr_capable)
-				{
-					pt_prepare_specs(PT_K_WF_DI_SHADE_UNIFIED_DECOUPLED,
-						fused_resolve_on ? shade_dec_rr_fused : shade_dec_rr_split, 4);
-				}
+					shade_s = fused_resolve_on ? shade_dec_rr_fused : shade_dec_rr_split;
 				else
-				{
-					pt_prepare_specs(PT_K_WF_DI_SHADE_UNIFIED_DECOUPLED,
-						fused_resolve_on ? shade_dec_base_fused : shade_dec_base_split, 4);
-				}
+					shade_s = fused_resolve_on ? shade_dec_base_fused : shade_dec_base_split;
+				pt_prepare_specs(PT_K_WF_DI_SHADE_UNIFIED_DECOUPLED, shade_s, 4);
+				if (sort_active)
+					pt_prepare_specs_or(PT_K_WF_DI_SHADE_UNIFIED_DECOUPLED, shade_s, 4, 0x4u);
 				pt_prep_skipped += 4; /* opposite RR/non-RR set deferred */
 			}
 			/* split_bounce (PT_K_WF_BOUNCE_RAYGEN) is only dispatched when fused_dec_on. */
@@ -826,6 +851,8 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 				uint32_t bounce_spec = (fused_resolve_on ? 1u : 0u) | (rr_capable ? 4u : 0u);
 
 				pt_prepare_spec(PT_K_WF_BOUNCE_RAYGEN, bounce_spec);
+				if (!rr_capable)
+					pt_prepare_spec(PT_K_WF_BOUNCE_RAYGEN, bounce_spec | 8u);
 				if (sort_active)
 					pt_prepare_spec(PT_K_WF_BOUNCE_RAYGEN, bounce_spec | 2u);
 				else
@@ -842,10 +869,15 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 					if (live_mode2 && !regir_on)
 					{
 						pt_prepare_specs(PT_K_WF_DI_FUSED_DECOUPLED, fused_dec_rr_noregir, 4);
+						pt_prepare_specs_or(PT_K_WF_DI_FUSED_DECOUPLED, fused_dec_rr_noregir, 4, 0x80u);
 						pt_prep_skipped += 4;
 					}
 					else
+					{
 						pt_prepare_specs(PT_K_WF_DI_FUSED_DECOUPLED, fused_dec_rr, 8);
+						if (live_mode2)
+							pt_prepare_specs_or(PT_K_WF_DI_FUSED_DECOUPLED, fused_dec_rr, 8, 0x80u);
+					}
 				}
 				else if (fused_resolve_on)
 				{
@@ -856,10 +888,15 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 					if (live_mode2 && !regir_on)
 					{
 						pt_prepare_specs(PT_K_WF_DI_FUSED_DECOUPLED, specs4, 4);
+						pt_prepare_specs_or(PT_K_WF_DI_FUSED_DECOUPLED, specs4, 4, 0x80u);
 						pt_prep_skipped += 4;
 					}
 					else
+					{
 						pt_prepare_specs(PT_K_WF_DI_FUSED_DECOUPLED, specs8, 8);
+						if (live_mode2)
+							pt_prepare_specs_or(PT_K_WF_DI_FUSED_DECOUPLED, specs8, 8, 0x80u);
+					}
 				}
 				else
 					pt_prepare_specs(PT_K_WF_DI_FUSED_DECOUPLED, fused_dec_base, 16);
@@ -920,7 +957,24 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 				pt_prep_skipped += 2; /* combine + reuse */
 				if (!restir_active)
 				{
+					struct xgpu_vulkan_capabilities crr_caps;
+					const char *inline_env = getenv("HALO_PT_SER_INLINE_RAYGEN");
+					int rr_checker_on, ser_inline_on;
+					uint32_t crr_base;
+
 					pt_prepare_one(PT_K_WF_COMPOSE_RR);
+					/* Prewarm specialized lt2_pt_wf_compose_rr.comp@<hex> variants (volume_sun,
+					 * volume_grid, decal_light, GUIDE_PREV, DIRECT_SER) so entering an indoor
+					 * corridor (@4e -> @4c) never stalls in libnvidia-gpucomp.so. */
+					xgpu_vulkan_capabilities(&crr_caps);
+					rr_checker_on = rr_capable && checker_di_on &&
+						(cfg->rr_checker_di >= 0 ? cfg->rr_checker_di : !crr_caps.pt_recommended);
+					ser_inline_on = ser_ready && rr_capable && !rr_checker_on &&
+						!sort_active && !ser_di_unified_on && cfg->spp_auto &&
+						(!inline_env || !*inline_env || atoi(inline_env) != 0);
+					crr_base = (rr_checker_on ? 1u : 0u) | (ser_inline_on ? 8u : 0u);
+					pt_prepare_specs_or(PT_K_WF_COMPOSE_RR, crr_dyn, 8, crr_base | 0x40u);
+					pt_prepare_specs_or(PT_K_WF_COMPOSE_RR, crr_dyn, 8, crr_base);
 					pt_prep_skipped += 4; /* resolve_rr + half_resolve + half_vis */
 				}
 				else if (rr_capable)
@@ -937,6 +991,7 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 					if (live_mode2 && scale_one)
 					{
 						pt_prepare_specs(PT_K_WF_HALF_RESOLVE, half_resolve_live, 4);
+						pt_prepare_specs_or(PT_K_WF_HALF_RESOLVE, half_resolve_live, 4, 0x8u);
 						pt_prep_skipped++;
 					}
 					else
@@ -945,6 +1000,23 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 					}
 					pt_prepare_one(PT_K_WF_HALF_VIS);
 					pt_prep_skipped++; /* compose_rr */
+				}
+			}
+			if (ser_ready)
+			{
+				const char *gc_env = getenv("HALO_PT_SER_GLASS_CULL");
+
+				if (gc_env && *gc_env && atoi(gc_env) != 0)
+					pt_prepare_spec(PT_K_WF_COMPOSE_RR, 0x20u);
+			}
+			{
+				int fi;
+				char flare_key[48];
+
+				for (fi = 0; fi < 8; fi++)
+				{
+					snprintf(flare_key, sizeof(flare_key), "lt2_pt_sun_flare.comp@%x", sun_flare_specs[fi]);
+					xgpu_vulkan_lt2_kernel_prepare(flare_key);
 				}
 			}
 			if (sharc)

@@ -216,6 +216,7 @@ static void lt2_ser_reflect_ensure(uint32_t handle_size, uint32_t base_align, ui
 	if (lt2_state.vkCreateRayTracingPipelinesKHR(lt2_state.device, VK_NULL_HANDLE, lt2_state.cache, 1, &info, NULL,
 		&ser_reflect_pipeline) != VK_SUCCESS || !ser_reflect_pipeline)
 	{
+		host_logf(HOST_LOG_WARN, "vulkan: lt2: SER reflection RT pipeline creation failed; using compute reflections");
 		ser_reflect_pipeline = VK_NULL_HANDLE;
 		return;
 	}
@@ -323,8 +324,19 @@ int pt_wf_ser_ensure(void)
 	int want_split_sbt, have_split_sbt = 0, have_b2_sbt = 0, bounce_omm = 0;
 
 	if (lt2_state.ser_ready)
+	{
+		if (!ser_reflect_tried)
+		{
+			xgpu_vulkan_rt_pipeline_properties(&handle_size, &base_align, &handle_align);
+			if (handle_size && base_align && handle_align && handle_size <= 64u)
+				lt2_ser_reflect_ensure(handle_size, base_align, handle_align);
+		}
 		return 1;
+	}
 	if (lt2_state.ser_tried || !(lt2_state.push_stages & VK_SHADER_STAGE_RAYGEN_BIT_KHR) || !lt2_state.vkCreateRayTracingPipelinesKHR)
+		return 0;
+	xgpu_vulkan_rt_pipeline_properties(&handle_size, &base_align, &handle_align);
+	if (!handle_size || !base_align || !handle_align || handle_size > 64u)
 		return 0;
 	lt2_state.ser_tried = 1;
 	ser_split_sbt_ready = 0;
@@ -338,9 +350,6 @@ int pt_wf_ser_ensure(void)
 	ser_vkCmdTraceRaysKHR = (PFN_vkCmdTraceRaysKHR)
 		rt_dev.get_device_proc_addr(rt_dev.device, "vkCmdTraceRaysKHR");
 	if (!ser_vkCmdTraceRaysKHR)
-		return 0;
-	xgpu_vulkan_rt_pipeline_properties(&handle_size, &base_align, &handle_align);
-	if (!handle_size || !base_align || !handle_align || handle_size > 64u)
 		return 0;
 	m_rgen = xgpu_vulkan_lt2_kernel("lt2_pt_ser_bounce.rgen");
 	m_miss = xgpu_vulkan_lt2_kernel("lt2_pt_ser_miss.rmiss");
