@@ -1382,7 +1382,10 @@ The last squad with anyone left wins.
 New Server Setup's rules choose squads of two or solos, and turn the gulag,
 the vehicles, the Covenant (with its Hunters) and the Marines off. The
 island's file, `port/assets/glassed/b30.toml`, holds its places and times.
-`NETCODE.md` has what it sends.
+`NETCODE.md` has what it sends. A dedicated server's rotation, a playlist and
+`host_map` name it `b30:glassed`, and nothing else plays on the island.
+The pause menu on the island needs the default menus (`display.menus = "pc"`
+and `display.menu_engine = "new"`); with others, START opens nothing there.
 
 ## Duel
 
