@@ -177,6 +177,11 @@ boolean glassed_ai_boss_prize_due(short count, short dead, boolean placed);
 /* whether a death puts the feed's line up: only the death of a boss's unit
 (boss) that leaves every unit of it dead, and only once */
 boolean glassed_ai_boss_feed_due(boolean boss, short count, short dead, boolean told);
+/* (a client's) whether the host's state puts the feed's line up: only the
+boss's fall in it (down) not yet taken here (told), and not in the first
+state this machine takes (taken: an earlier one was): a late joiner is not
+told of a fall that came before it as news */
+boolean glassed_ai_boss_feed_taken(boolean down, boolean told, boolean taken);
 /* the hit that killed a unit, of its count hits (each a player's index,
 NONE for none, the time it came and its damage): the latest hit with damage
 by a player that came within GLASSED_AI_BOSS_KILLER_TICKS before the death

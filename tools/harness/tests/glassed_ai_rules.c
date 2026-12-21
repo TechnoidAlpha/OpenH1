@@ -524,6 +524,17 @@ int main(int argc, char **argv)
 		CHECK(!glassed_ai_boss_feed_due(TRUE, 2, 1, FALSE), "a feed line for the first Hunter");
 		CHECK(!glassed_ai_boss_feed_due(TRUE, 2, 2, TRUE), "a feed line twice");
 	}
+	else CASE("boss_feed_taken")
+	{
+		/* (a client's, from the host's state) the fall shown when it comes
+		in a later state; not when it was already in this machine's first
+		(a late joiner's: old news), and only once */
+		CHECK(glassed_ai_boss_feed_taken(TRUE, FALSE, TRUE), "no feed line for a fall in a later state");
+		CHECK(!glassed_ai_boss_feed_taken(TRUE, FALSE, FALSE), "a feed line for a fall in the first state taken");
+		CHECK(!glassed_ai_boss_feed_taken(FALSE, FALSE, TRUE), "a feed line with the boss standing");
+		CHECK(!glassed_ai_boss_feed_taken(FALSE, FALSE, FALSE), "a feed line with the boss standing, first state");
+		CHECK(!glassed_ai_boss_feed_taken(TRUE, TRUE, TRUE), "a feed line twice from the host's state");
+	}
 	else CASE("boss_killer")
 	{
 		long players[4] = { NONE, 3, 5, 7 };

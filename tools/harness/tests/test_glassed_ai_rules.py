@@ -10,7 +10,8 @@ until that player hurts one; a hit between the two sides' AI a share of its dama
 the ground within the radius; their test's switch strict. The Covenant's sight test's switch strict; a guard's squad told of
 an enemy player on the ground near it in its clear sight, not yet acknowledged, and of no other. The boss: its test's
 switch strict; the prize placed only once every unit is dead, and once; the feed's line only for the boss's fall, and
-once; its killer the latest player's hit just before the death. The drops: a weapon's rounds never past the loot's nor
+once, and on a client not for a fall already in the first state it takes (a late joiner's); its killer the latest
+player's hit just before the death. The drops: a weapon's rounds never past the loot's nor
 what it held, a battery at least half used, a type of grenade one at most."""
 
 import re
@@ -24,14 +25,15 @@ from harness import CHECK_FAILED, build, function, mutated, read, run  # noqa: E
 
 CASES = ["names", "strict", "bounds", "none", "kill", "kill_bounds", "teams", "team_slots", "off", "squads_draw", "squads_wanted",
          "bot_fight", "squads_forced", "bot_marines", "marines_enemy", "marines_damage", "marines_start", "marines_test", "sight_test", "sight_tell", "sight_in_front", "boxes_out",
-         "boss_test", "boss_prize", "boss_feed", "boss_killer", "drops"]
+         "boss_test", "boss_prize", "boss_feed", "boss_feed_taken", "boss_killer", "drops"]
 
 # the interface the cases call, and the helpers it calls
 FUNCTIONS = ["glassed_ai_test_parse", "glassed_ai_kill_parse", "glassed_ai_player_team", "glassed_ai_squads_wanted", "glassed_ai_squads_draw",
              "glassed_ai_bot_may_fight", "glassed_ai_provoked", "glassed_ai_marines_enemy", "glassed_ai_marines_damage",
              "glassed_ai_marines_start", "glassed_ai_marines_test_parse",
              "glassed_ai_sight_test_parse", "glassed_ai_sight_tell", "glassed_ai_sight_in_front", "glassed_ai_boxes_out",
-             "glassed_ai_boss_test_parse", "glassed_ai_boss_prize_due", "glassed_ai_boss_feed_due", "glassed_ai_boss_killer",
+             "glassed_ai_boss_test_parse", "glassed_ai_boss_prize_due", "glassed_ai_boss_feed_due", "glassed_ai_boss_feed_taken",
+             "glassed_ai_boss_killer",
              "glassed_ai_drop_rounds", "glassed_ai_drop_age", "glassed_ai_drop_grenades"]
 HELPERS = ["glassed_ai_rules_name_character", "glassed_ai_rules_seconds", "glassed_ai_rules_field"]
 
@@ -169,6 +171,15 @@ NEGATIVE_CONTROLS = {
     # the feed's line twice
     "feed-twice": (("return boss && count > 0 && dead >= count && !told;", "return boss && count > 0 && dead >= count;"),
                    "boss_feed", "a feed line twice"),
+    # (a client's) a late joiner told of a fall in the first state it takes, as news
+    "feed-late-joiner": (("return down && !told && taken;", "return down && !told;"), "boss_feed_taken",
+                         "a feed line for a fall in the first state taken"),
+    # (a client's) the fall in a later state never told
+    "feed-taken-never": (("return down && !told && taken;", "return down && !told && !taken;"), "boss_feed_taken",
+                         "no feed line for a fall in a later state"),
+    # (a client's) the fall told again from each state
+    "feed-taken-twice": (("return down && !told && taken;", "return down && taken;"), "boss_feed_taken",
+                         "a feed line twice from the host's state"),
     # a stale hit named the killer (a player who hit long before the fire did it)
     "killer-stale-hit": ((" ||\n\t\t\tdeath_time - time[index] > GLASSED_AI_BOSS_KILLER_TICKS)", ")"), "boss_killer",
                          "a stale hit named the killer"),
@@ -224,6 +235,23 @@ DROP_CALLS = {
 @pytest.mark.parametrize("what", DROP_CALLS)
 def test_the_drop_asks_the_rules(what):
     inside, call = DROP_CALLS[what]
+    text = function(read("port/linux/game/glassed_ai.c"), inside)
+    assert text.count(call) == 1, f"{what}: {inside} no longer has {call!r} once"
+
+
+# a client's take of the host's state (glassed_ai.c): the fall's feed line asked of the rule with this machine's
+# first state marked, and the mark set once a state is taken
+TAKE_CALLS = {
+    "the rule asked": ("glassed_ai_boss_take", "boolean news = glassed_ai_boss_feed_taken(glassed_ai.state_boss_down, "
+                       "glassed_ai.boss_down,\n\t\t\tglassed_ai.state_boss_taken);"),
+    "the line only as news": ("glassed_ai_boss_take", "\t\tif (news)\n\t\t\tglassed_ai_boss_feed("),
+    "a state marked taken": ("glassed_ai_boss_take", "\tglassed_ai.state_boss_taken = TRUE;\n}"),
+}
+
+
+@pytest.mark.parametrize("what", TAKE_CALLS)
+def test_the_take_asks_the_rules(what):
+    inside, call = TAKE_CALLS[what]
     text = function(read("port/linux/game/glassed_ai.c"), inside)
     assert text.count(call) == 1, f"{what}: {inside} no longer has {call!r} once"
 

@@ -335,8 +335,10 @@ static struct
 	real_point3d prize_point;
 	boolean prize_seen;
 	boolean prize_taken;
-	/* (a client's) the host's last state of it */
+	/* (a client's) the host's last state of it, and a state of it taken
+	before (none yet: the next is this machine's first) */
 	boolean state_boss_down;
+	boolean state_boss_taken;
 	long state_boss_killer;
 	long state_prize;
 	long state_boss_unit[GLASSED_AI_BOSS_UNITS];
@@ -2310,7 +2312,8 @@ static void glassed_ai_prize_watch(
 
 /* (a client's, taking the host's state) the boss's units, each death the
 host has noted (its match tick, the host's), the prize, and the fall in
-the feed */
+the feed, unless it was already in the first state this machine took (a
+late joiner's: old news, glassed_ai_boss_feed_taken) */
 static void glassed_ai_boss_take(
 	void)
 {
@@ -2339,11 +2342,20 @@ static void glassed_ai_boss_take(
 	if (glassed_ai.state_boss_down && !glassed_ai.boss_down)
 	{
 		short last = glassed_ai_boss_last();
+		boolean news = glassed_ai_boss_feed_taken(glassed_ai.state_boss_down, glassed_ai.boss_down,
+			glassed_ai.state_boss_taken);
 
 		glassed_ai.boss_down = TRUE;
 		glassed_ai.boss_killer = glassed_ai.state_boss_killer;
-		glassed_ai_boss_feed(last == NONE ? NONE : glassed_ai.boss_unit[last], glassed_ai.boss_killer);
+		if (news)
+			glassed_ai_boss_feed(last == NONE ? NONE : glassed_ai.boss_unit[last], glassed_ai.boss_killer);
+		else
+		{
+			platform_log("glassed ai: t%ld the boss fell before this machine's first state of it: no feed line",
+				royale_match_time());
+		}
 	}
+	glassed_ai.state_boss_taken = TRUE;
 }
 
 /* (the boss test, the host's, each match second) the test's player stood

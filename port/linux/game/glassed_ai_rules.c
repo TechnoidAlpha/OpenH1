@@ -409,6 +409,14 @@ boolean glassed_ai_boss_feed_due(
 	return boss && count > 0 && dead >= count && !told;
 }
 
+boolean glassed_ai_boss_feed_taken(
+	boolean down,
+	boolean told,
+	boolean taken)
+{
+	return down && !told && taken;
+}
+
 short glassed_ai_boss_killer(
 	long const *player,
 	long const *time,
