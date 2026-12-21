@@ -104,7 +104,7 @@ static int pt_denoise_pass_count(uint32_t frame_width, int pt_recommended)
 	}
 	if (env_override > 0)
 		return env_override;
-	if (!pt_recommended && frame_width <= 1280u)
+	if (!pt_recommended && frame_width <= 960u)
 		return 2;
 	/* Wave 24B: Clean 3-pass {1, 3, 7} odd-parity A-Trous schedule on wave32/iGPU
 	 * (HALO_REBLUR_PASSES=4 forces 4-pass {1, 3, 5, 7} for A/B verification). */
@@ -410,10 +410,10 @@ struct xgpu_vulkan_image *pt_denoise_run(
 		reblur_geom[next] = xgpu_vulkan_lt2_image(reblur_geom[next], XGPU_VULKAN_FORMAT_RG32_UINT, frame->width, frame->height);
 		guide_curr = reblur_geom[next];
 	}
-	/* Allocate 1 B/px R8_UNORM (XGPU_VULKAN_FORMAT_COVERAGE) reactive mask matching
-	 * FFX_API_QUERY_RESOURCE_INPUT_REACTIVEMASK when FSR upscaler is active (fallback to R16F
-	 * if a GPU lacks R8_UNORM storage image support; 0 B allocated when upscaler is off). */
-	want_reactive = (frame->scale == 1 && lt2_state.upscaler_recent > 0);
+	/* FSR 3.1 is removed and FSR 4's neural network runs without a heuristic reactive mask
+	 * (feeding ReBLUR's lag_d/lag_s mask causes FSR 4 to drop temporal stability on dynamic
+	 * lights, shadows, and moving characters). Skip allocating and writing reblur_reactive. */
+	want_reactive = 0;
 	if (want_reactive)
 	{
 		reblur_reactive = xgpu_vulkan_lt2_image(reblur_reactive, denoise_reactive_fmt, frame->width, frame->height);

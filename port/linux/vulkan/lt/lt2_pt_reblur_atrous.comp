@@ -903,8 +903,12 @@ void main()
             // PT_IMG_REBLUR_GUIDE keeps pure geometric face normals (for diffuse & temporal reuse).
             // Object specular taps additionally weight by shading normal divergence (b16 from
             // WF_IMG_DI_SURF_CURR.y[16..31]) against GGX lobe width so bump-mapped highlights stay crisp.
-            float lobe_a = max(float(roughness) * float(roughness), 0.05);
-            float inv_lobe2_s = world ? 0.0 : 8.0 / (lobe_a * lobe_a);
+            // Floor lobe_a at 0.14 and ramp with specular temporal length (len_s) so moving/glossy
+            // characters (e.g. driving under 0.25 spp quad_di) denoise cleanly without flickering,
+            // while converged views lock in full undersuit carbon-weave detail.
+            float lobe_a = max(float(roughness) * float(roughness), 0.14);
+            float lobe_hist = mix(0.35, 1.0, clamp((len_s - 1.0) * 0.25, 0.0, 1.0));
+            float inv_lobe2_s = world ? 0.0 : (8.0 * lobe_hist) / (lobe_a * lobe_a);
             f16vec3 shade_p = (sg_obj_spec && want_obj_spec)
                 ? f16vec3(lt2_unfold(unpackSnorm4x8(self_shade_pk16).xy)) : face;
             float max_depth_jump = max(0.25 * depth, 0.5);

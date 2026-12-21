@@ -869,16 +869,15 @@ int xgpu_vulkan_fsr4_upscale(int window, const struct xgpu_vulkan_fsr_frame *fra
 	context->last_upscale_width = (uint32_t)upscale[0];
 	context->last_upscale_height = (uint32_t)upscale[1];
 	check = fsr4_check_due(context);
-	reactive_in = xgpu_vulkan_fsr_take_reactive(frame->source, source->width, source->height);
-	/* FFX_API_QUERY_RESOURCE_INPUT_REACTIVEMASK specifies R8_UNORM at render resolution. */
-	if (reactive_in && fsr4_format(xgpu_vulkan_image_format(reactive_in)) != FFX_API_SURFACE_FORMAT_R8_UNORM)
-		reactive_in = NULL;
+	/* FSR 4's neural network finds temporal disocclusions on its own; feeding ReBLUR's
+	 * heuristic FSR 3.1 antilag reactive mask causes FSR 4 to drop temporal history on
+	 * plasma flashes, lit walls/cliffs, and moving characters. */
+	(void)xgpu_vulkan_fsr_take_reactive(frame->source, source->width, source->height);
+	reactive_in = NULL;
 	read[0] = frame->color;
 	read[1] = frame->depth;
 	read[2] = frame->motion;
 	read_count = 3;
-	if (reactive_in)
-		read[read_count++] = reactive_in;
 	written[0] = frame->destination;
 	written[1] = check;
 	commands = xgpu_vulkan_outside_begin(read, read_count, written, check ? 2 : 1);
