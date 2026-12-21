@@ -975,7 +975,7 @@ void main()
         bool px_has_spec = (words.w == 0u)
             ? ((words.y & 0x60u) != 0u)
             : (((f0_w & 0x3FFFFFFFu) != 0u) || ((f90_w & 0x3FFFFFFFu) != 0u));
-        uint guide_key = (packSnorm4x8(vec4(unpackSnorm2x16(words.x), 0.0, 0.0)) & 0xFFFFu) |
+        uint guide_key = (words.w != 0u ? b16 : (packSnorm4x8(vec4(unpackSnorm2x16(words.x), 0.0, 0.0)) & 0xFFFFu)) |
             ((words.y & 0x3Fu) << 16u) |
             (owner_tag5 << 22u) |
             (rough4 << 27u) |

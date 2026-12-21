@@ -892,6 +892,10 @@ void main()
             float inv_plane_sigma_ln2 = REBLUR_LOG2E / max(0.015 * depth * float(step_size), 1.0e-4);
             float inv_model_depth_sigma_ln2 = REBLUR_LOG2E / max(0.04 * depth * float(step_size), 0.015);
             float min_fdot = world ? 0.70 : 0.55;
+            // (an object's guide normal is its shading normal: a specular tap whose normal turns further
+            // than the lobe is wide (GGX alpha) reflects something else, as its bump map's highlights do)
+            float lobe_a = max(float(roughness) * float(roughness), 0.05);
+            float inv_lobe2_s = world ? 0.0 : 8.0 / (lobe_a * lobe_a);
             float max_depth_jump = max(0.25 * depth, 0.5);
             float inv_rough_sigma_ln2 = REBLUR_LOG2E / max(0.06 + 0.18 * float(roughness), 0.03);
 
@@ -1027,7 +1031,7 @@ void main()
                         if (sg_spec && filter_spec && ((qg.y & 0x80000000u) != 0u))
                         {
                             float16_t q_rough = float16_t(float((qg.y >> 27u) & 0xFu) * (1.0 / 15.0));
-                            float log_rough = -abs(float(roughness - q_rough)) * inv_rough_sigma_ln2;
+                            float log_rough = -abs(float(roughness - q_rough)) * inv_rough_sigma_ln2 - (1.0 - fdot) * inv_lobe2_s;
                             f16vec4 q_spec_v = s_spec[nidx];
                             float log_lum_s = reblur_log_lum_w(
                                 y_p_s, float(s_ys[nidx]), y_q_thr_s, rel_s_lo, phi_s, inv_phi_s_base);
@@ -1072,7 +1076,7 @@ void main()
                     {
                         spec_cand |= bit;
                         float16_t q_rough = float16_t(float((qg.y >> 27u) & 0xFu) * (1.0 / 15.0));
-                        q_lr[t] = float16_t(-abs(float(roughness - q_rough)) * inv_rough_sigma_ln2);
+                        q_lr[t] = float16_t(max(-abs(float(roughness - q_rough)) * inv_rough_sigma_ln2 - (1.0 - fdot) * inv_lobe2_s, -30.0));
                     }
                 }
 

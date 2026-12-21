@@ -190,7 +190,8 @@ void primary_pt_native_store(ivec2 pixel, vec3 raw_face, vec3 raw_n, float rough
         bool px_has_spec = (store_owner == 0u)
             ? ((mat_tag & 0x60u) != 0u)
             : (((f0_w & 0x3FFFFFFFu) != 0u) || ((f90_w & 0x3FFFFFFFu) != 0u));
-        uint guide_key = (packSnorm4x8(vec4(unpackSnorm2x16(face_oct16), 0.0, 0.0)) & 0xFFFFu) |
+        // (an object's normal is its shading normal, b16: ReBLUR keeps its bump-mapped highlights apart)
+        uint guide_key = (store_owner != 0u ? b16 : (packSnorm4x8(vec4(unpackSnorm2x16(face_oct16), 0.0, 0.0)) & 0xFFFFu)) |
             ((mat_tag & 0x3Fu) << 16u) |
             (owner_tag5 << 22u) |
             (rough4 << 27u) |
