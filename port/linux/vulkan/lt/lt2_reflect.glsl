@@ -1412,15 +1412,81 @@ bool lt2_glass_sharc_bilinear(vec3 p, vec3 face, vec3 cam_pos, float t_hit, uint
     return true;
 }
 
+#ifndef PBR_MAT_VALID
+#define PBR_MAT_VALID (1u << 0u)
+#endif
+#ifndef PBR_MAT_HAS_ALBEDO_MAP
+#define PBR_MAT_HAS_ALBEDO_MAP (1u << 5u)
+#endif
+#ifndef PBR_MAT_HAS_DETAIL_MAP
+#define PBR_MAT_HAS_DETAIL_MAP (1u << 6u)
+#endif
+#ifndef PBR_MAT_HAS_DETAIL2_MAP
+#define PBR_MAT_HAS_DETAIL2_MAP (1u << 7u)
+#endif
+#ifndef PBR_MAT_HAS_TEX_ANIM
+#define PBR_MAT_HAS_TEX_ANIM (1u << 31u)
+#endif
+
 // Evaluate coarse environment diffuse albedo at the SHaRC cell footprint (cell_scale * cone)
 // so (albedo + 0.02) / (albedo_coarse + 0.02) injects exact 1x1 texture detail with mean == 1.0.
 vec3 lt2_glass_coarse_albedo(uint material, vec2 st, vec2 dx, vec2 dy, float cell_scale)
 {
+    vec2 cdx = dx * cell_scale, cdy = dy * cell_scale;
+    uint pbr_flags = (material < LT2_MATERIALS_MOST) ? LT2_PBR_WORD(material, 1u) : 0u;
+    if ((pbr_flags & PBR_MAT_VALID) != 0u)
+    {
+        uint pbr_hdr = LT2_PBR_WORD(material, 0u);
+        vec2 base = st;
+        if ((pbr_flags & PBR_MAT_HAS_TEX_ANIM) != 0u)
+        {
+            uint frame = pass.owners.y + material * 8u;
+            base += vec2(uintBitsToFloat(table.words[frame + 1u]), uintBitsToFloat(table.words[frame + 2u]));
+        }
+        uint type = (pbr_hdr >> 6u) & 3u;
+        uint detail_fn = (pbr_hdr >> 24u) & 3u;
+        bool has_albedo = (pbr_flags & PBR_MAT_HAS_ALBEDO_MAP) != 0u;
+        bool has_detail = (pbr_flags & PBR_MAT_HAS_DETAIL_MAP) != 0u;
+        bool has_detail2 = (pbr_flags & PBR_MAT_HAS_DETAIL2_MAP) != 0u;
+        uint w2 = LT2_PBR_WORD(material, 2u);
+        vec4 t0 = has_albedo ? eval_texel(w2 & 0xFFFFu, base, cdx, cdy, false) : vec4(1.0);
+        vec3 r0 = t0.rgb;
+        if (!(type == 0u && detail_fn != 1u) && (has_detail || has_detail2))
+        {
+            vec4 det_neutral = (detail_fn == 1u) ? vec4(1.0) : vec4(0.5, 0.5, 0.5, 1.0);
+            vec2 s1 = has_detail
+                ? vec2(uintBitsToFloat(LT2_PBR_WORD(material, 16u)), uintBitsToFloat(LT2_PBR_WORD(material, 17u)))
+                : vec2(1.0);
+            if (type == 0u && has_detail && !has_detail2)
+            {
+                vec4 t1 = eval_texel(w2 >> 16u, base * s1, cdx * s1, cdy * s1, false);
+                r0 = detail_function(detail_fn, t0.rgb, t1.rgb);
+            }
+            else
+            {
+                vec2 s2 = has_detail2
+                    ? vec2(uintBitsToFloat(LT2_PBR_WORD(material, 18u)), uintBitsToFloat(LT2_PBR_WORD(material, 19u)))
+                    : vec2(1.0);
+                vec4 t1 = has_detail ? eval_texel(w2 >> 16u, base * s1, cdx * s1, cdy * s1, false) : det_neutral;
+                vec4 t2 = has_detail2
+                    ? eval_texel(LT2_PBR_WORD(material, 3u) & 0xFFFFu, base * s2, cdx * s2, cdy * s2, false)
+                    : det_neutral;
+                if (type == 0u)
+                    r0 = detail_function(detail_fn, t0.rgb, reg((1.0 - t2.a) * t2.rgb + t2.a * t1.rgb));
+                else
+                    r0 = detail_function(detail_fn, t0.rgb, reg((1.0 - t0.a) * t2.rgb + t0.a * t1.rgb));
+            }
+        }
+        vec2 bt_rg = unpackHalf2x16(LT2_PBR_WORD(material, 12u));
+        vec2 bt_bi = unpackHalf2x16(LT2_PBR_WORD(material, 13u));
+        vec3 base_tint = vec3(bt_rg, bt_bi.x);
+        return clamp(base_tint * pow(clamp(r0, 0.0, 1.0), vec3(2.2)), vec3(0.0), vec3(1.0));
+    }
+
     uint at = HIT_EVALS + material * 32u;
     uint bits = table.words[at + 1u];
     uint frame = pass.owners.y + material * 8u;
     vec2 base = st + vec2(uintBitsToFloat(table.words[frame + 1u]), uintBitsToFloat(table.words[frame + 2u]));
-    vec2 cdx = dx * cell_scale, cdy = dy * cell_scale;
     vec4 t0 = eval_texel(table.words[at + 2u], base, cdx, cdy, false);
     uint type = (bits >> 4) & 3u;
     uint detail_fn = (bits >> 6) & 3u;

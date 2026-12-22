@@ -1374,11 +1374,20 @@ void sec_wf_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_we
                                 if (need_glossy_b2_ray)
                                 {
                                     vec3 b_emit = vec3(0.0);
-                                    if (v.roughness < 0.08 && bmat < LT2_MATERIALS_MOST)
+                                    if (v.roughness < 0.08 && bmat < PBR_MATERIALS_MAX)
                                     {
-                                        uint eat = HIT_EVALS + bmat * 32u;
-                                        b_emit = max(uintBitsToFloat(uvec3(
-                                            table.words[eat + 28u], table.words[eat + 29u], table.words[eat + 30u])), vec3(0.0));
+                                        uint bf = pbr_mat_flags(bmat);
+                                        if ((bf & PBR_MAT_VALID) != 0u)
+                                        {
+                                            if ((bf & PBR_MAT_HAS_RADIOSITY_EMIT) != 0u)
+                                                b_emit = max(pbr_mat_load_cold(bmat).emit_rad, vec3(0.0));
+                                        }
+                                        else
+                                        {
+                                            uint eat = HIT_EVALS + bmat * 32u;
+                                            b_emit = max(uintBitsToFloat(uvec3(
+                                                table.words[eat + 28u], table.words[eat + 29u], table.words[eat + 30u])), vec3(0.0));
+                                        }
                                         b_emit *= (1.0 - smoothstep(0.0, 0.08, v.roughness));
                                     }
                                     float sharc_cap = v.roughness < 0.15 ? 8.0 : 6.0;

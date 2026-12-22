@@ -16,6 +16,37 @@
 
 #include "lt2_weather_surface.glsl"
 
+#ifndef PBR_DOMAIN_SENV
+#define PBR_DOMAIN_SENV 1u
+#endif
+#ifndef PBR_MAT_VALID
+#define PBR_MAT_VALID (1u << 0u)
+#endif
+#ifndef PBR_MAT_HAS_ALBEDO_MAP
+#define PBR_MAT_HAS_ALBEDO_MAP (1u << 5u)
+#endif
+#ifndef PBR_MAT_HAS_DETAIL_MAP
+#define PBR_MAT_HAS_DETAIL_MAP (1u << 6u)
+#endif
+#ifndef PBR_MAT_HAS_DETAIL2_MAP
+#define PBR_MAT_HAS_DETAIL2_MAP (1u << 7u)
+#endif
+#ifndef PBR_MAT_HAS_ILLUM_MAP
+#define PBR_MAT_HAS_ILLUM_MAP (1u << 15u)
+#endif
+#ifndef PBR_MAT_ILLUM_UNFILTERED
+#define PBR_MAT_ILLUM_UNFILTERED (1u << 16u)
+#endif
+#ifndef PBR_MAT_HAS_RADIOSITY_EMIT
+#define PBR_MAT_HAS_RADIOSITY_EMIT (1u << 27u)
+#endif
+#ifndef PBR_MAT_CAN_SHARC_CACHE
+#define PBR_MAT_CAN_SHARC_CACHE (1u << 28u)
+#endif
+#ifndef PBR_MAT_HAS_TEX_ANIM
+#define PBR_MAT_HAS_TEX_ANIM (1u << 31u)
+#endif
+
 struct ReflectBspConfig
 {
     bool fp0_require_footprint; // true: require wide >= cell_sz (or frosted >= fp0_dist_min); false: direct dist/wide/alpha gate
@@ -438,41 +469,96 @@ vec3 reflect_bsp_fast_gamma22(vec3 x)
     return c2 * (even + c * odd);
 }
 
-// Wave 47A: Fused environment detail-ratio + self-illumination evaluator for SHaRC Fast Path 1.
-// Reads HIT_EVALS and pass.owners.y ONCE, keeps full 16x AF textureGrad on fine albedo, uses
-// 1:1 isotropic single-tap textureGrad for coarse SHaRC-cell albedo, and skips TBN / bump /
-// specular / roughness completely.
-void reflect_bsp_env_detail_em(uint material, uint bits, vec2 st, vec2 dx, vec2 dy,
-    float sharc_cell, float wide, bool need_detail, bool has_em,
-    out vec3 detail_ratio, out vec3 emission_scaled)
+// Wave 68B: Canonical LT2_BUFFER_PBR_MATERIALS environment detail-ratio + emission evaluator
+// for SHaRC Fast Path 1 (with HIT_EVALS strictly as !pbr_valid fallback).
+// Keeps full 16x AF textureGrad on fine albedo, uses 1:1 isotropic single-tap textureGrad for
+// coarse SHaRC-cell albedo, skips pass.owners.y UV offset on static walls, and skips TBN/bump/spec.
+void reflect_bsp_env_detail_em(uint material, bool pbr_valid, uint pbr_hdr, uint pbr_flags,
+    uint bits, vec2 st, vec2 dx, vec2 dy, float sharc_cell, float wide,
+    bool need_detail, bool has_em, out vec3 detail_ratio, out vec3 emission_scaled)
 {
     detail_ratio = vec3(1.0);
     emission_scaled = vec3(0.0);
 
-    uint at = HIT_EVALS + material * 32u;
-    uint frame = pass.owners.y + material * 8u;
-    vec2 base = st + vec2(uintBitsToFloat(table.words[frame + 1u]), uintBitsToFloat(table.words[frame + 2u]));
-    uint type = (bits >> 4u) & 3u;
-    uint detail_fn = (bits >> 6u) & 3u;
-    bool need_details = !(type == 0u && detail_fn != 1u);
+    bool has_illum = pbr_valid ? ((pbr_flags & PBR_MAT_HAS_ILLUM_MAP) != 0u) : has_em;
+    bool has_rad = pbr_valid && ((pbr_flags & PBR_MAT_HAS_RADIOSITY_EMIT) != 0u);
+    if (!need_detail && !has_illum && !has_rad)
+        return;
 
-    uint slot0 = table.words[at + 2u];
-    vec4 t0 = eval_texel(slot0, base, dx, dy, false);
-    vec3 r0 = t0.rgb;
-    uint slot1 = 0u, slot2 = 0u;
-    vec2 s1 = vec2(1.0), s2 = vec2(1.0);
-    if (need_details)
+    vec2 base = st;
+    uint type;
+    uint detail_fn;
+    uint slot0;
+    uint slot1 = 0u;
+    uint slot2 = 0u;
+    bool has_albedo = true;
+    bool has_detail = true;
+    bool has_detail2 = true;
+    vec2 s1 = vec2(1.0);
+    vec2 s2 = vec2(1.0);
+
+    if (pbr_valid)
     {
+        if ((pbr_flags & PBR_MAT_HAS_TEX_ANIM) != 0u)
+        {
+            uint frame = pass.owners.y + material * 8u;
+            base += vec2(uintBitsToFloat(table.words[frame + 1u]), uintBitsToFloat(table.words[frame + 2u]));
+        }
+        type = (pbr_hdr >> 6u) & 3u;
+        detail_fn = (pbr_hdr >> 24u) & 3u;
+        has_albedo = (pbr_flags & PBR_MAT_HAS_ALBEDO_MAP) != 0u;
+        has_detail = (pbr_flags & PBR_MAT_HAS_DETAIL_MAP) != 0u;
+        has_detail2 = (pbr_flags & PBR_MAT_HAS_DETAIL2_MAP) != 0u;
+        uint w2 = LT2_PBR_WORD(material, 2u);
+        slot0 = w2 & 0xFFFFu;
+        slot1 = w2 >> 16u;
+        slot2 = LT2_PBR_WORD(material, 3u) & 0xFFFFu;
+    }
+    else
+    {
+        uint at = HIT_EVALS + material * 32u;
+        uint frame = pass.owners.y + material * 8u;
+        base += vec2(uintBitsToFloat(table.words[frame + 1u]), uintBitsToFloat(table.words[frame + 2u]));
+        type = (bits >> 4u) & 3u;
+        detail_fn = (bits >> 6u) & 3u;
+        slot0 = table.words[at + 2u];
         slot1 = table.words[at + 3u];
         slot2 = table.words[at + 4u];
-        s1 = vec2(uintBitsToFloat(table.words[at + 10u]), uintBitsToFloat(table.words[at + 11u]));
-        s2 = vec2(uintBitsToFloat(table.words[at + 12u]), uintBitsToFloat(table.words[at + 13u]));
-        vec4 t1 = eval_texel(slot1, base * s1, dx * s1, dy * s1, false);
-        vec4 t2 = eval_texel(slot2, base * s2, dx * s2, dy * s2, false);
-        if (type == 0u)
-            r0 = detail_function(detail_fn, t0.rgb, reg((1.0 - t2.a) * t2.rgb + t2.a * t1.rgb));
+    }
+
+    bool need_details = !(type == 0u && detail_fn != 1u) && (has_detail || has_detail2);
+    vec4 t0 = has_albedo ? eval_texel(slot0, base, dx, dy, false) : vec4(1.0);
+    vec3 r0 = t0.rgb;
+    vec4 det_neutral = (detail_fn == 1u) ? vec4(1.0) : vec4(0.5, 0.5, 0.5, 1.0);
+    if (need_details)
+    {
+        if (pbr_valid)
+        {
+            if (has_detail)
+                s1 = vec2(uintBitsToFloat(LT2_PBR_WORD(material, 16u)), uintBitsToFloat(LT2_PBR_WORD(material, 17u)));
+            if (has_detail2)
+                s2 = vec2(uintBitsToFloat(LT2_PBR_WORD(material, 18u)), uintBitsToFloat(LT2_PBR_WORD(material, 19u)));
+        }
         else
-            r0 = detail_function(detail_fn, t0.rgb, reg((1.0 - t0.a) * t2.rgb + t0.a * t1.rgb));
+        {
+            uint at = HIT_EVALS + material * 32u;
+            s1 = vec2(uintBitsToFloat(table.words[at + 10u]), uintBitsToFloat(table.words[at + 11u]));
+            s2 = vec2(uintBitsToFloat(table.words[at + 12u]), uintBitsToFloat(table.words[at + 13u]));
+        }
+        if (type == 0u && has_detail && !has_detail2)
+        {
+            vec4 t1 = eval_texel(slot1, base * s1, dx * s1, dy * s1, false);
+            r0 = detail_function(detail_fn, t0.rgb, t1.rgb);
+        }
+        else
+        {
+            vec4 t1 = has_detail ? eval_texel(slot1, base * s1, dx * s1, dy * s1, false) : det_neutral;
+            vec4 t2 = has_detail2 ? eval_texel(slot2, base * s2, dx * s2, dy * s2, false) : det_neutral;
+            if (type == 0u)
+                r0 = detail_function(detail_fn, t0.rgb, reg((1.0 - t2.a) * t2.rgb + t2.a * t1.rgb));
+            else
+                r0 = detail_function(detail_fn, t0.rgb, reg((1.0 - t0.a) * t2.rgb + t0.a * t1.rgb));
+        }
     }
     vec3 tex_res = clamp(r0, 0.0, 1.0);
 
@@ -484,41 +570,112 @@ void reflect_bsp_env_detail_em(uint material, uint bits, vec2 st, vec2 dx, vec2 
         if (!(c_r > 1.0e-6))
             c_r = max(length(cdx), length(cdy));
         vec2 iso_x = vec2(c_r, 0.0), iso_y = vec2(0.0, c_r);
-        vec4 t0c = eval_texel(slot0, base, iso_x, iso_y, false);
+        vec4 t0c = has_albedo ? eval_texel(slot0, base, iso_x, iso_y, false) : vec4(1.0);
         vec3 r0c = t0c.rgb;
         if (need_details)
         {
-            vec4 t1c = eval_texel(slot1, base * s1, iso_x * s1, iso_y * s1, false);
-            vec4 t2c = eval_texel(slot2, base * s2, iso_x * s2, iso_y * s2, false);
-            if (type == 0u)
-                r0c = detail_function(detail_fn, t0c.rgb, reg((1.0 - t2c.a) * t2c.rgb + t2c.a * t1c.rgb));
+            if (type == 0u && has_detail && !has_detail2)
+            {
+                vec4 t1c = eval_texel(slot1, base * s1, iso_x * s1, iso_y * s1, false);
+                r0c = detail_function(detail_fn, t0c.rgb, t1c.rgb);
+            }
             else
-                r0c = detail_function(detail_fn, t0c.rgb, reg((1.0 - t0c.a) * t2c.rgb + t0c.a * t1c.rgb));
+            {
+                vec4 t1c = has_detail ? eval_texel(slot1, base * s1, iso_x * s1, iso_y * s1, false) : det_neutral;
+                vec4 t2c = has_detail2 ? eval_texel(slot2, base * s2, iso_x * s2, iso_y * s2, false) : det_neutral;
+                if (type == 0u)
+                    r0c = detail_function(detail_fn, t0c.rgb, reg((1.0 - t2c.a) * t2c.rgb + t2c.a * t1c.rgb));
+                else
+                    r0c = detail_function(detail_fn, t0c.rgb, reg((1.0 - t0c.a) * t2c.rgb + t0c.a * t1c.rgb));
+            }
         }
-        vec3 mat_col = eval_color(table.words[at + 19u]).rgb;
-        vec3 albedo_fine = reflect_bsp_fast_gamma22(clamp(mat_col * tex_res, 0.0, 1.0));
-        vec3 albedo_coarse = reflect_bsp_fast_gamma22(clamp(mat_col * clamp(r0c, 0.0, 1.0), 0.0, 1.0));
+        vec3 albedo_fine, albedo_coarse;
+        if (pbr_valid)
+        {
+            vec2 bt_rg = unpackHalf2x16(LT2_PBR_WORD(material, 12u));
+            vec2 bt_bi = unpackHalf2x16(LT2_PBR_WORD(material, 13u));
+            vec3 base_tint = vec3(bt_rg, bt_bi.x);
+            albedo_fine = clamp(base_tint * reflect_bsp_fast_gamma22(tex_res), vec3(0.0), vec3(1.0));
+            albedo_coarse = clamp(base_tint * reflect_bsp_fast_gamma22(clamp(r0c, 0.0, 1.0)), vec3(0.0), vec3(1.0));
+        }
+        else
+        {
+            uint at = HIT_EVALS + material * 32u;
+            vec3 mat_col = eval_color(table.words[at + 19u]).rgb;
+            albedo_fine = reflect_bsp_fast_gamma22(clamp(mat_col * tex_res, 0.0, 1.0));
+            albedo_coarse = reflect_bsp_fast_gamma22(clamp(mat_col * clamp(r0c, 0.0, 1.0), 0.0, 1.0));
+        }
         detail_ratio = clamp((albedo_fine + vec3(0.02)) / (albedo_coarse + vec3(0.02)), vec3(0.0), vec3(2.5));
     }
 
-    if (has_em)
+    if (has_illum || has_rad)
     {
-        float iscale = uintBitsToFloat(table.words[at + 18u]);
-        vec4 i1 = eval_texel_mask(table.words[at + 7u], base * iscale, dx * iscale, dy * iscale,
-            (bits & EVAL_SELF_ILLUMINATION_UNFILTERED) != 0u);
-        vec3 primary = eval_color(table.words[frame + 3u]).rgb;
-        vec3 secondary = eval_color(table.words[frame + 4u]).rgb;
-        float plasma = eval_color(table.words[frame + 5u]).a;
-        vec3 plasma_on = eval_color(table.words[at + 20u]).rgb;
-        vec3 plasma_off = eval_color(table.words[at + 21u]).rgb;
-        float a0 = reg(plasma + 0.5 - i1.a), b0 = reg(i1.a + 0.5 - plasma);
-        float a1 = reg(4.0 * (a0 >= 0.5 ? b0 * b0 : a0 * a0));
-        float a2 = reg(a1 * a1);
-        float band = a2 >= 0.5 ? reg((2.0 * a2 - 1.0) * (2.0 * a2 - 1.0)) : 0.0;
-        vec3 r1 = reg(i1.r * primary + i1.g * secondary);
-        vec3 plasma_color = reg(plasma_on * band + plasma_off);
-        vec3 illum = clamp(reg(plasma_color * i1.b + r1), 0.0, 1.0);
-        emission_scaled = reflect_bsp_fast_gamma22(illum * tex_res) * lt2_material_emission_scale(material);
+        if (pbr_valid)
+        {
+            vec3 illum = vec3(0.0);
+            bool has_si_color = false;
+            if (has_illum)
+            {
+                uint illum_slot = LT2_PBR_WORD(material, 5u) >> 16u;
+                float iscale = uintBitsToFloat(LT2_PBR_WORD(material, 24u));
+                vec4 i1 = eval_texel_mask(illum_slot, base * iscale, dx * iscale, dy * iscale,
+                    (pbr_flags & PBR_MAT_ILLUM_UNFILTERED) != 0u);
+                uint frame = pass.owners.y + material * 8u;
+                vec3 primary = eval_color(table.words[frame + 3u]).rgb;
+                vec3 secondary = eval_color(table.words[frame + 4u]).rgb;
+                float plasma = eval_color(table.words[frame + 5u]).a;
+                vec3 plasma_on = unpackUnorm4x8(LT2_PBR_WORD(material, 27u)).rgb;
+                vec3 plasma_off = unpackUnorm4x8(LT2_PBR_WORD(material, 28u)).rgb;
+                has_si_color = any(greaterThan(primary + secondary + plasma_on + plasma_off, vec3(1.0e-3)));
+                float a0 = reg(plasma + 0.5 - i1.a), b0 = reg(i1.a + 0.5 - plasma);
+                float a1 = reg(4.0 * (a0 >= 0.5 ? b0 * b0 : a0 * a0));
+                float a2 = reg(a1 * a1);
+                float band = a2 >= 0.5 ? reg((2.0 * a2 - 1.0) * (2.0 * a2 - 1.0)) : 0.0;
+                vec3 r1 = reg(i1.r * primary + i1.g * secondary);
+                vec3 plasma_color = reg(plasma_on * band + plasma_off);
+                illum = clamp(reg(plasma_color * i1.b + r1), 0.0, 1.0);
+                emission_scaled = reflect_bsp_fast_gamma22(illum * tex_res) * lt2_material_emission_scale(material);
+            }
+            if (has_rad)
+            {
+                vec2 er_rg = unpackHalf2x16(LT2_PBR_WORD(material, 25u));
+                vec2 er_bs = unpackHalf2x16(LT2_PBR_WORD(material, 26u));
+                vec3 rad = max(vec3(er_rg, er_bs.x), vec3(0.0));
+                if (any(greaterThan(rad, vec3(0.0))))
+                {
+                    float tex_g = clamp(dot(tex_res, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+                    float si_peak = max(illum.r, max(illum.g, illum.b));
+                    float pat = has_si_color
+                        ? pow(clamp(si_peak * mix(0.25, 1.18, tex_g), 0.0, 1.25), 1.45)
+                        : mix(0.10, 1.18, pow(tex_g, 1.35));
+                    vec3 tex_tint = tex_g > 1.0e-3
+                        ? mix(vec3(1.0), clamp(tex_res / tex_g, 0.55, 1.35), 0.35)
+                        : vec3(1.0);
+                    emission_scaled = rad * pat * tex_tint;
+                }
+            }
+        }
+        else
+        {
+            uint at = HIT_EVALS + material * 32u;
+            uint frame = pass.owners.y + material * 8u;
+            float iscale = uintBitsToFloat(table.words[at + 18u]);
+            vec4 i1 = eval_texel_mask(table.words[at + 7u], base * iscale, dx * iscale, dy * iscale,
+                (bits & EVAL_SELF_ILLUMINATION_UNFILTERED) != 0u);
+            vec3 primary = eval_color(table.words[frame + 3u]).rgb;
+            vec3 secondary = eval_color(table.words[frame + 4u]).rgb;
+            float plasma = eval_color(table.words[frame + 5u]).a;
+            vec3 plasma_on = eval_color(table.words[at + 20u]).rgb;
+            vec3 plasma_off = eval_color(table.words[at + 21u]).rgb;
+            float a0 = reg(plasma + 0.5 - i1.a), b0 = reg(i1.a + 0.5 - plasma);
+            float a1 = reg(4.0 * (a0 >= 0.5 ? b0 * b0 : a0 * a0));
+            float a2 = reg(a1 * a1);
+            float band = a2 >= 0.5 ? reg((2.0 * a2 - 1.0) * (2.0 * a2 - 1.0)) : 0.0;
+            vec3 r1 = reg(i1.r * primary + i1.g * secondary);
+            vec3 plasma_color = reg(plasma_on * band + plasma_off);
+            vec3 illum = clamp(reg(plasma_color * i1.b + r1), 0.0, 1.0);
+            emission_scaled = reflect_bsp_fast_gamma22(illum * tex_res) * lt2_material_emission_scale(material);
+        }
     }
 }
 
@@ -551,9 +708,24 @@ vec3 reflect_bsp_shade(vec3 origin, vec3 ray_dir, vec2 cone, uint refl_flags, fl
 
     if (pt_sharc)
     {
-        uint ev_bits = table.words[HIT_EVALS + material * 32u + 1u];
-        bool is_env = (ev_bits & 15u) == EVAL_CLASS_ENVIRONMENT;
-        bool has_em = (ev_bits & EVAL_SELF_ILLUMINATION) != 0u;
+        uint pbr_hdr = (material < LT2_MATERIALS_MOST) ? LT2_PBR_WORD(material, 0u) : 0u;
+        uint pbr_flags = (material < LT2_MATERIALS_MOST) ? LT2_PBR_WORD(material, 1u) : 0u;
+        bool pbr_valid = (pbr_flags & PBR_MAT_VALID) != 0u;
+        uint ev_bits = 0u;
+        bool is_env;
+        bool has_em;
+        if (pbr_valid)
+        {
+            is_env = (pbr_hdr & 7u) == PBR_DOMAIN_SENV;
+            has_em = ((pbr_flags & (PBR_MAT_HAS_RADIOSITY_EMIT | PBR_MAT_HAS_ILLUM_MAP)) != 0u) ||
+                ((pbr_flags & PBR_MAT_CAN_SHARC_CACHE) == 0u);
+        }
+        else
+        {
+            ev_bits = table.words[HIT_EVALS + material * 32u + 1u];
+            is_env = (ev_bits & 15u) == EVAL_CLASS_ENVIRONMENT;
+            has_em = (ev_bits & EVAL_SELF_ILLUMINATION) != 0u;
+        }
 
         // Fast Path 0: zero-vertex, zero-texture single-cell SHaRC for rough/distant non-emissive hits.
         if (!has_em && (!cfg.fp0_require_footprint || wide >= SHARC_BASE_CELL || alpha >= cfg.fp0_alpha_min))
@@ -614,8 +786,8 @@ vec3 reflect_bsp_shade(vec3 origin, vec3 ray_dir, vec2 cone, uint refl_flags, fl
                 vec2 dx, dy;
                 cone_footprint(ray_dir, wide, pos1 - pos0, pos2 - pos0, uv, dx, dy);
                 vec3 detail_ratio, emission_scaled;
-                reflect_bsp_env_detail_em(material, ev_bits, st, dx, dy, sharc_cell, wide,
-                    need_detail, has_em, detail_ratio, emission_scaled);
+                reflect_bsp_env_detail_em(material, pbr_valid, pbr_hdr, pbr_flags, ev_bits, st, dx, dy,
+                    sharc_cell, wide, need_detail, has_em, detail_ratio, emission_scaled);
                 vec3 radiance = (emission_scaled + max(sharc_rad, vec3(0.0)) * detail_ratio) * through;
                 return any(isnan(radiance)) || any(isinf(radiance)) ? vec3(0.0) : radiance;
             }
