@@ -2337,7 +2337,9 @@ static void lt2_bake_volume_spots_build(void)
 	{
 		const struct xgpu_vulkan_lt2_light *l = &still[i];
 		struct xgpu_vulkan_lt2_volume_spot *s;
-		float lum;
+		float lum, ocos, icos;
+		int dual_lobe;
+
 		if ((int)(l->axis[3] + 0.5f) != LT2_LIGHT_SPOT || !(l->colour[3] > 0.05f))
 			continue;
 		lum = 0.2126f * l->colour[0] + 0.7152f * l->colour[1] + 0.0722f * l->colour[2];
@@ -2351,12 +2353,50 @@ static void lt2_bake_volume_spots_build(void)
 			s->color[k] = l->colour[k];
 			s->axis[k] = l->axis[k];
 		}
-		s->range = l->position[3] > 0.0f ? (l->position[3] < 48.0f ? l->position[3] : 48.0f) : 24.0f;
-		s->outer_cos = l->colour[3];
-		s->inner_cos = l->extent[3] > s->outer_cos ? l->extent[3] : (s->outer_cos + (1.0f - s->outer_cos) * 0.5f);
-		s->radius = l->extent[0] > 0.05f ? l->extent[0] : 0.12f;
-		s->density_scale = 1.25f;
-		s->t_near = 0.05f;
+		ocos = l->colour[3];
+		icos = l->extent[3] > ocos ? l->extent[3] : (ocos + (1.0f - ocos) * 0.5f);
+		/* Dual-lobe recessed cone fixtures (lt_fixture_cone_extract: wide ~78 deg cup spill
+		 * in outer_cos paired with a collimated 22..45 deg core in inner_cos) replace Halo's
+		 * hidden translucent cone meshes (b40_foglamp / b40_volumelight): collimate the air
+		 * shaft to the inner beam core and calibrate clear-air aerosol scattering so sconces
+		 * (b40_spotlight) and uplights (b40_foglight) draw luminous shadowed cones indoors. */
+		dual_lobe = (ocos < 0.30f && icos > 0.70f);
+		if (dual_lobe)
+		{
+			float vol_outer = icos - 0.035f;
+			float dens;
+
+			if (vol_outer < 0.70f)
+				vol_outer = 0.70f;
+			if (lum > 24.0f)
+			{
+				float cap = 24.0f / lum;
+
+				for (k = 0; k < 3; k++)
+					s->color[k] *= cap;
+				lum = 24.0f;
+			}
+			s->outer_cos = vol_outer;
+			s->inner_cos = 0.5f * (1.0f + vol_outer);
+			s->range = l->position[3] > 0.0f ? (l->position[3] < 22.0f ? l->position[3] : 22.0f) : 18.0f;
+			s->radius = l->extent[0] > 0.05f ? l->extent[0] : 0.10f;
+			dens = 52.0f / sqrtf(lum > 1.0f ? lum : 1.0f);
+			if (dens < 16.0f)
+				dens = 16.0f;
+			else if (dens > 34.0f)
+				dens = 34.0f;
+			s->density_scale = dens;
+			s->t_near = 0.0f;
+		}
+		else
+		{
+			s->range = l->position[3] > 0.0f ? (l->position[3] < 48.0f ? l->position[3] : 48.0f) : 24.0f;
+			s->outer_cos = ocos;
+			s->inner_cos = icos;
+			s->radius = l->extent[0] > 0.05f ? l->extent[0] : 0.12f;
+			s->density_scale = 2.5f;
+			s->t_near = 0.05f;
+		}
 		s->meta = 0xFFFFu;
 	}
 	bake.volume_spot_count = count;

@@ -897,14 +897,32 @@ vec3 volume_beams(ivec2 pixel, ivec2 texel, float seen)
             continue;
         }
 
+        // Finite-aperture frustum cone for static volumetric fixture beams (!has_gel && !is_flashlight):
+        // pull the cone-clipping virtual apex behind the lens by radius / tan(outer) while keeping the
+        // forward clip at dot(x - lamp, axis) >= t_near, so the shaft emerges cleanly across the full
+        // glowing lens diameter instead of pinching to a zero-width pinhole.
+        float apex_back = 0.0;
+        if (!has_gel && !is_flashlight && outer_cos > 0.15)
+        {
+            float tan_outer = sqrt(max(1.0 - outer_cos * outer_cos, 0.0)) / outer_cos;
+            apex_back = clamp(radius / max(tan_outer, 0.25), 0.0, 0.60);
+        }
+        vec3 cone_apex = lamp - axis * apex_back;
+
         float t0, t1;
-        if (!beam_ray_cone_intersect(eye, unit, lamp, axis, outer_cos, reach, t_near, seen, t0, t1))
+        if (!beam_ray_cone_intersect(eye, unit, cone_apex, axis, outer_cos, reach + apex_back,
+            apex_back + t_near, seen, t0, t1))
             continue;
 
         // Equiangular sampling inside the exact ray-cone segment [t0, t1].
+        // For non-gel static cones, h = sqrt(h_true^2 + r_core^2) matches the finite-aperture
+        // falloff 1 / (d^2 + r_core^2) identically so h*(1 + tan^2) / (d^2 + r_core^2) = 1/h
+        // (zero marching bands and full bright near-aperture lens bloom).
         vec3 from_lamp = eye - lamp;
         float tc = -dot(from_lamp, unit);
-        float h = max(length(from_lamp + unit * tc), 0.15);
+        float r_core = has_gel ? 0.15 : max(radius, 0.12);
+        float h_true = length(from_lamp + unit * tc);
+        float h = has_gel ? max(h_true, 0.15) : sqrt(h_true * h_true + r_core * r_core);
         float a0 = atan((t0 - tc) / h), a1 = atan((t1 - tc) / h);
         if (!(a1 > a0))
             continue;
@@ -930,23 +948,26 @@ vec3 volume_beams(ivec2 pixel, ivec2 texel, float seen)
             float angle = mix(a0, a1, (float(k) + fract(offset + 0.618034 * float(k))) / float(steps));
             float along = tan(angle), t = tc + h * along;
             vec3 x = eye + unit * t, to = lamp - x;
-            float d = length(to);
-            if (!(d > max(radius * 0.5, 0.05)))
+            float d2 = dot(to, to);
+            float d = sqrt(d2);
+            if (has_gel && !(d > max(radius * 0.5, 0.05)))
                 continue;
-            vec3 dir = to / d;
+            vec3 dir = d > 1.0e-4 ? (to / d) : -axis;
             vec3 e;
             if (has_gel && row < 65535u)
                 e = lt2_light_unshadowed(l, m, lamp, x, dir, dir);
             else
             {
-                float cos_a = dot(axis, -dir);
+                vec3 from_cone = x - cone_apex;
+                float fc_len = length(from_cone);
+                float cos_a = fc_len > 1.0e-4 ? dot(axis, from_cone / fc_len) : 1.0;
                 if (cos_a <= outer_cos)
                     continue;
                 float cone = lt2_cone_ramp(cos_a, inner_cos, outer_cos);
                 // Smooth quadratic cone roll-off for silky natural volumetric spotlight edges.
                 cone *= cone;
                 float win = lt2_range_window(d, reach);
-                e = c_outer.rgb * (cone * cos_a * win / max(d * d, radius * radius + 0.35));
+                e = c_outer.rgb * (cone * cos_a * win / (d2 + r_core * r_core));
             }
             if (!(lt2_luminance(e) > 1.0e-5))
                 continue;
@@ -967,14 +988,14 @@ vec3 volume_beams(ivec2 pixel, ivec2 texel, float seen)
                 transmittance = use_planar ? beam_fog_transmittance(fog, eye, unit, t) :
                     beam_atm_transmittance(fog, eye, unit, t);
                 float sigma_fog = beam_fog_sigma(fog, eye, unit, t, t_lo, t_hi, use_planar);
-                sigma += sigma_fog * (is_flashlight ? 0.65 : (has_gel ? 1.0 : 0.45 * dens_scale));
+                sigma += sigma_fog * (is_flashlight ? 0.65 : (has_gel ? 1.0 : min(0.45 * dens_scale, 1.25)));
             }
             // Forward-biased aerosol scattering with gentle isotropic floor so side-viewed beams read cleanly.
             float g = is_flashlight ? 0.25 : (has_gel ? own.mode.z : 0.45);
             float cos_v = dot(dir, unit);
             float phase = is_flashlight ? max(0.55 + 0.85 * g * max(-cos_v, 0.0), 0.35) :
                 has_gel ? max(1.0 + 3.0 * g * cos_v, 0.0) :
-                (0.65 + 0.55 * pt_media_hg_phase(cos_v, g));
+                (0.65 + 0.55 * min(pt_media_hg_phase(cos_v, g), 3.0));
             float step_weight = sigma * transmittance * phase * h * (1.0 + along * along);
             if (!(lt2_luminance(e) * step_weight * ((a1 - a0) / float(steps)) > 1.0e-5))
                 continue;

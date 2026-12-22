@@ -1129,7 +1129,7 @@ static void lt_fixture_cone_extract(long definition_index, struct lt_fixture_con
 	real_vector3d axis, lens_normal;
 	float dir_len, lens_n_len;
 	float cone_near = 1.0e9f, cone_far = 0.0f, housing_front = 0.0f, cone_tan = 0.0f;
-	float aperture_along, outer_angle, inner_angle, omega, intensity, peak, reach, cone_reach, emitter_r;
+	float aperture_along, core_angle, outer_angle, inner_angle, omega, intensity, peak, reach, cone_reach, emitter_r;
 	float lens_color[3];
 	const float pi_val = 3.14159265f;
 
@@ -1439,19 +1439,30 @@ static void lt_fixture_cone_extract(long definition_index, struct lt_fixture_con
 	aperture_along = MAX(housing_front, cone_near < cone_far ? cone_near : 0.0f) + 0.025f;
 	if (aperture_along > cone_far * 0.45f)
 		aperture_along = cone_far * 0.45f;
-	outer_angle = atanf(cone_tan) * 1.45f;
-	if (outer_angle < 0.38397244f) /* 22 deg */
-		outer_angle = 0.38397244f;
-	else if (outer_angle > 0.78539816f) /* 45 deg */
-		outer_angle = 0.78539816f;
-	inner_angle = outer_angle * 0.50f;
+	core_angle = atanf(cone_tan) * 1.45f;
+	if (core_angle < 0.38397244f) /* 22 deg */
+		core_angle = 0.38397244f;
+	else if (core_angle > 0.78539816f) /* 45 deg */
+		core_angle = 0.78539816f;
+	/* In Halo's radiosity, the glowing shader_environment lens radiates a wide
+	cosine-weighted hemisphere across the open sconce cup (~78 deg half-angle)
+	illuminating adjacent pillar bases, ledges, consoles, and nearby characters,
+	while the translucent cone mesh represents the collimated inner beam core
+	(core_angle, 22..45 deg). Store core_angle in inner_cos and the wide cup
+	spill in outer_cos so direct surface lighting gets natural wide sconce spill
+	while lt2_bake_volume_spots_build() collimates the volumetric air shaft to
+	inner_cos. */
+	inner_angle = core_angle;
+	outer_angle = 1.36135682f; /* 78 deg */
+	if (outer_angle < inner_angle + 0.17453293f)
+		outer_angle = inner_angle + 0.17453293f;
 	out->outer_cos = cosf(outer_angle);
 	out->inner_cos = cosf(inner_angle);
 	if (!(out->inner_cos > out->outer_cos + 0.001f))
 		out->inner_cos = MIN(out->outer_cos + 0.001f, 1.0f);
 
-	omega = 2.0f * pi_val * (1.0f - out->outer_cos);
-	intensity = lens_power_sum * (4.0f * pi_val / MAX(omega, 0.15f));
+	omega = 2.0f * pi_val * (1.0f - out->inner_cos);
+	intensity = lens_power_sum * (4.0f * pi_val / MAX(omega, 0.15f)) * 1.8f;
 	if (intensity < 0.5f)
 		intensity = 0.5f;
 	else if (intensity > 24.0f)

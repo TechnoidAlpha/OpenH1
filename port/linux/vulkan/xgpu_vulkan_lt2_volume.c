@@ -1836,11 +1836,10 @@ int xgpu_vulkan_lt2_pt_volume_draw(struct xgpu_vulkan_lt2_frame *frame, int has_
 
 	memset(fog, 0, sizeof(fog));
 	fogged = xgpu_vulkan_lt_fog_now(frame->pass->camera[0], fog);
-	indoor_only = xgpu_vulkan_lt2_sky_pvs_culled() != 0;
+	indoor_only = (xgpu_vulkan_lt2_sky_pvs_culled() != 0) || xgpu_vulkan_lt2_lights_sun_absent_steady();
 	has_planar = volume.fog_sim_active && volume.fog_sim_valid && volume.fog_sim[volume.fog_sim_parity] != NULL;
 	has_sun = frame->common && frame->common->lane[LT2_LANE_LIGHTS][0] > 0u &&
-		!indoor_only && !xgpu_vulkan_lt2_sun_absent() &&
-		!xgpu_vulkan_lt2_lights_sun_absent_steady();
+		!indoor_only && !xgpu_vulkan_lt2_sun_absent();
 	xgpu_vulkan_lt2_sky_tag_mean(sky_mean);
 	if (fogged && fog[1][2] > 1.0e-4f)
 		fog_sim_decode_color(fog[2][2], atmo_rgb);
@@ -2032,8 +2031,12 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 	xgpu_vulkan_lt_fog_screen_now(own.screen);
 	memcpy(own.corners, frame->pass->corners, sizeof(own.corners));
 	xgpu_vulkan_lt2_sky_tag_mean(own.sky);
-	indoor_only = xgpu_vulkan_lt2_sky_pvs_culled() != 0;
 	sun_absent_steady = xgpu_vulkan_lt2_lights_sun_absent_steady();
+	/* Treat enclosed indoor rooms whose BSP PVS leaks a distant sky cluster (0 sky & 0 sun rays
+	 * for >= 3 frames, e.g. c40 BSP 2 Control Room & hallway) as indoor_only so authored indoor
+	 * fog uses indoor_ref=0.22 + ambient floor instead of dividing by phantom outdoor sky/sun
+	 * and turning into black extinction. */
+	indoor_only = (xgpu_vulkan_lt2_sky_pvs_culled() != 0) || sun_absent_steady;
 	own.sky[3] = indoor_only ? 1.0f : 0.0f;
 
 	if (!indoor_only)
