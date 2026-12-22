@@ -274,15 +274,16 @@ GlassEtchedOptics glass_etched_bandlimit(vec3 l_in, vec3 v, float glass_dist, ve
         {
             // Physically compress the etched bump normal tilt relative to n_macro via a
             // C1-smooth hyperbolic limiter: large 25-35 deg Xbox bevel tilts saturate to a
-            // subtle architectural etched bevel (~4.3 deg up close) and roll off smoothly
-            // with distance to pure geometric reflection on far glass bridge strips.
+            // subtle architectural etched bevel (~3.15 deg up close) and roll off smoothly
+            // with distance to pure geometric reflection (~0.19 deg at >= 9 wu) on far
+            // glass bridge strips.
             vec3 m_cur = o.l - v;
             vec3 n_cur = dot(m_cur, m_cur) > 1.0e-8 ? normalize(m_cur) : o.n_macro;
             float n_dot = dot(n_cur, o.n_macro);
             vec3 n_tan = n_cur - o.n_macro * n_dot;
             float tan_len = length(n_tan);
-            float dist_fade = mix(1.0, 0.08, smoothstep(1.8, 9.0, glass_dist));
-            float max_tan = 0.075 * dist_fade;
+            float dist_fade = mix(1.0, 0.06, smoothstep(1.8, 9.0, glass_dist));
+            float max_tan = 0.055 * dist_fade;
             float raw_scale = 1.0 / max(n_dot, 0.05);
             float comp_scale = max_tan * inversesqrt(tan_len * tan_len + max_tan * max_tan);
             float tan_scale = mix(raw_scale, comp_scale, o.frost);
