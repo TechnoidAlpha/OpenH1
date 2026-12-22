@@ -35,14 +35,14 @@ Stage 3 primary visibility & shared bindless surface evaluation:
 #define PRIM_POOL_SETS 16
 #define PRIM_DS_VIEWS 8
 #define PRIM_DROPPED_MOST 32
-#define PRIM_SHADE_BUCKETS 8u        /* 0=terrain, 1=vehicles_unsc, 2=vehicles_cov_light, 3=vehicles_cov_heavy, 4=props_cov, 5=actors/FP/relief, 6=fast, 7=arch */
+#define PRIM_SHADE_BUCKETS 16u       /* 0=terrain, 1=warthog, 2=ghost, 3=wraith, 4=props_cov, 5=relief, 6=fast, 7=arch, 8=rock_flora, 9=fp_weapons, 10=human, 11=jackal, 12=chief, 13=unsc_heavy, 14=banshee, 15=shade */
 #define PRIM_HEAVY_TILES_MAX 262144u /* 8x8 tiles per bucket max (covers up to 5K+; 4K = 129,600 tiles) */
 #define PRIM_SHADE_TILE_WORDS 3u     /* packed_wg, mask_lo (lanes 0..31), mask_hi (lanes 32..63) */
 #define PRIM_BUCKET_INDIRECT_STRIDE 64u /* 64B cache-line stride prevents L2 atomic false sharing across buckets */
 #define PRIM_RING_SLOTS 8u           /* Per-dispatch ring slots (> frames-in-flight * splitscreen views) */
 #define PRIM_INDIRECT_SLOT_BYTES (4u * SCENE_INSTANCES_MOST * 16u)
 #define PRIM_COUNT_SLOT_BYTES 256u
-#define PRIM_HEAVY_INDIRECT_SLOT_BYTES 512u
+#define PRIM_HEAVY_INDIRECT_SLOT_BYTES 1024u
 
 _Static_assert((PRIM_INDIRECT_SLOT_BYTES % 256u) == 0u, "indirect slot 256B aligned");
 _Static_assert((PRIM_HEAVY_INDIRECT_SLOT_BYTES % 256u) == 0u, "shade indirect slot 256B aligned");
@@ -123,11 +123,22 @@ static struct
 	VkPipeline pipe_shade_fast;
 	VkPipeline pipe_shade_arch;
 	VkPipeline pipe_shade_terrain;
+	uint32_t terrain_spec_mask;
+	uint32_t terrain_gen_seen;
+	uint32_t terrain_active_mask;
 	VkPipeline pipe_shade_vehicles_unsc;
 	VkPipeline pipe_shade_vehicles_cov_light;
 	VkPipeline pipe_shade_vehicles_cov_heavy;
 	VkPipeline pipe_shade_props_cov;
 	VkPipeline pipe_shade_actors;
+	VkPipeline pipe_shade_rock_flora;
+	VkPipeline pipe_shade_fp_weapons;
+	VkPipeline pipe_shade_actor_human;
+	VkPipeline pipe_shade_actor_jackal;
+	VkPipeline pipe_shade_actor_chief;
+	VkPipeline pipe_shade_vehicles_unsc_heavy;
+	VkPipeline pipe_shade_vehicle_banshee;
+	VkPipeline pipe_shade_vehicle_shade;
 	VkPipeline pipe_cull;
 	VkPipeline pipe_depth;
 	VkFormat pipe_depth_fmt;
@@ -422,7 +433,7 @@ static int prim_kernel_wants_wave32(const char *source)
 		!strcmp(source, "lt2_pt_primary_trace.comp");
 }
 
-static VkPipeline prim_make_compute(const char *source)
+static VkPipeline prim_make_compute_spec(const char *source, const VkSpecializationInfo *spec)
 {
 	VkShaderModule mod = xgpu_vulkan_lt2_kernel(source);
 	VkComputePipelineCreateInfo info;
@@ -443,6 +454,7 @@ static VkPipeline prim_make_compute(const char *source)
 	info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
 	info.stage.module = mod;
 	info.stage.pName = "main";
+	info.stage.pSpecializationInfo = spec;
 	if (prim_kernel_wants_wave32(source) && xgpu_vulkan_prefer_wave32())
 	{
 		memset(&sg_info, 0, sizeof(sg_info));
@@ -462,6 +474,67 @@ static VkPipeline prim_make_compute(const char *source)
 	else
 		xgpu_vulkan_pipeline_cache_grew(1);
 	return pipe;
+}
+
+static VkPipeline prim_make_compute(const char *source)
+{
+	return prim_make_compute_spec(source, NULL);
+}
+
+static uint32_t prim_terrain_spec_mask(void)
+{
+	uint32_t gen = xgpu_vulkan_lt2_materials_terrain_gen();
+	uint32_t mask = 0u;
+	uint32_t m;
+
+	if (prim.terrain_active_mask != 0u && gen == prim.terrain_gen_seen)
+		return prim.terrain_active_mask;
+	for (m = 0u; m < PBR_MATERIALS_MAX; m++)
+	{
+		uint32_t prof = 0u;
+		uint32_t fam = xgpu_vulkan_lt2_material_scenery(m, &prof);
+
+		if (fam == XGPU_SCENERY_FAMILY_TERRAIN)
+		{
+			uint32_t bit = prof < 6u ? prof : 6u;
+
+			mask |= (1u << bit);
+		}
+		else if (fam == XGPU_SCENERY_FAMILY_CLIFF)
+		{
+			uint32_t bit = (prof == 6u) ? 6u : (prof < 5u ? prof : 5u);
+
+			mask |= (1u << (8u + bit));
+		}
+	}
+	if (mask == 0u)
+		mask = 0x7F7Fu;
+	prim.terrain_gen_seen = gen;
+	prim.terrain_active_mask = mask;
+	return mask;
+}
+
+static int prim_ensure_terrain_pipeline(void)
+{
+	uint32_t mask = prim_terrain_spec_mask();
+	VkSpecializationMapEntry entry;
+	VkSpecializationInfo spec;
+
+	if (prim.pipe_shade_terrain && prim.terrain_spec_mask == mask)
+		return 1;
+	prim_drop_pipeline(&prim.pipe_shade_terrain);
+	memset(&entry, 0, sizeof(entry));
+	entry.constantID = 0u;
+	entry.offset = 0u;
+	entry.size = sizeof(uint32_t);
+	memset(&spec, 0, sizeof(spec));
+	spec.mapEntryCount = 1u;
+	spec.pMapEntries = &entry;
+	spec.dataSize = sizeof(uint32_t);
+	spec.pData = &mask;
+	prim.pipe_shade_terrain = prim_make_compute_spec("lt2_pt_primary_shade_terrain.comp", &spec);
+	prim.terrain_spec_mask = prim.pipe_shade_terrain ? mask : 0u;
+	return prim.pipe_shade_terrain != VK_NULL_HANDLE;
 }
 
 static VkPipeline prim_make_depth_pipeline(VkFormat depth_fmt)
@@ -776,11 +849,20 @@ static void prim_check_reloads(void)
 	prim_drop_pipeline(&prim.pipe_shade_fast);
 	prim_drop_pipeline(&prim.pipe_shade_arch);
 	prim_drop_pipeline(&prim.pipe_shade_terrain);
+	prim.terrain_spec_mask = 0u;
 	prim_drop_pipeline(&prim.pipe_shade_vehicles_unsc);
 	prim_drop_pipeline(&prim.pipe_shade_vehicles_cov_light);
 	prim_drop_pipeline(&prim.pipe_shade_vehicles_cov_heavy);
 	prim_drop_pipeline(&prim.pipe_shade_props_cov);
 	prim_drop_pipeline(&prim.pipe_shade_actors);
+	prim_drop_pipeline(&prim.pipe_shade_rock_flora);
+	prim_drop_pipeline(&prim.pipe_shade_fp_weapons);
+	prim_drop_pipeline(&prim.pipe_shade_actor_human);
+	prim_drop_pipeline(&prim.pipe_shade_actor_jackal);
+	prim_drop_pipeline(&prim.pipe_shade_actor_chief);
+	prim_drop_pipeline(&prim.pipe_shade_vehicles_unsc_heavy);
+	prim_drop_pipeline(&prim.pipe_shade_vehicle_banshee);
+	prim_drop_pipeline(&prim.pipe_shade_vehicle_shade);
 	prim_drop_pipeline(&prim.pipe_cull);
 	prim_drop_pipeline(&prim.pipe_depth);
 	prim_drop_visbuf_pipelines();
@@ -977,6 +1059,14 @@ static void prim_init_shade_indirect(VkCommandBuffer cmd, VkDeviceSize heavy_ind
 		{ 0u, 1u, 1u, 0u },
 		{ 0u, 1u, 1u, 0u },
 		{ 0u, 1u, 1u, 0u },
+		{ 0u, 1u, 1u, 0u },
+		{ 0u, 1u, 1u, 0u },
+		{ 0u, 1u, 1u, 0u },
+		{ 0u, 1u, 1u, 0u },
+		{ 0u, 1u, 1u, 0u },
+		{ 0u, 1u, 1u, 0u },
+		{ 0u, 1u, 1u, 0u },
+		{ 0u, 1u, 1u, 0u },
 		{ 0u, 1u, 1u, 0u }
 	};
 
@@ -992,8 +1082,10 @@ static void prim_dispatch_classify_and_shade(VkCommandBuffer cmd, const VkDescri
 	VkBufferMemoryBarrier bb[2];
 	uint32_t shade_push[4];
 	/* Dispatch largest buckets first (arch + fast + terrain) so heavy waves saturate CUs immediately;
-	 * all 8 buckets write strictly disjoint pixels and overlap with ZERO barriers between them. */
-	const uint32_t order[PRIM_SHADE_BUCKETS] = { 7u, 6u, 0u, 5u, 4u, 1u, 2u, 3u };
+	 * all 16 buckets write strictly disjoint pixels and overlap with ZERO barriers between them. */
+	const uint32_t order[PRIM_SHADE_BUCKETS] = {
+		7u, 6u, 0u, 8u, 5u, 9u, 10u, 11u, 12u, 4u, 1u, 13u, 2u, 14u, 3u, 15u
+	};
 	VkPipeline bucket_pipes[PRIM_SHADE_BUCKETS];
 	uint32_t i;
 
@@ -1005,6 +1097,14 @@ static void prim_dispatch_classify_and_shade(VkCommandBuffer cmd, const VkDescri
 	bucket_pipes[5] = prim.pipe_shade_actors;
 	bucket_pipes[6] = prim.pipe_shade_fast;
 	bucket_pipes[7] = prim.pipe_shade_arch;
+	bucket_pipes[8] = prim.pipe_shade_rock_flora;
+	bucket_pipes[9] = prim.pipe_shade_fp_weapons;
+	bucket_pipes[10] = prim.pipe_shade_actor_human;
+	bucket_pipes[11] = prim.pipe_shade_actor_jackal;
+	bucket_pipes[12] = prim.pipe_shade_actor_chief;
+	bucket_pipes[13] = prim.pipe_shade_vehicles_unsc_heavy;
+	bucket_pipes[14] = prim.pipe_shade_vehicle_banshee;
+	bucket_pipes[15] = prim.pipe_shade_vehicle_shade;
 
 	shade_push[0] = prim.heavy_tile_cap;
 	shade_push[1] = 0u;
@@ -1050,12 +1150,6 @@ static void prim_dispatch_classify_and_shade(VkCommandBuffer cmd, const VkDescri
 		prim.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bucket_pipes[k]);
 		prim.vkCmdDispatchIndirect(cmd, heavy_indirect_vk,
 			heavy_indirect_offset + (VkDeviceSize)k * PRIM_BUCKET_INDIRECT_STRIDE);
-		/* On high-SM discrete GPUs (non-wave32/NVIDIA), isolate the large texture-heavy
-		 * buckets (arch, fast, terrain) with a zero-flush execution barrier so they don't thrash
-		 * L1/L2 texture caches concurrently across SMs. */
-		if (!xgpu_vulkan_prefer_wave32() && (i == 0u || i == 1u || i == 2u))
-			prim.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 0, NULL);
 	}
 	xgpu_vulkan_work_timed(cmd, NULL, 1);
 }
@@ -1130,9 +1224,9 @@ void xgpu_vulkan_lt2_primary_prepare(void)
 		prim.pipe_shade_arch = prim_make_compute("lt2_pt_primary_shade_arch.comp");
 		xgpu_vulkan_preparation_serve();
 	}
-	if (!prim.pipe_shade_terrain)
+	if (!prim.pipe_shade_terrain || prim.terrain_spec_mask != prim_terrain_spec_mask())
 	{
-		prim.pipe_shade_terrain = prim_make_compute("lt2_pt_primary_shade_terrain.comp");
+		(void)prim_ensure_terrain_pipeline();
 		xgpu_vulkan_preparation_serve();
 	}
 	if (!prim.pipe_shade_vehicles_unsc)
@@ -1158,6 +1252,46 @@ void xgpu_vulkan_lt2_primary_prepare(void)
 	if (!prim.pipe_shade_actors)
 	{
 		prim.pipe_shade_actors = prim_make_compute("lt2_pt_primary_shade_actors.comp");
+		xgpu_vulkan_preparation_serve();
+	}
+	if (!prim.pipe_shade_rock_flora)
+	{
+		prim.pipe_shade_rock_flora = prim_make_compute("lt2_pt_primary_shade_rock_flora.comp");
+		xgpu_vulkan_preparation_serve();
+	}
+	if (!prim.pipe_shade_fp_weapons)
+	{
+		prim.pipe_shade_fp_weapons = prim_make_compute("lt2_pt_primary_shade_fp_weapons.comp");
+		xgpu_vulkan_preparation_serve();
+	}
+	if (!prim.pipe_shade_actor_human)
+	{
+		prim.pipe_shade_actor_human = prim_make_compute("lt2_pt_primary_shade_actor_human.comp");
+		xgpu_vulkan_preparation_serve();
+	}
+	if (!prim.pipe_shade_actor_jackal)
+	{
+		prim.pipe_shade_actor_jackal = prim_make_compute("lt2_pt_primary_shade_actor_jackal.comp");
+		xgpu_vulkan_preparation_serve();
+	}
+	if (!prim.pipe_shade_actor_chief)
+	{
+		prim.pipe_shade_actor_chief = prim_make_compute("lt2_pt_primary_shade_actor_chief.comp");
+		xgpu_vulkan_preparation_serve();
+	}
+	if (!prim.pipe_shade_vehicles_unsc_heavy)
+	{
+		prim.pipe_shade_vehicles_unsc_heavy = prim_make_compute("lt2_pt_primary_shade_vehicles_unsc_heavy.comp");
+		xgpu_vulkan_preparation_serve();
+	}
+	if (!prim.pipe_shade_vehicle_banshee)
+	{
+		prim.pipe_shade_vehicle_banshee = prim_make_compute("lt2_pt_primary_shade_vehicle_banshee.comp");
+		xgpu_vulkan_preparation_serve();
+	}
+	if (!prim.pipe_shade_vehicle_shade)
+	{
+		prim.pipe_shade_vehicle_shade = prim_make_compute("lt2_pt_primary_shade_vehicle_shade.comp");
 		xgpu_vulkan_preparation_serve();
 	}
 	depth_fmt = xgpu_vulkan_depth_format();
@@ -1265,6 +1399,14 @@ void xgpu_vulkan_lt2_primary_shutdown(void)
 			if (prim.pipe_shade_vehicles_cov_heavy) prim.vkDestroyPipeline(prim.device, prim.pipe_shade_vehicles_cov_heavy, NULL);
 			if (prim.pipe_shade_props_cov) prim.vkDestroyPipeline(prim.device, prim.pipe_shade_props_cov, NULL);
 			if (prim.pipe_shade_actors) prim.vkDestroyPipeline(prim.device, prim.pipe_shade_actors, NULL);
+			if (prim.pipe_shade_rock_flora) prim.vkDestroyPipeline(prim.device, prim.pipe_shade_rock_flora, NULL);
+			if (prim.pipe_shade_fp_weapons) prim.vkDestroyPipeline(prim.device, prim.pipe_shade_fp_weapons, NULL);
+			if (prim.pipe_shade_actor_human) prim.vkDestroyPipeline(prim.device, prim.pipe_shade_actor_human, NULL);
+			if (prim.pipe_shade_actor_jackal) prim.vkDestroyPipeline(prim.device, prim.pipe_shade_actor_jackal, NULL);
+			if (prim.pipe_shade_actor_chief) prim.vkDestroyPipeline(prim.device, prim.pipe_shade_actor_chief, NULL);
+			if (prim.pipe_shade_vehicles_unsc_heavy) prim.vkDestroyPipeline(prim.device, prim.pipe_shade_vehicles_unsc_heavy, NULL);
+			if (prim.pipe_shade_vehicle_banshee) prim.vkDestroyPipeline(prim.device, prim.pipe_shade_vehicle_banshee, NULL);
+			if (prim.pipe_shade_vehicle_shade) prim.vkDestroyPipeline(prim.device, prim.pipe_shade_vehicle_shade, NULL);
 			if (prim.pipe_cull) prim.vkDestroyPipeline(prim.device, prim.pipe_cull, NULL);
 			if (prim.pipe_depth) prim.vkDestroyPipeline(prim.device, prim.pipe_depth, NULL);
 			if (prim.pipe_visbuf_opaque_bsp) prim.vkDestroyPipeline(prim.device, prim.pipe_visbuf_opaque_bsp, NULL);
@@ -1454,8 +1596,8 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 		prim.pipe_shade_fast = prim_make_compute("lt2_pt_primary_shade_fast.comp");
 	if (!prim.pipe_shade_arch)
 		prim.pipe_shade_arch = prim_make_compute("lt2_pt_primary_shade_arch.comp");
-	if (!prim.pipe_shade_terrain)
-		prim.pipe_shade_terrain = prim_make_compute("lt2_pt_primary_shade_terrain.comp");
+	if (!prim_ensure_terrain_pipeline())
+		return 0;
 	if (!prim.pipe_shade_vehicles_unsc)
 		prim.pipe_shade_vehicles_unsc = prim_make_compute("lt2_pt_primary_shade_vehicles_unsc.comp");
 	if (!prim.pipe_shade_vehicles_cov_light)
@@ -1466,10 +1608,29 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 		prim.pipe_shade_props_cov = prim_make_compute("lt2_pt_primary_shade_props_cov.comp");
 	if (!prim.pipe_shade_actors)
 		prim.pipe_shade_actors = prim_make_compute("lt2_pt_primary_shade_actors.comp");
+	if (!prim.pipe_shade_rock_flora)
+		prim.pipe_shade_rock_flora = prim_make_compute("lt2_pt_primary_shade_rock_flora.comp");
+	if (!prim.pipe_shade_fp_weapons)
+		prim.pipe_shade_fp_weapons = prim_make_compute("lt2_pt_primary_shade_fp_weapons.comp");
+	if (!prim.pipe_shade_actor_human)
+		prim.pipe_shade_actor_human = prim_make_compute("lt2_pt_primary_shade_actor_human.comp");
+	if (!prim.pipe_shade_actor_jackal)
+		prim.pipe_shade_actor_jackal = prim_make_compute("lt2_pt_primary_shade_actor_jackal.comp");
+	if (!prim.pipe_shade_actor_chief)
+		prim.pipe_shade_actor_chief = prim_make_compute("lt2_pt_primary_shade_actor_chief.comp");
+	if (!prim.pipe_shade_vehicles_unsc_heavy)
+		prim.pipe_shade_vehicles_unsc_heavy = prim_make_compute("lt2_pt_primary_shade_vehicles_unsc_heavy.comp");
+	if (!prim.pipe_shade_vehicle_banshee)
+		prim.pipe_shade_vehicle_banshee = prim_make_compute("lt2_pt_primary_shade_vehicle_banshee.comp");
+	if (!prim.pipe_shade_vehicle_shade)
+		prim.pipe_shade_vehicle_shade = prim_make_compute("lt2_pt_primary_shade_vehicle_shade.comp");
 	if (!prim.pipe_classify || !prim.pipe_shade_fast || !prim.pipe_shade_arch || !prim.pipe_shade_terrain ||
 		!prim.pipe_shade_vehicles_unsc || !prim.pipe_shade_vehicles_cov_light ||
 		!prim.pipe_shade_vehicles_cov_heavy || !prim.pipe_shade_props_cov ||
-		!prim.pipe_shade_actors)
+		!prim.pipe_shade_actors || !prim.pipe_shade_rock_flora || !prim.pipe_shade_fp_weapons ||
+		!prim.pipe_shade_actor_human || !prim.pipe_shade_actor_jackal || !prim.pipe_shade_actor_chief ||
+		!prim.pipe_shade_vehicles_unsc_heavy || !prim.pipe_shade_vehicle_banshee ||
+		!prim.pipe_shade_vehicle_shade)
 		return 0;
 
 	if (mode == 1)
@@ -1537,7 +1698,7 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	if (prim.logged_mode != log_tag)
 	{
 		prim.logged_mode = log_tag;
-		host_logf(HOST_LOG_INFO, "vulkan: lt2 primary: %s [PT-native]%s [Classify/8-Bucket] active (%ux%u, %u instances)",
+		host_logf(HOST_LOG_INFO, "vulkan: lt2 primary: %s [PT-native]%s [Classify/16-Bucket] active (%ux%u, %u instances)",
 			mode == 2 ? "GPU-driven VisBuf (HALO_PT_VISBUF=1)" : "Primary-Ray PT (HALO_PT_PRIMARY_RAYS=1)",
 			fp_active ? " [FP-VisBuf]" : "",
 			rect_w, rect_h, built_count);

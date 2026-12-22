@@ -14,12 +14,15 @@
 #define HIT_TEXTURES 1024u
 #define MATERIAL_NO_HITS
 #define MATERIAL_PT ((primary_u.counts.z & 1u) != 0u)
-#define SCENERY_DISPATCH_ONLY_VEHICLES_COV_LIGHT
+#define SCENERY_DISPATCH_ONLY_VEHICLE_GHOST
+#define PBR_EVAL_MODEL_ONLY
+#define PBR_EVAL_NO_CLUTTER
 #define PBR_EVAL_NO_TERRAIN
 #define PBR_EVAL_NO_ARCH
 #define PBR_EVAL_NO_RELIEF
+#define PBR_EVAL_NO_CHIEF
 #define SHADE_BUCKET_INDEX 2u
-#define SHADE_BUCKET_COUNT 8u
+#define SHADE_BUCKET_COUNT 16u
 
 layout(local_size_x = 8, local_size_y = 8) in;
 

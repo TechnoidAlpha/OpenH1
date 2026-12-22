@@ -322,13 +322,17 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
     uint corners = corners_base + prim_id * 3u;
     uint mat_word = table.words[materials_base + (prim_id >> 1u)];
     uint material = (mat_word >> ((prim_id & 1u) << 4u)) & 0xFFFFu;
+#ifdef PT_SURFACE_BSP_ONLY
+    const bool is_bsp = true;
+    const uint skinned = 0u;
+#else
     uint pbr_hdr = pbr_mat_header(material);
     uint pbr_domain = (pbr_hdr >> PBR_HDR_DOMAIN_SHIFT) & PBR_HDR_DOMAIN_MASK;
     uint structure_mesh = primary_u.counts.w;
     bool is_bsp = !is_fp && ((structure_mesh != 0u) ? (mesh == structure_mesh)
         : (kind == 0u && pbr_domain == PBR_DOMAIN_SENV));
-
     uint skinned = table.words[inst_at + SCENE_INSTANCE_SKINNED];
+#endif
     mat4x3 to_world = primary_load_xform(inst_at + SCENE_INSTANCE_TRANSFORM);
 
     // Pass 1 (before ray-triangle intersection): load ONLY vertex indices, UVs, and world positions.
@@ -347,6 +351,12 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
         uv[c] = vec2(uintBitsToFloat(table.words[attr_at + 0u]), uintBitsToFloat(table.words[attr_at + 1u]));
 
         vec3 lpos;
+#ifdef PT_SURFACE_BSP_ONLY
+        {
+            uint p_at = positions + idx * 3u;
+            lpos = uintBitsToFloat(uvec3(table.words[p_at + 0u], table.words[p_at + 1u], table.words[p_at + 2u]));
+        }
+#else
         if (skinned != 0u)
         {
             uint sk = (skinned - 1u) + idx * PRIMARY_SKINNED_WORDS;
@@ -357,13 +367,19 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
             uint p_at = positions + idx * 3u;
             lpos = uintBitsToFloat(uvec3(table.words[p_at + 0u], table.words[p_at + 1u], table.words[p_at + 2u]));
         }
+#endif
         world_pos[c] = to_world * vec4(lpos, 1.0);
     }
 
     // Exact ray-triangle intersection + analytical Igehy/Schied ray differentials for +X and +Y pixels
+#ifdef PT_SURFACE_BSP_ONLY
+    const bool use_fp_cam = false;
+    vec3 eye = primary_u.camera[0].xyz;
+#else
     bool use_fp_cam = is_fp && (((primary_u.counts.z & 16u) != 0u) || (primary_u.fp_depth_range.z > 0.5)) &&
         (dot(primary_u.fp_camera[1].xyz, primary_u.fp_camera[1].xyz) > 1.0e-6);
     vec3 eye = use_fp_cam ? primary_u.fp_camera[0].xyz : primary_u.camera[0].xyz;
+#endif
     vec3 ray_dir = primary_pixel_ray(vec2(pixel) + 0.5, use_fp_cam);
     vec3 ray_dx = primary_pixel_ray(vec2(pixel) + vec2(1.5, 0.5), use_fp_cam);
     vec3 ray_dy = primary_pixel_ray(vec2(pixel) + vec2(0.5, 1.5), use_fp_cam);
@@ -500,6 +516,10 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
 #endif
 
         vec3 ln, lt;
+#ifdef PT_SURFACE_BSP_ONLY
+        ln = primary_unfold(unpackSnorm2x16(table.words[attr_at + 2u]));
+        lt = primary_unfold(unpackSnorm2x16(table.words[attr_at + 3u]));
+#else
         if (skinned != 0u)
         {
             uint sk = (skinned - 1u) + idx * PRIMARY_SKINNED_WORDS;
@@ -514,6 +534,7 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
             ln = primary_unfold(unpackSnorm2x16(table.words[attr_at + 2u]));
             lt = primary_unfold(unpackSnorm2x16(table.words[attr_at + 3u]));
         }
+#endif
         vec3 n_c = dot(ln, ln) > 1.0e-12 ? normalize(ln) : vec3(0.0, 0.0, 1.0);
         ln_sum += w[c] * n_c;
         ldx_sum += dw_dx[c] * n_c;
@@ -587,6 +608,11 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
 
     bool pt_playable = (primary_u.counts.z & 4u) != 0u;
     bool pt_rough_spec_fold = (primary_u.counts.z & 8u) != 0u;
+#ifdef PT_SURFACE_BSP_ONLY
+    const uint out_owner = 0u;
+    const bool fp_hit = false;
+    const uint motion_w = 0u;
+#else
     uint out_owner = is_bsp ? 0u : table.words[prev_at + SCENE_INSTANCE_PREV_OWNER];
     bool fp_hit = is_fp || ((out_owner & 0xFFFFu) == 65535u);
     if (fp_hit && (out_owner & 0xFFFFu) != 65535u)
@@ -656,6 +682,7 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
             motion_w = primary_motion_word(p_curr, p_prev, use_fp_cam, prev_inst_valid);
         }
     }
+#endif // !PT_SURFACE_BSP_ONLY
     uint index = material + 1u;
 
     vec3 to_eye = eye - p_curr;
@@ -701,13 +728,15 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
     ctx.osnm_dux = osnm_dux_sum;
     ctx.osnm_duy = osnm_duy_sum;
 #endif
+#if !defined(PT_SURFACE_BSP_ONLY) && !defined(PBR_EVAL_NO_CLUTTER)
     if (pbr_domain == PBR_DOMAIN_CLUTTER)
     {
         ctx.instance_tint = table.words[inst_at + SCENE_INSTANCE_CLUSTER];
         if (st.y < 0.0)
             ctx.vertex_albedo = hit_vertex_albedo(attributes, v_idx[0], v_idx[1], v_idx[2], w);
     }
-#ifdef SCENERY_DISPATCH_GLSL
+#endif
+#ifdef SCENERY_DISPATCH_HAS_TERRAIN
     uint inst_flags = table.words[inst_at + SCENE_INSTANCE_FLAGS];
     if ((inst_flags & SCENE_INSTANCE_ROCK_BIT) != 0u &&
         primary_u.scene_at.x > (10u * 2048u) && primary_u.scene_at.y < 10u)
@@ -728,6 +757,7 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
         }
     }
 #endif
+#ifndef PT_SURFACE_BSP_ONLY
     if (pbr_domain == PBR_DOMAIN_SOSO || pbr_domain == PBR_DOMAIN_SENV_ON_MODEL)
     {
         vec3 si, cc;
@@ -735,6 +765,7 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
         ctx.inst_si = si;
         ctx.inst_cc = cc;
     }
+#endif
 
     PbrSurface surf = pt_eval_canonical_pbr(ctx);
 

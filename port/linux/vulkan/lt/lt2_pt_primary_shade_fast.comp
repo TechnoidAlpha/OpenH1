@@ -21,8 +21,9 @@
 #define MATERIAL_PT ((primary_u.counts.z & 1u) != 0u)
 #define PBR_EVAL_FAST_TIER
 #define PBR_EVAL_NO_ARCH
+#define PBR_EVAL_NO_CHIEF
 #define SHADE_BUCKET_INDEX 6u
-#define SHADE_BUCKET_COUNT 8u
+#define SHADE_BUCKET_COUNT 16u
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -115,6 +116,7 @@ void main()
     ivec2 pixel = ivec2(wg * 8u + gl_LocalInvocationID.xy) + primary_u.rectangle.xy;
 
     uvec2 vis = texelFetch(in_visbuf, pixel, 0).xy;
+    bool is_fp = (vis.x & 0x80000000u) != 0u;
     uint built_id = (vis.x & 0x7FFFFFFFu) - 1u;
-    pt_eval_surface(pixel, built_id, vis.y, false);
+    pt_eval_surface(pixel, built_id, vis.y, is_fp);
 }

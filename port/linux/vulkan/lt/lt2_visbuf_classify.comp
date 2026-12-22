@@ -4,15 +4,23 @@
 //
 // Excludes all PBR / shading / texture code (~16 VGPRs, max GPU occupancy):
 //   - Discards pure-sky tiles with zero SSBO reads, zero LDS traffic, and zero atomics.
-//   - Classifies every non-sky pixel into 1 of 8 disjoint shade buckets:
-//       0 = terrain / cliff / rock / flora
-//       1 = vehicles_unsc (warthog / pelican / scorpion / bumblebee)
-//       2 = vehicles_cov_light (ghost / banshee)
-//       3 = vehicles_cov_heavy (wraith / shade / spirit)
-//       4 = props_cov (covenant scenery / pickups)
-//       5 = actors / FP weapon / relief / rubber-metal / catch-all
-//       6 = fast (plain BSP / plain models)
-//       7 = arch (BSP architecture: Forerunner / Covenant / UNSC / Flood)
+//   - Classifies every non-sky pixel into 1 of 16 disjoint shade buckets:
+//       0  = terrain (pure BSP terrain / cliff, specialized per active map biome)
+//       1  = vehicles_unsc (warthog)
+//       2  = vehicles_cov_light (ghost)
+//       3  = vehicles_cov_heavy (wraith / spirit)
+//       4  = props_cov (covenant scenery / pickups)
+//       5  = relief / rubber-metal models & FP weapons (fam == 0)
+//       6  = fast (plain BSP / plain models / plain FP weapons / clutter)
+//       7  = arch (BSP & model architecture: Forerunner / Covenant / UNSC / Flood)
+//       8  = rock_flora (rock / flora bark / flora leaf)
+//       9  = fp_weapons (shotgun / pistol[is_fp] / glove[is_fp] / frag / launcher / sniper)
+//       10 = actor_human (marines / crew / pilots)
+//       11 = actor_jackal (jackals & carried shields)
+//       12 = actor_chief (Master Chief / MP Spartans R15)
+//       13 = vehicles_unsc_heavy (pelican / scorpion / bumblebee)
+//       14 = vehicle_banshee (banshee)
+//       15 = vehicle_shade (shade turret)
 //   - Packs (packed_wg, mask_lo, mask_hi) per active bucket via subgroup ballot/or so:
 //       1. Wave64 GPUs (AMD RDNA) use ZERO shared memory and ZERO workgroup barriers.
 //       2. All 8 shade buckets overlap concurrently on the GPU (no fast->heavy barrier!).
@@ -38,6 +46,8 @@
 
 #define CLASSIFY_HIT_MESHES 4096u
 #define CLASSIFY_PBR_MATERIALS_MAX 4096u
+#define CLASSIFY_PBR_HDR_DOMAIN_MASK 0x7u
+#define CLASSIFY_PBR_DOMAIN_SENV 1u
 #define CLASSIFY_PBR_HDR_ASTRA_FAM_SHIFT 8u
 #define CLASSIFY_PBR_HDR_ASTRA_FAM_MASK 0xFFu
 #define CLASSIFY_PBR_MAT_HAS_RELIEF (1u << 25u)
@@ -45,8 +55,8 @@
 
 #define CLASSIFY_BUCKET_FAST 6u
 #define CLASSIFY_BUCKET_ARCH 7u
-#define CLASSIFY_BUCKET_NONE 8u
-#define CLASSIFY_BUCKET_COUNT 8u
+#define CLASSIFY_BUCKET_COUNT PRIM_SHADE_BUCKET_COUNT
+#define CLASSIFY_BUCKET_NONE CLASSIFY_BUCKET_COUNT
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -131,13 +141,13 @@ uvec2 classify_swizzle_wg(uvec2 wg, uvec2 num_wg)
 
 uint classify_pixel_bucket(uint built_id, uint prim_id, bool is_fp)
 {
-    if (is_fp)
-        return SCENERY_SHADE_BUCKET_ACTORS_FP;
     if (built_id >= SCENE_INSTANCES_MOST)
         return CLASSIFY_BUCKET_FAST;
     uint scene_inst_base = primary_u.scene_at.x + SCENE_INSTANCE_OFFSET + primary_u.scene_at.y * SCENE_INSTANCE_COPY;
     uint prev_at = scene_inst_base + SCENE_INSTANCE_PREV_LOCAL_OFFSET + built_id * SCENE_INSTANCE_PREV_WORDS;
-    uint mesh = table.words[prev_at + SCENE_INSTANCE_PREV_MESH_KIND] & 0xFFFFu;
+    uint mesh_kind = table.words[prev_at + SCENE_INSTANCE_PREV_MESH_KIND];
+    uint mesh = mesh_kind & 0xFFFFu;
+    uint kind = mesh_kind >> 16u;
     if (mesh == 0u || mesh >= CLASSIFY_HIT_MESHES)
         return CLASSIFY_BUCKET_FAST;
     uint record = mesh << 2u;
@@ -153,9 +163,27 @@ uint classify_pixel_bucket(uint built_id, uint prim_id, bool is_fp)
     uint mat_base = mat_id << 5u;
     uint hdr = pbr_mat_buf.words[mat_base + 0u];
     uint flags = pbr_mat_buf.words[mat_base + 1u];
+    uint domain = hdr & CLASSIFY_PBR_HDR_DOMAIN_MASK;
     uint fam = (hdr >> CLASSIFY_PBR_HDR_ASTRA_FAM_SHIFT) & CLASSIFY_PBR_HDR_ASTRA_FAM_MASK;
+
+    // Guarantee zero PBR_DOMAIN_SENV pixels ever enter PBR_EVAL_MODEL_ONLY specialist buckets,
+    // and guarantee bucket 0 (terrain.comp, PT_SURFACE_BSP_ONLY) receives strictly BSP terrain/cliff.
+    if (domain == CLASSIFY_PBR_DOMAIN_SENV)
+    {
+        if (fam == PT_MAT_SCENERY_FAMILY_ARCH)
+            return CLASSIFY_BUCKET_ARCH;
+        uint structure_mesh = primary_u.counts.w;
+        bool is_bsp = !is_fp && ((structure_mesh != 0u) ? (mesh == structure_mesh) : (kind == 0u));
+        if (is_bsp && (fam == PT_MAT_SCENERY_FAMILY_TERRAIN || fam == PT_MAT_SCENERY_FAMILY_CLIFF))
+            return SCENERY_SHADE_BUCKET_TERRAIN;
+        return CLASSIFY_BUCKET_FAST;
+    }
+
+    if (fam == PT_MAT_SCENERY_FAMILY_TERRAIN || fam == PT_MAT_SCENERY_FAMILY_CLIFF)
+        return CLASSIFY_BUCKET_FAST;
+
     bool has_relief_or_rm = (flags & (CLASSIFY_PBR_MAT_HAS_RELIEF | CLASSIFY_PBR_MAT_RUBBER_METAL)) != 0u;
-    uint b = scenery_primary_shade_bucket(fam, has_relief_or_rm, false);
+    uint b = scenery_primary_shade_bucket(fam, has_relief_or_rm, is_fp);
     return (b == SCENERY_SHADE_BUCKET_FAST) ? CLASSIFY_BUCKET_FAST : b;
 }
 

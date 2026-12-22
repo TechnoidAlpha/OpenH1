@@ -1,11 +1,11 @@
 // LT2_PT_PRIMARY_SHADE_ACTORS.COMP
 //
-// Wave 17B: Per-Family Indirect Material-Bucket Primary Compute Shade (Bucket 5: Actors/FP/Relief).
+// Wave 17B+: Lean Relief / Rubber-Metal Primary Compute Shade (Bucket 5: Relief/Rubber-Metal).
 //
 // Dispatched via vkCmdDispatchIndirect (shade_indirect.buckets[5].cmd) strictly over 8x8 tiles
 // queued by lt2_visbuf_classify.comp with a precomputed 64-bit pixel mask.
-// Compiles ONLY fp_weapon_finish.glsl, fp_launcher_finish.glsl, actor_jackal.glsl, actor_human.glsl,
-// and material_relief.glsl.
+// Compiles ONLY material_relief.glsl on PBR_DOMAIN_SOSO / PBR_DOMAIN_SENV_ON_MODEL (zero
+// fp_weapon_finish, zero actor_human/jackal/chief, zero PBR_DOMAIN_SENV, zero terrain/arch).
 
 #version 460
 #extension GL_EXT_nonuniform_qualifier : require
@@ -15,11 +15,14 @@
 #define HIT_TEXTURES 1024u
 #define MATERIAL_NO_HITS
 #define MATERIAL_PT ((primary_u.counts.z & 1u) != 0u)
-#define SCENERY_DISPATCH_ONLY_ACTORS_FP
+#define PBR_EVAL_MODEL_ONLY
+#define PBR_EVAL_NO_CLUTTER
+#define PBR_EVAL_NO_SCENERY
 #define PBR_EVAL_NO_TERRAIN
 #define PBR_EVAL_NO_ARCH
+#define PBR_EVAL_NO_CHIEF
 #define SHADE_BUCKET_INDEX 5u
-#define SHADE_BUCKET_COUNT 8u
+#define SHADE_BUCKET_COUNT 16u
 
 layout(local_size_x = 8, local_size_y = 8) in;
 

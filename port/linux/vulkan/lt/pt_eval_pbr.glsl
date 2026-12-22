@@ -14,11 +14,13 @@
 // Optional compile-time specialization defines (before #include "pt_eval_pbr.glsl"):
 //   PBR_EVAL_HEADER_ONLY   : ABI constants + hot/cold unpackers only (e.g. lt2_pt_wf_trace.comp)
 //   PBR_EVAL_BSP_ONLY      : clutter + senv + terrain/cliff only (no scenery_dispatch / relief)
-//   PBR_EVAL_MODEL_ONLY    : clutter + soso/senv_on_model + scenery_dispatch (no terrain_pbr)
+//   PBR_EVAL_MODEL_ONLY    : clutter + soso/senv_on_model + scenery_dispatch (no senv / terrain_pbr)
+//   PBR_EVAL_NO_CLUTTER    : omit PBR_DOMAIN_CLUTTER (primary specialists where clutter is routed to fast)
 //   PBR_EVAL_NO_TERRAIN    : omit terrain_pbr.glsl
 //   PBR_EVAL_NO_ARCH       : omit arch_pbr.glsl
 //   PBR_EVAL_NO_SCENERY    : omit scenery_dispatch.glsl
 //   PBR_EVAL_NO_RELIEF     : omit material_relief.glsl (secondary model shaders)
+//   PBR_EVAL_NO_CHIEF      : omit MP Chief paint remap helpers (non-Chief specialists)
 //   PBR_EVAL_FAST_TIER     : slim fast-tier compute variant (skips scenery_dispatch, terrain/cliff, relief, fp_weapon)
 //   SCENERY_DISPATCH_FRAGMENT : fragment shader mode (enables dFdxFine Toksvig & stage0 taps)
 
@@ -863,6 +865,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
     surf.foliage = ((hot.flags & PBR_MAT_FOLIAGE) != 0u) || (hot.surf == PBR_SURF_FOLIAGE_THIN);
 
     // ===== 1. PBR_DOMAIN_CLUTTER (zero texture fetches, zero Cold CL1 load, zero hardcoded 4080..4083) =====
+#ifndef PBR_EVAL_NO_CLUTTER
     if (hot.domain == PBR_DOMAIN_CLUTTER)
     {
         // A scanned stone (xgpu_vulkan_terrain.c's clutter_emit_scan_stone): its own albedo and
@@ -900,10 +903,12 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
         surf.disable_toksvig = true;
         return surf;
     }
+#endif // !PBR_EVAL_NO_CLUTTER
 
     bool secondary_diffuse = !ctx.is_primary && !ctx.is_specular_path;
 
     // ===== 2. PBR_DOMAIN_SENV (BSP & environment surfaces) =====
+#ifndef PBR_EVAL_MODEL_ONLY
     if (hot.domain == PBR_DOMAIN_SENV)
     {
         uint type = hot.subtype;
@@ -1052,8 +1057,8 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
         }
 
 #ifdef TERRAIN_PBR_GLSL
-        bool is_terrain_pbr = (hot.astra_fam == PT_MAT_SCENERY_FAMILY_TERRAIN) && (ctx.geo_n.z > 0.45);
-        bool is_cliff_pbr = (hot.astra_fam == PT_MAT_SCENERY_FAMILY_CLIFF);
+        bool is_terrain_pbr = TERR_SPEC_ANY_TERRAIN && (hot.astra_fam == PT_MAT_SCENERY_FAMILY_TERRAIN) && (ctx.geo_n.z > 0.45);
+        bool is_cliff_pbr = TERR_SPEC_ANY_CLIFF && (hot.astra_fam == PT_MAT_SCENERY_FAMILY_CLIFF);
         if (is_terrain_pbr)
         {
             int terr_biome = int(hot.astra_prof);
@@ -1316,6 +1321,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             : 0.0;
         return surf;
     }
+#endif // !PBR_EVAL_MODEL_ONLY
 
     // ===== 3. PBR_DOMAIN_SOSO & PBR_DOMAIN_SENV_ON_MODEL =====
 #ifndef PBR_EVAL_BSP_ONLY
@@ -1332,8 +1338,12 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
         bool has_orm           = (hot.flags & PBR_MAT_HAS_ORM_MAP) != 0u;
         bool orm_is_synth      = has_orm && ((hot.flags & PBR_MAT_ORM_IS_SYNTH) != 0u);
         bool rubber_metal      = (hot.flags & PBR_MAT_RUBBER_METAL) != 0u;
+#ifdef PBR_EVAL_NO_CHIEF
+        const bool is_chief_mp_armor = false;
+#else
         bool is_chief_mp_armor = (hot.astra_fam == PT_MAT_SCENERY_FAMILY_CHIEF &&
             hot.astra_prof == PT_CHIEF_PROF_ARMOR_MP);
+#endif
 
         PbrMatCold cold = pbr_mat_load_cold(ctx.mat_id);
 
@@ -1688,11 +1698,13 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             ScenerySurfaceOut sc_out;
             if (scenery_dispatch_model(sc_in, sc_out))
             {
+#ifndef PBR_EVAL_NO_CHIEF
                 if (is_chief_mp_armor)
                 {
                     pbr_apply_chief_mp_paint_primary(uv0, sc_in.bind_pos, sc_in.has_bind_pos,
                         orm_is_synth, norm_a, ctx.inst_cc, sc_out.diffuse, sc_out.f0, sc_out.emission);
                 }
+#endif
                 vec3 sc_n = ctx.is_primary ? sc_out.normal
                     : (dot(sc_out.normal, ctx.view_dir) <= 0.0 ? ctx.flat_n : sc_out.normal);
                 surf.diffuse = max(sc_out.diffuse, vec3(0.0));
@@ -1708,8 +1720,12 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
                 // Master Chief R15 with Track 4 synth bake already folds baked Toksvig mip roughness
                 // inside actor_chief.glsl; avoid double-Toksvig that pushes undersuit valleys past
                 // the 0.55 rough_spec_fold cliff.
+#ifdef PBR_EVAL_NO_CHIEF
+                bool sc_disable_toksvig = sc_out.disable_toksvig;
+#else
                 bool sc_disable_toksvig = sc_out.disable_toksvig ||
                     (hot.astra_fam == PT_MAT_SCENERY_FAMILY_CHIEF && orm_is_synth);
+#endif
                 surf.disable_toksvig = sc_disable_toksvig;
                 float sc_toksvig = 0.0;
                 if (!sc_disable_toksvig && ctx.is_primary && ctx.has_derivs)

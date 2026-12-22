@@ -1,11 +1,12 @@
 // LT2_PT_PRIMARY_SHADE_TERRAIN.COMP
 //
-// Wave 17B: Per-Family Indirect Material-Bucket Primary Compute Shade (Bucket 0: Terrain/Flora/Rock).
+// Wave 17B+: Pure-BSP Indirect Material-Bucket Primary Compute Shade (Bucket 0: Terrain/Cliff).
 //
 // Dispatched via vkCmdDispatchIndirect (shade_indirect.buckets[0].cmd) strictly over 8x8 tiles
-// queued by lt2_visbuf_classify.comp with a precomputed 64-bit pixel mask (zero duplicate
-// HitTable/PbrMaterials bucket classification, zero visbuf reads on non-member lanes).
-// Compiles ONLY terrain_pbr.glsl, scenery_rock.glsl, and scenery_flora.glsl.
+// queued by lt2_visbuf_classify.comp with a precomputed 64-bit pixel mask.
+// Compiles ONLY BSP terrain_pbr.glsl (specialized per active map biome via SPEC_BIOME_MASK),
+// excluding PBR_DOMAIN_SOSO, PBR_DOMAIN_CLUTTER, scenery_rock/flora, relief, arch, Chief MP
+// paint, skinned vertex loads, Pass-3 local/bind positions, and model motion vectors.
 
 #version 460
 #extension GL_EXT_nonuniform_qualifier : require
@@ -15,11 +16,16 @@
 #define HIT_TEXTURES 1024u
 #define MATERIAL_NO_HITS
 #define MATERIAL_PT ((primary_u.counts.z & 1u) != 0u)
-#define SCENERY_DISPATCH_ONLY_TERRAIN
-#define PBR_EVAL_NO_ARCH
+#define PBR_EVAL_BSP_ONLY
+#define PBR_EVAL_NO_SCENERY
 #define PBR_EVAL_NO_RELIEF
+#define PBR_EVAL_NO_ARCH
+#define PBR_EVAL_NO_CHIEF
+#define PBR_EVAL_NO_CLUTTER
+#define PT_SURFACE_BSP_ONLY
+#define PT_TERRAIN_HAS_SPEC_BIOME
 #define SHADE_BUCKET_INDEX 0u
-#define SHADE_BUCKET_COUNT 8u
+#define SHADE_BUCKET_COUNT 16u
 
 layout(local_size_x = 8, local_size_y = 8) in;
 

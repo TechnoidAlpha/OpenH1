@@ -48,6 +48,23 @@
 #define PT_MAT_SCENERY_FAMILY_CLIFF   7u
 #endif
 
+// Optional per-map specialization bitmask (bits 0..6 = terrain archetypes 0..6,
+// bits 8..14 = cliff profiles 0..6). Enabled strictly when PT_TERRAIN_HAS_SPEC_BIOME
+// is defined (lt2_pt_primary_shade_terrain.comp) so fragment/secondary callers never
+// incur a constant_id = 0 collision.
+#ifdef PT_TERRAIN_HAS_SPEC_BIOME
+layout(constant_id = 0) const uint SPEC_BIOME_MASK = 0x7F7Fu;
+#define TERR_SPEC_TERRAIN(b)  ((SPEC_BIOME_MASK & (1u << uint(b))) != 0u)
+#define TERR_SPEC_CLIFF(p)    ((SPEC_BIOME_MASK & (1u << (8u + uint(p)))) != 0u)
+#define TERR_SPEC_ANY_TERRAIN ((SPEC_BIOME_MASK & 0x7Fu) != 0u)
+#define TERR_SPEC_ANY_CLIFF   ((SPEC_BIOME_MASK & 0x7F00u) != 0u)
+#else
+#define TERR_SPEC_TERRAIN(b)  true
+#define TERR_SPEC_CLIFF(p)    true
+#define TERR_SPEC_ANY_TERRAIN true
+#define TERR_SPEC_ANY_CLIFF   true
+#endif
+
 #define TERR_LUT_MAT_ID 4095u
 #define TERR_LUT_MAGIC  0x54455200u
 #define TERR_LUT_FLAG_HAS_SUN     1u
@@ -1218,7 +1235,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         vec3 f0 = vec3(0.022);
         vec3 f90 = vec3(0.42);
 
-        if (biome == 0)
+        if (TERR_SPEC_TERRAIN(0) && biome == 0)
         {
             float max_rb = max(albedo.r, albedo.b);
             float green_ex = albedo.g - max_rb;
@@ -1239,7 +1256,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
             f0 = vec3(mix(0.018, mix(0.024, 0.042, shore_wet), sand_w));
             f90 = vec3(mix(0.24, mix(0.50, 0.88, shore_wet), sand_w));
         }
-        else if (biome == 1)
+        else if (TERR_SPEC_TERRAIN(1) && biome == 1)
         {
             float max_rb = max(albedo.r, albedo.b);
             float g_ratio = albedo.g / max(albedo.r, 0.008);
@@ -1255,7 +1272,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
             f0 = vec3(mix(0.018, 0.018, grass_w));
             f90 = vec3(mix(0.28, 0.24, grass_w));
         }
-        else if (biome == 2)
+        else if (TERR_SPEC_TERRAIN(2) && biome == 2)
         {
             float max_rb = max(albedo.r, albedo.b);
             float green_ex = albedo.g - max_rb;
@@ -1268,7 +1285,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
             f0 = vec3(mix(0.024, 0.020, moss_w));
             f90 = vec3(mix(0.40, 0.24, moss_w));
         }
-        else if (biome == 3)
+        else if (TERR_SPEC_TERRAIN(3) && biome == 3)
         {
             float snow_luma = dot(albedo, TERR_LUM);
             float luma_snow = smoothstep(0.18, 0.42, snow_luma);
@@ -1279,14 +1296,14 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
             f0 = vec3(mix(0.036, 0.042, snow_w));
             f90 = vec3(mix(0.58, 0.78, snow_w));
         }
-        else if (biome == 5)
+        else if (TERR_SPEC_TERRAIN(5) && biome == 5)
         {
             col *= vec3(0.76, 0.90, 1.02);
             r = 0.18;
             f0 = vec3(0.024);
             f90 = vec3(0.90);
         }
-        else if (biome == 6)
+        else if (TERR_SPEC_TERRAIN(6) && biome == 6)
         {
             float puddle = smoothstep(0.52, 0.72, -macro.x - 0.35 * macro.y) * smoothstep(0.82, 0.95, fn.z);
             col *= mix(vec3(0.86, 0.87, 0.84), vec3(0.46, 0.49, 0.44), puddle);
@@ -1294,7 +1311,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
             f0 = vec3(mix(0.032, 0.020, puddle));
             f90 = vec3(mix(0.62, 0.90, puddle));
         }
-        else
+        else if (TERR_SPEC_TERRAIN(4))
         {
             r = 0.82;
             f0 = vec3(0.034);
@@ -1337,7 +1354,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
     vec3 res_f90 = vec3(0.42);
     float max_slope = 0.56;
 
-    if (biome == 0)
+    if (TERR_SPEC_TERRAIN(0) && biome == 0)
     {
         // =========================================================================
         // ARCHETYPE 0 — BEACH_SAND (b30 Silent Cartographer, deathisland, CE beaches)
@@ -1723,7 +1740,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         if (wave_puddle > 0.01)
             bn = normalize(mix(bn, vec3(0.0, 0.0, 1.0), wave_puddle * 0.88));
     }
-    else if (biome == 1)
+    else if (TERR_SPEC_TERRAIN(1) && biome == 1)
     {
         // =========================================================================
         // ARCHETYPE 1 — DESERT_HARDPAN (Blood Gulch, a50, d40, CE desert/canyon)
@@ -1935,7 +1952,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         res_f0 = mix(grass_f0, dirt_f0, blend_d);
         res_f90 = mix(grass_f90, dirt_f90, blend_d);
     }
-    else if (biome == 2)
+    else if (TERR_SPEC_TERRAIN(2) && biome == 2)
     {
         // =========================================================================
         // ARCHETYPE 2 — FOREST_LOAM (a30, beavercreek, timberland, infinity, c10 moss)
@@ -2046,7 +2063,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         res_f0 = mix(soil_f0, moss_f0, blend_m);
         res_f90 = mix(soil_f90, moss_f90, blend_m);
     }
-    else if (biome == 3)
+    else if (TERR_SPEC_TERRAIN(3) && biome == 3)
     {
         // =========================================================================
         // ARCHETYPE 3 — SNOW_DRIFT (b40/c40 cmap, sidewinder/icefields/gephyrophobia)
@@ -2135,7 +2152,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
             res_f90 = snow_f90;
         }
     }
-    else if (biome == 4)
+    else if (TERR_SPEC_TERRAIN(4) && biome == 4)
     {
         // =========================================================================
         // ARCHETYPE 4 — VOLCANIC_ASH (d20 Keyes, dangercanyon, CE volcanic)
@@ -2223,7 +2240,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         res_f0 = vec3(mix(mix(0.048, 0.066, obsidian) * mix(0.60, 1.0, volc_sun_vis), 0.016, ash));
         res_f90 = vec3(mix(mix(0.72, 0.86, obsidian), 0.22, ash));
     }
-    else if (biome == 5)
+    else if (TERR_SPEC_TERRAIN(5) && biome == 5)
     {
         // =========================================================================
         // ARCHETYPE 5 — GLACIAL_ICE (sidewinder ice, b40_cliff_ice, icefields ice)
@@ -2233,7 +2250,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
         terr_eval_glacial_ice(p_m, v, sun_dir, px_m, dist_m, albedo, macro,
             res_col, res_slope, res_rough, res_f0, res_f90);
     }
-    else
+    else if (TERR_SPEC_TERRAIN(6))
     {
         // =========================================================================
         // ARCHETYPE 6 — SWAMP_MUD (c10 swamp_a/b/underwater, a30 riverbed, CE mud)
@@ -2344,7 +2361,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
 
     // Wave 57A: Physical capillary wet shoreline band (0..0.45 m above live map water_z) on
     // marsh/swamp/woodland banks (c10_swamp, a30 riverbed): pow(albedo, 1.35) * 0.52 + roughness 0.10..0.22
-    if (has_water_z && (biome == 2 || biome == 6))
+    if (has_water_z && ((TERR_SPEC_TERRAIN(2) && biome == 2) || (TERR_SPEC_TERRAIN(6) && biome == 6)))
     {
         float z_above_m = (p.z - water_z) * TERR_WU_TO_M;
         float z_cap_m = z_above_m + 0.045 * macro.x + 0.022 * macro.y;
@@ -2367,7 +2384,8 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
     // Wave 57A: Cliff-to-floor slope-transition scree & moss apron (0.42 < fn.z < 0.85)
     // Softens sharp 2001 canyon/valley floor-to-cliff creases across bloodgulch, a30, and b30
     // while keeping snow (3) and glacial ice (5) 100% untouched.
-    if (biome == 0 || biome == 1 || biome == 2 || biome == 6)
+    if ((TERR_SPEC_TERRAIN(0) && biome == 0) || (TERR_SPEC_TERRAIN(1) && biome == 1) ||
+        (TERR_SPEC_TERRAIN(2) && biome == 2) || (TERR_SPEC_TERRAIN(6) && biome == 6))
     {
         float bank_band = smoothstep(0.42, 0.56, fn.z) * (1.0 - smoothstep(0.74, 0.85, fn.z));
         if (bank_band > 0.01)
@@ -2388,7 +2406,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                 scree_ao = clamp(ro.r, 0.55, 1.0);
             }
 #endif
-            if (biome == 1)
+            if (TERR_SPEC_TERRAIN(1) && biome == 1)
             {
                 // Desert gravelly sandstone talus scree (Blood Gulch / a50 cliff bases)
                 vec3 scree_col = albedo * vec3(0.84, 0.78, 0.72) * (0.86 + 0.24 * talus_n) * scree_ao * macro.w;
@@ -2396,7 +2414,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                 res_rough = mix(res_rough, 0.88, scree_w * 0.58);
                 res_f0 = mix(res_f0, vec3(0.026), scree_w * 0.50);
             }
-            else if (biome == 2 || biome == 6)
+            else if ((TERR_SPEC_TERRAIN(2) && biome == 2) || (TERR_SPEC_TERRAIN(6) && biome == 6))
             {
                 // Woodland/swamp mossy damp stone on green banks; clean brown talus gravel on sloping dirt roads!
                 float moss_apron_ok = smoothstep(0.98, 1.10, albedo.g / max(max(albedo.r, albedo.b), 0.008));
@@ -2407,7 +2425,7 @@ void terrain_pbr_eval(int quality, int biome, vec3 p, vec3 face_n, vec3 base_n, 
                 res_rough = mix(res_rough, 0.82, scree_w * 0.52);
                 res_f0 = mix(res_f0, vec3(0.024), scree_w * 0.45);
             }
-            else
+            else if (TERR_SPEC_TERRAIN(0))
             {
                 // Coastal sandstone pebble & damp stone bank (b30)
                 vec3 coast_scree = albedo * vec3(0.86, 0.82, 0.76) * (0.88 + 0.22 * talus_n) * scree_ao * macro.w;
@@ -2454,8 +2472,8 @@ void cliff_pbr_eval(int quality, int profile, vec3 p, vec3 face_n, vec3 base_n, 
     float dist_m = dist_wu * TERR_WU_TO_M;
     vec3 v = to_eye * inversesqrt(max(dot(to_eye, to_eye), 1.0e-10));
     vec3 base = clamp(base_diffuse, 0.0, 1.0);
-    bool is_ice = (profile == 5);
-    bool is_snow_ledge = (profile == 6);
+    bool is_ice = TERR_SPEC_CLIFF(5) && (profile == 5);
+    bool is_snow_ledge = TERR_SPEC_CLIFF(6) && (profile == 6);
 
     float rough = is_ice ? 0.24 : (is_snow_ledge ? 0.64 : 0.80);
     vec3 f0 = is_ice ? vec3(0.024) : (is_snow_ledge ? vec3(0.042) : vec3(0.034));
@@ -2484,7 +2502,7 @@ void cliff_pbr_eval(int quality, int profile, vec3 p, vec3 face_n, vec3 base_n, 
 #endif
 
     // Archetype 6: wind-sculpted snowbank & snow-draped cliff ledges (b40_cliff_snow)
-    if (is_snow_ledge)
+    if (TERR_SPEC_CLIFF(6) && is_snow_ledge)
     {
         vec3 s_col, s_f0, s_f90;
         vec2 s_slope2;
@@ -2754,7 +2772,7 @@ void cliff_pbr_eval(int quality, int profile, vec3 p, vec3 face_n, vec3 base_n, 
     float seam_apron = clamp(max(skirt_slope * 0.85, crease_div * smoothstep(0.10, 0.55, bn.z) * 0.90)
                            * (0.65 + 0.35 * macro.z), 0.0, 1.0);
 
-    if (profile == 0)
+    if (TERR_SPEC_CLIFF(0) && profile == 0)
     {
         // COASTAL_SANDSTONE (b30, deathisland cliffs): warm stratified coastal ochre beds + wet waterline base
         vec3 band_lo = vec3(0.76, 0.70, 0.64);
@@ -2772,7 +2790,7 @@ void cliff_pbr_eval(int quality, int profile, vec3 p, vec3 face_n, vec3 base_n, 
         rough = mix(rough, 0.90, max(ledge * 0.50, seam_apron * 0.50 * (1.0 - wet_base)));
         world_slope *= mix(1.0, 0.72, seam_apron);
     }
-    else if (profile == 1)
+    else if (TERR_SPEC_CLIFF(1) && profile == 1)
     {
         // SANDSTONE (bloodgulch, a50): unmistakable physical sedimentary canyon stratification
         // Alternating warm ironstone/terracotta, pale buff sandstone, and readable siltstone ledges!
@@ -2801,7 +2819,7 @@ void cliff_pbr_eval(int quality, int profile, vec3 p, vec3 face_n, vec3 base_n, 
         f90 = vec3(mix(0.48, 0.28, max(dust_cap, seam_apron * 0.55)));
         world_slope *= mix(1.0, 0.70, seam_apron);
     }
-    else if (profile == 2)
+    else if (TERR_SPEC_CLIFF(2) && profile == 2)
     {
         // GRANITE_SLATE (a30, beavercreek, timberland, infinity): bold cool alpine granite + mossy ledges & skirts
         vec3 band_tint = mix(vec3(0.76, 0.81, 0.87), vec3(1.14, 1.12, 1.08), strata_comb);
@@ -2814,7 +2832,7 @@ void cliff_pbr_eval(int quality, int profile, vec3 p, vec3 face_n, vec3 base_n, 
         f90 = vec3(mix(0.62, 0.18, max(moss_cap, seam_apron * 0.55)));
         world_slope *= mix(1.0, 0.74, seam_apron);
     }
-    else if (profile == 3)
+    else if (TERR_SPEC_CLIFF(3) && profile == 3)
     {
         // SNOW_ROCK (b40_cliff_wall, c40, gephyrophobia): clean alpine slate + crisp snow cap + Toksvig AA
         vec3 band_tint = mix(vec3(0.86, 0.90, 0.96), vec3(1.10, 1.12, 1.15), strata_comb);
@@ -2830,7 +2848,7 @@ void cliff_pbr_eval(int quality, int profile, vec3 p, vec3 face_n, vec3 base_n, 
         f0 = vec3(mix((0.036 + 0.012 * mica) * mix(0.62, 1.0, total_occ), 0.046 + 0.05 * glint, snow_cap));
         f90 = vec3(mix(0.56, 0.82, snow_cap));
     }
-    else if (profile == 4)
+    else if (TERR_SPEC_CLIFF(4) && profile == 4)
     {
         // BASALT (d20, dangercanyon cliffs): fractured dark basalt strata ledges + glassy obsidian
         // micro-facets + dead-matte ash-filled crevices & shelves
@@ -2845,7 +2863,7 @@ void cliff_pbr_eval(int quality, int profile, vec3 p, vec3 face_n, vec3 base_n, 
         f0 = vec3(mix(mix(0.050, 0.066, obs_w) * mix(0.55, 1.0, total_occ), 0.016, ash_cap));
         f90 = vec3(mix(mix(0.72, 0.86, obs_w), 0.24, ash_cap));
     }
-    else
+    else if (TERR_SPEC_CLIFF(5))
     {
         // CLIFF_ICE (profile == 5, sidewinder cliff, icefields ice cliff):
         // Dual-layer glacial blue-ice wall (glossy 0.05..0.12 top glaze over 3-depth parallax
