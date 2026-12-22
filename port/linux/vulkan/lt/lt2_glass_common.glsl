@@ -198,11 +198,33 @@ struct GlassEtchedOptics
     float bump_alpha;
 };
 
+// Compute a scale-invariant geometric pane normal from coplanar screen-space surface tangents,
+// oriented toward -v. Returns false if tangents are degenerate or nearly edge-on.
+bool glass_macro_normal_from_tangents(vec3 dp_x, vec3 dp_y, vec3 v, out vec3 n_macro)
+{
+    n_macro = -v;
+    float dx2 = dot(dp_x, dp_x);
+    float dy2 = dot(dp_y, dp_y);
+    if (!(dx2 > 1.0e-12) || !(dy2 > 1.0e-12))
+        return false;
+    vec3 n_cross = cross(dp_x * inversesqrt(dx2), dp_y * inversesqrt(dy2));
+    float nc2 = dot(n_cross, n_cross);
+    if (!(nc2 > 1.0e-4))
+        return false;
+    vec3 nm = n_cross * inversesqrt(nc2);
+    if (dot(nm, -v) < 0.0)
+        nm = -nm;
+    if (!(dot(nm, -v) > 0.02))
+        return false;
+    n_macro = nm;
+    return true;
+}
+
 // Canonical etched-glass Nyquist macro-normal band-limiting + Toksvig roughness + grazing
 // normal stabilization. Keeps flat/smooth curved panes (frost == 0) 100% mirror-sharp while
 // preventing etched circuit-board bump bevels (e.g. b40_ctrlglass) from firing wildly
-// divergent reflection rays or spiking grazing Fresnel into 2x2 confetti squares on both
-// NVIDIA SER and AMD compute glass.
+// divergent or under-floor reflection rays or spiking grazing Fresnel into 2x2 confetti
+// squares and black circuit cutouts on both NVIDIA SER and AMD compute glass.
 GlassEtchedOptics glass_etched_bandlimit(vec3 l_in, vec3 v, float glass_dist, vec3 nbr_l,
     float resultant, float block_spread, vec3 dp_x, vec3 dp_y, bool full_1x1, bool have_nbr)
 {
@@ -214,32 +236,55 @@ GlassEtchedOptics glass_etched_bandlimit(vec3 l_in, vec3 v, float glass_dist, ve
     o.cut_alpha = 0.0;
     o.bump_alpha = 0.0;
 
+    float spread = max(block_spread, sqrt(max(2.0 * (1.0 - resultant), 0.0)));
     vec3 m_raw = l_in - v;
-    vec3 n_raw = dot(m_raw, m_raw) > 1.0e-8 ? normalize(m_raw) : -v;
-    vec3 m_ref = (have_nbr ? nbr_l : l_in) - v;
-    vec3 n_ref = dot(m_ref, m_ref) > 1.0e-8 ? normalize(m_ref) : n_raw;
+    float m_raw2 = dot(m_raw, m_raw);
+    vec3 n_raw = m_raw2 > 1.0e-8 ? (m_raw * inversesqrt(m_raw2)) : -v;
 
     // Unconditionally compute the scale-invariant geometric pane normal n_macro from the
-    // coplanar screen-space surface tangents dp_x, dp_y (never gated behind sub-quad spread).
-    // On resolved multi-pixel etched bevels (e.g. b40_ctrlglass at 4K), all 4 pixels in a
-    // 2x2 quad sit on the same tilted bevel plateau so resultant ≈ 1.0, yet n_raw deviates
-    // sharply from the true geometric pane normal n_macro.
-    float dx2 = dot(dp_x, dp_x);
-    float dy2 = dot(dp_y, dp_y);
-    if (dx2 > 1.0e-12 && dy2 > 1.0e-12)
+    // coplanar screen-space surface tangents dp_x, dp_y (never gated behind sub-quad spread
+    // or signed dot(nm, n_ref) > 0.40). On grazing/steep etched bevels (e.g. b40_ctrlglass),
+    // DOT_REFLECT_SPECULAR can have dot(n_bump, -v) < 0 so l_in points below the pane and
+    // m_raw = l_in - v = 2 * dot(n_bump, -v) * n_bump flips sign to -n_bump (or cancels near 0).
+    // Accept nm whenever it agrees in UNSIGNED alignment with n_raw (all bevels up to ~81 deg,
+    // front- and back-facing), OR sub-quad spread / near-cancellation / downward ray indicates
+    // bumped bevels — rejecting only overlapping-pane depth jumps where smooth n_raw is nearly
+    // perpendicular to nm.
+    vec3 nm;
+    if (glass_macro_normal_from_tangents(dp_x, dp_y, v, nm))
     {
-        vec3 n_cross = cross(dp_x * inversesqrt(dx2), dp_y * inversesqrt(dy2));
-        float nc2 = dot(n_cross, n_cross);
-        if (nc2 > 1.0e-4)
+        float macro_ndv_cand = dot(nm, -v);
+        bool near_cancel = (m_raw2 < 0.04 * (4.0 * macro_ndv_cand * macro_ndv_cand));
+        bool ray_below_plane = (dot(l_in, nm) <= 0.15 * macro_ndv_cand);
+        if (abs(dot(nm, n_raw)) >= 0.15 || spread > 0.04 || near_cancel || ray_below_plane)
         {
-            vec3 nm = n_cross * inversesqrt(nc2);
-            if (dot(nm, -v) < 0.0)
-                nm = -nm;
-            if (dot(nm, -v) > 0.02 && dot(nm, n_ref) > 0.40)
-            {
-                o.n_macro = nm;
-                o.have_n_macro = true;
-            }
+            o.n_macro = nm;
+            o.have_n_macro = true;
+        }
+    }
+
+    // Recover true upper-hemisphere bump normal n_raw relative to n_macro:
+    // Because l_in - v = 2 * dot(n_bump, -v) * n_bump, flipping n_raw when dot(n_raw, n_macro) < 0
+    // recovers exact +n_bump on back-facing bevels; near zero-crossing cancellation (m_raw2 tiny),
+    // fall back to n_macro and flag the bevel so it stays cleanly band-limited.
+    float macro_ndv = o.have_n_macro ? dot(o.n_macro, -v) : clamp(dot(n_raw, -v), 0.0, 1.0);
+    bool bevel_flipped_or_cancelled = false;
+    if (o.have_n_macro)
+    {
+        float min_m2 = max(1.0e-6, 0.01 * (4.0 * macro_ndv * macro_ndv));
+        if (m_raw2 <= min_m2)
+        {
+            n_raw = o.n_macro;
+            bevel_flipped_or_cancelled = true;
+        }
+        else if (dot(n_raw, o.n_macro) < 0.0)
+        {
+            n_raw = -n_raw;
+            bevel_flipped_or_cancelled = true;
+        }
+        else if (dot(l_in, o.n_macro) <= 0.0)
+        {
+            bevel_flipped_or_cancelled = true;
         }
     }
 
@@ -247,10 +292,11 @@ GlassEtchedOptics glass_etched_bandlimit(vec3 l_in, vec3 v, float glass_dist, ve
     // AND scale-invariant geometric normal deviation bump_dev (resolved multi-pixel bevels).
     // Smooth flat panes (bump_dev == 0) and smooth curved panes (2x2 chord deviation < 0.015 rad)
     // stay strictly below the 0.035 rad (~2.0 deg) deadzone -> exact identity pass-through.
-    float spread = max(block_spread, sqrt(max(2.0 * (1.0 - resultant), 0.0)));
     float bump_dev = o.have_n_macro
         ? sqrt(max(2.0 * (1.0 - clamp(dot(n_raw, o.n_macro), 0.0, 1.0)), 0.0))
         : 0.0;
+    if (bevel_flipped_or_cancelled)
+        bump_dev = max(bump_dev, 0.35);
     float frost_spread = smoothstep(0.015, full_1x1 ? 0.085 : 0.095, spread);
     float frost_bump = smoothstep(0.035, 0.14, bump_dev);
     o.frost = max(frost_spread, frost_bump);
@@ -265,28 +311,41 @@ GlassEtchedOptics glass_etched_bandlimit(vec3 l_in, vec3 v, float glass_dist, ve
 
         if (have_nbr && frost_spread > 0.005)
         {
-            vec3 blended = mix(o.l, nbr_l, (full_1x1 ? 0.85 : 0.72) * frost_spread);
-            if (dot(blended, blended) > 1.0e-8)
-                o.l = normalize(blended);
+            // Only blend toward nbr_l when both vectors lie in the upper hemisphere of n_macro
+            // (prevents opposite-hemisphere groove cancellation or downward drag).
+            if (!o.have_n_macro ||
+                (dot(o.l, o.n_macro) > 0.05 * macro_ndv && dot(nbr_l, o.n_macro) > 0.05 * macro_ndv))
+            {
+                vec3 blended = mix(o.l, nbr_l, (full_1x1 ? 0.85 : 0.72) * frost_spread);
+                if (dot(blended, blended) > 1.0e-8)
+                    o.l = normalize(blended);
+            }
         }
 
         if (o.have_n_macro)
         {
             // Physically compress the etched bump normal tilt relative to n_macro via a
-            // C1-smooth hyperbolic limiter: large 25-35 deg Xbox bevel tilts saturate to a
-            // subtle architectural etched bevel (~3.15 deg up close) and roll off smoothly
-            // with distance to pure geometric reflection (~0.19 deg at >= 9 wu) on far
-            // glass bridge strips.
+            // C1-smooth hyperbolic limiter: large 25-65 deg Xbox bevel tilts saturate to a
+            // subtle architectural etched bevel (~1.8 deg up close), roll off smoothly with
+            // distance to pure geometric reflection (~0.11 deg at >= 7.5 wu), AND stay
+            // bounded by 0.25 * macro_ndv so dot(o.l, n_macro) >= 0.41 * macro_ndv > 0 and
+            // dot(o.n, -v) >= 0.727 * macro_ndv > 0 at every viewing elevation.
             vec3 m_cur = o.l - v;
-            vec3 n_cur = dot(m_cur, m_cur) > 1.0e-8 ? normalize(m_cur) : o.n_macro;
-            float n_dot = dot(n_cur, o.n_macro);
+            float m_cur2 = dot(m_cur, m_cur);
+            float min_m2 = max(1.0e-6, 0.01 * (4.0 * macro_ndv * macro_ndv));
+            vec3 n_cur = m_cur2 > min_m2 ? (m_cur * inversesqrt(m_cur2)) : o.n_macro;
+            if (dot(n_cur, o.n_macro) < 0.0)
+                n_cur = -n_cur;
+            float n_dot = max(dot(n_cur, o.n_macro), 0.0);
             vec3 n_tan = n_cur - o.n_macro * n_dot;
             float tan_len = length(n_tan);
-            float dist_fade = mix(1.0, 0.06, smoothstep(1.8, 9.0, glass_dist));
-            float max_tan = 0.055 * dist_fade;
+            float dist_fade = mix(1.0, 0.06, smoothstep(1.5, 7.5, glass_dist));
+            float max_tan = min(0.032 * dist_fade, 0.25 * macro_ndv);
             float raw_scale = 1.0 / max(n_dot, 0.05);
             float comp_scale = max_tan * inversesqrt(tan_len * tan_len + max_tan * max_tan);
             float tan_scale = mix(raw_scale, comp_scale, o.frost);
+            if (tan_len * tan_scale > 0.30 * macro_ndv && tan_len > 1.0e-6)
+                tan_scale = (0.30 * macro_ndv) / tan_len;
             o.n = normalize(o.n_macro + n_tan * tan_scale);
             o.l = normalize(reflect(v, o.n));
         }
@@ -304,21 +363,28 @@ GlassEtchedOptics glass_etched_bandlimit(vec3 l_in, vec3 v, float glass_dist, ve
     float grazing_lim = o.frost > 0.005 ? 0.08 : 0.015;
     if (o.have_n_macro)
     {
-        float macro_ndv = dot(o.n_macro, -v);
         if (ndv < grazing_lim && macro_ndv > ndv)
         {
             o.n = o.n_macro;
             o.l = normalize(reflect(v, o.n_macro));
         }
-        else if (o.frost > 0.005 && ndv < macro_ndv * 0.60 && ndv < 0.24 && macro_ndv > ndv)
+        else if (o.frost > 0.005 && ndv < macro_ndv * 0.65 && ndv < 0.24 && macro_ndv > ndv)
         {
-            float pull = (1.0 - smoothstep(0.06, macro_ndv * 0.60, ndv)) * o.frost;
+            float pull = (1.0 - smoothstep(0.06, macro_ndv * 0.65, ndv)) * o.frost;
             vec3 n_stab = mix(o.n, o.n_macro, pull);
             if (dot(n_stab, n_stab) > 1.0e-8)
             {
                 o.n = normalize(n_stab);
                 o.l = normalize(reflect(v, o.n));
             }
+        }
+        // Hard hemisphere invariant: reflection ray o.l MUST remain strictly above the
+        // geometric pane n_macro (never fire into the floor/wall underneath the pane).
+        float min_l_ndn = o.frost > 0.005 ? (0.25 * macro_ndv) : 0.01;
+        if (dot(o.l, o.n_macro) < min_l_ndn)
+        {
+            o.n = o.n_macro;
+            o.l = normalize(reflect(v, o.n_macro));
         }
     }
     else if (have_nbr && ndv < grazing_lim)

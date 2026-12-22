@@ -740,6 +740,7 @@ void main()
     vec3 p = vec3(0.0);
     vec3 l = vec3(0.0, 0.0, 1.0);
     vec3 n = vec3(0.0, 0.0, 1.0);
+    vec3 n_lift = vec3(0.0, 0.0, 1.0);
     float cut_alpha = 0.0;
     float bump_alpha = 0.0;
     float rep_strength = 0.0;
@@ -813,6 +814,7 @@ void main()
                     {
                         p = eye + d * ct;
                         n = gn;
+                        n_lift = gn;
                         l = normalize(reflect(d, gn));
                         rep_strength = strength;
                         have_rep = true;
@@ -883,6 +885,7 @@ void main()
             vec3 l_sum = l;
             float n_cnt = 1.0;
             vec3 dp_x = vec3(0.0), dp_y = vec3(0.0);
+            bool has_h = false, has_v = false, has_d = false;
             if (ok_h && px_h.y == first.y && abs(px_h.x - first.x) == 1)
             {
                 vec3 d = p_h - p;
@@ -891,6 +894,7 @@ void main()
                     l_sum += l_h;
                     n_cnt += 1.0;
                     dp_x = (px_h.x > first.x) ? d : -d;
+                    has_h = true;
                 }
             }
             if (ok_v && px_v.x == first.x && abs(px_v.y - first.y) == 1)
@@ -901,6 +905,7 @@ void main()
                     l_sum += l_v;
                     n_cnt += 1.0;
                     dp_y = (px_v.y > first.y) ? d : -d;
+                    has_v = true;
                 }
             }
             if (ok_d && abs(px_d.x - first.x) == 1 && abs(px_d.y - first.y) == 1)
@@ -910,8 +915,14 @@ void main()
                 {
                     l_sum += l_d;
                     n_cnt += 1.0;
+                    has_d = true;
                 }
             }
+            // Supply missing tangent on 3-pixel boundary corners inside the 2x2 quad.
+            if (!has_h && has_v && has_d)
+                dp_x = (px_d.x > px_v.x) ? (p_d - p_v) : (p_v - p_d);
+            if (!has_v && has_h && has_d)
+                dp_y = (px_d.y > px_h.y) ? (p_d - p_h) : (p_h - p_d);
             vec3 v_self = self_dist > 1.0e-6 ? ((p - eye) / self_dist) : vec3(0.0, 0.0, -1.0);
             float l_len = length(l_sum);
             vec3 nbr_l = l_len > 1.0e-6 ? (l_sum / l_len) : l;
@@ -922,6 +933,7 @@ void main()
             n = eo.n;
             n_macro = eo.n_macro;
             have_n_macro = eo.have_n_macro;
+            n_lift = have_n_macro ? n_macro : n;
             frost_est = eo.frost;
             cut_alpha = eo.cut_alpha;
             bump_alpha = eo.bump_alpha;
@@ -931,6 +943,7 @@ void main()
             vec3 p_sum = vec3(0.0);
             vec3 l_sum = vec3(0.0);
             vec3 p_first = vec3(0.0);
+            ivec2 p_first_px = first;
             vec3 q_p[4] = vec3[4](vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));
             uint coplanar_mask = 0u;
             float first_tol2 = 0.0;
@@ -958,6 +971,7 @@ void main()
                     if (valid_count == 0.0)
                     {
                         p_first = p_px;
+                        p_first_px = qpx;
                         float tol = 0.15 * length(p_px - eye) + 0.10;
                         first_tol2 = tol * tol;
                         p_sum = p_px;
@@ -1017,13 +1031,62 @@ void main()
             vec3 v_q = gd_q > 1.0e-6 ? ((p - eye) / gd_q) : vec3(0.0, 0.0, -1.0);
             float resultant = valid_count > 1.0 ? clamp(l_len / valid_count, 0.0, 0.9999) : 1.0;
             vec3 dp_x, dp_y;
-            glass_quad_tangents(q_p, coplanar_mask, dp_x, dp_y);
+            bool have_sub_dp = glass_quad_tangents(q_p, coplanar_mask, dp_x, dp_y);
+            // Boundary-quad tangent fallback when LT2_REFLECT_GLASS_LAYER is read-only (temporal_out):
+            // supply missing dp_x or dp_y from adjacent pixels right outside the 2x2 quad so 1-row/1-col
+            // pane border strips along walkway beams still recover exact n_macro.
+            if (!have_sub_dp && !clear_layer)
+            {
+                if (dot(dp_x, dp_x) <= 1.0e-12)
+                {
+                    const int ox[2] = int[2](first.x - 1, last.x);
+                    for (int bi = 0; bi < 2; ++bi)
+                    {
+                        if (ox[bi] < own.full_corners.x || ox[bi] >= own.full_corners.z)
+                            continue;
+                        uvec4 bw = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], ivec2(ox[bi], p_first_px.y), 0);
+                        if ((bw.x | bw.y | bw.z) == 0u)
+                            continue;
+                        vec3 bp = uintBitsToFloat(bw.xyz);
+                        if (any(isnan(bp)) || any(isinf(bp)))
+                            continue;
+                        vec3 bd = bp - p_first;
+                        if (dot(bd, bd) > 1.0e-12 && dot(bd, bd) <= first_tol2)
+                        {
+                            dp_x = (ox[bi] > p_first_px.x) ? bd : -bd;
+                            break;
+                        }
+                    }
+                }
+                if (dot(dp_y, dp_y) <= 1.0e-12)
+                {
+                    const int oy[2] = int[2](first.y - 1, last.y);
+                    for (int bi = 0; bi < 2; ++bi)
+                    {
+                        if (oy[bi] < own.full_corners.y || oy[bi] >= own.full_corners.w)
+                            continue;
+                        uvec4 bw = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], ivec2(p_first_px.x, oy[bi]), 0);
+                        if ((bw.x | bw.y | bw.z) == 0u)
+                            continue;
+                        vec3 bp = uintBitsToFloat(bw.xyz);
+                        if (any(isnan(bp)) || any(isinf(bp)))
+                            continue;
+                        vec3 bd = bp - p_first;
+                        if (dot(bd, bd) > 1.0e-12 && dot(bd, bd) <= first_tol2)
+                        {
+                            dp_y = (oy[bi] > p_first_px.y) ? bd : -bd;
+                            break;
+                        }
+                    }
+                }
+            }
             GlassEtchedOptics eo = glass_etched_bandlimit(l, v_q, gd_q, l, resultant, 0.0,
                 dp_x, dp_y, false, false);
             l = eo.l;
             n = eo.n;
             n_macro = eo.n_macro;
             have_n_macro = eo.have_n_macro;
+            n_lift = have_n_macro ? n_macro : n;
             frost_est = eo.frost;
             cut_alpha = eo.cut_alpha;
             bump_alpha = eo.bump_alpha;
@@ -1034,7 +1097,7 @@ void main()
     float px_ang = angle * float(side);
     float glass_dist = length(p - eye);
     float wide = px_ang * glass_dist;
-    vec3 r_origin = p + n * glass_ray_lift(wide);
+    vec3 r_origin = p + n_lift * glass_ray_lift(wide);
     vec2 r_cone = vec2(wide, px_ang + 2.0 * bump_alpha);
 
     uint refl_mask = LT2_MASK_REFLECTIONS_GLASS;

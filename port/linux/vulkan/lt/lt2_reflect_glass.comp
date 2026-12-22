@@ -324,6 +324,8 @@ void main()
     float rep_dist = 0.0;
     float pane_tol = 0.05;
     float frost = 0.0;
+    vec3 n_macro = vec3(0.0, 0.0, 1.0);
+    bool have_n_macro = false;
     vec3 trace_l = vec3(0.0, 0.0, 1.0);
     float trace_alpha = 0.0;
     vec3 radiance = vec3(0.0);
@@ -393,6 +395,8 @@ void main()
             GlassEtchedOptics eo = glass_etched_bandlimit(rep_l, v_rep, rep_dist, nbr_l, nbr_res,
                 block_spread, dp_x, dp_y, false, nbr_count > count);
             trace_l = eo.l;
+            n_macro = eo.n_macro;
+            have_n_macro = eo.have_n_macro;
             frost = eo.frost;
             trace_alpha = eo.bump_alpha;
             // Keep every active 2x2 block traced (avoid 1-in-8 checkerboard macro-blocking on bumpy glass floors).
@@ -518,9 +522,14 @@ void main()
             vec3 l_px = lt2_unfold(unpackSnorm2x16(w.w));
             if (frost > 0.005)
             {
-                vec3 mix_px = mix(l_px, trace_l, 0.35 * frost);
-                if (dot(mix_px, mix_px) > 1.0e-8)
-                    l_px = normalize(mix_px);
+                if (have_n_macro && dot(l_px, n_macro) <= 0.05 * max(dot(n_macro, -v_rep), 0.0))
+                    l_px = trace_l;
+                else
+                {
+                    vec3 mix_px = mix(l_px, trace_l, mix(0.50, 0.95, frost));
+                    if (dot(mix_px, mix_px) > 1.0e-8)
+                        l_px = normalize(mix_px);
+                }
             }
             vec3 to_px = p_px - pass.camera[0].xyz;
             float d_px = length(to_px);

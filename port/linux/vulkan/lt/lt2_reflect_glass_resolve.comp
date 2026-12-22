@@ -449,6 +449,10 @@ void main()
     // spikes while keeping smooth flat/curved panes 100% mirror-sharp).
     vec3 m_init = l - v;
     vec3 n_init = dot(m_init, m_init) > 1.0e-8 ? normalize(m_init) : -v;
+    vec3 n_plane_init = n_init;
+    vec3 nm_sub;
+    if (have_sub_dp && glass_macro_normal_from_tangents(sub_dp_x, sub_dp_y, v, nm_sub))
+        n_plane_init = nm_sub;
     float quad_res = valid_count > 1.0 ? clamp(length(l_sum) / valid_count, 0.0, 0.9999) : 1.0;
     float block_spread = valid_count > 1.0 ? sqrt(max(2.0 * (1.0 - quad_res), 0.0)) : 0.0;
     vec3 disp_sum = l;
@@ -470,7 +474,7 @@ void main()
         }
         vec3 np_xyz = uintBitsToFloat(npd.xyz);
         vec3 dp = np_xyz - p;
-        if (abs(dot(dp, n_init)) > plane_n_tol || dot(dp, dp) > max_3d2)
+        if (abs(dot(dp, n_plane_init)) > plane_n_tol || dot(dp, dp) > max_3d2)
         {
             card_all_active = false;
             continue;
@@ -522,7 +526,7 @@ void main()
                     continue;
                 vec3 dp = uintBitsToFloat(npd.xyz) - p;
                 float dp2 = dot(dp, dp);
-                if (!(dp2 > 1.0e-12) || abs(dot(dp, n_init)) > plane_n_tol || dp2 > max_3d2)
+                if (!(dp2 > 1.0e-12) || abs(dot(dp, n_plane_init)) > plane_n_tol || dp2 > max_3d2)
                     continue;
                 if (need_x && need_y)
                 {
@@ -591,11 +595,19 @@ void main()
                 vec3 dp = uintBitsToFloat(npd.xyz) - p;
                 if (abs(dot(dp, n_plane)) > 1.5 * plane_n_tol || dot(dp, dp) > 2.25 * max_3d2)
                     continue;
-                if (dot(lt2_unfold(unpackSnorm2x16(npd.w)), l) < mix(0.70, 0.35, frost))
-                    continue;
                 uvec2 sc = s_curr[nc.y][nc.x];
                 nc_val = vec4(unpackHalf2x16(sc.x), unpackHalf2x16(sc.y));
                 if (!(nc_val.a > 0.0))
+                    continue;
+                if (eo.have_n_macro && frost > 0.15)
+                {
+                    // On etched panes, s_pos_dir.w holds raw unbandlimited bump vectors (which can
+                    // point downward on back-facing bevels even though the traced ray was bandlimited
+                    // to n_plane); gate coplanar etched neighbors by hit-depth agreement instead.
+                    if (abs(nc_val.a - curr.a) > max(0.45 * max(curr.a, nc_val.a), 0.75))
+                        continue;
+                }
+                else if (dot(lt2_unfold(unpackSnorm2x16(npd.w)), l) < mix(0.70, 0.35, frost))
                     continue;
             }
             else
@@ -616,20 +628,14 @@ void main()
         vec3 mu = m1 * inv_cnt;
         vec3 sigma = sqrt(max(m2 * inv_cnt - mu * mu, vec3(0.0)));
         bool frost_ggx = (own.block.y & 512) != 0;
-        // Guarantee smooth panes (frost == 0) stay 100% untouched (base_rad = c0) and sharp
-        // vivid colored indicators (e.g. red/green door locks) stay crisp, while softly damping
-        // achromatic 2x2 etched-bevel contrast oscillation on etched quads in full-rate mode.
+        // Guarantee smooth panes (frost == 0) stay 100% mirror-sharp (base_rad = c0), while
+        // softly damping 2x2 etched-bevel contrast & colored specular fireflies on etched quads
+        // (frost > 0.15) in full-rate mode, ramping smoothly with distance as bevels sub-sample.
         base_rad = c0;
         if (full_rate_temporal && frost > 0.15 && cnt >= 3.0)
         {
-            float c0_max = max(c0.r, max(c0.g, c0.b));
-            float c0_min = min(c0.r, min(c0.g, c0.b));
-            float mu_max = max(mu.r, max(mu.g, mu.b));
-            float mu_min = min(mu.r, min(mu.g, mu.b));
-            bool is_vivid_indicator = ((c0_max - c0_min) > 0.25 * max(c0_max, 0.02)) ||
-                ((mu_max - mu_min) > 0.25 * max(mu_max, 0.02));
-            if (!is_vivid_indicator)
-                base_rad = mix(c0, mu, 0.20 * frost);
+            float dist_damp = mix(0.22, 0.38, smoothstep(2.0, 8.0, glass_dist));
+            base_rad = mix(c0, mu, dist_damp * frost);
         }
         float gamma_c = frost_ggx ? 2.0 : (full_rate_temporal ? 1.5 : 1.25);
         clamp_lo = max(min(mu - gamma_c * sigma, c0), vec3(0.0));
@@ -672,8 +678,10 @@ void main()
                 if (!(nc_val.a > 0.0))
                     continue;
                 float w_pos = exp((dn * dn) * neg_inv_plane_n2);
-                float w_dir = smoothstep(mix(0.50, 0.25, frost), mix(0.96, 0.80, frost),
-                    clamp(dot(lt2_unfold(unpackSnorm2x16(npd.w)), l), 0.0, 1.0));
+                float w_dir = (eo.have_n_macro && frost > 0.15)
+                    ? 1.0
+                    : smoothstep(mix(0.50, 0.25, frost), mix(0.96, 0.80, frost),
+                        clamp(dot(lt2_unfold(unpackSnorm2x16(npd.w)), l), 0.0, 1.0));
                 w = max(w_pos * w_dir, 1.0e-3);
             }
             else

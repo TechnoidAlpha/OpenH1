@@ -246,6 +246,9 @@ void main()
         v = glass_dist > 1.0e-6 ? (to_p / glass_dist) : vec3(0.0, 0.0, -1.0);
         vec3 m_plane = l_init - v;
         n_plane = dot(m_plane, m_plane) > 1.0e-8 ? normalize(m_plane) : -v;
+        vec3 nm_sub;
+        if (!full_1x1 && have_sub_dp && glass_macro_normal_from_tangents(sub_dp_x, sub_dp_y, v, nm_sub))
+            n_plane = nm_sub;
         plane_n_tol = (temporal_glass ? 0.05 : 0.035) * glass_dist + 0.025;
         float max_3d = (full_1x1 ? 0.45 : 0.55) * glass_dist + 0.25;
         max_3d2 = max_3d * max_3d;
@@ -271,6 +274,18 @@ void main()
             else if (ci == 1) { p_right = np.xyz; w_right = 1.0; }
             else if (ci == 2) { p_up = np.xyz; w_up = 1.0; }
             else { p_down = np.xyz; w_down = 1.0; }
+        }
+        // Prevent resolved multi-pixel etched bevel plateaus (where adjacent 1x1 pixels share the
+        // same tilted/back-facing bevel normal) from falsely taking the flat-mirror fast path.
+        if (full_1x1 && card_flat)
+        {
+            vec3 c_dx = (w_left > 0.0 && w_right > 0.0) ? (p_right - p_left) :
+                (w_right > 0.0 ? (p_right - p) : (w_left > 0.0 ? (p - p_left) : vec3(0.0)));
+            vec3 c_dy = (w_up > 0.0 && w_down > 0.0) ? (p_down - p_up) :
+                (w_down > 0.0 ? (p_down - p) : (w_up > 0.0 ? (p - p_up) : vec3(0.0)));
+            vec3 nm_card;
+            if (glass_macro_normal_from_tangents(c_dx, c_dy, v, nm_card) && dot(nm_card, n_plane) < 0.999)
+                card_flat = false;
         }
     }
     bool warp_flat_1x1 = full_1x1 && subgroupAll(card_flat);
@@ -408,11 +423,13 @@ void main()
             vec3 b_ax = cross(n, t_ax);
             vec3 h_vec = normalize(t_ax * (sin_theta * cos(phi)) + b_ax * (sin_theta * sin(phi)) + n * cos_theta);
             vec3 l_ggx = reflect(v, h_vec);
-            if (dot(l_ggx, n) > 0.02)
+            if (dot(l_ggx, n) > 0.02 &&
+                (!eo.have_n_macro || dot(l_ggx, eo.n_macro) > 0.15 * dot(eo.n_macro, -v)))
                 l = normalize(l_ggx);
         }
         w_l = packSnorm2x16(rwf_fold(l));
-        vec3 origin = p + n * rwf_ray_lift(wide);
+        vec3 n_lift = eo.have_n_macro ? eo.n_macro : n;
+        vec3 origin = p + n_lift * rwf_ray_lift(wide);
         vec2 refl_cone = vec2(wide, px_ang + 2.0 * bump_alpha);
 
         hit = rwf_trace_primary(origin, l, LT2_MASK_REFLECTIONS_GLASS, refl_cone,
