@@ -30,11 +30,14 @@ int vkstream_pt_collapse_d3d8(void)
 	return enabled;
 }
 
-/* Deferred Mode 2 VisBuf prepass depth+stencil clear: when VisBuf owns the
-   fullscreen depth+stencil LOAD_OP_CLEAR (fp_active && full_rect), this clear
-   is discarded cleanly with zero render passes; otherwise it flushes via
-   vkCmdClearDepthStencilImage (still zero render passes) before any consumer
-   reads or writes depth. */
+/* Deferred Mode 2 VisBuf prepass depth+stencil and prepass.inputs clears:
+   - Depth+stencil clear is discarded cleanly when VisBuf owns the fullscreen
+     LOAD_OP_CLEAR (fp_active && full_rect).
+   - Wave 73A: prepass.inputs clear is discarded cleanly when Mode 2 VisBuf
+     overwrites 100% of prepass.inputs (!fp_d3d8_drawn && full_rect: sky in
+     lt2_visbuf_classify.comp, geometry in lt2_pt_primary_shade_*), avoiding a
+     132 MB 4K clear + 2x ALL_COMMANDS_BIT stalls; any fallback consumer flushes
+     lazily via vkCmdClearColorImage / vkCmdClearDepthStencilImage. */
 static struct
 {
 	int pending;
@@ -45,7 +48,13 @@ static struct
 	uint32_t stencil_value;
 } prepass_depth_clear;
 
-void vkstream_pt_prepass_depth_clear_flush(int needed)
+static struct
+{
+	int pending;
+	struct xgpu_vulkan_image *image;
+} prepass_inputs_clear;
+
+static void pt_prepass_depth_only_clear_flush(int needed)
 {
 	if (!prepass_depth_clear.pending)
 		return;
@@ -59,6 +68,24 @@ void vkstream_pt_prepass_depth_clear_flush(int needed)
 	prepass_depth_clear.image = NULL;
 	prepass_depth_clear.clear_depth = 0;
 	prepass_depth_clear.clear_stencil = 0;
+}
+
+static void pt_prepass_inputs_only_clear_flush(int needed)
+{
+	static const float zero[4];
+
+	if (!prepass_inputs_clear.pending)
+		return;
+	if (needed && prepass_inputs_clear.image && prepass_inputs_clear.image == vkstream_prepass.inputs)
+		xgpu_vulkan_clear_color_image_direct(prepass_inputs_clear.image, zero);
+	prepass_inputs_clear.pending = 0;
+	prepass_inputs_clear.image = NULL;
+}
+
+void vkstream_pt_prepass_depth_clear_flush(int needed)
+{
+	pt_prepass_depth_only_clear_flush(needed);
+	pt_prepass_inputs_only_clear_flush(needed);
 }
 
 
@@ -1749,13 +1776,17 @@ void vkstream_pt_primary_flush(const struct xgpu_world_ao_pass *end_pass)
 	p.fp_d3d8_drawn = vkstream_prepass.fp_d3d8_drawn;
 
 	{
-		int visbuf_clears_depth = (xgpu_vulkan_lt2_primary_mode() == 2) && fp_valid &&
-			pass_use.corners[0] <= 0 && pass_use.corners[1] <= 0 &&
+		int full_rect = pass_use.corners[0] <= 0 && pass_use.corners[1] <= 0 &&
 			pass_use.corners[2] >= (int32_t)vkstream_prepass.width &&
 			pass_use.corners[3] >= (int32_t)vkstream_prepass.height;
+		int visbuf_clears_inputs = (xgpu_vulkan_lt2_primary_mode() == 2) &&
+			!vkstream_prepass.fp_d3d8_drawn && full_rect;
+		int visbuf_clears_depth = visbuf_clears_inputs && fp_valid;
 
 		if (!visbuf_clears_depth)
-			vkstream_pt_prepass_depth_clear_flush(1);
+			pt_prepass_depth_only_clear_flush(1);
+		if (!visbuf_clears_inputs)
+			pt_prepass_inputs_only_clear_flush(1);
 		if (xgpu_vulkan_lt2_primary_draw(&p))
 		{
 			vkstream_pt_prepass_depth_clear_flush(0);
@@ -2115,10 +2146,15 @@ void vkstream_world_ao_prepass(void *context, const struct xgpu_stream_world_ao_
 							vkstream_prepass.world_depth_range[1] = vkstream_s->dynamic.depth_range[1];
 							vkstream_prepass.world_camera_captured = 1;
 						}
-						/* Clear prepass.inputs with vkCmdClearColorImage (zero render passes)
-						 * and defer depth+stencil clear until VisBuf (which clears via LOAD_OP_CLEAR
-						 * when fp_active && full_rect) or the first depth consumer. */
-						xgpu_vulkan_clear_color_image_direct(vkstream_prepass.inputs, zero);
+						/* Wave 73A: Defer both prepass.inputs and depth+stencil clears until VisBuf
+						 * (which overwrites 100% of prepass.inputs via classify+shade when
+						 * !fp_d3d8_drawn && full_rect and clears depth via LOAD_OP_CLEAR when
+						 * fp_active && full_rect) or the first fallback consumer. */
+						if (vkstream_prepass.inputs)
+						{
+							prepass_inputs_clear.pending = 1;
+							prepass_inputs_clear.image = vkstream_prepass.inputs;
+						}
 						if ((clear_d || clear_s) && depth_img)
 						{
 							prepass_depth_clear.pending = 1;

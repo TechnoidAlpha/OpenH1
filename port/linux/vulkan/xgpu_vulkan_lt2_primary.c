@@ -44,6 +44,12 @@ Stage 3 primary visibility & shared bindless surface evaluation:
 #define PRIM_COUNT_SLOT_BYTES 256u
 #define PRIM_HEAVY_INDIRECT_SLOT_BYTES 1024u
 
+/* Sky-only clear bits for lt2_visbuf_classify.comp (ShadePush.sky_clear_mask). */
+#define PRIM_SKY_CLEAR_INPUTS   1u
+#define PRIM_SKY_CLEAR_EMISSION 2u
+#define PRIM_SKY_CLEAR_REBLUR   4u
+#define PRIM_SKY_CLEAR_RR       8u
+
 _Static_assert((PRIM_INDIRECT_SLOT_BYTES % 256u) == 0u, "indirect slot 256B aligned");
 _Static_assert((PRIM_HEAVY_INDIRECT_SLOT_BYTES % 256u) == 0u, "shade indirect slot 256B aligned");
 _Static_assert(PRIM_SHADE_BUCKETS * PRIM_BUCKET_INDIRECT_STRIDE <= PRIM_HEAVY_INDIRECT_SLOT_BYTES,
@@ -1075,7 +1081,8 @@ static void prim_init_shade_indirect(VkCommandBuffer cmd, VkDeviceSize heavy_ind
 }
 
 static void prim_dispatch_classify_and_shade(VkCommandBuffer cmd, const VkDescriptorSet sets[2],
-	uint32_t tiles_x, uint32_t tiles_y, VkDeviceSize heavy_tile_offset, VkDeviceSize heavy_indirect_offset)
+	uint32_t tiles_x, uint32_t tiles_y, VkDeviceSize heavy_tile_offset, VkDeviceSize heavy_indirect_offset,
+	uint32_t sky_clear_mask)
 {
 	VkBuffer heavy_tile_vk = xgpu_vulkan_buffer_handle(prim.heavy_tile_buf);
 	VkBuffer heavy_indirect_vk = xgpu_vulkan_buffer_handle(prim.heavy_indirect_buf);
@@ -1107,7 +1114,7 @@ static void prim_dispatch_classify_and_shade(VkCommandBuffer cmd, const VkDescri
 	bucket_pipes[15] = prim.pipe_shade_vehicle_shade;
 
 	shade_push[0] = prim.heavy_tile_cap;
-	shade_push[1] = 0u;
+	shade_push[1] = sky_clear_mask;
 	shade_push[2] = 0u;
 	shade_push[3] = 0u;
 
@@ -2015,7 +2022,7 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 		xgpu_vulkan_work_timed(cmd, NULL, 1);
 
 		/* 2. Classify & 8-bucket concurrent indirect compute shade -> G-buffer targets */
-		prim_dispatch_classify_and_shade(cmd, sets, tiles_x, tiles_y, heavy_tile_offset, heavy_indirect_offset);
+		prim_dispatch_classify_and_shade(cmd, sets, tiles_x, tiles_y, heavy_tile_offset, heavy_indirect_offset, 0u);
 
 		xgpu_vulkan_work_timed(cmd, "lt2_pt_primary_depth", 0);
 		prim_barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
@@ -2065,57 +2072,20 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 		VkBuffer heavy_indirect_vk = xgpu_vulkan_buffer_handle(prim.heavy_indirect_buf);
 		VkDeviceSize stream_stride_bytes = (VkDeviceSize)SCENE_INSTANCES_MOST * 16u;
 		VkBufferMemoryBarrier bb[2];
-		VkImageMemoryBarrier ib[8];
+		VkImageMemoryBarrier ib[2];
 		VkRenderingAttachmentInfo color_att, depth_att, stencil_att;
 		VkRenderingInfo rend;
 		VkViewport vp, vp_fp;
 		VkRect2D scissor;
-		int clear_em = (x0 == 0 && y0 == 0);
-		uint32_t ib_count;
+		uint32_t sky_clear_mask;
 		int row, col;
 
-		/* 1. [lt2_visbuf_cull] Reset 4-stream draw counts, 8-bucket shade indirects, and fast-clear
-		 * emission + direct guide targets together (hoisted out of raster->classify handoff to
-		 * remove mid-frame transfer bubbles; guarantees exact sky constants on all sky pixels). */
+		/* 1. [lt2_visbuf_cull] Reset 4-stream draw counts and 16-bucket shade indirects.
+		 * Wave 73A: Zero full-screen GENERAL vkCmdClearColorImage passes here — lt2_visbuf_classify.comp
+		 * writes exact sky constants ONLY on sky pixels while lt2_pt_primary_shade_* unconditionally
+		 * overwrites 100% of non-sky pixels (strictly disjoint pixels, zero WAW hazard). */
 		prim.vkCmdFillBuffer(cmd, count_vk, count_offset, 16, 0u);
 		prim_init_shade_indirect(cmd, heavy_indirect_offset);
-		if (clear_em)
-		{
-			VkClearColorValue em_zero;
-			VkImageSubresourceRange em_range;
-
-			memset(&em_zero, 0, sizeof(em_zero));
-			memset(&em_range, 0, sizeof(em_range));
-			em_range.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-			em_range.levelCount = 1u;
-			em_range.layerCount = 1u;
-			prim.vkCmdClearColorImage(cmd, xgpu_vulkan_image_handle(params->emission),
-				VK_IMAGE_LAYOUT_GENERAL, &em_zero, 1u, &em_range);
-			if (emit_reblur_guide)
-			{
-				prim.vkCmdClearColorImage(cmd, xgpu_vulkan_image_handle(reblur_guide_img),
-					VK_IMAGE_LAYOUT_GENERAL, &em_zero, 1u, &em_range);
-			}
-			if (emit_rr_guides)
-			{
-				VkClearColorValue rr_clear[4];
-
-				memset(rr_clear, 0, sizeof(rr_clear));
-				/* Exact match to di_write_rr_guides_empty() sky constants:
-				 *   normal=(0,0,0,1), diffuse=(0.5,0.5,0.5,0), spec=(0,0,0,1), depth=(65504,0,0,0). */
-				rr_clear[0].float32[3] = 1.0f;
-				rr_clear[1].float32[0] = 0.5f;
-				rr_clear[1].float32[1] = 0.5f;
-				rr_clear[1].float32[2] = 0.5f;
-				rr_clear[2].float32[3] = 1.0f;
-				rr_clear[3].float32[0] = 65504.0f;
-				for (c = 0; c < 4; c++)
-				{
-					prim.vkCmdClearColorImage(cmd, xgpu_vulkan_image_handle(rr_imgs[c]),
-						VK_IMAGE_LAYOUT_GENERAL, &rr_clear[c], 1u, &em_range);
-				}
-			}
-		}
 
 		memset(bb, 0, sizeof(bb));
 		bb[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
@@ -2316,8 +2286,8 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 
 		/* Transition visbuf -> SHADER_READ_ONLY_OPTIMAL (keeps DCC compressed during compute reads;
 		 * depth stays in DEPTH_STENCIL_ATTACHMENT_OPTIMAL until after compute shade so shade never stalls
-		 * on depth layout transition), and publish the hoisted emission fast-clear to compute shade. */
-		memset(ib, 0, sizeof(ib));
+		 * on depth layout transition). */
+		memset(&ib[0], 0, sizeof(ib[0]));
 		ib[0].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
 		ib[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
 		ib[0].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
@@ -2329,45 +2299,25 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 		ib[0].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 		ib[0].subresourceRange.levelCount = 1u;
 		ib[0].subresourceRange.layerCount = 1u;
-		ib_count = 1u;
-		if (clear_em)
-		{
-			ib[ib_count].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-			ib[ib_count].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-			ib[ib_count].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-			ib[ib_count].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-			ib[ib_count].newLayout = VK_IMAGE_LAYOUT_GENERAL;
-			ib[ib_count].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-			ib[ib_count].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-			ib[ib_count].image = xgpu_vulkan_image_handle(params->emission);
-			ib[ib_count].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-			ib[ib_count].subresourceRange.levelCount = 1u;
-			ib[ib_count].subresourceRange.layerCount = 1u;
-			ib_count++;
-			if (emit_reblur_guide)
-			{
-				ib[ib_count] = ib[1];
-				ib[ib_count].image = xgpu_vulkan_image_handle(reblur_guide_img);
-				ib_count++;
-			}
-			if (emit_rr_guides)
-			{
-				for (c = 0; c < 4; c++)
-				{
-					ib[ib_count] = ib[1];
-					ib[ib_count].image = xgpu_vulkan_image_handle(rr_imgs[c]);
-					ib_count++;
-				}
-			}
-		}
 		prim_image_barriers(cmd,
-			VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | (clear_em ? VK_PIPELINE_STAGE_TRANSFER_BIT : 0u),
-			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ib, ib_count);
+			VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ib, 1u);
 		prim.visbuf_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 		xgpu_vulkan_work_timed(cmd, NULL, 1);
 
-		/* 3. [lt2_visbuf_classify + lt2_visbuf_shade] Lean tile classification -> 8 concurrent buckets */
-		prim_dispatch_classify_and_shade(cmd, sets, tiles_x, tiles_y, heavy_tile_offset, heavy_indirect_offset);
+		/* 3. [lt2_visbuf_classify + lt2_visbuf_shade] Lean tile classification (writing exact sky
+		 * constants on sky pixels when Mode 2 owns the frame) -> 16 concurrent buckets */
+		sky_clear_mask = 0u;
+		if (!params->fp_d3d8_drawn)
+		{
+			sky_clear_mask = PRIM_SKY_CLEAR_INPUTS | PRIM_SKY_CLEAR_EMISSION;
+			if (emit_reblur_guide)
+				sky_clear_mask |= PRIM_SKY_CLEAR_REBLUR;
+			if (emit_rr_guides)
+				sky_clear_mask |= PRIM_SKY_CLEAR_RR;
+		}
+		prim_dispatch_classify_and_shade(cmd, sets, tiles_x, tiles_y, heavy_tile_offset, heavy_indirect_offset,
+			sky_clear_mask);
 
 		/* 4. Restore params->depth -> VK_IMAGE_LAYOUT_GENERAL for clutter & downstream passes, and
 		 * run Mode 2 GPU-indirect 3D terrain micro-clutter under its own kernel timer when PVS visible. */

@@ -168,8 +168,7 @@ void primary_pt_native_store(ivec2 pixel, vec3 raw_face, vec3 raw_n, float rough
             : 0.75;
     }
     imageStore(out_diffuse, pixel, vec4(diffuse, diffuse_a));
-    if (has_em)
-        imageStore(out_emission, pixel, vec4(emission, 1.0));
+    imageStore(out_emission, pixel, has_em ? vec4(emission, 1.0) : vec4(0.0));
 
     // Wave 60A: Direct 8 B/px canonical ReBLUR geometric guide (bit-exact with lt2_pt_reblur_temporal.comp).
     if ((primary_u.counts.z & PRIMARY_FLAG_WRITE_REBLUR_GUIDE) != 0u)

@@ -58,12 +58,17 @@
 #define CLASSIFY_BUCKET_COUNT PRIM_SHADE_BUCKET_COUNT
 #define CLASSIFY_BUCKET_NONE CLASSIFY_BUCKET_COUNT
 
+#define CLASSIFY_SKY_CLEAR_INPUTS   1u
+#define CLASSIFY_SKY_CLEAR_EMISSION 2u
+#define CLASSIFY_SKY_CLEAR_REBLUR   4u
+#define CLASSIFY_SKY_CLEAR_RR       8u
+
 layout(local_size_x = 8, local_size_y = 8) in;
 
 layout(push_constant) uniform ShadePush
 {
     uint tile_cap;
-    uint pad0;
+    uint sky_clear_mask;
     uint pad1;
     uint pad2;
 } shade_pc;
@@ -85,7 +90,14 @@ layout(set = 0, binding = 0, std140) uniform PrimaryUniforms
     vec4 fp_depth_range;
 } primary_u;
 
+layout(set = 0, binding = 2, rgba32ui) uniform writeonly uimage2D out_inputs;
+layout(set = 0, binding = 5, rg32ui) uniform writeonly uimage2D out_reblur_guide;
+layout(set = 0, binding = 6) uniform writeonly image2D out_emission;
 layout(set = 0, binding = 9) uniform utexture2D in_visbuf;
+layout(set = 0, binding = 15) uniform writeonly image2D out_rr_normal;
+layout(set = 0, binding = 16) uniform writeonly image2D out_rr_diffuse;
+layout(set = 0, binding = 17) uniform writeonly image2D out_rr_specular;
+layout(set = 0, binding = 18) uniform writeonly image2D out_rr_depth;
 
 layout(set = 0, binding = 10, std430) writeonly buffer ShadeTileQueue
 {
@@ -142,20 +154,20 @@ uvec2 classify_swizzle_wg(uvec2 wg, uvec2 num_wg)
 uint classify_pixel_bucket(uint built_id, uint prim_id, bool is_fp)
 {
     if (built_id >= SCENE_INSTANCES_MOST)
-        return CLASSIFY_BUCKET_FAST;
+        return CLASSIFY_BUCKET_NONE;
     uint scene_inst_base = primary_u.scene_at.x + SCENE_INSTANCE_OFFSET + primary_u.scene_at.y * SCENE_INSTANCE_COPY;
     uint prev_at = scene_inst_base + SCENE_INSTANCE_PREV_LOCAL_OFFSET + built_id * SCENE_INSTANCE_PREV_WORDS;
     uint mesh_kind = table.words[prev_at + SCENE_INSTANCE_PREV_MESH_KIND];
     uint mesh = mesh_kind & 0xFFFFu;
     uint kind = mesh_kind >> 16u;
     if (mesh == 0u || mesh >= CLASSIFY_HIT_MESHES)
-        return CLASSIFY_BUCKET_FAST;
+        return CLASSIFY_BUCKET_NONE;
     uint record = mesh << 2u;
     uint corners_base = table.words[record + 0u];
     uint attributes = table.words[record + 1u];
     uint materials_base = table.words[record + 2u];
-    if (corners_base == 0u || attributes <= corners_base || prim_id * 3u >= (attributes - corners_base))
-        return CLASSIFY_BUCKET_FAST;
+    if (corners_base == 0u || attributes <= corners_base || prim_id >= (attributes - corners_base) / 3u)
+        return CLASSIFY_BUCKET_NONE;
     uint mat_word = table.words[materials_base + (prim_id >> 1u)];
     uint mat_id = (mat_word >> ((prim_id & 1u) << 4u)) & 0xFFFFu;
     if (mat_id >= CLASSIFY_PBR_MATERIALS_MAX)
@@ -218,6 +230,25 @@ void enqueue_bucket_tile(uint k, uint packed_wg, uint m_lo, uint m_hi, uint tile
     }
 }
 
+void classify_clear_sky(ivec2 pixel, uint cm)
+{
+    if ((cm & CLASSIFY_SKY_CLEAR_INPUTS) != 0u)
+        imageStore(out_inputs, pixel, uvec4(0u));
+    if ((cm & CLASSIFY_SKY_CLEAR_EMISSION) != 0u)
+        imageStore(out_emission, pixel, vec4(0.0));
+    if ((cm & CLASSIFY_SKY_CLEAR_REBLUR) != 0u)
+        imageStore(out_reblur_guide, pixel, uvec4(0u));
+    if ((cm & CLASSIFY_SKY_CLEAR_RR) != 0u)
+    {
+        // Exact match to di_write_rr_guides_empty() sky constants:
+        //   normal=(0,0,0,1), diffuse=(0.5,0.5,0.5,0), spec=(0,0,0,1), depth=(65504,0,0,0).
+        imageStore(out_rr_normal, pixel, vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(out_rr_diffuse, pixel, vec4(0.5, 0.5, 0.5, 0.0));
+        imageStore(out_rr_specular, pixel, vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(out_rr_depth, pixel, vec4(65504.0, 0.0, 0.0, 0.0));
+    }
+}
+
 void main()
 {
     uint lid = gl_LocalInvocationIndex;
@@ -234,6 +265,8 @@ void main()
             bool is_fp = (vis.x & 0x80000000u) != 0u;
             bucket = classify_pixel_bucket(raw_id - 1u, vis.y, is_fp);
         }
+        if (bucket == CLASSIFY_BUCKET_NONE && shade_pc.sky_clear_mask != 0u)
+            classify_clear_sky(pixel, shade_pc.sky_clear_mask);
     }
 
     uint local_bit = (bucket < CLASSIFY_BUCKET_COUNT) ? (1u << bucket) : 0u;
