@@ -172,10 +172,12 @@ symbols in this file:
 #include "rasterizer/xbox/shader_transparent_chicago_preprocessor.h"
 #include "view_fov.h" /* port: port/linux/game/view_fov.c */
 #include "draw_bounds.h" /* port: port/linux/game/draw_bounds.c */
+#include "mcc_cache.h" /* port: port/linux/game/mcc_cache.h */
 int lt_lights_pass_on(void); /* port: port/linux/game/lt_lights.h, the ray-traced lighting on */
 int lt_lights_skip_fake_volume_cone(void const *shader); /* port: port/linux/game/lt_lights.c */
-/* port: a static BSP glass or water group's bounds (below) */
+/* port: a static BSP glass/water or dynamic object glass group's bounds (below) */
 static boolean transparent_structure_bounds(struct transparent_geometry_group const *group, real bounds[2][3]);
+static boolean transparent_model_draw_bounds(struct transparent_geometry_group const *group, real bounds[2][3]);
 
 /* ---------- constants */
 
@@ -1694,26 +1696,40 @@ void rasterizer_transparent_geometry_group_draw(
 
 					/* port: (display.hdr's, until the group is drawn) */
 					halo_hdr_draw_kind(transparent_hdr_kind(group));
-					/* port: a static BSP glass or water group's draws bounded
-					by its vertices' box (draw_bounds.c): the same pixels, only
-					its draws' work narrowed (the ray-traced lighting's glass and
-					water layers, traced within the draw's scissor) */
-					if (!bounded && transparent_structure_bounds(group, bounds))
+					/* port: a static BSP glass/water or dynamic object glass
+					group's draws bounded by its vertices' box (draw_bounds.c):
+					the same pixels, only its draws' work narrowed (the
+					ray-traced lighting's glass and water layers, traced within
+					the draw's scissor) */
+					if (!bounded)
 					{
-						real low[3], high[3];
-						real_point3d middle;
+						real pad = 0.0f;
 
-						middle.x = 0.5f * (bounds[0][0] + bounds[1][0]);
-						middle.y = 0.5f * (bounds[0][1] + bounds[1][1]);
-						middle.z = 0.5f * (bounds[0][2] + bounds[1][2]);
-						low[0] = bounds[0][0] - middle.x;
-						low[1] = bounds[0][1] - middle.y;
-						low[2] = bounds[0][2] - middle.z;
-						high[0] = bounds[1][0] - middle.x;
-						high[1] = bounds[1][1] - middle.y;
-						high[2] = bounds[1][2] - middle.z;
-						draw_bounds_box(&middle, global_forward3d, global_left3d, global_up3d, low, high);
-						bounded = TRUE;
+						if (transparent_structure_bounds(group, bounds))
+						{
+							bounded = TRUE;
+						}
+						else if (transparent_model_draw_bounds(group, bounds))
+						{
+							pad = 0.05f;
+							bounded = TRUE;
+						}
+						if (bounded)
+						{
+							real low[3], high[3];
+							real_point3d middle;
+
+							middle.x = 0.5f * (bounds[0][0] + bounds[1][0]);
+							middle.y = 0.5f * (bounds[0][1] + bounds[1][1]);
+							middle.z = 0.5f * (bounds[0][2] + bounds[1][2]);
+							low[0] = bounds[0][0] - middle.x - pad;
+							low[1] = bounds[0][1] - middle.y - pad;
+							low[2] = bounds[0][2] - middle.z - pad;
+							high[0] = bounds[1][0] - middle.x + pad;
+							high[1] = bounds[1][1] - middle.y + pad;
+							high[2] = bounds[1][2] - middle.z + pad;
+							draw_bounds_box(&middle, global_forward3d, global_left3d, global_up3d, low, high);
+						}
 					}
 					/* port: debug.render_marks: the group's object, shader or
 					maker (port/linux/game/render_marks.c) */
@@ -1732,7 +1748,11 @@ void rasterizer_transparent_geometry_group_draw(
 							{
 								case _render_model_effect_type_active_camouflage:
 									if (rasterizer_xbox_transparent_geometry_globals.test_no_more_active_camo)
+									{
+										if (bounded)
+											draw_bounds_none();
 										return;
+									}
 
 									rasterizer_active_camouflage_draw(group);
 									break;
@@ -4134,25 +4154,40 @@ static boolean transparent_structure_bounds(struct transparent_geometry_group co
 	return valid;
 }
 
-/* port: bound the actual skinned positions once per group, only when planar
-   glass is queued. Unsupported or invalid geometry retains centroid sorting. */
-static boolean transparent_model_world_bounds(
-	struct transparent_geometry_group const *group, real bounds[2][3])
+/* port: bound the actual skinned positions of a world-space dynamic model
+   transparent group (handling many-node CE/MCC/mod part palettes identically
+   to rasterizer_model_part_skinning). */
+static boolean transparent_model_world_bounds_internal(
+	struct transparent_geometry_group const *group,
+	real bounds[2][3],
+	boolean allow_unsorted)
 {
+	extern short custom_edition_part_palette(struct vertex_buffer const *vertex_buffer, byte const **nodes);
 	struct vertex_buffer const *vertices = group->vertex_buffer;
 	real_matrix4x3 const *matrices = group->node_matrices;
+	unsigned long allowed_flags =
+		FLAG(_rasterizer_geometry_no_fog_bit) |
+		FLAG(_rasterizer_geometry_atmospheric_fog_but_no_planar_fog_bit) |
+		FLAG(_rasterizer_geometry_parts_define_local_nodes_bit);
+	byte const *local_nodes = NULL;
+	short local_node_count = 0;
 	byte *data = NULL;
 	long i, k, stride;
 	boolean valid = TRUE;
 
+	if (allow_unsorted)
+	{
+		allowed_flags |=
+			FLAG(_rasterizer_geometry_no_sort_bit) |
+			FLAG(_rasterizer_geometry_no_queue_bit);
+	}
 	if (!group->shader || !shader_type_is_transparent(group->shader->base.type) ||
 		!shader_type_is_valid_for_model(group->shader->base.type) ||
 		group->shader->base.type == _shader_type_transparent_water ||
 		shader_is_water_decal(group->shader) || group->effect_type ||
 		group->cortana_hack || group->active_camouflage_transparent_source_object_index ||
-		(group->geometry_flags & ~(FLAG(_rasterizer_geometry_no_fog_bit) |
-			FLAG(_rasterizer_geometry_atmospheric_fog_but_no_planar_fog_bit) |
-			FLAG(_rasterizer_geometry_parts_define_local_nodes_bit))) ||
+		group->dynamic_vertex_buffer_index != NONE ||
+		(group->geometry_flags & ~allowed_flags) ||
 		!vertices || !vertices->hardware_format || vertices->offset || vertices->count <= 0 ||
 		vertices->count > UNSIGNED_SHORT_MAX || !matrices || group->node_matrix_count <= 0 ||
 		group->node_matrix_count > MAXIMUM_NODES_PER_MODEL ||
@@ -4161,11 +4196,28 @@ static boolean transparent_model_world_bounds(
 	{
 		return FALSE;
 	}
+	if (group->node_matrix_count >= RASTERIZER_MAXIMUM_NODES_PER_MODEL)
+	{
+		byte const *mcc_nodes = NULL;
+		short mcc_count;
+
+		local_node_count = custom_edition_part_palette(vertices, &local_nodes);
+		mcc_count = mcc_cache_part_palette(vertices, &mcc_nodes);
+		if (mcc_count > 0 && mcc_nodes)
+		{
+			local_node_count = mcc_count;
+			local_nodes = mcc_nodes;
+		}
+		if (local_node_count <= 0 || !local_nodes)
+		{
+			return FALSE;
+		}
+	}
 	stride = rasterizer_geometry_get_vertex_size(vertices->type);
 	IDirect3DVertexBuffer8_Lock(vertices->hardware_format, 0, 0, &data, D3DLOCK_READONLY);
 	if (!data)
 	{
-		valid = FALSE;
+		return FALSE;
 	}
 	for (i = 0; valid && i < vertices->count; ++i)
 	{
@@ -4217,12 +4269,24 @@ static boolean transparent_model_world_bounds(
 				}
 				else if (weights[node] > 0)
 				{
-					if (!VALID_INDEX(nodes[node], group->node_matrix_count))
+					short matrix_index = nodes[node];
+
+					if (local_nodes)
+					{
+						if (!VALID_INDEX(matrix_index, local_node_count) ||
+							matrix_index >= RASTERIZER_MAXIMUM_NODES_PER_MODEL - 1)
+						{
+							valid = FALSE;
+							break;
+						}
+						matrix_index = (short)MIN(local_nodes[matrix_index], group->node_matrix_count - 1);
+					}
+					else if (!VALID_INDEX(matrix_index, group->node_matrix_count))
 					{
 						valid = FALSE;
 						break;
 					}
-					matrix4x3_transform_point(matrices + nodes[node], point, &transformed);
+					matrix4x3_transform_point(matrices + matrix_index, point, &transformed);
 					world.x += weights[node] * transformed.x;
 					world.y += weights[node] * transformed.y;
 					world.z += weights[node] * transformed.z;
@@ -4242,6 +4306,28 @@ static boolean transparent_model_world_bounds(
 	}
 	IDirect3DVertexBuffer8_Unlock(vertices->hardware_format);
 	return valid;
+}
+
+/* port: bound the actual skinned positions once per group, only when planar
+   glass is queued. Unsupported or invalid geometry retains centroid sorting. */
+static boolean transparent_model_world_bounds(
+	struct transparent_geometry_group const *group, real bounds[2][3])
+{
+	return transparent_model_world_bounds_internal(group, bounds, FALSE);
+}
+
+/* port: tight world-space bounds for a dynamic object's transparent glass
+   group (the only dynamic model shader in this pass that traces RT
+   reflections), excluding first-person, sky, viewspace, no-zbuffer, and
+   special model effects. */
+static boolean transparent_model_draw_bounds(
+	struct transparent_geometry_group const *group, real bounds[2][3])
+{
+	if (!group->shader || group->shader->base.type != _shader_type_transparent_glass)
+	{
+		return FALSE;
+	}
+	return transparent_model_world_bounds_internal(group, bounds, TRUE);
 }
 
 /* port: the whole model block must lie on one side. Touching the plane within
