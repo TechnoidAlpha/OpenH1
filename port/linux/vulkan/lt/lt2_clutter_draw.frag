@@ -44,17 +44,19 @@ layout(location = 1) out vec4 emission;
 layout(location = 2) out uvec4 inputs;
 layout(location = 3) out uvec4 guides;
 
-// Wave 60A: Optional direct canonical guide writes (storage images bound when fragmentStoresAndAtomics is active).
-// Controlled by bits 2..5 of v_pt_flags (cc.global_meta.w):
+// Wave 60A/75C: Optional direct canonical guide & motion writes (storage images bound when fragmentStoresAndAtomics is active).
+// Controlled by bits 2..6 of v_pt_flags (cc.global_meta.w):
 //   bit 2 (4u)  = WRITE_REBLUR_GUIDE (8 B/px RG32_UINT canonical ReBLUR guide)
 //   bit 3 (8u)  = WRITE_RR_GUIDES    (20 B/px DLSS-RR guides)
 //   bit 4 (16u) = RR_CLEAN_GUIDES
 //   bit 5 (32u) = RR_RESTIR_SPEC
+//   bit 6 (64u) = WRITE_MOTION       (4 B/px RG16F final motion vectors)
 layout(set = 0, binding = 6, rg32ui) uniform writeonly uimage2D out_reblur_guide;
 layout(set = 0, binding = 7) uniform writeonly image2D out_rr_normal;
 layout(set = 0, binding = 8) uniform writeonly image2D out_rr_diffuse;
 layout(set = 0, binding = 9) uniform writeonly image2D out_rr_specular;
 layout(set = 0, binding = 10) uniform writeonly image2D out_rr_depth;
+layout(set = 0, binding = 11, rg16f) uniform writeonly image2D out_motion;
 
 #define PT_SURF_FLAG_HAS_MAT 0x20u
 #define GUIDES_MATERIAL_MARK 0x8000u
@@ -694,5 +696,46 @@ void main()
         imageStore(out_rr_diffuse, pixel, vec4(rr_diff, 1.0));
         imageStore(out_rr_specular, pixel, vec4(gs, 1.0));
         imageStore(out_rr_depth, pixel, vec4(z_view, 0.0, 0.0, 0.0));
+    }
+    // Wave 75C: Direct RG16F motion vectors matching lt2_motion_resolve.frag bit-for-bit
+    // for both wind-animated 3D grass blades and static micro-clutter (pebbles, shells, scree).
+    if ((v_pt_flags & 64u) != 0u)
+    {
+        ivec2 pixel = ivec2(gl_FragCoord.xy);
+        vec2 mv = vec2(0.0);
+        if (cc.trail_meta.y != 0u)
+        {
+            vec3 mc, mp;
+            if (is_grass)
+            {
+                mc = v_motion_curr;
+                mp = v_motion_prev;
+            }
+            else
+            {
+                vec4 p4 = vec4(v_world_pos, 1.0);
+                vec3 cv = vec3(
+                    dot(cc.world_to_clip[0], p4),
+                    dot(cc.world_to_clip[1], p4),
+                    dot(cc.world_to_clip[3], p4));
+                mc = vec3(
+                    cv.x + cc.fade_params.z * cv.z,
+                    -(cv.y + cc.fade_params.w * cv.z),
+                    cv.z);
+                mp = vec3(
+                    dot(cc.prev_world_to_clip[0], p4),
+                    dot(cc.prev_world_to_clip[1], p4),
+                    dot(cc.prev_world_to_clip[3], p4));
+            }
+            if (mc.z > 0.0 && mp.z > 0.0)
+            {
+                vec2 now = mc.xy / mc.z;
+                vec2 before = mp.xy / mp.z;
+                vec2 d = (before - now) * vec2(0.5, -0.5);
+                if (!any(isnan(d)) && !any(isinf(d)))
+                    mv = d;
+            }
+        }
+        imageStore(out_motion, pixel, vec4(mv, 0.0, 0.0));
     }
 }

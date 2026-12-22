@@ -1149,12 +1149,35 @@ static struct xgpu_vulkan_image *motion_image(struct xgpu_vulkan_image *image, u
 	memset(&description, 0, sizeof(description));
 	description.type = XGPU_VULKAN_IMAGE_2D;
 	description.format = format;
-	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET;
+	/* Wave 75C: RG16F motion target supports direct compute/fragment imageStore in Mode 2 VisBuf
+	 * while retaining TARGET usage for fallback motion_pass_draw(). */
+	description.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET |
+		(format == XGPU_VULKAN_FORMAT_RG16F ? XGPU_VULKAN_USAGE_COMPUTE : 0u);
 	description.width = width;
 	description.height = height;
 	description.depth_or_layers = 1;
 	description.levels = 1;
 	return xgpu_vulkan_image_create(&description);
+}
+
+static int motion_resolve_seen;
+static uint64_t motion_last_resolve_frame;
+
+/* Wave 75C: Provide the RG16F motion image to Mode 2 VisBuf primary shading so
+ * classify/shade/clutter write final motion vectors directly in-register and
+ * XGPU_MOTION_RESOLVE can skip its full-screen G-buffer read pass. Only active
+ * when XGPU_MOTION_RESOLVE ran on the prior frame (zero overhead when TAA is off). */
+struct xgpu_vulkan_image *vkstream_motion_for_primary(uint32_t width, uint32_t height)
+{
+	uint64_t frame;
+
+	if (!vkstream_motion.on || !width || !height)
+		return NULL;
+	frame = xgpu_vulkan_frame_number();
+	if (!motion_resolve_seen || frame < motion_last_resolve_frame || frame > motion_last_resolve_frame + 1u)
+		return NULL;
+	vkstream_motion.motion = motion_image(vkstream_motion.motion, XGPU_VULKAN_FORMAT_RG16F, width, height);
+	return vkstream_motion.motion;
 }
 
 /* 1x1 RGBA32F zero image bound as objects_texture in XGPU_MOTION_RESOLVE when
@@ -1560,64 +1583,84 @@ void vkstream_cmd_motion(void *context, const struct xgpu_stream_motion *record)
 			vkstream_motion.drawn_written = 0;
 			return;
 		}
-		xgpu_vulkan_pass_owner(PASS_OWNER_MOTION);
-		vkstream_motion.motion = motion_image(vkstream_motion.motion, XGPU_VULKAN_FORMAT_RG16F, target->width, target->height);
-		if (vkstream_motion.motion)
 		{
-			memset(&uniforms, 0, sizeof(uniforms));
-			uniforms.metrics[0] = 1.0f / (float)target->width;
-			uniforms.metrics[1] = 1.0f / (float)target->height;
-			uniforms.metrics[2] = (float)target->width;
-			uniforms.metrics[3] = (float)target->height;
-			uniforms.window[0] = (float)record->pass.corners[0];
-			uniforms.window[1] = (float)record->pass.corners[1];
-			uniforms.window[2] = (float)(record->pass.corners[2] - record->pass.corners[0]);
-			uniforms.window[3] = (float)(record->pass.corners[3] - record->pass.corners[1]);
-			memcpy(uniforms.reproject, record->pass.reproject, sizeof(uniforms.reproject));
-			memcpy(uniforms.motion, record->pass.motion, sizeof(uniforms.motion));
-			uniforms.motion[2] = XGPU_VULKAN_REVERSED_DEPTH ? 1.0f : 0.0f;
-			vkstream_target_resolve(depth);
-			{
-				VkShaderModule resolve_lt2 = VK_NULL_HANDLE;
-				struct xgpu_vulkan_image *resolve_prepass_depth =
-					vkstream_prepass.direct_depth && !vkstream_prepass.motion_depth_snapshotted ? depth->image : vkstream_prepass.depth;
+			uint64_t frame_num = xgpu_vulkan_frame_number();
+			int direct_motion_ok = 0;
 
-				if (vkstream_material->models_motion_skipped && vkstream_prepass.inputs && vkstream_prepass.guides && resolve_prepass_depth &&
-					xgpu_vulkan_image_description(vkstream_prepass.inputs)->width == target->width &&
-					xgpu_vulkan_image_description(vkstream_prepass.inputs)->height == target->height &&
-					xgpu_vulkan_image_description(vkstream_prepass.guides)->width == target->width &&
-					xgpu_vulkan_image_description(vkstream_prepass.guides)->height == target->height &&
-					xgpu_vulkan_image_description(resolve_prepass_depth)->width == target->width &&
-					xgpu_vulkan_image_description(resolve_prepass_depth)->height == target->height)
-					resolve_lt2 = vkstream_motion_resolve_lt2_shader();
-				if (resolve_lt2 != VK_NULL_HANDLE)
-				{
-					/* Wave 73B: bounds.x=1 skips redundant prepass_depth fetch when direct_depth
-					 * aliases depth->image; bounds.y=1 skips objects_texture when drawn_written==0. */
-					uniforms.bounds[0] = (resolve_prepass_depth == depth->image) ? 1.0f : 0.0f;
-					uniforms.bounds[1] = vkstream_motion.drawn_written ? 0.0f : 1.0f;
-					motion_pass_draw(resolve_lt2, vkstream_motion.motion, 15, rectangle, objects_image, depth->image,
-						vkstream_prepass.inputs, vkstream_prepass.guides, resolve_prepass_depth, &uniforms);
-				}
-				else
-					motion_pass_draw(vkstream_motion.resolve, vkstream_motion.motion, 15, rectangle, objects_image, depth->image,
-						NULL, NULL, NULL, &uniforms);
-			}
-			vkstream_material->models_motion_skipped = 0;
-			/* (debug.motion_vectors: drawn over the view) */
-			if (record->pass.jitter[2] != 0.0f)
+			xgpu_vulkan_pass_owner(PASS_OWNER_MOTION);
+			vkstream_motion.motion = motion_image(vkstream_motion.motion, XGPU_VULKAN_FORMAT_RG16F, target->width, target->height);
+			if (vkstream_motion.motion)
 			{
-				target->written++;
-				xgpu_vulkan_lt2_bloom_invalidate_mip0();
-				motion_pass_draw(vkstream_motion.view, target->image, 7, rectangle, vkstream_motion.motion, NULL,
-					NULL, NULL, NULL, &uniforms);
+				motion_resolve_seen = 1;
+				motion_last_resolve_frame = frame_num;
+				direct_motion_ok = !vkstream_motion.drawn_written &&
+					!vkstream_motion.reset &&
+					vkstream_prepass.motion_direct_frame == frame_num &&
+					vkstream_prepass.motion_direct_depth_image == depth->image &&
+					!vkstream_prepass.motion_depth_snapshotted &&
+					depth->depth_writes == vkstream_prepass.end_depth_writes &&
+					xgpu_vulkan_lt2_primary_motion_ready(target->width, target->height, rectangle, frame_num);
+				if (!direct_motion_ok || record->pass.jitter[2] != 0.0f)
+				{
+					memset(&uniforms, 0, sizeof(uniforms));
+					uniforms.metrics[0] = 1.0f / (float)target->width;
+					uniforms.metrics[1] = 1.0f / (float)target->height;
+					uniforms.metrics[2] = (float)target->width;
+					uniforms.metrics[3] = (float)target->height;
+					uniforms.window[0] = (float)record->pass.corners[0];
+					uniforms.window[1] = (float)record->pass.corners[1];
+					uniforms.window[2] = (float)(record->pass.corners[2] - record->pass.corners[0]);
+					uniforms.window[3] = (float)(record->pass.corners[3] - record->pass.corners[1]);
+					memcpy(uniforms.reproject, record->pass.reproject, sizeof(uniforms.reproject));
+					memcpy(uniforms.motion, record->pass.motion, sizeof(uniforms.motion));
+					uniforms.motion[2] = XGPU_VULKAN_REVERSED_DEPTH ? 1.0f : 0.0f;
+				}
+				if (!direct_motion_ok)
+				{
+					VkShaderModule resolve_lt2 = VK_NULL_HANDLE;
+					struct xgpu_vulkan_image *resolve_prepass_depth =
+						vkstream_prepass.direct_depth && !vkstream_prepass.motion_depth_snapshotted ? depth->image : vkstream_prepass.depth;
+
+					vkstream_target_resolve(depth);
+					if (vkstream_material->models_motion_skipped && vkstream_prepass.inputs && vkstream_prepass.guides && resolve_prepass_depth &&
+						xgpu_vulkan_image_description(vkstream_prepass.inputs)->width == target->width &&
+						xgpu_vulkan_image_description(vkstream_prepass.inputs)->height == target->height &&
+						xgpu_vulkan_image_description(vkstream_prepass.guides)->width == target->width &&
+						xgpu_vulkan_image_description(vkstream_prepass.guides)->height == target->height &&
+						xgpu_vulkan_image_description(resolve_prepass_depth)->width == target->width &&
+						xgpu_vulkan_image_description(resolve_prepass_depth)->height == target->height)
+						resolve_lt2 = vkstream_motion_resolve_lt2_shader();
+					if (resolve_lt2 != VK_NULL_HANDLE)
+					{
+						/* Wave 73B: bounds.x=1 skips redundant prepass_depth fetch when direct_depth
+						 * aliases depth->image; bounds.y=1 skips objects_texture when drawn_written==0. */
+						uniforms.bounds[0] = (resolve_prepass_depth == depth->image) ? 1.0f : 0.0f;
+						uniforms.bounds[1] = vkstream_motion.drawn_written ? 0.0f : 1.0f;
+						motion_pass_draw(resolve_lt2, vkstream_motion.motion, 15, rectangle, objects_image, depth->image,
+							vkstream_prepass.inputs, vkstream_prepass.guides, resolve_prepass_depth, &uniforms);
+					}
+					else
+						motion_pass_draw(vkstream_motion.resolve, vkstream_motion.motion, 15, rectangle, objects_image, depth->image,
+							NULL, NULL, NULL, &uniforms);
+				}
+				vkstream_material->models_motion_skipped = 0;
+				/* (debug.motion_vectors: drawn over the view) */
+				if (record->pass.jitter[2] != 0.0f)
+				{
+					target->written++;
+					xgpu_vulkan_lt2_bloom_invalidate_mip0();
+					motion_pass_draw(vkstream_motion.view, target->image, 7, rectangle, vkstream_motion.motion, NULL,
+						NULL, NULL, NULL, &uniforms);
+				}
 			}
+			vkstream_motion.drawn_written = 0;
+			if (vkstream_pass_trace.active)
+				vkstream_pt_pass_trace_mark(direct_motion_ok ? "motion_resolve_direct" : "motion_resolve",
+					vkstream_motion.motion, NULL, vkstream_sky.category);
+			xgpu_vulkan_pass_owner(NULL);
+			if (!direct_motion_ok || record->pass.jitter[2] != 0.0f)
+				vkstream_targets_bind();
 		}
-		vkstream_motion.drawn_written = 0;
-		if (vkstream_pass_trace.active)
-			vkstream_pt_pass_trace_mark("motion_resolve", vkstream_motion.motion, NULL, vkstream_sky.category);
-		xgpu_vulkan_pass_owner(NULL);
-		vkstream_targets_bind();
 		return;
 	}
 	/* (display.temporal_aa "fsr": the window's opaque colour, for the

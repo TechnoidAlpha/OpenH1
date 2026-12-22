@@ -38,19 +38,22 @@
 #define PRIMARY_PT_SURF_FLAG_HAS_MAT 0x20u
 #define PRIMARY_PT_SURF_FLAG_SPEC 0x40u
 
-// Wave 60A: Direct canonical guide outputs written in-register during Mode 2 VisBuf shade:
+// Wave 60A/75C: Direct canonical guide & motion outputs written in-register during Mode 2 VisBuf shade:
 //   - binding 5  (out_reblur_guide): 8 B/px RG32_UINT ReBLUR geometric guide (AMD / ReBLUR path)
 //   - bindings 15..18 (out_rr_*):    20 B/px DLSS-RR guides (NVIDIA RTX 4090 DLSS-RR path)
+//   - binding 19 (out_motion):       4 B/px RG16F final motion vectors (eliminates XGPU_MOTION_RESOLVE)
 #define PRIMARY_FLAG_WRITE_REBLUR_GUIDE 32u
 #define PRIMARY_FLAG_WRITE_RR_GUIDES    64u
 #define PRIMARY_FLAG_RR_CLEAN_GUIDES    128u
 #define PRIMARY_FLAG_RR_RESTIR_SPEC     256u
+#define PRIMARY_FLAG_WRITE_MOTION       512u
 
 layout(set = 0, binding = 5, rg32ui) uniform writeonly uimage2D out_reblur_guide;
 layout(set = 0, binding = 15) uniform writeonly image2D out_rr_normal;
 layout(set = 0, binding = 16) uniform writeonly image2D out_rr_diffuse;
 layout(set = 0, binding = 17) uniform writeonly image2D out_rr_specular;
 layout(set = 0, binding = 18) uniform writeonly image2D out_rr_depth;
+layout(set = 0, binding = 19, rg16f) uniform writeonly image2D out_motion;
 
 vec3 primary_unfold(vec2 e)
 {
@@ -250,40 +253,40 @@ mat4x3 primary_load_xform(uint word_at)
     return mat4x3(vec3(r0.x, r1.x, r2.x), vec3(r0.y, r1.y, r2.y), vec3(r0.z, r1.z, r2.z), vec3(r0.w, r1.w, r2.w));
 }
 
-uint primary_motion_word(vec3 p_curr, vec3 p_prev, bool use_fp_cam, bool prev_inst_valid)
+uint primary_motion_eval(vec3 p_curr, vec3 p_prev, bool use_fp_cam, bool prev_inst_valid, out vec2 out_mv)
 {
+    out_mv = vec2(0.0);
     if (primary_u.counts.y == 0u)
         return use_fp_cam ? PRIMARY_GUIDES_MOTION_FLIP : 0u;
     if (use_fp_cam && (primary_u.fp_depth_range.w < 0.5 || !prev_inst_valid))
         return PRIMARY_GUIDES_MOTION_FLIP;
     vec4 p4_c = vec4(p_curr, 1.0);
     vec4 p4_p = vec4(p_prev, 1.0);
-    vec4 clip_c = use_fp_cam
-        ? vec4(
+    vec3 clip_c = use_fp_cam
+        ? vec3(
             dot(primary_u.fp_world_to_clip[0], p4_c),
             dot(primary_u.fp_world_to_clip[1], p4_c),
-            dot(primary_u.fp_world_to_clip[2], p4_c),
             dot(primary_u.fp_world_to_clip[3], p4_c))
-        : vec4(
+        : vec3(
             dot(primary_u.world_to_clip[0], p4_c),
             dot(primary_u.world_to_clip[1], p4_c),
-            dot(primary_u.world_to_clip[2], p4_c),
             dot(primary_u.world_to_clip[3], p4_c));
-    vec4 clip_p = use_fp_cam
-        ? vec4(
+    vec3 clip_p = use_fp_cam
+        ? vec3(
             dot(primary_u.fp_prev_world_to_clip[0], p4_p),
             dot(primary_u.fp_prev_world_to_clip[1], p4_p),
-            dot(primary_u.fp_prev_world_to_clip[2], p4_p),
             dot(primary_u.fp_prev_world_to_clip[3], p4_p))
-        : vec4(
+        : vec3(
             dot(primary_u.prev_world_to_clip[0], p4_p),
             dot(primary_u.prev_world_to_clip[1], p4_p),
-            dot(primary_u.prev_world_to_clip[2], p4_p),
             dot(primary_u.prev_world_to_clip[3], p4_p));
-    if (!(clip_c.w > 0.0 && clip_p.w > 0.0))
+    if (!(clip_c.z > 0.0 && clip_p.z > 0.0))
         return use_fp_cam ? PRIMARY_GUIDES_MOTION_FLIP : 0u;
-    vec2 now = clip_c.xy / clip_c.w;
-    vec2 before = clip_p.xy / clip_p.w;
+    vec2 now = clip_c.xy / clip_c.z;
+    vec2 before = clip_p.xy / clip_p.z;
+    // Direct RG16F motion vector: prev_uv - curr_uv = (before - now) * vec2(0.5, -0.5),
+    // matching lt2_motion_resolve.frag bit-for-bit without ±0.25 snorm16 quantization.
+    out_mv = (before - now) * vec2(0.5, -0.5);
     vec2 moved = (now - before) * primary_u.depth_motion.zw;
     vec2 sz = abs(moved);
     if (use_fp_cam)
@@ -611,6 +614,27 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
     const uint out_owner = 0u;
     const bool fp_hit = false;
     const uint motion_w = 0u;
+    // Wave 75C: Emit direct RG16F static-BSP motion before pt_eval_canonical_pbr so
+    // temporary clip registers die immediately (+0 peak VGPRs in terrain.comp).
+    if ((primary_u.counts.z & PRIMARY_FLAG_WRITE_MOTION) != 0u)
+    {
+        vec2 mv = vec2(0.0);
+        if (primary_u.counts.y != 0u)
+        {
+            vec4 p4 = vec4(p_curr, 1.0);
+            vec3 cc_m = vec3(
+                dot(primary_u.world_to_clip[0], p4),
+                dot(primary_u.world_to_clip[1], p4),
+                dot(primary_u.world_to_clip[3], p4));
+            vec3 cp_m = vec3(
+                dot(primary_u.prev_world_to_clip[0], p4),
+                dot(primary_u.prev_world_to_clip[1], p4),
+                dot(primary_u.prev_world_to_clip[3], p4));
+            if (cc_m.z > 0.0 && cp_m.z > 0.0)
+                mv = (cp_m.xy / cp_m.z - cc_m.xy / cc_m.z) * vec2(0.5, -0.5);
+        }
+        imageStore(out_motion, pixel, vec4(mv, 0.0, 0.0));
+    }
 #else
     uint out_owner = is_bsp ? 0u : table.words[prev_at + SCENE_INSTANCE_PREV_OWNER];
     bool fp_hit = is_fp || ((out_owner & 0xFFFFu) == 65535u);
@@ -626,7 +650,9 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
 
     // Static BSP has zero object motion: skip prev_to_world SSBO loads (48B) and mat4x3 multiplies.
     // Dynamic models evaluate prev_to_world * vec4(p_prev_local, 1.0) once (w.x+w.y+w.z == 1.0).
+    // Wave 75C: Store direct RG16F motion right here before pt_eval_canonical_pbr (+0 peak VGPRs).
     uint motion_w = 0u;
+    vec2 direct_mv = vec2(0.0);
     if (!is_bsp)
     {
         if (primary_u.counts.y == 0u)
@@ -636,6 +662,11 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
         else if (use_fp_cam && (primary_u.fp_depth_range.w < 0.5 || !prev_inst_valid))
         {
             motion_w = PRIMARY_GUIDES_MOTION_FLIP;
+        }
+        else if (fp_hit && !use_fp_cam)
+        {
+            // First-person weapon pixel without FP camera: never fall through to world-camera MVs.
+            motion_w = 0u;
         }
         else
         {
@@ -678,9 +709,25 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
             }
             mat4x3 prev_to_world = primary_load_xform(prev_at + SCENE_INSTANCE_PREV_TRANSFORM);
             vec3 p_prev = prev_to_world * vec4(p_prev_local, 1.0);
-            motion_w = primary_motion_word(p_curr, p_prev, use_fp_cam, prev_inst_valid);
+            motion_w = primary_motion_eval(p_curr, p_prev, use_fp_cam, prev_inst_valid, direct_mv);
         }
     }
+    else if ((primary_u.counts.z & PRIMARY_FLAG_WRITE_MOTION) != 0u && primary_u.counts.y != 0u)
+    {
+        vec4 p4 = vec4(p_curr, 1.0);
+        vec3 cc_m = vec3(
+            dot(primary_u.world_to_clip[0], p4),
+            dot(primary_u.world_to_clip[1], p4),
+            dot(primary_u.world_to_clip[3], p4));
+        vec3 cp_m = vec3(
+            dot(primary_u.prev_world_to_clip[0], p4),
+            dot(primary_u.prev_world_to_clip[1], p4),
+            dot(primary_u.prev_world_to_clip[3], p4));
+        if (cc_m.z > 0.0 && cp_m.z > 0.0)
+            direct_mv = (cp_m.xy / cp_m.z - cc_m.xy / cc_m.z) * vec2(0.5, -0.5);
+    }
+    if ((primary_u.counts.z & PRIMARY_FLAG_WRITE_MOTION) != 0u)
+        imageStore(out_motion, pixel, vec4(direct_mv, 0.0, 0.0));
 #endif // !PT_SURFACE_BSP_ONLY
     uint index = material + 1u;
 

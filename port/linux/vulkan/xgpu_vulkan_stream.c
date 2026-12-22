@@ -1044,6 +1044,11 @@ static void target_forget(uint32_t number)
 		vkstream_motion.drawn_dirty = 0;
 		vkstream_motion.drawn_written = 0;
 	}
+	if (vkstream_prepass.motion_direct_depth_image == target->image)
+	{
+		vkstream_prepass.motion_direct_frame = 0;
+		vkstream_prepass.motion_direct_depth_image = NULL;
+	}
 	if (vkstream_prepass.primed_depth == number)
 	{
 		vkstream_prepass.primed_depth = 0;
@@ -3372,6 +3377,8 @@ static void stream_frame_end(void *context)
 	material.models_motion_skipped = 0;
 	vkstream_prepass.direct_depth = 0;
 	vkstream_prepass.primary_drawn = 0;
+	vkstream_prepass.motion_direct_frame = 0;
+	vkstream_prepass.motion_direct_depth_image = NULL;
 	vkstream_prepass.motion_depth_snapshotted = 0;
 	vkstream_prepass.replay_needed = 0;
 	vkstream_motion.drawn_dirty = 0;

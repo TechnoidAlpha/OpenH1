@@ -1898,6 +1898,8 @@ void vkstream_world_ao_prepass(void *context, const struct xgpu_stream_world_ao_
 		vkstream_material->models_motion_skipped = 0;
 		vkstream_prepass.direct_depth = 0;
 		vkstream_prepass.end_depth_writes = 0;
+		vkstream_prepass.motion_direct_frame = 0;
+		vkstream_prepass.motion_direct_depth_image = NULL;
 		vkstream_prepass.motion_depth_snapshotted = 0;
 		vkstream_prepass.replay_needed = 0;
 		vkstream_prepass.pt_wait_lattice = 0;
@@ -2392,6 +2394,8 @@ void vkstream_world_ao_prepass(void *context, const struct xgpu_stream_world_ao_
 				depth_now->written++;
 				depth_now->depth_writes++;
 				vkstream_prepass.end_depth_writes = depth_now->depth_writes;
+				vkstream_prepass.motion_direct_frame = xgpu_vulkan_frame_number();
+				vkstream_prepass.motion_direct_depth_image = depth_now->image;
 				vkstream_prepass.motion_depth_snapshotted = 0;
 				vkstream_material->walk_depth = vkstream_prepass.primed_depth;
 				vkstream_material->walk_depth_image = depth_now->image;
@@ -2476,6 +2480,8 @@ void vkstream_world_ao_prepass(void *context, const struct xgpu_stream_world_ao_
 				depth->written++;
 				depth->depth_writes++;
 				vkstream_prepass.end_depth_writes = depth->depth_writes;
+				vkstream_prepass.motion_direct_frame = xgpu_vulkan_frame_number();
+				vkstream_prepass.motion_direct_depth_image = depth->image;
 				vkstream_prepass.motion_depth_snapshotted = 0;
 				vkstream_material->walk_depth = vkstream_prepass.primed_depth;
 				vkstream_material->walk_depth_image = depth->image;

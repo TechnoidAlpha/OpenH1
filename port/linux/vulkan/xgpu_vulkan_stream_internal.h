@@ -516,6 +516,8 @@ struct vkstream_prepass_state
 	and count of Pass-1 events requiring Pass-2 walk_replay */
 	int direct_depth;
 	uint64_t end_depth_writes;
+	uint64_t motion_direct_frame;
+	struct xgpu_vulkan_image *motion_direct_depth_image;
 	int motion_depth_snapshotted;
 	uint32_t replay_needed;
 	uint32_t begin_color, begin_depth, begin_samples, begin_views, begin_base;
