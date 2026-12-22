@@ -856,6 +856,12 @@ static boolean setting_write(char const *name, char const *value)
 		return settings_weapon_write(settings_weapon_value(name), value);
 	if (!strcmp(name, RENDER_RESOLUTION_SETTING))
 		return render_resolution_write(value);
+	if (!strcmp(name, "display.ray_traced_lighting"))
+	{
+		if (!setting_config_write("display.graphics", !strcmp(value, "true") ? "enhanced" : "classic"))
+			return FALSE;
+		return setting_config_write(name, value);
+	}
 	if (strncmp(name, "profile.", 8))
 		return setting_config_write(name, value);
 	for (index = 0; index < NUMBEROF(profile_settings); index++)

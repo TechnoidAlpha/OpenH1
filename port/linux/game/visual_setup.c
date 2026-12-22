@@ -47,7 +47,6 @@ extern int z_uncompress(unsigned char *destination, unsigned long *destination_s
 enum
 {
 	_visual_choice_path_tracing = 0,
-	_visual_choice_enhanced,
 	_visual_choice_classic,
 	NUMBER_OF_VISUAL_SETUP_CHOICES
 };
@@ -146,12 +145,12 @@ int visual_setup_value(char const *name, char *value, unsigned long size)
 	}
 	else if (!strcmp(name, "visual_setup.focus"))
 	{
-		snprintf(value, size, "%s", rt_rec ? "pt" : "enhanced");
+		snprintf(value, size, "%s", rt_rec ? "pt" : "classic");
 	}
 	else if (!strcmp(name, "visual_setup.pt.badge"))
 	{
 		if (rt_rec)
-			snprintf(value, size, "PURE EYE CANDY");
+			snprintf(value, size, "RECOMMENDED \xC2\xB7 EYE CANDY");
 		else if (rt)
 			snprintf(value, size, "EYE CANDY \xC2\xB7 HEAVY");
 		else
@@ -174,21 +173,12 @@ int visual_setup_value(char const *name, char *value, unsigned long size)
 		if (!rt)
 			snprintf(value, size, "yes");
 	}
-	else if (!strcmp(name, "visual_setup.enhanced.badge"))
-	{
-		if (!rt_rec)
-			snprintf(value, size, "RECOMMENDED");
-		else
-			snprintf(value, size, "TASTEFUL IMPROVEMENTS");
-	}
-	else if (!strcmp(name, "visual_setup.enhanced.subtitle"))
-	{
-		snprintf(value, size,
-			"Modern high-res visuals, per-pixel lighting, and maximum frame rates.");
-	}
 	else if (!strcmp(name, "visual_setup.classic.badge"))
 	{
-		snprintf(value, size, "2001 XBOX \xC2\xB7 ANY PC");
+		if (!rt_rec)
+			snprintf(value, size, "2001 XBOX \xC2\xB7 RECOMMENDED");
+		else
+			snprintf(value, size, "2001 XBOX \xC2\xB7 ANY PC");
 	}
 	else if (!strcmp(name, "visual_setup.classic.subtitle"))
 	{
@@ -227,14 +217,6 @@ static int visual_setup_apply_choice(short pick)
 		platform_log("visual_setup: selected Path Tracing");
 		return TRUE;
 	}
-	if (pick == _visual_choice_enhanced)
-	{
-		config_write("display.graphics", "enhanced");
-		config_write("display.ray_traced_lighting", "false");
-		config_write("display.setup_completed", "true");
-		platform_log("visual_setup: selected Enhanced");
-		return TRUE;
-	}
 	if (pick == _visual_choice_classic)
 	{
 		config_write("display.graphics", "classic");
@@ -263,13 +245,11 @@ int visual_setup_action(struct widget_instance *widget, struct event_record *eve
 	}
 	if (!strcmp(name, "visual_setup select_pt"))
 		pick = _visual_choice_path_tracing;
-	else if (!strcmp(name, "visual_setup select_enhanced"))
-		pick = _visual_choice_enhanced;
 	else if (!strcmp(name, "visual_setup select_classic"))
 		pick = _visual_choice_classic;
 	else if (!strcmp(name, "visual_setup select"))
 		pick = (row >= 0 && row < NUMBER_OF_VISUAL_SETUP_CHOICES) ? row :
-			(visual_setup_rt_recommended() ? _visual_choice_path_tracing : _visual_choice_enhanced);
+			(visual_setup_rt_recommended() ? _visual_choice_path_tracing : _visual_choice_classic);
 	else
 		return FALSE;
 
@@ -314,14 +294,12 @@ static struct
 static char const *const visual_video_paths[NUMBER_OF_VISUAL_SETUP_CHOICES] =
 {
 	"visual_setup/loop_pt.vlp",
-	"visual_setup/loop_enhanced.vlp",
 	"visual_setup/loop_classic.vlp"
 };
 
 static char const *const visual_video_bitmaps[NUMBER_OF_VISUAL_SETUP_CHOICES] =
 {
 	"pc\\screens\\visual_setup_pt",
-	"pc\\screens\\visual_setup_enhanced",
 	"pc\\screens\\visual_setup_classic"
 };
 

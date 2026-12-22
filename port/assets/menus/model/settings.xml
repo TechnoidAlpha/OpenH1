@@ -81,17 +81,10 @@
 			<stop shown="100% MONITOR" value="100"/>
 		</row>
 		<section key="section_11" title="GRAPHICS"/>
-		<row key="graphics" kind="choice" setting="display.graphics" label="QUALITY" crumb="VIDEO › GRAPHICS" search="preset" search_choices="custom">
-			<help>Enhanced: smoother edges, sharper textures and shadows, smoother lighting. Classic looks as the Xbox did.</help>
-			<note>Changing one shows CUSTOM.</note>
-			<choice shown="ENHANCED" value="enhanced"/>
-			<choice shown="CLASSIC" value="classic"/>
-			<choice shown="CUSTOM" value="custom"/>
-		</row>
-		<row key="ray_traced_lighting" kind="choice" setting="display.ray_traced_lighting" label="PATH TRACING" crumb="VIDEO › GRAPHICS" search="pathtracing raytracing" when="desktop+ray_queries android+ray_queries">
-			<help>Full real-time path-traced lighting, shadows, and reflections. Automatically pairs with NVIDIA DLSS 4.5 Ray Reconstruction or AMD FSR.</help>
-			<choice shown="ON" value="true"/>
-			<choice shown="OFF" value="false"/>
+		<row key="ray_traced_lighting" kind="choice" setting="display.ray_traced_lighting" label="GRAPHICS" crumb="VIDEO › GRAPHICS" search="pathtracing raytracing preset" search_choices="path tracing" when="desktop+ray_queries android+ray_queries">
+			<help>Path Tracing: full real-time path-traced lighting, shadows, and reflections with DLSS/FSR. Classic: original 2001 Xbox look and lighting.</help>
+			<choice shown="PATH TRACING" value="true"/>
+			<choice shown="CLASSIC" value="false"/>
 		</row>
 		<row key="high_res_text" kind="choice" setting="display.high_res_text" label="HIGH-RES TEXT" crumb="VIDEO › GRAPHICS">
 			<help>Draws text and titles with sharp high-resolution fonts. Off draws the game's own.</help>

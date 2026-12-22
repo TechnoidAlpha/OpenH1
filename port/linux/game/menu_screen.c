@@ -649,7 +649,6 @@ static struct screen_action const screen_actions[] =
 	port/linux/game/visual_setup.c) */
 	{ "visual_setup select", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_visual_setup },
 	{ "visual_setup select_pt", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_visual_setup },
-	{ "visual_setup select_enhanced", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_visual_setup },
 	{ "visual_setup select_classic", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_visual_setup },
 	{ "visual_setup skip", NULL, NULL, NULL, NULL, NULL, NULL, screen_call_visual_setup },
 	/* (Settings' GAME DATA, screens/game_data.xml (port/linux/src/
@@ -757,8 +756,7 @@ static char const *const screen_action_names[] =
 	"host_ctrl tab players", "host_ctrl tab game", "host_ctrl tab maps", "host_ctrl tab playlist",
 	"host_ctrl tab bans", "host_ctrl tab bots", "host_ctrl row", "host_ctrl left", "host_ctrl right",
 	"host_ctrl act 0", "host_ctrl act 1", "host_ctrl act 2", "host_ctrl act 3", "host_ctrl back",
-	"visual_setup select", "visual_setup select_pt", "visual_setup select_enhanced",
-	"visual_setup select_classic", "visual_setup skip",
+	"visual_setup select", "visual_setup select_pt", "visual_setup select_classic", "visual_setup skip",
 };
 
 /* a binding's value: the saved game's mission and difficulty (player 1's
@@ -830,7 +828,6 @@ static char const *const screen_binding_names[] =
 	"photo.available",
 	"visual_setup.gpu", "visual_setup.focus",
 	"visual_setup.pt.badge", "visual_setup.pt.subtitle", "visual_setup.pt.disabled",
-	"visual_setup.enhanced.badge", "visual_setup.enhanced.subtitle",
 	"visual_setup.classic.badge", "visual_setup.classic.subtitle",
 	"visual_setup.footer_note",
 };

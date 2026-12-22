@@ -1163,17 +1163,11 @@ PAGES = {
              "How much of the screen the menus and the HUD keep inside. Lower it if they are cut off at your "
              "TV's edges. 100% suits a monitor, about 90% a TV.", None),
             (SECTION, "GRAPHICS"),
-            # (Classic or Enhanced, CUSTOM while any setting it chooses is
-            # another value: menu_functions.c's graphics_preset_show; choosing
-            # either sets them all again, as config_write does)
-            ("QUALITY", "display.graphics", [("ENHANCED", "enhanced"), ("CLASSIC", "classic"), ("CUSTOM", "custom")],
-             "Enhanced: smoother edges, sharper textures and shadows, smoother lighting. Classic looks as the "
-             "Xbox did.|Changing one shows CUSTOM.", None),
-            # (display.ray_traced_lighting: Pure Wavefront Path Tracing, where
-            # the graphics card has ray queries: SETTINGS_ROW_WHEN)
-            ("PATH TRACING", "display.ray_traced_lighting", ON_OFF,
-             "Full real-time path-traced lighting, shadows, and reflections. Automatically pairs with NVIDIA DLSS 4.5 "
-             "Ray Reconstruction or AMD FSR.",
+            # (display.ray_traced_lighting: Classic vs Path Tracing, where the
+            # graphics card has ray queries: SETTINGS_ROW_WHEN)
+            ("GRAPHICS", "display.ray_traced_lighting", [("PATH TRACING", "true"), ("CLASSIC", "false")],
+             "Path Tracing: full real-time path-traced lighting, shadows, and reflections with DLSS/FSR. "
+             "Classic: original 2001 Xbox look and lighting.",
              "desktop android"),
             # (display.battery_saver: port/linux/src/battery_saver.c)
             # (from Interface: port/linux/game/spartan_link.c's row took its place)
@@ -2799,7 +2793,7 @@ SETTINGS_SEARCH_WORDS = {
     "intro": ["movies"],
     "lag": ["low_latency"],
     "monitor": ["monitor", "mode", "resolution", "refresh_rate"],
-    "preset": ["graphics"],
+    "preset": ["ray_traced_lighting"],
 }
 # words that find no row but a place in the game that is not Settings': the
 # words, and what the search says for them under "No settings match"
@@ -10395,8 +10389,7 @@ GOAT_TABS = [
                                  ("video_settings/frame_rate", "max_fps", "FRAME RATE LIMIT"),
                                  ("video_settings/frame_rate", "menu_max_fps", "MENU FRAME LIMIT"),
                                  ("video_settings/frame_rate", "low_latency")])], []),
-    ("GRAPHICS", [("QUALITY", [("video_settings", "graphics", "GRAPHICS PRESET"),
-                               ("video_settings", "ray_traced_lighting"),
+    ("GRAPHICS", [("QUALITY", [("video_settings", "ray_traced_lighting", "GRAPHICS MODE"),
                                ("video_settings/frame_rate", "temporal_aa"),
                                ("video_settings/frame_rate", "temporal_aa_dlss"),
                                ("video_settings/frame_rate", "temporal_aa_metalfx"),
