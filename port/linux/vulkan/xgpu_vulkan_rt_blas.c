@@ -475,6 +475,20 @@ int rt_material_alpha_is_solid(uint32_t material)
 	return ((float)min_a * (1.0f / 255.0f)) > kept->alpha_cutoff ? 1 : 0;
 }
 
+/* Only promote provably-solid ONE-sided cutouts into [0..opaque_count).
+ * Promoting a TWO_SIDED cutout into the opaque prefix would either lose backface
+ * rendering in VisBuf Streams 0/1 (HW backface cull) or poison the entire opaque
+ * prefix into Stream 2 (VK_CULL_MODE_NONE, zero Early-Z). OMM still marks solid
+ * two-sided cutouts VK_OPACITY_MICROMAP_SPECIAL_INDEX_FULLY_OPAQUE_EXT for RT. */
+static int rt_material_can_promote_to_opaque(uint32_t material)
+{
+	if (!rt_material_alpha_is_solid(material))
+		return 0;
+	if ((rt.materials_kept[material].flags & XGPU_WORLD_RT_MATERIAL_TWO_SIDED) != 0u)
+		return 0;
+	return 1;
+}
+
 /* Promote provably-solid triangles in [opaque_count .. omm_end) directly into
  * Geometry 0 (VK_GEOMETRY_OPAQUE_BIT_KHR) before a mesh's first BLAS build.
  * Reorders corners/materials/face_normals/clusters (and mesh->corners for skinned)
@@ -519,7 +533,7 @@ int rt_mesh_promote_solid_cutouts(uint32_t id, struct rt_mesh *mesh, int allow_r
 		uint32_t mw = rt.hit_words[materials_at + (t >> 1u)];
 		uint32_t mid = (mw >> ((t & 1u) << 4u)) & 0xFFFFu;
 
-		if (rt_material_alpha_is_solid(mid))
+		if (rt_material_can_promote_to_opaque(mid))
 		{
 			if (cutout_n > 0u)
 				need_reorder = 1u;
@@ -558,7 +572,7 @@ int rt_mesh_promote_solid_cutouts(uint32_t id, struct rt_mesh *mesh, int allow_r
 			{
 				uint32_t mw = rt.hit_words[materials_at + (t >> 1u)];
 				uint32_t mid = (mw >> ((t & 1u) << 4u)) & 0xFFFFu;
-				uint32_t dst = rt_material_alpha_is_solid(mid) ? dst_solid++ : dst_cut++;
+				uint32_t dst = rt_material_can_promote_to_opaque(mid) ? dst_solid++ : dst_cut++;
 
 				new_corners[dst * 3u + 0u] = rt.hit_words[corners_at + t * 3u + 0u];
 				new_corners[dst * 3u + 1u] = rt.hit_words[corners_at + t * 3u + 1u];

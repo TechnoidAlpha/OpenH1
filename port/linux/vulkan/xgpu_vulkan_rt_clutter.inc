@@ -1707,6 +1707,19 @@ static void rt_terrain_apply_if_needed(void)
 	 * triangle topology in the same rt_build() pass. */
 	rt_mesh_glass_release(mesh);
 	rt_mesh_prepare_glass_split(bsp_id, mesh);
+	mesh->has_two_sided = 0u;
+	for (i = 0u; i < mesh->opaque_count; i++)
+	{
+		uint32_t mw = rt.hit_words[mats_at + (i >> 1u)];
+		uint32_t mat_id = (mw >> ((i & 1u) << 4u)) & 0xFFFFu;
+
+		if (mat_id < XGPU_WORLD_RT_MATERIALS &&
+			(rt.materials_kept[mat_id].flags & XGPU_WORLD_RT_MATERIAL_TWO_SIDED) != 0u)
+		{
+			mesh->has_two_sided = 1u;
+			break;
+		}
+	}
 	if (mesh->omm == RT_OMM_MADE)
 	{
 		rt_omm_free(mesh);

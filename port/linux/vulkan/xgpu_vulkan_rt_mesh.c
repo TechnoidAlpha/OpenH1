@@ -816,9 +816,21 @@ static int rt_mesh_upload_refined(const struct rt_refine_upgrade *u, int replace
 		rt_hit_write(SCENE_MESH_AT + id * SCENE_MESH_WORDS, scene_mesh, SCENE_MESH_WORDS);
 	}
 
-	for (index = 0; index < triangle_count; index++)
+	if (!mesh->skinned)
+		rt_mesh_prepare_glass_split(id, mesh);
+	else
+		mesh->cutout_end = triangle_count;
+	(void)rt_mesh_promote_solid_cutouts(id, mesh, 1);
+
+	/* Track whether any opaque triangle [0 .. opaque_count) uses a two-sided material
+	 * (SCENE_INSTANCE_TWO_SIDED_BIT). Cutouts [opaque_count .. cutout_end) route to
+	 * Stream 2 (per-material VISBUF_MAT_TWO_SIDED); transparents [cutout_end .. count)
+	 * are never rasterized in VisBuf. */
+	mesh->has_two_sided = 0u;
+	for (index = 0; index < mesh->opaque_count; index++)
 	{
-		uint32_t mat_id = tri_mats[index];
+		uint32_t mw = rt.hit_words[materials_at + (index >> 1u)];
+		uint32_t mat_id = (mw >> ((index & 1u) << 4u)) & 0xFFFFu;
 
 		if (mat_id < XGPU_WORLD_RT_MATERIALS &&
 			(rt.materials_kept[mat_id].flags & XGPU_WORLD_RT_MATERIAL_TWO_SIDED) != 0u)
@@ -827,12 +839,6 @@ static int rt_mesh_upload_refined(const struct rt_refine_upgrade *u, int replace
 			break;
 		}
 	}
-
-	if (!mesh->skinned)
-		rt_mesh_prepare_glass_split(id, mesh);
-	else
-		mesh->cutout_end = triangle_count;
-	(void)rt_mesh_promote_solid_cutouts(id, mesh, 1);
 
 	if (rt.micromaps && mesh->opaque_count < (mesh->skinned ? triangle_count : mesh->cutout_end))
 	{
@@ -1320,10 +1326,20 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 	}
 	/* (a material once a map: the GPU may be reading it) */
 	rt_register_mesh_materials(materials, header->material_count);
-	/* Track whether any triangle of this mesh uses a two-sided material (SCENE_INSTANCE_TWO_SIDED_BIT) */
-	for (index = 0; index < triangle_count; index++)
+	if (!skinned)
+		rt_mesh_prepare_glass_split(id, mesh);
+	else
+		mesh->cutout_end = triangle_count;
+	(void)rt_mesh_promote_solid_cutouts(id, mesh, 1);
+	/* Track whether any opaque triangle [0 .. opaque_count) uses a two-sided material
+	 * (SCENE_INSTANCE_TWO_SIDED_BIT). Cutouts [opaque_count .. cutout_end) route to
+	 * Stream 2 (per-material VISBUF_MAT_TWO_SIDED); transparents [cutout_end .. count)
+	 * are never rasterized in VisBuf. */
+	mesh->has_two_sided = 0u;
+	for (index = 0; index < mesh->opaque_count; index++)
 	{
-		uint32_t mat_id = triangle_materials[index];
+		uint32_t mw = rt.hit_words[materials_at + (index >> 1u)];
+		uint32_t mat_id = (mw >> ((index & 1u) << 4u)) & 0xFFFFu;
 
 		if (mat_id < XGPU_WORLD_RT_MATERIALS &&
 			(rt.materials_kept[mat_id].flags & XGPU_WORLD_RT_MATERIAL_TWO_SIDED) != 0u)
@@ -1332,11 +1348,6 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 			break;
 		}
 	}
-	if (!skinned)
-		rt_mesh_prepare_glass_split(id, mesh);
-	else
-		mesh->cutout_end = triangle_count;
-	(void)rt_mesh_promote_solid_cutouts(id, mesh, 1);
 	/* (its alpha-tested triangles' micromap, made once their maps are
 	found: their map coordinates and materials kept till then) */
 	if (rt.micromaps && mesh->opaque_count < (skinned ? triangle_count : mesh->cutout_end))

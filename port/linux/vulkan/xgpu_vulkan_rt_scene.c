@@ -790,6 +790,18 @@ static void rt_scene_records(const struct rt_scene *scene)
 				}
 			}
 		}
+		/* Encode VisBuf transparent-tail trim metadata in unused bits 1..13 of
+		 * SCENE_INSTANCE_PREV_FLAGS (bit 0 = VALID, bits 16..31 = rock_index + 1):
+		 *   bit 1: mesh is pure_transparent (0 opaque/cutout tris -> skip VisBuf)
+		 *   bits 2..13: glass_mesh_id (RT_HIT_MESH[glass_mesh_id].w = cutout_end) */
+		if (mesh && mesh->indexed && !mesh->skinned)
+		{
+			if (mesh->pure_transparent)
+				prev_record[SCENE_INSTANCE_PREV_FLAGS] |= (1u << 1u);
+			else if (mesh->glass_mesh_id >= RT_GLASS_MESH_FIRST &&
+				mesh->glass_mesh_id < RT_GLASS_MESH_FIRST + RT_GLASS_MESH_SLOTS)
+				prev_record[SCENE_INSTANCE_PREV_FLAGS] |= ((mesh->glass_mesh_id & 0xFFFu) << 2u);
+		}
 		/* (written only where it changed: the scene's copy holds what its
 		last build wrote, the CPU's mirror of it the same words; a still
 		object's record stays, never sent over the bus again) */

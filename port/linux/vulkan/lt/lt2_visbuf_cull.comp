@@ -18,6 +18,9 @@
 #define SCENE_MESH_BOUNDS_XY 2u
 #define SCENE_MESH_BOUNDS_ZR 3u
 #endif
+#ifndef SCENE_INSTANCE_PREV_FLAGS
+#define SCENE_INSTANCE_PREV_FLAGS 13u
+#endif
 #ifndef SCENE_INSTANCE_PREV_MESH_KIND
 #define SCENE_INSTANCE_PREV_MESH_KIND 14u
 #define SCENE_INSTANCE_PREV_OWNER 15u
@@ -25,6 +28,12 @@
 #ifndef SCENE_INSTANCE_TWO_SIDED_BIT
 #define SCENE_INSTANCE_TWO_SIDED_BIT (1u << 20)
 #endif
+// Unused bits 1..13 of SCENE_INSTANCE_PREV_FLAGS (bit 0 = VALID, bits 16..31 = rock_index + 1):
+//   bit 1: pure_transparent rigid mesh (0 opaque/cutout tris -> skip VisBuf completely)
+//   bits 2..13: virtual glass_mesh_id whose RT_HIT_MESH record[3] holds cutout_end
+#define VISBUF_PREV_PURE_TRANS_BIT   (1u << 1u)
+#define VISBUF_PREV_GLASS_MESH_SHIFT 2u
+#define VISBUF_PREV_GLASS_MESH_MASK  0xFFFu
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -95,10 +104,24 @@ void main()
     if (tri_count == 0u)
         return;
 
+    // Trim separated transparent glass/water [cutout_end .. tri_count) from VisBuf draws.
+    // SCENE_MESH_TRI_COUNT stays full triangle_count (lt2_visbuf_opaque.vert needs it to locate
+    // positions_at); bits 1..13 of SCENE_INSTANCE_PREV_FLAGS carry pure_transparent (bit 1) and
+    // virtual glass_mesh_id (bits 2..13, whose RT_HIT_MESH record[3] holds cutout_end).
+    uint prev_flags = table.words[prev_at + SCENE_INSTANCE_PREV_FLAGS];
+    if ((prev_flags & VISBUF_PREV_PURE_TRANS_BIT) != 0u)
+        return;
+    uint glass_mesh = (prev_flags >> VISBUF_PREV_GLASS_MESH_SHIFT) & VISBUF_PREV_GLASS_MESH_MASK;
+    uint vis_tri_count = tri_count;
+    if (glass_mesh != 0u && glass_mesh < SCENE_MESHES)
+        vis_tri_count = min(table.words[(glass_mesh << 2u) + 3u], tri_count);
+    if (vis_tri_count == 0u)
+        return;
+
     // Stream 3: first-person weapon & arms (uses FP projection, never world-frustum culled)
     if (kind == 2u)
     {
-        emit_draw(3u, 0u, tri_count * 3u, built_id);
+        emit_draw(3u, 0u, vis_tri_count * 3u, built_id);
         return;
     }
 
@@ -140,20 +163,21 @@ void main()
 
     if (!is_two_sided && det > 0.0)
     {
+        uint opaque_count = min(table.words[(mesh << 2u) + 3u], vis_tri_count);
         if (is_opaque)
         {
-            emit_draw(opaque_stream, 0u, tri_count * 3u, built_id);
+            if (opaque_count > 0u)
+                emit_draw(opaque_stream, 0u, opaque_count * 3u, built_id);
             return;
         }
-        uint opaque_count = min(table.words[(mesh << 2u) + 3u], tri_count);
         if (opaque_count > 0u)
         {
             emit_draw(opaque_stream, 0u, opaque_count * 3u, built_id);
-            if (opaque_count < tri_count)
-                emit_draw(2u, opaque_count * 3u, (tri_count - opaque_count) * 3u, built_id);
+            if (opaque_count < vis_tri_count)
+                emit_draw(2u, opaque_count * 3u, (vis_tri_count - opaque_count) * 3u, built_id);
             return;
         }
     }
 
-    emit_draw(2u, 0u, tri_count * 3u, built_id);
+    emit_draw(2u, 0u, vis_tri_count * 3u, built_id);
 }
