@@ -19,6 +19,7 @@
 #define SER_PAY_FLAG_B2_SHARC_ACC  (1u << 5u) // rgen accumulates hit1_sharc + b2_diffuse into SHaRC
 #define SER_PAY_FLAG_X2_GLOSSY     (1u << 6u) // Wave 18B: hit-1 x2 has smooth glossy lobe (r < 0.35)
 #define SER_PAY_X2_ROUGH_SHIFT     8u         // Wave 18B: bits 8..15 hold 8-bit x2 roughness for ReSTIR PT
+#define SER_PAY_FLAG_SHARC_REFRESH (1u << 16u) // Bounce-1 input-only flag: rgen -> rchit silent SHaRC refresh probe
 
 struct SerPayload
 {

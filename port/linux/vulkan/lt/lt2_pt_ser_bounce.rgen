@@ -143,9 +143,10 @@ vec3 ser_sharc_jitter_with_cell(vec3 p, vec3 face, float cell, vec2 xi)
 }
 
 bool ser_sharc_bounce(vec3 p, vec3 jittered, vec3 face, vec3 eye, int base_lod, float cell_sz,
-    float fov_scale, bool refresh, bool allow_fallback, bool allow_coarse, out vec3 radiance)
+    float fov_scale, bool allow_fallback, bool allow_coarse, out vec3 radiance, out bool out_stable)
 {
     radiance = vec3(0.0);
+    out_stable = false;
     if (any(isnan(jittered)) || any(isinf(jittered)) || any(isnan(eye)) || any(isinf(eye)))
         return false;
 
@@ -156,9 +157,12 @@ bool ser_sharc_bounce(vec3 p, vec3 jittered, vec3 face, vec3 eye, int base_lod, 
     uvec3 key = ser_sharc_key_from_lod(jittered, norm_bin, base_lod, cell_sz);
     bool stable;
     if (sharc_query_key(key, SHARC_MIN_SAMPLES, 255u, radiance, stable))
-        return !refresh || stable;
+    {
+        out_stable = stable;
+        return true;
+    }
 
-    if (!allow_fallback || refresh)
+    if (!allow_fallback)
         return false;
 
     // On sloped outdoor terrain/cliffs/foliage, tangent-plane jitter frequently steps into an
@@ -1167,10 +1171,10 @@ void main()
                     // Rough glossy cones (r >= 0.45, cone.y >= 0.20, strictly above brushed metal floors)
                     // share isotropic diffuse SHaRC directly without extra material-table reads.
                     bool sharc_eligible = (is_bsp || is_still_scenery) && (!specular_path || (!delta && cone.y >= 0.20));
-                    // Warp-coherent SHaRC refresh: keeps exact 1/32 soft + 1/128 hard refresh rate (1/64 + 1/256
-                    // above 4.5M px, or under deep sniper zoom where pixels concentrate into 16x-64x smaller
-                    // solid angle) while letting 31/32 (or 63/64) warps stay 100% warm-SHaRC without single-lane
-                    // rchit spills and activating subgroup atomic coalescing inside sharc_add_sample on refresh warps.
+                    // Warp-coherent PCG-hashed SHaRC refresh (zero linear diagonal-stripe lattice):
+                    // diffuse rays maintain the 1/32 soft + 1/128 hard refresh cadence (1/64 + 1/256
+                    // above 4.5M px or under sniper zoom), while warm rough-specular cones read SHaRC
+                    // uniformly without firing 8x4 bright .rchit specular blocks into DLSS-RR.
                     float fov_scale = sharc_fov_scale();
                     uint px_area = uint(pass.size.x) * uint(pass.size.y);
                     uint refresh_mask = px_area > 4500000u ? 63u : 31u;
@@ -1181,11 +1185,12 @@ void main()
                         hard_refresh_mask = (hard_refresh_mask << 1u) | 1u;
                     }
                     uint refresh_phase = (SER_SPEC_INLINE_RAYGEN != 0u)
-                        ? (((gl_LaunchIDEXT.x >> 3u) + (gl_LaunchIDEXT.y >> 2u) * 37u) ^ own.seed.x)
-                        : ((ray_idx >> 5u) ^ own.seed.x);
-                    bool refresh = (refresh_phase & refresh_mask) == 0u;
-                    bool try_sharc = sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u &&
-                        (!refresh || (!specular_path && (refresh_phase & hard_refresh_mask) != 0u));
+                        ? pcg4d(uvec4(gl_LaunchIDEXT.x >> 3u, gl_LaunchIDEXT.y >> 2u, own.seed.x, 0x52454652u)).x
+                        : pcg4d(uvec4(ray_idx >> 5u, own.seed.x, 0x52454652u, 0x43414348u)).x;
+                    bool refresh = !specular_path && (refresh_phase & refresh_mask) == 0u;
+                    bool hard_refresh = refresh && (refresh_phase & hard_refresh_mask) == 0u;
+                    bool try_sharc = sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u;
+                    bool silent_sharc_refresh = false;
                     // Keep sharp mirror reflections (r < 0.122, cone.y < 0.015) and delta rays on full
                     // rchit(spec); brushed floors (e.g. c40 r=0.15 metal plate) use glossy SHaRC ONLY
                     // when the physical GGX cone footprint covers a SHaRC voxel (ggx_diam >= cell_sz)
@@ -1344,15 +1349,42 @@ void main()
                                 vec2 jxi = mix(vec2(0.5), wf_random_pair(jseed), jscale);
                                 vec3 query_p = ser_sharc_jitter_with_cell(b1_hit_p, hit_face, cell_sz, jxi);
                                 vec3 cached_rad;
+                                bool probe_stable;
                                 if (ser_sharc_bounce(b1_hit_p, query_p, hit_face, eye, base_lod, cell_sz,
-                                    fov_scale, probe_refresh, probe_allow_fallback, probe_allow_coarse, cached_rad))
+                                    fov_scale, probe_allow_fallback, probe_allow_coarse, cached_rad, probe_stable))
                                 {
-                                    if (gi_capture)
-                                        wf_gi_store_init(ray_pixel, b1_hit_p - origin, max(hit_t, 1.0e-4), h_through * cached_rad, hit_face);
-                                    else if (spec_capture)
-                                        wf_spec_store_init(ray_pixel, b1_hit_p, max(hit_t, 1.0e-4), h_through * cached_rad, hit_face);
-                                    else
+                                    bool need_refresh = probe_refresh && (hard_refresh || !probe_stable);
+                                    if (!need_refresh)
                                     {
+                                        if (gi_capture)
+                                            wf_gi_store_init(ray_pixel, b1_hit_p - origin, max(hit_t, 1.0e-4), h_through * cached_rad, hit_face);
+                                        else if (spec_capture)
+                                            wf_spec_store_init(ray_pixel, b1_hit_p, max(hit_t, 1.0e-4), h_through * cached_rad, hit_face);
+                                        else
+                                        {
+                                            if (SER_SPEC_INLINE_RAYGEN == 0u && !have_weight)
+                                            {
+                                                if (!have_w_bc)
+                                                {
+                                                    w_bc_word = lt2_buffers[WF_BUF_RAYS].words[7u * ray_stride + ray_idx];
+                                                    have_w_bc = true;
+                                                }
+                                                weight_f = vec3(
+                                                    unpackHalf2x16(lt2_buffers[WF_BUF_RAYS].words[6u * ray_stride + ray_idx]),
+                                                    unpackHalf2x16(w_bc_word).x);
+                                                have_weight = true;
+                                            }
+                                            rgb += weight_f * h_through * cached_rad;
+                                        }
+                                        cached_hit = true;
+                                        stat_b1_sharc = try_sharc;
+                                        stat_b1_glossy_sharc = !try_sharc;
+                                    }
+                                    else if (!gi_capture && !spec_capture)
+                                    {
+                                        // Silent background SHaRC refresh: display the warm cached radiance
+                                        // identically to the 31/32 neighboring warps (zero 8x4 block pop into
+                                        // DLSS-RR) while still running .rchit + Phase-2 to update SHaRC.
                                         if (SER_SPEC_INLINE_RAYGEN == 0u && !have_weight)
                                         {
                                             if (!have_w_bc)
@@ -1366,10 +1398,8 @@ void main()
                                             have_weight = true;
                                         }
                                         rgb += weight_f * h_through * cached_rad;
+                                        silent_sharc_refresh = true;
                                     }
-                                    cached_hit = true;
-                                    stat_b1_sharc = try_sharc;
-                                    stat_b1_glossy_sharc = !try_sharc;
                                 }
                             }
                         }
@@ -1409,6 +1439,7 @@ void main()
                         payload.wt_th = ser_pack_wt_th(weight_f, h_through);
                         payload.cone_x = cone.x;
                         payload.cone_y = cone.y;
+                        payload.ser_flags = silent_sharc_refresh ? SER_PAY_FLAG_SHARC_REFRESH : 0u;
                         need_b1_rchit = true;
                     }
                 }
@@ -1435,8 +1466,6 @@ void main()
                 return;
             }
 
-            // Clear bounce-2 handoff flags so early-exit rchit lanes never spawn bounce 2.
-            payload.ser_flags = 0u;
             reorderThreadNV(hObj, ser_hint, 6u);
             hitObjectExecuteShaderNV(hObj, 0);
         }
@@ -1502,9 +1531,12 @@ void main()
                 vec2 b2_cone = vec2(payload.cone_x, payload.cone_y);
                 uint b2_seed = payload.seed_h;
 
+                bool b2_has_work = any(greaterThan(b2_thru, vec3(0.0))) ||
+                    (b2_sharc_acc && !b2_defer_init && !any(isnan(b2_aux)) && !any(isinf(b2_aux)) &&
+                     any(greaterThan(b2_aux, vec3(0.0))));
                 if (!any(isnan(b2_origin)) && !any(isinf(b2_origin)) &&
                     !any(isnan(b2_dir)) && !any(isinf(b2_dir)) && dot(b2_dir, b2_dir) >= 0.5 &&
-                    !any(isnan(b2_thru)) && !any(isinf(b2_thru)) && any(greaterThan(b2_thru, vec3(0.0))))
+                    !any(isnan(b2_thru)) && !any(isinf(b2_thru)) && b2_has_work)
                 {
                     b2_dir = normalize(b2_dir);
                     wf_ray_mask = wf_path_mask_fp((packed_flags & WF_RAY_FLAG_FIRST_PERSON) != 0u);
@@ -1561,7 +1593,10 @@ void main()
                         if (lum2 > cap2)
                             contrib *= cap2 / lum2;
                         if (!b2_defer_init)
-                            wf_result_add(ray_idx, contrib);
+                        {
+                            if (any(greaterThan(contrib, vec3(0.0))))
+                                wf_result_add(ray_idx, contrib);
+                        }
                         else
                             b2_add_pk = wf_pack_rgb9e5(contrib);
                         if (b2_sharc_acc)
@@ -1723,7 +1758,10 @@ void main()
                                         if (lum2 > cap2)
                                             contrib *= cap2 / lum2;
                                         if (!b2_defer_init)
-                                            wf_result_add(ray_idx, contrib);
+                                        {
+                                            if (any(greaterThan(contrib, vec3(0.0))))
+                                                wf_result_add(ray_idx, contrib);
+                                        }
                                         else
                                             b2_add_pk = wf_pack_rgb9e5(contrib);
                                         if (b2_sharc_acc)
@@ -1744,7 +1782,8 @@ void main()
 
                         bool skip_far_b2_rchit = playable && !b2_delta && b2_glossy &&
                             length(b2_origin - pass.camera[0].xyz) > 40.0;
-                        if (full_b2_active && !b2_cached && !b2_backface && attrs2 != 0u && !b2_sharc_only && !skip_far_b2_rchit)
+                        if (full_b2_active && !b2_cached && !b2_backface && attrs2 != 0u && !b2_sharc_only && !skip_far_b2_rchit &&
+                            any(greaterThan(b2_thru, vec3(0.0))))
                         {
                             uint mat2_word = table.words[table.words[rec2 + 2u] + (prim2 >> 1u)];
                             uint mat2_id = (mat2_word >> ((prim2 & 1u) << 4u)) & 0xFFFFu;

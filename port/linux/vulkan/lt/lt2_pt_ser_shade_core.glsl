@@ -237,9 +237,12 @@ void sec_shade_vertex_diffuse(PtVertex v, vec3 primary_weight, vec3 ray_through,
 
     bool first_diffuse = (packed_flags & WF_RAY_FLAG_FIRST_DIFFUSE) != 0u;
     bool gi_cap = first_diffuse && (own.seed.w & WF_FLAG_RESTIR_GI) != 0u;
+    bool silent_sharc_refresh = !gi_cap && (payload.ser_flags & SER_PAY_FLAG_SHARC_REFRESH) != 0u;
     bool glossy_surface = any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
 
-    vec4 media_b1 = ser_media_eval_bounce(gl_WorldRayOriginEXT, -v.v, hit_t, wf_random(h), false);
+    vec4 media_b1 = silent_sharc_refresh
+        ? vec4(0.0, 0.0, 0.0, 1.0)
+        : ser_media_eval_bounce(gl_WorldRayOriginEXT, -v.v, hit_t, wf_random(h), false);
 
     if (want_b2)
     {
@@ -262,6 +265,20 @@ void sec_shade_vertex_diffuse(PtVertex v, vec3 primary_weight, vec3 ray_through,
             if (gi_cap)
             {
                 payload.wt_th = ser_pack_wt_th(out_rt * b_w * media_b1.a, out_rt * leg1_rad);
+                payload.nearest_glass = uintBitsToFloat(wf_pack_rgb9e5(sharc_rad));
+            }
+            else if (silent_sharc_refresh)
+            {
+                if (!b2_sharc_acc)
+                {
+                    payload.ser_flags = 0u;
+                    if (sharc_eligible && sharc_on)
+                        sec_sharc_accumulate_clamped(v.p, v.face, pass.camera[0].xyz, sharc_rad);
+                    return;
+                }
+                // Silent background refresh: .rgen already wrote warm cached_rad to WF_BUF_RESULTS.
+                // Zero b2_thru so Phase-2 updates SHaRC via b2_aux without adding 1-SPP noise to the pixel.
+                payload.wt_th = ser_pack_wt_th(vec3(0.0), b_w);
                 payload.nearest_glass = uintBitsToFloat(wf_pack_rgb9e5(sharc_rad));
             }
             else
@@ -289,18 +306,11 @@ void sec_shade_vertex_diffuse(PtVertex v, vec3 primary_weight, vec3 ray_through,
         }
     }
 
+    payload.ser_flags = 0u;
     if (sharc_eligible && sharc_on)
-    {
         sec_sharc_accumulate_clamped(v.p, v.face, pass.camera[0].xyz, sharc_rad);
-        uint refresh_mask = (uint(pass.size.x) * uint(pass.size.y) > 4500000u) ? 63u : 31u;
-        if (hit_t >= 0.06 && (((ray_idx >> 5u) ^ own.seed.x) & refresh_mask) == 0u)
-        {
-            vec3 query_p = sharc_jitter_pos(v.p, v.face, pass.camera[0].xyz, wf_random_pair(h));
-            vec3 cached_rad;
-            if (sharc_query(query_p, v.face, pass.camera[0].xyz, cached_rad))
-                rad = cached_rad;
-        }
-    }
+    if (silent_sharc_refresh)
+        return;
     rad = rad * media_b1.a + media_b1.rgb;
     sec_store_terminal_result(v, ray_idx, packed_flags, hit_t, false, false, playable,
         glossy_surface, false, false, out_pw, out_rt, rad, sharc_rad);
@@ -609,6 +619,7 @@ void sec_shade_vertex_b1_spec(PtVertex v, vec3 emission_if_delta, vec3 primary_w
             bool first_diffuse = !specular_path && (packed_flags & WF_RAY_FLAG_FIRST_DIFFUSE) != 0u;
             bool gi_cap = first_diffuse && (own.seed.w & WF_FLAG_RESTIR_GI) != 0u;
             bool defer_init = gi_cap || spec_capture;
+            bool silent_sharc_refresh = !defer_init && (payload.ser_flags & SER_PAY_FLAG_SHARC_REFRESH) != 0u;
             bool do_sharc_acc = ((want_offload_mb && sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u) ||
                 (sharc_eligible && !glossy && (own.seed.w & WF_FLAG_SHARC) != 0u &&
                  all(greaterThan(vec3(rt_h), vec3(0.99))))) &&
@@ -623,6 +634,18 @@ void sec_shade_vertex_b1_spec(PtVertex v, vec3 emission_if_delta, vec3 primary_w
                 }
                 payload.wt_th = ser_pack_wt_th(b2_local_thru, vec3(rt_h) * leg1_rad);
                 payload.nearest_glass = uintBitsToFloat(wf_pack_rgb9e5(vec3(rt_h) * vec3(sharc_rad_h)));
+            }
+            else if (silent_sharc_refresh)
+            {
+                if (!do_sharc_acc)
+                {
+                    payload.ser_flags = 0u;
+                    if (sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u)
+                        sec_sharc_accumulate_clamped(v.p, v.face, pass.camera[0].xyz, vec3(sharc_rad_h));
+                    return;
+                }
+                payload.wt_th = ser_pack_wt_th(vec3(0.0), b2_sharc_w);
+                payload.nearest_glass = uintBitsToFloat(wf_pack_rgb9e5(vec3(sharc_rad_h)));
             }
             else
             {
@@ -657,23 +680,15 @@ void sec_shade_vertex_b1_spec(PtVertex v, vec3 emission_if_delta, vec3 primary_w
     vec3 sharc_rad = vec3(sharc_rad_h);
     vec3 out_rt = vec3(rt_h);
     vec3 out_pw = vec3(pw_h);
+    bool silent_sharc_refresh = (payload.ser_flags & SER_PAY_FLAG_SHARC_REFRESH) != 0u;
     payload.ser_flags = 0u;
     if (sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u)
     {
         if (!want_ser_b2 || b2_peak < 0.008)
             sec_sharc_accumulate_clamped(v.p, v.face, pass.camera[0].xyz, sharc_rad);
-        uint refresh_mask = (uint(pass.size.x) * uint(pass.size.y) > 4500000u) ? 63u : 31u;
-        if (hit_t >= 0.06 && !specular_path && !is_glossy_conductor && (((ray_idx >> 5u) ^ own.seed.x) & refresh_mask) == 0u)
-        {
-            vec3 query_p = sharc_jitter_pos(v.p, v.face, pass.camera[0].xyz, wf_random_pair(h));
-            vec3 cached_rad;
-            if (sharc_query(query_p, v.face, pass.camera[0].xyz, cached_rad))
-            {
-                rad = cached_rad;
-                sharc_rad = cached_rad;
-            }
-        }
     }
+    if (silent_sharc_refresh)
+        return;
     {
         vec4 media_b1 = ser_media_eval_bounce(gl_WorldRayOriginEXT, -v.v, hit_t, wf_random(h),
             specular_path && (delta || ray_cone_y < 0.09));

@@ -360,10 +360,10 @@ void main()
             bool cached_hit = false;
             bool bsp_backface = false;
             bool sharc_eligible = (is_bsp || is_still_scenery) && (!specular_path || (!delta && cone.y >= 0.25));
-            uint refresh_phase = ray_idx ^ own.seed.x;
-            bool refresh = (refresh_phase & (integrated ? 63u : 31u)) == 0u;
+            uint refresh_phase = pcg4d(uvec4(ray_idx >> 5u, own.seed.x, 0x52454652u, 0x43414348u)).x;
+            bool refresh = !specular_path && (refresh_phase & (integrated ? 63u : 31u)) == 0u;
             bool try_sharc = sharc_eligible && (own.seed.w & WF_FLAG_SHARC) != 0u &&
-                (!refresh || (!specular_path && (refresh_phase & 127u) != 0u));
+                (!refresh || (refresh_phase & 127u) != 0u);
             bool try_glossy_sharc = (is_bsp || is_still_scenery) && !sharc_eligible && !delta &&
                 cone.y >= 0.02 && (own.seed.w & WF_FLAG_SHARC) != 0u;
             bool need_spec_pre = spec_capture && (is_bsp || is_still_scenery) &&
