@@ -29,6 +29,7 @@ MODULE LAYOUT (3 translation units sharing pt/pt_internal.h):
 
 #include "pt/pt_internal.h"
 #include "pt/pt_config.h"
+#include "pt/pt_denoise.h"
 #include "pt/pt_registry.h"
 #include "pt/pt_transient_pool.h"
 #include "xgpu_vulkan_dlss.h"
@@ -1901,16 +1902,48 @@ struct xgpu_vulkan_image *lt2_core_pt_gbuf_image(struct xgpu_vulkan_image *image
 int xgpu_vulkan_lt2_pt_native_targets(uint32_t width, uint32_t height,
 	struct xgpu_vulkan_image **out_surf, struct xgpu_vulkan_image **out_mat)
 {
-	int k, curr_idx = lt2_pt.di_parity ^ 1;
+	int k, prev_idx = lt2_pt.di_parity, curr_idx = lt2_pt.di_parity ^ 1;
 	int need_storage = xgpu_vulkan_lt2_rain_active() || xgpu_vulkan_lt2_primary_mode() > 0;
+	/* Wave 74C: In dry Mode 2 VisBuf Pure PT with fused resolve + ReBLUR/DLSS-RR,
+	 * every temporal reader consumes canonical 8 B/px REBLUR_GUIDE_PREV instead of
+	 * 16 B/px di_surf[prev_idx]. Keep a single physical di_surf image (reused across
+	 * parity flips; safely synchronized by xgpu_vulkan_lt2_air_async_wait_prepass()
+	 * at PREPASS_BEGIN) and avoid allocating the dead 2nd RGBA32_UINT target. If a
+	 * fallback frame previously allocated both slots, leave prev_idx alone here to
+	 * prevent alloc/free thrashing; pt_wf_ensure_images() reclaims it once Mode 2's
+	 * reblur_guide is proven active for the frame. */
+	int single_surf_want = xgpu_vulkan_lt2_primary_mode() == 2 &&
+		!xgpu_vulkan_lt2_rain_active() &&
+		lt2_pt.fused_resolve_on &&
+		(lt2_pt.rr || pt_denoise_enabled());
 
 	if (!xgpu_vulkan_lt2_pt_native_gbuffer() || !width || !height)
 		return 0;
-	for (k = 0; k < 2; k++)
+	if (single_surf_want && !lt2_pt.di_surf[curr_idx])
 	{
-		lt2_pt.di_surf[k] = lt2_core_pt_gbuf_image(lt2_pt.di_surf[k], width, height, 1, need_storage);
-		if (!lt2_pt.di_surf[k] || (need_storage && !xgpu_vulkan_image_storage(lt2_pt.di_surf[k])))
+		if (lt2_pt.di_surf[prev_idx])
+		{
+			lt2_pt.di_surf[curr_idx] = lt2_pt.di_surf[prev_idx];
+			lt2_pt.di_surf[prev_idx] = NULL;
+		}
+		lt2_pt.di_surf[curr_idx] = lt2_core_pt_gbuf_image(lt2_pt.di_surf[curr_idx], width, height, 1, need_storage);
+		if (!lt2_pt.di_surf[curr_idx] || (need_storage && !xgpu_vulkan_image_storage(lt2_pt.di_surf[curr_idx])))
 			return 0;
+	}
+	else if (single_surf_want && !lt2_pt.di_surf[prev_idx])
+	{
+		lt2_pt.di_surf[curr_idx] = lt2_core_pt_gbuf_image(lt2_pt.di_surf[curr_idx], width, height, 1, need_storage);
+		if (!lt2_pt.di_surf[curr_idx] || (need_storage && !xgpu_vulkan_image_storage(lt2_pt.di_surf[curr_idx])))
+			return 0;
+	}
+	else
+	{
+		for (k = 0; k < 2; k++)
+		{
+			lt2_pt.di_surf[k] = lt2_core_pt_gbuf_image(lt2_pt.di_surf[k], width, height, 1, need_storage);
+			if (!lt2_pt.di_surf[k] || (need_storage && !xgpu_vulkan_image_storage(lt2_pt.di_surf[k])))
+				return 0;
+		}
 	}
 	lt2_pt.wf_mat = lt2_core_pt_gbuf_image(lt2_pt.wf_mat, width, height, 0, need_storage);
 	if (!lt2_pt.wf_mat || (need_storage && !xgpu_vulkan_image_storage(lt2_pt.wf_mat)))

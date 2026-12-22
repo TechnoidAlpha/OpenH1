@@ -81,7 +81,11 @@ float air_column_farthest(ivec2 col, vec2 low, vec2 size, vec3 axis, float far, 
                 if (use_prev && z < far)
                 {
                     uvec4 wp = lt2_fetch_uint(LT2_IMAGE_PREVIOUS_INPUTS, p0);
-                    z = max(z, wp.z != 0u ? uintBitsToFloat(wp.z) * inv_r : far);
+                    // Wave 74C: Canonical 8 B/px RG32_UINT REBLUR_GUIDE_PREV stores floatBitsToUint(depth)
+                    // in .x (Vulkan reads missing B/A as 0u/1u); legacy 16 B/px RGBA32_UINT PREVIOUS_INPUTS
+                    // stores floatBitsToUint(depth) in .z (with sky cleared to uvec4(0u)).
+                    uint prev_bits = (wp.z == 0u && wp.w == 1u) ? wp.x : wp.z;
+                    z = max(z, prev_bits != 0u ? uintBitsToFloat(prev_bits) * inv_r : far);
                 }
                 farthest = max(farthest, z);
             }

@@ -972,7 +972,11 @@ static int prim_ensure_tile_buf(uint32_t tile_count)
 	if (prim.heavy_tile_buf && prim.heavy_tile_cap >= cap)
 		return 1;
 	slot_bytes = (PRIM_SHADE_BUCKETS * cap * PRIM_SHADE_TILE_WORDS * (uint32_t)sizeof(uint32_t) + 255u) & ~255u;
-	buf = xgpu_vulkan_buffer_create_device(PRIM_RING_SLOTS * slot_bytes);
+	/* Wave 74C: heavy_tile_buf is purely GPU-private intra-pass scratch written by
+	 * lt2_visbuf_classify and consumed immediately by lt2_pt_primary_shade_* on the
+	 * same serial graphics queue (never CPU-touched, never async-compute, never
+	 * cross-frame). A single slot keeps its pages hot in MALL/L2/TLB every frame. */
+	buf = xgpu_vulkan_buffer_create_device(slot_bytes);
 	if (!buf)
 		return 0;
 	if (prim.heavy_tile_buf)
@@ -1690,8 +1694,12 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 				if (frame_number != prim.reblur_guide_frame)
 					prim.reblur_guide_slot ^= 1u;
 				slot = prim.reblur_guide_slot & 1u;
+				/* Wave 74C: Mark CONCURRENT so Window-2 async lt2_lights_air_mark.comp can
+				 * read canonical 8 B/px reblur_guide_prev via LT2_IMAGE_PREVIOUS_INPUTS. */
+				xgpu_vulkan_image_async_hint(1);
 				prim.reblur_guide[slot] = xgpu_vulkan_lt2_image(
 					prim.reblur_guide[slot], XGPU_VULKAN_FORMAT_RG32_UINT, width, height);
+				xgpu_vulkan_image_async_hint(0);
 				if (prim.reblur_guide[slot] && xgpu_vulkan_image_storage(prim.reblur_guide[slot]))
 				{
 					reblur_guide_img = prim.reblur_guide[slot];
@@ -1837,7 +1845,7 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 		pbr_mat_buf = prim.blank_pbr_mat_buf;
 
 	ring_slot = prim.ring_slot++ & (PRIM_RING_SLOTS - 1u);
-	heavy_tile_offset = (VkDeviceSize)ring_slot * prim.heavy_tile_slot_bytes;
+	heavy_tile_offset = 0u;
 	indirect_offset = (VkDeviceSize)ring_slot * PRIM_INDIRECT_SLOT_BYTES;
 	count_offset = (VkDeviceSize)ring_slot * PRIM_COUNT_SLOT_BYTES;
 	heavy_indirect_offset = (VkDeviceSize)ring_slot * PRIM_HEAVY_INDIRECT_SLOT_BYTES;
