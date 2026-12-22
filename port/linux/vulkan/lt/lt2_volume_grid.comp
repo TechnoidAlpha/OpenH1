@@ -359,7 +359,7 @@ vec3 volume_grid_equiangular_slice_rgb(vec3 ro, vec3 rd, float t0, float t1, flo
     {
         uint row = lt2_light_row(range.x + i);
         uint lflags = lt2_light_flags(row);
-        if ((lflags & PT_MEDIA_STATIC_LIGHT_MASK) != 0u)
+        if ((lflags & (PT_MEDIA_STATIC_LIGHT_MASK | LT2_LIGHT_FLAG_NO_VOLUME)) != 0u)
             continue;
         Lt2Light l = lt2_light_record(row);
         int shape = int(l.axis.w + 0.5);

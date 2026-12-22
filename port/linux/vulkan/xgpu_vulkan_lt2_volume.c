@@ -42,6 +42,10 @@ leaves it out (the grid's fog alone, the comparison).
 #include "xgpu_vulkan_scenery.h"
 #include "xgpu_vulkan_terrain.h"
 extern int xgpu_vulkan_terrain_surface_sim_visible(const float eye[3]);
+extern int xgpu_vulkan_lt2_lights_sun_absent_steady(void);
+extern uint32_t xgpu_vulkan_lt2_lights_air_generation(void);
+extern uint32_t xgpu_vulkan_lt2_lights_emitters_generation(void);
+#include "pt/pt_camera.h"
 #include "pt/pt_cluster_pvs.h"
 #include "host.h"
 #include "xgpu.h"
@@ -208,6 +212,16 @@ static struct
 	/* 1 when a skybox was drawn this frame (compose_clear == 0), so lt2_volume_sun skips unused sky sun_diff */
 	int sky_drawn_hint;
 	int grid_fresh;
+	/* Wave 75D: exact bit-identical lt2_volume_grid reuse on converged stationary frames */
+	int grid_cache_valid;
+	int grid_cache_age;
+	uint32_t grid_cache_air_gen;
+	uint32_t grid_cache_emit_gen;
+	uint32_t grid_cache_suns;
+	float grid_cache_seconds;
+	float grid_cache_camera[4][4];
+	int32_t grid_cache_corners[4];
+	struct volume_own grid_cache_own;
 	int said;
 	/* SOTA Interactive 3D Volumetric Floor Fog & Pre-DLSS-RR Sun Shafts state */
 	int fog_sim_on;
@@ -704,7 +718,8 @@ static int volume_pixels(struct xgpu_vulkan_lt2_frame *frame, struct volume_own 
 		const char *sun_env = getenv("HALO_LT2_VOLUME_SUN");
 		int allow_sun_refine = (sun_env && *sun_env) ? (atoi(sun_env) != 0) : 1;
 		uint32_t vol_spec = ((allow_sun_refine && own->sun[0] > 0 && frame->common->lane[LT2_LANE_LIGHTS][0] != 0 &&
-			!xgpu_vulkan_lt2_sky_pvs_culled() && !xgpu_vulkan_lt2_sun_absent()) ? 1u : 0u) |
+			!xgpu_vulkan_lt2_sky_pvs_culled() && !xgpu_vulkan_lt2_sun_absent() &&
+			!xgpu_vulkan_lt2_lights_sun_absent_steady()) ? 1u : 0u) |
 			(beam_count_u32 > 0u ? 2u : 0u);
 		char key[40];
 
@@ -1824,7 +1839,8 @@ int xgpu_vulkan_lt2_pt_volume_draw(struct xgpu_vulkan_lt2_frame *frame, int has_
 	indoor_only = xgpu_vulkan_lt2_sky_pvs_culled() != 0;
 	has_planar = volume.fog_sim_active && volume.fog_sim_valid && volume.fog_sim[volume.fog_sim_parity] != NULL;
 	has_sun = frame->common && frame->common->lane[LT2_LANE_LIGHTS][0] > 0u &&
-		!indoor_only && !xgpu_vulkan_lt2_sun_absent();
+		!indoor_only && !xgpu_vulkan_lt2_sun_absent() &&
+		!xgpu_vulkan_lt2_lights_sun_absent_steady();
 	xgpu_vulkan_lt2_sky_tag_mean(sky_mean);
 	if (fogged && fog[1][2] > 1.0e-4f)
 		fog_sim_decode_color(fog[2][2], atmo_rgb);
@@ -2003,7 +2019,7 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 	float atmo_rgb[3] = { 0.0f, 0.0f, 0.0f };
 	uint32_t groups[3], biome = UINT32_MAX;
 	int written[3] = { VOLUME_GRID, VOLUME_EDGES, LT2_IMAGE_OWN_LIGHTS + 3 }, fogged, reproj;
-	int indoor_only, dense_fog = 0;
+	int indoor_only, sun_absent_steady, dense_fog = 0;
 	float lit, grid_g, day_factor = 1.0f, z_floor = 0.0f;
 
 	volume.sun_now = 0;
@@ -2017,6 +2033,7 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 	memcpy(own.corners, frame->pass->corners, sizeof(own.corners));
 	xgpu_vulkan_lt2_sky_tag_mean(own.sky);
 	indoor_only = xgpu_vulkan_lt2_sky_pvs_culled() != 0;
+	sun_absent_steady = xgpu_vulkan_lt2_lights_sun_absent_steady();
 	own.sky[3] = indoor_only ? 1.0f : 0.0f;
 
 	if (!indoor_only)
@@ -2035,7 +2052,9 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 
 		if (xgpu_vulkan_lt2_bake_lattice() && (sky_lum > 0.01f || xgpu_vulkan_lt_sky_atmo_active()))
 		{
-			if (!fogged && floor_da > 0.02f)
+			/* Never synthesize fake outdoor aerial perspective inside enclosed indoor rooms
+			 * where Halo's BSP PVS leaks a far sky cluster (sun_absent_steady == 1, e.g. c40_hall). */
+			if (!fogged && floor_da > 0.02f && !sun_absent_steady)
 			{
 				/* Vacuum-air outdoor map: synthesize subtle far-ranged biome aerial perspective
 				 * derived from the map's own sky luminance (zero near washout, zero indoor leak). */
@@ -2076,6 +2095,7 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 		where lane D binds none of its own; the beams in the air still
 		drawn, in clear air) */
 		volume.grid_fresh = 1;
+		volume.grid_cache_valid = 0;
 		if (xgpu_vulkan_lt_grid_bound(volume.grid))
 			xgpu_vulkan_lt_grid_set(NULL);
 		volume.sun_now = volume_pixels(frame, &own);
@@ -2095,7 +2115,10 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 		if (!volume.grid || !volume.edges)
 			return 0;
 		if (volume.grid != prev_grid || volume.edges != prev_edges || frame->cut)
+		{
 			volume.grid_fresh = 1;
+			volume.grid_cache_valid = 0;
+		}
 	}
 	xgpu_vulkan_lt2_set_image(frame, VOLUME_GRID, volume.grid);
 	xgpu_vulkan_lt2_set_image(frame, VOLUME_EDGES, volume.edges);
@@ -2127,21 +2150,58 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 		own.sky[3] = indoor_only ? 1.0f : -prof.aerial_lift;
 	}
 	own.sun[0] = (fogged && lit > 0.0f && volume.sun_on && frame->common->lane[LT2_LANE_LIGHTS][0] != 0 &&
-		!indoor_only && !xgpu_vulkan_lt2_sun_absent()) ? (int32_t)xgpu_vulkan_lt2_lights_air_stamp() : 0;
+		!indoor_only && !xgpu_vulkan_lt2_sun_absent() && !sun_absent_steady) ?
+		(int32_t)xgpu_vulkan_lt2_lights_air_stamp() : 0;
 	reproj = xgpu_vulkan_lt2_lights_air_reprojected();
-	own.sun[3] = (reproj ? 1 : 0) | (volume.grid_fresh ? 2 : 0);
-	groups[0] = (XGPU_LT_GRID_WIDTH + 7) / 8;
-	groups[1] = (XGPU_LT_GRID_HEIGHT + 1 + 7) / 8;
-	groups[2] = 1;
-	if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_volume_grid.comp", groups, &own, sizeof(own), written,
-		(reproj && own.sun[0] > 0) ? 3 : 2))
 	{
-		volume.grid_fresh = 1;
-		if (xgpu_vulkan_lt_grid_bound(volume.grid))
-			xgpu_vulkan_lt_grid_set(NULL);
-		return 0;
+		uint32_t air_gen = xgpu_vulkan_lt2_lights_air_generation();
+		uint32_t emit_gen = xgpu_vulkan_lt2_lights_emitters_generation();
+		struct volume_own own_key = own;
+		int reuse_grid;
+
+		own_key.sun[3] = 0;
+		reuse_grid = volume.grid_cache_valid && !volume.grid_fresh && !frame->cut &&
+			!reproj && frame->common &&
+			air_gen == volume.grid_cache_air_gen &&
+			emit_gen == volume.grid_cache_emit_gen &&
+			frame->common->lane[LT2_LANE_LIGHTS][0] == volume.grid_cache_suns &&
+			volume.grid_cache_age < 7 &&
+			frame->seconds >= volume.grid_cache_seconds &&
+			(frame->seconds - volume.grid_cache_seconds) < 0.18f &&
+			pt_camera_unjittered_equal(frame->pass->camera, volume.grid_cache_camera) &&
+			memcmp(frame->pass->corners, volume.grid_cache_corners, sizeof(volume.grid_cache_corners)) == 0 &&
+			memcmp(&own_key, &volume.grid_cache_own, sizeof(own_key)) == 0;
+		if (reuse_grid)
+		{
+			volume.grid_cache_age++;
+		}
+		else
+		{
+			own.sun[3] = (reproj ? 1 : 0) | (volume.grid_fresh ? 2 : 0);
+			groups[0] = (XGPU_LT_GRID_WIDTH + 7) / 8;
+			groups[1] = (XGPU_LT_GRID_HEIGHT + 1 + 7) / 8;
+			groups[2] = 1;
+			if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_volume_grid.comp", groups, &own, sizeof(own), written,
+				(reproj && own.sun[0] > 0) ? 3 : 2))
+			{
+				volume.grid_fresh = 1;
+				volume.grid_cache_valid = 0;
+				if (xgpu_vulkan_lt_grid_bound(volume.grid))
+					xgpu_vulkan_lt_grid_set(NULL);
+				return 0;
+			}
+			volume.grid_fresh = 0;
+			volume.grid_cache_valid = 1;
+			volume.grid_cache_age = 0;
+			volume.grid_cache_air_gen = air_gen;
+			volume.grid_cache_emit_gen = emit_gen;
+			volume.grid_cache_suns = frame->common ? frame->common->lane[LT2_LANE_LIGHTS][0] : 0u;
+			volume.grid_cache_seconds = frame->seconds;
+			memcpy(volume.grid_cache_camera, frame->pass->camera, sizeof(volume.grid_cache_camera));
+			memcpy(volume.grid_cache_corners, frame->pass->corners, sizeof(volume.grid_cache_corners));
+			volume.grid_cache_own = own_key;
+		}
 	}
-	volume.grid_fresh = 0;
 	/* (the first sun at the lighting's resolution where the cells do not
 	agree, with fog to light and the sun's visibility lane D wrote (own.sun's
 	stamp, 0 none), and the beams) */

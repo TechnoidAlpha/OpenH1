@@ -2698,10 +2698,17 @@ int vkstream_draw_pipeline(const struct draw_input *input, int apart)
 		draw.dynamic = &sky_dynamic;
 	}
 	draw.dynamic_lights = vkstream_s->definition->pixel_program.dynamic_lights != 0 || entry->lt_light;
-	/* (the light grid's transparents: how many pipelines, said as they come
-	to the first few, checking: HALO_LT_GRID_LOG=1) */
-	if (vkstream_s->definition->pixel_program.dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID ||
-		vkstream_s->definition->pixel_program.dynamic_lights == XGPU_DYNAMIC_LIGHTS_GRID_LIT)
+	/* (the light grid's transparents: only draws whose compiled fragment shader
+	actually samples lt_grid_light() -- never deferred decals, prepass/material/
+	glass-layer/sky draws, or unlit alpha blends with entry->lt_light == 0;
+	checking: HALO_LT_GRID_LOG=1) */
+	if (entry->lt_light && !vkstream_prepass.drawing && !vkstream_material->drawing &&
+		!vkstream_material->masking && !vkstream_material->check_drawing &&
+		!vkstream_decal->drawing && !vkstream_glass.drawing &&
+		!sky_planet && !vkstream_sky.capturing &&
+		!(vkstream_s->definition->pixel_program.ambient_occlusion & XGPU_AMBIENT_OCCLUSION_WORLD_INPUTS) &&
+		!(XGPU_HDR_IS_SELF_ILLUMINATED(vkstream_s->definition->pixel_program.hdr) &&
+			!vkstream_s->definition->pixel_program.source_blend))
 	{
 		xgpu_vulkan_lt2_lights_air_mark_used();
 		if (vkstream_debug_switch("HALO_LT_GRID_LOG", &debug_grid_log))

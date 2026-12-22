@@ -260,7 +260,7 @@ void pt_camera_continuity_update(
 	state->depth_range_delta = depth_range_delta;
 
 	if (!state->is_cut && previous &&
-		memcmp(camera, previous, 16u * sizeof(float)) == 0 &&
+		pt_camera_unjittered_equal(camera, previous) &&
 		(!corners || !previous_corners || memcmp(corners, previous_corners, 4u * sizeof(int32_t)) == 0))
 	{
 		state->is_still = 1;
@@ -323,4 +323,39 @@ void pt_camera_continuity_note_bsp_switch(struct pt_camera_continuity *state, ui
 	state->prev_velocity[2] = 0.0f;
 	if (bsp_generation != 0u)
 		state->last_bsp_generation = bsp_generation;
+}
+
+int pt_camera_unjittered_equal(const float a[4][4], const float b[4][4])
+{
+	float a_r2, a_d2, b_r2, b_d2, a_mr, a_md, b_mr, b_md;
+	int i;
+
+	if (!a || !b)
+		return 0;
+	for (i = 0; i < 4; i++)
+	{
+		if (a[0][i] != b[0][i] || a[2][i] != b[2][i] || a[3][i] != b[3][i])
+			return 0;
+	}
+	if (a[1][3] != b[1][3])
+		return 0;
+	a_r2 = a[2][0] * a[2][0] + a[2][1] * a[2][1] + a[2][2] * a[2][2];
+	a_d2 = a[3][0] * a[3][0] + a[3][1] * a[3][1] + a[3][2] * a[3][2];
+	b_r2 = b[2][0] * b[2][0] + b[2][1] * b[2][1] + b[2][2] * b[2][2];
+	b_d2 = b[3][0] * b[3][0] + b[3][1] * b[3][1] + b[3][2] * b[3][2];
+	if (!(a_r2 > 1.0e-12f && a_d2 > 1.0e-12f && b_r2 > 1.0e-12f && b_d2 > 1.0e-12f))
+		return memcmp(a, b, 16u * sizeof(float)) == 0;
+	a_mr = (a[1][0] * a[2][0] + a[1][1] * a[2][1] + a[1][2] * a[2][2]) / a_r2;
+	a_md = (a[1][0] * a[3][0] + a[1][1] * a[3][1] + a[1][2] * a[3][2]) / a_d2;
+	b_mr = (b[1][0] * b[2][0] + b[1][1] * b[2][1] + b[1][2] * b[2][2]) / b_r2;
+	b_md = (b[1][0] * b[3][0] + b[1][1] * b[3][1] + b[1][2] * b[3][2]) / b_d2;
+	for (i = 0; i < 3; i++)
+	{
+		float fa = a[1][i] - a[2][i] * a_mr - a[3][i] * a_md;
+		float fb = b[1][i] - b[2][i] * b_mr - b[3][i] * b_md;
+
+		if (fabsf(fa - fb) > 1.0e-5f)
+			return 0;
+	}
+	return 1;
 }

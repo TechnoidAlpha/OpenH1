@@ -85,4 +85,8 @@ void pt_camera_continuity_update(
  * PT_CAM_CUT_BSP immediately without a 1-frame lag. */
 void pt_camera_continuity_note_bsp_switch(struct pt_camera_continuity *state, uint64_t bsp_generation);
 
+/* Returns 1 if two LT2 camera bases represent the exact same unjittered camera pose
+ * and projection (invariant to sub-pixel TAA/DLSS/FSR jitter baked into camera[1]). */
+int pt_camera_unjittered_equal(const float a[4][4], const float b[4][4]);
+
 #endif /* XGPU_VULKAN_PT_CAMERA_H */
