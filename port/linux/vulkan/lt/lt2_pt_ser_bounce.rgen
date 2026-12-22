@@ -67,6 +67,28 @@ layout(constant_id = 3) const uint SER_SPEC_INLINE_RAYGEN = 0u;
 #define EVAL_REFLECTION        (1u << 19)
 #define EVAL_DYNAMIC_MIRROR    (1u << 21)
 
+#ifndef PBR_MAT_VALID
+#define PBR_MAT_VALID               (1u << 0u)
+#endif
+#ifndef PBR_MAT_HAS_ILLUM_MAP
+#define PBR_MAT_HAS_ILLUM_MAP       (1u << 15u)
+#endif
+#ifndef PBR_MAT_HAS_SPECULAR
+#define PBR_MAT_HAS_SPECULAR        (1u << 18u)
+#endif
+#ifndef PBR_MAT_IS_CONDUCTOR
+#define PBR_MAT_IS_CONDUCTOR        (1u << 19u)
+#endif
+#ifndef PBR_MAT_IS_DYNAMIC_MIRROR
+#define PBR_MAT_IS_DYNAMIC_MIRROR   (1u << 20u)
+#endif
+#ifndef PBR_MAT_HAS_RADIOSITY_EMIT
+#define PBR_MAT_HAS_RADIOSITY_EMIT  (1u << 27u)
+#endif
+#ifndef PBR_MAT_CAN_SHARC_CACHE
+#define PBR_MAT_CAN_SHARC_CACHE     (1u << 28u)
+#endif
+
 #ifndef WF_DI_PACK_VERIFIED
 #define WF_DI_PACK_VERIFIED 0x40000000u
 #endif
@@ -175,15 +197,20 @@ bool ser_sharc_bounce(vec3 p, vec3 jittered, vec3 face, vec3 eye, int base_lod, 
     return false;
 }
 
-// 6-FMA branchless ray-AABB slab test against [bmin, bmax] over segment [0, tmax].
+// 6-FMA branchless ray-AABB slab test against [bmin, bmax] over segment [0, tmax]
+// using a hoisted reciprocal direction inv_d (avoids up to 12 float divisions per ray).
 // Conservatively returns true on any NaN/Inf so glass is never falsely culled.
-bool ser_glass_aabb_hit(vec3 ro, vec3 rd, float tmax, vec3 bmin, vec3 bmax)
+vec3 ser_glass_inv_dir(vec3 rd)
 {
     vec3 safe_rd = vec3(
         abs(rd.x) > 1.0e-12 ? rd.x : (rd.x >= 0.0 ? 1.0e-12 : -1.0e-12),
         abs(rd.y) > 1.0e-12 ? rd.y : (rd.y >= 0.0 ? 1.0e-12 : -1.0e-12),
         abs(rd.z) > 1.0e-12 ? rd.z : (rd.z >= 0.0 ? 1.0e-12 : -1.0e-12));
-    vec3 inv_d = 1.0 / safe_rd;
+    return 1.0 / safe_rd;
+}
+
+bool ser_glass_aabb_hit(vec3 ro, vec3 inv_d, float tmax, vec3 bmin, vec3 bmax)
+{
     vec3 t0 = (bmin - ro) * inv_d;
     vec3 t1 = (bmax - ro) * inv_d;
     vec3 tmin_v = min(t0, t1);
@@ -215,6 +242,7 @@ bool ser_glass_may_hit(vec3 ro, vec3 rd, float tmax)
         uint qmask = lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 1u];
         if (qmask == 0u)
             return false;
+        vec3 inv_d = ser_glass_inv_dir(rd);
         vec3 lmin = uintBitsToFloat(uvec3(
             lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 13u],
             lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 14u],
@@ -223,7 +251,7 @@ bool ser_glass_may_hit(vec3 ro, vec3 rd, float tmax)
             lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 16u],
             lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 17u],
             lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 18u]));
-        if (!ser_glass_aabb_hit(ro, rd, tmax, lmin, lmax))
+        if (!ser_glass_aabb_hit(ro, inv_d, tmax, lmin, lmax))
             return false;
         if ((qmask & (qmask - 1u)) == 0u)
             return true;
@@ -240,13 +268,14 @@ bool ser_glass_may_hit(vec3 ro, vec3 rd, float tmax)
                 lt2_buffers[WF_BUF_COUNTS].words[qb + 3u],
                 lt2_buffers[WF_BUF_COUNTS].words[qb + 4u],
                 lt2_buffers[WF_BUF_COUNTS].words[qb + 5u]));
-            if (ser_glass_aabb_hit(ro, rd, tmax, qmin, qmax))
+            if (ser_glass_aabb_hit(ro, inv_d, tmax, qmin, qmax))
                 return true;
         }
         return false;
     }
     if (lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 2u] == 0u)
         return false;
+    vec3 inv_d = ser_glass_inv_dir(rd);
     vec3 gmin = uintBitsToFloat(uvec3(
         lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 7u],
         lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 8u],
@@ -255,7 +284,7 @@ bool ser_glass_may_hit(vec3 ro, vec3 rd, float tmax)
         lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 10u],
         lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 11u],
         lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 12u]));
-    return ser_glass_aabb_hit(ro, rd, tmax, gmin, gmax);
+    return ser_glass_aabb_hit(ro, inv_d, tmax, gmin, gmax);
 }
 
 void ser_result_write(uint ray_idx, vec3 rgb, bool is_spec, float hit_dist, uint diff_flags)
@@ -999,11 +1028,10 @@ void main()
 
                 bool crisp_glass = specular_path && (delta || cone.y < 0.09);
                 // Restrict transparent glow + Lane I effects to mirrors (delta) and genuinely
-                // reflective glossy surfaces (r < 0.30, cone.y < 0.09; includes c40 r=0.15 metal
-                // floors & r=0.24 Forerunner walls) where reflections remain distinct after DLSS-RR,
-                // avoiding combat aux.rmiss blowups on rough matte-satin walls (r >= 0.30).
-                bool keep_glow = !spec_capture || ((packed_flags & WF_RAY_FLAG_FIRST_PERSON) == 0u && cone.y < 0.09);
-                bool want_glow_band = (delta || (first_glossy && cone.y < 0.09 && keep_glow)) &&
+                // polished reflective surfaces (r < 0.235, cone.y < 0.055; keeps c40 r=0.14..0.22
+                // metal floors & visors crisp while keeping matte-satin walls off un-reordered aux.rmiss).
+                bool keep_glow = !spec_capture || ((packed_flags & WF_RAY_FLAG_FIRST_PERSON) == 0u && cone.y < 0.055);
+                bool want_glow_band = (delta || (first_glossy && cone.y < 0.055 && keep_glow)) &&
                     (!hit || hit_t > 0.05);
                 bool do_glow = want_glow_band && pass.scene_at.w != 0u;
                 bool do_effects = want_glow_band && pass.lane[LT2_LANE_EFFECTS].x != 0u;
@@ -1255,35 +1283,45 @@ void main()
                                     uint mat_word = table.words[materials + (prim >> 1u)];
                                     mat_id = (mat_word >> ((prim & 1u) << 4u)) & 0xFFFFu;
                                     have_mat_id = true;
-                                    uint ev_at = HIT_EVALS + mat_id * 32u;
-                                    uint ev_bits = table.words[ev_at + 1u];
-                                    uint ev_class = ev_bits & 15u;
                                     bool wide_blur = ggx_diam >= 1.5 * cell_sz;
                                     uint mat_pbr_flags = mat_id < LT2_MATERIALS_MOST ? LT2_PBR_WORD(mat_id, 1u) : 0u;
-                                    bool mat_can_sharc = (mat_id >= LT2_MATERIALS_MOST) ||
-                                        ((mat_pbr_flags & (1u << 28u)) != 0u);
-                                    // Hit-surface roughness from Cache Line 0 of PbrMaterial: rough/matte dielectric
-                                    // walls (roughness >= 0.30) resolve cleanly from SHaRC, while brushed/satin
-                                    // conductors (IS_CONDUCTOR && hit_rough < 0.40) stay on rchit unless wide_blur
-                                    // so reflected corridor walls keep direct lamp specular and Bounce-2 reflections.
-                                    float hit_rough = mat_id < LT2_MATERIALS_MOST
-                                        ? ((mat_pbr_flags & LT2_PBR_FLAG_HAS_CURATED_ROUGH) != 0u
-                                            ? unpackHalf2x16(LT2_PBR_WORD(mat_id, 11u)).x
-                                            : unpackHalf2x16(LT2_PBR_WORD(mat_id, 8u)).y)
-                                        : 0.0;
-                                    bool hit_satin_conductor = (mat_id < LT2_MATERIALS_MOST) &&
-                                        ((mat_pbr_flags & LT2_PBR_FLAG_IS_CONDUCTOR) != 0u) && hit_rough < 0.40;
-                                    bool allow_refl_hit = wide_blur ||
-                                        (mat_id < LT2_MATERIALS_MOST && !hit_satin_conductor && hit_rough >= 0.30);
-                                    bool can_cache = mat_can_sharc && (wide_blur || !hit_satin_conductor) && (ev_class == EVAL_CLASS_ENVIRONMENT
-                                        ? ((ev_bits & (EVAL_DYNAMIC_MIRROR | EVAL_SELF_ILLUMINATION)) == 0u &&
-                                            !(uintBitsToFloat(table.words[ev_at + 31u]) > 0.0) &&
-                                            (allow_refl_hit || ((ev_bits & EVAL_REFLECTION) == 0u &&
-                                                !(uintBitsToFloat(table.words[ev_at + 24u]) > 0.0))))
-                                        : (ev_class == EVAL_CLASS_MODEL &&
-                                            !(uintBitsToFloat(table.words[ev_at + 31u]) > 0.0) &&
-                                            (allow_refl_hit || (!(uintBitsToFloat(table.words[ev_at + 24u]) > 0.0) &&
-                                                !(uintBitsToFloat(table.words[ev_at + 25u]) > 0.0)))));
+                                    bool can_cache = false;
+                                    if ((mat_pbr_flags & PBR_MAT_VALID) != 0u)
+                                    {
+                                        // Canonical Cache Line 0 PBR_MATERIALS path (0 HIT_EVALS reads).
+                                        if ((mat_pbr_flags & (PBR_MAT_CAN_SHARC_CACHE | PBR_MAT_IS_DYNAMIC_MIRROR |
+                                                PBR_MAT_HAS_RADIOSITY_EMIT | PBR_MAT_HAS_ILLUM_MAP)) == PBR_MAT_CAN_SHARC_CACHE)
+                                        {
+                                            if (wide_blur || (mat_pbr_flags & (PBR_MAT_HAS_SPECULAR | PBR_MAT_IS_CONDUCTOR)) == 0u)
+                                            {
+                                                can_cache = true;
+                                            }
+                                            else
+                                            {
+                                                float hit_rough = (mat_pbr_flags & LT2_PBR_FLAG_HAS_CURATED_ROUGH) != 0u
+                                                    ? unpackHalf2x16(LT2_PBR_WORD(mat_id, 11u)).x
+                                                    : unpackHalf2x16(LT2_PBR_WORD(mat_id, 8u)).y;
+                                                bool hit_satin_conductor = ((mat_pbr_flags & PBR_MAT_IS_CONDUCTOR) != 0u) && hit_rough < 0.40;
+                                                can_cache = !hit_satin_conductor &&
+                                                    (((mat_pbr_flags & PBR_MAT_HAS_SPECULAR) == 0u) || hit_rough >= 0.30);
+                                            }
+                                        }
+                                    }
+                                    else
+                                    {
+                                        uint ev_at = HIT_EVALS + mat_id * 32u;
+                                        uint ev_bits = table.words[ev_at + 1u];
+                                        uint ev_class = ev_bits & 15u;
+                                        can_cache = ev_class == EVAL_CLASS_ENVIRONMENT
+                                            ? ((ev_bits & (EVAL_DYNAMIC_MIRROR | EVAL_SELF_ILLUMINATION)) == 0u &&
+                                                !(uintBitsToFloat(table.words[ev_at + 31u]) > 0.0) &&
+                                                (wide_blur || ((ev_bits & EVAL_REFLECTION) == 0u &&
+                                                    !(uintBitsToFloat(table.words[ev_at + 24u]) > 0.0))))
+                                            : (ev_class == EVAL_CLASS_MODEL &&
+                                                !(uintBitsToFloat(table.words[ev_at + 31u]) > 0.0) &&
+                                                (wide_blur || (!(uintBitsToFloat(table.words[ev_at + 24u]) > 0.0) &&
+                                                    !(uintBitsToFloat(table.words[ev_at + 25u]) > 0.0))));
+                                    }
                                     if (can_cache)
                                     {
                                         do_sharc_probe = true;
@@ -1594,7 +1632,8 @@ void main()
                                 float fov2 = sharc_fov_scale();
                                 float cell2;
                                 int lod2 = ser_sharc_cell_lod(hit2_p, eye2, fov2, cell2);
-                                bool b2_far = length(b2_origin - eye2) > 40.0;
+                                vec3 b2_rel = b2_origin - eye2;
+                                bool b2_far = dot(b2_rel, b2_rel) > 1600.0;
                                 bool b2_sharc_ok = !b2_glossy;
                                 if (b2_glossy)
                                 {
@@ -1604,26 +1643,36 @@ void main()
                                     {
                                         uint m2w = table.words[mats2 + (prim2 >> 1u)];
                                         uint m2 = (m2w >> ((prim2 & 1u) << 4u)) & 0xFFFFu;
-                                        uint ev2 = HIT_EVALS + m2 * 32u;
-                                        uint eb2 = table.words[ev2 + 1u];
-                                        uint eb2_class = eb2 & 15u;
                                         uint m2_flags = m2 < LT2_MATERIALS_MOST ? LT2_PBR_WORD(m2, 1u) : 0u;
-                                        bool mat2_can_sharc = (m2 >= LT2_MATERIALS_MOST) ||
-                                            ((m2_flags & (1u << 28u)) != 0u);
-                                        bool em2 = !mat2_can_sharc ||
-                                            (eb2_class == EVAL_CLASS_ENVIRONMENT && (eb2 & EVAL_SELF_ILLUMINATION) != 0u) ||
-                                            (uintBitsToFloat(table.words[ev2 + 31u]) > 0.0);
-                                        float hit2_rough = m2 < LT2_MATERIALS_MOST
-                                            ? ((m2_flags & LT2_PBR_FLAG_HAS_CURATED_ROUGH) != 0u
-                                                ? unpackHalf2x16(LT2_PBR_WORD(m2, 11u)).x
-                                                : unpackHalf2x16(LT2_PBR_WORD(m2, 8u)).y)
-                                            : 0.0;
-                                        bool allow_refl2 = ggx_diam2 >= 1.5 * cell2 ||
-                                            (m2 < LT2_MATERIALS_MOST && hit2_rough >= 0.30);
-                                        bool refl2 = (eb2_class == EVAL_CLASS_ENVIRONMENT && (eb2 & EVAL_DYNAMIC_MIRROR) != 0u) ||
-                                            (!allow_refl2 && ((eb2_class == EVAL_CLASS_ENVIRONMENT && (eb2 & EVAL_REFLECTION) != 0u) ||
-                                                (uintBitsToFloat(table.words[ev2 + 24u]) > 0.0)));
-                                        b2_sharc_ok = !em2 && !refl2;
+                                        bool wide2 = ggx_diam2 >= 1.5 * cell2;
+                                        if ((m2_flags & PBR_MAT_VALID) != 0u)
+                                        {
+                                            if ((m2_flags & (PBR_MAT_CAN_SHARC_CACHE | PBR_MAT_IS_DYNAMIC_MIRROR |
+                                                    PBR_MAT_HAS_RADIOSITY_EMIT | PBR_MAT_HAS_ILLUM_MAP)) == PBR_MAT_CAN_SHARC_CACHE)
+                                            {
+                                                if (wide2 || (m2_flags & PBR_MAT_HAS_SPECULAR) == 0u)
+                                                    b2_sharc_ok = true;
+                                                else
+                                                {
+                                                    float hit2_rough = (m2_flags & LT2_PBR_FLAG_HAS_CURATED_ROUGH) != 0u
+                                                        ? unpackHalf2x16(LT2_PBR_WORD(m2, 11u)).x
+                                                        : unpackHalf2x16(LT2_PBR_WORD(m2, 8u)).y;
+                                                    b2_sharc_ok = hit2_rough >= 0.30;
+                                                }
+                                            }
+                                        }
+                                        else
+                                        {
+                                            uint ev2 = HIT_EVALS + m2 * 32u;
+                                            uint eb2 = table.words[ev2 + 1u];
+                                            uint eb2_class = eb2 & 15u;
+                                            bool em2 = (eb2_class == EVAL_CLASS_ENVIRONMENT && (eb2 & EVAL_SELF_ILLUMINATION) != 0u) ||
+                                                (uintBitsToFloat(table.words[ev2 + 31u]) > 0.0);
+                                            bool refl2 = (eb2_class == EVAL_CLASS_ENVIRONMENT && (eb2 & EVAL_DYNAMIC_MIRROR) != 0u) ||
+                                                (!wide2 && ((eb2_class == EVAL_CLASS_ENVIRONMENT && (eb2 & EVAL_REFLECTION) != 0u) ||
+                                                    (uintBitsToFloat(table.words[ev2 + 24u]) > 0.0)));
+                                            b2_sharc_ok = !em2 && !refl2;
+                                        }
                                     }
                                 }
                                 if (b2_sharc_ok)
