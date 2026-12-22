@@ -67,6 +67,8 @@ void platform_log(const char *format, ...);
 /* port/linux/game/dynamic_lights.c: the light last drawn at an absolute
 index, its handle, where and how far it reached (FALSE: none) */
 boolean dynamic_lights_drawn_get(long index, long *light, real_point3d *position, real *radius);
+/* port/linux/game/world_ao.c: display.ambient_occlusion "world" / "ray_traced" */
+int world_ao_mode(void);
 /* object_lights.c's lights */
 extern struct data_array *light_data;
 
@@ -493,7 +495,7 @@ one), as it's drawn: its root node in render_interpolation.c's pose (the
 frame is drawn between the ticks), its bounding sphere moved with it */
 boolean menu_spartan_object(long object_index); /* (menu_spartan.c) */
 
-static void world_scene_objects(void)
+static void world_scene_objects(boolean need_lighting_point)
 {
 	struct object_iterator iterator;
 
@@ -533,8 +535,11 @@ static void world_scene_objects(void)
 		if (ragdolls_drawn_pose(object_index) != NULL && object->object.bounding_sphere_radius > radius)
 			radius = object->object.bounding_sphere_radius;
 #endif
-		world_scene_lighting_point(&world_scene.history[DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index)], &center,
-			instance->lighting_point);
+		/* lighting_point is only read by world_ao.c (when world_ao.volume != NULL)
+		and debug.world_scene_log; skip per-object BSP raycasts when unused */
+		if (need_lighting_point)
+			world_scene_lighting_point(&world_scene.history[DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index)], &center,
+				instance->lighting_point);
 		render_interpolation_object_point(object_index, &center);
 		instance->sphere[0] = center.x;
 		instance->sphere[1] = center.y;
@@ -809,16 +814,27 @@ void world_scene_bsp_switched(short bsp_index)
 
 static void world_scene_frame_begin_timed(void)
 {
+	boolean debug_log;
+	char const *ao_test;
+	boolean need_lighting_point;
+
 	world_scene.frame++;
 	world_scene.instance_count = 0;
 	world_scene.light_count = 0;
 	if (!world_scene.bsp_found)
 		return;
+	debug_log = config_boolean("debug.world_scene_log") != 0;
+	ao_test = config_string("debug.world_ao_test");
+	need_lighting_point = world_ao_mode() != 0 || debug_log || (ao_test && *ao_test);
 	world_scene_static_instance();
-	world_scene_objects();
-	world_scene_dynamic_lights();
-	world_scene_fixtures();
-	world_scene_log();
+	world_scene_objects(need_lighting_point);
+	/* world_scene.lights[] has no readers outside debug.world_scene_log */
+	if (debug_log)
+	{
+		world_scene_dynamic_lights();
+		world_scene_fixtures();
+		world_scene_log();
+	}
 }
 
 /* (the profiling build's section around it: profile_sections.h) */

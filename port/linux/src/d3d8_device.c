@@ -1000,12 +1000,16 @@ static uint32_t draw_uniform_own_dirty = DRAW_UNIFORM_DIRTY_ALL;
 void halo_world_ao_window(float const field[2][4], float const parameters[2][4], float const (*proxies)[3][4],
 	int count, float const grid[2][4], unsigned int const (*cells)[4])
 {
-	/* (19 KB with the grid: on the heap, made once, not on the stack or in
-	the image) */
+	/* (24 KB with the grid & lighting: on the heap, made once, not on the stack
+	or in the image) */
 	static struct xgpu_world_ao_block *made;
+	static BOOL made_clean;
 
 	if (count >= 0 && !made)
-		made = malloc(sizeof(*made));
+	{
+		made = calloc(1, sizeof(*made));
+		made_clean = TRUE;
+	}
 	if (count >= 0 && !made)
 		count = -1;
 	world_ao.active = count >= 0;
@@ -1021,25 +1025,57 @@ void halo_world_ao_window(float const field[2][4], float const parameters[2][4],
 	world_ao.sampled = world_ao.prepass = world_ao.walk = FALSE;
 	if (count < 0)
 	{
+		/* Under Pure PT when the window's block had zero proxies and zero owner
+		lighting (made_clean), the host block already holds count == 0, fade == 0,
+		proxies == 0, cells == 0, lighting == 0, and world_ao.active is now FALSE
+		so no post-window draw reads world AO. Skip emitting a redundant 24.7 KB
+		zero block at window_end. */
+		if (made_clean && !world_ao.preparing && lt_lights_pass_on())
+		{
+			const char *pt = getenv("HALO_PT");
+
+			if (!pt || strcmp(pt, "0") != 0)
+				return;
+		}
 		xgpu_backend_world_ao_window(NULL);
 		return;
 	}
 	world_ao.view = config_boolean("debug.world_ao_view");
 	if (count > XGPU_WORLD_AO_PROXIES_MAXIMUM)
 		count = XGPU_WORLD_AO_PROXIES_MAXIMUM;
-	memset(made, 0, sizeof(*made));
-	memcpy(made->field, field, sizeof(made->field));
-	memcpy(made->parameters, parameters, sizeof(made->parameters));
-	if (count)
-		memcpy(made->proxies, proxies, (size_t)count * sizeof(made->proxies[0]));
-	made->parameters[0][3] = (float)count;
 	/* (found once a pixel: at a quarter of the pixels, or each) */
 	world_ao.scale = config_boolean("debug.world_ao_full_resolution") ? 1.0f : 2.0f;
-	made->parameters[1][3] = world_ao.scale;
-	memcpy(made->grid, grid, sizeof(made->grid));
-	memcpy(made->cells, cells, sizeof(made->cells));
-	if (world_ao_lighting_nonzero)
-		memcpy(made->lighting, world_ao_lighting, sizeof(made->lighting));
+	if (count == 0 && !world_ao_lighting_nonzero)
+	{
+		/* Proxies (3 KB), cells (16 KB), and lighting (5 KB) are all zero;
+		zero the block once after any non-empty window and copy only the
+		96-byte header + grid (camera position in grid[0].xyz). */
+		if (!made_clean)
+		{
+			memset(made, 0, sizeof(*made));
+			made_clean = TRUE;
+		}
+		memcpy(made->field, field, sizeof(made->field));
+		memcpy(made->parameters, parameters, sizeof(made->parameters));
+		made->parameters[0][3] = 0.0f;
+		made->parameters[1][3] = world_ao.scale;
+		memcpy(made->grid, grid, sizeof(made->grid));
+	}
+	else
+	{
+		made_clean = FALSE;
+		memset(made, 0, sizeof(*made));
+		memcpy(made->field, field, sizeof(made->field));
+		memcpy(made->parameters, parameters, sizeof(made->parameters));
+		if (count)
+			memcpy(made->proxies, proxies, (size_t)count * sizeof(made->proxies[0]));
+		made->parameters[0][3] = (float)count;
+		made->parameters[1][3] = world_ao.scale;
+		memcpy(made->grid, grid, sizeof(made->grid));
+		memcpy(made->cells, cells, sizeof(made->cells));
+		if (world_ao_lighting_nonzero)
+			memcpy(made->lighting, world_ao_lighting, sizeof(made->lighting));
+	}
 	xgpu_backend_world_ao_window(made);
 }
 
@@ -6085,6 +6121,9 @@ static struct
 	BOOL model_unreached;
 	/* the cells' masks, and past them a slice of the clusters' (xgpu.h) */
 	unsigned int mask[XGPU_DYNAMIC_LIGHTS_GRID_Z + 1][XGPU_DYNAMIC_LIGHTS_GRID_Y][XGPU_DYNAMIC_LIGHTS_GRID_X][4];
+	/* whether slices 0..15 have been zeroed and slice-16 cluster_masks filled
+	with 0xFF for Pure PT (so per-frame updates only touch slice-16 metadata) */
+	BOOL mask_pt_clean;
 	/* the world (halo_dynamic_lights_world, malloc's), and whether the
 	backend has it */
 	unsigned int (*world)[4];
@@ -6803,6 +6842,20 @@ clusters each light reaches (each cluster's mask of them) */
 /* (port/linux/game/lt_lights.c: the ray-traced lighting on) */
 int lt_lights_pass_on(void);
 
+/* whether Pure PT (display.ray_traced_lighting unless HALO_PT=0) owns scene
+lighting and never reads the legacy 32x32x16 spatial voxel grid (slices 0..15)
+or cluster masks; only slice-16 metadata (attenuation, flashlights, cookie,
+panels) is read by xgpu_vulkan_lt2_lights.c */
+static BOOL dynamic_lights_pt_skip_grid(BOOL light_model)
+{
+	const char *pt;
+
+	if (!light_model || preparation.active || journal_recording)
+		return FALSE;
+	pt = getenv("HALO_PT");
+	return !pt || strcmp(pt, "0") != 0;
+}
+
 void halo_dynamic_lights_set(const struct halo_dynamic_light *lights, int count, const float camera[3],
 	const float right[3], const float up[3], const unsigned int (*cluster_masks)[4])
 {
@@ -6813,6 +6866,7 @@ void halo_dynamic_lights_set(const struct halo_dynamic_light *lights, int count,
 	/* the ray-traced lighting's light model (xgpu.h; port/linux/game/lt_lights.h),
 	else the classic one */
 	BOOL light_model = lt_lights_pass_on() != 0;
+	BOOL pt_skip_grid = dynamic_lights_pt_skip_grid(light_model);
 
 	inputs.lights_count = 0;
 	/* (the lights' reach, for the draws parted by it, lights_reach_parted:
@@ -6832,25 +6886,70 @@ void halo_dynamic_lights_set(const struct halo_dynamic_light *lights, int count,
 		dynamic_lights.failed = TRUE;
 		return;
 	}
-	dynamic_lights_scales(lights, count, camera, scales);
-	for (axis = 0; axis < 3; axis++)
+	if (!pt_skip_grid)
 	{
-		dynamic_lights_edges(scales[axis], sizes[axis], lower[axis], upper[axis]);
-		dynamic_lights.data.grid[0][axis] = camera[axis];
-		dynamic_lights.data.grid[1][axis] = scales[axis];
-		halos->camera_right[axis] = right[axis];
-		halos->camera_up[axis] = up[axis];
+		dynamic_lights_scales(lights, count, camera, scales);
+		for (axis = 0; axis < 3; axis++)
+		{
+			dynamic_lights_edges(scales[axis], sizes[axis], lower[axis], upper[axis]);
+			dynamic_lights.data.grid[0][axis] = camera[axis];
+			dynamic_lights.data.grid[1][axis] = scales[axis];
+			halos->camera_right[axis] = right[axis];
+			halos->camera_up[axis] = up[axis];
+		}
+	}
+	else
+	{
+		for (axis = 0; axis < 3; axis++)
+		{
+			dynamic_lights.data.grid[0][axis] = camera[axis];
+			dynamic_lights.data.grid[1][axis] = 1.0f;
+			halos->camera_right[axis] = right[axis];
+			halos->camera_up[axis] = up[axis];
+		}
 	}
 	dynamic_lights.data.grid[0][3] = (float)count;
 	dynamic_lights.data.grid[1][3] = 1.0f / XGPU_DYNAMIC_LIGHTS_CELL;
 	memcpy(dynamic_lights.data.grid[2], dynamic_lights.look[0], sizeof(dynamic_lights.look[0]));
-	memset(dynamic_lights.mask, 0, sizeof(dynamic_lights.mask));
-	if (cluster_masks)
-		memcpy(dynamic_lights.mask[XGPU_DYNAMIC_LIGHTS_GRID_Z], cluster_masks, XGPU_DYNAMIC_LIGHTS_CLUSTERS * 16);
-	dynamic_lights_shadowed_texels(count);
-	/* (the ray-traced lighting's light model alone: lt_lights.h) */
-	if (light_model)
+	if (pt_skip_grid)
+	{
+		unsigned int (*slice)[4] = (unsigned int (*)[4])dynamic_lights.mask[XGPU_DYNAMIC_LIGHTS_GRID_Z];
+
+		if (!dynamic_lights.mask_pt_clean)
+		{
+			/* Zero slices 0..15 (256 KB) once on transition into Pure PT and
+			fill slice-16 cluster_masks (8 KB) with 0xFF once so host
+			xgpu_dynamic_lights_world_walked() skips all cluster-box walks and
+			xgpu_stream_encode's diff sees zero changes across bytes 0..270335
+			on every subsequent PT frame. */
+			memset(dynamic_lights.mask, 0, XGPU_DYNAMIC_LIGHTS_GRID_Z * sizeof(dynamic_lights.mask[0]));
+			memset(slice, 0xFF, XGPU_DYNAMIC_LIGHTS_CLUSTERS * sizeof(slice[0]));
+			memset(slice + XGPU_DYNAMIC_LIGHTS_CLUSTERS, 0,
+				(XGPU_DYNAMIC_LIGHTS_GRID_X * XGPU_DYNAMIC_LIGHTS_GRID_Y - XGPU_DYNAMIC_LIGHTS_CLUSTERS) *
+				sizeof(slice[0]));
+			dynamic_lights.mask_pt_clean = TRUE;
+		}
+		else
+		{
+			/* Only clear slice-16 metadata texels touched per frame
+			(SHADOWED..PANELS = 6,864 B instead of 278,528 B). */
+			memset(slice + XGPU_DYNAMIC_LIGHTS_SHADOWED, 0,
+				(XGPU_DYNAMIC_LIGHTS_PANELS - XGPU_DYNAMIC_LIGHTS_SHADOWED + 1) * sizeof(slice[0]));
+		}
+		dynamic_lights.shadowed_count = 0;
 		dynamic_lights_flashlight_texels(count);
+	}
+	else
+	{
+		dynamic_lights.mask_pt_clean = FALSE;
+		memset(dynamic_lights.mask, 0, sizeof(dynamic_lights.mask));
+		if (cluster_masks)
+			memcpy(dynamic_lights.mask[XGPU_DYNAMIC_LIGHTS_GRID_Z], cluster_masks, XGPU_DYNAMIC_LIGHTS_CLUSTERS * 16);
+		dynamic_lights_shadowed_texels(count);
+		/* (the ray-traced lighting's light model alone: lt_lights.h) */
+		if (light_model)
+			dynamic_lights_flashlight_texels(count);
+	}
 	if (dynamic_lights.world && !dynamic_lights.world_sent)
 	{
 		xgpu_backend_dynamic_lights_world((const void *)dynamic_lights.world, dynamic_lights.world_count);
@@ -6859,7 +6958,6 @@ void halo_dynamic_lights_set(const struct halo_dynamic_light *lights, int count,
 	for (index = 0; index < count; index++)
 	{
 		const struct halo_dynamic_light *light = &lights[index];
-		float offset[3];
 		/* (the light model, xgpu.h: its colour the game's, gamma, as its
 		passes add it; the flashlight's by its gel's tint, as the gel
 		pass's; a panel's linear) */
@@ -6902,15 +7000,21 @@ void halo_dynamic_lights_set(const struct halo_dynamic_light *lights, int count,
 				powf(light->color[axis], 2.2f) * dynamic_lights.look[0][0] : panel ? powf(light->color[axis], 2.2f) :
 				light->color[axis] * (flashlight ? dynamic_lights.gel_tint[axis] : 1.0f);
 			dynamic_lights.data.cone[index][axis] = light->axis[axis];
-			offset[axis] = light->position[axis] - camera[axis];
 		}
 		dynamic_lights.data.color[index][3] = light->cone_offset;
 		dynamic_lights.data.cone[index][3] = light->cone_scale;
 		if (panel && light_model)
 			((unsigned int (*)[4])dynamic_lights.mask[XGPU_DYNAMIC_LIGHTS_GRID_Z])[XGPU_DYNAMIC_LIGHTS_PANELS][index >> 5] |=
 				1u << (index & 31);
-		dynamic_lights_mark(dynamic_lights.mask, offset, light->radius, scales,
-			(const float (*)[XGPU_DYNAMIC_LIGHTS_GRID_X])lower, (const float (*)[XGPU_DYNAMIC_LIGHTS_GRID_X])upper, index);
+		if (!pt_skip_grid)
+		{
+			float offset[3];
+
+			for (axis = 0; axis < 3; axis++)
+				offset[axis] = light->position[axis] - camera[axis];
+			dynamic_lights_mark(dynamic_lights.mask, offset, light->radius, scales,
+				(const float (*)[XGPU_DYNAMIC_LIGHTS_GRID_X])lower, (const float (*)[XGPU_DYNAMIC_LIGHTS_GRID_X])upper, index);
+		}
 		if ((light->flags & HALO_DYNAMIC_LIGHT_HALO) && halos->count < XGPU_DYNAMIC_LIGHTS_MAXIMUM)
 		{
 			float *halo = halos->halos[halos->count * 2];
