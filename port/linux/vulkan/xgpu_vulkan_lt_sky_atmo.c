@@ -12,7 +12,7 @@ Pipeline per frame when active:
          (0.00 ms steady-state!)
     3. If sky_gen or sun/mood params changed:
          - lt2_sky_atmo_view.comp          (256x128 RGBA16F -> LT2_IMAGE_SKY_VIEW, ~0.03 ms)
-    4. If sky_gen / raw sky capture changed, cut, or every 8 frames with drifting clouds:
+    4. If sky_gen / raw sky capture changed, or every 32 frames outdoors with drifting clouds:
          - lt2_sky_atmo_env.comp           (1024x1024 -> LT2_IMAGE_SKY_MIP + LT2_IMAGE_SKY)
          - hardware mip chain + SH/alias table rebuild on sky_gen/capture change.
   Phase 2 (xgpu_vulkan_lt_sky_atmo_compose, before PT/LT2 compose):
@@ -40,6 +40,7 @@ Pipeline per frame when active:
 #define SKY_ATMO_VIEW_W 256u
 #define SKY_ATMO_VIEW_H 128u
 #define SKY_ATMO_ENV_SIZE 1024u
+#define SKY_ATMO_ENV_CLOUD_INTERVAL 32u
 #define SKY_ATMO_CLOUD_NOISE_SIZE 512u
 
 static struct
@@ -116,6 +117,7 @@ static void sky_atmo_reset_gpu(void)
 	atmo.env_tables_valid = 0;
 	atmo.env_capture_gen = 0;
 	atmo.env_sky_gen = 0;
+	atmo.env_last_frame = 0;
 }
 
 static float sky_atmo_clampf(float v, float lo, float hi)
@@ -477,14 +479,19 @@ void xgpu_vulkan_lt_sky_atmo_prepare_luts(struct xgpu_vulkan_lt2_frame *frame)
 	}
 
 	/* Refresh unified octahedral radiance map (LT2_IMAGE_SKY_MIP + LT2_IMAGE_SKY)
-	   for water, glass, metallic PT reflections & diffuse GI bounce. */
+	   for water, glass, metallic PT reflections & diffuse GI bounce.
+	   Halo CE's sun & sky dome are static — only slow cloud wind drifts (~0.002 rad
+	   in 0.25s at 120 FPS), so throttle steady-state cloud env refresh to every 32
+	   frames outdoors while still triggering an immediate frame-0 refresh on any map
+	   load, sky/BSP/biome/night_factor/param change, or sky_env_raw capture. */
 	atmo.frame_counter++;
 	cap_gen = xgpu_vulkan_lt_sky_capture_generation();
 	need_tables = !atmo.env_tables_valid || need_view || atmo.env_sky_gen != atmo.params.sky_gen ||
-		atmo.env_capture_gen != cap_gen || frame->cut;
+		atmo.env_capture_gen != cap_gen;
 	need_env = need_tables ||
-		((atmo.params.enabled_flags & XGPU_WORLD_RT_SKY_ATMO_FLAG_CLOUDS) != 0u &&
-		 (atmo.frame_counter - atmo.env_last_frame) >= 8u);
+		(!xgpu_vulkan_lt2_sky_pvs_culled() &&
+		 (atmo.params.enabled_flags & XGPU_WORLD_RT_SKY_ATMO_FLAG_CLOUDS) != 0u &&
+		 (atmo.frame_counter - atmo.env_last_frame) >= SKY_ATMO_ENV_CLOUD_INTERVAL);
 
 	if (atmo.view_valid && xgpu_vulkan_lt_sky_ensure_images())
 	{

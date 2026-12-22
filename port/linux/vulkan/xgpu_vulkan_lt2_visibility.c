@@ -31,6 +31,7 @@ put back after: xgpu_vulkan_lt2_effects_slots); the counts' buffer
 #include "xgpu_vulkan_lt2.h"
 #include "xgpu_vulkan_lt2_effects.h"
 #include "xgpu_vulkan_lt2_visibility.h"
+#include "xgpu_vulkan_lt_lights.h"
 #include "xgpu_vulkan_dlss.h"
 #include "pt_internal.h"
 #include "pt_async_graph.h"
@@ -1215,6 +1216,90 @@ static int blasts_screen_rect(const float camera[4][4], const int32_t rect[4],
 	return 1;
 }
 
+/* CPU counterpart of lt2_pt_sun_vis.comp's sun selection and camera_screen() check.
+ * Returns 0 when no narrow lens-flare-tagged sun exists in the active sky or when that
+ * sun is behind the camera / past the shader's on_screen fade boundary (along <= 0.05
+ * or edge_dist >= 2.1), letting sun_flare_hdr() skip lt2_pt_sun_vis.comp and dispatch
+ * the already-prepared lean bloom+tonemap-only variant (bit 2 OFF, e.g. @b instead of @f). */
+static int sun_flare_sun_visible_to_camera(const float camera[4][4], int camera_valid)
+{
+	int window = xgpu_vulkan_lt_lights_window();
+	int listed = 0, i, suns = 0;
+	const struct xgpu_stream_lt_light *list;
+	const struct xgpu_stream_lt_light *best = NULL;
+	float best_lum = 0.0f;
+
+	if (window < 0)
+		return 1;
+	list = xgpu_vulkan_lt_lights(window, &listed, NULL);
+	if (!list || listed <= 0)
+		return 1;
+	for (i = 0; i < listed && suns < 8; i++)
+	{
+		const struct xgpu_stream_lt_light *light = &list[i];
+		int sky_stand_in;
+
+		if (light->kind != XGPU_LT_LIGHT_DIRECTIONAL ||
+			!(light->flags & XGPU_LT_LIGHT_LIGHTMAP_DIRECT))
+			continue;
+		sky_stand_in = (light->flags & XGPU_LT_LIGHT_REAL_SKY) &&
+			((light->flags & XGPU_LT_LIGHT_SKY_DOME) || light->angular_diameter >= 0.34732052f);
+		if (sky_stand_in)
+			continue;
+		suns++;
+		if ((light->flags & XGPU_LT_LIGHT_SUN_FLARE) == 0u)
+			continue;
+		if (light->angular_diameter < 0.34f)
+		{
+			float lum = 0.2126f * light->power[0] + 0.7152f * light->power[1] + 0.0722f * light->power[2];
+
+			if (lum > best_lum)
+			{
+				best_lum = lum;
+				best = light;
+			}
+		}
+	}
+	if (!best || best_lum <= 1.0e-5f)
+		return 0;
+	if (!camera_valid || !camera)
+		return 1;
+	{
+		const float *middle = camera[1];
+		const float *right = camera[2];
+		const float *down = camera[3];
+		float r2 = right[0] * right[0] + right[1] * right[1] + right[2] * right[2];
+		float d2 = down[0] * down[0] + down[1] * down[1] + down[2] * down[2];
+		float f2 = best->forward[0] * best->forward[0] + best->forward[1] * best->forward[1] +
+			best->forward[2] * best->forward[2];
+		float inv_f, sd[3], off_x, off_y, axis[3], a2, along, sx, sy, edge_dist;
+
+		if (!(r2 > 1.0e-12f) || !(d2 > 1.0e-12f) || !(f2 > 1.0e-12f))
+			return 1;
+		inv_f = 1.0f / sqrtf(f2);
+		sd[0] = best->forward[0] * inv_f;
+		sd[1] = best->forward[1] * inv_f;
+		sd[2] = best->forward[2] * inv_f;
+		off_x = (middle[0] * right[0] + middle[1] * right[1] + middle[2] * right[2]) / r2;
+		off_y = (middle[0] * down[0] + middle[1] * down[1] + middle[2] * down[2]) / d2;
+		axis[0] = middle[0] - right[0] * off_x - down[0] * off_y;
+		axis[1] = middle[1] - right[1] * off_x - down[1] * off_y;
+		axis[2] = middle[2] - right[2] * off_x - down[2] * off_y;
+		a2 = axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2];
+		if (!(a2 > 1.0e-12f))
+			return 1;
+		along = (sd[0] * axis[0] + sd[1] * axis[1] + sd[2] * axis[2]) / a2;
+		if (!(along > 0.045f))
+			return 0;
+		sx = (sd[0] * right[0] + sd[1] * right[1] + sd[2] * right[2]) / (r2 * along) - off_x;
+		sy = (sd[0] * down[0] + sd[1] * down[1] + sd[2] * down[2]) / (d2 * along) - off_y;
+		edge_dist = fabsf(sx) > fabsf(sy) ? fabsf(sx) : fabsf(sy);
+		if (edge_dist >= 2.15f)
+			return 0;
+	}
+	return 1;
+}
+
 static struct xgpu_vulkan_buffer *visibility_ensure_sun_buffer(void)
 {
 	if (!visibility.sun_buffer)
@@ -1261,10 +1346,13 @@ int xgpu_vulkan_lt2_visibility_post_async_prepare(struct xgpu_vulkan_lt2_frame *
 
 	/* 1. lt2_pt_sun_vis.comp (64-ray Vogel-spiral sun disk visibility, 1 workgroup):
 	 * depends only on pass.camera, LT2_IMAGE_LIGHTS (CONCURRENT), TLAS, and CONCURRENT sun_buffer.
-	 * Wave 49A: Skip completely on indoor/sunless rooms (sky PVS culled or zero suns). */
+	 * Wave 49A / 71: Skip completely on indoor/sunless rooms (sky PVS culled, sun_absent, or zero
+	 * flare-tagged suns) and whenever the sun lies behind the camera / outside the screen fade margin. */
 	if (pt_mode)
 	{
-		int has_sun = xgpu_vulkan_lt2_lights_sun_count() > 0 && !xgpu_vulkan_lt2_sky_pvs_culled();
+		int has_sun = xgpu_vulkan_lt2_lights_sun_count() > 0 && !xgpu_vulkan_lt2_sky_pvs_culled() &&
+			!xgpu_vulkan_lt2_sun_absent() &&
+			sun_flare_sun_visible_to_camera(frame->pass ? frame->pass->camera : NULL, frame->pass != NULL);
 
 		if (!visibility.sun_enabled)
 		{
@@ -1482,14 +1570,20 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 	int vis_written = LT2_WRITES_BUFFER(VISIBILITY_COUNTS);
 	int flare_written = LT2_IMAGE_OWN_EFFECTS + 1;
 	int pt_mode = xgpu_vulkan_pt_on();
-	int has_sun = pt_mode && xgpu_vulkan_lt2_lights_sun_count() > 0 && !xgpu_vulkan_lt2_sky_pvs_culled();
+	int has_sun = pt_mode && xgpu_vulkan_lt2_lights_sun_count() > 0 && !xgpu_vulkan_lt2_sky_pvs_culled() &&
+		!xgpu_vulkan_lt2_sun_absent() &&
+		sun_flare_sun_visible_to_camera(visibility.kept_camera, visibility.kept_camera_valid);
 	int weather_on = xgpu_vulkan_lt2_weather_kind() != 0 && !xgpu_vulkan_lt2_sky_pvs_culled();
 	int weather_half_ready = 0;
 	uint32_t vp_w, vp_h, weather_half_w = 0u, weather_half_h = 0u;
 	int blasts_on = 0, blasts_ready = 0, blasts_half_ready = 0, blasts_ok = 0;
+	int blasts_half_async_done = 0;
+	struct xgpu_world_rt_blast blasts_filtered[XGPU_WORLD_RT_BLASTS];
+	uint32_t blasts_filtered_count = 0u;
 	int vol_effects_on = 0, vol_effects_ready = 0, vol_effects_ok = 0;
 	int32_t blasts_half_rect[4] = { 0, 0, 0, 0 };
 	int sun_ok = 0, bloom_ok = 0, weather_ok = 0, ok = 0, k;
+	int linear_mode = 0, pure_linear = 0;
 	int linear_target = 0, src_is_rr = 0, tone_map_on = 0;
 	struct xgpu_vulkan_image *linear_source = NULL, *linear_albedo = NULL;
 
@@ -1536,8 +1630,8 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 		const char *tm_env = getenv("HALO_PT_FUSED_TONE_MAP");
 		tone_map_on = !(tm_env && tm_env[0] == '0');
 	}
-	int linear_mode = xgpu_vulkan_dlss_rr_take_linear(target, &linear_source, &linear_albedo);
-	int pure_linear = linear_mode == 2;
+	linear_mode = xgpu_vulkan_dlss_rr_take_linear(target, &linear_source, &linear_albedo);
+	pure_linear = linear_mode == 2;
 	linear_target = linear_mode != 0;
 	if (pt_mode && !has_sun)
 		visibility.sun_reset = 1;
@@ -1647,9 +1741,6 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 	if (has_sun && visibility.sun_enabled > 0)
 		(void)visibility_ensure_sun_buffer();
 
-	int blasts_half_async_done = 0;
-	struct xgpu_world_rt_blast blasts_filtered[XGPU_WORLD_RT_BLASTS];
-	uint32_t blasts_filtered_count = 0u;
 	if (blasts_on)
 	{
 		blasts_filtered_count = blasts_filter_active(visibility.blasts, visibility.blast_count, blasts_filtered);
