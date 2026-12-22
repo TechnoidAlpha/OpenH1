@@ -186,6 +186,47 @@ void arch_uv_tangent_axes(vec3 geo_n, vec3 dpx, vec3 dpy, vec2 dst_dx, vec2 dst_
     tv = (v2 > 1.0e-20 && abs(area_sign) > 1.0e-18) ? (raw_v * inversesqrt(v2)) : tbn[1];
 }
 
+// C2-continuous quintic Hermite texel-center UV warp (Perlin 6t^5 - 15t^4 + 10t^3):
+// exact at texel centers (zero phase shift / zero overshoot) with s'(0)=s'(1)=s''(0)=s''(1)=0,
+// eliminating C1 bilinear grid creases and Mach-band staircases on magnified coarse bump maps.
+vec2 arch_hermite_uv(vec2 uv, vec2 tex_sz)
+{
+    vec2 tc = uv * tex_sz - 0.5;
+    vec2 fl = floor(tc);
+    vec2 f  = tc - fl;
+    vec2 sm = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    return (fl + sm + 0.5) / tex_sz;
+}
+
+// Exact match to pt_eval_pbr.glsl's retail normal decode (DX tangent derivs/TBN vs Halo senv bump)
+// so Hermite-reconstructed normals match retail handedness, basis, and amplitude 100%.
+vec3 arch_decode_retail_normal(
+    vec3 rgb, bool is_dx_tan, vec3 geo_n, vec3 dpx, vec3 dpy, vec2 norm_dx, vec2 norm_dy, mat3 tbn)
+{
+    if (is_dx_tan)
+    {
+        vec3 t = (rgb * 255.0 - vec3(128.0)) * (1.0 / 127.0);
+        vec3 dp2perp = cross(dpy, geo_n);
+        vec3 dp1perp = cross(geo_n, dpx);
+        vec3 tangent = dp2perp * norm_dx.x + dp1perp * norm_dy.x;
+        vec3 binormal = dp2perp * norm_dx.y + dp1perp * norm_dy.y;
+        float max2 = max(dot(tangent, tangent), dot(binormal, binormal));
+        if (max2 > 1.0e-24)
+        {
+            float scale = inversesqrt(max2);
+            vec3 p = tangent * (scale * t.x) - binormal * (scale * t.y) + geo_n * max(t.z, 0.001);
+            float p2 = dot(p, p);
+            return (p2 > 1.0e-8) ? (p * inversesqrt(p2)) : geo_n;
+        }
+        vec3 p = tbn[0] * t.x - tbn[1] * t.y + tbn[2] * max(t.z, 0.001);
+        float p2 = dot(p, p);
+        return (p2 > 1.0e-8) ? (p * inversesqrt(p2)) : geo_n;
+    }
+    vec3 bumped = tbn * (2.0 * rgb - 1.0);
+    float b2 = dot(bumped, bumped);
+    return (b2 > 1.0e-8) ? (bumped * inversesqrt(b2)) : geo_n;
+}
+
 void arch_pbr_eval(
     int quality,
     uint astra_prof,
@@ -352,13 +393,21 @@ void arch_pbr_eval(
 
             if (relief_w > 0.01)
             {
-                // Exact camera-invariant world size of 1 retail albedo texel (cm/texel)
+                // Exact camera-invariant world size of 1 retail albedo texel (cm/texel):
+                // Crisp 512/1024 maps (<= 0.45 cm) keep 1.0x Sobel/cavity; coarse stretched 256x256
+                // walls (>= 1.80 cm) roll bevel extrusion down to 0.06x and cavity/ridge masks to 0.18x
+                // so macro seams subtly read without carving 15-pixel DXT pixel staircases.
                 float a_tx2 = dot(a_tx, a_tx) + dot(a_ty, a_ty);
                 float w_alb_cm = (world_px2 > 1.0e-12 && a_tx2 > 1.0e-10)
                     ? (sqrt(world_px2 / a_tx2) * 304.8) : 0.8;
-                alb_res_att = mix(1.0, 0.30, smoothstep(0.45, 2.0, w_alb_cm));
+                alb_res_att = mix(1.0, 0.06, smoothstep(0.45, 1.80, w_alb_cm));
+                float alb_cavity_att = mix(1.0, 0.18, smoothstep(0.50, 1.80, w_alb_cm));
 
                 float step_k = clamp(texel_fp * 0.85, 0.75, 1.5);
+                // On magnified coarse albedo, widen the finite-difference stencil smoothly above 0.95
+                // texels so the 4-tap Sobel never sharpens intra-texel bilinear or DXT 4x4 block edges.
+                float alb_mag_coarse = (1.0 - smoothstep(0.45, 0.95, texel_fp)) * smoothstep(0.45, 1.20, w_alb_cm);
+                step_k = max(step_k, mix(0.75, 1.35, alb_mag_coarse));
                 vec2 inv_sz = 1.0 / tex_sz;
                 vec2 off_u = vec2(inv_sz.x * step_k, 0.0);
                 vec2 off_v = vec2(0.0, inv_sz.y * step_k);
@@ -382,8 +431,8 @@ void arch_pbr_eval(
                 float rel_g = g_len / denom;
                 float g_gate = smoothstep(0.14, 0.42, rel_g);
                 bevel_slope = clamp(vec2(gx, gy) * (g_gate / max(denom, 0.20)), vec2(-0.85), vec2(0.85));
-                seam_depth  = smoothstep(0.08, 0.52, clamp(-lap / denom, 0.0, 1.0));
-                edge_ridge  = smoothstep(0.12, 0.55, clamp( lap / denom, 0.0, 1.0));
+                seam_depth  = smoothstep(0.08, 0.52, clamp(-lap / denom, 0.0, 1.0)) * alb_cavity_att;
+                edge_ridge  = smoothstep(0.12, 0.55, clamp( lap / denom, 0.0, 1.0)) * alb_cavity_att;
 
                 // Analytic second-derivative curvature of the Sobel bevel across the pixel footprint
                 float d2u = lp - 2.0 * lc + lm;
@@ -425,20 +474,44 @@ void arch_pbr_eval(
 
             // Frequency separation by physical world texel size (cm/texel):
             // Crisp 512/1024 panel/circuit bump (<= 0.45 cm) retains 0.62x engraved relief;
-            // coarse 256x256 DXT wall bump (>= 1.8 cm, e.g. metal flat generic) attenuates to 0.22x
-            // (0.16x on concrete) so bloated 10-15 cm orange-peel lumps vanish while crisp 1mm LUT grain takes over.
+            // coarse 256x256 DXT wall bump (>= 1.8 cm, e.g. metal flat generic) attenuates to 0.14x
+            // (0.12x on concrete, 0.28x on polished floor) so bloated 10-15 cm bilinear lumps vanish
+            // while crisp 1mm dual-scale LUT grain takes over.
             float coarse_t = smoothstep(0.45, 1.80, w_bump_cm);
             float att_fine = (archetype == ARCH_MAT_POLISHED_FLOOR) ? 0.56 : 0.62;
             float att_coarse = (archetype == ARCH_MAT_CONCRETE_STONE || archetype == ARCH_MAT_MATTE_STRUCT)
-                ? 0.16 : (archetype == ARCH_MAT_POLISHED_FLOOR ? 0.28 : 0.22);
+                ? 0.12 : (archetype == ARCH_MAT_POLISHED_FLOOR ? 0.28 : 0.14);
             bump_att = mix(att_fine, att_coarse, coarse_t) * em_damp;
+
+            // C2-continuous quintic Hermite texel reconstruction on magnified coarse retail bump maps:
+            // Hardware bilinear filtering is only C0, creating sharp derivative creases along every
+            // 256x256 texel boundary that read as low-res staircases under grazing sunlight.
+            float b_texel_fp = max(length(b_tx), length(b_ty));
+            float mag_coarse = (1.0 - smoothstep(0.35, 0.85, b_texel_fp)) * smoothstep(0.55, 1.45, w_bump_cm);
+            vec3 eff_bump_rgb = retail_bump_rgb;
+            if (mag_coarse > 0.01)
+            {
+                vec2 sm_uv = arch_hermite_uv(norm_uv, b_sz);
+                vec3 sm_rgb = textureGrad(hit_textures[nonuniformEXT(n_slot)], sm_uv, norm_dx, norm_dy).rgb;
+                vec3 sm_n = arch_decode_retail_normal(sm_rgb, is_dx_tan, geo_n, dpx, dpy, norm_dx, norm_dy, tbn);
+                vec3 sm_tan = sm_n - geo_n * dot(sm_n, geo_n);
+                bump_tan = mix(bump_tan, sm_tan, mag_coarse);
+                eff_bump_rgb = mix(retail_bump_rgb, sm_rgb, mag_coarse);
+            }
 
             // Exact screen-space retail bump Jacobian across the pixel footprint (kills mip-0 disco-ball fireflies!)
             if (dot(norm_dx, norm_dx) + dot(norm_dy, norm_dy) > 0.0)
             {
-                vec3 bx_rgb = textureGrad(hit_textures[nonuniformEXT(n_slot)], norm_uv + norm_dx, norm_dx, norm_dy).rgb;
-                vec3 by_rgb = textureGrad(hit_textures[nonuniformEXT(n_slot)], norm_uv + norm_dy, norm_dx, norm_dy).rgb;
-                vec2 tc_xy = is_dx_tan ? ((retail_bump_rgb.xy * 255.0 - vec2(128.0)) * (1.0 / 127.0)) : (2.0 * retail_bump_rgb.xy - 1.0);
+                vec2 uv_x = norm_uv + norm_dx;
+                vec2 uv_y = norm_uv + norm_dy;
+                if (mag_coarse > 0.01)
+                {
+                    uv_x = mix(uv_x, arch_hermite_uv(uv_x, b_sz), mag_coarse);
+                    uv_y = mix(uv_y, arch_hermite_uv(uv_y, b_sz), mag_coarse);
+                }
+                vec3 bx_rgb = textureGrad(hit_textures[nonuniformEXT(n_slot)], uv_x, norm_dx, norm_dy).rgb;
+                vec3 by_rgb = textureGrad(hit_textures[nonuniformEXT(n_slot)], uv_y, norm_dx, norm_dy).rgb;
+                vec2 tc_xy = is_dx_tan ? ((eff_bump_rgb.xy * 255.0 - vec2(128.0)) * (1.0 / 127.0)) : (2.0 * eff_bump_rgb.xy - 1.0);
                 vec2 tx_xy = is_dx_tan ? ((bx_rgb.xy * 255.0 - vec2(128.0)) * (1.0 / 127.0)) : (2.0 * bx_rgb.xy - 1.0);
                 vec2 ty_xy = is_dx_tan ? ((by_rgb.xy * 255.0 - vec2(128.0)) * (1.0 / 127.0)) : (2.0 * by_rgb.xy - 1.0);
                 vec2 ds_x = (tx_xy - tc_xy) * bump_att;
