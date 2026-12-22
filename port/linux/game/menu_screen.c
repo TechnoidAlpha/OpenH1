@@ -2881,8 +2881,6 @@ void menu_screen_closed(struct widget_instance *widget)
 
 	if (!open)
 		return;
-	if (!strcmp(open->place->screen, "visual_setup"))
-		visual_setup_video_close();
 	if (tall_of(open))
 	{
 		struct screen_tall *tall = tall_of(open);
@@ -3376,8 +3374,6 @@ void menu_screen_frame(struct widget_instance *widget)
 
 	if (!open)
 		return;
-	if (!strcmp(open->place->screen, "visual_setup"))
-		visual_setup_video_frame();
 	screen_game_data_poll();
 	/* (its file read again: made again, the focus on the same item) */
 	menu_screens_poll(ui_widget_port_milliseconds());

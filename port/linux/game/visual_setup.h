@@ -22,10 +22,4 @@ int visual_setup_value(char const *name, char *value, unsigned long size);
 int visual_setup_action(struct widget_instance *widget, struct event_record *event, char const *name, short row,
 	int *deleted);
 
-/* each frame while screens/visual_setup is open (menu_screen.c): advances the
-two synchronized 60 FPS preview video loops, and frees their decode buffers
-when the screen closes */
-void visual_setup_video_frame(void);
-void visual_setup_video_close(void);
-
 #endif

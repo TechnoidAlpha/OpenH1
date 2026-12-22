@@ -459,13 +459,10 @@ picture, the line, the words for no rows) -->
 	opens it: menu_functions.c's controller_layout_menu.inc), pausing the game as Settings' pages do -->
 	<widget name="screens/controller_layout" width="640" height="480" flags="pass_unhandled_to_focused_child pause_game" bitmap="main_menu/parts/background_tall"/>
 	<!-- the first-run graphics preset picker (screens/visual_setup.xml: port/linux/game/visual_setup.c), over the
-	main menu on a fresh install; its three card preview pictures (4x of 146x119) -->
+	main menu on a fresh install; its two card preview pictures (4x of 146x119) -->
 	<widget name="screens/visual_setup" width="640" height="480" flags="pass_unhandled_to_focused_child" bitmap="main_menu/parts/background_tall"/>
 	<bitmap name="screens/visual_setup_pt">
 		<frame png="visual_setup/preview_pt.png" width="146" height="119"/>
-	</bitmap>
-	<bitmap name="screens/visual_setup_enhanced">
-		<frame png="visual_setup/preview_enhanced.png" width="146" height="119"/>
 	</bitmap>
 	<bitmap name="screens/visual_setup_classic">
 		<frame png="visual_setup/preview_classic.png" width="146" height="119"/>
