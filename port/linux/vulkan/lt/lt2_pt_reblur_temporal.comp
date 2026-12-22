@@ -2323,6 +2323,14 @@ void main()
     // =========================================================================
     // PHASE 4: Temporal t_hit Smoothing + Subgroup-Gated Virtual-Motion Specular
     // =========================================================================
+    // Wave 67C: Unpack exact render_scale from own.band.z (0 -> 1.0 fallback; pure SGPRs, 0 VGPRs).
+    // At 0.50..0.67x (4K Performance/Quality FSR 4), each internal pixel spans 1.5..2.0 display
+    // pixels; gently raising the moving-camera parallax floor and anti-lag noise floor preserves
+    // FSR 4 temporal stability while tightening native 1.0x glossy reflection tracking.
+    float render_scale = (own.band.z != 0) ? clamp(intBitsToFloat(own.band.z), 0.25, 1.0) : 1.0;
+    float scale_low = smoothstep(0.85, 0.50, render_scale);
+    float lag_scale = mix(1.0, 1.15, scale_low);
+
     float t_hit_eff = 0.0;
     f16vec3 s_hist = s_hist_surf;
     float fast_Ys_hist = have_hist ? max(float(mom_hist.z), 0.0) : 0.0;
@@ -2565,7 +2573,10 @@ void main()
                 float parallax_px = at_virt_finite ? length(at_virt - prev_at) : 8.0;
                 float r_f = float(roughness);
                 float par_norm = parallax_px / max(r_f * r_f * 48.0 + 0.75, 0.75);
-                float min_cap = mix(quad_di ? 4.5 : 3.0, 12.0, smoothstep(0.05, 0.38, r_f));
+                float min_cap = mix(
+                    mix(quad_di ? 4.0 : 2.5, quad_di ? 6.0 : 4.2, scale_low),
+                    mix(11.5, 13.5, scale_low),
+                    smoothstep(0.05, 0.38, r_f));
                 float par_t = (1.0 - used_virt_w) * smoothstep(1.0, 5.5, par_norm);
                 float max_cap = mix(18.0, min_cap, par_t);
                 len_s_hist = min(len_s_hist, max_cap);
@@ -2643,8 +2654,8 @@ void main()
     // with a 2.2..4.0 sigma threshold so stationary quad_di MC noise never nukes history,
     // while spatially-coherent steps (muzzle flash, moving shadow, door light) snap in 1-2 frames.
     float avg_Y_d = 0.5 * (slow_Y_d + fast_Y_d);
-    float sigma_lag_d = ((nbr_cnt_d >= 2) ? (0.55 * sp_std_d) : (0.65 * sqrt(max(var_d_prev, 1.0e-5))))
-        + 0.08 * avg_Y_d + 0.012;
+    float sigma_lag_d = (((nbr_cnt_d >= 2) ? (0.55 * sp_std_d) : (0.65 * sqrt(max(var_d_prev, 1.0e-5))))
+        + 0.08 * avg_Y_d + 0.012) * lag_scale;
     float lag_fast_d = have_hist ? smoothstep(2.2 * sigma_lag_d, 4.0 * sigma_lag_d, abs(fast_Y_d - slow_Y_d)) : 0.0;
     float lag_coh_d = 0.0;
     if (have_hist && nbr_cnt_d >= 2)
@@ -2788,8 +2799,8 @@ void main()
         fast_Y_s = have_spec_hist ? mix(fast_Ys_hist, Y_inst_s, alpha_fast_s) : Y_inst_s;
 
         float avg_Y_s = 0.5 * (slow_Y_s + fast_Y_s);
-        float sigma_lag_s = ((nbr_cnt_s >= 2) ? (0.65 * sp_std_s) : (0.75 * sqrt(max(var_s_prev, 1.0e-5))))
-            + 0.12 * avg_Y_s + 0.015;
+        float sigma_lag_s = (((nbr_cnt_s >= 2) ? (0.65 * sp_std_s) : (0.75 * sqrt(max(var_s_prev, 1.0e-5))))
+            + 0.12 * avg_Y_s + 0.015) * lag_scale;
         float lag_fast_s = have_spec_hist ? smoothstep(2.2 * sigma_lag_s, 4.2 * sigma_lag_s, abs(fast_Y_s - slow_Y_s)) : 0.0;
         float lag_coh_s = 0.0;
         if (have_spec_hist && nbr_cnt_s >= 2)

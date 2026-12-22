@@ -11,7 +11,9 @@ Strict C89 (-std=gnu89).
 #include "pt_slots.h"
 #include "pt_transient_pool.h"
 #include "pt_wf_internal.h"
+#include "xgpu_vulkan_dlss.h"
 #include "xgpu_vulkan_fsr.h"
+#include "xgpu_vulkan_loading.h"
 #include "xgpu_vulkan_lt2.h"
 #include "xgpu_vulkan_lt2_primary.h"
 #include "xgpu_vulkan_lt2_visibility.h"
@@ -27,7 +29,7 @@ struct pt_reblur_own
 {
 	uint32_t seed[4];
 	int32_t full_corners[4];
-	int32_t band[4]; /* [0]=band_y0 (8-px aligned rel rect.y), [1]=band_y1 (excl), [2..3]=0 */
+	int32_t band[4]; /* [0]=band_y0 (8-px aligned rel rect.y), [1]=band_y1 (excl), [2]=floatBits(render_scale), [3]=0 */
 };
 
 static void pt_denoise_unbind_temps(struct xgpu_vulkan_lt2_frame *frame, int unbind_decal,
@@ -271,6 +273,8 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	uint32_t total_wg_y;
 	int32_t pass_halo[4];
 	int32_t temp_shift;
+	float render_scale = 1.0f;
+	int32_t render_scale_bits = 0;
 	struct xgpu_vulkan_image *decal_light;
 	struct xgpu_vulkan_image *bloom_out = NULL;
 	uint32_t bloom_flags = 0u;
@@ -483,6 +487,42 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	if (full_corners)
 		memcpy(own.full_corners, full_corners, sizeof(own.full_corners));
 
+	/* Wave 67C: Canonical display-to-internal render_scale packed as float bits in own.band[2]
+	 * (zero extra push-constant bytes; 1.0f at native/offscreen or when pillarboxed/letterboxed 1:1). */
+	{
+		uint32_t disp_w = 0u, disp_h = 0u;
+		uint32_t rr_w = 0u, rr_h = 0u;
+
+		(void)xgpu_vulkan_loading_caption_size(&disp_w, &disp_h);
+		if (disp_w > 16384u || disp_h > 16384u)
+		{
+			disp_w = 0u;
+			disp_h = 0u;
+		}
+		xgpu_vulkan_dlss_rr_output_size(&rr_w, &rr_h);
+		if (rr_w > disp_w && rr_w <= 16384u && rr_h > 0u && rr_h <= 16384u)
+		{
+			disp_w = rr_w;
+			disp_h = rr_h;
+		}
+		if (disp_w > 0u && frame->full_width > 0u && frame->full_width < disp_w &&
+			(disp_h == 0u || frame->full_height < disp_h))
+		{
+			float sx = (float)frame->full_width / (float)disp_w;
+			float sy = (disp_h > 0u && frame->full_height > 0u)
+				? ((float)frame->full_height / (float)disp_h) : sx;
+
+			render_scale = (sx > sy) ? sx : sy;
+			if (render_scale < 0.25f)
+				render_scale = 0.25f;
+			else if (render_scale > 1.0f)
+				render_scale = 1.0f;
+		}
+		else
+			render_scale = 1.0f;
+		memcpy(&render_scale_bits, &render_scale, sizeof(render_scale_bits));
+	}
+
 	written_p1_count = 0;
 	written_p1[written_p1_count++] = PT_IMG_REBLUR_DIFF_CURR;
 	written_p1[written_p1_count++] = PT_IMG_REBLUR_SPEC_CURR;
@@ -575,7 +615,7 @@ struct xgpu_vulkan_image *pt_denoise_run(
 				(emit_half_env ? REBLUR_FLAG_HALF_ENV : 0u);
 			own.band[0] = ty0;
 			own.band[1] = ty1;
-			own.band[2] = 0;
+			own.band[2] = render_scale_bits;
 			own.band[3] = 0;
 			groups[1] = (uint32_t)(ty1 - ty0 + 7) / 8u;
 
@@ -688,7 +728,7 @@ struct xgpu_vulkan_image *pt_denoise_run(
 			own.seed[2] = steps[i];
 			own.band[0] = py0;
 			own.band[1] = py1;
-			own.band[2] = 0;
+			own.band[2] = render_scale_bits;
 			own.band[3] = 0;
 			groups[1] = (uint32_t)(py1 - py0 + 7) / 8u;
 

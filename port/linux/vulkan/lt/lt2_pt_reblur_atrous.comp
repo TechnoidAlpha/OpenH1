@@ -909,16 +909,28 @@ void main()
                 qg3 = (all_in || reblur_inside(q3, pass.rectangle)) ? lt2_fetch_uint(PT_IMG_REBLUR_GUIDE, q3).xy : uvec2(0u);
             }
 
+            // Wave 67C: Unpack render_scale from own.band.z (0 -> 1.0 fallback; pure SGPRs, 0 VGPRs).
+            // Compensate A-Trous display-space step footprint on foreground !world actors under
+            // upscaling (0.50..0.67x FSR 4) while keeping moving/unconverged pixels 100% sparkle-free.
+            float render_scale = (own.band.z != 0) ? clamp(intBitsToFloat(own.band.z), 0.25, 1.0) : 1.0;
+            float scale_tight = mix(1.0, 1.0 / max(render_scale, 0.50), 0.65);
+            float upscale_t = smoothstep(0.95, 0.50, render_scale);
+
             float inv_plane_sigma_ln2 = REBLUR_LOG2E / max(0.015 * depth * float(step_size), 1.0e-4);
             float inv_model_depth_sigma_ln2 = REBLUR_LOG2E / max(0.04 * depth * float(step_size), 0.015);
+            if (!world)
+                inv_model_depth_sigma_ln2 *= scale_tight;
             float min_fdot = world ? 0.70 : 0.55;
             // PT_IMG_REBLUR_GUIDE keeps pure geometric face normals (for diffuse & temporal reuse).
             // Object specular taps additionally weight by shading normal divergence (b16 from
             // WF_IMG_DI_SURF_CURR.y[16..31]) against GGX lobe width so bump-mapped highlights stay crisp.
-            // Floor lobe_a at 0.14 and ramp with specular temporal length (len_s) so moving/glossy
-            // characters (e.g. driving under 0.25 spp quad_di) denoise cleanly without flickering,
-            // while converged views lock in full undersuit carbon-weave detail.
-            float lobe_a = max(float(roughness) * float(roughness), 0.14);
+            // Keep lobe_a floored at 0.14 when unconverged (len_s <= 3.0) so moving/glossy characters
+            // (e.g. driving under 0.25 spp quad_di) denoise cleanly without flickering, and smoothly
+            // ramp down to 0.075 on converged foreground actors (!world && depth < 5.0, len_s >= 4..8)
+            // to lock in crisp visor/armor/undersuit carbon-weave micro-relief.
+            float fg_actor = (!world && depth < 5.0) ? smoothstep(5.0, 4.5, depth) : 0.0;
+            float lobe_floor = mix(0.14, 0.075, fg_actor * smoothstep(3.0, 8.0, len_s));
+            float lobe_a = max(float(roughness) * float(roughness), lobe_floor);
             float lobe_hist = mix(0.35, 1.0, clamp((len_s - 1.0) * 0.25, 0.0, 1.0));
             float inv_lobe2_s = world ? 0.0 : (8.0 * lobe_hist) / (lobe_a * lobe_a);
             f16vec3 shade_p = (sg_obj_spec && want_obj_spec)
@@ -932,6 +944,12 @@ void main()
             float noise_frac_d = smoothstep(0.06, 0.25, var_d_sqrt / max(y_p_d, 0.015));
             float phi_low_d = mix(2.8, 4.8, noise_frac_d);
             float phi_d = mix(phi_low_d, 2.8, clamp((len_d - 1.0) * (1.0 / 10.0), 0.0, 1.0));
+            if (!SPEC_STEP1_LDS && step_size >= 3 && fg_actor > 0.0 && len_d >= 6.0 && noise_frac_d < 0.15)
+            {
+                float conv_fg_d = fg_actor * smoothstep(6.0, 9.0, len_d)
+                    * (1.0 - smoothstep(0.05, 0.15, noise_frac_d));
+                phi_d *= mix(1.0, 0.78, conv_fg_d * upscale_t);
+            }
             float rel_d_hi = mix(0.14, 0.24, noise_frac_d) * y_p_d + 0.0020;
             float rel_d_lo = 0.06 * y_p_d + 0.0015;
             float std_d_base = max(var_d_sqrt, rel_d_hi);
@@ -947,6 +965,12 @@ void main()
                 float phi_s_low = mix(4.2, 6.2, max(noise_frac_s, 0.65 * unconv_s));
                 phi_s = mix(2.4, phi_s_low, unconv_s) *
                     mix(0.82, 1.35, clamp(float(roughness), 0.0, 1.0));
+                if (!SPEC_STEP1_LDS && step_size >= 3 && fg_actor > 0.0 && len_s >= 6.0 && noise_frac_s < 0.15)
+                {
+                    float conv_fg_s = fg_actor * smoothstep(6.0, 9.0, len_s)
+                        * (1.0 - smoothstep(0.05, 0.15, noise_frac_s));
+                    phi_s *= mix(1.0, 0.78, conv_fg_s * upscale_t);
+                }
                 float rel_s_hi = mix(0.22, 0.36, max(noise_frac_s, 0.55 * unconv_s)) * y_p_s + 0.0025;
                 rel_s_lo = 0.06 * y_p_s + 0.002;
                 float std_s_base = max(var_s_sqrt, rel_s_hi);
