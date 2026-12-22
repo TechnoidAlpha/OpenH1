@@ -19,9 +19,10 @@ struct host_gt_search_row
 
 static struct
 {
-	/* opened from host_server_setup's GAMETYPE row: selecting a gametype
-	returns straight back to host_server_setup */
+	/* opened from host_server_setup's GAMETYPE row (or Lobby's MODE choice):
+	selecting a gametype returns straight back */
 	boolean picker;
+	boolean picker_from_lobby;
 	short bank;
 	short first;
 	short chosen;
@@ -37,6 +38,15 @@ static struct
 } host_gt;
 
 static struct menu_scroll host_gt_scroll;
+
+static boolean host_lobby_open_gametype_picker(struct widget_instance *widget, struct event_record *event,
+	boolean *deleted)
+{
+	host_gt.picker = TRUE;
+	host_gt.picker_from_lobby = TRUE;
+	ui_play_audio_feedback_sound(SOUND_FORWARD);
+	return menu_tags_open(widget, event, HOST_MAP_GAMETYPE_SCREEN, deleted);
+}
 static short host_gt_scroll_told = NONE;
 static float host_gt_scroll_pointer_was = -1.0f;
 
@@ -621,6 +631,7 @@ int pc_menu_host_gt_action(struct widget_instance *widget, struct event_record *
 			return TRUE;
 		}
 		host_gt.picker = FALSE;
+		host_gt.picker_from_lobby = FALSE;
 		menu_tags_back(widget, event, &widget_deleted);
 		*deleted = widget_deleted;
 		return TRUE;
@@ -637,8 +648,12 @@ int pc_menu_host_gt_action(struct widget_instance *widget, struct event_record *
 			return campaign_fail();
 		if (host_gt.picker)
 		{
+			boolean from_lobby = host_gt.picker_from_lobby;
+
 			host_gt.picker = FALSE;
-			host_setup_picker_returned_gametype();
+			host_gt.picker_from_lobby = FALSE;
+			if (!from_lobby)
+				host_setup_picker_returned_gametype();
 			ui_play_audio_feedback_sound(SOUND_FORWARD);
 			menu_tags_back(widget, event, &widget_deleted);
 		}

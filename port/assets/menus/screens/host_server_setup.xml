@@ -8,7 +8,7 @@ tabs with a live help panel and START GAME / BACK footer buttons.
 Its rows, bindings and actions are menu_functions.c's host_server_setup_menu.inc
 (row source host_setup.rows, host_setup.* bindings and host_setup actions). -->
 <screen name="host_server_setup" back="host_setup back" start="host_setup start" background="tall" keys="extended" band="40">
-	<header title="SERVER SETUP" detail="{host_setup.detail}" glow="ce" indent="48"/>
+	<header title="SERVER SETUP" detail="{host_setup.detail}" glow="ce" indent="14"/>
 	<tabs current="host_setup.tab" style="folder" keys="parts/arrow_sm">
 		<tab id="server" label="SERVER" do="host_setup tab server"/>
 		<tab id="voice" label="VOICE &amp; CHAT" if="host_setup.network" do="host_setup tab voice"/>
@@ -20,12 +20,13 @@ Its rows, bindings and actions are menu_functions.c's host_server_setup_menu.inc
 		<tab id="vehicles" label="VEHICLES" if="host_setup.mp" do="host_setup tab vehicles"/>
 		<tab id="team" label="TEAM &amp; HUD" if="host_setup.mp" do="host_setup tab team"/>
 	</tabs>
-	<table source="host_setup.rows" style="plate" scroll="pixel" badge="capsule" rest="none" fill="plasma" join="panel" indent="31" do="host_setup row" left="host_setup left" right="host_setup right" empty="{host_setup.empty}" wheel="goat.menu.wheel">
+	<table source="host_setup.rows" style="plate" scroll="pixel" badge="capsule" rest="none" fill="plasma" join="panel" do="host_setup row" left="host_setup left" right="host_setup right" empty="{host_setup.empty}" wheel="goat.menu.wheel">
 		<column id="label" label="SETTING" kind="strong" width="200" grow="72" title-width="96" touch="12 7 200 0 72"/>
 		<column id="value" label="VALUE" kind="control" arrows="parts/arrow_sm" do="host_setup row" width="160" gap="16" grow="72" align="right" touch="212 7 140 72 72"/>
 	</table>
 	<panel style="plate" fill="plasma" scale="0.875">
 		<picture set="maps" frame="host_setup.panel.picture" height="120" touch-height="80"/>
+		<picture set="missions" frame="host_setup.panel.mission" height="120" touch-height="80"/>
 		<picture set="gametypes" frame="host_setup.panel.gametype" height="120" touch-height="80"/>
 		<heading text="{host_setup.panel.title}" lines="2"/>
 		<text text="{host_setup.panel.meta}" lines="1" if="host_setup.panel.meta"/>

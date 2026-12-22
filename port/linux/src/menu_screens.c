@@ -1013,7 +1013,7 @@ static int element_more(struct reader *reader, char const *name, XML_Char const 
 	}
 	else if (parent_element == _element_panel && !strcmp(name, "choice"))
 	{
-		static char const *const names[] = { "label", "value", "left", "right", "if", "dim", "when", NULL };
+		static char const *const names[] = { "label", "value", "left", "right", "if", "dim", "when", "do", NULL };
 
 		*element = _element_choice;
 		attributes_read(reader, name, attributes, names, values);
@@ -1030,6 +1030,7 @@ static int element_more(struct reader *reader, char const *name, XML_Char const 
 			choice->condition = values[4];
 			choice->dim = values[5];
 			choice->when = values[6];
+			choice->action = values[7];
 			if (!choice->label || !choice->label[0])
 				reader_problem(reader, "<choice> has no label", NULL);
 			else if (!values[1])
@@ -1042,6 +1043,8 @@ static int element_more(struct reader *reader, char const *name, XML_Char const 
 				action_check(reader, choice->left_action);
 			if (!reader->failed && choice->right_action)
 				action_check(reader, choice->right_action);
+			if (!reader->failed && choice->action)
+				action_check(reader, choice->action);
 			if (!reader->failed && choice->dim)
 				binding_check(reader, choice->dim);
 			shown_check(reader, choice->condition, choice->when);

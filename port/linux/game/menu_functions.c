@@ -7138,12 +7138,16 @@ static struct
 	/* Server Setup's PASSWORD (a public internet game's; empty: none), kept
 	while the game runs, never written down */
 	char game_password[PASSWORD_LENGTH + 1];
-} multiplayer = { .last_host_mode = NONE, .maximum_players_index = NUMBEROF(maximum_players) - 1 };
+} multiplayer = { .last_host_mode = NONE, .maximum_players_index = 4 };
 
 static boolean host_quick_apply_defaults(void);
 static void host_setup_mark_from_lobby(void);
 static void host_setup_picker_returned_map(void);
 static void host_setup_picker_returned_gametype(void);
+static boolean host_lobby_open_map_picker(struct widget_instance *widget, struct event_record *event, boolean *deleted);
+static boolean host_lobby_open_gametype_picker(struct widget_instance *widget, struct event_record *event, boolean *deleted);
+static boolean host_setup_has_remote_players(void);
+static wchar_t const *stock_campaign_level_name(short level);
 
 /* ---- a text field (Direct Link's link, the game's name): the keyboard
 types into it (Ctrl+V pastes), its row's A is done, B (escape) cancels.
@@ -10057,10 +10061,15 @@ static void map_display_name(char const *map_name, wchar_t *text)
 	if ((index = campaign_level_of(map_name)) != NONE)
 	{
 		string_get("pc\\main_menu\\map_list", index, text);
+		if (!text[0])
+		{
+			ustrncpy(text, stock_campaign_level_name(index), ROW_TEXT_LENGTH - 1);
+			text[ROW_TEXT_LENGTH - 1] = 0;
+		}
 		return;
 	}
-	/* (a stock map's variant, named <map>@<variant> (bloodgulch@ce+): the
-	map's own name) */
+	/* (a stock map's variant, named <map>@<variant> (bloodgulch@ce+ or a30@ce+):
+	the map's own name) */
 	if (strchr(scenario_name(map_name), '@'))
 	{
 		char base[ROW_TEXT_LENGTH];
@@ -10076,6 +10085,16 @@ static void map_display_name(char const *map_name, wchar_t *text)
 				string_get("pc\\main_menu\\mp_map_list", index, text);
 				return;
 			}
+		}
+		if (length && (index = campaign_level_of(base)) != NONE)
+		{
+			string_get("pc\\main_menu\\map_list", index, text);
+			if (!text[0])
+			{
+				ustrncpy(text, stock_campaign_level_name(index), ROW_TEXT_LENGTH - 1);
+				text[ROW_TEXT_LENGTH - 1] = 0;
+			}
+			return;
 		}
 	}
 	for (index = 0; map_name[index] && index < ROW_TEXT_LENGTH - 1; index++)
