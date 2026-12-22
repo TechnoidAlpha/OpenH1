@@ -37,19 +37,22 @@ layout(local_size_x = 8, local_size_y = 8) in;
 //   bit 2 (4):  RAY_SORT     - compile 128-bin global ray-sort histogram path
 //   bit 3 (8):  RR           - compile DLSS-RR path
 //   bit 4 (16): HAS_CHANGING - compile changing-light cell loop & flashlight check
+//   bit 5 (32): NO_BOUNCE    - dead-strip bounce raygen, compaction & LDS (Ada SER inline raygen)
 layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0xFFFFFFFFu;
 #define SPEC_HAS_SUN          ((LT2_SPEC_FLAGS & 1u) != 0u)
 #define SPEC_PRIM_RAD         ((LT2_SPEC_FLAGS & 2u) != 0u)
 #define SPEC_RAY_SORT         ((LT2_SPEC_FLAGS & 4u) != 0u)
 #define SPEC_RR               ((LT2_SPEC_FLAGS & 8u) != 0u)
 #define SPEC_HAS_CHANGING     ((LT2_SPEC_FLAGS & 16u) != 0u)
-// Compile-time invariants when specialized (bit 31 clear; pt_wavefront.c / pt_dlss_rr.c):
+// Compile-time invariants when specialized (bit 31 clear; pt_wf_di.c / pt_dlss_rr.c):
 //   - SPEC_PRIM_RAD_ALWAYS => prim_rad == true && default_light == false (default_light only dispatches @0)
 //   - SPEC_RR_ALWAYS / SPEC_RR_NEVER => exact compile-time rr (half_res_buf/quad_di/camera_still = false on RR)
+//   - SPEC_NO_BOUNCE => bit 5 set with bit 31 clear (default 0xFFFFFFFFu keeps bounce raygen enabled)
 const bool SPEC_PRIM_RAD_ALWAYS = (LT2_SPEC_FLAGS & 0x80000002u) == 2u;
 const bool SPEC_RAY_SORT_ALWAYS = (LT2_SPEC_FLAGS & 0x80000004u) == 4u;
 const bool SPEC_RR_ALWAYS       = (LT2_SPEC_FLAGS & 0x80000008u) == 8u;
 const bool SPEC_RR_NEVER        = (LT2_SPEC_FLAGS & 0x80000008u) == 0u;
+const bool SPEC_NO_BOUNCE       = (LT2_SPEC_FLAGS & 0x80000020u) == 32u;
 #define PT_DI_PRIM_RAD_ALWAYS SPEC_PRIM_RAD_ALWAYS
 #define PT_DI_IS_RR           (SPEC_RR_ALWAYS || (!SPEC_RR_NEVER && (own.seed.w & WF_FLAG_RR) != 0u))
 
@@ -101,11 +104,11 @@ void main()
 
     bool saw_sky = false;
     bool half_res_buf = !PT_DI_IS_RR && (own.seed.w & WF_FLAG_HALF_RES_BUF) != 0u;
-    bool ray_sort = SPEC_RAY_SORT_ALWAYS || (SPEC_RAY_SORT && (own.seed.w & WF_FLAG_RAY_SORT) != 0u);
-    bool restir_gi = (own.seed.w & WF_FLAG_RESTIR_GI) != 0u;
-    bool restir_spec = (own.seed.w & WF_FLAG_RESTIR_SPEC) != 0u;
-    bool ser_di_unified = (own.read.w & WF_READ_FLAG_SER_DI_UNIFIED) != 0;
-    bool ser_inline_raygen = SPEC_RR && ((own.read.w & WF_READ_FLAG_SER_INLINE_RAYGEN) != 0);
+    bool ray_sort = !SPEC_NO_BOUNCE && (SPEC_RAY_SORT_ALWAYS || (SPEC_RAY_SORT && (own.seed.w & WF_FLAG_RAY_SORT) != 0u));
+    bool restir_gi = !SPEC_NO_BOUNCE && (own.seed.w & WF_FLAG_RESTIR_GI) != 0u;
+    bool restir_spec = !SPEC_NO_BOUNCE && (own.seed.w & WF_FLAG_RESTIR_SPEC) != 0u;
+    bool ser_di_unified = !SPEC_NO_BOUNCE && (own.read.w & WF_READ_FLAG_SER_DI_UNIFIED) != 0;
+    bool ser_inline_raygen = SPEC_NO_BOUNCE || (SPEC_RR && ((own.read.w & WF_READ_FLAG_SER_INLINE_RAYGEN) != 0));
     uint lid = gl_LocalInvocationIndex;
     ivec2 local_xy = ivec2(gl_LocalInvocationID.xy);
     ivec2 wg_base = ivec2(swz_wg * gl_WorkGroupSize.xy);
@@ -159,7 +162,8 @@ void main()
         }
         else
         {
-            skip_pmap = !PT_DI_IS_RR && (surf0.w == 0u && (surf0.y & 0x8060u) == 0u && !wf_gi_half_anchor(pixel));
+            if (!SPEC_NO_BOUNCE)
+                skip_pmap = !PT_DI_IS_RR && (surf0.w == 0u && (surf0.y & 0x8060u) == 0u && !wf_gi_half_anchor(pixel));
             bool transient = false;
             bool gi_defer_px = false;
             uint di_hist_M = 0u;
@@ -315,7 +319,7 @@ void main()
             // When Ada Hardware SER inline raygen is active, lt2_pt_ser_bounce.rgen (SBT slot 1)
             // generates primary bounce rays directly from WF_IMG_DI_SURF_CURR + WF_IMG_PT_MAT:
             // skip all bounce raygen ALU, compaction barriers, WF_BUF_RAYS & WF_BUF_PIXEL_MAP writes.
-            if (!ser_inline_raygen)
+            if (!SPEC_NO_BOUNCE && !ser_inline_raygen)
             {
                 // Fast matte static-BSP DLSS-RR bounce path: skips wf_lobe_sample blue-noise fetch
                 // and all glossy/VNDF/foliage/ReSTIR branches on ~65-75% of 4K DLSS-RR world pixels.
@@ -353,52 +357,55 @@ void main()
     }
 
     di_record_saw_sky(saw_sky);
-    if (ser_inline_raygen)
+    if (SPEC_NO_BOUNCE || ser_inline_raygen)
         return;
 
-    if (lid < WF_RAY_BUCKETS)
-        s_bucket_count[lid] = 0u;
-    if (ray_sort)
+    if (!SPEC_NO_BOUNCE)
     {
-        s_hist[lid] = 0u;
-        s_hist[lid + 64u] = 0u;
-    }
-    bool sg_rays = subgroupAny(ray_count > 0u);
-    bool wg_rays = sg_rays;
-    if (gl_SubgroupSize < 64u)
-    {
-        if (subgroupElect())
-            s_sg_any[gl_SubgroupID] = sg_rays ? 1u : 0u;
-        barrier();
-        uint any_r = s_sg_any[0] | s_sg_any[1];
-        if (gl_NumSubgroups > 2u)
-            any_r |= s_sg_any[2] | s_sg_any[3];
-        wg_rays = (any_r != 0u);
-    }
-    else
-    {
-        barrier();
-    }
-
-    if (!wg_rays)
-    {
-        if (in_stripe)
+        if (lid < WF_RAY_BUCKETS)
+            s_bucket_count[lid] = 0u;
+        if (ray_sort)
         {
-            di_write_pmap_word(pixel, saw_sky, skip_pmap, SPEC_PRIM_RAD,
-                0u, 0u, samples, is_fp_pixel,
-                gi_eligible, spec_eligible, rough_spec_fold, zero_spec_draw);
+            s_hist[lid] = 0u;
+            s_hist[lid + 64u] = 0u;
         }
-        return;
-    }
+        bool sg_rays = subgroupAny(ray_count > 0u);
+        bool wg_rays = sg_rays;
+        if (gl_SubgroupSize < 64u)
+        {
+            if (subgroupElect())
+                s_sg_any[gl_SubgroupID] = sg_rays ? 1u : 0u;
+            barrier();
+            uint any_r = s_sg_any[0] | s_sg_any[1];
+            if (gl_NumSubgroups > 2u)
+                any_r |= s_sg_any[2] | s_sg_any[3];
+            wg_rays = (any_r != 0u);
+        }
+        else
+        {
+            barrier();
+        }
 
-    di_compact_and_write_rays(lid, in_stripe, pixel, saw_sky, skip_pmap, ray_sort, SPEC_PRIM_RAD,
-        origin, ray_count, samples, ray_bucket, is_fp_pixel, gi_eligible, spec_eligible,
-        rough_spec_fold, zero_spec_draw, r0, r1, r2, r0_w1, r1_w1, r2_w1);
-    if (ser_di_unified && lid == 0u)
-    {
-        uint last_b = ray_sort ? 0u : (WF_RAY_BUCKETS - 1u);
-        uint wg_end = min(s_bucket_base[last_b] + s_bucket_count[last_b], own.wf.z);
-        if (wg_end > 0u)
-            atomicMax(lt2_buffers[WF_BUF_COUNTS].words[281], wg_end);
+        if (!wg_rays)
+        {
+            if (in_stripe)
+            {
+                di_write_pmap_word(pixel, saw_sky, skip_pmap, SPEC_PRIM_RAD,
+                    0u, 0u, samples, is_fp_pixel,
+                    gi_eligible, spec_eligible, rough_spec_fold, zero_spec_draw);
+            }
+            return;
+        }
+
+        di_compact_and_write_rays(lid, in_stripe, pixel, saw_sky, skip_pmap, ray_sort, SPEC_PRIM_RAD,
+            origin, ray_count, samples, ray_bucket, is_fp_pixel, gi_eligible, spec_eligible,
+            rough_spec_fold, zero_spec_draw, r0, r1, r2, r0_w1, r1_w1, r2_w1);
+        if (ser_di_unified && lid == 0u)
+        {
+            uint last_b = ray_sort ? 0u : (WF_RAY_BUCKETS - 1u);
+            uint wg_end = min(s_bucket_base[last_b] + s_bucket_count[last_b], own.wf.z);
+            if (wg_end > 0u)
+                atomicMax(lt2_buffers[WF_BUF_COUNTS].words[281], wg_end);
+        }
     }
 }

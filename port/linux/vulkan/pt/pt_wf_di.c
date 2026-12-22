@@ -25,6 +25,10 @@ Direct Illumination, 3D Lamp Grid & World-Space ReGIR Orchestration:
 #include <stdio.h>
 #include <string.h>
 
+#ifndef WF_READ_FLAG_SER_INLINE_RAYGEN
+#define WF_READ_FLAG_SER_INLINE_RAYGEN 2048
+#endif
+
 /* Wave 24B: Inline DI shadow visibility inside lt2_pt_wf_di_fused_decoupled.comp on
  * AMD RDNA Wave32 when Hardware SER DI-unified is inactive (HALO_PT_AMD_INLINE_DI_VIS=1/0). */
 int pt_wf_amd_inline_di_vis_enabled(void)
@@ -593,7 +597,8 @@ int pt_wf_di_dispatch_stripe(struct xgpu_vulkan_lt2_frame *frame, const struct p
 				(di->use_fused_resolve ? 2u : 0u) |
 				(di->use_ray_sort ? 4u : 0u) |
 				(di->rr ? 8u : 0u) |
-				(xgpu_vulkan_lt2_lights_changing_count() > 0 ? 16u : 0u);
+				(xgpu_vulkan_lt2_lights_changing_count() > 0 ? 16u : 0u) |
+				(((wf->read[3] & WF_READ_FLAG_SER_INLINE_RAYGEN) != 0) ? 32u : 0u);
 
 			di_shade_kernel = pt_kernel_key(PT_K_WF_DI_SHADE_UNIFIED_DECOUPLED, shade_spec,
 				di_shade_key, sizeof(di_shade_key));

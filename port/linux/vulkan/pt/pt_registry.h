@@ -18,7 +18,7 @@ xgpu_vulkan_lt2_prepare() compiles upfront.
 #define PT_KF_WAVE64       (1u << 0u) /* Opt out of Wave32-by-default on RDNA (e.g. 64-lane subgroup assumption or local_size % 32 != 0) */
 #define PT_KF_SPECIALIZED  (1u << 1u)
 
-#define PT_KERNEL_PREP_SPECS_MAX 32
+#define PT_KERNEL_PREP_SPECS_MAX 36
 
 enum pt_kernel_id
 {

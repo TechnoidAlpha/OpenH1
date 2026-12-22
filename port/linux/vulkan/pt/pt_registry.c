@@ -55,10 +55,11 @@ static const struct pt_kernel_desc pt_kernel_table[PT_KERNEL_COUNT] =
 		{
 			0x0u, 0x1u, 0x2u, 0x3u, 0x10u, 0x11u, 0x12u, 0x13u,
 			0x8u, 0x9u, 0xau, 0xbu, 0x18u, 0x19u, 0x1au, 0x1bu,
+			0x2au, 0x2bu, 0x3au, 0x3bu,
 			0x4u, 0x5u, 0x6u, 0x7u, 0x14u, 0x15u, 0x16u, 0x17u,
 			0xcu, 0xdu, 0xeu, 0xfu, 0x1cu, 0x1du, 0x1eu, 0x1fu
 		},
-		32
+		36
 	},
 	{
 		PT_K_WF_DI_VIS,
@@ -767,6 +768,20 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 			int checker_di_on = cfg->checker_di;
 			int reblur_on = cfg->reblur;
 			int reblur_passes = cfg->reblur_passes;
+			int rr_checker_on = 0;
+			int ser_inline_on = 0;
+
+			{
+				struct xgpu_vulkan_capabilities ser_caps;
+				const char *inline_env = getenv("HALO_PT_SER_INLINE_RAYGEN");
+
+				xgpu_vulkan_capabilities(&ser_caps);
+				rr_checker_on = rr_capable && checker_di_on &&
+					(cfg->rr_checker_di >= 0 ? cfg->rr_checker_di : !ser_caps.pt_recommended);
+				ser_inline_on = ser_ready && rr_capable && fused_resolve_on && !restir_active &&
+					!rr_checker_on && !sort_active && !ser_di_unified_on && cfg->spp_auto &&
+					(!inline_env || !*inline_env || atoi(inline_env) != 0);
+			}
 
 			/* Split DI (di_unified + di_shade_unified_decoupled) is bypassed in live Mode-2 PT
 			 * whenever fused decoupled DI is active (AMD default); keep only shade_dec@0 for
@@ -840,9 +855,19 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 					shade_s = fused_resolve_on ? shade_dec_rr_fused : shade_dec_rr_split;
 				else
 					shade_s = fused_resolve_on ? shade_dec_base_fused : shade_dec_base_split;
-				pt_prepare_specs(PT_K_WF_DI_SHADE_UNIFIED_DECOUPLED, shade_s, 4);
-				if (sort_active)
-					pt_prepare_specs_or(PT_K_WF_DI_SHADE_UNIFIED_DECOUPLED, shade_s, 4, 0x4u);
+				if (rr_capable && fused_resolve_on && ser_inline_on)
+				{
+					/* Ada SER inline raygen dispatches SPEC_NO_BOUNCE (@2a/@2b/@3a/@3b) and
+					 * never runs bounce raygen or compaction inside shade_unified_decoupled. */
+					pt_prepare_specs_or(PT_K_WF_DI_SHADE_UNIFIED_DECOUPLED, shade_s, 4, 0x20u);
+					pt_prep_skipped += 4;
+				}
+				else
+				{
+					pt_prepare_specs(PT_K_WF_DI_SHADE_UNIFIED_DECOUPLED, shade_s, 4);
+					if (sort_active)
+						pt_prepare_specs_or(PT_K_WF_DI_SHADE_UNIFIED_DECOUPLED, shade_s, 4, 0x4u);
+				}
 				pt_prep_skipped += 4; /* opposite RR/non-RR set deferred */
 			}
 			/* split_bounce (PT_K_WF_BOUNCE_RAYGEN) is only dispatched when fused_dec_on. */
@@ -957,22 +982,12 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 				pt_prep_skipped += 2; /* combine + reuse */
 				if (!restir_active)
 				{
-					struct xgpu_vulkan_capabilities crr_caps;
-					const char *inline_env = getenv("HALO_PT_SER_INLINE_RAYGEN");
-					int rr_checker_on, ser_inline_on;
-					uint32_t crr_base;
+					uint32_t crr_base = (rr_checker_on ? 1u : 0u) | (ser_inline_on ? 8u : 0u);
 
 					pt_prepare_one(PT_K_WF_COMPOSE_RR);
 					/* Prewarm specialized lt2_pt_wf_compose_rr.comp@<hex> variants (volume_sun,
 					 * volume_grid, decal_light, GUIDE_PREV, DIRECT_SER) so entering an indoor
 					 * corridor (@4e -> @4c) never stalls in libnvidia-gpucomp.so. */
-					xgpu_vulkan_capabilities(&crr_caps);
-					rr_checker_on = rr_capable && checker_di_on &&
-						(cfg->rr_checker_di >= 0 ? cfg->rr_checker_di : !crr_caps.pt_recommended);
-					ser_inline_on = ser_ready && rr_capable && !rr_checker_on &&
-						!sort_active && !ser_di_unified_on && cfg->spp_auto &&
-						(!inline_env || !*inline_env || atoi(inline_env) != 0);
-					crr_base = (rr_checker_on ? 1u : 0u) | (ser_inline_on ? 8u : 0u);
 					pt_prepare_specs_or(PT_K_WF_COMPOSE_RR, crr_dyn, 8, crr_base | 0x40u);
 					pt_prepare_specs_or(PT_K_WF_COMPOSE_RR, crr_dyn, 8, crr_base);
 					pt_prep_skipped += 4; /* resolve_rr + half_resolve + half_vis */

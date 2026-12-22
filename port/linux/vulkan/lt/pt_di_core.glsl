@@ -394,7 +394,8 @@ bool wf_changing_select(PtVertex v, vec3 origin, ivec2 pixel, uvec3 cell_ex, uin
                 float rr_ref = max(rr_scale * static_di_est, (v.owner == 0u && !transient) ? 0.025 : 0.015);
                 if (ris_total < rr_ref)
                 {
-                    float p_keep = clamp(ris_total / rr_ref, 0.35, 1.0);
+                    float p_floor = (v.owner == 0u && !transient) ? 0.08 : 0.25;
+                    float p_keep = clamp(ris_total / rr_ref, p_floor, 1.0);
                     if (wf_blue_scalar(pixel, 5u) < p_keep)
                         ris_total /= p_keep;
                     else
