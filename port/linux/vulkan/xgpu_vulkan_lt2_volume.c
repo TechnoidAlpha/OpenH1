@@ -41,6 +41,7 @@ leaves it out (the grid's fog alone, the comparison).
 #include "xgpu_vulkan_lt_sky_atmo.h"
 #include "xgpu_vulkan_scenery.h"
 #include "xgpu_vulkan_terrain.h"
+extern int xgpu_vulkan_terrain_surface_sim_visible(const float eye[3]);
 #include "pt/pt_cluster_pvs.h"
 #include "host.h"
 #include "xgpu.h"
@@ -233,6 +234,8 @@ static struct
 	uint32_t surface_map_gen;
 	int surface_map_mode; /* 0 = off, 1 = grass, 2 = snow */
 	int surface_map_has_water;
+	int surface_map_has_water_shader;
+	uint32_t water_sim_agent_latch;
 	int surface_sim_active, surface_sim_valid, surface_sim_parity, surface_sim_said;
 	uint32_t surface_sim_frames;
 	struct xgpu_vulkan_image *surface_sim[2];
@@ -2243,6 +2246,8 @@ void xgpu_vulkan_lt2_surface_sim_shutdown(void)
 	volume.surface_map_gen = 0u;
 	volume.surface_map_mode = 0;
 	volume.surface_map_has_water = 0;
+	volume.surface_map_has_water_shader = 0;
+	volume.water_sim_agent_latch = 0u;
 }
 
 struct xgpu_vulkan_image *xgpu_vulkan_lt2_surface_sim_image(void)
@@ -2274,6 +2279,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_water_sim_image(void)
 static int surface_sim_name_is_water(const char *name)
 {
 	char folded[256];
+	const char *slash, *leaf;
 	size_t i = 0;
 
 	if (!name || !name[0])
@@ -2285,16 +2291,24 @@ static int surface_sim_name_is_water(const char *name)
 	}
 	folded[i] = '\0';
 
-	if (strstr(folded, "sky") || strstr(folded, "waterfall") || strstr(folded, "water_fall") ||
-		strstr(folded, "water simple") || strstr(folded, "water_simple") || strstr(folded, "water_edge") ||
-		strstr(folded, "pipe") || strstr(folded, "steam") || strstr(folded, "decal") ||
-		strstr(folded, "effect") || strstr(folded, "weapons/") || strstr(folded, "vehicles/") ||
-		strstr(folded, "scenery/") || strstr(folded, "ui/"))
+	if (strstr(folded, "sky") || strstr(folded, "weapons/") || strstr(folded, "vehicles/") ||
+		strstr(folded, "scenery/") || strstr(folded, "ui/") || strstr(folded, "effects/"))
 		return 0;
 
-	return (strstr(folded, "water") != NULL || strstr(folded, "ocean") != NULL ||
-		strstr(folded, "creek") != NULL || strstr(folded, "river") != NULL ||
-		strstr(folded, "pond") != NULL || strstr(folded, "puddle") != NULL);
+	slash = strrchr(folded, '/');
+	leaf = slash ? (slash + 1) : folded;
+	if (strstr(leaf, "boulder") || strstr(leaf, "rock") || strstr(leaf, "cliff") ||
+		strstr(leaf, "ground") || strstr(leaf, "sand") || strstr(leaf, "dirt") ||
+		strstr(leaf, "grass") || strstr(leaf, "wall") || strstr(leaf, "underwater") ||
+		strstr(leaf, "waterfall") || strstr(leaf, "water_fall") ||
+		strstr(leaf, "water simple") || strstr(leaf, "water_simple") ||
+		strstr(leaf, "water_edge") || strstr(leaf, "pipe") ||
+		strstr(leaf, "steam") || strstr(leaf, "decal") || strstr(leaf, "effect"))
+		return 0;
+
+	return (strstr(leaf, "water") != NULL || strstr(leaf, "ocean") != NULL ||
+		strstr(leaf, "creek") != NULL || strstr(leaf, "river") != NULL ||
+		strstr(leaf, "pond") != NULL || strstr(leaf, "puddle") != NULL);
 }
 
 static void surface_sim_detect_map(void)
@@ -2303,7 +2317,7 @@ static void surface_sim_detect_map(void)
 	uint32_t clutter_biome = 0u;
 	int clutter_ok = xgpu_vulkan_terrain_clutter_ready(&clutter_biome);
 	uint32_t m;
-	int grass_hits = 0, snow_hits = 0, has_water = 0;
+	int grass_hits = 0, snow_hits = 0, has_water_shader = 0;
 	int new_mode = 0;
 
 	if (gen != 0u && gen == volume.surface_map_gen && (!clutter_ok || volume.surface_map_mode != 0))
@@ -2313,7 +2327,6 @@ static void surface_sim_detect_map(void)
 	{
 		uint32_t profile = 0u;
 		uint32_t fam = xgpu_vulkan_lt2_material_scenery(m, &profile);
-		const char *name;
 
 		if (fam == XGPU_SCENERY_FAMILY_TERRAIN)
 		{
@@ -2323,11 +2336,11 @@ static void surface_sim_detect_map(void)
 				profile == XGPU_SCENERY_ROCK_BEACH)
 				grass_hits++;
 		}
-		if (!has_water)
+		if (!has_water_shader)
 		{
-			name = xgpu_vulkan_lt2_material_name(m);
+			const char *name = xgpu_vulkan_lt2_material_name(m);
 			if (name && name[0] && surface_sim_name_is_water(name))
-				has_water = 1;
+				has_water_shader = 1;
 		}
 	}
 
@@ -2350,14 +2363,10 @@ static void surface_sim_detect_map(void)
 		volume.surface_sim_valid = 0;
 		volume.surface_sim_said = 0;
 	}
-	if (has_water != volume.surface_map_has_water)
-	{
-		volume.water_sim_valid = 0;
-		volume.water_sim_z_valid = 0;
-		volume.water_sim_said = 0;
-	}
+	if (gen != volume.surface_map_gen)
+		volume.water_sim_agent_latch = 0u;
 	volume.surface_map_mode = new_mode;
-	volume.surface_map_has_water = has_water;
+	volume.surface_map_has_water_shader = has_water_shader;
 	volume.surface_map_gen = gen;
 }
 
@@ -2499,6 +2508,8 @@ int xgpu_vulkan_lt2_surface_sim_step(struct xgpu_vulkan_lt2_frame *frame)
 	uint32_t agent_count = 0u;
 	int has_in_water = 0;
 	float in_water_z = 0.0f;
+	float scenery_water_z = 0.0f;
+	int has_bsp_water;
 	int want_surface, want_water;
 	float dt;
 	int ran = 0;
@@ -2519,26 +2530,88 @@ int xgpu_vulkan_lt2_surface_sim_step(struct xgpu_vulkan_lt2_frame *frame)
 	dt = fog_sim_clampf(frame->delta > 0.0f ? frame->delta : (1.0f / 60.0f), 1.0f / 240.0f, 1.0f / 20.0f);
 	surface_sim_detect_map();
 
-	want_surface = volume.surface_sim_on && (volume.surface_map_mode == 1 || volume.surface_map_mode == 2);
-	want_water = volume.water_sim_on && volume.surface_map_has_water;
+	if (frame->cut)
+		volume.water_sim_agent_latch = 0u;
 
-	if (want_surface || want_water)
-		agent_count = surface_sim_gather_agents(frame, dt, agents, &has_in_water, &in_water_z);
-	else if (volume.water_sim_on)
+	/* Exact active-BSP water detection (horizontal water triangles in the current BSP).
+	 * Eliminates false positives from map-wide tag path substrings such as "beavercreek boulder"
+	 * on dry maps (bloodgulch) and skips dry indoor BSPs on multi-BSP water maps. */
+	has_bsp_water = xgpu_vulkan_scenery_water_z(&scenery_water_z);
+	if (has_bsp_water != volume.surface_map_has_water)
 	{
-		/* Even if a custom map has an unrecognized water shader name, activate dynamically if an agent enters water. */
+		volume.surface_map_has_water = has_bsp_water;
+		volume.water_sim_valid = 0;
+		volume.water_sim_z_valid = 0;
+		volume.water_sim_said = 0;
+	}
+
+	/* Only SNOW mode (2) has a live GPU consumer (terrain_pbr.glsl -> lt2_surface_sim_snow()).
+	 * Grass clutter uses HitTable trail_meta + bend_spheres directly (mode 1 has zero readers).
+	 * Gate further on active-BSP PVS/proximity so indoor corridors on snow maps (c40_hall) skip it. */
+	want_surface = volume.surface_sim_on && (volume.surface_map_mode == 2) &&
+		xgpu_vulkan_terrain_surface_sim_visible(frame->pass->camera[0]);
+	want_water = volume.water_sim_on && (has_bsp_water || volume.water_sim_agent_latch > 0u);
+
+	if (want_surface || want_water || volume.water_sim_on)
+	{
+		int water_activity = 0;
+
 		agent_count = surface_sim_gather_agents(frame, dt, agents, &has_in_water, &in_water_z);
 		if (has_in_water)
+			water_activity = 1;
+		else if (volume.surface_map_has_water_shader && agent_count > 0u)
 		{
-			volume.surface_map_has_water = 1;
-			want_water = 1;
+			/* On water maps (b30, a30, c10, beavercreek, deathisland, ...), wake the wave sim
+			 * on grenades, projectiles, hovering Ghosts, or moving agents near the camera even
+			 * if the water surface is transparent (outside scenery's opaque BSP mesh) and the
+			 * thrower stands on dry sand. Calm/empty water sleeps at 0.000 ms. */
+			const float *eye = frame->pass->camera[0];
+			uint32_t ai;
+
+			for (ai = 0u; ai < agent_count; ai++)
+			{
+				float dx = agents[ai].pos[0] - eye[0];
+				float dy = agents[ai].pos[1] - eye[1];
+				float speed2;
+
+				if (dx * dx + dy * dy > 22.0f * 22.0f)
+					continue;
+				if (agents[ai].kind == XGPU_WORLD_RT_SIM_AGENT_BLAST ||
+					agents[ai].kind == XGPU_WORLD_RT_SIM_AGENT_PROJECTILE ||
+					agents[ai].kind == XGPU_WORLD_RT_SIM_AGENT_HOVER_JET)
+				{
+					water_activity = 1;
+					break;
+				}
+				speed2 = agents[ai].vel[0] * agents[ai].vel[0] + agents[ai].vel[1] * agents[ai].vel[1];
+				if (speed2 > 0.04f)
+				{
+					water_activity = 1;
+					break;
+				}
+			}
+		}
+
+		if (volume.water_sim_on)
+		{
+			if (water_activity)
+			{
+				volume.water_sim_agent_latch = 180u;
+				want_water = 1;
+			}
+			else if (!has_bsp_water && volume.water_sim_agent_latch > 0u)
+			{
+				volume.water_sim_agent_latch--;
+				if (volume.water_sim_agent_latch == 0u)
+					want_water = 0;
+			}
 		}
 	}
 
 	if (!want_surface)
 	{
 		xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_SURFACE_SIM, NULL);
-		if (volume.surface_sim[0] || volume.surface_sim[1])
+		if (volume.surface_map_mode != 2 && (volume.surface_sim[0] || volume.surface_sim[1]))
 			surface_sim_free_surface_resources();
 		volume.surface_sim_active = 0;
 	}
@@ -2693,6 +2766,14 @@ int xgpu_vulkan_lt2_surface_sim_step(struct xgpu_vulkan_lt2_frame *frame)
 				if (volume.water_sim_z_valid && fabsf(in_water_z - volume.water_sim_z) > 1.8f)
 					reset = 1;
 				water_z = in_water_z;
+				volume.water_sim_z = water_z;
+				volume.water_sim_z_valid = 1;
+			}
+			else if (has_bsp_water)
+			{
+				if (volume.water_sim_z_valid && fabsf(scenery_water_z - volume.water_sim_z) > 1.8f)
+					reset = 1;
+				water_z = scenery_water_z;
 				volume.water_sim_z = water_z;
 				volume.water_sim_z_valid = 1;
 			}

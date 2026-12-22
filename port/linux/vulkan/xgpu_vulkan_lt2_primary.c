@@ -1656,7 +1656,8 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 
 	fp_active = (mode == 2 && params->fp_valid);
 	full_rect = (x0 == 0 && y0 == 0 && rect_w == width && rect_h == height);
-	do_clutter = (mode == 2) && xgpu_vulkan_terrain_clutter_enabled() &&
+	do_clutter = (mode == 2) && xgpu_vulkan_terrain_clutter_ready(NULL) &&
+		xgpu_vulkan_terrain_clutter_protos(NULL, NULL, NULL) != 0u &&
 		(!xgpu_vulkan_terrain_clutter_gpu_cull_enabled() ||
 		 xgpu_vulkan_terrain_clutter_pvs_visible(params->pass->camera[0]));
 	frame_number = xgpu_vulkan_frame_number();

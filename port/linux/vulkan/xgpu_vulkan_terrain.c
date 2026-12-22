@@ -9350,9 +9350,59 @@ static void clutter_gpu_tier_radii(float *out_outer_scatter, float *out_outer_ze
 		*out_mid_zero = discrete ? 22.50f : 19.50f;
 }
 
+/* Squared horizontal distance from eye.xy to the active BSP's ground spatial grid AABB
+ * (0.0f when inside or if eye/grid is unavailable). */
+static float terrain_grid_xy_dist2(const float eye[3])
+{
+	float min_x, min_y, max_x, max_y, dx = 0.0f, dy = 0.0f;
+
+	if (!eye || !isfinite(eye[0]) || !isfinite(eye[1]) ||
+		g_terrain.grid.grid_w == 0u || g_terrain.grid.grid_h == 0u ||
+		!(g_terrain.grid.grid_cell_sz > 0.0f))
+		return 0.0f;
+
+	min_x = g_terrain.grid.grid_min_x;
+	min_y = g_terrain.grid.grid_min_y;
+	max_x = min_x + (float)g_terrain.grid.grid_w * g_terrain.grid.grid_cell_sz;
+	max_y = min_y + (float)g_terrain.grid.grid_h * g_terrain.grid.grid_cell_sz;
+
+	if (eye[0] < min_x)
+		dx = min_x - eye[0];
+	else if (eye[0] > max_x)
+		dx = eye[0] - max_x;
+	if (eye[1] < min_y)
+		dy = min_y - eye[1];
+	else if (eye[1] > max_y)
+		dy = eye[1] - max_y;
+	return dx * dx + dy * dy;
+}
+
+/* In BIOME_SNOW, both CPU and GPU clutter scatter strictly emit frost-slate cobbles when
+ * rock_talus > 0.42 (within rock.radius + 2.0 wu of a grounded rock). Returns 1 if any
+ * grounded rock is close enough for clutter to spawn/survive radius culling, else 0. */
+static int terrain_snow_has_near_rock(const float eye[3], float max_stone_r)
+{
+	uint32_t r;
+
+	if (g_terrain.grid.rock_count == 0u)
+		return 0;
+	if (!eye || !isfinite(eye[0]) || !isfinite(eye[1]))
+		return 1;
+	for (r = 0u; r < g_terrain.grid.rock_count; r++)
+	{
+		float reach = max_stone_r + g_terrain.grid.rocks[r].radius + 2.50f;
+		float dx = eye[0] - g_terrain.grid.rocks[r].cx;
+		float dy = eye[1] - g_terrain.grid.rocks[r].cy;
+
+		if (dx * dx + dy * dy <= reach * reach)
+			return 1;
+	}
+	return 0;
+}
+
 /* Query live camera BSP PVS visibility for clutter.
  * Returns 1 if clutter may be visible (including all conservative fallbacks when PVS is
- * unavailable/invalid/outside BSP), or 0 when PVS proves zero clutter can be seen from eye. */
+ * unavailable/invalid/outside BSP), or 0 when geometry/PVS proves zero clutter can be seen. */
 static int terrain_query_camera_pvs(const float eye[3], uint32_t out_mask[TERRAIN_PVS_MASK_WORDS],
 	uint32_t *out_cluster_count, int *out_pvs_active, int *out_sky_culled)
 {
@@ -9402,11 +9452,16 @@ static int terrain_query_camera_pvs(const float eye[3], uint32_t out_mask[TERRAI
 	if (out_sky_culled)
 		*out_sky_culled = sky_culled;
 
+	/* Zero walkable ground in active BSP (e.g. indoor hallways, a10, c20, c40 BSP 2) -> zero clutter */
+	if (!g_terrain.built || g_terrain.grid.ground_tri_count == 0u ||
+		!g_terrain.grid.grid_offsets || g_terrain.grid.grid_w == 0u || g_terrain.grid.grid_h == 0u)
+		return 0;
+
 	if (!xgpu_vulkan_terrain_clutter_gpu_cull_enabled())
 		return 1;
 
 	/* Exact BSP ground-cluster PVS rejection: zero overlap with walkable ground clusters -> skip all */
-	if (pvs_active && g_terrain.built && g_terrain.grid.has_ground_clusters &&
+	if (pvs_active && g_terrain.grid.has_ground_clusters &&
 		!g_terrain.grid.has_untagged_ground)
 	{
 		uint32_t overlap = 0u;
@@ -9416,8 +9471,33 @@ static int terrain_query_camera_pvs(const float eye[3], uint32_t out_mask[TERRAI
 			return 0;
 	}
 
-	/* Deep indoor cluster with zero sky visibility: beach biome only spawns outdoor grass & shells */
-	if (sky_culled && g_terrain.built && g_terrain.biome == XGPU_SCENERY_ROCK_BEACH)
+	/* Deep indoor cluster with zero sky visibility: beach & desert only spawn outdoor clutter */
+	if (sky_culled &&
+		(g_terrain.biome == XGPU_SCENERY_ROCK_BEACH || g_terrain.biome == XGPU_SCENERY_ROCK_DESERT))
+		return 0;
+
+	/* Exact XY AABB proximity rejection against active BSP walkable ground */
+	{
+		const struct terrain_biome_clutter_spec *bspec = terrain_biome_clutter_spec_get(g_terrain.biome);
+		float max_r;
+
+		if (bspec->has_grass && !sky_culled)
+		{
+			float r_outer_scatter = 0.0f;
+			clutter_gpu_tier_radii(&r_outer_scatter, NULL, NULL);
+			max_r = r_outer_scatter + 4.0f;
+		}
+		else
+		{
+			max_r = XGPU_TERRAIN_CLUTTER_R_HERO_STONE_SCATTER + 4.5f;
+		}
+		if (terrain_grid_xy_dist2(eye) > max_r * max_r)
+			return 0;
+	}
+
+	/* Snow biome only spawns frost-slate cobbles tightly around grounded boulder bases */
+	if (g_terrain.biome == XGPU_SCENERY_ROCK_SNOW &&
+		!terrain_snow_has_near_rock(eye, XGPU_TERRAIN_CLUTTER_R_HERO_STONE_SCATTER + 4.5f))
 		return 0;
 
 	return 1;
@@ -9426,6 +9506,102 @@ static int terrain_query_camera_pvs(const float eye[3], uint32_t out_mask[TERRAI
 int xgpu_vulkan_terrain_clutter_pvs_visible(const float eye[3])
 {
 	return terrain_query_camera_pvs(eye, NULL, NULL, NULL, NULL);
+}
+
+/* Query whether any walkable terrain ground in the active BSP is visible/within the 40x40 wu
+ * persistent snow-track clipmap around eye[3] (terrain_pbr.glsl fades snow tracks out at 22 wu).
+ * Returns 0 when geometry/PVS proves zero snow terrain can sample LT2_IMAGE_SURFACE_SIM. */
+int xgpu_vulkan_terrain_surface_sim_visible(const float eye[3])
+{
+	const float SIM_RADIUS = 24.0f;
+	uint32_t mask[TERRAIN_PVS_MASK_WORDS];
+	uint32_t w, pvs_count = 0u;
+	int pvs_active = 0;
+
+	if (!xgpu_vulkan_terrain_enabled())
+		return 1;
+	if (!g_terrain.built)
+		return 1;
+	if (g_terrain.grid.ground_tri_count == 0u || !g_terrain.grid.grid_offsets ||
+		g_terrain.grid.grid_w == 0u || g_terrain.grid.grid_h == 0u)
+		return 0;
+	if (!eye || !isfinite(eye[0]) || !isfinite(eye[1]) || !isfinite(eye[2]))
+		return 1;
+
+	/* Fast XY AABB distance check against the active BSP's walkable ground */
+	if (terrain_grid_xy_dist2(eye) > SIM_RADIUS * SIM_RADIUS)
+		return 0;
+
+	/* Exact BSP ground-cluster PVS rejection */
+	if (pt_cluster_pvs_ready())
+	{
+		int cam_cl = pt_cluster_at_point(eye);
+		if (cam_cl >= 0)
+		{
+			uint32_t any_bit = 0u;
+			pt_cluster_pvs_mask_for_cluster(cam_cl, mask);
+			for (w = 0u; w < TERRAIN_PVS_MASK_WORDS; w++)
+				any_bit |= mask[w];
+			if (any_bit != 0u)
+			{
+				pvs_count = pt_cluster_pvs_count();
+				if (pvs_count > TERRAIN_PVS_MASK_WORDS * 32u)
+					pvs_count = TERRAIN_PVS_MASK_WORDS * 32u;
+				if (pvs_count > 0u)
+					pvs_active = 1;
+			}
+		}
+	}
+
+	if (pvs_active && g_terrain.grid.has_ground_clusters && !g_terrain.grid.has_untagged_ground)
+	{
+		uint32_t overlap = 0u;
+		for (w = 0u; w < TERRAIN_PVS_MASK_WORDS; w++)
+			overlap |= (mask[w] & g_terrain.grid.ground_cluster_mask[w]);
+		if (overlap == 0u)
+			return 0;
+	}
+
+	/* Local 2D spatial grid check: verify at least one PVS-visible ground tri exists within +/-24 wu */
+	{
+		int cx0 = (int)floorf((eye[0] - SIM_RADIUS - g_terrain.grid.grid_min_x) * g_terrain.grid.grid_inv_cell_sz);
+		int cx1 = (int)floorf((eye[0] + SIM_RADIUS - g_terrain.grid.grid_min_x) * g_terrain.grid.grid_inv_cell_sz);
+		int cy0 = (int)floorf((eye[1] - SIM_RADIUS - g_terrain.grid.grid_min_y) * g_terrain.grid.grid_inv_cell_sz);
+		int cy1 = (int)floorf((eye[1] + SIM_RADIUS - g_terrain.grid.grid_min_y) * g_terrain.grid.grid_inv_cell_sz);
+		int cx, cy;
+
+		if (cx0 < 0) cx0 = 0;
+		if (cy0 < 0) cy0 = 0;
+		if (cx1 >= (int)g_terrain.grid.grid_w) cx1 = (int)g_terrain.grid.grid_w - 1;
+		if (cy1 >= (int)g_terrain.grid.grid_h) cy1 = (int)g_terrain.grid.grid_h - 1;
+		for (cy = cy0; cy <= cy1; cy++)
+		{
+			uint32_t row_off = (uint32_t)cy * g_terrain.grid.grid_w;
+			for (cx = cx0; cx <= cx1; cx++)
+			{
+				uint32_t ci = row_off + (uint32_t)cx;
+				uint32_t s = g_terrain.grid.grid_offsets[ci];
+				uint32_t e = g_terrain.grid.grid_offsets[ci + 1u];
+				uint32_t k;
+
+				for (k = s; k < e; k++)
+				{
+					uint32_t ti = g_terrain.grid.grid_tri_ids[k];
+					const struct terrain_ground_tri *gt;
+
+					if (ti >= g_terrain.grid.ground_tri_count)
+						continue;
+					gt = &g_terrain.grid.ground_tris[ti];
+					if (pvs_active && gt->cluster < pvs_count &&
+						(mask[gt->cluster >> 5u] & (1u << (gt->cluster & 31u))) == 0u)
+						continue;
+					if (fabsf(gt->p0[2] - eye[2]) <= 28.0f)
+						return 1;
+				}
+			}
+		}
+		return 0;
+	}
 }
 
 static struct
