@@ -1507,6 +1507,18 @@ void xgpu_vulkan_set_visibility_output(volatile uint32_t *counts);
 xgpu_backend.h, XGPU_VISIBILITY_COUNT_MOST) */
 #define XGPU_VULKAN_VISIBILITY_MOST 0x7fffffffU
 
+/* ---------- hardware occlusion predication (VK_EXT_conditional_rendering)
+
+Counts fragments passing depth/stencil in a Phase 1 layer pass via a
+non-precise boolean occlusion query and predicates Phase 2 compute /
+ray-tracing passes on the GPU with zero CPU readback. Clean no-ops
+(returning 0) when the device lacks VK_EXT_conditional_rendering. */
+uint32_t xgpu_vulkan_occlusion_predicate_begin(void);
+void xgpu_vulkan_occlusion_predicate_end(uint32_t token);
+void xgpu_vulkan_occlusion_predicate_discard(uint32_t token);
+int xgpu_vulkan_conditional_begin(uint32_t token);
+void xgpu_vulkan_conditional_end(void);
+
 /* ---------- submissions and frames */
 
 /* the number of the submission the work recorded from now on goes in:

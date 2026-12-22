@@ -1281,6 +1281,9 @@ static int glass_trace(const struct draw_input *input, int is_glass)
 		}
 		if (rectangle[2] > rectangle[0] && rectangle[3] > rectangle[1])
 		{
+			uint32_t occ_token;
+			int layer_drawn;
+
 			vkstream_coalesced_draw_flush();
 			if (vkstream_pass_trace.active)
 				vkstream_pt_pass_trace_mark("pre_glass_trace", vkstream_s->bound_color, vkstream_s->bound_depth, vkstream_sky.category);
@@ -1299,15 +1302,21 @@ static int glass_trace(const struct draw_input *input, int is_glass)
 			/* (a glass's and a model's blended pass's anchored to classic's
 			cube texel, as the opaque reflections are; not a mirror's, whose
 			traced view is classic's own second view) */
-			if (glass_layer_draw(input))
+			occ_token = xgpu_vulkan_occlusion_predicate_begin();
+			layer_drawn = glass_layer_draw(input);
+			vkstream_coalesced_draw_flush();
+			xgpu_vulkan_occlusion_predicate_end(occ_token);
+			if (!layer_drawn)
+				xgpu_vulkan_occlusion_predicate_discard(occ_token);
+			if (layer_drawn)
 			{
 				int water_under = kind == XGPU_RT_REFLECTION_WATER && xgpu_vulkan_pt_on() &&
 					xgpu_vulkan_lt2_water_under_on();
 				int screen_mode = DRAW_SCREEN_IN_PLACE;
 				struct xgpu_vulkan_image *screen = (kind == XGPU_RT_REFLECTION_GLASS || water_under) ?
 					draw_compute_screen_acquire(color_target, color, size, rectangle, &screen_mode) : NULL;
+				int cond;
 
-				vkstream_coalesced_draw_flush();
 				if (vkstream_pass_trace.active)
 					vkstream_pt_pass_trace_mark("glass_trace_layer", vkstream_glass.layer, depth->image, vkstream_sky.category);
 
@@ -1327,8 +1336,14 @@ static int glass_trace(const struct draw_input *input, int is_glass)
 						xgpu_vulkan_dlss_rr_flush_linear(color);
 					if (screen_mode != DRAW_SCREEN_IN_PLACE)
 						xgpu_vulkan_image_copy_rectangle(color, 0, screen, rectangle);
+					if (occ_token && xgpu_vulkan_pt_on() &&
+						xgpu_vulkan_async_stage_in_flight(XGPU_VULKAN_ASYNC_STAGE_POST))
+						xgpu_vulkan_lt2_air_async_wait();
+					cond = xgpu_vulkan_conditional_begin(occ_token);
 					light = xgpu_vulkan_lt2_reflect_glass_own_rects(vkstream_glass.layer, (const int32_t (*)[4])one, 1u,
 						viewport, screen);
+					if (cond)
+						xgpu_vulkan_conditional_end();
 					if (light)
 					{
 						own_glass_done = 1;
@@ -1359,7 +1374,13 @@ static int glass_trace(const struct draw_input *input, int is_glass)
 							xgpu_vulkan_image_copy_rectangle(color, 0, screen, rectangle);
 						refract_src = refraction_screen_copy_rect(color, size, rectangle);
 					}
+					if (occ_token && xgpu_vulkan_pt_on() &&
+						xgpu_vulkan_async_stage_in_flight(XGPU_VULKAN_ASYNC_STAGE_POST))
+						xgpu_vulkan_lt2_air_async_wait();
+					cond = xgpu_vulkan_conditional_begin(occ_token);
 					light = xgpu_vulkan_lt2_reflect_water_pt(vkstream_glass.layer, rectangle, screen, refract_src);
+					if (cond)
+						xgpu_vulkan_conditional_end();
 					if (light)
 					{
 						if (screen_mode == DRAW_SCREEN_PING_PONG)
@@ -1375,14 +1396,28 @@ static int glass_trace(const struct draw_input *input, int is_glass)
 					vkstream_refraction.copied_from = NULL;
 				}
 				else if (kind == XGPU_RT_REFLECTION_WATER)
+				{
+					if (occ_token && xgpu_vulkan_pt_on() &&
+						xgpu_vulkan_async_stage_in_flight(XGPU_VULKAN_ASYNC_STAGE_POST))
+						xgpu_vulkan_lt2_air_async_wait();
+					cond = xgpu_vulkan_conditional_begin(occ_token);
 					light = xgpu_vulkan_lt2_reflect_water(vkstream_glass.layer, rectangle);
+					if (cond)
+						xgpu_vulkan_conditional_end();
+				}
 				else
 				{
 					int32_t one[1][4];
 
 					memcpy(one[0], rectangle, sizeof(one[0]));
+					if (occ_token && xgpu_vulkan_pt_on() &&
+						xgpu_vulkan_async_stage_in_flight(XGPU_VULKAN_ASYNC_STAGE_POST))
+						xgpu_vulkan_lt2_air_async_wait();
+					cond = xgpu_vulkan_conditional_begin(occ_token);
 					light = xgpu_vulkan_lt2_reflect_glass_rects(vkstream_glass.layer, (const int32_t (*)[4])one, 1u,
 						viewport, kind != XGPU_RT_REFLECTION_MIRROR);
+					if (cond)
+						xgpu_vulkan_conditional_end();
 				}
 			}
 			/* (the kernel took and cleared what the draw wrote: the layer
@@ -1745,6 +1780,8 @@ void vkstream_glass_batch_flush(void)
 	glass_layer_draw() calls in ONE single render pass. */
 	if (vkstream_glass.layer && batch_rect[2] > batch_rect[0] && batch_rect[3] > batch_rect[1])
 	{
+		uint32_t occ_token;
+
 		vkstream_coalesced_draw_flush();
 		if (vkstream_pass_trace.active)
 			vkstream_pt_pass_trace_mark("pre_glass_batch", vkstream_s->bound_color, vkstream_s->bound_depth, vkstream_sky.category);
@@ -1760,6 +1797,7 @@ void vkstream_glass_batch_flush(void)
 			xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR | XGPU_VULKAN_CLEAR_CHANNELS,
 				zero, 1.0f, 0);
 		vkstream_glass.clean = 0;
+		occ_token = xgpu_vulkan_occlusion_predicate_begin();
 		{
 			const struct glass_batch_entry *prev_applied = NULL;
 
@@ -1777,6 +1815,9 @@ void vkstream_glass_batch_flush(void)
 			}
 		}
 		vkstream_coalesced_draw_flush();
+		xgpu_vulkan_occlusion_predicate_end(occ_token);
+		if (!any_layer)
+			xgpu_vulkan_occlusion_predicate_discard(occ_token);
 		if (vkstream_pass_trace.active)
 			vkstream_pt_pass_trace_mark("glass_batch_p1", vkstream_glass.layer, depth_image, glass_batch.category);
 
@@ -1790,6 +1831,7 @@ void vkstream_glass_batch_flush(void)
 			int32_t clusters[GLASS_BATCH_MAX][4];
 			int32_t pad = (kind == XGPU_RT_REFLECTION_GLASS && size->samples <= 1 && size->depth_or_layers <= 1) ? 4 : 16;
 			uint32_t rect_count = 1u, c;
+			int cond;
 
 			if (count > 1u && kind != XGPU_RT_REFLECTION_WATER)
 			{
@@ -1826,8 +1868,14 @@ void vkstream_glass_batch_flush(void)
 					for (c = 0; c < rect_count; c++)
 						xgpu_vulkan_image_copy_rectangle(color, 0, screen, clusters[c]);
 				}
+				if (occ_token && xgpu_vulkan_pt_on() &&
+					xgpu_vulkan_async_stage_in_flight(XGPU_VULKAN_ASYNC_STAGE_POST))
+					xgpu_vulkan_lt2_air_async_wait();
+				cond = xgpu_vulkan_conditional_begin(occ_token);
 				light = xgpu_vulkan_lt2_reflect_glass_own_rects(vkstream_glass.layer, (const int32_t (*)[4])clusters,
 					rect_count, batch_viewport, screen);
+				if (cond)
+					xgpu_vulkan_conditional_end();
 				if (light)
 				{
 					own_glass_done = 1;
@@ -1865,7 +1913,13 @@ void vkstream_glass_batch_flush(void)
 						xgpu_vulkan_image_copy_rectangle(color, 0, screen, batch_rect);
 					refract_src = refraction_screen_copy_rect(color, size, batch_rect);
 				}
+				if (occ_token && xgpu_vulkan_pt_on() &&
+					xgpu_vulkan_async_stage_in_flight(XGPU_VULKAN_ASYNC_STAGE_POST))
+					xgpu_vulkan_lt2_air_async_wait();
+				cond = xgpu_vulkan_conditional_begin(occ_token);
 				light = xgpu_vulkan_lt2_reflect_water_pt(vkstream_glass.layer, batch_rect, screen, refract_src);
+				if (cond)
+					xgpu_vulkan_conditional_end();
 				if (light)
 				{
 					if (screen_mode == DRAW_SCREEN_PING_PONG)
@@ -1886,12 +1940,24 @@ void vkstream_glass_batch_flush(void)
 			}
 			else if (kind == XGPU_RT_REFLECTION_WATER)
 			{
+				if (occ_token && xgpu_vulkan_pt_on() &&
+					xgpu_vulkan_async_stage_in_flight(XGPU_VULKAN_ASYNC_STAGE_POST))
+					xgpu_vulkan_lt2_air_async_wait();
+				cond = xgpu_vulkan_conditional_begin(occ_token);
 				light = xgpu_vulkan_lt2_reflect_water(vkstream_glass.layer, batch_rect);
+				if (cond)
+					xgpu_vulkan_conditional_end();
 			}
 			else
 			{
+				if (occ_token && xgpu_vulkan_pt_on() &&
+					xgpu_vulkan_async_stage_in_flight(XGPU_VULKAN_ASYNC_STAGE_POST))
+					xgpu_vulkan_lt2_air_async_wait();
+				cond = xgpu_vulkan_conditional_begin(occ_token);
 				light = xgpu_vulkan_lt2_reflect_glass_rects(vkstream_glass.layer, (const int32_t (*)[4])clusters,
 					rect_count, batch_viewport, 1);
+				if (cond)
+					xgpu_vulkan_conditional_end();
 			}
 		}
 		vkstream_glass.clean = light && keeps_clean;

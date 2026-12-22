@@ -102,7 +102,7 @@ float host_app_render_scale(void);
 	F(vkCreateDescriptorSetLayout) F(vkDestroyDescriptorSetLayout) \
 	F(vkCreateDescriptorPool) F(vkResetDescriptorPool) F(vkAllocateDescriptorSets) \
 	F(vkUpdateDescriptorSets) F(vkCreateSemaphore) F(vkDestroySemaphore) F(vkWaitSemaphores) \
-	F(vkGetSemaphoreCounterValue) F(vkCreateQueryPool) F(vkResetQueryPool) \
+	F(vkGetSemaphoreCounterValue) F(vkCreateQueryPool) F(vkDestroyQueryPool) F(vkResetQueryPool) \
 	F(vkGetQueryPoolResults) \
 	F(vkCmdPipelineBarrier) F(vkCmdBeginRendering) F(vkCmdEndRendering) F(vkCmdBindPipeline) F(vkCmdSetViewport) \
 	F(vkCmdSetScissor) F(vkCmdSetDepthBias) F(vkCmdSetBlendConstants) F(vkCmdSetStencilReference) \
@@ -110,7 +110,8 @@ float host_app_render_scale(void);
 	F(vkCmdPushDescriptorSetKHR) \
 	F(vkCmdDraw) F(vkCmdDrawIndexed) F(vkCmdClearAttachments) F(vkCmdCopyBuffer) F(vkCmdCopyBufferToImage) \
 	F(vkCmdCopyImageToBuffer) F(vkCmdCopyImage) F(vkCmdBlitImage) F(vkCmdResolveImage) F(vkCmdClearColorImage) \
-	F(vkCmdClearDepthStencilImage) F(vkCmdBeginQuery) F(vkCmdEndQuery) F(vkCmdWriteTimestamp) \
+	F(vkCmdClearDepthStencilImage) F(vkCmdBeginQuery) F(vkCmdEndQuery) F(vkCmdCopyQueryPoolResults) \
+	F(vkCmdWriteTimestamp) \
 	F(vkCmdExecuteCommands) F(vkCreateComputePipelines) F(vkCmdDispatch) F(vkCmdPushConstants)
 
 #define SWAPCHAIN_FUNCTIONS(F) \
@@ -140,6 +141,11 @@ extern XGPU_VK_HIDDEN PFN_vkSetLatencyMarkerNV vkSetLatencyMarkerNV;
 /* (VK_EXT_external_memory_host: the command stream's ring wrapped without copying) */
 extern XGPU_VK_HIDDEN PFN_vkGetMemoryHostPointerPropertiesEXT vkGetMemoryHostPointerPropertiesEXT;
 #endif
+#ifdef VK_EXT_conditional_rendering
+/* (VK_EXT_conditional_rendering: hardware occlusion predication for forward reflection passes) */
+extern XGPU_VK_HIDDEN PFN_vkCmdBeginConditionalRenderingEXT vkCmdBeginConditionalRenderingEXT;
+extern XGPU_VK_HIDDEN PFN_vkCmdEndConditionalRenderingEXT vkCmdEndConditionalRenderingEXT;
+#endif
 extern XGPU_VK_HIDDEN PFN_vkGetImageMemoryRequirements2 vkGetImageMemoryRequirements2_fn;
 
 /* display.hdr's half (docs/hdr.md) is the desktop's: Android's displays
@@ -165,6 +171,8 @@ struct soft_commands
 
 /* submissions whose resources are kept until the GPU is done with them */
 #define SLOTS 16
+/* per-submission occlusion predicate slots (VK_EXT_conditional_rendering) */
+#define OCC_PREDICATE_SLOTS 64u
 /* multi-buffered ring slices for XGPU_VULKAN_BUFFER_DYNAMIC_DIRECT */
 #define XGPU_VULKAN_DYNAMIC_SLOTS_DEFAULT 4u
 #define XGPU_VULKAN_DYNAMIC_SLOTS_MAX 8u
@@ -393,6 +401,14 @@ struct slot
 	its pool, and those used since it was reset */
 	VkCommandBuffer *secondaries;
 	uint32_t secondary_count, secondary_used;
+	/* VK_EXT_conditional_rendering: per-submission occlusion query pool and
+	device-local predicate buffer (OCC_PREDICATE_SLOTS * 4 bytes) */
+	VkQueryPool occ_pool;
+	VkBuffer occ_buffer;
+	struct allocation occ_memory;
+	uint32_t occ_used;
+	uint64_t occ_reset_serial;
+	uint64_t occ_read_serial;
 	/* for a wait's report, should the GPU not finish it (serial_stalled):
 	the frame it was recorded in, the semaphores its submission waited for
 	and signalled besides the timeline, and the named work recorded into it
@@ -911,6 +927,18 @@ struct vk_state
 	uint8_t test_query_widths[64];
 	int test_query_open;
 	uint32_t test_number;
+
+	/* hardware occlusion predication (VK_EXT_conditional_rendering) */
+	int conditional_rendering;
+	int occ_query_open;
+	int occ_query_valid;
+	int occ_query_copied;
+	uint32_t occ_query_index;
+	uint64_t occ_query_serial;
+	VkQueryPool occ_query_pool;
+	VkBuffer occ_query_buffer;
+	int conditional_open;
+	uint64_t conditional_serial;
 
 	VkQueryPool gpu_time_pool;
 	struct

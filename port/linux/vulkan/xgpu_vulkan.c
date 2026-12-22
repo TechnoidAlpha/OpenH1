@@ -68,6 +68,10 @@ XGPU_VK_HIDDEN PFN_vkSetLatencyMarkerNV vkSetLatencyMarkerNV;
 #ifdef VK_EXT_external_memory_host
 XGPU_VK_HIDDEN PFN_vkGetMemoryHostPointerPropertiesEXT vkGetMemoryHostPointerPropertiesEXT;
 #endif
+#ifdef VK_EXT_conditional_rendering
+XGPU_VK_HIDDEN PFN_vkCmdBeginConditionalRenderingEXT vkCmdBeginConditionalRenderingEXT;
+XGPU_VK_HIDDEN PFN_vkCmdEndConditionalRenderingEXT vkCmdEndConditionalRenderingEXT;
+#endif
 XGPU_VK_HIDDEN PFN_vkGetImageMemoryRequirements2 vkGetImageMemoryRequirements2_fn;
 
 XGPU_VK_HIDDEN struct vk_state vk;
@@ -200,6 +204,8 @@ WATCHED_VOID(QUERY, vkCmdBeginQuery, (VkCommandBuffer a, VkQueryPool b, uint32_t
 	(a, b, c, d))
 WATCHED_VOID(QUERY, vkCmdEndQuery, (VkCommandBuffer a, VkQueryPool b, uint32_t c),
 	(a, b, c))
+WATCHED_VOID(QUERY, vkCmdCopyQueryPoolResults, (VkCommandBuffer a, VkQueryPool b, uint32_t c, uint32_t d, VkBuffer e, VkDeviceSize f, VkDeviceSize g, VkQueryResultFlags h),
+	(a, b, c, d, e, f, g, h))
 WATCHED_VOID(QUERY, vkCmdWriteTimestamp, (VkCommandBuffer a, VkPipelineStageFlagBits b, VkQueryPool c, uint32_t d),
 	(a, b, c, d))
 WATCHED_VOID(QUERY, vkResetQueryPool, (VkDevice a, VkQueryPool b, uint32_t c, uint32_t d),
@@ -242,7 +248,7 @@ WATCHED_RESULT(CREATE, vkCreateGraphicsPipelines, (VkDevice a, VkPipelineCache b
 	F(vkBeginCommandBuffer) F(vkEndCommandBuffer) F(vkCmdExecuteCommands) F(vkCmdBeginRendering) \
 	F(vkCmdEndRendering) F(vkCmdPipelineBarrier) F(vkCmdCopyBuffer) F(vkCmdCopyBufferToImage) \
 	F(vkCmdCopyImageToBuffer) F(vkCmdCopyImage) F(vkCmdBlitImage) F(vkCmdResolveImage) \
-	F(vkCmdBeginQuery) F(vkCmdEndQuery) F(vkCmdWriteTimestamp) F(vkResetQueryPool) \
+	F(vkCmdBeginQuery) F(vkCmdEndQuery) F(vkCmdCopyQueryPoolResults) F(vkCmdWriteTimestamp) F(vkResetQueryPool) \
 	F(vkGetQueryPoolResults) F(vkQueueSubmit) F(vkWaitSemaphores) F(vkGetSemaphoreCounterValue) \
 	F(vkDeviceWaitIdle) F(vkCreateSampler) F(vkCreateImageView) F(vkCreateImage) \
 	F(vkCreateBuffer) F(vkAllocateMemory) F(vkAllocateCommandBuffers) F(vkResetCommandPool) \
@@ -2032,6 +2038,10 @@ XGPU_VK_HIDDEN void kt_play(VkCommandBuffer main, const struct segment *segment)
 discards (with them its last segment's, kt_play), and the early one's */
 XGPU_VK_HIDDEN void kt_submit_main(void)
 {
+	/* Close any active hardware conditional rendering block before ending the
+	main command buffer (VUID-vkEndCommandBuffer-None-01978). */
+	if (vk.conditional_open)
+		xgpu_vulkan_conditional_end();
 	pq_submit_main();
 	if (!kt.active)
 		return;

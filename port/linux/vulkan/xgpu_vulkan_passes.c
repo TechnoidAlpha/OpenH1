@@ -185,6 +185,15 @@ static void test_query_begin(void)
 
 	if (vk.sample_counting)
 		return;
+#ifdef VK_EXT_conditional_rendering
+	if (vk.occ_query_open)
+	{
+		vkCmdEndQuery(vk.pass_commands, vk.occ_query_pool, vk.occ_query_index);
+		vk.occ_query_open = 0;
+		vk.occ_query_valid = 0;
+		vk.occ_query_copied = 0;
+	}
+#endif
 	frame = queries_current();
 	if (!frame || frame->count + views > QUERIES_A_FRAME || vk.test_query_count >= 64)
 		return;
@@ -934,6 +943,18 @@ static void pass_end_body(void)
 	pass_clear_end();
 	color_stores_seen(vk.pass_commands);
 	test_query_end();
+#ifdef VK_EXT_conditional_rendering
+	/* Pass-split safety: if a render pass closes unexpectedly while a Phase 1
+	occlusion predicate query is still open, close the query inside the pass and
+	invalidate the predicate so Phase 2 falls back cleanly to unconditional execution. */
+	if (vk.occ_query_open)
+	{
+		vkCmdEndQuery(vk.pass_commands, vk.occ_query_pool, vk.occ_query_index);
+		vk.occ_query_open = 0;
+		vk.occ_query_valid = 0;
+		vk.occ_query_copied = 0;
+	}
+#endif
 	/* (with discards, the pass's draws ended: its rendering, and the
 	barrier after it, are made at the submission, segments_play) */
 	if (vk.deferred)
@@ -951,6 +972,20 @@ static void pass_end_body(void)
 				VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
 			pass_depth_ro_image = NULL;
 		}
+#ifdef VK_EXT_conditional_rendering
+		/* Resolve a cleanly closed Phase 1 occlusion query into its device-local
+		predicate buffer right after vkCmdEndRendering (strictly outside any pass),
+		so Phase 2 predication works even if an async-stage wait or image copy
+		submits this command buffer before xgpu_vulkan_conditional_begin(). */
+		if (vk.occ_query_valid && !vk.occ_query_copied && !vk.occ_query_open &&
+			vk.occ_query_serial == vk.serial && vk.slot && vk.occ_query_pool && vk.occ_query_buffer)
+		{
+			vkCmdCopyQueryPoolResults(vk.slot->main, vk.occ_query_pool, vk.occ_query_index, 1u,
+				vk.occ_query_buffer, (VkDeviceSize)vk.occ_query_index * 4u, 4u,
+				VK_QUERY_RESULT_WAIT_BIT);
+			vk.occ_query_copied = 1;
+		}
+#endif
 		pass_barrier(vk.slot->main);
 		pass_times_mark_segment(vk.slot->main, &vk.direct_pass, 0);
 		timing_mark(vk.slot->main, &vk.direct_pass, 0, 0);
@@ -967,6 +1002,173 @@ XGPU_VK_HIDDEN void pass_end_from(const char *caller)
 	else if (vk.pass_active && vk.segment_count && vk.segments[vk.segment_count - 1].pass)
 		vk.segments[vk.segment_count - 1].ended_by = caller;
 	pass_end_body();
+}
+
+/* ---------- hardware occlusion predication (VK_EXT_conditional_rendering) */
+
+uint32_t xgpu_vulkan_occlusion_predicate_begin(void)
+{
+#ifdef VK_EXT_conditional_rendering
+	uint32_t idx;
+
+	if (!vk.conditional_rendering || vk.deferred || vk.test_active || vk.views > 1 ||
+		vk.occ_query_open || vk.conditional_open)
+		return 0;
+	vk.occ_query_valid = 0;
+	vk.occ_query_copied = 0;
+	/* Ensure a live graphics render pass is open (also runs recording_begin(),
+	which waits for prior GPU work on vk.slot before we reset vk.slot->occ_pool). */
+	if (!vk.pass_active && !pass_begin(0, NULL, 0.0f, 0))
+		return 0;
+	if (!vk.slot || !vk.slot->occ_pool || !vk.slot->occ_buffer || vk.pass_commands != vk.slot->main)
+		return 0;
+	if (vk.slot->occ_reset_serial != vk.serial)
+	{
+		/* If a later submission read this slot's predicate buffer across a submit
+		boundary, ensure that read has retired before overwriting occ_buffer. */
+		if (vk.slot->occ_read_serial)
+		{
+			serial_wait(vk.slot->occ_read_serial);
+			vk.slot->occ_read_serial = 0;
+		}
+		vkResetQueryPool(vk.device, vk.slot->occ_pool, 0, OCC_PREDICATE_SLOTS);
+		vk.slot->occ_used = 0;
+		vk.slot->occ_reset_serial = vk.serial;
+	}
+	if (vk.slot->occ_used >= OCC_PREDICATE_SLOTS)
+		return 0;
+	idx = vk.slot->occ_used++;
+	vkCmdBeginQuery(vk.pass_commands, vk.slot->occ_pool, idx, 0);
+	vk.occ_query_open = 1;
+	vk.occ_query_valid = 1;
+	vk.occ_query_copied = 0;
+	vk.occ_query_index = idx;
+	vk.occ_query_serial = vk.serial;
+	vk.occ_query_pool = vk.slot->occ_pool;
+	vk.occ_query_buffer = vk.slot->occ_buffer;
+	return idx + 1u;
+#else
+	return 0;
+#endif
+}
+
+void xgpu_vulkan_occlusion_predicate_end(uint32_t token)
+{
+#ifdef VK_EXT_conditional_rendering
+	if (!token || !vk.occ_query_open || !vk.pass_active || (token - 1u) != vk.occ_query_index)
+		return;
+	vkCmdEndQuery(vk.pass_commands, vk.occ_query_pool, vk.occ_query_index);
+	vk.occ_query_open = 0;
+#else
+	(void)token;
+#endif
+}
+
+void xgpu_vulkan_occlusion_predicate_discard(uint32_t token)
+{
+#ifdef VK_EXT_conditional_rendering
+	if (!token || (token - 1u) != vk.occ_query_index)
+		return;
+	if (vk.occ_query_open && vk.pass_active)
+	{
+		vkCmdEndQuery(vk.pass_commands, vk.occ_query_pool, vk.occ_query_index);
+		vk.occ_query_open = 0;
+	}
+	vk.occ_query_valid = 0;
+	vk.occ_query_copied = 0;
+#else
+	(void)token;
+#endif
+}
+
+int xgpu_vulkan_conditional_begin(uint32_t token)
+{
+#ifdef VK_EXT_conditional_rendering
+	VkBufferMemoryBarrier buf_barrier;
+	VkConditionalRenderingBeginInfoEXT begin_info;
+	VkDeviceSize offset;
+	VkCommandBuffer cmd;
+
+	if (!token || !vk.conditional_rendering || vk.deferred || !vk.occ_query_valid ||
+		vk.occ_query_open || vk.conditional_open || (token - 1u) != vk.occ_query_index ||
+		!vk.occ_query_buffer)
+		return 0;
+	/* Reject if the slot owning occ_query_buffer could have been recycled. */
+	if (vk.serial < vk.occ_query_serial || (vk.serial - vk.occ_query_serial) >= (uint64_t)SLOTS)
+	{
+		vk.occ_query_valid = 0;
+		vk.occ_query_copied = 0;
+		return 0;
+	}
+	/* Close any open pass (resolving the query into occ_query_buffer via
+	pass_end_body if not copied yet) and acquire vk.slot->main outside passes. */
+	cmd = main_commands();
+	if (!cmd || !vk.slot || cmd != vk.slot->main)
+	{
+		vk.occ_query_valid = 0;
+		vk.occ_query_copied = 0;
+		return 0;
+	}
+	if (!vk.occ_query_copied)
+	{
+		if (vk.occ_query_serial != vk.serial || !vk.occ_query_pool)
+		{
+			vk.occ_query_valid = 0;
+			return 0;
+		}
+		vkCmdCopyQueryPoolResults(cmd, vk.occ_query_pool, vk.occ_query_index, 1u,
+			vk.occ_query_buffer, (VkDeviceSize)vk.occ_query_index * 4u, 4u,
+			VK_QUERY_RESULT_WAIT_BIT);
+		vk.occ_query_copied = 1;
+	}
+	if (vk.occ_query_serial != vk.serial)
+	{
+		struct slot *src_slot = &vk.slots[vk.occ_query_serial % SLOTS];
+
+		if (vk.serial > src_slot->occ_read_serial)
+			src_slot->occ_read_serial = vk.serial;
+	}
+	offset = (VkDeviceSize)vk.occ_query_index * 4u;
+	memset(&buf_barrier, 0, sizeof(buf_barrier));
+	buf_barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+	buf_barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	buf_barrier.dstAccessMask = VK_ACCESS_CONDITIONAL_RENDERING_READ_BIT_EXT;
+	buf_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	buf_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	buf_barrier.buffer = vk.occ_query_buffer;
+	buf_barrier.offset = offset;
+	buf_barrier.size = 4u;
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+		VK_PIPELINE_STAGE_CONDITIONAL_RENDERING_BIT_EXT, 0,
+		0, NULL, 1, &buf_barrier, 0, NULL);
+	memset(&begin_info, 0, sizeof(begin_info));
+	begin_info.sType = VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT;
+	begin_info.buffer = vk.occ_query_buffer;
+	begin_info.offset = offset;
+	begin_info.flags = 0;
+	vkCmdBeginConditionalRenderingEXT(cmd, &begin_info);
+	vk.conditional_open = 1;
+	vk.conditional_serial = vk.serial;
+	vk.occ_query_valid = 0;
+	vk.occ_query_copied = 0;
+	return 1;
+#else
+	(void)token;
+	return 0;
+#endif
+}
+
+void xgpu_vulkan_conditional_end(void)
+{
+#ifdef VK_EXT_conditional_rendering
+	if (!vk.conditional_open)
+		return;
+	if (vk.pass_active)
+		pass_end();
+	if (vk.recording && vk.conditional_serial == vk.serial && vk.slot && vk.slot->main)
+		vkCmdEndConditionalRenderingEXT(vk.slot->main);
+	vk.conditional_open = 0;
+#endif
 }
 
 void xgpu_vulkan_set_target_views(struct xgpu_vulkan_image *color, struct xgpu_vulkan_image *depth,

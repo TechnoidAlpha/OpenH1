@@ -1601,6 +1601,14 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	int external_memory_host = !(no_zero_copy_ring && *no_zero_copy_ring && strcmp(no_zero_copy_ring, "0")) &&
 		device_has_extension(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
 #endif
+#ifdef VK_EXT_conditional_rendering
+	const char *no_cond_env = getenv("HALO_VULKAN_NO_CONDITIONAL_RENDERING");
+	const char *cond_env = getenv("HALO_VULKAN_CONDITIONAL_RENDERING");
+	int conditional_rendering = !(no_cond_env && *no_cond_env && strcmp(no_cond_env, "0") != 0) &&
+		!(cond_env && *cond_env && strcmp(cond_env, "0") == 0) &&
+		device_has_extension(VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME);
+	VkPhysicalDeviceConditionalRenderingFeaturesEXT available_cond, cond_features;
+#endif
 #if defined(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) && defined(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME)
 	const char *gpl_env = getenv("HALO_VULKAN_GPL");
 	int gpl_wanted = (!gpl_env || !*gpl_env || strcmp(gpl_env, "0") != 0) &&
@@ -1855,6 +1863,15 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	{
 		*chain = &available_perf_query;
 		chain = &available_perf_query.pNext;
+	}
+#endif
+#ifdef VK_EXT_conditional_rendering
+	memset(&available_cond, 0, sizeof(available_cond));
+	available_cond.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT;
+	if (conditional_rendering)
+	{
+		*chain = &available_cond;
+		chain = &available_cond.pNext;
 	}
 #endif
 	vkGetPhysicalDeviceFeatures2(vk.physical, &available);
@@ -2310,6 +2327,19 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	else
 		external_memory_host = 0;
 #endif
+	vk.conditional_rendering = 0;
+#ifdef VK_EXT_conditional_rendering
+	if (conditional_rendering && available_cond.conditionalRendering && extension_count < 64)
+	{
+		memset(&cond_features, 0, sizeof(cond_features));
+		cond_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT;
+		cond_features.conditionalRendering = VK_TRUE;
+		*chain = &cond_features;
+		chain = &cond_features.pNext;
+		extensions[extension_count++] = VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME;
+		vk.conditional_rendering = 1;
+	}
+#endif
 	vk.has_gpl = 0;
 	vk.gpl_independent_interp = 0;
 #if defined(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) && defined(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME)
@@ -2423,11 +2453,24 @@ static int device_make(const struct xgpu_vulkan_options *options)
 		}
 	}
 #endif
+#ifdef VK_EXT_conditional_rendering
+	vkCmdBeginConditionalRenderingEXT = NULL;
+	vkCmdEndConditionalRenderingEXT = NULL;
+	if (vk.conditional_rendering)
+	{
+		LOAD(vkCmdBeginConditionalRenderingEXT)
+		LOAD(vkCmdEndConditionalRenderingEXT)
+		if (!vkCmdBeginConditionalRenderingEXT || !vkCmdEndConditionalRenderingEXT || !vkCmdCopyQueryPoolResults)
+			vk.conditional_rendering = 0;
+	}
+#endif
 #undef LOAD
 	pipeline_stats_load();
 	pq_load();
 	if (vk.has_gpl)
 		host_logf(HOST_LOG_INFO, "vulkan: graphics pipeline library (VK_EXT_graphics_pipeline_library) active (fast-linking)");
+	if (vk.conditional_rendering)
+		host_logf(HOST_LOG_INFO, "vulkan: hardware occlusion predication (VK_EXT_conditional_rendering) active");
 	vk.push_textures = push_descriptors && vkCmdPushDescriptorSetKHR != NULL;
 	vk.prefer_wave32 = 0;
 	if (vk.properties.vendorID == 0x1002u && vk.properties.apiVersion >= VK_API_VERSION_1_3 &&
@@ -3555,6 +3598,74 @@ static void discards_choose(void)
 		lazily ? "no (HALO_VULKAN_TRANSIENT=0)" : "no (no lazily allocated memory)");
 }
 
+static void occ_predicates_destroy(void)
+{
+	int index;
+
+	if (!vk.device)
+		return;
+	for (index = 0; index < SLOTS; index++)
+	{
+		struct slot *slot = &vk.slots[index];
+
+		if (slot->occ_pool && vkDestroyQueryPool)
+		{
+			vkDestroyQueryPool(vk.device, slot->occ_pool, NULL);
+			slot->occ_pool = VK_NULL_HANDLE;
+		}
+		if (slot->occ_buffer && vkDestroyBuffer)
+		{
+			vkDestroyBuffer(vk.device, slot->occ_buffer, NULL);
+			slot->occ_buffer = VK_NULL_HANDLE;
+		}
+		if (slot->occ_memory.memory)
+			memory_release(&slot->occ_memory);
+		slot->occ_used = 0;
+		slot->occ_reset_serial = 0;
+		slot->occ_read_serial = 0;
+	}
+	vk.occ_query_open = 0;
+	vk.occ_query_valid = 0;
+	vk.occ_query_copied = 0;
+	vk.occ_query_pool = VK_NULL_HANDLE;
+	vk.occ_query_buffer = VK_NULL_HANDLE;
+	vk.conditional_open = 0;
+	vk.conditional_rendering = 0;
+}
+
+static void occ_predicates_create(void)
+{
+#ifdef VK_EXT_conditional_rendering
+	VkQueryPoolCreateInfo queries;
+	int index;
+
+	if (!vk.conditional_rendering)
+		return;
+	memset(&queries, 0, sizeof(queries));
+	queries.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+	queries.queryType = VK_QUERY_TYPE_OCCLUSION;
+	queries.queryCount = OCC_PREDICATE_SLOTS;
+	for (index = 0; index < SLOTS; index++)
+	{
+		struct slot *slot = &vk.slots[index];
+
+		if (vkCreateQueryPool(vk.device, &queries, NULL, &slot->occ_pool) != VK_SUCCESS ||
+			!buffer_make((VkDeviceSize)OCC_PREDICATE_SLOTS * sizeof(uint32_t),
+				VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+				BUFFER_DEVICE, &slot->occ_buffer, &slot->occ_memory, NULL, NULL))
+		{
+			host_logf(HOST_LOG_WARN, "vulkan: hardware occlusion predication pool/buffer creation failed; disabling");
+			occ_predicates_destroy();
+			return;
+		}
+		vkResetQueryPool(vk.device, slot->occ_pool, 0, OCC_PREDICATE_SLOTS);
+		slot->occ_used = 0;
+		slot->occ_reset_serial = 0;
+		slot->occ_read_serial = 0;
+	}
+#endif
+}
+
 int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 {
 	VkSemaphoreTypeCreateInfo type;
@@ -3710,6 +3821,7 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 		if (vk.surface_create)
 			vkCreateSemaphore(vk.device, &semaphore, NULL, &vk.acquired[index]);
 	}
+	occ_predicates_create();
 	/* (past its end, the constants' range's tail: a range of 192 registers
 	at the ring's end is read through the descriptor's 384: draw_set_make) */
 	if (!vk.ring_size)
@@ -3890,6 +4002,7 @@ void xgpu_vulkan_shutdown(void)
 	}
 	pq_destroy();
 	gpl_destroy();
+	occ_predicates_destroy();
 	if (vk.pipeline_cache && vkDestroyPipelineCache)
 	{
 		vkDestroyPipelineCache(vk.device, vk.pipeline_cache, NULL);
@@ -3937,6 +4050,7 @@ void xgpu_vulkan_initialize_undo(void)
 		pipeline_compiler_stop();
 		pq_destroy();
 		gpl_destroy();
+		occ_predicates_destroy();
 		if (vk.pipeline_cache && vkDestroyPipelineCache)
 		{
 			vkDestroyPipelineCache(vk.device, vk.pipeline_cache, NULL);
