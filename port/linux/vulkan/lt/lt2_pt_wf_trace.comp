@@ -486,6 +486,7 @@ void main()
                                     (wide_blur || ((ev_bits & EVAL_REFLECTION) == 0u &&
                                         !(uintBitsToFloat(table.words[ev_at + 24u]) > 0.0))))
                                 : (ev_class == EVAL_CLASS_MODEL &&
+                                    table.words[HIT_MATERIALS + (mat_id << 4u) + 15u] == 0u &&
                                     !(uintBitsToFloat(table.words[ev_at + 31u]) > 0.0) &&
                                     (wide_blur || (!(uintBitsToFloat(table.words[ev_at + 24u]) > 0.0) &&
                                         !(uintBitsToFloat(table.words[ev_at + 25u]) > 0.0))));

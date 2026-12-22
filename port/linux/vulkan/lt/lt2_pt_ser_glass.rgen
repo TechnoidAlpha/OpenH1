@@ -56,6 +56,15 @@
 #ifndef EVAL_DYNAMIC_MIRROR
 #define EVAL_DYNAMIC_MIRROR (1u << 21)
 #endif
+#ifndef PBR_MAT_HAS_ILLUM_MAP
+#define PBR_MAT_HAS_ILLUM_MAP (1u << 15u)
+#endif
+#ifndef PBR_MAT_HAS_RADIOSITY_EMIT
+#define PBR_MAT_HAS_RADIOSITY_EMIT (1u << 27u)
+#endif
+#ifndef PBR_MAT_CAN_SHARC_CACHE
+#define PBR_MAT_CAN_SHARC_CACHE (1u << 28u)
+#endif
 
 vec4 eval_color(uint word)
 {
@@ -1012,17 +1021,26 @@ void main()
             mat_id = (mat_word >> ((prim & 1u) << 4u)) & 0xFFFFu;
             uint ev_at = HIT_EVALS + mat_id * 32u;
             uint ev_bits = table.words[ev_at + 1u];
-            has_emission = ((ev_bits & EVAL_SELF_ILLUMINATION) != 0u) ||
-                (uintBitsToFloat(table.words[ev_at + 31u]) > 0.0);
-            is_reflective = ((ev_bits & (EVAL_DYNAMIC_MIRROR | EVAL_REFLECTION)) != 0u) ||
+            uint ev_class = ev_bits & 15u;
+            uint pbr_flags = (mat_id < LT2_MATERIALS_MOST)
+                ? lt2_buffers[LT2_BUFFER_PBR_MATERIALS].words[(mat_id << 5u) + 1u] : 0u;
+            bool mat_can_sharc = (mat_id < LT2_MATERIALS_MOST) &&
+                ((pbr_flags & PBR_MAT_CAN_SHARC_CACHE) != 0u);
+            has_emission = (ev_class == EVAL_CLASS_ENVIRONMENT && (ev_bits & EVAL_SELF_ILLUMINATION) != 0u) ||
+                (uintBitsToFloat(table.words[ev_at + 31u]) > 0.0) ||
+                ((pbr_flags & (PBR_MAT_HAS_RADIOSITY_EMIT | PBR_MAT_HAS_ILLUM_MAP)) != 0u) ||
+                (ev_class == EVAL_CLASS_MODEL && !mat_can_sharc);
+            is_reflective = (ev_class == EVAL_CLASS_ENVIRONMENT &&
+                (ev_bits & (EVAL_DYNAMIC_MIRROR | EVAL_REFLECTION)) != 0u) ||
                 (uintBitsToFloat(table.words[ev_at + 24u]) > 0.0);
-            bool is_dynamic_mirror = (ev_bits & EVAL_DYNAMIC_MIRROR) != 0u;
+            bool is_dynamic_mirror = (ev_class == EVAL_CLASS_ENVIRONMENT) &&
+                ((ev_bits & EVAL_DYNAMIC_MIRROR) != 0u);
 
             // Resolve non-emissive static BSP & still-scenery hits via deterministic confidence-
             // weighted bilinear SHaRC (including metallic Forerunner hallway walls with
             // EVAL_REFLECTION) so undenoised post-RR glass never enters .rchit's 1-SPP ReGIR/MC.
-            bool try_sharc = (is_bsp || is_still_scenery) && !has_emission && !is_dynamic_mirror &&
-                ((own.seed.w & WF_FLAG_SHARC) != 0u);
+            bool try_sharc = (is_bsp || is_still_scenery) && mat_can_sharc && !has_emission &&
+                !is_dynamic_mirror && ((own.seed.w & WF_FLAG_SHARC) != 0u);
             if (is_bsp || try_sharc)
             {
                 // 1-word precomputed oct16 face normal (Wave 63D layout, matching lt2_pt_ser_bounce.rgen):

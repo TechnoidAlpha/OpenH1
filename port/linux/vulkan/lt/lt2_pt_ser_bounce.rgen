@@ -1281,7 +1281,6 @@ void main()
                                             (allow_refl_hit || ((ev_bits & EVAL_REFLECTION) == 0u &&
                                                 !(uintBitsToFloat(table.words[ev_at + 24u]) > 0.0))))
                                         : (ev_class == EVAL_CLASS_MODEL &&
-                                            (ev_bits & EVAL_SELF_ILLUMINATION) == 0u &&
                                             !(uintBitsToFloat(table.words[ev_at + 31u]) > 0.0) &&
                                             (allow_refl_hit || (!(uintBitsToFloat(table.words[ev_at + 24u]) > 0.0) &&
                                                 !(uintBitsToFloat(table.words[ev_at + 25u]) > 0.0)))));
@@ -1607,10 +1606,12 @@ void main()
                                         uint m2 = (m2w >> ((prim2 & 1u) << 4u)) & 0xFFFFu;
                                         uint ev2 = HIT_EVALS + m2 * 32u;
                                         uint eb2 = table.words[ev2 + 1u];
+                                        uint eb2_class = eb2 & 15u;
                                         uint m2_flags = m2 < LT2_MATERIALS_MOST ? LT2_PBR_WORD(m2, 1u) : 0u;
                                         bool mat2_can_sharc = (m2 >= LT2_MATERIALS_MOST) ||
                                             ((m2_flags & (1u << 28u)) != 0u);
-                                        bool em2 = !mat2_can_sharc || ((eb2 & EVAL_SELF_ILLUMINATION) != 0u) ||
+                                        bool em2 = !mat2_can_sharc ||
+                                            (eb2_class == EVAL_CLASS_ENVIRONMENT && (eb2 & EVAL_SELF_ILLUMINATION) != 0u) ||
                                             (uintBitsToFloat(table.words[ev2 + 31u]) > 0.0);
                                         float hit2_rough = m2 < LT2_MATERIALS_MOST
                                             ? ((m2_flags & LT2_PBR_FLAG_HAS_CURATED_ROUGH) != 0u
@@ -1619,8 +1620,8 @@ void main()
                                             : 0.0;
                                         bool allow_refl2 = ggx_diam2 >= 1.5 * cell2 ||
                                             (m2 < LT2_MATERIALS_MOST && hit2_rough >= 0.30);
-                                        bool refl2 = ((eb2 & EVAL_DYNAMIC_MIRROR) != 0u) ||
-                                            (!allow_refl2 && (((eb2 & EVAL_REFLECTION) != 0u) ||
+                                        bool refl2 = (eb2_class == EVAL_CLASS_ENVIRONMENT && (eb2 & EVAL_DYNAMIC_MIRROR) != 0u) ||
+                                            (!allow_refl2 && ((eb2_class == EVAL_CLASS_ENVIRONMENT && (eb2 & EVAL_REFLECTION) != 0u) ||
                                                 (uintBitsToFloat(table.words[ev2 + 24u]) > 0.0)));
                                         b2_sharc_ok = !em2 && !refl2;
                                     }
