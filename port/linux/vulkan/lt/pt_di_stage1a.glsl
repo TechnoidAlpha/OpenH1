@@ -337,15 +337,13 @@ bool di_bvh_imp_below(uint root_idx, vec3 p, vec3 face, float thresh)
 
 // Fast initial static-lamp draw with hoisted hot_ok, exact convex-hull receiver-horizon culling
 // BEFORE Arvo solid-angle sampling, zero-radiance early skip, direct u_density (= drawn)
-// algebra, and exported (l_dir, nl, lit, y_unoff, norm_pk, col_pk, area_plain) so the caller's
-// 4-8x candidate loop avoids duplicate inversesqrt/dot/smoothstep and Temporal MIS evaluates
-// p1_of_0 on plain hot triangles with ZERO SSBO fetches.
+// algebra, and exported (l_dir, nl, lit) so the caller's 4-8x candidate loop avoids duplicate
+// inversesqrt/dot/smoothstep with zero dead normal-encoding or unused out-parameter traffic.
 bool di_stage1a_lamp_draw(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi,
     bool fast_arvo, bool hot_ok, bool is_matte,
-    out vec3 y, out vec3 y_unoff, out vec3 l_dir, out float nl_out, out float lit_out,
+    out vec3 y, out vec3 l_dir, out float nl_out, out float lit_out,
     out float u_density, out float bound, out bool is_still,
-    out vec3 e_out, out float e_lum_out,
-    out uint norm_pk_out, out uint col_pk_out, out float area_plain_out)
+    out vec3 e_out, out float e_lum_out)
 {
     uint hat = LT2_HOT_LAMP_HEADER_WORDS + (k << 3u);
     vec3 p0;
@@ -367,7 +365,6 @@ bool di_stage1a_lamp_draw(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi,
     bool is_quad = (kind & LT2_BAKE_LAMP_QUAD) != 0u;
     float lift = float(kind_word >> LT2_BAKE_LAMP_KIND_BITS) * LT2_BAKE_LAMP_LIFT_UNIT;
     y = p0;
-    y_unoff = p0;
     l_dir = vec3(0.0);
     nl_out = 0.0;
     lit_out = 0.0;
@@ -376,9 +373,6 @@ bool di_stage1a_lamp_draw(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi,
     is_still = (base_kind == LT2_BAKE_LAMP_STILL);
     e_out = vec3(0.0);
     e_lum_out = 0.0;
-    norm_pk_out = 0u;
-    col_pk_out = 0u;
-    area_plain_out = 0.0;
 
     if (base_kind == LT2_BAKE_LAMP_TRIANGLE || base_kind == LT2_BAKE_LAMP_FIXTURE)
     {
@@ -455,6 +449,7 @@ bool di_stage1a_lamp_draw(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi,
             : max(6.0 * max(area, 1.0e-6), 2.0 * extent2);
         float drawn = 1.0;
         float b1_tri = 0.0, b2_tri = 0.0;
+        vec3 y_unoff;
         if (is_quad)
         {
             if (d2_mid < arvo_thresh)
@@ -509,12 +504,6 @@ bool di_stage1a_lamp_draw(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi,
         float inv_pi_d2 = 1.0 / (LT2_BAKE_PI * d2_eff);
         bound = col_lum * fixture_fade * min(1.0, area * inv_pi_d2);
         float geom = fixture_fade * emitting * lit * area_scale * inv_pi_d2;
-        if (base_kind == LT2_BAKE_LAMP_TRIANGLE && use_hot_tri && !is_anim)
-        {
-            norm_pk_out = packSnorm2x16(wf_oct_encode(normal));
-            col_pk_out = col_pk;
-            area_plain_out = area;
-        }
         if (is_matte)
             e_lum_out = col_lum * geom;
         else
@@ -534,7 +523,6 @@ bool di_stage1a_lamp_draw(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi,
     Lt2Light light = lt2_light_record(row);
     Lt2LightMore more = lt2_light_more(row);
     y = lt2_light_point(light, more, light.position.xyz, p, xi);
-    y_unoff = y;
     vec3 to = y - p;
     float d2 = dot(to, to);
     if (!(d2 > 1.0e-8) || dot(flat_n, to) <= 0.0)
@@ -1080,13 +1068,11 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
                 if (k >= count || !(chance > 0.0))
                     continue;
                 vec2 u_uv = floor(wf_random_pair(h) * 255.0 + 0.5) * (1.0 / 255.0);
-                vec3 y, y_unoff, l_dir, e_vec;
-                float nl_c, lit_c, u_density, bound, e_lum, area_plain;
-                uint norm_pk_c, col_pk_c;
+                vec3 y, l_dir, e_vec;
+                float nl_c, lit_c, u_density, bound, e_lum;
                 bool is_still;
                 if (!di_stage1a_lamp_draw(k, v.p, v.n, v.face, u_uv, fast_arvo, hot_ok, is_matte,
-                        y, y_unoff, l_dir, nl_c, lit_c, u_density, bound, is_still, e_vec, e_lum,
-                        norm_pk_c, col_pk_c, area_plain))
+                        y, l_dir, nl_c, lit_c, u_density, bound, is_still, e_vec, e_lum))
                     continue;
                 float target = di_brdf_target_static(v, brdf_ctx, e_vec, e_lum, l_dir, nl_c, lit_c, is_still);
                 if (!(target > 0.0) || isnan(target) || isinf(target))
