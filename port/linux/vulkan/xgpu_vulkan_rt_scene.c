@@ -1013,7 +1013,16 @@ void xgpu_vulkan_rt_instances(const struct xgpu_world_ao_instance *instances, ui
 		if (!rt.skinned[index]->named)
 			rt_skinned_release(index);
 		else
+		{
+			/* Ensure a stationary object uncloaking (camo_only 1 -> 0) builds its opaque BLAS immediately. */
+			if (!rt.skinned[index]->camo_only && !rt.skinned[index]->built && rt.skinned[index]->frame_count > 0u)
+			{
+				rt.skinned[index]->due = 1;
+				rt.skin_due = 1;
+				rt.skin_built_serial = 0;
+			}
 			index++;
+		}
 	}
 }
 

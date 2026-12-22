@@ -2138,10 +2138,21 @@ int xgpu_vulkan_rt_build(void)
 	rt_meshes_build(commands);
 	rt_compaction_ask(commands);
 	xgpu_vulkan_work_timed(commands, NULL, 1);
-	xgpu_vulkan_work_timed(commands, "AS skinning", 0);
-	rt_skin(commands);
-	rt.skin_built_serial = serial;
-	xgpu_vulkan_work_timed(commands, NULL, 1);
+	if ((rt.skin_due && rt.skin_built_serial != serial) ||
+		(rt.outs_sync_serial != 0 && rt.outs_sync_serial < serial))
+	{
+		/* Ensure parity advanced if rt_omm_make() just queued a skinned OMM rebuild. */
+		if (rt.outs[0].buffer && rt.outs[1].buffer && rt.outs_parity_serial != serial)
+		{
+			rt.outs_parity ^= 1u;
+			rt.outs_parity_serial = serial;
+			rt.hit_version++;
+		}
+		xgpu_vulkan_work_timed(commands, "AS skinning", 0);
+		rt_skin(commands);
+		rt.skin_built_serial = serial;
+		xgpu_vulkan_work_timed(commands, NULL, 1);
+	}
 	rt.given_new = 0;
 	rt.current = -1;
 	rt.root_latch_frame = UINT64_MAX;
@@ -2399,6 +2410,8 @@ int xgpu_vulkan_rt_create(const struct xgpu_vulkan_rt_device *device)
 		rt.timestamp && rt.query_results)
 	{
 		VkQueryPoolCreateInfo create;
+		const char *skin_stats = getenv("HALO_RT_SKIN_STATS");
+		int want_skin_times = (skin_stats && atoi(skin_stats) != 0);
 
 		memset(&create, 0, sizeof(create));
 		create.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
@@ -2406,7 +2419,7 @@ int xgpu_vulkan_rt_create(const struct xgpu_vulkan_rt_device *device)
 		create.queryCount = 2;
 		if (rt.create_queries(rt.device, &create, NULL, &rt.times) != VK_SUCCESS)
 			rt.times = VK_NULL_HANDLE;
-		if (rt.create_queries(rt.device, &create, NULL, &rt.skin_times) != VK_SUCCESS)
+		if (want_skin_times && rt.create_queries(rt.device, &create, NULL, &rt.skin_times) != VK_SUCCESS)
 			rt.skin_times = VK_NULL_HANDLE;
 	}
 	/* (what a hit reads: without its sets, no ray queries, as the shaders
@@ -2476,6 +2489,11 @@ void xgpu_vulkan_rt_destroy(void)
 			rt.destroy(rt.device, object->structure, NULL);
 		rt_buffer_free(&object->own);
 		free(object);
+	}
+	{
+		extern void rt_skin_cache_clear(void);
+
+		rt_skin_cache_clear();
 	}
 	memset(rt.skinned_hash, 0, sizeof(rt.skinned_hash));
 	for (which = 0; which < (int)RT_SKIN_FRAMES; which++)
