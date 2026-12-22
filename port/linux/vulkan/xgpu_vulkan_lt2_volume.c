@@ -721,10 +721,15 @@ static int volume_pixels(struct xgpu_vulkan_lt2_frame *frame, struct volume_own 
 					 *   - <= 540p:      vol_scale=1
 					 *   - 720p..1080p:  vol_scale=2 (640x360..960x540)
 					 *   - 1440p native: vol_scale=3 (854x480, 2.25x fewer threads than 1280x720)
-					 *   - 4K native:    vol_scale=4 (960x540) */
+					 *   - 4K native:    vol_scale=4 (960x540)
+					 * On iGPUs (!pt_recommended), use vol_scale=3 at 720p+ internal res (still
+					 * 2.7-5.3x denser per axis than the 160x90 froxel grid so bilateral upsampling
+					 * stays crisp while cutting ray count 2.25x); desktop dGPUs stay unchanged. */
 					vol_scale = (px_area >= 3840u * 2160u) ? 4 :
 						(px_area >= 2560u * 1440u) ? 3 :
 						(px_area >= 960u * 540u) ? 2 : 1;
+					if (!vcaps.pt_recommended && vol_scale < 3 && px_area >= 1280u * 720u)
+						vol_scale = 3;
 				}
 				else
 				{

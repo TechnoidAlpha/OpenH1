@@ -161,13 +161,6 @@ vec3 volume_beam_through(vec3 origin, vec3 d, float t_max, uvec3 skip, uint emit
     return vec3(0.0);
 }
 
-// the fog's coverage (atmospheric, planar) along the ray at slice s's middle (using precomputed log2_step)
-vec2 volume_sun_coverage_fast(Fog fog, vec3 eye, vec3 ray, int s, float near, float log2_step)
-{
-    float z = near * exp2((float(s) + 0.5) * log2_step);
-    return fog_coverage(fog, eye, eye + ray * z, z);
-}
-
 // Deterministic static spatial Interleaved Gradient Noise locked to texel coordinates (no frame_idx):
 // VOLUME_SUN has no temporal filter, so static IGN eliminates frame-to-frame shimmer on camera pan.
 float volume_hash(ivec2 texel)
@@ -226,15 +219,11 @@ vec3 volume_sun(ivec2 pixel, ivec2 texel, float seen, bool surface_present)
         if (max_cov < 0.002)
             return vec3(0.0);
     }
-    // VOLUME_EDGES[col] already records disagreement across the 2x2 square col + {0,1}x{0,1}.
-    // Checking the 5-tap cross (base and its 4 edge-adjacent 2x2 squares) catches any shadow edge
-    // crossing any boundary of the pixel's 2x2 bilinear cell without 4 diagonal false-positive columns.
+    // VOLUME_EDGES[base.xy] already records disagreement across the exact 2x2 bilinear cell
+    // {base, base+(1,0), base+(0,1), base+(1,1)} blended by volume_sun_cells() plus Z transitions;
+    // avoid cardinal dilation into smooth cells where all 4 bilinear corners already agree.
     ivec2 edge_hi = ivec2(LT2_VOLUME_W - 1, LT2_VOLUME_H - 1);
-    uvec2 edges = lt2_fetch_uint(VOLUME_EDGES, clamp(base.xy, ivec2(0), edge_hi)).xy
-        | lt2_fetch_uint(VOLUME_EDGES, clamp(base.xy + ivec2(-1, 0), ivec2(0), edge_hi)).xy
-        | lt2_fetch_uint(VOLUME_EDGES, clamp(base.xy + ivec2(1, 0), ivec2(0), edge_hi)).xy
-        | lt2_fetch_uint(VOLUME_EDGES, clamp(base.xy + ivec2(0, -1), ivec2(0), edge_hi)).xy
-        | lt2_fetch_uint(VOLUME_EDGES, clamp(base.xy + ivec2(0, 1), ivec2(0), edge_hi)).xy;
+    uvec2 edges = lt2_fetch_uint(VOLUME_EDGES, clamp(base.xy, ivec2(0), edge_hi)).xy;
     if (last < 32)
         edges = uvec2(edges.x & (last == 31 ? 0xffffffffu : (2u << uint(last)) - 1u), 0u);
     else if (last < 63)
@@ -303,21 +292,25 @@ vec3 volume_sun(ivec2 pixel, ivec2 texel, float seen, bool surface_present)
     float stamp = float(own.sun.x);
     vec3 difference_before = vec3(0.0), sum = vec3(0.0), at_base = vec3(0.0), at_last = vec3(0.0);
     vec3 open_strat = vec3(0.0), open_strat_base = vec3(0.0), open_strat_last = vec3(0.0);
+    // Incremental logarithmic slice depth (matching lt2_volume_grid.comp) avoids 3x exp2() per slice.
+    float z_step = exp2(log2_step);
+    float inv_z_step = exp2(-log2_step);
+    float z_cur = near * exp2((float(prefix_start) + 0.5) * log2_step);
     // Prefix open-air denominator [prefix_start .. first - 1] (pure scalar ALU, zero ray queries)
     // so open_strat matches lt2_volume_grid.comp's open_scattered bit-for-bit at base.z and last.
     vec2 before = vec2(0.0);
     for (int ps = prefix_start; ps < first; ps++)
     {
-        float z_prev = ps > 0 ? near * exp2((float(ps) - 0.5) * log2_step) : 0.0;
-        float z_cur = near * exp2((float(ps) + 0.5) * log2_step);
+        float z_prev = ps > 0 ? z_cur * inv_z_step : 0.0;
         vec2 cov_s = fog_coverage(fog, eye, eye + ray * z_cur, z_cur);
         Lt2VolumeStep ws = lt2_volume_step_weights(before, cov_s, eye.z, ray.z, z_prev, z_cur, strat);
         open_strat += lt2_volume_step_open(atmospheric, planar, ws);
         before = cov_s;
         if (ps == base.z)
             open_strat_base = open_strat;
+        z_cur *= z_step;
     }
-    vec2 after = volume_sun_coverage_fast(fog, eye, ray, first, near, log2_step);
+    vec2 after = fog_coverage(fog, eye, eye + ray * z_cur, z_cur);
     // (the visibility at the slice's start, kept from the slice before's end where it was traced)
     vec3 start = vec3(0.0);
     int start_at = -1;
@@ -335,17 +328,21 @@ vec3 volume_sun(ivec2 pixel, ivec2 texel, float seen, bool surface_present)
     {
         if (s < first || s > stop)
             continue;
-        vec2 next = s < stop ? volume_sun_coverage_fast(fog, eye, ray, s + 1, near, log2_step) : after;
-        float z_prev = s > 0 ? near * exp2((float(s) - 0.5) * log2_step) : 0.0;
-        float z_cur = near * exp2((float(s) + 0.5) * log2_step);
+        float z_prev = s > 0 ? z_cur * inv_z_step : 0.0;
+        float z_next = z_cur * z_step;
+        vec2 next = s < stop ? fog_coverage(fog, eye, eye + ray * z_next, z_next) : after;
         Lt2VolumeStep ws = lt2_volume_step_weights(before, after, eye.z, ray.z, z_prev, z_cur, strat);
         vec2 next_change = vec2(max(next.x - after.x, 0.0) * (1.0 - after.y),
             max(next.y - after.y, 0.0) * (1.0 - next.x));
+        // Advance slice coverage & depth before the shadow-ray loop to minimize VGPRs live across rayQueryEXT.
+        before = after;
+        after = next;
+        z_cur = z_next;
         // (a slice's light is taken by the step into it and the one out of it (the last's by the step into it alone):
-        // skip slices whose fog weight < 2e-4 (< 0.05/255 contribution), and use 1 bisection halving on subtle
-        // slices (< 0.004) while keeping full SUN_HALVINGS (2) precision on visible god-rays / fog banks)
+        // skip slices whose fog weight <= 8e-4 (< 0.2/255 contribution), and use 1 bisection halving on faint
+        // slices (< 0.015, < 0.004 luma precision) while keeping full SUN_HALVINGS (2) precision on strong shafts)
         float slice_w = max(ws.da_eff + ws.dp, next_change.x + next_change.y);
-        bool weighed = slice_w > 2.0e-4;
+        bool weighed = slice_w > 8.0e-4;
         vec3 difference = vec3(0.0);
         uint bit = 1u << uint(s & 31);
         if (weighed && (edges[s >> 5] & bit) != 0u)
@@ -356,6 +353,10 @@ vec3 volume_sun(ivec2 pixel, ivec2 texel, float seen, bool surface_present)
             // never alias against fixed world-space z(k * 0.5) slabs into tilted 3D stair-steps.
             // Single-site trace state machine keeps ONE volume_sun_trace() call site in SPIR-V
             // (cutting 5x inlined rayQueryEXT / 10x textureGrad VGPR bloat down to 1 lean site).
+            // Test endpoints (t0, t2) BEFORE midpoint t1 so non-transitioning slices (start == end)
+            // with modest fog weight (slice_w <= 0.04) skip midpoint + bisection completely (1 ray/slice
+            // when start is carried from s - 1), while strong slices (slice_w > 0.04) still probe t1
+            // so thin tree-branch god-rays strictly inside a single slice are preserved.
             float t = float(s), o = fract(offset + 0.618034 * t);
             float j = (offset - 0.5) * 0.5;
             float t0 = max(t + j, 0.0);
@@ -364,7 +365,7 @@ vec3 volume_sun(ivec2 pixel, ivec2 texel, float seen, bool surface_present)
             float low0 = t0, high0 = t1, low1 = t1, high1 = t2;
             vec3 middle = vec3(0.0), end = vec3(0.0);
             int phase = (start_at != s) ? 0 : 1;
-            int halvings = (slice_w >= 0.004) ? SUN_HALVINGS : 1;
+            int halvings = (slice_w >= 0.015) ? SUN_HALVINGS : 1;
             int phase_left_end = 3 + halvings;
             int phase_right_end = phase_left_end + halvings;
             while (phase < phase_right_end)
@@ -373,9 +374,9 @@ vec3 volume_sun(ivec2 pixel, ivec2 texel, float seen, bool surface_present)
                 if (phase == 0)
                     t_eval = t0;
                 else if (phase == 1)
-                    t_eval = t1;
-                else if (phase == 2)
                     t_eval = t2;
+                else if (phase == 2)
+                    t_eval = t1;
                 else if (phase < phase_left_end)
                     t_eval = 0.5 * (low0 + high0);
                 else
@@ -407,12 +408,20 @@ vec3 volume_sun(ivec2 pixel, ivec2 texel, float seen, bool surface_present)
                 }
                 else if (phase == 1)
                 {
-                    middle = vis;
-                    phase = 2;
+                    end = vis;
+                    if (all(equal(start, end)) && slice_w <= 0.04)
+                    {
+                        middle = start;
+                        phase = phase_right_end;
+                    }
+                    else
+                    {
+                        phase = 2;
+                    }
                 }
                 else if (phase == 2)
                 {
-                    end = vis;
+                    middle = vis;
                     if (any(notEqual(start, middle)))
                         phase = 3;
                     else if (any(notEqual(middle, end)))
@@ -455,8 +464,6 @@ vec3 volume_sun(ivec2 pixel, ivec2 texel, float seen, bool surface_present)
             if (any(isnan(difference)) || any(isinf(difference)))
                 difference = vec3(0.0);
         }
-        before = after;
-        after = next;
         vec3 step_open = lt2_volume_step_open(atmospheric, planar, ws);
         open_strat += step_open;
         sum += step_open * (s == 0 ? difference : 0.5 * (difference + difference_before));
@@ -476,8 +483,7 @@ vec3 volume_sun(ivec2 pixel, ivec2 texel, float seen, bool surface_present)
     // so open_strat_base and open_strat_last remain exact when all sun edges lie strictly in front of base.z/last.
     for (int ss = stop + 1; ss <= last; ss++)
     {
-        float z_prev = ss > 0 ? near * exp2((float(ss) - 0.5) * log2_step) : 0.0;
-        float z_cur = near * exp2((float(ss) + 0.5) * log2_step);
+        float z_prev = z_cur * inv_z_step;
         vec2 cov_s = fog_coverage(fog, eye, eye + ray * z_cur, z_cur);
         Lt2VolumeStep ws = lt2_volume_step_weights(before, cov_s, eye.z, ray.z, z_prev, z_cur, strat);
         open_strat += lt2_volume_step_open(atmospheric, planar, ws);
@@ -492,6 +498,7 @@ vec3 volume_sun(ivec2 pixel, ivec2 texel, float seen, bool surface_present)
             at_last = sum;
             open_strat_last = open_strat;
         }
+        z_cur *= z_step;
     }
     // Exact algebraic cancellation with compose:
     //   compose(grid) = O_exact(pixel, z) * mix(S_grid_0 / O_strat_0, S_grid_1 / O_strat_1, f.z)
