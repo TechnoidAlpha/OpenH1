@@ -5,7 +5,7 @@
 // lt2_pt_ser_bounce.rgen (lt2_pt_ser_anyhit.rahit + lt2_pt_ser_{bsp,model}.rchit +
 // lt2_pt_ser_miss.rmiss + SerPayload):
 //   1. Non-water blocks (~60% of frame) clear any dirty layer texels and exit with 0 rays.
-//   2. Far-horizon open-ocean blocks (blk_horizon_ext >= 0.995) write horizon sky radiance
+//   2. Far-horizon open-ocean blocks (blk_horizon_ext >= 0.985) write horizon sky radiance
 //      directly and exit with 0 rays (skipping wake/sim/rain math, TLAS trace, and SER).
 //   3. Traces 1 Hardware RT ray per block via hitObjectTraceRayNV (Geometry 1 alpha-cutout
 //      and transparent glass handled by lt2_pt_ser_anyhit.rahit).
@@ -480,8 +480,17 @@ vec3 water_path_glow(vec3 origin, vec3 d, float t_max, vec2 cone, float nearest_
     return sum;
 }
 
+vec2 water_oct_fold(vec3 v)
+{
+    vec2 p = v.xy / max(abs(v.x) + abs(v.y) + abs(v.z), 1.0e-6);
+    if (v.z < 0.0)
+        p = vec2((1.0 - abs(p.y)) * (p.x >= 0.0 ? 1.0 : -1.0),
+                 (1.0 - abs(p.x)) * (p.y >= 0.0 ? 1.0 : -1.0));
+    return p;
+}
+
 void water_write_block_pixels(ivec2 first, ivec2 last, int side, uint water_mask, uint clear_mask,
-    bool clear_layer, bool have_screen, bool has_sky, bool sky_miss, vec3 eye,
+    uvec4 blk_words[4], bool clear_layer, bool have_screen, bool has_sky, bool sky_miss, vec3 eye,
     float blk_depth_damp, float blk_open_gate, bool blk_wakes, bool blk_sim, bool blk_rain,
     vec3 l, float blk_alpha, float cone_ang, float px_ang, float edge_frac, float edge_far,
     float edge_w_blk, float grazing_fade, float far_blend, float dc_lum, float hit_sky_mix,
@@ -491,9 +500,9 @@ void water_write_block_pixels(ivec2 first, ivec2 last, int side, uint water_mask
     for (int y = first.y; y < last.y; y++)
         for (int x = first.x; x < last.x; x++)
         {
-            uint slot = side == 2 ? uint(((y - first.y) << 1) | (x - first.x)) : 0u;
-            uint bit = side == 2 ? (1u << slot) : 0u;
-            if (side == 2 && plain_hit_block)
+            uint slot = side <= 2 ? uint(((y - first.y) << 1) | (x - first.x)) : 0u;
+            uint bit = side <= 2 ? (1u << slot) : 0u;
+            if (side <= 2 && plain_hit_block)
             {
                 if ((water_mask & bit) != 0u)
                     imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], ivec2(x, y), light);
@@ -501,28 +510,39 @@ void water_write_block_pixels(ivec2 first, ivec2 last, int side, uint water_mask
                     imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), uvec4(0u));
                 continue;
             }
-            if (side == 2 && (water_mask & bit) == 0u)
+            if (side <= 2 && (water_mask & bit) == 0u)
             {
                 if (clear_layer && (clear_mask & bit) != 0u)
                     imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), uvec4(0u));
                 continue;
             }
-            uvec4 words = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), 0);
-            if (words.x == 0u && words.y == 0u && words.z == 0u)
+            vec3 p_wpx;
+            vec3 l_base_px;
+            if (side <= 2)
             {
-                if (clear_layer && words.w != 0u)
-                    imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), uvec4(0u));
-                continue;
+                uvec4 words = blk_words[slot];
+                p_wpx = uintBitsToFloat(words.xyz);
+                l_base_px = lt2_unfold(unpackSnorm2x16(words.w));
             }
-            vec3 p_wpx = uintBitsToFloat(words.xyz);
-            vec3 l_base_px = lt2_unfold(unpackSnorm2x16(words.w));
-            if (blk_wakes)
-                l_base_px = water_wake_perturb_dir(p_wpx, l_base_px, eye, blk_depth_damp);
-            if (blk_sim)
-                l_base_px = water_wave_sim_perturb_dir(p_wpx, l_base_px, eye, blk_depth_damp);
-            if (blk_rain)
-                l_base_px = water_rain_perturb_dir(p_wpx, l_base_px, eye);
-            l_base_px = water_damp_grazing_dir(p_wpx, l_base_px, eye);
+            else
+            {
+                uvec4 words = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), 0);
+                if (words.x == 0u && words.y == 0u && words.z == 0u)
+                {
+                    if (clear_layer && words.w != 0u)
+                        imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), uvec4(0u));
+                    continue;
+                }
+                p_wpx = uintBitsToFloat(words.xyz);
+                l_base_px = lt2_unfold(unpackSnorm2x16(words.w));
+                if (blk_wakes)
+                    l_base_px = water_wake_perturb_dir(p_wpx, l_base_px, eye, blk_depth_damp);
+                if (blk_sim)
+                    l_base_px = water_wave_sim_perturb_dir(p_wpx, l_base_px, eye, blk_depth_damp);
+                if (blk_rain)
+                    l_base_px = water_rain_perturb_dir(p_wpx, l_base_px, eye);
+                l_base_px = water_damp_grazing_dir(p_wpx, l_base_px, eye);
+            }
 
             vec3 to_w = p_wpx - eye;
             float px_dist = length(to_w);
@@ -603,13 +623,14 @@ void main()
     uint water_mask = 0u;
     uint clear_mask = 0u;
     bool dirty_layer = false;
+    uvec4 blk_words[4];
 
     for (int y = first.y; y < last.y; y++)
         for (int x = first.x; x < last.x; x++)
         {
             uvec4 words = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), 0);
-            uint slot = side == 2 ? uint(((y - first.y) << 1) | (x - first.x)) : 0u;
-            uint bit = side == 2 ? (1u << slot) : 0u;
+            uint slot = side <= 2 ? uint(((y - first.y) << 1) | (x - first.x)) : 0u;
+            uint bit = side <= 2 ? (1u << slot) : 0u;
             if (words.x == 0u && words.y == 0u && words.z == 0u)
             {
                 if (words.w != 0u)
@@ -622,6 +643,8 @@ void main()
             dirty_layer = true;
             water_mask |= bit;
             clear_mask |= bit;
+            if (side <= 2)
+                blk_words[slot] = words;
             point += uintBitsToFloat(words.xyz);
             count += 1.0;
         }
@@ -634,9 +657,18 @@ void main()
             for (int y = first.y; y < last.y; y++)
                 for (int x = first.x; x < last.x; x++)
                 {
-                    uvec4 words = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), 0);
-                    if (words.x != 0u || words.y != 0u || words.z != 0u || words.w != 0u)
-                        imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), uvec4(0u));
+                    if (side <= 2)
+                    {
+                        uint slot = uint(((y - first.y) << 1) | (x - first.x));
+                        if ((clear_mask & (1u << slot)) != 0u)
+                            imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), uvec4(0u));
+                    }
+                    else
+                    {
+                        uvec4 words = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), 0);
+                        if (words.x != 0u || words.y != 0u || words.z != 0u || words.w != 0u)
+                            imageStore(lt2_uint_out[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), uvec4(0u));
+                    }
                 }
         }
         return;
@@ -662,9 +694,9 @@ void main()
     float blk_horizon_ext = (has_sky && blk_open_gate > 1.0e-4 && eye.z >= point.z)
         ? water_horizon_ext(dist_eye, ndv_blk, blk_open_gate) : 0.0;
 
-    // Far-horizon open-ocean early-out: >255 wu open ocean (or far grazing ocean) blends
-    // ~100% to water_sky_horizon_rad -> skip wake/sim/rain math, TLAS trace, glow, effects & SER!
-    if (blk_horizon_ext >= 0.995)
+    // Far-horizon open-ocean early-out: >= 0.985 horizon extinction contributes <= 0.000225
+    // (sub-LSB) after (1 - ext)^2 screen attenuation -> skip wake/sim/rain, TLAS trace & SER!
+    if (blk_horizon_ext >= 0.985)
     {
         vec3 view_blk = dist_eye > 1.0e-5 ? (-to_eye_blk / dist_eye) : vec3(0.0, 0.0, -1.0);
         vec3 h_rad = (have_screen && blk_horizon_ext >= 0.999)
@@ -674,10 +706,10 @@ void main()
         for (int y = first.y; y < last.y; y++)
             for (int x = first.x; x < last.x; x++)
             {
-                uint slot = side == 2 ? uint(((y - first.y) << 1) | (x - first.x)) : 0u;
-                uint bit = side == 2 ? (1u << slot) : 0u;
-                if (side == 2)
+                if (side <= 2)
                 {
+                    uint slot = uint(((y - first.y) << 1) | (x - first.x));
+                    uint bit = 1u << slot;
                     if ((water_mask & bit) != 0u)
                         imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], ivec2(x, y), out_v);
                     if (clear_layer && (clear_mask & bit) != 0u)
@@ -705,14 +737,23 @@ void main()
     for (int y = first.y; y < last.y; y++)
         for (int x = first.x; x < last.x; x++)
         {
-            uint slot = side == 2 ? uint(((y - first.y) << 1) | (x - first.x)) : 0u;
-            if (side == 2 && (water_mask & (1u << slot)) == 0u)
-                continue;
-            uvec4 words = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), 0);
-            if (words.x == 0u && words.y == 0u && words.z == 0u)
-                continue;
+            uint slot = side <= 2 ? uint(((y - first.y) << 1) | (x - first.x)) : 0u;
+            uvec4 words;
+            if (side <= 2)
+            {
+                if ((water_mask & (1u << slot)) == 0u)
+                    continue;
+                words = blk_words[slot];
+            }
+            else
+            {
+                words = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], ivec2(x, y), 0);
+                if (words.x == 0u && words.y == 0u && words.z == 0u)
+                    continue;
+            }
             vec3 p_px = uintBitsToFloat(words.xyz);
-            vec3 l_base = lt2_unfold(unpackSnorm2x16(words.w));
+            vec3 l_orig = lt2_unfold(unpackSnorm2x16(words.w));
+            vec3 l_base = l_orig;
             if (blk_wakes)
                 l_base = water_wake_perturb_dir(p_px, l_base, eye, blk_depth_damp);
             if (blk_sim)
@@ -720,6 +761,8 @@ void main()
             if (blk_rain)
                 l_base = water_rain_perturb_dir(p_px, l_base, eye);
             l_base = water_damp_grazing_dir(p_px, l_base, eye);
+            if (side <= 2 && any(notEqual(l_base, l_orig)))
+                blk_words[slot].w = packSnorm2x16(water_oct_fold(l_base));
             along += l_base;
         }
 
@@ -971,7 +1014,8 @@ void main()
     if (geom_hit)
     {
         // Wave 22C: Unified world-space participating media along the water reflection ray
-        // (analytic atmospheric/planar fog + 2-tap shadowed sun shafts + equi-angular local halos).
+        // (analytic atmospheric/planar fog + equi-angular local halos; analytic fog avoids
+        // tracing 2 extra sun-shaft shadow rays per reflected geometry hit).
         // PT_MEDIA_FLAG_NO_PLANAR_ABOVE keeps ocean-surface upward reflections free of underwater murk.
         if (hit_t > 0.25)
         {
@@ -980,7 +1024,7 @@ void main()
             {
                 float media_jit = fract(52.9829189 * fract(dot(vec2(gl_LaunchIDEXT.xy) + 0.5, vec2(0.06711056, 0.00583715))));
                 vec4 media_st = pt_media_eval_segment(md, r_origin, l, hit_t,
-                    PT_MEDIA_FLAG_SUN_2TAP | PT_MEDIA_FLAG_LOCAL_EQUI | PT_MEDIA_FLAG_NO_PLANAR_ABOVE, media_jit);
+                    PT_MEDIA_FLAG_LOCAL_EQUI | PT_MEDIA_FLAG_NO_PLANAR_ABOVE, media_jit);
                 r_behind = r_behind * media_st.a + media_st.rgb;
             }
         }
@@ -1010,7 +1054,7 @@ void main()
         }
     }
 
-    water_write_block_pixels(first, last, side, water_mask, clear_mask,
+    water_write_block_pixels(first, last, side, water_mask, clear_mask, blk_words,
         clear_layer, have_screen, has_sky, sky_miss, eye,
         blk_depth_damp, blk_open_gate, blk_wakes, blk_sim, blk_rain,
         l, blk_alpha, cone_ang, px_ang, edge_frac, edge_far,

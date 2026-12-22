@@ -6,9 +6,12 @@
 //     halo coverage; zero-sky workgroups early-return before history or cloud work.
 //   - Workgroup stream compaction in LDS after 2x2 temporal checkerboard history carry-forward:
 //     compacts active raymarch pixels into contiguous lanes 0..s_march_count-1 so idle Wave32s
-//     exit immediately (2x wave efficiency on RDNA 3.5).
-//   - Hoisted per-frame archetype / wind / zenith sky / dual-lobe Henyey-Greenstein phase
-//     constants, integer-bitmasked 3D atlas addressing, and early-out sun shadow march.
+//     exit immediately (2x wave efficiency on RDNA 3.5); 2x2 carry-forward stays active during
+//     camera rotation (clouds are at 10-38 km with zero parallax; silhouettes/borders rejected
+//     by sentinel and bounds checks).
+//   - Hoisted per-frame archetype / wind / zenith sky / SkyCloudCfg once per workgroup in LDS,
+//     dual-lobe Henyey-Greenstein phase constants, integer-bitmasked 3D atlas addressing, and
+//     macro-reused early-out sun shadow march.
 //   - Writes vec4(0, 0, 0, -1.0) sentinel for opaque-only half-res texels so bilinear
 //     upsampling in lt2_sky_compose.comp never bleeds clouds across geometry silhouettes.
 #version 460
@@ -25,16 +28,6 @@
 #endif
 
 layout(local_size_x = 8, local_size_y = 8) in;
-
-// Cooperative 18x18 full-res sky visibility bitmask (72 B) + compacted raymarch queue (896 B)
-// + shared zenith sky radiance (12 B). Total LDS = 988 B.
-shared uint s_sky_row[18];
-shared uint s_tile_has_sky;
-shared uint s_march_count;
-shared uint s_march_meta[64];
-shared f16vec4 s_march_hist[64];
-shared float16_t s_march_disp[64];
-shared vec3 s_sky_zenith;
 
 struct SkyCloudCfg
 {
@@ -63,9 +56,20 @@ struct SkyCloudCfg
     vec3 ground_bounce_L;
     vec3 aerial_ext;
     float tau_sun_scale;
-    bool has_sun_active;
-    bool extra_erode;
+    uint has_sun_active;
+    uint extra_erode;
 };
+
+// Cooperative 18x18 full-res sky visibility bitmask (72 B) + compacted raymarch queue (896 B)
+// + shared zenith sky radiance (12 B) + hoisted workgroup SkyCloudCfg (~148 B). Total LDS ~1.1 KB.
+shared uint s_sky_row[18];
+shared uint s_tile_has_sky;
+shared uint s_march_count;
+shared uint s_march_meta[64];
+shared f16vec4 s_march_hist[64];
+shared float16_t s_march_disp[64];
+shared vec3 s_sky_zenith;
+shared SkyCloudCfg s_cfg;
 
 // Integer-bitmasked 3D Nubis noise atlas lookup (eliminates float mod() per step).
 vec4 sky_cloud_sample_3d_fast(vec3 uvw)
@@ -156,7 +160,7 @@ float sky_cloud_density_fast(vec3 pos_km, SkyCloudCfg cfg, bool detail,
         float erode_mod = mix(hf, 1.0 - hf, clamp(h_frac * 4.2, 0.0, 1.0));
         erode_mod = pow(clamp(erode_mod, 0.0, 1.0), 0.78);
         float erode_amt = mix(0.62, 0.22, dens) * mix(0.85, 1.20, h_frac);
-        if (cfg.extra_erode)
+        if (cfg.extra_erode != 0u)
             erode_amt *= 1.18;
         dens = sky_cloud_remap(dens - erode_mod * erode_amt, 0.0, 1.0);
         dens = pow(clamp(dens, 0.0, 1.0), 0.76);
@@ -243,7 +247,11 @@ vec4 sky_clouds_march_fast(vec3 view_dir, SkyCloudCfg cfg, vec3 sky_zenith, floa
     if (t_max <= t_enter + 0.05)
         return vec4(0.0, 0.0, 0.0, 1.0);
 
-    vec3 sky_horiz = sky_atmo_sample_view(normalize(vec3(view_dir.x, view_dir.y, 0.07)));
+    // Lazy-loaded on first cloud hit so clear-sky rays skip the horizon LUT fetch.
+    vec3 sky_horiz = vec3(0.0);
+    vec3 amb_lo = vec3(0.0);
+    vec3 amb_hi = vec3(0.0);
+    bool amb_ready = false;
 
     // Hoist all 5 Henyey-Greenstein phase evaluations ONCE per ray (eliminates ~140-180 pow() per ray!).
     float cos_theta = dot(view_dir, cfg.sun_dir);
@@ -255,12 +263,11 @@ vec4 sky_clouds_march_fast(vec3 view_dir, SkyCloudCfg cfg, vec3 sky_zenith, floa
     float ph1 = mix(sky_cloud_hg_fast(cos_theta, 0.36), sky_cloud_hg_fast(cos_theta, -0.10), 0.28);
     float sun_fac_w = clamp(cos_theta * 0.5 + 0.5, 0.0, 1.0) * 0.76;
     vec3 direct_sun_L = cfg.sun_L * (4.0 * SKY_ATMO_PI);
-    vec3 amb_lo = sky_zenith * 0.34 + sky_horiz * 0.16;
-    vec3 amb_hi = sky_zenith * 0.76 + sky_horiz * 0.22;
     bool do_twilight = (cfg.arch == SKY_ATMO_ARCH_TWILIGHT && cfg.night_factor < 0.82);
     float twilight_k = do_twilight
         ? ((1.0 - smoothstep(0.50, 0.82, cfg.night_factor)) * smoothstep(0.55, 0.05, view_dir.z) * 0.45)
         : 0.0;
+    float tau_sun_limit = 5.5 / max(cfg.tau_sun_scale, 1.0e-4);
 
     vec3 L_accum = vec3(0.0);
     float T_accum = 1.0;
@@ -317,8 +324,16 @@ vec4 sky_clouds_march_fast(vec3 view_dir, SkyCloudCfg cfg, vec3 sky_zenith, floa
         }
         zero_streak = 0;
 
+        if (!amb_ready)
+        {
+            sky_horiz = sky_atmo_sample_view(normalize(vec3(view_dir.x, view_dir.y, 0.07)));
+            amb_lo = sky_zenith * 0.34 + sky_horiz * 0.16;
+            amb_hi = sky_zenith * 0.76 + sky_horiz * 0.22;
+            amb_ready = true;
+        }
+
         float tau_sun = 0.0;
-        if (cfg.has_sun_active)
+        if (cfg.has_sun_active != 0u)
         {
             float s_step = 0.14;
             float s_dist = 0.07;
@@ -328,18 +343,22 @@ vec4 sky_clouds_march_fast(vec3 view_dir, SkyCloudCfg cfg, vec3 sky_zenith, floa
                 float sd;
                 vec3 spos = pos + cfg.sun_dir * s_dist;
 #if HALO_REBLUR_FAST
+                // Macro weather wavelength is ~42 km vs max shadow reach ~1.0 km: reuse
+                // local_cov / h_top_end across all 4 shadow steps (-4 textureLod/step).
+                sd = sky_cloud_density_shadow_near(spos, cfg, local_cov, h_top_end, sh_frac);
+#else
                 if (si < 2)
                     sd = sky_cloud_density_shadow_near(spos, cfg, local_cov, h_top_end, sh_frac);
                 else
-#endif
                 {
                     float scov, shtop;
                     sd = sky_cloud_density_fast(spos, cfg, false, sh_frac, scov, shtop);
                 }
+#endif
                 tau_sun += sd * s_step;
                 if ((sh_frac >= 1.0 && cfg.sun_dir.z >= 0.0) || (sh_frac <= 0.0 && cfg.sun_dir.z <= 0.0))
                     break;
-                if (tau_sun * cfg.tau_sun_scale > 5.5)
+                if (tau_sun > tau_sun_limit)
                     break;
                 s_dist += s_step;
                 s_step *= shadow_mul;
@@ -449,12 +468,19 @@ void main()
     if (lane_saw_sky)
         s_tile_has_sky = 1u;
 
-    barrier();
-    if (s_tile_has_sky == 0u)
-        return;
-
     ivec2 hp = ivec2(gl_GlobalInvocationID.xy);
     bool in_bounds = hp.x < own.cloud_size.x && hp.y < own.cloud_size.y;
+
+    barrier();
+    if (s_tile_has_sky == 0u)
+    {
+        // Always write the -1.0 occluded sentinel so stale cloud history from earlier frames
+        // can never leak back via temporal reprojection when camera motion uncovers this tile.
+        if (in_bounds)
+            imageStore(lt2_float_out[LT2_IMAGE_SKY_CLOUDS], hp, vec4(0.0, 0.0, 0.0, -1.0));
+        return;
+    }
+
     uint lx = gl_LocalInvocationID.x;
     uint ly = gl_LocalInvocationID.y;
     uint ybase = ly * 2u;
@@ -473,9 +499,106 @@ void main()
         return;
     }
 
-    // Fetch constant zenith sky once per workgroup (shared by all compacted rays + cirrus).
+    // Hoist per-frame uniform zenith sky + SkyCloudCfg ONCE per workgroup in LDS (lane 0),
+    // synchronized by the existing Phase 1 barrier below (overlaps with Phase 1 history fetches).
     if (lid == 0u)
-        s_sky_zenith = sky_atmo_sample_view(vec3(0.0, 0.0, 1.0));
+    {
+        vec3 zenith = sky_atmo_sample_view(vec3(0.0, 0.0, 1.0));
+        s_sky_zenith = zenith;
+
+        SkyCloudCfg wcfg;
+        wcfg.arch = sky_atmo_archetype(atmo);
+        wcfg.wind_off = vec2(0.84, 0.54) * (atmo.time_sec * atmo.wind_speed * 7.5);
+        wcfg.stretch = vec2(1.0, 1.0);
+        wcfg.macro_scale = 0.020;
+        wcfg.shape_scale = 0.072;
+        wcfg.detail_scale = 0.25;
+        wcfg.flat_top = 0.0;
+        wcfg.clearing_contrast = 1.25;
+        if (wcfg.arch == SKY_ATMO_ARCH_TROPICAL)
+        {
+            wcfg.stretch = vec2(0.58, 1.22);
+            wcfg.macro_scale = 0.024;
+            wcfg.shape_scale = 0.088;
+            wcfg.detail_scale = 0.30;
+            wcfg.flat_top = 0.22;
+            wcfg.clearing_contrast = 1.55;
+        }
+        else if (wcfg.arch == SKY_ATMO_ARCH_DESERT)
+        {
+            wcfg.stretch = vec2(0.45, 1.35);
+            wcfg.macro_scale = 0.022;
+            wcfg.shape_scale = 0.095;
+            wcfg.detail_scale = 0.34;
+            wcfg.flat_top = 0.45;
+            wcfg.clearing_contrast = 1.65;
+        }
+        else if (wcfg.arch == SKY_ATMO_ARCH_TWILIGHT)
+        {
+            wcfg.stretch = vec2(0.55, 1.18);
+            wcfg.macro_scale = 0.020;
+            wcfg.shape_scale = 0.080;
+            wcfg.detail_scale = 0.26;
+            wcfg.flat_top = 0.48;
+            wcfg.clearing_contrast = 1.42;
+        }
+        else if (wcfg.arch == SKY_ATMO_ARCH_ALPINE)
+        {
+            wcfg.stretch = vec2(0.48, 1.25);
+            wcfg.macro_scale = 0.025;
+            wcfg.shape_scale = 0.105;
+            wcfg.detail_scale = 0.32;
+            wcfg.flat_top = 0.58;
+            wcfg.clearing_contrast = 1.50;
+        }
+        else if (wcfg.arch == SKY_ATMO_ARCH_SWAMP)
+        {
+            wcfg.stretch = vec2(0.85, 1.05);
+            wcfg.macro_scale = 0.016;
+            wcfg.shape_scale = 0.062;
+            wcfg.detail_scale = 0.20;
+            wcfg.flat_top = 0.35;
+            wcfg.clearing_contrast = 0.90;
+        }
+        wcfg.inv_thickness = 1.0 / atmo.cloud_thickness;
+        wcfg.r_bot = SKY_ATMO_R_PLANET + atmo.cloud_altitude;
+        wcfg.r_top = wcfg.r_bot + atmo.cloud_thickness;
+        wcfg.coverage = atmo.cloud_coverage;
+        wcfg.density = atmo.cloud_density;
+        wcfg.thickness = atmo.cloud_thickness;
+        wcfg.night_factor = atmo.night_factor;
+        wcfg.fog_density = atmo.fog_density;
+        wcfg.wind_speed = atmo.wind_speed;
+        wcfg.time_sec = atmo.time_sec;
+        wcfg.enabled_flags = atmo.enabled_flags;
+        wcfg.sun_dir = atmo.sun_dir;
+        wcfg.cloud_tint = atmo.cloud_tint;
+        wcfg.extra_erode = (wcfg.arch == SKY_ATMO_ARCH_DESERT || wcfg.arch == SKY_ATMO_ARCH_ALPINE) ? 1u : 0u;
+
+        float sun_elev = atmo.sun_dir.z;
+        float sun_above = smoothstep(-0.06, 0.12, sun_elev);
+        wcfg.has_sun_active = (((atmo.enabled_flags & SKY_ATMO_FLAG_HAS_SUN) != 0u) && (sun_above > 0.001)) ? 1u : 0u;
+        wcfg.tau_sun_scale = mix(2.85, 2.25, clamp(sun_elev * 2.0, 0.0, 1.0));
+        wcfg.sun_L = vec3(0.0);
+        if ((atmo.enabled_flags & SKY_ATMO_FLAG_HAS_SUN) != 0u)
+        {
+            vec3 T_sun_cloud = sky_atmo_sample_transmittance(wcfg.r_bot + 0.55 * wcfg.thickness, max(sun_elev, -0.05));
+            float direct_scale = mix(1.70, 0.045, smoothstep(0.10, 0.82, wcfg.night_factor));
+            if ((wcfg.enabled_flags & SKY_ATMO_FLAG_OVERCAST) != 0u)
+                direct_scale *= 0.52;
+            wcfg.sun_L = sky_atmo_effective_sun_color(atmo) * T_sun_cloud * (direct_scale * sun_above);
+        }
+        wcfg.ground_bounce_L = sky_atmo_ground_albedo(atmo) *
+            (wcfg.sun_L * (0.16 * max(sun_elev, 0.0)) + zenith * 0.22);
+        {
+            float h_mid = 0.5 * (SKY_ATMO_CAMERA_ALT + min(atmo.cloud_altitude, 3.0));
+            vec3 r_s, ext_mid;
+            float m_s;
+            sky_atmo_medium(h_mid, atmo, r_s, m_s, ext_mid);
+            wcfg.aerial_ext = ext_mid * (1.20 + 1.35 * clamp(atmo.fog_density, 0.0, 1.0));
+        }
+        s_cfg = wcfg;
+    }
 
     uint frame_idx = uint(own.cloud_size.z);
     bool hist_ok = own.cloud_size.w != 0 && pass.size.w == 0;
@@ -522,8 +645,11 @@ void main()
             }
         }
 
+        // Clouds sit at 10-38 km (zero rotation parallax; occluded tiles write -1.0 sentinel),
+        // so keep 2x2 temporal carry-forward active during fast combat/Warthog panning (disp < 24)
+        // while forcing an immediate full refresh on teleports / camera cuts (disp >= 24).
         uint quad_slot = uint((hp.x & 1) | ((hp.y & 1) << 1));
-        if (hist_valid && disp < 3.0 && quad_slot != (frame_idx & 3u))
+        if (hist_valid && disp < 24.0 && quad_slot != (frame_idx & 3u))
         {
             imageStore(lt2_float_out[LT2_IMAGE_SKY_CLOUDS], hp, hist);
         }
@@ -542,97 +668,7 @@ void main()
         return;
 
     // Phase 2: Compacted volumetric raymarch (active threads 0..march_count-1; idle Wave32s exited!).
-    SkyCloudCfg cfg;
-    cfg.arch = sky_atmo_archetype(atmo);
-    cfg.wind_off = vec2(0.84, 0.54) * (atmo.time_sec * atmo.wind_speed * 7.5);
-    cfg.stretch = vec2(1.0, 1.0);
-    cfg.macro_scale = 0.020;
-    cfg.shape_scale = 0.072;
-    cfg.detail_scale = 0.25;
-    cfg.flat_top = 0.0;
-    cfg.clearing_contrast = 1.25;
-    if (cfg.arch == SKY_ATMO_ARCH_TROPICAL)
-    {
-        cfg.stretch = vec2(0.58, 1.22);
-        cfg.macro_scale = 0.024;
-        cfg.shape_scale = 0.088;
-        cfg.detail_scale = 0.30;
-        cfg.flat_top = 0.22;
-        cfg.clearing_contrast = 1.55;
-    }
-    else if (cfg.arch == SKY_ATMO_ARCH_DESERT)
-    {
-        cfg.stretch = vec2(0.45, 1.35);
-        cfg.macro_scale = 0.022;
-        cfg.shape_scale = 0.095;
-        cfg.detail_scale = 0.34;
-        cfg.flat_top = 0.45;
-        cfg.clearing_contrast = 1.65;
-    }
-    else if (cfg.arch == SKY_ATMO_ARCH_TWILIGHT)
-    {
-        cfg.stretch = vec2(0.55, 1.18);
-        cfg.macro_scale = 0.020;
-        cfg.shape_scale = 0.080;
-        cfg.detail_scale = 0.26;
-        cfg.flat_top = 0.48;
-        cfg.clearing_contrast = 1.42;
-    }
-    else if (cfg.arch == SKY_ATMO_ARCH_ALPINE)
-    {
-        cfg.stretch = vec2(0.48, 1.25);
-        cfg.macro_scale = 0.025;
-        cfg.shape_scale = 0.105;
-        cfg.detail_scale = 0.32;
-        cfg.flat_top = 0.58;
-        cfg.clearing_contrast = 1.50;
-    }
-    else if (cfg.arch == SKY_ATMO_ARCH_SWAMP)
-    {
-        cfg.stretch = vec2(0.85, 1.05);
-        cfg.macro_scale = 0.016;
-        cfg.shape_scale = 0.062;
-        cfg.detail_scale = 0.20;
-        cfg.flat_top = 0.35;
-        cfg.clearing_contrast = 0.90;
-    }
-    cfg.inv_thickness = 1.0 / atmo.cloud_thickness;
-    cfg.r_bot = SKY_ATMO_R_PLANET + atmo.cloud_altitude;
-    cfg.r_top = cfg.r_bot + atmo.cloud_thickness;
-    cfg.coverage = atmo.cloud_coverage;
-    cfg.density = atmo.cloud_density;
-    cfg.thickness = atmo.cloud_thickness;
-    cfg.night_factor = atmo.night_factor;
-    cfg.fog_density = atmo.fog_density;
-    cfg.wind_speed = atmo.wind_speed;
-    cfg.time_sec = atmo.time_sec;
-    cfg.enabled_flags = atmo.enabled_flags;
-    cfg.sun_dir = atmo.sun_dir;
-    cfg.cloud_tint = atmo.cloud_tint;
-    cfg.extra_erode = (cfg.arch == SKY_ATMO_ARCH_DESERT || cfg.arch == SKY_ATMO_ARCH_ALPINE);
-
-    float sun_elev = atmo.sun_dir.z;
-    float sun_above = smoothstep(-0.06, 0.12, sun_elev);
-    cfg.has_sun_active = ((atmo.enabled_flags & SKY_ATMO_FLAG_HAS_SUN) != 0u) && (sun_above > 0.001);
-    cfg.tau_sun_scale = mix(2.85, 2.25, clamp(sun_elev * 2.0, 0.0, 1.0));
-    cfg.sun_L = vec3(0.0);
-    if ((atmo.enabled_flags & SKY_ATMO_FLAG_HAS_SUN) != 0u)
-    {
-        vec3 T_sun_cloud = sky_atmo_sample_transmittance(cfg.r_bot + 0.55 * cfg.thickness, max(sun_elev, -0.05));
-        float direct_scale = mix(1.70, 0.045, smoothstep(0.10, 0.82, cfg.night_factor));
-        if ((cfg.enabled_flags & SKY_ATMO_FLAG_OVERCAST) != 0u)
-            direct_scale *= 0.52;
-        cfg.sun_L = sky_atmo_effective_sun_color(atmo) * T_sun_cloud * (direct_scale * sun_above);
-    }
-    cfg.ground_bounce_L = sky_atmo_ground_albedo(atmo) *
-        (cfg.sun_L * (0.16 * max(sun_elev, 0.0)) + s_sky_zenith * 0.22);
-    {
-        float h_mid = 0.5 * (SKY_ATMO_CAMERA_ALT + min(atmo.cloud_altitude, 3.0));
-        vec3 r_s, ext_mid;
-        float m_s;
-        sky_atmo_medium(h_mid, atmo, r_s, m_s, ext_mid);
-        cfg.aerial_ext = ext_mid * (1.20 + 1.35 * clamp(atmo.fog_density, 0.0, 1.0));
-    }
+    SkyCloudCfg cfg = s_cfg;
 
     uint meta = s_march_meta[lid];
     ivec2 m_hp = wg_hp0 + ivec2(int(meta & 15u), int((meta >> 4u) & 15u));
@@ -658,7 +694,7 @@ void main()
     vec4 out_cloud = cur;
     if (m_hist_valid)
     {
-        float alpha = clamp(0.32 + m_disp * 0.03, 0.32, 0.60);
+        float alpha = clamp(0.32 + min(m_disp, 12.0) * 0.02, 0.32, 0.56);
         out_cloud = mix(m_hist, cur, alpha);
     }
 
