@@ -914,23 +914,13 @@ static int rr_linear_depth_want(void)
 	return !(env && strcmp(env, "0") == 0);
 }
 
-/* Allocate the feature before PT is allowed to bypass its resolve. Resizes
-   and cold starts get an ordinary playable frame while this occurs. */
-static int rr_arm(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, int direct)
+static struct xgpu_vulkan_image *rr_ensure_denoised_image(uint32_t ow, uint32_t oh)
 {
-	struct openh1_dlss_rr_create create = { { w, h }, { ow, oh }, (int)rr_preset_from_env(), rr_linear_depth_want() };
-	struct xgpu_vulkan_image_description denoised_desc = { 0 };
-	VkCommandBuffer commands;
-	int ok;
-	if (dlss.rr.feature && dlss.rr.decoded.width == w && dlss.rr.decoded.height == h &&
-		dlss.rr.bias_mask.width == w && dlss.rr.bias_mask.height == h &&
-		dlss.rr.denoised_image && dlss.rr.denoised.width == ow && dlss.rr.denoised.height == oh &&
-		(direct || dlss.rr.encoded.image) && dlss.rr.linear_depth == create.linear_depth)
-		return 1;
-	if (!dlss.rr.transfer && !rr_prepare())
-		return 0;
-	garbage_collect(0);
-	rr_release();
+	struct xgpu_vulkan_image_description denoised_desc;
+
+	if (dlss.rr.denoised_image)
+		return dlss.rr.denoised_image;
+	memset(&denoised_desc, 0, sizeof(denoised_desc));
 	denoised_desc.type = XGPU_VULKAN_IMAGE_2D;
 	denoised_desc.format = XGPU_VULKAN_FORMAT_RGBA16F;
 	denoised_desc.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_COMPUTE | XGPU_VULKAN_USAGE_COPIED;
@@ -939,11 +929,33 @@ static int rr_arm(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, int direct)
 	denoised_desc.depth_or_layers = 1;
 	denoised_desc.levels = 1;
 	dlss.rr.denoised_image = xgpu_vulkan_image_create(&denoised_desc);
-	if (!dlss.rr.denoised_image || !xgpu_vulkan_image_storage(dlss.rr.denoised_image))
+	if (dlss.rr.denoised_image && !xgpu_vulkan_image_storage(dlss.rr.denoised_image))
 	{
-		rr_release();
-		return 0;
+		xgpu_vulkan_image_destroy(dlss.rr.denoised_image);
+		dlss.rr.denoised_image = NULL;
 	}
+	return dlss.rr.denoised_image;
+}
+
+/* Allocate the feature before PT is allowed to bypass its resolve. Resizes
+   and cold starts get an ordinary playable frame while this occurs. */
+static int rr_arm(uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, int direct)
+{
+	struct openh1_dlss_rr_create create = { { w, h }, { ow, oh }, (int)rr_preset_from_env(), rr_linear_depth_want() };
+	VkCommandBuffer commands;
+	int ok;
+	if (dlss.rr.feature && dlss.rr.decoded.width == w && dlss.rr.decoded.height == h &&
+		dlss.rr.bias_mask.width == w && dlss.rr.bias_mask.height == h &&
+		dlss.rr.denoised.width == ow && dlss.rr.denoised.height == oh &&
+		(direct || dlss.rr.encoded.image) && dlss.rr.linear_depth == create.linear_depth)
+		return 1;
+	if (!dlss.rr.transfer && !rr_prepare())
+		return 0;
+	garbage_collect(0);
+	rr_release();
+	/* Lazy-allocate dlss.rr.denoised_image in rr_upscale() only when a frame takes a
+	 * non-direct path (!pure_linear_hdr || !direct); steady-state direct Pure Linear HDR
+	 * writes directly into view->destination and never touches an intermediate target. */
 	dlss.rr.denoised.width = ow;
 	dlss.rr.denoised.height = oh;
 	dlss.rr.denoised.format = VK_FORMAT_R16G16B16A16_SFLOAT;
@@ -1012,6 +1024,12 @@ static int rr_upscale(const struct xgpu_vulkan_fsr_frame *view, const struct dls
 	{
 		const char *bm = getenv("HALO_PT_RR_BIAS_MASK");
 		use_bias = !(bm && !strcmp(bm, "0"));
+	}
+	if (ok && !(pure_linear_hdr && direct) && !denoised_img && !dlss.rr.denoised.image)
+	{
+		denoised_img = rr_ensure_denoised_image(output->width, output->height);
+		if (!denoised_img)
+			ok = 0;
 	}
 	if (pure_linear_hdr)
 	{
@@ -1234,7 +1252,7 @@ int xgpu_vulkan_dlss_upscale(int window, const struct xgpu_vulkan_fsr_frame *fra
 		done = upscale(window, frame, corrected);
 	if (!done && frame->color && frame->destination)
 		fallback_blit(frame, corrected);
-	if (!dlss.rr.ready && dlss.rr.decoded.image)
+	if (!dlss.rr.ready && (dlss.rr.decoded.image || dlss.rr.denoised_image))
 		rr_release();
 	/* (debug.pass_times: its CPU's share too, every 300 frames) */
 	if (host_pass_times > 0)

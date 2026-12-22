@@ -531,6 +531,44 @@ static void prepass_release_image(struct xgpu_vulkan_image **image)
 	*image = NULL;
 }
 
+/* Free the 72 MiB sky cubemap capture atlas + depth (3072x2048 RGBA16F + D24S8)
+ * once xgpu_vulkan_lt_draw() -> xgpu_vulkan_lt_sky_frame() has consumed it into
+ * sky_env_raw / sky_map. xgpu_vulkan_image_destroy() defers vkDestroyImage and
+ * memory release until vk.serial completes, and vkstream_sky_capture() recreates
+ * them lazily on any new map/BSP load or re-capture. */
+static void stream_sky_atlas_release_idle(void)
+{
+	if (!vkstream_sky.atlas && !vkstream_sky.depth)
+		return;
+	if (!xgpu_vulkan_pt_sources_only())
+		return;
+	if (!xgpu_vulkan_lt_sky_atmo_active() && xgpu_vulkan_lt_sky_image() &&
+		(vkstream_sky.frame & 127u) == 127u)
+		return;
+	xgpu_vulkan_lt_sky_atlas(NULL, NULL);
+	if (vkstream_s->bound_color == vkstream_sky.atlas || vkstream_s->bound_depth == vkstream_sky.depth)
+	{
+		vkstream_s->bound_mode = -1;
+		vkstream_s->bound_color = NULL;
+		vkstream_s->bound_depth = NULL;
+	}
+	xgpu_vulkan_image_destroy(vkstream_sky.atlas);
+	xgpu_vulkan_image_destroy(vkstream_sky.depth);
+	vkstream_sky.atlas = NULL;
+	vkstream_sky.depth = NULL;
+	vkstream_sky.cleared_frame = 0;
+}
+
+/* Drop any stale-resolution vkstream_decal->light without eagerly reallocating;
+ * vkstream_decal_draw() lazily allocates it only when a deferred decal is drawn. */
+static void stream_decal_light_drop_stale(void)
+{
+	if (vkstream_decal->light &&
+		(xgpu_vulkan_image_description(vkstream_decal->light)->width != vkstream_prepass.width ||
+		 xgpu_vulkan_image_description(vkstream_decal->light)->height != vkstream_prepass.height))
+		prepass_release_image(&vkstream_decal->light);
+}
+
 /* the twins' definitions and entries, made once (0: none can be) */
 static int prepass_tables(void)
 {
@@ -1520,6 +1558,8 @@ void vkstream_pt_deferred_flush(void)
 		vkstream_material->pt_snap.clear_sky);
 	if (!xgpu_vulkan_lt_draw(vkstream_prepass.inputs, &vkstream_material->pt_snap.lt_pass, cells, &vkstream_lights_block))
 		xgpu_vulkan_rt_bounce_draw(vkstream_prepass.inputs, &vkstream_material->pt_snap.lt_pass);
+	else
+		stream_sky_atlas_release_idle();
 	if (xgpu_vulkan_lt2_held())
 		vkstream_lt2_held_frame = 1;
 	if (!xgpu_vulkan_lt2_held())
@@ -2348,7 +2388,6 @@ void vkstream_world_ao_prepass(void *context, const struct xgpu_stream_world_ao_
 			if (can_defer_pt)
 			{
 				struct stream_target *depth_now = vkstream_target_get(vkstream_prepass.primed_depth);
-				struct xgpu_vulkan_image *was_decal = vkstream_decal->light;
 
 				depth_now->written++;
 				depth_now->depth_writes++;
@@ -2360,24 +2399,7 @@ void vkstream_world_ao_prepass(void *context, const struct xgpu_stream_world_ao_
 				vkstream_prepass.primed_depth = 0;
 				vkstream_material->owned = 1;
 				vkstream_material->composed = 0;
-				vkstream_decal->light = vkstream_prepass_image(vkstream_decal->light, XGPU_VULKAN_FORMAT_RGBA16F,
-					vkstream_prepass.width, vkstream_prepass.height, 0);
-				if (vkstream_decal->light && vkstream_decal->light != was_decal)
-				{
-					static const float zero[4];
-					int32_t whole[1][4] = { { 0, 0, (int32_t)vkstream_prepass.width, (int32_t)vkstream_prepass.height } };
-
-					if (vkstream_pt_collapse_d3d8())
-					{
-						xgpu_vulkan_clear_color_image_direct(vkstream_decal->light, zero);
-					}
-					else
-					{
-						xgpu_vulkan_set_target_views(vkstream_decal->light, NULL, 0, 1);
-						xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR |
-							XGPU_VULKAN_CLEAR_CHANNELS, zero, 1.0f, 0);
-					}
-				}
+				stream_decal_light_drop_stale();
 				vkstream_decal->cleared = 0;
 				vkstream_decal->pending = 0;
 				vkstream_decal->color = color_now->image;
@@ -2436,6 +2458,8 @@ void vkstream_world_ao_prepass(void *context, const struct xgpu_stream_world_ao_
 			if (!xgpu_vulkan_lt_draw(vkstream_prepass.inputs, xgpu_vulkan_lt_mode() ? &lt_pass : &record->pass, cells,
 				&vkstream_lights_block))
 				xgpu_vulkan_rt_bounce_draw(vkstream_prepass.inputs, &record->pass);
+			else
+				stream_sky_atlas_release_idle();
 			if (xgpu_vulkan_lt2_held())
 				vkstream_lt2_held_frame = 1;
 		}
@@ -2501,29 +2525,11 @@ void vkstream_world_ao_prepass(void *context, const struct xgpu_stream_world_ao_
 			else if (color && color->image && !(vkstream_s->samples > 1 && color->multisampled) &&
 				!xgpu_vulkan_lt2_held())
 			{
-				/* Lazy decal.light clear: clear once on initial allocation/resize so its
-				 * layout is never UNDEFINED, then clear on demand in decal_draw() only on
-				 * frames that actually draw deferred decals (compose pass 0 skips sampling it). */
-				struct xgpu_vulkan_image *was_decal = vkstream_decal->light;
-
-				vkstream_decal->light = vkstream_prepass_image(vkstream_decal->light, XGPU_VULKAN_FORMAT_RGBA16F, vkstream_prepass.width, vkstream_prepass.height, 0);
-				if (vkstream_decal->light && vkstream_decal->light != was_decal)
-				{
-					static const float zero[4];
-					int32_t whole[1][4] = { { 0, 0, (int32_t)vkstream_prepass.width, (int32_t)vkstream_prepass.height } };
-
-					if (vkstream_pt_collapse_d3d8())
-					{
-						xgpu_vulkan_clear_color_image_direct(vkstream_decal->light, zero);
-					}
-					else
-					{
-						xgpu_vulkan_set_target_views(vkstream_decal->light, NULL, 0, 1);
-						xgpu_vulkan_clear((const int32_t (*)[4])whole, 1, XGPU_VULKAN_CLEAR_COLOR |
-							XGPU_VULKAN_CLEAR_CHANNELS, zero, 1.0f, 0);
-					}
-				}
+				/* Lazy decal.light allocation: allocated on demand in vkstream_decal_draw() only
+				 * on frames that actually draw deferred decals (compose pass 0 skips sampling it). */
+				stream_decal_light_drop_stale();
 				vkstream_decal->cleared = 0;
+				vkstream_decal->pending = 0;
 				vkstream_decal->color = color->image;
 				vkstream_decal->format = color->format;
 				memcpy(vkstream_decal->rectangle, full, sizeof(vkstream_decal->rectangle));

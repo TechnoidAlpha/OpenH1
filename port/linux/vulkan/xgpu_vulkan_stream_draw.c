@@ -5025,7 +5025,7 @@ int vkstream_decal_draw(const struct draw_input *input)
 			}
 		return 0;
 	}
-	if (!vkstream_material->owned || !(vkstream_material->composed || vkstream_material->pt_deferred) || !vkstream_material->drawn || !vkstream_decal->light ||
+	if (!vkstream_material->owned || !(vkstream_material->composed || vkstream_material->pt_deferred) || !vkstream_material->drawn ||
 		!vkstream_decal_categories(category) || category == DECAL_CATEGORY_TEXTURES)
 		return 0;
 	under = category == DECAL_CATEGORY_LIGHT || category == DECAL_CATEGORY_ALPHA_TESTED;
@@ -5046,6 +5046,20 @@ int vkstream_decal_draw(const struct draw_input *input)
 	depth = vkstream_target_get(vkstream_s->depth);
 	if (!color || color->image != vkstream_decal->color || !depth || !depth->image || vkstream_s->samples > 1 || vkstream_s->views > 1)
 		return 0;
+	if (!vkstream_prepass.width || !vkstream_prepass.height)
+		return 0;
+	/* Lazy-allocate vkstream_decal->light only when the first deferred decal is actually drawn,
+	 * saving 7.8-63.3 MiB RGBA16F VRAM and skipping the initial clear on 0-decal frames/maps. */
+	if (!vkstream_decal->light ||
+		xgpu_vulkan_image_description(vkstream_decal->light)->width != vkstream_prepass.width ||
+		xgpu_vulkan_image_description(vkstream_decal->light)->height != vkstream_prepass.height)
+	{
+		vkstream_decal->light = vkstream_prepass_image(vkstream_decal->light, XGPU_VULKAN_FORMAT_RGBA16F,
+			vkstream_prepass.width, vkstream_prepass.height, 0);
+		if (!vkstream_decal->light)
+			return 0;
+		vkstream_decal->cleared = 0;
+	}
 	vkstream_glass_batch_flush();
 	if (!vkstream_decal->cleared && !vkstream_pt_collapse_d3d8())
 	{
@@ -5147,8 +5161,11 @@ void vkstream_decal_compose_again(void)
 {
 	vkstream_coalesced_draw_flush();
 	vkstream_decal_run_end();
-	if (!vkstream_decal->pending)
+	if (!vkstream_decal->pending || !vkstream_decal->light)
+	{
+		vkstream_decal->pending = 0;
 		return;
+	}
 	vkstream_decal->pending = 0;
 	xgpu_vulkan_pass_owner("DECALS COMPOSE");
 	if (!xgpu_vulkan_lt_compose(vkstream_decal->color, vkstream_decal->format, vkstream_decal->rectangle, &vkstream_decal->pass, vkstream_prepass.inputs, vkstream_decal->light,
@@ -5269,7 +5286,8 @@ static int sky_capture_would_skip(void)
 {
 	if (!xgpu_vulkan_lt_mode())
 		return 1;
-	if (xgpu_vulkan_pt_sources_only() && xgpu_vulkan_lt_sky_image())
+	if (xgpu_vulkan_pt_sources_only() && xgpu_vulkan_lt_sky_image() &&
+		(!xgpu_vulkan_lt_sky_atmo_active() || xgpu_vulkan_lt_sky_env_raw_image()))
 	{
 		uint64_t gen = xgpu_vulkan_lt2_bake_lamps_generation();
 
@@ -5300,11 +5318,13 @@ void vkstream_sky_capture(const struct draw_input *input)
 	celestials/scenery (clouds drift live in lt2_sky_atmo_env.comp), so capture once per
 	map/BSP load (gen != sky_pt_cap_gen) and avoid redundant 6-face cubemap re-captures
 	and table rebuilds mid-playback. */
-	if (xgpu_vulkan_pt_sources_only() && xgpu_vulkan_lt_sky_image())
+	if (xgpu_vulkan_pt_sources_only())
 	{
 		uint64_t gen = xgpu_vulkan_lt2_bake_lamps_generation();
+		int have_sky = xgpu_vulkan_lt_sky_image() &&
+			(!xgpu_vulkan_lt_sky_atmo_active() || xgpu_vulkan_lt_sky_env_raw_image());
 
-		if (gen != sky_pt_cap_gen)
+		if (!have_sky || gen != sky_pt_cap_gen)
 		{
 			sky_pt_cap_gen = gen;
 			sky_pt_cap_frame = vkstream_sky.frame;
@@ -5325,7 +5345,8 @@ void vkstream_sky_capture(const struct draw_input *input)
 		return;
 	format = xgpu_vulkan_image_description(color->image)->format;
 	depth_format = xgpu_vulkan_image_description(depth->image)->format;
-	if (!vkstream_sky.atlas || xgpu_vulkan_image_description(vkstream_sky.atlas)->format != format ||
+	if (!vkstream_sky.atlas || !vkstream_sky.depth ||
+		xgpu_vulkan_image_description(vkstream_sky.atlas)->format != format ||
 		xgpu_vulkan_image_description(vkstream_sky.depth)->format != depth_format)
 	{
 		struct xgpu_vulkan_image_description description;
@@ -5350,6 +5371,10 @@ void vkstream_sky_capture(const struct draw_input *input)
 		vkstream_sky.cleared_frame = 0;
 		if (!vkstream_sky.atlas || !vkstream_sky.depth)
 		{
+			xgpu_vulkan_image_destroy(vkstream_sky.atlas);
+			xgpu_vulkan_image_destroy(vkstream_sky.depth);
+			vkstream_sky.atlas = NULL;
+			vkstream_sky.depth = NULL;
 			xgpu_vulkan_fail("the sky map: its faces' images cannot be made");
 			return;
 		}

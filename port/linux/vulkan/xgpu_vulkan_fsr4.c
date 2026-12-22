@@ -484,8 +484,10 @@ static int fsr4_context_make(struct fsr4_context *context, uint32_t source_width
 	upscale.maxUpscaleSize.width = destination_width;
 	upscale.maxUpscaleSize.height = destination_height;
 	upscale.fpMessage = fsr4_message;
-	context->output = fsr4_image(XGPU_VULKAN_FORMAT_RGBA16F, destination_width, destination_height, 1);
-	if (!context->output || fsr4.create(&context->context, &upscale.header, NULL) != FFX_API_RETURN_OK)
+	/* Lazy-allocate context->output in xgpu_vulkan_fsr4_upscale() only when a frame takes
+	 * the non-direct path (!direct_out); steady-state full-rect storage destinations write
+	 * directly into frame->destination and never touch context->output. */
+	if (fsr4.create(&context->context, &upscale.header, NULL) != FFX_API_RETURN_OK)
 	{
 		fsr4_context_free(context);
 		return 0;
@@ -885,13 +887,21 @@ int xgpu_vulkan_fsr4_upscale(int window, const struct xgpu_vulkan_fsr_frame *fra
 	if (ok)
 	{
 		VkFormat dst_fmt = xgpu_vulkan_image_format(frame->destination);
-		direct_out = !check && !fsr4.no_dispatch && frame->destination != color &&
+		direct_out = !fsr4.no_dispatch && frame->destination != color &&
 			xgpu_vulkan_image_storage(frame->destination) &&
 			frame->destination_rectangle[0] == 0 && frame->destination_rectangle[1] == 0 &&
 			frame->destination_rectangle[2] == (int32_t)destination->width &&
 			frame->destination_rectangle[3] == (int32_t)destination->height &&
 			(dst_fmt == VK_FORMAT_R16G16B16A16_SFLOAT || dst_fmt == VK_FORMAT_R8G8B8A8_UNORM ||
 			 dst_fmt == VK_FORMAT_B10G11R11_UFLOAT_PACK32);
+		if (!direct_out && !context->output)
+			context->output = fsr4_image(XGPU_VULKAN_FORMAT_RGBA16F, context->destination_width,
+				context->destination_height, 1);
+		if (!direct_out && !context->output)
+			ok = 0;
+	}
+	if (ok)
+	{
 		memset(&dispatch, 0, sizeof(dispatch));
 		dispatch.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
 		dispatch.commandList = (void *)commands;
@@ -928,7 +938,17 @@ int xgpu_vulkan_fsr4_upscale(int window, const struct xgpu_vulkan_fsr_frame *fra
 	}
 	/* the output into the destination's rectangle (its format's: a blit; skipped when
 	FSR 4 wrote directly into the full-rect storage-capable destination image) */
-	if (ok && !direct_out)
+	if (ok && direct_out && check)
+	{
+		/* Direct-output black-picture check: frame->destination != color is guaranteed by
+		 * direct_out, so both input (frame->color) and output (frame->destination) are intact
+		 * without ever allocating context->output. */
+		fsr4_memory_barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+		fsr4_check_blit(commands, frame->color, frame->source, 0);
+		fsr4_check_blit(commands, frame->destination, frame->destination_rectangle, 1);
+		fsr4_check_blit(commands, frame->destination, frame->destination_rectangle, 2);
+	}
+	else if (ok && !direct_out)
 	{
 		int32_t output_rectangle[4] = { 0, 0, 0, 0 };
 
