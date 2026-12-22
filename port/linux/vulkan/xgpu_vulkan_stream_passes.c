@@ -99,6 +99,9 @@ logged; the updates compared and the differences, logged now and then (-1
 until read) */
 static int lights_verify = -1;
 static unsigned long long lights_verified, lights_verify_differences;
+/* Wave 73B: set while Pure PT skips slice-0..15 voxel diff/upload so a runtime
+toggle back to Classic/Hybrid re-syncs the full 3D texture on the first frame */
+static int lights_cells_classic_dirty;
 
 typedef uint64_t __attribute__((may_alias)) lights_word;
 
@@ -145,6 +148,7 @@ static void dynamic_lights_cells(const struct xgpu_stream_dynamic_lights_block *
 {
 	enum
 	{
+		SLICE16 = XGPU_DYNAMIC_LIGHTS_GRID_X * XGPU_DYNAMIC_LIGHTS_GRID_Y * XGPU_DYNAMIC_LIGHTS_GRID_Z * 16,
 		WALK = XGPU_DYNAMIC_LIGHTS_WORLD_WALK_TEXEL * 16,
 		WALK_END = WALK + 8 * sizeof(uint32_t),
 	};
@@ -157,8 +161,30 @@ static void dynamic_lights_cells(const struct xgpu_stream_dynamic_lights_block *
 	if (!vkstream_lights_cells)
 	{
 		/* (as they come, without the world's walk) */
-		if (!offset && size == DYNAMIC_LIGHTS_CELLS_SIZE)
+		if (!xgpu_vulkan_pt_on() && !offset && size == DYNAMIC_LIGHTS_CELLS_SIZE)
 			xgpu_vulkan_dynamic_lights_upload(block, sizeof(*block), cells, 0, DYNAMIC_LIGHTS_CELLS_SIZE);
+		return;
+	}
+	/* Wave 73B: In Pure PT, LT2 builds its own GPU light grid and never samples
+	 * the Classic 32x32x16 3D voxel texture (slices 0..15, 256 KB) or CPU BSP
+	 * walk mask — only slice-16 metadata (flashlights, cookie, panels, attenuation)
+	 * is read on the CPU via xgpu_vulkan_lt2_lights.c's lt2d_texel(). Keep slice 16
+	 * and the O(1) BSP cluster-AABB handoff (lights_world_take -> pt_cluster_pvs)
+	 * intact while skipping the 256 KB diff, CPU BSP walk, and GPU 3D upload. */
+	if (xgpu_vulkan_pt_on())
+	{
+		if (size && cells && offset < DYNAMIC_LIGHTS_CELLS_SIZE)
+		{
+			uint32_t copy_end = offset + size;
+			uint32_t copy_low = offset > SLICE16 ? offset : SLICE16;
+
+			if (copy_end > DYNAMIC_LIGHTS_CELLS_SIZE)
+				copy_end = DYNAMIC_LIGHTS_CELLS_SIZE;
+			if (copy_low < copy_end)
+				memcpy(vkstream_lights_cells + copy_low, cells + copy_low - offset, copy_end - copy_low);
+		}
+		lights_world_take();
+		lights_cells_classic_dirty = 1;
 		return;
 	}
 	/* (the parts before and after the walk's texels) */
@@ -180,29 +206,40 @@ static void dynamic_lights_cells(const struct xgpu_stream_dynamic_lights_block *
 		}
 	}
 	lights_world_take();
-	xgpu_dynamic_lights_world_walked(&vkstream_lights_world, (const float (*)[4])block, count, vkstream_lights_cells, walk);
-	if (host_load_trace_switch("HALO_LIGHTS_WORLD_VERIFY", &lights_verify))
+	/* Hybrid LT2 (lt_forward_light) traces RT shadow rays and never reads the Classic
+	 * CPU BSP walk mask; skip xgpu_dynamic_lights_world_walked whenever LT owns lighting. */
+	if (!xgpu_vulkan_lt_mode())
 	{
-		uint32_t scanned[8];
+		xgpu_dynamic_lights_world_walked(&vkstream_lights_world, (const float (*)[4])block, count, vkstream_lights_cells, walk);
+		if (host_load_trace_switch("HALO_LIGHTS_WORLD_VERIFY", &lights_verify))
+		{
+			uint32_t scanned[8];
 
-		xgpu_dynamic_lights_world_walked_scan(&vkstream_lights_world, (const float (*)[4])block, count, vkstream_lights_cells, scanned);
-		lights_verified++;
-		if (memcmp(scanned, walk, sizeof(walk)) && lights_verify_differences++ < 32)
-			host_logf(HOST_LOG_WARN, "vulkan: lights world verify: update %llu differs: groups %08x %08x %08x %08x "
-				"%08x %08x %08x %08x, each box %08x %08x %08x %08x %08x %08x %08x %08x", lights_verified, walk[0],
-				walk[1], walk[2], walk[3], walk[4], walk[5], walk[6], walk[7], scanned[0], scanned[1], scanned[2],
-				scanned[3], scanned[4], scanned[5], scanned[6], scanned[7]);
-		if (!(lights_verified & 4095))
-			host_logf(HOST_LOG_INFO, "vulkan: lights world verify: %llu updates compared, %llu differ",
-				lights_verified, lights_verify_differences);
+			xgpu_dynamic_lights_world_walked_scan(&vkstream_lights_world, (const float (*)[4])block, count, vkstream_lights_cells, scanned);
+			lights_verified++;
+			if (memcmp(scanned, walk, sizeof(walk)) && lights_verify_differences++ < 32)
+				host_logf(HOST_LOG_WARN, "vulkan: lights world verify: update %llu differs: groups %08x %08x %08x %08x "
+					"%08x %08x %08x %08x, each box %08x %08x %08x %08x %08x %08x %08x %08x", lights_verified, walk[0],
+					walk[1], walk[2], walk[3], walk[4], walk[5], walk[6], walk[7], scanned[0], scanned[1], scanned[2],
+					scanned[3], scanned[4], scanned[5], scanned[6], scanned[7]);
+			if (!(lights_verified & 4095))
+				host_logf(HOST_LOG_INFO, "vulkan: lights world verify: %llu updates compared, %llu differ",
+					lights_verified, lights_verify_differences);
+		}
+		if (memcmp(vkstream_lights_cells + WALK, walk, sizeof(walk)))
+		{
+			memcpy(vkstream_lights_cells + WALK, walk, sizeof(walk));
+			if (WALK < first)
+				first = WALK;
+			if (WALK_END > end)
+				end = WALK_END;
+		}
 	}
-	if (memcmp(vkstream_lights_cells + WALK, walk, sizeof(walk)))
+	if (lights_cells_classic_dirty)
 	{
-		memcpy(vkstream_lights_cells + WALK, walk, sizeof(walk));
-		if (WALK < first)
-			first = WALK;
-		if (WALK_END > end)
-			end = WALK_END;
+		first = 0;
+		end = DYNAMIC_LIGHTS_CELLS_SIZE;
+		lights_cells_classic_dirty = 0;
 	}
 	xgpu_vulkan_dynamic_lights_upload(&vkstream_lights_block, sizeof(vkstream_lights_block), vkstream_lights_cells, first < end ? first : 0,
 		first < end ? end : 0);
@@ -246,6 +283,7 @@ void vkstream_lights_restart(void)
 
 		free(vkstream_lights_cells);
 		vkstream_lights_cells = NULL;
+		lights_cells_classic_dirty = 0;
 		memset(&vkstream_lights_block, 0, sizeof(vkstream_lights_block));
 		if (zero)
 			xgpu_vulkan_dynamic_lights_upload(&vkstream_lights_block, sizeof(vkstream_lights_block), zero, 0, DYNAMIC_LIGHTS_CELLS_SIZE);
@@ -1418,7 +1456,7 @@ void vkstream_cmd_motion(void *context, const struct xgpu_stream_motion *record)
 				mp.pixel_shader = vkstream_motion.resolve;
 				mp.primitive_class = XGPU_VULKAN_CLASS_TRIANGLES;
 				mp.color_mask = 15;
-				mp.color_format = XGPU_VULKAN_FORMAT_RGBA16F;
+				mp.color_format = XGPU_VULKAN_FORMAT_RG16F;
 				mp.samples = 1;
 				(void)xgpu_vulkan_pipeline_prepare(&mp);
 				if (xgpu_vulkan_lt_mode())
@@ -1523,7 +1561,7 @@ void vkstream_cmd_motion(void *context, const struct xgpu_stream_motion *record)
 			return;
 		}
 		xgpu_vulkan_pass_owner(PASS_OWNER_MOTION);
-		vkstream_motion.motion = motion_image(vkstream_motion.motion, XGPU_VULKAN_FORMAT_RGBA16F, target->width, target->height);
+		vkstream_motion.motion = motion_image(vkstream_motion.motion, XGPU_VULKAN_FORMAT_RG16F, target->width, target->height);
 		if (vkstream_motion.motion)
 		{
 			memset(&uniforms, 0, sizeof(uniforms));
@@ -1553,8 +1591,14 @@ void vkstream_cmd_motion(void *context, const struct xgpu_stream_motion *record)
 					xgpu_vulkan_image_description(resolve_prepass_depth)->height == target->height)
 					resolve_lt2 = vkstream_motion_resolve_lt2_shader();
 				if (resolve_lt2 != VK_NULL_HANDLE)
+				{
+					/* Wave 73B: bounds.x=1 skips redundant prepass_depth fetch when direct_depth
+					 * aliases depth->image; bounds.y=1 skips objects_texture when drawn_written==0. */
+					uniforms.bounds[0] = (resolve_prepass_depth == depth->image) ? 1.0f : 0.0f;
+					uniforms.bounds[1] = vkstream_motion.drawn_written ? 0.0f : 1.0f;
 					motion_pass_draw(resolve_lt2, vkstream_motion.motion, 15, rectangle, objects_image, depth->image,
 						vkstream_prepass.inputs, vkstream_prepass.guides, resolve_prepass_depth, &uniforms);
+				}
 				else
 					motion_pass_draw(vkstream_motion.resolve, vkstream_motion.motion, 15, rectangle, objects_image, depth->image,
 						NULL, NULL, NULL, &uniforms);

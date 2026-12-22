@@ -427,6 +427,7 @@ static const char *pt_pass_trace_fmt_name(uint8_t format)
 	case XGPU_VULKAN_FORMAT_RGB10A2: return "RGB10A2";
 	case XGPU_VULKAN_FORMAT_R11G11B10F: return "R11G11B10F";
 	case XGPU_VULKAN_FORMAT_RG32_UINT: return "RG32U";
+	case XGPU_VULKAN_FORMAT_RG16F: return "RG16F";
 	case XGPU_VULKAN_FORMAT_R16F: return "R16F";
 	case XGPU_VULKAN_FORMAT_R32F: return "R32F";
 	default: return "OTHER";

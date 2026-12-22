@@ -398,6 +398,8 @@ enum
 	XGPU_VULKAN_FORMAT_S8,
 	/* Primary specular ray distance for DLSS Ray Reconstruction, in world units. */
 	XGPU_VULKAN_FORMAT_R16F,
+	/* Two half floats (2D screen-space motion vectors for DLSS / FSR / FrameGen). */
+	XGPU_VULKAN_FORMAT_RG16F,
 	/* Linear view-space depth for DLSS Ray Reconstruction, in world units. */
 	XGPU_VULKAN_FORMAT_R32F,
 	/* 32-bit unsigned HDR float (VK_FORMAT_B10G11R11_UFLOAT_PACK32): PT emission MRT */

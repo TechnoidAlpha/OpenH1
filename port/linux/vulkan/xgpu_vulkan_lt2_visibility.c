@@ -1300,6 +1300,27 @@ static int sun_flare_sun_visible_to_camera(const float camera[4][4], int camera_
 	return 1;
 }
 
+/* Wave 73B: Gate indoor precipitation (both Window-2 async half-res lt2_weather_precip.comp
+ * and native lt2_weather_precip_upsample.comp) when Halo's BSP PVS leaks a sky/weather
+ * cluster into an enclosed indoor room (e.g. c40 BSP 2 c40_door_red / c40_hall):
+ *   - weather.wind[2] < -0.5 encodes camera_cluster_indoors (no weather palette on camera's
+ *     own cluster or inside a weather-blocking polyhedron, visor already disabled).
+ *   - lt2_pt.sun_absent_frames >= 3 confirms zero primary sky pixels (wf_counts[12] == 0)
+ *     AND zero sunlit exterior pixels (wf_counts[13] == 0) for >= 3 consecutive frames.
+ * Outdoors (wind[2] >= -0.5) is NEVER gated (day, night, overcast, shade); sunless maps
+ * keep sun_absent_frames == 0; indoor doorways seeing any sky or sunlit snow reset
+ * sun_absent_frames to 0 immediately via pt_wf_sun_vis_poll(). */
+static int weather_precip_active(int pt_mode)
+{
+	if (xgpu_vulkan_lt2_weather_kind() == 0 || xgpu_vulkan_lt2_sky_pvs_culled())
+		return 0;
+	if (pt_mode && lt2_pt.wavefront &&
+		lt2_state.weather.wind[2] < -0.5f &&
+		lt2_pt.sun_absent_frames >= 3)
+		return 0;
+	return 1;
+}
+
 static struct xgpu_vulkan_buffer *visibility_ensure_sun_buffer(void)
 {
 	if (!visibility.sun_buffer)
@@ -1387,8 +1408,7 @@ int xgpu_vulkan_lt2_visibility_post_async_prepare(struct xgpu_vulkan_lt2_frame *
 			uint32_t half_w = (vp_w + 1u) / 2u;
 			uint32_t half_h = (vp_h + 1u) / 2u;
 
-			weather_on = xgpu_vulkan_lt2_weather_kind() != 0 && !xgpu_vulkan_lt2_sky_pvs_culled() &&
-				lt2_state.weather_roof != NULL;
+			weather_on = weather_precip_active(pt_mode) && lt2_state.weather_roof != NULL;
 			if (weather_on)
 			{
 				if (xgpu_vulkan_lt2_settings_fresh(&visibility.weather_half_seen))
@@ -1573,7 +1593,7 @@ int xgpu_vulkan_lt2_sun_flare_hdr(struct xgpu_vulkan_image *target, const int32_
 	int has_sun = pt_mode && xgpu_vulkan_lt2_lights_sun_count() > 0 && !xgpu_vulkan_lt2_sky_pvs_culled() &&
 		!xgpu_vulkan_lt2_sun_absent() &&
 		sun_flare_sun_visible_to_camera(visibility.kept_camera, visibility.kept_camera_valid);
-	int weather_on = xgpu_vulkan_lt2_weather_kind() != 0 && !xgpu_vulkan_lt2_sky_pvs_culled();
+	int weather_on = weather_precip_active(pt_mode);
 	int weather_half_ready = 0;
 	uint32_t vp_w, vp_h, weather_half_w = 0u, weather_half_h = 0u;
 	int blasts_on = 0, blasts_ready = 0, blasts_half_ready = 0, blasts_ok = 0;
