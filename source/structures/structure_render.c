@@ -101,7 +101,9 @@ symbols in this file:
 #include "structures/structure_bsp_definitions.h"
 #include "structures/structure_visibility.h"
 #include "tag_files/tag_groups.h"
+#include "rasterizer/rasterizer_console_vars.h" /* port: rasterizer_debug_options */
 #include "render_enumerate.h" /* port: port/linux/game/render_enumerate.c */
+#include "world_ao.h" /* port: world_ao_prepass_walked, world_ao_rt_scene_ready */
 int world_rt_pane_traced(short pane); /* port: port/linux/game/world_rt.c */
 
 /* ---------- constants */
@@ -227,6 +229,12 @@ static struct profile_section render_structure_shadows_draw_section =
 
 static short report_dynamic_structure_triangle_failure = TRUE;
 boolean debug_leaf_portals;
+/* port: Wave 73D - when Pure PT VisBuf skips opaque D3D8 BSP rendering, only
+transparent BSP surfaces (plus 1 opaque fog-probe surface if a fog screen is
+active) are populated into dynamic_triangles; render.environment_surface_flags
+and render.environment_surface_count stay intact for any fallback pass */
+static boolean environment_triangles_pt_filtered = FALSE;
+static long environment_filtered_surface_count = 0;
 
 /* ---------- public code */
 
@@ -937,10 +945,225 @@ void structure_render_shadow_receivers_new_map(
 	return;
 }
 
-void structure_render_preprocess(
+static boolean structure_render_pt_skip_opaque_triangles(
+	void)
+{
+	return render.environment_surface_count > 0 &&
+		!render.camera.mirrored &&
+		!render_marks_on &&
+		!render_enumerating &&
+		rasterizer_debug_options.drawing_mode == 0 &&
+		rasterizer_debug_options.statistics_mode != 2 &&
+		world_ao_prepass_walked() &&
+		world_ao_rt_scene_ready() &&
+		world_rt_skip_prepass_lightmaps() &&
+		halo_world_rt_pt_skip_d3d8_bsp();
+}
+
+static long structure_render_collect_range_from_bitvector(
+	unsigned long const *surface_flags,
+	long start_surface,
+	long end_surface,
+	long *out_indices,
+	long out_count,
+	long out_capacity,
+	boolean first_only)
+{
+	long word_index;
+	long end_word;
+
+	if (start_surface < 0)
+	{
+		start_surface = 0;
+	}
+	if (start_surface >= end_surface || out_count >= out_capacity)
+	{
+		return out_count;
+	}
+
+	word_index = start_surface / LONG_BITS;
+	end_word = (end_surface - 1) / LONG_BITS;
+
+	for (; word_index <= end_word; word_index++)
+	{
+		unsigned long word = surface_flags[word_index];
+		long base_surface;
+		short bit_index;
+		short end_bit;
+
+		if (!word)
+		{
+			continue;
+		}
+
+		base_surface = word_index * LONG_BITS;
+		bit_index = (base_surface < start_surface) ? (short)(start_surface - base_surface) : 0;
+		end_bit = (base_surface + LONG_BITS > end_surface) ? (short)(end_surface - base_surface) : LONG_BITS;
+
+		for (; bit_index < end_bit; bit_index++)
+		{
+			if (TEST_FLAG(word, bit_index))
+			{
+				if (out_count >= out_capacity)
+				{
+					return out_count;
+				}
+				out_indices[out_count++] = base_surface + bit_index;
+				if (first_only)
+				{
+					return out_count;
+				}
+			}
+		}
+	}
+
+	return out_count;
+}
+
+static boolean structure_render_build_pt_filtered_triangles(
 	void)
 {
 	struct structure_bsp *structure_bsp = global_structure_bsp_get();
+	long surface_limit = structure_bsp->surfaces.count;
+	long filtered_count = 0;
+	long last_surface = -1;
+	boolean need_fog_probe = render.fog.screen != NULL;
+	short lightmap_index;
+
+	for (lightmap_index = 0;
+		lightmap_index < structure_bsp->lightmaps.count;
+		lightmap_index++)
+	{
+		struct structure_lightmap *lightmap = TAG_BLOCK_GET_ELEMENT(
+			&structure_bsp->lightmaps,
+			lightmap_index,
+			struct structure_lightmap);
+		short material_index;
+
+		for (material_index = 0;
+			material_index < lightmap->materials.count;
+			material_index++)
+		{
+			struct structure_material *material = TAG_BLOCK_GET_ELEMENT(
+				&lightmap->materials,
+				material_index,
+				struct structure_material);
+			struct shader *shader;
+			long start_surface;
+			long end_surface;
+			long prev_count;
+			boolean transparent;
+
+			if (material->surface_count <= 0 ||
+				!breakable_surface_extant(material->breakable_surface_index))
+			{
+				continue;
+			}
+
+			shader = shader_definition_get(material->shader.index);
+			transparent = shader_type_is_transparent(shader->base.type);
+
+			if (!transparent && !need_fog_probe)
+			{
+				continue;
+			}
+			if (transparent && world_rt_pane_traced(material->breakable_surface_index))
+			{
+				continue;
+			}
+
+			start_surface = material->first_surface_index;
+			end_surface = start_surface + material->surface_count;
+			if (end_surface > surface_limit)
+			{
+				end_surface = surface_limit;
+			}
+			if (start_surface < 0 || start_surface >= end_surface)
+			{
+				continue;
+			}
+			if (start_surface <= last_surface)
+			{
+				return FALSE;
+			}
+
+			prev_count = filtered_count;
+			filtered_count = structure_render_collect_range_from_bitvector(
+				render.environment_surface_flags,
+				start_surface,
+				end_surface,
+				render.environment_surface_indices,
+				filtered_count,
+				MAXIMUM_RENDERED_ENVIRONMENT_SURFACES,
+				!transparent);
+			if (filtered_count > prev_count)
+			{
+				last_surface = render.environment_surface_indices[filtered_count - 1];
+				if (!transparent)
+				{
+					need_fog_probe = FALSE;
+				}
+			}
+		}
+	}
+
+	environment_triangles_pt_filtered = TRUE;
+	environment_filtered_surface_count = filtered_count;
+	structure_render_globals.environment_triangles_index = NONE;
+
+	if (filtered_count > 0)
+	{
+		long dynamic_triangles_index = rasterizer_dynamic_triangles_new(filtered_count);
+
+		if (dynamic_triangles_index != NONE)
+		{
+			short *triangles = rasterizer_dynamic_triangles_lock(dynamic_triangles_index);
+			long index;
+
+			match_assert(
+				"c:\\halo\\SOURCE\\structures\\structure_render.c",
+				486,
+				triangles);
+
+			for (index = 0; index < filtered_count; index++)
+			{
+				struct structure_surface *surface = TAG_BLOCK_GET_ELEMENT(
+					&structure_bsp->surfaces,
+					render.environment_surface_indices[index],
+					struct structure_surface);
+
+				triangles[0] = surface->vertex_indices[0];
+				triangles[1] = surface->vertex_indices[1];
+				triangles[2] = surface->vertex_indices[2];
+				triangles += NUMBER_OF_VERTICES_PER_TRIANGLE;
+			}
+
+			rasterizer_dynamic_triangles_unlock(dynamic_triangles_index);
+			structure_render_globals.environment_triangles_index = dynamic_triangles_index;
+		}
+		else if (report_dynamic_structure_triangle_failure)
+		{
+			error(_error_silent, "unable to allocate dynamic structure triangles.");
+			report_dynamic_structure_triangle_failure = FALSE;
+		}
+	}
+
+	structure_render_globals.environment_geometry_valid =
+		structure_render_globals.environment_triangles_index != NONE;
+
+	return TRUE;
+}
+
+static void structure_render_ensure_full_environment_triangles(
+	void)
+{
+	if (!environment_triangles_pt_filtered)
+	{
+		return;
+	}
+
+	environment_triangles_pt_filtered = FALSE;
+	environment_filtered_surface_count = 0;
 
 	profile_enter(render_structure_build_triangle_arrays_section);
 
@@ -954,6 +1177,34 @@ void structure_render_preprocess(
 
 	structure_render_globals.environment_geometry_valid =
 		structure_render_globals.environment_triangles_index != NONE;
+
+	return;
+}
+
+void structure_render_preprocess(
+	void)
+{
+	struct structure_bsp *structure_bsp = global_structure_bsp_get();
+
+	environment_triangles_pt_filtered = FALSE;
+	environment_filtered_surface_count = 0;
+
+	profile_enter(render_structure_build_triangle_arrays_section);
+
+	if (!structure_render_pt_skip_opaque_triangles() ||
+		!structure_render_build_pt_filtered_triangles())
+	{
+		structure_render_globals.environment_triangles_index =
+			structure_render_build_dynamic_triangles(
+				render.environment_surface_indices,
+				render.environment_surface_count,
+				render.environment_surface_flags);
+
+		structure_render_globals.environment_geometry_valid =
+			structure_render_globals.environment_triangles_index != NONE;
+	}
+
+	profile_exit(render_structure_build_triangle_arrays_section);
 
 	if (debug_leaf_index >= 0 && debug_leaf_index < structure_bsp->leaf_map.leaves.count)
 	{
@@ -995,30 +1246,34 @@ void structure_render_lightmaps(
 
 	/* port: after world_ao_prepass_end, compose owns opaque lighting and
 	drops lightmap draws (pre-pass draws still run here) */
-	if (!halo_world_rt_compose_owned() && structure_render_globals.environment_geometry_valid)
+	if (!halo_world_rt_compose_owned())
 	{
-		short saved_lightmap_mode = rasterizer_globals.lightmap_mode;
-
-		if (global_structure_bsp_get()->lightmap_group.index == NONE
-			&& !rasterizer_globals.lightmap_mode)
+		structure_render_ensure_full_environment_triangles();
+		if (structure_render_globals.environment_geometry_valid)
 		{
-			rasterizer_globals.lightmap_mode = _rasterizer_lightmap_mode_no_lightmap;
+			short saved_lightmap_mode = rasterizer_globals.lightmap_mode;
+
+			if (global_structure_bsp_get()->lightmap_group.index == NONE
+				&& !rasterizer_globals.lightmap_mode)
+			{
+				rasterizer_globals.lightmap_mode = _rasterizer_lightmap_mode_no_lightmap;
+			}
+
+			rasterizer_environment_lightmaps_begin();
+
+			structure_render_pass(
+				render.environment_surface_indices,
+				render.environment_surface_count,
+				structure_render_globals.environment_triangles_index,
+				rasterizer_environment_lightmap_begin,
+				rasterizer_environment_lightmap_draw,
+				rasterizer_environment_lightmap_end,
+				NULL);
+
+			rasterizer_environment_lightmaps_end();
+
+			rasterizer_globals.lightmap_mode = saved_lightmap_mode;
 		}
-
-		rasterizer_environment_lightmaps_begin();
-
-		structure_render_pass(
-			render.environment_surface_indices,
-			render.environment_surface_count,
-			structure_render_globals.environment_triangles_index,
-			rasterizer_environment_lightmap_begin,
-			rasterizer_environment_lightmap_draw,
-			rasterizer_environment_lightmap_end,
-			NULL);
-
-		rasterizer_environment_lightmaps_end();
-
-		rasterizer_globals.lightmap_mode = saved_lightmap_mode;
 	}
 
 	profile_exit(render_structure_lightmaps_section);
@@ -1047,21 +1302,24 @@ void structure_render_diffuse_texture(
 
 	/* port: skip classic diffuse texture pass when compose owns opaque
 	lighting, while always running the pre-pass structure_render_materials */
-	if ((!halo_world_rt_compose_owned() || structure_render_material_pass) &&
-		structure_render_globals.environment_geometry_valid)
+	if (!halo_world_rt_compose_owned() || structure_render_material_pass)
 	{
-		rasterizer_environment_diffuse_textures_begin();
+		structure_render_ensure_full_environment_triangles();
+		if (structure_render_globals.environment_geometry_valid)
+		{
+			rasterizer_environment_diffuse_textures_begin();
 
-		structure_render_pass(
-			render.environment_surface_indices,
-			render.environment_surface_count,
-			structure_render_globals.environment_triangles_index,
-			NULL,
-			rasterizer_environment_diffuse_texture_draw,
-			NULL,
-			NULL);
+			structure_render_pass(
+				render.environment_surface_indices,
+				render.environment_surface_count,
+				structure_render_globals.environment_triangles_index,
+				NULL,
+				rasterizer_environment_diffuse_texture_draw,
+				NULL,
+				NULL);
 
-		rasterizer_environment_diffuse_textures_end();
+			rasterizer_environment_diffuse_textures_end();
+		}
 	}
 
 	profile_exit(render_structure_diffuse_textures_section);
@@ -1073,30 +1331,34 @@ void structure_render_specular_lightmaps(
 	void)
 {
 	/* port: compose owns opaque specular lighting */
-	if (!halo_world_rt_compose_owned() && structure_render_globals.environment_geometry_valid)
+	if (!halo_world_rt_compose_owned())
 	{
-		short saved_lightmap_mode = rasterizer_globals.lightmap_mode;
-
-		if (global_structure_bsp_get()->lightmap_group.index == NONE
-			&& !rasterizer_globals.lightmap_mode)
+		structure_render_ensure_full_environment_triangles();
+		if (structure_render_globals.environment_geometry_valid)
 		{
-			rasterizer_globals.lightmap_mode = _rasterizer_lightmap_mode_no_lightmap;
+			short saved_lightmap_mode = rasterizer_globals.lightmap_mode;
+
+			if (global_structure_bsp_get()->lightmap_group.index == NONE
+				&& !rasterizer_globals.lightmap_mode)
+			{
+				rasterizer_globals.lightmap_mode = _rasterizer_lightmap_mode_no_lightmap;
+			}
+
+			rasterizer_environment_specular_lightmaps_begin();
+
+			structure_render_pass(
+				render.environment_surface_indices,
+				render.environment_surface_count,
+				structure_render_globals.environment_triangles_index,
+				rasterizer_environment_specular_lightmap_begin,
+				rasterizer_environment_specular_lightmap_draw,
+				rasterizer_environment_specular_lightmap_end,
+				NULL);
+
+			rasterizer_environment_specular_lightmaps_end();
+
+			rasterizer_globals.lightmap_mode = saved_lightmap_mode;
 		}
-
-		rasterizer_environment_specular_lightmaps_begin();
-
-		structure_render_pass(
-			render.environment_surface_indices,
-			render.environment_surface_count,
-			structure_render_globals.environment_triangles_index,
-			rasterizer_environment_specular_lightmap_begin,
-			rasterizer_environment_specular_lightmap_draw,
-			rasterizer_environment_specular_lightmap_end,
-			NULL);
-
-		rasterizer_environment_specular_lightmaps_end();
-
-		rasterizer_globals.lightmap_mode = saved_lightmap_mode;
 	}
 
 	return;
@@ -1106,20 +1368,24 @@ void structure_render_reflection_lightmap_masks(
 	void)
 {
 	/* port: compose owns opaque reflection masking */
-	if (!halo_world_rt_compose_owned() && structure_render_globals.environment_geometry_valid)
+	if (!halo_world_rt_compose_owned())
 	{
-		rasterizer_environment_reflection_lightmap_masks_begin();
+		structure_render_ensure_full_environment_triangles();
+		if (structure_render_globals.environment_geometry_valid)
+		{
+			rasterizer_environment_reflection_lightmap_masks_begin();
 
-		structure_render_pass(
-			render.environment_surface_indices,
-			render.environment_surface_count,
-			structure_render_globals.environment_triangles_index,
-			rasterizer_environment_reflection_lightmap_mask_begin,
-			rasterizer_environment_reflection_lightmap_mask_draw,
-			rasterizer_environment_reflection_lightmap_mask_end,
-			NULL);
+			structure_render_pass(
+				render.environment_surface_indices,
+				render.environment_surface_count,
+				structure_render_globals.environment_triangles_index,
+				rasterizer_environment_reflection_lightmap_mask_begin,
+				rasterizer_environment_reflection_lightmap_mask_draw,
+				rasterizer_environment_reflection_lightmap_mask_end,
+				NULL);
 
-		rasterizer_environment_reflection_lightmap_masks_end();
+			rasterizer_environment_reflection_lightmap_masks_end();
+		}
 	}
 
 	return;
@@ -1129,20 +1395,24 @@ void structure_render_reflection_mirrors(
 	void)
 {
 	/* port: compose owns opaque structure reflections including dynamic mirrors */
-	if (!halo_world_rt_compose_owned() && structure_render_globals.environment_geometry_valid)
+	if (!halo_world_rt_compose_owned())
 	{
-		rasterizer_environment_reflection_mirrors_begin();
+		structure_render_ensure_full_environment_triangles();
+		if (structure_render_globals.environment_geometry_valid)
+		{
+			rasterizer_environment_reflection_mirrors_begin();
 
-		structure_render_pass(
-			render.environment_surface_indices,
-			render.environment_surface_count,
-			structure_render_globals.environment_triangles_index,
-			NULL,
-			rasterizer_environment_reflection_mirror_draw,
-			NULL,
-			NULL);
+			structure_render_pass(
+				render.environment_surface_indices,
+				render.environment_surface_count,
+				structure_render_globals.environment_triangles_index,
+				NULL,
+				rasterizer_environment_reflection_mirror_draw,
+				NULL,
+				NULL);
 
-		rasterizer_environment_reflection_mirrors_end();
+			rasterizer_environment_reflection_mirrors_end();
+		}
 	}
 
 	return;
@@ -1154,20 +1424,24 @@ void structure_render_reflections(
 	profile_enter(render_structure_reflections_section);
 
 	/* port: compose owns opaque structure reflections */
-	if (!halo_world_rt_compose_owned() && structure_render_globals.environment_geometry_valid)
+	if (!halo_world_rt_compose_owned())
 	{
-		rasterizer_environment_reflections_begin();
+		structure_render_ensure_full_environment_triangles();
+		if (structure_render_globals.environment_geometry_valid)
+		{
+			rasterizer_environment_reflections_begin();
 
-		structure_render_pass(
-			render.environment_surface_indices,
-			render.environment_surface_count,
-			structure_render_globals.environment_triangles_index,
-			NULL,
-			rasterizer_environment_reflection_draw,
-			NULL,
-			NULL);
+			structure_render_pass(
+				render.environment_surface_indices,
+				render.environment_surface_count,
+				structure_render_globals.environment_triangles_index,
+				NULL,
+				rasterizer_environment_reflection_draw,
+				NULL,
+				NULL);
 
-		rasterizer_environment_reflections_end();
+			rasterizer_environment_reflections_end();
+		}
 	}
 
 	profile_exit(render_structure_reflections_section);
@@ -1182,11 +1456,15 @@ void structure_render_transparent_geometry(
 
 	if (structure_render_globals.environment_geometry_valid)
 	{
+		long surface_count = environment_triangles_pt_filtered ?
+			environment_filtered_surface_count :
+			render.environment_surface_count;
+
 		rasterizer_environment_transparent_geometry_begin();
 
 		structure_render_pass(
 			render.environment_surface_indices,
-			render.environment_surface_count,
+			surface_count,
 			structure_render_globals.environment_triangles_index,
 			NULL,
 			NULL,
@@ -1209,20 +1487,24 @@ void structure_render_fog(
 	/* port: compose applies fog from xgpu_backend_fog (including
 	atmosphere-dominant eye share in planar[2]); classic structure fog pass
 	would be dropped by fog_pass_take on the host */
-	if (!halo_world_rt_compose_owned() && structure_render_globals.environment_geometry_valid)
+	if (!halo_world_rt_compose_owned())
 	{
-		rasterizer_environment_fog_begin();
+		structure_render_ensure_full_environment_triangles();
+		if (structure_render_globals.environment_geometry_valid)
+		{
+			rasterizer_environment_fog_begin();
 
-		structure_render_pass(
-			render.environment_surface_indices,
-			render.environment_surface_count,
-			structure_render_globals.environment_triangles_index,
-			NULL,
-			rasterizer_environment_fog_draw,
-			NULL,
-			NULL);
+			structure_render_pass(
+				render.environment_surface_indices,
+				render.environment_surface_count,
+				structure_render_globals.environment_triangles_index,
+				NULL,
+				rasterizer_environment_fog_draw,
+				NULL,
+				NULL);
 
-		rasterizer_environment_fog_end();
+			rasterizer_environment_fog_end();
+		}
 	}
 
 	profile_exit(render_structure_fog_section);
@@ -1331,7 +1613,8 @@ static void structure_render_fog_screen_probe(
 void structure_render_fog_screen(
 	void)
 {
-	if (structure_render_globals.environment_geometry_valid)
+	if (structure_render_globals.environment_geometry_valid ||
+		environment_triangles_pt_filtered)
 	{
 		int draw_mode;
 
@@ -1340,21 +1623,34 @@ void structure_render_fog_screen(
 		draw_mode = rasterizer_environment_fog_screen_draws_environment();
 		if (draw_mode == 2)
 		{
-			structure_render_fog_screen_probe(
-				render.environment_surface_indices,
-				render.environment_surface_count,
-				structure_render_globals.environment_triangles_index);
+			if (!structure_render_globals.environment_geometry_valid)
+			{
+				structure_render_ensure_full_environment_triangles();
+			}
+			if (structure_render_globals.environment_geometry_valid)
+			{
+				structure_render_fog_screen_probe(
+					render.environment_surface_indices,
+					environment_triangles_pt_filtered ?
+						environment_filtered_surface_count :
+						render.environment_surface_count,
+					structure_render_globals.environment_triangles_index);
+			}
 		}
 		else if (draw_mode)
 		{
-			structure_render_pass(
-				render.environment_surface_indices,
-				render.environment_surface_count,
-				structure_render_globals.environment_triangles_index,
-				NULL,
-				rasterizer_environment_fog_screen_draw,
-				NULL,
-				NULL);
+			structure_render_ensure_full_environment_triangles();
+			if (structure_render_globals.environment_geometry_valid)
+			{
+				structure_render_pass(
+					render.environment_surface_indices,
+					render.environment_surface_count,
+					structure_render_globals.environment_triangles_index,
+					NULL,
+					rasterizer_environment_fog_screen_draw,
+					NULL,
+					NULL);
+			}
 		}
 
 		rasterizer_environment_fog_screen_end();
@@ -1364,21 +1660,34 @@ void structure_render_fog_screen(
 		draw_mode = rasterizer_environment_fog_screen_draws_environment();
 		if (draw_mode == 2)
 		{
-			structure_render_fog_screen_probe(
-				render.environment_surface_indices,
-				render.environment_surface_count,
-				structure_render_globals.environment_triangles_index);
+			if (!structure_render_globals.environment_geometry_valid)
+			{
+				structure_render_ensure_full_environment_triangles();
+			}
+			if (structure_render_globals.environment_geometry_valid)
+			{
+				structure_render_fog_screen_probe(
+					render.environment_surface_indices,
+					environment_triangles_pt_filtered ?
+						environment_filtered_surface_count :
+						render.environment_surface_count,
+					structure_render_globals.environment_triangles_index);
+			}
 		}
 		else if (draw_mode)
 		{
-			structure_render_pass(
-				render.environment_surface_indices,
-				render.environment_surface_count,
-				structure_render_globals.environment_triangles_index,
-				NULL,
-				rasterizer_environment_fog_screen_draw,
-				NULL,
-				NULL);
+			structure_render_ensure_full_environment_triangles();
+			if (structure_render_globals.environment_geometry_valid)
+			{
+				structure_render_pass(
+					render.environment_surface_indices,
+					render.environment_surface_count,
+					structure_render_globals.environment_triangles_index,
+					NULL,
+					rasterizer_environment_fog_screen_draw,
+					NULL,
+					NULL);
+			}
 		}
 
 		rasterizer_environment_fog_screen_end();
@@ -1420,6 +1729,7 @@ void structure_render_specular_light(
 	}
 	else
 	{
+		structure_render_ensure_full_environment_triangles();
 		environment_triangles_index = structure_render_globals.environment_triangles_index;
 		environment_surface_count = render.environment_surface_count;
 		environment_surface_indices = render.environment_surface_indices;
@@ -1488,6 +1798,7 @@ void structure_render_diffuse_light(
 	}
 	else
 	{
+		structure_render_ensure_full_environment_triangles();
 		environment_triangles_index = structure_render_globals.environment_triangles_index;
 		environment_surface_count = render.environment_surface_count;
 		environment_surface_indices = render.environment_surface_indices;
@@ -1540,6 +1851,7 @@ void structure_render_shadow(
 	surfaces, those the window draws (port/linux/game/render_enumerate.c) */
 	if (render_enumerating)
 	{
+		structure_render_ensure_full_environment_triangles();
 		if (structure_render_globals.environment_triangles_index != NONE)
 		{
 			structure_render_pass(

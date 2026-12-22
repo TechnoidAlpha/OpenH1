@@ -102,6 +102,7 @@ symbols in this file:
 #include "objects/object_lights_rendering.h"
 #include "objects/widgets/widgets.h"
 #include "units/units.h"
+#include "models/model_definitions.h"
 #include "models/models.h"
 #include "shaders/shader_definitions.h"
 #include "shaders/shaders.h"
@@ -156,6 +157,13 @@ enum
 {
 	_render_model_shadow_bit = 1,
 	_render_model_no_planar_fog_bit,
+};
+
+enum
+{
+	_render_objects_shader_type_transparent_plasma = 10,
+	_render_objects_cortana_model_node_list_checksum = 124371095,
+	PT_FAST_PROJECTILES_MASK = 63,
 };
 
 enum
@@ -332,13 +340,69 @@ static boolean render_objects_pt_opaque_lit = FALSE;
 opaque world models already rasterized from rt.meshes[] skip redundant D3D8
 MODELS submission (Wave 16A; kill-switch HALO_PT_SKIP_D3D8_MODELS=0) */
 static boolean render_objects_pt_visbuf_skip_opaque = FALSE;
+/* port: Wave 73D - neutral lighting supplied to Pure PT objects whose active
+draws never read classic CPU lighting (or are lit by the live RT/PT 3D light
+grid on the GPU), plus a small table of recently drawn PT-fast projectiles so
+render_objects_port_last_lighting() still serves deletion ghosts cleanly */
+static struct render_lighting render_objects_pt_neutral_lighting;
+static boolean render_objects_pt_neutral_lighting_valid = FALSE;
+static long render_objects_pt_fast_projectiles[PT_FAST_PROJECTILES_MASK + 1];
 
-/* port: whether an object hierarchy can read classic struct render_lighting
-when pure PT owns opaque model shading: projectiles (and their deletion ghosts
-in render_interpolation.c), widgets needing lighting (flags), active modifier
-shaders (shields/effects), self-occluding transparency (Cortana), active
-camouflage, or any model with transparent / alpha-blended decal / Cortana /
-non-opaque shaders */
+static void render_objects_pt_fast_projectiles_reset(
+	void)
+{
+	short index;
+
+	for (index = 0; index <= PT_FAST_PROJECTILES_MASK; index++)
+	{
+		render_objects_pt_fast_projectiles[index] = NONE;
+	}
+
+	return;
+}
+
+static void render_objects_pt_neutral_lighting_prepare(
+	struct structure_bsp const *bsp)
+{
+	if (bsp &&
+		bsp->default_lighting.ambient_color.red != 0.0f &&
+		bsp->default_lighting.distant_light_count >= 0 &&
+		bsp->default_lighting.distant_light_count <= MAXIMUM_RENDERED_DISTANT_LIGHTS)
+	{
+		render_objects_pt_neutral_lighting = bsp->default_lighting;
+	}
+	else
+	{
+		render_objects_pt_neutral_lighting = default_object_lighting;
+	}
+	render_objects_pt_neutral_lighting.point_light_count = 0;
+	render_objects_pt_neutral_lighting.point_light_indices[0] = 0;
+	render_objects_pt_neutral_lighting.point_light_indices[1] = 0;
+	render_objects_pt_neutral_lighting.own_lights_low = 0;
+	render_objects_pt_neutral_lighting.own_lights_high = 0;
+	render_objects_pt_neutral_lighting_valid = TRUE;
+
+	return;
+}
+
+/* port: whether an object hierarchy requires classic CPU struct render_lighting
+(5-ray BSP probe + O(N_objects * N_lights) dynamic light search) under pure PT:
+- Widgets needing lighting (CTF flags), Cortana self-occluding transparency,
+  active camouflage, and non-plasma custom modifier shaders always keep classic
+  lighting.
+- Plasma modifier shaders (_shader_type_transparent_plasma: shield hit flashes
+  and overshields) use vsh 15 and overwrite c[-84..-76], reading zero fields of
+  render_lighting; model-less projectiles (bullets, plasma bolts, pellets) never
+  call render_model() or record deletion ghosts.
+- Under Mode 2 VisBuf PT (render_objects_pt_visbuf_skip_opaque: primary window,
+  non-mirrored, RT scene and volumetric light grid live, not Classic/VR/Photo
+  Mode), opaque model parts are shaded by VisBuf PT, unlit transparents (AR ammo
+  counter, compass, shield lights, plasma gauges, needler glow) read zero
+  lighting constants, and lit transparents / alpha-blended model decals are lit
+  directly by the live RT/PT 3D volumetric light grid (lt_light_combiners and
+  lt_forward_add), so combat bots, weapons, vehicles, and projectiles skip the
+  CPU lighting thrash while preserving local first-person legs, camo, flags, and
+  Cortana intact. */
 static boolean object_tree_needs_classic_lighting(
 	long object_index)
 {
@@ -347,23 +411,32 @@ static boolean object_tree_needs_classic_lighting(
 		struct object_datum *object = object_get(object_index);
 		struct object_definition *definition = object_definition_get(object->definition_index);
 
-		if (object->object.type == _object_type_projectile)
-			return TRUE;
 		if (widgets_need_lighting(object->object.first_widget_index))
+			return TRUE;
+		if (object->object.type == _object_type_projectile &&
+			!render_objects_pt_visbuf_skip_opaque &&
+			definition->object.model.index != NONE)
 			return TRUE;
 		if (!TEST_FLAG(object->object.flags, _object_invisible_bit))
 		{
+			if (object_is_first_person_camera(object_index))
+				return TRUE;
 			if (definition->object.modifier_shader.index != NONE)
 			{
 				struct shader const *mod_shader = shader_definition_get(
 					definition->object.modifier_shader.index);
-				real const *fn_values = render_interpolation_object_function_values(object_index);
-				real const *mod_values = TEST_FLAG(_object_mask_unit, object->object.type) ?
-					overshield_effect_values(object_index, fn_values, FALSE) :
-					fn_values;
 
-				if (rasterizer_model_modifier_shader_active(mod_shader, mod_values))
-					return TRUE;
+				if (mod_shader &&
+					mod_shader->base.type != _render_objects_shader_type_transparent_plasma)
+				{
+					real const *fn_values = render_interpolation_object_function_values(object_index);
+					real const *mod_values = TEST_FLAG(_object_mask_unit, object->object.type) ?
+						overshield_effect_values(object_index, fn_values, FALSE) :
+						fn_values;
+
+					if (rasterizer_model_modifier_shader_active(mod_shader, mod_values))
+						return TRUE;
+				}
 			}
 			if (TEST_FLAG(definition->object.flags, _object_transparency_self_occludes_bit))
 				return TRUE;
@@ -374,9 +447,21 @@ static boolean object_tree_needs_classic_lighting(
 				if (render_interpolation_unit_camouflage(object_index, &super_amount) > 0.f)
 					return TRUE;
 			}
-			if (definition->object.model.index != NONE &&
-				model_needs_classic_lighting(definition->object.model.index))
-				return TRUE;
+			if (definition->object.model.index != NONE)
+			{
+				if (render_objects_pt_visbuf_skip_opaque)
+				{
+					struct model const *model = model_definition_get(definition->object.model.index);
+
+					if (!model ||
+						model->node_list_checksum == _render_objects_cortana_model_node_list_checksum)
+						return TRUE;
+				}
+				else if (model_needs_classic_lighting(definition->object.model.index))
+				{
+					return TRUE;
+				}
+			}
 		}
 		if (object->object.first_child_object_index != NONE &&
 			object_tree_needs_classic_lighting(object->object.first_child_object_index))
@@ -405,6 +490,8 @@ void render_objects_initialize_for_new_map(
 	void)
 {
 	data_make_valid(cached_object_render_states);
+	render_objects_pt_fast_projectiles_reset();
+	render_objects_pt_neutral_lighting_valid = FALSE;
 
 	return;
 }
@@ -416,6 +503,8 @@ void render_objects_dispose_from_old_map(
 	{
 		data_make_invalid(cached_object_render_states);
 	}
+	render_objects_pt_fast_projectiles_reset();
+	render_objects_pt_neutral_lighting_valid = FALSE;
 
 	return;
 }
@@ -463,6 +552,14 @@ boolean render_objects_port_last_lighting(
 		!datum_try_and_get(cached_object_render_states, object->object.cached_render_state_index) ||
 		object_render_state_get(object->object.cached_render_state_index)->object_index != object_index)
 	{
+		if (render_objects_pt_neutral_lighting_valid &&
+			render_objects_pt_fast_projectiles[
+				DATUM_INDEX_TO_ABSOLUTE_INDEX(object_index) & PT_FAST_PROJECTILES_MASK] ==
+				object_index)
+		{
+			*lighting = render_objects_pt_neutral_lighting;
+			return TRUE;
+		}
 		return FALSE;
 	}
 	*lighting = object_render_state_get(object->object.cached_render_state_index)->lighting;
@@ -1741,23 +1838,21 @@ static void render_object(
 
 			if (needs_lighting)
 			{
-				/* port: under pure PT (HALO_PT=1) on a lit-live map, opaque-only
-				object hierarchies never read classic render_lighting (material_draw.frag
-				overwrites v1 from the hit table and compose.frag ignores model_still_light).
-				Skip lights_prepare_for_object_static/dynamic and per-frame lighting
-				interpolation, supplying a clean neutral default lighting struct instead. */
+				/* port: under pure PT (HALO_PT=1) on a lit-live map, skip classic
+				CPU lighting (lights_prepare_for_object_static/dynamic and cache
+				interpolation) for hierarchies that do not consume classic CPU
+				lighting, supplying the map's neutral lighting struct instead. */
 				if (render_objects_pt_opaque_lit &&
 					!object_tree_needs_classic_lighting(data->object_index))
 				{
-					static struct render_lighting pt_neutral_lighting;
-					static boolean pt_neutral_initialized = FALSE;
-
-					if (!pt_neutral_initialized)
+					data->lighting = &render_objects_pt_neutral_lighting;
+					if (object->object.type == _object_type_projectile &&
+						definition->object.model.index != NONE)
 					{
-						pt_neutral_lighting = default_object_lighting;
-						pt_neutral_initialized = TRUE;
+						render_objects_pt_fast_projectiles[
+							DATUM_INDEX_TO_ABSOLUTE_INDEX(data->object_index) &
+								PT_FAST_PROJECTILES_MASK] = data->object_index;
 					}
-					data->lighting = &pt_neutral_lighting;
 				}
 				else
 				{
@@ -1818,6 +1913,7 @@ static void process_rendered_objects(
 		if (bsp && bsp->lightmaps.count > 0)
 		{
 			render_objects_pt_opaque_lit = TRUE;
+			render_objects_pt_neutral_lighting_prepare(bsp);
 			if (!debug_objects &&
 				!render_marks_on &&
 				!render_enumerating &&
