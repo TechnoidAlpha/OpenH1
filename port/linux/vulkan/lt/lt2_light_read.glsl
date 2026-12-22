@@ -592,7 +592,8 @@ void lt2_light_both(Lt2Read r, ivec2 pixel, out vec4 left, out vec4 right, out v
         else
         {
             left = texelFetch(lt2_read_light, pixel, 0);
-            right = texelFetch(lt2_read_light, pixel + ivec2(r.width, 0), 0);
+            right = (textureSize(lt2_read_light, 0).x >= 2 * r.width) ?
+                texelFetch(lt2_read_light, pixel + ivec2(r.width, 0), 0) : vec4(0.0);
         }
         if ((r.flags & LT2_READ_AIR) != 0u)
         {

@@ -815,34 +815,69 @@ int pt_rr_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass
 		xgpu_vulkan_lt2_air_async_wait();
 		/* Pre-allocate and pre-bind known frame images before the first compute dispatch
 		 * opens lt2_section(), eliminating mid-frame ALL_COMMANDS section close/reopen stalls. */
+		if (path_traced && !photo_accum && lt2_pt.wavefront && !lt2_pt.reference && lt2_pt.bounces == 1 &&
+			lt2_pt.samples <= 3 && xgpu_vulkan_lt2_bake_lattice())
+			(void)pt_wf_ensure_images(&frame, pt_rr, &wf_rr_guides, NULL, NULL, NULL);
 		{
 			struct xgpu_vulkan_capabilities caps;
 			int rr_r11_final = 0;
+			int skip_final;
+			int rr_single_width = 0;
+			uint8_t final_format;
+			uint32_t final_w, final_h;
 
 			xgpu_vulkan_capabilities(&caps);
 			rr_r11_final = pt_rr && lt2_pt.compose_into &&
 				caps.r11g11b10f_material;
-			uint8_t final_format = (path_traced && !photo_accum && !lt2_pt.reference) ?
+			final_format = (path_traced && !photo_accum && !lt2_pt.reference) ?
 				(rr_r11_final ? XGPU_VULKAN_FORMAT_R11G11B10F : XGPU_VULKAN_FORMAT_RGBA16F) :
 				XGPU_VULKAN_FORMAT_RGBA32F;
 			/* Wave 67: When wavefront PT uses fused_resolve + half_res_buf (QUAD_DI=1),
 			 * nothing reads or writes LT2_IMAGE_FINAL; allocate a 1x1 placeholder instead of
 			 * 126.6 MiB (4K) / 56.3 MiB (1440p) of dead RGBA16F VRAM. */
-			int skip_final = path_traced && !photo_accum && !lt2_pt.reference && !pt_rr && lt2_pt.wavefront &&
+			skip_final = path_traced && !photo_accum && !lt2_pt.reference && !pt_rr && lt2_pt.wavefront &&
 				lt2_pt.fused_resolve_on && lt2_pt.bounces == 1 &&
 				lt2_pt.samples <= 3 && xgpu_vulkan_lt2_bake_lattice() && pt_wf_use_half_res_buf(&frame, 0);
+			/* Wave 74B: Under DLSS-RR fused compose, lt2_pt.spec_half_unwritten = 1 leaves
+			 * [W..2*W-1] completely unwritten and unread (both compose_rr and resolve_rr gate
+			 * spec_px writes on !compose_out, rt_bounce_add reads [0..W-1] only, and
+			 * compose_pt.frag skips [W..2*W-1] via no_spec_half). Allocate single-width
+			 * W x (H+1), halving lt2_state.final VRAM (-31.7 MiB @ 4K, -14.1 MiB @ 1440p). */
+			if (!skip_final && path_traced && !photo_accum && !lt2_pt.reference && pt_rr && wf_rr_guides &&
+				lt2_pt.wavefront && lt2_pt.fused_resolve_on && lt2_pt.unified_di_on &&
+				lt2_pt.bounces == 1 && lt2_pt.samples <= 3 && frame.scale == 1 && frame.width >= 9u &&
+				xgpu_vulkan_lt2_bake_lattice() &&
+				frame.inputs == lt2_pt.di_surf[lt2_pt.di_parity ^ 1] &&
+				xgpu_vulkan_lt_guides_image() == lt2_pt.wf_mat && lt2_pt.di_surf[lt2_pt.di_parity ^ 1])
+			{
+				const struct pt_config *cfg = pt_config_get();
 
-			lt2_state.final = xgpu_vulkan_lt2_image(lt2_state.final, final_format,
-				skip_final ? 1u : frame.width * 2u, skip_final ? 1u : frame.height + 1u);
+				if (cfg->fused_compose && !cfg->highlight_view && lt2_pt.compose_into &&
+					xgpu_vulkan_image_storage(lt2_pt.compose_into))
+				{
+					const struct xgpu_vulkan_image_description *cd = xgpu_vulkan_image_description(lt2_pt.compose_into);
+					uint32_t rect_w = (uint32_t)(frame.rectangle[2] - frame.rectangle[0]);
+					uint32_t rect_h = (uint32_t)(frame.rectangle[3] - frame.rectangle[1]);
+					uint32_t spp = lt2_pt.samples ? (uint32_t)lt2_pt.samples : 2u;
+					uint32_t stripe_h = (rect_w && rect_h) ? lt2_core_wf_stripe_height(rect_w, rect_h, spp,
+						lt2_pt.ray_sort_on, lt2_pt.wf_stripe_explicit ? lt2_pt.wf_stripe_rows : 0u,
+						lt2_state.max_storage_buffer_range, lt2_state.local_vram) : 0u;
+
+					if (cd && cd->width == frame.full_width && cd->height == frame.full_height &&
+						stripe_h >= rect_h)
+						rr_single_width = 1;
+				}
+			}
+
+			final_w = skip_final ? 1u : (rr_single_width ? frame.width : frame.width * 2u);
+			final_h = skip_final ? 1u : (frame.height + 1u);
+			lt2_state.final = xgpu_vulkan_lt2_image(lt2_state.final, final_format, final_w, final_h);
 			lt2_state.meta = xgpu_vulkan_lt2_image(lt2_state.meta, XGPU_VULKAN_FORMAT_RGBA32F, 16u, 1u);
 		}
 		if (!lt2_state.final || !lt2_state.meta)
 			return 0;
 		xgpu_vulkan_lt2_set_image(&frame, LT2_IMAGE_FINAL, lt2_state.final);
 		xgpu_vulkan_lt2_set_image(&frame, LT2_IMAGE_META, lt2_state.meta);
-		if (path_traced && !photo_accum && lt2_pt.wavefront && !lt2_pt.reference && lt2_pt.bounces == 1 &&
-			lt2_pt.samples <= 3 && xgpu_vulkan_lt2_bake_lattice())
-			(void)pt_wf_ensure_images(&frame, pt_rr, &wf_rr_guides, NULL, NULL, NULL);
 		/* Pure linear HDR end-to-end for all lattice PT frames (DLSS-RR, FSR, ReBLUR, native resolve):
 		 * Wavefront PT / compose_pt -> pure linear HDR -> RT glass/water & linear 3D transparents ->
 		 * single clean tonemap. Encoded in common.sky[1] (bit 0 = pt_linear, bit 1 = sky_already_linear)
@@ -1030,9 +1065,24 @@ int pt_rr_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass
 			if (photo_accum || !pt_wf_trace(&frame, groups, rr, &args, &rr_guides_done, air_deferred ? &air_kicked : NULL))
 			{
 				int pt_writes[2] = { LT2_IMAGE_FINAL, LT2_IMAGE_META };
+				const struct xgpu_vulkan_image_description *fd = xgpu_vulkan_image_description(lt2_state.final);
 
 				if (!photo_accum)
 					rr = 0;
+				/* Ensure full 2*W x (H+1) LT2_IMAGE_FINAL before falling back to lt2_pt.comp
+				 * if Wavefront PT unexpectedly failed after allocating 1x1 or single-width final. */
+				if (!fd || fd->width < frame.width * 2u || fd->height < frame.height + 1u)
+				{
+					uint8_t fb_fmt = (!photo_accum && !lt2_pt.reference) ?
+						XGPU_VULKAN_FORMAT_RGBA16F : XGPU_VULKAN_FORMAT_RGBA32F;
+
+					lt2_state.final = xgpu_vulkan_lt2_image(lt2_state.final, fb_fmt,
+						frame.width * 2u, frame.height + 1u);
+					if (!lt2_state.final)
+						return 0;
+					xgpu_vulkan_lt2_set_image(&frame, LT2_IMAGE_FINAL, lt2_state.final);
+					lt2_state.light_read.light = lt2_state.final;
+				}
 				if (!xgpu_vulkan_lt2_dispatch(&frame, "lt2_pt.comp", groups, &args, sizeof(args), pt_writes, 2))
 				{
 					host_logf(HOST_LOG_WARN, "vulkan: source-lit path tracing dispatch failed");

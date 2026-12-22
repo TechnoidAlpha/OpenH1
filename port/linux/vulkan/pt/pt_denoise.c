@@ -160,6 +160,7 @@ void pt_denoise_reserve_transients(const struct xgpu_vulkan_lt2_frame *frame, in
 	struct xgpu_vulkan_capabilities caps;
 	uint8_t r11_fmt;
 	uint32_t atrous_first_phase;
+	int pass_count;
 
 	if (rr || !pt_denoise_enabled() || !frame || !frame->width || !frame->height)
 	{
@@ -173,6 +174,7 @@ void pt_denoise_reserve_transients(const struct xgpu_vulkan_lt2_frame *frame, in
 	}
 	xgpu_vulkan_capabilities(&caps);
 	r11_fmt = caps.r11g11b10f_material ? XGPU_VULKAN_FORMAT_R11G11B10F : XGPU_VULKAN_FORMAT_RGBA16F;
+	pass_count = pt_denoise_pass_count(frame->width, caps.pt_recommended);
 	/* Wave 49A: When banded scheduling interleaves temporal (Phase 2) and A-Trous
 	 * (Phase 3) band-by-band, A-Trous scratch images must NOT alias Phase-2 inputs
 	 * (wf_prim_rad / wf_half_mat / wf_indirect_half) that later bands' temporal
@@ -181,19 +183,30 @@ void pt_denoise_reserve_transients(const struct xgpu_vulkan_lt2_frame *frame, in
 		? PT_PHASE_BOUNCE_TO_TEMPORAL : PT_PHASE_DENOISE_ATROUS;
 	pt_transient_pool_reserve(PT_TRANSIENT_ATROUS_DIFF_0, r11_fmt, frame->width, frame->height,
 		atrous_first_phase, PT_PHASE_DENOISE_ATROUS);
-	pt_transient_pool_reserve(PT_TRANSIENT_ATROUS_DIFF_1, r11_fmt, frame->width, frame->height,
-		atrous_first_phase, PT_PHASE_DENOISE_ATROUS);
 	pt_transient_pool_reserve(PT_TRANSIENT_ATROUS_SPEC_0, r11_fmt, frame->width, frame->height,
-		atrous_first_phase, PT_PHASE_DENOISE_ATROUS);
-	pt_transient_pool_reserve(PT_TRANSIENT_ATROUS_SPEC_1, r11_fmt, frame->width, frame->height,
 		atrous_first_phase, PT_PHASE_DENOISE_ATROUS);
 	/* Wave 42A + 48C: Compact 2 B/px RG8 log2-std variance. Pass 0 reads variance directly
 	 * from MALL-hot reblur_mom[next].ga, so BOTH atrous_var[0] and atrous_var[1] live strictly
 	 * inside [atrous_first_phase, PT_PHASE_DENOISE_ATROUS]. */
 	pt_transient_pool_reserve(PT_TRANSIENT_ATROUS_VAR_0, denoise_len_fmt, frame->width, frame->height,
 		atrous_first_phase, PT_PHASE_DENOISE_ATROUS);
-	pt_transient_pool_reserve(PT_TRANSIENT_ATROUS_VAR_1, denoise_len_fmt, frame->width, frame->height,
-		atrous_first_phase, PT_PHASE_DENOISE_ATROUS);
+	/* Wave 74B: 2-pass ReBLUR (<=960w / Steam Deck) only writes atrous_*[0] (acquire_n = 3)
+	 * and never acquires or touches atrous_*[1]; skip reserving 10 B/px of dead scratch VRAM. */
+	if (pass_count >= 3)
+	{
+		pt_transient_pool_reserve(PT_TRANSIENT_ATROUS_DIFF_1, r11_fmt, frame->width, frame->height,
+			atrous_first_phase, PT_PHASE_DENOISE_ATROUS);
+		pt_transient_pool_reserve(PT_TRANSIENT_ATROUS_SPEC_1, r11_fmt, frame->width, frame->height,
+			atrous_first_phase, PT_PHASE_DENOISE_ATROUS);
+		pt_transient_pool_reserve(PT_TRANSIENT_ATROUS_VAR_1, denoise_len_fmt, frame->width, frame->height,
+			atrous_first_phase, PT_PHASE_DENOISE_ATROUS);
+	}
+	else
+	{
+		pt_transient_pool_unreserve(PT_TRANSIENT_ATROUS_DIFF_1);
+		pt_transient_pool_unreserve(PT_TRANSIENT_ATROUS_SPEC_1);
+		pt_transient_pool_unreserve(PT_TRANSIENT_ATROUS_VAR_1);
+	}
 }
 
 static struct xgpu_vulkan_image *denoise_owned_geom_prev;
@@ -375,9 +388,10 @@ struct xgpu_vulkan_image *pt_denoise_run(
 		if (cd && cd->width == frame->full_width && cd->height == frame->full_height)
 			fuse_compose = 1;
 	}
-	/* Keep PT_IMG_LIGHT_NOW in the canonical contiguous layout ([0..W-1] diffuse,
-	 * [W..2*W-1] specular) matching pt_wavefront, compose_pt.frag, lt2_light_read.glsl,
-	 * and forward rt_bounce_add draws (which sample ivec2(gl_FragCoord.xy)). */
+	/* Wave 74B: Under fused compose (fuse_compose == 1), PT_IMG_LIGHT_NOW holds single-width
+	 * W x H diffuse light only (for forward rt_bounce_add draws) with lt2_pt.spec_half_unwritten = 1,
+	 * matching NVIDIA DLSS-RR and eliminating 4 B/px of dead right-half writes + half VRAM.
+	 * When !fuse_compose, keep canonical 2*W x (H+1) ([0..W-1] diffuse, [W..2*W-1] specular). */
 	interleaved_light = 0;
 
 	reblur_diff[next] = xgpu_vulkan_lt2_image(reblur_diff[next], r11_fmt, frame->width, frame->height);
@@ -437,11 +451,14 @@ struct xgpu_vulkan_image *pt_denoise_run(
 			(frame->width + 1u) / 2u, (frame->height + 1u) / 2u);
 	emit_half_env = (want_half_env && reblur_half_env != NULL && xgpu_vulkan_image_storage(reblur_half_env));
 	light_out = xgpu_vulkan_lt2_image(light_out, r11_fmt,
-		2u * frame->width, frame->height + (interleaved_light ? 0u : 1u));
+		fuse_compose ? frame->width : (2u * frame->width),
+		(fuse_compose || interleaved_light) ? frame->height : (frame->height + 1u));
 
+	pass_count = pt_denoise_pass_count(frame->width, caps.pt_recommended);
 	if (!reblur_diff[next] || !reblur_spec[next] || !reblur_mom[next] || !reblur_len[next] ||
-		!atrous_diff[0] || !atrous_diff[1] || !atrous_spec[0] || !atrous_spec[1] ||
-		!atrous_var[0] || !atrous_var[1] || !guide_curr || !light_out)
+		!atrous_diff[0] || !atrous_spec[0] || !atrous_var[0] ||
+		(pass_count >= 3 && (!atrous_diff[1] || !atrous_spec[1] || !atrous_var[1])) ||
+		!guide_curr || !light_out)
 		return NULL;
 
 	rect_y0 = frame->rectangle[1];
@@ -450,7 +467,6 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	if (rect_h <= 0 || frame->rectangle[2] <= frame->rectangle[0])
 		return NULL;
 
-	pass_count = pt_denoise_pass_count(frame->width, caps.pt_recommended);
 	steps = (pass_count == 4) ? steps_4 : steps_3;
 	band_count = pt_denoise_band_count(frame->height, caps.pt_recommended);
 	if (rect_h < 128)
@@ -799,8 +815,12 @@ struct xgpu_vulkan_image *pt_denoise_run(
 		xgpu_vulkan_lt2_bloom_mark_mip0_ready(compose_into, frame->rectangle, bloom_out);
 	if (emit_reactive)
 		xgpu_vulkan_fsr_lighting_reactive(reblur_reactive, frame->rectangle);
-	if (fuse_compose && composed_out)
-		*composed_out = 1;
+	if (fuse_compose)
+	{
+		lt2_pt.spec_half_unwritten = 1;
+		if (composed_out)
+			*composed_out = 1;
+	}
 
 	parity = next;
 	reblur_geom_last = guide_curr;
