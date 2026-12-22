@@ -1499,6 +1499,9 @@ static void pipeline_missed(const struct xgpu_vulkan_pipeline_description *pipel
 	vkstream_s->pipeline_misses++;
 	if (fast_linked)
 	{
+		static uint64_t runtime_missed_fast_links;
+
+		runtime_missed_fast_links++;
 		if (debug_log_pipeline_miss < 0)
 		{
 			const char *v = getenv("HALO_VULKAN_LOG_PIPELINE_MISS");
@@ -1525,11 +1528,13 @@ static void pipeline_missed(const struct xgpu_vulkan_pipeline_description *pipel
 			double total_ms = 0.0;
 
 			xgpu_vulkan_gpl_stats(&links, &parts, &total_ms);
-			if (links == 1 || (links % 25) == 0)
+			if (runtime_missed_fast_links <= 5u || (runtime_missed_fast_links % 25u) == 0u)
 			{
 				host_logf(HOST_LOG_INFO, "vulkan: GPL fast-linked %llu runtime pipeline%s "
-					"(%.3f ms total, %.3f ms last, %llu parts cached)",
-					(unsigned long long)links, links == 1 ? "" : "s", total_ms, gpl_ms,
+					"(%llu total fast links, %.3f ms total, %.3f ms last, %llu parts cached)",
+					(unsigned long long)runtime_missed_fast_links,
+					runtime_missed_fast_links == 1u ? "" : "s",
+					(unsigned long long)links, total_ms, gpl_ms,
 					(unsigned long long)parts);
 			}
 		}
@@ -1734,7 +1739,7 @@ static uint8_t pt_linear_mode_for_draw(int sky_planet)
 {
 	struct stream_target *color_target;
 	const struct xgpu_stream_pipeline_key *key;
-	int reads_linear_target = 0, s, hdr_blends;
+	int reads_linear_target = 0, s, hdr_blends, held_pt_linear = 0;
 	uint8_t b_on, b_op, b_src, b_dst;
 
 	if (vkstream_s->preparing)
@@ -1743,7 +1748,24 @@ static uint8_t pt_linear_mode_for_draw(int sky_planet)
 			return XGPU_SPIRV_LINEAR_NONE;
 	}
 	else if (!vkstream_s->pt_linear_3d)
-		return XGPU_SPIRV_LINEAR_NONE;
+	{
+		/* On held/wait-lattice loading frames (before the BSP bake lattice is ready
+		 * on Frame 1), compose was held so pt_linear_3d stayed 0; route 3D RGBA16F+depth
+		 * depth-tested/writing draws through their prepared linear pipelines instead of
+		 * triggering dead Classic gamma misses on discarded loading-hold frames. */
+		if ((vkstream_lt2_held_frame || vkstream_material->pt_wait_lattice) &&
+			vkstream_pt_primary_wanted() && vkstream_s->views <= 1 && vkstream_s->samples <= 1 &&
+			vkstream_sky.category != 23u && vkstream_sky.category != 24u &&
+			vkstream_sky.category != 25u && vkstream_sky.category != 26u &&
+			vkstream_sky.category != 27u && vkstream_sky.category != 28u &&
+			vkstream_s->pipeline.depth_format != XGPU_VULKAN_FORMAT_NONE &&
+			vkstream_s->definition &&
+			(vkstream_s->definition->key.depth_test || vkstream_s->definition->key.depth_write) &&
+			(vkstream_s->pipeline.color_mask != 0 || vkstream_s->definition->key.depth_write))
+			held_pt_linear = 1;
+		else
+			return XGPU_SPIRV_LINEAR_NONE;
+	}
 	if (vkstream_prepass.drawing || vkstream_material->drawing || vkstream_material->check_drawing || vkstream_decal->drawing ||
 		vkstream_glass.drawing || vkstream_sky.capturing || vkstream_material->masking || sky_planet ||
 		vkstream_sky.category == SKY_CATEGORY || vkstream_sky.category == SKY_LIGHT_CATEGORY || !vkstream_s->definition)
@@ -1757,7 +1779,7 @@ static uint8_t pt_linear_mode_for_draw(int sky_planet)
 		{
 			struct stream_target *src = vkstream_target_get(vkstream_s->stages[s].stage.target);
 
-			if (src && (vkstream_s->preparing ? (!src->depth && src->format == XGPU_VULKAN_FORMAT_RGBA16F) : src->pt_linear))
+			if (src && ((vkstream_s->preparing || held_pt_linear) ? (!src->depth && src->format == XGPU_VULKAN_FORMAT_RGBA16F) : src->pt_linear))
 			{
 				reads_linear_target = 1;
 				break;
@@ -1766,18 +1788,18 @@ static uint8_t pt_linear_mode_for_draw(int sky_planet)
 	}
 	if (color_target->format != XGPU_VULKAN_FORMAT_RGBA16F)
 	{
-		if (!vkstream_s->preparing)
+		if (!vkstream_s->preparing && !held_pt_linear)
 			color_target->pt_linear = 0;
 		/* Active camo step 1: copying linear HDR primary target into 8-bit scratch target. */
 		return reads_linear_target ? XGPU_SPIRV_LINEAR_ENCODE : XGPU_SPIRV_LINEAR_NONE;
 	}
 	if (reads_linear_target)
 	{
-		if (!vkstream_s->preparing)
+		if (!vkstream_s->preparing && !held_pt_linear)
 			color_target->pt_linear = 1;
 		return XGPU_SPIRV_LINEAR_SCREEN;
 	}
-	if (!vkstream_s->preparing && !color_target->pt_linear)
+	if (!vkstream_s->preparing && !held_pt_linear && !color_target->pt_linear)
 		return XGPU_SPIRV_LINEAR_NONE;
 	key = &vkstream_s->definition->key;
 	hdr_blends = vkstream_s->capabilities.color_read && XGPU_HDR_SHADER_BLENDS(key->pixel.hdr) &&
@@ -1866,6 +1888,8 @@ int vkstream_draw_pipeline(const struct draw_input *input, int apart)
 		!vkstream_decal->drawing && !vkstream_glass.drawing && !vkstream_sky.capturing && !vkstream_sky.early_z &&
 		!vkstream_sky.layer_preparing && !vkstream_material->masking && !sky_planet &&
 		vkstream_sky.category != SKY_CATEGORY && vkstream_sky.category != SKY_LIGHT_CATEGORY &&
+		vkstream_sky.category != 26u && vkstream_sky.category != 27u &&
+		!(vkstream_sky.category == 28u && vkstream_s->views <= 1) &&
 		xgpu_vulkan_lt_mode() && xgpu_vulkan_pt_on() && !(vkstream_material->check > 0))
 	{
 		struct stream_target *ct = vkstream_target_get(vkstream_s->color);
@@ -1896,11 +1920,25 @@ int vkstream_draw_pipeline(const struct draw_input *input, int apart)
 		}
 		if (can_linear)
 		{
+			/* Every 3D scene pass (opaque models, blended transparents, particles,
+			 * contrails, effects, decals, detail objects, glass, water, shields,
+			 * active camo pass 2) drawing into primary RGBA16F + depth with
+			 * depth_test or depth_write enabled (and color_mask != 0 or depth_write)
+			 * runs strictly between world_ao_prepass_end / pt_deferred_flush
+			 * (pt_linear_3d == 1) and stream_tone_map (pt_linear_3d == 0).
+			 * Note: xgpu_backend_category() does not emit XGPU_STREAM_CATEGORY during
+			 * preparation, so gate on key.depth_test / key.depth_write (NOT category):
+			 *   - Post-tonemap 2D HUD/UI/fonts/screen-flashes/loading bars/OVER_VIEW
+			 *     flares have depth_test == 0 && depth_write == 0 -> keep Classic gamma
+			 *   - Lens-flare occlusion tests have color_mask == 0 && depth_write == 0 -> keep Classic gamma
+			 *   - world_definition (stand-in/world_wait on no-lattice maps) -> keep Classic gamma
+			 *   - multiview / multisampled targets (VR / MSAA) -> keep Classic gamma */
 			int target_is_hdr_3d = ct && !ct->depth && ct->image &&
 				ct->format == XGPU_VULKAN_FORMAT_RGBA16F &&
 				vkstream_s->pipeline.depth_format != XGPU_VULKAN_FORMAT_NONE &&
-				!vkstream_material_blended(vkstream_s->definition) &&
-				vkstream_s->definition->key.depth_write &&
+				vkstream_s->views <= 1 && vkstream_s->samples <= 1 &&
+				(vkstream_s->definition->key.depth_test || vkstream_s->definition->key.depth_write) &&
+				(vkstream_s->pipeline.color_mask != 0 || vkstream_s->definition->key.depth_write) &&
 				!vkstream_world_definition(vkstream_s->definition);
 
 			vkstream_pt_linear.prepare_variant = 1;

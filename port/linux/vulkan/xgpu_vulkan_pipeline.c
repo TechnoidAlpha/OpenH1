@@ -327,6 +327,24 @@ static void pipeline_cache_wrlock(void) { pthread_rwlock_wrlock(&pipeline_cache_
 static void pipeline_cache_wrunlock(void) { pthread_rwlock_unlock(&pipeline_cache_rwlock); }
 #endif
 
+void xgpu_vulkan_pipeline_cache_rdlock(void)
+{
+#ifdef _WIN32
+	AcquireSRWLockShared(&pipeline_cache_lock);
+#else
+	pthread_rwlock_rdlock(&pipeline_cache_rwlock);
+#endif
+}
+
+void xgpu_vulkan_pipeline_cache_rdunlock(void)
+{
+#ifdef _WIN32
+	ReleaseSRWLockShared(&pipeline_cache_lock);
+#else
+	pthread_rwlock_unlock(&pipeline_cache_rwlock);
+#endif
+}
+
 void xgpu_vulkan_lt2_prepare_progress(uint32_t *done, uint32_t *total);
 
 void xgpu_vulkan_worker_caches_merge(const VkPipelineCache *caches, uint32_t count)
@@ -604,7 +622,9 @@ static void pipeline_compilers_start(void)
 	{
 		long processors = sysconf(_SC_NPROCESSORS_ONLN);
 		const char *env = getenv("HALO_VULKAN_COMPILE_THREADS");
-		int workers = processors > 0 ? (int)processors : 1;
+		/* Reserve half of logical cores for concurrent LT2 compute/RT preparation
+		 * so graphics GPL and compute compilers never oversubscribe the CPU (2*nproc). */
+		int workers = processors > 1 ? (int)(processors / 2) : 1;
 		pthread_attr_t attr;
 		int attr_ok;
 

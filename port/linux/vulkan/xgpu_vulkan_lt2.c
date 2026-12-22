@@ -70,6 +70,12 @@ const struct pt_camera_continuity *pt_camera_continuity_current(void)
 static void lt2_cache_forget(void);
 static void lt2_section_close(void);
 
+extern void xgpu_vulkan_pipeline_cache_rdlock(void);
+extern void xgpu_vulkan_pipeline_cache_rdunlock(void);
+extern int pt_wf_ser_prepare_start(void);
+extern int pt_wf_ser_prepare_finish(int wait);
+extern void pt_wf_ser_prepare_pending(uint32_t *done, uint32_t *total);
+
 static int lt2_ctz64(uint64_t v)
 {
 #if defined(__GNUC__) || defined(__clang__)
@@ -1477,16 +1483,28 @@ static void *lt2_prepare_worker(void *argument)
 				VkComputePipelineCreateInfo probe = info;
 
 				probe.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+				xgpu_vulkan_pipeline_cache_rdlock();
 				if (lt2_state.vkCreateComputePipelines(lt2_state.device, lt2_state.cache, 1, &probe, NULL, &pipeline) != VK_SUCCESS)
 					pipeline = VK_NULL_HANDLE;
+				xgpu_vulkan_pipeline_cache_rdunlock();
 			}
 			if (pipeline == VK_NULL_HANDLE)
 			{
 				compile_cache = capture_stats ? VK_NULL_HANDLE : (worker_cache ? worker_cache : lt2_state.cache);
-				if (lt2_state.vkCreateComputePipelines(lt2_state.device, compile_cache, 1, &info, NULL, &pipeline) != VK_SUCCESS)
-					pipeline = VK_NULL_HANDLE;
-				else if (compile_cache == worker_cache && worker_cache && slot >= 0 && slot < LT2_PREPARE_THREADS_MOST)
-					lt2_prepare_batch.worker_dirty[slot] = 1;
+				if (compile_cache == lt2_state.cache && lt2_state.cache)
+				{
+					xgpu_vulkan_pipeline_cache_rdlock();
+					if (lt2_state.vkCreateComputePipelines(lt2_state.device, compile_cache, 1, &info, NULL, &pipeline) != VK_SUCCESS)
+						pipeline = VK_NULL_HANDLE;
+					xgpu_vulkan_pipeline_cache_rdunlock();
+				}
+				else
+				{
+					if (lt2_state.vkCreateComputePipelines(lt2_state.device, compile_cache, 1, &info, NULL, &pipeline) != VK_SUCCESS)
+						pipeline = VK_NULL_HANDLE;
+					else if (compile_cache == worker_cache && worker_cache && slot >= 0 && slot < LT2_PREPARE_THREADS_MOST)
+						lt2_prepare_batch.worker_dirty[slot] = 1;
+				}
 			}
 		}
 		/* (each kernel a thread's alone; read once all are done) */
@@ -1501,7 +1519,10 @@ static void lt2_prepare_batch_start(void)
 {
 	long processors = sysconf(_SC_NPROCESSORS_ONLN);
 	int override = pt_config_get()->compile_threads;
-	int wanted = processors > 0 ? (int)processors : 1;
+	/* Reserve half of logical cores for concurrent graphics GPL compilation
+	 * so LT2 compute/RT and graphics compilers stay within <= nproc threads. */
+	int wanted = processors > 1 ? (int)(processors / 2) : 1;
+	uint32_t ser_done = 0, ser_total = 0;
 	int slot, attr_ok;
 	pthread_attr_t attr;
 
@@ -1509,6 +1530,12 @@ static void lt2_prepare_batch_start(void)
 		return;
 	if (override > 0)
 		wanted = override;
+	else
+	{
+		pt_wf_ser_prepare_pending(&ser_done, &ser_total);
+		if (ser_total > 0 && wanted > 1)
+			wanted--;
+	}
 	if (wanted < 1)
 		wanted = 1;
 	if (wanted > LT2_PREPARE_THREADS_MOST)
@@ -1548,20 +1575,31 @@ static void lt2_prepare_batch_start(void)
 
 void xgpu_vulkan_lt2_prepare_progress(uint32_t *done, uint32_t *total)
 {
+	uint32_t ser_done = 0, ser_total = 0;
+
 	if (done)
 		*done = 0;
 	if (total)
 		*total = 0;
-	if (!__atomic_load_n(&lt2_prepare_batch.running, __ATOMIC_ACQUIRE) || !lt2_prepare_batch.count)
-		return;
-	if (done)
+	if (__atomic_load_n(&lt2_prepare_batch.running, __ATOMIC_ACQUIRE) && lt2_prepare_batch.count)
 	{
-		int finished = __atomic_load_n(&lt2_prepare_batch.done, __ATOMIC_ACQUIRE);
+		if (done)
+		{
+			int finished = __atomic_load_n(&lt2_prepare_batch.done, __ATOMIC_ACQUIRE);
 
-		*done = (uint32_t)(finished < 0 ? 0 : finished > lt2_prepare_batch.count ? lt2_prepare_batch.count : finished);
+			*done = (uint32_t)(finished < 0 ? 0 : finished > lt2_prepare_batch.count ? lt2_prepare_batch.count : finished);
+		}
+		if (total)
+			*total = (uint32_t)lt2_prepare_batch.count;
 	}
-	if (total)
-		*total = (uint32_t)lt2_prepare_batch.count;
+	pt_wf_ser_prepare_pending(&ser_done, &ser_total);
+	if (ser_total)
+	{
+		if (done)
+			*done += ser_done;
+		if (total)
+			*total += ser_total;
+	}
 }
 
 /* whether the batch's threads are done (joined, and their kernels taken, if
@@ -1574,7 +1612,7 @@ static int lt2_prepare_batch_finish(int wait)
 	uint32_t dirty_count = 0;
 
 	if (!__atomic_load_n(&lt2_prepare_batch.running, __ATOMIC_ACQUIRE) && !lt2_prepare_batch.count)
-		return 1;
+		return pt_wf_ser_prepare_finish(wait);
 	while (__atomic_load_n(&lt2_prepare_batch.done, __ATOMIC_ACQUIRE) < lt2_prepare_batch.count &&
 		!__atomic_load_n(&lt2_prepare_batch.stop, __ATOMIC_ACQUIRE))
 	{
@@ -1585,6 +1623,8 @@ static int lt2_prepare_batch_finish(int wait)
 		xgpu_vulkan_preparation_serve();
 		nanosleep(&pause, NULL);
 	}
+	if (!wait && !pt_wf_ser_prepare_finish(0))
+		return 0;
 	for (k = 0; k < lt2_prepare_batch.started; k++)
 		pthread_join(lt2_prepare_batch.threads[k], NULL);
 	threads = lt2_prepare_batch.started;
@@ -1606,6 +1646,9 @@ static int lt2_prepare_batch_finish(int wait)
 		}
 		lt2_prepare_batch.worker_dirty[k] = 0;
 	}
+	/* Join and publish async Hardware SER RT pipelines (merges worker cache
+	   and records pipeline cache growth before the save below). */
+	(void)pt_wf_ser_prepare_finish(1);
 	made = 0;
 	for (k = 0; k < lt2_prepare_batch.count; k++)
 	{
@@ -1672,10 +1715,13 @@ void xgpu_vulkan_lt2_kernels_stop(void)
 	xgpu_vulkan_lt2_materials_shutdown();
 	pt_transient_pool_shutdown();
 	lt2_pt.di_res_temp = lt2_pt.wf_prim_rad = lt2_pt.wf_indirect_half = lt2_pt.rr_pre_transp = NULL;
-	if (!__atomic_load_n(&lt2_prepare_batch.running, __ATOMIC_ACQUIRE))
-		return;
-	__atomic_store_n(&lt2_prepare_batch.stop, 1, __ATOMIC_RELEASE);
-	(void)lt2_prepare_batch_finish(1);
+	if (__atomic_load_n(&lt2_prepare_batch.running, __ATOMIC_ACQUIRE))
+	{
+		__atomic_store_n(&lt2_prepare_batch.stop, 1, __ATOMIC_RELEASE);
+		(void)lt2_prepare_batch_finish(1);
+	}
+	else
+		(void)pt_wf_ser_prepare_finish(1);
 }
 
 void xgpu_vulkan_lt2_kernel_prepare(const char *kernel)
@@ -3383,7 +3429,7 @@ extern int pt_registry_last_skipped(void);
 
 void xgpu_vulkan_lt2_prepare(void)
 {
-	int pt_on, sources_only, rr_capable;
+	int pt_on, sources_only, rr_capable, ser_expected;
 
 	if (!xgpu_vulkan_lt2_on())
 		return;
@@ -3396,13 +3442,18 @@ void xgpu_vulkan_lt2_prepare(void)
 	pt_on = xgpu_vulkan_pt_on();
 	sources_only = xgpu_vulkan_pt_sources_only();
 	rr_capable = lt2_pt.rr && xgpu_vulkan_dlss_rr_available();
-	/* Initialize hardware SER before pt_registry_prepare() so SER-bypassed compute
-	   bounce shaders (shade_model x4, shade_bsp x4, trace_posfetch) are not compiled. */
+	/* Launch hardware SER RT pipeline compilation asynchronously (loading shader
+	   modules on the render thread first) before pt_registry_prepare() so:
+	   1) SER-bypassed compute bounce/sort/reflect shaders are not compiled, and
+	   2) vkCreateRayTracingPipelinesKHR overlaps with lt2_prepare_batch + GPL
+	      graphics compilers instead of stalling the render thread synchronously. */
 	if (pt_on && lt2_pt.wavefront && lt2_core_make())
-		(void)pt_wf_ser_ensure();
+		ser_expected = pt_wf_ser_prepare_start();
+	else
+		ser_expected = lt2_state.ser_ready;
 	pt_registry_prepare(pt_on, lt2_pt.wavefront, rr_capable, lt2_pt.di_fused_on,
 		lt2_pt.ray_sort_on, lt2_pt.di_fused_on, lt2_pt.restir_gi_on || lt2_pt.restir_spec_on, lt2_pt.sharc_on,
-		sources_only, lt2_state.ser_ready);
+		sources_only, ser_expected);
 	lt2_prepare_batch.skipped = pt_registry_last_skipped();
 	xgpu_vulkan_lt2_lights_prepare();
 	xgpu_vulkan_lt2_volume_prepare();
