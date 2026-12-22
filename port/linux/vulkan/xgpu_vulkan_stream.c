@@ -1087,9 +1087,13 @@ static struct xgpu_vulkan_image *target_image_make(const struct stream_target *t
 	if (!target->depth && samples <= 1 && target->layers <= 1 &&
 		target->width >= 256u && target->height >= 256u)
 		description.usage |= XGPU_VULKAN_USAGE_COMPUTE;
-	/* (an input of the draws that read it: display.hdr's, and a
-	multisampled colour's resolve in light, #1227) */
-	if (description.format == XGPU_VULKAN_FORMAT_RGBA16F || (samples > 1 && !target->depth))
+	/* (an input of the draws that read it: display.hdr's RGBA16F backbuffer
+	   still runs HDR shader-blended HUD/flare/particle draws via color_read /
+	   color_store even in PT mode, while NVIDIA keeps DCC on via
+	   vk.compression_control == 0; and single-layer multisampled colour's
+	   resolve in light, #1227 — multiview layers > 1 skip resolve_light) */
+	if (description.format == XGPU_VULKAN_FORMAT_RGBA16F ||
+		(samples > 1 && !target->depth && target->layers <= 1))
 		description.usage |= XGPU_VULKAN_USAGE_INPUT;
 	description.samples = (uint8_t)(samples > 1 ? samples : 0);
 	description.width = target->width;

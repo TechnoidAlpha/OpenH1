@@ -860,8 +860,11 @@ static int image_fill_create_info(const struct xgpu_vulkan_image_description *de
 			VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
 	if ((description->usage & XGPU_VULKAN_USAGE_INPUT) && vk.capabilities.color_read)
 		info->usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
-	/* (and written by the interlocked draws as a storage image) */
-	interlocked = (description->usage & XGPU_VULKAN_USAGE_INPUT) && vk.capabilities.pixel_interlock &&
+	/* (and written by the interlocked draws as a storage image: only render targets
+	   with USAGE_INPUT can bind XGPU_VULKAN_BINDING_STORE in input_set()) */
+	interlocked = (description->usage & XGPU_VULKAN_USAGE_INPUT) &&
+		(description->usage & XGPU_VULKAN_USAGE_TARGET) &&
+		vk.capabilities.pixel_interlock &&
 		info->format == VK_FORMAT_R16G16B16A16_SFLOAT;
 	if (interlocked)
 		info->usage |= VK_IMAGE_USAGE_STORAGE_BIT;
@@ -956,11 +959,12 @@ struct xgpu_vulkan_image *xgpu_vulkan_image_create(const struct xgpu_vulkan_imag
 	/* (a target the interlocked draws write as a storage image while the
 	pass draws into it, uncompressed where the device can say so: RADV's
 	DCC left specks of other colours where it was compressed, on an RDNA
-	3.5 GPU, Mesa 26.2) */
+	3.5 GPU, Mesa 26.2; multiview layers > 1 never interlock per
+	xgpu_vulkan_stream_state.c:interlocked(), so keep hardware DCC enabled) */
 	memset(&uncompressed, 0, sizeof(uncompressed));
 	uncompressed.sType = VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT;
 	uncompressed.flags = VK_IMAGE_COMPRESSION_DISABLED_EXT;
-	if (interlocked && vk.compression_control)
+	if (interlocked && layers <= 1 && vk.compression_control)
 		info.pNext = &uncompressed;
 	if (image->format == VK_FORMAT_UNDEFINED || !check(vkCreateImage(vk.device, &info, NULL, &image->image), "vkCreateImage"))
 	{

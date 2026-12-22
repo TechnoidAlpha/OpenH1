@@ -496,17 +496,30 @@ static int sky_ensure_layers(void)
 {
 	struct stream_target *color = vkstream_target_get(vkstream_s->color);
 	const struct xgpu_vulkan_image_description *cdesc;
-	uint32_t w, h;
+	uint32_t w, h, want_usage;
 
 	if (!color || !color->image)
 		return 0;
 	cdesc = xgpu_vulkan_image_description(color->image);
 	w = cdesc->width;
 	h = cdesc->height;
+	/* Wave 75A: Only request USAGE_INPUT when the main backbuffer is RGBA16F
+	   (display.hdr ON). In SDR mode d3d8_device.c emits pixel.hdr == 0 so
+	   XGPU_HDR_SHADER_BLENDS is always 0 and sky layers never bind as input
+	   attachments or interlocked storage images; omitting USAGE_INPUT drops
+	   STORAGE_BIT + VK_IMAGE_COMPRESSION_DISABLED_EXT and restores full
+	   hardware lossless DCC on >80%-empty full-res sky layers. Format stays
+	   RGBA16F to match xgpu_vulkan_stream_state.c:2226 and preserve additive
+	   rgb > cov + transmittance alpha T_bg in sky_atmo_decode_layer(). */
+	want_usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET;
+	if (cdesc->format == XGPU_VULKAN_FORMAT_RGBA16F)
+		want_usage |= XGPU_VULKAN_USAGE_INPUT;
 	if (!vkstream_sky.celestial || xgpu_vulkan_image_description(vkstream_sky.celestial)->width != w ||
 		xgpu_vulkan_image_description(vkstream_sky.celestial)->height != h ||
+		xgpu_vulkan_image_description(vkstream_sky.celestial)->usage != want_usage ||
 		!vkstream_sky.scenery || xgpu_vulkan_image_description(vkstream_sky.scenery)->width != w ||
-		xgpu_vulkan_image_description(vkstream_sky.scenery)->height != h)
+		xgpu_vulkan_image_description(vkstream_sky.scenery)->height != h ||
+		xgpu_vulkan_image_description(vkstream_sky.scenery)->usage != want_usage)
 	{
 		struct xgpu_vulkan_image_description idesc;
 
@@ -516,7 +529,7 @@ static int sky_ensure_layers(void)
 		memset(&idesc, 0, sizeof(idesc));
 		idesc.type = XGPU_VULKAN_IMAGE_2D;
 		idesc.format = XGPU_VULKAN_FORMAT_RGBA16F;
-		idesc.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_TARGET | XGPU_VULKAN_USAGE_INPUT;
+		idesc.usage = want_usage;
 		idesc.width = w;
 		idesc.height = h;
 		idesc.depth_or_layers = 1;
@@ -2527,8 +2540,20 @@ static struct
 	/* Linear HDR background snapshot captured when intercepting active_camouflage cache blit */
 	uint32_t bg_target;
 	struct xgpu_vulkan_image *bg_image;
+	struct xgpu_vulkan_image *bg_src_image;
+	int bg_pending;
 	unsigned long bg_frame;
 } pt_camo_batch;
+
+/* Wave 75A: Tracks the exact rectangle copied into vkstream_refraction.screen so
+   bounded water refraction copies reuse covered regions across consecutive ocean
+   clusters without redundant full-screen copies or uncopied-pixel reads. */
+static struct
+{
+	int valid;
+	int full;
+	int32_t rect[4];
+} refraction_copy_bounds;
 
 static void pt_transp_refresh_shaders(void)
 {
@@ -2951,13 +2976,101 @@ static void pt_camo_batch_make_input(struct glass_batch_entry *entry, struct dra
 	input->vertex_offset = entry->vertex_offset;
 }
 
+/* Pad a camo screen rectangle by the exact maximum UV distortion + chromatic
+   dispersion + bilinear tap margin sampled by lt2_pt_transparents.comp
+   (delta_uv <= max_uv_10k / 10000 of viewport + 2 px bilinear guard),
+   clamped to the active viewport and target bounds. */
+static void pt_camo_pad_rect(const int32_t rect[4], const int32_t viewport[4],
+	const struct xgpu_vulkan_image_description *size, int32_t max_uv_10k, int32_t out[4])
+{
+	int32_t vp[4], vp_w, vp_h, pad_x, pad_y;
+
+	vp[0] = viewport[0] < 0 ? 0 : viewport[0];
+	vp[1] = viewport[1] < 0 ? 0 : viewport[1];
+	vp[2] = viewport[2] > (int32_t)size->width ? (int32_t)size->width : viewport[2];
+	vp[3] = viewport[3] > (int32_t)size->height ? (int32_t)size->height : viewport[3];
+	if (vp[2] <= vp[0] || vp[3] <= vp[1])
+	{
+		vp[0] = vp[1] = 0;
+		vp[2] = (int32_t)size->width;
+		vp[3] = (int32_t)size->height;
+	}
+	vp_w = vp[2] - vp[0];
+	vp_h = vp[3] - vp[1];
+	pad_x = (int32_t)(((int64_t)vp_w * (int64_t)max_uv_10k + 9999) / 10000) + 2;
+	pad_y = (int32_t)(((int64_t)vp_h * (int64_t)max_uv_10k + 9999) / 10000) + 2;
+	out[0] = rect[0] - pad_x;
+	out[1] = rect[1] - pad_y;
+	out[2] = rect[2] + pad_x;
+	out[3] = rect[3] + pad_y;
+	if (out[0] < vp[0])
+		out[0] = vp[0];
+	if (out[1] < vp[1])
+		out[1] = vp[1];
+	if (out[2] > vp[2])
+		out[2] = vp[2];
+	if (out[3] > vp[3])
+		out[3] = vp[3];
+}
+
+/* Materialize a deferred active-camo background snapshot immediately before a
+   color-writing draw (such as partial-cloak Pass 1) modifies the source target.
+   Copies only the active 3D viewport corners rather than the entire image. */
+static void pt_camo_bg_materialize_before_write(uint32_t target_id, int writes_color)
+{
+	struct stream_target *src;
+	const struct xgpu_vulkan_image_description *size;
+	int32_t rect[4];
+	int axis;
+
+	if (!pt_camo_batch.bg_pending || !writes_color)
+		return;
+	if (pt_camo_batch.bg_frame != vkstream_sky.frame)
+	{
+		pt_camo_batch.bg_pending = 0;
+		pt_camo_batch.bg_src_image = NULL;
+		return;
+	}
+	if (target_id != pt_camo_batch.bg_target)
+		return;
+	src = vkstream_target_get(pt_camo_batch.bg_target);
+	if (!src || !src->image || src->image != pt_camo_batch.bg_src_image)
+	{
+		pt_camo_batch.bg_pending = 0;
+		pt_camo_batch.bg_src_image = NULL;
+		return;
+	}
+	size = xgpu_vulkan_image_description(src->image);
+	for (axis = 0; axis < 2; axis++)
+	{
+		int32_t extent = (int32_t)(axis ? size->height : size->width);
+
+		rect[axis] = vkstream_glass.corners[axis] < 0 ? 0 :
+			vkstream_glass.corners[axis] > extent ? extent : vkstream_glass.corners[axis];
+		rect[axis + 2] = vkstream_glass.corners[axis + 2] < rect[axis] ? rect[axis] :
+			vkstream_glass.corners[axis + 2] > extent ? extent : vkstream_glass.corners[axis + 2];
+	}
+	if (rect[2] <= rect[0] || rect[3] <= rect[1])
+	{
+		rect[0] = rect[1] = 0;
+		rect[2] = (int32_t)size->width;
+		rect[3] = (int32_t)size->height;
+	}
+	vkstream_coalesced_draw_flush();
+	if (xgpu_vulkan_dlss_rr_linear_pending())
+		xgpu_vulkan_dlss_rr_flush_linear(src->image);
+	pt_camo_batch.bg_image = refraction_screen_copy_rect(src->image, size, rect);
+	pt_camo_batch.bg_pending = 0;
+}
+
 /* Intercept Halo's legacy 320x240 BGRA8 active-camo secondary-target copy pass and
-capture a true full-res linear HDR RGBA16F snapshot into vkstream_refraction.screen instead. */
+defer capturing a bounded linear HDR RGBA16F snapshot into vkstream_refraction.screen
+until pt_camo_batch_flush() (where exact cloaked unit bounds are known) or until a
+color-writing Pass 1 draw requires a pre-Pass-1 snapshot. */
 static int pt_camo_cache_blit_take(const struct draw_input *input)
 {
 	const struct xgpu_stream_pipeline_key *key;
 	struct stream_target *dst, *src;
-	const struct xgpu_vulkan_image_description *size;
 
 	if (!vkstream_pt_native_transparents_on() || vkstream_sky.category != TRACED_GLASS_CATEGORY ||
 		!vkstream_s->definition || !xgpu_vulkan_lt2_reflect_glass_ready())
@@ -2988,39 +3101,34 @@ static int pt_camo_cache_blit_take(const struct draw_input *input)
 	if (xgpu_vulkan_dlss_rr_linear_pending())
 		xgpu_vulkan_dlss_rr_flush_linear(src->image);
 
-	size = xgpu_vulkan_image_description(src->image);
-	if (!vkstream_refraction.screen ||
-		xgpu_vulkan_image_description(vkstream_refraction.screen)->width != size->width ||
-		xgpu_vulkan_image_description(vkstream_refraction.screen)->height != size->height ||
-		xgpu_vulkan_image_description(vkstream_refraction.screen)->format != size->format)
+	/* Keep an already-materialized pre-Pass-1 snapshot for the current batch;
+	   otherwise reuse a valid full-screen snapshot or defer the bounded copy to
+	   pt_camo_batch_flush() (0 bytes copied here for full-cloak / refined camo). */
+	if (pt_camo_batch.count && pt_camo_batch.bg_image &&
+		pt_camo_batch.bg_image == vkstream_refraction.screen &&
+		pt_camo_batch.bg_target == vkstream_s->stages[0].stage.target &&
+		pt_camo_batch.bg_frame == vkstream_sky.frame)
 	{
-		struct xgpu_vulkan_image_description desc;
-
-		xgpu_vulkan_image_destroy(vkstream_refraction.screen);
-		vkstream_refraction.copied_from = NULL;
-		memset(&desc, 0, sizeof(desc));
-		desc.type = XGPU_VULKAN_IMAGE_2D;
-		desc.format = size->format;
-		desc.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_COPIED;
-		desc.width = size->width;
-		desc.height = size->height;
-		desc.depth_or_layers = 1;
-		desc.levels = 1;
-		vkstream_refraction.screen = xgpu_vulkan_image_create(&desc);
-		if (!vkstream_refraction.screen)
-			return 0;
+		vkstream_pass_trace.camo_blits_skipped++;
+		return 1;
 	}
-	if (vkstream_refraction.copied_from != src->image ||
-		vkstream_refraction.copied_serial != xgpu_vulkan_serial() ||
-		vkstream_refraction.copied_written != src->written)
+	if (vkstream_refraction.screen && refraction_copy_bounds.valid && refraction_copy_bounds.full &&
+		vkstream_refraction.copied_from == src->image &&
+		vkstream_refraction.copied_serial == xgpu_vulkan_serial() &&
+		vkstream_refraction.copied_written == src->written)
 	{
-		xgpu_vulkan_image_copy(src->image, 0, 0, vkstream_refraction.screen, 0, 0);
-		vkstream_refraction.copied_from = src->image;
-		vkstream_refraction.copied_serial = xgpu_vulkan_serial();
-		vkstream_refraction.copied_written = src->written;
+		pt_camo_batch.bg_target = vkstream_s->stages[0].stage.target;
+		pt_camo_batch.bg_image = vkstream_refraction.screen;
+		pt_camo_batch.bg_src_image = src->image;
+		pt_camo_batch.bg_pending = 0;
+		pt_camo_batch.bg_frame = vkstream_sky.frame;
+		vkstream_pass_trace.camo_blits_skipped++;
+		return 1;
 	}
 	pt_camo_batch.bg_target = vkstream_s->stages[0].stage.target;
-	pt_camo_batch.bg_image = vkstream_refraction.screen;
+	pt_camo_batch.bg_image = NULL;
+	pt_camo_batch.bg_src_image = src->image;
+	pt_camo_batch.bg_pending = 1;
 	pt_camo_batch.bg_frame = vkstream_sky.frame;
 	vkstream_pass_trace.camo_blits_skipped++;
 	return 1;
@@ -3233,13 +3341,37 @@ static void pt_camo_batch_flush(void)
 		{
 			int screen_mode = DRAW_SCREEN_IN_PLACE;
 			struct xgpu_vulkan_image *screen;
-			struct xgpu_vulkan_image *bg_src = (pt_camo_batch.bg_image &&
+			struct xgpu_vulkan_image *bg_src = (!pt_camo_batch.bg_pending &&
+				pt_camo_batch.bg_image &&
 				pt_camo_batch.bg_image == vkstream_refraction.screen &&
 				pt_camo_batch.bg_target == pt_camo_batch.color_id &&
 				pt_camo_batch.bg_frame == vkstream_sky.frame) ? pt_camo_batch.bg_image : NULL;
 			int32_t clusters[GLASS_BATCH_MAX][4];
+			int32_t max_uv_10k = 1672; /* clamp(|delta_uv|, 0.16) * (1 + 0.045 disp) = 0.1672 */
 			uint32_t rect_count = 1u, c;
 
+			pt_camo_batch.bg_pending = 0;
+			pt_camo_batch.bg_src_image = NULL;
+			if (stock_count == 0u && refined_count > 0u)
+			{
+				float max_ref = 0.0f;
+				uint32_t r;
+
+				for (r = 0u; r < refined_count; r++)
+				{
+					float rs = refined_draws[r].refract_scale;
+
+					if (rs > 0.16f)
+						rs = 0.16f;
+					if (rs > max_ref)
+						max_ref = rs;
+				}
+				max_uv_10k = (int32_t)(max_ref * 10450.0f + 0.9999f);
+				if (max_uv_10k < 0)
+					max_uv_10k = 0;
+				if (max_uv_10k > 1672)
+					max_uv_10k = 1672;
+			}
 			if (count > 1u)
 			{
 				uint32_t cn = glass_batch_cluster_rects(pt_camo_batch.entries, count, 8, clusters);
@@ -3276,7 +3408,36 @@ static void pt_camo_batch_flush(void)
 							xgpu_vulkan_image_copy_rectangle(color, 0, screen, clusters[c]);
 					}
 					if (!bg_src)
-						bg_src = refraction_screen_copy_rect(color, size, batch_rect);
+					{
+						int32_t padded_union[4];
+						uint64_t union_padded_area, clusters_padded_area = 0;
+						int32_t padded_clusters[GLASS_BATCH_MAX][4];
+
+						pt_camo_pad_rect(batch_rect, batch_viewport, size, max_uv_10k, padded_union);
+						union_padded_area = (uint64_t)(padded_union[2] - padded_union[0]) *
+							(uint64_t)(padded_union[3] - padded_union[1]);
+						if (rect_count > 1u)
+						{
+							for (c = 0; c < rect_count; c++)
+							{
+								pt_camo_pad_rect(clusters[c], batch_viewport, size, max_uv_10k,
+									padded_clusters[c]);
+								clusters_padded_area += (uint64_t)(padded_clusters[c][2] - padded_clusters[c][0]) *
+									(uint64_t)(padded_clusters[c][3] - padded_clusters[c][1]);
+							}
+						}
+						if (rect_count > 1u && clusters_padded_area < union_padded_area)
+						{
+							for (c = 0; c < rect_count; c++)
+							{
+								bg_src = refraction_screen_copy_rect(color, size, padded_clusters[c]);
+								if (!bg_src)
+									break;
+							}
+						}
+						else
+							bg_src = refraction_screen_copy_rect(color, size, padded_union);
+					}
 				}
 				if (xgpu_vulkan_lt2_pt_camo_rects(vkstream_glass.layer, (const int32_t (*)[4])clusters,
 					rect_count, batch_viewport, screen, bg_src))
@@ -3302,10 +3463,14 @@ static void pt_camo_batch_flush(void)
 					vkstream_glass.clean = keeps_clean;
 					vkstream_glass.clean_serial = xgpu_vulkan_serial();
 					vkstream_refraction.copied_from = NULL;
+					refraction_copy_bounds.valid = 0;
 					vkstream_pass_trace.camo_pt_draws += count;
 				}
 			}
 		}
+		pt_camo_batch.bg_pending = 0;
+		pt_camo_batch.bg_src_image = NULL;
+		pt_camo_batch.bg_image = NULL;
 	}
 
 	vkstream_s->pipeline_id = saved->pipeline_id;
@@ -4114,6 +4279,7 @@ static struct xgpu_vulkan_image *refraction_screen_copy_rect(struct xgpu_vulkan_
 
 		xgpu_vulkan_image_destroy(vkstream_refraction.screen);
 		vkstream_refraction.copied_from = NULL;
+		refraction_copy_bounds.valid = 0;
 		memset(&description, 0, sizeof(description));
 		description.type = XGPU_VULKAN_IMAGE_2D;
 		description.format = size->format;
@@ -4126,8 +4292,80 @@ static struct xgpu_vulkan_image *refraction_screen_copy_rect(struct xgpu_vulkan_
 		if (!vkstream_refraction.screen)
 			return NULL;
 	}
+	vkstream_refraction.copied_from = NULL;
+	refraction_copy_bounds.valid = 0;
 	xgpu_vulkan_image_copy_rectangle(src, 0, vkstream_refraction.screen, rectangle);
 	return vkstream_refraction.screen;
+}
+
+static void refraction_water_padded_rect(const struct xgpu_vulkan_image_description *size, int32_t out[4])
+{
+	int32_t vp[4], rect[4], vp_w, vp_h, pad_x, pad_y;
+
+	if (vkstream_s->dynamic.viewport[2] > 0 && vkstream_s->dynamic.viewport[3] > 0)
+	{
+		vp[0] = vkstream_s->dynamic.viewport[0] < 0 ? 0 : vkstream_s->dynamic.viewport[0];
+		vp[1] = vkstream_s->dynamic.viewport[1] < 0 ? 0 : vkstream_s->dynamic.viewport[1];
+		vp[2] = vkstream_s->dynamic.viewport[0] + vkstream_s->dynamic.viewport[2];
+		vp[3] = vkstream_s->dynamic.viewport[1] + vkstream_s->dynamic.viewport[3];
+		if (vp[2] > (int32_t)size->width)
+			vp[2] = (int32_t)size->width;
+		if (vp[3] > (int32_t)size->height)
+			vp[3] = (int32_t)size->height;
+	}
+	else
+	{
+		vp[0] = vp[1] = 0;
+		vp[2] = (int32_t)size->width;
+		vp[3] = (int32_t)size->height;
+	}
+	if (vp[2] <= vp[0] || vp[3] <= vp[1])
+	{
+		vp[0] = vp[1] = 0;
+		vp[2] = (int32_t)size->width;
+		vp[3] = (int32_t)size->height;
+	}
+	memcpy(rect, vp, sizeof(rect));
+	if (vkstream_s->dynamic.scissor[2] > 0 && vkstream_s->dynamic.scissor[3] > 0)
+	{
+		int32_t sc0 = vkstream_s->dynamic.scissor[0];
+		int32_t sc1 = vkstream_s->dynamic.scissor[1];
+		int32_t sc2 = sc0 + vkstream_s->dynamic.scissor[2];
+		int32_t sc3 = sc1 + vkstream_s->dynamic.scissor[3];
+
+		if (sc0 > rect[0])
+			rect[0] = sc0;
+		if (sc1 > rect[1])
+			rect[1] = sc1;
+		if (sc2 < rect[2])
+			rect[2] = sc2;
+		if (sc3 < rect[3])
+			rect[3] = sc3;
+	}
+	if (rect[2] <= rect[0] || rect[3] <= rect[1])
+		memcpy(rect, vp, sizeof(rect));
+	vp_w = vp[2] - vp[0];
+	vp_h = vp[3] - vp[1];
+	/* Safe Snell refraction margin (~8.3% of viewport, min 64 px) so bent
+	   rays in xgpu_spirv.c:water_refraction() never sample uncopied pixels. */
+	pad_x = (vp_w + 11) / 12;
+	pad_y = (vp_h + 11) / 12;
+	if (pad_x < 64)
+		pad_x = 64;
+	if (pad_y < 64)
+		pad_y = 64;
+	out[0] = rect[0] - pad_x;
+	out[1] = rect[1] - pad_y;
+	out[2] = rect[2] + pad_x;
+	out[3] = rect[3] + pad_y;
+	if (out[0] < vp[0])
+		out[0] = vp[0];
+	if (out[1] < vp[1])
+		out[1] = vp[1];
+	if (out[2] > vp[2])
+		out[2] = vp[2];
+	if (out[3] > vp[3])
+		out[3] = vp[3];
 }
 
 int vkstream_refraction_textures(struct xgpu_vulkan_texture textures[XGPU_VULKAN_TEXTURES], int writes_depth,
@@ -4162,6 +4400,7 @@ int vkstream_refraction_textures(struct xgpu_vulkan_texture textures[XGPU_VULKAN
 
 		xgpu_vulkan_image_destroy(vkstream_refraction.screen);
 		vkstream_refraction.copied_from = NULL;
+		refraction_copy_bounds.valid = 0;
 		memset(&description, 0, sizeof(description));
 		description.type = XGPU_VULKAN_IMAGE_2D;
 		description.format = size->format;
@@ -4179,17 +4418,67 @@ int vkstream_refraction_textures(struct xgpu_vulkan_texture textures[XGPU_VULKAN
 		xgpu_vulkan_fail("water refraction: not drawn (pipeline %u): %s", (unsigned)vkstream_s->pipeline_id, why);
 		return 0;
 	}
-	/* Reuse the pre-refraction screen snapshot across consecutive water refraction clusters
-	so multi-cluster ocean draws stay in one render pass without redundant full-screen copies
-	or double-refracting adjacent cluster seams. */
-	if (vkstream_refraction.copied_from != color || vkstream_refraction.copied_serial != xgpu_vulkan_serial() ||
-		vkstream_refraction.copied_written != color_target->written)
+	/* Wave 75A: Copy only the padded bounding rectangle of the water draw and
+	   reuse the pre-refraction snapshot across consecutive water clusters.
+	   If a later cluster extends past the already-copied region, copy only
+	   the uncovered disjoint strips of (union \ covered) so already-refracted
+	   pixels inside covered are never overwritten and no gaps remain. */
 	{
-		vkstream_coalesced_draw_flush();
-		xgpu_vulkan_image_copy(color, 0, 0, vkstream_refraction.screen, 0, 0);
-		vkstream_refraction.copied_from = color;
-		vkstream_refraction.copied_serial = xgpu_vulkan_serial();
-		vkstream_refraction.copied_written = color_target->written;
+		int32_t want[4];
+		uint64_t serial = xgpu_vulkan_serial();
+		int snap_valid = vkstream_refraction.copied_from == color &&
+			vkstream_refraction.copied_serial == serial &&
+			vkstream_refraction.copied_written == color_target->written &&
+			refraction_copy_bounds.valid;
+
+		refraction_water_padded_rect(size, want);
+		if (!snap_valid)
+		{
+			vkstream_coalesced_draw_flush();
+			xgpu_vulkan_image_copy_rectangle(color, 0, vkstream_refraction.screen, want);
+			vkstream_refraction.copied_from = color;
+			vkstream_refraction.copied_serial = serial;
+			vkstream_refraction.copied_written = color_target->written;
+			memcpy(refraction_copy_bounds.rect, want, sizeof(want));
+			refraction_copy_bounds.valid = 1;
+			refraction_copy_bounds.full = want[0] <= 0 && want[1] <= 0 &&
+				want[2] >= (int32_t)size->width && want[3] >= (int32_t)size->height;
+		}
+		else if (want[0] < refraction_copy_bounds.rect[0] || want[1] < refraction_copy_bounds.rect[1] ||
+			want[2] > refraction_copy_bounds.rect[2] || want[3] > refraction_copy_bounds.rect[3])
+		{
+			int32_t cov[4], uni[4], strip[4];
+
+			memcpy(cov, refraction_copy_bounds.rect, sizeof(cov));
+			uni[0] = want[0] < cov[0] ? want[0] : cov[0];
+			uni[1] = want[1] < cov[1] ? want[1] : cov[1];
+			uni[2] = want[2] > cov[2] ? want[2] : cov[2];
+			uni[3] = want[3] > cov[3] ? want[3] : cov[3];
+			vkstream_coalesced_draw_flush();
+			if (uni[1] < cov[1])
+			{
+				strip[0] = uni[0]; strip[1] = uni[1]; strip[2] = uni[2]; strip[3] = cov[1];
+				xgpu_vulkan_image_copy_rectangle(color, 0, vkstream_refraction.screen, strip);
+			}
+			if (cov[3] < uni[3])
+			{
+				strip[0] = uni[0]; strip[1] = cov[3]; strip[2] = uni[2]; strip[3] = uni[3];
+				xgpu_vulkan_image_copy_rectangle(color, 0, vkstream_refraction.screen, strip);
+			}
+			if (uni[0] < cov[0])
+			{
+				strip[0] = uni[0]; strip[1] = cov[1]; strip[2] = cov[0]; strip[3] = cov[3];
+				xgpu_vulkan_image_copy_rectangle(color, 0, vkstream_refraction.screen, strip);
+			}
+			if (cov[2] < uni[2])
+			{
+				strip[0] = cov[2]; strip[1] = cov[1]; strip[2] = uni[2]; strip[3] = cov[3];
+				xgpu_vulkan_image_copy_rectangle(color, 0, vkstream_refraction.screen, strip);
+			}
+			memcpy(refraction_copy_bounds.rect, uni, sizeof(uni));
+			refraction_copy_bounds.full = uni[0] <= 0 && uni[1] <= 0 &&
+				uni[2] >= (int32_t)size->width && uni[3] >= (int32_t)size->height;
+		}
 	}
 	memset(&sampler, 0, sizeof(sampler));
 	sampler.address[0] = sampler.address[1] = sampler.address[2] = XGPU_VULKAN_ADDRESS_CLAMP;
@@ -5651,11 +5940,15 @@ static void draw_walk(const struct draw_input *input)
 				return;
 			if (pt_camo_batch_allows_pass1())
 			{
+				pt_camo_bg_materialize_before_write(vkstream_s->color, (definition->key.color_mask & 15) != 0);
 				vkstream_draw_pipeline(input, 0);
 				return;
 			}
 			if (pt_camo_batch.count)
 				pt_camo_batch_flush();
+			if (pt_camo_batch.bg_pending)
+				pt_camo_bg_materialize_before_write(vkstream_s->color,
+					definition ? (definition->key.color_mask & 15) != 0 : 1);
 
 			is_glass = glass_draw();
 			if (glass_batch_enqueue(input, is_glass))
