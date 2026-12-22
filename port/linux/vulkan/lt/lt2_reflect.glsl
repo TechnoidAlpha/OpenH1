@@ -1570,23 +1570,25 @@ vec3 lt2_reflect_shade_committed(vec3 origin, vec3 d, uint mask, vec2 cone, uint
 #endif
         if (sharc_surf)
         {
-            uint ev_at = HIT_EVALS + material * 32u;
-            uint ev_bits = table.words[ev_at + 1u];
-            uint ev_class = ev_bits & 15u;
             uint pbr_flags = material < LT2_MATERIALS_MOST ? LT2_PBR_WORD(material, 1u) : 0u;
-            bool pbr_valid = (pbr_flags & LT2_PBR_FLAG_VALID) != 0u;
-            bool mat_can_sharc = pbr_valid
-                ? ((pbr_flags & (1u << 28u)) != 0u)
-                : (ev_class == EVAL_CLASS_ENVIRONMENT
-                    ? ((ev_bits & (EVAL_DYNAMIC_MIRROR | EVAL_SELF_ILLUMINATION)) == 0u &&
-                        !(uintBitsToFloat(table.words[ev_at + 31u]) > 0.0))
-                    : (ev_class == EVAL_CLASS_MODEL &&
-                        table.words[HIT_MATERIALS + (material << 4u) + 15u] == 0u &&
-                        !(uintBitsToFloat(table.words[ev_at + 31u]) > 0.0)));
-            bool no_em = mat_can_sharc &&
-                !(ev_class == EVAL_CLASS_ENVIRONMENT && (ev_bits & EVAL_SELF_ILLUMINATION) != 0u) &&
-                !(uintBitsToFloat(table.words[ev_at + 31u]) > 0.0) &&
-                !(pbr_valid && ((pbr_flags & ((1u << 27u) | (1u << 15u))) != 0u));
+            bool no_em;
+            if ((pbr_flags & LT2_PBR_FLAG_VALID) != 0u)
+            {
+                no_em = ((pbr_flags & (1u << 28u)) != 0u) &&
+                    ((pbr_flags & (LT2_PBR_FLAG_IS_DYNAMIC_MIRROR | (1u << 27u) | (1u << 15u))) == 0u);
+            }
+            else
+            {
+                uint ev_at = HIT_EVALS + material * 32u;
+                uint ev_bits = table.words[ev_at + 1u];
+                uint ev_class = ev_bits & 15u;
+                bool has_rad = uintBitsToFloat(table.words[ev_at + 31u]) > 0.0;
+                no_em = !has_rad &&
+                    (ev_class == EVAL_CLASS_ENVIRONMENT
+                        ? ((ev_bits & (EVAL_DYNAMIC_MIRROR | EVAL_SELF_ILLUMINATION)) == 0u)
+                        : (ev_class == EVAL_CLASS_MODEL &&
+                            table.words[HIT_MATERIALS + (material << 4u) + 15u] == 0u));
+            }
             if (no_em
 #if defined(LT2_REFLECT_GLASS_FAST) && defined(LT2_REFLECT_BSP_ONLY)
                 && (wide >= SHARC_BASE_CELL || lt2_reflect_alpha >= 0.06)

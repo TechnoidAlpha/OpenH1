@@ -56,14 +56,26 @@
 #ifndef EVAL_DYNAMIC_MIRROR
 #define EVAL_DYNAMIC_MIRROR (1u << 21)
 #endif
+#ifndef PBR_MAT_VALID
+#define PBR_MAT_VALID (1u << 0u)
+#endif
 #ifndef PBR_MAT_HAS_ILLUM_MAP
 #define PBR_MAT_HAS_ILLUM_MAP (1u << 15u)
+#endif
+#ifndef PBR_MAT_HAS_SPECULAR
+#define PBR_MAT_HAS_SPECULAR (1u << 18u)
+#endif
+#ifndef PBR_MAT_IS_DYNAMIC_MIRROR
+#define PBR_MAT_IS_DYNAMIC_MIRROR (1u << 20u)
 #endif
 #ifndef PBR_MAT_HAS_RADIOSITY_EMIT
 #define PBR_MAT_HAS_RADIOSITY_EMIT (1u << 27u)
 #endif
 #ifndef PBR_MAT_CAN_SHARC_CACHE
 #define PBR_MAT_CAN_SHARC_CACHE (1u << 28u)
+#endif
+#ifndef PBR_DOMAIN_SOSO
+#define PBR_DOMAIN_SOSO 2u
 #endif
 
 vec4 eval_color(uint word)
@@ -110,6 +122,7 @@ layout(location = 0) rayPayloadEXT SerPayload payload;
 #define GLASS_SER_FLAG_ANCHORED      4u
 #define GLASS_SER_FLAG_DIRECT_LIGHTS 8u
 #define GLASS_SER_FLAG_TRACED        16u
+#define GLASS_SER_FLAG_TEMPORAL_OUT  32u
 
 #define GLASS_MATERIAL_TRANSPARENT   4u
 #define GLASS_TRANSMISSION_ALPHA     2u
@@ -640,15 +653,17 @@ float glass_ser_fetch_scene_depth(ivec2 pixel, ivec2 screen_size, ivec2 inputs_s
 void main()
 {
     uint gflags = own.seed.y;
-    bool clear_layer = (gflags & GLASS_SER_FLAG_CLEAR) != 0u;
     bool own_glass = (gflags & GLASS_SER_FLAG_OWN) != 0u;
     bool anchored = (gflags & GLASS_SER_FLAG_ANCHORED) != 0u;
     bool allow_direct_lights = (gflags & GLASS_SER_FLAG_DIRECT_LIGHTS) != 0u && (pass.lane[LT2_LANE_LIGHTS].y != 0u);
     bool is_traced = (gflags & GLASS_SER_FLAG_TRACED) != 0u;
+    bool temporal_out = !is_traced && ((gflags & GLASS_SER_FLAG_TEMPORAL_OUT) != 0u);
+    bool clear_layer = ((gflags & GLASS_SER_FLAG_CLEAR) != 0u) && !temporal_out;
     int pt_mode = int((gflags >> 8u) & 0xFu);
-    int side = is_traced ? 2 : clamp(int(own.seed.z), 1, GLASS_SER_BLOCK_MOST);
+    int side = (is_traced || temporal_out) ? 2 : clamp(int(own.seed.z), 1, GLASS_SER_BLOCK_MOST);
 
-    ivec2 first = own.full_corners.xy + ivec2(gl_LaunchIDEXT.xy) * side;
+    ivec2 origin_min = temporal_out ? (own.full_corners.xy & ~1) : own.full_corners.xy;
+    ivec2 first = origin_min + ivec2(gl_LaunchIDEXT.xy) * side;
     bool in_bounds = all(lessThan(first, own.full_corners.zw));
     // Defer edge-of-rect early return in Mode A side == 1 so 2x2 quad subgroup shuffles stay converged.
     if ((is_traced || side != 1) && !in_bounds)
@@ -863,6 +878,8 @@ void main()
             {
                 for (int x = first.x; x < last.x; ++x)
                 {
+                    if (x < own.full_corners.x || y < own.full_corners.y)
+                        continue;
                     ivec2 qpx = ivec2(x, y);
                     uint qi = uint(((y - first.y) << 1) | (x - first.x));
                     uvec4 w = texelFetch(lt2_uint[LT2_REFLECT_GLASS_LAYER], qpx, 0);
@@ -919,7 +936,11 @@ void main()
             }
             if (valid_count <= 0.0)
             {
-                if (anchored)
+                if (temporal_out)
+                {
+                    imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], first >> 1, vec4(0.0));
+                }
+                else if (anchored)
                 {
                     for (int y = first.y; y < last.y; ++y)
                         for (int x = first.x; x < last.x; ++x)
@@ -1019,26 +1040,43 @@ void main()
         {
             uint mat_word = table.words[table.words[record + 2u] + (prim >> 1u)];
             mat_id = (mat_word >> ((prim & 1u) << 4u)) & 0xFFFFu;
-            uint ev_at = HIT_EVALS + mat_id * 32u;
-            uint ev_bits = table.words[ev_at + 1u];
-            uint ev_class = ev_bits & 15u;
+            uint pbr_hdr = (mat_id < LT2_MATERIALS_MOST)
+                ? lt2_buffers[LT2_BUFFER_PBR_MATERIALS].words[(mat_id << 5u) + 0u] : 0u;
             uint pbr_flags = (mat_id < LT2_MATERIALS_MOST)
                 ? lt2_buffers[LT2_BUFFER_PBR_MATERIALS].words[(mat_id << 5u) + 1u] : 0u;
-            bool mat_can_sharc = (mat_id < LT2_MATERIALS_MOST) &&
-                ((pbr_flags & PBR_MAT_CAN_SHARC_CACHE) != 0u);
-            has_emission = (ev_class == EVAL_CLASS_ENVIRONMENT && (ev_bits & EVAL_SELF_ILLUMINATION) != 0u) ||
-                (uintBitsToFloat(table.words[ev_at + 31u]) > 0.0) ||
-                ((pbr_flags & (PBR_MAT_HAS_RADIOSITY_EMIT | PBR_MAT_HAS_ILLUM_MAP)) != 0u) ||
-                (ev_class == EVAL_CLASS_MODEL && !mat_can_sharc);
-            is_reflective = (ev_class == EVAL_CLASS_ENVIRONMENT &&
-                (ev_bits & (EVAL_DYNAMIC_MIRROR | EVAL_REFLECTION)) != 0u) ||
-                (uintBitsToFloat(table.words[ev_at + 24u]) > 0.0);
-            bool is_dynamic_mirror = (ev_class == EVAL_CLASS_ENVIRONMENT) &&
-                ((ev_bits & EVAL_DYNAMIC_MIRROR) != 0u);
+            bool pbr_valid = (pbr_flags & PBR_MAT_VALID) != 0u;
+            bool mat_can_sharc = false;
+            bool is_dynamic_mirror = false;
+            bool is_env = false;
+            if (pbr_valid)
+            {
+                uint pbr_dom = pbr_hdr & 7u;
+                mat_can_sharc = (pbr_flags & PBR_MAT_CAN_SHARC_CACHE) != 0u;
+                is_dynamic_mirror = (pbr_flags & PBR_MAT_IS_DYNAMIC_MIRROR) != 0u;
+                is_reflective = (pbr_flags & (PBR_MAT_IS_DYNAMIC_MIRROR | PBR_MAT_HAS_SPECULAR)) != 0u;
+                has_emission = ((pbr_flags & (PBR_MAT_HAS_RADIOSITY_EMIT | PBR_MAT_HAS_ILLUM_MAP)) != 0u) ||
+                    (pbr_dom == PBR_DOMAIN_SOSO && !mat_can_sharc);
+                is_env = (pbr_dom == LT2_PBR_DOMAIN_SENV);
+            }
+            else
+            {
+                uint ev_at = HIT_EVALS + mat_id * 32u;
+                uint ev_bits = table.words[ev_at + 1u];
+                uint ev_class = ev_bits & 15u;
+                is_env = (ev_class == EVAL_CLASS_ENVIRONMENT);
+                is_dynamic_mirror = is_env && ((ev_bits & EVAL_DYNAMIC_MIRROR) != 0u);
+                has_emission = (is_env && (ev_bits & EVAL_SELF_ILLUMINATION) != 0u) ||
+                    (uintBitsToFloat(table.words[ev_at + 31u]) > 0.0);
+                is_reflective = (is_env && (ev_bits & (EVAL_DYNAMIC_MIRROR | EVAL_REFLECTION)) != 0u) ||
+                    (uintBitsToFloat(table.words[ev_at + 24u]) > 0.0);
+                mat_can_sharc = !has_emission && !is_dynamic_mirror &&
+                    (is_env || (ev_class == EVAL_CLASS_MODEL &&
+                        table.words[HIT_MATERIALS + (mat_id << 4u) + 15u] == 0u));
+            }
 
             // Resolve non-emissive static BSP & still-scenery hits via deterministic confidence-
             // weighted bilinear SHaRC (including metallic Forerunner hallway walls with
-            // EVAL_REFLECTION) so undenoised post-RR glass never enters .rchit's 1-SPP ReGIR/MC.
+            // PBR_MAT_HAS_SPECULAR) so undenoised post-RR glass never enters .rchit's 1-SPP ReGIR/MC.
             bool try_sharc = (is_bsp || is_still_scenery) && mat_can_sharc && !has_emission &&
                 !is_dynamic_mirror && ((own.seed.w & WF_FLAG_SHARC) != 0u);
             if (is_bsp || try_sharc)
@@ -1074,8 +1112,7 @@ void main()
                         vec3 detail_ratio = vec3(1.0);
                         // Fetch fine/coarse texture detail ratio ONLY on smooth/crisp near BSP reflections
                         // where the ray cone resolves sub-SHaRC-voxel detail (skips 18 SSBO + 6 texGrad on frosted/far).
-                        if (is_bsp && bump_alpha < 0.05 && hit_wide < 0.65 * sharc_cell &&
-                            (ev_bits & 15u) == EVAL_CLASS_ENVIRONMENT)
+                        if (is_bsp && bump_alpha < 0.05 && hit_wide < 0.65 * sharc_cell && is_env)
                         {
                             uint corners = table.words[record] + prim * 3u;
                             uint positions = materials + (triangles + 1u) / 2u;
@@ -1182,6 +1219,13 @@ void main()
         ? lt2_effects_along(r_origin, l, min(geom_hit ? hit_t : 64.0, 48.0)) : vec4(0.0, 0.0, 0.0, 1.0);
     vec3 seen_refl = r_eff.rgb + r_eff.a * (r_behind + r_glow);
     vec3 rad = glass_clamp_rad(any(isnan(seen_refl)) || any(isinf(seen_refl)) ? r_behind : seen_refl);
+
+    if (temporal_out)
+    {
+        float out_t = geom_hit ? clamp(hit_t, 0.05, 64.0) : 64.0;
+        imageStore(lt2_float_out[LT2_REFLECT_GLASS_LIGHT], first >> 1, vec4(rad, out_t));
+        return;
+    }
 
     if (is_traced)
     {

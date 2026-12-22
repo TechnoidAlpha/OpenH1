@@ -1045,7 +1045,7 @@ int xgpu_vulkan_lt2_ser_water_dispatch(struct xgpu_vulkan_lt2_frame *frame,
 int xgpu_vulkan_lt2_ser_glass_dispatch(struct xgpu_vulkan_lt2_frame *frame,
 	const int32_t (*rectangles)[4], uint32_t rectangle_count, const int32_t viewport[4],
 	uint32_t block, int clear_layer, int own_glass, int anchored, int allow_direct_lights,
-	int is_traced, int pt_mode, const float jitter_ndc[2])
+	int is_traced, int temporal_out, int pt_mode, const float jitter_ndc[2])
 {
 #if defined(VK_KHR_ray_tracing_pipeline) && defined(VK_NV_ray_tracing_invocation_reorder)
 	struct lt2_internal *internal = frame ? frame->internal : NULL;
@@ -1063,7 +1063,7 @@ int xgpu_vulkan_lt2_ser_glass_dispatch(struct xgpu_vulkan_lt2_frame *frame,
 		return 0;
 	if (xgpu_vulkan_async_stage_in_flight(XGPU_VULKAN_ASYNC_STAGE_POST))
 		xgpu_vulkan_lt2_air_async_wait();
-	if (is_traced)
+	if (is_traced || temporal_out)
 		block = 2u;
 	else if (!block)
 		block = 1u;
@@ -1106,6 +1106,7 @@ int xgpu_vulkan_lt2_ser_glass_dispatch(struct xgpu_vulkan_lt2_frame *frame,
 		((lt2_pt.secondary_regir_on && regir_buf) ? WF_FLAG_SECONDARY_REGIR : 0u);
 	gflags = (clear_layer ? 1u : 0u) | (own_glass ? 2u : 0u) | (anchored ? 4u : 0u) |
 		(allow_direct_lights ? 8u : 0u) | (is_traced ? 16u : 0u) |
+		(temporal_out ? 32u : 0u) |
 		(((uint32_t)(pt_mode & 0xF)) << 8u);
 	memset(own, 0, sizeof(own));
 	own[0] = (uint32_t)xgpu_vulkan_frame_number();
@@ -1133,8 +1134,21 @@ int xgpu_vulkan_lt2_ser_glass_dispatch(struct xgpu_vulkan_lt2_frame *frame,
 		if (rect[2] <= rect[0] || rect[3] <= rect[1])
 			continue;
 		memcpy(&own[4], rect, 4u * sizeof(int32_t));
-		w_blocks = ((uint32_t)(rect[2] - rect[0]) + block - 1u) / block;
-		h_blocks = ((uint32_t)(rect[3] - rect[1]) + block - 1u) / block;
+		if (temporal_out)
+		{
+			int32_t qmin_x = rect[0] >> 1;
+			int32_t qmin_y = rect[1] >> 1;
+			int32_t qmax_x = (rect[2] + 1) >> 1;
+			int32_t qmax_y = (rect[3] + 1) >> 1;
+
+			w_blocks = (uint32_t)(qmax_x - qmin_x);
+			h_blocks = (uint32_t)(qmax_y - qmin_y);
+		}
+		else
+		{
+			w_blocks = ((uint32_t)(rect[2] - rect[0]) + block - 1u) / block;
+			h_blocks = ((uint32_t)(rect[3] - rect[1]) + block - 1u) / block;
+		}
 		xgpu_vulkan_work_timed(commands, "lt2_pt_ser_glass.rgen", 0);
 		lt2_state.vkCmdPushConstants(commands, lt2_state.pipeline_layout, lt2_state.push_stages, 0, (uint32_t)sizeof(own), own);
 		ser_vkCmdTraceRaysKHR(commands, &ser_glass_rgen_sbt, &ser_reflect_miss_sbt, &ser_reflect_hit_sbt, &empty_sbt,
@@ -1162,6 +1176,7 @@ int xgpu_vulkan_lt2_ser_glass_dispatch(struct xgpu_vulkan_lt2_frame *frame,
 	(void)anchored;
 	(void)allow_direct_lights;
 	(void)is_traced;
+	(void)temporal_out;
 	(void)pt_mode;
 	(void)jitter_ndc;
 	return 0;

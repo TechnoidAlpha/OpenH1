@@ -801,19 +801,235 @@ static int lt2_reflect_wf_scratch(struct xgpu_vulkan_buffer **counts,
 	return 1;
 }
 
+struct lt2_glass_temporal_state
+{
+	int active;
+	int full_rate;
+	int hist_valid;
+	int need_clear_hist;
+	uint32_t curr_idx;
+	uint32_t prev_idx;
+	uint32_t parity;
+	int32_t clear_rect[4];
+};
+
+static int lt2_reflect_prepare_glass_temporal(uint32_t width, uint32_t height,
+	const int32_t vp[4], int full_rate, struct lt2_glass_temporal_state *out)
+{
+	uint32_t half_w = (width + 1u) / 2u;
+	uint32_t half_h = (height + 1u) / 2u;
+	int hist_resized = 0;
+	uint64_t now, map_gen;
+
+	memset(out, 0, sizeof(*out));
+	if (!lt2_reflect_ensure_glass_temporal_images(half_w, half_h, &hist_resized))
+		return 0;
+	now = xgpu_vulkan_frame_number();
+	map_gen = xgpu_vulkan_lt2_bake_lamps_generation();
+	out->active = 1;
+	out->full_rate = full_rate ? 1 : 0;
+	if (now != reflect.glass_hist_frame || hist_resized)
+	{
+		const struct pt_camera_continuity *cam_cont = pt_camera_continuity_current();
+		int cam_continuous = cam_cont && cam_cont->initialized ? !cam_cont->is_cut : 1;
+		int valid = 0;
+		uint32_t next_idx, prev_gen, next_gen;
+
+		if (!hist_resized && reflect.glass_hist_has_data &&
+			now == reflect.glass_hist_frame + 1u &&
+			cam_continuous &&
+			!reflect.kept.cut && !reflect.kept_common.size[3] &&
+			reflect.kept_camera_valid &&
+			map_gen == reflect.glass_hist_map_gen &&
+			!memcmp(vp, reflect.glass_hist_vp, sizeof(reflect.glass_hist_vp)))
+		{
+			valid = 1;
+		}
+		next_idx = reflect.glass_hist_idx ^ 1u;
+		reflect.glass_hist_idx = next_idx;
+		reflect.glass_frame_parity = (uint32_t)(now & 1u);
+		reflect.glass_hist_frame = now;
+		reflect.glass_hist_map_gen = map_gen;
+		prev_gen = valid ? reflect.glass_hist_gen : 0u;
+		next_gen = reflect.glass_hist_gen + 1u;
+		if (next_gen > 65535u)
+		{
+			next_gen = 1u;
+			reflect.glass_hist_need_init[0] = 1;
+			reflect.glass_hist_need_init[1] = 1;
+			valid = 0;
+			prev_gen = 0u;
+		}
+		reflect.glass_hist_prev_gen = prev_gen;
+		reflect.glass_hist_gen = next_gen;
+		reflect.glass_hist_valid_this_frame = valid;
+		reflect.glass_hist_has_data = 1;
+		memcpy(reflect.glass_hist_vp, vp, sizeof(reflect.glass_hist_vp));
+		out->curr_idx = next_idx;
+		out->prev_idx = next_idx ^ 1u;
+		out->hist_valid = valid;
+		out->parity = reflect.glass_frame_parity;
+		/* One-time full clear on initial allocation/resize or 65,535-frame stamp wrap;
+		 * all steady-state frames rely on the 16-bit per-quad frame stamp (0 clear bytes). */
+		if (reflect.glass_hist_need_init[out->curr_idx])
+		{
+			out->clear_rect[0] = 0;
+			out->clear_rect[1] = 0;
+			out->clear_rect[2] = (int32_t)half_w;
+			out->clear_rect[3] = (int32_t)half_h;
+			out->need_clear_hist = 1;
+			reflect.glass_hist_need_init[out->curr_idx] = 0;
+		}
+		reflect.glass_dirty_rect[out->curr_idx][0] = (int32_t)half_w;
+		reflect.glass_dirty_rect[out->curr_idx][1] = (int32_t)half_h;
+		reflect.glass_dirty_rect[out->curr_idx][2] = 0;
+		reflect.glass_dirty_rect[out->curr_idx][3] = 0;
+	}
+	else
+	{
+		out->curr_idx = reflect.glass_hist_idx;
+		out->prev_idx = reflect.glass_hist_idx ^ 1u;
+		out->parity = reflect.glass_frame_parity;
+		out->hist_valid = reflect.glass_hist_valid_this_frame &&
+			!memcmp(vp, reflect.glass_hist_vp, sizeof(reflect.glass_hist_vp));
+	}
+	return 1;
+}
+
+static void lt2_reflect_reset_glass_temporal_on_fail(const struct lt2_glass_temporal_state *tstate)
+{
+	reflect.glass_hist_has_data = 0;
+	reflect.glass_hist_valid_this_frame = 0;
+	reflect.glass_hist_gen = 0;
+	reflect.glass_hist_prev_gen = 0;
+	reflect.glass_hist_need_init[0] = 1;
+	reflect.glass_hist_need_init[1] = 1;
+	if (tstate)
+	{
+		reflect.glass_dirty_rect[tstate->curr_idx][0] = 0;
+		reflect.glass_dirty_rect[tstate->curr_idx][1] = 0;
+		reflect.glass_dirty_rect[tstate->curr_idx][2] = (int32_t)reflect.glass_hist_w;
+		reflect.glass_dirty_rect[tstate->curr_idx][3] = (int32_t)reflect.glass_hist_h;
+	}
+}
+
+static int lt2_reflect_dispatch_glass_resolve(const int32_t (*rectangles)[4], uint32_t rectangle_count,
+	const int32_t vp[4], int clear_layer, int anchored, int frost_ggx,
+	struct lt2_glass_temporal_state *tstate)
+{
+	int32_t resolve_own[12];
+	uint32_t groups[3], r, resolve_dispatched = 0;
+	int resolve_written[3], resolve_wc = 0, resolve_zero_inactive = 0, ok = 1;
+
+	if (tstate->need_clear_hist && rectangle_count == 1u &&
+		rectangles[0][2] > rectangles[0][0] && rectangles[0][3] > rectangles[0][1])
+	{
+		int32_t rq0 = rectangles[0][0] >> 1;
+		int32_t rq1 = rectangles[0][1] >> 1;
+		int32_t rq2 = (rectangles[0][2] + 1) >> 1;
+		int32_t rq3 = (rectangles[0][3] + 1) >> 1;
+
+		if (rq0 <= tstate->clear_rect[0] && rq1 <= tstate->clear_rect[1] &&
+			rq2 >= tstate->clear_rect[2] && rq3 >= tstate->clear_rect[3])
+		{
+			/* Current resolve rect covers full history extent: zero inactive quads inline. */
+			tstate->need_clear_hist = 0;
+			resolve_zero_inactive = 1;
+		}
+	}
+	if (tstate->need_clear_hist)
+	{
+		int32_t clear_own[12];
+		int clear_written = LT2_REFLECT_GLASS_HIST_CURR;
+
+		memset(clear_own, 0, sizeof(clear_own));
+		memcpy(clear_own, tstate->clear_rect, 4 * sizeof(clear_own[0]));
+		clear_own[5] = 64;
+		groups[0] = ((uint32_t)(tstate->clear_rect[2] - tstate->clear_rect[0]) + 7u) / 8u;
+		groups[1] = ((uint32_t)(tstate->clear_rect[3] - tstate->clear_rect[1]) + 7u) / 8u;
+		groups[2] = 1;
+		if (!xgpu_vulkan_lt2_dispatch(&reflect.kept, "lt2_reflect_glass_resolve.comp", groups,
+			clear_own, sizeof(clear_own), &clear_written, 1))
+			return 0;
+	}
+	memset(resolve_own, 0, sizeof(resolve_own));
+	resolve_own[4] = (int32_t)((reflect.glass_hist_gen << 16u) | (reflect.glass_hist_prev_gen & 0xFFFFu));
+	resolve_own[5] = clear_layer | 8 | ((int32_t)tstate->parity << 4) |
+		(tstate->hist_valid ? 32 : 0) |
+		(resolve_zero_inactive ? 128 : 0) |
+		(!reflect.kept_glass_direct_lights ? 256 : 0) |
+		(frost_ggx ? 512 : 0) |
+		(tstate->full_rate ? 2048 : 0);
+	resolve_own[6] = ((int32_t)(xgpu_vulkan_frame_number() & 0xFFFFu) << 16) | (anchored ? 1 : 0);
+	resolve_own[7] = 1 + reflect.kept_pt_mode;
+	memcpy(resolve_own + 8, vp, 4 * sizeof(resolve_own[0]));
+	resolve_written[resolve_wc++] = LT2_REFLECT_GLASS_RATIO;
+	resolve_written[resolve_wc++] = LT2_REFLECT_GLASS_HIST_CURR;
+	if (clear_layer)
+		resolve_written[resolve_wc++] = LT2_REFLECT_GLASS_LAYER;
+	for (r = 0; r < rectangle_count && ok; r++)
+	{
+		const int32_t *rect = rectangles[r];
+		int32_t qmin_x, qmin_y, qmax_x, qmax_y;
+
+		if (rect[2] <= rect[0] || rect[3] <= rect[1])
+			continue;
+		qmin_x = rect[0] >> 1;
+		qmin_y = rect[1] >> 1;
+		qmax_x = (rect[2] + 1) >> 1;
+		qmax_y = (rect[3] + 1) >> 1;
+		memcpy(resolve_own, rect, 4 * sizeof(resolve_own[0]));
+		groups[0] = ((uint32_t)(qmax_x - qmin_x) + 7u) / 8u;
+		groups[1] = ((uint32_t)(qmax_y - qmin_y) + 7u) / 8u;
+		groups[2] = 1;
+		ok = resolve_dispatched ?
+			xgpu_vulkan_lt2_dispatch_nobarrier(&reflect.kept, "lt2_reflect_glass_resolve.comp",
+				groups, resolve_own, sizeof(resolve_own), resolve_written, resolve_wc) :
+			xgpu_vulkan_lt2_dispatch(&reflect.kept, "lt2_reflect_glass_resolve.comp",
+				groups, resolve_own, sizeof(resolve_own), resolve_written, resolve_wc);
+		if (ok)
+		{
+			if (qmin_x < 0)
+				qmin_x = 0;
+			if (qmin_y < 0)
+				qmin_y = 0;
+			if (qmax_x > (int32_t)reflect.glass_hist_w)
+				qmax_x = (int32_t)reflect.glass_hist_w;
+			if (qmax_y > (int32_t)reflect.glass_hist_h)
+				qmax_y = (int32_t)reflect.glass_hist_h;
+			if (qmin_x < reflect.glass_dirty_rect[tstate->curr_idx][0])
+				reflect.glass_dirty_rect[tstate->curr_idx][0] = qmin_x;
+			if (qmin_y < reflect.glass_dirty_rect[tstate->curr_idx][1])
+				reflect.glass_dirty_rect[tstate->curr_idx][1] = qmin_y;
+			if (qmax_x > reflect.glass_dirty_rect[tstate->curr_idx][2])
+				reflect.glass_dirty_rect[tstate->curr_idx][2] = qmax_x;
+			if (qmax_y > reflect.glass_dirty_rect[tstate->curr_idx][3])
+				reflect.glass_dirty_rect[tstate->curr_idx][3] = qmax_y;
+		}
+		resolve_dispatched++;
+	}
+	if (ok && resolve_dispatched && !reflect.said_glass_temporal)
+	{
+		reflect.said_glass_temporal = 1;
+		host_logf(HOST_LOG_INFO, "vulkan: lt2: %s glass reflections active (%ux%u half-res history)",
+			tstate->full_rate ? "full-rate 2x2 temporal-stabilized" : "temporal-stabilized 2x1 checkerboard",
+			reflect.glass_hist_w, reflect.glass_hist_h);
+	}
+	return ok && resolve_dispatched > 0u;
+}
+
 static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_image *layer,
 	const int32_t (*rectangles)[4], uint32_t rectangle_count, const int32_t viewport[4],
 	const char *kernel, uint32_t block, int anchored, int own_glass, struct xgpu_vulkan_image *extra_ratio,
 	int keep_open)
 {
 	const struct xgpu_vulkan_image_description *size;
-	uint32_t groups[3], r, dispatched = 0, wf_slots = 0;
-	int32_t own[12], vp[4], glass_clear_rect[4];
+	uint32_t groups[3], r, dispatched = 0, wf_slots = 0, ser_block;
+	int32_t own[12], vp[4];
 	int written[6], ok = 1, is_glass_kernel, is_water_kernel, clear_layer;
 	int use_wf_glass = 0, use_wf_water = 0, use_ser_water = 0, use_ser_glass = 0, wf_scratch_bound = 0;
 	int use_temporal_glass = 0, full_rate_temporal = 0, glass_full_1x1 = 0;
-	int glass_hist_valid = 0, need_clear_hist = 0;
-	uint32_t glass_curr_idx = 0, glass_prev_idx = 0, glass_parity = 0;
+	struct lt2_glass_temporal_state gtemp;
 	struct xgpu_vulkan_buffer *wf_counts = NULL, *wf_rays = NULL, *wf_hits = NULL;
 	const char *dispatch_kernel;
 	size_t own_bytes;
@@ -833,6 +1049,7 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 		return NULL;
 	if (!block)
 		block = 1;
+	ser_block = block;
 	if (viewport && viewport[2] > viewport[0] && viewport[3] > viewport[1])
 		memcpy(vp, viewport, sizeof(vp));
 	else
@@ -881,8 +1098,34 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 			wf_slots >= 65536u)
 			use_wf_water = 1;
 	}
-	memset(glass_clear_rect, 0, sizeof(glass_clear_rect));
-	if (use_wf_glass)
+	memset(&gtemp, 0, sizeof(gtemp));
+	if (use_ser_glass)
+	{
+		/* Adaptive SER glass resolution: keep small panes, visors, and canopies at native 1x1,
+		 * while large glass floors (e.g. c40 BSP 2 > 524K rect pixels at 1440p & 4K, exit <= 393K)
+		 * run 2x2 Hardware SER + shared full-rate temporal/spatial resolve
+		 * (lt2_reflect_glass_resolve.comp) with exact 1x1 quad_mask silhouettes.
+		 * HALO_LT2_GLASS_BLOCK overrides. */
+		if (own_glass && ser_block == 1u && lt2_reflect_glass_block_override() == 0u)
+		{
+			if (total_rect_pixels > 524288u)
+				reflect.glass_last_full_1x1 = 0;
+			else if (total_rect_pixels <= 393216u)
+				reflect.glass_last_full_1x1 = 1;
+			ser_block = reflect.glass_last_full_1x1 ? 1u : 2u;
+		}
+		if (own_glass && ser_block == 2u && lt2_glass_temporal_mode() != 0)
+		{
+			if (lt2_reflect_prepare_glass_temporal(size->width, size->height, vp, 1, &gtemp))
+			{
+				use_temporal_glass = 1;
+				full_rate_temporal = 1;
+			}
+		}
+		else if (own_glass)
+			reflect.glass_hist_has_data = 0;
+	}
+	else if (use_wf_glass)
 	{
 		struct xgpu_vulkan_capabilities r_caps;
 		int tmode = lt2_glass_temporal_mode();
@@ -900,85 +1143,10 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 		}
 		if ((tmode == 1) || (tmode == 2 && !glass_full_1x1))
 		{
-			uint32_t half_w = (size->width + 1u) / 2u;
-			uint32_t half_h = (size->height + 1u) / 2u;
-			int hist_resized = 0;
-
-			if (lt2_reflect_ensure_glass_temporal_images(half_w, half_h, &hist_resized))
+			if (lt2_reflect_prepare_glass_temporal(size->width, size->height, vp, tmode == 2 ? 1 : 0, &gtemp))
 			{
-				uint64_t now = xgpu_vulkan_frame_number();
-				uint64_t map_gen = xgpu_vulkan_lt2_bake_lamps_generation();
-
 				use_temporal_glass = 1;
-				full_rate_temporal = (tmode == 2) ? 1 : 0;
-				if (now != reflect.glass_hist_frame || hist_resized)
-				{
-					const struct pt_camera_continuity *cam_cont = pt_camera_continuity_current();
-					int cam_continuous = cam_cont && cam_cont->initialized ? !cam_cont->is_cut : 1;
-					int valid = 0;
-					uint32_t next_idx;
-
-					if (!hist_resized && reflect.glass_hist_has_data &&
-						now == reflect.glass_hist_frame + 1u &&
-						cam_continuous &&
-						!reflect.kept.cut && !reflect.kept_common.size[3] &&
-						reflect.kept_camera_valid &&
-						map_gen == reflect.glass_hist_map_gen &&
-						!memcmp(vp, reflect.glass_hist_vp, sizeof(vp)))
-					{
-						valid = 1;
-					}
-					next_idx = reflect.glass_hist_idx ^ 1u;
-					reflect.glass_hist_idx = next_idx;
-					reflect.glass_frame_parity = (uint32_t)(now & 1u);
-					reflect.glass_hist_frame = now;
-					reflect.glass_hist_map_gen = map_gen;
-					{
-						uint32_t prev_gen = valid ? reflect.glass_hist_gen : 0u;
-						uint32_t next_gen = reflect.glass_hist_gen + 1u;
-
-						if (next_gen > 65535u)
-						{
-							next_gen = 1u;
-							reflect.glass_hist_need_init[0] = 1;
-							reflect.glass_hist_need_init[1] = 1;
-							valid = 0;
-							prev_gen = 0u;
-						}
-						reflect.glass_hist_prev_gen = prev_gen;
-						reflect.glass_hist_gen = next_gen;
-					}
-					reflect.glass_hist_valid_this_frame = valid;
-					reflect.glass_hist_has_data = 1;
-					memcpy(reflect.glass_hist_vp, vp, sizeof(reflect.glass_hist_vp));
-					glass_curr_idx = next_idx;
-					glass_prev_idx = next_idx ^ 1u;
-					glass_hist_valid = valid;
-					glass_parity = reflect.glass_frame_parity;
-					/* One-time full clear on initial allocation/resize or 65,535-frame stamp wrap;
-					 * all steady-state frames rely on the 16-bit per-quad frame stamp (0 clear bytes). */
-					if (reflect.glass_hist_need_init[glass_curr_idx])
-					{
-						glass_clear_rect[0] = 0;
-						glass_clear_rect[1] = 0;
-						glass_clear_rect[2] = (int32_t)half_w;
-						glass_clear_rect[3] = (int32_t)half_h;
-						need_clear_hist = 1;
-						reflect.glass_hist_need_init[glass_curr_idx] = 0;
-					}
-					reflect.glass_dirty_rect[glass_curr_idx][0] = (int32_t)half_w;
-					reflect.glass_dirty_rect[glass_curr_idx][1] = (int32_t)half_h;
-					reflect.glass_dirty_rect[glass_curr_idx][2] = 0;
-					reflect.glass_dirty_rect[glass_curr_idx][3] = 0;
-				}
-				else
-				{
-					glass_curr_idx = reflect.glass_hist_idx;
-					glass_prev_idx = reflect.glass_hist_idx ^ 1u;
-					glass_parity = reflect.glass_frame_parity;
-					glass_hist_valid = reflect.glass_hist_valid_this_frame &&
-						!memcmp(vp, reflect.glass_hist_vp, sizeof(vp));
-				}
+				full_rate_temporal = gtemp.full_rate;
 			}
 		}
 		else
@@ -1022,7 +1190,7 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 
 		xgpu_vulkan_capabilities(&r_caps);
 		own[5] = clear_layer | 2 | (!r_caps.pt_recommended ? 4 : 0) |
-			(use_temporal_glass ? (8 | ((int32_t)glass_parity << 4) | (glass_hist_valid ? 32 : 0)) : 0) |
+			(use_temporal_glass ? (8 | ((int32_t)gtemp.parity << 4) | (gtemp.hist_valid ? 32 : 0)) : 0) |
 			(use_wf_glass && !reflect.kept_glass_direct_lights ? 256 : 0) |
 			(use_wf_glass && use_temporal_glass && lt2_glass_frost_ggx_on() ? 512 : 0) |
 			(glass_full_1x1 ? 1024 : 0) |
@@ -1067,8 +1235,8 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 	if (use_temporal_glass)
 	{
 		xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_CURR, reflect.glass_curr);
-		xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_HIST_PREV, reflect.glass_hist[glass_prev_idx]);
-		xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_HIST_CURR, reflect.glass_hist[glass_curr_idx]);
+		xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_HIST_PREV, reflect.glass_hist[gtemp.prev_idx]);
+		xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_HIST_CURR, reflect.glass_hist[gtemp.curr_idx]);
 	}
 	else if (!own_glass)
 		xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_LIGHT, reflect.glass_light);
@@ -1117,52 +1285,51 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 	}
 	if (use_ser_glass)
 	{
-		uint32_t ser_block = block;
-
-		/* Adaptive SER glass resolution: keep small panes, visors, and canopies at native 1x1,
-		 * while large 4K glass floors (e.g. c40 BSP 2 > 786K rect pixels, ~9.5% of 4K) run 2x2
-		 * quads with exact 1x1 quad_mask silhouettes and race-free 2x2 etched-glass band-limiting
-		 * (4x fewer rays, SHaRC probes, and glow/effects walks). HALO_LT2_GLASS_BLOCK overrides. */
-		if (own_glass && ser_block == 1u && lt2_reflect_glass_block_override() == 0u)
-		{
-			if (total_rect_pixels > 786432u)
-				reflect.glass_last_full_1x1 = 0;
-			else if (total_rect_pixels <= 524288u)
-				reflect.glass_last_full_1x1 = 1;
-			ser_block = reflect.glass_last_full_1x1 ? 1u : 2u;
-		}
 		if (xgpu_vulkan_lt2_ser_glass_dispatch(&reflect.kept, rectangles, rectangle_count, vp, ser_block,
-			clear_layer, own_glass, anchored, reflect.kept_glass_direct_lights, 0, reflect.kept_pt_mode, NULL))
+			use_temporal_glass ? 0 : clear_layer, own_glass, anchored, reflect.kept_glass_direct_lights,
+			0, use_temporal_glass, reflect.kept_pt_mode, NULL))
 		{
 			dispatched = 1;
 			ok = 1;
-			if (!reflect.said_glass_ser)
+			if (use_temporal_glass)
+				ok = lt2_reflect_dispatch_glass_resolve(rectangles, rectangle_count, vp,
+					clear_layer, anchored, 0, &gtemp);
+			if (ok && !reflect.said_glass_ser)
 			{
 				reflect.said_glass_ser = 1;
-				host_logf(HOST_LOG_INFO, "vulkan: lt2: unified Hardware SER RT glass reflections active (%ux%u block, Canonical PBR + SHaRC)",
-					ser_block, ser_block);
+				host_logf(HOST_LOG_INFO, "vulkan: lt2: unified Hardware SER RT glass reflections active (%ux%u block%s, Canonical PBR + SHaRC)",
+					ser_block, ser_block, use_temporal_glass ? " + full-rate temporal resolve" : "");
 			}
 		}
 		else
 		{
 			use_ser_glass = 0;
+			if (use_temporal_glass)
+			{
+				lt2_reflect_reset_glass_temporal_on_fail(&gtemp);
+				xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_CURR, NULL);
+				xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_HIST_PREV, NULL);
+				xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_HIST_CURR, NULL);
+				use_temporal_glass = 0;
+				full_rate_temporal = 0;
+			}
 			/* Fall back cleanly to compute glass if SER dispatch unexpectedly fails. */
 			if (own_glass && block == 1u && !anchored && lt2_wf_reflect_on() &&
 				lt2_reflect_wf_scratch(&wf_counts, &wf_rays, &wf_hits, &wf_slots) &&
 				total_quads <= (uint64_t)wf_slots)
 			{
 				struct xgpu_vulkan_capabilities r_caps;
-				int glass_full_1x1 = 0;
+				int fb_full_1x1 = 0;
 
 				xgpu_vulkan_capabilities(&r_caps);
 				if (r_caps.pt_recommended && total_rect_pixels <= (uint64_t)wf_slots)
-					glass_full_1x1 = 1;
+					fb_full_1x1 = 1;
 				use_wf_glass = 1;
 				dispatch_kernel = "lt2_reflect_glass_trace.comp";
 				own[4] = (int32_t)wf_slots;
 				own[5] = clear_layer | 2 | (!r_caps.pt_recommended ? 4 : 0) |
 					(!reflect.kept_glass_direct_lights ? 256 : 0) |
-					(glass_full_1x1 ? 1024 : 0);
+					(fb_full_1x1 ? 1024 : 0);
 				xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_DIRECT + 0, wf_counts);
 				xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_DIRECT + 1, wf_rays);
 				xgpu_vulkan_lt2_set_buffer(&reflect.kept, LT2_BUFFER_OWN_DIRECT + 2, wf_hits);
@@ -1177,43 +1344,9 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 	else if (use_wf_glass || use_wf_water)
 	{
 		int trace_wc = 0;
-		int clear_dispatched = 0;
-		int resolve_zero_inactive = 0;
-
-		if (use_temporal_glass && need_clear_hist && rectangle_count == 1u &&
-			rectangles[0][2] > rectangles[0][0] && rectangles[0][3] > rectangles[0][1])
-		{
-			int32_t rq0 = rectangles[0][0] >> 1;
-			int32_t rq1 = rectangles[0][1] >> 1;
-			int32_t rq2 = (rectangles[0][2] + 1) >> 1;
-			int32_t rq3 = (rectangles[0][3] + 1) >> 1;
-
-			if (rq0 <= glass_clear_rect[0] && rq1 <= glass_clear_rect[1] &&
-				rq2 >= glass_clear_rect[2] && rq3 >= glass_clear_rect[3])
-			{
-				/* Current resolve rect covers previous dirty rect: zero inactive quads inline. */
-				need_clear_hist = 0;
-				resolve_zero_inactive = 1;
-			}
-		}
 
 		/* Words 276..283 (bytes 1104..1135) of wf_counts: strictly clear of words 272..275 (prev_vis/curr_vis). */
 		xgpu_vulkan_lt2_fill(&reflect.kept, LT2_BUFFER_OWN_DIRECT + 0, 1104u, 32u, 0u);
-		if (use_temporal_glass && need_clear_hist)
-		{
-			int32_t clear_own[12];
-			int clear_written = LT2_REFLECT_GLASS_HIST_CURR;
-
-			memset(clear_own, 0, sizeof(clear_own));
-			memcpy(clear_own, glass_clear_rect, 4 * sizeof(clear_own[0]));
-			clear_own[5] = 64;
-			groups[0] = ((uint32_t)(glass_clear_rect[2] - glass_clear_rect[0]) + 7u) / 8u;
-			groups[1] = ((uint32_t)(glass_clear_rect[3] - glass_clear_rect[1]) + 7u) / 8u;
-			groups[2] = 1;
-			ok = xgpu_vulkan_lt2_dispatch(&reflect.kept, "lt2_reflect_glass_resolve.comp", groups,
-				clear_own, own_bytes, &clear_written, 1);
-			clear_dispatched = ok ? 1 : 0;
-		}
 		written[trace_wc++] = use_temporal_glass ? LT2_REFLECT_GLASS_CURR :
 			(own_glass ? LT2_REFLECT_GLASS_RATIO : LT2_REFLECT_GLASS_LIGHT);
 		if (clear_layer && !use_temporal_glass)
@@ -1256,7 +1389,7 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 				groups[1] = ((uint32_t)(rect[3] - rect[1]) + tblock * 8u - 1u) / (tblock * 8u);
 				groups[2] = 1;
 			}
-			ok = (dispatched || clear_dispatched) ?
+			ok = dispatched ?
 				xgpu_vulkan_lt2_dispatch_nobarrier(&reflect.kept, dispatch_kernel, groups, own, own_bytes,
 					written, trace_wc) :
 				xgpu_vulkan_lt2_dispatch(&reflect.kept, dispatch_kernel, groups, own, own_bytes,
@@ -1275,68 +1408,8 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 					xgpu_vulkan_lt2_dispatch_indirect_nobarrier(&reflect.kept, "lt2_reflect_glass_shade_model.comp",
 						LT2_BUFFER_OWN_DIRECT + 0, 1120u, own, own_bytes, &shade_out, 1);
 				if (ok && use_temporal_glass)
-				{
-					int32_t resolve_own[12];
-					int resolve_written[3], resolve_wc = 0;
-					uint32_t resolve_dispatched = 0;
-
-					memcpy(resolve_own, own, sizeof(resolve_own));
-					resolve_own[4] = (int32_t)((reflect.glass_hist_gen << 16u) | (reflect.glass_hist_prev_gen & 0xFFFFu));
-					resolve_written[resolve_wc++] = LT2_REFLECT_GLASS_RATIO;
-					resolve_written[resolve_wc++] = LT2_REFLECT_GLASS_HIST_CURR;
-					if (clear_layer)
-						resolve_written[resolve_wc++] = LT2_REFLECT_GLASS_LAYER;
-					if (resolve_zero_inactive)
-						resolve_own[5] |= 128;
-					for (r = 0; r < rectangle_count && ok; r++)
-					{
-						const int32_t *rect = rectangles[r];
-						int32_t qmin_x, qmin_y, qmax_x, qmax_y;
-
-						if (rect[2] <= rect[0] || rect[3] <= rect[1])
-							continue;
-						qmin_x = rect[0] >> 1;
-						qmin_y = rect[1] >> 1;
-						qmax_x = (rect[2] + 1) >> 1;
-						qmax_y = (rect[3] + 1) >> 1;
-						memcpy(resolve_own, rect, 4 * sizeof(resolve_own[0]));
-						groups[0] = ((uint32_t)(qmax_x - qmin_x) + 7u) / 8u;
-						groups[1] = ((uint32_t)(qmax_y - qmin_y) + 7u) / 8u;
-						groups[2] = 1;
-						ok = resolve_dispatched ?
-							xgpu_vulkan_lt2_dispatch_nobarrier(&reflect.kept, "lt2_reflect_glass_resolve.comp",
-								groups, resolve_own, own_bytes, resolve_written, resolve_wc) :
-							xgpu_vulkan_lt2_dispatch(&reflect.kept, "lt2_reflect_glass_resolve.comp",
-								groups, resolve_own, own_bytes, resolve_written, resolve_wc);
-						if (ok)
-						{
-							if (qmin_x < 0)
-								qmin_x = 0;
-							if (qmin_y < 0)
-								qmin_y = 0;
-							if (qmax_x > (int32_t)reflect.glass_hist_w)
-								qmax_x = (int32_t)reflect.glass_hist_w;
-							if (qmax_y > (int32_t)reflect.glass_hist_h)
-								qmax_y = (int32_t)reflect.glass_hist_h;
-							if (qmin_x < reflect.glass_dirty_rect[glass_curr_idx][0])
-								reflect.glass_dirty_rect[glass_curr_idx][0] = qmin_x;
-							if (qmin_y < reflect.glass_dirty_rect[glass_curr_idx][1])
-								reflect.glass_dirty_rect[glass_curr_idx][1] = qmin_y;
-							if (qmax_x > reflect.glass_dirty_rect[glass_curr_idx][2])
-								reflect.glass_dirty_rect[glass_curr_idx][2] = qmax_x;
-							if (qmax_y > reflect.glass_dirty_rect[glass_curr_idx][3])
-								reflect.glass_dirty_rect[glass_curr_idx][3] = qmax_y;
-						}
-						resolve_dispatched++;
-					}
-					if (ok && resolve_dispatched && !reflect.said_glass_temporal)
-					{
-						reflect.said_glass_temporal = 1;
-						host_logf(HOST_LOG_INFO, "vulkan: lt2: %s glass reflections active (%ux%u half-res history)",
-							full_rate_temporal ? "full-rate 2x2 temporal-stabilized" : "temporal-stabilized 2x1 checkerboard",
-							reflect.glass_hist_w, reflect.glass_hist_h);
-					}
-				}
+					ok = lt2_reflect_dispatch_glass_resolve(rectangles, rectangle_count, vp,
+						clear_layer, anchored, lt2_glass_frost_ggx_on(), &gtemp);
 			}
 			else
 			{
@@ -1398,18 +1471,7 @@ static struct xgpu_vulkan_image *lt2_reflect_layer_rects(struct xgpu_vulkan_imag
 		}
 	}
 	if (use_temporal_glass && !ok)
-	{
-		reflect.glass_hist_has_data = 0;
-		reflect.glass_hist_valid_this_frame = 0;
-		reflect.glass_hist_gen = 0;
-		reflect.glass_hist_prev_gen = 0;
-		reflect.glass_hist_need_init[0] = 1;
-		reflect.glass_hist_need_init[1] = 1;
-		reflect.glass_dirty_rect[glass_curr_idx][0] = 0;
-		reflect.glass_dirty_rect[glass_curr_idx][1] = 0;
-		reflect.glass_dirty_rect[glass_curr_idx][2] = (int32_t)reflect.glass_hist_w;
-		reflect.glass_dirty_rect[glass_curr_idx][3] = (int32_t)reflect.glass_hist_h;
-	}
+		lt2_reflect_reset_glass_temporal_on_fail(&gtemp);
 	if (!keep_open || !ok)
 	{
 		/* (made between the stream's draws: the piece of outside work ended here,
@@ -1586,7 +1648,7 @@ int xgpu_vulkan_lt2_reflect_traced_glass(struct xgpu_vulkan_image *screen, const
 	{
 		xgpu_vulkan_lt2_set_image(&reflect.kept, LT2_REFLECT_GLASS_RATIO, screen);
 		if (xgpu_vulkan_lt2_ser_glass_dispatch(&reflect.kept, (const int32_t (*)[4])rects, rect_count, corners,
-			2u, 0, 1, 0, 0, 1, reflect.kept_pt_mode, reflect.kept_jitter_ndc))
+			2u, 0, 1, 0, 0, 1, 0, reflect.kept_pt_mode, reflect.kept_jitter_ndc))
 		{
 			dispatched = 1;
 			ok = 1;
