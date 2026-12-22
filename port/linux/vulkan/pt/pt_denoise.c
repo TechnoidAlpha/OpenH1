@@ -115,11 +115,83 @@ static int pt_denoise_pass_count(uint32_t frame_width, int pt_recommended)
 	return 4;
 }
 
-static int pt_denoise_band_count(uint32_t frame_height, int pt_recommended)
+static int pt_str_contains_ci(const char *haystack, const char *needle)
+{
+	size_t i;
+
+	if (!haystack || !needle || !needle[0])
+		return 0;
+	for (; *haystack; ++haystack)
+	{
+		for (i = 0; needle[i]; ++i)
+		{
+			unsigned char a = (unsigned char)haystack[i];
+			unsigned char b = (unsigned char)needle[i];
+
+			if (!a)
+				return 0;
+			if (a >= 'a' && a <= 'z')
+				a = (unsigned char)(a - ('a' - 'A'));
+			if (b >= 'a' && b <= 'z')
+				b = (unsigned char)(b - ('a' - 'A'));
+			if (a != b)
+				break;
+		}
+		if (!needle[i])
+			return 1;
+	}
+	return 0;
+}
+
+static uint64_t pt_denoise_band_budget_bytes(const struct xgpu_vulkan_capabilities *caps, int pass_count)
+{
+	const char *dev = (caps && caps->device[0]) ? caps->device : "";
+
+	/* Discrete RT GPUs (RTX >= 8 GB, RX 7700/7800/7900, RX 9000): 36-96 MB L2 / Infinity Cache.
+	 * Keep 4-pass (!zero_overlap_atrous) at 32 MiB so cross-band halo recomputation stays <= 8%;
+	 * 3-pass wave32 (zero_overlap_atrous == 1, 0% duplicate work) targets 28 MiB. */
+	if (caps && caps->pt_recommended)
+		return (pass_count >= 4) ? (32ull << 20) : (28ull << 20);
+
+	/* Discrete AMD RDNA 2/3 cards outside pt_recommended (RX 6600-6950 / RX 7600 / W6x00)
+	 * carry 32-128 MB Infinity Cache. */
+	if (xgpu_vulkan_prefer_wave32() &&
+		(pt_str_contains_ci(dev, "RX ") || pt_str_contains_ci(dev, "NAVI") ||
+		 pt_str_contains_ci(dev, "GFX1030") || pt_str_contains_ci(dev, "GFX1031") ||
+		 pt_str_contains_ci(dev, "GFX1032") || pt_str_contains_ci(dev, "GFX1102")))
+		return 28ull << 20;
+
+	/* Large-MALL iGPU: AMD Strix Halo (Radeon 8060S/8050S/8040S, GFX1151, 32 MB MALL).
+	 * Target 24 MiB (with explicit wavefront halo rows subtracted) so Temporal prev reads +
+	 * 42 B/px live ReBLUR buffers + compose albedo/emission fit cleanly inside 32 MB MALL
+	 * (720p -> 2, 1707x960 -> 3, 1080p -> 4, 1440p -> 7, 4K -> 16). */
+	if (pt_str_contains_ci(dev, "8060S") || pt_str_contains_ci(dev, "8050S") ||
+		pt_str_contains_ci(dev, "8040S") || pt_str_contains_ci(dev, "GFX1151") ||
+		pt_str_contains_ci(dev, "STRIX HALO"))
+		return 24ull << 20;
+
+	/* Small-L2 integrated / handheld / mobile GPUs (Steam Deck Van Gogh 4 MB L2,
+	 * Z1E / 780M / 890M / 680M 2-4 MB L2, Lunar Lake / Adreno, or 6 GB 3-4 MB L2 dGPUs):
+	 * Target 3 MiB per band (clamped to >= 64 rows/band) so the active working set stays
+	 * inside 4 MB L2 instead of spilling 70-94 MB/fr to LPDDR5. */
+	return 3ull << 20;
+}
+
+static int pt_denoise_band_count(uint32_t frame_width, uint32_t frame_height,
+	int pass_count, const struct xgpu_vulkan_capabilities *caps)
 {
 	static unsigned gen;
 	static int env_override = -1;
 	const char *env;
+	uint64_t budget_bytes;
+	uint64_t c_bpp;
+	uint64_t bytes_per_px;
+	uint64_t row_bytes;
+	uint64_t halo_rows;
+	uint64_t budget_rows;
+	uint64_t usable_rows;
+	uint64_t bands;
+	int max_bands;
 
 	if (xgpu_vulkan_lt2_settings_fresh(&gen) || env_override < 0)
 	{
@@ -138,18 +210,43 @@ static int pt_denoise_band_count(uint32_t frame_height, int pt_recommended)
 		else
 			env_override = 0;
 	}
-	if (frame_height < 128u)
+	if (frame_width == 0u || frame_height < 128u)
 		return 1;
 	if (env_override > 0)
 		return env_override;
-	/* Wave 49A + 60A: Horizontal cache-resident banded scheduling.
-	 * Empirical 3x sweep on Strix Halo (32 MB MALL):
-	 *   - height <= 960 (720p+FSR, 1440p+FSR): 2 bands beats 1/4/8/16 (-0.11 ms at 720p).
-	 *   - height > 960 (1080p native, 4K): 4 bands keeps each band's working set strictly
-	 *     inside MALL/L2. */
-	if (!pt_recommended || xgpu_vulkan_prefer_wave32() || frame_height >= 720u)
-		return (frame_height <= 960u) ? 2 : 4;
-	return 1;
+
+	/* Wave 49A + 60A + 75B: Cache-budget-driven horizontal wavefront banding.
+	 * Live per-band working set across Temporal -> A-Trous:
+	 *   - 2-pass {1,3}:     reblur_diff/spec (2*c) + mom (4) + len (2) + guide (8)
+	 *                       + atrous_0 (2*c+2) = 4*c + 16  (32 B/px with R11G11B10F)
+	 *   - 3/4-pass {1,3,7}: + atrous_1 (2*c+2) = 6*c + 18  (42 B/px with R11G11B10F)
+	 * Subtract Band-0 wavefront shift halo (16/24/32 rows for 2/3/4 passes) so every
+	 * band stays resident inside the GPU's L2 / MALL / Infinity Cache. */
+	budget_bytes = pt_denoise_band_budget_bytes(caps, pass_count);
+	c_bpp = (caps && caps->r11g11b10f_material) ? 4ull : 8ull;
+	bytes_per_px = (pass_count >= 3) ? (6ull * c_bpp + 18ull) : (4ull * c_bpp + 16ull);
+	row_bytes = (uint64_t)frame_width * bytes_per_px;
+	if (row_bytes == 0ull)
+		return 1;
+
+	halo_rows = (pass_count <= 2) ? 16ull : ((pass_count == 3) ? 24ull : 32ull);
+	budget_rows = budget_bytes / row_bytes;
+	if (budget_rows > halo_rows + 64ull)
+		usable_rows = budget_rows - halo_rows;
+	else
+		usable_rows = 64ull;
+
+	bands = ((uint64_t)frame_height + usable_rows - 1ull) / usable_rows;
+	max_bands = (pass_count >= 4) ? 8 : 16;
+	if ((uint64_t)(frame_height / 64u) < (uint64_t)max_bands)
+		max_bands = (int)(frame_height / 64u);
+	if (max_bands < 1)
+		max_bands = 1;
+	if (bands < 1ull)
+		bands = 1ull;
+	else if (bands > (uint64_t)max_bands)
+		bands = (uint64_t)max_bands;
+	return (int)bands;
 }
 
 static uint8_t denoise_len_fmt = XGPU_VULKAN_FORMAT_RG8;
@@ -179,7 +276,7 @@ void pt_denoise_reserve_transients(const struct xgpu_vulkan_lt2_frame *frame, in
 	 * (Phase 3) band-by-band, A-Trous scratch images must NOT alias Phase-2 inputs
 	 * (wf_prim_rad / wf_half_mat / wf_indirect_half) that later bands' temporal
 	 * dispatches still read; they still alias Phase 0..1 DI_RES_TEMP cleanly. */
-	atrous_first_phase = (pt_denoise_band_count(frame->height, caps.pt_recommended) > 1)
+	atrous_first_phase = (pt_denoise_band_count(frame->width, frame->height, pass_count, &caps) > 1)
 		? PT_PHASE_BOUNCE_TO_TEMPORAL : PT_PHASE_DENOISE_ATROUS;
 	pt_transient_pool_reserve(PT_TRANSIENT_ATROUS_DIFF_0, r11_fmt, frame->width, frame->height,
 		atrous_first_phase, PT_PHASE_DENOISE_ATROUS);
@@ -468,7 +565,7 @@ struct xgpu_vulkan_image *pt_denoise_run(
 		return NULL;
 
 	steps = (pass_count == 4) ? steps_4 : steps_3;
-	band_count = pt_denoise_band_count(frame->height, caps.pt_recommended);
+	band_count = pt_denoise_band_count(frame->width, frame->height, pass_count, &caps);
 	if (rect_h < 128)
 		band_count = 1;
 	else if (band_count > rect_h / 64)
