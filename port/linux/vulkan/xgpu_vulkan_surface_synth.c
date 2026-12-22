@@ -39,6 +39,8 @@ Track 4 — Unified GPU PBR Surface Derivation Layer:
 #define SURFACE_WEAPON_RETRY_LIMIT 120u
 #define SURFACE_RETIRE_MAX 64u
 #define SURFACE_MAX_MIP_VIEWS 32u
+#define SURFACE_REPACK_MAX 16u
+#define SURFACE_FP_MATS_MAX 64u
 #define SURFACE_TERRAIN_LUT_COUNT 15u
 #define SURFACE_BEACH_SCAN_COUNT 11u
 #define SURFACE_TERRAIN_PASS_COUNT 9u
@@ -64,7 +66,8 @@ Track 4 — Unified GPU PBR Surface Derivation Layer:
 	F(vkCmdPushConstants) \
 	F(vkCmdDispatch) \
 	F(vkCmdPipelineBarrier) \
-	F(vkCmdBlitImage)
+	F(vkCmdBlitImage) \
+	F(vkCmdCopyImage)
 
 /* Compile-time contract checks against the unified asset study manifest. */
 _Static_assert(XGPU_ASSET_BAKE_MANIFEST_COUNT == 24u,
@@ -125,6 +128,8 @@ static struct
 	int chief_enabled;
 	int weapons_checked;
 	int weapons_enabled;
+	int weapons_eager_checked;
+	int weapons_eager;
 	int terrain_checked;
 	int terrain_enabled;
 	int arch_checked;
@@ -300,6 +305,18 @@ static int surface_synth_weapons_enabled(void)
 		synth.weapons_enabled = (!env || env[0] == '\0' || strcmp(env, "0") != 0) ? 1 : 0;
 	}
 	return synth.weapons_enabled;
+}
+
+static int surface_synth_weapons_eager(void)
+{
+	if (!synth.weapons_eager_checked)
+	{
+		const char *env = getenv("HALO_SURFACE_BAKE_WEAPONS_EAGER");
+
+		synth.weapons_eager_checked = 1;
+		synth.weapons_eager = (env && env[0] != '\0' && strcmp(env, "0") != 0) ? 1 : 0;
+	}
+	return synth.weapons_eager;
 }
 
 static int surface_synth_terrain_enabled(void)
@@ -831,6 +848,156 @@ fallback_cleanup:
 	xgpu_vulkan_image_make_levels(orm_img, 1);
 }
 
+/* Wave 74A: Repack baked normal (RGBA16F + STORAGE/TARGET) and ORM (RGBA8 + STORAGE/TARGET)
+ * images across all mip levels into permanent sampled-only RGBA8 images (XGPU_VULKAN_USAGE_SAMPLED,
+ * zero STORAGE_BIT / COLOR_ATTACHMENT_BIT). Preserves full FP16 precision during baking and
+ * Toksvig mip generation, halves normal VRAM & L1/L2 cache footprint, and enables hardware DCC
+ * compression on both normal and ORM maps. Falls back cleanly to original images on OOM. */
+static void surface_synth_repack_sampled_rgba8(struct xgpu_vulkan_image **imgs, uint32_t count,
+	const char *kernel_name)
+{
+	struct xgpu_vulkan_image *src_list[SURFACE_REPACK_MAX];
+	struct xgpu_vulkan_image *dst_list[SURFACE_REPACK_MAX];
+	uint32_t idx_map[SURFACE_REPACK_MAX];
+	uint32_t n = 0u, i, k, L;
+	VkCommandBuffer cmd;
+
+	if (!imgs || count == 0u || count > SURFACE_REPACK_MAX)
+		return;
+	(void)surface_synth_compute_ready();
+	if (!synth.vkCmdBlitImage || !synth.vkCmdCopyImage)
+		return;
+
+	memset(dst_list, 0, sizeof(dst_list));
+	for (i = 0u; i < count; i++)
+	{
+		const struct xgpu_vulkan_image_description *sdesc;
+		struct xgpu_vulkan_image_description pdesc;
+
+		if (!imgs[i])
+			continue;
+		sdesc = xgpu_vulkan_image_description(imgs[i]);
+		if (!sdesc || sdesc->type != XGPU_VULKAN_IMAGE_2D ||
+			sdesc->levels == 0u || sdesc->levels > 16u)
+			continue;
+		if (sdesc->format == XGPU_VULKAN_FORMAT_RGBA8 &&
+			sdesc->usage == XGPU_VULKAN_USAGE_SAMPLED &&
+			!xgpu_vulkan_image_storage(imgs[i]))
+			continue;
+		if (sdesc->format != XGPU_VULKAN_FORMAT_RGBA16F &&
+			sdesc->format != XGPU_VULKAN_FORMAT_RGBA8)
+			continue;
+
+		memset(&pdesc, 0, sizeof(pdesc));
+		pdesc.type = XGPU_VULKAN_IMAGE_2D;
+		pdesc.format = XGPU_VULKAN_FORMAT_RGBA8;
+		pdesc.usage = XGPU_VULKAN_USAGE_SAMPLED;
+		pdesc.width = sdesc->width;
+		pdesc.height = sdesc->height;
+		pdesc.depth_or_layers = 1u;
+		pdesc.levels = sdesc->levels;
+
+		dst_list[n] = xgpu_vulkan_image_create(&pdesc);
+		if (!dst_list[n])
+		{
+			for (k = 0u; k < n; k++)
+				xgpu_vulkan_image_destroy(dst_list[k]);
+			return;
+		}
+		src_list[n] = imgs[i];
+		idx_map[n] = i;
+		n++;
+	}
+	if (n == 0u)
+		return;
+
+	xgpu_vulkan_outside_kernel(kernel_name ? kernel_name : "surface_synth_pack_rgba8");
+	cmd = xgpu_vulkan_outside_begin(src_list, n, dst_list, n);
+	xgpu_vulkan_outside_kernel(NULL);
+
+	for (k = 0u; k < n; k++)
+	{
+		const struct xgpu_vulkan_image_description *sdesc = xgpu_vulkan_image_description(src_list[k]);
+		uint32_t levels = sdesc->levels;
+
+		if (sdesc->format == XGPU_VULKAN_FORMAT_RGBA8)
+		{
+			VkImageCopy regions[16];
+
+			memset(regions, 0, sizeof(regions));
+			for (L = 0u; L < levels; L++)
+			{
+				uint32_t mw = sdesc->width >> L;
+				uint32_t mh = sdesc->height >> L;
+
+				if (mw < 1u) mw = 1u;
+				if (mh < 1u) mh = 1u;
+				regions[L].srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+				regions[L].srcSubresource.mipLevel = L;
+				regions[L].srcSubresource.baseArrayLayer = 0u;
+				regions[L].srcSubresource.layerCount = 1u;
+				regions[L].dstSubresource = regions[L].srcSubresource;
+				regions[L].extent.width = mw;
+				regions[L].extent.height = mh;
+				regions[L].extent.depth = 1u;
+			}
+			synth.vkCmdCopyImage(cmd,
+				xgpu_vulkan_image_handle(src_list[k]), VK_IMAGE_LAYOUT_GENERAL,
+				xgpu_vulkan_image_handle(dst_list[k]), VK_IMAGE_LAYOUT_GENERAL,
+				levels, regions);
+		}
+		else
+		{
+			VkImageBlit regions[16];
+
+			memset(regions, 0, sizeof(regions));
+			for (L = 0u; L < levels; L++)
+			{
+				uint32_t mw = sdesc->width >> L;
+				uint32_t mh = sdesc->height >> L;
+
+				if (mw < 1u) mw = 1u;
+				if (mh < 1u) mh = 1u;
+				regions[L].srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+				regions[L].srcSubresource.mipLevel = L;
+				regions[L].srcSubresource.baseArrayLayer = 0u;
+				regions[L].srcSubresource.layerCount = 1u;
+				regions[L].srcOffsets[1].x = (int32_t)mw;
+				regions[L].srcOffsets[1].y = (int32_t)mh;
+				regions[L].srcOffsets[1].z = 1;
+				regions[L].dstSubresource = regions[L].srcSubresource;
+				regions[L].dstOffsets[1] = regions[L].srcOffsets[1];
+			}
+			synth.vkCmdBlitImage(cmd,
+				xgpu_vulkan_image_handle(src_list[k]), VK_IMAGE_LAYOUT_GENERAL,
+				xgpu_vulkan_image_handle(dst_list[k]), VK_IMAGE_LAYOUT_GENERAL,
+				levels, regions, VK_FILTER_NEAREST);
+		}
+	}
+
+	xgpu_vulkan_outside_end(cmd);
+
+	for (k = 0u; k < n; k++)
+	{
+		xgpu_vulkan_image_destroy(src_list[k]);
+		imgs[idx_map[k]] = dst_list[k];
+	}
+}
+
+static void surface_synth_repack_pair(struct xgpu_vulkan_image **normal_img,
+	struct xgpu_vulkan_image **orm_img, const char *kernel_name)
+{
+	struct xgpu_vulkan_image *pair[2];
+
+	if (!normal_img || !orm_img)
+		return;
+	pair[0] = *normal_img;
+	pair[1] = *orm_img;
+	surface_synth_repack_sampled_rgba8(pair, 2u, kernel_name);
+	*normal_img = pair[0];
+	*orm_img = pair[1];
+}
+
 static uint32_t mip_count(uint32_t width, uint32_t height)
 {
 	uint32_t dim = width > height ? width : height;
@@ -1100,6 +1267,7 @@ static int surface_synth_bake_human_profile(uint32_t prof,
 		xgpu_vulkan_image_make_levels(normal_img, 1);
 		xgpu_vulkan_image_make_levels(orm_img, 1);
 	}
+	surface_synth_repack_pair(&normal_img, &orm_img, "human_pbr_pack_rgba8");
 
 	norm_slot = xgpu_vulkan_rt_register_host_image(normal_img, XGPU_VULKAN_RT_HOST_TEX_NORMAL);
 	orm_slot = norm_slot ? xgpu_vulkan_rt_register_host_image(orm_img, XGPU_VULKAN_RT_HOST_TEX_MASK) : 0u;
@@ -1355,6 +1523,7 @@ static int surface_synth_bake_chief_armor(
 
 	/* Filter all 12 mip levels (0..11) with Toksvig normal-variance roughness broadening. */
 	surface_synth_generate_mips(normal_img, orm_img);
+	surface_synth_repack_pair(&normal_img, &orm_img, "chief_pbr_pack_rgba8");
 
 	norm_slot = xgpu_vulkan_rt_register_host_image(normal_img, XGPU_VULKAN_RT_HOST_TEX_NORMAL);
 	orm_slot = norm_slot ? xgpu_vulkan_rt_register_host_image(orm_img, XGPU_VULKAN_RT_HOST_TEX_MASK) : 0u;
@@ -1722,90 +1891,9 @@ static int surface_synth_bake_terrain_all(void)
 	surface_synth_generate_mips(imgs[11], imgs[12]);
 	surface_synth_generate_mips(imgs[13], imgs[14]);
 
-	/* Wave 60B: Repack all 9 primary terrain LUTs from temporary RGBA16F (8 B/texel) into
-	 * permanent RGBA8 sampled textures (4 B/texel, 24 MB -> 12 MB VRAM, 2x L1/L2 cache capacity).
-	 * Preserves full FP16 precision during baking + Toksvig/box mip generation with zero changes
-	 * to lt2_surface_mip_toksvig.comp; falls back cleanly to RGBA16F if allocation fails. */
-	if (synth.vkCmdBlitImage && idesc.levels <= 16u)
-	{
-		struct xgpu_vulkan_image_description pdesc;
-		struct xgpu_vulkan_image *src_list[SURFACE_TERRAIN_PASS_COUNT];
-		struct xgpu_vulkan_image *dst_list[SURFACE_TERRAIN_PASS_COUNT];
-		uint32_t levels = idesc.levels;
-		int pack_ok = 1;
-
-		memset(&pdesc, 0, sizeof(pdesc));
-		pdesc.type = XGPU_VULKAN_IMAGE_2D;
-		pdesc.format = XGPU_VULKAN_FORMAT_RGBA8;
-		pdesc.usage = XGPU_VULKAN_USAGE_SAMPLED;
-		pdesc.width = bake_size;
-		pdesc.height = bake_size;
-		pdesc.depth_or_layers = 1u;
-		pdesc.levels = levels;
-		memset(dst_list, 0, sizeof(dst_list));
-
-		for (p = 0u; p < SURFACE_TERRAIN_PASS_COUNT; p++)
-		{
-			src_list[p] = imgs[pass_primary[p]];
-			dst_list[p] = xgpu_vulkan_image_create(&pdesc);
-			if (!dst_list[p])
-			{
-				pack_ok = 0;
-				break;
-			}
-		}
-
-		if (pack_ok)
-		{
-			VkImageBlit regions[16];
-			uint32_t L;
-
-			memset(regions, 0, sizeof(regions));
-			for (L = 0u; L < levels; L++)
-			{
-				uint32_t mw = bake_size >> L;
-
-				if (mw < 1u)
-					mw = 1u;
-				regions[L].srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-				regions[L].srcSubresource.mipLevel = L;
-				regions[L].srcSubresource.baseArrayLayer = 0u;
-				regions[L].srcSubresource.layerCount = 1u;
-				regions[L].srcOffsets[1].x = (int32_t)mw;
-				regions[L].srcOffsets[1].y = (int32_t)mw;
-				regions[L].srcOffsets[1].z = 1;
-				regions[L].dstSubresource = regions[L].srcSubresource;
-				regions[L].dstOffsets[1] = regions[L].srcOffsets[1];
-			}
-
-			xgpu_vulkan_outside_kernel("terrain_lut_pack_rgba8");
-			cmd = xgpu_vulkan_outside_begin(src_list, SURFACE_TERRAIN_PASS_COUNT,
-				dst_list, SURFACE_TERRAIN_PASS_COUNT);
-			xgpu_vulkan_outside_kernel(NULL);
-			for (p = 0u; p < SURFACE_TERRAIN_PASS_COUNT; p++)
-			{
-				synth.vkCmdBlitImage(cmd,
-					xgpu_vulkan_image_handle(src_list[p]), VK_IMAGE_LAYOUT_GENERAL,
-					xgpu_vulkan_image_handle(dst_list[p]), VK_IMAGE_LAYOUT_GENERAL,
-					levels, regions, VK_FILTER_NEAREST);
-			}
-			xgpu_vulkan_outside_end(cmd);
-
-			for (p = 0u; p < SURFACE_TERRAIN_PASS_COUNT; p++)
-			{
-				xgpu_vulkan_image_destroy(imgs[pass_primary[p]]);
-				imgs[pass_primary[p]] = dst_list[p];
-			}
-		}
-		else
-		{
-			for (p = 0u; p < SURFACE_TERRAIN_PASS_COUNT; p++)
-			{
-				if (dst_list[p])
-					xgpu_vulkan_image_destroy(dst_list[p]);
-			}
-		}
-	}
+	/* Wave 60B + 74A: Repack all 15 terrain LUTs (9 RGBA16F primaries + 6 RGBA8 ORMs) into
+	 * permanent sampled-only RGBA8 textures (no STORAGE_BIT -> hardware DCC enabled on all 15). */
+	surface_synth_repack_sampled_rgba8(imgs, SURFACE_TERRAIN_LUT_COUNT, "terrain_lut_pack_rgba8");
 
 	for (i = 0u; i < SURFACE_TERRAIN_LUT_COUNT; i++)
 		synth.terrain_imgs[i] = imgs[i];
@@ -2063,6 +2151,7 @@ static int surface_synth_bake_arch_all(void)
 	/* Full physical Toksvig normal-variance roughness mip chains for all 4 faction pairs. */
 	for (p = 0u; p < SURFACE_ARCH_PASS_COUNT; p++)
 		surface_synth_generate_mips(imgs[p * 2u], imgs[p * 2u + 1u]);
+	surface_synth_repack_sampled_rgba8(imgs, SURFACE_ARCH_LUT_COUNT, "arch_lut_pack_rgba8");
 
 	for (i = 0u; i < SURFACE_ARCH_LUT_COUNT; i++)
 		synth.arch_imgs[i] = imgs[i];
@@ -2481,6 +2570,7 @@ static int surface_synth_load_tpbr_file(const char *path, struct xgpu_vulkan_ima
 	xgpu_vulkan_image_upload(img_orm, 0u, 0u, 0u, 0u, 0u, w, h, 1u, orm_u8, w * 4u, w * h * 4u);
 	xgpu_vulkan_image_make_levels(img_alb, 1u);
 	surface_synth_generate_mips(img_nrm, img_orm);
+	surface_synth_repack_pair(&img_nrm, &img_orm, "tpbr_pbr_pack_rgba8");
 
 	out_imgs[0] = img_alb;
 	out_imgs[1] = img_nrm;
@@ -3816,6 +3906,7 @@ static struct surface_cache_entry *surface_synth_bake_entry(
 		xgpu_vulkan_image_make_levels(normal_img, 1);
 		xgpu_vulkan_image_make_levels(orm_img, 1);
 	}
+	surface_synth_repack_pair(&normal_img, &orm_img, "weapon_pbr_pack_rgba8");
 
 	/* Temporary edge mask is safely garbage-collected by xgpu_vulkan_image_destroy after GPU completes. */
 	if (edge_mask_img)
@@ -3847,16 +3938,123 @@ static struct surface_cache_entry *surface_synth_bake_entry(
 	e->used_frame = synth.frame;
 	surface_synth_register_cache_slots(e, 1);
 
-	host_logf(HOST_LOG_INFO, "vulkan: surface synth baked '%s' (%ux%u RGBA16F+ORM, %u mips, recipe %u, edge_mask=%d)",
-		recipe->material_name, recipe->bake_width, recipe->bake_height, idesc.levels, recipe->recipe_id,
-		edge_mask_img ? 1 : 0);
+	{
+		const struct xgpu_vulkan_image_description *fdesc = xgpu_vulkan_image_description(normal_img);
+		const char *nfmt = (fdesc && fdesc->format == XGPU_VULKAN_FORMAT_RGBA8) ? "RGBA8" : "RGBA16F";
+
+		host_logf(HOST_LOG_INFO, "vulkan: surface synth baked '%s' (%ux%u %s+ORM, %u mips, recipe %u, edge_mask=%d)",
+			recipe->material_name, recipe->bake_width, recipe->bake_height, nfmt, idesc.levels, recipe->recipe_id,
+			edge_mask_img ? 1 : 0);
+	}
 	return e;
 }
 
-/* Load-time FP weapon & Cyborg hands pre-baker: scans loaded materials once per
- * scenery_gen, bakes matched Track 4 recipes via surface_bake.frag + Toksvig mips,
- * registers host bindless slots, and attaches them via xgpu_vulkan_lt2_materials_attach_synth().
- * Eliminates weapon-equip hitches and populates FP-VisBuf PT shading without D3D8 draws. */
+static void surface_synth_bake_weapon_material(uint32_t mat_id, uint32_t *bakes_this_frame, int *pending)
+{
+	const struct xgpu_asset_bake_entry *recipe;
+	const char *mat_name;
+	struct xgpu_vulkan_image *src_base, *src_detail, *src_multi, *src_multi_real;
+	const struct xgpu_vulkan_image_description *sdesc, *ddesc;
+	const struct xgpu_vulkan_image *src2;
+	struct surface_cache_entry *e;
+	int slot = -1;
+
+	if (mat_id >= PBR_MATERIALS_MAX || synth.weapon_attached[mat_id])
+		return;
+	mat_name = xgpu_vulkan_lt2_material_name(mat_id);
+	if (!mat_name || !mat_name[0])
+		return;
+	recipe = recipe_find(mat_name);
+	if (!recipe)
+	{
+		synth.weapon_attached[mat_id] = 1u;
+		return;
+	}
+	if (xgpu_vulkan_lt2_material_scenery(mat_id, NULL) == XGPU_SCENERY_FAMILY_ROCK)
+	{
+		synth.weapon_attached[mat_id] = 1u;
+		return;
+	}
+	xgpu_vulkan_rt_textures_find_material(mat_id);
+	src_base = xgpu_vulkan_rt_material_map(mat_id, 0u);
+	if (!src_base)
+	{
+		if (pending)
+			*pending = 1;
+		return;
+	}
+	sdesc = xgpu_vulkan_image_description(src_base);
+	if (!recipe_matches_src_desc(recipe, sdesc))
+	{
+		synth.weapon_attached[mat_id] = 1u;
+		return;
+	}
+	src_detail = xgpu_vulkan_rt_material_map(mat_id, 1u);
+	ddesc = src_detail ? xgpu_vulkan_image_description(src_detail) : NULL;
+	if (!ddesc || ddesc->type != XGPU_VULKAN_IMAGE_2D)
+		src_detail = NULL;
+	src_multi = xgpu_vulkan_rt_material_map(mat_id, 2u);
+	src_multi_real = surface_image_is_real_map(src_multi) ? src_multi : NULL;
+	src2 = src_multi_real ? src_multi_real : src_base;
+
+	e = surface_synth_cache_find(recipe->recipe_id, src_base, src2,
+		sdesc->width, sdesc->height, &slot);
+	if (e)
+	{
+		e->used_frame = synth.frame;
+		surface_synth_register_cache_slots(e, 1);
+		if (e->norm_slot && e->orm_slot)
+			xgpu_vulkan_lt2_materials_attach_synth(mat_id, e->norm_slot, e->orm_slot);
+		synth.weapon_attached[mat_id] = 1u;
+		return;
+	}
+	if (*bakes_this_frame >= SURFACE_WEAPON_BAKES_PER_FRAME)
+	{
+		if (pending)
+			*pending = 1;
+		return;
+	}
+	if (slot < 0)
+	{
+		synth.weapon_attached[mat_id] = 1u;
+		return;
+	}
+	{
+		struct xgpu_vulkan_texture stage0_tex, stage1_tex, stage2_tex;
+
+		memset(&stage0_tex, 0, sizeof(stage0_tex));
+		stage0_tex.image = src_base;
+		stage0_tex.kind = XGPU_VULKAN_IMAGE_2D;
+		stage0_tex.sampler = synth.mask_sampler;
+
+		memset(&stage1_tex, 0, sizeof(stage1_tex));
+		stage1_tex.image = src_detail ? src_detail : src_base;
+		stage1_tex.kind = XGPU_VULKAN_IMAGE_2D;
+		stage1_tex.sampler = synth.mask_sampler;
+
+		memset(&stage2_tex, 0, sizeof(stage2_tex));
+		stage2_tex.image = src_multi_real;
+		stage2_tex.kind = XGPU_VULKAN_IMAGE_2D;
+		stage2_tex.sampler = synth.mask_sampler;
+
+		e = surface_synth_bake_entry(recipe, sdesc, &stage0_tex,
+			src_detail ? &stage1_tex : NULL, src_multi_real ? &stage2_tex : NULL,
+			NULL, NULL, 1, slot);
+	}
+	if (e && e->norm_slot && e->orm_slot)
+	{
+		xgpu_vulkan_lt2_materials_attach_synth(mat_id, e->norm_slot, e->orm_slot);
+		synth.weapon_baked_count++;
+		(*bakes_this_frame)++;
+	}
+	synth.weapon_attached[mat_id] = 1u;
+}
+
+/* Wave 74A: Lazy on-demand FP weapon & Cyborg hands baker (default; set
+ * HALO_SURFACE_BAKE_WEAPONS_EAGER=1 for legacy load-time pre-bake of all 24 recipes).
+ * Bakes ONLY weapon/hand recipes actively referenced by live XGPU_WORLD_AO_INSTANCE_FIRST_PERSON
+ * instances at full native 2048^2 (repacked to sampled-only RGBA8 with DCC enabled), avoiding
+ * baking unequipped/unpicked-up weapons while populating FP-VisBuf PT shading cleanly. */
 static void surface_synth_bake_weapons_frame(void)
 {
 	uint32_t gen, mat_id, bakes_this_frame = 0u;
@@ -3879,100 +4077,30 @@ static void surface_synth_bake_weapons_frame(void)
 		synth.weapon_retry_frames = 0u;
 		memset(synth.weapon_attached, 0, sizeof(synth.weapon_attached));
 	}
+
+	if (!surface_synth_weapons_eager())
+	{
+		uint16_t fp_mats[SURFACE_FP_MATS_MAX];
+		uint32_t fp_count = xgpu_vulkan_rt_fp_active_materials(fp_mats, SURFACE_FP_MATS_MAX);
+		uint32_t i;
+
+		for (i = 0u; i < fp_count; i++)
+			surface_synth_bake_weapon_material((uint32_t)fp_mats[i], &bakes_this_frame, &pending);
+		if (bakes_this_frame > 0u && !synth.weapon_logged)
+		{
+			host_logf(HOST_LOG_INFO,
+				"surface_synth: lazy-baked %u active FP weapon/hand PBR maps (RGBA8 DCC-on, Toksvig mips)",
+				synth.weapon_baked_count);
+			synth.weapon_logged = 1;
+		}
+		return;
+	}
+
 	if (synth.weapon_scan_done)
 		return;
 
 	for (mat_id = 0u; mat_id < PBR_MATERIALS_MAX; mat_id++)
-	{
-		const struct xgpu_asset_bake_entry *recipe;
-		struct xgpu_vulkan_image *src_base, *src_detail, *src_multi, *src_multi_real;
-		const struct xgpu_vulkan_image_description *sdesc, *ddesc;
-		const struct xgpu_vulkan_image *src2;
-		struct surface_cache_entry *e;
-		int slot = -1;
-
-		if (synth.weapon_attached[mat_id])
-			continue;
-		recipe = recipe_find(xgpu_vulkan_lt2_material_name(mat_id));
-		if (!recipe)
-			continue;
-		if (xgpu_vulkan_lt2_material_scenery(mat_id, NULL) == XGPU_SCENERY_FAMILY_ROCK)
-		{
-			synth.weapon_attached[mat_id] = 1u;
-			continue;
-		}
-		xgpu_vulkan_rt_textures_find_material(mat_id);
-		src_base = xgpu_vulkan_rt_material_map(mat_id, 0u);
-		if (!src_base)
-		{
-			pending = 1;
-			continue;
-		}
-		sdesc = xgpu_vulkan_image_description(src_base);
-		if (!recipe_matches_src_desc(recipe, sdesc))
-		{
-			synth.weapon_attached[mat_id] = 1u;
-			continue;
-		}
-		src_detail = xgpu_vulkan_rt_material_map(mat_id, 1u);
-		ddesc = src_detail ? xgpu_vulkan_image_description(src_detail) : NULL;
-		if (!ddesc || ddesc->type != XGPU_VULKAN_IMAGE_2D)
-			src_detail = NULL;
-		src_multi = xgpu_vulkan_rt_material_map(mat_id, 2u);
-		src_multi_real = surface_image_is_real_map(src_multi) ? src_multi : NULL;
-		src2 = src_multi_real ? src_multi_real : src_base;
-
-		e = surface_synth_cache_find(recipe->recipe_id, src_base, src2,
-			sdesc->width, sdesc->height, &slot);
-		if (e)
-		{
-			e->used_frame = synth.frame;
-			surface_synth_register_cache_slots(e, 1);
-			if (e->norm_slot && e->orm_slot)
-				xgpu_vulkan_lt2_materials_attach_synth(mat_id, e->norm_slot, e->orm_slot);
-			synth.weapon_attached[mat_id] = 1u;
-			continue;
-		}
-		if (bakes_this_frame >= SURFACE_WEAPON_BAKES_PER_FRAME)
-		{
-			pending = 1;
-			continue;
-		}
-		if (slot < 0)
-		{
-			synth.weapon_attached[mat_id] = 1u;
-			continue;
-		}
-		{
-			struct xgpu_vulkan_texture stage0_tex, stage1_tex, stage2_tex;
-
-			memset(&stage0_tex, 0, sizeof(stage0_tex));
-			stage0_tex.image = src_base;
-			stage0_tex.kind = XGPU_VULKAN_IMAGE_2D;
-			stage0_tex.sampler = synth.mask_sampler;
-
-			memset(&stage1_tex, 0, sizeof(stage1_tex));
-			stage1_tex.image = src_detail ? src_detail : src_base;
-			stage1_tex.kind = XGPU_VULKAN_IMAGE_2D;
-			stage1_tex.sampler = synth.mask_sampler;
-
-			memset(&stage2_tex, 0, sizeof(stage2_tex));
-			stage2_tex.image = src_multi_real;
-			stage2_tex.kind = XGPU_VULKAN_IMAGE_2D;
-			stage2_tex.sampler = synth.mask_sampler;
-
-			e = surface_synth_bake_entry(recipe, sdesc, &stage0_tex,
-				src_detail ? &stage1_tex : NULL, src_multi_real ? &stage2_tex : NULL,
-				NULL, NULL, 1, slot);
-		}
-		if (e && e->norm_slot && e->orm_slot)
-		{
-			xgpu_vulkan_lt2_materials_attach_synth(mat_id, e->norm_slot, e->orm_slot);
-			synth.weapon_baked_count++;
-			bakes_this_frame++;
-		}
-		synth.weapon_attached[mat_id] = 1u;
-	}
+		surface_synth_bake_weapon_material(mat_id, &bakes_this_frame, &pending);
 
 	if (!pending || ++synth.weapon_retry_frames >= SURFACE_WEAPON_RETRY_LIMIT)
 	{

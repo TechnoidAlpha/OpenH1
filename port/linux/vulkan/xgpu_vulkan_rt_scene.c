@@ -2850,3 +2850,112 @@ void xgpu_vulkan_rt_loading(int active, int ready)
 	}
 }
 
+uint32_t xgpu_vulkan_rt_fp_active_materials(uint16_t *out_mats, uint32_t max_mats)
+{
+	static uint64_t cached_sig;
+	static const uint32_t *cached_hit_words;
+	static uint16_t cached_mats[64];
+	static uint32_t cached_count;
+	uint32_t fp_meshes[64];
+	uint32_t fp_mesh_count = 0u;
+	uint32_t i, j, t, copy_count;
+	uint64_t sig;
+
+	if (!rt.ready || !rt.hit_words || !rt.given || rt.given_count == 0u || !out_mats || max_mats == 0u)
+		return 0u;
+
+	for (i = 0u; i < rt.given_count; i++)
+	{
+		uint32_t mesh_id;
+		int dup = 0;
+
+		if (rt.given[i].kind != XGPU_WORLD_AO_INSTANCE_FIRST_PERSON)
+			continue;
+		mesh_id = rt.given[i].mesh;
+		if (mesh_id >= XGPU_STREAM_WORLD_AO_MESHES)
+			continue;
+		for (j = 0u; j < fp_mesh_count; j++)
+		{
+			if (fp_meshes[j] == mesh_id)
+			{
+				dup = 1;
+				break;
+			}
+		}
+		if (!dup && fp_mesh_count < 64u)
+			fp_meshes[fp_mesh_count++] = mesh_id;
+	}
+	if (fp_mesh_count == 0u)
+		return 0u;
+
+	sig = 14695981039346656037ull ^ (uint64_t)fp_mesh_count;
+	sig = (sig ^ rt.meshes_serial) * 1099511628211ull;
+	for (i = 0u; i < fp_mesh_count; i++)
+	{
+		uint32_t mesh_id = fp_meshes[i];
+		const struct rt_mesh *mesh = rt.meshes[mesh_id];
+		uint32_t materials_at = 0u;
+		uint32_t tri_count = 0u;
+
+		if (mesh && mesh->indexed && mesh->count > 0u &&
+			RT_HIT_MESH + mesh_id * 4u + 2u < rt.hit_used)
+		{
+			materials_at = rt.hit_words[RT_HIT_MESH + mesh_id * 4u + 2u];
+			tri_count = mesh->count;
+		}
+		sig = (sig ^ (uint64_t)mesh_id) * 1099511628211ull;
+		sig = (sig ^ (uint64_t)materials_at) * 1099511628211ull;
+		sig = (sig ^ (uint64_t)tri_count) * 1099511628211ull;
+	}
+
+	if (cached_hit_words != rt.hit_words || cached_sig != sig)
+	{
+		cached_count = 0u;
+		for (i = 0u; i < fp_mesh_count; i++)
+		{
+			uint32_t mesh_id = fp_meshes[i];
+			const struct rt_mesh *mesh = rt.meshes[mesh_id];
+			uint32_t materials_at, tri_words;
+			uint32_t prev_mat = 0xFFFFFFFFu;
+
+			if (!mesh || !mesh->indexed || mesh->count == 0u)
+				continue;
+			if (RT_HIT_MESH + mesh_id * 4u + 2u >= rt.hit_used)
+				continue;
+			materials_at = rt.hit_words[RT_HIT_MESH + mesh_id * 4u + 2u];
+			tri_words = (mesh->count + 1u) / 2u;
+			if (materials_at + tri_words > rt.hit_used)
+				continue;
+			for (t = 0u; t < mesh->count; t++)
+			{
+				uint32_t mw = rt.hit_words[materials_at + (t >> 1u)];
+				uint16_t mat_id = (uint16_t)((mw >> ((t & 1u) << 4u)) & 0xFFFFu);
+				int seen = 0;
+
+				if ((uint32_t)mat_id == prev_mat)
+					continue;
+				prev_mat = (uint32_t)mat_id;
+				if (mat_id >= XGPU_WORLD_RT_MATERIALS)
+					continue;
+				for (j = 0u; j < cached_count; j++)
+				{
+					if (cached_mats[j] == mat_id)
+					{
+						seen = 1;
+						break;
+					}
+				}
+				if (!seen && cached_count < 64u)
+					cached_mats[cached_count++] = mat_id;
+			}
+		}
+		cached_hit_words = rt.hit_words;
+		cached_sig = sig;
+	}
+
+	copy_count = cached_count < max_mats ? cached_count : max_mats;
+	if (copy_count > 0u)
+		memcpy(out_mats, cached_mats, copy_count * sizeof(uint16_t));
+	return copy_count;
+}
+

@@ -131,4 +131,9 @@ uint16_t xgpu_vulkan_rt_register_host_image(struct xgpu_vulkan_image *img, uint3
 /* Unregister a previously registered host-owned image from hit_textures[] before destroying it. */
 void xgpu_vulkan_rt_unregister_host_image(const struct xgpu_vulkan_image *img);
 
+/* Collect unique material IDs referenced by currently active first-person
+ * (XGPU_WORLD_AO_INSTANCE_FIRST_PERSON) scene instances into out_mats[0..max_mats-1].
+ * Safe before the first RT scene build (returns 0 cleanly). */
+uint32_t xgpu_vulkan_rt_fp_active_materials(uint16_t *out_mats, uint32_t max_mats);
+
 #endif
