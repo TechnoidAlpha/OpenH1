@@ -14,16 +14,20 @@ Examples:
     tools/pt_rig_bench.py --rig 5900x --env HALO_PT_STATS=1 --scenes c40_hall,c40_door
     tools/pt_rig_bench.py --rig 5900x --compare /tmp/bench_base/summary.json --out /tmp/bench_new
     tools/pt_rig_bench.py --compare /tmp/bench_base/summary.json --against /tmp/bench_new/summary.json
+    tools/pt_rig_bench.py --rig 5900x --temporal-sweep --jump paulhontz@x2.fabric --out /tmp/sweep_wave67
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import collections
 import concurrent.futures
 import datetime
+import inspect
 import json
 import math
+import operator
 import os
 import re
 import shlex
@@ -56,9 +60,16 @@ DEFAULT_RIG_AA: Dict[str, str] = {
 }
 
 DEFAULT_SCENES: Tuple[str, ...] = ("c40_hall", "b30_beach", "bloodgulch")
+DEFAULT_TEMPORAL_SCENES: Tuple[str, ...] = ("c40_glass", "bg_base_shadow")
 DEFAULT_SIZE = "1920x1080"
 DEFAULT_STEADY_FRAMES = 90
 DEFAULT_KERNEL_TIMES = 1
+DEFAULT_SWEEP_FRAMES = 8
+DEFAULT_SWEEP_YAW_STEP = 0.35
+SWEEP_START_SECONDS = 2.0
+SWEEP_STEP_SECONDS = 0.05
+SWEEP_CAPTURE_OFFSET_SECONDS = 0.033
+MAX_SCREENSHOT_AT_MOMENTS = 64
 FIXED_FRAME_TIME = 1.0 / 60.0        # 60 Hz deterministic simulation step (does not cap GPU FPS)
 WARMUP_SIM_SECONDS = 2.0             # camera cues complete at 1.6s; steady-state starts at 2.0s
 PLAYTEST_PROCESS_NAME = "openh1"
@@ -127,6 +138,42 @@ CANONICAL_SCENES: Dict[str, SceneSpec] = {
         camera="21.076 -15.752 90.018 210.6 -5.7 0.0 8.7",
         source_report="F8 2026-12-18_11.33.52",
         description="a50 BSP 0 Covenant shield zoom pose (8.7 deg FOV)",
+    ),
+    "c40_glass": SceneSpec(
+        name="c40_glass",
+        mode="campaign",
+        map_name="c40",
+        bsp=2,
+        camera="361.966 -685.839 74.451 90.1 -17.7 0.0 70.0",
+        source_report="F8 2026-12-20_15.14.09",
+        description="c40 BSP 2 etched glass corridor (temporal sweep)",
+    ),
+    "c40_door_red": SceneSpec(
+        name="c40_door_red",
+        mode="campaign",
+        map_name="c40",
+        bsp=2,
+        camera="346.680 -654.101 74.451 183.1 -14.5 0.0 70.0",
+        source_report="F8 2026-12-20_15.15.10",
+        description="c40 BSP 2 red door lights in glass (temporal sweep)",
+    ),
+    "bg_base_shadow": SceneSpec(
+        name="bg_base_shadow",
+        mode="local",
+        map_name="bloodgulch",
+        bsp=0,
+        camera="42.257 -77.121 0.871 196.1 -4.7 0.0 70.0",
+        source_report="F8 2026-12-21_15.35.09",
+        description="Blood Gulch BSP 0 base wall and shadow (temporal sweep)",
+    ),
+    "b30_wall": SceneSpec(
+        name="b30_wall",
+        mode="campaign",
+        map_name="b30",
+        bsp=0,
+        camera="-58.249 -8.316 3.716 271.7 -2.4 0.0 70.0",
+        source_report="F8 2026-12-20_15.10.35",
+        description="b30 BSP 0 sunlit Forerunner wall (temporal sweep)",
     ),
 }
 
@@ -295,6 +342,329 @@ REMOTE_BMP_TO_PNG_PY = (
 )
 
 
+# ---------- Pure-Stdlib Temporal Stability Analyzer
+
+def analyze_temporal_bmps(
+    bmp_paths: Sequence[Any],
+    *,
+    yaw_step_deg: float = 0.35,
+    pitch_deg: float = 0.0,
+    fov_deg: float = 70.0,
+) -> Dict[str, Any]:
+    """Analyze a sequence of sweep BMPs for fireflies, 2x2 quad glitter, and phase-aligned luma deltas.
+
+    Self-contained pure Python 3 stdlib implementation so the exact same function
+    can be serialized onto remote rigs without drift or external dependencies.
+    """
+    import collections as _collections
+    import math as _math
+    import operator as _operator
+    import struct as _struct
+    import time as _time
+
+    t0 = _time.perf_counter()
+    paths = [str(p) for p in bmp_paths]
+    if len(paths) < 2:
+        return {
+            "frames_analyzed": len(paths),
+            "error": f"Need at least 2 BMP frames for temporal analysis, got {len(paths)}",
+        }
+
+    # Exact Rec.709 integer LUTs (54 + 183 + 19 = 256; max sum = 54 + 182 + 19 = 255).
+    r_lut = bytes((54 * i + 128) >> 8 for i in range(256))
+    g_lut = bytes((183 * i + 128) >> 8 for i in range(256))
+    b_lut = bytes((19 * i + 128) >> 8 for i in range(256))
+    # Firefly threshold: Y > 0.12 (v >= 31 -> v > 30) AND Y > 3.5 * max_of_8_neighbors.
+    # For integer v, m: v > 3.5 * m iff v > int(3.5 * m).
+    firefly_lut = bytes(max(30, min(255, int(3.5 * m))) for m in range(256))
+    mul9 = [9 * i for i in range(1021)]
+    _add = _operator.add
+    _sub = _operator.sub
+    _gt = _operator.gt
+
+    def _decode_luma(path: str) -> Tuple[int, int, bytes]:
+        with open(path, "rb") as fh:
+            bmp = fh.read()
+        if len(bmp) < 54 or bmp[:2] != b"BM":
+            raise ValueError(f"Not a valid BMP file: {path}")
+        off = _struct.unpack_from("<I", bmp, 10)[0]
+        w, hs = _struct.unpack_from("<ii", bmp, 18)
+        bpp = _struct.unpack_from("<H", bmp, 28)[0]
+        comp = _struct.unpack_from("<I", bmp, 30)[0]
+        if w <= 0 or hs == 0 or bpp not in (24, 32) or comp not in (0, 3):
+            raise ValueError(f"Unsupported BMP format in {path}: {w}x{hs} bpp={bpp} comp={comp}")
+        h = abs(hs)
+        td = hs < 0
+        pp = bpp // 8
+        stride = ((w * pp + 3) // 4) * 4
+        y_buf = bytearray(w * h)
+        for y in range(h):
+            sy = y if td else (h - 1 - y)
+            base = off + sy * stride
+            row = bmp[base : base + w * pp]
+            r = row[2::pp].translate(r_lut)
+            g = row[1::pp].translate(g_lut)
+            b = row[0::pp].translate(b_lut)
+            y_buf[y * w : (y + 1) * w] = bytes(map(_add, map(_add, r, g), b))
+        return w, h, bytes(y_buf)
+
+    def _count_fireflies(y_bytes: bytes, w: int, h: int) -> int:
+        if w < 3 or h < 3:
+            return 0
+        s = w + 1
+        e = (h - 1) * w - 1
+        # Exact 2-stage scan: firefly_lut is monotonic, so v > firefly_lut[max_8] implies v > firefly_lut[left].
+        cand = bytes(map(_gt, y_bytes[s:e], y_bytes[s - 1 : e - 1].translate(firefly_lut)))
+        hits = 0
+        pos = cand.find(1, 0)
+        while pos != -1:
+            idx = s + pos
+            x = idx % w
+            if 0 < x < w - 1:
+                v = y_bytes[idx]
+                m = max(
+                    y_bytes[idx - w - 1],
+                    y_bytes[idx - w],
+                    y_bytes[idx - w + 1],
+                    y_bytes[idx - 1],
+                    y_bytes[idx + 1],
+                    y_bytes[idx + w - 1],
+                    y_bytes[idx + w],
+                    y_bytes[idx + w + 1],
+                )
+                if v > firefly_lut[m]:
+                    hits += 1
+            pos = cand.find(1, pos + 1)
+        return hits
+
+    def _quad_jump_rows(y_bytes: bytes, w: int, h: int) -> List[List[int]]:
+        """Return interior 2x2 quad signed jump values d_int = 9*q - sum_3x3 (scale: 8160 = 1.0 luma)."""
+        qw = w // 2
+        qh = h // 2
+        if qw < 3 or qh < 3:
+            return []
+        q_rows: List[List[int]] = []
+        even_end = qw * 2
+        for qy in range(qh):
+            r0 = y_bytes[2 * qy * w : 2 * qy * w + even_end]
+            r1 = y_bytes[(2 * qy + 1) * w : (2 * qy + 1) * w + even_end]
+            q_rows.append(
+                list(map(_add, map(_add, r0[0::2], r0[1::2]), map(_add, r1[0::2], r1[1::2])))
+            )
+        h3 = [list(map(_add, map(_add, r[:-2], r[1:-1]), r[2:])) for r in q_rows]
+        d_rows: List[List[int]] = []
+        for qy in range(1, qh - 1):
+            s3 = map(_add, map(_add, h3[qy - 1], h3[qy]), h3[qy + 1])
+            q9 = map(mul9.__getitem__, q_rows[qy][1:-1])
+            d_rows.append(list(map(_sub, q9, s3)))
+        return d_rows
+
+    def _estimate_shift_px(w: int, h: int) -> int:
+        if abs(yaw_step_deg) <= 1e-6:
+            return 0
+        clamped_fov = fov_deg if (1.0 <= fov_deg <= 165.0) else 70.0
+        aspect = w / float(h)
+        hfov_rad = 2.0 * _math.atan(_math.tan(_math.radians(clamped_fov) * 0.5) * aspect / (4.0 / 3.0))
+        eff_yaw_rad = _math.radians(yaw_step_deg * _math.cos(_math.radians(pitch_deg)))
+        denom = 2.0 * _math.tan(hfov_rad * 0.5)
+        if denom <= 1e-9:
+            return 0
+        return int(round(w * _math.tan(eff_yaw_rad) / denom))
+
+    def _best_phase_shift(prev_y: bytes, curr_y: bytes, w: int, h: int, est_dx: int) -> int:
+        if abs(yaw_step_deg) <= 1e-6 or w < 16:
+            return 0
+        max_dx = max(1, w // 4)
+        cands = set()
+        for o in range(-2, 3):
+            cand = est_dx + o
+            if abs(cand) < max_dx and (est_dx == 0 or cand == 0 or (cand > 0) == (est_dx > 0)):
+                cands.add(cand)
+        if not cands:
+            cands.add(0)
+        sample_rows = sorted({min(h - 1, max(0, int((i + 1) * h / 17.0))) for i in range(16)})
+        best_dx = est_dx if est_dx in cands else 0
+        best_score = float("inf")
+        for dx in sorted(cands):
+            total_diff = 0
+            total_px = 0
+            for ry in sample_rows:
+                base = ry * w
+                if dx >= 0:
+                    a = prev_y[base : base + w - dx]
+                    b = curr_y[base + dx : base + w]
+                else:
+                    a = prev_y[base - dx : base + w]
+                    b = curr_y[base : base + w + dx]
+                total_diff += sum(map(abs, map(_sub, b, a)))
+                total_px += len(a)
+            if total_px <= 0:
+                continue
+            mean_diff = total_diff / total_px
+            if mean_diff < best_score - 1e-9 or (
+                abs(mean_diff - best_score) <= 1e-9 and abs(dx - est_dx) < abs(best_dx - est_dx)
+            ):
+                best_score = mean_diff
+                best_dx = dx
+        return best_dx
+
+    def _hist_percentile(hist: Sequence[int], total: int, frac: float) -> float:
+        if total <= 0:
+            return 0.0
+        target = frac * (total - 1)
+        acc = 0
+        for val, count in enumerate(hist):
+            acc += count
+            if acc > target:
+                return val / 255.0
+        return 1.0
+
+    # Integer thresholds for quad jump d_int = 9*q - sum_3x3 (scale = 8 * 1020 = 8160):
+    # |d_norm| > 0.14  <=> |d_int| > 1142.4 <=> |d_int| > 1142
+    # |d_t - d_prev| > 0.12 <=> |d_int_t - d_int_prev| > 979.2 <=> > 979
+    quad_jump_thresh = 1142
+    quad_osc_thresh = 979
+
+    width = 0
+    height = 0
+    est_dx = 0
+    prev_y: Optional[bytes] = None
+    prev_d_rows: Optional[List[List[int]]] = None
+
+    firefly_counts: List[int] = []
+    pair_shifts: List[int] = []
+    pair_glitter_pcts: List[float] = []
+    delta_hist = [0] * 256
+    delta_total = 0
+
+    for idx, p in enumerate(paths):
+        w, h, y_bytes = _decode_luma(p)
+        if idx == 0:
+            width, height = w, h
+            est_dx = _estimate_shift_px(w, h)
+        elif w != width or h != height:
+            raise ValueError(f"Frame size mismatch in {p}: expected {width}x{height}, got {w}x{h}")
+
+        firefly_counts.append(_count_fireflies(y_bytes, width, height))
+        curr_d_rows = _quad_jump_rows(y_bytes, width, height)
+
+        if prev_y is not None:
+            dx = _best_phase_shift(prev_y, y_bytes, width, height, est_dx)
+            pair_shifts.append(dx)
+
+            # Accumulate exact phase-aligned pixel-wise luma delta histogram
+            if dx == 0:
+                diffs = bytes(map(abs, map(_sub, y_bytes, prev_y)))
+                cnt = _collections.Counter(diffs)
+                for val, c in cnt.items():
+                    delta_hist[val] += c
+                delta_total += len(diffs)
+            else:
+                abs_dx = abs(dx)
+                overlap_w = width - abs_dx
+                if overlap_w > 0:
+                    pair_cnt: Dict[int, int] = _collections.Counter()
+                    for ry in range(height):
+                        base = ry * width
+                        if dx > 0:
+                            a = prev_y[base : base + overlap_w]
+                            b = y_bytes[base + dx : base + width]
+                        else:
+                            a = prev_y[base + abs_dx : base + width]
+                            b = y_bytes[base : base + overlap_w]
+                        pair_cnt.update(map(abs, map(_sub, b, a)))
+                    for val, c in pair_cnt.items():
+                        delta_hist[val] += c
+                    delta_total += overlap_w * height
+
+            # 2x2 quad glitter: |d_t| > 0.14 AND (sign flip OR |d_t - d_{t-1}| > 0.12)
+            glitter_hits = 0
+            glitter_quads = 0
+            if prev_d_rows and curr_d_rows:
+                qshift = int(round(dx / 2.0))
+                iw = len(curr_d_rows[0])
+                q_overlap = iw - abs(qshift)
+                if q_overlap > 0:
+                    for p_row, c_row in zip(prev_d_rows, curr_d_rows):
+                        if qshift >= 0:
+                            p_sl = p_row[:q_overlap]
+                            c_sl = c_row[qshift:]
+                        else:
+                            p_sl = p_row[-qshift:]
+                            c_sl = c_row[:q_overlap]
+                        glitter_quads += q_overlap
+                        for dt, dp in zip(c_sl, p_sl):
+                            if dt > quad_jump_thresh or dt < -quad_jump_thresh:
+                                if (dt > 0 and dp < 0) or (dt < 0 and dp > 0) or abs(dt - dp) > quad_osc_thresh:
+                                    glitter_hits += 1
+            pair_pct = (100.0 * glitter_hits / glitter_quads) if glitter_quads > 0 else 0.0
+            pair_glitter_pcts.append(pair_pct)
+
+        prev_y = y_bytes
+        prev_d_rows = curr_d_rows
+
+    elapsed = _time.perf_counter() - t0
+    firefly_mean = sum(firefly_counts) / len(firefly_counts)
+    firefly_max = max(firefly_counts)
+    quad_glitter_pct = (sum(pair_glitter_pcts) / len(pair_glitter_pcts)) if pair_glitter_pcts else 0.0
+    quad_glitter_max_pct = max(pair_glitter_pcts) if pair_glitter_pcts else 0.0
+    if pair_shifts:
+        sorted_shifts = sorted(pair_shifts)
+        median_shift = sorted_shifts[len(sorted_shifts) // 2]
+    else:
+        median_shift = 0
+
+    return {
+        "frames_analyzed": len(paths),
+        "width": width,
+        "height": height,
+        "yaw_step_deg": round(float(yaw_step_deg), 4),
+        "estimated_shift_px": est_dx,
+        "phase_shift_px": median_shift,
+        "phase_shifts_px": pair_shifts,
+        "firefly_mean": round(firefly_mean, 2),
+        "firefly_max": int(firefly_max),
+        "firefly_per_frame": firefly_counts,
+        "quad_glitter_pct": round(quad_glitter_pct, 4),
+        "quad_glitter_max_pct": round(quad_glitter_max_pct, 4),
+        "quad_glitter_per_pair_pct": [round(v, 4) for v in pair_glitter_pcts],
+        "frame_delta_p50": round(_hist_percentile(delta_hist, delta_total, 0.50), 4),
+        "frame_delta_p95": round(_hist_percentile(delta_hist, delta_total, 0.95), 4),
+        "frame_delta_p99": round(_hist_percentile(delta_hist, delta_total, 0.99), 4),
+        "analysis_seconds": round(elapsed, 3),
+    }
+
+
+def build_remote_temporal_analyzer_script(
+    *,
+    yaw_step_deg: float,
+    pitch_deg: float,
+    fov_deg: float,
+) -> str:
+    """Build a self-contained pure-stdlib Python script reusing analyze_temporal_bmps verbatim."""
+    func_src = inspect.getsource(analyze_temporal_bmps)
+    driver = (
+        "from __future__ import annotations\n"
+        "import json, os, re, sys\n\n"
+        f"{func_src}\n"
+        "shot_dir, out_json = sys.argv[1], sys.argv[2]\n"
+        "found = []\n"
+        "if os.path.isdir(shot_dir):\n"
+        "    for name in os.listdir(shot_dir):\n"
+        "        m = re.fullmatch(r'at(\\d+)\\.bmp', name)\n"
+        "        if m:\n"
+        "            found.append((int(m.group(1)), os.path.join(shot_dir, name)))\n"
+        "found.sort(key=lambda item: item[0])\n"
+        "paths = [p for _, p in found]\n"
+        f"res = analyze_temporal_bmps(paths, yaw_step_deg={yaw_step_deg!r}, "
+        f"pitch_deg={pitch_deg!r}, fov_deg={fov_deg!r})\n"
+        "res['bmp_indices'] = [idx for idx, _ in found]\n"
+        "with open(out_json, 'w', encoding='utf-8') as fh:\n"
+        "    json.dump(res, fh, indent=2)\n"
+    )
+    return driver
+
+
 # ---------- SSH & Rig Safety Helpers
 
 class RigOfflineError(RuntimeError):
@@ -305,12 +675,21 @@ class PlaytestActiveError(RuntimeError):
     """Raised when `openh1` is actively running on 5900x.fabric."""
 
 
+def resolve_jump_host(cli_jump: Optional[str]) -> Optional[str]:
+    """Resolve SSH jump host from --jump CLI arg or HALO_RIG_JUMP environment variable."""
+    if cli_jump is not None:
+        val = cli_jump.strip()
+        return val if val else None
+    env_val = os.environ.get("HALO_RIG_JUMP", "").strip()
+    return env_val if env_val else None
+
+
 def resolve_rig_host(rig: str) -> str:
     """Resolve rig name to SSH target, honoring ~/.config/goat-rig/hosts if present."""
     hosts = dict(DEFAULT_RIG_HOSTS)
     cfg = Path.home() / ".config" / "goat-rig" / "hosts"
-    if cfg.is_file():
-        try:
+    try:
+        if cfg.is_file():
             for line in cfg.read_text(encoding="utf-8", errors="replace").splitlines():
                 stripped = line.strip()
                 if not stripped or stripped.startswith("#"):
@@ -318,8 +697,8 @@ def resolve_rig_host(rig: str) -> str:
                 parts = stripped.split()
                 if len(parts) == 2:
                     hosts[parts[0]] = parts[1]
-        except OSError:
-            pass
+    except OSError:
+        pass
     return hosts.get(rig, rig)
 
 
@@ -336,6 +715,7 @@ def ssh_run(
     script: str,
     *,
     timeout: int = 30,
+    jump: Optional[str] = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> subprocess.CompletedProcess[str]:
     """Execute a bash script over non-interactive SSH wrapped in `bash -lc`."""
@@ -345,9 +725,10 @@ def ssh_run(
         "-o", f"ConnectTimeout={SSH_CONNECT_TIMEOUT}",
         "-o", "ServerAliveInterval=15",
         "-o", "ServerAliveCountMax=3",
-        host,
-        build_remote_bash_command(script),
     ]
+    if jump:
+        cmd.extend(["-J", jump])
+    cmd.extend([host, build_remote_bash_command(script)])
     return runner(cmd, capture_output=True, text=True, timeout=timeout, check=False)
 
 
@@ -355,6 +736,7 @@ def check_rig_ready(
     rig: str,
     host: str,
     *,
+    jump: Optional[str] = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> None:
     """Verify SSH reachability and (on 5900x) ensure `openh1` is NOT running.
@@ -365,7 +747,13 @@ def check_rig_ready(
     """
     if rig == "5900x":
         try:
-            res = ssh_run(host, f"pgrep -x {PLAYTEST_PROCESS_NAME}", timeout=SSH_CONNECT_TIMEOUT + 10, runner=runner)
+            res = ssh_run(
+                host,
+                f"pgrep -x {PLAYTEST_PROCESS_NAME}",
+                timeout=SSH_CONNECT_TIMEOUT + 10,
+                jump=jump,
+                runner=runner,
+            )
         except subprocess.TimeoutExpired as exc:
             raise RigOfflineError(f"{host}: SSH timed out after {exc.timeout}s") from exc
         if res.returncode == 0:
@@ -381,7 +769,7 @@ def check_rig_ready(
 
     # For omarchy (or any other rig): quick reachability check via bash -lc
     try:
-        res = ssh_run(host, "true", timeout=SSH_CONNECT_TIMEOUT + 10, runner=runner)
+        res = ssh_run(host, "true", timeout=SSH_CONNECT_TIMEOUT + 10, jump=jump, runner=runner)
     except subprocess.TimeoutExpired as exc:
         raise RigOfflineError(f"{host}: SSH timed out after {exc.timeout}s") from exc
     if res.returncode != 0:
@@ -490,6 +878,93 @@ def build_scene_cues(scene: SceneSpec) -> List[Tuple[float, str]]:
     return cues
 
 
+def parse_camera_pose(camera: str) -> Tuple[float, float, float, float, float, float, float]:
+    """Parse debug_camera_set string: 'x y z yaw pitch roll fov'."""
+    parts = camera.split()
+    if len(parts) != 7:
+        raise ValueError(f"Expected 7 camera pose numbers, got {len(parts)} in {camera!r}")
+    x, y, z, yaw, pitch, roll, fov = (float(p) for p in parts)
+    if not (0.0 < fov < 90.0):
+        raise ValueError(f"Camera FOV must be in (0, 90), got {fov}")
+    return x, y, z, yaw, pitch, roll, fov
+
+
+def format_camera_pose(
+    x: float,
+    y: float,
+    z: float,
+    yaw: float,
+    pitch: float,
+    roll: float,
+    fov: float,
+) -> str:
+    """Format a debug_camera_set pose preserving sub-degree sweep yaw precision."""
+    return f"{x:.3f} {y:.3f} {z:.3f} {yaw:.3f} {pitch:.3f} {roll:.3f} {fov:.2f}"
+
+
+def build_temporal_sweep_cues(
+    scene: SceneSpec,
+    *,
+    sweep_frames: int = DEFAULT_SWEEP_FRAMES,
+    sweep_yaw_step: float = DEFAULT_SWEEP_YAW_STEP,
+) -> Tuple[List[Tuple[float, str]], List[float]]:
+    """Build deterministic moving-camera sweep cues and matching HALO_SCREENSHOT_AT timestamps.
+
+    Generates `sweep_frames` `debug_camera_set` cues starting at t=2.0s spaced by 0.05s
+    (3 frames at 60 Hz, advancing yaw by `sweep_yaw_step` degrees each step), and captures
+    each frame at `t + 0.033s` right after each camera step. Respects MAX_NETWORK_TEST_CUES (32).
+    """
+    if sweep_frames < 2:
+        raise ValueError(f"--sweep-frames must be >= 2, got {sweep_frames}")
+    if sweep_frames > MAX_SCREENSHOT_AT_MOMENTS:
+        raise ValueError(
+            f"--sweep-frames must be <= {MAX_SCREENSHOT_AT_MOMENTS} (d3d8_device.c moments cap), got {sweep_frames}"
+        )
+
+    base_cues = build_scene_cues(scene)
+    max_for_scene = MAX_NETWORK_TEST_CUES - len(base_cues)
+    if sweep_frames > max_for_scene:
+        raise ValueError(
+            f"Scene {scene.name} uses {len(base_cues)} setup cues; --sweep-frames {sweep_frames} "
+            f"exceeds MAX_NETWORK_TEST_CUES={MAX_NETWORK_TEST_CUES} (max {max_for_scene} for this scene)"
+        )
+
+    x, y, z, yaw, pitch, roll, fov = parse_camera_pose(scene.camera)
+    cues = list(base_cues)
+    shot_times: List[float] = []
+    start_t = max(SWEEP_START_SECONDS, scene.warmup_s)
+    for i in range(sweep_frames):
+        t_cue = round(start_t + i * SWEEP_STEP_SECONDS, 4)
+        yaw_i = yaw + (i + 1) * sweep_yaw_step
+        pose_i = format_camera_pose(x, y, z, yaw_i, pitch, roll, fov)
+        cues.append((t_cue, f'debug_camera_set "{pose_i}"'))
+        shot_times.append(round(t_cue + SWEEP_CAPTURE_OFFSET_SECONDS, 4))
+
+    cues.sort(key=lambda item: item[0])
+    if len(cues) > MAX_NETWORK_TEST_CUES:
+        raise ValueError(f"Scene {scene.name} generated {len(cues)} cues (max {MAX_NETWORK_TEST_CUES})")
+    return cues, shot_times
+
+
+def compute_temporal_timing(
+    scene: SceneSpec,
+    *,
+    sweep_frames: int = DEFAULT_SWEEP_FRAMES,
+    sweep_yaw_step: float = DEFAULT_SWEEP_YAW_STEP,
+) -> Tuple[List[float], float, float, int]:
+    """Return (shot_times, warmup_sim_seconds, frame_time, exit_after_wall_seconds) for temporal sweep."""
+    _, shot_times = build_temporal_sweep_cues(
+        scene, sweep_frames=sweep_frames, sweep_yaw_step=sweep_yaw_step
+    )
+    warmup_s = scene.warmup_s
+    frame_time = scene.frame_time
+    final_shot_s = shot_times[-1]
+    total_frames = max(120, int(math.ceil(final_shot_s / frame_time)))
+    # Extra margin for writing N uncompressed BMPs to disk before clean exit.
+    exit_after = max(55, int(math.ceil(total_frames * 0.14 + 35 + sweep_frames * 2)))
+    return shot_times, warmup_s, frame_time, exit_after
+
+
 def build_scene_env(
     scene: SceneSpec,
     *,
@@ -506,6 +981,9 @@ def build_scene_env(
     exit_after_s: int,
     kernel_times: int,
     user_env: Dict[str, str],
+    temporal_sweep: bool = False,
+    sweep_frames: int = DEFAULT_SWEEP_FRAMES,
+    sweep_yaw_step: float = DEFAULT_SWEEP_YAW_STEP,
 ) -> Dict[str, str]:
     """Assemble verified HALO_* environment variables with strict safety invariants."""
     env: Dict[str, str] = dict(BASE_HEADLESS_ENV)
@@ -532,9 +1010,16 @@ def build_scene_env(
     else:
         raise ValueError(f"Unsupported scene mode: {scene.mode}")
 
-    cues = build_scene_cues(scene)
-    env["HALO_NETWORK_TEST_CUES"] = "|".join(f"{t:g} {cmd}" for t, cmd in cues)
-    env["HALO_SCREENSHOT_AT"] = f"{shot_at_s:g},quit"
+    if temporal_sweep:
+        cues, shot_times = build_temporal_sweep_cues(
+            scene, sweep_frames=sweep_frames, sweep_yaw_step=sweep_yaw_step
+        )
+        env["HALO_NETWORK_TEST_CUES"] = "|".join(f"{t:g} {cmd}" for t, cmd in cues)
+        env["HALO_SCREENSHOT_AT"] = ",".join(f"{t:g}" for t in shot_times) + ",quit"
+    else:
+        cues = build_scene_cues(scene)
+        env["HALO_NETWORK_TEST_CUES"] = "|".join(f"{t:g} {cmd}" for t, cmd in cues)
+        env["HALO_SCREENSHOT_AT"] = f"{shot_at_s:g},quit"
 
     # Apply user --env overrides
     env.update(user_env)
@@ -791,6 +1276,9 @@ def build_remote_scene_script(
     kernel_times: int,
     user_env: Dict[str, str],
     want_png: bool,
+    temporal_sweep: bool = False,
+    sweep_frames: int = DEFAULT_SWEEP_FRAMES,
+    sweep_yaw_step: float = DEFAULT_SWEEP_YAW_STEP,
 ) -> str:
     """Generate a self-contained bash script to run one scene on a remote rig."""
     data_dir = f"{remote_scene_dir}/data"
@@ -816,6 +1304,9 @@ def build_remote_scene_script(
         exit_after_s=exit_after_s,
         kernel_times=kernel_times,
         user_env=user_env,
+        temporal_sweep=temporal_sweep,
+        sweep_frames=sweep_frames,
+        sweep_yaw_step=sweep_yaw_step,
     )
 
     lines: List[str] = [
@@ -850,7 +1341,34 @@ def build_remote_scene_script(
         f'timeout -k 5 {hard_timeout} "$BIN" > {shlex.quote(run_log)} 2>&1; rc=$?'
     )
 
-    if want_png:
+    if temporal_sweep:
+        _, _, _, _, pitch, _, fov = parse_camera_pose(scene.camera)
+        analyzer_src = build_remote_temporal_analyzer_script(
+            yaw_step_deg=sweep_yaw_step,
+            pitch_deg=pitch,
+            fov_deg=fov,
+        )
+        analyzer_b64 = base64.b64encode(analyzer_src.encode("utf-8")).decode("ascii")
+        analyzer_py = f"{out_dir}/analyze_temporal.py"
+        temporal_json = f"{out_dir}/temporal.json"
+        lines.append(f"echo {analyzer_b64} | base64 -d > {shlex.quote(analyzer_py)}")
+        lines.append(
+            f"python3 {shlex.quote(analyzer_py)} {shlex.quote(shot_dir)} {shlex.quote(temporal_json)}"
+        )
+        if want_png:
+            lines.append(
+                f'FIRST_BMP="" ; LAST_BMP="" ; '
+                f'for idx in $(ls {shlex.quote(shot_dir)} 2>/dev/null | sed -n "s/^at\\([0-9][0-9]*\\)\\.bmp$/\\1/p" | sort -n); do '
+                f'  p={shlex.quote(shot_dir)}/at"${{idx}}".bmp; '
+                f'  if [ -z "$FIRST_BMP" ]; then FIRST_BMP="$p"; fi; '
+                f'  LAST_BMP="$p"; '
+                f'done; '
+                f'if [ -n "$FIRST_BMP" ] && [ -f "$FIRST_BMP" ]; then '
+                f'  python3 -c {shlex.quote(REMOTE_BMP_TO_PNG_PY)} "$FIRST_BMP" {shlex.quote(out_dir)}/first.png; fi; '
+                f'if [ -n "$LAST_BMP" ] && [ -f "$LAST_BMP" ]; then '
+                f'  python3 -c {shlex.quote(REMOTE_BMP_TO_PNG_PY)} "$LAST_BMP" {shlex.quote(out_dir)}/last.png; fi'
+            )
+    elif want_png:
         lines.append(
             f'if [ -f {shlex.quote(shot_dir)}/at0.bmp ]; then '
             f'python3 -c {shlex.quote(REMOTE_BMP_TO_PNG_PY)} '
@@ -861,23 +1379,40 @@ def build_remote_scene_script(
     return "\n".join(lines) + "\n"
 
 
-def _scp_file(host: str, remote_path: str, local_path: Path, timeout: int = 30) -> bool:
+def _scp_file(
+    host: str,
+    remote_path: str,
+    local_path: Path,
+    timeout: int = 30,
+    jump: Optional[str] = None,
+) -> bool:
     """Copy a single file from remote host via scp. Returns True on success."""
     local_path.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
         "scp", "-q",
         "-o", "BatchMode=yes",
         "-o", f"ConnectTimeout={SSH_CONNECT_TIMEOUT}",
-        f"{host}:{remote_path}",
-        str(local_path),
     ]
+    if jump:
+        cmd.extend(["-o", f"ProxyJump={jump}"])
+    cmd.extend([f"{host}:{remote_path}", str(local_path)])
     res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
     return res.returncode == 0 and local_path.is_file()
 
 
-def _read_remote_text(host: str, remote_path: str, timeout: int = 20) -> str:
+def _read_remote_text(
+    host: str,
+    remote_path: str,
+    timeout: int = 20,
+    jump: Optional[str] = None,
+) -> str:
     """Read a remote text file over fish-safe SSH when not saving to --out."""
-    res = ssh_run(host, f"if [ -f {shlex.quote(remote_path)} ]; then cat {shlex.quote(remote_path)}; fi", timeout=timeout)
+    res = ssh_run(
+        host,
+        f"if [ -f {shlex.quote(remote_path)} ]; then cat {shlex.quote(remote_path)}; fi",
+        timeout=timeout,
+        jump=jump,
+    )
     return res.stdout if res.returncode == 0 else ""
 
 
@@ -895,6 +1430,10 @@ def run_rig(
     user_env: Dict[str, str],
     out_dir: Optional[Path],
     keep_tmp: bool,
+    jump: Optional[str] = None,
+    temporal_sweep: bool = False,
+    sweep_frames: int = DEFAULT_SWEEP_FRAMES,
+    sweep_yaw_step: float = DEFAULT_SWEEP_YAW_STEP,
 ) -> Dict[str, Any]:
     """Run all requested scenes sequentially on one rig, with safety checks & cleanup."""
     rig_t0 = time.monotonic()
@@ -902,6 +1441,7 @@ def run_rig(
     result: Dict[str, Any] = {
         "rig": rig,
         "host": host,
+        "jump": jump,
         "binary": remote_bin,
         "binary_sha256": None,
         "aa": effective_aa,
@@ -914,7 +1454,7 @@ def run_rig(
 
     # Pre-flight check: SSH reachability + (on 5900x) pgrep -x openh1 guard
     try:
-        check_rig_ready(rig, host)
+        check_rig_ready(rig, host, jump=jump)
     except PlaytestActiveError as exc:
         result["status"] = "busy"
         result["status_detail"] = str(exc)
@@ -929,7 +1469,7 @@ def run_rig(
     remote_root = f"/tmp/pt_rig_bench_{os.getpid()}_{int(time.time())}_{rig}"
     created_tmp = False
     try:
-        mk = ssh_run(host, f"mkdir -p {shlex.quote(remote_root)}", timeout=20)
+        mk = ssh_run(host, f"mkdir -p {shlex.quote(remote_root)}", timeout=20, jump=jump)
         if mk.returncode != 0:
             detail = (mk.stderr or mk.stdout or f"exit {mk.returncode}").strip()
             result["status"] = "error"
@@ -938,27 +1478,40 @@ def run_rig(
         created_tmp = True
         # The binary's hash names the build, shaders included (they are compiled into it), so that
         # a comparison can tell two captures of the same build apart from a change
-        result["binary_sha256"] = remote_sha256(host, remote_bin)
+        result["binary_sha256"] = remote_sha256(host, remote_bin, jump=jump)
 
         for scene in scenes:
             # Re-verify openh1 is still not running before every scene on 5900x
             if rig == "5900x":
                 try:
-                    check_rig_ready(rig, host)
+                    check_rig_ready(rig, host, jump=jump)
                 except PlaytestActiveError as exc:
                     result["status"] = "busy"
                     result["status_detail"] = str(exc)
                     break
 
-            shot_at_s, warmup_s, frame_time, exit_after_s = compute_timing(
-                scene, frames=frames, seconds=seconds
-            )
-            print(
-                f"[pt_rig_bench] [{rig}] running {scene.name} "
-                f"({scene.map_name}, BSP {scene.bsp}, aa={effective_aa}, shot@{shot_at_s:g}s)...",
-                file=sys.stderr,
-                flush=True,
-            )
+            if temporal_sweep:
+                shot_times, warmup_s, frame_time, exit_after_s = compute_temporal_timing(
+                    scene, sweep_frames=sweep_frames, sweep_yaw_step=sweep_yaw_step
+                )
+                shot_at_s = shot_times[-1]
+                print(
+                    f"[pt_rig_bench] [{rig}] temporal-sweep {scene.name} "
+                    f"({scene.map_name}, BSP {scene.bsp}, aa={effective_aa}, "
+                    f"{sweep_frames} frames @ {sweep_yaw_step:+.2f} deg/step)...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            else:
+                shot_at_s, warmup_s, frame_time, exit_after_s = compute_timing(
+                    scene, frames=frames, seconds=seconds
+                )
+                print(
+                    f"[pt_rig_bench] [{rig}] running {scene.name} "
+                    f"({scene.map_name}, BSP {scene.bsp}, aa={effective_aa}, shot@{shot_at_s:g}s)...",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
             remote_scene_dir = f"{remote_root}/{scene.name}"
             script = build_remote_scene_script(
@@ -974,54 +1527,83 @@ def run_rig(
                 kernel_times=kernel_times,
                 user_env=user_env,
                 want_png=(out_dir is not None),
+                temporal_sweep=temporal_sweep,
+                sweep_frames=sweep_frames,
+                sweep_yaw_step=sweep_yaw_step,
             )
 
             scene_t0 = time.monotonic()
             timed_out = False
             proc_rc = -1
             proc_stderr = ""
+            # Temporal analysis on remote CPU adds ~3-10s for 1080p x 8 frames; budget cleanly.
+            ssh_timeout = exit_after_s + (90 if temporal_sweep else 50)
             try:
-                proc = ssh_run(host, script, timeout=exit_after_s + 50)
+                proc = ssh_run(host, script, timeout=ssh_timeout, jump=jump)
                 proc_rc = proc.returncode
                 proc_stderr = (proc.stderr or "").strip()
             except subprocess.TimeoutExpired:
                 timed_out = True
                 proc_rc = 124
-                proc_stderr = f"SSH scene execution exceeded {exit_after_s + 50}s timeout"
+                proc_stderr = f"SSH scene execution exceeded {ssh_timeout}s timeout"
             scene_wall = round(time.monotonic() - scene_t0, 2)
 
             remote_log_path = f"{remote_scene_dir}/out/run.log"
             remote_frames_path = f"{remote_scene_dir}/out/frames.log"
             remote_png_path = f"{remote_scene_dir}/out/shot.png"
+            remote_first_png_path = f"{remote_scene_dir}/out/first.png"
+            remote_last_png_path = f"{remote_scene_dir}/out/last.png"
+            remote_temporal_path = f"{remote_scene_dir}/out/temporal.json"
 
             saved_log: Optional[str] = None
             saved_frames: Optional[str] = None
             saved_png: Optional[str] = None
+            saved_first_png: Optional[str] = None
+            saved_last_png: Optional[str] = None
+            temporal_data: Optional[Dict[str, Any]] = None
 
             if out_dir is not None:
                 out_dir.mkdir(parents=True, exist_ok=True)
                 local_log = out_dir / f"{rig}_{scene.name}.log"
                 local_frames = out_dir / f"{rig}_{scene.name}_frames.log"
-                local_png = out_dir / f"{rig}_{scene.name}.png"
 
-                if _scp_file(host, remote_log_path, local_log):
+                if _scp_file(host, remote_log_path, local_log, jump=jump):
                     saved_log = str(local_log)
                     log_text = local_log.read_text(encoding="utf-8", errors="replace")
                 else:
                     log_text = ""
 
-                if _scp_file(host, remote_frames_path, local_frames):
+                if _scp_file(host, remote_frames_path, local_frames, jump=jump):
                     saved_frames = str(local_frames)
                     frame_text: Optional[str] = local_frames.read_text(encoding="utf-8", errors="replace")
                 else:
                     frame_text = None
 
-                if _scp_file(host, remote_png_path, local_png):
-                    saved_png = str(local_png)
+                if temporal_sweep:
+                    local_first = out_dir / f"{rig}_{scene.name}_first.png"
+                    local_last = out_dir / f"{rig}_{scene.name}_last.png"
+                    if _scp_file(host, remote_first_png_path, local_first, jump=jump):
+                        saved_first_png = str(local_first)
+                    if _scp_file(host, remote_last_png_path, local_last, jump=jump):
+                        saved_last_png = str(local_last)
+                else:
+                    local_png = out_dir / f"{rig}_{scene.name}.png"
+                    if _scp_file(host, remote_png_path, local_png, jump=jump):
+                        saved_png = str(local_png)
             else:
-                log_text = _read_remote_text(host, remote_log_path)
-                raw_frames = _read_remote_text(host, remote_frames_path)
+                log_text = _read_remote_text(host, remote_log_path, jump=jump)
+                raw_frames = _read_remote_text(host, remote_frames_path, jump=jump)
                 frame_text = raw_frames if raw_frames else None
+
+            if temporal_sweep:
+                raw_temporal = _read_remote_text(host, remote_temporal_path, jump=jump)
+                if raw_temporal.strip():
+                    try:
+                        temporal_data = json.loads(raw_temporal)
+                    except json.JSONDecodeError as exc:
+                        temporal_data = {"frames_analyzed": 0, "error": f"Invalid temporal JSON: {exc}"}
+                else:
+                    temporal_data = {"frames_analyzed": 0, "error": "temporal.json missing on remote host"}
 
             metrics = parse_scene_log(log_text, frame_log_text=frame_text, warmup_seconds=warmup_s)
             if metrics.get("gpu_device") and not result["gpu_device"]:
@@ -1031,6 +1613,13 @@ def run_rig(
                 scene_status = "timeout"
             elif proc_rc in (126, 127):
                 scene_status = "error"
+            elif temporal_sweep:
+                if not temporal_data or int(temporal_data.get("frames_analyzed", 0)) < 2 or temporal_data.get("error"):
+                    scene_status = "error"
+                elif metrics["error_count"] > 0:
+                    scene_status = "warn"
+                else:
+                    scene_status = "ok"
             elif metrics["gpu_ms"] is None and metrics["span_ms"] is None:
                 scene_status = "error"
             elif metrics["error_count"] > 0:
@@ -1052,12 +1641,18 @@ def run_rig(
                 "log": saved_log,
                 "frame_log": saved_frames,
             }
+            if temporal_sweep:
+                scene_entry["screenshot_first"] = saved_first_png
+                scene_entry["screenshot_last"] = saved_last_png
+                scene_entry["sweep_frames_requested"] = sweep_frames
+                scene_entry["sweep_yaw_step_deg"] = sweep_yaw_step
+                scene_entry["temporal"] = temporal_data
             scene_entry.update(metrics)
             result["scenes"][scene.name] = scene_entry
 
             # Remove per-scene temp dir early to avoid filling /tmp on multi-scene runs
             if not keep_tmp:
-                ssh_run(host, f"rm -rf {shlex.quote(remote_scene_dir)}", timeout=15)
+                ssh_run(host, f"rm -rf {shlex.quote(remote_scene_dir)}", timeout=15, jump=jump)
 
     finally:
         if created_tmp:
@@ -1065,19 +1660,19 @@ def run_rig(
                 print(f"[pt_rig_bench] [{rig}] keeping remote tmp dir: {host}:{remote_root}", file=sys.stderr)
             else:
                 try:
-                    ssh_run(host, f"rm -rf {shlex.quote(remote_root)}", timeout=20)
+                    ssh_run(host, f"rm -rf {shlex.quote(remote_root)}", timeout=20, jump=jump)
                 except Exception:
                     pass
 
-    if result["binary_sha256"] is not None and remote_sha256(host, remote_bin) != result["binary_sha256"]:
+    if result["binary_sha256"] is not None and remote_sha256(host, remote_bin, jump=jump) != result["binary_sha256"]:
         result["status"] = "error"
         result["status_detail"] = f"{remote_bin} changed during the run"
     result["wall_seconds"] = round(time.monotonic() - rig_t0, 2)
     return result
 
 
-def remote_sha256(host: str, path: str) -> Optional[str]:
-    res = ssh_run(host, f"sha256sum {shlex.quote(path)}", timeout=30)
+def remote_sha256(host: str, path: str, *, jump: Optional[str] = None) -> Optional[str]:
+    res = ssh_run(host, f"sha256sum {shlex.quote(path)}", timeout=30, jump=jump)
     words = (res.stdout or "").split()
     return words[0] if res.returncode == 0 and words else None
 
@@ -1175,11 +1770,155 @@ def format_run_report(summary: Dict[str, Any]) -> str:
     return "\n".join(out) + "\n"
 
 
+def format_temporal_report(summary: Dict[str, Any]) -> str:
+    """Render a crisp terminal table of temporal stability metrics per (rig, scene)."""
+    out: List[str] = []
+    rigs: Dict[str, Any] = summary.get("rigs") or {}
+    cfg: Dict[str, Any] = summary.get("config") or {}
+    sweep_n = cfg.get("sweep_frames", DEFAULT_SWEEP_FRAMES)
+    yaw_step = cfg.get("sweep_yaw_step", DEFAULT_SWEEP_YAW_STEP)
+
+    for rig_name, rdata in rigs.items():
+        host = rdata.get("host", rig_name)
+        status = rdata.get("status", "unknown")
+        gpu = rdata.get("gpu_device") or "unknown GPU"
+        wall = rdata.get("wall_seconds", 0.0)
+        jump = rdata.get("jump")
+        jump_part = f" via {jump}" if jump else ""
+
+        out.append("=" * 112)
+        if status == "offline":
+            out.append(f"TEMPORAL SWEEP — RIG: {rig_name} ({host}{jump_part})  [OFFLINE]  {rdata.get('status_detail', '')}")
+            out.append("=" * 112)
+            continue
+        if status == "busy":
+            out.append(
+                f"TEMPORAL SWEEP — RIG: {rig_name} ({host}{jump_part})  [ABORTED: PLAYTEST ACTIVE]  "
+                f"{rdata.get('status_detail', '')}"
+            )
+            if not rdata.get("scenes"):
+                out.append("=" * 112)
+                continue
+        else:
+            aa_lbl = rdata.get("aa")
+            aa_part = f"  |  AA: {aa_lbl}" if aa_lbl else ""
+            out.append(
+                f"TEMPORAL SWEEP — RIG: {rig_name} ({host}{jump_part})  |  GPU: {gpu}{aa_part}  |  wall: {wall:.1f}s"
+            )
+        out.append(
+            f"Sweep: {sweep_n} frames, yaw_step={yaw_step:+.2f} deg/step "
+            f"(dt={SWEEP_STEP_SECONDS:g}s, capture=+{SWEEP_CAPTURE_OFFSET_SECONDS:g}s)"
+        )
+        out.append("-" * 112)
+        out.append(
+            f"{'Scene':<16} {'Frames':>7} {'Shift':>6} {'Firefly(avg/max)':>17} "
+            f"{'QuadGlitter%':>13} {'Delta p50':>10} {'Delta p95':>10} {'Delta p99':>10} {'GPU ms':>8}"
+        )
+        out.append("-" * 112)
+
+        scenes: Dict[str, Any] = rdata.get("scenes") or {}
+        if not scenes:
+            out.append(f"  (no scene results; status={status}: {rdata.get('status_detail', '')})")
+        for scene_name, sdata in scenes.items():
+            t = sdata.get("temporal") or {}
+            req_n = sdata.get("sweep_frames_requested", sweep_n)
+            got_n = int(t.get("frames_analyzed", 0))
+            frames_str = f"{got_n}/{req_n}"
+            gpu_str = _fmt_opt(sdata.get("gpu_ms"), 2)
+            if t.get("error") or got_n < 2:
+                err_msg = t.get("error") or sdata.get("stderr") or f"status={sdata.get('status')}"
+                out.append(f"{scene_name:<16} {frames_str:>7}   ERROR: {err_msg}")
+            else:
+                shift_px = int(t.get("phase_shift_px", 0))
+                shift_str = f"{shift_px:+d}px"
+                ff_str = f"{float(t.get('firefly_mean', 0.0)):6.1f} / {int(t.get('firefly_max', 0)):<5d}"
+                glit_str = f"{float(t.get('quad_glitter_pct', 0.0)):.4f}%"
+                p50_str = f"{float(t.get('frame_delta_p50', 0.0)):.4f}"
+                p95_str = f"{float(t.get('frame_delta_p95', 0.0)):.4f}"
+                p99_str = f"{float(t.get('frame_delta_p99', 0.0)):.4f}"
+                out.append(
+                    f"{scene_name:<16} {frames_str:>7} {shift_str:>6} {ff_str:>17} "
+                    f"{glit_str:>13} {p50_str:>10} {p95_str:>10} {p99_str:>10} {gpu_str:>8}"
+                )
+            if sdata.get("screenshot_first") or sdata.get("screenshot_last"):
+                out.append(
+                    f"{'':<16} [first: {sdata.get('screenshot_first') or 'none'} | "
+                    f"last: {sdata.get('screenshot_last') or 'none'}]"
+                )
+
+        for scene_name, sdata in scenes.items():
+            errs = sdata.get("errors") or []
+            if errs:
+                out.append(f"WARNINGS/ERRORS [{rig_name} / {scene_name}] ({len(errs)}):")
+                for err in errs[:5]:
+                    out.append(f"  L{err['line']} [{err['kind']}]: {err['text']}")
+
+        out.append("=" * 112)
+
+    return "\n".join(out) + "\n"
+
+
+def format_temporal_comparison_report(baseline: Dict[str, Any], candidate: Dict[str, Any]) -> str:
+    """Print crisp before/after temporal stability delta table."""
+    out: List[str] = []
+    base_rigs = baseline.get("rigs") or {}
+    cand_rigs = candidate.get("rigs") or {}
+
+    rig_pairs: List[Tuple[str, str, Dict[str, Any], Dict[str, Any]]] = []
+    for rname, cdata in cand_rigs.items():
+        if rname in base_rigs:
+            rig_pairs.append((rname, rname, base_rigs[rname], cdata))
+    if not rig_pairs and len(base_rigs) == 1 and len(cand_rigs) == 1:
+        bname, bdata = next(iter(base_rigs.items()))
+        cname, cdata = next(iter(cand_rigs.items()))
+        rig_pairs.append((bname, cname, bdata, cdata))
+
+    if not rig_pairs:
+        return "TEMPORAL COMPARE: no matching rigs found between baseline and current summary.\n"
+
+    out.append("")
+    out.append("=" * 112)
+    out.append("TEMPORAL COMPARISON: BASELINE vs CURRENT (negative deltas = improvement)")
+    out.append("=" * 112)
+    for b_rig, c_rig, bdata, cdata in rig_pairs:
+        rig_label = c_rig if b_rig == c_rig else f"{b_rig} -> {c_rig}"
+        b_scenes = bdata.get("scenes") or {}
+        c_scenes = cdata.get("scenes") or {}
+        shared = [s for s in c_scenes if s in b_scenes]
+        out.append(f"RIG: {rig_label}")
+        if not shared:
+            out.append("  (no overlapping scenes to compare)")
+            continue
+        out.append(
+            f"{'Scene':<16} {'dFirefly(avg)':>16} {'dQuadGlitter%':>18} "
+            f"{'dDelta p50':>14} {'dDelta p95':>14} {'dDelta p99':>14}"
+        )
+        out.append("-" * 112)
+        for sname in shared:
+            bt = b_scenes[sname].get("temporal") or {}
+            ct = c_scenes[sname].get("temporal") or {}
+            out.append(
+                f"{sname:<16} "
+                f"{_fmt_delta(bt.get('firefly_mean'), ct.get('firefly_mean'), 2):>16} "
+                f"{_fmt_delta(bt.get('quad_glitter_pct'), ct.get('quad_glitter_pct'), 4, '%'):>18} "
+                f"{_fmt_delta(bt.get('frame_delta_p50'), ct.get('frame_delta_p50'), 4):>14} "
+                f"{_fmt_delta(bt.get('frame_delta_p95'), ct.get('frame_delta_p95'), 4):>14} "
+                f"{_fmt_delta(bt.get('frame_delta_p99'), ct.get('frame_delta_p99'), 4):>14}"
+            )
+        out.append("=" * 112)
+    return "\n".join(out) + "\n"
+
+
 def load_summary_doc(path_str: str) -> Dict[str, Any]:
-    """Load a summary.json from a file path or a directory containing summary.json."""
+    """Load a summary.json or temporal_summary.json from a file path or directory."""
     p = Path(path_str).expanduser()
     if p.is_dir():
-        p = p / "summary.json"
+        if (p / "summary.json").is_file():
+            p = p / "summary.json"
+        elif (p / "temporal_summary.json").is_file():
+            p = p / "temporal_summary.json"
+        else:
+            p = p / "summary.json"
     if not p.is_file():
         raise FileNotFoundError(f"Baseline summary JSON not found: {p}")
     return json.loads(p.read_text(encoding="utf-8"))
@@ -1323,7 +2062,7 @@ def parse_scenes_arg(raw: str) -> List[SceneSpec]:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     scene_lines = "\n".join(
-        f"  {s.name:<12} {s.map_name:<10} BSP {s.bsp}  ({s.source_report})  {s.description}"
+        f"  {s.name:<15} {s.map_name:<10} BSP {s.bsp}  ({s.source_report})  {s.description}"
         for s in CANONICAL_SCENES.values()
     )
     epilog = (
@@ -1349,8 +2088,39 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--scenes",
-        default=",".join(DEFAULT_SCENES),
-        help=f"Comma-separated scene names or 'all' (default: {','.join(DEFAULT_SCENES)})",
+        default=None,
+        help=(
+            f"Comma-separated scene names or 'all' "
+            f"(default: {','.join(DEFAULT_SCENES)}; with --temporal-sweep: {','.join(DEFAULT_TEMPORAL_SCENES)})"
+        ),
+    )
+    parser.add_argument(
+        "--jump",
+        default=None,
+        metavar="HOST",
+        help="Optional SSH jump host (e.g. paulhontz@x2.fabric; defaults to HALO_RIG_JUMP env var if set)",
+    )
+    parser.add_argument(
+        "--temporal-sweep",
+        action="store_true",
+        help=(
+            "Moving-camera temporal stability sweep: pans yaw across N frames, measures fireflies, "
+            "2x2 quad disco-ball glitter, and phase-aligned inter-frame luma delta percentiles"
+        ),
+    )
+    parser.add_argument(
+        "--sweep-frames",
+        type=int,
+        default=DEFAULT_SWEEP_FRAMES,
+        metavar="N",
+        help=f"Number of moving-camera frames to capture in --temporal-sweep (default: {DEFAULT_SWEEP_FRAMES})",
+    )
+    parser.add_argument(
+        "--sweep-yaw-step",
+        type=float,
+        default=DEFAULT_SWEEP_YAW_STEP,
+        metavar="DEG",
+        help=f"Yaw advance in degrees per sweep frame in --temporal-sweep (default: {DEFAULT_SWEEP_YAW_STEP})",
     )
     parser.add_argument(
         "--env",
@@ -1456,8 +2226,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.list_scenes:
         for s in CANONICAL_SCENES.values():
-            print(f"{s.name:<12} mode={s.mode:<8} map={s.map_name:<10} bsp={s.bsp}  [{s.source_report}]")
-            print(f'             camera="{s.camera}"  -- {s.description}')
+            print(f"{s.name:<15} mode={s.mode:<8} map={s.map_name:<10} bsp={s.bsp}  [{s.source_report}]")
+            print(f'                camera="{s.camera}"  -- {s.description}')
         return 0
 
     # Offline comparison mode (--compare BASELINE.json --against CANDIDATE.json)
@@ -1471,15 +2241,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         except (FileNotFoundError, json.JSONDecodeError) as exc:
             print(f"[pt_rig_bench] error: {exc}", file=sys.stderr)
             return 2
-        print(format_comparison_report(base_doc, cand_doc), end="")
+        if base_doc.get("mode") == "temporal_sweep" or cand_doc.get("mode") == "temporal_sweep":
+            print(format_temporal_comparison_report(base_doc, cand_doc), end="")
+        else:
+            print(format_comparison_report(base_doc, cand_doc), end="")
         return 0
+
+    raw_scenes = (
+        args.scenes
+        if args.scenes is not None
+        else ",".join(DEFAULT_TEMPORAL_SCENES if args.temporal_sweep else DEFAULT_SCENES)
+    )
+    jump_host = resolve_jump_host(args.jump)
 
     try:
         user_env = parse_env_args(args.env)
-        scenes = parse_scenes_arg(args.scenes)
-        # Validate --frames / --seconds early
+        scenes = parse_scenes_arg(raw_scenes)
+        # Validate timing & sweep cue budgets early
         for s in scenes:
-            compute_timing(s, frames=args.frames, seconds=args.seconds)
+            if args.temporal_sweep:
+                compute_temporal_timing(
+                    s, sweep_frames=args.sweep_frames, sweep_yaw_step=args.sweep_yaw_step
+                )
+            else:
+                compute_timing(s, frames=args.frames, seconds=args.seconds)
     except ValueError as exc:
         print(f"[pt_rig_bench] error: {exc}", file=sys.stderr)
         return 2
@@ -1501,17 +2286,31 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     if args.dry_run:
         plan: Dict[str, Any] = {
+            "mode": "temporal_sweep" if args.temporal_sweep else "benchmark",
+            "jump": jump_host,
             "rigs": {},
             "size": args.size,
             "aa": args.aa,
             "kernel_times": args.kernel_times,
             "keep_tmp": args.keep_tmp,
         }
+        if args.temporal_sweep:
+            plan["sweep_frames"] = args.sweep_frames
+            plan["sweep_yaw_step"] = args.sweep_yaw_step
         for r in target_rigs:
             eff_aa, _ = resolve_aa_env(r, args.aa)
             rig_scenes = []
             for s in scenes:
-                s_shot_at, s_warmup, s_ft, s_exit = compute_timing(s, frames=args.frames, seconds=args.seconds)
+                if args.temporal_sweep:
+                    shot_times, s_warmup, s_ft, s_exit = compute_temporal_timing(
+                        s, sweep_frames=args.sweep_frames, sweep_yaw_step=args.sweep_yaw_step
+                    )
+                    s_shot_at = shot_times[-1]
+                else:
+                    s_shot_at, s_warmup, s_ft, s_exit = compute_timing(
+                        s, frames=args.frames, seconds=args.seconds
+                    )
+                    shot_times = [s_shot_at]
                 env = build_scene_env(
                     s,
                     rig=r,
@@ -1527,6 +2326,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     exit_after_s=s_exit,
                     kernel_times=args.kernel_times,
                     user_env=user_env,
+                    temporal_sweep=args.temporal_sweep,
+                    sweep_frames=args.sweep_frames,
+                    sweep_yaw_step=args.sweep_yaw_step,
                 )
                 rig_scenes.append({
                     "name": s.name,
@@ -1536,6 +2338,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "camera": s.camera,
                     "warmup_s": s_warmup,
                     "shot_at_s": s_shot_at,
+                    "shot_times_s": shot_times,
                     "frame_time": s_ft,
                     "exit_after_s": s_exit,
                     "env": env,
@@ -1573,6 +2376,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     user_env=user_env,
                     out_dir=out_dir,
                     keep_tmp=args.keep_tmp,
+                    jump=jump_host,
+                    temporal_sweep=args.temporal_sweep,
+                    sweep_frames=args.sweep_frames,
+                    sweep_yaw_step=args.sweep_yaw_step,
                 ): r
                 for r in target_rigs
             }
@@ -1584,6 +2391,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     rig_results[rname] = {
                         "rig": rname,
                         "host": rig_hosts[rname],
+                        "jump": jump_host,
                         "binary": rig_bins[rname],
                         "status": "error",
                         "status_detail": f"Unexpected failure: {exc}",
@@ -1608,36 +2416,54 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             user_env=user_env,
             out_dir=out_dir,
             keep_tmp=args.keep_tmp,
+            jump=jump_host,
+            temporal_sweep=args.temporal_sweep,
+            sweep_frames=args.sweep_frames,
+            sweep_yaw_step=args.sweep_yaw_step,
         )
+
+    summary_cfg: Dict[str, Any] = {
+        "rig": args.rig,
+        "jump": jump_host,
+        "aa": args.aa,
+        "scenes": [s.name for s in scenes],
+        "size": args.size,
+        "frames": args.frames if args.frames is not None else (None if args.seconds is not None else DEFAULT_STEADY_FRAMES),
+        "seconds": args.seconds,
+        "kernel_times": args.kernel_times,
+        "user_env": user_env,
+    }
+    if args.temporal_sweep:
+        summary_cfg["sweep_frames"] = args.sweep_frames
+        summary_cfg["sweep_yaw_step"] = args.sweep_yaw_step
 
     summary: Dict[str, Any] = {
         "schema_version": 1,
         "tool": "pt_rig_bench",
+        "mode": "temporal_sweep" if args.temporal_sweep else "benchmark",
         "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "wall_seconds": round(time.monotonic() - t0, 2),
-        "config": {
-            "rig": args.rig,
-            "aa": args.aa,
-            "scenes": [s.name for s in scenes],
-            "size": args.size,
-            "frames": args.frames if args.frames is not None else (None if args.seconds is not None else DEFAULT_STEADY_FRAMES),
-            "seconds": args.seconds,
-            "kernel_times": args.kernel_times,
-            "user_env": user_env,
-        },
+        "config": summary_cfg,
         "rigs": rig_results,
     }
 
-    report_txt = format_run_report(summary)
+    if args.temporal_sweep:
+        report_txt = format_temporal_report(summary)
+    else:
+        report_txt = format_run_report(summary)
     print(report_txt, end="")
 
     cmp_txt = ""
     if baseline_doc is not None:
-        cmp_txt = format_comparison_report(baseline_doc, summary)
+        if args.temporal_sweep or baseline_doc.get("mode") == "temporal_sweep":
+            cmp_txt = format_temporal_comparison_report(baseline_doc, summary)
+        else:
+            cmp_txt = format_comparison_report(baseline_doc, summary)
         print(cmp_txt, end="")
 
     if out_dir is not None:
-        summary_path = out_dir / "summary.json"
+        summary_name = "temporal_summary.json" if args.temporal_sweep else "summary.json"
+        summary_path = out_dir / summary_name
         summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         if cmp_txt:
             (out_dir / "comparison.txt").write_text(cmp_txt, encoding="utf-8")
