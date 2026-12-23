@@ -251,7 +251,7 @@ static void theater_size_format(unsigned long bytes, char *out, unsigned long si
 
 static void theater_menu_read(void)
 {
-	struct demo_file_entry entries[THEATER_MENU_MAXIMUM];
+	static struct demo_file_entry entries[THEATER_MENU_MAXIMUM];
 	int listed;
 	int i;
 
@@ -442,8 +442,13 @@ int theater_menu_value(char const *name, char *value, unsigned long size)
 	{
 		snprintf(value, size, "%s",
 			config_boolean("demo.record")
-				? "No films yet. Play a campaign mission, bot match, or hosted game and it will appear here automatically."
-				: "No films yet. Turn Auto-Record ON below (or in Settings > Gameplay) to record matches for Theater.");
+				? "Theater is in beta. Play a campaign mission, bot match, or hosted game to record a film here. Note: recordings are not compatible across version updates yet."
+				: "Theater is in beta. Turn Auto-Record ON below to record matches here. Note: recordings are not compatible across version updates yet.");
+		return 1;
+	}
+	if (!strcmp(name, "theater.beta_note"))
+	{
+		snprintf(value, size, "Theater is in beta — films will not carry across version updates yet.");
 		return 1;
 	}
 	if (!film)

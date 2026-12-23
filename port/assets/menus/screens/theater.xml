@@ -3,7 +3,7 @@
 in demos/ and pinned films in demos/kept/, newest first, with map preview art,
 match metadata, compatibility status, Watch, Pin/Unpin, Delete, and Auto-Record. -->
 <screen name="theater">
-	<header title="THEATER" detail="{theater.detail}"/>
+	<header title="THEATER (BETA)" detail="{theater.detail}"/>
 	<table source="theater.films" do="theater play" empty="{theater.empty}">
 		<column id="map" label="MAP" kind="strong" width="136" grow="48" title-width="48" touch="12 7 180 0 24"/>
 		<column id="mode" label="MODE" width="110" grow="40" title-width="64" touch="12 25 200 0 56"/>
@@ -19,6 +19,7 @@ match metadata, compatibility status, Watch, Pin/Unpin, Delete, and Auto-Record.
 		<text text="Recorded: {theater.when}" if="theater.when"/>
 		<text text="{theater.rate}" if="theater.rate"/>
 		<text text="{theater.unavailable}" lines="3" if="theater.unavailable"/>
+		<text text="{theater.beta_note}" lines="2" if="theater.available"/>
 		<button key="accept" label="{theater.play}" do="theater play" if="theater.available"/>
 	</panel>
 	<buttons>

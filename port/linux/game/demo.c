@@ -104,6 +104,8 @@ the code, and another's may part from it at the first tick.
 #include "camera/observer.h"
 #include "structures/structure_bsp_definitions.h"
 
+#include "sound/sound_manager.h"
+#include "benchmark.h"
 #include "demo.h"
 #include "network_coop.h"
 #include "halo_keyboard.h"
@@ -2066,7 +2068,7 @@ static boolean demo_record_wanted(
 {
 	demo_settings_read();
 	return demo_settings.record && !demo_player.playing && !demo_player.requested && !game_time_menu_scene() &&
-		!menu_pictures_preparing() && game_connection() != _game_connection_network_client &&
+		!menu_pictures_preparing() && !benchmark_active() && game_connection() != _game_connection_network_client &&
 		global_scenario_index != NONE && !demo_recorder.stopped;
 }
 
@@ -2914,6 +2916,7 @@ static void demo_playback_stop(
 		game_time_set_speed(1.f);
 		game_time_set_paused(FALSE);
 	}
+	sound_pause(FALSE);
 	demo_playback_end(demo_player.quit_at_end || failed);
 }
 
@@ -3418,6 +3421,7 @@ static void demo_playback_tick_begin(
 				demo_player.at_end = TRUE;
 				demo_player.step_ticks = 0;
 				game_time_set_paused(TRUE);
+				sound_pause(TRUE);
 				return;
 			}
 			demo_playback_stop(type == 'E' ? "its end" : "the file ends there", FALSE);
@@ -4085,9 +4089,11 @@ static boolean demo_playback_begin(
 
 static void demo_playback_seek_snapshot(
 	long target,
-	boolean forward_only)
+	int direction)
 {
 	long found = NONE;
+	long prev_found = NONE;
+	long next_after = NONE;
 	long index;
 
 	if (!demo_player.playing || !demo_player.started || !demo_player.blocks || demo_player.block_count <= 0)
@@ -4100,12 +4106,31 @@ static void demo_playback_seek_snapshot(
 	{
 		struct demo_block_entry const *entry = &demo_player.blocks[index];
 
-		if (entry->kind != _demo_block_records && (long)entry->position <= target)
+		if (entry->kind == _demo_block_records)
+			continue;
+		if ((long)entry->position <= target)
+		{
+			prev_found = found;
 			found = index;
+		}
+		if (next_after == NONE && (long)entry->position > demo_player.ticks)
+			next_after = index;
+	}
+	/* Forward seek: if no snapshot <= target is ahead of the playhead (e.g. snapshots
+	spaced slightly > 10s apart), advance to the first snapshot strictly past current ticks. */
+	if (direction > 0)
+	{
+		if (found == NONE || (long)demo_player.blocks[found].position <= demo_player.ticks)
+			found = next_after;
+	}
+	/* Backward seek: if the chosen snapshot is essentially where we already are (< 2s back),
+	step to the snapshot before it so consecutive rewinds always make progress. */
+	else if (direction < 0 && found != NONE && prev_found != NONE &&
+		demo_player.ticks - (long)demo_player.blocks[found].position < 2 * TICKS_PER_SECOND)
+	{
+		found = prev_found;
 	}
 	if (found == NONE)
-		return;
-	if (forward_only && (long)demo_player.blocks[found].position <= demo_player.ticks)
 		return;
 	demo_player.seek_block = found;
 	demo_player.at_end = FALSE;
@@ -4125,7 +4150,7 @@ static void demo_playback_seek(
 {
 	long target = demo_player.ticks + seconds * TICKS_PER_SECOND;
 
-	demo_playback_seek_snapshot(target, seconds > 0);
+	demo_playback_seek_snapshot(target, seconds > 0 ? 1 : seconds < 0 ? -1 : 0);
 }
 
 static void demo_wchar_to_utf8(
@@ -4161,9 +4186,7 @@ boolean demo_inspect_file(
 	long number;
 	char flavor[32], repository[128], version[128], build[DEMO_BUILD_SIZE];
 	unsigned long offset = DEMO_HEADER_SIZE;
-	unsigned long first_tick = 0;
-	unsigned long last_tick = 0;
-	boolean have_first_tick = FALSE;
+	unsigned long records_blocks = 0;
 	unsigned long first_records_offset = 0;
 	unsigned long first_records_size = 0;
 	unsigned long first_records_packed = 0;
@@ -4199,14 +4222,16 @@ boolean demo_inspect_file(
 	if (header[8] != DEMO_FORMAT_VERSION)
 	{
 		snprintf(info->incompatible_reason, sizeof(info->incompatible_reason),
-			"Recorded with older film format %d (this build uses %d).", (int)header[8], DEMO_FORMAT_VERSION);
+			"Older film format %d (this build uses %d). Theater is in beta — films are not compatible across version updates yet.",
+			(int)header[8], DEMO_FORMAT_VERSION);
 	}
 	else if (strcmp(info->build, build) || demo_read_u32(header + 80) != HALO_PORT_NETWORK_VERSION ||
 		demo_read_u32(header + 84) != demo_allocation_checksum() ||
 		demo_read_u32(header + 88) != (unsigned long)demo_allocations.size)
 	{
 		snprintf(info->incompatible_reason, sizeof(info->incompatible_reason),
-			"Recorded on another build (%s).", info->build[0] ? info->build : "unknown");
+			"Recorded on build %s. Theater is in beta — films are not compatible across version updates yet.",
+			info->build[0] ? info->build : "unknown");
 	}
 	else if (info->connection != _game_connection_local && info->connection != _game_connection_network_server)
 	{
@@ -4226,7 +4251,7 @@ boolean demo_inspect_file(
 	while (offset + DEMO_BLOCK_HEADER_SIZE <= file_size)
 	{
 		unsigned char block[DEMO_BLOCK_HEADER_SIZE];
-		unsigned long kind, tick, size, packed_size;
+		unsigned long kind, size, packed_size;
 
 		if (!demo_reader_read(reader, offset, block, sizeof(block)) ||
 			demo_read_u32(block) != DEMO_BLOCK_MAGIC)
@@ -4234,7 +4259,6 @@ boolean demo_inspect_file(
 			break;
 		}
 		kind = demo_read_u32(block + 4);
-		tick = demo_read_u32(block + 8);
 		size = demo_read_u32(block + 12);
 		packed_size = demo_read_u32(block + 16);
 		if (size > DEMO_BLOCK_MAXIMUM_SIZE || packed_size > DEMO_BLOCK_MAXIMUM_SIZE ||
@@ -4242,18 +4266,15 @@ boolean demo_inspect_file(
 		{
 			break;
 		}
-		if (!have_first_tick)
+		if (kind == _demo_block_records)
 		{
-			first_tick = tick;
-			have_first_tick = TRUE;
-		}
-		if (tick >= last_tick)
-			last_tick = tick;
-		if (kind == _demo_block_records && !first_records_offset)
-		{
-			first_records_offset = offset + DEMO_BLOCK_HEADER_SIZE;
-			first_records_size = size;
-			first_records_packed = packed_size;
+			records_blocks++;
+			if (!first_records_offset)
+			{
+				first_records_offset = offset + DEMO_BLOCK_HEADER_SIZE;
+				first_records_size = size;
+				first_records_packed = packed_size;
+			}
 		}
 		info->block_count++;
 		offset += DEMO_BLOCK_HEADER_SIZE + packed_size;
@@ -4264,8 +4285,8 @@ boolean demo_inspect_file(
 		if (!info->incompatible_reason[0])
 			snprintf(info->incompatible_reason, sizeof(info->incompatible_reason), "Film contains no recorded ticks.");
 	}
-	if (have_first_tick && last_tick >= first_tick)
-		info->length_ticks = (last_tick - first_tick) + TICKS_PER_SECOND;
+	/* Each records block holds ~1 second of ticks (revert-proof, monotonic across checkpoint reloads). */
+	info->length_ticks = records_blocks * TICKS_PER_SECOND;
 
 	/* Unpack only the first records block (typically a few KB) to extract the game variant if present. */
 	if (first_records_offset && first_records_size >= 5 && first_records_size <= (4UL << 20))
@@ -4327,7 +4348,7 @@ void demo_playback_restart(
 {
 	if (!demo_player.playing || !demo_player.started)
 		return;
-	demo_playback_seek_snapshot(0, FALSE);
+	demo_playback_seek_snapshot(0, 0);
 }
 
 void demo_playback_cancel(
@@ -4382,7 +4403,7 @@ void demo_playback_seek_to_tick(
 {
 	if (!demo_player.playing || !demo_player.started)
 		return;
-	demo_playback_seek_snapshot(target_tick, FALSE);
+	demo_playback_seek_snapshot(target_tick, 0);
 }
 
 void demo_playback_set_speed(
@@ -4408,9 +4429,10 @@ void demo_playback_set_paused(
 	if (!paused && demo_player.at_end)
 	{
 		/* Pressing Play at the end of the film restarts from the beginning. */
-		demo_playback_seek_snapshot(0, FALSE);
+		demo_playback_seek_snapshot(0, 0);
 	}
 	game_time_set_paused(paused);
+	sound_pause(paused);
 	if (!paused)
 		game_time_set_speed(demo_player.speed);
 }

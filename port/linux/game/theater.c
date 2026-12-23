@@ -27,9 +27,11 @@ player and bot in the recorded match.
 #include "interface/ui_widget.h"
 #include "main/console.h"
 #include "objects/objects.h"
+#include "physics/collisions.h"
 #include "rasterizer/rasterizer.h"
 #include "render/render.h"
 #include "render/render_cameras.h"
+#include "sound/sound_manager.h"
 #include "text/draw_string.h"
 #include "text/font_group.h"
 #include "units/units.h"
@@ -99,11 +101,11 @@ static struct
 	real_point3d free_pos;
 	float free_yaw;
 	float free_pitch;
+	float free_target_yaw;
+	float free_target_pitch;
 	float free_fov_deg;
 	boolean free_seeded;
 	real_vector3d free_vel;
-	float free_vel_yaw;
-	float free_vel_pitch;
 
 	/* Last rendered camera pose (used for zero-jump Free Cam seeding) */
 	real_point3d last_cam_pos;
@@ -113,6 +115,8 @@ static struct
 
 	/* Input edge tracking */
 	unsigned long long last_ns;
+	boolean needs_edge_sync;
+	boolean was_in_photo_mode;
 	int prev_play_pause;
 	int prev_seek_back;
 	int prev_seek_forward;
@@ -467,9 +471,9 @@ static void theater_seed_free_cam(void)
 	}
 	theater.free_yaw = atan2f(fwd.j, fwd.i);
 	theater.free_pitch = asinf(theater_clamp(fwd.k, -0.999f, 0.999f));
+	theater.free_target_yaw = theater.free_yaw;
+	theater.free_target_pitch = theater.free_pitch;
 	theater.free_vel.i = theater.free_vel.j = theater.free_vel.k = 0.0f;
-	theater.free_vel_yaw = 0.0f;
-	theater.free_vel_pitch = 0.0f;
 	theater.free_seeded = TRUE;
 }
 
@@ -504,10 +508,41 @@ void theater_update(boolean main_menu_loaded)
 	dt = theater_clamp(dt, 0.0001f, 0.05f);
 
 	if (photo_mode_active() || ui_widgets_active() || console_is_active() || network_chat_typing())
+	{
+		theater.needs_edge_sync = TRUE;
+		if (photo_mode_active())
+			theater.was_in_photo_mode = TRUE;
 		return;
+	}
 
 	halo_theater_input(&in);
 	theater.gamepad_used = in.gamepad_used ? TRUE : FALSE;
+
+	/* Re-sync sound pause after exiting Photo Mode (which unconditionally unpauses sound)
+	 * and drain held edges after returning from menus / Photo Mode / console. */
+	if (theater.was_in_photo_mode)
+	{
+		theater.was_in_photo_mode = FALSE;
+		if (theater.user_paused || st.at_end)
+			sound_pause(TRUE);
+	}
+	if (theater.needs_edge_sync)
+	{
+		theater.needs_edge_sync = FALSE;
+		theater.prev_play_pause = in.play_pause;
+		theater.prev_seek_back = in.seek_back;
+		theater.prev_seek_forward = in.seek_forward;
+		theater.prev_speed_down = in.speed_down;
+		theater.prev_speed_up = in.speed_up;
+		theater.prev_step_tick = in.step_tick;
+		theater.prev_bookmark_prev = in.bookmark_prev;
+		theater.prev_bookmark_next = in.bookmark_next;
+		theater.prev_camera_cycle = in.camera_cycle;
+		theater.prev_player_prev = in.player_prev;
+		theater.prev_player_next = in.player_next;
+		theater.prev_hide_hud = in.hide_hud;
+		return;
+	}
 
 	/* Play / Pause */
 	if (in.play_pause && !theater.prev_play_pause)
@@ -635,18 +670,18 @@ void theater_update(boolean main_menu_loaded)
 		float speed_mult = in.fast ? 3.0f : in.slow ? 0.2f : 1.0f;
 		float move_speed = THEATER_FREE_BASE_SPEED * speed_mult;
 		real_vector3d forward, right, up, target_vel;
-		float target_yaw, target_pitch;
 
 		if (!theater.free_seeded)
 			theater_seed_free_cam();
 
-		target_yaw = -(in.mouse_dx * THEATER_MOUSE_SENS) / dt - in.stick_rx * THEATER_STICK_SENS;
-		target_pitch = -(in.mouse_dy * THEATER_MOUSE_SENS) / dt + in.stick_ry * THEATER_STICK_SENS;
-		theater.free_vel_yaw += (target_yaw - theater.free_vel_yaw) * alpha;
-		theater.free_vel_pitch += (target_pitch - theater.free_vel_pitch) * alpha;
-		theater.free_yaw += theater.free_vel_yaw * dt;
-		theater.free_pitch = theater_clamp(theater.free_pitch + theater.free_vel_pitch * dt,
+		/* Frame-rate-independent look: integrate mouse deltas directly into target angles
+		 * and exponentially damp toward them (never divide mouse_dx by dt). */
+		theater.free_target_yaw -= in.mouse_dx * THEATER_MOUSE_SENS + in.stick_rx * THEATER_STICK_SENS * dt;
+		theater.free_target_pitch = theater_clamp(
+			theater.free_target_pitch - in.mouse_dy * THEATER_MOUSE_SENS + in.stick_ry * THEATER_STICK_SENS * dt,
 			-THEATER_PITCH_LIMIT, THEATER_PITCH_LIMIT);
+		theater.free_yaw += (theater.free_target_yaw - theater.free_yaw) * alpha;
+		theater.free_pitch += (theater.free_target_pitch - theater.free_pitch) * alpha;
 
 		theater_basis(theater.free_yaw, theater.free_pitch, &forward, &right, &up);
 		target_vel.i = (forward.i * in.move_forward + right.i * in.move_right) * move_speed;
@@ -729,11 +764,34 @@ void theater_apply_camera(struct render_window *window)
 		if (theater.orbit_focus_valid)
 		{
 			real_point3d cam_pos;
+			real_vector3d ray;
+			struct collision_result hit;
+			unsigned long flags =
+				FLAG(_collision_test_front_facing_surfaces_bit) |
+				FLAG(_collision_test_ignore_invisible_surfaces_bit) |
+				FLAG(_collision_test_structure_bit);
 
 			theater_basis(theater.orbit_yaw, theater.orbit_pitch, &forward, &right, &up);
-			cam_pos.x = theater.orbit_focus.x - forward.i * theater.orbit_dist;
-			cam_pos.y = theater.orbit_focus.y - forward.j * theater.orbit_dist;
-			cam_pos.z = theater.orbit_focus.z - forward.k * theater.orbit_dist + 0.18f;
+			ray.i = -forward.i * theater.orbit_dist;
+			ray.j = -forward.j * theater.orbit_dist;
+			ray.k = -forward.k * theater.orbit_dist + 0.18f;
+			if (collision_test_vector(flags, &theater.orbit_focus, &ray, NONE, &hit) &&
+				hit.t > 0.0f && hit.t < 1.0f)
+			{
+				float pulled = (float)hit.t - (0.12f / (theater.orbit_dist > 0.2f ? theater.orbit_dist : 0.2f));
+
+				if (pulled < 0.08f)
+					pulled = 0.08f;
+				cam_pos.x = theater.orbit_focus.x + ray.i * pulled;
+				cam_pos.y = theater.orbit_focus.y + ray.j * pulled;
+				cam_pos.z = theater.orbit_focus.z + ray.k * pulled;
+			}
+			else
+			{
+				cam_pos.x = theater.orbit_focus.x + ray.i;
+				cam_pos.y = theater.orbit_focus.y + ray.j;
+				cam_pos.z = theater.orbit_focus.z + ray.k;
+			}
 			window->rasterizer_camera.position = cam_pos;
 			window->rasterizer_camera.forward = forward;
 			window->rasterizer_camera.up = up;
@@ -871,7 +929,7 @@ void theater_draw_overlay(void)
 		}
 		else
 		{
-			state_label = "THEATER";
+			state_label = "THEATER BETA";
 			state_color = &color_accent;
 		}
 

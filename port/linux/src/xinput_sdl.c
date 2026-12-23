@@ -1308,7 +1308,8 @@ static void keys_held_over_switch(struct platform_input_state *input, BOOL score
 	static BOOL back_held;
 	static int context = -1;
 	int next_context = (input->menus != FALSE) | (text_typing ? 2 : 0) | (console_is_active() ? 4 : 0) |
-		(network_chat_typing() ? 8 : 0) | (scoreboard_holds ? 16 : 0) | (photo_mode_active() ? 32 : 0);
+		(network_chat_typing() ? 8 : 0) | (scoreboard_holds ? 16 : 0) | (photo_mode_active() ? 32 : 0) |
+		(theater_active() ? 64 : 0);
 	int scancode;
 
 	if (context != next_context)
@@ -1632,7 +1633,7 @@ static void keyboard_controls(unsigned long held, XINPUT_GAMEPAD *pad)
 {
 	if (held & (1UL << HALO_KEYBOARD_PAUSE))
 		pad->wButtons |= XINPUT_GAMEPAD_START;
-	if (held & (1UL << HALO_KEYBOARD_SCOREBOARD))
+	if ((held & (1UL << HALO_KEYBOARD_SCOREBOARD)) && !theater_active())
 		pad->wButtons |= XINPUT_GAMEPAD_BACK;
 	keyboard_actions_held = held;
 }
@@ -4783,8 +4784,10 @@ DWORD WINAPI XInputGetState(HANDLE device, PXINPUT_STATE state)
 		theater_input_update(&input, port_gamepad(gamepads, count, 0) ? &physical : NULL,
 			console_active || input.menus || photo_mode_active());
 		weapon_inspect_input_update(&input,
-			console_active || input.menus || photo_mode_active() ||
+			console_active || input.menus || photo_mode_active() || theater_active() ||
 			scoreboard_hold == HALO_SCOREBOARD_PAD_HOLDS);
+		if (theater_active() && !input.menus)
+			state->Gamepad.wButtons &= (WORD)~XINPUT_GAMEPAD_BACK;
 		keyboard_screenshot(held);
 		if (!console_active)
 		{

@@ -2665,7 +2665,7 @@ void ui_widget_delete(
 					game_time_start();
 				}
 			}
-			if (widget_globals.sound_paused == TRUE && !photo_mode_active()) /* port: photo mode */
+			if (widget_globals.sound_paused == TRUE && !photo_mode_active() && !theater_wants_paused()) /* port: photo mode / theater */
 			{
 				sound_pause(FALSE);
 				widget_globals.sound_paused = FALSE;

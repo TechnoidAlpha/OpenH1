@@ -827,7 +827,7 @@ static char const *const screen_binding_names[] =
 	"theater.detail", "theater.empty", "theater.map", "theater.mode", "theater.length", "theater.when",
 	"theater.size", "theater.rate", "theater.unavailable", "theater.available", "theater.pin", "theater.delete",
 	"theater.record", "theater.chosen", "theater.play", "theater.picture.map", "theater.picture.mission",
-	"theater.active", "theater.inactive", "theater.hud_label",
+	"theater.active", "theater.inactive", "theater.hud_label", "theater.beta_note",
 	"licenses.detail", "licenses.heading", "licenses.kind", "licenses.about", "licenses.title", "licenses.empty",
 	"goat.edited", "goat.tab_edited",
 	"goat.pins", "goat.vr", "goat.menu.wheel", "goat.search", "goat.pin_note",
