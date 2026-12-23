@@ -302,6 +302,24 @@ struct halo_theater_input
 	int zoom_in;
 	int zoom_out;
 	int gamepad_used;
+	/* Interactive cursor / timeline scrubbing */
+	int cursor_toggle;
+	int cursor_hold;
+	float mouse_norm_x;
+	float mouse_norm_y;
+	int mouse_left;
+	/* SOTA Theater features */
+	int highlight_prev;
+	int highlight_next;
+	int keyframe_add;
+	int keyframe_clear;
+	int spline_toggle;
+	int dof_cycle;
+	int classic_toggle;
+	int clip_mark_in;
+	int clip_mark_out;
+	int clip_export;
+	int export_spp_cycle;
 };
 
 void halo_theater_input(struct halo_theater_input *out);

@@ -216,6 +216,7 @@ static int anti_aliasing_samples;
 static void anti_aliasing_prepare(void);
 int lt_lights_pass_on(void); /* port/linux/game/lt_lights.h */
 int photo_mode_pt_native(void); /* port/linux/game/photo_mode.h */
+int theater_cinema_pt_native(void); /* port/linux/game/theater_cinema.h */
 
 /* display.anti_aliasing's value (none of them: the first, off) */
 static void anti_aliasing_read(void)
@@ -489,7 +490,7 @@ static float render_scale_wanted(void)
 {
 	float factor;
 
-	if (photo_mode_pt_native())
+	if (photo_mode_pt_native() || theater_cinema_pt_native())
 		return 1.0f;
 	factor = render_scale_configured();
 
@@ -698,6 +699,7 @@ static BOOL journal_playing;
 
 int lt_lights_pass_on(void); /* port/linux/game/lt_lights.h */
 int photo_mode_pt_native(void); /* port/linux/game/photo_mode.h */
+int theater_cinema_pt_native(void); /* port/linux/game/theater_cinema.h */
 void lt_lights_update(void);
 
 static int rt_reflections_wanted(void)
@@ -10402,7 +10404,7 @@ int halo_world_rt_pt_skip_d3d8_models(void)
 	}
 	if (!env_allowed || !pt_fast_path_on() || !device.gl_ready || preparation.active || journal_recording ||
 		journal_playing || xgpu_manifest_recording() || device.immediate_active || sky_planet_active ||
-		photo_mode_pt_native() || !world_rt_material_pass_on() || !compose_lights() ||
+		(photo_mode_pt_native() || theater_cinema_pt_native()) || !world_rt_material_pass_on() || !compose_lights() ||
 		!halo_world_ao_prepass_found())
 		return 0;
 	color = render_target_get(device.render_target);
@@ -10471,7 +10473,7 @@ int halo_world_rt_pt_skip_d3d8_bsp(void)
 	}
 	if (!env_allowed || !pt_fast_path_on() || !device.gl_ready || preparation.active || journal_recording ||
 		journal_playing || xgpu_manifest_recording() || device.immediate_active || sky_planet_active ||
-		photo_mode_pt_native() || !world_rt_material_pass_on() || !compose_lights() ||
+		(photo_mode_pt_native() || theater_cinema_pt_native()) || !world_rt_material_pass_on() || !compose_lights() ||
 		!halo_world_ao_prepass_found())
 		return 0;
 	color = render_target_get(device.render_target);
@@ -10505,7 +10507,7 @@ int halo_world_rt_pt_skip_d3d8_water(void)
 	}
 	if (!env_allowed || !pt_fast_path_on() || !device.gl_ready || preparation.active || journal_recording ||
 		journal_playing || xgpu_manifest_recording() || device.immediate_active || sky_planet_active ||
-		photo_mode_pt_native() || !world_rt_material_pass_on() || !compose_lights() || !lt_lights_pass_on())
+		(photo_mode_pt_native() || theater_cinema_pt_native()) || !world_rt_material_pass_on() || !compose_lights() || !lt_lights_pass_on())
 		return 0;
 	color = render_target_get(device.render_target);
 	if (!color || color->target.samples > 1 || color->target.layers > 1)
@@ -10814,7 +10816,7 @@ int halo_motion_window(int on, float jitter_x, float jitter_y)
 
 int halo_motion_ray_reconstructed(void)
 {
-	if (photo_mode_pt_native())
+	if (photo_mode_pt_native() || theater_cinema_pt_native())
 		return 0;
 	return xgpu_backend_capabilities.ray_reconstruction && lt_lights_pass_on();
 }
@@ -10824,7 +10826,7 @@ int halo_motion_post_opaque_upscale(void)
 	static int enabled = -1;
 	const char *env, *pt, *rr, *ref;
 
-	if (photo_mode_pt_native())
+	if (photo_mode_pt_native() || theater_cinema_pt_native())
 		return 0;
 
 	if (enabled < 0)

@@ -79,6 +79,7 @@ extern unsigned char network_chat_typing(void);
 extern int photo_mode_active(void);
 extern int theater_active(void);
 extern int theater_camera_override_active(void);
+extern int theater_cursor_active(void);
 /* ... and its on-screen keyboard is up, which takes the first controller
 and the touch controls' stick and look */
 extern unsigned char network_chat_keyboard_open(void);
@@ -1021,7 +1022,7 @@ the view later */
 static void mouse_poll(const struct platform_input_state *input)
 {
 	pthread_mutex_lock(&mouse_lock);
-	if (photo_mode_active())
+	if (photo_mode_active() || (theater_active() && theater_cursor_active()))
 	{
 		mouse_pending_x = 0.0f;
 		mouse_pending_y = 0.0f;
@@ -4363,13 +4364,79 @@ void halo_photo_mode_input(struct halo_photo_mode_input *out)
 	pthread_mutex_unlock(&mouse_lock);
 }
 
+static BOOL theater_cursor_released = FALSE;
+static BOOL theater_prev_menus = FALSE;
+static BOOL theater_prev_focused = TRUE;
+static float theater_cursor_norm_x = 0.5f;
+static float theater_cursor_norm_y = 0.5f;
+
+static float theater_clamp_01(float value)
+{
+	return value < 0.0f ? 0.0f : value > 1.0f ? 1.0f : value;
+}
+
 static void theater_input_update(const struct platform_input_state *input, const XINPUT_GAMEPAD *pad, BOOL blocked)
 {
 	int active = theater_active();
+	BOOL want_cursor = (active && !blocked && theater_cursor_active()) ? TRUE : FALSE;
+	BOOL cursor_just_released = FALSE;
+	BOOL cursor_just_captured = FALSE;
+
+	if (want_cursor)
+	{
+		if (!theater_cursor_released || theater_prev_menus || (input->focused && !theater_prev_focused))
+		{
+			platform_mouse_capture(FALSE);
+			if (!theater_cursor_released || theater_prev_menus)
+			{
+				theater_cursor_norm_x = 0.5f;
+				theater_cursor_norm_y = 0.5f;
+				cursor_just_released = TRUE;
+			}
+			theater_cursor_released = TRUE;
+		}
+	}
+	else if (theater_cursor_released)
+	{
+		theater_cursor_released = FALSE;
+		cursor_just_captured = TRUE;
+		if (!input->menus && !input->ui_pointer && !input->mouse_released)
+			platform_mouse_capture(TRUE);
+	}
+	theater_prev_menus = input->menus;
+	theater_prev_focused = input->focused;
+
+	if (want_cursor)
+	{
+		int win_w = 0, win_h = 0;
+
+		platform_video_window_size(&win_w, &win_h);
+		if (win_w <= 0 || win_h <= 0)
+			platform_video_drawable_size(&win_w, &win_h);
+#ifndef HALO_GUEST
+		{
+			float mx = 0.0f, my = 0.0f;
+
+			SDL_GetMouseState(&mx, &my);
+			if (win_w > 0 && win_h > 0)
+			{
+				theater_cursor_norm_x = theater_clamp_01(mx / (float)win_w);
+				theater_cursor_norm_y = theater_clamp_01(my / (float)win_h);
+			}
+		}
+#else
+		if (!cursor_just_released && win_w > 0 && win_h > 0)
+		{
+			theater_cursor_norm_x = theater_clamp_01(theater_cursor_norm_x + input->mouse_dx / (float)win_w);
+			theater_cursor_norm_y = theater_clamp_01(theater_cursor_norm_y + input->mouse_dy / (float)win_h);
+		}
+#endif
+	}
 
 	pthread_mutex_lock(&mouse_lock);
 	if (active && !blocked)
 	{
+		int shift = (input->keys[SDL_SCANCODE_LSHIFT] || input->keys[SDL_SCANCODE_RSHIFT]) ? 1 : 0;
 		float fwd = (input->keys[SDL_SCANCODE_W] ? 1.0f : 0.0f) - (input->keys[SDL_SCANCODE_S] ? 1.0f : 0.0f);
 		float right = (input->keys[SDL_SCANCODE_D] ? 1.0f : 0.0f) - (input->keys[SDL_SCANCODE_A] ? 1.0f : 0.0f);
 		float up = ((input->keys[SDL_SCANCODE_R] || input->keys[SDL_SCANCODE_E] || input->keys[SDL_SCANCODE_PAGEUP]) ? 1.0f : 0.0f) -
@@ -4393,13 +4460,35 @@ static void theater_input_update(const struct platform_input_state *input, const
 		theater_in.move_forward = photo_mode_clamp_unit(fwd);
 		theater_in.move_right = photo_mode_clamp_unit(right);
 		theater_in.move_up = photo_mode_clamp_unit(up);
-		if (!input->mouse_released)
+		if (want_cursor)
 		{
-			theater_in.mouse_dx += input->mouse_dx;
-			theater_in.mouse_dy += input->mouse_dy;
-			theater_in.wheel += input->mouse_wheel;
+			theater_in.mouse_dx = 0.0f;
+			theater_in.mouse_dy = 0.0f;
+			if (!input->mouse_released)
+				theater_in.wheel += input->mouse_wheel;
+			theater_in.mouse_norm_x = theater_cursor_norm_x;
+			theater_in.mouse_norm_y = theater_cursor_norm_y;
+			theater_in.mouse_left = (!input->mouse_released &&
+				input->mouse_buttons[SDL_BUTTON_LEFT] != 0) ? 1 : 0;
 		}
-		theater_in.fast = (input->keys[SDL_SCANCODE_LSHIFT] || input->keys[SDL_SCANCODE_RSHIFT]) ? 1 : 0;
+		else
+		{
+			if (!input->mouse_released && !cursor_just_captured)
+			{
+				theater_in.mouse_dx += input->mouse_dx;
+				theater_in.mouse_dy += input->mouse_dy;
+				theater_in.wheel += input->mouse_wheel;
+			}
+			else if (cursor_just_captured)
+			{
+				theater_in.mouse_dx = 0.0f;
+				theater_in.mouse_dy = 0.0f;
+			}
+			theater_in.mouse_norm_x = theater_cursor_norm_x;
+			theater_in.mouse_norm_y = theater_cursor_norm_y;
+			theater_in.mouse_left = 0;
+		}
+		theater_in.fast = shift;
 		theater_in.slow = (input->keys[SDL_SCANCODE_LALT] || input->keys[SDL_SCANCODE_RALT]) ? 1 : 0;
 		theater_in.play_pause = (input->keys[SDL_SCANCODE_SPACE] ||
 			(pad && pad->bAnalogButtons[XINPUT_GAMEPAD_A] >= 128)) ? 1 : 0;
@@ -4417,17 +4506,31 @@ static void theater_input_update(const struct platform_input_state *input, const
 		theater_in.bookmark_next = input->keys[SDL_SCANCODE_SLASH] ? 1 : 0;
 		theater_in.camera_cycle = (input->keys[SDL_SCANCODE_C] || input->keys[SDL_SCANCODE_BACKSPACE] ||
 			(pad && pad->bAnalogButtons[XINPUT_GAMEPAD_Y] >= 128)) ? 1 : 0;
-		theater_in.player_prev = ((input->keys[SDL_SCANCODE_TAB] &&
-			(input->keys[SDL_SCANCODE_LSHIFT] || input->keys[SDL_SCANCODE_RSHIFT])) ||
+		theater_in.player_prev = ((input->keys[SDL_SCANCODE_TAB] && shift) ||
 			(pad && pad->bAnalogButtons[XINPUT_GAMEPAD_WHITE] >= 128)) ? 1 : 0;
-		theater_in.player_next = ((input->keys[SDL_SCANCODE_TAB] &&
-			!(input->keys[SDL_SCANCODE_LSHIFT] || input->keys[SDL_SCANCODE_RSHIFT])) ||
+		theater_in.player_next = ((input->keys[SDL_SCANCODE_TAB] && !shift) ||
 			(pad && pad->bAnalogButtons[XINPUT_GAMEPAD_BLACK] >= 128)) ? 1 : 0;
 		theater_in.hide_hud = (input->keys[SDL_SCANCODE_H] ||
 			(pad && (pad->wButtons & XINPUT_GAMEPAD_BACK))) ? 1 : 0;
 		theater_in.zoom_in = input->keys[SDL_SCANCODE_Z] ? 1 : 0;
 		theater_in.zoom_out = input->keys[SDL_SCANCODE_X] ? 1 : 0;
 		theater_in.gamepad_used = halo_gamepad_last_used();
+		/* Interactive cursor / timeline scrubbing */
+		theater_in.cursor_toggle = (input->keys[SDL_SCANCODE_M] || input->keys[SDL_SCANCODE_F2] ||
+			(!input->mouse_released && input->mouse_buttons[SDL_BUTTON_MIDDLE] != 0)) ? 1 : 0;
+		theater_in.cursor_hold = 0;
+		/* SOTA Theater features */
+		theater_in.highlight_prev = (input->keys[SDL_SCANCODE_G] && shift) ? 1 : 0;
+		theater_in.highlight_next = (input->keys[SDL_SCANCODE_G] && !shift) ? 1 : 0;
+		theater_in.keyframe_add = (input->keys[SDL_SCANCODE_K] && !shift) ? 1 : 0;
+		theater_in.keyframe_clear = (input->keys[SDL_SCANCODE_K] && shift) ? 1 : 0;
+		theater_in.spline_toggle = input->keys[SDL_SCANCODE_V] ? 1 : 0;
+		theater_in.dof_cycle = input->keys[SDL_SCANCODE_O] ? 1 : 0;
+		theater_in.classic_toggle = input->keys[SDL_SCANCODE_T] ? 1 : 0;
+		theater_in.clip_mark_in = input->keys[SDL_SCANCODE_1] ? 1 : 0;
+		theater_in.clip_mark_out = input->keys[SDL_SCANCODE_2] ? 1 : 0;
+		theater_in.clip_export = (input->keys[SDL_SCANCODE_F6] || input->keys[SDL_SCANCODE_3]) ? 1 : 0;
+		theater_in.export_spp_cycle = input->keys[SDL_SCANCODE_4] ? 1 : 0;
 	}
 	else
 	{

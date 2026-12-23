@@ -452,6 +452,20 @@ static struct
 	long step_ticks;
 	long bookmark_count;
 	long bookmarks[DEMO_MAXIMUM_BOOKMARKS];
+	/* exact-tick sub-snapshot seeking */
+	long seek_target_tick;
+	boolean seek_exact_active;
+	boolean seek_restore_paused;
+	/* auto-detected timeline highlights (static block scan + live tick-end stat tracking) */
+	long highlight_count;
+	struct demo_highlight highlights[DEMO_MAXIMUM_HIGHLIGHTS];
+	boolean stat_tracker_valid;
+	long stat_prev_player_ids[HALO_PORT_MAXIMUM_NETWORK_PLAYERS];
+	long stat_prev_kills[HALO_PORT_MAXIMUM_NETWORK_PLAYERS];
+	short stat_prev_deaths[HALO_PORT_MAXIMUM_NETWORK_PLAYERS];
+	short stat_prev_objectives[HALO_PORT_MAXIMUM_NETWORK_PLAYERS];
+	long stat_last_kill_tick[HALO_PORT_MAXIMUM_NETWORK_PLAYERS];
+	long stat_multikill_streak[HALO_PORT_MAXIMUM_NETWORK_PLAYERS];
 	/* whether the demo's G records hold their later parts (the revert's
 	stamp, the map's save: demo_outside_later_part): one recorded before
 	has not */
@@ -2911,6 +2925,11 @@ static void demo_playback_stop(
 	demo_player.started = FALSE;
 	demo_player.at_end = FALSE;
 	demo_player.step_ticks = 0;
+	demo_player.seek_exact_active = FALSE;
+	demo_player.seek_target_tick = 0;
+	demo_player.seek_restore_paused = FALSE;
+	demo_player.highlight_count = 0;
+	demo_player.stat_tracker_valid = FALSE;
 	if (game_time_initialized())
 	{
 		game_time_set_speed(1.f);
@@ -3352,6 +3371,224 @@ static void demo_playback_cameras_again(
 	}
 }
 
+/* ---------- timeline highlights & exact-tick seek helpers */
+
+static void demo_playback_add_highlight(
+	long tick,
+	short kind,
+	char const *label)
+{
+	long index;
+	long insert_at;
+
+	if (tick < 0)
+		tick = 0;
+	/* Deduplicate and handle in-place upgrade from kill -> multikill at the same tick. */
+	for (index = 0; index < demo_player.highlight_count; index++)
+	{
+		struct demo_highlight *existing = &demo_player.highlights[index];
+
+		if (existing->tick != tick)
+			continue;
+		if (existing->kind == kind)
+			return;
+		if (existing->kind == _demo_highlight_kill && kind == _demo_highlight_multikill)
+		{
+			existing->kind = _demo_highlight_multikill;
+			snprintf(existing->label, sizeof(existing->label), "%s", label ? label : "Multikill");
+			return;
+		}
+		if (existing->kind == _demo_highlight_multikill && kind == _demo_highlight_kill)
+			return;
+	}
+	if (demo_player.highlight_count >= DEMO_MAXIMUM_HIGHLIGHTS)
+		return;
+	insert_at = demo_player.highlight_count;
+	while (insert_at > 0 && demo_player.highlights[insert_at - 1].tick > tick)
+		insert_at--;
+	if (insert_at < demo_player.highlight_count)
+	{
+		memmove(&demo_player.highlights[insert_at + 1], &demo_player.highlights[insert_at],
+			(size_t)(demo_player.highlight_count - insert_at) * sizeof(demo_player.highlights[0]));
+	}
+	demo_player.highlights[insert_at].tick = tick;
+	demo_player.highlights[insert_at].kind = kind;
+	snprintf(demo_player.highlights[insert_at].label, sizeof(demo_player.highlights[insert_at].label),
+		"%s", label ? label : "");
+	demo_player.highlight_count++;
+}
+
+static void demo_playback_stat_tracker_reset(
+	void)
+{
+	long slot;
+
+	demo_player.stat_tracker_valid = FALSE;
+	for (slot = 0; slot < HALO_PORT_MAXIMUM_NETWORK_PLAYERS; slot++)
+	{
+		demo_player.stat_prev_player_ids[slot] = NONE;
+		demo_player.stat_prev_kills[slot] = 0;
+		demo_player.stat_prev_deaths[slot] = 0;
+		demo_player.stat_prev_objectives[slot] = 0;
+		demo_player.stat_last_kill_tick[slot] = NONE;
+		demo_player.stat_multikill_streak[slot] = 0;
+	}
+}
+
+static void demo_playback_track_highlights(
+	void)
+{
+	struct data_iterator iterator;
+	struct player_datum *player;
+	boolean seen[HALO_PORT_MAXIMUM_NETWORK_PLAYERS];
+	long game_type;
+	long slot;
+
+	if (!player_data)
+		return;
+	game_type = demo_player.variant_read ? demo_player.variant.game_engine_index : game_engine_none;
+	memset(seen, 0, sizeof(seen));
+
+	if (!demo_player.stat_tracker_valid)
+	{
+		demo_playback_stat_tracker_reset();
+		data_iterator_new(&iterator, player_data);
+		while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
+		{
+			long kills;
+			short objectives = 0;
+
+			slot = DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.datum_index);
+			if (slot < 0 || slot >= HALO_PORT_MAXIMUM_NETWORK_PLAYERS)
+				continue;
+			kills = (long)player->statistics.kills[0] + (long)player->statistics.kills[1] +
+				(long)player->statistics.kills[2] + (long)player->statistics.kills[3];
+			if (game_type == game_engine_ctf)
+				objectives = player->statistics.multiplayer_statistics.ctf_statistics.flag_scores;
+			else if (game_type == game_engine_race)
+				objectives = player->statistics.multiplayer_statistics.race_statistics.laps;
+			demo_player.stat_prev_player_ids[slot] = iterator.datum_index;
+			demo_player.stat_prev_kills[slot] = kills;
+			demo_player.stat_prev_deaths[slot] = player->statistics.deaths;
+			demo_player.stat_prev_objectives[slot] = objectives;
+		}
+		demo_player.stat_tracker_valid = TRUE;
+		return;
+	}
+
+	data_iterator_new(&iterator, player_data);
+	while ((player = (struct player_datum *)data_iterator_next(&iterator)) != NULL)
+	{
+		long kills;
+		short deaths;
+		short objectives = 0;
+
+		slot = DATUM_INDEX_TO_ABSOLUTE_INDEX(iterator.datum_index);
+		if (slot < 0 || slot >= HALO_PORT_MAXIMUM_NETWORK_PLAYERS)
+			continue;
+		seen[slot] = TRUE;
+		kills = (long)player->statistics.kills[0] + (long)player->statistics.kills[1] +
+			(long)player->statistics.kills[2] + (long)player->statistics.kills[3];
+		deaths = player->statistics.deaths;
+		if (game_type == game_engine_ctf)
+			objectives = player->statistics.multiplayer_statistics.ctf_statistics.flag_scores;
+		else if (game_type == game_engine_race)
+			objectives = player->statistics.multiplayer_statistics.race_statistics.laps;
+
+		if (demo_player.stat_prev_player_ids[slot] == iterator.datum_index)
+		{
+			if (kills > demo_player.stat_prev_kills[slot])
+			{
+				long delta_kills = kills - demo_player.stat_prev_kills[slot];
+
+				if (demo_player.stat_last_kill_tick[slot] != NONE &&
+					demo_player.ticks >= demo_player.stat_last_kill_tick[slot] &&
+					demo_player.ticks - demo_player.stat_last_kill_tick[slot] <= 4 * TICKS_PER_SECOND)
+				{
+					demo_player.stat_multikill_streak[slot] += delta_kills;
+				}
+				else
+				{
+					demo_player.stat_multikill_streak[slot] = delta_kills;
+				}
+				demo_player.stat_last_kill_tick[slot] = demo_player.ticks;
+				if (demo_player.stat_multikill_streak[slot] >= 2)
+				{
+					demo_playback_add_highlight(demo_player.ticks, _demo_highlight_multikill,
+						demo_player.stat_multikill_streak[slot] == 2 ? "Double Kill" : "Multikill");
+				}
+				else
+				{
+					demo_playback_add_highlight(demo_player.ticks, _demo_highlight_kill, "Kill");
+				}
+			}
+			if (player->local_player_index == 0 && deaths > demo_player.stat_prev_deaths[slot])
+				demo_playback_add_highlight(demo_player.ticks, _demo_highlight_death, "Death");
+			if (objectives > demo_player.stat_prev_objectives[slot])
+			{
+				demo_playback_add_highlight(demo_player.ticks, _demo_highlight_objective,
+					game_type == game_engine_ctf ? "Flag Capture" : "Lap Completed");
+			}
+		}
+		else
+		{
+			demo_player.stat_last_kill_tick[slot] = NONE;
+			demo_player.stat_multikill_streak[slot] = 0;
+		}
+		demo_player.stat_prev_player_ids[slot] = iterator.datum_index;
+		demo_player.stat_prev_kills[slot] = kills;
+		demo_player.stat_prev_deaths[slot] = deaths;
+		demo_player.stat_prev_objectives[slot] = objectives;
+	}
+	for (slot = 0; slot < HALO_PORT_MAXIMUM_NETWORK_PLAYERS; slot++)
+	{
+		if (!seen[slot])
+		{
+			demo_player.stat_prev_player_ids[slot] = NONE;
+			demo_player.stat_last_kill_tick[slot] = NONE;
+			demo_player.stat_multikill_streak[slot] = 0;
+		}
+	}
+}
+
+static void demo_playback_apply_seek_speed(
+	void)
+{
+	long current_tick;
+	long remaining;
+	real seek_speed;
+
+	if (!demo_player.seek_exact_active || !game_time_initialized())
+		return;
+	current_tick = (demo_player.seek_block != NONE) ?
+		(long)demo_player.blocks[demo_player.seek_block].position : demo_player.ticks;
+	remaining = demo_player.seek_target_tick - current_tick;
+	/* game_time_update caps local ticks/frame at 7; ramp down near the target so
+	multi-tick frames never overshoot seek_target_tick even without a main.c loop. */
+	if (remaining > 8)
+		seek_speed = 30.0f;
+	else if (remaining > 4)
+		seek_speed = 2.0f;
+	else
+		seek_speed = 1.0f;
+	game_time_set_speed(seek_speed);
+}
+
+static void demo_playback_seek_finish(
+	boolean hit_end)
+{
+	boolean pause_after;
+
+	demo_player.seek_exact_active = FALSE;
+	pause_after = hit_end ? TRUE : demo_player.seek_restore_paused;
+	if (game_time_initialized())
+	{
+		game_time_set_speed(demo_player.speed);
+		game_time_set_paused(pause_after);
+	}
+	sound_pause(pause_after);
+}
+
 /* the records before a tick's own (its T, then what came from outside it) */
 static void demo_playback_tick_begin(
 	long tick)
@@ -3400,6 +3637,7 @@ static void demo_playback_tick_begin(
 		and its hash says whether it parts again) */
 		demo_player.diverged = FALSE;
 		demo_player.records_left_logged = FALSE;
+		demo_playback_stat_tracker_reset();
 	}
 	else if (demo_player.at_end)
 	{
@@ -3420,8 +3658,13 @@ static void demo_playback_tick_begin(
 			{
 				demo_player.at_end = TRUE;
 				demo_player.step_ticks = 0;
-				game_time_set_paused(TRUE);
-				sound_pause(TRUE);
+				if (demo_player.seek_exact_active)
+					demo_playback_seek_finish(TRUE);
+				else
+				{
+					game_time_set_paused(TRUE);
+					sound_pause(TRUE);
+				}
 				return;
 			}
 			demo_playback_stop(type == 'E' ? "its end" : "the file ends there", FALSE);
@@ -3451,6 +3694,7 @@ static void demo_playback_tick_begin(
 				demo_playback_stop("a damaged snapshot", TRUE);
 				return;
 			}
+			demo_playback_stat_tracker_reset();
 		}
 		else if (type == 'P')
 		{
@@ -3524,7 +3768,7 @@ boolean demo_playback_tick_actions(
 	unsigned long position = 0;
 	char type;
 
-	if (!demo_player.playing || !demo_player.started)
+	if (!demo_player.playing || !demo_player.started || demo_player.at_end)
 		return FALSE;
 	/* (a later sub-step's presses are its own: none are the tick's) */
 	demo_player.pressed_count = 0;
@@ -3639,7 +3883,13 @@ static void demo_playback_bound_missing(
 		{
 			demo_player.at_end = TRUE;
 			demo_player.step_ticks = 0;
-			game_time_set_paused(TRUE);
+			if (demo_player.seek_exact_active)
+				demo_playback_seek_finish(TRUE);
+			else
+			{
+				game_time_set_paused(TRUE);
+				sound_pause(TRUE);
+			}
 			return;
 		}
 		demo_playback_stop(type == 'E' ? "its end" : "the file ends there", FALSE);
@@ -3660,6 +3910,8 @@ static void demo_playback_substep_end(
 	unsigned long const entry_size = 1 + 4 + sizeof(controls);
 	char type;
 
+	if (demo_player.at_end)
+		return;
 	demo_playback_records_left("a sub-step's start");
 	type = demo_playback_record(&bytes, &length, FALSE);
 	if (type != 'U' || length < 6 || demo_read_u32(bytes) != (unsigned long)demo_player.last_tick ||
@@ -3811,6 +4063,8 @@ static void demo_playback_resume(
 {
 	/* (what the sub-step before left, ahead of what the frames put in
 	since) */
+	if (demo_player.at_end)
+		return;
 	demo_playback_records_left("a sub-step's start");
 	demo_playback_open_records(substep_index);
 }
@@ -3837,7 +4091,10 @@ static void demo_playback_tick_end(
 	unsigned long hash;
 	long index;
 
+	if (demo_player.at_end)
+		return;
 	demo_player.ticks++;
+	demo_playback_track_highlights();
 	/* (as the tick left it, for its next's start) */
 	if (!demo_recorder.shadow)
 		demo_recorder.shadow = demo_files_alloc((unsigned long)demo_allocations.size);
@@ -4006,16 +4263,26 @@ static boolean demo_playback_open(
 
 				while (cursor + 5 <= demo_player.block_size)
 				{
+					char rtype = (char)demo_player.block[cursor];
 					unsigned long size = demo_read_u32(demo_player.block + cursor + 1);
 
 					if (size > demo_player.block_size - cursor - 5)
 						break;
-					if (demo_player.block[cursor] == 'T')
+					if (rtype == 'T')
 						position++;
-					else if (demo_player.block[cursor] == 'B' && size >= 4 &&
-						demo_player.bookmark_count < DEMO_MAXIMUM_BOOKMARKS)
+					else if (rtype == 'B' && size >= 4)
 					{
-						demo_player.bookmarks[demo_player.bookmark_count++] = (long)position;
+						if (demo_player.bookmark_count < DEMO_MAXIMUM_BOOKMARKS)
+							demo_player.bookmarks[demo_player.bookmark_count++] = (long)position;
+						demo_playback_add_highlight((long)position, _demo_highlight_bookmark, "Bookmark");
+					}
+					else if (rtype == 'K' && position > 30)
+					{
+						demo_playback_add_highlight((long)position, _demo_highlight_revert, "Revert / Reload");
+					}
+					else if (rtype == 'Y' && size >= 8)
+					{
+						demo_playback_add_highlight((long)position, _demo_highlight_kill, "Kill");
 					}
 					cursor += 5 + size;
 				}
@@ -4024,6 +4291,10 @@ static boolean demo_playback_open(
 			the tick it begins is the one before the count) */
 			if (entry->kind != _demo_block_records && entry->position)
 				entry->position--;
+			/* Whole-state snapshot block ('K') after tick 30 (revert / saved game load,
+			not a periodic '_demo_block_seek_snapshot' 'k' block). */
+			if (entry->kind == _demo_block_snapshot && entry->position > 30)
+				demo_playback_add_highlight((long)entry->position, _demo_highlight_revert, "Revert / Reload");
 		}
 		demo_player.length_ticks = position;
 		demo_player.block_size = 0;
@@ -4078,6 +4349,10 @@ static boolean demo_playback_begin(
 	demo_player.speed = 1.f;
 	demo_player.at_end = FALSE;
 	demo_player.step_ticks = 0;
+	demo_player.seek_exact_active = FALSE;
+	demo_player.seek_target_tick = 0;
+	demo_player.seek_restore_paused = FALSE;
+	demo_playback_stat_tracker_reset();
 	demo_recorder.shadow_valid = FALSE;
 	/* (as map_name loads one, at the demo's difficulty, nothing of the
 	player's saved game read or written) */
@@ -4132,14 +4407,117 @@ static void demo_playback_seek_snapshot(
 	}
 	if (found == NONE)
 		return;
+	demo_player.seek_exact_active = FALSE;
 	demo_player.seek_block = found;
 	demo_player.at_end = FALSE;
+	demo_playback_stat_tracker_reset();
 	if (game_time_get_paused())
 	{
 		demo_player.step_ticks = 1;
 		game_time_set_paused(FALSE);
 		game_time_set_speed(1.f);
 	}
+}
+
+void demo_playback_seek_exact(
+	long target_tick)
+{
+	long found = NONE;
+	long index;
+	boolean already_paused;
+	boolean keep_position;
+
+	if (!demo_player.playing || !demo_player.started || !demo_player.blocks || demo_player.block_count <= 0)
+		return;
+	if (target_tick < 0)
+		target_tick = 0;
+	if (target_tick > (long)demo_player.length_ticks)
+		target_tick = (long)demo_player.length_ticks;
+
+	for (index = 0; index < demo_player.block_count; index++)
+	{
+		struct demo_block_entry const *entry = &demo_player.blocks[index];
+
+		if (entry->kind == _demo_block_records)
+			continue;
+		if ((long)entry->position <= target_tick)
+			found = index;
+	}
+	if (found == NONE)
+		return;
+
+	already_paused = demo_player.seek_exact_active ? demo_player.seek_restore_paused :
+		(game_time_initialized() ? game_time_get_paused() : FALSE);
+
+	/* If the playhead is already between the chosen snapshot and target_tick,
+	fast-forward from here instead of reloading the earlier snapshot. */
+	keep_position = (demo_player.seek_block == NONE && !demo_player.at_end && !demo_player.diverged &&
+		demo_player.ticks >= (long)demo_player.blocks[found].position &&
+		demo_player.ticks <= target_tick);
+
+	if (keep_position && demo_player.ticks == target_tick)
+	{
+		demo_player.seek_exact_active = FALSE;
+		demo_player.seek_target_tick = target_tick;
+		demo_player.step_ticks = 0;
+		if (game_time_initialized())
+		{
+			game_time_set_speed(demo_player.speed);
+			game_time_set_paused(already_paused);
+		}
+		sound_pause(already_paused);
+		return;
+	}
+
+	demo_player.seek_restore_paused = already_paused;
+	demo_player.seek_target_tick = target_tick;
+	demo_player.seek_exact_active = TRUE;
+	demo_player.step_ticks = 0;
+	demo_player.at_end = FALSE;
+	if (!keep_position)
+	{
+		demo_player.seek_block = found;
+		demo_playback_stat_tracker_reset();
+	}
+
+	if (game_time_initialized())
+	{
+		game_time_set_paused(FALSE);
+		sound_pause(TRUE);
+		demo_playback_apply_seek_speed();
+	}
+}
+
+boolean demo_playback_seeking(
+	void)
+{
+	return demo_player.playing && demo_player.started && demo_player.seek_exact_active;
+}
+
+int demo_playback_fast_forward_ticks(
+	void)
+{
+	long current_tick;
+	long remaining;
+
+	if (!demo_player.playing || !demo_player.started || !demo_player.seek_exact_active)
+		return 0;
+	if (demo_player.seek_block != NONE)
+	{
+		current_tick = (long)demo_player.blocks[demo_player.seek_block].position;
+		remaining = demo_player.seek_target_tick - current_tick;
+		if (remaining < 1)
+			remaining = 1;
+	}
+	else
+	{
+		remaining = demo_player.seek_target_tick - demo_player.ticks;
+		if (remaining <= 0)
+			return 0;
+	}
+	if (remaining > 45)
+		remaining = 45;
+	return (int)remaining;
 }
 
 /* a seek of seconds from where the playback is: to the snapshot nearest
@@ -4348,7 +4726,7 @@ void demo_playback_restart(
 {
 	if (!demo_player.playing || !demo_player.started)
 		return;
-	demo_playback_seek_snapshot(0, 0);
+	demo_playback_seek_exact(0);
 }
 
 void demo_playback_cancel(
@@ -4381,7 +4759,8 @@ boolean demo_playback_get_status(
 	status->connection = demo_player.connection;
 	status->speed = demo_player.speed;
 	status->started = demo_player.started;
-	status->paused = game_time_initialized() ? game_time_get_paused() : FALSE;
+	status->paused = demo_player.seek_exact_active ? demo_player.seek_restore_paused :
+		(game_time_initialized() ? game_time_get_paused() : FALSE);
 	status->at_end = demo_player.at_end;
 	status->diverged = demo_player.diverged;
 	status->bookmark_count = demo_player.bookmark_count;
@@ -4390,12 +4769,41 @@ boolean demo_playback_get_status(
 	return TRUE;
 }
 
+long demo_playback_get_highlights(
+	struct demo_highlight *out,
+	long maximum)
+{
+	long count;
+
+	if (!demo_player.playing)
+		return 0;
+	count = demo_player.highlight_count;
+	if (!out)
+		return count;
+	if (maximum <= 0)
+		return 0;
+	if (count > maximum)
+		count = maximum;
+	if (count > 0)
+		memcpy(out, demo_player.highlights, (size_t)count * sizeof(out[0]));
+	return count;
+}
+
 void demo_playback_seek_delta(
 	long seconds)
 {
-	if (!demo_player.playing || !demo_player.started)
+	long base_tick;
+	long target;
+
+	if (!demo_player.playing || !demo_player.started || seconds == 0)
 		return;
-	demo_playback_seek(seconds);
+	base_tick = demo_player.seek_exact_active ? demo_player.seek_target_tick : demo_player.ticks;
+	target = base_tick + seconds * TICKS_PER_SECOND;
+	if (target < 0)
+		target = 0;
+	if (target > (long)demo_player.length_ticks)
+		target = (long)demo_player.length_ticks;
+	demo_playback_seek_exact(target);
 }
 
 void demo_playback_seek_to_tick(
@@ -4403,7 +4811,7 @@ void demo_playback_seek_to_tick(
 {
 	if (!demo_player.playing || !demo_player.started)
 		return;
-	demo_playback_seek_snapshot(target_tick, 0);
+	demo_playback_seek_exact(target_tick);
 }
 
 void demo_playback_set_speed(
@@ -4416,7 +4824,7 @@ void demo_playback_set_speed(
 	if (speed > 8.0f)
 		speed = 8.0f;
 	demo_player.speed = speed;
-	if (game_time_initialized() && demo_player.step_ticks <= 0)
+	if (game_time_initialized() && demo_player.step_ticks <= 0 && !demo_player.seek_exact_active)
 		game_time_set_speed(demo_player.speed);
 }
 
@@ -4426,6 +4834,11 @@ void demo_playback_set_paused(
 	if (!demo_player.playing || !demo_player.started || !game_time_initialized())
 		return;
 	demo_player.step_ticks = 0;
+	if (demo_player.seek_exact_active)
+	{
+		demo_player.seek_restore_paused = paused;
+		return;
+	}
 	if (!paused && demo_player.at_end)
 	{
 		/* Pressing Play at the end of the film restarts from the beginning. */
@@ -4440,8 +4853,11 @@ void demo_playback_set_paused(
 void demo_playback_step_tick(
 	void)
 {
-	if (!demo_player.playing || !demo_player.started || !game_time_initialized() || demo_player.at_end)
+	if (!demo_player.playing || !demo_player.started || !game_time_initialized() ||
+		demo_player.at_end || demo_player.seek_exact_active)
+	{
 		return;
+	}
 	demo_player.step_ticks = 1;
 	game_time_set_paused(FALSE);
 	game_time_set_speed(1.f);
@@ -4451,7 +4867,16 @@ static void demo_playback_controls(
 	void)
 {
 	/* Playback controls and HUD are handled by Theater mode (port/linux/game/theater.c). */
-	if (demo_player.started && demo_player.step_ticks <= 0 && !game_time_get_paused())
+	if (!demo_player.started || !game_time_initialized())
+		return;
+	if (demo_player.seek_exact_active)
+	{
+		game_time_set_paused(FALSE);
+		sound_pause(TRUE);
+		demo_playback_apply_seek_speed();
+		return;
+	}
+	if (demo_player.step_ticks <= 0 && !game_time_get_paused())
 		game_time_set_speed(demo_player.speed);
 }
 
@@ -4549,7 +4974,16 @@ void demo_tick_end(
 	if (demo_player.playing && demo_player.started)
 	{
 		demo_playback_tick_end(tick);
-		if (demo_player.step_ticks > 0)
+		if (demo_player.playing && demo_player.seek_exact_active)
+		{
+			if (demo_player.at_end)
+				demo_playback_seek_finish(TRUE);
+			else if (demo_player.seek_block == NONE && demo_player.ticks >= demo_player.seek_target_tick)
+				demo_playback_seek_finish(FALSE);
+			else
+				demo_playback_apply_seek_speed();
+		}
+		else if (demo_player.playing && demo_player.step_ticks > 0)
 		{
 			demo_player.step_ticks--;
 			if (demo_player.step_ticks <= 0 && game_time_initialized())

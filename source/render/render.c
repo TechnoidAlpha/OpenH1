@@ -104,6 +104,7 @@ symbols in this file:
 #include "lt_lights.h" /* port: port/linux/game/lt_lights.c, the ray-traced lighting on */
 #include "photo_mode.h" /* port: photo mode */
 #include "theater.h" /* port: theater */
+#include "theater_cinema.h" /* port: theater cinematography & offline export */
 #include "profile_sections.h" /* port: port/linux/include/profile_sections.h */
 
 #ifdef HALO_VR
@@ -1396,8 +1397,11 @@ void render_frame(
 	/* port: the ray-traced lighting decided once for the frame's drawing
 	(port/linux/game/lt_lights.c) */
 	lt_lights_pass_frame(TRUE);
-	/* port: photo mode (emits xgpu_backend_photo_mode once per frame) */
-	photo_mode_emit_stream();
+	/* port: photo mode / theater offline unbiased export (emits xgpu_backend_photo_mode once per frame) */
+	if (photo_mode_active())
+		photo_mode_emit_stream();
+	else
+		theater_cinema_emit_stream();
 	rasterizer_windows_begin();
 	/* port: debug.render_marks: the frame's map and tick
 	(port/linux/game/render_marks.c) */

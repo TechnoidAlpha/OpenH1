@@ -39,6 +39,8 @@ int theater_suppress_game_hud(void);
 int theater_wants_neutral_perspective(void);
 int theater_wants_paused(void);
 int theater_camera_override_active(void);
+int theater_cursor_active(void);
+int theater_exporting(void);
 
 void theater_toggle_hud(void);
 void theater_update(boolean main_menu_loaded);

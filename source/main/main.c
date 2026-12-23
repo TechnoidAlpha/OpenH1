@@ -4872,9 +4872,20 @@ void main_loop(
 						short substep_before = sim_substep_next();
 						unsigned long long step_time;
 
-						profile_scope(main_game_time_update_section,
-							game_time_update(lt2_bake_hold_seconds((real)main_globals.halt_time_scale*
-								main_globals.seconds_elapsed));) /* port: (lt2_bake_hold.c) */
+						if (demo_playback_seeking())
+						{
+							int ff_ticks = demo_playback_fast_forward_ticks();
+
+							game_time_set_speed(1.0f);
+							while (ff_ticks-- > 0 && demo_playback_seeking())
+								game_time_update(1.001f / TICKS_PER_SECOND);
+						}
+						else
+						{
+							profile_scope(main_game_time_update_section,
+								game_time_update(lt2_bake_hold_seconds((real)main_globals.halt_time_scale*
+									main_globals.seconds_elapsed));) /* port: (lt2_bake_hold.c) */
+						}
 						step_time = SDL_GetTicksNS() - step_began;
 
 						/* port: (a frame that ran a step, drawn or not: the step's
