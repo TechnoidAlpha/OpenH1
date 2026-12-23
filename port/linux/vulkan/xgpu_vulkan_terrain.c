@@ -7438,20 +7438,20 @@ static int terrain_emit_stone_cell(const struct terrain_grid_state *gs,
 }
 
 /* Compile-time verification of the strict pop-free invariant (R_SCATTER - ANCHOR_HYST > R_ZERO) */
-_Static_assert((int)(XGPU_TERRAIN_CLUTTER_R_OUTER_SCATTER * 100.0f) - (int)(XGPU_TERRAIN_CLUTTER_ANCHOR_HYST * 100.0f) >
-	(int)(XGPU_TERRAIN_CLUTTER_R_OUTER_ZERO * 100.0f), "Tier 0 coarse grass pop-free invariant");
-_Static_assert((int)(XGPU_TERRAIN_CLUTTER_R_INNER_SCATTER * 100.0f) - (int)(XGPU_TERRAIN_CLUTTER_ANCHOR_HYST * 100.0f) >
-	(int)(XGPU_TERRAIN_CLUTTER_R_INNER_ZERO * 100.0f), "Tier 1 fine grass pop-free invariant");
-_Static_assert((int)(XGPU_TERRAIN_CLUTTER_R_STONE_SCATTER * 100.0f) - (int)(XGPU_TERRAIN_CLUTTER_ANCHOR_HYST * 100.0f) >
-	(int)(XGPU_TERRAIN_CLUTTER_R_STONE_ZERO * 100.0f), "Tier 2 fine stone pop-free invariant");
-_Static_assert((int)(XGPU_TERRAIN_CLUTTER_R_SCREE_SCATTER * 100.0f) - (int)(XGPU_TERRAIN_CLUTTER_ANCHOR_HYST * 100.0f) >
-	(int)(XGPU_TERRAIN_CLUTTER_R_SCREE_ZERO * 100.0f), "Tier 3 coarse scree pop-free invariant");
-_Static_assert((int)(XGPU_TERRAIN_CLUTTER_R_HERO_STONE_SCATTER * 100.0f) - (int)(XGPU_TERRAIN_CLUTTER_ANCHOR_HYST * 100.0f) >
+_Static_assert(XGPU_TERRAIN_CLUTTER_R_OUTER_SCATTER_CWU - XGPU_TERRAIN_CLUTTER_ANCHOR_HYST_CWU >
+	XGPU_TERRAIN_CLUTTER_R_OUTER_ZERO_CWU, "Tier 0 coarse grass pop-free invariant");
+_Static_assert(XGPU_TERRAIN_CLUTTER_R_INNER_SCATTER_CWU - XGPU_TERRAIN_CLUTTER_ANCHOR_HYST_CWU >
+	XGPU_TERRAIN_CLUTTER_R_INNER_ZERO_CWU, "Tier 1 fine grass pop-free invariant");
+_Static_assert(XGPU_TERRAIN_CLUTTER_R_STONE_SCATTER_CWU - XGPU_TERRAIN_CLUTTER_ANCHOR_HYST_CWU >
+	XGPU_TERRAIN_CLUTTER_R_STONE_ZERO_CWU, "Tier 2 fine stone pop-free invariant");
+_Static_assert(XGPU_TERRAIN_CLUTTER_R_SCREE_SCATTER_CWU - XGPU_TERRAIN_CLUTTER_ANCHOR_HYST_CWU >
+	XGPU_TERRAIN_CLUTTER_R_SCREE_ZERO_CWU, "Tier 3 coarse scree pop-free invariant");
+_Static_assert(XGPU_TERRAIN_CLUTTER_R_HERO_STONE_SCATTER_CWU - XGPU_TERRAIN_CLUTTER_ANCHOR_HYST_CWU >
 	1520, "Tier 1 hero stone pop-free invariant");
-_Static_assert((int)(XGPU_TERRAIN_CLUTTER_R_LOD1_IN_ZERO * 100.0f) - (int)(XGPU_TERRAIN_CLUTTER_ANCHOR_HYST * 100.0f) >
-	(int)(XGPU_TERRAIN_CLUTTER_R_LOD1_IN_SCATTER * 100.0f), "LOD1 mid-carpet inner pop-free invariant");
-_Static_assert((int)(XGPU_TERRAIN_CLUTTER_R_MACRO_IN_ZERO * 100.0f) - (int)(XGPU_TERRAIN_CLUTTER_ANCHOR_HYST * 100.0f) >
-	(int)(XGPU_TERRAIN_CLUTTER_R_MACRO_IN_SCATTER * 100.0f), "LOD2 macro-tuft inner pop-free invariant");
+_Static_assert(XGPU_TERRAIN_CLUTTER_R_LOD1_IN_ZERO_CWU - XGPU_TERRAIN_CLUTTER_ANCHOR_HYST_CWU >
+	XGPU_TERRAIN_CLUTTER_R_LOD1_IN_SCATTER_CWU, "LOD1 mid-carpet inner pop-free invariant");
+_Static_assert(XGPU_TERRAIN_CLUTTER_R_MACRO_IN_ZERO_CWU - XGPU_TERRAIN_CLUTTER_ANCHOR_HYST_CWU >
+	XGPU_TERRAIN_CLUTTER_R_MACRO_IN_SCATTER_CWU, "LOD2 macro-tuft inner pop-free invariant");
 
 /* Zero-popping unified world-locked hierarchical radial scatterer (< 0.15 ms every ~4.9m):
  *   Pure radial disks (NO cam_fwd wedge distortion -> turning camera NEVER pops side grass!).
