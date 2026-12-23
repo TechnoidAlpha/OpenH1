@@ -1611,7 +1611,14 @@ static int device_make(const struct xgpu_vulkan_options *options)
 #endif
 #if defined(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) && defined(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME)
 	const char *gpl_env = getenv("HALO_VULKAN_GPL");
-	int gpl_wanted = (!gpl_env || !*gpl_env || strcmp(gpl_env, "0") != 0) &&
+	VkDriverId gpl_driver = driver_id();
+	/* AMD's proprietary Windows driver (amdvlk64.dll) and open-source AMDVLK share a
+	   driver NULL-dereference crash in vkCreateGraphicsPipelines when building
+	   FRAGMENT_SHADER_BIT_EXT GPL libraries during shader preparation (build-2566).
+	   Default GPL off on AMDVLK while keeping it active on Mesa RADV and NVIDIA. */
+	int gpl_amdvlk = (gpl_driver == VK_DRIVER_ID_AMD_PROPRIETARY ||
+		gpl_driver == VK_DRIVER_ID_AMD_OPEN_SOURCE);
+	int gpl_wanted = (gpl_env && *gpl_env ? strcmp(gpl_env, "0") != 0 : !gpl_amdvlk) &&
 		device_has_extension(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME) &&
 		device_has_extension(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
 	VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT available_gpl, gpl_features;
@@ -2469,6 +2476,10 @@ static int device_make(const struct xgpu_vulkan_options *options)
 	pq_load();
 	if (vk.has_gpl)
 		host_logf(HOST_LOG_INFO, "vulkan: graphics pipeline library (VK_EXT_graphics_pipeline_library) active (fast-linking)");
+#if defined(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) && defined(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME)
+	else if (gpl_amdvlk && (!gpl_env || !*gpl_env))
+		host_logf(HOST_LOG_INFO, "vulkan: graphics pipeline library (VK_EXT_graphics_pipeline_library) disabled on AMDVLK (HALO_VULKAN_GPL=1 to override)");
+#endif
 	if (vk.conditional_rendering)
 		host_logf(HOST_LOG_INFO, "vulkan: hardware occlusion predication (VK_EXT_conditional_rendering) active");
 	vk.push_textures = push_descriptors && vkCmdPushDescriptorSetKHR != NULL;
