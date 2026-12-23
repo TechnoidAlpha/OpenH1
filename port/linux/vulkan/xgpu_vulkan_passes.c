@@ -1623,7 +1623,7 @@ static VkDescriptorPool descriptor_pool_get(void)
 
 	if (slot->descriptor_pool_used >= slot->descriptor_pool_count)
 	{
-		VkDescriptorPoolSize sizes[5];
+		VkDescriptorPoolSize sizes[6];
 		VkDescriptorPoolCreateInfo info;
 		VkDescriptorPool *grown = realloc(slot->descriptor_pools, (slot->descriptor_pool_count + 1) * sizeof(*grown));
 
@@ -1635,21 +1635,33 @@ static VkDescriptorPool descriptor_pool_get(void)
 		the occlusion found once a pixel and the dynamic lights' shadows) */
 		sizes[0].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 		sizes[0].descriptorCount = SETS_A_POOL * XGPU_VULKAN_TEXTURES;
-		/* (display.hdr's input sets, where draws can read their colour
-		attachment) */
-		sizes[2].type = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
-		sizes[2].descriptorCount = SETS_A_POOL;
-		/* (and, interlocked, as a storage image) */
-		sizes[3].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-		sizes[3].descriptorCount = SETS_A_POOL;
 		/* (display.ambient_occlusion "world"'s block, in the occlusion's
 		sets) */
 		sizes[1].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
 		sizes[1].descriptorCount = SETS_A_POOL;
+		/* (XGPU_VULKAN_BINDING_PT_CUBES in vk.occlusion_layout, and
+		vk.host_pass_ext_layout's binding 1) */
+		sizes[2].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+		sizes[2].descriptorCount = SETS_A_POOL;
 		memset(&info, 0, sizeof(info));
 		info.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
 		info.maxSets = SETS_A_POOL;
-		info.poolSizeCount = vk.capabilities.color_read ? (vk.capabilities.pixel_interlock ? 4 : 3) : 2;
+		info.poolSizeCount = 3;
+		/* (display.hdr's input sets, where draws can read their colour
+		attachment) */
+		if (vk.capabilities.color_read)
+		{
+			sizes[info.poolSizeCount].type = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+			sizes[info.poolSizeCount].descriptorCount = SETS_A_POOL;
+			info.poolSizeCount++;
+			/* (and, interlocked, as a storage image) */
+			if (vk.capabilities.pixel_interlock)
+			{
+				sizes[info.poolSizeCount].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+				sizes[info.poolSizeCount].descriptorCount = SETS_A_POOL;
+				info.poolSizeCount++;
+			}
+		}
 		/* (display.ambient_occlusion "ray_traced"'s scene and its twin, in
 		the occlusion's sets, where the device has ray queries) */
 		if (vk.capabilities.ray_queries)
