@@ -53,6 +53,7 @@ enum reader_element
 	_element_item,
 	_element_hint,
 	_element_space,
+	_element_note,
 	_element_buttons,
 	_element_button,
 	_element_cards,
@@ -1161,6 +1162,25 @@ static void XMLCALL element_start(void *data, XML_Char const *name, XML_Char con
 		if (element == _element_title_art && kind_count(screen, MENU_SCREEN_TITLE_ART))
 			reader_problem(reader, "a screen has one <title-art>", NULL);
 		block = block_add(reader, element == _element_space ? MENU_SCREEN_SPACE : MENU_SCREEN_TITLE_ART, -1);
+	}
+	else if (parent_element == _element_screen && !strcmp(name, "note"))
+	{
+		static char const *const names[] = { "text", "when", NULL };
+
+		element = _element_note;
+		attributes_read(reader, name, attributes, names, values);
+		block = block_add(reader, MENU_SCREEN_NOTE, -1);
+		if (block >= 0 && !reader->failed)
+		{
+			struct menu_screen_block *note = &screen->blocks[block];
+
+			note->label = values[0];
+			note->when = values[1];
+			if (!note->label || !note->label[0])
+				reader_problem(reader, "<note> has no text", NULL);
+			text_attribute_check(reader, note->label);
+			shown_check(reader, NULL, note->when);
+		}
 	}
 	else if ((parent_element == _element_screen || parent_element == _element_box ||
 		parent_element == _element_dialog) && !strcmp(name, "list"))

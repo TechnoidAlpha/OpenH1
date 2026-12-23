@@ -13,4 +13,6 @@ with display.menu_galaxy on (the map's bitmaps while it is off). -->
 		<item id="settings" label="SETTINGS" picture="main_menu/menu_settings" do="open settings"/>
 		<item id="quit" label="QUIT" picture="main_menu/menu_quit" do="quit"/>
 	</list>
+	<space/>
+	<note text="Path Tracing is in beta"/>
 </screen>

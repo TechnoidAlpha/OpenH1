@@ -1831,6 +1831,11 @@ static boolean screen_build(struct screen_open *open, struct menu_screen const *
 		case MENU_SCREEN_SPACE:
 			spaces++;
 			break;
+		case MENU_SCREEN_NOTE:
+			shown[index] = menu_screen_when(block->when);
+			if (shown[index])
+				heights[index] = 28;
+			break;
 		case MENU_SCREEN_BUTTONS:
 			heights[index] = BUTTONS_ROOM;
 			break;
@@ -1892,6 +1897,19 @@ static boolean screen_build(struct screen_open *open, struct menu_screen const *
 			screen's foot) */
 			spaces_left--;
 			height = spaces ? (short)(spaces_left ? extra / spaces : extra - (spaces - 1) * (extra / spaces)) : 0;
+			break;
+		case MENU_SCREEN_NOTE:
+			if (shown[index] && block->label)
+			{
+				struct widget_instance *note = screen_widget_add(widget, screens.hint_tag,
+					(short)((SCREEN_WIDTH - CARD_LARGE_HINT_WIDTH) / 2), (short)(top + 4));
+
+				if (note)
+				{
+					menu_screen_text(block->label, screen_value, &values, text, sizeof(text));
+					screen_text_set(note, text);
+				}
+			}
 			break;
 		case MENU_SCREEN_HEADER:
 		{

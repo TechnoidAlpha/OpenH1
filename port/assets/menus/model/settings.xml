@@ -81,9 +81,9 @@
 			<stop shown="100% MONITOR" value="100"/>
 		</row>
 		<section key="section_11" title="GRAPHICS"/>
-		<row key="ray_traced_lighting" kind="choice" setting="display.ray_traced_lighting" label="GRAPHICS" crumb="VIDEO › GRAPHICS" search="pathtracing raytracing preset" search_choices="path tracing" when="desktop+ray_queries android+ray_queries">
-			<help>Path Tracing: full real-time path-traced lighting, shadows, and reflections with DLSS/FSR. Classic: original 2001 Xbox look and lighting.</help>
-			<choice shown="PATH TRACING" value="true"/>
+		<row key="ray_traced_lighting" kind="choice" setting="display.ray_traced_lighting" label="GRAPHICS" crumb="VIDEO › GRAPHICS" search="pathtracing raytracing preset" search_choices="path tracing beta" when="desktop+ray_queries android+ray_queries">
+			<help>Path Tracing (Beta): full real-time path-traced lighting, shadows, and reflections with DLSS/FSR (currently in beta). Classic: original 2001 Xbox look and lighting.</help>
+			<choice shown="PATH TRACING (BETA)" value="true"/>
 			<choice shown="CLASSIC" value="false"/>
 		</row>
 		<row key="high_res_text" kind="choice" setting="display.high_res_text" label="HIGH-RES TEXT" crumb="VIDEO › GRAPHICS">

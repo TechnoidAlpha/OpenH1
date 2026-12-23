@@ -289,15 +289,15 @@
 		<child widget="main_menu/settings_select/player_setup/player_profile_edit/video_settings/ray_traced_lighting_label"/>
 		<child widget="main_menu/settings_select/player_setup/player_profile_edit/video_settings/ray_traced_lighting_spinner" x="188"/>
 		<child widget="main_menu/settings_select/player_setup/player_profile_edit/video_settings/ray_traced_lighting_seg0" x="188" y="1"/>
-		<child widget="main_menu/settings_select/player_setup/player_profile_edit/video_settings/ray_traced_lighting_seg1" x="312" y="1"/>
+		<child widget="main_menu/settings_select/player_setup/player_profile_edit/video_settings/ray_traced_lighting_seg1" x="363" y="1"/>
 	</widget>
 	<widget name="main_menu/settings_select/player_setup/player_profile_edit/video_settings/ray_traced_lighting_label" type="text" controller="1" width="184" height="20" string_list="main_menu/settings_select/player_setup/player_profile_edit/video_settings/labels" string_index="12" color="#FF2896FF" text_x="10" text_y="1" wide="0 20" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
 	</widget>
-	<widget name="main_menu/settings_select/player_setup/player_profile_edit/video_settings/ray_traced_lighting_seg0" type="text" controller="1" width="120" height="18" flags="keep_ends" bitmap="main_menu/settings/segment" text="PATH TRACING" color="#FF2896FF" align="center" text_y="0" text_flags="no_focus_test" wide="20 0" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/video_settings/ray_traced_lighting_seg0" type="text" controller="1" width="171" height="18" flags="keep_ends" bitmap="main_menu/settings/segment" text="PATH TRACING (BETA)" color="#FF2896FF" align="center" text_y="0" text_flags="no_focus_test" wide="20 0" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
 	</widget>
-	<widget name="main_menu/settings_select/player_setup/player_profile_edit/video_settings/ray_traced_lighting_seg1" type="text" controller="1" width="120" height="18" flags="keep_ends" bitmap="main_menu/settings/segment" text="CLASSIC" color="#FF2896FF" align="center" text_y="0" text_flags="no_focus_test" wide="20 0" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/video_settings/ray_traced_lighting_seg1" type="text" controller="1" width="171" height="18" flags="keep_ends" bitmap="main_menu/settings/segment" text="CLASSIC" color="#FF2896FF" align="center" text_y="0" text_flags="no_focus_test" wide="20 0" font="ui\small_ui" source="tools/port_settings.py settings_files/_settings_page/_settings_text">
 	</widget>
-	<widget name="main_menu/settings_select/player_setup/player_profile_edit/video_settings/ray_traced_lighting_spinner" type="spinner" top="1" width="140" height="18" flags="pass_unhandled_to_focused_child left_right_tabs_items" strings="PATH TRACING|CLASSIC" setting="display.ray_traced_lighting" values="true|false" font="ui\small_ui" color="#FF2896FF" align="center" text_y="0" header_bitmap="bitmaps/arrow_sm_left" footer_bitmap="bitmaps/arrow_sm_right" header_bounds="4 -6 16 0" footer_bounds="4 140 16 146" wide="20 120" source="tools/port_settings.py settings_files/_settings_page">
+	<widget name="main_menu/settings_select/player_setup/player_profile_edit/video_settings/ray_traced_lighting_spinner" type="spinner" top="1" width="140" height="18" flags="pass_unhandled_to_focused_child left_right_tabs_items" strings="PATH TRACING (BETA)|CLASSIC" setting="display.ray_traced_lighting" values="true|false" font="ui\small_ui" color="#FF2896FF" align="center" text_y="0" header_bitmap="bitmaps/arrow_sm_left" footer_bitmap="bitmaps/arrow_sm_right" header_bounds="4 -6 16 0" footer_bounds="4 140 16 146" wide="20 120" source="tools/port_settings.py settings_files/_settings_page">
 		<on event="created" run="port setting load"/>
 		<on event="a" run="port setting segment"/>
 	</widget>
@@ -385,7 +385,7 @@
 		<string text="The vehicles' and scopes' fields of view, the Panini projection, how far you see, the reticle, a passenger's view, and your weapon, body and shields."/>
 		<string text="How much of the screen the menus and the HUD keep inside. Lower it if they are cut off at your TV's edges. 100% suits a monitor, about 90% a TV."/>
 		<string text=""/>
-		<string text="Path Tracing: full real-time path-traced lighting, shadows, and reflections with DLSS/FSR. Classic: original 2001 Xbox look and lighting."/>
+		<string text="Path Tracing (Beta): full real-time path-traced lighting, shadows, and reflections with DLSS/FSR (currently in beta). Classic: original 2001 Xbox look and lighting."/>
 		<string text="Draws text and titles with sharp high-resolution fonts. Off draws the game's own."/>
 		<string text="Up to 60 frames a second and Classic graphics, for a longer battery and a cooler device. Auto turns it on while the device runs on its battery. Your own settings come back as it turns off."/>
 		<string text="How bright the picture is: its gamma, soft particles, and on an HDR display, HDR's look, how bright white and the HUD are, and the display's peak."/>

@@ -1165,9 +1165,9 @@ PAGES = {
             (SECTION, "GRAPHICS"),
             # (display.ray_traced_lighting: Classic vs Path Tracing, where the
             # graphics card has ray queries: SETTINGS_ROW_WHEN)
-            ("GRAPHICS", "display.ray_traced_lighting", [("PATH TRACING", "true"), ("CLASSIC", "false")],
-             "Path Tracing: full real-time path-traced lighting, shadows, and reflections with DLSS/FSR. "
-             "Classic: original 2001 Xbox look and lighting.",
+            ("GRAPHICS", "display.ray_traced_lighting", [("PATH TRACING (BETA)", "true"), ("CLASSIC", "false")],
+             "Path Tracing (Beta): full real-time path-traced lighting, shadows, and reflections with DLSS/FSR "
+             "(currently in beta). Classic: original 2001 Xbox look and lighting.",
              "desktop android"),
             # (display.battery_saver: port/linux/src/battery_saver.c)
             # (from Interface: port/linux/game/spartan_link.c's row took its place)

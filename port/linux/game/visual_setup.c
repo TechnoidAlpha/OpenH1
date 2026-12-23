@@ -143,23 +143,23 @@ int visual_setup_value(char const *name, char *value, unsigned long size)
 	else if (!strcmp(name, "visual_setup.pt.badge"))
 	{
 		if (rt_rec)
-			snprintf(value, size, "RECOMMENDED \xC2\xB7 EYE CANDY");
+			snprintf(value, size, "BETA \xC2\xB7 RECOMMENDED");
 		else if (rt)
-			snprintf(value, size, "EYE CANDY \xC2\xB7 HEAVY");
+			snprintf(value, size, "BETA \xC2\xB7 HEAVY");
 		else
-			snprintf(value, size, "REQUIRES RT GPU");
+			snprintf(value, size, "BETA \xC2\xB7 REQUIRES RT GPU");
 	}
 	else if (!strcmp(name, "visual_setup.pt.subtitle"))
 	{
 		if (rt_rec)
 			snprintf(value, size,
-				"Recommended for your GPU. Path-traced lighting, shadows & DLSS/FSR.");
+				"Currently in beta. Path-traced lighting, shadows & reflections with DLSS/FSR.");
 		else if (rt)
 			snprintf(value, size,
-				"Heavy on this GPU. Path-traced lighting, shadows & reflections.");
+				"Currently in beta and heavy on this GPU. Path-traced lighting & reflections.");
 		else
 			snprintf(value, size,
-				"Pure eye candy: path-traced lighting, shadows & reflections.");
+				"Currently in beta: path-traced lighting, shadows & reflections.");
 	}
 	else if (!strcmp(name, "visual_setup.pt.disabled"))
 	{
