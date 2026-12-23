@@ -3,11 +3,10 @@ VISUAL_SETUP.C
 
 First-run "Choose Your Graphics" modal screen
 (port/assets/menus/screens/visual_setup.xml): opened once over the main menu
-on a fresh install (display.setup_completed is false, and neither
-display.graphics nor display.ray_traced_lighting was already set). Offers
-PATH TRACING, ENHANCED and CLASSIC (2001 XBOX) as three large side-by-side
-preview cards, dynamically marking and focusing the recommended preset for the
-detected GPU.
+on a fresh install or upgrade from a pre-PT build (display.setup_completed is
+false and display.ray_traced_lighting was not already set). Offers CLASSIC and
+PATH TRACING as two side-by-side preview cards, dynamically marking and
+focusing the recommended preset for the detected GPU.
 */
 
 #include "cseries.h"
@@ -100,7 +99,7 @@ static int visual_setup_suppressed(void)
 		visual_setup_env_nonempty("HALO_SCREENSHOT_DIR") || visual_setup_env_nonempty("HALO_TEST_INPUT") ||
 		visual_setup_env_nonempty("HALO_RAY_TRACED_LIGHTING") || visual_setup_env_nonempty("HALO_GRAPHICS"))
 		return 1;
-	if (config_is_set("display.ray_traced_lighting") || config_is_set("display.graphics") ||
+	if (config_is_set("display.ray_traced_lighting") ||
 		config_pinned_by_environment("display.ray_traced_lighting") ||
 		config_pinned_by_environment("display.graphics"))
 		return 1;
