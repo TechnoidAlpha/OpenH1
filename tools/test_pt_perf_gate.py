@@ -262,7 +262,7 @@ def test_safety_rules_save_root_env_and_pgrep():
     assert "HALO_MAP_CACHE_MEGABYTES=0" in cmd_c40
     assert "SDL_VIDEO_DRIVER=offscreen" in cmd_c40
 
-    # Verify b30_beach on omarchy uses 30 Hz Pelican warmup + canonical beach pose + SMAA at 1.00
+    # Verify b30_beach on omarchy uses standard 60 Hz warmup (before Pelican re-grab) + canonical beach pose + SMAA at 1.00
     cmd_b30 = gate.build_remote_shell_command(
         binary="$HOME/goat-rig/builds/pt-beta2/build/linux_x86_64/halo",
         width=1920,
@@ -279,7 +279,7 @@ def test_safety_rules_save_root_env_and_pgrep():
     assert "HALO_TEMPORAL_AA=off" in cmd_b30
     assert "HALO_ANTI_ALIASING=smaa" in cmd_b30
     assert "-63.105 23.100 2.018 265.2 -14.1 0.0 70.0" in cmd_b30
-    assert "HALO_SCREENSHOT_AT=8.5,quit" in cmd_b30
+    assert "HALO_SCREENSHOT_AT=3.5,quit" in cmd_b30
     assert "HALO_DEMO_RECORD=false" in cmd_b30
     assert "HALO_MAP_CACHE_MEGABYTES=0" in cmd_b30
     assert "/tmp" not in cmd_b30
@@ -372,6 +372,242 @@ def test_cli_parse_log_exit_codes_and_update_baseline():
         assert updated["hosts"]["5900x"]["profiles"]["4k_058"]["maps"]["c40"]["kernels_ms"]["lt2_pt_wf_di_*"] == 2.25
 
 
+def _make_menu_summary(idx: int, *, timed_ms: float = 0.040, timed_pct: float = 22.5, ts: int = 12) -> str:
+    f0 = idx * 30
+    f1 = f0 + 29
+    measured = timed_ms / (timed_pct / 100.0) if timed_pct > 0 else timed_ms
+    return (
+        f"vulkan: kernel times: frames {f0} to {f1} (30 timed), timed {timed_ms:.3f} ms a frame, "
+        f"span {timed_ms + 0.010:.3f} ms, between submissions 0.005 ms, "
+        f"measured {measured:.3f} ms ({timed_pct:.1f}% timed), {ts} timestamps a frame\n"
+        f"vulkan: kernel time: {timed_ms:.3f} ms, 1.00 a frame, UI blit\n"
+    )
+
+
+def test_filters_20_menu_summaries_before_debug_camera_set_and_extracts_steady_10_11_ms():
+    chunks = [_make_menu_summary(i, timed_ms=0.035 + (i % 3) * 0.005, timed_pct=15.0 + (i % 4) * 10.0, ts=10 + (i % 12)) for i in range(19)]
+    # Add a loading transition summary (higher ms, still < 80% timed and 0 PT kernels)
+    chunks.append(_make_menu_summary(19, timed_ms=0.930, timed_pct=55.0, ts=40))
+    # Camera cues fire after menu/loading
+    chunks.append('halo-linux: network test: cue at tick 33: debug_camera_set "363.484 -679.128 75.103 94.0 21.4 -0.0 70.0"\n')
+    chunks.append('halo-linux: network test: cue at tick 48: debug_camera_set "363.484 -679.128 75.103 94.0 21.4 -0.0 70.0"\n')
+    # Post-cue summary #1 (straddles camera jump / warmup: 10.650 ms)
+    chunks.append(
+        "vulkan: kernel times: frames 728 to 814 (30 timed), timed 10.650 ms a frame, "
+        "span 10.753 ms, between submissions 0.103 ms, measured 10.739 ms (99.2% timed), 86 timestamps a frame\n"
+        "vulkan: kernel time: 2.910 ms, 1.00 a frame, LT2 lt2_pt_wf_di_fused_decoupled.comp@36\n"
+        "vulkan: kernel time: 0.910 ms, 1.00 a frame, LT2 lt2_pt_wf_half_resolve.comp\n"
+        "vulkan: kernel time: 0.650 ms, 1.00 a frame, LT2 lt2_visbuf_shade\n"
+    )
+    # Post-cue summary #2 (pure steady-state: 10.110 ms)
+    chunks.append(
+        "vulkan: kernel times: frames 817 to 902 (30 timed), timed 10.110 ms a frame, "
+        "span 10.214 ms, between submissions 0.104 ms, measured 10.229 ms (98.8% timed), 85 timestamps a frame\n"
+        "vulkan: kernel time: 2.680 ms, 1.00 a frame, LT2 lt2_pt_wf_di_fused_decoupled.comp@36\n"
+        "vulkan: kernel time: 0.840 ms, 1.00 a frame, LT2 lt2_pt_wf_half_resolve.comp\n"
+        "vulkan: kernel time: 0.610 ms, 1.00 a frame, LT2 lt2_visbuf_shade\n"
+    )
+    log_text = "".join(chunks)
+
+    parsed = gate.parse_host_log(log_text, from_frame=120)
+    assert parsed.summary_count == 22
+    assert parsed.camera_cue_count == 2
+    assert parsed.post_cue_summary_count == 2
+    assert parsed.used_summary_count == 1
+    assert parsed.selection_reason == "post_camera_cue_steady"
+    assert abs(parsed.frame_ms - 10.110) < 1e-6
+    assert abs(parsed.tracked_kernels["lt2_pt_wf_di_*"] - 2.680) < 1e-6
+    assert abs(parsed.tracked_kernels["lt2_pt_wf_half_resolve.comp"] - 0.840) < 1e-6
+    assert abs(parsed.tracked_kernels["lt2_visbuf_shade"] - 0.610) < 1e-6
+    assert parsed.pt_kernel_ms > 4.0
+
+    res = gate.evaluate_run(
+        parsed,
+        host="omarchy",
+        profile="1080p_100",
+        map_name="c40",
+        baseline_ms=10.008,
+        require_omm=False,
+        max_anyhit=None,
+    )
+    assert res.passed is True, res.failures
+
+
+def test_single_post_cue_summary_and_stale_post_cue_menu_straggler():
+    # Single active summary after debug_camera_set (like 1080p_067 / c40 frames 1930..2043)
+    log_single = (
+        "".join(_make_menu_summary(i) for i in range(25))
+        + 'halo-linux: network test: cue at tick 48: debug_camera_set "363.484 -679.128 75.103 94.0 21.4 -0.0 70.0"\n'
+        + "vulkan: kernel times: frames 1930 to 2043 (30 timed), timed 7.420 ms a frame, "
+          "span 7.510 ms, between submissions 0.090 ms, measured 7.490 ms (99.1% timed), 84 timestamps a frame\n"
+        + "vulkan: kernel time: 1.280 ms, 1.00 a frame, LT2 lt2_pt_wf_di_fused_decoupled.comp@36\n"
+        + "vulkan: kernel time: 0.370 ms, 1.00 a frame, LT2 lt2_pt_wf_half_resolve.comp\n"
+        + "vulkan: kernel time: 0.340 ms, 1.00 a frame, LT2 lt2_visbuf_shade\n"
+    )
+    p1 = gate.parse_host_log(log_single, from_frame=120)
+    assert p1.used_summary_count == 1
+    assert p1.selection_reason == "post_camera_cue_single"
+    assert abs(p1.frame_ms - 7.420) < 1e-6
+    r1 = gate.evaluate_run(
+        p1, host="omarchy", profile="1080p_067", map_name="c40", baseline_ms=7.357, require_omm=False, max_anyhit=None
+    )
+    assert r1.passed is True, r1.failures
+
+    # A stale menu summary flushing right after debug_camera_set must NOT cause the lone real summary to be dropped
+    log_straggler = (
+        "".join(_make_menu_summary(i) for i in range(10))
+        + 'halo-linux: network test: cue at tick 48: debug_camera_set "363.484 -679.128 75.103 94.0 21.4 -0.0 70.0"\n'
+        + _make_menu_summary(10, timed_ms=0.045, timed_pct=30.0, ts=14)
+        + "vulkan: kernel times: frames 1930 to 2043 (30 timed), timed 7.420 ms a frame, "
+          "span 7.510 ms, between submissions 0.090 ms, measured 7.490 ms (99.1% timed), 84 timestamps a frame\n"
+        + "vulkan: kernel time: 1.280 ms, 1.00 a frame, LT2 lt2_pt_wf_di_fused_decoupled.comp@36\n"
+        + "vulkan: kernel time: 0.340 ms, 1.00 a frame, LT2 lt2_visbuf_shade\n"
+    )
+    p2 = gate.parse_host_log(log_straggler, from_frame=120)
+    assert p2.used_summary_count == 1
+    assert abs(p2.frame_ms - 7.420) < 1e-6
+
+
+def test_menu_only_and_zero_pt_logs_fail_loudly_never_false_pass():
+    # 1. Menu-only log (no debug_camera_set, 20 x 0.04 ms summaries, zero PT kernels)
+    menu_only = "".join(_make_menu_summary(i) for i in range(20))
+    p_menu = gate.parse_host_log(menu_only, from_frame=60)
+    r_menu = gate.evaluate_run(
+        p_menu,
+        host="omarchy",
+        profile="1080p_100",
+        map_name="c40",
+        baseline_ms=10.008,
+        require_omm=False,
+        max_anyhit=None,
+    )
+    assert r_menu.passed is False
+    assert any("too low" in f for f in r_menu.failures)
+    assert any("zero PT/visbuf kernel activity" in f for f in r_menu.failures)
+
+    # CLI --parse-log and --update-baseline must also reject menu-only logs
+    with tempfile.TemporaryDirectory() as tmp:
+        td = Path(tmp)
+        log_file = td / "menu_only.log"
+        log_file.write_text(menu_only, encoding="utf-8")
+        base_copy = td / "baselines.json"
+        shutil.copy(gate.DEFAULT_BASELINES, base_copy)
+        before = base_copy.read_text(encoding="utf-8")
+
+        rc = gate.main([
+            "--parse-log", str(log_file),
+            "--host", "omarchy", "--profile", "1080p_100", "--map", "c40",
+            "--baseline", str(base_copy),
+        ])
+        assert rc != 0
+
+        rc_upd = gate.main([
+            "--parse-log", str(log_file),
+            "--host", "omarchy", "--profile", "1080p_100", "--map", "c40",
+            "--baseline", str(base_copy),
+            "--update-baseline",
+        ])
+        assert rc_upd != 0
+        assert base_copy.read_text(encoding="utf-8") == before
+
+    # 2. Pre-cue menu summaries + debug_camera_set with ZERO summaries after the cue
+    no_post_cue = (
+        "".join(_make_menu_summary(i) for i in range(12))
+        + 'halo-linux: network test: cue at tick 48: debug_camera_set "363.484 -679.128 75.103 94.0 21.4 -0.0 70.0"\n'
+    )
+    p_none = gate.parse_host_log(no_post_cue, from_frame=60)
+    assert p_none.frame_ms is None
+    assert p_none.used_summary_count == 0
+    assert p_none.selection_reason == "post_camera_cue_no_summaries"
+    r_none = gate.evaluate_run(
+        p_none,
+        host="omarchy",
+        profile="1080p_100",
+        map_name="c40",
+        baseline_ms=10.008,
+        require_omm=False,
+        max_anyhit=None,
+    )
+    assert r_none.passed is False
+    assert any("after debug_camera_set cue" in f for f in r_none.failures)
+
+    # 3. Non-PT classic/rasterized frames (2.5 ms, >= 0.5 ms, high timed %, but zero PT kernels) must fail
+    classic_only = (
+        "vulkan: kernel times: frames 120 to 149 (30 timed), timed 2.500 ms a frame, "
+        "span 2.600 ms, between submissions 0.050 ms, measured 2.550 ms (98.0% timed), 52 timestamps a frame\n"
+        "vulkan: kernel time: 1.900 ms, 12.00 a frame, bsp classic draw\n"
+        "vulkan: kernel time: 0.600 ms, 4.00 a frame, model classic draw\n"
+    )
+    p_classic = gate.parse_host_log(classic_only, from_frame=60)
+    r_classic = gate.evaluate_run(
+        p_classic,
+        host="omarchy",
+        profile="1080p_100",
+        map_name="c40",
+        baseline_ms=10.008,
+        require_omm=False,
+        max_anyhit=None,
+    )
+    assert r_classic.passed is False
+    assert any("zero PT/visbuf kernel activity" in f for f in r_classic.failures)
+
+
+def test_offline_parse_log_without_camera_cues_filters_menu_prefix():
+    # Manual run log without debug_camera_set: 15 menu summaries + 2 real PT gameplay summaries
+    manual_log = (
+        "".join(_make_menu_summary(i) for i in range(15))
+        + "vulkan: kernel times: frames 600 to 685 (30 timed), timed 10.200 ms a frame, "
+          "span 10.300 ms, between submissions 0.100 ms, measured 10.290 ms (99.1% timed), 86 timestamps a frame\n"
+        + "vulkan: kernel time: 2.700 ms, 1.00 a frame, LT2 lt2_pt_wf_di_fused_decoupled.comp@36\n"
+        + "vulkan: kernel time: 0.850 ms, 1.00 a frame, LT2 lt2_pt_wf_half_resolve.comp\n"
+        + "vulkan: kernel time: 0.620 ms, 1.00 a frame, LT2 lt2_visbuf_shade\n"
+        + "vulkan: kernel times: frames 688 to 773 (30 timed), timed 10.000 ms a frame, "
+          "span 10.100 ms, between submissions 0.100 ms, measured 10.090 ms (99.1% timed), 85 timestamps a frame\n"
+        + "vulkan: kernel time: 2.600 ms, 1.00 a frame, LT2 lt2_pt_wf_di_fused_decoupled.comp@36\n"
+        + "vulkan: kernel time: 0.830 ms, 1.00 a frame, LT2 lt2_pt_wf_half_resolve.comp\n"
+        + "vulkan: kernel time: 0.600 ms, 1.00 a frame, LT2 lt2_visbuf_shade\n"
+    )
+    parsed = gate.parse_host_log(manual_log, from_frame=60)
+    assert parsed.camera_cue_count == 0
+    assert parsed.summary_count == 17
+    assert parsed.used_summary_count == 2
+    assert parsed.selection_reason == "active_gameplay_filtered"
+    assert abs(parsed.frame_ms - 10.100) < 1e-6
+    assert abs(parsed.tracked_kernels["lt2_pt_wf_di_*"] - 2.650) < 1e-6
+
+    res = gate.evaluate_run(
+        parsed,
+        host="omarchy",
+        profile="1080p_100",
+        map_name="c40",
+        baseline_ms=10.008,
+        require_omm=False,
+        max_anyhit=None,
+    )
+    assert res.passed is True, res.failures
+
+
+def test_default_frames_capture_multiple_post_cue_summaries():
+    args = gate._parse_args([])
+    assert args.frames == gate.DEFAULT_STEADY_FRAMES
+    assert args.frames >= 180
+
+    # G-BUFFER prefixed visbuf_shade labels must classify into the tracked bucket
+    assert gate.classify_kernel_bucket("G-BUFFER lt2_visbuf_shade") == "lt2_visbuf_shade"
+
+    for map_name in ("c40", "b30"):
+        pose = gate.resolve_scene_pose(map_name)
+        cues = gate.build_scene_cues(pose)
+        last_cam_t = max(t for t, cmd in cues if "debug_camera_set" in cmd)
+        shot_at, _warmup_s, frame_time, _exit_after = gate.compute_timing(pose, args.frames)
+        post_cue_frames = (shot_at - last_cam_t) / frame_time
+        # >= 200 post-cue frames guarantees 2+ full post-cue summaries while finishing
+        # at shot_at <= 5.0s before b30's Pelican intro re-grabs camera control.
+        assert post_cue_frames >= 200, f"{map_name}: only {post_cue_frames:.1f} frames after last camera cue"
+        if map_name == "b30":
+            assert shot_at <= 5.0, f"b30 shot_at={shot_at}s exceeds Pelican camera re-grab (~5.2s)"
+
+
 def main() -> int:
     tests = [
         test_baselines_json_has_wave38_seeds,
@@ -382,6 +618,11 @@ def main() -> int:
         test_anyhit_invariants_c40_and_b30,
         test_safety_rules_save_root_env_and_pgrep,
         test_cli_parse_log_exit_codes_and_update_baseline,
+        test_filters_20_menu_summaries_before_debug_camera_set_and_extracts_steady_10_11_ms,
+        test_single_post_cue_summary_and_stale_post_cue_menu_straggler,
+        test_menu_only_and_zero_pt_logs_fail_loudly_never_false_pass,
+        test_offline_parse_log_without_camera_cues_filters_menu_prefix,
+        test_default_frames_capture_multiple_post_cue_summaries,
     ]
     for fn in tests:
         fn()

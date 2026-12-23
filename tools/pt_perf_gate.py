@@ -45,9 +45,16 @@ SUMMARY_RE = re.compile(
     r"([\d.]+) timestamps a frame"
 )
 KERNEL_RE = re.compile(r"vulkan: kernel time: ([\d.]+) ms, ([\d.]+) a frame, (.+?)\s*$")
+CAMERA_CUE_RE = re.compile(r"network\s+test:\s+cue\s+at\s+tick\s+\d+:\s+debug_camera_set\b")
 SER_LINE_RE = re.compile(r"vulkan: lt2:.*SER pipeline active\b.*", re.IGNORECASE)
 OMM_TOKEN_RE = re.compile(r"\bomm=(on|off)\b", re.IGNORECASE)
 PT_STATS_ANYHIT_RE = re.compile(r"vulkan: pt_stats:.*\banyhit=(\d+)\s*\(glass=(\d+)\)")
+
+# Steady-state filtering & PT-activity invariants (prevents menu/loading false passes).
+DEFAULT_STEADY_FRAMES = 180
+MIN_STEADY_FRAME_MS = 0.5
+MIN_GAMEPLAY_TIMESTAMPS = 40.0
+MIN_GAMEPLAY_TIMED_PCT = 80.0
 
 TRACKED_KERNEL_BUCKETS: tuple[str, ...] = (
     "DLSS RR",
@@ -135,8 +142,9 @@ CANONICAL_POSES: dict[str, ScenePose] = {
         map_name="b30",
         bsp=0,
         camera="-63.105 23.100 2.018 265.2 -14.1 0.0 70.0",
-        warmup_s=B30_WARMUP_SIM_SECONDS,
-        frame_time=B30_FRAME_TIME,
+        # Standard warmup (2.0s @ 1/60): matches tools/pt_rig_bench.py. b30's Pelican
+        # intro cutscene re-takes camera control after ~5s of sim time, so finishing at
+        # shot_at=5.0s (180 frames) captures 204 steady post-cue frames on the pinned pose.
     ),
     "bloodgulch": ScenePose(
         name="bloodgulch",
@@ -241,6 +249,9 @@ class KernelSummary:
     span_ms: float
     gap_ms: float
     measured_ms: float | None
+    timed_pct: float | None = None
+    timestamps_per_frame: float = 0.0
+    line_no: int = 0
     kernels: dict[str, float] = field(default_factory=dict)
 
 
@@ -257,6 +268,12 @@ class ParsedHostLog:
     omm_states: list[str]
     anyhit_samples: list[int]
     glass_anyhit_samples: list[int]
+    timed_pct: float | None = None
+    timestamps_per_frame: float | None = None
+    pt_kernel_ms: float = 0.0
+    camera_cue_count: int = 0
+    post_cue_summary_count: int = 0
+    selection_reason: str = "none"
 
     @property
     def omm_ok(self) -> bool:
@@ -288,7 +305,7 @@ class GateResult:
 
 def classify_kernel_bucket(label: str) -> str | None:
     """Map a raw Vulkan kernel_times label into one of the tracked perf-gate buckets."""
-    # Strip leading owner prefix (e.g. "LT2 ", "AO ") while keeping "DLSS RR" intact.
+    # Strip leading owner prefix (e.g. "LT2 ", "AO ", "G-BUFFER ") while keeping "DLSS RR" intact.
     stripped = label.strip()
     if stripped.startswith("DLSS RR") or stripped == "DLSS":
         return "DLSS RR"
@@ -297,6 +314,8 @@ def classify_kernel_bucket(label: str) -> str | None:
         token = token[4:]
     elif token.startswith("AO "):
         token = token[3:]
+    elif token.startswith("G-BUFFER "):
+        token = token[9:]
     # Strip specialization suffix "@<hex>"
     base = token.split("@", 1)[0]
 
@@ -315,15 +334,70 @@ def classify_kernel_bucket(label: str) -> str | None:
     return None
 
 
+def is_pt_kernel_label(label: str) -> bool:
+    """Return True if a Vulkan kernel_times label represents PT / visbuf GPU work."""
+    if classify_kernel_bucket(label) is not None:
+        return True
+    token = label.strip()
+    if token.startswith("LT2 "):
+        token = token[4:]
+    base = token.split("@", 1)[0]
+    return (
+        base.startswith("lt2_pt_")
+        or base.startswith("lt2_visbuf")
+        or base.startswith("lt2_reflect_")
+    )
+
+
+def summary_pt_kernel_ms(summary: KernelSummary) -> float:
+    """Total per-frame ms spent in PT / visbuf / reflection kernels for one summary."""
+    return sum(ms for lbl, ms in summary.kernels.items() if is_pt_kernel_label(lbl))
+
+
+def _filter_active_gameplay(candidates: list[KernelSummary]) -> tuple[list[KernelSummary], bool]:
+    """Filter out menu/loading summaries when higher-activity PT gameplay summaries exist.
+
+    Returns (selected_summaries, filtered_to_active).
+    """
+    if not candidates:
+        return [], False
+
+    def _is_pt_active(s: KernelSummary, *, require_min_timestamps: bool) -> bool:
+        if s.timed_ms < MIN_STEADY_FRAME_MS:
+            return False
+        if s.timed_pct is not None and s.timed_pct < MIN_GAMEPLAY_TIMED_PCT:
+            return False
+        if s.kernels and summary_pt_kernel_ms(s) <= 0.0:
+            return False
+        if require_min_timestamps and s.timestamps_per_frame > 0.0 and s.timestamps_per_frame < MIN_GAMEPLAY_TIMESTAMPS:
+            return False
+        return True
+
+    strict = [s for s in candidates if _is_pt_active(s, require_min_timestamps=True)]
+    if strict:
+        return strict, True
+
+    relaxed = [s for s in candidates if _is_pt_active(s, require_min_timestamps=False)]
+    if relaxed:
+        return relaxed, True
+
+    return candidates, False
+
+
 def parse_host_log(text: str, from_frame: int = 60) -> ParsedHostLog:
-    """Parse `host.log` text for GPU frame/kernel timings, SER OMM status, and pt_stats anyhit."""
+    """Parse `host.log` text for steady-state GPU frame/kernel timings, SER OMM status, and pt_stats anyhit."""
     summaries: list[KernelSummary] = []
+    camera_cue_lines: list[int] = []
     ser_active = False
     omm_states: list[str] = []
     anyhit_samples: list[int] = []
     glass_samples: list[int] = []
 
-    for line in text.splitlines():
+    for line_no, line in enumerate(text.splitlines(), start=1):
+        if CAMERA_CUE_RE.search(line):
+            camera_cue_lines.append(line_no)
+            continue
+
         m = SUMMARY_RE.search(line)
         if m:
             summaries.append(
@@ -335,6 +409,9 @@ def parse_host_log(text: str, from_frame: int = 60) -> ParsedHostLog:
                     span_ms=float(m.group(5)),
                     gap_ms=float(m.group(6)),
                     measured_ms=float(m.group(7)) if m.group(7) is not None else None,
+                    timed_pct=float(m.group(8)) if m.group(8) is not None else None,
+                    timestamps_per_frame=float(m.group(9)),
+                    line_no=line_no,
                 )
             )
             continue
@@ -357,15 +434,43 @@ def parse_host_log(text: str, from_frame: int = 60) -> ParsedHostLog:
             anyhit_samples.append(int(am.group(1)))
             glass_samples.append(int(am.group(2)))
 
-    steady = [s for s in summaries if s.first_frame >= from_frame]
-    used = steady if steady else summaries
+    camera_cue_count = len(camera_cue_lines)
+    post_cue_summaries: list[KernelSummary] = []
+
+    if camera_cue_lines:
+        last_cue_line = camera_cue_lines[-1]
+        post_cue_summaries = [s for s in summaries if s.line_no > last_cue_line]
+        if not post_cue_summaries:
+            used: list[KernelSummary] = []
+            selection_reason = "post_camera_cue_no_summaries"
+        else:
+            active_post, _ = _filter_active_gameplay(post_cue_summaries)
+            if len(active_post) >= 2:
+                # Drop the first post-cue summary, which may straddle the camera jump / warmup.
+                used = active_post[1:]
+                selection_reason = "post_camera_cue_steady"
+            else:
+                used = active_post
+                selection_reason = "post_camera_cue_single"
+    else:
+        after_from = [s for s in summaries if s.first_frame >= from_frame]
+        base = after_from if after_from else summaries
+        used, filtered = _filter_active_gameplay(base)
+        if not used:
+            selection_reason = "none"
+        elif filtered and len(used) < len(base):
+            selection_reason = "active_gameplay_filtered"
+        elif after_from:
+            selection_reason = "from_frame"
+        else:
+            selection_reason = "all_summaries"
 
     if not used:
         return ParsedHostLog(
             frame_ms=None,
             span_ms=None,
             measured_ms=None,
-            summary_count=0,
+            summary_count=len(summaries),
             used_summary_count=0,
             tracked_kernels={k: 0.0 for k in TRACKED_KERNEL_BUCKETS},
             raw_kernels={},
@@ -373,12 +478,22 @@ def parse_host_log(text: str, from_frame: int = 60) -> ParsedHostLog:
             omm_states=omm_states,
             anyhit_samples=anyhit_samples,
             glass_anyhit_samples=glass_samples,
+            timed_pct=None,
+            timestamps_per_frame=None,
+            pt_kernel_ms=0.0,
+            camera_cue_count=camera_cue_count,
+            post_cue_summary_count=len(post_cue_summaries),
+            selection_reason=selection_reason,
         )
 
     frame_ms = statistics.median(s.timed_ms for s in used)
     span_ms = statistics.median(s.span_ms for s in used)
     measured_vals = [s.measured_ms for s in used if s.measured_ms is not None]
     measured_ms = statistics.median(measured_vals) if measured_vals else None
+    pct_vals = [s.timed_pct for s in used if s.timed_pct is not None]
+    timed_pct = statistics.median(pct_vals) if pct_vals else None
+    timestamps_per_frame = statistics.median(s.timestamps_per_frame for s in used)
+    pt_kernel_ms = statistics.median(summary_pt_kernel_ms(s) for s in used)
 
     all_labels = sorted({lbl for s in used for lbl in s.kernels})
     raw_kernels = {
@@ -407,6 +522,12 @@ def parse_host_log(text: str, from_frame: int = 60) -> ParsedHostLog:
         omm_states=omm_states,
         anyhit_samples=anyhit_samples,
         glass_anyhit_samples=glass_samples,
+        timed_pct=timed_pct,
+        timestamps_per_frame=timestamps_per_frame,
+        pt_kernel_ms=pt_kernel_ms,
+        camera_cue_count=camera_cue_count,
+        post_cue_summary_count=len(post_cue_summaries),
+        selection_reason=selection_reason,
     )
 
 
@@ -444,7 +565,24 @@ def evaluate_run(
     notes: list[str] = []
 
     if parsed.frame_ms is None:
-        failures.append("no 'vulkan: kernel times:' summaries found in log")
+        if parsed.camera_cue_count > 0 and parsed.post_cue_summary_count == 0:
+            failures.append(
+                f"no 'vulkan: kernel times:' summaries found after debug_camera_set cue "
+                f"({parsed.summary_count} pre-cue summaries ignored; increase --frames or check run)"
+            )
+        else:
+            failures.append("no 'vulkan: kernel times:' summaries found in log")
+    else:
+        if parsed.frame_ms < MIN_STEADY_FRAME_MS:
+            failures.append(
+                f"steady-state frame time too low ({parsed.frame_ms:.3f} ms < {MIN_STEADY_FRAME_MS:.3f} ms): "
+                "likely menu/loading frames instead of PT gameplay"
+            )
+        if parsed.pt_kernel_ms <= 0.0:
+            failures.append(
+                "steady-state summaries have zero PT/visbuf kernel activity "
+                "(likely menu/loading frames or PT disabled)"
+            )
 
     delta_ms: float | None = None
     delta_pct: float | None = None
@@ -682,9 +820,21 @@ def format_result_table(result: GateResult) -> str:
         else:
             lines.append(f"  frame_ms : {result.measured_ms:.3f} ms (no baseline)")
     if result.parsed.span_ms is not None:
+        extra = [f"span {result.parsed.span_ms:.3f} ms"]
+        if result.parsed.timestamps_per_frame is not None and result.parsed.timestamps_per_frame > 0.0:
+            extra.append(f"{result.parsed.timestamps_per_frame:.0f} ts/frame")
+        if result.parsed.timed_pct is not None:
+            extra.append(f"{result.parsed.timed_pct:.1f}% timed")
+        if result.parsed.selection_reason and result.parsed.selection_reason != "none":
+            extra.append(result.parsed.selection_reason)
         lines.append(
             f"  summaries: {result.parsed.used_summary_count}/{result.parsed.summary_count} used "
-            f"(span {result.parsed.span_ms:.3f} ms)"
+            f"({', '.join(extra)})"
+        )
+    elif result.parsed.summary_count > 0:
+        lines.append(
+            f"  summaries: {result.parsed.used_summary_count}/{result.parsed.summary_count} used "
+            f"({result.parsed.selection_reason})"
         )
     if result.parsed.omm_states or result.parsed.ser_active:
         lines.append(f"  SER omm  : {','.join(result.parsed.omm_states) or 'missing'}")
@@ -735,7 +885,15 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Path to halo/openh1 binary (default: host baseline binary or $HOME/goat-rig/builds/pt-beta2/build/linux_x86_64/halo)",
     )
     p.add_argument("--aa", default=None, choices=("auto", "dlss", "fsr", "smaa"), help="Override temporal AA mode")
-    p.add_argument("--frames", type=int, default=90, help="Steady-state frames to capture after warmup in live mode")
+    p.add_argument(
+        "--frames",
+        type=int,
+        default=DEFAULT_STEADY_FRAMES,
+        help=(
+            f"Steady-state frames to capture after warmup in live mode "
+            f"(default: {DEFAULT_STEADY_FRAMES}, enough for 2+ post-cue kernel_times summaries)"
+        ),
+    )
     p.add_argument("--from-frame", type=int, default=60, help="Skip warm-up summaries starting before this frame")
     p.add_argument("--baseline", type=Path, default=DEFAULT_BASELINES, help="Path to pt_perf_baselines.json")
     p.add_argument("--max-pct", type=float, default=None, help="Max allowed regression percent (default: from JSON, 3.0)")
@@ -892,6 +1050,10 @@ def main(argv: list[str] | None = None) -> int:
                 "delta_pct": r.delta_pct,
                 "omm_states": r.parsed.omm_states,
                 "anyhit_max": r.parsed.anyhit_max,
+                "used_summaries": r.parsed.used_summary_count,
+                "total_summaries": r.parsed.summary_count,
+                "pt_kernel_ms": round(r.parsed.pt_kernel_ms, 3),
+                "selection_reason": r.parsed.selection_reason,
                 "kernels_ms": r.parsed.tracked_kernels,
                 "failures": r.failures,
             }

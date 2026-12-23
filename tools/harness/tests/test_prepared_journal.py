@@ -150,6 +150,7 @@ def test_draw_inputs_negative(name):
 KEPT_ELSEWHERE = {
     'halo_world_ao_object': "the ray-traced scene's owner: a uniform (world_object), no key",
     'halo_world_ao_cards': "the cards' flag: a uniform (world_object), no key",
+    'halo_camo_object_key': "active-camo object key override: a uniform (draw_material mat[3]/mat[7]), no pipeline key",
     'halo_world_rt_material_draw': "the material pass's view axis: a uniform (draw_material), no key; the draw's "
                                    "material, kind and pass are struct draw_inputs' (material_*), which a record's "
                                    "playback names again as the pass is now",
@@ -192,6 +193,9 @@ KEPT_ELSEWHERE = {
                           "objects draw their motion: the backend's own record, sent again as a record plays",
     'halo_motion_objects': "the backend's motion target bound (its own record); the objects' span, which their "
                            "variants are derived from, is struct draw_inputs' motion_objects",
+    'halo_motion_resolve': "the temporal resolve and upscale pass (temporal.history and temporal.reset_mask track "
+                           "per-window history validity): a backend MOTION/TEMPORAL pass, no draw's pipeline built "
+                           "from it",
     'halo_motion_view_drawn': "the upscaled view drawn whole (temporal.upscaled, set by the upscale): frame "
                               "generation's marker, a MOTION record of the backend's own, no draw's pipeline built "
                               "from it",

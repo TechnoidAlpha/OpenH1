@@ -150,7 +150,13 @@ static void error(int priority, char const *format, ...) { }
 static char const *tag_get_name(long index) { return "lightning"; }
 
 /* the frame being drawn: its window */
-static struct { struct { real_vector3d forward; } camera; short window_index; } render = { { { 0.0f, 1.0f, 0.0f } }, 0 };
+static struct { struct { real_vector3d forward; boolean mirrored; } camera; short window_index; } render = { { { 0.0f, 1.0f, 0.0f }, FALSE }, 0 };
+static int halo_world_rt_vol_lightning_replaced(long object_index, long widget_index)
+{
+	(void)object_index;
+	(void)widget_index;
+	return 0;
+}
 
 /* the renderer: the bolt it was last given */
 enum { _rasterizer_lock_none, _rasterizer_lock_lightning };

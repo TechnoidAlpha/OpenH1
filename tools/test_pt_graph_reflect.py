@@ -198,12 +198,12 @@ def test_refreshed_perf_baselines_parse_cleanly_with_pt_perf_gate():
 
     hom = data["hosts"]["omarchy"]
     assert hom["require_omm"] is False
-    assert hom["profiles"]["1080p_100"]["maps"]["c40"]["frame_ms"] == 10.008
-    assert hom["profiles"]["1080p_100"]["maps"]["b30"]["frame_ms"] == 7.314
-    assert hom["profiles"]["1080p_067"]["maps"]["c40"]["frame_ms"] == 7.357
-    assert hom["profiles"]["1080p_067"]["maps"]["b30"]["frame_ms"] == 7.3
-    assert hom["profiles"]["1080p_067"]["maps"]["bloodgulch"]["frame_ms"] == 6.533
-    assert hom["profiles"]["1080p_067"]["maps"]["b30"]["kernels_ms"]["lt2_pt_wf_di_*"] == 0.705
+    assert hom["profiles"]["1080p_100"]["maps"]["c40"]["frame_ms"] == 9.974
+    assert hom["profiles"]["1080p_100"]["maps"]["b30"]["frame_ms"] == 8.63
+    assert hom["profiles"]["1080p_067"]["maps"]["c40"]["frame_ms"] == 7.001
+    assert hom["profiles"]["1080p_067"]["maps"]["b30"]["frame_ms"] == 7.157
+    assert hom["profiles"]["1080p_067"]["maps"]["bloodgulch"]["frame_ms"] == 6.051
+    assert hom["profiles"]["1080p_067"]["maps"]["b30"]["kernels_ms"]["lt2_pt_wf_di_*"] == 0.936
 
     # Verify resolve_aa_env maps omarchy profiles cleanly: 1.00 -> smaa, 0.67 -> fsr
     assert gate.resolve_aa_env(hom["aa"], 1.00, host="omarchy") == {

@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "seeded_from": "Wave 49-58 verified dual-GPU silicon numbers (rtx4090_w53_4k, w56_bench, w57_bench_omarchy, w58_bench_omarchy, wave49_omarchy_1080p)",
+  "seeded_from": "Wave 49-76 verified dual-GPU silicon numbers (rtx4090_w53_4k, w56_bench, omarchy_w76_pt_beta2)",
   "thresholds": {
     "max_pct": 3.0,
     "max_ms": 0.25
@@ -90,23 +90,23 @@
           "maps": {
             "b30": {
               "scene": "b30_beach",
-              "frame_ms": 7.314,
+              "frame_ms": 8.63,
               "max_anyhit": null,
               "kernels_ms": {
-                "lt2_pt_wf_di_*": 1.203,
-                "lt2_pt_wf_half_resolve.comp": 0.313,
-                "lt2_visbuf_shade": 0.641,
-                "lt2_reflect_water_*": 0.148
+                "lt2_pt_wf_di_*": 1.521,
+                "lt2_pt_wf_half_resolve.comp": 0.235,
+                "lt2_visbuf_shade": 0.733,
+                "lt2_reflect_water_*": 0.088
               }
             },
             "c40": {
               "scene": "c40_hall",
-              "frame_ms": 10.008,
+              "frame_ms": 9.974,
               "max_anyhit": null,
               "kernels_ms": {
-                "lt2_pt_wf_di_*": 2.657,
-                "lt2_pt_wf_half_resolve.comp": 0.839,
-                "lt2_visbuf_shade": 0.607
+                "lt2_pt_wf_di_*": 2.676,
+                "lt2_pt_wf_half_resolve.comp": 0.561,
+                "lt2_visbuf_shade": 0.882
               }
             }
           }
@@ -116,33 +116,33 @@
           "maps": {
             "c40": {
               "scene": "c40_hall",
-              "frame_ms": 7.357,
+              "frame_ms": 7.001,
               "max_anyhit": null,
               "kernels_ms": {
-                "lt2_pt_wf_di_*": 1.266,
-                "lt2_pt_wf_half_resolve.comp": 0.365,
-                "lt2_visbuf_shade": 0.336
+                "lt2_pt_wf_di_*": 1.29,
+                "lt2_pt_wf_half_resolve.comp": 0.338,
+                "lt2_visbuf_shade": 0.408
               }
             },
             "b30": {
               "scene": "b30_beach",
-              "frame_ms": 7.3,
+              "frame_ms": 7.157,
               "max_anyhit": null,
               "kernels_ms": {
-                "lt2_pt_wf_di_*": 0.705,
-                "lt2_pt_wf_half_resolve.comp": 0.159,
-                "lt2_visbuf_shade": 0.433,
-                "lt2_reflect_water_*": 0.116
+                "lt2_pt_wf_di_*": 0.936,
+                "lt2_pt_wf_half_resolve.comp": 0.149,
+                "lt2_visbuf_shade": 0.438,
+                "lt2_reflect_water_*": 0.074
               }
             },
             "bloodgulch": {
               "scene": "bloodgulch",
-              "frame_ms": 6.533,
+              "frame_ms": 6.051,
               "max_anyhit": null,
               "kernels_ms": {
-                "lt2_pt_wf_di_*": 0.544,
-                "lt2_pt_wf_half_resolve.comp": 0.145,
-                "lt2_visbuf_shade": 0.563
+                "lt2_pt_wf_di_*": 0.559,
+                "lt2_pt_wf_half_resolve.comp": 0.143,
+                "lt2_visbuf_shade": 0.427
               }
             }
           }

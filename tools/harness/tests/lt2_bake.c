@@ -13,14 +13,25 @@ on the GPU, lt/lt2_bake_unpack.comp, in the order lt/lt2_bake_pack.comp packs it
 static struct
 {
 	uint32_t lamp_count, samples;
+	uint32_t *lamp_bvh_words;
+	uint32_t lamp_bvh_pvs_gen;
 	uint64_t grid_generation, grid_key[2];
 } bake;
 static uint32_t lamp_words[LAMP_WORDS];
+static uint32_t dummy_lamp_bvh_words[1];
+static uint32_t cluster_pvs_gen;
 static struct
 {
 	struct xgpu_vulkan_lt2_light *still;
 	int still_count;
 } lt2d;
+
+static uint32_t pt_cluster_pvs_generation(void) { return cluster_pvs_gen; }
+static void lt2_bake_lamp_bvh_build(void)
+{
+	bake.lamp_bvh_words = dummy_lamp_bvh_words;
+	bake.lamp_bvh_pvs_gen = pt_cluster_pvs_generation();
+}
 
 #include "under_test.inc"
 

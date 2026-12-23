@@ -96,7 +96,7 @@ CONTROLS = [
     ("\tif (vector[2] < 0.0f)\n", "\tif (0)\n", "arithmetic"),
     # a BSP switched back to made again (a10's start: 0, 7, 0)
     ("\tif (world_rt.bsps[bsp_index].collision)\n\t{", "\tif (0)\n\t{", "frame"),
-    ("\t\tif (world_rt.bsps[bsp_index].render)\n", "\t\tif (0)\n", "render"),
+    ("\t\tif (world_rt.bsps[bsp_index].render)\n\t\t{", "\t\tif (0)\n\t\t{", "render"),
 ]
 
 

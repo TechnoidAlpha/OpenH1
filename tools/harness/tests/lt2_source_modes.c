@@ -20,22 +20,33 @@ static struct
 	struct xgpu_vulkan_buffer *texels, *texels_shown, *list, *lamps_shown, *lamps;
 	int sources_only, state, ready, shown, shown_held, seed, differ, list_mode, refreeze, save_pending, audit_pending;
 	int boxes_count, boxes_all, holding, letting, hold_whole, hold_scene_waits, have_lattice;
-	uint32_t room, texels_most, texels_bytes, audit_at, near_room, triangles;
+	int sources_settled_logged, lamp_written;
+	const char *sources_how;
+	uint32_t room, texels_most, texels_bytes, audit_at, near_room, triangles, lamps_bytes, lamp_count;
 	char audit_dir[2];
 	int present, lamps_uploaded, glows_measured, object_glows_measured, loading;
 	uint64_t made, inputs, near_made, near_wanted, grid_generation, hold_dropped, light_waited;
 	uint64_t hold_asked, hold_began, hold_moved, hold_said, letting_asked;
-	double hold_done, hold_most, steady, waited;
+	double hold_done, hold_most, steady, waited, audit_lattice;
 	unsigned count, samples, pass;
 } bake;
 static struct xgpu_vulkan_buffer buffers[5];
-static int have_inputs, near_ok, measurements;
+static int have_inputs, near_ok, measurements, pt_wavefront;
 static unsigned rendered_frames;
 static uint64_t serial_now, completed;
 static int allocated, fail_at;
 static struct xgpu_vulkan_buffer allocations[32];
 static uint64_t xgpu_vulkan_serial(void) { return serial_now; }
 static uint64_t xgpu_vulkan_completed(void) { return completed; }
+static int xgpu_vulkan_pt_wavefront(void) { return pt_wavefront; }
+static int xgpu_vulkan_pt_sources_only(void) { return bake.sources_only; }
+static void xgpu_vulkan_buffer_async_hint(int hint) { (void)hint; }
+static int xgpu_vulkan_lt2_copy(struct xgpu_vulkan_lt2_frame *f, struct xgpu_vulkan_buffer *src,
+	struct xgpu_vulkan_buffer *dst, uint32_t bytes)
+{
+	(void)f; (void)src; (void)dst; (void)bytes;
+	return 1;
+}
 static struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_buffer(uint32_t bytes)
 {
 	CHECK(bytes && allocated < 32, "unexpected allocation");

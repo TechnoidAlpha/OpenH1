@@ -35,7 +35,6 @@ lights' cells' upload put aside before a draw that reads them).
 #include "../xgpu_vulkan_post_shaders.c"
 #include "../xgpu_vulkan_inspect_shader.c"
 #include "../xgpu_vulkan_world_ao.c"
-#include "../xgpu_vulkan_rt.c"
 #include "../xgpu_vulkan.c"
 #include "../xgpu_vulkan_submit.c"
 #include "../xgpu_vulkan_resources.c"
@@ -100,6 +99,7 @@ uint16_t xgpu_vulkan_kernel_label(const char *text) { (void)text; return 0; }
 const char *xgpu_vulkan_kernel_label_text(uint16_t label) { (void)label; return ""; }
 void xgpu_vulkan_kernel_measured(double milliseconds) { (void)milliseconds; }
 void xgpu_vulkan_lt2_kernels_stop(void) {}
+VkShaderModule xgpu_vulkan_lt2_kernel(const char *source) { (void)source; return VK_NULL_HANDLE; }
 void xgpu_vulkan_lt2_prepare_progress(uint32_t *done, uint32_t *total) { if (done) *done = 0; if (total) *total = 0; }
 void xgpu_vulkan_lt2_cache_forget(void) {}
 void xgpu_vulkan_lt2_image_destroyed(const struct xgpu_vulkan_image *image) { (void)image; }
@@ -128,6 +128,37 @@ const char *xgpu_vulkan_lt_kernel_name(VkShaderModule module)
 {
 	(void)module;
 	return NULL;
+}
+
+/* the ray-traced scene (xgpu_vulkan_rt*.c): not made over the fake device */
+int xgpu_vulkan_rt_create(const struct xgpu_vulkan_rt_device *device)
+{
+	(void)device;
+	return 0;
+}
+
+void xgpu_vulkan_rt_destroy(void)
+{
+}
+
+VkDescriptorSetLayout xgpu_vulkan_rt_hit_layout(void)
+{
+	return VK_NULL_HANDLE;
+}
+
+VkDescriptorSet xgpu_vulkan_rt_hit_set(void)
+{
+	return VK_NULL_HANDLE;
+}
+
+VkAccelerationStructureKHR xgpu_vulkan_rt_scene(void)
+{
+	return VK_NULL_HANDLE;
+}
+
+VkAccelerationStructureKHR xgpu_vulkan_rt_scene_candidates(void)
+{
+	return VK_NULL_HANDLE;
 }
 
 /* the ray-traced scene's skinning's shader (xgpu_vulkan_stream.c): none
@@ -1342,7 +1373,9 @@ static VkResult VKAPI_CALL post_pipeline(VkDevice device, VkPipelineCache cache,
 	assert(info->pRasterizationState->cullMode == VK_CULL_MODE_NONE);
 	assert(!info->pDepthStencilState->depthTestEnable && !info->pDepthStencilState->depthWriteEnable);
 	assert(!info->pColorBlendState->pAttachments[0].blendEnable);
-	assert(rendering->colorAttachmentCount == 1 && rendering->pColorAttachmentFormats[0] == VK_FORMAT_B8G8R8A8_UNORM);
+	assert(rendering->colorAttachmentCount == 1 && rendering->pColorAttachmentFormats[0] ==
+		(info->pStages[1].module == post.pixel[XGPU_VULKAN_POST_SMAA_EDGES] ?
+		 VK_FORMAT_R8G8_UNORM : VK_FORMAT_B8G8R8A8_UNORM));
 	assert(!rendering->viewMask);
 	assert(rendering->depthAttachmentFormat == VK_FORMAT_UNDEFINED);
 	assert(rendering->stencilAttachmentFormat ==
@@ -1469,7 +1502,7 @@ static void post_test(void)
 	vk.stencil_format = VK_FORMAT_S8_UINT;
 	post_image(&target, 1, XGPU_VULKAN_FORMAT_BGRA8, 64, 48);
 	post_image(&color, 2, XGPU_VULKAN_FORMAT_BGRA8, 64, 48);
-	post_image(&edges, 3, XGPU_VULKAN_FORMAT_BGRA8, 64, 48);
+	post_image(&edges, 3, XGPU_VULKAN_FORMAT_RG8, 64, 48);
 	post_image(&weights, 4, XGPU_VULKAN_FORMAT_BGRA8, 64, 48);
 	post_image(&area, 5, XGPU_VULKAN_FORMAT_RGBA8, 160, 560);
 	post_image(&search, 6, XGPU_VULKAN_FORMAT_RGBA8, 64, 16);
