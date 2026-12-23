@@ -1796,7 +1796,6 @@ static int lt2d_air_prepare(struct xgpu_vulkan_lt2_frame *frame, struct lt2_air_
 		struct xgpu_vulkan_buffer *lamps = xgpu_vulkan_lt2_bake_lamps();
 		struct xgpu_vulkan_buffer *lamp_grid = xgpu_vulkan_lt2_pt_lamp_grid();
 		struct xgpu_vulkan_buffer *wf_counts = xgpu_vulkan_lt2_pt_wf_vis_counts(frame);
-		struct xgpu_vulkan_buffer *regir = xgpu_vulkan_lt2_pt_regir();
 		struct xgpu_vulkan_buffer *sharc = lt2d.air_sharc ? xgpu_vulkan_lt2_pt_sharc() : NULL;
 
 		own->air[1] = 1u;
@@ -1810,11 +1809,6 @@ static int lt2d_air_prepare(struct xgpu_vulkan_lt2_frame *frame, struct lt2_air_
 		{
 			xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_OWN_DIRECT + 0, wf_counts);
 			own->air[1] |= 8u;
-		}
-		if (regir)
-		{
-			xgpu_vulkan_lt2_set_buffer(frame, LT2_BUFFER_PT_SECONDARY_READ, regir);
-			own->air[1] |= 64u;
 		}
 		if (sharc)
 		{

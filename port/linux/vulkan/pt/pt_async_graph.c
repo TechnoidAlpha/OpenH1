@@ -552,10 +552,9 @@ uint32_t pt_async_graph_arm(struct xgpu_vulkan_lt2_frame *frame,
 	}
 	if ((lt2_pt.sharc_async_pending || (air_allowed && lt2_pt.sharc_on && lt2_pt.sharc_valid)) && lt2_pt.sharc)
 		g->kept_internal.buffers[LT2_BUFFER_OWN_STILL + 0] = lt2_pt.sharc;
-	if ((lt2_pt.regir_async_pending || (air_allowed && lt2_pt.regir_on)) && lt2_pt.regir)
-		g->kept_internal.buffers[LT2_BUFFER_PT_SECONDARY_READ] = lt2_pt.regir;
 	if (lt2_pt.regir_async_pending && lt2_pt.regir)
 	{
+		g->kept_internal.buffers[LT2_BUFFER_PT_SECONDARY_READ] = lt2_pt.regir;
 		g->kept_internal.buffers[LT2_BUFFER_OWN_STILL + 1] = xgpu_vulkan_lt2_bake_lamps();
 		g->kept_internal.buffers[LT2_BUFFER_OWN_MOVERS + 0] = xgpu_vulkan_lt2_bake_lamp_bvh();
 		if (lt2_pt.regir_async_has_pvs && lt2_pt.regir_cell_pvs)
