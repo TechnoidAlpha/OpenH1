@@ -945,7 +945,10 @@ vec3 volume_beams(ivec2 pixel, ivec2 texel, float seen)
             ((fog.plane.w - dot(fog.plane.xyz, eye)) > 0.0 || (fog.plane.w - dot(fog.plane.xyz, lamp)) > 0.0);
         for (int k = 0; k < steps; k++)
         {
-            float angle = mix(a0, a1, (float(k) + fract(offset + 0.618034 * float(k))) / float(steps));
+            // Uniformly shifted stratified quadrature: integrates smooth cone bell curves
+            // with near-zero texel-to-texel variance (periodic trapezoid) while keeping
+            // full IGN dithering across shadow discontinuities (zero marching bands).
+            float angle = mix(a0, a1, (float(k) + offset) / float(steps));
             float along = tan(angle), t = tc + h * along;
             vec3 x = eye + unit * t, to = lamp - x;
             float d2 = dot(to, to);

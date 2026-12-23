@@ -548,9 +548,10 @@ struct xgpu_vulkan_image *pt_denoise_run(
 		}
 	}
 	emit_reactive = (want_reactive && reblur_reactive != NULL && xgpu_vulkan_image_storage(reblur_reactive));
-	/* Wave 48C: Compact half-res 8 B/px RG32UI EnvBRDF cache (4.15 MB @ 1080p vs 33.18 MB
-	 * cold WF_IMG_PT_MAT), written by temporal@3 inner 4x4 anchors and read by atrous@5. */
-	want_half_env = (temporal_mode == REBLUR_TEMPORAL_MODE_QUAD);
+	/* Full-res EnvBRDF re-modulation preserves crisp per-pixel bump Fresnel and metallic
+	 * panel/bevel masks on glossy world floors (matte dielectrics r >= 0.35 and rough metals
+	 * r >= 0.55 are already folded into diffuse so only glossy pixels fetch WF_IMG_PT_MAT). */
+	want_half_env = 0;
 	if (want_half_env)
 		reblur_half_env = xgpu_vulkan_lt2_image(reblur_half_env, XGPU_VULKAN_FORMAT_RG32_UINT,
 			(frame->width + 1u) / 2u, (frame->height + 1u) / 2u);

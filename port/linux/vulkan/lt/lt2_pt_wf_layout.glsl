@@ -867,7 +867,7 @@ uvec4 wf_pack_world_bsp_partner_surf(ivec2 partner, uvec4 w_off, uvec4 g_off, ui
     bool rough_fold = glossy_s && !mirror_s && ((own.seed.w & WF_FLAG_ROUGH_SPEC_FOLD) != 0u) &&
         ((own.seed.w & WF_FLAG_PLAYABLE) != 0u) &&
         (((own.seed.w & WF_FLAG_RR) == 0u)
-            ? (rough >= 0.30)
+            ? ((rough >= 0.35 && f0_peak <= 0.15) || rough >= 0.55)
             : ((rough >= 0.55 && f0_peak <= 0.15) || rough >= 0.72));
     bool spec_el = glossy_s && !mirror_s && !rough_fold && rough >= 0.045;
     uint mat_tag = ((g_off.z ^ (g_off.z >> 7u)) & 0x1Fu) |
