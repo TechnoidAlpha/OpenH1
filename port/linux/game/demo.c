@@ -3257,6 +3257,28 @@ static void demo_playback_revert_stamp(
 		*stamp = stamp_before;
 }
 
+/* Clear stale/deleted unit handles in player_control during demo/Theater playback
+ * (where player_control_update() is skipped) so director/camera code never hits
+ * datum_get() on a recycled corpse or detached player unit. */
+static void demo_playback_sanitize_player_control(
+	void)
+{
+	short local_player_index;
+
+	for (local_player_index = 0; local_player_index < MAXIMUM_NUMBER_OF_LOCAL_PLAYERS; local_player_index++)
+	{
+		struct player_control *control = player_control_get(local_player_index);
+
+		if (!control)
+			continue;
+		if (control->unit_index != NONE &&
+			!object_try_and_get_and_verify_type(control->unit_index, _object_mask_unit))
+			control->unit_index = NONE;
+		if (control->target_object_index != NONE && !object_try_and_get(control->target_object_index))
+			control->target_object_index = NONE;
+	}
+}
+
 static boolean demo_playback_snapshot(
 	unsigned char const *bytes,
 	unsigned long length,
@@ -3299,6 +3321,7 @@ static boolean demo_playback_snapshot(
 	}
 	random_math_port_set_seeds(demo_read_u32(bytes + 8), demo_read_u32(bytes + 12));
 	demo_playback_revert_stamp(flags, seek, stamp_before, identifier_before);
+	demo_playback_sanitize_player_control();
 	return TRUE;
 }
 
@@ -3704,6 +3727,7 @@ static void demo_playback_tick_begin(
 				return;
 			}
 			demo_ranges_apply(bytes, length, FALSE, TRUE);
+			demo_playback_sanitize_player_control();
 		}
 		else if (type == 'S' && length >= 8)
 		{
@@ -4042,6 +4066,7 @@ static void demo_playback_open_records(
 				return;
 			}
 			demo_ranges_apply(bytes, length, FALSE, TRUE);
+			demo_playback_sanitize_player_control();
 		}
 		else
 			break;
@@ -4970,6 +4995,8 @@ void demo_tick_end(
 	if (demo_player.playing && demo_player.started)
 	{
 		demo_playback_tick_end(tick);
+		if (demo_player.playing)
+			demo_playback_sanitize_player_control();
 		if (demo_player.playing && demo_player.seek_exact_active)
 		{
 			if (demo_player.at_end)
