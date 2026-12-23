@@ -37,6 +37,9 @@ Live Wavefront Path Tracing Top-Level Orchestrator:
 #ifndef WF_READ_FLAG_SER_GLASS_CULL
 #define WF_READ_FLAG_SER_GLASS_CULL    4096
 #endif
+#ifndef WF_READ_FLAG_CAM_POSE_STILL
+#define WF_READ_FLAG_CAM_POSE_STILL    8192
+#endif
 
 extern void xgpu_vulkan_lt2_volume_set_sky_drawn(int drawn);
 
@@ -539,10 +542,18 @@ static int pt_wf_dispatch_resolve(struct xgpu_vulkan_lt2_frame *frame, const str
 		char half_key[64];
 		int half_cam_still = !memcmp(frame->pass->camera, frame->pass->previous, sizeof(frame->pass->camera)) &&
 			!memcmp(frame->pass->corners, frame->pass->previous_corners, sizeof(frame->pass->corners));
+		int half_pose_still = half_cam_still ||
+			(pt_camera_unjittered_equal(frame->pass->camera, frame->pass->previous) &&
+			 !memcmp(frame->pass->corners, frame->pass->previous_corners, sizeof(frame->pass->corners)));
 		uint32_t half_spec = (wf->seed[3] & 1u)
 			? ((di->use_quad_di ? 1u : 0u) | 2u | (half_cam_still ? 4u : 0u))
 			: 0u;
 		const char *half_kernel;
+
+		if (half_pose_still)
+			wf->read[3] |= WF_READ_FLAG_CAM_POSE_STILL;
+		else
+			wf->read[3] &= ~WF_READ_FLAG_CAM_POSE_STILL;
 
 		if (!(di->use_half_mat && di->use_half_reproj && di->use_guide_prev))
 		{

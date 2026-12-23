@@ -46,6 +46,7 @@ const bool SPEC_PREBUILT_GUIDE = (REBLUR_SPEC_MODE & 4u) != 0u;
 #define REBLUR_FLAG_WF_SURF        (1u << 3u)
 #define REBLUR_FLAG_REACTIVE_OUT   (1u << 4u)
 #define REBLUR_FLAG_HALF_ENV       (1u << 5u)
+#define REBLUR_FLAG_CAM_POSE_STILL (1u << 6u)
 #define REBLUR_PHASE_SHIFT         20u
 
 #define WF_PMAP_FIRST_RAY_MASK     0x007FFFFFu
@@ -763,7 +764,8 @@ void pt_eval_half_pixel(ivec2 q, uvec4 q_surf, ivec2 h0, bool need_spec, bool ch
 // or Phase 2 quad_di anchor reconstruction.
 void reblur_fetch_surface_history(
     ivec2 p, vec3 point, float depth, float expected, f16vec3 face,
-    bool world, bool is_fp, bool sg_has_spec, bool px_has_spec, bool want_thit, bool cam_still_r,
+    bool world, bool is_fp, bool sg_has_spec, bool px_has_spec, bool want_thit,
+    bool cam_still_r, bool cam_pose_still,
     uint self_oct_pk16, uint self_id_bits, vec2 prev_at,
     out bool have_hist, out f16vec3 d_hist, out f16vec3 s_hist_surf,
     out f16vec4 mom_hist, out float len_d_hist, out float len_s_surf, out float t_hit_prev)
@@ -1043,8 +1045,53 @@ void reblur_fetch_surface_history(
         }
     }
 
-    if (valid_mask == 0u)
-        return;
+    if (valid_mask == 0u || (cam_pose_still && w_sum < 0.25))
+    {
+        // Under stationary FSR/TAA Halton jitter, 2x2 reprojection can step across a 90-deg
+        // wall/floor crease or screen edge; rescue history from exact pixel p if same surface.
+        if (cam_pose_still && inside(p, pass.rectangle) && inside(p, pass.previous_corners))
+        {
+            vec2 len_rg = lt2_fetch(PT_IMG_REBLUR_LEN_PREV, p).rg;
+            uvec2 qg = lt2_fetch_uint(PT_IMG_REBLUR_GUIDE_PREV, p).xy;
+            uint len_pk = reblur_unpack_len_pk(len_rg.x);
+            if (len_pk != 0u && qg.x != 0u && (qg.y & 0x07FF0000u) == self_id_bits)
+            {
+                float prev_depth = uintBitsToFloat(qg.x);
+                if (abs(prev_depth - depth) <= max(0.025, 0.025 * depth))
+                {
+                    uint q_oct = qg.y & 0xFFFFu;
+                    bool n_ok = (q_oct == self_oct_pk16) ||
+                        (dot(face, f16vec3(lt2_unfold(unpackSnorm4x8(qg.y).xy))) > 0.90hf);
+                    if (n_ok)
+                    {
+                        d_hist = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_DIFF_PREV, p).rgb, vec3(0.0), vec3(65000.0)));
+                        vec4 mq_u = lt2_fetch(PT_IMG_REBLUR_MOM_PREV, p);
+                        mom_hist = f16vec4(
+                            float16_t(reblur_unpack_mom_y(mq_u.x)),
+                            float16_t(reblur_unpack_mom_var(mq_u.y)),
+                            px_has_spec ? float16_t(reblur_unpack_mom_y(mq_u.z)) : 0.0hf,
+                            px_has_spec ? float16_t(reblur_unpack_mom_var(mq_u.w)) : 0.0hf);
+                        len_d_hist = reblur_decode_len_d(len_pk);
+                        if (sg_has_spec && px_has_spec)
+                        {
+                            if (want_thit)
+                                t_hit_prev = reblur_unpack_thit8(len_rg.y);
+                            float ls_q = reblur_decode_len_s(len_pk);
+                            if (ls_q > 0.0)
+                            {
+                                s_hist_surf = f16vec3(clamp(lt2_fetch(PT_IMG_REBLUR_SPEC_PREV, p).rgb, vec3(0.0), vec3(65000.0)));
+                                len_s_surf = ls_q;
+                            }
+                        }
+                        have_hist = true;
+                        return;
+                    }
+                }
+            }
+        }
+        if (valid_mask == 0u)
+            return;
+    }
 
     t_hit_prev = (want_thit && w_thit > 1.0e-5) ? (th_acc / w_thit) : 0.0;
     if (valid_mask == 0xFu)
@@ -1157,14 +1204,15 @@ void reblur_fetch_surface_history(
             has_ms ? float16_t(reblur_unpack_mom_y(ms_u.x)) : 0.0hf,
             has_ms ? float16_t(reblur_unpack_mom_var(ms_u.y)) : 0.0hf);
         len_d_hist = ld_acc * inv_w;
-        if (w_depth_disc > 0.15 && w_sum < 0.85)
+        // Never let subpixel TAA/FSR jitter across a stationary 90-deg crease masquerade as disocclusion.
+        if (!cam_pose_still && w_depth_disc > 0.15 && w_sum < 0.85)
             len_d_hist = min(len_d_hist, mix(1.0, 20.0, w_sum));
         if (ws_sum > 1.0e-4)
         {
             float inv_ws = 1.0 / ws_sum;
             s_hist_surf = f16vec3(clamp(s_acc * inv_ws, vec3(0.0), vec3(65000.0)));
             len_s_surf = ls_acc * inv_ws;
-            if (w_depth_disc > 0.15 && ws_sum < 0.85)
+            if (!cam_pose_still && w_depth_disc > 0.15 && ws_sum < 0.85)
                 len_s_surf = min(len_s_surf, mix(1.0, 14.0, ws_sum));
         }
     }
@@ -1800,6 +1848,7 @@ void main()
         all(equal(pass.camera[1].xyz, pass.previous[1].xyz)) &&
         all(equal(pass.camera[2].xyz, pass.previous[2].xyz)) &&
         all(equal(pass.camera[3].xyz, pass.previous[3].xyz));
+    bool cam_pose_still = cam_still_r || (world && ((own.seed.w & REBLUR_FLAG_CAM_POSE_STILL) != 0u));
     bool need_view_point = !quad_di || !cam_still_r;
     vec3 view_ray = need_view_point ? lt2_pixel_ray(p, owner_for_ray) : vec3(0.0);
     float expected = (cam_still_r || is_fp)
@@ -2095,15 +2144,25 @@ void main()
         if (cam_still_r)
             got_prev = true;
         else
+        {
             got_prev = previous_pixel_subpixel(p, point_p3, owner_for_ray, motion_word, prev_at);
+            if (!got_prev && cam_pose_still)
+            {
+                prev_at = vec2(p) + 0.5;
+                got_prev = true;
+            }
+        }
     }
     if (got_prev)
     {
-        px_vel = cam_still_r ? 0.0 : length(prev_at - (vec2(p) + 0.5));
+        // Stationary camera under TAA/FSR jitter has zero true world velocity; do not let
+        // +-0.8 px Halton subpixel shifts trip vel_cap_d or motion disocclusion penalties.
+        px_vel = cam_pose_still ? 0.0 : length(prev_at - (vec2(p) + 0.5));
         bool want_thit_p3 = sg_has_spec && px_has_spec && (roughness < 0.26hf);
         reblur_fetch_surface_history(
             p, point_p3, depth, expected, face,
-            world, is_fp, sg_has_spec, px_has_spec, want_thit_p3, cam_still_r,
+            world, is_fp, sg_has_spec, px_has_spec, want_thit_p3,
+            cam_still_r, cam_pose_still,
             guide_key & 0xFFFFu, guide_key & 0x07FF0000u, prev_at,
             have_hist, d_hist, s_hist_surf, mom_hist,
             len_d_hist, len_s_surf, t_hit_prev);
@@ -2872,12 +2931,12 @@ void main()
             if ((recon_flags & RECON_HAS_FB_D) != 0u && len_d_hist < 4.0)
             {
                 alpha_eff_d = max(alpha_eff_d, 0.25);
-                len_d_next = (!cam_still_r) ? min(len_d_hist, 6.0) : min(len_d_hist, 12.0);
+                len_d_next = (!cam_pose_still) ? min(len_d_hist, 6.0) : min(len_d_hist, 12.0);
             }
             else
             {
                 alpha_eff_d = 0.0;
-                len_d_next = (!cam_still_r) ? min(len_d_hist, 12.0) : len_d_hist;
+                len_d_next = (!cam_pose_still) ? min(len_d_hist, 12.0) : len_d_hist;
                 fast_Y_d = max(float(mom_hist.x), 0.0);
                 lag_d = 0.0;
             }
@@ -2968,7 +3027,7 @@ void main()
         }
 
         float max_len_s = is_fp ? (quad_di ? 10.0 : 6.0)
-            : mix(cam_still_r ? 18.0 : (quad_di ? 14.0 : 12.0), quad_di ? 28.0 : 24.0, clamp(float(roughness), 0.0, 1.0));
+            : mix(cam_pose_still ? 18.0 : (quad_di ? 14.0 : 12.0), quad_di ? 28.0 : 24.0, clamp(float(roughness), 0.0, 1.0));
         float len_inc_s = (quad_di && !px_active) ? 0.5 : 1.0;
         len_s_next = have_spec_hist ? min(len_s_hist + len_inc_s, max_len_s) : 1.0;
         float alpha_slow_s = 1.0 / max(len_s_next, 1.0);
@@ -3022,12 +3081,12 @@ void main()
                 if ((recon_flags & RECON_HAS_FB_S) != 0u && len_s_hist < 4.0)
                 {
                     alpha_eff_s = max(alpha_eff_s, 0.25);
-                    len_s_next = (!cam_still_r) ? min(len_s_hist, 6.0) : min(len_s_hist, 12.0);
+                    len_s_next = (!cam_pose_still) ? min(len_s_hist, 6.0) : min(len_s_hist, 12.0);
                 }
                 else
                 {
                     alpha_eff_s = 0.0;
-                    len_s_next = (!cam_still_r) ? min(len_s_hist, 12.0) : len_s_hist;
+                    len_s_next = (!cam_pose_still) ? min(len_s_hist, 12.0) : len_s_hist;
                     fast_Y_s = fast_Ys_hist;
                     lag_s = 0.0;
                 }

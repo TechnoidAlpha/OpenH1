@@ -462,6 +462,10 @@ struct xgpu_vulkan_image *pt_denoise_run(
 
 	cam_cont = pt_camera_continuity_current();
 	cam_cut = frame->cut || (cam_cont && cam_cont->initialized && cam_cont->is_cut);
+	if ((cam_cont && cam_cont->initialized && cam_cont->is_still) ||
+		(frame->pass && pt_camera_unjittered_equal(frame->pass->camera, frame->pass->previous) &&
+		 !memcmp(frame->pass->corners, frame->pass->previous_corners, sizeof(frame->pass->corners))))
+		mode_flags |= REBLUR_FLAG_CAM_POSE_STILL;
 	reuse = (uint32_t)(valid && !cam_cut && number == last + 1 &&
 		width == frame->width && height == frame->height &&
 		spec_wf == last_wf_surf &&

@@ -1922,7 +1922,8 @@ void main()
                 f16vec3 prev_L = f16vec3(0.0), prev_ns = wf_to_f16_nrm(v_n);
                 float prev_W = 0.0, previous_energy = 0.0;
                 uint prev_M = 0u, prev_meta = 0u;
-                uint gi_max_m = (cam_still_global && surf0.w == 0u) ? 16u : 6u;
+                bool gi_pose_still = cam_still_global || ((own.read.w & 8192) != 0);
+                uint gi_max_m = (gi_pose_still && surf0.w == 0u) ? 16u : 6u;
                 if (can_gi_hist)
                 {
                     vec4 tmp_pos; vec3 tmp_ns, tmp_L; uint tmp_M; float tmp_W; bool prev_elig;
