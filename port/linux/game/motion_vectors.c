@@ -321,20 +321,9 @@ boolean motion_vectors_window_begin(short local_player_index, boolean eligible, 
 		return FALSE;
 	}
 	if (technique || reconstructed)
-	{
-		float dof_x = 0.0f, dof_y = 0.0f;
-
 		motion_vectors_jitter(motion_vectors.frame, &jitter_x, &jitter_y);
-		if (theater_cinema_dof_jitter(&dof_x, &dof_y))
-		{
-			jitter_x += dof_x;
-			jitter_y += dof_y;
-		}
-	}
 	else if (!photo_mode_dof_jitter(&jitter_x, &jitter_y))
-	{
 		theater_cinema_dof_jitter(&jitter_x, &jitter_y);
-	}
 	if (!halo_motion_window(technique || reconstructed ? TRUE : HALO_MOTION_PREVIOUS, jitter_x, jitter_y))
 		return FALSE;
 	slot = &motion_vectors.windows[local_player_index];

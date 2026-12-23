@@ -81,6 +81,7 @@ symbols in this file:
 #include "sim_rate.h" /* port: port/linux/game/sim_rate.c */
 #include "network_standard.h" /* port: network_standard_agreed_rate (port/linux/game/network_standard.c) */
 #include "mcc_game_speed.h" /* port: port/linux/game/mcc_game_speed.c */
+#include "demo.h" /* port: port/linux/game/demo.h */
 /* port/linux/game/network_distributed.c's */
 void network_distributed_tick(void);
 /* port: port/linux/game/network_clock.c */
@@ -708,6 +709,15 @@ void game_time_update(
 			gives it a step's; a 30th of a second in a float is not one tick
 			exactly), so that what runs once a frame (aiming) sees the game's
 			time; game_speed has no effect */
+			if ((demo_playback_seeking() || demo_playback_stepping()) && time_delta_sec > 0.f)
+			{
+				/* Advance strictly to the end of the current/next single tick (1 full
+				tick at 30/60/120 Hz) with zero leftover_dt carry, so exact seeking,
+				single-tick stepping, and offline clip export never overshoot or leave
+				a half-open tick. */
+				steps_elapsed = substep_count - sim_substep_next();
+				game_time_globals->leftover_dt = 0.f;
+			}
 			if (halo_fixed_step() && game_connection() == _game_connection_local && time_delta_sec > 0.f)
 			{
 				steps_elapsed = 1;
@@ -843,6 +853,8 @@ void game_time_update(
 					game_time_substeps.boundary_waits = 0;
 					/* port: (debug.network_test_step_cost) */
 					network_test_step_cost();
+					if (!game_time_globals->active)
+						break;
 				}
 				/* port: the open tick copied as its last sub-step left it, once
 				(port/linux/game/demo.c) */

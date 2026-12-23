@@ -4876,9 +4876,18 @@ void main_loop(
 						{
 							int ff_ticks = demo_playback_fast_forward_ticks();
 
-							game_time_set_speed(1.0f);
 							while (ff_ticks-- > 0 && demo_playback_seeking())
+							{
+								game_time_set_speed(1.0f);
 								game_time_update(1.001f / TICKS_PER_SECOND);
+							}
+						}
+						else if (demo_playback_stepping())
+						{
+							/* Advance a paused single-tick step or offline clip export tick
+							immediately in 1 frame regardless of render framerate (e.g. 400+ fps). */
+							game_time_set_speed(1.0f);
+							game_time_update(1.001f / TICKS_PER_SECOND);
 						}
 						else
 						{

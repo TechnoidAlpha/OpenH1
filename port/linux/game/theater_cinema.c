@@ -60,6 +60,7 @@ void xgpu_backend_photo_mode(unsigned int active, unsigned int sample_index, uns
 #define THEATER_CINEMA_EXPORT_BOUNCES 3u
 #define THEATER_CINEMA_SEEK_WAIT_MAX 180
 #define THEATER_CINEMA_STEP_WAIT_MAX 12
+#define THEATER_CINEMA_RENAME_WAIT_MAX 600
 
 /* Exact same 9 A/B settings switched via config_set_for_run() as photo_mode.c
 (never written to config.toml; always restored on theater_cinema_reset()). */
@@ -169,10 +170,12 @@ static struct
 	long export_sim_rate;
 	int export_seek_wait;
 	int export_step_wait;
+	int export_rename_wait;
 	unsigned int export_sample_index;
 	unsigned int export_target_spp;
 	unsigned int export_bounces;
 	int export_fps;
+	char export_pending_png[128];
 	char export_map_name[128];
 	char export_timestamp[32];
 	char export_folder[512];
@@ -183,9 +186,9 @@ static struct
 	FALSE, FALSE, 0L, 0L, THEATER_EXPORT_SPP_DEFAULT_INDEX,
 	FALSE, _theater_export_idle, FALSE, FALSE, FALSE,
 	0L, 0L, 0L, 0L, 0L, 30L,
-	0, 0,
+	0, 0, 0,
 	0u, 4u, THEATER_CINEMA_EXPORT_BOUNCES, THEATER_CINEMA_EXPORT_FPS,
-	{ 0 }, { 0 }, { 0 }
+	{ 0 }, { 0 }, { 0 }, { 0 }
 };
 
 /* ---------- helpers */
@@ -433,6 +436,11 @@ static void cinema_export_finish_internal(boolean cancelled, char *toast_out, un
 	cinema.export_sample_index = 0u;
 	cinema.export_seek_wait = 0;
 	cinema.export_step_wait = 0;
+	cinema.export_rename_wait = 0;
+	cinema.export_pending_png[0] = '\0';
+	cinema.dof_jitter_active = FALSE;
+	cinema.dof_jitter_x = 0.0f;
+	cinema.dof_jitter_y = 0.0f;
 
 	if (demo_playing())
 		demo_playback_set_paused(was_paused);
@@ -761,15 +769,23 @@ void theater_cinema_apply_dof_jitter(struct render_window *window, unsigned int 
 	tan_half_h = tan_half_v * aspect;
 	if (tan_half_v > 1.0e-4f && tan_half_h > 1.0e-4f && width > 1.0f && height > 1.0f)
 	{
-		cinema.dof_jitter_x = -(lens_x / (focus_wu * tan_half_h)) * (width * 0.5f);
-		cinema.dof_jitter_y = +(lens_y / (focus_wu * tan_half_v)) * (height * 0.5f);
+		float scale[2] = { 1.0f, 1.0f };
+
+		halo_screen_scale_axes(scale);
+		/* Per xgpu_vulkan_lt_drawn_camera:
+		   middle = forward - right * tan_half_h * (2*jx/W) + up * tan_half_v * (2*jy/H)
+		   and halo_motion_window divides jitter by screen scale.
+		   Locking eye + focus_wu * middle == eye0 + focus_wu * forward for
+		   eye = eye0 + right * lens_x + up * lens_y requires +x, -y in display pixels. */
+		cinema.dof_jitter_x = +(lens_x / (focus_wu * tan_half_h)) * (width * scale[0] * 0.5f);
+		cinema.dof_jitter_y = -(lens_y / (focus_wu * tan_half_v)) * (height * scale[1] * 0.5f);
 		cinema.dof_jitter_active = TRUE;
 	}
 }
 
 int theater_cinema_dof_jitter(float *out_x, float *out_y)
 {
-	if (!cinema.dof_jitter_active)
+	if (!cinema.dof_jitter_active || !cinema.export_active || !demo_playing() || photo_mode_active())
 		return 0;
 	if (out_x)
 		*out_x = cinema.dof_jitter_x;
@@ -855,7 +871,10 @@ void theater_cinema_emit_stream(void)
 {
 	if (cinema.export_active && cinema_pt_is_on() && !cinema.ab_classic)
 	{
-		unsigned int sample = (cinema.export_phase == _theater_export_accumulating) ? cinema.export_sample_index : 0u;
+		/* Emit sample 0 while seeking, stepping, or waiting for the async PNG
+		writer to finish renaming, so PT does not wastefully re-accumulate. */
+		unsigned int sample = (cinema.export_phase == _theater_export_accumulating &&
+			!cinema.export_pending_png[0]) ? cinema.export_sample_index : 0u;
 
 		xgpu_backend_photo_mode(1u, sample, cinema.export_bounces, cinema_dof_flags());
 	}
@@ -1085,6 +1104,8 @@ boolean theater_cinema_export_start(char const *map_name, long current_tick,
 		cinema.export_sim_rate = TICKS_PER_SECOND;
 	cinema.export_seek_wait = 0;
 	cinema.export_step_wait = 0;
+	cinema.export_rename_wait = 0;
+	cinema.export_pending_png[0] = '\0';
 	cinema.export_sample_index = 0u;
 	cinema.export_target_spp = (unsigned int)theater_cinema_export_spp();
 	cinema.export_bounces = THEATER_CINEMA_EXPORT_BOUNCES;
@@ -1092,9 +1113,11 @@ boolean theater_cinema_export_start(char const *map_name, long current_tick,
 	snprintf(cinema.export_map_name, sizeof(cinema.export_map_name), "%s", map_name ? map_name : "");
 	snprintf(cinema.export_folder, sizeof(cinema.export_folder), "%s", candidate);
 
-	/* Pause first so demo_playback_seek_to_tick() executes cleanly in paused mode
-	(calling set_paused(TRUE) AFTER seek would cancel demo.c's seek step_ticks). */
+	/* Pause first so demo_playback_seek_exact() executes cleanly in paused mode
+	(calling set_paused(TRUE) AFTER seek would cancel demo.c's seek step_ticks),
+	and mute audio immediately even when in_tick == current_tick. */
 	demo_playback_set_paused(TRUE);
+	sound_pause(TRUE);
 	if (in_tick != current_tick)
 	{
 		demo_playback_seek_exact(in_tick);
@@ -1199,33 +1222,46 @@ boolean theater_cinema_export_update(long current_tick, boolean demo_seeking,
 		cinema.export_phase = _theater_export_accumulating;
 	}
 
-	/* 3. If a PNG capture was queued on the previous frame, harvest and rename it. */
+	/* 3. If a PNG capture was queued on the previous frame, wait for the async
+	host screenshot thread to finish writing <name>.part -> <name> and rename
+	it atomically to frame_%06ld.png (matching rt_export.c's retry pattern). */
 	if (cinema.export_capture_pending)
 	{
-		char saved_name[128];
+		if (!cinema.export_pending_png[0])
+		{
+			if (!halo_screenshot_png_taken(cinema.export_pending_png,
+				(unsigned long)sizeof(cinema.export_pending_png)))
+			{
+				return FALSE;
+			}
+			cinema.export_rename_wait = 0;
+			if (!cinema.export_pending_png[0])
+			{
+				platform_log("theater_cinema: screenshot capture failed for frame %ld", cinema.export_frame_index);
+				cinema.export_capture_pending = FALSE;
+			}
+		}
 
-		if (!halo_screenshot_png_taken(saved_name, (unsigned long)sizeof(saved_name)))
-			return FALSE;
-
-		cinema.export_capture_pending = FALSE;
-		if (saved_name[0])
+		if (cinema.export_pending_png[0])
 		{
 			char src_path[640];
 			char dst_path[640];
 
-			if (snprintf(src_path, sizeof(src_path), "%s/%s", cinema.export_folder, saved_name) < (int)sizeof(src_path) &&
+			if (snprintf(src_path, sizeof(src_path), "%s/%s", cinema.export_folder, cinema.export_pending_png) < (int)sizeof(src_path) &&
 				snprintf(dst_path, sizeof(dst_path), "%s/frame_%06ld.png", cinema.export_folder, cinema.export_frame_index) < (int)sizeof(dst_path))
 			{
 				if (rename(src_path, dst_path) != 0)
 				{
-					platform_log("theater_cinema: rename failed (%s -> %s, errno=%d)",
+					cinema.export_rename_wait++;
+					if (cinema.export_rename_wait < THEATER_CINEMA_RENAME_WAIT_MAX)
+						return FALSE;
+					platform_log("theater_cinema: rename timed out (%s -> %s, errno=%d)",
 						src_path, dst_path, errno);
 				}
 			}
-		}
-		else
-		{
-			platform_log("theater_cinema: screenshot capture failed for frame %ld", cinema.export_frame_index);
+			cinema.export_pending_png[0] = '\0';
+			cinema.export_rename_wait = 0;
+			cinema.export_capture_pending = FALSE;
 		}
 
 		cinema.export_frame_index++;

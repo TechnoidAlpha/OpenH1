@@ -4413,24 +4413,19 @@ static void theater_input_update(const struct platform_input_state *input, const
 		platform_video_window_size(&win_w, &win_h);
 		if (win_w <= 0 || win_h <= 0)
 			platform_video_drawable_size(&win_w, &win_h);
-#ifndef HALO_GUEST
+		if (win_w > 0 && win_h > 0)
 		{
-			float mx = 0.0f, my = 0.0f;
-
-			SDL_GetMouseState(&mx, &my);
-			if (win_w > 0 && win_h > 0)
+			if (input->mouse_pos_valid)
 			{
-				theater_cursor_norm_x = theater_clamp_01(mx / (float)win_w);
-				theater_cursor_norm_y = theater_clamp_01(my / (float)win_h);
+				theater_cursor_norm_x = theater_clamp_01(input->mouse_x / (float)win_w);
+				theater_cursor_norm_y = theater_clamp_01(input->mouse_y / (float)win_h);
+			}
+			else if (!cursor_just_released)
+			{
+				theater_cursor_norm_x = theater_clamp_01(theater_cursor_norm_x + input->mouse_dx / (float)win_w);
+				theater_cursor_norm_y = theater_clamp_01(theater_cursor_norm_y + input->mouse_dy / (float)win_h);
 			}
 		}
-#else
-		if (!cursor_just_released && win_w > 0 && win_h > 0)
-		{
-			theater_cursor_norm_x = theater_clamp_01(theater_cursor_norm_x + input->mouse_dx / (float)win_w);
-			theater_cursor_norm_y = theater_clamp_01(theater_cursor_norm_y + input->mouse_dy / (float)win_h);
-		}
-#endif
 	}
 
 	pthread_mutex_lock(&mouse_lock);

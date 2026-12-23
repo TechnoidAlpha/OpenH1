@@ -226,6 +226,8 @@ void demo_playback_seek_to_tick(long target_tick);
 void demo_playback_seek_exact(long target_tick);
 /* TRUE while exact-tick fast-forward seeking is in progress. */
 boolean demo_playback_seeking(void);
+/* TRUE while a single-tick step (paused step or offline clip export) is pending. */
+boolean demo_playback_stepping(void);
 /* Number of simulation ticks to fast-forward immediately on this frame (up to 45), or 0. */
 int demo_playback_fast_forward_ticks(void);
 /* Set playback speed (clamped to 0.1..8.0) and paused state. */

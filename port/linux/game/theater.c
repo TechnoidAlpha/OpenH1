@@ -146,9 +146,6 @@ static struct
 	float last_cam_hfov_deg;
 	boolean last_cam_valid;
 
-	/* Monotonic sample index for live playback thin-lens DoF */
-	unsigned int live_dof_sample;
-
 	/* Interactive scrubber & clickable button rects (in viewport pixels) */
 	struct theater_ui_rect bar_rect;
 	struct theater_ui_rect btn_rects[NUMBER_OF_THEATER_BUTTONS];
@@ -609,7 +606,7 @@ static void theater_seed_free_cam(void)
 	}
 	theater.free_yaw = atan2f(fwd.j, fwd.i);
 	theater.free_pitch = asinf(theater_clamp(fwd.k, -0.999f, 0.999f));
-	theater.free_roll = 0.0f;
+	theater.free_roll = theater.last_cam_valid ? theater.last_cam_roll : 0.0f;
 	theater.free_target_yaw = theater.free_yaw;
 	theater.free_target_pitch = theater.free_pitch;
 	theater.free_vel.i = theater.free_vel.j = theater.free_vel.k = 0.0f;
@@ -644,6 +641,8 @@ static void theater_do_toggle_spline(void)
 	if (theater_spline_enabled())
 	{
 		theater_spline_set_enabled(FALSE);
+		if (theater.camera_mode == _theater_camera_free)
+			theater_seed_free_cam();
 		theater_toast("SPLINE PATH: OFF");
 	}
 	else if (theater_spline_count() < 2)
@@ -836,6 +835,16 @@ void theater_update(boolean main_menu_loaded)
 
 	if (photo_mode_active() || ui_widgets_active() || console_is_active() || network_chat_typing())
 	{
+		if (theater_cinema_export_active())
+		{
+			char toast[128];
+
+			toast[0] = '\0';
+			theater_cinema_export_cancel(toast, sizeof(toast));
+			if (toast[0])
+				theater_toast(toast);
+			theater.user_paused = game_time_initialized() ? game_time_get_paused() : FALSE;
+		}
 		theater.needs_edge_sync = TRUE;
 		theater.dragging_bar = FALSE;
 		if (photo_mode_active())
@@ -868,11 +877,12 @@ void theater_update(boolean main_menu_loaded)
 		if (in.clip_export && !theater.prev_clip_export)
 		{
 			theater_cinema_export_cancel(toast, sizeof(toast));
+			theater.user_paused = game_time_initialized() ? game_time_get_paused() : FALSE;
 			theater_toast(toast[0] ? toast : "CLIP EXPORT CANCELLED");
 		}
-		else
+		else if (theater_cinema_export_update(st.ticks, demo_playback_seeking(), st.at_end, toast, sizeof(toast)))
 		{
-			theater_cinema_export_update(st.ticks, demo_playback_seeking(), st.at_end, toast, sizeof(toast));
+			theater.user_paused = game_time_initialized() ? game_time_get_paused() : FALSE;
 			if (toast[0])
 				theater_toast(toast);
 		}
@@ -1138,7 +1148,9 @@ void theater_apply_camera(struct render_window *window)
 		real_point3d sp_pos;
 		float sp_yaw, sp_pitch, sp_roll, sp_fov;
 		int sp_dof = _photo_mode_dof_off;
-		float exact_tick = (float)st.ticks + (float)render.time_delta_since_tick_sec * (float)TICKS_PER_SECOND;
+		float frac = (st.paused || theater_cinema_export_active() || demo_playback_seeking()) ?
+			0.0f : (float)game_time_get_tick_fraction();
+		float exact_tick = (float)st.ticks + theater_clamp(frac, 0.0f, 1.0f);
 
 		if (theater_spline_evaluate(exact_tick, &sp_pos, &sp_yaw, &sp_pitch, &sp_roll, &sp_fov, &sp_dof))
 		{
@@ -1253,18 +1265,13 @@ void theater_apply_camera(struct render_window *window)
 	}
 	theater.last_cam_valid = TRUE;
 
-	/* Live PT Cinematography follow-focus & thin-lens DoF aperture jitter */
+	/* Live PT Cinematography follow-focus & thin-lens DoF aperture jitter.
+	Thin-lens aperture jitter only runs in unbiased PT mode (clip export) so
+	live DLSS-RR / FSR / TAA sub-pixel jitter is never corrupted. */
 	theater_cinema_update_focus(&window->rasterizer_camera.position, &window->rasterizer_camera.forward,
 		has_target, has_target ? &target_pos : NULL);
-	if (theater_cinema_export_get_status(&export_st) && export_st.active)
+	if (theater_cinema_pt_native() && theater_cinema_export_get_status(&export_st) && export_st.active)
 		dof_sample = export_st.sample_index;
-	else if (theater_cinema_dof_preset() != _photo_mode_dof_off)
-	{
-		theater.live_dof_sample++;
-		if (theater.live_dof_sample == 0u)
-			theater.live_dof_sample = 1u;
-		dof_sample = theater.live_dof_sample;
-	}
 	theater_cinema_apply_dof_jitter(window, dof_sample);
 }
 

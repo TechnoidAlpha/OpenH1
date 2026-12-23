@@ -1878,6 +1878,7 @@ void vkstream_world_ao_prepass(void *context, const struct xgpu_stream_world_ao_
 		int32_t whole[1][4];
 
 		vkstream_post_3d_view = 0;
+		vkstream_sky.deferred_drawn = 0;
 		vkstream_hud_batch_flush();
 		vkstream_hud_batch_frame_reset();
 		vkstream_pt_prepass_depth_clear_flush(0);
@@ -2578,6 +2579,7 @@ void vkstream_world_ao_prepass(void *context, const struct xgpu_stream_world_ao_
 	/* (_NONE: the surfaces read 1) */
 	vkstream_pt_prepass_depth_clear_flush(0);
 	vkstream_pt_deferred_flush();
+	vkstream_sky.deferred_drawn = 0;
 	vkstream_prepass.primed_depth = 0;
 	vkstream_prepass.direct_depth = 0;
 	vkstream_prepass.primary_drawn = 0;

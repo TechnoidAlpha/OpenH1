@@ -3554,24 +3554,11 @@ static void demo_playback_track_highlights(
 static void demo_playback_apply_seek_speed(
 	void)
 {
-	long current_tick;
-	long remaining;
-	real seek_speed;
-
 	if (!demo_player.seek_exact_active || !game_time_initialized())
 		return;
-	current_tick = (demo_player.seek_block != NONE) ?
-		(long)demo_player.blocks[demo_player.seek_block].position : demo_player.ticks;
-	remaining = demo_player.seek_target_tick - current_tick;
-	/* game_time_update caps local ticks/frame at 7; ramp down near the target so
-	multi-tick frames never overshoot seek_target_tick even without a main.c loop. */
-	if (remaining > 8)
-		seek_speed = 30.0f;
-	else if (remaining > 4)
-		seek_speed = 2.0f;
-	else
-		seek_speed = 1.0f;
-	game_time_set_speed(seek_speed);
+	/* main.c drives exact 1-tick steps up to 45/frame while demo_playback_seeking()
+	is TRUE; keeping game_time speed at 1.0 prevents multi-tick overshoots. */
+	game_time_set_speed(1.0f);
 }
 
 static void demo_playback_seek_finish(
@@ -3586,6 +3573,9 @@ static void demo_playback_seek_finish(
 		game_time_set_speed(demo_player.speed);
 		game_time_set_paused(pause_after);
 	}
+	/* Flush impulses queued during silent fast-forward so resuming playback
+	never triggers a burst of simultaneous gunshots/explosions. */
+	sound_stop_all();
 	sound_pause(pause_after);
 }
 
@@ -4492,6 +4482,12 @@ boolean demo_playback_seeking(
 	void)
 {
 	return demo_player.playing && demo_player.started && demo_player.seek_exact_active;
+}
+
+boolean demo_playback_stepping(
+	void)
+{
+	return demo_player.playing && demo_player.started && demo_player.step_ticks > 0;
 }
 
 int demo_playback_fast_forward_ticks(
