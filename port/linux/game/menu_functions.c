@@ -843,6 +843,17 @@ static boolean setting_text(char const *name, char *text, unsigned int size, boo
 	return FALSE;
 }
 
+static short settings_pending_find(char const *name);
+
+static char const *pt_default_temporal_aa(void)
+{
+	if (halo_temporal_dlss_drawn())
+		return "dlss";
+	if (halo_temporal_upscale_drawn())
+		return "fsr";
+	return NULL;
+}
+
 static boolean setting_write(char const *name, char const *value)
 {
 	char folder[1024];
@@ -858,8 +869,22 @@ static boolean setting_write(char const *name, char const *value)
 		return render_resolution_write(value);
 	if (!strcmp(name, "display.ray_traced_lighting"))
 	{
-		if (!setting_config_write("display.graphics", !strcmp(value, "true") ? "enhanced" : "classic"))
+		boolean enabling = !strcmp(value, "true");
+
+		if (!setting_config_write("display.graphics", enabling ? "enhanced" : "classic"))
 			return FALSE;
+		if (enabling && settings_pending_find("display.temporal_aa") == NONE)
+		{
+			char aa[64] = "";
+			char const *best_aa = pt_default_temporal_aa();
+
+			if (best_aa && (!config_text("display.temporal_aa", aa, sizeof(aa)) || !aa[0] || !strcmp(aa, "off")))
+			{
+				setting_config_write("display.temporal_aa", best_aa);
+				if (settings_pending_find("display.render_scale") == NONE)
+					setting_config_write("display.render_scale", "0");
+			}
+		}
 		return setting_config_write(name, value);
 	}
 	if (strncmp(name, "profile.", 8))
@@ -2973,7 +2998,8 @@ static void settings_pending_write(boolean finish)
 		{
 			struct settings_pending const *entry = &settings_pending.entries[index];
 
-			if ((pass == 0) != !strcmp(entry->name, "display.graphics"))
+			if ((pass == 0) != (!strcmp(entry->name, "display.graphics") ||
+				!strcmp(entry->name, "display.ray_traced_lighting")))
 				continue;
 			if (setting_write(entry->name, entry->value))
 				platform_log("menus: %s = %s", entry->name, entry->value);
