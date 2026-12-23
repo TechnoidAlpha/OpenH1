@@ -46,6 +46,7 @@ layout(constant_id = 0) const uint REBLUR_SPEC_FLAGS = 0u;
 #define SPEC_STEP1_LDS     ((REBLUR_SPEC_FLAGS & 2u) != 0u)
 #define SPEC_WIDE_DIAG     ((REBLUR_SPEC_FLAGS & 4u) != 0u)
 
+#define REBLUR_FLAG_QUAD_DI        (1u << 0u)
 #define REBLUR_FLAG_HALF_ENV       (1u << 5u)
 #define REBLUR_FLAG_COMPOSE_OUT    (1u << 15u)
 #define REBLUR_FLAG_COMPOSE_CLEAR  (1u << 16u)
@@ -365,16 +366,24 @@ uint wg_or_flags(bool present, bool has_spec)
     return any_s;
 }
 
+// Must match reblur_decode_len_4() in lt2_pt_reblur_temporal.comp.
+float reblur_decode_len_4(uint lo)
+{
+    if (lo <= 4u)
+        return float(lo);
+    if (lo == 15u)
+        return 28.0;
+    return float(lo - 2u) * 2.0;
+}
+
 float reblur_decode_len_d(uint e)
 {
-    uint lo = e & 0xFu;
-    return (lo <= 1u) ? float(lo) : float(lo) * 2.0;
+    return reblur_decode_len_4(e & 0xFu);
 }
 
 float reblur_decode_len_s(uint e)
 {
-    uint hi = (e >> 4u) & 0xFu;
-    return (hi <= 1u) ? float(hi) : float(hi) * 2.0;
+    return reblur_decode_len_4((e >> 4u) & 0xFu);
 }
 
 uint reblur_unpack_len_pk(float u)
@@ -817,9 +826,9 @@ void main()
 
         // Wave 24B + 47B: Independent diffuse & specular converged adaptive tap skip
         // (HALO_REBLUR_FAST=1 default ON; own.seed.w bit 26 REBLUR_FLAG_NO_FAST disables).
-        // Decoupling skip_diff from skip_spec lets converged diffuse skip all 4 wide DIFF_PREV
-        // taps even when specular filters (and vice versa), while keeping dark-end additive floors
-        // tight so noisy low-luma shadowed surfaces still receive wide filtering.
+        // Perceptually tight dark-end floors (0.00010/0.00006) and quad_di-aware sample counts
+        // ensure shadowed floors/corridors keep wide filtering until grain is invisible in sRGB.
+        bool quad_di = (own.seed.w & REBLUR_FLAG_QUAD_DI) != 0u;
         bool skip_diff = false;
         bool skip_wide = false;
 #if HALO_REBLUR_FAST
@@ -828,31 +837,40 @@ void main()
         {
             if (step_size >= 5)
             {
-                if (len_d >= 8.0)
-                    skip_diff = (center_sd <= 0.045 * y_p_d + 0.0004);
-                if (filter_spec && len_s >= 8.0 && center_ss <= 0.045 * y_p_s + 0.0005)
+                if (len_d >= (quad_di ? 18.0 : 12.0))
+                    skip_diff = (center_sd <= 0.025 * y_p_d + 0.00010);
+                if (filter_spec && len_s >= (quad_di ? 16.0 : 10.0) && center_ss <= 0.028 * y_p_s + 0.00012)
                     filter_spec = false;
             }
             else if (step_size >= 2)
             {
-                if (len_d >= 14.0)
-                    skip_diff = (center_sd <= 0.028 * y_p_d + 0.00025);
-                if (filter_spec && len_s >= 12.0 && center_ss <= 0.032 * y_p_s + 0.0003)
+                if (len_d >= (quad_di ? 24.0 : 16.0))
+                    skip_diff = (center_sd <= 0.018 * y_p_d + 0.00006);
+                if (filter_spec && len_s >= (quad_di ? 22.0 : 14.0) && center_ss <= 0.020 * y_p_s + 0.00008)
                     filter_spec = false;
             }
             skip_wide = skip_diff && !filter_spec;
         }
 #endif
 
-        // Center tap weight (B3-spline 3x3 center = 4/16 = 0.25).
-        const float w_center = 0.25;
-        f16vec3 sum_d = float16_t(w_center) * center_diff;
-        float sum_wd = w_center;
-        float sum_vd = (w_center * w_center) * center_var_d;
+        // NRD-style Disocclusion History Fix in Pass 0 (SPEC_STEP1_LDS, 0 extra VRAM reads):
+        // freshly uncovered pixels (len < 3.5..4.5) relax luminance edge-stopping and center
+        // bias in the 3x3 LDS tile so geometry-only plane/normal reconstruction immediately
+        // replaces 1-ray speckles before wide passes refine.
+        float disocc_d = SPEC_STEP1_LDS ? (1.0 - smoothstep(1.0, quad_di ? 4.5 : 3.5, len_d)) : 0.0;
+        float disocc_s = (SPEC_STEP1_LDS && filter_spec && roughness >= 0.16hf)
+            ? (1.0 - smoothstep(1.0, quad_di ? 4.5 : 3.5, len_s)) : 0.0;
 
-        f16vec3 sum_s = float16_t(w_center) * center_spec;
-        float sum_ws = w_center;
-        float sum_vs = (w_center * w_center) * center_var_s;
+        // Center tap weight (B3-spline 3x3 center = 4/16 = 0.25, softened on freshly disoccluded pixels).
+        float w_center_d = mix(0.25, 0.14, disocc_d);
+        float w_center_s = mix(0.25, 0.14, disocc_s);
+        f16vec3 sum_d = float16_t(w_center_d) * center_diff;
+        float sum_wd = w_center_d;
+        float sum_vd = (w_center_d * w_center_d) * center_var_d;
+
+        f16vec3 sum_s = float16_t(w_center_s) * center_spec;
+        float sum_ws = w_center_s;
+        float sum_vs = (w_center_s * w_center_s) * center_var_s;
 
         // Pass-0 (SPEC_STEP1_LDS) same-plane neighbor stats for isolated 1-pixel firefly suppression
         // (dead-stripped on all wide passes).
@@ -940,7 +958,8 @@ void main()
             // Only widen luminance edge-stopping on short-history pixels that actually have
             // high relative spatial noise; clean moving-shadow transitions (low var_d_sqrt / y_p_d)
             // keep tight edge-stopping so A-Trous never smears sunlit sand across moving shadows.
-            float noise_frac_d = smoothstep(0.06, 0.25, var_d_sqrt / max(y_p_d, 0.015));
+            // Use a perceptual low-luma floor (0.006) so dark corridors detect sRGB-visible grain.
+            float noise_frac_d = smoothstep(0.05, 0.22, var_d_sqrt / max(y_p_d, 0.006));
             float phi_low_d = mix(2.8, 4.8, noise_frac_d);
             float phi_d = mix(phi_low_d, 2.8, clamp((len_d - 1.0) * (1.0 / 10.0), 0.0, 1.0));
             if (!SPEC_STEP1_LDS && step_size >= 3 && fg_actor > 0.0 && len_d >= 6.0 && noise_frac_d < 0.15)
@@ -949,7 +968,7 @@ void main()
                     * (1.0 - smoothstep(0.05, 0.15, noise_frac_d));
                 phi_d *= mix(1.0, 0.78, conv_fg_d * upscale_t);
             }
-            float rel_d_hi = mix(0.14, 0.24, noise_frac_d) * y_p_d + 0.0020;
+            float rel_d_hi = mix(0.14, 0.24, noise_frac_d) * y_p_d + (quad_di ? 0.0028 : 0.0020);
             float rel_d_lo = 0.06 * y_p_d + 0.0015;
             float std_d_base = max(var_d_sqrt, rel_d_hi);
             float inv_phi_d_base = -REBLUR_LOG2E / (phi_d * std_d_base + 1.0e-4);
@@ -1010,12 +1029,13 @@ void main()
                 int base_idx = (ly + 1) * ATROUS_TILE_STRIDE + (lx + 1);
                 bool skip_diag = false;
 #if HALO_REBLUR_FAST
-                if (fast_on && len_d >= 10.0)
+                // Under quad_di, always keep Pass-0 LDS diagonal taps to bridge the 2x2 grid.
+                if (fast_on && !quad_di && len_d >= 14.0)
                 {
-                    float td = 0.038 * y_p_d + 0.0003;
+                    float td = 0.024 * y_p_d + 0.00008;
                     bool d_ok = var_d_filt <= (td * td);
-                    float ts = 0.042 * y_p_s + 0.0004;
-                    bool s_ok = !filter_spec || (len_s >= 10.0 && var_s_filt <= (ts * ts));
+                    float ts = 0.028 * y_p_s + 0.00010;
+                    bool s_ok = !filter_spec || (len_s >= 14.0 && var_s_filt <= (ts * ts));
                     skip_diag = d_ok && s_ok;
                 }
 #endif
@@ -1084,7 +1104,7 @@ void main()
                             nbr_n_d += 1;
                         }
                         float log_lum_d = reblur_log_lum_w(
-                            y_p_d, yq_d, y_q_thr_d, rel_d_lo, phi_d, inv_phi_d_base);
+                            y_p_d, yq_d, y_q_thr_d, rel_d_lo, phi_d, inv_phi_d_base) * (1.0 - 0.85 * disocc_d);
                         float wd = kw_face * exp2(log_plane + log_lum_d);
                         sum_d += float16_t(wd) * q_diff_v.rgb;
                         if (!SPEC_FINAL_COMPOSE)
@@ -1118,7 +1138,7 @@ void main()
                                 nbr_n_s += 1;
                             }
                             float log_lum_s = reblur_log_lum_w(
-                                y_p_s, yq_s, y_q_thr_s, rel_s_lo, phi_s, inv_phi_s_base);
+                                y_p_s, yq_s, y_q_thr_s, rel_s_lo, phi_s, inv_phi_s_base) * (1.0 - 0.85 * disocc_s);
                             float ws = kw_face * exp2(log_plane + log_rough + log_lum_s);
                             sum_s += float16_t(ws) * q_spec_v.rgb;
                             if (!SPEC_FINAL_COMPOSE)
@@ -1373,8 +1393,8 @@ void main()
             spec_out = mix(vec3(center_spec), spec_filt, spec_pass_w);
             if (!SPEC_FINAL_COMPOSE)
             {
-                float wc_eff = (1.0 - spec_pass_w) + spec_pass_w * (w_center * inv_ws);
-                float var_s_nbr = max(0.0, sum_vs - (w_center * w_center) * center_var_s) * (inv_ws * inv_ws);
+                float wc_eff = (1.0 - spec_pass_w) + spec_pass_w * (w_center_s * inv_ws);
+                float var_s_nbr = max(0.0, sum_vs - (w_center_s * w_center_s) * center_var_s) * (inv_ws * inv_ws);
                 var_s_out = (wc_eff * wc_eff) * center_var_s + (spec_pass_w * spec_pass_w) * var_s_nbr;
             }
         }

@@ -108,10 +108,9 @@ static int pt_denoise_pass_count(uint32_t frame_width, int pt_recommended)
 		return env_override;
 	if (!pt_recommended && frame_width <= 960u)
 		return 2;
-	/* Wave 24B: Clean 3-pass {1, 3, 7} odd-parity A-Trous schedule on wave32/iGPU
-	 * (HALO_REBLUR_PASSES=4 forces 4-pass {1, 3, 5, 7} for A/B verification). */
-	if (!pt_recommended || xgpu_vulkan_prefer_wave32())
-		return 3;
+	/* 4-pass {1, 3, 5, 7} all-odd A-Trous schedule on all desktop/iGPU targets (> 960 px)
+	 * so step-5 closes the 2x2 quad_di gap and eliminates persistent dark-floor boil
+	 * (HALO_REBLUR_PASSES=3 forces 3-pass {1, 3, 7} for A/B verification). */
 	return 4;
 }
 
@@ -447,11 +446,12 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	else
 		temporal_mode = REBLUR_TEMPORAL_MODE_FULL;
 
-	if (frame->scale == 1 && temporal_mode == REBLUR_TEMPORAL_MODE_QUAD &&
+	if (frame->scale == 1 &&
+		(temporal_mode == REBLUR_TEMPORAL_MODE_QUAD || temporal_mode == REBLUR_TEMPORAL_MODE_CHECKER) &&
 		!xgpu_vulkan_lt2_rain_active())
 	{
 		/* Wave 63A: lt2_pbr_blood.comp patches canonical 8 B/px REBLUR_GUIDE on blood-covered
-		 * pixels, keeping reblur_temporal@7 (SPEC_PREBUILT_GUIDE) active during combat. */
+		 * pixels, keeping reblur_temporal@7 (quad) and @6 (checker) SPEC_PREBUILT_GUIDE active. */
 		prebuilt_guide = xgpu_vulkan_lt2_primary_reblur_guide(
 			frame->width, frame->height, frame->rectangle, number);
 		if (prebuilt_guide && prebuilt_guide != reblur_geom_last)
@@ -729,7 +729,7 @@ struct xgpu_vulkan_image *pt_denoise_run(
 			own.band[0] = ty0;
 			own.band[1] = ty1;
 			own.band[2] = render_scale_bits;
-			own.band[3] = 0;
+			own.band[3] = (int32_t)(number >> 2u);
 			groups[1] = (uint32_t)(ty1 - ty0 + 7) / 8u;
 
 			xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_DIFF_PREV, reuse ? reblur_diff[parity] : NULL);

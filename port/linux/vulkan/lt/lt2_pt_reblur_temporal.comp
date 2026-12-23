@@ -147,34 +147,59 @@ bool pt_checker_active(ivec2 q, uint frame_bit)
     return (((q.x - pass.rectangle.x) ^ q.y ^ int(frame_bit)) & 1) == 0;
 }
 
-float reblur_decode_len_d(uint e)
+// Compact 4-bit history length LUT: exact 0..4 for disocclusion History Fix,
+// step-2 across 4..24, top bucket 28. Matches lt2_pt_reblur_atrous.comp.
+float reblur_decode_len_4(uint lo)
 {
-    uint lo = e & 0xFu;
-    return (lo <= 1u) ? float(lo) : float(lo) * 2.0;
+    if (lo <= 4u)
+        return float(lo);
+    if (lo == 15u)
+        return 28.0;
+    return float(lo - 2u) * 2.0;
 }
 
-uint reblur_encode_len_d(float len_d)
+uint reblur_encode_len_4(float len_v, uint phase)
 {
-    if (!(len_d > 0.0))
+    if (!(len_v > 0.0))
         return 0u;
-    if (len_d <= 1.5)
-        return 1u;
-    return uint(clamp(ceil(len_d * 0.5), 2.0, 15.0));
+    if (len_v >= 28.0)
+        return 15u;
+    // Spatially uniform temporal phase dither avoids both 2x ceil() inflation and bucket stalling.
+    float t = (float(phase & 3u) + 0.5) * 0.25;
+    if (len_v < 4.0)
+    {
+        float fl = floor(len_v);
+        return uint(clamp(fl + (((len_v - fl) > t) ? 1.0 : 0.0), 1.0, 4.0));
+    }
+    if (len_v < 24.0)
+    {
+        float k = floor(len_v * 0.5);
+        float frac = (len_v - k * 2.0) * 0.5;
+        float idx = (k + 2.0) + ((frac > t) ? 1.0 : 0.0);
+        return uint(clamp(idx, 4.0, 14.0));
+    }
+    float frac4 = (len_v - 24.0) * 0.25;
+    return (frac4 > t) ? 15u : 14u;
+}
+
+float reblur_decode_len_d(uint e)
+{
+    return reblur_decode_len_4(e & 0xFu);
+}
+
+uint reblur_encode_len_d(float len_d, uint phase)
+{
+    return reblur_encode_len_4(len_d, phase);
 }
 
 float reblur_decode_len_s(uint e)
 {
-    uint hi = (e >> 4u) & 0xFu;
-    return (hi <= 1u) ? float(hi) : float(hi) * 2.0;
+    return reblur_decode_len_4((e >> 4u) & 0xFu);
 }
 
-uint reblur_encode_len_s(float len_s)
+uint reblur_encode_len_s(float len_s, uint phase)
 {
-    if (!(len_s > 0.0))
-        return 0u;
-    if (len_s <= 1.5)
-        return 1u;
-    return uint(clamp(ceil(len_s * 0.5), 2.0, 15.0));
+    return reblur_encode_len_4(len_s, phase);
 }
 
 // Compact 2 B/px RG8_UNORM history-length + t_hit packing (matches lt2_pt_reblur_atrous.comp):
@@ -1431,6 +1456,145 @@ void main()
                 s_half_thit[slot] = thit;
             }
             barrier();
+
+            // Cooperative LDS 3x3 leave-one-out firefly pre-clamp on half-res indirect anchors
+            // BEFORE checker_di / half_up splat them across 2x2 full-res pixels (prevents
+            // single-ray indirect fireflies from becoming 2x2-correlated puffs that escape
+            // full-res diagonal firefly checks and bloom in wide A-Trous).
+            int lmax_ind = use_6x6 ? 5 : 6;
+            uvec2 ind_clean = uvec2(0xFFFFFFFFu);
+            int ind_slot = -1;
+            if (lid < nslots)
+            {
+                int lx = int(lid % ldim);
+                int ly = int(lid / ldim);
+                ind_slot = ly * 7 + lx;
+                uvec4 as = s_half_surf[ind_slot];
+                uvec2 self_ind = s_half_ind[ind_slot];
+                ind_clean = self_ind;
+                ivec2 my_hp = h0 + ivec2(lx - 1, ly - 1);
+                if (as.z != 0u && my_hp.x >= 0 && my_hp.y >= 0 && my_hp.x <= half_max.x && my_hp.y <= half_max.y &&
+                    (self_ind.x != 0xFFFFFFFFu || self_ind.y != 0xFFFFFFFFu))
+                {
+                    float a_depth = uintBitsToFloat(as.z);
+                    float a_dtol = max(0.08 * a_depth, 0.05);
+                    f16vec3 a_face = f16vec3(lt2_unfold(unpackSnorm2x16(as.x)));
+                    float16_t a_rough = float16_t(float((as.y >> 7u) & 0xFFu) * (1.0 / 255.0));
+                    uint a_mtag = as.y & 0x3Fu;
+                    bool has_gi = (self_ind.x != 0xFFFFFFFFu);
+                    bool has_sp = (self_ind.y != 0xFFFFFFFFu);
+
+                    float sum_d = 0.0, sum2_d = 0.0, max1_d = 0.0;
+                    float sum_s = 0.0, sum2_s = 0.0, max1_s = 0.0;
+                    int cnt_d = 0, cnt_s = 0;
+
+                    for (int dy = -1; dy <= 1; ++dy)
+                    {
+                        int ny = ly + dy;
+                        int nhy = my_hp.y + dy;
+                        if (ny < 0 || ny > lmax_ind || nhy < 0 || nhy > half_max.y)
+                            continue;
+                        for (int dx = -1; dx <= 1; ++dx)
+                        {
+                            if (dx == 0 && dy == 0)
+                                continue;
+                            int nx = lx + dx;
+                            int nhx = my_hp.x + dx;
+                            if (nx < 0 || nx > lmax_ind || nhx < 0 || nhx > half_max.x)
+                                continue;
+                            int nslot = ny * 7 + nx;
+                            uvec4 ns = s_half_surf[nslot];
+                            if (ns.z == 0u || ns.w != as.w || (ns.y & 0x3Fu) != a_mtag)
+                                continue;
+                            if (abs(uintBitsToFloat(ns.z) - a_depth) > a_dtol)
+                                continue;
+                            if (ns.x != as.x && dot(a_face, f16vec3(lt2_unfold(unpackSnorm2x16(ns.x)))) < 0.90hf)
+                                continue;
+                            uvec2 nind = s_half_ind[nslot];
+                            if (has_gi && nind.x != 0xFFFFFFFFu)
+                            {
+                                float yd = reblur_luminance(pt_unpack_rgb9e5(nind.x));
+                                sum_d += yd; sum2_d += yd * yd; max1_d = max(max1_d, yd); cnt_d += 1;
+                            }
+                            if (has_sp && nind.y != 0xFFFFFFFFu)
+                            {
+                                float16_t n_rough = float16_t(float((ns.y >> 7u) & 0xFFu) * (1.0 / 255.0));
+                                if (abs(n_rough - a_rough) <= 0.22hf)
+                                {
+                                    float ys = reblur_luminance(pt_unpack_rgb9e5(nind.y));
+                                    sum_s += ys; sum2_s += ys * ys; max1_s = max(max1_s, ys); cnt_s += 1;
+                                }
+                            }
+                        }
+                    }
+
+                    if (has_gi && cnt_d >= 2)
+                    {
+                        float inv_rn = 1.0 / float(cnt_d >= 3 ? (cnt_d - 1) : cnt_d);
+                        float rm1 = (cnt_d >= 3) ? max(0.0, sum_d - max1_d) : sum_d;
+                        float rm2 = (cnt_d >= 3) ? max(0.0, sum2_d - max1_d * max1_d) : sum2_d;
+                        float rob_mean = rm1 * inv_rn;
+                        float rob_std = sqrt(max(0.0, rm2 * inv_rn - rob_mean * rob_mean));
+                        float ff_cap = max(rob_mean + 2.2 * max(rob_std, 0.14 * rob_mean + 0.004),
+                            2.2 * rob_mean + 0.005);
+                        vec3 dc = pt_unpack_rgb9e5(self_ind.x);
+                        float yd_self = reblur_luminance(dc);
+                        if (yd_self > ff_cap && yd_self > 1.0e-5)
+                        {
+                            float sc_f = reblur_soft_firefly_scale(yd_self, ff_cap, 0.012);
+                            if (sc_f < 1.0)
+                                ind_clean.x = pt_pack_rgb9e5(max(dc * sc_f, vec3(0.0)));
+                        }
+                    }
+                    else if (has_gi && cnt_d == 1)
+                    {
+                        float ff_cap1 = 5.0 * sum_d + 0.12;
+                        vec3 dc = pt_unpack_rgb9e5(self_ind.x);
+                        float yd_self = reblur_luminance(dc);
+                        if (yd_self > ff_cap1 && yd_self > 1.0e-5)
+                        {
+                            float sc_f = reblur_soft_firefly_scale(yd_self, ff_cap1, 0.02);
+                            if (sc_f < 1.0)
+                                ind_clean.x = pt_pack_rgb9e5(max(dc * sc_f, vec3(0.0)));
+                        }
+                    }
+
+                    if (has_sp && cnt_s >= 2)
+                    {
+                        float inv_rn = 1.0 / float(cnt_s >= 3 ? (cnt_s - 1) : cnt_s);
+                        float rm1 = (cnt_s >= 3) ? max(0.0, sum_s - max1_s) : sum_s;
+                        float rm2 = (cnt_s >= 3) ? max(0.0, sum2_s - max1_s * max1_s) : sum2_s;
+                        float rob_mean = rm1 * inv_rn;
+                        float rob_std = sqrt(max(0.0, rm2 * inv_rn - rob_mean * rob_mean));
+                        float ff_cap = max(rob_mean + 2.2 * max(rob_std, 0.14 * rob_mean + 0.004),
+                            2.2 * rob_mean + 0.005);
+                        vec3 sc = pt_unpack_rgb9e5(self_ind.y);
+                        float ys_self = reblur_luminance(sc);
+                        if (ys_self > ff_cap && ys_self > 1.0e-5)
+                        {
+                            float sc_f = reblur_soft_firefly_scale(ys_self, ff_cap, 0.015);
+                            if (sc_f < 1.0)
+                                ind_clean.y = pt_pack_rgb9e5(max(sc * sc_f, vec3(0.0)));
+                        }
+                    }
+                    else if (has_sp && cnt_s == 1)
+                    {
+                        float ff_cap1 = 5.0 * sum_s + 0.15;
+                        vec3 sc = pt_unpack_rgb9e5(self_ind.y);
+                        float ys_self = reblur_luminance(sc);
+                        if (ys_self > ff_cap1 && ys_self > 1.0e-5)
+                        {
+                            float sc_f = reblur_soft_firefly_scale(ys_self, ff_cap1, 0.025);
+                            if (sc_f < 1.0)
+                                ind_clean.y = pt_pack_rgb9e5(max(sc * sc_f, vec3(0.0)));
+                        }
+                    }
+                }
+            }
+            barrier();
+            if (ind_slot >= 0)
+                s_half_ind[ind_slot] = ind_clean;
+            barrier();
         }
     }
 
@@ -1965,11 +2129,14 @@ void main()
                         int nlx = clx_p + dx;
                         int nslot = nly * 5 + (nlx >> 1);
                         uvec4 as = s_chk_surf[nslot];
-                        if (as.z == 0u || as.w != surf.w || (as.y & 0x3Fu) != mat_tag)
+                        if (as.z == 0u ||
+                            (SPEC_PREBUILT_GUIDE ? (reblur_owner_tag5(as.w) != self_owner_tag5) : (as.w != surf.w)) ||
+                            (as.y & 0x3Fu) != mat_tag)
                             continue;
                         if (abs(uintBitsToFloat(as.z) - depth) > max(0.08 * depth, 0.05))
                             continue;
-                        if (as.x != surf.x && dot(face, f16vec3(lt2_unfold(unpackSnorm2x16(as.x)))) < 0.85hf)
+                        if ((SPEC_PREBUILT_GUIDE || as.x != surf.x) &&
+                            dot(face, f16vec3(lt2_unfold(unpackSnorm2x16(as.x)))) < 0.85hf)
                             continue;
                         uvec2 nrad = s_chk_rad[nslot];
                         float yd = reblur_luminance(pt_unpack_rgb9e5(nrad.x));
@@ -2063,11 +2230,13 @@ void main()
                     ivec2 q = p + ivec2(dx, dy);
                     int nslot = (cly_p + dy) * 5 + ((clx_p + dx) >> 1);
                     uvec4 qs = s_chk_surf[nslot];
-                    if (qs.z == 0u || qs.w != surf.w)
+                    if (qs.z == 0u ||
+                        (SPEC_PREBUILT_GUIDE ? (reblur_owner_tag5(qs.w) != self_owner_tag5) : (qs.w != surf.w)))
                         continue;
                     float qd = uintBitsToFloat(qs.z);
                     float dd = abs(qd - depth);
-                    float16_t fdot = (qs.x == surf.x) ? 1.0hf : dot(face, f16vec3(lt2_unfold(unpackSnorm2x16(qs.x))));
+                    float16_t fdot = (!SPEC_PREBUILT_GUIDE && qs.x == surf.x)
+                        ? 1.0hf : dot(face, f16vec3(lt2_unfold(unpackSnorm2x16(qs.x))));
                     if (fdot < 0.80hf)
                         continue;
                     bool valid_fb = dd <= fb_depth_tol;
@@ -2623,9 +2792,13 @@ void main()
             curr_d *= float16_t(sc_d);
     }
 
-    float vel_cap_d = mix(20.0, 8.0, smoothstep(0.5, 4.0, px_vel));
-    float max_len_d = is_fp ? 6.0 : (world ? vel_cap_d : min(12.0, vel_cap_d));
-    float len_d_next = have_hist ? min(len_d_hist + 1.0, max_len_d) : 1.0;
+    float vel_cap_d = quad_di
+        ? mix(28.0, 14.0, smoothstep(0.5, 5.0, px_vel))
+        : mix(20.0, 10.0, smoothstep(0.5, 4.0, px_vel));
+    float max_len_d = is_fp ? (quad_di ? 10.0 : 6.0)
+        : (world ? vel_cap_d : min(quad_di ? 16.0 : 12.0, vel_cap_d));
+    float len_inc_d = (quad_di && !px_active) ? 0.5 : 1.0;
+    float len_d_next = have_hist ? min(len_d_hist + len_inc_d, max_len_d) : 1.0;
     float alpha_slow_d = 1.0 / max(len_d_next, 1.0);
     float alpha_fast_d = max(alpha_slow_d, 0.35);
 
@@ -2694,7 +2867,7 @@ void main()
             }
         }
         else if (len_d_hist >= 4.0)
-            alpha_eff_d = mix(0.65 * alpha_slow_d, max(alpha_fast_d, 0.78), lag_d);
+            alpha_eff_d = mix((quad_di ? 0.45 : 0.65) * alpha_slow_d, max(alpha_fast_d, 0.78), lag_d);
     }
 
     f16vec3 d_hist_eff = d_hist;
@@ -2775,8 +2948,10 @@ void main()
                 curr_s *= float16_t(sc_s);
         }
 
-        float max_len_s = is_fp ? 6.0 : mix(cam_still_r ? 16.0 : 12.0, 24.0, clamp(float(roughness), 0.0, 1.0));
-        len_s_next = have_spec_hist ? min(len_s_hist + 1.0, max_len_s) : 1.0;
+        float max_len_s = is_fp ? (quad_di ? 10.0 : 6.0)
+            : mix(cam_still_r ? 18.0 : (quad_di ? 14.0 : 12.0), quad_di ? 28.0 : 24.0, clamp(float(roughness), 0.0, 1.0));
+        float len_inc_s = (quad_di && !px_active) ? 0.5 : 1.0;
+        len_s_next = have_spec_hist ? min(len_s_hist + len_inc_s, max_len_s) : 1.0;
         float alpha_slow_s = 1.0 / max(len_s_next, 1.0);
         float alpha_fast_s = max(alpha_slow_s, 0.32);
 
@@ -2884,8 +3059,11 @@ void main()
     var_s_out = (isnan(var_s_out) || isinf(var_s_out)) ? 0.0 : clamp(var_s_out, 0.0, 65000.0);
     t_hit_eff = (isnan(t_hit_eff) || isinf(t_hit_eff)) ? 0.0 : clamp(t_hit_eff, 0.0, 65000.0);
 
-    uint len_pk_out = reblur_encode_len_d(len_d_next) |
-        ((px_has_spec ? reblur_encode_len_s(len_s_next) : 0u) << 4u);
+    // own.band.w carries (frame_number >> 2u), orthogonal to 2x2 quad phase (frame & 3u)
+    // and 2x1 checker parity (frame & 1u) so all quad/checker slots advance uniformly.
+    uint len_dither = uint(own.band.w);
+    uint len_pk_out = reblur_encode_len_d(len_d_next, len_dither) |
+        ((px_has_spec ? reblur_encode_len_s(len_s_next, len_dither) : 0u) << 4u);
 
     float pack_var_d = reblur_pack_var_std(var_d_out);
     float pack_var_s = px_has_spec ? reblur_pack_var_std(var_s_out) : 0.0;
