@@ -371,9 +371,11 @@ float reblur_decode_len_4(uint lo)
 {
     if (lo <= 4u)
         return float(lo);
-    if (lo == 15u)
-        return 28.0;
-    return float(lo - 2u) * 2.0;
+    if (lo <= 9u)
+        return float(lo - 2u) * 2.0;
+    if (lo <= 12u)
+        return 14.0 + float(lo - 9u) * 4.0;
+    return 26.0 + float(lo - 12u) * 8.0;
 }
 
 float reblur_decode_len_d(uint e)

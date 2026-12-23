@@ -148,38 +148,48 @@ bool pt_checker_active(ivec2 q, uint frame_bit)
 }
 
 // Compact 4-bit history length LUT: exact 0..4 for disocclusion History Fix,
-// step-2 across 4..24, top bucket 28. Matches lt2_pt_reblur_atrous.comp.
+// step-2 across 4..14, step-4 across 14..26, step-8 across 26..50.
+// Matches lt2_pt_reblur_atrous.comp.
 float reblur_decode_len_4(uint lo)
 {
     if (lo <= 4u)
         return float(lo);
-    if (lo == 15u)
-        return 28.0;
-    return float(lo - 2u) * 2.0;
+    if (lo <= 9u)
+        return float(lo - 2u) * 2.0;    // 5..9 -> 6, 8, 10, 12, 14
+    if (lo <= 12u)
+        return 14.0 + float(lo - 9u) * 4.0; // 10..12 -> 18, 22, 26
+    return 26.0 + float(lo - 12u) * 8.0;    // 13..15 -> 34, 42, 50
 }
 
-uint reblur_encode_len_4(float len_v, uint phase)
+uint reblur_encode_len_4(float len_v, uint dither)
 {
     if (!(len_v > 0.0))
         return 0u;
-    if (len_v >= 28.0)
+    if (len_v >= 50.0)
         return 15u;
-    // Spatially uniform temporal phase dither avoids both 2x ceil() inflation and bucket stalling.
-    float t = (float(phase & 3u) + 0.5) * 0.25;
+    // Spatially uniform 16-level temporal dither (orthogonal to 2x2 quad phase and 2x1 checker):
+    // exact unbiased expectation for both +1.0 and +0.5 increments across step-1/2/4/8 buckets.
+    float t = (float(dither & 15u) + 0.5) * 0.0625;
     if (len_v < 4.0)
     {
         float fl = floor(len_v);
         return uint(clamp(fl + (((len_v - fl) > t) ? 1.0 : 0.0), 1.0, 4.0));
     }
-    if (len_v < 24.0)
+    if (len_v < 14.0)
     {
-        float k = floor(len_v * 0.5);
-        float frac = (len_v - k * 2.0) * 0.5;
-        float idx = (k + 2.0) + ((frac > t) ? 1.0 : 0.0);
-        return uint(clamp(idx, 4.0, 14.0));
+        float k = floor((len_v - 4.0) * 0.5); // 0..4
+        float frac = (len_v - (4.0 + k * 2.0)) * 0.5;
+        return uint(clamp((4.0 + k) + ((frac > t) ? 1.0 : 0.0), 4.0, 9.0));
     }
-    float frac4 = (len_v - 24.0) * 0.25;
-    return (frac4 > t) ? 15u : 14u;
+    if (len_v < 26.0)
+    {
+        float k = floor((len_v - 14.0) * 0.25); // 0..2
+        float frac = (len_v - (14.0 + k * 4.0)) * 0.25;
+        return uint(clamp((9.0 + k) + ((frac > t) ? 1.0 : 0.0), 9.0, 12.0));
+    }
+    float k = floor((len_v - 26.0) * 0.125); // 0..2
+    float frac = (len_v - (26.0 + k * 8.0)) * 0.125;
+    return uint(clamp((12.0 + k) + ((frac > t) ? 1.0 : 0.0), 12.0, 15.0));
 }
 
 float reblur_decode_len_d(uint e)
@@ -2793,10 +2803,10 @@ void main()
     }
 
     float vel_cap_d = quad_di
-        ? mix(28.0, 14.0, smoothstep(0.5, 5.0, px_vel))
-        : mix(20.0, 10.0, smoothstep(0.5, 4.0, px_vel));
+        ? mix(48.0, 20.0, smoothstep(0.5, 5.0, px_vel))
+        : mix(32.0, 14.0, smoothstep(0.5, 4.0, px_vel));
     float max_len_d = is_fp ? (quad_di ? 10.0 : 6.0)
-        : (world ? vel_cap_d : min(quad_di ? 16.0 : 12.0, vel_cap_d));
+        : (world ? vel_cap_d : min(quad_di ? 18.0 : 12.0, vel_cap_d));
     float len_inc_d = (quad_di && !px_active) ? 0.5 : 1.0;
     float len_d_next = have_hist ? min(len_d_hist + len_inc_d, max_len_d) : 1.0;
     float alpha_slow_d = 1.0 / max(len_d_next, 1.0);
@@ -2827,9 +2837,12 @@ void main()
     // with a 2.2..4.0 sigma threshold so stationary quad_di MC noise never nukes history,
     // while spatially-coherent steps (muzzle flash, moving shadow, door light) snap in 1-2 frames.
     float avg_Y_d = 0.5 * (slow_Y_d + fast_Y_d);
-    float sigma_lag_d = (((nbr_cnt_d >= 2) ? (0.55 * sp_std_d) : (0.65 * sqrt(max(var_d_prev, 1.0e-5))))
-        + 0.08 * avg_Y_d + 0.012) * lag_scale;
-    float lag_fast_d = have_hist ? smoothstep(2.2 * sigma_lag_d, 4.0 * sigma_lag_d, abs(fast_Y_d - slow_Y_d)) : 0.0;
+    float sp_lag_k = quad_di ? 0.68 : 0.55;
+    float sigma_lag_d = (((nbr_cnt_d >= 2) ? (sp_lag_k * sp_std_d) : (0.65 * sqrt(max(var_d_prev, 1.0e-5))))
+        + 0.08 * avg_Y_d + (quad_di ? 0.016 : 0.012)) * lag_scale;
+    float lag_fast_d = have_hist
+        ? smoothstep((quad_di ? 2.6 : 2.2) * sigma_lag_d, (quad_di ? 4.5 : 4.0) * sigma_lag_d, abs(fast_Y_d - slow_Y_d))
+        : 0.0;
     float lag_coh_d = 0.0;
     if (have_hist && nbr_cnt_d >= 2)
     {
@@ -2853,7 +2866,10 @@ void main()
     {
         if ((recon_flags & RECON_HAS_TAPS_D) == 0u)
         {
-            if ((recon_flags & RECON_HAS_FB_D) != 0u)
+            // Only use cross-plane fallback to fill freshly disoccluded corners (len < 4);
+            // once a crease pixel has converged history, hold clean history on inactive frames
+            // instead of overwriting 25% of it with cross-plane neighbor bleed.
+            if ((recon_flags & RECON_HAS_FB_D) != 0u && len_d_hist < 4.0)
             {
                 alpha_eff_d = max(alpha_eff_d, 0.25);
                 len_d_next = (!cam_still_r) ? min(len_d_hist, 6.0) : min(len_d_hist, 12.0);
@@ -2861,13 +2877,16 @@ void main()
             else
             {
                 alpha_eff_d = 0.0;
-                len_d_next = (!cam_still_r) ? min(len_d_hist, 6.0) : len_d_hist;
+                len_d_next = (!cam_still_r) ? min(len_d_hist, 12.0) : len_d_hist;
                 fast_Y_d = max(float(mom_hist.x), 0.0);
                 lag_d = 0.0;
             }
         }
         else if (len_d_hist >= 4.0)
-            alpha_eff_d = mix((quad_di ? 0.45 : 0.65) * alpha_slow_d, max(alpha_fast_d, 0.78), lag_d);
+        {
+            float inact_w = quad_di ? ((len_d_hist >= 8.0) ? 0.25 : 0.50) : 0.65;
+            alpha_eff_d = mix(inact_w * alpha_slow_d, max(alpha_fast_d, 0.78), lag_d);
+        }
     }
 
     f16vec3 d_hist_eff = d_hist;
@@ -3000,7 +3019,7 @@ void main()
         {
             if ((recon_flags & RECON_HAS_TAPS_S) == 0u)
             {
-                if ((recon_flags & RECON_HAS_FB_S) != 0u)
+                if ((recon_flags & RECON_HAS_FB_S) != 0u && len_s_hist < 4.0)
                 {
                     alpha_eff_s = max(alpha_eff_s, 0.25);
                     len_s_next = (!cam_still_r) ? min(len_s_hist, 6.0) : min(len_s_hist, 12.0);
@@ -3008,13 +3027,13 @@ void main()
                 else
                 {
                     alpha_eff_s = 0.0;
-                    len_s_next = (!cam_still_r) ? min(len_s_hist, 6.0) : len_s_hist;
+                    len_s_next = (!cam_still_r) ? min(len_s_hist, 12.0) : len_s_hist;
                     fast_Y_s = fast_Ys_hist;
                     lag_s = 0.0;
                 }
             }
             else if (len_s_hist >= 3.0)
-                alpha_eff_s = mix(0.60 * alpha_slow_s, max(alpha_fast_s, 0.72), lag_s);
+                alpha_eff_s = mix((quad_di && len_s_hist >= 8.0) ? 0.30 * alpha_slow_s : 0.60 * alpha_slow_s, max(alpha_fast_s, 0.72), lag_s);
         }
 
         f16vec3 s_hist_eff = s_hist;

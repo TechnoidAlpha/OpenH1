@@ -1922,12 +1922,13 @@ void main()
                 f16vec3 prev_L = f16vec3(0.0), prev_ns = wf_to_f16_nrm(v_n);
                 float prev_W = 0.0, previous_energy = 0.0;
                 uint prev_M = 0u, prev_meta = 0u;
+                uint gi_max_m = (cam_still_global && surf0.w == 0u) ? 16u : 6u;
                 if (can_gi_hist)
                 {
                     vec4 tmp_pos; vec3 tmp_ns, tmp_L; uint tmp_M; float tmp_W; bool prev_elig;
                     prev_meta = gi_prev_raw.w;
                     wf_gi_unpack(gi_prev_raw, cached_x_prev, tmp_pos, tmp_ns, tmp_M, prev_elig, tmp_L, tmp_W);
-                    tmp_M = min(tmp_M, 16u);
+                    tmp_M = min(tmp_M, gi_max_m);
                     if (prev_elig && tmp_M > 0u)
                     {
                         prev_pos = tmp_pos;
@@ -2050,7 +2051,7 @@ void main()
                             w1 = m1 * prev_p_hat_at_p * J_q_to_p * prev_W;
                         }
                         float w_sum = w0 + w1;
-                        c_M = min(M0 + prev_M, 16u);
+                        c_M = min(M0 + prev_M, gi_max_m);
                         if (w_sum > 0.0 && !isinf(w_sum) && !isnan(w_sum))
                         {
                             if (w1 > 0.0 && (w0 <= 0.0 || wf_blue_scalar(pixel, 5u) * w_sum < w1))
@@ -2099,7 +2100,8 @@ void main()
 
                 if (!(c_p_hat > 0.0) || !(c_pos.w != 0.0))
                     c_W = 0.0;
-                gi_disoccluded = (c_M < 8u) || !(c_p_hat > 0.0) || !(c_W > 0.0);
+                uint gi_disocc_m = (gi_max_m > 8u) ? 8u : 4u;
+                gi_disoccluded = (c_M < gi_disocc_m) || !(c_p_hat > 0.0) || !(c_W > 0.0);
             }
 
             // Workgroup-uniform guard: both Wave32 (2-subgroup atomicOr reduction) and Wave64
