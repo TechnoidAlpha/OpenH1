@@ -5034,6 +5034,46 @@ int main(void)
 		assert(!xgpu_vulkan_loading_draw(&frame, 0, 0, 0) && !vk.loading_image);
 		vk.queries = NULL;
 	}
+	/* GPU tier classification: Turing (1st-gen RTX) skips Transformer DLSS-RR and uses lean PT
+	 * tier alongside RTX 3050, while RTX 3060+/40/50 and AMD GPUs are unaffected. */
+	{
+		VkPhysicalDeviceProperties props;
+
+		memset(&props, 0, sizeof(props));
+		props.vendorID = 0x10DEu;
+		props.deviceID = 0x1F06u;
+		snprintf(props.deviceName, sizeof(props.deviceName), "NVIDIA GeForce RTX 2060 SUPER");
+		assert(gpu_is_nvidia_turing(&props) && gpu_is_entry_rtx(&props));
+
+		props.deviceID = 0x1E07u;
+		snprintf(props.deviceName, sizeof(props.deviceName), "NVIDIA GeForce RTX 2080 Ti");
+		assert(gpu_is_nvidia_turing(&props) && gpu_is_entry_rtx(&props));
+
+		props.deviceID = 0x2507u;
+		snprintf(props.deviceName, sizeof(props.deviceName), "NVIDIA GeForce RTX 3050");
+		assert(!gpu_is_nvidia_turing(&props) && gpu_is_entry_rtx(&props));
+
+		props.deviceID = 0x2504u;
+		snprintf(props.deviceName, sizeof(props.deviceName), "NVIDIA GeForce RTX 3060");
+		assert(!gpu_is_nvidia_turing(&props) && !gpu_is_entry_rtx(&props));
+
+		props.deviceID = 0x2204u;
+		snprintf(props.deviceName, sizeof(props.deviceName), "NVIDIA GeForce RTX 3090");
+		assert(!gpu_is_nvidia_turing(&props) && !gpu_is_entry_rtx(&props));
+
+		props.deviceID = 0x2684u;
+		snprintf(props.deviceName, sizeof(props.deviceName), "NVIDIA GeForce RTX 4090");
+		assert(!gpu_is_nvidia_turing(&props) && !gpu_is_entry_rtx(&props));
+
+		props.deviceID = 0x2B85u;
+		snprintf(props.deviceName, sizeof(props.deviceName), "NVIDIA GeForce RTX 5090");
+		assert(!gpu_is_nvidia_turing(&props) && !gpu_is_entry_rtx(&props));
+
+		props.vendorID = 0x1002u;
+		props.deviceID = 0x7550u;
+		snprintf(props.deviceName, sizeof(props.deviceName), "AMD Radeon RX 9070 XT");
+		assert(!gpu_is_nvidia_turing(&props) && !gpu_is_entry_rtx(&props));
+	}
 	reset();
 	puts("Vulkan passes, image views, vertex bindings, synchronization, anti-aliasing, the window and display.hdr passed");
 	return 0;

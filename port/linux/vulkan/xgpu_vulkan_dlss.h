@@ -199,6 +199,9 @@ struct xgpu_vulkan_dlss_device
 	PFN_vkGetDeviceProcAddr get_device_proc_addr;
 	VkPhysicalDeviceMemoryProperties memory;
 	const char *data_folder;
+	/* Non-zero on Turing (RTX 20-series): skip Transformer DLSS Ray Reconstruction by default
+	 * and pair fast DLSS Super Resolution with ReBLUR (HALO_PT_RR=1 overrides). */
+	int skip_rr;
 };
 int xgpu_vulkan_dlss_create(const struct xgpu_vulkan_dlss_device *device);
 /* (the device idle) */

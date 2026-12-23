@@ -593,7 +593,7 @@ static uint32_t lt2_reflect_glass_block_override(void)
 	return (uint32_t)given;
 }
 
-static uint32_t lt2_reflect_glass_block(struct xgpu_vulkan_image *layer, int allow_block)
+static uint32_t lt2_reflect_glass_block(struct xgpu_vulkan_image *layer, int allow_block, int lean_2x2)
 {
 	uint32_t given = lt2_reflect_glass_block_override();
 
@@ -601,8 +601,17 @@ static uint32_t lt2_reflect_glass_block(struct xgpu_vulkan_image *layer, int all
 		return 1u;
 	if (given)
 		return given;
-	/* Native 1x1 default for small panes/visors; large 4K glass surfaces (e.g. c40 etched glass
-	   floors) step to 2x2 quads with exact 1x1 quad_mask silhouettes in lt2_reflect_layer_rects. */
+	/* Non-wavefront anchored glass on lean PT tier GPUs (!pt_recommended) uses 2x2 blocks to cut
+	 * glass ray count by 4x. Own-glass keeps block=1 so use_wf_glass activates its built-in 2x2
+	 * wavefront quad mode (glass_full_1x1=0) + temporal resolve. */
+	if (lean_2x2)
+	{
+		struct xgpu_vulkan_capabilities caps;
+
+		xgpu_vulkan_capabilities(&caps);
+		if (!caps.pt_recommended)
+			return 2u;
+	}
 	(void)layer;
 	return 1u;
 }
@@ -1579,8 +1588,8 @@ static struct xgpu_vulkan_image *lt2_reflect_layer(struct xgpu_vulkan_image *lay
 struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_glass_rects(struct xgpu_vulkan_image *layer,
 	const int32_t (*rectangles)[4], uint32_t rectangle_count, const int32_t viewport[4], int anchored)
 {
-	/* (anchored == 0 is XGPU_RT_REFLECTION_MIRROR: always 1x1; non-mirror uses 2x2 block in PT >= 1920px) */
-	uint32_t block = lt2_reflect_glass_block(layer, anchored != 0);
+	/* (anchored == 0 is XGPU_RT_REFLECTION_MIRROR: always 1x1; non-mirror uses 2x2 block on !pt_recommended) */
+	uint32_t block = lt2_reflect_glass_block(layer, anchored != 0, 1);
 	struct xgpu_vulkan_image *light = lt2_reflect_layer_rects(layer, rectangles, rectangle_count, viewport,
 		"lt2_reflect_glass.comp", block, anchored, 0, NULL, 0);
 
@@ -1616,7 +1625,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_reflect_glass_own_rects(struct xgpu_vu
 
 	if (!screen || !xgpu_vulkan_image_storage(screen))
 		return NULL;
-	block = lt2_reflect_glass_block(layer, 1);
+	block = lt2_reflect_glass_block(layer, 1, 0);
 	light = lt2_reflect_layer_rects(layer, rectangles, rectangle_count, viewport, "lt2_reflect_glass.comp",
 		block, 0, 1, screen, 0);
 	if (light && !reflect.said_glass_own)

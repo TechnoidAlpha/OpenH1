@@ -259,11 +259,26 @@ int xgpu_vulkan_dlss_create(const struct xgpu_vulkan_dlss_device *device)
 		device->get_device_proc_addr, device->data_folder, module_log))
 		return 0;
 	dlss.ready = 1;
-	if (!(getenv("HALO_PT_RR") && !strcmp(getenv("HALO_PT_RR"), "0")))
 	{
-		dlss.rr.ready = calls->abi >= 2 && calls->rr_available(dlss.rr.version, sizeof(dlss.rr.version));
-		host_logf(HOST_LOG_INFO, "vulkan: PT Ray Reconstruction %s", dlss.rr.ready ?
-			"available for full-window floating-point DLSS views" : "unavailable, using the PT resolve");
+		const char *rr_env = getenv("HALO_PT_RR");
+		int rr_disabled = rr_env && !strcmp(rr_env, "0");
+		int rr_forced = rr_env && !strcmp(rr_env, "1");
+
+		if (rr_disabled)
+		{
+			host_logf(HOST_LOG_INFO, "vulkan: PT Ray Reconstruction disabled (HALO_PT_RR=0), using the PT resolve");
+		}
+		else if (device->skip_rr && !rr_forced)
+		{
+			host_logf(HOST_LOG_INFO,
+				"vulkan: PT Ray Reconstruction skipped on Turing (using DLSS Super Resolution + ReBLUR; HALO_PT_RR=1 to override)");
+		}
+		else
+		{
+			dlss.rr.ready = calls->abi >= 2 && calls->rr_available(dlss.rr.version, sizeof(dlss.rr.version));
+			host_logf(HOST_LOG_INFO, "vulkan: PT Ray Reconstruction %s", dlss.rr.ready ?
+				"available for full-window floating-point DLSS views" : "unavailable, using the PT resolve");
+		}
 	}
 	/* (Frame Generation: the module's ABI 3, the GPU's and the runtime's) */
 	{

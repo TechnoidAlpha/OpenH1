@@ -1534,6 +1534,52 @@ void xgpu_vulkan_gpus(struct xgpu_stream_gpus *gpus)
 	*gpus = vk.gpus;
 }
 
+static void gpu_device_name_upper(const VkPhysicalDeviceProperties *props, char *upper, size_t capacity)
+{
+	size_t i;
+
+	for (i = 0; i + 1 < capacity && props->deviceName[i]; i++)
+	{
+		unsigned char c = (unsigned char)props->deviceName[i];
+
+		upper[i] = (char)(c >= 'a' && c <= 'z' ? c - ('a' - 'A') : c);
+	}
+	upper[i] = 0;
+}
+
+/* Turing (1st-gen RTX: GeForce RTX 20-series, TITAN RTX, Quadro RTX 3000-8000, TU102/TU104/TU106/TU116).
+ * PCI device IDs 0x1E00..0x1FFF and 0x2180..0x21FF cover Turing SKUs; Ampere starts at 0x2200,
+ * Ada at 0x2680, Blackwell at 0x2B00. */
+static int gpu_is_nvidia_turing(const VkPhysicalDeviceProperties *props)
+{
+	char upper[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
+
+	if (props->vendorID != 0x10DEu)
+		return 0;
+	if ((props->deviceID >= 0x1E00u && props->deviceID <= 0x1FFFu) ||
+		(props->deviceID >= 0x2180u && props->deviceID <= 0x21FFu))
+		return 1;
+	gpu_device_name_upper(props, upper, sizeof(upper));
+	return strstr(upper, "RTX 20") != NULL ||
+		strstr(upper, "TITAN RTX") != NULL ||
+		strstr(upper, "QUADRO RTX") != NULL;
+}
+
+/* Entry-level NVIDIA RTX GPUs (Turing 1st-gen RT cores and RTX 3050): use the tuned lean PT
+ * tier (!pt_recommended: PT_FLAG_INTEGRATED_TIER, quad_di, 3-pass ReBLUR with 3 MiB L2-sized
+ * bands, vol_scale=3, 2x2 wavefront glass, tighter skin BLAS LOD) while RTX 3060+/40/50 stay full. */
+static int gpu_is_entry_rtx(const VkPhysicalDeviceProperties *props)
+{
+	char upper[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
+
+	if (props->vendorID != 0x10DEu)
+		return 0;
+	if (gpu_is_nvidia_turing(props))
+		return 1;
+	gpu_device_name_upper(props, upper, sizeof(upper));
+	return strstr(upper, "RTX 3050") != NULL;
+}
+
 static int device_make(const struct xgpu_vulkan_options *options)
 {
 	VkPhysicalDeviceFeatures2 available;
@@ -2125,19 +2171,44 @@ static int device_make(const struct xgpu_vulkan_options *options)
 			available_rt_pipeline.rayTracingPipelineTraceRaysIndirect &&
 			available_ser.rayTracingInvocationReorder)
 		{
-			memset(&rt_pipeline_features, 0, sizeof(rt_pipeline_features));
-			rt_pipeline_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR;
-			rt_pipeline_features.rayTracingPipeline = VK_TRUE;
-			rt_pipeline_features.rayTracingPipelineTraceRaysIndirect = VK_TRUE;
-			memset(&ser_features, 0, sizeof(ser_features));
-			ser_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV;
-			ser_features.rayTracingInvocationReorder = VK_TRUE;
-			*chain = &rt_pipeline_features;
-			rt_pipeline_features.pNext = &ser_features;
-			chain = &ser_features.pNext;
-			extensions[extension_count++] = VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME;
-			extensions[extension_count++] = VK_NV_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME;
-			vk.capabilities.ray_tracing_ser = 1;
+			/* VK_NV_ray_tracing_invocation_reorder is exposed on Turing/Ampere as a software
+			 * no-op (reorderingHint == NONE_NV), where the 3-role SBT RT pipeline is slower
+			 * than the inline RayQuery compute wavefront. Only enable by default when actual
+			 * hardware SER reordering is supported (Ada RTX 40 / Blackwell RTX 50); HALO_PT_SER=1
+			 * forces SER on for benchmarking. */
+			VkPhysicalDeviceRayTracingInvocationReorderPropertiesNV ser_properties;
+			VkPhysicalDeviceProperties2 ser_props2;
+			int ser_forced = ser_env && strcmp(ser_env, "1") == 0;
+
+			memset(&ser_properties, 0, sizeof(ser_properties));
+			ser_properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_PROPERTIES_NV;
+			memset(&ser_props2, 0, sizeof(ser_props2));
+			ser_props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+			ser_props2.pNext = &ser_properties;
+			vkGetPhysicalDeviceProperties2(vk.physical, &ser_props2);
+			if (ser_properties.rayTracingInvocationReorderReorderingHint ==
+				VK_RAY_TRACING_INVOCATION_REORDER_MODE_REORDER_NV || ser_forced)
+			{
+				memset(&rt_pipeline_features, 0, sizeof(rt_pipeline_features));
+				rt_pipeline_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR;
+				rt_pipeline_features.rayTracingPipeline = VK_TRUE;
+				rt_pipeline_features.rayTracingPipelineTraceRaysIndirect = VK_TRUE;
+				memset(&ser_features, 0, sizeof(ser_features));
+				ser_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_INVOCATION_REORDER_FEATURES_NV;
+				ser_features.rayTracingInvocationReorder = VK_TRUE;
+				*chain = &rt_pipeline_features;
+				rt_pipeline_features.pNext = &ser_features;
+				chain = &ser_features.pNext;
+				extensions[extension_count++] = VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME;
+				extensions[extension_count++] = VK_NV_RAY_TRACING_INVOCATION_REORDER_EXTENSION_NAME;
+				vk.capabilities.ray_tracing_ser = 1;
+			}
+			else
+			{
+				host_logf(HOST_LOG_INFO,
+					"vulkan: skipping software-emulated SER (reorderingHint=%d); using compute wavefront (HALO_PT_SER=1 to override)",
+					(int)ser_properties.rayTracingInvocationReorderReorderingHint);
+			}
 		}
 #endif
 		vk.micromaps = 0;
@@ -2663,16 +2734,10 @@ static int device_make(const struct xgpu_vulkan_options *options)
 			if (discrete)
 			{
 				char upper[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
-				size_t i;
 
-				for (i = 0; i + 1 < sizeof(upper) && vk.properties.deviceName[i]; i++)
-				{
-					unsigned char c = (unsigned char)vk.properties.deviceName[i];
-
-					upper[i] = (char)(c >= 'a' && c <= 'z' ? c - ('a' - 'A') : c);
-				}
-				upper[i] = 0;
-				if (vk.properties.vendorID == 0x10DE && local >= ((VkDeviceSize)7 << 30) && strstr(upper, "RTX"))
+				gpu_device_name_upper(&vk.properties, upper, sizeof(upper));
+				if (vk.properties.vendorID == 0x10DE && local >= ((VkDeviceSize)7 << 30) &&
+					strstr(upper, "RTX") && !gpu_is_entry_rtx(&vk.properties))
 					vk.capabilities.pt_recommended = 1;
 				else if (vk.properties.vendorID == 0x1002 && local >= ((VkDeviceSize)10 << 30) &&
 					(strstr(upper, "RX 90") || strstr(upper, "RX 79") || strstr(upper, "RX 78") ||
@@ -3915,6 +3980,7 @@ int xgpu_vulkan_initialize(const struct xgpu_vulkan_options *options)
 		device.get_device_proc_addr = vkGetDeviceProcAddr;
 		device.memory = vk.memory_properties;
 		device.data_folder = folder;
+		device.skip_rr = gpu_is_nvidia_turing(&vk.properties);
 		vk.capabilities.temporal_dlss = xgpu_vulkan_dlss_create(&device);
 		host_logf(HOST_LOG_INFO, "vulkan: display.temporal_aa \"dlss\": NVIDIA DLSS %s",
 			vk.capabilities.temporal_dlss ? "available" : "not available");
