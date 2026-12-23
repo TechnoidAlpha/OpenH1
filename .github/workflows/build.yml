@@ -72,6 +72,10 @@ on:
         description: "Also build the profiling flavour (configure.py --profile) on Linux x86-64"
         type: boolean
         default: false
+      skip_platforms:
+        description: "Comma-separated platforms to skip (e.g. macos,ios,android); a release carries previous macOS/Android builds over"
+        type: string
+        default: ""
 
 # (a pull request's newer push cancels its run still going; a main
 # branch's, a tag's and a run started by hand are never cancelled nor
@@ -184,6 +188,7 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
           DRY_RUN: ${{ inputs.dry_run }}
+          SKIP_PLATFORMS: ${{ inputs.skip_platforms }}
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
           GH_TOKEN: ${{ github.token }}
@@ -194,6 +199,7 @@ jobs:
           message="$(git log -1 --format=%B "$HEAD" 2>/dev/null || true)"
           set -- --sha "$HEAD" --base "$BASE" --message "$message" --latest "${latest:-0}" --version "$VERSION"
           [ "$DRY_RUN" = true ] && set -- "$@" --dry-run
+          [ -n "$SKIP_PLATFORMS" ] && set -- "$@" --skip-platforms "$SKIP_PLATFORMS"
           python3 tools/ci_plan.py "$@" | tee -a "$GITHUB_OUTPUT"
 
       # Our runners only when enough of them are free, else GitHub's: no job
@@ -1402,9 +1408,10 @@ jobs:
       ${{ !cancelled() && needs.changes.outputs.release == 'true' &&
       needs['linux-x86_64'].result == 'success' && needs.tests.result == 'success' &&
       needs['linux-arm64'].result == 'success' &&
-      needs.android.result == 'success' && needs.windows.result == 'success' &&
-      (needs.macos.result == 'success' || needs.macos.result == 'cancelled' ||
-      needs.macos.result == 'abandoned') }}
+      (needs.android.result == 'success' || needs.android.result == 'skipped') &&
+      needs.windows.result == 'success' &&
+      (needs.macos.result == 'success' || needs.macos.result == 'skipped' ||
+      needs.macos.result == 'cancelled' || needs.macos.result == 'abandoned') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -1503,6 +1510,8 @@ jobs:
       # Sparkle signature, are the same file)
       - name: Carry the macOS build over
         if: ${{ needs.macos.result != 'success' }}
+        env:
+          MACOS_RESULT: ${{ needs.macos.result }}
         run: |
           tag="build-$NUMBER"
           previous="$(gh release list --limit 20 --json tagName,createdAt \
@@ -1511,19 +1520,46 @@ jobs:
             echo "::error::no macOS build, and no earlier release to carry one over from"
             exit 1
           fi
-          mkdir carried
-          gh release download "$previous" --dir carried --pattern '*.dmg' --pattern appcast.xml
+          mkdir -p carried-macos
+          gh release download "$previous" --dir carried-macos --pattern '*.dmg' --pattern appcast.xml
           # (and their symbols, the same builds', when that release has them)
-          gh release download "$previous" --dir carried --pattern 'OpenH1-macOS*-symbols.zip' ||
+          gh release download "$previous" --dir carried-macos --pattern 'OpenH1-macOS*-symbols.zip' ||
             echo "::warning::$previous has no macOS symbols to carry over"
-          ls -l carried
-          cp carried/*.dmg release/
-          cp carried/OpenH1-macOS*-symbols.zip release/ 2> /dev/null || true
-          if [ -f carried/appcast.xml ]; then
-            sed "s#/releases/download/$previous/#/releases/download/$tag/#g" carried/appcast.xml > release/appcast.xml
+          ls -l carried-macos
+          cp carried-macos/*.dmg release/
+          cp carried-macos/OpenH1-macOS*-symbols.zip release/ 2> /dev/null || true
+          if [ -f carried-macos/appcast.xml ]; then
+            sed "s#/releases/download/$previous/#/releases/download/$tag/#g" carried-macos/appcast.xml > release/appcast.xml
           fi
-          echo "The macOS build is $previous's: GitHub had no macOS runner free for this one." > mac-carried.txt
-          echo "::warning::macOS job cancelled: carried $previous's macOS build over"
+          if [ "$MACOS_RESULT" = skipped ]; then
+            echo "The macOS build is $previous's (macOS was skipped for this release)." > mac-carried.txt
+            echo "::notice::macOS job skipped: carried $previous's macOS build over"
+          else
+            echo "The macOS build is $previous's: GitHub had no macOS runner free for this one." > mac-carried.txt
+            echo "::warning::macOS job cancelled: carried $previous's macOS build over"
+          fi
+
+      # an Android job skipped via skip_platforms: carry the last release's
+      # APK (and symbols when present) over so Android's self-updater still
+      # finds OpenH1-Android.apk on latest
+      - name: Carry the Android build over
+        if: ${{ needs.android.result != 'success' }}
+        run: |
+          previous="$(gh release list --limit 20 --json tagName,createdAt \
+            --jq '[.[] | select(.tagName | startswith("build-"))] | sort_by(.createdAt) | reverse | .[0].tagName // ""')"
+          if [ -z "$previous" ]; then
+            echo "::error::no Android build, and no earlier release to carry one over from"
+            exit 1
+          fi
+          mkdir -p carried-android
+          gh release download "$previous" --dir carried-android --pattern '*.apk'
+          gh release download "$previous" --dir carried-android --pattern 'OpenH1-Android*-symbols.zip' ||
+            echo "::warning::$previous has no Android symbols to carry over"
+          ls -l carried-android
+          cp carried-android/*.apk release/
+          cp carried-android/OpenH1-Android*-symbols.zip release/ 2> /dev/null || true
+          echo "The Android build is $previous's (Android was skipped for this release)." > android-carried.txt
+          echo "::notice::Android job skipped: carried $previous's Android build over"
 
       # a warning for each build without its symbols zip, or with one that
       # holds no guest image (tools/release_names.py): never a reason to
@@ -1570,6 +1606,7 @@ jobs:
           printf '%s\n\nCommit: %s\nBuild: %s\n%s\n\nThe release builds are for playing; the debug builds stop at the first failed assertion and log it.\n\nOn Windows (64-bit Windows 10 1903 or later, with a Vulkan 1.3 graphics driver), download OpenH1-Windows.zip.\n\nOn Linux and the Steam Deck, download OpenH1-Linux.zip (OpenH1-Linux-ARM64.zip on 64-bit ARM, OpenH1-Linux-VR.zip for VR): it draws with Vulkan 1.3.\n\nOn the Steam Frame, in desktop mode, download OpenH1-Steam-Frame.zip, unzip it and open install.sh in it (port/linux/frame/README.md).\n\nOn macOS (Apple silicon, macOS 14.4 or later), download OpenH1.dmg, open it and drag GOAT H1 to Applications: the app is signed and notarized.\n\nOn Android (64-bit, Android 9 or later, with Vulkan 1.3), download OpenH1-Android.apk on the phone and install it. The app is signed with OpenH1'"'"'s own key now: an install signed before it must be uninstalled once first (back up its maps and save folders).\n\nThe -symbols zips are not for playing: each has one build'"'"'s debugging information (OpenH1-macOS-symbols.zip is OpenH1.dmg'"'"'s, OpenH1-Linux-debug-symbols.zip OpenH1-Linux-debug.zip'"'"'s), which tools/symbolize_crash.py gives a crash report'"'"'s frames their source lines with.\n' \
             "$subject" "$COMMIT_URL" "$RUN_URL" "$versions" > notes.md
           if [ -f mac-carried.txt ]; then printf '\n%s\n' "$(cat mac-carried.txt)" >> notes.md; fi
+          if [ -f android-carried.txt ]; then printf '\n%s\n' "$(cat android-carried.txt)" >> notes.md; fi
           # (a dry run: what would be published, kept as an artifact, and nothing published)
           if [ "$PUBLISH" != true ]; then
             echo "::notice::dry run: $tag not published"
@@ -1739,7 +1776,7 @@ jobs:
               *) echo "➖ Skipped" ;;
             esac
           }
-          if [ "$LINUX_X86_64" = success ] && [ "$TESTS" = success ] && [ "$LINUX_ARM64" = success ] && [ "$ANDROID" = success ] && [ "$WINDOWS" = success ] && { [ "$MACOS" = success ] || [ "$MACOS" = skipped ]; }; then
+          if [ "$LINUX_X86_64" = success ] && [ "$TESTS" = success ] && [ "$LINUX_ARM64" = success ] && { [ "$ANDROID" = success ] || [ "$ANDROID" = skipped ]; } && [ "$WINDOWS" = success ] && { [ "$MACOS" = success ] || [ "$MACOS" = skipped ]; }; then
             title="Build succeeded"; color=5763719
           else
             title="Build failed"; color=15548997

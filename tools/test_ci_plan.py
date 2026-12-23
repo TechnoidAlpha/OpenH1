@@ -90,9 +90,27 @@ def test_an_older_number_is_refused():
         ci_plan.plan(args)
 
 
+def test_skip_platforms_disables_selected_platforms_only():
+    args = type("Args", (), dict(event="workflow_dispatch", ref="refs/heads/master", sha="HEAD", base="",
+                                  version="3000", dry_run=False, skip_platforms="macos,ios,android",
+                                  message="", latest=2565))
+    plan = ci_plan.plan(args)
+    assert plan["mode"] == "release" and plan["publish"] == "true" and plan["number"] == "3000"
+    assert plan["macos"] == "false" and plan["ios"] == "false" and plan["android"] == "false"
+    assert plan["windows"] == "true" and plan["linux_arm64"] == "true"
+
+    bad = type("Args", (), dict(event="workflow_dispatch", ref="refs/heads/master", sha="HEAD", base="",
+                                 version="3000", dry_run=False, skip_platforms="macos,bogus",
+                                 message="", latest=2565))
+    with pytest.raises(SystemExit):
+        ci_plan.plan(bad)
+
+
 def test_the_workflow_runs_the_plans_lists():
     """the workflow takes its tests from the plan, which lists every test file the old lists had"""
     assert "tools/ci_plan.py" in WORKFLOW
+    assert "skip_platforms:" in WORKFLOW and "--skip-platforms" in WORKFLOW
+    assert "Carry the Android build over" in WORKFLOW
     assert "needs.changes.outputs.tests" in WORKFLOW and "needs.changes.outputs.build_tests" in WORKFLOW
     for test in ci_plan.BUILD_TESTS:
         assert (ROOT / test.split("::")[0]).exists(), test
