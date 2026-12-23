@@ -34,6 +34,7 @@
 #include "pt_slots.h"
 #include "fog.glsl"
 #include "pt_display.glsl"
+#include "lt2_pt_reproject.glsl"
 
 #ifndef HALO_REBLUR_FAST
 #define HALO_REBLUR_FAST 1
@@ -48,6 +49,8 @@ layout(constant_id = 0) const uint REBLUR_SPEC_FLAGS = 0u;
 
 #define REBLUR_FLAG_QUAD_DI        (1u << 0u)
 #define REBLUR_FLAG_HALF_ENV       (1u << 5u)
+#define REBLUR_FLAG_CAM_POSE_STILL (1u << 6u)
+#define REBLUR_FLAG_POST_STAB      (1u << 7u)
 #define REBLUR_FLAG_COMPOSE_OUT    (1u << 15u)
 #define REBLUR_FLAG_COMPOSE_CLEAR  (1u << 16u)
 #define REBLUR_FLAG_COMPOSE_AIR    (1u << 17u)
@@ -869,6 +872,10 @@ void main()
         f16vec3 sum_d = float16_t(w_center_d) * center_diff;
         float sum_wd = w_center_d;
         float sum_vd = (w_center_d * w_center_d) * center_var_d;
+        vec3 stab_min_d = vec3(center_diff);
+        vec3 stab_max_d = vec3(center_diff);
+        vec3 stab_min_s = vec3(center_spec);
+        vec3 stab_max_s = vec3(center_spec);
 
         f16vec3 sum_s = float16_t(w_center_s) * center_spec;
         float sum_ws = w_center_s;
@@ -1329,6 +1336,12 @@ void main()
                             float wd = kw_face * exp2(log_plane + log_lum_d);
                             sum_d += float16_t(wd) * q_diff;
                             sum_wd += wd;
+                            if (SPEC_FINAL_COMPOSE && wd > 0.015)
+                            {
+                                vec3 qd32 = vec3(q_diff);
+                                stab_min_d = min(stab_min_d, qd32);
+                                stab_max_d = max(stab_max_d, qd32);
+                            }
                             if (!SPEC_FINAL_COMPOSE)
                             {
                                 float q_sd = reblur_unpack_var_std(float(q_var.x));
@@ -1355,6 +1368,12 @@ void main()
                             }
                             float ws = kw_face * exp2(log_plane + float(q_lr[t]) + log_lobe + log_lum_s);
                             sum_s += float16_t(ws) * q_spec;
+                            if (SPEC_FINAL_COMPOSE && ws > 0.015)
+                            {
+                                vec3 qs32 = vec3(q_spec);
+                                stab_min_s = min(stab_min_s, qs32);
+                                stab_max_s = max(stab_max_s, qs32);
+                            }
                             if (!SPEC_FINAL_COMPOSE)
                             {
                                 float q_ss = reblur_unpack_var_std(float(q_var.y));
@@ -1452,6 +1471,184 @@ void main()
 
         if (SPEC_FINAL_COMPOSE)
         {
+            // Canonical NRD ReBLUR Post-A-Trous Temporal Stabilization on BOTH diffuse AND specular
+            // (fused into Pass 3 using free slots: MOM_PREV/ATROUS_DIFF_OUT for diffuse,
+            // DIFF_CURR/SPEC_CURR for specular, LEN_PREV for prev guide).
+            bool want_stab_d = world && ((own.seed.w & REBLUR_FLAG_POST_STAB) != 0u) && len_d >= 4.0;
+            bool want_stab_s = world && px_has_spec && ((own.seed.w & REBLUR_FLAG_POST_STAB) != 0u) &&
+                len_s >= 4.0 && float(roughness) >= 0.06;
+            if (want_stab_d || want_stab_s)
+            {
+                bool cam_pose_still = (own.seed.w & REBLUR_FLAG_CAM_POSE_STILL) != 0u;
+                vec3 stab_ray = lt2_pixel_ray(p, 0u);
+                vec3 stab_point = pass.camera[0].xyz + stab_ray * depth;
+                if (fuse_compose && all(equal(pass.corners, own.full_corners)))
+                {
+                    compose_point = stab_point;
+                    have_compose_point = true;
+                }
+                vec2 prev_at = vec2(p) + 0.5;
+                bool got_prev = previous_pixel_subpixel(p, stab_point, 0u, 0u, prev_at);
+                if (!got_prev && cam_pose_still)
+                {
+                    prev_at = vec2(p) + 0.5;
+                    got_prev = true;
+                }
+                if (got_prev)
+                {
+                    float expected = cam_pose_still ? depth : length(stab_point - pass.previous[0].xyz);
+                    vec3 face32_s = vec3(face);
+                    float plane_tol_s = max(0.025, 0.02 * expected);
+                    vec3 prev_vdir_s = (expected > 1.0e-4) ? ((stab_point - pass.previous[0].xyz) / expected) : vec3(0.0, 0.0, 1.0);
+                    float graz_tol_s = max(0.10, (0.10 / max(abs(dot(face32_s, prev_vdir_s)), 0.10)) * expected);
+                    float w_acc = 0.0;
+                    vec3 prev_d = vec3(0.0);
+                    vec3 prev_s = vec3(0.0);
+                    bool got_1tap = false;
+                    if (cam_pose_still && inside(p, pass.rectangle) && inside(p, pass.previous_corners))
+                    {
+                        uvec2 g0 = lt2_fetch_uint(PT_IMG_REBLUR_LEN_PREV, p).xy;
+                        if (g0.x != 0u && (g0.y & 0x07FF0000u) == self_id_bits)
+                        {
+                            float pd = uintBitsToFloat(g0.x);
+                            uint q_oct = g0.y & 0xFFFFu;
+                            if (abs(pd - depth) <= graz_tol_s &&
+                                (q_oct == self_oct_pk16 ||
+                                 dot(face, f16vec3(lt2_unfold(unpackSnorm4x8(g0.y).xy))) > 0.92hf))
+                            {
+                                vec3 p_prev = pass.previous[0].xyz + lt2_prev_pixel_ray(p, 0u) * pd;
+                                if (abs(dot(p_prev - stab_point, face32_s)) <= plane_tol_s)
+                                {
+                                    if (want_stab_d)
+                                        prev_d = clamp(lt2_fetch(PT_IMG_REBLUR_MOM_PREV, p).rgb, vec3(0.0), vec3(65000.0));
+                                    if (want_stab_s && ((g0.y & 0x80000000u) != 0u))
+                                        prev_s = clamp(lt2_fetch(PT_IMG_REBLUR_DIFF_CURR, p).rgb, vec3(0.0), vec3(65000.0));
+                                    else
+                                        want_stab_s = false;
+                                    w_acc = 1.0;
+                                    got_1tap = true;
+                                }
+                            }
+                        }
+                    }
+                    if (!got_1tap)
+                    {
+                        vec2 fpos = prev_at - 0.5;
+                        ivec2 base = ivec2(floor(fpos));
+                        vec2 frac = clamp(fpos - vec2(base), vec2(0.0), vec2(1.0));
+                        ivec2 b_lo = max(pass.rectangle.xy, pass.previous_corners.xy);
+                        ivec2 b_hi = min(pass.rectangle.zw, pass.previous_corners.zw) - ivec2(1);
+                        if (all(greaterThanEqual(base, b_lo)) && all(lessThan(base, b_hi)))
+                        {
+                            uvec2 g0 = lt2_fetch_uint(PT_IMG_REBLUR_LEN_PREV, base).xy;
+                            uvec2 g1 = lt2_fetch_uint(PT_IMG_REBLUR_LEN_PREV, base + ivec2(1, 0)).xy;
+                            uvec2 g2 = lt2_fetch_uint(PT_IMG_REBLUR_LEN_PREV, base + ivec2(0, 1)).xy;
+                            uvec2 g3 = lt2_fetch_uint(PT_IMG_REBLUR_LEN_PREV, base + ivec2(1, 1)).xy;
+                            uint valid_m = 0u;
+                            uint spec_m = 0u;
+                            for (int k = 0; k < 4; ++k)
+                            {
+                                uvec2 qg = (k == 0) ? g0 : ((k == 1) ? g1 : ((k == 2) ? g2 : g3));
+                                if (qg.x == 0u || (qg.y & 0x07FF0000u) != self_id_bits)
+                                    continue;
+                                float pd = uintBitsToFloat(qg.x);
+                                if (abs(pd - expected) > graz_tol_s)
+                                    continue;
+                                uint q_oct = qg.y & 0xFFFFu;
+                                if (q_oct != self_oct_pk16 &&
+                                    dot(face, f16vec3(lt2_unfold(unpackSnorm4x8(qg.y).xy))) <= 0.92hf)
+                                    continue;
+                                ivec2 qk = base + ivec2(k & 1, k >> 1);
+                                vec3 p_prev = pass.previous[0].xyz + lt2_prev_pixel_ray(qk, 0u) * pd;
+                                if (abs(dot(p_prev - stab_point, face32_s)) > plane_tol_s)
+                                    continue;
+                                valid_m |= (1u << uint(k));
+                                if ((qg.y & 0x80000000u) != 0u)
+                                    spec_m |= (1u << uint(k));
+                            }
+                            if (valid_m == 0xFu)
+                            {
+                                vec2 puv = prev_at / vec2(pass.size.xy);
+                                if (want_stab_d)
+                                    prev_d = clamp(textureLod(sampler2D(lt2_float[PT_IMG_REBLUR_MOM_PREV], lt2_linear), puv, 0.0).rgb, vec3(0.0), vec3(65000.0));
+                                if (want_stab_s && spec_m == 0xFu)
+                                    prev_s = clamp(textureLod(sampler2D(lt2_float[PT_IMG_REBLUR_DIFF_CURR], lt2_linear), puv, 0.0).rgb, vec3(0.0), vec3(65000.0));
+                                else
+                                    want_stab_s = false;
+                                w_acc = 1.0;
+                            }
+                            else if (valid_m != 0u)
+                            {
+                                float ws_acc = 0.0;
+                                for (int k = 0; k < 4; ++k)
+                                {
+                                    if ((valid_m & (1u << uint(k))) == 0u)
+                                        continue;
+                                    int ix = k & 1;
+                                    int iy = k >> 1;
+                                    float wb = ((ix == 0) ? (1.0 - frac.x) : frac.x) * ((iy == 0) ? (1.0 - frac.y) : frac.y);
+                                    if (wb < 0.025)
+                                        continue;
+                                    ivec2 qk = base + ivec2(ix, iy);
+                                    if (want_stab_d)
+                                        prev_d += wb * clamp(lt2_fetch(PT_IMG_REBLUR_MOM_PREV, qk).rgb, vec3(0.0), vec3(65000.0));
+                                    if (want_stab_s && ((spec_m & (1u << uint(k))) != 0u))
+                                    {
+                                        prev_s += wb * clamp(lt2_fetch(PT_IMG_REBLUR_DIFF_CURR, qk).rgb, vec3(0.0), vec3(65000.0));
+                                        ws_acc += wb;
+                                    }
+                                    w_acc += wb;
+                                }
+                                if (w_acc > 1.0e-4)
+                                    prev_d /= w_acc;
+                                if (ws_acc > 0.25)
+                                    prev_s /= ws_acc;
+                                else
+                                    want_stab_s = false;
+                            }
+                        }
+                    }
+                    if (w_acc > 0.25)
+                    {
+                        float px_vel = cam_pose_still ? 0.0 : length(prev_at - (vec2(p) + 0.5));
+                        if (want_stab_d)
+                        {
+                            vec3 box_lo = min(diff_out, stab_min_d);
+                            vec3 box_hi = max(diff_out, stab_max_d);
+                            float y_out_d = wf_luminance(diff_out);
+                            float y_prev_d = wf_luminance(prev_d);
+                            float pad_d = max(2.0 * sqrt(max(center_var_d, 0.0)), 0.22 * max(y_out_d, 0.015) + 0.008);
+                            vec3 stab_cd = clamp(prev_d, max(box_lo - vec3(pad_d), vec3(0.0)), box_hi + vec3(pad_d));
+                            float base_ad = cam_pose_still ? 0.05 : mix(0.10, 0.22, smoothstep(0.5, 5.0, px_vel));
+                            float alpha_d = mix(1.0, base_ad, smoothstep(3.0, 10.0, len_d));
+                            if (abs(y_prev_d - wf_luminance(stab_cd)) > 0.12 * max(y_out_d, 0.02))
+                                alpha_d = max(alpha_d, 0.60);
+                            diff_out = mix(stab_cd, diff_out, alpha_d);
+                        }
+                        if (want_stab_s)
+                        {
+                            vec3 box_lo = min(spec_out, stab_min_s);
+                            vec3 box_hi = max(spec_out, stab_max_s);
+                            float y_out_s = wf_luminance(spec_out);
+                            float y_prev_s = wf_luminance(prev_s);
+                            float r_stab = smoothstep(0.06, 0.28, float(roughness));
+                            float pad_s = max(2.2 * sqrt(max(center_var_s, 0.0)), mix(0.14, 0.26, r_stab) * max(y_out_s, 0.015) + 0.008);
+                            vec3 stab_cs = clamp(prev_s, max(box_lo - vec3(pad_s), vec3(0.0)), box_hi + vec3(pad_s));
+                            float still_as = mix(0.16, 0.05, r_stab);
+                            float mov_as = mix(0.35, 0.14, r_stab);
+                            float base_as = cam_pose_still ? still_as : mix(mov_as, min(mov_as + 0.14, 0.45), smoothstep(0.5, 5.0, px_vel));
+                            float alpha_s = mix(1.0, base_as, smoothstep(3.0, 10.0, len_s));
+                            if (abs(y_prev_s - wf_luminance(stab_cs)) > 0.14 * max(y_out_s, 0.02))
+                                alpha_s = max(alpha_s, 0.60);
+                            spec_out = mix(stab_cs, spec_out, alpha_s);
+                        }
+                    }
+                }
+            }
+            imageStore(lt2_float_out[PT_IMG_ATROUS_DIFF_OUT], p, vec4(diff_out, 0.0));
+            if (px_has_spec)
+                imageStore(lt2_float_out[PT_IMG_REBLUR_SPEC_CURR], p, vec4(spec_out, 0.0));
+
             // Re-modulate denoised specular irradiance by Karis EnvBRDF albedo ONLY when final
             // spec_out has visible energy (> 1e-5). Wave 48C: try MALL-hot 4.15 MB half-res
             // reblur_half_env (bound to unused PT_IMG_ATROUS_SPEC_OUT) on static world pixels

@@ -22,6 +22,7 @@ struct xgpu_vulkan_image;
 #define REBLUR_FLAG_WF_SURF        (1u << 3u)   /* WF_IMG_DI_SURF_CURR / WF_IMG_PT_MAT active */
 #define REBLUR_FLAG_REACTIVE_OUT   (1u << 4u)   /* Pass 1 writes dynamic-lighting reactive mask to PT_IMG_ATROUS_DIFF_OUT */
 #define REBLUR_FLAG_CAM_POSE_STILL (1u << 6u)   /* Unjittered camera pose unchanged (only TAA/FSR subpixel jitter moved) */
+#define REBLUR_FLAG_POST_STAB      (1u << 7u)   /* Pass 3 fuses post-A-Trous temporal stabilization on diffuse & specular */
 #define REBLUR_FLAG_COMPOSE_OUT    (1u << 15u)  /* 32768u: fuse opaque+sky compose into LT2_IMAGE_COMPOSE_OUT */
 #define REBLUR_FLAG_COMPOSE_CLEAR  (1u << 16u)  /* 65536u: clear sky with atmospheric fog */
 #define REBLUR_FLAG_COMPOSE_AIR    (1u << 17u)  /* 131072u: apply volumetric sun-in-air */

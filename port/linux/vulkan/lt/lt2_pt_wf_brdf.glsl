@@ -245,11 +245,17 @@ vec3 wf_spec_env_albedo(vec3 f0, vec3 f90, float roughness, float nv)
 // At r >= 0.50, trace.comp already resolves specular rays from isotropic diffuse SHaRC, so
 // folding r >= 0.55 dielectrics and r >= 0.72 metals gives cleaner noise-free specular while
 // eliminating separate GGX rays, SPEC_RES traffic, and half_vis rays on ~35-55% of pixels.
-// Never folds on first-person weapons, pure mirrors, or crisp glossy surfaces.
+// On analytical ReBLUR (!WF_FLAG_RR && WF_FLAG_PLAYABLE), broad brushed lobes (r >= 0.30,
+// >60-deg GGX cone) cannot be reconstructed cleanly from half-res ReSTIR Specular without
+// turning into 48px watercolor clouds/orbs, so fold r >= 0.30 into the clean GI hemisphere
+// while keeping DLSS-RR, offline renders, first-person weapons, pure mirrors, and crisp
+// glossy surfaces (r < 0.30: glass, water, visors, chrome, Covenant smooth metal) untouched.
 bool wf_is_rough_spec_fold(PtVertex v, bool glossy_surface, bool pure_mirror, bool first_person)
 {
     if ((own.seed.w & WF_FLAG_ROUGH_SPEC_FOLD) == 0u || first_person || !glossy_surface || pure_mirror)
         return false;
+    if ((own.seed.w & WF_FLAG_RR) == 0u && (own.seed.w & WF_FLAG_PLAYABLE) != 0u)
+        return v.roughness >= 0.30;
     float f0_max = max(v.f0.r, max(v.f0.g, v.f0.b));
     return (v.roughness >= 0.55 && f0_max <= 0.15) || v.roughness >= 0.72;
 }

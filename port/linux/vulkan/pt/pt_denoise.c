@@ -336,6 +336,8 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	int *composed_out)
 {
 	static struct xgpu_vulkan_image *reblur_diff[2];
+	static struct xgpu_vulkan_image *reblur_stab_d[2];
+	static struct xgpu_vulkan_image *reblur_stab_s[2];
 	static struct xgpu_vulkan_image *reblur_spec[2];
 	static struct xgpu_vulkan_image *reblur_mom[2];
 	static struct xgpu_vulkan_image *reblur_len[2];
@@ -409,7 +411,7 @@ struct xgpu_vulkan_image *pt_denoise_run(
 		PT_IMG_ATROUS_SPEC_OUT,
 		PT_IMG_ATROUS_VAR_OUT
 	};
-	int written_last[3];
+	int written_last[5];
 	int written_last_count;
 
 	if (composed_out)
@@ -496,6 +498,8 @@ struct xgpu_vulkan_image *pt_denoise_run(
 	interleaved_light = 0;
 
 	reblur_diff[next] = xgpu_vulkan_lt2_image(reblur_diff[next], r11_fmt, frame->width, frame->height);
+	reblur_stab_d[next] = xgpu_vulkan_lt2_image(reblur_stab_d[next], r11_fmt, frame->width, frame->height);
+	reblur_stab_s[next] = xgpu_vulkan_lt2_image(reblur_stab_s[next], r11_fmt, frame->width, frame->height);
 	reblur_spec[next] = xgpu_vulkan_lt2_image(reblur_spec[next], r11_fmt, frame->width, frame->height);
 	/* Wave 42A: Compact 4 B/px RGBA8 log2-encoded moments (halves 33.2 MB -> 16.6 MB DRAM/frame
 	 * while preserving hardware linear filtering and <0.31x sigma_lag precision across [0,1024]). */
@@ -556,7 +560,7 @@ struct xgpu_vulkan_image *pt_denoise_run(
 		(fuse_compose || interleaved_light) ? frame->height : (frame->height + 1u));
 
 	pass_count = pt_denoise_pass_count(frame->width, caps.pt_recommended);
-	if (!reblur_diff[next] || !reblur_spec[next] || !reblur_mom[next] || !reblur_len[next] ||
+	if (!reblur_diff[next] || !reblur_stab_d[next] || !reblur_stab_s[next] || !reblur_spec[next] || !reblur_mom[next] || !reblur_len[next] ||
 		!atrous_diff[0] || !atrous_spec[0] || !atrous_var[0] ||
 		(pass_count >= 3 && (!atrous_diff[1] || !atrous_spec[1] || !atrous_var[1])) ||
 		!guide_curr || !light_out)
@@ -873,16 +877,29 @@ struct xgpu_vulkan_image *pt_denoise_run(
 					((i == 0) ? REBLUR_SPEC_STEP1_LDS : ((i == 2) ? REBLUR_SPEC_WIDE_DIAG : 0u));
 
 				snprintf(atrous_key, sizeof(atrous_key), "lt2_pt_reblur_atrous.comp@%x", spec);
-				xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_DIFF_OUT, NULL);
-				xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_SPEC_OUT, emit_half_env ? reblur_half_env : NULL);
-				xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_VAR_OUT, NULL);
-				xgpu_vulkan_lt2_set_image(frame, PT_IMG_LIGHT_NOW, light_out);
+				{
+					int stab_reuse = (reuse && reblur_stab_d[parity] != NULL &&
+						reblur_stab_s[parity] != NULL && reblur_geom_last != NULL);
 
-				own.seed[3] = mode_flags |
-					(interleaved_light ? REBLUR_FLAG_INTERLEAVED : 0u) |
-					(emit_half_env ? REBLUR_FLAG_HALF_ENV : 0u);
-				written_last[0] = PT_IMG_LIGHT_NOW;
-				written_last_count = 1;
+					xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_DIFF_OUT, reblur_stab_d[next]);
+					xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_SPEC_CURR, reblur_stab_s[next]);
+					xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_MOM_PREV, stab_reuse ? reblur_stab_d[parity] : NULL);
+					xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_DIFF_CURR, stab_reuse ? reblur_stab_s[parity] : NULL);
+					/* Use free slot 97 (LEN_PREV) for prev guide; slot 89 (GUIDE_PREV) aliases ATROUS_VAR_IN. */
+					xgpu_vulkan_lt2_set_image(frame, PT_IMG_REBLUR_LEN_PREV, stab_reuse ? reblur_geom_last : NULL);
+					xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_SPEC_OUT, emit_half_env ? reblur_half_env : NULL);
+					xgpu_vulkan_lt2_set_image(frame, PT_IMG_ATROUS_VAR_OUT, NULL);
+					xgpu_vulkan_lt2_set_image(frame, PT_IMG_LIGHT_NOW, light_out);
+
+					own.seed[3] = mode_flags |
+						(interleaved_light ? REBLUR_FLAG_INTERLEAVED : 0u) |
+						(emit_half_env ? REBLUR_FLAG_HALF_ENV : 0u) |
+						(stab_reuse ? REBLUR_FLAG_POST_STAB : 0u);
+					written_last[0] = PT_IMG_LIGHT_NOW;
+					written_last[1] = PT_IMG_ATROUS_DIFF_OUT;
+					written_last[2] = PT_IMG_REBLUR_SPEC_CURR;
+					written_last_count = 3;
+				}
 
 				if (fuse_compose)
 				{
