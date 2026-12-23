@@ -483,11 +483,20 @@ static VkPipeline prim_make_compute_spec(const char *source, const VkSpecializat
 		info.stage.pNext = &sg_info;
 	}
 	info.layout = prim.pipeline_layout;
-	if (prim.vkCreateComputePipelines(prim.device, capture_stats ? VK_NULL_HANDLE : prim.cache,
-		1, &info, NULL, &pipe) != VK_SUCCESS)
 	{
-		host_logf(HOST_LOG_WARN, "vulkan: lt2 primary: failed to build compute pipeline %s", source);
-		return VK_NULL_HANDLE;
+		VkPipelineCache c = capture_stats ? VK_NULL_HANDLE : prim.cache;
+		VkResult res;
+
+		if (c)
+			xgpu_vulkan_pipeline_cache_rdlock();
+		res = prim.vkCreateComputePipelines(prim.device, c, 1, &info, NULL, &pipe);
+		if (c)
+			xgpu_vulkan_pipeline_cache_rdunlock();
+		if (res != VK_SUCCESS)
+		{
+			host_logf(HOST_LOG_WARN, "vulkan: lt2 primary: failed to build compute pipeline %s", source);
+			return VK_NULL_HANDLE;
+		}
 	}
 	if (capture_stats)
 		xgpu_vulkan_pipeline_stats_log(pipe, source);
@@ -659,11 +668,20 @@ static VkPipeline prim_make_depth_pipeline(VkFormat depth_fmt)
 	info.pDynamicState = &dyn;
 	info.layout = prim.pipeline_layout;
 
-	if (prim.vkCreateGraphicsPipelines(prim.device, capture_stats ? VK_NULL_HANDLE : prim.cache,
-		1, &info, NULL, &pipe) != VK_SUCCESS)
 	{
-		host_logf(HOST_LOG_WARN, "vulkan: lt2 primary: failed to build depth pipeline");
-		return VK_NULL_HANDLE;
+		VkPipelineCache c = capture_stats ? VK_NULL_HANDLE : prim.cache;
+		VkResult res;
+
+		if (c)
+			xgpu_vulkan_pipeline_cache_rdlock();
+		res = prim.vkCreateGraphicsPipelines(prim.device, c, 1, &info, NULL, &pipe);
+		if (c)
+			xgpu_vulkan_pipeline_cache_rdunlock();
+		if (res != VK_SUCCESS)
+		{
+			host_logf(HOST_LOG_WARN, "vulkan: lt2 primary: failed to build depth pipeline");
+			return VK_NULL_HANDLE;
+		}
 	}
 	if (capture_stats)
 		xgpu_vulkan_pipeline_stats_log(pipe, "lt2_primary_depth.frag");
@@ -811,11 +829,20 @@ static VkPipeline prim_make_visbuf_pipeline(VkFormat depth_fmt, int variant)
 	info.pDynamicState = &dyn;
 	info.layout = prim.pipeline_layout;
 
-	if (prim.vkCreateGraphicsPipelines(prim.device, capture_stats ? VK_NULL_HANDLE : prim.cache,
-		1, &info, NULL, &pipe) != VK_SUCCESS)
 	{
-		host_logf(HOST_LOG_WARN, "vulkan: lt2 primary: failed to build visbuf graphics pipeline (variant %d)", variant);
-		return VK_NULL_HANDLE;
+		VkPipelineCache c = capture_stats ? VK_NULL_HANDLE : prim.cache;
+		VkResult res;
+
+		if (c)
+			xgpu_vulkan_pipeline_cache_rdlock();
+		res = prim.vkCreateGraphicsPipelines(prim.device, c, 1, &info, NULL, &pipe);
+		if (c)
+			xgpu_vulkan_pipeline_cache_rdunlock();
+		if (res != VK_SUCCESS)
+		{
+			host_logf(HOST_LOG_WARN, "vulkan: lt2 primary: failed to build visbuf graphics pipeline (variant %d)", variant);
+			return VK_NULL_HANDLE;
+		}
 	}
 	if (capture_stats)
 		xgpu_vulkan_pipeline_stats_log(pipe, fs_name);
@@ -2633,10 +2660,19 @@ static VkPipeline prim_make_camo_refined_pipeline(VkFormat depth_fmt)
 	info.pDynamicState = &dyn;
 	info.layout = prim.camo_pipeline_layout;
 
-	if (prim.vkCreateGraphicsPipelines(prim.device, prim.cache, 1, &info, NULL, &pipe) != VK_SUCCESS)
 	{
-		host_logf(HOST_LOG_WARN, "vulkan: lt2 camo: failed to build refined camo pipeline");
-		return VK_NULL_HANDLE;
+		VkResult res;
+
+		if (prim.cache)
+			xgpu_vulkan_pipeline_cache_rdlock();
+		res = prim.vkCreateGraphicsPipelines(prim.device, prim.cache, 1, &info, NULL, &pipe);
+		if (prim.cache)
+			xgpu_vulkan_pipeline_cache_rdunlock();
+		if (res != VK_SUCCESS)
+		{
+			host_logf(HOST_LOG_WARN, "vulkan: lt2 camo: failed to build refined camo pipeline");
+			return VK_NULL_HANDLE;
+		}
 	}
 	xgpu_vulkan_pipeline_cache_grew(1);
 	return pipe;

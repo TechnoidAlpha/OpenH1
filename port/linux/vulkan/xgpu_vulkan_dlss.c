@@ -652,9 +652,20 @@ static int rr_prepare(void)
 	pipeline.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
 	pipeline.stage.module = xgpu_vulkan_lt2_kernel_built_in("lt2_pt_rr_transfer.comp");
 	pipeline.stage.pName = "main";
-	if (!pipeline.stage.module || dlss.vkCreateComputePipelines(dlss.device, xgpu_vulkan_pipeline_cache(), 1, &pipeline,
-		NULL, &dlss.rr.transfer) != VK_SUCCESS)
+	if (!pipeline.stage.module)
 		return 0;
+	{
+		VkPipelineCache cache = xgpu_vulkan_pipeline_cache();
+		VkResult res;
+
+		if (cache)
+			xgpu_vulkan_pipeline_cache_rdlock();
+		res = dlss.vkCreateComputePipelines(dlss.device, cache, 1, &pipeline, NULL, &dlss.rr.transfer);
+		if (cache)
+			xgpu_vulkan_pipeline_cache_rdunlock();
+		if (res != VK_SUCCESS)
+			return 0;
+	}
 	xgpu_vulkan_pipeline_cache_grew(1);
 	return 1;
 }

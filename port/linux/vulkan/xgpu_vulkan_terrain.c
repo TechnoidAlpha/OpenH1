@@ -9856,10 +9856,19 @@ static VkPipeline clutter_m2_make_cull_pipeline(void)
 	info.stage.module = mod;
 	info.stage.pName = "main";
 	info.layout = g_clutter_m2.pipeline_layout;
-	if (g_clutter_m2.vkCreateComputePipelines(g_clutter_m2.device, g_clutter_m2.cache, 1, &info, NULL, &pipe) != VK_SUCCESS)
 	{
-		host_logf(HOST_LOG_WARN, "vulkan: terrain clutter mode2: failed to build cull compute pipeline");
-		return VK_NULL_HANDLE;
+		VkResult res;
+
+		if (g_clutter_m2.cache)
+			xgpu_vulkan_pipeline_cache_rdlock();
+		res = g_clutter_m2.vkCreateComputePipelines(g_clutter_m2.device, g_clutter_m2.cache, 1, &info, NULL, &pipe);
+		if (g_clutter_m2.cache)
+			xgpu_vulkan_pipeline_cache_rdunlock();
+		if (res != VK_SUCCESS)
+		{
+			host_logf(HOST_LOG_WARN, "vulkan: terrain clutter mode2: failed to build cull compute pipeline");
+			return VK_NULL_HANDLE;
+		}
 	}
 	xgpu_vulkan_pipeline_cache_grew(1);
 	return pipe;
@@ -9982,10 +9991,19 @@ static VkPipeline clutter_m2_make_draw_pipeline(const VkFormat fmts[5])
 	info.pDynamicState = &dyn;
 	info.layout = g_clutter_m2.pipeline_layout;
 
-	if (g_clutter_m2.vkCreateGraphicsPipelines(g_clutter_m2.device, g_clutter_m2.cache, 1, &info, NULL, &pipe) != VK_SUCCESS)
 	{
-		host_logf(HOST_LOG_WARN, "vulkan: terrain clutter mode2: failed to build draw graphics pipeline");
-		return VK_NULL_HANDLE;
+		VkResult res;
+
+		if (g_clutter_m2.cache)
+			xgpu_vulkan_pipeline_cache_rdlock();
+		res = g_clutter_m2.vkCreateGraphicsPipelines(g_clutter_m2.device, g_clutter_m2.cache, 1, &info, NULL, &pipe);
+		if (g_clutter_m2.cache)
+			xgpu_vulkan_pipeline_cache_rdunlock();
+		if (res != VK_SUCCESS)
+		{
+			host_logf(HOST_LOG_WARN, "vulkan: terrain clutter mode2: failed to build draw graphics pipeline");
+			return VK_NULL_HANDLE;
+		}
 	}
 	xgpu_vulkan_pipeline_cache_grew(1);
 	return pipe;
@@ -10973,10 +10991,19 @@ static VkPipeline clutter_gpu_make_scatter_pipeline(void)
 	info.stage.module = mod;
 	info.stage.pName = "main";
 	info.layout = g_clutter_gpu.pipeline_layout;
-	if (g_clutter_gpu.vkCreateComputePipelines(g_clutter_gpu.device, g_clutter_gpu.cache, 1, &info, NULL, &pipe) != VK_SUCCESS)
 	{
-		host_logf(HOST_LOG_WARN, "vulkan: terrain clutter gpu scatter: failed to build compute pipeline");
-		return VK_NULL_HANDLE;
+		VkResult res;
+
+		if (g_clutter_gpu.cache)
+			xgpu_vulkan_pipeline_cache_rdlock();
+		res = g_clutter_gpu.vkCreateComputePipelines(g_clutter_gpu.device, g_clutter_gpu.cache, 1, &info, NULL, &pipe);
+		if (g_clutter_gpu.cache)
+			xgpu_vulkan_pipeline_cache_rdunlock();
+		if (res != VK_SUCCESS)
+		{
+			host_logf(HOST_LOG_WARN, "vulkan: terrain clutter gpu scatter: failed to build compute pipeline");
+			return VK_NULL_HANDLE;
+		}
 	}
 	xgpu_vulkan_pipeline_cache_grew(1);
 	return pipe;

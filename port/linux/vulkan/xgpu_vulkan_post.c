@@ -568,8 +568,17 @@ static VkPipeline smaa_cs_pipeline(const char *source)
 	info.stage.module = module;
 	info.stage.pName = "main";
 	info.layout = smaa_cs.pipeline_layout;
-	if (smaa_cs.vkCreateComputePipelines(smaa_cs.device, smaa_cs.cache, 1, &info, NULL, &pipeline) != VK_SUCCESS)
-		return VK_NULL_HANDLE;
+	{
+		VkResult res;
+
+		if (smaa_cs.cache)
+			xgpu_vulkan_pipeline_cache_rdlock();
+		res = smaa_cs.vkCreateComputePipelines(smaa_cs.device, smaa_cs.cache, 1, &info, NULL, &pipeline);
+		if (smaa_cs.cache)
+			xgpu_vulkan_pipeline_cache_rdunlock();
+		if (res != VK_SUCCESS)
+			return VK_NULL_HANDLE;
+	}
 	return pipeline;
 }
 

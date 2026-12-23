@@ -436,8 +436,17 @@ static VkPipeline synth_make_compute_pipeline(const char *kernel_name, VkPipelin
 	info.stage.module = mod;
 	info.stage.pName = "main";
 	info.layout = layout;
-	if (synth.vkCreateComputePipelines(synth.vk_device, synth.vk_cache, 1, &info, NULL, &pipeline) != VK_SUCCESS)
-		return VK_NULL_HANDLE;
+	{
+		VkResult res;
+
+		if (synth.vk_cache)
+			xgpu_vulkan_pipeline_cache_rdlock();
+		res = synth.vkCreateComputePipelines(synth.vk_device, synth.vk_cache, 1, &info, NULL, &pipeline);
+		if (synth.vk_cache)
+			xgpu_vulkan_pipeline_cache_rdunlock();
+		if (res != VK_SUCCESS)
+			return VK_NULL_HANDLE;
+	}
 	xgpu_vulkan_pipeline_cache_grew(1);
 	return pipeline;
 }

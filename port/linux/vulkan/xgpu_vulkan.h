@@ -746,6 +746,8 @@ asked for (host_render_stream.h's preparation_progress); 0 otherwise */
 int xgpu_vulkan_preparation_progress(void *context, uint32_t *done, uint32_t *total);
 /* pipelines made in the pipeline cache besides the compilers' (lt2's kernels): the next save writes them */
 void xgpu_vulkan_pipeline_cache_grew(unsigned made);
+void xgpu_vulkan_pipeline_cache_rdlock(void);
+void xgpu_vulkan_pipeline_cache_rdunlock(void);
 VkPipelineCache xgpu_vulkan_worker_cache_make(void);
 void xgpu_vulkan_worker_cache_destroy(VkPipelineCache cache);
 void xgpu_vulkan_worker_caches_merge(const VkPipelineCache *caches, uint32_t count);

@@ -131,8 +131,17 @@ static VkPipeline exposure_pipeline(const char *source)
 	info.stage.module = module;
 	info.stage.pName = "main";
 	info.layout = exposure.pipeline_layout;
-	if (exposure.vkCreateComputePipelines(exposure.device, exposure.cache, 1, &info, NULL, &pipeline) != VK_SUCCESS)
-		return VK_NULL_HANDLE;
+	{
+		VkResult res;
+
+		if (exposure.cache)
+			xgpu_vulkan_pipeline_cache_rdlock();
+		res = exposure.vkCreateComputePipelines(exposure.device, exposure.cache, 1, &info, NULL, &pipeline);
+		if (exposure.cache)
+			xgpu_vulkan_pipeline_cache_rdunlock();
+		if (res != VK_SUCCESS)
+			return VK_NULL_HANDLE;
+	}
 	return pipeline;
 }
 

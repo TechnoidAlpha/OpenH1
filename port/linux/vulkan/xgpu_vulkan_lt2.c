@@ -1217,27 +1217,45 @@ int lt2_core_kernel_index(const char *kernel, int make)
 			info.stage.pSpecializationInfo = &spec_info;
 		}
 		info.layout = lt2_state.pipeline_layout;
-		if (lt2_state.vkCreateComputePipelines(lt2_state.device, xgpu_vulkan_pipeline_stats_on() ? VK_NULL_HANDLE : lt2_state.cache,
-			1, &info, NULL, &lt2_state.kernels[k].pipeline) != VK_SUCCESS)
 		{
-			/* (a reload's file whose pipeline cannot be made: the build's
-			own kernel kept) */
-			VkShaderModule built_in = xgpu_vulkan_lt2_kernel_built_in(base_name);
+			VkPipelineCache c = xgpu_vulkan_pipeline_stats_on() ? VK_NULL_HANDLE : lt2_state.cache;
+			VkResult res;
 
-			lt2_state.kernels[k].pipeline = VK_NULL_HANDLE;
-			info.stage.module = built_in;
-			if (built_in && built_in != lt2_state.kernels[k].module &&
-				lt2_state.vkCreateComputePipelines(lt2_state.device, xgpu_vulkan_pipeline_stats_on() ? VK_NULL_HANDLE : lt2_state.cache,
-					1, &info, NULL, &lt2_state.kernels[k].pipeline) == VK_SUCCESS)
+			if (c)
+				xgpu_vulkan_pipeline_cache_rdlock();
+			res = lt2_state.vkCreateComputePipelines(lt2_state.device, c,
+				1, &info, NULL, &lt2_state.kernels[k].pipeline);
+			if (c)
+				xgpu_vulkan_pipeline_cache_rdunlock();
+			if (res != VK_SUCCESS)
 			{
-				host_logf(HOST_LOG_WARN, "vulkan: lt2: kernel %s: the reload's pipeline not made: built in", kernel);
-				lt2_state.kernels[k].module = built_in;
-				lt2_kernel_drawn(k, built_in);
-				return k;
+				/* (a reload's file whose pipeline cannot be made: the build's
+				own kernel kept) */
+				VkShaderModule built_in = xgpu_vulkan_lt2_kernel_built_in(base_name);
+				VkResult fallback_res = VK_ERROR_UNKNOWN;
+
+				lt2_state.kernels[k].pipeline = VK_NULL_HANDLE;
+				info.stage.module = built_in;
+				if (built_in && built_in != lt2_state.kernels[k].module)
+				{
+					if (c)
+						xgpu_vulkan_pipeline_cache_rdlock();
+					fallback_res = lt2_state.vkCreateComputePipelines(lt2_state.device, c,
+						1, &info, NULL, &lt2_state.kernels[k].pipeline);
+					if (c)
+						xgpu_vulkan_pipeline_cache_rdunlock();
+				}
+				if (fallback_res == VK_SUCCESS)
+				{
+					host_logf(HOST_LOG_WARN, "vulkan: lt2: kernel %s: the reload's pipeline not made: built in", kernel);
+					lt2_state.kernels[k].module = built_in;
+					lt2_kernel_drawn(k, built_in);
+					return k;
+				}
+				host_logf(HOST_LOG_WARN, "vulkan: lt2: kernel %s: its pipeline not made", kernel);
+				lt2_state.kernels[k].pipeline = VK_NULL_HANDLE;
+				return -1;
 			}
-			host_logf(HOST_LOG_WARN, "vulkan: lt2: kernel %s: its pipeline not made", kernel);
-			lt2_state.kernels[k].pipeline = VK_NULL_HANDLE;
-			return -1;
 		}
 		lt2_kernel_drawn(k, lt2_state.kernels[k].module);
 	}
@@ -1286,9 +1304,19 @@ static void *lt2_kernels_making(void *unused)
 			info.stage.pSpecializationInfo = &spec_info;
 		}
 		info.layout = lt2_state.pipeline_layout;
-		if (lt2_state.vkCreateComputePipelines(lt2_state.device, xgpu_vulkan_pipeline_stats_on() ? VK_NULL_HANDLE : lt2_state.cache,
-			1, &info, NULL, &lt2_state.making[k].pipeline) != VK_SUCCESS)
-			lt2_state.making[k].pipeline = VK_NULL_HANDLE;
+		{
+			VkPipelineCache c = xgpu_vulkan_pipeline_stats_on() ? VK_NULL_HANDLE : lt2_state.cache;
+			VkResult res;
+
+			if (c)
+				xgpu_vulkan_pipeline_cache_rdlock();
+			res = lt2_state.vkCreateComputePipelines(lt2_state.device, c,
+				1, &info, NULL, &lt2_state.making[k].pipeline);
+			if (c)
+				xgpu_vulkan_pipeline_cache_rdunlock();
+			if (res != VK_SUCCESS)
+				lt2_state.making[k].pipeline = VK_NULL_HANDLE;
+		}
 	}
 	__atomic_store_n(&lt2_state.making_done, 1, __ATOMIC_RELEASE);
 	return NULL;

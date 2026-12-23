@@ -32,6 +32,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 
 ROOT = Path(__file__).resolve().parents[1]
 FOLDER = ROOT / "port/linux/vulkan/lt"
@@ -189,32 +190,74 @@ def kernel_name(source: str, defines=()) -> str:
     return stem + dot + suffix
 
 
+_GLSLANG_OPT_LOCK = threading.Lock()
+_GLSLANG_OPT_CACHE: dict[str, bool] = {}
+_WARNED_UNOPT = False
+
+
+def _glslang_supports_opt(compiler: str) -> bool:
+    """True when glslang was built with SPIRV-Tools-opt linked in (e.g. Khronos release binaries)."""
+    with _GLSLANG_OPT_LOCK:
+        cached = _GLSLANG_OPT_CACHE.get(compiler)
+        if cached is not None:
+            return cached
+    with tempfile.TemporaryDirectory() as folder:
+        src = Path(folder) / "probe.comp"
+        out = Path(folder) / "probe.spv"
+        src.write_text("#version 460\nlayout(local_size_x = 1) in;\nvoid main() {}\n", encoding="utf-8")
+        try:
+            probe = subprocess.run(
+                [compiler, "-V", "-O", "--target-env", "vulkan1.2", "-o", str(out), str(src)],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            )
+            supported = probe.returncode == 0 and out.is_file()
+        except OSError:
+            supported = False
+    with _GLSLANG_OPT_LOCK:
+        _GLSLANG_OPT_CACHE[compiler] = supported
+    return supported
+
+
 def spirv(source: Path, defines=(), glslang=None, validate=True) -> bytes:
     """the kernel's SPIR-V (checked by spirv-val when validate and it is on the PATH); a GLSL error prints
     glslang's lines and raises CalledProcessError"""
+    global _WARNED_UNOPT
     with tempfile.TemporaryDirectory() as folder:
         output = Path(folder) / "out.spv"
         # (Vulkan 1.2's SPIR-V 1.5 for ray queries; Vulkan 1.3 / SPIR-V 1.6 for NVIDIA SER .rgen)
+        compiler = glslang or GLSLANG
         stage = []
         target_env = "vulkan1.3" if source.suffix in RT_SUFFIXES else "vulkan1.2"
-        made = subprocess.run([glslang or GLSLANG, "-V", *stage, "--target-env", target_env, f"-I{PT_FOLDER}",
+        want_opt = not os.environ.get("HALO_NO_SPIRV_OPT")
+        # Wave 68 / Windows NV compiler fix: optimize LT2 SPIR-V (inlining, SROA on PbrEvalContext /
+        # PtVertex / WfUnifiedEval, dead-branch/CSE) identically on every platform. Prefer glslang's
+        # built-in SPIRV-Tools-opt (-O, linked into Khronos Windows release binaries, bit-for-bit
+        # identical to spirv-opt -O and supports SER/OMM), falling back to external spirv-opt when
+        # glslang was built with -DENABLE_OPT=OFF.
+        use_glslang_opt = want_opt and _glslang_supports_opt(compiler)
+        opt_flags = ["-O"] if use_glslang_opt else []
+        made = subprocess.run([compiler, "-V", *opt_flags, *stage, "--target-env", target_env, f"-I{PT_FOLDER}",
                                *[f"-D{d}" for d in defines], "-o", str(output), str(source)],
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         if made.returncode:
             sys.stderr.write(made.stdout)
             raise subprocess.CalledProcessError(made.returncode, made.args, made.stdout)
-        # Wave 68: Optimize LT2 SPIR-V (SROA on PtVertex/WfUnifiedEval, dead-branch/CSE) when spirv-opt is available.
-        # Write to a separate file and fall back cleanly to glslang's valid SPIR-V when an older system spirv-opt
-        # does not recognize newer capabilities (e.g. SER/OMM) emitted by the pinned glslang.
-        if not os.environ.get("HALO_NO_SPIRV_OPT") and shutil.which("spirv-opt"):
-            opt_out = Path(folder) / "opt.spv"
-            opt = subprocess.run(["spirv-opt", "-O", "--target-env=" + target_env, str(output), "-o", str(opt_out)],
-                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-            if opt.returncode == 0:
-                output = opt_out
-            elif "Invalid capability operand" not in opt.stdout:
-                sys.stderr.write(opt.stdout)
-                raise subprocess.CalledProcessError(opt.returncode, opt.args, opt.stdout)
+        if want_opt and not use_glslang_opt:
+            if shutil.which("spirv-opt"):
+                opt_out = Path(folder) / "opt.spv"
+                opt = subprocess.run(["spirv-opt", "-O", "--target-env=" + target_env, str(output), "-o", str(opt_out)],
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                if opt.returncode == 0:
+                    output = opt_out
+                elif "Invalid capability operand" not in opt.stdout:
+                    sys.stderr.write(opt.stdout)
+                    raise subprocess.CalledProcessError(opt.returncode, opt.args, opt.stdout)
+            else:
+                with _GLSLANG_OPT_LOCK:
+                    if not _WARNED_UNOPT:
+                        _WARNED_UNOPT = True
+                        sys.stderr.write("tools/vulkan_lt_shaders.py: warning: neither glslang -O nor spirv-opt is "
+                                         "available; emitting unoptimized SPIR-V\n")
         if validate and shutil.which("spirv-val"):
             subprocess.run(["spirv-val", "--target-env", target_env, str(output)], check=True)
         return output.read_bytes()

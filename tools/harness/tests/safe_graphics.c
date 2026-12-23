@@ -31,6 +31,15 @@ int main(int argc, char **argv)
 		CHECK(safe_graphics_device_lost("vulkan: the device was lost") && safe_graphics_device_lost("vk_error_device_lost") && safe_graphics_device_lost("DEVICE REMOVED"), "phrases");
 		CHECK(!safe_graphics_device_lost(NULL) && !safe_graphics_device_lost("segmentation fault"), "not a lost device");
 	}
+	CASE("shader_driver")
+	{
+		CHECK(safe_graphics_shader_driver_crash("frame 0: nvgpucomp64.dll+0x315a411"), "nvgpucomp");
+		CHECK(safe_graphics_shader_driver_crash("frame 14: NVOGLV64.DLL+0x7b725"), "nvoglv");
+		CHECK(safe_graphics_shader_driver_crash("frame 0: amdvlk64.dll+0x21c4be2"), "amdvlk");
+		CHECK(safe_graphics_shader_driver_crash("frame 0: igvk64.dll+0x1234"), "igvk");
+		CHECK(safe_graphics_shader_driver_crash("vulkan: VK_ERROR_DEVICE_LOST"), "device lost");
+		CHECK(!safe_graphics_shader_driver_crash(NULL) && !safe_graphics_shader_driver_crash("exception c0000005 in halo.exe+0x1234"), "ordinary crash");
+	}
 	CASE("state")
 	{
 		CHECK(safe_graphics_state_read(NULL) == SAFE_GRAPHICS_NONE && safe_graphics_state_read("") == SAFE_GRAPHICS_NONE, "empty");

@@ -33,6 +33,7 @@ struct safe_graphics_plan { int apply; int ask; int state; int reason; };
 int safe_graphics_count(void);
 struct safe_graphics_setting const *safe_graphics_setting(int index);
 int safe_graphics_device_lost(char const *record);
+int safe_graphics_shader_driver_crash(char const *record);
 int safe_graphics_state_read(char const *text);
 int safe_graphics_state_text(int state, char *out, unsigned long size);
 int safe_graphics_offer(char const *value);

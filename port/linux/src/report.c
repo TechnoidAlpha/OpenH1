@@ -113,11 +113,12 @@ int pc_menu_crash_question_open(void);
 /* menu_functions.c's: the safe graphics question, as the crash question */
 int pc_menu_safe_question_open(void);
 #ifdef HALO_GUEST
-/* port/android/guest/runtime/guest_host.h: the host's last lines, and its
-record of a crash */
+/* port/android/guest/runtime/guest_host.h: the host's last lines, its
+record of a crash, and its shader/pipeline cache request */
 unsigned int host_log_recent(char *buffer, unsigned int size);
 void host_crash_record(const char *path, const char *log, unsigned int log_size,
 	const unsigned long long *log_written);
+unsigned int host_caches(int what);
 #endif
 /* updater.c's: the build, in a few words */
 void updater_build_text(char *text, size_t size);
@@ -2429,6 +2430,32 @@ static void report_safe_graphics_start(int crashed, const char *record)
 	report_safe.ask = plan.ask;
 }
 
+/* After a crash inside a GPU driver / shader compiler (e.g. nvgpucomp64.dll,
+amdvlk64.dll, VK_ERROR_DEVICE_LOST), clear the Vulkan pipeline cache before
+the window opens and, if Path Tracing was enabled, fall back to Classic for
+this run so a driver/shader bug can never trap the player in a startup crash
+loop before they can reach Settings. */
+static void report_gpu_crash_recovery(int crashed, const char *record)
+{
+	if (!crashed || !record || !safe_graphics_shader_driver_crash(record))
+		return;
+#ifdef HALO_GUEST
+	host_caches(1);
+#endif
+	if (config_boolean("display.ray_traced_lighting"))
+	{
+		config_set_for_run("display.ray_traced_lighting", "false");
+		platform_log("report: previous run crashed in the GPU driver/shader compiler: "
+			"clearing the shader cache and starting in Classic mode for this run "
+			"(re-enable Path Tracing in Settings)");
+	}
+	else
+	{
+		platform_log("report: previous run crashed in the GPU driver/shader compiler: "
+			"clearing the shader cache before starting");
+	}
+}
+
 void report_safe_graphics_answer(int keep)
 {
 	char path[1200];
@@ -2519,6 +2546,7 @@ void report_session_start(void)
 	the window opens) */
 #if !defined(HALO_ANDROID) && !defined(HALO_IOS)
 	report_safe_graphics_start(fresh, fresh ? report_crash.record : NULL);
+	report_gpu_crash_recovery(fresh, fresh ? report_crash.record : NULL);
 #else
 	(void)fresh;
 #endif

@@ -471,8 +471,17 @@ static int galaxy_pipelines_make(struct galaxy_entry *entry)
 	info.layout = galaxy.particle_layout;
 	format = xgpu_vulkan_image_format(entry->accumulation);
 	rendering.pColorAttachmentFormats = &format;
-	if (galaxy.vkCreateGraphicsPipelines(galaxy.device, galaxy.cache, 1, &info, NULL, &galaxy.particle_pipeline) != VK_SUCCESS)
-		return 0;
+	{
+		VkResult res;
+
+		if (galaxy.cache)
+			xgpu_vulkan_pipeline_cache_rdlock();
+		res = galaxy.vkCreateGraphicsPipelines(galaxy.device, galaxy.cache, 1, &info, NULL, &galaxy.particle_pipeline);
+		if (galaxy.cache)
+			xgpu_vulkan_pipeline_cache_rdunlock();
+		if (res != VK_SUCCESS)
+			return 0;
+	}
 	vertex.vertexBindingDescriptionCount = vertex.vertexAttributeDescriptionCount = 0;
 	vertex.pVertexBindingDescriptions = NULL;
 	vertex.pVertexAttributeDescriptions = NULL;
@@ -484,11 +493,20 @@ static int galaxy_pipelines_make(struct galaxy_entry *entry)
 	info.layout = galaxy.resolve_layout;
 	format = xgpu_vulkan_image_format(entry->output);
 	rendering.pColorAttachmentFormats = &format;
-	if (galaxy.vkCreateGraphicsPipelines(galaxy.device, galaxy.cache, 1, &info, NULL, &galaxy.resolve_pipeline) != VK_SUCCESS)
 	{
-		galaxy.vkDestroyPipeline(galaxy.device, galaxy.particle_pipeline, NULL);
-		galaxy.particle_pipeline = VK_NULL_HANDLE;
-		return 0;
+		VkResult res;
+
+		if (galaxy.cache)
+			xgpu_vulkan_pipeline_cache_rdlock();
+		res = galaxy.vkCreateGraphicsPipelines(galaxy.device, galaxy.cache, 1, &info, NULL, &galaxy.resolve_pipeline);
+		if (galaxy.cache)
+			xgpu_vulkan_pipeline_cache_rdunlock();
+		if (res != VK_SUCCESS)
+		{
+			galaxy.vkDestroyPipeline(galaxy.device, galaxy.particle_pipeline, NULL);
+			galaxy.particle_pipeline = VK_NULL_HANDLE;
+			return 0;
+		}
 	}
 	return 1;
 }
