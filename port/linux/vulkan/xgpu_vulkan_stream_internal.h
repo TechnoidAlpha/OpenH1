@@ -840,8 +840,11 @@ struct vkstream_sky_state
 	unsigned long frame, cleared_frame;
 	float basis[6][3][3];
 	/* (a sky drawn into a window this frame, and that window's colour:
-	draw_input, xgpu_vulkan_lt_compose_clear) */
+	draw_input, xgpu_vulkan_lt_compose_clear; deferred_drawn is set ONLY when
+	Wave 15A deferred sky already drew during the pre-pass so walk_replay()
+	does not draw it a second time — never set for classic/non-deferred sky) */
 	int window_drawn;
+	int deferred_drawn;
 	uint32_t window_color;
 	/* (F8 #8: 4K procedural atmospheric sky planets & moons, lt/sky_planet.frag;
 	baked once into cached mipmapped 2D RGBA16F textures so runtime sky costs 1 tex fetch) */

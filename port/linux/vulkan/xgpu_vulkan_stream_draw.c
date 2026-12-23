@@ -606,6 +606,7 @@ static void draw_input(const struct draw_input *input)
 			uint32_t role = sky_part_role_now();
 
 			vkstream_sky.window_drawn = 1;
+			vkstream_sky.deferred_drawn = 1;
 			vkstream_sky.window_color = vkstream_s->color;
 			if (role == SKY_PART_ROLE_DOME || role == SKY_PART_ROLE_CLOUD ||
 				(role == SKY_PART_ROLE_STARS && xgpu_vulkan_lt_sky_atmo_night_factor() < 0.22f))
@@ -655,6 +656,7 @@ static void draw_input(const struct draw_input *input)
 		if (!vkstream_sky.deferred)
 			vkstream_sky_deferred_begin();
 		vkstream_sky.window_drawn = 1;
+		vkstream_sky.deferred_drawn = 1;
 		vkstream_sky.window_color = vkstream_s->color;
 		(void)vkstream_draw_pipeline(input, 0);
 		vkstream_sky_capture(input);
@@ -5906,7 +5908,7 @@ static void draw_walk(const struct draw_input *input)
 
 	/* Wave 15A: if walk_replay() runs after a deferred Early-Z sky draw,
 	do not re-draw the sky a second time over the composed window. */
-	if (vkstream_sky.category == SKY_CATEGORY && !vkstream_s->preparing && vkstream_sky.window_drawn && vkstream_sky.window_color == vkstream_s->color)
+	if (vkstream_sky.category == SKY_CATEGORY && !vkstream_s->preparing && vkstream_sky.deferred_drawn && vkstream_sky.window_color == vkstream_s->color)
 		return;
 	/* (the structure's material draws are the pre-pass's alone: a walk
 	played as the surfaces' too leaves them out; prepared as the pre-pass's.

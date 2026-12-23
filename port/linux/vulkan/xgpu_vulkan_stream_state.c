@@ -1872,9 +1872,11 @@ int vkstream_draw_pipeline(const struct draw_input *input, int apart)
 		vkstream_sky.layer_preparing = 0;
 		vkstream_sky.early_z = 0;
 	}
-	/* (F8 #8: 4K procedural atmospheric sky planets, moons & Halo ring on both screen & sky_capture;
-	require SKY_PLANET_FLAG_MAGIC bit 14 so world_rt material indices never hijack ordinary sky meshes) */
-	sky_planet = (vkstream_sky.category == SKY_CATEGORY || vkstream_sky.category == SKY_LIGHT_CATEGORY) &&
+	/* (F8 #8: 4K procedural atmospheric sky planets, moons & Halo ring on both screen & sky_capture
+	in LT/PT mode; Classic keeps Halo's authentic 2001 skybox bitmaps untouched. Require
+	SKY_PLANET_FLAG_MAGIC bit 14 so world_rt material indices never hijack ordinary sky meshes) */
+	sky_planet = xgpu_vulkan_lt_mode() &&
+		(vkstream_sky.category == SKY_CATEGORY || vkstream_sky.category == SKY_LIGHT_CATEGORY) &&
 		!vkstream_material->drawing && !vkstream_material->check_drawing && !vkstream_prepass.drawing && !vkstream_decal->drawing && !vkstream_glass.drawing &&
 		vkstream_s->uniforms.material[0] >= 16384.0f &&
 		(((uint32_t)(vkstream_s->uniforms.material[0] + 0.5f)) & 0x4000u) != 0u &&

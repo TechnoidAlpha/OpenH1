@@ -3436,6 +3436,7 @@ static void stream_frame_end(void *context)
 	sky, its frame's) */
 	material.away = 0;
 	vkstream_sky.window_drawn = 0;
+	vkstream_sky.deferred_drawn = 0;
 	vkstream_sky.layer_has_celestial = 0;
 	vkstream_sky.layer_has_scenery = 0;
 	vkstream_sky.layer_target = NULL;
