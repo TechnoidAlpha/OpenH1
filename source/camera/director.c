@@ -144,6 +144,7 @@ symbols in this file:
 #include "units/unit_definitions.h"
 #include "units/units.h"
 #include "photo_mode.h" /* port: photo mode */
+#include "theater.h" /* port: theater */
 
 /* port: the player's movement and turn before the director's inhibit zeroes
 them (player_control.c), which move the debug camera */
@@ -336,8 +337,8 @@ director_perspective director_get_perspective(
 {
 	struct director *camera;
 
-	/* port: photo mode */
-	if (photo_mode_active())
+	/* port: photo mode / theater */
+	if (photo_mode_active() || theater_wants_neutral_perspective())
 		return _director_perspective_neutral;
 
 	camera = director_get(local_player_index);

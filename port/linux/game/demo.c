@@ -446,6 +446,10 @@ static struct
 	unsigned long controls_held;
 	real speed;
 	boolean seek_tested;
+	boolean at_end;
+	long step_ticks;
+	long bookmark_count;
+	long bookmarks[DEMO_MAXIMUM_BOOKMARKS];
 	/* whether the demo's G records hold their later parts (the revert's
 	stamp, the map's save: demo_outside_later_part): one recorded before
 	has not */
@@ -453,6 +457,12 @@ static struct
 } demo_player;
 
 /* ---------- the settings */
+
+void demo_settings_reload(
+	void)
+{
+	demo_settings.read = FALSE;
+}
 
 static void demo_settings_read(
 	void)
@@ -2897,6 +2907,13 @@ static void demo_playback_stop(
 	demo_player.block = NULL;
 	demo_player.playing = FALSE;
 	demo_player.started = FALSE;
+	demo_player.at_end = FALSE;
+	demo_player.step_ticks = 0;
+	if (game_time_initialized())
+	{
+		game_time_set_speed(1.f);
+		game_time_set_paused(FALSE);
+	}
 	demo_playback_end(demo_player.quit_at_end || failed);
 }
 
@@ -3364,6 +3381,7 @@ static void demo_playback_tick_begin(
 		struct demo_block_entry const *entry = &demo_player.blocks[demo_player.seek_block];
 
 		demo_player.seek_block = NONE;
+		demo_player.at_end = FALSE;
 		if (!demo_playback_read_block(entry) ||
 			demo_playback_record(&bytes, &length, TRUE) != 'K' || !demo_playback_snapshot(bytes, length, TRUE))
 		{
@@ -3380,6 +3398,11 @@ static void demo_playback_tick_begin(
 		demo_player.diverged = FALSE;
 		demo_player.records_left_logged = FALSE;
 	}
+	else if (demo_player.at_end)
+	{
+		game_time_set_paused(TRUE);
+		return;
+	}
 	else
 	{
 		demo_shadow_restore();
@@ -3390,6 +3413,13 @@ static void demo_playback_tick_begin(
 		type = demo_playback_record(&bytes, &length, TRUE);
 		if (type == 'E' || type == 0)
 		{
+			if (!demo_player.quit_at_end)
+			{
+				demo_player.at_end = TRUE;
+				demo_player.step_ticks = 0;
+				game_time_set_paused(TRUE);
+				return;
+			}
 			demo_playback_stop(type == 'E' ? "its end" : "the file ends there", FALSE);
 			return;
 		}
@@ -3601,6 +3631,13 @@ static void demo_playback_bound_missing(
 {
 	if (type == 'E' || type == 0)
 	{
+		if (!demo_player.quit_at_end)
+		{
+			demo_player.at_end = TRUE;
+			demo_player.step_ticks = 0;
+			game_time_set_paused(TRUE);
+			return;
+		}
 		demo_playback_stop(type == 'E' ? "its end" : "the file ends there", FALSE);
 		return;
 	}
@@ -3971,6 +4008,11 @@ static boolean demo_playback_open(
 						break;
 					if (demo_player.block[cursor] == 'T')
 						position++;
+					else if (demo_player.block[cursor] == 'B' && size >= 4 &&
+						demo_player.bookmark_count < DEMO_MAXIMUM_BOOKMARKS)
+					{
+						demo_player.bookmarks[demo_player.bookmark_count++] = (long)position;
+					}
 					cursor += 5 + size;
 				}
 			}
@@ -4011,7 +4053,7 @@ static boolean demo_playback_open(
 
 /* a demo asked for played: its map loaded at its difficulty, the playback
 taking it from its first tick */
-static void demo_playback_begin(
+static boolean demo_playback_begin(
 	char const *path)
 {
 	demo_settings_read();
@@ -4025,17 +4067,54 @@ static void demo_playback_begin(
 		memset(&demo_player, 0, sizeof(demo_player));
 		if (config_boolean("debug.demo_quit"))
 			demo_playback_end(TRUE);
-		return;
+		return FALSE;
 	}
 	demo_player.playing = TRUE;
 	demo_player.seek_block = NONE;
 	demo_player.speed = 1.f;
+	demo_player.at_end = FALSE;
+	demo_player.step_ticks = 0;
 	demo_recorder.shadow_valid = FALSE;
 	/* (as map_name loads one, at the demo's difficulty, nothing of the
 	player's saved game read or written) */
 	main_set_map_name(demo_player.map_name);
 	main_disallow_persistent_storage();
 	main_set_difficulty((short)demo_player.difficulty);
+	return TRUE;
+}
+
+static void demo_playback_seek_snapshot(
+	long target,
+	boolean forward_only)
+{
+	long found = NONE;
+	long index;
+
+	if (!demo_player.playing || !demo_player.started || !demo_player.blocks || demo_player.block_count <= 0)
+		return;
+	if (target < 0)
+		target = 0;
+	if (target > (long)demo_player.length_ticks)
+		target = (long)demo_player.length_ticks;
+	for (index = 0; index < demo_player.block_count; index++)
+	{
+		struct demo_block_entry const *entry = &demo_player.blocks[index];
+
+		if (entry->kind != _demo_block_records && (long)entry->position <= target)
+			found = index;
+	}
+	if (found == NONE)
+		return;
+	if (forward_only && (long)demo_player.blocks[found].position <= demo_player.ticks)
+		return;
+	demo_player.seek_block = found;
+	demo_player.at_end = FALSE;
+	if (game_time_get_paused())
+	{
+		demo_player.step_ticks = 1;
+		game_time_set_paused(FALSE);
+		game_time_set_speed(1.f);
+	}
 }
 
 /* a seek of seconds from where the playback is: to the snapshot nearest
@@ -4045,67 +4124,313 @@ static void demo_playback_seek(
 	long seconds)
 {
 	long target = demo_player.ticks + seconds * TICKS_PER_SECOND;
-	long found = NONE;
-	long index;
 
-	if (target < 0)
-		target = 0;
-	for (index = 0; index < demo_player.block_count; index++)
-	{
-		struct demo_block_entry const *entry = &demo_player.blocks[index];
-
-		if (entry->kind != _demo_block_records && (long)entry->position <= target)
-			found = index;
-	}
-	/* (forward, only to one past where it is) */
-	if (found == NONE || (seconds > 0 && (long)demo_player.blocks[found].position <= demo_player.ticks))
-		return;
-	demo_player.seek_block = found;
+	demo_playback_seek_snapshot(target, seconds > 0);
 }
 
-static void demo_playback_show(
+static void demo_wchar_to_utf8(
+	wchar_t const *src,
+	long src_count,
+	char *dst,
+	unsigned long dst_size)
+{
+	unsigned long out = 0;
+	long i;
+
+	if (!dst || !dst_size)
+		return;
+	for (i = 0; i < src_count && src[i] && out + 1 < dst_size; i++)
+	{
+		unsigned int ch = (unsigned int)src[i];
+
+		if (ch >= 32 && ch < 127)
+			dst[out++] = (char)ch;
+		else if (ch >= 127)
+			dst[out++] = '?';
+	}
+	dst[out] = '\0';
+}
+
+boolean demo_inspect_file(
+	char const *path,
+	struct demo_file_info *info)
+{
+	struct demo_reader *reader;
+	unsigned long file_size = 0;
+	unsigned char header[DEMO_HEADER_SIZE];
+	long number;
+	char flavor[32], repository[128], version[128], build[DEMO_BUILD_SIZE];
+	unsigned long offset = DEMO_HEADER_SIZE;
+	unsigned long first_tick = 0;
+	unsigned long last_tick = 0;
+	boolean have_first_tick = FALSE;
+	unsigned long first_records_offset = 0;
+	unsigned long first_records_size = 0;
+	unsigned long first_records_packed = 0;
+
+	if (!path || !info)
+		return FALSE;
+	memset(info, 0, sizeof(*info));
+	info->game_type = NONE;
+	reader = demo_reader_open(path, &file_size);
+	if (!reader)
+	{
+		snprintf(info->incompatible_reason, sizeof(info->incompatible_reason), "Could not open film file.");
+		return FALSE;
+	}
+	if (!demo_reader_read(reader, 0, header, DEMO_HEADER_SIZE) ||
+		memcmp(header, DEMO_MAGIC, sizeof(DEMO_MAGIC)))
+	{
+		demo_reader_close(reader);
+		snprintf(info->incompatible_reason, sizeof(info->incompatible_reason), "Not a valid film file.");
+		return FALSE;
+	}
+	header[16 + DEMO_BUILD_SIZE - 1] = 0;
+	header[128 + DEMO_MAP_NAME_SIZE - 1] = 0;
+	snprintf(info->build, sizeof(info->build), "%s", (char const *)header + 16);
+	snprintf(info->map_name, sizeof(info->map_name), "%s", (char const *)header + 128);
+	info->connection = (long)demo_read_u32(header + 92);
+	info->rate = (long)demo_read_u32(header + 96);
+	info->difficulty = (long)demo_read_u32(header + 100);
+	info->local_players = (long)demo_read_u32(header + 112);
+
+	main_build_identity(&number, flavor, sizeof(flavor), repository, sizeof(repository), version, sizeof(version));
+	snprintf(build, sizeof(build), "%ld/%s/%s%s", number, flavor, DEMO_PLATFORM, DEMO_PLATFORM_VARIANT);
+	if (header[8] != DEMO_FORMAT_VERSION)
+	{
+		snprintf(info->incompatible_reason, sizeof(info->incompatible_reason),
+			"Recorded with older film format %d (this build uses %d).", (int)header[8], DEMO_FORMAT_VERSION);
+	}
+	else if (strcmp(info->build, build) || demo_read_u32(header + 80) != HALO_PORT_NETWORK_VERSION ||
+		demo_read_u32(header + 84) != demo_allocation_checksum() ||
+		demo_read_u32(header + 88) != (unsigned long)demo_allocations.size)
+	{
+		snprintf(info->incompatible_reason, sizeof(info->incompatible_reason),
+			"Recorded on another build (%s).", info->build[0] ? info->build : "unknown");
+	}
+	else if (info->connection != _game_connection_local && info->connection != _game_connection_network_server)
+	{
+		snprintf(info->incompatible_reason, sizeof(info->incompatible_reason),
+			"Recorded as a network client (host films only in Theater v1).");
+	}
+	else if (!info->map_name[0] || info->difficulty < 0 || info->difficulty >= NUMBER_OF_GAME_DIFFICULTY_LEVELS)
+	{
+		snprintf(info->incompatible_reason, sizeof(info->incompatible_reason), "Damaged film header.");
+	}
+	else
+	{
+		info->compatible = TRUE;
+	}
+
+	/* Walk only 20-byte block headers (no full-file decompression) for instant menu listing. */
+	while (offset + DEMO_BLOCK_HEADER_SIZE <= file_size)
+	{
+		unsigned char block[DEMO_BLOCK_HEADER_SIZE];
+		unsigned long kind, tick, size, packed_size;
+
+		if (!demo_reader_read(reader, offset, block, sizeof(block)) ||
+			demo_read_u32(block) != DEMO_BLOCK_MAGIC)
+		{
+			break;
+		}
+		kind = demo_read_u32(block + 4);
+		tick = demo_read_u32(block + 8);
+		size = demo_read_u32(block + 12);
+		packed_size = demo_read_u32(block + 16);
+		if (size > DEMO_BLOCK_MAXIMUM_SIZE || packed_size > DEMO_BLOCK_MAXIMUM_SIZE ||
+			packed_size > file_size - offset - DEMO_BLOCK_HEADER_SIZE)
+		{
+			break;
+		}
+		if (!have_first_tick)
+		{
+			first_tick = tick;
+			have_first_tick = TRUE;
+		}
+		if (tick >= last_tick)
+			last_tick = tick;
+		if (kind == _demo_block_records && !first_records_offset)
+		{
+			first_records_offset = offset + DEMO_BLOCK_HEADER_SIZE;
+			first_records_size = size;
+			first_records_packed = packed_size;
+		}
+		info->block_count++;
+		offset += DEMO_BLOCK_HEADER_SIZE + packed_size;
+	}
+	if (info->block_count < 2)
+	{
+		info->compatible = FALSE;
+		if (!info->incompatible_reason[0])
+			snprintf(info->incompatible_reason, sizeof(info->incompatible_reason), "Film contains no recorded ticks.");
+	}
+	if (have_first_tick && last_tick >= first_tick)
+		info->length_ticks = (last_tick - first_tick) + TICKS_PER_SECOND;
+
+	/* Unpack only the first records block (typically a few KB) to extract the game variant if present. */
+	if (first_records_offset && first_records_size >= 5 && first_records_size <= (4UL << 20))
+	{
+		unsigned char *packed = demo_files_alloc(first_records_packed ? first_records_packed : 1);
+		unsigned char *unpacked = demo_files_alloc(first_records_size);
+
+		if (packed && unpacked &&
+			demo_reader_read(reader, first_records_offset, packed, first_records_packed) &&
+			demo_files_unpack(packed, first_records_packed, unpacked, first_records_size))
+		{
+			unsigned long cursor = 0;
+
+			while (cursor + 5 <= first_records_size)
+			{
+				char rtype = (char)unpacked[cursor];
+				unsigned long rlen = demo_read_u32(unpacked + cursor + 1);
+				unsigned char const *rbytes = unpacked + cursor + 5;
+
+				if (rlen > first_records_size - cursor - 5)
+					break;
+				if (rtype == 'V' && rlen >= 8 + sizeof(struct game_variant) &&
+					demo_read_u32(rbytes) == sizeof(struct game_variant))
+				{
+					struct game_variant variant;
+
+					memcpy(&variant, rbytes + 4, sizeof(variant));
+					info->has_variant = TRUE;
+					info->game_type = variant.game_engine_index;
+					info->is_multiplayer = variant.game_engine_index > 0;
+					demo_wchar_to_utf8(variant.human_readable_game_description, 12,
+						info->variant_name, sizeof(info->variant_name));
+					break;
+				}
+				if (rtype == 'T')
+					break;
+				cursor += 5 + rlen;
+			}
+		}
+		demo_files_free(packed);
+		demo_files_free(unpacked);
+	}
+	if (!info->has_variant && strstr(info->map_name, "levels\\test\\"))
+		info->is_multiplayer = TRUE;
+	demo_reader_close(reader);
+	return TRUE;
+}
+
+boolean demo_play_file(
+	char const *path)
+{
+	if (!path || !path[0])
+		return FALSE;
+	return demo_playback_begin(path);
+}
+
+void demo_playback_restart(
 	void)
 {
-	long now = demo_player.ticks / TICKS_PER_SECOND;
-	long length = (long)demo_player.length_ticks / TICKS_PER_SECOND;
-
-	console_printf(FALSE, "demo %ld:%02ld / %ld:%02ld%s, speed %gx (Q, E: 10 s back, on; X, C: faster, slower; "
-		"space: pause; Backspace: the camera)", now / 60, now % 60, length / 60, length % 60,
-		game_time_get_paused() ? ", paused" : "", (double)demo_player.speed);
+	if (!demo_player.playing || !demo_player.started)
+		return;
+	demo_playback_seek_snapshot(0, FALSE);
 }
 
-/* the playback's controls, on the keyboard's own (the machine's players
-play no part in it), clear of the flying camera's keys (W, A, S, D, R, F,
-T, G, Tab and the right mouse button: director.c), which Backspace's
-camera switch gives the playback as it gives a game: the flashlight's
-seeks 10 seconds back and the action's 10 on, switching the grenade plays
-faster and crouching slower, jumping pauses */
+void demo_playback_cancel(
+	void)
+{
+	if (!demo_player.playing)
+		return;
+	demo_player.quit_at_end = FALSE;
+	demo_playback_stop("theater exit", FALSE);
+}
+
+boolean demo_playback_get_status(
+	struct demo_playback_status *status)
+{
+	if (!status || !demo_player.playing)
+		return FALSE;
+	memset(status, 0, sizeof(*status));
+	snprintf(status->path, sizeof(status->path), "%s", demo_player.path);
+	snprintf(status->map_name, sizeof(status->map_name), "%s", demo_player.map_name);
+	if (demo_player.variant_read)
+	{
+		demo_wchar_to_utf8(demo_player.variant.human_readable_game_description, 12,
+			status->variant_name, sizeof(status->variant_name));
+		status->is_multiplayer = demo_player.variant.game_engine_index > 0;
+	}
+	status->ticks = demo_player.ticks;
+	status->length_ticks = demo_player.length_ticks;
+	status->rate = demo_player.rate;
+	status->difficulty = demo_player.difficulty;
+	status->connection = demo_player.connection;
+	status->speed = demo_player.speed;
+	status->started = demo_player.started;
+	status->paused = game_time_initialized() ? game_time_get_paused() : FALSE;
+	status->at_end = demo_player.at_end;
+	status->diverged = demo_player.diverged;
+	status->bookmark_count = demo_player.bookmark_count;
+	if (status->bookmark_count > 0)
+		memcpy(status->bookmarks, demo_player.bookmarks, (size_t)status->bookmark_count * sizeof(status->bookmarks[0]));
+	return TRUE;
+}
+
+void demo_playback_seek_delta(
+	long seconds)
+{
+	if (!demo_player.playing || !demo_player.started)
+		return;
+	demo_playback_seek(seconds);
+}
+
+void demo_playback_seek_to_tick(
+	long target_tick)
+{
+	if (!demo_player.playing || !demo_player.started)
+		return;
+	demo_playback_seek_snapshot(target_tick, FALSE);
+}
+
+void demo_playback_set_speed(
+	real speed)
+{
+	if (!demo_player.playing || !demo_player.started)
+		return;
+	if (speed < 0.1f)
+		speed = 0.1f;
+	if (speed > 8.0f)
+		speed = 8.0f;
+	demo_player.speed = speed;
+	if (game_time_initialized() && demo_player.step_ticks <= 0)
+		game_time_set_speed(demo_player.speed);
+}
+
+void demo_playback_set_paused(
+	boolean paused)
+{
+	if (!demo_player.playing || !demo_player.started || !game_time_initialized())
+		return;
+	demo_player.step_ticks = 0;
+	if (!paused && demo_player.at_end)
+	{
+		/* Pressing Play at the end of the film restarts from the beginning. */
+		demo_playback_seek_snapshot(0, FALSE);
+	}
+	game_time_set_paused(paused);
+	if (!paused)
+		game_time_set_speed(demo_player.speed);
+}
+
+void demo_playback_step_tick(
+	void)
+{
+	if (!demo_player.playing || !demo_player.started || !game_time_initialized() || demo_player.at_end)
+		return;
+	demo_player.step_ticks = 1;
+	game_time_set_paused(FALSE);
+	game_time_set_speed(1.f);
+}
+
 static void demo_playback_controls(
 	void)
 {
-	unsigned long held;
-	unsigned long pressed;
-
-	if (photo_mode_active())
-		return;
-	held = halo_keyboard_actions(0);
-	pressed = held & ~demo_player.controls_held;
-
-	demo_player.controls_held = held;
-	if (!pressed || !demo_player.started)
-		return;
-	if (TEST_FLAG(pressed, HALO_KEYBOARD_FLASHLIGHT))
-		demo_playback_seek(-10);
-	if (TEST_FLAG(pressed, HALO_KEYBOARD_ACTION))
-		demo_playback_seek(10);
-	if (TEST_FLAG(pressed, HALO_KEYBOARD_SWITCH_GRENADE) && demo_player.speed < 8.f)
-		demo_player.speed *= 2.f;
-	if (TEST_FLAG(pressed, HALO_KEYBOARD_CROUCH) && demo_player.speed > 0.25f)
-		demo_player.speed *= 0.5f;
-	if (TEST_FLAG(pressed, HALO_KEYBOARD_JUMP))
-		game_time_set_paused(!game_time_get_paused());
-	game_time_set_speed(demo_player.speed);
-	demo_playback_show();
+	/* Playback controls and HUD are handled by Theater mode (port/linux/game/theater.c). */
+	if (demo_player.started && demo_player.step_ticks <= 0 && !game_time_get_paused())
+		game_time_set_speed(demo_player.speed);
 }
 
 void demo_frame(
@@ -4200,7 +4525,15 @@ void demo_tick_end(
 {
 	demo_recorder.in_tick = FALSE;
 	if (demo_player.playing && demo_player.started)
+	{
 		demo_playback_tick_end(tick);
+		if (demo_player.step_ticks > 0)
+		{
+			demo_player.step_ticks--;
+			if (demo_player.step_ticks <= 0 && game_time_initialized())
+				game_time_set_paused(TRUE);
+		}
+	}
 	else if (!demo_player.playing)
 	{
 		unsigned long long start = platform_shared_clock_microseconds();

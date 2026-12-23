@@ -77,6 +77,8 @@ keyboard as the console does */
 extern unsigned char network_chat_typing(void);
 /* port/linux/game/photo_mode.c: Path Tracing Photo Mode active */
 extern int photo_mode_active(void);
+extern int theater_active(void);
+extern int theater_camera_override_active(void);
 /* ... and its on-screen keyboard is up, which takes the first controller
 and the touch controls' stick and look */
 extern unsigned char network_chat_keyboard_open(void);
@@ -4252,6 +4254,7 @@ int halo_linux_debug_camera_input(int *middle, int *up, int *down, float *wheel)
 /* Path Tracing Photo Mode input snapshot (halo_photo_mode_input) and gamepad
 hold-over so exiting Photo Mode with B does not melee on the first frame back. */
 static struct halo_photo_mode_input photo_mode_in;
+static struct halo_theater_input theater_in;
 static unsigned int photo_mode_pad_held_analog = 0;
 static WORD photo_mode_pad_held_buttons = 0;
 
@@ -4356,6 +4359,91 @@ void halo_photo_mode_input(struct halo_photo_mode_input *out)
 	photo_mode_in.mouse_dx = 0.0f;
 	photo_mode_in.mouse_dy = 0.0f;
 	photo_mode_in.wheel = 0.0f;
+	pthread_mutex_unlock(&mouse_lock);
+}
+
+static void theater_input_update(const struct platform_input_state *input, const XINPUT_GAMEPAD *pad, BOOL blocked)
+{
+	int active = theater_active();
+
+	pthread_mutex_lock(&mouse_lock);
+	if (active && !blocked)
+	{
+		float fwd = (input->keys[SDL_SCANCODE_W] ? 1.0f : 0.0f) - (input->keys[SDL_SCANCODE_S] ? 1.0f : 0.0f);
+		float right = (input->keys[SDL_SCANCODE_D] ? 1.0f : 0.0f) - (input->keys[SDL_SCANCODE_A] ? 1.0f : 0.0f);
+		float up = ((input->keys[SDL_SCANCODE_R] || input->keys[SDL_SCANCODE_E] || input->keys[SDL_SCANCODE_PAGEUP]) ? 1.0f : 0.0f) -
+			((input->keys[SDL_SCANCODE_F] || input->keys[SDL_SCANCODE_Q] || input->keys[SDL_SCANCODE_PAGEDOWN] ||
+				input->keys[SDL_SCANCODE_LCTRL] || input->keys[SDL_SCANCODE_RCTRL]) ? 1.0f : 0.0f);
+
+		if (pad)
+		{
+			fwd += photo_mode_stick(pad->sThumbLY);
+			right += photo_mode_stick(pad->sThumbLX);
+			up += ((float)pad->bAnalogButtons[XINPUT_GAMEPAD_RIGHT_TRIGGER] -
+				(float)pad->bAnalogButtons[XINPUT_GAMEPAD_LEFT_TRIGGER]) / 255.0f;
+			theater_in.stick_rx = photo_mode_stick(pad->sThumbRX);
+			theater_in.stick_ry = photo_mode_stick(pad->sThumbRY);
+		}
+		else
+		{
+			theater_in.stick_rx = 0.0f;
+			theater_in.stick_ry = 0.0f;
+		}
+		theater_in.move_forward = photo_mode_clamp_unit(fwd);
+		theater_in.move_right = photo_mode_clamp_unit(right);
+		theater_in.move_up = photo_mode_clamp_unit(up);
+		if (!input->mouse_released)
+		{
+			theater_in.mouse_dx += input->mouse_dx;
+			theater_in.mouse_dy += input->mouse_dy;
+			theater_in.wheel += input->mouse_wheel;
+		}
+		theater_in.fast = (input->keys[SDL_SCANCODE_LSHIFT] || input->keys[SDL_SCANCODE_RSHIFT]) ? 1 : 0;
+		theater_in.slow = (input->keys[SDL_SCANCODE_LALT] || input->keys[SDL_SCANCODE_RALT]) ? 1 : 0;
+		theater_in.play_pause = (input->keys[SDL_SCANCODE_SPACE] ||
+			(pad && pad->bAnalogButtons[XINPUT_GAMEPAD_A] >= 128)) ? 1 : 0;
+		theater_in.seek_back = (input->keys[SDL_SCANCODE_LEFT] ||
+			(pad && (pad->wButtons & XINPUT_GAMEPAD_DPAD_LEFT))) ? 1 : 0;
+		theater_in.seek_forward = (input->keys[SDL_SCANCODE_RIGHT] ||
+			(pad && (pad->wButtons & XINPUT_GAMEPAD_DPAD_RIGHT))) ? 1 : 0;
+		theater_in.speed_down = (input->keys[SDL_SCANCODE_LEFTBRACKET] || input->keys[SDL_SCANCODE_MINUS] ||
+			(pad && (pad->wButtons & XINPUT_GAMEPAD_DPAD_DOWN))) ? 1 : 0;
+		theater_in.speed_up = (input->keys[SDL_SCANCODE_RIGHTBRACKET] || input->keys[SDL_SCANCODE_EQUALS] ||
+			(pad && (pad->wButtons & XINPUT_GAMEPAD_DPAD_UP))) ? 1 : 0;
+		theater_in.step_tick = (input->keys[SDL_SCANCODE_PERIOD] ||
+			(pad && pad->bAnalogButtons[XINPUT_GAMEPAD_X] >= 128)) ? 1 : 0;
+		theater_in.bookmark_prev = input->keys[SDL_SCANCODE_COMMA] ? 1 : 0;
+		theater_in.bookmark_next = input->keys[SDL_SCANCODE_SLASH] ? 1 : 0;
+		theater_in.camera_cycle = (input->keys[SDL_SCANCODE_C] || input->keys[SDL_SCANCODE_BACKSPACE] ||
+			(pad && pad->bAnalogButtons[XINPUT_GAMEPAD_Y] >= 128)) ? 1 : 0;
+		theater_in.player_prev = ((input->keys[SDL_SCANCODE_TAB] &&
+			(input->keys[SDL_SCANCODE_LSHIFT] || input->keys[SDL_SCANCODE_RSHIFT])) ||
+			(pad && pad->bAnalogButtons[XINPUT_GAMEPAD_WHITE] >= 128)) ? 1 : 0;
+		theater_in.player_next = ((input->keys[SDL_SCANCODE_TAB] &&
+			!(input->keys[SDL_SCANCODE_LSHIFT] || input->keys[SDL_SCANCODE_RSHIFT])) ||
+			(pad && pad->bAnalogButtons[XINPUT_GAMEPAD_BLACK] >= 128)) ? 1 : 0;
+		theater_in.hide_hud = (input->keys[SDL_SCANCODE_H] ||
+			(pad && (pad->wButtons & XINPUT_GAMEPAD_BACK))) ? 1 : 0;
+		theater_in.zoom_in = input->keys[SDL_SCANCODE_Z] ? 1 : 0;
+		theater_in.zoom_out = input->keys[SDL_SCANCODE_X] ? 1 : 0;
+		theater_in.gamepad_used = halo_gamepad_last_used();
+	}
+	else
+	{
+		memset(&theater_in, 0, sizeof(theater_in));
+	}
+	pthread_mutex_unlock(&mouse_lock);
+}
+
+void halo_theater_input(struct halo_theater_input *out)
+{
+	if (!out)
+		return;
+	pthread_mutex_lock(&mouse_lock);
+	*out = theater_in;
+	theater_in.mouse_dx = 0.0f;
+	theater_in.mouse_dy = 0.0f;
+	theater_in.wheel = 0.0f;
 	pthread_mutex_unlock(&mouse_lock);
 }
 
@@ -4689,9 +4777,11 @@ DWORD WINAPI XInputGetState(HANDLE device, PXINPUT_STATE state)
 		discord_ask_keys(&input, discord_ask);
 		/* (a chat line typed takes the keyboard as the console does) */
 		console_active = console_is_active() || network_chat_typing();
-		debug_camera_update(&input, console_active);
+		debug_camera_update(&input, console_active || theater_active());
 		held = console_active ? 0 : keyboard_bound_actions(&input);
 		photo_mode_input_update(&input, port_gamepad(gamepads, count, 0) ? &physical : NULL, held, console_active);
+		theater_input_update(&input, port_gamepad(gamepads, count, 0) ? &physical : NULL,
+			console_active || input.menus || photo_mode_active());
 		weapon_inspect_input_update(&input,
 			console_active || input.menus || photo_mode_active() ||
 			scoreboard_hold == HALO_SCOREBOARD_PAD_HOLDS);

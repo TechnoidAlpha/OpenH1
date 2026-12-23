@@ -148,4 +148,70 @@ void demo_remove_recording_listener(demo_recording_listener listener);
 /* (demo_add_recording_listener's other name) */
 void demo_set_recording_listener(demo_recording_listener listener);
 
+/* ---------- Theater playback & metadata inspection (port/linux/game/theater.c) */
+
+enum
+{
+	DEMO_MAXIMUM_BOOKMARKS = 64,
+};
+
+struct demo_file_info
+{
+	char map_name[128];
+	char variant_name[64];
+	char build[64];
+	char incompatible_reason[160];
+	long connection;
+	long difficulty;
+	long rate;
+	long local_players;
+	long game_type;
+	unsigned long length_ticks;
+	unsigned long block_count;
+	boolean compatible;
+	boolean is_multiplayer;
+	boolean has_variant;
+};
+
+struct demo_playback_status
+{
+	char path[512];
+	char map_name[128];
+	char variant_name[64];
+	long ticks;
+	unsigned long length_ticks;
+	long rate;
+	long difficulty;
+	long connection;
+	real speed;
+	boolean started;
+	boolean paused;
+	boolean at_end;
+	boolean diverged;
+	boolean is_multiplayer;
+	long bookmark_count;
+	long bookmarks[DEMO_MAXIMUM_BOOKMARKS];
+};
+
+/* Inspect a demo's header and block headers for the Theater browser. */
+boolean demo_inspect_file(char const *path, struct demo_file_info *info);
+/* Start playing a demo from the Theater browser (returns FALSE if unreadable/incompatible). */
+boolean demo_play_file(char const *path);
+/* Restart the currently playing demo from tick 0. */
+void demo_playback_restart(void);
+/* Stop playback cleanly and return to the main menu (never quits the app). */
+void demo_playback_cancel(void);
+/* Re-read demo.record and retention settings after a UI toggle. */
+void demo_settings_reload(void);
+/* Query current playback state, timeline, and bookmarks. */
+boolean demo_playback_get_status(struct demo_playback_status *status);
+/* Seek relative to current tick (seconds) or to an absolute tick. */
+void demo_playback_seek_delta(long seconds);
+void demo_playback_seek_to_tick(long target_tick);
+/* Set playback speed (clamped to 0.1..8.0) and paused state. */
+void demo_playback_set_speed(real speed);
+void demo_playback_set_paused(boolean paused);
+/* Advance exactly one tick while paused (single-frame step). */
+void demo_playback_step_tick(void);
+
 #endif

@@ -391,6 +391,7 @@ symbols in this file:
 #include "matchmaking.h" /* port: port/linux/game/matchmaking.c */
 #include "perf_overlay.h" /* port: port/linux/game/perf_overlay.c */
 #include "photo_mode.h" /* port: photo mode */
+#include "theater.h" /* port: theater */
 #include "benchmark.h" /* port: port/linux/game/benchmark.c */
 #include "visual_setup.h" /* port: port/linux/game/visual_setup.c */
 #include "network_aim_assist.h" /* port: port/linux/game/network_aim_assist.c */
@@ -1416,6 +1417,8 @@ void set_window_camera_values(
 	/* port: photo mode */
 	if (photo_mode_active() && window->local_player_index != NONE)
 		photo_mode_apply_camera(window);
+	else if (theater_active() && window->local_player_index != NONE)
+		theater_apply_camera(window);
 	if (!debug_render_freeze)
 		window->render_camera = window->rasterizer_camera;
 
@@ -4645,6 +4648,8 @@ void main_loop(
 			/* port: a demo asked for played, and the end of one
 			(port/linux/game/demo.c) */
 			demo_frame(main_globals.main_menu_scenario_loaded, main_globals.seconds_elapsed);
+			/* port: Theater mode playback controller and menu reopen */
+			theater_update(main_globals.main_menu_scenario_loaded);
 			/* port: the built-in benchmark, begun, measured and its results
 			shown (port/linux/game/benchmark.c) */
 			benchmark_frame(main_globals.main_menu_scenario_loaded);

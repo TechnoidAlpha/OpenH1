@@ -6914,6 +6914,14 @@ int pc_menu_visual_setup_open(void)
 	return main_menu_question_open("pc\\screens\\visual_setup");
 }
 
+/* theater_menu.c's: reopen Theater (screens/theater.xml) when exiting a film */
+int pc_menu_theater_open(void)
+{
+	if (!menu_screen_open_ready("theater"))
+		return 1;
+	return main_menu_question_open("pc\\screens\\theater");
+}
+
 /* updater.c's, the macOS app's: 1 while a game is played (its pause menu
 too), 0 at the main menu, where the app's updater may show its window
 (port/macos/host_app.m) */

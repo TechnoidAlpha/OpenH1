@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Main Menu's THEATER (port/linux/game/theater_menu.c): browse recent films
+in demos/ and pinned films in demos/kept/, newest first, with map preview art,
+match metadata, compatibility status, Watch, Pin/Unpin, Delete, and Auto-Record. -->
+<screen name="theater">
+	<header title="THEATER" detail="{theater.detail}"/>
+	<table source="theater.films" do="theater play" empty="{theater.empty}">
+		<column id="map" label="MAP" kind="strong" width="136" grow="48" title-width="48" touch="12 7 180 0 24"/>
+		<column id="mode" label="MODE" width="110" grow="40" title-width="64" touch="12 25 200 0 56"/>
+		<column id="length" label="LENGTH" width="60" grow="16" title-width="60" touch="196 7 68 24 16"/>
+		<column id="when" label="RECORDED" width="102" grow="28" title-width="80" touch="220 25 120 56 48"/>
+	</table>
+	<panel>
+		<picture set="maps" frame="theater.picture.map" height="120" touch-height="80"/>
+		<picture set="missions" frame="theater.picture.mission" height="120" touch-height="80"/>
+		<heading text="{theater.map}" lines="1"/>
+		<text text="{theater.mode}" lines="1" if="theater.mode"/>
+		<text text="Length: {theater.length}  ·  {theater.size}" if="theater.length"/>
+		<text text="Recorded: {theater.when}" if="theater.when"/>
+		<text text="{theater.rate}" if="theater.rate"/>
+		<text text="{theater.unavailable}" lines="3" if="theater.unavailable"/>
+		<button key="accept" label="{theater.play}" do="theater play" if="theater.available"/>
+	</panel>
+	<buttons>
+		<button key="back" label="BACK"/>
+		<button key="lt" label="{theater.record}" width="118" side="right" do="theater record"/>
+		<button key="x" label="{theater.delete}" width="104" side="right" if="theater.chosen" do="theater delete"/>
+		<button key="y" label="{theater.pin}" width="92" side="right" if="theater.chosen" do="theater pin"/>
+		<button key="accept" label="WATCH" width="128" side="right" if="theater.available" do="theater play"/>
+	</buttons>
+</screen>

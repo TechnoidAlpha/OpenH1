@@ -27,6 +27,8 @@ screen file's, set on each widget as the screen is made. -->
 	kept checkpoints; its panel's picture a kept checkpoint's screenshot, this bitmap's texture made from it -->
 	<widget name="screens/checkpoints" width="640" height="480" flags="pass_unhandled_to_focused_child" bitmap="main_menu/parts/background_tall"/>
 	<bitmap name="screens/checkpoint_shot" frames="ce/port/blank__0.png" width="140" height="114"/>
+	<!-- Main Menu's THEATER (screens/theater.xml: port/linux/game/theater_menu.c), recent and pinned films -->
+	<widget name="screens/theater" width="640" height="480" flags="pass_unhandled_to_focused_child" bitmap="main_menu/parts/background_tall"/>
 	<!-- the built-in benchmark's results (screens/benchmark.xml: port/linux/game/benchmark.c), over the main menu
 	as its match ends -->
 	<widget name="screens/benchmark" width="640" height="480" flags="pass_unhandled_to_focused_child" bitmap="main_menu/parts/background_tall"/>

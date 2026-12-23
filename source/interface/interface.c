@@ -114,6 +114,7 @@ symbols in this file:
 #include "subtitles.h" /* port: port/linux/game/subtitles.c */
 #include "royale_cinema.h" /* port: port/linux/game/royale_cinema.c */
 #include "photo_mode.h" /* port: photo mode */
+#include "theater.h" /* port: theater */
 
 /* ---------- constants */
 
@@ -420,6 +421,9 @@ void interface_draw_fullscreen_overlays(
 	latency_meter_draw();
 	/* port: display.stats_log, a line a second in the log (stats_log.c) */
 	stats_log_tick();
+	/* port: Theater HUD overlay (port/linux/game/theater.c) */
+	if (theater_active())
+		theater_draw_overlay();
 	terminal_draw();
 	main_framerate_render();
 	render_debug_profile();
@@ -762,7 +766,7 @@ static void interface_draw_weapon_screen_effect(
 void interface_draw_screen(
 	void)
 {
-	if (render.local_player_index == NONE || photo_mode_active()) /* port: photo mode */
+	if (render.local_player_index == NONE || photo_mode_active() || theater_suppress_game_hud()) /* port: photo mode / theater */
 		return;
 
 	interface_draw_weapon_screen_effect(); /* port: (above) */

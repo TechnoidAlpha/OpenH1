@@ -272,6 +272,40 @@ struct halo_photo_mode_input
 
 void halo_photo_mode_input(struct halo_photo_mode_input *out);
 
+/* Theater mode input snapshot (port/linux/src/xinput_sdl.c,
+port/linux/game/theater.c): polled once per frame while demo_playing() is active
+and neither menus, console, chat, nor Photo Mode are open. */
+struct halo_theater_input
+{
+	float move_forward;
+	float move_right;
+	float move_up;
+	float mouse_dx;
+	float mouse_dy;
+	float stick_rx;
+	float stick_ry;
+	float wheel;
+	int fast;
+	int slow;
+	int play_pause;
+	int seek_back;
+	int seek_forward;
+	int speed_down;
+	int speed_up;
+	int step_tick;
+	int bookmark_prev;
+	int bookmark_next;
+	int camera_cycle;
+	int player_prev;
+	int player_next;
+	int hide_hud;
+	int zoom_in;
+	int zoom_out;
+	int gamepad_used;
+};
+
+void halo_theater_input(struct halo_theater_input *out);
+
 /* CS2-style weapon inspect (controls.inspect, port/linux/src/xinput_sdl.c):
 returns nonzero once per press edge for the local controller while in gameplay
 (not while a menu, the console, chat, scoreboard hold, or Photo Mode is up). */

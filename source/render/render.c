@@ -103,6 +103,7 @@ symbols in this file:
 #include "galaxy_sky.h" /* port: port/linux/game/galaxy_sky.c */
 #include "lt_lights.h" /* port: port/linux/game/lt_lights.c, the ray-traced lighting on */
 #include "photo_mode.h" /* port: photo mode */
+#include "theater.h" /* port: theater */
 #include "profile_sections.h" /* port: port/linux/include/profile_sections.h */
 
 #ifdef HALO_VR
@@ -973,7 +974,7 @@ static void render_window(
 				rasterizer_camera->viewport_bounds.x1,
 				rasterizer_camera->viewport_bounds.y1);
 		}
-		if (!photo_mode_active()) /* port: photo mode */
+		if (!photo_mode_active() && !theater_suppress_game_hud()) /* port: photo mode / theater */
 		{
 		profile_scope(render_window_interface_draw_screen_section, interface_draw_screen();)
 		/* port: the HUD's Spartan link: the teammates' feeds in its top line

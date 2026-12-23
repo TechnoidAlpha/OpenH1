@@ -371,6 +371,7 @@
   "screens/quit.xml",
   "screens/save_changes.xml",
   "screens/stick_test.xml",
+  "screens/theater.xml",
   "screens/visual_setup.xml",
   "ce/port/bitmaps/text_button_background__0.png",
   "ce/port/bitmaps/text_button_background__1.png",
