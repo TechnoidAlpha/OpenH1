@@ -13775,6 +13775,7 @@ static int rtm_build_recipe_internal(
 	int used_trellis_rock = 0;
 	int used_pickups_r3 = 0;
 	int used_health_pack_r3 = 0;
+	int used_marine_r7_helmet = 0;
 	const char *first_solid_shader = NULL;
 
 	/* Output Pass 0: opaque subparts -> record out->opaque_count
@@ -13816,7 +13817,21 @@ static int rtm_build_recipe_internal(
 				{
 					int pn_mode = ha_lod ? (int)ha_lod->pn_subdiv_mode : ((tier <= 0) ? 2 : ((tier == 1) ? 1 : 0));
 					uint32_t pn_max = (ha_lod && ha_lod->pn_max_tris > 0u) ? ha_lod->pn_max_tris : 16000u;
-					ref_ok = rtm_subpart_pn_refine(&sp, pn_mode, pn_max);
+					if (recipe_id == RT_RECIPE_MARINE_ARMORED && tier <= 0 && pn_mode == 2 &&
+						rtm_str_contains_ci(sname, "marine_helmet") && !rtm_str_contains_ci(sname, "hud") &&
+						rtm_env_default_on("HALO_MARINE_R7_HELMET"))
+					{
+						/* Marine R7 study: 35 deg crease threshold on Near armored helmet alone
+						 * (halves flat crown facet 0.0387->0.0200 WU at identical 488-tri budget;
+						 * HALO_MARINE_R7_HELMET=0 restores R6 25 deg baseline for A/B). */
+						ref_ok = rtm_subpart_pn_refine_ex(&sp, pn_mode, pn_max, 0.8191520442889918);
+						if (ref_ok)
+							used_marine_r7_helmet = 1;
+					}
+					else
+					{
+						ref_ok = rtm_subpart_pn_refine(&sp, pn_mode, pn_max);
+					}
 				}
 			}
 			else if (recipe_id == RT_RECIPE_PILOT)
@@ -14126,6 +14141,12 @@ static int rtm_build_recipe_internal(
 			exp_provider = "scenery_pickups_r3";
 			act_provider = "scenery_pickups_r3";
 			log_source = "retail_procedural";
+		}
+		else if (used_marine_r7_helmet)
+		{
+			exp_provider = "marine_armored_r7";
+			act_provider = "marine_armored_r7";
+			log_source = "retail_procedural_pn35";
 		}
 		else if (used_trellis_rock)
 		{

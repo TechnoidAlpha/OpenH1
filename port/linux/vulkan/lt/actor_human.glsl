@@ -425,7 +425,7 @@ void hum_eval_cloth(vec2 q, vec2 fw_q, vec3 drab, vec3 raw_diff, float raw_prese
 }
 
 // Shared pressed phosphate / olive-drab armor plate evaluator (R6 armor + finish + shared).
-void hum_eval_armor(vec2 q, vec2 fw_q, vec3 coat_col, vec3 raw_diff,
+void hum_eval_armor(bool field_wear, vec2 q, vec2 fw_q, vec3 coat_col, vec3 raw_diff,
                     float seam, float edge_d, float fastener, float insert_v, float line_ink,
                     float age, float macro_age, float grit, float breakup, vec3 pores_g, vec3 fiber_g,
                     int quality,
@@ -438,6 +438,13 @@ void hum_eval_armor(vec2 q, vec2 fw_q, vec3 coat_col, vec3 raw_diff,
     float tooth = 0.42 * age + 0.46 * breakup + 0.22 * grit + 0.22 * scuff;
     float scab = smoothstep(0.50, 0.84, 0.38 * edge_run + tooth + 0.12 * grind);
     float loss = smoothstep(0.44, 0.84, 0.34 * age + 0.48 * tooth + 0.50 * edge_run + 0.18 * grind);
+    if (field_wear)
+    {
+        float band = 1.0 - smoothstep(1.0, 6.0, abs(edge_d));
+        float rub = smoothstep(0.14, 0.61, 0.47 * scuff + 0.31 * breakup +
+                               0.20 * grind + 0.16 * age + 0.24 * band);
+        loss = max(loss, 0.91 * band * rub);
+    }
     float polish = smoothstep(0.76, 1.08, 0.40 * grit + 0.28 * age + 0.46 * edge_run + 0.18 * grind);
 
     float gap = max(insert_v, max(hum_lobe(seam, 0.75), hum_ramp(fastener, 0.35)));
@@ -633,7 +640,7 @@ void human_pbr_eval(
                     coat_c = vec3(0.011);
             }
 
-            hum_eval_armor(q, fw_q, coat_c, raw_diff, seam, edge_d, fastener, insert_v, line_ink,
+            hum_eval_armor(false, q, fw_q, coat_c, raw_diff, seam, edge_d, fastener, insert_v, line_ink,
                            age, macro_age, grit, breakup, pores_g, fiber_g, quality,
                            albedo, rough, f0, coat_amt, slope_tb);
             if (ear && quality >= 2)
@@ -716,7 +723,7 @@ void human_pbr_eval(
                 coat_c *= 1.0 - 0.36 * hum_ramp(pad, 0.5);
                 coat_c *= vec3(0.82, 0.85, 0.90);
             }
-            hum_eval_armor(q, fw_q, coat_c, raw_diff, seam, edge_d, fastener, 0.0, 0.0,
+            hum_eval_armor(q.y < 118.0, q, fw_q, coat_c, raw_diff, seam, edge_d, fastener, 0.0, 0.0,
                            age, macro_age, grit, breakup, pores_g, fiber_g, quality,
                            albedo, rough, f0, coat_amt, slope_tb);
             // Inner cuff dark lining (r6/shared.glsl:45)
@@ -761,7 +768,7 @@ void human_pbr_eval(
             {
                 float fastener = min(length(q - vec2(24.0, 88.0)), length(q - vec2(110.0, 85.0))) - 3.0;
                 float seam = min(abs(panel), min(abs(q.x - 48.0), abs(q.x - 93.0)));
-                hum_eval_armor(q, fw_q, vec3(0.026, 0.023, 0.021), raw_diff, seam, abs(panel), fastener, 0.0, 0.0,
+                hum_eval_armor(panel < 0.0, q, fw_q, vec3(0.026, 0.023, 0.021), raw_diff, seam, abs(panel), fastener, 0.0, 0.0,
                                age, macro_age, grit, breakup, pores_g, fiber_g, quality,
                                albedo, rough, f0, coat_amt, slope_tb);
             }
@@ -799,7 +806,7 @@ void human_pbr_eval(
                     fastener = length(vec2(abs(q.x - 452.0) - 14.0, q.y - 37.0)) - 3.2;
                     edge_d = abs(q.x - 434.0);
                 }
-                hum_eval_armor(q, fw_q, vec3(0.025, 0.022, 0.020), raw_diff, seam, edge_d, fastener, insert_v, 0.0,
+                hum_eval_armor(false, q, fw_q, vec3(0.025, 0.022, 0.020), raw_diff, seam, edge_d, fastener, insert_v, 0.0,
                                age, macro_age, grit, breakup, pores_g, fiber_g, quality,
                                albedo, rough, f0, coat_amt, slope_tb);
                 if (quality >= 2)
@@ -838,7 +845,7 @@ void human_pbr_eval(
             if (is_metal)
             {
                 float seam = (q.y > 202.0) ? abs(q.y - 242.0) : abs(breast);
-                hum_eval_armor(q, fw_q, vec3(0.032, 0.025, 0.019), raw_diff, seam, abs(breast + 5.0), 1.0e4, 0.0, 0.0,
+                hum_eval_armor(false, q, fw_q, vec3(0.032, 0.025, 0.019), raw_diff, seam, abs(breast + 5.0), 1.0e4, 0.0, 0.0,
                                age, macro_age, grit, breakup, pores_g, fiber_g, quality,
                                albedo, rough, f0, coat_amt, slope_tb);
             }
@@ -868,7 +875,7 @@ void human_pbr_eval(
                 ? hum_ramp(abs(mod(q.y, 13.0) - 6.5) - 3.7, 0.4) * hum_ramp(abs(q.x - 277.0) - 25.0, 0.5)
                 : 0.0;
             float bar = hum_lobe(q.y - 69.5, 0.95) * hum_ramp(abs(q.x - 277.0) - 43.0, 0.6);
-            hum_eval_armor(q, fw_q, vec3(0.030, 0.024, 0.019), raw_diff, seam, abs(panel + 4.0), fastener, insert_v, bar,
+            hum_eval_armor(false, q, fw_q, vec3(0.030, 0.024, 0.019), raw_diff, seam, abs(panel + 4.0), fastener, insert_v, bar,
                            age, macro_age, grit, breakup, pores_g, fiber_g, quality,
                            albedo, rough, f0, coat_amt, slope_tb);
             float rail = hum_box(q - vec2(274.0, 49.0), vec2(26.0, 4.0), 2.7);
