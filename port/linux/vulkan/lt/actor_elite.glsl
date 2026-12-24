@@ -74,6 +74,13 @@ void el_eval(PbrEvalContext ctx,PbrMatHot hot,PbrMatCold cold,vec2 uv,vec2 dx,ve
     float halo=p==EL_TORSO ? pbr_texel(hot.multi_slot,uv,dx,dy,false).g : 0.;
     el_finish(p,uv,base,m,halo,orm,ctx.inst_cc,ctx.inst_si,cold.emission_scale,
               s.diffuse,s.f0,s.f90,s.emission,s.roughness);
+    if (p != EL_SPECIAL && el_zone(p, uv, m) == EL_PLATE) {
+        vec3 cc_r = clamp(ctx.inst_cc, 0.0, 1.0);
+        if (cc_r.b >= 0.65 && cc_r.b >= 1.5 * max(cc_r.r, cc_r.g)) {
+            float mu = clamp(dot(ctx.geo_n, ctx.view_dir), 0.0, 1.0);
+            pt_thin_film_apply(s.f0, s.f90, mu, 355.0, 1.43, 0.355);
+        }
+    }
     s.authored_rough=true;
     s.disable_toksvig=true; // prefiltered at load
     if (!secondary_diffuse) {

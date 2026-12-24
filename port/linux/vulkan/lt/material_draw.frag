@@ -362,6 +362,7 @@ vec4 model_fog()
 
 // Apply Track 4 GPU-synthesized physical PBR maps (R=AO/matrix, G=linear roughness, B=metallic,
 // A=player-tint-safe albedo modulation centered at 0.5 -> [0.25, 1.75]).
+#include "pt_thin_film.glsl"
 #include "cov_weapons.glsl"
 #include "fp_ar.glsl"
 void material_pt_apply_synth_pbr(vec4 orm, inout Material m)
@@ -742,8 +743,16 @@ void main()
             ivec2 size=textureSize(orm_map,0);
             uint tag=uint(round(255.*texelFetch(orm_map,min(ivec2(w4at*size),size-1),0).a));
             if(w4code>=1u && w4code<=12u)
+            {
                 cw_finish(w4code-1u,b0.rgb,orm_tex,tag,draw.ps_c0[1].rgb,draw.material_view.z,
                     wd,wf,wg,we,wr);
+                if(w4code==1u && (tag>>5u)==0u){
+                    vec3 w4_n=interpolated_normal();
+                    vec3 w4_v=normalize(world_block.grid0.xyz-world_position);
+                    float w4_mu=clamp(abs(dot(w4_n,w4_v)),0.,1.);
+                    pt_thin_film_apply(wf,wg,w4_mu,316.,1.47,.46);
+                }
+            }
             if(w4code>=13u && w4code<=16u)
                 ma_finish(w4code-13u,b0.rgb,orm_tex,tag,draw.ps_c0[1].rgb,draw.material_view.z,
                     wd,wf,wg,we,wr);

@@ -45,6 +45,10 @@ void hu_eval(PbrEvalContext ctx,PbrMatHot hot,PbrMatCold cold,vec2 uv,vec2 dx,ve
     uint tag=uint(round(255.*pbr_texel(hot.orm_slot,uv,vec2(0),vec2(0),true).a));
     hu_finish(base,orm,tag,ctx.inst_si,cold.emission_scale,
               s.diffuse,s.f0,s.f90,s.emission,s.roughness);
+    if((hot.astra_prof==3u || hot.astra_prof==4u) && (tag>>5u)==0u){
+        s.aux_weight=12./14.;
+        s.sss_profile=1u;
+    }
     s.authored_rough=true;
     s.disable_toksvig=true;
     if(!secondary_diffuse){

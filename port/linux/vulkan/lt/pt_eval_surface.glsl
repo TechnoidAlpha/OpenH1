@@ -90,7 +90,7 @@ uint primary_pt_pack_u10_rgb(vec3 c)
 // extended with zero-VRAM aux_weight packing in out_diffuse.a (foliage_trans for foliage; skin_sss for Wave 12B).
 void primary_pt_native_store(ivec2 pixel, vec3 raw_face, vec3 raw_n, float roughness, vec3 f0, vec3 f90,
     vec3 diffuse, vec3 emission, uint owner, uint gz_key, bool two_sided, bool foliage,
-    float toksvig_a2, float aux_weight, uint motion_w, vec3 p_curr, vec3 eye, bool playable,
+    float toksvig_a2, float aux_weight, uint sss_profile, uint motion_w, vec3 p_curr, vec3 eye, bool playable,
     bool rough_spec_fold_on, bool is_fp_hit, bool glint)
 {
     bool is_fp = is_fp_hit || ((owner & 0xFFFFu) == 65535u);
@@ -153,8 +153,9 @@ void primary_pt_native_store(ivec2 pixel, vec3 raw_face, vec3 raw_n, float rough
     // Zero-VRAM RGBA8 UNORM alpha contract (4 B/px; requires >= 8-bit alpha, never RGB10A2):
     //   0.0 (byte 0)           : sky / empty (< 0.5)
     //   foliage == true        : foliage_trans in [0.0..0.50] -> [130..191]/255 (0.75 - 0.48 * t)
-    //   skin (aux > 0.001)     : skin_sss in (0.001..1.0] -> [130..188]/255 ((189 - 59 * w) / 255)
-    //   ordinary (!em, !skin)  : 0.75 (byte 191 = 0.74902, 2-LSB guard band above skin)
+    //   SSS (aux > 0.001)      : 4 profiles (0=human,1=hunter,2=flood,3=covenant) x 14 steps -> [133..188]/255
+    //                            byte = 188 - 14 * id - (k - 1); bytes 130..132 reserved
+    //   ordinary (!em, !SSS)   : 0.75 (byte 191 = 0.74902, 2-LSB guard band above SSS)
     //   emissive (has_em)      : 1.0 (byte 255, > 0.875 / >= 0.9)
     bool has_em = any(greaterThan(emission, vec3(0.0)));
     float diffuse_a;
@@ -168,10 +169,17 @@ void primary_pt_native_store(ivec2 pixel, vec3 raw_face, vec3 raw_n, float rough
     }
     else
     {
-        diffuse_a = (aux_weight > 0.001)
-            ? clamp((189.0 - 59.0 * clamp(aux_weight, 0.0, 1.0)) * (1.0 / 255.0),
-                    130.0 / 255.0, 188.0 / 255.0)
-            : 0.75;
+        if (aux_weight > 0.001)
+        {
+            uint sss_id = min(sss_profile, 3u);
+            uint sss_k = clamp(uint(round(14.0 * clamp(aux_weight, 0.0, 1.0))), 1u, 14u);
+            uint sss_byte = 188u - 14u * sss_id - (sss_k - 1u);
+            diffuse_a = float(sss_byte) * (1.0 / 255.0);
+        }
+        else
+        {
+            diffuse_a = 0.75;
+        }
     }
     imageStore(out_diffuse, pixel, vec4(diffuse, diffuse_a));
     if (has_em || (primary_u.counts.z & PRIMARY_FLAG_EM_PRECLEARED) == 0u)
@@ -824,7 +832,7 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
     if (!surf.valid)
     {
         primary_pt_native_store(pixel, geo_n, geo_n, 1.0, vec3(0.0), vec3(0.0),
-            vec3(0.0), vec3(0.0), out_owner, 0u, false, false, 0.0, 0.0,
+            vec3(0.0), vec3(0.0), out_owner, 0u, false, false, 0.0, 0.0, 0u,
             motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold, fp_hit, false);
         return;
     }
@@ -834,7 +842,7 @@ void pt_eval_surface(ivec2 pixel, uint built_id, uint prim_id, bool is_fp)
     float toksvig = surf.disable_toksvig ? 0.0 : surf.toksvig_a2;
     primary_pt_native_store(pixel, geo_n, surf.normal, surf.roughness, surf.f0, surf.f90,
         surf.diffuse, surf.emission, out_owner, gz_key, surf.two_sided, surf.foliage,
-        toksvig, surf.aux_weight, motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold, fp_hit,
+        toksvig, surf.aux_weight, surf.sss_profile, motion_w, p_curr, eye, pt_playable, pt_rough_spec_fold, fp_hit,
         pt_glint_place(p_curr, surf.glint));
 }
 

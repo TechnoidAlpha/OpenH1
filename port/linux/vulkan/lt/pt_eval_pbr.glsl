@@ -497,7 +497,8 @@ struct PbrSurface
     vec3 normal;
     float roughness;
     float toksvig_a2;
-    float aux_weight;    // foliage: foliage_trans [0.0..0.50]; non-foliage: skin_sss [0.0..1.0] (Wave 12B)
+    float aux_weight;    // foliage: foliage_trans [0.0..0.50]; non-foliage: SSS coverage [0.0..1.0]
+    uint sss_profile;    // 0=human, 1=hunter, 2=flood, 3=covenant (zero-VRAM RGBA8 alpha packing)
     bool two_sided;
     bool foliage;
     bool authored_rough;
@@ -859,6 +860,7 @@ float pbr_toksvig_quad(vec3 shaded)
 #endif
 
 #ifndef PBR_EVAL_BSP_ONLY
+#include "pt_thin_film.glsl"
 #include "actor_flood.glsl"
 #include "actor_grunt.glsl"
 #include "actor_hunter.glsl"
@@ -884,6 +886,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
     surf.roughness = 1.0;
     surf.toksvig_a2 = 0.0;
     surf.aux_weight = 0.0;
+    surf.sss_profile = 0u;
     surf.two_sided = false;
     surf.foliage = false;
     surf.authored_rough = false;
@@ -1451,6 +1454,10 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             uint tag=uint(round(255.*pbr_texel(hot.orm_slot,at,vec2(0),vec2(0),true).a));
             cw_finish(profile,pbr_texel(hot.albedo_slot,uv0,dux0,duy0,false).rgb,orm,tag,
                 ctx.inst_si,cold.emission_scale,surf.diffuse,surf.f0,surf.f90,surf.emission,surf.roughness);
+            if(profile==0u && (tag>>5u)==0u){
+                float mu=clamp(dot(ctx.geo_n,ctx.view_dir),0.,1.);
+                pt_thin_film_apply(surf.f0,surf.f90,mu,316.,1.47,.46);
+            }
             surf.authored_rough=true;
             surf.disable_toksvig=true;
             if(!secondary_diffuse){

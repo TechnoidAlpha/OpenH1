@@ -37,6 +37,10 @@ void fl_eval(PbrEvalContext ctx,PbrMatHot hot,PbrMatCold cold,vec2 uv,vec2 dx,ve
     uint tag=uint(round(255.*pbr_texel(hot.orm_slot,tag_uv,vec2(0),vec2(0),true).a));
     fl_finish(base,orm,tag,ctx.inst_si,cold.emission_scale,
               s.diffuse,s.f0,s.f90,s.emission,s.roughness);
+    uint fl_z=tag>>5u;
+    if(fl_z==2u){s.aux_weight=10./14.;s.sss_profile=2u;}
+    else if(fl_z==3u){s.aux_weight=14./14.;s.sss_profile=2u;}
+    else if(fl_z==4u){s.aux_weight=8./14.;s.sss_profile=2u;}
     s.authored_rough=true;
     s.disable_toksvig=true;
     if(!secondary_diffuse){
