@@ -229,5 +229,16 @@
     "conductor": false,
     "arch_faction": "forerunner",
     "arch_archetype": "concrete_stone"
+  },
+  "woven_webbing": {
+    "roughness": 0.73,
+    "range": [
+      0.56,
+      0.92
+    ],
+    "f0": 0.035,
+    "conductor": false,
+    "arch_faction": "none",
+    "arch_archetype": "none"
   }
 }

@@ -3953,6 +3953,1458 @@
         "bump.rgb": "normal",
         "bump.a": "unused"
       }
+    },
+    "cinematics/effects/lights/shaft open lens/shaders/shaft cover": {
+      "kind": "senv",
+      "family": "oxide_finish",
+      "roughness": 0.52,
+      "recess": 0.52,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "b30/13",
+      "why": "The cover samples a tiny dark patch of the fighter panel. Keep its panel normal and ignore both constant alphas.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "bump.rgb": "normal",
+        "bump.a": "unused"
+      }
+    },
+    "cinematics/scenery/pipe/shaders/pipe": {
+      "kind": "soso",
+      "family": "rough_steel",
+      "roughness": 0.41,
+      "recess": 0.63,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/43",
+      "why": "Machined collar and vent slots follow the red reflection mask. Broaden the sheen over the dark barrel.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      }
+    },
+    "cinematics/scenery/planets/halo_closeup/shaders/halo_closeup": {
+      "kind": "soso",
+      "family": "sediment",
+      "roughness": 0.91,
+      "recess": 0.91,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/44",
+      "why": "Four vertices carry the whole curved horizon card. Preserve silhouette alpha and suppress local highlights on the distant image.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage"
+      }
+    },
+    "effects/debris objects/forerunner dark structure/shaders/forerunner dark structure": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.55,
+      "recess": 0.68,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "pending",
+      "confidence": "low",
+      "view": "a10/slots-0#003",
+      "why": "Scuffed dark structural fragments have a red seam mask. Capture an actual debris event before activation.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      }
+    },
+    "effects/debris objects/forerunner light structure/shaders/forerunner light structure": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.47,
+      "recess": 0.64,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "pending",
+      "confidence": "low",
+      "view": "a10/slots-0#004",
+      "why": "Lighter fragments show vent ribs and char in red. Check a live burst for the visible face and lighting pass.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      }
+    },
+    "powerups/active camoflage/shaders/powerup edge": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.43,
+      "recess": 0.65,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/45",
+      "why": "The upper rim uses bright red plate edges around dark mesh. Keep the pickup rim study in control.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      }
+    },
+    "powerups/assault rifle ammo/shaders/ar ammo bag": {
+      "kind": "soso",
+      "family": "woven_webbing",
+      "roughness": 0.67,
+      "recess": 0.85,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/46",
+      "why": "Soft woven pouch folds carry a broad red highlight. Leave printing and pull straps to their own subparts.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      }
+    },
+    "powerups/pistol ammo/shaders/p ammo bag": {
+      "kind": "soso",
+      "family": "woven_webbing",
+      "roughness": 0.67,
+      "recess": 0.85,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/48",
+      "why": "Soft woven pouch folds carry a broad red highlight. Leave printing and pull straps to their own subparts.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      }
+    },
+    "powerups/assault rifle ammo/shaders/ar ammo decal": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.59,
+      "recess": 0.59,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/46",
+      "why": "The label subpart cuts lettering out of the shared sheet. Keep a single ink sheen across the stencil.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage",
+        "multi.r": "unused",
+        "multi.g": "emission"
+      }
+    },
+    "powerups/pistol ammo/shaders/p ammo decal": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.59,
+      "recess": 0.59,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/48",
+      "why": "The label subpart cuts lettering out of the shared sheet. Keep a single ink sheen across the stencil.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage",
+        "multi.r": "unused",
+        "multi.g": "emission"
+      }
+    },
+    "powerups/rocket launcher ammo/shaders/rl ammo decal": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.59,
+      "recess": 0.59,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "high",
+      "view": "b30/14",
+      "why": "The label subpart cuts lettering out of the shared sheet. Keep a single ink sheen across the stencil.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage"
+      }
+    },
+    "powerups/shotgun ammo/shaders/sg ammo decal": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.59,
+      "recess": 0.59,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "high",
+      "view": "c10/17",
+      "why": "The label subpart cuts lettering out of the shared sheet. Keep a single ink sheen across the stencil.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage",
+        "multi.r": "unused",
+        "multi.g": "emission"
+      }
+    },
+    "powerups/sniper rifle ammo/shaders/sr ammo decal": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.59,
+      "recess": 0.59,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "high",
+      "view": "a50/25",
+      "why": "The label subpart cuts lettering out of the shared sheet. Keep a single ink sheen across the stencil.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage",
+        "multi.r": "unused",
+        "multi.g": "emission"
+      }
+    },
+    "powerups/assault rifle ammo/shaders/ar ammo handle": {
+      "kind": "soso",
+      "family": "woven_webbing",
+      "roughness": 0.61,
+      "recess": 0.78,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/46",
+      "why": "The handle has its own two-sided draw. Give the tensioned strap a slightly tighter lobe than the pouch.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      }
+    },
+    "powerups/pistol ammo/shaders/p ammo handle": {
+      "kind": "soso",
+      "family": "woven_webbing",
+      "roughness": 0.61,
+      "recess": 0.78,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/48",
+      "why": "The handle has its own two-sided draw. Give the tensioned strap a slightly tighter lobe than the pouch.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      }
+    },
+    "powerups/flamethrower ammo/shaders/ft ammo metal": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.4,
+      "recess": 0.64,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "pending",
+      "confidence": "low",
+      "view": "beavercreek/slots-0#009",
+      "why": "Red isolates the bright fuel cap from the dark brushed vessel. Verify a spawned canister before activation.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      }
+    },
+    "powerups/healthpack/shaders/healthpack": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.42,
+      "recess": 0.58,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/47",
+      "why": "White enamel around a green-masked cross. Preserve dedicated healthpack shading and light tuning.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      }
+    },
+    "powerups/rocket launcher ammo/shaders/rl ammo body": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.39,
+      "recess": 0.64,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "b30/14",
+      "why": "The middle UV strip carries the brown case with isolated bright clasps. Leave its lettering draw separate.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      }
+    },
+    "powerups/rocket launcher ammo/shaders/rl ammo tubes": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.47,
+      "recess": 0.66,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "b30/14",
+      "why": "The tube subpart occupies the bottom quarter of the rocket sheet. Keep the darker finish on the recessed cylinders.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      }
+    },
+    "powerups/shotgun ammo/shaders/sg ammo metal": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.43,
+      "recess": 0.63,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "c10/17",
+      "why": "Red outlines the pressed ridges of the green case. Preserve the separate gauge label draw.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      }
+    },
+    "powerups/sniper rifle ammo/shaders/sr ammo metal": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.38,
+      "recess": 0.63,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "a50/25",
+      "why": "Use the olive casing as the interim finish. Cover, brass rounds and casing share one draw and need separate optics.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      }
+    },
+    "scenery/baton/shaders/baton_cutscene": {
+      "kind": "soso",
+      "family": "light_diffuser",
+      "roughness": 0.44,
+      "recess": 0.44,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/49",
+      "why": "The blue baton has a green intensity gradient and black red channel. Keep the diffuser even across the lit region.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused",
+        "multi.g": "emission"
+      }
+    },
+    "scenery/c_field_generator/shaders/generator engine": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.38,
+      "recess": 0.57,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/50",
+      "why": "The field generator mechanism has bright mask edges and narrow green cores. Keep Covenant R3 in control.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      }
+    },
+    "scenery/c_field_generator/shaders/generator shell": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.33,
+      "recess": 0.51,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/50",
+      "why": "The shell uses only a corner of the generator sheet. Retain the tighter polished edge around its violet panels.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      }
+    },
+    "scenery/c_metalwide/shaders/c_metal": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.45,
+      "recess": 0.59,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "d20/4",
+      "why": "Both scrap sizes tile the same worn violet plate. Alpha test is disabled and the varying alpha is above zero.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      }
+    },
+    "scenery/c_storage/shaders/c_storage": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.37,
+      "recess": 0.56,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "a50/26",
+      "why": "Red separates the container rim and dark inserts. Preserve the dedicated storage treatment and blue mask.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      }
+    },
+    "scenery/c_uplink/shaders/c_uplink": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.48,
+      "recess": 0.66,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "b30/15",
+      "why": "The dark uplink backing has isolated green circuitry. Keep the dedicated circuitry pass intact.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      }
+    },
+    "scenery/captain_implant/shaders/capn_implant": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.41,
+      "recess": 0.64,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "d20/5",
+      "why": "Start with the oxidized housing. Stains, lens and contacts still share red values on the main draw.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      }
+    },
+    "scenery/captain_implant/shaders/capn_implant_glow": {
+      "kind": "soso",
+      "family": "light_diffuser",
+      "roughness": 0.32,
+      "recess": 0.32,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "high",
+      "view": "d20/5",
+      "why": "The small green-masked light strip has a separate narrow UV footprint. Keep housing reflections off this diffuser.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused",
+        "multi.g": "emission"
+      }
+    },
+    "scenery/cortana_chip/shaders/cortana_chip": {
+      "kind": "soso",
+      "family": "dark_composite",
+      "roughness": 0.44,
+      "recess": 0.64,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/51",
+      "why": "The dark carrier dominates the chip. Gold contacts and board traces need a separate material split.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      }
+    },
+    "scenery/cutscene_small_rock/shaders/cutscene small rock": {
+      "kind": "soso",
+      "family": "dark_composite",
+      "roughness": 0.53,
+      "recess": 0.69,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "b30/16",
+      "why": "The small rock sheet contains a panel-shaped recess with a green strip. Use a dull backing until its insert is isolated.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      }
+    },
+    "scenery/debris/banshee_crashed/shaders/banshee_crashed": {
+      "kind": "soso",
+      "family": "scorched_paint",
+      "roughness": 0.55,
+      "recess": 0.82,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "d20/6",
+      "why": "The wreck mixes violet plate and open charred cavities. Use a burned dielectric baseline across the damaged skin.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      }
+    },
+    "scenery/debris/rocks_smoldering/shaders/rocks_smoldering": {
+      "kind": "soso",
+      "family": "dry_rock",
+      "roughness": 0.85,
+      "recess": 0.85,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "pending",
+      "confidence": "low",
+      "view": "b30/17",
+      "why": "A single unmapped triangle accompanies the smoldering effect. Confirm any visible material before enabling a rock finish."
+    },
+    "scenery/halo/shaders/halo inner ring": {
+      "kind": "soso",
+      "family": "sediment",
+      "roughness": 0.53,
+      "recess": 0.87,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "ui/0",
+      "why": "The thin landscape strip repeats around the ring. Keep subdued land highlights until water and cloud zones are separated.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      }
+    },
+    "scenery/halo_destroyed/shaders/halo inner ring destroyed": {
+      "kind": "soso",
+      "family": "sediment",
+      "roughness": 0.53,
+      "recess": 0.87,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "d40/27",
+      "why": "The thin landscape strip repeats around the ring. Keep subdued land highlights until water and cloud zones are separated.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      }
+    },
+    "scenery/halo/shaders/halo outer ring": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.46,
+      "recess": 0.67,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "ui/0",
+      "why": "The repeating outer tile also covers the exposed ring structure. Preserve its intricate red panel mask across both uses.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      }
+    },
+    "scenery/halo_destroyed/shaders/halo guts destroyed": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.46,
+      "recess": 0.67,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "d40/27",
+      "why": "The repeating outer tile also covers the exposed ring structure. Preserve its intricate red panel mask across both uses.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      }
+    },
+    "scenery/halo_destroyed/shaders/halo outer ring destroyed": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.54,
+      "recess": 0.68,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "d40/27",
+      "why": "Damage compresses the red reflection contrast on the outer band. Broaden the response of the surviving cladding.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      }
+    },
+    "scenery/helmet_chip/shaders/helmet_chip": {
+      "kind": "soso",
+      "family": "dark_composite",
+      "roughness": 0.47,
+      "recess": 0.66,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "c10/18",
+      "why": "Use the dark helmet chip carrier as the baseline until the contact fingers have their own conductor zone.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      }
+    },
+    "scenery/index/shaders/index": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.36,
+      "recess": 0.59,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "c20/11",
+      "why": "Both Index models reference this sheet. Preserve the luminous green core while the frame awaits a separate finish.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      }
+    },
+    "scenery/lockpick/shaders/lockpick": {
+      "kind": "soso",
+      "family": "dark_composite",
+      "roughness": 0.46,
+      "recess": 0.69,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "c10/19",
+      "why": "Black housing dominates the tool. The keypad and indicator overlap the casing response in red.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      }
+    },
+    "scenery/plants/plant fern/shaders/plant fern": {
+      "kind": "soso",
+      "family": "leaf_cutout",
+      "roughness": 0.64,
+      "recess": 0.64,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "high",
+      "view": "beavercreek/4",
+      "why": "Two-sided fern fronds retain fine alpha coverage and a soft diffuse wax sheen.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage"
+      }
+    },
+    "scenery/plants/plant_broadleaf_tall/shaders/broadleaf bottom": {
+      "kind": "soso",
+      "family": "leaf_cutout",
+      "roughness": 0.56,
+      "recess": 0.74,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "bloodgulch/7",
+      "why": "The three broadleaf draws share the perforated frond sheet. Keep the red leaf variation subtle and preserve cutouts.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      }
+    },
+    "scenery/plants/plant_broadleaf_tall/shaders/broadleaf stem": {
+      "kind": "soso",
+      "family": "leaf_cutout",
+      "roughness": 0.56,
+      "recess": 0.74,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "bloodgulch/7",
+      "why": "The three broadleaf draws share the perforated frond sheet. Keep the red leaf variation subtle and preserve cutouts.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      }
+    },
+    "scenery/plants/plant_broadleaf_tall/shaders/broadleaf top": {
+      "kind": "soso",
+      "family": "leaf_cutout",
+      "roughness": 0.56,
+      "recess": 0.74,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "bloodgulch/7",
+      "why": "The three broadleaf draws share the perforated frond sheet. Keep the red leaf variation subtle and preserve cutouts.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      }
+    },
+    "scenery/plants/plant_broadleaf_tall/shaders/broadleaf trunk": {
+      "kind": "soso",
+      "family": "swamp_bark",
+      "roughness": 0.7,
+      "recess": 0.7,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "high",
+      "view": "bloodgulch/7",
+      "why": "Opaque green stalk texture with tiled detail calls for a fibrous matte trunk.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      }
+    },
+    "scenery/plants/plant_yellowbig/shaders/plant_yellow": {
+      "kind": "soso",
+      "family": "leaf_cutout",
+      "roughness": 0.57,
+      "recess": 0.57,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "d20/7",
+      "why": "Yellow leaf cards have cutout alpha and a cube reflection. Keep the wax sheen broad.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage"
+      }
+    },
+    "scenery/plants/vines_hanging/shaders/vines_hanging": {
+      "kind": "soso",
+      "family": "leaf_cutout",
+      "roughness": 0.65,
+      "recess": 0.65,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "pending",
+      "confidence": "low",
+      "view": "b30/slots-1#047",
+      "why": "Hanging strands occupy the left half of the alpha card. Confirm a live placement or attachment before enabling.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage"
+      }
+    },
+    "scenery/rocks/a50_rock_large/shaders/a50 rock large": {
+      "kind": "soso",
+      "family": "dry_rock",
+      "roughness": 0.81,
+      "recess": 0.81,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "a50/27",
+      "why": "The A50 stone has opaque detail and no gloss mask. Keep the dry face matte.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      }
+    },
+    "scenery/rocks/b40_snowrocks/shaders/snowrock": {
+      "kind": "soso",
+      "family": "packed_snow",
+      "roughness": 0.76,
+      "recess": 0.76,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "sidewinder/5",
+      "why": "Snow cover and fine detail dominate the Sidewinder rock. Retain a soft snow response.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      }
+    },
+    "scenery/rocks/boulder/shaders/boulder": {
+      "kind": "soso",
+      "family": "dry_rock",
+      "roughness": 0.82,
+      "recess": 0.82,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "b30/18",
+      "why": "The opaque coastal boulder uses only diffuse stone. Keep its broad mineral response.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      }
+    },
+    "scenery/rocks/boulder_crouch/shaders/boulder_crouch": {
+      "kind": "soso",
+      "family": "dry_rock",
+      "roughness": 0.74,
+      "recess": 0.88,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "b30/19",
+      "why": "Low red contrast marks faint mineral variation on the crouch and double-wide boulders. Avoid sharp glints.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      }
+    },
+    "scenery/rocks/boulder_doublewide/shaders/boulder_doublewide": {
+      "kind": "soso",
+      "family": "dry_rock",
+      "roughness": 0.74,
+      "recess": 0.88,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "b30/20",
+      "why": "Low red contrast marks faint mineral variation on the crouch and double-wide boulders. Avoid sharp glints.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      }
+    },
+    "scenery/rocks/boulder_granite_gigantic/shaders/boulder_granite_gigantic": {
+      "kind": "soso",
+      "family": "dry_rock",
+      "roughness": 0.64,
+      "recess": 0.83,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "high",
+      "view": "a30/13",
+      "why": "The three granite sizes share a high-contrast mineral mask. Let facets catch a broad grazing reflection.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      }
+    },
+    "scenery/rocks/boulder_granite_large/shaders/boulder_granite_large": {
+      "kind": "soso",
+      "family": "dry_rock",
+      "roughness": 0.64,
+      "recess": 0.83,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "high",
+      "view": "a30/14",
+      "why": "The three granite sizes share a high-contrast mineral mask. Let facets catch a broad grazing reflection.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      }
+    },
+    "scenery/rocks/boulder_granite_small/shaders/boulder_granite_small": {
+      "kind": "soso",
+      "family": "dry_rock",
+      "roughness": 0.64,
+      "recess": 0.83,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "high",
+      "view": "a30/15",
+      "why": "The three granite sizes share a high-contrast mineral mask. Let facets catch a broad grazing reflection.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      }
+    },
+    "scenery/rocks/boulder_large_grey/shaders/boulder grey": {
+      "kind": "soso",
+      "family": "dry_rock",
+      "roughness": 0.79,
+      "recess": 0.79,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "bloodgulch/8",
+      "why": "The large grey stone uses opaque detail without a multipurpose map. Preserve its chalky finish.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      }
+    },
+    "scenery/rocks/boulder_moss_large/shaders/boulder_moss_large": {
+      "kind": "soso",
+      "family": "dry_rock",
+      "roughness": 0.71,
+      "recess": 0.92,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "c10/20",
+      "why": "Moss softens the granite pattern. Keep shaded patches rough and leave biome blending to the rock pass.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      }
+    },
+    "scenery/rocks/boulder_snow_large/shaders/boulder_snow_large": {
+      "kind": "soso",
+      "family": "packed_snow",
+      "roughness": 0.68,
+      "recess": 0.87,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "b40/24",
+      "why": "The snow variant retains a strong underlying rock mask. Keep the bright cap soft under low winter light.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      }
+    },
+    "scenery/rocks/rock_sharpcurly/shaders/rock_sharp": {
+      "kind": "soso",
+      "family": "dry_rock",
+      "roughness": 0.78,
+      "recess": 0.78,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "a50/28",
+      "why": "The curled sharp rock uses an unmasked stone repeat. Let geometry carry the edge highlights.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      }
+    },
+    "scenery/trees/tree_desert_dead/shaders/tree_desert_dead_trunk": {
+      "kind": "soso",
+      "family": "swamp_bark",
+      "roughness": 0.84,
+      "recess": 0.84,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "high",
+      "view": "a50/29",
+      "why": "Dry desert bark uses opaque base and detail. Keep splintered ridges matte.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      }
+    },
+    "scenery/trees/tree_desert_whitebark/shaders/whitebark_trunk": {
+      "kind": "soso",
+      "family": "swamp_bark",
+      "roughness": 0.84,
+      "recess": 0.84,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "high",
+      "view": "a50/30",
+      "why": "Dry desert bark uses opaque base and detail. Keep splintered ridges matte.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      }
+    },
+    "scenery/trees/tree_desert_whitebark/shaders/whitebark_leaves": {
+      "kind": "soso",
+      "family": "leaf_cutout",
+      "roughness": 0.65,
+      "recess": 0.65,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "high",
+      "view": "a50/30",
+      "why": "Two-sided canopy cards have silhouette alpha and no separate reflection map. Keep the leaf response broad.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage"
+      }
+    },
+    "scenery/trees/tree_wall1/shaders/tree_wall_leaf": {
+      "kind": "soso",
+      "family": "leaf_cutout",
+      "roughness": 0.65,
+      "recess": 0.65,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "high",
+      "view": "a50/32",
+      "why": "Two-sided canopy cards have silhouette alpha and no separate reflection map. Keep the leaf response broad.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage"
+      }
+    },
+    "scenery/trees/tree_leafy/shaders/tree_leafy_leaves": {
+      "kind": "soso",
+      "family": "leaf_cutout",
+      "roughness": 0.57,
+      "recess": 0.73,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "a50/31",
+      "why": "A strong red pattern crosses the leafy cutout. Keep a subtle difference between blade and veins.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      }
+    },
+    "scenery/trees/tree_leafy/shaders/tree_leafy_trunk": {
+      "kind": "soso",
+      "family": "swamp_bark",
+      "roughness": 0.78,
+      "recess": 0.78,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "high",
+      "view": "b30/21",
+      "why": "Trunk and wall bark use opaque detail with separate canopy draws. Preserve the rough wood grain.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      }
+    },
+    "scenery/trees/tree_leafydense_doublewide/shaders/tree_leafydense_trunk": {
+      "kind": "soso",
+      "family": "swamp_bark",
+      "roughness": 0.78,
+      "recess": 0.78,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "high",
+      "view": "b30/23",
+      "why": "Trunk and wall bark use opaque detail with separate canopy draws. Preserve the rough wood grain.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      }
+    },
+    "scenery/trees/tree_wall1/shaders/tree_wall_bark": {
+      "kind": "soso",
+      "family": "swamp_bark",
+      "roughness": 0.78,
+      "recess": 0.78,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "high",
+      "view": "a50/32",
+      "why": "Trunk and wall bark use opaque detail with separate canopy draws. Preserve the rough wood grain.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      }
+    },
+    "scenery/trees/tree_leafy_stump/shaders/tree_leafy_stump": {
+      "kind": "soso",
+      "family": "swamp_bark",
+      "roughness": 0.82,
+      "recess": 0.82,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "high",
+      "view": "b30/22",
+      "why": "The stump and its two-sided torn rim share jagged alpha edges. Maintain continuous dry wood across the cut.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage"
+      }
+    },
+    "scenery/trees/tree_leafy_stump/shaders/tree_leafy_stump_edges": {
+      "kind": "soso",
+      "family": "swamp_bark",
+      "roughness": 0.82,
+      "recess": 0.82,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "high",
+      "view": "b30/22",
+      "why": "The stump and its two-sided torn rim share jagged alpha edges. Maintain continuous dry wood across the cut.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage"
+      }
+    },
+    "scenery/trees/tree_leafydense_doublewide/shaders/tree_leafydense_leaves": {
+      "kind": "soso",
+      "family": "leaf_cutout",
+      "roughness": 0.66,
+      "recess": 0.66,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "b30/23",
+      "why": "Dense canopy cards have an empty red channel. Use uniform leaf roughness and retain coverage.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage",
+        "multi.r": "unused",
+        "multi.g": "unused"
+      }
+    },
+    "scenery/trees/tree_pine/shaders/pine_bough": {
+      "kind": "soso",
+      "family": "leaf_cutout",
+      "roughness": 0.64,
+      "recess": 0.64,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "high",
+      "view": "a30/16",
+      "why": "Pine boughs have fine alpha needles and tiled detail. Keep the silhouette intact.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage"
+      }
+    },
+    "scenery/trees/tree_pine/shaders/pine_trunk": {
+      "kind": "soso",
+      "family": "swamp_bark",
+      "roughness": 0.81,
+      "recess": 0.81,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "high",
+      "view": "a30/16",
+      "why": "The conifer trunks have opaque fibrous bark with detail. Keep the same response across tree heights.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      }
+    },
+    "scenery/trees/tree_pine_tall/shaders/pine bark": {
+      "kind": "soso",
+      "family": "swamp_bark",
+      "roughness": 0.81,
+      "recess": 0.81,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "high",
+      "view": "a30/17",
+      "why": "The conifer trunks have opaque fibrous bark with detail. Keep the same response across tree heights.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      }
+    },
+    "scenery/trees/tree_pine_snow/shaders/snowpine_bark": {
+      "kind": "soso",
+      "family": "swamp_bark",
+      "roughness": 0.76,
+      "recess": 0.76,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "b40/25",
+      "why": "Snowpine trunk grain stays opaque. Keep bark separate from the snow-covered needles.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      }
+    },
+    "scenery/trees/tree_pine_snow/shaders/snowpine_leaf": {
+      "kind": "soso",
+      "family": "leaf_cutout",
+      "roughness": 0.68,
+      "recess": 0.82,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "b40/25",
+      "why": "Snow-loaded cutout needles have a restrained red mask. Soften them relative to the tall green pine.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      }
+    },
+    "scenery/trees/tree_pine_tall/shaders/pine tree": {
+      "kind": "soso",
+      "family": "leaf_cutout",
+      "roughness": 0.59,
+      "recess": 0.74,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "a30/17",
+      "why": "Tall pine needles carry a low red pattern. Keep the cutout edges clean at distance.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      }
+    },
+    "scenery/tubewire/shaders/tubewire": {
+      "kind": "soso",
+      "family": "dark_composite",
+      "roughness": 0.64,
+      "recess": 0.64,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/52",
+      "why": "A small dark uniform sheet covers the wire sleeve. Keep a broad insulating jacket response.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      }
+    },
+    "scenery/vehicles/lifepod_crashed/shaders/lifepod_hull_crashed": {
+      "kind": "soso",
+      "family": "scorched_paint",
+      "roughness": 0.51,
+      "recess": 0.81,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "review",
+      "confidence": "medium",
+      "view": "a30/18",
+      "why": "Weathered white paint dominates the pod. Separate exposed hardware, dark windows and scorched edges in the next UV pass.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      }
+    },
+    "scenery/waterfalls/spray_emitter_medium/shader/invisible": {
+      "kind": "soso",
+      "family": "dark_composite",
+      "roughness": 0.75,
+      "recess": 0.75,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "status": "pending",
+      "confidence": "low",
+      "view": "a30/slots-2#079",
+      "why": "One triangle with collapsed UVs and no texture serves the spray emitter. Keep this invisible helper out of the active table."
     }
   },
   "manual": {}
