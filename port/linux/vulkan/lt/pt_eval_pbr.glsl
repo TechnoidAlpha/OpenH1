@@ -104,6 +104,12 @@
 #define PBR_MAT_PT_TAG_POWER         (1u << 30u)
 #define PBR_MAT_HAS_TEX_ANIM         (1u << 31u)
 
+// channel_flags packed in w[27] bits 24..31 (unused alpha byte of plasma_on_rgba8)
+#define PBR_CHAN_IGNORE_BASE_A_SPEC  (1u << 0u)
+#define PBR_CHAN_IGNORE_BUMP_A_SPEC  (1u << 1u)
+#define PBR_CHAN_IGNORE_MULTI_R_SPEC (1u << 2u)
+#define PBR_CHAN_HAS_COAT            (1u << 3u)
+
 #define PBR_CONDUCTOR_THRESHOLD      0.2
 
 #ifndef PBR_MAT_WORD
@@ -166,6 +172,7 @@ struct PbrMatCold
     float alpha_cutoff;
     float clearcoat_or_trans;
     float bump_scale;
+    uint channel_flags;
 };
 
 // 1-word header load (domain / surface / Astra family checks)
@@ -291,6 +298,7 @@ PbrMatCold pbr_mat_load_cold(uint mat_id)
         c.alpha_cutoff = 127.0 / 255.0;
         c.clearcoat_or_trans = 0.0;
         c.bump_scale = 1.0;
+        c.channel_flags = 0u;
         return c;
     }
 
@@ -305,9 +313,10 @@ PbrMatCold pbr_mat_load_cold(uint mat_id)
     vec2 rac   = unpackHalf2x16(PBR_MAT_WORD(mat_id, 30u));
     vec2 cbs   = unpackHalf2x16(PBR_MAT_WORD(mat_id, 31u));
 
+    uint w27             = PBR_MAT_WORD(mat_id, 27u);
     c.emit_rad           = vec3(er_rg, er_bs.x);
     c.emission_scale     = er_bs.y;
-    c.plasma_on          = unpackUnorm4x8(PBR_MAT_WORD(mat_id, 27u)).rgb;
+    c.plasma_on          = unpackUnorm4x8(w27).rgb;
     c.plasma_off         = unpackUnorm4x8(PBR_MAT_WORD(mat_id, 28u)).rgb;
     c.pom_depth          = rpb.x;
     c.relief_bump        = rpb.y;
@@ -315,6 +324,7 @@ PbrMatCold pbr_mat_load_cold(uint mat_id)
     c.alpha_cutoff       = rac.y;
     c.clearcoat_or_trans = cbs.x;
     c.bump_scale         = cbs.y;
+    c.channel_flags      = w27 >> 24u;
     return c;
 }
 
@@ -574,7 +584,23 @@ vec3 pbr_default_grazing(vec3 f0)
     return any(greaterThan(f0, vec3(0.0))) ? vec3(1.0) : vec3(0.0);
 }
 
-void pbr_apply_reflectance(float reflectance, vec3 specular, vec3 grazing, vec3 env_mask,
+// Shared energy-conserving thin clearcoat fold into unified single-lobe GGX G-buffer
+// (zero extra G-buffer bytes and zero extra BSDF sampling lobe; matches cov_fold_coat).
+void pbr_fold_coat(float coat, inout vec3 albedo, inout vec3 f0, inout float rough, inout vec3 f90)
+{
+    float c = clamp(coat, 0.0, 1.0);
+    if (c > 0.001)
+    {
+        float coat_a = clamp(0.049 + 0.12 * (rough - 0.32), 0.024, 0.093);
+        float coat_r = sqrt(coat_a);
+        albedo *= mix(1.0, 0.91, c);
+        f0 = mix(f0, f0 * 0.92 + vec3(0.04), c);
+        rough = mix(rough, min(rough, coat_r + 0.055), c * 0.62);
+        f90 = mix(f90, vec3(0.92, 0.94, 0.96), c);
+    }
+}
+
+void pbr_apply_reflectance(float reflectance, bool is_conductor, vec3 specular, vec3 grazing, vec3 env_mask,
     float model_mask, out vec3 f0, out vec3 f90)
 {
     f0 = clamp(specular, 0.0, 1.0);
@@ -583,12 +609,12 @@ void pbr_apply_reflectance(float reflectance, vec3 specular, vec3 grazing, vec3 
     {
         f0 = vec3(clamp(reflectance, 0.0, 1.0));
         f90 = pbr_default_grazing(f0);
-        if (reflectance >= PBR_CONDUCTOR_THRESHOLD && env_mask.r >= 0.0)
+        if (is_conductor && env_mask.r >= 0.0)
         {
             f0 *= env_mask;
             f90 = env_mask;
         }
-        else if (reflectance >= PBR_CONDUCTOR_THRESHOLD && model_mask >= 0.0)
+        else if (is_conductor && model_mask >= 0.0)
         {
             float m = clamp(model_mask, 0.0, 1.0);
             vec3 authored = clamp(specular, 0.0, 1.0);
@@ -923,11 +949,16 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
         bool has_illum   = (hot.flags & PBR_MAT_HAS_ILLUM_MAP) != 0u;
         bool has_rad     = (hot.flags & PBR_MAT_HAS_RADIOSITY_EMIT) != 0u;
 
-        // Lazy Cache Line 1 load only when any UV scale / plasma / emit_rad / foliage_trans field is actually used
-        bool need_cold = has_detail || has_detail2 || has_micro || has_normal || bump_is_spec || has_illum || has_rad || surf.foliage;
+        // Lazy Cache Line 1 load only when any UV scale / plasma / emit_rad / foliage_trans /
+        // curated channel_flags or coat field is actually needed (diffuse bounces still skip Cache Line 1).
+        bool need_cold = has_detail || has_detail2 || has_micro || has_normal || bump_is_spec ||
+            has_illum || has_rad || surf.foliage ||
+            (!secondary_diffuse && (hot.flags & (PBR_MAT_HAS_CURATED_ROUGH | PBR_MAT_HAS_CURATED_REFL)) != 0u);
         PbrMatCold cold;
         if (need_cold)
             cold = pbr_mat_load_cold(ctx.mat_id);
+        uint ch_flags = need_cold ? cold.channel_flags : 0u;
+        bool is_conductor = (hot.flags & PBR_MAT_IS_CONDUCTOR) != 0u;
 
         // Animated UV offset ONLY if PBR_MAT_HAS_TEX_ANIM
         vec2 base_uv = ctx.st;
@@ -1128,7 +1159,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             }
             else
             {
-                bump_alpha = b_tex.a;
+                bump_alpha = ((ch_flags & PBR_CHAN_IGNORE_BUMP_A_SPEC) != 0u) ? 1.0 : b_tex.a;
                 vec3 bumped = ctx.tbn * (2.0 * b_tex.rgb - 1.0);
                 shaded = dot(bumped, bumped) > 1.0e-8 ? normalize(bumped) : ctx.geo_n;
                 if ((hot.flags & PBR_MAT_IS_DYNAMIC_MIRROR) == 0u)
@@ -1167,7 +1198,8 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             (ctx.is_primary || ctx.is_specular_path))
         {
             int arch_quality = ctx.is_primary ? 2 : 1;
-            float raw_mask = clamp(mask * bump_alpha *
+            float spec_base_mask = ((ch_flags & PBR_CHAN_IGNORE_BASE_A_SPEC) != 0u) ? 1.0 : mask;
+            float raw_mask = clamp(spec_base_mask * bump_alpha *
                 (bump_is_spec ? dot(bump_spec.rgb, vec3(0.2126, 0.7152, 0.0722)) : 1.0), 0.0, 1.0);
             float cur_r = ((hot.flags & PBR_MAT_HAS_CURATED_ROUGH) != 0u) ? hot.curated_rough : -1.0;
             float cur_refl = ((hot.flags & PBR_MAT_HAS_CURATED_REFL) != 0u) ? hot.curated_refl : -1.0;
@@ -1186,8 +1218,11 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
                 ctx.world_pos, ctx.eye, ctx.view_dir, ctx.geo_n, shaded,
                 ctx.tbn, ctx.dpx, ctx.dpy, ctx.dnx, ctx.dny, max(ctx.cone_width, 1.0e-5),
                 t0.rgb, max(diffuse, vec3(0.0)), max(emission, vec3(0.0)),
-                raw_mask, hot.f0_perp, hot.base_roughness, cur_r, cur_refl, spec_tint, hot.finish_flags,
+                raw_mask, hot.f0_perp, hot.base_roughness, cur_r, cur_refl, is_conductor, spec_tint, hot.finish_flags,
                 arch_diff, arch_n, arch_rough, arch_f0, arch_f90);
+
+            if (!surf.foliage && (ch_flags & PBR_CHAN_HAS_COAT) != 0u && cold.clearcoat_or_trans > 0.001)
+                pbr_fold_coat(cold.clearcoat_or_trans, arch_diff, arch_f0, arch_rough, arch_f90);
 
             vec3 final_arch_n = normalize(arch_n);
             if (!ctx.is_primary)
@@ -1261,7 +1296,8 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
         }
 
         // Reflectance (F0 / F90) + curated reflectance + curated spec_tint
-        vec3 env_mask_gamma = vec3(mask * bump_alpha);
+        float spec_base_mask = ((ch_flags & PBR_CHAN_IGNORE_BASE_A_SPEC) != 0u) ? 1.0 : mask;
+        vec3 env_mask_gamma = vec3(spec_base_mask * bump_alpha);
         if (bump_is_spec)
             env_mask_gamma *= bump_spec.rgb;
         vec3 env_mask = pow(clamp(env_mask_gamma, 0.0, 1.0), vec3(2.2));
@@ -1271,7 +1307,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
         vec3 f90 = any(greaterThan(f0, vec3(0.0))) ? env_mask : vec3(0.0);
         float cur_refl = ((hot.flags & PBR_MAT_HAS_CURATED_REFL) != 0u) ? hot.curated_refl : -1.0;
         if (cur_refl >= 0.0)
-            pbr_apply_reflectance(cur_refl, f0, f90, env_mask, -1.0, f0, f90);
+            pbr_apply_reflectance(cur_refl, is_conductor, f0, f90, env_mask, -1.0, f0, f90);
         if ((hot.flags & PBR_MAT_HAS_SPEC_TINT) != 0u && hot.spec_tint.a > 0.0)
         {
             float m_f0 = max(max(f0.r, max(f0.g, f0.b)), max(cur_refl, 0.90));
@@ -1300,6 +1336,9 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             final_r = pbr_roughness_of(br * br, bump_var);
         }
 
+        if (!surf.foliage && (ch_flags & PBR_CHAN_HAS_COAT) != 0u && cold.clearcoat_or_trans > 0.001)
+            pbr_fold_coat(cold.clearcoat_or_trans, diffuse, f0, final_r, f90);
+
         vec3 final_n = normalize(shaded);
         if (!ctx.is_primary)
         {
@@ -1308,6 +1347,9 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             if (dot(final_n, ctx.view_dir) <= 0.0)
                 final_n = ctx.flat_n;
         }
+
+        if (!surf.foliage && (ch_flags & PBR_CHAN_HAS_COAT) != 0u && cold.clearcoat_or_trans > 0.001)
+            pbr_fold_coat(cold.clearcoat_or_trans, diffuse, f0, final_r, f90);
 
         surf.diffuse = max(diffuse, vec3(0.0));
         surf.f0 = clamp(f0, vec3(0.0), vec3(1.0));
@@ -1451,7 +1493,11 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
         }
 
         // Model combiner (exact PT parity with material_model_at, using pre-linearized hot.f0_perp/f0_para)
-        float r1_b = env_on_model ? (b0.a * b1.a) : b2.r;
+        uint ch_flags = cold.channel_flags;
+        bool is_conductor = (hot.flags & PBR_MAT_IS_CONDUCTOR) != 0u;
+        float r1_b = env_on_model
+            ? (((ch_flags & PBR_CHAN_IGNORE_BASE_A_SPEC) != 0u) ? 1.0 : (b0.a * b1.a))
+            : (((ch_flags & PBR_CHAN_IGNORE_MULTI_R_SPEC) != 0u) ? 0.0 : b2.r);
         // For Multiplayer Chief R15 armor, inst_cc is applied strictly through the R15 paint mask
         // (never through stock b2.b, preventing double-tint or bleed onto undersuit/lamps/gutter).
         float r0a_blue = is_chief_mp_armor ? 0.0 : b2.b;
@@ -1583,7 +1629,8 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             bool has_spec_flag = (hot.flags & PBR_MAT_HAS_SPECULAR) != 0u;
             float raw_mask = env_on_model
                 ? clamp(r1_b, 0.0, 1.0)
-                : (has_multi ? clamp(b2.r, 0.0, 1.0) : (has_spec_flag ? 0.72 : 0.0));
+                : ((has_multi && (ch_flags & PBR_CHAN_IGNORE_MULTI_R_SPEC) == 0u)
+                    ? clamp(b2.r, 0.0, 1.0) : (has_spec_flag ? 0.72 : 0.0));
             float cur_r = ((hot.flags & PBR_MAT_HAS_CURATED_ROUGH) != 0u) ? hot.curated_rough : -1.0;
             float cur_refl = ((hot.flags & PBR_MAT_HAS_CURATED_REFL) != 0u) ? hot.curated_refl : -1.0;
             vec4 spec_tint = ((hot.flags & PBR_MAT_HAS_SPEC_TINT) != 0u) ? hot.spec_tint : vec4(0.0);
@@ -1600,8 +1647,11 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
                 ctx.world_pos, ctx.eye, ctx.view_dir, ctx.geo_n, shaded,
                 ctx.tbn, ctx.dpx, ctx.dpy, ctx.dnx, ctx.dny, max(ctx.cone_width, 1.0e-5),
                 b0.rgb, max(diffuse, vec3(0.0)), max(emission, vec3(0.0)),
-                raw_mask, hot.f0_perp, hot.base_roughness, cur_r, cur_refl, spec_tint, hot.finish_flags,
+                raw_mask, hot.f0_perp, hot.base_roughness, cur_r, cur_refl, is_conductor, spec_tint, hot.finish_flags,
                 arch_diff, arch_n, arch_rough, arch_f0, arch_f90);
+
+            if (!surf.foliage && (ch_flags & PBR_CHAN_HAS_COAT) != 0u && cold.clearcoat_or_trans > 0.001)
+                pbr_fold_coat(cold.clearcoat_or_trans, arch_diff, arch_f0, arch_rough, arch_f90);
 
             vec3 final_arch_n = normalize(arch_n);
             if (!ctx.is_primary)
@@ -1754,7 +1804,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
         float curated_refl = ((hot.flags & PBR_MAT_HAS_CURATED_REFL) != 0u) ? hot.curated_refl : -1.0;
 
         vec3 f0, f90;
-        pbr_apply_reflectance(orm_is_synth ? -1.0 : curated_refl, specular, grazing,
+        pbr_apply_reflectance(orm_is_synth ? -1.0 : curated_refl, is_conductor, specular, grazing,
             vec3(-1.0), smask, f0, f90);
 
         float cube_r = hot.cube_r;
@@ -1815,8 +1865,8 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             f90 = mix(vec3(1.0), hot.spec_tint.rgb, 0.30);
         }
 
-        // High-mask metallic hue transfer into F0 (smask > 0.80)
-        if (!orm_is_synth && smask > 0.80)
+        // High-mask metallic hue transfer into F0 (smask > 0.80); skipped on explicit curated dielectrics
+        if (!orm_is_synth && smask > 0.80 && !((hot.flags & PBR_MAT_HAS_CURATED_REFL) != 0u && !is_conductor))
         {
             float f0_mx = max(f0.r, max(f0.g, f0.b));
             float f0_mn = min(f0.r, min(f0.g, f0.b));
@@ -1855,6 +1905,9 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             if (dot(final_n, ctx.view_dir) <= 0.0)
                 final_n = ctx.flat_n;
         }
+
+        if (!surf.foliage && (ch_flags & PBR_CHAN_HAS_COAT) != 0u && cold.clearcoat_or_trans > 0.001)
+            pbr_fold_coat(cold.clearcoat_or_trans, diffuse, f0, final_r, f90);
 
         surf.diffuse = max(diffuse, vec3(0.0));
         surf.f0 = clamp(f0, vec3(0.0), vec3(1.0));

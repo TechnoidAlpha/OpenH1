@@ -1,36 +1,2040 @@
 {
-  "version": 1,
-  "renderer": "eb3d8151d",
+  "version": 2,
+  "renderer": "aa14a7364",
   "materials": {
-    "levels/b40/shaders/b40_ctrlmirror": {"family":"control_glass","view":"c40/1","confidence":"high","why":"The inlaid walkway reflects the doorway. Keep glass F0 and tighten the too-wide 0.18 trial."},
-    "levels/b40/shaders/b40_ctrlmirrorb": {"family":"control_glass","view":"c40/1","confidence":"high","why":"Companion inlay with matching border and normal. Keep the same optical interface across the joint."},
-    "levels/b40/shaders/b40_panels generic ext": {"family":"forerunner_alloy","roughness":0.41,"view":"c40/2","confidence":"medium","why":"Broad vertical panels show a muted directional sheen. Keep the vertical bands in the map."},
-    "levels/b40/shaders/b40_metal strips narrow ext": {"family":"forerunner_alloy","roughness":0.30,"view":"c40/0","confidence":"medium","why":"Narrow perimeter cap catches more light than the wall. No added relief on the flat strip."},
-    "levels/b30/shaders/metal flat generic": {"family":"forerunner_alloy","roughness":0.39,"view":"prisoner/3","confidence":"medium","why":"Massive support faces and the control room borders share subdued mottling. Avoid sharp blue light spots."},
-    "levels/b30/shaders/metal panels generic": {"family":"oxide_finish","roughness":0.52,"view":"prisoner/3","confidence":"medium","why":"Ochre catwalk top and soffit have relief but little classic mirror response. Treat the visible finish as dielectric."},
-    "levels/b30/shaders/metal plate floor": {"family":"polished_alloy","roughness":0.27,"recess":0.47,"view":"prisoner/1","confidence":"high","why":"Reflection alpha separates the panel flats from the dark bevels in the bump. Reduce the razor-sharp reflected ceiling strips."},
-    "levels/b30/shaders/metal strips narrow": {"family":"forerunner_alloy","roughness":0.31,"recess":0.48,"view":"prisoner/0","confidence":"medium","why":"Inset ribs on horizontal bands repeat in the alpha and normal. Broaden the reflection inside the joints."},
-    "levels/b30/shaders/metal panels generator": {"family":"forerunner_alloy","roughness":0.37,"view":"prisoner/0","confidence":"medium","why":"Ribbed vertical housing surrounds separate light slots. Leave the glow channel independent."},
-    "levels/b30/shaders/metal strips decorative wide": {"family":"forerunner_alloy","roughness":0.29,"recess":0.50,"view":"prisoner/4","confidence":"high","why":"The circular engraving follows both normal and reflection alpha. Keep the raised medallion brighter than its grooves."},
-    "levels/b30/shaders/metal strips wide a": {"family":"forerunner_alloy","view":"prisoner/2","confidence":"medium","why":"Broad brushed edge, same reflectivity as adjacent trim but with a wider highlight."},
-    "levels/b30/shaders/metal strips wide": {"family":"forerunner_alloy","roughness":0.32,"view":"prisoner/1","confidence":"medium","why":"Flat seam bands against the satin pillars. Leave the painted edge variation intact."},
-    "levels/test/chillout/shaders/chillout metal flat": {"family":"violet_enamel","roughness":0.46,"view":"chillout/3","confidence":"medium","why":"Violet partitions and ramps carry a continuous colour wash even under changing incidence. Model a coated surface."},
-    "levels/b30/shaders/metal panels generic ext": {"family":"forerunner_alloy","roughness":0.40,"view":"chillout/5","confidence":"medium","why":"Vertical streaks on the silver upright are authored reflection variation. Preserve them without adding a second cube."},
-    "levels/a50/shaders/covenant plate floor": {"family":"violet_enamel","roughness":0.30,"view":"chillout/5","confidence":"medium","why":"Blue tile pattern comes from the normal. Uniform alpha provides no evidence of exposed metal. Reduce wet reflections."},
-    "levels/a50/shaders/covenant metal panel": {"family":"violet_enamel","roughness":0.33,"recess":0.47,"view":"chillout/1","confidence":"medium","why":"Curved violet panels show a broad polished band in alpha. Keep its width variation without stripping purple paint."},
-    "levels/a50/shaders/covenant metal strips wide": {"family":"polished_alloy","roughness":0.28,"recess":0.43,"view":"chillout/2","confidence":"medium","why":"Reflective wall trim has plated faces divided by recessed motifs. Keep the light pattern separate."},
-    "levels/a50/shaders/covenant metal strips narrow": {"family":"polished_alloy","roughness":0.26,"view":"chillout/5","confidence":"medium","why":"Silver edges have a near-white mask and slotted relief, distinct from the surrounding coating."},
-    "levels/test/chillout/shaders/chillout plate floor": {"family":"violet_enamel","roughness":0.36,"view":"chillout/3","confidence":"low","why":"Flat variant of the blue walking surface without the patterned normal. Keep a similar satin finish."},
-    "levels/test/chillout/shaders/chillout overhead light": {"family":"light_diffuser","view":"chillout/2","confidence":"low","why":"Luminous ceiling panel, retain the existing source power and adjust only its reflected lobe."},
-    "levels/a10/shaders/panel scuff": {"family":"paint","roughness":0.51,"view":"a10/4","confidence":"high","why":"Worn pale deck around the cryopods. Scuffing survives in the albedo and is insufficient evidence of exposed metal."},
-    "levels/a10/shaders/panel generic": {"family":"paint","roughness":0.42,"view":"a10/2","confidence":"high","why":"Vertical off-white wall lining reads as cleaner enamel than the walked-on deck."},
-    "levels/a10/shaders/panel strip": {"family":"paint","roughness":0.39,"recess":0.54,"view":"a10/2","confidence":"medium","why":"Ribs and joints interrupt the painted bands. Their reflection alpha follows the recessed details."},
-    "levels/a10/shaders/steel": {"family":"oxide_finish","roughness":0.58,"view":"a10/1","confidence":"medium","why":"The bright bare-steel trial washed out the dark supports. Treat the surface as an oxide coating."},
-    "levels/a10/shaders/tech rack plate": {"family":"dark_composite","view":"a10/2","confidence":"medium","why":"Black surrounds behind the instrument panels, low reflection mask even at the edge."},
-    "levels/a10/shaders/detail strips": {"family":"paint","roughness":0.44,"view":"a10/4","confidence":"high","why":"Safety stripes and red markings are painted, including the yellow edges. Preserve the graphics."},
-    "levels/a10/shaders/alpha test": {"family":"paint","roughness":0.49,"view":"a10/2","confidence":"medium","why":"Vent slats embedded in the painted deck. The bump alpha describes cutouts, not finish."},
-    "levels/a10/shaders/tech rack mount": {"family":"dark_composite","roughness":0.42,"recess":0.60,"view":"a10/2","confidence":"medium","why":"Console windows interrupt a dark ribbed backing. Retain separate glow, use the reflection pattern for face polish."},
-    "levels/a10/shaders/pipes": {"family":"paint","roughness":0.38,"view":"a10/1","confidence":"low","why":"Ceiling service members reuse the strip artwork but avoid the deck wear response."}
+    "levels/b40/shaders/b40_ctrlmirror": {
+      "kind": "senv",
+      "family": "control_glass",
+      "view": "c40/1",
+      "confidence": "high",
+      "why": "The inlaid walkway reflects the doorway. Keep glass F0 and tighten the too-wide 0.18 trial."
+    },
+    "levels/b40/shaders/b40_ctrlmirrorb": {
+      "kind": "senv",
+      "family": "control_glass",
+      "view": "c40/1",
+      "confidence": "high",
+      "why": "Companion inlay with matching border and normal. Keep the same optical interface across the joint."
+    },
+    "levels/b40/shaders/b40_panels generic ext": {
+      "kind": "senv",
+      "family": "forerunner_alloy",
+      "roughness": 0.41,
+      "view": "c40/2",
+      "confidence": "medium",
+      "why": "Broad vertical panels show a muted directional sheen. Keep the vertical bands in the map."
+    },
+    "levels/b40/shaders/b40_metal strips narrow ext": {
+      "kind": "senv",
+      "family": "forerunner_alloy",
+      "arch_faction": "forerunner",
+      "arch_archetype": "trim_strip",
+      "roughness": 0.3,
+      "view": "c40/0",
+      "confidence": "medium",
+      "why": "Narrow perimeter cap catches more light than the wall. No added relief on the flat strip."
+    },
+    "levels/b30/shaders/metal flat generic": {
+      "kind": "senv",
+      "family": "forerunner_alloy",
+      "roughness": 0.39,
+      "view": "prisoner/3",
+      "confidence": "medium",
+      "why": "Massive support faces and the control room borders share subdued mottling. Avoid sharp blue light spots."
+    },
+    "levels/b30/shaders/metal panels generic": {
+      "kind": "senv",
+      "family": "oxide_finish",
+      "arch_faction": "forerunner",
+      "arch_archetype": "matte_struct",
+      "roughness": 0.52,
+      "view": "prisoner/3",
+      "confidence": "medium",
+      "why": "Ochre catwalk top and soffit have relief but little classic mirror response. Treat the visible finish as dielectric."
+    },
+    "levels/b30/shaders/metal plate floor": {
+      "kind": "senv",
+      "family": "polished_alloy",
+      "roughness": 0.27,
+      "recess": 0.47,
+      "channels": {
+        "bump.rgb": "normal",
+        "bump.a": "specular"
+      },
+      "view": "prisoner/1",
+      "confidence": "high",
+      "why": "Reflection alpha separates the panel flats from the dark bevels in the bump. Reduce the razor-sharp reflected ceiling strips."
+    },
+    "levels/b30/shaders/metal strips narrow": {
+      "kind": "senv",
+      "family": "forerunner_alloy",
+      "arch_faction": "forerunner",
+      "arch_archetype": "trim_strip",
+      "roughness": 0.31,
+      "recess": 0.48,
+      "channels": {
+        "bump.rgb": "normal",
+        "bump.a": "specular"
+      },
+      "view": "prisoner/0",
+      "confidence": "medium",
+      "why": "Inset ribs on horizontal bands repeat in the alpha and normal. Broaden the reflection inside the joints."
+    },
+    "levels/b30/shaders/metal panels generator": {
+      "kind": "senv",
+      "family": "forerunner_alloy",
+      "roughness": 0.37,
+      "view": "prisoner/0",
+      "confidence": "medium",
+      "why": "Ribbed vertical housing surrounds separate light slots. Leave the glow channel independent."
+    },
+    "levels/b30/shaders/metal strips decorative wide": {
+      "kind": "senv",
+      "family": "forerunner_alloy",
+      "arch_faction": "forerunner",
+      "arch_archetype": "trim_strip",
+      "roughness": 0.29,
+      "recess": 0.5,
+      "channels": {
+        "bump.rgb": "normal",
+        "bump.a": "specular"
+      },
+      "view": "prisoner/4",
+      "confidence": "high",
+      "why": "The circular engraving follows both normal and reflection alpha. Keep the raised medallion brighter than its grooves."
+    },
+    "levels/b30/shaders/metal strips wide a": {
+      "kind": "senv",
+      "family": "forerunner_alloy",
+      "arch_faction": "forerunner",
+      "arch_archetype": "trim_strip",
+      "view": "prisoner/2",
+      "confidence": "medium",
+      "why": "Broad brushed edge, same reflectivity as adjacent trim but with a wider highlight."
+    },
+    "levels/b30/shaders/metal strips wide": {
+      "kind": "senv",
+      "family": "forerunner_alloy",
+      "arch_faction": "forerunner",
+      "arch_archetype": "trim_strip",
+      "roughness": 0.32,
+      "view": "prisoner/1",
+      "confidence": "medium",
+      "why": "Flat seam bands against the satin pillars. Leave the painted edge variation intact."
+    },
+    "levels/test/chillout/shaders/chillout metal flat": {
+      "kind": "senv",
+      "family": "violet_enamel",
+      "roughness": 0.46,
+      "view": "chillout/3",
+      "confidence": "medium",
+      "why": "Violet partitions and ramps carry a continuous colour wash even under changing incidence. Model a coated surface."
+    },
+    "levels/b30/shaders/metal panels generic ext": {
+      "kind": "senv",
+      "family": "forerunner_alloy",
+      "roughness": 0.4,
+      "view": "chillout/5",
+      "confidence": "medium",
+      "why": "Vertical streaks on the silver upright are authored reflection variation. Preserve them without adding a second cube."
+    },
+    "levels/a50/shaders/covenant plate floor": {
+      "kind": "senv",
+      "family": "violet_enamel",
+      "arch_faction": "covenant",
+      "arch_archetype": "polished_floor",
+      "roughness": 0.3,
+      "view": "chillout/5",
+      "confidence": "medium",
+      "why": "Blue tile pattern comes from the normal. Uniform alpha provides no evidence of exposed metal. Reduce wet reflections."
+    },
+    "levels/a50/shaders/covenant metal panel": {
+      "kind": "senv",
+      "family": "violet_enamel",
+      "roughness": 0.33,
+      "recess": 0.47,
+      "channels": {
+        "bump.rgb": "normal",
+        "bump.a": "specular"
+      },
+      "view": "chillout/1",
+      "confidence": "medium",
+      "why": "Curved violet panels show a broad polished band in alpha. Keep its width variation without stripping purple paint."
+    },
+    "levels/a50/shaders/covenant metal strips wide": {
+      "kind": "senv",
+      "family": "polished_alloy",
+      "arch_faction": "covenant",
+      "arch_archetype": "trim_strip",
+      "roughness": 0.28,
+      "recess": 0.43,
+      "channels": {
+        "bump.rgb": "normal",
+        "bump.a": "specular"
+      },
+      "view": "chillout/2",
+      "confidence": "medium",
+      "why": "Reflective wall trim has plated faces divided by recessed motifs. Keep the light pattern separate."
+    },
+    "levels/a50/shaders/covenant metal strips narrow": {
+      "kind": "senv",
+      "family": "polished_alloy",
+      "arch_faction": "covenant",
+      "arch_archetype": "trim_strip",
+      "roughness": 0.26,
+      "view": "chillout/5",
+      "confidence": "medium",
+      "why": "Silver edges have a near-white mask and slotted relief, distinct from the surrounding coating."
+    },
+    "levels/test/chillout/shaders/chillout plate floor": {
+      "kind": "senv",
+      "family": "violet_enamel",
+      "arch_faction": "covenant",
+      "arch_archetype": "polished_floor",
+      "roughness": 0.36,
+      "view": "chillout/3",
+      "confidence": "low",
+      "why": "Flat variant of the blue walking surface without the patterned normal. Keep a similar satin finish."
+    },
+    "levels/test/chillout/shaders/chillout overhead light": {
+      "kind": "senv",
+      "family": "light_diffuser",
+      "view": "chillout/2",
+      "confidence": "low",
+      "why": "Luminous ceiling panel, retain the existing source power and adjust only its reflected lobe."
+    },
+    "levels/a10/shaders/panel scuff": {
+      "kind": "senv",
+      "family": "paint",
+      "roughness": 0.51,
+      "view": "a10/4",
+      "confidence": "high",
+      "why": "Worn pale deck around the cryopods. Scuffing survives in the albedo and is insufficient evidence of exposed metal."
+    },
+    "levels/a10/shaders/panel generic": {
+      "kind": "senv",
+      "family": "paint",
+      "roughness": 0.42,
+      "view": "a10/2",
+      "confidence": "high",
+      "why": "Vertical off-white wall lining reads as cleaner enamel than the walked-on deck."
+    },
+    "levels/a10/shaders/panel strip": {
+      "kind": "senv",
+      "family": "paint",
+      "arch_faction": "unsc",
+      "arch_archetype": "trim_strip",
+      "roughness": 0.39,
+      "recess": 0.54,
+      "channels": {
+        "bump.rgb": "normal",
+        "bump.a": "specular"
+      },
+      "view": "a10/2",
+      "confidence": "medium",
+      "why": "Ribs and joints interrupt the painted bands. Their reflection alpha follows the recessed details."
+    },
+    "levels/a10/shaders/steel": {
+      "kind": "senv",
+      "family": "oxide_finish",
+      "roughness": 0.58,
+      "view": "a10/1",
+      "confidence": "medium",
+      "why": "The bright bare-steel trial washed out the dark supports. Treat the surface as an oxide coating."
+    },
+    "levels/a10/shaders/tech rack plate": {
+      "kind": "senv",
+      "family": "dark_composite",
+      "view": "a10/2",
+      "confidence": "medium",
+      "why": "Black surrounds behind the instrument panels, low reflection mask even at the edge."
+    },
+    "levels/a10/shaders/detail strips": {
+      "kind": "senv",
+      "family": "paint",
+      "arch_faction": "unsc",
+      "arch_archetype": "trim_strip",
+      "roughness": 0.44,
+      "view": "a10/4",
+      "confidence": "high",
+      "why": "Safety stripes and red markings are painted, including the yellow edges. Preserve the graphics."
+    },
+    "levels/a10/shaders/alpha test": {
+      "kind": "senv",
+      "family": "paint",
+      "arch_faction": "unsc",
+      "arch_archetype": "grate_cutout",
+      "roughness": 0.49,
+      "channels": {
+        "bump.rgb": "normal",
+        "bump.a": "coverage"
+      },
+      "view": "a10/2",
+      "confidence": "medium",
+      "why": "Vent slats embedded in the painted deck. The bump alpha describes cutouts, not finish."
+    },
+    "levels/a10/shaders/tech rack mount": {
+      "kind": "senv",
+      "family": "dark_composite",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "roughness": 0.42,
+      "recess": 0.6,
+      "channels": {
+        "bump.rgb": "normal",
+        "bump.a": "specular"
+      },
+      "view": "a10/2",
+      "confidence": "medium",
+      "why": "Console windows interrupt a dark ribbed backing. Retain separate glow, use the reflection pattern for face polish."
+    },
+    "levels/a10/shaders/pipes": {
+      "kind": "senv",
+      "family": "paint",
+      "roughness": 0.38,
+      "view": "a10/1",
+      "confidence": "low",
+      "why": "Ceiling service members reuse the strip artwork but avoid the deck wear response."
+    },
+    "levels/a10/shaders/+ladder stair": {
+      "kind": "senv",
+      "family": "paint",
+      "roughness": 0.5,
+      "status": "pending",
+      "confidence": "low",
+      "view": "a10/slots-0#000",
+      "why": "No texture slots or BSP use. Confirm a visible stair draw before assigning trim.",
+      "arch_faction": "unsc",
+      "arch_archetype": "trim_strip"
+    },
+    "levels/a10/shaders/bulletin board": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.65,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/6",
+      "why": "The notice sheet and paper inserts dominate the uniform red response of the backing.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "multi.r": "specular"
+      }
+    },
+    "levels/a10/shaders/burn alpha test": {
+      "kind": "senv",
+      "family": "scorched_paint",
+      "roughness": 0.68,
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/7",
+      "why": "The slots survive the fire damage. Preserve bump coverage and dull the soot-covered slats.",
+      "arch_faction": "unsc",
+      "arch_archetype": "grate_cutout",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "coverage"
+      }
+    },
+    "levels/a10/shaders/burn detail strips": {
+      "kind": "senv",
+      "family": "scorched_paint",
+      "roughness": 0.65,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/8",
+      "why": "Dark rubbed banding breaks up the scorched strip. Keep patchy reflection on its ridges.",
+      "arch_faction": "unsc",
+      "arch_archetype": "trim_strip",
+      "recess": 0.79,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused"
+      }
+    },
+    "levels/a10/shaders/burn panel generic": {
+      "kind": "senv",
+      "family": "scorched_paint",
+      "roughness": 0.7,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/8",
+      "why": "Blisters replace the pale uniform coating. Leave the brighter islands slightly smoother.",
+      "arch_faction": "unsc",
+      "arch_archetype": "matte_struct",
+      "recess": 0.82,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused"
+      }
+    },
+    "levels/a10/shaders/burn panel scuff": {
+      "kind": "senv",
+      "family": "scorched_paint",
+      "roughness": 0.78,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/9",
+      "why": "Shared almost black scuff tile with little mask contrast. Use a broad dry highlight over the soot.",
+      "arch_faction": "unsc",
+      "arch_archetype": "matte_struct",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused"
+      }
+    },
+    "levels/a10/shaders/burn tech plate": {
+      "kind": "senv",
+      "family": "scorched_paint",
+      "roughness": 0.78,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/11",
+      "why": "Shared almost black scuff tile with little mask contrast. Use a broad dry highlight over the soot.",
+      "arch_faction": "unsc",
+      "arch_archetype": "matte_struct",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused"
+      }
+    },
+    "levels/a10/shaders/burn panels": {
+      "kind": "senv",
+      "family": "scorched_paint",
+      "roughness": 0.66,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/8",
+      "why": "The pipe and panel variants share the same streaked burn atlas. Retain the narrow exposed ribs.",
+      "arch_faction": "unsc",
+      "arch_archetype": "trim_strip",
+      "recess": 0.81,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused"
+      }
+    },
+    "levels/a10/shaders/burn pipes": {
+      "kind": "senv",
+      "family": "scorched_paint",
+      "roughness": 0.66,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/10",
+      "why": "The pipe and panel variants share the same streaked burn atlas. Retain the narrow exposed ribs.",
+      "arch_faction": "unsc",
+      "arch_archetype": "trim_strip",
+      "recess": 0.81,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused"
+      }
+    },
+    "levels/a10/shaders/burn steel": {
+      "kind": "senv",
+      "family": "oxide_finish",
+      "roughness": 0.66,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/8",
+      "why": "Dark mottled scale covers the steel. Keep the residual speckled reflection dielectric.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused"
+      }
+    },
+    "levels/a10/shaders/burn tech mount": {
+      "kind": "senv",
+      "family": "scorched_paint",
+      "roughness": 0.61,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/8",
+      "why": "Blackened equipment fascia still has brighter switches in the base mask. Keep the cavity dull.",
+      "arch_faction": "unsc",
+      "arch_archetype": "trim_strip",
+      "recess": 0.79,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused"
+      }
+    },
+    "levels/a10/shaders/c board floor": {
+      "kind": "senv",
+      "family": "violet_enamel",
+      "roughness": 0.36,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/12",
+      "why": "Purple boarding craft deck with a masked circular insert. Keep the red ring independent.",
+      "arch_faction": "covenant",
+      "arch_archetype": "polished_floor",
+      "coat": 0.14,
+      "recess": 0.5,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused",
+        "illum.rgb": "emission"
+      }
+    },
+    "levels/a10/shaders/c board light": {
+      "kind": "senv",
+      "family": "violet_enamel",
+      "roughness": 0.4,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/13",
+      "why": "Boarding craft wall and light share a violet relief sheet. Preserve the red illumination stencil.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "coat": 0.14,
+      "recess": 0.52,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused",
+        "illum.rgb": "emission"
+      }
+    },
+    "levels/a10/shaders/c board wall": {
+      "kind": "senv",
+      "family": "violet_enamel",
+      "roughness": 0.4,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/14",
+      "why": "Boarding craft wall and light share a violet relief sheet. Preserve the red illumination stencil.",
+      "arch_faction": "covenant",
+      "arch_archetype": "metal_panel",
+      "coat": 0.14,
+      "recess": 0.52,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused",
+        "illum.rgb": "emission"
+      }
+    },
+    "levels/a10/shaders/flourescent": {
+      "kind": "senv",
+      "family": "light_diffuser",
+      "roughness": 0.37,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/15",
+      "why": "Match the white tube cover across steady, flickering and off states. Leave light animation and power intact.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "illum.rgb": "emission"
+      }
+    },
+    "levels/a10/shaders/flourescent flicker": {
+      "kind": "senv",
+      "family": "light_diffuser",
+      "roughness": 0.37,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/16",
+      "why": "Match the white tube cover across steady, flickering and off states. Leave light animation and power intact.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "illum.rgb": "emission"
+      }
+    },
+    "levels/a10/shaders/flourescent off": {
+      "kind": "senv",
+      "family": "light_diffuser",
+      "roughness": 0.37,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/8",
+      "why": "Match the white tube cover across steady, flickering and off states. Leave light animation and power intact.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      }
+    },
+    "levels/a10/shaders/halogen off": {
+      "kind": "senv",
+      "family": "light_diffuser",
+      "roughness": 0.29,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/17",
+      "why": "Use a tighter dielectric reflection for the halogen cover in both switch states.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      }
+    },
+    "levels/a10/shaders/halogen on": {
+      "kind": "senv",
+      "family": "light_diffuser",
+      "roughness": 0.29,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/18",
+      "why": "Use a tighter dielectric reflection for the halogen cover in both switch states.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "illum.rgb": "emission"
+      }
+    },
+    "levels/a10/shaders/hazard light off": {
+      "kind": "senv",
+      "family": "light_diffuser",
+      "roughness": 0.33,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/19",
+      "why": "The hazard pair shares the white lens and glow tile. Preserve the existing state-dependent output.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "illum.rgb": "emission"
+      }
+    },
+    "levels/a10/shaders/hazard light on": {
+      "kind": "senv",
+      "family": "light_diffuser",
+      "roughness": 0.33,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/20",
+      "why": "The hazard pair shares the white lens and glow tile. Preserve the existing state-dependent output.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "illum.rgb": "emission"
+      }
+    },
+    "levels/a10/shaders/light siren": {
+      "kind": "soso",
+      "family": "light_diffuser",
+      "roughness": 0.35,
+      "status": "pending",
+      "confidence": "low",
+      "view": "a10/21",
+      "why": "No base or multipurpose texture. Identify the actual lens or effect draw first.",
+      "arch_faction": "none",
+      "arch_archetype": "none"
+    },
+    "levels/a10/shaders/obj-light lock": {
+      "kind": "soso",
+      "family": "light_diffuser",
+      "roughness": 0.35,
+      "status": "pending",
+      "confidence": "low",
+      "view": "a10/29",
+      "why": "No base or multipurpose texture. Identify the actual lens or effect draw first.",
+      "arch_faction": "none",
+      "arch_archetype": "none"
+    },
+    "levels/a10/shaders/light-door closed": {
+      "kind": "senv",
+      "family": "light_diffuser",
+      "roughness": 0.38,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/22",
+      "why": "Red indicator tile with its own illumination slot. Keep the colored glow separate from the housing response.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "illum.rgb": "emission"
+      }
+    },
+    "levels/a10/shaders/red light dim": {
+      "kind": "senv",
+      "family": "light_diffuser",
+      "roughness": 0.38,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/33",
+      "why": "Red indicator tile with its own illumination slot. Keep the colored glow separate from the housing response.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "illum.rgb": "emission"
+      }
+    },
+    "levels/a10/shaders/light-eye test": {
+      "kind": "soso",
+      "family": "light_diffuser",
+      "roughness": 0.45,
+      "status": "pending",
+      "confidence": "low",
+      "view": "a10/23",
+      "why": "The amber honeycomb and constant mask may be a test emitter. Verify a visible instance.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "multi.r": "specular"
+      }
+    },
+    "levels/a10/shaders/monitor glow": {
+      "kind": "senv",
+      "family": "light_diffuser",
+      "roughness": 0.34,
+      "status": "pending",
+      "confidence": "low",
+      "view": "a10/24",
+      "why": "Glow-only pass lacks a base. Check for a coincident monitor surface before adding reflection.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "illum.rgb": "emission"
+      }
+    },
+    "levels/a10/shaders/monitors": {
+      "kind": "senv",
+      "family": "light_diffuser",
+      "roughness": 0.26,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/25",
+      "why": "Display rectangles sit above a dark bezel. Use the base mask for the face and retain the independent screen emission.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "recess": 0.47,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused",
+        "illum.rgb": "emission"
+      }
+    },
+    "levels/a10/shaders/obj oxy tank": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.49,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/26",
+      "why": "Painted cylinder with a blue-channel band and speckled ends. Keep the band tint independent.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "multi.r": "specular",
+        "multi.b": "change_color"
+      }
+    },
+    "levels/a10/shaders/obj-chair": {
+      "kind": "soso",
+      "family": "dark_composite",
+      "roughness": 0.62,
+      "status": "pending",
+      "confidence": "low",
+      "view": "a10/slots-0#027",
+      "why": "Dark ribbed upholstery fills the seat. The bright red mask picks out only the side rails. Confirm placement before activating.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "multi.r": "specular"
+      }
+    },
+    "levels/a10/shaders/obj-door cryo": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.43,
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/27",
+      "why": "Cream door cladding and hazard stripes share a painted finish. The red mask retains edges and inset hardware.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "coat": 0.1,
+      "channels": {
+        "base.rgb": "albedo",
+        "multi.r": "specular"
+      }
+    },
+    "levels/a10/shaders/obj-door small": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.43,
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/28",
+      "why": "Cream door cladding and hazard stripes share a painted finish. The red mask retains edges and inset hardware.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "coat": 0.1,
+      "channels": {
+        "base.rgb": "albedo",
+        "multi.r": "specular"
+      }
+    },
+    "levels/a10/shaders/obj-shield charge": {
+      "kind": "soso",
+      "family": "light_diffuser",
+      "roughness": 0.35,
+      "status": "pending",
+      "confidence": "low",
+      "view": "a10/30",
+      "why": "Single constant multi map with no base. Resolve the shield effect pass before tuning.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "multi.r": "specular"
+      }
+    },
+    "levels/a10/shaders/obj-tech rack mount": {
+      "kind": "soso",
+      "family": "dark_composite",
+      "roughness": 0.46,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/29",
+      "why": "Rack face has a grid of warm indicators. Red controls gloss separately from green illumination.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      }
+    },
+    "levels/a10/shaders/panels airlock": {
+      "kind": "senv",
+      "family": "paint",
+      "roughness": 0.44,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/31",
+      "why": "Pale airlock cladding has narrow hardware lines in alpha. Keep the red stripe painted.",
+      "arch_faction": "unsc",
+      "arch_archetype": "metal_panel",
+      "coat": 0.1,
+      "recess": 0.56,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused"
+      }
+    },
+    "levels/a10/shaders/poaa": {
+      "kind": "senv",
+      "family": "oxide_finish",
+      "roughness": 0.57,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/32",
+      "why": "Dense olive hull tile has only a weak patchy reflection. Keep the oxide finish broad.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused"
+      }
+    },
+    "levels/a10/shaders/steel light": {
+      "kind": "senv",
+      "family": "rough_steel",
+      "roughness": 0.55,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/21",
+      "why": "Bright gray metal with fine mottling across the reflection mask and no continuous color coat.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused"
+      }
+    },
+    "levels/a10/shaders/vending machine": {
+      "kind": "senv",
+      "family": "paint",
+      "roughness": 0.43,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/34",
+      "why": "Painted cabinet with inset grille and separate glowing buttons. Keep the recessed vents rough.",
+      "arch_faction": "unsc",
+      "arch_archetype": "metal_panel",
+      "recess": 0.59,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused",
+        "illum.rgb": "emission"
+      }
+    },
+    "levels/a50/devices/light_ceiling/shaders/light fixture metal": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.43,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a50/0",
+      "why": "Blue-gray lamp casing with scratched detail. Isolate luminous lenses from the masked frame.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "coat": 0.09,
+      "channels": {
+        "base.rgb": "albedo",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      }
+    },
+    "levels/a50/devices/light_ground/shaders/light fixture ground": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.43,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a50/1",
+      "why": "Blue-gray lamp casing with scratched detail. Isolate luminous lenses from the masked frame.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "coat": 0.09,
+      "channels": {
+        "base.rgb": "albedo",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      }
+    },
+    "levels/a50/devices/mustering_door/shaders/mustering door": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.37,
+      "status": "review",
+      "confidence": "high",
+      "view": "a50/2",
+      "why": "Violet door plating has a broad satin center and separate border mask. Keep a thin enamel coat.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "coat": 0.18,
+      "channels": {
+        "base.rgb": "albedo",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      }
+    },
+    "levels/a50/devices/small door/shaders/covenant small door": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.37,
+      "status": "review",
+      "confidence": "high",
+      "view": "a50/3",
+      "why": "Violet door plating has a broad satin center and separate border mask. Keep a thin enamel coat.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "coat": 0.18,
+      "channels": {
+        "base.rgb": "albedo",
+        "multi.r": "specular",
+        "multi.g": "emission",
+        "multi.b": "change_color"
+      }
+    },
+    "levels/a50/devices/small door/shaders/floor levels symbols": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.45,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a50/3",
+      "why": "White glyph on transparent violet stock. Preserve the symbol silhouette without adding a coat.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage"
+      }
+    },
+    "levels/a50/shaders/a50 cell01_ground": {
+      "kind": "senv",
+      "family": "sediment",
+      "roughness": 0.82,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a50/4",
+      "why": "Both strata use the same tawny ground color field. Keep the upper variant smooth in relief and dry in finish.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "bump.rgb": "normal",
+        "bump.a": "unused"
+      }
+    },
+    "levels/a50/shaders/a50 cell01_top": {
+      "kind": "senv",
+      "family": "sediment",
+      "roughness": 0.82,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a50/5",
+      "why": "Both strata use the same tawny ground color field. Keep the upper variant smooth in relief and dry in finish.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      }
+    },
+    "levels/a50/shaders/a50 cliff_inner": {
+      "kind": "senv",
+      "family": "dry_rock",
+      "roughness": 0.83,
+      "status": "review",
+      "confidence": "high",
+      "view": "a50/6",
+      "why": "Stratified ochre faces share coarse rock normals. Suppress architectural edge polish.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "bump.rgb": "normal",
+        "bump.a": "unused"
+      }
+    },
+    "levels/a50/shaders/a50 cliff_innerb": {
+      "kind": "senv",
+      "family": "dry_rock",
+      "roughness": 0.83,
+      "status": "review",
+      "confidence": "high",
+      "view": "a50/7",
+      "why": "Stratified ochre faces share coarse rock normals. Suppress architectural edge polish.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "bump.rgb": "normal",
+        "bump.a": "unused"
+      }
+    },
+    "levels/a50/shaders/a50 cliff_outer": {
+      "kind": "senv",
+      "family": "dry_rock",
+      "roughness": 0.83,
+      "status": "review",
+      "confidence": "high",
+      "view": "a50/8",
+      "why": "Stratified ochre faces share coarse rock normals. Suppress architectural edge polish.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "bump.rgb": "normal",
+        "bump.a": "unused"
+      }
+    },
+    "levels/a50/shaders/c_mothershipa": {
+      "kind": "senv",
+      "family": "violet_enamel",
+      "roughness": 0.41,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a50/9",
+      "why": "Curved hull patches have strongly separated alpha islands. Keep the dark joints broad.",
+      "coat": 0.11,
+      "recess": 0.57,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused"
+      }
+    },
+    "levels/a50/shaders/c_mothershipb": {
+      "kind": "senv",
+      "family": "violet_enamel",
+      "roughness": 0.44,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a50/10",
+      "why": "Dark hull sheets separate panel reflectivity from pinlights. Keep the lights on their original illumination maps.",
+      "coat": 0.1,
+      "recess": 0.58,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused",
+        "illum.rgb": "emission"
+      }
+    },
+    "levels/a50/shaders/c_mothershipc": {
+      "kind": "senv",
+      "family": "violet_enamel",
+      "roughness": 0.44,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a50/11",
+      "why": "Dark hull sheets separate panel reflectivity from pinlights. Keep the lights on their original illumination maps.",
+      "coat": 0.1,
+      "recess": 0.58,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused",
+        "illum.rgb": "emission"
+      }
+    },
+    "levels/a50/shaders/c_mothershipd": {
+      "kind": "senv",
+      "family": "violet_enamel",
+      "roughness": 0.44,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a50/12",
+      "why": "Dark hull sheets separate panel reflectivity from pinlights. Keep the lights on their original illumination maps.",
+      "coat": 0.1,
+      "recess": 0.58,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused",
+        "illum.rgb": "emission"
+      }
+    },
+    "levels/a50/shaders/cov circuits orng 25per": {
+      "kind": "senv",
+      "family": "violet_enamel",
+      "roughness": 0.35,
+      "status": "review",
+      "confidence": "high",
+      "view": "a50/13",
+      "why": "Shared etched circuit relief has bright flats and dark recesses in base alpha. Keep each glow variant independent.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "coat": 0.16,
+      "recess": 0.54,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused",
+        "illum.rgb": "emission"
+      }
+    },
+    "levels/a50/shaders/cov circuits purp 25per": {
+      "kind": "senv",
+      "family": "violet_enamel",
+      "roughness": 0.35,
+      "status": "review",
+      "confidence": "high",
+      "view": "a50/14",
+      "why": "Shared etched circuit relief has bright flats and dark recesses in base alpha. Keep each glow variant independent.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "coat": 0.16,
+      "recess": 0.54,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused",
+        "illum.rgb": "emission"
+      }
+    },
+    "levels/a50/shaders/covenant circuits": {
+      "kind": "senv",
+      "family": "violet_enamel",
+      "roughness": 0.35,
+      "status": "review",
+      "confidence": "high",
+      "view": "a50/16",
+      "why": "Shared etched circuit relief has bright flats and dark recesses in base alpha. Keep each glow variant independent.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "coat": 0.16,
+      "recess": 0.54,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused",
+        "illum.rgb": "emission"
+      }
+    },
+    "levels/a50/shaders/covenant circuits 0percent": {
+      "kind": "senv",
+      "family": "violet_enamel",
+      "roughness": 0.35,
+      "status": "review",
+      "confidence": "high",
+      "view": "a50/17",
+      "why": "Shared etched circuit relief has bright flats and dark recesses in base alpha. Keep each glow variant independent.",
+      "arch_faction": "covenant",
+      "arch_archetype": "trim_strip",
+      "coat": 0.16,
+      "recess": 0.54,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused",
+        "illum.rgb": "emission"
+      }
+    },
+    "levels/a50/shaders/covenant circuits 25percent": {
+      "kind": "senv",
+      "family": "violet_enamel",
+      "roughness": 0.35,
+      "status": "review",
+      "confidence": "high",
+      "view": "a50/18",
+      "why": "Shared etched circuit relief has bright flats and dark recesses in base alpha. Keep each glow variant independent.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "coat": 0.16,
+      "recess": 0.54,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused",
+        "illum.rgb": "emission"
+      }
+    },
+    "levels/a50/shaders/covenant circuits 50percent": {
+      "kind": "senv",
+      "family": "violet_enamel",
+      "roughness": 0.35,
+      "status": "review",
+      "confidence": "high",
+      "view": "a50/19",
+      "why": "Shared etched circuit relief has bright flats and dark recesses in base alpha. Keep each glow variant independent.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "coat": 0.16,
+      "recess": 0.54,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused",
+        "illum.rgb": "emission"
+      }
+    },
+    "levels/a50/shaders/covenant alpha grate": {
+      "kind": "senv",
+      "family": "violet_enamel",
+      "roughness": 0.45,
+      "status": "review",
+      "confidence": "high",
+      "view": "a50/15",
+      "why": "Bump alpha traces the vent openings while base alpha stays gray. Preserve the cutout in the enamel.",
+      "arch_faction": "covenant",
+      "arch_archetype": "grate_cutout",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "coverage"
+      }
+    },
+    "levels/a50/shaders/covenant cor floor": {
+      "kind": "senv",
+      "family": "violet_enamel",
+      "roughness": 0.34,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a50/20",
+      "why": "The smooth blue floor carries its petal pattern in normals. Keep the polish even across the tile.",
+      "arch_faction": "covenant",
+      "arch_archetype": "polished_floor",
+      "coat": 0.18,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused"
+      }
+    },
+    "levels/a50/shaders/covenant metal generic": {
+      "kind": "senv",
+      "family": "violet_enamel",
+      "roughness": 0.42,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a50/21",
+      "why": "Uniform muted blue sheet with constant gray reflection mask. Keep a restrained broad enamel lobe.",
+      "coat": 0.13,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused"
+      }
+    },
+    "levels/a50/shaders/covenant plasma streams green": {
+      "kind": "senv",
+      "family": "violet_enamel",
+      "roughness": 0.49,
+      "status": "pending",
+      "confidence": "low",
+      "view": "a50/22",
+      "why": "Shared two-color plasma strip has no illumination slot. Confirm the animated layer and tint routing.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      }
+    },
+    "levels/a50/shaders/covenant plasma streams tan": {
+      "kind": "senv",
+      "family": "violet_enamel",
+      "roughness": 0.49,
+      "status": "pending",
+      "confidence": "low",
+      "view": "a50/23",
+      "why": "Shared two-color plasma strip has no illumination slot. Confirm the animated layer and tint routing.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      }
+    },
+    "levels/a50/shaders/covenant rounded caripace": {
+      "kind": "senv",
+      "family": "violet_enamel",
+      "roughness": 0.38,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a50/24",
+      "why": "Lilac carapace has pale face masks separated by dull seams and a thin illuminated perimeter.",
+      "coat": 0.17,
+      "recess": 0.53,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused",
+        "illum.rgb": "emission"
+      }
+    },
+    "levels/b30/devices/doors/door small/shaders/door lock light": {
+      "kind": "soso",
+      "family": "light_diffuser",
+      "roughness": 0.36,
+      "status": "review",
+      "confidence": "high",
+      "view": "b30/0",
+      "why": "Cyan lock symbol appears in the green and blue channels with black red. Keep the indicator unmetalized.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "multi.r": "unused",
+        "multi.g": "emission"
+      }
+    },
+    "levels/b40/devices/b40_outerdoor/shaders/b40_doorlock": {
+      "kind": "soso",
+      "family": "light_diffuser",
+      "roughness": 0.36,
+      "status": "review",
+      "confidence": "high",
+      "view": "b40/0",
+      "why": "Cyan lock symbol appears in the green and blue channels with black red. Keep the indicator unmetalized.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "multi.r": "unused",
+        "multi.g": "emission"
+      }
+    },
+    "levels/b30/devices/light fixtures/shaders/light frame": {
+      "kind": "soso",
+      "family": "rough_steel",
+      "roughness": 0.49,
+      "status": "review",
+      "confidence": "medium",
+      "view": "b30/1",
+      "why": "The dark fixture has brushed detail, a broken red mask and bright edge lamps. Keep the frame satin.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "multi.r": "specular"
+      }
+    },
+    "levels/b30/shaders/alpha grate": {
+      "kind": "senv",
+      "family": "forerunner_alloy",
+      "roughness": 0.48,
+      "status": "review",
+      "confidence": "high",
+      "view": "b30/2",
+      "why": "Both alpha planes trace the same perforated pattern. Reserve both for coverage and leave the surviving bars satin.",
+      "arch_faction": "forerunner",
+      "arch_archetype": "grate_cutout",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage",
+        "bump.rgb": "normal",
+        "bump.a": "coverage"
+      }
+    },
+    "levels/c10/shaders/alpha grate": {
+      "kind": "senv",
+      "family": "forerunner_alloy",
+      "roughness": 0.48,
+      "status": "review",
+      "confidence": "high",
+      "view": "c40/4",
+      "why": "Both alpha planes trace the same perforated pattern. Reserve both for coverage and leave the surviving bars satin.",
+      "arch_faction": "forerunner",
+      "arch_archetype": "grate_cutout",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage",
+        "bump.rgb": "normal",
+        "bump.a": "coverage"
+      }
+    },
+    "levels/b30/shaders/b30_invisible": {
+      "kind": "senv",
+      "family": "oxide_finish",
+      "roughness": 0.56,
+      "status": "pending",
+      "confidence": "low",
+      "view": "b30/slots-1#067",
+      "why": "Invisible helper without bitmaps or BSP uses. Exclude until a shaded surface is demonstrated.",
+      "arch_faction": "none",
+      "arch_archetype": "none"
+    },
+    "levels/b40/shaders/b40_invisible": {
+      "kind": "senv",
+      "family": "oxide_finish",
+      "roughness": 0.56,
+      "status": "pending",
+      "confidence": "low",
+      "view": "b40/slots-2#098",
+      "why": "Invisible helper without bitmaps or BSP uses. Exclude until a shaded surface is demonstrated.",
+      "arch_faction": "none",
+      "arch_archetype": "none"
+    },
+    "levels/b30/shaders/beach": {
+      "kind": "senv",
+      "family": "sediment",
+      "roughness": 0.78,
+      "status": "review",
+      "confidence": "high",
+      "view": "b30/3",
+      "why": "Island-scale alpha separates beach and inland detail. Keep shoreline wetness in the terrain path.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "detail_blend"
+      }
+    },
+    "levels/b30/shaders/cliffs": {
+      "kind": "senv",
+      "family": "dry_rock",
+      "roughness": 0.8,
+      "status": "review",
+      "confidence": "high",
+      "view": "b30/4",
+      "why": "Layered brown cliff with a coarse blue normal and no authored gloss. Preserve the broad stone response.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "bump.rgb": "normal",
+        "bump.a": "unused"
+      }
+    },
+    "levels/b30/shaders/decorative wide circle": {
+      "kind": "senv",
+      "family": "forerunner_alloy",
+      "roughness": 0.31,
+      "status": "review",
+      "confidence": "high",
+      "view": "b30/5",
+      "why": "Split circular inlay is bright against its dark surround in base alpha. Broaden the incised lines.",
+      "arch_faction": "forerunner",
+      "arch_archetype": "trim_strip",
+      "recess": 0.52,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused"
+      }
+    },
+    "levels/b30/shaders/metal panels ext unearthed": {
+      "kind": "senv",
+      "family": "oxide_finish",
+      "roughness": 0.56,
+      "status": "review",
+      "confidence": "medium",
+      "view": "b30/6",
+      "why": "Stained, partially buried cladding has only scattered intact patches. Preserve the oxide layer.",
+      "arch_faction": "forerunner",
+      "arch_archetype": "matte_struct",
+      "recess": 0.67,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused"
+      }
+    },
+    "levels/b30/shaders/metal panels generic ext clean": {
+      "kind": "senv",
+      "family": "forerunner_alloy",
+      "roughness": 0.41,
+      "status": "review",
+      "confidence": "medium",
+      "view": "b30/7",
+      "why": "Clean exterior panel has soft mottling and a shallow normal. Keep a wider lobe than inset trim.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused"
+      }
+    },
+    "levels/b30/shaders/metal plate floor ext": {
+      "kind": "senv",
+      "family": "forerunner_alloy",
+      "roughness": 0.32,
+      "status": "review",
+      "confidence": "high",
+      "view": "b30/8",
+      "why": "Shared outdoor plate carries the bevel layout in base alpha. Leave a broader highlight in the recessed channels.",
+      "arch_faction": "forerunner",
+      "arch_archetype": "polished_floor",
+      "recess": 0.53,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused"
+      }
+    },
+    "levels/b40/shaders/b40_metal plate floor ext": {
+      "kind": "senv",
+      "family": "forerunner_alloy",
+      "roughness": 0.32,
+      "status": "review",
+      "confidence": "high",
+      "view": "b40/21",
+      "why": "Shared outdoor plate carries the bevel layout in base alpha. Leave a broader highlight in the recessed channels.",
+      "arch_faction": "forerunner",
+      "arch_archetype": "polished_floor",
+      "recess": 0.53,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused"
+      }
+    },
+    "levels/b30/shaders/metal strips decorative narrow": {
+      "kind": "senv",
+      "family": "forerunner_alloy",
+      "roughness": 0.32,
+      "status": "review",
+      "confidence": "medium",
+      "view": "b30/9",
+      "why": "The engraved strip carries pale bands and narrow dark outlines. Keep the incisions rough.",
+      "arch_faction": "forerunner",
+      "arch_archetype": "trim_strip",
+      "recess": 0.52,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused"
+      }
+    },
+    "levels/b30/shaders/metal strips narrow ext": {
+      "kind": "senv",
+      "family": "forerunner_alloy",
+      "roughness": 0.36,
+      "status": "review",
+      "confidence": "medium",
+      "view": "b30/10",
+      "why": "Windowed strip has a dark reflection stencil and no bump slot. Use base alpha alone for gloss variation.",
+      "arch_faction": "forerunner",
+      "arch_archetype": "trim_strip",
+      "recess": 0.54,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular"
+      }
+    },
+    "levels/b30/shaders/tech dense circuits": {
+      "kind": "senv",
+      "family": "oxide_finish",
+      "roughness": 0.49,
+      "status": "review",
+      "confidence": "medium",
+      "view": "b30/11",
+      "why": "Dark circuit relief has sparse illuminated pins and weak reflection. Retain the matte insulating surface.",
+      "arch_faction": "forerunner",
+      "arch_archetype": "matte_struct",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused",
+        "illum.rgb": "emission"
+      }
+    },
+    "levels/b30/shaders/underwater": {
+      "kind": "senv",
+      "family": "sediment",
+      "roughness": 0.68,
+      "status": "pending",
+      "confidence": "low",
+      "view": "b30/12",
+      "why": "Island-scale radial alpha and blue surround could be a distant composite. Verify underwater routing first.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "detail_blend"
+      }
+    },
+    "levels/b40/scenery/b40_ctorch/shaders/ctorch": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.43,
+      "status": "review",
+      "confidence": "medium",
+      "view": "b40/1",
+      "why": "Purple torch body uses Banshee detail. Keep the housing coated independently of any flame.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "coat": 0.12,
+      "channels": {
+        "base.rgb": "albedo"
+      }
+    },
+    "levels/b40/scenery/b40_metal_wide/shaders/b40_metaldamaged": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.59,
+      "status": "pending",
+      "confidence": "low",
+      "view": "b40/2",
+      "why": "Pitted gray panel over scratch detail. Resolve the partial base alpha and damaged-edge draw before assigning coverage.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo"
+      }
+    },
+    "levels/b40/scenery/b40_snowbush/shaders/b40_snowbush": {
+      "kind": "soso",
+      "family": "leaf_cutout",
+      "roughness": 0.69,
+      "status": "review",
+      "confidence": "high",
+      "view": "b40/3",
+      "why": "Both shrubs share a pale leaf card and binary twig silhouette. Preserve coverage and reserve transmission for foliage.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage"
+      }
+    },
+    "levels/c40/scenery/c40_snowbush_dark/shaders/c40_snowbush_dark": {
+      "kind": "soso",
+      "family": "leaf_cutout",
+      "roughness": 0.69,
+      "status": "review",
+      "confidence": "high",
+      "view": "c40/5",
+      "why": "Both shrubs share a pale leaf card and binary twig silhouette. Preserve coverage and reserve transmission for foliage.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage"
+      }
+    },
+    "levels/b40/shaders/b40_bridgeramp": {
+      "kind": "senv",
+      "family": "forerunner_alloy",
+      "roughness": 0.36,
+      "status": "review",
+      "confidence": "medium",
+      "view": "b40/4",
+      "why": "Crosswise ramp bars have a dark step mask and isolated light slots. Keep walking faces smoother than joints.",
+      "arch_faction": "forerunner",
+      "arch_archetype": "polished_floor",
+      "recess": 0.51,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused",
+        "illum.rgb": "emission"
+      }
+    },
+    "levels/b40/shaders/b40_bridgeramp_mid": {
+      "kind": "senv",
+      "family": "forerunner_alloy",
+      "roughness": 0.36,
+      "status": "review",
+      "confidence": "medium",
+      "view": "b40/5",
+      "why": "Center plate combines a dark border stencil in bump alpha with the flat panel mask. No alpha-test flag.",
+      "arch_faction": "forerunner",
+      "arch_archetype": "polished_floor",
+      "recess": 0.51,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "specular"
+      }
+    },
+    "levels/b40/shaders/b40_cliff_cmap": {
+      "kind": "senv",
+      "family": "packed_snow",
+      "roughness": 0.73,
+      "status": "review",
+      "confidence": "high",
+      "view": "b40/6",
+      "why": "Snow and exposed rock share a large detail blend mask. Keep the granular snow normal dry.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "detail_blend",
+        "bump.rgb": "normal",
+        "bump.a": "unused"
+      }
+    },
+    "levels/b40/shaders/b40_cliff_cmapb": {
+      "kind": "senv",
+      "family": "packed_snow",
+      "roughness": 0.73,
+      "status": "review",
+      "confidence": "high",
+      "view": "b40/7",
+      "why": "Snow and exposed rock share a large detail blend mask. Keep the granular snow normal dry.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "detail_blend",
+        "bump.rgb": "normal",
+        "bump.a": "unused"
+      }
+    },
+    "levels/b40/shaders/b40_cliff_ice": {
+      "kind": "senv",
+      "family": "glacial_ice",
+      "roughness": 0.32,
+      "status": "review",
+      "confidence": "medium",
+      "view": "b40/8",
+      "why": "Same cliff colors as the snowy variant with much smoother ice normals. Preserve the separate exposed-rock mask.",
+      "coat": 0.1,
+      "recess": 0.52,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused"
+      }
+    },
+    "levels/b40/shaders/b40_cliff_iceb": {
+      "kind": "senv",
+      "family": "glacial_ice",
+      "roughness": 0.32,
+      "status": "review",
+      "confidence": "medium",
+      "view": "b40/9",
+      "why": "Same cliff colors as the snowy variant with much smoother ice normals. Preserve the separate exposed-rock mask.",
+      "coat": 0.1,
+      "recess": 0.52,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused"
+      }
+    },
+    "levels/b40/shaders/b40_cliff_icefall": {
+      "kind": "senv",
+      "family": "glacial_ice",
+      "roughness": 0.26,
+      "status": "review",
+      "confidence": "medium",
+      "view": "b40/10",
+      "why": "Vertical flow ridges and a pale central mask suggest glazed ice over rough margins.",
+      "coat": 0.14,
+      "recess": 0.48,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused"
+      }
+    },
+    "levels/b40/shaders/b40_cliff_ladder": {
+      "kind": "senv",
+      "family": "oxide_finish",
+      "roughness": 0.55,
+      "status": "pending",
+      "confidence": "low",
+      "view": "b40/11",
+      "why": "Flat rung graphic lacks relief or reflection. Check if the ladder is a gameplay helper or visible trim.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      }
+    },
+    "levels/b40/shaders/b40_cliff_snow": {
+      "kind": "senv",
+      "family": "packed_snow",
+      "roughness": 0.76,
+      "status": "review",
+      "confidence": "medium",
+      "view": "b40/12",
+      "why": "Granular pale surface with a mottled alpha and detail slot. Keep the blend independent of specular.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "detail_blend",
+        "bump.rgb": "normal",
+        "bump.a": "unused"
+      }
+    },
+    "levels/b40/shaders/b40_cliff_wall": {
+      "kind": "senv",
+      "family": "dry_rock",
+      "roughness": 0.82,
+      "status": "review",
+      "confidence": "medium",
+      "view": "b40/13",
+      "why": "Steep streaked face with two detail scales and no cube. Favor diffuse stone.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "bump.rgb": "normal",
+        "bump.a": "unused"
+      }
+    },
+    "levels/b40/shaders/b40_cliffmetal": {
+      "kind": "senv",
+      "family": "oxide_finish",
+      "roughness": 0.53,
+      "status": "review",
+      "confidence": "medium",
+      "view": "b40/14",
+      "why": "Buried brown panel is dominated by staining. Retain the embedded circuit glow under a weak reflection.",
+      "arch_faction": "forerunner",
+      "arch_archetype": "matte_struct",
+      "recess": 0.68,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused",
+        "illum.rgb": "emission"
+      }
+    },
+    "levels/b40/shaders/b40_flashlight": {
+      "kind": "senv",
+      "family": "light_diffuser",
+      "roughness": 0.35,
+      "status": "review",
+      "confidence": "medium",
+      "view": "b40/15",
+      "why": "Strip atlas combines bright slits and a dark frame. Keep each illumination pattern and existing lamp strength.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "illum.rgb": "emission"
+      }
+    },
+    "levels/b40/shaders/b40_light_blueb": {
+      "kind": "senv",
+      "family": "light_diffuser",
+      "roughness": 0.35,
+      "status": "review",
+      "confidence": "medium",
+      "view": "b40/20",
+      "why": "Strip atlas combines bright slits and a dark frame. Keep each illumination pattern and existing lamp strength.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "illum.rgb": "emission"
+      }
+    },
+    "levels/b40/shaders/b40_pitlights": {
+      "kind": "senv",
+      "family": "light_diffuser",
+      "roughness": 0.35,
+      "status": "review",
+      "confidence": "medium",
+      "view": "b40/22",
+      "why": "Strip atlas combines bright slits and a dark frame. Keep each illumination pattern and existing lamp strength.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "illum.rgb": "emission"
+      }
+    },
+    "levels/b40/shaders/b40_foglamp_50a": {
+      "kind": "senv",
+      "family": "light_diffuser",
+      "roughness": 0.38,
+      "status": "pending",
+      "confidence": "low",
+      "view": "b40/16",
+      "why": "A yellow gradient with no glow texture may be a volume proxy. Verify the source draw.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      }
+    },
+    "levels/b40/shaders/b40_foglampsource": {
+      "kind": "senv",
+      "family": "light_diffuser",
+      "roughness": 0.38,
+      "status": "pending",
+      "confidence": "low",
+      "view": "b40/18",
+      "why": "A yellow gradient with no glow texture may be a volume proxy. Verify the source draw.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      }
+    },
+    "levels/b40/shaders/b40_foglamp_inv": {
+      "kind": "senv",
+      "family": "light_diffuser",
+      "roughness": 0.38,
+      "status": "pending",
+      "confidence": "low",
+      "view": "b40/17",
+      "why": "Black tile on the inverse fog pass may be a visibility helper. Check draw state.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      }
+    },
+    "levels/b40/shaders/b40_generator broken": {
+      "kind": "senv",
+      "family": "forerunner_alloy",
+      "roughness": 0.39,
+      "status": "review",
+      "confidence": "medium",
+      "view": "b40/19",
+      "why": "Generator cladding has a separate illuminated ladder and dark seams. Keep the intact and broken housings consistent.",
+      "arch_faction": "forerunner",
+      "arch_archetype": "metal_panel",
+      "recess": 0.55,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused",
+        "illum.rgb": "emission"
+      }
+    },
+    "levels/b40/shaders/b40_metal panels generator": {
+      "kind": "senv",
+      "family": "forerunner_alloy",
+      "roughness": 0.39,
+      "status": "review",
+      "confidence": "medium",
+      "view": "b40/0",
+      "why": "Generator cladding has a separate illuminated ladder and dark seams. Keep the intact and broken housings consistent.",
+      "arch_faction": "forerunner",
+      "arch_archetype": "metal_panel",
+      "recess": 0.55,
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused",
+        "illum.rgb": "emission"
+      }
+    },
+    "levels/b40/shaders/b40_smalllightsource": {
+      "kind": "senv",
+      "family": "light_diffuser",
+      "roughness": 0.38,
+      "status": "pending",
+      "confidence": "low",
+      "view": "b40/23",
+      "why": "Blue volume falloff in alpha and no BSP use. Confirm this is a visible solid before tuning.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      }
+    },
+    "levels/d40/shaders/large lt steel": {
+      "kind": "senv",
+      "family": "oxide_finish",
+      "roughness": 0.53,
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/35",
+      "why": "Pale, mottled steel has a muted reflection stencil and a faint beveled cross. Keep the oxidized outer layer.",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "specular",
+        "bump.rgb": "normal",
+        "bump.a": "unused"
+      }
+    }
   },
   "manual": {}
 }

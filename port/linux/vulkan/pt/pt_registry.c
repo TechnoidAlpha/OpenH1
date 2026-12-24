@@ -737,6 +737,7 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 	int live_mode2 = pt_on && wavefront && sources_only;
 
 	pt_prep_skipped = 0;
+	(void)restir_gi_or_spec;
 	pt_prep_mode_valid = 1;
 	pt_prep_pt_on = pt_on;
 	pt_prep_wavefront = wavefront;

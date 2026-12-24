@@ -38,3 +38,6 @@ dist/
 /.cloudflare/
 # the scorecard's 30 Hz baseline, which CI keeps in its cache (tools/scorecard/ci.py)
 /.scorecard-baseline/
+
+# Local agent-to-agent handoff inbox (Engine <-> Astra; never commit)
+/inbox/

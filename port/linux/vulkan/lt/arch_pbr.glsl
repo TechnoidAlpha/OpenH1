@@ -268,6 +268,7 @@ void arch_pbr_eval(
     float retail_base_roughness,
     float curated_rough,
     float curated_refl,
+    bool is_conductor,
     vec4 spec_tint,
     uint finish_flags,
     out vec3 out_diffuse,
@@ -816,11 +817,12 @@ void arch_pbr_eval(
         }
     }
 
-    if (curated_refl >= 0.20)
+    if (curated_refl >= 0.0 && is_conductor)
     {
-        // Honor curated materials.toml reflectance faithfully (both upward and downward — never clamp
-        // upward with max(a_mx, cur_m) which overrides 0.34 weathered metal to 0.64 chrome in sunlight!).
-        float cur_m = clamp(curated_refl, 0.20, 0.96);
+        // Honor curated materials.toml / Schema v2 conductor reflectance faithfully (both upward and
+        // downward — never clamp upward with max(a_mx, cur_m) which overrides 0.34 weathered metal
+        // to 0.64 chrome in sunlight!).
+        float cur_m = clamp(curated_refl, 0.04, 0.96);
         float a_mx = max(alloy_f0.r, max(alloy_f0.g, alloy_f0.b));
         vec3 a_hue = (a_mx > 1.0e-3) ? (alloy_f0 / a_mx) : vec3(1.0);
         alloy_f0 = mix(alloy_f0, a_hue * cur_m, 0.85);
@@ -828,7 +830,9 @@ void arch_pbr_eval(
     }
     else if (curated_refl >= 0.0)
     {
-        diel_f0 = vec3(clamp(curated_refl, 0.02, 0.16));
+        // Explicit dielectric survives f0 >= 0.20 without being coerced into conductor metal.
+        diel_f0 = vec3(clamp(curated_refl, 0.01, 0.96));
+        metal_w = 0.0;
     }
 
     if (spec_tint.a > 0.0)

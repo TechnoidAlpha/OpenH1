@@ -112,6 +112,22 @@ decorations each lit as a lamp */
 #define MATERIALS_MOST XGPU_WORLD_RT_MATERIALS
 _Static_assert(MATERIALS_MOST == PBR_MATERIALS_MAX, "MATERIALS_MOST must match PBR_MATERIALS_MAX");
 
+/* Schema v2 PT finishes flags (mirrored in tools/pt_finishes.py) */
+#define PT_FINISH_F_CONDUCTOR        (1u << 0u)
+#define PT_FINISH_F_HAS_CONDUCTOR    (1u << 1u)
+#define PT_FINISH_F_ARCH_SET         (1u << 2u)
+#define PT_FINISH_F_ARCH_BYPASS      (1u << 3u)
+#define PT_FINISH_F_HAS_COAT         (1u << 4u)
+#define PT_FINISH_F_HAS_GLOW         (1u << 5u)
+#define PT_FINISH_F_KIND_SOSO        (1u << 6u)
+
+#define PT_FINISH_CH_BUMP_RGB_SPEC      (1u << 0u)
+#define PT_FINISH_CH_BUMP_RGB_NORMAL    (1u << 1u)
+#define PT_FINISH_CH_IGNORE_BUMP_A_SPEC (1u << 2u)
+#define PT_FINISH_CH_IGNORE_BASE_A_SPEC (1u << 3u)
+#define PT_FINISH_CH_IGNORE_MULTI_R_SPEC (1u << 4u)
+#define PT_FINISH_CH_BUMP_A_SPEC        (1u << 5u)
+
 #define MATERIALS_CONDUCTOR_THRESHOLD 0.2f
 #define PT_MAT_FORMAT_PALETTIZED      0x0bu
 
@@ -140,6 +156,10 @@ struct materials_curated
 	uint32_t set;
 	float values[MATERIALS_FIELDS];
 	uint32_t spec_tint_rgba8;
+	uint8_t finish_flags;
+	uint8_t finish_arch_prof;
+	uint8_t finish_ch_flags;
+	float finish_coat;
 };
 
 static struct
@@ -1158,7 +1178,7 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 	float radiosity_power = 0.0f;
 	const struct rt_handoff_material_record *handoff_mat = NULL;
 	uint32_t spec_tint = 0u, cube_tint = 0u;
-	uint32_t plasma_on = 0u, plasma_off = 0u;
+	uint32_t plasma_on = 0u, plasma_off = 0u, channel_flags = 0u;
 
 	if (mid >= PBR_MATERIALS_MAX || materials.pbr_synthetic[mid])
 		return;
@@ -1187,8 +1207,22 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 	{
 		flags |= PBR_MAT_HAS_CURATED_REFL;
 		curated_refl = materials_clampf(cur->values[4], 0.0f, 1.0f);
-		if (curated_refl >= MATERIALS_CONDUCTOR_THRESHOLD)
+		if ((cur->finish_flags & PT_FINISH_F_HAS_CONDUCTOR) != 0u)
+		{
+			if ((cur->finish_flags & PT_FINISH_F_CONDUCTOR) != 0u)
+				flags |= PBR_MAT_IS_CONDUCTOR;
+			else
+				flags &= ~PBR_MAT_IS_CONDUCTOR;
+		}
+		else if (curated_refl >= MATERIALS_CONDUCTOR_THRESHOLD)
 			flags |= PBR_MAT_IS_CONDUCTOR;
+	}
+	if ((cur->finish_flags & PT_FINISH_F_HAS_CONDUCTOR) != 0u && (set & (1u << 4u)) == 0u)
+	{
+		if ((cur->finish_flags & PT_FINISH_F_CONDUCTOR) != 0u)
+			flags |= PBR_MAT_IS_CONDUCTOR;
+		else
+			flags &= ~PBR_MAT_IS_CONDUCTOR;
 	}
 	if ((set & (1u << 3u)) != 0u)
 		emission_scale = cur->values[3] >= 0.0f ? cur->values[3] : 1.0f;
@@ -1345,7 +1379,11 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 		if ((hf & RT_HANDOFF_MAT_IS_CONDUCTOR) != 0u)
 			flags |= PBR_MAT_IS_CONDUCTOR;
 		if ((hf & RT_HANDOFF_MAT_HAS_COAT) != 0u && (hf & RT_HANDOFF_MAT_FOLIAGE) == 0u)
+		{
 			body = materials_clampf(handoff_mat->coat, 0.0f, 1.0f);
+			if (body > 0.001f)
+				channel_flags |= PBR_CHAN_HAS_COAT;
+		}
 		if ((hf & RT_HANDOFF_MAT_HAS_EMISSION) != 0u)
 		{
 			emit_rad[0] = fmaxf(handoff_mat->emission_rgb[0], 0.0f);
@@ -1420,6 +1458,10 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 			flags |= PBR_MAT_IS_DYNAMIC_MIRROR;
 		if ((eval_bits & XGPU_WORLD_RT_EVAL_BIT_BUMP_IS_SPECULAR_MASK) != 0u)
 			flags |= PBR_MAT_BUMP_IS_SPEC_MASK;
+		if ((cur->finish_ch_flags & PT_FINISH_CH_BUMP_RGB_SPEC) != 0u)
+			flags |= PBR_MAT_BUMP_IS_SPEC_MASK;
+		else if ((cur->finish_ch_flags & PT_FINISH_CH_BUMP_RGB_NORMAL) != 0u)
+			flags &= ~PBR_MAT_BUMP_IS_SPEC_MASK;
 
 		albedo_slot = has_mat ? pbr_strip_default(ev->base_map, def_2d, 0u) :
 			(has_eval ? pbr_strip_default(ev->eval_slots[XGPU_WORLD_RT_EVAL_MAP_BASE], def_2d, 0u) : 0u);
@@ -1733,13 +1775,27 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 	{
 		flags |= PBR_MAT_FOLIAGE;
 		body = foliage_trans;
+		channel_flags &= ~PBR_CHAN_HAS_COAT;
 	}
 	else
 	{
 		flags &= ~PBR_MAT_FOLIAGE;
 		if (is_woody)
+		{
 			body = 0.0f;
+			channel_flags &= ~PBR_CHAN_HAS_COAT;
+		}
 	}
+
+	/* Channel semantics derived from Schema v2 PT finishes */
+	if ((cur->finish_ch_flags & PT_FINISH_CH_IGNORE_BASE_A_SPEC) != 0u)
+		channel_flags |= PBR_CHAN_IGNORE_BASE_A_SPEC;
+	if ((cur->finish_ch_flags & PT_FINISH_CH_IGNORE_BUMP_A_SPEC) != 0u)
+		channel_flags |= PBR_CHAN_IGNORE_BUMP_A_SPEC;
+	else if ((cur->finish_ch_flags & PT_FINISH_CH_BUMP_A_SPEC) != 0u)
+		channel_flags &= ~PBR_CHAN_IGNORE_BUMP_A_SPEC;
+	if ((cur->finish_ch_flags & PT_FINISH_CH_IGNORE_MULTI_R_SPEC) != 0u)
+		channel_flags |= PBR_CHAN_IGNORE_MULTI_R_SPEC;
 
 	/* Phase B handoff overrides that take precedence over domain defaults */
 	if (handoff_mat)
@@ -1776,26 +1832,58 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 	else
 		surf = PBR_SURF_OPAQUE;
 
+	/* Schema v2 clearcoat (strictly rejected on foliage/transmissive surfaces to avoid w[31] conflict) */
+	if ((cur->finish_flags & PT_FINISH_F_HAS_COAT) != 0u && cur->finish_coat > 0.001f && !handoff_mat)
+	{
+		if (surf == PBR_SURF_OPAQUE || surf == PBR_SURF_ALPHA_TEST)
+		{
+			body = materials_clampf(cur->finish_coat, 0.0f, 1.0f);
+			channel_flags |= PBR_CHAN_HAS_COAT;
+		}
+		else if (materials.logging)
+		{
+			host_logf(HOST_LOG_WARN,
+				"vulkan: lt2 materials: ignoring coat on non-opaque/transmissive shader '%s' (surf=%u)",
+				folded_name[0] ? folded_name : "<unnamed>", surf);
+		}
+	}
+	if (surf != PBR_SURF_OPAQUE && surf != PBR_SURF_ALPHA_TEST)
+		channel_flags &= ~PBR_CHAN_HAS_COAT;
+
 	/* Deterministic Halo Architecture classification (BSP PBR_DOMAIN_SENV plus structural
 	 * architectural doors/platforms/bridges/housings on PBR_DOMAIN_SENV_ON_MODEL and PBR_DOMAIN_SOSO;
 	 * never overrides TERRAIN, CLIFF, WATER, MIRROR, GLASS, EMISSIVE_LAMP, FOLIAGE_THIN, or any
 	 * classified actor/vehicle/weapon/pickup/scenery study). */
 	if ((domain == PBR_DOMAIN_SENV || domain == PBR_DOMAIN_SENV_ON_MODEL || domain == PBR_DOMAIN_SOSO) &&
 		astra_fam == XGPU_SCENERY_FAMILY_NONE &&
+		!handoff_mat &&
 		(surf == PBR_SURF_OPAQUE || surf == PBR_SURF_ALPHA_TEST) &&
 		materials.names[mid] && materials.names[mid][0])
 	{
-		uint32_t arch_prof = 0u;
-		uint32_t arch_eval_bits = eval_bits;
-
-		if ((flags & PBR_MAT_ALPHA_TESTED) != 0u)
-			arch_eval_bits |= XGPU_WORLD_RT_EVAL_BIT_ALPHA_TESTED;
-		if (xgpu_vulkan_scenery_classify_arch_shader(materials.names[mid], arch_eval_bits,
-			spec_bright, normal_slot != 0u, &arch_prof))
+		if ((cur->finish_flags & PT_FINISH_F_ARCH_BYPASS) != 0u)
+		{
+			/* Explicit none/none bypasses heuristic architecture classification */
+		}
+		else if ((cur->finish_flags & PT_FINISH_F_ARCH_SET) != 0u)
 		{
 			astra_fam = XGPU_SCENERY_FAMILY_ARCH & PBR_HDR_ASTRA_FAM_MASK;
-			astra_prof = arch_prof & PBR_HDR_ASTRA_PROF_MASK;
+			astra_prof = (uint32_t)cur->finish_arch_prof & PBR_HDR_ASTRA_PROF_MASK;
 			flags &= ~(PBR_MAT_ALLOW_MICRO_ROCK | PBR_MAT_HAS_RELIEF);
+		}
+		else
+		{
+			uint32_t arch_prof = 0u;
+			uint32_t arch_eval_bits = eval_bits;
+
+			if ((flags & PBR_MAT_ALPHA_TESTED) != 0u)
+				arch_eval_bits |= XGPU_WORLD_RT_EVAL_BIT_ALPHA_TESTED;
+			if (xgpu_vulkan_scenery_classify_arch_shader(materials.names[mid], arch_eval_bits,
+				spec_bright, normal_slot != 0u, &arch_prof))
+			{
+				astra_fam = XGPU_SCENERY_FAMILY_ARCH & PBR_HDR_ASTRA_FAM_MASK;
+				astra_prof = arch_prof & PBR_HDR_ASTRA_PROF_MASK;
+				flags &= ~(PBR_MAT_ALLOW_MICRO_ROCK | PBR_MAT_HAS_RELIEF);
+			}
 		}
 	}
 
@@ -1828,7 +1916,7 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 	/* Pack Cache Line 1 (bytes 64..127) */
 	out.emit_rad_rg = pbr_pack_f16x2(emit_rad[0], emit_rad[1]);
 	out.emit_rad_b_scale = pbr_pack_f16x2(emit_rad[2], emission_scale);
-	out.plasma_on_rgba8 = plasma_on;
+	out.plasma_on_rgba8 = (plasma_on & 0x00FFFFFFu) | ((channel_flags & 0xFFu) << 24u);
 	out.plasma_off_rgba8 = plasma_off;
 	out.relief_pom_bump = pbr_pack_f16x2(materials.relief[mid][0], materials.relief[mid][1]);
 	out.relief_ao_cutoff = pbr_pack_f16x2(materials.relief[mid][2], alpha_cutoff);
@@ -1960,16 +2048,17 @@ static void materials_validate_asset_manifest_once(void)
 	}
 }
 
-/* Overlay only optical fields, preserving lamp power and relief. The
-ordinary table stays in force for every unreviewed shader. The upper
-bits are available only on materials without an explicit specular tint. */
-static void materials_finish(const char *path, struct materials_curated *cur)
+/* Overlay Schema v2 reviewed finishes, preserving existing lamp power and relief unless
+explicitly specified. The ordinary table stays in force for every unreviewed shader. The upper
+bits of set are available only on materials without an explicit specular tint. */
+static void materials_finish(const char *path, struct materials_curated *cur, float *glow_light_out)
 {
 	static const struct
 	{
 		const char *path;
 		uint16_t f0;
-		uint8_t polished, recess;
+		uint8_t polished, recess, coat, flags, arch_prof, ch_flags;
+		float glow_light;
 	} finishes[] = {
 #include "xgpu_vulkan_pt_finishes.inc"
 	};
@@ -1991,6 +2080,13 @@ static void materials_finish(const char *path, struct materials_curated *cur)
 			cur->set |= (1u << 0) | (1u << 4);
 			cur->values[0] = r;
 			cur->values[4] = f0;
+			cur->finish_flags = finishes[mid].flags;
+			cur->finish_arch_prof = finishes[mid].arch_prof;
+			cur->finish_ch_flags = finishes[mid].ch_flags;
+			cur->finish_coat = finishes[mid].coat / 255.0f;
+			if ((finishes[mid].flags & PT_FINISH_F_HAS_GLOW) != 0u && finishes[mid].glow_light >= 0.0f &&
+				glow_light_out)
+				*glow_light_out = finishes[mid].glow_light;
 			if (materials.finish_mode == 2 && finishes[mid].polished != finishes[mid].recess &&
 				!(cur->set & MATERIALS_SPECULAR_TINT))
 				cur->set = (cur->set & ~(0x80000000u | (255u << 10u))) |
@@ -2062,7 +2158,7 @@ static int materials_match(uint32_t material)
 		materials.relief[material][2] = materials.entries[best].relief_ao;
 	}
 	if (materials.finish_mode && xgpu_vulkan_pt_on())
-		materials_finish(folded, cur);
+		materials_finish(folded, cur, &materials.glow_light[material]);
 	materials_bake_canonical_pbr_one(material);
 	free(folded);
 	return cur->set != 0u || materials.glow_light[material] != materials.glow_light_default ||

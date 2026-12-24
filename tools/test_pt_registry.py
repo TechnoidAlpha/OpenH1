@@ -524,8 +524,9 @@ def test_pt_registry_c89_compile_and_runtime(tmp_path):
             assert(has_key("lt2_pt_reblur_atrous.comp@1"));
             assert(has_key("lt2_pt_wf_shade_bsp.comp@0"));
             assert(has_key("lt2_pt_wf_shade_model.comp@1"));
-            assert(has_key("lt2_pt_wf_resolve_rr.comp@0"));
+            assert(!has_key("lt2_pt_wf_resolve_rr.comp@0"));
             assert(has_key("lt2_pt_wf_compose_rr.comp"));
+            assert(has_key("lt2_pt_wf_compose_rr.comp@40"));
             assert(has_key("lt2_reflect_glass.comp@5"));
             assert(has_key("lt2_reflect_water.comp@7"));
             assert(has_key("lt2_reflect_water_trace.comp@7"));

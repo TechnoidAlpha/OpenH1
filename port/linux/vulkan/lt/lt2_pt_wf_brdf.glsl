@@ -192,6 +192,19 @@ float pt_smith(float cosine, float alpha2)
     return sqrt(alpha2 + (1.0 - alpha2) * cosine * cosine);
 }
 
+// Kulla-Conty / Turquin multiscatter GGX energy compensation (matches bounce_raygen,
+// ser_bounce, and secondary_shade exactly): M_ms = 1 + F0 * (1 / E_ss(NoV, roughness) - 1)
+vec3 pt_kulla_conty_factor(vec3 f0, float roughness, float nv)
+{
+    if (roughness <= 0.02)
+        return vec3(1.0);
+    vec4 rk = roughness * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+    float ak = min(rk.x * rk.x, exp2(-9.28 * nv)) * rk.x + rk.y;
+    vec2 abk = vec2(-1.04, 1.04) * ak + rk.zw;
+    float e_ss = clamp(abk.x + abk.y, 0.22, 1.0);
+    return min(vec3(1.0) + f0 * (1.0 / e_ss - 1.0), vec3(2.2));
+}
+
 vec3 pt_specular(PtVertex v, vec3 l)
 {
     float nv = max(dot(v.n, v.v), 0.0), nl = max(dot(v.n, l), 0.0);
@@ -206,7 +219,9 @@ vec3 pt_specular(PtVertex v, vec3 l)
     float nh = max(dot(v.n, h), 0.0), alpha = max(v.roughness * v.roughness, 0.001);
     float alpha2 = alpha * alpha, den = (1.0 - nh * nh) + nh * nh * alpha2;
     float vis = 0.5 / max(nl * pt_smith(nv_eff, alpha2) + nv_eff * pt_smith(nl, alpha2), 1.0e-8);
-    vec3 spec = pt_fresnel(v, dot(v.v, h)) * (alpha2 * vis / max(den * den, 1.0e-14));
+    bool pure_mirror = all(equal(min(v.f0, v.f90), vec3(1.0)));
+    vec3 f_ms = pure_mirror ? vec3(1.0) : pt_kulla_conty_factor(v.f0, v.roughness, nv);
+    vec3 spec = (pt_fresnel(v, dot(v.v, h)) * f_ms) * (alpha2 * vis / max(den * den, 1.0e-14));
     if (any(isnan(spec)) || any(isinf(spec)))
         return vec3(0.0);
     return max(spec, vec3(0.0));

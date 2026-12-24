@@ -86,6 +86,12 @@ all consume one clean PBR struct with zero Xbox stand-in or combiner guesswork.
 #define PBR_MAT_PT_TAG_POWER        (1u << 30u)
 #define PBR_MAT_HAS_TEX_ANIM        (1u << 31u)
 
+/* channel_flags packed in w[27] bits 24..31 (unused alpha byte of plasma_on_rgba8) */
+#define PBR_CHAN_IGNORE_BASE_A_SPEC  (1u << 0u)
+#define PBR_CHAN_IGNORE_BUMP_A_SPEC  (1u << 1u)
+#define PBR_CHAN_IGNORE_MULTI_R_SPEC (1u << 2u)
+#define PBR_CHAN_HAS_COAT            (1u << 3u)
+
 #ifndef __GLSL__
 #include <stdint.h>
 

@@ -190,6 +190,7 @@ struct DiBrdfCtx {
     float area_spec_scale;
     float diff_floor;
     vec3 f90_eff;
+    vec3 f_ms;
 };
 
 DiBrdfCtx di_brdf_ctx_init(PtVertex v)
@@ -205,6 +206,7 @@ DiBrdfCtx di_brdf_ctx_init(PtVertex v)
     ctx.area_spec_scale = 0.0;
     ctx.diff_floor = 1.0;
     ctx.f90_eff = vec3(0.0);
+    ctx.f_ms = vec3(1.0);
     if (!ctx.is_matte)
     {
         ctx.pure_mirror = all(equal(min(v.f0, v.f90), vec3(1.0)));
@@ -224,6 +226,7 @@ DiBrdfCtx di_brdf_ctx_init(PtVertex v)
         {
             ctx.nv_eff = max(nv, 0.05);
             ctx.sv = pt_smith(ctx.nv_eff, ctx.alpha2);
+            ctx.f_ms = ctx.pure_mirror ? vec3(1.0) : pt_kulla_conty_factor(v.f0, v.roughness, nv);
             ctx.allow_still_spec = true;
             ctx.allow_area_spec = ctx.area_spec_scale > 0.0;
         }
@@ -270,7 +273,7 @@ void di_brdf_eval_static(PtVertex v, DiBrdfCtx ctx, vec3 l_dir, float nl, float 
             float den = (1.0 - nh * nh) + nh * nh * ctx.alpha2;
             float vis = 0.5 / max(nl * ctx.sv + ctx.nv_eff * pt_smith(nl, ctx.alpha2), 1.0e-8);
             vec3 fs = v.f0 + (v.f90 - v.f0) * omvh5;
-            vec3 spec = fs * (ctx.alpha2 * vis / max(den * den, 1.0e-14));
+            vec3 spec = (fs * ctx.f_ms) * (ctx.alpha2 * vis / max(den * den, 1.0e-14));
             if (!any(isnan(spec)) && !any(isinf(spec)))
                 spec_brdf = max(spec, vec3(0.0)) * scale;
         }
