@@ -6,7 +6,7 @@ collecting matched captures (PNGs + optional side-by-side contact sheets) and
 exact per-frame GPU/CPU/pass/draw/pipeline-prep metrics.
 
 Subcommands:
-    run      Run a verification suite (`fast`, `astra`, `custom`) locally or over SSH.
+    run      Run a verification suite (`fast`, `astra`, `pbr`, `custom`) locally or over SSH.
     compare  Compare two runs (summary.json or run dirs) -> Markdown delta table + side-by-sides.
     parse    Parse an existing run.log (and optional frame_log) into structured JSON metrics.
 
@@ -1053,6 +1053,107 @@ def build_astra_suite(
     return cases
 
 
+def build_pbr_suite(
+    cases_filter: Optional[Sequence[str]] = None,
+) -> List[LaunchCase]:
+    """Build the `--suite pbr` preset for Schema v2 PBR automation, Marine R7 & Pelican Trial A A/B.
+
+    Covers all major Halo CE biomes & hero fixes using verified cameras from tools/pt_cameras.json:
+    - `pbr_a10`: UNSC painted bulkheads, `alpha test` cutout vents, oxide steel & scuffed cryo deck
+    - `pbr_b30`: Armored Marine side profile (R7 helmet/wear) & Pelican underside upward view (Trial A)
+    - `pbr_c40`: Control Room inlaid glass mirrors & Forerunner vertical alloy panels
+    - `pbr_c20`: Library copper alloy walls & platform
+    - `pbr_chillout`: Covenant violet enamel panels, patterned floor & polished alloy strips
+    - `pbr_prisoner`: Engraved Forerunner metal plate floor & oxide catwalk
+
+    Defaults to HALO_PT_MATERIAL_MODE=2; pass `--env HALO_PT_MATERIAL_MODE=0` for exact A/B baseline.
+    """
+    pbr_env = {"HALO_PT_MATERIAL_MODE": "2"}
+    mp_env = {"HALO_BOTS": "0", "HALO_NETWORK_TEST_START": "2", "HALO_PT_MATERIAL_MODE": "2"}
+
+    a10_shots = [
+        ShotSpec("a10_panels", 4.5, camera=(-55.0, -1.5, 0.85, 0.0, -8.0, 78.0), bsp=0,
+                 description="a10/2 UNSC painted panels, vent alpha-test cutouts & tech rack"),
+        ShotSpec("a10_cryo", 7.0, camera=(-55.0, 2.5, 0.65, 155.0, -10.0, 74.0), bsp=0,
+                 description="a10/4 cryo bay scuffed deck & painted detail strips"),
+    ]
+    b30_pre_cues = [
+        (1.2, 'debug_object_place "vehicles\\pelican\\pelican -63.0 34.0 3.2 20"'),
+        (1.3, 'debug_object_place "characters\\marine_armored\\marine_armored -59.5 34.5 1.2 195"'),
+    ]
+    b30_shots = [
+        ShotSpec("b30_marine_r7", 4.5, camera=(-59.1, 35.4, 2.35, -105.0, -5.0, 48.0), bsp=0,
+                 description="b30 armored Marine side profile (R7 35-deg helmet & plate edge wear)"),
+        ShotSpec("b30_pelican_belly", 7.0, camera=(-64.5, 32.0, 1.35, 35.0, 28.0, 62.0), bsp=0,
+                 description="b30 Pelican underside upward angle (Trial A groove darkening check)"),
+    ]
+    c40_shots = [
+        ShotSpec("c40_mirror", 4.5, camera=(362.7, -712.7, 74.6, 90.0, -8.0, 74.0), bsp=0,
+                 description="c40/1 Control Room inlaid glass mirror & Forerunner borders"),
+        ShotSpec("c40_panels", 7.0, camera=(362.7, -712.7, 74.6, 220.0, 35.0, 74.0), bsp=0,
+                 description="c40/2 Control Room vertical Forerunner alloy panels"),
+    ]
+    c20_shots = [
+        ShotSpec("c20_copper", 4.5, camera=(-85.45316, -17.47648, -3.56056, -165.67606, -10.20397, 73.0), bsp=0,
+                 description="c20/2 Library copper alloy wall & platform"),
+        ShotSpec("c20_shaft", 7.0, camera=(-5.86922, -29.30414, 37.4236, -146.30993, 81.79327, 73.0), bsp=0,
+                 description="c20/5 Library shaft & copper trim"),
+    ]
+    chillout_shots = [
+        ShotSpec("chillout_panel", 4.5, camera=(-0.6, -3.8, 0.7, 46.0, -8.0, 78.0), bsp=0,
+                 description="chillout/1 Covenant violet enamel curved panel & strips"),
+        ShotSpec("chillout_floor", 7.0, camera=(-3.6, 6.3, 0.7, 179.0, -4.0, 74.0), bsp=0,
+                 description="chillout/5 Covenant patterned floor & polished alloy strips"),
+    ]
+    prisoner_shots = [
+        ShotSpec("prisoner_floor", 4.5, camera=(7.6, -2.6, 0.32, 132.0, -6.0, 75.0), bsp=0,
+                 description="prisoner/1 engraved Forerunner metal plate floor"),
+        ShotSpec("prisoner_catwalk", 7.0, camera=(7.3, 4.8, 3.92, -90.0, -12.0, 76.0), bsp=0,
+                 description="prisoner/3 oxide catwalk & Forerunner flat pillars"),
+    ]
+
+    cases: List[LaunchCase] = [
+        LaunchCase(
+            name="pbr_a10", mode="campaign", map_name="a10", shots=a10_shots,
+            cues=build_campaign_cues(a10_shots, start_bsp=0), extra_env=dict(pbr_env),
+            warmup_seconds=2.5, description="PBR a10 UNSC panels, alpha-test vents & cryo deck",
+        ),
+        LaunchCase(
+            name="pbr_b30", mode="campaign", map_name="b30", shots=b30_shots,
+            cues=build_campaign_cues(b30_shots, start_bsp=0, keep_ai=True, pre_cues=b30_pre_cues),
+            extra_env=dict(pbr_env), warmup_seconds=2.5,
+            description="PBR b30 Marine R7 side profile & Pelican underside Trial A",
+        ),
+        LaunchCase(
+            name="pbr_c40", mode="campaign", map_name="c40", shots=c40_shots,
+            cues=build_campaign_cues(c40_shots, start_bsp=0), extra_env=dict(pbr_env),
+            warmup_seconds=2.5, description="PBR c40 Control Room mirrors & Forerunner panels",
+        ),
+        LaunchCase(
+            name="pbr_c20", mode="campaign", map_name="c20", shots=c20_shots,
+            cues=build_campaign_cues(c20_shots, start_bsp=0), extra_env=dict(pbr_env),
+            warmup_seconds=2.5, description="PBR c20 Library copper walls & platform",
+        ),
+        LaunchCase(
+            name="pbr_chillout", mode="local", map_name="chillout", shots=chillout_shots,
+            cues=build_campaign_cues(chillout_shots, start_bsp=0), extra_env=dict(mp_env),
+            warmup_seconds=2.0, description="PBR Chill Out Covenant enamel & alloy strips",
+        ),
+        LaunchCase(
+            name="pbr_prisoner", mode="local", map_name="prisoner", shots=prisoner_shots,
+            cues=build_campaign_cues(prisoner_shots, start_bsp=0), extra_env=dict(mp_env),
+            warmup_seconds=2.0, description="PBR Prisoner metal plate floor & oxide catwalk",
+        ),
+    ]
+
+    if cases_filter:
+        wanted = {c.strip().lower() for c in cases_filter if c.strip()}
+        cases = [c for c in cases if c.name.lower() in wanted]
+        if not cases:
+            raise ValueError(f"No cases matched --cases={','.join(cases_filter)} in suite 'pbr'")
+    return cases
+
+
 def build_custom_suite(args: argparse.Namespace) -> List[LaunchCase]:
     """Build a custom single-launch or JSON-configured suite."""
     if args.config:
@@ -1785,6 +1886,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         cases = build_fast_suite(demo_dir=args.demo_dir, cases_filter=cases_filter)
     elif args.suite == "astra":
         cases = build_astra_suite(include_mrp_ab=not args.no_mrp, cases_filter=cases_filter)
+    elif args.suite == "pbr":
+        cases = build_pbr_suite(cases_filter=cases_filter)
     elif args.suite == "custom":
         cases = build_custom_suite(args)
     else:
@@ -1940,7 +2043,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     # run
     p_run = sub.add_parser("run", help="Run a deterministic verification suite locally or over SSH.")
-    p_run.add_argument("--suite", choices=("fast", "astra", "custom"), default="fast",
+    p_run.add_argument("--suite", choices=("fast", "astra", "pbr", "custom"), default="fast",
                        help="Verification preset (default: fast)")
     p_run.add_argument("--out", required=True, help="Output directory for summary.json, logs, and PNGs")
     p_run.add_argument("--host", default=None, help="Optional remote SSH host (e.g. 5900x.fabric; fish-safe)")

@@ -381,6 +381,40 @@ def test_astra_suite_single_launch_coalescing_and_mrp_ab():
     assert [c.name for c in no_mrp] == ["b30_astra", "a10_crewman"]
 
 
+def test_pbr_suite_material_mode_and_dry_run(monkeypatch, tmp_path, capsys):
+    cases = pvf.build_pbr_suite()
+    assert [c.name for c in cases] == [
+        "pbr_a10", "pbr_b30", "pbr_c40", "pbr_c20", "pbr_chillout", "pbr_prisoner",
+    ]
+    for c in cases:
+        assert len(c.shots) == 2
+        assert len(c.cues) <= pvf.MAX_NETWORK_TEST_CUES
+        env = pvf.build_launch_env(c, shot_dir="/tmp/s", frame_log_path="/tmp/f")
+        assert env["HALO_PT_MATERIAL_MODE"] == "2"
+        assert env["HALO_SCREENSHOT_AT"].endswith(",quit")
+        if c.mode == "local":
+            assert env["HALO_BOTS"] == "0"
+    # Verify --env override can switch material mode to 0 for A/B comparison
+    env_override = pvf.build_launch_env(
+        cases[0], shot_dir="/tmp/s", frame_log_path="/tmp/f",
+        extra_env={"HALO_PT_MATERIAL_MODE": "0"},
+    )
+    assert env_override["HALO_PT_MATERIAL_MODE"] == "0"
+
+    def fail_if_called(*_a, **_kw):
+        raise AssertionError("pgrep should not run during --dry-run")
+
+    monkeypatch.setattr(pvf, "check_live_playtest", fail_if_called)
+    rc = pvf.main([
+        "run", "--suite", "pbr", "--cases", "pbr_b30,pbr_c20",
+        "--out", str(tmp_path / "pbr_dry"), "--dry-run",
+    ])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["suite"] == "pbr"
+    assert [p["case"] for p in payload["plan"]] == ["pbr_b30", "pbr_c20"]
+
+
 def test_cue_limit_enforced():
     too_many = [pvf.ShotSpec(f"s{i}", float(i + 3), camera=(0, 0, 1, 0, 0, 70), bsp=i % 2) for i in range(25)]
     with pytest.raises(ValueError, match="exceeding engine limit of 32"):
