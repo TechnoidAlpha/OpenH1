@@ -52,6 +52,8 @@ finishes (lt/fp_weapon_finish.glsl).
 #define XGPU_SCENERY_FAMILY_ARCH         26u
 #define XGPU_SCENERY_FAMILY_ELITE        27u
 #define XGPU_SCENERY_FAMILY_GRUNT        28u
+#define XGPU_SCENERY_FAMILY_FLOOD        29u
+#define XGPU_SCENERY_FAMILY_HUNTER       30u
 
 /* Covenant Elite R1 Track 4 UV-zone profiles (family XGPU_SCENERY_FAMILY_ELITE = 27u;
  * profile 6 is reserved and never assigned). */
@@ -72,6 +74,19 @@ finishes (lt/fp_weapon_finish.glsl).
 /* Covenant Spirit Dropship R1 Track 4 profiles (family XGPU_SCENERY_FAMILY_SPIRIT = 21u). */
 #define XGPU_SCENERY_SPIRIT_HULL         0u
 #define XGPU_SCENERY_SPIRIT_FRESNEL      1u
+
+/* Flood Combat Forms R1 Track 4 UV-zone profiles (family XGPU_SCENERY_FAMILY_FLOOD = 29u). */
+#define XGPU_SCENERY_FLOOD_ELITE         0u
+#define XGPU_SCENERY_FLOOD_ELITE_DAMAGED 1u
+#define XGPU_SCENERY_FLOOD_HUMAN         2u
+#define XGPU_SCENERY_FLOOD_HUMAN_DAMAGED 3u
+
+/* Covenant Hunter R1 Track 4 UV-zone profiles (family XGPU_SCENERY_FAMILY_HUNTER = 30u). */
+#define XGPU_SCENERY_HUNTER_GUN          0u
+#define XGPU_SCENERY_HUNTER_LIMBS        1u
+#define XGPU_SCENERY_HUNTER_SHIELD       2u
+#define XGPU_SCENERY_HUNTER_HEAD         3u
+#define XGPU_SCENERY_HUNTER_TORSO        4u
 
 /* Halo Architecture (PBR_DOMAIN_SENV) 8-bit astra_prof encoding:
  *   bits 5..7: faction   (0..3 = XGPU_ARCH_FACTION_*)

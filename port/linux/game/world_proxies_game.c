@@ -41,6 +41,9 @@ object's node matrices, read inside the frame's render_interpolation pose
 int config_boolean(char const *name);
 unsigned long config_changes(void);
 boolean render_interpolation_object_node_matrices_ro(long object_index, real_matrix4x3 const **out_matrices);
+boolean first_person_legs_wanted(long object_index);
+real_matrix4x3 const *first_person_legs_node_matrices(long object_index, real_matrix4x3 const *nodes);
+real_matrix4x3 const *first_person_legs_shadow_node_matrices(long object_index, real_matrix4x3 const *nodes);
 
 /* ---------- private code */
 
@@ -546,9 +549,37 @@ short world_proxies_source_nodes(long id, struct world_proxies_frame *frames, sh
 	count = (short)(object->object.node_matrices.size / (short)sizeof(real_matrix4x3));
 	if (!matrices || count <= 0)
 		return 0;
+	if (!render.camera.mirrored && object_first_person(id) && first_person_legs_wanted(id))
+	{
+		real_matrix4x3 const *shadow = first_person_legs_shadow_node_matrices(id, matrices);
+
+		if (shadow)
+			matrices = shadow;
+	}
 	count = MIN(count, maximum);
 	for (node_index = 0; node_index < count; node_index++)
 		frame_from_matrix(&matrices[node_index], &frames[node_index]);
+	return count;
+}
+
+short world_proxies_source_first_person_legs_nodes(long id, struct world_proxies_frame *frames, short maximum)
+{
+	struct object_datum *object = (struct object_datum *)object_try_and_get(id);
+	real_matrix4x3 const *matrices, *legs;
+	short count, node_index;
+
+	if (!object || render.camera.mirrored || !object_first_person(id) || !first_person_legs_wanted(id))
+		return 0;
+	matrices = object_get_node_matrices(id);
+	count = (short)(object->object.node_matrices.size / (short)sizeof(real_matrix4x3));
+	if (!matrices || count <= 0)
+		return 0;
+	legs = first_person_legs_node_matrices(id, matrices);
+	if (!legs)
+		return 0;
+	count = MIN(count, maximum);
+	for (node_index = 0; node_index < count; node_index++)
+		frame_from_matrix(&legs[node_index], &frames[node_index]);
 	return count;
 }
 

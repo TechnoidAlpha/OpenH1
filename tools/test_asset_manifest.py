@@ -38,6 +38,8 @@ EXPECTED_STUDIES = {
     "Covenant Elite R1",
     "Covenant Grunt R1",
     "Covenant Spirit R1",
+    "Flood Combat R1",
+    "Covenant Hunter R1",
 }
 
 EXPECTED_HUMAN_PROFILE_IDS = {0, 2, 3, 4, 5, 6, 7, 8}
@@ -135,10 +137,14 @@ int main(void)
     printf("    \\"family_elite\\": %u,\\n", XGPU_SCENERY_FAMILY_ELITE);
     printf("    \\"family_grunt\\": %u,\\n", XGPU_SCENERY_FAMILY_GRUNT);
     printf("    \\"family_spirit\\": %u,\\n", XGPU_SCENERY_FAMILY_SPIRIT);
+    printf("    \\"family_flood\\": %u,\\n", XGPU_SCENERY_FAMILY_FLOOD);
+    printf("    \\"family_hunter\\": %u,\\n", XGPU_SCENERY_FAMILY_HUNTER);
     printf("    \\"chief_bake_count\\": %u,\\n", XGPU_ASSET_CHIEF_BAKE_COUNT);
     printf("    \\"elite_bake_count\\": %u,\\n", XGPU_ASSET_ELITE_BAKE_COUNT);
     printf("    \\"grunt_bake_count\\": %u,\\n", XGPU_ASSET_GRUNT_BAKE_COUNT);
     printf("    \\"spirit_bake_count\\": %u,\\n", XGPU_ASSET_SPIRIT_BAKE_COUNT);
+    printf("    \\"flood_bake_count\\": %u,\\n", XGPU_ASSET_FLOOD_BAKE_COUNT);
+    printf("    \\"hunter_bake_count\\": %u,\\n", XGPU_ASSET_HUNTER_BAKE_COUNT);
     printf("    \\"chief_bake_size\\": %u,\\n", XGPU_SURFACE_SYNTH_CHIEF_BAKE_SIZE);
     printf("    \\"human_profile_max_id\\": %u,\\n", XGPU_ASSET_HUMAN_PROFILE_MAX_ID);
     printf("    \\"human_bake_size\\": %u,\\n", XGPU_SURFACE_SYNTH_HUMAN_BAKE_SIZE);
@@ -304,7 +310,7 @@ def test_study_manifest_invariants(manifest_data):
     c = manifest_data["constants"]
     studies = manifest_data["studies"]
 
-    assert len(studies) == 19
+    assert len(studies) == 21
     assert {s["study_name"] for s in studies} == EXPECTED_STUDIES
 
     seen_slugs = set()
@@ -390,6 +396,20 @@ def test_study_manifest_invariants(manifest_data):
     assert spirit["bake_mode"] == 1
     assert spirit["bake_slots_reserved"] == c["spirit_bake_count"] * c["slots_per_bake"] == 2
 
+    flood = by_name["Flood Combat R1"]
+    assert flood["asset_slug"] == "flood-r1"
+    assert flood["scenery_family"] == c["family_flood"] == 29
+    assert flood["shade_bucket"] == 5
+    assert flood["bake_mode"] == 1
+    assert flood["bake_slots_reserved"] == c["flood_bake_count"] * c["slots_per_bake"] == 4
+
+    hunter = by_name["Covenant Hunter R1"]
+    assert hunter["asset_slug"] == "hunter-r1"
+    assert hunter["scenery_family"] == c["family_hunter"] == 30
+    assert hunter["shade_bucket"] == 5
+    assert hunter["bake_mode"] == 1
+    assert hunter["bake_slots_reserved"] == c["hunter_bake_count"] * c["slots_per_bake"] == 10
+
 
 def test_track4_bindless_slot_budget(manifest_data):
     c = manifest_data["constants"]
@@ -410,8 +430,10 @@ def test_track4_bindless_slot_budget(manifest_data):
     elite_slots = c["elite_bake_count"] * c["slots_per_bake"]
     grunt_slots = c["grunt_bake_count"] * c["slots_per_bake"]
     spirit_slots = c["spirit_bake_count"] * c["slots_per_bake"]
-    total_slots = fp_slots + human_slots + chief_slots + elite_slots + grunt_slots + spirit_slots
-    assert total_slots == 84
+    flood_slots = c["flood_bake_count"] * c["slots_per_bake"]
+    hunter_slots = c["hunter_bake_count"] * c["slots_per_bake"]
+    total_slots = fp_slots + human_slots + chief_slots + elite_slots + grunt_slots + spirit_slots + flood_slots + hunter_slots
+    assert total_slots == 98
     assert total_slots <= c["bindless_budget"], (
         f"Track 4 bindless slot overflow: {total_slots} > {c['bindless_budget']}"
     )

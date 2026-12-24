@@ -10,7 +10,9 @@
 
 uint lt2_path_mask(uint owner)
 {
-    return LT2_PATH_MASK_PHYSICAL & ~(lt2_first_person(owner) ? LT2_PATH_MASK_PLAYER : LT2_PATH_MASK_FIRST_PERSON);
+    uint omit = lt2_first_person(owner) ? LT2_PATH_MASK_PLAYER
+        : (lt2_player_legs(owner) ? (LT2_PATH_MASK_PLAYER | LT2_PATH_MASK_FIRST_PERSON) : LT2_PATH_MASK_FIRST_PERSON);
+    return LT2_PATH_MASK_PHYSICAL & ~omit;
 }
 
 // The hit table's current draw records are sorted by submitted instance. The TLAS contains only the built instances.

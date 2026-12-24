@@ -122,6 +122,8 @@ SURFACE_SYNTH_LT2_KERNELS = (
     ("lt2_surface_bake_elite_comp_spirv", "lt2_surface_bake_elite.comp", []),
     ("lt2_surface_bake_grunt_comp_spirv", "lt2_surface_bake_grunt.comp", []),
     ("lt2_surface_bake_spirit_comp_spirv", "lt2_surface_bake_spirit.comp", []),
+    ("lt2_surface_bake_flood_comp_spirv", "lt2_surface_bake_flood.comp", []),
+    ("lt2_surface_bake_hunter_comp_spirv", "lt2_surface_bake_hunter.comp", []),
 )
 LT2_KERNELS = [(f"{path.stem}_{path.suffix[1:]}_spirv", path.name, [])
                for path in sorted(FOLDER.glob("lt2_*"))

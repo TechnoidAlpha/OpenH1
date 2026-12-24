@@ -134,6 +134,12 @@
 #ifndef PT_MAT_SCENERY_FAMILY_GRUNT
 #define PT_MAT_SCENERY_FAMILY_GRUNT       28u
 #endif
+#ifndef PT_MAT_SCENERY_FAMILY_FLOOD
+#define PT_MAT_SCENERY_FAMILY_FLOOD       29u
+#endif
+#ifndef PT_MAT_SCENERY_FAMILY_HUNTER
+#define PT_MAT_SCENERY_FAMILY_HUNTER      30u
+#endif
 
 #define SCENERY_SHADE_BUCKET_TERRAIN            0u
 #define SCENERY_SHADE_BUCKET_VEHICLES_UNSC      1u
@@ -179,7 +185,9 @@ uint scenery_primary_shade_bucket(uint fam, bool has_relief_or_rm, bool is_fp)
     if (fam == PT_MAT_SCENERY_FAMILY_NONE)
         return has_relief_or_rm ? SCENERY_SHADE_BUCKET_ACTORS_FP : SCENERY_SHADE_BUCKET_FAST;
     if (fam == PT_MAT_SCENERY_FAMILY_ELITE ||
-        fam == PT_MAT_SCENERY_FAMILY_GRUNT)
+        fam == PT_MAT_SCENERY_FAMILY_GRUNT ||
+        fam == PT_MAT_SCENERY_FAMILY_FLOOD ||
+        fam == PT_MAT_SCENERY_FAMILY_HUNTER)
         return SCENERY_SHADE_BUCKET_FAST;
     if (fam == PT_MAT_SCENERY_FAMILY_ARCH)
         return SCENERY_SHADE_BUCKET_ARCH;

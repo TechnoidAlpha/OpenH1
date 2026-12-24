@@ -47,12 +47,14 @@ Onboarding a new Astra study (Chief R9, Elites, Grunts, Flood, Spirit, Bumblebee
 /* Valid ID ranges for automated validation and compile-time checks */
 #define XGPU_ASSET_RECIPE_ID_MIN           ((uint32_t)XGPU_SURFACE_SYNTH_CYBORG_ARMOR_HANDS)
 #define XGPU_ASSET_RECIPE_ID_MAX           ((uint32_t)XGPU_SURFACE_SYNTH_COVENANT_LUMINOUS)
-#define XGPU_ASSET_FAMILY_MAX              XGPU_SCENERY_FAMILY_GRUNT
+#define XGPU_ASSET_FAMILY_MAX              XGPU_SCENERY_FAMILY_HUNTER
 #define XGPU_ASSET_HUMAN_PROFILE_MAX_ID    XGPU_SCENERY_HUMAN_TEETH
 #define XGPU_ASSET_CHIEF_BAKE_COUNT        1u
 #define XGPU_ASSET_ELITE_BAKE_COUNT        5u
 #define XGPU_ASSET_GRUNT_BAKE_COUNT        3u
 #define XGPU_ASSET_SPIRIT_BAKE_COUNT       1u
+#define XGPU_ASSET_FLOOD_BAKE_COUNT        2u
+#define XGPU_ASSET_HUNTER_BAKE_COUNT       5u
 
 /* Canonical family & human profile ID snapshots for cross-header _Static_assert checks */
 #define XGPU_ASSET_MANIFEST_FAM_FRAG_GRENADE        6u
@@ -71,6 +73,8 @@ Onboarding a new Astra study (Chief R9, Elites, Grunts, Flood, Spirit, Bumblebee
 #define XGPU_ASSET_MANIFEST_FAM_CHIEF               24u
 #define XGPU_ASSET_MANIFEST_FAM_ELITE               27u
 #define XGPU_ASSET_MANIFEST_FAM_GRUNT               28u
+#define XGPU_ASSET_MANIFEST_FAM_FLOOD               29u
+#define XGPU_ASSET_MANIFEST_FAM_HUNTER              30u
 
 #define XGPU_ASSET_MANIFEST_HUMAN_PROF_MARINE_HELMET 0u
 #define XGPU_ASSET_MANIFEST_HUMAN_PROF_MARINE_ARMS   2u
@@ -552,6 +556,24 @@ static const struct xgpu_asset_study_manifest xgpu_asset_study_manifest[] = {
 		XGPU_ASSET_BAKE_BAKED_TOKSVIG,
 		XGPU_ASSET_FLAG_GEOMETRY_REFINED | XGPU_ASSET_FLAG_BAKED_TOKSVIG,
 		2u /* 1 shared 1024x1024 hull/fresnel bake x 2 slots */
+	},
+	{
+		"flood-r1",
+		"Flood Combat R1",
+		XGPU_SCENERY_FAMILY_FLOOD,
+		XGPU_ASSET_BUCKET_ACTORS_FP,
+		XGPU_ASSET_BAKE_BAKED_TOKSVIG,
+		XGPU_ASSET_FLAG_BAKED_TOKSVIG,
+		4u /* 2 paired 1024x512 intact+damaged bakes (elite/human) x 2 slots */
+	},
+	{
+		"hunter-r1",
+		"Covenant Hunter R1",
+		XGPU_SCENERY_FAMILY_HUNTER,
+		XGPU_ASSET_BUCKET_ACTORS_FP,
+		XGPU_ASSET_BAKE_BAKED_TOKSVIG,
+		XGPU_ASSET_FLAG_BAKED_TOKSVIG,
+		10u /* 5 load-time bakes (gun/limbs/shield/head/torso) x 2 slots */
 	},
 };
 

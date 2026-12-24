@@ -7,6 +7,13 @@ const uint EL_FLEX=0u, EL_PLATE=1u, EL_SKIN=2u, EL_LIGHT=3u;
 bool el_paired(uint p) { return p>=EL_HEAD && p<=EL_POINTED; }
 bool el_right(uint p) { return p==EL_CRESCENT || p==EL_POINTED; }
 bool el_box(vec2 q,vec4 b) { return all(greaterThanEqual(q,b.xy)) && all(lessThan(q,b.zw)); }
+// Inset stripes and the center LED interrupt blue inside the two chest islands.
+// Keep the surrounding plate underneath the entire footprint of their glow.
+bool el_inset(vec2 uv) {
+    vec2 q=fract(uv)*vec2(512.,256.);
+    return el_box(q,vec4(10,46,39,139)) || el_box(q,vec4(106,46,139,139)) ||
+           el_box(q,vec4(48,23,99,52));
+}
 // Chart coordinates use a normalized 256 square even on the wide torso sheet.
 uint el_zone(uint p,vec2 uv,vec3 mask)
 {
@@ -29,6 +36,8 @@ uint el_zone(uint p,vec2 uv,vec3 mask)
             return EL_LIGHT;
     }
     if (p==EL_ARMS && el_box(q,vec4(179,153,256,256))) return EL_SKIN;
+    // Chest panels are luminous paint on continuous armor, even at full G.
+    if (p==EL_TORSO && (mask.b>.64 || (el_inset(uv) && mask.g>.085))) return EL_PLATE;
     // Green takes precedence at the rim of amber / cyan cells, including B+G overlaps.
     if (mask.g>(mask.b>.64 ? .78 : .085)) return EL_LIGHT;
     if (mask.b>.64) return EL_PLATE;

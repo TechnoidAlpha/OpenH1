@@ -2270,15 +2270,17 @@ static void world_rt_casing_add_band(struct world_rt_source_mesh *mesh,
 		unsigned long *t0 = mesh->triangles[mesh->triangle_count];
 		unsigned long *t1 = mesh->triangles[mesh->triangle_count + 1];
 
+		/* Halo model triangle winding is 3D-CW (becoming CCW in Vulkan screen space
+		after vk_rows[1] Y-flip, matching PRIM_VISBUF_OPAQUE_MODEL frontFace=CCW). */
 		if (!flip)
-		{
-			t0[0] = a0; t0[1] = a1; t0[2] = b1;
-			t1[0] = a0; t1[1] = b1; t1[2] = b0;
-		}
-		else
 		{
 			t0[0] = a0; t0[1] = b1; t0[2] = a1;
 			t1[0] = a0; t1[1] = b0; t1[2] = b1;
+		}
+		else
+		{
+			t0[0] = a0; t0[1] = a1; t0[2] = b1;
+			t1[0] = a0; t1[1] = b1; t1[2] = b0;
 		}
 		mesh->triangle_materials[mesh->triangle_count++] = mat_index;
 		mesh->triangle_materials[mesh->triangle_count++] = mat_index;
@@ -2325,13 +2327,13 @@ static void world_rt_casing_add_disc(struct world_rt_source_mesh *mesh,
 		t[0] = (unsigned long)center_idx;
 		if (nz >= 0.0f)
 		{
-			t[1] = (unsigned long)(ring_base + seg);
-			t[2] = (unsigned long)(ring_base + next);
+			t[1] = (unsigned long)(ring_base + next);
+			t[2] = (unsigned long)(ring_base + seg);
 		}
 		else
 		{
-			t[1] = (unsigned long)(ring_base + next);
-			t[2] = (unsigned long)(ring_base + seg);
+			t[1] = (unsigned long)(ring_base + seg);
+			t[2] = (unsigned long)(ring_base + next);
 		}
 		mesh->triangle_materials[mesh->triangle_count++] = mat_index;
 	}
@@ -2546,9 +2548,11 @@ static void world_rt_casings_add(long *count)
 		mesh = world_rt_casing_mesh(c->kind, c->definition_index);
 		if (!mesh)
 			continue;
-		scale = c->radius;
-		if (scale < 0.65f) scale = 0.65f;
-		if (scale > 1.80f) scale = 1.80f;
+		/* Mesh dimensions are already in authentic Halo world units (1 wu = 3.048 m);
+		c->radius is Halo's 2D sprite half-size (~0.015..0.0325 wu), not a unitless scale.
+		Keep 1.0x for handheld brass/shells and 1.20x for Warthog .50 BMG belt casings
+		so they read cleanly from the 3rd-person gunner camera. */
+		scale = (c->kind == WORLD_RT_CASING_WARTHOG) ? 1.20f : 1.0f;
 
 		if (c->at_rest)
 		{
@@ -5568,7 +5572,8 @@ void world_rt_frame(unsigned long frame)
 			if (node_count < definition->node_count)
 				continue;
 #ifndef HARNESS_H
-			if (gpu_interp_on && kf_next_count < WORLD_RT_POSES && definition->node_count <= WORLD_RT_NODES)
+			if (gpu_interp_on && !(kind == WORLD_RT_PLAYER && !object->held) &&
+				kf_next_count < WORLD_RT_POSES && definition->node_count <= WORLD_RT_NODES)
 			{
 				unsigned int obj_key = (unsigned int)object->id;
 				unsigned char is_camo = (kind == WORLD_RT_CAMO) ? 1u : 0u;
@@ -5694,7 +5699,7 @@ void world_rt_frame(unsigned long frame)
 			if (!instance)
 				continue;
 #if defined(HALO_GUEST) && !defined(HARNESS_H)
-			if (use_parallel)
+			if (use_parallel && !(kind == WORLD_RT_PLAYER && !object->held))
 			{
 				struct world_rt_pose *pose = &world_rt.poses[pose_count];
 
@@ -5731,14 +5736,14 @@ void world_rt_frame(unsigned long frame)
 				!dynamic_lights_fixture_lit(object->id))
 				world_rt_glows_add(definition, object->id, owner, node_count, &count,
 #if defined(HALO_GUEST) && !defined(HARNESS_H)
-					use_parallel ? world_rt.inst_node : NULL
+					(use_parallel && !(kind == WORLD_RT_PLAYER && !object->held)) ? world_rt.inst_node : NULL
 #else
 					NULL
 #endif
 					);
 			/* (measuring: whether the first-person body's nodes move) */
 #if defined(HALO_GUEST) && !defined(HARNESS_H)
-			if (use_parallel)
+			if (use_parallel && !(kind == WORLD_RT_PLAYER && !object->held))
 			{
 				struct world_rt_node_job *job = &world_rt.node_jobs[job_count++];
 
@@ -5756,7 +5761,54 @@ void world_rt_frame(unsigned long frame)
 			else
 #endif
 			if (kind == WORLD_RT_PLAYER)
+			{
 				world_rt_player_posed(&world_rt.poses[pose_count - 1]);
+#ifndef HARNESS_H
+				/* Native Mode 2 VisBuf first-person legs: emit a companion
+				skinned instance posed with first_person_legs_node_matrices()
+				(head & arms folded into neck/shoulders) using WORLD_RT_SHADOWLESS
+				(TLAS mask 0 on host, VisBuf kind_code 1, LT2_OWNER_PLAYER_LEGS_BIT)
+				so Master Chief's legs render with full Chief R15 PBR & DLSS-RR
+				without self-occluding against the WORLD_RT_PLAYER shadow body. */
+				if (!object->held && world_rt.render_geometry && pose_count < WORLD_RT_POSES &&
+					count < WORLD_RT_INSTANCES)
+				{
+					struct world_proxies_frame legs_frames[WORLD_RT_NODES];
+					short legs_nodes = world_proxies_source_first_person_legs_nodes(
+						object->id, legs_frames, WORLD_RT_NODES);
+
+					if (legs_nodes >= definition->node_count)
+					{
+						struct world_ao_instance *legs_inst = world_rt_instance_add(
+							&count, definition->meshes[0], owner, WORLD_RT_SHADOWLESS);
+
+						if (legs_inst)
+						{
+							unsigned int legs_key = (unsigned int)object->id ^ 0x40000000u;
+							struct world_rt_pose *legs_pose = &world_rt.poses[pose_count];
+							short ni;
+
+							if (!legs_key)
+								legs_key = 0x40000001u;
+							world_rt_transform(&legs_frames[0], legs_inst->transform);
+							legs_inst->pad = legs_key;
+							memset(legs_pose, 0, 16);
+							legs_pose->mesh = definition->meshes[0];
+							legs_pose->owner = (unsigned int)owner;
+							legs_pose->node_count = (unsigned int)definition->node_count;
+							legs_pose->key = legs_key;
+							for (ni = 0; ni < definition->node_count; ni++)
+								world_rt_transform(&legs_frames[ni], legs_pose->transforms[ni]);
+							if (world_rt.pose_camo)
+								world_rt.pose_camo[pose_count] = 0u;
+							pose_count++;
+							world_rt.skinned_bytes += (unsigned long long)definition->triangles *
+								WORLD_RT_TRIANGLE_BYTES;
+						}
+					}
+				}
+#endif
+			}
 			continue;
 		}
 		/* (each node's collision mesh of the permutation the object has now:

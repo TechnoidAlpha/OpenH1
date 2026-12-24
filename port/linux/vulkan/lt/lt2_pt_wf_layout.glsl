@@ -420,7 +420,9 @@ uint wf_path_mask_fp(bool first_person)
 
 uint wf_path_mask(uint owner)
 {
-    return wf_path_mask_fp(lt2_first_person(owner));
+    uint omit = lt2_first_person(owner) ? LT2_PATH_MASK_PLAYER
+        : (lt2_player_legs(owner) ? (LT2_PATH_MASK_PLAYER | LT2_PATH_MASK_FIRST_PERSON) : LT2_PATH_MASK_FIRST_PERSON);
+    return LT2_PATH_MASK_PHYSICAL & ~omit;
 }
 
 // Monotonic 1D/2D VkDispatchIndirectCommand update for 64-wide workgroups.

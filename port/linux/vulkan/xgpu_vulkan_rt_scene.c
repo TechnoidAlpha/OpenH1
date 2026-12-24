@@ -826,7 +826,7 @@ static void rt_scene_records(const struct rt_scene *scene)
 				kind_code = 1u;
 			prev_record[SCENE_INSTANCE_PREV_MESH_KIND] = (rt.given[index].mesh & 0xFFFFu) | (kind_code << 16);
 			prev_record[SCENE_INSTANCE_PREV_OWNER] = given_kind == XGPU_WORLD_AO_INSTANCE_INACTIVE ? 0u :
-				rt.given[index].owner;
+				(rt.given[index].owner | ((mesh && mesh->skinned && given_kind == XGPU_WORLD_AO_INSTANCE_SHADOWLESS) ? (1u << 16u) : 0u));
 		}
 		if (memcmp(rt.hit_words + prev_base + built * SCENE_INSTANCE_PREV_WORDS, prev_record, sizeof(prev_record)))
 			rt_hit_write(prev_base + built * SCENE_INSTANCE_PREV_WORDS, prev_record, SCENE_INSTANCE_PREV_WORDS);
@@ -1615,6 +1615,12 @@ int rt_instance_of(const struct xgpu_world_ao_instance *given, VkAccelerationStr
 		instance->mask = XGPU_VULKAN_INSTANCE_GLASS_TRANS;
 		if (given->pad & XGPU_WORLD_AO_INSTANCE_GLASS)
 			instance->mask |= XGPU_WORLD_AO_INSTANCE_SHADOWLESS;
+	}
+	else if (mesh->skinned && given->kind == XGPU_WORLD_AO_INSTANCE_SHADOWLESS)
+	{
+		/* VisBuf-only skinned first-person legs: visible in Mode 2 VisBuf (kind_code 1),
+		 * invisible to all TLAS rays (WORLD_RT_PLAYER casts the full-body shadow). */
+		instance->mask = 0u;
 	}
 	else
 	{

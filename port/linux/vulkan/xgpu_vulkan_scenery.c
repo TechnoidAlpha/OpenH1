@@ -1074,6 +1074,48 @@ uint32_t xgpu_vulkan_scenery_classify_shader_ex(const char *name, uint32_t map_b
 			*out_profile = prof;
 		return XGPU_SCENERY_FAMILY_SPIRIT;
 	}
+	if (strncmp(folded, "characters/floodcombat", 22) == 0)
+	{
+		uint32_t prof;
+
+		if (!scenery_env_enabled("HALO_ACTOR_FLOOD_R1"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (strcmp(folded, "characters/floodcombat elite/shaders/floodcombat elite skin") == 0)
+			prof = XGPU_SCENERY_FLOOD_ELITE;
+		else if (strcmp(folded, "characters/floodcombat elite/shaders/floodelite_damaged") == 0)
+			prof = XGPU_SCENERY_FLOOD_ELITE_DAMAGED;
+		else if (strcmp(folded, "characters/floodcombat_human/shaders/floodhuman") == 0)
+			prof = XGPU_SCENERY_FLOOD_HUMAN;
+		else if (strcmp(folded, "characters/floodcombat_human/shaders/floodhuman_damaged") == 0)
+			prof = XGPU_SCENERY_FLOOD_HUMAN_DAMAGED;
+		else
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (out_profile)
+			*out_profile = prof;
+		return XGPU_SCENERY_FAMILY_FLOOD;
+	}
+	if (strncmp(folded, "characters/hunter/shaders/", 26) == 0)
+	{
+		uint32_t prof;
+
+		if (!scenery_env_enabled("HALO_ACTOR_HUNTER_R1"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (strcmp(folded, "characters/hunter/shaders/fuel_gun") == 0)
+			prof = XGPU_SCENERY_HUNTER_GUN;
+		else if (strcmp(folded, "characters/hunter/shaders/hunter arm and legs") == 0)
+			prof = XGPU_SCENERY_HUNTER_LIMBS;
+		else if (strcmp(folded, "characters/hunter/shaders/hunter arm huge") == 0)
+			prof = XGPU_SCENERY_HUNTER_SHIELD;
+		else if (strcmp(folded, "characters/hunter/shaders/hunter head") == 0)
+			prof = XGPU_SCENERY_HUNTER_HEAD;
+		else if (strcmp(folded, "characters/hunter/shaders/hunter torso") == 0)
+			prof = XGPU_SCENERY_HUNTER_TORSO;
+		else
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (out_profile)
+			*out_profile = prof;
+		return XGPU_SCENERY_FAMILY_HUNTER;
+	}
 	if (strcmp(folded, "scenery/c_storage/shaders/c_storage") == 0)
 	{
 		if (!scenery_env_enabled("HALO_SCENERY_COVENANT"))

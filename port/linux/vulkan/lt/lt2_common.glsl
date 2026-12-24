@@ -218,6 +218,7 @@ uvec4 lt2_vis_encode(uint mesh, uint triangle, vec2 uv, uint instance, uint kind
 // ---------- the pixel's surface, from the pre-pass's inputs (lt/indirect.glsl's surface_at, lt/e1.frag's pixel_ray)
 #define LT2_INPUT_PRESENT 0x400u
 #define LT2_RECEIVER_FIRST_PERSON 65535u
+#define LT2_OWNER_PLAYER_LEGS_BIT (1u << 16u)
 
 vec3 lt2_unfold(vec2 e)
 {
@@ -231,6 +232,11 @@ vec3 lt2_unfold(vec2 e)
 bool lt2_first_person(uint owner)
 {
     return (owner & 0xFFFFu) == LT2_RECEIVER_FIRST_PERSON;
+}
+
+bool lt2_player_legs(uint owner)
+{
+    return (owner & LT2_OWNER_PLAYER_LEGS_BIT) != 0u;
 }
 
 // the unit ray through a pixel's middle, its owner's projection (the first-person weapon's tangents its own,

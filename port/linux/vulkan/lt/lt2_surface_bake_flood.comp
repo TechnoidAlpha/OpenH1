@@ -1,0 +1,30 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "flood_bake.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=0,rgba16f) uniform writeonly image2D out_normal;
+layout(set=0,binding=1,rgba8) uniform writeonly image2D out_orm;
+layout(set=0,binding=2) uniform sampler2D src_base;
+layout(set=0,binding=3) uniform sampler2D src_multi;
+layout(push_constant) uniform Push { uvec4 params; } pc;
+vec4 fl_src(ivec2 at,ivec2 size){
+    return texelFetch(src_base,clamp(at,ivec2(0),size-1),0);
+}
+void main(){
+    ivec2 xy=ivec2(gl_GlobalInvocationID.xy),dim=ivec2(pc.params.xy);
+    if(any(greaterThanEqual(xy,dim))) return;
+    uint p=pc.params.z;
+    ivec2 dst=xy+ivec2((p&1u)!=0u?dim.x:0,0);
+    if(pc.params.w==0u){
+        imageStore(out_normal,dst,vec4(128./255.,128./255.,1.,0.));
+        imageStore(out_orm,dst,vec4(1.,.65,0.,0.));
+        return;
+    }
+    vec2 uv=(vec2(xy)+.5)/vec2(dim);
+    ivec2 sz=textureSize(src_base,0),at=ivec2(uv*vec2(sz));
+    vec4 n,o;
+    fl_bake(p,uv,fl_src(at,sz),vec3(0.),fl_src(at-ivec2(1,0),sz),fl_src(at+ivec2(1,0),sz),
+            fl_src(at-ivec2(0,1),sz),fl_src(at+ivec2(0,1),sz),n,o);
+    imageStore(out_normal,dst,n);
+    imageStore(out_orm,dst,o);
+}

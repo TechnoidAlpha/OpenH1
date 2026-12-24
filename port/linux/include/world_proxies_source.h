@@ -152,6 +152,10 @@ int world_proxies_source_field(long definition, struct world_proxies_source_fiel
 /* an object's nodes as drawn this frame (world space), at most maximum;
 returns how many (0: not drawn) */
 short world_proxies_source_nodes(long id, struct world_proxies_frame *frames, short maximum);
+/* the local first-person player's visible legs pose (head/arms folded into
+neck/shoulders via first_person_legs_node_matrices), for Mode 2 VisBuf PT;
+returns 0 when first-person legs are off or not applicable */
+short world_proxies_source_first_person_legs_nodes(long id, struct world_proxies_frame *frames, short maximum);
 /* read-only node count of an object (0: not live or no nodes) */
 short world_proxies_source_node_count(long id);
 /* strictly read-only direct conversion of an object's drawn node matrices to

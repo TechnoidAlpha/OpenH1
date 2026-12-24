@@ -22,6 +22,8 @@ void el_bake(uint profile,vec2 uv,vec3 base,vec3 m,vec3 l,vec3 r,vec3 u,vec3 d,
     float ao=1.,rough=.35,metal=0.,mul=1.;
     if (zone==EL_PLATE) {
         vec2 bevel=vec2(el_height(l)-el_height(r),el_height(u)-el_height(d));
+        // The blue holes and green gradients encode lamp art, not holes in the chest.
+        if (profile==EL_TORSO && el_inset(uv) && m.g>.085) bevel=vec2(0.);
         float edge=smoothstep(.045,.45,length(bevel));
         float seam=(1.-smoothstep(.02,.16,m.r))*edge;
         float wear=edge*(.55+.75*grit);

@@ -1048,7 +1048,7 @@ void di_emit_decoupled_vis_v2(PtVertex v, vec3 origin, ivec2 pixel, ivec2 di_px,
         {
             uint hbase = job_id * 4u;
             uint mbase = job_id * 2u;
-            bool fp_px = lt2_first_person(v.owner);
+            bool fp_px = lt2_first_person(v.owner) || lt2_player_legs(v.owner);
             ivec2 out_px = prim_rad ? di_px : pixel;
             vec3 job_orig = inline_sun_job ? inline_sun_orig : origin;
             uint px_meta = inline_sun_job
@@ -1334,7 +1334,7 @@ void di_emit_inline_vis(PtVertex v, vec3 origin, ivec2 pixel, ivec2 di_px, uvec2
 
     if (total_steps > 0u)
     {
-        wf_ray_mask = wf_path_mask_fp(lt2_first_person(v.owner));
+        wf_ray_mask = wf_path_mask(v.owner);
         bool regir_vis_out = (own.seed.w & (WF_FLAG_LAMP_GRID | PT_FLAG_REGIR_VIS)) ==
             (WF_FLAG_LAMP_GRID | PT_FLAG_REGIR_VIS);
         uint s_end = n_di + n_sun;

@@ -6,7 +6,7 @@
 #endif
 // Called before the generic SOSO combiner, once, for both primary and secondary.
 // Categorical mip-zero classification is separate from filtered optical parameters.
-void el_finish(uint p,vec2 uv,vec3 base,vec3 mask,vec4 orm,vec3 cc,vec3 si,float gain,
+void el_finish(uint p,vec2 uv,vec3 base,vec3 mask,float chest_g,vec4 orm,vec3 cc,vec3 si,float gain,
                out vec3 albedo,out vec3 f0,out vec3 f90,out vec3 emission,out float rough)
 {
     uint z=el_zone(p,uv,mask);
@@ -17,19 +17,23 @@ void el_finish(uint p,vec2 uv,vec3 base,vec3 mask,vec4 orm,vec3 cc,vec3 si,float
     f90=vec3(1);
     rough=orm.g;
     if (z==EL_PLATE) {
-        // Restrict both rank and coat to hard interior paint. Baked metal can be
-        // averaged at coarse mips. It must never promote a non-plate to a conductor.
         vec3 rank=clamp(cc,0.,1.);
-        float intensity=dot(base,vec3(.299,.587,.114));
-        vec3 paint=pow(clamp((.26+.69*intensity)*rank,0.,1.),vec3(2.2));
-        float metal=clamp(orm.b,.69,.96);
+        float peak=max(rank.r,max(rank.g,rank.b));
+        vec3 hue=rank/max(peak,.001);
+        float sat=1.-min(hue.r,min(hue.g,hue.b));
+        float tone=dot(base,vec3(.299,.587,.114));
+        vec3 paint=pow(hue,vec3(2.32))*pow(peak,1.65)*(.25+.47*tone);
+        float metal=clamp(orm.b,.69,.94);
         albedo=paint*(1.-metal)*orm.r;
-        f0=mix(vec3(.045),vec3(.06)+.80*paint,metal);
+        f0=mix(vec3(.035),vec3(.012)+.85*paint,metal);
         f0*=clamp(.25+1.5*orm.a,.82,1.08);
-        // Violet grazing shift, folded through the host's energy-aware single GGX lobe.
-        f90=vec3(.90,.81,1.);
-        rough=clamp(rough,.22,.53);
-        pbr_fold_coat(.64,albedo,f0,rough,f90);
+        f90=mix(vec3(.94),vec3(.41,.35,.54)+.45*hue,sat);
+        rough=clamp(rough+.084,.322,.54);
+        pbr_fold_coat(.18,albedo,f0,rough,f90);
+        if (p==EL_TORSO) {
+            float halo=smoothstep(.085,.98,chest_g);
+            emission=vec3(.072,.36,1.)*clamp(si,0.,1.)*max(gain,0.)*(.94*halo);
+        }
     } else if (z==EL_SKIN) {
         if (p==EL_SPECIAL && el_box(fract(uv)*256.,vec4(215,85,256,142))) albedo*=vec3(.24,.31,.42);
         f0=vec3(.032);
@@ -66,7 +70,9 @@ void el_eval(PbrEvalContext ctx,PbrMatHot hot,PbrMatCold cold,vec2 uv,vec2 dx,ve
     vec3 base=pbr_texel(hot.albedo_slot,uv,dx,dy,false).rgb;
     vec3 m=pbr_texel(hot.multi_slot,uv,vec2(0),vec2(0),true).rgb;
     vec4 orm=textureLod(hit_textures[nonuniformEXT(hot.orm_slot)],coord.xy,coord.z);
-    el_finish(p,uv,base,m,orm,ctx.inst_cc,ctx.inst_si,cold.emission_scale,
+    // Preserve point selection for lamps and organic zones. Filter only torso radiance.
+    float halo=p==EL_TORSO ? pbr_texel(hot.multi_slot,uv,dx,dy,false).g : 0.;
+    el_finish(p,uv,base,m,halo,orm,ctx.inst_cc,ctx.inst_si,cold.emission_scale,
               s.diffuse,s.f0,s.f90,s.emission,s.roughness);
     s.authored_rough=true;
     s.disable_toksvig=true; // prefiltered at load

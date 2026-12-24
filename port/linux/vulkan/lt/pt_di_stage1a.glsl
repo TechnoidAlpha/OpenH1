@@ -1159,7 +1159,7 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
                 if (d2_v > 0.0)
                 {
                     float inv_dv = inversesqrt(d2_v);
-                    wf_ray_mask = wf_path_mask_fp(lt2_first_person(v.owner));
+                    wf_ray_mask = wf_path_mask(v.owner);
                     uint vis3 = lt2_ray_vis_blocks_3state(origin_v, to_v * inv_dv, d2_v * inv_dv, wf_has_glass());
                     if (vis3 == LT2_RAY_VIS_OCCLUDED)
                     {

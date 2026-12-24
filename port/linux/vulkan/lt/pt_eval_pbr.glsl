@@ -859,7 +859,9 @@ float pbr_toksvig_quad(vec3 shaded)
 #endif
 
 #ifndef PBR_EVAL_BSP_ONLY
+#include "actor_flood.glsl"
 #include "actor_grunt.glsl"
+#include "actor_hunter.glsl"
 #include "actor_elite.glsl"
 #include "vehicle_spirit.glsl"
 #endif
@@ -1419,10 +1421,22 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             else
                 uv0 += off;
         }
+        if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_FLOOD &&
+            hot.astra_prof <= 3u && has_albedo && has_normal && orm_is_synth)
+        {
+            fl_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
+            return surf;
+        }
         if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_GRUNT &&
             hot.astra_prof <= 3u && has_albedo && has_multi && has_normal && orm_is_synth)
         {
             gr_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
+            return surf;
+        }
+        if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_HUNTER &&
+            hot.astra_prof <= 4u && has_albedo && has_multi && has_normal && orm_is_synth)
+        {
+            hu_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
             return surf;
         }
         if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_ELITE &&

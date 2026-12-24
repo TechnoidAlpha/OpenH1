@@ -553,7 +553,7 @@ bool t1_gen_ray(ivec2 pixel, bool fp_second_pass, out vec3 out_origin, out vec3 
     out_origin = origin;
     out_dir = ray;
     out_packed_flags = (uint(pixel.x) & 0x3FFFu) | ((uint(pixel.y) & 0x3FFFu) << 14u) |
-        (first_person ? WF_RAY_FLAG_FIRST_PERSON : 0u) |
+        ((first_person || lt2_player_legs(v.owner)) ? WF_RAY_FLAG_FIRST_PERSON : 0u) |
         (glossy ? (WF_RAY_FLAG_SPECULAR | WF_RAY_FLAG_FIRST_GLOSSY) : 0u) |
         (delta ? WF_RAY_FLAG_DELTA : 0u);
     out_seed_h = rh;

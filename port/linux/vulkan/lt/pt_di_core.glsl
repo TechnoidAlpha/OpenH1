@@ -677,7 +677,7 @@ void di_emit_bounce_rays(PtVertex v, inout vec3 origin, ivec2 pixel,
         gi_eligible = restir_gi && !pure_mirror && !v.foliage;
         spec_eligible = can_spec;
         uint pixel_bits = (uint(pixel.x) & 0x3FFFu) | ((uint(pixel.y) & 0x3FFFu) << 14u) |
-            (first_person ? WF_RAY_FLAG_FIRST_PERSON : 0u);
+            ((first_person || lt2_player_legs(v.owner)) ? WF_RAY_FLAG_FIRST_PERSON : 0u);
         bool had_glossy = false;
         bool had_diffuse = false;
         bool gi_half_mode = (own.seed.w & WF_FLAG_PLAYABLE) != 0u && pass.size.w == 0 &&
