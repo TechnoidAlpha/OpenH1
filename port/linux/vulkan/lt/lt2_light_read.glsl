@@ -601,7 +601,7 @@ void lt2_light_both(Lt2Read r, ivec2 pixel, out vec4 left, out vec4 right, out v
             if (air_size.x < r.width)
             {
                 uvec4 w = texelFetch(lt2_read_full_inputs, pixel, 0);
-                if ((w.y & LT2_READ_PRESENT) != 0u && (w.w & 0xFFFFu) != LT2_READ_FIRST_PERSON)
+                if (w.z != 0u && (w.w & 0xFFFFu) != LT2_READ_FIRST_PERSON)
                 {
                     float dist = uintBitsToFloat(w.z);
                     vec2 screen = lt2_read_to_screen(vec2(pixel) + 0.5, r.full_corners);

@@ -134,6 +134,8 @@ void xgpu_vulkan_lt2_cache_forget(void);
 void xgpu_vulkan_lt2_image_destroyed(const struct xgpu_vulkan_image *image);
 /* Path Tracing Photo Mode state from XGPU_STREAM_PHOTO_MODE */
 void xgpu_vulkan_lt2_photo_mode(uint32_t active, uint32_t sample_index, uint32_t bounces, uint32_t flags);
+/* Nonzero when unbiased path tracing (HALO_PT_REFERENCE=1 or Photo Mode Unbiased) is active. */
+int xgpu_vulkan_lt2_pt_unbiased(void);
 
 /* THE LIGHTING SCALE. Source-lit PT lights the view at the raster render
 resolution by default. The hybrid lanes divide it by the smallest whole

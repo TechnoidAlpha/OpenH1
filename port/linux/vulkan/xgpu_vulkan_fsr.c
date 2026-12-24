@@ -12,6 +12,7 @@ Render thread alone, as the core.
 
 #include "xgpu_vulkan_fsr.h"
 #include "xgpu_vulkan_fsr4.h"
+#include "xgpu_vulkan_lt2.h"
 #include "host.h"
 #include "host_load_trace.h"
 
@@ -112,7 +113,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_fsr_take_reactive(const int32_t source[4],
 int xgpu_vulkan_fsr_upscale(int window, const struct xgpu_vulkan_fsr_frame *frame)
 {
 	double started = host_pass_times > 0 ? host_load_trace_clock(CLOCK_MONOTONIC) : 0.0;
-	int done = xgpu_vulkan_fsr4_upscale(window, frame);
+	int done = !xgpu_vulkan_lt2_pt_unbiased() && xgpu_vulkan_fsr4_upscale(window, frame);
 
 	if (!done && frame->color && frame->destination)
 		fallback_blit(frame);

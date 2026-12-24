@@ -28,6 +28,161 @@ float pt_lamp_target(PtVertex v, vec3 f, vec3 y, uint lamp);
 #include "lt2_bake.glsl"
 #include "lt2_material.glsl"
 #include "lt2_path_hit.glsl"
+#define PBR_EVAL_NO_SCENERY
+#define PBR_EVAL_NO_RELIEF
+#include "pt_eval_pbr.glsl"
+
+#define PT_SEED_FLAG_NATIVE_GBUF 4u
+#define PT_NATIVE_SURF_HAS_MAT   0x20u
+
+vec3 pt_unpack_u10_rgb(uint p)
+{
+    return vec3(uvec3(p, p >> 10u, p >> 20u) & 1023u) * (1.0 / 1023.0);
+}
+
+vec3 pt_unpack_bump16(uint b16)
+{
+    return lt2_unfold(unpackSnorm4x8(b16).xy);
+}
+
+// Canonical secondary-hit surface evaluation matching Wavefront PT (lt2_pt_wf_shade_{bsp,model}.comp
+// and lt2_pt_ser_shade1_*.comp) so Unbiased PT and Fast PT share one single PBR source of truth.
+bool pt_path_hit_canonical(Lt2BakeHit hit, vec3 ray_origin, vec3 d, vec2 cone, bool specular_path,
+    bool delta, inout PtVertex v, out vec3 emission)
+{
+    emission = vec3(0.0);
+    uint material;
+    vec2 st, uv[3];
+    vec3 position[3];
+    mat3 tbn;
+    if (!hit_surface(hit.c, material, st, uv, position, tbn))
+        return false;
+    vec3 flat_n = cross(position[1] - position[0], position[2] - position[0]);
+    flat_n = dot(flat_n, flat_n) > 0.0 ? normalize(flat_n) : tbn[2];
+    flat_n = dot(flat_n, tbn[2]) < 0.0 ? -flat_n : flat_n;
+    uint mesh = hit.c.sbt & (HIT_MESHES - 1u);
+    bool structure = mesh == table.words[LT2_BAKE_HEADER + 1u];
+    if (dot(flat_n, d) > 0.0)
+    {
+        if (structure)
+            return false;
+        flat_n = -flat_n;
+    }
+    vec3 geo_n = tbn[2] * (dot(tbn[2], flat_n) < 0.0 ? -1.0 : 1.0);
+    float wide = cone.x + cone.y * hit.t;
+    vec2 dx, dy;
+    cone_footprint(d, wide, position[1] - position[0], position[2] - position[0], uv, dx, dy);
+    vec3 bw = vec3(1.0 - hit.c.barycentrics.x - hit.c.barycentrics.y, hit.c.barycentrics);
+    vec3 world_pos = bw.x * position[0] + bw.y * position[1] + bw.z * position[2];
+
+    PbrEvalContext ctx = pbr_eval_context_init();
+    ctx.mat_id = material;
+    ctx.is_primary = false;
+    ctx.is_specular_path = specular_path;
+    ctx.st = st;
+    ctx.dst_dx = dx;
+    ctx.dst_dy = dy;
+    ctx.world_pos = world_pos;
+    ctx.geo_n = geo_n;
+    ctx.flat_n = flat_n;
+    ctx.tbn = tbn;
+    ctx.eye = ray_origin;
+    ctx.view_dir = -d;
+    ctx.cone_width = wide;
+    ctx.frame_at = pass.owners.y;
+    uint pbr_hdr = pbr_mat_header(material);
+    uint pbr_dom = (pbr_hdr >> PBR_HDR_DOMAIN_SHIFT) & PBR_HDR_DOMAIN_MASK;
+    if (!structure)
+    {
+        uint inst_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
+            min(hit.instance, SCENE_INSTANCES_MOST - 1u) * SCENE_INSTANCE_WORDS;
+        if ((pbr_mat_flags(material) & PBR_MAT_INSTANCE_TINT) != 0u)
+        {
+            ctx.instance_tint = table.words[inst_at + SCENE_INSTANCE_CLUSTER];
+            if (st.y < 0.0 && pbr_dom == PBR_DOMAIN_CLUTTER)
+                ctx.vertex_albedo = hit_vertex_albedo(hit.c);
+        }
+        else if (pbr_dom == PBR_DOMAIN_SOSO || pbr_dom == PBR_DOMAIN_SENV_ON_MODEL)
+            instance_colours(pass.owners.z, hit.instance, material, ctx.inst_si, ctx.inst_cc);
+    }
+    PbrSurface surf = pt_eval_canonical_pbr(ctx);
+    if (!surf.valid)
+        return false;
+
+    v.p = world_pos;
+    v.face = flat_n;
+    v.n = surf.normal;
+    v.v = -d;
+    if (dot(v.n, v.v) <= 0.0)
+        v.n = v.face;
+    v.diffuse = max(surf.diffuse, vec3(0.0));
+    v.f0 = clamp(surf.f0, vec3(0.0), vec3(1.0));
+    v.f90 = clamp(surf.f90, vec3(0.0), vec3(1.0));
+    v.roughness = clamp(surf.roughness, 0.0, 1.0);
+    v.foliage = surf.foliage;
+    v.owner = uint(hit.c.custom);
+    v.instance = hit.instance;
+    v.cone = vec2(wide, 0.0);
+    v.triangle = structure ? hit.c.primitive + (hit.c.geometry == 1 ? table.words[(mesh << 2) + 3u] : 0u) :
+        LT2_BAKE_NO_TRIANGLE;
+    emission = delta ? max(surf.emission, vec3(0.0)) : vec3(0.0);
+    return true;
+}
+
+bool pt_load_native_primary(ivec2 pixel, out PtVertex v)
+{
+    if (any(lessThan(pixel, pass.corners.xy)) || any(greaterThanEqual(pixel, pass.corners.zw)))
+        return false;
+    uvec4 surf = lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel);
+    float depth = uintBitsToFloat(surf.z);
+    if (surf.z == 0u || !(depth > 0.0) || isnan(depth) || isinf(depth))
+        return false;
+    v.owner = surf.w;
+    vec3 ray_dir = lt2_pixel_ray(pixel, v.owner);
+    v.p = pass.camera[0].xyz + ray_dir * depth;
+    v.v = -ray_dir;
+    v.face = lt2_unfold(unpackSnorm2x16(surf.x));
+    if (any(isnan(v.face)) || any(isinf(v.face)) || !(dot(v.face, v.face) > 1.0e-8))
+        v.face = v.v;
+    v.roughness = float((surf.y >> 7u) & 255u) * (1.0 / 255.0);
+    bool two_sided;
+    if ((surf.y & PT_NATIVE_SURF_HAS_MAT) != 0u)
+    {
+        uvec4 mat = lt2_fetch_uint(LT2_IMAGE_GUIDES, pixel);
+        if ((mat.y & (1u << 31u)) == 0u)
+            return false;
+        two_sided = (mat.z & (1u << 30u)) != 0u;
+        v.n = lt2_unfold(unpackSnorm2x16(mat.x));
+        if (any(isnan(v.n)) || any(isinf(v.n)) || !(dot(v.n, v.n) > 1.0e-8))
+            v.n = v.face;
+        v.f0 = pt_unpack_u10_rgb(mat.y);
+        v.f90 = pt_unpack_u10_rgb(mat.z);
+        v.foliage = (mat.y & (1u << 30u)) != 0u;
+    }
+    else
+    {
+        two_sided = (surf.y & 0x8000u) != 0u;
+        v.n = pt_unpack_bump16(surf.y >> 16u);
+        if (any(isnan(v.n)) || any(isinf(v.n)) || !(dot(v.n, v.n) > 1.0e-8))
+            v.n = v.face;
+        v.f0 = vec3(0.0);
+        v.f90 = vec3(0.0);
+        v.foliage = false;
+    }
+    float fv = dot(v.face, v.v);
+    if (fv < 0.0)
+        v.face = two_sided ? -v.face : normalize(v.face + v.v * (0.02 - fv));
+    float nv = dot(v.n, v.v);
+    if (nv <= 0.0)
+        v.n = normalize(v.n + v.v * (0.02 - nv));
+    if (dot(v.n, v.face) <= 0.0)
+        v.n = v.face;
+    v.instance = 0xffffffffu;
+    v.triangle = LT2_BAKE_NO_TRIANGLE;
+    v.diffuse = vec3(1.0);
+    v.cone = vec2(max(depth * 2.0 / max(float(pass.size.y), 1.0), 1.0e-4), 0.0);
+    return true;
+}
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -318,6 +473,11 @@ void pt_path(PtVertex v, uint primary_paths, uint path_index, inout uint h, inou
         vec3 emission;
         if (!hit.hit)
             emission = lt2_sky_tag(ray);
+        else if ((own.seed.w & PT_SEED_FLAG_NATIVE_GBUF) != 0u)
+        {
+            if (!pt_path_hit_canonical(hit, origin, ray, cone, specular_path, delta, v, emission))
+                break;
+        }
         else
         {
             Material m;
@@ -355,10 +515,13 @@ void pt_shade(ivec2 pixel, out vec4 result_d, out vec4 result_s)
     float primary_roughness = 0.0;
     bool weapon_history = false;
     vec3 diffuse = vec3(0.0), specular = vec3(0.0);
-    if (lt2_surface(pixel, v.p, v.face, v.n, v.owner))
+    bool have_primary = false;
+    if ((own.seed.w & PT_SEED_FLAG_NATIVE_GBUF) != 0u)
     {
-        weapon_history = lt2_first_person(v.owner) && (own.seed.w & 1u) != 0u;
-        pt_mask = lt2_path_mask(v.owner);
+        have_primary = pt_load_native_primary(pixel, v);
+    }
+    else if (lt2_surface(pixel, v.p, v.face, v.n, v.owner))
+    {
         v.v = normalize(pass.camera[0].xyz - v.p);
         float fv = dot(v.face, v.v);
         if (fv < 0.0)
@@ -380,9 +543,15 @@ void pt_shade(ivec2 pixel, out vec4 result_d, out vec4 result_s)
         pt_cube_tint(material, v.f0, v.f90);
         v.roughness = pt_roughness(material, float((guide.z >> 16) & 255u)/255.0, (guide.z & 0xc000u) == 0xc000u, pt_guide_coverage(guide));
         v.foliage = pt_is_foliage_material(material);
-        primary_roughness = v.roughness;
         v.diffuse = vec3(1.0);
         v.cone = vec2(max(length(pass.camera[0].xyz - v.p) * 2.0 / max(float(pass.size.y),1.0), 1.0e-4), 0.0);
+        have_primary = true;
+    }
+    if (have_primary)
+    {
+        weapon_history = lt2_first_person(v.owner) && (own.seed.w & 1u) != 0u;
+        pt_mask = lt2_path_mask(v.owner);
+        primary_roughness = v.roughness;
         // Allocate independent paths from the primary material alone. A fixed
         // count (including the raw reference) uses exactly the requested paths.
         uint samples = own.seed.z;

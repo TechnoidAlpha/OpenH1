@@ -1274,7 +1274,7 @@ int xgpu_vulkan_dlss_upscale(int window, const struct xgpu_vulkan_fsr_frame *fra
 				rr_disable("could not prepare the NGX feature or its Vulkan resources");
 		}
 	}
-	if (!done)
+	if (!done && !xgpu_vulkan_lt2_pt_unbiased())
 		done = upscale(window, frame, corrected);
 	if (!done && frame->color && frame->destination)
 		fallback_blit(frame, corrected);
@@ -1293,7 +1293,7 @@ int xgpu_vulkan_dlss_upscale(int window, const struct xgpu_vulkan_fsr_frame *fra
 		}
 	}
 	if (dlss.rr.pure_linear_active && frame->destination &&
-		dlss.rr.pure_linear_target == frame->destination &&
+		(dlss.rr.pure_linear_target == frame->destination || !dlss.rr.pure_linear_target) &&
 		dlss.rr.pure_linear_frame == xgpu_vulkan_frame_number())
 		return 2;
 	return done;

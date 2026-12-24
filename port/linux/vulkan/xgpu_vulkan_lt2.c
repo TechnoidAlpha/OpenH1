@@ -629,8 +629,11 @@ int xgpu_vulkan_pt_wavefront(void)
 
 int xgpu_vulkan_lt2_pt_native_gbuffer_wanted(void)
 {
-	return xgpu_vulkan_pt_wavefront() && !lt2_photo_mode.active && !lt2_pt.reference &&
-		lt2_pt.bounces == 1 && lt2_pt.samples <= 3 && lt2_pt.unified_di_on;
+	/* Unify all scale==1 Path Tracing (Fast Wavefront PT, Photo Mode Unbiased, and
+	 * HALO_PT_REFERENCE=1) onto the canonical VisBuf + pt_eval_canonical_pbr G-buffer
+	 * so Fast PT and Unbiased PT evaluate the exact same surface BRDF, differing only
+	 * in light transport and denoising. */
+	return xgpu_vulkan_pt_on() && pt_config_get()->lt2_scale <= 1;
 }
 
 int xgpu_vulkan_lt2_pt_native_gbuffer(void)
@@ -699,6 +702,11 @@ int xgpu_vulkan_lt2_composed_inline(void)
 int xgpu_vulkan_lt2_pt_linear_hdr(void)
 {
 	return lt2_pt.linear_hdr_this_frame;
+}
+
+int xgpu_vulkan_lt2_pt_unbiased(void)
+{
+	return lt2_pt.reference || lt2_photo_mode.active;
 }
 
 int xgpu_vulkan_lt2_pt_spec_half_unwritten(void)

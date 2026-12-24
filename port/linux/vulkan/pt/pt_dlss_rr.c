@@ -915,8 +915,9 @@ int pt_rr_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass
 		 * ALBEDO / EMISSION / INPUTS (di_surf) / GUIDES (wf_mat) BEFORE scale-down, DI,
 		 * specular bounce, and DLSS-RR guide generation so wet pools reflect corpses, sky,
 		 * weapons, and gunfire through the real path tracer. */
-		lt2_pbr_blood_apply(&frame, pass,
-			inputs && inputs == lt2_pt.di_surf[lt2_pt.di_parity ^ 1] && internal.images[LT2_IMAGE_FULL_GUIDES] == lt2_pt.wf_mat);
+		int pt_native_gbuf = inputs && inputs == lt2_pt.di_surf[lt2_pt.di_parity ^ 1] &&
+			internal.images[LT2_IMAGE_FULL_GUIDES] == lt2_pt.wf_mat;
+		lt2_pbr_blood_apply(&frame, pass, pt_native_gbuf);
 		/* (the scale's: the lanes' inputs at the lighting's resolution) */
 		if (frame.scale > 1)
 		{
@@ -950,11 +951,10 @@ int pt_rr_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass
 
 				(void)xgpu_vulkan_lt2_dispatch(&frame, "lt2_weather_roof.comp", roof_groups, NULL, 0, &roof_written, 1);
 			}
-			lt2_weather_wet_albedo(&frame, pass, &wet_now,
-				inputs && inputs == lt2_pt.di_surf[lt2_pt.di_parity ^ 1] && internal.images[LT2_IMAGE_FULL_GUIDES] == lt2_pt.wf_mat);
+			lt2_weather_wet_albedo(&frame, pass, &wet_now, pt_native_gbuf);
 		}
-		if (!(path_traced && !photo_accum && lt2_pt.wavefront && !lt2_pt.reference && lt2_pt.bounces == 1 && frame.scale == 1 &&
-			lt2_pt.samples <= 3))
+		if (!(path_traced && frame.scale == 1 && (pt_native_gbuf ||
+			(!photo_accum && lt2_pt.wavefront && !lt2_pt.reference && lt2_pt.bounces == 1 && lt2_pt.samples <= 3))))
 			xgpu_vulkan_lt2_vis_draw(&frame);
 		/* (the scale's: each lighting texel's distance made its own ray's to
 		the vis's triangle's plane, so every lane's point from it lies on its
@@ -989,8 +989,8 @@ int pt_rr_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass
 		xgpu_vulkan_lt2_still_draw(&frame, !path_traced || lt2_pt.replay_views);
 		if (path_traced)
 		{
-			int need_near = !(lt2_pt.wavefront && !lt2_pt.reference && !photo_accum && lt2_pt.bounces == 1 && frame.scale == 1 &&
-				lt2_pt.samples <= 3);
+			int need_near = !(frame.scale == 1 && (pt_native_gbuf ||
+				(lt2_pt.wavefront && !lt2_pt.reference && !photo_accum && lt2_pt.bounces == 1 && lt2_pt.samples <= 3)));
 			if (!xgpu_vulkan_lt2_pt_sources_draw(&frame, need_near))
 				return 0;
 			/* When air is not deferred onto async compute, draw volume here in the
@@ -1052,16 +1052,19 @@ int pt_rr_draw(struct xgpu_vulkan_image *inputs, const struct xgpu_world_ao_pass
 			{
 				args.seed[1] = lt2_photo_mode.bounces;
 				args.seed[2] = 1u;
-				/* Unbiased full light enumeration, fixed 1 spp, reference roughness=1.0 */
-				args.seed[3] = 0u;
+				/* Unbiased full light enumeration, fixed 1 spp, reference roughness=1.0;
+				 * bit 2 decodes the canonical PT-native VisBuf G-buffer & secondary PBR. */
+				args.seed[3] = pt_native_gbuf ? 4u : 0u;
 			}
 			else
 			{
 				args.seed[1] = (uint32_t)lt2_pt.bounces;
 				args.seed[2] = lt2_pt.samples ? (uint32_t)lt2_pt.samples : 1u;
 				/* lt2_pt.comp: bit 0 keeps the resolve's roughness, bit 1
-				classifies the primary surface for the automatic path budget. */
-				args.seed[3] = (lt2_pt.reference ? 0u : 1u) | (lt2_pt.samples ? 0u : 2u);
+				classifies the primary surface for the automatic path budget,
+				bit 2 decodes the canonical PT-native VisBuf G-buffer & secondary PBR. */
+				args.seed[3] = (lt2_pt.reference ? 0u : 1u) | (lt2_pt.samples ? 0u : 2u) |
+					(pt_native_gbuf ? 4u : 0u);
 			}
 			if (!pt_wf_model_cubes(&frame))
 				return 0;

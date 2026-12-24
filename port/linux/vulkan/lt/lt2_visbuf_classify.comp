@@ -94,6 +94,7 @@ layout(set = 0, binding = 0, std140) uniform PrimaryUniforms
 } primary_u;
 
 layout(set = 0, binding = 2, rgba32ui) uniform writeonly uimage2D out_inputs;
+layout(set = 0, binding = 4) uniform writeonly image2D out_diffuse;
 layout(set = 0, binding = 5, rg32ui) uniform writeonly uimage2D out_reblur_guide;
 layout(set = 0, binding = 6) uniform writeonly image2D out_emission;
 layout(set = 0, binding = 9) uniform utexture2D in_visbuf;
@@ -244,7 +245,14 @@ void enqueue_bucket_tile(uint k, uint packed_wg, uint m_lo, uint m_hi, uint tile
 void classify_clear_sky(ivec2 pixel, uint cm)
 {
     if ((cm & CLASSIFY_SKY_CLEAR_INPUTS) != 0u)
+    {
         imageStore(out_inputs, pixel, uvec4(0u));
+        // When DLSS-RR is off (AMD FSR/ReBLUR, native SMAA/off, Photo Mode Unbiased, HALO_PT_REFERENCE=1),
+        // out_rr_diffuse is not written; clear out_diffuse (LT2_IMAGE_FULL_DIFFUSE_ALBEDO) here so
+        // lt2_sky_compose.comp, lt2_sky_clouds.comp, and compose_pt.frag never see stale albedo.a >= 0.5.
+        if ((cm & CLASSIFY_SKY_CLEAR_RR) == 0u)
+            imageStore(out_diffuse, pixel, vec4(0.0));
+    }
     if ((cm & CLASSIFY_SKY_CLEAR_EMISSION) != 0u)
         imageStore(out_emission, pixel, vec4(0.0));
     if ((cm & CLASSIFY_SKY_CLEAR_REBLUR) != 0u)

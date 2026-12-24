@@ -69,7 +69,7 @@ vec4 lt2_volume_at(ivec2 pixel)
     if (textureSize(lt2_float[LT2_VOLUME_GRID], 0).x != 4 * LT2_VOLUME_W)
         return vec4(0.0, 0.0, 0.0, 1.0);
     uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel);
-    if ((words.y & LT2_INPUT_PRESENT) == 0u || any(lessThan(pixel, pass.corners.xy)) ||
+    if (words.z == 0u || any(lessThan(pixel, pass.corners.xy)) ||
         any(greaterThanEqual(pixel, pass.corners.zw)))
         return vec4(0.0, 0.0, 0.0, 1.0);
     int last = LT2_VOLUME_ROWS - 1;
