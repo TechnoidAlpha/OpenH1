@@ -1144,6 +1144,16 @@ static float pbr_foliage_species_trans(const char *folded, uint32_t astra_fam,
 	return 0.0f;
 }
 
+static int pbr_is_casing_material(const char *folded_name)
+{
+	if (!folded_name || !folded_name[0])
+		return 0;
+	return strcmp(folded_name, "effects/particles/solid/casing h ar bullet") == 0 ||
+		strcmp(folded_name, "effects/particles/solid/casing h pistol") == 0 ||
+		strcmp(folded_name, "effects/particles/solid/casing h shotgun") == 0 ||
+		strcmp(folded_name, "vehicles/warthog/warthog gun casing par") == 0;
+}
+
 /* Bake one canonical 128-byte struct xgpu_pbr_material (xgpu_pbr_material_abi.h).
  * Never clobbers synthetic entries (e.g. terrain clutter 4080..4083) and preserves Track 4
  * synth normal/ORM bindless slot attachments across re-bakes. */
@@ -1191,6 +1201,68 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 	ev_mask = materials.pbr_eval_mask[mid];
 	has_mat = (ev_mask & XGPU_PBR_EVAL_HAS_MATERIAL) != 0u;
 	has_eval = (ev_mask & XGPU_PBR_EVAL_HAS_EVAL) != 0u;
+
+	/* 3D ejected bullet & shotgun casings (Wave 35 Item F): untextured physical PBR
+	 * routed through zero-fetch PBR_DOMAIN_CLUTTER (no Cold CL1 load, no bindless slots).
+	 * detail_scale selects part style: 1=brass, 2=crimson shotgun hull, 3=soot bore, 4=primer. */
+	if (has_mat && pbr_is_casing_material(folded_name))
+	{
+		float style = ev->detail_scale;
+		uint32_t cflags = PBR_MAT_VALID | PBR_MAT_HAS_SPECULAR | PBR_MAT_CAN_SHARC_CACHE;
+		float cdiff[3], cf0[3], crough;
+
+		if (style >= 3.5f)
+		{
+			/* Recessed nickel-silver primer cap */
+			cflags |= PBR_MAT_IS_CONDUCTOR;
+			cdiff[0] = 0.0f; cdiff[1] = 0.0f; cdiff[2] = 0.0f;
+			cf0[0] = 0.68f; cf0[1] = 0.67f; cf0[2] = 0.65f;
+			crough = 0.28f;
+		}
+		else if (style >= 2.5f)
+		{
+			/* Dark gunpowder-soot hollow inner bore */
+			cdiff[0] = 0.022f; cdiff[1] = 0.019f; cdiff[2] = 0.017f;
+			cf0[0] = 0.030f; cf0[1] = 0.030f; cf0[2] = 0.030f;
+			crough = 0.78f;
+		}
+		else if (style >= 1.5f)
+		{
+			/* M90 Shotgun 8-gauge satin crimson polymer hull */
+			cdiff[0] = 0.36f; cdiff[1] = 0.016f; cdiff[2] = 0.014f;
+			cf0[0] = 0.042f; cf0[1] = 0.042f; cf0[2] = 0.042f;
+			crough = 0.36f;
+		}
+		else
+		{
+			/* Spun golden cartridge brass (conductor) */
+			cflags |= PBR_MAT_IS_CONDUCTOR;
+			cdiff[0] = 0.0f; cdiff[1] = 0.0f; cdiff[2] = 0.0f;
+			cf0[0] = 0.91f; cf0[1] = 0.76f; cf0[2] = 0.36f;
+			crough = 0.22f;
+		}
+		out.header =
+			((PBR_DOMAIN_CLUTTER & PBR_HDR_DOMAIN_MASK) << PBR_HDR_DOMAIN_SHIFT) |
+			((PBR_SURF_OPAQUE    & PBR_HDR_SURF_MASK)   << PBR_HDR_SURF_SHIFT);
+		out.flags = cflags;
+		out.f0_perp_rg = pbr_pack_f16x2(cf0[0], cf0[1]);
+		out.f0_perp_b_rough = pbr_pack_f16x2(cf0[2], crough);
+		out.f0_para_rg = pbr_pack_f16x2(1.0f, 1.0f);
+		out.f0_para_b_cube_r = pbr_pack_f16x2(1.0f, 0.0f);
+		out.curated_rr = pbr_pack_f16x2(-1.0f, -1.0f);
+		out.base_tint_rg = pbr_pack_f16x2(cdiff[0], cdiff[1]);
+		out.base_tint_b_ior = pbr_pack_f16x2(cdiff[2], 1.5f);
+		out.uv_scale_0[0] = out.uv_scale_0[1] = 1.0f;
+		out.uv_scale_1[0] = out.uv_scale_1[1] = 1.0f;
+		out.uv_scale_2[0] = out.uv_scale_2[1] = 1.0f;
+		out.uv_scale_3[0] = out.uv_scale_3[1] = 1.0f;
+		out.uv_scale_4 = 1.0f;
+		out.emit_rad_b_scale = pbr_pack_f16x2(0.0f, 1.0f);
+		out.relief_ao_cutoff = pbr_pack_f16x2(0.0f, 127.0f / 255.0f);
+		out.coat_bump_scale = pbr_pack_f16x2(0.0f, 1.0f);
+		materials.pbr[mid] = out;
+		return;
+	}
 
 	def_2d = ev->default_2d_slot ? ev->default_2d_slot : materials.default_slots[0];
 	def_add = ev->default_add_slot ? ev->default_add_slot : materials.default_slots[1];

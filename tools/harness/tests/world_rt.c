@@ -132,6 +132,46 @@ long world_rt_source_shards(struct world_rt_shard *shards, long most)
 	return 0;
 }
 
+static int casings_on;
+
+int world_rt_source_casing_kind(long definition_index)
+{
+	if (!casings_on)
+		return WORLD_RT_CASING_NONE;
+	if (definition_index == 701)
+		return WORLD_RT_CASING_AR;
+	if (definition_index == 702)
+		return WORLD_RT_CASING_SHOTGUN;
+	return WORLD_RT_CASING_NONE;
+}
+
+long world_rt_source_casings(struct world_rt_casing *casings, long most)
+{
+	if (!casings_on || most < 2)
+		return 0;
+	memset(casings, 0, sizeof(*casings) * 2);
+	casings[0].definition_index = 701;
+	casings[0].position[0] = 1.0f; casings[0].position[1] = 2.0f; casings[0].position[2] = 3.0f;
+	casings[0].direction[0] = 0.0f; casings[0].direction[1] = 1.0f; casings[0].direction[2] = 0.0f;
+	casings[0].rotation = 0.7f;
+	casings[0].radius = 1.0f;
+	casings[0].age = 0.25f;
+	casings[0].seed = 12345u;
+	casings[0].kind = WORLD_RT_CASING_AR;
+	casings[0].at_rest = 0;
+
+	casings[1].definition_index = 702;
+	casings[1].position[0] = -1.0f; casings[1].position[1] = 0.5f; casings[1].position[2] = 0.0f;
+	casings[1].direction[0] = 1.0f; casings[1].direction[1] = 0.0f; casings[1].direction[2] = 0.0f;
+	casings[1].rotation = 0.4f;
+	casings[1].radius = 1.0f;
+	casings[1].age = 1.5f;
+	casings[1].seed = 54321u;
+	casings[1].kind = WORLD_RT_CASING_SHOTGUN;
+	casings[1].at_rest = 1;
+	return 2;
+}
+
 /* (the render mesh: two opaque triangles of material 0, an alpha-tested
 one of material 1, one transparent left out; and the times it was read,
 and filled) */
@@ -623,9 +663,11 @@ void halo_world_rt_mesh(unsigned long id, void const *data, unsigned long size)
 	{
 		CHECK(size == base_size, "its size %lu", size);
 	}
-	CHECK(header->triangle_count <= 3 && header->material_count <= 4, "its counts");
+	CHECK((casings_on ? header->triangle_count <= 260u : header->triangle_count <= 3u) &&
+		header->material_count <= 4u, "its counts");
 	drawn = *header;
-	memcpy(drawn_materials, materials, sizeof(drawn_materials));
+	memcpy(drawn_materials, materials,
+		(header->triangle_count < 3u ? header->triangle_count : 3u) * sizeof(drawn_materials[0]));
 	memcpy(carried, made, header->material_count * sizeof(*made));
 	/* (the structure's: the tangent's sign, the last vertex's binormal
 	turned) */
@@ -1303,6 +1345,59 @@ static void toggle_case(void)
 		mesh_count, meshes_after_pt, model_asked, asked_after_pt);
 }
 
+static void casings_case(void)
+{
+	int before_meshes, after_first_meshes, found = 0, i;
+	unsigned long ar_mesh = 0, sg_mesh = 0;
+
+	render_on = 1;
+	casings_on = 1;
+	world_rt_frame(1);
+	CHECK(world_rt_particle_traced(701, -1) == 1, "AR casing particle marked traced in PT mode");
+	CHECK(world_rt_particle_traced(702, -1) == 1, "Shotgun casing particle marked traced in PT mode");
+	CHECK(world_rt_particle_traced(999, -1) == 0, "unrelated particle stays raster/effect");
+
+	ar_mesh = world_rt.casing_meshes[WORLD_RT_CASING_AR - 1];
+	sg_mesh = world_rt.casing_meshes[WORLD_RT_CASING_SHOTGUN - 1];
+	CHECK(ar_mesh != 0 && sg_mesh != 0 && ar_mesh != sg_mesh,
+		"AR (%lu) and Shotgun (%lu) 3D casing meshes built and distinct", ar_mesh, sg_mesh);
+	after_first_meshes = mesh_count;
+
+	for (i = 0; i < instance_count; i++)
+	{
+		if (instances[i].mesh == ar_mesh)
+		{
+			CHECK(fabsf(instances[i].transform[0][3] - 1.0f) < 1e-4f &&
+				fabsf(instances[i].transform[1][3] - 2.0f) < 1e-4f &&
+				fabsf(instances[i].transform[2][3] - 3.0f) < 1e-4f,
+				"mid-air AR casing positioned at particle origin");
+			found |= 1;
+		}
+		else if (instances[i].mesh == sg_mesh)
+		{
+			CHECK(fabsf(instances[i].transform[2][2]) < 1e-5f &&
+				instances[i].transform[2][3] > 0.004f && instances[i].transform[2][3] < 0.005f,
+				"at-rest shotgun shell rests horizontally lifted by shell radius (z=%.5f)",
+				instances[i].transform[2][3]);
+			found |= 2;
+		}
+	}
+	CHECK(found == 3, "both AR and Shotgun casing instances emitted (mask=%d)", found);
+
+	/* Second frame reuses cached BLASes with zero new mesh uploads */
+	world_rt_frame(2);
+	CHECK(mesh_count == after_first_meshes, "second frame reused cached casing meshes (%d vs %d)",
+		mesh_count, after_first_meshes);
+
+	/* Map unload resets cached casing meshes cleanly */
+	before_meshes = mesh_count;
+	world_rt_map_unloaded();
+	CHECK(world_rt.casing_meshes[WORLD_RT_CASING_AR - 1] == 0 &&
+		world_rt.casing_meshes[WORLD_RT_CASING_SHOTGUN - 1] == 0,
+		"map end cleared casing mesh cache (prev meshes=%d)", before_meshes);
+	casings_on = 0;
+}
+
 int main(int argc, char **argv)
 {
 	const char *name = argc > 1 ? argv[1] : "";
@@ -1325,6 +1420,8 @@ int main(int argc, char **argv)
 		named_case();
 	else if (!strcmp(name, "toggle"))
 		toggle_case();
+	else if (!strcmp(name, "casings"))
+		casings_case();
 	else
 		return 2;
 	return 0;

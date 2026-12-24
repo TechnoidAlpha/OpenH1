@@ -1344,6 +1344,124 @@ long world_rt_source_shards(struct world_rt_shard *shards, long most)
 	return count;
 }
 
+static int casing_name_equals(char const *name, char const *target)
+{
+	unsigned long i = 0;
+
+	if (!name || !target)
+		return 0;
+	while (name[i] && target[i])
+	{
+		unsigned char a = (unsigned char)name[i];
+		unsigned char b = (unsigned char)target[i];
+
+		if (a == '\\')
+			a = '/';
+		if (a >= 'A' && a <= 'Z')
+			a = (unsigned char)(a - 'A' + 'a');
+		if (a != b)
+			return 0;
+		i++;
+	}
+	return name[i] == '\0' && target[i] == '\0';
+}
+
+int world_rt_source_casing_kind(long definition_index)
+{
+	char const *name;
+
+	if (definition_index == NONE)
+		return WORLD_RT_CASING_NONE;
+	name = tag_get_name(definition_index);
+	if (!name || !name[0])
+		return WORLD_RT_CASING_NONE;
+	if (casing_name_equals(name, "effects/particles/solid/casing h ar bullet"))
+		return WORLD_RT_CASING_AR;
+	if (casing_name_equals(name, "effects/particles/solid/casing h pistol"))
+		return WORLD_RT_CASING_PISTOL;
+	if (casing_name_equals(name, "effects/particles/solid/casing h shotgun"))
+		return WORLD_RT_CASING_SHOTGUN;
+	if (casing_name_equals(name, "vehicles/warthog/warthog gun casing par"))
+		return WORLD_RT_CASING_WARTHOG;
+	return WORLD_RT_CASING_NONE;
+}
+
+long world_rt_source_casings(struct world_rt_casing *casings, long most)
+{
+	short local_player_index;
+	long particle_index, count = 0, last_definition = NONE;
+	int last_kind = WORLD_RT_CASING_NONE;
+
+	if (!particle_data || !particle_data->valid || !render_particles_enabled || !casings || most <= 0)
+		return 0;
+	local_player_index = render.local_player_index;
+	if (local_player_index == NONE || !local_player_is_first_person(local_player_index))
+		local_player_index = MAXIMUM_LOCAL_PLAYERS;
+	for (particle_index = data_next_index(particle_data, NONE); particle_index != NONE && count < most;
+		particle_index = data_next_index(particle_data, particle_index))
+	{
+		struct particle_datum const *p = particle_get(particle_index);
+		real_point3d wpos;
+		real_vector3d wdir;
+		boolean owned;
+		real radius;
+
+		if (!p || p->definition_index == NONE)
+			continue;
+		if (p->definition_index != last_definition)
+		{
+			last_definition = p->definition_index;
+			last_kind = world_rt_source_casing_kind(last_definition);
+		}
+		if (last_kind == WORLD_RT_CASING_NONE)
+			continue;
+		owned = p->local_player_index == local_player_index;
+		if (TEST_FLAG(p->flags, _particle_datum_dont_draw_first_person_bit) && owned)
+			continue;
+		if (TEST_FLAG(p->flags, _particle_datum_dont_draw_third_person_bit) && !owned)
+			continue;
+		if (p->object_index != NONE)
+		{
+			real_matrix4x3 const *nm = NULL;
+
+			if (TEST_FLAG(p->flags, _particle_datum_attached_to_local_player_bit))
+				nm = first_person_weapon_get_node_matrix(p->local_player_index, p->node_index);
+			else if (object_try_and_get(p->object_index))
+				nm = object_get_node_matrix(p->object_index, p->node_index);
+			if (!nm)
+				continue;
+			matrix4x3_transform_point(nm, &p->position, &wpos);
+			matrix4x3_transform_normal(nm, &p->direction, &wdir);
+		}
+		else
+		{
+			wpos = p->position;
+			wdir = p->direction;
+		}
+		if (!isfinite(wpos.x + wpos.y + wpos.z))
+			continue;
+		radius = particle_get_radius(particle_index);
+		if (!(radius > 1.0e-4f))
+			continue;
+		casings[count].definition_index = p->definition_index;
+		casings[count].position[0] = wpos.x;
+		casings[count].position[1] = wpos.y;
+		casings[count].position[2] = wpos.z;
+		casings[count].direction[0] = wdir.i;
+		casings[count].direction[1] = wdir.j;
+		casings[count].direction[2] = wdir.k;
+		casings[count].rotation = p->rotation;
+		casings[count].radius = radius;
+		casings[count].age = p->age;
+		casings[count].seed = (unsigned int)(unsigned short)p->header.identifier ^
+			((unsigned int)(particle_index & 0xFFFFL) * 2654435761u);
+		casings[count].kind = (short)last_kind;
+		casings[count].at_rest = TEST_FLAG(p->flags, _particle_datum_at_rest_bit) ? 1 : 0;
+		count++;
+	}
+	return count;
+}
+
 int world_rt_source_pane_whole(short pane)
 {
 	return breakable_surface_extant(pane) ? 1 : 0;

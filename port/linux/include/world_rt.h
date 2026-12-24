@@ -498,6 +498,32 @@ long world_rt_source_shard_mesh(short bsp_index, short pane, struct world_rt_sha
 /* whether a particle definition is a breakable surface's shard (its
 particles world_rt_source_shards') */
 int world_rt_source_shard_particle(long definition_index);
+/* ejected bullet/shell casings traced as 3D metallic meshes in PT mode
+(world_rt_casings_add): the four retail particle definitions (AR 7.62mm,
+Pistol .50 AE, Shotgun 8-gauge crimson/brass, Warthog .50 BMG) */
+enum
+{
+	WORLD_RT_CASING_NONE = 0,
+	WORLD_RT_CASING_AR = 1,
+	WORLD_RT_CASING_PISTOL = 2,
+	WORLD_RT_CASING_SHOTGUN = 3,
+	WORLD_RT_CASING_WARTHOG = 4,
+	WORLD_RT_CASING_KINDS = 4
+};
+struct world_rt_casing
+{
+	long definition_index;
+	float position[3];
+	float direction[3];
+	float rotation;
+	float radius;
+	float age;
+	unsigned int seed;
+	short kind;
+	short at_rest;
+};
+int world_rt_source_casing_kind(long definition_index);
+long world_rt_source_casings(struct world_rt_casing *casings, long most);
 /* the same's transparent surfaces the scene leaves out alone (those that
 let all light through: the additive ones, b40's energy column; world_rt.c's
 structure glows) */

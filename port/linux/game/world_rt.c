@@ -406,6 +406,11 @@ static struct
 		struct world_rt_structure_glow *glows;
 		long glow_count;
 	} bsps[WORLD_RT_BSPS];
+	/* (as drawn) the four cached 3D ejected bullet/shell casing meshes
+	(AR 7.62mm, Pistol .50 AE, Shotgun 8-gauge, Warthog .50 BMG), made lazily
+	the first time each weapon ejects a casing and reset on map unload */
+	unsigned long casing_meshes[WORLD_RT_CASING_KINDS];
+	long casing_mesh_defs[WORLD_RT_CASING_KINDS];
 	/* (as drawn) the map's materials (their keys; how many) and textures'
 	slots (from 1: each its map or image, and the header last sent), the
 	mesh being sent (its data), and the textures' slots to send */
@@ -2160,16 +2165,439 @@ static void world_rt_shards_add(long *count)
 	}
 }
 
-/* (render_particles.c) a breakable pane's shard particle, where the loaded
-BSP's panes are the ray-traced glass: not drawn as a sprite (it is traced,
-world_rt_shards_add) */
+/* whether pure path tracing with 3D ejected bullet casings is active
+(HALO_PT != "0" and HALO_PT_CASINGS != "0") */
+static int world_rt_pt_casings_on(void)
+{
+	char const *mode;
+
+	if (!lt_lights_pass_on() || !world_rt.render_geometry)
+		return 0;
+	mode = getenv("HALO_PT");
+	if (mode && strcmp(mode, "0") == 0)
+		return 0;
+	mode = getenv("HALO_PT_CASINGS");
+	if (mode && strcmp(mode, "0") == 0)
+		return 0;
+	return 1;
+}
+
+/* (render_particles.c, world_rt_game.c) a breakable pane's shard particle
+or an ejected bullet casing in PT mode: not drawn as a 2D sprite (traced as
+real 3D geometry by world_rt_shards_add / world_rt_casings_add) */
 int world_rt_particle_traced(long definition_index, long object_index)
 {
 	short bsp_index = world_rt.bsp_index;
 
-	return object_index == -1 && lt_lights_pass_on() && bsp_index >= 0 && bsp_index < WORLD_RT_BSPS &&
+	if (object_index == -1 && lt_lights_pass_on() && bsp_index >= 0 && bsp_index < WORLD_RT_BSPS &&
 		world_rt.structure == world_rt.bsps[bsp_index].render && world_rt.bsps[bsp_index].pane_count > 0 &&
-		world_rt_source_shard_particle(definition_index);
+		world_rt_source_shard_particle(definition_index))
+		return 1;
+	if (world_rt_pt_casings_on() && world_rt_source_casing_kind(definition_index) != WORLD_RT_CASING_NONE)
+		return 1;
+	return 0;
+}
+
+/* ---------- 3D lathed metallic bullet & shotgun casings (Wave 35 Item F) */
+
+enum
+{
+	WORLD_RT_CASINGS = 64,
+	WORLD_RT_CASING_SEGS = 10
+};
+
+struct world_rt_casing_ring
+{
+	float z;
+	float r;
+	float nz;
+	float nr;
+};
+
+static void world_rt_casing_add_band(struct world_rt_source_mesh *mesh,
+	struct world_rt_casing_ring const *a, struct world_rt_casing_ring const *b,
+	unsigned short mat_index, int flip)
+{
+	int seg;
+	long base = mesh->vertex_count;
+	float pi2 = 6.28318530717958647692f;
+
+	for (seg = 0; seg < WORLD_RT_CASING_SEGS; seg++)
+	{
+		float ang = pi2 * (float)seg / (float)WORLD_RT_CASING_SEGS;
+		float c = cosf(ang), s = sinf(ang);
+		float tx = -s, ty = c;
+		struct world_rt_source_vertex *va = &mesh->vertices[mesh->vertex_count++];
+		struct world_rt_source_vertex *vb = &mesh->vertices[mesh->vertex_count++];
+		float na_len, nb_len;
+
+		memset(va, 0, sizeof(*va));
+		memset(vb, 0, sizeof(*vb));
+		va->position[0] = a->r * c; va->position[1] = a->r * s; va->position[2] = a->z;
+		vb->position[0] = b->r * c; vb->position[1] = b->r * s; vb->position[2] = b->z;
+
+		na_len = sqrtf(a->nr * a->nr + a->nz * a->nz);
+		if (!(na_len > 1.0e-6f)) na_len = 1.0f;
+		va->normal[0] = (a->nr / na_len) * c;
+		va->normal[1] = (a->nr / na_len) * s;
+		va->normal[2] = a->nz / na_len;
+		va->tangent[0] = tx; va->tangent[1] = ty; va->tangent[2] = 0.0f;
+		va->binormal[0] = va->normal[1] * 0.0f - va->normal[2] * ty;
+		va->binormal[1] = va->normal[2] * tx - va->normal[0] * 0.0f;
+		va->binormal[2] = va->normal[0] * ty - va->normal[1] * tx;
+		va->uv[0] = (float)seg / (float)WORLD_RT_CASING_SEGS;
+		va->uv[1] = 0.25f;
+
+		nb_len = sqrtf(b->nr * b->nr + b->nz * b->nz);
+		if (!(nb_len > 1.0e-6f)) nb_len = 1.0f;
+		vb->normal[0] = (b->nr / nb_len) * c;
+		vb->normal[1] = (b->nr / nb_len) * s;
+		vb->normal[2] = b->nz / nb_len;
+		vb->tangent[0] = tx; vb->tangent[1] = ty; vb->tangent[2] = 0.0f;
+		vb->binormal[0] = vb->normal[1] * 0.0f - vb->normal[2] * ty;
+		vb->binormal[1] = vb->normal[2] * tx - vb->normal[0] * 0.0f;
+		vb->binormal[2] = vb->normal[0] * ty - vb->normal[1] * tx;
+		vb->uv[0] = (float)seg / (float)WORLD_RT_CASING_SEGS;
+		vb->uv[1] = 0.75f;
+	}
+	for (seg = 0; seg < WORLD_RT_CASING_SEGS; seg++)
+	{
+		int next = (seg + 1) % WORLD_RT_CASING_SEGS;
+		unsigned long a0 = (unsigned long)(base + seg * 2);
+		unsigned long b0 = a0 + 1u;
+		unsigned long a1 = (unsigned long)(base + next * 2);
+		unsigned long b1 = a1 + 1u;
+		unsigned long *t0 = mesh->triangles[mesh->triangle_count];
+		unsigned long *t1 = mesh->triangles[mesh->triangle_count + 1];
+
+		if (!flip)
+		{
+			t0[0] = a0; t0[1] = a1; t0[2] = b1;
+			t1[0] = a0; t1[1] = b1; t1[2] = b0;
+		}
+		else
+		{
+			t0[0] = a0; t0[1] = b1; t0[2] = a1;
+			t1[0] = a0; t1[1] = b0; t1[2] = b1;
+		}
+		mesh->triangle_materials[mesh->triangle_count++] = mat_index;
+		mesh->triangle_materials[mesh->triangle_count++] = mat_index;
+	}
+}
+
+static void world_rt_casing_add_disc(struct world_rt_source_mesh *mesh,
+	float z, float r, float nz, unsigned short mat_index)
+{
+	int seg;
+	long center_idx = mesh->vertex_count;
+	long ring_base;
+	float pi2 = 6.28318530717958647692f;
+	struct world_rt_source_vertex *vc = &mesh->vertices[mesh->vertex_count++];
+
+	memset(vc, 0, sizeof(*vc));
+	vc->position[2] = z;
+	vc->normal[2] = nz;
+	vc->tangent[0] = 1.0f;
+	vc->binormal[1] = nz >= 0.0f ? 1.0f : -1.0f;
+	vc->uv[0] = 0.5f;
+	vc->uv[1] = 0.5f;
+
+	ring_base = mesh->vertex_count;
+	for (seg = 0; seg < WORLD_RT_CASING_SEGS; seg++)
+	{
+		float ang = pi2 * (float)seg / (float)WORLD_RT_CASING_SEGS;
+		float c = cosf(ang), s = sinf(ang);
+		struct world_rt_source_vertex *vr = &mesh->vertices[mesh->vertex_count++];
+
+		memset(vr, 0, sizeof(*vr));
+		vr->position[0] = r * c; vr->position[1] = r * s; vr->position[2] = z;
+		vr->normal[2] = nz;
+		vr->tangent[0] = 1.0f;
+		vr->binormal[1] = nz >= 0.0f ? 1.0f : -1.0f;
+		vr->uv[0] = 0.5f + 0.4f * c;
+		vr->uv[1] = 0.5f + 0.4f * s;
+	}
+	for (seg = 0; seg < WORLD_RT_CASING_SEGS; seg++)
+	{
+		int next = (seg + 1) % WORLD_RT_CASING_SEGS;
+		unsigned long *t = mesh->triangles[mesh->triangle_count];
+
+		t[0] = (unsigned long)center_idx;
+		if (nz >= 0.0f)
+		{
+			t[1] = (unsigned long)(ring_base + seg);
+			t[2] = (unsigned long)(ring_base + next);
+		}
+		else
+		{
+			t[1] = (unsigned long)(ring_base + next);
+			t[2] = (unsigned long)(ring_base + seg);
+		}
+		mesh->triangle_materials[mesh->triangle_count++] = mat_index;
+	}
+}
+
+static void world_rt_casing_init_material(struct world_rt_source_material *m,
+	long definition_index, short permutation, float style_code)
+{
+	int map;
+
+	memset(m, 0, sizeof(*m));
+	m->shader = definition_index;
+	m->kind = 4; /* _world_rt_shader_type_model */
+	m->flags = 0;
+	m->alpha_map = -1;
+	m->alpha_scale[0] = 1.0f;
+	m->alpha_scale[1] = 1.0f;
+	m->detail_scale = style_code;
+	m->permutation = permutation;
+	m->region = -1;
+	for (map = 0; map < WORLD_RT_MAPS; map++)
+		m->maps[map].bitmap = -1;
+}
+
+/* Build and cache one of the four 3D ejected casing meshes in map world units
+(centered at origin along +Z, base at -L/2, open mouth at +L/2). */
+static unsigned long world_rt_casing_mesh(int kind, long definition_index)
+{
+	int slot = kind - 1;
+	struct world_rt_source_mesh mesh;
+	unsigned long id = 0, size;
+	float L, R, R_rim, R_grv, R_neck, R_bore;
+	float z0, z1, z_rim, z_grv0, z_grv1, z_sh0, z_sh1, z_bore;
+	struct world_rt_casing_ring r0, r1;
+	unsigned short mat_brass = 0, mat_body = 0, mat_soot = 1, mat_primer = 2;
+
+	if (slot < 0 || slot >= WORLD_RT_CASING_KINDS || definition_index == -1)
+		return 0;
+	if (world_rt.casing_meshes[slot] && world_rt.casing_mesh_defs[slot] == definition_index)
+		return world_rt.casing_meshes[slot];
+
+	memset(&mesh, 0, sizeof(mesh));
+	mesh.vertex_count = 320;
+	mesh.triangle_count = 260;
+	mesh.material_count = (kind == WORLD_RT_CASING_SHOTGUN) ? 4 : 3;
+	if (!world_rt_source_mesh_make(&mesh))
+		return 0;
+
+	if (kind == WORLD_RT_CASING_SHOTGUN)
+	{
+		mat_brass = 0;
+		mat_body = 1;
+		mat_soot = 2;
+		mat_primer = 3;
+		world_rt_casing_init_material(&mesh.materials[0], definition_index, 0, 1.0f); /* brass head */
+		world_rt_casing_init_material(&mesh.materials[1], definition_index, 1, 2.0f); /* crimson polymer hull */
+		world_rt_casing_init_material(&mesh.materials[2], definition_index, 2, 3.0f); /* dark soot bore */
+		world_rt_casing_init_material(&mesh.materials[3], definition_index, 3, 4.0f); /* nickel primer */
+	}
+	else
+	{
+		mat_brass = 0;
+		mat_body = 0;
+		mat_soot = 1;
+		mat_primer = 2;
+		world_rt_casing_init_material(&mesh.materials[0], definition_index, 0, 1.0f); /* spun cartridge brass */
+		world_rt_casing_init_material(&mesh.materials[1], definition_index, 2, 3.0f); /* dark soot bore */
+		world_rt_casing_init_material(&mesh.materials[2], definition_index, 3, 4.0f); /* nickel primer */
+	}
+
+	/* Authentic Halo-scaled dimensions in world units (1 wu = 3.048 m). */
+	if (kind == WORLD_RT_CASING_PISTOL)
+	{
+		L = 0.015f; R = 0.0030f; R_rim = 0.0031f; R_grv = 0.00255f; R_neck = 0.00295f;
+	}
+	else if (kind == WORLD_RT_CASING_SHOTGUN)
+	{
+		L = 0.030f; R = 0.0042f; R_rim = 0.0049f; R_grv = 0.0044f; R_neck = 0.0042f;
+	}
+	else if (kind == WORLD_RT_CASING_WARTHOG)
+	{
+		L = 0.039f; R = 0.0041f; R_rim = 0.0042f; R_grv = 0.0034f; R_neck = 0.0028f;
+	}
+	else /* WORLD_RT_CASING_AR: 7.62x51mm bottlenecked rifle brass */
+	{
+		L = 0.021f; R = 0.0025f; R_rim = 0.0026f; R_grv = 0.0021f; R_neck = 0.00175f;
+	}
+	R_bore = R_neck * 0.78f;
+	z0 = -0.5f * L;
+	z1 = 0.5f * L;
+	z_rim = z0 + 0.07f * L;
+	z_grv0 = z0 + 0.09f * L;
+	z_grv1 = z0 + 0.14f * L;
+	z_bore = z1 - 0.18f * L;
+
+	mesh.vertex_count = 0;
+	mesh.triangle_count = 0;
+
+	/* Base: recessed nickel-silver primer center + outer brass head ring */
+	world_rt_casing_add_disc(&mesh, z0, R_rim * 0.45f, -1.0f, mat_primer);
+	r0.z = z0; r0.r = R_rim * 0.45f; r0.nz = -1.0f; r0.nr = 0.0f;
+	r1.z = z0; r1.r = R_rim;         r1.nz = -1.0f; r1.nr = 0.0f;
+	world_rt_casing_add_band(&mesh, &r0, &r1, mat_brass, 1);
+
+	if (kind == WORLD_RT_CASING_SHOTGUN)
+	{
+		float z_brass_top = z0 + 0.30f * L;
+
+		/* Flanged rim + high-brass head */
+		r0.z = z0;          r0.r = R_rim; r0.nz = 0.0f; r0.nr = 1.0f;
+		r1.z = z_rim;       r1.r = R_rim; r1.nz = 0.0f; r1.nr = 1.0f;
+		world_rt_casing_add_band(&mesh, &r0, &r1, mat_brass, 0);
+		r0.z = z_rim;       r0.r = R_rim; r0.nz = 1.0f; r0.nr = 0.0f;
+		r1.z = z_rim;       r1.r = R_grv; r1.nz = 1.0f; r1.nr = 0.0f;
+		world_rt_casing_add_band(&mesh, &r0, &r1, mat_brass, 1);
+		r0.z = z_rim;       r0.r = R_grv; r0.nz = 0.0f; r0.nr = 1.0f;
+		r1.z = z_brass_top; r1.r = R_grv; r1.nz = 0.0f; r1.nr = 1.0f;
+		world_rt_casing_add_band(&mesh, &r0, &r1, mat_brass, 0);
+		/* Step into crimson polymer hull */
+		r0.z = z_brass_top; r0.r = R_grv; r0.nz = 0.6f; r0.nr = 0.8f;
+		r1.z = z_brass_top + 0.02f * L; r1.r = R; r1.nz = 0.0f; r1.nr = 1.0f;
+		world_rt_casing_add_band(&mesh, &r0, &r1, mat_body, 0);
+		r0.z = z_brass_top + 0.02f * L; r0.r = R; r0.nz = 0.0f; r0.nr = 1.0f;
+		r1.z = z1;          r1.r = R_neck; r1.nz = 0.0f; r1.nr = 1.0f;
+		world_rt_casing_add_band(&mesh, &r0, &r1, mat_body, 0);
+	}
+	else if (kind == WORLD_RT_CASING_PISTOL)
+	{
+		/* Rim + extractor groove + straight-walled brass cylinder */
+		r0.z = z0;     r0.r = R_rim; r0.nz = 0.0f; r0.nr = 1.0f;
+		r1.z = z_rim;  r1.r = R_rim; r1.nz = 0.0f; r1.nr = 1.0f;
+		world_rt_casing_add_band(&mesh, &r0, &r1, mat_brass, 0);
+		r0.z = z_rim;  r0.r = R_rim; r0.nz = 0.5f; r0.nr = 0.86f;
+		r1.z = z_grv0; r1.r = R_grv; r1.nz = 0.0f; r1.nr = 1.0f;
+		world_rt_casing_add_band(&mesh, &r0, &r1, mat_brass, 0);
+		r0.z = z_grv0; r0.r = R_grv; r0.nz = 0.0f; r0.nr = 1.0f;
+		r1.z = z_grv1; r1.r = R;     r1.nz = -0.35f; r1.nr = 0.94f;
+		world_rt_casing_add_band(&mesh, &r0, &r1, mat_brass, 0);
+		r0.z = z_grv1; r0.r = R;      r0.nz = 0.0f; r0.nr = 1.0f;
+		r1.z = z1;     r1.r = R_neck; r1.nz = 0.0f; r1.nr = 1.0f;
+		world_rt_casing_add_band(&mesh, &r0, &r1, mat_brass, 0);
+	}
+	else
+	{
+		/* Bottlenecked rifle brass (AR 7.62x51mm & Warthog 12.7x99mm) */
+		z_sh0 = z0 + 0.68f * L;
+		z_sh1 = z0 + 0.80f * L;
+
+		r0.z = z0;     r0.r = R_rim; r0.nz = 0.0f; r0.nr = 1.0f;
+		r1.z = z_rim;  r1.r = R_rim; r1.nz = 0.0f; r1.nr = 1.0f;
+		world_rt_casing_add_band(&mesh, &r0, &r1, mat_brass, 0);
+		r0.z = z_rim;  r0.r = R_rim; r0.nz = 0.5f; r0.nr = 0.86f;
+		r1.z = z_grv0; r1.r = R_grv; r1.nz = 0.0f; r1.nr = 1.0f;
+		world_rt_casing_add_band(&mesh, &r0, &r1, mat_brass, 0);
+		r0.z = z_grv0; r0.r = R_grv; r0.nz = 0.0f; r0.nr = 1.0f;
+		r1.z = z_grv1; r1.r = R;     r1.nz = -0.35f; r1.nr = 0.94f;
+		world_rt_casing_add_band(&mesh, &r0, &r1, mat_brass, 0);
+		r0.z = z_grv1; r0.r = R;     r0.nz = 0.0f; r0.nr = 1.0f;
+		r1.z = z_sh0;  r1.r = R * 0.94f; r1.nz = 0.05f; r1.nr = 0.998f;
+		world_rt_casing_add_band(&mesh, &r0, &r1, mat_brass, 0);
+		/* Bottleneck shoulder taper */
+		r0.z = z_sh0;  r0.r = R * 0.94f; r0.nz = 0.45f; r0.nr = 0.89f;
+		r1.z = z_sh1;  r1.r = R_neck;    r1.nz = 0.45f; r1.nr = 0.89f;
+		world_rt_casing_add_band(&mesh, &r0, &r1, mat_brass, 0);
+		/* Neck */
+		r0.z = z_sh1;  r0.r = R_neck; r0.nz = 0.0f; r0.nr = 1.0f;
+		r1.z = z1;     r1.r = R_neck; r1.nz = 0.0f; r1.nr = 1.0f;
+		world_rt_casing_add_band(&mesh, &r0, &r1, mat_brass, 0);
+	}
+
+	/* Chamfered open mouth lip + recessed dark gunpowder-soot inner bore */
+	r0.z = z1;     r0.r = R_neck; r0.nz = 1.0f; r0.nr = 0.0f;
+	r1.z = z1;     r1.r = R_bore; r1.nz = 1.0f; r1.nr = 0.0f;
+	world_rt_casing_add_band(&mesh, &r0, &r1, mat_body, 1);
+	r0.z = z1;     r0.r = R_bore; r0.nz = 0.0f; r0.nr = -1.0f;
+	r1.z = z_bore; r1.r = R_bore; r1.nz = 0.0f; r1.nr = -1.0f;
+	world_rt_casing_add_band(&mesh, &r0, &r1, mat_soot, 1);
+	world_rt_casing_add_disc(&mesh, z_bore, R_bore, 1.0f, mat_soot);
+
+	mesh.opaque_count = mesh.triangle_count;
+	if ((size = world_rt_blob(&mesh)) != 0 && (id = world_rt_id_take()) != 0)
+	{
+		halo_world_rt_mesh(id, world_rt.blob, size);
+		world_rt.count_triangles += mesh.triangle_count;
+		world_rt.render_bytes += (unsigned long long)mesh.triangle_count * WORLD_RT_TRIANGLE_BYTES;
+	}
+	world_rt_source_mesh_free(&mesh);
+	world_rt.casing_meshes[slot] = id;
+	world_rt.casing_mesh_defs[slot] = definition_index;
+	return id;
+}
+
+static void world_rt_casings_add(long *count)
+{
+	static struct world_rt_casing casings[WORLD_RT_CASINGS];
+	long casing_count, index;
+
+	if (!world_rt_pt_casings_on())
+		return;
+	casing_count = world_rt_source_casings(casings, WORLD_RT_CASINGS);
+	for (index = 0; index < casing_count && *count < WORLD_RT_INSTANCES; index++)
+	{
+		struct world_rt_casing const *c = &casings[index];
+		struct world_ao_instance *instance;
+		unsigned long mesh;
+		float scale, lift_z = 0.0f;
+		float m[3][3];
+		int axis;
+
+		if (!isfinite(c->position[0] + c->position[1] + c->position[2]))
+			continue;
+		mesh = world_rt_casing_mesh(c->kind, c->definition_index);
+		if (!mesh)
+			continue;
+		scale = c->radius;
+		if (scale < 0.65f) scale = 0.65f;
+		if (scale > 1.80f) scale = 1.80f;
+
+		if (c->at_rest)
+		{
+			/* Settled on ground: lie flat horizontally on the cylinder side. */
+			float yaw = (float)(c->seed & 1023u) * (6.2831853f / 1024.0f) + c->rotation;
+			float cy = cosf(yaw), sy = sinf(yaw);
+			float r_rest = (c->kind == WORLD_RT_CASING_SHOTGUN) ? 0.0044f :
+				(c->kind == WORLD_RT_CASING_WARTHOG) ? 0.0041f :
+				(c->kind == WORLD_RT_CASING_PISTOL) ? 0.0030f : 0.0025f;
+
+			/* local Z -> horizontal (cy, sy, 0); local X -> (-sy, cy, 0); local Y -> (0, 0, 1) */
+			m[0][0] = -sy; m[0][1] = 0.0f; m[0][2] = cy;
+			m[1][0] = cy;  m[1][1] = 0.0f; m[1][2] = sy;
+			m[2][0] = 0.0f; m[2][1] = 1.0f; m[2][2] = 0.0f;
+			lift_z = r_rest * scale;
+		}
+		else
+		{
+			/* Mid-air 3D tumble: deterministic per-casing axis + end-over-end spin + precession. */
+			float a1 = (float)(c->seed & 1023u) * (6.2831853f / 1024.0f) + c->rotation * 1.15f + c->age * 9.0f;
+			float a2 = (float)((c->seed >> 10) & 1023u) * (6.2831853f / 1024.0f) + c->rotation * 0.63f + c->age * 5.5f;
+			float a3 = (float)((c->seed >> 20) & 1023u) * (6.2831853f / 1024.0f) + c->age * 3.0f;
+			float c1 = cosf(a1), s1 = sinf(a1);
+			float c2 = cosf(a2), s2 = sinf(a2);
+			float c3 = cosf(a3), s3 = sinf(a3);
+
+			/* R = Rz(a3) * Ry(a2) * Rx(a1) */
+			m[0][0] = c3 * c2;
+			m[0][1] = c3 * s2 * s1 - s3 * c1;
+			m[0][2] = c3 * s2 * c1 + s3 * s1;
+			m[1][0] = s3 * c2;
+			m[1][1] = s3 * s2 * s1 + c3 * c1;
+			m[1][2] = s3 * s2 * c1 - c3 * s1;
+			m[2][0] = -s2;
+			m[2][1] = c2 * s1;
+			m[2][2] = c2 * c1;
+		}
+
+		instance = world_rt_instance_add(count, mesh, 0, WORLD_RT_OBJECT);
+		if (!instance)
+			break;
+		for (axis = 0; axis < 3; axis++)
+		{
+			instance->transform[axis][0] = m[axis][0] * scale;
+			instance->transform[axis][1] = m[axis][1] * scale;
+			instance->transform[axis][2] = m[axis][2] * scale;
+			instance->transform[axis][3] = c->position[axis] + (axis == 2 ? lift_z : 0.0f);
+		}
+	}
 }
 
 /* (as drawn) a BSP's glows (world_rt_structure_glow): each additive
@@ -4851,6 +5279,7 @@ void world_rt_frame(unsigned long frame)
 	}
 	world_rt_panes_add(&count);
 	world_rt_shards_add(&count);
+	world_rt_casings_add(&count);
 	/* (its glows, the structure's additive surfaces: lt2's bake's) */
 	world_rt_structure_glows_add(&count);
 	static_end = count;
@@ -5717,6 +6146,8 @@ void world_rt_map_unloaded(void)
 			free(world_rt.bsps[bsp_index].glows);
 	}
 	memset(world_rt.bsps, 0, sizeof(world_rt.bsps));
+	memset(world_rt.casing_meshes, 0, sizeof(world_rt.casing_meshes));
+	memset(world_rt.casing_mesh_defs, 0, sizeof(world_rt.casing_mesh_defs));
 	free(world_rt.materials);
 	world_rt.materials = NULL;
 	world_rt.material_count = 0;

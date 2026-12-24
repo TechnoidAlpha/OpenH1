@@ -13,7 +13,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from harness import CHECK_FAILED, build, mutated, read, run  # noqa: E402
 
-CASES = ["arithmetic", "frame", "render", "model", "skin", "permutation", "order", "named", "toggle"]
+CASES = ["arithmetic", "frame", "render", "model", "skin", "permutation", "order", "named", "toggle", "casings"]
 GAME = "port/linux/game/world_rt.c"
 CONTROLS = [
     # a material a draw makes sent with the next frame's, after the draw naming it (a stream's first frame composed

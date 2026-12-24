@@ -256,9 +256,11 @@ int main(void) {
     if (materials.finish_mode == 2) {
         /* Keep the synthetic bake state outside the subsequent finish table sweep. */
         enum { first_fixture = sizeof(cases) / sizeof(*cases) };
-        _Static_assert(first_fixture + 5u <= MATERIALS_MOST, "no room for fixture slots");
+        _Static_assert(first_fixture + 9u <= MATERIALS_MOST, "no room for fixture slots");
         uint32_t idx_alpha = first_fixture, idx_floor = first_fixture + 1u, idx_diel = first_fixture + 2u,
-            idx_hero = first_fixture + 3u, idx_fol = first_fixture + 4u;
+            idx_hero = first_fixture + 3u, idx_fol = first_fixture + 4u,
+            idx_brass = first_fixture + 5u, idx_hull = first_fixture + 6u,
+            idx_soot = first_fixture + 7u, idx_primer = first_fixture + 8u;
         const struct xgpu_pbr_material *pm;
         /* 1. levels/a10/shaders/alpha test: cutout intact, bump.a ignored for specular */
         materials.names[idx_alpha] = strdup("levels/a10/shaders/alpha test");
@@ -326,6 +328,49 @@ int main(void) {
         pm = &materials.pbr[idx_fol];
         assert((pm->flags & PBR_MAT_FOLIAGE) != 0u);
         assert(((pm->plasma_on_rgba8 >> 24u) & PBR_CHAN_HAS_COAT) == 0u);
+        /* 6. 3D ejected bullet & shotgun casings bake into zero-fetch PBR_DOMAIN_CLUTTER */
+        materials.names[idx_brass] = strdup("effects\\\\particles\\\\solid\\\\casing h ar bullet");
+        materials.pbr_eval[idx_brass].mat_kind = 4u;
+        materials.pbr_eval[idx_brass].detail_scale = 1.0f;
+        materials.pbr_eval_mask[idx_brass] = XGPU_PBR_EVAL_HAS_MATERIAL;
+        materials_bake_canonical_pbr_one(idx_brass);
+        pm = &materials.pbr[idx_brass];
+        assert(((pm->header >> PBR_HDR_DOMAIN_SHIFT) & PBR_HDR_DOMAIN_MASK) == PBR_DOMAIN_CLUTTER);
+        assert((pm->flags & (PBR_MAT_VALID | PBR_MAT_IS_CONDUCTOR | PBR_MAT_HAS_SPECULAR)) ==
+            (PBR_MAT_VALID | PBR_MAT_IS_CONDUCTOR | PBR_MAT_HAS_SPECULAR));
+        assert((pm->flags & (PBR_MAT_HAS_CURATED_REFL | PBR_MAT_HAS_CURATED_ROUGH)) == 0u);
+        assert(pm->base_tint_rg == 0u);
+        assert(pm->f0_perp_rg == pbr_pack_f16x2(0.91f, 0.76f));
+
+        materials.names[idx_hull] = strdup("effects\\\\particles\\\\solid\\\\casing h shotgun");
+        materials.pbr_eval[idx_hull].mat_kind = 4u;
+        materials.pbr_eval[idx_hull].detail_scale = 2.0f;
+        materials.pbr_eval_mask[idx_hull] = XGPU_PBR_EVAL_HAS_MATERIAL;
+        materials_bake_canonical_pbr_one(idx_hull);
+        pm = &materials.pbr[idx_hull];
+        assert(((pm->header >> PBR_HDR_DOMAIN_SHIFT) & PBR_HDR_DOMAIN_MASK) == PBR_DOMAIN_CLUTTER);
+        assert((pm->flags & PBR_MAT_IS_CONDUCTOR) == 0u);
+        assert(pm->base_tint_rg == pbr_pack_f16x2(0.36f, 0.016f));
+
+        materials.names[idx_soot] = strdup("effects\\\\particles\\\\solid\\\\casing h pistol");
+        materials.pbr_eval[idx_soot].mat_kind = 4u;
+        materials.pbr_eval[idx_soot].detail_scale = 3.0f;
+        materials.pbr_eval_mask[idx_soot] = XGPU_PBR_EVAL_HAS_MATERIAL;
+        materials_bake_canonical_pbr_one(idx_soot);
+        pm = &materials.pbr[idx_soot];
+        assert(((pm->header >> PBR_HDR_DOMAIN_SHIFT) & PBR_HDR_DOMAIN_MASK) == PBR_DOMAIN_CLUTTER);
+        assert((pm->flags & PBR_MAT_IS_CONDUCTOR) == 0u);
+        assert(pm->f0_perp_b_rough == pbr_pack_f16x2(0.030f, 0.78f));
+
+        materials.names[idx_primer] = strdup("vehicles\\\\warthog\\\\warthog gun casing par");
+        materials.pbr_eval[idx_primer].mat_kind = 4u;
+        materials.pbr_eval[idx_primer].detail_scale = 4.0f;
+        materials.pbr_eval_mask[idx_primer] = XGPU_PBR_EVAL_HAS_MATERIAL;
+        materials_bake_canonical_pbr_one(idx_primer);
+        pm = &materials.pbr[idx_primer];
+        assert(((pm->header >> PBR_HDR_DOMAIN_SHIFT) & PBR_HDR_DOMAIN_MASK) == PBR_DOMAIN_CLUTTER);
+        assert((pm->flags & PBR_MAT_IS_CONDUCTOR) != 0u);
+        assert(pm->f0_perp_rg == pbr_pack_f16x2(0.68f, 0.67f));
     }
     for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
         const struct xgpu_pbr_material *pm;
