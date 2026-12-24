@@ -5405,6 +5405,3381 @@
       "confidence": "low",
       "view": "a30/slots-2#079",
       "why": "One triangle with collapsed UVs and no texture serves the spray emitter. Keep this invisible helper out of the active table."
+    },
+    "characters/captain/shaders/captain_body": {
+      "kind": "soso",
+      "family": "woven_webbing",
+      "roughness": 0.63,
+      "recess": 0.8,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/53",
+      "why": "Uniform folds dominate the atlas. Split the leather belt, buckles and bare hands from cloth."
+    },
+    "characters/captain/shaders/captain_eyes": {
+      "kind": "soso",
+      "family": "control_glass",
+      "roughness": 0.11,
+      "recess": 0.17,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/53",
+      "why": "Use the tight red iris highlight as a low-roughness corneal approximation."
+    },
+    "characters/captain/shaders/captain_head": {
+      "kind": "soso",
+      "family": "skin",
+      "roughness": 0.51,
+      "recess": 0.51,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/53",
+      "why": "Hair and brow shadow are painted into the face. Isolate scalp hair and mouth before adding skin scattering."
+    },
+    "characters/captain/shaders/captain_patches": {
+      "kind": "soso",
+      "family": "woven_webbing",
+      "roughness": 0.68,
+      "recess": 0.68,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/53",
+      "why": "Preserve the cutout medals and stitched rank tape over the tunic."
+    },
+    "characters/crewman/shaders/crewman_body": {
+      "kind": "soso",
+      "family": "woven_webbing",
+      "roughness": 0.64,
+      "recess": 0.81,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused",
+        "multi.b": "change_color"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/54",
+      "why": "Broad cloth dominates the crew suit. Keep the blue uniform mask and red fasteners."
+    },
+    "characters/crewman/shaders/crewman_body_flesh": {
+      "kind": "soso",
+      "family": "skin",
+      "roughness": 0.55,
+      "recess": 0.55,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/54",
+      "why": "The alternate flesh draw shares the crew sheet with a blank red channel."
+    },
+    "characters/cyborg/fp/shaders/armor hands": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.39,
+      "recess": 0.59,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused",
+        "multi.b": "change_color"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/0",
+      "why": "Painted knuckle plates share the glove sheet with rubber. Retain the blue armor mask."
+    },
+    "characters/cyborg/fp/shaders/rubber hands": {
+      "kind": "soso",
+      "family": "rubber",
+      "roughness": 0.56,
+      "recess": 0.78,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused",
+        "multi.b": "change_color"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/0",
+      "why": "Use matte rubber on the hand draw with a broad highlight on stretched folds."
+    },
+    "characters/cyborg/shaders/armor": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.39,
+      "recess": 0.64,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission",
+        "multi.b": "change_color"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/55",
+      "why": "Preserve the Chief color mask and use lacquered armor as the secondary response."
+    },
+    "characters/cyborg/shaders/visor": {
+      "kind": "soso",
+      "family": "control_glass",
+      "roughness": 0.09,
+      "recess": 0.16,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/55",
+      "why": "The visor shares the armor bitmap. Use a smooth opaque dielectric fallback and defer gold optics to the study."
+    },
+    "characters/elite/elite_corpse/shaders/gutted elite torso": {
+      "kind": "soso",
+      "family": "wet_tissue",
+      "roughness": 0.4,
+      "recess": 0.61,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "c10/21",
+      "why": "Split the exposed interior and torn armor around the damaged torso."
+    },
+    "characters/elite/elite_special/shaders/elite special body": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.31,
+      "recess": 0.54,
+      "coat": 0.12,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission",
+        "multi.b": "change_color"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "d40/28",
+      "why": "Separate rank plates, black undersuit, luminous tabs and damage on the special body."
+    },
+    "characters/elite/shaders/elite arms": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.34,
+      "recess": 0.57,
+      "coat": 0.11,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission",
+        "multi.b": "change_color"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a50/33",
+      "why": "Separate gauntlet shell, webbed joints and exposed fingers. Preserve team tint."
+    },
+    "characters/elite/shaders/elite head": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.32,
+      "recess": 0.56,
+      "coat": 0.1,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused",
+        "multi.b": "change_color"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a50/33",
+      "why": "Separate mandibles and folded skin from the smooth helmet. Check variant UVs independently."
+    },
+    "characters/elite/shaders/elite heada": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.32,
+      "recess": 0.56,
+      "coat": 0.1,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused",
+        "multi.b": "change_color"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a50/33",
+      "why": "Separate mandibles and folded skin from the smooth helmet. Check variant UVs independently."
+    },
+    "characters/elite/shaders/elite legs": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.36,
+      "recess": 0.59,
+      "coat": 0.08,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission",
+        "multi.b": "change_color"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a50/33",
+      "why": "Separate polished knee and boot plates from the darker flexible suit on both leg variants."
+    },
+    "characters/elite/shaders/elite legsa": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.36,
+      "recess": 0.59,
+      "coat": 0.08,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission",
+        "multi.b": "change_color"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a50/33",
+      "why": "Separate polished knee and boot plates from the darker flexible suit on both leg variants."
+    },
+    "characters/elite/shaders/elite teeth": {
+      "kind": "soso",
+      "family": "keratin",
+      "roughness": 0.43,
+      "recess": 0.43,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a50/33",
+      "why": "Keep enamel soft and preserve the two-sided tooth silhouettes."
+    },
+    "characters/elite/shaders/elite torso": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.32,
+      "recess": 0.57,
+      "coat": 0.12,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission",
+        "multi.b": "change_color"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a50/33",
+      "why": "Split the breastplate from the dark seal and green ports before adding angular color variation."
+    },
+    "characters/engineer/shaders/engineer bags": {
+      "kind": "soso",
+      "family": "wet_tissue",
+      "roughness": 0.41,
+      "recess": 0.41,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "b30/0",
+      "why": "Separate thin sacs from the rigid retainer rings in the shared organic sheet."
+    },
+    "characters/engineer/shaders/engineer left flank": {
+      "kind": "soso",
+      "family": "wet_tissue",
+      "roughness": 0.38,
+      "recess": 0.61,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "b30/0",
+      "why": "Separate flank skin, cage and illuminated cells using the red and green masks as seeds."
+    },
+    "characters/engineer/shaders/engineer middle-tentacles": {
+      "kind": "soso",
+      "family": "wet_tissue",
+      "roughness": 0.4,
+      "recess": 0.57,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "b30/0",
+      "why": "Check tentacle roots, bands and tips against the flank islands before assigning tissue response."
+    },
+    "characters/flood_captain/shaders/flood_captain": {
+      "kind": "soso",
+      "family": "wet_tissue",
+      "roughness": 0.33,
+      "recess": 0.59,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "d20/8",
+      "why": "Separate swollen tissue, embedded uniform fragments and dark cavities on the captain."
+    },
+    "characters/flood_infection/shaders/flood_infection": {
+      "kind": "soso",
+      "family": "wet_tissue",
+      "roughness": 0.35,
+      "recess": 0.57,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "c10/22",
+      "why": "Separate the thin bladder from hard nodules and the opaque stalk. Retain green routing."
+    },
+    "characters/flood_infection/shaders/infection_tentacles": {
+      "kind": "soso",
+      "family": "wet_tissue",
+      "roughness": 0.45,
+      "recess": 0.45,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "c10/22",
+      "why": "Maintain the tapering alpha strands on the two-sided infection tendrils."
+    },
+    "characters/floodcarrier/shaders/floodcarrier skin": {
+      "kind": "soso",
+      "family": "wet_tissue",
+      "roughness": 0.41,
+      "recess": 0.41,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "d40/29",
+      "why": "Separate distended sacs and dry skin from the wet cavities. Red carries no gloss information."
+    },
+    "characters/floodcombat elite/shaders/floodcombat elite skin": {
+      "kind": "soso",
+      "family": "wet_tissue",
+      "roughness": 0.43,
+      "recess": 0.43,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "c20/12",
+      "why": "Split host armor, growth and exposed muscle on the combat form. Red is empty."
+    },
+    "characters/floodcombat elite/shaders/floodelite_damaged": {
+      "kind": "soso",
+      "family": "wet_tissue",
+      "roughness": 0.39,
+      "recess": 0.39,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "c20/12",
+      "why": "Separate torn suit edges and recessed tissue on the damaged two-sided draw."
+    },
+    "characters/floodcombat_human/shaders/floodhuman": {
+      "kind": "soso",
+      "family": "wet_tissue",
+      "roughness": 0.45,
+      "recess": 0.45,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "c20/13",
+      "why": "Separate fabric and old combat webbing from growths and wet wounds. Keep the dark red mask disabled."
+    },
+    "characters/floodcombat_human/shaders/floodhuman_damaged": {
+      "kind": "soso",
+      "family": "wet_tissue",
+      "roughness": 0.4,
+      "recess": 0.4,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "c20/13",
+      "why": "Preserve the alpha tears and separate the exposed wound from residual cloth."
+    },
+    "characters/grunt/shaders/grunt arms and legs": {
+      "kind": "soso",
+      "family": "skin",
+      "roughness": 0.55,
+      "recess": 0.69,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.b": "change_color"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "b40/26",
+      "why": "Split mottled skin and claws from the bright metal cuff. Preserve the tint mask."
+    },
+    "characters/grunt/shaders/grunt diffuse": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.37,
+      "recess": 0.57,
+      "coat": 0.07,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission",
+        "multi.b": "change_color"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "b40/26",
+      "why": "Separate the respirator and skin from tank plates and straps. Check the two draws against their shared sheet."
+    },
+    "characters/grunt/shaders/grunt head and back": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.37,
+      "recess": 0.57,
+      "coat": 0.07,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission",
+        "multi.b": "change_color"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "b40/26",
+      "why": "Separate the respirator and skin from tank plates and straps. Check the two draws against their shared sheet."
+    },
+    "characters/grunt/shaders/grunt torso": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.38,
+      "recess": 0.59,
+      "coat": 0.06,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission",
+        "multi.b": "change_color"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "b40/26",
+      "why": "Split the chest shell, abdominal hide, vent mesh and luminous edge."
+    },
+    "characters/hunter/shaders/fuel_gun": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.39,
+      "recess": 0.62,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a50/34",
+      "why": "Split emitter, barrel and shielded grip. Keep the tiny green core isolated."
+    },
+    "characters/hunter/shaders/hunter arm and legs": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.39,
+      "recess": 0.59,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a50/34",
+      "why": "Separate the armored limb plates from dark hinge seals and exposed fibers."
+    },
+    "characters/hunter/shaders/hunter arm huge": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.36,
+      "recess": 0.56,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a50/34",
+      "why": "Split the faceted shield, worn edging and support hardware."
+    },
+    "characters/hunter/shaders/hunter head": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.4,
+      "recess": 0.58,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a50/34",
+      "why": "Separate blue helm and eyes from the orange colony strands. Avoid applying a single sheen to both."
+    },
+    "characters/hunter/shaders/hunter torso": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.38,
+      "recess": 0.58,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a50/34",
+      "why": "Split spine tips and flexible orange tissue from the blue back plates."
+    },
+    "characters/jackal/shaders/jackal arms": {
+      "kind": "soso",
+      "family": "skin",
+      "roughness": 0.46,
+      "recess": 0.66,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "c10/23",
+      "why": "Scales and red shield mount share the limb. Preserve the green emitter ring."
+    },
+    "characters/jackal/shaders/jackal eyes": {
+      "kind": "soso",
+      "family": "control_glass",
+      "roughness": 0.12,
+      "recess": 0.19,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "c10/23",
+      "why": "Keep a tight optical response on the eye subpart of the head sheet."
+    },
+    "characters/jackal/shaders/jackal head": {
+      "kind": "soso",
+      "family": "skin",
+      "roughness": 0.51,
+      "recess": 0.7,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "c10/23",
+      "why": "Preserve the head cutouts and broad scaly skin response."
+    },
+    "characters/jackal/shaders/jackal legs": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.45,
+      "recess": 0.64,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "c10/23",
+      "why": "Retain the red plate mask over the darker straps and suit."
+    },
+    "characters/jackal/shaders/jackal torso": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.45,
+      "recess": 0.64,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "c10/23",
+      "why": "Retain the red plate mask over the darker straps and suit."
+    },
+    "characters/jackal/shaders/jackal teeth and spikes": {
+      "kind": "soso",
+      "family": "keratin",
+      "roughness": 0.42,
+      "recess": 0.42,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "c10/23",
+      "why": "Preserve the spike silhouettes and soft keratin response."
+    },
+    "characters/marine/shaders/eyes_charles": {
+      "kind": "soso",
+      "family": "control_glass",
+      "roughness": 0.13,
+      "recess": 0.13,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/56",
+      "why": "The eye draw samples a face atlas. Use uniform corneal roughness independent of facial shadows."
+    },
+    "characters/marine/shaders/eyes_chris": {
+      "kind": "soso",
+      "family": "control_glass",
+      "roughness": 0.13,
+      "recess": 0.13,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/56",
+      "why": "The eye draw samples a face atlas. Use uniform corneal roughness independent of facial shadows."
+    },
+    "characters/marine/shaders/eyes_fred": {
+      "kind": "soso",
+      "family": "control_glass",
+      "roughness": 0.13,
+      "recess": 0.13,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a50/35",
+      "why": "The eye draw samples a face atlas. Use uniform corneal roughness independent of facial shadows."
+    },
+    "characters/marine/shaders/eyes_marcus": {
+      "kind": "soso",
+      "family": "control_glass",
+      "roughness": 0.13,
+      "recess": 0.13,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/56",
+      "why": "The eye draw samples a face atlas. Use uniform corneal roughness independent of facial shadows."
+    },
+    "characters/marine/shaders/eyes_matt": {
+      "kind": "soso",
+      "family": "control_glass",
+      "roughness": 0.13,
+      "recess": 0.13,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/56",
+      "why": "The eye draw samples a face atlas. Use uniform corneal roughness independent of facial shadows."
+    },
+    "characters/marine/shaders/eyes_paul": {
+      "kind": "soso",
+      "family": "control_glass",
+      "roughness": 0.13,
+      "recess": 0.13,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a50/35",
+      "why": "The eye draw samples a face atlas. Use uniform corneal roughness independent of facial shadows."
+    },
+    "characters/marine/shaders/eyes_rob": {
+      "kind": "soso",
+      "family": "control_glass",
+      "roughness": 0.13,
+      "recess": 0.13,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/56",
+      "why": "The eye draw samples a face atlas. Use uniform corneal roughness independent of facial shadows."
+    },
+    "characters/marine/shaders/eyes_shiek": {
+      "kind": "soso",
+      "family": "control_glass",
+      "roughness": 0.13,
+      "recess": 0.13,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/56",
+      "why": "The eye draw samples a face atlas. Use uniform corneal roughness independent of facial shadows."
+    },
+    "characters/marine_armored/shaders/eyes_johnson sarge": {
+      "kind": "soso",
+      "family": "control_glass",
+      "roughness": 0.13,
+      "recess": 0.13,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/56",
+      "why": "The eye draw samples a face atlas. Use uniform corneal roughness independent of facial shadows."
+    },
+    "characters/marine/shaders/face_charles": {
+      "kind": "soso",
+      "family": "skin",
+      "roughness": 0.53,
+      "recess": 0.53,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/56",
+      "why": "The face draw has no useful red gloss. Preserve the skin finish across head permutations."
+    },
+    "characters/marine/shaders/face_chris": {
+      "kind": "soso",
+      "family": "skin",
+      "roughness": 0.53,
+      "recess": 0.53,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/56",
+      "why": "The face draw has no useful red gloss. Preserve the skin finish across head permutations."
+    },
+    "characters/marine/shaders/face_fred": {
+      "kind": "soso",
+      "family": "skin",
+      "roughness": 0.53,
+      "recess": 0.53,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a50/35",
+      "why": "The face draw has no useful red gloss. Preserve the skin finish across head permutations."
+    },
+    "characters/marine/shaders/face_marcus": {
+      "kind": "soso",
+      "family": "skin",
+      "roughness": 0.53,
+      "recess": 0.53,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/56",
+      "why": "The face draw has no useful red gloss. Preserve the skin finish across head permutations."
+    },
+    "characters/marine/shaders/face_matt": {
+      "kind": "soso",
+      "family": "skin",
+      "roughness": 0.53,
+      "recess": 0.53,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/56",
+      "why": "The face draw has no useful red gloss. Preserve the skin finish across head permutations."
+    },
+    "characters/marine/shaders/face_paul": {
+      "kind": "soso",
+      "family": "skin",
+      "roughness": 0.53,
+      "recess": 0.53,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a50/35",
+      "why": "The face draw has no useful red gloss. Preserve the skin finish across head permutations."
+    },
+    "characters/marine/shaders/face_rob": {
+      "kind": "soso",
+      "family": "skin",
+      "roughness": 0.53,
+      "recess": 0.53,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/56",
+      "why": "The face draw has no useful red gloss. Preserve the skin finish across head permutations."
+    },
+    "characters/marine/shaders/face_shiek": {
+      "kind": "soso",
+      "family": "skin",
+      "roughness": 0.53,
+      "recess": 0.53,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/56",
+      "why": "The face draw has no useful red gloss. Preserve the skin finish across head permutations."
+    },
+    "characters/marine_armored/shaders/face_johnson sarge": {
+      "kind": "soso",
+      "family": "skin",
+      "roughness": 0.53,
+      "recess": 0.53,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/56",
+      "why": "The face draw has no useful red gloss. Preserve the skin finish across head permutations."
+    },
+    "characters/marine/shaders/marine_body": {
+      "kind": "soso",
+      "family": "woven_webbing",
+      "roughness": 0.67,
+      "recess": 0.67,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a50/35",
+      "why": "Fatigues dominate the field uniform. Leave pocket and belt separation to the human study."
+    },
+    "characters/marine/shaders/marine_body johnson": {
+      "kind": "soso",
+      "family": "woven_webbing",
+      "roughness": 0.67,
+      "recess": 0.67,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a50/35",
+      "why": "Fatigues dominate the field uniform. Leave pocket and belt separation to the human study."
+    },
+    "characters/marine/shaders/marine_hats": {
+      "kind": "soso",
+      "family": "woven_webbing",
+      "roughness": 0.72,
+      "recess": 0.72,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/56",
+      "why": "The cap sheet mixes embroidered insignia and faded canvas. Use broad cloth sheen."
+    },
+    "characters/marine_armored/shaders/gutted torso": {
+      "kind": "soso",
+      "family": "scorched_paint",
+      "roughness": 0.56,
+      "recess": 0.77,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/56",
+      "why": "Separate torn armor, inner fabric and exposed tissue on this distinct casualty tag."
+    },
+    "characters/marine_armored/shaders/marine_arms": {
+      "kind": "soso",
+      "family": "woven_webbing",
+      "roughness": 0.59,
+      "recess": 0.77,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/56",
+      "why": "Matte sleeves share the atlas with the elbow pieces. Retain the separate red response across both variants."
+    },
+    "characters/marine_armored/shaders/marine_arms_johnson": {
+      "kind": "soso",
+      "family": "woven_webbing",
+      "roughness": 0.59,
+      "recess": 0.77,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/56",
+      "why": "Matte sleeves share the atlas with the elbow pieces. Retain the separate red response across both variants."
+    },
+    "characters/marine_armored/shaders/marine_helmet": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.43,
+      "recess": 0.65,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/56",
+      "why": "Use worn paint on stamped shell, keeping the bright fasteners and the existing alpha behavior."
+    },
+    "characters/marine_armored/shaders/marine_helmet_hires": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.43,
+      "recess": 0.65,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "c10/24",
+      "why": "Use worn paint on stamped shell, keeping the bright fasteners and the existing alpha behavior."
+    },
+    "characters/marine_armored/shaders/marine_helmet_hud_hires": {
+      "kind": "soso",
+      "family": "light_diffuser",
+      "roughness": 0.36,
+      "recess": 0.36,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "c10/24",
+      "why": "Keep the green HUD cutout separate from helmet paint and preserve its two-sided coverage."
+    },
+    "characters/marine_armored/shaders/marine_legs": {
+      "kind": "soso",
+      "family": "woven_webbing",
+      "roughness": 0.62,
+      "recess": 0.81,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/56",
+      "why": "Cloth and knee pads share red variation. Use a restrained textile fallback."
+    },
+    "characters/marine_armored/shaders/marine_torso": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.47,
+      "recess": 0.66,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/56",
+      "why": "The vest mixes dull pouches and harder plate edges. Keep the human wear pass authoritative."
+    },
+    "characters/monitor/shaders/monitor": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.35,
+      "recess": 0.6,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "c10/25",
+      "why": "Split the luminous eye, blue channels, metal rings and recessed mechanical body."
+    },
+    "characters/pilot/shaders/pilot_body": {
+      "kind": "soso",
+      "family": "woven_webbing",
+      "roughness": 0.63,
+      "recess": 0.78,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/57",
+      "why": "Use flight suit webbing as the baseline on the combined suit and head sheet."
+    },
+    "characters/pilot/shaders/teeth pilot": {
+      "kind": "soso",
+      "family": "keratin",
+      "roughness": 0.39,
+      "recess": 0.39,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/57",
+      "why": "Keep the tooth strip coverage and low-intensity enamel sheen."
+    },
+    "characters/sentinel/shaders/sentinel_metal": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.38,
+      "recess": 0.63,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "c40/6",
+      "why": "Separate gray plates, dark mechanical gaps, lens and glowing gun ports."
+    },
+    "vehicles/banshee/shaders/banshee": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.31,
+      "recess": 0.56,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission",
+        "multi.b": "change_color"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a30/19",
+      "why": "Retain the multicolor wing mask and soft shell recesses on the intact aircraft."
+    },
+    "vehicles/banshee/shaders/banshee_burned": {
+      "kind": "soso",
+      "family": "scorched_paint",
+      "roughness": 0.58,
+      "recess": 0.82,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a30/19",
+      "why": "Broaden the damaged shell reflection and keep carbon deposits dark."
+    },
+    "vehicles/c gun turret/shaders/gun turret base": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.35,
+      "recess": 0.56,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission",
+        "multi.b": "change_color"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a50/36",
+      "why": "Retain blue tint and green accents on the dedicated turret base and gun."
+    },
+    "vehicles/c gun turret/shaders/gun turret weapon": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.35,
+      "recess": 0.56,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission",
+        "multi.b": "change_color"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a50/36",
+      "why": "Retain blue tint and green accents on the dedicated turret base and gun."
+    },
+    "vehicles/c_dropship/shaders/c_dropship": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.34,
+      "recess": 0.59,
+      "coat": 0.09,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission",
+        "multi.b": "change_color"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a30/20",
+      "why": "Split the Spirit wing shell, ribbed door tracks, troop bay and lights. Match Fresnel and body draws."
+    },
+    "vehicles/c_dropship/shaders/c_dropship_fresnel": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.34,
+      "recess": 0.59,
+      "coat": 0.09,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission",
+        "multi.b": "change_color"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a30/20",
+      "why": "Split the Spirit wing shell, ribbed door tracks, troop bay and lights. Match Fresnel and body draws."
+    },
+    "vehicles/fighterbomber/shaders/fb_cockpit_floor": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.55,
+      "recess": 0.66,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/58",
+      "why": "Keep cockpit tread panels matte with a weak red response."
+    },
+    "vehicles/fighterbomber/shaders/fb_cockpit_metal": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.42,
+      "recess": 0.64,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/58",
+      "why": "Separate cockpit framework, padded panels and small indicator recesses."
+    },
+    "vehicles/fighterbomber/shaders/fb_console": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.42,
+      "recess": 0.64,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/58",
+      "why": "Separate cockpit framework, padded panels and small indicator recesses."
+    },
+    "vehicles/fighterbomber/shaders/fb_computers": {
+      "kind": "soso",
+      "family": "light_diffuser",
+      "roughness": 0.38,
+      "recess": 0.53,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/58",
+      "why": "Isolate crisp amber and blue readouts from the dark bezel and physical keys."
+    },
+    "vehicles/fighterbomber/shaders/fb_hull": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.47,
+      "recess": 0.67,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/58",
+      "why": "Split painted hull, dark intakes, underside bays and hot exhaust strip."
+    },
+    "vehicles/fighterbomber/shaders/fb_ramp_floor": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.54,
+      "recess": 0.66,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/58",
+      "why": "The ramp floor occupies a matte panel section. Let the red mask lift worn edges."
+    },
+    "vehicles/fighterbomber/shaders/fb_ramp_metal": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.47,
+      "recess": 0.66,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/58",
+      "why": "Separate ramp hinges, light inserts and infill panels."
+    },
+    "vehicles/fighterbomber/shaders/fb_seats": {
+      "kind": "soso",
+      "family": "rubber",
+      "roughness": 0.63,
+      "recess": 0.8,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/58",
+      "why": "Seat cushions use their own draw. Keep broad vinyl sheen."
+    },
+    "vehicles/ghost/shaders/damaged ghost hull metal": {
+      "kind": "soso",
+      "family": "scorched_paint",
+      "roughness": 0.53,
+      "recess": 0.82,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "b30/24",
+      "why": "Separate damaged Ghost shell, burnt cavities, saddle and bare hardware on the wreck variant."
+    },
+    "vehicles/ghost/shaders/damaged ghost self illuminated": {
+      "kind": "soso",
+      "family": "scorched_paint",
+      "roughness": 0.7,
+      "recess": 0.7,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "b30/24",
+      "why": "The damaged light draw has zero green. Keep the dead insert matte and preserve the unlit state."
+    },
+    "vehicles/ghost/shaders/ghost hull diffuse shine": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.33,
+      "recess": 0.57,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "b30/24",
+      "why": "Keep the dedicated Ghost finish on shell and saddle. Preserve the red insert mask."
+    },
+    "vehicles/ghost/shaders/ghost hull metal": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.33,
+      "recess": 0.57,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "b30/24",
+      "why": "Keep the dedicated Ghost finish on shell and saddle. Preserve the red insert mask."
+    },
+    "vehicles/ghost/shaders/ghost self illuminated": {
+      "kind": "soso",
+      "family": "light_diffuser",
+      "roughness": 0.38,
+      "recess": 0.38,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused",
+        "multi.g": "emission"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "b30/24",
+      "why": "Keep the separate drive light draw and its green channel independent of plate gloss."
+    },
+    "vehicles/lifepod/shaders/interior_metal": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.44,
+      "recess": 0.66,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/59",
+      "why": "Split the interior frame, warning panel, inset hardware and lighting."
+    },
+    "vehicles/lifepod/shaders/interior_seats": {
+      "kind": "soso",
+      "family": "rubber",
+      "roughness": 0.53,
+      "recess": 0.72,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/59",
+      "why": "Separate the seat cushion, harness and rigid bracket across the shared cabin sheet."
+    },
+    "vehicles/lifepod/shaders/interior_vinyl": {
+      "kind": "soso",
+      "family": "rubber",
+      "roughness": 0.57,
+      "recess": 0.74,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/59",
+      "why": "The dedicated vinyl subpart takes a broad soft sheen."
+    },
+    "vehicles/lifepod/shaders/lifepod_hull": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.46,
+      "recess": 0.66,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/60",
+      "why": "Separate white hull, window recesses, thrusters and service doors. Transfer the zone split to the lower LOD."
+    },
+    "vehicles/lifepod/shaders/lifepod_hull_lod": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.46,
+      "recess": 0.66,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a30/18",
+      "why": "Separate white hull, window recesses, thrusters and service doors. Transfer the zone split to the lower LOD."
+    },
+    "vehicles/lifepod_entry/shaders/lifepod_burn": {
+      "kind": "soso",
+      "family": "scorched_paint",
+      "roughness": 0.57,
+      "recess": 0.81,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/61",
+      "why": "Separate glowing entry damage from leading-edge soot and surviving paint."
+    },
+    "vehicles/pelican/shaders/bay_cargo_net": {
+      "kind": "soso",
+      "family": "woven_webbing",
+      "roughness": 0.67,
+      "recess": 0.83,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/62",
+      "why": "Preserve the cargo webbing cutout and a rough woven response."
+    },
+    "vehicles/pelican/shaders/bay_floor": {
+      "kind": "soso",
+      "family": "rubber",
+      "roughness": 0.65,
+      "recess": 0.65,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/62",
+      "why": "Use a matte floor pad on the separate bay deck with existing alpha coverage."
+    },
+    "vehicles/pelican/shaders/cockpit": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.44,
+      "recess": 0.65,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/62",
+      "why": "Retain the cockpit panel response and instrument lighting."
+    },
+    "vehicles/pelican/shaders/decals": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.56,
+      "recess": 0.56,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/62",
+      "why": "Retain alpha lettering with flat ink response on the hull."
+    },
+    "vehicles/pelican/shaders/hull": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.48,
+      "recess": 0.67,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/62",
+      "why": "Preserve the Pelican program and Trial A. Keep the stock olive hull as a soft secondary finish."
+    },
+    "vehicles/pelican/shaders/pelican_bay": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.47,
+      "recess": 0.66,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/62",
+      "why": "Retain the dedicated bay profile over equipment, lamps and net openings."
+    },
+    "vehicles/scorpion/shaders/headlight": {
+      "kind": "soso",
+      "family": "light_diffuser",
+      "roughness": 0.29,
+      "recess": 0.29,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused",
+        "multi.g": "emission"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/63",
+      "why": "Use uniform headlamp optics on the dedicated light draw."
+    },
+    "vehicles/scorpion/shaders/hull_darkened": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.63,
+      "recess": 0.63,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/63",
+      "why": "Keep the dark and nonreflective Scorpion faces uniformly matte, including the double-sided cut."
+    },
+    "vehicles/scorpion/shaders/hull_double%": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.63,
+      "recess": 0.63,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "bloodgulch/9",
+      "why": "Keep the dark and nonreflective Scorpion faces uniformly matte, including the double-sided cut."
+    },
+    "vehicles/scorpion/shaders/hull_non_reflective": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.63,
+      "recess": 0.63,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/63",
+      "why": "Keep the dark and nonreflective Scorpion faces uniformly matte, including the double-sided cut."
+    },
+    "vehicles/scorpion/shaders/hull_reflective": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.42,
+      "recess": 0.63,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/63",
+      "why": "Preserve the highlighted paint edges on the reflective Scorpion draw."
+    },
+    "vehicles/scorpion/shaders/tread_left": {
+      "kind": "soso",
+      "family": "rough_steel",
+      "roughness": 0.52,
+      "recess": 0.69,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/63",
+      "why": "Keep matched worn steel sheen and rough recessed gaps on both tracks."
+    },
+    "vehicles/scorpion/shaders/tread_right": {
+      "kind": "soso",
+      "family": "rough_steel",
+      "roughness": 0.52,
+      "recess": 0.69,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/63",
+      "why": "Keep matched worn steel sheen and rough recessed gaps on both tracks."
+    },
+    "vehicles/warthog/shaders/decal buttons": {
+      "kind": "soso",
+      "family": "light_diffuser",
+      "roughness": 0.39,
+      "recess": 0.39,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/64",
+      "why": "Preserve dashboard markings and sensor readout visibility."
+    },
+    "vehicles/warthog/shaders/decal sensor": {
+      "kind": "soso",
+      "family": "light_diffuser",
+      "roughness": 0.39,
+      "recess": 0.39,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/64",
+      "why": "Preserve dashboard markings and sensor readout visibility."
+    },
+    "vehicles/warthog/shaders/warthog chain gun": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.39,
+      "recess": 0.6,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/64",
+      "why": "Preserve barrel and receiver polish differences on the chain gun."
+    },
+    "vehicles/warthog/shaders/warthog hull": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.43,
+      "recess": 0.65,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission",
+        "multi.b": "change_color"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/64",
+      "why": "Keep Warthog paint, masked details and authored light routing."
+    },
+    "vehicles/warthog/shaders/warthog tires": {
+      "kind": "soso",
+      "family": "rubber",
+      "roughness": 0.61,
+      "recess": 0.85,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/64",
+      "why": "Tread blocks dominate the tire sheet. Use a rough rubber baseline."
+    },
+    "vehicles/wraith/shaders/wraith burned diffuse": {
+      "kind": "soso",
+      "family": "scorched_paint",
+      "roughness": 0.57,
+      "recess": 0.83,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a50/37",
+      "why": "Separate scorched Wraith shell, bare internal chassis and residual glow across the wreck states."
+    },
+    "vehicles/wraith/shaders/wraith_burned": {
+      "kind": "soso",
+      "family": "scorched_paint",
+      "roughness": 0.57,
+      "recess": 0.83,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a50/37",
+      "why": "Separate scorched Wraith shell, bare internal chassis and residual glow across the wreck states."
+    },
+    "vehicles/wraith/shaders/wraith_destroyed": {
+      "kind": "soso",
+      "family": "scorched_paint",
+      "roughness": 0.57,
+      "recess": 0.83,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a30/19",
+      "why": "Separate scorched Wraith shell, bare internal chassis and residual glow across the wreck states."
+    },
+    "vehicles/wraith/shaders/wraith diffuse": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.34,
+      "recess": 0.56,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a50/37",
+      "why": "Keep the Wraith glazed shell and red trim contrast on both intact draws."
+    },
+    "vehicles/wraith/shaders/wraith shiny": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.34,
+      "recess": 0.56,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a50/37",
+      "why": "Keep the Wraith glazed shell and red trim contrast on both intact draws."
+    },
+    "weapons/assault rifle/fp/shaders/display": {
+      "kind": "soso",
+      "family": "light_diffuser",
+      "roughness": 0.34,
+      "recess": 0.34,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused",
+        "multi.g": "emission"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/65",
+      "why": "The AR counter has a green mask and blank red. Keep its diffuser even."
+    },
+    "weapons/assault rifle/fp/shaders/grip": {
+      "kind": "soso",
+      "family": "rubber",
+      "roughness": 0.58,
+      "recess": 0.8,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/65",
+      "why": "Use soft molded rubber on the separate grip."
+    },
+    "weapons/assault rifle/fp/shaders/gun": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.4,
+      "recess": 0.64,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/65",
+      "why": "Keep the brushed receiver and barrel in the FP recipe with restrained fallback metal."
+    },
+    "weapons/assault rifle/shaders/ar lod": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.48,
+      "recess": 0.64,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/65",
+      "why": "Project receiver, stock and grip zones onto the distinct world rifle sheet."
+    },
+    "weapons/ball/shaders/bone": {
+      "kind": "soso",
+      "family": "keratin",
+      "roughness": 0.57,
+      "recess": 0.73,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "beavercreek/0",
+      "why": "Dry bone dominates the objective. Avoid treating painted sockets as actual cavities."
+    },
+    "weapons/energy sword/shaders/es handle": {
+      "kind": "soso",
+      "family": "dark_composite",
+      "roughness": 0.48,
+      "recess": 0.48,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a50/0",
+      "why": "Separate the dark hilt, metal guard and blue energy insert."
+    },
+    "weapons/flag/fp/shaders/flag fp": {
+      "kind": "soso",
+      "family": "rough_steel",
+      "roughness": 0.45,
+      "recess": 0.61,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "beavercreek/0",
+      "why": "The narrow flag pole strip uses a two-tone red mask over brushed metal."
+    },
+    "weapons/flag/shaders/flag blade": {
+      "kind": "soso",
+      "family": "polished_alloy",
+      "roughness": 0.29,
+      "recess": 0.48,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "beavercreek/0",
+      "why": "The standard hardware shares a gilded plate atlas. Preserve metal continuity around the handle."
+    },
+    "weapons/flag/shaders/flag brightmetal": {
+      "kind": "soso",
+      "family": "polished_alloy",
+      "roughness": 0.29,
+      "recess": 0.48,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "beavercreek/0",
+      "why": "The standard hardware shares a gilded plate atlas. Preserve metal continuity around the handle."
+    },
+    "weapons/flag/shaders/flag handle": {
+      "kind": "soso",
+      "family": "polished_alloy",
+      "roughness": 0.29,
+      "recess": 0.48,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "beavercreek/0",
+      "why": "The standard hardware shares a gilded plate atlas. Preserve metal continuity around the handle."
+    },
+    "weapons/flamethrower/shaders/ft ammo": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.45,
+      "recess": 0.66,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "beavercreek/0",
+      "why": "Separate pressure vessel, hoses, gauges and receiver on the common flamethrower sheet."
+    },
+    "weapons/flamethrower/shaders/ft gun": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.45,
+      "recess": 0.66,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "beavercreek/0",
+      "why": "Separate pressure vessel, hoses, gauges and receiver on the common flamethrower sheet."
+    },
+    "weapons/flamethrower/shaders/ft decals": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.58,
+      "recess": 0.58,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "beavercreek/0",
+      "why": "Preserve the tiny pressure lettering in coverage alpha."
+    },
+    "weapons/frag grenade/shaders/frag decal": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.59,
+      "recess": 0.59,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/66",
+      "why": "Keep the frag stencil independent of grenade metal and plastic."
+    },
+    "weapons/frag grenade/shaders/frag metal": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.46,
+      "recess": 0.65,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/66",
+      "why": "Retain the olive painted canister and worn lip."
+    },
+    "weapons/frag grenade/shaders/frag plastic": {
+      "kind": "soso",
+      "family": "dark_composite",
+      "roughness": 0.56,
+      "recess": 0.72,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/66",
+      "why": "Keep the dark safety lever grip matte."
+    },
+    "weapons/fuel rod gun/shaders/fuel rod ammo": {
+      "kind": "soso",
+      "family": "light_diffuser",
+      "roughness": 0.36,
+      "recess": 0.52,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a30/0",
+      "why": "The projectile draw uses an isolated luminous charge. Preserve the green mask."
+    },
+    "weapons/fuel rod gun/shaders/fuel rod case": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.41,
+      "recess": 0.63,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "c40/0",
+      "why": "Split the gold casing, emitter tube and dark mechanisms of the carried gun."
+    },
+    "weapons/fuel rod gun/shaders/fuel rod metal": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.41,
+      "recess": 0.63,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "c40/0",
+      "why": "Split the gold casing, emitter tube and dark mechanisms of the carried gun."
+    },
+    "weapons/fuel rod gun/shaders/fuel rod dull": {
+      "kind": "soso",
+      "family": "dark_composite",
+      "roughness": 0.61,
+      "recess": 0.61,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "c40/0",
+      "why": "Use a restrained finish on the separate dark insert."
+    },
+    "weapons/gravity rifle/shaders/gravity rifle dull": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.43,
+      "recess": 0.61,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "beavercreek/0",
+      "why": "Separate painted gold trim from rubber recesses and the central window on the gravity rifle."
+    },
+    "weapons/gravity rifle/shaders/gravity rifle shell": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.43,
+      "recess": 0.61,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "beavercreek/0",
+      "why": "Separate painted gold trim from rubber recesses and the central window on the gravity rifle."
+    },
+    "weapons/gravity rifle/shaders/gravity rifle luminous": {
+      "kind": "soso",
+      "family": "light_diffuser",
+      "roughness": 0.43,
+      "recess": 0.43,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "beavercreek/0",
+      "why": "Keep the light inset even. Green is empty in the sampled multipurpose bitmap."
+    },
+    "weapons/needler/shaders/needler dull": {
+      "kind": "soso",
+      "family": "dark_composite",
+      "roughness": 0.52,
+      "recess": 0.72,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a50/38",
+      "why": "Use dark composite for the recessed Needler surfaces."
+    },
+    "weapons/needler/shaders/needler gun": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.34,
+      "recess": 0.56,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a50/38",
+      "why": "Preserve the FP shell finish and the separate emissive mask on the shared tag."
+    },
+    "weapons/needler/shaders/needler lod": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.43,
+      "recess": 0.43,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a50/38",
+      "why": "Transfer spine channels and blue shell zones to the world Needler atlas."
+    },
+    "weapons/pistol/fp/shaders/black": {
+      "kind": "soso",
+      "family": "dark_composite",
+      "roughness": 0.54,
+      "recess": 0.54,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/67",
+      "why": "Keep the black pistol subpart subdued beside the slide."
+    },
+    "weapons/pistol/fp/shaders/bullet": {
+      "kind": "soso",
+      "family": "polished_alloy",
+      "roughness": 0.27,
+      "recess": 0.27,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/0",
+      "why": "Use a metallic fallback for the bright cartridge. Avoid reinforcing the painted highlight."
+    },
+    "weapons/pistol/fp/shaders/silver": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.34,
+      "recess": 0.58,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a10/67",
+      "why": "The silver slide shares the black pistol sheet. Use a satin oxide baseline under R42."
+    },
+    "weapons/pistol/shaders/p lod": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.45,
+      "recess": 0.63,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a10/67",
+      "why": "Transfer slide, dark handle and sight zones to the world pistol atlas."
+    },
+    "weapons/plasma grenade/shaders/pg body": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.39,
+      "recess": 0.54,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "c40/7",
+      "why": "Separate blue grenade shell, etched coil and seal from the luminous seams."
+    },
+    "weapons/plasma grenade/shaders/pg button": {
+      "kind": "soso",
+      "family": "dark_composite",
+      "roughness": 0.44,
+      "recess": 0.59,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "c40/7",
+      "why": "Use soft composite on the separate activation pad."
+    },
+    "weapons/plasma grenade/shaders/pg light": {
+      "kind": "soso",
+      "family": "light_diffuser",
+      "roughness": 0.32,
+      "recess": 0.32,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused",
+        "multi.g": "emission"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "c40/7",
+      "why": "The green light strip has its own draw. Preserve emission routing."
+    },
+    "weapons/plasma pistol/shaders/pp dull": {
+      "kind": "soso",
+      "family": "dark_composite",
+      "roughness": 0.54,
+      "recess": 0.7,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "c10/26",
+      "why": "Retain dark grip and recess roughness on the plasma pistol."
+    },
+    "weapons/plasma pistol/shaders/pp lod": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.4,
+      "recess": 0.56,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "c10/26",
+      "why": "Transfer the shell, grips and bright blue conduits to the world pistol sheet."
+    },
+    "weapons/plasma pistol/shaders/pp luminous": {
+      "kind": "soso",
+      "family": "light_diffuser",
+      "roughness": 0.33,
+      "recess": 0.33,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused",
+        "multi.g": "emission"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "c10/26",
+      "why": "Keep the charge indicator even across the primary and world draws."
+    },
+    "weapons/plasma pistol/shaders/pp shiney": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.32,
+      "recess": 0.55,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "c10/26",
+      "why": "Preserve the tighter reflection on the blue upper casing."
+    },
+    "weapons/plasma rifle/fp/shaders/amber": {
+      "kind": "soso",
+      "family": "light_diffuser",
+      "roughness": 0.33,
+      "recess": 0.51,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "emission"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a50/39",
+      "why": "The amber insert has a dedicated optical draw within the rifle."
+    },
+    "weapons/plasma rifle/fp/shaders/dull": {
+      "kind": "soso",
+      "family": "dark_composite",
+      "roughness": 0.55,
+      "recess": 0.73,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a50/39",
+      "why": "Keep the flexible rear and recessed panels matte."
+    },
+    "weapons/plasma rifle/fp/shaders/gun": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.32,
+      "recess": 0.54,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a50/39",
+      "why": "Use glossy blue casing with masked dark inserts."
+    },
+    "weapons/plasma rifle/fp/shaders/luminous": {
+      "kind": "soso",
+      "family": "light_diffuser",
+      "roughness": 0.34,
+      "recess": 0.34,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused",
+        "multi.g": "emission"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a50/39",
+      "why": "Preserve the luminous rifle strip and suppress red modulation on the light."
+    },
+    "weapons/plasma rifle/shaders/pr lod": {
+      "kind": "soso",
+      "family": "violet_enamel",
+      "roughness": 0.4,
+      "recess": 0.58,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "a50/39",
+      "why": "Separate the blue prongs, central seals and energy channels on the world sheet."
+    },
+    "weapons/rocket launcher/projectile/shaders/rocket launcher hull": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.53,
+      "recess": 0.68,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "b30/0",
+      "why": "The projectile body has a dark stripe and orange paint with minimal red variation."
+    },
+    "weapons/rocket launcher/shaders/rocket launcher body": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.46,
+      "recess": 0.65,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "b30/25",
+      "why": "Retain the rocket receiver finish across the shared draw."
+    },
+    "weapons/rocket launcher/shaders/rocket launcher decal": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.57,
+      "recess": 0.57,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "b30/25",
+      "why": "Keep the white SPNKr instructions legible through the alpha stencil."
+    },
+    "weapons/rocket launcher/shaders/rocket launcher ends": {
+      "kind": "soso",
+      "family": "dark_composite",
+      "roughness": 0.69,
+      "recess": 0.69,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "b30/25",
+      "why": "The end cap has a painted dark aperture. Keep the surround matte."
+    },
+    "weapons/rocket launcher/shaders/rocket launcher grip": {
+      "kind": "soso",
+      "family": "rubber",
+      "roughness": 0.61,
+      "recess": 0.78,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "b30/25",
+      "why": "Preserve the dark rubber grip response."
+    },
+    "weapons/rocket launcher/shaders/rocket launcher tubes": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.41,
+      "recess": 0.62,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "b30/25",
+      "why": "Keep the cylindrical launcher tubes satin."
+    },
+    "weapons/shotgun/shaders/shotgun decal": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.55,
+      "recess": 0.55,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage",
+        "multi.r": "unused",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "c10/27",
+      "why": "Use printed lettering coverage on the separate gauge plate."
+    },
+    "weapons/shotgun/shaders/shotgun gun": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.43,
+      "recess": 0.64,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "c10/27",
+      "why": "Preserve the pump and barrel separation under the shotgun study."
+    },
+    "weapons/shotgun/shaders/shotgun light": {
+      "kind": "soso",
+      "family": "light_diffuser",
+      "roughness": 0.34,
+      "recess": 0.34,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "unused",
+        "multi.g": "emission"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "c10/27",
+      "why": "Keep the tiny front sight luminous insert independent of the barrel."
+    },
+    "weapons/shotgun/shaders/shotgun shell": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.49,
+      "recess": 0.63,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "beavercreek/0",
+      "why": "Use a coated shell baseline on the FP reload subpart."
+    },
+    "weapons/shotgun/shaders/shotgun_card": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.51,
+      "recess": 0.66,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular"
+      },
+      "status": "review",
+      "confidence": "medium",
+      "view": "c10/27",
+      "why": "Transfer barrel, pump and sight zones to the world shotgun card."
+    },
+    "weapons/sniper rifle/shaders/sniper rifle decal": {
+      "kind": "soso",
+      "family": "paint",
+      "roughness": 0.51,
+      "recess": 0.51,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "coverage",
+        "multi.r": "unused",
+        "multi.g": "emission"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a30/21",
+      "why": "Retain the cutout reticle and green scale on the sniper detail pass."
+    },
+    "weapons/sniper rifle/shaders/sniper rifle grip": {
+      "kind": "soso",
+      "family": "rubber",
+      "roughness": 0.56,
+      "recess": 0.76,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a30/21",
+      "why": "Preserve the molded sniper grip under R9."
+    },
+    "weapons/sniper rifle/shaders/sniper rifle metal": {
+      "kind": "soso",
+      "family": "oxide_finish",
+      "roughness": 0.41,
+      "recess": 0.62,
+      "coat": 0,
+      "arch_faction": "none",
+      "arch_archetype": "none",
+      "channels": {
+        "base.rgb": "albedo",
+        "base.a": "unused",
+        "multi.r": "specular",
+        "multi.g": "unused"
+      },
+      "status": "review",
+      "confidence": "high",
+      "view": "a30/21",
+      "why": "Keep the receiver satin and the scope housing dark under R9."
     }
   },
   "manual": {}

@@ -240,5 +240,49 @@
     "conductor": false,
     "arch_faction": "none",
     "arch_archetype": "none"
+  },
+  "skin": {
+    "roughness": 0.53,
+    "range": [
+      0.32,
+      0.8
+    ],
+    "f0": 0.028,
+    "conductor": false,
+    "arch_faction": "none",
+    "arch_archetype": "none"
+  },
+  "wet_tissue": {
+    "roughness": 0.38,
+    "range": [
+      0.23,
+      0.72
+    ],
+    "f0": 0.028,
+    "conductor": false,
+    "arch_faction": "none",
+    "arch_archetype": "none"
+  },
+  "rubber": {
+    "roughness": 0.65,
+    "range": [
+      0.38,
+      0.9
+    ],
+    "f0": 0.038,
+    "conductor": false,
+    "arch_faction": "none",
+    "arch_archetype": "none"
+  },
+  "keratin": {
+    "roughness": 0.45,
+    "range": [
+      0.26,
+      0.79
+    ],
+    "f0": 0.035,
+    "conductor": false,
+    "arch_faction": "none",
+    "arch_archetype": "none"
   }
 }
