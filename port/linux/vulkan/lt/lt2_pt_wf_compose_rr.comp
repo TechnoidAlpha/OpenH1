@@ -865,6 +865,8 @@ void main()
                     bool is_spec;
                     float ray_dist;
                     wf_result_read(idx, rgb, is_spec, ray_dist);
+                    if (ray_count == 1u)
+                        is_spec_traced = is_spec;
                     if (ray_dist > 0.0 && is_spec && spec_hit_distance == 0.0)
                         spec_hit_distance = ray_dist;
                     if (!any(isnan(rgb)) && !any(isinf(rgb)))

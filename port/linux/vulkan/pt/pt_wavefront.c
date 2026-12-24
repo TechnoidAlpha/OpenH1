@@ -846,12 +846,17 @@ int pt_wf_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], i
 		int adaptive_cfg = pt_config_get()->adaptive_rate;
 		int adaptive_mode = 0;
 
-		if (use_ser_inline_raygen && (wf.seed[3] & 1u) != 0u)
+		if ((wf.seed[3] & 1u) != 0u && (use_ser_inline_raygen ||
+			(!use_restir_gi && !use_restir_spec && use_fused_resolve &&
+			 !use_checker_di && !use_quad_di && !half_res_buf &&
+			 !lt2_pt.probe_xy && lt2_pt.samples == 0)))
 		{
 			if (adaptive_cfg >= 0)
 				adaptive_mode = adaptive_cfg;
-			else if ((uint64_t)rect_w * (uint64_t)rect_h >= 4000000u)
+			else if (use_ser_inline_raygen && (uint64_t)rect_w * (uint64_t)rect_h >= 4000000u)
 				adaptive_mode = 2;
+			else if (!use_ser_inline_raygen && (uint64_t)rect_w * (uint64_t)rect_h >= 800000u)
+				adaptive_mode = 1;
 		}
 
 		wf.read[2] = layout.use_secondary ? lt2_pt.secondary_candidates : 4;

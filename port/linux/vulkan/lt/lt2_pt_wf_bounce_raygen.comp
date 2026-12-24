@@ -15,6 +15,7 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_shuffle : enable
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
 #define WF_HAVE_FP16 1
 #define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
@@ -37,6 +38,13 @@ layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0xFFFFFFFFu;
 #define SPEC_RAY_SORT      ((LT2_SPEC_FLAGS & 2u) != 0u)
 #define SPEC_RR            ((LT2_SPEC_FLAGS & 4u) != 0u)
 #define SPEC_QUAD_HALF_MAT ((LT2_SPEC_FLAGS & 0x80000008u) == 8u)
+
+#ifndef WF_READ_FLAG_ADAPTIVE_BOUNCE
+#define WF_READ_FLAG_ADAPTIVE_BOUNCE 16384
+#endif
+#ifndef WF_READ_FLAG_ADAPTIVE_QUAD
+#define WF_READ_FLAG_ADAPTIVE_QUAD   32768
+#endif
 
 shared uint s_bucket_base[WF_RAY_BUCKETS];
 shared uint s_hist[WF_RAY_SORT_BINS];
@@ -227,6 +235,7 @@ void main()
     bool zero_spec_draw = false;
     bool saw_sky = false;
     bool skip_pmap = false;
+    uint di_hist_M_lane = 0u;
     vec3 origin = vec3(0.0);
     // Uninitialized until bounce raygen emits rays so compiler avoids live VGPR bloat.
     uvec4 r0, r1, r2;
@@ -252,6 +261,7 @@ void main()
             {
                 skip_pmap = (surf0.w == 0u && (surf0.y & 0x8060u) == 0u && !is_anchor);
                 uint di_hist_M = (!half_res_buf || is_anchor) ? (pmap_hint & 0x1Fu) : 0u;
+                di_hist_M_lane = di_hist_M;
                 bool gi_defer_px = (!half_res_buf || is_anchor) && ((pmap_hint & 0x20u) != 0u);
                 origin = wf_primary_origin_from_ray(v.p, v.v, uintBitsToFloat(surf0.z), v.face, v.owner);
                 di_emit_bounce_rays(v, origin, pixel, checker, quad_di, restir_gi, restir_spec, ray_sort,
@@ -273,6 +283,63 @@ void main()
                     if (ray_count >= 2u) bounce_apply_ggx_multiscatter(f_ms, r1, r1_w1);
                     if (ray_count >= 3u) bounce_apply_ggx_multiscatter(f_ms, r2, r2_w1);
                 }
+            }
+        }
+    }
+
+    // Transport-decoupled adaptive diffuse for compute wavefront (AMD / ReBLUR & non-SER RR):
+    // 100% of specular reflection rays, 1P weapons, moving objects (owner != 0), foliage,
+    // disocclusions (M < 8), and geometric/material edges stay strict 1.00 spp. Only converged
+    // single-ray static world DIFFUSE GI draws sub-sample to 0.50 spp (M >= 8) or 0.25 spp
+    // Gray-code quad (M >= 14), verified in-wave via subgroupShuffleXor (0 LDS, 0 barriers).
+    if (!SPEC_QUAD_HALF_MAT && !checker && !quad_di && !restir_gi && !restir_spec &&
+        (own.read.w & WF_READ_FLAG_ADAPTIVE_BOUNCE) != 0 &&
+        (own.seed.w & WF_FLAG_PLAYABLE) != 0u && pass.size.w == 0 && gl_SubgroupSize >= 32u)
+    {
+        bool adaptive_quad = (own.read.w & WF_READ_FLAG_ADAPTIVE_QUAD) != 0;
+        bool is_single_diff = in_stripe && ray_count == 1u && samples == 1u &&
+            (r0.x & WF_RAY_FLAG_SPECULAR) == 0u && surf0.w == 0u && (surf0.y & 0x8000u) == 0u;
+        ivec2 rel = pixel - pass.rectangle.xy;
+        ivec2 qoff = wf_quad_offset(own.seed.x);
+        bool is_quad_active = ((rel.x & 1) == qoff.x) && ((rel.y & 1) == qoff.y);
+        bool is_checker_active = ((uint(rel.x ^ rel.y) ^ own.seed.x) & 1u) == 0u;
+        bool lane_quad_diff = is_single_diff && is_quad_active;
+        bool lane_chk_diff = is_single_diff && is_checker_active;
+        int lx = int(gl_LocalInvocationID.x);
+        int ly_w = int(gl_LocalInvocationID.y) & 3;
+        uint qmask = uint(lx ^ ((lx & ~1) | qoff.x)) | (uint(ly_w ^ ((ly_w & ~1) | qoff.y)) << 3u);
+        bool p_quad_ok = subgroupShuffleXor(lane_quad_diff, qmask);
+        bool p_chk_x_ok = subgroupShuffleXor(lane_chk_diff, 1u);
+        bool p_chk_y_ok = subgroupShuffleXor(lane_chk_diff, 8u);
+
+        uint pmask = 0u;
+        uint lamp_cnt = lt2_buffers[LT2_BUFFER_OWN_STILL + 1].words[0u];
+        bool hist_ok = (lamp_cnt == 0u) || (di_hist_M_lane >= 8u);
+        bool deep_ok = (lamp_cnt == 0u) || (di_hist_M_lane >= 14u);
+        if (is_single_diff && !is_quad_active && hist_ok)
+        {
+            if (adaptive_quad && deep_ok && p_quad_ok)
+                pmask = qmask;
+            else if (!is_checker_active)
+                pmask = p_chk_x_ok ? 1u : (p_chk_y_ok ? 8u : 0u);
+        }
+        uint qx = subgroupShuffleXor(surf0.x, pmask);
+        uint qy = subgroupShuffleXor(surf0.y, pmask);
+        uint qz = subgroupShuffleXor(surf0.z, pmask);
+        uint qw = subgroupShuffleXor(surf0.w, pmask);
+        if (pmask != 0u && qz != 0u && qw == 0u && (qy & 0x8000u) == 0u &&
+            (qy & 0x1Fu) == (surf0.y & 0x1Fu))
+        {
+            float d0 = uintBitsToFloat(surf0.z);
+            float dp = uintBitsToFloat(qz);
+            float r0_s = wf_surf_roughness(surf0);
+            float pr_s = float((qy >> 7u) & 0xFFu) * (1.0 / 255.0);
+            if (abs(pr_s - r0_s) <= 0.12 &&
+                abs(dp - d0) <= 0.03 * max(d0, 0.001) &&
+                dot(lt2_unfold(unpackSnorm2x16(surf0.x)),
+                    lt2_unfold(unpackSnorm2x16(qx))) >= 0.90)
+            {
+                ray_count = 0u;
             }
         }
     }
