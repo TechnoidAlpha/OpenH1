@@ -345,7 +345,11 @@ enum
 	RT_RECIPE_GENERIC_PN         = 18, /* Declarative manifest-driven PN subdivision */
 	RT_RECIPE_GENERIC_BEVEL      = 19, /* Declarative manifest-driven hard-surface bevel */
 	RT_RECIPE_GENERIC_RELIEF     = 20, /* Declarative manifest-driven PN + deterministic relief */
-	RT_RECIPE_COUNT              = 21,
+	RT_RECIPE_PISTOL_R42         = 21, /* Authored Pistol R42 handoff provider (mirrors RT_HANDOFF_RECIPE_PISTOL_R42) */
+	RT_RECIPE_SNIPER_R9          = 22, /* Authored Sniper R9 handoff provider (mirrors RT_HANDOFF_RECIPE_SNIPER_R9) */
+	RT_RECIPE_GHOST_R7           = 23, /* Dedicated Ghost R7 handoff provider (mirrors RT_HANDOFF_RECIPE_GHOST_R7) */
+	RT_RECIPE_ELITE              = 24, /* Covenant Elite R1 Near crest/jaw/pauldron refinement */
+	RT_RECIPE_COUNT              = 25,
 
 	/* Sentinel material ID emitted for Pilot R4 smoked optical visor glass;
 	 * xgpu_vulkan_rt.c resolves this to a host-registered transparent glass slot. */

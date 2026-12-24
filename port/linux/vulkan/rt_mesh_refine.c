@@ -7225,6 +7225,31 @@ static int rtm_subpart_pn_refine(struct rtm_subpart_d *sp, int mode, uint32_t ma
 }
 
 #include "rt_marine_helmet_r8.inc"
+#include "rt_elite_r1.inc"
+
+static unsigned rtm_elite_r1_shader_profile(const char *sname)
+{
+	char buf[128];
+	size_t i = 0u;
+
+	if (!sname || !sname[0])
+		return 0u;
+	while (sname[i] && i + 1u < sizeof(buf))
+	{
+		unsigned char c = (unsigned char)sname[i];
+		if (c == '\\') c = '/';
+		else if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+		buf[i++] = (char)c;
+	}
+	buf[i] = '\0';
+	if (strcmp(buf, "characters/elite/shaders/elite arms") == 0)
+		return 1u;
+	if (strcmp(buf, "characters/elite/shaders/elite head") == 0)
+		return 2u;
+	if (strcmp(buf, "characters/elite/shaders/elite heada") == 0)
+		return 3u;
+	return 0u;
+}
 
 /* ---------- Pilot R4 Curved Smoked Visor & Elastomer Seal Attachment ---------- */
 
@@ -11994,7 +12019,11 @@ static const struct rt_refine_recipe_info g_rt_refine_recipes[RT_RECIPE_COUNT] =
 	{ RT_RECIPE_FP_CYBORG_HANDS,    "fp_cyborg_hands",    "characters/cyborg/fp/fp",                 "characters/cyborg/fp/shaders/",                  NULL,                                 "HALO_FP_BEVEL",           1, 0 },
 	{ RT_RECIPE_GENERIC_PN,         "generic_pn",         "",                                        "",                                               NULL,                                 "HALO_MODEL_TESSELLATION", 0, 0 },
 	{ RT_RECIPE_GENERIC_BEVEL,      "generic_bevel",      "",                                        "",                                               NULL,                                 "HALO_MODEL_TESSELLATION", 0, 0 },
-	{ RT_RECIPE_GENERIC_RELIEF,     "generic_relief",     "",                                        "",                                               NULL,                                 "HALO_MODEL_TESSELLATION", 0, 0 }
+	{ RT_RECIPE_GENERIC_RELIEF,     "generic_relief",     "",                                        "",                                               NULL,                                 "HALO_MODEL_TESSELLATION", 0, 0 },
+	{ RT_RECIPE_PISTOL_R42,         "pistol_r42",         "",                                        "",                                               NULL,                                 "HALO_FP_BEVEL",           0, 0 },
+	{ RT_RECIPE_SNIPER_R9,          "sniper_r9",          "",                                        "",                                               NULL,                                 "HALO_FP_BEVEL",           0, 0 },
+	{ RT_RECIPE_GHOST_R7,           "ghost_r7",           "",                                        "",                                               NULL,                                 "HALO_MODEL_TESSELLATION", 0, 0 },
+	{ RT_RECIPE_ELITE,              "elite_r1",           "characters/elite/elite",                  "characters/elite/shaders/",                      NULL,                                 "HALO_ELITE_R1_GEO",       1, 0 }
 };
 
 uint32_t rt_mesh_refine_tag_hash(const char *tag_path)
@@ -12059,6 +12088,8 @@ int rt_mesh_refine_has_dedicated_dispatch(
 		return (recipe_version == 9u);
 	case RT_HANDOFF_RECIPE_GHOST_R7:
 		return (recipe_version == 0u || recipe_version == 7u);
+	case RT_HANDOFF_RECIPE_ELITE_R1:
+		return (recipe_version == 0u || recipe_version == 1u);
 	default:
 		return 0;
 	}
@@ -12089,6 +12120,8 @@ const struct rt_handoff_asset_record *rt_mesh_refine_handoff_for_recipe(int reci
 			ha = rtm_handoff_find_by_tag(info->model_tag);
 		if (ha) return ha;
 	}
+	if (recipe_id == RT_RECIPE_ELITE)
+		return rtm_handoff_find_by_recipe((uint32_t)RT_HANDOFF_RECIPE_ELITE_R1);
 	return rtm_handoff_find_by_recipe((uint32_t)recipe_id);
 }
 
@@ -12269,8 +12302,10 @@ const struct rt_handoff_asset_record *rt_mesh_refine_match_asset(
 	/* 1. Exact model_tag_hash match (Wave 22A world_rt.c header metadata) */
 	if (in->has_mesh_meta && in->model_tag_hash != 0u)
 	{
-		for (int rid = RT_RECIPE_MARINE_ARMORED; rid < RT_RECIPE_GENERIC_PN; rid++)
+		for (int rid = RT_RECIPE_MARINE_ARMORED; rid < RT_RECIPE_COUNT; rid++)
 		{
+			if (rtm_recipe_is_generic(rid) || rid == RT_RECIPE_PISTOL_R42 ||
+				rid == RT_RECIPE_SNIPER_R9 || rid == RT_RECIPE_GHOST_R7) continue;
 			const struct rt_refine_recipe_info *info = &g_rt_refine_recipes[rid];
 			if (!info->model_tag || !info->model_tag[0]) continue;
 			if (rt_mesh_refine_tag_hash(info->model_tag) != in->model_tag_hash)
@@ -12325,8 +12360,10 @@ const struct rt_handoff_asset_record *rt_mesh_refine_match_asset(
 	}
 
 	/* 2. Bespoke recipe shader-prefix match (specific prefixes first!) */
-	for (int rid = RT_RECIPE_MARINE_ARMORED; rid < RT_RECIPE_GENERIC_PN; rid++)
+	for (int rid = RT_RECIPE_MARINE_ARMORED; rid < RT_RECIPE_COUNT; rid++)
 	{
+		if (rtm_recipe_is_generic(rid) || rid == RT_RECIPE_PISTOL_R42 ||
+			rid == RT_RECIPE_SNIPER_R9 || rid == RT_RECIPE_GHOST_R7) continue;
 		const struct rt_refine_recipe_info *info = &g_rt_refine_recipes[rid];
 		int is_fp_wep = rtm_recipe_is_fp_weapon(rid);
 		if (is_fp_wep)
@@ -12469,6 +12506,11 @@ static int rtm_classify_asset_tier(
 		if (tc >= 1800u) return RT_REFINE_TIER_NEAR;
 		if (tc >= 1200u) return RT_REFINE_TIER_MID;
 		if (tc >= 700u)  return RT_REFINE_TIER_CROWD;
+		return -1;
+	case RT_RECIPE_ELITE:
+		/* Standard Elite Near (1,670 tris across all 8 permutations); Mid/Crowd stay retail. */
+		if (in && in->node_count == 26u && tc >= 1500u)
+			return RT_REFINE_TIER_NEAR;
 		return -1;
 	case RT_RECIPE_WARTHOG:
 		if (tc >= 2200u) return RT_REFINE_TIER_NEAR;
@@ -13781,6 +13823,8 @@ static int rtm_build_recipe_internal(
 	int used_marine_r8_helmet = 0;
 	int marine_r8_fallback = 0;
 	uint32_t marine_r8_fallback_tris = 0u;
+	int used_elite_r1_geo = 0;
+	int elite_r1_fallback = 0;
 	const char *first_solid_shader = NULL;
 
 	/* Output Pass 0: opaque subparts -> record out->opaque_count
@@ -13867,6 +13911,22 @@ static int rtm_build_recipe_internal(
 					{
 						ref_ok = rtm_subpart_pn_refine(&sp, pn_mode, pn_max);
 					}
+				}
+			}
+			else if (recipe_id == RT_RECIPE_ELITE)
+			{
+				unsigned eprof = rtm_elite_r1_shader_profile(sname);
+				if (solid_surface && is_skinned && in->node_count == 26u &&
+					tier == RT_REFINE_TIER_NEAR && eprof >= 1u && eprof <= 3u &&
+					rtm_env_default_on("HALO_ELITE_R1_GEO"))
+				{
+					/* Covenant Elite R1 Near refinement: rounds helmet/brow/mandible shells
+					 * (profiles 2,3) and upper pauldrons (profile 1) with exact skin-weight
+					 * preservation; ceiling 2,000 tris/subpart; chest/legs/teeth stay retail. */
+					if (rtm_elite_r1(&sp, eprof, tier, 2000u))
+						used_elite_r1_geo = 1;
+					else
+						elite_r1_fallback = 1;
 				}
 			}
 			else if (recipe_id == RT_RECIPE_PILOT)
@@ -14176,6 +14236,25 @@ static int rtm_build_recipe_internal(
 			exp_provider = "scenery_pickups_r3";
 			act_provider = "scenery_pickups_r3";
 			log_source = "retail_procedural";
+		}
+		else if (used_elite_r1_geo)
+		{
+			exp_provider = "elite_r1";
+			act_provider = "elite_r1";
+			log_source = "retail_procedural_elite_r1";
+			if (elite_r1_fallback)
+			{
+				is_degraded = 1;
+				deg_reason = "elite_r1_subpart_fallback";
+			}
+		}
+		else if (elite_r1_fallback)
+		{
+			exp_provider = "elite_r1";
+			act_provider = "elite_r1_retail";
+			log_source = "retail_passthrough";
+			is_degraded = 1;
+			deg_reason = "elite_r1_geo_fallback";
 		}
 		else if (used_marine_r8_helmet)
 		{

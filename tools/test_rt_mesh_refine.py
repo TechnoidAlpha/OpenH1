@@ -1145,9 +1145,9 @@ static void verify_upgrade_invariants(const char *label, const struct rt_refine_
 int main(void)
 {
 	/* 1. Registry sanity */
-	if (rt_mesh_refine_recipe_count() != 20)
+	if (rt_mesh_refine_recipe_count() != 24)
 	{
-		fprintf(stderr, "FAIL: expected 20 recipes, got %d\n", rt_mesh_refine_recipe_count());
+		fprintf(stderr, "FAIL: expected 24 recipes, got %d\n", rt_mesh_refine_recipe_count());
 		return 1;
 	}
 	for (int rid = 1; rid < RT_RECIPE_COUNT; rid++)
@@ -1687,6 +1687,7 @@ def _extract_a30_real_models(map_path: Path, out_bin: Path):
         ("crewman",        "characters/crewman/crewman",               True),
         ("pilot",          "characters/pilot/pilot",                   True),
         ("jackal",         "characters/jackal/jackal",                 True),
+        ("elite",          "characters/elite/elite",                   True),
         ("warthog",        "vehicles/warthog/warthog",                 True),
         ("pelican",        "vehicles/pelican/pelican",                 False),
     ]
@@ -1856,10 +1857,15 @@ def test_rt_mesh_refine_real_a30_models():
                 f"Near={r['near']:5d} > Mid={r['mid']:5d} > Crowd={r['crowd']:4d}"
                 + (" (+Pilot R4 visor glass)" if r["pilot_glass"] else "")
             )
-            assert r["near"] > r["mid"] > r["crowd"], f"Non-monotonic real a30 LODs for {name}: {r}"
+            if name == "elite":
+                assert r["near"] > r["stock"] and r["mid"] == r["stock"] and r["crowd"] == r["stock"], (
+                    f"Elite R1 must refine Near only (Mid/Crowd stay retail): {r}"
+                )
+            else:
+                assert r["near"] > r["mid"] > r["crowd"], f"Non-monotonic real a30 LODs for {name}: {r}"
             if name == "pilot":
                 assert r["pilot_glass"] == 1, "Pilot did not attach R4 visor glass on real a30.map!"
-        print("  ALL 7 real retail a30.map models PASSED 100%!")
+        print("  ALL 8 real retail a30.map models PASSED 100%!")
 
 
 def _extract_fp_viewmodel_blobs(maps_dir: Path, out_bin: Path):
