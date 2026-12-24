@@ -163,5 +163,71 @@
     "conductor": false,
     "arch_faction": "none",
     "arch_archetype": "none"
+  },
+  "library_copper": {
+    "roughness": 0.25,
+    "range": [
+      0.18,
+      0.55
+    ],
+    "f0": 0.5,
+    "conductor": true,
+    "arch_faction": "forerunner",
+    "arch_archetype": "copper_alloy"
+  },
+  "swamp_bark": {
+    "roughness": 0.76,
+    "range": [
+      0.56,
+      0.92
+    ],
+    "f0": 0.038,
+    "conductor": false,
+    "arch_faction": "none",
+    "arch_archetype": "none"
+  },
+  "wet_silt": {
+    "roughness": 0.53,
+    "range": [
+      0.38,
+      0.77
+    ],
+    "f0": 0.035,
+    "conductor": false,
+    "arch_faction": "none",
+    "arch_archetype": "none"
+  },
+  "open_sea": {
+    "roughness": 0.05,
+    "range": [
+      0.03,
+      0.18
+    ],
+    "f0": 0.02,
+    "conductor": false,
+    "arch_faction": "none",
+    "arch_archetype": "none"
+  },
+  "lake_ice": {
+    "roughness": 0.07,
+    "range": [
+      0.04,
+      0.2
+    ],
+    "f0": 0.018,
+    "conductor": false,
+    "arch_faction": "none",
+    "arch_archetype": "none"
+  },
+  "ramp_concrete": {
+    "roughness": 0.73,
+    "range": [
+      0.58,
+      0.88
+    ],
+    "f0": 0.04,
+    "conductor": false,
+    "arch_faction": "forerunner",
+    "arch_archetype": "concrete_stone"
   }
 }
