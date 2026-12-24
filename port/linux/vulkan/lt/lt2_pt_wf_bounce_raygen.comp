@@ -274,11 +274,7 @@ void main()
                 {
                     float sample_r = spec_eligible ? max(v.roughness, 0.10) : v.roughness;
                     float nv = clamp(dot(v.n, v.v), 0.0, 1.0);
-                    vec4 rk = sample_r * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
-                    float ak = min(rk.x * rk.x, exp2(-9.28 * nv)) * rk.x + rk.y;
-                    vec2 abk = vec2(-1.04, 1.04) * ak + rk.zw;
-                    float e_ss = clamp(abk.x + abk.y, 0.22, 1.0);
-                    vec3 f_ms = min(vec3(1.0) + v.f0 * (1.0 / e_ss - 1.0), vec3(2.2));
+                    vec3 f_ms = pt_kulla_conty_factor(v.f0, sample_r, nv);
                     bounce_apply_ggx_multiscatter(f_ms, r0, r0_w1);
                     if (ray_count >= 2u) bounce_apply_ggx_multiscatter(f_ms, r1, r1_w1);
                     if (ray_count >= 3u) bounce_apply_ggx_multiscatter(f_ms, r2, r2_w1);

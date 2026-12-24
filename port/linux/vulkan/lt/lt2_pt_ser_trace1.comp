@@ -513,12 +513,7 @@ bool t1_gen_ray(ivec2 pixel, bool fp_second_pass, out vec3 out_origin, out vec3 
         if (!delta && v.roughness > 0.02 && any(greaterThan(v.f0, vec3(0.01))) && !pure_mirror)
         {
             float nv_ms = clamp(dot(v.n, v.v), 0.0, 1.0);
-            vec4 rk = v.roughness * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
-            float ak = min(rk.x * rk.x, exp2(-9.28 * nv_ms)) * rk.x + rk.y;
-            vec2 abk = vec2(-1.04, 1.04) * ak + rk.zw;
-            float e_ss = clamp(abk.x + abk.y, 0.22, 1.0);
-            vec3 f_ms = min(vec3(1.0) + v.f0 * (1.0 / e_ss - 1.0), vec3(2.2));
-            weight *= f_ms;
+            weight *= pt_kulla_conty_factor(v.f0, v.roughness, nv_ms);
         }
     }
     else

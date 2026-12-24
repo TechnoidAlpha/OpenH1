@@ -69,6 +69,7 @@ struct pt_config
 	int reblur_passes;               /* HALO_REBLUR_PASSES / HALO_PT_REBLUR_PASSES (default 0) */
 	int integrated_tier;             /* HALO_PT_INTEGRATED_TIER (-1 unset/auto, 0 off, 1 on) */
 	int stats;                       /* HALO_PT_STATS (default 0; "1" enables) */
+	int material_mode;               /* HALO_PT_MATERIAL_MODE (default 0, clamped 0..2) */
 	uint32_t spec_max_m;             /* HALO_PT_SPEC_MAX_M (default 12, clamped 1..30) */
 	int wf_stripe_explicit;          /* HALO_PT_WAVEFRONT_STRIPE non-empty (default 0) */
 	uint32_t wf_stripe_rows;         /* HALO_PT_WAVEFRONT_STRIPE aligned to 8 (default 360, 64..2160) */

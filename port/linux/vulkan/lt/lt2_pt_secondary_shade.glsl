@@ -116,18 +116,13 @@ float sec_emission_weight(bool delta, bool specular_path, float ray_cone_y, bool
         : 0.0);
 }
 
-// Kulla-Conty / Turquin multiscatter GGX energy compensation:
-//   M_ms = 1 + F0 * (1 / E_ss(NoV, roughness) - 1)
+// Exact height-correlated Smith GGX multiscatter energy compensation (shared via pt_kulla_conty_factor)
 void sec_apply_kulla_conty(inout PtVertex v, vec3 orig_f0, vec3 orig_f90,
     bool glossy_surface, bool pure_mirror, float sec_nv)
 {
     if (glossy_surface && !pure_mirror && v.roughness > 0.02)
     {
-        vec4 rk = v.roughness * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
-        float ak = min(rk.x * rk.x, exp2(-9.28 * sec_nv)) * rk.x + rk.y;
-        vec2 abk = vec2(-1.04, 1.04) * ak + rk.zw;
-        float e_ss = clamp(abk.x + abk.y, 0.22, 1.0);
-        vec3 f_ms = min(vec3(1.0) + orig_f0 * (1.0 / e_ss - 1.0), vec3(2.2));
+        vec3 f_ms = pt_kulla_conty_factor(orig_f0, v.roughness, sec_nv);
         v.f0 = orig_f0 * f_ms;
         v.f90 = orig_f90 * f_ms;
     }

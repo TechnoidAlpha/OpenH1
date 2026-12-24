@@ -186,15 +186,14 @@ def pt_smith(cosine, alpha2):
 def pt_kulla_conty_factor(f0, roughness, nv):
     if roughness <= 0.02:
         return 1.0
-    rx = roughness * -1.0 + 1.0
-    ry = roughness * -0.0275 + 0.0425
-    rz = roughness * -0.572 + 1.04
-    rw = roughness * 0.022 - 0.04
-    ak = min(rx * rx, math.pow(2.0, -9.28 * nv)) * rx + ry
-    abx = -1.04 * ak + rz
-    aby = 1.04 * ak + rw
-    e_ss = clamp(abx + aby, 0.22, 1.0)
-    return min(1.0 + f0 * (1.0 / e_ss - 1.0), 2.2)
+    r = clamp(roughness, 0.0, 1.0)
+    a = r * r
+    mu = clamp(nv, 0.0, 1.0)
+    p0 = 2.248497 + r * (-4.996708 + r * 2.917124)
+    p1 = -5.522774 + r * (17.312447 + r * -10.806283)
+    p2 = 2.268332 + r * (-8.699818 + r * 5.961491)
+    e_ss = clamp(1.0 - a * (p0 + mu * (p1 + mu * p2)), 0.28, 1.0)
+    return min(1.0 + f0 * (1.0 / e_ss - 1.0), 2.8)
 
 
 def pt_eon_roughness(r):
@@ -318,14 +317,14 @@ def run_furnace_audit():
     failures = []
     rows = []
 
-    # 1. Pure conductor (albedo=0, f0=0.95, f90=1.0): verify Kulla-Conty prevents rough-metal collapse
-    #    and stays energy-bounded across r=0.05..0.95 (exact Karis split-sum E_ss fit tolerance).
+    # 1. Pure conductor (albedo=0, f0=0.95, f90=1.0): exact height-correlated Smith GGX E_ss
+    #    locks white-furnace directional albedo tightly around [0.90, 1.06] across r=0.05..0.95.
     for r in (0.05, 0.15, 0.40, 0.70, 0.95):
         for nv in (0.25, 0.65, 0.95):
             _, s = integrate_furnace(0.0, 0.95, 1.0, r, nv)
             rows.append(("conductor_0.95", r, nv, 0.0, s, s))
-            if not (0.68 <= s <= 1.25):
-                failures.append(f"conductor_0.95 r={r} nv={nv}: spec_furnace={s:.3f} outside [0.68, 1.25]")
+            if not (0.90 <= s <= 1.06):
+                failures.append(f"conductor_0.95 r={r} nv={nv}: spec_furnace={s:.3f} outside [0.90, 1.06]")
 
     # 2. Pure white dielectric (albedo=1.0, f0=0.04, f90=1.0): verify energy stays bounded
     for r in (0.15, 0.45, 0.85):

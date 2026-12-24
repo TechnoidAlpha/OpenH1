@@ -219,16 +219,19 @@ float pt_smith(float cosine, float alpha2)
     return sqrt(alpha2 + (1.0 - alpha2) * cosine * cosine);
 }
 
-// Kulla-Conty / Turquin multiscatter GGX energy compensation (matches Wavefront / SER exactly)
+// Exact height-correlated Smith GGX multiscatter energy compensation (matches Wavefront / SER)
 vec3 pt_kulla_conty_factor(vec3 f0, float roughness, float nv)
 {
     if (roughness <= 0.02)
         return vec3(1.0);
-    vec4 rk = roughness * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
-    float ak = min(rk.x * rk.x, exp2(-9.28 * nv)) * rk.x + rk.y;
-    vec2 abk = vec2(-1.04, 1.04) * ak + rk.zw;
-    float e_ss = clamp(abk.x + abk.y, 0.22, 1.0);
-    return min(vec3(1.0) + f0 * (1.0 / e_ss - 1.0), vec3(2.2));
+    float r = clamp(roughness, 0.0, 1.0);
+    float a = r * r;
+    float mu = clamp(nv, 0.0, 1.0);
+    float p0 = 2.248497 + r * (-4.996708 + r * 2.917124);
+    float p1 = -5.522774 + r * (17.312447 + r * -10.806283);
+    float p2 = 2.268332 + r * (-8.699818 + r * 5.961491);
+    float e_ss = clamp(1.0 - a * (p0 + mu * (p1 + mu * p2)), 0.28, 1.0);
+    return min(vec3(1.0) + f0 * (1.0 / e_ss - 1.0), vec3(2.8));
 }
 
 // Returned per unit diffuse irradiance / pi, for next-event samples of analytic emitters.

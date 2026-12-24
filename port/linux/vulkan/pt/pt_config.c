@@ -97,6 +97,7 @@ static const struct pt_cfg_entry pt_cfg_table[] =
 	{ "HALO_REBLUR_PASSES", "HALO_PT_REBLUR_PASSES", PT_CFG_INT_ATOI, PT_CFG_OFF(reblur_passes), 0, 0, 0, 0.0 },
 	{ "HALO_PT_INTEGRATED_TIER", NULL, PT_CFG_TRISTATE_ATOI, PT_CFG_OFF(integrated_tier), -1, -1, 1, 0.0 },
 	{ "HALO_PT_STATS", NULL, PT_CFG_BOOL_DEFAULT_OFF, PT_CFG_OFF(stats), 0, 0, 1, 0.0 },
+	{ "HALO_PT_MATERIAL_MODE", NULL, PT_CFG_INT_ATOI_CLAMPED, PT_CFG_OFF(material_mode), 0, 0, 2, 0.0 },
 	{ "HALO_PT_SPEC_MAX_M", NULL, PT_CFG_UINT_CLAMPED, PT_CFG_OFF(spec_max_m), 12, 1, 30, 0.0 },
 	{ "HALO_PT_WAVEFRONT_STRIPE", NULL, PT_CFG_CUSTOM_WF_STRIPE, 0, 360, 64, 2160, 0.0 },
 	{ "HALO_PT_PROBE", NULL, PT_CFG_CUSTOM_PROBE, 0, 0, 0, 0, 0.0 },
