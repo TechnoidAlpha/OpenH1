@@ -7224,6 +7224,8 @@ static int rtm_subpart_pn_refine(struct rtm_subpart_d *sp, int mode, uint32_t ma
 	return rtm_subpart_pn_refine_ex(sp, mode, max_tris, -2.0);
 }
 
+#include "rt_marine_helmet_r8.inc"
+
 /* ---------- Pilot R4 Curved Smoked Visor & Elastomer Seal Attachment ---------- */
 
 struct rtm_pilot_ring
@@ -13776,6 +13778,9 @@ static int rtm_build_recipe_internal(
 	int used_pickups_r3 = 0;
 	int used_health_pack_r3 = 0;
 	int used_marine_r7_helmet = 0;
+	int used_marine_r8_helmet = 0;
+	int marine_r8_fallback = 0;
+	uint32_t marine_r8_fallback_tris = 0u;
 	const char *first_solid_shader = NULL;
 
 	/* Output Pass 0: opaque subparts -> record out->opaque_count
@@ -13817,7 +13822,37 @@ static int rtm_build_recipe_internal(
 				{
 					int pn_mode = ha_lod ? (int)ha_lod->pn_subdiv_mode : ((tier <= 0) ? 2 : ((tier == 1) ? 1 : 0));
 					uint32_t pn_max = (ha_lod && ha_lod->pn_max_tris > 0u) ? ha_lod->pn_max_tris : 16000u;
-					if (recipe_id == RT_RECIPE_MARINE_ARMORED && tier <= 0 && pn_mode == 2 &&
+					if (recipe_id == RT_RECIPE_MARINE_ARMORED && is_skinned &&
+						(tier == RT_REFINE_TIER_NEAR || tier == RT_REFINE_TIER_MID) &&
+						rtm_is_exact_marine_helmet_shader(sname) &&
+						rtm_env_default_on("HALO_MARINE_R8_HELMET"))
+					{
+						/* Marine R8 stamped helmet: two conforming PN passes (Near 3,240 tris) or
+						 * one pass (Mid 1,138 tris) + crown projection + twin rolled edges +
+						 * optical HUD frame + tubular comms boom/capsule + chinstrap + fasteners.
+						 * HALO_MARINE_R8_HELMET=0 restores R7 PN35 baseline for A/B. */
+						if (rtm_marine_r8(&sp, tier, pn_max))
+						{
+							used_marine_r8_helmet = 1;
+							ref_ok = 1;
+						}
+						else
+						{
+							marine_r8_fallback = 1;
+							marine_r8_fallback_tris = sp.tcount;
+							if (tier <= 0 && pn_mode == 2 && rtm_env_default_on("HALO_MARINE_R7_HELMET"))
+							{
+								ref_ok = rtm_subpart_pn_refine_ex(&sp, pn_mode, pn_max, 0.8191520442889918);
+								if (ref_ok)
+									used_marine_r7_helmet = 1;
+							}
+							else
+							{
+								ref_ok = rtm_subpart_pn_refine(&sp, pn_mode, pn_max);
+							}
+						}
+					}
+					else if (recipe_id == RT_RECIPE_MARINE_ARMORED && tier <= 0 && pn_mode == 2 &&
 						rtm_str_contains_ci(sname, "marine_helmet") && !rtm_str_contains_ci(sname, "hud") &&
 						rtm_env_default_on("HALO_MARINE_R7_HELMET"))
 					{
@@ -14142,11 +14177,34 @@ static int rtm_build_recipe_internal(
 			act_provider = "scenery_pickups_r3";
 			log_source = "retail_procedural";
 		}
+		else if (used_marine_r8_helmet)
+		{
+			exp_provider = "marine_armored_r8";
+			act_provider = "marine_armored_r8";
+			log_source = "retail_procedural_r8";
+		}
 		else if (used_marine_r7_helmet)
 		{
-			exp_provider = "marine_armored_r7";
+			exp_provider = marine_r8_fallback ? "marine_armored_r8" : "marine_armored_r7";
 			act_provider = "marine_armored_r7";
 			log_source = "retail_procedural_pn35";
+			if (marine_r8_fallback)
+			{
+				is_degraded = 1;
+				deg_reason = (marine_r8_fallback_tris != 122u)
+					? "marine_r8_source_sig_mismatch"
+					: "marine_r8_budget_or_alloc_failed";
+			}
+		}
+		else if (marine_r8_fallback)
+		{
+			exp_provider = "marine_armored_r8";
+			act_provider = "marine_armored";
+			log_source = "retail_procedural_pn_fallback";
+			is_degraded = 1;
+			deg_reason = (marine_r8_fallback_tris != 122u)
+				? "marine_r8_source_sig_mismatch"
+				: "marine_r8_budget_or_alloc_failed";
 		}
 		else if (used_trellis_rock)
 		{
