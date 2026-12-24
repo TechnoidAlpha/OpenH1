@@ -407,6 +407,8 @@ static void lt2_pbr_blood_apply(struct xgpu_vulkan_lt2_frame *frame, const struc
 			have_rr_guides = 1;
 		}
 	}
+	int rr_alias_diff = have_rr_guides &&
+		in->images[LT2_IMAGE_PT_RR_DIFFUSE] == in->images[LT2_IMAGE_FULL_DIFFUSE_ALBEDO];
 	use_restir_spec = lt2_pt.restir_spec_on && (lt2_pt.restir_spec_explicit || lt2_pt.restir_pt_explicit);
 	memset(&blood_own, 0, sizeof(blood_own));
 	memcpy(blood_own.rect, blood_rect, sizeof(blood_own.rect));
@@ -417,7 +419,8 @@ static void lt2_pbr_blood_apply(struct xgpu_vulkan_lt2_frame *frame, const struc
 		(have_reblur_guide ? 32u : 0u) |
 		(have_rr_guides ? 64u : 0u) |
 		((have_rr_guides && lt2_pt.clean_guides_on) ? 128u : 0u) |
-		((have_rr_guides && use_restir_spec) ? 256u : 0u);
+		((have_rr_guides && use_restir_spec) ? 256u : 0u) |
+		(rr_alias_diff ? 512u : 0u);
 	blood_own.flags[1] = count;
 	blood_groups[0] = (uint32_t)(blood_rect[2] - blood_rect[0] + 7) / 8u;
 	blood_groups[1] = (uint32_t)(blood_rect[3] - blood_rect[1] + 7) / 8u;
@@ -483,9 +486,19 @@ static int pt_pack_rr_guides(struct xgpu_vulkan_lt2_frame *frame, int read_flags
 	{
 		uint8_t format = writes[i] == LT2_IMAGE_PT_RR_DISTANCE ? XGPU_VULKAN_FORMAT_R16F :
 			XGPU_VULKAN_FORMAT_RGBA16F;
-		lt2_pt.rr_guides[i] = (i == 1 || i == 2) ?
-			lt2_core_rr_target_image(lt2_pt.rr_guides[i], format, frame->full_width, frame->full_height) :
-			xgpu_vulkan_lt2_image(lt2_pt.rr_guides[i], format, frame->full_width, frame->full_height);
+		if (i == 1)
+		{
+			lt2_pt.rr_diffuse_owned = lt2_core_rr_target_image(lt2_pt.rr_diffuse_owned, format,
+				frame->full_width, frame->full_height);
+			lt2_pt.rr_guides[1] = lt2_pt.rr_diffuse_owned;
+			lt2_pt.rr_diffuse_aliased = 0;
+		}
+		else
+		{
+			lt2_pt.rr_guides[i] = (i == 2) ?
+				lt2_core_rr_target_image(lt2_pt.rr_guides[i], format, frame->full_width, frame->full_height) :
+				xgpu_vulkan_lt2_image(lt2_pt.rr_guides[i], format, frame->full_width, frame->full_height);
+		}
 		if (!lt2_pt.rr_guides[i] || !xgpu_vulkan_image_storage(lt2_pt.rr_guides[i]))
 			return 0;
 		xgpu_vulkan_lt2_set_image(frame, writes[i], lt2_pt.rr_guides[i]);

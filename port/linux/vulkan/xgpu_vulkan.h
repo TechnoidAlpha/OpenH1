@@ -1393,6 +1393,7 @@ struct xgpu_vulkan_fsr_device
 	VkPhysicalDeviceMemoryProperties memory;
 	VkPipelineCache cache;
 	uint32_t max_storage_buffer_range;
+	uint32_t max_compute_wg_x;
 };
 int xgpu_vulkan_fsr_create(const struct xgpu_vulkan_fsr_device *device);
 void xgpu_vulkan_fsr_destroy(void);

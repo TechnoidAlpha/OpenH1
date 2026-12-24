@@ -47,6 +47,9 @@
 #define PRIMARY_FLAG_RR_CLEAN_GUIDES    128u
 #define PRIMARY_FLAG_RR_RESTIR_SPEC     256u
 #define PRIMARY_FLAG_WRITE_MOTION       512u
+#define PRIMARY_FLAG_EM_PRECLEARED      1024u
+#define PRIMARY_FLAG_RR_ALIAS_DIFFUSE   2048u
+#define PRIMARY_FLAG_RR_SPEC_PRECLEARED 4096u
 
 layout(set = 0, binding = 5, rg32ui) uniform writeonly uimage2D out_reblur_guide;
 layout(set = 0, binding = 15) uniform writeonly image2D out_rr_normal;
@@ -171,7 +174,8 @@ void primary_pt_native_store(ivec2 pixel, vec3 raw_face, vec3 raw_n, float rough
             : 0.75;
     }
     imageStore(out_diffuse, pixel, vec4(diffuse, diffuse_a));
-    imageStore(out_emission, pixel, has_em ? vec4(emission, 1.0) : vec4(0.0));
+    if (has_em || (primary_u.counts.z & PRIMARY_FLAG_EM_PRECLEARED) == 0u)
+        imageStore(out_emission, pixel, has_em ? vec4(emission, 1.0) : vec4(0.0));
 
     // Wave 60A: Direct 8 B/px canonical ReBLUR geometric guide (bit-exact with lt2_pt_reblur_temporal.comp).
     if ((primary_u.counts.z & PRIMARY_FLAG_WRITE_REBLUR_GUIDE) != 0u)
@@ -226,8 +230,10 @@ void primary_pt_native_store(ivec2 pixel, vec3 raw_face, vec3 raw_n, float rough
         vec3 cam_axis = camera_axis(primary_u.camera[1].xyz, primary_u.camera[2].xyz, primary_u.camera[3].xyz);
         float z_view = max(dot((-V) * depth, normalize(cam_axis)), 1.0e-4);
         imageStore(out_rr_normal, pixel, vec4(n, nr_w));
-        imageStore(out_rr_diffuse, pixel, vec4(rr_diff, 1.0));
-        imageStore(out_rr_specular, pixel, vec4(gs, 1.0));
+        if ((primary_u.counts.z & PRIMARY_FLAG_RR_ALIAS_DIFFUSE) == 0u)
+            imageStore(out_rr_diffuse, pixel, vec4(rr_diff, 1.0));
+        if (glossy_s || (primary_u.counts.z & PRIMARY_FLAG_RR_SPEC_PRECLEARED) == 0u)
+            imageStore(out_rr_specular, pixel, vec4(gs, 1.0));
         imageStore(out_rr_depth, pixel, vec4(z_view, 0.0, 0.0, 0.0));
     }
 }

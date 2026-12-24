@@ -103,8 +103,7 @@ void main()
     if (pixel.x >= own.full_corners.z || pixel.y >= own.full_corners.w)
         return;
 
-    uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, pixel);
-    if (words.z != 0u)
+    if (lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, pixel).a >= 0.5)
         return;
 
     SkyAtmoParams atmo = sky_atmo_load();

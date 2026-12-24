@@ -558,6 +558,8 @@ int pt_wf_di_dispatch_stripe(struct xgpu_vulkan_lt2_frame *frame, const struct p
 	const char *di_shade_kernel;
 	int has_sun = xgpu_vulkan_lt2_lights_sun_count() > 0 && !xgpu_vulkan_lt2_sky_pvs_culled() &&
 		!lt2_pt.sun_absent_this_frame;
+	int has_changing_vis = xgpu_vulkan_lt2_lights_changing_visible_count(
+		frame->pass ? (const float (*)[4])frame->pass->camera : NULL) > 0;
 	/* Wave 75: Always use zero-rayQueryEXT decoupled DI shading + compacted indirect
 	 * lt2_pt_wf_di_vis.comp (which already handles both lamp and sun shadow rays),
 	 * eliminating monolithic BVH/IR3 register spills on sunlit outdoor/transition frames. */
@@ -573,7 +575,7 @@ int pt_wf_di_dispatch_stripe(struct xgpu_vulkan_lt2_frame *frame, const struct p
 			(di->use_fused_resolve ? 2u : 0u) |
 			(di->use_inline_di_vis ? 4u : 0u) |
 			(di->rr ? 8u : 0u) |
-			(xgpu_vulkan_lt2_lights_changing_count() > 0 ? 16u : 0u) |
+			(has_changing_vis ? 16u : 0u) |
 			(di->use_regir ? 32u : 0u) |
 			(has_sun ? 64u : 0u);
 
@@ -597,7 +599,7 @@ int pt_wf_di_dispatch_stripe(struct xgpu_vulkan_lt2_frame *frame, const struct p
 				(di->use_fused_resolve ? 2u : 0u) |
 				(di->use_ray_sort ? 4u : 0u) |
 				(di->rr ? 8u : 0u) |
-				(xgpu_vulkan_lt2_lights_changing_count() > 0 ? 16u : 0u) |
+				(has_changing_vis ? 16u : 0u) |
 				(((wf->read[3] & WF_READ_FLAG_SER_INLINE_RAYGEN) != 0) ? 32u : 0u);
 
 			di_shade_kernel = pt_kernel_key(PT_K_WF_DI_SHADE_UNIFIED_DECOUPLED, shade_spec,
@@ -613,7 +615,7 @@ int pt_wf_di_dispatch_stripe(struct xgpu_vulkan_lt2_frame *frame, const struct p
 	{
 		char di_vis_key[64];
 		uint32_t di_vis_spec = (has_sun ? 1u : 0u) |
-			(xgpu_vulkan_lt2_lights_changing_count() > 0 ? 2u : 0u) |
+			(has_changing_vis ? 2u : 0u) |
 			(di->use_fused_resolve ? 4u : 0u);
 		const char *di_vis_kernel = pt_kernel_key(PT_K_WF_DI_VIS, di_vis_spec,
 			di_vis_key, sizeof(di_vis_key));

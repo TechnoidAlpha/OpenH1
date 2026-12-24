@@ -10381,7 +10381,7 @@ int xgpu_vulkan_terrain_clutter_draw_mode2(const struct xgpu_terrain_clutter_mod
 	u->global_meta[0] = g_terrain.inst_base_word;
 	u->global_meta[1] = total_insts;
 	u->global_meta[2] = g_terrain.biome;
-	u->global_meta[3] = (xgpu_vulkan_lt2_pt_native_flags() & 3u) | ((params->guide_flags & 31u) << 2u);
+	u->global_meta[3] = (xgpu_vulkan_lt2_pt_native_flags() & 3u) | ((params->guide_flags & 63u) << 2u);
 
 	/* Wave 15C: populate GPU PVS + current-frame depth occlusion culling parameters */
 	u->cull_viewport[0] = vp.x;

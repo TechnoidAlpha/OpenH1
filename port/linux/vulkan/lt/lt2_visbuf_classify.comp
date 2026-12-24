@@ -34,6 +34,7 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_KHR_shader_subgroup_vote : require
 
 #include "scene_records.glsl"
@@ -63,6 +64,7 @@
 #define CLASSIFY_SKY_CLEAR_REBLUR   4u
 #define CLASSIFY_SKY_CLEAR_RR       8u
 #define CLASSIFY_SKY_CLEAR_MOTION   16u
+#define CLASSIFY_SKY_RR_SPEC_PRE    32u
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
@@ -153,21 +155,9 @@ uvec2 classify_swizzle_wg(uvec2 wg, uvec2 num_wg)
     return uvec2(x, y);
 }
 
-uint classify_pixel_bucket(uint built_id, uint prim_id, bool is_fp)
+uint classify_pixel_bucket_mesh(uint mesh, uint kind, uint corners_base, uint attributes,
+    uint materials_base, uint prim_id, bool is_fp)
 {
-    if (built_id >= SCENE_INSTANCES_MOST)
-        return CLASSIFY_BUCKET_NONE;
-    uint scene_inst_base = primary_u.scene_at.x + SCENE_INSTANCE_OFFSET + primary_u.scene_at.y * SCENE_INSTANCE_COPY;
-    uint prev_at = scene_inst_base + SCENE_INSTANCE_PREV_LOCAL_OFFSET + built_id * SCENE_INSTANCE_PREV_WORDS;
-    uint mesh_kind = table.words[prev_at + SCENE_INSTANCE_PREV_MESH_KIND];
-    uint mesh = mesh_kind & 0xFFFFu;
-    uint kind = mesh_kind >> 16u;
-    if (mesh == 0u || mesh >= CLASSIFY_HIT_MESHES)
-        return CLASSIFY_BUCKET_NONE;
-    uint record = mesh << 2u;
-    uint corners_base = table.words[record + 0u];
-    uint attributes = table.words[record + 1u];
-    uint materials_base = table.words[record + 2u];
     if (corners_base == 0u || attributes <= corners_base || prim_id >= (attributes - corners_base) / 3u)
         return CLASSIFY_BUCKET_NONE;
     uint mat_word = table.words[materials_base + (prim_id >> 1u)];
@@ -201,6 +191,24 @@ uint classify_pixel_bucket(uint built_id, uint prim_id, bool is_fp)
     return (b == SCENERY_SHADE_BUCKET_FAST) ? CLASSIFY_BUCKET_FAST : b;
 }
 
+uint classify_pixel_bucket(uint built_id, uint prim_id, bool is_fp)
+{
+    if (built_id >= SCENE_INSTANCES_MOST)
+        return CLASSIFY_BUCKET_NONE;
+    uint scene_inst_base = primary_u.scene_at.x + SCENE_INSTANCE_OFFSET + primary_u.scene_at.y * SCENE_INSTANCE_COPY;
+    uint prev_at = scene_inst_base + SCENE_INSTANCE_PREV_LOCAL_OFFSET + built_id * SCENE_INSTANCE_PREV_WORDS;
+    uint mesh_kind = table.words[prev_at + SCENE_INSTANCE_PREV_MESH_KIND];
+    uint mesh = mesh_kind & 0xFFFFu;
+    uint kind = mesh_kind >> 16u;
+    if (mesh == 0u || mesh >= CLASSIFY_HIT_MESHES)
+        return CLASSIFY_BUCKET_NONE;
+    uint record = mesh << 2u;
+    uint corners_base = table.words[record + 0u];
+    uint attributes = table.words[record + 1u];
+    uint materials_base = table.words[record + 2u];
+    return classify_pixel_bucket_mesh(mesh, kind, corners_base, attributes, materials_base, prim_id, is_fp);
+}
+
 void enqueue_bucket_tile(uint k, uint packed_wg, uint m_lo, uint m_hi, uint tile_cap, bool single_row_dispatch)
 {
     uint idx;
@@ -225,9 +233,10 @@ void enqueue_bucket_tile(uint k, uint packed_wg, uint m_lo, uint m_hi, uint tile
             shade_tiles.words[base + 1u] = m_lo;
             shade_tiles.words[base + 2u] = m_hi;
             uint total = idx + 1u;
-            atomicMax(shade_indirect.buckets[k].cmd.x, min(total, 65535u));
-            if (total > 65535u)
-                atomicMax(shade_indirect.buckets[k].cmd.y, (total + 65534u) / 65535u);
+            if (total <= 65535u)
+                atomicMax(shade_indirect.buckets[k].cmd.x, total);
+            else if ((idx % 65535u) == 0u)
+                atomicMax(shade_indirect.buckets[k].cmd.y, (idx / 65535u) + 1u);
         }
     }
 }
@@ -246,7 +255,8 @@ void classify_clear_sky(ivec2 pixel, uint cm)
         //   normal=(0,0,0,1), diffuse=(0.5,0.5,0.5,0), spec=(0,0,0,1), depth=(65504,0,0,0).
         imageStore(out_rr_normal, pixel, vec4(0.0, 0.0, 0.0, 1.0));
         imageStore(out_rr_diffuse, pixel, vec4(0.5, 0.5, 0.5, 0.0));
-        imageStore(out_rr_specular, pixel, vec4(0.0, 0.0, 0.0, 1.0));
+        if ((cm & CLASSIFY_SKY_RR_SPEC_PRE) == 0u)
+            imageStore(out_rr_specular, pixel, vec4(0.0, 0.0, 0.0, 1.0));
         imageStore(out_rr_depth, pixel, vec4(65504.0, 0.0, 0.0, 0.0));
     }
     if ((cm & CLASSIFY_SKY_CLEAR_MOTION) != 0u)
@@ -289,9 +299,55 @@ void main()
     ivec2 pixel = ivec2(wg * 8u + gl_LocalInvocationID.xy) + primary_u.rectangle.xy;
 
     uint bucket = CLASSIFY_BUCKET_NONE;
-    if (all(lessThan(pixel, primary_u.rectangle.zw)))
+    bool in_rect = all(lessThan(pixel, primary_u.rectangle.zw));
+    uvec2 vis = in_rect ? texelFetch(in_visbuf, pixel, 0).xy : uvec2(0u);
+    uint first_vx = subgroupBroadcastFirst(vis.x);
+    bool uniform_inst = subgroupAll(in_rect && vis.x == first_vx);
+    if (uniform_inst)
     {
-        uvec2 vis = texelFetch(in_visbuf, pixel, 0).xy;
+        uint raw_id = first_vx & 0x7FFFFFFFu;
+        if (raw_id != 0u)
+        {
+            bool is_fp = (first_vx & 0x80000000u) != 0u;
+            uint first_vy = subgroupBroadcastFirst(vis.y);
+            if (subgroupAll(vis.y == first_vy))
+            {
+                uint b0 = subgroupElect() ? classify_pixel_bucket(raw_id - 1u, first_vy, is_fp) : 0u;
+                bucket = subgroupBroadcastFirst(b0);
+            }
+            else
+            {
+                uint built_id = raw_id - 1u;
+                uint mesh = 0u, kind = 0u, corners_base = 0u, attributes = 0u, materials_base = 0u;
+                if (subgroupElect() && built_id < SCENE_INSTANCES_MOST)
+                {
+                    uint scene_inst_base = primary_u.scene_at.x + SCENE_INSTANCE_OFFSET + primary_u.scene_at.y * SCENE_INSTANCE_COPY;
+                    uint prev_at = scene_inst_base + SCENE_INSTANCE_PREV_LOCAL_OFFSET + built_id * SCENE_INSTANCE_PREV_WORDS;
+                    uint mesh_kind = table.words[prev_at + SCENE_INSTANCE_PREV_MESH_KIND];
+                    mesh = mesh_kind & 0xFFFFu;
+                    kind = mesh_kind >> 16u;
+                    if (mesh != 0u && mesh < CLASSIFY_HIT_MESHES)
+                    {
+                        uint record = mesh << 2u;
+                        corners_base = table.words[record + 0u];
+                        attributes = table.words[record + 1u];
+                        materials_base = table.words[record + 2u];
+                    }
+                }
+                mesh = subgroupBroadcastFirst(mesh);
+                kind = subgroupBroadcastFirst(kind);
+                corners_base = subgroupBroadcastFirst(corners_base);
+                attributes = subgroupBroadcastFirst(attributes);
+                materials_base = subgroupBroadcastFirst(materials_base);
+                if (mesh != 0u && mesh < CLASSIFY_HIT_MESHES)
+                    bucket = classify_pixel_bucket_mesh(mesh, kind, corners_base, attributes, materials_base, vis.y, is_fp);
+            }
+        }
+        if (bucket == CLASSIFY_BUCKET_NONE && shade_pc.sky_clear_mask != 0u)
+            classify_clear_sky(pixel, shade_pc.sky_clear_mask);
+    }
+    else if (in_rect)
+    {
         uint raw_id = vis.x & 0x7FFFFFFFu;
         if (raw_id != 0u)
         {
@@ -307,7 +363,7 @@ void main()
     uint lane_bit = 1u << (lid & 31u);
     uint packed_wg = (wg.x & 0xFFFFu) | (wg.y << 16u);
     uint tile_cap = shade_pc.tile_cap;
-    bool single_row = (gl_NumWorkGroups.x * gl_NumWorkGroups.y) <= 65535u;
+    bool single_row = (shade_pc.pad1 != 0u) || ((gl_NumWorkGroups.x * gl_NumWorkGroups.y) <= 65535u);
 
     if (gl_NumSubgroups == 1u)
     {
@@ -344,14 +400,28 @@ void main()
         {
             uint k = uint(findLSB(m));
             m &= m - 1u;
-            uint m_lo = subgroupOr((bucket == k && lid < 32u) ? lane_bit : 0u);
-            uint m_hi = subgroupOr((bucket == k && lid >= 32u) ? lane_bit : 0u);
-            if (subgroupElect())
+            if (gl_SubgroupSize == 32u)
             {
-                if (m_lo != 0u)
-                    atomicOr(s_lo[k], m_lo);
-                if (m_hi != 0u)
-                    atomicOr(s_hi[k], m_hi);
+                uint mask32 = subgroupOr((bucket == k) ? lane_bit : 0u);
+                if (subgroupElect())
+                {
+                    if (lid < 32u)
+                        s_lo[k] = mask32;
+                    else
+                        s_hi[k] = mask32;
+                }
+            }
+            else
+            {
+                uint m_lo = subgroupOr((bucket == k && lid < 32u) ? lane_bit : 0u);
+                uint m_hi = subgroupOr((bucket == k && lid >= 32u) ? lane_bit : 0u);
+                if (subgroupElect())
+                {
+                    if (m_lo != 0u)
+                        atomicOr(s_lo[k], m_lo);
+                    if (m_hi != 0u)
+                        atomicOr(s_hi[k], m_hi);
+                }
             }
         }
     }

@@ -37,6 +37,7 @@ extern void xgpu_vulkan_lt2_lights_air_kick_dlss(struct xgpu_vulkan_lt2_frame *k
 extern void xgpu_vulkan_lt2_lights_air_cancel_dlss(void);
 extern int xgpu_vulkan_lt2_lights_sun_count(void);
 extern int xgpu_vulkan_lt2_lights_changing_count(void);
+extern int xgpu_vulkan_lt2_lights_changing_visible_count(const float camera[4][4]);
 
 #define LT2_FUNCTIONS(F) \
 	F(vkCreateDescriptorSetLayout) F(vkCreatePipelineLayout) F(vkCreateComputePipelines) F(vkCreateDescriptorPool) \
@@ -342,7 +343,8 @@ struct lt2_pt_state
 	uint32_t number;
 	struct xgpu_vulkan_buffer *cube_roughness;
 	uint64_t cube_version[XGPU_WORLD_RT_TEXTURES];
-	struct xgpu_vulkan_image *rr_guides[4], *rr_distance[2], *rr_depth, *rr_pre_transp;
+	struct xgpu_vulkan_image *rr_guides[4], *rr_diffuse_owned, *rr_distance[2], *rr_depth, *rr_pre_transp;
+	int rr_diffuse_aliased;
 	struct xgpu_vulkan_image *di_res[2], *di_res_temp, *di_surf[2], *half_surf[2], *wf_mat, *wf_prim_rad, *wf_indirect_half;
 	struct xgpu_vulkan_image *gi_res_pos[2];
 	struct xgpu_vulkan_image *spec_res_pos[2], *spec_res_rad[2];

@@ -49,7 +49,7 @@ struct xgpu_vulkan_image *xgpu_vulkan_lt2_primary_reblur_guide_prev(uint32_t wid
 int xgpu_vulkan_lt2_primary_rr_guides_ready(uint32_t width, uint32_t height,
 	const int32_t rectangle[4], uint64_t frame_number);
 int pt_wf_rr_guides_for_primary(uint32_t width, uint32_t height, const int32_t corners[4],
-	struct xgpu_vulkan_image *out_imgs[4], uint32_t *out_flags);
+	struct xgpu_vulkan_image *diffuse_alias, struct xgpu_vulkan_image *out_imgs[4], uint32_t *out_flags);
 
 /* Wave 75C: Direct Mode 2 VisBuf RG16F motion vectors (eliminates XGPU_MOTION_RESOLVE pass). */
 int xgpu_vulkan_lt2_primary_motion_ready(uint32_t width, uint32_t height,

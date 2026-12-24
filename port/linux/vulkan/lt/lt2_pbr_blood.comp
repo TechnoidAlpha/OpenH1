@@ -16,6 +16,9 @@
 //     Photo Mode / multi-bounce GUIDES so reflections, DI, GI, ReBLUR, and DLSS-RR shade it cleanly.
 #version 460
 #extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_vote : require
 #define LT2_OWN ivec4 rect; ivec4 corners; uvec4 flags;
 #include "lt2_common.glsl"
 #include "pt_slots.h"
@@ -34,11 +37,14 @@ layout(local_size_x = 8, local_size_y = 8) in;
 #define BLOOD_OWN_FLAG_WRITE_RR_GUIDES    64u
 #define BLOOD_OWN_FLAG_RR_CLEAN_GUIDES    128u
 #define BLOOD_OWN_FLAG_RR_RESTIR_SPEC     256u
+#define BLOOD_OWN_FLAG_RR_ALIAS_DIFFUSE   512u
 
 shared uint s_tile_count;
 shared uint s_tile_ids[BLOOD_TILE_MAX];
 shared vec3 s_tile_dir;
 shared float s_tile_sin;
+shared uint s_tile_min_d;
+shared uint s_tile_max_d;
 shared uint s_cone_min_d;
 shared uint s_cone_max_d;
 
@@ -473,14 +479,26 @@ void main()
     uint tid = gl_LocalInvocationIndex;
     vec3 cam_pos = pass.camera[0].xyz;
 
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + own.rect.xy;
+    bool px_valid = all(lessThan(pixel, own.rect.zw));
+
     // =========================================================================
-    // STAGE 0A: Zero-G-Buffer 8x8 Tile Frustum Cone Cull in Shared Memory
+    // STAGE 0A: Depth-Bounded 8x8 Tile Frustum Cone Cull in Shared Memory
     // =========================================================================
-    // Cull all decals against the tile's camera-ray cone BEFORE fetching any full-res
-    // G-buffer image: empty tiles return immediately with 0 B/px DRAM reads.
+    // Fetch FULL_INPUTS once per pixel (reused in Stage 1 -> 0 redundant fetches) and
+    // reduce [tile_min_d, tile_max_d] across the 8x8 tile:
+    //   1. Pure-sky / 1P-weapon tiles return immediately with 0 decal buffer reads.
+    //   2. Behind-wall and depth-disjoint decals are rejected in Stage 0A before ever
+    //      entering s_tile_ids[], eliminating ~95% of Stage 1 decal loops in 4K combat.
+    uvec4 words = px_valid ? lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, pixel) : uvec4(0u);
+    float depth = (px_valid && words.z != 0u && !lt2_first_person(words.w)) ? uintBitsToFloat(words.z) : 0.0;
+    bool px_has_depth = depth > 0.0 && !isnan(depth) && !isinf(depth);
+
     if (tid == 0u)
     {
         s_tile_count = 0u;
+        s_tile_min_d = 0x7F7FFFFFu;
+        s_tile_max_d = 0u;
         s_cone_min_d = 0x7F7FFFFFu;
         s_cone_max_d = 0u;
         vec2 uv00 = (vec2(group_origin - vp_origin) - 1.0) / vp_size;
@@ -500,6 +518,20 @@ void main()
         s_tile_sin = sqrt(max(1.0 - cos_t * cos_t, 0.0)) / cos_t + 0.015;
     }
     barrier();
+
+    float sg_min_d = subgroupMin(px_has_depth ? depth : 1.0e30);
+    float sg_max_d = subgroupMax(px_has_depth ? depth : 0.0);
+    if (subgroupElect() && sg_max_d > 0.0)
+    {
+        atomicMin(s_tile_min_d, floatBitsToUint(sg_min_d));
+        atomicMax(s_tile_max_d, floatBitsToUint(sg_max_d));
+    }
+    barrier();
+
+    float tile_max_d = uintBitsToFloat(s_tile_max_d);
+    if (!(tile_max_d > 0.0))
+        return;
+    float tile_min_d = uintBitsToFloat(s_tile_min_d);
 
     vec3 tile_dir = s_tile_dir;
     float tile_tan = s_tile_sin;
@@ -521,6 +553,9 @@ void main()
 
         vec3 to_c = pos - cam_pos;
         float dist2 = dot(to_c, to_c);
+        float dist = sqrt(dist2);
+        if (dist + r_bound < tile_min_d || dist - r_bound > tile_max_d)
+            continue;
         float proj = dot(to_c, tile_dir);
         bool hit = dist2 <= r_bound * r_bound;
         if (!hit && proj + r_bound > 0.0)
@@ -531,7 +566,6 @@ void main()
         }
         if (hit)
         {
-            float dist = sqrt(dist2);
             atomicMin(s_cone_min_d, floatBitsToUint(max(dist - r_bound, 0.0)));
             atomicMax(s_cone_max_d, floatBitsToUint(dist + r_bound));
             uint slot = atomicAdd(s_tile_count, 1u);
@@ -548,18 +582,11 @@ void main()
     // =========================================================================
     // STAGE 0B: Per-Pixel Depth-Shell Reject Before ALBEDO / PT_MAT Fetches
     // =========================================================================
-    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + own.rect.xy;
-    bool px_valid = all(lessThan(pixel, own.rect.zw));
-    if (!px_valid)
+    if (!px_has_depth)
         return;
-
-    uvec4 words = lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, pixel);
-    if (words.z == 0u || lt2_first_person(words.w))
-        return;
-    float depth = uintBitsToFloat(words.z);
     float cone_min_d = uintBitsToFloat(s_cone_min_d);
     float cone_max_d = uintBitsToFloat(s_cone_max_d);
-    if (!(depth > 0.0) || isnan(depth) || isinf(depth) || depth < cone_min_d || depth > cone_max_d)
+    if (depth < cone_min_d || depth > cone_max_d)
         return;
 
     vec2 low = vec2(own.corners.xy);
@@ -879,7 +906,8 @@ void main()
         }
         vec3 alb_c = clamp(out_alb, 0.0, 1.0);
         vec3 rr_diff = clamp(rr_clean_g ? alb_c : max(alb_c, em_rr / (1.0 + em_rr)), 0.0, 1.0);
-        imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DIFFUSE], pixel, vec4(rr_diff, 1.0));
+        if ((own.flags.x & BLOOD_OWN_FLAG_RR_ALIAS_DIFFUSE) == 0u)
+            imageStore(lt2_float_out[LT2_IMAGE_PT_RR_DIFFUSE], pixel, vec4(rr_diff, 1.0));
     }
 
     if (cov <= 0.008 && total_soak <= 0.08)

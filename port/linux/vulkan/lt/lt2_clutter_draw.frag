@@ -693,7 +693,8 @@ void main()
         vec3 cam_fwd = normalize(cc.world_to_clip[3].xyz);
         float z_view = max(dot((-V) * depth, cam_fwd), 1.0e-4);
         imageStore(out_rr_normal, pixel, vec4(n, nr_w));
-        imageStore(out_rr_diffuse, pixel, vec4(rr_diff, 1.0));
+        if ((v_pt_flags & 128u) == 0u)
+            imageStore(out_rr_diffuse, pixel, vec4(rr_diff, 1.0));
         imageStore(out_rr_specular, pixel, vec4(gs, 1.0));
         imageStore(out_rr_depth, pixel, vec4(z_view, 0.0, 0.0, 0.0));
     }

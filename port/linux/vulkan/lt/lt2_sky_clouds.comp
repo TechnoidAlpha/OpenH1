@@ -459,7 +459,7 @@ void main()
         int ry = int(idx / 18u);
         int rx = int(idx - uint(ry) * 18u);
         ivec2 fp = clamp(tile_f0 + ivec2(rx, ry), fmin, fmax);
-        if (lt2_fetch_uint(LT2_IMAGE_FULL_INPUTS, fp).z == 0u)
+        if (lt2_fetch(LT2_IMAGE_FULL_DIFFUSE_ALBEDO, fp).a < 0.5)
         {
             atomicOr(s_sky_row[ry], 1u << uint(rx));
             lane_saw_sky = true;

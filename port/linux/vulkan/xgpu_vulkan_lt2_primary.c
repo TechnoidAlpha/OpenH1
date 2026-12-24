@@ -212,6 +212,7 @@ static struct
 	struct xgpu_vulkan_buffer *heavy_indirect_buf;
 	struct xgpu_vulkan_buffer *blank_pbr_mat_buf;
 	uint32_t ring_slot;
+	uint32_t max_wg_x;
 	int logged_mode;
 } prim;
 
@@ -289,6 +290,7 @@ static int prim_init(void)
 		return 0;
 	prim.device = dev.device;
 	prim.cache = dev.cache;
+	prim.max_wg_x = dev.max_compute_wg_x ? dev.max_compute_wg_x : 65535u;
 #define X(name) prim.name = (PFN_##name)dev.get_device_proc_addr(dev.device, #name); if (!prim.name) return 0;
 	PRIM_FUNCTIONS(X)
 #undef X
@@ -1160,7 +1162,7 @@ static void prim_dispatch_classify_and_shade(VkCommandBuffer cmd, const VkDescri
 
 	shade_push[0] = prim.heavy_tile_cap;
 	shade_push[1] = sky_clear_mask;
-	shade_push[2] = 0u;
+	shade_push[2] = ((uint64_t)tiles_x * (uint64_t)tiles_y <= (uint64_t)prim.max_wg_x) ? 1u : 0u;
 	shade_push[3] = 0u;
 
 	xgpu_vulkan_work_timed(cmd, "lt2_visbuf_classify", 0);
@@ -1582,7 +1584,7 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	uint32_t rr_flags = 0u;
 	uint64_t frame_number;
 	int fp_active, full_rect, do_clutter, motion_consecutive;
-	int emit_reblur_guide = 0, emit_rr_guides = 0, emit_motion = 0;
+	int emit_reblur_guide = 0, emit_rr_guides = 0, emit_motion = 0, em_precleared = 0;
 	int32_t x0, y0, x1, y1;
 	struct xgpu_vulkan_image *read_imgs[5];
 	struct xgpu_vulkan_image *written_imgs[12];
@@ -1730,6 +1732,7 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 
 	fp_active = (mode == 2 && params->fp_valid);
 	full_rect = (x0 == 0 && y0 == 0 && rect_w == width && rect_h == height);
+	em_precleared = (mode == 2) ? (!params->fp_d3d8_drawn && full_rect) : (x0 == 0 && y0 == 0);
 	do_clutter = (mode == 2) && xgpu_vulkan_terrain_clutter_ready(NULL) &&
 		xgpu_vulkan_terrain_clutter_protos(NULL, NULL, NULL) != 0u &&
 		(!xgpu_vulkan_terrain_clutter_gpu_cull_enabled() ||
@@ -1754,7 +1757,7 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 		{
 			/* Wave 63A: Always emit direct canonical REBLUR_GUIDE & DLSS-RR guides even when
 			 * blood decals are on screen; lt2_pbr_blood.comp patches guides strictly on blood-covered pixels. */
-			if (pt_wf_rr_guides_for_primary(width, height, params->pass->corners, rr_imgs, &rr_flags))
+			if (pt_wf_rr_guides_for_primary(width, height, params->pass->corners, params->diffuse, rr_imgs, &rr_flags))
 				emit_rr_guides = 1;
 			/* Wave 61A: Emit canonical 8 B/px REBLUR_GUIDE on BOTH AMD ReBLUR and NVIDIA DLSS-RR
 			 * so wf_di_unified and wf_compose_rr share the single 8 B/px previous-frame geometric
@@ -1887,7 +1890,10 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 		(emit_rr_guides ? 64u : 0u) |
 		((emit_rr_guides && (rr_flags & 1u)) ? 128u : 0u) |
 		((emit_rr_guides && (rr_flags & 2u)) ? 256u : 0u) |
-		(emit_motion ? 512u : 0u);
+		(emit_motion ? 512u : 0u) |
+		(em_precleared ? 1024u : 0u) |
+		((emit_rr_guides && (rr_flags & 4u)) ? 2048u : 0u) |
+		((emit_rr_guides && em_precleared) ? 4096u : 0u);
 	u->counts[3] = struct_mesh;
 	if (fp_active)
 	{
@@ -2028,7 +2034,8 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 	if (emit_rr_guides)
 	{
 		for (c = 0; c < 4; c++)
-			written_imgs[written_count++] = rr_imgs[c];
+			if (rr_imgs[c] != params->diffuse)
+				written_imgs[written_count++] = rr_imgs[c];
 	}
 	if (emit_motion)
 		written_imgs[written_count++] = motion_img;
@@ -2160,7 +2167,9 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 		VkBuffer heavy_indirect_vk = xgpu_vulkan_buffer_handle(prim.heavy_indirect_buf);
 		VkDeviceSize stream_stride_bytes = (VkDeviceSize)SCENE_INSTANCES_MOST * 16u;
 		VkBufferMemoryBarrier bb[2];
-		VkImageMemoryBarrier ib[2];
+		VkImageMemoryBarrier ib[3];
+		VkClearColorValue em_zero;
+		VkImageSubresourceRange em_range;
 		VkRenderingAttachmentInfo color_att, depth_att, stencil_att;
 		VkRenderingInfo rend;
 		VkViewport vp, vp_fp;
@@ -2174,6 +2183,25 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 		 * overwrites 100% of non-sky pixels (strictly disjoint pixels, zero WAW hazard). */
 		prim.vkCmdFillBuffer(cmd, count_vk, count_offset, 16, 0u);
 		prim_init_shade_indirect(cmd, heavy_indirect_offset);
+		if (em_precleared)
+		{
+			memset(&em_zero, 0, sizeof(em_zero));
+			memset(&em_range, 0, sizeof(em_range));
+			em_range.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+			em_range.levelCount = 1u;
+			em_range.layerCount = 1u;
+			prim.vkCmdClearColorImage(cmd, xgpu_vulkan_image_handle(params->emission),
+				VK_IMAGE_LAYOUT_GENERAL, &em_zero, 1u, &em_range);
+			if (emit_rr_guides && rr_imgs[2])
+			{
+				VkClearColorValue rr_spec_zero;
+
+				memset(&rr_spec_zero, 0, sizeof(rr_spec_zero));
+				rr_spec_zero.float32[3] = 1.0f;
+				prim.vkCmdClearColorImage(cmd, xgpu_vulkan_image_handle(rr_imgs[2]),
+					VK_IMAGE_LAYOUT_GENERAL, &rr_spec_zero, 1u, &em_range);
+			}
+		}
 
 		memset(bb, 0, sizeof(bb));
 		bb[0].sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
@@ -2387,9 +2415,38 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 		ib[0].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 		ib[0].subresourceRange.levelCount = 1u;
 		ib[0].subresourceRange.layerCount = 1u;
-		prim_image_barriers(cmd,
-			VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ib, 1u);
+		if (em_precleared)
+		{
+			uint32_t ib_n = 2u;
+
+			memset(&ib[1], 0, sizeof(ib[1]));
+			ib[1].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+			ib[1].srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+			ib[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+			ib[1].oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+			ib[1].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+			ib[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			ib[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+			ib[1].image = xgpu_vulkan_image_handle(params->emission);
+			ib[1].subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+			ib[1].subresourceRange.levelCount = 1u;
+			ib[1].subresourceRange.layerCount = 1u;
+			if (emit_rr_guides && rr_imgs[2])
+			{
+				ib[2] = ib[1];
+				ib[2].image = xgpu_vulkan_image_handle(rr_imgs[2]);
+				ib_n = 3u;
+			}
+			prim_image_barriers(cmd,
+				VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ib, ib_n);
+		}
+		else
+		{
+			prim_image_barriers(cmd,
+				VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ib, 1u);
+		}
 		prim.visbuf_layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 		xgpu_vulkan_work_timed(cmd, NULL, 1);
 
@@ -2398,11 +2455,11 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 		sky_clear_mask = 0u;
 		if (!params->fp_d3d8_drawn)
 		{
-			sky_clear_mask = PRIM_SKY_CLEAR_INPUTS | PRIM_SKY_CLEAR_EMISSION;
+			sky_clear_mask = PRIM_SKY_CLEAR_INPUTS | (em_precleared ? 0u : PRIM_SKY_CLEAR_EMISSION);
 			if (emit_reblur_guide)
 				sky_clear_mask |= PRIM_SKY_CLEAR_REBLUR;
 			if (emit_rr_guides)
-				sky_clear_mask |= PRIM_SKY_CLEAR_RR;
+				sky_clear_mask |= PRIM_SKY_CLEAR_RR | (em_precleared ? 32u : 0u);
 			if (emit_motion)
 				sky_clear_mask |= PRIM_SKY_CLEAR_MOTION;
 		}
@@ -2457,14 +2514,16 @@ int xgpu_vulkan_lt2_primary_draw(const struct xgpu_vulkan_lt2_primary_params *pa
 			if (emit_rr_guides)
 			{
 				for (c = 0; c < 4; c++)
-					clutter.rr_guides[c] = rr_imgs[c];
+					clutter.rr_guides[c] = (c == 1 && rr_imgs[1] == params->diffuse)
+						? prim.dummy_spec : rr_imgs[c];
 			}
 			clutter.motion = emit_motion ? motion_img : NULL;
 			clutter.guide_flags = (emit_reblur_guide ? 1u : 0u) |
 				(emit_rr_guides ? 2u : 0u) |
 				((emit_rr_guides && (rr_flags & 1u)) ? 4u : 0u) |
 				((emit_rr_guides && (rr_flags & 2u)) ? 8u : 0u) |
-				(emit_motion ? 16u : 0u);
+				(emit_motion ? 16u : 0u) |
+				((emit_rr_guides && (rr_flags & 4u)) ? 32u : 0u);
 			memcpy(clutter.world_to_clip, vk_rows, sizeof(clutter.world_to_clip));
 			memcpy(clutter.prev_world_to_clip, params->prev_world_to_clip, sizeof(clutter.prev_world_to_clip));
 			memcpy(clutter.frustum, u->frustum, sizeof(clutter.frustum));

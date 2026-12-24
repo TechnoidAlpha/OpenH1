@@ -2298,6 +2298,112 @@ int xgpu_vulkan_lt2_lights_changing_count(void)
 	return lt2_lights.changing;
 }
 
+static void lt2_cross3(const float a[3], const float b[3], float out[3])
+{
+	out[0] = a[1] * b[2] - a[2] * b[1];
+	out[1] = a[2] * b[0] - a[0] * b[2];
+	out[2] = a[0] * b[1] - a[1] * b[0];
+}
+
+static float lt2_dot3(const float a[3], const float b[3])
+{
+	return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+/* Conservative camera-frustum cull over active changing lights for Primary DI specialization:
+ * returns 0 only when NO active changing light's bounding sphere overlaps the primary camera
+ * frustum (allowing di_shade_unified_decoupled / di_vis to compile without changing-light
+ * VGPR pressure while secondary bounce shaders still use full xgpu_vulkan_lt2_lights_changing_count()). */
+int xgpu_vulkan_lt2_lights_changing_visible_count(const float camera[4][4])
+{
+	float eye[3], fwd[3], planes[5][3];
+	int plane_n = 0;
+	int slot;
+
+	if (lt2_lights.changing <= 0)
+		return 0;
+	if (!lt2_lights.rows || !camera)
+		return lt2_lights.changing;
+	{
+		float c00[3], c10[3], c01[3], c11[3];
+		float raw[5][3];
+		float f_len;
+		int k;
+
+		eye[0] = camera[0][0];
+		eye[1] = camera[0][1];
+		eye[2] = camera[0][2];
+		f_len = sqrtf(lt2_dot3(camera[1], camera[1]));
+		if (!(f_len > 1.0e-6f))
+			return lt2_lights.changing;
+		fwd[0] = camera[1][0] / f_len;
+		fwd[1] = camera[1][1] / f_len;
+		fwd[2] = camera[1][2] / f_len;
+		for (k = 0; k < 3; k++)
+		{
+			c00[k] = camera[1][k] - camera[2][k] - camera[3][k];
+			c10[k] = camera[1][k] + camera[2][k] - camera[3][k];
+			c01[k] = camera[1][k] - camera[2][k] + camera[3][k];
+			c11[k] = camera[1][k] + camera[2][k] + camera[3][k];
+		}
+		lt2_cross3(c00, c01, raw[0]);
+		lt2_cross3(c11, c10, raw[1]);
+		lt2_cross3(c10, c00, raw[2]);
+		lt2_cross3(c01, c11, raw[3]);
+		raw[4][0] = fwd[0];
+		raw[4][1] = fwd[1];
+		raw[4][2] = fwd[2];
+		for (k = 0; k < 5; k++)
+		{
+			float len = sqrtf(lt2_dot3(raw[k], raw[k]));
+			float sgn;
+
+			if (!(len > 1.0e-6f))
+				return lt2_lights.changing;
+			sgn = lt2_dot3(raw[k], fwd) < 0.0f ? -1.0f : 1.0f;
+			planes[plane_n][0] = (raw[k][0] / len) * sgn;
+			planes[plane_n][1] = (raw[k][1] / len) * sgn;
+			planes[plane_n][2] = (raw[k][2] / len) * sgn;
+			plane_n++;
+		}
+	}
+	for (slot = 0; slot < lt2_lights.top; slot++)
+	{
+		const struct lt2_lights_slot *s = &lt2_lights.slots[slot];
+		const float (*t)[4];
+		float reach, d[3];
+		int shape, k, vis = 1;
+		uint32_t flags;
+
+		if (!s->used)
+			continue;
+		t = (const float (*)[4])lt2_lights.rows[lt2_lights.changing_row + slot];
+		shape = (int)t[2][3];
+		memcpy(&flags, &t[4][3], sizeof(flags));
+		if (shape == LT2_SHAPE_SUN ||
+			(flags & (LT2_LIGHT_FLASHLIGHT | LT2_LIGHT_FIRST_PERSON)) != 0u)
+			return 1;
+		reach = t[0][3] > 0.0f ? t[0][3] : LT2_RANGE_MOST;
+		if (reach > LT2_RANGE_MOST)
+			reach = LT2_RANGE_MOST;
+		reach += 1.0f;
+		d[0] = t[0][0] - eye[0];
+		d[1] = t[0][1] - eye[1];
+		d[2] = t[0][2] - eye[2];
+		for (k = 0; k < plane_n; k++)
+		{
+			if (lt2_dot3(d, planes[k]) < -reach)
+			{
+				vis = 0;
+				break;
+			}
+		}
+		if (vis)
+			return 1;
+	}
+	return 0;
+}
+
 void xgpu_vulkan_lt2_lights_air_mark_used(void)
 {
 	lt2d.air_transp_countdown = 30;

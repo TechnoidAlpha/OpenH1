@@ -432,8 +432,8 @@ void main()
                 ivec2 guide_sz = textureSize(lt2_float[LT2_IMAGE_PT_RR_DIFFUSE], 0);
                 float cov = guide_sz == dst_sz
                     ? step(0.5, texelFetch(lt2_float[LT2_IMAGE_PT_RR_DIFFUSE], pixel, 0).a)
-                    : textureLod(sampler2D(lt2_float[LT2_IMAGE_PT_RR_DIFFUSE], lt2_linear),
-                        (vec2(pixel) + 0.5) / vec2(dst_sz), 0.0).a;
+                    : clamp(textureLod(sampler2D(lt2_float[LT2_IMAGE_PT_RR_DIFFUSE], lt2_linear),
+                        (vec2(pixel) + 0.5) / vec2(dst_sz), 0.0).a * (1.0 / 0.74), 0.0, 1.0);
                 if (cov > 0.0)
                     linear = mix(linear, pt_shoulder(linear, false), cov);
             }
