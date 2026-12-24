@@ -47,9 +47,10 @@ Onboarding a new Astra study (Chief R9, Elites, Grunts, Flood, Spirit, Bumblebee
 /* Valid ID ranges for automated validation and compile-time checks */
 #define XGPU_ASSET_RECIPE_ID_MIN           ((uint32_t)XGPU_SURFACE_SYNTH_CYBORG_ARMOR_HANDS)
 #define XGPU_ASSET_RECIPE_ID_MAX           ((uint32_t)XGPU_SURFACE_SYNTH_COVENANT_LUMINOUS)
-#define XGPU_ASSET_FAMILY_MAX              XGPU_SCENERY_FAMILY_ARCH
+#define XGPU_ASSET_FAMILY_MAX              XGPU_SCENERY_FAMILY_ELITE
 #define XGPU_ASSET_HUMAN_PROFILE_MAX_ID    XGPU_SCENERY_HUMAN_TEETH
 #define XGPU_ASSET_CHIEF_BAKE_COUNT        1u
+#define XGPU_ASSET_ELITE_BAKE_COUNT        5u
 
 /* Canonical family & human profile ID snapshots for cross-header _Static_assert checks */
 #define XGPU_ASSET_MANIFEST_FAM_FRAG_GRENADE        6u
@@ -65,6 +66,7 @@ Onboarding a new Astra study (Chief R9, Elites, Grunts, Flood, Spirit, Bumblebee
 #define XGPU_ASSET_MANIFEST_FAM_SHADE               20u
 #define XGPU_ASSET_MANIFEST_FAM_HUMAN               23u
 #define XGPU_ASSET_MANIFEST_FAM_CHIEF               24u
+#define XGPU_ASSET_MANIFEST_FAM_ELITE               27u
 
 #define XGPU_ASSET_MANIFEST_HUMAN_PROF_MARINE_HELMET 0u
 #define XGPU_ASSET_MANIFEST_HUMAN_PROF_MARINE_ARMS   2u
@@ -519,6 +521,15 @@ static const struct xgpu_asset_study_manifest xgpu_asset_study_manifest[] = {
 		XGPU_ASSET_FLAG_GEOMETRY_REFINED | XGPU_ASSET_FLAG_MULTI_LOD |
 			XGPU_ASSET_FLAG_BONE_ATTACHMENT | XGPU_ASSET_FLAG_BAKED_TOKSVIG,
 		2u /* 1 campaign armor 2048x2048 atlas+gutter bake x 2 slots (normal+sd + ORM) */
+	},
+	{
+		"elite-r1",
+		"Covenant Elite R1",
+		XGPU_SCENERY_FAMILY_ELITE,
+		XGPU_ASSET_BUCKET_ACTORS_FP,
+		XGPU_ASSET_BAKE_BAKED_TOKSVIG,
+		XGPU_ASSET_FLAG_GEOMETRY_REFINED | XGPU_ASSET_FLAG_BAKED_TOKSVIG,
+		10u /* 5 paired load-time bakes (special/arms/head+heada/legs+legsa/torso) x 2 slots */
 	},
 };
 

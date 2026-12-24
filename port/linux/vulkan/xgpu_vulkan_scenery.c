@@ -1012,6 +1012,32 @@ uint32_t xgpu_vulkan_scenery_classify_shader_ex(const char *name, uint32_t map_b
 			*out_profile = prof;
 		return XGPU_SCENERY_FAMILY_HUMAN;
 	}
+	if (strncmp(folded, "characters/elite/", 17) == 0)
+	{
+		uint32_t prof;
+
+		if (!scenery_env_enabled("HALO_ACTOR_ELITE_R1"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (strcmp(folded, "characters/elite/elite_special/shaders/elite special body") == 0)
+			prof = XGPU_SCENERY_ELITE_SPECIAL;
+		else if (strcmp(folded, "characters/elite/shaders/elite arms") == 0)
+			prof = XGPU_SCENERY_ELITE_ARMS;
+		else if (strcmp(folded, "characters/elite/shaders/elite head") == 0)
+			prof = XGPU_SCENERY_ELITE_HEAD;
+		else if (strcmp(folded, "characters/elite/shaders/elite heada") == 0)
+			prof = XGPU_SCENERY_ELITE_HEADA;
+		else if (strcmp(folded, "characters/elite/shaders/elite legs") == 0)
+			prof = XGPU_SCENERY_ELITE_LEGS;
+		else if (strcmp(folded, "characters/elite/shaders/elite legsa") == 0)
+			prof = XGPU_SCENERY_ELITE_LEGSA;
+		else if (strcmp(folded, "characters/elite/shaders/elite torso") == 0)
+			prof = XGPU_SCENERY_ELITE_TORSO;
+		else
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (out_profile)
+			*out_profile = prof;
+		return XGPU_SCENERY_FAMILY_ELITE;
+	}
 	if (strcmp(folded, "scenery/c_storage/shaders/c_storage") == 0)
 	{
 		if (!scenery_env_enabled("HALO_SCENERY_COVENANT"))

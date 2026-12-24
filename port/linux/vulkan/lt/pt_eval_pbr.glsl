@@ -858,6 +858,10 @@ float pbr_toksvig_quad(vec3 shaded)
 }
 #endif
 
+#ifndef PBR_EVAL_BSP_ONLY
+#include "actor_elite.glsl"
+#endif
+
 // ---------- Canonical Unified PBR Evaluator
 
 PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
@@ -1412,6 +1416,13 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             }
             else
                 uv0 += off;
+        }
+        if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_ELITE &&
+            (hot.astra_prof <= 5u || hot.astra_prof == 7u) &&
+            has_albedo && has_multi && has_normal && orm_is_synth)
+        {
+            el_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
+            return surf;
         }
         vec2 uv1  = ctx.uv_is_prescaled ? (ctx.st * detail_ratio) : (ctx.st * detail_scale);
         vec2 dux1 = ctx.uv_is_prescaled ? (ctx.dst_dx * detail_ratio) : (ctx.dst_dx * detail_scale);

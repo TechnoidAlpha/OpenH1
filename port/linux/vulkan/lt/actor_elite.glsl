@@ -1,0 +1,83 @@
+#ifndef ACTOR_ELITE_GLSL
+#define ACTOR_ELITE_GLSL
+#include "elite_zones.glsl"
+#ifndef PT_MAT_SCENERY_FAMILY_ELITE
+#define PT_MAT_SCENERY_FAMILY_ELITE 27u
+#endif
+// Called before the generic SOSO combiner, once, for both primary and secondary.
+// Categorical mip-zero classification is separate from filtered optical parameters.
+void el_finish(uint p,vec2 uv,vec3 base,vec3 mask,vec4 orm,vec3 cc,vec3 si,float gain,
+               out vec3 albedo,out vec3 f0,out vec3 f90,out vec3 emission,out float rough)
+{
+    uint z=el_zone(p,uv,mask);
+    vec3 dye=pow(clamp(base,0.,1.),vec3(2.2));
+    albedo=dye;
+    emission=vec3(0);
+    f0=vec3(.04);
+    f90=vec3(1);
+    rough=orm.g;
+    if (z==EL_PLATE) {
+        // Restrict both rank and coat to hard interior paint. Baked metal can be
+        // averaged at coarse mips. It must never promote a non-plate to a conductor.
+        vec3 rank=clamp(cc,0.,1.);
+        float intensity=dot(base,vec3(.299,.587,.114));
+        vec3 paint=pow(clamp((.26+.69*intensity)*rank,0.,1.),vec3(2.2));
+        float metal=clamp(orm.b,.69,.96);
+        albedo=paint*(1.-metal)*orm.r;
+        f0=mix(vec3(.045),vec3(.06)+.80*paint,metal);
+        f0*=clamp(.25+1.5*orm.a,.82,1.08);
+        // Violet grazing shift, folded through the host's energy-aware single GGX lobe.
+        f90=vec3(.90,.81,1.);
+        rough=clamp(rough,.22,.53);
+        pbr_fold_coat(.64,albedo,f0,rough,f90);
+    } else if (z==EL_SKIN) {
+        if (p==EL_SPECIAL && el_box(fract(uv)*256.,vec4(215,85,256,142))) albedo*=vec3(.24,.31,.42);
+        f0=vec3(.032);
+        rough=clamp(rough,.33,.56);
+    } else if (z==EL_LIGHT) {
+        float lit=smoothstep(.085,.80,mask.g);
+        if (p==EL_HEAD || p==EL_CRESCENT) lit=smoothstep(.24,.66,base.r);
+        if (p==EL_SPECIAL) lit=max(lit,smoothstep(.36,.90,base.g-base.r));
+        vec3 radiance=clamp(si,0.,1.)*lit;
+        emission=pow(base*radiance,vec3(2.2))*2.2*max(gain,0.);
+        albedo*=1.-.9*max(radiance.x,max(radiance.y,radiance.z));
+        rough=.29;
+    } else {
+        albedo*=orm.r;
+        rough=clamp(rough,.58,.72);
+    }
+}
+#ifndef ELITE_UNIT
+// A half atlas is an independent 512 square through mip 9. At both LODs
+// clamp to at least half a coarse texel inside its rectangle.
+vec3 el_coord(uint p,vec2 uv,vec2 dx,vec2 dy) {
+    vec2 dim=p==EL_SPECIAL ? vec2(1024.) : (p==EL_TORSO ? vec2(1024.,512.) : vec2(512.));
+    float lod=clamp(log2(max(1.,max(length(dx*dim),length(dy*dim)))),0.,log2(dim.y));
+    vec2 edge=.5*exp2(ceil(lod))/dim;
+    vec2 tc=clamp(fract(uv),edge,1.-edge);
+    if (el_paired(p)) tc.x=.5*(tc.x+(el_right(p) ? 1. : 0.));
+    return vec3(tc,lod);
+}
+void el_eval(PbrEvalContext ctx,PbrMatHot hot,PbrMatCold cold,vec2 uv,vec2 dx,vec2 dy,
+             bool secondary_diffuse,inout PbrSurface s)
+{
+    uint p=hot.astra_prof;
+    vec3 coord=el_coord(p,uv,dx,dy);
+    vec3 base=pbr_texel(hot.albedo_slot,uv,dx,dy,false).rgb;
+    vec3 m=pbr_texel(hot.multi_slot,uv,vec2(0),vec2(0),true).rgb;
+    vec4 orm=textureLod(hit_textures[nonuniformEXT(hot.orm_slot)],coord.xy,coord.z);
+    el_finish(p,uv,base,m,orm,ctx.inst_cc,ctx.inst_si,cold.emission_scale,
+              s.diffuse,s.f0,s.f90,s.emission,s.roughness);
+    s.authored_rough=true;
+    s.disable_toksvig=true; // prefiltered at load
+    if (!secondary_diffuse) {
+        vec3 raw=textureLod(hit_textures[nonuniformEXT(hot.normal_slot)],coord.xy,coord.z).rgb;
+        vec3 n=ctx.has_derivs
+            ? pbr_decode_dx_normal_derivs(raw,ctx.geo_n,ctx.dpx,ctx.dpy,dx,dy,ctx.tbn)
+            : pbr_decode_dx_normal_tbn(raw,ctx.tbn,ctx.geo_n);
+        if (dot(n,ctx.flat_n)<0.) n=-n;
+        s.normal=dot(n,ctx.view_dir)>0. ? n : ctx.flat_n;
+    }
+}
+#endif
+#endif

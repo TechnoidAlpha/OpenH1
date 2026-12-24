@@ -50,6 +50,17 @@ finishes (lt/fp_weapon_finish.glsl).
 #define XGPU_SCENERY_FAMILY_CHIEF        24u
 #define XGPU_SCENERY_FAMILY_FP_SNIPER    25u
 #define XGPU_SCENERY_FAMILY_ARCH         26u
+#define XGPU_SCENERY_FAMILY_ELITE        27u
+
+/* Covenant Elite R1 Track 4 UV-zone profiles (family XGPU_SCENERY_FAMILY_ELITE = 27u;
+ * profile 6 is reserved and never assigned). */
+#define XGPU_SCENERY_ELITE_SPECIAL       0u
+#define XGPU_SCENERY_ELITE_ARMS          1u
+#define XGPU_SCENERY_ELITE_HEAD          2u
+#define XGPU_SCENERY_ELITE_HEADA         3u
+#define XGPU_SCENERY_ELITE_LEGS          4u
+#define XGPU_SCENERY_ELITE_LEGSA         5u
+#define XGPU_SCENERY_ELITE_TORSO         7u
 
 /* Halo Architecture (PBR_DOMAIN_SENV) 8-bit astra_prof encoding:
  *   bits 5..7: faction   (0..3 = XGPU_ARCH_FACTION_*)

@@ -35,6 +35,7 @@ EXPECTED_STUDIES = {
     "Crewman R4",
     "Pilot R4",
     "Master Chief R15",
+    "Covenant Elite R1",
 }
 
 EXPECTED_HUMAN_PROFILE_IDS = {0, 2, 3, 4, 5, 6, 7, 8}
@@ -129,7 +130,9 @@ int main(void)
     printf("    \\"family_max\\": %u,\\n", XGPU_ASSET_FAMILY_MAX);
     printf("    \\"family_human\\": %u,\\n", XGPU_SCENERY_FAMILY_HUMAN);
     printf("    \\"family_chief\\": %u,\\n", XGPU_SCENERY_FAMILY_CHIEF);
+    printf("    \\"family_elite\\": %u,\\n", XGPU_SCENERY_FAMILY_ELITE);
     printf("    \\"chief_bake_count\\": %u,\\n", XGPU_ASSET_CHIEF_BAKE_COUNT);
+    printf("    \\"elite_bake_count\\": %u,\\n", XGPU_ASSET_ELITE_BAKE_COUNT);
     printf("    \\"chief_bake_size\\": %u,\\n", XGPU_SURFACE_SYNTH_CHIEF_BAKE_SIZE);
     printf("    \\"human_profile_max_id\\": %u,\\n", XGPU_ASSET_HUMAN_PROFILE_MAX_ID);
     printf("    \\"human_bake_size\\": %u,\\n", XGPU_SURFACE_SYNTH_HUMAN_BAKE_SIZE);
@@ -295,7 +298,7 @@ def test_study_manifest_invariants(manifest_data):
     c = manifest_data["constants"]
     studies = manifest_data["studies"]
 
-    assert len(studies) == 16
+    assert len(studies) == 17
     assert {s["study_name"] for s in studies} == EXPECTED_STUDIES
 
     seen_slugs = set()
@@ -357,6 +360,16 @@ def test_study_manifest_invariants(manifest_data):
         FLAG_GEOMETRY_REFINED | FLAG_MULTI_LOD | FLAG_BONE_ATTACHMENT | FLAG_BAKED_TOKSVIG
     )
 
+    elite = by_name["Covenant Elite R1"]
+    assert elite["asset_slug"] == "elite-r1"
+    assert elite["scenery_family"] == c["family_elite"] == 27
+    assert elite["shade_bucket"] == 5
+    assert elite["bake_mode"] == 1
+    assert elite["bake_slots_reserved"] == c["elite_bake_count"] * c["slots_per_bake"] == 10
+    assert (elite["flags"] & (FLAG_GEOMETRY_REFINED | FLAG_BAKED_TOKSVIG)) == (
+        FLAG_GEOMETRY_REFINED | FLAG_BAKED_TOKSVIG
+    )
+
 
 def test_track4_bindless_slot_budget(manifest_data):
     c = manifest_data["constants"]
@@ -374,8 +387,9 @@ def test_track4_bindless_slot_budget(manifest_data):
     fp_slots = len(bakes) * c["slots_per_bake"]
     human_slots = len(profiles) * c["slots_per_bake"]
     chief_slots = c["chief_bake_count"] * c["slots_per_bake"]
-    total_slots = fp_slots + human_slots + chief_slots
-    assert total_slots == 66
+    elite_slots = c["elite_bake_count"] * c["slots_per_bake"]
+    total_slots = fp_slots + human_slots + chief_slots + elite_slots
+    assert total_slots == 76
     assert total_slots <= c["bindless_budget"], (
         f"Track 4 bindless slot overflow: {total_slots} > {c['bindless_budget']}"
     )

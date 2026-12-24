@@ -81,6 +81,7 @@
 #define PT_MAT_SCENERY_FAMILY_CHIEF       24u
 #define PT_MAT_SCENERY_FAMILY_FP_SNIPER   25u
 #define PT_MAT_SCENERY_FAMILY_ARCH        26u
+#define PT_MAT_SCENERY_FAMILY_ELITE       27u
 
 bool lt2_material_specular_tint(uint material, out vec3 tint)
 {
