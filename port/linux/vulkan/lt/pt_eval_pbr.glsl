@@ -1186,7 +1186,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
                 ctx.world_pos, ctx.eye, ctx.view_dir, ctx.geo_n, shaded,
                 ctx.tbn, ctx.dpx, ctx.dpy, ctx.dnx, ctx.dny, max(ctx.cone_width, 1.0e-5),
                 t0.rgb, max(diffuse, vec3(0.0)), max(emission, vec3(0.0)),
-                raw_mask, hot.f0_perp, hot.base_roughness, cur_r, cur_refl, spec_tint,
+                raw_mask, hot.f0_perp, hot.base_roughness, cur_r, cur_refl, spec_tint, hot.finish_flags,
                 arch_diff, arch_n, arch_rough, arch_f0, arch_f90);
 
             vec3 final_arch_n = normalize(arch_n);
@@ -1600,7 +1600,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
                 ctx.world_pos, ctx.eye, ctx.view_dir, ctx.geo_n, shaded,
                 ctx.tbn, ctx.dpx, ctx.dpy, ctx.dnx, ctx.dny, max(ctx.cone_width, 1.0e-5),
                 b0.rgb, max(diffuse, vec3(0.0)), max(emission, vec3(0.0)),
-                raw_mask, hot.f0_perp, hot.base_roughness, cur_r, cur_refl, spec_tint,
+                raw_mask, hot.f0_perp, hot.base_roughness, cur_r, cur_refl, spec_tint, hot.finish_flags,
                 arch_diff, arch_n, arch_rough, arch_f0, arch_f90);
 
             vec3 final_arch_n = normalize(arch_n);

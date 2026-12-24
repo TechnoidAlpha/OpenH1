@@ -27,6 +27,8 @@
 #ifndef ARCH_PBR_GLSL
 #define ARCH_PBR_GLSL
 
+#include "pt_finish.glsl"
+
 #ifndef PT_MAT_SCENERY_FAMILY_ARCH
 #define PT_MAT_SCENERY_FAMILY_ARCH 26u
 #endif
@@ -267,6 +269,7 @@ void arch_pbr_eval(
     float curated_rough,
     float curated_refl,
     vec4 spec_tint,
+    uint finish_flags,
     out vec3 out_diffuse,
     out vec3 out_normal,
     out float out_roughness,
@@ -478,16 +481,20 @@ void arch_pbr_eval(
             // (0.12x on concrete, 0.28x on polished floor) so bloated 10-15 cm bilinear lumps vanish
             // while crisp 1mm dual-scale LUT grain takes over.
             float coarse_t = smoothstep(0.45, 1.80, w_bump_cm);
-            float att_fine = (archetype == ARCH_MAT_POLISHED_FLOOR) ? 0.56 : 0.62;
-            float att_coarse = (archetype == ARCH_MAT_CONCRETE_STONE || archetype == ARCH_MAT_MATTE_STRUCT)
-                ? 0.12 : (archetype == ARCH_MAT_POLISHED_FLOOR ? 0.28 : 0.14);
+            bool is_trim_or_grate = (archetype == ARCH_MAT_TRIM_STRIP || archetype == ARCH_MAT_GRATE_CUTOUT);
+            float att_fine = is_trim_or_grate ? 0.88 : ((archetype == ARCH_MAT_POLISHED_FLOOR) ? 0.56 : 0.62);
+            float att_coarse = is_trim_or_grate ? 0.58 :
+                ((archetype == ARCH_MAT_CONCRETE_STONE || archetype == ARCH_MAT_MATTE_STRUCT)
+                ? 0.12 : (archetype == ARCH_MAT_POLISHED_FLOOR ? 0.28 : 0.14));
             bump_att = mix(att_fine, att_coarse, coarse_t) * em_damp;
 
             // C2-continuous quintic Hermite texel reconstruction on magnified coarse retail bump maps:
             // Hardware bilinear filtering is only C0, creating sharp derivative creases along every
             // 256x256 texel boundary that read as low-res staircases under grazing sunlight.
+            // Skip Hermite smoothing on machined trim strips/grates so crisp ribbed moldings stay sharp.
             float b_texel_fp = max(length(b_tx), length(b_ty));
-            float mag_coarse = (1.0 - smoothstep(0.35, 0.85, b_texel_fp)) * smoothstep(0.55, 1.45, w_bump_cm);
+            float mag_coarse = is_trim_or_grate ? 0.0 :
+                ((1.0 - smoothstep(0.35, 0.85, b_texel_fp)) * smoothstep(0.55, 1.45, w_bump_cm));
             vec3 eff_bump_rgb = retail_bump_rgb;
             if (mag_coarse > 0.01)
             {
@@ -740,8 +747,8 @@ void arch_pbr_eval(
         }
         else if (archetype == ARCH_MAT_TRIM_STRIP)
         {
-            r_lo = 0.28; r_hi = 0.42;
-            metal_w = mix(0.62, 0.84, smask);
+            r_lo = 0.20; r_hi = 0.38;
+            metal_w = mix(0.62, 0.86, smask);
             alloy_f0 = mix(vec3(0.54, 0.57, 0.63), retail_metal_tint * 0.76, 0.52);
             alloy_f90 = mix(vec3(0.90), alloy_f0, 0.28);
         }
@@ -832,30 +839,45 @@ void arch_pbr_eval(
     }
 
     // ---------- 6. Final Roughness, Exact Kaplanyan-Hill Specular AA, F0/F90 & Diffuse ----------
+    // Honor Halo's authored per-texel specular mask (base_map.a * detail.a * bump.a) and curated
+    // pt_finish (recess -> polished) so matte painted frames, grime, and recesses stay genuinely
+    // rough and non-metallic while polished raised plates stay crisp (matching Unbiased PT contrast
+    // without touching uniform-alpha surfaces where raw_spec_mask == 1.0).
+    float env_cov = pow(clamp(raw_spec_mask, 0.0, 1.0), 2.2);
+    float mask_cov = has_spec_flag ? pow(clamp(raw_spec_mask, 0.0, 1.0), 1.6) : 1.0;
+    bool has_finish_recess = (finish_flags & 0x80000000u) != 0u;
+
     // Map Toksvig-mipped LUT micro-roughness across archetype [r_lo, r_hi] while honoring
     // Toksvig mip broadening at distance.
     float lut_var = clamp((lut_rough - 0.16) * 2.4, 0.0, 1.0);
     float r_lut = max(mix(r_lo, r_hi, lut_var), lut_rough * 0.85);
     if (curated_rough >= 0.0)
     {
-        float cr = clamp(curated_rough, 0.06, 0.95);
-        // Enforce satin anodized titanium floor on Forerunner walls/doors/trims so legacy
+        float cr = has_finish_recess
+            ? pt_finish(finish_flags, clamp(curated_rough, 0.06, 0.95), env_cov)
+            : clamp(curated_rough, 0.06, 0.95);
+        // Enforce satin anodized titanium floor on broad Forerunner wall panels/doors so legacy
         // Lane-H materials.toml roughness (0.24..0.28) does not clip to white glare in direct sun;
-        // POLISHED_FLOOR is excluded so c40 floors remain untouched.
-        if (faction == ARCH_FACTION_FORERUNNER &&
-            (archetype == ARCH_MAT_METAL_PANEL || archetype == ARCH_MAT_TRIM_STRIP))
+        // POLISHED_FLOOR and TRIM_STRIP are excluded so floors and ribbed trims keep crisp pop.
+        if (faction == ARCH_FACTION_FORERUNNER && archetype == ARCH_MAT_METAL_PANEL)
         {
             cr = max(cr, r_lo + 0.04);
         }
         r_lut = max(clamp(cr + (lut_var - 0.5) * 0.12, max(cr * 0.88, 0.08), min(cr + 0.14, 0.95)),
                     lut_rough * 0.85);
     }
+    if (has_spec_flag && !is_biomass && !has_finish_recess)
+    {
+        // Per-texel roughness broadening where Halo's authored specular mask drops toward 0
+        // (covers both non-finish stock environment shaders and Custom Edition maps).
+        r_lut += (1.0 - mask_cov) * mix(0.28, 0.14, smoothstep(0.30, 0.70, r_lut));
+    }
     // Seams & grooves trap dust/oxidation (rougher); never sharpen 1-pixel ridges (prevents edge fireflies)
     float r_seam_delta = 0.12 * seam_depth * relief_w;
-    float r_floor = (faction == ARCH_FACTION_FORERUNNER &&
-        (archetype == ARCH_MAT_METAL_PANEL || archetype == ARCH_MAT_TRIM_STRIP))
+    float r_floor = (faction == ARCH_FACTION_FORERUNNER && archetype == ARCH_MAT_METAL_PANEL)
         ? r_lo : max(r_lo * 0.85, 0.08);
-    out_roughness = clamp(r_lut + r_seam_delta, r_floor, min(r_hi + 0.12, 0.95));
+    float r_ceil = (has_spec_flag && !is_biomass) ? 0.95 : min(r_hi + 0.12, 0.95);
+    out_roughness = clamp(r_lut + r_seam_delta, r_floor, r_ceil);
 
     // Exact combined Kaplanyan-Hill (2016) + Toksvig normal-variance specular AA over the FINAL
     // combined normal (geometry curvature + retail bump Jacobian + dead-zoned mip variance +
@@ -867,6 +889,16 @@ void arch_pbr_eval(
         float r2 = out_roughness * out_roughness;
         float a2_aa = clamp(r2 * r2 + min(2.0 * var_total, 0.28), 0.0, 1.0);
         out_roughness = clamp(sqrt(sqrt(a2_aa)), out_roughness, 0.95);
+    }
+
+    // Attenuate metallic & dielectric F0/F90 in low-mask matte regions (no-op when raw_spec_mask == 1.0)
+    // while keeping energy-conserving diffuse attenuation coupled to eff_metal.
+    if (has_spec_flag && !is_biomass)
+    {
+        metal_w *= mix(0.10, 1.0, mask_cov);
+        float diel_gate = mix(0.45, 1.0, mask_cov);
+        diel_f0 *= diel_gate;
+        diel_f90 *= diel_gate;
     }
 
     // Recessed seams slightly reduce metallic response (dirt/oxide in panel gaps)
