@@ -3592,6 +3592,12 @@ short world_rt_source_first_person(int which, long *model, long *unit, struct wo
 	if (which < 0 || which > 1 || first_person_drawn[0][which].frame != first_person_frame ||
 		!first_person_drawn[0][which].node_count)
 		return 0;
+	if (first_person_drawn[0][which].unit != NONE && !unit_try_and_get(first_person_drawn[0][which].unit))
+	{
+		first_person_drawn[0][which].node_count = 0;
+		first_person_drawn[0][which].unit = NONE;
+		return 0;
+	}
 	if (rasterizer_debug_options.active_camouflage_enabled && first_person_drawn[0][which].unit != NONE)
 	{
 		real super_amount;

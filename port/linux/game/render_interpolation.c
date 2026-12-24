@@ -3355,7 +3355,12 @@ real render_interpolation_unit_camouflage(long unit_index, real *super_amount)
 		*super_amount = record->camouflage[2][1];
 		return record->camouflage[2][0];
 	}
-	unit = unit_get(unit_index);
+	unit = unit_try_and_get(unit_index);
+	if (!unit)
+	{
+		*super_amount = 0.0f;
+		return 0.0f;
+	}
 	*super_amount = unit->unit.active_camouflage_super_amount;
 	return unit->unit.active_camouflage;
 }
