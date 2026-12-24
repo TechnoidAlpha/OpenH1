@@ -709,11 +709,12 @@ void di_emit_bounce_rays(PtVertex v, inout vec3 origin, ivec2 pixel,
         }
         else
         {
-            // On discrete RT GPUs under DLSS-RR, disable 2x1 bounce checkerboard so every pixel
-            // emits an independent 1-spp bounce ray (no 2x1 horizontal firefly bars fed into DLSS 4.5).
+            // Disable 2x1 bounce checkerboard on full-res pure STBN+SHaRC paths (both DLSS-RR
+            // on discrete RT GPUs and ReBLUR with !restir_gi && !restir_spec) so every pixel
+            // emits an independent 1-spp bounce ray (no 2x1 firefly bars or 50% wall holes).
             bool checker_eligible = !checker && (own.seed.w & WF_FLAG_PLAYABLE) != 0u && pass.size.w == 0 &&
                 samples == 1u && !first_person && !pure_mirror &&
-                (!PT_DI_IS_RR || integrated_tier) &&
+                (restir_gi || restir_spec || (PT_DI_IS_RR && integrated_tier)) &&
                 ((!restir_gi && !restir_spec) || gi_eligible || spec_eligible);
             checker_skip = (!my_spec_anchor && !gi_eligible) ||
                 (checker_eligible && !wf_bounce_checker_on(pixel));

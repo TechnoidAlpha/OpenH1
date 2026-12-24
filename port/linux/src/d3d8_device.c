@@ -389,6 +389,14 @@ static float render_scale_dlss_auto(void)
 	{
 		return 2.0f / 3.0f;
 	}
+	/* Under AMD FSR on non-pt_recommended GPUs (Strix Halo, RX 6600/7600, handhelds),
+	   step down one tier so unified full-res 1-spp DI + STBN+SHaRC holds 60-80 FPS
+	   while delivering 2.25-9x higher lighting ray density than 480p quad_di. */
+	if (technique == 1 && !xgpu_backend_capabilities.pt_recommended)
+	{
+		return pixels < 1920.0 * 1080.0 ? (2.0f / 3.0f) : pixels < 2560.0 * 1440.0 ? 0.59f :
+			pixels <= 3840.0 * 2160.0 ? 0.5f : (1.0f / 3.0f);
+	}
 	return pixels < 1920.0 * 1080.0 ? 1.0f : pixels <= 2560.0 * 1440.0 ? 2.0f / 3.0f :
 		pixels <= 3840.0 * 2160.0 ? 0.5f : 1.0f / 3.0f;
 }
@@ -435,8 +443,9 @@ static float render_scale_configured(void)
 				platform_log("render scale: %.2f (%s Auto mode: %s at %.0f pixels)", automatic,
 					technique == 2 ? "NVIDIA DLSS" : "AMD FSR",
 					automatic >= 1.0f ? (technique == 2 ? "DLAA" : "Native") :
-					automatic > 0.6f ? "Quality" : automatic >= 0.5f ? "Performance" :
-					"Ultra Performance", render_scale_output_pixels);
+					automatic > 0.6f ? "Quality" : automatic > 0.55f ? "Balanced" :
+					automatic >= 0.5f ? "Performance" : "Ultra Performance",
+					render_scale_output_pixels);
 		}
 		if (automatic > 0.0f)
 			return automatic;

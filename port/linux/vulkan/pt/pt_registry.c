@@ -759,9 +759,9 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 			int inline_di_vis_on = fused_dec_on && !ser_di_unified_on && fused_resolve_on && !rr_capable &&
 				(cfg->amd_inline_di_vis >= 0 ? cfg->amd_inline_di_vis : xgpu_vulkan_prefer_wave32());
 			int restir_explicit = (cfg->restir_gi == 1) || (cfg->restir_spec == 1);
-			/* Under DLSS-RR, ReSTIR GI/Spec default off unless explicitly overridden
-			 * (xgpu_vulkan_lt2.c); pure 1-spp STBN + SHaRC feeds compose_rr. */
-			int restir_active = restir_gi_or_spec && (!rr_capable || restir_explicit);
+			/* ReSTIR GI/Spec default off across both DLSS-RR and ReBLUR unless explicitly
+			 * overridden (xgpu_vulkan_lt2.c); pure 1-spp STBN + SHaRC feeds compose_rr. */
+			int restir_active = restir_explicit;
 			int sort_active = ray_sort && !ser_ready;
 			int lamp_bvh_on = cfg->lamp_bvh;
 			int regir_on = cfg->regir;

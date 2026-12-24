@@ -30,6 +30,20 @@ vec2 wf_random_pair(inout uint h)
     return vec2(x, wf_random(h));
 }
 
+// Map full-res pixel coordinates onto the active sampling lattice (stride 1 in X/Y)
+// before indexing the 64x64 Ulichney Void-and-Cluster blue-noise mask.
+// Sampling blue noise at stride 2 (quad_di 2x2 or checker_di 2x1) folds the Nyquist
+// blue-noise peak (f = 0.5) directly down to DC (low-frequency crawling clouds) AND
+// breaks golden-ratio/R2 temporal stratification as the quad/checker offset shifts.
+ivec2 wf_stbn_coord(ivec2 pixel)
+{
+    if ((own.seed.w & WF_FLAG_QUAD_DI) != 0u)
+        return (pixel - pass.rectangle.xy) >> 1;
+    if ((own.seed.w & WF_FLAG_CHECKER_DI) != 0u)
+        return ivec2((pixel.x - pass.rectangle.x) >> 1, pixel.y - pass.rectangle.y);
+    return pixel;
+}
+
 // Spatiotemporal Blue Noise (STBN): 8 independent 64x64 Ulichney Void-and-Cluster
 // spatial blue-noise channels (64x128 RGBA8, L1-resident) combined with exact integer-wrapped
 // Golden Ratio (1D) / R2 (2D) temporal low-discrepancy shifts plus a per-64x64-tile
@@ -37,11 +51,12 @@ vec2 wf_random_pair(inout uint h)
 // 64x64 tile while making distinct tiles statistically independent (zero 64x64 periodic dot grid).
 float wf_blue_scalar(ivec2 pixel, uint dim)
 {
+    ivec2 sp = wf_stbn_coord(pixel);
     uint bank = dim >> 3u;
-    uvec2 tile = uvec2(pixel) >> 6u;
+    uvec2 tile = uvec2(sp) >> 6u;
     uint tile_rot = (tile.x * 0x9e3779b1u) ^ (tile.y * 0x85ebca77u) ^ ((tile.x + tile.y * 31u) * 0x27d4eb2du);
-    ivec2 p = ivec2(int((uint(pixel.x) + bank * 17u) & 63u),
-                    int(((uint(pixel.y) + bank * 31u) & 63u) + ((dim & 4u) << 4u)));
+    ivec2 p = ivec2(int((uint(sp.x) + bank * 17u) & 63u),
+                    int(((uint(sp.y) + bank * 31u) & 63u) + ((dim & 4u) << 4u)));
     vec4 bn = texelFetch(lt2_float[LT2_IMAGE_BLUE_NOISE], p, 0);
     uint c = dim & 3u;
     float v = c == 0u ? bn.r : (c == 1u ? bn.g : (c == 2u ? bn.b : bn.a));
@@ -52,9 +67,10 @@ float wf_blue_scalar(ivec2 pixel, uint dim)
 // Fetch wf_blue_scalar(pixel, 0u) and wf_blue_scalar(pixel, 1u) in a single texelFetch.
 vec2 wf_blue_pair01(ivec2 pixel)
 {
-    uvec2 tile = uvec2(pixel) >> 6u;
+    ivec2 sp = wf_stbn_coord(pixel);
+    uvec2 tile = uvec2(sp) >> 6u;
     uint tile_rot = (tile.x * 0x9e3779b1u) ^ (tile.y * 0x85ebca77u) ^ ((tile.x + tile.y * 31u) * 0x27d4eb2du);
-    ivec2 p = ivec2(int(uint(pixel.x) & 63u), int(uint(pixel.y) & 63u));
+    ivec2 p = ivec2(int(uint(sp.x) & 63u), int(uint(sp.y) & 63u));
     vec2 bn = texelFetch(lt2_float[LT2_IMAGE_BLUE_NOISE], p, 0).rg;
     uint shift = own.seed.x * 0x9e3779b9u + tile_rot;
     uvec2 phase = ((uvec2(bn * 255.0 + 0.5) << 24u) | uvec2(0x00800000u)) + shift;
@@ -63,14 +79,15 @@ vec2 wf_blue_pair01(ivec2 pixel)
 
 vec2 wf_sample_pair(ivec2 pixel, uint dimension)
 {
+    ivec2 sp = wf_stbn_coord(pixel);
     uint pair = dimension & 3u;
     uint bank = dimension >> 2u;
-    uvec2 tile = uvec2(pixel) >> 6u;
+    uvec2 tile = uvec2(sp) >> 6u;
     uvec2 tile_rot = uvec2(
         (tile.x * 0x9e3779b1u) ^ (tile.y * 0x85ebca77u),
         (tile.x * 0xc2b2ae35u) ^ (tile.y * 0x27d4eb2du));
-    ivec2 p = ivec2(int((uint(pixel.x) + bank * 23u) & 63u),
-                    int(((uint(pixel.y) + bank * 41u) & 63u) + ((pair & 2u) << 5u)));
+    ivec2 p = ivec2(int((uint(sp.x) + bank * 23u) & 63u),
+                    int(((uint(sp.y) + bank * 41u) & 63u) + ((pair & 2u) << 5u)));
     vec4 bn = texelFetch(lt2_float[LT2_IMAGE_BLUE_NOISE], p, 0);
     vec2 v = (pair & 1u) == 0u ? bn.rg : bn.ba;
     uvec2 base = (uvec2(v * 255.0 + 0.5) << 24u) | uvec2(0x00800000u);

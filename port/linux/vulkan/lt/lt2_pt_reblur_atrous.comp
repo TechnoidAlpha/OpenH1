@@ -969,10 +969,13 @@ void main()
             // ramp down to 0.075 on converged foreground actors (!world && depth < 5.0, len_s >= 4..8)
             // to lock in crisp visor/armor/undersuit carbon-weave micro-relief.
             float fg_actor = (!world && depth < 5.0) ? smoothstep(5.0, 4.5, depth) : 0.0;
-            float lobe_floor = mix(0.14, 0.075, fg_actor * smoothstep(3.0, 8.0, len_s));
+            // World BSP uses a wider lobe floor (0.28, inv_lobe2 ~ 32) so 10-15 deg stock Xbox
+            // bump-map micro-jitter denoises cleanly without specular sparkles while 30-45 deg
+            // beveled metal floor/wall tile seams stay crisp. Foreground actors keep tight 0.14->0.075.
+            float lobe_floor = world ? 0.28 : mix(0.14, 0.075, fg_actor * smoothstep(3.0, 8.0, len_s));
             float lobe_a = max(float(roughness) * float(roughness), lobe_floor);
             float lobe_hist = mix(0.35, 1.0, clamp((len_s - 1.0) * 0.25, 0.0, 1.0));
-            float inv_lobe2_s = (8.0 * lobe_hist) / (lobe_a * lobe_a);
+            float inv_lobe2_s = ((world ? 2.5 : 8.0) * lobe_hist) / (lobe_a * lobe_a);
             f16vec3 shade_p = want_spec_lobe
                 ? f16vec3(lt2_unfold(unpackSnorm4x8(self_shade_pk16).xy)) : face;
             float max_depth_jump = max(0.25 * depth, 0.5);

@@ -2832,7 +2832,7 @@ void main()
     float raw_var_d = (nbr_cnt_d > 0) ? float(stats_d.z) : 0.0;
 
     float slow_Y_d = have_hist ? float(dot(d_hist, luma16)) : 0.0;
-    if (nbr_cnt_d >= 2 || (nbr_cnt_d == 1 && have_hist))
+    if (half_up && (nbr_cnt_d >= 2 || (nbr_cnt_d == 1 && have_hist)))
     {
         float y_curr_d = float(dot(curr_d, luma16));
         float ff_cap_d;
@@ -2857,6 +2857,18 @@ void main()
         float y_curr_d = float(dot(curr_d, luma16));
         float ff_cap_d = max(3.5 * slow_Y_d + 0.04, slow_Y_d + 4.0 * sqrt(max(float(mom_hist.y), 0.0)));
         float sc_d = reblur_soft_firefly_scale(y_curr_d, ff_cap_d, 0.02);
+        if (sc_d < 1.0)
+            curr_d *= float16_t(sc_d);
+    }
+    else if (!half_up && nbr_cnt_d >= 2)
+    {
+        // High-headroom disocclusion outlier guard for full-res 1-spp STBN+SHaRC:
+        // preserves sparse 0.5..2.0 sky/lamp indirect hits while preventing 14.0 single-frame
+        // firefly puffs from blooming in A-Trous on freshly disoccluded edges during fast motion.
+        float y_curr_d = float(dot(curr_d, luma16));
+        float ff_cap_d = max(rob_mean_d + 5.0 * sqrt(max(raw_var_d, 0.0)),
+            6.0 * max(rob_mean_d, 0.05) + 0.25);
+        float sc_d = reblur_soft_firefly_scale(y_curr_d, ff_cap_d, 0.05);
         if (sc_d < 1.0)
             curr_d *= float16_t(sc_d);
     }
@@ -2997,7 +3009,7 @@ void main()
         float raw_var_s = (nbr_cnt_s > 0) ? float(stats_s.z) : 0.0;
 
         float slow_Y_s = have_spec_hist ? float(dot(s_hist, luma16)) : 0.0;
-        if (nbr_cnt_s >= 2 || (nbr_cnt_s == 1 && have_spec_hist))
+        if (half_up && (nbr_cnt_s >= 2 || (nbr_cnt_s == 1 && have_spec_hist)))
         {
             float y_curr_s = float(dot(curr_s, luma16));
             float ff_cap_s;
@@ -3022,6 +3034,15 @@ void main()
             float y_curr_s = float(dot(curr_s, luma16));
             float ff_cap_s = max(3.5 * slow_Y_s + 0.05, slow_Y_s + 4.0 * sqrt(max(var_s_hist, 0.0)));
             float sc_s = reblur_soft_firefly_scale(y_curr_s, ff_cap_s, 0.025);
+            if (sc_s < 1.0)
+                curr_s *= float16_t(sc_s);
+        }
+        else if (!half_up && nbr_cnt_s >= 2)
+        {
+            float y_curr_s = float(dot(curr_s, luma16));
+            float ff_cap_s = max(rob_mean_s + 5.0 * sqrt(max(raw_var_s, 0.0)),
+                6.0 * max(rob_mean_s, 0.05) + 0.30);
+            float sc_s = reblur_soft_firefly_scale(y_curr_s, ff_cap_s, 0.06);
             if (sc_s < 1.0)
                 curr_s *= float16_t(sc_s);
         }

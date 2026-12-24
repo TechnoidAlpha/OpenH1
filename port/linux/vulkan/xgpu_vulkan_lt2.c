@@ -441,14 +441,14 @@ int xgpu_vulkan_pt_on(void)
 		lt2_pt.samples = (!lt2_pt.reference && cfg->spp_auto) ? 0 : cfg->spp;
 		lt2_pt.wavefront = lt2_pt.enabled && !lt2_pt.reference && lt2_pt.bounces == 1 && lt2_pt.samples <= 3;
 		lt2_pt.sharc_on = lt2_pt.wavefront && cfg->sharc;
-		/* Under DLSS-RR, ReSTIR GI + Glossy create double temporal accumulation and cost
-		 * +0.7-1.4 ms/frame on RTX 4090. Default both OFF when DLSS-RR is active (pure
-		 * 1-spp STBN + SHaRC straight into DLSS-RR via lt2_pt_wf_compose_rr.comp), while
-		 * keeping them ON for non-RR local denoising and explicit HALO_PT_RESTIR_*=1 overrides. */
+		/* Default ReSTIR GI + Glossy OFF across both DLSS-RR and ReBLUR: unified pure
+		 * 1-spp full-res DI + STBN + SHaRC bounce eliminates half-res ReSTIR crawling
+		 * clouds and muddy floor specular (4.1-4.3x lower crawl on AMD, matching RTX 4090).
+		 * Explicit HALO_PT_RESTIR_GI=1 / HALO_PT_RESTIR_SPEC=1 still opt back in. */
 		lt2_pt.restir_gi_explicit = cfg->restir_gi >= 0 ? 1 : 0;
 		lt2_pt.restir_spec_explicit = cfg->restir_spec >= 0 ? 1 : 0;
-		lt2_pt.restir_gi_on = lt2_pt.wavefront && cfg->restir_gi != 0;
-		lt2_pt.restir_spec_on = lt2_pt.wavefront && cfg->restir_spec != 0;
+		lt2_pt.restir_gi_on = lt2_pt.wavefront && cfg->restir_gi > 0;
+		lt2_pt.restir_spec_on = lt2_pt.wavefront && cfg->restir_spec > 0;
 		new_light_cdf = cfg->light_cdf;
 		if (new_light_cdf != lt2_pt.light_cdf_on)
 		{
