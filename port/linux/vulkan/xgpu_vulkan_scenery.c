@@ -1038,6 +1038,42 @@ uint32_t xgpu_vulkan_scenery_classify_shader_ex(const char *name, uint32_t map_b
 			*out_profile = prof;
 		return XGPU_SCENERY_FAMILY_ELITE;
 	}
+	if (strncmp(folded, "characters/grunt/shaders/", 25) == 0)
+	{
+		uint32_t prof;
+
+		if (!scenery_env_enabled("HALO_ACTOR_GRUNT_R1"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (strcmp(folded, "characters/grunt/shaders/grunt arms and legs") == 0)
+			prof = XGPU_SCENERY_GRUNT_ARMS_LEGS;
+		else if (strcmp(folded, "characters/grunt/shaders/grunt diffuse") == 0)
+			prof = XGPU_SCENERY_GRUNT_DIFFUSE;
+		else if (strcmp(folded, "characters/grunt/shaders/grunt head and back") == 0)
+			prof = XGPU_SCENERY_GRUNT_HEAD_BACK;
+		else if (strcmp(folded, "characters/grunt/shaders/grunt torso") == 0)
+			prof = XGPU_SCENERY_GRUNT_TORSO;
+		else
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (out_profile)
+			*out_profile = prof;
+		return XGPU_SCENERY_FAMILY_GRUNT;
+	}
+	if (strncmp(folded, "vehicles/c_dropship/shaders/", 28) == 0)
+	{
+		uint32_t prof;
+
+		if (!scenery_env_enabled("HALO_VEHICLE_SPIRIT_R1"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (strcmp(folded, "vehicles/c_dropship/shaders/c_dropship") == 0)
+			prof = XGPU_SCENERY_SPIRIT_HULL;
+		else if (strcmp(folded, "vehicles/c_dropship/shaders/c_dropship_fresnel") == 0)
+			prof = XGPU_SCENERY_SPIRIT_FRESNEL;
+		else
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (out_profile)
+			*out_profile = prof;
+		return XGPU_SCENERY_FAMILY_SPIRIT;
+	}
 	if (strcmp(folded, "scenery/c_storage/shaders/c_storage") == 0)
 	{
 		if (!scenery_env_enabled("HALO_SCENERY_COVENANT"))

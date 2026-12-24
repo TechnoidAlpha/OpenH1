@@ -36,6 +36,8 @@ EXPECTED_STUDIES = {
     "Pilot R4",
     "Master Chief R15",
     "Covenant Elite R1",
+    "Covenant Grunt R1",
+    "Covenant Spirit R1",
 }
 
 EXPECTED_HUMAN_PROFILE_IDS = {0, 2, 3, 4, 5, 6, 7, 8}
@@ -131,8 +133,12 @@ int main(void)
     printf("    \\"family_human\\": %u,\\n", XGPU_SCENERY_FAMILY_HUMAN);
     printf("    \\"family_chief\\": %u,\\n", XGPU_SCENERY_FAMILY_CHIEF);
     printf("    \\"family_elite\\": %u,\\n", XGPU_SCENERY_FAMILY_ELITE);
+    printf("    \\"family_grunt\\": %u,\\n", XGPU_SCENERY_FAMILY_GRUNT);
+    printf("    \\"family_spirit\\": %u,\\n", XGPU_SCENERY_FAMILY_SPIRIT);
     printf("    \\"chief_bake_count\\": %u,\\n", XGPU_ASSET_CHIEF_BAKE_COUNT);
     printf("    \\"elite_bake_count\\": %u,\\n", XGPU_ASSET_ELITE_BAKE_COUNT);
+    printf("    \\"grunt_bake_count\\": %u,\\n", XGPU_ASSET_GRUNT_BAKE_COUNT);
+    printf("    \\"spirit_bake_count\\": %u,\\n", XGPU_ASSET_SPIRIT_BAKE_COUNT);
     printf("    \\"chief_bake_size\\": %u,\\n", XGPU_SURFACE_SYNTH_CHIEF_BAKE_SIZE);
     printf("    \\"human_profile_max_id\\": %u,\\n", XGPU_ASSET_HUMAN_PROFILE_MAX_ID);
     printf("    \\"human_bake_size\\": %u,\\n", XGPU_SURFACE_SYNTH_HUMAN_BAKE_SIZE);
@@ -298,7 +304,7 @@ def test_study_manifest_invariants(manifest_data):
     c = manifest_data["constants"]
     studies = manifest_data["studies"]
 
-    assert len(studies) == 17
+    assert len(studies) == 19
     assert {s["study_name"] for s in studies} == EXPECTED_STUDIES
 
     seen_slugs = set()
@@ -370,6 +376,20 @@ def test_study_manifest_invariants(manifest_data):
         FLAG_GEOMETRY_REFINED | FLAG_BAKED_TOKSVIG
     )
 
+    grunt = by_name["Covenant Grunt R1"]
+    assert grunt["asset_slug"] == "grunt-r1"
+    assert grunt["scenery_family"] == c["family_grunt"] == 28
+    assert grunt["shade_bucket"] == 5
+    assert grunt["bake_mode"] == 1
+    assert grunt["bake_slots_reserved"] == c["grunt_bake_count"] * c["slots_per_bake"] == 6
+
+    spirit = by_name["Covenant Spirit R1"]
+    assert spirit["asset_slug"] == "spirit-r1"
+    assert spirit["scenery_family"] == c["family_spirit"] == 21
+    assert spirit["shade_bucket"] == 3
+    assert spirit["bake_mode"] == 1
+    assert spirit["bake_slots_reserved"] == c["spirit_bake_count"] * c["slots_per_bake"] == 2
+
 
 def test_track4_bindless_slot_budget(manifest_data):
     c = manifest_data["constants"]
@@ -388,8 +408,10 @@ def test_track4_bindless_slot_budget(manifest_data):
     human_slots = len(profiles) * c["slots_per_bake"]
     chief_slots = c["chief_bake_count"] * c["slots_per_bake"]
     elite_slots = c["elite_bake_count"] * c["slots_per_bake"]
-    total_slots = fp_slots + human_slots + chief_slots + elite_slots
-    assert total_slots == 76
+    grunt_slots = c["grunt_bake_count"] * c["slots_per_bake"]
+    spirit_slots = c["spirit_bake_count"] * c["slots_per_bake"]
+    total_slots = fp_slots + human_slots + chief_slots + elite_slots + grunt_slots + spirit_slots
+    assert total_slots == 84
     assert total_slots <= c["bindless_budget"], (
         f"Track 4 bindless slot overflow: {total_slots} > {c['bindless_budget']}"
     )

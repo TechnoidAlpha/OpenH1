@@ -113,7 +113,8 @@ enum
 	RT_HANDOFF_RECIPE_PISTOL_R42         = 21u, /* Revision 42 authored Pistol study provider */
 	RT_HANDOFF_RECIPE_SNIPER_R9          = 22u, /* Revision 9 authored Sniper study provider */
 	RT_HANDOFF_RECIPE_GHOST_R7           = 23u, /* Revision 7 dedicated Ghost host provider */
-	RT_HANDOFF_RECIPE_ELITE_R1           = 24u  /* Revision 1 Covenant Elite Near host provider */
+	RT_HANDOFF_RECIPE_ELITE_R1           = 24u, /* Revision 1 Covenant Elite Near host provider */
+	RT_HANDOFF_RECIPE_GRUNT_R1           = 25u  /* Revision 1 Covenant Grunt Near host provider */
 };
 
 /* Asset flags */

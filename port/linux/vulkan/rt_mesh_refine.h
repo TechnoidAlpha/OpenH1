@@ -349,7 +349,8 @@ enum
 	RT_RECIPE_SNIPER_R9          = 22, /* Authored Sniper R9 handoff provider (mirrors RT_HANDOFF_RECIPE_SNIPER_R9) */
 	RT_RECIPE_GHOST_R7           = 23, /* Dedicated Ghost R7 handoff provider (mirrors RT_HANDOFF_RECIPE_GHOST_R7) */
 	RT_RECIPE_ELITE              = 24, /* Covenant Elite R1 Near crest/jaw/pauldron refinement */
-	RT_RECIPE_COUNT              = 25,
+	RT_RECIPE_GRUNT              = 25, /* Covenant Grunt R1 Near methane tank/respirator refinement */
+	RT_RECIPE_COUNT              = 26,
 
 	/* Sentinel material ID emitted for Pilot R4 smoked optical visor glass;
 	 * xgpu_vulkan_rt.c resolves this to a host-registered transparent glass slot. */
