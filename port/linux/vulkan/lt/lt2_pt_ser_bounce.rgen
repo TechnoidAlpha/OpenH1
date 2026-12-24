@@ -1557,6 +1557,19 @@ void main()
             hitObjectExecuteShaderNV(hObj, 0);
         }
 
+        // Split Phase-2 mode (SER_SPEC_BOUNCE_CFG bit 5 = 32u): Phase-1 .rchit stages already
+        // compacted any bounce-2 rays into WF_BUF_HITS for dedicated lt2_pt_ser_bounce2.rgen.
+        // Dead-strips ALL ~400 lines of Phase 2 and eliminates continuation live state across SER!
+        if (SER_SPEC_INLINE_RAYGEN != 0u && (SER_SPEC_BOUNCE_CFG & 32u) != 0u)
+        {
+            if ((ser_loop_state & 3u) == 2u)
+            {
+                ser_loop_state |= 1u;
+                continue;
+            }
+            return;
+        }
+
         // Phase 2: Coherent Hardware SER Bounce-2 (Role 2 Terminal SBT at slot +2)
         // plus zero-rchit SHaRC/sky diffuse multi-bounce probes (SER_PAY_FLAG_B2_SHARC_ONLY).
         bool full_b2_active = ((SER_SPEC_BOUNCE_CFG & (4u | 8u)) != 0u) &&
@@ -1808,40 +1821,10 @@ void main()
                                     uint jseed2 = b2_seed ^ 0x42325348u;
                                     vec3 qp2 = ser_sharc_jitter_with_cell(hit2_p, face2, cell2, wf_random_pair(jseed2));
                                     vec3 cached2;
-                                    uint nbin2 = sharc_normal_bin(face2);
-                                    uvec3 qk2 = ser_sharc_key_from_lod(qp2, nbin2, lod2, cell2);
                                     bool unused_s2;
-                                    bool hit_s2 = sharc_query_key(qk2, SHARC_MIN_SAMPLES, 255u, cached2, unused_s2);
-                                    uvec3 ck2 = uvec3(0u);
-                                    if (!hit_s2)
-                                    {
-                                        ck2 = ser_sharc_key_from_lod(hit2_p, nbin2, lod2, cell2);
-                                        if (any(notEqual(qk2.xy, ck2.xy)))
-                                            hit_s2 = sharc_query_key(ck2, SHARC_MIN_SAMPLES, 255u, cached2, unused_s2);
-                                    }
-                                    if (!hit_s2 && (!b2_glossy || (!b2_delta && (b2_cone.y >= 0.04 || b2_far))))
-                                    {
-                                        uint alt2;
-                                        if (sharc_alt_normal_bin(face2, alt2))
-                                        {
-                                            uint alt2_lo = (ck2.x & ~(7u << 1u)) | (alt2 << 1u);
-                                            uint alt2_idx = pcg4d(uvec4(alt2_lo, ck2.y, 0x53484152u, 0x43414348u)).x & SHARC_BUCKET_MASK;
-                                            hit_s2 = sharc_query_key(uvec3(alt2_lo, ck2.y, alt2_idx),
-                                                SHARC_MIN_SAMPLES, 64u, cached2, unused_s2);
-                                        }
-                                        if (!hit_s2)
-                                        {
-                                            int clod2 = min(lod2 + 1, SHARC_MAX_LOD);
-                                            float ccell2 = (clod2 == lod2) ? cell2 : (cell2 * 2.0);
-                                            hit_s2 = sharc_query_key(ser_sharc_key_from_lod(hit2_p, nbin2, clod2, ccell2),
-                                                SHARC_MIN_SAMPLES, 255u, cached2, unused_s2);
-                                        }
-                                        if (!hit_s2 && fov2 < 0.65 && lod2 + 2 <= SHARC_MAX_LOD)
-                                        {
-                                            hit_s2 = sharc_query_key(ser_sharc_key_from_lod(hit2_p, nbin2, lod2 + 2, cell2 * 4.0),
-                                                SHARC_MIN_SAMPLES, 255u, cached2, unused_s2);
-                                        }
-                                    }
+                                    bool allow_c2 = !b2_glossy || (!b2_delta && (b2_cone.y >= 0.04 || b2_far));
+                                    bool hit_s2 = ser_sharc_bounce(hit2_p, qp2, face2, eye2, lod2, cell2,
+                                        fov2, true, allow_c2, cached2, unused_s2);
                                     if (hit_s2)
                                     {
                                         vec3 contrib = max(b2_thru * h2_through * cached2, vec3(0.0));

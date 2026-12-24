@@ -70,6 +70,8 @@ const bool SPEC_NO_BOUNCE       = (LT2_SPEC_FLAGS & 0x80000020u) == 32u;
 shared uint s_bucket_base[WF_RAY_BUCKETS];
 shared uint s_hist[WF_RAY_SORT_BINS];
 shared uint s_sg_any[4];
+// 32-byte LDS bitmap for decoupled Checker DI + full-res adaptive SER (two 8x8 tiles per 16x8 WG).
+shared uint s_chk_tile_bits[8];
 // Wave 22B: 1.5 KB 8x8 workgroup LDS primary-surface + DI reservoir cache (loaded before
 // PtVertex decode so zero PtVertex VGPRs live across the barrier; eliminates ~70% of
 // random VRAM scatter reads in 2-tap spatial reuse with zero tile-boundary seams).
@@ -116,7 +118,7 @@ void main()
     bool restir_spec = !SPEC_NO_BOUNCE && (own.seed.w & WF_FLAG_RESTIR_SPEC) != 0u;
     bool ser_di_unified = !SPEC_NO_BOUNCE && (own.read.w & WF_READ_FLAG_SER_DI_UNIFIED) != 0;
     bool ser_inline_raygen = SPEC_NO_BOUNCE || (SPEC_RR && ((own.read.w & WF_READ_FLAG_SER_INLINE_RAYGEN) != 0));
-    bool adaptive_bounce = SPEC_NO_BOUNCE && !checker && !quad_di &&
+    bool adaptive_bounce = SPEC_NO_BOUNCE && !quad_di &&
         (own.read.w & WF_READ_FLAG_ADAPTIVE_BOUNCE) != 0 &&
         (own.seed.w & WF_FLAG_PLAYABLE) != 0u && pass.size.w == 0;
     bool adaptive_quad = adaptive_bounce && ((own.read.w & WF_READ_FLAG_ADAPTIVE_QUAD) != 0);
@@ -154,12 +156,7 @@ void main()
     bool rough_spec_fold = false;
     bool zero_spec_draw = false;
     bool skip_pmap = false;
-    bool adaptive_want_ray = false;
-    bool adaptive_skip_fold = false;
-    bool adaptive_diff_cand = false;
-    bool adaptive_active_diff = false;
-    bool adaptive_deep_hist = false;
-    bool adaptive_is_fold = false;
+    uint adaptive_pk = 0u;
     vec3 origin = vec3(0.0);
     // Uninitialized until bounce raygen so compiler does NOT keep 15 VGPRs live across DI.
     uvec4 r0, r1, r2;
@@ -184,7 +181,66 @@ void main()
                 skip_pmap = !PT_DI_IS_RR && (surf0.w == 0u && (surf0.y & 0x8060u) == 0u && !wf_gi_half_anchor(pixel));
             bool transient = false;
             bool gi_defer_px = false;
-            uint di_hist_M = 0u;
+            uint di_hist_M = (count > 0u) ? min(wf_di_rg32_M(res0), 16u) : 0u;
+
+            // Compute transport-decoupled adaptive bounce classification BEFORE spatial reuse +
+            // decoupled visibility so PtVertex (v.f0/v.f90/v.n/v.v) dies at di_emit_decoupled_vis_v2
+            // instead of staying live across changing-light + sun + lamp emission (packed into 1 VGPR).
+            if (adaptive_bounce)
+            {
+                uint apk = 1u; // bit 0: want_ray
+                if (surf0.w == 0u && !v.foliage && (surf0.y & 0x8000u) == 0u)
+                {
+                    bool draw_glossy = false;
+                    bool g_s = (surf0.y & WF_SURF_FLAG_HAS_MAT) != 0u &&
+                        any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
+                    bool m_s = g_s && all(equal(min(v.f0, v.f90), vec3(1.0)));
+                    bool r_fold = wf_is_rough_spec_fold(v, g_s, m_s, false);
+                    if (r_fold)
+                        apk |= 32u; // bit 5: is_fold
+                    float base_chance = 0.0;
+                    if (g_s && !r_fold)
+                    {
+                        if (m_s)
+                        {
+                            base_chance = 1.0;
+                        }
+                        else
+                        {
+                            vec3 spec_env = wf_spec_env_albedo(v.f0, v.f90, v.roughness, max(dot(v.n, v.v), 0.0));
+                            float e_spec = max(wf_luminance(spec_env), 0.35 * max(spec_env.r, max(spec_env.g, spec_env.b)));
+                            float e_diff = wf_luminance(max(vec3(1.0) - spec_env, vec3(0.0)));
+                            float lobe_p;
+                            if (e_spec + e_diff > 1.0e-5)
+                            {
+                                lobe_p = e_spec / (e_spec + e_diff);
+                            }
+                            else
+                            {
+                                f16vec3 fh = wf_to_f16_rad(pt_fresnel(v, dot(v.n, v.v)));
+                                lobe_p = float(max(fh.r, max(fh.g, fh.b)));
+                            }
+                            base_chance = clamp(lobe_p, 0.15, 0.85);
+                        }
+                        uint rh = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0u)).x;
+                        draw_glossy = (base_chance >= 1.0) ? true :
+                            ((base_chance > 0.0) && wf_draw_glossy(pixel, 0u, 1u, 1u, false, false, base_chance, rh));
+                    }
+                    apk |= (uint(clamp(round(base_chance * 65535.0), 0.0, 65535.0)) << 16u);
+                    if (!draw_glossy && base_chance <= 0.50)
+                    {
+                        apk |= 8u; // bit 3: active_diff
+                        bool hist_ok = (count == 0u) || (di_hist_M >= 8u);
+                        if (hist_ok)
+                        {
+                            apk |= 4u; // bit 2: diff_cand
+                            if (count == 0u || di_hist_M >= 14u)
+                                apk |= 16u; // bit 4: deep_hist
+                        }
+                    }
+                }
+                adaptive_pk = apk;
+            }
             {
                 uint chosen_cls = WF_DI_CLASS_NONE;
                 uint chosen_idx = 0xffffffffu;
@@ -270,6 +326,10 @@ void main()
                         }
 
                         // Tap 1: wider radius [2.5..9.0] px (LDS-first when in-tile, VRAM fallback for zero tile seams).
+                        // Converged static world pixels (M0 >= 12, valid0, owner == 0) keep 0-cycle LDS Tap 0 active
+                        // every frame (continuous diffusion, zero shutoff) and skip only the wider VRAM scatter tap
+                        // when Tap 0 already found a valid geometric neighbor (halves spatial evals & VRAM scatter).
+                        if (!(n_valid > 0 && valid0 && M0 >= 12u && surf0.w == 0u && adaptive_bounce))
                         {
                             float angle = wf_random(h) * (2.0 * LT2_BAKE_PI);
                             float radius = 2.5 + 6.5 * sqrt(wf_random(h));
@@ -332,65 +392,6 @@ void main()
                     chosen_cls, chosen_idx, chosen_u_pack, chosen_src, W_final, static_di_est,
                     M_out, di_hist_M, own_verified_clear, empty_cell, SPEC_HAS_SUN, SPEC_PRIM_RAD, SPEC_HAS_CHANGING,
                     ser_di_unified, transient);
-
-                // Transport-decoupled variance/history/material/edge adaptive bounce classification
-                // (0 extra DRAM reads: reuses already-in-LDS s_di_surf[64] + already-in-register v & di_hist_M).
-                // 100% of specular reflection rays (draw_glossy == true), 1P weapons, moving objects
-                // (owner != 0), foliage, disocclusions (M < 8), and geometric/material edges stay 1.00 spp.
-                // Only converged static world DIFFUSE GI draws (draw_glossy == false) sub-sample to
-                // 0.50 spp (M >= 8) or 0.25 spp rotating Gray-code quad (M >= 14), verified at warp level
-                // to have an actual active diffuse-traced same-material neighbor (0% orphans, 0% bias).
-                if (adaptive_bounce)
-                {
-                    adaptive_want_ray = true;
-                    if (surf0.w == 0u && !v.foliage && (surf0.y & 0x8000u) == 0u)
-                    {
-                        bool draw_glossy = false;
-                        bool g_s = (surf0.y & WF_SURF_FLAG_HAS_MAT) != 0u &&
-                            any(greaterThan(max(v.f0, v.f90), vec3(0.0)));
-                        bool m_s = g_s && all(equal(min(v.f0, v.f90), vec3(1.0)));
-                        bool r_fold = wf_is_rough_spec_fold(v, g_s, m_s, false);
-                        adaptive_is_fold = r_fold;
-                        float base_chance = 0.0;
-                        if (g_s && !r_fold)
-                        {
-                            if (m_s)
-                            {
-                                base_chance = 1.0;
-                            }
-                            else
-                            {
-                                vec3 spec_env = wf_spec_env_albedo(v.f0, v.f90, v.roughness, max(dot(v.n, v.v), 0.0));
-                                float e_spec = max(wf_luminance(spec_env), 0.35 * max(spec_env.r, max(spec_env.g, spec_env.b)));
-                                float e_diff = wf_luminance(max(vec3(1.0) - spec_env, vec3(0.0)));
-                                float lobe_p;
-                                if (e_spec + e_diff > 1.0e-5)
-                                {
-                                    lobe_p = e_spec / (e_spec + e_diff);
-                                }
-                                else
-                                {
-                                    f16vec3 fh = wf_to_f16_rad(pt_fresnel(v, dot(v.n, v.v)));
-                                    lobe_p = float(max(fh.r, max(fh.g, fh.b)));
-                                }
-                                base_chance = clamp(lobe_p, 0.15, 0.85);
-                            }
-                            uint rh = pcg4d(uvec4(uvec2(pixel), own.seed.x, 0u)).x;
-                            draw_glossy = (base_chance >= 1.0) ? true :
-                                ((base_chance > 0.0) && wf_draw_glossy(pixel, 0u, 1u, 1u, false, false, base_chance, rh));
-                        }
-                        if (!draw_glossy && base_chance <= 0.50)
-                        {
-                            adaptive_active_diff = true;
-                            bool hist_ok = (count == 0u) || (di_hist_M >= 8u);
-                            if (hist_ok)
-                            {
-                                adaptive_diff_cand = true;
-                                adaptive_deep_hist = (count == 0u) || (di_hist_M >= 14u);
-                            }
-                        }
-                    }
-                }
             }
 
             // When Ada Hardware SER inline raygen is active, lt2_pt_ser_bounce.rgen (SBT slot 1)
@@ -434,8 +435,202 @@ void main()
     }
 
     di_record_saw_sky(saw_sky);
-    if (adaptive_bounce)
+    if (adaptive_bounce && checker)
     {
+        bool adaptive_want_ray = (adaptive_pk & 1u) != 0u;
+        bool adaptive_skip_fold = false;
+        bool adaptive_diff_cand = (adaptive_pk & 4u) != 0u;
+        bool adaptive_active_diff = (adaptive_pk & 8u) != 0u;
+        bool adaptive_deep_hist = (adaptive_pk & 16u) != 0u;
+        bool adaptive_is_fold = (adaptive_pk & 32u) != 0u;
+        float adaptive_base_chance = float(adaptive_pk >> 16u) * (1.0 / 65535.0);
+
+        // Decoupled Checker DI + full-resolution transport-decoupled adaptive bounce:
+        // Stage 1A/1B/1C ran DI at 50% checkerboard (16x8 screen pixels per 8x8 workgroup).
+        // Each thread owns active checker pixel A (pixel) AND its horizontal off-checker partner B
+        // (px_b, same 128B L1 cache line in WF_IMG_DI_SURF_CURR).
+        //   - Pixel A: 100% specular, 1P, moving, foliage, disocclusions (M<8); converged static
+        //     diffuse sub-samples to 0.25 spp (Gray-code quad anchor always lands on active checker A).
+        //   - Pixel B: 100% specular/glossy (HAS_MAT && r<0.72), 1P, moving, foliage, edges,
+        //     disocclusions stay 1.00 spp! Only converged static diffuse/rough-fold matching A skips.
+        ivec2 rel_a = pixel - pass.rectangle.xy;
+        ivec2 qoff = wf_quad_offset(own.seed.x);
+        bool is_quad_a = ((rel_a.x & 1) == qoff.x) && ((rel_a.y & 1) == qoff.y);
+        bool p_quad_y_ok = subgroupShuffleXor(adaptive_active_diff && is_quad_a, 8u);
+        bool a_has_diff_anchor = adaptive_active_diff && is_quad_a;
+        vec3 n0_a = (in_stripe && surf0.z != 0u) ? lt2_unfold(unpackSnorm2x16(surf0.x)) : vec3(0.0);
+        float d0_a = (in_stripe && surf0.z != 0u) ? uintBitsToFloat(surf0.z) : 0.0;
+        float r0_a = (in_stripe && surf0.z != 0u) ? wf_surf_roughness(surf0) : 0.0;
+
+        if (adaptive_quad && adaptive_diff_cand && !is_quad_a && adaptive_deep_hist && p_quad_y_ok)
+        {
+            uvec4 psurf = s_di_surf[uint((local_xy.y ^ 1) * 8 + local_xy.x)];
+            if (psurf.z != 0u && psurf.w == 0u && (psurf.y & 0x8000u) == 0u &&
+                (psurf.y & 0x1Fu) == (surf0.y & 0x1Fu))
+            {
+                float dp = uintBitsToFloat(psurf.z);
+                float pr = wf_surf_roughness(psurf);
+                if (abs(pr - r0_a) <= 0.12 &&
+                    abs(dp - d0_a) <= 0.03 * max(d0_a, 0.001) &&
+                    dot(n0_a, lt2_unfold(unpackSnorm2x16(psurf.x))) >= 0.90)
+                {
+                    adaptive_want_ray = false;
+                    adaptive_skip_fold = adaptive_is_fold;
+                    a_has_diff_anchor = true;
+                }
+            }
+        }
+        if (adaptive_active_diff && adaptive_want_ray)
+            a_has_diff_anchor = true;
+
+        ivec2 px_b = ivec2(pass.rectangle.x + (int(swz_gid.x) << 1) + (1 - px_par), px_y);
+        bool in_b = px_b.x < pass.rectangle.z && px_y < int(own.wf.y);
+        bool want_b = false;
+        bool skip_fold_b = false;
+        if (in_b)
+        {
+            uvec4 surf_b = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, px_b);
+            if (surf_b.z != 0u)
+            {
+                want_b = true;
+                // Only skip B when A has a verified converged diffuse anchor (either A itself
+                // or A's same-plane quad partner) and B is matte or rough-folded static world
+                // on the exact same plane & material (100% glossy/specular/1P/moving/foliage stay 1.00 spp!).
+                if (in_stripe && surf0.z != 0u && adaptive_diff_cand && a_has_diff_anchor &&
+                    surf_b.w == 0u && (surf_b.y & 0x8000u) == 0u &&
+                    (surf_b.y & 0x1Fu) == (surf0.y & 0x1Fu))
+                {
+                    float rb = wf_surf_roughness(surf_b);
+                    float db = uintBitsToFloat(surf_b.z);
+                    if (abs(rb - r0_a) <= 0.12 &&
+                        abs(db - d0_a) <= 0.03 * max(d0_a, 0.001) &&
+                        dot(n0_a, lt2_unfold(unpackSnorm2x16(surf_b.x))) >= 0.90)
+                    {
+                        bool b_has_mat = (surf_b.y & WF_SURF_FLAG_HAS_MAT) != 0u;
+                        bool draw_glossy_b = false;
+                        if (b_has_mat && !adaptive_is_fold && adaptive_base_chance > 0.0)
+                        {
+                            uint rh_b = pcg4d(uvec4(uvec2(px_b), own.seed.x, 0u)).x;
+                            draw_glossy_b = (adaptive_base_chance >= 1.0) ? true :
+                                wf_draw_glossy(px_b, 0u, 1u, 1u, false, false, adaptive_base_chance, rh_b);
+                        }
+                        if (!draw_glossy_b && adaptive_base_chance <= 0.50)
+                        {
+                            want_b = false;
+                            skip_fold_b = adaptive_is_fold && b_has_mat;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pack 4-word/8x8-tile bitmap for BOTH 8x8 screen tiles covered by this 16x8 workgroup.
+        // On Warp32 GPUs (NVIDIA Ada / RDNA Wave32), Warp 0 (y=0..3) owns words[0,2] and
+        // Warp 1 (y=4..7) owns words[1,3] of each 8x8 tile -> ZERO LDS, ZERO atomicOr, ZERO barriers!
+        uint tiles_x = (uint(pass.rectangle.z - pass.rectangle.x) + 7u) >> 3u;
+        uint tile_x0 = swz_wg.x << 1u;
+        uint tile_y = (uint(int(swz_wg.y * 8u) + int(own.wf.x) - pass.rectangle.y)) >> 3u;
+        if (gl_SubgroupSize == 32u)
+        {
+            uint lx_a = uint((local_xy.x << 1) + px_par);
+            uint lx_b = uint((local_xy.x << 1) + (1 - px_par));
+            uint half_t = uint(local_xy.x) >> 2u;
+            uint bit_a = 1u << ((uint(local_xy.y) * 8u + (lx_a & 7u)) & 31u);
+            uint bit_b = 1u << ((uint(local_xy.y) * 8u + (lx_b & 7u)) & 31u);
+            uint my_want = ((in_stripe && adaptive_want_ray) ? bit_a : 0u) |
+                           ((in_b && want_b) ? bit_b : 0u);
+            uint my_fold = ((in_stripe && adaptive_skip_fold) ? bit_a : 0u) |
+                           ((in_b && skip_fold_b) ? bit_b : 0u);
+            uint w_want0 = subgroupOr(half_t == 0u ? my_want : 0u);
+            uint w_fold0 = subgroupOr(half_t == 0u ? my_fold : 0u);
+            uint w_want1 = subgroupOr(half_t == 1u ? my_want : 0u);
+            uint w_fold1 = subgroupOr(half_t == 1u ? my_fold : 0u);
+            if (subgroupElect())
+            {
+                uint w_off = lid >> 5u;
+                if (tile_x0 < tiles_x)
+                {
+                    uint tb0 = (tile_y * tiles_x + tile_x0) * 4u;
+                    lt2_buffers[WF_BUF_PIXEL_MAP].words[tb0 + w_off] = w_want0;
+                    lt2_buffers[WF_BUF_PIXEL_MAP].words[tb0 + 2u + w_off] = w_fold0;
+                }
+                if (tile_x0 + 1u < tiles_x)
+                {
+                    uint tb1 = (tile_y * tiles_x + tile_x0 + 1u) * 4u;
+                    lt2_buffers[WF_BUF_PIXEL_MAP].words[tb1 + w_off] = w_want1;
+                    lt2_buffers[WF_BUF_PIXEL_MAP].words[tb1 + 2u + w_off] = w_fold1;
+                }
+            }
+        }
+        else
+        {
+            if (lid < 8u)
+                s_chk_tile_bits[lid] = 0u;
+            barrier();
+            if (in_stripe && (adaptive_want_ray || adaptive_skip_fold))
+            {
+                uint lx_a = uint((local_xy.x << 1) + px_par);
+                uint half_a = lx_a >> 3u;
+                uint tlid_a = uint(local_xy.y) * 8u + (lx_a & 7u);
+                uint bit_a = 1u << (tlid_a & 31u);
+                if (adaptive_want_ray)
+                    atomicOr(s_chk_tile_bits[half_a * 4u + (tlid_a >> 5u)], bit_a);
+                if (adaptive_skip_fold)
+                    atomicOr(s_chk_tile_bits[half_a * 4u + 2u + (tlid_a >> 5u)], bit_a);
+            }
+            if (in_b && (want_b || skip_fold_b))
+            {
+                uint lx_b = uint((local_xy.x << 1) + (1 - px_par));
+                uint half_b = lx_b >> 3u;
+                uint tlid_b = uint(local_xy.y) * 8u + (lx_b & 7u);
+                uint bit_b = 1u << (tlid_b & 31u);
+                if (want_b)
+                    atomicOr(s_chk_tile_bits[half_b * 4u + (tlid_b >> 5u)], bit_b);
+                if (skip_fold_b)
+                    atomicOr(s_chk_tile_bits[half_b * 4u + 2u + (tlid_b >> 5u)], bit_b);
+            }
+            barrier();
+            if (lid < 8u)
+            {
+                uint tile_x = tile_x0 + (lid >> 2u);
+                if (tile_x < tiles_x)
+                    lt2_buffers[WF_BUF_PIXEL_MAP].words[(tile_y * tiles_x + tile_x) * 4u + (lid & 3u)] =
+                        s_chk_tile_bits[lid];
+            }
+        }
+
+        uint my_cnt = (adaptive_want_ray ? 1u : 0u) + (want_b ? 1u : 0u);
+        uint sg_sum = subgroupAdd(my_cnt);
+        uint sg_off = subgroupExclusiveAdd(my_cnt);
+        uint sg_base = 0u;
+        if (sg_sum > 0u && subgroupElect())
+        {
+            sg_base = atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[3], sg_sum);
+            wf_indirect_update(0u, sg_base, min(sg_base + sg_sum, own.wf.z));
+        }
+        sg_base = subgroupBroadcastFirst(sg_base);
+        uint out_idx = sg_base + sg_off;
+        if (adaptive_want_ray)
+        {
+            if (out_idx < own.wf.z)
+                lt2_buffers[WF_BUF_RAYS].words[out_idx] =
+                    (uint(pixel.x) & 0x3FFFu) | ((uint(pixel.y) & 0x3FFFu) << 14u);
+            out_idx++;
+        }
+        if (want_b && out_idx < own.wf.z)
+        {
+            lt2_buffers[WF_BUF_RAYS].words[out_idx] =
+                (uint(px_b.x) & 0x3FFFu) | ((uint(px_b.y) & 0x3FFFu) << 14u);
+        }
+    }
+    else if (adaptive_bounce)
+    {
+        bool adaptive_want_ray = (adaptive_pk & 1u) != 0u;
+        bool adaptive_skip_fold = false;
+        bool adaptive_diff_cand = (adaptive_pk & 4u) != 0u;
+        bool adaptive_active_diff = (adaptive_pk & 8u) != 0u;
+        bool adaptive_deep_hist = (adaptive_pk & 16u) != 0u;
+        bool adaptive_is_fold = (adaptive_pk & 32u) != 0u;
         // Warp-convergent partner verification (0 barriers, 0 extra DRAM): only skip a diffuse
         // bounce ray if its active quad/checkerboard partner in the same 8x4 warp is ACTUALLY
         // tracing a matching same-material, same-plane diffuse ray this frame!
@@ -528,7 +723,10 @@ void main()
         uint sg_cnt = subgroupBallotBitCount(want_bal);
         uint sg_base = 0u;
         if (sg_cnt > 0u && subgroupElect())
+        {
             sg_base = atomicAdd(lt2_buffers[WF_BUF_COUNTS].words[3], sg_cnt);
+            wf_indirect_update(0u, sg_base, min(sg_base + sg_cnt, own.wf.z));
+        }
         sg_base = subgroupBroadcastFirst(sg_base);
         if (adaptive_want_ray)
         {

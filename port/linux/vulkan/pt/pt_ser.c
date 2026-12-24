@@ -17,6 +17,7 @@ Hardware Shader Execution Reordering (SER) Ray-Tracing Pipelines & SBTs:
 #include "host.h"
 
 #include <pthread.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -40,6 +41,20 @@ static VkStridedDeviceAddressRegionKHR ser_inline_rgen_sbt;
 static uint8_t ser_bsp_diff_handle[64], ser_model_diff_handle[64];
 static uint8_t ser_bsp_b2_handle[64], ser_model_b2_handle[64];
 static int ser_split_sbt_ready, ser_b2_sbt_ready, ser_no_inline_mb_on, ser_pipeline_di_unified, ser_inline_rgen_ready;
+/* Isolated Phase-1 (inline raygen + Role 0/1 only) and Phase-2 (bounce2.rgen + Role 2 only)
+ * RT pipelines & SBTs: eliminates Phase-1 <-> Phase-2 AD102 L0/L1.5 I-cache thrashing. */
+static VkPipeline ser_p1_pipeline, ser_b2_pipeline;
+static VkBuffer ser_p1_sbt_buf, ser_b2_sbt_buf, ser_b2_indirect_buf;
+static VkDeviceMemory ser_p1_sbt_mem, ser_b2_sbt_mem, ser_b2_indirect_mem;
+static VkDeviceAddress ser_p1_sbt_addr, ser_b2_sbt_addr, ser_b2_indirect_addr;
+static VkStridedDeviceAddressRegionKHR ser_p1_rgen_sbt, ser_p1_miss_sbt, ser_p1_hit_sbt;
+static VkStridedDeviceAddressRegionKHR ser_b2_rgen_sbt, ser_b2_miss_sbt, ser_b2_hit_sbt;
+static uint8_t ser_p1_bsp_handle[64], ser_p1_model_handle[64];
+static uint8_t ser_p1_bsp_diff_handle[64], ser_p1_model_diff_handle[64];
+static uint8_t ser_b2_bsp_handle[64], ser_b2_model_handle[64];
+static uint32_t ser_p1_hit_offset, ser_b2_hit_offset;
+static uint32_t ser_p1_bsp_mesh = UINT32_MAX, ser_b2_bsp_mesh = UINT32_MAX;
+static int ser_split_p2_ready;
 /* Dedicated Reflection (Water + Glass) RT pipeline & SBT, kept completely separate from
  * lt2.ser_pipeline so Water/Glass RayGen never inflate Bounce SER stack/register allocation. */
 static VkPipeline ser_reflect_pipeline;
@@ -77,11 +92,12 @@ struct ser_async_job
 	uint32_t spec_di_unified, spec_pt_stats, spec_bounce_cfg;
 
 	/* Bounce RT shader modules (pre-loaded on render thread) */
-	VkShaderModule m_rgen, m_miss, m_aux_miss, m_rahit, m_bsp, m_model;
+	VkShaderModule m_rgen, m_b2_rgen, m_miss, m_aux_miss, m_rahit, m_bsp, m_model;
 	VkShaderModule m_bsp_diff, m_model_diff, m_bsp_b2, m_model_b2;
-	uint32_t bounce_group_count;
+	uint32_t bounce_group_count, p1_group_count, b2_group_count;
 	uint32_t aux_miss_group, inline_rgen_group;
 	uint32_t bsp_diff_group, model_diff_group, bsp_b2_group, model_b2_group;
+	int want_split_p2;
 
 	/* Reflect RT shader modules (pre-loaded on render thread) */
 	int want_reflect, have_water, have_glass, reflect_omm;
@@ -90,6 +106,8 @@ struct ser_async_job
 
 	/* Worker outputs (read only after pthread_join) */
 	VkPipeline bounce_pipeline;
+	VkPipeline p1_pipeline;
+	VkPipeline b2_pipeline;
 	VkPipeline reflect_pipeline;
 };
 
@@ -453,6 +471,9 @@ static int ser_job_prepare(struct ser_async_job *job)
 	job->m_bsp_b2 = xgpu_vulkan_lt2_kernel("lt2_pt_ser_bsp_b2.rchit");
 	job->m_model_b2 = xgpu_vulkan_lt2_kernel("lt2_pt_ser_model_b2.rchit");
 	job->have_b2_sbt = (job->m_bsp_b2 != VK_NULL_HANDLE && job->m_model_b2 != VK_NULL_HANDLE);
+	job->m_b2_rgen = xgpu_vulkan_lt2_kernel("lt2_pt_ser_bounce2.rgen");
+	job->want_split_p2 = (job->m_b2_rgen != VK_NULL_HANDLE && job->have_b2_sbt &&
+		!lt2_pt.ser_bounce2_on && !lt2_pt.ser_di_unified_on);
 
 	job->handle_size = handle_size;
 	job->base_align = base_align;
@@ -505,9 +526,9 @@ static void ser_compile_job(struct ser_async_job *job)
 	VkPipelineShaderStageCreateInfo stages[11];
 	VkRayTracingShaderGroupCreateInfoKHR groups[10];
 	VkRayTracingPipelineCreateInfoKHR info;
-	VkSpecializationMapEntry rgen_spec_entries[4], stats_spec_entry;
-	VkSpecializationInfo rgen_spec_info, inline_rgen_spec_info, stats_spec_info;
-	uint32_t rgen_spec_data[4], inline_spec_data[4];
+	VkSpecializationMapEntry rgen_spec_entries[4], stats_spec_entry, rchit_spec_entries[2];
+	VkSpecializationInfo rgen_spec_info, inline_rgen_spec_info, stats_spec_info, rchit_spec_info;
+	uint32_t rgen_spec_data[4], inline_spec_data[4], rchit_spec_data[2];
 	uint32_t stage_count, group_count, m;
 
 	rgen_spec_data[0] = job->spec_di_unified;
@@ -518,6 +539,8 @@ static void ser_compile_job(struct ser_async_job *job)
 	inline_spec_data[1] = job->spec_pt_stats;
 	inline_spec_data[2] = job->spec_bounce_cfg;
 	inline_spec_data[3] = 1u;
+	rchit_spec_data[0] = job->spec_pt_stats;
+	rchit_spec_data[1] = job->spec_bounce_cfg;
 	for (m = 0; m < 4u; m++)
 	{
 		rgen_spec_entries[m].constantID = m;
@@ -541,6 +564,17 @@ static void ser_compile_job(struct ser_async_job *job)
 	stats_spec_info.dataSize = sizeof(job->spec_pt_stats);
 	stats_spec_info.pData = &job->spec_pt_stats;
 
+	rchit_spec_entries[0].constantID = 1u;
+	rchit_spec_entries[0].offset = 0u;
+	rchit_spec_entries[0].size = sizeof(uint32_t);
+	rchit_spec_entries[1].constantID = 2u;
+	rchit_spec_entries[1].offset = sizeof(uint32_t);
+	rchit_spec_entries[1].size = sizeof(uint32_t);
+	rchit_spec_info.mapEntryCount = 2u;
+	rchit_spec_info.pMapEntries = rchit_spec_entries;
+	rchit_spec_info.dataSize = sizeof(rchit_spec_data);
+	rchit_spec_info.pData = rchit_spec_data;
+
 	/* Dedicated Lean Bounce RT Pipeline: ONLY bounce stages (no water/glass RayGen!). */
 	memset(stages, 0, sizeof(stages));
 	stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -561,12 +595,12 @@ static void ser_compile_job(struct ser_async_job *job)
 	stages[3].stage = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
 	stages[3].module = job->m_bsp;
 	stages[3].pName = "main";
-	stages[3].pSpecializationInfo = &stats_spec_info;
+	stages[3].pSpecializationInfo = &rchit_spec_info;
 	stages[4].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 	stages[4].stage = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
 	stages[4].module = job->m_model;
 	stages[4].pName = "main";
-	stages[4].pSpecializationInfo = &stats_spec_info;
+	stages[4].pSpecializationInfo = &rchit_spec_info;
 	stages[5].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
 	stages[5].stage = VK_SHADER_STAGE_MISS_BIT_KHR;
 	stages[5].module = job->m_aux_miss;
@@ -610,7 +644,7 @@ static void ser_compile_job(struct ser_async_job *job)
 		stages[stage_count].stage = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
 		stages[stage_count].module = job->m_bsp_diff;
 		stages[stage_count].pName = "main";
-		stages[stage_count].pSpecializationInfo = &stats_spec_info;
+		stages[stage_count].pSpecializationInfo = &rchit_spec_info;
 		job->bsp_diff_group = group_count;
 		groups[group_count].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
 		groups[group_count].closestHitShader = stage_count;
@@ -622,7 +656,7 @@ static void ser_compile_job(struct ser_async_job *job)
 		stages[stage_count].stage = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
 		stages[stage_count].module = job->m_model_diff;
 		stages[stage_count].pName = "main";
-		stages[stage_count].pSpecializationInfo = &stats_spec_info;
+		stages[stage_count].pSpecializationInfo = &rchit_spec_info;
 		job->model_diff_group = group_count;
 		groups[group_count].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
 		groups[group_count].closestHitShader = stage_count;
@@ -636,7 +670,7 @@ static void ser_compile_job(struct ser_async_job *job)
 		stages[stage_count].stage = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
 		stages[stage_count].module = job->m_bsp_b2;
 		stages[stage_count].pName = "main";
-		stages[stage_count].pSpecializationInfo = &stats_spec_info;
+		stages[stage_count].pSpecializationInfo = &rchit_spec_info;
 		job->bsp_b2_group = group_count;
 		groups[group_count].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
 		groups[group_count].closestHitShader = stage_count;
@@ -648,7 +682,7 @@ static void ser_compile_job(struct ser_async_job *job)
 		stages[stage_count].stage = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
 		stages[stage_count].module = job->m_model_b2;
 		stages[stage_count].pName = "main";
-		stages[stage_count].pSpecializationInfo = &stats_spec_info;
+		stages[stage_count].pSpecializationInfo = &rchit_spec_info;
 		job->model_b2_group = group_count;
 		groups[group_count].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
 		groups[group_count].closestHitShader = stage_count;
@@ -678,6 +712,194 @@ static void ser_compile_job(struct ser_async_job *job)
 		xgpu_vulkan_pipeline_stats_on() ? 0 : job->probe_shared,
 		&info, &job->bounce_pipeline, &job->worker_dirty, &job->pipelines_made))
 		return;
+
+	/* Dedicated Phase-1 (inline raygen + Role 0/1) & Phase-2 (bounce2.rgen + Role 2) RT pipelines. */
+	if (job->want_split_p2)
+	{
+		VkPipelineShaderStageCreateInfo p1_stages[8], b2_stages[6];
+		VkRayTracingShaderGroupCreateInfoKHR p1_groups[7], b2_groups[5];
+		VkRayTracingPipelineCreateInfoKHR p1_info, b2_info;
+		uint32_t p1_rgen_data[4], p1_rchit_data[2], b2_spec_data[2];
+		VkSpecializationInfo p1_rgen_spec, p1_rchit_spec, b2_spec;
+		uint32_t p1_sc = 6u, p1_gc = 5u;
+
+		p1_rgen_data[0] = 0u;
+		p1_rgen_data[1] = job->spec_pt_stats;
+		p1_rgen_data[2] = job->spec_bounce_cfg | 32u;
+		p1_rgen_data[3] = 1u;
+		p1_rgen_spec = inline_rgen_spec_info;
+		p1_rgen_spec.pData = p1_rgen_data;
+
+		p1_rchit_data[0] = job->spec_pt_stats;
+		p1_rchit_data[1] = job->spec_bounce_cfg | 32u;
+		p1_rchit_spec = rchit_spec_info;
+		p1_rchit_spec.pData = p1_rchit_data;
+
+		b2_spec_data[0] = job->spec_pt_stats;
+		b2_spec_data[1] = job->spec_bounce_cfg;
+		b2_spec = rchit_spec_info;
+		b2_spec.pData = b2_spec_data;
+
+		memset(p1_stages, 0, sizeof(p1_stages));
+		p1_stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		p1_stages[0].stage = VK_SHADER_STAGE_RAYGEN_BIT_KHR;
+		p1_stages[0].module = job->m_rgen;
+		p1_stages[0].pName = "main";
+		p1_stages[0].pSpecializationInfo = &p1_rgen_spec;
+		p1_stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		p1_stages[1].stage = VK_SHADER_STAGE_MISS_BIT_KHR;
+		p1_stages[1].module = job->m_miss;
+		p1_stages[1].pName = "main";
+		p1_stages[2].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		p1_stages[2].stage = VK_SHADER_STAGE_MISS_BIT_KHR;
+		p1_stages[2].module = job->m_aux_miss;
+		p1_stages[2].pName = "main";
+		p1_stages[3].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		p1_stages[3].stage = VK_SHADER_STAGE_ANY_HIT_BIT_KHR;
+		p1_stages[3].module = job->m_rahit;
+		p1_stages[3].pName = "main";
+		p1_stages[3].pSpecializationInfo = &stats_spec_info;
+		p1_stages[4].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		p1_stages[4].stage = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
+		p1_stages[4].module = job->m_bsp;
+		p1_stages[4].pName = "main";
+		p1_stages[4].pSpecializationInfo = &p1_rchit_spec;
+		p1_stages[5].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		p1_stages[5].stage = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
+		p1_stages[5].module = job->m_model;
+		p1_stages[5].pName = "main";
+		p1_stages[5].pSpecializationInfo = &p1_rchit_spec;
+
+		memset(p1_groups, 0, sizeof(p1_groups));
+		for (m = 0; m < 7u; m++)
+		{
+			p1_groups[m].sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR;
+			p1_groups[m].generalShader = VK_SHADER_UNUSED_KHR;
+			p1_groups[m].closestHitShader = VK_SHADER_UNUSED_KHR;
+			p1_groups[m].anyHitShader = VK_SHADER_UNUSED_KHR;
+			p1_groups[m].intersectionShader = VK_SHADER_UNUSED_KHR;
+		}
+		p1_groups[0].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
+		p1_groups[0].generalShader = 0;
+		p1_groups[1].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
+		p1_groups[1].generalShader = 1;
+		p1_groups[2].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
+		p1_groups[2].generalShader = 2;
+		p1_groups[3].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
+		p1_groups[3].closestHitShader = 4;
+		p1_groups[3].anyHitShader = 3;
+		p1_groups[4].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
+		p1_groups[4].closestHitShader = 5;
+		p1_groups[4].anyHitShader = 3;
+		if (job->have_split_sbt)
+		{
+			p1_stages[p1_sc].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+			p1_stages[p1_sc].stage = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
+			p1_stages[p1_sc].module = job->m_bsp_diff;
+			p1_stages[p1_sc].pName = "main";
+			p1_stages[p1_sc].pSpecializationInfo = &p1_rchit_spec;
+			p1_groups[p1_gc].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
+			p1_groups[p1_gc].closestHitShader = p1_sc;
+			p1_groups[p1_gc].anyHitShader = 3;
+			p1_sc++;
+			p1_gc++;
+
+			p1_stages[p1_sc].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+			p1_stages[p1_sc].stage = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
+			p1_stages[p1_sc].module = job->m_model_diff;
+			p1_stages[p1_sc].pName = "main";
+			p1_stages[p1_sc].pSpecializationInfo = &p1_rchit_spec;
+			p1_groups[p1_gc].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
+			p1_groups[p1_gc].closestHitShader = p1_sc;
+			p1_groups[p1_gc].anyHitShader = 3;
+			p1_sc++;
+			p1_gc++;
+		}
+		job->p1_group_count = p1_gc;
+		memset(&p1_info, 0, sizeof(p1_info));
+		p1_info.sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR;
+#ifdef VK_EXT_opacity_micromap
+		if (job->bounce_omm)
+			p1_info.flags |= VK_PIPELINE_CREATE_RAY_TRACING_OPACITY_MICROMAP_BIT_EXT;
+#endif
+		p1_info.stageCount = p1_sc;
+		p1_info.pStages = p1_stages;
+		p1_info.groupCount = p1_gc;
+		p1_info.pGroups = p1_groups;
+		p1_info.maxPipelineRayRecursionDepth = 1;
+		p1_info.layout = job->layout;
+		(void)ser_create_rt_pipeline_cached(job->device, job->create_rt_pipelines,
+			job->shared_cache, job->worker_cache, job->probe_shared,
+			&p1_info, &job->p1_pipeline, &job->worker_dirty, &job->pipelines_made);
+
+		memset(b2_stages, 0, sizeof(b2_stages));
+		b2_stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		b2_stages[0].stage = VK_SHADER_STAGE_RAYGEN_BIT_KHR;
+		b2_stages[0].module = job->m_b2_rgen;
+		b2_stages[0].pName = "main";
+		b2_stages[0].pSpecializationInfo = &b2_spec;
+		b2_stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		b2_stages[1].stage = VK_SHADER_STAGE_MISS_BIT_KHR;
+		b2_stages[1].module = job->m_miss;
+		b2_stages[1].pName = "main";
+		b2_stages[2].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		b2_stages[2].stage = VK_SHADER_STAGE_MISS_BIT_KHR;
+		b2_stages[2].module = job->m_aux_miss;
+		b2_stages[2].pName = "main";
+		b2_stages[3].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		b2_stages[3].stage = VK_SHADER_STAGE_ANY_HIT_BIT_KHR;
+		b2_stages[3].module = job->m_rahit;
+		b2_stages[3].pName = "main";
+		b2_stages[3].pSpecializationInfo = &stats_spec_info;
+		b2_stages[4].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		b2_stages[4].stage = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
+		b2_stages[4].module = job->m_bsp_b2;
+		b2_stages[4].pName = "main";
+		b2_stages[4].pSpecializationInfo = &b2_spec;
+		b2_stages[5].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+		b2_stages[5].stage = VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR;
+		b2_stages[5].module = job->m_model_b2;
+		b2_stages[5].pName = "main";
+		b2_stages[5].pSpecializationInfo = &b2_spec;
+
+		memset(b2_groups, 0, sizeof(b2_groups));
+		for (m = 0; m < 5u; m++)
+		{
+			b2_groups[m].sType = VK_STRUCTURE_TYPE_RAY_TRACING_SHADER_GROUP_CREATE_INFO_KHR;
+			b2_groups[m].generalShader = VK_SHADER_UNUSED_KHR;
+			b2_groups[m].closestHitShader = VK_SHADER_UNUSED_KHR;
+			b2_groups[m].anyHitShader = VK_SHADER_UNUSED_KHR;
+			b2_groups[m].intersectionShader = VK_SHADER_UNUSED_KHR;
+		}
+		b2_groups[0].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
+		b2_groups[0].generalShader = 0;
+		b2_groups[1].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
+		b2_groups[1].generalShader = 1;
+		b2_groups[2].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_GENERAL_KHR;
+		b2_groups[2].generalShader = 2;
+		b2_groups[3].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
+		b2_groups[3].closestHitShader = 4;
+		b2_groups[3].anyHitShader = 3;
+		b2_groups[4].type = VK_RAY_TRACING_SHADER_GROUP_TYPE_TRIANGLES_HIT_GROUP_KHR;
+		b2_groups[4].closestHitShader = 5;
+		b2_groups[4].anyHitShader = 3;
+		job->b2_group_count = 5u;
+		memset(&b2_info, 0, sizeof(b2_info));
+		b2_info.sType = VK_STRUCTURE_TYPE_RAY_TRACING_PIPELINE_CREATE_INFO_KHR;
+#ifdef VK_EXT_opacity_micromap
+		if (job->bounce_omm)
+			b2_info.flags |= VK_PIPELINE_CREATE_RAY_TRACING_OPACITY_MICROMAP_BIT_EXT;
+#endif
+		b2_info.stageCount = 6u;
+		b2_info.pStages = b2_stages;
+		b2_info.groupCount = 5u;
+		b2_info.pGroups = b2_groups;
+		b2_info.maxPipelineRayRecursionDepth = 1;
+		b2_info.layout = job->layout;
+		(void)ser_create_rt_pipeline_cached(job->device, job->create_rt_pipelines,
+			job->shared_cache, job->worker_cache, job->probe_shared,
+			&b2_info, &job->b2_pipeline, &job->worker_dirty, &job->pipelines_made);
+	}
 
 	/* Separate Water & Glass Reflection RT pipeline compiled on the same worker. */
 	if (job->want_reflect)
@@ -920,6 +1142,114 @@ static void ser_job_publish(struct ser_async_job *job)
 	ser_b2_sbt_ready = job->have_b2_sbt;
 	ser_pipeline_di_unified = (int)job->spec_di_unified;
 	ser_inline_rgen_ready = 1;
+	ser_split_p2_ready = 0;
+
+	/* Publish isolated Phase-1 (inline) & Phase-2 (bounce2) pipelines + SBTs. */
+	if (job->p1_pipeline && job->b2_pipeline)
+	{
+		uint8_t p1h[7 * 64], b2h[5 * 64];
+		void *p1_mapped = NULL, *b2_mapped = NULL, *b2_ind_mapped = NULL;
+		uint32_t single_rgen = rgen_size;
+		uint32_t p1_sbt_total = single_rgen + miss_size + hit_size;
+
+		if (lt2_state.vkGetRayTracingShaderGroupHandlesKHR(lt2_state.device, job->p1_pipeline, 0,
+				job->p1_group_count, job->p1_group_count * handle_size, p1h) == VK_SUCCESS &&
+			lt2_state.vkGetRayTracingShaderGroupHandlesKHR(lt2_state.device, job->b2_pipeline, 0,
+				job->b2_group_count, job->b2_group_count * handle_size, b2h) == VK_SUCCESS &&
+			xgpu_vulkan_device_addr_buffer_create(p1_sbt_total,
+				VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR | VK_BUFFER_USAGE_TRANSFER_DST_BIT, 1,
+				&ser_p1_sbt_buf, &ser_p1_sbt_mem, &ser_p1_sbt_addr, &p1_mapped) && p1_mapped &&
+			xgpu_vulkan_device_addr_buffer_create(p1_sbt_total,
+				VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR | VK_BUFFER_USAGE_TRANSFER_DST_BIT, 1,
+				&ser_b2_sbt_buf, &ser_b2_sbt_mem, &ser_b2_sbt_addr, &b2_mapped) && b2_mapped &&
+			xgpu_vulkan_device_addr_buffer_create(16u,
+				VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, 1,
+				&ser_b2_indirect_buf, &ser_b2_indirect_mem, &ser_b2_indirect_addr, &b2_ind_mapped) && b2_ind_mapped)
+		{
+			const uint8_t *p1_m0, *p1_m1;
+
+			ser_p1_pipeline = job->p1_pipeline;
+			ser_b2_pipeline = job->b2_pipeline;
+			job->p1_pipeline = VK_NULL_HANDLE;
+			job->b2_pipeline = VK_NULL_HANDLE;
+			memcpy(b2_ind_mapped, init_cmd, sizeof(init_cmd));
+
+			memset(p1_mapped, 0, p1_sbt_total);
+			memcpy((uint8_t *)p1_mapped, p1h + 0u * handle_size, handle_size);
+			memcpy((uint8_t *)p1_mapped + single_rgen, p1h + 1u * handle_size, handle_size);
+			memcpy((uint8_t *)p1_mapped + single_rgen + miss_stride, p1h + 2u * handle_size, handle_size);
+			memcpy(ser_p1_bsp_handle, p1h + 3u * handle_size, handle_size);
+			memcpy(ser_p1_model_handle, p1h + 4u * handle_size, handle_size);
+			if (job->have_split_sbt)
+			{
+				memcpy(ser_p1_bsp_diff_handle, p1h + 5u * handle_size, handle_size);
+				memcpy(ser_p1_model_diff_handle, p1h + 6u * handle_size, handle_size);
+			}
+			ser_p1_hit_offset = single_rgen + miss_size;
+			ser_p1_bsp_mesh = UINT32_MAX;
+			p1_m0 = ser_p1_model_handle;
+			p1_m1 = job->have_split_sbt ? ser_p1_model_diff_handle : ser_p1_model_handle;
+			for (m = 0; m < SER_HIT_MESHES; m++)
+			{
+				uint8_t *base = (uint8_t *)p1_mapped + ser_p1_hit_offset + (m * SER_SBT_SLOTS) * hit_stride;
+				uint32_t s;
+				for (s = 0; s < SER_SBT_SLOTS; s++)
+				{
+					uint8_t *slot = base + s * hit_stride;
+					memcpy(slot, (s == 1u) ? p1_m1 : p1_m0, handle_size);
+					memcpy(slot + handle_size, &m, sizeof(uint32_t));
+				}
+			}
+			ser_p1_rgen_sbt.deviceAddress = ser_p1_sbt_addr;
+			ser_p1_rgen_sbt.stride = single_rgen;
+			ser_p1_rgen_sbt.size = single_rgen;
+			ser_p1_miss_sbt.deviceAddress = ser_p1_sbt_addr + single_rgen;
+			ser_p1_miss_sbt.stride = miss_stride;
+			ser_p1_miss_sbt.size = 2u * miss_stride;
+			ser_p1_hit_sbt.deviceAddress = ser_p1_sbt_addr + ser_p1_hit_offset;
+			ser_p1_hit_sbt.stride = hit_stride;
+			ser_p1_hit_sbt.size = hit_size;
+
+			memset(b2_mapped, 0, p1_sbt_total);
+			memcpy((uint8_t *)b2_mapped, b2h + 0u * handle_size, handle_size);
+			memcpy((uint8_t *)b2_mapped + single_rgen, b2h + 1u * handle_size, handle_size);
+			memcpy((uint8_t *)b2_mapped + single_rgen + miss_stride, b2h + 2u * handle_size, handle_size);
+			memcpy(ser_b2_bsp_handle, b2h + 3u * handle_size, handle_size);
+			memcpy(ser_b2_model_handle, b2h + 4u * handle_size, handle_size);
+			ser_b2_hit_offset = single_rgen + miss_size;
+			ser_b2_bsp_mesh = UINT32_MAX;
+			for (m = 0; m < SER_HIT_MESHES; m++)
+			{
+				uint8_t *base = (uint8_t *)b2_mapped + ser_b2_hit_offset + (m * SER_SBT_SLOTS) * hit_stride;
+				uint32_t s;
+				for (s = 0; s < SER_SBT_SLOTS; s++)
+				{
+					uint8_t *slot = base + s * hit_stride;
+					memcpy(slot, ser_b2_model_handle, handle_size);
+					memcpy(slot + handle_size, &m, sizeof(uint32_t));
+				}
+			}
+			ser_b2_rgen_sbt.deviceAddress = ser_b2_sbt_addr;
+			ser_b2_rgen_sbt.stride = single_rgen;
+			ser_b2_rgen_sbt.size = single_rgen;
+			ser_b2_miss_sbt.deviceAddress = ser_b2_sbt_addr + single_rgen;
+			ser_b2_miss_sbt.stride = miss_stride;
+			ser_b2_miss_sbt.size = 2u * miss_stride;
+			ser_b2_hit_sbt.deviceAddress = ser_b2_sbt_addr + ser_b2_hit_offset;
+			ser_b2_hit_sbt.stride = hit_stride;
+			ser_b2_hit_sbt.size = hit_size;
+			ser_split_p2_ready = 1;
+		}
+		else
+		{
+			if (job->p1_pipeline && lt2_state.vkDestroyPipeline)
+				lt2_state.vkDestroyPipeline(lt2_state.device, job->p1_pipeline, NULL);
+			if (job->b2_pipeline && lt2_state.vkDestroyPipeline)
+				lt2_state.vkDestroyPipeline(lt2_state.device, job->b2_pipeline, NULL);
+			job->p1_pipeline = VK_NULL_HANDLE;
+			job->b2_pipeline = VK_NULL_HANDLE;
+		}
+	}
 
 	/* Publish separate Water & Glass Reflection RT pipeline & SBT. */
 	if (job->want_reflect)
@@ -1210,12 +1540,145 @@ static int lt2_ser_sync_bsp_sbt(VkCommandBuffer commands, const struct xgpu_vulk
 				sbt_copies[ci].size = block_bytes;
 				ci++;
 			}
+			{
+				VkMemoryBarrier pre_mb;
+
+				memset(&pre_mb, 0, sizeof(pre_mb));
+				pre_mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+				pre_mb.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+				pre_mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+				lt2_state.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+					VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre_mb, 0, NULL, 0, NULL);
+			}
 			lt2_state.vkCmdCopyBuffer(commands, sbt_stage.buffer, lt2_state.ser_sbt_buf, ci, sbt_copies);
 			lt2_state.ser_bsp_mesh = bsp_mesh;
 			return 1;
 		}
 	}
 	return 0;
+}
+
+static int lt2_ser_sync_split_bsp_sbt(VkCommandBuffer commands, const struct xgpu_vulkan_lt2_frame *frame)
+{
+	uint32_t bsp_mesh = (frame->common && xgpu_vulkan_lt2_bake_lattice())
+		? (frame->common->lane[LT2_LANE_STILL][2] & (SER_HIT_MESHES - 1u)) : UINT32_MAX;
+	int synced = 0;
+
+	if (bsp_mesh < SER_HIT_MESHES && bsp_mesh != ser_p1_bsp_mesh && ser_p1_sbt_buf)
+	{
+		struct xgpu_vulkan_range sbt_stage;
+		uint32_t block_bytes = SER_SBT_SLOTS * lt2_state.ser_hit_stride;
+		uint32_t blocks_n = (ser_p1_bsp_mesh < SER_HIT_MESHES) ? 2u : 1u;
+		uint8_t *dst_stage = xgpu_vulkan_upload(blocks_n * block_bytes, 16u, &sbt_stage);
+
+		if (dst_stage)
+		{
+			VkBufferCopy sbt_copies[2];
+			uint32_t ci = 0;
+			const uint8_t *s1_m = ser_split_sbt_ready ? ser_p1_model_diff_handle : ser_p1_model_handle;
+			const uint8_t *s1_b = ser_split_sbt_ready ? ser_p1_bsp_diff_handle : ser_p1_bsp_handle;
+
+			memset(dst_stage, 0, blocks_n * block_bytes);
+			if (ser_p1_bsp_mesh < SER_HIT_MESHES)
+			{
+				uint8_t *blk = dst_stage + ci * block_bytes;
+				uint32_t old_mesh = ser_p1_bsp_mesh;
+				uint32_t s;
+				for (s = 0; s < SER_SBT_SLOTS; s++)
+				{
+					memcpy(blk + s * lt2_state.ser_hit_stride, (s == 1u) ? s1_m : ser_p1_model_handle, lt2_state.ser_handle_size);
+					memcpy(blk + s * lt2_state.ser_hit_stride + lt2_state.ser_handle_size, &old_mesh, sizeof(uint32_t));
+				}
+				sbt_copies[ci].srcOffset = sbt_stage.offset + ci * block_bytes;
+				sbt_copies[ci].dstOffset = ser_p1_hit_offset + (old_mesh * SER_SBT_SLOTS) * lt2_state.ser_hit_stride;
+				sbt_copies[ci].size = block_bytes;
+				ci++;
+			}
+			{
+				uint8_t *blk = dst_stage + ci * block_bytes;
+				uint32_t s;
+				for (s = 0; s < SER_SBT_SLOTS; s++)
+				{
+					memcpy(blk + s * lt2_state.ser_hit_stride, (s == 1u) ? s1_b : ser_p1_bsp_handle, lt2_state.ser_handle_size);
+					memcpy(blk + s * lt2_state.ser_hit_stride + lt2_state.ser_handle_size, &bsp_mesh, sizeof(uint32_t));
+				}
+				sbt_copies[ci].srcOffset = sbt_stage.offset + ci * block_bytes;
+				sbt_copies[ci].dstOffset = ser_p1_hit_offset + (bsp_mesh * SER_SBT_SLOTS) * lt2_state.ser_hit_stride;
+				sbt_copies[ci].size = block_bytes;
+				ci++;
+			}
+			{
+				VkMemoryBarrier pre_mb;
+
+				memset(&pre_mb, 0, sizeof(pre_mb));
+				pre_mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+				pre_mb.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+				pre_mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+				lt2_state.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+					VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre_mb, 0, NULL, 0, NULL);
+			}
+			lt2_state.vkCmdCopyBuffer(commands, sbt_stage.buffer, ser_p1_sbt_buf, ci, sbt_copies);
+			ser_p1_bsp_mesh = bsp_mesh;
+			synced = 1;
+		}
+	}
+	if (bsp_mesh < SER_HIT_MESHES && bsp_mesh != ser_b2_bsp_mesh && ser_b2_sbt_buf)
+	{
+		struct xgpu_vulkan_range sbt_stage;
+		uint32_t block_bytes = SER_SBT_SLOTS * lt2_state.ser_hit_stride;
+		uint32_t blocks_n = (ser_b2_bsp_mesh < SER_HIT_MESHES) ? 2u : 1u;
+		uint8_t *dst_stage = xgpu_vulkan_upload(blocks_n * block_bytes, 16u, &sbt_stage);
+
+		if (dst_stage)
+		{
+			VkBufferCopy sbt_copies[2];
+			uint32_t ci = 0;
+
+			memset(dst_stage, 0, blocks_n * block_bytes);
+			if (ser_b2_bsp_mesh < SER_HIT_MESHES)
+			{
+				uint8_t *blk = dst_stage + ci * block_bytes;
+				uint32_t old_mesh = ser_b2_bsp_mesh;
+				uint32_t s;
+				for (s = 0; s < SER_SBT_SLOTS; s++)
+				{
+					memcpy(blk + s * lt2_state.ser_hit_stride, ser_b2_model_handle, lt2_state.ser_handle_size);
+					memcpy(blk + s * lt2_state.ser_hit_stride + lt2_state.ser_handle_size, &old_mesh, sizeof(uint32_t));
+				}
+				sbt_copies[ci].srcOffset = sbt_stage.offset + ci * block_bytes;
+				sbt_copies[ci].dstOffset = ser_b2_hit_offset + (old_mesh * SER_SBT_SLOTS) * lt2_state.ser_hit_stride;
+				sbt_copies[ci].size = block_bytes;
+				ci++;
+			}
+			{
+				uint8_t *blk = dst_stage + ci * block_bytes;
+				uint32_t s;
+				for (s = 0; s < SER_SBT_SLOTS; s++)
+				{
+					memcpy(blk + s * lt2_state.ser_hit_stride, ser_b2_bsp_handle, lt2_state.ser_handle_size);
+					memcpy(blk + s * lt2_state.ser_hit_stride + lt2_state.ser_handle_size, &bsp_mesh, sizeof(uint32_t));
+				}
+				sbt_copies[ci].srcOffset = sbt_stage.offset + ci * block_bytes;
+				sbt_copies[ci].dstOffset = ser_b2_hit_offset + (bsp_mesh * SER_SBT_SLOTS) * lt2_state.ser_hit_stride;
+				sbt_copies[ci].size = block_bytes;
+				ci++;
+			}
+			{
+				VkMemoryBarrier pre_mb;
+
+				memset(&pre_mb, 0, sizeof(pre_mb));
+				pre_mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+				pre_mb.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+				pre_mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+				lt2_state.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+					VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre_mb, 0, NULL, 0, NULL);
+			}
+			lt2_state.vkCmdCopyBuffer(commands, sbt_stage.buffer, ser_b2_sbt_buf, ci, sbt_copies);
+			ser_b2_bsp_mesh = bsp_mesh;
+			synced = 1;
+		}
+	}
+	return synced;
 }
 
 static int lt2_ser_reflect_sync_bsp_sbt(VkCommandBuffer commands, const struct xgpu_vulkan_lt2_frame *frame)
@@ -1248,6 +1711,16 @@ static int lt2_ser_reflect_sync_bsp_sbt(VkCommandBuffer commands, const struct x
 			sbt_copies[ci].dstOffset = ser_reflect_hit_offset + (bsp_mesh * SER_SBT_SLOTS) * lt2_state.ser_hit_stride;
 			sbt_copies[ci].size = lt2_state.ser_handle_size;
 			ci++;
+			{
+				VkMemoryBarrier pre_mb;
+
+				memset(&pre_mb, 0, sizeof(pre_mb));
+				pre_mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+				pre_mb.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+				pre_mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+				lt2_state.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+					VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre_mb, 0, NULL, 0, NULL);
+			}
 			lt2_state.vkCmdCopyBuffer(commands, sbt_stage.buffer, ser_reflect_sbt_buf, ci, sbt_copies);
 			ser_reflect_bsp_mesh = bsp_mesh;
 			return 1;
@@ -1272,7 +1745,7 @@ int pt_ser_dispatch_bounce(struct xgpu_vulkan_lt2_frame *frame, int counts_slot,
 	struct pt_wf_args ser_own;
 	const void *push_own = own;
 	uint32_t dynamic;
-	int use_inline = 0, sbt_synced = 0;
+	int use_inline = 0, use_split_p2 = 0, sbt_synced = 0;
 
 	if (!internal || !pt_wf_ser_ensure() || counts_slot < 0 || counts_slot >= LT2_BUFFERS ||
 		own_bytes > LT2_OWN_BYTES)
@@ -1297,13 +1770,16 @@ int pt_ser_dispatch_bounce(struct xgpu_vulkan_lt2_frame *frame, int counts_slot,
 			ser_own.read[3] |= WF_READ_FLAG_SER_B2_SBT;
 		use_inline = ((ser_own.read[3] & WF_READ_FLAG_SER_INLINE_RAYGEN) != 0) &&
 			ser_inline_rgen_ready && ser_vkCmdTraceRaysKHR != NULL;
+		use_split_p2 = use_inline && ser_split_p2_ready &&
+			(getenv("HALO_PT_SER_SPLIT_P2") == NULL || getenv("HALO_PT_SER_SPLIT_P2")[0] != '0');
 		push_own = &ser_own;
 	}
 	commands = lt2_core_section(frame, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
 		VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
 		VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, 0u);
 	lt2_state.section_kernel = "lt2_pt_ser_bounce.rgen";
-	sbt_synced = lt2_ser_sync_bsp_sbt(commands, frame);
+	sbt_synced = use_split_p2 ? lt2_ser_sync_split_bsp_sbt(commands, frame)
+		: lt2_ser_sync_bsp_sbt(commands, frame);
 	xgpu_vulkan_lt2_effects_used(frame->effects);
 	if (use_inline && (ser_own.read[3] & WF_READ_FLAG_ADAPTIVE_BOUNCE) == 0)
 	{
@@ -1326,19 +1802,61 @@ int pt_ser_dispatch_bounce(struct xgpu_vulkan_lt2_frame *frame, int counts_slot,
 		dynamic = (uint32_t)internal->uniforms.offset;
 		memset(&empty_sbt, 0, sizeof(empty_sbt));
 		xgpu_vulkan_work_timed(commands, "lt2_pt_ser_bounce.rgen", 0);
-		lt2_state.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, lt2_state.ser_pipeline);
+		lt2_state.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
+			use_split_p2 ? ser_p1_pipeline : lt2_state.ser_pipeline);
 		lt2_state.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, lt2_state.pipeline_layout,
 			0, 2, sets, 1, &dynamic);
 		if (push_own && own_bytes)
 			lt2_state.vkCmdPushConstants(commands, lt2_state.pipeline_layout, lt2_state.push_stages, 0, (uint32_t)own_bytes, push_own);
-		ser_vkCmdTraceRaysKHR(commands, &ser_inline_rgen_sbt, &lt2_state.ser_miss_sbt, &lt2_state.ser_hit_sbt, &empty_sbt,
+		ser_vkCmdTraceRaysKHR(commands,
+			use_split_p2 ? &ser_p1_rgen_sbt : &ser_inline_rgen_sbt,
+			use_split_p2 ? &ser_p1_miss_sbt : &lt2_state.ser_miss_sbt,
+			use_split_p2 ? &ser_p1_hit_sbt : &lt2_state.ser_hit_sbt, &empty_sbt,
 			rect_w, rect_h, 1u);
 		xgpu_vulkan_work_timed(commands, NULL, 1);
+		if (use_split_p2)
+		{
+			VkBufferCopy b2_copy;
+			memset(&mb, 0, sizeof(mb));
+			mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+			mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+			mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+				VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+			lt2_state.vkCmdPipelineBarrier(commands,
+				VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+				VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+				0, 1, &mb, 0, NULL, 0, NULL);
+			b2_copy.srcOffset = 14u * 4u;
+			b2_copy.dstOffset = 0u;
+			b2_copy.size = 4u;
+			lt2_state.vkCmdCopyBuffer(commands, counts_handle, ser_b2_indirect_buf, 1, &b2_copy);
+			memset(&mb, 0, sizeof(mb));
+			mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+			mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+			mb.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+			lt2_state.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT,
+				VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+			xgpu_vulkan_work_timed(commands, "lt2_pt_ser_bounce2.rgen", 0);
+			lt2_state.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, ser_b2_pipeline);
+			lt2_state.vkCmdTraceRaysIndirectKHR(commands, &ser_b2_rgen_sbt,
+				&ser_b2_miss_sbt, &ser_b2_hit_sbt, &empty_sbt, ser_b2_indirect_addr);
+			xgpu_vulkan_work_timed(commands, NULL, 1);
+		}
 		lt2_state.bound_valid = 0;
-		lt2_state.pending_src_stages |= VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR;
+		lt2_state.pending_src_stages |= VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
 		lt2_state.pending_src_access |= VK_ACCESS_SHADER_WRITE_BIT;
 		lt2_core_hazard_mark_all_dirty();
 		return 1;
+	}
+	{
+		VkMemoryBarrier pre_ind;
+
+		memset(&pre_ind, 0, sizeof(pre_ind));
+		pre_ind.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+		pre_ind.srcAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+		pre_ind.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		lt2_state.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+			VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre_ind, 0, NULL, 0, NULL);
 	}
 	copy.srcOffset = (VkDeviceSize)count_word * 4u;
 	copy.dstOffset = 0;
@@ -1354,14 +1872,45 @@ int pt_ser_dispatch_bounce(struct xgpu_vulkan_lt2_frame *frame, int counts_slot,
 	dynamic = (uint32_t)internal->uniforms.offset;
 	memset(&empty_sbt, 0, sizeof(empty_sbt));
 	xgpu_vulkan_work_timed(commands, "lt2_pt_ser_bounce.rgen", 0);
-	lt2_state.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, lt2_state.ser_pipeline);
+	lt2_state.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR,
+		use_split_p2 ? ser_p1_pipeline : lt2_state.ser_pipeline);
 	lt2_state.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, lt2_state.pipeline_layout,
 		0, 2, sets, 1, &dynamic);
 	if (push_own && own_bytes)
 		lt2_state.vkCmdPushConstants(commands, lt2_state.pipeline_layout, lt2_state.push_stages, 0, (uint32_t)own_bytes, push_own);
-	lt2_state.vkCmdTraceRaysIndirectKHR(commands, use_inline ? &ser_inline_rgen_sbt : &lt2_state.ser_rgen_sbt,
-		&lt2_state.ser_miss_sbt, &lt2_state.ser_hit_sbt, &empty_sbt, lt2_state.ser_indirect_addr);
+	lt2_state.vkCmdTraceRaysIndirectKHR(commands,
+		use_split_p2 ? &ser_p1_rgen_sbt : (use_inline ? &ser_inline_rgen_sbt : &lt2_state.ser_rgen_sbt),
+		use_split_p2 ? &ser_p1_miss_sbt : &lt2_state.ser_miss_sbt,
+		use_split_p2 ? &ser_p1_hit_sbt : &lt2_state.ser_hit_sbt, &empty_sbt, lt2_state.ser_indirect_addr);
 	xgpu_vulkan_work_timed(commands, NULL, 1);
+	if (use_split_p2)
+	{
+		VkBufferCopy b2_copy;
+		memset(&mb, 0, sizeof(mb));
+		mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+		mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+		mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+			VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+		lt2_state.vkCmdPipelineBarrier(commands,
+			VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+			VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+			0, 1, &mb, 0, NULL, 0, NULL);
+		b2_copy.srcOffset = 14u * 4u;
+		b2_copy.dstOffset = 0u;
+		b2_copy.size = 4u;
+		lt2_state.vkCmdCopyBuffer(commands, counts_handle, ser_b2_indirect_buf, 1, &b2_copy);
+		memset(&mb, 0, sizeof(mb));
+		mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+		mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		mb.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+		lt2_state.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT,
+			VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+		xgpu_vulkan_work_timed(commands, "lt2_pt_ser_bounce2.rgen", 0);
+		lt2_state.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, ser_b2_pipeline);
+		lt2_state.vkCmdTraceRaysIndirectKHR(commands, &ser_b2_rgen_sbt,
+			&ser_b2_miss_sbt, &ser_b2_hit_sbt, &empty_sbt, ser_b2_indirect_addr);
+		xgpu_vulkan_work_timed(commands, NULL, 1);
+	}
 	lt2_state.bound_valid = 0;
 	lt2_state.pending_src_stages |= VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
 	lt2_state.pending_src_access |= VK_ACCESS_SHADER_WRITE_BIT;
@@ -1371,6 +1920,106 @@ int pt_ser_dispatch_bounce(struct xgpu_vulkan_lt2_frame *frame, int counts_slot,
 	(void)frame;
 	(void)counts_slot;
 	(void)count_word;
+	(void)own;
+	(void)own_bytes;
+	return 0;
+#endif
+}
+
+int pt_ser_split_p2_ready(void)
+{
+#if defined(VK_KHR_ray_tracing_pipeline) && defined(VK_NV_ray_tracing_invocation_reorder)
+	return ser_split_p2_ready && ser_b2_pipeline != VK_NULL_HANDLE;
+#else
+	return 0;
+#endif
+}
+
+int pt_ser_dispatch_bounce2_only(struct xgpu_vulkan_lt2_frame *frame, int counts_slot,
+	const void *own, size_t own_bytes)
+{
+#if defined(VK_KHR_ray_tracing_pipeline) && defined(VK_NV_ray_tracing_invocation_reorder)
+	struct lt2_internal *internal = frame ? frame->internal : NULL;
+	struct xgpu_vulkan_buffer *counts_buf;
+	VkBuffer counts_handle;
+	VkDescriptorSet sets[2];
+	VkCommandBuffer commands;
+	VkBufferCopy b2_copy;
+	VkMemoryBarrier mb;
+	VkStridedDeviceAddressRegionKHR empty_sbt;
+	struct pt_wf_args ser_own;
+	const void *push_own = own;
+	uint32_t dynamic;
+
+	if (!internal || !pt_wf_ser_ensure() || !ser_split_p2_ready || !ser_b2_pipeline ||
+		counts_slot < 0 || counts_slot >= LT2_BUFFERS || own_bytes > LT2_OWN_BYTES)
+		return 0;
+	counts_buf = internal->buffers[counts_slot];
+	if (!counts_buf || !(counts_handle = xgpu_vulkan_buffer_handle(counts_buf)))
+		return 0;
+	if (internal->uniforms_ok && !lt2_core_ensure_uniforms(frame))
+		return 0;
+	sets[0] = lt2_core_set(frame);
+	sets[1] = xgpu_vulkan_rt_hit_set();
+	if (!sets[0] || !sets[1])
+		return 0;
+	if (own && own_bytes == sizeof(ser_own))
+	{
+		memcpy(&ser_own, own, sizeof(ser_own));
+		if (ser_split_sbt_ready)
+			ser_own.read[3] |= WF_READ_FLAG_SER_SPLIT_SBT;
+		if (ser_no_inline_mb_on)
+			ser_own.read[3] |= WF_READ_FLAG_SER_NO_INLINE_MB;
+		if (ser_b2_sbt_ready)
+			ser_own.read[3] |= WF_READ_FLAG_SER_B2_SBT;
+		push_own = &ser_own;
+	}
+	commands = lt2_core_section(frame, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+		VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+		VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, 0u);
+	lt2_state.section_kernel = "lt2_pt_ser_bounce2.rgen";
+	(void)lt2_ser_sync_split_bsp_sbt(commands, frame);
+	xgpu_vulkan_lt2_effects_used(frame->effects);
+	{
+		VkMemoryBarrier pre_ind;
+
+		memset(&pre_ind, 0, sizeof(pre_ind));
+		pre_ind.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+		pre_ind.srcAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+		pre_ind.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+		lt2_state.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+			VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre_ind, 0, NULL, 0, NULL);
+	}
+	b2_copy.srcOffset = 14u * 4u;
+	b2_copy.dstOffset = 0u;
+	b2_copy.size = 4u;
+	lt2_state.vkCmdCopyBuffer(commands, counts_handle, ser_b2_indirect_buf, 1, &b2_copy);
+	memset(&mb, 0, sizeof(mb));
+	mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+	mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	mb.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
+	lt2_state.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT,
+		VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+		0, 1, &mb, 0, NULL, 0, NULL);
+	dynamic = (uint32_t)internal->uniforms.offset;
+	memset(&empty_sbt, 0, sizeof(empty_sbt));
+	xgpu_vulkan_work_timed(commands, "lt2_pt_ser_bounce2.rgen", 0);
+	lt2_state.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, ser_b2_pipeline);
+	lt2_state.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_RAY_TRACING_KHR, lt2_state.pipeline_layout,
+		0, 2, sets, 1, &dynamic);
+	if (push_own && own_bytes)
+		lt2_state.vkCmdPushConstants(commands, lt2_state.pipeline_layout, lt2_state.push_stages, 0, (uint32_t)own_bytes, push_own);
+	lt2_state.vkCmdTraceRaysIndirectKHR(commands, &ser_b2_rgen_sbt,
+		&ser_b2_miss_sbt, &ser_b2_hit_sbt, &empty_sbt, ser_b2_indirect_addr);
+	xgpu_vulkan_work_timed(commands, NULL, 1);
+	lt2_state.bound_valid = 0;
+	lt2_state.pending_src_stages |= VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+	lt2_state.pending_src_access |= VK_ACCESS_SHADER_WRITE_BIT;
+	lt2_core_hazard_mark_all_dirty();
+	return 1;
+#else
+	(void)frame;
+	(void)counts_slot;
 	(void)own;
 	(void)own_bytes;
 	return 0;

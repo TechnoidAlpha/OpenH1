@@ -122,8 +122,11 @@ struct pt_wf_di_ctx
 
 /* ---------- pt_ser.c: Hardware SER bounce & reflection RT pipelines ---------- */
 int pt_ser_di_unified_ready(void);
+int pt_ser_split_p2_ready(void);
 int pt_ser_dispatch_bounce(struct xgpu_vulkan_lt2_frame *frame, int counts_slot,
 	uint32_t count_word, const void *own, size_t own_bytes);
+int pt_ser_dispatch_bounce2_only(struct xgpu_vulkan_lt2_frame *frame, int counts_slot,
+	const void *own, size_t own_bytes);
 
 /* ---------- pt_wf_resources.c: Continuity, buffers/images, hot lamps & readbacks ---------- */
 int pt_wf_feedback_continues(const struct xgpu_vulkan_lt2_frame *frame, uint64_t number, uint64_t generation);

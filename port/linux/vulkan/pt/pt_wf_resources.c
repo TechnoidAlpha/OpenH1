@@ -217,13 +217,21 @@ int pt_wf_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int rr,
 	int fuse_rr = 0, use_gi = 0, use_spec = 0, k;
 
 	xgpu_vulkan_capabilities(&caps);
-	/* Step 1 quality-first DLSS-RR contract: disable 2x1 checkerboard DI by default on
-	 * discrete RT GPUs (caps.pt_recommended) so DLSS 4.5 Transformer receives spatially
-	 * independent full-res DI, sun shadows, and bounce rays matching full-res RR guides. */
-	rr_checker_di = rr && lt2_pt.fused_resolve_on && lt2_pt.unified_di_on && lt2_pt.checker_di_on &&
-		!lt2_photo_mode.active && !lt2_pt.reference && frame->scale == 1 && !lt2_pt.probe_xy &&
-		xgpu_vulkan_lt2_pt_native_gbuffer() &&
-		(lt2_pt.rr_checker_di_on > 0 || (lt2_pt.rr_checker_di_on < 0 && !caps.pt_recommended));
+	/* Native 4K DLSS-RR decoupled Checker DI: auto-enabled at >= 4M px when adaptive_rate != 0
+	 * (strict 1.00-spp reference via HALO_PT_ADAPTIVE_RATE=0 or HALO_PT_RR_CHECKER_DI=0 keeps
+	 * full-res DI). Bounce SER stays full-resolution for 100% sharp specular, 1P weapons, moving
+	 * objects, foliage, edges, and disocclusions, while static diffuse GI runs adaptive 0.25 spp. */
+	{
+		int adaptive_cfg = pt_config_get()->adaptive_rate;
+		int native_4k_auto_chk = (uint64_t)frame->width * (uint64_t)frame->height >= 4000000ull &&
+			adaptive_cfg != 0 && lt2_pt.samples == 0;
+
+		rr_checker_di = rr && lt2_pt.fused_resolve_on && lt2_pt.unified_di_on && lt2_pt.checker_di_on &&
+			!lt2_photo_mode.active && !lt2_pt.reference && frame->scale == 1 && !lt2_pt.probe_xy &&
+			xgpu_vulkan_lt2_pt_native_gbuffer() &&
+			(lt2_pt.rr_checker_di_on > 0 ||
+			 (lt2_pt.rr_checker_di_on < 0 && (!caps.pt_recommended || native_4k_auto_chk)));
+	}
 	checker_di = (half_res || rr_checker_di) && lt2_pt.checker_di_on;
 	quad_di = half_res && checker_di && !lt2_photo_mode.active && xgpu_vulkan_lt2_pt_native_gbuffer() &&
 		(lt2_pt.quad_di_on > 0 || (lt2_pt.quad_di_on < 0 && !caps.pt_recommended));
@@ -279,12 +287,41 @@ int pt_wf_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int rr,
 		for (k = 0; k < 3; ++k)
 		{
 			/* Wave 70: RR_DIFFUSE and RR_SPECULAR store [0,1] albedos -> RGBA8 halves VRAM
-			 * (-63 MiB @ 4K) and saves 16-20 B/px bandwidth across di_unified, rr_transfer, and NGX. */
+			 * (-63 MiB @ 4K) and saves 16-20 B/px bandwidth across di_unified, rr_transfer, and NGX.
+			 * When clean_guides_on is active and FULL_DIFFUSE_ALBEDO is already a full-res RGBA8
+			 * storage+target image, alias RR_DIFFUSE directly to FULL_DIFFUSE_ALBEDO (-33 MiB VRAM,
+			 * -33.2 MB/frame DRAM write in VisBuf shade & blood). */
 			uint8_t rr_fmt = (k == 0) ? XGPU_VULKAN_FORMAT_RGBA16F : XGPU_VULKAN_FORMAT_RGBA8;
 
-			lt2_pt.rr_guides[k] = (k == 1 || k == 2) ?
-				lt2_core_rr_target_image(lt2_pt.rr_guides[k], rr_fmt, frame->full_width, frame->full_height) :
-				xgpu_vulkan_lt2_image(lt2_pt.rr_guides[k], rr_fmt, frame->full_width, frame->full_height);
+			if (k == 1)
+			{
+				struct lt2_internal *in = (struct lt2_internal *)frame->internal;
+				struct xgpu_vulkan_image *alb_alias = (lt2_pt.clean_guides_on && in)
+					? in->images[LT2_IMAGE_FULL_DIFFUSE_ALBEDO] : NULL;
+				const struct xgpu_vulkan_image_description *ad = alb_alias
+					? xgpu_vulkan_image_description(alb_alias) : NULL;
+
+				if (ad && ad->format == XGPU_VULKAN_FORMAT_RGBA8 &&
+					ad->width == frame->full_width && ad->height == frame->full_height &&
+					(ad->usage & XGPU_VULKAN_USAGE_TARGET) != 0 && xgpu_vulkan_image_storage(alb_alias))
+				{
+					lt2_pt.rr_guides[1] = alb_alias;
+					lt2_pt.rr_diffuse_aliased = 1;
+				}
+				else
+				{
+					lt2_pt.rr_diffuse_owned = lt2_core_rr_target_image(lt2_pt.rr_diffuse_owned, rr_fmt,
+						frame->full_width, frame->full_height);
+					lt2_pt.rr_guides[1] = lt2_pt.rr_diffuse_owned;
+					lt2_pt.rr_diffuse_aliased = 0;
+				}
+			}
+			else
+			{
+				lt2_pt.rr_guides[k] = (k == 2) ?
+					lt2_core_rr_target_image(lt2_pt.rr_guides[k], rr_fmt, frame->full_width, frame->full_height) :
+					xgpu_vulkan_lt2_image(lt2_pt.rr_guides[k], rr_fmt, frame->full_width, frame->full_height);
+			}
 			if (!lt2_pt.rr_guides[k] || !xgpu_vulkan_image_storage(lt2_pt.rr_guides[k]))
 			{
 				ok = 0;
@@ -547,10 +584,11 @@ int pt_wf_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int rr,
  * emission, f0/f90, normal, and depth are live in registers (eliminating wf_di_unified's
  * 20 B/px guide write + 8 B/px albedo/emission re-read on NVIDIA RTX 4090). */
 int pt_wf_rr_guides_for_primary(uint32_t width, uint32_t height, const int32_t corners[4],
-	struct xgpu_vulkan_image *out_imgs[4], uint32_t *out_flags)
+	struct xgpu_vulkan_image *diffuse_alias, struct xgpu_vulkan_image *out_imgs[4], uint32_t *out_flags)
 {
 	int k;
 	int use_restir_spec;
+	int alias_diff = 0;
 
 	if (!out_imgs || !width || !height || !corners)
 		return 0;
@@ -566,9 +604,32 @@ int pt_wf_rr_guides_for_primary(uint32_t width, uint32_t height, const int32_t c
 	{
 		uint8_t rr_fmt = (k == 0) ? XGPU_VULKAN_FORMAT_RGBA16F : XGPU_VULKAN_FORMAT_RGBA8;
 
-		lt2_pt.rr_guides[k] = (k == 1 || k == 2) ?
-			lt2_core_rr_target_image(lt2_pt.rr_guides[k], rr_fmt, width, height) :
-			xgpu_vulkan_lt2_image(lt2_pt.rr_guides[k], rr_fmt, width, height);
+		if (k == 1)
+		{
+			const struct xgpu_vulkan_image_description *ad = (lt2_pt.clean_guides_on && diffuse_alias)
+				? xgpu_vulkan_image_description(diffuse_alias) : NULL;
+
+			if (ad && ad->format == XGPU_VULKAN_FORMAT_RGBA8 &&
+				ad->width == width && ad->height == height &&
+				(ad->usage & XGPU_VULKAN_USAGE_TARGET) != 0 && xgpu_vulkan_image_storage(diffuse_alias))
+			{
+				lt2_pt.rr_guides[1] = diffuse_alias;
+				lt2_pt.rr_diffuse_aliased = 1;
+				alias_diff = 1;
+			}
+			else
+			{
+				lt2_pt.rr_diffuse_owned = lt2_core_rr_target_image(lt2_pt.rr_diffuse_owned, rr_fmt, width, height);
+				lt2_pt.rr_guides[1] = lt2_pt.rr_diffuse_owned;
+				lt2_pt.rr_diffuse_aliased = 0;
+			}
+		}
+		else
+		{
+			lt2_pt.rr_guides[k] = (k == 2) ?
+				lt2_core_rr_target_image(lt2_pt.rr_guides[k], rr_fmt, width, height) :
+				xgpu_vulkan_lt2_image(lt2_pt.rr_guides[k], rr_fmt, width, height);
+		}
 		if (!lt2_pt.rr_guides[k] || !xgpu_vulkan_image_storage(lt2_pt.rr_guides[k]))
 			return 0;
 		out_imgs[k] = lt2_pt.rr_guides[k];
@@ -579,7 +640,7 @@ int pt_wf_rr_guides_for_primary(uint32_t width, uint32_t height, const int32_t c
 	out_imgs[3] = lt2_pt.rr_depth;
 	use_restir_spec = lt2_pt.restir_spec_on && (lt2_pt.restir_spec_explicit || lt2_pt.restir_pt_explicit);
 	if (out_flags)
-		*out_flags = (lt2_pt.clean_guides_on ? 1u : 0u) | (use_restir_spec ? 2u : 0u);
+		*out_flags = (lt2_pt.clean_guides_on ? 1u : 0u) | (use_restir_spec ? 2u : 0u) | (alias_diff ? 4u : 0u);
 	return 1;
 }
 
@@ -1000,9 +1061,23 @@ int pt_wf_ensure_transient_buffers(struct xgpu_vulkan_lt2_frame *frame,
 	use_inline_di_vis = use_fused_decoupled_di && !out->use_ser_di_unified && use_fused_resolve &&
 		!rr && pt_wf_amd_inline_di_vis_enabled();
 	use_ser_inline_raygen = out->use_ser && rr && use_fused_resolve &&
-		!pt_wf_last_use_gi && !pt_wf_last_use_spec && !use_checker_di && !use_quad_di && !pt_wf_last_half_res &&
+		!pt_wf_last_use_gi && !pt_wf_last_use_spec &&
+		(!use_checker_di || pt_config_get()->adaptive_rate != 0) &&
+		!use_quad_di && !pt_wf_last_half_res &&
 		!out->use_ser_di_unified && lt2_pt.unified_di_on &&
 		!lt2_pt.probe_xy && lt2_pt.samples == 0 && pt_wf_res_ser_inline_raygen_enabled();
+	/* When decoupled Checker DI pairs with SER inline raygen, bounce results still index the
+	 * full-res screen (plus 2-sample 1P weapons) so WF_BUF_RESULTS keeps full 2x stripe_pixels. */
+	if (use_ser_inline_raygen && use_checker_di)
+	{
+		uint32_t fspp = spp < 2u ? 2u : spp;
+		uint32_t full_max = stripe_pixels * fspp;
+
+		if (full_max > max_rays)
+			max_rays = full_max;
+		if (max_rays > scratch_rays)
+			scratch_rays = max_rays;
+	}
 	if (use_inline_di_vis)
 	{
 		/* Wave 74C: AMD inline DI visibility traces shadow rays inside

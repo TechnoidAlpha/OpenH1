@@ -46,6 +46,9 @@ Live Wavefront Path Tracing Top-Level Orchestrator:
 #ifndef WF_READ_FLAG_ADAPTIVE_QUAD
 #define WF_READ_FLAG_ADAPTIVE_QUAD     32768
 #endif
+#ifndef WF_READ_FLAG_SER_DECOUPLE_P1
+#define WF_READ_FLAG_SER_DECOUPLE_P1   65536
+#endif
 
 extern void xgpu_vulkan_lt2_volume_set_sky_drawn(int drawn);
 
@@ -367,6 +370,10 @@ static int pt_wf_dispatch_bounce_stripe(struct xgpu_vulkan_lt2_frame *frame,
 	}
 	if (!lt2_core_fill(frame, PT_WF_SLOT_COUNTS, 0, layout->use_ray_sort ? 576u : 64u, 0, NULL))
 		return 0;
+	if (layout->use_ser && (wf->read[3] & (WF_READ_FLAG_SER_INLINE_RAYGEN | WF_READ_FLAG_ADAPTIVE_BOUNCE)) ==
+		(WF_READ_FLAG_SER_INLINE_RAYGEN | WF_READ_FLAG_ADAPTIVE_BOUNCE) &&
+		!lt2_core_fill(frame, PT_WF_SLOT_COUNTS, 60u * 4u, 32u, 0, NULL))
+		return 0;
 	if (!pt_wf_di_dispatch_stripe(frame, di, raygen_groups, wf))
 		return 0;
 	if (di->split_bounce && (wf->read[3] & WF_READ_FLAG_SER_INLINE_RAYGEN) == 0)
@@ -441,9 +448,61 @@ static int pt_wf_dispatch_bounce_stripe(struct xgpu_vulkan_lt2_frame *frame,
 			wf_ser.seed[3] |= SER_OWN_FLAG_BOUNCE2;
 		if (lt2_pt.spec_multibounce_on)
 			wf_ser.seed[3] |= SER_OWN_FLAG_SPEC_MULTIBOUNCE;
-		if (!pt_ser_dispatch_bounce(frame, PT_WF_SLOT_COUNTS, di->use_ser_di_unified ? 281u : 3u,
-			&wf_ser, sizeof(wf_ser)))
-			return 0;
+		wf_ser.wf[3] = layout->hits_cap;
+		{
+			const char *dec_env = getenv("HALO_PT_SER_DECOUPLE_P1");
+			int use_decouple_p1 = (dec_env == NULL || dec_env[0] != '0') &&
+				((wf_ser.read[3] & (WF_READ_FLAG_SER_INLINE_RAYGEN | WF_READ_FLAG_ADAPTIVE_BOUNCE)) ==
+				 (WF_READ_FLAG_SER_INLINE_RAYGEN | WF_READ_FLAG_ADAPTIVE_BOUNCE)) &&
+				!lt2_pt.ser_bounce2_on && !di->use_ser_di_unified && pt_ser_split_p2_ready();
+
+			if (use_decouple_p1)
+			{
+				char t1_key[64], s1_bsp_key[64], s1_diff_key[64], s1_model_key[64], s1_mdiff_key[64];
+				uint32_t t1_spec = (xgpu_vulkan_rt_glass_trans_count() > 0u ? 1u : 0u) |
+					((frame->common && (frame->common->scene[3] > 0u ||
+					  frame->common->lane[LT2_LANE_EFFECTS][0] != 0u)) ? 2u : 0u) |
+					((lt2_pt.stats_on && !lt2_pt.probe_xy) ? 4u : 0u);
+				uint32_t s1_spec = ((xgpu_vulkan_lt2_lights_sun_count() > 0 && !xgpu_vulkan_lt2_sky_pvs_culled()) ? 1u : 0u) |
+					(xgpu_vulkan_lt2_lights_changing_count() > 0 ? 2u : 0u) |
+					((lt2_pt.stats_on && !lt2_pt.probe_xy) ? 4u : 0u);
+				int writes_t1[3] = {
+					LT2_WRITES_BUFFER(PT_WF_SLOT_COUNTS),
+					LT2_WRITES_BUFFER(PT_WF_SLOT_HITS),
+					LT2_WRITES_BUFFER(PT_WF_SLOT_RESULTS)
+				};
+				int writes_s1[4] = {
+					LT2_WRITES_BUFFER(PT_WF_SLOT_COUNTS),
+					LT2_WRITES_BUFFER(PT_WF_SLOT_HITS),
+					LT2_WRITES_BUFFER(PT_WF_SLOT_RESULTS),
+					LT2_WRITES_BUFFER(PT_WF_SLOT_SHARC)
+				};
+				int s1_wc = layout->use_sharc ? 4 : 3;
+
+				snprintf(t1_key, sizeof(t1_key), "lt2_pt_ser_trace1.comp@%x", t1_spec);
+				snprintf(s1_bsp_key, sizeof(s1_bsp_key), "lt2_pt_ser_shade1_bsp.comp@%x", s1_spec);
+				snprintf(s1_diff_key, sizeof(s1_diff_key), "lt2_pt_ser_shade1_bsp_diff.comp@%x", s1_spec);
+				snprintf(s1_model_key, sizeof(s1_model_key), "lt2_pt_ser_shade1_model.comp@%x", s1_spec);
+				snprintf(s1_mdiff_key, sizeof(s1_mdiff_key), "lt2_pt_ser_shade1_model_diff.comp@%x", s1_spec);
+				wf_ser.read[3] |= WF_READ_FLAG_SER_DECOUPLE_P1;
+
+				if (!xgpu_vulkan_lt2_dispatch_indirect(frame, t1_key, PT_WF_SLOT_COUNTS, 0,
+						&wf_ser, sizeof(wf_ser), writes_t1, 3) ||
+					!xgpu_vulkan_lt2_dispatch_indirect(frame, s1_bsp_key, PT_WF_SLOT_COUNTS, 16,
+						&wf_ser, sizeof(wf_ser), writes_s1, s1_wc) ||
+					!xgpu_vulkan_lt2_dispatch_indirect_nobarrier(frame, s1_diff_key, PT_WF_SLOT_COUNTS, 60u * 4u,
+						&wf_ser, sizeof(wf_ser), writes_s1, s1_wc) ||
+					!xgpu_vulkan_lt2_dispatch_indirect_nobarrier(frame, s1_model_key, PT_WF_SLOT_COUNTS, 32,
+						&wf_ser, sizeof(wf_ser), writes_s1, s1_wc) ||
+					!xgpu_vulkan_lt2_dispatch_indirect_nobarrier(frame, s1_mdiff_key, PT_WF_SLOT_COUNTS, 64u * 4u,
+						&wf_ser, sizeof(wf_ser), writes_s1, s1_wc) ||
+					!pt_ser_dispatch_bounce2_only(frame, PT_WF_SLOT_COUNTS, &wf_ser, sizeof(wf_ser)))
+					return 0;
+			}
+			else if (!pt_ser_dispatch_bounce(frame, PT_WF_SLOT_COUNTS, di->use_ser_di_unified ? 281u : 3u,
+				&wf_ser, sizeof(wf_ser)))
+				return 0;
+		}
 	}
 	else
 	{
@@ -836,14 +895,16 @@ int pt_wf_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], i
 		di.use_half_reproj = half_res_buf && di.use_guide_prev;
 	}
 	{
+		int adaptive_cfg = pt_config_get()->adaptive_rate;
 		int use_ser_inline_raygen = layout.use_ser && rr && use_fused_resolve &&
-			!use_restir_gi && !use_restir_spec && !use_checker_di && !use_quad_di && !half_res_buf &&
+			!use_restir_gi && !use_restir_spec &&
+			(!use_checker_di || adaptive_cfg != 0) &&
+			!use_quad_di && !half_res_buf &&
 			!layout.use_ray_sort && !di.use_ser_di_unified && lt2_pt.unified_di_on &&
 			(base->read[1] & 32) == 0 &&
 			!lt2_pt.probe_xy && lt2_pt.samples == 0 && pt_wf_ser_inline_raygen_enabled();
 		int use_ser_glass_cull = layout.use_ser && !layout.use_ray_sort &&
 			xgpu_vulkan_rt_glass_trans_count() > 0u && pt_wf_ser_glass_cull_enabled();
-		int adaptive_cfg = pt_config_get()->adaptive_rate;
 		int adaptive_mode = 0;
 
 		if ((wf.seed[3] & 1u) != 0u && (use_ser_inline_raygen ||
@@ -853,7 +914,7 @@ int pt_wf_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], i
 		{
 			if (adaptive_cfg >= 0)
 				adaptive_mode = adaptive_cfg;
-			else if (use_ser_inline_raygen && (uint64_t)rect_w * (uint64_t)rect_h >= 4000000u)
+			else if (use_ser_inline_raygen && ((uint64_t)rect_w * (uint64_t)rect_h >= 4000000u || use_checker_di))
 				adaptive_mode = 2;
 			else if (!use_ser_inline_raygen && (uint64_t)rect_w * (uint64_t)rect_h >= 800000u)
 				adaptive_mode = 1;

@@ -57,7 +57,10 @@ const bool SPEC_DIRECT_SER_ALWAYS = (LT2_SPEC_FLAGS & 0x80000008u) == 8u;
 #define RT_GLASS_MESH_END              4080u
 
 // 8x8 tile LDS used strictly when SPEC_CHECKER_DI is active (stripped when specialized to 0).
+// When SPEC_DIRECT_SER_ALWAYS (checker_di_only), s_prim_raw[64] (512B raw rgb9e5) replaces
+// s_bd_hd[64] + s_bs_tr[64] (1024B FP16) and avoids clamp + FP16 conversion on active pixels.
 shared uvec4 s_surf[64];
+shared uvec2 s_prim_raw[64];
 shared f16vec4 s_bd_hd[64];
 shared f16vec4 s_bs_tr[64];
 
@@ -700,8 +703,9 @@ void main()
     bool compose_clear = (own.seed.w & WF_FLAG_COMPOSE_CLEAR) != 0u;
     bool compose_air = SPEC_COMPOSE_AIR && ((own.seed.w & WF_FLAG_COMPOSE_AIR) != 0u);
     bool checker_di = SPEC_CHECKER_DI && ((own.seed.w & WF_FLAG_CHECKER_DI) != 0u);
-    bool direct_ser = !checker_di &&
-        (SPEC_DIRECT_SER_ALWAYS || (SPEC_DIRECT_SER && ((own.read.w & WF_READ_FLAG_SER_INLINE_RAYGEN) != 0)));
+    bool direct_ser = SPEC_DIRECT_SER_ALWAYS || (SPEC_DIRECT_SER && ((own.read.w & WF_READ_FLAG_SER_INLINE_RAYGEN) != 0));
+    bool checker_legacy = checker_di && !direct_ser;
+    bool checker_di_only = checker_di && direct_ser;
     bool is_active_di = !checker_di ||
         (pixel.x == (pass.rectangle.x + ((pixel.x - pass.rectangle.x) & ~1) + wf_checker_parity(pixel.y, own.seed.x)));
 
@@ -739,6 +743,7 @@ void main()
     float spec_hit_distance = 0.0;
     vec3 bd = vec3(0.0), bs = vec3(0.0);
     vec3 tot_d = vec3(0.0), tot_s = vec3(0.0);
+    uvec2 prim_raw_self = uvec2(0u);
 
     if (in_rect)
     {
@@ -832,6 +837,16 @@ void main()
                 if (any(isnan(bs)) || any(isinf(bs))) bs = vec3(0.0);
                 bd = max(bd, vec3(0.0));
                 bs = max(bs, vec3(0.0));
+                if (checker_di_only && is_active_di)
+                {
+                    prim_raw_self = lt2_fetch_uint(WF_IMG_PRIM_RAD, wf_di_coord(pixel)).xy;
+                    tot_d = wf_unpack_rgb9e5(prim_raw_self.x);
+                    tot_s = wf_unpack_rgb9e5(prim_raw_self.y);
+                    if (any(isnan(tot_d)) || any(isinf(tot_d))) tot_d = vec3(0.0);
+                    if (any(isnan(tot_s)) || any(isinf(tot_s))) tot_s = vec3(0.0);
+                    tot_d = max(tot_d, vec3(0.0));
+                    tot_s = max(tot_s, vec3(0.0));
+                }
             }
         }
         else if (is_active_di)
@@ -884,7 +899,7 @@ void main()
                 if (any(isnan(bs)) || any(isinf(bs))) bs = vec3(0.0);
                 bd = max(bd, vec3(0.0));
                 bs = max(bs, vec3(0.0));
-                if (checker_di)
+                if (checker_legacy)
                 {
                     // Wave 72: Pre-combine DI + clamped bounce + rough_fold on active 2x1 checker
                     // pixels so off-checker pixels bilaterally reconstruct BOTH DI and indirect
@@ -948,24 +963,35 @@ void main()
     }
 
     // Dispatch-uniform split:
-    //   - checker_di == true : 8x8 LDS tile + barrier for 4-neighbor bilateral reconstruction.
-    //   - checker_di == false: ZERO LDS writes, ZERO barriers! On discrete RT GPUs (99.9%+ warps),
-    //     subgroupAny(need_recon) is false in 1 cycle; rare ray_count==0 warps reconstruct (x^1,y)
-    //     and (x,y^1) directly via in-warp subgroupShuffleXor before any sky lane returns.
+    //   - checker_di == true : 8x8 LDS tile + barrier for 4-neighbor bilateral reconstruction
+    //     (reconstructs DI+bounce in checker_legacy, or DI-only in checker_di_only).
+    //   - direct_ser || !checker_di: zero-LDS in-warp subgroupShuffleXor diffuse bounce reconstruction
+    //     for skipped adaptive diffuse pixels (specular/1P/moving/edges stay 100% 1.00 spp).
     if (checker_di)
     {
-        float traced_hd = spec_hit_distance;
-        s_surf[lid] = present ? surf0 : uvec4(0u);
-        s_bd_hd[lid] = f16vec4(clamp(tot_d, vec3(0.0), vec3(65000.0)), clamp(traced_hd, 0.0, 65000.0));
-        s_bs_tr[lid] = f16vec4(clamp(tot_s, vec3(0.0), vec3(65000.0)), (present && is_active_di) ? 1.0 : 0.0);
+        if (SPEC_DIRECT_SER_ALWAYS)
+        {
+            s_surf[lid] = (present && is_active_di) ? surf0 : uvec4(0u);
+            s_prim_raw[lid] = (present && is_active_di) ? prim_raw_self : uvec2(0u);
+        }
+        else
+        {
+            float traced_hd = checker_legacy ? spec_hit_distance : 0.0;
+            s_surf[lid] = present ? surf0 : uvec4(0u);
+            s_bd_hd[lid] = f16vec4(clamp(tot_d, vec3(0.0), vec3(65000.0)), clamp(traced_hd, 0.0, 65000.0));
+            s_bs_tr[lid] = f16vec4(clamp(tot_s, vec3(0.0), vec3(65000.0)), (present && is_active_di) ? 1.0 : 0.0);
+        }
         barrier();
     }
-    else
+    if (!checker_legacy)
     {
         bool need_recon = in_rect && present && ray_count == 0u && samples == 1u && !first_person;
         if (subgroupAny(need_recon) && gl_SubgroupSize >= 16u)
         {
-            bool adaptive_bounce = (own.read.w & WF_READ_FLAG_ADAPTIVE_BOUNCE) != 0;
+            // Under checker_di_only (SPEC_CHECKER_DI && SPEC_DIRECT_SER_ALWAYS), skipped pixels are
+            // strictly diffuse-only -> dead-strip all specular/hit-distance shuffle & fallback VGPRs.
+            const bool diff_recon_only = SPEC_CHECKER_DI && SPEC_DIRECT_SER_ALWAYS;
+            bool adaptive_bounce = diff_recon_only || ((own.read.w & WF_READ_FLAG_ADAPTIVE_BOUNCE) != 0);
             bool adaptive_quad = (own.read.w & WF_READ_FLAG_ADAPTIVE_QUAD) != 0;
             // Under transport-decoupled adaptive diffuse, skipped pixels are ALWAYS diffuse-draw
             // pixels whose active partner is guaranteed diffuse-traced (!is_spec_traced) with the
@@ -974,15 +1000,15 @@ void main()
                 (!adaptive_bounce || !is_spec_traced);
             vec3 n0 = need_recon ? lt2_unfold(unpackSnorm2x16(surf0.x)) : vec3(0.0);
             uint owner0 = surf0.w;
-            vec3 sum_bd = vec3(0.0), sum_bs = vec3(0.0);
-            float sum_hd = 0.0, w_sum = 0.0, hd_w_sum = 0.0;
+            vec3 sum_bs = vec3(0.0);
+            float sum_hd = 0.0, hd_w_sum = 0.0;
             vec3 fb_same_bd = vec3(0.0), fb_same_bs = vec3(0.0);
             float fb_same_hd = 0.0, fb_same_err = 1.0e30;
             vec3 fb_bd = vec3(0.0), fb_bs = vec3(0.0);
             float fb_hd = 0.0, fb_err = 1.0e30;
 
-            uint xmasks[4];
-            int tap_count = 4;
+            uint xm0 = 1u, xm1 = 8u, xm2 = 0u, xm3 = 0u;
+            int tap_count = 2;
             if (adaptive_quad && gl_SubgroupSize >= 32u)
             {
                 // Zero-LDS, zero-barrier 2D cross-quad bilinear-bilateral reconstruction across
@@ -1006,52 +1032,47 @@ void main()
                 uint m3 = (has_x1 && has_y1)
                     ? (uint(lx ^ ax1) | (uint(ly_w ^ ay1) << 3u))
                     : ((lx == ax0) ? 1u : 8u);
-                xmasks[0] = m0;
-                xmasks[1] = (m1 != m0) ? m1 : 0u;
-                xmasks[2] = (m2 != m0 && m2 != m1) ? m2 : 0u;
-                xmasks[3] = (m3 != m0 && m3 != m1 && m3 != m2) ? m3 : 0u;
+                xm0 = m0;
+                xm1 = (m1 != m0) ? m1 : 0u;
+                xm2 = (m2 != m0 && m2 != m1) ? m2 : 0u;
+                xm3 = (m3 != m0 && m3 != m1 && m3 != m2) ? m3 : 0u;
+                tap_count = 4;
             }
             else if (adaptive_bounce && gl_SubgroupSize >= 32u)
             {
                 // 4-tap same-warp diamond + stride-2 fallback for 0.50 spp checkerboard so skipped
                 // diffuse pixels on semi-glossy surfaces always see >= 2 independent diffuse anchors.
-                xmasks[0] = 1u;
-                xmasks[1] = 8u;
-                xmasks[2] = 3u;
-                xmasks[3] = 24u;
-            }
-            else
-            {
-                xmasks[0] = 1u;
-                xmasks[1] = 8u;
-                xmasks[2] = 0u;
-                xmasks[3] = 0u;
-                tap_count = 2;
+                xm0 = 1u;
+                xm1 = 8u;
+                xm2 = 3u;
+                xm3 = 24u;
+                tap_count = 4;
             }
 
-            // Store matched diffuse taps so 1-pixel Monte Carlo fireflies on a single anchor
-            // are never cloned into 2x2 bright clumps that fool DLSS-RR's firefly suppressor.
-            vec3 tap_bd[4];
-            vec3 tap_bs[4];
-            float tap_lum[4];
+            // Algebraic 1-max leave-one-out accumulator (100% mathematically equivalent to per-tap
+            // 3.5*loo_mean + 0.03 capping for n <= 4 non-negative taps: only the single max-luma tap
+            // can ever exceed 3.5 * (sum - l_j) / (n - 1), cutting 12 VGPRs + 4 branches).
+            vec3 sum_bd = vec3(0.0);
+            vec3 max_bd = vec3(0.0);
+            float max_l = -1.0;
             int match_n = 0;
             float sum_tap_lum = 0.0;
 
             for (int k = 0; k < tap_count; ++k)
             {
-                uint xmask = xmasks[k];
+                uint xmask = (k == 0) ? xm0 : ((k == 1) ? xm1 : ((k == 2) ? xm2 : xm3));
                 bool q_tr = subgroupShuffleXor(has_traced, xmask);
                 uvec4 sq = uvec4(
                     subgroupShuffleXor(surf0.x, xmask),
                     subgroupShuffleXor(surf0.y, xmask),
                     subgroupShuffleXor(surf0.z, xmask),
                     subgroupShuffleXor(surf0.w, xmask));
-                float rq = subgroupShuffleXor(roughness, xmask);
                 vec3 nbd = subgroupShuffleXor(bd, xmask);
-                vec3 nbs = subgroupShuffleXor(bs, xmask);
-                float nhd = subgroupShuffleXor(spec_hit_distance, xmask);
+                vec3 nbs = (diff_recon_only || adaptive_bounce) ? vec3(0.0) : subgroupShuffleXor(bs, xmask);
+                float nhd = (diff_recon_only || adaptive_bounce) ? 0.0 : subgroupShuffleXor(spec_hit_distance, xmask);
                 if (!need_recon || xmask == 0u || !q_tr)
                     continue;
+                float rq = wf_surf_roughness(sq);
                 float dq = uintBitsToFloat(sq.z);
                 float derr = abs(dq - depth0);
                 if (sq.w == owner0)
@@ -1060,72 +1081,82 @@ void main()
                     {
                         fb_same_err = derr;
                         fb_same_bd = nbd;
-                        fb_same_bs = nbs;
-                        fb_same_hd = nhd;
+                        if (!diff_recon_only)
+                        {
+                            fb_same_bs = nbs;
+                            fb_same_hd = nhd;
+                        }
                     }
                     if (derr <= 0.04 * max(depth0, 0.001) &&
                         (!adaptive_bounce || ((sq.y & 0x1Fu) == (surf0.y & 0x1Fu) && abs(rq - roughness) <= 0.14)) &&
                         dot(n0, lt2_unfold(unpackSnorm2x16(sq.x))) >= 0.85)
                     {
                         float tl = wf_luminance(nbd);
-                        tap_bd[match_n] = nbd;
-                        tap_bs[match_n] = nbs;
-                        tap_lum[match_n] = tl;
-                        sum_tap_lum += tl;
-                        match_n++;
-                        if (nhd > 0.0 && nhd < 64000.0)
+                        sum_bd += nbd;
+                        if (tl > max_l)
                         {
-                            sum_hd += nhd;
-                            hd_w_sum += 1.0;
+                            max_l = tl;
+                            max_bd = nbd;
                         }
-                        w_sum += 1.0;
+                        sum_tap_lum += tl;
+                        if (!diff_recon_only)
+                        {
+                            sum_bs += nbs;
+                            if (!adaptive_bounce && nhd > 0.0 && nhd < 64000.0)
+                            {
+                                sum_hd += nhd;
+                                hd_w_sum += 1.0;
+                            }
+                        }
+                        match_n++;
                     }
                 }
                 else if (derr <= 0.06 * max(depth0, 0.001) && derr < fb_err)
                 {
                     fb_err = derr;
                     fb_bd = nbd;
-                    fb_bs = nbs;
-                    fb_hd = nhd;
+                    if (!diff_recon_only)
+                    {
+                        fb_bs = nbs;
+                        fb_hd = nhd;
+                    }
                 }
             }
             if (need_recon)
             {
                 if (match_n > 0)
                 {
-                    // Unbiased leave-one-out outlier guard: zero downward bias on normal diffuse
-                    // variance (3.5 * loo_mean + 0.08), while preventing isolated 1-pixel .rchit
-                    // fireflies from cloning into 2x2 clumps that fool DLSS-RR.
-                    float inv_other = (match_n >= 2) ? (1.0 / float(match_n - 1)) : 0.0;
-                    for (int m = 0; m < match_n; ++m)
+                    if (adaptive_bounce && match_n >= 2 && max_l > 0.0)
                     {
-                        vec3 c_bd = tap_bd[m];
-                        if (adaptive_bounce && match_n >= 2)
-                        {
-                            float loo_mean = max((sum_tap_lum - tap_lum[m]) * inv_other, 0.0);
-                            float outlier_cap = 3.5 * loo_mean + 0.03;
-                            if (tap_lum[m] > outlier_cap)
-                                c_bd *= outlier_cap / max(tap_lum[m], 1.0e-6);
-                        }
-                        sum_bd += c_bd;
-                        sum_bs += tap_bs[m];
+                        float cap = 3.5 * max((sum_tap_lum - max_l) / float(match_n - 1), 0.0) + 0.03;
+                        if (max_l > cap)
+                            sum_bd -= max_bd * (1.0 - cap / max(max_l, 1.0e-6));
                     }
                     float inv_w = 1.0 / float(match_n);
                     bd = sum_bd * inv_w;
-                    bs = sum_bs * inv_w;
-                    spec_hit_distance = hd_w_sum > 0.0 ? (sum_hd / hd_w_sum) : 0.0;
+                    if (!diff_recon_only)
+                    {
+                        bs = adaptive_bounce ? vec3(0.0) : (sum_bs * inv_w);
+                        spec_hit_distance = (!adaptive_bounce && hd_w_sum > 0.0) ? (sum_hd / hd_w_sum) : 0.0;
+                    }
                 }
                 else if (fb_same_err < 1.0e20)
                 {
                     bd = fb_same_bd;
-                    bs = fb_same_bs;
-                    spec_hit_distance = fb_same_hd;
+                    if (!diff_recon_only)
+                    {
+                        bs = fb_same_bs;
+                        spec_hit_distance = fb_same_hd;
+                    }
                 }
                 else if (fb_err < 1.0e20)
                 {
                     bd = fb_bd;
-                    bs = fb_bs;
-                    spec_hit_distance = fb_hd;
+                    if (!diff_recon_only)
+                    {
+                        bs = fb_bs;
+                        spec_hit_distance = fb_hd;
+                    }
                 }
             }
         }
@@ -1154,29 +1185,50 @@ void main()
         // gated on the 16-bit geometric face normal (surf0.x) so bump-mapped armor plates match
         // cleanly and with an owner-prioritized fallback so silhouettes never borrow background shadows.
         vec3 n0 = lt2_unfold(unpackSnorm2x16(surf0.x));
-        uint nids[4];
-        int ncnt = 0;
-        if (local_xy.x > 0) nids[ncnt++] = uint(local_xy.y * 8 + (local_xy.x - 1));
-        if (local_xy.x < 7) nids[ncnt++] = uint(local_xy.y * 8 + (local_xy.x + 1));
-        if (local_xy.y > 0) nids[ncnt++] = uint((local_xy.y - 1) * 8 + local_xy.x);
-        if (local_xy.y < 7) nids[ncnt++] = uint((local_xy.y + 1) * 8 + local_xy.x);
         vec3 sum_d = vec3(0.0), sum_s = vec3(0.0);
         float sum_hd = 0.0, w_sum = 0.0, hd_w_sum = 0.0;
         vec3 fb_same_d = vec3(0.0), fb_same_s = vec3(0.0);
         float fb_same_hd = 0.0, fb_same_err = 1.0e30;
         vec3 fb_d = vec3(0.0), fb_s = vec3(0.0);
         float fb_hd = 0.0, fb_err = 1.0e30;
-        for (int k = 0; k < ncnt; ++k)
+        for (int k = 0; k < 4; ++k)
         {
-            uint qid = nids[k];
-            if (float(s_bs_tr[qid].w) < 0.5)
+            bool ok_k = (k == 0) ? (local_xy.x > 0) :
+                        ((k == 1) ? (local_xy.x < 7) :
+                        ((k == 2) ? (local_xy.y > 0) : (local_xy.y < 7)));
+            if (!ok_k)
                 continue;
+            uint qid = (k == 0) ? uint(local_xy.y * 8 + (local_xy.x - 1)) :
+                       ((k == 1) ? uint(local_xy.y * 8 + (local_xy.x + 1)) :
+                       ((k == 2) ? uint((local_xy.y - 1) * 8 + local_xy.x) :
+                                   uint((local_xy.y + 1) * 8 + local_xy.x)));
             uvec4 sq = s_surf[qid];
+            if (SPEC_DIRECT_SER_ALWAYS)
+            {
+                if (sq.z == 0u)
+                    continue;
+            }
+            else if (float(s_bs_tr[qid].w) < 0.5)
+            {
+                continue;
+            }
             float dq = uintBitsToFloat(sq.z);
             float derr = abs(dq - depth0);
-            vec3 nd = vec3(s_bd_hd[qid].xyz);
-            vec3 ns = vec3(s_bs_tr[qid].xyz);
-            float nhd = float(s_bd_hd[qid].w);
+            vec3 nd, ns;
+            float nhd;
+            if (SPEC_DIRECT_SER_ALWAYS)
+            {
+                uvec2 pr = s_prim_raw[qid];
+                nd = wf_unpack_rgb9e5(pr.x);
+                ns = wf_unpack_rgb9e5(pr.y);
+                nhd = 0.0;
+            }
+            else
+            {
+                nd = vec3(s_bd_hd[qid].xyz);
+                ns = vec3(s_bs_tr[qid].xyz);
+                nhd = float(s_bd_hd[qid].w);
+            }
             if (sq.w == owner)
             {
                 if (derr < fb_same_err)
@@ -1191,7 +1243,7 @@ void main()
                 {
                     sum_d += nd;
                     sum_s += ns;
-                    if (nhd > 0.0 && nhd < 64000.0)
+                    if (!SPEC_DIRECT_SER_ALWAYS && nhd > 0.0 && nhd < 64000.0)
                     {
                         sum_hd += nhd;
                         hd_w_sum += 1.0;
@@ -1212,19 +1264,22 @@ void main()
             float inv_w = 1.0 / w_sum;
             tot_d = sum_d * inv_w;
             tot_s = sum_s * inv_w;
-            spec_hit_distance = hd_w_sum > 0.0 ? (sum_hd / hd_w_sum) : 0.0;
+            if (checker_legacy)
+                spec_hit_distance = hd_w_sum > 0.0 ? (sum_hd / hd_w_sum) : 0.0;
         }
         else if (fb_same_err < 1.0e20)
         {
             tot_d = fb_same_d;
             tot_s = fb_same_s;
-            spec_hit_distance = fb_same_hd;
+            if (checker_legacy)
+                spec_hit_distance = fb_same_hd;
         }
         else if (fb_err < 1.0e20)
         {
             tot_d = fb_d;
             tot_s = fb_s;
-            spec_hit_distance = fb_hd;
+            if (checker_legacy)
+                spec_hit_distance = fb_hd;
         }
     }
 
@@ -1243,12 +1298,12 @@ void main()
         !(!first_person && rough_fold_on && roughness >= 0.72) &&
         (spec_el_bit || first_person || roughness < 0.05);
 
-    // For static world (owner == 0u) with !checker_di (or roughness < 0.55), motion == 0u and
+    // For static world (owner == 0u) with !checker_legacy (or roughness < 0.55), motion == 0u and
     // spec_el_bit + !rough_fold already prove glossy_surface && !eff_rough_fold -> ZERO WF_IMG_PT_MAT read!
     bool rr_reproj_static_fast = need_rr_reproj && owner == 0u && spec_el_bit &&
-        (!checker_di || roughness < 0.55);
+        (!checker_legacy || roughness < 0.55);
 
-    bool need_fold_mat = !checker_di && has_mat && rough_fold && any(greaterThan(bd, vec3(0.0)));
+    bool need_fold_mat = !checker_legacy && has_mat && rough_fold && any(greaterThan(bd, vec3(0.0)));
     bool fold_use_rr_spec = need_fold_mat && rr_guides && playable &&
         (own.seed.w & WF_FLAG_CLEAN_GUIDES) != 0u;
     bool fetch_mat = (need_rr_reproj && !rr_reproj_static_fast) || (need_fold_mat && !fold_use_rr_spec);
@@ -1309,7 +1364,7 @@ void main()
     }
 
     vec3 diffuse, specular;
-    if (checker_di)
+    if (checker_legacy)
     {
         diffuse = tot_d;
         specular = tot_s;
@@ -1331,9 +1386,18 @@ void main()
                 bs *= bs_cap / bs_lum;
         }
 
-        uvec2 prim_raw = lt2_fetch_uint(WF_IMG_PRIM_RAD, pixel).xy;
-        vec3 prim_d = wf_unpack_rgb9e5(prim_raw.x);
-        vec3 prim_s = wf_unpack_rgb9e5(prim_raw.y);
+        vec3 prim_d, prim_s;
+        if (checker_di_only)
+        {
+            prim_d = tot_d;
+            prim_s = tot_s;
+        }
+        else
+        {
+            uvec2 prim_raw = lt2_fetch_uint(WF_IMG_PRIM_RAD, pixel).xy;
+            prim_d = wf_unpack_rgb9e5(prim_raw.x);
+            prim_s = wf_unpack_rgb9e5(prim_raw.y);
+        }
         if (any(isnan(prim_d)) || any(isinf(prim_d))) prim_d = vec3(0.0);
         if (any(isnan(prim_s)) || any(isinf(prim_s))) prim_s = vec3(0.0);
         if (any(isnan(bd)) || any(isinf(bd))) bd = vec3(0.0);

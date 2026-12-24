@@ -1,0 +1,534 @@
+// Dedicated Phase-2 Hardware SER Bounce-2 RayGen Stage (Ada / Blackwell):
+// Runs in its own isolated 6-stage RT pipeline (bounce2.rgen + miss + aux_miss + anyhit +
+// bsp_b2.rchit + model_b2.rchit) via vkCmdTraceRaysIndirectKHR strictly over the compacted
+// 64-byte Phase-2 ray records written to WF_BUF_HITS by Phase-1 .rchit stages (WF_BUF_COUNTS[14]).
+// Eliminates Phase-1 <-> Phase-2 L0/L1.5 I-cache thrashing and holds ZERO continuation state
+// across reorderThreadNV / hitObjectExecuteShaderNV.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_ray_tracing : require
+#extension GL_NV_shader_invocation_reorder : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#define LT2_RAYGEN 1
+#define WF_HAVE_FP16 1
+#define LT2_OWN uvec4 seed; ivec4 full_corners; ivec4 read; uvec4 wf;
+#include "lt2_common.glsl"
+#include "lt2_material.glsl"
+#include "lt2_lights.glsl"
+#include "lt2_pt_light_change.glsl"
+#include "lt2_sky_tag.glsl"
+#include "sky.glsl"
+#include "lt2_pt_sharc.glsl"
+#define WF_NEED_RAY_OPS
+#define WF_USE_SHARC
+#include "lt2_pt_wf_common.glsl"
+#include "lt2_ray_vis.glsl"
+#include "lt2_pt_ser_payload.glsl"
+
+layout(constant_id = 1) const uint SER_SPEC_PT_STATS   = 0u;
+layout(constant_id = 2) const uint SER_SPEC_BOUNCE_CFG = 0x1Fu;
+
+#define WF_READ_FLAG_SER_GLASS_CULL 4096
+#define WF_READ_FLAG_SER_DECOUPLE_P1 65536
+#define SER_GLASS_AABB_BASE         16u
+#define SER_GLASS_AABB_MAGIC        0x474C4153u
+#define SER_PAY_FLAG_B2_SHARC_ONLY  SER_PAY_FLAG_B2_DELTA
+#define SER_AUX_FLAG_GLASS          (1u << 0u)
+#define SER_AUX_FLAG_CRISP_GLASS    (1u << 1u)
+#define SER_AUX_FLAG_SKY            (1u << 4u)
+#define SER_AUX_FLAG_SKY_GLOSSY     (1u << 5u)
+#define SER_AUX_FLAG_SKY_DELTA      (1u << 6u)
+
+#define EVAL_CLASS_ENVIRONMENT      1u
+#define EVAL_SELF_ILLUMINATION      (1u << 12)
+#define EVAL_REFLECTION             (1u << 19)
+#define EVAL_DYNAMIC_MIRROR         (1u << 21)
+#ifndef PBR_MAT_VALID
+#define PBR_MAT_VALID               (1u << 0u)
+#endif
+#ifndef PBR_MAT_HAS_ILLUM_MAP
+#define PBR_MAT_HAS_ILLUM_MAP       (1u << 15u)
+#endif
+#ifndef PBR_MAT_HAS_SPECULAR
+#define PBR_MAT_HAS_SPECULAR        (1u << 18u)
+#endif
+#ifndef PBR_MAT_IS_DYNAMIC_MIRROR
+#define PBR_MAT_IS_DYNAMIC_MIRROR   (1u << 20u)
+#endif
+#ifndef PBR_MAT_HAS_RADIOSITY_EMIT
+#define PBR_MAT_HAS_RADIOSITY_EMIT  (1u << 27u)
+#endif
+#ifndef PBR_MAT_CAN_SHARC_CACHE
+#define PBR_MAT_CAN_SHARC_CACHE     (1u << 28u)
+#endif
+
+#define SER_STAT_INC(idx, cond) do { \
+    if (SER_SPEC_PT_STATS != 0u) { WF_STAT_INC((idx), (cond)); } \
+} while (false)
+
+layout(location = 0) rayPayloadEXT SerPayload payload;
+
+int b2_sharc_cell_lod(vec3 p, vec3 eye, float fov_scale, out float cell_sz)
+{
+    float dist = length(p - eye) * fov_scale;
+    float target_cell = max(SHARC_BASE_CELL, dist * SHARC_DIST_SCALE);
+    int lod = clamp(int(floor(log2(target_cell / SHARC_BASE_CELL))), 0, SHARC_MAX_LOD);
+    cell_sz = SHARC_BASE_CELL * exp2(float(lod));
+    return lod;
+}
+
+uvec3 b2_sharc_key_from_lod(vec3 p, uint norm_bin, int lod, float cell)
+{
+    ivec3 grid = clamp(ivec3(floor(p / cell)), ivec3(-131072), ivec3(131071));
+    uint ulod = uint(lod) & 0x7u;
+    uint ux = uint(grid.x) & 0x3FFFFu;
+    uint uy = uint(grid.y) & 0x3FFFFu;
+    uint uz = uint(grid.z) & 0x3FFFFu;
+    uint key_lo = 1u | (norm_bin << 1u) | (ulod << 4u) | (ux << 7u) | ((uy & 0x7Fu) << 25u);
+    uint key_hi = 1u | ((uy >> 7u) << 1u) | (uz << 12u);
+    uint base_idx = pcg4d(uvec4(key_lo, key_hi, 0x53484152u, 0x43414348u)).x & SHARC_BUCKET_MASK;
+    return uvec3(key_lo, key_hi, base_idx);
+}
+
+vec3 b2_sharc_jitter_with_cell(vec3 p, vec3 face, float cell, vec2 xi)
+{
+    vec3 up = abs(face.z) < 0.99 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+    vec3 t = normalize(cross(up, face));
+    vec3 b = cross(face, t);
+    vec2 off = clamp(xi - 0.5, vec2(-0.5), vec2(0.5)) * (0.44 * cell);
+    return p + t * off.x + b * off.y;
+}
+
+bool b2_sharc_query(vec3 p, vec3 jittered, vec3 face, int base_lod, float cell_sz,
+    float fov_scale, bool allow_coarse, out vec3 radiance)
+{
+    radiance = vec3(0.0);
+    if (any(isnan(jittered)) || any(isinf(jittered)))
+        return false;
+    uint norm_bin = sharc_normal_bin(face);
+    uvec3 key = b2_sharc_key_from_lod(jittered, norm_bin, base_lod, cell_sz);
+    bool unused_s;
+    if (sharc_query_key(key, SHARC_MIN_SAMPLES, 255u, radiance, unused_s))
+        return true;
+    uvec3 center = b2_sharc_key_from_lod(p, norm_bin, base_lod, cell_sz);
+    if (any(notEqual(key.xy, center.xy)) &&
+        sharc_query_key(center, SHARC_MIN_SAMPLES, 255u, radiance, unused_s))
+        return true;
+    uint alt_bin;
+    if (sharc_alt_normal_bin(face, alt_bin))
+    {
+        uint alt_lo = (center.x & ~(7u << 1u)) | (alt_bin << 1u);
+        uint alt_idx = pcg4d(uvec4(alt_lo, center.y, 0x53484152u, 0x43414348u)).x & SHARC_BUCKET_MASK;
+        if (sharc_query_key(uvec3(alt_lo, center.y, alt_idx), SHARC_MIN_SAMPLES, 64u, radiance, unused_s))
+            return true;
+    }
+    if (!allow_coarse)
+        return false;
+    int coarse_lod = min(base_lod + 1, SHARC_MAX_LOD);
+    float coarse_cell = (coarse_lod == base_lod) ? cell_sz : (cell_sz * 2.0);
+    if (sharc_query_key(b2_sharc_key_from_lod(p, norm_bin, coarse_lod, coarse_cell),
+        SHARC_MIN_SAMPLES, 255u, radiance, unused_s))
+        return true;
+    if (fov_scale < 0.65 && base_lod + 2 <= SHARC_MAX_LOD)
+        return sharc_query_key(b2_sharc_key_from_lod(p, norm_bin, base_lod + 2, cell_sz * 4.0),
+            SHARC_MIN_SAMPLES, 255u, radiance, unused_s);
+    return false;
+}
+
+vec3 b2_glass_inv_dir(vec3 rd)
+{
+    vec3 safe_rd = vec3(
+        abs(rd.x) > 1.0e-12 ? rd.x : (rd.x >= 0.0 ? 1.0e-12 : -1.0e-12),
+        abs(rd.y) > 1.0e-12 ? rd.y : (rd.y >= 0.0 ? 1.0e-12 : -1.0e-12),
+        abs(rd.z) > 1.0e-12 ? rd.z : (rd.z >= 0.0 ? 1.0e-12 : -1.0e-12));
+    return 1.0 / safe_rd;
+}
+
+bool b2_glass_aabb_hit(vec3 ro, vec3 inv_d, float tmax, vec3 bmin, vec3 bmax)
+{
+    vec3 t0 = (bmin - ro) * inv_d;
+    vec3 t1 = (bmax - ro) * inv_d;
+    vec3 tmin_v = min(t0, t1);
+    vec3 tmax_v = max(t0, t1);
+    float t_enter = max(max(tmin_v.x, tmin_v.y), max(tmin_v.z, 0.0));
+    float t_exit = min(min(tmax_v.x, tmax_v.y), min(tmax_v.z, tmax));
+    return !(t_enter > t_exit);
+}
+
+bool b2_glass_may_hit(vec3 ro, vec3 rd, float tmax)
+{
+    if ((own.read.w & WF_READ_FLAG_SER_GLASS_CULL) == 0)
+        return true;
+    if (lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 0u] != SER_GLASS_AABB_MAGIC)
+        return true;
+    if (any(isnan(ro)) || any(isnan(rd)) || isnan(tmax))
+        return true;
+    float local_r = uintBitsToFloat(lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 3u]);
+    vec3 eye_g = uintBitsToFloat(uvec3(
+        lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 4u],
+        lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 5u],
+        lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 6u]));
+    vec3 p1 = ro + rd * tmax;
+    if (all(lessThanEqual(max(abs(ro - eye_g), abs(p1 - eye_g)), vec3(local_r))))
+    {
+        uint qmask = lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 1u];
+        if (qmask == 0u)
+            return false;
+        vec3 inv_d = b2_glass_inv_dir(rd);
+        vec3 lmin = uintBitsToFloat(uvec3(
+            lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 13u],
+            lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 14u],
+            lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 15u]));
+        vec3 lmax = uintBitsToFloat(uvec3(
+            lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 16u],
+            lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 17u],
+            lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 18u]));
+        if (!b2_glass_aabb_hit(ro, inv_d, tmax, lmin, lmax))
+            return false;
+        if ((qmask & (qmask - 1u)) == 0u)
+            return true;
+        for (uint q = 0u; q < 4u; ++q)
+        {
+            if ((qmask & (1u << q)) == 0u)
+                continue;
+            uint qb = SER_GLASS_AABB_BASE + 19u + q * 6u;
+            vec3 qmin = uintBitsToFloat(uvec3(
+                lt2_buffers[WF_BUF_COUNTS].words[qb + 0u],
+                lt2_buffers[WF_BUF_COUNTS].words[qb + 1u],
+                lt2_buffers[WF_BUF_COUNTS].words[qb + 2u]));
+            vec3 qmax = uintBitsToFloat(uvec3(
+                lt2_buffers[WF_BUF_COUNTS].words[qb + 3u],
+                lt2_buffers[WF_BUF_COUNTS].words[qb + 4u],
+                lt2_buffers[WF_BUF_COUNTS].words[qb + 5u]));
+            if (b2_glass_aabb_hit(ro, inv_d, tmax, qmin, qmax))
+                return true;
+        }
+        return false;
+    }
+    if (lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 2u] == 0u)
+        return false;
+    vec3 inv_d = b2_glass_inv_dir(rd);
+    vec3 gmin = uintBitsToFloat(uvec3(
+        lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 7u],
+        lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 8u],
+        lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 9u]));
+    vec3 gmax = uintBitsToFloat(uvec3(
+        lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 10u],
+        lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 11u],
+        lt2_buffers[WF_BUF_COUNTS].words[SER_GLASS_AABB_BASE + 12u]));
+    return b2_glass_aabb_hit(ro, inv_d, tmax, gmin, gmax);
+}
+
+void b2_sharc_finish(vec3 b1_hit_p, uint b2_flags, uint b1_sharc_pk, vec3 s2_add)
+{
+    vec3 b1_sharc_rad = wf_unpack_rgb9e5(b1_sharc_pk);
+    vec3 b1_face = wf_unpack_bump16(b2_flags >> 16u);
+    vec3 s_tot = b1_sharc_rad + s2_add;
+    float st_lum = wf_luminance(s_tot);
+    vec3 s_clamped = st_lum > 8.0 ? s_tot * (8.0 / st_lum) : s_tot;
+    sharc_accumulate(b1_hit_p, b1_face, pass.camera[0].xyz, s_clamped);
+}
+
+void main()
+{
+    uint idx = gl_LaunchIDEXT.x;
+    uint hits_cap_raw = ((own.wf.w & 0x80000000u) == 0u && own.wf.w > 0u) ? own.wf.w : own.wf.z;
+    uint max_b2 = (hits_cap_raw >> 3u) * 3u;
+    if ((own.read.w & WF_READ_FLAG_SER_DECOUPLE_P1) != 0)
+        max_b2 >>= 2u;
+    uint total_b2 = min(lt2_buffers[WF_BUF_COUNTS].words[14], max_b2);
+    if (idx >= total_b2)
+        return;
+
+    uint base = idx * 16u;
+    vec3 b2_origin = uintBitsToFloat(uvec3(
+        lt2_buffers[WF_BUF_HITS].words[base + 0u],
+        lt2_buffers[WF_BUF_HITS].words[base + 1u],
+        lt2_buffers[WF_BUF_HITS].words[base + 2u]));
+    vec3 b2_dir = lt2_unfold(unpackSnorm2x16(lt2_buffers[WF_BUF_HITS].words[base + 3u]));
+    uint p2_ray_idx = lt2_buffers[WF_BUF_HITS].words[base + 4u];
+    uint p2_packed_flags = lt2_buffers[WF_BUF_HITS].words[base + 5u];
+    uint b2_seed = lt2_buffers[WF_BUF_HITS].words[base + 6u];
+    vec2 b2_cone = ser_unpack_cone(lt2_buffers[WF_BUF_HITS].words[base + 7u]);
+    uvec3 b2_wt_th = uvec3(
+        lt2_buffers[WF_BUF_HITS].words[base + 8u],
+        lt2_buffers[WF_BUF_HITS].words[base + 9u],
+        lt2_buffers[WF_BUF_HITS].words[base + 10u]);
+    uint b2_flags = lt2_buffers[WF_BUF_HITS].words[base + 11u];
+
+    bool b2_glossy = (b2_flags & SER_PAY_FLAG_B2_GLOSSY) != 0u;
+    bool b2_sharc_only = !b2_glossy && ((b2_flags & SER_PAY_FLAG_B2_DELTA) != 0u);
+    bool b2_delta = b2_glossy && ((b2_flags & SER_PAY_FLAG_B2_DELTA) != 0u);
+    bool b2_sharc_acc = (b2_flags & SER_PAY_FLAG_B2_SHARC_ACC) != 0u;
+    bool playable = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
+    bool full_b2_active = ((SER_SPEC_BOUNCE_CFG & (4u | 8u)) != 0u) &&
+        ((own.seed.w & (SER_OWN_FLAG_BOUNCE2 | SER_OWN_FLAG_SPEC_MULTIBOUNCE)) != 0u);
+
+    SER_STAT_INC(WF_STAT_B2_SHARC_ONLY_RAYS, b2_sharc_only);
+    SER_STAT_INC(WF_STAT_B2_GLOSSY_RAYS, b2_glossy);
+
+    vec3 b2_thru, b2_aux;
+    ser_unpack_wt_th(b2_wt_th, b2_thru, b2_aux);
+    bool b2_has_work = any(greaterThan(b2_thru, vec3(0.0))) ||
+        (b2_sharc_acc && !any(isnan(b2_aux)) && !any(isinf(b2_aux)) &&
+         any(greaterThan(b2_aux, vec3(0.0))));
+    if (any(isnan(b2_origin)) || any(isinf(b2_origin)) ||
+        any(isnan(b2_dir)) || any(isinf(b2_dir)) || dot(b2_dir, b2_dir) < 0.5 ||
+        any(isnan(b2_thru)) || any(isinf(b2_thru)) || !b2_has_work)
+    {
+        if (b2_sharc_acc)
+        {
+            uint b1_sharc_pk = lt2_buffers[WF_BUF_HITS].words[base + 12u];
+            vec3 b1_hit_p = uintBitsToFloat(uvec3(
+                lt2_buffers[WF_BUF_HITS].words[base + 13u],
+                lt2_buffers[WF_BUF_HITS].words[base + 14u],
+                lt2_buffers[WF_BUF_HITS].words[base + 15u]));
+            b2_sharc_finish(b1_hit_p, b2_flags, b1_sharc_pk, vec3(0.0));
+        }
+        return;
+    }
+
+    b2_dir = normalize(b2_dir);
+    wf_ray_mask = wf_path_mask_fp((p2_packed_flags & WF_RAY_FLAG_FIRST_PERSON) != 0u);
+    bool need_glass2 = (!playable || !b2_sharc_only) && wf_has_glass();
+    uint b2_trace_flags = (b2_sharc_only && !b2_sharc_acc) ? gl_RayFlagsTerminateOnFirstHitEXT : 0u;
+
+    hitObjectNV hObj2;
+    // Dedicated ser_b2_pipeline SBT has Role 2 Terminal Bounce-2 at slot 0.
+    hitObjectTraceRayNV(hObj2, scene, b2_trace_flags, wf_ray_mask, 0u, 0u, 0u,
+        b2_origin, 0.0, b2_dir, LT2_BAKE_REACH, 0);
+
+    bool hit2 = !hitObjectIsMissNV(hObj2);
+    float hit2_t = hit2 ? hitObjectGetRayTMaxNV(hObj2) : LT2_BAKE_REACH;
+    bool do_glass2 = false;
+    if (need_glass2 && (!hit2 || !(b2_sharc_only && !b2_sharc_acc)) &&
+        b2_glass_may_hit(b2_origin, b2_dir, hit2_t))
+    {
+        rayQueryEXT rq_g2;
+        rayQueryInitializeEXT(rq_g2, scene,
+            gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+            LT2_PATH_MASK_GLASS, b2_origin, 0.0, b2_dir, hit2_t);
+        rayQueryProceedEXT(rq_g2);
+        do_glass2 = rayQueryGetIntersectionTypeEXT(rq_g2, true) != gl_RayQueryCommittedIntersectionNoneEXT;
+    }
+
+    vec3 h2_through = vec3(1.0);
+    if (!hit2 || do_glass2)
+    {
+        bool crisp2 = b2_glossy && (b2_delta || b2_cone.y < 0.09);
+        payload.cone_xy = ser_pack_cone(b2_cone.x, b2_cone.y);
+        payload.nearest_glass = do_glass2 ? 0.0 : uintBitsToFloat(0x7f800000u);
+        payload.ser_flags =
+            (do_glass2 ? (SER_AUX_FLAG_GLASS | (crisp2 ? SER_AUX_FLAG_CRISP_GLASS : 0u)) : 0u) |
+            (!hit2 ? (SER_AUX_FLAG_SKY |
+                (b2_glossy ? SER_AUX_FLAG_SKY_GLOSSY : 0u) |
+                (b2_delta ? SER_AUX_FLAG_SKY_DELTA : 0u)) : 0u);
+        hitObjectNV hAux2;
+        hitObjectRecordMissNV(hAux2, 1u, b2_origin, 0.0, b2_dir, hit2_t);
+        hitObjectExecuteShaderNV(hAux2, 0);
+        h2_through = payload.b2_origin;
+    }
+
+    float cap2 = playable ? (b2_glossy ? 10.0 : 6.0) : 24.0;
+    bool b2_hit_sky = !hit2;
+    if (any(notEqual(subgroupBallot(b2_hit_sky), uvec4(0u))) && subgroupElect())
+        lt2_buffers[WF_BUF_COUNTS].words[12] = 1u;
+
+    if (!hit2)
+    {
+        vec3 contrib = max(b2_thru * h2_through, vec3(0.0));
+        if (any(isnan(contrib)) || any(isinf(contrib)))
+            contrib = vec3(0.0);
+        float lum2 = wf_luminance(contrib);
+        if (lum2 > cap2)
+            contrib *= cap2 / lum2;
+        if (any(greaterThan(contrib, vec3(0.0))))
+            wf_result_add(p2_ray_idx, contrib);
+        if (b2_sharc_acc)
+        {
+            vec3 s2 = max(b2_aux * h2_through, vec3(0.0));
+            if (any(isnan(s2)) || any(isinf(s2)))
+                s2 = vec3(0.0);
+            float sl2 = wf_luminance(s2);
+            if (sl2 > 6.0)
+                s2 *= 6.0 / sl2;
+            uint b1_sharc_pk = lt2_buffers[WF_BUF_HITS].words[base + 12u];
+            vec3 b1_hit_p = uintBitsToFloat(uvec3(
+                lt2_buffers[WF_BUF_HITS].words[base + 13u],
+                lt2_buffers[WF_BUF_HITS].words[base + 14u],
+                lt2_buffers[WF_BUF_HITS].words[base + 15u]));
+            b2_sharc_finish(b1_hit_p, b2_flags, b1_sharc_pk, s2);
+        }
+        return;
+    }
+
+    if (b2_sharc_only && !b2_sharc_acc)
+        return;
+
+    uint h2_sbt = hitObjectGetShaderBindingTableRecordIndexNV(hObj2);
+    uint mesh2 = LT2_SBT_MESH(h2_sbt);
+    uint h2_custom = uint(hitObjectGetInstanceCustomIndexNV(hObj2));
+    bool is_bsp2 = (mesh2 == table.words[LT2_BAKE_HEADER + 1u]) && (h2_custom == 0u);
+
+    bool is_still2 = false;
+    if (!is_bsp2)
+    {
+        uint h2_instance = uint(hitObjectGetInstanceIdNV(hObj2));
+        uint inst2_at = pass.scene_at.x + SCENE_INSTANCE_OFFSET + pass.scene_at.y * SCENE_INSTANCE_COPY +
+            min(h2_instance, SCENE_INSTANCES_MOST - 1u) * SCENE_INSTANCE_WORDS;
+        is_still2 =
+            (table.words[inst2_at + SCENE_INSTANCE_FLAGS] & (SCENE_INSTANCE_STILL_BIT | SCENE_INSTANCE_SHARC_BIT)) != 0u &&
+            table.words[inst2_at + SCENE_INSTANCE_SKINNED] == 0u;
+    }
+
+    uint rec2 = mesh2 << 2;
+    uint attrs2 = table.words[rec2 + 1u];
+    uint h2_primitive = uint(hitObjectGetPrimitiveIndexNV(hObj2));
+    uint h2_geom = uint(hitObjectGetGeometryIndexNV(hObj2));
+    uint prim2 = h2_primitive + (h2_geom == 1u ? table.words[rec2 + 3u] : 0u);
+    bool b2_backface = false;
+    bool b2_cached = false;
+    vec3 s2_add = vec3(0.0);
+
+    bool try_sharc2 = (is_bsp2 || is_still2) && !b2_delta &&
+        (!b2_glossy || b2_cone.y >= 0.015) &&
+        (own.seed.w & WF_FLAG_SHARC) != 0u && attrs2 != 0u;
+
+    if ((is_bsp2 || try_sharc2) && attrs2 != 0u)
+    {
+        uint tris2 = (attrs2 - table.words[rec2]) / 3u;
+        uint mats2 = table.words[rec2 + 2u];
+        uint face2_at = mats2 + (tris2 + 1u) / 2u + ((mats2 - attrs2) >> 1u);
+        vec3 face2 = lt2_unfold(unpackSnorm2x16(table.words[face2_at + prim2]));
+        if (is_bsp2)
+        {
+            if (dot(face2, b2_dir) > 0.0)
+                b2_backface = true;
+        }
+        else
+        {
+            face2 = mat3(hitObjectGetObjectToWorldNV(hObj2)) * face2;
+            float f2_2 = dot(face2, face2);
+            face2 = f2_2 > 0.0 ? face2 * inversesqrt(f2_2) : -b2_dir;
+            if (dot(face2, b2_dir) > 0.0)
+                face2 = -face2;
+        }
+
+        if (!b2_backface && try_sharc2 && hit2_t >= 0.06)
+        {
+            vec3 hit2_p = b2_origin + b2_dir * hit2_t;
+            vec3 eye2 = pass.camera[0].xyz;
+            float fov2 = sharc_fov_scale();
+            float cell2;
+            int lod2 = b2_sharc_cell_lod(hit2_p, eye2, fov2, cell2);
+            vec3 b2_rel = b2_origin - eye2;
+            bool b2_far = dot(b2_rel, b2_rel) > 1600.0;
+            bool b2_sharc_ok = !b2_glossy;
+            if (b2_glossy)
+            {
+                float ggx_diam2 = b2_cone.x + 2.0 * b2_cone.y * hit2_t;
+                float min_t2 = (playable && b2_far) ? (0.35 * cell2) : (0.55 * cell2);
+                if (hit2_t > min_t2 && (ggx_diam2 >= cell2 || (playable && b2_far && b2_cone.y >= 0.04)))
+                {
+                    uint m2w = table.words[mats2 + (prim2 >> 1u)];
+                    uint m2 = (m2w >> ((prim2 & 1u) << 4u)) & 0xFFFFu;
+                    uint m2_flags = m2 < LT2_MATERIALS_MOST ? LT2_PBR_WORD(m2, 1u) : 0u;
+                    bool wide2 = ggx_diam2 >= 1.5 * cell2;
+                    if ((m2_flags & PBR_MAT_VALID) != 0u)
+                    {
+                        if ((m2_flags & (PBR_MAT_CAN_SHARC_CACHE | PBR_MAT_IS_DYNAMIC_MIRROR |
+                                PBR_MAT_HAS_RADIOSITY_EMIT | PBR_MAT_HAS_ILLUM_MAP)) == PBR_MAT_CAN_SHARC_CACHE)
+                        {
+                            if (wide2 || (m2_flags & PBR_MAT_HAS_SPECULAR) == 0u)
+                                b2_sharc_ok = true;
+                            else
+                            {
+                                float hit2_rough = (m2_flags & LT2_PBR_FLAG_HAS_CURATED_ROUGH) != 0u
+                                    ? unpackHalf2x16(LT2_PBR_WORD(m2, 11u)).x
+                                    : unpackHalf2x16(LT2_PBR_WORD(m2, 8u)).y;
+                                b2_sharc_ok = hit2_rough >= 0.30;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        uint ev2 = HIT_EVALS + m2 * 32u;
+                        uint eb2 = table.words[ev2 + 1u];
+                        uint eb2_class = eb2 & 15u;
+                        bool em2 = (eb2_class == EVAL_CLASS_ENVIRONMENT && (eb2 & EVAL_SELF_ILLUMINATION) != 0u) ||
+                            (uintBitsToFloat(table.words[ev2 + 31u]) > 0.0);
+                        bool refl2 = (eb2_class == EVAL_CLASS_ENVIRONMENT && (eb2 & EVAL_DYNAMIC_MIRROR) != 0u) ||
+                            (!wide2 && ((eb2_class == EVAL_CLASS_ENVIRONMENT && (eb2 & EVAL_REFLECTION) != 0u) ||
+                                (uintBitsToFloat(table.words[ev2 + 24u]) > 0.0)));
+                        b2_sharc_ok = !em2 && !refl2;
+                    }
+                }
+            }
+            if (b2_sharc_ok)
+            {
+                uint jseed2 = b2_seed ^ 0x42325348u;
+                vec3 qp2 = b2_sharc_jitter_with_cell(hit2_p, face2, cell2, wf_random_pair(jseed2));
+                vec3 cached2;
+                bool allow_c2 = !b2_glossy || (!b2_delta && (b2_cone.y >= 0.04 || b2_far));
+                if (b2_sharc_query(hit2_p, qp2, face2, lod2, cell2, fov2, allow_c2, cached2))
+                {
+                    vec3 contrib = max(b2_thru * h2_through * cached2, vec3(0.0));
+                    if (any(isnan(contrib)) || any(isinf(contrib)))
+                        contrib = vec3(0.0);
+                    float lum2 = wf_luminance(contrib);
+                    if (lum2 > cap2)
+                        contrib *= cap2 / lum2;
+                    if (any(greaterThan(contrib, vec3(0.0))))
+                        wf_result_add(p2_ray_idx, contrib);
+                    if (b2_sharc_acc)
+                    {
+                        s2_add = max(b2_aux * h2_through * cached2, vec3(0.0));
+                        if (any(isnan(s2_add)) || any(isinf(s2_add)))
+                            s2_add = vec3(0.0);
+                        float sl2 = wf_luminance(s2_add);
+                        if (sl2 > 6.0)
+                            s2_add *= 6.0 / sl2;
+                    }
+                    b2_cached = true;
+                }
+            }
+        }
+    }
+
+    if (b2_sharc_acc)
+    {
+        uint b1_sharc_pk = lt2_buffers[WF_BUF_HITS].words[base + 12u];
+        vec3 b1_hit_p = uintBitsToFloat(uvec3(
+            lt2_buffers[WF_BUF_HITS].words[base + 13u],
+            lt2_buffers[WF_BUF_HITS].words[base + 14u],
+            lt2_buffers[WF_BUF_HITS].words[base + 15u]));
+        b2_sharc_finish(b1_hit_p, b2_flags, b1_sharc_pk, s2_add);
+    }
+
+    bool skip_far_b2_rchit = playable && !b2_delta && b2_glossy &&
+        length(b2_origin - pass.camera[0].xyz) > 40.0;
+    if (!full_b2_active || b2_cached || b2_backface || attrs2 == 0u || b2_sharc_only || skip_far_b2_rchit ||
+        !any(greaterThan(b2_thru, vec3(0.0))))
+        return;
+
+    uint mat2_word = table.words[table.words[rec2 + 2u] + (prim2 >> 1u)];
+    uint mat2_id = (mat2_word >> ((prim2 & 1u) << 4u)) & 0xFFFFu;
+    uint ser_hint2 = mat2_id & 63u;
+
+    payload.ray_idx = p2_ray_idx;
+    payload.packed_flags = (p2_packed_flags & (0x0FFFFFFFu | WF_RAY_FLAG_FIRST_PERSON)) |
+        (b2_glossy ? WF_RAY_FLAG_SPECULAR : 0u) |
+        (b2_delta ? WF_RAY_FLAG_DELTA : 0u);
+    payload.seed_h = b2_seed;
+    payload.wt_th = ser_pack_wt_th(b2_thru, h2_through);
+    payload.cone_xy = ser_pack_cone(b2_cone.x, b2_cone.y);
+    payload.ser_flags = SER_PAY_FLAG_IS_BOUNCE2 |
+        (b2_glossy ? SER_PAY_FLAG_B2_GLOSSY : 0u) |
+        (b2_delta ? SER_PAY_FLAG_B2_DELTA : 0u);
+    payload.b2_origin = vec3(0.0);
+
+    reorderThreadNV(hObj2, ser_hint2, 6u);
+    hitObjectExecuteShaderNV(hObj2, 0);
+}

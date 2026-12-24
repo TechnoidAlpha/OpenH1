@@ -1004,10 +1004,12 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
                 {
                     // Keep power-of-2 stratified ReGIR draws (4:8 on lamp-dense interiors like c40's
                     // 2,548-lamp corridors so nearby strip lights aren't missed on ribbed walls;
-                    // 2:4 on sparse maps with <= 256 lamps). Keep 8 draws on glossy lamp-dense
-                    // surfaces (r < 0.35) so spherical ReGIR cells don't starve narrow GGX specular
-                    // lobes next to multi-segment vertical strip lights.
-                    bool glossy_dense = (count > 256u) && (surf.y & WF_SURF_FLAG_HAS_MAT) != 0u && v.roughness < 0.35;
+                    // 2:4 on sparse maps with <= 256 lamps). Keep 8 draws on unconverged (M < 12)
+                    // or mirror-smooth (r < 0.16) glossy lamp-dense surfaces; converged satin walls
+                    // (bsp_stable && M >= 12 && r >= 0.16) already have 12-16 temporal samples and
+                    // converge cleanly at 4 stratified draws (-0.27 ms on 4K c40_hall, PSNR 37.1 dB).
+                    bool glossy_dense = (count > 256u) && (surf.y & WF_SURF_FLAG_HAS_MAT) != 0u &&
+                        (v.roughness < 0.16 || (v.roughness < 0.35 && prev_M_hint < 12u));
                     draws = (bsp_stable && prev_M_hint >= 8u && !glossy_dense)
                         ? ((count > 256u) ? 4 : 2)
                         : ((count > 256u) ? 8 : 4);
