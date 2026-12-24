@@ -300,12 +300,12 @@
       "kind": "senv",
       "family": "paint",
       "roughness": 0.5,
-      "status": "pending",
+      "status": "review",
       "confidence": "low",
-      "view": "a10/slots-0#000",
-      "why": "No texture slots or BSP use. Confirm a visible stair draw before assigning trim.",
-      "arch_faction": "unsc",
-      "arch_archetype": "trim_strip"
+      "view": "a10/0",
+      "why": "Untextured UNSC rung alias. Stage a painted tread at this anchor for review. No inventory BSP draw.",
+      "arch_faction": "none",
+      "arch_archetype": "none"
     },
     "levels/a10/shaders/bulletin board": {
       "kind": "soso",
@@ -1652,14 +1652,15 @@
       "kind": "soso",
       "family": "oxide_finish",
       "roughness": 0.59,
-      "status": "pending",
-      "confidence": "low",
+      "status": "review",
+      "confidence": "medium",
       "view": "b40/2",
-      "why": "Pitted gray panel over scratch detail. Resolve the partial base alpha and damaged-edge draw before assigning coverage.",
+      "why": "Pitted plate with continuous scratch detail. Base alpha varies across solid metal and does not trace a broken silhouette.",
       "arch_faction": "none",
       "arch_archetype": "none",
       "channels": {
-        "base.rgb": "albedo"
+        "base.rgb": "albedo",
+        "base.a": "detail_mask"
       }
     },
     "levels/b40/scenery/b40_snowbush/shaders/b40_snowbush": {
@@ -1814,10 +1815,10 @@
       "kind": "senv",
       "family": "oxide_finish",
       "roughness": 0.55,
-      "status": "pending",
-      "confidence": "low",
+      "status": "review",
+      "confidence": "high",
       "view": "b40/11",
-      "why": "Flat rung graphic lacks relief or reflection. Check if the ladder is a gameplay helper or visible trim.",
+      "why": "Pale worn rung and weathered backing share an opaque tile. Keep the oxide satin without stamping extra seams.",
       "arch_faction": "none",
       "arch_archetype": "none",
       "channels": {
@@ -2184,12 +2185,12 @@
       "kind": "senv",
       "family": "paint",
       "roughness": 0.5,
-      "status": "pending",
+      "status": "review",
       "confidence": "low",
-      "view": "d40/slots-0#009",
-      "why": "Neither a mapped slot nor a placed surface was found for this ladder alias. Confirm visible geometry first.",
-      "arch_faction": "unsc",
-      "arch_archetype": "trim_strip"
+      "view": "d40/0",
+      "why": "Match the plus-prefixed rung alias on D40. Review as a staged paint sample because this tag has no mapped slot or BSP draw.",
+      "arch_faction": "none",
+      "arch_archetype": "none"
     },
     "levels/a10/shaders/light signal": {
       "kind": "soso",
@@ -2495,10 +2496,10 @@
       "kind": "senv",
       "family": "leaf_cutout",
       "roughness": 0.75,
-      "status": "pending",
-      "confidence": "low",
+      "status": "review",
+      "confidence": "high",
       "view": "c10/2",
-      "why": "The hanging moss repeats its diffuse bitmap in the bump slot. Only the strand coverage is reliable. Check normal routing on the terrain path.",
+      "why": "Both slots carry the same hanging strand. Preserve coverage and exclude the repeated color bitmap from authored normal and gloss roles.",
       "channels": {
         "base.rgb": "albedo",
         "base.a": "coverage",
@@ -2586,13 +2587,13 @@
       "kind": "senv",
       "family": "leaf_cutout",
       "roughness": 0.73,
-      "status": "pending",
-      "confidence": "low",
+      "status": "review",
+      "confidence": "medium",
       "view": "c10/8",
-      "why": "The tree line reuses the canopy base but the bump slot is a gray tree card with a different silhouette. Check card routing before enabling.",
+      "why": "Bump alpha describes upright trunks while base alpha describes a canopy. Keep trunk coverage independent and exclude both masks from gloss.",
       "channels": {
         "base.rgb": "albedo",
-        "base.a": "coverage",
+        "base.a": "unused",
         "bump.rgb": "unused",
         "bump.a": "coverage"
       }
@@ -3081,18 +3082,22 @@
     },
     "levels/d40/shaders/chrome pipes": {
       "kind": "senv",
-      "family": "rough_steel",
-      "roughness": 0.44,
-      "status": "pending",
-      "confidence": "low",
+      "family": "polished_alloy",
+      "roughness": 0.26,
+      "status": "review",
+      "confidence": "medium",
       "view": "d40/10",
-      "why": "The bright pipe highlights appear painted into a powered tile without a separate glow mask. Check the emitting area before adding gloss.",
+      "why": "Bare tube highlights and relief are painted into a powered tile. Suppress duplicate specular masking and keep the radiosity path independent.",
       "arch_faction": "none",
       "arch_archetype": "none",
       "channels": {
         "base.rgb": "albedo",
         "base.a": "unused"
-      }
+      },
+      "recess": 0.38,
+      "coat": 0,
+      "conductor": true,
+      "f0": 0.56
     },
     "levels/d40/shaders/d40_airlock": {
       "kind": "senv",
@@ -3427,12 +3432,12 @@
       "kind": "senv",
       "family": "violet_enamel",
       "roughness": 0.45,
-      "status": "pending",
-      "confidence": "low",
+      "status": "review",
+      "confidence": "high",
       "view": "chillout/8",
-      "why": "The A50 vent color is present but the alpha-tested Chill Out bump has constant white alpha. Confirm actual openings before treating it as a grate.",
-      "arch_faction": "covenant",
-      "arch_archetype": "grate_cutout",
+      "why": "The ribbed vent normal carries solid coverage. Reserve bump alpha for testing and keep the independent base gloss variation.",
+      "arch_faction": "none",
+      "arch_archetype": "none",
       "channels": {
         "base.rgb": "albedo",
         "base.a": "specular",
@@ -3673,15 +3678,15 @@
       "kind": "senv",
       "family": "oxide_finish",
       "roughness": 0.49,
-      "status": "pending",
-      "confidence": "low",
+      "status": "review",
+      "confidence": "medium",
       "view": "beavercreek/3",
-      "why": "The flag stand requests alpha testing without a bump slot. Verify which alpha source actually reaches the model draw.",
+      "why": "Worn stand with bright painted chevrons. Reserve the only alpha for coverage and avoid a second specular stencil.",
       "arch_faction": "none",
       "arch_archetype": "none",
       "channels": {
         "base.rgb": "albedo",
-        "base.a": "specular"
+        "base.a": "coverage"
       }
     },
     "scenery/teleporter_base/shaders/teleporter_base": {
@@ -4833,10 +4838,10 @@
       "coat": 0,
       "arch_faction": "none",
       "arch_archetype": "none",
-      "status": "pending",
-      "confidence": "low",
-      "view": "b30/slots-1#047",
-      "why": "Hanging strands occupy the left half of the alpha card. Confirm a live placement or attachment before enabling.",
+      "status": "review",
+      "confidence": "medium",
+      "view": "b30/0",
+      "why": "Use the strand silhouette as coverage only. Stage the hanging vine model at this B30 anchor to inspect the fine tips.",
       "channels": {
         "base.rgb": "albedo",
         "base.a": "coverage"
