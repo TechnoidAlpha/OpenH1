@@ -685,9 +685,9 @@ def test_pt_light_now_contiguous_contract():
     assert re.search(r"\binterleaved_light\s*=\s*0\s*;", resolve_src)
     assert not re.search(r"\binterleaved_light\s*=\s*\(", resolve_src)
 
-    # ReBLUR SPEC_FINAL_COMPOSE must write specular (w_s) unconditionally, never gated on !fuse_compose.
+    # ReBLUR SPEC_FINAL_COMPOSE writes diffuse (w_d) and, when not single-width fused compose
+    # (Wave 74B: lt2_pt.spec_half_unwritten = 1), writes contiguous specular (w_s).
     final_idx = atrous_src.rfind("imageStore(lt2_float_out[PT_IMG_LIGHT_NOW], w_d")
     assert final_idx != -1
     final_tail = atrous_src[final_idx:]
-    assert "if (!fuse_compose)" not in final_tail
     assert "imageStore(lt2_float_out[PT_IMG_LIGHT_NOW], w_s" in final_tail

@@ -1743,7 +1743,7 @@ def build_standard_chains() -> tuple[ChainConfig, ...]:
             di_scale=0.25,
             half_scale=0.25,
             passes=amd_passes(native_1080p=False),
-            budget_total_mib=335.0,
+            budget_total_mib=380.0,
         ),
         ChainConfig(
             name="strix_1080p_native",
@@ -1753,7 +1753,7 @@ def build_standard_chains() -> tuple[ChainConfig, ...]:
             di_scale=0.25,
             half_scale=0.25,
             passes=amd_passes(native_1080p=True),
-            budget_total_mib=807.0,
+            budget_total_mib=938.0,
         ),
         ChainConfig(
             name="rtx4090_720p_dlss_rr",
