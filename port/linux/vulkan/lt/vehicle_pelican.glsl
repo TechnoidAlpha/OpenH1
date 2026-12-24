@@ -1080,7 +1080,14 @@ void pelican_pbr_eval(
         }
         if (a_seam > 0.001)
         {
-            albedo *= 1.0 - 0.68 * a_seam;
+            // Test only the painted-in shadow of underside grooves. Keep the actual groove and dirt.
+            float shadow = a_seam;
+            if (plate.x < 355.0 && plate.y >= 64.0 && plate.y <= 184.0)
+            {
+                float underside = has_local_pos ? smoothstep(0.20, 0.75, -an.z) : 1.0;
+                shadow *= 1.0 - 0.40 * underside * (1.0 - smoothstep(4.0, 7.5, fw_px));
+            }
+            albedo *= 1.0 - 0.68 * shadow;
             F *= 1.0 - 0.55 * a_seam;
             rough = mix(rough, 0.69, a_seam * 0.85);
             coatAmount *= 1.0 - a_seam;
