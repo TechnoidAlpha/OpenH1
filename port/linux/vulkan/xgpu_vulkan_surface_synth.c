@@ -79,7 +79,9 @@ _Static_assert(XGPU_ASSET_HUMAN_PROFILE_MAX_ID < SURFACE_HUMAN_PROFILES_MAX,
 _Static_assert(
 	(XGPU_ASSET_BAKE_MANIFEST_COUNT + XGPU_ASSET_HUMAN_PROFILE_MANIFEST_COUNT +
 		XGPU_ASSET_CHIEF_BAKE_COUNT + XGPU_ASSET_ELITE_BAKE_COUNT +
-		XGPU_ASSET_GRUNT_BAKE_COUNT + XGPU_ASSET_SPIRIT_BAKE_COUNT) *
+		XGPU_ASSET_GRUNT_BAKE_COUNT + XGPU_ASSET_SPIRIT_BAKE_COUNT +
+		XGPU_ASSET_FLOOD_BAKE_COUNT + XGPU_ASSET_HUNTER_BAKE_COUNT +
+		XGPU_ASSET_COV_WEAPONS_BAKE_COUNT + XGPU_ASSET_FP_AR_BAKE_COUNT) *
 		XGPU_ASSET_TRACK4_SLOTS_PER_BAKE + SURFACE_TERRAIN_LUT_COUNT + SURFACE_ARCH_LUT_COUNT <=
 		XGPU_ASSET_TRACK4_BINDLESS_BUDGET,
 	"Track 4 + terrain/rock + arch LUT bindless slots must fit within the 384-slot host bindless budget");
@@ -138,6 +140,10 @@ static struct
 	int flood_enabled;
 	int hunter_checked;
 	int hunter_enabled;
+	int cov_weapons_checked;
+	int cov_weapons_enabled;
+	int fp_ar_checked;
+	int fp_ar_enabled;
 	int weapons_checked;
 	int weapons_enabled;
 	int weapons_eager_checked;
@@ -154,6 +160,7 @@ static struct
 	VkShaderModule fragment_shader;
 	VkSampler sampler;
 	VkSampler mask_sampler;
+	VkSampler linear_sampler;
 	struct surface_cache_entry cache[SURFACE_SYNTH_CACHE_SIZE];
 
 	/* Compute baker & Toksvig mip-chain Vulkan state */
@@ -175,6 +182,8 @@ static struct
 	VkPipeline spirit_pipeline;
 	VkPipeline flood_pipeline;
 	VkPipeline hunter_pipeline;
+	VkPipeline cov_weapons_pipeline;
+	VkPipeline fp_ar_pipeline;
 	VkDescriptorSetLayout terrain_set_layout;
 	VkPipelineLayout terrain_pipe_layout;
 	VkPipeline terrain_pipeline;
@@ -245,6 +254,28 @@ static struct
 	int hunter_logged;
 	struct surface_human_entry hunter_cache[XGPU_ASSET_HUNTER_BAKE_COUNT];
 	uint8_t hunter_attached[PBR_MATERIALS_MAX];
+
+	/* Load-time Covenant Weapons R1 Track 4 tiled baker cache (4 atlases = 8 slots) */
+	uint32_t cov_weapons_scenery_gen;
+	uint32_t cov_weapons_baked_count;
+	uint32_t cov_weapons_retry_frames;
+	int cov_weapons_scan_done;
+	int cov_weapons_logged;
+	struct surface_human_entry cov_weapons_cache[XGPU_ASSET_COV_WEAPONS_BAKE_COUNT];
+	uint8_t cov_weapons_cell_valid[XGPU_ASSET_COV_WEAPONS_BAKE_COUNT][4];
+	uint8_t cov_weapons_attached[PBR_MATERIALS_MAX];
+	uint8_t cov_weapons_claimed[PBR_MATERIALS_MAX];
+
+	/* Load-time MA5B Assault Rifle R1 Track 4 paired baker cache (2 pairs = 4 slots) */
+	uint32_t fp_ar_scenery_gen;
+	uint32_t fp_ar_baked_count;
+	uint32_t fp_ar_retry_frames;
+	int fp_ar_scan_done;
+	int fp_ar_logged;
+	struct surface_human_entry fp_ar_cache[XGPU_ASSET_FP_AR_BAKE_COUNT];
+	uint8_t fp_ar_cell_valid[XGPU_ASSET_FP_AR_BAKE_COUNT][2];
+	uint8_t fp_ar_attached[PBR_MATERIALS_MAX];
+	uint8_t fp_ar_claimed[PBR_MATERIALS_MAX];
 
 	/* Load-time FP weapon & Cyborg hands pre-baker state (shares synth.cache[]) */
 	uint32_t weapon_scenery_gen;
@@ -414,6 +445,30 @@ static int surface_synth_hunter_enabled(void)
 		synth.hunter_enabled = (!env || env[0] == '\0' || strcmp(env, "0") != 0) ? 1 : 0;
 	}
 	return synth.hunter_enabled;
+}
+
+static int surface_synth_cov_weapons_enabled(void)
+{
+	if (!synth.cov_weapons_checked)
+	{
+		const char *env = getenv("HALO_SURFACE_BAKE_COV_WEAPONS");
+
+		synth.cov_weapons_checked = 1;
+		synth.cov_weapons_enabled = (!env || env[0] == '\0' || strcmp(env, "0") != 0) ? 1 : 0;
+	}
+	return synth.cov_weapons_enabled;
+}
+
+static int surface_synth_fp_ar_enabled(void)
+{
+	if (!synth.fp_ar_checked)
+	{
+		const char *env = getenv("HALO_SURFACE_BAKE_FP_AR");
+
+		synth.fp_ar_checked = 1;
+		synth.fp_ar_enabled = (!env || env[0] == '\0' || strcmp(env, "0") != 0) ? 1 : 0;
+	}
+	return synth.fp_ar_enabled;
 }
 
 static int surface_synth_weapons_enabled(void)
@@ -599,6 +654,8 @@ static int surface_synth_compute_ready(void)
 		synth.spirit_pipeline = VK_NULL_HANDLE;
 		synth.flood_pipeline = VK_NULL_HANDLE;
 		synth.hunter_pipeline = VK_NULL_HANDLE;
+		synth.cov_weapons_pipeline = VK_NULL_HANDLE;
+		synth.fp_ar_pipeline = VK_NULL_HANDLE;
 		synth.terrain_set_layout = VK_NULL_HANDLE;
 		synth.terrain_pipe_layout = VK_NULL_HANDLE;
 		synth.terrain_pipeline = VK_NULL_HANDLE;
@@ -658,6 +715,16 @@ static int surface_synth_compute_ready(void)
 		{
 			synth_retire_push(VK_NULL_HANDLE, synth.hunter_pipeline, NULL, 0u, serial);
 			synth.hunter_pipeline = VK_NULL_HANDLE;
+		}
+		if (synth.cov_weapons_pipeline != VK_NULL_HANDLE)
+		{
+			synth_retire_push(VK_NULL_HANDLE, synth.cov_weapons_pipeline, NULL, 0u, serial);
+			synth.cov_weapons_pipeline = VK_NULL_HANDLE;
+		}
+		if (synth.fp_ar_pipeline != VK_NULL_HANDLE)
+		{
+			synth_retire_push(VK_NULL_HANDLE, synth.fp_ar_pipeline, NULL, 0u, serial);
+			synth.fp_ar_pipeline = VK_NULL_HANDLE;
 		}
 		if (synth.terrain_pipeline != VK_NULL_HANDLE)
 		{
@@ -825,6 +892,10 @@ static int surface_synth_compute_ready(void)
 		synth.flood_pipeline = synth_make_compute_pipeline("lt2_surface_bake_flood.comp", synth.human_pipe_layout);
 	if (synth.hunter_pipeline == VK_NULL_HANDLE)
 		synth.hunter_pipeline = synth_make_compute_pipeline("lt2_surface_bake_hunter.comp", synth.human_pipe_layout);
+	if (synth.cov_weapons_pipeline == VK_NULL_HANDLE)
+		synth.cov_weapons_pipeline = synth_make_compute_pipeline("lt2_surface_bake_cov_weapons.comp", synth.human_pipe_layout);
+	if (synth.fp_ar_pipeline == VK_NULL_HANDLE)
+		synth.fp_ar_pipeline = synth_make_compute_pipeline("lt2_surface_bake_fp_ar.comp", synth.human_pipe_layout);
 	if (synth.terrain_pipeline == VK_NULL_HANDLE)
 		synth.terrain_pipeline = synth_make_compute_pipeline("lt2_surface_bake_terrain.comp", synth.terrain_pipe_layout);
 	if (synth.arch_pipeline == VK_NULL_HANDLE)
@@ -840,6 +911,8 @@ static int surface_synth_compute_ready(void)
 		synth.spirit_pipeline != VK_NULL_HANDLE ||
 		synth.flood_pipeline != VK_NULL_HANDLE ||
 		synth.hunter_pipeline != VK_NULL_HANDLE ||
+		synth.cov_weapons_pipeline != VK_NULL_HANDLE ||
+		synth.fp_ar_pipeline != VK_NULL_HANDLE ||
 		synth.terrain_pipeline != VK_NULL_HANDLE ||
 		synth.arch_pipeline != VK_NULL_HANDLE);
 	if (!synth.compute_ready)
@@ -2707,6 +2780,661 @@ static void surface_synth_bake_hunters_frame(void)
 	}
 }
 
+/* Covenant Weapons R1 (FAST family 31) Track 4 tiled atlas plan (4 pairs = 8 bindless slots):
+ *   pair 0 "rifle"   : 2048x2048, 11 mips (stops at 2x2), 4x 1024^2 quadrants, profiles {0,1,2,3}
+ *   pair 1 "pistol"  : 2048x2048, 11 mips (stops at 2x2), 4x 1024^2 quadrants, profiles {5,6,7,12(clear)}
+ *   pair 2 "needler" : 2048x1024, 11 mips (stops at 2x1), 2x 1024^2 halves,    profiles {9,10}
+ *   pair 3 "world"   :  512x512,   9 mips (stops at 2x2), 4x  256^2 quadrants, profiles {4,8,11(no-multi),13(clear)} */
+struct surface_cov_weapons_pair_desc
+{
+	uint32_t width;
+	uint32_t height;
+	uint32_t mips;
+	uint32_t sub_w;
+	uint32_t sub_h;
+	uint32_t expected_src;
+	uint32_t cell_count;
+	uint32_t cell_profiles[4];
+	uint8_t cell_clear_only[4];
+	uint8_t cell_require_multi[4];
+};
+
+static const struct surface_cov_weapons_pair_desc surface_cov_weapons_pairs[XGPU_ASSET_COV_WEAPONS_BAKE_COUNT] = {
+	{ 2048u, 2048u, 11u, 1024u, 1024u, 512u, 4u,
+		{ XGPU_SCENERY_COV_WEAPONS_PR_GUN, XGPU_SCENERY_COV_WEAPONS_PR_DULL,
+		  XGPU_SCENERY_COV_WEAPONS_PR_LUMINOUS, XGPU_SCENERY_COV_WEAPONS_PR_AMBER },
+		{ 0u, 0u, 0u, 0u }, { 1u, 1u, 1u, 1u } },
+	{ 2048u, 2048u, 11u, 1024u, 1024u, 512u, 4u,
+		{ XGPU_SCENERY_COV_WEAPONS_PP_SHINEY, XGPU_SCENERY_COV_WEAPONS_PP_DULL,
+		  XGPU_SCENERY_COV_WEAPONS_PP_LUMINOUS, XGPU_SCENERY_COV_WEAPONS_CLEAR_PISTOL },
+		{ 0u, 0u, 0u, 1u }, { 1u, 1u, 1u, 0u } },
+	{ 2048u, 1024u, 11u, 1024u, 1024u, 512u, 2u,
+		{ XGPU_SCENERY_COV_WEAPONS_ND_GUN, XGPU_SCENERY_COV_WEAPONS_ND_DULL,
+		  UINT32_MAX, UINT32_MAX },
+		{ 0u, 0u, 1u, 1u }, { 1u, 1u, 0u, 0u } },
+	{  512u,  512u,  9u,  256u,  256u, 128u, 4u,
+		{ XGPU_SCENERY_COV_WEAPONS_PR_LOD, XGPU_SCENERY_COV_WEAPONS_PP_LOD,
+		  XGPU_SCENERY_COV_WEAPONS_ND_LOD, XGPU_SCENERY_COV_WEAPONS_CLEAR_WORLD },
+		{ 0u, 0u, 0u, 1u }, { 1u, 1u, 0u, 0u } },
+};
+
+static int surface_cov_weapons_profile_to_cell(uint32_t prof, uint32_t *out_cell)
+{
+	uint32_t p, c;
+
+	if (prof > XGPU_SCENERY_COV_WEAPONS_ND_LOD)
+		return -1;
+	for (p = 0u; p < XGPU_ASSET_COV_WEAPONS_BAKE_COUNT; p++)
+	{
+		for (c = 0u; c < surface_cov_weapons_pairs[p].cell_count; c++)
+		{
+			if (!surface_cov_weapons_pairs[p].cell_clear_only[c] &&
+				surface_cov_weapons_pairs[p].cell_profiles[c] == prof)
+			{
+				if (out_cell)
+					*out_cell = c;
+				return (int)p;
+			}
+		}
+	}
+	return -1;
+}
+
+static int surface_synth_bake_cov_weapons_pair(uint32_t pair_idx,
+	struct xgpu_vulkan_image *cell_base[4], struct xgpu_vulkan_image *cell_multi[4],
+	const uint8_t cell_valid[4], struct surface_human_entry *out_entry)
+{
+	const struct surface_cov_weapons_pair_desc *pd;
+	struct xgpu_vulkan_image_description idesc;
+	struct xgpu_vulkan_image *normal_img = NULL, *orm_img = NULL;
+	struct xgpu_vulkan_image *dummy_img = NULL;
+	VkImageView nview = VK_NULL_HANDLE, oview = VK_NULL_HANDLE;
+	VkImageView views[2];
+	VkDescriptorPoolSize psizes[2];
+	VkDescriptorPoolCreateInfo pinfo;
+	VkDescriptorPool pool = VK_NULL_HANDLE;
+	VkDescriptorSetLayout layouts[4];
+	VkDescriptorSet sets[4];
+	VkDescriptorSetAllocateInfo ainfo;
+	struct xgpu_vulkan_image *reads[8];
+	uint32_t read_count = 0u, c, i;
+	struct xgpu_vulkan_image *writtens[2];
+	VkCommandBuffer cmd;
+	uint16_t norm_slot, orm_slot;
+
+	if (pair_idx >= XGPU_ASSET_COV_WEAPONS_BAKE_COUNT || !out_entry || !surface_synth_ready() ||
+		!surface_synth_compute_ready() || synth.cov_weapons_pipeline == VK_NULL_HANDLE)
+		return 0;
+	pd = &surface_cov_weapons_pairs[pair_idx];
+	for (c = 0u; c < pd->cell_count; c++)
+	{
+		if (cell_valid[c] && cell_base[c])
+		{
+			dummy_img = cell_base[c];
+			break;
+		}
+	}
+	if (!dummy_img)
+		return 0;
+
+	memset(&idesc, 0, sizeof(idesc));
+	idesc.type = XGPU_VULKAN_IMAGE_2D;
+	idesc.format = XGPU_VULKAN_FORMAT_RGBA16F;
+	idesc.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_COMPUTE;
+	idesc.width = pd->width;
+	idesc.height = pd->height;
+	idesc.depth_or_layers = 1u;
+	idesc.levels = pd->mips;
+	normal_img = xgpu_vulkan_image_create(&idesc);
+	idesc.format = XGPU_VULKAN_FORMAT_RGBA8;
+	orm_img = normal_img ? xgpu_vulkan_image_create(&idesc) : NULL;
+	if (!normal_img || !orm_img ||
+		!xgpu_vulkan_image_storage(normal_img) || !xgpu_vulkan_image_storage(orm_img))
+		goto fail;
+
+	nview = synth_make_mip_view(normal_img, 0u);
+	oview = synth_make_mip_view(orm_img, 0u);
+	if (nview == VK_NULL_HANDLE || oview == VK_NULL_HANDLE)
+		goto fail;
+
+	memset(psizes, 0, sizeof(psizes));
+	psizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+	psizes[0].descriptorCount = 2u * pd->cell_count;
+	psizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	psizes[1].descriptorCount = 2u * pd->cell_count;
+	memset(&pinfo, 0, sizeof(pinfo));
+	pinfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+	pinfo.maxSets = pd->cell_count;
+	pinfo.poolSizeCount = 2u;
+	pinfo.pPoolSizes = psizes;
+	if (synth.vkCreateDescriptorPool(synth.vk_device, &pinfo, NULL, &pool) != VK_SUCCESS)
+		goto fail;
+
+	for (c = 0u; c < pd->cell_count; c++)
+		layouts[c] = synth.human_set_layout;
+	memset(&ainfo, 0, sizeof(ainfo));
+	ainfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+	ainfo.descriptorPool = pool;
+	ainfo.descriptorSetCount = pd->cell_count;
+	ainfo.pSetLayouts = layouts;
+	if (synth.vkAllocateDescriptorSets(synth.vk_device, &ainfo, sets) != VK_SUCCESS)
+		goto fail;
+
+	for (c = 0u; c < pd->cell_count; c++)
+	{
+		struct xgpu_vulkan_image *sb = (cell_valid[c] && cell_base[c]) ? cell_base[c] : dummy_img;
+		struct xgpu_vulkan_image *sm = (cell_valid[c] && cell_multi[c]) ? cell_multi[c] : sb;
+		VkDescriptorImageInfo di[4];
+		VkWriteDescriptorSet writes[4];
+		uint32_t k;
+
+		memset(di, 0, sizeof(di));
+		di[0].imageView = nview;
+		di[0].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+		di[1].imageView = oview;
+		di[1].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+		di[2].sampler = synth.mask_sampler;
+		di[2].imageView = xgpu_vulkan_image_view(sb);
+		di[2].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+		di[3].sampler = synth.mask_sampler;
+		di[3].imageView = xgpu_vulkan_image_view(sm);
+		di[3].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+		if (di[2].imageView == VK_NULL_HANDLE || di[3].imageView == VK_NULL_HANDLE)
+			goto fail;
+		memset(writes, 0, sizeof(writes));
+		for (k = 0u; k < 4u; k++)
+		{
+			writes[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+			writes[k].dstSet = sets[c];
+			writes[k].dstBinding = k;
+			writes[k].descriptorCount = 1u;
+			writes[k].descriptorType = (k < 2u) ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE :
+				VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+			writes[k].pImageInfo = &di[k];
+		}
+		synth.vkUpdateDescriptorSets(synth.vk_device, 4u, writes, 0u, NULL);
+
+		if (cell_valid[c] && cell_base[c])
+		{
+			int seen = 0;
+
+			for (i = 0u; i < read_count; i++)
+				if (reads[i] == cell_base[c]) seen = 1;
+			if (!seen && read_count < 8u)
+				reads[read_count++] = cell_base[c];
+		}
+		if (cell_valid[c] && cell_multi[c])
+		{
+			int seen = 0;
+
+			for (i = 0u; i < read_count; i++)
+				if (reads[i] == cell_multi[c]) seen = 1;
+			if (!seen && read_count < 8u)
+				reads[read_count++] = cell_multi[c];
+		}
+	}
+
+	writtens[0] = normal_img;
+	writtens[1] = orm_img;
+	xgpu_vulkan_outside_kernel("lt2_surface_bake_cov_weapons.comp");
+	cmd = xgpu_vulkan_outside_begin(reads, read_count, writtens, 2u);
+	xgpu_vulkan_outside_kernel(NULL);
+	synth.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, synth.cov_weapons_pipeline);
+
+	for (c = 0u; c < pd->cell_count; c++)
+	{
+		uint32_t params[4];
+
+		params[0] = pd->sub_w;
+		params[1] = pd->sub_h;
+		params[2] = pd->cell_profiles[c];
+		params[3] = (!pd->cell_clear_only[c] && cell_valid[c]) ? 1u : 0u;
+		synth.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+			synth.human_pipe_layout, 0u, 1u, &sets[c], 0u, NULL);
+		synth.vkCmdPushConstants(cmd, synth.human_pipe_layout,
+			VK_SHADER_STAGE_COMPUTE_BIT, 0u, (uint32_t)sizeof(params), params);
+		synth.vkCmdDispatch(cmd, (params[0] + 7u) / 8u, (params[1] + 7u) / 8u, 1u);
+	}
+	xgpu_vulkan_outside_end(cmd);
+
+	views[0] = nview;
+	views[1] = oview;
+	synth_retire_push(pool, VK_NULL_HANDLE, views, 2u, xgpu_vulkan_serial());
+	pool = VK_NULL_HANDLE;
+	nview = VK_NULL_HANDLE;
+	oview = VK_NULL_HANDLE;
+
+	surface_synth_generate_mips(normal_img, orm_img);
+	surface_synth_repack_pair(&normal_img, &orm_img, "cov_weapons_pbr_pack_rgba8");
+
+	norm_slot = xgpu_vulkan_rt_register_host_image(normal_img, XGPU_VULKAN_RT_HOST_TEX_NORMAL);
+	orm_slot = norm_slot ? xgpu_vulkan_rt_register_host_image(orm_img, XGPU_VULKAN_RT_HOST_TEX_MASK) : 0u;
+	if (!norm_slot || !orm_slot)
+	{
+		if (norm_slot)
+			xgpu_vulkan_rt_unregister_host_image(normal_img);
+		if (orm_slot)
+			xgpu_vulkan_rt_unregister_host_image(orm_img);
+		xgpu_vulkan_image_destroy(normal_img);
+		xgpu_vulkan_image_destroy(orm_img);
+		return 0;
+	}
+
+	out_entry->normal_map = normal_img;
+	out_entry->orm_map = orm_img;
+	out_entry->norm_slot = norm_slot;
+	out_entry->orm_slot = orm_slot;
+	return 1;
+
+fail:
+	if (pool != VK_NULL_HANDLE)
+		synth.vkDestroyDescriptorPool(synth.vk_device, pool, NULL);
+	if (nview != VK_NULL_HANDLE)
+		synth.vkDestroyImageView(synth.vk_device, nview, NULL);
+	if (oview != VK_NULL_HANDLE)
+		synth.vkDestroyImageView(synth.vk_device, oview, NULL);
+	if (normal_img)
+		xgpu_vulkan_image_destroy(normal_img);
+	if (orm_img)
+		xgpu_vulkan_image_destroy(orm_img);
+	return 0;
+}
+
+static void surface_synth_bake_cov_weapons_frame(void)
+{
+	uint32_t gen, mat_id, pair_idx;
+	int pending = 0;
+	int pair_present[XGPU_ASSET_COV_WEAPONS_BAKE_COUNT][4];
+	uint32_t pair_mat[XGPU_ASSET_COV_WEAPONS_BAKE_COUNT][4];
+
+	if (!surface_synth_enabled() || !surface_synth_cov_weapons_enabled())
+		return;
+	if (!xgpu_vulkan_rt_ready() || xgpu_vulkan_lt_mode() == XGPU_VULKAN_LT_OFF)
+		return;
+	gen = xgpu_vulkan_lt2_materials_scenery_gen();
+	if (gen == 0u)
+		return;
+	if (gen != synth.cov_weapons_scenery_gen)
+	{
+		synth.cov_weapons_scenery_gen = gen;
+		synth.cov_weapons_scan_done = 0;
+		synth.cov_weapons_retry_frames = 0u;
+		memset(synth.cov_weapons_attached, 0, sizeof(synth.cov_weapons_attached));
+		memset(synth.cov_weapons_claimed, 0, sizeof(synth.cov_weapons_claimed));
+	}
+	if (synth.cov_weapons_scan_done)
+		return;
+	if (!surface_synth_ready() || !surface_synth_compute_ready() || synth.cov_weapons_pipeline == VK_NULL_HANDLE)
+		return;
+
+	memset(pair_present, 0, sizeof(pair_present));
+	memset(pair_mat, 0, sizeof(pair_mat));
+	for (mat_id = 0u; mat_id < PBR_MATERIALS_MAX; mat_id++)
+	{
+		uint32_t prof = 0u, cell = 0u;
+		int p;
+
+		if (xgpu_vulkan_lt2_material_scenery(mat_id, &prof) != XGPU_SCENERY_FAMILY_COV_WEAPONS)
+			continue;
+		p = surface_cov_weapons_profile_to_cell(prof, &cell);
+		if (p < 0 || p >= (int)XGPU_ASSET_COV_WEAPONS_BAKE_COUNT || cell >= 4u)
+			continue;
+		if (!pair_present[p][cell])
+		{
+			pair_present[p][cell] = 1;
+			pair_mat[p][cell] = mat_id;
+		}
+	}
+
+	for (pair_idx = 0u; pair_idx < XGPU_ASSET_COV_WEAPONS_BAKE_COUNT; pair_idx++)
+	{
+		const struct surface_cov_weapons_pair_desc *pd = &surface_cov_weapons_pairs[pair_idx];
+		struct surface_human_entry *cw = &synth.cov_weapons_cache[pair_idx];
+		struct xgpu_vulkan_image *base[4] = { NULL, NULL, NULL, NULL };
+		struct xgpu_vulkan_image *multi[4] = { NULL, NULL, NULL, NULL };
+		uint8_t valid[4] = { 0u, 0u, 0u, 0u };
+		uint32_t c;
+		int any_present = 0, waiting = 0, any_ready = 0;
+
+		for (c = 0u; c < pd->cell_count; c++)
+			if (!pd->cell_clear_only[c] && pair_present[pair_idx][c])
+				any_present = 1;
+		if (!any_present)
+			continue;
+		if (cw->normal_map && cw->orm_map && cw->norm_slot && cw->orm_slot)
+			continue;
+
+		for (c = 0u; c < pd->cell_count; c++)
+		{
+			const struct xgpu_vulkan_image_description *bdesc, *mdesc;
+			struct xgpu_vulkan_image *src_b, *src_m;
+
+			if (pd->cell_clear_only[c] || !pair_present[pair_idx][c])
+				continue;
+			xgpu_vulkan_rt_textures_find_material(pair_mat[pair_idx][c]);
+			src_b = xgpu_vulkan_rt_material_map(pair_mat[pair_idx][c], 0u);
+			src_m = pd->cell_require_multi[c] ? xgpu_vulkan_rt_material_map(pair_mat[pair_idx][c], 2u) : NULL;
+			if (!src_b || (pd->cell_require_multi[c] && !src_m))
+			{
+				waiting = 1;
+				continue;
+			}
+			bdesc = xgpu_vulkan_image_description(src_b);
+			if (!bdesc || bdesc->type != XGPU_VULKAN_IMAGE_2D ||
+				bdesc->width != pd->expected_src || bdesc->height != pd->expected_src)
+				continue;
+			if (pd->cell_require_multi[c])
+			{
+				mdesc = xgpu_vulkan_image_description(src_m);
+				if (!mdesc || mdesc->type != XGPU_VULKAN_IMAGE_2D ||
+					mdesc->width != pd->expected_src || mdesc->height != pd->expected_src)
+					continue;
+			}
+			base[c] = src_b;
+			multi[c] = src_m;
+			valid[c] = 1u;
+			any_ready = 1;
+		}
+		if (waiting && synth.cov_weapons_retry_frames + 1u < SURFACE_HUMAN_RETRY_LIMIT)
+		{
+			pending = 1;
+			continue;
+		}
+		if (any_ready && surface_synth_bake_cov_weapons_pair(pair_idx, base, multi, valid, cw))
+		{
+			memcpy(synth.cov_weapons_cell_valid[pair_idx], valid, sizeof(valid));
+			synth.cov_weapons_baked_count++;
+		}
+	}
+
+	/* Atomically publish views, slots, and family 31 together only for verified baked cells. */
+	for (mat_id = 0u; mat_id < PBR_MATERIALS_MAX; mat_id++)
+	{
+		uint32_t prof = 0u, cell = 0u;
+		int p;
+		struct surface_human_entry *cw;
+
+		if (synth.cov_weapons_attached[mat_id])
+			continue;
+		if (xgpu_vulkan_lt2_material_scenery(mat_id, &prof) != XGPU_SCENERY_FAMILY_COV_WEAPONS)
+			continue;
+		p = surface_cov_weapons_profile_to_cell(prof, &cell);
+		if (p < 0 || p >= (int)XGPU_ASSET_COV_WEAPONS_BAKE_COUNT || cell >= 4u)
+		{
+			synth.cov_weapons_attached[mat_id] = 1u;
+			continue;
+		}
+		cw = &synth.cov_weapons_cache[p];
+		if (cw->normal_map && cw->orm_map && cw->norm_slot && cw->orm_slot &&
+			synth.cov_weapons_cell_valid[p][cell])
+		{
+			xgpu_vulkan_lt2_materials_attach_synth_family(mat_id, cw->norm_slot, cw->orm_slot,
+				(uint8_t)XGPU_SCENERY_FAMILY_COV_WEAPONS);
+			synth.cov_weapons_claimed[mat_id] = 1u;
+			synth.cov_weapons_attached[mat_id] = 1u;
+		}
+	}
+
+	if (!pending || ++synth.cov_weapons_retry_frames >= SURFACE_HUMAN_RETRY_LIMIT)
+	{
+		synth.cov_weapons_scan_done = 1;
+		if (synth.cov_weapons_baked_count > 0u && !synth.cov_weapons_logged)
+		{
+			host_logf(HOST_LOG_INFO, "surface_synth: baked %u Covenant Weapons R1 tiled PBR atlases with Toksvig mips",
+				synth.cov_weapons_baked_count);
+			synth.cov_weapons_logged = 1;
+		}
+	}
+}
+
+/* MA5B Assault Rifle R1 (FAST family 32) Track 4 paired atlas plan (2 pairs = 4 bindless slots):
+ *   pair 0 "body"  : 4096x2048, 12 mips (stops at 2x1), left = gun (512^2), right = grip (512^2)
+ *   pair 1 "panel" : 2048x1024, 11 mips (stops at 2x1), left = display (256^2), right = ar lod (128x64) */
+static const struct surface_elite_pair_desc surface_fp_ar_pairs[XGPU_ASSET_FP_AR_BAKE_COUNT] = {
+	{ 4096u, 2048u, 12u, 2048u, 2048u, XGPU_SCENERY_FP_AR_GUN,     XGPU_SCENERY_FP_AR_GRIP },
+	{ 2048u, 1024u, 11u, 1024u, 1024u, XGPU_SCENERY_FP_AR_DISPLAY, XGPU_SCENERY_FP_AR_LOD  },
+};
+
+static int surface_fp_ar_profile_to_pair(uint32_t prof, int *out_side, uint32_t *out_src_w, uint32_t *out_src_h)
+{
+	switch (prof)
+	{
+	case XGPU_SCENERY_FP_AR_GUN:
+		if (out_side) *out_side = 0;
+		if (out_src_w) *out_src_w = 512u;
+		if (out_src_h) *out_src_h = 512u;
+		return 0;
+	case XGPU_SCENERY_FP_AR_GRIP:
+		if (out_side) *out_side = 1;
+		if (out_src_w) *out_src_w = 512u;
+		if (out_src_h) *out_src_h = 512u;
+		return 0;
+	case XGPU_SCENERY_FP_AR_DISPLAY:
+		if (out_side) *out_side = 0;
+		if (out_src_w) *out_src_w = 256u;
+		if (out_src_h) *out_src_h = 256u;
+		return 1;
+	case XGPU_SCENERY_FP_AR_LOD:
+		if (out_side) *out_side = 1;
+		if (out_src_w) *out_src_w = 128u;
+		if (out_src_h) *out_src_h = 64u;
+		return 1;
+	default:
+		return -1;
+	}
+}
+
+static void surface_synth_bake_fp_ar_frame(void)
+{
+	uint32_t gen, mat_id, pair_idx;
+	int pending = 0;
+	int pair_present[XGPU_ASSET_FP_AR_BAKE_COUNT][2];
+	uint32_t pair_mat[XGPU_ASSET_FP_AR_BAKE_COUNT][2];
+
+	if (!surface_synth_enabled() || !surface_synth_fp_ar_enabled())
+		return;
+	if (!xgpu_vulkan_rt_ready() || xgpu_vulkan_lt_mode() == XGPU_VULKAN_LT_OFF)
+		return;
+	gen = xgpu_vulkan_lt2_materials_scenery_gen();
+	if (gen == 0u)
+		return;
+	if (gen != synth.fp_ar_scenery_gen)
+	{
+		synth.fp_ar_scenery_gen = gen;
+		synth.fp_ar_scan_done = 0;
+		synth.fp_ar_retry_frames = 0u;
+		memset(synth.fp_ar_attached, 0, sizeof(synth.fp_ar_attached));
+		memset(synth.fp_ar_claimed, 0, sizeof(synth.fp_ar_claimed));
+	}
+	if (synth.fp_ar_scan_done)
+		return;
+	if (!surface_synth_ready() || !surface_synth_compute_ready() || synth.fp_ar_pipeline == VK_NULL_HANDLE)
+		return;
+
+	memset(pair_present, 0, sizeof(pair_present));
+	memset(pair_mat, 0, sizeof(pair_mat));
+	for (mat_id = 0u; mat_id < PBR_MATERIALS_MAX; mat_id++)
+	{
+		uint32_t prof = 0u;
+		int side = 0, p;
+
+		if (xgpu_vulkan_lt2_material_scenery(mat_id, &prof) != XGPU_SCENERY_FAMILY_FP_AR)
+			continue;
+		p = surface_fp_ar_profile_to_pair(prof, &side, NULL, NULL);
+		if (p < 0 || p >= (int)XGPU_ASSET_FP_AR_BAKE_COUNT)
+			continue;
+		if (!pair_present[p][side])
+		{
+			pair_present[p][side] = 1;
+			pair_mat[p][side] = mat_id;
+		}
+	}
+
+	for (pair_idx = 0u; pair_idx < XGPU_ASSET_FP_AR_BAKE_COUNT; pair_idx++)
+	{
+		const struct surface_elite_pair_desc *pd = &surface_fp_ar_pairs[pair_idx];
+		struct surface_human_entry *ae = &synth.fp_ar_cache[pair_idx];
+		struct xgpu_vulkan_image *base[2] = { NULL, NULL };
+		struct xgpu_vulkan_image *multi[2] = { NULL, NULL };
+		uint8_t valid[2] = { 0u, 0u };
+		int side, waiting = 0, any_ready = 0;
+
+		if (!pair_present[pair_idx][0] && !pair_present[pair_idx][1])
+			continue;
+		if (ae->normal_map && ae->orm_map && ae->norm_slot && ae->orm_slot)
+			continue;
+
+		for (side = 0; side < 2; side++)
+		{
+			uint32_t prof = (side == 0) ? pd->prof_left : pd->prof_right;
+			uint32_t req_w = 0u, req_h = 0u;
+			const struct xgpu_vulkan_image_description *bdesc, *mdesc;
+			struct xgpu_vulkan_image *src_b, *src_m;
+
+			if (!pair_present[pair_idx][side])
+				continue;
+			(void)surface_fp_ar_profile_to_pair(prof, NULL, &req_w, &req_h);
+			xgpu_vulkan_rt_textures_find_material(pair_mat[pair_idx][side]);
+			src_b = xgpu_vulkan_rt_material_map(pair_mat[pair_idx][side], 0u);
+			src_m = xgpu_vulkan_rt_material_map(pair_mat[pair_idx][side], 2u);
+			if (!src_b || !src_m)
+			{
+				waiting = 1;
+				continue;
+			}
+			bdesc = xgpu_vulkan_image_description(src_b);
+			mdesc = xgpu_vulkan_image_description(src_m);
+			if (!bdesc || !mdesc || bdesc->type != XGPU_VULKAN_IMAGE_2D || mdesc->type != XGPU_VULKAN_IMAGE_2D ||
+				bdesc->width != req_w || bdesc->height != req_h ||
+				mdesc->width != req_w || mdesc->height != req_h)
+				continue;
+			base[side] = src_b;
+			multi[side] = src_m;
+			valid[side] = 1u;
+			any_ready = 1;
+		}
+		if (waiting && synth.fp_ar_retry_frames + 1u < SURFACE_HUMAN_RETRY_LIMIT)
+		{
+			pending = 1;
+			continue;
+		}
+		if (any_ready && surface_synth_bake_paired_compute(synth.fp_ar_pipeline,
+			"lt2_surface_bake_fp_ar.comp", "fp_ar_pbr_pack_rgba8",
+			pd, base[0], multi[0], base[1], multi[1], ae))
+		{
+			synth.fp_ar_cell_valid[pair_idx][0] = valid[0];
+			synth.fp_ar_cell_valid[pair_idx][1] = valid[1];
+			synth.fp_ar_baked_count++;
+		}
+	}
+
+	/* Atomically publish views, slots, and family 32 together only for verified baked cells. */
+	for (mat_id = 0u; mat_id < PBR_MATERIALS_MAX; mat_id++)
+	{
+		uint32_t prof = 0u;
+		int side = 0, p;
+		struct surface_human_entry *ae;
+
+		if (synth.fp_ar_attached[mat_id])
+			continue;
+		if (xgpu_vulkan_lt2_material_scenery(mat_id, &prof) != XGPU_SCENERY_FAMILY_FP_AR)
+			continue;
+		p = surface_fp_ar_profile_to_pair(prof, &side, NULL, NULL);
+		if (p < 0 || p >= (int)XGPU_ASSET_FP_AR_BAKE_COUNT)
+		{
+			synth.fp_ar_attached[mat_id] = 1u;
+			continue;
+		}
+		ae = &synth.fp_ar_cache[p];
+		if (ae->normal_map && ae->orm_map && ae->norm_slot && ae->orm_slot &&
+			synth.fp_ar_cell_valid[p][side])
+		{
+			xgpu_vulkan_lt2_materials_attach_synth_family(mat_id, ae->norm_slot, ae->orm_slot,
+				(uint8_t)XGPU_SCENERY_FAMILY_FP_AR);
+			synth.fp_ar_claimed[mat_id] = 1u;
+			synth.fp_ar_attached[mat_id] = 1u;
+		}
+	}
+
+	if (!pending || ++synth.fp_ar_retry_frames >= SURFACE_HUMAN_RETRY_LIMIT)
+	{
+		synth.fp_ar_scan_done = 1;
+		if (synth.fp_ar_baked_count > 0u && !synth.fp_ar_logged)
+		{
+			host_logf(HOST_LOG_INFO, "surface_synth: baked %u MA5B Assault Rifle R1 paired PBR atlases with Toksvig mips",
+				synth.fp_ar_baked_count);
+			synth.fp_ar_logged = 1;
+		}
+	}
+}
+
+int xgpu_vulkan_surface_synth_resolve_wave4_weapon(uint32_t mat_id,
+	struct xgpu_surface_synth_result *out,
+	uint32_t *out_draw_code)
+{
+	uint32_t fam, prof = 0u;
+
+	if (out_draw_code)
+		*out_draw_code = 0u;
+	if (!out || mat_id >= PBR_MATERIALS_MAX || !surface_synth_enabled())
+		return 0;
+	fam = xgpu_vulkan_lt2_material_scenery(mat_id, &prof);
+	if (fam == XGPU_SCENERY_FAMILY_COV_WEAPONS)
+	{
+		uint32_t cell = 0u;
+		int p;
+		struct surface_human_entry *cw;
+
+		if (!surface_synth_cov_weapons_enabled())
+			return 0;
+		p = surface_cov_weapons_profile_to_cell(prof, &cell);
+		if (p < 0 || p >= (int)XGPU_ASSET_COV_WEAPONS_BAKE_COUNT || cell >= 4u)
+			return 0;
+		if (!synth.cov_weapons_claimed[mat_id])
+			return synth.cov_weapons_scan_done ? 0 : -1;
+		cw = &synth.cov_weapons_cache[p];
+		if (!cw->normal_map || !cw->orm_map || !cw->norm_slot || !cw->orm_slot ||
+			!synth.cov_weapons_cell_valid[p][cell] || !synth.linear_sampler)
+			return 0;
+		out->normal_map = cw->normal_map;
+		out->orm_map = cw->orm_map;
+		out->sampler = synth.linear_sampler;
+		out->norm_slot = cw->norm_slot;
+		out->orm_slot = cw->orm_slot;
+		out->baked_now = 0;
+		if (out_draw_code)
+			*out_draw_code = 1u + prof;
+		return 1;
+	}
+	if (fam == XGPU_SCENERY_FAMILY_FP_AR)
+	{
+		int side = 0, p;
+		struct surface_human_entry *ae;
+
+		if (!surface_synth_fp_ar_enabled())
+			return 0;
+		p = surface_fp_ar_profile_to_pair(prof, &side, NULL, NULL);
+		if (p < 0 || p >= (int)XGPU_ASSET_FP_AR_BAKE_COUNT)
+			return 0;
+		if (!synth.fp_ar_claimed[mat_id])
+			return synth.fp_ar_scan_done ? 0 : -1;
+		ae = &synth.fp_ar_cache[p];
+		if (!ae->normal_map || !ae->orm_map || !ae->norm_slot || !ae->orm_slot ||
+			!synth.fp_ar_cell_valid[p][side] || !synth.linear_sampler)
+			return 0;
+		out->normal_map = ae->normal_map;
+		out->orm_map = ae->orm_map;
+		out->sampler = synth.linear_sampler;
+		out->norm_slot = ae->norm_slot;
+		out->orm_slot = ae->orm_slot;
+		out->baked_now = 0;
+		if (out_draw_code)
+			*out_draw_code = 13u + prof;
+		return 1;
+	}
+	return 0;
+}
+
 static void surface_synth_query_terrain_env(int *out_has_sun, float out_sun_dir[3],
 	int *out_has_water_z, float *out_water_z)
 {
@@ -4278,6 +5006,58 @@ void xgpu_vulkan_surface_synth_reset(void)
 	synth.hunter_retry_frames = 0u;
 	synth.hunter_scan_done = 0;
 	synth.hunter_logged = 0;
+	for (p = 0u; p < XGPU_ASSET_COV_WEAPONS_BAKE_COUNT; p++)
+	{
+		if (synth.cov_weapons_cache[p].normal_map)
+		{
+			xgpu_vulkan_rt_unregister_host_image(synth.cov_weapons_cache[p].normal_map);
+			xgpu_vulkan_image_destroy(synth.cov_weapons_cache[p].normal_map);
+			synth.cov_weapons_cache[p].normal_map = NULL;
+		}
+		if (synth.cov_weapons_cache[p].orm_map)
+		{
+			xgpu_vulkan_rt_unregister_host_image(synth.cov_weapons_cache[p].orm_map);
+			xgpu_vulkan_image_destroy(synth.cov_weapons_cache[p].orm_map);
+			synth.cov_weapons_cache[p].orm_map = NULL;
+		}
+		synth.cov_weapons_cache[p].norm_slot = 0u;
+		synth.cov_weapons_cache[p].orm_slot = 0u;
+	}
+	memset(synth.cov_weapons_cell_valid, 0, sizeof(synth.cov_weapons_cell_valid));
+	memset(synth.cov_weapons_attached, 0, sizeof(synth.cov_weapons_attached));
+	memset(synth.cov_weapons_claimed, 0, sizeof(synth.cov_weapons_claimed));
+	synth.cov_weapons_scenery_gen = 0u;
+	synth.cov_weapons_baked_count = 0u;
+	synth.cov_weapons_retry_frames = 0u;
+	synth.cov_weapons_scan_done = 0;
+	synth.cov_weapons_logged = 0;
+	xgpu_vulkan_lt2_materials_clear_synth_family((uint8_t)XGPU_SCENERY_FAMILY_COV_WEAPONS);
+	for (p = 0u; p < XGPU_ASSET_FP_AR_BAKE_COUNT; p++)
+	{
+		if (synth.fp_ar_cache[p].normal_map)
+		{
+			xgpu_vulkan_rt_unregister_host_image(synth.fp_ar_cache[p].normal_map);
+			xgpu_vulkan_image_destroy(synth.fp_ar_cache[p].normal_map);
+			synth.fp_ar_cache[p].normal_map = NULL;
+		}
+		if (synth.fp_ar_cache[p].orm_map)
+		{
+			xgpu_vulkan_rt_unregister_host_image(synth.fp_ar_cache[p].orm_map);
+			xgpu_vulkan_image_destroy(synth.fp_ar_cache[p].orm_map);
+			synth.fp_ar_cache[p].orm_map = NULL;
+		}
+		synth.fp_ar_cache[p].norm_slot = 0u;
+		synth.fp_ar_cache[p].orm_slot = 0u;
+	}
+	memset(synth.fp_ar_cell_valid, 0, sizeof(synth.fp_ar_cell_valid));
+	memset(synth.fp_ar_attached, 0, sizeof(synth.fp_ar_attached));
+	memset(synth.fp_ar_claimed, 0, sizeof(synth.fp_ar_claimed));
+	synth.fp_ar_scenery_gen = 0u;
+	synth.fp_ar_baked_count = 0u;
+	synth.fp_ar_retry_frames = 0u;
+	synth.fp_ar_scan_done = 0;
+	synth.fp_ar_logged = 0;
+	xgpu_vulkan_lt2_materials_clear_synth_family((uint8_t)XGPU_SCENERY_FAMILY_FP_AR);
 	memset(synth.weapon_attached, 0, sizeof(synth.weapon_attached));
 	synth.weapon_scenery_gen = 0u;
 	synth.weapon_baked_count = 0u;
@@ -4427,6 +5207,7 @@ void xgpu_vulkan_surface_synth_reset(void)
 	synth.fragment_shader = VK_NULL_HANDLE;
 	synth.sampler = VK_NULL_HANDLE;
 	synth.mask_sampler = VK_NULL_HANDLE;
+	synth.linear_sampler = VK_NULL_HANDLE;
 	synth.failed = 0;
 }
 
@@ -4441,6 +5222,8 @@ void xgpu_vulkan_surface_synth_frame(uint64_t frame)
 	surface_synth_bake_spirit_frame();
 	surface_synth_bake_flood_frame();
 	surface_synth_bake_hunters_frame();
+	surface_synth_bake_cov_weapons_frame();
+	surface_synth_bake_fp_ar_frame();
 	surface_synth_bake_weapons_frame();
 	surface_synth_bake_terrain_frame();
 	surface_synth_bake_arch_frame();
@@ -4485,10 +5268,11 @@ static int surface_synth_ready(void)
 		sdesc.address[2] = XGPU_VULKAN_ADDRESS_WRAP;
 		sdesc.anisotropy = 8;
 		synth.sampler = xgpu_vulkan_sampler(&sdesc);
-		sdesc.mip = XGPU_VULKAN_MIP_NONE;
 		sdesc.anisotropy = 1;
+		synth.linear_sampler = xgpu_vulkan_sampler(&sdesc);
+		sdesc.mip = XGPU_VULKAN_MIP_NONE;
 		synth.mask_sampler = xgpu_vulkan_sampler(&sdesc);
-		if (!synth.sampler || !synth.mask_sampler)
+		if (!synth.sampler || !synth.linear_sampler || !synth.mask_sampler)
 		{
 			synth.failed = 1;
 			return 0;
@@ -5149,6 +5933,22 @@ static void surface_synth_bake_weapon_material(uint32_t mat_id, uint32_t *bakes_
 	if (xgpu_vulkan_lt2_material_scenery(mat_id, NULL) == XGPU_SCENERY_FAMILY_ROCK)
 	{
 		synth.weapon_attached[mat_id] = 1u;
+		return;
+	}
+	if (synth.cov_weapons_claimed[mat_id] || synth.fp_ar_claimed[mat_id])
+	{
+		synth.weapon_attached[mat_id] = 1u;
+		return;
+	}
+	if ((surface_synth_cov_weapons_enabled() &&
+		 xgpu_vulkan_lt2_material_scenery(mat_id, NULL) == XGPU_SCENERY_FAMILY_COV_WEAPONS &&
+		 !synth.cov_weapons_scan_done) ||
+		(surface_synth_fp_ar_enabled() &&
+		 xgpu_vulkan_lt2_material_scenery(mat_id, NULL) == XGPU_SCENERY_FAMILY_FP_AR &&
+		 !synth.fp_ar_scan_done))
+	{
+		if (pending)
+			*pending = 1;
 		return;
 	}
 	xgpu_vulkan_rt_textures_find_material(mat_id);

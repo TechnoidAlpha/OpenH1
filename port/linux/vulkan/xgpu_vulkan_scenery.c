@@ -1116,6 +1116,67 @@ uint32_t xgpu_vulkan_scenery_classify_shader_ex(const char *name, uint32_t map_b
 			*out_profile = prof;
 		return XGPU_SCENERY_FAMILY_HUNTER;
 	}
+	if (strncmp(folded, "weapons/plasma rifle/", 21) == 0 ||
+		strncmp(folded, "weapons/plasma pistol/", 22) == 0 ||
+		strncmp(folded, "weapons/needler/", 16) == 0)
+	{
+		uint32_t prof;
+
+		if (!scenery_env_enabled("HALO_COV_WEAPONS_R1"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (strcmp(folded, "weapons/plasma rifle/fp/shaders/gun") == 0)
+			prof = XGPU_SCENERY_COV_WEAPONS_PR_GUN;
+		else if (strcmp(folded, "weapons/plasma rifle/fp/shaders/dull") == 0)
+			prof = XGPU_SCENERY_COV_WEAPONS_PR_DULL;
+		else if (strcmp(folded, "weapons/plasma rifle/fp/shaders/luminous") == 0)
+			prof = XGPU_SCENERY_COV_WEAPONS_PR_LUMINOUS;
+		else if (strcmp(folded, "weapons/plasma rifle/fp/shaders/amber") == 0)
+			prof = XGPU_SCENERY_COV_WEAPONS_PR_AMBER;
+		else if (strcmp(folded, "weapons/plasma rifle/shaders/pr lod") == 0)
+			prof = XGPU_SCENERY_COV_WEAPONS_PR_LOD;
+		else if (strcmp(folded, "weapons/plasma pistol/shaders/pp shiney") == 0 ||
+			strcmp(folded, "weapons/plasma pistol/fp/shaders/pp shiney") == 0)
+			prof = XGPU_SCENERY_COV_WEAPONS_PP_SHINEY;
+		else if (strcmp(folded, "weapons/plasma pistol/shaders/pp dull") == 0 ||
+			strcmp(folded, "weapons/plasma pistol/fp/shaders/pp dull") == 0)
+			prof = XGPU_SCENERY_COV_WEAPONS_PP_DULL;
+		else if (strcmp(folded, "weapons/plasma pistol/shaders/pp luminous") == 0 ||
+			strcmp(folded, "weapons/plasma pistol/fp/shaders/pp luminous") == 0)
+			prof = XGPU_SCENERY_COV_WEAPONS_PP_LUMINOUS;
+		else if (strcmp(folded, "weapons/plasma pistol/shaders/pp lod") == 0)
+			prof = XGPU_SCENERY_COV_WEAPONS_PP_LOD;
+		else if (strcmp(folded, "weapons/needler/shaders/needler gun") == 0)
+			prof = XGPU_SCENERY_COV_WEAPONS_ND_GUN;
+		else if (strcmp(folded, "weapons/needler/shaders/needler dull") == 0)
+			prof = XGPU_SCENERY_COV_WEAPONS_ND_DULL;
+		else if (strcmp(folded, "weapons/needler/shaders/needler lod") == 0)
+			prof = XGPU_SCENERY_COV_WEAPONS_ND_LOD;
+		else
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (out_profile)
+			*out_profile = prof;
+		return XGPU_SCENERY_FAMILY_COV_WEAPONS;
+	}
+	if (strncmp(folded, "weapons/assault rifle/", 22) == 0)
+	{
+		uint32_t prof;
+
+		if (!scenery_env_enabled("HALO_FP_AR_R1"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (strcmp(folded, "weapons/assault rifle/fp/shaders/gun") == 0)
+			prof = XGPU_SCENERY_FP_AR_GUN;
+		else if (strcmp(folded, "weapons/assault rifle/fp/shaders/grip") == 0)
+			prof = XGPU_SCENERY_FP_AR_GRIP;
+		else if (strcmp(folded, "weapons/assault rifle/fp/shaders/display") == 0)
+			prof = XGPU_SCENERY_FP_AR_DISPLAY;
+		else if (strcmp(folded, "weapons/assault rifle/shaders/ar lod") == 0)
+			prof = XGPU_SCENERY_FP_AR_LOD;
+		else
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (out_profile)
+			*out_profile = prof;
+		return XGPU_SCENERY_FAMILY_FP_AR;
+	}
 	if (strcmp(folded, "scenery/c_storage/shaders/c_storage") == 0)
 	{
 		if (!scenery_env_enabled("HALO_SCENERY_COVENANT"))

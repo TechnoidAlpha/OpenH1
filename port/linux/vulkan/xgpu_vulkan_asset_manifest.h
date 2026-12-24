@@ -47,7 +47,7 @@ Onboarding a new Astra study (Chief R9, Elites, Grunts, Flood, Spirit, Bumblebee
 /* Valid ID ranges for automated validation and compile-time checks */
 #define XGPU_ASSET_RECIPE_ID_MIN           ((uint32_t)XGPU_SURFACE_SYNTH_CYBORG_ARMOR_HANDS)
 #define XGPU_ASSET_RECIPE_ID_MAX           ((uint32_t)XGPU_SURFACE_SYNTH_COVENANT_LUMINOUS)
-#define XGPU_ASSET_FAMILY_MAX              XGPU_SCENERY_FAMILY_HUNTER
+#define XGPU_ASSET_FAMILY_MAX              XGPU_SCENERY_FAMILY_FP_AR
 #define XGPU_ASSET_HUMAN_PROFILE_MAX_ID    XGPU_SCENERY_HUMAN_TEETH
 #define XGPU_ASSET_CHIEF_BAKE_COUNT        1u
 #define XGPU_ASSET_ELITE_BAKE_COUNT        5u
@@ -55,6 +55,8 @@ Onboarding a new Astra study (Chief R9, Elites, Grunts, Flood, Spirit, Bumblebee
 #define XGPU_ASSET_SPIRIT_BAKE_COUNT       1u
 #define XGPU_ASSET_FLOOD_BAKE_COUNT        2u
 #define XGPU_ASSET_HUNTER_BAKE_COUNT       5u
+#define XGPU_ASSET_COV_WEAPONS_BAKE_COUNT  4u
+#define XGPU_ASSET_FP_AR_BAKE_COUNT        2u
 
 /* Canonical family & human profile ID snapshots for cross-header _Static_assert checks */
 #define XGPU_ASSET_MANIFEST_FAM_FRAG_GRENADE        6u
@@ -75,6 +77,8 @@ Onboarding a new Astra study (Chief R9, Elites, Grunts, Flood, Spirit, Bumblebee
 #define XGPU_ASSET_MANIFEST_FAM_GRUNT               28u
 #define XGPU_ASSET_MANIFEST_FAM_FLOOD               29u
 #define XGPU_ASSET_MANIFEST_FAM_HUNTER              30u
+#define XGPU_ASSET_MANIFEST_FAM_COV_WEAPONS         31u
+#define XGPU_ASSET_MANIFEST_FAM_FP_AR               32u
 
 #define XGPU_ASSET_MANIFEST_HUMAN_PROF_MARINE_HELMET 0u
 #define XGPU_ASSET_MANIFEST_HUMAN_PROF_MARINE_ARMS   2u
@@ -574,6 +578,24 @@ static const struct xgpu_asset_study_manifest xgpu_asset_study_manifest[] = {
 		XGPU_ASSET_BAKE_BAKED_TOKSVIG,
 		XGPU_ASSET_FLAG_BAKED_TOKSVIG,
 		10u /* 5 load-time bakes (gun/limbs/shield/head/torso) x 2 slots */
+	},
+	{
+		"cov-weapons-r1",
+		"Covenant Weapons R1",
+		XGPU_SCENERY_FAMILY_COV_WEAPONS,
+		XGPU_ASSET_BUCKET_ACTORS_FP,
+		XGPU_ASSET_BAKE_BAKED_TOKSVIG,
+		XGPU_ASSET_FLAG_GEOMETRY_REFINED | XGPU_ASSET_FLAG_BAKED_TOKSVIG,
+		8u /* 4 tiled atlases (rifle/pistol/needler/world) x 2 slots */
+	},
+	{
+		"ar-r1",
+		"MA5B Assault Rifle R1",
+		XGPU_SCENERY_FAMILY_FP_AR,
+		XGPU_ASSET_BUCKET_ACTORS_FP,
+		XGPU_ASSET_BAKE_BAKED_TOKSVIG,
+		XGPU_ASSET_FLAG_GEOMETRY_REFINED | XGPU_ASSET_FLAG_BAKED_TOKSVIG,
+		4u /* 2 paired atlases (body 4096x2048 + panel 2048x1024) x 2 slots */
 	},
 };
 

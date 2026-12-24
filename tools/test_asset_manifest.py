@@ -40,6 +40,8 @@ EXPECTED_STUDIES = {
     "Covenant Spirit R1",
     "Flood Combat R1",
     "Covenant Hunter R1",
+    "Covenant Weapons R1",
+    "MA5B Assault Rifle R1",
 }
 
 EXPECTED_HUMAN_PROFILE_IDS = {0, 2, 3, 4, 5, 6, 7, 8}
@@ -139,12 +141,16 @@ int main(void)
     printf("    \\"family_spirit\\": %u,\\n", XGPU_SCENERY_FAMILY_SPIRIT);
     printf("    \\"family_flood\\": %u,\\n", XGPU_SCENERY_FAMILY_FLOOD);
     printf("    \\"family_hunter\\": %u,\\n", XGPU_SCENERY_FAMILY_HUNTER);
+    printf("    \\"family_cov_weapons\\": %u,\\n", XGPU_SCENERY_FAMILY_COV_WEAPONS);
+    printf("    \\"family_fp_ar\\": %u,\\n", XGPU_SCENERY_FAMILY_FP_AR);
     printf("    \\"chief_bake_count\\": %u,\\n", XGPU_ASSET_CHIEF_BAKE_COUNT);
     printf("    \\"elite_bake_count\\": %u,\\n", XGPU_ASSET_ELITE_BAKE_COUNT);
     printf("    \\"grunt_bake_count\\": %u,\\n", XGPU_ASSET_GRUNT_BAKE_COUNT);
     printf("    \\"spirit_bake_count\\": %u,\\n", XGPU_ASSET_SPIRIT_BAKE_COUNT);
     printf("    \\"flood_bake_count\\": %u,\\n", XGPU_ASSET_FLOOD_BAKE_COUNT);
     printf("    \\"hunter_bake_count\\": %u,\\n", XGPU_ASSET_HUNTER_BAKE_COUNT);
+    printf("    \\"cov_weapons_bake_count\\": %u,\\n", XGPU_ASSET_COV_WEAPONS_BAKE_COUNT);
+    printf("    \\"fp_ar_bake_count\\": %u,\\n", XGPU_ASSET_FP_AR_BAKE_COUNT);
     printf("    \\"chief_bake_size\\": %u,\\n", XGPU_SURFACE_SYNTH_CHIEF_BAKE_SIZE);
     printf("    \\"human_profile_max_id\\": %u,\\n", XGPU_ASSET_HUMAN_PROFILE_MAX_ID);
     printf("    \\"human_bake_size\\": %u,\\n", XGPU_SURFACE_SYNTH_HUMAN_BAKE_SIZE);
@@ -310,7 +316,7 @@ def test_study_manifest_invariants(manifest_data):
     c = manifest_data["constants"]
     studies = manifest_data["studies"]
 
-    assert len(studies) == 21
+    assert len(studies) == 23
     assert {s["study_name"] for s in studies} == EXPECTED_STUDIES
 
     seen_slugs = set()
@@ -410,6 +416,26 @@ def test_study_manifest_invariants(manifest_data):
     assert hunter["bake_mode"] == 1
     assert hunter["bake_slots_reserved"] == c["hunter_bake_count"] * c["slots_per_bake"] == 10
 
+    cov_weapons = by_name["Covenant Weapons R1"]
+    assert cov_weapons["asset_slug"] == "cov-weapons-r1"
+    assert cov_weapons["scenery_family"] == c["family_cov_weapons"] == 31
+    assert cov_weapons["shade_bucket"] == 5
+    assert cov_weapons["bake_mode"] == 1
+    assert cov_weapons["bake_slots_reserved"] == c["cov_weapons_bake_count"] * c["slots_per_bake"] == 8
+    assert (cov_weapons["flags"] & (FLAG_GEOMETRY_REFINED | FLAG_BAKED_TOKSVIG)) == (
+        FLAG_GEOMETRY_REFINED | FLAG_BAKED_TOKSVIG
+    )
+
+    fp_ar = by_name["MA5B Assault Rifle R1"]
+    assert fp_ar["asset_slug"] == "ar-r1"
+    assert fp_ar["scenery_family"] == c["family_fp_ar"] == 32
+    assert fp_ar["shade_bucket"] == 5
+    assert fp_ar["bake_mode"] == 1
+    assert fp_ar["bake_slots_reserved"] == c["fp_ar_bake_count"] * c["slots_per_bake"] == 4
+    assert (fp_ar["flags"] & (FLAG_GEOMETRY_REFINED | FLAG_BAKED_TOKSVIG)) == (
+        FLAG_GEOMETRY_REFINED | FLAG_BAKED_TOKSVIG
+    )
+
 
 def test_track4_bindless_slot_budget(manifest_data):
     c = manifest_data["constants"]
@@ -432,8 +458,21 @@ def test_track4_bindless_slot_budget(manifest_data):
     spirit_slots = c["spirit_bake_count"] * c["slots_per_bake"]
     flood_slots = c["flood_bake_count"] * c["slots_per_bake"]
     hunter_slots = c["hunter_bake_count"] * c["slots_per_bake"]
-    total_slots = fp_slots + human_slots + chief_slots + elite_slots + grunt_slots + spirit_slots + flood_slots + hunter_slots
-    assert total_slots == 98
+    cov_weapons_slots = c["cov_weapons_bake_count"] * c["slots_per_bake"]
+    fp_ar_slots = c["fp_ar_bake_count"] * c["slots_per_bake"]
+    total_slots = (
+        fp_slots
+        + human_slots
+        + chief_slots
+        + elite_slots
+        + grunt_slots
+        + spirit_slots
+        + flood_slots
+        + hunter_slots
+        + cov_weapons_slots
+        + fp_ar_slots
+    )
+    assert total_slots == 110
     assert total_slots <= c["bindless_budget"], (
         f"Track 4 bindless slot overflow: {total_slots} > {c['bindless_budget']}"
     )

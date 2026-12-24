@@ -97,6 +97,16 @@ int xgpu_vulkan_surface_synth_resolve(const char *material_name,
 	void (*before_bake)(void),
 	struct xgpu_surface_synth_result *out);
 
+/* Resolve a Wave 4 tiled weapon pair (Covenant Weapons R1 family 31 -> draw_code 1..12,
+ * MA5B Assault Rifle R1 family 32 -> draw_code 13..16) for a PT MODEL draw.
+ * Returns:
+ *   1 : claimed & ready (populates *out with linear non-anisotropic sampler & *out_draw_code)
+ *  -1 : enabled & still awaiting initial load-time bake scan (caller should skip legacy bake)
+ *   0 : disabled, unmatched, or source unverified (caller may fall back to legacy synth) */
+int xgpu_vulkan_surface_synth_resolve_wave4_weapon(uint32_t mat_id,
+	struct xgpu_surface_synth_result *out,
+	uint32_t *out_draw_code);
+
 #define XGPU_SURFACE_SYNTH_HUMAN_BAKE_SIZE 1024u
 #define XGPU_SURFACE_SYNTH_CHIEF_BAKE_SIZE 2048u
 #define XGPU_SURFACE_SYNTH_TERRAIN_BAKE_SIZE 512u

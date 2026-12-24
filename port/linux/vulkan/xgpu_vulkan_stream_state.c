@@ -2539,26 +2539,45 @@ int vkstream_draw_pipeline(const struct draw_input *input, int apart)
 				memcpy(synth_mesh.uv_v, vkstream_s->constants[XGPU_VERTEX_CONSTANT_BIAS - 82], sizeof(synth_mesh.uv_v));
 				synth_mesh.valid = 1;
 			}
-			if (xgpu_vulkan_lt2_material_scenery(synth_mat_idx, NULL) != XGPU_SCENERY_FAMILY_ROCK &&
-				xgpu_vulkan_surface_synth_resolve(xgpu_vulkan_lt2_material_name(synth_mat_idx),
-				&vkstream_s->textures[0], &vkstream_s->textures[1], &vkstream_s->textures[2],
-				&synth_mesh, surface_synth_before_bake, &synth_res))
 			{
-				if (synth_res.baked_now)
+				uint32_t w4_draw_code = 0u;
+				int w4_status = xgpu_vulkan_surface_synth_resolve_wave4_weapon(synth_mat_idx, &synth_res, &w4_draw_code);
+
+				if (w4_status > 0)
 				{
-					vkstream_material->bound = 0;
-					vkstream_material_bind(1);
+					vkstream_material->bump = synth_res.normal_map;
+					vkstream_material->illumination = synth_res.orm_map;
+					vkstream_material->synth_sampler = synth_res.sampler;
+					vkstream_material->flags = (float)((((unsigned)vkstream_material->flags) & ~(31u << 13u)) |
+						MATERIAL_FLAG_NORMAL_MAP | MATERIAL_FLAG_ORM_MAP |
+						MATERIAL_FLAG_PER_PIXEL | MATERIAL_FLAG_SYNTH_PBR |
+						((w4_draw_code & 31u) << 13u));
+					vkstream_material->relief[0] = 0.0f;
+					vkstream_material->relief[1] = 0.0f;
+					vkstream_material->relief[2] = xgpu_vulkan_lt2_material_emission_scale(synth_mat_idx);
 				}
-				if (synth_res.norm_slot && synth_res.orm_slot)
-					xgpu_vulkan_lt2_materials_attach_synth(synth_mat_idx,
-						synth_res.norm_slot, synth_res.orm_slot);
-				vkstream_material->bump = synth_res.normal_map;
-				vkstream_material->illumination = synth_res.orm_map;
-				vkstream_material->synth_sampler = synth_res.sampler;
-				vkstream_material->flags = (float)((unsigned)vkstream_material->flags |
-					MATERIAL_FLAG_NORMAL_MAP | MATERIAL_FLAG_ORM_MAP |
-					MATERIAL_FLAG_PER_PIXEL | MATERIAL_FLAG_SYNTH_PBR);
-				vkstream_material->relief[0] = vkstream_material->relief[1] = vkstream_material->relief[2] = 0.0f;
+				else if (w4_status == 0 &&
+					xgpu_vulkan_lt2_material_scenery(synth_mat_idx, NULL) != XGPU_SCENERY_FAMILY_ROCK &&
+					xgpu_vulkan_surface_synth_resolve(xgpu_vulkan_lt2_material_name(synth_mat_idx),
+					&vkstream_s->textures[0], &vkstream_s->textures[1], &vkstream_s->textures[2],
+					&synth_mesh, surface_synth_before_bake, &synth_res))
+				{
+					if (synth_res.baked_now)
+					{
+						vkstream_material->bound = 0;
+						vkstream_material_bind(1);
+					}
+					if (synth_res.norm_slot && synth_res.orm_slot)
+						xgpu_vulkan_lt2_materials_attach_synth(synth_mat_idx,
+							synth_res.norm_slot, synth_res.orm_slot);
+					vkstream_material->bump = synth_res.normal_map;
+					vkstream_material->illumination = synth_res.orm_map;
+					vkstream_material->synth_sampler = synth_res.sampler;
+					vkstream_material->flags = (float)((((unsigned)vkstream_material->flags) & ~(31u << 13u)) |
+						MATERIAL_FLAG_NORMAL_MAP | MATERIAL_FLAG_ORM_MAP |
+						MATERIAL_FLAG_PER_PIXEL | MATERIAL_FLAG_SYNTH_PBR);
+					vkstream_material->relief[0] = vkstream_material->relief[1] = vkstream_material->relief[2] = 0.0f;
+				}
 			}
 		}
 		if (entry->effect)

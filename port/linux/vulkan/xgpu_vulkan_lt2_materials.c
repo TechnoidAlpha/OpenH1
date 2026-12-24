@@ -49,7 +49,7 @@ aside.
 
 /* Compile-time consistency checks between xgpu_vulkan_scenery.h, xgpu_pbr_material_abi.h,
  * and the unified Astra asset study manifest (xgpu_vulkan_asset_manifest.h). */
-_Static_assert(XGPU_ASSET_FAMILY_MAX == XGPU_SCENERY_FAMILY_HUNTER,
+_Static_assert(XGPU_ASSET_FAMILY_MAX == XGPU_SCENERY_FAMILY_FP_AR,
 	"XGPU_ASSET_FAMILY_MAX must track the highest XGPU_SCENERY_FAMILY_* ID");
 _Static_assert(XGPU_ASSET_FAMILY_MAX <= PBR_HDR_ASTRA_FAM_MASK,
 	"All Astra scenery family IDs must fit in PbrMaterial header astra_fam (8 bits)");
@@ -72,7 +72,9 @@ _Static_assert(XGPU_SCENERY_FAMILY_FRAG_GRENADE == XGPU_ASSET_MANIFEST_FAM_FRAG_
 	XGPU_SCENERY_FAMILY_ELITE == XGPU_ASSET_MANIFEST_FAM_ELITE &&
 	XGPU_SCENERY_FAMILY_GRUNT == XGPU_ASSET_MANIFEST_FAM_GRUNT &&
 	XGPU_SCENERY_FAMILY_FLOOD == XGPU_ASSET_MANIFEST_FAM_FLOOD &&
-	XGPU_SCENERY_FAMILY_HUNTER == XGPU_ASSET_MANIFEST_FAM_HUNTER,
+	XGPU_SCENERY_FAMILY_HUNTER == XGPU_ASSET_MANIFEST_FAM_HUNTER &&
+	XGPU_SCENERY_FAMILY_COV_WEAPONS == XGPU_ASSET_MANIFEST_FAM_COV_WEAPONS &&
+	XGPU_SCENERY_FAMILY_FP_AR == XGPU_ASSET_MANIFEST_FAM_FP_AR,
 	"Scenery family IDs in xgpu_vulkan_scenery.h must match xgpu_vulkan_asset_manifest.h");
 _Static_assert(XGPU_SCENERY_HUMAN_MARINE_HELMET == XGPU_ASSET_MANIFEST_HUMAN_PROF_MARINE_HELMET &&
 	XGPU_SCENERY_HUMAN_MARINE_ARMS == XGPU_ASSET_MANIFEST_HUMAN_PROF_MARINE_ARMS &&
@@ -83,13 +85,14 @@ _Static_assert(XGPU_SCENERY_HUMAN_MARINE_HELMET == XGPU_ASSET_MANIFEST_HUMAN_PRO
 	XGPU_SCENERY_HUMAN_CREW_BODY == XGPU_ASSET_MANIFEST_HUMAN_PROF_CREW_BODY &&
 	XGPU_SCENERY_HUMAN_PILOT_BODY == XGPU_ASSET_MANIFEST_HUMAN_PROF_PILOT_BODY,
 	"Human UV-chart profile IDs in xgpu_vulkan_scenery.h must match xgpu_vulkan_asset_manifest.h");
-_Static_assert(XGPU_ASSET_STUDY_MANIFEST_COUNT == 21u,
-	"expected 21 integrated Astra studies in xgpu_vulkan_asset_manifest.h");
+_Static_assert(XGPU_ASSET_STUDY_MANIFEST_COUNT == 23u,
+	"expected 23 integrated Astra studies in xgpu_vulkan_asset_manifest.h");
 _Static_assert(
 	(XGPU_ASSET_BAKE_MANIFEST_COUNT + XGPU_ASSET_HUMAN_PROFILE_MANIFEST_COUNT +
 		XGPU_ASSET_CHIEF_BAKE_COUNT + XGPU_ASSET_ELITE_BAKE_COUNT +
 		XGPU_ASSET_GRUNT_BAKE_COUNT + XGPU_ASSET_SPIRIT_BAKE_COUNT +
-		XGPU_ASSET_FLOOD_BAKE_COUNT + XGPU_ASSET_HUNTER_BAKE_COUNT) *
+		XGPU_ASSET_FLOOD_BAKE_COUNT + XGPU_ASSET_HUNTER_BAKE_COUNT +
+		XGPU_ASSET_COV_WEAPONS_BAKE_COUNT + XGPU_ASSET_FP_AR_BAKE_COUNT) *
 		XGPU_ASSET_TRACK4_SLOTS_PER_BAKE <= XGPU_ASSET_TRACK4_BINDLESS_BUDGET,
 	"Unified asset manifest Track 4 slots must fit within the 384-slot host bindless budget");
 
@@ -205,6 +208,7 @@ static struct
 	uint8_t pbr_synthetic[PBR_MATERIALS_MAX];
 	uint16_t pbr_synth_norm[PBR_MATERIALS_MAX];
 	uint16_t pbr_synth_orm[PBR_MATERIALS_MAX];
+	uint8_t pbr_synth_family[PBR_MATERIALS_MAX];
 	struct xgpu_pbr_eval_input pbr_eval[PBR_MATERIALS_MAX];
 	uint8_t pbr_eval_mask[PBR_MATERIALS_MAX];
 	uint32_t default_slots[4]; /* 0:2d, 1:add, 2:detail, 3:bump */
@@ -1401,8 +1405,17 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 	{
 		uint32_t sc_fam = (uint32_t)materials.scenery_family[mid];
 
-		if ((sc_fam != XGPU_SCENERY_FAMILY_TERRAIN && sc_fam != XGPU_SCENERY_FAMILY_CLIFF) ||
-			!(flags & PBR_MAT_VALID) || domain == PBR_DOMAIN_SENV)
+		/* Wave 4 weapons (Covenant Weapons R1 family 31, MA5B R1 family 32) publish their
+		 * family atomically with their baked tiled pair so legacy fallback synth maps can
+		 * never be combined with a tiled lookup profile. */
+		if ((sc_fam == XGPU_SCENERY_FAMILY_COV_WEAPONS || sc_fam == XGPU_SCENERY_FAMILY_FP_AR) &&
+			(uint32_t)materials.pbr_synth_family[mid] != sc_fam)
+		{
+			sc_fam = 0u;
+		}
+		if (sc_fam != 0u &&
+			((sc_fam != XGPU_SCENERY_FAMILY_TERRAIN && sc_fam != XGPU_SCENERY_FAMILY_CLIFF) ||
+			!(flags & PBR_MAT_VALID) || domain == PBR_DOMAIN_SENV))
 		{
 			astra_fam = sc_fam & PBR_HDR_ASTRA_FAM_MASK;
 			astra_prof = (uint32_t)materials.scenery_profile[mid] & PBR_HDR_ASTRA_PROF_MASK;
@@ -2598,16 +2611,47 @@ struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_materials_pbr_buffer(void)
 	return materials.pbr_buffer;
 }
 
-void xgpu_vulkan_lt2_materials_attach_synth(uint32_t mat_id, uint16_t norm_slot, uint16_t orm_slot)
+void xgpu_vulkan_lt2_materials_attach_synth_family(uint32_t mat_id, uint16_t norm_slot, uint16_t orm_slot,
+	uint8_t synth_family)
 {
 	if (mat_id >= PBR_MATERIALS_MAX)
 		return;
-	if (materials.pbr_synth_norm[mat_id] == norm_slot && materials.pbr_synth_orm[mat_id] == orm_slot)
+	if (materials.pbr_synth_norm[mat_id] == norm_slot &&
+		materials.pbr_synth_orm[mat_id] == orm_slot &&
+		materials.pbr_synth_family[mat_id] == synth_family)
 		return;
 	materials.pbr_synth_norm[mat_id] = norm_slot;
 	materials.pbr_synth_orm[mat_id] = orm_slot;
+	materials.pbr_synth_family[mat_id] = synth_family;
 	materials_bake_canonical_pbr_one(mat_id);
 	materials.pbr_buffer_dirty = 1;
+}
+
+void xgpu_vulkan_lt2_materials_attach_synth(uint32_t mat_id, uint16_t norm_slot, uint16_t orm_slot)
+{
+	xgpu_vulkan_lt2_materials_attach_synth_family(mat_id, norm_slot, orm_slot, 0u);
+}
+
+void xgpu_vulkan_lt2_materials_clear_synth_family(uint8_t synth_family)
+{
+	uint32_t mat_id;
+	int changed = 0;
+
+	if (synth_family == 0u)
+		return;
+	for (mat_id = 0u; mat_id < PBR_MATERIALS_MAX; mat_id++)
+	{
+		if (materials.pbr_synth_family[mat_id] == synth_family)
+		{
+			materials.pbr_synth_norm[mat_id] = 0u;
+			materials.pbr_synth_orm[mat_id] = 0u;
+			materials.pbr_synth_family[mat_id] = 0u;
+			materials_bake_canonical_pbr_one(mat_id);
+			changed = 1;
+		}
+	}
+	if (changed)
+		materials.pbr_buffer_dirty = 1;
 }
 
 void xgpu_vulkan_lt2_materials_set_synthetic(uint32_t mat_id, const struct xgpu_pbr_material *mat)
@@ -2702,6 +2746,7 @@ void xgpu_vulkan_lt2_materials_reset(void)
 	memset(materials.pbr_synthetic, 0, sizeof(materials.pbr_synthetic));
 	memset(materials.pbr_synth_norm, 0, sizeof(materials.pbr_synth_norm));
 	memset(materials.pbr_synth_orm, 0, sizeof(materials.pbr_synth_orm));
+	memset(materials.pbr_synth_family, 0, sizeof(materials.pbr_synth_family));
 	memset(materials.pbr_eval, 0, sizeof(materials.pbr_eval));
 	memset(materials.pbr_eval_mask, 0, sizeof(materials.pbr_eval_mask));
 	memset(materials.default_slots, 0, sizeof(materials.default_slots));

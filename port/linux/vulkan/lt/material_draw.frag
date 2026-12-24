@@ -362,6 +362,8 @@ vec4 model_fog()
 
 // Apply Track 4 GPU-synthesized physical PBR maps (R=AO/matrix, G=linear roughness, B=metallic,
 // A=player-tint-safe albedo modulation centered at 0.5 -> [0.25, 1.75]).
+#include "cov_weapons.glsl"
+#include "fp_ar.glsl"
 void material_pt_apply_synth_pbr(vec4 orm, inout Material m)
 {
     float ao = clamp(orm.r, 0.08, 1.0);
@@ -397,9 +399,9 @@ void material_pt_apply_synth_pbr(vec4 orm, inout Material m)
 
 // a model's shaded normal from its normal map (xgpu_spirv.c's material_read): the map's tangent frame from the
 // position's and coordinates' derivatives
-vec3 model_mapped_normal(vec3 n, vec2 uv)
+vec3 model_mapped_normal(vec3 n, vec2 uv, vec3 tc, bool tiled)
 {
-    vec3 t = (texture(normal_map, uv).rgb * 255.0 - vec3(128.0)) / vec3(127.0);
+    vec3 t = ((tiled ? textureLod(normal_map,tc.xy,tc.z) : texture(normal_map,uv)).rgb * 255.0 - vec3(128.0)) / vec3(127.0);
     vec3 dp1 = dFdx(world_position), dp2 = dFdy(world_position);
     vec2 duv1 = dFdx(uv), duv2 = dFdy(uv);
     vec3 dp2perp = cross(dp2, n), dp1perp = cross(n, dp1);
@@ -494,13 +496,30 @@ void main()
     bool has_orm = (flags & MATERIAL_FLAG_ORM_MAP) != 0u;
     bool has_normal = (flags & MATERIAL_FLAG_NORMAL_MAP) != 0u;
     bool has_synth_pbr = (flags & MATERIAL_FLAG_SYNTH_PBR) != 0u;
+    uint w4code=(flags>>13u)&31u;
+    bool w4=MATERIAL_PT && has_synth_pbr && has_normal && has_orm && !environment_on_model &&
+        index!=0u && w4code>0u && w4code<=16u;
+    vec3 w4tc=vec3(0.);
+    vec2 w4at=vec2(0.);
+    vec3 wd=vec3(0.),wf=vec3(0.),wg=vec3(0.),we=vec3(0.);
+    float wr=.5;
+    if(w4code>=1u && w4code<=12u){
+        uint prof=w4code-1u;
+        w4tc=cw_coord(prof,uv,dFdx(uv),dFdy(uv),false);
+        w4at=cw_coord(prof,uv,vec2(0),vec2(0),true).xy;
+    }
+    if(w4code>=13u && w4code<=16u){
+        uint prof=w4code-13u;
+        w4tc=ma_coord(prof,uv,dFdx(uv),dFdy(uv),false);
+        w4at=ma_coord(prof,uv,vec2(0),vec2(0),true).xy;
+    }
     float pom_depth = draw.material_view.x;
     float relief_bump = draw.material_view.y;
     float raw_relief_ao = draw.material_view.z;
     bool rubber_metal = raw_relief_ao >= 1.5;
     float relief_ao = rubber_metal ? (raw_relief_ao - MATERIAL_RELIEF_RUBBER_METAL_BIAS) : raw_relief_ao;
     // Uniform draw-level branch: zero overhead on all non-relief models
-    bool has_relief = (pom_depth > 0.0 || relief_bump > 0.0 || rubber_metal) && index != 0u && !environment_on_model &&
+    bool has_relief = !w4 && (pom_depth > 0.0 || relief_bump > 0.0 || rubber_metal) && index != 0u && !environment_on_model &&
         (table.words[HIT_EVALS + (index - 1u) * 32u + 1u] & 15u) == EVAL_CLASS_MODEL;
 
     vec4 orm_tex = vec4(1.0, 0.0, 0.0, 0.0);
@@ -670,7 +689,7 @@ void main()
             bool tire_split = rubber_metal || pom_depth >= 0.015;
             if (has_orm)
             {
-                roughness = orm_tex.g;
+                roughness = w4 ? wr : orm_tex.g;
                 if (tire_split && b2.r < 0.25)
                     roughness = max(roughness, MATERIAL_PT ? 0.48 : 0.74);
             }
@@ -717,7 +736,18 @@ void main()
     }
     else
     {
-        if (has_orm)
+        if(w4){
+            b0=texture(stage0,uv);
+            orm_tex=textureLod(orm_map,w4tc.xy,w4tc.z);
+            ivec2 size=textureSize(orm_map,0);
+            uint tag=uint(round(255.*texelFetch(orm_map,min(ivec2(w4at*size),size-1),0).a));
+            if(w4code>=1u && w4code<=12u)
+                cw_finish(w4code-1u,b0.rgb,orm_tex,tag,draw.ps_c0[1].rgb,draw.material_view.z,
+                    wd,wf,wg,we,wr);
+            if(w4code>=13u && w4code<=16u)
+                ma_finish(w4code-13u,b0.rgb,orm_tex,tag,draw.ps_c0[1].rgb,draw.material_view.z,
+                    wd,wf,wg,we,wr);
+        } else if (has_orm)
             orm_tex = texture(orm_map, uv);
         if ((flags & MATERIAL_FLAG_INPUTS) != 0u)
         {
@@ -729,7 +759,7 @@ void main()
                 model_roughness(HIT_EVALS + (index - 1u) * 32u) : -1.0;
             if (has_normal)
             {
-                shaded = model_mapped_normal(shaded, uv);
+                shaded = model_mapped_normal(shaded, uv,w4tc,w4);
                 if (has_synth_pbr)
                 {
                     vec3 to_cam = world_block.grid0.xyz - world_position;
@@ -744,7 +774,7 @@ void main()
             if (MATERIAL_PT)
                 inputs.y = (inputs.y & 0xFFFFu) | pt_toksvig_word(shaded);
             if (has_orm)
-                roughness = orm_tex.g;
+                roughness = w4 ? wr : orm_tex.g;
             guides = guide_words(shaded, (flags & MATERIAL_FLAG_PER_PIXEL) != 0u, roughness, -1.0);
             // (its material, the draw's own: the light pass's vis finds a moving object's instance as last drawn, and
             // the first-person weapon's not at all, so its reflection's material comes from here: lt2_reflect_pixel.glsl)
@@ -755,7 +785,7 @@ void main()
         }
         if (index == 0u || (table.words[HIT_EVALS + (index - 1u) * 32u + 1u] & 15u) != EVAL_CLASS_MODEL)
             return;
-        b0 = texture(stage0, uv);
+        if (!w4) b0 = texture(stage0, uv);
         b1 = texture(stage1, projected(t1) * draw.texture_scale[1].xy);
         b2 = texture(stage2, projected(t2) * draw.texture_scale[2].xy);
     }
@@ -774,9 +804,9 @@ void main()
     Material m = material_model_at(HIT_EVALS + (index - 1u) * 32u, bits, b0, b1, b2, cube, clamp(d0, 0.0, 1.0),
         clamp(d1, 0.0, 1.0), draw.ps_c0[1].rgb, draw.ps_c0[2].rgb, draw.ps_c0[5].rgb, draw.ps_c1[5].rgb,
         draw.ps_final_c0, m_fog, classic, fogged);
-    if (MATERIAL_PT && has_synth_pbr)
+    if (!w4 && MATERIAL_PT && has_synth_pbr)
         material_pt_apply_synth_pbr(orm_tex, m);
-    else if (MATERIAL_PT && has_orm)
+    else if (!w4 && MATERIAL_PT && has_orm)
         material_pt_apply_orm(orm_tex, m);
     float spec_mask = m.mask;
     if (has_relief)
@@ -795,12 +825,19 @@ void main()
             m.grazing = max(m.grazing, vec3(0.35 * cavity));
         }
     }
-    if (MATERIAL_PT && has_synth_pbr)
+    if (!w4 && MATERIAL_PT && has_synth_pbr)
         spec_mask = clamp(mix(0.20, 1.0, smoothstep(0.0, 0.35, orm_tex.b)) *
             mix(1.0, clamp(orm_tex.r, 0.0, 1.0), 0.50), 0.0, 1.0);
-    else if (MATERIAL_PT && has_orm)
+    else if (!w4 && MATERIAL_PT && has_orm)
         spec_mask = clamp(max(spec_mask, clamp(orm_tex.b * 2.0, 0.0, 1.0)) *
             mix(1.0, clamp(orm_tex.r, 0.0, 1.0), 0.50), 0.0, 1.0);
+    if(w4){
+        m.diffuse=wd;
+        m.specular=wf;
+        m.grazing=wg;
+        m.emission=we;
+        spec_mask=1.;
+    }
     // (the specular albedo the draw's own v1, classic's exactly: its vertex program's lerp(parallel, perpendicular,
     // N.V) of the shader's tints and brightnesses by the object's reflection tint (object_lights.c's
     // build_distant_lights: the ground's diffuse texel and the lightmap's under the object, averaged over its

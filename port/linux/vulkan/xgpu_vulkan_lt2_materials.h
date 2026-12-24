@@ -108,6 +108,15 @@ struct xgpu_vulkan_buffer *xgpu_vulkan_lt2_materials_pbr_buffer(void);
  * Preserved across subsequent material re-bakes until xgpu_vulkan_lt2_materials_reset(). */
 void xgpu_vulkan_lt2_materials_attach_synth(uint32_t mat_id, uint16_t norm_slot, uint16_t orm_slot);
 
+/* Atomically attach Track 4 synthesized slots together with the study family ID that
+ * produced them (used by gated studies such as Covenant Weapons R1 so legacy fallback
+ * pairs can never combine with the new family profile). */
+void xgpu_vulkan_lt2_materials_attach_synth_family(uint32_t mat_id, uint16_t norm_slot, uint16_t orm_slot,
+	uint8_t synth_family);
+
+/* Detach and re-bake any materials claimed by synth_family (e.g. on hot shader reload). */
+void xgpu_vulkan_lt2_materials_clear_synth_family(uint8_t synth_family);
+
 /* Install a pre-built synthetic canonical material (e.g. terrain clutter 4080..4083) and
  * protect it from being overwritten by materials_sync_pbr() until map unload/reset. */
 void xgpu_vulkan_lt2_materials_set_synthetic(uint32_t mat_id, const struct xgpu_pbr_material *mat);

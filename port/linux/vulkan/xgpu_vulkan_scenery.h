@@ -54,6 +54,8 @@ finishes (lt/fp_weapon_finish.glsl).
 #define XGPU_SCENERY_FAMILY_GRUNT        28u
 #define XGPU_SCENERY_FAMILY_FLOOD        29u
 #define XGPU_SCENERY_FAMILY_HUNTER       30u
+#define XGPU_SCENERY_FAMILY_COV_WEAPONS  31u
+#define XGPU_SCENERY_FAMILY_FP_AR        32u
 
 /* Covenant Elite R1 Track 4 UV-zone profiles (family XGPU_SCENERY_FAMILY_ELITE = 27u;
  * profile 6 is reserved and never assigned). */
@@ -87,6 +89,29 @@ finishes (lt/fp_weapon_finish.glsl).
 #define XGPU_SCENERY_HUNTER_SHIELD       2u
 #define XGPU_SCENERY_HUNTER_HEAD         3u
 #define XGPU_SCENERY_HUNTER_TORSO        4u
+
+/* Covenant Weapons R1 Track 4 tiled profiles (family XGPU_SCENERY_FAMILY_COV_WEAPONS = 31u;
+ * Plasma Rifle, Plasma Pistol, Needler FP + World LOD; profiles 12..13 are clear-only cells). */
+#define XGPU_SCENERY_COV_WEAPONS_PR_GUN       0u
+#define XGPU_SCENERY_COV_WEAPONS_PR_DULL      1u
+#define XGPU_SCENERY_COV_WEAPONS_PR_LUMINOUS  2u
+#define XGPU_SCENERY_COV_WEAPONS_PR_AMBER     3u
+#define XGPU_SCENERY_COV_WEAPONS_PR_LOD       4u
+#define XGPU_SCENERY_COV_WEAPONS_PP_SHINEY    5u
+#define XGPU_SCENERY_COV_WEAPONS_PP_DULL      6u
+#define XGPU_SCENERY_COV_WEAPONS_PP_LUMINOUS  7u
+#define XGPU_SCENERY_COV_WEAPONS_PP_LOD       8u
+#define XGPU_SCENERY_COV_WEAPONS_ND_GUN       9u
+#define XGPU_SCENERY_COV_WEAPONS_ND_DULL      10u
+#define XGPU_SCENERY_COV_WEAPONS_ND_LOD       11u
+#define XGPU_SCENERY_COV_WEAPONS_CLEAR_PISTOL 12u
+#define XGPU_SCENERY_COV_WEAPONS_CLEAR_WORLD  13u
+
+/* MA5B Assault Rifle R1 Track 4 tiled profiles (family XGPU_SCENERY_FAMILY_FP_AR = 32u). */
+#define XGPU_SCENERY_FP_AR_GUN           0u
+#define XGPU_SCENERY_FP_AR_GRIP          1u
+#define XGPU_SCENERY_FP_AR_DISPLAY       2u
+#define XGPU_SCENERY_FP_AR_LOD           3u
 
 /* Halo Architecture (PBR_DOMAIN_SENV) 8-bit astra_prof encoding:
  *   bits 5..7: faction   (0..3 = XGPU_ARCH_FACTION_*)

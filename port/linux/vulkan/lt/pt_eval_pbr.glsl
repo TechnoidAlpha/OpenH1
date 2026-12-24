@@ -862,6 +862,8 @@ float pbr_toksvig_quad(vec3 shaded)
 #include "actor_flood.glsl"
 #include "actor_grunt.glsl"
 #include "actor_hunter.glsl"
+#include "cov_weapons.glsl"
+#include "fp_ar.glsl"
 #include "actor_elite.glsl"
 #include "vehicle_spirit.glsl"
 #endif
@@ -1437,6 +1439,48 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             hot.astra_prof <= 4u && has_albedo && has_multi && has_normal && orm_is_synth)
         {
             hu_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
+            return surf;
+        }
+        if (!env_on_model && hot.astra_fam == 31u && hot.astra_prof <= 11u &&
+            has_albedo && has_normal && orm_is_synth)
+        {
+            uint profile=hot.astra_prof;
+            vec3 tc=cw_coord(profile,uv0,dux0,duy0,false);
+            vec2 at=cw_coord(profile,uv0,dux0,duy0,true).xy;
+            vec4 orm=textureLod(hit_textures[nonuniformEXT(hot.orm_slot)],tc.xy,tc.z);
+            uint tag=uint(round(255.*pbr_texel(hot.orm_slot,at,vec2(0),vec2(0),true).a));
+            cw_finish(profile,pbr_texel(hot.albedo_slot,uv0,dux0,duy0,false).rgb,orm,tag,
+                ctx.inst_si,cold.emission_scale,surf.diffuse,surf.f0,surf.f90,surf.emission,surf.roughness);
+            surf.authored_rough=true;
+            surf.disable_toksvig=true;
+            if(!secondary_diffuse){
+                vec3 raw=textureLod(hit_textures[nonuniformEXT(hot.normal_slot)],tc.xy,tc.z).rgb;
+                vec3 wn=ctx.has_derivs?pbr_decode_dx_normal_derivs(raw,ctx.geo_n,ctx.dpx,ctx.dpy,dux0,duy0,ctx.tbn)
+                    :pbr_decode_dx_normal_tbn(raw,ctx.tbn,ctx.geo_n);
+                if(dot(wn,ctx.flat_n)<0.)wn=-wn;
+                surf.normal=dot(wn,ctx.view_dir)>0.?wn:ctx.flat_n;
+            }
+            return surf;
+        }
+        if (!env_on_model && hot.astra_fam == 32u && hot.astra_prof <= 3u &&
+            has_albedo && has_normal && orm_is_synth)
+        {
+            uint profile=hot.astra_prof;
+            vec3 tc=ma_coord(profile,uv0,dux0,duy0,false);
+            vec2 at=ma_coord(profile,uv0,dux0,duy0,true).xy;
+            vec4 orm=textureLod(hit_textures[nonuniformEXT(hot.orm_slot)],tc.xy,tc.z);
+            uint tag=uint(round(255.*pbr_texel(hot.orm_slot,at,vec2(0),vec2(0),true).a));
+            ma_finish(profile,pbr_texel(hot.albedo_slot,uv0,dux0,duy0,false).rgb,orm,tag,
+                ctx.inst_si,cold.emission_scale,surf.diffuse,surf.f0,surf.f90,surf.emission,surf.roughness);
+            surf.authored_rough=true;
+            surf.disable_toksvig=true;
+            if(!secondary_diffuse){
+                vec3 raw=textureLod(hit_textures[nonuniformEXT(hot.normal_slot)],tc.xy,tc.z).rgb;
+                vec3 wn=ctx.has_derivs?pbr_decode_dx_normal_derivs(raw,ctx.geo_n,ctx.dpx,ctx.dpy,dux0,duy0,ctx.tbn)
+                    :pbr_decode_dx_normal_tbn(raw,ctx.tbn,ctx.geo_n);
+                if(dot(wn,ctx.flat_n)<0.)wn=-wn;
+                surf.normal=dot(wn,ctx.view_dir)>0.?wn:ctx.flat_n;
+            }
             return surf;
         }
         if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_ELITE &&
