@@ -1276,6 +1276,7 @@ a buffer a submission has read is renamed by a write, a whole copy) */
 	if (bake.sources_only)
 	{
 		bake.present = bake.state != LT2_BAKE_NONE;
+		row[2] = bake.mesh;
 		lt2_bake_sources_settle();
 		return;
 	}
