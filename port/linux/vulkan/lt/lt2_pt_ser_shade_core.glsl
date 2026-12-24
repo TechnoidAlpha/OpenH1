@@ -290,8 +290,7 @@ void sec_shade_vertex_diffuse(PtVertex v, vec3 primary_weight, vec3 ray_through,
             }
             payload.b2_origin = b_origin;
             payload.b2_dir_oct = packSnorm2x16(wf_oct_encode(b_ray));
-            payload.cone_x = v.cone.x;
-            payload.cone_y = wf_cone_spread(1.0 / LT2_BAKE_PI);
+            payload.cone_xy = ser_pack_cone(v.cone.x, wf_cone_spread(1.0 / LT2_BAKE_PI));
             payload.seed_h = h;
             uint x2_r8 = uint(clamp(round(v.roughness * 255.0), 0.0, 255.0));
             bool x2_glossy_flag = glossy_surface && v.roughness < 0.35;
@@ -656,11 +655,10 @@ void sec_shade_vertex_b1_spec(PtVertex v, vec3 emission_if_delta, vec3 primary_w
             }
             payload.b2_origin = b_origin;
             payload.b2_dir_oct = packSnorm2x16(wf_oct_encode(b_ray));
-            payload.cone_x = v.cone.x;
-            payload.cone_y = want_offload_mb ? wf_cone_spread(1.0 / LT2_BAKE_PI)
+            payload.cone_xy = ser_pack_cone(v.cone.x, want_offload_mb ? wf_cone_spread(1.0 / LT2_BAKE_PI)
                 : (term_delta ? (ray_cone_y * 1.5)
                     : max(glossy ? (v.roughness * v.roughness) : wf_cone_spread(1.0 / LT2_BAKE_PI),
-                        ray_cone_y * 1.5));
+                        ray_cone_y * 1.5)));
             payload.seed_h = h;
             uint x2_r8 = uint(clamp(round(v.roughness * 255.0), 0.0, 255.0));
             bool x2_glossy_flag = glossy_surface && v.roughness < 0.35;
@@ -719,7 +717,7 @@ void main()
     uint h = payload.seed_h;
     vec3 weight_f, through_f;
     ser_unpack_wt_th(payload.wt_th, weight_f, through_f);
-    vec2 cone = vec2(payload.cone_x, payload.cone_y);
+    vec2 cone = ser_unpack_cone(payload.cone_xy);
     vec3 dir = gl_WorldRayDirectionEXT;
     float hit_t = gl_HitTEXT;
     vec2 h_bary = attribs;

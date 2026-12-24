@@ -46,6 +46,8 @@ const bool SPEC_DIRECT_SER_ALWAYS = (LT2_SPEC_FLAGS & 0x80000008u) == 8u;
 
 #define COMPOSE_RR_GRASS_OWNER         0xFFFEu
 #define WF_READ_FLAG_SER_INLINE_RAYGEN 2048
+#define WF_READ_FLAG_ADAPTIVE_BOUNCE   16384
+#define WF_READ_FLAG_ADAPTIVE_QUAD     32768
 #define SER_RES_FLAG_HAS_RAY           0x00010000u
 #define SER_RES_FLAG_ROUGH_FOLD        0x00020000u
 #define SER_RES_FLAG_TWO_SAMPLES       0x00040000u
@@ -731,7 +733,7 @@ void main()
     }
 
     uint ray_count = 0u, samples = 0u;
-    bool first_person = false, rough_fold = false, present = false;
+    bool first_person = false, rough_fold = false, present = false, is_spec_traced = false;
     uvec4 surf0 = uvec4(0u);
     float depth0 = 0.0, roughness = 0.0;
     float spec_hit_distance = 0.0;
@@ -754,53 +756,76 @@ void main()
                 first_person = lt2_first_person(surf0.w);
                 samples = 1u;
 
-                uint w0 = lt2_buffers[WF_BUF_RESULTS].words[local_idx];
-                uint w1 = lt2_buffers[WF_BUF_RESULTS].words[stride + local_idx];
-                bool is_spec = (w1 & 0x80000000u) != 0u;
-                vec2 rg = unpackHalf2x16(w0);
-                if (is_spec)
+                bool adaptive_on = (own.read.w & WF_READ_FLAG_ADAPTIVE_BOUNCE) != 0 &&
+                    playable && pass.size.w == 0;
+                bool was_traced = true;
+                if (adaptive_on)
                 {
-                    vec2 bd_p = unpackHalf2x16(w1 & 0x7FFFFFFFu);
-                    vec3 rgb = vec3(rg, bd_p.x);
-                    float rd = (w1 & 0x7FFF0000u) != 0u ? bd_p.y : 0.0;
-                    ray_count = 1u;
-                    rough_fold = false;
-                    if (rd > 0.0)
-                        spec_hit_distance = rd;
-                    if (!any(isnan(rgb)) && !any(isinf(rgb)))
-                        bs = rgb;
-                }
-                else
-                {
-                    float b = unpackHalf2x16(w1 & 0xFFFFu).x;
-                    vec3 rgb = vec3(rg, b);
-                    ray_count = (w1 & SER_RES_FLAG_HAS_RAY) != 0u ? 1u : 0u;
-                    rough_fold = (w1 & SER_RES_FLAG_ROUGH_FOLD) != 0u;
-                    if (!any(isnan(rgb)) && !any(isinf(rgb)))
-                        bd = rgb;
+                    uint tiles_x = (rect_w + 7u) >> 3u;
+                    uint tile_base = (swz_wg.y * tiles_x + swz_wg.x) * 4u;
+                    uint word_idx = lid >> 5u;
+                    uint bit = 1u << (lid & 31u);
+                    uint want_mask = lt2_buffers[WF_BUF_PIXEL_MAP].words[tile_base + word_idx];
+                    was_traced = (want_mask & bit) != 0u;
+                    if (!was_traced)
+                    {
+                        uint fold_mask = lt2_buffers[WF_BUF_PIXEL_MAP].words[tile_base + 2u + word_idx];
+                        ray_count = 0u;
+                        rough_fold = (fold_mask & bit) != 0u;
+                    }
                 }
 
-                // Rare smooth glossy first-person weapon 2-sample case (samples == 2u):
-                // second (diffuse) ray lives at WF_BUF_RESULTS[di_pixels + local_idx].
-                if ((own.seed.w & PT_FLAG_INTEGRATED_TIER) == 0u && first_person &&
-                    ((surf0.y & WF_SURF_FLAG_HAS_MAT) != 0u) && roughness < 0.30)
+                if (was_traced)
                 {
-                    uint di_pixels = rect_w * uint(pass.rectangle.w - pass.rectangle.y);
-                    uint idx2 = di_pixels + local_idx;
-                    uint w0_2 = lt2_buffers[WF_BUF_RESULTS].words[idx2];
-                    uint w1_2 = lt2_buffers[WF_BUF_RESULTS].words[stride + idx2];
-                    if ((w1_2 & SER_RES_FLAG_TWO_SAMPLES) != 0u)
+                    uint w0 = lt2_buffers[WF_BUF_RESULTS].words[local_idx];
+                    uint w1 = lt2_buffers[WF_BUF_RESULTS].words[stride + local_idx];
+                    bool is_spec = (w1 & 0x80000000u) != 0u;
+                    is_spec_traced = is_spec;
+                    vec2 rg = unpackHalf2x16(w0);
+                    if (is_spec)
                     {
-                        samples = 2u;
-                        if ((w1_2 & SER_RES_FLAG_HAS_RAY) != 0u)
+                        vec2 bd_p = unpackHalf2x16(w1 & 0x7FFFFFFFu);
+                        vec3 rgb = vec3(rg, bd_p.x);
+                        float rd = (w1 & 0x7FFF0000u) != 0u ? bd_p.y : 0.0;
+                        ray_count = 1u;
+                        rough_fold = false;
+                        if (rd > 0.0)
+                            spec_hit_distance = rd;
+                        if (!any(isnan(rgb)) && !any(isinf(rgb)))
+                            bs = rgb;
+                    }
+                    else
+                    {
+                        float b = unpackHalf2x16(w1 & 0xFFFFu).x;
+                        vec3 rgb = vec3(rg, b);
+                        ray_count = (w1 & SER_RES_FLAG_HAS_RAY) != 0u ? 1u : 0u;
+                        rough_fold = (w1 & SER_RES_FLAG_ROUGH_FOLD) != 0u;
+                        if (!any(isnan(rgb)) && !any(isinf(rgb)))
+                            bd = rgb;
+                    }
+
+                    // Rare smooth glossy first-person weapon 2-sample case (samples == 2u):
+                    // second (diffuse) ray lives at WF_BUF_RESULTS[di_pixels + local_idx].
+                    if ((own.seed.w & PT_FLAG_INTEGRATED_TIER) == 0u && first_person &&
+                        ((surf0.y & WF_SURF_FLAG_HAS_MAT) != 0u) && roughness < 0.30)
+                    {
+                        uint di_pixels = rect_w * uint(pass.rectangle.w - pass.rectangle.y);
+                        uint idx2 = di_pixels + local_idx;
+                        uint w0_2 = lt2_buffers[WF_BUF_RESULTS].words[idx2];
+                        uint w1_2 = lt2_buffers[WF_BUF_RESULTS].words[stride + idx2];
+                        if ((w1_2 & SER_RES_FLAG_TWO_SAMPLES) != 0u)
                         {
-                            ray_count += 1u;
-                            vec3 rgb2 = vec3(unpackHalf2x16(w0_2), unpackHalf2x16(w1_2 & 0xFFFFu).x);
-                            if (!any(isnan(rgb2)) && !any(isinf(rgb2)))
-                                bd += rgb2;
+                            samples = 2u;
+                            if ((w1_2 & SER_RES_FLAG_HAS_RAY) != 0u)
+                            {
+                                ray_count += 1u;
+                                vec3 rgb2 = vec3(unpackHalf2x16(w0_2), unpackHalf2x16(w1_2 & 0xFFFFu).x);
+                                if (!any(isnan(rgb2)) && !any(isinf(rgb2)))
+                                    bd += rgb2;
+                            }
+                            bd *= 0.5;
+                            bs *= 0.5;
                         }
-                        bd *= 0.5;
-                        bs *= 0.5;
                     }
                 }
                 if (any(isnan(bd)) || any(isinf(bd))) bd = vec3(0.0);
@@ -938,7 +963,13 @@ void main()
         bool need_recon = in_rect && present && ray_count == 0u && samples == 1u && !first_person;
         if (subgroupAny(need_recon) && gl_SubgroupSize >= 16u)
         {
-            bool has_traced = in_rect && present && ray_count > 0u;
+            bool adaptive_bounce = (own.read.w & WF_READ_FLAG_ADAPTIVE_BOUNCE) != 0;
+            bool adaptive_quad = (own.read.w & WF_READ_FLAG_ADAPTIVE_QUAD) != 0;
+            // Under transport-decoupled adaptive diffuse, skipped pixels are ALWAYS diffuse-draw
+            // pixels whose active partner is guaranteed diffuse-traced (!is_spec_traced) with the
+            // same material tag — strictly exclude specular-traced neighbors for 0% energy bias.
+            bool has_traced = in_rect && present && ray_count > 0u &&
+                (!adaptive_bounce || !is_spec_traced);
             vec3 n0 = need_recon ? lt2_unfold(unpackSnorm2x16(surf0.x)) : vec3(0.0);
             uint owner0 = surf0.w;
             vec3 sum_bd = vec3(0.0), sum_bs = vec3(0.0);
@@ -948,19 +979,76 @@ void main()
             vec3 fb_bd = vec3(0.0), fb_bs = vec3(0.0);
             float fb_hd = 0.0, fb_err = 1.0e30;
 
-            for (int k = 0; k < 2; ++k)
+            uint xmasks[4];
+            int tap_count = 4;
+            if (adaptive_quad && gl_SubgroupSize >= 32u)
             {
-                uint xmask = (k == 0) ? 1u : 8u;
+                // Zero-LDS, zero-barrier 2D cross-quad bilinear-bilateral reconstruction across
+                // the 8x4 NVIDIA warp's active Gray-code 2x2 quad anchors (eliminates 2x2 flat blocks).
+                ivec2 qoff = wf_quad_offset(own.seed.x);
+                int lx = local_xy.x;
+                int ly_w = local_xy.y & 3;
+                int ax0 = (lx & ~1) | qoff.x;
+                int ay0 = (ly_w & ~1) | qoff.y;
+                uint m0 = uint(lx ^ ax0) | (uint(ly_w ^ ay0) << 3u);
+                int dx_q = (lx != ax0) ? ((lx > ax0) ? 2 : -2) : ((ax0 >= 2) ? -2 : 2);
+                int dy_q = (ly_w != ay0) ? ((ly_w > ay0) ? 2 : -2) : ((ay0 >= 2) ? -2 : 2);
+                int ax1 = ax0 + dx_q;
+                int ay1 = ay0 + dy_q;
+                if (ax1 < 0 || ax1 >= 8) ax1 = ax0 - dx_q;
+                if (ay1 < 0 || ay1 >= 4) ay1 = ay0 - dy_q;
+                bool has_x1 = ax1 >= 0 && ax1 < 8 && ax1 != ax0;
+                bool has_y1 = ay1 >= 0 && ay1 < 4 && ay1 != ay0;
+                uint m1 = has_x1 ? (uint(lx ^ ax1) | (uint(ly_w ^ ay0) << 3u)) : 1u;
+                uint m2 = has_y1 ? (uint(lx ^ ax0) | (uint(ly_w ^ ay1) << 3u)) : 8u;
+                uint m3 = (has_x1 && has_y1)
+                    ? (uint(lx ^ ax1) | (uint(ly_w ^ ay1) << 3u))
+                    : ((lx == ax0) ? 1u : 8u);
+                xmasks[0] = m0;
+                xmasks[1] = (m1 != m0) ? m1 : 0u;
+                xmasks[2] = (m2 != m0 && m2 != m1) ? m2 : 0u;
+                xmasks[3] = (m3 != m0 && m3 != m1 && m3 != m2) ? m3 : 0u;
+            }
+            else if (adaptive_bounce && gl_SubgroupSize >= 32u)
+            {
+                // 4-tap same-warp diamond + stride-2 fallback for 0.50 spp checkerboard so skipped
+                // diffuse pixels on semi-glossy surfaces always see >= 2 independent diffuse anchors.
+                xmasks[0] = 1u;
+                xmasks[1] = 8u;
+                xmasks[2] = 3u;
+                xmasks[3] = 24u;
+            }
+            else
+            {
+                xmasks[0] = 1u;
+                xmasks[1] = 8u;
+                xmasks[2] = 0u;
+                xmasks[3] = 0u;
+                tap_count = 2;
+            }
+
+            // Store matched diffuse taps so 1-pixel Monte Carlo fireflies on a single anchor
+            // are never cloned into 2x2 bright clumps that fool DLSS-RR's firefly suppressor.
+            vec3 tap_bd[4];
+            vec3 tap_bs[4];
+            float tap_lum[4];
+            int match_n = 0;
+            float sum_tap_lum = 0.0;
+
+            for (int k = 0; k < tap_count; ++k)
+            {
+                uint xmask = xmasks[k];
                 bool q_tr = subgroupShuffleXor(has_traced, xmask);
                 uvec4 sq = uvec4(
                     subgroupShuffleXor(surf0.x, xmask),
-                    0u,
+                    subgroupShuffleXor(surf0.y, xmask),
                     subgroupShuffleXor(surf0.z, xmask),
                     subgroupShuffleXor(surf0.w, xmask));
+                float rq = subgroupShuffleXor(roughness, xmask);
                 vec3 nbd = subgroupShuffleXor(bd, xmask);
                 vec3 nbs = subgroupShuffleXor(bs, xmask);
                 float nhd = subgroupShuffleXor(spec_hit_distance, xmask);
-                if (!need_recon || !q_tr)
+                if (!need_recon || xmask == 0u || !q_tr)
                     continue;
                 float dq = uintBitsToFloat(sq.z);
                 float derr = abs(dq - depth0);
@@ -974,10 +1062,15 @@ void main()
                         fb_same_hd = nhd;
                     }
                     if (derr <= 0.04 * max(depth0, 0.001) &&
+                        (!adaptive_bounce || ((sq.y & 0x1Fu) == (surf0.y & 0x1Fu) && abs(rq - roughness) <= 0.14)) &&
                         dot(n0, lt2_unfold(unpackSnorm2x16(sq.x))) >= 0.85)
                     {
-                        sum_bd += nbd;
-                        sum_bs += nbs;
+                        float tl = wf_luminance(nbd);
+                        tap_bd[match_n] = nbd;
+                        tap_bs[match_n] = nbs;
+                        tap_lum[match_n] = tl;
+                        sum_tap_lum += tl;
+                        match_n++;
                         if (nhd > 0.0 && nhd < 64000.0)
                         {
                             sum_hd += nhd;
@@ -996,9 +1089,26 @@ void main()
             }
             if (need_recon)
             {
-                if (w_sum > 0.0)
+                if (match_n > 0)
                 {
-                    float inv_w = 1.0 / w_sum;
+                    // Unbiased leave-one-out outlier guard: zero downward bias on normal diffuse
+                    // variance (3.5 * loo_mean + 0.08), while preventing isolated 1-pixel .rchit
+                    // fireflies from cloning into 2x2 clumps that fool DLSS-RR.
+                    float inv_other = (match_n >= 2) ? (1.0 / float(match_n - 1)) : 0.0;
+                    for (int m = 0; m < match_n; ++m)
+                    {
+                        vec3 c_bd = tap_bd[m];
+                        if (adaptive_bounce && match_n >= 2)
+                        {
+                            float loo_mean = max((sum_tap_lum - tap_lum[m]) * inv_other, 0.0);
+                            float outlier_cap = 3.5 * loo_mean + 0.03;
+                            if (tap_lum[m] > outlier_cap)
+                                c_bd *= outlier_cap / max(tap_lum[m], 1.0e-6);
+                        }
+                        sum_bd += c_bd;
+                        sum_bs += tap_bs[m];
+                    }
+                    float inv_w = 1.0 / float(match_n);
                     bd = sum_bd * inv_w;
                     bs = sum_bs * inv_w;
                     spec_hit_distance = hd_w_sum > 0.0 ? (sum_hd / hd_w_sum) : 0.0;

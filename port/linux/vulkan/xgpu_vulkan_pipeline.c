@@ -186,9 +186,9 @@ XGPU_VK_HIDDEN void pipeline_stats_load(void)
 
 static void pipeline_stats_log(VkPipeline pipeline, const char *name)
 {
-	VkPipelineExecutablePropertiesKHR executables[8];
+	VkPipelineExecutablePropertiesKHR executables[16];
 	VkPipelineInfoKHR info;
-	uint32_t count = 8, index;
+	uint32_t count = 16, index;
 
 	if (!pipeline_stats.on || !pipeline || !name)
 		return;

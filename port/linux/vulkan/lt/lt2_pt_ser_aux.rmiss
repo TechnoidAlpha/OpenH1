@@ -327,7 +327,7 @@ void main()
     vec3 origin = gl_WorldRayOriginEXT;
     vec3 dir = gl_WorldRayDirectionEXT;
     float hit_t = gl_RayTmaxEXT;
-    vec2 cone = vec2(payload.cone_x, payload.cone_y);
+    vec2 cone = ser_unpack_cone(payload.cone_xy);
     float nearest_glass = payload.nearest_glass;
     bool crisp_glass = (flags & SER_AUX_FLAG_CRISP_GLASS) != 0u;
     bool did_glass = (flags & SER_AUX_FLAG_GLASS) != 0u;

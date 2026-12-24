@@ -966,10 +966,9 @@ void main()
         payload.packed_flags = ser_packed_flags;
         payload.seed_h = seed_h;
         payload.wt_th = ser_pack_wt_th(vec3(1.0), h_through);
-        payload.cone_x = r_cone.x;
         // Clamp cone_y <= 0.24 so sharc_eligible stays false in .rchit (zero concurrent SHaRC
         // writes while async sharc_resolve runs on vk.async_queue).
-        payload.cone_y = min(r_cone.y, 0.24);
+        payload.cone_xy = ser_pack_cone(r_cone.x, min(r_cone.y, 0.24));
         // Reuse .rchit's bounce-2 deferred-return path: executes full Canonical PBR + direct sun +
         // lights + sky and returns out_rt * rad directly in payload.b2_origin with zero wf_results writes.
         // LT2_SER_PAY_FLAG_NO_MEDIA ensures .rchit returns pure surface radiance so water applies

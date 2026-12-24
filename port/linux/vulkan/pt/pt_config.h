@@ -64,6 +64,7 @@ struct pt_config
 	int ser_no_inline_mb;            /* HALO_PT_SER_NO_INLINE_MB (default 0; "1" enables) */
 	int ser_water;                   /* HALO_PT_SER_WATER (default 1; atoi == 0 disables) */
 	int ser_glass;                   /* HALO_PT_SER_GLASS (default 1; int) */
+	int adaptive_rate;               /* HALO_PT_ADAPTIVE_RATE (-1 auto, 0 off, 1 0.5spp, 2 0.25/0.5spp) */
 	int reblur;                      /* HALO_PT_REBLUR (default 1; "0" disables) */
 	int reblur_passes;               /* HALO_REBLUR_PASSES / HALO_PT_REBLUR_PASSES (default 0) */
 	int integrated_tier;             /* HALO_PT_INTEGRATED_TIER (-1 unset/auto, 0 off, 1 on) */

@@ -40,6 +40,12 @@ Live Wavefront Path Tracing Top-Level Orchestrator:
 #ifndef WF_READ_FLAG_CAM_POSE_STILL
 #define WF_READ_FLAG_CAM_POSE_STILL    8192
 #endif
+#ifndef WF_READ_FLAG_ADAPTIVE_BOUNCE
+#define WF_READ_FLAG_ADAPTIVE_BOUNCE   16384
+#endif
+#ifndef WF_READ_FLAG_ADAPTIVE_QUAD
+#define WF_READ_FLAG_ADAPTIVE_QUAD     32768
+#endif
 
 extern void xgpu_vulkan_lt2_volume_set_sky_drawn(int drawn);
 
@@ -837,6 +843,16 @@ int pt_wf_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], i
 			!lt2_pt.probe_xy && lt2_pt.samples == 0 && pt_wf_ser_inline_raygen_enabled();
 		int use_ser_glass_cull = layout.use_ser && !layout.use_ray_sort &&
 			xgpu_vulkan_rt_glass_trans_count() > 0u && pt_wf_ser_glass_cull_enabled();
+		int adaptive_cfg = pt_config_get()->adaptive_rate;
+		int adaptive_mode = 0;
+
+		if (use_ser_inline_raygen && (wf.seed[3] & 1u) != 0u)
+		{
+			if (adaptive_cfg >= 0)
+				adaptive_mode = adaptive_cfg;
+			else if ((uint64_t)rect_w * (uint64_t)rect_h >= 4000000u)
+				adaptive_mode = 2;
+		}
 
 		wf.read[2] = layout.use_secondary ? lt2_pt.secondary_candidates : 4;
 		wf.read[3] = (!layout.use_secondary ? 0 : layout.sec_budget ? 4 :
@@ -846,7 +862,9 @@ int pt_wf_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], i
 			((lt2_pt.stats_on && !lt2_pt.probe_xy) ? WF_READ_FLAG_PT_STATS : 0) |
 			(di.use_half_mat ? WF_READ_FLAG_HALF_MAT : 0) |
 			(use_ser_inline_raygen ? WF_READ_FLAG_SER_INLINE_RAYGEN : 0) |
-			(use_ser_glass_cull ? WF_READ_FLAG_SER_GLASS_CULL : 0);
+			(use_ser_glass_cull ? WF_READ_FLAG_SER_GLASS_CULL : 0) |
+			(adaptive_mode >= 1 ? WF_READ_FLAG_ADAPTIVE_BOUNCE : 0) |
+			(adaptive_mode >= 2 ? WF_READ_FLAG_ADAPTIVE_QUAD : 0);
 	}
 
 	pt_wf_di_init_writes(&di);

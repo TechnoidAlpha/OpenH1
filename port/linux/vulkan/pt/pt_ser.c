@@ -30,6 +30,9 @@ extern void xgpu_vulkan_pipeline_cache_save_async(void);
 #ifndef WF_READ_FLAG_SER_INLINE_RAYGEN
 #define WF_READ_FLAG_SER_INLINE_RAYGEN 2048
 #endif
+#ifndef WF_READ_FLAG_ADAPTIVE_BOUNCE
+#define WF_READ_FLAG_ADAPTIVE_BOUNCE   16384
+#endif
 
 #if defined(VK_KHR_ray_tracing_pipeline) && defined(VK_NV_ray_tracing_invocation_reorder)
 static PFN_vkCmdTraceRaysKHR ser_vkCmdTraceRaysKHR;
@@ -661,6 +664,8 @@ static void ser_compile_job(struct ser_async_job *job)
 	if (job->bounce_omm)
 		info.flags |= VK_PIPELINE_CREATE_RAY_TRACING_OPACITY_MICROMAP_BIT_EXT;
 #endif
+	if (xgpu_vulkan_pipeline_stats_on())
+		info.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
 	info.stageCount = stage_count;
 	info.pStages = stages;
 	info.groupCount = group_count;
@@ -668,7 +673,9 @@ static void ser_compile_job(struct ser_async_job *job)
 	info.maxPipelineRayRecursionDepth = 1;
 	info.layout = job->layout;
 	if (!ser_create_rt_pipeline_cached(job->device, job->create_rt_pipelines,
-		job->shared_cache, job->worker_cache, job->probe_shared,
+		xgpu_vulkan_pipeline_stats_on() ? VK_NULL_HANDLE : job->shared_cache,
+		xgpu_vulkan_pipeline_stats_on() ? VK_NULL_HANDLE : job->worker_cache,
+		xgpu_vulkan_pipeline_stats_on() ? 0 : job->probe_shared,
 		&info, &job->bounce_pipeline, &job->worker_dirty, &job->pipelines_made))
 		return;
 
@@ -801,6 +808,8 @@ static void ser_job_publish(struct ser_async_job *job)
 	}
 	lt2_state.ser_pipeline = job->bounce_pipeline;
 	job->bounce_pipeline = VK_NULL_HANDLE;
+	if (xgpu_vulkan_pipeline_stats_on())
+		xgpu_vulkan_pipeline_stats_log(lt2_state.ser_pipeline, "lt2_pt_ser_bounce.rgen");
 	if (lt2_state.vkGetRayTracingShaderGroupHandlesKHR(lt2_state.device, lt2_state.ser_pipeline, 0,
 		job->bounce_group_count, job->bounce_group_count * handle_size, handles) != VK_SUCCESS)
 	{
@@ -1296,7 +1305,7 @@ int pt_ser_dispatch_bounce(struct xgpu_vulkan_lt2_frame *frame, int counts_slot,
 	lt2_state.section_kernel = "lt2_pt_ser_bounce.rgen";
 	sbt_synced = lt2_ser_sync_bsp_sbt(commands, frame);
 	xgpu_vulkan_lt2_effects_used(frame->effects);
-	if (use_inline)
+	if (use_inline && (ser_own.read[3] & WF_READ_FLAG_ADAPTIVE_BOUNCE) == 0)
 	{
 		uint32_t rect_w = frame->rectangle[2] > frame->rectangle[0]
 			? (uint32_t)(frame->rectangle[2] - frame->rectangle[0]) : 0u;
@@ -1350,8 +1359,8 @@ int pt_ser_dispatch_bounce(struct xgpu_vulkan_lt2_frame *frame, int counts_slot,
 		0, 2, sets, 1, &dynamic);
 	if (push_own && own_bytes)
 		lt2_state.vkCmdPushConstants(commands, lt2_state.pipeline_layout, lt2_state.push_stages, 0, (uint32_t)own_bytes, push_own);
-	lt2_state.vkCmdTraceRaysIndirectKHR(commands, &lt2_state.ser_rgen_sbt, &lt2_state.ser_miss_sbt, &lt2_state.ser_hit_sbt, &empty_sbt,
-		lt2_state.ser_indirect_addr);
+	lt2_state.vkCmdTraceRaysIndirectKHR(commands, use_inline ? &ser_inline_rgen_sbt : &lt2_state.ser_rgen_sbt,
+		&lt2_state.ser_miss_sbt, &lt2_state.ser_hit_sbt, &empty_sbt, lt2_state.ser_indirect_addr);
 	xgpu_vulkan_work_timed(commands, NULL, 1);
 	lt2_state.bound_valid = 0;
 	lt2_state.pending_src_stages |= VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;

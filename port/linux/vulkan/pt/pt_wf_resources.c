@@ -1024,11 +1024,22 @@ int pt_wf_ensure_transient_buffers(struct xgpu_vulkan_lt2_frame *frame,
 		hits_cap = (uint32_t)hits_cap64;
 	}
 	/* Wave 74C: Under Hardware SER inline raygen, lt2_pt_ser_bounce.rgen generates primary
-	 * bounce rays directly from DI_SURF + PT_MAT with zero WF_BUF_RAYS or WF_BUF_PIXEL_MAP
-	 * reads/writes. Keep wf_rays sized to reflect_wf_min_slots so post-PT glass/water
-	 * compute fallback stays full-capacity, and keep wf_pixel_map as a 64-byte stub. */
-	pmap_cap = use_ser_inline_raygen ? 16u : stripe_pixels;
-	rays_cap = use_ser_inline_raygen ? reflect_wf_min_slots : scratch_rays;
+	 * bounce rays directly from DI_SURF + PT_MAT. Reserve a compact 4-uint/8x8-tile bitmap in
+	 * wf_pixel_map (~2 MiB at 4K) and 1 uint32/pixel active-ray worklist capacity in wf_rays
+	 * (32 B/slot = 8 pixels/slot) for compacted-worklist adaptive sub-1-SPP indirect SER. */
+	if (use_ser_inline_raygen)
+	{
+		uint32_t tile_words = (((rect_w + 7u) / 8u) * ((rect_h + 7u) / 8u)) * 4u;
+		uint32_t worklist_slots = (stripe_pixels + 7u) / 8u;
+
+		pmap_cap = tile_words > 16u ? tile_words : 16u;
+		rays_cap = reflect_wf_min_slots > worklist_slots ? reflect_wf_min_slots : worklist_slots;
+	}
+	else
+	{
+		pmap_cap = stripe_pixels;
+		rays_cap = scratch_rays;
+	}
 	if (!lt2_pt.wf_counts)
 	{
 		/* 16 header words (64 B) + 128 histogram words + 128 scatter offset words = 1088 B (rounded to 1152 B). */

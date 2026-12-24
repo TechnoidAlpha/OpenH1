@@ -1,4 +1,4 @@
-// Shared 56-byte payload for the true 2-bounce multi-stage NVIDIA Hardware SER pipeline:
+// Shared 52-byte payload for the true 2-bounce multi-stage NVIDIA Hardware SER pipeline:
 //   lt2_pt_ser_bounce.rgen -> lt2_pt_ser_anyhit.rahit / lt2_pt_ser_bsp.rchit / lt2_pt_ser_model.rchit
 #ifndef LT2_PT_SER_PAYLOAD_GLSL
 #define LT2_PT_SER_PAYLOAD_GLSL
@@ -27,13 +27,22 @@ struct SerPayload
     uint packed_flags;
     uint seed_h;
     uvec3 wt_th;       // packHalf2x16(a.rg), packHalf2x16(a.b, b.r), packHalf2x16(b.gb)
-    float cone_x;
-    float cone_y;
+    uint cone_xy;      // packHalf2x16(vec2(cone_x, cone_y))
     float nearest_glass; // anyhit out during trace; b1->rgen rgb9e5 sharc_rad1 when DEFER_INIT/SHARC_ACC
     uint ser_flags;      // SER_PAY_FLAG_* in [0..15], optional oct16 hit-1 face normal in [16..31]
     vec3 b2_origin;      // b1->rgen bounce-2 origin; b2->rgen hit2_rad * h2_through when DEFER/SHARC
     uint b2_dir_oct;     // b1->rgen octahedral snorm16x2 bounce-2 direction
 };
+
+uint ser_pack_cone(float cone_x, float cone_y)
+{
+    return packHalf2x16(clamp(vec2(cone_x, cone_y), vec2(0.0), vec2(65504.0)));
+}
+
+vec2 ser_unpack_cone(uint p)
+{
+    return unpackHalf2x16(p);
+}
 
 uvec3 ser_pack_wt_th(vec3 weight, vec3 through)
 {
