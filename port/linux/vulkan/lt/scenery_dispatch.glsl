@@ -823,7 +823,13 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
         vec3 gh_b2 = s.is_secondary
             ? vec3(clamp(s.b2_mask, 0.0, 1.0), max(s.ill_rgb.r, max(s.ill_rgb.g, s.ill_rgb.b)), 0.0)
             : s.b2.rgb;
-        ghost_pbr_eval(s.quality, s.sc_prof, s.uv, s.dux, s.duy, gh_b0, gh_b2, s.emission,
+        // Vehicle-relative underside only. Without a local frame use the R7 baseline.
+        float gh_z = 1.0;
+        if (s.has_local_geo)
+            gh_z = s.local_geo_n.z;
+        else if (s.has_local)
+            gh_z = dot(s.face_n, s.to_world[2]) * inversesqrt(max(dot(s.to_world[2], s.to_world[2]), 1.0e-10));
+        ghost_pbr_eval(s.quality, s.sc_prof, gh_z, s.uv, s.dux, s.duy, gh_b0, gh_b2, s.emission,
             s.face_n, s.shaded_n, s.view_dir, gh_T, gh_B,
             o.diffuse, o.emission, o.normal, o.roughness, o.f0, o.f90);
         return true;

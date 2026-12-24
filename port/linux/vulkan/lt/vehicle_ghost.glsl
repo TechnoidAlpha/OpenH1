@@ -585,6 +585,7 @@ float ghost_core_height(vec2 px)
 void ghost_pbr_eval(
     int quality,
     int profile,
+    float local_z,
     vec2 uv0,
     vec2 dux0,
     vec2 duy0,
@@ -834,7 +835,9 @@ void ghost_pbr_eval(
         float value = (0.109 + 0.143 * exposed + 0.061 * rub + 0.012 * brush_g + 0.009 * fine_g) + 0.081 * lip;
         float sp = (0.052 + 0.112 * exposed + 0.071 * rub + 0.044 * bevel) + 0.087 * lip;
         rough = 0.478 - 0.107 * exposed - 0.069 * rub + 0.028 * mid_g + 0.018 * fine_g;
-        value = value * (1.0 - 0.715 * seam) + 0.40 * stud;
+        // Attenuation here precedes gamma expansion. Keep fasteners and physical slots.
+        float ink = 0.715 - 0.155 * smoothstep(0.30, 0.80, -local_z);
+        value = value * (1.0 - ink * seam) + 0.40 * stud;
         sp = sp * (1.0 - 0.87 * seam) + 0.31 * stud;
         rough += 0.17 * seam - 0.34 * stud;
         rgb = value * vec3(1.0, 0.856 + 0.144 * lip, 0.719 + 0.28 * lip);
@@ -1011,7 +1014,8 @@ void ghost_pbr_eval(
         rough = mix(rough, 0.339 + 0.093 * brushed, collar_trim);
 
         // Dark recessed panel seams & bolt collars
-        rgb = mix(rgb, vec3(0.054, 0.038, 0.073), groove);
+        float ink = 1.0 - 0.20 * smoothstep(0.30, 0.80, -local_z);
+        rgb = mix(rgb, vec3(0.054, 0.038, 0.073), ink * groove);
         spec = mix(spec, vec3(0.018, 0.015, 0.021), groove);
         rough = mix(rough, 0.68, groove);
 
