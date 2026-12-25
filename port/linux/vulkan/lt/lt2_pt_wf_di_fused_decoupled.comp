@@ -45,6 +45,7 @@ layout(local_size_x = 8, local_size_y = 8) in;
 //   bit 5 (32):  REGIR            - compile World-Space ReGIR 2-cascade clipmap O(1) lookup
 //   bit 6 (64):  HAS_SUN          - compile sun shadow ray emission & outdoor_sun_dom
 //   bit 7 (128): LEGACY_SURF_PREV - fallback to 16 B/px WF_IMG_DI_SURF_PREV (0 = canonical 8 B/px REBLUR_GUIDE_PREV)
+//   bit 8 (256): HALF_RES         - compile quad_di / half_res_buf / half_mat paths (0 = canonical full/checker compose_rr)
 layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0xFFFFFFFFu;
 #define SPEC_RR_GUIDES         ((LT2_SPEC_FLAGS & 1u) != 0u)
 #define SPEC_PRIM_RAD          ((LT2_SPEC_FLAGS & 2u) != 0u)
@@ -54,6 +55,7 @@ layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0xFFFFFFFFu;
 #define SPEC_REGIR             ((LT2_SPEC_FLAGS & 32u) != 0u)
 #define SPEC_HAS_SUN           ((LT2_SPEC_FLAGS & 64u) != 0u)
 #define SPEC_LEGACY_SURF_PREV  ((LT2_SPEC_FLAGS & 128u) != 0u)
+#define SPEC_HALF_RES          ((LT2_SPEC_FLAGS & 256u) != 0u)
 // Compile-time invariants when specialized (bit 31 clear; pt_wavefront.c):
 //   - SPEC_PRIM_RAD_ALWAYS => prim_rad == true && default_light == false (fused DI never runs default_light)
 //   - SPEC_RR_ALWAYS / SPEC_RR_NEVER => exact compile-time rr; SPEC_RR_GUIDES_ALWAYS => exact fuse_rr_guides
@@ -66,6 +68,7 @@ const bool SPEC_REGIR_ALWAYS     = (LT2_SPEC_FLAGS & 0x80000020u) == 32u;
 #define PT_DI_IS_RR            (SPEC_RR_ALWAYS || (!SPEC_RR_NEVER && (own.seed.w & WF_FLAG_RR) != 0u))
 #define PT_DI_RR_GUIDES_ALWAYS SPEC_RR_GUIDES_ALWAYS
 #define PT_DI_USE_GUIDE_PREV   (!SPEC_LEGACY_SURF_PREV)
+#define PT_DI_HALF_RES_ALLOWED (SPEC_HALF_RES && !PT_DI_IS_RR)
 
 // 1.5 KB 0-cycle 8x8 LDS tile for spatial reuse (zero VRAM neighbor reads, zero ray-compaction LDS).
 shared uvec4 s_di_surf[64];
@@ -113,7 +116,7 @@ void main()
     uvec2 swz_gid = swz_wg * gl_WorkGroupSize.xy + gl_LocalInvocationID.xy;
 
     bool checker = (own.seed.w & WF_FLAG_CHECKER_DI) != 0u;
-    bool quad_di = !PT_DI_IS_RR && (own.seed.w & WF_FLAG_QUAD_DI) != 0u;
+    bool quad_di = SPEC_HALF_RES && !PT_DI_IS_RR && (own.seed.w & WF_FLAG_QUAD_DI) != 0u;
     ivec2 half_size = (pass.rectangle.zw - pass.rectangle.xy + 1) >> 1;
     int px_y = int(swz_gid.y) + int(own.wf.x);
     int px_par = checker ? wf_checker_parity(px_y, own.seed.x) : 0;
@@ -138,9 +141,10 @@ void main()
             return;
     }
 
-    di_unpack_checker_partner(swz_gid, px_y, px_par, int(own.wf.y), in_stripe,
-        checker, quad_di, rr_guides);
-    bool write_half_mat = !PT_DI_IS_RR && (own.read.w & WF_READ_FLAG_HALF_MAT) != 0;
+    if (SPEC_HALF_RES || SPEC_RR_GUIDES)
+        di_unpack_checker_partner(swz_gid, px_y, px_par, int(own.wf.y), in_stripe,
+            checker, quad_di, rr_guides);
+    bool write_half_mat = SPEC_HALF_RES && !PT_DI_IS_RR && (own.read.w & WF_READ_FLAG_HALF_MAT) != 0;
     if (write_half_mat && checker && !quad_di && !in_stripe && ((px_y - pass.rectangle.y) & 1) == 0)
     {
         ivec2 partner = ivec2(pass.rectangle.x + (int(swz_gid.x) << 1) + (px_par ^ 1), px_y);
@@ -256,7 +260,8 @@ void main()
                     uvec2 n_res[2];
                     ivec2 wg_base = ivec2(swz_wg * gl_WorkGroupSize.xy);
                     ivec2 cur_qoff = wf_quad_offset(own.seed.x);
-                    for (int tap = 0; tap < 2; ++tap)
+                    int n_taps = ((own.seed.w & PT_FLAG_INTEGRATED_TIER) != 0u && valid0 && M0 >= 12u) ? 1 : 2;
+                    for (int tap = 0; tap < n_taps; ++tap)
                     {
                         uint rbits = wf_next(h);
                         int dx = int(rbits & 7u) - 3;

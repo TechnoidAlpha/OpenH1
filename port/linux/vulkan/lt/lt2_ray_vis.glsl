@@ -152,53 +152,79 @@ vec3 lt2_ray_vis_fused_glass(vec3 origin, vec3 d, float t_max, bool has_glass)
 }
 
 // Tier 3 (path-skipping): Opaque + cutout + tinted-glass transmittance with owner/carrier skip
-// and emitter self-hit tolerance. Fast-paths !has_skip to fused single-traversal while reusing a
-// single lexical rayQueryEXT handle to minimize VGPR/RT-stack allocation on RADV Wave32.
+// and emitter self-hit tolerance. Unifies the !has_skip fast path, 4-hop skip loop, and glass
+// pass behind ONE lexical rayQueryEXT traversal (1 iteration with TerminateOnFirstHitEXT when
+// !has_skip; up to 4 opaque hops + 1 glass pass when has_skip) to cut BVH ISA & VGPR bloat 3x.
 vec3 lt2_ray_vis_path_fused_glass(vec3 origin, vec3 d, float t_max, uvec3 skip, uint emitter, bool has_glass)
 {
     bool has_skip = (skip.x != 0u || skip.y != 0u || skip.z != 0u || emitter != 0u);
-    rayQueryEXT q;
-    if (!has_skip)
-    {
-        uint mask = wf_ray_mask | (has_glass ? LT2_PATH_MASK_GLASS : 0u);
-        vec3 through = vec3(1.0);
-        LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsTerminateOnFirstHitEXT, mask, origin, 0.0, d, t_max))
-        {
-            vec3 let_through;
-            if (lt2_ray_vis_glass_candidate(q, has_glass, let_through))
-                rayQueryConfirmIntersectionEXT(q);
-            else if (has_glass)
-                through *= let_through;
-        }
-        return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT
-            ? through : vec3(0.0);
-    }
+    bool glass_only = false;
     float t_min = 0.0;
     float t_end = t_max;
-    for (uint hop = 0u; hop < 4u; ++hop)
+    vec3 through = vec3(1.0);
+    rayQueryEXT q;
+    for (uint hop = 0u; hop < 5u; ++hop)
     {
-        LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsNoneEXT, wf_ray_mask, origin, t_min, d, t_max))
+        uint rq_flags = glass_only
+            ? gl_RayFlagsCullOpaqueEXT
+            : (has_skip ? gl_RayFlagsNoneEXT : gl_RayFlagsTerminateOnFirstHitEXT);
+        uint rq_mask = glass_only
+            ? LT2_PATH_MASK_GLASS
+            : (wf_ray_mask | ((!has_skip && has_glass) ? LT2_PATH_MASK_GLASS : 0u));
+        bool allow_glass = glass_only || (!has_skip && has_glass);
+        LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, rq_flags, rq_mask, origin, t_min, d, t_end))
         {
-            uint c_cust = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false));
-            uint c_inst = uint(rayQueryGetIntersectionInstanceIdEXT(q, false));
-            if (lt2_walk_skipped(c_cust, skip) ||
-                (wf_emitter_match(c_inst, emitter) &&
-                 rayQueryGetIntersectionTEXT(q, false) >= t_max - 0.12))
-                continue;
-            vec3 unused_t;
-            if (lt2_ray_vis_glass_candidate(q, false, unused_t))
-                rayQueryConfirmIntersectionEXT(q);
+            if (has_skip && !glass_only)
+            {
+                uint c_cust = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, false));
+                uint c_inst = uint(rayQueryGetIntersectionInstanceIdEXT(q, false));
+                if (lt2_walk_skipped(c_cust, skip) ||
+                    (wf_emitter_match(c_inst, emitter) &&
+                     rayQueryGetIntersectionTEXT(q, false) >= t_max - 0.12))
+                    continue;
+            }
+            vec3 let_through;
+            if (lt2_ray_vis_glass_candidate(q, allow_glass, let_through))
+            {
+                if (!glass_only)
+                    rayQueryConfirmIntersectionEXT(q);
+            }
+            else if (allow_glass)
+            {
+                through *= let_through;
+            }
         }
+        if (!has_skip || glass_only)
+            return (glass_only || rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+                ? through : vec3(0.0);
         if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT)
-            break;
+        {
+            if (!has_glass)
+                return vec3(1.0);
+            glass_only = true;
+            t_min = 0.0;
+            continue;
+        }
         uint h_cust = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(q, true));
         uint h_inst = uint(rayQueryGetIntersectionInstanceIdEXT(q, true));
         float t_hit = rayQueryGetIntersectionTEXT(q, true);
         if (lt2_walk_skipped(h_cust, skip))
         {
             t_min = t_hit + max(0.002, t_hit * 1.0e-4);
-            if (!(t_min < t_max))
-                break;
+            if (!(t_min < t_end))
+            {
+                if (!has_glass)
+                    return vec3(1.0);
+                glass_only = true;
+                t_min = 0.0;
+            }
+            else if (hop == 3u)
+            {
+                if (!has_glass)
+                    return vec3(1.0);
+                glass_only = true;
+                t_min = 0.0;
+            }
             continue;
         }
         if (wf_emitter_match(h_inst, emitter))
@@ -206,20 +232,15 @@ vec3 lt2_ray_vis_path_fused_glass(vec3 origin, vec3 d, float t_max, uvec3 skip, 
             if (t_hit >= t_max - 0.12)
             {
                 t_end = t_hit;
-                break;
+                if (!has_glass)
+                    return vec3(1.0);
+                glass_only = true;
+                t_min = 0.0;
+                continue;
             }
             return vec3(0.0);
         }
         return vec3(0.0);
-    }
-    if (!has_glass)
-        return vec3(1.0);
-    vec3 through = vec3(1.0);
-    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene, gl_RayFlagsCullOpaqueEXT, LT2_PATH_MASK_GLASS, origin, 0.0, d, t_end))
-    {
-        vec3 let_through;
-        if (!lt2_ray_vis_glass_candidate(q, true, let_through))
-            through *= let_through;
     }
     return through;
 }

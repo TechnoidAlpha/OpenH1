@@ -777,7 +777,7 @@ void pt_registry_prepare(int pt_on, int wavefront, int rr_capable, int prefer_wa
 				const char *inline_env = getenv("HALO_PT_SER_INLINE_RAYGEN");
 
 				xgpu_vulkan_capabilities(&ser_caps);
-				rr_checker_on = rr_capable && checker_di_on &&
+				rr_checker_on = (rr_capable || !restir_active) && checker_di_on &&
 					(cfg->rr_checker_di >= 0 ? cfg->rr_checker_di : !ser_caps.pt_recommended);
 				ser_inline_on = ser_ready && rr_capable && fused_resolve_on && !restir_active &&
 					!rr_checker_on && !sort_active && !ser_di_unified_on && cfg->spp_auto &&

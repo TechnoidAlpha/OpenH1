@@ -571,6 +571,7 @@ int pt_wf_di_dispatch_stripe(struct xgpu_vulkan_lt2_frame *frame, const struct p
 		return 0;
 	if (di->use_fused_decoupled_di)
 	{
+		uint32_t half_res_spec = (di->use_quad_di || di->half_res_buf || di->use_half_mat) ? 256u : 0u;
 		uint32_t fused_dec_spec = (di->fuse_rr_guides ? 1u : 0u) |
 			(di->use_fused_resolve ? 2u : 0u) |
 			(di->use_inline_di_vis ? 4u : 0u) |
@@ -579,10 +580,10 @@ int pt_wf_di_dispatch_stripe(struct xgpu_vulkan_lt2_frame *frame, const struct p
 			(di->use_regir ? 32u : 0u) |
 			(has_sun ? 64u : 0u);
 
-		if (!di->use_guide_prev)
+		if (!di->use_guide_prev || half_res_spec)
 		{
 			snprintf(di_shade_key, sizeof(di_shade_key), "lt2_pt_wf_di_fused_decoupled.comp@%x",
-				fused_dec_spec | 128u);
+				fused_dec_spec | (!di->use_guide_prev ? 128u : 0u) | half_res_spec);
 			di_shade_kernel = di_shade_key;
 		}
 		else

@@ -225,12 +225,13 @@ int pt_wf_ensure_images(struct xgpu_vulkan_lt2_frame *frame, int rr,
 		int adaptive_cfg = pt_config_get()->adaptive_rate;
 		int native_4k_auto_chk = (uint64_t)frame->width * (uint64_t)frame->height >= 4000000ull &&
 			adaptive_cfg != 0 && lt2_pt.samples == 0;
+		int compose_rr_path = rr || (!half_res && !lt2_pt.restir_gi_on && !lt2_pt.restir_spec_on);
 
-		rr_checker_di = rr && lt2_pt.fused_resolve_on && lt2_pt.unified_di_on && lt2_pt.checker_di_on &&
+		rr_checker_di = compose_rr_path && lt2_pt.fused_resolve_on && lt2_pt.unified_di_on && lt2_pt.checker_di_on &&
 			!lt2_photo_mode.active && !lt2_pt.reference && frame->scale == 1 && !lt2_pt.probe_xy &&
 			xgpu_vulkan_lt2_pt_native_gbuffer() &&
 			(lt2_pt.rr_checker_di_on > 0 ||
-			 (lt2_pt.rr_checker_di_on < 0 && (!caps.pt_recommended || native_4k_auto_chk)));
+			 (lt2_pt.rr_checker_di_on < 0 && (!caps.pt_recommended || (rr && native_4k_auto_chk))));
 	}
 	checker_di = (half_res || rr_checker_di) && lt2_pt.checker_di_on;
 	quad_di = half_res && checker_di && !lt2_photo_mode.active && xgpu_vulkan_lt2_pt_native_gbuffer() &&

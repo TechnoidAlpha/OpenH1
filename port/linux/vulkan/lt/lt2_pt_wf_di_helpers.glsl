@@ -852,8 +852,8 @@ void di_emit_decoupled_vis_v2(PtVertex v, vec3 origin, ivec2 pixel, ivec2 di_px,
     {
         WfUnifiedEval ev;
         vec3 diff_share, spec_brdf;
-        if (wf_unified_eval_static_shaded(v, chosen_idx, count,
-                unpackUnorm2x16(chosen_u_pack), ev, diff_share, spec_brdf))
+        if (di_eval_static_shaded_ctx(v, di_brdf_ctx_init(v), chosen_idx, count,
+                unpackUnorm2x16(chosen_u_pack), wf_hot_lamps_ready(), ev, diff_share, spec_brdf))
         {
             if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && ev.target > 0.0)
                 W_final = min(W_final, min(4.0 * ev.bound, 16.0) / max(ev.target, 1.0e-6));
@@ -1164,8 +1164,8 @@ void di_emit_inline_vis(PtVertex v, vec3 origin, ivec2 pixel, ivec2 di_px, uvec2
     {
         WfUnifiedEval ev;
         vec3 diff_share, spec_brdf;
-        if (wf_unified_eval_static_shaded(v, chosen_idx, count,
-                unpackUnorm2x16(chosen_u_pack), ev, diff_share, spec_brdf))
+        if (di_eval_static_shaded_ctx(v, di_brdf_ctx_init(v), chosen_idx, count,
+                unpackUnorm2x16(chosen_u_pack), wf_hot_lamps_ready(), ev, diff_share, spec_brdf))
         {
             if ((own.seed.w & WF_FLAG_PLAYABLE) != 0u && ev.target > 0.0)
                 W_final = min(W_final, min(4.0 * ev.bound, 16.0) / max(ev.target, 1.0e-6));

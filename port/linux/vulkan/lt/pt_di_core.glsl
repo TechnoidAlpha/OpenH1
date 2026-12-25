@@ -167,6 +167,8 @@ void di_spatial_mis_2tap(PtVertex v, uint count,
     float m0_sum = fM0 / fMtot;
     float chosen_bound = 0.0;
     bool playable = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
+    bool hot_ok = wf_hot_lamps_ready();
+    DiBrdfCtx v_ctx = di_brdf_ctx_init(v);
 
     for (int i = 0; i < n_count; ++i)
     {
@@ -195,7 +197,7 @@ void di_spatial_mis_2tap(PtVertex v, uint count,
             float p_i_of_0 = 0.0;
             float unused_b0;
             if (cls0 == WF_DI_CLASS_STATIC)
-                wf_unified_eval_static_target(vq, idx0, count, unpackUnorm2x16(u0_pack), p_i_of_0, unused_b0);
+                di_eval_static_target_ctx(vq, di_brdf_ctx_init(vq), idx0, count, unpackUnorm2x16(u0_pack), hot_ok, p_i_of_0, unused_b0);
             float denom0 = fM0 * target0 + fMnbr * p_i_of_0;
             m0_sum += (fMi / fMtot) * (denom0 > 0.0 ? (fM0 * target0 / denom0) : 1.0);
         }
@@ -207,7 +209,7 @@ void di_spatial_mis_2tap(PtVertex v, uint count,
         {
             uint rn_u16 = wf_di_rg32_u16(rn[i]);
             float t_0_of_i, b_0_of_i;
-            if (wf_unified_eval_static_target(v, idx_n, count, unpackUnorm2x16(rn_u16), t_0_of_i, b_0_of_i))
+            if (di_eval_static_target_ctx(v, v_ctx, idx_n, count, unpackUnorm2x16(rn_u16), hot_ok, t_0_of_i, b_0_of_i))
             {
                 float ncap = playable
                     ? min(4.0 * b_0_of_i, 16.0)

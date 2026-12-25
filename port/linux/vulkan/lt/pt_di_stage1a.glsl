@@ -29,6 +29,9 @@
 #ifndef PT_DI_USE_GUIDE_PREV
 #define PT_DI_USE_GUIDE_PREV false
 #endif
+#ifndef PT_DI_HALF_RES_ALLOWED
+#define PT_DI_HALF_RES_ALLOWED (!PT_DI_IS_RR)
+#endif
 
 #ifndef PT_DI_CAMERA_STILL_DEFINED
 #define PT_DI_CAMERA_STILL_DEFINED
@@ -444,8 +447,11 @@ bool di_stage1a_lamp_draw(uint k, vec3 p, vec3 n, vec3 flat_n, inout vec2 xi,
             vec3 e3 = e2 - e1;
             extent2 = max(dot(e1, e1), max(dot(e2, e2), dot(e3, e3)));
         }
+        bool integrated_tier_arvo = (own.seed.w & PT_FLAG_INTEGRATED_TIER) != 0u;
         float arvo_thresh = fast_arvo
-            ? max(2.0 * max(area, 1.0e-6), 0.5 * extent2)
+            ? (integrated_tier_arvo
+                ? max(1.0 * max(area, 1.0e-6), 0.25 * extent2)
+                : max(2.0 * max(area, 1.0e-6), 0.5 * extent2))
             : max(6.0 * max(area, 1.0e-6), 2.0 * extent2);
         float drawn = 1.0;
         float b1_tri = 0.0, b2_tri = 0.0;
@@ -676,7 +682,7 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
 
     bool rr_guides = PT_DI_RR_GUIDES_ALWAYS || (spec_rr_guides && (own.seed.w & WF_FLAG_RR_GUIDES) != 0u);
     ivec2 half_px = (pixel - pass.rectangle.xy) >> 1;
-    bool half_res_buf = !PT_DI_IS_RR && (own.seed.w & WF_FLAG_HALF_RES_BUF) != 0u;
+    bool half_res_buf = PT_DI_HALF_RES_ALLOWED && (own.seed.w & WF_FLAG_HALF_RES_BUF) != 0u;
     bool is_half_anchor = half_res_buf && (quad_di ||
         (((pixel.y - pass.rectangle.y) & 1) == 0 && (checker || ((pixel.x - pass.rectangle.x) & 1) == 0)));
 
@@ -1008,11 +1014,24 @@ bool di_decode_and_temporal(ivec2 pixel, uvec2 swz_wg, bool in_bounds,
                     // or mirror-smooth (r < 0.16) glossy lamp-dense surfaces; converged satin walls
                     // (bsp_stable && M >= 12 && r >= 0.16) already have 12-16 temporal samples and
                     // converge cleanly at 4 stratified draws (-0.27 ms on 4K c40_hall, PSNR 37.1 dB).
+                    bool integrated_tier_di = (own.seed.w & PT_FLAG_INTEGRATED_TIER) != 0u;
                     bool glossy_dense = (count > 256u) && (surf.y & WF_SURF_FLAG_HAS_MAT) != 0u &&
                         (v.roughness < 0.16 || (v.roughness < 0.35 && prev_M_hint < 12u));
-                    draws = (bsp_stable && prev_M_hint >= 8u && !glossy_dense)
-                        ? ((count > 256u) ? 4 : 2)
-                        : ((count > 256u) ? 8 : 4);
+                    if (integrated_tier_di)
+                    {
+                        // Unbiased power-of-2 stratified ReGIR draws on integrated GPUs (!pt_recommended):
+                        // ReGIR already pre-importance-sampled the top 16 visible lamps per 3D cell with
+                        // online visibility feedback, and ReSTIR temporal+spatial multiplies effective SPP 16-32x.
+                        draws = (bsp_stable && prev_M_hint >= 8u && !glossy_dense)
+                            ? 2
+                            : ((count > 256u) ? 4 : 2);
+                    }
+                    else
+                    {
+                        draws = (bsp_stable && prev_M_hint >= 8u && !glossy_dense)
+                            ? ((count > 256u) ? 4 : 2)
+                            : ((count > 256u) ? 8 : 4);
+                    }
                 }
                 else if (count > 512u)
                 {

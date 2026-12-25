@@ -806,7 +806,7 @@ int pt_wf_trace(struct xgpu_vulkan_lt2_frame *frame, const uint32_t groups[3], i
 	use_fused_resolve = lt2_pt.fused_resolve_on && lt2_pt.unified_di_on && stripe_h >= rect_h &&
 		(!rr || (fuse_rr_guides && fuse_compose_ready));
 	use_half_resolve = half_res_buf && use_fused_resolve && (use_restir_gi || use_restir_spec);
-	use_checker_di = (use_half_resolve || (rr && use_fused_resolve && !use_restir_gi && !use_restir_spec)) &&
+	use_checker_di = (use_half_resolve || (use_fused_resolve && !use_restir_gi && !use_restir_spec)) &&
 		lt2_pt.checker_di_on && lt2_pt.di_checker;
 	use_quad_di = use_half_resolve && use_checker_di && lt2_pt.di_quad;
 
