@@ -207,6 +207,138 @@ void sn_status_window(
 
 // ---------- Main Sniper R9 procedural PBR evaluation (surface.frag:783-1079)
 
+// Shared by the legacy FP path and the R9 atlas. 'at' is in study texels.
+void sn_r9_faceplate(vec2 at, vec2 fw_uv, vec3 n, vec3 U, vec3 B, vec3 view_dir,
+                     float inv_du_m, float inv_dv_m, float plate, float gritB,
+                     inout vec3 diff, inout vec3 spec, inout vec3 f90, inout vec3 em,
+                     inout float rough, inout vec3 mapped)
+{
+    vec2 uv = at / 512.0;
+    float px_at = max(fw_uv.x, fw_uv.y) * 512.0;
+    vec2 q = at - vec2(381.6, 484.96);
+    float dial = length(at - vec2(340.6, 483.6)) - 7.96;
+    float scope = sn_rect(at - vec2(378.1, 483.5), vec2(25.62, 7.78), 1.55);
+    vec2 ip = at - vec2(420.45, 483.1);
+    float ir = sn_rect(ip, vec2(7.85, 7.72), ip.y < 0.0 ? 7.70 : 0.52);
+    float display = min(dial, scope);
+    float bezel = min(display, ir);
+    float glass = sn_inside(display, px_at);
+    float sensor = sn_inside(ir, px_at);
+    float pane = max(glass, sensor);
+    float seal = sn_stroke(bezel - 0.16, 0.42, px_at);
+    float turned = sn_stroke(bezel - 0.88, 0.38, px_at);
+    float channel = sn_stroke(bezel - 1.53, 0.31, px_at);
+
+    // Recessed hex-socket fasteners + "+ / -" and "IR" stencil markings
+    vec2 p = at - vec2(340.45, 502.0);
+    vec2 b = vec2(mod(p.x + 9.34, 18.68) - 9.34, p.y);
+    float row = plate * (1.0 - smoothstep(31.0, 34.0, abs(p.x - 28.0)));
+    float seat = sn_stroke(length(b) - 3.22, 0.53, px_at) * row;
+    float head = sn_inside(length(b) - 2.68, px_at) * row;
+    float rim = sn_stroke(length(b) - 2.32, 0.28, px_at) * row;
+    vec2 a = abs(b);
+    float socket = sn_inside(max(dot(a, vec2(0.866, 0.5)), a.y) - 0.96, px_at) * row;
+    float plus = min(sn_rect(b - vec2(-2.52, -6.4), vec2(1.32, 0.32), 0.12),
+                     sn_rect(b - vec2(-2.52, -6.4), vec2(0.31, 1.37), 0.12));
+    float minus = sn_rect(b - vec2(2.52, -6.4), vec2(1.18, 0.32), 0.12);
+    float ink = sn_inside(min(plus, minus), px_at) * row;
+
+    vec2 label = at - vec2(420.45, 496.2);
+    float I_ch = sn_rect(label - vec2(-2.45, 0.0), vec2(0.36, 1.94), 0.08);
+    float R_ch = min(sn_rect(label - vec2(-0.54, 0.0), vec2(0.34, 1.94), 0.08),
+                     abs(sn_rect(label - vec2(0.72, -0.87), vec2(1.29, 0.89), 0.58)) - 0.29);
+    R_ch = min(R_ch, sn_join_dist(label, vec2(0.74, 0.04), vec2(2.33, 1.68)) - 0.35);
+    ink = max(ink, sn_inside(min(I_ch, R_ch), px_at));
+
+    float stain = sn_grain(uv * 0.102, fw_uv * 0.102);
+    vec3 fine_g = sn_grain_grad(uv * vec2(0.58, 0.89), fw_uv * vec2(0.58, 0.89));
+    float fine = fine_g.x;
+    float etch = sn_grain(uv * vec2(0.56, 0.105), fw_uv * vec2(0.56, 0.105));
+    float scratch = sn_stroke(sn_join_dist(q, vec2(6.0, 13.0), vec2(12.0, 17.0)), 0.075, px_at)
+                  + sn_stroke(sn_join_dist(q, vec2(-34.0, -16.0), vec2(-31.0, -19.0)), 0.11, px_at);
+    float burnish = clamp(0.14 + 0.46 * stain + 0.45 * fine + 0.47 * etch, 0.0, 1.0);
+    float scuff = (0.56 * turned + 0.81 * rim + 0.74 * scratch) * burnish;
+    float aoFace = (1.0 - 0.78 * channel) * (1.0 - 0.76 * seal) * (1.0 - 0.91 * seat);
+
+    vec3 face = vec3(0.009, 0.011, 0.015) * (0.95 + 0.13 * stain + 0.11 * fine + 0.06 * gritB);
+    face = mix(face, vec3(0.051, 0.054, 0.056) * (1.0 + 0.22 * etch + 0.38 * rim), head);
+    face += vec3(0.041, 0.044, 0.046) * scuff + vec3(0.009, 0.011, 0.014) * turned;
+    face = mix(face, vec3(0.0018, 0.002, 0.003), socket);
+    face = mix(face, vec3(0.245, 0.248, 0.224), ink * (0.92 + 0.13 * fine));
+
+    // Optical parallax refraction into dial, wide screen & ruby IR collector
+    vec3 V = sn_safe_norm(view_dir, n);
+    vec2 slope = clamp((at - vec2(378.1, 483.5)) / vec2(25.62, 7.78), -1.0, 1.0) * vec2(0.006, 0.014);
+    if (dial < scope)
+        slope = (at - vec2(340.6, 483.6)) * 0.006;
+    if (ir < display)
+        slope = ip * 0.0095;
+    vec3 clearN = sn_safe_norm(n + U * slope.x + B * slope.y, n);
+    float cosI = clamp(dot(V, clearN), 0.0, 1.0);
+    float eta = mix(1.495, 1.53, sensor);
+    vec3 ray = refract(-V, clearN, 1.0 / eta);
+    float cosT = max(0.40, -dot(ray, clearN));
+    float mm = 1.32 + 0.41 * sensor;
+    vec2 thick = mm * vec2(dot(ray, U), dot(ray, B)) / cosT;
+    vec3 exitRay = refract(ray, n, eta);
+    vec2 gap = (1.15 + sensor * 1.18) * vec2(dot(exitRay, U), dot(exitRay, B)) / max(0.34, -dot(exitRay, n));
+    vec2 rear = at + thick + gap;
+
+    float tube = length(rear - vec2(340.6, 483.6)) - 7.96;
+    float screen = sn_rect(rear - vec2(378.1, 483.5), vec2(25.62, 7.78), 1.55);
+    vec2 red = rear - vec2(420.45, 483.1);
+    float redWall = sn_rect(red, vec2(7.85, 7.72), red.y < 0.0 ? 7.70 : 0.52);
+    float rearD = min(redWall, min(tube, screen));
+    float visible = 1.0 - smoothstep(-1.00, -0.58, rearD);
+    float edgeGlass = 1.0 - smoothstep(0.04, 0.68, abs(bezel + 0.38));
+
+    float reflectance = pow((eta - 1.0) / (eta + 1.0), 2.0);
+    float reflectOuter = reflectance + (1.0 - reflectance) * pow(1.0 - cosI, 5.0);
+    float reflectInner = reflectance + (1.0 - reflectance) * pow(1.0 - cosT, 5.0);
+    vec3 medium = mix(vec3(0.085, 0.020, 0.052), vec3(0.192, 1.34, 1.02), sensor);
+    vec3 tau = exp(-medium * mm / cosT);
+    vec3 rt = tau * tau;
+    vec3 multiple = 1.0 / max(1.0 - rt * reflectOuter * reflectInner, vec3(0.05));
+    vec3 trans = tau * (1.0 - reflectOuter) * (1.0 - reflectInner) * multiple;
+
+    float iris = length(red - vec2(0.0, -0.05));
+    float annulus = sn_stroke(iris - 4.32, 0.25, px_at);
+    float ringIR = sn_stroke(iris - 5.17, 0.12, px_at);
+    float lens = 1.0 - smoothstep(3.20, 4.18, iris);
+    float concavity = 0.33 + 0.67 * smoothstep(0.0, 7.0, iris);
+    vec3 ruby = vec3(0.274, 0.086, 0.079) * concavity * (1.0 - 0.77 * lens)
+              + vec3(0.167, 0.046, 0.025) * (annulus + 0.48 * ringIR);
+    float innerLip = sn_stroke(rearD + 1.24, 0.14, px_at);
+    vec3 phosphor = vec3(0.0022, 0.0075, 0.0048) * (1.0 + 0.27 * fine);
+    vec3 backing = mix(phosphor, ruby, sensor);
+    vec3 wall = vec3(0.0046, 0.005, 0.0058) + vec3(0.026, 0.029, 0.032) * sn_stroke(rearD + 0.52, 0.17, px_at);
+    vec3 cavity = mix(wall, backing, visible) + innerLip * vec3(0.013, 0.017, 0.013);
+
+    face = mix(face * aoFace, cavity * rt * multiple, pane);
+    diff = mix(diff, face, plate);
+
+    vec3 f0_p = mix(vec3(0.024, 0.026, 0.030), vec3(0.105, 0.112, 0.122), turned);
+    f0_p = mix(f0_p, vec3(0.205, 0.215, 0.230), head);
+    f0_p = (f0_p + vec3(0.082) * scuff) * aoFace * (1.0 - 0.95 * socket);
+    vec3 glassF0 = vec3(reflectance) * vec3(0.91, 0.96, 1.05)
+                 + rt * multiple * reflectInner * (1.0 - reflectOuter) * (1.0 - reflectOuter);
+    glassF0 += vec3(0.045, 0.033, 0.026) * sensor * lens + vec3(0.024) * edgeGlass;
+    spec = mix(spec, mix(f0_p, glassF0, pane), plate);
+    f90 = mix(f90, mix(vec3(0.265 + 0.35 * head) * aoFace, vec3(0.985), pane), plate);
+
+    float satin = 0.492 + 0.061 * stain + 0.052 * fine - 0.12 * turned - 0.16 * head - 0.10 * scuff + 0.21 * socket;
+    rough = mix(rough, mix(satin, 0.105 + 0.018 * fine + 0.021 * sensor + 0.04 * edgeGlass, pane), plate);
+
+    float sweep = exp(-0.079 * pow(abs(rear.y - 483.5), 2.0));
+    float bounce = exp(-0.88 * abs(display + 0.74)) * (0.14 + 0.86 * sweep);
+    float fringe = exp(-1.35 * abs(display - 0.22));
+    em += vec3(0.0018, 0.029, 0.007) * trans * (glass * (0.28 + 0.38 * visible * sweep) + 1.33 * bounce + 0.33 * fringe) * plate;
+
+    vec2 panel_dh = (0.000006 * (1.0 - pane) * fine_g.yz * vec2(0.58, 0.89)) * 1890.0 * vec2(inv_du_m, inv_dv_m);
+    vec3 panelN = sn_bump_tilt(n, U, B, panel_dh);
+    mapped = sn_safe_norm(mix(mapped, mix(panelN, clearN, pane), plate), n);
+}
+
 void fp_sniper_r9_eval(
     int profile,
     bool has_local,
@@ -497,128 +629,8 @@ void fp_sniper_r9_eval(
     // 5. Rear scope faceplate: dual optical panes, ruby IR collector, hex fasteners & stencil ink (surface.frag:961-1077)
     if (!is_grip && plate > 0.001)
     {
-        vec2 q = at - vec2(381.6, 484.96);
-        float dial = length(at - vec2(340.6, 483.6)) - 7.96;
-        float scope = sn_rect(at - vec2(378.1, 483.5), vec2(25.62, 7.78), 1.55);
-        vec2 ip = at - vec2(420.45, 483.1);
-        float ir = sn_rect(ip, vec2(7.85, 7.72), ip.y < 0.0 ? 7.70 : 0.52);
-        float display = min(dial, scope);
-        float bezel = min(display, ir);
-        float glass = sn_inside(display, px_at);
-        float sensor = sn_inside(ir, px_at);
-        float pane = max(glass, sensor);
-        float seal = sn_stroke(bezel - 0.16, 0.42, px_at);
-        float turned = sn_stroke(bezel - 0.88, 0.38, px_at);
-        float channel = sn_stroke(bezel - 1.53, 0.31, px_at);
-
-        // Recessed hex-socket fasteners + "+ / -" and "IR" stencil markings
-        vec2 p = at - vec2(340.45, 502.0);
-        vec2 b = vec2(mod(p.x + 9.34, 18.68) - 9.34, p.y);
-        float row = plate * (1.0 - smoothstep(31.0, 34.0, abs(p.x - 28.0)));
-        float seat = sn_stroke(length(b) - 3.22, 0.53, px_at) * row;
-        float head = sn_inside(length(b) - 2.68, px_at) * row;
-        float rim = sn_stroke(length(b) - 2.32, 0.28, px_at) * row;
-        vec2 a = abs(b);
-        float socket = sn_inside(max(dot(a, vec2(0.866, 0.5)), a.y) - 0.96, px_at) * row;
-        float plus = min(sn_rect(b - vec2(-2.52, -6.4), vec2(1.32, 0.32), 0.12),
-                         sn_rect(b - vec2(-2.52, -6.4), vec2(0.31, 1.37), 0.12));
-        float minus = sn_rect(b - vec2(2.52, -6.4), vec2(1.18, 0.32), 0.12);
-        float ink = sn_inside(min(plus, minus), px_at) * row;
-
-        vec2 label = at - vec2(420.45, 496.2);
-        float I_ch = sn_rect(label - vec2(-2.45, 0.0), vec2(0.36, 1.94), 0.08);
-        float R_ch = min(sn_rect(label - vec2(-0.54, 0.0), vec2(0.34, 1.94), 0.08),
-                         abs(sn_rect(label - vec2(0.72, -0.87), vec2(1.29, 0.89), 0.58)) - 0.29);
-        R_ch = min(R_ch, sn_join_dist(label, vec2(0.74, 0.04), vec2(2.33, 1.68)) - 0.35);
-        ink = max(ink, sn_inside(min(I_ch, R_ch), px_at));
-
-        float stain = sn_grain(uv * 0.102, fw_uv * 0.102);
-        vec3 fine_g = sn_grain_grad(uv * vec2(0.58, 0.89), fw_uv * vec2(0.58, 0.89));
-        float fine = fine_g.x;
-        float etch = sn_grain(uv * vec2(0.56, 0.105), fw_uv * vec2(0.56, 0.105));
-        float scratch = sn_stroke(sn_join_dist(q, vec2(6.0, 13.0), vec2(12.0, 17.0)), 0.075, px_at)
-                      + sn_stroke(sn_join_dist(q, vec2(-34.0, -16.0), vec2(-31.0, -19.0)), 0.11, px_at);
-        float burnish = clamp(0.14 + 0.46 * stain + 0.45 * fine + 0.47 * etch, 0.0, 1.0);
-        float scuff = (0.56 * turned + 0.81 * rim + 0.74 * scratch) * burnish;
-        float aoFace = (1.0 - 0.78 * channel) * (1.0 - 0.76 * seal) * (1.0 - 0.91 * seat);
-
-        vec3 face = vec3(0.009, 0.011, 0.015) * (0.95 + 0.13 * stain + 0.11 * fine + 0.06 * gritB);
-        face = mix(face, vec3(0.051, 0.054, 0.056) * (1.0 + 0.22 * etch + 0.38 * rim), head);
-        face += vec3(0.041, 0.044, 0.046) * scuff + vec3(0.009, 0.011, 0.014) * turned;
-        face = mix(face, vec3(0.0018, 0.002, 0.003), socket);
-        face = mix(face, vec3(0.245, 0.248, 0.224), ink * (0.92 + 0.13 * fine));
-
-        // Optical parallax refraction into dial, wide screen & ruby IR collector
-        vec3 V = sn_safe_norm(view_dir, n);
-        vec2 slope = clamp((at - vec2(378.1, 483.5)) / vec2(25.62, 7.78), -1.0, 1.0) * vec2(0.006, 0.014);
-        if (dial < scope)
-            slope = (at - vec2(340.6, 483.6)) * 0.006;
-        if (ir < display)
-            slope = ip * 0.0095;
-        vec3 clearN = sn_safe_norm(n + U * slope.x + B * slope.y, n);
-        float cosI = clamp(dot(V, clearN), 0.0, 1.0);
-        float eta = mix(1.495, 1.53, sensor);
-        vec3 ray = refract(-V, clearN, 1.0 / eta);
-        float cosT = max(0.40, -dot(ray, clearN));
-        float mm = 1.32 + 0.41 * sensor;
-        vec2 thick = mm * vec2(dot(ray, U), dot(ray, B)) / cosT;
-        vec3 exitRay = refract(ray, n, eta);
-        vec2 gap = (1.15 + sensor * 1.18) * vec2(dot(exitRay, U), dot(exitRay, B)) / max(0.34, -dot(exitRay, n));
-        vec2 rear = at + thick + gap;
-
-        float tube = length(rear - vec2(340.6, 483.6)) - 7.96;
-        float screen = sn_rect(rear - vec2(378.1, 483.5), vec2(25.62, 7.78), 1.55);
-        vec2 red = rear - vec2(420.45, 483.1);
-        float redWall = sn_rect(red, vec2(7.85, 7.72), red.y < 0.0 ? 7.70 : 0.52);
-        float rearD = min(redWall, min(tube, screen));
-        float visible = 1.0 - smoothstep(-1.00, -0.58, rearD);
-        float edgeGlass = 1.0 - smoothstep(0.04, 0.68, abs(bezel + 0.38));
-
-        float reflectance = pow((eta - 1.0) / (eta + 1.0), 2.0);
-        float reflectOuter = reflectance + (1.0 - reflectance) * pow(1.0 - cosI, 5.0);
-        float reflectInner = reflectance + (1.0 - reflectance) * pow(1.0 - cosT, 5.0);
-        vec3 medium = mix(vec3(0.085, 0.020, 0.052), vec3(0.192, 1.34, 1.02), sensor);
-        vec3 tau = exp(-medium * mm / cosT);
-        vec3 rt = tau * tau;
-        vec3 multiple = 1.0 / max(1.0 - rt * reflectOuter * reflectInner, vec3(0.05));
-        vec3 trans = tau * (1.0 - reflectOuter) * (1.0 - reflectInner) * multiple;
-
-        float iris = length(red - vec2(0.0, -0.05));
-        float annulus = sn_stroke(iris - 4.32, 0.25, px_at);
-        float ringIR = sn_stroke(iris - 5.17, 0.12, px_at);
-        float lens = 1.0 - smoothstep(3.20, 4.18, iris);
-        float concavity = 0.33 + 0.67 * smoothstep(0.0, 7.0, iris);
-        vec3 ruby = vec3(0.274, 0.086, 0.079) * concavity * (1.0 - 0.77 * lens)
-                  + vec3(0.167, 0.046, 0.025) * (annulus + 0.48 * ringIR);
-        float innerLip = sn_stroke(rearD + 1.24, 0.14, px_at);
-        vec3 phosphor = vec3(0.0022, 0.0075, 0.0048) * (1.0 + 0.27 * fine);
-        vec3 backing = mix(phosphor, ruby, sensor);
-        vec3 wall = vec3(0.0046, 0.005, 0.0058) + vec3(0.026, 0.029, 0.032) * sn_stroke(rearD + 0.52, 0.17, px_at);
-        vec3 cavity = mix(wall, backing, visible) + innerLip * vec3(0.013, 0.017, 0.013);
-
-        face = mix(face * aoFace, cavity * rt * multiple, pane);
-        diff = mix(diff, face, plate);
-
-        vec3 f0_p = mix(vec3(0.024, 0.026, 0.030), vec3(0.105, 0.112, 0.122), turned);
-        f0_p = mix(f0_p, vec3(0.205, 0.215, 0.230), head);
-        f0_p = (f0_p + vec3(0.082) * scuff) * aoFace * (1.0 - 0.95 * socket);
-        vec3 glassF0 = vec3(reflectance) * vec3(0.91, 0.96, 1.05)
-                     + rt * multiple * reflectInner * (1.0 - reflectOuter) * (1.0 - reflectOuter);
-        glassF0 += vec3(0.045, 0.033, 0.026) * sensor * lens + vec3(0.024) * edgeGlass;
-        spec = mix(spec, mix(f0_p, glassF0, pane), plate);
-        f90 = mix(f90, mix(vec3(0.265 + 0.35 * head) * aoFace, vec3(0.985), pane), plate);
-
-        float satin = 0.492 + 0.061 * stain + 0.052 * fine - 0.12 * turned - 0.16 * head - 0.10 * scuff + 0.21 * socket;
-        rough = mix(rough, mix(satin, 0.105 + 0.018 * fine + 0.021 * sensor + 0.04 * edgeGlass, pane), plate);
-
-        float sweep = exp(-0.079 * pow(abs(rear.y - 483.5), 2.0));
-        float bounce = exp(-0.88 * abs(display + 0.74)) * (0.14 + 0.86 * sweep);
-        float fringe = exp(-1.35 * abs(display - 0.22));
-        em += vec3(0.0018, 0.029, 0.007) * trans * (glass * (0.28 + 0.38 * visible * sweep) + 1.33 * bounce + 0.33 * fringe) * plate;
-
-        vec2 panel_dh = (0.000006 * (1.0 - pane) * fine_g.yz * vec2(0.58, 0.89)) * 1890.0 * vec2(inv_du_m, inv_dv_m);
-        vec3 panelN = sn_bump_tilt(n, U, B, panel_dh);
-        mapped = sn_safe_norm(mix(mapped, mix(panelN, clearN, pane), plate), n);
+        sn_r9_faceplate(at, fw_uv, n, U, B, view_dir, inv_du_m, inv_dv_m, plate, gritB,
+                        diff, spec, f90, em, rough, mapped);
     }
 
     out_diff = max(diff, vec3(0.0));

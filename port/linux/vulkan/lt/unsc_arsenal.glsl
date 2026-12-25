@@ -49,11 +49,8 @@ void ua7_finish(uint p,vec3 base,vec4 orm,uint code,vec3 cc,vec3 si,float gain,
         }
     }else if(z==5u){
         if(p==14u){
-            /* SRS99C rear scope ruby IR optical collector (zone 33). */
-            diffuse=vec3(.34,.024,.026)*(.40+.60*mask);
-            f0=vec3(.072,.038,.040);
-            f90=vec3(.98,.82,.82);
-            emission=vec3(.42,.028,.020)*(.35+.65*mask);
+            // Passive fallback for a tag without a valid faceplate chart.
+            diffuse=vec3(.012,.001,.001); f0=vec3(.044); rough=.126;
         }else{
             diffuse=.57*c;f0=vec3(.042);emission=power*mask*c;
         }
@@ -67,9 +64,40 @@ void ua7_finish(uint p,vec3 base,vec4 orm,uint code,vec3 cc,vec3 si,float gain,
 
 }
 #ifndef WAVE7_UNIT
+#include "fp_sniper_finish.glsl"
 void ua7_eval(PbrEvalContext ctx,PbrMatHot hot,PbrMatCold cold,vec2 uv,vec2 dx,vec2 dy,
               bool secondary_diffuse,inout PbrSurface s){
     uint p=hot.astra_prof;
+    // Refined metal, chart 33. Invert the eight-texel gutter transform
+    // from ua7_chart before evaluating the original view-dependent optics.
+    // No baked dome normal or additive IR light is applied to this chart.
+    if(p==14u && uv.x>=.5 && uv.x<1. && uv.y>=0. && uv.y<.5){
+        const vec2 extent=vec2(123.40813306,43.23503471);
+        vec2 chart=clamp((uv*2048.-vec2(1032.,8.))/1008.,0.,1.);
+        vec2 st=vec2(319.88769360,463.35863279)+chart*extent;
+        vec2 grad=extent*(2048./(1008.*512.));
+        vec2 du=dx*grad, dv=dy*grad;
+        vec2 fw=max(abs(du)+abs(dv),vec2(1.e-5));
+        vec3 n=sn_safe_norm(ctx.geo_n,ctx.flat_n);
+        vec3 U,B;
+        float iu,iv;
+        sn_chart_basis(n,ctx.dpx,ctx.dpy,du,dv,ctx.has_derivs,ctx.tbn[0],ctx.tbn[1],U,B,iu,iv);
+        vec2 grainScale=vec2(.916,.799);
+        float grit=sn_grain(st/512.*grainScale,fw*grainScale);
+        vec3 mapped=n;
+        s.diffuse=vec3(0.); s.f0=vec3(0.); s.f90=vec3(0.);
+        s.emission=vec3(0.); s.roughness=.49;
+        sn_r9_faceplate(st,fw,n,U,B,ctx.view_dir,iu,iv,1.,grit,
+                        s.diffuse,s.f0,s.f90,s.emission,s.roughness,mapped);
+        s.roughness=clamp(s.roughness,.085,.94);
+        s.authored_rough=true;
+        s.disable_toksvig=true;
+        if(!secondary_diffuse){
+            if(dot(mapped,ctx.flat_n)<0.) mapped=-mapped;
+            s.normal=dot(mapped,ctx.view_dir)>0.?mapped:ctx.flat_n;
+        }
+        return;
+    }
     uvec3 grid=ua7_layout(p);
     float side=float(grid.y);
     float lod=clamp(log2(max(1.,side*max(length(dx),length(dy)))),0.,log2(side));
