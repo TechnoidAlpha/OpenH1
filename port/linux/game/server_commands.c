@@ -821,7 +821,7 @@ static char const *const settable_settings[] =
 	"network.vote_end_game", "network.votekick_threshold", "network.votekick_percent", "network.votekick_minutes", "network.votekick_ban_minutes", "network.map_share", "network.map_share_upload",
 	"network.public_address", "network.coop_friendly_fire", "network.coop_player_collisions",
 	"network.vehicle_riding", "server.vehicle_riding_override_gametype",
-	"network.coop_ally_friendly_fire", "network.coop_team_wipe", "network.shield_effects", "network.fire_origins",
+	"network.coop_ally_friendly_fire", "network.coop_team_wipe", "network.shield_effects", "network.time_of_day", "network.fire_origins",
 	"network.allow_opence", "network.pings", "network.allow_hit_sounds", "network.allow_headshot_indicator",
 };
 
@@ -909,6 +909,7 @@ static struct
 	{ "network.coop_team_wipe", "auto|revert|respawn", NULL, NULL },
 	{ "network.shield_effects", "stock|glow|light_show|overshield|glow_overshield|light_show_overshield|players", NULL,
 		NULL },
+	{ "network.time_of_day", "default|dawn|morning|noon|golden_hour|sunset|twilight|cycle|players", NULL, NULL },
 };
 
 /* the setting's values (setting_values), NONE if any is taken */

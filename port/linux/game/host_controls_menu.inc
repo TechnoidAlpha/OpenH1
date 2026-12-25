@@ -137,6 +137,9 @@ enum
 	everyone in it, the host's settings reaching each machine as they do */
 	_host_game_lobby_text_chat,
 	_host_game_lobby_voice_chat,
+	/* Path-Traced Time of Day (network.time_of_day, network_time_of_day.c),
+	replicated live to every machine in the match */
+	_host_game_time_of_day,
 	NUMBER_OF_HOST_GAME_ROWS,
 	MAXIMUM_HOST_GAME_ROWS = NUMBER_OF_HOST_GAME_ROWS,
 };
@@ -842,6 +845,12 @@ static void host_game_row_text(short row, wchar_t *label, wchar_t *value, wchar_
 		usnprintf(help, size - 1, L"Everyone in the lobby can hear everyone, before and after a game. "
 			L"Changes at once, for everyone.");
 		break;
+	case _host_game_time_of_day:
+		usnprintf(label, size - 1, L"TIME OF DAY");
+		usnprintf(value, size - 1, L"%S", network_time_of_day_label(network_time_of_day_hosted_choice()));
+		usnprintf(help, size - 1, L"Path-Traced sun and sky lighting for everyone in the match. "
+			L"Day Cycle sweeps live; Players' Own lets each player choose. Changes at once.");
+		break;
 	default:
 		break;
 	}
@@ -1141,6 +1150,13 @@ static void host_game_row_change(struct widget_instance *row_widget, short row, 
 			platform_log("menus: could not write %s to config.toml", setting);
 		break;
 	}
+	case _host_game_time_of_day:
+		if (!network_time_of_day_step_host(step))
+		{
+			ui_play_audio_feedback_sound(SOUND_ERROR);
+			return;
+		}
+		break;
 	default:
 		break;
 	}

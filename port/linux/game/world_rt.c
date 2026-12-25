@@ -51,7 +51,6 @@ nodes move; the instances' colours only as they change.
 #endif
 
 #ifndef HARNESS_H
-#include "photo_mode.h"
 #define XGPU_WORLD_RT_KEYFRAME_UPLOAD 1u
 #define XGPU_WORLD_RT_KEYFRAME_SNAP 2u
 #define XGPU_WORLD_RT_KEYFRAME_STILL 4u
@@ -6107,9 +6106,10 @@ void world_rt_frame(unsigned long frame)
 	}
 	{
 		extern int sky_planets_build_atmo(struct world_rt_sky_atmo *out);
+		extern unsigned int time_of_day_sky_gen(void);
 		void const *cur_bsp = world_rt_current_bsp_ptr();
 		int cur_pass = lt_lights_pass_on() != 0;
-		unsigned int cur_sun_gen = photo_mode_sun_override_gen();
+		unsigned int cur_sun_gen = time_of_day_sky_gen();
 
 		if (!world_rt.sky_atmo_cached_valid ||
 			world_rt.sky_atmo_cached_bsp != cur_bsp ||

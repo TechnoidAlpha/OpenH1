@@ -173,6 +173,8 @@ enum
 	_distributed_message_mcc_admission = 105,
 	/* MCC conversion progress without dispatching incomplete game state. */
 	_distributed_message_mcc_load_progress = 106,
+	/* Path-Traced Time of Day (network_time_of_day.c), host -> clients reliably. */
+	_distributed_message_time_of_day = 107,
 
 	/* the map's riding choice and the host's riding values (network_riding_map.c), reliably from the host.
 	It must stay dispatched before the MCC-only id filter (network_distributed_handle_message), which drops

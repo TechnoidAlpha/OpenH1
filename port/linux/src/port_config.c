@@ -615,6 +615,11 @@ static const struct config_setting config_settings[] =
 		"SHaRC radiance cache, and DLSS Ray Reconstruction where available).\n"
 		"Requires a Vulkan GPU with hardware ray queries and\n"
 		"display.dynamic_lights \"enhanced\"; off elsewhere." },
+	{ "display.time_of_day", _config_string, "\"default\"", "HALO_TIME_OF_DAY", _environment_value, _platform_all,
+		"Path Tracing Time of Day: overrides outdoor sun elevation, warmth,\n"
+		"and physical sky atmosphere offline (or online when the host picks\n"
+		"\"players\"): \"default\", \"dawn\", \"morning\", \"noon\",\n"
+		"\"golden_hour\", \"sunset\", \"twilight\", or \"cycle\" (live sun sweep)." },
 	{ "display.setup_completed", _config_boolean, "false", "HALO_SETUP_COMPLETED", _environment_value,
 		_platform_all,
 		"Whether the first-run visual experience setup has been completed." },
@@ -1521,6 +1526,12 @@ static const struct config_setting config_settings[] =
 		"display.overshield_effect); \"players\": not synced, each player sees\n"
 		"their own settings'. An online co-op game is always each player's own.\n"
 		"SHIELD EFFECTS in Server Setup > Player Options writes its choice here." },
+	{ "network.time_of_day", _config_string, "\"default\"", "HALO_NET_TIME_OF_DAY", _environment_value, _platform_all,
+		"Host: Path-Traced Time of Day for every player in the match:\n"
+		"\"default\" (map's own sun), \"dawn\", \"morning\", \"noon\",\n"
+		"\"golden_hour\", \"sunset\", \"twilight\", \"cycle\" (synced live sun\n"
+		"sweep), or \"players\" (each player's own display.time_of_day).\n"
+		"Locked to \"default\" in Pro 2v2 games. Changed live in Host Controls." },
 	{ "network.fire_origins", _config_boolean, "true", "HALO_NET_FIRE_ORIGINS", _environment_value, _platform_all,
 		"Host: whether a reported hit the shooter's camera had no line of sight\n"
 		"to may still count from where their machine says the shot left, when\n"
@@ -5962,6 +5973,10 @@ static const struct
 	{ "network.coop_friendly_fire", { "off", "on", "shields_only", "explosives_only", NULL }, NULL },
 	{ "network.shield_effects", { "stock", "glow", "light_show", "overshield", "glow_overshield",
 		"light_show_overshield", "players", NULL }, NULL },
+	{ "network.time_of_day", { "default", "dawn", "morning", "noon", "golden_hour", "sunset",
+		"twilight", "cycle", "players", NULL }, NULL },
+	{ "display.time_of_day", { "default", "dawn", "morning", "noon", "golden_hour", "sunset",
+		"twilight", "cycle", NULL }, NULL },
 	{ "network.coop_enemies_mode", { "none", "per_player", "multiplier", NULL }, NULL },
 	{ "campaign.bigger_battles", { "off", "2x", "3x", NULL }, NULL },
 	{ "streamer.slurs", { "off", "severe", "strong", "mild", NULL }, NULL },

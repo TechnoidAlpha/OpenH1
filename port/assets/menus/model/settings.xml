@@ -86,6 +86,17 @@
 			<choice shown="PATH TRACING (BETA)" value="true"/>
 			<choice shown="CLASSIC" value="false"/>
 		</row>
+		<row key="time_of_day" kind="choice" setting="display.time_of_day" label="TIME OF DAY" crumb="VIDEO › GRAPHICS" search_choices="map dawn morning high noon golden hour sunset twilight day cycle" when="desktop+ray_queries android+ray_queries" enabled="rt_lighting_on">
+			<help>Overrides outdoor sun direction, golden-hour warmth and physical sky lighting in Path Tracing mode. Online: the host's choice in Host Controls (unless set to Players' Own).</help>
+			<choice shown="MAP DEFAULT" value="default"/>
+			<choice shown="DAWN" value="dawn"/>
+			<choice shown="MORNING" value="morning"/>
+			<choice shown="HIGH NOON" value="noon"/>
+			<choice shown="GOLDEN HOUR" value="golden_hour"/>
+			<choice shown="SUNSET" value="sunset"/>
+			<choice shown="TWILIGHT" value="twilight"/>
+			<choice shown="DAY CYCLE" value="cycle"/>
+		</row>
 		<row key="high_res_text" kind="choice" setting="display.high_res_text" label="HIGH-RES TEXT" crumb="VIDEO › GRAPHICS">
 			<help>Draws text and titles with sharp high-resolution fonts. Off draws the game's own.</help>
 			<choice shown="ON" value="true"/>

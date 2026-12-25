@@ -99,7 +99,7 @@ against the truth export's lights.json at the same tick.
 #include "world_rt.h"
 #include "world_proxies.h"
 #include "lt_light_colour.h"
-#include "photo_mode.h"
+#include "network_time_of_day.h"
 
 #include <math.h>
 #include <stddef.h>
@@ -865,8 +865,9 @@ static void lt_gather_sky(struct lt_inputs *in)
 		for (index = 0; index < in->sky_light_count; index++)
 			in->sky_lights[index].power *= scales[index];
 	}
-	/* Photo Mode Time of Day sun override (applied AFTER lt_sun_bake_k so the
-	baked calibration cache always hits the tag's original sun direction). */
+	/* Time of Day (host/gameplay preset or live cycle) + Photo Mode sun override
+	(applied AFTER lt_sun_bake_k so the baked calibration cache always hits the
+	tag's original sun direction). */
 	for (index = 0; block->address && index < in->sky_light_count; index++)
 	{
 		struct lt_input_sky_light *out = &in->sky_lights[index];
@@ -877,7 +878,7 @@ static void lt_gather_sky(struct lt_inputs *in)
 			real_euler_angles2d angles = light->direction;
 
 			lt_sun_angles(sky_index, index, &angles);
-			if (photo_mode_sun_override_angles(&angles.yaw, &angles.pitch))
+			if (time_of_day_sun_angles(&angles.yaw, &angles.pitch))
 			{
 				real_vector3d direction;
 				real_euler_angles2d up_angles;
@@ -895,7 +896,7 @@ static void lt_gather_sky(struct lt_inputs *in)
 				out->up[0] = up.i;
 				out->up[1] = up.j;
 				out->up[2] = up.k;
-				photo_mode_sun_override_tint(angles.pitch, rgb_scale, &power_scale);
+				time_of_day_sun_tint(angles.pitch, rgb_scale, &power_scale);
 				out->color[0] *= rgb_scale[0];
 				out->color[1] *= rgb_scale[1];
 				out->color[2] *= rgb_scale[2];

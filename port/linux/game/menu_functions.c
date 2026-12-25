@@ -134,6 +134,7 @@ their handlers open opens.
 #include "network_chat.h"
 #include "network_party.h"
 #include "network_host_controls.h"
+#include "network_time_of_day.h"
 #include "network_admin.h"
 #include "network_host_rules.h"
 #include "network_host_game.h"

@@ -1169,6 +1169,12 @@ PAGES = {
              "Path Tracing (Beta): full real-time path-traced lighting, shadows, and reflections with DLSS/FSR "
              "(currently in beta). Classic: original 2001 Xbox look and lighting.",
              "desktop android"),
+            ("TIME OF DAY", "display.time_of_day",
+             [("MAP DEFAULT", "default"), ("DAWN", "dawn"), ("MORNING", "morning"), ("HIGH NOON", "noon"),
+              ("GOLDEN HOUR", "golden_hour"), ("SUNSET", "sunset"), ("TWILIGHT", "twilight"),
+              ("DAY CYCLE", "cycle")],
+             "Overrides outdoor sun direction, golden-hour warmth and physical sky lighting in Path Tracing mode. "
+             "Online: the host's choice in Host Controls (unless set to Players' Own).", "desktop android"),
             # (display.battery_saver: port/linux/src/battery_saver.c)
             # (from Interface: port/linux/game/spartan_link.c's row took its place)
             ("HIGH-RES TEXT", "display.high_res_text", ON_OFF,
@@ -3387,6 +3393,7 @@ SETTINGS_ROW_WHEN = {
     "frame_generation": "frame_generation_dlss+!vr",
     # (the renderer has ray queries: settings_condition_term's ray_queries)
     "ray_traced_lighting": "ray_queries",
+    "time_of_day": "ray_queries",
     # (the renderer draws display.contact_shadows: settings_condition_term's contact_drawn)
     "contact_shadows": "contact_drawn+!vr",
     # (the Mac's display paces its frames already)
@@ -3415,6 +3422,7 @@ SETTINGS_ROW_ENABLED = {
     # kept: settings_condition_term's rt_lighting_on, lt_lights.c's
     # lt_lights_pass_chosen)
     "ambient_occlusion": "!rt_lighting_on",
+    "time_of_day": "rt_lighting_on",
     # (the flick's time while the flick stick is on)
     "flick_stick_time": "flick_stick=true",
     # (the color filter's strength while a filter is chosen)
@@ -10414,7 +10422,8 @@ GOAT_TABS = [
                                 ("video_settings/advanced", "per_pixel_lighting", "PER-PIXEL LIGHTING"),
                                 ("video_settings/advanced", "smooth_lightmaps"),
                                 ("video_settings/advanced", "dynamic_lights"),
-                                ("video_settings/advanced", "ambient_occlusion")]),
+                                ("video_settings/advanced", "ambient_occlusion"),
+                                ("video_settings", "time_of_day")]),
                   ("MOTION", [("video_settings/advanced", "interpolation"),
                               ("network_setup/gameplay", "sim_rate", "GAME TICK RATE"),
                               ("network_setup/gameplay", "enhanced_animations", "ENHANCED ANIMATIONS"),

@@ -35,7 +35,7 @@ its legacy CPU planet bake whenever sky_planets is enabled).
 #include "tag_files/tag_groups.h"
 
 #include "lt_light_colour.h"
-#include "photo_mode.h"
+#include "network_time_of_day.h"
 #include "sky_planets.h"
 #include "world_rt.h"
 
@@ -2222,10 +2222,10 @@ int sky_planets_build_atmo(struct world_rt_sky_atmo *out)
 		float sun_tint[3] = { 1.0f, 1.0f, 1.0f };
 		float sun_p_scale = 1.0f;
 
-		if (photo_mode_sun_override_angles(&sun_angles.yaw, &sun_angles.pitch))
+		if (time_of_day_sun_angles(&sun_angles.yaw, &sun_angles.pitch))
 		{
 			sun_overridden = 1;
-			photo_mode_sun_override_tint(sun_angles.pitch, sun_tint, &sun_p_scale);
+			time_of_day_sun_tint(sun_angles.pitch, sun_tint, &sun_p_scale);
 		}
 		vector3d_from_euler_angles2d(&d, &sun_angles);
 		len = sqrtf(d.i * d.i + d.j * d.j + d.k * d.k);

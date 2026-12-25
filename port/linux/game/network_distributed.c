@@ -98,6 +98,7 @@ machine (their datum identifiers need not be).
 #include "network_campaign_score.h"
 #include "network_markers.h"
 #include "network_shield_effects.h"
+#include "network_time_of_day.h"
 #include "network_substeps.h"
 #include "bots.h"
 #include "royale.h"
@@ -9570,6 +9571,7 @@ void network_distributed_new_game(
 	network_coop_new_game();
 	network_aim_assist_reset();
 	network_shield_effects_reset();
+	network_time_of_day_reset();
 	network_riding_map_reset();
 	network_votekick_new_game();
 	network_welcome_new_game();
@@ -11010,6 +11012,11 @@ void network_distributed_handle_message(
 		network_shield_effects_handle_message(machine_index, message, size);
 		return;
 	}
+	if (network_time_of_day_handles_message(message, size))
+	{
+		network_time_of_day_handle_message(machine_index, message, size);
+		return;
+	}
 	/* (a client that joined as OpenCE does hears none of OpenH1's own: the
 	network test counts any, network_standard.c) */
 	if (machine_index == NONE && size >= sizeof(header))
@@ -11588,6 +11595,7 @@ void network_distributed_handle_message(
 		the host's objects) */
 		network_aim_assist_send_policy(machine_index);
 		network_shield_effects_send(machine_index);
+		network_time_of_day_send(machine_index);
 		network_riding_map_send(machine_index);
 		network_objects_client_asked(machine_index, header.count != 0);
 		/* (a machine new at its index, which may have joined the game in
