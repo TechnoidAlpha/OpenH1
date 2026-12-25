@@ -12771,6 +12771,8 @@ struct rtm_fp_weapon_cache
 {
 	int                             built;
 	int                             ok;
+	int                             charts_verified;
+	uint32_t                        atlas_wait_frames;
 	int                             quality;
 	int                             used_study;
 	struct rt_refine_mesh           mesh;
@@ -12778,6 +12780,13 @@ struct rtm_fp_weapon_cache
 	struct rtm_fp_retail_part_accum parts[2];
 	struct rtm_fp_node_slot         slots[RTM_FP_MAX_NODES];
 };
+
+static rt_fp_refined_atlas_fn g_fp_refined_atlas_fn = NULL;
+
+void rt_mesh_refine_set_fp_refined_atlas_fn(rt_fp_refined_atlas_fn fn)
+{
+	g_fp_refined_atlas_fn = fn;
+}
 
 static struct
 {
@@ -13115,14 +13124,81 @@ static int rtm_fp_retail_parts_complete(const struct rtm_fp_weapon_cache *wc, in
 	        wc->parts[1].tcount == RT_RECIPE_SNIPER_R9_RETAIL_PART2_TRIS) ? 1 : 0;
 }
 
+/* Strictly verify that every triangle in an authored FP weapon cache has valid
+ * chart/zone metadata and all 3 vertices' meta->bake_uv lie inside the chart's
+ * 8-texel inset in 2048x2048 atlas space. Never trusts weapon name or recipe ID alone. */
+static int rtm_fp_verify_charts(
+	int is_pistol,
+	const struct rt_refine_mesh *mesh,
+	const struct rt_recipe_surface_meta *meta)
+{
+	uint32_t i, t;
+
+	if (!mesh || !meta || !mesh->vcount || !mesh->tcount || !mesh->tris ||
+		!meta->bake_uv || !meta->part_id || !meta->chart_id || !meta->rigid_node ||
+		meta->vcount != mesh->vcount || meta->tcount != mesh->tcount)
+		return 0;
+
+	for (i = 0u; i < mesh->vcount; i++)
+	{
+		float u = meta->bake_uv[2u * i + 0u];
+		float v = meta->bake_uv[2u * i + 1u];
+		if (!isfinite(u) || !isfinite(v) || u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f)
+			return 0;
+	}
+
+	for (t = 0u; t < mesh->tcount; t++)
+	{
+		double x0, y0, x1, y1;
+		int k;
+
+		if (is_pistol)
+		{
+			const struct rt_pistol_r42_atlas_chart *c =
+				rt_recipe_pistol_r42_find_chart(meta->part_id[t], meta->chart_id[t]);
+			if (!c)
+				return 0;
+			x0 = (double)c->xywh[0] + 7.95;
+			y0 = (double)c->xywh[1] + 7.95;
+			x1 = (double)(c->xywh[0] + c->xywh[2]) - 7.95;
+			y1 = (double)(c->xywh[1] + c->xywh[3]) - 7.95;
+		}
+		else
+		{
+			const struct rt_sniper_r9_atlas_zone *z =
+				rt_recipe_sniper_r9_find_zone(meta->chart_id[t]);
+			if (!z || z->part_id != meta->part_id[t])
+				return 0;
+			x0 = (double)z->xywh[0] + 7.95;
+			y0 = (double)z->xywh[1] + 7.95;
+			x1 = (double)(z->xywh[0] + z->xywh[2]) - 7.95;
+			y1 = (double)(z->xywh[1] + z->xywh[3]) - 7.95;
+		}
+		for (k = 0; k < 3; k++)
+		{
+			uint32_t vi = mesh->tris[3u * t + (uint32_t)k];
+			double u_px, v_px;
+			if (vi >= mesh->vcount)
+				return 0;
+			u_px = (double)meta->bake_uv[2u * vi + 0u] * 2048.0;
+			v_px = (double)meta->bake_uv[2u * vi + 1u] * 2048.0;
+			if (u_px < x0 || u_px > x1 || v_px < y0 || v_px > y1)
+				return 0;
+		}
+	}
+	return 1;
+}
+
 /* Append all triangles from cached bind-space mesh matching (node_index, part_id),
- * transforming into node-local space using inv_mat and stamping runtime material_id. */
+ * transforming into node-local space using inv_mat and stamping runtime material_id.
+ * When use_bake_uv != 0, forwards verified 2048^2 atlas UVs from meta->bake_uv. */
 static int rtm_fp_append_node_part_from_cache(
 	const struct rt_refine_mesh *src,
 	const struct rt_recipe_surface_meta *meta,
 	int node_index,
 	uint16_t part_id,
 	uint16_t runtime_mat_id,
+	int use_bake_uv,
 	const float inv_mat[3][4],
 	struct rt_refine_mesh *dst,
 	uint32_t *out_tris)
@@ -13164,6 +13240,7 @@ static int rtm_fp_append_node_part_from_cache(
 		return 0;
 	}
 
+	const float *uv_src = (use_bake_uv && meta && meta->bake_uv) ? meta->bake_uv : src->uv;
 	for (uint32_t i = 0u; i < src->vcount; i++)
 	{
 		uint32_t dst_i = remap[i];
@@ -13172,8 +13249,8 @@ static int rtm_fp_append_node_part_from_cache(
 		rtm_fp_xform_vec(inv_mat, src->nrm + 3u * i, 0, nrm + 3u * dst_i);
 		rtm_fp_xform_vec(inv_mat, src->tan + 3u * i, 0, tan + 3u * dst_i);
 		rtm_fp_xform_vec(inv_mat, src->bin + 3u * i, 0, bin + 3u * dst_i);
-		uv[2u * dst_i + 0u] = src->uv[2u * i + 0u];
-		uv[2u * dst_i + 1u] = src->uv[2u * i + 1u];
+		uv[2u * dst_i + 0u] = uv_src[2u * i + 0u];
+		uv[2u * dst_i + 1u] = uv_src[2u * i + 1u];
 	}
 	uint32_t ti = 0u;
 	for (uint32_t t = 0u; t < src->tcount; t++)
@@ -13316,8 +13393,17 @@ static int rtm_fp_ensure_weapon_cache(int is_pistol, int quality, const char **o
 			&sinp, quality, &wc->mesh, &wc->meta, &g_fp_cache.sniper_res);
 	}
 
-	if (!wc->ok && out_fallback_reason)
-		*out_fallback_reason = "recipe_build_failed";
+	if (!wc->ok)
+	{
+		wc->charts_verified = 0;
+		if (out_fallback_reason)
+			*out_fallback_reason = "recipe_build_failed";
+	}
+	else
+	{
+		wc->charts_verified = rtm_fp_verify_charts(is_pistol, &wc->mesh, &wc->meta);
+		wc->atlas_wait_frames = 0u;
+	}
 	return wc->ok;
 }
 
@@ -13332,6 +13418,69 @@ static int rtm_fp_emit_upgrade_from_slot(
 
 	int nd = sl->node_index;
 	const float (*inv_mat)[4] = is_pistol ? k_pistol_node_inv[nd] : k_sniper_node_inv[nd];
+	int use_bake_uv = 0;
+	uint16_t src_mats[2] = { 0u, 0u };
+	uint16_t dst_mats[2] = { 0u, 0u };
+
+	for (int pk = 0; pk < 2; pk++)
+	{
+		src_mats[pk] = wc->parts[pk].material_id;
+		if (!src_mats[pk])
+		{
+			for (int k = 0; k < RTM_FP_MAX_NODES; k++)
+			{
+				if (wc->slots[k].seen && wc->slots[k].part_present[pk] && wc->slots[k].part_mat_id[pk])
+				{
+					src_mats[pk] = wc->slots[k].part_mat_id[pk];
+					break;
+				}
+			}
+		}
+		if (!src_mats[pk] && sl->part_present[pk])
+			src_mats[pk] = sl->part_mat_id[pk];
+	}
+
+	if (g_fp_refined_atlas_fn != NULL)
+	{
+		if (!wc->charts_verified)
+		{
+			memset(out, 0, sizeof(*out));
+			out->mesh_id = sl->mesh_id;
+			out->recipe_id = sl->recipe_id;
+			out->expected_provider = is_pistol ? "pistol_r42" : "sniper_r9";
+			out->actual_provider = "retail";
+			out->degraded = 1;
+			out->degraded_reason = "charts_unverified";
+			snprintf(out->refine_log, sizeof(out->refine_log),
+				"rt_refine: tag=%.64s provider=%s node=%d bake_uv=0 charts=unverified fallback=retail_pair0",
+				sl->ha ? sl->ha->tag_path : (is_pistol ? "weapons/pistol/fp/fp" : "weapons/sniper rifle/fp/fp"),
+				out->expected_provider, nd);
+			return 0;
+		}
+		int atlas_st = g_fp_refined_atlas_fn(is_pistol, src_mats[0], src_mats[1], dst_mats);
+		if (atlas_st < 0)
+		{
+			if (++wc->atlas_wait_frames < 120u)
+				return -1;
+			atlas_st = 0;
+		}
+		if (atlas_st <= 0 || !dst_mats[0] || !dst_mats[1])
+		{
+			memset(out, 0, sizeof(*out));
+			out->mesh_id = sl->mesh_id;
+			out->recipe_id = sl->recipe_id;
+			out->expected_provider = is_pistol ? "pistol_r42" : "sniper_r9";
+			out->actual_provider = "retail";
+			out->degraded = 1;
+			out->degraded_reason = "refined_atlas_unavailable";
+			snprintf(out->refine_log, sizeof(out->refine_log),
+				"rt_refine: tag=%.64s provider=%s node=%d bake_uv=0 charts=verified fallback=retail_pair0 reason=atlas_unavailable",
+				sl->ha ? sl->ha->tag_path : (is_pistol ? "weapons/pistol/fp/fp" : "weapons/sniper rifle/fp/fp"),
+				out->expected_provider, nd);
+			return 0;
+		}
+		use_bake_uv = 1;
+	}
 
 	memset(out, 0, sizeof(*out));
 	rt_refine_mesh_init(&out->mesh);
@@ -13345,6 +13494,11 @@ static int rtm_fp_emit_upgrade_from_slot(
 	out->lod = (sl->quality == RT_RECIPE_QUALITY_COMPACT) ? (int)RT_HANDOFF_TIER_COMPACT : 0;
 	out->node_index = nd;
 	out->skinned = 0;
+	out->fp_bake_uv_active = use_bake_uv;
+	out->fp_bake_src_mat[0] = src_mats[0];
+	out->fp_bake_src_mat[1] = src_mats[1];
+	out->fp_bake_dst_mat[0] = dst_mats[0];
+	out->fp_bake_dst_mat[1] = dst_mats[1];
 	out->old_tris = sl->old_tris;
 	out->min_area_ratio = 1.0;
 
@@ -13358,8 +13512,9 @@ static int rtm_fp_emit_upgrade_from_slot(
 			if (!sl->part_present[pk] || sl->part_opaque[pk] != want_opaque)
 				continue;
 			uint32_t btris = 0u;
+			uint16_t mat_id = use_bake_uv ? dst_mats[pk] : sl->part_mat_id[pk];
 			if (!rtm_fp_append_node_part_from_cache(&wc->mesh, &wc->meta, nd,
-					(uint16_t)pk, sl->part_mat_id[pk], inv_mat, &out->mesh, &btris))
+					(uint16_t)pk, mat_id, use_bake_uv, inv_mat, &out->mesh, &btris))
 			{
 				rt_refine_upgrade_free(out);
 				return 0;
@@ -13397,22 +13552,24 @@ static int rtm_fp_emit_upgrade_from_slot(
 		const struct rt_sniper_r9_result *sr = &g_fp_cache.sniper_res;
 		int full_scope = (sr->scope_tris > 0u && sr->faceplate_tris > 0u && sr->wheel_tris > 0u) ? 1 : 0;
 		snprintf(out->refine_log, sizeof(out->refine_log),
-			"rt_refine: tag=%.64s variant=first_person provider=sniper_r9 v%u tier=%s source=%s node=%d match=1 batches=%u tris=%u->%u rigid_tris=%u skinned_tris=0 authored_scope=%d fallback=none",
+			"rt_refine: tag=%.64s variant=first_person provider=sniper_r9 v%u tier=%s source=%s node=%d match=1 batches=%u tris=%u->%u bake_uv=%d charts=%s authored_scope=%d fallback=none",
 			sl->ha ? sl->ha->tag_path : "weapons/sniper rifle/fp/fp",
 			sl->ha ? sl->ha->recipe_version : 9u,
 			(sl->quality == RT_RECIPE_QUALITY_COMPACT) ? "compact" : "near",
 			wc->used_study ? "study_oracle" : "retail_procedural",
-			nd, replaced_batches, sl->old_tris, out->mesh.tcount, out->mesh.tcount, full_scope);
+			nd, replaced_batches, sl->old_tris, out->mesh.tcount,
+			use_bake_uv, wc->charts_verified ? "verified" : "unverified", full_scope);
 	}
 	else
 	{
 		snprintf(out->refine_log, sizeof(out->refine_log),
-			"rt_refine: tag=%.64s variant=first_person provider=pistol_r42 v%u tier=%s source=%s node=%d match=1 batches=%u tris=%u->%u rigid_tris=%u skinned_tris=0 fallback=none",
+			"rt_refine: tag=%.64s variant=first_person provider=pistol_r42 v%u tier=%s source=%s node=%d match=1 batches=%u tris=%u->%u bake_uv=%d charts=%s fallback=none",
 			sl->ha ? sl->ha->tag_path : "weapons/pistol/fp/fp",
 			sl->ha ? sl->ha->recipe_version : 42u,
 			(sl->quality == RT_RECIPE_QUALITY_COMPACT) ? "compact" : "near",
 			wc->used_study ? "study_oracle" : "retail_procedural",
-			nd, replaced_batches, sl->old_tris, out->mesh.tcount, out->mesh.tcount);
+			nd, replaced_batches, sl->old_tris, out->mesh.tcount,
+			use_bake_uv, wc->charts_verified ? "verified" : "unverified");
 	}
 	return 1;
 }
@@ -13449,14 +13606,16 @@ static int rtm_fp_drain_pending_upgrades(
 		for (int nd = 0; nd < RTM_FP_MAX_NODES && *io_count < max_count; nd++)
 		{
 			struct rtm_fp_node_slot *sl = &wcs[wi]->slots[nd];
+			int emit_st;
 			if (!sl->seen || sl->upgraded)
 				continue;
-			if (rtm_fp_emit_upgrade_from_slot(wcs[wi], is_pistols[wi], sl, &out_upgrades[*io_count]))
+			emit_st = rtm_fp_emit_upgrade_from_slot(wcs[wi], is_pistols[wi], sl, &out_upgrades[*io_count]);
+			if (emit_st > 0)
 			{
 				(*io_count)++;
 				added++;
 			}
-			else
+			else if (emit_st == 0)
 			{
 				sl->upgraded = 1;
 			}
@@ -13476,6 +13635,7 @@ static void rtm_fp_log_fallback(
 	const char *prov = is_pistol ? "pistol_r42" : "sniper_r9";
 	const char *r = reason ? reason : "retail_mismatch";
 	int is_degraded = (strcmp(r, "deferred_waiting_nodes") != 0 &&
+	                   strcmp(r, "deferred_waiting_atlas") != 0 &&
 	                   strcmp(r, "bullet_node_retail") != 0) ? 1 : 0;
 
 	if (!out) return;
@@ -13682,15 +13842,24 @@ static int rtm_build_authored_fp_weapon_node(
 		return 0;
 	}
 
-	if (!rtm_fp_emit_upgrade_from_slot(wc, is_pistol, sl, out))
+	int emit_st = rtm_fp_emit_upgrade_from_slot(wc, is_pistol, sl, out);
+	if (emit_st < 0)
 	{
-		rtm_fp_log_fallback(ha, is_pistol, quality, nd, "emit_failed", out);
+		rtm_fp_log_fallback(ha, is_pistol, quality, nd, "deferred_waiting_atlas", out);
+		return 0;
+	}
+	if (emit_st == 0)
+	{
+		sl->upgraded = 1;
+		if (!out->refine_log[0])
+			rtm_fp_log_fallback(ha, is_pistol, quality, nd, "emit_failed", out);
 		return 0;
 	}
 	return 1;
 }
 
 #else
+void rt_mesh_refine_set_fp_refined_atlas_fn(rt_fp_refined_atlas_fn fn) { (void)fn; }
 static void rtm_fp_cache_reset(void) {}
 static int rtm_fp_has_pending_slots(void) { return 0; }
 static int rtm_fp_drain_pending_upgrades(struct rt_refine_upgrade *out_upgrades, int *io_count, int max_count)

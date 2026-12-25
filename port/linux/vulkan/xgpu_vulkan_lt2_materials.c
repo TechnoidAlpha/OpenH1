@@ -2692,6 +2692,32 @@ void xgpu_vulkan_lt2_materials_set_synthetic(uint32_t mat_id, const struct xgpu_
 	materials.pbr_buffer_dirty = 1;
 }
 
+int xgpu_vulkan_lt2_materials_clone_synth_profile(uint32_t dst_mat_id, uint32_t src_mat_id,
+	uint16_t norm_slot, uint16_t orm_slot, uint8_t astra_fam, uint8_t astra_prof)
+{
+	struct xgpu_pbr_material cloned;
+	uint32_t hdr;
+
+	if (dst_mat_id >= PBR_MATERIALS_MAX || src_mat_id >= PBR_MATERIALS_MAX ||
+		norm_slot == 0u || orm_slot == 0u)
+		return 0;
+	materials_bake_canonical_pbr_one(src_mat_id);
+	cloned = materials.pbr[src_mat_id];
+	if ((cloned.flags & PBR_MAT_VALID) == 0u)
+		return 0;
+	hdr = cloned.header;
+	hdr &= ~(PBR_HDR_ASTRA_FAM_MASK << PBR_HDR_ASTRA_FAM_SHIFT);
+	hdr &= ~(PBR_HDR_ASTRA_PROF_MASK << PBR_HDR_ASTRA_PROF_SHIFT);
+	hdr |= ((uint32_t)astra_fam & PBR_HDR_ASTRA_FAM_MASK) << PBR_HDR_ASTRA_FAM_SHIFT;
+	hdr |= ((uint32_t)astra_prof & PBR_HDR_ASTRA_PROF_MASK) << PBR_HDR_ASTRA_PROF_SHIFT;
+	cloned.header = hdr;
+	cloned.flags |= PBR_MAT_VALID | PBR_MAT_HAS_NORMAL_MAP | PBR_MAT_NORMAL_IS_DX_TANGENT |
+		PBR_MAT_HAS_ORM_MAP | PBR_MAT_ORM_IS_SYNTH;
+	cloned.slots_45 = (uint32_t)norm_slot | ((uint32_t)orm_slot << 16u);
+	xgpu_vulkan_lt2_materials_set_synthetic(dst_mat_id, &cloned);
+	return 1;
+}
+
 void xgpu_vulkan_lt2_materials_set_eval_fields(uint32_t mat_id, const struct xgpu_pbr_eval_input *in)
 {
 	struct xgpu_pbr_eval_input *dst;

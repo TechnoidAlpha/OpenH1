@@ -121,6 +121,12 @@ void xgpu_vulkan_lt2_materials_clear_synth_family(uint8_t synth_family);
  * protect it from being overwritten by materials_sync_pbr() until map unload/reset. */
 void xgpu_vulkan_lt2_materials_set_synthetic(uint32_t mat_id, const struct xgpu_pbr_material *mat);
 
+/* Clone an existing canonical PbrMaterial from src_mat_id into dedicated synthetic
+ * dst_mat_id, replacing its Track 4 (norm_slot, orm_slot) and (astra_fam, astra_prof).
+ * Returns 1 on success, 0 if inputs are out of range or source is not valid. */
+int xgpu_vulkan_lt2_materials_clone_synth_profile(uint32_t dst_mat_id, uint32_t src_mat_id,
+	uint16_t norm_slot, uint16_t orm_slot, uint8_t astra_fam, uint8_t astra_prof);
+
 /* Push raw HIT_MATERIALS / HIT_EVALS / default-stand-in fields for mat_id and re-bake
  * its canonical 128-byte PbrMaterial entry. */
 void xgpu_vulkan_lt2_materials_set_eval_fields(uint32_t mat_id, const struct xgpu_pbr_eval_input *in);

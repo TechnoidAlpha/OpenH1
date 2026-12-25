@@ -47,6 +47,7 @@ Track 4 — Unified GPU PBR Surface Derivation Layer:
 #define SURFACE_ARCH_LUT_COUNT 8u
 #define SURFACE_ARCH_PASS_COUNT 4u
 #define SURFACE_ARCH_RETRY_LIMIT 120u
+#define SURFACE_UNSC_ARSENAL_RETAIL_PAIRS 5u
 
 #define SYNTH_VK_FUNCTIONS(F) \
 	F(vkCreateDescriptorSetLayout) \
@@ -164,6 +165,8 @@ static struct
 	int magnum_enabled;
 	int unsc_arsenal_checked;
 	int unsc_arsenal_enabled;
+	int fp_refined_checked;
+	int fp_refined_enabled;
 	int weapons_checked;
 	int weapons_enabled;
 	int weapons_eager_checked;
@@ -379,10 +382,22 @@ static struct
 	uint32_t unsc_arsenal_retry_frames;
 	int unsc_arsenal_scan_done;
 	int unsc_arsenal_logged;
-	struct surface_human_entry unsc_arsenal_cache[XGPU_ASSET_UNSC_ARSENAL_BAKE_COUNT];
-	uint8_t unsc_arsenal_cell_valid[XGPU_ASSET_UNSC_ARSENAL_BAKE_COUNT][4];
+	struct surface_human_entry unsc_arsenal_cache[SURFACE_UNSC_ARSENAL_RETAIL_PAIRS];
+	uint8_t unsc_arsenal_cell_valid[SURFACE_UNSC_ARSENAL_RETAIL_PAIRS][4];
 	uint8_t unsc_arsenal_attached[PBR_MATERIALS_MAX];
 	uint8_t unsc_arsenal_claimed[PBR_MATERIALS_MAX];
+
+	/* On-demand procedural refined FP chart atlases (M6D R42 pair1 + SRS99C R9 pair5) */
+	int magnum_r42_requested;
+	int magnum_r42_failed;
+	int magnum_r42_logged;
+	uint16_t magnum_r42_src_mat[2];
+	struct surface_human_entry magnum_r42_cache;
+	int sniper_r9_requested;
+	int sniper_r9_failed;
+	int sniper_r9_logged;
+	uint16_t sniper_r9_src_mat[2];
+	struct surface_human_entry sniper_r9_cache;
 
 	/* Load-time FP weapon & Cyborg hands pre-baker state (shares synth.cache[]) */
 	uint32_t weapon_scenery_gen;
@@ -672,6 +687,18 @@ static int surface_synth_unsc_arsenal_enabled(void)
 		synth.unsc_arsenal_enabled = (!env || env[0] == '\0' || strcmp(env, "0") != 0) ? 1 : 0;
 	}
 	return synth.unsc_arsenal_enabled;
+}
+
+static int surface_synth_fp_refined_charts_enabled(void)
+{
+	if (!synth.fp_refined_checked)
+	{
+		const char *env = getenv("HALO_FP_REFINED_CHARTS");
+
+		synth.fp_refined_checked = 1;
+		synth.fp_refined_enabled = (!env || env[0] == '\0' || strcmp(env, "0") != 0) ? 1 : 0;
+	}
+	return synth.fp_refined_enabled;
 }
 
 static int surface_synth_weapons_enabled(void)
@@ -4645,7 +4672,7 @@ static void surface_synth_bake_magnum_frame(void)
  *   pair2 (2048x1024, 11 mips, 2x1): SR metal (6), SR grip (7)
  *   pair3 (2048x2048, 11 mips, 2x2): RL body (8), RL tubes (9), RL grip (10), RL ends (11, no multi)
  *   pair4 (1024x512,  10 mips, 2x1): RL decal (12, no multi), RL hull (13) */
-static const struct surface_cov_weapons_pair_desc surface_unsc_arsenal_pairs[XGPU_ASSET_UNSC_ARSENAL_BAKE_COUNT] = {
+static const struct surface_cov_weapons_pair_desc surface_unsc_arsenal_pairs[SURFACE_UNSC_ARSENAL_RETAIL_PAIRS] = {
 	{ 2048u, 1024u, 11u, 1024u, 1024u, 0u, 2u,
 		{ XGPU_SCENERY_UNSC_SG_GUN, XGPU_SCENERY_UNSC_SG_LIGHT, 0u, 0u },
 		{ 0u, 0u, 1u, 1u }, { 1u, 1u, 0u, 0u } },
@@ -4689,8 +4716,8 @@ static void surface_synth_bake_unsc_arsenal_frame(void)
 {
 	uint32_t gen, mat_id, pair_idx, c;
 	int pending = 0;
-	int pair_present[XGPU_ASSET_UNSC_ARSENAL_BAKE_COUNT][4];
-	uint32_t pair_mat[XGPU_ASSET_UNSC_ARSENAL_BAKE_COUNT][4];
+	int pair_present[SURFACE_UNSC_ARSENAL_RETAIL_PAIRS][4];
+	uint32_t pair_mat[SURFACE_UNSC_ARSENAL_RETAIL_PAIRS][4];
 
 	if (!surface_synth_enabled() || !surface_synth_unsc_arsenal_enabled())
 		return;
@@ -4722,7 +4749,7 @@ static void surface_synth_bake_unsc_arsenal_frame(void)
 		if (xgpu_vulkan_lt2_material_scenery(mat_id, &prof) != XGPU_SCENERY_FAMILY_UNSC_ARSENAL)
 			continue;
 		p = surface_unsc_arsenal_profile_info(prof, &cell, NULL, NULL, NULL, NULL);
-		if (p < 0 || p >= (int)XGPU_ASSET_UNSC_ARSENAL_BAKE_COUNT || cell >= 4u)
+		if (p < 0 || p >= (int)SURFACE_UNSC_ARSENAL_RETAIL_PAIRS || cell >= 4u)
 			continue;
 		if (!pair_present[p][cell])
 		{
@@ -4731,7 +4758,7 @@ static void surface_synth_bake_unsc_arsenal_frame(void)
 		}
 	}
 
-	for (pair_idx = 0u; pair_idx < XGPU_ASSET_UNSC_ARSENAL_BAKE_COUNT; pair_idx++)
+	for (pair_idx = 0u; pair_idx < SURFACE_UNSC_ARSENAL_RETAIL_PAIRS; pair_idx++)
 	{
 		const struct surface_cov_weapons_pair_desc *pd = &surface_unsc_arsenal_pairs[pair_idx];
 		struct surface_human_entry *ue = &synth.unsc_arsenal_cache[pair_idx];
@@ -4804,7 +4831,7 @@ static void surface_synth_bake_unsc_arsenal_frame(void)
 		if (xgpu_vulkan_lt2_material_scenery(mat_id, &prof) != XGPU_SCENERY_FAMILY_UNSC_ARSENAL)
 			continue;
 		p = surface_unsc_arsenal_profile_info(prof, &cell, NULL, NULL, NULL, NULL);
-		if (p < 0 || p >= (int)XGPU_ASSET_UNSC_ARSENAL_BAKE_COUNT || cell >= 4u)
+		if (p < 0 || p >= (int)SURFACE_UNSC_ARSENAL_RETAIL_PAIRS || cell >= 4u)
 		{
 			synth.unsc_arsenal_attached[mat_id] = 1u;
 			continue;
@@ -4829,6 +4856,139 @@ static void surface_synth_bake_unsc_arsenal_frame(void)
 				"surface_synth: baked %u UNSC Heavy Arsenal R1 PBR atlases with Toksvig mips",
 				synth.unsc_arsenal_baked_count);
 			synth.unsc_arsenal_logged = 1;
+		}
+	}
+}
+
+/* On-demand procedural 4096x2048 12-mip Track 4 atlases for verified refined FP geometry:
+ *   Magnum R42 pair1 (profiles 4/5 -> mats 4084/4085)
+ *   Sniper R9  pair5 (profiles 14/15 -> mats 4086/4087) */
+static const struct surface_elite_pair_desc surface_magnum_r42_pair = {
+	4096u, 2048u, 12u, 2048u, 2048u, 4u, 5u
+};
+static const struct surface_elite_pair_desc surface_sniper_r9_pair = {
+	4096u, 2048u, 12u, 2048u, 2048u, 14u, 15u
+};
+
+static int surface_synth_publish_fp_refined_mats(int is_pistol)
+{
+	struct surface_human_entry *e = is_pistol ? &synth.magnum_r42_cache : &synth.sniper_r9_cache;
+	const uint16_t *src = is_pistol ? synth.magnum_r42_src_mat : synth.sniper_r9_src_mat;
+	uint32_t dst0 = is_pistol ? XGPU_SURFACE_SYNTH_MAGNUM_R42_SILVER_MAT_ID : XGPU_SURFACE_SYNTH_SNIPER_R9_METAL_MAT_ID;
+	uint32_t dst1 = is_pistol ? XGPU_SURFACE_SYNTH_MAGNUM_R42_BLACK_MAT_ID : XGPU_SURFACE_SYNTH_SNIPER_R9_GRIP_MAT_ID;
+	uint8_t fam = (uint8_t)(is_pistol ? XGPU_SCENERY_FAMILY_MAGNUM : XGPU_SCENERY_FAMILY_UNSC_ARSENAL);
+	uint8_t prof0 = (uint8_t)(is_pistol ? 4u : 14u);
+	uint8_t prof1 = (uint8_t)(is_pistol ? 5u : 15u);
+	int ok0, ok1;
+
+	if (!e->normal_map || !e->orm_map || !e->norm_slot || !e->orm_slot)
+		return 0;
+	if (!src[0] || !src[1])
+		return 0;
+	ok0 = xgpu_vulkan_lt2_materials_clone_synth_profile(dst0, src[0], e->norm_slot, e->orm_slot, fam, prof0);
+	ok1 = xgpu_vulkan_lt2_materials_clone_synth_profile(dst1, src[1], e->norm_slot, e->orm_slot, fam, prof1);
+	return (ok0 && ok1) ? 1 : 0;
+}
+
+int xgpu_vulkan_surface_synth_fp_refined_atlas(int is_pistol,
+	uint16_t src_mat0, uint16_t src_mat1, uint16_t out_dst_mat[2])
+{
+	int *req = is_pistol ? &synth.magnum_r42_requested : &synth.sniper_r9_requested;
+	int *failed = is_pistol ? &synth.magnum_r42_failed : &synth.sniper_r9_failed;
+	uint16_t *src = is_pistol ? synth.magnum_r42_src_mat : synth.sniper_r9_src_mat;
+	const char *env_fam = is_pistol ? "HALO_MAGNUM_R1" : "HALO_UNSC_ARSENAL_R1";
+	const char *fam_val = getenv(env_fam);
+
+	if (out_dst_mat)
+	{
+		out_dst_mat[0] = 0u;
+		out_dst_mat[1] = 0u;
+	}
+	if (!surface_synth_enabled() || !surface_synth_fp_refined_charts_enabled())
+		return 0;
+	if (fam_val && fam_val[0] && strcmp(fam_val, "0") == 0)
+		return 0;
+	if (is_pistol ? !surface_synth_magnum_enabled() : !surface_synth_unsc_arsenal_enabled())
+		return 0;
+	if (*failed)
+		return 0;
+	if (src_mat0)
+		src[0] = src_mat0;
+	if (src_mat1)
+		src[1] = src_mat1;
+	*req = 1;
+	if (!src[0] || !src[1])
+		return -1;
+	if (surface_synth_publish_fp_refined_mats(is_pistol))
+	{
+		if (out_dst_mat)
+		{
+			out_dst_mat[0] = (uint16_t)(is_pistol ?
+				XGPU_SURFACE_SYNTH_MAGNUM_R42_SILVER_MAT_ID : XGPU_SURFACE_SYNTH_SNIPER_R9_METAL_MAT_ID);
+			out_dst_mat[1] = (uint16_t)(is_pistol ?
+				XGPU_SURFACE_SYNTH_MAGNUM_R42_BLACK_MAT_ID : XGPU_SURFACE_SYNTH_SNIPER_R9_GRIP_MAT_ID);
+		}
+		return 1;
+	}
+	return -1;
+}
+
+static void surface_synth_bake_fp_refined_frame(void)
+{
+	int is_pistol;
+
+	if (!surface_synth_enabled() || !surface_synth_fp_refined_charts_enabled())
+		return;
+	if (!xgpu_vulkan_rt_ready() || xgpu_vulkan_lt_mode() == XGPU_VULKAN_LT_OFF)
+		return;
+	if (!surface_synth_ready() || !surface_synth_compute_ready())
+		return;
+
+	for (is_pistol = 1; is_pistol >= 0; is_pistol--)
+	{
+		int req = is_pistol ? synth.magnum_r42_requested : synth.sniper_r9_requested;
+		int *failed = is_pistol ? &synth.magnum_r42_failed : &synth.sniper_r9_failed;
+		int *logged = is_pistol ? &synth.magnum_r42_logged : &synth.sniper_r9_logged;
+		uint16_t *src = is_pistol ? synth.magnum_r42_src_mat : synth.sniper_r9_src_mat;
+		struct surface_human_entry *e = is_pistol ? &synth.magnum_r42_cache : &synth.sniper_r9_cache;
+		VkPipeline pipe = is_pistol ? synth.magnum_pipeline : synth.unsc_arsenal_pipeline;
+		const struct surface_elite_pair_desc *pd = is_pistol ? &surface_magnum_r42_pair : &surface_sniper_r9_pair;
+		struct xgpu_vulkan_image *dummy = NULL;
+
+		if (!req || *failed || pipe == VK_NULL_HANDLE)
+			continue;
+		if (e->normal_map && e->orm_map && e->norm_slot && e->orm_slot)
+		{
+			(void)surface_synth_publish_fp_refined_mats(is_pistol);
+			continue;
+		}
+		if (!src[0] || !src[1])
+			continue;
+		xgpu_vulkan_rt_textures_find_material(src[0]);
+		dummy = xgpu_vulkan_rt_material_map(src[0], 0u);
+		if (!dummy)
+			dummy = is_pistol ? synth.magnum_cache.normal_map : synth.unsc_arsenal_cache[2].normal_map;
+		if (!dummy)
+			continue;
+		if (!surface_synth_bake_paired_compute_ex(pipe,
+			is_pistol ? "lt2_surface_bake_magnum.comp" : "lt2_surface_bake_unsc_arsenal.comp",
+			is_pistol ? "magnum_r42_pbr_pack_rgba8" : "sniper_r9_pbr_pack_rgba8",
+			pd, dummy, NULL, dummy, NULL, 0, e))
+		{
+			*failed = 1;
+			host_logf(HOST_LOG_WARN, "surface_synth: failed to bake refined %s 4096x2048 chart atlas",
+				is_pistol ? "M6D Magnum R42" : "SRS99C Sniper R9");
+			continue;
+		}
+		if (surface_synth_publish_fp_refined_mats(is_pistol) && !*logged)
+		{
+			host_logf(HOST_LOG_INFO,
+				"surface_synth: baked %s refined 4096x2048 procedural chart atlas (%s, 12 Toksvig mips, mats %u/%u)",
+				is_pistol ? "M6D Magnum R42" : "SRS99C Sniper R9",
+				is_pistol ? "pair1" : "pair5",
+				is_pistol ? XGPU_SURFACE_SYNTH_MAGNUM_R42_SILVER_MAT_ID : XGPU_SURFACE_SYNTH_SNIPER_R9_METAL_MAT_ID,
+				is_pistol ? XGPU_SURFACE_SYNTH_MAGNUM_R42_BLACK_MAT_ID : XGPU_SURFACE_SYNTH_SNIPER_R9_GRIP_MAT_ID);
+			*logged = 1;
 		}
 	}
 }
@@ -4952,7 +5112,7 @@ int xgpu_vulkan_surface_synth_resolve_wave4_weapon(uint32_t mat_id,
 		if (!surface_synth_unsc_arsenal_enabled())
 			return 0;
 		p = surface_unsc_arsenal_profile_info(prof, &cell, NULL, NULL, NULL, NULL);
-		if (p < 0 || p >= (int)XGPU_ASSET_UNSC_ARSENAL_BAKE_COUNT || cell >= 4u)
+		if (p < 0 || p >= (int)SURFACE_UNSC_ARSENAL_RETAIL_PAIRS || cell >= 4u)
 			return 0;
 		if (!synth.unsc_arsenal_claimed[mat_id])
 			return synth.unsc_arsenal_scan_done ? 0 : -1;
@@ -6753,7 +6913,7 @@ void xgpu_vulkan_surface_synth_reset(void)
 	synth.magnum_scan_done = 0;
 	synth.magnum_logged = 0;
 	xgpu_vulkan_lt2_materials_clear_synth_family((uint8_t)XGPU_SCENERY_FAMILY_MAGNUM);
-	for (p = 0u; p < XGPU_ASSET_UNSC_ARSENAL_BAKE_COUNT; p++)
+	for (p = 0u; p < SURFACE_UNSC_ARSENAL_RETAIL_PAIRS; p++)
 	{
 		if (synth.unsc_arsenal_cache[p].normal_map)
 		{
@@ -6779,6 +6939,44 @@ void xgpu_vulkan_surface_synth_reset(void)
 	synth.unsc_arsenal_scan_done = 0;
 	synth.unsc_arsenal_logged = 0;
 	xgpu_vulkan_lt2_materials_clear_synth_family((uint8_t)XGPU_SCENERY_FAMILY_UNSC_ARSENAL);
+	if (synth.magnum_r42_cache.normal_map)
+	{
+		xgpu_vulkan_rt_unregister_host_image(synth.magnum_r42_cache.normal_map);
+		xgpu_vulkan_image_destroy(synth.magnum_r42_cache.normal_map);
+		synth.magnum_r42_cache.normal_map = NULL;
+	}
+	if (synth.magnum_r42_cache.orm_map)
+	{
+		xgpu_vulkan_rt_unregister_host_image(synth.magnum_r42_cache.orm_map);
+		xgpu_vulkan_image_destroy(synth.magnum_r42_cache.orm_map);
+		synth.magnum_r42_cache.orm_map = NULL;
+	}
+	synth.magnum_r42_cache.norm_slot = 0u;
+	synth.magnum_r42_cache.orm_slot = 0u;
+	synth.magnum_r42_requested = 0;
+	synth.magnum_r42_failed = 0;
+	synth.magnum_r42_logged = 0;
+	synth.magnum_r42_src_mat[0] = 0u;
+	synth.magnum_r42_src_mat[1] = 0u;
+	if (synth.sniper_r9_cache.normal_map)
+	{
+		xgpu_vulkan_rt_unregister_host_image(synth.sniper_r9_cache.normal_map);
+		xgpu_vulkan_image_destroy(synth.sniper_r9_cache.normal_map);
+		synth.sniper_r9_cache.normal_map = NULL;
+	}
+	if (synth.sniper_r9_cache.orm_map)
+	{
+		xgpu_vulkan_rt_unregister_host_image(synth.sniper_r9_cache.orm_map);
+		xgpu_vulkan_image_destroy(synth.sniper_r9_cache.orm_map);
+		synth.sniper_r9_cache.orm_map = NULL;
+	}
+	synth.sniper_r9_cache.norm_slot = 0u;
+	synth.sniper_r9_cache.orm_slot = 0u;
+	synth.sniper_r9_requested = 0;
+	synth.sniper_r9_failed = 0;
+	synth.sniper_r9_logged = 0;
+	synth.sniper_r9_src_mat[0] = 0u;
+	synth.sniper_r9_src_mat[1] = 0u;
 	memset(synth.weapon_attached, 0, sizeof(synth.weapon_attached));
 	synth.weapon_scenery_gen = 0u;
 	synth.weapon_baked_count = 0u;
@@ -6953,6 +7151,7 @@ void xgpu_vulkan_surface_synth_frame(uint64_t frame)
 	surface_synth_bake_fp_hands_frame();
 	surface_synth_bake_magnum_frame();
 	surface_synth_bake_unsc_arsenal_frame();
+	surface_synth_bake_fp_refined_frame();
 	surface_synth_bake_weapons_frame();
 	surface_synth_bake_terrain_frame();
 	surface_synth_bake_arch_frame();

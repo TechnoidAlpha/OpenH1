@@ -434,6 +434,9 @@ struct rt_refine_upgrade
 	int                   node_index;
 	int                   skinned;
 	int                   needs_pilot_visor_glass_mat;
+	int                   fp_bake_uv_active;
+	uint16_t              fp_bake_src_mat[2];
+	uint16_t              fp_bake_dst_mat[2];
 	uint32_t              old_tris;
 	uint32_t              new_tris;
 	uint32_t              opaque_count;
@@ -465,6 +468,13 @@ int rt_mesh_refine_has_dedicated_dispatch(
 /* Clear all per-map cached retail snapshots and pending LOD slots.
  * Call from xgpu_vulkan_rt.c:rt_meshes_release(). */
 void rt_mesh_refine_reset(void);
+
+/* Optional host gate for verified refined FP chart atlases (M6D R42 pair1 & SRS99C R9 pair5).
+ * Returns 1 when dedicated synthetic materials out_dst_mat[0..1] are ready, -1 while waiting
+ * for load-time bake, or 0 when unavailable/disabled (keep retail mesh + pair0/pair2). */
+typedef int (*rt_fp_refined_atlas_fn)(int is_pistol,
+	uint16_t src_mat0, uint16_t src_mat1, uint16_t out_dst_mat[2]);
+void rt_mesh_refine_set_fp_refined_atlas_fn(rt_fp_refined_atlas_fn fn);
 
 /* Match an incoming mesh against the recipe registry & declarative handoff manifest.
  * Returns RT_RECIPE_* (or RT_RECIPE_NONE if unmatched or names unavailable). */

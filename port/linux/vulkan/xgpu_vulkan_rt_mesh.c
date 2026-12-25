@@ -582,6 +582,50 @@ static uint16_t rt_ensure_pilot_visor_glass_material(void)
 	return (uint16_t)slot;
 }
 
+/* Clone hit-table material + eval words from retail src_mat into dedicated refined FP dst_mat
+ * (4084..4087) without overwriting surface_synth's canonical PbrMaterial, and register an
+ * instance_colours alias so live SI/CC (e.g. Magnum tritium sights) forward identically. */
+static void rt_ensure_fp_refined_hit_material(uint16_t src_mat, uint16_t dst_mat)
+{
+	uint32_t i;
+
+	if (!src_mat || !dst_mat || src_mat >= XGPU_WORLD_RT_MATERIALS || dst_mat >= XGPU_WORLD_RT_MATERIALS)
+		return;
+	if (rt.hit_materials[src_mat])
+	{
+		struct xgpu_world_rt_material cloned = rt.materials_kept[src_mat];
+		cloned.index = dst_mat;
+		rt.hit_materials[dst_mat] = 1u;
+		rt.materials_kept[dst_mat] = cloned;
+		rt_hit_write(RT_HIT_MATERIAL + (uint32_t)dst_mat * 16u, &cloned, 16u);
+	}
+	if (rt.hit_words)
+	{
+		uint32_t eval_words[32];
+		memcpy(eval_words, rt.hit_words + RT_HIT_EVAL + (uint32_t)src_mat * 32u, sizeof(eval_words));
+		rt_hit_write(RT_HIT_EVAL + (uint32_t)dst_mat * 32u, eval_words, 32u);
+	}
+	for (i = 0u; i < rt.fp_colour_alias_count; i++)
+	{
+		if (rt.fp_colour_alias_dst[i] == dst_mat)
+		{
+			if (rt.fp_colour_alias_src[i] != src_mat)
+			{
+				rt.fp_colour_alias_src[i] = src_mat;
+				rt.colours_version++;
+			}
+			return;
+		}
+	}
+	if (rt.fp_colour_alias_count < 4u)
+	{
+		rt.fp_colour_alias_src[rt.fp_colour_alias_count] = src_mat;
+		rt.fp_colour_alias_dst[rt.fp_colour_alias_count] = dst_mat;
+		rt.fp_colour_alias_count++;
+		rt.colours_version++;
+	}
+}
+
 static int rt_mesh_upload_refined(const struct rt_refine_upgrade *u, int replace_existing)
 {
 	const struct rt_refine_mesh *rm = &u->mesh;
@@ -619,6 +663,12 @@ static int rt_mesh_upload_refined(const struct rt_refine_upgrade *u, int replace
 		skin_words = malloc((size_t)vertex_count * 2u * sizeof(uint32_t));
 	face_normals = malloc((size_t)triangle_count * sizeof(uint32_t));
 	mesh = calloc(1, sizeof(*mesh));
+	if (u->fp_bake_uv_active)
+	{
+		rt_ensure_fp_refined_hit_material(u->fp_bake_src_mat[0], u->fp_bake_dst_mat[0]);
+		rt_ensure_fp_refined_hit_material(u->fp_bake_src_mat[1], u->fp_bake_dst_mat[1]);
+	}
+
 	if (u->needs_pilot_visor_glass_mat)
 		mats_resolved = malloc((size_t)triangle_count * sizeof(uint16_t));
 	if (!attrs || (u->skinned && !skin_words) || !face_normals || !mesh ||
@@ -630,6 +680,12 @@ static int rt_mesh_upload_refined(const struct rt_refine_upgrade *u, int replace
 		free(mats_resolved);
 		free(mesh);
 		return 0;
+	}
+
+	if (u->fp_bake_uv_active)
+	{
+		rt_ensure_fp_refined_hit_material(u->fp_bake_src_mat[0], u->fp_bake_dst_mat[0]);
+		rt_ensure_fp_refined_hit_material(u->fp_bake_src_mat[1], u->fp_bake_dst_mat[1]);
 	}
 
 	if (u->needs_pilot_visor_glass_mat)
@@ -954,6 +1010,7 @@ void rt_mesh_refine_apply_pending(void)
 	struct rt_refine_upgrade upgrades[RT_CHIEF_MAX_RETRO];
 	int camp, batches = 0;
 
+	rt_mesh_refine_set_fp_refined_atlas_fn(xgpu_vulkan_surface_synth_fp_refined_atlas);
 	if (!rt.ready || !rt_mesh_refine_has_pending())
 		return;
 	camp = rt_refine_campaign_status();
@@ -983,6 +1040,7 @@ void rt_mesh_refine_apply_pending(void)
 
 void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, int skinned)
 {
+	rt_mesh_refine_set_fp_refined_atlas_fn(xgpu_vulkan_surface_synth_fp_refined_atlas);
 	const struct xgpu_world_rt_mesh *header = data;
 	const float *positions;
 	const uint32_t *indices;

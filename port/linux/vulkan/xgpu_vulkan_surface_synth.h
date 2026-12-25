@@ -119,6 +119,20 @@ int xgpu_vulkan_surface_synth_resolve_wave4_weapon(uint32_t mat_id,
 #define XGPU_SURFACE_SYNTH_ROCK_PBR_MAGIC 0x54524B32u
 #define XGPU_SURFACE_SYNTH_BEACH_SCAN_MAT_ID 4092u
 #define XGPU_SURFACE_SYNTH_BEACH_SCAN_MAGIC 0x42534331u
+#define XGPU_SURFACE_SYNTH_MAGNUM_R42_SILVER_MAT_ID 4084u
+#define XGPU_SURFACE_SYNTH_MAGNUM_R42_BLACK_MAT_ID  4085u
+#define XGPU_SURFACE_SYNTH_SNIPER_R9_METAL_MAT_ID   4086u
+#define XGPU_SURFACE_SYNTH_SNIPER_R9_GRIP_MAT_ID    4087u
+
+/* Query / request on-demand procedural Track 4 atlas for verified refined FP geometry:
+ *   is_pistol != 0 : M6D Magnum R42 pair1 (4096x2048, profiles 4/5 -> mats 4084/4085)
+ *   is_pistol == 0 : SRS99C Sniper R9 pair5 (4096x2048, profiles 14/15 -> mats 4086/4087)
+ * Returns:
+ *   1 : baked & dedicated synthetic materials cloned (populates out_dst_mat[0..1])
+ *  -1 : requested and waiting for next xgpu_vulkan_surface_synth_frame() bake
+ *   0 : disabled or failed (caller must keep retail mesh + pair0/pair2 together) */
+int xgpu_vulkan_surface_synth_fp_refined_atlas(int is_pistol,
+	uint16_t src_mat0, uint16_t src_mat1, uint16_t out_dst_mat[2]);
 
 /* Advance the LRU frame counter and run bounded load-time Human, Chief, FP weapon/hand,
  * and tileable terrain/rock PBR LUT baking with Toksvig mips once per scenery_gen (called

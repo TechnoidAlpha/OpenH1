@@ -2416,16 +2416,65 @@ static void rt_scene_colours(const struct rt_scene *scene)
 			memset(stage, 0, (size_t)max_built * 2u * sizeof(uint32_t));
 			if (rt.colour_count)
 			{
+				uint32_t pairs = rt.given_count * 2u;
+				uint32_t entries = (rt.colour_count - pairs) / 3u;
+				uint32_t extra_cursor = entries;
+				uint32_t extra_buf[3u * 32u];
+				uint32_t extra_count = 0u;
+
 				for (index = 0; index < rt.given_count; index++)
 				{
 					uint32_t built = rt.built_of[index];
 
 					if (built < max_built)
 					{
-						stage[2u * built] = rt.colours[2u * index];
-						stage[2u * built + 1u] = rt.colours[2u * index + 1u];
+						uint32_t first = rt.colours[2u * index];
+						uint32_t cnt = rt.colours[2u * index + 1u];
+
+						stage[2u * built] = first;
+						stage[2u * built + 1u] = cnt;
+						if (rt.fp_colour_alias_count > 0u && cnt > 0u && cnt <= 12u)
+						{
+							uint32_t matches = 0u, k, a;
+							for (k = 0u; k < cnt; k++)
+							{
+								uint32_t m = rt.colours[pairs + 3u * (first + k)];
+								for (a = 0u; a < rt.fp_colour_alias_count; a++)
+									if (m == rt.fp_colour_alias_src[a])
+										matches++;
+							}
+							if (matches > 0u &&
+								extra_count + cnt + matches <= 32u &&
+								extra_cursor + cnt + matches <= XGPU_WORLD_RT_INSTANCE_COLOUR_ENTRIES)
+							{
+								uint32_t dst_off = extra_count;
+								for (k = 0u; k < cnt; k++)
+								{
+									const uint32_t *e = rt.colours + pairs + 3u * (first + k);
+									extra_buf[3u * extra_count + 0u] = e[0];
+									extra_buf[3u * extra_count + 1u] = e[1];
+									extra_buf[3u * extra_count + 2u] = e[2];
+									extra_count++;
+									for (a = 0u; a < rt.fp_colour_alias_count; a++)
+									{
+										if (e[0] == rt.fp_colour_alias_src[a])
+										{
+											extra_buf[3u * extra_count + 0u] = rt.fp_colour_alias_dst[a];
+											extra_buf[3u * extra_count + 1u] = e[1];
+											extra_buf[3u * extra_count + 2u] = e[2];
+											extra_count++;
+										}
+									}
+								}
+								stage[2u * built] = entries + dst_off;
+								stage[2u * built + 1u] = cnt + matches;
+								extra_cursor = entries + extra_count;
+							}
+						}
 					}
 				}
+				if (extra_count > 0u)
+					rt_hit_write(at + 2u * SCENE_INSTANCES_MOST + 3u * entries, extra_buf, 3u * extra_count);
 			}
 			rt_hit_write(at, stage, max_built * 2u);
 		}

@@ -801,6 +801,11 @@ struct rt_state
 	uint32_t *colours;
 	uint32_t colour_count;
 	uint32_t instances_at;
+	/* Dedicated refined FP draw-material aliases (src retail mat -> dedicated R42/R9 mat)
+	 * so instance_colours() forwards live SI & CC (e.g. Magnum tritium sights). */
+	uint16_t fp_colour_alias_src[4];
+	uint16_t fp_colour_alias_dst[4];
+	uint32_t fp_colour_alias_count;
 	/* the scenes in turn (current: the latest built, -1 none) and the empty
 	one */
 	struct rt_scene scenes[RT_SCENES], empty;

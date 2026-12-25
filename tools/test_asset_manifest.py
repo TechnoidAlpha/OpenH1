@@ -507,14 +507,14 @@ def test_study_manifest_invariants(manifest_data):
     assert magnum["scenery_family"] == c["family_magnum"] == 38
     assert magnum["shade_bucket"] == 5
     assert magnum["bake_mode"] == 1
-    assert magnum["bake_slots_reserved"] == c["magnum_bake_count"] * c["slots_per_bake"] == 2
+    assert magnum["bake_slots_reserved"] == c["magnum_bake_count"] * c["slots_per_bake"] == 4
 
     unsc_arsenal = by_name["UNSC Heavy Arsenal R1"]
     assert unsc_arsenal["asset_slug"] == "unsc-arsenal-r1"
     assert unsc_arsenal["scenery_family"] == c["family_unsc_arsenal"] == 39
     assert unsc_arsenal["shade_bucket"] == 5
     assert unsc_arsenal["bake_mode"] == 1
-    assert unsc_arsenal["bake_slots_reserved"] == c["unsc_arsenal_bake_count"] * c["slots_per_bake"] == 10
+    assert unsc_arsenal["bake_slots_reserved"] == c["unsc_arsenal_bake_count"] * c["slots_per_bake"] == 12
 
 
 def test_track4_bindless_slot_budget(manifest_data):
@@ -568,7 +568,7 @@ def test_track4_bindless_slot_budget(manifest_data):
         + magnum_slots
         + unsc_arsenal_slots
     )
-    assert total_slots == 138
+    assert total_slots == 142
     assert total_slots <= c["bindless_budget"], (
         f"Track 4 bindless slot overflow: {total_slots} > {c['bindless_budget']}"
     )

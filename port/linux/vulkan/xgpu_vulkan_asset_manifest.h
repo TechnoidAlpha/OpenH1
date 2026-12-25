@@ -63,8 +63,8 @@ Onboarding a new Astra study (Chief R9, Elites, Grunts, Flood, Spirit, Bumblebee
 #define XGPU_ASSET_BUMBLEBEE_BAKE_COUNT    2u
 #define XGPU_ASSET_COV_GEAR_BAKE_COUNT     1u
 #define XGPU_ASSET_FP_HANDS_BAKE_COUNT     1u
-#define XGPU_ASSET_MAGNUM_BAKE_COUNT       1u
-#define XGPU_ASSET_UNSC_ARSENAL_BAKE_COUNT 5u
+#define XGPU_ASSET_MAGNUM_BAKE_COUNT       2u
+#define XGPU_ASSET_UNSC_ARSENAL_BAKE_COUNT 6u
 
 /* Canonical family & human profile ID snapshots for cross-header _Static_assert checks */
 #define XGPU_ASSET_MANIFEST_FAM_FRAG_GRENADE        6u
@@ -673,8 +673,8 @@ static const struct xgpu_asset_study_manifest xgpu_asset_study_manifest[] = {
 		XGPU_SCENERY_FAMILY_MAGNUM,
 		XGPU_ASSET_BUCKET_ACTORS_FP,
 		XGPU_ASSET_BAKE_BAKED_TOKSVIG,
-		XGPU_ASSET_FLAG_BAKED_TOKSVIG,
-		2u /* 1 2x2 2048x2048 atlas (FP silver/black/bullet + world LOD) x 2 slots */
+		XGPU_ASSET_FLAG_GEOMETRY_REFINED | XGPU_ASSET_FLAG_BAKED_TOKSVIG,
+		4u /* pair0 retail 2x2 2048x2048 + optional pair1 R42 procedural 4096x2048 x 2 slots */
 	},
 	{
 		"unsc-arsenal-r1",
@@ -682,8 +682,8 @@ static const struct xgpu_asset_study_manifest xgpu_asset_study_manifest[] = {
 		XGPU_SCENERY_FAMILY_UNSC_ARSENAL,
 		XGPU_ASSET_BUCKET_ACTORS_FP,
 		XGPU_ASSET_BAKE_BAKED_TOKSVIG,
-		XGPU_ASSET_FLAG_BAKED_TOKSVIG,
-		10u /* 5 retail pairs (M90 Shotgun + SRS99C Sniper + M19 SPNKr + projectile) x 2 slots */
+		XGPU_ASSET_FLAG_GEOMETRY_REFINED | XGPU_ASSET_FLAG_BAKED_TOKSVIG,
+		12u /* 5 retail pairs + optional pair5 Sniper R9 procedural 4096x2048 x 2 slots */
 	},
 };
 

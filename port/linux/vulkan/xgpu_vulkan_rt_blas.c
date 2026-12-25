@@ -88,6 +88,7 @@ void rt_meshes_release(void)
 		rt.meshes_serial++;
 	}
 	rt.compacted_count = 0;
+	rt.fp_colour_alias_count = 0u;
 	memset(rt.glass_mesh_owner, 0, sizeof(rt.glass_mesh_owner));
 	rt.live_bytes = rt.live_most = 0;
 	/* (the skinned objects, their meshes' rest vertices and positions: new
