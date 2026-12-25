@@ -632,6 +632,48 @@ uint32_t xgpu_vulkan_scenery_classify_shader_ex(const char *name, uint32_t map_b
 			return is_bark ? XGPU_SCENERY_FAMILY_FLORA_BARK : XGPU_SCENERY_FAMILY_FLORA_LEAF;
 		}
 	}
+	if ((strncmp(folded, "weapons/shotgun/shaders/", 24) == 0 ||
+		 strncmp(folded, "weapons/sniper rifle/shaders/", 29) == 0 ||
+		 strncmp(folded, "weapons/rocket launcher/", 24) == 0) &&
+		scenery_env_enabled("HALO_UNSC_ARSENAL_R1"))
+	{
+		uint32_t prof = UINT32_MAX;
+
+		if (strcmp(folded, "weapons/shotgun/shaders/shotgun gun") == 0)
+			prof = XGPU_SCENERY_UNSC_SG_GUN;
+		else if (strcmp(folded, "weapons/shotgun/shaders/shotgun light") == 0)
+			prof = XGPU_SCENERY_UNSC_SG_LIGHT;
+		else if (strcmp(folded, "weapons/shotgun/shaders/shotgun shell") == 0)
+			prof = XGPU_SCENERY_UNSC_SG_SHELL;
+		else if (strcmp(folded, "weapons/shotgun/shaders/shotgun_card") == 0)
+			prof = XGPU_SCENERY_UNSC_SG_CARD;
+		else if (strcmp(folded, "weapons/shotgun/shaders/shotgun decal") == 0)
+			prof = XGPU_SCENERY_UNSC_SG_DECAL;
+		else if (strcmp(folded, "weapons/sniper rifle/shaders/sniper rifle decal") == 0)
+			prof = XGPU_SCENERY_UNSC_SR_DECAL;
+		else if (strcmp(folded, "weapons/sniper rifle/shaders/sniper rifle metal") == 0)
+			prof = XGPU_SCENERY_UNSC_SR_METAL;
+		else if (strcmp(folded, "weapons/sniper rifle/shaders/sniper rifle grip") == 0)
+			prof = XGPU_SCENERY_UNSC_SR_GRIP;
+		else if (strcmp(folded, "weapons/rocket launcher/shaders/rocket launcher body") == 0)
+			prof = XGPU_SCENERY_UNSC_RL_BODY;
+		else if (strcmp(folded, "weapons/rocket launcher/shaders/rocket launcher tubes") == 0)
+			prof = XGPU_SCENERY_UNSC_RL_TUBES;
+		else if (strcmp(folded, "weapons/rocket launcher/shaders/rocket launcher grip") == 0)
+			prof = XGPU_SCENERY_UNSC_RL_GRIP;
+		else if (strcmp(folded, "weapons/rocket launcher/shaders/rocket launcher ends") == 0)
+			prof = XGPU_SCENERY_UNSC_RL_ENDS;
+		else if (strcmp(folded, "weapons/rocket launcher/shaders/rocket launcher decal") == 0)
+			prof = XGPU_SCENERY_UNSC_RL_DECAL;
+		else if (strcmp(folded, "weapons/rocket launcher/projectile/shaders/rocket launcher hull") == 0)
+			prof = XGPU_SCENERY_UNSC_RL_HULL;
+		if (prof != UINT32_MAX)
+		{
+			if (out_profile)
+				*out_profile = prof;
+			return XGPU_SCENERY_FAMILY_UNSC_ARSENAL;
+		}
+	}
 	if (strcmp(folded, "weapons/shotgun/shaders/shotgun gun") == 0)
 	{
 		if (!scenery_env_enabled("HALO_FP_FINISH"))

@@ -368,6 +368,7 @@ vec4 model_fog()
 #define WAVE7_UNIT
 #include "fp_hands.glsl"
 #include "magnum.glsl"
+#include "unsc_arsenal.glsl"
 #undef WAVE7_UNIT
 void material_pt_apply_synth_pbr(vec4 orm, inout Material m)
 {
@@ -501,9 +502,9 @@ void main()
     bool has_orm = (flags & MATERIAL_FLAG_ORM_MAP) != 0u;
     bool has_normal = (flags & MATERIAL_FLAG_NORMAL_MAP) != 0u;
     bool has_synth_pbr = (flags & MATERIAL_FLAG_SYNTH_PBR) != 0u;
-    uint w4code=(flags>>13u)&31u;
+    uint w4code=(flags>>13u)&127u;
     bool w4=MATERIAL_PT && has_synth_pbr && has_normal && has_orm && !environment_on_model &&
-        index!=0u && w4code>0u && w4code<=23u;
+        index!=0u && w4code>0u && w4code<=37u;
     vec3 w4tc=vec3(0.);
     vec2 w4at=vec2(0.);
     vec3 wd=vec3(0.),wf=vec3(0.),wg=vec3(0.),we=vec3(0.);
@@ -532,6 +533,17 @@ void main()
     if(w4code>=20u && w4code<=23u){
         uint prof=w4code-20u;
         uvec3 grid=mg7_layout(prof);
+        float side=float(grid.y);
+        vec2 dx=dFdx(uv),dy=dFdy(uv);
+        float lod=clamp(log2(max(1.,side*max(length(dx),length(dy)))),0.,log2(side));
+        float edge=.5*exp2(ceil(lod))/side;
+        vec2 offset=vec2(grid.x&1u,grid.x>>1u),dim=vec2(2.,float(grid.z));
+        w4tc=vec3((clamp(fract(uv),edge,1.-edge)+offset)/dim,lod);
+        w4at=(fract(uv)+offset)/dim;
+    }
+    if(w4code>=24u && w4code<=37u){
+        uint prof=w4code-24u;
+        uvec3 grid=ua7_layout(prof);
         float side=float(grid.y);
         vec2 dx=dFdx(uv),dy=dFdy(uv);
         float lod=clamp(log2(max(1.,side*max(length(dx),length(dy)))),0.,log2(side));
@@ -787,6 +799,9 @@ void main()
                     draw.material_view.z,wd,wf,wg,we,wr);
             if(w4code>=20u && w4code<=23u)
                 mg7_finish(w4code-20u,b0.rgb,orm_tex,tag,draw.ps_c0[2].rgb,draw.ps_c0[1].rgb,
+                    draw.material_view.z,wd,wf,wg,we,wr);
+            if(w4code>=24u && w4code<=37u)
+                ua7_finish(w4code-24u,b0.rgb,orm_tex,tag,draw.ps_c0[2].rgb,draw.ps_c0[1].rgb,
                     draw.material_view.z,wd,wf,wg,we,wr);
         } else if (has_orm)
             orm_tex = texture(orm_map, uv);

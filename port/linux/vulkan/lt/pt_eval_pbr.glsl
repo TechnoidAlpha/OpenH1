@@ -873,6 +873,7 @@ float pbr_toksvig_quad(vec3 shaded)
 #include "fp_ar.glsl"
 #include "actor_forerunner.glsl"
 #include "cov_gear.glsl"
+#include "unsc_arsenal.glsl"
 #include "actor_elite.glsl"
 #include "vehicle_spirit.glsl"
 #endif
@@ -1537,6 +1538,12 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             hot.astra_prof <= 3u && has_albedo && (has_multi || hot.astra_prof==3u) && has_normal && orm_is_synth)
         {
             cg6_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
+            return surf;
+        }
+        if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_UNSC_ARSENAL &&
+            hot.astra_prof <= 15u && has_albedo && (has_multi || hot.astra_prof>=14u || hot.astra_prof==11u || hot.astra_prof==12u) && has_normal && orm_is_synth)
+        {
+            ua7_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
             return surf;
         }
         if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_ELITE &&

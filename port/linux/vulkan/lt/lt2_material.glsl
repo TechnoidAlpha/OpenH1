@@ -93,6 +93,7 @@
 #define PT_MAT_SCENERY_FAMILY_COV_GEAR    36u
 #define PT_MAT_SCENERY_FAMILY_FP_HANDS    37u
 #define PT_MAT_SCENERY_FAMILY_MAGNUM      38u
+#define PT_MAT_SCENERY_FAMILY_UNSC_ARSENAL 39u
 
 bool lt2_material_specular_tint(uint material, out vec3 tint)
 {

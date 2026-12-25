@@ -49,6 +49,7 @@ EXPECTED_STUDIES = {
     "Covenant Gear R1",
     "Master Chief FP Hands R1",
     "M6D Magnum R1",
+    "UNSC Heavy Arsenal R1",
 }
 
 EXPECTED_HUMAN_PROFILE_IDS = {0, 2, 3, 4, 5, 6, 7, 8}
@@ -157,6 +158,7 @@ int main(void)
     printf("    \\"family_cov_gear\\": %u,\\n", XGPU_SCENERY_FAMILY_COV_GEAR);
     printf("    \\"family_fp_hands\\": %u,\\n", XGPU_SCENERY_FAMILY_FP_HANDS);
     printf("    \\"family_magnum\\": %u,\\n", XGPU_SCENERY_FAMILY_MAGNUM);
+    printf("    \\"family_unsc_arsenal\\": %u,\\n", XGPU_SCENERY_FAMILY_UNSC_ARSENAL);
     printf("    \\"chief_bake_count\\": %u,\\n", XGPU_ASSET_CHIEF_BAKE_COUNT);
     printf("    \\"elite_bake_count\\": %u,\\n", XGPU_ASSET_ELITE_BAKE_COUNT);
     printf("    \\"grunt_bake_count\\": %u,\\n", XGPU_ASSET_GRUNT_BAKE_COUNT);
@@ -172,6 +174,7 @@ int main(void)
     printf("    \\"cov_gear_bake_count\\": %u,\\n", XGPU_ASSET_COV_GEAR_BAKE_COUNT);
     printf("    \\"fp_hands_bake_count\\": %u,\\n", XGPU_ASSET_FP_HANDS_BAKE_COUNT);
     printf("    \\"magnum_bake_count\\": %u,\\n", XGPU_ASSET_MAGNUM_BAKE_COUNT);
+    printf("    \\"unsc_arsenal_bake_count\\": %u,\\n", XGPU_ASSET_UNSC_ARSENAL_BAKE_COUNT);
     printf("    \\"chief_bake_size\\": %u,\\n", XGPU_SURFACE_SYNTH_CHIEF_BAKE_SIZE);
     printf("    \\"human_profile_max_id\\": %u,\\n", XGPU_ASSET_HUMAN_PROFILE_MAX_ID);
     printf("    \\"human_bake_size\\": %u,\\n", XGPU_SURFACE_SYNTH_HUMAN_BAKE_SIZE);
@@ -337,7 +340,7 @@ def test_study_manifest_invariants(manifest_data):
     c = manifest_data["constants"]
     studies = manifest_data["studies"]
 
-    assert len(studies) == 30
+    assert len(studies) == 31
     assert {s["study_name"] for s in studies} == EXPECTED_STUDIES
 
     seen_slugs = set()
@@ -506,6 +509,13 @@ def test_study_manifest_invariants(manifest_data):
     assert magnum["bake_mode"] == 1
     assert magnum["bake_slots_reserved"] == c["magnum_bake_count"] * c["slots_per_bake"] == 2
 
+    unsc_arsenal = by_name["UNSC Heavy Arsenal R1"]
+    assert unsc_arsenal["asset_slug"] == "unsc-arsenal-r1"
+    assert unsc_arsenal["scenery_family"] == c["family_unsc_arsenal"] == 39
+    assert unsc_arsenal["shade_bucket"] == 5
+    assert unsc_arsenal["bake_mode"] == 1
+    assert unsc_arsenal["bake_slots_reserved"] == c["unsc_arsenal_bake_count"] * c["slots_per_bake"] == 10
+
 
 def test_track4_bindless_slot_budget(manifest_data):
     c = manifest_data["constants"]
@@ -537,6 +547,7 @@ def test_track4_bindless_slot_budget(manifest_data):
     cov_gear_slots = c["cov_gear_bake_count"] * c["slots_per_bake"]
     fp_hands_slots = c["fp_hands_bake_count"] * c["slots_per_bake"]
     magnum_slots = c["magnum_bake_count"] * c["slots_per_bake"]
+    unsc_arsenal_slots = c["unsc_arsenal_bake_count"] * c["slots_per_bake"]
     total_slots = (
         fp_slots
         + human_slots
@@ -555,8 +566,9 @@ def test_track4_bindless_slot_budget(manifest_data):
         + cov_gear_slots
         + fp_hands_slots
         + magnum_slots
+        + unsc_arsenal_slots
     )
-    assert total_slots == 128
+    assert total_slots == 138
     assert total_slots <= c["bindless_budget"], (
         f"Track 4 bindless slot overflow: {total_slots} > {c['bindless_budget']}"
     )

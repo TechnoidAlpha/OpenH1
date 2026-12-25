@@ -62,6 +62,7 @@ finishes (lt/fp_weapon_finish.glsl).
 #define XGPU_SCENERY_FAMILY_COV_GEAR     36u
 #define XGPU_SCENERY_FAMILY_FP_HANDS     37u
 #define XGPU_SCENERY_FAMILY_MAGNUM       38u
+#define XGPU_SCENERY_FAMILY_UNSC_ARSENAL 39u
 
 /* Covenant Elite R1 Track 4 UV-zone profiles (family XGPU_SCENERY_FAMILY_ELITE = 27u;
  * profile 6 is reserved and never assigned). */
@@ -163,6 +164,23 @@ finishes (lt/fp_weapon_finish.glsl).
 #define XGPU_SCENERY_MAGNUM_BLACK        1u
 #define XGPU_SCENERY_MAGNUM_BULLET       2u
 #define XGPU_SCENERY_MAGNUM_LOD          3u
+
+/* UNSC Heavy/Special Arsenal R1 (family XGPU_SCENERY_FAMILY_UNSC_ARSENAL = 39u;
+ * pair0..4 retail M90 Shotgun, SRS99C Sniper, M19 SPNKr Rocket Launcher profiles 0..13). */
+#define XGPU_SCENERY_UNSC_SG_GUN         0u
+#define XGPU_SCENERY_UNSC_SG_LIGHT       1u
+#define XGPU_SCENERY_UNSC_SG_SHELL       2u
+#define XGPU_SCENERY_UNSC_SG_CARD        3u
+#define XGPU_SCENERY_UNSC_SG_DECAL       4u
+#define XGPU_SCENERY_UNSC_SR_DECAL       5u
+#define XGPU_SCENERY_UNSC_SR_METAL       6u
+#define XGPU_SCENERY_UNSC_SR_GRIP        7u
+#define XGPU_SCENERY_UNSC_RL_BODY        8u
+#define XGPU_SCENERY_UNSC_RL_TUBES       9u
+#define XGPU_SCENERY_UNSC_RL_GRIP        10u
+#define XGPU_SCENERY_UNSC_RL_ENDS        11u
+#define XGPU_SCENERY_UNSC_RL_DECAL       12u
+#define XGPU_SCENERY_UNSC_RL_HULL        13u
 
 /* Halo Architecture (PBR_DOMAIN_SENV) 8-bit astra_prof encoding:
  *   bits 5..7: faction   (0..3 = XGPU_ARCH_FACTION_*)

@@ -47,7 +47,7 @@ Onboarding a new Astra study (Chief R9, Elites, Grunts, Flood, Spirit, Bumblebee
 /* Valid ID ranges for automated validation and compile-time checks */
 #define XGPU_ASSET_RECIPE_ID_MIN           ((uint32_t)XGPU_SURFACE_SYNTH_CYBORG_ARMOR_HANDS)
 #define XGPU_ASSET_RECIPE_ID_MAX           ((uint32_t)XGPU_SURFACE_SYNTH_COVENANT_LUMINOUS)
-#define XGPU_ASSET_FAMILY_MAX              XGPU_SCENERY_FAMILY_MAGNUM
+#define XGPU_ASSET_FAMILY_MAX              XGPU_SCENERY_FAMILY_UNSC_ARSENAL
 #define XGPU_ASSET_HUMAN_PROFILE_MAX_ID    XGPU_SCENERY_HUMAN_TEETH
 #define XGPU_ASSET_CHIEF_BAKE_COUNT        1u
 #define XGPU_ASSET_ELITE_BAKE_COUNT        5u
@@ -64,6 +64,7 @@ Onboarding a new Astra study (Chief R9, Elites, Grunts, Flood, Spirit, Bumblebee
 #define XGPU_ASSET_COV_GEAR_BAKE_COUNT     1u
 #define XGPU_ASSET_FP_HANDS_BAKE_COUNT     1u
 #define XGPU_ASSET_MAGNUM_BAKE_COUNT       1u
+#define XGPU_ASSET_UNSC_ARSENAL_BAKE_COUNT 5u
 
 /* Canonical family & human profile ID snapshots for cross-header _Static_assert checks */
 #define XGPU_ASSET_MANIFEST_FAM_FRAG_GRENADE        6u
@@ -93,6 +94,7 @@ Onboarding a new Astra study (Chief R9, Elites, Grunts, Flood, Spirit, Bumblebee
 #define XGPU_ASSET_MANIFEST_FAM_COV_GEAR            36u
 #define XGPU_ASSET_MANIFEST_FAM_FP_HANDS            37u
 #define XGPU_ASSET_MANIFEST_FAM_MAGNUM              38u
+#define XGPU_ASSET_MANIFEST_FAM_UNSC_ARSENAL        39u
 
 #define XGPU_ASSET_MANIFEST_HUMAN_PROF_MARINE_HELMET 0u
 #define XGPU_ASSET_MANIFEST_HUMAN_PROF_MARINE_ARMS   2u
@@ -673,6 +675,15 @@ static const struct xgpu_asset_study_manifest xgpu_asset_study_manifest[] = {
 		XGPU_ASSET_BAKE_BAKED_TOKSVIG,
 		XGPU_ASSET_FLAG_BAKED_TOKSVIG,
 		2u /* 1 2x2 2048x2048 atlas (FP silver/black/bullet + world LOD) x 2 slots */
+	},
+	{
+		"unsc-arsenal-r1",
+		"UNSC Heavy Arsenal R1",
+		XGPU_SCENERY_FAMILY_UNSC_ARSENAL,
+		XGPU_ASSET_BUCKET_ACTORS_FP,
+		XGPU_ASSET_BAKE_BAKED_TOKSVIG,
+		XGPU_ASSET_FLAG_BAKED_TOKSVIG,
+		10u /* 5 retail pairs (M90 Shotgun + SRS99C Sniper + M19 SPNKr + projectile) x 2 slots */
 	},
 };
 
