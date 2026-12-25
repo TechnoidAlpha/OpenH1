@@ -227,6 +227,7 @@ static struct
 	/* Canonical 128-byte PbrMaterial table (xgpu_pbr_material_abi.h, 512 KB GPU buffer) */
 	struct xgpu_pbr_material pbr[PBR_MATERIALS_MAX];
 	uint8_t pbr_synthetic[PBR_MATERIALS_MAX];
+	uint16_t pbr_synth_albedo[PBR_MATERIALS_MAX];
 	uint16_t pbr_synth_norm[PBR_MATERIALS_MAX];
 	uint16_t pbr_synth_orm[PBR_MATERIALS_MAX];
 	uint8_t pbr_synth_family[PBR_MATERIALS_MAX];
@@ -1841,6 +1842,10 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 		flags |= PBR_MAT_HAS_ORM_MAP;
 	}
 
+	/* 2K CAD synthesized albedo override (clean opaque hero BSP tiles; alpha-tested & burn variants keep retail) */
+	if (materials.pbr_synth_albedo[mid] != 0u && (flags & PBR_MAT_ALPHA_TESTED) == 0u)
+		albedo_slot = materials.pbr_synth_albedo[mid];
+
 	/* Alpha-test cutout map slot */
 	if (has_mat && ev->alpha_map != 0u && ev->alpha_map < XGPU_WORLD_RT_TEXTURES)
 		alpha_slot = pbr_strip_default(ev->alpha_map, def_2d, 0u);
@@ -2650,10 +2655,30 @@ void xgpu_vulkan_lt2_materials_attach_synth_family(uint32_t mat_id, uint16_t nor
 {
 	if (mat_id >= PBR_MATERIALS_MAX)
 		return;
-	if (materials.pbr_synth_norm[mat_id] == norm_slot &&
+	if (materials.pbr_synth_albedo[mat_id] == 0u &&
+		materials.pbr_synth_norm[mat_id] == norm_slot &&
 		materials.pbr_synth_orm[mat_id] == orm_slot &&
 		materials.pbr_synth_family[mat_id] == synth_family)
 		return;
+	materials.pbr_synth_albedo[mat_id] = 0u;
+	materials.pbr_synth_norm[mat_id] = norm_slot;
+	materials.pbr_synth_orm[mat_id] = orm_slot;
+	materials.pbr_synth_family[mat_id] = synth_family;
+	materials_bake_canonical_pbr_one(mat_id);
+	materials.pbr_buffer_dirty = 1;
+}
+
+void xgpu_vulkan_lt2_materials_attach_synth_albedo(uint32_t mat_id, uint16_t albedo_slot,
+	uint16_t norm_slot, uint16_t orm_slot, uint8_t synth_family)
+{
+	if (mat_id >= PBR_MATERIALS_MAX)
+		return;
+	if (materials.pbr_synth_albedo[mat_id] == albedo_slot &&
+		materials.pbr_synth_norm[mat_id] == norm_slot &&
+		materials.pbr_synth_orm[mat_id] == orm_slot &&
+		materials.pbr_synth_family[mat_id] == synth_family)
+		return;
+	materials.pbr_synth_albedo[mat_id] = albedo_slot;
 	materials.pbr_synth_norm[mat_id] = norm_slot;
 	materials.pbr_synth_orm[mat_id] = orm_slot;
 	materials.pbr_synth_family[mat_id] = synth_family;
@@ -2677,6 +2702,7 @@ void xgpu_vulkan_lt2_materials_clear_synth_family(uint8_t synth_family)
 	{
 		if (materials.pbr_synth_family[mat_id] == synth_family)
 		{
+			materials.pbr_synth_albedo[mat_id] = 0u;
 			materials.pbr_synth_norm[mat_id] = 0u;
 			materials.pbr_synth_orm[mat_id] = 0u;
 			materials.pbr_synth_family[mat_id] = 0u;
@@ -2804,6 +2830,7 @@ void xgpu_vulkan_lt2_materials_reset(void)
 {
 	memset(materials.pbr, 0, sizeof(materials.pbr));
 	memset(materials.pbr_synthetic, 0, sizeof(materials.pbr_synthetic));
+	memset(materials.pbr_synth_albedo, 0, sizeof(materials.pbr_synth_albedo));
 	memset(materials.pbr_synth_norm, 0, sizeof(materials.pbr_synth_norm));
 	memset(materials.pbr_synth_orm, 0, sizeof(materials.pbr_synth_orm));
 	memset(materials.pbr_synth_family, 0, sizeof(materials.pbr_synth_family));

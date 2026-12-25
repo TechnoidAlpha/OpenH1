@@ -17,6 +17,7 @@ Track 4 — Unified GPU PBR Surface Derivation Layer:
 #include "xgpu_vulkan_lt2_materials.h"
 #include "xgpu_vulkan_scenery.h"
 #include "xgpu_pbr_material_abi.h"
+#include "rt_bsp_cad_meta.h"
 #include "xgpu_spirv.h"
 #include "host.h"
 
@@ -47,7 +48,7 @@ Track 4 — Unified GPU PBR Surface Derivation Layer:
 #define SURFACE_ARCH_LUT_COUNT 8u
 #define SURFACE_ARCH_PASS_COUNT 4u
 #define SURFACE_ARCH_RETRY_LIMIT 120u
-#define SURFACE_HERO_BSP_UNSC_SLOTS (XGPU_HERO_BSP_UNSC_COUNT * XGPU_ASSET_TRACK4_SLOTS_PER_BAKE)
+#define SURFACE_HERO_BSP_UNSC_SLOTS (XGPU_HERO_BSP_UNSC_COUNT * 3u)
 #define SURFACE_UNSC_ARSENAL_RETAIL_PAIRS 5u
 #define SURFACE_QUAD_MAX_CELLS 8u
 
@@ -117,6 +118,16 @@ struct surface_human_entry
 {
 	struct xgpu_vulkan_image *normal_map;
 	struct xgpu_vulkan_image *orm_map;
+	uint16_t norm_slot;
+	uint16_t orm_slot;
+};
+
+struct surface_bsp_entry
+{
+	struct xgpu_vulkan_image *albedo_map;
+	struct xgpu_vulkan_image *normal_map;
+	struct xgpu_vulkan_image *orm_map;
+	uint16_t albedo_slot;
 	uint16_t norm_slot;
 	uint16_t orm_slot;
 };
@@ -237,6 +248,9 @@ static struct
 	VkPipeline ship_interiors_pipeline;
 	VkPipeline finale_pipeline;
 	VkPipeline unsc_bsp_pipeline;
+	VkDescriptorSetLayout bsp_cad_set_layout;
+	VkPipelineLayout bsp_cad_pipe_layout;
+	VkPipeline bsp_cad_pipeline;
 	VkDescriptorSetLayout terrain_set_layout;
 	VkPipelineLayout terrain_pipe_layout;
 	VkPipeline terrain_pipeline;
@@ -504,13 +518,14 @@ static struct
 	struct xgpu_vulkan_image *arch_imgs[SURFACE_ARCH_LUT_COUNT];
 	uint16_t arch_slots[SURFACE_ARCH_LUT_COUNT];
 
-	/* Load-time Hero UNSC Pillar of Autumn 2K BSP tile cache (10 seamless repeat pairs, on-demand) */
+	/* Load-time Hero UNSC Pillar of Autumn 2K BSP tile cache (10 seamless repeat tiles, on-demand) */
 	uint32_t unsc_bsp_scenery_gen;
 	uint32_t unsc_bsp_retry_frames;
 	uint32_t unsc_bsp_baked_count;
+	uint32_t unsc_bsp_cad_count;
 	int unsc_bsp_scan_done;
 	int unsc_bsp_logged;
-	struct surface_human_entry unsc_bsp_cache[XGPU_HERO_BSP_UNSC_COUNT];
+	struct surface_bsp_entry unsc_bsp_cache[XGPU_HERO_BSP_UNSC_COUNT];
 	uint8_t unsc_bsp_attached[PBR_MATERIALS_MAX];
 
 	/* Opt-in TRELLIS.2 2K biome rock PBR + per-rock 1024px OSNM cache (PbrMaterials[4093]) */
@@ -1064,6 +1079,9 @@ static int surface_synth_compute_ready(void)
 		synth.ship_interiors_pipeline = VK_NULL_HANDLE;
 		synth.finale_pipeline = VK_NULL_HANDLE;
 		synth.unsc_bsp_pipeline = VK_NULL_HANDLE;
+		synth.bsp_cad_set_layout = VK_NULL_HANDLE;
+		synth.bsp_cad_pipe_layout = VK_NULL_HANDLE;
+		synth.bsp_cad_pipeline = VK_NULL_HANDLE;
 		synth.terrain_set_layout = VK_NULL_HANDLE;
 		synth.terrain_pipe_layout = VK_NULL_HANDLE;
 		synth.terrain_pipeline = VK_NULL_HANDLE;
@@ -1206,6 +1224,11 @@ static int surface_synth_compute_ready(void)
 			synth_retire_push(VK_NULL_HANDLE, synth.unsc_bsp_pipeline, NULL, 0u, serial);
 			synth.unsc_bsp_pipeline = VK_NULL_HANDLE;
 		}
+		if (synth.bsp_cad_pipeline != VK_NULL_HANDLE)
+		{
+			synth_retire_push(VK_NULL_HANDLE, synth.bsp_cad_pipeline, NULL, 0u, serial);
+			synth.bsp_cad_pipeline = VK_NULL_HANDLE;
+		}
 		if (synth.terrain_pipeline != VK_NULL_HANDLE)
 		{
 			synth_retire_push(VK_NULL_HANDLE, synth.terrain_pipeline, NULL, 0u, serial);
@@ -1315,6 +1338,49 @@ static int surface_synth_compute_ready(void)
 		}
 	}
 
+	if (synth.bsp_cad_set_layout == VK_NULL_HANDLE)
+	{
+		VkDescriptorSetLayoutBinding bindings[5];
+		VkDescriptorSetLayoutCreateInfo linfo;
+		VkPushConstantRange push;
+		VkPipelineLayoutCreateInfo pinfo;
+		uint32_t k;
+
+		memset(bindings, 0, sizeof(bindings));
+		for (k = 0u; k < 5u; k++)
+		{
+			bindings[k].binding = k;
+			bindings[k].descriptorType = (k < 3u) ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE :
+				(k == 3u) ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER :
+				VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+			bindings[k].descriptorCount = 1u;
+			bindings[k].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+		}
+		memset(&linfo, 0, sizeof(linfo));
+		linfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+		linfo.bindingCount = 5u;
+		linfo.pBindings = bindings;
+		if (synth.vkCreateDescriptorSetLayout(synth.vk_device, &linfo, NULL, &synth.bsp_cad_set_layout) != VK_SUCCESS)
+		{
+			synth.compute_failed = 1;
+			return 0;
+		}
+		memset(&push, 0, sizeof(push));
+		push.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+		push.size = 48u; /* uvec4 dims + vec4 meta + vec4 meta2 */
+		memset(&pinfo, 0, sizeof(pinfo));
+		pinfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+		pinfo.setLayoutCount = 1u;
+		pinfo.pSetLayouts = &synth.bsp_cad_set_layout;
+		pinfo.pushConstantRangeCount = 1u;
+		pinfo.pPushConstantRanges = &push;
+		if (synth.vkCreatePipelineLayout(synth.vk_device, &pinfo, NULL, &synth.bsp_cad_pipe_layout) != VK_SUCCESS)
+		{
+			synth.compute_failed = 1;
+			return 0;
+		}
+	}
+
 	if (synth.terrain_set_layout == VK_NULL_HANDLE)
 	{
 		VkDescriptorSetLayoutBinding bindings[2];
@@ -1404,6 +1470,8 @@ static int surface_synth_compute_ready(void)
 		synth.finale_pipeline = synth_make_compute_pipeline("lt2_surface_bake_finale.comp", synth.human_pipe_layout);
 	if (synth.unsc_bsp_pipeline == VK_NULL_HANDLE)
 		synth.unsc_bsp_pipeline = synth_make_compute_pipeline("lt2_surface_bake_unsc_bsp.comp", synth.human_pipe_layout);
+	if (synth.bsp_cad_pipeline == VK_NULL_HANDLE)
+		synth.bsp_cad_pipeline = synth_make_compute_pipeline("lt2_surface_bake_bsp_cad.comp", synth.bsp_cad_pipe_layout);
 	if (synth.terrain_pipeline == VK_NULL_HANDLE)
 		synth.terrain_pipeline = synth_make_compute_pipeline("lt2_surface_bake_terrain.comp", synth.terrain_pipe_layout);
 	if (synth.arch_pipeline == VK_NULL_HANDLE)
@@ -1435,6 +1503,7 @@ static int surface_synth_compute_ready(void)
 		synth.ship_interiors_pipeline != VK_NULL_HANDLE ||
 		synth.finale_pipeline != VK_NULL_HANDLE ||
 		synth.unsc_bsp_pipeline != VK_NULL_HANDLE ||
+		synth.bsp_cad_pipeline != VK_NULL_HANDLE ||
 		synth.terrain_pipeline != VK_NULL_HANDLE ||
 		synth.arch_pipeline != VK_NULL_HANDLE);
 	if (!synth.compute_ready)
@@ -6865,9 +6934,233 @@ static void surface_unsc_bsp_bake_dims(uint32_t prof, uint32_t *out_w, uint32_t 
 	}
 }
 
+static int surface_synth_bake_bsp_cad_profile(const struct bsp_cad_recipe *rec,
+	struct xgpu_vulkan_image *src_base, struct surface_bsp_entry *out_entry)
+{
+	struct xgpu_vulkan_image_description idesc;
+	struct xgpu_vulkan_image *albedo_img = NULL, *normal_img = NULL, *orm_img = NULL;
+	struct xgpu_vulkan_image *triplet[3];
+	struct xgpu_vulkan_buffer *op_buf = NULL;
+	VkImageView aview = VK_NULL_HANDLE, nview = VK_NULL_HANDLE, oview = VK_NULL_HANDLE;
+	VkImageView views[3];
+	VkDescriptorPoolSize psizes[3];
+	VkDescriptorPoolCreateInfo pinfo;
+	VkDescriptorPool pool = VK_NULL_HANDLE;
+	VkDescriptorSetAllocateInfo ainfo;
+	VkDescriptorSet set = VK_NULL_HANDLE;
+	VkDescriptorImageInfo di[4];
+	VkDescriptorBufferInfo dbi;
+	VkWriteDescriptorSet writes[5];
+	struct xgpu_vulkan_image *reads[1];
+	struct xgpu_vulkan_image *writtens[3];
+	VkCommandBuffer cmd;
+	uint32_t ops_bytes;
+	uint16_t albedo_slot = 0u, norm_slot = 0u, orm_slot = 0u;
+	struct {
+		uint32_t dims[4];
+		float meta[4];
+		float meta2[4];
+	} push;
+	uint32_t k;
+
+	if (!rec || !rec->ops || rec->op_count == 0u || !src_base || !out_entry ||
+		!surface_synth_ready() || !surface_synth_compute_ready() ||
+		synth.bsp_cad_pipeline == VK_NULL_HANDLE)
+		return 0;
+
+	ops_bytes = rec->op_count * (uint32_t)sizeof(struct bsp_cad_op);
+	op_buf = xgpu_vulkan_buffer_create_device(ops_bytes);
+	if (!op_buf)
+		return 0;
+	xgpu_vulkan_buffer_write(op_buf, 0u, rec->ops, ops_bytes, 0);
+
+	memset(&idesc, 0, sizeof(idesc));
+	idesc.type = XGPU_VULKAN_IMAGE_2D;
+	idesc.format = XGPU_VULKAN_FORMAT_RGBA8;
+	idesc.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_COMPUTE;
+	idesc.width = rec->bake_w;
+	idesc.height = rec->bake_h;
+	idesc.depth_or_layers = 1u;
+	idesc.levels = mip_count(idesc.width, idesc.height);
+	albedo_img = xgpu_vulkan_image_create(&idesc);
+	idesc.format = XGPU_VULKAN_FORMAT_RGBA16F;
+	normal_img = albedo_img ? xgpu_vulkan_image_create(&idesc) : NULL;
+	idesc.format = XGPU_VULKAN_FORMAT_RGBA8;
+	orm_img = normal_img ? xgpu_vulkan_image_create(&idesc) : NULL;
+	if (!albedo_img || !normal_img || !orm_img ||
+		!xgpu_vulkan_image_storage(albedo_img) ||
+		!xgpu_vulkan_image_storage(normal_img) ||
+		!xgpu_vulkan_image_storage(orm_img))
+		goto fail;
+
+	aview = synth_make_mip_view(albedo_img, 0u);
+	nview = synth_make_mip_view(normal_img, 0u);
+	oview = synth_make_mip_view(orm_img, 0u);
+	if (aview == VK_NULL_HANDLE || nview == VK_NULL_HANDLE || oview == VK_NULL_HANDLE)
+		goto fail;
+
+	memset(psizes, 0, sizeof(psizes));
+	psizes[0].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+	psizes[0].descriptorCount = 3u;
+	psizes[1].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+	psizes[1].descriptorCount = 1u;
+	psizes[2].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	psizes[2].descriptorCount = 1u;
+	memset(&pinfo, 0, sizeof(pinfo));
+	pinfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+	pinfo.maxSets = 1u;
+	pinfo.poolSizeCount = 3u;
+	pinfo.pPoolSizes = psizes;
+	if (synth.vkCreateDescriptorPool(synth.vk_device, &pinfo, NULL, &pool) != VK_SUCCESS)
+		goto fail;
+
+	memset(&ainfo, 0, sizeof(ainfo));
+	ainfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+	ainfo.descriptorPool = pool;
+	ainfo.descriptorSetCount = 1u;
+	ainfo.pSetLayouts = &synth.bsp_cad_set_layout;
+	if (synth.vkAllocateDescriptorSets(synth.vk_device, &ainfo, &set) != VK_SUCCESS)
+		goto fail;
+
+	memset(di, 0, sizeof(di));
+	di[0].imageView = aview;
+	di[0].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+	di[1].imageView = nview;
+	di[1].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+	di[2].imageView = oview;
+	di[2].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+	di[3].sampler = synth.mask_sampler;
+	di[3].imageView = xgpu_vulkan_image_view(src_base);
+	di[3].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+	if (di[3].imageView == VK_NULL_HANDLE)
+		goto fail;
+
+	memset(&dbi, 0, sizeof(dbi));
+	dbi.buffer = xgpu_vulkan_buffer_handle(op_buf);
+	dbi.offset = 0u;
+	dbi.range = ops_bytes;
+
+	memset(writes, 0, sizeof(writes));
+	for (k = 0u; k < 5u; k++)
+	{
+		writes[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+		writes[k].dstSet = set;
+		writes[k].dstBinding = k;
+		writes[k].descriptorCount = 1u;
+		if (k < 3u)
+		{
+			writes[k].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+			writes[k].pImageInfo = &di[k];
+		}
+		else if (k == 3u)
+		{
+			writes[k].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+			writes[k].pImageInfo = &di[3];
+		}
+		else
+		{
+			writes[k].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+			writes[k].pBufferInfo = &dbi;
+		}
+	}
+	synth.vkUpdateDescriptorSets(synth.vk_device, 5u, writes, 0u, NULL);
+
+	reads[0] = src_base;
+	writtens[0] = albedo_img;
+	writtens[1] = normal_img;
+	writtens[2] = orm_img;
+	xgpu_vulkan_outside_kernel("lt2_surface_bake_bsp_cad.comp");
+	cmd = xgpu_vulkan_outside_begin(reads, 1u, writtens, 3u);
+	xgpu_vulkan_outside_kernel(NULL);
+
+	memset(&push, 0, sizeof(push));
+	push.dims[0] = rec->bake_w;
+	push.dims[1] = rec->bake_h;
+	push.dims[2] = rec->op_count;
+	push.dims[3] = rec->base_mat;
+	push.meta[0] = rec->aspect_u;
+	push.meta[1] = rec->retail_color_w;
+	push.meta[2] = rec->base_rgb[0];
+	push.meta[3] = rec->base_rgb[1];
+	push.meta2[0] = rec->base_rgb[2];
+
+	synth.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, synth.bsp_cad_pipeline);
+	synth.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+		synth.bsp_cad_pipe_layout, 0u, 1u, &set, 0u, NULL);
+	synth.vkCmdPushConstants(cmd, synth.bsp_cad_pipe_layout,
+		VK_SHADER_STAGE_COMPUTE_BIT, 0u, (uint32_t)sizeof(push), &push);
+	synth.vkCmdDispatch(cmd, (rec->bake_w + 7u) / 8u, (rec->bake_h + 7u) / 8u, 1u);
+	xgpu_vulkan_outside_end(cmd);
+
+	/* Defer freeing transient CAD op buffer & descriptor pool until submission completes. */
+	xgpu_vulkan_buffer_destroy(op_buf);
+	op_buf = NULL;
+	views[0] = aview;
+	views[1] = nview;
+	views[2] = oview;
+	synth_retire_push(pool, VK_NULL_HANDLE, views, 3u, xgpu_vulkan_serial());
+	pool = VK_NULL_HANDLE;
+	aview = nview = oview = VK_NULL_HANDLE;
+
+	/* Generate box mip chain for 2K CAD albedo and Toksvig mip chain for 2K normal+ORM. */
+	xgpu_vulkan_image_make_levels(albedo_img, 1);
+	surface_synth_generate_mips(normal_img, orm_img);
+	triplet[0] = albedo_img;
+	triplet[1] = normal_img;
+	triplet[2] = orm_img;
+	surface_synth_repack_sampled_rgba8(triplet, 3u, "bsp_cad_pack_rgba8");
+	albedo_img = triplet[0];
+	normal_img = triplet[1];
+	orm_img = triplet[2];
+
+	albedo_slot = xgpu_vulkan_rt_register_host_image(albedo_img, XGPU_VULKAN_RT_HOST_TEX_COLOR);
+	norm_slot = albedo_slot ? xgpu_vulkan_rt_register_host_image(normal_img, XGPU_VULKAN_RT_HOST_TEX_NORMAL) : 0u;
+	orm_slot = norm_slot ? xgpu_vulkan_rt_register_host_image(orm_img, XGPU_VULKAN_RT_HOST_TEX_MASK) : 0u;
+	if (!albedo_slot || !norm_slot || !orm_slot)
+	{
+		if (albedo_slot)
+			xgpu_vulkan_rt_unregister_host_image(albedo_img);
+		if (norm_slot)
+			xgpu_vulkan_rt_unregister_host_image(normal_img);
+		if (orm_slot)
+			xgpu_vulkan_rt_unregister_host_image(orm_img);
+		xgpu_vulkan_image_destroy(albedo_img);
+		xgpu_vulkan_image_destroy(normal_img);
+		xgpu_vulkan_image_destroy(orm_img);
+		return 0;
+	}
+
+	out_entry->albedo_map = albedo_img;
+	out_entry->normal_map = normal_img;
+	out_entry->orm_map = orm_img;
+	out_entry->albedo_slot = albedo_slot;
+	out_entry->norm_slot = norm_slot;
+	out_entry->orm_slot = orm_slot;
+	return 1;
+
+fail:
+	if (op_buf)
+		xgpu_vulkan_buffer_destroy(op_buf);
+	if (pool != VK_NULL_HANDLE)
+		synth.vkDestroyDescriptorPool(synth.vk_device, pool, NULL);
+	if (aview != VK_NULL_HANDLE)
+		synth.vkDestroyImageView(synth.vk_device, aview, NULL);
+	if (nview != VK_NULL_HANDLE)
+		synth.vkDestroyImageView(synth.vk_device, nview, NULL);
+	if (oview != VK_NULL_HANDLE)
+		synth.vkDestroyImageView(synth.vk_device, oview, NULL);
+	if (albedo_img)
+		xgpu_vulkan_image_destroy(albedo_img);
+	if (normal_img)
+		xgpu_vulkan_image_destroy(normal_img);
+	if (orm_img)
+		xgpu_vulkan_image_destroy(orm_img);
+	return 0;
+}
+
 static int surface_synth_bake_unsc_bsp_profile(uint32_t prof,
 	struct xgpu_vulkan_image *src_base, struct xgpu_vulkan_image *src_bump,
-	struct surface_human_entry *out_entry)
+	struct surface_bsp_entry *out_entry)
 {
 	uint32_t bake_w = 1024u, bake_h = 1024u;
 	struct xgpu_vulkan_image_description idesc;
@@ -7006,8 +7299,10 @@ static int surface_synth_bake_unsc_bsp_profile(uint32_t prof,
 		return 0;
 	}
 
+	out_entry->albedo_map = NULL;
 	out_entry->normal_map = normal_img;
 	out_entry->orm_map = orm_img;
+	out_entry->albedo_slot = 0u;
 	out_entry->norm_slot = norm_slot;
 	out_entry->orm_slot = orm_slot;
 	return 1;
@@ -7089,9 +7384,10 @@ static void surface_synth_bake_unsc_bsp_frame(void)
 
 	for (p = 0u; p < XGPU_HERO_BSP_UNSC_COUNT; p++)
 	{
-		struct surface_human_entry *ue = &synth.unsc_bsp_cache[p];
+		struct surface_bsp_entry *ue = &synth.unsc_bsp_cache[p];
 		struct xgpu_vulkan_image *src_base, *src_bump;
 		const struct xgpu_vulkan_image_description *bdesc;
+		const struct bsp_cad_recipe *cad_rec;
 
 		if (!prof_present[p] || (ue->normal_map && ue->orm_map && ue->norm_slot && ue->orm_slot))
 			continue;
@@ -7108,6 +7404,15 @@ static void surface_synth_bake_unsc_bsp_frame(void)
 		if (!bdesc || bdesc->type != XGPU_VULKAN_IMAGE_2D ||
 			bdesc->width > 1024u || bdesc->height > 1024u)
 			continue;
+
+		cad_rec = bsp_cad_find_recipe(p);
+		if (cad_rec && synth.bsp_cad_pipeline != VK_NULL_HANDLE &&
+			surface_synth_bake_bsp_cad_profile(cad_rec, src_base, ue))
+		{
+			synth.unsc_bsp_baked_count++;
+			synth.unsc_bsp_cad_count++;
+			continue;
+		}
 
 		src_bump = xgpu_vulkan_rt_material_map(prof_mat[p], 1u);
 		if (src_bump)
@@ -7126,21 +7431,30 @@ static void surface_synth_bake_unsc_bsp_frame(void)
 	{
 		const char *name;
 		uint32_t prof;
-		struct surface_human_entry *ue;
+		int is_burn = 0;
+		struct surface_bsp_entry *ue;
 
 		if (synth.unsc_bsp_attached[mat_id])
 			continue;
 		if (xgpu_vulkan_lt2_material_scenery(mat_id, NULL) != XGPU_SCENERY_FAMILY_ARCH)
 			continue;
 		name = xgpu_vulkan_lt2_material_name(mat_id);
-		prof = xgpu_vulkan_scenery_hero_bsp_unsc_profile(name, NULL);
+		prof = xgpu_vulkan_scenery_hero_bsp_unsc_profile(name, &is_burn);
 		if (prof >= XGPU_HERO_BSP_UNSC_COUNT)
 			continue;
 		ue = &synth.unsc_bsp_cache[prof];
 		if (ue->normal_map && ue->orm_map && ue->norm_slot && ue->orm_slot)
 		{
-			xgpu_vulkan_lt2_materials_attach_synth_family(mat_id, ue->norm_slot, ue->orm_slot,
-				(uint8_t)XGPU_SCENERY_FAMILY_ARCH);
+			if (!is_burn && ue->albedo_slot != 0u)
+			{
+				xgpu_vulkan_lt2_materials_attach_synth_albedo(mat_id, ue->albedo_slot,
+					ue->norm_slot, ue->orm_slot, (uint8_t)XGPU_SCENERY_FAMILY_ARCH);
+			}
+			else
+			{
+				xgpu_vulkan_lt2_materials_attach_synth_family(mat_id, ue->norm_slot, ue->orm_slot,
+					(uint8_t)XGPU_SCENERY_FAMILY_ARCH);
+			}
 			synth.unsc_bsp_attached[mat_id] = 1u;
 		}
 	}
@@ -7151,8 +7465,9 @@ static void surface_synth_bake_unsc_bsp_frame(void)
 		if (synth.unsc_bsp_baked_count > 0u && !synth.unsc_bsp_logged)
 		{
 			host_logf(HOST_LOG_INFO,
-				"surface_synth: baked %u Hero UNSC Pillar of Autumn 2K BSP tiles with Toksvig mips + POM height",
-				synth.unsc_bsp_baked_count);
+				"surface_synth: baked %u Hero UNSC 2K BSP tiles (%u CAD metadata 2K albedo+normal+ORM, %u fallback)",
+				synth.unsc_bsp_baked_count, synth.unsc_bsp_cad_count,
+				synth.unsc_bsp_baked_count - synth.unsc_bsp_cad_count);
 			synth.unsc_bsp_logged = 1;
 		}
 	}
@@ -8563,6 +8878,12 @@ void xgpu_vulkan_surface_synth_reset(void)
 	synth.arch_scan_done = 0;
 	for (p = 0u; p < XGPU_HERO_BSP_UNSC_COUNT; p++)
 	{
+		if (synth.unsc_bsp_cache[p].albedo_map)
+		{
+			xgpu_vulkan_rt_unregister_host_image(synth.unsc_bsp_cache[p].albedo_map);
+			xgpu_vulkan_image_destroy(synth.unsc_bsp_cache[p].albedo_map);
+			synth.unsc_bsp_cache[p].albedo_map = NULL;
+		}
 		if (synth.unsc_bsp_cache[p].normal_map)
 		{
 			xgpu_vulkan_rt_unregister_host_image(synth.unsc_bsp_cache[p].normal_map);
@@ -8575,6 +8896,7 @@ void xgpu_vulkan_surface_synth_reset(void)
 			xgpu_vulkan_image_destroy(synth.unsc_bsp_cache[p].orm_map);
 			synth.unsc_bsp_cache[p].orm_map = NULL;
 		}
+		synth.unsc_bsp_cache[p].albedo_slot = 0u;
 		synth.unsc_bsp_cache[p].norm_slot = 0u;
 		synth.unsc_bsp_cache[p].orm_slot = 0u;
 	}
@@ -8582,6 +8904,7 @@ void xgpu_vulkan_surface_synth_reset(void)
 	synth.unsc_bsp_scenery_gen = 0u;
 	synth.unsc_bsp_retry_frames = 0u;
 	synth.unsc_bsp_baked_count = 0u;
+	synth.unsc_bsp_cad_count = 0u;
 	synth.unsc_bsp_scan_done = 0;
 	synth.unsc_bsp_logged = 0;
 	xgpu_vulkan_lt2_materials_clear_synth_family((uint8_t)XGPU_SCENERY_FAMILY_ARCH);

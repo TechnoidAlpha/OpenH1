@@ -1,0 +1,542 @@
+// LT2_SURFACE_BAKE_BSP_CAD.COMP
+//
+// Generic Metadata-Driven 2K Architectural CAD-Tile GPU Baker (Zero Per-Tile GLSL):
+//   Reads a compact SSBO of 48-byte CAD primitives (rt_bsp_cad_meta.h) and synthesizes
+//   seamlessly periodic 2048x2048 / 2048x512 (Albedo, Normal+Height, ORM) maps at map load.
+//   Samples Bungie's retail bitmap strictly through a wide low-frequency color/weathering
+//   filter so Halo's authentic palette & subtle mottling stay 100% faithful while ALL
+//   2001 128px/256px DXT1 block noise and blurry bolt smudges are replaced by mathematically
+//   razor-sharp 2K machined seams, countersunk slotted/hex bolts, louvers, and brushed steel.
+
+#version 460
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, rgba8)   uniform writeonly image2D out_albedo;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D out_normal;
+layout(set = 0, binding = 2, rgba8)   uniform writeonly image2D out_orm;
+layout(set = 0, binding = 3) uniform sampler2D src_base;
+
+struct CadOp
+{
+    vec4 a;
+    vec4 b;
+    vec4 c;
+};
+
+layout(set = 0, binding = 4, std430) readonly buffer CadOpBuf
+{
+    CadOp ops[];
+} cad_buf;
+
+layout(push_constant) uniform Push
+{
+    uvec4 dims;   // x = dim_w, y = dim_h, z = op_count, w = base_mat
+    vec4  meta;   // x = aspect_u, y = retail_color_w, z = base_r, w = base_g
+    vec4  meta2;  // x = base_b, y..w reserved
+} pc;
+
+// ---------- Strictly Periodic Integer-Grid Hash & Smooth Value Noise ----------
+
+float cad_hash21(vec2 p, vec2 period)
+{
+    vec2 q = mod(p, period);
+    q = fract(q * vec2(123.34, 456.21));
+    q += dot(q, q + 45.32);
+    return fract(q.x * q.y);
+}
+
+float cad_vnoise(vec2 uv, vec2 period)
+{
+    vec2 g = fract(uv) * period;
+    vec2 i = floor(g);
+    vec2 f = g - i;
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = cad_hash21(i + vec2(0.0, 0.0), period);
+    float b = cad_hash21(i + vec2(1.0, 0.0), period);
+    float c = cad_hash21(i + vec2(0.0, 1.0), period);
+    float d = cad_hash21(i + vec2(1.0, 1.0), period);
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+float cad_fbm3(vec2 uv, vec2 p0)
+{
+    float s = 0.0;
+    s += 0.56 * cad_vnoise(uv, p0);
+    s += 0.29 * cad_vnoise(uv + vec2(0.17, 0.31), p0 * 2.0);
+    s += 0.15 * cad_vnoise(uv + vec2(0.43, 0.73), p0 * 4.0);
+    return s;
+}
+
+// Fine directional cold-rolled steel brushing (strictly periodic on [0,1]^2)
+float cad_brushed(vec2 uv, vec2 aspect)
+{
+    vec2 s0 = vec2(24.0, 256.0) * aspect;
+    vec2 s1 = vec2(48.0, 512.0) * aspect;
+    float a = cad_vnoise(uv, s0);
+    float b = cad_vnoise(uv + vec2(0.19, 0.41), s1);
+    return (0.58 * a + 0.42 * b) * 2.0 - 1.0;
+}
+
+// Fine stove-enamel / powder-coat micro-stipple (subtle orange peel, never noisy!)
+float cad_enamel(vec2 uv, vec2 aspect)
+{
+    float a = cad_vnoise(uv, vec2(128.0) * aspect);
+    float b = cad_vnoise(uv + vec2(0.37, 0.13), vec2(256.0) * aspect);
+    return (0.62 * a + 0.38 * b) * 2.0 - 1.0;
+}
+
+// Periodic fine directional micro-scratches on worn bulkhead edges
+float cad_scratches(vec2 uv, vec2 aspect)
+{
+    float a = pow(max(0.0, 1.0 - abs(cad_vnoise(uv, vec2(28.0, 224.0) * aspect) * 2.0 - 1.0) * 7.5), 2.5);
+    float b = pow(max(0.0, 1.0 - abs(cad_vnoise(uv + vec2(0.31, 0.67), vec2(224.0, 28.0) * aspect) * 2.0 - 1.0) * 7.5), 2.5);
+    float m = smoothstep(0.56, 0.86, cad_vnoise(uv, vec2(10.0) * aspect));
+    return clamp((a + 0.70 * b) * m, 0.0, 1.0);
+}
+
+// Low-frequency smooth retail color anchor (wide 9-tap periodic blur removes ALL 2001 DXT1
+// block noise & smeared bolt blobs while keeping Bungie's authentic hue & macro weathering!).
+vec3 cad_retail_lowfreq(vec2 uv, vec2 aspect)
+{
+    vec2 r = vec2(0.045, 0.045) / max(aspect, vec2(1.0));
+    vec3 sum = textureLod(src_base, fract(uv), 0.0).rgb * 0.24;
+    sum += textureLod(src_base, fract(uv + vec2( r.x,  0.0)), 0.0).rgb * 0.11;
+    sum += textureLod(src_base, fract(uv + vec2(-r.x,  0.0)), 0.0).rgb * 0.11;
+    sum += textureLod(src_base, fract(uv + vec2( 0.0,  r.y)), 0.0).rgb * 0.11;
+    sum += textureLod(src_base, fract(uv + vec2( 0.0, -r.y)), 0.0).rgb * 0.11;
+    sum += textureLod(src_base, fract(uv + vec2( r.x,  r.y)), 0.0).rgb * 0.08;
+    sum += textureLod(src_base, fract(uv + vec2(-r.x,  r.y)), 0.0).rgb * 0.08;
+    sum += textureLod(src_base, fract(uv + vec2( r.x, -r.y)), 0.0).rgb * 0.08;
+    sum += textureLod(src_base, fract(uv + vec2(-r.x, -r.y)), 0.0).rgb * 0.08;
+    return clamp(sum, vec3(0.0), vec3(1.0));
+}
+
+// ---------- Universal Physical Base Material Evaluator (8 Material Presets) ----------
+
+struct CadSurface
+{
+    vec3  albedo; // sRGB [0,1] (encoded directly into RGBA8 albedo_slot)
+    float height; // normalized height [0,1] for normal & POM
+    float ao;     // cavity micro-AO [0.15..1.0]
+    float rough;  // physical linear roughness [0.16..0.92]
+    float metal;  // physical metalness [0.0..0.95]
+};
+
+void cad_eval_base_mat(uint mat_id, vec2 uv, vec2 aspect, vec3 base_srgb, out CadSurface s)
+{
+    float macro_mottle = cad_fbm3(uv, vec2(6.0) * aspect);
+    float grime_patch  = cad_fbm3(uv + vec2(0.51, 0.23), vec2(14.0) * aspect);
+    float brush        = cad_brushed(uv, aspect);
+    float enamel       = cad_enamel(uv, aspect);
+    float scr          = cad_scratches(uv, aspect);
+
+    s.albedo = base_srgb;
+    s.height = 0.62;
+    s.ao     = 1.0;
+    s.rough  = 0.45;
+    s.metal  = 0.50;
+
+    if (mat_id == 0u)
+    {
+        // ROLLED_STEEL: sleek satin cold-rolled military steel (catches crisp lamp reflections!)
+        float sheen = (macro_mottle - 0.5) * 0.12 + brush * 0.045;
+        s.albedo = clamp(base_srgb * (1.0 + sheen) + vec3(0.06) * scr, vec3(0.04), vec3(0.95));
+        s.height = 0.64 + 0.005 * brush + 0.006 * (macro_mottle - 0.5) - 0.012 * scr;
+        s.ao     = clamp(0.95 + 0.05 * macro_mottle, 0.88, 1.0);
+        s.rough  = clamp(mix(0.24, 0.40, grime_patch) + 0.04 * brush - 0.06 * scr, 0.18, 0.52);
+        s.metal  = clamp(mix(0.72, 0.88, 1.0 - 0.5 * grime_patch) + 0.08 * scr, 0.60, 0.94);
+    }
+    else if (mat_id == 1u)
+    {
+        // FORGED_GUNMETAL: dark brushed structural beam & bulkhead steel (dramatic specular rim!)
+        float sheen = (macro_mottle - 0.5) * 0.14 + brush * 0.055;
+        s.albedo = clamp(base_srgb * (1.0 + sheen) + vec3(0.08) * scr, vec3(0.03), vec3(0.85));
+        s.height = 0.64 + 0.006 * brush + 0.006 * (grime_patch - 0.5) - 0.014 * scr;
+        s.ao     = clamp(0.94 + 0.06 * macro_mottle, 0.85, 1.0);
+        s.rough  = clamp(mix(0.22, 0.36, grime_patch) + 0.035 * brush - 0.05 * scr, 0.17, 0.48);
+        s.metal  = clamp(mix(0.78, 0.92, 1.0 - 0.4 * grime_patch), 0.70, 0.95);
+    }
+    else if (mat_id == 2u)
+    {
+        // ENAMEL_PAINT: silky satin-matte military powder-coat bulkhead (subtle sheet-metal oil-canning!)
+        float wear_scuff = smoothstep(0.68, 0.94, scr);
+        float tone = (macro_mottle - 0.5) * 0.095 + (grime_patch - 0.5) * 0.04 + enamel * 0.020;
+        vec3 paint_col = clamp(base_srgb * (1.0 + tone), vec3(0.05), vec3(0.94));
+        vec3 bare_steel = vec3(0.46, 0.48, 0.50);
+        s.albedo = mix(paint_col, bare_steel, wear_scuff * 0.75);
+        s.height = 0.64 + 0.003 * enamel + 0.005 * (macro_mottle - 0.5) - 0.014 * wear_scuff;
+        s.ao     = clamp(0.95 + 0.05 * macro_mottle, 0.88, 1.0);
+        s.rough  = mix(clamp(mix(0.46, 0.64, grime_patch) + 0.025 * enamel, 0.40, 0.70), 0.26, wear_scuff);
+        s.metal  = mix(0.04, 0.82, wear_scuff);
+    }
+    else if (mat_id == 3u)
+    {
+        // ANODIZED_TITANIUM: Forerunner machined satin alloy
+        s.albedo = clamp(base_srgb * (1.0 + (macro_mottle - 0.5) * 0.08 + brush * 0.03), vec3(0.05), vec3(0.95));
+        s.height = 0.64 + 0.004 * brush;
+        s.ao     = 0.97;
+        s.rough  = clamp(mix(0.26, 0.40, grime_patch), 0.22, 0.48);
+        s.metal  = 0.80;
+    }
+    else if (mat_id == 4u)
+    {
+        // COV_NANOLAMINATE: Covenant sleek curved satin alloy
+        s.albedo = clamp(base_srgb * (1.0 + (macro_mottle - 0.5) * 0.06), vec3(0.05), vec3(0.95));
+        s.height = 0.64 + 0.002 * enamel;
+        s.ao     = 0.98;
+        s.rough  = clamp(mix(0.16, 0.28, grime_patch), 0.14, 0.34);
+        s.metal  = 0.84;
+    }
+    else if (mat_id == 5u)
+    {
+        // INDUSTRIAL_RUBBER
+        s.albedo = clamp(base_srgb * (1.0 + enamel * 0.04), vec3(0.02), vec3(0.45));
+        s.height = 0.56 + 0.006 * enamel;
+        s.ao     = 0.92;
+        s.rough  = clamp(mix(0.76, 0.88, grime_patch), 0.72, 0.92);
+        s.metal  = 0.0;
+    }
+    else if (mat_id == 6u)
+    {
+        // HAZARD_ENAMEL
+        s.albedo = clamp(base_srgb * (1.0 + enamel * 0.025), vec3(0.05), vec3(0.96));
+        s.height = 0.66 + 0.003 * enamel;
+        s.ao     = 0.97;
+        s.rough  = clamp(mix(0.30, 0.44, grime_patch), 0.26, 0.52);
+        s.metal  = 0.05;
+    }
+    else
+    {
+        // CONCRETE_STONE
+        s.albedo = clamp(base_srgb * (1.0 + (grime_patch - 0.5) * 0.14 + enamel * 0.05), vec3(0.05), vec3(0.92));
+        s.height = 0.60 + 0.012 * (grime_patch - 0.5) + 0.006 * enamel;
+        s.ao     = clamp(0.88 + 0.12 * macro_mottle, 0.80, 1.0);
+        s.rough  = clamp(mix(0.72, 0.90, grime_patch), 0.68, 0.94);
+        s.metal  = 0.0;
+    }
+}
+
+// Signed periodic distance on [0,1)
+float cad_wrap_dist(float x, float c)
+{
+    float d = fract(x - c + 0.5) - 0.5;
+    return d;
+}
+
+// Signed distance to axis-aligned box [u0,u1] x [v0,v1] (negative inside)
+float cad_sd_box(vec2 p, vec2 bmin, vec2 bmax)
+{
+    vec2 ctr = 0.5 * (bmin + bmax);
+    vec2 hsz = 0.5 * (bmax - bmin);
+    vec2 q = abs(p - ctr) - hsz;
+    return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0);
+}
+
+// Evaluate complete CAD primitive stack at uv (strictly periodic on [0,1]^2)
+void cad_eval_surface(vec2 uv_in, vec2 aspect, vec3 retail_lf, out CadSurface s)
+{
+    vec2 uv = fract(uv_in);
+    vec3 anchor_rgb = vec3(pc.meta.z, pc.meta.w, pc.meta2.x);
+    vec3 blended_base = mix(anchor_rgb, retail_lf, pc.meta.y);
+    cad_eval_base_mat(pc.dims.w, uv, aspect, blended_base, s);
+
+    float edge_noise = cad_fbm3(uv + vec2(0.13, 0.71), vec2(24.0) * aspect);
+    float fine_chip  = cad_vnoise(uv, vec2(128.0) * aspect);
+    uint n_ops = pc.dims.z;
+
+    for (uint i = 0u; i < n_ops; i++)
+    {
+        CadOp op = cad_buf.ops[i];
+        int code = int(op.c.x + 0.5);
+
+        if (code == 1)
+        {
+            // CAD_OP_ZONE_RECT: beveled plate region with calibrated bare-steel edge wear
+            vec2 bmin = op.a.xy;
+            vec2 bmax = op.a.zw;
+            // Measure distance in isotropic physical units so 4:1 sheets have equal X/Y bevels
+            vec2 p_iso = uv * aspect;
+            vec2 min_iso = bmin * aspect;
+            vec2 max_iso = bmax * aspect;
+            float sd = cad_sd_box(p_iso, min_iso, max_iso);
+            float cham = max(op.b.z, 0.002);
+            if (sd < cham)
+            {
+                float inside = 1.0 - smoothstep(-0.002, 0.002, sd);
+                vec3 zcol = (op.c.y >= 0.0) ? mix(op.c.yzw, retail_lf, pc.meta.y * 0.65) : blended_base;
+                CadSurface zs;
+                cad_eval_base_mat(uint(op.b.x + 0.5), uv, aspect, zcol, zs);
+
+                // Smooth physical bevel ramping up from plate edge (-cham..0)
+                float bev = smoothstep(0.0, -cham, sd);
+                zs.height += op.b.y * bev;
+
+                // Realistic chipped bare-steel wear strictly along the chamfered plate lip!
+                float wear_amt = op.b.w;
+                float rim_band = smoothstep(cham * 1.4, cham * 0.15, -sd) * smoothstep(-0.002, -cham * 0.10, sd);
+                float chip_mask = clamp(rim_band * smoothstep(0.32, 0.76, edge_noise * 0.65 + fine_chip * 0.35) * wear_amt, 0.0, 1.0);
+                vec3 bare_steel = vec3(0.56, 0.58, 0.61);
+                zs.albedo = mix(zs.albedo, bare_steel, chip_mask * 0.72);
+                zs.rough  = mix(zs.rough, 0.24, chip_mask * 0.80);
+                zs.metal  = mix(zs.metal, 0.88, chip_mask * 0.85);
+                // Subtle grime darkening just inside the bevel shoulder
+                float shoulder_grime = smoothstep(cham * 2.8, cham * 0.6, -sd) * (1.0 - rim_band) * 0.22;
+                zs.albedo *= (1.0 - shoulder_grime * edge_noise);
+                zs.ao *= (1.0 - shoulder_grime * 0.45);
+
+                s.albedo = mix(s.albedo, zs.albedo, inside);
+                s.height = mix(s.height, zs.height, inside);
+                s.ao     = mix(s.ao, zs.ao, inside);
+                s.rough  = mix(s.rough, zs.rough, inside);
+                s.metal  = mix(s.metal, zs.metal, inside);
+            }
+        }
+        else if (code == 2 || code == 3)
+        {
+            // CAD_OP_SEAM_H (2) or CAD_OP_SEAM_V (3): razor-sharp 2K recessed chamfered shadow gap
+            bool is_h = (code == 2);
+            float along = is_h ? uv.x : uv.y;
+            float perp  = is_h ? uv.y : uv.x;
+            float a0 = op.a.x, a1 = op.a.y;
+            if (along >= a0 - 0.004 && along <= a1 + 0.004)
+            {
+                float end_fade = smoothstep(a0 - 0.004, a0 + 0.003, along) *
+                                 (1.0 - smoothstep(a1 - 0.003, a1 + 0.004, along));
+                float d = abs(cad_wrap_dist(perp, op.a.z));
+                float hw = op.a.w;
+                float ch = op.b.x;
+                float dep = op.b.y;
+                float wear = op.b.z;
+
+                // Deep U/V recessed shadow channel + crisp 45-deg chamfer shoulders
+                float groove_floor = (1.0 - smoothstep(hw * 0.55, hw * 1.15, d)) * end_fade;
+                float chamfer_drop = (1.0 - smoothstep(hw * 0.7, hw + ch, d)) * end_fade;
+
+                s.height -= dep * (0.48 * groove_floor + 0.26 * chamfer_drop);
+                // Dark ambient-occluded shadow gap inside seam (kills flat painted look!)
+                s.ao = min(s.ao, mix(1.0, 0.22, clamp(groove_floor * 1.15 + chamfer_drop * 0.35, 0.0, 1.0)));
+                s.albedo = mix(s.albedo, vec3(0.06, 0.065, 0.07), groove_floor * 0.88);
+                s.rough = mix(s.rough, 0.86, groove_floor);
+                s.metal = mix(s.metal, 0.08, groove_floor);
+
+                // Bright metallic bare-steel glint along the chamfered seam lip!
+                float lip = smoothstep(hw * 0.75, hw + ch * 0.45, d) *
+                            (1.0 - smoothstep(hw + ch * 0.45, hw + ch * 1.35, d)) * end_fade;
+                float lip_wear = lip * wear * smoothstep(0.28, 0.78, edge_noise * 0.6 + fine_chip * 0.4);
+                s.albedo = mix(s.albedo, vec3(0.58, 0.60, 0.63), lip_wear * 0.55);
+                s.rough  = mix(s.rough, 0.24, lip_wear * 0.75);
+                s.metal  = mix(s.metal, 0.86, lip_wear * 0.80);
+            }
+        }
+        else if (code == 4)
+        {
+            // CAD_OP_BOLT: mathematically razor-sharp 2K countersunk slotted/hex/dome fastener!
+            vec2 delta = vec2(cad_wrap_dist(uv.x, op.a.x), cad_wrap_dist(uv.y, op.a.y));
+            vec2 q = delta / max(op.a.zw, vec2(1.0e-4)); // normalized circular radius in bolt space
+            float r = length(q);
+            if (r < 1.85)
+            {
+                int style = int(op.b.x + 0.5);
+                float ang = op.b.y;
+                float dep = op.b.z;
+
+                // 1. Chamfered countersunk pocket in bulkhead plate (r in [0.95 .. 1.45])
+                float pocket_outer = 1.0 - smoothstep(0.95, 1.42, r);
+                // 2. Dark annular gap ring between pocket wall & machined bolt head (r in [0.80 .. 1.04])
+                float ring_gap = smoothstep(0.76, 0.90, r) * (1.0 - smoothstep(0.94, 1.08, r));
+                // 3. Machined stainless/gunmetal bolt head dome (r <= 0.86)
+                float head_mask = 1.0 - smoothstep(0.78, 0.88, r);
+                float dome = sqrt(max(0.0, 1.0 - min(r / 0.86, 1.0) * min(r / 0.86, 1.0)));
+
+                // Apply countersunk pocket recess & worn rim
+                s.height -= dep * 0.24 * pocket_outer;
+                s.ao = min(s.ao, mix(1.0, 0.30, ring_gap * 0.95 + pocket_outer * 0.25));
+                s.albedo = mix(s.albedo, vec3(0.06, 0.065, 0.07), ring_gap * 0.85);
+                s.rough = mix(s.rough, 0.85, ring_gap);
+
+                // Subtle bare-steel glint on the pocket's outer chamfer lip
+                float lip = smoothstep(1.05, 1.28, r) * (1.0 - smoothstep(1.28, 1.58, r));
+                s.albedo = mix(s.albedo, vec3(0.56, 0.58, 0.61), lip * 0.35);
+                s.rough  = mix(s.rough, 0.26, lip * 0.55);
+                s.metal  = mix(s.metal, 0.85, lip * 0.55);
+
+                // Machined bolt head
+                if (head_mask > 0.001)
+                {
+                    float head_h = 0.0;
+                    float cut = 0.0;
+                    float ca = cos(ang), sa = sin(ang);
+                    vec2 qr = vec2(ca * q.x - sa * q.y, sa * q.x + ca * q.y);
+
+                    if (style == 0)
+                    {
+                        // Countersunk slotted industrial screw (sharp machined slot!)
+                        head_h = dep * (0.20 + 0.16 * dome);
+                        float slot_w = 1.0 - smoothstep(0.11, 0.18, abs(qr.y));
+                        float slot_l = 1.0 - smoothstep(0.58, 0.72, abs(qr.x));
+                        cut = slot_w * slot_l;
+                    }
+                    else if (style == 1)
+                    {
+                        // Recessed hex bolt head (6-sided polygonal shoulder + socket dimple)
+                        vec2 ah = abs(qr);
+                        float hex_d = max(ah.x * 0.8660254 + ah.y * 0.5, ah.y);
+                        float hex_face = 1.0 - smoothstep(0.58, 0.72, hex_d);
+                        head_h = dep * (0.22 + 0.22 * hex_face);
+                        cut = (1.0 - smoothstep(0.24, 0.32, hex_d)) * 0.85;
+                    }
+                    else
+                    {
+                        // Raised dome rivet
+                        head_h = dep * (0.22 + 0.26 * dome);
+                    }
+
+                    vec3 bolt_metal = vec3(0.46, 0.48, 0.51) * (0.86 + 0.14 * dome);
+                    s.height = mix(s.height, s.height + head_h - dep * 0.30 * cut, head_mask);
+                    s.albedo = mix(s.albedo, mix(bolt_metal, vec3(0.05, 0.055, 0.06), cut * 0.90), head_mask);
+                    s.ao     = mix(s.ao, mix(0.95, 0.24, cut), head_mask);
+                    s.rough  = mix(s.rough, mix(0.24, 0.82, cut), head_mask);
+                    s.metal  = mix(s.metal, mix(0.90, 0.20, cut), head_mask);
+                }
+            }
+        }
+        else if (code == 5)
+        {
+            // CAD_OP_LOUVER_BOX: recessed beveled equipment ventilation bay with dark slanted slats
+            vec2 bmin = op.a.xy;
+            vec2 bmax = op.a.zw;
+            vec2 p_iso = uv * aspect;
+            vec2 min_iso = bmin * aspect;
+            vec2 max_iso = bmax * aspect;
+            float sd = cad_sd_box(p_iso, min_iso, max_iso);
+            float fw = max(op.b.y, 0.004);
+            if (sd < fw)
+            {
+                float slats = max(op.b.x, 2.0);
+                float dep = op.b.z;
+                float outer = 1.0 - smoothstep(0.0, fw, sd);
+                float inner = 1.0 - smoothstep(-fw, 0.0, sd);
+                // Recessed metallic frame lip
+                s.height -= dep * 0.25 * outer;
+                s.ao = min(s.ao, mix(1.0, 0.55, outer * (1.0 - inner)));
+                if (inner > 0.001)
+                {
+                    float vt = clamp((uv.y - bmin.y) / max(bmax.y - bmin.y, 1.0e-4), 0.0, 1.0);
+                    float phase = fract(vt * slats);
+                    // Crisp horizontal metallic slat (0.0..0.42) vs deep dark vent slot (0.42..1.0)
+                    float slat_bar = 1.0 - smoothstep(0.34, 0.46, phase);
+                    float slot_gap = 1.0 - slat_bar;
+                    float slat_slope = (0.38 - phase) * slat_bar;
+                    s.height = mix(s.height, s.height - dep * (0.58 * slot_gap + 0.14 * slat_bar - 0.18 * slat_slope), inner);
+                    s.albedo = mix(s.albedo, mix(vec3(0.04, 0.045, 0.05), vec3(0.32, 0.33, 0.35), slat_bar), inner);
+                    s.ao     = mix(s.ao, mix(0.16, 0.85, slat_bar), inner);
+                    s.rough  = mix(s.rough, mix(0.88, 0.30, slat_bar), inner);
+                    s.metal  = mix(s.metal, mix(0.10, 0.82, slat_bar), inner);
+                }
+            }
+        }
+        else if (code == 6)
+        {
+            // CAD_OP_STRIPE_RECT: painted yellow/red safety stripe with chipped paint edges
+            vec2 bmin = op.a.xy;
+            vec2 bmax = op.a.zw;
+            if (uv.x >= bmin.x && uv.x <= bmax.x && uv.y >= bmin.y && uv.y <= bmax.y)
+            {
+                float d_edge = min(min(uv.x - bmin.x, bmax.x - uv.x) * aspect.x,
+                                   min(uv.y - bmin.y, bmax.y - uv.y));
+                float chip = smoothstep(0.014, 0.002, d_edge) *
+                             smoothstep(0.36, 0.74, edge_noise * 0.6 + fine_chip * 0.4) * op.b.w;
+                float mask = (1.0 - chip) * smoothstep(0.0, 0.0025, d_edge);
+                s.albedo = mix(s.albedo, op.b.rgb * (0.90 + 0.14 * edge_noise), mask);
+                s.height += 0.010 * mask;
+                s.rough  = mix(s.rough, 0.36, mask);
+                s.metal  = mix(s.metal, 0.05, mask);
+            }
+        }
+        else if (code == 7)
+        {
+            // CAD_OP_SEAM_SEG: arbitrary diagonal/angled 2D chamfered plate seam (u0,v0) -> (u1,v1)
+            vec2 p0 = op.a.xy * aspect;
+            vec2 p1 = op.a.zw * aspect;
+            vec2 p  = uv * aspect;
+            vec2 pa = p - p0;
+            vec2 ba = p1 - p0;
+            float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1.0e-6), 0.0, 1.0);
+            float d = length(pa - ba * h);
+            float hw = op.b.x;
+            float ch = op.b.y;
+            float dep = op.b.z;
+            float wear = op.b.w;
+            if (d < hw + ch * 1.5)
+            {
+                float groove_floor = 1.0 - smoothstep(hw * 0.55, hw * 1.15, d);
+                float chamfer_drop = 1.0 - smoothstep(hw * 0.7, hw + ch, d);
+
+                s.height -= dep * (0.48 * groove_floor + 0.26 * chamfer_drop);
+                s.ao = min(s.ao, mix(1.0, 0.22, clamp(groove_floor * 1.15 + chamfer_drop * 0.35, 0.0, 1.0)));
+                s.albedo = mix(s.albedo, vec3(0.06, 0.065, 0.07), groove_floor * 0.88);
+                s.rough = mix(s.rough, 0.86, groove_floor);
+                s.metal = mix(s.metal, 0.08, groove_floor);
+
+                float lip = smoothstep(hw * 0.75, hw + ch * 0.45, d) *
+                            (1.0 - smoothstep(hw + ch * 0.45, hw + ch * 1.35, d));
+                float lip_wear = lip * wear * smoothstep(0.28, 0.78, edge_noise * 0.6 + fine_chip * 0.4);
+                s.albedo = mix(s.albedo, vec3(0.58, 0.60, 0.63), lip_wear * 0.55);
+                s.rough  = mix(s.rough, 0.24, lip_wear * 0.75);
+                s.metal  = mix(s.metal, 0.86, lip_wear * 0.80);
+            }
+        }
+    }
+
+    s.height = clamp(s.height, 0.02, 0.98);
+    s.ao     = clamp(s.ao, 0.16, 1.0);
+    s.rough  = clamp(s.rough, 0.16, 0.92);
+    s.metal  = clamp(s.metal, 0.0, 0.95);
+    s.albedo = clamp(s.albedo, vec3(0.02), vec3(0.96));
+}
+
+vec4 cad_pack_normal_height(vec3 n, float h)
+{
+    vec3 nn = normalize(n);
+    vec3 enc = clamp((nn * 127.0 + vec3(128.0)) / 255.0, vec3(0.0), vec3(1.0));
+    return vec4(enc, clamp(h, 0.0, 1.0));
+}
+
+void main()
+{
+    ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 dim = ivec2(pc.dims.xy);
+    if (any(greaterThanEqual(xy, dim)))
+        return;
+
+    vec2 uv = (vec2(xy) + 0.5) / vec2(dim);
+    vec2 aspect = vec2(max(pc.meta.x, 1.0), 1.0);
+    vec3 retail_lf = cad_retail_lowfreq(uv, aspect);
+
+    // Evaluate center + 4-tap periodic central differences for razor-sharp 2K analytical normals
+    vec2 step_uv = 1.0 / vec2(dim);
+    CadSurface sc, sxp, sxm, syp, sym;
+    cad_eval_surface(uv, aspect, retail_lf, sc);
+    cad_eval_surface(uv + vec2( step_uv.x, 0.0), aspect, retail_lf, sxp);
+    cad_eval_surface(uv + vec2(-step_uv.x, 0.0), aspect, retail_lf, sxm);
+    cad_eval_surface(uv + vec2(0.0,  step_uv.y), aspect, retail_lf, syp);
+    cad_eval_surface(uv + vec2(0.0, -step_uv.y), aspect, retail_lf, sym);
+
+    // Physical slope scaling: step_uv already scales with rectangular aspect (2048x512 -> 4:1).
+    // 16.0 gives crisp 30-45 deg bevels on 2K seams & bolt slots while keeping brushed steel silky (<1 deg).
+    float slope_gain = 16.0;
+    vec2 dh = vec2(sxp.height - sxm.height, syp.height - sym.height) * (0.5 * slope_gain);
+    // Exact DX tangent-space normal convention matching arch_pbr.glsl & lt2_surface_mip_toksvig.comp:
+    //   n_world = normalize(T * t.x - B * t.y + N * t.z) => t.x = -dh/du, t.y = +dh/dv.
+    vec2 slope = vec2(-dh.x, dh.y);
+    float sl = length(slope);
+    if (sl > 1.25)
+        slope *= 1.25 / sl;
+    vec3 n_ts = normalize(vec3(slope.x, slope.y, 1.0));
+
+    imageStore(out_albedo, xy, vec4(sc.albedo, 1.0));
+    imageStore(out_normal, xy, cad_pack_normal_height(n_ts, sc.height));
+    // Neutral albedo_mod (0.5 => 1.0x) because out_albedo already carries full 2K color & wear!
+    imageStore(out_orm, xy, vec4(sc.ao, sc.rough, sc.metal, 0.5));
+}

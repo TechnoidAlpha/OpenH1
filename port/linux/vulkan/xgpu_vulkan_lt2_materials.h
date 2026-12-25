@@ -114,6 +114,12 @@ void xgpu_vulkan_lt2_materials_attach_synth(uint32_t mat_id, uint16_t norm_slot,
 void xgpu_vulkan_lt2_materials_attach_synth_family(uint32_t mat_id, uint16_t norm_slot, uint16_t orm_slot,
 	uint8_t synth_family);
 
+/* Attach Track 4 synthesized 2K CAD (albedo, normal+height, ORM) slots to a clean opaque
+ * architectural material (zero ABI change: swaps canonical PbrMaterial albedo_slot cleanly
+ * for primary, POM, GI bounce, and glossy reflections). */
+void xgpu_vulkan_lt2_materials_attach_synth_albedo(uint32_t mat_id, uint16_t albedo_slot,
+	uint16_t norm_slot, uint16_t orm_slot, uint8_t synth_family);
+
 /* Detach and re-bake any materials claimed by synth_family (e.g. on hot shader reload). */
 void xgpu_vulkan_lt2_materials_clear_synth_family(uint8_t synth_family);
 

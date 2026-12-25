@@ -1150,7 +1150,7 @@ void arch_hero_bsp_eval(
         n_out = normalize(n_out + view_dir * (0.06 - ndv_s) + geo_n * 0.04);
 
     // 5. Physical GGX PBR evaluation (Toksvig-mipped roughness + Kaplanyan-Hill geometry curvature AA)
-    float total_ao = clamp(hero_orm.r * pom_ao, 0.35, 1.0);
+    float total_ao = clamp(hero_orm.r * pom_ao, 0.20, 1.0);
     float rough = clamp(hero_orm.g, 0.16, 0.94);
     if (quality >= 2 && has_derivs)
     {
@@ -1164,7 +1164,8 @@ void arch_hero_bsp_eval(
     }
 
     // Soot/charred burn variants get slightly rougher, less metallic scorch automatically
-    float scorch_w = 1.0 - smoothstep(0.012, 0.065, base_lum);
+    // (threshold tuned strictly below clean dark forged gunmetal so beams stay metallic!)
+    float scorch_w = 1.0 - smoothstep(0.004, 0.020, base_lum);
     float eff_metal = clamp(hero_orm.b * mix(1.0, 0.45, scorch_w), 0.0, 0.94);
     rough = clamp(rough + 0.16 * scorch_w, 0.16, 0.95);
 
