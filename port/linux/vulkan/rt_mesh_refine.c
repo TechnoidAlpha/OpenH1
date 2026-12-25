@@ -6229,7 +6229,7 @@ static int rtm_extract_subpart_range(
 	uint32_t tri_begin,
 	uint32_t tri_end,
 	uint16_t target_mat,
-	int is_opaque,
+	int is_opaque, int keep_skin_order,
 	struct rtm_subpart_d *out)
 {
 	memset(out, 0, sizeof(*out));
@@ -6329,7 +6329,15 @@ static int rtm_extract_subpart_range(
 			int16_t n1 = (int16_t)((nw >> 8) & 0xFFu);
 			if (n0 >= (int16_t)in->node_count) n0 = 0;
 			if (n1 >= (int16_t)in->node_count) n1 = n0;
-			rtm_skin_canonicalize(n0, (double)w0, n1, 1.0 - (double)w0, &dv->n0, &dv->w0, &dv->n1, &dv->w1);
+			if (keep_skin_order)
+			{
+				dv->n0 = n0;
+				dv->n1 = n1;
+				dv->w0 = w0;
+				dv->w1 = 1.0 - w0;
+			}
+			else
+				rtm_skin_canonicalize(n0, (double)w0, n1, 1.0 - (double)w0, &dv->n0, &dv->w0, &dv->n1, &dv->w1);
 		}
 		else
 		{
@@ -13757,7 +13765,7 @@ static int rtm_build_authored_fp_weapon_node(
 	{
 		if (part_entry_idx[pk] < 0) continue;
 		const struct rtm_subpart_entry *e = &entries[part_entry_idx[pk]];
-		if (!rtm_extract_subpart_range(in, e->tb, e->te, e->mat_id, e->dst_opaque, &verified_sp[pk]))
+		if (!rtm_extract_subpart_range(in, e->tb, e->te, e->mat_id, e->dst_opaque, 0, &verified_sp[pk]))
 		{
 			rtm_subpart_free(&verified_sp[0]);
 			rtm_subpart_free(&verified_sp[1]);
@@ -13833,7 +13841,7 @@ static int rtm_build_authored_fp_weapon_node(
 			if ((int)ei == part_entry_idx[0] || (int)ei == part_entry_idx[1])
 				continue;
 			const struct rtm_subpart_entry *e = &entries[ei];
-			if (rtm_extract_subpart_range(in, e->tb, e->te, e->mat_id, e->dst_opaque, &sl->extra_subparts[ek]))
+			if (rtm_extract_subpart_range(in, e->tb, e->te, e->mat_id, e->dst_opaque, 0, &sl->extra_subparts[ek]))
 				ek++;
 		}
 		sl->extra_count = ek;
@@ -13910,7 +13918,7 @@ struct w15_work
 	double (*normal)[3];
 	unsigned char *eligible;
 	uint32_t opaque;
-	int fixture, longsword;
+	int fixture, longsword, actor;
 };
 static int w15_keys(const void *x, const void *y)
 {
@@ -14030,7 +14038,7 @@ static void w15_pair(struct w15_work *ctx, uint32_t l, uint32_t r, double width,
 	if (ctx->weld[a] != ctx->weld[d] || ctx->weld[b] != ctx->weld[c])
 		return;
 	double dp = v3_dot(ctx->normal[u], ctx->normal[v]);
-	if (dp > .9998 || dp < -.82)
+	if ((!ctx->actor && dp > .9998) || dp < -.82)
 		return;
 	double ab[3], dir[2][3], proj[2], alt[2], n[3], shift[3];
 	for (int k = 0; k < 3; k++)
@@ -14059,6 +14067,18 @@ static void w15_pair(struct w15_work *ctx, uint32_t l, uint32_t r, double width,
 	if (width < .000015)
 		return;
 	int smooth = dp > crease;
+	if (ctx->actor)
+	{
+		const float *na = s->nrm + 3*a, *nd = s->nrm + 3*d;
+		const float *nb = s->nrm + 3*b, *nc = s->nrm + 3*c;
+		if (na[0]*nd[0]+na[1]*nd[1]+na[2]*nd[2] < .95 ||
+			nb[0]*nc[0]+nb[1]*nc[1]+nb[2]*nc[2] < .95)
+		{
+			if (dp > .995)
+				return;
+			smooth = 0;
+		}
+	}
 	if (smooth)
 	{
 		double na[3], nb[3];
@@ -14103,6 +14123,13 @@ static void w15_pair(struct w15_work *ctx, uint32_t l, uint32_t r, double width,
 		/* Halfway along a quadratic with the original edge as control. */
 		for (int k = 0; k < 3; k++)
 			shift[k] = (dir[0][k] + dir[1][k]) * (width * .25);
+	}
+	if (ctx->actor && !smooth)
+	{
+		const float *na = s->nrm + 3*a;
+		if (n[0]*na[0] + n[1]*na[1] + n[2]*na[2] < 0)
+			for (int k = 0; k < 3; k++)
+				n[k] = -n[k];
 	}
 	struct w15_plan plan = {0};
 	plan.kind = smooth ? 1 : 2;
@@ -14583,14 +14610,215 @@ end:
 #ifndef RTM_SEAM_TRACE
 #define RTM_SEAM_TRACE(ctx, t, face) ((void)0)
 #endif
-static int w15_apply(struct rt_refine_upgrade *out, const struct rt_refine_skinned_input *in,
-					 const struct rt_handoff_lod_tier *lod, int pn, int fixture)
+/* Wave 18. The optical masks share a shader with the metal. Conservatively
+ * exclude whole triangles whose UV bounds touch a protected area in the
+ * retail bake, including a filter margin. Unknown parts stay stock. */
+static int w18_surface(const struct rt_refine_mesh *s, const uint32_t *f, const char *name)
 {
-	struct w15_work ctx = {.src = &out->mesh, .opaque = out->opaque_count, .fixture = fixture};
+	if (!name)
+		return 0;
+	uint32_t h = rt_mesh_refine_tag_hash(name);
+	if (h == rt_mesh_refine_tag_hash("characters/hunter/shaders/hunter arm and legs") ||
+		h == rt_mesh_refine_tag_hash("characters/hunter/shaders/hunter arm huge") ||
+		h == rt_mesh_refine_tag_hash("characters/floodcombat_human/shaders/floodhuman") ||
+		h == rt_mesh_refine_tag_hash("characters/floodcombat elite/shaders/floodcombat elite skin") ||
+		h == rt_mesh_refine_tag_hash("characters/floodcarrier/shaders/floodcarrier skin") ||
+		h == rt_mesh_refine_tag_hash("characters/flood_infection/shaders/flood_infection") ||
+		h == rt_mesh_refine_tag_hash("weapons/plasma grenade/shaders/pg body") ||
+		h == rt_mesh_refine_tag_hash("weapons/plasma grenade/shaders/pg button"))
+		return 1;
+	double x = 256, y = 256, u = 0, v = 0;
+	for (int j = 0; j < 3; j++)
+	{
+		double a = s->uv[f[j] * 2] * 256., b = s->uv[f[j] * 2 + 1] * 256.;
+		if (!(a >= 0 && a <= 256 && b >= 0 && b <= 256))
+			return 0;
+		x = fmin(x, a);
+		u = fmax(u, a);
+		y = fmin(y, b);
+		v = fmax(v, b);
+	}
+	if (h == rt_mesh_refine_tag_hash("characters/monitor/shaders/monitor"))
+		return !(u >= 152 && x <= 226 && v >= 35 && y <= 74) &&
+			   !(u >= 152 && x <= 210 && v >= 154 && y <= 207);
+	if (h == rt_mesh_refine_tag_hash("characters/sentinel/shaders/sentinel_metal"))
+		return !(u >= 239 && v >= 55 && y <= 65) && !(u >= 79 && x <= 121 && v >= 95 && y <= 137) &&
+			   !(u >= 175 && v >= 87 && y <= 129) && !(u >= 231 && v >= 167) && !(u >= 191 && v >= 239);
+	if (h == rt_mesh_refine_tag_hash("characters/hunter/shaders/fuel_gun"))
+		return !(u >= 52 && x <= 132 && v >= 84 && y <= 112);
+	if (h == rt_mesh_refine_tag_hash("characters/hunter/shaders/hunter torso"))
+		return !(x <= 157 && v >= 45 && y <= 125) && !(u >= 203 && v >= 138);
+	if (h == rt_mesh_refine_tag_hash("characters/hunter/shaders/hunter head"))
+		return x > 202 || v < 140;
+	return 0;
+}
+
+struct w18_choice
+{
+	double score;
+	uint32_t l, r;
+};
+static int w18_priority(const void *a, const void *b)
+{
+	const struct w18_choice *x = a, *y = b;
+	if (x->score != y->score)
+		return x->score > y->score ? -1 : 1;
+	return (x->l > y->l) - (x->l < y->l);
+}
+
+/* One plan per matched edge. Rank by actual bend, spending the
+ * budget atomically even if the two sides belong to different charts. */
+static int w18_select(struct w15_work *ctx, struct w15_edge *edges, uint32_t ne,
+					  const struct rt_handoff_lod_tier *lod, double crease, uint32_t tag)
+{
+	const struct rt_refine_mesh *s = ctx->src;
+	if (lod->pn_max_tris <= s->tcount)
+		return 0;
+	struct w18_choice *choices = malloc(ne / 2 * sizeof(*choices));
+	if (!choices)
+		return 0;
+	uint32_t n = 0;
+	for (uint32_t i = 0, j; i < ne; i = j)
+	{
+		for (j = i + 1; j < ne && !w15_edges(edges + i, edges + j); j++)
+		{
+		}
+		if (j != i + 2)
+			continue;
+		uint32_t l = edges[i].slot, r = edges[i + 1].slot;
+		if (l > r)
+		{
+			uint32_t tmp = l;
+			l = r;
+			r = tmp;
+		}
+		w15_pair(ctx, l, r, lod->max_error_wu, crease, 0);
+		struct w15_plan *p = ctx->plans + l;
+		if (!p->kind)
+			continue;
+		double d[3];
+		uint32_t a = s->tris[l], b = s->tris[(l / 3) * 3 + (l + 1) % 3];
+		for (int k = 0; k < 3; k++)
+		{
+			double mid = .5 * (p->xyz[0][k] + p->xyz[1][k]);
+			d[k] = mid - .5 * ((double)s->pos[a * 3 + k] + s->pos[b * 3 + k]);
+		}
+		double score = v3_dot(d, d);
+		if (p->kind == 2)
+		{
+			/* A physical bevel needs a support strip on both sides. Protect
+			 * existing bevels on the second pass and spend only on long rims. */
+			double length2 = 0;
+			for (int k = 0; k < 3; k++)
+			{
+				double x = (double)s->pos[a * 3 + k] - s->pos[b * 3 + k];
+				length2 += x * x;
+			}
+			score = ctx->actor == 1 && score > 1e-12 ? sqrt(score * length2) * .018 : 0;
+		}
+		choices[n++] = (struct w18_choice){score, l, r};
+	}
+	qsort(choices, n, sizeof(*choices), w18_priority);
+	uint32_t room = lod->pn_max_tris - s->tcount;
+	/* Reserve more of a curved shell or organic surface for PN arcs. */
+	uint32_t rim = room / 6;
+	if (tag == rt_mesh_refine_tag_hash("characters/monitor/monitor"))
+		rim = room / 4;
+	if (tag == rt_mesh_refine_tag_hash("characters/hunter/hunter"))
+		rim = room / 2;
+	if (tag == rt_mesh_refine_tag_hash("characters/sentinel/sentinel"))
+		rim = room;
+	memset(ctx->eligible, 0, s->tcount);
+	for (uint32_t i = 0; i < n; i++)
+	{
+		uint32_t l = choices[i].l, r = choices[i].r;
+		int bevel = ctx->plans[l].kind == 2;
+		uint32_t cost = bevel ? 16 : 2;
+		if (cost > room || choices[i].score < 1e-14 ||
+			(bevel && (rim < cost || ctx->eligible[l / 3] || ctx->eligible[r / 3])))
+			ctx->plans[l].kind = ctx->plans[r].kind = 0;
+		else
+		{
+			room -= cost;
+			if (bevel)
+			{
+				rim -= cost;
+				ctx->eligible[l / 3] = ctx->eligible[r / 3] = 1;
+			}
+		}
+	}
+	free(choices);
+	return 1;
+}
+
+static int w18_face(struct w15_face *f, const struct w15_plan *p)
+{
+	if (p[0].kind == 2 || p[1].kind == 2 || p[2].kind == 2)
+		return w15_emit(f, p);
+	int m[3] = {-1, -1, -1}, n = 0, start = 0;
+	for (int j = 0; j < 3; j++)
+		if (p[j].kind)
+		{
+			m[j] = w15_edge_vertex(f, j, .5, 0, p[j].xyz[0], p[j].normal);
+			n++;
+		}
+	if (!n)
+		return w15_triangle(f, 0, 1, 2);
+	if (n == 3)
+		return w15_triangle(f, 0, m[0], m[2]) && w15_triangle(f, 1, m[1], m[0]) &&
+			   w15_triangle(f, 2, m[2], m[1]) && w15_triangle(f, m[0], m[1], m[2]);
+	while (m[start] < 0 || m[(start + 2) % 3] >= 0)
+		start++;
+	int a = start, b = (a + 1) % 3, c = (a + 2) % 3;
+	if (!w15_triangle(f, a, m[a], c))
+		return 0;
+	if (n == 1)
+		return w15_triangle(f, m[a], b, c);
+	return w15_triangle(f, m[a], b, m[b]) && w15_triangle(f, m[a], m[b], c);
+}
+
+/* Keep stock indices shared across incident triangles. A midpoint still
+ * needs its own UV/tangent record on each side of a chart boundary. */
+static void w18_index(struct rt_refine_mesh *d, const struct w15_face *f, const uint32_t *src,
+					  uint32_t *map)
+{
+	uint32_t base = d->vcount - f->part.vcount, count = base, ids[10];
+	for (uint32_t i = 0; i < f->part.vcount; i++)
+	{
+		if (i < 3 && map[src[i]])
+		{
+			ids[i] = map[src[i]] - 1;
+			continue;
+		}
+		if (i < 3)
+			map[src[i]] = count + 1;
+		ids[i] = count;
+		uint32_t from = base + i;
+		if (from != count)
+		{
+			memcpy(d->pos + 3 * count, d->pos + 3 * from, 3 * sizeof(float));
+			memcpy(d->nrm + 3 * count, d->nrm + 3 * from, 3 * sizeof(float));
+			memcpy(d->tan + 3 * count, d->tan + 3 * from, 3 * sizeof(float));
+			memcpy(d->bin + 3 * count, d->bin + 3 * from, 3 * sizeof(float));
+			memcpy(d->uv + 2 * count, d->uv + 2 * from, 2 * sizeof(float));
+			memcpy(d->nodes2 + 2 * count, d->nodes2 + 2 * from, 2 * sizeof(uint16_t));
+			memcpy(d->weights2 + 2 * count, d->weights2 + 2 * from, 2 * sizeof(float));
+		}
+		count++;
+	}
+	d->vcount = count;
+	for (uint32_t j = 3 * (d->tcount - f->part.tcount); j < 3 * d->tcount; j++)
+		d->tris[j] = ids[d->tris[j] - base];
+}
+
+static int w15_apply(struct rt_refine_upgrade *out, const struct rt_refine_skinned_input *in,
+					 const struct rt_handoff_lod_tier *lod, int pn, int fixture, int actor)
+{
+	struct w15_work ctx = {.src = &out->mesh, .opaque = out->opaque_count, .fixture = fixture, .actor = actor};
 	const struct rt_refine_mesh *s = ctx.src;
 	ctx.longsword = in->model_tag_hash == rt_mesh_refine_tag_hash("vehicles/fighterbomber/fighterbomber");
 	uint32_t nt = s->tcount, nv = s->vcount, op = 0, ne = 3 * nt, no = 0;
-	if (!nt || nt != in->triangle_count || nt > 20000 || nv > 60000 || !lod || !lod->pn_max_tris ||
+	if (!nt || (actor < 2 && nt != in->triangle_count) || nt > 20000 || nv > 60000 || !lod || !lod->pn_max_tris ||
 		s->has_ao)
 		return 0;
 	struct w15_edge *edges = malloc(ne * sizeof(*edges));
@@ -14627,6 +14855,23 @@ static int w15_apply(struct rt_refine_upgrade *out, const struct rt_refine_skinn
 			(!rtm_shader_skip_generic_decl(name) ||
 			 rt_mesh_refine_tag_hash(name) ==
 				 rt_mesh_refine_tag_hash("levels/b30/devices/light fixtures/shaders/light frame"));
+		if (actor)
+		{
+			/* Protect folded or ambiguous faces. */
+			double sign = 0;
+			for (int j = 0; j < 3; j++)
+			{
+				const float *n = s->nrm + 3*f[j];
+				double dot = 0;
+				for (int k = 0; k < 3; k++)
+					dot += ctx.normal[t][k]*n[k];
+				if (!j)
+					sign = dot < 0 ? -1 : 1;
+				if (dot*sign < .16)
+					rigid = 0;
+			}
+			ctx.eligible[t] = rigid && t < ctx.opaque && w18_surface(s, f, name);
+		}
 		if (fixture)
 			ctx.eligible[t] = rigid && t < ctx.opaque && w15_frame_shader(fixture, name);
 	}
@@ -14641,17 +14886,26 @@ static int w15_apply(struct rt_refine_upgrade *out, const struct rt_refine_skinn
 	}
 	qsort(edges, ne, sizeof(*edges), w15_edges);
 	double crease = cos(lod->crease_angle_deg * RT_REFINE_PI / 180.);
-	for (uint32_t i = 0, j; i < ne; i = j)
+	if (actor)
 	{
-		for (j = i + 1; j < ne && !w15_edges(edges + i, edges + j); j++)
-		{
-		}
-		if (j == i + 1)
-			open[no++] = edges[i].slot;
-		if (j == i + 2)
-			w15_pair(&ctx, edges[i].slot, edges[i + 1].slot, lod->max_error_wu, crease, pn);
+		if (!w18_select(&ctx, edges, ne, lod, crease, in->model_tag_hash))
+			goto done;
+		memset(ctx.weld, 0, sizeof(*ctx.weld) * nv);
 	}
-	w15_stitch(&ctx, open, no);
+	else
+	{
+		for (uint32_t i = 0, j; i < ne; i = j)
+		{
+			for (j = i + 1; j < ne && !w15_edges(edges + i, edges + j); j++)
+			{
+			}
+			if (j == i + 1)
+				open[no++] = edges[i].slot;
+			if (j == i + 2)
+				w15_pair(&ctx, edges[i].slot, edges[i + 1].slot, lod->max_error_wu, crease, pn);
+		}
+		w15_stitch(&ctx, open, no);
+	}
 
 	for (uint32_t t = 0; t < nt; t++)
 	{
@@ -14676,6 +14930,11 @@ static int w15_apply(struct rt_refine_upgrade *out, const struct rt_refine_skinn
 				memset(caps.smooth + ctx.dst.tcount, 1, f.part.tcount);
 			}
 		}
+		else if (actor)
+		{
+			if (!w18_face(&f, ctx.plans + 3 * t))
+				goto done;
+		}
 		else if (!w15_emit(&f, ctx.plans + 3 * t))
 			goto done;
 		if (ctx.dst.tcount + f.part.tcount > lod->pn_max_tris ||
@@ -14683,6 +14942,8 @@ static int w15_apply(struct rt_refine_upgrade *out, const struct rt_refine_skinn
 			goto done;
 		if (t < ctx.opaque)
 			op = ctx.dst.tcount;
+		if (actor)
+			w18_index(&ctx.dst, &f, s->tris + 3 * t, ctx.weld);
 		RTM_SEAM_TRACE(&ctx, t, &f);
 	}
 	if (fixture == 1 && !w15_smooth_wall(&ctx.dst, op, caps.smooth))
@@ -14811,7 +15072,11 @@ static int rtm_build_recipe_internal(
 
 	int shared = ha && (recipe_id == RT_RECIPE_GENERIC_BEVEL || recipe_id == RT_RECIPE_GENERIC_PN) &&
 		(rtm_str_prefix_ci(ha->asset_id,"seam-") || rtm_str_prefix_ci(ha->asset_id,"fixture-"));
-	if (shared && (tier != RT_REFINE_TIER_NEAR || !in->has_mesh_meta ||
+	int actor = shared && rtm_str_prefix_ci(ha->asset_id, "seam-actor-");
+	if (actor && (ha->flags & RT_HANDOFF_ASSET_REQUIRES_SKINNED) && !is_skinned)
+		return 0;
+	if (shared && ((tier != RT_REFINE_TIER_NEAR && !(actor && tier == RT_REFINE_TIER_MID)) ||
+		!in->has_mesh_meta ||
 		in->model_tag_hash != rt_mesh_refine_tag_hash(ha->tag_path) || !ha_lod ||
 		ha_lod->pn_subdiv_mode != 2u))
 		return 0;
@@ -14916,7 +15181,7 @@ static int rtm_build_recipe_internal(
 			}
 
 			struct rtm_subpart_d sp;
-			if (!rtm_extract_subpart_range(in, e->tb, e->te, mat_id, e->dst_opaque, &sp))
+			if (!rtm_extract_subpart_range(in, e->tb, e->te, mat_id, e->dst_opaque, actor, &sp))
 				continue;
 
 			int solid_surface = !e->is_transparent;
@@ -15204,7 +15469,8 @@ static int rtm_build_recipe_internal(
 				}
 			}
 
-			if (!ref_ok || !rtm_append_subpart_to_mesh(&out->mesh, &sp, RT_REFINE_WINDING_CCW))
+			if (!ref_ok || !rtm_append_subpart_to_mesh(&out->mesh, &sp,
+				actor ? RT_REFINE_WINDING_KEEP : RT_REFINE_WINDING_CCW))
 			{
 				rtm_subpart_free(&sp);
 				rt_refine_upgrade_free(out);
@@ -15256,10 +15522,28 @@ static int rtm_build_recipe_internal(
 		rt_refine_upgrade_free(out);
 		return 0;
 	}
-	if (shared && !w15_apply(out, in, ha_lod, recipe_id == RT_RECIPE_GENERIC_PN, w15_fixture_id(ha)))
+	/* A rigid model is uploaded one leaf at a time. Apportion its
+	 * ceiling before either pass so 29 Sentinel leaves share one budget. */
+	struct rt_handoff_lod_tier local_lod;
+	if (actor)
+	{
+		local_lod = *ha_lod;
+		if (in->node_index >= 0 && in->whole_model_tris > in->triangle_count)
+			local_lod.pn_max_tris = (uint32_t)((uint64_t)local_lod.pn_max_tris *
+				in->triangle_count / in->whole_model_tris);
+		if (tier == RT_REFINE_TIER_NEAR)
+			local_lod.max_error_wu *= .65f;
+		ha_lod = &local_lod;
+	}
+	if (shared && !w15_apply(out, in, ha_lod, recipe_id == RT_RECIPE_GENERIC_PN, w15_fixture_id(ha), actor))
 	{
 		rt_refine_upgrade_free(out);
 		return 0;
+	}
+	if (actor && tier == RT_REFINE_TIER_NEAR && out->mesh.tcount + 2 <= ha_lod->pn_max_tris)
+	{
+		local_lod.max_error_wu *= .35f / .65f;
+		(void)w15_apply(out, in, ha_lod, 1, 0, 2);
 	}
 	out->new_tris = out->mesh.tcount;
 	if (!out->refine_log[0])

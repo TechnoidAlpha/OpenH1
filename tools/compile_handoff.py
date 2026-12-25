@@ -5330,6 +5330,66 @@ def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
                 ("fixture-orange-point-light-r1", "levels/c10/scenery/orange point light/orange point light", "generic_bevel", "HALO_FIXTURE_ORANGE_POINT_LIGHT_R1", "Weld rigid charts by position and bone for orange-point-light", 2576, 184, 2, 2576, 38.0, 0.0011),
             )
         ],
+        # Wave 18: Iconic unrefined campaign actors & plasma grenade (8 models: Spark, Sentinel, Hunter, Flood x4, Plasma Grenade)
+        *[
+            ("builtin:" + slug, {
+                "manifest": {
+                    "slug": slug,
+                    "asset": asset,
+                    "revision": "R1",
+                    "category": category,
+                    "recipe_kind": "generic_pn",
+                    "routing": "generic",
+                    "campaign_only": True,
+                    "requires_skinned": req_skinned,
+                    "fallback_crowd": False,
+                    "env_toggle": env_toggle,
+                    "gates": {"materials": True, "geometry_refinement": True, "lod_tiers": True},
+                },
+                "uv": {"atlas_px": [512, 512]},
+                "materials": {"zones": {}},
+                "geometry": {
+                    "essential": [desc],
+                    "lods": {
+                        "near": {
+                            "enabled": True,
+                            "target_tris": near_t,
+                            "stock_min_tris": near_min,
+                            "pn_subdiv_mode": 2,
+                            "pn_max_tris": near_t,
+                            "crease_angle_deg": crease_deg,
+                            "max_error_wu": max_err,
+                        },
+                        "mid": (
+                            {
+                                "enabled": True,
+                                "target_tris": mid_t,
+                                "stock_min_tris": mid_min,
+                                "pn_subdiv_mode": 2,
+                                "pn_max_tris": mid_t,
+                                "crease_angle_deg": crease_deg,
+                                "max_error_wu": max_err,
+                            }
+                            if mid_t > 0
+                            else {"enabled": False, "test_only": True, "target_tris": 0, "stock_min_tris": 0}
+                        ),
+                        "crowd": {"enabled": False, "test_only": True, "target_tris": 0, "stock_min_tris": 0},
+                        "far": {"enabled": False, "test_only": True, "target_tris": 0, "stock_min_tris": 0},
+                    },
+                },
+                "dynamic_emitters": [],
+            })
+            for (slug, asset, category, req_skinned, env_toggle, desc, near_t, near_min, mid_t, mid_min, crease_deg, max_err) in (
+                ("seam-actor-monitor-r1", "characters/monitor/monitor", "actor", False, "HALO_SEAM_ACTOR_MONITOR_R1", "Conforming rigid patches on monitor, lock blend triangles and optical zones", 6200, 1126, 2700, 750, 52.0, 0.002),
+                ("seam-actor-sentinel-r1", "characters/sentinel/sentinel", "actor", False, "HALO_SEAM_ACTOR_SENTINEL_R1", "Conforming rigid patches on sentinel, lock blend triangles and optical zones", 6900, 1586, 3360, 1200, 48.0, 0.0025),
+                ("seam-actor-hunter-r1", "characters/hunter/hunter", "actor", True, "HALO_SEAM_ACTOR_HUNTER_R1", "Conforming rigid patches on hunter, lock blend triangles and optical zones", 7400, 2006, 3900, 1200, 50.0, 0.003),
+                ("seam-actor-plasma-grenade-r1", "weapons/plasma grenade/plasma grenade", "weapon", False, "HALO_SEAM_ACTOR_PLASMA_GRENADE_R1", "Conforming rigid patches on plasma grenade, lock blend triangles and optical zones", 1720, 136, 0, 0, 65.0, 0.00165),
+                ("seam-actor-floodcombat-human-r1", "characters/floodcombat_human/floodcombat_human", "actor", True, "HALO_SEAM_ACTOR_FLOODCOMBAT_HUMAN_R1", "Conforming rigid patches on floodcombat_human, lock blend triangles and optical zones", 5500, 1744, 2850, 900, 61.0, 0.0025),
+                ("seam-actor-floodcombat-elite-r1", "characters/floodcombat elite/floodcombat elite", "actor", True, "HALO_SEAM_ACTOR_FLOODCOMBAT_ELITE_R1", "Conforming rigid patches on floodcombat elite, lock blend triangles and optical zones", 5100, 1600, 2730, 800, 61.0, 0.003),
+                ("seam-actor-floodcarrier-r1", "characters/floodcarrier/floodcarrier", "actor", True, "HALO_SEAM_ACTOR_FLOODCARRIER_R1", "Conforming rigid patches on floodcarrier, lock blend triangles and optical zones", 2750, 1022, 1820, 700, 66.0, 0.004),
+                ("seam-actor-flood-infection-r1", "characters/flood_infection/flood_infection", "actor", True, "HALO_SEAM_ACTOR_FLOOD_INFECTION_R1", "Conforming rigid patches on flood_infection, lock blend triangles and optical zones", 1950, 636, 1100, 400, 64.0, 0.002),
+            )
+        ],
     ]
 
 
