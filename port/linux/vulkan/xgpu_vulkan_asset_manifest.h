@@ -47,7 +47,7 @@ Onboarding a new Astra study (Chief R9, Elites, Grunts, Flood, Spirit, Bumblebee
 /* Valid ID ranges for automated validation and compile-time checks */
 #define XGPU_ASSET_RECIPE_ID_MIN           ((uint32_t)XGPU_SURFACE_SYNTH_CYBORG_ARMOR_HANDS)
 #define XGPU_ASSET_RECIPE_ID_MAX           ((uint32_t)XGPU_SURFACE_SYNTH_COVENANT_LUMINOUS)
-#define XGPU_ASSET_FAMILY_MAX              XGPU_SCENERY_FAMILY_UNSC_ARSENAL
+#define XGPU_ASSET_FAMILY_MAX              XGPU_SCENERY_FAMILY_LANDMARKS
 #define XGPU_ASSET_HUMAN_PROFILE_MAX_ID    XGPU_SCENERY_HUMAN_TEETH
 #define XGPU_ASSET_CHIEF_BAKE_COUNT        1u
 #define XGPU_ASSET_ELITE_BAKE_COUNT        5u
@@ -65,6 +65,9 @@ Onboarding a new Astra study (Chief R9, Elites, Grunts, Flood, Spirit, Bumblebee
 #define XGPU_ASSET_FP_HANDS_BAKE_COUNT     1u
 #define XGPU_ASSET_MAGNUM_BAKE_COUNT       2u
 #define XGPU_ASSET_UNSC_ARSENAL_BAKE_COUNT 6u
+#define XGPU_ASSET_SPECIALS_BAKE_COUNT     3u
+#define XGPU_ASSET_OBJECTIVES_BAKE_COUNT   4u
+#define XGPU_ASSET_LANDMARKS_BAKE_COUNT    4u
 
 /* Canonical family & human profile ID snapshots for cross-header _Static_assert checks */
 #define XGPU_ASSET_MANIFEST_FAM_FRAG_GRENADE        6u
@@ -95,6 +98,9 @@ Onboarding a new Astra study (Chief R9, Elites, Grunts, Flood, Spirit, Bumblebee
 #define XGPU_ASSET_MANIFEST_FAM_FP_HANDS            37u
 #define XGPU_ASSET_MANIFEST_FAM_MAGNUM              38u
 #define XGPU_ASSET_MANIFEST_FAM_UNSC_ARSENAL        39u
+#define XGPU_ASSET_MANIFEST_FAM_SPECIALS            40u
+#define XGPU_ASSET_MANIFEST_FAM_OBJECTIVES          41u
+#define XGPU_ASSET_MANIFEST_FAM_LANDMARKS           42u
 
 #define XGPU_ASSET_MANIFEST_HUMAN_PROF_MARINE_HELMET 0u
 #define XGPU_ASSET_MANIFEST_HUMAN_PROF_MARINE_ARMS   2u
@@ -684,6 +690,33 @@ static const struct xgpu_asset_study_manifest xgpu_asset_study_manifest[] = {
 		XGPU_ASSET_BAKE_BAKED_TOKSVIG,
 		XGPU_ASSET_FLAG_GEOMETRY_REFINED | XGPU_ASSET_FLAG_BAKED_TOKSVIG,
 		12u /* 5 retail pairs + optional pair5 Sniper R9 procedural 4096x2048 x 2 slots */
+	},
+	{
+		"specials-r1",
+		"Specials Pack R1",
+		XGPU_SCENERY_FAMILY_SPECIALS,
+		XGPU_ASSET_BUCKET_ACTORS_FP,
+		XGPU_ASSET_BAKE_BAKED_TOKSVIG,
+		XGPU_ASSET_FLAG_BAKED_TOKSVIG,
+		6u /* 3 pairs (Fuel Rod Gun, Flamethrower, Cortana AI Chip) x 2 slots */
+	},
+	{
+		"objectives-r1",
+		"Objectives & Supplies R1",
+		XGPU_SCENERY_FAMILY_OBJECTIVES,
+		XGPU_ASSET_BUCKET_ACTORS_FP,
+		XGPU_ASSET_BAKE_BAKED_TOKSVIG,
+		XGPU_ASSET_FLAG_BAKED_TOKSVIG,
+		8u /* 4 pairs (Oddball, CTF Flag, 5 UNSC ammo families, pair3 2x4) x 2 slots */
+	},
+	{
+		"landmarks-r1",
+		"Campaign Landmarks R1",
+		XGPU_SCENERY_FAMILY_LANDMARKS,
+		XGPU_ASSET_BUCKET_ACTORS_FP,
+		XGPU_ASSET_BAKE_BAKED_TOKSVIG,
+		XGPU_ASSET_FLAG_BAKED_TOKSVIG,
+		8u /* 4 2x2 pairs (UNSC & Forerunner doors, consoles, bridge, Library) x 2 slots */
 	},
 };
 

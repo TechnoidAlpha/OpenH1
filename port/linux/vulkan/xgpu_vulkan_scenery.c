@@ -1359,6 +1359,132 @@ uint32_t xgpu_vulkan_scenery_classify_shader_ex(const char *name, uint32_t map_b
 			*out_profile = prof;
 		return XGPU_SCENERY_FAMILY_COV_GEAR;
 	}
+	if ((strncmp(folded, "weapons/flamethrower/shaders/", 29) == 0 ||
+		 strncmp(folded, "weapons/fuel rod gun/shaders/", 29) == 0 ||
+		 strcmp(folded, "powerups/flamethrower ammo/shaders/ft ammo metal") == 0 ||
+		 strcmp(folded, "scenery/cortana_chip/shaders/cortana_chip") == 0) &&
+		scenery_env_enabled("HALO_SPECIALS_R1"))
+	{
+		uint32_t prof = UINT32_MAX;
+
+		if (strcmp(folded, "weapons/flamethrower/shaders/ft gun") == 0)
+			prof = XGPU_SCENERY_SPECIALS_FT_GUN;
+		else if (strcmp(folded, "weapons/flamethrower/shaders/ft ammo") == 0)
+			prof = XGPU_SCENERY_SPECIALS_FT_AMMO;
+		else if (strcmp(folded, "weapons/fuel rod gun/shaders/fuel rod metal") == 0)
+			prof = XGPU_SCENERY_SPECIALS_FR_METAL;
+		else if (strcmp(folded, "weapons/fuel rod gun/shaders/fuel rod dull") == 0)
+			prof = XGPU_SCENERY_SPECIALS_FR_DULL;
+		else if (strcmp(folded, "weapons/fuel rod gun/shaders/fuel rod case") == 0)
+			prof = XGPU_SCENERY_SPECIALS_FR_CASE;
+		else if (strcmp(folded, "weapons/fuel rod gun/shaders/fuel rod ammo") == 0)
+			prof = XGPU_SCENERY_SPECIALS_FR_AMMO;
+		else if (strcmp(folded, "weapons/flamethrower/shaders/ft decals") == 0)
+			prof = XGPU_SCENERY_SPECIALS_FT_DECALS;
+		else if (strcmp(folded, "powerups/flamethrower ammo/shaders/ft ammo metal") == 0)
+			prof = XGPU_SCENERY_SPECIALS_FT_METAL;
+		else if (strcmp(folded, "scenery/cortana_chip/shaders/cortana_chip") == 0)
+			prof = XGPU_SCENERY_SPECIALS_AI_CHIP;
+		if (prof != UINT32_MAX)
+		{
+			if (out_profile)
+				*out_profile = prof;
+			return XGPU_SCENERY_FAMILY_SPECIALS;
+		}
+	}
+	if ((strcmp(folded, "weapons/ball/shaders/bone") == 0 ||
+		 strncmp(folded, "weapons/flag/", 13) == 0 ||
+		 strncmp(folded, "powerups/", 9) == 0) &&
+		scenery_env_enabled("HALO_OBJECTIVES_R1"))
+	{
+		uint32_t prof = UINT32_MAX;
+
+		if (strcmp(folded, "weapons/ball/shaders/bone") == 0)
+			prof = XGPU_SCENERY_OBJ_BALL_BONE;
+		else if (strcmp(folded, "weapons/flag/fp/shaders/flag fp") == 0)
+			prof = XGPU_SCENERY_OBJ_FLAG_FP;
+		else if (strcmp(folded, "weapons/flag/shaders/flag blade") == 0)
+			prof = XGPU_SCENERY_OBJ_FLAG_BLADE;
+		else if (strcmp(folded, "weapons/flag/shaders/flag brightmetal") == 0)
+			prof = XGPU_SCENERY_OBJ_FLAG_BRIGHT;
+		else if (strcmp(folded, "weapons/flag/shaders/flag handle") == 0)
+			prof = XGPU_SCENERY_OBJ_FLAG_HANDLE;
+		else if (strcmp(folded, "powerups/rocket launcher ammo/shaders/rl ammo body") == 0)
+			prof = XGPU_SCENERY_OBJ_RL_BODY;
+		else if (strcmp(folded, "powerups/rocket launcher ammo/shaders/rl ammo tubes") == 0)
+			prof = XGPU_SCENERY_OBJ_RL_TUBES;
+		else if (strcmp(folded, "powerups/rocket launcher ammo/shaders/rl ammo decal") == 0)
+			prof = XGPU_SCENERY_OBJ_RL_DECAL;
+		else if (strcmp(folded, "powerups/shotgun ammo/shaders/sg ammo metal") == 0)
+			prof = XGPU_SCENERY_OBJ_SG_METAL;
+		else if (strcmp(folded, "powerups/shotgun ammo/shaders/sg ammo decal") == 0)
+			prof = XGPU_SCENERY_OBJ_SG_DECAL;
+		else if (strcmp(folded, "powerups/sniper rifle ammo/shaders/sr ammo metal") == 0)
+			prof = XGPU_SCENERY_OBJ_SR_METAL;
+		else if (strcmp(folded, "powerups/sniper rifle ammo/shaders/sr ammo decal") == 0)
+			prof = XGPU_SCENERY_OBJ_SR_DECAL;
+		else if (strcmp(folded, "powerups/assault rifle ammo/shaders/ar ammo bag") == 0)
+			prof = XGPU_SCENERY_OBJ_AR_BAG;
+		else if (strcmp(folded, "powerups/assault rifle ammo/shaders/ar ammo handle") == 0)
+			prof = XGPU_SCENERY_OBJ_AR_HANDLE;
+		else if (strcmp(folded, "powerups/assault rifle ammo/shaders/ar ammo decal") == 0)
+			prof = XGPU_SCENERY_OBJ_AR_DECAL;
+		else if (strcmp(folded, "powerups/pistol ammo/shaders/p ammo bag") == 0)
+			prof = XGPU_SCENERY_OBJ_P_BAG;
+		else if (strcmp(folded, "powerups/pistol ammo/shaders/p ammo handle") == 0)
+			prof = XGPU_SCENERY_OBJ_P_HANDLE;
+		else if (strcmp(folded, "powerups/pistol ammo/shaders/p ammo decal") == 0)
+			prof = XGPU_SCENERY_OBJ_P_DECAL;
+		if (prof != UINT32_MAX)
+		{
+			if (out_profile)
+				*out_profile = prof;
+			return XGPU_SCENERY_FAMILY_OBJECTIVES;
+		}
+	}
+	if (strncmp(folded, "levels/", 7) == 0 && scenery_env_enabled("HALO_LANDMARKS_R1"))
+	{
+		uint32_t prof = UINT32_MAX;
+
+		if (strcmp(folded, "levels/a10/shaders/obj-door cryo") == 0)
+			prof = XGPU_SCENERY_LM_A10_CRYO_DOOR;
+		else if (strcmp(folded, "levels/a10/shaders/obj-door small") == 0)
+			prof = XGPU_SCENERY_LM_A10_SMALL_DOOR;
+		else if (strcmp(folded, "levels/a10/shaders/obj-tech rack mount") == 0)
+			prof = XGPU_SCENERY_LM_A10_TECH_RACK;
+		else if (strcmp(folded, "levels/a10/shaders/obj oxy tank") == 0)
+			prof = XGPU_SCENERY_LM_A10_OXY_TANK;
+		else if (strcmp(folded, "levels/b30/devices/doors/door small/shaders/door lock light") == 0)
+			prof = XGPU_SCENERY_LM_B30_DOOR_LOCK;
+		else if (strcmp(folded, "levels/b30/devices/light fixtures/shaders/light frame") == 0)
+			prof = XGPU_SCENERY_LM_B30_LIGHT_FRAME;
+		else if (strcmp(folded, "levels/b40/devices/b40_outerdoor/shaders/b40_doorlock") == 0)
+			prof = XGPU_SCENERY_LM_B40_DOORLOCK;
+		else if (strcmp(folded, "levels/b40/scenery/b40_metal_wide/shaders/b40_metaldamaged") == 0)
+			prof = XGPU_SCENERY_LM_B40_DAMAGED;
+		else if (strcmp(folded, "levels/a30/devices/torpedo_bridge/shaders/metal flat generic bridge") == 0)
+			prof = XGPU_SCENERY_LM_A30_BRIDGE_FLAT;
+		else if (strcmp(folded, "levels/a30/devices/torpedo_bridge/shaders/metal strips narrow bridge") == 0)
+			prof = XGPU_SCENERY_LM_A30_BRIDGE_STRIP;
+		else if (strcmp(folded, "levels/c20/devices/platform/shaders/c20 platform") == 0)
+			prof = XGPU_SCENERY_LM_C20_PLATFORM;
+		else if (strcmp(folded, "levels/c20/devices/door_mainshaft/shaders/door_mainshaft") == 0)
+			prof = XGPU_SCENERY_LM_C20_MAINSHAFT;
+		else if (strcmp(folded, "levels/c20/devices/door_large/shaders/metal flat gen-copper a door") == 0)
+			prof = XGPU_SCENERY_LM_C20_COPPER_A;
+		else if (strcmp(folded, "levels/c20/devices/door_large/shaders/metal flat generic-copper door") == 0)
+			prof = XGPU_SCENERY_LM_C20_COPPER_GEN;
+		else if (strcmp(folded, "levels/c20/devices/door_large/shaders/metal panels gen-copper door") == 0)
+			prof = XGPU_SCENERY_LM_C20_PANELS_COP;
+		else if (strcmp(folded, "levels/c20/devices/door_large/shaders/metal panels generic door") == 0)
+			prof = XGPU_SCENERY_LM_C20_PANELS_GEN;
+		if (prof != UINT32_MAX)
+		{
+			if (out_profile)
+				*out_profile = prof;
+			return XGPU_SCENERY_FAMILY_LANDMARKS;
+		}
+	}
 	if (strcmp(folded, "scenery/c_storage/shaders/c_storage") == 0)
 	{
 		if (!scenery_env_enabled("HALO_SCENERY_COVENANT"))

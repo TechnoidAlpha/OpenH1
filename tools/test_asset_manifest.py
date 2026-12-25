@@ -50,6 +50,9 @@ EXPECTED_STUDIES = {
     "Master Chief FP Hands R1",
     "M6D Magnum R1",
     "UNSC Heavy Arsenal R1",
+    "Specials Pack R1",
+    "Objectives & Supplies R1",
+    "Campaign Landmarks R1",
 }
 
 EXPECTED_HUMAN_PROFILE_IDS = {0, 2, 3, 4, 5, 6, 7, 8}
@@ -159,6 +162,9 @@ int main(void)
     printf("    \\"family_fp_hands\\": %u,\\n", XGPU_SCENERY_FAMILY_FP_HANDS);
     printf("    \\"family_magnum\\": %u,\\n", XGPU_SCENERY_FAMILY_MAGNUM);
     printf("    \\"family_unsc_arsenal\\": %u,\\n", XGPU_SCENERY_FAMILY_UNSC_ARSENAL);
+    printf("    \\"family_specials\\": %u,\\n", XGPU_SCENERY_FAMILY_SPECIALS);
+    printf("    \\"family_objectives\\": %u,\\n", XGPU_SCENERY_FAMILY_OBJECTIVES);
+    printf("    \\"family_landmarks\\": %u,\\n", XGPU_SCENERY_FAMILY_LANDMARKS);
     printf("    \\"chief_bake_count\\": %u,\\n", XGPU_ASSET_CHIEF_BAKE_COUNT);
     printf("    \\"elite_bake_count\\": %u,\\n", XGPU_ASSET_ELITE_BAKE_COUNT);
     printf("    \\"grunt_bake_count\\": %u,\\n", XGPU_ASSET_GRUNT_BAKE_COUNT);
@@ -175,6 +181,9 @@ int main(void)
     printf("    \\"fp_hands_bake_count\\": %u,\\n", XGPU_ASSET_FP_HANDS_BAKE_COUNT);
     printf("    \\"magnum_bake_count\\": %u,\\n", XGPU_ASSET_MAGNUM_BAKE_COUNT);
     printf("    \\"unsc_arsenal_bake_count\\": %u,\\n", XGPU_ASSET_UNSC_ARSENAL_BAKE_COUNT);
+    printf("    \\"specials_bake_count\\": %u,\\n", XGPU_ASSET_SPECIALS_BAKE_COUNT);
+    printf("    \\"objectives_bake_count\\": %u,\\n", XGPU_ASSET_OBJECTIVES_BAKE_COUNT);
+    printf("    \\"landmarks_bake_count\\": %u,\\n", XGPU_ASSET_LANDMARKS_BAKE_COUNT);
     printf("    \\"chief_bake_size\\": %u,\\n", XGPU_SURFACE_SYNTH_CHIEF_BAKE_SIZE);
     printf("    \\"human_profile_max_id\\": %u,\\n", XGPU_ASSET_HUMAN_PROFILE_MAX_ID);
     printf("    \\"human_bake_size\\": %u,\\n", XGPU_SURFACE_SYNTH_HUMAN_BAKE_SIZE);
@@ -340,7 +349,7 @@ def test_study_manifest_invariants(manifest_data):
     c = manifest_data["constants"]
     studies = manifest_data["studies"]
 
-    assert len(studies) == 31
+    assert len(studies) == 34
     assert {s["study_name"] for s in studies} == EXPECTED_STUDIES
 
     seen_slugs = set()
@@ -516,6 +525,27 @@ def test_study_manifest_invariants(manifest_data):
     assert unsc_arsenal["bake_mode"] == 1
     assert unsc_arsenal["bake_slots_reserved"] == c["unsc_arsenal_bake_count"] * c["slots_per_bake"] == 12
 
+    specials = by_name["Specials Pack R1"]
+    assert specials["asset_slug"] == "specials-r1"
+    assert specials["scenery_family"] == c["family_specials"] == 40
+    assert specials["shade_bucket"] == 5
+    assert specials["bake_mode"] == 1
+    assert specials["bake_slots_reserved"] == c["specials_bake_count"] * c["slots_per_bake"] == 6
+
+    objectives = by_name["Objectives & Supplies R1"]
+    assert objectives["asset_slug"] == "objectives-r1"
+    assert objectives["scenery_family"] == c["family_objectives"] == 41
+    assert objectives["shade_bucket"] == 5
+    assert objectives["bake_mode"] == 1
+    assert objectives["bake_slots_reserved"] == c["objectives_bake_count"] * c["slots_per_bake"] == 8
+
+    landmarks = by_name["Campaign Landmarks R1"]
+    assert landmarks["asset_slug"] == "landmarks-r1"
+    assert landmarks["scenery_family"] == c["family_landmarks"] == 42
+    assert landmarks["shade_bucket"] == 5
+    assert landmarks["bake_mode"] == 1
+    assert landmarks["bake_slots_reserved"] == c["landmarks_bake_count"] * c["slots_per_bake"] == 8
+
 
 def test_track4_bindless_slot_budget(manifest_data):
     c = manifest_data["constants"]
@@ -548,6 +578,9 @@ def test_track4_bindless_slot_budget(manifest_data):
     fp_hands_slots = c["fp_hands_bake_count"] * c["slots_per_bake"]
     magnum_slots = c["magnum_bake_count"] * c["slots_per_bake"]
     unsc_arsenal_slots = c["unsc_arsenal_bake_count"] * c["slots_per_bake"]
+    specials_slots = c["specials_bake_count"] * c["slots_per_bake"]
+    objectives_slots = c["objectives_bake_count"] * c["slots_per_bake"]
+    landmarks_slots = c["landmarks_bake_count"] * c["slots_per_bake"]
     total_slots = (
         fp_slots
         + human_slots
@@ -567,8 +600,11 @@ def test_track4_bindless_slot_budget(manifest_data):
         + fp_hands_slots
         + magnum_slots
         + unsc_arsenal_slots
+        + specials_slots
+        + objectives_slots
+        + landmarks_slots
     )
-    assert total_slots == 142
+    assert total_slots == 164
     assert total_slots <= c["bindless_budget"], (
         f"Track 4 bindless slot overflow: {total_slots} > {c['bindless_budget']}"
     )

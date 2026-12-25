@@ -863,17 +863,20 @@ float pbr_toksvig_quad(vec3 shaded)
 #include "pt_thin_film.glsl"
 #include "captain.glsl"
 #include "fp_hands.glsl"
+#include "specials.glsl"
 #include "actor_flood.glsl"
 #include "actor_flood_forms.glsl"
 #include "actor_grunt.glsl"
 #include "lifepod.glsl"
 #include "magnum.glsl"
+#include "objectives.glsl"
 #include "actor_hunter.glsl"
 #include "cov_weapons.glsl"
 #include "fp_ar.glsl"
 #include "actor_forerunner.glsl"
 #include "cov_gear.glsl"
 #include "unsc_arsenal.glsl"
+#include "landmarks.glsl"
 #include "actor_elite.glsl"
 #include "vehicle_spirit.glsl"
 #endif
@@ -1446,6 +1449,12 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             fh7_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
             return surf;
         }
+        if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_SPECIALS &&
+            hot.astra_prof <= 8u && has_albedo && (has_multi || hot.astra_prof==3u || hot.astra_prof==6u) && has_normal && orm_is_synth)
+        {
+            sp8_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
+            return surf;
+        }
         if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_FLOOD &&
             hot.astra_prof <= 3u && has_albedo && has_normal && orm_is_synth)
         {
@@ -1474,6 +1483,12 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             hot.astra_prof <= 5u && has_albedo && (has_multi || hot.astra_prof>=4u || hot.astra_prof==1u || hot.astra_prof==2u) && has_normal && orm_is_synth)
         {
             mg7_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
+            return surf;
+        }
+        if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_OBJECTIVES &&
+            hot.astra_prof <= 17u && has_albedo && (has_multi || hot.astra_prof==7u) && has_normal && orm_is_synth)
+        {
+            ob8_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
             return surf;
         }
         if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_HUNTER &&
@@ -1544,6 +1559,12 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             hot.astra_prof <= 15u && has_albedo && (has_multi || hot.astra_prof>=14u || hot.astra_prof==11u || hot.astra_prof==12u) && has_normal && orm_is_synth)
         {
             ua7_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
+            return surf;
+        }
+        if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_LANDMARKS &&
+            hot.astra_prof <= 15u && has_albedo && (has_multi || hot.astra_prof==7u || hot.astra_prof==12u || hot.astra_prof==13u || hot.astra_prof==14u || hot.astra_prof==15u) && has_normal && orm_is_synth)
+        {
+            lm8_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
             return surf;
         }
         if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_ELITE &&

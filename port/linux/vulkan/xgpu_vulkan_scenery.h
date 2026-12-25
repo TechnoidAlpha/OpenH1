@@ -63,6 +63,9 @@ finishes (lt/fp_weapon_finish.glsl).
 #define XGPU_SCENERY_FAMILY_FP_HANDS     37u
 #define XGPU_SCENERY_FAMILY_MAGNUM       38u
 #define XGPU_SCENERY_FAMILY_UNSC_ARSENAL 39u
+#define XGPU_SCENERY_FAMILY_SPECIALS     40u
+#define XGPU_SCENERY_FAMILY_OBJECTIVES   41u
+#define XGPU_SCENERY_FAMILY_LANDMARKS    42u
 
 /* Covenant Elite R1 Track 4 UV-zone profiles (family XGPU_SCENERY_FAMILY_ELITE = 27u;
  * profile 6 is reserved and never assigned). */
@@ -181,6 +184,56 @@ finishes (lt/fp_weapon_finish.glsl).
 #define XGPU_SCENERY_UNSC_RL_ENDS        11u
 #define XGPU_SCENERY_UNSC_RL_DECAL       12u
 #define XGPU_SCENERY_UNSC_RL_HULL        13u
+
+/* Wave 8A: Specials Pack R1 (family 40u: Fuel Rod Gun, Flamethrower, Cortana AI Chip). */
+#define XGPU_SCENERY_SPECIALS_FT_GUN     0u
+#define XGPU_SCENERY_SPECIALS_FT_AMMO    1u
+#define XGPU_SCENERY_SPECIALS_FR_METAL   2u
+#define XGPU_SCENERY_SPECIALS_FR_DULL    3u
+#define XGPU_SCENERY_SPECIALS_FR_CASE    4u
+#define XGPU_SCENERY_SPECIALS_FR_AMMO    5u
+#define XGPU_SCENERY_SPECIALS_FT_DECALS  6u
+#define XGPU_SCENERY_SPECIALS_FT_METAL   7u
+#define XGPU_SCENERY_SPECIALS_AI_CHIP    8u
+#define XGPU_SCENERY_SPECIALS_CLEAR      9u
+
+/* Wave 8B: Multiplayer Objectives & UNSC Supplies R1 (family 41u: Oddball, CTF Flag, Ammo Packs). */
+#define XGPU_SCENERY_OBJ_BALL_BONE       0u
+#define XGPU_SCENERY_OBJ_FLAG_FP         1u
+#define XGPU_SCENERY_OBJ_FLAG_BLADE      2u
+#define XGPU_SCENERY_OBJ_FLAG_BRIGHT     3u
+#define XGPU_SCENERY_OBJ_FLAG_HANDLE     4u
+#define XGPU_SCENERY_OBJ_RL_BODY         5u
+#define XGPU_SCENERY_OBJ_RL_TUBES        6u
+#define XGPU_SCENERY_OBJ_RL_DECAL        7u
+#define XGPU_SCENERY_OBJ_SG_METAL        8u
+#define XGPU_SCENERY_OBJ_SG_DECAL        9u
+#define XGPU_SCENERY_OBJ_SR_METAL        10u
+#define XGPU_SCENERY_OBJ_SR_DECAL        11u
+#define XGPU_SCENERY_OBJ_AR_BAG          12u
+#define XGPU_SCENERY_OBJ_AR_HANDLE       13u
+#define XGPU_SCENERY_OBJ_AR_DECAL        14u
+#define XGPU_SCENERY_OBJ_P_BAG           15u
+#define XGPU_SCENERY_OBJ_P_HANDLE        16u
+#define XGPU_SCENERY_OBJ_P_DECAL         17u
+
+/* Wave 8C: Campaign Interior Landmarks R1 (family 42u: UNSC & Forerunner doors/consoles/fixtures). */
+#define XGPU_SCENERY_LM_A10_CRYO_DOOR    0u
+#define XGPU_SCENERY_LM_A10_SMALL_DOOR   1u
+#define XGPU_SCENERY_LM_A10_TECH_RACK    2u
+#define XGPU_SCENERY_LM_A10_OXY_TANK     3u
+#define XGPU_SCENERY_LM_B30_DOOR_LOCK    4u
+#define XGPU_SCENERY_LM_B30_LIGHT_FRAME  5u
+#define XGPU_SCENERY_LM_B40_DOORLOCK     6u
+#define XGPU_SCENERY_LM_B40_DAMAGED      7u
+#define XGPU_SCENERY_LM_A30_BRIDGE_FLAT  8u
+#define XGPU_SCENERY_LM_A30_BRIDGE_STRIP 9u
+#define XGPU_SCENERY_LM_C20_PLATFORM     10u
+#define XGPU_SCENERY_LM_C20_MAINSHAFT    11u
+#define XGPU_SCENERY_LM_C20_COPPER_A     12u
+#define XGPU_SCENERY_LM_C20_COPPER_GEN   13u
+#define XGPU_SCENERY_LM_C20_PANELS_COP   14u
+#define XGPU_SCENERY_LM_C20_PANELS_GEN   15u
 
 /* Halo Architecture (PBR_DOMAIN_SENV) 8-bit astra_prof encoding:
  *   bits 5..7: faction   (0..3 = XGPU_ARCH_FACTION_*)
