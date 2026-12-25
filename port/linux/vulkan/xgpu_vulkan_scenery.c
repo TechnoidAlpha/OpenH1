@@ -2058,6 +2058,16 @@ uint32_t xgpu_vulkan_scenery_hero_bsp_profile(const char *name, int *out_is_burn
 	if (prof != XGPU_HERO_BSP_UNSC_NONE)
 		return prof;
 
+	/* Opt-in only (OFF by default): ornate Forerunner & Covenant shaders carry hand-authored
+	 * Bungie bump_map carvings & bump_map.a specular masks that vector CAD replacement erases
+	 * and degrades reflective floors; keep them on calibrated arch_pbr_eval() + Wave 11A until
+	 * a non-destructive generic load-time reconstructor replaces per-tile CAD overrides. */
+	{
+		const char *alien_env = getenv("HALO_HERO_BSP_ALIEN");
+		if (!alien_env || alien_env[0] == '\0' || strcmp(alien_env, "0") == 0)
+			return XGPU_HERO_BSP_NONE;
+	}
+
 	scenery_fold_copy(name, folded, sizeof(folded));
 	if (strncmp(folded, "levels/", 7) != 0)
 		return XGPU_HERO_BSP_NONE;
