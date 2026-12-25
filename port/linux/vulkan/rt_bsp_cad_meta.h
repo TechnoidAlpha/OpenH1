@@ -28,6 +28,11 @@ JSON compiled into this format).
 #define BSP_CAD_MAT_HAZARD_ENAMEL      6u /* Satin-gloss yellow/red safety stripe enamel (r=0.30..0.44, m=0.04) */
 #define BSP_CAD_MAT_CONCRETE_STONE     7u /* Matte weathered concrete / masonry (r=0.72..0.90, m=0.00) */
 
+/* Coated Autumn plate, dark structural primer and warm interior powder coat. */
+#define BSP_CAD_MAT_DECK_COAT          8u
+#define BSP_CAD_MAT_FRAME_COAT         9u
+#define BSP_CAD_MAT_WALL_COAT         10u
+
 /* Generic CAD Primitive Opcodes (encoded in op.p0[0] as float integer): */
 #define BSP_CAD_OP_ZONE_RECT           1.0f /* a=(u0,v0,u1,v1), b=(mat_id, height_off, chamfer, wear_or_luma) */
 #define BSP_CAD_OP_SEAM_H              2.0f /* a=(u0,u1,v_pos,half_w), b=(chamfer_w, depth, edge_wear, 0) */
@@ -101,21 +106,21 @@ static const struct bsp_cad_op bsp_cad_ops_unsc_steel[] = {
 /* ---------- Profile 2: levels/a10/shaders/panel scuff (256^2 -> 2048^2) ----------
  * Hero Pillar of Autumn sloped ceiling & bulkhead steel panel (26.2% of a10 interior).
  * Measured directly from assets/maps/a10.map:
- *   - Square brushed-gunmetal steel panel with dark perimeter shadow gap at u=0/1, v=0/1
+ *   - Square coated steel panel with dark perimeter shadow gap at u=0/1, v=0/1
  *   - Chamfered bare-steel edge wear lip along all 4 panel borders
  *   - 4 corner countersunk slotted screws at (0.021, 0.021), (0.979, 0.021),
  *     (0.021, 0.979), (0.979, 0.979), radius 0.0145! */
 static const struct bsp_cad_op bsp_cad_ops_unsc_panel_scuff[] = {
-	/* Main brushed gunmetal steel interior plate */
-	CAD_ZONE(0.012f, 0.012f, 0.988f, 0.988f, BSP_CAD_MAT_ROLLED_STEEL, 0.04f, 0.022f, 0.72f, 0.36f, 0.37f, 0.38f),
+	/* Main painted steel interior plate */
+	CAD_ZONE(0.012f, 0.012f, 0.988f, 0.988f, BSP_CAD_MAT_DECK_COAT, 0.04f, 0.022f, 0.17f, 0.405f, 0.419f, 0.428f),
 	/* Perimeter crisp dark shadow seam (wrapping cleanly at u=0 and v=0) */
-	CAD_SEAM_H(0.0f, 1.0f, 0.000f, 0.0065f, 0.024f, 0.78f, 0.78f),
-	CAD_SEAM_V(0.0f, 1.0f, 0.000f, 0.0065f, 0.024f, 0.78f, 0.78f),
+	CAD_SEAM_H(0.0f, 1.0f, 0.000f, 0.0028f, 0.011f, 0.28f, 0.22f),
+	CAD_SEAM_V(0.0f, 1.0f, 0.000f, 0.0028f, 0.011f, 0.28f, 0.22f),
 	/* 4 corner countersunk machined slotted screws (exact retail proportion!) */
-	CAD_BOLT(0.018f, 0.018f, 0.0112f, 0.0112f, 0,  0.78f, 0.65f),
-	CAD_BOLT(0.982f, 0.018f, 0.0112f, 0.0112f, 0, -0.52f, 0.65f),
-	CAD_BOLT(0.018f, 0.982f, 0.0112f, 0.0112f, 0,  0.35f, 0.65f),
-	CAD_BOLT(0.982f, 0.982f, 0.0112f, 0.0112f, 0, -0.88f, 0.65f),
+	CAD_BOLT(0.018f, 0.018f, 0.0112f, 0.0112f, 0,  0.78f, 0.225f),
+	CAD_BOLT(0.982f, 0.018f, 0.0112f, 0.0112f, 0, -0.52f, 0.225f),
+	CAD_BOLT(0.018f, 0.982f, 0.0112f, 0.0112f, 0,  0.35f, 0.225f),
+	CAD_BOLT(0.982f, 0.982f, 0.0112f, 0.0112f, 0, -0.88f, 0.225f),
 };
 
 /* ---------- Profile 4: levels/a10/shaders/tech rack plate (256^2 -> 2048^2) ----------
@@ -144,85 +149,87 @@ static const struct bsp_cad_op bsp_cad_ops_unsc_tech_rack_plate[] = {
  *   Band 6 (u=0.875..1.000): heavy dark gunmetal structural beam + yellow painted accent band */
 static const struct bsp_cad_op bsp_cad_ops_unsc_panel_strip[] = {
 	/* Band 1 & 2: warm cream/beige satin enamel corridor panels */
-	CAD_ZONE(0.002f, 0.012f, 0.123f, 0.988f, BSP_CAD_MAT_ENAMEL_PAINT, 0.03f, 0.014f, 0.50f, 0.64f, 0.61f, 0.54f),
-	CAD_ZONE(0.127f, 0.012f, 0.498f, 0.988f, BSP_CAD_MAT_ENAMEL_PAINT, 0.03f, 0.014f, 0.52f, 0.65f, 0.62f, 0.55f),
+	CAD_ZONE(0.002f, 0.012f, 0.123f, 0.988f, BSP_CAD_MAT_WALL_COAT, 0.03f, 0.014f, 0.50f, 0.64f, 0.61f, 0.54f),
+	CAD_ZONE(0.127f, 0.012f, 0.498f, 0.988f, BSP_CAD_MAT_WALL_COAT, 0.03f, 0.014f, 0.52f, 0.65f, 0.62f, 0.55f),
 	/* Band 3: 5 stacked riveted column plates (exact left column of 22.04.22!) */
-	CAD_ZONE(0.502f, 0.008f, 0.623f, 0.192f, BSP_CAD_MAT_ENAMEL_PAINT, 0.05f, 0.018f, 0.68f, 0.63f, 0.60f, 0.53f),
-	CAD_ZONE(0.502f, 0.208f, 0.623f, 0.392f, BSP_CAD_MAT_ENAMEL_PAINT, 0.05f, 0.018f, 0.68f, 0.63f, 0.60f, 0.53f),
-	CAD_ZONE(0.502f, 0.408f, 0.623f, 0.592f, BSP_CAD_MAT_ENAMEL_PAINT, 0.05f, 0.018f, 0.68f, 0.63f, 0.60f, 0.53f),
-	CAD_ZONE(0.502f, 0.608f, 0.623f, 0.792f, BSP_CAD_MAT_ENAMEL_PAINT, 0.05f, 0.018f, 0.68f, 0.63f, 0.60f, 0.53f),
-	CAD_ZONE(0.502f, 0.808f, 0.623f, 0.992f, BSP_CAD_MAT_ENAMEL_PAINT, 0.05f, 0.018f, 0.68f, 0.63f, 0.60f, 0.53f),
+	CAD_ZONE(0.502f, 0.008f, 0.623f, 0.192f, BSP_CAD_MAT_WALL_COAT, 0.05f, 0.018f, 0.68f, 0.63f, 0.60f, 0.53f),
+	CAD_ZONE(0.502f, 0.208f, 0.623f, 0.392f, BSP_CAD_MAT_WALL_COAT, 0.05f, 0.018f, 0.68f, 0.63f, 0.60f, 0.53f),
+	CAD_ZONE(0.502f, 0.408f, 0.623f, 0.592f, BSP_CAD_MAT_WALL_COAT, 0.05f, 0.018f, 0.68f, 0.63f, 0.60f, 0.53f),
+	CAD_ZONE(0.502f, 0.608f, 0.623f, 0.792f, BSP_CAD_MAT_WALL_COAT, 0.05f, 0.018f, 0.68f, 0.63f, 0.60f, 0.53f),
+	CAD_ZONE(0.502f, 0.808f, 0.623f, 0.992f, BSP_CAD_MAT_WALL_COAT, 0.05f, 0.018f, 0.68f, 0.63f, 0.60f, 0.53f),
 	/* Band 4: 5-bay brushed steel ventilation grate strip */
 	CAD_ZONE(0.626f, 0.005f, 0.714f, 0.995f, BSP_CAD_MAT_ROLLED_STEEL, 0.02f, 0.010f, 0.45f, 0.42f, 0.43f, 0.44f),
-	CAD_LOUVER(0.639f, 0.024f, 0.696f, 0.176f, 4, 0.008f, 0.85f, BSP_CAD_MAT_FORGED_GUNMETAL),
-	CAD_LOUVER(0.639f, 0.224f, 0.696f, 0.376f, 4, 0.008f, 0.85f, BSP_CAD_MAT_FORGED_GUNMETAL),
-	CAD_LOUVER(0.639f, 0.424f, 0.696f, 0.576f, 4, 0.008f, 0.85f, BSP_CAD_MAT_FORGED_GUNMETAL),
-	CAD_LOUVER(0.639f, 0.624f, 0.696f, 0.776f, 4, 0.008f, 0.85f, BSP_CAD_MAT_FORGED_GUNMETAL),
-	CAD_LOUVER(0.639f, 0.824f, 0.696f, 0.976f, 4, 0.008f, 0.85f, BSP_CAD_MAT_FORGED_GUNMETAL),
-	/* Band 5: dark brushed steel structural bulkhead trim + mid rib flange */
-	CAD_ZONE(0.716f, 0.008f, 0.873f, 0.492f, BSP_CAD_MAT_ROLLED_STEEL, 0.04f, 0.016f, 0.62f, 0.44f, 0.45f, 0.46f),
-	CAD_ZONE(0.716f, 0.508f, 0.873f, 0.992f, BSP_CAD_MAT_ROLLED_STEEL, 0.04f, 0.016f, 0.62f, 0.44f, 0.45f, 0.46f),
+	/* Slot bounds in source texels, repeated vertically at nine texels. */
+	{ { 657.f/1024.f, 5.f/256.f, 710.f/1024.f, 10.f/256.f }, { -5.f, 9.f/256.f, .0045f, .32f }, { 10.f, -1.f, -1.f, -1.f } },
+	{ { 657.f/1024.f, 56.f/256.f, 710.f/1024.f, 61.f/256.f }, { -5.f, 9.f/256.f, .0045f, .32f }, { 10.f, -1.f, -1.f, -1.f } },
+	{ { 657.f/1024.f, 107.f/256.f, 710.f/1024.f, 112.f/256.f }, { -5.f, 9.f/256.f, .0045f, .32f }, { 10.f, -1.f, -1.f, -1.f } },
+	{ { 657.f/1024.f, 158.f/256.f, 710.f/1024.f, 163.f/256.f }, { -5.f, 9.f/256.f, .0045f, .32f }, { 10.f, -1.f, -1.f, -1.f } },
+	{ { 657.f/1024.f, 209.f/256.f, 710.f/1024.f, 214.f/256.f }, { -5.f, 9.f/256.f, .0045f, .32f }, { 10.f, -1.f, -1.f, -1.f } },
+	/* One recessed inspection strip with an unbroken center and shallow flange. */
+	CAD_ZONE(.720f,.002f,.857f,.998f, BSP_CAD_MAT_DECK_COAT, .018f,.012f,.32f, .461f,.462f,.47f),
+	CAD_ZONE(.731f,.038f,.846f,.962f, BSP_CAD_MAT_FRAME_COAT,-.010f,.009f,.12f, .420f,.429f,.44f),
+	CAD_ZONE(.872f,.000f,.899f,1.00f, BSP_CAD_MAT_DECK_COAT,.014f,.009f,.31f, .430f,.439f,.449f),
 	/* Band 6: heavy dark gunmetal beam + yellow safety stripe */
-	CAD_ZONE(0.876f, 0.000f, 0.998f, 1.000f, BSP_CAD_MAT_FORGED_GUNMETAL, 0.02f, 0.010f, 0.45f, 0.26f, 0.26f, 0.26f),
+	CAD_ZONE(0.900f, 0.000f, 0.998f, 1.000f, BSP_CAD_MAT_FORGED_GUNMETAL, 0.02f, 0.010f, 0.45f, 0.26f, 0.26f, 0.26f),
 	CAD_STRIPE(0.900f, 0.458f, 0.998f, 0.542f, 0.88f, 0.74f, 0.08f, 0.45f),
 
 	/* Major vertical band divider seams */
-	CAD_SEAM_V(0.0f, 1.0f, 0.000f, 0.0022f, 0.008f, 0.80f, 0.65f),
-	CAD_SEAM_V(0.0f, 1.0f, 0.125f, 0.0022f, 0.008f, 0.82f, 0.65f),
-	CAD_SEAM_V(0.0f, 1.0f, 0.500f, 0.0024f, 0.008f, 0.85f, 0.70f),
-	CAD_SEAM_V(0.0f, 1.0f, 0.625f, 0.0024f, 0.008f, 0.85f, 0.65f),
-	CAD_SEAM_V(0.0f, 1.0f, 0.715f, 0.0022f, 0.008f, 0.80f, 0.60f),
-	CAD_SEAM_V(0.0f, 1.0f, 0.875f, 0.0024f, 0.008f, 0.82f, 0.60f),
+	CAD_SEAM_V(0.0f, 1.0f, 0.000f, 0.0011f, 0.0025f, 0.35f, 0.39f),
+	CAD_SEAM_V(0.0f, 1.0f, 0.125f, 0.0011f, 0.0025f, 0.35f, 0.39f),
+	CAD_SEAM_V(0.0f, 1.0f, 0.500f, 0.0011f, 0.0025f, 0.35f, 0.39f),
+	CAD_SEAM_V(0.0f, 1.0f, 0.625f, 0.0011f, 0.0025f, 0.35f, 0.39f),
+	CAD_SEAM_V(0.0f, 1.0f, 0.715f, 0.0011f, 0.0025f, 0.35f, 0.39f),
+	CAD_SEAM_V(0.0f, 1.0f, 0.862f, 0.0011f, 0.0025f, 0.35f, 0.39f),
 
 	/* Horizontal plate seams: top/bottom across bands 1..5, 5-plate stack in band 3, mid flange in band 5 */
-	CAD_SEAM_H(0.000f, 0.875f, 0.000f, 0.0080f, 0.022f, 0.80f, 0.62f),
-	CAD_SEAM_H(0.500f, 0.625f, 0.200f, 0.0085f, 0.024f, 0.85f, 0.75f),
-	CAD_SEAM_H(0.500f, 0.625f, 0.400f, 0.0085f, 0.024f, 0.85f, 0.75f),
-	CAD_SEAM_H(0.500f, 0.625f, 0.600f, 0.0085f, 0.024f, 0.85f, 0.75f),
-	CAD_SEAM_H(0.500f, 0.625f, 0.800f, 0.0085f, 0.024f, 0.85f, 0.75f),
-	CAD_SEAM_H(0.715f, 0.875f, 0.500f, 0.0100f, 0.028f, 0.82f, 0.70f),
+	CAD_SEAM_H(0.000f, 0.875f, 0.000f, 0.0040f, 0.0090f, 0.35f, 0.39f),
+	CAD_SEAM_H(0.500f, 0.625f, 0.200f, 0.0040f, 0.0090f, 0.35f, 0.39f),
+	CAD_SEAM_H(0.500f, 0.625f, 0.400f, 0.0040f, 0.0090f, 0.35f, 0.39f),
+	CAD_SEAM_H(0.500f, 0.625f, 0.600f, 0.0040f, 0.0090f, 0.35f, 0.39f),
+	CAD_SEAM_H(0.500f, 0.625f, 0.800f, 0.0040f, 0.0090f, 0.35f, 0.39f),
+	CAD_SEAM_H(0.721f, 0.855f, 0.500f, 0.0015f, 0.004f, 0.055f, 0.08f),
 
 	/* Corner slotted screws on Bands 1 & 2 (rad_u=0.0042, rad_v=0.0168 for circular 4:1 screws!) */
-	CAD_BOLT(0.009f, 0.028f, 0.0040f, 0.0160f, 0,  0.40f, 0.65f),
-	CAD_BOLT(0.118f, 0.028f, 0.0040f, 0.0160f, 0, -0.60f, 0.65f),
-	CAD_BOLT(0.009f, 0.972f, 0.0040f, 0.0160f, 0,  1.10f, 0.65f),
-	CAD_BOLT(0.118f, 0.972f, 0.0040f, 0.0160f, 0, -0.20f, 0.65f),
-	CAD_BOLT(0.135f, 0.028f, 0.0040f, 0.0160f, 0, -0.45f, 0.65f),
-	CAD_BOLT(0.491f, 0.028f, 0.0040f, 0.0160f, 0,  0.85f, 0.65f),
-	CAD_BOLT(0.135f, 0.972f, 0.0040f, 0.0160f, 0,  0.25f, 0.65f),
-	CAD_BOLT(0.491f, 0.972f, 0.0040f, 0.0160f, 0, -0.95f, 0.65f),
+	CAD_BOLT(0.009f, 0.028f, 0.0040f, 0.0160f, 0,  0.40f, 0.225f),
+	CAD_BOLT(0.118f, 0.028f, 0.0040f, 0.0160f, 0, -0.60f, 0.225f),
+	CAD_BOLT(0.009f, 0.972f, 0.0040f, 0.0160f, 0,  1.10f, 0.225f),
+	CAD_BOLT(0.118f, 0.972f, 0.0040f, 0.0160f, 0, -0.20f, 0.225f),
+	CAD_BOLT(0.135f, 0.028f, 0.0040f, 0.0160f, 0, -0.45f, 0.225f),
+	CAD_BOLT(0.491f, 0.028f, 0.0040f, 0.0160f, 0,  0.85f, 0.225f),
+	CAD_BOLT(0.135f, 0.972f, 0.0040f, 0.0160f, 0,  0.25f, 0.225f),
+	CAD_BOLT(0.491f, 0.972f, 0.0040f, 0.0160f, 0, -0.95f, 0.225f),
 
 	/* 20 crisp slotted screws across the 5 stacked plates of Band 3 (far-left riveted column!) */
-	CAD_BOLT(0.510f, 0.032f, 0.0038f, 0.0152f, 0,  0.55f, 0.70f),
-	CAD_BOLT(0.614f, 0.032f, 0.0038f, 0.0152f, 0, -0.40f, 0.70f),
-	CAD_BOLT(0.510f, 0.168f, 0.0038f, 0.0152f, 0, -0.80f, 0.70f),
-	CAD_BOLT(0.614f, 0.168f, 0.0038f, 0.0152f, 0,  0.25f, 0.70f),
-	CAD_BOLT(0.510f, 0.232f, 0.0038f, 0.0152f, 0,  1.20f, 0.70f),
-	CAD_BOLT(0.614f, 0.232f, 0.0038f, 0.0152f, 0, -0.15f, 0.70f),
-	CAD_BOLT(0.510f, 0.368f, 0.0038f, 0.0152f, 0,  0.65f, 0.70f),
-	CAD_BOLT(0.614f, 0.368f, 0.0038f, 0.0152f, 0, -0.90f, 0.70f),
-	CAD_BOLT(0.510f, 0.432f, 0.0038f, 0.0152f, 0, -0.35f, 0.70f),
-	CAD_BOLT(0.614f, 0.432f, 0.0038f, 0.0152f, 0,  0.95f, 0.70f),
-	CAD_BOLT(0.510f, 0.568f, 0.0038f, 0.0152f, 0,  0.15f, 0.70f),
-	CAD_BOLT(0.614f, 0.568f, 0.0038f, 0.0152f, 0, -0.70f, 0.70f),
-	CAD_BOLT(0.510f, 0.632f, 0.0038f, 0.0152f, 0,  0.80f, 0.70f),
-	CAD_BOLT(0.614f, 0.632f, 0.0038f, 0.0152f, 0, -0.50f, 0.70f),
-	CAD_BOLT(0.510f, 0.768f, 0.0038f, 0.0152f, 0, -1.05f, 0.70f),
-	CAD_BOLT(0.614f, 0.768f, 0.0038f, 0.0152f, 0,  0.45f, 0.70f),
-	CAD_BOLT(0.510f, 0.832f, 0.0038f, 0.0152f, 0,  0.30f, 0.70f),
-	CAD_BOLT(0.614f, 0.832f, 0.0038f, 0.0152f, 0, -0.85f, 0.70f),
-	CAD_BOLT(0.510f, 0.968f, 0.0038f, 0.0152f, 0, -0.25f, 0.70f),
-	CAD_BOLT(0.614f, 0.968f, 0.0038f, 0.0152f, 0,  1.05f, 0.70f),
+	CAD_BOLT(0.510f, 0.032f, 0.0038f, 0.0152f, 0,  0.55f, 0.225f),
+	CAD_BOLT(0.614f, 0.032f, 0.0038f, 0.0152f, 0, -0.40f, 0.225f),
+	CAD_BOLT(0.510f, 0.168f, 0.0038f, 0.0152f, 0, -0.80f, 0.225f),
+	CAD_BOLT(0.614f, 0.168f, 0.0038f, 0.0152f, 0,  0.25f, 0.225f),
+	CAD_BOLT(0.510f, 0.232f, 0.0038f, 0.0152f, 0,  1.20f, 0.225f),
+	CAD_BOLT(0.614f, 0.232f, 0.0038f, 0.0152f, 0, -0.15f, 0.225f),
+	CAD_BOLT(0.510f, 0.368f, 0.0038f, 0.0152f, 0,  0.65f, 0.225f),
+	CAD_BOLT(0.614f, 0.368f, 0.0038f, 0.0152f, 0, -0.90f, 0.225f),
+	CAD_BOLT(0.510f, 0.432f, 0.0038f, 0.0152f, 0, -0.35f, 0.225f),
+	CAD_BOLT(0.614f, 0.432f, 0.0038f, 0.0152f, 0,  0.95f, 0.225f),
+	CAD_BOLT(0.510f, 0.568f, 0.0038f, 0.0152f, 0,  0.15f, 0.225f),
+	CAD_BOLT(0.614f, 0.568f, 0.0038f, 0.0152f, 0, -0.70f, 0.225f),
+	CAD_BOLT(0.510f, 0.632f, 0.0038f, 0.0152f, 0,  0.80f, 0.225f),
+	CAD_BOLT(0.614f, 0.632f, 0.0038f, 0.0152f, 0, -0.50f, 0.225f),
+	CAD_BOLT(0.510f, 0.768f, 0.0038f, 0.0152f, 0, -1.05f, 0.225f),
+	CAD_BOLT(0.614f, 0.768f, 0.0038f, 0.0152f, 0,  0.45f, 0.225f),
+	CAD_BOLT(0.510f, 0.832f, 0.0038f, 0.0152f, 0,  0.30f, 0.225f),
+	CAD_BOLT(0.614f, 0.832f, 0.0038f, 0.0152f, 0, -0.85f, 0.225f),
+	CAD_BOLT(0.510f, 0.968f, 0.0038f, 0.0152f, 0, -0.25f, 0.225f),
+	CAD_BOLT(0.614f, 0.968f, 0.0038f, 0.0152f, 0,  1.05f, 0.225f),
 
-	/* Structural hex bolts on Band 5 (dark brushed steel ceiling trim!) */
-	CAD_BOLT(0.724f, 0.034f, 0.0044f, 0.0176f, 1,  0.00f, 0.60f),
-	CAD_BOLT(0.857f, 0.034f, 0.0044f, 0.0176f, 1,  0.52f, 0.60f),
-	CAD_BOLT(0.724f, 0.466f, 0.0044f, 0.0176f, 1,  0.26f, 0.60f),
-	CAD_BOLT(0.857f, 0.466f, 0.0044f, 0.0176f, 1,  0.78f, 0.60f),
-	CAD_BOLT(0.724f, 0.534f, 0.0044f, 0.0176f, 1,  0.15f, 0.60f),
-	CAD_BOLT(0.857f, 0.534f, 0.0044f, 0.0176f, 1,  0.60f, 0.60f),
-	CAD_BOLT(0.724f, 0.966f, 0.0044f, 0.0176f, 1,  0.40f, 0.60f),
-	CAD_BOLT(0.857f, 0.966f, 0.0044f, 0.0176f, 1,  0.00f, 0.60f),
+	/* Narrow tabs on both sides of the inspection strip. */
+	CAD_BOLT(0.7230f, 0.0240f, .0025f, .0100f, 0, -0.76f, .15f),
+	CAD_BOLT(0.7230f, 0.4670f, .0025f, .0100f, 0, -0.38f, .15f),
+	CAD_BOLT(0.7230f, 0.5340f, .0025f, .0100f, 0, 0.00f, .15f),
+	CAD_BOLT(0.7230f, 0.9760f, .0025f, .0100f, 0, 0.38f, .15f),
+	CAD_BOLT(0.8540f, 0.0240f, .0025f, .0100f, 0, -0.76f, .15f),
+	CAD_BOLT(0.8540f, 0.4670f, .0025f, .0100f, 0, -0.38f, .15f),
+	CAD_BOLT(0.8540f, 0.5340f, .0025f, .0100f, 0, 0.00f, .15f),
+	CAD_BOLT(0.8540f, 0.9760f, .0025f, .0100f, 0, 0.38f, .15f),
 };
 
 /* ---------- Profile 5: levels/a10/shaders/panel generic (512^2 -> 2048^2) ----------
@@ -233,13 +240,13 @@ static const struct bsp_cad_op bsp_cad_ops_unsc_panel_strip[] = {
  *   - 4 corner countersunk slotted screws at (0.015, 0.015), (0.985, 0.015),
  *     (0.015, 0.985), (0.985, 0.985), radius 0.0105! */
 static const struct bsp_cad_op bsp_cad_ops_unsc_panel_generic[] = {
-	CAD_ZONE(0.010f, 0.010f, 0.990f, 0.990f, BSP_CAD_MAT_ENAMEL_PAINT, 0.03f, 0.018f, 0.48f, 0.65f, 0.62f, 0.55f),
-	CAD_SEAM_H(0.0f, 1.0f, 0.000f, 0.0055f, 0.020f, 0.80f, 0.55f),
-	CAD_SEAM_V(0.0f, 1.0f, 0.000f, 0.0055f, 0.020f, 0.80f, 0.55f),
-	CAD_BOLT(0.015f, 0.015f, 0.0105f, 0.0105f, 0,  0.00f, 0.65f),
-	CAD_BOLT(0.985f, 0.015f, 0.0105f, 0.0105f, 0,  0.65f, 0.65f),
-	CAD_BOLT(0.015f, 0.985f, 0.0105f, 0.0105f, 0, -0.40f, 0.65f),
-	CAD_BOLT(0.985f, 0.985f, 0.0105f, 0.0105f, 0,  1.15f, 0.65f),
+	CAD_ZONE(0.010f, 0.010f, 0.990f, 0.990f, BSP_CAD_MAT_WALL_COAT, 0.03f, 0.018f, 0.48f, 0.65f, 0.62f, 0.55f),
+	CAD_SEAM_H(0.0f, 1.0f, 0.000f, 0.0035f, 0.012f, 0.39f, 0.40f),
+	CAD_SEAM_V(0.0f, 1.0f, 0.000f, 0.0035f, 0.012f, 0.39f, 0.40f),
+	CAD_BOLT(0.015f, 0.015f, 0.0105f, 0.0105f, 0,  0.00f, 0.225f),
+	CAD_BOLT(0.985f, 0.015f, 0.0105f, 0.0105f, 0,  0.65f, 0.225f),
+	CAD_BOLT(0.015f, 0.985f, 0.0105f, 0.0105f, 0, -0.40f, 0.225f),
+	CAD_BOLT(0.985f, 0.985f, 0.0105f, 0.0105f, 0,  1.15f, 0.225f),
 };
 
 /* ---------- Profile 7: levels/a10/shaders/panels airlock (1024x256 -> 2048x512) ----------
@@ -1050,28 +1057,28 @@ static const struct bsp_cad_op astra_narrow_ext_ops[] = {
 static const struct bsp_cad_recipe bsp_cad_recipes[] = {
 	/* UNSC Pillar of Autumn / Maw (Profiles 0..9 — 10/10 complete!) */
 	{
-		0u, 1024u, 1024u, BSP_CAD_MAT_ROLLED_STEEL, 1.0f, 0.45f,
-		{ 0.34f, 0.35f, 0.36f },
+		0u, 1024u, 1024u, BSP_CAD_MAT_DECK_COAT, 1.0f, 0.45f,
+		{ 0.37f, 0.38f, 0.39f },
 		bsp_cad_ops_unsc_steel_light,
 		(uint32_t)(sizeof(bsp_cad_ops_unsc_steel_light) / sizeof(bsp_cad_ops_unsc_steel_light[0])),
 		0.0f
 	},
 	{
-		1u, 1024u, 1024u, BSP_CAD_MAT_FORGED_GUNMETAL, 1.0f, 0.40f,
+		1u, 1024u, 1024u, BSP_CAD_MAT_FRAME_COAT, 1.0f, 0.40f,
 		{ 0.20f, 0.21f, 0.22f },
 		bsp_cad_ops_unsc_steel,
 		(uint32_t)(sizeof(bsp_cad_ops_unsc_steel) / sizeof(bsp_cad_ops_unsc_steel[0])),
 		0.0f
 	},
 	{
-		2u, 2048u, 2048u, BSP_CAD_MAT_ROLLED_STEEL, 1.0f, 0.38f,
-		{ 0.36f, 0.37f, 0.38f },
+		2u, 2048u, 2048u, BSP_CAD_MAT_DECK_COAT, 1.0f, 0.38f,
+		{ 0.405f, 0.419f, 0.428f },
 		bsp_cad_ops_unsc_panel_scuff,
 		(uint32_t)(sizeof(bsp_cad_ops_unsc_panel_scuff) / sizeof(bsp_cad_ops_unsc_panel_scuff[0])),
 		0.0f
 	},
 	{
-		3u, 2048u, 512u, BSP_CAD_MAT_ENAMEL_PAINT, 4.0f, 0.35f,
+		3u, 2048u, 512u, BSP_CAD_MAT_WALL_COAT, 4.0f, 0.35f,
 		{ 0.56f, 0.55f, 0.50f },
 		bsp_cad_ops_unsc_panel_strip,
 		(uint32_t)(sizeof(bsp_cad_ops_unsc_panel_strip) / sizeof(bsp_cad_ops_unsc_panel_strip[0])),
@@ -1085,14 +1092,14 @@ static const struct bsp_cad_recipe bsp_cad_recipes[] = {
 		0.0f
 	},
 	{
-		5u, 2048u, 2048u, BSP_CAD_MAT_ENAMEL_PAINT, 1.0f, 0.35f,
+		5u, 2048u, 2048u, BSP_CAD_MAT_WALL_COAT, 1.0f, 0.35f,
 		{ 0.65f, 0.62f, 0.55f },
 		bsp_cad_ops_unsc_panel_generic,
 		(uint32_t)(sizeof(bsp_cad_ops_unsc_panel_generic) / sizeof(bsp_cad_ops_unsc_panel_generic[0])),
 		0.0f
 	},
 	{
-		6u, 2048u, 512u, BSP_CAD_MAT_FORGED_GUNMETAL, 4.0f, 0.33f,
+		6u, 2048u, 512u, BSP_CAD_MAT_FRAME_COAT, 4.0f, 0.33f,
 		{ 0.155f, 0.150f, 0.145f },
 		astra_12_6,
 		(uint32_t)(sizeof(astra_12_6) / sizeof(astra_12_6[0])),

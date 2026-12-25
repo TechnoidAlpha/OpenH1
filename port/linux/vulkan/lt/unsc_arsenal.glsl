@@ -68,6 +68,29 @@ void ua7_finish(uint p,vec3 base,vec4 orm,uint code,vec3 cc,vec3 si,float gain,
 void ua7_eval(PbrEvalContext ctx,PbrMatHot hot,PbrMatCold cold,vec2 uv,vec2 dx,vec2 dy,
               bool secondary_diffuse,inout PbrSurface s){
     uint p=hot.astra_prof;
+    // Chart 32 includes UV islands outside the turned scope. Only the
+    // original cap/barrel window belongs to the authored housing finish.
+    if(p==14u && uv.x>=0. && uv.x<.5 && uv.y>=0. && uv.y<.5){
+        const vec2 extent=vec2(405.72494087,386.95902953);
+        vec2 st=vec2(81.77468528,57.03993286)+clamp((uv*2048.-8.)/1008.,0.,1.)*extent;
+        if(all(greaterThan(st,vec2(315.,362.))) && all(lessThan(st,vec2(443.,457.)))){
+            vec2 grad=extent*(2048./(1008.*512.));
+            vec2 du=dx*grad,dv=dy*grad;
+            vec2 fw=ctx.has_derivs?max(abs(du)+abs(dv),vec2(1.e-5)):vec2(1./512.);
+            vec3 n=sn_safe_norm(ctx.geo_n,ctx.flat_n);
+            vec3 U,B,mapped;
+            float iu,iv;
+            sn_chart_basis(n,ctx.dpx,ctx.dpy,du,dv,ctx.has_derivs,ctx.tbn[0],ctx.tbn[1],U,B,iu,iv);
+            sn_r9_housing(st,fw,n,U,B,iu,iv,s.diffuse,s.f0,s.f90,s.emission,s.roughness,mapped);
+            s.authored_rough=true;
+            s.disable_toksvig=true;
+            if(!secondary_diffuse){
+                if(dot(mapped,ctx.flat_n)<0.) mapped=-mapped;
+                s.normal=dot(mapped,ctx.view_dir)>0.?mapped:ctx.flat_n;
+            }
+            return;
+        }
+    }
     // Refined metal, chart 33. Invert the eight-texel gutter transform
     // from ua7_chart before evaluating the original view-dependent optics.
     // No baked dome normal or additive IR light is applied to this chart.

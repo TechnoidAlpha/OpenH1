@@ -47,6 +47,31 @@ void sh9_bake(uint p,vec2 uv,vec4 b,vec3 m,vec4 l,vec4 r,vec4 u,vec4 d,out vec4 
         rough=(z==3u?.68:z==6u?.545:.617)+.024*grain-.038*m.r;
     }
 
+    if(p==2u){
+        // Lamp glass follows the three separate green masks in the 256-square
+        // control map. Preserve the existing source mask and radiance.
+        vec2 st=uv*256.;
+        float cx=st.x<99.5?72.:st.x<157.?127.:187.;
+        float radius=length(st-vec2(cx,233.));
+        if(z==4u){
+            // The Near mesh supplies curvature. Keep the interface smooth.
+            rough=.145+.08*smoothstep(10.,14.,radius);
+        }else if(radius<17.){
+            float gasket=1.-smoothstep(.46,1.16,abs(radius-14.45));
+            float chamfer=1.-smoothstep(.24,.82,abs(radius-15.95));
+            slope*=.22;
+            rough=mix(.325,.66,gasket)-.057*chamfer;
+            ao*=1.-.48*gasket;
+            z=gasket>.5?2u:1u;
+        }else if(z==1u){
+            // Isotropic satin enamel between rolled borders.
+            float border=1.-smoothstep(.4,1.5,abs(abs(st.y-78.)-19.));
+            border*=smoothstep(33.,48.,st.x)*(1.-smoothstep(206.,222.,st.x));
+            slope=.095*grad+.018*vec2(grain,sh9_noise(q+31.));
+            rough=.425-.064*m.r+.024*grain-.081*border;
+        }
+    }
+
     enc=vec4((normalize(vec3(slope*vec2(1.,-1.),1.))*127.+128.)/255.,0.);
     orm=vec4(ao,rough,metal,(float(z*32u)+round(31.*clamp(mask,0.,1.)))/255.);
 }

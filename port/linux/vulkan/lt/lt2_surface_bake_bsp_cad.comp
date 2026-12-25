@@ -170,7 +170,26 @@ void cad_eval_base_mat(uint mat_id, vec2 uv, vec2 aspect, vec3 base_srgb, out Ca
     s.metal   = 0.50;
     s.oil_can = 0.0;
 
-    if (mat_id == 0u)
+    if (mat_id >= 8u && mat_id <= 10u)
+    {
+        // Autumn coatings. The sheet grain lives mainly in slope and gloss.
+        // Limit coarse patina and expose the substrate only along a scratch.
+        bool primer = mat_id == 9u;
+        bool wall = mat_id == 10u;
+        float pore = cad_vnoise(uv, floor(vec2(pc.dims.xy) * 0.36)) - 0.5;
+        float tooth = mix(brush, enamel, wall ? 0.83 : 0.41);
+        float wear = smoothstep(0.44, 0.87, scr);
+        float rub = 0.55 * grime_patch + 0.45 * patina - 0.5;
+        s.albedo = mix(base_srgb * (1.0 + 0.072 * (macro_mottle - 0.5) +
+                       0.036 * tooth + 0.033 * pore), vec3(0.44, 0.46, 0.48), 0.57 * wear);
+        s.ao = 0.98 - 0.027 * patina;
+        s.height = 0.64 + 0.0026 * tooth + 0.0021 * pore - 0.004 * wear;
+        s.metal = mix(primer ? 0.31 : 0.055, 0.87, wear);
+        s.rough = mix((primer ? 0.47 : wall ? 0.54 : 0.50) +
+                      0.137 * rub + 0.042 * tooth + 0.045 * pore, 0.315, wear);
+        s.oil_can = 0.004;
+    }
+    else if (mat_id == 0u)
     {
         // ROLLED_STEEL: photoreal satin cold-rolled military steel with organic patina & rolling streaks
         float sheen = (macro_mottle - 0.5) * 0.14 + (roll_streak - 0.5) * 0.07 + brush * 0.055;
@@ -424,7 +443,8 @@ void cad_eval_surface(vec2 uv_in, vec2 aspect, vec3 retail_lf, out CadSurface s)
 
                 // Subtle bare-steel glint on the pocket's outer chamfer lip
                 float lip = smoothstep(1.05, 1.28, r) * (1.0 - smoothstep(1.28, 1.58, r));
-                s.albedo = mix(s.albedo, vec3(0.56, 0.58, 0.61), lip * 0.35);
+                if (pc.dims.w < 8u || pc.dims.w > 10u)
+                    s.albedo = mix(s.albedo, vec3(0.56, 0.58, 0.61), lip * 0.35);
                 s.rough  = mix(s.rough, 0.26, lip * 0.55);
                 s.metal  = mix(s.metal, 0.85, lip * 0.55);
 
@@ -460,10 +480,14 @@ void cad_eval_surface(vec2 uv_in, vec2 aspect, vec3 retail_lf, out CadSurface s)
                     }
 
                     vec3 bolt_metal = vec3(0.46, 0.48, 0.51) * (0.86 + 0.14 * dome);
+                    bool coated = pc.dims.w >= 8u && pc.dims.w <= 10u;
+                    // Constant steel reflectance beneath a shallow crown. Lighting supplies the glint.
+                    if (coated)
+                        bolt_metal = vec3(0.435, 0.451, 0.468);
                     s.height = mix(s.height, s.height + head_h - dep * 0.30 * cut, head_mask);
                     s.albedo = mix(s.albedo, mix(bolt_metal, vec3(0.05, 0.055, 0.06), cut * 0.90), head_mask);
                     s.ao     = mix(s.ao, mix(0.95, 0.24, cut), head_mask);
-                    s.rough  = mix(s.rough, mix(0.24, 0.82, cut), head_mask);
+                    s.rough  = mix(s.rough, mix(coated ? 0.36 : 0.24, 0.82, cut), head_mask);
                     s.metal  = mix(s.metal, mix(0.90, 0.20, cut), head_mask);
                 }
             }

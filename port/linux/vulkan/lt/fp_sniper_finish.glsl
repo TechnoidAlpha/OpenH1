@@ -261,7 +261,7 @@ void sn_r9_faceplate(vec2 at, vec2 fw_uv, vec3 n, vec3 U, vec3 B, vec3 view_dir,
     float aoFace = (1.0 - 0.78 * channel) * (1.0 - 0.76 * seal) * (1.0 - 0.91 * seat);
 
     vec3 face = vec3(0.009, 0.011, 0.015) * (0.95 + 0.13 * stain + 0.11 * fine + 0.06 * gritB);
-    face = mix(face, vec3(0.051, 0.054, 0.056) * (1.0 + 0.22 * etch + 0.38 * rim), head);
+    face = mix(face, vec3(0.032, 0.034, 0.036) * (1.0 + 0.12 * etch), head);
     face += vec3(0.041, 0.044, 0.046) * scuff + vec3(0.009, 0.011, 0.014) * turned;
     face = mix(face, vec3(0.0018, 0.002, 0.003), socket);
     face = mix(face, vec3(0.245, 0.248, 0.224), ink * (0.92 + 0.13 * fine));
@@ -326,7 +326,7 @@ void sn_r9_faceplate(vec2 at, vec2 fw_uv, vec3 n, vec3 U, vec3 B, vec3 view_dir,
     spec = mix(spec, mix(f0_p, glassF0, pane), plate);
     f90 = mix(f90, mix(vec3(0.265 + 0.35 * head) * aoFace, vec3(0.985), pane), plate);
 
-    float satin = 0.492 + 0.061 * stain + 0.052 * fine - 0.12 * turned - 0.16 * head - 0.10 * scuff + 0.21 * socket;
+    float satin = 0.492 + 0.061 * stain + 0.052 * fine - 0.12 * turned - 0.115 * head - 0.07 * scuff + 0.21 * socket;
     rough = mix(rough, mix(satin, 0.105 + 0.018 * fine + 0.021 * sensor + 0.04 * edgeGlass, pane), plate);
 
     float sweep = exp(-0.079 * pow(abs(rear.y - 483.5), 2.0));
@@ -335,8 +335,77 @@ void sn_r9_faceplate(vec2 at, vec2 fw_uv, vec3 n, vec3 U, vec3 B, vec3 view_dir,
     em += vec3(0.0018, 0.029, 0.007) * trans * (glass * (0.28 + 0.38 * visible * sweep) + 1.33 * bounce + 0.33 * fringe) * plate;
 
     vec2 panel_dh = (0.000006 * (1.0 - pane) * fine_g.yz * vec2(0.58, 0.89)) * 1890.0 * vec2(inv_du_m, inv_dv_m);
+    // Differentiate the socket wall in chart space. The original study
+    // subtracted socket depth from height, which was lost in the port.
+    float hex = max(dot(a, vec2(.8660254, .5)), a.y);
+    float aa = max(.16, .64 * px_at);
+    float w = clamp(.5 + .5 * (hex - .96) / aa, 0., 1.);
+    vec2 side = (a.x * .8660254 > .5 * a.y) ? vec2(.8660254, .5) : vec2(0., 1.);
+    vec2 recess = sign(b) * side * (.000045 * 3. * w * (1. - w) / aa);
+    vec2 crown = b / max(length(b), .001) * (.000035 * rim);
+    panel_dh += (recess - crown) * (512. * row * (1. - smoothstep(.55, 1.85, px_at)))
+              * vec2(inv_du_m, inv_dv_m);
     vec3 panelN = sn_bump_tilt(n, U, B, panel_dh);
     mapped = sn_safe_norm(mix(mapped, mix(panelN, clearN, pane), plate), n);
+}
+
+// Authored R9 housing. Both routes supply unwrapped study coordinates and
+// the footprint in normalized source UVs, independent of the atlas pitch.
+void sn_r9_housing(vec2 housing, vec2 fw_uv, vec3 n, vec3 U, vec3 B,
+                   float inv_du_m, float inv_dv_m, out vec3 out_diff,
+                   out vec3 out_f0, out vec3 out_f90, out vec3 out_em,
+                   out float out_rough, out vec3 out_n)
+{
+    float pos = housing.x - 303.0;
+    float barrel = step(360.0, housing.x);
+    float band = (housing.x - 318.0) * (32.0 / 39.0);
+    float cap = 1.0 - smoothstep(15.5, 17.0, band);
+    float bead = 1.0 - smoothstep(3.5, 4.6, band);
+    float seal = max(smoothstep(3.5, 4.6, band) * (1.0 - smoothstep(6.8, 7.9, band)),
+                     smoothstep(15.7, 17.0, band) * (1.0 - smoothstep(19.0, 20.5, band)));
+    float seat = max(1.0 - smoothstep(0.11, 0.38, abs(pos - 75.03)),
+                     1.0 - smoothstep(0.19, 0.54, abs(pos - 118.72)));
+    float turned = max(0.86 * exp(-pow(abs(band - 10.2) * 0.83, 2.0)),
+                       0.48 * exp(-pow(abs(band - 21.5), 2.0)));
+    turned += 0.60 * exp(-pow(abs(band - 2.4) * 1.15, 2.0));
+    turned += 0.62 * exp(-pow(abs(pos - 75.56) * 6.0, 2.0))
+            + 0.72 * exp(-pow(abs(pos - 119.26) * 6.0, 2.0));
+
+    vec2 m_scale = vec2(mix(0.25, 0.72, barrel), 0.57);
+    vec2 mUV = housing * m_scale / 512.0;
+    vec2 fw_m = fw_uv * m_scale;
+    float broad = sn_grain(mUV * 0.063, fw_m * 0.063);
+    vec3 fine_g = sn_grain_grad(mUV * 0.83, fw_m * 0.83);
+    vec3 stip_g = sn_grain_grad(mUV * 0.414, fw_m * 0.414);
+    float fine = fine_g.x;
+    float stipple = stip_g.x;
+    float touch = sn_grain(mUV * vec2(0.091, 0.17), fw_m * vec2(0.091, 0.17));
+
+    float polished = turned * clamp(0.27 + 0.75 * broad + 0.70 * fine + 0.68 * stipple + 0.34 * touch, 0.0, 1.0);
+    float gasket = max(seal, seat);
+    float roll = exp(-pow(abs(band - 3.36) * 1.71, 2.0)) + 0.65 * exp(-pow(abs(band - 16.0) * 0.93, 2.0));
+    float exposed = roll * smoothstep(0.12, 0.43, broad + 0.45 * stipple + 0.38 * fine);
+    polished = clamp(polished + 0.38 * roll + 0.73 * exposed, 0.0, 1.0);
+
+    vec3 color = mix(vec3(0.016, 0.020, 0.025), vec3(0.009, 0.011, 0.014), barrel);
+    color = mix(color, vec3(0.009, 0.011, 0.014), cap);
+    color = mix(color, vec3(0.015, 0.018, 0.021), bead);
+    color = mix(color, vec3(0.0019, 0.0024, 0.0031), gasket);
+
+    out_diff = color * (1.0 + 0.17 * broad + 0.16 * stipple + 0.14 * fine)
+             + vec3(0.019, 0.021, 0.022) * polished;
+    out_f0 = mix(vec3(0.026, 0.029, 0.032), vec3(0.021, 0.024, 0.028), barrel);
+    out_f0 += vec3(0.025, 0.027, 0.028) * cap + vec3(0.064, 0.072, 0.078) * polished;
+    out_f0 += vec3(0.048, 0.052, 0.058) * bead;
+    out_f0 = (out_f0 + vec3(0.10, 0.11, 0.12) * exposed) * (1.0 - 0.84 * gasket);
+    out_f90 = vec3(0.26, 0.27, 0.29) * (1.0 - 0.68 * gasket) + vec3(0.22) * polished;
+    out_em = vec3(0.0);
+    out_rough = clamp(0.436 + 0.042 * barrel - 0.061 * cap + 0.20 * gasket - 0.112 * polished
+                      + 0.086 * broad + 0.075 * fine + 0.063 * stipple - 0.082 * touch - 0.046 * exposed,
+                      0.085, 0.94);
+
+    vec2 dh = (0.0000058 * 0.414 * stip_g.yz + 0.000006 * 0.83 * fine_g.yz) * (1890.0 * m_scale) * vec2(inv_du_m, inv_dv_m);
+    out_n = sn_bump_tilt(n, U, B, dh);
 }
 
 void fp_sniper_r9_eval(
@@ -425,56 +494,8 @@ void fp_sniper_r9_eval(
     vec2 housing = chart;
     if (!is_grip && all(greaterThan(housing, vec2(315.0, 362.0))) && all(lessThan(housing, vec2(443.0, 457.0))))
     {
-        float pos = housing.x - 303.0;
-        float barrel = step(360.0, housing.x);
-        float band = (housing.x - 318.0) * (32.0 / 39.0);
-        float cap = 1.0 - smoothstep(15.5, 17.0, band);
-        float bead = 1.0 - smoothstep(3.5, 4.6, band);
-        float seal = max(smoothstep(3.5, 4.6, band) * (1.0 - smoothstep(6.8, 7.9, band)),
-                         smoothstep(15.7, 17.0, band) * (1.0 - smoothstep(19.0, 20.5, band)));
-        float seat = max(1.0 - smoothstep(0.11, 0.38, abs(pos - 75.03)),
-                         1.0 - smoothstep(0.19, 0.54, abs(pos - 118.72)));
-        float turned = max(0.86 * exp(-pow(abs(band - 10.2) * 0.83, 2.0)),
-                           0.48 * exp(-pow(abs(band - 21.5), 2.0)));
-        turned += 0.60 * exp(-pow(abs(band - 2.4) * 1.15, 2.0));
-        turned += 0.62 * exp(-pow(abs(pos - 75.56) * 6.0, 2.0))
-                + 0.72 * exp(-pow(abs(pos - 119.26) * 6.0, 2.0));
-
-        vec2 m_scale = vec2(mix(0.25, 0.72, barrel), 0.57);
-        vec2 mUV = housing * m_scale / 512.0;
-        vec2 fw_m = fw_uv * m_scale;
-        float broad = sn_grain(mUV * 0.063, fw_m * 0.063);
-        vec3 fine_g = sn_grain_grad(mUV * 0.83, fw_m * 0.83);
-        vec3 stip_g = sn_grain_grad(mUV * 0.414, fw_m * 0.414);
-        float fine = fine_g.x;
-        float stipple = stip_g.x;
-        float touch = sn_grain(mUV * vec2(0.091, 0.17), fw_m * vec2(0.091, 0.17));
-
-        float polished = turned * clamp(0.27 + 0.75 * broad + 0.70 * fine + 0.68 * stipple + 0.34 * touch, 0.0, 1.0);
-        float gasket = max(seal, seat);
-        float roll = exp(-pow(abs(band - 3.36) * 1.71, 2.0)) + 0.65 * exp(-pow(abs(band - 16.0) * 0.93, 2.0));
-        float exposed = roll * smoothstep(0.12, 0.43, broad + 0.45 * stipple + 0.38 * fine);
-        polished = clamp(polished + 0.38 * roll + 0.73 * exposed, 0.0, 1.0);
-
-        vec3 color = mix(vec3(0.016, 0.020, 0.025), vec3(0.009, 0.011, 0.014), barrel);
-        color = mix(color, vec3(0.009, 0.011, 0.014), cap);
-        color = mix(color, vec3(0.015, 0.018, 0.021), bead);
-        color = mix(color, vec3(0.0019, 0.0024, 0.0031), gasket);
-
-        out_diff = color * (1.0 + 0.17 * broad + 0.16 * stipple + 0.14 * fine)
-                 + vec3(0.019, 0.021, 0.022) * polished;
-        out_f0 = mix(vec3(0.026, 0.029, 0.032), vec3(0.021, 0.024, 0.028), barrel);
-        out_f0 += vec3(0.025, 0.027, 0.028) * cap + vec3(0.064, 0.072, 0.078) * polished;
-        out_f0 += vec3(0.048, 0.052, 0.058) * bead;
-        out_f0 = (out_f0 + vec3(0.10, 0.11, 0.12) * exposed) * (1.0 - 0.84 * gasket);
-        out_f90 = vec3(0.26, 0.27, 0.29) * (1.0 - 0.68 * gasket) + vec3(0.22) * polished;
-        out_em = vec3(0.0);
-        out_rough = clamp(0.436 + 0.042 * barrel - 0.061 * cap + 0.20 * gasket - 0.112 * polished
-                          + 0.086 * broad + 0.075 * fine + 0.063 * stipple - 0.082 * touch - 0.046 * exposed,
-                          0.085, 0.94);
-
-        vec2 dh = (0.0000058 * 0.414 * stip_g.yz + 0.000006 * 0.83 * fine_g.yz) * (1890.0 * m_scale) * vec2(inv_du_m, inv_dv_m);
-        out_n = sn_bump_tilt(n, U, B, dh);
+        sn_r9_housing(housing, fw_uv, n, U, B, inv_du_m, inv_dv_m,
+                      out_diff, out_f0, out_f90, out_em, out_rough, out_n);
         return;
     }
 
