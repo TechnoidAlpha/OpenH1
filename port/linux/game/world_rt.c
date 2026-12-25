@@ -2923,6 +2923,79 @@ static int w16_rectangle(struct world_rt_source_mesh const *g, struct w16_face c
 	p->split = 1;
 	return 1;
 }
+/* Exact retail paths only. The tag cache uses backslashes. */
+static int w17_match(char const *s, char const *key, int prefix)
+{
+	int a;
+	if (!s)
+		return 0;
+	while (*key)
+	{
+		a = *s++;
+		if (a == '\\')
+			a = '/';
+		if (a >= 'A' && a <= 'Z')
+			a += 'a' - 'A';
+		if (a != *key++)
+			return 0;
+	}
+	return prefix || !*s;
+}
+static int w17_panel_class(char const *s)
+{
+	if (w17_match(s, "levels/a10/shaders/flourescent", 0) ||
+		w17_match(s, "levels/a10/shaders/flourescent flicker", 0) ||
+		w17_match(s, "levels/d40/shaders/d40_flourescent", 0) ||
+		w17_match(s, "levels/a10/shaders/halogen on", 0))
+		return 2;
+	if (w17_match(s, "levels/b40/shaders/b40_light_blueb", 0) ||
+		w17_match(s, "levels/b40/shaders/b40_pitlights", 0) ||
+		w17_match(s, "levels/b40/shaders/b40_flashlight", 0))
+		return 0;
+	return -1;
+}
+static int w17_strip(char const *s)
+{
+	static char const *const paths[] = {
+		"levels/b40/shaders/b40_light_blue",	   "levels/b40/shaders/b40_light_yellow",
+		"levels/b40/shaders/b40_light_100blue",	   "levels/b40/shaders/b40_light_200blue",
+		"levels/b40/shaders/b40_light_25orange",   "levels/b40/shaders/b40_light_15orange",
+		"levels/b40/shaders/b40_light_25green",	   "levels/b40/shaders/b40_light_25red",
+		"levels/c10/shaders/c10light 25paleblue",  "levels/c10/shaders/c10light 50paleblue",
+		"levels/c10/shaders/c10light 100paleblue", "levels/c10/shaders/c10light 150paleblue",
+		"levels/c10/shaders/c10light 1blue"};
+	unsigned i;
+	for (i = 0; i < sizeof(paths) / sizeof(paths[0]); i++)
+		if (w17_match(s, paths[i], 0))
+			return 1;
+	return 0;
+}
+/* Don't wrap a faceted tube, a sloped end cap or a skewed two-face decal. */
+static int w17_flat(struct world_rt_source_mesh const *g, struct w14_fixture const *p)
+{
+	float a[3], b[3];
+	int i, j;
+	w16_delta(a, p->v[1].position, p->v[0].position);
+	w16_delta(b, p->v[3].position, p->v[0].position);
+	if (fabsf(w14_vdot(a, b)) > .005f * sqrtf(w14_vdot(a, a) * w14_vdot(b, b)))
+		return 0;
+	for (i = 0; i < p->count; i++)
+		for (j = 0; j < 3; j++)
+		{
+			struct world_rt_source_vertex const *v = g->vertices + g->triangles[p->faces[i]][j];
+			if (!(w14_vdot(v->normal, p->n) > .98f))
+				return 0;
+			w16_delta(a, v->position, p->v[0].position);
+			if (fabsf(w14_vdot(a, p->n)) > .0001f)
+				return 0;
+		}
+	return 1;
+}
+static void w17_profile(int c, float *width, float *height)
+{
+	*width = c == 2 ? .008f : c == 1 ? .0095f : .011f;
+	*height = c == 2 ? .0055f : c == 1 ? .0075f : .0095f;
+}
 /* Conservative oriented bounds include the whole skirt and crown. A
  * separating face plane is sufficient to prove the housings disjoint. */
 static int w16_box(struct w14_fixture *p)
@@ -2943,8 +3016,7 @@ static int w16_box(struct w14_fixture *p)
 	if (!w14_cross_unit(p->axis[2], p->axis[0], p->axis[1]) ||
 		!w14_cross_unit(p->axis[1], p->axis[2], p->axis[0]))
 		return 0;
-	w = p->cov ? .0095f : .011f;
-	h = p->cov ? .0075f : .0095f;
+	w17_profile(p->cov, &w, &h);
 	if (w > .16f * min_side)
 		w = .16f * min_side;
 	if (h > .14f * min_side)
@@ -2982,7 +3054,7 @@ static int w16_separated(struct w14_fixture const *a, struct w14_fixture const *
 	return 0;
 }
 static long w16_panels(struct world_rt_source_mesh const *g, int const *type, long const *metal,
-					   struct w14_fixture **out)
+					   struct w14_fixture **out, struct w14_fixture const *prior, long previous, int opaque)
 {
 	struct w16_face *f;
 	struct w14_fixture *list;
@@ -3030,7 +3102,16 @@ static long w16_panels(struct world_rt_source_mesh const *g, int const *type, lo
 				continue;
 			p->cov = type[g->triangle_materials[p->faces[0]]];
 			p->metal = metal[p->cov];
+			if ((opaque || w17_strip(world_rt_source_name(
+							   g->materials[g->triangle_materials[p->faces[0]]].shader))) &&
+				!w17_flat(g, p))
+				continue;
 			if (!w16_box(p))
+				continue;
+			for (j = 0; j < previous; j++)
+				if (!w16_separated(p, prior + j) && !w16_separated(prior + j, p))
+					break;
+			if (j != previous)
 				continue;
 			for (j = 0; j < n; j++)
 				if (!w16_separated(p, list + j) && !w16_separated(list + j, p))
@@ -3096,13 +3177,15 @@ static int w16_seat(struct w14_fixture const *p, struct world_rt_source_mesh *g,
 static int w14_frame(struct w14_fixture const *p, struct world_rt_source_mesh *m,
 					 struct world_rt_source_mesh *g, long base, long tri)
 {
-	static float const out_mul[2][5] = {
+	static float const out_mul[3][5] = {
 		{1.00f, 0.58f, 0.16f, -0.08f, -0.18f},
-		{1.00f, 0.62f, 0.18f, -0.06f, -0.16f}
+		{1.00f, 0.62f, 0.18f, -0.06f, -0.16f},
+		{1.00f, 0.72f, 0.20f, -0.04f, -0.14f}
 	};
-	static float const h_mul[2][5] = {
+	static float const h_mul[3][5] = {
 		{0.00f, 0.76f, 1.00f, 0.70f, 0.00f},
-		{0.00f, 0.68f, 1.00f, 0.66f, 0.00f}
+		{0.00f, 0.68f, 1.00f, 0.66f, 0.00f},
+		{0.00f, 0.88f, 1.00f, 0.84f, 0.00f}
 	};
 	static float const sx[4] = {-1.0f, 1.0f, 1.0f, -1.0f};
 	static float const sy[4] = {-1.0f, -1.0f, 1.0f, 1.0f};
@@ -3127,10 +3210,9 @@ static int w14_frame(struct w14_fixture const *p, struct world_rt_source_mesh *m
 		uy[k] = ey[k] / ly;
 	}
 	min_side = lx < ly ? lx : ly;
-	bezel_w = p->cov ? 0.0095f : 0.0110f;
+	w17_profile(p->cov, &bezel_w, &bezel_h);
 	if (bezel_w > 0.16f * min_side)
 		bezel_w = 0.16f * min_side;
-	bezel_h = p->cov ? 0.0075f : 0.0095f;
 	if (bezel_h > 0.14f * min_side)
 		bezel_h = 0.14f * min_side;
 
@@ -3140,7 +3222,7 @@ static int w14_frame(struct w14_fixture const *p, struct world_rt_source_mesh *m
 		if (j == 0)
 			hn = -0.0010f; /* tuck 3mm into wall so skirt never floats */
 		else if (j == 4)
-			hn = 0.0004f; /* seat flush against lens perimeter */
+			hn = g ? 0.0004f : -0.0002f; /* close the lip against unchanged opaque panels */
 		else
 			hn = h_mul[p->cov][j] * bezel_h;
 		frac_x = om < 0.0f ? (-om / lx) : 0.0f;
@@ -3215,6 +3297,9 @@ static int w14_frame(struct w14_fixture const *p, struct world_rt_source_mesh *m
 			base += 4;
 		}
 
+	if (!g)
+		return 1; /* retain the opaque emitter and its baked lightmap */
+
 	/* Seat the additive RT emitter cleanly inside Ring 4 (+3.6mm proud of wall,
 	 * recessed ~2.5cm deep inside the raised metallic bezel with zero backing occlusion). */
 	if (p->split)
@@ -3241,22 +3326,47 @@ static int w14_frame(struct w14_fixture const *p, struct world_rt_source_mesh *m
 static int w14_recess_glows(struct world_rt_source_mesh *mesh, struct world_rt_source_mesh *g)
 {
 	struct world_rt_source_mesh m = {0}, dup = {0};
-	struct w14_fixture *list = NULL;
-	long metal[2] = {-1, -1}, i, j, n = 0, op = mesh->opaque_count, nt = mesh->triangle_count,
+	struct w14_fixture *list = NULL, *panels = NULL;
+	long opaque_count = 0, glow_count;
+	int b40 = 0, has_panels = 0, steel_rank = 0;
+	struct world_rt_source_mesh solid = *mesh;
+	long metal[3] = {-1, -1, -1}, i, j, n = 0, op = mesh->opaque_count, nt = mesh->triangle_count,
 		 nv = mesh->vertex_count, add;
 	int *type = NULL, c, ok = 0;
 	char const *s;
 	struct world_rt_glow probe;
 	struct world_rt_source_map maps[4];
-	if (!g->triangle_count || g->triangle_count > WORLD_RT_MESH_TRIANGLES || mesh->part_count ||
-		g->part_count)
+	if (!op || g->triangle_count > WORLD_RT_MESH_TRIANGLES || mesh->part_count || g->part_count)
 		return 0;
+	type = malloc(sizeof(*type) *
+				  (mesh->material_count > g->material_count ? mesh->material_count : g->material_count));
+	if (!type)
+		goto done;
+	for (i = 0; i < mesh->material_count; i++)
+	{
+		s = world_rt_source_name(mesh->materials[i].shader);
+		/* Rank the few known bulkhead materials once per chart. */
+		type[i] = w17_match(s, "levels/a10/shaders/steel", 0)
+					  ? 2
+					  : (w17_match(s, "levels/d40/shaders/large lt steel", 0) ||
+						 w17_match(s, "levels/d40/shaders/lt steel", 0) ||
+						 w17_match(s, "levels/a10/shaders/burn steel", 0));
+		if (!(mesh->materials[i].flags & 7) && w17_match(s, "levels/b40/shaders/b40_", 1))
+			b40 = 1;
+		if (!(mesh->materials[i].flags & 7) && w17_panel_class(s) >= 0)
+			has_panels = 1;
+	}
 	for (i = 0; i < op; i++)
 	{
 		j = mesh->triangle_materials[i];
 		if (mesh->materials[j].flags & 7)
 			continue;
 		s = world_rt_source_name(mesh->materials[j].shader);
+		if (type[j] > steel_rank)
+		{
+			steel_rank = type[j];
+			metal[2] = j;
+		}
 		if (!w14_contains(s, "metal") || w14_contains(s, "floor") || w14_contains(s, "glass") ||
 			w14_contains(s, "grate"))
 			continue;
@@ -3264,19 +3374,28 @@ static int w14_recess_glows(struct world_rt_source_mesh *mesh, struct world_rt_s
 		if (metal[c] < 0)
 			metal[c] = j;
 	}
-	type = malloc(sizeof(*type) * g->material_count);
-	if (!type)
-		goto done;
 	for (i = 0; i < g->material_count; i++)
 	{
-		c = w14_light_class(world_rt_source_name(g->materials[i].shader));
+		s = world_rt_source_name(g->materials[i].shader);
+		c = b40 && w17_strip(s) ? 0 : w14_light_class(s);
 		memset(&probe, 0, sizeof(probe));
 		type[i] = c >= 0 && metal[c] >= 0 &&
 						  world_rt_source_glow_still(g->materials[i].shader, NULL, &probe, maps)
 					  ? c
 					  : -1;
 	}
-	n = w16_panels(g, type, metal, &list);
+	glow_count = w16_panels(g, type, metal, &list, NULL, 0, 0);
+	if (has_panels)
+	{
+		solid.triangle_count = op;
+		for (i = 0; i < mesh->material_count; i++)
+		{
+			c = w17_panel_class(world_rt_source_name(mesh->materials[i].shader));
+			type[i] = c >= 0 && metal[c] >= 0 && !(mesh->materials[i].flags & 7) ? c : -1;
+		}
+		opaque_count = w16_panels(&solid, type, metal, &panels, list, glow_count, 1);
+	}
+	n = glow_count + opaque_count;
 	add = 32 * n;
 	if (!n || nt + add > WORLD_RT_MESH_TRIANGLES || nv + 64 * n > WORLD_RT_MESH_TRIANGLES ||
 		!world_rt_render_fits(nt + add, 0))
@@ -3285,39 +3404,50 @@ static int w14_recess_glows(struct world_rt_source_mesh *mesh, struct world_rt_s
 	m.vertex_count = nv + 64 * n;
 	m.triangle_count = nt + add;
 	m.opaque_count = op + add;
-	dup = *g;
-	dup.vertex_count = g->triangle_count * 3;
+
 	if (!world_rt_source_mesh_make(&m))
-	{
-		memset(&dup, 0, sizeof(dup));
 		goto done;
-	}
-	if (!world_rt_source_mesh_make(&dup))
-		goto done;
+
 	memcpy(m.vertices, mesh->vertices, nv * sizeof(*m.vertices));
 	memcpy(m.materials, mesh->materials, m.material_count * sizeof(*m.materials));
-	memcpy(dup.materials, g->materials, g->material_count * sizeof(*g->materials));
-	memcpy(dup.triangle_materials, g->triangle_materials,
-		   g->triangle_count * sizeof(*g->triangle_materials));
-	for (i = 0; i < g->triangle_count; i++)
-		for (j = 0; j < 3; j++)
-		{
-			dup.triangles[i][j] = 3 * i + j;
-			dup.vertices[3 * i + j] = g->vertices[g->triangles[i][j]];
-		}
+	if (glow_count)
+	{
+		dup = *g;
+		dup.vertex_count = g->triangle_count * 3;
+		if (!world_rt_source_mesh_make(&dup))
+			goto done;
+		memcpy(dup.materials, g->materials, g->material_count * sizeof(*g->materials));
+		memcpy(dup.triangle_materials, g->triangle_materials,
+			   g->triangle_count * sizeof(*g->triangle_materials));
+		for (i = 0; i < g->triangle_count; i++)
+			for (j = 0; j < 3; j++)
+			{
+				dup.triangles[i][j] = 3 * i + j;
+				dup.vertices[3 * i + j] = g->vertices[g->triangles[i][j]];
+			}
+	}
 	for (i = 0; i < nt; i++)
 	{
 		j = i < op ? i : i + add;
 		memcpy(m.triangles[j], mesh->triangles[i], sizeof(*m.triangles));
 		m.triangle_materials[j] = mesh->triangle_materials[i];
 	}
-	for (i = 0; i < n; i++)
+	for (i = 0; i < glow_count; i++)
 		if (!w14_frame(&list[i], &m, &dup, nv + 64 * i, op + 32 * i))
 			goto done;
+	for (i = 0; i < opaque_count; i++)
+	{
+		j = i + glow_count;
+		if (!w14_frame(&panels[i], &m, NULL, nv + 64 * j, op + 32 * j))
+			goto done;
+	}
 	world_rt_source_mesh_free(mesh);
-	world_rt_source_mesh_free(g);
 	*mesh = m;
-	*g = dup;
+	if (glow_count)
+	{
+		world_rt_source_mesh_free(g);
+		*g = dup;
+	}
 	ok = 1;
 done:
 	if (!ok)
@@ -3325,6 +3455,7 @@ done:
 		world_rt_source_mesh_free(&m);
 		world_rt_source_mesh_free(&dup);
 	}
+	free(panels);
 	free(list);
 	free(type);
 	return ok;
@@ -3497,14 +3628,12 @@ static int world_rt_structure_render_bsp(short bsp_index, int set_active)
 	if (count == expected && (!global || (strcmp(global, "0") && strcmp(global, "off") && strcmp(global, "false"))) &&
 		(!v2 || strcmp(v2, "0")) && !world_rt.bsps[bsp_index].glows)
 	{
-		if (world_rt_source_structure_glows(bsp_index, &ready) > 0 &&
-			world_rt_source_mesh_make(&ready) && world_rt_source_structure_glows(bsp_index, &ready) > 0)
-		{
-			if (w14_recess_glows(&mesh, &ready))
-				count = expected = mesh.triangle_count;
-		}
-		else
+		/* The UNSC corridors also have BSPs without additive glows. */
+		if (world_rt_source_structure_glows(bsp_index, &ready) <= 0 ||
+			!world_rt_source_mesh_make(&ready) || world_rt_source_structure_glows(bsp_index, &ready) <= 0)
 			world_rt_source_mesh_free(&ready);
+		if (w14_recess_glows(&mesh, &ready))
+			count = expected = mesh.triangle_count;
 	}
 	size = count == expected ? world_rt_blob_build(&mesh, &owned) : 0;
 	id = size ? world_rt_id_take() : 0;

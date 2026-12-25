@@ -5267,6 +5267,69 @@ def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
                 ("fixture-green-point-light-r1", "levels/c10/scenery/green point light/green point light", "HALO_FIXTURE_GREEN_POINT_LIGHT_R1", "Weld rigid charts by position and bone for green-point-light", 2576, 184, 38.0, 0.0011),
             )
         ],
+        # Wave 17: Iconic campaign setpieces, vehicles, machinery & final 4 light fixtures (23 models, 88 placements)
+        *[
+            ("builtin:" + slug, {
+                "manifest": {
+                    "slug": slug,
+                    "asset": asset,
+                    "revision": "R1",
+                    "category": "scenery",
+                    "recipe_kind": recipe_kind,
+                    "routing": "generic",
+                    "campaign_only": True,
+                    "requires_skinned": False,
+                    "fallback_crowd": False,
+                    "env_toggle": env_toggle,
+                    "gates": {"materials": True, "geometry_refinement": True, "lod_tiers": True},
+                },
+                "uv": {"atlas_px": [512, 512]},
+                "materials": {"zones": {}},
+                "geometry": {
+                    "essential": [desc],
+                    "lods": {
+                        "mid": {"enabled": False, "test_only": True, "target_tris": 0, "stock_min_tris": 0},
+                        "crowd": {"enabled": False, "test_only": True, "target_tris": 0, "stock_min_tris": 0},
+                        "far": {"enabled": False, "test_only": True, "target_tris": 0, "stock_min_tris": 0},
+                        "near": {
+                            "enabled": True,
+                            "target_tris": target_tris,
+                            "stock_min_tris": stock_min_tris,
+                            "pn_subdiv_mode": pn_subdiv_mode,
+                            "pn_max_tris": pn_max_tris,
+                            "crease_angle_deg": crease_deg,
+                            "max_error_wu": max_err,
+                        },
+                    },
+                },
+                "dynamic_emitters": [],
+            })
+            for (slug, asset, recipe_kind, env_toggle, desc, target_tris, stock_min_tris, pn_subdiv_mode, pn_max_tris, crease_deg, max_err) in (
+                ("seam-fighterbomber-r1", "vehicles/fighterbomber/fighterbomber", "generic_bevel", "HALO_SEAM_FIGHTERBOMBER_R1", "Weld rigid charts by position and bone for fighterbomber", 24000, 2514, 2, 24000, 42.0, 0.004),
+                ("seam-lifepod-entry-r1", "vehicles/lifepod_entry/lifepod_entry", "generic_pn", "HALO_SEAM_LIFEPOD_ENTRY_R1", "Weld rigid charts by position and bone for lifepod-entry", 9200, 2690, 2, 9200, 42.0, 0.0015),
+                ("seam-lifepod-device-r1", "levels/a10/devices/lifepod device/lifepod device", "generic_bevel", "HALO_SEAM_LIFEPOD_DEVICE_R1", "Weld rigid charts by position and bone for lifepod-device", 20000, 1679, 2, 20000, 42.0, 0.0015),
+                ("seam-lifepod-r1", "vehicles/lifepod/lifepod", "generic_pn", "HALO_SEAM_LIFEPOD_R1", "Weld rigid charts by position and bone for lifepod", 21500, 7486, 2, 21500, 42.0, 0.0015),
+                ("seam-lifepod-crashed-r1", "scenery/vehicles/lifepod_crashed/lifepod_crashed", "generic_pn", "HALO_SEAM_LIFEPOD_CRASHED_R1", "Weld rigid charts by position and bone for lifepod-crashed", 19000, 6954, 2, 19000, 42.0, 0.0015),
+                ("seam-lifepod-atmosphere-entry-r1", "scenery/vehicles/lifepod_atmosphere_entry/lifepod_atmosphere_entry", "generic_pn", "HALO_SEAM_LIFEPOD_ATMOSPHERE_ENTRY_R1", "Weld rigid charts by position and bone for lifepod-atmosphere-entry", 7000, 2234, 2, 7000, 42.0, 0.0015),
+                ("seam-engine-piston-r1", "levels/a10/devices/engine piston/engine piston", "generic_bevel", "HALO_SEAM_ENGINE_PISTON_R1", "Weld rigid charts by position and bone for engine-piston", 1680, 120, 2, 1680, 42.0, 0.0015),
+                ("seam-b40-lift1600-r1", "levels/b40/devices/b40_lift1600/b40_lift1600", "generic_bevel", "HALO_SEAM_B40_LIFT1600_R1", "Weld rigid charts by position and bone for b40-lift1600", 1736, 124, 2, 1736, 42.0, 0.0015),
+                ("seam-b40-lift4800-r1", "levels/b40/devices/b40_lift4800/b40_lift4800", "generic_bevel", "HALO_SEAM_B40_LIFT4800_R1", "Weld rigid charts by position and bone for b40-lift4800", 1736, 124, 2, 1736, 42.0, 0.0015),
+                ("seam-lift-r1", "levels/c10/devices/lift/lift", "generic_bevel", "HALO_SEAM_LIFT_R1", "Weld rigid charts by position and bone for lift", 2968, 212, 2, 2968, 42.0, 0.0015),
+                ("seam-platform-r1", "levels/c20/devices/platform/platform", "generic_bevel", "HALO_SEAM_PLATFORM_R1", "Weld rigid charts by position and bone for platform", 11508, 822, 2, 11508, 42.0, 0.003),
+                ("seam-chair-pilot-r1", "levels/a10/devices/chairs/chair pilot/chair pilot", "generic_bevel", "HALO_SEAM_CHAIR_PILOT_R1", "Weld rigid charts by position and bone for chair-pilot", 9072, 648, 2, 9072, 42.0, 0.0015),
+                ("seam-door-jeff-tube-burnt-r1", "levels/a10/devices/doors/door jeff tube burnt/door jeff tube burnt", "generic_bevel", "HALO_SEAM_DOOR_JEFF_TUBE_BURNT_R1", "Weld rigid charts by position and bone for door-jeff-tube-burnt", 6664, 476, 2, 6664, 42.0, 0.0015),
+                ("seam-elevator-r1", "levels/a10/devices/elevator/elevator", "generic_bevel", "HALO_SEAM_ELEVATOR_R1", "Weld rigid charts by position and bone for elevator", 10192, 728, 2, 10192, 42.0, 0.0015),
+                ("seam-torpedo-bridge-r1", "levels/a30/devices/torpedo_bridge/torpedo_bridge", "generic_bevel", "HALO_SEAM_TORPEDO_BRIDGE_R1", "Weld rigid charts by position and bone for torpedo-bridge", 20000, 1566, 2, 20000, 42.0, 0.004),
+                ("seam-index-platform-r1", "levels/c20/devices/index platform/index platform", "generic_bevel", "HALO_SEAM_INDEX_PLATFORM_R1", "Weld rigid charts by position and bone for index-platform", 20000, 2176, 2, 20000, 42.0, 0.003),
+                ("seam-c40-brokendoor-r1", "levels/c40/devices/c40_brokendoor/c40_brokendoor", "generic_bevel", "HALO_SEAM_C40_BROKENDOOR_R1", "Weld rigid charts by position and bone for c40-brokendoor", 10304, 736, 2, 10304, 42.0, 0.0015),
+                ("seam-h-barricade-small-r1", "scenery/h_barricade_small/h_barricade_small", "generic_bevel", "HALO_SEAM_H_BARRICADE_SMALL_R1", "Weld rigid charts by position and bone for h-barricade-small", 3024, 216, 2, 3024, 42.0, 0.0015),
+                ("seam-door-mainshaft-r1", "levels/c20/devices/door_mainshaft/door_mainshaft", "generic_bevel", "HALO_SEAM_DOOR_MAINSHAFT_R1", "Weld rigid charts by position and bone for door-mainshaft", 3024, 216, 2, 3024, 42.0, 0.0015),
+                ("seam-light-fixture-floor2-r1", "levels/b30/devices/light fixtures/light fixture floor2/light fixture floor2", "generic_bevel", "HALO_SEAM_LIGHT_FIXTURE_FLOOR2_R1", "Weld rigid charts by position and bone for light-fixture-floor2", 2576, 184, 2, 2576, 42.0, 0.0015),
+                ("seam-light-fixture-ceiling2-r1", "levels/b30/devices/light fixtures/light fixture ceiling2/light fixture ceiling2", "generic_bevel", "HALO_SEAM_LIGHT_FIXTURE_CEILING2_R1", "Weld rigid charts by position and bone for light-fixture-ceiling2", 3136, 224, 2, 3136, 42.0, 0.0015),
+                ("seam-light-fixture-floor1-r1", "levels/b30/devices/light fixtures/light fixture floor1/light fixture floor1", "generic_bevel", "HALO_SEAM_LIGHT_FIXTURE_FLOOR1_R1", "Weld rigid charts by position and bone for light-fixture-floor1", 1904, 136, 2, 1904, 42.0, 0.0015),
+                ("fixture-orange-point-light-r1", "levels/c10/scenery/orange point light/orange point light", "generic_bevel", "HALO_FIXTURE_ORANGE_POINT_LIGHT_R1", "Weld rigid charts by position and bone for orange-point-light", 2576, 184, 2, 2576, 38.0, 0.0011),
+            )
+        ],
     ]
 
 

@@ -13910,7 +13910,7 @@ struct w15_work
 	double (*normal)[3];
 	unsigned char *eligible;
 	uint32_t opaque;
-	int fixture;
+	int fixture, longsword;
 };
 static int w15_keys(const void *x, const void *y)
 {
@@ -14088,6 +14088,18 @@ static void w15_pair(struct w15_work *ctx, uint32_t l, uint32_t r, double width,
 	{
 		if (pn)
 			return;
+		/* Keep the Longsword's sharp keel if a bevel would interpolate
+		 * through an opposing authored normal at either end of the fold. */
+		if (ctx->longsword && dp < 0.)
+		{
+			const uint32_t ends[4] = {a, b, c, d};
+			for (int j = 0; j < 4; j++)
+			{
+				const float *vn = s->nrm + 3 * ends[j];
+				if (n[0] * vn[0] + n[1] * vn[1] + n[2] * vn[2] < 0.)
+					return;
+			}
+		}
 		/* Halfway along a quadratic with the original edge as control. */
 		for (int k = 0; k < 3; k++)
 			shift[k] = (dir[0][k] + dir[1][k]) * (width * .25);
@@ -14234,6 +14246,7 @@ static int w15_fixture_id(const struct rt_handoff_asset_record *ha)
 	if (!strcmp(ha->asset_id, "fixture-wall3-r1"))
 		return 5;
 	if (!strcmp(ha->asset_id, "fixture-red-point-light-r1") ||
+		!strcmp(ha->asset_id, "fixture-orange-point-light-r1") ||
 		!strcmp(ha->asset_id, "fixture-cyan-point-light-r1") ||
 		!strcmp(ha->asset_id, "fixture-green-point-light-r1"))
 		return 6;
@@ -14575,6 +14588,7 @@ static int w15_apply(struct rt_refine_upgrade *out, const struct rt_refine_skinn
 {
 	struct w15_work ctx = {.src = &out->mesh, .opaque = out->opaque_count, .fixture = fixture};
 	const struct rt_refine_mesh *s = ctx.src;
+	ctx.longsword = in->model_tag_hash == rt_mesh_refine_tag_hash("vehicles/fighterbomber/fighterbomber");
 	uint32_t nt = s->tcount, nv = s->vcount, op = 0, ne = 3 * nt, no = 0;
 	if (!nt || nt != in->triangle_count || nt > 20000 || nv > 60000 || !lod || !lod->pn_max_tris ||
 		s->has_ao)
