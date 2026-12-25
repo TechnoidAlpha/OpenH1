@@ -91,6 +91,8 @@
 #define PT_MAT_SCENERY_FAMILY_FLOOD_FORMS 34u
 #define PT_MAT_SCENERY_FAMILY_CAPTAIN     35u
 #define PT_MAT_SCENERY_FAMILY_COV_GEAR    36u
+#define PT_MAT_SCENERY_FAMILY_FP_HANDS    37u
+#define PT_MAT_SCENERY_FAMILY_MAGNUM      38u
 
 bool lt2_material_specular_tint(uint material, out vec3 tint)
 {

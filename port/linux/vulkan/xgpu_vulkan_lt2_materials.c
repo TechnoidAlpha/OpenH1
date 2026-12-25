@@ -49,7 +49,7 @@ aside.
 
 /* Compile-time consistency checks between xgpu_vulkan_scenery.h, xgpu_pbr_material_abi.h,
  * and the unified Astra asset study manifest (xgpu_vulkan_asset_manifest.h). */
-_Static_assert(XGPU_ASSET_FAMILY_MAX == XGPU_SCENERY_FAMILY_COV_GEAR,
+_Static_assert(XGPU_ASSET_FAMILY_MAX == XGPU_SCENERY_FAMILY_MAGNUM,
 	"XGPU_ASSET_FAMILY_MAX must track the highest XGPU_SCENERY_FAMILY_* ID");
 _Static_assert(XGPU_ASSET_FAMILY_MAX <= PBR_HDR_ASTRA_FAM_MASK,
 	"All Astra scenery family IDs must fit in PbrMaterial header astra_fam (8 bits)");
@@ -79,7 +79,9 @@ _Static_assert(XGPU_SCENERY_FAMILY_FRAG_GRENADE == XGPU_ASSET_MANIFEST_FAM_FRAG_
 	XGPU_SCENERY_FAMILY_FORERUNNER == XGPU_ASSET_MANIFEST_FAM_FORERUNNER &&
 	XGPU_SCENERY_FAMILY_FLOOD_FORMS == XGPU_ASSET_MANIFEST_FAM_FLOOD_FORMS &&
 	XGPU_SCENERY_FAMILY_CAPTAIN == XGPU_ASSET_MANIFEST_FAM_CAPTAIN &&
-	XGPU_SCENERY_FAMILY_COV_GEAR == XGPU_ASSET_MANIFEST_FAM_COV_GEAR,
+	XGPU_SCENERY_FAMILY_COV_GEAR == XGPU_ASSET_MANIFEST_FAM_COV_GEAR &&
+	XGPU_SCENERY_FAMILY_FP_HANDS == XGPU_ASSET_MANIFEST_FAM_FP_HANDS &&
+	XGPU_SCENERY_FAMILY_MAGNUM == XGPU_ASSET_MANIFEST_FAM_MAGNUM,
 	"Scenery family IDs in xgpu_vulkan_scenery.h must match xgpu_vulkan_asset_manifest.h");
 _Static_assert(XGPU_SCENERY_HUMAN_MARINE_HELMET == XGPU_ASSET_MANIFEST_HUMAN_PROF_MARINE_HELMET &&
 	XGPU_SCENERY_HUMAN_MARINE_ARMS == XGPU_ASSET_MANIFEST_HUMAN_PROF_MARINE_ARMS &&
@@ -90,8 +92,8 @@ _Static_assert(XGPU_SCENERY_HUMAN_MARINE_HELMET == XGPU_ASSET_MANIFEST_HUMAN_PRO
 	XGPU_SCENERY_HUMAN_CREW_BODY == XGPU_ASSET_MANIFEST_HUMAN_PROF_CREW_BODY &&
 	XGPU_SCENERY_HUMAN_PILOT_BODY == XGPU_ASSET_MANIFEST_HUMAN_PROF_PILOT_BODY,
 	"Human UV-chart profile IDs in xgpu_vulkan_scenery.h must match xgpu_vulkan_asset_manifest.h");
-_Static_assert(XGPU_ASSET_STUDY_MANIFEST_COUNT == 28u,
-	"expected 28 integrated Astra studies in xgpu_vulkan_asset_manifest.h");
+_Static_assert(XGPU_ASSET_STUDY_MANIFEST_COUNT == 30u,
+	"expected 30 integrated Astra studies in xgpu_vulkan_asset_manifest.h");
 _Static_assert(
 	(XGPU_ASSET_BAKE_MANIFEST_COUNT + XGPU_ASSET_HUMAN_PROFILE_MANIFEST_COUNT +
 		XGPU_ASSET_CHIEF_BAKE_COUNT + XGPU_ASSET_ELITE_BAKE_COUNT +
@@ -100,7 +102,8 @@ _Static_assert(
 		XGPU_ASSET_COV_WEAPONS_BAKE_COUNT + XGPU_ASSET_FP_AR_BAKE_COUNT +
 		XGPU_ASSET_FORERUNNER_BAKE_COUNT + XGPU_ASSET_FLOOD_FORMS_BAKE_COUNT +
 		XGPU_ASSET_CAPTAIN_BAKE_COUNT + XGPU_ASSET_BUMBLEBEE_BAKE_COUNT +
-		XGPU_ASSET_COV_GEAR_BAKE_COUNT) *
+		XGPU_ASSET_COV_GEAR_BAKE_COUNT + XGPU_ASSET_FP_HANDS_BAKE_COUNT +
+		XGPU_ASSET_MAGNUM_BAKE_COUNT) *
 		XGPU_ASSET_TRACK4_SLOTS_PER_BAKE <= XGPU_ASSET_TRACK4_BINDLESS_BUDGET,
 	"Unified asset manifest Track 4 slots must fit within the 384-slot host bindless budget");
 
@@ -1421,7 +1424,9 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 			 sc_fam == XGPU_SCENERY_FAMILY_FLOOD_FORMS ||
 			 sc_fam == XGPU_SCENERY_FAMILY_CAPTAIN ||
 			 sc_fam == XGPU_SCENERY_FAMILY_BUMBLEBEE ||
-			 sc_fam == XGPU_SCENERY_FAMILY_COV_GEAR) &&
+			 sc_fam == XGPU_SCENERY_FAMILY_COV_GEAR ||
+			 sc_fam == XGPU_SCENERY_FAMILY_FP_HANDS ||
+			 sc_fam == XGPU_SCENERY_FAMILY_MAGNUM) &&
 			(uint32_t)materials.pbr_synth_family[mid] != sc_fam)
 		{
 			sc_fam = 0u;

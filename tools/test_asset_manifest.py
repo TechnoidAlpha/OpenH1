@@ -47,6 +47,8 @@ EXPECTED_STUDIES = {
     "Captain Keyes R1",
     "Bumblebee Lifepod R1",
     "Covenant Gear R1",
+    "Master Chief FP Hands R1",
+    "M6D Magnum R1",
 }
 
 EXPECTED_HUMAN_PROFILE_IDS = {0, 2, 3, 4, 5, 6, 7, 8}
@@ -153,6 +155,8 @@ int main(void)
     printf("    \\"family_captain\\": %u,\\n", XGPU_SCENERY_FAMILY_CAPTAIN);
     printf("    \\"family_bumblebee\\": %u,\\n", XGPU_SCENERY_FAMILY_BUMBLEBEE);
     printf("    \\"family_cov_gear\\": %u,\\n", XGPU_SCENERY_FAMILY_COV_GEAR);
+    printf("    \\"family_fp_hands\\": %u,\\n", XGPU_SCENERY_FAMILY_FP_HANDS);
+    printf("    \\"family_magnum\\": %u,\\n", XGPU_SCENERY_FAMILY_MAGNUM);
     printf("    \\"chief_bake_count\\": %u,\\n", XGPU_ASSET_CHIEF_BAKE_COUNT);
     printf("    \\"elite_bake_count\\": %u,\\n", XGPU_ASSET_ELITE_BAKE_COUNT);
     printf("    \\"grunt_bake_count\\": %u,\\n", XGPU_ASSET_GRUNT_BAKE_COUNT);
@@ -166,6 +170,8 @@ int main(void)
     printf("    \\"captain_bake_count\\": %u,\\n", XGPU_ASSET_CAPTAIN_BAKE_COUNT);
     printf("    \\"bumblebee_bake_count\\": %u,\\n", XGPU_ASSET_BUMBLEBEE_BAKE_COUNT);
     printf("    \\"cov_gear_bake_count\\": %u,\\n", XGPU_ASSET_COV_GEAR_BAKE_COUNT);
+    printf("    \\"fp_hands_bake_count\\": %u,\\n", XGPU_ASSET_FP_HANDS_BAKE_COUNT);
+    printf("    \\"magnum_bake_count\\": %u,\\n", XGPU_ASSET_MAGNUM_BAKE_COUNT);
     printf("    \\"chief_bake_size\\": %u,\\n", XGPU_SURFACE_SYNTH_CHIEF_BAKE_SIZE);
     printf("    \\"human_profile_max_id\\": %u,\\n", XGPU_ASSET_HUMAN_PROFILE_MAX_ID);
     printf("    \\"human_bake_size\\": %u,\\n", XGPU_SURFACE_SYNTH_HUMAN_BAKE_SIZE);
@@ -331,7 +337,7 @@ def test_study_manifest_invariants(manifest_data):
     c = manifest_data["constants"]
     studies = manifest_data["studies"]
 
-    assert len(studies) == 28
+    assert len(studies) == 30
     assert {s["study_name"] for s in studies} == EXPECTED_STUDIES
 
     seen_slugs = set()
@@ -486,6 +492,20 @@ def test_study_manifest_invariants(manifest_data):
     assert cov_gear["bake_mode"] == 1
     assert cov_gear["bake_slots_reserved"] == c["cov_gear_bake_count"] * c["slots_per_bake"] == 2
 
+    fp_hands = by_name["Master Chief FP Hands R1"]
+    assert fp_hands["asset_slug"] == "fp-hands-r1"
+    assert fp_hands["scenery_family"] == c["family_fp_hands"] == 37
+    assert fp_hands["shade_bucket"] == 5
+    assert fp_hands["bake_mode"] == 1
+    assert fp_hands["bake_slots_reserved"] == c["fp_hands_bake_count"] * c["slots_per_bake"] == 2
+
+    magnum = by_name["M6D Magnum R1"]
+    assert magnum["asset_slug"] == "magnum-r1"
+    assert magnum["scenery_family"] == c["family_magnum"] == 38
+    assert magnum["shade_bucket"] == 5
+    assert magnum["bake_mode"] == 1
+    assert magnum["bake_slots_reserved"] == c["magnum_bake_count"] * c["slots_per_bake"] == 2
+
 
 def test_track4_bindless_slot_budget(manifest_data):
     c = manifest_data["constants"]
@@ -515,6 +535,8 @@ def test_track4_bindless_slot_budget(manifest_data):
     captain_slots = c["captain_bake_count"] * c["slots_per_bake"]
     bumblebee_slots = c["bumblebee_bake_count"] * c["slots_per_bake"]
     cov_gear_slots = c["cov_gear_bake_count"] * c["slots_per_bake"]
+    fp_hands_slots = c["fp_hands_bake_count"] * c["slots_per_bake"]
+    magnum_slots = c["magnum_bake_count"] * c["slots_per_bake"]
     total_slots = (
         fp_slots
         + human_slots
@@ -531,8 +553,10 @@ def test_track4_bindless_slot_budget(manifest_data):
         + captain_slots
         + bumblebee_slots
         + cov_gear_slots
+        + fp_hands_slots
+        + magnum_slots
     )
-    assert total_slots == 124
+    assert total_slots == 128
     assert total_slots <= c["bindless_budget"], (
         f"Track 4 bindless slot overflow: {total_slots} > {c['bindless_budget']}"
     )

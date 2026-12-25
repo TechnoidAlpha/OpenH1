@@ -365,6 +365,10 @@ vec4 model_fog()
 #include "pt_thin_film.glsl"
 #include "cov_weapons.glsl"
 #include "fp_ar.glsl"
+#define WAVE7_UNIT
+#include "fp_hands.glsl"
+#include "magnum.glsl"
+#undef WAVE7_UNIT
 void material_pt_apply_synth_pbr(vec4 orm, inout Material m)
 {
     float ao = clamp(orm.r, 0.08, 1.0);
@@ -499,7 +503,7 @@ void main()
     bool has_synth_pbr = (flags & MATERIAL_FLAG_SYNTH_PBR) != 0u;
     uint w4code=(flags>>13u)&31u;
     bool w4=MATERIAL_PT && has_synth_pbr && has_normal && has_orm && !environment_on_model &&
-        index!=0u && w4code>0u && w4code<=16u;
+        index!=0u && w4code>0u && w4code<=23u;
     vec3 w4tc=vec3(0.);
     vec2 w4at=vec2(0.);
     vec3 wd=vec3(0.),wf=vec3(0.),wg=vec3(0.),we=vec3(0.);
@@ -513,6 +517,28 @@ void main()
         uint prof=w4code-13u;
         w4tc=ma_coord(prof,uv,dFdx(uv),dFdy(uv),false);
         w4at=ma_coord(prof,uv,vec2(0),vec2(0),true).xy;
+    }
+    if(w4code>=17u && w4code<=19u){
+        uint prof=w4code-17u;
+        uvec3 grid=fh7_layout(prof);
+        float side=float(grid.y);
+        vec2 dx=dFdx(uv),dy=dFdy(uv);
+        float lod=clamp(log2(max(1.,side*max(length(dx),length(dy)))),0.,log2(side));
+        float edge=.5*exp2(ceil(lod))/side;
+        vec2 offset=vec2(grid.x&1u,grid.x>>1u),dim=vec2(2.,float(grid.z));
+        w4tc=vec3((clamp(fract(uv),edge,1.-edge)+offset)/dim,lod);
+        w4at=(fract(uv)+offset)/dim;
+    }
+    if(w4code>=20u && w4code<=23u){
+        uint prof=w4code-20u;
+        uvec3 grid=mg7_layout(prof);
+        float side=float(grid.y);
+        vec2 dx=dFdx(uv),dy=dFdy(uv);
+        float lod=clamp(log2(max(1.,side*max(length(dx),length(dy)))),0.,log2(side));
+        float edge=.5*exp2(ceil(lod))/side;
+        vec2 offset=vec2(grid.x&1u,grid.x>>1u),dim=vec2(2.,float(grid.z));
+        w4tc=vec3((clamp(fract(uv),edge,1.-edge)+offset)/dim,lod);
+        w4at=(fract(uv)+offset)/dim;
     }
     float pom_depth = draw.material_view.x;
     float relief_bump = draw.material_view.y;
@@ -756,6 +782,12 @@ void main()
             if(w4code>=13u && w4code<=16u)
                 ma_finish(w4code-13u,b0.rgb,orm_tex,tag,draw.ps_c0[1].rgb,draw.material_view.z,
                     wd,wf,wg,we,wr);
+            if(w4code>=17u && w4code<=19u)
+                fh7_finish(w4code-17u,b0.rgb,orm_tex,tag,draw.ps_c0[2].rgb,draw.ps_c0[1].rgb,
+                    draw.material_view.z,wd,wf,wg,we,wr);
+            if(w4code>=20u && w4code<=23u)
+                mg7_finish(w4code-20u,b0.rgb,orm_tex,tag,draw.ps_c0[2].rgb,draw.ps_c0[1].rgb,
+                    draw.material_view.z,wd,wf,wg,we,wr);
         } else if (has_orm)
             orm_tex = texture(orm_map, uv);
         if ((flags & MATERIAL_FLAG_INPUTS) != 0u)

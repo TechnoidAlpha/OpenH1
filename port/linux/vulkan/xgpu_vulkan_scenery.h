@@ -60,6 +60,8 @@ finishes (lt/fp_weapon_finish.glsl).
 #define XGPU_SCENERY_FAMILY_FLOOD_FORMS  34u
 #define XGPU_SCENERY_FAMILY_CAPTAIN      35u
 #define XGPU_SCENERY_FAMILY_COV_GEAR     36u
+#define XGPU_SCENERY_FAMILY_FP_HANDS     37u
+#define XGPU_SCENERY_FAMILY_MAGNUM       38u
 
 /* Covenant Elite R1 Track 4 UV-zone profiles (family XGPU_SCENERY_FAMILY_ELITE = 27u;
  * profile 6 is reserved and never assigned). */
@@ -148,6 +150,19 @@ finishes (lt/fp_weapon_finish.glsl).
 #define XGPU_SCENERY_COV_GEAR_PG_BUTTON  1u
 #define XGPU_SCENERY_COV_GEAR_PG_LIGHT   2u
 #define XGPU_SCENERY_COV_GEAR_ES_HANDLE  3u
+
+/* Master Chief First-Person Hands R1 (family XGPU_SCENERY_FAMILY_FP_HANDS = 37u;
+ * armor=0 campaign, rubber=1 everywhere, armor_mp=2 MP tint on cell 0). */
+#define XGPU_SCENERY_FP_HANDS_ARMOR      0u
+#define XGPU_SCENERY_FP_HANDS_RUBBER     1u
+#define XGPU_SCENERY_FP_HANDS_ARMOR_MP   2u
+
+/* M6D Magnum Pistol R1 (family XGPU_SCENERY_FAMILY_MAGNUM = 38u;
+ * pair0 retail FP + world LOD profiles 0..3; pair1 R42 profiles 4..5 reserved). */
+#define XGPU_SCENERY_MAGNUM_SILVER       0u
+#define XGPU_SCENERY_MAGNUM_BLACK        1u
+#define XGPU_SCENERY_MAGNUM_BULLET       2u
+#define XGPU_SCENERY_MAGNUM_LOD          3u
 
 /* Halo Architecture (PBR_DOMAIN_SENV) 8-bit astra_prof encoding:
  *   bits 5..7: faction   (0..3 = XGPU_ARCH_FACTION_*)

@@ -638,6 +638,27 @@ uint32_t xgpu_vulkan_scenery_classify_shader_ex(const char *name, uint32_t map_b
 			return XGPU_SCENERY_FAMILY_NONE;
 		return XGPU_SCENERY_FAMILY_FP_SHOTGUN;
 	}
+	if (strncmp(folded, "weapons/pistol/", 15) == 0 && scenery_env_enabled("HALO_MAGNUM_R1"))
+	{
+		uint32_t prof;
+
+		if (strcmp(folded, "weapons/pistol/fp/shaders/silver") == 0)
+			prof = XGPU_SCENERY_MAGNUM_SILVER;
+		else if (strcmp(folded, "weapons/pistol/fp/shaders/black") == 0)
+			prof = XGPU_SCENERY_MAGNUM_BLACK;
+		else if (strcmp(folded, "weapons/pistol/fp/shaders/bullet") == 0)
+			prof = XGPU_SCENERY_MAGNUM_BULLET;
+		else if (strcmp(folded, "weapons/pistol/shaders/p lod") == 0)
+			prof = XGPU_SCENERY_MAGNUM_LOD;
+		else
+			prof = UINT32_MAX;
+		if (prof != UINT32_MAX)
+		{
+			if (out_profile)
+				*out_profile = prof;
+			return XGPU_SCENERY_FAMILY_MAGNUM;
+		}
+	}
 	if (strcmp(folded, "weapons/pistol/fp/shaders/silver") == 0)
 	{
 		if (!scenery_env_enabled("HALO_FP_FINISH"))
@@ -653,6 +674,28 @@ uint32_t xgpu_vulkan_scenery_classify_shader_ex(const char *name, uint32_t map_b
 		if (out_profile)
 			*out_profile = XGPU_SCENERY_PISTOL_BLACK;
 		return XGPU_SCENERY_FAMILY_FP_PISTOL;
+	}
+	if (strncmp(folded, "characters/cyborg/fp/shaders/", 29) == 0)
+	{
+		const char *leaf = folded + 29;
+		const int is_mp = (is_campaign == 2);
+
+		if (scenery_env_enabled("HALO_FP_HANDS_R1"))
+		{
+			if (strcmp(leaf, "armor hands") == 0)
+			{
+				if (out_profile)
+					*out_profile = (is_mp && scenery_env_enabled("HALO_ACTOR_CHIEF_MP_R15")) ?
+						XGPU_SCENERY_FP_HANDS_ARMOR_MP : XGPU_SCENERY_FP_HANDS_ARMOR;
+				return XGPU_SCENERY_FAMILY_FP_HANDS;
+			}
+			if (strcmp(leaf, "rubber hands") == 0)
+			{
+				if (out_profile)
+					*out_profile = XGPU_SCENERY_FP_HANDS_RUBBER;
+				return XGPU_SCENERY_FAMILY_FP_HANDS;
+			}
+		}
 	}
 	if (strcmp(folded, "characters/cyborg/fp/shaders/rubber hands") == 0)
 	{
