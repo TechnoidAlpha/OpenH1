@@ -1105,22 +1105,45 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             illum = clamp(pbr_reg(plasma_color * blue + r1), 0.0, 1.0);
         }
 
-        // Unified radiosity lamp pattern modulation (100% identical primary & secondary)
+        // Unified radiosity lamp & display emission (100% identical primary & secondary):
+        // Preserve full linear texture & self-illumination chromaticity and true CRT black levels
+        // (zero 10% black-floor washout and zero chroma clamping on consoles/NAV screens), while
+        // keeping high-power architectural ceiling lamps matching their calibrated radiosity radiance.
+        vec3 tex_lin_em = pow(texture_result, vec3(2.2));
         vec3 emission = pow(illum * texture_result, vec3(2.2));
         if (has_rad)
         {
             vec3 rad = max(cold.emit_rad, vec3(0.0));
-            if (any(greaterThan(rad, vec3(0.0))))
+            float rad_lum = dot(rad, vec3(0.2126, 0.7152, 0.0722));
+            if (rad_lum > 0.0)
             {
                 float tex_g = clamp(dot(texture_result, vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
-                float si_peak = max(illum.r, max(illum.g, illum.b));
-                float pat = has_si_color
-                    ? pow(clamp(si_peak * mix(0.25, 1.18, tex_g), 0.0, 1.25), 1.45)
-                    : mix(0.10, 1.18, pow(tex_g, 1.35));
-                vec3 tex_tint = tex_g > 1.0e-3
-                    ? mix(vec3(1.0), clamp(texture_result / tex_g, 0.55, 1.35), 0.35)
-                    : vec3(1.0);
-                emission = rad * pat * tex_tint;
+                float tex_mx = max(texture_result.r, max(texture_result.g, texture_result.b));
+                float tex_mn = min(texture_result.r, min(texture_result.g, texture_result.b));
+                float tex_sat = tex_mx > 1.0e-3 ? (tex_mx - tex_mn) / tex_mx : 0.0;
+                if (has_si_color)
+                {
+                    float si_peak = max(illum.r, max(illum.g, illum.b));
+                    float si_mn = min(illum.r, min(illum.g, illum.b));
+                    float si_sat = si_peak > 1.0e-3 ? (si_peak - si_mn) / si_peak : 0.0;
+                    float si_mask = pow(clamp(si_peak * mix(0.25, 1.18, tex_g), 0.0, 1.25), 1.45);
+                    float chroma_keep = clamp(max(tex_sat, si_sat) * 1.4, 0.0, 1.0);
+                    vec3 si_col = emission / max(dot(emission, vec3(0.2126, 0.7152, 0.0722)), 1.0e-4);
+                    vec3 rad_dir = rad / rad_lum;
+                    vec3 out_dir = mix(rad_dir, clamp(si_col, vec3(0.0), vec3(4.0)), chroma_keep);
+                    emission = out_dir * (rad_lum * si_mask);
+                }
+                else
+                {
+                    // Never lift dark CRT/display backgrounds to 10% solid glow; keep pure black
+                    // pixels dark while preserving full texture chromaticity on colored displays.
+                    float pat = smoothstep(0.015, 0.075, tex_mx) * (1.18 * pow(max(tex_g, tex_mx * 0.5), 1.35));
+                    float chroma_keep = clamp(tex_sat * 1.4, 0.0, 1.0);
+                    vec3 tex_dir = tex_lin_em / max(dot(tex_lin_em, vec3(0.2126, 0.7152, 0.0722)), 1.0e-4);
+                    vec3 rad_dir = rad / rad_lum;
+                    vec3 out_dir = mix(rad_dir, clamp(tex_dir, vec3(0.0), vec3(4.0)), chroma_keep);
+                    emission = out_dir * (rad_lum * pat);
+                }
             }
         }
 

@@ -420,10 +420,10 @@ void blood_species_pbr(uint species, float age_sec,
     }
     else if (species == 2u)
     {
-        // GRUNT (Unggoy): deep sci-fi turquoise-cyan with restrained bioluminescent glow
-        edge_alb = vec3(0.018, 0.185, 0.265);
-        core_alb = vec3(0.007, 0.068, 0.118);
-        emit_col = vec3(0.020, 0.195, 0.295) * mix(1.0, 0.38, dry);
+        // GRUNT (Unggoy): deep sci-fi turquoise-cyan with subtle wet bioluminescence
+        edge_alb = vec3(0.018, 0.165, 0.240);
+        core_alb = vec3(0.007, 0.062, 0.108);
+        emit_col = vec3(0.004, 0.032, 0.048) * mix(1.0, 0.35, dry);
         f0_col = vec3(0.034, 0.042, 0.046);
     }
     else if (species == 3u)
@@ -431,7 +431,7 @@ void blood_species_pbr(uint species, float age_sec,
         // HUNTER (Mgalekgolo): rich dark amber-gold viscous ichor
         edge_alb = vec3(0.245, 0.125, 0.018);
         core_alb = vec3(0.088, 0.038, 0.005);
-        emit_col = vec3(0.085, 0.036, 0.004) * mix(1.0, 0.35, dry);
+        emit_col = vec3(0.025, 0.011, 0.0015) * mix(1.0, 0.35, dry);
         f0_col = vec3(0.042, 0.038, 0.032);
     }
     else if (species == 4u)
@@ -439,7 +439,7 @@ void blood_species_pbr(uint species, float age_sec,
         // HUNTER_GLOW / glowingdrip: warm molten bioluminescent orange
         edge_alb = vec3(0.265, 0.085, 0.010);
         core_alb = vec3(0.115, 0.030, 0.003);
-        emit_col = vec3(0.380, 0.120, 0.012) * mix(1.0, 0.35, dry);
+        emit_col = vec3(0.140, 0.044, 0.005) * mix(1.0, 0.35, dry);
         f0_col = vec3(0.044, 0.038, 0.032);
     }
     else if (species == 5u)
@@ -799,7 +799,7 @@ void main()
 
         float w = cov * (0.4 + 0.6 * thick);
         accum_alb += fluid_alb * w;
-        accum_em += emit_col * (cov * (0.35 + 0.65 * thick) * (is_boot ? 0.25 : 1.0));
+        accum_em += emit_col * (w * (is_boot ? 0.25 : 1.0));
         accum_f0 += f0_col * w;
         accum_rough += rough_d * w;
         accum_n_delta += n_delta;
@@ -883,7 +883,10 @@ void main()
     bool write_reblur_guide = (own.flags.x & BLOOD_OWN_FLAG_WRITE_REBLUR_GUIDE) != 0u;
     bool write_rr_guides = (own.flags.x & BLOOD_OWN_FLAG_WRITE_RR_GUIDES) != 0u;
     bool rr_clean_g = (own.flags.x & BLOOD_OWN_FLAG_RR_CLEAN_GUIDES) != 0u;
-    bool wrote_em = have_em && any(greaterThan(accum_em, vec3(1.0e-4)));
+    // Normalize bioluminescent blood emission by coverage weight (never unbounded additive stacking
+    // across overlapping combat splatters, which turned dark corridors into neon lamps).
+    vec3 blood_em = (weight_sum > 1.0e-5) ? ((accum_em / weight_sum) * cov * mix(0.45, 1.0, pool)) : vec3(0.0);
+    bool wrote_em = have_em && any(greaterThan(blood_em, vec3(1.0e-4)));
     imageStore(lt2_float_out[LT2_IMAGE_FULL_DIFFUSE_ALBEDO], pixel, vec4(out_alb, wrote_em ? 1.0 : alb.a));
 
     vec3 em_final = vec3(0.0);
@@ -891,7 +894,7 @@ void main()
     if (wrote_em)
     {
         vec4 cur_em = (alb.a > 0.875) ? lt2_fetch(LT2_IMAGE_FULL_EMISSION, pixel) : vec4(0.0);
-        em_final = max(cur_em.rgb, vec3(0.0)) + min(accum_em, vec3(1.2));
+        em_final = max(cur_em.rgb, vec3(0.0)) + min(blood_em, vec3(0.25));
         imageStore(lt2_float_out[LT2_IMAGE_FULL_EMISSION], pixel, vec4(em_final, max(cur_em.a, cov)));
     }
 

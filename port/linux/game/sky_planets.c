@@ -937,6 +937,106 @@ static float sky_model_uv_aspect(
 	return sky_clampf((float)(sum_u / sum_v), 0.25f, 4.0f);
 }
 
+/* Geometric below-horizon check on a sky model shader's 3D vertices:
+   Skyboxes that model ground/terrain below the player (e.g. d20's swamp floor visible
+   through the Truth & Reconciliation hull breach) sit strictly in the lower hemisphere
+   and must be preserved as SKY_PART_ROLE_SCENERY instead of discarded as SKY_PART_ROLE_DOME. */
+static int sky_model_shader_below_horizon(
+	struct model const *model,
+	long shader_index)
+{
+	long geom_count;
+	long geom_i;
+	float min_z = 1.0e30f;
+	float max_z = -1.0e30f;
+	float max_xy = 0.0f;
+	long vert_total = 0;
+
+	if (!model || !model->geometries.address || model->geometries.count <= 0)
+		return 0;
+
+	geom_count = model->geometries.count;
+	if (geom_count > MAXIMUM_GEOMETRIES_PER_MODEL)
+		geom_count = MAXIMUM_GEOMETRIES_PER_MODEL;
+
+	for (geom_i = 0; geom_i < geom_count; geom_i++)
+	{
+		struct sky_planet_model_geometry const *geom = TAG_BLOCK_GET_ELEMENT(
+			&model->geometries, geom_i, struct sky_planet_model_geometry);
+		long part_count;
+		long part_i;
+
+		if (!geom || !geom->parts.address || geom->parts.count <= 0)
+			continue;
+		part_count = geom->parts.count;
+		if (part_count > MAXIMUM_PARTS_PER_MODEL_GEOMETRY)
+			part_count = MAXIMUM_PARTS_PER_MODEL_GEOMETRY;
+
+		for (part_i = 0; part_i < part_count; part_i++)
+		{
+			struct sky_planet_model_geometry_part const *part = TAG_BLOCK_GET_ELEMENT(
+				&geom->parts, part_i, struct sky_planet_model_geometry_part);
+			struct vertex_buffer const *vb;
+			BYTE *vertices = NULL;
+			long v_i;
+			int is_compressed;
+
+			if (!part || (long)part->shader_index != shader_index)
+				continue;
+			vb = &part->vertex_buffer;
+			if (!vb->hardware_format || vb->count <= 0)
+				continue;
+			if (vb->type == _rasterizer_vertex_type_model_compressed)
+				is_compressed = 1;
+			else if (vb->type == _rasterizer_vertex_type_model_uncompressed)
+				is_compressed = 0;
+			else
+				continue;
+
+			IDirect3DVertexBuffer8_Lock((IDirect3DVertexBuffer8 *)vb->hardware_format, 0, 0, &vertices, D3DLOCK_READONLY);
+			if (!vertices)
+				continue;
+
+			for (v_i = 0; v_i < vb->count; v_i++)
+			{
+				float px, py, pz, rxy;
+
+				if (is_compressed)
+				{
+					struct model_vertex_compressed const *v =
+						((struct model_vertex_compressed const *)vertices) + v_i;
+					px = v->position.x;
+					py = v->position.y;
+					pz = v->position.z;
+				}
+				else
+				{
+					struct model_vertex_uncompressed const *v =
+						((struct model_vertex_uncompressed const *)vertices) + v_i;
+					px = v->position.x;
+					py = v->position.y;
+					pz = v->position.z;
+				}
+				rxy = sqrtf(px * px + py * py);
+				if (rxy > max_xy)
+					max_xy = rxy;
+				if (pz < min_z)
+					min_z = pz;
+				if (pz > max_z)
+					max_z = pz;
+				vert_total++;
+			}
+
+			IDirect3DVertexBuffer8_Unlock((IDirect3DVertexBuffer8 *)vb->hardware_format);
+		}
+	}
+
+	if (vert_total <= 0)
+		return 0;
+	/* Strictly below-horizon ground plane/terrain mesh (does not arch up into an overhead dome). */
+	return (max_z <= 0.05f * max_xy && min_z < -0.02f * max_xy) ? 1 : 0;
+}
+
 /* One-time CPU bitmap analysis (< 0.2 ms per planet bitmap):
    Fits DISC vs SPHERE, (disc_cx, disc_cy, disc_ru, disc_rv), sun phase (lx, ly, lz),
    and gas-giant cloud band tilt (or moon deterministic seed). */
@@ -1929,6 +2029,17 @@ void sky_planets_tags_loaded(void)
 				body_kind = SKY_PLANET_KIND_HALO_RING;
 			}
 			part_role = sky_classify_part_role(body_kind, shader_path, bitmap_path, r_hints, sky_is_pure_space);
+			/* Geometric invariant: below-horizon ground/terrain meshes (e.g. d20's swamp floor
+			 * beneath the hull breach) cannot be atmospheric sky domes, except explicit horizon
+			 * water/fog skirts which physical horizon haze replaces. */
+			if (part_role == SKY_PART_ROLE_DOME &&
+				strstr(shader_path, "water simple") == NULL &&
+				strstr(bitmap_path, "crap water") == NULL &&
+				strstr(shader_path, "fog band") == NULL &&
+				sky_model_shader_below_horizon(model, shader_i))
+			{
+				part_role = SKY_PART_ROLE_SCENERY;
+			}
 
 			if (atmo_sum)
 			{

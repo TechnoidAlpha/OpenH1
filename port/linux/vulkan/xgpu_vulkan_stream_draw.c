@@ -5333,11 +5333,11 @@ int vkstream_decal_draw(const struct draw_input *input)
 	 * without populating LT2_IMAGE_FINAL's right-half specular buffer (spec_half_unwritten),
 	 * running the deferred DECALS COMPOSE pass re-runs compose_pt.frag with no_spec_half=1,
 	 * which zeroes reflected_light and out_rr_specular across every pixel of the decal quad
-	 * (turning bullet holes and scorch marks on metallic walls into solid black squares).
-	 * Fall through to draw_walk() so non-UNDER decals blend directly onto the linear HDR
-	 * target (preserving full specular + DLSS-RR guides, terrain draping, and saving a 4K pass). */
+	 * (turning bullet holes, scorch marks, and UNDER decals like a10's "BRIDGE" floor arrow
+	 * on metallic decks into solid black silhouettes). Fall through to draw_walk() so all
+	 * post-compose decals blend directly onto the linear HDR target cleanly. */
 	if (vkstream_material->composed && !vkstream_material->pt_deferred &&
-		xgpu_vulkan_lt2_pt_spec_half_unwritten() && mode != XGPU_SPIRV_DECAL_UNDER)
+		xgpu_vulkan_lt2_pt_spec_half_unwritten())
 		return 0;
 	color = vkstream_target_get(vkstream_s->color);
 	depth = vkstream_target_get(vkstream_s->depth);

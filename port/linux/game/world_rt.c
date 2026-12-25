@@ -6557,6 +6557,14 @@ void world_rt_frame(unsigned long frame)
 				}
 			}
 #endif
+#if defined(HALO_GUEST) && !defined(HARNESS_H)
+			/* When use_parallel skipped world_proxies_source_nodes() above, the local
+			 * player body (WORLD_RT_PLAYER && !object->held) still takes the synchronous
+			 * CPU skinning path below and must populate world_rt.frames[] for this tick
+			 * instead of skinning from stale frames left over by a previous pose/vehicle. */
+			if (use_parallel && kind == WORLD_RT_PLAYER && !object->held)
+				deferred_nodes = 1;
+#endif
 			if (deferred_nodes)
 			{
 				node_count = world_proxies_source_nodes(object->id, world_rt.frames, WORLD_RT_NODES);

@@ -682,25 +682,16 @@ bool beam_ray_cone_intersect(vec3 eye, vec3 unit, vec3 apex, vec3 axis, float ou
                 t0 = max(t0, r0);
                 t1 = min(t1, r1);
             }
+            else if (dv > 0.0)
+            {
+                // A > 0 (|dv| > oc): the apex plane s(t)=0 lies in [r0, r1], so with dv > 0
+                // the forward nappe is unconditionally [r1, +inf).
+                t0 = max(t0, r1);
+            }
             else
             {
-                // Outside [r0, r1] is inside the double cone; pick the sub-interval in the forward half-space.
-                float mid = 0.5 * (t0 + t1);
-                bool left_ok = r0 > t0 && (dot(co + unit * min(r0, t1), axis) >= t_near);
-                bool right_ok = r1 < t1 && (dot(co + unit * max(r1, t0), axis) >= t_near);
-                if (left_ok && !right_ok)
-                    t1 = min(t1, r0);
-                else if (right_ok && !left_ok)
-                    t0 = max(t0, r1);
-                else if (left_ok && right_ok)
-                {
-                    if (mid < 0.5 * (r0 + r1))
-                        t1 = min(t1, r0);
-                    else
-                        t0 = max(t0, r1);
-                }
-                else
-                    return false;
+                // With dv < 0, the forward nappe is unconditionally (-inf, r0].
+                t1 = min(t1, r0);
             }
         }
     }
