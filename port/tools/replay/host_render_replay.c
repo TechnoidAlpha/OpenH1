@@ -1958,6 +1958,8 @@ static void skips_to(uint32_t start)
 	}
 }
 
+static uint32_t held_scene_frame = UINT32_MAX;
+
 /* the recording played again from its start: what was written played,
 then skips to a position of the ring's where its first record was */
 static void play_again(void)
@@ -1975,6 +1977,7 @@ static void play_again(void)
 	play.index = 0;
 	next_record = 0;
 	play_preparing = 0;
+	held_scene_frame = UINT32_MAX;
 	/* (the backend's temporal passes begun again, as at the stream's start:
 	their histories are the frames played since, as the game's were; the
 	light-list unit's inputs with them) */
@@ -3235,6 +3238,7 @@ static const char *frame_play_as(uint32_t n, int ids, int draws, int played)
 	kept.draws = inspect.draws;
 	kept.draw_count = inspect.draw_count;
 	kept.draws_seen = 1;
+	held_scene_frame = n;
 	inspect.pixels = NULL;
 	inspect.ids = NULL;
 	inspect.draws = NULL;
@@ -3494,6 +3498,10 @@ static void serve_info(struct text *text)
 		TEXT(text, ",\"cost\",\"cpu_cost\"");
 	if (platform->shaders_reload)
 		TEXT(text, ",\"reload\",\"rt_set\"");
+	if (platform->shaders_reload_keep_scene)
+		TEXT(text, ",\"keep_held\"");
+	if (platform->rt_mesh_swap)
+		TEXT(text, ",\"rt_mesh_swap\"");
 	if (platform->shaders_reload && platform->read_target)
 		TEXT(text, ",\"rt_frames\"");
 	if (platform->view_read && platform->read_target)
@@ -3795,6 +3803,8 @@ static unsigned char *hold_play(uint32_t n, uint32_t k, int wanted, uint32_t *wi
 	play_again_here = 0;
 	hold.active = 0;
 	inspect.frame = UINT32_MAX;
+	play.frame = n;
+	held_scene_frame = n;
 	pixels = inspect.pixels;
 	*width = inspect.width;
 	*height = inspect.height;
@@ -3810,8 +3820,10 @@ static void serve_hold(struct text *text, const struct request *request)
 	const char *directory = request_string(request, "dir"), *error;
 	int qoi = request_qoi(request), linear = request_true(request, "linear"), first = 1;
 	int inline_reply = request_true(request, "inline") || !directory, compress = request_true(request, "compress");
+	int keep_held = request_true(request, "keep_held");
 	double number, frames = 120, started = seconds_now();
 	uint32_t n, count, k;
+	uint32_t out_width = 0, out_height = 0;
 
 	if (!request_number(request, "n", &number) || number < 0)
 	{
@@ -3835,13 +3847,23 @@ static void serve_hold(struct text *text, const struct request *request)
 		mkdir(directory, 0755);
 	hold.reset = request_true(request, "reset");
 	hold.active = 0;
-	if ((error = frame_play_as(n, 0, 0, 1)))
+	if (keep_held && held_scene_frame == n && n < recording.frame_count)
+	{
+		/* Frame n is already resident in the backend: re-render in place without rewinding to frame 0. */
+		hold.reset = 1;
+	}
+	else if ((error = frame_play_as(n, 0, 0, 1)))
 	{
 		reply_error(text, error);
 		return;
 	}
-	text_printf(text, "{\"ok\":true,\"n\":%u,\"frames\":%u,\"reset\":%s,\"reprojection\":\"identity\"", n, count,
-		hold.reset ? "true" : "false");
+	else
+	{
+		out_width = kept.width;
+		out_height = kept.height;
+	}
+	text_printf(text, "{\"ok\":true,\"n\":%u,\"frames\":%u,\"reset\":%s,\"keep_held\":%s,\"reprojection\":\"identity\"", n, count,
+		hold.reset ? "true" : "false", (keep_held && held_scene_frame == n) ? "true" : "false");
 	if (linear)
 		TEXT(text, ",\"linear_source\":\"display\"");
 	TEXT(text, ",\"shots\":[");
@@ -3851,7 +3873,7 @@ static void serve_hold(struct text *text, const struct request *request)
 		unsigned char *pixels = NULL;
 		uint32_t width = 0, height = 0;
 
-		if (k == 1 && !hold.reset)
+		if (k == 1 && !hold.reset && kept.pixels)
 		{
 			pixels = kept.pixels;
 			width = kept.width;
@@ -3862,6 +3884,11 @@ static void serve_hold(struct text *text, const struct request *request)
 			pixels = hold_play(n, k, wanted, &width, &height);
 			if (ring->error)
 				break;
+			if (width && height)
+			{
+				out_width = width;
+				out_height = height;
+			}
 		}
 		if (wanted && pixels)
 		{
@@ -3915,15 +3942,13 @@ static void serve_hold(struct text *text, const struct request *request)
 		if (pixels != kept.pixels)
 			free(pixels);
 	}
-	text_printf(text, "],\"width\":%u,\"height\":%u,\"ms\":%.1f}", kept.width, kept.height,
+	text_printf(text, "],\"width\":%u,\"height\":%u,\"ms\":%.1f}", out_width, out_height,
 		(seconds_now() - started) * 1000.0);
 }
 
 /* ---------- the lighting workbench (tools/rt2_bench.py): rt_set, rt_reload, rt_frames */
 
-/* every picture kept let go, and the next frame played from the start: what was drawn before a reload or a
-setting's change is not what the frames draw now */
-static void pictures_forget(void)
+static void pictures_forget_keep_play(void)
 {
 	uint32_t index;
 
@@ -3936,6 +3961,13 @@ static void pictures_forget(void)
 		recent[index].pixels = NULL;
 		recent[index].frame = UINT32_MAX;
 	}
+}
+
+/* every picture kept let go, and the next frame played from the start: what was drawn before a reload or a
+setting's change is not what the frames draw now */
+static void pictures_forget(void)
+{
+	pictures_forget_keep_play();
 	play_inexact = 1;
 }
 
@@ -3994,6 +4026,8 @@ is played from the start */
 static void serve_rt_set(struct text *text, const struct request *request, int kernels)
 {
 	const char *directory = request_string(request, "dir"), *error;
+	int keep_held = request_true(request, "keep_held") && platform->shaders_reload_keep_scene &&
+		held_scene_frame != UINT32_MAX;
 	struct text said = { NULL, 0, 0 };
 
 	if (!platform->shaders_reload)
@@ -4007,12 +4041,21 @@ static void serve_rt_set(struct text *text, const struct request *request, int k
 		reply_error(text, error);
 		return;
 	}
-	platform->shaders_reload(kernels ? (directory ? directory : "") : NULL);
-	pictures_forget();
+	if (keep_held)
+	{
+		sync_all();
+		platform->shaders_reload_keep_scene(kernels ? (directory ? directory : "") : NULL);
+		pictures_forget_keep_play();
+	}
+	else
+	{
+		platform->shaders_reload(kernels ? (directory ? directory : "") : NULL);
+		pictures_forget();
+	}
 	TEXT(text, "{\"ok\":true,\"set\":[");
 	if (said.used)
 		text_add(text, said.data, said.used);
-	TEXT(text, "],\"dir\":");
+	text_printf(text, "],\"keep_held\":%s,\"dir\":", keep_held ? "true" : "false");
 	if (kernels && directory && *directory)
 		text_string(text, directory);
 	else
@@ -4964,20 +5007,160 @@ from already, without "dir") as the next play begins; that play's history begins
 static void serve_reload(struct text *text, const struct request *request)
 {
 	const char *directory = request_string(request, "dir");
+	int keep_held = request_true(request, "keep_held") && platform->shaders_reload_keep_scene &&
+		held_scene_frame != UINT32_MAX;
 
 	if (!platform->shaders_reload)
 	{
 		reply_error(text, "this backend reads no kernels from files");
 		return;
 	}
-	platform->shaders_reload(directory);
-	pictures_forget();
-	TEXT(text, "{\"ok\":true,\"dir\":");
+	if (keep_held)
+	{
+		sync_all();
+		platform->shaders_reload_keep_scene(directory);
+		pictures_forget_keep_play();
+	}
+	else
+	{
+		platform->shaders_reload(directory);
+		pictures_forget();
+	}
+	text_printf(text, "{\"ok\":true,\"keep_held\":%s,\"dir\":", keep_held ? "true" : "false");
 	if (directory)
 		text_string(text, directory);
 	else
 		TEXT(text, "null");
 	TEXT(text, "}");
+}
+
+static uint32_t replay_tag_hash(const char *tag_path)
+{
+	uint32_t h = 2166136261u;
+
+	if (!tag_path || !tag_path[0])
+		return 0u;
+	while (*tag_path)
+	{
+		unsigned char c = (unsigned char)*tag_path++;
+		if (c == '\\')
+			c = '/';
+		else if (c >= 'A' && c <= 'Z')
+			c = (unsigned char)(c - 'A' + 'a');
+		h ^= (uint32_t)c;
+		h *= 16777619u;
+	}
+	return h;
+}
+
+/* {"cmd":"rt_mesh_swap","tag":"weapons/assault rifle/assault rifle","env":"HALO_MA5B_GEN2_VARIANT=enhanced"}:
+hot-swap matching RT mesh IDs in place on the currently held frame without rewinding or rebuilding other BLASes. */
+static void serve_rt_mesh_swap(struct text *text, const struct request *request)
+{
+	const char *tag = request_string(request, "tag"), *error;
+	double id_num = -1.0, started = seconds_now();
+	int has_id = request_number(request, "id", &id_num) && id_num > 0.0;
+	uint32_t filter_id = has_id ? (uint32_t)id_num : 0u;
+	uint32_t tag_hash = tag && *tag ? replay_tag_hash(tag) : 0u;
+	uint32_t *latest = NULL;
+	uint32_t limit, i, id, swapped = 0;
+	struct text said = { NULL, 0, 0 };
+
+	if (!platform->rt_mesh_swap)
+	{
+		reply_error(text, "this backend does not support rt_mesh_swap");
+		return;
+	}
+	if (held_scene_frame == UINT32_MAX || held_scene_frame >= recording.frame_count)
+	{
+		reply_error(text, "rt_mesh_swap requires an already-loaded frame (run hold or frame first)");
+		return;
+	}
+	if (!has_id && !tag_hash)
+	{
+		reply_error(text, "rt_mesh_swap requires \"tag\" or \"id\"");
+		return;
+	}
+	if ((error = environment_set(request_string(request, "env"), &said)))
+	{
+		free(said.data);
+		reply_error(text, error);
+		return;
+	}
+	latest = malloc(XGPU_STREAM_WORLD_AO_MESHES * sizeof(*latest));
+	if (!latest)
+	{
+		free(said.data);
+		reply_error(text, "out of memory");
+		return;
+	}
+	for (id = 0; id < XGPU_STREAM_WORLD_AO_MESHES; id++)
+		latest[id] = UINT32_MAX;
+	limit = recording.frames[held_scene_frame].end;
+	for (i = 0; i < limit && i < recording.record_count; i++)
+	{
+		const struct record *rec = &recording.records[i];
+		const struct xgpu_stream_world_ao_mesh *m;
+
+		if (rec->type != XGPU_STREAM_WORLD_AO_MESH || rec->bytes < sizeof(*m))
+			continue;
+		m = (const struct xgpu_stream_world_ao_mesh *)rec->data;
+		if (!m->id || m->id >= XGPU_STREAM_WORLD_AO_MESHES)
+			continue;
+		if (m->kind == XGPU_WORLD_AO_MESH_RELEASE)
+			latest[m->id] = UINT32_MAX;
+		else if (m->kind == XGPU_WORLD_AO_MESH_INDEXED || m->kind == XGPU_WORLD_AO_MESH_SKINNED)
+			latest[m->id] = i;
+	}
+	sync_all();
+	if (platform->rt_mesh_swap_begin)
+		platform->rt_mesh_swap_begin();
+	for (id = 1; id < XGPU_STREAM_WORLD_AO_MESHES; id++)
+	{
+		const struct record *rec;
+		const struct xgpu_stream_world_ao_mesh *m;
+		const struct xgpu_world_rt_mesh *hdr;
+		const void *payload;
+
+		if (latest[id] == UINT32_MAX)
+			continue;
+		if (has_id && id != filter_id)
+			continue;
+		rec = &recording.records[latest[id]];
+		m = (const struct xgpu_stream_world_ao_mesh *)rec->data;
+		{
+			uint32_t mask = recording.header.ring.size - 1u;
+			uint32_t rec_guest = recording.header.ring.buffer + (rec->position & mask);
+
+			if (m->size && m->data >= rec_guest && (uint64_t)(m->data - rec_guest) + m->size <= rec->bytes)
+				payload = rec->data + (m->data - rec_guest);
+			else
+			{
+				chunks_restore(rec);
+				payload = m->size ? host_pointer(m->data) : NULL;
+			}
+		}
+		if (tag_hash)
+		{
+			if (!payload || m->size < sizeof(*hdr))
+				continue;
+			hdr = (const struct xgpu_world_rt_mesh *)payload;
+			if ((hdr->pad[0] >> 16) != XGPU_WORLD_RT_MESH_META_MAGIC || hdr->pad[2] != tag_hash)
+				continue;
+		}
+		if (platform->rt_mesh_swap(id, payload, m->size, m->kind == XGPU_WORLD_AO_MESH_SKINNED))
+			swapped++;
+	}
+	if (platform->rt_mesh_swap_end)
+		platform->rt_mesh_swap_end();
+	pictures_forget_keep_play();
+	free(latest);
+	text_printf(text, "{\"ok\":true,\"swapped\":%u,\"n\":%u,\"ms\":%.1f,\"set\":[",
+		swapped, held_scene_frame, (seconds_now() - started) * 1000.0);
+	if (said.used)
+		text_add(text, said.data, said.used);
+	TEXT(text, "]}");
+	free(said.data);
 }
 
 static void serve_draws(struct text *text, const struct request *request)
@@ -6020,6 +6203,8 @@ static int serve(void)
 			serve_rt_set(&reply, request, 0);
 		else if (!strcmp(command, "rt_reload"))
 			serve_rt_set(&reply, request, 1);
+		else if (!strcmp(command, "rt_mesh_swap"))
+			serve_rt_mesh_swap(&reply, request);
 		else if (!strcmp(command, "rt_frames"))
 			serve_rt_frames(&reply, request);
 		else if (!strcmp(command, "rt_view"))

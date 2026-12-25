@@ -1006,6 +1006,16 @@ static int rt_mesh_upload_refined(const struct rt_refine_upgrade *u, int replace
 	return 1;
 }
 
+void xgpu_vulkan_rt_mesh_swap_begin(void)
+{
+	rt_mesh_refine_reset();
+}
+
+void xgpu_vulkan_rt_mesh_swap_end(void)
+{
+	rt_mesh_refine_apply_pending();
+}
+
 void rt_mesh_refine_apply_pending(void)
 {
 	struct rt_refine_upgrade upgrades[RT_CHIEF_MAX_RETRO];

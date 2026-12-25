@@ -1154,6 +1154,10 @@ void xgpu_vulkan_rt_mesh(uint32_t id, uint32_t count, const float *triangles);
 /* ... one mesh let go of alone (its structure once the GPU is past the work
 recorded so far) */
 void xgpu_vulkan_rt_mesh_release(uint32_t id);
+/* Replay hot mesh swap: reset CPU recipe caches before releasing/re-uploading
+selected mesh IDs in place, and flush multi-node pending upgrades afterwards. */
+void xgpu_vulkan_rt_mesh_swap_begin(void);
+void xgpu_vulkan_rt_mesh_swap_end(void);
 /* ... an indexed mesh, with what a ray's hit reads of it (xgpu_stream.h's
 struct xgpu_world_rt_mesh: size bytes at data, checked whole), and the
 textures' slots its materials name */

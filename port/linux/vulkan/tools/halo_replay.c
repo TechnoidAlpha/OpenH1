@@ -197,6 +197,20 @@ static int vulkan_view_read(const char *name, struct host_render_replay_view *vi
 	return 1;
 }
 
+static void vulkan_shaders_reload_keep_scene(const char *folder)
+{
+	if (folder)
+		xgpu_vulkan_lt_kernels_reload(folder);
+	xgpu_vulkan_lt_settings_set();
+}
+
+static int vulkan_rt_mesh_swap(uint32_t id, const void *data, uint32_t size, int skinned)
+{
+	xgpu_vulkan_rt_mesh_release(id);
+	xgpu_vulkan_rt_mesh_indexed(id, data, size, skinned);
+	return 1;
+}
+
 static const struct host_render_replay_platform vulkan_platform =
 {
 	.backend = "vulkan",
@@ -222,6 +236,10 @@ static const struct host_render_replay_platform vulkan_platform =
 	/* (debug: the ray-traced lighting's kernels from HALO_LT_SHADER_DIR's
 	SPIR-V, read again on "reload") */
 	.shaders_reload = xgpu_vulkan_lt_shaders_reload,
+	.shaders_reload_keep_scene = vulkan_shaders_reload_keep_scene,
+	.rt_mesh_swap_begin = xgpu_vulkan_rt_mesh_swap_begin,
+	.rt_mesh_swap = vulkan_rt_mesh_swap,
+	.rt_mesh_swap_end = xgpu_vulkan_rt_mesh_swap_end,
 	/* (debug: lt2's views, rt_view) */
 	.view_read = vulkan_view_read,
 	.view_setting = vulkan_view_setting,
