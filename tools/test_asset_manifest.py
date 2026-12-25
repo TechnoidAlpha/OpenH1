@@ -44,6 +44,9 @@ EXPECTED_STUDIES = {
     "MA5B Assault Rifle R1",
     "Forerunner Constructs R1",
     "Flood Remaining Forms R1",
+    "Captain Keyes R1",
+    "Bumblebee Lifepod R1",
+    "Covenant Gear R1",
 }
 
 EXPECTED_HUMAN_PROFILE_IDS = {0, 2, 3, 4, 5, 6, 7, 8}
@@ -147,6 +150,9 @@ int main(void)
     printf("    \\"family_fp_ar\\": %u,\\n", XGPU_SCENERY_FAMILY_FP_AR);
     printf("    \\"family_forerunner\\": %u,\\n", XGPU_SCENERY_FAMILY_FORERUNNER);
     printf("    \\"family_flood_forms\\": %u,\\n", XGPU_SCENERY_FAMILY_FLOOD_FORMS);
+    printf("    \\"family_captain\\": %u,\\n", XGPU_SCENERY_FAMILY_CAPTAIN);
+    printf("    \\"family_bumblebee\\": %u,\\n", XGPU_SCENERY_FAMILY_BUMBLEBEE);
+    printf("    \\"family_cov_gear\\": %u,\\n", XGPU_SCENERY_FAMILY_COV_GEAR);
     printf("    \\"chief_bake_count\\": %u,\\n", XGPU_ASSET_CHIEF_BAKE_COUNT);
     printf("    \\"elite_bake_count\\": %u,\\n", XGPU_ASSET_ELITE_BAKE_COUNT);
     printf("    \\"grunt_bake_count\\": %u,\\n", XGPU_ASSET_GRUNT_BAKE_COUNT);
@@ -157,6 +163,9 @@ int main(void)
     printf("    \\"fp_ar_bake_count\\": %u,\\n", XGPU_ASSET_FP_AR_BAKE_COUNT);
     printf("    \\"forerunner_bake_count\\": %u,\\n", XGPU_ASSET_FORERUNNER_BAKE_COUNT);
     printf("    \\"flood_forms_bake_count\\": %u,\\n", XGPU_ASSET_FLOOD_FORMS_BAKE_COUNT);
+    printf("    \\"captain_bake_count\\": %u,\\n", XGPU_ASSET_CAPTAIN_BAKE_COUNT);
+    printf("    \\"bumblebee_bake_count\\": %u,\\n", XGPU_ASSET_BUMBLEBEE_BAKE_COUNT);
+    printf("    \\"cov_gear_bake_count\\": %u,\\n", XGPU_ASSET_COV_GEAR_BAKE_COUNT);
     printf("    \\"chief_bake_size\\": %u,\\n", XGPU_SURFACE_SYNTH_CHIEF_BAKE_SIZE);
     printf("    \\"human_profile_max_id\\": %u,\\n", XGPU_ASSET_HUMAN_PROFILE_MAX_ID);
     printf("    \\"human_bake_size\\": %u,\\n", XGPU_SURFACE_SYNTH_HUMAN_BAKE_SIZE);
@@ -322,7 +331,7 @@ def test_study_manifest_invariants(manifest_data):
     c = manifest_data["constants"]
     studies = manifest_data["studies"]
 
-    assert len(studies) == 25
+    assert len(studies) == 28
     assert {s["study_name"] for s in studies} == EXPECTED_STUDIES
 
     seen_slugs = set()
@@ -456,6 +465,27 @@ def test_study_manifest_invariants(manifest_data):
     assert flood_forms["bake_mode"] == 1
     assert flood_forms["bake_slots_reserved"] == c["flood_forms_bake_count"] * c["slots_per_bake"] == 4
 
+    captain = by_name["Captain Keyes R1"]
+    assert captain["asset_slug"] == "captain-r1"
+    assert captain["scenery_family"] == c["family_captain"] == 35
+    assert captain["shade_bucket"] == 5
+    assert captain["bake_mode"] == 1
+    assert captain["bake_slots_reserved"] == c["captain_bake_count"] * c["slots_per_bake"] == 2
+
+    bumblebee = by_name["Bumblebee Lifepod R1"]
+    assert bumblebee["asset_slug"] == "lifepod-r1"
+    assert bumblebee["scenery_family"] == c["family_bumblebee"] == 22
+    assert bumblebee["shade_bucket"] == 1
+    assert bumblebee["bake_mode"] == 1
+    assert bumblebee["bake_slots_reserved"] == c["bumblebee_bake_count"] * c["slots_per_bake"] == 4
+
+    cov_gear = by_name["Covenant Gear R1"]
+    assert cov_gear["asset_slug"] == "cov-gear-r1"
+    assert cov_gear["scenery_family"] == c["family_cov_gear"] == 36
+    assert cov_gear["shade_bucket"] == 5
+    assert cov_gear["bake_mode"] == 1
+    assert cov_gear["bake_slots_reserved"] == c["cov_gear_bake_count"] * c["slots_per_bake"] == 2
+
 
 def test_track4_bindless_slot_budget(manifest_data):
     c = manifest_data["constants"]
@@ -482,6 +512,9 @@ def test_track4_bindless_slot_budget(manifest_data):
     fp_ar_slots = c["fp_ar_bake_count"] * c["slots_per_bake"]
     forerunner_slots = c["forerunner_bake_count"] * c["slots_per_bake"]
     flood_forms_slots = c["flood_forms_bake_count"] * c["slots_per_bake"]
+    captain_slots = c["captain_bake_count"] * c["slots_per_bake"]
+    bumblebee_slots = c["bumblebee_bake_count"] * c["slots_per_bake"]
+    cov_gear_slots = c["cov_gear_bake_count"] * c["slots_per_bake"]
     total_slots = (
         fp_slots
         + human_slots
@@ -495,8 +528,11 @@ def test_track4_bindless_slot_budget(manifest_data):
         + fp_ar_slots
         + forerunner_slots
         + flood_forms_slots
+        + captain_slots
+        + bumblebee_slots
+        + cov_gear_slots
     )
-    assert total_slots == 116
+    assert total_slots == 124
     assert total_slots <= c["bindless_budget"], (
         f"Track 4 bindless slot overflow: {total_slots} > {c['bindless_budget']}"
     )

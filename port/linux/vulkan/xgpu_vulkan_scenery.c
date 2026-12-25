@@ -1206,6 +1206,74 @@ uint32_t xgpu_vulkan_scenery_classify_shader_ex(const char *name, uint32_t map_b
 			*out_profile = prof;
 		return XGPU_SCENERY_FAMILY_FLOOD_FORMS;
 	}
+	if (strncmp(folded, "characters/captain/shaders/", 27) == 0)
+	{
+		uint32_t prof;
+
+		if (!scenery_env_enabled("HALO_ACTOR_CAPTAIN_R1"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (strcmp(folded, "characters/captain/shaders/captain_body") == 0)
+			prof = XGPU_SCENERY_CAPTAIN_BODY;
+		else if (strcmp(folded, "characters/captain/shaders/captain_head") == 0)
+			prof = XGPU_SCENERY_CAPTAIN_HEAD;
+		else if (strcmp(folded, "characters/captain/shaders/captain_eyes") == 0)
+			prof = XGPU_SCENERY_CAPTAIN_EYES;
+		else if (strcmp(folded, "characters/captain/shaders/captain_patches") == 0)
+			prof = XGPU_SCENERY_CAPTAIN_PATCHES;
+		else
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (out_profile)
+			*out_profile = prof;
+		return XGPU_SCENERY_FAMILY_CAPTAIN;
+	}
+	if (strncmp(folded, "vehicles/lifepod", 16) == 0 ||
+		strcmp(folded, "scenery/vehicles/lifepod_crashed/shaders/lifepod_hull_crashed") == 0)
+	{
+		uint32_t prof;
+
+		if (!scenery_env_enabled("HALO_VEHICLE_BUMBLEBEE_R1"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (strcmp(folded, "vehicles/lifepod/shaders/lifepod_hull") == 0)
+			prof = XGPU_SCENERY_BUMBLEBEE_HULL;
+		else if (strcmp(folded, "vehicles/lifepod/shaders/lifepod_hull_lod") == 0)
+			prof = XGPU_SCENERY_BUMBLEBEE_HULL_LOD;
+		else if (strcmp(folded, "vehicles/lifepod_entry/shaders/lifepod_burn") == 0)
+			prof = XGPU_SCENERY_BUMBLEBEE_BURN;
+		else if (strcmp(folded, "scenery/vehicles/lifepod_crashed/shaders/lifepod_hull_crashed") == 0)
+			prof = XGPU_SCENERY_BUMBLEBEE_CRASHED;
+		else if (strcmp(folded, "vehicles/lifepod/shaders/interior_metal") == 0)
+			prof = XGPU_SCENERY_BUMBLEBEE_INT_METAL;
+		else if (strcmp(folded, "vehicles/lifepod/shaders/interior_seats") == 0)
+			prof = XGPU_SCENERY_BUMBLEBEE_INT_SEATS;
+		else if (strcmp(folded, "vehicles/lifepod/shaders/interior_vinyl") == 0)
+			prof = XGPU_SCENERY_BUMBLEBEE_INT_VINYL;
+		else
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (out_profile)
+			*out_profile = prof;
+		return XGPU_SCENERY_FAMILY_BUMBLEBEE;
+	}
+	if (strncmp(folded, "weapons/plasma grenade/shaders/", 31) == 0 ||
+		strcmp(folded, "weapons/energy sword/shaders/es handle") == 0)
+	{
+		uint32_t prof;
+
+		if (!scenery_env_enabled("HALO_COV_GEAR_R1"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (strcmp(folded, "weapons/plasma grenade/shaders/pg body") == 0)
+			prof = XGPU_SCENERY_COV_GEAR_PG_BODY;
+		else if (strcmp(folded, "weapons/plasma grenade/shaders/pg button") == 0)
+			prof = XGPU_SCENERY_COV_GEAR_PG_BUTTON;
+		else if (strcmp(folded, "weapons/plasma grenade/shaders/pg light") == 0)
+			prof = XGPU_SCENERY_COV_GEAR_PG_LIGHT;
+		else if (strcmp(folded, "weapons/energy sword/shaders/es handle") == 0)
+			prof = XGPU_SCENERY_COV_GEAR_ES_HANDLE;
+		else
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (out_profile)
+			*out_profile = prof;
+		return XGPU_SCENERY_FAMILY_COV_GEAR;
+	}
 	if (strcmp(folded, "scenery/c_storage/shaders/c_storage") == 0)
 	{
 		if (!scenery_env_enabled("HALO_SCENERY_COVENANT"))

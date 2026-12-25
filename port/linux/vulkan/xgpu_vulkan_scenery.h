@@ -58,6 +58,8 @@ finishes (lt/fp_weapon_finish.glsl).
 #define XGPU_SCENERY_FAMILY_FP_AR        32u
 #define XGPU_SCENERY_FAMILY_FORERUNNER   33u
 #define XGPU_SCENERY_FAMILY_FLOOD_FORMS  34u
+#define XGPU_SCENERY_FAMILY_CAPTAIN      35u
+#define XGPU_SCENERY_FAMILY_COV_GEAR     36u
 
 /* Covenant Elite R1 Track 4 UV-zone profiles (family XGPU_SCENERY_FAMILY_ELITE = 27u;
  * profile 6 is reserved and never assigned). */
@@ -124,6 +126,28 @@ finishes (lt/fp_weapon_finish.glsl).
 #define XGPU_SCENERY_FLOOD_FORMS_CAPTAIN   1u
 #define XGPU_SCENERY_FLOOD_FORMS_INFECTION 2u
 #define XGPU_SCENERY_FLOOD_FORMS_TENTACLES 3u
+
+/* Captain Jacob Keyes R1 Track 4 2x2 profiles (family XGPU_SCENERY_FAMILY_CAPTAIN = 35u). */
+#define XGPU_SCENERY_CAPTAIN_BODY        0u
+#define XGPU_SCENERY_CAPTAIN_HEAD        1u
+#define XGPU_SCENERY_CAPTAIN_EYES        2u
+#define XGPU_SCENERY_CAPTAIN_PATCHES     3u
+
+/* Bumblebee Escape Pod R1 Track 4 2x2 profiles (family XGPU_SCENERY_FAMILY_BUMBLEBEE = 22u). */
+#define XGPU_SCENERY_BUMBLEBEE_HULL      0u
+#define XGPU_SCENERY_BUMBLEBEE_HULL_LOD  1u
+#define XGPU_SCENERY_BUMBLEBEE_BURN      2u
+#define XGPU_SCENERY_BUMBLEBEE_CRASHED   3u
+#define XGPU_SCENERY_BUMBLEBEE_INT_METAL 4u
+#define XGPU_SCENERY_BUMBLEBEE_INT_SEATS 5u
+#define XGPU_SCENERY_BUMBLEBEE_INT_VINYL 6u
+#define XGPU_SCENERY_BUMBLEBEE_CLEAR     7u
+
+/* Covenant Plasma Grenade & Energy Sword Handle R1 (family XGPU_SCENERY_FAMILY_COV_GEAR = 36u). */
+#define XGPU_SCENERY_COV_GEAR_PG_BODY    0u
+#define XGPU_SCENERY_COV_GEAR_PG_BUTTON  1u
+#define XGPU_SCENERY_COV_GEAR_PG_LIGHT   2u
+#define XGPU_SCENERY_COV_GEAR_ES_HANDLE  3u
 
 /* Halo Architecture (PBR_DOMAIN_SENV) 8-bit astra_prof encoding:
  *   bits 5..7: faction   (0..3 = XGPU_ARCH_FACTION_*)

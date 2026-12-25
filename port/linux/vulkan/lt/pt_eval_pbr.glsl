@@ -861,13 +861,16 @@ float pbr_toksvig_quad(vec3 shaded)
 
 #ifndef PBR_EVAL_BSP_ONLY
 #include "pt_thin_film.glsl"
+#include "captain.glsl"
 #include "actor_flood.glsl"
 #include "actor_flood_forms.glsl"
 #include "actor_grunt.glsl"
+#include "lifepod.glsl"
 #include "actor_hunter.glsl"
 #include "cov_weapons.glsl"
 #include "fp_ar.glsl"
 #include "actor_forerunner.glsl"
+#include "cov_gear.glsl"
 #include "actor_elite.glsl"
 #include "vehicle_spirit.glsl"
 #endif
@@ -1428,6 +1431,12 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             else
                 uv0 += off;
         }
+        if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_CAPTAIN &&
+            hot.astra_prof <= 3u && has_albedo && (has_multi || hot.astra_prof==1u || hot.astra_prof==3u) && has_normal && orm_is_synth)
+        {
+            ck_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
+            return surf;
+        }
         if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_FLOOD &&
             hot.astra_prof <= 3u && has_albedo && has_normal && orm_is_synth)
         {
@@ -1444,6 +1453,12 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             hot.astra_prof <= 3u && has_albedo && has_multi && has_normal && orm_is_synth)
         {
             gr_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
+            return surf;
+        }
+        if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_BUMBLEBEE &&
+            hot.astra_prof <= 6u && has_albedo && has_multi && has_normal && orm_is_synth)
+        {
+            lp6_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
             return surf;
         }
         if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_HUNTER &&
@@ -1502,6 +1517,12 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             hot.astra_prof <= 1u && has_albedo && has_multi && has_normal && orm_is_synth)
         {
             fr_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
+            return surf;
+        }
+        if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_COV_GEAR &&
+            hot.astra_prof <= 3u && has_albedo && (has_multi || hot.astra_prof==3u) && has_normal && orm_is_synth)
+        {
+            cg6_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
             return surf;
         }
         if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_ELITE &&

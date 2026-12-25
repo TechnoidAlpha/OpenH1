@@ -47,7 +47,7 @@ Onboarding a new Astra study (Chief R9, Elites, Grunts, Flood, Spirit, Bumblebee
 /* Valid ID ranges for automated validation and compile-time checks */
 #define XGPU_ASSET_RECIPE_ID_MIN           ((uint32_t)XGPU_SURFACE_SYNTH_CYBORG_ARMOR_HANDS)
 #define XGPU_ASSET_RECIPE_ID_MAX           ((uint32_t)XGPU_SURFACE_SYNTH_COVENANT_LUMINOUS)
-#define XGPU_ASSET_FAMILY_MAX              XGPU_SCENERY_FAMILY_FLOOD_FORMS
+#define XGPU_ASSET_FAMILY_MAX              XGPU_SCENERY_FAMILY_COV_GEAR
 #define XGPU_ASSET_HUMAN_PROFILE_MAX_ID    XGPU_SCENERY_HUMAN_TEETH
 #define XGPU_ASSET_CHIEF_BAKE_COUNT        1u
 #define XGPU_ASSET_ELITE_BAKE_COUNT        5u
@@ -59,6 +59,9 @@ Onboarding a new Astra study (Chief R9, Elites, Grunts, Flood, Spirit, Bumblebee
 #define XGPU_ASSET_FP_AR_BAKE_COUNT        2u
 #define XGPU_ASSET_FORERUNNER_BAKE_COUNT   1u
 #define XGPU_ASSET_FLOOD_FORMS_BAKE_COUNT  2u
+#define XGPU_ASSET_CAPTAIN_BAKE_COUNT      1u
+#define XGPU_ASSET_BUMBLEBEE_BAKE_COUNT    2u
+#define XGPU_ASSET_COV_GEAR_BAKE_COUNT     1u
 
 /* Canonical family & human profile ID snapshots for cross-header _Static_assert checks */
 #define XGPU_ASSET_MANIFEST_FAM_FRAG_GRENADE        6u
@@ -73,6 +76,7 @@ Onboarding a new Astra study (Chief R9, Elites, Grunts, Flood, Spirit, Bumblebee
 #define XGPU_ASSET_MANIFEST_FAM_WRAITH              19u
 #define XGPU_ASSET_MANIFEST_FAM_SHADE               20u
 #define XGPU_ASSET_MANIFEST_FAM_SPIRIT              21u
+#define XGPU_ASSET_MANIFEST_FAM_BUMBLEBEE           22u
 #define XGPU_ASSET_MANIFEST_FAM_HUMAN               23u
 #define XGPU_ASSET_MANIFEST_FAM_CHIEF               24u
 #define XGPU_ASSET_MANIFEST_FAM_ELITE               27u
@@ -83,6 +87,8 @@ Onboarding a new Astra study (Chief R9, Elites, Grunts, Flood, Spirit, Bumblebee
 #define XGPU_ASSET_MANIFEST_FAM_FP_AR               32u
 #define XGPU_ASSET_MANIFEST_FAM_FORERUNNER          33u
 #define XGPU_ASSET_MANIFEST_FAM_FLOOD_FORMS         34u
+#define XGPU_ASSET_MANIFEST_FAM_CAPTAIN             35u
+#define XGPU_ASSET_MANIFEST_FAM_COV_GEAR            36u
 
 #define XGPU_ASSET_MANIFEST_HUMAN_PROF_MARINE_HELMET 0u
 #define XGPU_ASSET_MANIFEST_HUMAN_PROF_MARINE_ARMS   2u
@@ -618,6 +624,33 @@ static const struct xgpu_asset_study_manifest xgpu_asset_study_manifest[] = {
 		XGPU_ASSET_BAKE_BAKED_TOKSVIG,
 		XGPU_ASSET_FLAG_BAKED_TOKSVIG,
 		4u /* 2 paired atlases (Carrier+Keyes 1024x512 + Infection+Tentacles 512x256) x 2 slots */
+	},
+	{
+		"captain-r1",
+		"Captain Keyes R1",
+		XGPU_SCENERY_FAMILY_CAPTAIN,
+		XGPU_ASSET_BUCKET_ACTORS_FP,
+		XGPU_ASSET_BAKE_BAKED_TOKSVIG,
+		XGPU_ASSET_FLAG_BAKED_TOKSVIG,
+		2u /* 1 2x2 1024x1024 atlas (body/head/eyes/patches) x 2 slots */
+	},
+	{
+		"lifepod-r1",
+		"Bumblebee Lifepod R1",
+		XGPU_SCENERY_FAMILY_BUMBLEBEE,
+		XGPU_ASSET_BUCKET_VEHICLES_UNSC,
+		XGPU_ASSET_BAKE_BAKED_TOKSVIG,
+		XGPU_ASSET_FLAG_BAKED_TOKSVIG,
+		4u /* 2 2x2 1024x1024 atlases (hulls + interior) x 2 slots */
+	},
+	{
+		"cov-gear-r1",
+		"Covenant Gear R1",
+		XGPU_SCENERY_FAMILY_COV_GEAR,
+		XGPU_ASSET_BUCKET_ACTORS_FP,
+		XGPU_ASSET_BAKE_BAKED_TOKSVIG,
+		XGPU_ASSET_FLAG_BAKED_TOKSVIG,
+		2u /* 1 2x2 512x512 atlas (plasma grenade + sword handle) x 2 slots */
 	},
 };
 
