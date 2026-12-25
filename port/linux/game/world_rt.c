@@ -2607,11 +2607,13 @@ static void world_rt_casings_add(long *count)
 }
 
 /* Additive BSP strips are separate, non-intersectable GLOW instances.
- * Keep that routing. Append opaque rings and their rear seat only to the
- * render BSP, and use the recessed corners for the glow upload. */
+ * Keep that routing. Append only the opaque housing to the render
+ * BSP. Keep every source triangle on the separate glow stream. */
 struct w14_fixture
 {
-	long faces[2], metal;
+	long faces[16], metal;
+	int count, split;
+	float axis[3][3], center[3], radius[3];
 	struct world_rt_source_vertex v[4];
 	float n[3];
 	int cov;
@@ -2713,6 +2715,381 @@ static int w14_glow_pair(struct world_rt_source_mesh const *g, long a, long b, s
 		}
 	return 0;
 }
+/* Match independent index/UV charts in world space. The hash only selects
+ * candidates. Require both endpoints, material and plane to agree. */
+struct w16_face
+{
+	long face;
+	int parent, next, links[3], mate[3], bad;
+	float n[3];
+};
+static void w16_delta(float *v, const float *a, const float *b)
+{
+	int k;
+	for (k = 0; k < 3; k++)
+		v[k] = a[k] - b[k];
+}
+static int w16_close(const float *a, const float *b)
+{
+	float d[3];
+	w16_delta(d, a, b);
+	return w14_vdot(d, d) <= 1.e-8f;
+}
+static int w16_root(struct w16_face *f, int i)
+{
+	while (i != f[i].parent)
+	{
+		f[i].parent = f[f[i].parent].parent;
+		i = f[i].parent;
+	}
+	return i;
+}
+static float const *w16_point(struct world_rt_source_mesh const *g, long face, int j)
+{
+	return g->vertices[g->triangles[face][j % 3]].position;
+}
+static int w16_normal(struct world_rt_source_mesh const *g, struct w16_face *f)
+{
+	float a[3], b[3];
+	int j, k;
+	for (j = 0; j < 3; j++)
+		for (k = 0; k < 3; k++)
+		{
+			float x = w16_point(g, f->face, j)[k];
+			if (!(x >= -10000.f && x <= 10000.f))
+				return 0;
+		}
+	w16_delta(a, w16_point(g, f->face, 1), w16_point(g, f->face, 0));
+	w16_delta(b, w16_point(g, f->face, 2), w16_point(g, f->face, 0));
+	if (!w14_cross_unit(f->n, a, b))
+		return 0;
+	if (w14_vdot(f->n, g->vertices[g->triangles[f->face][0]].normal) < 0)
+		for (k = 0; k < 3; k++)
+			f->n[k] = -f->n[k];
+	for (j = 0; j < 3; j++)
+		if (!(w14_vdot(f->n, g->vertices[g->triangles[f->face][j]].normal) > .2f))
+			return 0;
+	return f->n[2] <= .54f;
+}
+static int w16_coplanar(struct world_rt_source_mesh const *g, struct w16_face const *a,
+						struct w16_face const *b)
+{
+	int j;
+	float v[3];
+	if (w14_vdot(a->n, b->n) < .999f)
+		return 0;
+	for (j = 0; j < 3; j++)
+	{
+		w16_delta(v, w16_point(g, b->face, j), w16_point(g, a->face, 0));
+		if (fabsf(w14_vdot(a->n, v)) > .001f)
+			return 0;
+	}
+	return 1;
+}
+static void w16_join(struct world_rt_source_mesh const *g, struct w16_face *f, int i, int *head,
+					 unsigned size)
+{
+	int j, h, k, r, s, t, u;
+	for (j = 0; j < 3; j++)
+	{
+		const float *a = w16_point(g, f[i].face, j), *b = w16_point(g, f[i].face, j + 1);
+		double key = 0;
+		for (k = 0; k < 3; k++)
+			key += ((double)a[k] + b[k]) * (k + 1);
+		h = 100000000 + (int)(key * 500.);
+		for (k = -1; k <= 1; k++)
+		{
+			for (r = head[(unsigned)(h + k) % size]; r >= 0; r = f[r / 3].links[r % 3])
+			{
+				const float *x = w16_point(g, f[r / 3].face, r % 3),
+							*y = w16_point(g, f[r / 3].face, r % 3 + 1);
+				s = r / 3;
+				if (s == i || g->triangle_materials[f[s].face] != g->triangle_materials[f[i].face])
+					continue;
+				if (!((w16_close(a, y) && w16_close(b, x)) || (w16_close(a, x) && w16_close(b, y))))
+					continue;
+				if (!w16_coplanar(g, f + i, f + s) || !w16_coplanar(g, f + s, f + i))
+					continue;
+				t = w16_root(f, i);
+				u = w16_root(f, s);
+				if (t != u)
+					f[u].parent = t;
+				if (f[s].mate[r % 3] || f[i].mate[j] || w16_close(a, x))
+					f[s].bad = f[i].bad = 1;
+				f[s].mate[r % 3] = f[i].mate[j] = 1;
+			}
+		}
+		f[i].links[j] = head[(unsigned)h % size];
+		head[(unsigned)h % size] = 3 * i + j;
+	}
+}
+/* Orient the box along an actual exterior edge. Every unpaired edge must
+ * lie on one of the four sides. Area alone would admit tiny missing corners. */
+static int w16_rectangle(struct world_rt_source_mesh const *g, struct w16_face const *f, int first,
+						 struct w14_fixture *p)
+{
+	float axis[2][3], v[3], lo[2] = {0}, hi[2] = {0}, span[2], xy[48][2], best = 0, area = 0;
+	const float *origin = w16_point(g, f[first].face, 0);
+	int i, j, k, l, r = 0, corner[4] = {-1, -1, -1, -1}, edge[48], bits[48];
+	p->count = 0;
+	for (i = first; i >= 0; i = f[i].next)
+	{
+		if (f[i].bad || p->count == 16 || !w16_coplanar(g, f + first, f + i))
+			return 0;
+		p->faces[p->count++] = f[i].face;
+		for (j = 0; j < 3; j++)
+			if (!f[i].mate[j])
+			{
+				w16_delta(v, w16_point(g, f[i].face, j + 1), w16_point(g, f[i].face, j));
+				if (w14_vdot(v, v) > best)
+				{
+					best = w14_vdot(v, v);
+					memcpy(axis[0], v, sizeof(v));
+				}
+			}
+	}
+	if (p->count < 2 || best < 1.e-10f)
+		return 0;
+	if (p->count == 2 && w14_glow_pair(g, p->faces[0], p->faces[1], p))
+		return w14_vdot(f[first].n, p->n) > .999f;
+	memcpy(p->n, f[first].n, sizeof(p->n));
+	if (!w14_cross_unit(axis[1], p->n, axis[0]) || !w14_cross_unit(axis[0], axis[1], p->n))
+		return 0;
+	for (i = first; i >= 0; i = f[i].next)
+	{
+		float a, b, c, d;
+		for (j = 0; j < 3; j++, r++)
+		{
+			w16_delta(v, w16_point(g, f[i].face, j), origin);
+			edge[r] = !f[i].mate[j];
+			for (k = 0; k < 2; k++)
+			{
+				float q = xy[r][k] = w14_vdot(v, axis[k]);
+				if (q < lo[k])
+					lo[k] = q;
+				if (q > hi[k])
+					hi[k] = q;
+			}
+		}
+		a = xy[r - 2][0] - xy[r - 3][0];
+		b = xy[r - 2][1] - xy[r - 3][1];
+		c = xy[r - 1][0] - xy[r - 3][0];
+		d = xy[r - 1][1] - xy[r - 3][1];
+		area += .5f * fabsf(a * d - b * c);
+	}
+	for (k = 0; k < 2; k++)
+	{
+		span[k] = hi[k] - lo[k];
+		if (!(span[k] > .016f && span[k] <= 4.f))
+			return 0;
+	}
+	area /= span[0] * span[1];
+	if (!(area >= .96f && area <= 1.02f))
+		return 0;
+	for (i = 0; i < r; i++)
+	{
+		bits[i] = 0;
+		for (k = 0; k < 2; k++)
+		{
+			if (xy[i][k] - lo[k] <= .0001f)
+				bits[i] |= 1 << (2 * k);
+			if (hi[k] - xy[i][k] <= .0001f)
+				bits[i] |= 2 << (2 * k);
+		}
+		if ((bits[i] & 3) && (bits[i] & 12))
+		{
+			j = (bits[i] & 8) ? 3 : 0;
+			if (bits[i] & 2)
+				j ^= 1;
+			corner[j] = i;
+		}
+	}
+	for (i = 0; i < r; i++)
+		if (edge[i] && !(bits[i] & bits[i % 3 == 2 ? i - 2 : i + 1]))
+			return 0;
+	for (i = 0; i < 4; i++)
+	{
+		j = corner[i];
+		if (j < 0)
+			return 0;
+		p->v[i] = g->vertices[g->triangles[p->faces[j / 3]][j % 3]];
+		for (k = 0; k < 3; k++)
+		{
+			p->v[i].position[k] = origin[k];
+			for (l = 0; l < 2; l++)
+				p->v[i].position[k] += axis[l][k] * ((bits[j] & (2 << (2 * l))) ? hi[l] : lo[l]);
+		}
+	}
+	p->split = 1;
+	return 1;
+}
+/* Conservative oriented bounds include the whole skirt and crown. A
+ * separating face plane is sufficient to prove the housings disjoint. */
+static int w16_box(struct w14_fixture *p)
+{
+	float a[3], len, min_side = 4.f, w, h;
+	int i, j;
+	for (i = 0; i < 2; i++)
+	{
+		w16_delta(a, p->v[i ? 3 : 1].position, p->v[0].position);
+		len = sqrtf(w14_vdot(a, a));
+		if (!(len > .016f))
+			return 0;
+		if (len < min_side)
+			min_side = len;
+		for (j = 0; j < 3; j++)
+			p->axis[i][j] = a[j] / len;
+	}
+	if (!w14_cross_unit(p->axis[2], p->axis[0], p->axis[1]) ||
+		!w14_cross_unit(p->axis[1], p->axis[2], p->axis[0]))
+		return 0;
+	w = p->cov ? .0095f : .011f;
+	h = p->cov ? .0075f : .0095f;
+	if (w > .16f * min_side)
+		w = .16f * min_side;
+	if (h > .14f * min_side)
+		h = .14f * min_side;
+	for (j = 0; j < 3; j++)
+	{
+		p->center[j] = .5f * (p->v[0].position[j] + p->v[2].position[j] + (h - .001f) * p->n[j]);
+		p->radius[j] = j == 2 ? .5f * (h + .001f) : 0;
+	}
+	for (i = 0; i < 4; i++)
+	{
+		w16_delta(a, p->v[i].position, p->center);
+		for (j = 0; j < 3; j++)
+		{
+			float d = fabsf(w14_vdot(a, p->axis[j])) + (j == 2 ? .001f : 1.13f * w);
+			if (d > p->radius[j])
+				p->radius[j] = d;
+		}
+	}
+	return 1;
+}
+static int w16_separated(struct w14_fixture const *a, struct w14_fixture const *b)
+{
+	float v[3], d;
+	int i, j;
+	w16_delta(v, a->center, b->center);
+	for (i = 0; i < 3; i++)
+	{
+		d = a->radius[i];
+		for (j = 0; j < 3; j++)
+			d += b->radius[j] * fabsf(w14_vdot(a->axis[i], b->axis[j]));
+		if (fabsf(w14_vdot(v, a->axis[i])) > d)
+			return 1;
+	}
+	return 0;
+}
+static long w16_panels(struct world_rt_source_mesh const *g, int const *type, long const *metal,
+					   struct w14_fixture **out)
+{
+	struct w16_face *f;
+	struct w14_fixture *list;
+	int *head, i, j, count = 0, n = 0, capacity;
+	for (i = 0; i < g->triangle_count; i++)
+		if (type[g->triangle_materials[i]] >= 0)
+			count++;
+	if (count < 2)
+		return 0;
+	f = calloc(count, sizeof(*f));
+	head = malloc(3 * count * sizeof(*head));
+	capacity = count / 2;
+	if (capacity > WORLD_RT_MESH_TRIANGLES / 64)
+		capacity = WORLD_RT_MESH_TRIANGLES / 64 + 1;
+	list = *out = calloc(capacity, sizeof(*list));
+	if (!f || !head || !list)
+		goto done;
+	for (i = 0; i < 3 * count; i++)
+		head[i] = -1;
+	for (i = 0, j = 0; i < g->triangle_count; i++)
+		if (type[g->triangle_materials[i]] >= 0)
+		{
+			f[j].face = i;
+			f[j].parent = j;
+			if (w16_normal(g, f + j))
+				w16_join(g, f, j, head, 3 * count);
+			else
+				f[j].bad = 1;
+			j++;
+		}
+	for (i = 0; i < count; i++)
+		head[i] = -1;
+	for (i = count - 1; i >= 0; i--)
+	{
+		j = w16_root(f, i);
+		f[i].next = head[j];
+		head[j] = i;
+	}
+	for (i = 0; i < count && n < capacity; i++)
+		if (head[i] >= 0)
+		{
+			struct w14_fixture *p = list + n;
+			p->split = 0;
+			if (!w16_rectangle(g, f, head[i], p))
+				continue;
+			p->cov = type[g->triangle_materials[p->faces[0]]];
+			p->metal = metal[p->cov];
+			if (!w16_box(p))
+				continue;
+			for (j = 0; j < n; j++)
+				if (!w16_separated(p, list + j) && !w16_separated(list + j, p))
+					break;
+			if (j == n)
+				n++;
+		}
+done:
+	free(head);
+	free(f);
+	return n;
+}
+/* Project each chart independently onto the same aperture. Resolve welded
+ * positions before interpolation, retaining the source chart's own UVs. */
+static int w16_seat(struct w14_fixture const *p, struct world_rt_source_mesh *g,
+					struct world_rt_source_vertex const *ring, float const *ux, float const *uy, float lx,
+					float ly)
+{
+	float src[48][3], dst[48][3], v[3], u, w, n[3], a[3], b[3];
+	int i, j, k;
+	for (i = 0; i < 3 * p->count; i++)
+	{
+		struct world_rt_source_vertex *q = g->vertices + g->triangles[p->faces[i / 3]][i % 3];
+		memcpy(src[i], q->position, sizeof(v));
+		for (j = 0; j < i; j++)
+			if (w16_close(src[j], src[i]))
+				break;
+		if (j < i)
+			memcpy(dst[i], dst[j], sizeof(v));
+		else
+		{
+			w16_delta(v, src[i], p->v[0].position);
+			u = w14_vdot(v, ux);
+			w = w14_vdot(v, uy);
+			u = u <= .00011f ? 0 : u >= lx - .00011f ? 1 : u / lx;
+			w = w <= .00011f ? 0 : w >= ly - .00011f ? 1 : w / ly;
+			for (k = 0; k < 3; k++)
+			{
+				float low = (1 - u) * ring[0].position[k] + u * ring[1].position[k];
+				float high = (1 - u) * ring[3].position[k] + u * ring[2].position[k];
+				dst[i][k] = (1 - w) * low + w * high + .0008f * p->n[k];
+			}
+		}
+		memcpy(q->position, dst[i], sizeof(v));
+		if (i % 3 == 2)
+		{
+			w16_delta(a, src[i - 1], src[i - 2]);
+			w16_delta(b, src[i], src[i - 2]);
+			if (!w14_cross_unit(n, a, b))
+				return 0;
+			w16_delta(a, dst[i - 1], dst[i - 2]);
+			w16_delta(b, dst[i], dst[i - 2]);
+			if (!w14_cross_unit(v, a, b) || w14_vdot(v, n) < .999f)
+				return 0;
+		}
+	}
+	return 1;
+}
+
 /* Build a physical outward-mounted (+n) beveled metallic bezel housing proud of the
  * wall around each additive Forerunner/Covenant light strip, with uniform physical
  * wall thickness around all 4 sides and the RT emitter recessed cleanly inside the rim. */
@@ -2840,6 +3217,8 @@ static int w14_frame(struct w14_fixture const *p, struct world_rt_source_mesh *m
 
 	/* Seat the additive RT emitter cleanly inside Ring 4 (+3.6mm proud of wall,
 	 * recessed ~2.5cm deep inside the raised metallic bezel with zero backing occlusion). */
+	if (p->split)
+		return w16_seat(p, g, ring[4], ux, uy, lx, ly);
 	for (j = 0; j < 2; j++)
 	{
 		f = p->faces[j];
@@ -2865,7 +3244,6 @@ static int w14_recess_glows(struct world_rt_source_mesh *mesh, struct world_rt_s
 	struct w14_fixture *list = NULL;
 	long metal[2] = {-1, -1}, i, j, n = 0, op = mesh->opaque_count, nt = mesh->triangle_count,
 		 nv = mesh->vertex_count, add;
-	unsigned char *used = NULL;
 	int *type = NULL, c, ok = 0;
 	char const *s;
 	struct world_rt_glow probe;
@@ -2887,9 +3265,7 @@ static int w14_recess_glows(struct world_rt_source_mesh *mesh, struct world_rt_s
 			metal[c] = j;
 	}
 	type = malloc(sizeof(*type) * g->material_count);
-	used = calloc(g->triangle_count, 1);
-	list = calloc(g->triangle_count / 2, sizeof(*list));
-	if (!type || !used || !list)
+	if (!type)
 		goto done;
 	for (i = 0; i < g->material_count; i++)
 	{
@@ -2900,24 +3276,7 @@ static int w14_recess_glows(struct world_rt_source_mesh *mesh, struct world_rt_s
 					  ? c
 					  : -1;
 	}
-	for (i = 0; i < g->triangle_count; i++)
-	{
-		c = type[g->triangle_materials[i]];
-		if (c < 0 || used[i])
-			continue;
-		for (j = i + 1; j < g->triangle_count && j < i + 512; j++)
-		{
-			if (g->triangle_materials[j] != g->triangle_materials[i] || used[j])
-				continue;
-			if (!w14_glow_pair(g, i, j, &list[n]))
-				continue;
-			used[i] = used[j] = 1;
-			list[n].metal = metal[c];
-			list[n].cov = c;
-			n++;
-			break;
-		}
-	}
+	n = w16_panels(g, type, metal, &list);
 	add = 32 * n;
 	if (!n || nt + add > WORLD_RT_MESH_TRIANGLES || nv + 64 * n > WORLD_RT_MESH_TRIANGLES ||
 		!world_rt_render_fits(nt + add, 0))
@@ -2967,7 +3326,6 @@ done:
 		world_rt_source_mesh_free(&dup);
 	}
 	free(list);
-	free(used);
 	free(type);
 	return ok;
 }

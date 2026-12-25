@@ -14229,6 +14229,14 @@ static int w15_fixture_id(const struct rt_handoff_asset_record *ha)
 		return 2;
 	if (!strcmp(ha->asset_id, "fixture-ground-r1"))
 		return 3;
+	if (!strcmp(ha->asset_id, "fixture-ceiling-large-r1"))
+		return 4;
+	if (!strcmp(ha->asset_id, "fixture-wall3-r1"))
+		return 5;
+	if (!strcmp(ha->asset_id, "fixture-red-point-light-r1") ||
+		!strcmp(ha->asset_id, "fixture-cyan-point-light-r1") ||
+		!strcmp(ha->asset_id, "fixture-green-point-light-r1"))
+		return 6;
 	return 0;
 }
 static int w15_frame_shader(int type, const char *name)
@@ -14236,6 +14244,10 @@ static int w15_frame_shader(int type, const char *name)
 	static const char *frames[] = {"", "levels/b30/devices/light fixtures/shaders/light frame",
 								   "levels/a50/devices/light_ceiling/shaders/light fixture metal",
 								   "levels/a50/devices/light_ground/shaders/light fixture ground"};
+	if (type == 4)
+		type = 2;
+	else if (type == 5 || type == 6)
+		type = 1;
 	return name && rt_mesh_refine_tag_hash(name) == rt_mesh_refine_tag_hash(frames[type]);
 }
 struct w15_caps
@@ -14289,7 +14301,13 @@ static int w15_prepare(struct w15_work *ctx, struct w15_caps *caps)
 		}
 	if (ctx->fixture == 1 && (count != 96 || solid != 184))
 		return 0;
-	if (ctx->fixture == 2 && (count != 32 || solid != 58))
+	/* Wall 3 and the three point housings carry separate area-light
+	 * charts. Roll only the metal edges and leave the emitters in place. */
+	if (ctx->fixture == 5)
+		return count == 72 && solid == 126;
+	if (ctx->fixture == 6)
+		return count == 86 && solid == 168;
+	if ((ctx->fixture == 2 || ctx->fixture == 4) && (count != 32 || solid != 58))
 		return 0;
 	if (ctx->fixture == 3 && solid != 144 && solid != 116 && solid != 28)
 		return 0;
@@ -14336,10 +14354,11 @@ static int w15_prepare(struct w15_work *ctx, struct w15_caps *caps)
 					lo = fmin(lo, d2);
 					hi = fmax(hi, d2);
 				}
-				int ceiling = ctx->fixture == 2;
-				double a = ceiling ? .38 : .22, b = ceiling ? .06 : .05;
+				/* The large sibling has a 3x slot facing down. */
+				int ceiling = ctx->fixture == 2, large = ctx->fixture == 4;
+				double a = large ? 1.14 : ceiling ? .38 : .22, b = large ? .18 : ceiling ? .06 : .05;
 				if (fabs(lo - b * b) < .00001 && fabs(hi - a * a - b * b) < .00001 &&
-					ctx->normal[t][ceiling ? 0 : 2] > .9)
+					(large ? -ctx->normal[t][2] : ctx->normal[t][ceiling ? 0 : 2]) > .9)
 					end = 1;
 			}
 			if (end)
@@ -14430,7 +14449,7 @@ static int w15_cap_face(struct w15_work *ctx, uint32_t t, struct w15_face *f, co
 	static const double depth[7] = {0, .00035, .0013, .00165, .002, .0047, .0054};
 	const double *center = caps->center[t], *n = caps->n[type - 1];
 	int div = ctx->fixture == 1 ? 6 : 1;
-	double scale = ctx->fixture == 1 ? 1. : .80;
+	double scale = ctx->fixture == 4 ? 2.4 : ctx->fixture == 1 ? 1. : .80;
 	double mid[3] = {0}, seat[3];
 	for (int k = 0; k < 3; k++)
 	{
