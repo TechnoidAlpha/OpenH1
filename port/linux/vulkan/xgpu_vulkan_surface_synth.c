@@ -37,7 +37,7 @@ Track 4 — Unified GPU PBR Surface Derivation Layer:
 #define SURFACE_HUMAN_RETRY_LIMIT 120u
 #define SURFACE_WEAPON_BAKES_PER_FRAME 4u
 #define SURFACE_WEAPON_RETRY_LIMIT 120u
-#define SURFACE_RETIRE_MAX 64u
+#define SURFACE_RETIRE_INITIAL_CAP 256u
 #define SURFACE_MAX_MIP_VIEWS 32u
 #define SURFACE_REPACK_MAX 16u
 #define SURFACE_FP_MATS_MAX 64u
@@ -206,7 +206,8 @@ static struct
 	VkPipelineLayout terrain_pipe_layout;
 	VkPipeline terrain_pipeline;
 	VkPipeline arch_pipeline;
-	struct synth_retire_entry retire[SURFACE_RETIRE_MAX];
+	struct synth_retire_entry *retire;
+	uint32_t retire_cap;
 #define F(name) PFN_##name name;
 	SYNTH_VK_FUNCTIONS(F)
 #undef F
@@ -676,10 +677,10 @@ static void synth_retire_drain(void)
 	uint64_t done;
 	uint32_t i;
 
-	if (!synth.vk_device)
+	if (!synth.vk_device || !synth.retire)
 		return;
 	done = xgpu_vulkan_completed();
-	for (i = 0; i < SURFACE_RETIRE_MAX; i++)
+	for (i = 0; i < synth.retire_cap; i++)
 	{
 		if (synth.retire[i].used && synth.retire[i].serial <= done)
 			synth_retire_destroy_slot(&synth.retire[i]);
@@ -689,29 +690,50 @@ static void synth_retire_drain(void)
 static void synth_retire_push(VkDescriptorPool pool, VkPipeline pipeline,
 	const VkImageView *views, uint32_t view_count, uint64_t serial)
 {
-	uint32_t i, slot = SURFACE_RETIRE_MAX;
-	uint64_t oldest = UINT64_MAX;
-	uint32_t oldest_idx = 0u;
+	uint64_t current_serial = xgpu_vulkan_serial();
+	uint32_t i, slot = UINT32_MAX;
+	uint64_t oldest_submitted = UINT64_MAX;
+	uint32_t oldest_submitted_idx = 0u;
 
 	synth_retire_drain();
-	for (i = 0; i < SURFACE_RETIRE_MAX; i++)
+	for (i = 0; i < synth.retire_cap; i++)
 	{
 		if (!synth.retire[i].used)
 		{
 			slot = i;
 			break;
 		}
-		if (synth.retire[i].serial < oldest)
+		if (synth.retire[i].serial < current_serial &&
+			synth.retire[i].serial < oldest_submitted)
 		{
-			oldest = synth.retire[i].serial;
-			oldest_idx = i;
+			oldest_submitted = synth.retire[i].serial;
+			oldest_submitted_idx = i;
 		}
 	}
-	if (slot == SURFACE_RETIRE_MAX)
+	if (slot == UINT32_MAX)
 	{
-		xgpu_vulkan_wait(oldest);
-		synth_retire_destroy_slot(&synth.retire[oldest_idx]);
-		slot = oldest_idx;
+		if (oldest_submitted < current_serial)
+		{
+			xgpu_vulkan_wait(oldest_submitted);
+			synth_retire_destroy_slot(&synth.retire[oldest_submitted_idx]);
+			slot = oldest_submitted_idx;
+		}
+		else
+		{
+			uint32_t new_cap = synth.retire_cap ? synth.retire_cap * 2u : SURFACE_RETIRE_INITIAL_CAP;
+			struct synth_retire_entry *grown = (struct synth_retire_entry *)realloc(
+				synth.retire, (size_t)new_cap * sizeof(*grown));
+			if (!grown)
+			{
+				host_logf(HOST_LOG_ERROR, "surface_synth: OOM growing retire queue to %u", new_cap);
+				return;
+			}
+			memset(grown + synth.retire_cap, 0,
+				(size_t)(new_cap - synth.retire_cap) * sizeof(*grown));
+			slot = synth.retire_cap;
+			synth.retire = grown;
+			synth.retire_cap = new_cap;
+		}
 	}
 	synth.retire[slot].used = 1;
 	synth.retire[slot].serial = serial;
@@ -797,7 +819,9 @@ static int surface_synth_compute_ready(void)
 		synth.arch_scan_done = 0;
 		synth.arch_baked = 0;
 		synth.arch_logged = 0;
-		memset(synth.retire, 0, sizeof(synth.retire));
+		free(synth.retire);
+		synth.retire = NULL;
+		synth.retire_cap = 0u;
 		synth.compute_ready = 0;
 		synth.compute_failed = 0;
 	}
