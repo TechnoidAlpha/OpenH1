@@ -7819,7 +7819,8 @@ static void surface_synth_reconstruct_frame(void)
 		if (dup)
 			continue;
 
-		prio = (info.is_arch ? 4u : 0u) + (src_bump ? 2u : 0u) + (info.alpha_tested ? 0u : 1u);
+		prio = ((info.domain == PBR_DOMAIN_SENV) ? 8u : 0u) +
+			(info.is_arch ? 4u : 0u) + (src_bump ? 2u : 0u) + (info.alpha_tested ? 0u : 1u);
 
 		/* Deduplicate within current pending job list (keep highest priority) */
 		for (i = 0u; i < job_count; i++)

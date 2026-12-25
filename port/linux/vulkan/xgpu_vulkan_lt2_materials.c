@@ -2767,14 +2767,30 @@ int xgpu_vulkan_lt2_material_reconstruct_info(uint32_t mat_id, struct xgpu_pbr_r
 		return 0;
 	hdr = pm->header;
 	domain = (hdr >> PBR_HDR_DOMAIN_SHIFT) & PBR_HDR_DOMAIN_MASK;
-	if (domain != PBR_DOMAIN_SENV)
-		return 0;
 	fam = (hdr >> PBR_HDR_ASTRA_FAM_SHIFT) & PBR_HDR_ASTRA_FAM_MASK;
-	/* Skip outdoor terrain/cliff/rock/flora (dedicated procedural PBR evaluators) */
-	if (fam == XGPU_SCENERY_FAMILY_TERRAIN || fam == XGPU_SCENERY_FAMILY_CLIFF ||
-		fam == XGPU_SCENERY_FAMILY_ROCK || fam == XGPU_SCENERY_FAMILY_FLORA_BARK ||
-		fam == XGPU_SCENERY_FAMILY_FLORA_LEAF)
+	if (domain == PBR_DOMAIN_SENV || domain == PBR_DOMAIN_SENV_ON_MODEL)
+	{
+		/* Skip outdoor terrain/cliff/rock/flora (dedicated procedural PBR evaluators) */
+		if (fam == XGPU_SCENERY_FAMILY_TERRAIN || fam == XGPU_SCENERY_FAMILY_CLIFF ||
+			fam == XGPU_SCENERY_FAMILY_ROCK || fam == XGPU_SCENERY_FAMILY_FLORA_BARK ||
+			fam == XGPU_SCENERY_FAMILY_FLORA_LEAF)
+			return 0;
+	}
+	else if (domain == PBR_DOMAIN_SOSO)
+	{
+		/* Extend Strike 1 to un-baked architectural scenery/doors/consoles only:
+		 * never touch foliage, dedicated Track 4 actor/vehicle/weapon families, or
+		 * materials with authored Sobel/POM relief maps. */
+		if ((flags & (PBR_MAT_FOLIAGE | PBR_MAT_HAS_RELIEF)) != 0u)
+			return 0;
+		if (fam != XGPU_SCENERY_FAMILY_NONE && fam != XGPU_SCENERY_FAMILY_ARCH &&
+			fam != XGPU_SCENERY_FAMILY_COV_SCENERY)
+			return 0;
+	}
+	else
+	{
 		return 0;
+	}
 	albedo_slot = pm->slots_01 & 0xFFFFu;
 	if ((flags & PBR_MAT_HAS_ALBEDO_MAP) == 0u || albedo_slot == 0u)
 		return 0;

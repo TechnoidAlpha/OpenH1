@@ -561,6 +561,8 @@ void arch_pbr_eval(
     vec3 n_out = geo_n;
     float var_bump_deriv = 0.0;
     float var_bump_mip   = 0.0;
+    float bump_cavity    = 0.0;
+    float bump_ridge     = 0.0;
     float var_lut        = 0.0;
 
     if (has_normal)
@@ -644,6 +646,19 @@ void arch_pbr_eval(
                 vec2 ds_x = (tx_xy - tc_xy) * bump_att;
                 vec2 ds_y = (ty_xy - tc_xy) * bump_att;
                 var_bump_deriv = 0.5 * (dot(ds_x, ds_x) + dot(ds_y, ds_y));
+
+                // Zero-VRAM rotation-invariant normal divergence (concave carved groove vs convex bevel edge):
+                // Strictly 0.0 on flat spans (preserves ARCH_MAT_POLISHED_FLOOR mirrors untouched); deepens
+                // carved crevices with physical AO/roughness and adds subtle specular edge-catch on raised ribs.
+                vec2 ux = norm_dx * inversesqrt(max(dot(norm_dx, norm_dx), 1.0e-10));
+                vec2 uy = norm_dy * inversesqrt(max(dot(norm_dy, norm_dy), 1.0e-10));
+                vec2 sc = vec2(tc_xy.x, is_dx_tan ? -tc_xy.y : tc_xy.y);
+                vec2 sx = vec2(tx_xy.x, is_dx_tan ? -tx_xy.y : tx_xy.y);
+                vec2 sy = vec2(ty_xy.x, is_dx_tan ? -ty_xy.y : ty_xy.y);
+                float b_div = (dot(sx - sc, ux) + dot(sy - sc, uy)) * bump_att;
+                float div_fade = 1.0 - smoothstep(0.015, 0.085, max(length(norm_dx), length(norm_dy)));
+                bump_cavity = smoothstep(0.055, 0.38, -b_div) * em_damp * div_fade;
+                bump_ridge  = smoothstep(0.055, 0.38,  b_div) * em_damp * div_fade;
             }
         }
 #endif
@@ -722,9 +737,10 @@ void arch_pbr_eval(
 
     // ---------- 4. Cavity AO & Retail Albedo Preservation (NEVER Repaint Bungie!) ----------
     float retail_ao = mix(1.0, 0.68, seam_depth * relief_w);
+    float bump_ao   = mix(1.0, 0.62, bump_cavity);
     float lut_ao_w  = (archetype == ARCH_MAT_CONCRETE_STONE || is_biomass) ? 0.55 : 0.38;
-    float total_ao  = clamp(retail_ao * mix(1.0, lut_ao, lut_ao_w) *
-        mix(1.0, cad_pom_ao, retail_is_specular ? 0.85 : 0.45), 0.45, 1.0);
+    float total_ao  = clamp(retail_ao * bump_ao * mix(1.0, lut_ao, lut_ao_w) *
+        mix(1.0, cad_pom_ao, retail_is_specular ? 0.85 : 0.45), 0.42, 1.0);
 
     // Subtle micro-grain albedo breakup from LUT (stronger on flat concrete/stone roofs, delicate on metals)
     float lut_alb_w = (archetype == ARCH_MAT_CONCRETE_STONE) ? 0.38
@@ -1112,6 +1128,16 @@ void arch_pbr_eval(
     // Subtle 2K CAD bevel edge-catch micro-polish (only on machined specular edges; matte recesses stay rough)
     if (has_cad_relief && edge_ridge > 0.01)
         out_roughness = clamp(out_roughness - 0.055 * edge_ridge, r_floor, r_ceil);
+
+    // Retail/Strike-1 carved-groove roughness & raised-bevel edge-catch (strictly 0 on flat floor spans)
+    if (bump_cavity > 0.005)
+        out_roughness = clamp(out_roughness + 0.14 * bump_cavity, r_floor, r_ceil);
+    if (bump_ridge > 0.005 && retail_is_specular &&
+        archetype != ARCH_MAT_POLISHED_FLOOR && archetype != ARCH_MAT_CONCRETE_STONE)
+    {
+        out_roughness = clamp(out_roughness - 0.065 * bump_ridge, r_floor, r_ceil);
+        alloy_f0 = clamp(alloy_f0 * (1.0 + 0.10 * bump_ridge), vec3(0.0), vec3(1.0));
+    }
 
     // Exact combined Kaplanyan-Hill (2016) + Toksvig normal-variance specular AA over the FINAL
     // combined normal (geometry curvature + retail bump Jacobian + dead-zoned mip variance +

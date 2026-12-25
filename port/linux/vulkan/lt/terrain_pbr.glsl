@@ -2774,10 +2774,16 @@ void cliff_pbr_eval(int quality, int profile, vec3 p, vec3 face_n, vec3 base_n, 
 
     if (TERR_SPEC_CLIFF(0) && profile == 0)
     {
-        // COASTAL_SANDSTONE (b30, deathisland cliffs): warm stratified coastal ochre beds + wet waterline base
-        vec3 band_lo = vec3(0.76, 0.70, 0.64);
-        vec3 band_hi = vec3(1.18, 1.10, 0.96);
-        col *= mix(band_lo, band_hi, strata_comb);
+        // COASTAL_SANDSTONE (b30, deathisland cliffs): warm stratified coastal ochre/buff beds + wet waterline base
+        // Luminance-balanced with shadowed coastal rock floor (matching profile 1/3) so shaded cliffs flanking
+        // bright Forerunner structures stay rich stratified stone instead of crushing to muddy black.
+        float y = dot(base, vec3(0.27, 0.62, 0.11));
+        float luma_bal = clamp(pow(0.16 / max(y, 0.016), 0.28), 0.82, 1.48);
+        vec3 band_lo = vec3(0.80, 0.73, 0.66);
+        vec3 band_hi = vec3(1.22, 1.13, 0.98);
+        col *= luma_bal * mix(band_lo, band_hi, strata_comb);
+        vec3 shade_floor = base * luma_bal * vec3(0.58, 0.54, 0.49) * (1.0 - 0.40 * ndl_wall);
+        col = max(col, shade_floor);
         float z_above_m = (p.z - water_z) * TERR_WU_TO_M;
         float wet_base = (1.0 - smoothstep(-0.04, 0.72, z_above_m + 0.08 * macro.x)) * smoothstep(-1.5, -0.05, z_above_m);
         vec3 wet_cliff = pow(max(col, vec3(0.001)), vec3(1.35)) * vec3(0.46, 0.50, 0.54);
