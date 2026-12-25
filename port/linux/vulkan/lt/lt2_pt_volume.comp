@@ -115,13 +115,17 @@ vec3 vol_eval_sun_shafts(vec3 eye, vec3 v, float dist, ivec2 pixel, inout bool h
     vec3 sdir = s_sun_dir;
     float cone_min = s_cone_min;
     float mu = dot(v, sdir);
-    if (mu <= cone_min)
+    // Support both golden forward Mie sun shafts (mu > cone_min) AND subtle side-lit diagonal
+    // crepuscular sunbeams slicing past canyon walls & monolith doorways (mu in [-0.18 .. cone_min],
+    // strictly gated to finite geometry dist < 90 wu so open empty sky never washes out milky!).
+    float side_w = (dist < 90.0) ? (smoothstep(-0.18, cone_min + 0.12, mu) * 0.26) : 0.0;
+    if (mu <= cone_min && side_w <= 1.0e-4)
         return vec3(0.0);
 
-    // Excess forward Mie lobe above froxel grid baseline (strictly energy-conserving, zero double-fogging!)
+    // Excess forward Mie lobe above froxel grid baseline + physical shadowed side-lit crepuscular lobe
     float hg = pt_media_hg_phase(mu, s_mie_g);
     float mie_raw = max(hg - 0.62, 0.0) * smoothstep(cone_min, cone_min + 0.18, mu);
-    float mie = mie_raw / (1.0 + 0.24 * mie_raw);
+    float mie = mie_raw / (1.0 + 0.24 * mie_raw) + side_w;
     if (!(mie > 1.0e-4))
         return vec3(0.0);
 
@@ -689,8 +693,9 @@ void main()
                     vec3 r11 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, sc11, 1.0));
                     float max_mu = max(max(dot(r00, sdir), dot(r10, sdir)),
                                        max(dot(r01, sdir), dot(r11, sdir)));
-                    // Conservative -0.03 margin strictly encloses all interior rays of an 8x8 tile.
-                    if (max_mu > cone_min - 0.03)
+                    // Conservative -0.22 tile threshold encloses both forward Mie and side-lit diagonal
+                    // crepuscular sunbeams (e.g. sunlight slicing across monolith doorways & canyon walls).
+                    if (max_mu > -0.22)
                     {
                         float d_atmo = clamp(own.atmo_params.z, 0.0, 1.0);
                         float atmo_range = max(own.atmo_params.y - own.atmo_params.x, 20.0);

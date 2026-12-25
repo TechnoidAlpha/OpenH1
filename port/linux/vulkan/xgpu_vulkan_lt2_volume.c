@@ -1691,21 +1691,21 @@ static void volume_biome_profile_get(uint32_t biome, float day_factor, int dense
 		{
 			0.25f, 0.78f,
 			{ 0.84f, 0.99f, 1.18f }, { 1.14f, 1.04f, 0.88f },
-			0.30f, 0.24f, 0.85f, 8.0f, 0.18f, 22.0f, 260.0f, 0.54f
+			0.42f, 0.24f, 0.85f, 8.0f, 0.18f, 22.0f, 260.0f, 0.54f
 		},
 		/* DESERT / CANYON (bloodgulch sunlit, a50 night auto-adapted below): higher warm dust scale
 		 * height & golden aerial perspective separating foreground, midground, and canyon ridges */
 		{
 			0.26f, 0.79f,
 			{ 1.06f, 0.97f, 0.92f }, { 1.22f, 1.03f, 0.80f },
-			0.32f, 0.24f, 0.65f, 18.0f, 0.20f, 18.0f, 250.0f, 0.48f
+			0.44f, 0.24f, 0.65f, 18.0f, 0.20f, 18.0f, 250.0f, 0.48f
 		},
 		/* FOREST / VALLEY (a30, timberland, beavercreek; c10 dense swamp auto-adapted below):
 		 * crisp temperate Rayleigh zenith with soft humid valley mist for distant Forerunner monoliths */
 		{
 			0.24f, 0.75f,
 			{ 0.86f, 0.99f, 1.15f }, { 1.12f, 1.02f, 0.86f },
-			0.28f, 0.26f, 0.72f, 14.0f, 0.19f, 20.0f, 260.0f, 0.44f
+			0.40f, 0.26f, 0.72f, 14.0f, 0.19f, 20.0f, 260.0f, 0.44f
 		},
 		/* SNOW (b40, c40 outdoor, sidewinder, icefields): crisp high-altitude cold-azure aerial
 		 * perspective (dense chasm snow fog auto-preserved conservatively below for b40 BSP 0) */

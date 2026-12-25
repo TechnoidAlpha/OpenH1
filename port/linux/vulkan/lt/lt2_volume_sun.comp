@@ -982,6 +982,15 @@ vec3 volume_beams(ivec2 pixel, ivec2 texel, float seen)
                 e *= smoothstep(0.06, 0.42, d);
 
             float sigma = LT2_BEAM_AIR * dens_scale, transmittance = 1.0;
+            if (!has_gel && !is_flashlight)
+            {
+                // Subtle 3D world-space atmospheric dust wisps (zero texture fetches, 4 ALU ops)
+                // so indoor temple/ship light cones read as suspended air & dust, never flat plastic.
+                float dust_wisp = sin(x.x * 1.35 + sin(x.y * 0.92 + x.z * 0.68)) *
+                                  cos(x.y * 1.18 - sin(x.z * 1.07 + x.x * 0.54));
+                float dust_fine = sin(x.x * 3.70 + x.z * 2.90) * cos(x.y * 3.30 - x.z * 2.40);
+                sigma *= clamp(0.86 + 0.22 * dust_wisp + 0.08 * dust_fine, 0.60, 1.24);
+            }
             if (fogged)
             {
                 float ang_lo = mix(a0, a1, float(k) / float(steps));

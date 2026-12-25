@@ -2158,16 +2158,27 @@ static void lt2_bake_object_glows(struct xgpu_vulkan_lt2_frame *frame)
 	}
 }
 
-/* Match emissive lamp lens materials that emit real volumetric spotlight cones
- * (b40_foglight, b40_spotlight, b30 area lights) and return cone parameters. */
+/* Match emissive lamp lens materials that emit real volumetric spotlight cones across all
+ * 3 factions (UNSC ship ceilings/beacons, Forerunner temple ceilings/sconces, Covenant cruisers)
+ * and return physically calibrated cone parameters. */
 static int lt2_bake_volume_spot_material(uint32_t material, float *outer_cos, float *inner_cos,
 	float *range, float *density)
 {
 	const char *name = xgpu_vulkan_lt2_material_name(material);
+	char folded[256];
+	size_t i;
 
 	if (!name || !*name)
 		return 0;
-	if (strstr(name, "b40_foglampsource"))
+	for (i = 0; i + 1 < sizeof(folded) && name[i]; i++)
+	{
+		unsigned char c = (unsigned char)name[i];
+		folded[i] = (c == '\\') ? '/' : (char)((c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c);
+	}
+	folded[i] = '\0';
+
+	/* Existing b40 volumetric spotlight fixtures */
+	if (strstr(folded, "b40_foglampsource"))
 	{
 		*outer_cos = 0.875f; /* ~29 deg half-angle */
 		*inner_cos = 0.975f; /* ~13 deg */
@@ -2175,7 +2186,7 @@ static int lt2_bake_volume_spot_material(uint32_t material, float *outer_cos, fl
 		*density = 4.50f;
 		return 1;
 	}
-	if (strstr(name, "b40_smalllightsource"))
+	if (strstr(folded, "b40_smalllightsource"))
 	{
 		*outer_cos = 0.895f; /* ~26 deg half-angle */
 		*inner_cos = 0.980f; /* ~11 deg */
@@ -2183,7 +2194,7 @@ static int lt2_bake_volume_spot_material(uint32_t material, float *outer_cos, fl
 		*density = 3.50f;
 		return 1;
 	}
-	if (strstr(name, "b40_flashlight") || strstr(name, "b40_foglamp_50a"))
+	if (strstr(folded, "b40_flashlight") || strstr(folded, "b40_foglamp_50a"))
 	{
 		*outer_cos = 0.870f;
 		*inner_cos = 0.970f;
@@ -2191,12 +2202,85 @@ static int lt2_bake_volume_spot_material(uint32_t material, float *outer_cos, fl
 		*density = 2.80f;
 		return 1;
 	}
-	if (strstr(name, "light fixtures/shaders/area lights"))
+	if (strstr(folded, "light fixtures/shaders/area lights"))
 	{
-		*outer_cos = 0.820f; /* ~35 deg half-angle */
+		*outer_cos = 0.840f; /* ~33 deg half-angle */
+		*inner_cos = 0.960f;
+		*range = 16.0f;
+		*density = 12.0f;
+		return 1;
+	}
+
+	/* UNSC shipboard ceiling fixtures & emergency beacons (a10 Pillar of Autumn, d40 The Maw) */
+	if (strstr(folded, "volume light hot") || strstr(folded, "halogen on"))
+	{
+		*outer_cos = 0.860f; /* ~31 deg */
+		*inner_cos = 0.965f;
+		*range = 16.0f;
+		*density = 14.0f;
+		return 1;
+	}
+	if (strstr(folded, "flourescent") || strstr(folded, "fluorescent"))
+	{
+		*outer_cos = 0.830f; /* ~34 deg overhead louver cone */
 		*inner_cos = 0.955f;
-		*range = 14.0f;
-		*density = 2.20f;
+		*range = 12.0f;
+		*density = 8.5f;
+		return 1;
+	}
+	if (strstr(folded, "steel light") || strstr(folded, "light siren") ||
+		strstr(folded, "hazard light on") || strstr(folded, "red light dim"))
+	{
+		*outer_cos = 0.820f; /* ~35 deg */
+		*inner_cos = 0.950f;
+		*range = 12.0f;
+		*density = 10.0f;
+		return 1;
+	}
+
+	/* Forerunner temple overhead shafts, wall sconces & corridor emitters (b30, a30, c10, c20, c40) */
+	if (strstr(folded, "light bright overhead") || strstr(folded, "light bright white") ||
+		strstr(folded, "c20 light bright white"))
+	{
+		*outer_cos = 0.855f; /* ~31 deg collimated temple shaft */
+		*inner_cos = 0.965f;
+		*range = 22.0f;
+		*density = 13.5f;
+		return 1;
+	}
+	if (strstr(folded, "light pin bright"))
+	{
+		*outer_cos = 0.865f; /* ~30 deg */
+		*inner_cos = 0.970f;
+		*range = 16.0f;
+		*density = 13.0f;
+		return 1;
+	}
+	if (strstr(folded, "light dim blue") || strstr(folded, "c20 light dim ") ||
+		strstr(folded, "c20 light fuzzyblue") || strstr(folded, "c20light_"))
+	{
+		*outer_cos = 0.830f;
+		*inner_cos = 0.955f;
+		*range = 16.0f;
+		*density = 9.0f;
+		return 1;
+	}
+
+	/* Covenant cruiser overhead downlights & corridor beams (a50 Truth & Reconciliation, d20 Keyes) */
+	if (strstr(folded, "covenant light bright white") || strstr(folded, "covenant light 40 white"))
+	{
+		*outer_cos = 0.855f; /* ~31 deg */
+		*inner_cos = 0.965f;
+		*range = 18.0f;
+		*density = 13.0f;
+		return 1;
+	}
+	if (strstr(folded, "covenant light dim blue") || strstr(folded, "covenant light dim white"))
+	{
+		*outer_cos = 0.825f;
+		*inner_cos = 0.955f;
+		*range = 15.0f;
+		*density = 9.0f;
 		return 1;
 	}
 	return 0;

@@ -1060,11 +1060,11 @@ void arch_pbr_eval(
     }
 
     // Measured material response on opaque, unlit metal sheets only.
-    // Keep authored recess finishes and the shared specular AA below.
+    // Keep authored recess finishes, polished floors (b30/b40/c20/c40 mirror reflections), and specular AA.
     float arch_film = 0.;
     if (faction <= ARCH_FACTION_COVENANT && archetype <= ARCH_MAT_COPPER_ALLOY &&
-        archetype != ARCH_MAT_CONCRETE_STONE && !cutout && em_peak <= 0. &&
-        !has_finish_recess && finish_w > 0.)
+        archetype != ARCH_MAT_POLISHED_FLOOR && archetype != ARCH_MAT_CONCRETE_STONE &&
+        !cutout && em_peak <= 0. && !has_finish_recess && finish_w > 0.)
     {
         float y = dot(t0_rgb, vec3(.25,.625,.125));
         float groove = clamp(seam_depth*relief_w + .58*(1.-smoothstep(.055,.24,y)),0.,1.);
