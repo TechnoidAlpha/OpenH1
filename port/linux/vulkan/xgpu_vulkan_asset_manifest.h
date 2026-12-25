@@ -47,7 +47,7 @@ Onboarding a new Astra study (Chief R9, Elites, Grunts, Flood, Spirit, Bumblebee
 /* Valid ID ranges for automated validation and compile-time checks */
 #define XGPU_ASSET_RECIPE_ID_MIN           ((uint32_t)XGPU_SURFACE_SYNTH_CYBORG_ARMOR_HANDS)
 #define XGPU_ASSET_RECIPE_ID_MAX           ((uint32_t)XGPU_SURFACE_SYNTH_COVENANT_LUMINOUS)
-#define XGPU_ASSET_FAMILY_MAX              XGPU_SCENERY_FAMILY_LANDMARKS
+#define XGPU_ASSET_FAMILY_MAX              XGPU_SCENERY_FAMILY_FINALE
 #define XGPU_ASSET_HUMAN_PROFILE_MAX_ID    XGPU_SCENERY_HUMAN_TEETH
 #define XGPU_ASSET_CHIEF_BAKE_COUNT        1u
 #define XGPU_ASSET_ELITE_BAKE_COUNT        5u
@@ -68,6 +68,8 @@ Onboarding a new Astra study (Chief R9, Elites, Grunts, Flood, Spirit, Bumblebee
 #define XGPU_ASSET_SPECIALS_BAKE_COUNT     3u
 #define XGPU_ASSET_OBJECTIVES_BAKE_COUNT   4u
 #define XGPU_ASSET_LANDMARKS_BAKE_COUNT    4u
+#define XGPU_ASSET_SHIP_INTERIORS_BAKE_COUNT 3u
+#define XGPU_ASSET_FINALE_BAKE_COUNT       4u
 
 /* Canonical family & human profile ID snapshots for cross-header _Static_assert checks */
 #define XGPU_ASSET_MANIFEST_FAM_FRAG_GRENADE        6u
@@ -101,6 +103,9 @@ Onboarding a new Astra study (Chief R9, Elites, Grunts, Flood, Spirit, Bumblebee
 #define XGPU_ASSET_MANIFEST_FAM_SPECIALS            40u
 #define XGPU_ASSET_MANIFEST_FAM_OBJECTIVES          41u
 #define XGPU_ASSET_MANIFEST_FAM_LANDMARKS           42u
+#define XGPU_ASSET_MANIFEST_FAM_SHIP_INTERIORS      43u
+#define XGPU_ASSET_MANIFEST_FAM_ARENA_PROPS         44u
+#define XGPU_ASSET_MANIFEST_FAM_FINALE              45u
 
 #define XGPU_ASSET_MANIFEST_HUMAN_PROF_MARINE_HELMET 0u
 #define XGPU_ASSET_MANIFEST_HUMAN_PROF_MARINE_ARMS   2u
@@ -717,6 +722,33 @@ static const struct xgpu_asset_study_manifest xgpu_asset_study_manifest[] = {
 		XGPU_ASSET_BAKE_BAKED_TOKSVIG,
 		XGPU_ASSET_FLAG_BAKED_TOKSVIG,
 		8u /* 4 2x2 pairs (UNSC & Forerunner doors, consoles, bridge, Library) x 2 slots */
+	},
+	{
+		"ship-interiors-r1",
+		"Covenant Ship Interiors R1",
+		XGPU_SCENERY_FAMILY_SHIP_INTERIORS,
+		XGPU_ASSET_BUCKET_ACTORS_FP,
+		XGPU_ASSET_BAKE_BAKED_TOKSVIG,
+		XGPU_ASSET_FLAG_BAKED_TOKSVIG,
+		6u /* 3 2x1 pairs (A50/D20/C10/Damnation doors, ceiling/ground lamps, pipe) x 2 slots */
+	},
+	{
+		"arena-props-r1",
+		"Arena Props R1",
+		XGPU_SCENERY_FAMILY_ARENA_PROPS,
+		XGPU_ASSET_BUCKET_ACTORS_FP,
+		XGPU_ASSET_BAKE_PROCEDURAL_3D,
+		XGPU_ASSET_FLAG_NONE,
+		0u /* 0 slots: textureless alert siren lenses (Wizard, A10, D40) */
+	},
+	{
+		"finale-r1",
+		"Campaign Finale R1",
+		XGPU_SCENERY_FAMILY_FINALE,
+		XGPU_ASSET_BUCKET_ACTORS_FP,
+		XGPU_ASSET_BAKE_BAKED_TOKSVIG,
+		XGPU_ASSET_FLAG_BAKED_TOKSVIG,
+		8u /* 4 pairs (Destroyed Halo, Index, A10/B40/C10 props + 2 textureless Maw lenses) x 2 slots */
 	},
 };
 

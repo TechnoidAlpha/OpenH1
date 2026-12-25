@@ -53,6 +53,9 @@ EXPECTED_STUDIES = {
     "Specials Pack R1",
     "Objectives & Supplies R1",
     "Campaign Landmarks R1",
+    "Covenant Ship Interiors R1",
+    "Arena Props R1",
+    "Campaign Finale R1",
 }
 
 EXPECTED_HUMAN_PROFILE_IDS = {0, 2, 3, 4, 5, 6, 7, 8}
@@ -165,6 +168,9 @@ int main(void)
     printf("    \\"family_specials\\": %u,\\n", XGPU_SCENERY_FAMILY_SPECIALS);
     printf("    \\"family_objectives\\": %u,\\n", XGPU_SCENERY_FAMILY_OBJECTIVES);
     printf("    \\"family_landmarks\\": %u,\\n", XGPU_SCENERY_FAMILY_LANDMARKS);
+    printf("    \\"family_ship_interiors\\": %u,\\n", XGPU_SCENERY_FAMILY_SHIP_INTERIORS);
+    printf("    \\"family_arena_props\\": %u,\\n", XGPU_SCENERY_FAMILY_ARENA_PROPS);
+    printf("    \\"family_finale\\": %u,\\n", XGPU_SCENERY_FAMILY_FINALE);
     printf("    \\"chief_bake_count\\": %u,\\n", XGPU_ASSET_CHIEF_BAKE_COUNT);
     printf("    \\"elite_bake_count\\": %u,\\n", XGPU_ASSET_ELITE_BAKE_COUNT);
     printf("    \\"grunt_bake_count\\": %u,\\n", XGPU_ASSET_GRUNT_BAKE_COUNT);
@@ -184,6 +190,8 @@ int main(void)
     printf("    \\"specials_bake_count\\": %u,\\n", XGPU_ASSET_SPECIALS_BAKE_COUNT);
     printf("    \\"objectives_bake_count\\": %u,\\n", XGPU_ASSET_OBJECTIVES_BAKE_COUNT);
     printf("    \\"landmarks_bake_count\\": %u,\\n", XGPU_ASSET_LANDMARKS_BAKE_COUNT);
+    printf("    \\"ship_interiors_bake_count\\": %u,\\n", XGPU_ASSET_SHIP_INTERIORS_BAKE_COUNT);
+    printf("    \\"finale_bake_count\\": %u,\\n", XGPU_ASSET_FINALE_BAKE_COUNT);
     printf("    \\"chief_bake_size\\": %u,\\n", XGPU_SURFACE_SYNTH_CHIEF_BAKE_SIZE);
     printf("    \\"human_profile_max_id\\": %u,\\n", XGPU_ASSET_HUMAN_PROFILE_MAX_ID);
     printf("    \\"human_bake_size\\": %u,\\n", XGPU_SURFACE_SYNTH_HUMAN_BAKE_SIZE);
@@ -349,7 +357,7 @@ def test_study_manifest_invariants(manifest_data):
     c = manifest_data["constants"]
     studies = manifest_data["studies"]
 
-    assert len(studies) == 34
+    assert len(studies) == 37
     assert {s["study_name"] for s in studies} == EXPECTED_STUDIES
 
     seen_slugs = set()
@@ -546,6 +554,27 @@ def test_study_manifest_invariants(manifest_data):
     assert landmarks["bake_mode"] == 1
     assert landmarks["bake_slots_reserved"] == c["landmarks_bake_count"] * c["slots_per_bake"] == 8
 
+    ship_interiors = by_name["Covenant Ship Interiors R1"]
+    assert ship_interiors["asset_slug"] == "ship-interiors-r1"
+    assert ship_interiors["scenery_family"] == c["family_ship_interiors"] == 43
+    assert ship_interiors["shade_bucket"] == 5
+    assert ship_interiors["bake_mode"] == 1
+    assert ship_interiors["bake_slots_reserved"] == c["ship_interiors_bake_count"] * c["slots_per_bake"] == 6
+
+    arena_props = by_name["Arena Props R1"]
+    assert arena_props["asset_slug"] == "arena-props-r1"
+    assert arena_props["scenery_family"] == c["family_arena_props"] == 44
+    assert arena_props["shade_bucket"] == 5
+    assert arena_props["bake_mode"] == 0
+    assert arena_props["bake_slots_reserved"] == 0
+
+    finale = by_name["Campaign Finale R1"]
+    assert finale["asset_slug"] == "finale-r1"
+    assert finale["scenery_family"] == c["family_finale"] == 45
+    assert finale["shade_bucket"] == 5
+    assert finale["bake_mode"] == 1
+    assert finale["bake_slots_reserved"] == c["finale_bake_count"] * c["slots_per_bake"] == 8
+
 
 def test_track4_bindless_slot_budget(manifest_data):
     c = manifest_data["constants"]
@@ -581,6 +610,8 @@ def test_track4_bindless_slot_budget(manifest_data):
     specials_slots = c["specials_bake_count"] * c["slots_per_bake"]
     objectives_slots = c["objectives_bake_count"] * c["slots_per_bake"]
     landmarks_slots = c["landmarks_bake_count"] * c["slots_per_bake"]
+    ship_interiors_slots = c["ship_interiors_bake_count"] * c["slots_per_bake"]
+    finale_slots = c["finale_bake_count"] * c["slots_per_bake"]
     total_slots = (
         fp_slots
         + human_slots
@@ -603,8 +634,10 @@ def test_track4_bindless_slot_budget(manifest_data):
         + specials_slots
         + objectives_slots
         + landmarks_slots
+        + ship_interiors_slots
+        + finale_slots
     )
-    assert total_slots == 164
+    assert total_slots == 178
     assert total_slots <= c["bindless_budget"], (
         f"Track 4 bindless slot overflow: {total_slots} > {c['bindless_budget']}"
     )

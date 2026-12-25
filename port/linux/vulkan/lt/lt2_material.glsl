@@ -97,6 +97,9 @@
 #define PT_MAT_SCENERY_FAMILY_SPECIALS    40u
 #define PT_MAT_SCENERY_FAMILY_OBJECTIVES  41u
 #define PT_MAT_SCENERY_FAMILY_LANDMARKS   42u
+#define PT_MAT_SCENERY_FAMILY_SHIP_INTERIORS 43u
+#define PT_MAT_SCENERY_FAMILY_ARENA_PROPS 44u
+#define PT_MAT_SCENERY_FAMILY_FINALE      45u
 
 bool lt2_material_specular_tint(uint material, out vec3 tint)
 {

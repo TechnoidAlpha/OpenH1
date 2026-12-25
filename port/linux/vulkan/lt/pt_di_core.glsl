@@ -522,19 +522,19 @@ bool di_eval_sun_ray(PtVertex v, ivec2 pixel, uint s,
         //   - Zero ambient fill: di_vis multiplies sd by 0 when sun ray is occluded -> rich deep forest
         //     green in shadow and living sunlit chlorophyll glow in direct sun!
         float r_share = 1.0 - t_share;
-        float v_back = pow(max(dot(v.v, -l_dir), 0.0), 3.0);
-        vec3 chloro_sss = vec3(0.95, 1.32, 0.42);
+        float v_back = pow(max(dot(v.v, -l_dir), 0.0), 2.5);
+        vec3 chloro_sss = vec3(1.12, 1.58, 0.36);
         if (front_sun)
         {
             float wrap_front = max(0.0, (nl + 0.25) / 1.25);
             float front_term = mix(max(nl, 0.0), wrap_front, 0.45) * r_share;
-            vec3 back_sss = chloro_sss * (t_share * (0.28 + 0.92 * v_back));
+            vec3 back_sss = chloro_sss * (t_share * (0.35 + 1.35 * v_back));
             sd = sun_col * (vec3(front_term) + back_sss) * pt_diffuse_share(v, l_dir);
         }
         else
         {
-            float back_wrap = max(0.0, (-nl + 0.35) / 1.35);
-            vec3 back_sss = chloro_sss * (t_share * (0.55 * back_wrap + 0.95 * v_back));
+            float back_wrap = max(0.0, (-nl + 0.38) / 1.38);
+            vec3 back_sss = chloro_sss * (t_share * (0.72 * back_wrap + 1.65 * v_back));
             sd = sun_col * back_sss * pt_diffuse_share(v, -l_dir);
         }
     }
@@ -789,7 +789,9 @@ void di_emit_bounce_rays(PtVertex v, inout vec3 origin, ivec2 pixel,
                 {
                     float tl = (v.owner == 0u) ? min(wf_lift(v.p), 0.0012) : wf_lift(v.p);
                     origin = v.p - v.face * tl;
-                    weight = v.diffuse * pt_diffuse_share(v, -ray) / (1.0 - chance);
+                    // Chlorophyll-filtered back-hemisphere transmission lets backlit canopy leaves
+                    // glow warm translucent green from bright sky and sunlit neighboring fronds.
+                    weight = v.diffuse * vec3(1.05, 1.38, 0.52) * pt_diffuse_share(v, -ray) / (1.0 - chance);
                 }
                 else
                     weight = v.diffuse * pt_diffuse_share(v, ray) / (1.0 - chance);

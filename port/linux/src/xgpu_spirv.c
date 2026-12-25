@@ -6444,7 +6444,7 @@ static unsigned int linearize_result(struct module *m, unsigned char mode, unsig
 			constant_splat(m, 3, 1.0f / 2.2f)), alpha);
 	if (mode == XGPU_SPIRV_LINEAR_DOUBLE_MUL)
 	{
-		unsigned int factor = double_multiply_factor(m, pos, 0.12f, 1.15f);
+		unsigned int factor = double_multiply_factor(m, pos, 0.72f, 1.45f);
 		unsigned int doubled_a = fclamp(m, 1, fmul(m, 1, fmax_scalar(m, 1, alpha, 0.0f),
 			constant_float(m, 2.0f)), 0.0f, 1.0f);
 
@@ -6928,10 +6928,10 @@ static void decal_outputs(struct module *m, int mode, unsigned int result, unsig
 			unsigned int pos_a = fmax_scalar(m, 1, fsub(m, 1, raw2_a, constant_float(m, 1.045f)), 0.0f);
 			unsigned int neg_a = fmax_scalar(m, 1, fsub(m, 1, constant_float(m, 0.955f), raw2_a), 0.0f);
 			unsigned int mask_val = fclamp(m, 1, fsub(m, 1, fadd(m, 1, one, fmul(m, 1, pos_a,
-				constant_float(m, 0.06f))), fmul(m, 1, neg_a, constant_float(m, 1.0f / 0.955f))), 0.0f, 1.06f);
+				constant_float(m, 0.72f))), fmul(m, 1, neg_a, constant_float(m, 1.0f / 0.955f))), 0.0f, 1.37f);
 			unsigned int neutral_rgb, neutral_a;
 
-			factor = double_multiply_factor(m, colour, 0.06f, 1.06f);
+			factor = double_multiply_factor(m, colour, 0.72f, 1.37f);
 			mask = mask_val;
 			neutral_rgb = op1(m, OP_ALL, m->t_bool,
 				op2(m, OP_F_ORD_LESS_THAN_EQUAL, m->t_bv3,
@@ -6947,7 +6947,16 @@ static void decal_outputs(struct module *m, int mode, unsigned int result, unsig
 			factor = fadd(m, 3, splat(m, 3, fsub(m, 1, one, alpha)), fmul(m, 3, colour, splat(m, 3, alpha)));
 			mask = one;
 		}
-		factor = vec4_of(m, ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, factor, 0.0f), gamma), one);
+		{
+			unsigned int lin_factor = ext2(m, GLSL_POW, m->t_v3, fmax_scalar(m, 3, factor, 0.0f), gamma);
+
+			if (mode == XGPU_SPIRV_DECAL_DOUBLE_MULTIPLY)
+			{
+				lin_factor = fclamp(m, 3, fmul(m, 3, lin_factor, constant_splat(m, 3, 0.5f)), 0.0f, 1.0f);
+				mask = fclamp(m, 1, fmul(m, 1, mask, constant_float(m, 0.5f)), 0.0f, 1.0f);
+			}
+			factor = vec4_of(m, lin_factor, one);
+		}
 		store(m, albedo, factor);
 		store(m, decal[0], factor);
 		store(m, decal[1], splat(m, 4, mask));

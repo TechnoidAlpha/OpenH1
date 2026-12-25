@@ -1485,6 +1485,83 @@ uint32_t xgpu_vulkan_scenery_classify_shader_ex(const char *name, uint32_t map_b
 			return XGPU_SCENERY_FAMILY_LANDMARKS;
 		}
 	}
+	if ((strncmp(folded, "levels/a50/devices/", 19) == 0 ||
+		 strncmp(folded, "cinematics/scenery/pipe/", 24) == 0) &&
+		scenery_env_enabled("HALO_SHIP_INTERIORS_R1"))
+	{
+		uint32_t prof = UINT32_MAX;
+
+		if (strcmp(folded, "levels/a50/devices/small door/shaders/covenant small door") == 0)
+			prof = XGPU_SCENERY_SH9_SMALL_DOOR;
+		else if (strcmp(folded, "levels/a50/devices/mustering_door/shaders/mustering door") == 0)
+			prof = XGPU_SCENERY_SH9_MUSTERING_DOOR;
+		else if (strcmp(folded, "levels/a50/devices/light_ceiling/shaders/light fixture metal") == 0)
+			prof = XGPU_SCENERY_SH9_LIGHT_CEILING;
+		else if (strcmp(folded, "levels/a50/devices/light_ground/shaders/light fixture ground") == 0)
+			prof = XGPU_SCENERY_SH9_LIGHT_GROUND;
+		else if (strcmp(folded, "levels/a50/devices/small door/shaders/floor levels symbols") == 0)
+			prof = XGPU_SCENERY_SH9_FLOOR_SYMBOLS;
+		else if (strcmp(folded, "cinematics/scenery/pipe/shaders/pipe") == 0)
+			prof = XGPU_SCENERY_SH9_PIPE;
+		if (prof != UINT32_MAX)
+		{
+			if (out_profile)
+				*out_profile = prof;
+			return XGPU_SCENERY_FAMILY_SHIP_INTERIORS;
+		}
+	}
+	if ((strcmp(folded, "levels/test/wizard/devices/wiz_alert_light/wizard light siren") == 0 ||
+		 strcmp(folded, "levels/a10/shaders/light siren") == 0) &&
+		scenery_env_enabled("HALO_ARENA_PROPS_R1"))
+	{
+		if (out_profile)
+			*out_profile = (folded[7] == 't') ? XGPU_SCENERY_AR9_WIZARD_SIREN : XGPU_SCENERY_AR9_A10_SIREN;
+		return XGPU_SCENERY_FAMILY_ARENA_PROPS;
+	}
+	if ((strncmp(folded, "scenery/", 8) == 0 || strncmp(folded, "levels/", 7) == 0) &&
+		scenery_env_enabled("HALO_FINALE_R1"))
+	{
+		uint32_t prof = UINT32_MAX;
+
+		if (strcmp(folded, "scenery/halo_destroyed/shaders/halo guts destroyed") == 0)
+			prof = XGPU_SCENERY_FN9_HALO_GUTS;
+		else if (strcmp(folded, "scenery/halo_destroyed/shaders/halo outer ring destroyed") == 0)
+			prof = XGPU_SCENERY_FN9_HALO_OUTER;
+		else if (strcmp(folded, "levels/a10/shaders/bulletin board") == 0)
+			prof = XGPU_SCENERY_FN9_BULLETIN_BOARD;
+		else if (strcmp(folded, "scenery/halo_destroyed/shaders/halo inner ring destroyed") == 0)
+			prof = XGPU_SCENERY_FN9_HALO_INNER;
+		else if (strcmp(folded, "levels/a10/shaders/obj-chair") == 0)
+			prof = XGPU_SCENERY_FN9_OBJ_CHAIR;
+		else if (strcmp(folded, "levels/a10/shaders/light-eye test") == 0)
+			prof = XGPU_SCENERY_FN9_EYE_TEST;
+		else if (strcmp(folded, "levels/b40/scenery/b40_ctorch/shaders/ctorch") == 0)
+			prof = XGPU_SCENERY_FN9_B40_CTORCH;
+		else if (strcmp(folded, "scenery/index/shaders/index") == 0)
+			prof = XGPU_SCENERY_FN9_INDEX;
+		else if (strcmp(folded, "scenery/baton/shaders/baton_cutscene") == 0)
+			prof = XGPU_SCENERY_FN9_BATON;
+		else if (strcmp(folded, "scenery/tubewire/shaders/tubewire") == 0)
+			prof = XGPU_SCENERY_FN9_TUBEWIRE;
+		else if (strcmp(folded, "scenery/lockpick/shaders/lockpick") == 0)
+			prof = XGPU_SCENERY_FN9_LOCKPICK;
+		else if (strcmp(folded, "scenery/helmet_chip/shaders/helmet_chip") == 0)
+			prof = XGPU_SCENERY_FN9_HELMET_CHIP;
+		else if (strcmp(folded, "scenery/cutscene_small_rock/shaders/cutscene small rock") == 0)
+			prof = XGPU_SCENERY_FN9_SMALL_ROCK;
+		else if (strcmp(folded, "levels/c10/scenery/c10_lilypad/shaders/c10_lilypad") == 0)
+			prof = XGPU_SCENERY_FN9_C10_LILYPAD;
+		else if (strcmp(folded, "levels/a10/shaders/obj-light lock") == 0)
+			prof = XGPU_SCENERY_FN9_LOCK_LIGHT;
+		else if (strcmp(folded, "levels/a10/shaders/light signal") == 0)
+			prof = XGPU_SCENERY_FN9_SIGNAL_LIGHT;
+		if (prof != UINT32_MAX)
+		{
+			if (out_profile)
+				*out_profile = prof;
+			return XGPU_SCENERY_FAMILY_FINALE;
+		}
+	}
 	if (strcmp(folded, "scenery/c_storage/shaders/c_storage") == 0)
 	{
 		if (!scenery_env_enabled("HALO_SCENERY_COVENANT"))

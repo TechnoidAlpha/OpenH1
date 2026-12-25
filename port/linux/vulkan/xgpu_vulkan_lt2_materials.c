@@ -49,7 +49,7 @@ aside.
 
 /* Compile-time consistency checks between xgpu_vulkan_scenery.h, xgpu_pbr_material_abi.h,
  * and the unified Astra asset study manifest (xgpu_vulkan_asset_manifest.h). */
-_Static_assert(XGPU_ASSET_FAMILY_MAX == XGPU_SCENERY_FAMILY_LANDMARKS,
+_Static_assert(XGPU_ASSET_FAMILY_MAX == XGPU_SCENERY_FAMILY_FINALE,
 	"XGPU_ASSET_FAMILY_MAX must track the highest XGPU_SCENERY_FAMILY_* ID");
 _Static_assert(XGPU_ASSET_FAMILY_MAX <= PBR_HDR_ASTRA_FAM_MASK,
 	"All Astra scenery family IDs must fit in PbrMaterial header astra_fam (8 bits)");
@@ -85,7 +85,10 @@ _Static_assert(XGPU_SCENERY_FAMILY_FRAG_GRENADE == XGPU_ASSET_MANIFEST_FAM_FRAG_
 	XGPU_SCENERY_FAMILY_UNSC_ARSENAL == XGPU_ASSET_MANIFEST_FAM_UNSC_ARSENAL &&
 	XGPU_SCENERY_FAMILY_SPECIALS == XGPU_ASSET_MANIFEST_FAM_SPECIALS &&
 	XGPU_SCENERY_FAMILY_OBJECTIVES == XGPU_ASSET_MANIFEST_FAM_OBJECTIVES &&
-	XGPU_SCENERY_FAMILY_LANDMARKS == XGPU_ASSET_MANIFEST_FAM_LANDMARKS,
+	XGPU_SCENERY_FAMILY_LANDMARKS == XGPU_ASSET_MANIFEST_FAM_LANDMARKS &&
+	XGPU_SCENERY_FAMILY_SHIP_INTERIORS == XGPU_ASSET_MANIFEST_FAM_SHIP_INTERIORS &&
+	XGPU_SCENERY_FAMILY_ARENA_PROPS == XGPU_ASSET_MANIFEST_FAM_ARENA_PROPS &&
+	XGPU_SCENERY_FAMILY_FINALE == XGPU_ASSET_MANIFEST_FAM_FINALE,
 	"Scenery family IDs in xgpu_vulkan_scenery.h must match xgpu_vulkan_asset_manifest.h");
 _Static_assert(XGPU_SCENERY_HUMAN_MARINE_HELMET == XGPU_ASSET_MANIFEST_HUMAN_PROF_MARINE_HELMET &&
 	XGPU_SCENERY_HUMAN_MARINE_ARMS == XGPU_ASSET_MANIFEST_HUMAN_PROF_MARINE_ARMS &&
@@ -96,8 +99,8 @@ _Static_assert(XGPU_SCENERY_HUMAN_MARINE_HELMET == XGPU_ASSET_MANIFEST_HUMAN_PRO
 	XGPU_SCENERY_HUMAN_CREW_BODY == XGPU_ASSET_MANIFEST_HUMAN_PROF_CREW_BODY &&
 	XGPU_SCENERY_HUMAN_PILOT_BODY == XGPU_ASSET_MANIFEST_HUMAN_PROF_PILOT_BODY,
 	"Human UV-chart profile IDs in xgpu_vulkan_scenery.h must match xgpu_vulkan_asset_manifest.h");
-_Static_assert(XGPU_ASSET_STUDY_MANIFEST_COUNT == 34u,
-	"expected 34 integrated Astra studies in xgpu_vulkan_asset_manifest.h");
+_Static_assert(XGPU_ASSET_STUDY_MANIFEST_COUNT == 37u,
+	"expected 37 integrated Astra studies in xgpu_vulkan_asset_manifest.h");
 _Static_assert(
 	(XGPU_ASSET_BAKE_MANIFEST_COUNT + XGPU_ASSET_HUMAN_PROFILE_MANIFEST_COUNT +
 		XGPU_ASSET_CHIEF_BAKE_COUNT + XGPU_ASSET_ELITE_BAKE_COUNT +
@@ -109,7 +112,8 @@ _Static_assert(
 		XGPU_ASSET_COV_GEAR_BAKE_COUNT + XGPU_ASSET_FP_HANDS_BAKE_COUNT +
 		XGPU_ASSET_MAGNUM_BAKE_COUNT + XGPU_ASSET_UNSC_ARSENAL_BAKE_COUNT +
 		XGPU_ASSET_SPECIALS_BAKE_COUNT + XGPU_ASSET_OBJECTIVES_BAKE_COUNT +
-		XGPU_ASSET_LANDMARKS_BAKE_COUNT) *
+		XGPU_ASSET_LANDMARKS_BAKE_COUNT + XGPU_ASSET_SHIP_INTERIORS_BAKE_COUNT +
+		XGPU_ASSET_FINALE_BAKE_COUNT) *
 		XGPU_ASSET_TRACK4_SLOTS_PER_BAKE <= XGPU_ASSET_TRACK4_BINDLESS_BUDGET,
 	"Unified asset manifest Track 4 slots must fit within the 384-slot host bindless budget");
 
@@ -1074,11 +1078,11 @@ static int pbr_is_woody_or_stem(const char *folded)
 	return 0;
 }
 
-/* Astra-aligned energy-conserving thin-sheet foliage transmitted diffuse share (docs/asset-handoff-spec.md §3):
- *   0.24 = grass (procedural grass blades & grass cards)
- *   0.16 = shrubs / ferns / deciduous broadleaf canopies (tree_leafy*, fern*, bush*, shrub*, broadleaf*)
- *   0.12 = palm fronds (palm*, frond*)
- *   0.06 = pine / conifer needles (pine*, conifer*, needle*)
+/* Energy-conserving thin-sheet foliage transmitted diffuse share:
+ *   0.36 = grass (procedural grass blades & grass cards)
+ *   0.34 = shrubs / ferns / deciduous broadleaf canopies (tree_leafy*, fern*, bush*, shrub*, broadleaf*)
+ *   0.28 = palm fronds (palm*, frond*)
+ *   0.18 = pine / conifer needles (pine*, conifer*, needle*)
  *   0.00 = opaque (stems, bark, trunks, logs, branches, roots, non-leaf materials, solid terrain) */
 static float pbr_foliage_species_trans(const char *folded, uint32_t astra_fam,
 	uint32_t domain, int two_sided_alpha_model)
@@ -1093,7 +1097,7 @@ static float pbr_foliage_species_trans(const char *folded, uint32_t astra_fam,
 	if (domain == PBR_DOMAIN_SWAT || domain == PBR_DOMAIN_SGLA)
 		return 0.0f;
 	if (!folded || !folded[0])
-		return (is_flora_leaf || two_sided_alpha_model) ? 0.16f : 0.0f;
+		return (is_flora_leaf || two_sided_alpha_model) ? 0.34f : 0.0f;
 
 	/* Scope species matching to scenery/... subtree if present, else shader basename,
 	 * so map folder names (e.g. levels/grasslands/...) never pollute classification. */
@@ -1106,7 +1110,7 @@ static float pbr_foliage_species_trans(const char *folded, uint32_t astra_fam,
 		scope = slash ? (slash + 1) : folded;
 	}
 
-	/* 1. Pine / conifer / needles -> 6% (before generic 'leaf'/'leaves' since Halo CE tags
+	/* 1. Pine / conifer / needles -> 18% (before generic 'leaf'/'leaves' since Halo CE tags
 	 *    pine foliage as tree_pine_leaves / tree_pine_snow_leaves). */
 	if (strstr(scope, "pine") != NULL ||
 		strstr(scope, "conifer") != NULL ||
@@ -1115,40 +1119,40 @@ static float pbr_foliage_species_trans(const char *folded, uint32_t astra_fam,
 		strstr(scope, "cedar") != NULL)
 	{
 		if (is_flora_leaf || two_sided_alpha_model || domain == PBR_DOMAIN_SOSO || domain == PBR_DOMAIN_CUTOUT)
-			return 0.06f;
+			return 0.18f;
 	}
 
-	/* 2. Palm fronds -> 12% (before generic 'leaf'/'leaves'). */
+	/* 2. Palm fronds -> 28% (before generic 'leaf'/'leaves'). */
 	if (strstr(scope, "palm") != NULL)
 	{
 		if (is_flora_leaf || two_sided_alpha_model || domain == PBR_DOMAIN_SOSO || domain == PBR_DOMAIN_CUTOUT)
-			return 0.12f;
+			return 0.28f;
 	}
 
-	/* 3. Grass cards -> 24% (never solid opaque BSP terrain ground). */
+	/* 3. Grass cards -> 36% (never solid opaque BSP terrain ground). */
 	if ((is_flora_leaf || two_sided_alpha_model || domain != PBR_DOMAIN_SENV) &&
 		(strstr(scope, "grass") != NULL ||
 		 strstr(scope, "reed") != NULL ||
 		 strstr(scope, "sedge") != NULL ||
 		 strstr(scope, "tuft") != NULL ||
 		 strstr(scope, "weed") != NULL))
-		return 0.24f;
+		return 0.36f;
 
-	/* 4. Ferns -> 16% (before generic 'frond' so fern_frond stays 0.16). */
+	/* 4. Ferns -> 34% (before generic 'frond' so fern_frond stays 0.34). */
 	if (strstr(scope, "fern") != NULL)
 	{
 		if (is_flora_leaf || two_sided_alpha_model || domain == PBR_DOMAIN_SOSO || domain == PBR_DOMAIN_CUTOUT)
-			return 0.16f;
+			return 0.34f;
 	}
 
-	/* 5. Non-fern fronds -> 12%. */
+	/* 5. Non-fern fronds -> 28%. */
 	if (strstr(scope, "frond") != NULL)
 	{
 		if (is_flora_leaf || two_sided_alpha_model || domain == PBR_DOMAIN_SOSO || domain == PBR_DOMAIN_CUTOUT)
-			return 0.12f;
+			return 0.28f;
 	}
 
-	/* 6. Shrubs / deciduous broadleaf canopies / leafy foliage -> 16%. */
+	/* 6. Shrubs / deciduous broadleaf canopies / leafy foliage -> 34%. */
 	if (is_flora_leaf ||
 		strstr(scope, "tree_leafy") != NULL ||
 		strstr(scope, "leafy") != NULL ||
@@ -1167,7 +1171,7 @@ static float pbr_foliage_species_trans(const char *folded, uint32_t astra_fam,
 		strstr(scope, "bramble") != NULL)
 	{
 		if (is_flora_leaf || two_sided_alpha_model || domain == PBR_DOMAIN_SOSO || domain == PBR_DOMAIN_CUTOUT)
-			return 0.16f;
+			return 0.34f;
 	}
 
 	return 0.0f;
@@ -1436,7 +1440,9 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 			 sc_fam == XGPU_SCENERY_FAMILY_UNSC_ARSENAL ||
 			 sc_fam == XGPU_SCENERY_FAMILY_SPECIALS ||
 			 sc_fam == XGPU_SCENERY_FAMILY_OBJECTIVES ||
-			 sc_fam == XGPU_SCENERY_FAMILY_LANDMARKS) &&
+			 sc_fam == XGPU_SCENERY_FAMILY_LANDMARKS ||
+			 sc_fam == XGPU_SCENERY_FAMILY_SHIP_INTERIORS ||
+			 (sc_fam == XGPU_SCENERY_FAMILY_FINALE && materials.scenery_profile[mid] <= 13u)) &&
 			(uint32_t)materials.pbr_synth_family[mid] != sc_fam)
 		{
 			sc_fam = 0u;

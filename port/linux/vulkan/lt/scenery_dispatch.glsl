@@ -176,6 +176,15 @@
 #ifndef PT_MAT_SCENERY_FAMILY_LANDMARKS
 #define PT_MAT_SCENERY_FAMILY_LANDMARKS   42u
 #endif
+#ifndef PT_MAT_SCENERY_FAMILY_SHIP_INTERIORS
+#define PT_MAT_SCENERY_FAMILY_SHIP_INTERIORS 43u
+#endif
+#ifndef PT_MAT_SCENERY_FAMILY_ARENA_PROPS
+#define PT_MAT_SCENERY_FAMILY_ARENA_PROPS 44u
+#endif
+#ifndef PT_MAT_SCENERY_FAMILY_FINALE
+#define PT_MAT_SCENERY_FAMILY_FINALE      45u
+#endif
 
 #define SCENERY_SHADE_BUCKET_TERRAIN            0u
 #define SCENERY_SHADE_BUCKET_VEHICLES_UNSC      1u
@@ -551,7 +560,7 @@ bool scenery_dispatch_model(ScenerySurfaceIn s, out ScenerySurfaceOut o)
         float tissue_mod = clamp(fl_tr / legacy_base, 0.0, 1.0);
         float species_trans = (s.foliage_trans_in > 0.001)
             ? clamp(s.foliage_trans_in, 0.0, 0.50)
-            : ((s.sc_prof == 3) ? 0.06 : 0.16);
+            : ((s.sc_prof == 3) ? 0.18 : 0.34);
         float eff_trans = clamp(species_trans * tissue_mod, 0.0, 0.50);
         o.foliage = eff_trans > 0.005;
         o.foliage_trans = o.foliage ? eff_trans : 0.0;

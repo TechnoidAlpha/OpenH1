@@ -878,6 +878,9 @@ float pbr_toksvig_quad(vec3 shaded)
 #include "cov_gear.glsl"
 #include "unsc_arsenal.glsl"
 #include "landmarks.glsl"
+#include "ship_interiors.glsl"
+#include "arena_props.glsl"
+#include "finale.glsl"
 #include "actor_elite.glsl"
 #include "vehicle_spirit.glsl"
 #endif
@@ -1436,6 +1439,20 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
                 uv0 += off;
         }
 #ifndef PBR_EVAL_NO_TRACK4
+        if (!env_on_model && !has_albedo && !has_multi)
+        {
+            if (hot.astra_fam == PT_MAT_SCENERY_FAMILY_ARENA_PROPS && hot.astra_prof <= 1u)
+            {
+                ar9_lens_eval(ctx, hot, cold, surf);
+                return surf;
+            }
+            if (hot.astra_fam == PT_MAT_SCENERY_FAMILY_FINALE &&
+                (hot.astra_prof == 14u || hot.astra_prof == 15u))
+            {
+                fn9_lens_eval(ctx, hot, cold, surf);
+                return surf;
+            }
+        }
         if (!env_on_model && has_albedo && has_normal && orm_is_synth)
         {
             switch (hot.astra_fam)
@@ -1605,6 +1622,21 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
                 if (hot.astra_prof <= 15u && (has_multi || hot.astra_prof == 7u || hot.astra_prof == 12u || hot.astra_prof == 13u || hot.astra_prof == 14u || hot.astra_prof == 15u))
                 {
                     lm8_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
+                    return surf;
+                }
+                break;
+            case PT_MAT_SCENERY_FAMILY_SHIP_INTERIORS:
+                if (hot.astra_prof <= 5u && (has_multi || hot.astra_prof == 4u))
+                {
+                    sh9_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
+                    return surf;
+                }
+                break;
+            case PT_MAT_SCENERY_FAMILY_FINALE:
+                if (hot.astra_prof <= 13u && (has_multi || hot.astra_prof == 6u ||
+                    hot.astra_prof == 9u || hot.astra_prof == 13u))
+                {
+                    fn9_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
                     return surf;
                 }
                 break;

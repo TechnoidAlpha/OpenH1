@@ -4583,10 +4583,16 @@ void vkstream_decal_pipeline(struct xgpu_vulkan_pipeline_description *pipeline)
 	switch (mode)
 	{
 	case XGPU_SPIRV_DECAL_MULTIPLY:
-	case XGPU_SPIRV_DECAL_DOUBLE_MULTIPLY:
 	case XGPU_SPIRV_DECAL_UNDER:
 		pipeline->blend_source = XGPU_BLEND_DESTINATION_COLOR;
 		pipeline->blend_destination = XGPU_BLEND_ZERO;
+		break;
+	case XGPU_SPIRV_DECAL_DOUBLE_MULTIPLY:
+		/* Hardware 2*src*dst (DST_COLOR, SRC_COLOR) allows RGBA8_UNORM albedo targets to
+		 * brighten painted floor decals (e.g. A10 yellow "CRYO B") up to 2x linear without
+		 * clamping at 1.0; neutral 1.0 is emitted as 0.5 by decal_outputs / decal_blood.frag. */
+		pipeline->blend_source = XGPU_BLEND_DESTINATION_COLOR;
+		pipeline->blend_destination = XGPU_BLEND_SOURCE_COLOR;
 		break;
 	case XGPU_SPIRV_DECAL_OVER:
 		pipeline->blend_source = XGPU_BLEND_SOURCE_ALPHA;

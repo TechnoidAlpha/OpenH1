@@ -255,9 +255,10 @@ void main()
         float optical_depth = mix(0.55, 2.35, smoothstep(0.08, 0.88, thickness)) * density;
         vec3 T = clamp(exp(-optical_depth * sigma), vec3(0.03), vec3(0.98));
         vec3 transmit = mix(vec3(1.0), T, alpha * 0.96);
-        out_albedo = vec4(transmit, 1.0);
-        out_emission = vec4(transmit, 1.0);
-        out_specular = vec4(1.0);
+        float blend_scale = (mode == 2u) ? 0.5 : 1.0;
+        out_albedo = vec4(transmit * blend_scale, 1.0);
+        out_emission = vec4(transmit * blend_scale, 1.0);
+        out_specular = vec4(blend_scale);
         out_decal_light = wet_mark;
         return;
     }

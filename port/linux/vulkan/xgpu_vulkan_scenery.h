@@ -66,6 +66,9 @@ finishes (lt/fp_weapon_finish.glsl).
 #define XGPU_SCENERY_FAMILY_SPECIALS     40u
 #define XGPU_SCENERY_FAMILY_OBJECTIVES   41u
 #define XGPU_SCENERY_FAMILY_LANDMARKS    42u
+#define XGPU_SCENERY_FAMILY_SHIP_INTERIORS 43u
+#define XGPU_SCENERY_FAMILY_ARENA_PROPS  44u
+#define XGPU_SCENERY_FAMILY_FINALE       45u
 
 /* Covenant Elite R1 Track 4 UV-zone profiles (family XGPU_SCENERY_FAMILY_ELITE = 27u;
  * profile 6 is reserved and never assigned). */
@@ -234,6 +237,36 @@ finishes (lt/fp_weapon_finish.glsl).
 #define XGPU_SCENERY_LM_C20_COPPER_GEN   13u
 #define XGPU_SCENERY_LM_C20_PANELS_COP   14u
 #define XGPU_SCENERY_LM_C20_PANELS_GEN   15u
+
+/* Wave 9A: Covenant Ship Interiors & Devices R1 (family 43u: A50/D20/C10/Damnation doors, lamps, pipe). */
+#define XGPU_SCENERY_SH9_SMALL_DOOR      0u
+#define XGPU_SCENERY_SH9_MUSTERING_DOOR  1u
+#define XGPU_SCENERY_SH9_LIGHT_CEILING   2u
+#define XGPU_SCENERY_SH9_LIGHT_GROUND    3u
+#define XGPU_SCENERY_SH9_FLOOR_SYMBOLS   4u
+#define XGPU_SCENERY_SH9_PIPE            5u
+
+/* Wave 9B: Multiplayer Arena Props R1 (family 44u: 0-slot material-only alert siren lenses). */
+#define XGPU_SCENERY_AR9_WIZARD_SIREN    0u
+#define XGPU_SCENERY_AR9_A10_SIREN       1u
+
+/* Wave 9C: Campaign Landmarks & The Maw Finale R1 (family 45u: 0..13 baked + 14..15 material-only lenses). */
+#define XGPU_SCENERY_FN9_HALO_GUTS       0u
+#define XGPU_SCENERY_FN9_HALO_OUTER      1u
+#define XGPU_SCENERY_FN9_BULLETIN_BOARD  2u
+#define XGPU_SCENERY_FN9_HALO_INNER      3u
+#define XGPU_SCENERY_FN9_OBJ_CHAIR       4u
+#define XGPU_SCENERY_FN9_EYE_TEST        5u
+#define XGPU_SCENERY_FN9_B40_CTORCH      6u
+#define XGPU_SCENERY_FN9_INDEX           7u
+#define XGPU_SCENERY_FN9_BATON           8u
+#define XGPU_SCENERY_FN9_TUBEWIRE        9u
+#define XGPU_SCENERY_FN9_LOCKPICK        10u
+#define XGPU_SCENERY_FN9_HELMET_CHIP     11u
+#define XGPU_SCENERY_FN9_SMALL_ROCK      12u
+#define XGPU_SCENERY_FN9_C10_LILYPAD     13u
+#define XGPU_SCENERY_FN9_LOCK_LIGHT      14u
+#define XGPU_SCENERY_FN9_SIGNAL_LIGHT    15u
 
 /* Halo Architecture (PBR_DOMAIN_SENV) 8-bit astra_prof encoding:
  *   bits 5..7: faction   (0..3 = XGPU_ARCH_FACTION_*)
