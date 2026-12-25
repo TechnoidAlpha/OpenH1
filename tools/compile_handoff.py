@@ -5184,6 +5184,62 @@ def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
             },
             "dynamic_emitters": [],
         }),
+        # Wave 15: Shared-seam multi-material bevel/PN campaign props (12 models, 981 placements)
+        *[
+            ("builtin:" + slug, {
+                "manifest": {
+                    "slug": slug,
+                    "asset": asset,
+                    "revision": "R1",
+                    "category": "scenery",
+                    "recipe_kind": "generic_bevel",
+                    "routing": "generic",
+                    "campaign_only": True,
+                    "requires_skinned": False,
+                    "fallback_crowd": False,
+                    "env_toggle": env_toggle,
+                    "gates": {"materials": True, "geometry_refinement": True, "lod_tiers": True},
+                },
+                "uv": {"atlas_px": [512, 512]},
+                "materials": {"zones": {}},
+                "geometry": {
+                    "essential": [desc],
+                    "lods": {
+                        "mid": {"enabled": False, "test_only": True, "target_tris": 0, "stock_min_tris": 0},
+                        "crowd": {"enabled": False, "test_only": True, "target_tris": 0, "stock_min_tris": 0},
+                        "far": {"enabled": False, "test_only": True, "target_tris": 0, "stock_min_tris": 0},
+                        "near": {
+                            "enabled": True,
+                            "target_tris": target_tris,
+                            "stock_min_tris": stock_min_tris,
+                            "pn_subdiv_mode": 2,
+                            "pn_max_tris": 20000,
+                            "crease_angle_deg": crease_deg,
+                            "max_error_wu": max_err,
+                        },
+                    },
+                },
+                "dynamic_emitters": [],
+            })
+            for (slug, asset, env_toggle, desc, target_tris, stock_min_tris, crease_deg, max_err) in (
+                ("seam-a50-small-door-r1", "levels/a50/devices/small door/small door", "HALO_SEAM_A50_SMALL_DOOR_R1", "Weld rigid charts by position and bone for small-door", 840, 60, 42.0, 0.0015),
+                ("seam-b40-b40-outerdoor-r1", "levels/b40/devices/b40_outerdoor/b40_outerdoor", "HALO_SEAM_B40_B40_OUTERDOOR_R1", "Weld rigid charts by position and bone for b40-outerdoor", 3360, 240, 42.0, 0.0015),
+                ("seam-a10-door-blast-r1", "levels/a10/devices/doors/door blast/door blast", "HALO_SEAM_A10_DOOR_BLAST_R1", "Weld rigid charts by position and bone for door-blast", 14112, 1008, 42.0, 0.0015),
+                ("seam-a10-h-oxy-tank-r1", "levels/a10/devices/h oxy tank/h oxy tank", "HALO_SEAM_A10_H_OXY_TANK_R1", "Weld rigid charts by position and bone for h-oxy-tank", 4690, 335, 55.0, 0.0015),
+                ("seam-b30-door-small-r1", "levels/b30/devices/doors/door small/door small", "HALO_SEAM_B30_DOOR_SMALL_R1", "Weld rigid charts by position and bone for door-small", 13300, 950, 42.0, 0.0015),
+                ("seam-a10-door-blast-closed-r1", "levels/a10/devices/doors/door blast closed/door blast closed", "HALO_SEAM_A10_DOOR_BLAST_CLOSED_R1", "Weld rigid charts by position and bone for door-blast-closed", 5936, 424, 42.0, 0.0015),
+                ("seam-a10-door-small-no-glass-r1", "levels/a10/devices/doors/door small no glass/door small no glass", "HALO_SEAM_A10_DOOR_SMALL_NO_GLASS_R1", "Weld rigid charts by position and bone for door-small-no-glass", 7952, 568, 42.0, 0.0015),
+                ("seam-a10-h-computer-bank-r1", "levels/a10/devices/h computer bank/h computer bank", "HALO_SEAM_A10_H_COMPUTER_BANK_R1", "Weld rigid charts by position and bone for h-computer-bank", 1736, 124, 42.0, 0.0015),
+                ("seam-c20-holo-tri-control-r1", "levels/c20/devices/holo tri control/holo tri control", "HALO_SEAM_C20_HOLO_TRI_CONTROL_R1", "Weld rigid charts by position and bone for holo-tri-control", 3262, 233, 42.0, 0.0015),
+                ("seam-a10-door-cryo-chamber-r1", "levels/a10/devices/doors/door cryo chamber/door cryo chamber", "HALO_SEAM_A10_DOOR_CRYO_CHAMBER_R1", "Weld rigid charts by position and bone for door-cryo-chamber", 6328, 452, 42.0, 0.0015),
+                ("seam-c10-door-small-bashed-r1", "levels/c10/devices/door_small_bashed/door_small_bashed", "HALO_SEAM_C10_DOOR_SMALL_BASHED_R1", "Weld rigid charts by position and bone for door-small-bashed", 14504, 1036, 42.0, 0.0015),
+                ("seam-landing-beacon-r1", "scenery/landing beacon/landing beacon", "HALO_SEAM_LANDING_BEACON_R1", "Weld rigid charts by position and bone for landing-beacon", 3220, 230, 42.0, 0.0015),
+                # Wave 15: Deterministic runtime hero light fixtures (3 models, 594 placements)
+                ("fixture-wall2-r1", "levels/b30/devices/light fixtures/light fixture wall2/light fixture wall2", "HALO_FIXTURE_WALL2_R1", "Weld rigid charts by position and bone for light-fixture-wall2", 2856, 204, 42.0, 0.0022),
+                ("fixture-ceiling-r1", "levels/a50/devices/light_ceiling/light_ceiling", "HALO_FIXTURE_CEILING_R1", "Weld rigid charts by position and bone for light-ceiling", 1820, 130, 42.0, 0.0022),
+                ("fixture-ground-r1", "levels/a50/devices/light_ground/light_ground", "HALO_FIXTURE_GROUND_R1", "Weld rigid charts by position and bone for light-ground", 2408, 172, 42.0, 0.0022),
+            )
+        ],
     ]
 
 

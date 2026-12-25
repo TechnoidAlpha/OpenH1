@@ -12442,6 +12442,8 @@ const struct rt_handoff_asset_record *rt_mesh_refine_match_asset(
 		if (!ha || !rtm_recipe_is_manifest_driven((int)ha->recipe_kind)) continue;
 		if ((ha->flags & RT_HANDOFF_ASSET_REQUIRES_SKINNED) != 0u && !is_skinned)
 			continue;
+		/* Topology-sensitive recipes always require the exact model tag. */
+		if (rtm_str_prefix_ci(ha->asset_id,"seam-") || rtm_str_prefix_ci(ha->asset_id,"fixture-")) continue;
 		if (!ha->shader_prefix[0] && !ha->shader_prefix_alt[0])
 			continue;
 		for (uint32_t k = 0u; k < nsolid; k++)
@@ -13874,6 +13876,821 @@ static int rtm_fp_drain_pending_upgrades(struct rt_refine_upgrade *out_upgrades,
 }
 #endif
 
+/* Rigid, whole-mesh seam planning. One decision per undirected edge.
+ * Charts share the geometric sample but interpolate their attributes
+ * independently. A rigid leaf arriving alone has its own weld domain. */
+struct w15_key
+{
+	float p[3];
+	uint32_t index;
+	uint16_t node;
+};
+struct w15_edge
+{
+	uint32_t a, b, slot;
+};
+struct w15_plan
+{
+	int kind;
+	double xyz[2][3], normal[3], inset, projection, fraction;
+};
+struct w15_face
+{
+	struct rt_refine_vert_d original[3], v[128];
+	uint32_t ix[480];
+	double w[128][3], normal[3];
+	struct rtm_subpart_d part;
+};
+struct w15_work
+{
+	const struct rt_refine_mesh *src;
+	struct rt_refine_mesh dst;
+	uint32_t *weld;
+	struct w15_plan *plans;
+	double (*normal)[3];
+	unsigned char *eligible;
+	uint32_t opaque;
+	int fixture;
+};
+static int w15_keys(const void *x, const void *y)
+{
+	const struct w15_key *a = x, *b = y;
+	if (a->node != b->node)
+		return a->node < b->node ? -1 : 1;
+	for (int k = 0; k < 3; k++)
+		if (a->p[k] != b->p[k])
+			return a->p[k] < b->p[k] ? -1 : 1;
+	return 0;
+}
+static int w15_edges(const void *x, const void *y)
+{
+	const struct w15_edge *a = x, *b = y;
+	if (a->a != b->a)
+		return a->a < b->a ? -1 : 1;
+	if (a->b != b->b)
+		return a->b < b->b ? -1 : 1;
+	return 0;
+}
+static uint32_t w15_weld(const struct rt_refine_mesh *s, uint32_t *ids)
+{
+	struct w15_key *p = malloc(sizeof(*p) * s->vcount);
+	if (!p)
+		return 0;
+	for (uint32_t i = 0; i < s->vcount; i++)
+	{
+		p[i].index = i;
+		p[i].node = s->nodes2[2 * i];
+		for (int k = 0; k < 3; k++)
+		{
+			p[i].p[k] = s->pos[3 * i + k];
+			if (!isfinite(p[i].p[k]))
+			{
+				free(p);
+				return 0;
+			}
+		}
+	}
+	qsort(p, s->vcount, sizeof(*p), w15_keys);
+	uint32_t n = 0;
+	for (uint32_t i = 0; i < s->vcount; i++)
+	{
+		n += !i || w15_keys(p + i, p + i - 1) != 0;
+		ids[p[i].index] = n - 1;
+	}
+	free(p);
+	return n;
+}
+static void w15_read(const struct rt_refine_mesh *s, uint32_t i, struct rt_refine_vert_d *v)
+{
+	for (int k = 0; k < 3; k++)
+	{
+		v->p[k] = s->pos[3 * i + k];
+		v->n[k] = s->nrm[3 * i + k];
+		v->t[k] = s->tan[3 * i + k];
+		v->b[k] = s->bin[3 * i + k];
+	}
+	v->uv[0] = s->uv[2 * i];
+	v->uv[1] = s->uv[2 * i + 1];
+	v->n0 = s->nodes2[2 * i];
+	v->n1 = s->nodes2[2 * i + 1];
+	v->w0 = s->weights2[2 * i];
+	v->w1 = s->weights2[2 * i + 1];
+	v->ao = -1;
+}
+static int w15_sample(struct w15_face *f, const double w[3], const double pos[3], const double normal[3])
+{
+	uint32_t i = f->part.vcount;
+	if (i >= 128)
+		return -1;
+	struct rt_refine_vert_d *v = f->v + i;
+	*v = f->original[0];
+	rtm_interp_vert_bary(f->original, f->original + 1, f->original + 2, w[0], w[1], w[2], 64, v);
+	for (int k = 0; k < 3; k++)
+	{
+		f->w[i][k] = w[k];
+		v->p[k] = (float)(pos ? pos[k]
+							  : w[0] * f->original[0].p[k] + w[1] * f->original[1].p[k] +
+									w[2] * f->original[2].p[k]);
+		if (normal)
+			v->n[k] = normal[k];
+	}
+	f->part.vcount++;
+	return (int)i;
+}
+static int w15_edge_vertex(struct w15_face *f, int j, double x, double z, const double *p, const double *n)
+{
+	double w[3];
+	w[j] = 1 - x - z;
+	w[(j + 1) % 3] = x;
+	w[(j + 2) % 3] = z;
+	return w15_sample(f, w, p, n);
+}
+static int w15_triangle(struct w15_face *f, int a, int b, int c)
+{
+	if (a < 0 || b < 0 || c < 0 || f->part.tcount >= 160)
+		return 0;
+	double cr[3];
+	v3_tri_area(f->v[a].p, f->v[b].p, f->v[c].p, cr);
+	if (!(v3_dot(cr, f->normal) > 1e-14))
+		return 0;
+	uint32_t *ix = f->ix + 3 * f->part.tcount++;
+	ix[0] = a;
+	ix[1] = b;
+	ix[2] = c;
+	return 1;
+}
+static void w15_pair(struct w15_work *ctx, uint32_t l, uint32_t r, double width, double crease, int pn)
+{
+	const struct rt_refine_mesh *s = ctx->src;
+	uint32_t slots[2] = {l, r}, u = l / 3, v = r / 3;
+	if (!ctx->eligible[u] || !ctx->eligible[v] || u == v)
+		return;
+	const uint32_t *fi = s->tris + 3 * u;
+	uint32_t a = fi[l % 3], b = fi[(l + 1) % 3], c = s->tris[r], d = s->tris[3 * v + (r + 1) % 3];
+	if (ctx->weld[a] != ctx->weld[d] || ctx->weld[b] != ctx->weld[c])
+		return;
+	double dp = v3_dot(ctx->normal[u], ctx->normal[v]);
+	if (dp > .9998 || dp < -.82)
+		return;
+	double ab[3], dir[2][3], proj[2], alt[2], n[3], shift[3];
+	for (int k = 0; k < 3; k++)
+	{
+		ab[k] = (double)s->pos[3 * b + k] - s->pos[3 * a + k];
+		n[k] = ctx->normal[u][k] + ctx->normal[v][k];
+	}
+	double length = sqrt(v3_dot(ab, ab));
+	if (length < .001 || v3_unit(n) < 1e-6)
+		return;
+	for (int h = 0; h < 2; h++)
+	{
+		uint32_t slot = slots[h], opp = s->tris[3 * (slot / 3) + (slot + 2) % 3];
+		for (int k = 0; k < 3; k++)
+			dir[h][k] = (double)s->pos[3 * opp + k] - s->pos[3 * a + k];
+		proj[h] = v3_dot(ab, dir[h]) / (length * length);
+		for (int k = 0; k < 3; k++)
+			dir[h][k] -= proj[h] * ab[k];
+		alt[h] = v3_unit(dir[h]);
+		if (alt[h] < .0005)
+			return;
+		/* The join must lie strictly inside the wedge from the edge to
+		 * the face centroid, even for long, obtuse source triangles. */
+		width = fmin(width, .12 * alt[h] / (1 + fabs(proj[h] - .5)));
+	}
+	if (width < .000015)
+		return;
+	int smooth = dp > crease;
+	if (smooth)
+	{
+		double na[3], nb[3];
+		for (int k = 0; k < 3; k++)
+		{
+			na[k] = (double)s->nrm[3 * a + k] + s->nrm[3 * d + k];
+			nb[k] = (double)s->nrm[3 * b + k] + s->nrm[3 * c + k];
+		}
+		if (v3_unit(na) < 1.97 || v3_unit(nb) < 1.97)
+			return;
+		/* Cubic PN edge evaluated at t=1/2, with the displacement bounded by
+		 * both incident faces. Use identical end normals across both charts. */
+		for (int k = 0; k < 3; k++)
+			n[k] = na[k] + nb[k];
+		if (v3_unit(n) < 1e-5)
+			return;
+		double da = v3_dot(ab, na), db = v3_dot(ab, nb);
+		for (int k = 0; k < 3; k++)
+			shift[k] = (db * nb[k] - da * na[k]) * .125;
+		double len = sqrt(v3_dot(shift, shift));
+		if (len < 1e-7)
+			return;
+		for (int k = 0; k < 3; k++)
+			shift[k] *= fmin(1., width / len);
+	}
+	else
+	{
+		if (pn)
+			return;
+		/* Halfway along a quadratic with the original edge as control. */
+		for (int k = 0; k < 3; k++)
+			shift[k] = (dir[0][k] + dir[1][k]) * (width * .25);
+	}
+	struct w15_plan plan = {0};
+	plan.kind = smooth ? 1 : 2;
+	for (int k = 0; k < 3; k++)
+	{
+		plan.normal[k] = n[k];
+		for (int i = 0; i < 2; i++)
+		{
+			double x = smooth ? .5 : (i ? .80 : .20);
+			double p = s->pos[3 * a + k] + x * ab[k] + shift[k];
+			if (smooth)
+			{
+				double lo = fmin(s->pos[3 * a + k], s->pos[3 * b + k]),
+					   hi = fmax(s->pos[3 * a + k], s->pos[3 * b + k]);
+				for (int h = 0; h < 2; h++)
+				{
+					uint32_t slot = slots[h], o = s->tris[3 * (slot / 3) + (slot + 2) % 3];
+					lo = fmin(lo, s->pos[3 * o + k]);
+					hi = fmax(hi, s->pos[3 * o + k]);
+				}
+				p = rtm_clamp(p, lo, hi);
+			}
+			plan.xyz[i][k] = (float)p;
+		}
+	}
+	for (int h = 0; h < 2; h++)
+	{
+		plan.projection = h ? 1 - proj[h] : proj[h];
+		plan.inset = width / alt[h];
+		if (h)
+			for (int k = 0; k < 3; k++)
+			{
+				double tmp = plan.xyz[0][k];
+				plan.xyz[0][k] = plan.xyz[1][k];
+				plan.xyz[1][k] = tmp;
+			}
+		ctx->plans[slots[h]] = plan;
+	}
+}
+/* Repair one pre-existing T only when an unmatched AB has a unique pair
+ * of reverse open edges BC, CA on the same rigid leaf. Never snap nearby
+ * disconnected surfaces together. */
+static void w15_stitch(struct w15_work *ctx, const uint32_t *open, uint32_t count)
+{
+	const struct rt_refine_mesh *s = ctx->src;
+	if (count > 1024)
+		return;
+	for (uint32_t i = 0; i < count; i++)
+	{
+		uint32_t e = open[i], a = s->tris[e], b = s->tris[3 * (e / 3) + (e + 1) % 3];
+		if (!ctx->eligible[e / 3])
+			continue;
+		struct w15_plan plan = {0};
+		int found = 0;
+		for (uint32_t j = 0; j < count; j++)
+		{
+			uint32_t z = open[j], c = s->tris[3 * (z / 3) + (z + 1) % 3];
+			if (ctx->weld[s->tris[z]] != ctx->weld[b] || !ctx->eligible[z / 3])
+				continue;
+			double ab[3], ac[3];
+			for (int k = 0; k < 3; k++)
+			{
+				ab[k] = (double)s->pos[3 * b + k] - s->pos[3 * a + k];
+				ac[k] = (double)s->pos[3 * c + k] - s->pos[3 * a + k];
+			}
+			double len2 = v3_dot(ab, ab);
+			if (len2 < 1e-10)
+				continue;
+			double x = v3_dot(ab, ac) / len2;
+			if (x < .001 || x > .999)
+				continue;
+			for (int k = 0; k < 3; k++)
+				ac[k] -= x * ab[k];
+			if (v3_dot(ac, ac) > 1e-14)
+				continue;
+			for (uint32_t q = 0; q < count; q++)
+			{
+				uint32_t h = open[q];
+				if (ctx->weld[s->tris[h]] != ctx->weld[c] ||
+					ctx->weld[s->tris[3 * (h / 3) + (h + 1) % 3]] != ctx->weld[a] || !ctx->eligible[h / 3])
+					continue;
+				found++;
+				plan.kind = 3;
+				plan.fraction = x;
+				for (int k = 0; k < 3; k++)
+					plan.xyz[0][k] = s->pos[3 * c + k];
+			}
+		}
+		if (found == 1)
+			ctx->plans[e] = plan;
+	}
+}
+static int w15_emit(struct w15_face *f, const struct w15_plan *p)
+{
+	if (!(p[0].kind || p[1].kind || p[2].kind))
+		return w15_triangle(f, 0, 1, 2);
+	double w[3] = {1. / 3, 1. / 3, 1. / 3};
+	int center = w15_sample(f, w, NULL, NULL);
+	for (int j = 0; j < 3; j++, p++)
+	{
+		int h = (j + 1) % 3;
+		if (!p->kind)
+		{
+			if (!w15_triangle(f, j, h, center))
+				return 0;
+		}
+		else if (p->kind == 2)
+		{
+			double z = p->inset;
+			int a = w15_edge_vertex(f, j, .2, 0, p->xyz[0], p->normal);
+			int b = w15_edge_vertex(f, j, .8, 0, p->xyz[1], p->normal);
+			int c = w15_edge_vertex(f, j, .2 - z * p->projection, z, NULL, NULL);
+			int d = w15_edge_vertex(f, j, .8 - z * p->projection, z, NULL, NULL);
+			if (!w15_triangle(f, j, a, c) || !w15_triangle(f, a, b, d) || !w15_triangle(f, a, d, c) ||
+				!w15_triangle(f, b, h, d) || !w15_triangle(f, j, c, center) ||
+				!w15_triangle(f, c, d, center) || !w15_triangle(f, d, h, center))
+				return 0;
+		}
+		else
+		{
+			int a = w15_edge_vertex(f, j, p->kind == 1 ? .5 : p->fraction, 0, p->xyz[0],
+									p->kind == 1 ? p->normal : NULL);
+			if (!w15_triangle(f, j, a, center) || !w15_triangle(f, a, h, center))
+				return 0;
+		}
+	}
+	return 1;
+}
+/* Near fixtures use source positions and local charts only. An exact tag
+ * and an expected solid topology are required before any work is committed. */
+static int w15_fixture_id(const struct rt_handoff_asset_record *ha)
+{
+	if (!strcmp(ha->asset_id, "fixture-wall2-r1"))
+		return 1;
+	if (!strcmp(ha->asset_id, "fixture-ceiling-r1"))
+		return 2;
+	if (!strcmp(ha->asset_id, "fixture-ground-r1"))
+		return 3;
+	return 0;
+}
+static int w15_frame_shader(int type, const char *name)
+{
+	static const char *frames[] = {"", "levels/b30/devices/light fixtures/shaders/light frame",
+								   "levels/a50/devices/light_ceiling/shaders/light fixture metal",
+								   "levels/a50/devices/light_ground/shaders/light fixture ground"};
+	return name && rt_mesh_refine_tag_hash(name) == rt_mesh_refine_tag_hash(frames[type]);
+}
+struct w15_caps
+{
+	unsigned char smooth[2624], type[184], rank[184][3];
+	double n[2][3], center[184][3];
+};
+/* The six columns are ranks of the sorted frame positions, independent
+ * of strip order, index base, UV duplication and vertex-fetch order. */
+static int w15_column(int r)
+{
+	static const int rows[6][5] = {{46, 47, 56, 54, 58}, {68, 70, 71, 72, 73}, {78, 80, 90, 91, 92},
+								   {79, 81, 93, 94, 95}, {69, 74, 75, 76, 77}, {48, 49, 57, 55, 59}};
+	for (int i = 0; i < 6; i++)
+		for (int j = 0; j < 5; j++)
+			if (r == rows[i][j])
+				return i;
+	return -1;
+}
+static int w15_end(int r)
+{
+	if (r == 73 || r == 77 || r == 92 || r == 95)
+		return 1;
+	if (r == 54 || r == 55 || r == 78 || r == 79)
+		return 2;
+	return 0;
+}
+static int w15_prepare(struct w15_work *ctx, struct w15_caps *caps)
+{
+	const struct rt_refine_mesh *s = ctx->src;
+	uint32_t keys[96], count = 0, solid = 0, cap[2][2], num[2] = {0};
+	if (ctx->opaque > 184)
+		return 0;
+	for (uint32_t t = 0; t < ctx->opaque; t++)
+		if (ctx->eligible[t])
+		{
+			solid++;
+			for (int i = 0; i < 3; i++)
+			{
+				uint32_t key = ctx->weld[s->tris[t * 3 + i]], j = 0;
+				while (j < count && keys[j] < key)
+					j++;
+				if (j < count && keys[j] == key)
+					continue;
+				if (count == 96)
+					return 0;
+				memmove(keys + j + 1, keys + j, (count - j) * sizeof(*keys));
+				keys[j] = key;
+				count++;
+			}
+		}
+	if (ctx->fixture == 1 && (count != 96 || solid != 184))
+		return 0;
+	if (ctx->fixture == 2 && (count != 32 || solid != 58))
+		return 0;
+	if (ctx->fixture == 3 && solid != 144 && solid != 116 && solid != 28)
+		return 0;
+	if (ctx->fixture == 3 && solid == 116)
+		return 1; /* separately uploaded mounting bracket */
+	for (uint32_t t = 0; t < ctx->opaque; t++)
+		if (ctx->eligible[t])
+		{
+			const uint32_t *ix = s->tris + 3 * t;
+			int end = 0;
+			if (ctx->fixture == 1)
+			{
+				int active = 0;
+				for (int j = 0; j < 3; j++)
+				{
+					int r = 0;
+					while (keys[r] != ctx->weld[ix[j]])
+						r++;
+					caps->rank[t][j] = (unsigned char)r;
+					active += w15_column(r) >= 0;
+					if (!j)
+						end = w15_end(r);
+					else if (end != w15_end(r))
+						end = 0;
+				}
+				if (active && active != 3)
+					return 0;
+				if (active)
+					caps->type[t] = 3;
+			}
+			else
+			{
+				/* The emitting rectangle lies on the front of the .38 x .06 WU
+				 * ceiling slot or the .22 x .05 WU swivelling ground head. */
+				double lo = 1e9, hi = 0;
+				for (int j = 0; j < 3; j++)
+				{
+					double d2 = 0;
+					for (int k = 0; k < 3; k++)
+					{
+						double delta = (double)s->pos[3 * ix[j] + k] - s->pos[3 * ix[(j + 1) % 3] + k];
+						d2 += delta * delta;
+					}
+					lo = fmin(lo, d2);
+					hi = fmax(hi, d2);
+				}
+				int ceiling = ctx->fixture == 2;
+				double a = ceiling ? .38 : .22, b = ceiling ? .06 : .05;
+				if (fabs(lo - b * b) < .00001 && fabs(hi - a * a - b * b) < .00001 &&
+					ctx->normal[t][ceiling ? 0 : 2] > .9)
+					end = 1;
+			}
+			if (end)
+			{
+				int h = end - 1;
+				if (num[h] >= 2)
+					return 0;
+				cap[h][num[h]++] = t;
+				caps->type[t] = (unsigned char)end;
+				for (int k = 0; k < 3; k++)
+					caps->n[h][k] += ctx->normal[t][k];
+			}
+		}
+	for (int h = 0; h < (ctx->fixture == 1 ? 2 : 1); h++)
+	{
+		if (num[h] != 2 || v3_unit(caps->n[h]) < 1.999)
+			return 0;
+		for (int side = 0; side < 2; side++)
+		{
+			uint32_t t = cap[h][side], other = cap[h][1 - side];
+			int hits = 0;
+			for (int i = 0; i < 3; i++)
+				for (int j = 0; j < 3; j++)
+				{
+					if (ctx->weld[s->tris[t * 3 + i]] == ctx->weld[s->tris[other * 3 + j]])
+					{
+						caps->center[t][i] = .5;
+						hits++;
+					}
+				}
+			if (hits != 2)
+				return 0;
+		}
+	}
+	return 1;
+}
+static int w15_lattice(struct w15_face *f, const unsigned char *rank, int i, int j)
+{
+	static const double bulge[6][2] = {{-.004, -.0048}, {.0037, -.0039}, {0, 0},
+									   {.0037, .0039},	{-.004, .0048},	 {-.0035, 0}};
+	int mult[3] = {6 - i - j, i, j};
+	double w[3], p[3] = {0};
+	for (int k = 0; k < 3; k++)
+	{
+		w[k] = mult[k] / 6.;
+		for (int q = 0; q < 3; q++)
+			p[q] += mult[k] * f->original[k].p[q];
+	}
+	for (int q = 0; q < 3; q++)
+		p[q] /= 6.;
+	for (int k = 0; k < 3; k++)
+	{
+		int a = k, b = (k + 1) % 3;
+		if (w15_end(rank[a]) || w15_end(rank[b]))
+			continue;
+		int l = w15_column(rank[a]), r = w15_column(rank[b]);
+		if ((l + 1) % 6 != r)
+		{
+			if ((r + 1) % 6 != l)
+				continue;
+			l = r;
+		}
+		for (int q = 0; q < 2; q++)
+			p[q] += 4 * w[a] * w[b] * bulge[l][q];
+	}
+	return w15_sample(f, w, p, NULL);
+}
+static int w15_cap_face(struct w15_work *ctx, uint32_t t, struct w15_face *f, const struct w15_caps *caps)
+{
+	int type = caps->type[t];
+	if (type == 3)
+	{
+		int idx[7][7];
+		for (int i = 0; i <= 6; i++)
+			for (int j = 0; j <= 6 - i; j++)
+				idx[i][j] = w15_lattice(f, caps->rank[t], i, j);
+		for (int i = 0; i < 6; i++)
+			for (int j = 0; j < 6 - i; j++)
+			{
+				if (!w15_triangle(f, idx[i][j], idx[i + 1][j], idx[i][j + 1]))
+					return 0;
+				if (i + j + 2 <= 6 && !w15_triangle(f, idx[i + 1][j], idx[i + 1][j + 1], idx[i][j + 1]))
+					return 0;
+			}
+		return 1;
+	}
+	static const double step[7] = {0, .045, .095, .16, .21, .235, .30};
+	static const double depth[7] = {0, .00035, .0013, .00165, .002, .0047, .0054};
+	const double *center = caps->center[t], *n = caps->n[type - 1];
+	int div = ctx->fixture == 1 ? 6 : 1;
+	double scale = ctx->fixture == 1 ? 1. : .80;
+	double mid[3] = {0}, seat[3];
+	for (int k = 0; k < 3; k++)
+	{
+		for (int i = 0; i < 3; i++)
+			mid[k] += center[i] * f->original[i].p[k];
+		seat[k] = mid[k] - scale * depth[6] * n[k];
+	}
+	int apex = w15_sample(f, center, seat, n);
+	for (int j = 0; j < 3; j++)
+	{
+		int h = (j + 1) % 3;
+		if (center[j] && center[h])
+			continue;
+		int row[7][7];
+		for (int r = 0; r <= 6; r++)
+			for (int a = 0; a <= div; a++)
+			{
+				double w[3], p[3], u = (double)a / div;
+				for (int k = 0; k < 3; k++)
+				{
+					w[k] = center[k] * step[r] + (1 - step[r]) * (k == j ? 1 - u : k == h ? u : 0.);
+					double edge = ((div - a) * f->original[j].p[k] + a * f->original[h].p[k]) / div;
+					p[k] = edge + (mid[k] - edge) * step[r] - scale * depth[r] * n[k];
+				}
+				row[r][a] = w15_sample(f, w, p, n);
+			}
+		for (int a = 0; a < div; a++)
+		{
+			for (int r = 0; r < 6; r++)
+			{
+				int x = row[r][a], y = row[r][a + 1], z = row[r + 1][a + 1], q = row[r + 1][a];
+				if (!w15_triangle(f, x, y, z) || !w15_triangle(f, x, z, q))
+					return 0;
+			}
+			if (!w15_triangle(f, row[6][a], row[6][a + 1], apex))
+				return 0;
+		}
+	}
+	/* For the Covenant slot preserve hard transitions between profile bands.
+	 * Vertices are local to each side. Average the two slopes at a rolled edge. */
+	if (ctx->fixture != 1)
+	{
+		double normals[128][3] = {{0}};
+		for (uint32_t j = 0; j < f->part.tcount; j++)
+		{
+			uint32_t *ix = f->ix + 3 * j;
+			double g[3];
+			v3_tri_area(f->v[ix[0]].p, f->v[ix[1]].p, f->v[ix[2]].p, g);
+			v3_unit(g);
+			for (int k = 0; k < 3; k++)
+				for (int l = 0; l < 3; l++)
+					normals[ix[k]][l] += g[l];
+		}
+		for (uint32_t i = 3; i < f->part.vcount; i++)
+			if (v3_unit(normals[i]) > 0)
+				memcpy(f->v[i].n, normals[i], sizeof(normals[i]));
+	}
+	return 1;
+}
+static int w15_smooth_wall(struct rt_refine_mesh *dst, uint32_t count, const unsigned char *smooth)
+{
+	/* Smooth by geometric position over coincident UV charts. The fixed
+	 * bracket and additive triangles never participate in the filter. */
+	if (count != 2624)
+		return 0;
+	uint32_t *weld = malloc(dst->vcount * sizeof(*weld));
+	int *head = malloc(dst->vcount * sizeof(*head)), *next = malloc(3 * count * sizeof(*next));
+	double (*normals)[3] = calloc(count, sizeof(*normals));
+	int ok = 0;
+	if (!weld || !head || !next || !normals || !w15_weld(dst, weld))
+		goto end;
+	for (uint32_t i = 0; i < dst->vcount; i++)
+		head[i] = -1;
+	for (uint32_t i = 0; i < count; i++)
+	{
+		double p[3][3];
+		for (int j = 0; j < 3; j++)
+		{
+			uint32_t slot = i * 3 + j, id = dst->tris[slot], w = weld[id];
+			for (int k = 0; k < 3; k++)
+				p[j][k] = dst->pos[3 * id + k];
+			next[slot] = head[w];
+			head[w] = slot;
+		}
+		v3_tri_area(p[0], p[1], p[2], normals[i]);
+		v3_unit(normals[i]);
+	}
+	for (uint32_t i = 0; i < 3 * count; i++)
+	{
+		uint32_t id = dst->tris[i];
+		if (!smooth[i / 3])
+			continue;
+		struct rt_refine_vert_d v;
+		w15_read(dst, id, &v);
+		double n[3] = {0};
+		for (int j = head[weld[id]]; j >= 0; j = next[j])
+			if (v3_dot(normals[i / 3], normals[j / 3]) > .55)
+				for (int k = 0; k < 3; k++)
+					n[k] += normals[j / 3][k];
+		v3_unit(n);
+		memcpy(v.n, n, sizeof(n));
+		rtm_vert_reorth_tbn(&v, NULL);
+		for (int k = 0; k < 3; k++)
+		{
+			dst->nrm[3 * id + k] = (float)v.n[k];
+			dst->tan[3 * id + k] = (float)v.t[k];
+			dst->bin[3 * id + k] = (float)v.b[k];
+		}
+	}
+	ok = 1;
+end:
+	free(weld);
+	free(head);
+	free(next);
+	free(normals);
+	return ok;
+}
+#ifndef RTM_SEAM_TRACE
+#define RTM_SEAM_TRACE(ctx, t, face) ((void)0)
+#endif
+static int w15_apply(struct rt_refine_upgrade *out, const struct rt_refine_skinned_input *in,
+					 const struct rt_handoff_lod_tier *lod, int pn, int fixture)
+{
+	struct w15_work ctx = {.src = &out->mesh, .opaque = out->opaque_count, .fixture = fixture};
+	const struct rt_refine_mesh *s = ctx.src;
+	uint32_t nt = s->tcount, nv = s->vcount, op = 0, ne = 3 * nt, no = 0;
+	if (!nt || nt != in->triangle_count || nt > 20000 || nv > 60000 || !lod || !lod->pn_max_tris ||
+		s->has_ao)
+		return 0;
+	struct w15_edge *edges = malloc(ne * sizeof(*edges));
+	uint32_t *open = malloc(ne * sizeof(*open));
+	int ok = 0;
+	ctx.normal = calloc(nt, sizeof(*ctx.normal));
+	ctx.eligible = calloc(nt, 1);
+	ctx.weld = malloc(nv * sizeof(*ctx.weld));
+	ctx.plans = calloc(ne, sizeof(*ctx.plans));
+	if (!edges || !open || !ctx.normal || !ctx.eligible || !ctx.weld || !ctx.plans ||
+		!w15_weld(s, ctx.weld))
+		goto done;
+	for (uint32_t t = 0; t < nt; t++)
+	{
+		const char *name =
+			in->material_name_fn ? in->material_name_fn(s->mats[t], in->material_name_user) : NULL;
+		const uint32_t *f = s->tris + 3 * t;
+		double p[3][3];
+		int rigid = 1;
+		for (int j = 0; j < 3; j++)
+		{
+			if (s->nodes2[2 * f[j]] != s->nodes2[2 * f[0]] || s->weights2[2 * f[j]] != 1.f)
+				rigid = 0;
+			for (int k = 0; k < 3; k++)
+				p[j][k] = s->pos[3 * f[j] + k];
+			uint32_t a = ctx.weld[f[j]], b = ctx.weld[f[(j + 1) % 3]];
+			edges[3 * t + j] = (struct w15_edge){a < b ? a : b, a < b ? b : a, 3 * t + j};
+		}
+		v3_tri_area(p[0], p[1], p[2], ctx.normal[t]);
+		if (v3_unit(ctx.normal[t]) < 1e-14)
+			goto done;
+		ctx.eligible[t] =
+			rigid && t < ctx.opaque && name &&
+			(!rtm_shader_skip_generic_decl(name) ||
+			 rt_mesh_refine_tag_hash(name) ==
+				 rt_mesh_refine_tag_hash("levels/b30/devices/light fixtures/shaders/light frame"));
+		if (fixture)
+			ctx.eligible[t] = rigid && t < ctx.opaque && w15_frame_shader(fixture, name);
+	}
+	struct w15_caps caps = {0};
+	if (fixture)
+	{
+		if (!w15_prepare(&ctx, &caps))
+			goto done;
+		for (uint32_t t = 0; t < ctx.opaque; t++)
+			if (fixture == 1 || caps.type[t])
+				ctx.eligible[t] = 0;
+	}
+	qsort(edges, ne, sizeof(*edges), w15_edges);
+	double crease = cos(lod->crease_angle_deg * RT_REFINE_PI / 180.);
+	for (uint32_t i = 0, j; i < ne; i = j)
+	{
+		for (j = i + 1; j < ne && !w15_edges(edges + i, edges + j); j++)
+		{
+		}
+		if (j == i + 1)
+			open[no++] = edges[i].slot;
+		if (j == i + 2)
+			w15_pair(&ctx, edges[i].slot, edges[i + 1].slot, lod->max_error_wu, crease, pn);
+	}
+	w15_stitch(&ctx, open, no);
+
+	for (uint32_t t = 0; t < nt; t++)
+	{
+		struct w15_face f;
+		f.part = (struct rtm_subpart_d){.verts = f.v, .tris = f.ix, .vcount = 3, .mat_id = s->mats[t]};
+		memcpy(f.normal, ctx.normal[t], sizeof(f.normal));
+		for (int j = 0; j < 3; j++)
+		{
+			w15_read(s, s->tris[t * 3 + j], &f.original[j]);
+			f.v[j] = f.original[j];
+			for (int k = 0; k < 3; k++)
+				f.w[j][k] = (j == k);
+		}
+		if (fixture && t < ctx.opaque && caps.type[t])
+		{
+			if (!w15_cap_face(&ctx, t, &f, &caps))
+				goto done;
+			if (fixture == 1)
+			{
+				if (ctx.dst.tcount + f.part.tcount > 2624)
+					goto done;
+				memset(caps.smooth + ctx.dst.tcount, 1, f.part.tcount);
+			}
+		}
+		else if (!w15_emit(&f, ctx.plans + 3 * t))
+			goto done;
+		if (ctx.dst.tcount + f.part.tcount > lod->pn_max_tris ||
+			!rtm_append_subpart_to_mesh(&ctx.dst, &f.part, RT_REFINE_WINDING_KEEP))
+			goto done;
+		if (t < ctx.opaque)
+			op = ctx.dst.tcount;
+		RTM_SEAM_TRACE(&ctx, t, &f);
+	}
+	if (fixture == 1 && !w15_smooth_wall(&ctx.dst, op, caps.smooth))
+		goto done;
+	if (ctx.dst.tcount <= nt)
+		goto done;
+	for (int k = 0; k < 3; k++)
+	{
+		float lo = s->pos[k], hi = lo, a = ctx.dst.pos[k], b = a;
+		for (uint32_t i = 1; i < nv; i++)
+		{
+			lo = fminf(lo, s->pos[3 * i + k]);
+			hi = fmaxf(hi, s->pos[3 * i + k]);
+		}
+		for (uint32_t i = 1; i < ctx.dst.vcount; i++)
+		{
+			float x = ctx.dst.pos[3 * i + k];
+			if (!isfinite(x))
+				goto done;
+			a = fminf(a, x);
+			b = fmaxf(b, x);
+		}
+		if (a != lo || b != hi)
+			goto done;
+	}
+	rt_refine_mesh_free(&out->mesh);
+	out->mesh = ctx.dst;
+	out->opaque_count = op;
+	ok = 1;
+done:
+	if (!ok)
+		rt_refine_mesh_free(&ctx.dst);
+	free(open);
+	free(edges);
+	free(ctx.weld);
+	free(ctx.plans);
+	free(ctx.eligible);
+	free(ctx.normal);
+	return ok;
+}
+
 static int rtm_build_recipe_internal(
 	int recipe_id,
 	const struct rt_handoff_asset_record *ha,
@@ -13958,6 +14775,13 @@ static int rtm_build_recipe_internal(
 		out->node_count = in->node_count;
 		memcpy(out->inverses, in->inverses, (size_t)in->node_count * 12u * sizeof(float));
 	}
+
+	int shared = ha && (recipe_id == RT_RECIPE_GENERIC_BEVEL || recipe_id == RT_RECIPE_GENERIC_PN) &&
+		(rtm_str_prefix_ci(ha->asset_id,"seam-") || rtm_str_prefix_ci(ha->asset_id,"fixture-"));
+	if (shared && (tier != RT_REFINE_TIER_NEAR || !in->has_mesh_meta ||
+		in->model_tag_hash != rt_mesh_refine_tag_hash(ha->tag_path) || !ha_lod ||
+		ha_lod->pn_subdiv_mode != 2u))
+		return 0;
 
 	/* Gather all distinct (mat_id, orig_opaque) subparts and classify destination
 	 * opacity bucket (opaque vs alpha-tested/transparent) independently of Halo's
@@ -14283,7 +15107,7 @@ static int rtm_build_recipe_internal(
 					}
 				}
 			}
-			else if (rtm_recipe_is_generic(recipe_id))
+			else if (!shared && rtm_recipe_is_generic(recipe_id))
 			{
 				/* Dedicated Pickups R3 study path (Health Pack R3 sculpted octagonal case +
 				 * Active Camo / Overshield core, double-walled beveled glass & eased frame)
@@ -14395,6 +15219,11 @@ static int rtm_build_recipe_internal(
 	}
 
 	if (out->mesh.tcount == 0u || out->mesh.vcount == 0u)
+	{
+		rt_refine_upgrade_free(out);
+		return 0;
+	}
+	if (shared && !w15_apply(out, in, ha_lod, recipe_id == RT_RECIPE_GENERIC_PN, w15_fixture_id(ha)))
 	{
 		rt_refine_upgrade_free(out);
 		return 0;
