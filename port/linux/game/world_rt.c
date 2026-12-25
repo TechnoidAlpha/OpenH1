@@ -2685,7 +2685,7 @@ static int w14_glow_pair(struct world_rt_source_mesh const *g, long a, long b, s
 			{
 				x[k] = p->v[1].position[k] - p->v[0].position[k];
 				y[k] = p->v[3].position[k] - p->v[0].position[k];
-				if (fabsf(x[k] + y[k] - (p->v[2].position[k] - p->v[0].position[k])) > 0.00002f)
+				if (fabsf(x[k] + y[k] - (p->v[2].position[k] - p->v[0].position[k])) > 0.0008f)
 					return 0;
 			}
 			lx = sqrtf(w14_vdot(x, x));
@@ -2694,8 +2694,13 @@ static int w14_glow_pair(struct world_rt_source_mesh const *g, long a, long b, s
 				!w14_cross_unit(p->n, x, y))
 				return 0;
 			if (w14_vdot(p->n, p->v[0].normal) < .2f)
+			{
+				struct world_rt_source_vertex tmp = p->v[1];
+				p->v[1] = p->v[3];
+				p->v[3] = tmp;
 				for (k = 0; k < 3; k++)
 					p->n[k] = -p->n[k];
+			}
 			if (p->n[2] > .54f)
 				return 0;
 			for (r = 0; r < 4; r++)
@@ -2708,36 +2713,83 @@ static int w14_glow_pair(struct world_rt_source_mesh const *g, long a, long b, s
 		}
 	return 0;
 }
+/* Build a physical outward-mounted (+n) beveled metallic bezel housing proud of the
+ * wall around each additive Forerunner/Covenant light strip, with uniform physical
+ * wall thickness around all 4 sides and the RT emitter recessed cleanly inside the rim. */
 static int w14_frame(struct w14_fixture const *p, struct world_rt_source_mesh *m,
 					 struct world_rt_source_mesh *g, long base, long tri)
 {
-	static float const inset[2][5] = {{0, .026f, .065f, .089f, .109f}, {0, .032f, .062f, .091f, .109f}};
-	static float const drop[2][5] = {{0, .09f, .14f, .87f, 1}, {0, .065f, .34f, .78f, 1}};
+	static float const out_mul[2][5] = {
+		{1.00f, 0.58f, 0.16f, -0.08f, -0.18f},
+		{1.00f, 0.62f, 0.18f, -0.06f, -0.16f}
+	};
+	static float const h_mul[2][5] = {
+		{0.00f, 0.76f, 1.00f, 0.70f, 0.00f},
+		{0.00f, 0.68f, 1.00f, 0.66f, 0.00f}
+	};
+	static float const sx[4] = {-1.0f, 1.0f, 1.0f, -1.0f};
+	static float const sy[4] = {-1.0f, -1.0f, 1.0f, 1.0f};
 	struct world_rt_source_vertex ring[5][4], *v, *q;
-	float depth = p->cov ? .006f : .007f, step, side[3], in[3], n[3], t[3], b[3], len, center[3];
+	float ex[3], ey[3], ux[3], uy[3], lx, ly, min_side, bezel_w, bezel_h;
+	float side[3], in[3], n[3], t[3], b[3], len, om, hn, frac_x, frac_y;
 	int i, j, k, h, z, idx, corner;
 	long f;
+
 	for (k = 0; k < 3; k++)
-		center[k] = .5f * (p->v[0].position[k] + p->v[2].position[k]);
+	{
+		ex[k] = p->v[1].position[k] - p->v[0].position[k];
+		ey[k] = p->v[3].position[k] - p->v[0].position[k];
+	}
+	lx = sqrtf(w14_vdot(ex, ex));
+	ly = sqrtf(w14_vdot(ey, ey));
+	if (!(lx > 0.016f) || !(ly > 0.016f))
+		return 0;
+	for (k = 0; k < 3; k++)
+	{
+		ux[k] = ex[k] / lx;
+		uy[k] = ey[k] / ly;
+	}
+	min_side = lx < ly ? lx : ly;
+	bezel_w = p->cov ? 0.0095f : 0.0110f;
+	if (bezel_w > 0.16f * min_side)
+		bezel_w = 0.16f * min_side;
+	bezel_h = p->cov ? 0.0075f : 0.0095f;
+	if (bezel_h > 0.14f * min_side)
+		bezel_h = 0.14f * min_side;
+
 	for (j = 0; j < 5; j++)
+	{
+		om = out_mul[p->cov][j] * bezel_w;
+		if (j == 0)
+			hn = -0.0010f; /* tuck 3mm into wall so skirt never floats */
+		else if (j == 4)
+			hn = 0.0004f; /* seat flush against lens perimeter */
+		else
+			hn = h_mul[p->cov][j] * bezel_h;
+		frac_x = om < 0.0f ? (-om / lx) : 0.0f;
+		frac_y = om < 0.0f ? (-om / ly) : 0.0f;
 		for (i = 0; i < 4; i++)
 		{
 			v = &ring[j][i];
 			*v = p->v[i];
 			for (k = 0; k < 3; k++)
+			{
 				v->normal[k] = p->n[k];
-			step = inset[p->cov][j];
-			for (k = 0; k < 3; k++)
-				v->position[k] += step * (center[k] - v->position[k]) - p->n[k] * depth * drop[p->cov][j];
+				v->position[k] = p->v[i].position[k] +
+					om * (sx[i] * ux[k] + sy[i] * uy[k]) +
+					hn * p->n[k];
+			}
 			for (k = 0; k < 2; k++)
 			{
-				v->uv[k] += step * (.5f * (p->v[0].uv[k] + p->v[2].uv[k]) - v->uv[k]);
-				v->lightmap_uv[k] =
-					(short)(v->lightmap_uv[k] +
-							step * (.5f * (p->v[0].lightmap_uv[k] + p->v[2].lightmap_uv[k]) -
-									v->lightmap_uv[k]));
+				float uv_mid = 0.5f * (p->v[0].uv[k] + p->v[2].uv[k]);
+				float lm_mid = 0.5f * (float)(p->v[0].lightmap_uv[k] + p->v[2].lightmap_uv[k]);
+				float frac = 0.5f * (frac_x + frac_y);
+				v->uv[k] += frac * (uv_mid - v->uv[k]);
+				v->lightmap_uv[k] = (short)((float)v->lightmap_uv[k] + frac * (lm_mid - (float)v->lightmap_uv[k]));
 			}
 		}
+	}
+
 	for (i = 0; i < 4; i++)
 		for (j = 0; j < 4; j++)
 		{
@@ -2750,6 +2802,8 @@ static int w14_frame(struct w14_fixture const *p, struct world_rt_source_mesh *m
 			if (!w14_cross_unit(n, side, in) || fabsf(w14_vdot(n, p->n)) < .001f)
 				return 0;
 			len = sqrtf(w14_vdot(side, side));
+			if (!(len > 1e-6f))
+				return 0;
 			for (k = 0; k < 3; k++)
 				t[k] = side[k] / len;
 			if (!w14_cross_unit(b, n, t))
@@ -2770,7 +2824,7 @@ static int w14_frame(struct w14_fixture const *p, struct world_rt_source_mesh *m
 					v->binormal[k] = b[k];
 				}
 				v->uv[0] = corner == i ? 0 : len * 2.5f;
-				v->uv[1] = inset[p->cov][idx] + drop[p->cov][idx] * depth;
+				v->uv[1] = (float)idx * 0.12f;
 			}
 			for (z = 0; z < 2; z++)
 			{
@@ -2783,10 +2837,9 @@ static int w14_frame(struct w14_fixture const *p, struct world_rt_source_mesh *m
 			}
 			base += 4;
 		}
-	/* Close the back with the same metal. The independently evaluated light
-	   sits 0.46 mm in front, so the rear seat cannot hide its emitting side. */
-	for (i = 0; i < 4; i++)
-		m->vertices[base + i] = ring[4][i];
+
+	/* Seat the additive RT emitter cleanly inside Ring 4 (+3.6mm proud of wall,
+	 * recessed ~2.5cm deep inside the raised metallic bezel with zero backing occlusion). */
 	for (j = 0; j < 2; j++)
 	{
 		f = p->faces[j];
@@ -2799,14 +2852,10 @@ static int w14_frame(struct w14_fixture const *p, struct world_rt_source_mesh *m
 					break;
 			if (i == 4)
 				return 0;
-			m->triangles[tri][z] = base + i;
 			*q = ring[4][i];
 			for (k = 0; k < 3; k++)
-				q->position[k] += .00015f * p->n[k];
+				q->position[k] += 0.0008f * p->n[k];
 		}
-		m->triangle_materials[tri] = (unsigned short)p->metal;
-		world_rt_face_out(m->vertices, m->triangles[tri]);
-		tri++;
 	}
 	return 1;
 }
@@ -2856,7 +2905,7 @@ static int w14_recess_glows(struct world_rt_source_mesh *mesh, struct world_rt_s
 		c = type[g->triangle_materials[i]];
 		if (c < 0 || used[i])
 			continue;
-		for (j = i + 1; j < g->triangle_count && j < i + 128; j++)
+		for (j = i + 1; j < g->triangle_count && j < i + 512; j++)
 		{
 			if (g->triangle_materials[j] != g->triangle_materials[i] || used[j])
 				continue;
@@ -2869,12 +2918,12 @@ static int w14_recess_glows(struct world_rt_source_mesh *mesh, struct world_rt_s
 			break;
 		}
 	}
-	add = 34 * n;
-	if (!n || nt + add > WORLD_RT_MESH_TRIANGLES || nv + 68 * n > WORLD_RT_MESH_TRIANGLES ||
+	add = 32 * n;
+	if (!n || nt + add > WORLD_RT_MESH_TRIANGLES || nv + 64 * n > WORLD_RT_MESH_TRIANGLES ||
 		!world_rt_render_fits(nt + add, 0))
 		goto done;
 	m = *mesh;
-	m.vertex_count = nv + 68 * n;
+	m.vertex_count = nv + 64 * n;
 	m.triangle_count = nt + add;
 	m.opaque_count = op + add;
 	dup = *g;
@@ -2904,7 +2953,7 @@ static int w14_recess_glows(struct world_rt_source_mesh *mesh, struct world_rt_s
 		m.triangle_materials[j] = mesh->triangle_materials[i];
 	}
 	for (i = 0; i < n; i++)
-		if (!w14_frame(&list[i], &m, &dup, nv + 68 * i, op + 34 * i))
+		if (!w14_frame(&list[i], &m, &dup, nv + 64 * i, op + 32 * i))
 			goto done;
 	world_rt_source_mesh_free(mesh);
 	world_rt_source_mesh_free(g);
