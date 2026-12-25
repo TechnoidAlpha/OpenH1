@@ -14653,6 +14653,102 @@ static int w18_surface(const struct rt_refine_mesh *s, const uint32_t *f, const 
 	return 0;
 }
 
+/* Wave 19. Only the specific model and shader together opt in. This
+ * matters for the world M6D, whose materials are shared with the FP gun. */
+static int w19_surface(const struct rt_refine_mesh *s, const uint32_t *f, uint32_t tag, uint32_t h)
+{
+	uint16_t bone = s->nodes2[2 * f[0]];
+	if (tag == rt_mesh_refine_tag_hash("characters/captain/captain") ||
+		tag == rt_mesh_refine_tag_hash("characters/captain_ingame/captain_ingame"))
+	{
+		if (h == rt_mesh_refine_tag_hash("characters/captain/shaders/captain_body"))
+			return bone != 9 && bone != 12 && bone != 16 &&
+				   (bone < 18 || bone == 30 || bone == 31 ||
+					(tag == rt_mesh_refine_tag_hash("characters/captain_ingame/captain_ingame") &&
+					 bone <= 19));
+		if (h != rt_mesh_refine_tag_hash("characters/captain/shaders/captain_head") || bone != 12)
+			return 0;
+		/* Only the rear crown, above the ears and behind the eyebrows. */
+		for (int j = 0; j < 3; j++)
+			if (s->pos[3 * f[j]] > .016f || s->pos[3 * f[j] + 2] < .600f)
+				return 0;
+		return 1;
+	}
+	if (tag == rt_mesh_refine_tag_hash("characters/flood_captain/flood_captain"))
+	{
+		if (h != rt_mesh_refine_tag_hash("characters/flood_captain/shaders/flood_captain") || bone == 2 ||
+			bone == 7)
+			return 0;
+		/* Both the intact and punched head use the same material as the mass. */
+		for (int j = 0; j < 3; j++)
+		{
+			const float *p = s->pos + 3 * f[j];
+			if (p[0] > .07f && p[0] < .63f && p[1] > -.09f && p[1] < .46f && p[2] > -.035f && p[2] < .90f)
+				return 0;
+		}
+		return 1;
+	}
+	if (tag == rt_mesh_refine_tag_hash("characters/elite/elite_corpse/elite_corpse"))
+		return h == rt_mesh_refine_tag_hash("characters/elite/shaders/elite arms") ||
+			   h == rt_mesh_refine_tag_hash("characters/elite/shaders/elite legs") ||
+			   h == rt_mesh_refine_tag_hash("characters/elite/shaders/elite torso");
+	if (tag == rt_mesh_refine_tag_hash("weapons/pistol/pistol"))
+		return h == rt_mesh_refine_tag_hash("weapons/pistol/fp/shaders/silver") ||
+			   h == rt_mesh_refine_tag_hash("weapons/pistol/fp/shaders/black");
+	if (tag == rt_mesh_refine_tag_hash("weapons/sniper rifle/sniper rifle"))
+		return h == rt_mesh_refine_tag_hash("weapons/sniper rifle/shaders/sniper rifle metal") ||
+			   h == rt_mesh_refine_tag_hash("weapons/sniper rifle/shaders/sniper rifle grip");
+	if (tag == rt_mesh_refine_tag_hash("weapons/energy sword/energy sword"))
+		return h == rt_mesh_refine_tag_hash("weapons/energy sword/shaders/es handle");
+	/* Conservative UV extents in 256-unit atlas space including filter padding. */
+	double x = 256, y = 256, u = 0, v = 0;
+	for (int j = 0; j < 3; j++)
+	{
+		double a = 256. * s->uv[2 * f[j]], b = 256. * s->uv[2 * f[j] + 1];
+		if (!(a >= 0 && a <= 256 && b >= 0 && b <= 256))
+			return 0;
+		x = fmin(x, a);
+		u = fmax(u, a);
+		y = fmin(y, b);
+		v = fmax(v, b);
+	}
+	if (tag == rt_mesh_refine_tag_hash("characters/elite/elite_special/elite_special"))
+	{
+		if (h != rt_mesh_refine_tag_hash("characters/elite/elite_special/shaders/elite special body") ||
+			bone >= 22)
+			return 0;
+		if (bone == 17)
+			for (int j = 0; j < 3; j++)
+				if (s->pos[3 * f[j] + 2] < .662f)
+					return 0;
+		return !(u >= 50 && x <= 78 && v >= 110 && y <= 154) &&
+			   !(u >= 26 && x <= 50 && v >= 158 && y <= 202) &&
+			   !(u >= 178 && x <= 246 && v >= 190 && y <= 242);
+	}
+	if (tag == rt_mesh_refine_tag_hash("weapons/fuel rod gun/fuel rod gun"))
+	{
+		if (h == rt_mesh_refine_tag_hash("weapons/fuel rod gun/shaders/fuel rod dull"))
+			return 1;
+		if (h != rt_mesh_refine_tag_hash("weapons/fuel rod gun/shaders/fuel rod case") &&
+			h != rt_mesh_refine_tag_hash("weapons/fuel rod gun/shaders/fuel rod metal"))
+			return 0;
+		/* The green mask also wraps across the atlas edges. */
+		if (x < 2 || y < 2 || u > 254 || v > 254)
+			return 0;
+		return !(u >= 18 && x <= 106 && y <= 34) && !(u >= 38 && x <= 66 && y <= 66) &&
+			   !(u >= 97 && x <= 194 && v >= 86 && y <= 114) && !(u >= 142 && v >= 110 && y <= 146) &&
+			   !(u >= 24 && x <= 30 && v >= 126 && y <= 138) &&
+			   !(u >= 94 && x <= 150 && v >= 158 && y <= 194) &&
+			   !(u >= 29 && x <= 42 && v >= 166 && y <= 202) && !(u >= 126 && v >= 222);
+	}
+	if (tag == rt_mesh_refine_tag_hash("weapons/flamethrower/flamethrower") ||
+		tag == rt_mesh_refine_tag_hash("weapons/flamethrower/fp/fp"))
+		return (h == rt_mesh_refine_tag_hash("weapons/flamethrower/shaders/ft gun") ||
+				h == rt_mesh_refine_tag_hash("weapons/flamethrower/shaders/ft ammo")) &&
+			   !(u >= 81 && x <= 140 && v >= 190 && y <= 234);
+	return 0;
+}
+
 struct w18_choice
 {
 	double score;
@@ -14696,6 +14792,14 @@ static int w18_select(struct w15_work *ctx, struct w15_edge *edges, uint32_t ne,
 		struct w15_plan *p = ctx->plans + l;
 		if (!p->kind)
 			continue;
+		/* Do not bevel a folded Spec-Ops seam through its authored
+		 * normal, even if the geometric winding itself would survive. */
+		if (p->kind == 2 && tag == rt_mesh_refine_tag_hash("characters/elite/elite_special/elite_special") &&
+			(v3_dot(p->normal, ctx->normal[l / 3]) < .2 || v3_dot(p->normal, ctx->normal[r / 3]) < .2))
+		{
+			p->kind = ctx->plans[r].kind = 0;
+			continue;
+		}
 		double d[3];
 		uint32_t a = s->tris[l], b = s->tris[(l / 3) * 3 + (l + 1) % 3];
 		for (int k = 0; k < 3; k++)
@@ -14724,9 +14828,15 @@ static int w18_select(struct w15_work *ctx, struct w15_edge *edges, uint32_t ne,
 	uint32_t rim = room / 6;
 	if (tag == rt_mesh_refine_tag_hash("characters/monitor/monitor"))
 		rim = room / 4;
-	if (tag == rt_mesh_refine_tag_hash("characters/hunter/hunter"))
+	if (tag == rt_mesh_refine_tag_hash("characters/hunter/hunter") ||
+		tag == rt_mesh_refine_tag_hash("characters/elite/elite_special/elite_special"))
 		rim = room / 2;
-	if (tag == rt_mesh_refine_tag_hash("characters/sentinel/sentinel"))
+	if (tag == rt_mesh_refine_tag_hash("characters/sentinel/sentinel") ||
+		tag == rt_mesh_refine_tag_hash("weapons/energy sword/energy sword") ||
+		tag == rt_mesh_refine_tag_hash("weapons/pistol/pistol") ||
+		tag == rt_mesh_refine_tag_hash("weapons/sniper rifle/sniper rifle") ||
+		tag == rt_mesh_refine_tag_hash("weapons/flamethrower/flamethrower") ||
+		tag == rt_mesh_refine_tag_hash("weapons/flamethrower/fp/fp"))
 		rim = room;
 	memset(ctx->eligible, 0, s->tcount);
 	for (uint32_t i = 0; i < n; i++)
@@ -14870,7 +14980,14 @@ static int w15_apply(struct rt_refine_upgrade *out, const struct rt_refine_skinn
 				if (dot*sign < .16)
 					rigid = 0;
 			}
-			ctx.eligible[t] = rigid && t < ctx.opaque && w18_surface(s, f, name);
+			/* The generic "ammo" heuristic puts the solid fuel tank in
+			 * the cutout pass. Its retail base has alpha 255 throughout.
+			 * Retain that pass and require the exact model and shader. */
+			uint32_t shader = name ? rt_mesh_refine_tag_hash(name) : 0;
+			int tank = shader == rt_mesh_refine_tag_hash("weapons/flamethrower/shaders/ft ammo");
+			ctx.eligible[t] = rigid && name &&
+				((t < ctx.opaque && w18_surface(s, f, name)) ||
+				 ((t < ctx.opaque || tank) && w19_surface(s, f, in->model_tag_hash, shader)));
 		}
 		if (fixture)
 			ctx.eligible[t] = rigid && t < ctx.opaque && w15_frame_shader(fixture, name);
