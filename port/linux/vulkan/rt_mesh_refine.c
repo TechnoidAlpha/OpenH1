@@ -15202,6 +15202,202 @@ static void w18_index(struct rt_refine_mesh *d, const struct w15_face *f, const 
 		d->tris[j] = ids[d->tris[j] - base];
 }
 
+/* MA5B Gen-2 world geometry experiment (Astra 039, Binary v1).
+ * Default (HALO_MA5B_GEN2_VARIANT unset or "wave20") leaves Wave 20 untouched.
+ * When set to "enhanced" or "reference", validates both node0.bin and node2.bin
+ * as a pair before overriding Near rigid non-FP nodes 0 (706 tris) and 2 (42 tris). */
+static int ma5b_gen2_check_pair(const char *dir, unsigned tier_id)
+{
+	static const uint32_t expected[2][2][3] = {
+		{ { 16049u, 25518u, 706u }, { 975u, 1492u, 42u } },
+		{ { 99988u, 184608u, 706u }, { 5854u, 10692u, 42u } }
+	};
+	static const unsigned nodes[2] = { 0u, 2u };
+	const char *sub = (tier_id == 1u) ? "enhanced" : "reference";
+	int i;
+
+	if (!dir || !dir[0] || tier_id < 1u || tier_id > 2u)
+		return 0;
+	for (i = 0; i < 2; i++)
+	{
+		char path[512];
+		uint32_t h[8];
+		FILE *fp;
+		unsigned n = nodes[i];
+		uint32_t op_exp = expected[tier_id - 1u][i][1] - (n ? 0u : 7u);
+
+		snprintf(path, sizeof(path), "%s/%s/node%u.bin", dir, sub, n);
+		fp = fopen(path, "rb");
+		if (!fp)
+			return 0;
+		if (fread(h, sizeof(h), 1, fp) != 1 || memcmp(h, "MA5B", 4) != 0 ||
+			h[1] != 1u || h[2] != tier_id || h[3] != n ||
+			h[4] != expected[tier_id - 1u][i][0] || h[5] != expected[tier_id - 1u][i][1] ||
+			h[6] != op_exp || h[7] != expected[tier_id - 1u][i][2])
+		{
+			fclose(fp);
+			return 0;
+		}
+		fclose(fp);
+	}
+	return 1;
+}
+
+static int ma5b_gen2_load_v1(FILE *fp, unsigned tier_id, unsigned node, const uint16_t ids[3],
+	struct rt_refine_mesh *out, uint32_t *opaque)
+{
+	static const uint32_t expected[2][2][2] = {
+		{ { 16049u, 25518u }, { 975u, 1492u } },
+		{ { 99988u, 184608u }, { 5854u, 10692u } }
+	};
+	struct rt_refine_mesh m;
+	uint32_t h[8], nv, nt, op, i;
+	unsigned counts[3] = { 0u, 0u, 0u };
+
+	rt_refine_mesh_init(&m);
+	if (!fp || !out || !ids || !opaque || tier_id < 1u || tier_id > 2u || (node && node != 2u) ||
+		fread(h, sizeof(h), 1, fp) != 1 || memcmp(h, "MA5B", 4) != 0 ||
+		h[1] != 1u || h[2] != tier_id || h[3] != node || h[7] != (node ? 42u : 706u))
+		return 0;
+	nv = h[4];
+	nt = h[5];
+	op = h[6];
+	if (nv != expected[tier_id - 1u][node / 2u][0] || nt != expected[tier_id - 1u][node / 2u][1] ||
+		op != nt - (node ? 0u : 7u))
+		return 0;
+	if (!rt_refine_mesh_reserve(&m, nv, nt))
+		goto fail;
+	m.vcount = nv;
+	m.tcount = nt;
+	for (i = 0; i < nv; ++i)
+	{
+		float v[12], nn = 0.0f, tt = 0.0f, d = 0.0f;
+		int j;
+
+		if (fread(v, sizeof(v), 1, fp) != 1)
+			goto fail;
+		for (j = 0; j < 12; ++j)
+			if (!isfinite(v[j]) || fabsf(v[j]) > 4.0f)
+				goto fail;
+		for (j = 0; j < 3; ++j)
+		{
+			int a = (j + 1) % 3, b = (j + 2) % 3;
+			nn += v[j + 3] * v[j + 3];
+			tt += v[j + 6] * v[j + 6];
+			d += v[j + 3] * v[j + 6];
+			m.pos[3 * i + j] = v[j];
+			m.nrm[3 * i + j] = v[j + 3];
+			m.tan[3 * i + j] = v[j + 6];
+			m.bin[3 * i + j] = v[9] * (v[3 + a] * v[6 + b] - v[3 + b] * v[6 + a]);
+		}
+		if (fabsf(v[9]) != 1.0f || fabsf(nn - 1.0f) > 1e-5f ||
+			fabsf(tt - 1.0f) > 1e-5f || fabsf(d) > 1e-5f)
+			goto fail;
+		m.uv[2 * i] = v[10];
+		m.uv[2 * i + 1] = v[11];
+		m.nodes2[2 * i] = 0u;
+		m.nodes2[2 * i + 1] = 0u;
+		m.weights2[2 * i] = 1.0f;
+		m.weights2[2 * i + 1] = 0.0f;
+	}
+	if (fread(m.tris, sizeof(uint32_t), 3 * nt, fp) != 3 * nt ||
+		fread(m.mats, sizeof(uint16_t), nt, fp) != nt)
+		goto fail;
+	for (i = 0; i < 3 * nt; ++i)
+		if (m.tris[i] >= nv)
+			goto fail;
+	for (i = 0; i < nt; ++i)
+	{
+		uint16_t slot = m.mats[i];
+		if (slot > 2u || (slot < 2u) != (i < op) || fgetc(fp) != (int)(i < op))
+			goto fail;
+		counts[slot]++;
+		m.mats[i] = ids[slot];
+	}
+	if (!counts[0] || !counts[1] || fgetc(fp) != EOF || ferror(fp))
+		goto fail;
+	*out = m;
+	*opaque = op;
+	return 1;
+fail:
+	rt_refine_mesh_free(&m);
+	return 0;
+}
+
+static int ma5b_gen2_try_override(struct rt_refine_upgrade *out, const struct rt_refine_skinned_input *in,
+	int tier)
+{
+	const char *var = getenv("HALO_MA5B_GEN2_VARIANT");
+	const char *dir = getenv("HALO_MA5B_GEN2_DIR");
+	unsigned tier_id = 0u, node;
+	uint16_t ids[3] = { 0xFFFFu, 0xFFFFu, 0xFFFFu };
+	int found[3] = { 0, 0, 0 };
+	uint32_t h_grip, h_gun, h_disp, t, op = 0u;
+	struct rt_refine_mesh mesh;
+	char path[512];
+	FILE *fp;
+
+	if (!var || !var[0] || !out || !in || tier != RT_REFINE_TIER_NEAR || in->is_fp_model)
+		return 0;
+	if (strcmp(var, "enhanced") == 0)
+		tier_id = 1u;
+	else if (strcmp(var, "reference") == 0)
+		tier_id = 2u;
+	else
+		return 0;
+	if (in->model_tag_hash != rt_mesh_refine_tag_hash("weapons/assault rifle/assault rifle"))
+		return 0;
+	if (in->node_index != 0 && in->node_index != 2)
+		return 0;
+	node = (unsigned)in->node_index;
+	if (in->triangle_count != (node ? 42u : 706u))
+		return 0;
+	if (!in->material_name_fn)
+		return 0;
+	if (!dir || !dir[0])
+		dir = "build/handoff/ma5b-gen2";
+	if (!ma5b_gen2_check_pair(dir, tier_id))
+		return 0;
+
+	h_grip = rt_mesh_refine_tag_hash("weapons/assault rifle/fp/shaders/grip");
+	h_gun  = rt_mesh_refine_tag_hash("weapons/assault rifle/fp/shaders/gun");
+	h_disp = rt_mesh_refine_tag_hash("weapons/assault rifle/fp/shaders/display");
+	for (t = 0; t < out->mesh.tcount; ++t)
+	{
+		uint16_t mid = out->mesh.mats[t];
+		const char *mname = in->material_name_fn(mid, in->material_name_user);
+		uint32_t mh;
+		if (!mname || !mname[0])
+			continue;
+		mh = rt_mesh_refine_tag_hash(mname);
+		if (mh == h_grip) { ids[0] = mid; found[0] = 1; }
+		else if (mh == h_gun) { ids[1] = mid; found[1] = 1; }
+		else if (mh == h_disp) { ids[2] = mid; found[2] = 1; }
+	}
+	if (!found[0] || !found[1] || (node == 0u && !found[2]))
+		return 0;
+	if (node == 2u && !found[2])
+		ids[2] = ids[1];
+
+	snprintf(path, sizeof(path), "%s/%s/node%u.bin", dir,
+		(tier_id == 1u) ? "enhanced" : "reference", node);
+	fp = fopen(path, "rb");
+	if (!fp)
+		return 0;
+	rt_refine_mesh_init(&mesh);
+	if (!ma5b_gen2_load_v1(fp, tier_id, node, ids, &mesh, &op))
+	{
+		fclose(fp);
+		return 0;
+	}
+	fclose(fp);
+	rt_refine_mesh_free(&out->mesh);
+	out->mesh = mesh;
+	out->opaque_count = op;
+	out->new_tris = mesh.tcount;
+	return 1;
+}
+
 static int w15_apply(struct rt_refine_upgrade *out, const struct rt_refine_skinned_input *in,
 					 const struct rt_handoff_lod_tier *lod, int pn, int fixture, int actor)
 {
@@ -15948,15 +16144,22 @@ static int rtm_build_recipe_internal(
 			local_lod.max_error_wu *= .65f;
 		ha_lod = &local_lod;
 	}
-	if (shared && !w15_apply(out, in, ha_lod, recipe_id == RT_RECIPE_GENERIC_PN, w15_fixture_id(ha), actor))
+	if (ma5b_gen2_try_override(out, in, tier))
 	{
-		rt_refine_upgrade_free(out);
-		return 0;
+		/* Astra 039 MA5B Gen-2 world experiment selected via HALO_MA5B_GEN2_VARIANT. */
 	}
-	if (actor && tier == RT_REFINE_TIER_NEAR && out->mesh.tcount + 2 <= ha_lod->pn_max_tris)
+	else
 	{
-		local_lod.max_error_wu *= .35f / .65f;
-		(void)w15_apply(out, in, ha_lod, 1, 0, 2);
+		if (shared && !w15_apply(out, in, ha_lod, recipe_id == RT_RECIPE_GENERIC_PN, w15_fixture_id(ha), actor))
+		{
+			rt_refine_upgrade_free(out);
+			return 0;
+		}
+		if (actor && tier == RT_REFINE_TIER_NEAR && out->mesh.tcount + 2 <= ha_lod->pn_max_tris)
+		{
+			local_lod.max_error_wu *= .35f / .65f;
+			(void)w15_apply(out, in, ha_lod, 1, 0, 2);
+		}
 	}
 	out->new_tris = out->mesh.tcount;
 	if (!out->refine_log[0])
