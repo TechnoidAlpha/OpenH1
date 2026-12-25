@@ -23,8 +23,9 @@
 #define PBR_EVAL_NO_SCENERY
 #define PBR_EVAL_NO_RELIEF
 #define PBR_EVAL_NO_CHIEF
+#define PBR_EVAL_NO_TRACK4
 #define SHADE_BUCKET_INDEX 7u
-#define SHADE_BUCKET_COUNT 8u
+#define SHADE_BUCKET_COUNT 16u
 
 layout(local_size_x = 8, local_size_y = 8) in;
 

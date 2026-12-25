@@ -220,10 +220,11 @@ uint scenery_primary_shade_bucket(uint fam, bool has_relief_or_rm, bool is_fp)
 {
     if (fam == PT_MAT_SCENERY_FAMILY_NONE)
         return has_relief_or_rm ? SCENERY_SHADE_BUCKET_ACTORS_FP : SCENERY_SHADE_BUCKET_FAST;
-    if (fam == PT_MAT_SCENERY_FAMILY_ELITE ||
-        fam == PT_MAT_SCENERY_FAMILY_GRUNT ||
-        fam == PT_MAT_SCENERY_FAMILY_FLOOD ||
-        fam == PT_MAT_SCENERY_FAMILY_HUNTER)
+    // All Track 4 baked-atlas families (Spirit, Bumblebee, and Elite..Landmarks+) shade in the
+    // lightweight FAST bucket (Bucket 6) so the 14 legacy specialist kernels compile with PBR_EVAL_NO_TRACK4.
+    if (fam == PT_MAT_SCENERY_FAMILY_SPIRIT ||
+        fam == PT_MAT_SCENERY_FAMILY_BUMBLEBEE ||
+        fam >= PT_MAT_SCENERY_FAMILY_ELITE)
         return SCENERY_SHADE_BUCKET_FAST;
     if (fam == PT_MAT_SCENERY_FAMILY_ARCH)
         return SCENERY_SHADE_BUCKET_ARCH;
@@ -252,15 +253,13 @@ uint scenery_primary_shade_bucket(uint fam, bool has_relief_or_rm, bool is_fp)
     if (fam == PT_MAT_SCENERY_FAMILY_WARTHOG)
         return SCENERY_SHADE_BUCKET_VEHICLES_UNSC;
     if (fam == PT_MAT_SCENERY_FAMILY_PELICAN ||
-        fam == PT_MAT_SCENERY_FAMILY_SCORPION ||
-        fam == PT_MAT_SCENERY_FAMILY_BUMBLEBEE)
+        fam == PT_MAT_SCENERY_FAMILY_SCORPION)
         return PRIM_SHADE_BUCKET_VEHICLES_UNSC_HEAVY;
     if (fam == PT_MAT_SCENERY_FAMILY_GHOST)
         return SCENERY_SHADE_BUCKET_VEHICLES_COV_LIGHT;
     if (fam == PT_MAT_SCENERY_FAMILY_BANSHEE)
         return PRIM_SHADE_BUCKET_VEHICLE_BANSHEE;
-    if (fam == PT_MAT_SCENERY_FAMILY_WRAITH ||
-        fam == PT_MAT_SCENERY_FAMILY_SPIRIT)
+    if (fam == PT_MAT_SCENERY_FAMILY_WRAITH)
         return SCENERY_SHADE_BUCKET_VEHICLES_COV_HEAVY;
     if (fam == PT_MAT_SCENERY_FAMILY_SHADE)
         return PRIM_SHADE_BUCKET_VEHICLE_SHADE;

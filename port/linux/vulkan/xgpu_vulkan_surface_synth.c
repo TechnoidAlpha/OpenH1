@@ -403,11 +403,13 @@ static struct
 	int magnum_r42_requested;
 	int magnum_r42_failed;
 	int magnum_r42_logged;
+	uint32_t magnum_r42_bake_ticks;
 	uint16_t magnum_r42_src_mat[2];
 	struct surface_human_entry magnum_r42_cache;
 	int sniper_r9_requested;
 	int sniper_r9_failed;
 	int sniper_r9_logged;
+	uint32_t sniper_r9_bake_ticks;
 	uint16_t sniper_r9_src_mat[2];
 	struct surface_human_entry sniper_r9_cache;
 
@@ -5055,27 +5057,41 @@ static void surface_synth_bake_fp_refined_frame(void)
 		int req = is_pistol ? synth.magnum_r42_requested : synth.sniper_r9_requested;
 		int *failed = is_pistol ? &synth.magnum_r42_failed : &synth.sniper_r9_failed;
 		int *logged = is_pistol ? &synth.magnum_r42_logged : &synth.sniper_r9_logged;
+		uint32_t *ticks = is_pistol ? &synth.magnum_r42_bake_ticks : &synth.sniper_r9_bake_ticks;
 		uint16_t *src = is_pistol ? synth.magnum_r42_src_mat : synth.sniper_r9_src_mat;
 		struct surface_human_entry *e = is_pistol ? &synth.magnum_r42_cache : &synth.sniper_r9_cache;
 		VkPipeline pipe = is_pistol ? synth.magnum_pipeline : synth.unsc_arsenal_pipeline;
 		const struct surface_elite_pair_desc *pd = is_pistol ? &surface_magnum_r42_pair : &surface_sniper_r9_pair;
 		struct xgpu_vulkan_image *dummy = NULL;
 
-		if (!req || *failed || pipe == VK_NULL_HANDLE)
+		if (!req || *failed)
 			continue;
+		if (pipe == VK_NULL_HANDLE)
+		{
+			*failed = 1;
+			continue;
+		}
 		if (e->normal_map && e->orm_map && e->norm_slot && e->orm_slot)
 		{
 			(void)surface_synth_publish_fp_refined_mats(is_pistol);
 			continue;
 		}
 		if (!src[0] || !src[1])
+		{
+			if (++(*ticks) > 30u)
+				*failed = 1;
 			continue;
+		}
 		xgpu_vulkan_rt_textures_find_material(src[0]);
 		dummy = xgpu_vulkan_rt_material_map(src[0], 0u);
 		if (!dummy)
 			dummy = is_pistol ? synth.magnum_cache.normal_map : synth.unsc_arsenal_cache[2].normal_map;
 		if (!dummy)
+		{
+			if (++(*ticks) > 30u)
+				*failed = 1;
 			continue;
+		}
 		if (!surface_synth_bake_paired_compute_ex(pipe,
 			is_pistol ? "lt2_surface_bake_magnum.comp" : "lt2_surface_bake_unsc_arsenal.comp",
 			is_pistol ? "magnum_r42_pbr_pack_rgba8" : "sniper_r9_pbr_pack_rgba8",
@@ -7585,6 +7601,7 @@ void xgpu_vulkan_surface_synth_reset(void)
 	synth.magnum_r42_requested = 0;
 	synth.magnum_r42_failed = 0;
 	synth.magnum_r42_logged = 0;
+	synth.magnum_r42_bake_ticks = 0u;
 	synth.magnum_r42_src_mat[0] = 0u;
 	synth.magnum_r42_src_mat[1] = 0u;
 	if (synth.sniper_r9_cache.normal_map)
@@ -7604,6 +7621,7 @@ void xgpu_vulkan_surface_synth_reset(void)
 	synth.sniper_r9_requested = 0;
 	synth.sniper_r9_failed = 0;
 	synth.sniper_r9_logged = 0;
+	synth.sniper_r9_bake_ticks = 0u;
 	synth.sniper_r9_src_mat[0] = 0u;
 	synth.sniper_r9_src_mat[1] = 0u;
 	for (p = 0u; p < XGPU_ASSET_SPECIALS_BAKE_COUNT; p++)

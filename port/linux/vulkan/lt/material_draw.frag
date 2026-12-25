@@ -792,8 +792,8 @@ void main()
                 }
             }
             if(w4code>=13u && w4code<=16u)
-                ma_finish(w4code-13u,b0.rgb,orm_tex,tag,draw.ps_c0[1].rgb,draw.material_view.z,
-                    wd,wf,wg,we,wr);
+                ma_finish(w4code-13u,b0.rgb,orm_tex,tag,textureLod(normal_map,w4tc.xy,w4tc.z).a,
+                    draw.ps_c0[1].rgb,draw.material_view.z,wd,wf,wg,we,wr);
             if(w4code>=17u && w4code<=19u)
                 fh7_finish(w4code-17u,b0.rgb,orm_tex,tag,draw.ps_c0[2].rgb,draw.ps_c0[1].rgb,
                     draw.material_view.z,wd,wf,wg,we,wr);

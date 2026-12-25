@@ -13459,11 +13459,7 @@ static int rtm_fp_emit_upgrade_from_slot(
 		}
 		int atlas_st = g_fp_refined_atlas_fn(is_pistol, src_mats[0], src_mats[1], dst_mats);
 		if (atlas_st < 0)
-		{
-			if (++wc->atlas_wait_frames < 120u)
-				return -1;
-			atlas_st = 0;
-		}
+			return -1;
 		if (atlas_st <= 0 || !dst_mats[0] || !dst_mats[1])
 		{
 			memset(out, 0, sizeof(*out));
@@ -13615,7 +13611,12 @@ static int rtm_fp_drain_pending_upgrades(
 				(*io_count)++;
 				added++;
 			}
-			else if (emit_st == 0)
+			else if (emit_st < 0)
+			{
+				/* Atlas bake still pending for this weapon; stop scanning its other nodes until next frame. */
+				break;
+			}
+			else
 			{
 				sl->upgraded = 1;
 			}

@@ -5,7 +5,7 @@ void ma_bake(uint p,vec2 uv,vec4 b,vec3 m,vec4 l,vec4 r,vec4 u,vec4 d,out vec4 e
     vec2 q=uv*512.;
     float y=ma_y(b),mean=.25*(ma_y(l)+ma_y(r)+ma_y(u)+ma_y(d));
     float cavity=clamp((mean-y)*2.3,0.,.3);
-    float ao=1.-cavity,rough=.39,lamp=0.;
+    float ao=1.-cavity,rough=.39,lamp=0.,alb_mod=1.;
     vec2 slope=vec2(ma_y(l)-ma_y(r),ma_y(u)-ma_y(d));
     uint z=0u;
     if(p==2u){
@@ -45,35 +45,44 @@ void ma_bake(uint p,vec2 uv,vec4 b,vec3 m,vec4 l,vec4 r,vec4 u,vec4 d,out vec4 e
         float wear=clamp(f.scuffs+.32*f.lip+.24*edge,0.,1.);
         bool rubber=p==1u && !handle;
         z=enamel?5u:rubber?2u:cowling?1u:f.panel>.63?6u:wear>.47?7u:0u;
-        ao=clamp(ao-.52*f.panel,.24,1.);
-        slope*=.79;
-        slope+=mill*(rubber?1.32:1.96);
+        ao=clamp(ao-.58*f.panel,.20,1.);
+        // Favor crisp 2048px analytical machining + micro-texture over blurry 512px Xbox base gradients.
+        slope*=.42;
+        slope+=mill*(rubber?1.55:2.35);
         if(z==2u){
             vec3 pebble=micro_grain_grad(uv,440.);
             vec3 knurl=diagonal_weave_grad(uv,vec2(168.,168.));
-            slope+=.16*pebble.yz+.082*knurl.yz;
-            rough=.746+.079*pebble.x+.039*knurl.x-.062*wear;
+            slope+=.22*pebble.yz+.092*knurl.yz;
+            rough=.746+.085*pebble.x+.042*knurl.x-.062*wear+.06*f.panel;
+            alb_mod=clamp(.88*(1.+.30*pebble.x+.10*knurl.x-.24*f.panel),.35,1.35);
         }else if(z==5u){
             slope*=.16;
             rough=.245;
+            alb_mod=1.18;
         }else if(z==1u){
             vec3 grain=micro_grain_grad(uv,304.);
-            slope+=.058*grain.yz;
-            rough=.526+.048*grain.x-.078*wear+.056*f.panel;
+            slope+=.082*grain.yz;
+            rough=.526+.055*grain.x-.082*wear+.062*f.panel;
+            alb_mod=clamp(.96*(1.+.09*grain.x+.16*f.lip-.24*f.panel)+.12*wear,.40,1.45);
         }else{
             vec3 brush=brushed_metal_grad(uv);
-            slope+=.077*brush.yz;
-            rough=.438-.112*m.r-.083*wear+.046*f.panel+.028*brush.x;
+            vec3 grain=micro_grain_grad(uv,304.);
+            slope+=.110*brush.yz+.058*grain.yz;
+            rough=.438-.112*m.r-.095*wear+.055*f.panel+.038*brush.x;
+            alb_mod=clamp(.94*(1.+.06*grain.x+.11*brush.x+.24*f.lip-.28*f.panel)+.20*wear+.26*f.scuffs,.35,1.65);
             if(handle){
                 float v=q.y+.10*q.x;
                 float band=smoothstep(146.,149.,v)*(1.-smoothstep(180.,183.,v));
                 band*=1.-smoothstep(.21,.34,abs(q.x-24.)/40.);
-                slope+=vec2(.1,1.)*.39*cos(v*1.48)*band;
-                rough+=.064*band;
+                float tooth=smoothstep(.15,.68,sin(v*1.48))*band;
+                slope+=vec2(.1,1.)*.42*cos(v*1.48)*band;
+                rough+=.08*tooth;
+                alb_mod=clamp(.92*(1.+.18*grain.x-.40*tooth+.18*wear),.35,1.40);
             }
         }
     }
     float metal=z==0u?.71:z==6u?.44:z==7u?.85:0.;
-    enc=vec4((normalize(vec3(clamp(slope,-.64,.64)*vec2(1.,-1.),1.))*127.+128.)/255.,0.);
+    float enc_a=clamp((alb_mod-.25)/1.5,0.,1.);
+    enc=vec4((normalize(vec3(clamp(slope,-.64,.64)*vec2(1.,-1.),1.))*127.+128.)/255.,enc_a);
     orm=vec4(ao,clamp(rough,.21,.83),metal,(float(32u*z)+round(31.*lamp))/255.);
 }

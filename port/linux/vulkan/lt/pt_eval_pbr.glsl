@@ -21,6 +21,7 @@
 //   PBR_EVAL_NO_SCENERY    : omit scenery_dispatch.glsl
 //   PBR_EVAL_NO_RELIEF     : omit material_relief.glsl (secondary model shaders)
 //   PBR_EVAL_NO_CHIEF      : omit MP Chief paint remap helpers (non-Chief specialists)
+//   PBR_EVAL_NO_TRACK4     : omit Track 4 baked-atlas Astra families (routed to fast bucket)
 //   PBR_EVAL_FAST_TIER     : slim fast-tier compute variant (skips scenery_dispatch, terrain/cliff, relief, fp_weapon)
 //   SCENERY_DISPATCH_FRAGMENT : fragment shader mode (enables dFdxFine Toksvig & stage0 taps)
 
@@ -859,7 +860,7 @@ float pbr_toksvig_quad(vec3 shaded)
 }
 #endif
 
-#ifndef PBR_EVAL_BSP_ONLY
+#if !defined(PBR_EVAL_BSP_ONLY) && !defined(PBR_EVAL_NO_TRACK4)
 #include "pt_thin_film.glsl"
 #include "captain.glsl"
 #include "fp_hands.glsl"
@@ -1360,9 +1361,6 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             final_r = pbr_roughness_of(br * br, bump_var);
         }
 
-        if (!surf.foliage && (ch_flags & PBR_CHAN_HAS_COAT) != 0u && cold.clearcoat_or_trans > 0.001)
-            pbr_fold_coat(cold.clearcoat_or_trans, diffuse, f0, final_r, f90);
-
         vec3 final_n = normalize(shaded);
         if (!ctx.is_primary)
         {
@@ -1437,149 +1435,184 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             else
                 uv0 += off;
         }
-        if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_CAPTAIN &&
-            hot.astra_prof <= 3u && has_albedo && (has_multi || hot.astra_prof==1u || hot.astra_prof==3u) && has_normal && orm_is_synth)
+#ifndef PBR_EVAL_NO_TRACK4
+        if (!env_on_model && has_albedo && has_normal && orm_is_synth)
         {
-            ck_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
-            return surf;
-        }
-        if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_FP_HANDS &&
-            hot.astra_prof <= 2u && has_albedo && has_multi && has_normal && orm_is_synth)
-        {
-            fh7_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
-            return surf;
-        }
-        if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_SPECIALS &&
-            hot.astra_prof <= 8u && has_albedo && (has_multi || hot.astra_prof==3u || hot.astra_prof==6u) && has_normal && orm_is_synth)
-        {
-            sp8_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
-            return surf;
-        }
-        if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_FLOOD &&
-            hot.astra_prof <= 3u && has_albedo && has_normal && orm_is_synth)
-        {
-            fl_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
-            return surf;
-        }
-        if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_FLOOD_FORMS &&
-            hot.astra_prof <= 3u && has_albedo && (has_multi || hot.astra_prof == 3u) && has_normal && orm_is_synth)
-        {
-            ff_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
-            return surf;
-        }
-        if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_GRUNT &&
-            hot.astra_prof <= 3u && has_albedo && has_multi && has_normal && orm_is_synth)
-        {
-            gr_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
-            return surf;
-        }
-        if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_BUMBLEBEE &&
-            hot.astra_prof <= 6u && has_albedo && has_multi && has_normal && orm_is_synth)
-        {
-            lp6_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
-            return surf;
-        }
-        if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_MAGNUM &&
-            hot.astra_prof <= 5u && has_albedo && (has_multi || hot.astra_prof>=4u || hot.astra_prof==1u || hot.astra_prof==2u) && has_normal && orm_is_synth)
-        {
-            mg7_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
-            return surf;
-        }
-        if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_OBJECTIVES &&
-            hot.astra_prof <= 17u && has_albedo && (has_multi || hot.astra_prof==7u) && has_normal && orm_is_synth)
-        {
-            ob8_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
-            return surf;
-        }
-        if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_HUNTER &&
-            hot.astra_prof <= 4u && has_albedo && has_multi && has_normal && orm_is_synth)
-        {
-            hu_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
-            return surf;
-        }
-        if (!env_on_model && hot.astra_fam == 31u && hot.astra_prof <= 11u &&
-            has_albedo && has_normal && orm_is_synth)
-        {
-            uint profile=hot.astra_prof;
-            vec3 tc=cw_coord(profile,uv0,dux0,duy0,false);
-            vec2 at=cw_coord(profile,uv0,dux0,duy0,true).xy;
-            vec4 orm=textureLod(hit_textures[nonuniformEXT(hot.orm_slot)],tc.xy,tc.z);
-            uint tag=uint(round(255.*pbr_texel(hot.orm_slot,at,vec2(0),vec2(0),true).a));
-            cw_finish(profile,pbr_texel(hot.albedo_slot,uv0,dux0,duy0,false).rgb,orm,tag,
-                ctx.inst_si,cold.emission_scale,surf.diffuse,surf.f0,surf.f90,surf.emission,surf.roughness);
-            if(profile==0u && (tag>>5u)==0u){
-                float mu=clamp(dot(ctx.geo_n,ctx.view_dir),0.,1.);
-                pt_thin_film_apply(surf.f0,surf.f90,mu,316.,1.47,.46);
+            switch (hot.astra_fam)
+            {
+            case PT_MAT_SCENERY_FAMILY_SPIRIT:
+                if (hot.astra_prof <= 1u && has_multi)
+                {
+                    sp_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
+                    return surf;
+                }
+                break;
+            case PT_MAT_SCENERY_FAMILY_BUMBLEBEE:
+                if (hot.astra_prof <= 6u && has_multi)
+                {
+                    lp6_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
+                    return surf;
+                }
+                break;
+            case PT_MAT_SCENERY_FAMILY_ELITE:
+                if ((hot.astra_prof <= 5u || hot.astra_prof == 7u) && has_multi)
+                {
+                    el_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
+                    return surf;
+                }
+                break;
+            case PT_MAT_SCENERY_FAMILY_GRUNT:
+                if (hot.astra_prof <= 3u && has_multi)
+                {
+                    gr_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
+                    return surf;
+                }
+                break;
+            case PT_MAT_SCENERY_FAMILY_FLOOD:
+                if (hot.astra_prof <= 3u)
+                {
+                    fl_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
+                    return surf;
+                }
+                break;
+            case PT_MAT_SCENERY_FAMILY_HUNTER:
+                if (hot.astra_prof <= 4u && has_multi)
+                {
+                    hu_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
+                    return surf;
+                }
+                break;
+            case 31u:
+                if (hot.astra_prof <= 11u)
+                {
+                    uint profile = hot.astra_prof;
+                    vec3 tc = cw_coord(profile, uv0, dux0, duy0, false);
+                    vec2 at = cw_coord(profile, uv0, dux0, duy0, true).xy;
+                    vec4 orm = textureLod(hit_textures[nonuniformEXT(hot.orm_slot)], tc.xy, tc.z);
+                    uint tag = uint(round(255.0 * pbr_texel(hot.orm_slot, at, vec2(0.0), vec2(0.0), true).a));
+                    cw_finish(profile, pbr_texel(hot.albedo_slot, uv0, dux0, duy0, false).rgb, orm, tag,
+                        ctx.inst_si, cold.emission_scale, surf.diffuse, surf.f0, surf.f90, surf.emission, surf.roughness);
+                    if (profile == 0u && (tag >> 5u) == 0u)
+                    {
+                        float mu = clamp(dot(ctx.geo_n, ctx.view_dir), 0.0, 1.0);
+                        pt_thin_film_apply(surf.f0, surf.f90, mu, 316.0, 1.47, 0.46);
+                    }
+                    surf.authored_rough = true;
+                    surf.disable_toksvig = true;
+                    if (!secondary_diffuse)
+                    {
+                        vec3 raw = textureLod(hit_textures[nonuniformEXT(hot.normal_slot)], tc.xy, tc.z).rgb;
+                        vec3 wn = ctx.has_derivs
+                            ? pbr_decode_dx_normal_derivs(raw, ctx.geo_n, ctx.dpx, ctx.dpy, dux0, duy0, ctx.tbn)
+                            : pbr_decode_dx_normal_tbn(raw, ctx.tbn, ctx.geo_n);
+                        if (dot(wn, ctx.flat_n) < 0.0) wn = -wn;
+                        surf.normal = dot(wn, ctx.view_dir) > 0.0 ? wn : ctx.flat_n;
+                    }
+                    return surf;
+                }
+                break;
+            case 32u:
+                if (hot.astra_prof <= 3u)
+                {
+                    uint profile = hot.astra_prof;
+                    vec3 tc = ma_coord(profile, uv0, dux0, duy0, false);
+                    vec2 at = ma_coord(profile, uv0, dux0, duy0, true).xy;
+                    vec4 orm = textureLod(hit_textures[nonuniformEXT(hot.orm_slot)], tc.xy, tc.z);
+                    uint tag = uint(round(255.0 * pbr_texel(hot.orm_slot, at, vec2(0.0), vec2(0.0), true).a));
+                    vec4 norm_s = !secondary_diffuse
+                        ? textureLod(hit_textures[nonuniformEXT(hot.normal_slot)], tc.xy, tc.z)
+                        : vec4(0.5, 0.5, 1.0, 0.5);
+                    ma_finish(profile, pbr_texel(hot.albedo_slot, uv0, dux0, duy0, false).rgb, orm, tag, norm_s.a,
+                        ctx.inst_si, cold.emission_scale, surf.diffuse, surf.f0, surf.f90, surf.emission, surf.roughness);
+                    surf.authored_rough = true;
+                    surf.disable_toksvig = true;
+                    if (!secondary_diffuse)
+                    {
+                        vec3 raw = norm_s.rgb;
+                        vec3 wn = ctx.has_derivs
+                            ? pbr_decode_dx_normal_derivs(raw, ctx.geo_n, ctx.dpx, ctx.dpy, dux0, duy0, ctx.tbn)
+                            : pbr_decode_dx_normal_tbn(raw, ctx.tbn, ctx.geo_n);
+                        if (dot(wn, ctx.flat_n) < 0.0) wn = -wn;
+                        surf.normal = dot(wn, ctx.view_dir) > 0.0 ? wn : ctx.flat_n;
+                    }
+                    return surf;
+                }
+                break;
+            case PT_MAT_SCENERY_FAMILY_FORERUNNER:
+                if (hot.astra_prof <= 1u && has_multi)
+                {
+                    fr_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
+                    return surf;
+                }
+                break;
+            case PT_MAT_SCENERY_FAMILY_FLOOD_FORMS:
+                if (hot.astra_prof <= 3u && (has_multi || hot.astra_prof == 3u))
+                {
+                    ff_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
+                    return surf;
+                }
+                break;
+            case PT_MAT_SCENERY_FAMILY_CAPTAIN:
+                if (hot.astra_prof <= 3u && (has_multi || hot.astra_prof == 1u || hot.astra_prof == 3u))
+                {
+                    ck_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
+                    return surf;
+                }
+                break;
+            case PT_MAT_SCENERY_FAMILY_COV_GEAR:
+                if (hot.astra_prof <= 3u && (has_multi || hot.astra_prof == 3u))
+                {
+                    cg6_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
+                    return surf;
+                }
+                break;
+            case PT_MAT_SCENERY_FAMILY_FP_HANDS:
+                if (hot.astra_prof <= 2u && has_multi)
+                {
+                    fh7_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
+                    return surf;
+                }
+                break;
+            case PT_MAT_SCENERY_FAMILY_MAGNUM:
+                if (hot.astra_prof <= 5u && (has_multi || hot.astra_prof >= 4u || hot.astra_prof == 1u || hot.astra_prof == 2u))
+                {
+                    mg7_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
+                    return surf;
+                }
+                break;
+            case PT_MAT_SCENERY_FAMILY_UNSC_ARSENAL:
+                if (hot.astra_prof <= 15u && (has_multi || hot.astra_prof >= 14u || hot.astra_prof == 11u || hot.astra_prof == 12u))
+                {
+                    ua7_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
+                    return surf;
+                }
+                break;
+            case PT_MAT_SCENERY_FAMILY_SPECIALS:
+                if (hot.astra_prof <= 8u && (has_multi || hot.astra_prof == 3u || hot.astra_prof == 6u))
+                {
+                    sp8_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
+                    return surf;
+                }
+                break;
+            case PT_MAT_SCENERY_FAMILY_OBJECTIVES:
+                if (hot.astra_prof <= 17u && (has_multi || hot.astra_prof == 7u))
+                {
+                    ob8_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
+                    return surf;
+                }
+                break;
+            case PT_MAT_SCENERY_FAMILY_LANDMARKS:
+                if (hot.astra_prof <= 15u && (has_multi || hot.astra_prof == 7u || hot.astra_prof == 12u || hot.astra_prof == 13u || hot.astra_prof == 14u || hot.astra_prof == 15u))
+                {
+                    lm8_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
+                    return surf;
+                }
+                break;
+            default:
+                break;
             }
-            surf.authored_rough=true;
-            surf.disable_toksvig=true;
-            if(!secondary_diffuse){
-                vec3 raw=textureLod(hit_textures[nonuniformEXT(hot.normal_slot)],tc.xy,tc.z).rgb;
-                vec3 wn=ctx.has_derivs?pbr_decode_dx_normal_derivs(raw,ctx.geo_n,ctx.dpx,ctx.dpy,dux0,duy0,ctx.tbn)
-                    :pbr_decode_dx_normal_tbn(raw,ctx.tbn,ctx.geo_n);
-                if(dot(wn,ctx.flat_n)<0.)wn=-wn;
-                surf.normal=dot(wn,ctx.view_dir)>0.?wn:ctx.flat_n;
-            }
-            return surf;
         }
-        if (!env_on_model && hot.astra_fam == 32u && hot.astra_prof <= 3u &&
-            has_albedo && has_normal && orm_is_synth)
-        {
-            uint profile=hot.astra_prof;
-            vec3 tc=ma_coord(profile,uv0,dux0,duy0,false);
-            vec2 at=ma_coord(profile,uv0,dux0,duy0,true).xy;
-            vec4 orm=textureLod(hit_textures[nonuniformEXT(hot.orm_slot)],tc.xy,tc.z);
-            uint tag=uint(round(255.*pbr_texel(hot.orm_slot,at,vec2(0),vec2(0),true).a));
-            ma_finish(profile,pbr_texel(hot.albedo_slot,uv0,dux0,duy0,false).rgb,orm,tag,
-                ctx.inst_si,cold.emission_scale,surf.diffuse,surf.f0,surf.f90,surf.emission,surf.roughness);
-            surf.authored_rough=true;
-            surf.disable_toksvig=true;
-            if(!secondary_diffuse){
-                vec3 raw=textureLod(hit_textures[nonuniformEXT(hot.normal_slot)],tc.xy,tc.z).rgb;
-                vec3 wn=ctx.has_derivs?pbr_decode_dx_normal_derivs(raw,ctx.geo_n,ctx.dpx,ctx.dpy,dux0,duy0,ctx.tbn)
-                    :pbr_decode_dx_normal_tbn(raw,ctx.tbn,ctx.geo_n);
-                if(dot(wn,ctx.flat_n)<0.)wn=-wn;
-                surf.normal=dot(wn,ctx.view_dir)>0.?wn:ctx.flat_n;
-            }
-            return surf;
-        }
-        if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_FORERUNNER &&
-            hot.astra_prof <= 1u && has_albedo && has_multi && has_normal && orm_is_synth)
-        {
-            fr_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
-            return surf;
-        }
-        if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_COV_GEAR &&
-            hot.astra_prof <= 3u && has_albedo && (has_multi || hot.astra_prof==3u) && has_normal && orm_is_synth)
-        {
-            cg6_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
-            return surf;
-        }
-        if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_UNSC_ARSENAL &&
-            hot.astra_prof <= 15u && has_albedo && (has_multi || hot.astra_prof>=14u || hot.astra_prof==11u || hot.astra_prof==12u) && has_normal && orm_is_synth)
-        {
-            ua7_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
-            return surf;
-        }
-        if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_LANDMARKS &&
-            hot.astra_prof <= 15u && has_albedo && (has_multi || hot.astra_prof==7u || hot.astra_prof==12u || hot.astra_prof==13u || hot.astra_prof==14u || hot.astra_prof==15u) && has_normal && orm_is_synth)
-        {
-            lm8_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
-            return surf;
-        }
-        if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_ELITE &&
-            (hot.astra_prof <= 5u || hot.astra_prof == 7u) &&
-            has_albedo && has_multi && has_normal && orm_is_synth)
-        {
-            el_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
-            return surf;
-        }
-        if (!env_on_model && hot.astra_fam == PT_MAT_SCENERY_FAMILY_SPIRIT &&
-            hot.astra_prof <= 1u && has_albedo && has_multi && has_normal && orm_is_synth)
-        {
-            sp_eval(ctx, hot, cold, uv0, dux0, duy0, secondary_diffuse, surf);
-            return surf;
-        }
+#endif // !PBR_EVAL_NO_TRACK4
         vec2 uv1  = ctx.uv_is_prescaled ? (ctx.st * detail_ratio) : (ctx.st * detail_scale);
         vec2 dux1 = ctx.uv_is_prescaled ? (ctx.dst_dx * detail_ratio) : (ctx.dst_dx * detail_scale);
         vec2 duy1 = ctx.uv_is_prescaled ? (ctx.dst_dy * detail_ratio) : (ctx.dst_dy * detail_scale);
