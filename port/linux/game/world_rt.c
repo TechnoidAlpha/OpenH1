@@ -51,6 +51,7 @@ nodes move; the instances' colours only as they change.
 #endif
 
 #ifndef HARNESS_H
+#include "photo_mode.h"
 #define XGPU_WORLD_RT_KEYFRAME_UPLOAD 1u
 #define XGPU_WORLD_RT_KEYFRAME_SNAP 2u
 #define XGPU_WORLD_RT_KEYFRAME_STILL 4u
@@ -555,6 +556,8 @@ this map, world_rt_material_of) */
 	void const *sky_atmo_cached_bsp;
 	int sky_atmo_cached_pass;
 	int sky_atmo_cached_valid;
+	unsigned int sky_atmo_cached_sun_gen;
+	unsigned int sent_sky_atmo_sun_gen;
 	struct world_rt_still_xform *still_xforms;
 	long still_xform_last_next_id;
 #endif
@@ -6106,27 +6109,32 @@ void world_rt_frame(unsigned long frame)
 		extern int sky_planets_build_atmo(struct world_rt_sky_atmo *out);
 		void const *cur_bsp = world_rt_current_bsp_ptr();
 		int cur_pass = lt_lights_pass_on() != 0;
+		unsigned int cur_sun_gen = photo_mode_sun_override_gen();
 
 		if (!world_rt.sky_atmo_cached_valid ||
 			world_rt.sky_atmo_cached_bsp != cur_bsp ||
-			world_rt.sky_atmo_cached_pass != cur_pass)
+			world_rt.sky_atmo_cached_pass != cur_pass ||
+			world_rt.sky_atmo_cached_sun_gen != cur_sun_gen)
 		{
 			struct world_rt_sky_atmo sky_atmo;
 			int sky_atmo_ok = sky_planets_build_atmo(&sky_atmo);
 
 			world_rt.sky_atmo_cached_bsp = cur_bsp;
 			world_rt.sky_atmo_cached_pass = cur_pass;
+			world_rt.sky_atmo_cached_sun_gen = cur_sun_gen;
 			world_rt.sky_atmo_cached_valid = 1;
 			if (sky_atmo_ok)
 			{
 				if (!world_rt.sent_sky_atmo ||
 					world_rt.sent_sky_atmo_gen != sky_atmo.sky_gen ||
-					world_rt.sent_sky_atmo_flags != sky_atmo.enabled_flags)
+					world_rt.sent_sky_atmo_flags != sky_atmo.enabled_flags ||
+					world_rt.sent_sky_atmo_sun_gen != cur_sun_gen)
 				{
 					halo_world_rt_sky_atmo(&sky_atmo);
 					world_rt.sent_sky_atmo = 1;
 					world_rt.sent_sky_atmo_gen = sky_atmo.sky_gen;
 					world_rt.sent_sky_atmo_flags = sky_atmo.enabled_flags;
+					world_rt.sent_sky_atmo_sun_gen = cur_sun_gen;
 				}
 			}
 			else if (world_rt.sent_sky_atmo)
@@ -6135,6 +6143,7 @@ void world_rt_frame(unsigned long frame)
 				world_rt.sent_sky_atmo = 0;
 				world_rt.sent_sky_atmo_gen = 0u;
 				world_rt.sent_sky_atmo_flags = 0u;
+				world_rt.sent_sky_atmo_sun_gen = 0u;
 			}
 		}
 	}

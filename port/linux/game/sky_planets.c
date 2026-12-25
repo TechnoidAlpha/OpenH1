@@ -35,6 +35,7 @@ its legacy CPU planet bake whenever sky_planets is enabled).
 #include "tag_files/tag_groups.h"
 
 #include "lt_light_colour.h"
+#include "photo_mode.h"
 #include "sky_planets.h"
 #include "world_rt.h"
 
@@ -2139,6 +2140,7 @@ int sky_planets_build_atmo(struct world_rt_sky_atmo *out)
 	float sun_raw[3], sun_lin[3], sun_dir[3], sun_power, sun_radius, sun_lum;
 	float night_factor;
 	int has_sun = 0;
+	int sun_overridden = 0;
 	int overcast = 0;
 	int clouds_on = 0;
 	unsigned int flags = 0u;
@@ -2214,10 +2216,18 @@ int sky_planets_build_atmo(struct world_rt_sky_atmo *out)
 	sun_lum = 0.0f;
 	if (sun)
 	{
+		real_euler_angles2d sun_angles = sun->direction;
 		real_vector3d d;
 		float len;
+		float sun_tint[3] = { 1.0f, 1.0f, 1.0f };
+		float sun_p_scale = 1.0f;
 
-		vector3d_from_euler_angles2d(&d, &sun->direction);
+		if (photo_mode_sun_override_angles(&sun_angles.yaw, &sun_angles.pitch))
+		{
+			sun_overridden = 1;
+			photo_mode_sun_override_tint(sun_angles.pitch, sun_tint, &sun_p_scale);
+		}
+		vector3d_from_euler_angles2d(&d, &sun_angles);
 		len = sqrtf(d.i * d.i + d.j * d.j + d.k * d.k);
 		if (len > 1.0e-5f)
 		{
@@ -2225,11 +2235,11 @@ int sky_planets_build_atmo(struct world_rt_sky_atmo *out)
 			sun_dir[1] = d.j / len;
 			sun_dir[2] = d.k / len;
 		}
-		sun_raw[0] = sky_clampf(sun->color.red, 0.0f, 4.0f);
-		sun_raw[1] = sky_clampf(sun->color.green, 0.0f, 4.0f);
-		sun_raw[2] = sky_clampf(sun->color.blue, 0.0f, 4.0f);
+		sun_raw[0] = sky_clampf(sun->color.red * sun_tint[0], 0.0f, 4.0f);
+		sun_raw[1] = sky_clampf(sun->color.green * sun_tint[1], 0.0f, 4.0f);
+		sun_raw[2] = sky_clampf(sun->color.blue * sun_tint[2], 0.0f, 4.0f);
 		lt_light_colour_tool(sun_raw, sun_lin);
-		sun_power = sun->power;
+		sun_power = sun->power * sun_p_scale;
 		sun_radius = sky_clampf(0.5f * sun->diameter, 0.006f, 0.055f);
 		sun_lum = (0.2126f * sun_lin[0] + 0.7152f * sun_lin[1] + 0.0722f * sun_lin[2]) * sun_power;
 		has_sun = 1;
@@ -2237,26 +2247,35 @@ int sky_planets_build_atmo(struct world_rt_sky_atmo *out)
 
 	/* Derive night_factor [0 = bright day, 1 = starlit night] from sky tag lighting & mood. */
 	night_factor = 0.0f;
-	if (amb_lum < 0.08f)
-		night_factor = sky_clampf((0.08f - amb_lum) / 0.075f, 0.0f, 1.0f);
-	if (has_sun && sun_dir[2] < 0.25f)
+	if (sun_overridden)
 	{
-		float elev_t = sky_clampf((0.25f - sun_dir[2]) / 0.35f, 0.0f, 1.0f);
-
-		if (elev_t * 0.65f > night_factor)
-			night_factor = elev_t * 0.65f;
+		/* Photo Mode Time of Day: sun elevation smoothly drives bright noon <-> golden sunset <-> twilight. */
+		if (sun_dir[2] < 0.26f)
+			night_factor = sky_clampf((0.26f - sun_dir[2]) / 0.30f, 0.0f, 0.88f);
 	}
-	if (sum->is_dusk_hint && night_factor < 0.42f)
-		night_factor = 0.42f;
-	if (sum->star_count > 0 && amb_lum < 0.16f && night_factor < 0.55f)
-		night_factor = 0.55f;
-	if (sum->is_night_hint && night_factor < 0.80f)
-		night_factor = 0.80f;
-	if (!has_sun && amb_lum < 0.05f && night_factor < 0.85f)
-		night_factor = 0.85f;
-	/* Strong high daytime sun overrides mild ambient dimness & daytime starfield tags unless explicitly night/dusk. */
-	if (has_sun && sun_dir[2] > 0.30f && sun_lum > 1.0f && !sum->is_night_hint && !sum->is_dusk_hint)
-		night_factor = 0.0f;
+	else
+	{
+		if (amb_lum < 0.08f)
+			night_factor = sky_clampf((0.08f - amb_lum) / 0.075f, 0.0f, 1.0f);
+		if (has_sun && sun_dir[2] < 0.25f)
+		{
+			float elev_t = sky_clampf((0.25f - sun_dir[2]) / 0.35f, 0.0f, 1.0f);
+
+			if (elev_t * 0.65f > night_factor)
+				night_factor = elev_t * 0.65f;
+		}
+		if (sum->is_dusk_hint && night_factor < 0.42f)
+			night_factor = 0.42f;
+		if (sum->star_count > 0 && amb_lum < 0.16f && night_factor < 0.55f)
+			night_factor = 0.55f;
+		if (sum->is_night_hint && night_factor < 0.80f)
+			night_factor = 0.80f;
+		if (!has_sun && amb_lum < 0.05f && night_factor < 0.85f)
+			night_factor = 0.85f;
+		/* Strong high daytime sun overrides mild ambient dimness & daytime starfield tags unless explicitly night/dusk. */
+		if (has_sun && sun_dir[2] > 0.30f && sun_lum > 1.0f && !sum->is_night_hint && !sum->is_dusk_hint)
+			night_factor = 0.0f;
+	}
 	night_factor = sky_clampf(night_factor, 0.0f, 1.0f);
 
 	overcast = (sum->is_overcast_hint ||

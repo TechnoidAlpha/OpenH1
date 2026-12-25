@@ -61,6 +61,16 @@ int photo_mode_dof_get(struct photo_mode_dof_params *out);
 /* Returns 1 and fills (*out_x, *out_y) with the compensating viewport jitter
 (in pixels) for the current frame's thin-lens optical DoF sample, else 0. */
 int photo_mode_dof_jitter(float *out_x, float *out_y);
+/* Time of Day sun override (active in Path-Traced Photo Mode when the user
+adjusts sun azimuth/elevation via Arrow keys or [ ]). Returns 1 when active
+and updates (*io_yaw, *io_pitch) in radians; otherwise leaves them unchanged. */
+int photo_mode_sun_override_angles(float *io_yaw, float *io_pitch);
+/* Computes atmospheric golden-hour warmth tint (tool-space RGB multiplier) and
+twilight power scale for an overridden sun pitch in radians. */
+void photo_mode_sun_override_tint(float pitch_rad, float out_rgb_scale[3], float *out_power_scale);
+/* Monotonic counter incremented whenever Photo Mode's Time of Day sun changes
+or resets, allowing world_rt to push updated physical sky atmosphere live. */
+unsigned int photo_mode_sun_override_gen(void);
 /* Enter / exit Photo Mode (safe to call repeatedly). */
 void photo_mode_enter(void);
 void photo_mode_exit(void);

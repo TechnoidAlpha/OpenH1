@@ -254,6 +254,8 @@ struct halo_photo_mode_input
 	float stick_ry;
 	float roll;
 	float wheel;
+	float sun_yaw;
+	float sun_pitch;
 	int fast;
 	int slow;
 	int fov_in;

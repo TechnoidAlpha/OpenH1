@@ -81,6 +81,10 @@ void xgpu_backend_photo_mode(unsigned int active, unsigned int sample_index, uns
 #define PHOTO_MOUSE_SENS 0.0022f
 #define PHOTO_STICK_LOOK_SPEED 2.0f
 #define PHOTO_ROLL_SPEED (55.0f * PHOTO_DEG_TO_RAD)
+#define PHOTO_SUN_YAW_SPEED (48.0f * PHOTO_DEG_TO_RAD)
+#define PHOTO_SUN_PITCH_SPEED (34.0f * PHOTO_DEG_TO_RAD)
+#define PHOTO_SUN_PITCH_MIN (-2.3f * PHOTO_DEG_TO_RAD)
+#define PHOTO_SUN_PITCH_MAX (85.0f * PHOTO_DEG_TO_RAD)
 #define PHOTO_FOV_KEY_SPEED 40.0f
 #define PHOTO_FOV_WHEEL_STEP 3.5f
 #define PHOTO_DAMPING 16.0f
@@ -224,6 +228,15 @@ static struct
 	boolean dof_jitter_active;
 	float dof_jitter_x;
 	float dof_jitter_y;
+
+	/* Time of Day live sun override (Path-Traced Photo Mode only; resets on [R]/exit) */
+	boolean sun_custom;
+	boolean sun_base_pitch_valid;
+	float sun_base_pitch;
+	float sun_yaw_delta;
+	float sun_pitch_delta;
+	unsigned int sun_gen;
+	unsigned int prev_sun_gen;
 } photo = {
 	FALSE, FALSE, FALSE, FALSE, FALSE, FALSE, FALSE,
 	FALSE, FALSE, FALSE, { FALSE }, { { 0 } },
@@ -234,7 +247,8 @@ static struct
 	PHOTO_BOUNCES_DEFAULT, 0u,
 	0, 0, 0, 0, 0, 0, 0, 0, 0,
 	0ULL, 0ULL, { 0 },
-	FALSE, 0.0f, 0.0f
+	FALSE, 0.0f, 0.0f,
+	FALSE, FALSE, 0.6f, 0.0f, 0.0f, 0u, 0u
 };
 
 /* Deterministic 3rd-person orbit camera (HALO_PHOTO_ORBIT="dist,yaw,pitch,z[,yaw_rate]") */
@@ -387,6 +401,7 @@ static void photo_remember_pose(void)
 	photo.prev_fov_deg = photo.fov_deg;
 	photo.prev_bounces = photo.bounces;
 	photo.prev_dof_preset = photo.dof_preset;
+	photo.prev_sun_gen = photo.sun_gen;
 }
 
 static void photo_ab_snapshot(void)
@@ -962,6 +977,44 @@ int photo_mode_dof_get(struct photo_mode_dof_params *out)
 	return 1;
 }
 
+int photo_mode_sun_override_angles(float *io_yaw, float *io_pitch)
+{
+	if (!io_yaw || !io_pitch)
+		return 0;
+	if (photo.active && !photo.sun_base_pitch_valid)
+	{
+		photo.sun_base_pitch = *io_pitch;
+		photo.sun_base_pitch_valid = TRUE;
+	}
+	if (!photo.active || !photo.sun_custom || !lt_lights_pass_on())
+		return 0;
+	*io_yaw = photo_wrap_angle(*io_yaw + photo.sun_yaw_delta);
+	*io_pitch = photo_clamp(*io_pitch + photo.sun_pitch_delta, PHOTO_SUN_PITCH_MIN, PHOTO_SUN_PITCH_MAX);
+	return 1;
+}
+
+void photo_mode_sun_override_tint(float pitch_rad, float out_rgb_scale[3], float *out_power_scale)
+{
+	float elev = sinf(pitch_rad);
+	float warm = photo_clamp((0.34f - elev) / 0.34f, 0.0f, 1.0f);
+	float p_t = photo_clamp((elev + 0.04f) / 0.22f, 0.0f, 1.0f);
+
+	warm = warm * warm * (3.0f - 2.0f * warm);
+	if (out_rgb_scale)
+	{
+		out_rgb_scale[0] = 1.0f + 0.14f * warm;
+		out_rgb_scale[1] = 1.0f - 0.28f * warm;
+		out_rgb_scale[2] = 1.0f - 0.62f * warm;
+	}
+	if (out_power_scale)
+		*out_power_scale = 0.02f + 0.98f * p_t * p_t;
+}
+
+unsigned int photo_mode_sun_override_gen(void)
+{
+	return photo.sun_gen;
+}
+
 void photo_mode_enter(void)
 {
 	struct halo_photo_mode_input in;
@@ -983,6 +1036,12 @@ void photo_mode_enter(void)
 	photo.focus_distance_m = 0.0f;
 	photo.focus_distance_wu = 0.0f;
 	photo.prev_dof_flags = 0u;
+	photo.sun_custom = FALSE;
+	photo.sun_base_pitch_valid = FALSE;
+	photo.sun_base_pitch = 0.6f;
+	photo.sun_yaw_delta = 0.0f;
+	photo.sun_pitch_delta = 0.0f;
+	photo.sun_gen++;
 	photo.speed_mult = 1.0f;
 	photo.vel_pos.i = photo.vel_pos.j = photo.vel_pos.k = 0.0f;
 	photo.vel_yaw = 0.0f;
@@ -1028,6 +1087,14 @@ static void photo_mode_exit_manual(void)
 	photo.focus_distance_m = 0.0f;
 	photo.focus_distance_wu = 0.0f;
 	photo.prev_dof_flags = 0u;
+	if (photo.sun_custom)
+	{
+		photo.sun_custom = FALSE;
+		photo.sun_yaw_delta = 0.0f;
+		photo.sun_pitch_delta = 0.0f;
+		photo.sun_gen++;
+	}
+	photo.sun_base_pitch_valid = FALSE;
 	photo.sample_index = 0u;
 	photo.toast_until_ns = 0ULL;
 	photo.toast_text[0] = '\0';
@@ -1121,13 +1188,20 @@ void photo_mode_update(void)
 	if (in.hide_hud && !photo.prev_hide_hud)
 		photo.hud_hidden = !photo.hud_hidden;
 
-	/* Reset roll & FOV. */
+	/* Reset roll, FOV, and Time of Day sun. */
 	if (in.reset_view && !photo.prev_reset_view)
 	{
 		photo.roll = 0.0f;
 		photo.fov_deg = photo.default_fov_deg;
 		photo.vel_roll = 0.0f;
 		photo.vel_fov = 0.0f;
+		if (photo.sun_custom)
+		{
+			photo.sun_custom = FALSE;
+			photo.sun_yaw_delta = 0.0f;
+			photo.sun_pitch_delta = 0.0f;
+			photo.sun_gen++;
+		}
 	}
 
 	/* Toggle Classic (2001) vs Path-Traced A/B comparison (temporary for this
@@ -1251,11 +1325,24 @@ void photo_mode_update(void)
 	photo.position.y += photo.vel_pos.j * dt;
 	photo.position.z += photo.vel_pos.k * dt;
 
+	/* Live Time of Day sun azimuth/elevation control (Path-Traced Photo Mode). */
+	if (lt_lights_pass_on() && (in.sun_yaw != 0.0f || in.sun_pitch != 0.0f))
+	{
+		float sun_scale = in.fast ? 2.0f : in.slow ? 0.25f : 1.0f;
+		float base_pitch = photo.sun_base_pitch_valid ? photo.sun_base_pitch : 0.6f;
+
+		photo.sun_custom = TRUE;
+		photo.sun_yaw_delta = photo_wrap_angle(photo.sun_yaw_delta + in.sun_yaw * PHOTO_SUN_YAW_SPEED * sun_scale * dt);
+		photo.sun_pitch_delta = photo_clamp(photo.sun_pitch_delta + in.sun_pitch * PHOTO_SUN_PITCH_SPEED * sun_scale * dt,
+			PHOTO_SUN_PITCH_MIN - base_pitch, PHOTO_SUN_PITCH_MAX - base_pitch);
+		photo.sun_gen++;
+	}
+
 	/* Update live center-screen auto-focus distance for active DoF preset. */
 	photo_update_autofocus();
 	dof_flags = photo_mode_dof_flags();
 
-	/* Check camera stillness + bounce/DoF setting to drive progressive PT accumulation. */
+	/* Check camera stillness + bounce/DoF/sun setting to drive progressive PT accumulation. */
 	camera_moved =
 		photo.position.x != photo.prev_position.x ||
 		photo.position.y != photo.prev_position.y ||
@@ -1263,7 +1350,8 @@ void photo_mode_update(void)
 		photo.yaw != photo.prev_yaw ||
 		photo.pitch != photo.prev_pitch ||
 		photo.roll != photo.prev_roll ||
-		photo.fov_deg != photo.prev_fov_deg;
+		photo.fov_deg != photo.prev_fov_deg ||
+		photo.sun_gen != photo.prev_sun_gen;
 	bounces_changed = photo.bounces != photo.prev_bounces;
 	dof_changed = photo.dof_preset != photo.prev_dof_preset || dof_flags != photo.prev_dof_flags;
 	photo.prev_dof_flags = dof_flags;
@@ -1461,8 +1549,9 @@ void photo_mode_draw_overlay(void)
 	if (!photo.hud_hidden)
 	{
 		char status_line[160];
-		char telemetry_line[192];
+		char telemetry_line[224];
 		char dof_text[64];
+		char sun_text[48];
 		char const *hints_line;
 		char const *speed_text;
 		real_argb_color const *status_color;
@@ -1523,9 +1612,18 @@ void photo_mode_draw_overlay(void)
 			}
 			else
 				snprintf(dof_text, sizeof(dof_text), "OFF");
+			if (photo.sun_custom)
+			{
+				float cur_elev = photo_clamp((photo.sun_base_pitch_valid ? photo.sun_base_pitch : 0.6f) +
+					photo.sun_pitch_delta, PHOTO_SUN_PITCH_MIN, PHOTO_SUN_PITCH_MAX) * PHOTO_RAD_TO_DEG;
+
+				snprintf(sun_text, sizeof(sun_text), "%.0f DEG", (double)cur_elev);
+			}
+			else
+				snprintf(sun_text, sizeof(sun_text), "DEFAULT");
 			snprintf(telemetry_line, sizeof(telemetry_line),
-				"RENDERER: PATH TRACED  |  DOF: %s  |  FOV %.0f  |  ROLL %.0f  |  SPEED %s",
-				dof_text, photo.fov_deg, roll_deg, speed_text);
+				"RENDERER: PATH TRACED  |  DOF: %s  |  SUN: %s  |  FOV %.0f  |  ROLL %.0f  |  SPEED %s",
+				dof_text, sun_text, photo.fov_deg, roll_deg, speed_text);
 		}
 		else if (ab_supported)
 		{
@@ -1549,8 +1647,8 @@ void photo_mode_draw_overlay(void)
 					"[LS] Move  [RT/LT] Up/Dn  [RS] Look  [LB/RB] Roll  [D-Up/Dn] FOV  [X] Reset  [Y] HUD  [A] Snap  [B] Exit") :
 			pt_active ?
 				(photo.unbiased ?
-					"[WASD] Move  [Space/Ctrl] Up/Dn  [Q/E] Roll  [Wheel/Z/X] FOV  [R] Reset  [Tab/C] Classic  [P] DoF  [M] Fast  [B] Bounces  [H] HUD  [Enter] Snap  [Esc] Exit" :
-					"[WASD] Move  [Space/Ctrl] Up/Dn  [Q/E] Roll  [Wheel/Z/X] FOV  [R] Reset  [Tab/C] Classic  [P] DoF  [M] Unbiased  [H] HUD  [Enter] Snap  [Esc] Exit") :
+					"[WASD] Move  [Space/Ctrl] Up/Dn  [Q/E] Roll  [Wheel/Z/X] FOV  [Arrows] Sun  [R] Reset  [Tab/C] Classic  [P] DoF  [M] Fast  [B] Bounces  [H] HUD  [Enter] Snap  [Esc] Exit" :
+					"[WASD] Move  [Space/Ctrl] Up/Dn  [Q/E] Roll  [Wheel/Z/X] FOV  [Arrows] Sun  [R] Reset  [Tab/C] Classic  [P] DoF  [M] Unbiased  [H] HUD  [Enter] Snap  [Esc] Exit") :
 				ab_supported ?
 					"[WASD] Move  [Space/Ctrl] Up/Dn  [Q/E] Roll  [Wheel/Z/X] FOV  [R] Reset  [Tab/C] Path Traced  [H] HUD  [Enter] Snap  [Esc] Exit" :
 					"[WASD] Move  [Space/Ctrl] Up/Dn  [Q/E] Roll  [Wheel/Z/X] FOV  [R] Reset  [H] HUD  [Enter/F10] Snap  [Esc] Exit";

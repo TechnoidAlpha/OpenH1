@@ -99,6 +99,7 @@ against the truth export's lights.json at the same tick.
 #include "world_rt.h"
 #include "world_proxies.h"
 #include "lt_light_colour.h"
+#include "photo_mode.h"
 
 #include <math.h>
 #include <stddef.h>
@@ -863,6 +864,44 @@ static void lt_gather_sky(struct lt_inputs *in)
 		}
 		for (index = 0; index < in->sky_light_count; index++)
 			in->sky_lights[index].power *= scales[index];
+	}
+	/* Photo Mode Time of Day sun override (applied AFTER lt_sun_bake_k so the
+	baked calibration cache always hits the tag's original sun direction). */
+	for (index = 0; block->address && index < in->sky_light_count; index++)
+	{
+		struct lt_input_sky_light *out = &in->sky_lights[index];
+
+		if (out->diameter < LT_SKY_FILL_NARROWEST && out->power > 0.0f)
+		{
+			struct lt_sky_light const *light = (struct lt_sky_light const *)block->address + index;
+			real_euler_angles2d angles = light->direction;
+
+			lt_sun_angles(sky_index, index, &angles);
+			if (photo_mode_sun_override_angles(&angles.yaw, &angles.pitch))
+			{
+				real_vector3d direction;
+				real_euler_angles2d up_angles;
+				real_vector3d up;
+				float rgb_scale[3];
+				float power_scale = 1.0f;
+
+				vector3d_from_euler_angles2d(&direction, &angles);
+				up_angles.yaw = angles.yaw;
+				up_angles.pitch = angles.pitch + 0.5f * _pi;
+				vector3d_from_euler_angles2d(&up, &up_angles);
+				out->direction[0] = direction.i;
+				out->direction[1] = direction.j;
+				out->direction[2] = direction.k;
+				out->up[0] = up.i;
+				out->up[1] = up.j;
+				out->up[2] = up.k;
+				photo_mode_sun_override_tint(angles.pitch, rgb_scale, &power_scale);
+				out->color[0] *= rgb_scale[0];
+				out->color[1] *= rgb_scale[1];
+				out->color[2] *= rgb_scale[2];
+				out->power *= power_scale;
+			}
+		}
 	}
 	memcpy(in->ambient_color, sky + LT_SKY_OUTDOOR_AMBIENT_COLOR_OFFSET, sizeof(in->ambient_color));
 	memcpy(&in->ambient_power, sky + LT_SKY_OUTDOOR_AMBIENT_POWER_OFFSET, sizeof(in->ambient_power));

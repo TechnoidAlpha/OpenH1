@@ -4293,6 +4293,9 @@ static void photo_mode_input_update(const struct platform_input_state *input, co
 		float up = ((input->keys[SDL_SCANCODE_SPACE] || input->keys[SDL_SCANCODE_R]) ? 1.0f : 0.0f) -
 			((input->keys[SDL_SCANCODE_LCTRL] || input->keys[SDL_SCANCODE_RCTRL] || input->keys[SDL_SCANCODE_F]) ? 1.0f : 0.0f);
 		float roll = (input->keys[SDL_SCANCODE_E] ? 1.0f : 0.0f) - (input->keys[SDL_SCANCODE_Q] ? 1.0f : 0.0f);
+		float sun_yaw = ((input->keys[SDL_SCANCODE_RIGHT] || input->keys[SDL_SCANCODE_RIGHTBRACKET]) ? 1.0f : 0.0f) -
+			((input->keys[SDL_SCANCODE_LEFT] || input->keys[SDL_SCANCODE_LEFTBRACKET]) ? 1.0f : 0.0f);
+		float sun_pitch = (input->keys[SDL_SCANCODE_UP] ? 1.0f : 0.0f) - (input->keys[SDL_SCANCODE_DOWN] ? 1.0f : 0.0f);
 
 		if (pad)
 		{
@@ -4316,6 +4319,8 @@ static void photo_mode_input_update(const struct platform_input_state *input, co
 		photo_mode_in.move_right = photo_mode_clamp_unit(right);
 		photo_mode_in.move_up = photo_mode_clamp_unit(up);
 		photo_mode_in.roll = photo_mode_clamp_unit(roll);
+		photo_mode_in.sun_yaw = photo_mode_clamp_unit(sun_yaw);
+		photo_mode_in.sun_pitch = photo_mode_clamp_unit(sun_pitch);
 		if (!input->mouse_released)
 		{
 			photo_mode_in.mouse_dx += input->mouse_dx;
