@@ -57,6 +57,8 @@
 #define HUMAN_SKIN_ZONE_EARS     2u // ear regions of face/head atlases
 #define HUMAN_SKIN_ZONE_HANDS    3u // exposed hands, palms & forearms (marine_arms, field_body, crew_body)
 
+#include "human_hair.glsl"
+
 // Compute-safe tangent-plane UV gradients (world units^-1 per UV unit).
 void human_tangent_grads(vec3 face_n, vec3 dpx, vec3 dpy, vec2 dux, vec2 duy,
                          out vec3 grad_u, out vec3 grad_v)
@@ -244,6 +246,7 @@ uint human_skin_zone_id(int part_profile, vec2 uv)
 float human_skin_sss_mask(int part_profile, vec2 uv, vec3 base_srgb)
 {
     vec2 aUV = fract(uv);
+    if (hum_hair(part_profile, aUV, base_srgb)) return 0.0;
     if (part_profile == HUMAN_PROF_FACE)
         return hum_skin_chroma_weight(base_srgb, true);
 
@@ -499,6 +502,23 @@ void human_pbr_eval(
     // Fast path for dedicated face / eyes / teeth profiles (100% preserves retail bitmaps).
     vec2 aUV = fract(uv);
     vec2 fw_uv = abs(duv_dx) + abs(duv_dy);
+
+    if (hum_hair(part_profile, aUV, base_srgb))
+    {
+        float root;
+        vec2 strand = hum_strand(aUV, root);
+        float near_w = 1. - smoothstep(.001, .007, max(fw_uv.x, fw_uv.y));
+        vec3 T,B;
+        human_ortho_tb(n, grad_u, grad_v, T, B);
+        out_normal = normalize(n + near_w*(strand.x*T+strand.y*B));
+        out_diffuse = raw_diff*(.84+.10*near_w*(root-.5));
+        out_emission = em;
+        out_roughness = .79+.048*near_w*(root-.5);
+        out_f0 = vec3(.025);
+        out_f90 = vec3(.32,.31,.30);
+        out_skin_sss = 0.;
+        return;
+    }
 
     if (part_profile == HUMAN_PROF_EYES)
     {
@@ -1452,6 +1472,19 @@ void human_pbr_eval_from_maps(
     if (dot(n, fn) < 0.0)
         n = fn;
 
+    // Reject mip leakage at the hairline even when a coarser normal carries skin.
+    if ((part_profile==9 || part_profile==8) &&
+        hum_hair(part_profile, uv, pow(clamp(raw_diffuse,0.,1.),vec3(1./2.2))))
+    {
+        out_diffuse = max(raw_diffuse,vec3(0.))*clamp(baked_orm.r,.68,.94);
+        out_emission = max(in_emission,vec3(0.));
+        out_normal = n;
+        out_roughness = clamp(baked_orm.g,.72,.86);
+        out_f0 = vec3(.025);
+        out_f90 = vec3(.32,.31,.30);
+        out_skin_sss = 0.;
+        return;
+    }
     float skin_cov = clamp(baked_skin_cov, 0.0, 1.0);
     float ao = clamp(baked_orm.r, 0.08, 1.0);
     float rough = clamp(baked_orm.g, 0.06, 0.95);

@@ -31,6 +31,8 @@
 #define CHIEF_PROF_ARMOR 0
 #define CHIEF_PROF_VISOR 1
 
+#include "chief_r152.glsl"
+
 const float CHIEF_PI = 3.14159265;
 
 // ---------- Compute-safe tangent frame helpers
@@ -644,9 +646,9 @@ void chief_pbr_eval(
         // Glossy blue status indicator
         albedo = vec3(0.056, 0.098, 0.136);
         F = vec3(0.057);
-        rough = 0.184;
-        coatAmount = 0.60;
-        emission = vec3(0.84, 1.48, 2.20);
+        rough = 0.246;
+        coatAmount = 0.32;
+        emission = vec3(0.42, 0.76, 1.16);
     }
     else if (id == 67)
     {
@@ -1032,6 +1034,36 @@ void chief_pbr_eval(
             albedo = vec3(0.002);
             F = vec3(0.012);
             rough = 0.64;
+        }
+    }
+
+    if (chart && chief_brow(st) && (!has_bind_pos || (pos.x>26. && pos.z>658.)))
+    {
+        albedo=vec3(.022,.025,.028)*(1.+.08*tone);
+        F=vec3(.081,.088,.096);
+        f90=vec3(.86); rough=.374+.019*stain.x;
+        stretch=1.; fuzz=0.; coatAmount=.13;
+        slope_b=.015*grain.yzw;
+        slope_w=vec3(0.);
+    }
+    if (chart && st.x<68. && st.y>=300. && st.y<366.)
+    {
+        vec4 m=chief_strap(st);
+        float w=m.x;
+        float steel=clamp(m.w*.77+m.z*.36,0.,1.);
+        vec3 strap=mix(vec3(.012,.013,.016),vec3(.037,.042,.049),steel);
+        albedo=mix(albedo,strap*(1.-.66*m.y),w);
+        F=mix(F,mix(vec3(.03),vec3(.225,.239,.255),steel)*(1.-.73*m.y),w);
+        f90=mix(f90,vec3(.77),w);
+        rough=mix(rough,.645-.23*m.w-.062*m.z+.014*grain.x,w);
+        fuzz*=1.-w; coatAmount*=1.-w;
+        slope_b=mix(slope_b,.013*grain.yzw,w);
+        slope_w*=1.-w;
+        if (!has_synth_pbr && w>0.)
+        {
+            vec2 g=vec2(chief_strap_height(st-vec2(.25,0))-chief_strap_height(st+vec2(.25,0)),
+                        chief_strap_height(st-vec2(0,.25))-chief_strap_height(st+vec2(0,.25)));
+            slope_w+=.67*w*(T*g.x+B*g.y);
         }
     }
 

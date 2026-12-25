@@ -38,6 +38,7 @@
 #extension GL_GOOGLE_include_directive : require
 
 #include "chief_plates_sdf.glsl"
+#include "chief_r152.glsl"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -167,7 +168,7 @@ void cb_eval_gutter_tile(int row, int col, out float ao, out float rough, out fl
         else if (col == 2) { ao = 0.85; rough = 0.610; metal = 0.00; alb_mod = 0.45; } // 56: tread
         else if (col == 3) { ao = 0.90; rough = 0.716; metal = 0.00; alb_mod = 0.52; } // 69: digits
         else if (col == 4) { ao = 0.65; rough = 0.618; metal = 0.00; alb_mod = 0.40; } // 60: dark seat/frame
-        else if (col == 5) { ao = 1.00; rough = 0.184; metal = 0.06; alb_mod = 1.15; } // 66: indicator blue
+        else if (col == 5) { ao = 1.00; rough = 0.246; metal = 0.06; alb_mod = 1.00; } // 66: indicator blue
     }
     else if (row == 1)
     {
@@ -484,6 +485,23 @@ void main()
         alb_mod = mix(0.52, 0.38, seal);
     }
 
+    // Keep signed-distance alpha intact. These unpainted fittings must not take MP tint.
+    if (chief_brow(st))
+    {
+        slope_tb=.014*micro_g.yz;
+        ao=.96; rough=.372; metal=.24; alb_mod=.76;
+    }
+    if (st.x<68. && st.y>=300. && st.y<366.)
+    {
+        vec4 m=chief_strap(st);
+        vec2 g=vec2(chief_strap_height(st-vec2(.25,0))-chief_strap_height(st+vec2(.25,0)),
+                    chief_strap_height(st-vec2(0,.25))-chief_strap_height(st+vec2(0,.25)));
+        slope_tb=mix(slope_tb,.67*g+.017*micro_g.yz,m.x);
+        ao=mix(ao,.95-.42*m.y,m.x);
+        rough=mix(rough,.645-.23*m.w-.062*m.z,m.x);
+        metal=mix(metal,.46*m.w+.32*m.z,m.x);
+        alb_mod=mix(alb_mod,.52+.21*m.w-.22*m.y,m.x);
+    }
     imageStore(out_normal, px, cb_pack_dx_normal_sd(slope_tb, 0.68, sd_enc));
     imageStore(out_orm, px, vec4(clamp(ao, 0.0, 1.0),
                                  clamp(rough, 0.06, 0.96),

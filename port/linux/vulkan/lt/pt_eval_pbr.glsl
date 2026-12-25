@@ -806,7 +806,7 @@ void pbr_apply_chief_mp_paint_secondary(
             {
                 // 66: glossy blue status indicator
                 diffuse = vec3(0.056, 0.098, 0.136);
-                emission = max(emission, vec3(0.84, 1.48, 2.20));
+                emission = vec3(0.42, 0.76, 1.16);
             }
             else if (row == 1 && col == 3)
             {
@@ -1509,16 +1509,16 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
                     uint tag = uint(round(255.0 * pbr_texel(hot.orm_slot, at, vec2(0.0), vec2(0.0), true).a));
                     cw_finish(profile, pbr_texel(hot.albedo_slot, uv0, dux0, duy0, false).rgb, orm, tag,
                         ctx.inst_si, cold.emission_scale, surf.diffuse, surf.f0, surf.f90, surf.emission, surf.roughness);
-                    if (profile == 0u && (tag >> 5u) == 0u)
-                    {
-                        float mu = clamp(dot(ctx.geo_n, ctx.view_dir), 0.0, 1.0);
-                        pt_thin_film_apply(surf.f0, surf.f90, mu, 316.0, 1.47, 0.46);
-                    }
+                    vec4 nd = vec4(0.,0.,1.,.5);
+                    if (!secondary_diffuse || profile >= 9u)
+                        nd = textureLod(hit_textures[nonuniformEXT(hot.normal_slot)], tc.xy, tc.z);
+                    cw_shell(profile, tag, nd.a, clamp(dot(ctx.geo_n, ctx.view_dir),0.,1.),
+                             surf.diffuse, surf.f0, surf.f90);
                     surf.authored_rough = true;
                     surf.disable_toksvig = true;
                     if (!secondary_diffuse)
                     {
-                        vec3 raw = textureLod(hit_textures[nonuniformEXT(hot.normal_slot)], tc.xy, tc.z).rgb;
+                        vec3 raw = nd.rgb;
                         vec3 wn = ctx.has_derivs
                             ? pbr_decode_dx_normal_derivs(raw, ctx.geo_n, ctx.dpx, ctx.dpy, dux0, duy0, ctx.tbn)
                             : pbr_decode_dx_normal_tbn(raw, ctx.tbn, ctx.geo_n);

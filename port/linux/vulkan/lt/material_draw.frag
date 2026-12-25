@@ -784,19 +784,21 @@ void main()
             {
                 cw_finish(w4code-1u,b0.rgb,orm_tex,tag,draw.ps_c0[1].rgb,draw.material_view.z,
                     wd,wf,wg,we,wr);
-                if(w4code==1u && (tag>>5u)==0u){
-                    vec3 w4_n=interpolated_normal();
+                if(w4code==1u || w4code>=10u){
                     vec3 w4_v=normalize(world_block.grid0.xyz-world_position);
-                    float w4_mu=clamp(abs(dot(w4_n,w4_v)),0.,1.);
-                    pt_thin_film_apply(wf,wg,w4_mu,316.,1.47,.46);
+                    float mu=clamp(abs(dot(interpolated_normal(),w4_v)),0.,1.);
+                    float modA=w4code>=10u?textureLod(normal_map,w4tc.xy,w4tc.z).a:.5;
+                    cw_shell(w4code-1u,tag,modA,mu,wd,wf,wg);
                 }
             }
             if(w4code>=13u && w4code<=16u)
                 ma_finish(w4code-13u,b0.rgb,orm_tex,tag,textureLod(normal_map,w4tc.xy,w4tc.z).a,
                     draw.ps_c0[1].rgb,draw.material_view.z,wd,wf,wg,we,wr);
-            if(w4code>=17u && w4code<=19u)
+            if(w4code>=17u && w4code<=19u){
                 fh7_finish(w4code-17u,b0.rgb,orm_tex,tag,draw.ps_c0[2].rgb,draw.ps_c0[1].rgb,
                     draw.material_view.z,wd,wf,wg,we,wr);
+                wd*=.25+1.5*textureLod(normal_map,w4tc.xy,w4tc.z).a;
+            }
             if(w4code>=20u && w4code<=23u)
                 mg7_finish(w4code-20u,b0.rgb,orm_tex,tag,draw.ps_c0[2].rgb,draw.ps_c0[1].rgb,
                     draw.material_view.z,wd,wf,wg,we,wr);

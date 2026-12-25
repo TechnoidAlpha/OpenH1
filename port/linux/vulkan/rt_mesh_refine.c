@@ -5126,6 +5126,8 @@ static int chief_emit_panel_poly(struct chief_ab *ab, const struct chief_panel_p
 		for (int i = 0; i < k; i++)
 		{
 			double px = cx + sc * (poly[i][0] - cx), py = cy + sc * (poly[i][1] - cy);
+			/* Indicator caps all use one UV. Keep the dark footprint and recess the lens. */
+			if (cap_mat == 66) py = cy + 0.43 * (py - cy);
 			if (!chief_proj_sample(pr, px, py, ht, ring_xyz[0][i], ring_nrm[0][i], NULL, NULL, NULL, NULL))
 				return 0;
 		}
@@ -5144,6 +5146,8 @@ static int chief_emit_panel_poly(struct chief_ab *ab, const struct chief_panel_p
 		for (int i = 0; i < k; i++)
 		{
 			double px = cx + sc * (poly[i][0] - cx), py = cy + sc * (poly[i][1] - cy);
+			if (prof[nprof - 1].mat == 66 && r > 0)
+				py = cy + (r == 1 ? 0.52 : 0.43) * (py - cy);
 			if (!chief_proj_sample(pr, px, py, ht, ring_xyz[r][i], ring_nrm[r][i], NULL, NULL, NULL, NULL))
 				return 0;
 		}
@@ -5236,7 +5240,7 @@ static int chief_append_fittings(const struct chief_shell_d *body, int tier,
 	};
 	static const struct chief_prof_step p_cuff_side[4] = { { 1.0, -1.1, 60 }, { 1.0, 0.07, 60 }, { 0.95, 0.34, 67 }, { 0.84, 0.67, 67 } };
 	static const struct chief_prof_step p_cuff_mid[4]  = { { 1.0, -0.8, 60 }, { 1.0, 0.18, 60 }, { 0.91, 0.72, 67 }, { 0.73, 1.28, 67 } };
-	static const struct chief_prof_step p_ind[3]       = { { 1.0, -0.5, 60 }, { 1.0, 0.35, 60 }, { 0.79, 0.71, 66 } };
+	static const struct chief_prof_step p_ind[3]       = { { 1.0, -0.5, 60 }, { 0.94, 0.55, 60 }, { 0.82, 0.28, 66 } };
 	static const struct chief_prof_step p_rib1[3]      = { { 1.0, -0.6, 60 }, { 0.98, 0.31, 60 }, { 0.83, 0.97, 67 } };
 	static const struct chief_prof_step p_rib2[3]      = { { 1.0, -0.65, 60 }, { 0.98, 0.26, 60 }, { 0.83, 1.06, 67 } };
 

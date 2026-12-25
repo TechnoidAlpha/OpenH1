@@ -292,6 +292,15 @@ void arch_pbr_eval(
     float cam_dist = length(eye - world_pos);
     float world_px2 = dot(dpx, dpx) + dot(dpy, dpy);
 
+    // The Autumn reuses hull panel shaders on horizontal deck surfaces. Use the
+    // geometric normal so normal maps cannot move a texel between finishes.
+    bool unsc = faction == ARCH_FACTION_UNSC && !is_biomass;
+    bool panel = unsc && archetype == ARCH_MAT_METAL_PANEL;
+    bool deck = unsc && (archetype == ARCH_MAT_POLISHED_FLOOR ||
+        archetype == ARCH_MAT_GRATE_CUTOUT || (panel && geo_n.z > .86));
+    bool rib = unsc && (archetype == ARCH_MAT_TRIM_STRIP || archetype == ARCH_MAT_MATTE_STRUCT);
+    float finish_w = em_damp * (1. - smoothstep(.59,.67,curated_rough));
+
     // ---------- 1. Pre-Baked 4-Faction Dual-Scale Toksvig Micro-Detail LUT (PbrMaterials[4094]) ----------
     uvec2 lut_slots = arch_lut_slots(faction);
     bool has_lut = (lut_slots.x != 0u && lut_slots.y != 0u);
@@ -546,7 +555,24 @@ void arch_pbr_eval(
                 bevel_scale *= 0.65;
             else if (archetype == ARCH_MAT_CONCRETE_STONE || archetype == ARCH_MAT_MATTE_STRUCT)
                 bevel_scale *= 0.72;
+            if (rib) bevel_scale *= 1. + .34*finish_w;
             n_out -= (tu * bevel_slope.x + tv * bevel_slope.y) * (bevel_scale * relief_w * alb_res_att);
+        }
+
+        if (panel && !deck && has_derivs && finish_w > .001)
+        {
+            // Broad rolled sheet deflection stays locked to the base UV and
+            // uses no new samples. Periodic phases keep tile boundaries continuous.
+            float footprint=max(length(dst_dx),length(dst_dy));
+            float fade=finish_w*(1.-smoothstep(.012,.05,footprint));
+            vec2 phase=fract(base_uv)*6.2831853;
+            vec2 wave=vec2(sin(phase.x*3.+.52*sin(phase.y*2.)),
+                           sin(phase.y*2.+.35*sin(phase.x*3.)));
+            vec3 tu,tv;
+            arch_uv_tangent_axes(geo_n,dpx,dpy,dst_dx,dst_dy,tbn,tu,tv);
+            vec2 bow=wave*vec2(.021,.014)*fade;
+            n_out+=tu*bow.x+tv*bow.y;
+            var_bevel+=dot(bow,bow)*smoothstep(.005,.025,footprint);
         }
 
         // Pre-baked 4-faction dual-scale Toksvig LUT micro-detail slope
@@ -882,6 +908,45 @@ void arch_pbr_eval(
         ? r_lo : max(r_lo * 0.85, 0.08);
     float r_ceil = (has_spec_flag && !is_biomass) ? 0.95 : min(r_hi + 0.12, 0.95);
     out_roughness = clamp(r_lut + r_seam_delta, r_floor, r_ceil);
+
+    // Resolve the finish before footprint broadening. Keep explicit burnt
+    // roughness and emissive fixtures. Coverage alpha never drives the grate.
+    if ((panel || deck || rib) && finish_w > 0.)
+    {
+        float value=dot(t0_rgb,vec3(.25,.625,.125));
+        float lip=clamp(length(bevel_slope)*alb_res_att,0.,1.);
+        float high=clamp((edge_ridge+.46*lip)*relief_w,0.,1.);
+        float recess=seam_depth*relief_w;
+        float scuff=clamp(.52*lut_mask+.30*smask+.18*high,0.,1.);
+        float target=out_roughness;
+        if (deck)
+        {
+            float valley=archetype==ARCH_MAT_GRATE_CUTOUT ? 1.-smoothstep(.09,.183,value) : 1.-smoothstep(.12,.35,value);
+            float channel=clamp(valley+.82*recess,0.,1.);
+            float tread=.48-.14*scuff;
+            target=mix(tread,.72+.13*max(recess,1.-scuff),channel);
+            metal_w*=1.-.9*channel*finish_w;
+            total_ao*=1.-.22*finish_w*channel;
+        }
+        else if (rib)
+        {
+            float dark=1.-smoothstep(.24,.51,value);
+            target=mix(out_roughness,clamp(.49-.095*scuff-.064*high+.03*recess,.38,.52),dark);
+            // Oxide highlights stay dielectric on a coated beam.
+            if (!is_conductor && curated_refl <= .08)
+                diel_f0=mix(diel_f0,vec3(.048,.053,.061),dark*finish_w*(.55+.45*high));
+            total_ao*=1.-.18*finish_w*recess;
+        }
+        else
+        {
+            float worn=high*(.38+.62*lut_mask);
+            target=mix(out_roughness,.325+.04*lut_var,worn);
+            // Localized steel reveal only at source ridges and fastener lips.
+            metal_w=mix(metal_w,.58,worn*finish_w);
+            total_ao*=1.-.26*recess*finish_w;
+        }
+        out_roughness=mix(out_roughness,target,finish_w);
+    }
 
     // Exact combined Kaplanyan-Hill (2016) + Toksvig normal-variance specular AA over the FINAL
     // combined normal (geometry curvature + retail bump Jacobian + dead-zoned mip variance +

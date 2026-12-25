@@ -18,7 +18,7 @@ void ck_finish(uint p,vec3 base,vec4 orm,uint code,vec3 si,float gain,
         f0=vec3(.47,.315,.117)+.19*c;
         f90=vec3(.99,.94,.79);diffuse*=.18;rough=clamp(rough,.29,.415);
     }else if(z==3u){f0=vec3(.032);rough=clamp(rough,.41,.56);}
-    else if(z==4u){f0=vec3(.039);rough=clamp(rough,.60,.75);}
+    else if(z==4u){f0=vec3(.026);f90=vec3(.32);rough=clamp(rough,.72,.86);}
     else if(z==5u){rough=clamp(rough,.33,.48);}
     else if(z==6u){f0=vec3(.026);rough=clamp(rough,.138,.195);}
     else{f0=vec3(.029);rough=clamp(rough,.70,.84);}

@@ -25,7 +25,35 @@ void cw_bake(uint p,vec2 uv,vec4 b,vec3 m,vec4 l,vec4 r,vec4 u,vec4 d,out vec4 e
     slope*=z==1u?.72:lens||glow?.16:1.12;
     if(z==1u) slope+=.036*vec2(grain,sin(q.y*2.82));
     if(z==0u||z==7u) slope+=vec2(.009*grain,.017*sin(q.y*4.14));
+    float modulate=1.;
+    if(p>=9u && p<=11u){
+        vec2 pixel=uv*(lod?256.:2048.);
+        // Small dished inclusions on the alloy, bounded bevels along the source relief.
+        vec2 cell=pixel/5.4;
+        vec2 h=fract(sin(vec2(dot(floor(cell),vec2(37.,173.)),dot(floor(cell),vec2(97.,23.))))*1643.);
+        vec2 v=fract(cell)-.32-.36*h;
+        float pit=exp(-dot(v,v)*35.)*smoothstep(.44,.88,h.x);
+        float rub=edge*smoothstep(.005,.11,y-mean);
+        float grit=sin(pixel.y*2.21+sin(pixel.x*.27))*cos(pixel.x*1.63);
+        if(z==0u||z==7u){
+            float wear=z==7u?.85:rub;
+            slope=.53*slope+(lod?0.:1.)*(.43*pit*v+.016*vec2(grit,grain));
+            rough=.364-.072*m.r+.052*pit-.042*wear+.012*grit;
+            metal=.79+.09*wear;
+            cavity*=.46;
+            modulate=1.+.11*wear-.16*pit+.031*grit;
+        }else if(z==1u||z==6u){
+            slope*=.57;
+            rough=z==1u?.57:.494;
+            cavity*=.42;
+            modulate=1.+.038*grit+.055*rub;
+        }else if(z==5u){
+            rough=.222;
+            cavity=0.;
+        }
+        if(lod)modulate=1.;
+    }
     vec3 n=normalize(vec3(clamp(slope,-.48,.48)*vec2(1.,-1.),1.));
-    enc=vec4((n*127.+128.)/255.,0.);
+    enc=vec4((n*127.+128.)/255.,p>=9u?(modulate-.25)/1.5:0.);
     orm=vec4(1.-cavity,rough+.012*grain+.045*cavity,metal,(float(z*32u)+round(31.*lamp))/255.);
 }

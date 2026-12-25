@@ -3283,7 +3283,7 @@ static void surface_synth_bake_hunters_frame(void)
 /* Covenant Weapons R1 (FAST family 31) Track 4 tiled atlas plan (4 pairs = 8 bindless slots):
  *   pair 0 "rifle"   : 2048x2048, 11 mips (stops at 2x2), 4x 1024^2 quadrants, profiles {0,1,2,3}
  *   pair 1 "pistol"  : 2048x2048, 11 mips (stops at 2x2), 4x 1024^2 quadrants, profiles {5,6,7,12(clear)}
- *   pair 2 "needler" : 2048x1024, 11 mips (stops at 2x1), 2x 1024^2 halves,    profiles {9,10}
+ *   pair 2 "needler" : 4096x2048, 12 mips (stops at 2x1), 2x 2048^2 halves,    profiles {9,10}
  *   pair 3 "world"   :  512x512,   9 mips (stops at 2x2), 4x  256^2 quadrants, profiles {4,8,11(no-multi),13(clear)} */
 struct surface_cov_weapons_pair_desc
 {
@@ -3308,7 +3308,7 @@ static const struct surface_cov_weapons_pair_desc surface_cov_weapons_pairs[XGPU
 		{ XGPU_SCENERY_COV_WEAPONS_PP_SHINEY, XGPU_SCENERY_COV_WEAPONS_PP_DULL,
 		  XGPU_SCENERY_COV_WEAPONS_PP_LUMINOUS, XGPU_SCENERY_COV_WEAPONS_CLEAR_PISTOL },
 		{ 0u, 0u, 0u, 1u }, { 1u, 1u, 1u, 0u } },
-	{ 2048u, 1024u, 11u, 1024u, 1024u, 512u, 2u,
+	{ 4096u, 2048u, 12u, 2048u, 2048u, 512u, 2u,
 		{ XGPU_SCENERY_COV_WEAPONS_ND_GUN, XGPU_SCENERY_COV_WEAPONS_ND_DULL,
 		  UINT32_MAX, UINT32_MAX },
 		{ 0u, 0u, 1u, 1u }, { 1u, 1u, 0u, 0u } },
@@ -4585,9 +4585,9 @@ static void surface_synth_bake_cov_gear_frame(void)
 	}
 }
 
-/* Wave 7A: Master Chief First-Person Hands R1 (FAST 37) 2048x1024 paired atlas (1 pair = 2 slots, 11 mips -> 2x1). */
+/* Wave 7A: Master Chief First-Person Hands R2 (FAST 37) 4096x2048 paired atlas (1 pair = 2 slots, 12 mips -> 2x1). */
 static const struct surface_elite_pair_desc surface_fp_hands_pair = {
-	2048u, 1024u, 11u, 1024u, 1024u, XGPU_SCENERY_FP_HANDS_ARMOR, XGPU_SCENERY_FP_HANDS_RUBBER
+	4096u, 2048u, 12u, 2048u, 2048u, XGPU_SCENERY_FP_HANDS_ARMOR, XGPU_SCENERY_FP_HANDS_RUBBER
 };
 
 static void surface_synth_bake_fp_hands_frame(void)

@@ -7,7 +7,7 @@ vec2 cw_cell(uint p){
     return vec2(tile&1u,tile>>1u);
 }
 vec3 cw_coord(uint p,vec2 uv,vec2 dx,vec2 dy,bool point){
-    float n=cw_world(p)?256.:1024.;
+    float n=cw_world(p)?256.:(p==9u||p==10u)?2048.:1024.;
     float lod=point?0.:clamp(log2(max(1.,n*max(length(dx),length(dy)))),0.,log2(n));
     float border=point?.5/n:.5*exp2(ceil(lod))/n;
     vec2 local=clamp(fract(uv),border,1.-border);

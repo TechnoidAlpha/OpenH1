@@ -5,7 +5,7 @@
 #endif
 #ifndef fh7_BAKE
 uvec3 fh7_layout(uint p){
-    if(p<2u) return uvec3(p-0u,1024u,1u);
+    if(p<2u) return uvec3(p-0u,2048u,1u);
     return uvec3(0,1024,1);
 }
 #endif
@@ -45,10 +45,12 @@ void fh7_eval(PbrEvalContext ctx,PbrMatHot hot,PbrMatCold cold,vec2 uv,vec2 dx,v
     vec3 base=pbr_texel(hot.albedo_slot,uv,dx,dy,false).rgb;
     fh7_finish(p,base,orm,code,ctx.inst_cc,ctx.inst_si,cold.emission_scale,
                s.diffuse,s.f0,s.f90,s.emission,s.roughness);
+    vec4 detail=textureLod(hit_textures[nonuniformEXT(hot.normal_slot)],tc,lod);
+    s.diffuse*=.25+1.5*detail.a;
     s.authored_rough=true;
     s.disable_toksvig=true;
     if(!secondary_diffuse){
-        vec3 raw=textureLod(hit_textures[nonuniformEXT(hot.normal_slot)],tc,lod).rgb;
+        vec3 raw=detail.rgb;
         vec3 n=ctx.has_derivs
             ? pbr_decode_dx_normal_derivs(raw,ctx.geo_n,ctx.dpx,ctx.dpy,dx,dy,ctx.tbn)
             : pbr_decode_dx_normal_tbn(raw,ctx.tbn,ctx.geo_n);

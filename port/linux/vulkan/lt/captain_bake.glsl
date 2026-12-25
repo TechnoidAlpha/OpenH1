@@ -19,13 +19,18 @@ uint ck_zone(uint p,vec2 uv,vec4 b,vec3 m){
     // Coordinates expressed on a 512-square grid, two units per source texel.
     if(length((q-vec2(387.,371.))/vec2(54.,23.))<1. || ck_box(q,vec4(448,467,512,512)) ||
        ck_box(q,vec4(346,477,448,512)) || ck_box(q,vec4(460,0,512,55)))return 5u;
+    // Grey swept hair and temples around, but never inside, the ear.
+    bool ear=length((q-vec2(168.,257.))/vec2(40.,64.))<1.;
+    float line=69.+.4*max(0.,268.-q.x);
+    if(!ear && (q.y<line || (q.x<228. && q.y<224.) ||
+        (q.x<136. && q.y<350.-.16*q.x)))return 4u;
+    if(length((q-vec2(q.x<390.?325.:454.,226.))/vec2(32.,13.))<1.)return 5u;
     vec2 brow=(q-vec2(q.x<390.?323.:455.,202.))/vec2(49.,23.);
     if((length(brow)<1. && b.r-b.g<.15 && b.r<.61) ||
-       q.y<65. || (q.y>417.+.17*q.x && q.x<346.))return 4u;
-    if(length((q-vec2(q.x<390.?325.:454.,226.))/vec2(32.,13.))<1.)return 5u;
-    float warmth=b.r-b.g;
-    if(q.x<242. && q.y<354. && (warmth<.087 || q.x<122. || q.y<178.))return 4u;
-    return warmth>.036 && b.r>.25 ? 3u:4u;
+       q.y<65.)return 4u;
+
+    if(q.y>417.+.17*q.x && q.x<346.)return 0u;
+    return 3u;
 }
 float ck_y(vec4 b){return dot(b.rgb,vec3(.299,.587,.114));}
 void ck_bake(uint p,vec2 uv,vec4 b,vec3 m,vec4 l,vec4 r,vec4 u,vec4 d,out vec4 enc,out vec4 orm){
@@ -44,7 +49,11 @@ void ck_bake(uint p,vec2 uv,vec4 b,vec3 m,vec4 l,vec4 r,vec4 u,vec4 d,out vec4 e
     }else if(z==3u){
         slope*=.65;rough=.479+.018*weave;
     }else if(z==4u){
-        slope+=vec2(.038,.012)*sin(q.x*1.6+.58*q.y);rough=.661;
+        float x=q.x+.31*q.y+6.*sin(q.y*.034);
+        float root=.5+.5*sin(.49*x);
+        slope+=vec2(.094,.032)*sin(x*1.69+.55*root);
+        ao*=.79+.14*root;
+        rough=.76+.065*root;
     }else if(z==5u){slope*=.55;rough=.398;}
     else if(z==6u){slope=vec2(0);ao=1.;rough=.147+.04*(1.-m.r);}
     else{
