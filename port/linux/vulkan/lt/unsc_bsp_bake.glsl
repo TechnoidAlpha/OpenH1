@@ -224,60 +224,58 @@ float ubsp_eval_height(
 
     if (profile == 0u)
     {
-        // 0: steel light (1024^2) — rolled military battleship-grey steel plate
-        float brush = ubsp_brushed_steel(uv, vec2(24.0, 160.0));
-        float mill  = ubsp_fbm3(uv, vec2(12.0, 12.0)) * 2.0 - 1.0;
+        // 0: steel light (1024^2) — smooth cold-rolled military battleship-grey steel plate
+        float brush = ubsp_brushed_steel(uv, vec2(16.0, 128.0));
+        float mill  = ubsp_fbm3(uv, vec2(8.0, 8.0)) * 2.0 - 1.0;
         float scr   = ubsp_scratches(uv, vec2(1.0));
-        h = clamp(h - 0.14 * feat.groove + 0.07 * feat.ridge
-                  + 0.022 * brush + 0.018 * mill - 0.025 * scr, 0.02, 0.98);
+        h = clamp(h - 0.14 * feat.groove + 0.05 * feat.ridge
+                  + 0.0045 * brush + 0.0040 * mill - 0.008 * scr, 0.04, 0.96);
     }
     else if (profile == 1u)
     {
         // 1: steel (1024^2) — heavy dark rolled structural I-beam & deck framing
-        float brush = ubsp_brushed_steel(uv, vec2(20.0, 128.0));
-        float forge = ubsp_fbm3(uv, vec2(20.0, 20.0)) * 2.0 - 1.0;
+        float brush = ubsp_brushed_steel(uv, vec2(16.0, 96.0));
+        float forge = ubsp_fbm3(uv, vec2(12.0, 12.0)) * 2.0 - 1.0;
         float scr   = ubsp_scratches(uv, vec2(1.0));
-        h = clamp(h - 0.18 * feat.groove + 0.09 * feat.ridge
-                  + 0.026 * brush + 0.028 * forge - 0.030 * scr, 0.02, 0.98);
+        h = clamp(h - 0.16 * feat.groove + 0.06 * feat.ridge
+                  + 0.0055 * brush + 0.0060 * forge - 0.010 * scr, 0.04, 0.96);
     }
     else if (profile == 2u)
     {
         // 2: panel scuff (1024^2) — hero Pillar of Autumn riveted ceiling & corridor panels
-        float paint = ubsp_paint_grain(uv, vec2(96.0, 96.0));
-        float brush = ubsp_brushed_steel(uv, vec2(144.0, 28.0));
+        float paint = ubsp_paint_grain(uv, vec2(64.0, 64.0));
+        float brush = ubsp_brushed_steel(uv, vec2(112.0, 20.0));
         float scr   = ubsp_scratches(uv, vec2(1.0));
-        // Bare metal scuffs sit slightly lower than surrounding enamel film, while rivets & seam lips lift
-        float scuff_bare = clamp(feat.ridge * 0.7 + smoothstep(0.55, 0.80, feat.luma) * 0.35, 0.0, 1.0);
-        float micro = mix(0.018 * paint, 0.024 * brush, scuff_bare);
-        h = clamp(h - 0.22 * feat.groove + 0.11 * feat.ridge + micro - 0.032 * scr, 0.02, 0.98);
+        float scuff_bare = clamp(feat.ridge * 0.65 + smoothstep(0.58, 0.82, feat.luma) * 0.30, 0.0, 1.0);
+        float micro = mix(0.0035 * paint, 0.0050 * brush, scuff_bare);
+        h = clamp(h - 0.18 * feat.groove + 0.065 * feat.ridge + micro - 0.009 * scr, 0.04, 0.96);
     }
     else if (profile == 3u)
     {
         // 3: panel strip / pipes (2048x512) — 4-band riveted column & ceiling trim sheet
-        float brush = ubsp_brushed_steel(uv, vec2(48.0, 128.0) * vec2(1.0, 1.0));
-        float paint = ubsp_paint_grain(uv, vec2(192.0, 48.0));
-        // Crisp horizontal band fluting aligned to Bungie's 4-band horizontal trim layout
-        float band_seam = smoothstep(0.94, 1.0, abs(cos(uv.y * 3.14159265 * 4.0)));
-        h = clamp(h - 0.22 * feat.groove + 0.12 * feat.ridge - 0.08 * band_seam
-                  + 0.022 * brush + 0.012 * paint, 0.02, 0.98);
+        float brush = ubsp_brushed_steel(uv, vec2(32.0, 96.0));
+        float paint = ubsp_paint_grain(uv, vec2(128.0, 32.0));
+        float band_seam = smoothstep(0.96, 1.0, abs(cos(uv.y * 3.14159265 * 4.0)));
+        h = clamp(h - 0.18 * feat.groove + 0.065 * feat.ridge - 0.05 * band_seam
+                  + 0.0040 * brush + 0.0025 * paint, 0.04, 0.96);
     }
     else if (profile == 4u)
     {
         // 4: tech rack plate (1024^2) — recessed equipment rack louvers & bolts
-        float powder = ubsp_paint_grain(uv, vec2(112.0, 112.0));
-        float brush  = ubsp_brushed_steel(uv, vec2(160.0, 32.0));
-        h = clamp(h - 0.26 * feat.groove + 0.13 * feat.ridge
-                  + mix(0.016 * powder, 0.020 * brush, feat.ridge), 0.02, 0.98);
+        float powder = ubsp_paint_grain(uv, vec2(72.0, 72.0));
+        float brush  = ubsp_brushed_steel(uv, vec2(112.0, 24.0));
+        h = clamp(h - 0.22 * feat.groove + 0.08 * feat.ridge
+                  + mix(0.0035 * powder, 0.0045 * brush, feat.ridge), 0.04, 0.96);
     }
     else if (profile == 5u)
     {
         // 5: panel generic (1024^2) — Pillar of Autumn warm beige/cream modular corridor walls
-        float enamel = ubsp_paint_grain(uv, vec2(88.0, 88.0));
-        float subtle_wave = ubsp_fbm3(uv, vec2(8.0, 8.0)) * 2.0 - 1.0;
+        float enamel = ubsp_paint_grain(uv, vec2(64.0, 64.0));
+        float subtle_wave = ubsp_fbm3(uv, vec2(6.0, 6.0)) * 2.0 - 1.0;
         float scr = ubsp_scratches(uv, vec2(1.0));
-        // Clean deep panel grooves + crisp subtle enamel orange-peel without noisy distortion
-        h = clamp(h - 0.24 * feat.groove + 0.09 * feat.ridge
-                  + 0.015 * enamel + 0.012 * subtle_wave - 0.020 * scr, 0.02, 0.98);
+        // Clean recessed panel grooves + silky stove-enamel wall plates (zero stucco noise!)
+        h = clamp(h - 0.20 * feat.groove + 0.055 * feat.ridge
+                  + 0.0030 * enamel + 0.0030 * subtle_wave - 0.006 * scr, 0.04, 0.96);
     }
     else if (profile == 6u)
     {
@@ -285,40 +283,38 @@ float ubsp_eval_height(
         vec2 dp = fract(uv * vec2(128.0, 32.0)) - 0.5;
         float diamond = smoothstep(0.32, 0.14, abs(dp.x) + abs(dp.y));
         float solid_mask = smoothstep(0.55, 0.95, feat.base.a);
-        float brush = ubsp_brushed_steel(uv, vec2(128.0, 32.0));
-        // Extruded bar bevel dropping smoothly toward alpha cutout holes
-        float bar_bevel = -0.22 * feat.alpha_edge;
-        h = clamp(h - 0.18 * feat.groove + 0.10 * feat.ridge + bar_bevel
-                  + solid_mask * (0.045 * diamond + 0.018 * brush), 0.02, 0.98);
+        float brush = ubsp_brushed_steel(uv, vec2(96.0, 24.0));
+        float bar_bevel = -0.18 * feat.alpha_edge;
+        h = clamp(h - 0.16 * feat.groove + 0.07 * feat.ridge + bar_bevel
+                  + solid_mask * (0.025 * diamond + 0.004 * brush), 0.04, 0.96);
     }
     else if (profile == 7u)
     {
         // 7: panels airlock (2048x512) — heavy cryo/airlock bulkhead doors & seal frames
-        float brush = ubsp_brushed_steel(uv, vec2(64.0, 144.0));
-        float paint = ubsp_paint_grain(uv, vec2(160.0, 40.0));
+        float brush = ubsp_brushed_steel(uv, vec2(48.0, 112.0));
+        float paint = ubsp_paint_grain(uv, vec2(112.0, 28.0));
         float scr   = ubsp_scratches(uv, asp);
-        h = clamp(h - 0.24 * feat.groove + 0.12 * feat.ridge
-                  + 0.020 * brush + 0.014 * paint - 0.026 * scr, 0.02, 0.98);
+        h = clamp(h - 0.20 * feat.groove + 0.07 * feat.ridge
+                  + 0.0045 * brush + 0.0030 * paint - 0.008 * scr, 0.04, 0.96);
     }
     else if (profile == 8u)
     {
         // 8: detail strips (1024x512) — hazard yellow/red stripes & bolted structural rails
-        float paint = ubsp_paint_grain(uv, vec2(128.0, 64.0));
-        float brush = ubsp_brushed_steel(uv, vec2(128.0, 32.0));
+        float paint = ubsp_paint_grain(uv, vec2(96.0, 48.0));
+        float brush = ubsp_brushed_steel(uv, vec2(96.0, 24.0));
         float is_hazard = smoothstep(0.24, 0.45, feat.sat);
         float scr = ubsp_scratches(uv, asp);
-        // Painted hazard enamel sits proudly on top of steel substrate; scratches cut through paint
-        h = clamp(h - 0.20 * feat.groove + 0.10 * feat.ridge + 0.025 * is_hazard
-                  + mix(0.022 * brush, 0.012 * paint, is_hazard) - 0.032 * scr, 0.02, 0.98);
+        h = clamp(h - 0.18 * feat.groove + 0.065 * feat.ridge + 0.015 * is_hazard
+                  + mix(0.0045 * brush, 0.0025 * paint, is_hazard) - 0.009 * scr, 0.04, 0.96);
     }
     else
     {
         // 9: large lt steel (1024^2) — d40 Maw Warthog-run trench structural armor plates
-        float brush = ubsp_brushed_steel(uv, vec2(28.0, 144.0));
-        float mill  = ubsp_fbm3(uv, vec2(14.0, 14.0)) * 2.0 - 1.0;
+        float brush = ubsp_brushed_steel(uv, vec2(20.0, 112.0));
+        float mill  = ubsp_fbm3(uv, vec2(10.0, 10.0)) * 2.0 - 1.0;
         float scr   = ubsp_scratches(uv, vec2(1.0));
-        h = clamp(h - 0.20 * feat.groove + 0.10 * feat.ridge
-                  + 0.024 * brush + 0.022 * mill - 0.035 * scr, 0.02, 0.98);
+        h = clamp(h - 0.17 * feat.groove + 0.065 * feat.ridge
+                  + 0.0050 * brush + 0.0045 * mill - 0.010 * scr, 0.04, 0.96);
     }
 
     return h;
@@ -332,8 +328,11 @@ void ubsp_bake(
     vec2 base_sz = vec2(max(textureSize(src_base, 0), ivec2(1)));
     vec2 bump_sz = has_bump ? vec2(max(textureSize(src_bump, 0), ivec2(1))) : base_sz;
 
-    // Evaluate center + 4-tap periodic central differences at exact output texel step
-    vec2 step_uv = 1.0 / max(dim, vec2(1.0));
+    // Evaluate center + 4-tap periodic central differences at 1.5 output texels for clean bevels
+    // without magnifying high-frequency micro-noise into stucco. Since step_uv = 1.5 / dim already
+    // scales with rectangular 4:1 aspect (2048x512), isotropic slope gain gives identical physical
+    // bevel angles along U and V across all 10 tiles!
+    vec2 step_uv = 1.5 / max(dim, vec2(1.0));
     UbspRetailFeat feat, dummy;
     float hc = ubsp_eval_height(profile, uv, src_base, src_bump, has_bump, base_sz, bump_sz, feat);
     float hx_p = ubsp_eval_height(profile, uv + vec2( step_uv.x, 0.0), src_base, src_bump, has_bump, base_sz, bump_sz, dummy);
@@ -341,16 +340,9 @@ void ubsp_bake(
     float hy_p = ubsp_eval_height(profile, uv + vec2(0.0,  step_uv.y), src_base, src_bump, has_bump, base_sz, bump_sz, dummy);
     float hy_m = ubsp_eval_height(profile, uv + vec2(0.0, -step_uv.y), src_base, src_bump, has_bump, base_sz, bump_sz, dummy);
 
-    // Physical height-to-slope amplitude scaled cleanly by resolution aspect so 4:1 trim sheets
-    // keep equal horizontal/vertical bevel steepness in world space.
-    vec2 amp = (profile == 3u || profile == 6u || profile == 7u) ? vec2(14.0, 3.5)
-             : (profile == 8u)                                   ? vec2(8.0, 4.0)
-             :                                                     vec2(6.5, 6.5);
-    if (profile == 5u)
-        amp *= 0.82; // Cleaner satin enamel walls on panel generic
-
-    vec2 dh = vec2(hx_p - hx_m, hy_p - hy_m) * (0.5 * amp * (dim / 512.0));
-    vec3 n_ts = ubsp_normal_from_slope(dh, 1.35);
+    float slope_gain = (profile == 5u) ? 2.4 : (profile == 6u ? 3.4 : 2.9);
+    vec2 dh = vec2(hx_p - hx_m, hy_p - hy_m) * (0.5 * slope_gain);
+    vec3 n_ts = ubsp_normal_from_slope(dh, 0.85);
 
     // Per-profile physical PBR parameters (AO, Linear Roughness, Metalness, Micro-Albedo Mod)
     vec2 asp = (profile == 3u || profile == 6u || profile == 7u) ? vec2(4.0, 1.0)
@@ -384,18 +376,21 @@ void ubsp_bake(
     else if (profile == 2u)
     {
         // panel scuff: painted ship bulkhead panels with scuffed bare-steel wear & recessed rivets
-        float bare = clamp(ridge * 0.75 + scr * 0.85 + smoothstep(0.58, 0.82, feat.luma) * 0.35, 0.0, 1.0);
-        rough = mix(mix(0.46, 0.62, grime), 0.28, bare) + 0.20 * groove;
-        metal = mix(0.14, 0.82, bare) * (1.0 - 0.55 * groove);
-        alb_mod = 1.0 + 0.065 * grain - 0.18 * groove + 0.11 * ridge + 0.05 * scr;
+        float bare = clamp(ridge * 0.65 + scr * 0.70, 0.0, 1.0);
+        rough = mix(mix(0.46, 0.62, grime), 0.32, bare) + 0.20 * groove;
+        metal = mix(0.18, 0.72, bare) * (1.0 - 0.55 * groove);
+        alb_mod = 1.0 + 0.035 * grain - 0.16 * groove + 0.07 * ridge + 0.04 * scr;
     }
     else if (profile == 3u)
     {
-        // panel strip / pipes: 4-band industrial metallic trim & riveted pillars
-        float bare = clamp(ridge * 0.80 + smoothstep(0.48, 0.78, feat.luma) * 0.45, 0.0, 1.0);
-        rough = mix(mix(0.38, 0.56, grime), 0.26, bare) + 0.22 * groove;
-        metal = mix(0.32, 0.86, bare) * (1.0 - 0.52 * groove);
-        alb_mod = 1.0 + 0.06 * grain - 0.18 * groove + 0.12 * ridge;
+        // panel strip / pipes: 4-band riveted column & ceiling trim sheet
+        // Keep warm painted cream bands satin-matte enamel; bare steel only at chipped ridges & bolt heads!
+        float is_painted = smoothstep(0.32, 0.56, feat.luma) * (1.0 - 0.5 * ridge);
+        float bare = clamp(ridge * 0.60 + scr * 0.50, 0.0, 1.0);
+        rough = mix(mix(0.40, 0.56, grime), mix(0.48, 0.64, grime), is_painted);
+        rough = mix(rough, 0.32, bare * 0.65) + 0.20 * groove;
+        metal = mix(mix(0.42, 0.74, bare), mix(0.08, 0.36, bare), is_painted) * (1.0 - 0.55 * groove);
+        alb_mod = 1.0 + 0.035 * grain - 0.16 * groove + 0.07 * ridge;
     }
     else if (profile == 4u)
     {

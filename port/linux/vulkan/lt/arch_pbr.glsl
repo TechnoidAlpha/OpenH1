@@ -1041,14 +1041,14 @@ void arch_hero_bsp_eval(
             vec3 grad_u = (dp2perp * dst_dx.x + dp1perp * dst_dy.x) * inv_area;
             vec3 grad_v = (dp2perp * dst_dx.y + dp1perp * dst_dy.y) * inv_area;
 
-            // Physical relief depth in Halo world units (1 wu ~= 3.048 m => 0.0085 wu ~= 2.6 cm)
-            float depth_wu = (is_alpha_tested ? 0.0025 : 0.0085) * dist_fade;
-            float inv_ndv = 1.0 / max(ndv, 0.34);
+            // Physical relief depth in Halo world units (1 wu ~= 3.048 m => 0.0055 wu ~= 1.7 cm)
+            float depth_wu = (is_alpha_tested ? 0.0020 : 0.0055) * dist_fade;
+            float inv_ndv = 1.0 / max(ndv, 0.38);
             // Stepping into the surface along I = -view_dir shifts UV by dot(grad_uv, -view_dir) * depth / ndv
             vec2 max_shift = vec2(dot(grad_u, -view_dir), dot(grad_v, -view_dir)) * (depth_wu * inv_ndv);
             float shift_len = length(max_shift);
-            if (shift_len > 0.055)
-                max_shift *= 0.055 / shift_len;
+            if (shift_len > 0.035)
+                max_shift *= 0.035 / shift_len;
 
             if (shift_len > 1.0e-5)
             {
