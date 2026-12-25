@@ -32,11 +32,14 @@ layout(local_size_x = 8, local_size_y = 8) in;
 // Specialization constant bitmask (constant_id = 0, xgpu_vulkan_lt2_volume.c "@<hex>"):
 //   bit 0 (1): PT_VOL_SPEC_PLANAR     - 3D fluid planar floor fog + ReGIR/BVH/SHaRC/equiangular
 //   bit 1 (2): PT_VOL_SPEC_SUN_SHAFTS - forward Mie shadowed atmospheric sun shafts
+//   bit 2 (4): PT_VOL_SPEC_INTEGRATED - iGPU 2x1 checkerboard (16x8 tile, 100% active lanes + 4-tap
+//              cardinal LDS bilateral fill) + 1 unbiased free-flight vertex + 12 max fluid steps
 // Dead-stripping planar fog on sun-shafts-only outdoor maps (b40, a30, b30, Blood Gulch) cuts
 // VGPR count ~3-4x for maximum Ada/RDNA occupancy.
 layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0xFFFFFFFFu;
 #define PT_VOL_SPEC_PLANAR     ((LT2_SPEC_FLAGS & 1u) != 0u)
 #define PT_VOL_SPEC_SUN_SHAFTS ((LT2_SPEC_FLAGS & 2u) != 0u)
+#define PT_VOL_SPEC_INTEGRATED ((LT2_SPEC_FLAGS & 4u) != 0u)
 
 #define VOL_LAMPS_BUF         (LT2_BUFFER_OWN_STILL + 1)
 #define VOL_LAMPS_AT          196u
@@ -70,6 +73,8 @@ shared float s_cone_min;
 shared float s_mie_g;
 shared Lt2VolumeStrat s_strat;
 shared uint s_shaft_tile_active;
+shared vec4 s_chk_vol[8][8];
+shared float s_chk_dist[8][8];
 
 float vol_luminance(vec3 c)
 {
@@ -489,7 +494,7 @@ vec3 vol_shade_vertex(vec3 p_s, vec3 v, vec3 eye, float rho_fl, vec4 rn,
         direct_sky += max(own.sky_open.rgb, vec3(0.0)) * (0.45 * sky_vis);
     }
 
-    // 4. Multi-bounce room GI via SHaRC (lt2_pt_sharc.glsl: 2 fast L2 hash probes, ZERO rays)
+    // 4. Multi-bounce room GI via SHaRC (lt2_pt_sharc.glsl: 1-2 fast L2 hash probes, ZERO rays)
     vec3 bounce_gi = vec3(0.0);
     bool sharc_hit = false;
     if ((flags & VOL_FLAG_SHARC) != 0u)
@@ -500,13 +505,16 @@ vec3 vol_shade_vertex(vec3 p_s, vec3 v, vec3 eye, float rho_fl, vec4 rn,
             bounce_gi += srad;
             sharc_hit = true;
         }
-        vec3 side_n = rn.z < 0.5 ? (rn.w < 0.5 ? vec3(1.0, 0.0, 0.0) : vec3(-1.0, 0.0, 0.0))
-                                 : (rn.w < 0.5 ? vec3(0.0, 1.0, 0.0) : vec3(0.0, -1.0, 0.0));
-        vec3 srad2;
-        if (sharc_query_lod_min(p_s, side_n, eye, 2, 2u, srad2))
+        if (!PT_VOL_SPEC_INTEGRATED)
         {
-            bounce_gi = sharc_hit ? 0.5 * (bounce_gi + srad2) : srad2;
-            sharc_hit = true;
+            vec3 side_n = rn.z < 0.5 ? (rn.w < 0.5 ? vec3(1.0, 0.0, 0.0) : vec3(-1.0, 0.0, 0.0))
+                                     : (rn.w < 0.5 ? vec3(0.0, 1.0, 0.0) : vec3(0.0, -1.0, 0.0));
+            vec3 srad2;
+            if (sharc_query_lod_min(p_s, side_n, eye, 2, 2u, srad2))
+            {
+                bounce_gi = sharc_hit ? 0.5 * (bounce_gi + srad2) : srad2;
+                sharc_hit = true;
+            }
         }
     }
 
@@ -576,7 +584,7 @@ vec3 vol_eval_dyn_equiangular(FogSimMeta fm, vec3 eye, vec3 v, float t_march0, f
 
     vec3 sum = vec3(0.0);
     uint n_dyn = min(range.y, VOL_DYN_LIGHTS_MAX);
-    const int EQ_TAPS = 2;
+    const int EQ_TAPS = PT_VOL_SPEC_INTEGRATED ? 1 : 2;
 
     for (uint i = 0u; i < n_dyn; ++i)
     {
@@ -680,13 +688,14 @@ void main()
                 if (sdir.z > 0.02)
                 {
                     float cone_min = clamp(own.atmo_col.w, 0.18, 0.65);
-                    ivec2 wg_org = ivec2(gl_WorkGroupID.xy) * 8 + pass.rectangle.xy;
+                    int tile_w = PT_VOL_SPEC_INTEGRATED ? 16 : 8;
+                    ivec2 wg_org = ivec2(int(gl_WorkGroupID.x) * tile_w, int(gl_WorkGroupID.y) * 8) + pass.rectangle.xy;
                     vec2 low = vec2(pass.corners.xy);
                     vec2 inv_sz = 2.0 / max(vec2(pass.corners.zw - pass.corners.xy), vec2(1.0));
                     vec2 sc00 = (vec2(wg_org) - low) * inv_sz - 1.0;
-                    vec2 sc10 = (vec2(wg_org + ivec2(8, 0)) - low) * inv_sz - 1.0;
+                    vec2 sc10 = (vec2(wg_org + ivec2(tile_w, 0)) - low) * inv_sz - 1.0;
                     vec2 sc01 = (vec2(wg_org + ivec2(0, 8)) - low) * inv_sz - 1.0;
-                    vec2 sc11 = (vec2(wg_org + ivec2(8, 8)) - low) * inv_sz - 1.0;
+                    vec2 sc11 = (vec2(wg_org + ivec2(tile_w, 8)) - low) * inv_sz - 1.0;
                     vec3 r00 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, sc00, 1.0));
                     vec3 r10 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, sc10, 1.0));
                     vec3 r01 = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, sc01, 1.0));
@@ -718,40 +727,61 @@ void main()
     if (do_planar || do_sun_shafts)
         barrier();
 
-    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + pass.rectangle.xy;
-    if (pixel.x >= pass.rectangle.z || pixel.y >= pass.rectangle.w)
-        return;
+    int lx = int(gl_LocalInvocationID.x);
+    int ly = int(gl_LocalInvocationID.y);
+    uint x_off = PT_VOL_SPEC_INTEGRATED ? ((uint(ly) ^ (own.seed.x & 1u)) & 1u) : 0u;
+    ivec2 pixel = PT_VOL_SPEC_INTEGRATED
+        ? (ivec2(int(gl_WorkGroupID.x) * 16 + lx * 2 + int(x_off), int(gl_WorkGroupID.y) * 8 + ly) + pass.rectangle.xy)
+        : (ivec2(gl_GlobalInvocationID.xy) + pass.rectangle.xy);
+    ivec2 partner = PT_VOL_SPEC_INTEGRATED
+        ? (ivec2(int(gl_WorkGroupID.x) * 16 + lx * 2 + int(1u - x_off), int(gl_WorkGroupID.y) * 8 + ly) + pass.rectangle.xy)
+        : pixel;
+    bool in_bounds = pixel.x < pass.rectangle.z && pixel.y < pass.rectangle.w;
 
-    // Fast tile-level exit: out-of-cone sun-shafts-only tiles skip G-buffer, ray, and blue-noise reads!
+    // Workgroup-uniform fast tile exit: out-of-cone sun-shafts-only tiles skip G-buffer, ray, and blue-noise reads!
     if (!do_planar && (!do_sun_shafts || s_shaft_tile_active == 0u))
     {
-        imageStore(lt2_float_out[LT2_IMAGE_PT_VOLUME], pixel, vec4(0.0, 0.0, 0.0, empty_alpha));
+        if (in_bounds)
+            imageStore(lt2_float_out[LT2_IMAGE_PT_VOLUME], pixel, vec4(0.0, 0.0, 0.0, empty_alpha));
+        if (PT_VOL_SPEC_INTEGRATED && partner.x < pass.rectangle.z && partner.y < pass.rectangle.w)
+            imageStore(lt2_float_out[LT2_IMAGE_PT_VOLUME], partner, vec4(0.0, 0.0, 0.0, empty_alpha));
         return;
     }
 
-    uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel);
-    if (words.z != 0u && lt2_first_person(words.w))
-    {
-        imageStore(lt2_float_out[LT2_IMAGE_PT_VOLUME], pixel, vec4(0.0, 0.0, 0.0, empty_alpha));
+    if (!PT_VOL_SPEC_INTEGRATED && !in_bounds)
         return;
-    }
 
-    vec3 eye = pass.camera[0].xyz;
-    vec3 v = lt2_pixel_ray(pixel, words.w);
     float far_clip = max(pass.camera[1].w, 64.0);
-    float dist = (words.z != 0u) ? uintBitsToFloat(words.z) : min(far_clip, 120.0);
-    if (!(dist > 1.0e-3))
+    bool active_ok = false;
+    vec3 eye = pass.camera[0].xyz;
+    vec3 v = vec3(0.0, 0.0, 1.0);
+    float dist = 0.0;
+    if (in_bounds)
     {
-        imageStore(lt2_float_out[LT2_IMAGE_PT_VOLUME], pixel, vec4(0.0, 0.0, 0.0, empty_alpha));
-        return;
+        uvec4 words = lt2_fetch_uint(LT2_IMAGE_INPUTS, pixel);
+        bool is_fp = (words.z != 0u) && lt2_first_person(words.w);
+        if (!is_fp)
+        {
+            dist = (words.z != 0u) ? uintBitsToFloat(words.z) : min(far_clip, 120.0);
+            if (dist > 1.0e-3)
+            {
+                v = lt2_pixel_ray(pixel, words.w);
+                active_ok = true;
+            }
+        }
+        if (!active_ok)
+            imageStore(lt2_float_out[LT2_IMAGE_PT_VOLUME], pixel, vec4(0.0, 0.0, 0.0, empty_alpha));
     }
+
+    if (!PT_VOL_SPEC_INTEGRATED && !active_ok)
+        return;
 
     bool have_bnA = false;
     vec4 bnA = vec4(0.5);
     vec3 S_total = vec3(0.0);
     float T_acc = 1.0;
 
-    if (do_planar)
+    if (active_ok && do_planar)
     {
         FogSimMeta fm = s_fm;
         if (fm.active_strength > 0.5)
@@ -807,10 +837,12 @@ void main()
                     bnA = vol_blue4(pixel, 0u);
                     have_bnA = true;
                     float seg_len = t_march1 - t_march0;
-                    int steps = clamp(int(ceil(seg_len * 1.5)), 8, 24);
-                    int half_steps = steps >> 1;
+                    int steps = PT_VOL_SPEC_INTEGRATED
+                        ? clamp(int(ceil(seg_len * 0.9)), 6, 12)
+                        : clamp(int(ceil(seg_len * 1.5)), 8, 24);
+                    int half_steps = PT_VOL_SPEC_INTEGRATED ? steps : (steps >> 1);
                     int q0 = max((steps >> 2) - 1, 0);
-                    int q1 = max(half_steps - 1, 0);
+                    int q1 = max((steps >> 1) - 1, 0);
                     int q2 = max(((steps * 3) >> 2) - 1, 0);
                     int q3 = steps - 1;
                     float inv_steps = 1.0 / float(steps);
@@ -835,7 +867,7 @@ void main()
                             {
                                 float step_T = exp(-sigma * dt);
                                 float w_i = T_acc * (1.0 - step_T);
-                                if (i < half_steps)
+                                if (PT_VOL_SPEC_INTEGRATED || i < half_steps)
                                 {
                                     w_sum0 += w_i;
                                     float r0 = fract(u_pick0 + float(i) * 0.75487767);
@@ -894,7 +926,7 @@ void main()
                     have_bnB = true;
                     S_total += w_sum0 * vol_shade_vertex(p_s0, v, eye, rho_s0, bnB, indoor_only, planar_albedo, pln_col, open_light);
                 }
-                if (w_sum1 > 1.0e-5)
+                if (!PT_VOL_SPEC_INTEGRATED && w_sum1 > 1.0e-5)
                 {
                     vec4 bnC = vol_blue4(pixel, 2u);
                     S_total += w_sum1 * vol_shade_vertex(p_s1, v, eye, rho_s1, bnC, indoor_only, planar_albedo, pln_col, open_light);
@@ -935,7 +967,7 @@ void main()
         }
     }
 
-    if (do_sun_shafts)
+    if (active_ok && do_sun_shafts)
     {
         vec3 S_shaft = vol_eval_sun_shafts(eye, v, dist, pixel, have_bnA, bnA);
         S_total += do_planar ? (S_shaft * clamp(T_acc, 0.0, 1.0)) : S_shaft;
@@ -947,5 +979,136 @@ void main()
         T_acc = 1.0;
 
     float out_a = do_planar ? clamp(T_acc, 0.0, 1.0) : -1.0;
-    imageStore(lt2_float_out[LT2_IMAGE_PT_VOLUME], pixel, vec4(max(S_total, vec3(0.0)), out_a));
+    vec4 res = vec4(max(S_total, vec3(0.0)), out_a);
+    if (!PT_VOL_SPEC_INTEGRATED)
+    {
+        if (active_ok)
+            imageStore(lt2_float_out[LT2_IMAGE_PT_VOLUME], pixel, res);
+    }
+    else
+    {
+        s_chk_vol[ly][lx] = res;
+        s_chk_dist[ly][lx] = active_ok ? dist : -1.0;
+        barrier();
+
+        // Symmetric depth-guided LDS filter on `pixel` matches `partner`'s 4-cardinal-neighbor
+        // variance so direct ReBLUR compositing (no DLSS-RR) shows zero checkerboard pattern.
+        if (active_ok)
+        {
+            float inv_sigma_a = 1.0 / max(0.08 * dist, 0.25);
+            vec4 acc_a = res;
+            float w_a = 1.0;
+            if (lx > 0)
+            {
+                float dn = s_chk_dist[ly][lx - 1];
+                if (dn > 0.0)
+                {
+                    float w = 0.45 * exp(-abs(dn - dist) * inv_sigma_a);
+                    acc_a += s_chk_vol[ly][lx - 1] * w;
+                    w_a += w;
+                }
+            }
+            if (lx < 7)
+            {
+                float dn = s_chk_dist[ly][lx + 1];
+                if (dn > 0.0)
+                {
+                    float w = 0.45 * exp(-abs(dn - dist) * inv_sigma_a);
+                    acc_a += s_chk_vol[ly][lx + 1] * w;
+                    w_a += w;
+                }
+            }
+            if (ly > 0)
+            {
+                float dn = s_chk_dist[ly - 1][lx];
+                if (dn > 0.0)
+                {
+                    float w = 0.65 * exp(-abs(dn - dist) * inv_sigma_a);
+                    acc_a += s_chk_vol[ly - 1][lx] * w;
+                    w_a += w;
+                }
+            }
+            if (ly < 7)
+            {
+                float dn = s_chk_dist[ly + 1][lx];
+                if (dn > 0.0)
+                {
+                    float w = 0.65 * exp(-abs(dn - dist) * inv_sigma_a);
+                    acc_a += s_chk_vol[ly + 1][lx] * w;
+                    w_a += w;
+                }
+            }
+            vec4 avg_a = acc_a / w_a;
+            imageStore(lt2_float_out[LT2_IMAGE_PT_VOLUME], pixel,
+                vec4(max(avg_a.rgb, vec3(0.0)), do_planar ? clamp(avg_a.a, 0.0, 1.0) : -1.0));
+        }
+
+        if (partner.x < pass.rectangle.z && partner.y < pass.rectangle.w)
+        {
+            uvec4 wb = lt2_fetch_uint(LT2_IMAGE_INPUTS, partner);
+            bool fp_b = (wb.z != 0u) && lt2_first_person(wb.w);
+            if (fp_b)
+            {
+                imageStore(lt2_float_out[LT2_IMAGE_PT_VOLUME], partner, vec4(0.0, 0.0, 0.0, empty_alpha));
+            }
+            else
+            {
+                float dist_b = (wb.z != 0u) ? uintBitsToFloat(wb.z) : min(far_clip, 120.0);
+                float inv_sigma_d = 1.0 / max(0.08 * dist_b, 0.25);
+                vec4 acc = vec4(0.0);
+                float w_tot = 0.0;
+
+                // All 4 exact 1-pixel cardinal neighbors of `partner` sit in s_chk_vol[0..7][0..7]:
+                // (lx, ly), (lx + (x_off==0 ? 1 : -1), ly), (lx, ly-1), (lx, ly+1).
+                float d0 = s_chk_dist[ly][lx];
+                if (d0 > 0.0)
+                {
+                    float w = exp(-abs(d0 - dist_b) * inv_sigma_d);
+                    acc += s_chk_vol[ly][lx] * w;
+                    w_tot += w;
+                }
+                int lx2 = lx + (x_off == 0u ? 1 : -1);
+                if (lx2 >= 0 && lx2 < 8)
+                {
+                    float d1 = s_chk_dist[ly][lx2];
+                    if (d1 > 0.0)
+                    {
+                        float w = exp(-abs(d1 - dist_b) * inv_sigma_d);
+                        acc += s_chk_vol[ly][lx2] * w;
+                        w_tot += w;
+                    }
+                }
+                if (ly > 0)
+                {
+                    float d2 = s_chk_dist[ly - 1][lx];
+                    if (d2 > 0.0)
+                    {
+                        float w = exp(-abs(d2 - dist_b) * inv_sigma_d);
+                        acc += s_chk_vol[ly - 1][lx] * w;
+                        w_tot += w;
+                    }
+                }
+                if (ly < 7)
+                {
+                    float d3 = s_chk_dist[ly + 1][lx];
+                    if (d3 > 0.0)
+                    {
+                        float w = exp(-abs(d3 - dist_b) * inv_sigma_d);
+                        acc += s_chk_vol[ly + 1][lx] * w;
+                        w_tot += w;
+                    }
+                }
+                if (w_tot > 1.0e-6)
+                {
+                    vec4 avg = acc / w_tot;
+                    imageStore(lt2_float_out[LT2_IMAGE_PT_VOLUME], partner,
+                        vec4(max(avg.rgb, vec3(0.0)), do_planar ? clamp(avg.a, 0.0, 1.0) : -1.0));
+                }
+                else
+                {
+                    imageStore(lt2_float_out[LT2_IMAGE_PT_VOLUME], partner, vec4(0.0, 0.0, 0.0, empty_alpha));
+                }
+            }
+        }
+    }
 }

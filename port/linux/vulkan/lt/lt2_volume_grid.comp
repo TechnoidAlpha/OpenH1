@@ -22,6 +22,15 @@
 
 layout(local_size_x = 8, local_size_y = 8) in;
 
+// Specialization constant bitmask (constant_id = 0, xgpu_vulkan_lt2_volume.c "@<hex>"):
+//   bit 0 (1): GRID_SPEC_OUTDOOR  - outdoor sky-canopy filter, sky_atmo aerial lift, sun edges
+//   bit 1 (2): GRID_SPEC_REPROJ   - async-air previous-frame trilinear reprojection (dead-strips 24-tap reproject when off)
+//   bit 2 (4): GRID_SPEC_SCREENED - screen-space fog ramp Q3 output (dead-stripped when no screen fog)
+layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0xFFFFFFFFu;
+#define GRID_SPEC_OUTDOOR  ((LT2_SPEC_FLAGS & 1u) != 0u)
+#define GRID_SPEC_REPROJ   ((LT2_SPEC_FLAGS & 2u) != 0u)
+#define GRID_SPEC_SCREENED ((LT2_SPEC_FLAGS & 4u) != 0u)
+
 // the sun edges' mask (RGBA32_UINT, W x H: x, y the slices' bits) and lane D's first sun's visibility
 // (lt/lt2_lights_air.comp's AIR_SUN_NOW: rgb, a the frame's stamp, own.sun.x)
 #define VOLUME_EDGES (LT2_IMAGE_OWN_VOLUME + 1)
@@ -176,11 +185,11 @@ uvec2 lt2_volume_edges(ivec2 column, bool active_col, vec3 eye, vec3 axis, vec3 
     // ambient_fallback in LT2_VOLUME_GRID so lt2_volume_sun.comp cancels algebraically.
     vec3 ca = vec3(0.0), cb = vec3(0.0), cc = vec3(0.0), cd = vec3(0.0);
     vec3 prev_ca = vec3(0.0);
-    bool reproj_lds = reproj && !cam_still;
+    bool reproj_lds = GRID_SPEC_REPROJ && reproj && !cam_still;
     for (int s = 0; s < LT2_VOLUME_D; s++)
     {
         int row = s * LT2_VOLUME_H;
-        if (reproj_lds)
+        if (GRID_SPEC_REPROJ && reproj_lds)
         {
             // Load 8x8 interior + 17 right/bottom/corner halo cells into 9x9 LDS tile through ONE
             // call site (collapses 4x inlined 12-tap reprojections -> 1, slashing SGPR pressure).
@@ -202,7 +211,7 @@ uvec2 lt2_volume_edges(ivec2 column, bool active_col, vec3 eye, vec3 axis, vec3 
         if (active_col)
         {
             vec4 a, b, c, d;
-            if (reproj_lds)
+            if (GRID_SPEC_REPROJ && reproj_lds)
             {
                 a = s_tile[ly][lx];
                 b = (column.x + 1 < LT2_VOLUME_W) ? s_tile[ly][lx + 1] : a;
@@ -210,7 +219,7 @@ uvec2 lt2_volume_edges(ivec2 column, bool active_col, vec3 eye, vec3 axis, vec3 
                 d = (column.x + 1 < LT2_VOLUME_W && column.y + 1 < LT2_VOLUME_H) ? s_tile[ly + 1][lx + 1]
                     : ((column.x + 1 < LT2_VOLUME_W) ? b : c);
             }
-            else if (reproj)
+            else if (GRID_SPEC_REPROJ && reproj)
             {
                 // cam_still: VOLUME_AIR_SUN_PREV is already aligned — sample directly with ZERO barriers!
                 ivec2 right = ivec2(min(column.x + 1, LT2_VOLUME_W - 1), min(column.y + 1, LT2_VOLUME_H - 1));
@@ -312,7 +321,7 @@ void lt2_volume_sample_cell(ivec2 col, int s, bool has_sun0, float stamp, bool r
     a = vec4(0.0);
     b = vec4(0.0);
     sv = vec4(0.0);
-    if (reproj && !cam_still)
+    if (GRID_SPEC_REPROJ && reproj && !cam_still)
     {
         lt2_volume_reproject_air(col, s, eye, axis, prev_axis, near, far, pnear, pfar, a, b);
         if (has_sun0 && a.a > 0.5)
@@ -326,7 +335,7 @@ void lt2_volume_sample_cell(ivec2 col, int s, bool has_sun0, float stamp, bool r
         {
             b = texelFetch(lt2_float[LT2_VOLUME_AIR], tc + ivec2(LT2_VOLUME_W, 0), 0);
             if (has_sun0)
-                sv = texelFetch(lt2_float[reproj ? VOLUME_AIR_SUN_PREV : VOLUME_AIR_SUN], tc, 0);
+                sv = texelFetch(lt2_float[(GRID_SPEC_REPROJ && reproj) ? VOLUME_AIR_SUN_PREV : VOLUME_AIR_SUN], tc, 0);
         }
     }
 }
@@ -441,27 +450,35 @@ void main()
     bool air = textureSize(lt2_float[LT2_VOLUME_AIR], 0).x == 2 * LT2_VOLUME_W;
     // (the open air's light: the suns' P / 4 and the sky tag's mean radiance, lt/lt2_volume.glsl's L_open;
     // own.sky.w > 0.5 flags sealed indoor BSPs with 0 sky-seeing clusters, e.g. Chill Out, a10, c20, b40 interior)
-    bool indoor_only = own.sky.w > 0.5;
+    bool indoor_only = !GRID_SPEC_OUTDOOR || (own.sky.w > 0.5);
     vec3 open = max(own.sky.rgb, vec3(0.0));
-    for (int i = 0; i < lt2_sun_count(); i++)
-        open += 0.25 * max(lt2_sun(i).colour.rgb, vec3(0.0));
+    if (GRID_SPEC_OUTDOOR)
+    {
+        for (int i = 0; i < lt2_sun_count(); i++)
+            open += 0.25 * max(lt2_sun(i).colour.rgb, vec3(0.0));
+    }
     // (mode.x the share of the fog lit: 0 Halo's fog, 1 the air's light, a level's own between them blends the two,
     // port/linux/game/lt_fog_levels.c)
     bool lit = own.mode.x > 0.0 && air && (indoor_only || max(open.r, max(open.g, open.b)) > 1.0e-6);
     open = max(open, vec3(1.0e-6));
     vec3 eye = pass.camera[0].xyz;
     vec3 axis = camera_axis(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz);
-    vec3 prev_axis = camera_axis(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz);
-    float pnear = max(pass.previous[0].w, 1.0e-4), pfar = max(pass.previous[1].w, 2.0 * pnear);
-    bool reproj = (own.sun.w & 1) != 0;
-    vec3 d_eye = eye - pass.previous[0].xyz;
-    vec3 d_ax = axis - prev_axis;
-    bool cam_still = dot(d_eye, d_eye) < 1.0e-6 && dot(d_ax, d_ax) < 1.0e-8 &&
-        abs(near - pnear) <= 1.0e-6 * near && abs(far - pfar) <= 1.0e-6 * far;
+    vec3 prev_axis = GRID_SPEC_REPROJ ? camera_axis(pass.previous[1].xyz, pass.previous[2].xyz, pass.previous[3].xyz) : axis;
+    float pnear = GRID_SPEC_REPROJ ? max(pass.previous[0].w, 1.0e-4) : near;
+    float pfar = GRID_SPEC_REPROJ ? max(pass.previous[1].w, 2.0 * pnear) : far;
+    bool reproj = GRID_SPEC_REPROJ && ((own.sun.w & 1) != 0);
+    bool cam_still = true;
+    if (GRID_SPEC_REPROJ)
+    {
+        vec3 d_eye = eye - pass.previous[0].xyz;
+        vec3 d_ax = axis - prev_axis;
+        cam_still = dot(d_eye, d_eye) < 1.0e-6 && dot(d_ax, d_ax) < 1.0e-8 &&
+            abs(near - pnear) <= 1.0e-6 * near && abs(far - pfar) <= 1.0e-6 * far;
+    }
     vec3 carried_sun = vec3(0.0);
     // Phase 1: Workgroup-uniform entry into lt2_volume_edges() BEFORE fog/albedo setup so fog
     // uniforms never overlap with the sun-edge reprojection loop's SGPR live range.
-    uvec2 col_edges = (lit && own.sun.x > 0)
+    uvec2 col_edges = (GRID_SPEC_OUTDOOR && lit && own.sun.x > 0)
         ? lt2_volume_edges(column, in_grid, eye, axis, prev_axis, near, far, pnear, pfar, reproj, cam_still, carried_sun)
         : uvec2(0u);
     // Unpack Wave 51C outdoor height-stratified media & biome atmosphere parameters (zero extra push bytes).
@@ -478,7 +495,8 @@ void main()
     float mie_g = clamp(tint_mie.a, 0.15, 0.88);
     float aerial_lift = indoor_only ? 0.0 : clamp(-own.sky.w, 0.0, 0.55);
     Fog fog = lt2_volume_fog();
-    bool fogged = fog_present(fog), screened = fog_screen_present(own.screen);
+    bool fogged = fog_present(fog);
+    bool screened = GRID_SPEC_SCREENED && fog_screen_present(own.screen);
     // Workgroup-uniform flag: outdoor fogged air runs the 10x10 LDS sky-canopy filter so all 64
     // threads (including metadata/padding rows in the bottom workgroup) stay converged on barrier().
     bool do_sky_filter = !indoor_only && lit && air && fogged;

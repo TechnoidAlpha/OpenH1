@@ -134,6 +134,7 @@ void xgpu_vulkan_lt2_cache_forget(void);
 void xgpu_vulkan_lt2_image_destroyed(const struct xgpu_vulkan_image *image);
 /* Path Tracing Photo Mode state from XGPU_STREAM_PHOTO_MODE */
 void xgpu_vulkan_lt2_photo_mode(uint32_t active, uint32_t sample_index, uint32_t bounces, uint32_t flags);
+int xgpu_vulkan_lt2_photo_mode_active(void);
 /* Nonzero when unbiased path tracing (HALO_PT_REFERENCE=1 or Photo Mode Unbiased) is active. */
 int xgpu_vulkan_lt2_pt_unbiased(void);
 

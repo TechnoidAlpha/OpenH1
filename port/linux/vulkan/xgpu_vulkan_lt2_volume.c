@@ -462,7 +462,8 @@ static void volume_refresh_static_spot_clusters(const struct xgpu_vulkan_lt2_vol
 
 /* Gather frustum-visible & BSP-PVS-visible volumetric spotlight cones (dynamic gel beams + static
  * emissive/fixture cones) and dynamic combat point-light air glows (plasma bolts, explosions, muzzle flashes). */
-static int volume_gather_beams(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_vulkan_lt2_volume_spot *out)
+static int volume_gather_beams(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_vulkan_lt2_volume_spot *out,
+	int max_static_total, int *out_has_dynamic)
 {
 	int count = xgpu_vulkan_lt2_lights_changing_beams(out, VOLUME_BEAMS_MOST);
 	const struct xgpu_vulkan_lt2_volume_spot *statics = NULL;
@@ -470,7 +471,11 @@ static int volume_gather_beams(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_
 	uint32_t cam_pvs[PT_PVS_MASK_WORDS];
 	int have_pvs = 0;
 	int static_count, i;
+	int cap = max_static_total > 0 && max_static_total < VOLUME_BEAMS_MOST ? max_static_total : VOLUME_BEAMS_MOST;
 	float scores[VOLUME_BEAMS_MOST];
+
+	if (out_has_dynamic)
+		*out_has_dynamic = 0;
 
 	memset(&frustum, 0, sizeof(frustum));
 	if (frame->pass)
@@ -522,7 +527,11 @@ static int volume_gather_beams(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_
 	}
 
 	if (!xgpu_vulkan_pt_on() || !volume.spots_on || !frame->pass)
+	{
+		if (out_has_dynamic)
+			*out_has_dynamic = (count > 0) ? 1 : 0;
 		return count;
+	}
 
 	const float *eye = frame->pass->camera[0];
 	const float *fwd = frame->pass->camera[1];
@@ -576,8 +585,11 @@ static int volume_gather_beams(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_
 		count += kept;
 	}
 
+	if (out_has_dynamic)
+		*out_has_dynamic = (count > 0) ? 1 : 0;
+
 	static_count = xgpu_vulkan_lt2_bake_volume_spots(&statics);
-	if (static_count <= 0 || !statics || count >= VOLUME_BEAMS_MOST)
+	if (static_count <= 0 || !statics || count >= cap)
 		return count;
 	if (have_pvs)
 		volume_refresh_static_spot_clusters(statics, static_count);
@@ -618,7 +630,7 @@ static int volume_gather_beams(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_
 				continue;
 			lum = 0.2126f * s->color[0] + 0.7152f * s->color[1] + 0.0722f * s->color[2];
 			score = lum / (d2 + 4.0f);
-			if (count < VOLUME_BEAMS_MOST)
+			if (count < cap)
 			{
 				out[count] = *s;
 				scores[count] = score;
@@ -627,7 +639,7 @@ static int volume_gather_beams(struct xgpu_vulkan_lt2_frame *frame, struct xgpu_
 			else
 			{
 				int worst = static_start, j;
-				for (j = static_start + 1; j < VOLUME_BEAMS_MOST; j++)
+				for (j = static_start + 1; j < cap; j++)
 					if (scores[j] < scores[worst])
 						worst = j;
 				if (score > scores[worst])
@@ -671,14 +683,18 @@ the grid's cells do not agree, and the unified volumetric spotlight beams
 static int volume_pixels(struct xgpu_vulkan_lt2_frame *frame, struct volume_own *own)
 {
 	struct xgpu_vulkan_lt2_volume_spot beams[VOLUME_BEAMS_MOST];
+	struct xgpu_vulkan_capabilities vcaps;
 	uint32_t groups[3], vol_w, vol_h;
 	int32_t rx0, ry0, rx1, ry1;
-	int vol_scale, beam_count;
+	int vol_scale, beam_count, has_dynamic = 0, integrated_tier;
 	int written[1] = { VOLUME_SUN };
 
 	uint32_t beam_count_u32;
 
-	beam_count = volume_gather_beams(frame, beams);
+	xgpu_vulkan_capabilities(&vcaps);
+	integrated_tier = !vcaps.pt_recommended && !xgpu_vulkan_lt2_photo_mode_active() &&
+		!xgpu_vulkan_lt2_pt_unbiased();
+	beam_count = volume_gather_beams(frame, beams, integrated_tier ? 40 : VOLUME_BEAMS_MOST, &has_dynamic);
 	beam_count_u32 = (uint32_t)beam_count;
 	/* Pass beam_count via own->mode[3] push constant (common uniforms were already uploaded earlier). */
 	memcpy(&own->mode[3], &beam_count_u32, sizeof(beam_count_u32));
@@ -714,18 +730,18 @@ static int volume_pixels(struct xgpu_vulkan_lt2_frame *frame, struct volume_own 
 	   Indoor beam-only passes (vol_spec == 2, e.g. c40_hall) keep the existing coarse vol_scale.
 	   HALO_LT2_VOLUME_SCALE=1|2|3|4 overrides for A/B comparison. */
 	{
-		struct xgpu_vulkan_capabilities vcaps;
 		const char *sun_env = getenv("HALO_LT2_VOLUME_SUN");
 		int allow_sun_refine = (sun_env && *sun_env) ? (atoi(sun_env) != 0) : 1;
 		uint32_t vol_spec = ((allow_sun_refine && own->sun[0] > 0 && frame->common->lane[LT2_LANE_LIGHTS][0] != 0 &&
 			!xgpu_vulkan_lt2_sky_pvs_culled() && !xgpu_vulkan_lt2_sun_absent() &&
 			!xgpu_vulkan_lt2_lights_sun_absent_steady()) ? 1u : 0u) |
-			(beam_count_u32 > 0u ? 2u : 0u);
+			(beam_count_u32 > 0u ? 2u : 0u) |
+			((beam_count_u32 > 0u && !has_dynamic) ? 4u : 0u) |
+			((beam_count_u32 > 0u && integrated_tier) ? 8u : 0u);
 		char key[40];
 
 		if (!vol_spec)
 			return 0;
-		xgpu_vulkan_capabilities(&vcaps);
 		if (frame->scale == 1)
 		{
 			if (volume.vol_scale >= 1 && volume.vol_scale <= 4)
@@ -1992,12 +2008,22 @@ int xgpu_vulkan_lt2_pt_volume_draw(struct xgpu_vulkan_lt2_frame *frame, int has_
 	own.seed[3] = 0u;
 
 	xgpu_vulkan_lt2_set_image(frame, LT2_IMAGE_PT_VOLUME, volume.pt_volume);
-	groups[0] = (uint32_t)(frame->rectangle[2] - frame->rectangle[0] + 7) / 8u;
-	groups[1] = (uint32_t)(frame->rectangle[3] - frame->rectangle[1] + 7) / 8u;
-	groups[2] = 1u;
 	{
-		uint32_t pt_vol_spec = (has_planar ? 1u : 0u) | (has_sun_shafts ? 2u : 0u);
+		int integrated_tier;
+		uint32_t pt_vol_spec;
+		int rect_w = frame->rectangle[2] - frame->rectangle[0];
+		int rect_h = frame->rectangle[3] - frame->rectangle[1];
 		char key[40];
+
+		xgpu_vulkan_capabilities(&vcaps);
+		integrated_tier = !vcaps.pt_recommended && !xgpu_vulkan_lt2_photo_mode_active() &&
+			!xgpu_vulkan_lt2_pt_unbiased();
+		pt_vol_spec = (has_planar ? 1u : 0u) | (has_sun_shafts ? 2u : 0u) | (integrated_tier ? 4u : 0u);
+		groups[0] = integrated_tier
+			? (uint32_t)(((rect_w + 1) / 2) + 7) / 8u
+			: (uint32_t)(rect_w + 7) / 8u;
+		groups[1] = (uint32_t)(rect_h + 7) / 8u;
+		groups[2] = 1u;
 
 		snprintf(key, sizeof(key), "lt2_pt_volume.comp@%x", pt_vol_spec);
 		if (!xgpu_vulkan_lt2_dispatch(frame, key, groups, &own, sizeof(own), written, 1))
@@ -2180,11 +2206,16 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 		}
 		else
 		{
+			uint32_t grid_spec = (!indoor_only ? 1u : 0u) | (reproj ? 2u : 0u) |
+				((own.screen[2] > 0.0f || own.screen[1] > own.screen[0]) ? 4u : 0u);
+			char grid_key[40];
+
 			own.sun[3] = (reproj ? 1 : 0) | (volume.grid_fresh ? 2 : 0);
 			groups[0] = (XGPU_LT_GRID_WIDTH + 7) / 8;
 			groups[1] = (XGPU_LT_GRID_HEIGHT + 1 + 7) / 8;
 			groups[2] = 1;
-			if (!xgpu_vulkan_lt2_dispatch(frame, "lt2_volume_grid.comp", groups, &own, sizeof(own), written,
+			snprintf(grid_key, sizeof(grid_key), "lt2_volume_grid.comp@%x", grid_spec);
+			if (!xgpu_vulkan_lt2_dispatch(frame, grid_key, groups, &own, sizeof(own), written,
 				(reproj && own.sun[0] > 0) ? 3 : 2))
 			{
 				volume.grid_fresh = 1;
@@ -2225,16 +2256,36 @@ int xgpu_vulkan_lt2_volume_draw(struct xgpu_vulkan_lt2_frame *frame)
 
 void xgpu_vulkan_lt2_volume_prepare(void)
 {
+	struct xgpu_vulkan_capabilities vcaps;
+
+	xgpu_vulkan_capabilities(&vcaps);
 	xgpu_vulkan_lt2_kernel_prepare("lt2_fog_sim.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_surface_sim.comp");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_water_sim.comp");
-	xgpu_vulkan_lt2_kernel_prepare("lt2_pt_volume.comp@1");
-	xgpu_vulkan_lt2_kernel_prepare("lt2_pt_volume.comp@2");
-	xgpu_vulkan_lt2_kernel_prepare("lt2_pt_volume.comp@3");
-	xgpu_vulkan_lt2_kernel_prepare("lt2_volume_grid.comp");
+	if (vcaps.pt_recommended)
+	{
+		xgpu_vulkan_lt2_kernel_prepare("lt2_pt_volume.comp@1");
+		xgpu_vulkan_lt2_kernel_prepare("lt2_pt_volume.comp@2");
+		xgpu_vulkan_lt2_kernel_prepare("lt2_pt_volume.comp@3");
+		xgpu_vulkan_lt2_kernel_prepare("lt2_volume_sun.comp@2");
+		xgpu_vulkan_lt2_kernel_prepare("lt2_volume_sun.comp@3");
+		xgpu_vulkan_lt2_kernel_prepare("lt2_volume_sun.comp@6");
+		xgpu_vulkan_lt2_kernel_prepare("lt2_volume_sun.comp@7");
+	}
+	else
+	{
+		xgpu_vulkan_lt2_kernel_prepare("lt2_pt_volume.comp@5");
+		xgpu_vulkan_lt2_kernel_prepare("lt2_pt_volume.comp@6");
+		xgpu_vulkan_lt2_kernel_prepare("lt2_pt_volume.comp@7");
+		xgpu_vulkan_lt2_kernel_prepare("lt2_volume_sun.comp@a");
+		xgpu_vulkan_lt2_kernel_prepare("lt2_volume_sun.comp@b");
+		xgpu_vulkan_lt2_kernel_prepare("lt2_volume_sun.comp@e");
+		xgpu_vulkan_lt2_kernel_prepare("lt2_volume_sun.comp@f");
+	}
 	xgpu_vulkan_lt2_kernel_prepare("lt2_volume_sun.comp@1");
-	xgpu_vulkan_lt2_kernel_prepare("lt2_volume_sun.comp@2");
-	xgpu_vulkan_lt2_kernel_prepare("lt2_volume_sun.comp@3");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_volume_grid.comp@0");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_volume_grid.comp@1");
+	xgpu_vulkan_lt2_kernel_prepare("lt2_volume_grid.comp@3");
 	xgpu_vulkan_lt2_kernel_prepare("lt2_weather_precip_upsample.comp");
 }
 

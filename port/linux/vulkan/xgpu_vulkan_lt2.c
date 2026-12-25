@@ -398,6 +398,11 @@ void xgpu_vulkan_lt2_photo_mode(uint32_t active, uint32_t sample_index, uint32_t
 	lt2_photo_mode.flags = flags;
 }
 
+int xgpu_vulkan_lt2_photo_mode_active(void)
+{
+	return lt2_photo_mode.active != 0u;
+}
+
 _Static_assert((int)PT_SECONDARY_OFF == (int)PT_CFG_SECONDARY_OFF &&
 	(int)PT_SECONDARY_GUIDED == (int)PT_CFG_SECONDARY_GUIDED &&
 	(int)PT_SECONDARY_CONTROL == (int)PT_CFG_SECONDARY_CONTROL &&

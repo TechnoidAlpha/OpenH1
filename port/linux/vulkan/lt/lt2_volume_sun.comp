@@ -43,11 +43,15 @@
 layout(local_size_x = 8, local_size_y = 8) in;
 
 // Specialization constant bitmask (constant_id = 0, xgpu_vulkan_lt2_volume.c "@<hex>"):
-//   bit 0 (1): VOL_SPEC_SUN   - trace sun-in-fog shadow edges (dead-stripped indoors / no sun)
-//   bit 1 (2): VOL_SPEC_BEAMS - tile-cull & march volumetric spotlight beams (dead-stripped when beam_count == 0)
+//   bit 0 (1): VOL_SPEC_SUN          - trace sun-in-fog shadow edges (dead-stripped indoors / no sun)
+//   bit 1 (2): VOL_SPEC_BEAMS        - tile-cull & march volumetric spotlight beams (dead-stripped when beam_count == 0)
+//   bit 2 (4): VOL_SPEC_BEAMS_STATIC - all gathered beams are static ceiling cones (dead-strips gel/point/candidate callbacks)
+//   bit 3 (8): VOL_SPEC_INTEGRATED   - integrated GPU tier (4 stratified static beam steps + tighter fringe cull)
 layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0xFFFFFFFFu;
-#define VOL_SPEC_SUN   ((LT2_SPEC_FLAGS & 1u) != 0u)
-#define VOL_SPEC_BEAMS ((LT2_SPEC_FLAGS & 2u) != 0u)
+#define VOL_SPEC_SUN          ((LT2_SPEC_FLAGS & 1u) != 0u)
+#define VOL_SPEC_BEAMS        ((LT2_SPEC_FLAGS & 2u) != 0u)
+#define VOL_SPEC_BEAMS_STATIC ((LT2_SPEC_FLAGS & 4u) != 0u)
+#define VOL_SPEC_INTEGRATED   ((LT2_SPEC_FLAGS & 8u) != 0u)
 
 // (lt/lt2_volume_grid.comp's)
 #define VOLUME_EDGES (LT2_IMAGE_OWN_VOLUME + 1)
@@ -127,6 +131,22 @@ vec3 volume_sun_trace(vec3 q, float z, vec3 d, float reach)
     }
     return rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT
         ? through : vec3(0.0);
+}
+
+// Pure hardware-opaque static beam shadow test: culls non-opaque grates/glass in hardware
+// (so ceiling lights behind metal grates shine cleanly into air with ZERO candidate callbacks,
+// ZERO hit_textures fetches, and ZERO SGPR spills on RDNA/Ada).
+float volume_beam_through_opaque(vec3 origin, vec3 d, float t_max)
+{
+    if (!(t_max > 0.0))
+        return 1.0;
+    rayQueryEXT q;
+    LT2_RAY_WALK(q, rayQueryInitializeEXT(q, scene,
+        gl_RayFlagsCullNoOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
+        LT2_MASK_SHADOW, origin, 0.0, d, t_max))
+    {
+    }
+    return rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;
 }
 
 // Lean beam visibility query (zero vertex positions, mat4x3, lt2_cone_footprint, or textureGrad):
@@ -688,28 +708,27 @@ bool beam_ray_cone_intersect(vec3 eye, vec3 unit, vec3 apex, vec3 axis, float ou
 }
 
 // the fog's transmittance from the eye to its ray's point at t (full: atmospheric + planar)
-float beam_fog_transmittance(Fog fog, vec3 eye, vec3 unit, float t)
+// Uses precomputed z_per_t (view-depth per unit ray length) to avoid 3x camera_screen() per beam step.
+float beam_fog_transmittance(Fog fog, vec3 eye, vec3 unit, float t, float z_per_t)
 {
-    vec3 x = eye + unit * max(t, 0.0);
-    float z;
-    camera_screen(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, x - eye, 1.0, z);
-    return fog_transmittance(fog, eye, x, max(z, 0.0));
+    float tt = max(t, 0.0);
+    vec3 x = eye + unit * tt;
+    return fog_transmittance(fog, eye, x, max(tt * z_per_t, 0.0));
 }
 
 // atmospheric-only transmittance (excludes underwater/pit planar fog sheets when both eye & lamp are in open air)
-float beam_atm_transmittance(Fog fog, vec3 eye, vec3 unit, float t)
+float beam_atm_transmittance(Fog fog, vec3 eye, vec3 unit, float t, float z_per_t)
 {
-    vec3 x = eye + unit * max(t, 0.0);
-    float z;
-    camera_screen(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, x - eye, 1.0, z);
-    return 1.0 - fog_coverage(fog, eye, x, max(z, 0.0)).x;
+    float tt = max(t, 0.0);
+    vec3 x = eye + unit * tt;
+    return 1.0 - fog_coverage(fog, eye, x, max(tt * z_per_t, 0.0)).x;
 }
 
 // Local fog scattering density sigma_fog along unit at t, capped to avoid IGN aliasing across sharp planar sheets.
 // Planar fog only contributes scattering when the eye or lamp is inside the planar fog medium (e.g. c10 swamp mist);
 // when both are in open air above a water/chasm fog plane (e.g. b30 beach headlights over ocean), planar fog is
 // underwater murk, not air aerosol, and must not explode dry-air headlight beams into bright dotted sheets.
-float beam_fog_sigma(Fog fog, vec3 eye, vec3 unit, float t, float t_lo, float t_hi, bool use_planar)
+float beam_fog_sigma(Fog fog, vec3 eye, vec3 unit, float t, float t_lo, float t_hi, bool use_planar, float z_per_t)
 {
     float dt = min(BEAM_FOG_STEP, 0.5 * max(t_hi - t_lo, 0.02));
     float a = max(t - dt, t_lo);
@@ -719,8 +738,10 @@ float beam_fog_sigma(Fog fog, vec3 eye, vec3 unit, float t, float t_lo, float t_
         a = t_lo;
         b = max(t_hi, t_lo + 1.0e-3);
     }
-    float t_before = use_planar ? beam_fog_transmittance(fog, eye, unit, a) : beam_atm_transmittance(fog, eye, unit, a);
-    float t_after = use_planar ? beam_fog_transmittance(fog, eye, unit, b) : beam_atm_transmittance(fog, eye, unit, b);
+    float t_before = use_planar ? beam_fog_transmittance(fog, eye, unit, a, z_per_t) :
+        beam_atm_transmittance(fog, eye, unit, a, z_per_t);
+    float t_after = use_planar ? beam_fog_transmittance(fog, eye, unit, b, z_per_t) :
+        beam_atm_transmittance(fog, eye, unit, b, z_per_t);
     float sigma_fog = max(log(max(t_before, 1.0e-6)) - log(max(t_after, 1.0e-6)), 0.0) / max(b - a, 1.0e-3);
     return min(sigma_fog, 0.08);
 }
@@ -806,9 +827,12 @@ vec3 volume_beams(ivec2 pixel, ivec2 texel, float seen)
     vec2 screen = (vec2(pixel) + 0.5 - low) * 2.0 / size - 1.0;
     vec3 eye = pass.camera[0].xyz;
     vec3 unit = normalize(camera_ray(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, screen, 1.0));
+    float z_per_t = 1.0;
     float offset = volume_hash(texel);
     Fog fog = lt2_volume_fog();
     bool fogged = fog_present(fog);
+    if (fogged)
+        camera_screen(pass.camera[1].xyz, pass.camera[2].xyz, pass.camera[3].xyz, unit, 1.0, z_per_t);
     vec3 sum = vec3(0.0);
 
     for (uint w = 0u; w < 2u; ++w)
@@ -826,10 +850,10 @@ vec3 volume_beams(ivec2 pixel, ivec2 texel, float seen)
         float outer_cos = c_outer.w, inner_cos = a_inner.w;
         float radius = r_meta.x, dens_scale = r_meta.y, t_near = r_meta.z;
         uint meta = floatBitsToUint(r_meta.w);
-        bool has_gel = (meta & 0x10000u) != 0u;
-        bool is_flashlight = (meta & 0x20000u) != 0u;
-        bool is_point = (meta & 0x40000u) != 0u;
-        bool is_proj = (meta & 0x80000u) != 0u;
+        bool has_gel = !VOL_SPEC_BEAMS_STATIC && ((meta & 0x10000u) != 0u);
+        bool is_flashlight = !VOL_SPEC_BEAMS_STATIC && ((meta & 0x20000u) != 0u);
+        bool is_point = !VOL_SPEC_BEAMS_STATIC && ((meta & 0x40000u) != 0u);
+        bool is_proj = !VOL_SPEC_BEAMS_STATIC && ((meta & 0x80000u) != 0u);
         uint row = meta & 0xFFFFu;
 
         // Analytical closed-form Kulla & Fajardo equi-angular point-light air glow (plasma bolts,
@@ -873,9 +897,9 @@ vec3 volume_beams(ivec2 pixel, ivec2 texel, float seen)
             {
                 bool use_planar = (fog.planar.y > 0.0) &&
                     ((fog.plane.w - dot(fog.plane.xyz, eye)) > 0.0 || (fog.plane.w - dot(fog.plane.xyz, lamp)) > 0.0);
-                transmittance = use_planar ? beam_fog_transmittance(fog, eye, unit, t_mid) :
-                    beam_atm_transmittance(fog, eye, unit, t_mid);
-                sigma += beam_fog_sigma(fog, eye, unit, t_mid, pt0, pt1, use_planar) * (0.55 * dens_scale);
+                transmittance = use_planar ? beam_fog_transmittance(fog, eye, unit, t_mid, z_per_t) :
+                    beam_atm_transmittance(fog, eye, unit, t_mid, z_per_t);
+                sigma += beam_fog_sigma(fog, eye, unit, t_mid, pt0, pt1, use_planar, z_per_t) * (0.55 * dens_scale);
             }
             // Soft highlight knee keeps huge explosions colorful without clipping to flat white.
             vec3 glow_col = c_outer.rgb / (1.0 + 0.04 * lt2_luminance(c_outer.rgb));
@@ -940,15 +964,20 @@ vec3 volume_beams(ivec2 pixel, ivec2 texel, float seen)
         }
 
         vec3 light_sum = vec3(0.0);
-        int steps = is_flashlight ? BEAM_FLASHLIGHT_STEPS : (has_gel ? 8 : BEAM_STEPS);
+        int static_steps = VOL_SPEC_INTEGRATED ? BEAM_FLASHLIGHT_STEPS : BEAM_STEPS;
+        int steps = is_flashlight ? BEAM_FLASHLIGHT_STEPS : (has_gel ? 8 : static_steps);
+        float inv_steps = 1.0 / float(steps);
+        float da = (a1 - a0) * inv_steps;
+        float min_step_lum = VOL_SPEC_INTEGRATED ? 2.0e-5 : 1.0e-5;
         bool use_planar = fogged && (fog.planar.y > 0.0) &&
             ((fog.plane.w - dot(fog.plane.xyz, eye)) > 0.0 || (fog.plane.w - dot(fog.plane.xyz, lamp)) > 0.0);
+        float t_lo_carry = t0;
         for (int k = 0; k < steps; k++)
         {
             // Uniformly shifted stratified quadrature: integrates smooth cone bell curves
             // with near-zero texel-to-texel variance (periodic trapezoid) while keeping
             // full IGN dithering across shadow discontinuities (zero marching bands).
-            float angle = mix(a0, a1, (float(k) + offset) / float(steps));
+            float angle = a0 + (float(k) + offset) * da;
             float along = tan(angle), t = tc + h * along;
             vec3 x = eye + unit * t, to = lamp - x;
             float d2 = dot(to, to);
@@ -993,13 +1022,12 @@ vec3 volume_beams(ivec2 pixel, ivec2 texel, float seen)
             }
             if (fogged)
             {
-                float ang_lo = mix(a0, a1, float(k) / float(steps));
-                float ang_hi = mix(a0, a1, float(k + 1) / float(steps));
-                float t_lo = clamp(tc + h * tan(ang_lo), t0, t1);
-                float t_hi = clamp(tc + h * tan(ang_hi), t0, t1);
-                transmittance = use_planar ? beam_fog_transmittance(fog, eye, unit, t) :
-                    beam_atm_transmittance(fog, eye, unit, t);
-                float sigma_fog = beam_fog_sigma(fog, eye, unit, t, t_lo, t_hi, use_planar);
+                float t_hi = (k + 1 == steps) ? t1 : clamp(tc + h * tan(a0 + float(k + 1) * da), t0, t1);
+                float t_lo = t_lo_carry;
+                t_lo_carry = t_hi;
+                transmittance = use_planar ? beam_fog_transmittance(fog, eye, unit, t, z_per_t) :
+                    beam_atm_transmittance(fog, eye, unit, t, z_per_t);
+                float sigma_fog = beam_fog_sigma(fog, eye, unit, t, t_lo, t_hi, use_planar, z_per_t);
                 sigma += sigma_fog * (is_flashlight ? 0.65 : (has_gel ? 1.0 : min(0.45 * dens_scale, 1.25)));
             }
             // Forward-biased aerosol scattering with gentle isotropic floor so side-viewed beams read cleanly.
@@ -1009,17 +1037,23 @@ vec3 volume_beams(ivec2 pixel, ivec2 texel, float seen)
                 has_gel ? max(1.0 + 3.0 * g * cos_v, 0.0) :
                 (0.65 + 0.55 * min(pt_media_hg_phase(cos_v, g), 3.0));
             float step_weight = sigma * transmittance * phase * h * (1.0 + along * along);
-            if (!(lt2_luminance(e) * step_weight * ((a1 - a0) / float(steps)) > 1.0e-5))
+            if (!(lt2_luminance(e) * step_weight * da > min_step_lum))
                 continue;
             float shadow_d = max(d - max(radius, 0.08), 0.0);
             // A first-person flashlight sits beside the camera eye; when the shadow ray back
             // to the lamp is collinear with the already-unoccluded primary ray, visibility is 1.
             bool skip_collinear = is_flashlight && (-cos_v > 0.9985);
-            vec3 through = (!skip_collinear && shadow_d > 0.02) ?
-                volume_beam_through(x, dir, shadow_d, skip, emitter) : vec3(1.0);
+            vec3 through = vec3(1.0);
+            if (!skip_collinear && shadow_d > 0.02)
+            {
+                if (VOL_SPEC_BEAMS_STATIC || (!has_gel && !is_flashlight))
+                    through = vec3(volume_beam_through_opaque(x, dir, shadow_d));
+                else
+                    through = volume_beam_through(x, dir, shadow_d, skip, emitter);
+            }
             light_sum += e * through * step_weight;
         }
-            sum += 0.25 * light_sum * ((a1 - a0) / float(steps));
+            sum += 0.25 * light_sum * da;
         }
     }
     return sum;
