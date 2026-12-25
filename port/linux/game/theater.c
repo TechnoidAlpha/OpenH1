@@ -348,6 +348,10 @@ static boolean theater_following_local_player(void)
 	return (player && player->local_player_index == 0) ? TRUE : FALSE;
 }
 
+/* Interpolated object & unit poses (render_interpolation.c) for silky 120+ FPS 3rd-person follow */
+void render_interpolation_object_origin(long object_index, real_point3d *origin);
+void render_interpolation_unit_camera_position(long unit_index, real_point3d *position);
+
 static boolean theater_followed_unit_pose(real_point3d *eye, real_vector3d *look)
 {
 	struct player_datum *player;
@@ -365,10 +369,10 @@ static boolean theater_followed_unit_pose(real_point3d *eye, real_vector3d *look
 		return FALSE;
 	unit = unit_get(unit_index);
 	if (player->unit_index != NONE)
-		unit_get_camera_position(unit_index, eye);
+		render_interpolation_unit_camera_position(unit_index, eye);
 	else
 	{
-		object_get_origin(unit_index, eye);
+		render_interpolation_object_origin(unit_index, eye);
 		eye->z += 0.35f;
 	}
 	*look = unit->unit.looking_vector;
@@ -624,15 +628,27 @@ static void theater_do_play_pause(struct demo_playback_status const *st)
 
 static void theater_do_cycle_camera(void)
 {
-	static char const *const mode_names[] = { "CAMERA: 1ST PERSON", "CAMERA: 3RD PERSON ORBIT", "CAMERA: FREE CAM" };
+	static char const *const mode_names[] = {
+		"CAMERA: 1ST PERSON",
+		"3RD PERSON — MOVE MOUSE TO ORBIT, SCROLL TO ZOOM, [M] FOR BAR",
+		"FREE CAM — WASD + MOUSE TO FLY, [M] FOR BAR"
+	};
 
 	if (theater_spline_enabled())
 		theater_spline_set_enabled(FALSE);
 	theater.camera_mode = (theater.camera_mode + 1) % NUMBER_OF_THEATER_CAMERA_MODES;
 	if (theater.camera_mode == _theater_camera_free)
+	{
 		theater_seed_free_cam();
+		theater.cursor_mode = FALSE;
+		theater.dragging_bar = FALSE;
+	}
 	else if (theater.camera_mode == _theater_camera_third_person)
+	{
 		theater.orbit_seeded = FALSE;
+		theater.cursor_mode = FALSE;
+		theater.dragging_bar = FALSE;
+	}
 	theater_toast(mode_names[theater.camera_mode]);
 }
 
@@ -743,6 +759,19 @@ static void theater_handle_cursor_input(struct halo_theater_input const *in, str
 			demo_playback_seek_exact(target_tick);
 		}
 		return;
+	}
+
+	/* Allow dragging in the viewport above the HUD bar to orbit 3rd-person cam even while cursor is on. */
+	if (theater.camera_mode == _theater_camera_third_person && !theater_spline_enabled())
+	{
+		if (in->wheel != 0.0f)
+			theater.orbit_dist = theater_clamp(theater.orbit_dist - in->wheel * 0.22f, THEATER_ORBIT_MIN, THEATER_ORBIT_MAX);
+		if (in->mouse_left && !theater.dragging_bar && my < theater.vp_y0 + theater.vp_h - 130)
+		{
+			theater.orbit_yaw -= in->mouse_dx * THEATER_MOUSE_SENS;
+			theater.orbit_pitch = theater_clamp(theater.orbit_pitch - in->mouse_dy * THEATER_MOUSE_SENS, -1.35f, 1.35f);
+			return;
+		}
 	}
 
 	if (!clicked)

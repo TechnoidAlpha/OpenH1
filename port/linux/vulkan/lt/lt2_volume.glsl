@@ -123,7 +123,10 @@ vec3 lt2_volume_step_open(vec3 atm_raw, vec3 planar, Lt2VolumeStep w)
 // shared verbatim between lt2_volume_grid.comp and lt2_volume_sun.comp for exact cancellation.
 vec3 lt2_volume_sun_relative(vec3 sun_power, vec3 sun_dir, vec3 view_unit, vec3 open, float lit_share, float phase_g)
 {
-    return clamp(lit_share, 0.0, 1.0) * 0.25 * max(sun_power, vec3(0.0)) *
+    /* Physical horizon extinction: smoothly damp volumetric sun-shaft contrast below ~8 deg
+       elevation so grazing canyon-rim froxel aliasing never strobes white across distant cliffs. */
+    float horizon_fade = smoothstep(0.015, 0.14, sun_dir.z);
+    return clamp(lit_share, 0.0, 1.0) * horizon_fade * 0.25 * max(sun_power, vec3(0.0)) *
         max(1.0 + 3.0 * phase_g * dot(sun_dir, view_unit), 0.0) / max(open, vec3(1.0e-6));
 }
 

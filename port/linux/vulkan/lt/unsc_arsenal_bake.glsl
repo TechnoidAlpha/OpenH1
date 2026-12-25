@@ -186,6 +186,27 @@ void ua7_bake(uint p,vec2 uv,vec4 b,vec3 m,vec4 l,vec4 r,vec4 u,vec4 d,out vec4 
         id=ua7_chart(p,q,st);
         if(p==14u){
             z=(id==6 || id==7)?3u:(id==8 || id==19 || id==21 || id==33)?7u:0u;
+            /* Rear scope faceplate (zone 33): restore arched ruby IR collector lens & "IR" stencil. */
+            if(id==33){
+                vec2 ip=st-vec2(420.45,483.1);
+                float ir_r=ip.y<0.?7.70:.52;
+                vec2 ir_q=abs(ip)-vec2(7.85,7.72)+vec2(ir_r);
+                float d_ir=length(max(ir_q,0.))+min(max(ir_q.x,ir_q.y),0.)-ir_r;
+                if(d_ir<-.25){
+                    z=5u;
+                }else{
+                    vec2 lbl=st-vec2(420.45,496.2);
+                    vec2 qi=abs(lbl-vec2(-2.45,0.))-vec2(.36,1.94);
+                    float I_ch=length(max(qi,0.))+min(max(qi.x,qi.y),0.)-.08;
+                    vec2 qr1=abs(lbl-vec2(-.54,0.))-vec2(.34,1.94);
+                    float R1=length(max(qr1,0.))+min(max(qr1.x,qr1.y),0.)-.08;
+                    vec2 qr2=abs(lbl-vec2(.72,-.87))-vec2(1.29,.89)+vec2(.58);
+                    float R2=abs(length(max(qr2,0.))+min(max(qr2.x,qr2.y),0.)-.58)-.29;
+                    vec2 pa=lbl-vec2(.74,.04),ba=vec2(1.59,1.64);
+                    float R3=length(pa-ba*clamp(dot(pa,ba)/dot(ba,ba),0.,1.))-.35;
+                    if(min(I_ch,min(R1,min(R2,R3)))<0.) z=4u;
+                }
+            }
         }else{
             z=(id==30 || id==31 || id==23 || id==24)?2u:(id==3 || id==35)?7u:1u;
         }
@@ -270,7 +291,19 @@ void ua7_bake(uint p,vec2 uv,vec4 b,vec3 m,vec4 l,vec4 r,vec4 u,vec4 d,out vec4 
         slope=vec2(0.);ao=1.;rough=p==0u?.719:.613;
         if(p==5u || p==8u || p==9u)mask=m.g;
     }else if(z==5u){
-        slope=vec2(0.);rough=.208;ao=1.;mask=m.g;
+        if(p==14u && id==33){
+            /* Arched crimson-ruby IR collector optics: concentric iris rings & shallow dome normal. */
+            vec2 ip=st-vec2(420.45,483.1);
+            float iris=length(ip-vec2(0.,-.05));
+            float ring=smoothstep(.45,0.,abs(iris-4.32))+.55*smoothstep(.35,0.,abs(iris-5.17));
+            float core=1.-smoothstep(2.4,4.4,iris);
+            slope=clamp(ip*.014,vec2(-.12),vec2(.12));
+            rough=.095+.03*ring;
+            ao=1.;
+            mask=clamp(.28+.48*core+.32*ring,0.,1.);
+        }else{
+            slope=vec2(0.);rough=.208;ao=1.;mask=m.g;
+        }
     }else if(z==6u){
         float fins=float(st.x>117. && st.x<381. && st.y>418. && st.y<461.);
         slope=.084*grad+.024*vec2(grain,ua7_noise(q+23.));

@@ -424,7 +424,11 @@ void mg7_bake(uint p,vec2 uv,vec4 b,vec3 m,vec4 l,vec4 r,vec4 u,vec4 d,out vec4 
     if(packedUV){
         id=mg7_chart(p,q,st);
         if(p==4u){
-            bool slide=id==0 || id==6 || id==7 || id==14 || (id>=18 && id<=24) || id==38 || id==54 || id==59;
+            /* Every frame-slide (0x04) chart on part 0 stays brushed silver steel (z=0u),
+               matching k_pistol_r42_atlas_part0 so top-of-slide ribs never drop to dark polymer. */
+            bool slide=(id>=0 && id<=7) || id==13 || id==14 || (id>=18 && id<=24) ||
+                id==30 || id==31 || id==33 || id==35 || id==36 || id==38 ||
+                (id>=40 && id<=43) || id==48 || id==54 || id==59 || id==60;
             bool contact=id==27 || id==37 || id==50 || id==51 || id==53;
             z=slide?0u:contact?7u:1u;
             if(id==8 && all(lessThan(abs(st-vec2(54.7,347.5)),vec2(4.5,10.7))))z=4u;

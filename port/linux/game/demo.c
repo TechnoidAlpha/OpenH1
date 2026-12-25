@@ -2936,7 +2936,9 @@ static void demo_playback_stop(
 		game_time_set_paused(FALSE);
 	}
 	sound_pause(FALSE);
-	demo_playback_end(demo_player.quit_at_end || failed);
+	/* Never hard-exit interactive Theater playback on end/record-mismatch unless
+	debug.demo_quit was explicitly requested; return cleanly to the main menu. */
+	demo_playback_end(demo_player.quit_at_end);
 }
 
 /* the next block the playback takes (a seek's snapshot skipped) read and

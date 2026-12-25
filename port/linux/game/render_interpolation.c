@@ -3854,8 +3854,9 @@ static short render_interpolation_direct(
 	}
 	perspective = director_get_perspective(local_player_index);
 	/* (off in a game whose host says so, a 2V2 Classic game's, whatever the
-	setting: network_standard_direct_camera_allowed) */
-	if (!enabled || !network_standard_direct_camera_allowed() ||
+	setting: network_standard_direct_camera_allowed; also off during Theater
+	demo playback so recorded 30 Hz facing blends smoothly between ticks) */
+	if (!enabled || demo_playing() || !network_standard_direct_camera_allowed() ||
 		(perspective != _director_perspective_first_person && perspective != _director_perspective_third_person) ||
 		director_inhibited_facing(local_player_index) ||
 		cinematic_in_progress())

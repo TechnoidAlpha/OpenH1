@@ -40,11 +40,23 @@ void ua7_finish(uint p,vec3 base,vec4 orm,uint code,vec3 cc,vec3 si,float gain,
         f0=vec3(.566,.356,.132)*value;
         f90=vec3(.99,.94,.78);
     }else if(z==4u){
-        diffuse=.006+.63*c;f0=vec3(.023,.024,.026);
-        if(p==0u){f90=vec3(.23);f0=vec3(.013+.009*y);}
-        if(p==8u || p==9u || p==5u) emission=power*c*mask;
+        if(p==14u){
+            diffuse=vec3(.29,.31,.28);f0=vec3(.032);
+        }else{
+            diffuse=.006+.63*c;f0=vec3(.023,.024,.026);
+            if(p==0u){f90=vec3(.23);f0=vec3(.013+.009*y);}
+            if(p==8u || p==9u || p==5u) emission=power*c*mask;
+        }
     }else if(z==5u){
-        diffuse=.57*c;f0=vec3(.042);emission=power*mask*c;
+        if(p==14u){
+            /* SRS99C rear scope ruby IR optical collector (zone 33). */
+            diffuse=vec3(.34,.024,.026)*(.40+.60*mask);
+            f0=vec3(.072,.038,.040);
+            f90=vec3(.98,.82,.82);
+            emission=vec3(.42,.028,.020)*(.35+.65*mask);
+        }else{
+            diffuse=.57*c;f0=vec3(.042);emission=power*mask*c;
+        }
     }else if(z==6u){
         diffuse=mix(vec3(.043,.057,.021),vec3(.123,.134,.071),mask)*orm.r;
         f0=mix(vec3(.047,.049,.043),vec3(.143,.138,.122),smoothstep(.49,.87,mask));
