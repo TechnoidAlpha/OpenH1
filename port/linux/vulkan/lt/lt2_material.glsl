@@ -87,6 +87,8 @@
 #define PT_MAT_SCENERY_FAMILY_HUNTER      30u
 #define PT_MAT_SCENERY_FAMILY_COV_WEAPONS 31u
 #define PT_MAT_SCENERY_FAMILY_FP_AR       32u
+#define PT_MAT_SCENERY_FAMILY_FORERUNNER  33u
+#define PT_MAT_SCENERY_FAMILY_FLOOD_FORMS 34u
 
 bool lt2_material_specular_tint(uint material, out vec3 tint)
 {

@@ -81,7 +81,8 @@ _Static_assert(
 		XGPU_ASSET_CHIEF_BAKE_COUNT + XGPU_ASSET_ELITE_BAKE_COUNT +
 		XGPU_ASSET_GRUNT_BAKE_COUNT + XGPU_ASSET_SPIRIT_BAKE_COUNT +
 		XGPU_ASSET_FLOOD_BAKE_COUNT + XGPU_ASSET_HUNTER_BAKE_COUNT +
-		XGPU_ASSET_COV_WEAPONS_BAKE_COUNT + XGPU_ASSET_FP_AR_BAKE_COUNT) *
+		XGPU_ASSET_COV_WEAPONS_BAKE_COUNT + XGPU_ASSET_FP_AR_BAKE_COUNT +
+		XGPU_ASSET_FORERUNNER_BAKE_COUNT + XGPU_ASSET_FLOOD_FORMS_BAKE_COUNT) *
 		XGPU_ASSET_TRACK4_SLOTS_PER_BAKE + SURFACE_TERRAIN_LUT_COUNT + SURFACE_ARCH_LUT_COUNT <=
 		XGPU_ASSET_TRACK4_BINDLESS_BUDGET,
 	"Track 4 + terrain/rock + arch LUT bindless slots must fit within the 384-slot host bindless budget");
@@ -144,6 +145,10 @@ static struct
 	int cov_weapons_enabled;
 	int fp_ar_checked;
 	int fp_ar_enabled;
+	int forerunner_checked;
+	int forerunner_enabled;
+	int flood_forms_checked;
+	int flood_forms_enabled;
 	int weapons_checked;
 	int weapons_enabled;
 	int weapons_eager_checked;
@@ -184,6 +189,8 @@ static struct
 	VkPipeline hunter_pipeline;
 	VkPipeline cov_weapons_pipeline;
 	VkPipeline fp_ar_pipeline;
+	VkPipeline forerunner_pipeline;
+	VkPipeline flood_forms_pipeline;
 	VkDescriptorSetLayout terrain_set_layout;
 	VkPipelineLayout terrain_pipe_layout;
 	VkPipeline terrain_pipeline;
@@ -276,6 +283,25 @@ static struct
 	uint8_t fp_ar_cell_valid[XGPU_ASSET_FP_AR_BAKE_COUNT][2];
 	uint8_t fp_ar_attached[PBR_MATERIALS_MAX];
 	uint8_t fp_ar_claimed[PBR_MATERIALS_MAX];
+
+	/* Load-time Forerunner Constructs R1 Track 4 paired baker cache (1 pair = 2 slots) */
+	uint32_t forerunner_scenery_gen;
+	uint32_t forerunner_retry_frames;
+	int forerunner_scan_done;
+	int forerunner_logged;
+	struct surface_human_entry forerunner_cache;
+	uint8_t forerunner_cell_valid[2];
+	uint8_t forerunner_attached[PBR_MATERIALS_MAX];
+
+	/* Load-time Remaining Flood Forms R1 Track 4 paired baker cache (2 pairs = 4 slots) */
+	uint32_t flood_forms_scenery_gen;
+	uint32_t flood_forms_baked_count;
+	uint32_t flood_forms_retry_frames;
+	int flood_forms_scan_done;
+	int flood_forms_logged;
+	struct surface_human_entry flood_forms_cache[XGPU_ASSET_FLOOD_FORMS_BAKE_COUNT];
+	uint8_t flood_forms_cell_valid[XGPU_ASSET_FLOOD_FORMS_BAKE_COUNT][2];
+	uint8_t flood_forms_attached[PBR_MATERIALS_MAX];
 
 	/* Load-time FP weapon & Cyborg hands pre-baker state (shares synth.cache[]) */
 	uint32_t weapon_scenery_gen;
@@ -471,6 +497,30 @@ static int surface_synth_fp_ar_enabled(void)
 	return synth.fp_ar_enabled;
 }
 
+static int surface_synth_forerunner_enabled(void)
+{
+	if (!synth.forerunner_checked)
+	{
+		const char *env = getenv("HALO_SURFACE_BAKE_FORERUNNER");
+
+		synth.forerunner_checked = 1;
+		synth.forerunner_enabled = (!env || env[0] == '\0' || strcmp(env, "0") != 0) ? 1 : 0;
+	}
+	return synth.forerunner_enabled;
+}
+
+static int surface_synth_flood_forms_enabled(void)
+{
+	if (!synth.flood_forms_checked)
+	{
+		const char *env = getenv("HALO_SURFACE_BAKE_FLOOD_FORMS");
+
+		synth.flood_forms_checked = 1;
+		synth.flood_forms_enabled = (!env || env[0] == '\0' || strcmp(env, "0") != 0) ? 1 : 0;
+	}
+	return synth.flood_forms_enabled;
+}
+
 static int surface_synth_weapons_enabled(void)
 {
 	if (!synth.weapons_checked)
@@ -656,6 +706,8 @@ static int surface_synth_compute_ready(void)
 		synth.hunter_pipeline = VK_NULL_HANDLE;
 		synth.cov_weapons_pipeline = VK_NULL_HANDLE;
 		synth.fp_ar_pipeline = VK_NULL_HANDLE;
+		synth.forerunner_pipeline = VK_NULL_HANDLE;
+		synth.flood_forms_pipeline = VK_NULL_HANDLE;
 		synth.terrain_set_layout = VK_NULL_HANDLE;
 		synth.terrain_pipe_layout = VK_NULL_HANDLE;
 		synth.terrain_pipeline = VK_NULL_HANDLE;
@@ -725,6 +777,16 @@ static int surface_synth_compute_ready(void)
 		{
 			synth_retire_push(VK_NULL_HANDLE, synth.fp_ar_pipeline, NULL, 0u, serial);
 			synth.fp_ar_pipeline = VK_NULL_HANDLE;
+		}
+		if (synth.forerunner_pipeline != VK_NULL_HANDLE)
+		{
+			synth_retire_push(VK_NULL_HANDLE, synth.forerunner_pipeline, NULL, 0u, serial);
+			synth.forerunner_pipeline = VK_NULL_HANDLE;
+		}
+		if (synth.flood_forms_pipeline != VK_NULL_HANDLE)
+		{
+			synth_retire_push(VK_NULL_HANDLE, synth.flood_forms_pipeline, NULL, 0u, serial);
+			synth.flood_forms_pipeline = VK_NULL_HANDLE;
 		}
 		if (synth.terrain_pipeline != VK_NULL_HANDLE)
 		{
@@ -896,6 +958,10 @@ static int surface_synth_compute_ready(void)
 		synth.cov_weapons_pipeline = synth_make_compute_pipeline("lt2_surface_bake_cov_weapons.comp", synth.human_pipe_layout);
 	if (synth.fp_ar_pipeline == VK_NULL_HANDLE)
 		synth.fp_ar_pipeline = synth_make_compute_pipeline("lt2_surface_bake_fp_ar.comp", synth.human_pipe_layout);
+	if (synth.forerunner_pipeline == VK_NULL_HANDLE)
+		synth.forerunner_pipeline = synth_make_compute_pipeline("lt2_surface_bake_forerunner.comp", synth.human_pipe_layout);
+	if (synth.flood_forms_pipeline == VK_NULL_HANDLE)
+		synth.flood_forms_pipeline = synth_make_compute_pipeline("lt2_surface_bake_flood_forms.comp", synth.human_pipe_layout);
 	if (synth.terrain_pipeline == VK_NULL_HANDLE)
 		synth.terrain_pipeline = synth_make_compute_pipeline("lt2_surface_bake_terrain.comp", synth.terrain_pipe_layout);
 	if (synth.arch_pipeline == VK_NULL_HANDLE)
@@ -913,6 +979,8 @@ static int surface_synth_compute_ready(void)
 		synth.hunter_pipeline != VK_NULL_HANDLE ||
 		synth.cov_weapons_pipeline != VK_NULL_HANDLE ||
 		synth.fp_ar_pipeline != VK_NULL_HANDLE ||
+		synth.forerunner_pipeline != VK_NULL_HANDLE ||
+		synth.flood_forms_pipeline != VK_NULL_HANDLE ||
 		synth.terrain_pipeline != VK_NULL_HANDLE ||
 		synth.arch_pipeline != VK_NULL_HANDLE);
 	if (!synth.compute_ready)
@@ -3368,6 +3436,316 @@ static void surface_synth_bake_fp_ar_frame(void)
 	}
 }
 
+/* Forerunner Constructs R1 (FAST family 33) Track 4 paired atlas (1 pair = 2 bindless slots):
+ *   1024x512, 10 mips (stops at 2x1), left = Monitor (512^2 base, 256^2 multi), right = Sentinel (512^2 base, 256^2 multi). */
+static const struct surface_elite_pair_desc surface_forerunner_pair = {
+	1024u, 512u, 10u, 512u, 512u, XGPU_SCENERY_FORERUNNER_MONITOR, XGPU_SCENERY_FORERUNNER_SENTINEL
+};
+
+static void surface_synth_bake_forerunner_frame(void)
+{
+	uint32_t gen, mat_id;
+	int pending = 0;
+	int side_present[2] = { 0, 0 };
+	uint32_t side_mat[2] = { 0u, 0u };
+	struct surface_human_entry *fe = &synth.forerunner_cache;
+
+	if (!surface_synth_enabled() || !surface_synth_forerunner_enabled())
+		return;
+	if (!xgpu_vulkan_rt_ready() || xgpu_vulkan_lt_mode() == XGPU_VULKAN_LT_OFF)
+		return;
+	gen = xgpu_vulkan_lt2_materials_scenery_gen();
+	if (gen == 0u)
+		return;
+	if (gen != synth.forerunner_scenery_gen)
+	{
+		synth.forerunner_scenery_gen = gen;
+		synth.forerunner_scan_done = 0;
+		synth.forerunner_retry_frames = 0u;
+		memset(synth.forerunner_attached, 0, sizeof(synth.forerunner_attached));
+	}
+	if (synth.forerunner_scan_done)
+		return;
+	if (!surface_synth_ready() || !surface_synth_compute_ready() || synth.forerunner_pipeline == VK_NULL_HANDLE)
+		return;
+
+	for (mat_id = 0u; mat_id < PBR_MATERIALS_MAX; mat_id++)
+	{
+		uint32_t prof = 0u;
+
+		if (xgpu_vulkan_lt2_material_scenery(mat_id, &prof) != XGPU_SCENERY_FAMILY_FORERUNNER)
+			continue;
+		if (prof > XGPU_SCENERY_FORERUNNER_SENTINEL)
+			continue;
+		if (!side_present[prof])
+		{
+			side_present[prof] = 1;
+			side_mat[prof] = mat_id;
+		}
+	}
+
+	if ((side_present[0] || side_present[1]) &&
+		!(fe->normal_map && fe->orm_map && fe->norm_slot && fe->orm_slot))
+	{
+		struct xgpu_vulkan_image *base[2] = { NULL, NULL };
+		struct xgpu_vulkan_image *multi[2] = { NULL, NULL };
+		uint8_t valid[2] = { 0u, 0u };
+		int side, waiting = 0, any_ready = 0;
+
+		for (side = 0; side < 2; side++)
+		{
+			const struct xgpu_vulkan_image_description *bdesc, *mdesc;
+			struct xgpu_vulkan_image *src_b, *src_m;
+
+			if (!side_present[side])
+				continue;
+			xgpu_vulkan_rt_textures_find_material(side_mat[side]);
+			src_b = xgpu_vulkan_rt_material_map(side_mat[side], 0u);
+			src_m = xgpu_vulkan_rt_material_map(side_mat[side], 2u);
+			if (!src_b || !src_m)
+			{
+				waiting = 1;
+				continue;
+			}
+			bdesc = xgpu_vulkan_image_description(src_b);
+			mdesc = xgpu_vulkan_image_description(src_m);
+			if (!bdesc || !mdesc || bdesc->type != XGPU_VULKAN_IMAGE_2D || mdesc->type != XGPU_VULKAN_IMAGE_2D ||
+				bdesc->width != 512u || bdesc->height != 512u ||
+				mdesc->width != 256u || mdesc->height != 256u)
+				continue;
+			base[side] = src_b;
+			multi[side] = src_m;
+			valid[side] = 1u;
+			any_ready = 1;
+		}
+		if (waiting && synth.forerunner_retry_frames + 1u < SURFACE_HUMAN_RETRY_LIMIT)
+			pending = 1;
+		else if (any_ready && surface_synth_bake_paired_compute(synth.forerunner_pipeline,
+			"lt2_surface_bake_forerunner.comp", "forerunner_pbr_pack_rgba8",
+			&surface_forerunner_pair, base[0], multi[0], base[1], multi[1], fe))
+		{
+			synth.forerunner_cell_valid[0] = valid[0];
+			synth.forerunner_cell_valid[1] = valid[1];
+		}
+	}
+
+	for (mat_id = 0u; mat_id < PBR_MATERIALS_MAX; mat_id++)
+	{
+		uint32_t prof = 0u;
+
+		if (synth.forerunner_attached[mat_id])
+			continue;
+		if (xgpu_vulkan_lt2_material_scenery(mat_id, &prof) != XGPU_SCENERY_FAMILY_FORERUNNER)
+			continue;
+		if (prof > XGPU_SCENERY_FORERUNNER_SENTINEL)
+		{
+			synth.forerunner_attached[mat_id] = 1u;
+			continue;
+		}
+		if (fe->normal_map && fe->orm_map && fe->norm_slot && fe->orm_slot &&
+			synth.forerunner_cell_valid[prof])
+		{
+			xgpu_vulkan_lt2_materials_attach_synth_family(mat_id, fe->norm_slot, fe->orm_slot,
+				(uint8_t)XGPU_SCENERY_FAMILY_FORERUNNER);
+			synth.forerunner_attached[mat_id] = 1u;
+		}
+	}
+
+	if (!pending || ++synth.forerunner_retry_frames >= SURFACE_HUMAN_RETRY_LIMIT)
+	{
+		synth.forerunner_scan_done = 1;
+		if (fe->normal_map && !synth.forerunner_logged)
+		{
+			host_logf(HOST_LOG_INFO,
+				"surface_synth: baked Forerunner Constructs R1 1024x512 paired PBR atlas with 10 Toksvig mips");
+			synth.forerunner_logged = 1;
+		}
+	}
+}
+
+/* Remaining Flood Forms R1 (FAST family 34) Track 4 paired atlas plan (2 pairs = 4 bindless slots):
+ *   pair 0 "large" : 1024x512, 10 mips (2x1), left = Carrier (512/256), right = Keyes (512/512, D20 only)
+ *   pair 1 "small" :  512x256,  9 mips (2x1), left = Infection (256/128), right = Tentacles (128/no-multi) */
+static const struct surface_elite_pair_desc surface_flood_forms_pairs[XGPU_ASSET_FLOOD_FORMS_BAKE_COUNT] = {
+	{ 1024u, 512u, 10u, 512u, 512u, XGPU_SCENERY_FLOOD_FORMS_CARRIER,   XGPU_SCENERY_FLOOD_FORMS_CAPTAIN   },
+	{  512u, 256u,  9u, 256u, 256u, XGPU_SCENERY_FLOOD_FORMS_INFECTION, XGPU_SCENERY_FLOOD_FORMS_TENTACLES },
+};
+
+static int surface_flood_forms_profile_info(uint32_t prof, int *out_side, uint32_t *out_base, uint32_t *out_multi)
+{
+	switch (prof)
+	{
+	case XGPU_SCENERY_FLOOD_FORMS_CARRIER:
+		if (out_side) *out_side = 0;
+		if (out_base) *out_base = 512u;
+		if (out_multi) *out_multi = 256u;
+		return 0;
+	case XGPU_SCENERY_FLOOD_FORMS_CAPTAIN:
+		if (out_side) *out_side = 1;
+		if (out_base) *out_base = 512u;
+		if (out_multi) *out_multi = 512u;
+		return 0;
+	case XGPU_SCENERY_FLOOD_FORMS_INFECTION:
+		if (out_side) *out_side = 0;
+		if (out_base) *out_base = 256u;
+		if (out_multi) *out_multi = 128u;
+		return 1;
+	case XGPU_SCENERY_FLOOD_FORMS_TENTACLES:
+		if (out_side) *out_side = 1;
+		if (out_base) *out_base = 128u;
+		if (out_multi) *out_multi = 0u;
+		return 1;
+	default:
+		return -1;
+	}
+}
+
+static void surface_synth_bake_flood_forms_frame(void)
+{
+	uint32_t gen, mat_id, pair_idx;
+	int pending = 0;
+	int pair_present[XGPU_ASSET_FLOOD_FORMS_BAKE_COUNT][2];
+	uint32_t pair_mat[XGPU_ASSET_FLOOD_FORMS_BAKE_COUNT][2];
+
+	if (!surface_synth_enabled() || !surface_synth_flood_forms_enabled())
+		return;
+	if (!xgpu_vulkan_rt_ready() || xgpu_vulkan_lt_mode() == XGPU_VULKAN_LT_OFF)
+		return;
+	gen = xgpu_vulkan_lt2_materials_scenery_gen();
+	if (gen == 0u)
+		return;
+	if (gen != synth.flood_forms_scenery_gen)
+	{
+		synth.flood_forms_scenery_gen = gen;
+		synth.flood_forms_scan_done = 0;
+		synth.flood_forms_retry_frames = 0u;
+		memset(synth.flood_forms_attached, 0, sizeof(synth.flood_forms_attached));
+	}
+	if (synth.flood_forms_scan_done)
+		return;
+	if (!surface_synth_ready() || !surface_synth_compute_ready() || synth.flood_forms_pipeline == VK_NULL_HANDLE)
+		return;
+
+	memset(pair_present, 0, sizeof(pair_present));
+	memset(pair_mat, 0, sizeof(pair_mat));
+	for (mat_id = 0u; mat_id < PBR_MATERIALS_MAX; mat_id++)
+	{
+		uint32_t prof = 0u;
+		int side = 0, p;
+
+		if (xgpu_vulkan_lt2_material_scenery(mat_id, &prof) != XGPU_SCENERY_FAMILY_FLOOD_FORMS)
+			continue;
+		p = surface_flood_forms_profile_info(prof, &side, NULL, NULL);
+		if (p < 0 || p >= (int)XGPU_ASSET_FLOOD_FORMS_BAKE_COUNT)
+			continue;
+		if (!pair_present[p][side])
+		{
+			pair_present[p][side] = 1;
+			pair_mat[p][side] = mat_id;
+		}
+	}
+
+	for (pair_idx = 0u; pair_idx < XGPU_ASSET_FLOOD_FORMS_BAKE_COUNT; pair_idx++)
+	{
+		const struct surface_elite_pair_desc *pd = &surface_flood_forms_pairs[pair_idx];
+		struct surface_human_entry *ffe = &synth.flood_forms_cache[pair_idx];
+		struct xgpu_vulkan_image *base[2] = { NULL, NULL };
+		struct xgpu_vulkan_image *multi[2] = { NULL, NULL };
+		uint8_t valid[2] = { 0u, 0u };
+		int side, waiting = 0, any_ready = 0;
+
+		if (!pair_present[pair_idx][0] && !pair_present[pair_idx][1])
+			continue;
+		if (ffe->normal_map && ffe->orm_map && ffe->norm_slot && ffe->orm_slot)
+			continue;
+
+		for (side = 0; side < 2; side++)
+		{
+			uint32_t prof = (side == 0) ? pd->prof_left : pd->prof_right;
+			uint32_t req_b = 0u, req_m = 0u;
+			const struct xgpu_vulkan_image_description *bdesc, *mdesc;
+			struct xgpu_vulkan_image *src_b, *src_m;
+
+			if (!pair_present[pair_idx][side])
+				continue;
+			(void)surface_flood_forms_profile_info(prof, NULL, &req_b, &req_m);
+			xgpu_vulkan_rt_textures_find_material(pair_mat[pair_idx][side]);
+			src_b = xgpu_vulkan_rt_material_map(pair_mat[pair_idx][side], 0u);
+			src_m = (req_m > 0u) ? xgpu_vulkan_rt_material_map(pair_mat[pair_idx][side], 2u) : NULL;
+			if (!src_b || (req_m > 0u && !src_m))
+			{
+				waiting = 1;
+				continue;
+			}
+			bdesc = xgpu_vulkan_image_description(src_b);
+			if (!bdesc || bdesc->type != XGPU_VULKAN_IMAGE_2D ||
+				bdesc->width != req_b || bdesc->height != req_b)
+				continue;
+			if (req_m > 0u)
+			{
+				mdesc = xgpu_vulkan_image_description(src_m);
+				if (!mdesc || mdesc->type != XGPU_VULKAN_IMAGE_2D ||
+					mdesc->width != req_m || mdesc->height != req_m)
+					continue;
+			}
+			base[side] = src_b;
+			multi[side] = src_m;
+			valid[side] = 1u;
+			any_ready = 1;
+		}
+		if (waiting && synth.flood_forms_retry_frames + 1u < SURFACE_HUMAN_RETRY_LIMIT)
+		{
+			pending = 1;
+			continue;
+		}
+		if (any_ready && surface_synth_bake_paired_compute_ex(synth.flood_forms_pipeline,
+			"lt2_surface_bake_flood_forms.comp", "flood_forms_pbr_pack_rgba8",
+			pd, base[0], multi[0], base[1], multi[1], 0, ffe))
+		{
+			synth.flood_forms_cell_valid[pair_idx][0] = valid[0];
+			synth.flood_forms_cell_valid[pair_idx][1] = valid[1];
+			synth.flood_forms_baked_count++;
+		}
+	}
+
+	for (mat_id = 0u; mat_id < PBR_MATERIALS_MAX; mat_id++)
+	{
+		uint32_t prof = 0u;
+		int side = 0, p;
+		struct surface_human_entry *ffe;
+
+		if (synth.flood_forms_attached[mat_id])
+			continue;
+		if (xgpu_vulkan_lt2_material_scenery(mat_id, &prof) != XGPU_SCENERY_FAMILY_FLOOD_FORMS)
+			continue;
+		p = surface_flood_forms_profile_info(prof, &side, NULL, NULL);
+		if (p < 0 || p >= (int)XGPU_ASSET_FLOOD_FORMS_BAKE_COUNT)
+		{
+			synth.flood_forms_attached[mat_id] = 1u;
+			continue;
+		}
+		ffe = &synth.flood_forms_cache[p];
+		if (ffe->normal_map && ffe->orm_map && ffe->norm_slot && ffe->orm_slot &&
+			synth.flood_forms_cell_valid[p][side])
+		{
+			xgpu_vulkan_lt2_materials_attach_synth_family(mat_id, ffe->norm_slot, ffe->orm_slot,
+				(uint8_t)XGPU_SCENERY_FAMILY_FLOOD_FORMS);
+			synth.flood_forms_attached[mat_id] = 1u;
+		}
+	}
+
+	if (!pending || ++synth.flood_forms_retry_frames >= SURFACE_HUMAN_RETRY_LIMIT)
+	{
+		synth.flood_forms_scan_done = 1;
+		if (synth.flood_forms_baked_count > 0u && !synth.flood_forms_logged)
+		{
+			host_logf(HOST_LOG_INFO, "surface_synth: baked %u Flood Remaining Forms R1 paired PBR atlases with Toksvig mips",
+				synth.flood_forms_baked_count);
+			synth.flood_forms_logged = 1;
+		}
+	}
+}
+
 int xgpu_vulkan_surface_synth_resolve_wave4_weapon(uint32_t mat_id,
 	struct xgpu_surface_synth_result *out,
 	uint32_t *out_draw_code)
@@ -5058,6 +5436,52 @@ void xgpu_vulkan_surface_synth_reset(void)
 	synth.fp_ar_scan_done = 0;
 	synth.fp_ar_logged = 0;
 	xgpu_vulkan_lt2_materials_clear_synth_family((uint8_t)XGPU_SCENERY_FAMILY_FP_AR);
+	if (synth.forerunner_cache.normal_map)
+	{
+		xgpu_vulkan_rt_unregister_host_image(synth.forerunner_cache.normal_map);
+		xgpu_vulkan_image_destroy(synth.forerunner_cache.normal_map);
+		synth.forerunner_cache.normal_map = NULL;
+	}
+	if (synth.forerunner_cache.orm_map)
+	{
+		xgpu_vulkan_rt_unregister_host_image(synth.forerunner_cache.orm_map);
+		xgpu_vulkan_image_destroy(synth.forerunner_cache.orm_map);
+		synth.forerunner_cache.orm_map = NULL;
+	}
+	synth.forerunner_cache.norm_slot = 0u;
+	synth.forerunner_cache.orm_slot = 0u;
+	memset(synth.forerunner_cell_valid, 0, sizeof(synth.forerunner_cell_valid));
+	memset(synth.forerunner_attached, 0, sizeof(synth.forerunner_attached));
+	synth.forerunner_scenery_gen = 0u;
+	synth.forerunner_retry_frames = 0u;
+	synth.forerunner_scan_done = 0;
+	synth.forerunner_logged = 0;
+	xgpu_vulkan_lt2_materials_clear_synth_family((uint8_t)XGPU_SCENERY_FAMILY_FORERUNNER);
+	for (p = 0u; p < XGPU_ASSET_FLOOD_FORMS_BAKE_COUNT; p++)
+	{
+		if (synth.flood_forms_cache[p].normal_map)
+		{
+			xgpu_vulkan_rt_unregister_host_image(synth.flood_forms_cache[p].normal_map);
+			xgpu_vulkan_image_destroy(synth.flood_forms_cache[p].normal_map);
+			synth.flood_forms_cache[p].normal_map = NULL;
+		}
+		if (synth.flood_forms_cache[p].orm_map)
+		{
+			xgpu_vulkan_rt_unregister_host_image(synth.flood_forms_cache[p].orm_map);
+			xgpu_vulkan_image_destroy(synth.flood_forms_cache[p].orm_map);
+			synth.flood_forms_cache[p].orm_map = NULL;
+		}
+		synth.flood_forms_cache[p].norm_slot = 0u;
+		synth.flood_forms_cache[p].orm_slot = 0u;
+	}
+	memset(synth.flood_forms_cell_valid, 0, sizeof(synth.flood_forms_cell_valid));
+	memset(synth.flood_forms_attached, 0, sizeof(synth.flood_forms_attached));
+	synth.flood_forms_scenery_gen = 0u;
+	synth.flood_forms_baked_count = 0u;
+	synth.flood_forms_retry_frames = 0u;
+	synth.flood_forms_scan_done = 0;
+	synth.flood_forms_logged = 0;
+	xgpu_vulkan_lt2_materials_clear_synth_family((uint8_t)XGPU_SCENERY_FAMILY_FLOOD_FORMS);
 	memset(synth.weapon_attached, 0, sizeof(synth.weapon_attached));
 	synth.weapon_scenery_gen = 0u;
 	synth.weapon_baked_count = 0u;
@@ -5224,6 +5648,8 @@ void xgpu_vulkan_surface_synth_frame(uint64_t frame)
 	surface_synth_bake_hunters_frame();
 	surface_synth_bake_cov_weapons_frame();
 	surface_synth_bake_fp_ar_frame();
+	surface_synth_bake_forerunner_frame();
+	surface_synth_bake_flood_forms_frame();
 	surface_synth_bake_weapons_frame();
 	surface_synth_bake_terrain_frame();
 	surface_synth_bake_arch_frame();

@@ -1177,6 +1177,35 @@ uint32_t xgpu_vulkan_scenery_classify_shader_ex(const char *name, uint32_t map_b
 			*out_profile = prof;
 		return XGPU_SCENERY_FAMILY_FP_AR;
 	}
+	if (strcmp(folded, "characters/monitor/shaders/monitor") == 0 ||
+		strcmp(folded, "characters/sentinel/shaders/sentinel_metal") == 0)
+	{
+		if (!scenery_env_enabled("HALO_ACTOR_FORERUNNER_R1"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (out_profile)
+			*out_profile = (folded[11] == 'm') ? XGPU_SCENERY_FORERUNNER_MONITOR : XGPU_SCENERY_FORERUNNER_SENTINEL;
+		return XGPU_SCENERY_FAMILY_FORERUNNER;
+	}
+	if (strncmp(folded, "characters/flood", 16) == 0)
+	{
+		uint32_t prof;
+
+		if (!scenery_env_enabled("HALO_ACTOR_FLOOD_FORMS_R1"))
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (strcmp(folded, "characters/floodcarrier/shaders/floodcarrier skin") == 0)
+			prof = XGPU_SCENERY_FLOOD_FORMS_CARRIER;
+		else if (strcmp(folded, "characters/flood_captain/shaders/flood_captain") == 0)
+			prof = XGPU_SCENERY_FLOOD_FORMS_CAPTAIN;
+		else if (strcmp(folded, "characters/flood_infection/shaders/flood_infection") == 0)
+			prof = XGPU_SCENERY_FLOOD_FORMS_INFECTION;
+		else if (strcmp(folded, "characters/flood_infection/shaders/infection_tentacles") == 0)
+			prof = XGPU_SCENERY_FLOOD_FORMS_TENTACLES;
+		else
+			return XGPU_SCENERY_FAMILY_NONE;
+		if (out_profile)
+			*out_profile = prof;
+		return XGPU_SCENERY_FAMILY_FLOOD_FORMS;
+	}
 	if (strcmp(folded, "scenery/c_storage/shaders/c_storage") == 0)
 	{
 		if (!scenery_env_enabled("HALO_SCENERY_COVENANT"))

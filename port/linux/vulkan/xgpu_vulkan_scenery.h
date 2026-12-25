@@ -56,6 +56,8 @@ finishes (lt/fp_weapon_finish.glsl).
 #define XGPU_SCENERY_FAMILY_HUNTER       30u
 #define XGPU_SCENERY_FAMILY_COV_WEAPONS  31u
 #define XGPU_SCENERY_FAMILY_FP_AR        32u
+#define XGPU_SCENERY_FAMILY_FORERUNNER   33u
+#define XGPU_SCENERY_FAMILY_FLOOD_FORMS  34u
 
 /* Covenant Elite R1 Track 4 UV-zone profiles (family XGPU_SCENERY_FAMILY_ELITE = 27u;
  * profile 6 is reserved and never assigned). */
@@ -112,6 +114,16 @@ finishes (lt/fp_weapon_finish.glsl).
 #define XGPU_SCENERY_FP_AR_GRIP          1u
 #define XGPU_SCENERY_FP_AR_DISPLAY       2u
 #define XGPU_SCENERY_FP_AR_LOD           3u
+
+/* Forerunner Constructs R1 Track 4 paired profiles (family XGPU_SCENERY_FAMILY_FORERUNNER = 33u). */
+#define XGPU_SCENERY_FORERUNNER_MONITOR  0u
+#define XGPU_SCENERY_FORERUNNER_SENTINEL 1u
+
+/* Remaining Flood Forms R1 Track 4 paired profiles (family XGPU_SCENERY_FAMILY_FLOOD_FORMS = 34u). */
+#define XGPU_SCENERY_FLOOD_FORMS_CARRIER   0u
+#define XGPU_SCENERY_FLOOD_FORMS_CAPTAIN   1u
+#define XGPU_SCENERY_FLOOD_FORMS_INFECTION 2u
+#define XGPU_SCENERY_FLOOD_FORMS_TENTACLES 3u
 
 /* Halo Architecture (PBR_DOMAIN_SENV) 8-bit astra_prof encoding:
  *   bits 5..7: faction   (0..3 = XGPU_ARCH_FACTION_*)

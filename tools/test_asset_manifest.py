@@ -42,6 +42,8 @@ EXPECTED_STUDIES = {
     "Covenant Hunter R1",
     "Covenant Weapons R1",
     "MA5B Assault Rifle R1",
+    "Forerunner Constructs R1",
+    "Flood Remaining Forms R1",
 }
 
 EXPECTED_HUMAN_PROFILE_IDS = {0, 2, 3, 4, 5, 6, 7, 8}
@@ -143,6 +145,8 @@ int main(void)
     printf("    \\"family_hunter\\": %u,\\n", XGPU_SCENERY_FAMILY_HUNTER);
     printf("    \\"family_cov_weapons\\": %u,\\n", XGPU_SCENERY_FAMILY_COV_WEAPONS);
     printf("    \\"family_fp_ar\\": %u,\\n", XGPU_SCENERY_FAMILY_FP_AR);
+    printf("    \\"family_forerunner\\": %u,\\n", XGPU_SCENERY_FAMILY_FORERUNNER);
+    printf("    \\"family_flood_forms\\": %u,\\n", XGPU_SCENERY_FAMILY_FLOOD_FORMS);
     printf("    \\"chief_bake_count\\": %u,\\n", XGPU_ASSET_CHIEF_BAKE_COUNT);
     printf("    \\"elite_bake_count\\": %u,\\n", XGPU_ASSET_ELITE_BAKE_COUNT);
     printf("    \\"grunt_bake_count\\": %u,\\n", XGPU_ASSET_GRUNT_BAKE_COUNT);
@@ -151,6 +155,8 @@ int main(void)
     printf("    \\"hunter_bake_count\\": %u,\\n", XGPU_ASSET_HUNTER_BAKE_COUNT);
     printf("    \\"cov_weapons_bake_count\\": %u,\\n", XGPU_ASSET_COV_WEAPONS_BAKE_COUNT);
     printf("    \\"fp_ar_bake_count\\": %u,\\n", XGPU_ASSET_FP_AR_BAKE_COUNT);
+    printf("    \\"forerunner_bake_count\\": %u,\\n", XGPU_ASSET_FORERUNNER_BAKE_COUNT);
+    printf("    \\"flood_forms_bake_count\\": %u,\\n", XGPU_ASSET_FLOOD_FORMS_BAKE_COUNT);
     printf("    \\"chief_bake_size\\": %u,\\n", XGPU_SURFACE_SYNTH_CHIEF_BAKE_SIZE);
     printf("    \\"human_profile_max_id\\": %u,\\n", XGPU_ASSET_HUMAN_PROFILE_MAX_ID);
     printf("    \\"human_bake_size\\": %u,\\n", XGPU_SURFACE_SYNTH_HUMAN_BAKE_SIZE);
@@ -316,7 +322,7 @@ def test_study_manifest_invariants(manifest_data):
     c = manifest_data["constants"]
     studies = manifest_data["studies"]
 
-    assert len(studies) == 23
+    assert len(studies) == 25
     assert {s["study_name"] for s in studies} == EXPECTED_STUDIES
 
     seen_slugs = set()
@@ -436,6 +442,20 @@ def test_study_manifest_invariants(manifest_data):
         FLAG_GEOMETRY_REFINED | FLAG_BAKED_TOKSVIG
     )
 
+    forerunner = by_name["Forerunner Constructs R1"]
+    assert forerunner["asset_slug"] == "forerunner-r1"
+    assert forerunner["scenery_family"] == c["family_forerunner"] == 33
+    assert forerunner["shade_bucket"] == 5
+    assert forerunner["bake_mode"] == 1
+    assert forerunner["bake_slots_reserved"] == c["forerunner_bake_count"] * c["slots_per_bake"] == 2
+
+    flood_forms = by_name["Flood Remaining Forms R1"]
+    assert flood_forms["asset_slug"] == "flood-forms-r1"
+    assert flood_forms["scenery_family"] == c["family_flood_forms"] == 34
+    assert flood_forms["shade_bucket"] == 5
+    assert flood_forms["bake_mode"] == 1
+    assert flood_forms["bake_slots_reserved"] == c["flood_forms_bake_count"] * c["slots_per_bake"] == 4
+
 
 def test_track4_bindless_slot_budget(manifest_data):
     c = manifest_data["constants"]
@@ -460,6 +480,8 @@ def test_track4_bindless_slot_budget(manifest_data):
     hunter_slots = c["hunter_bake_count"] * c["slots_per_bake"]
     cov_weapons_slots = c["cov_weapons_bake_count"] * c["slots_per_bake"]
     fp_ar_slots = c["fp_ar_bake_count"] * c["slots_per_bake"]
+    forerunner_slots = c["forerunner_bake_count"] * c["slots_per_bake"]
+    flood_forms_slots = c["flood_forms_bake_count"] * c["slots_per_bake"]
     total_slots = (
         fp_slots
         + human_slots
@@ -471,8 +493,10 @@ def test_track4_bindless_slot_budget(manifest_data):
         + hunter_slots
         + cov_weapons_slots
         + fp_ar_slots
+        + forerunner_slots
+        + flood_forms_slots
     )
-    assert total_slots == 110
+    assert total_slots == 116
     assert total_slots <= c["bindless_budget"], (
         f"Track 4 bindless slot overflow: {total_slots} > {c['bindless_budget']}"
     )
