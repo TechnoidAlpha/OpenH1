@@ -231,6 +231,8 @@ static struct
 	uint16_t pbr_synth_norm[PBR_MATERIALS_MAX];
 	uint16_t pbr_synth_orm[PBR_MATERIALS_MAX];
 	uint8_t pbr_synth_family[PBR_MATERIALS_MAX];
+	uint16_t pbr_reconstruct_albedo[PBR_MATERIALS_MAX];
+	uint16_t pbr_reconstruct_norm[PBR_MATERIALS_MAX];
 	struct xgpu_pbr_eval_input pbr_eval[PBR_MATERIALS_MAX];
 	uint8_t pbr_eval_mask[PBR_MATERIALS_MAX];
 	uint32_t default_slots[4]; /* 0:2d, 1:add, 2:detail, 3:bump */
@@ -1807,11 +1809,24 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 		}
 	}
 
-	/* Normal map routing: Track 4 synth > MCC/mod normal_map > senv bump_map (unless BUMP_IS_SPEC_MASK) */
+	/* Save original albedo slot so alpha-tested cutouts always retain exact retail
+	 * hardware OMM/anyhit coverage even when shaded albedo is reconstructed. */
+	uint32_t orig_albedo_slot = albedo_slot;
+	int has_track4_synth = (materials.pbr_synth_norm[mid] != 0u ||
+		materials.pbr_synth_orm[mid] != 0u ||
+		materials.pbr_synth_albedo[mid] != 0u);
+
+	/* Normal map routing: Track 4 synth > Strike 1 reconstructed > MCC/mod normal_map > senv bump_map */
 	if (materials.pbr_synth_norm[mid] != 0u)
 	{
 		normal_slot = materials.pbr_synth_norm[mid];
 		flags |= PBR_MAT_HAS_NORMAL_MAP | PBR_MAT_NORMAL_IS_DX_TANGENT;
+	}
+	else if (!has_track4_synth && materials.pbr_reconstruct_norm[mid] != 0u)
+	{
+		normal_slot = materials.pbr_reconstruct_norm[mid];
+		flags |= PBR_MAT_HAS_NORMAL_MAP | PBR_MAT_NORMAL_IS_DX_TANGENT;
+		channel_flags |= PBR_CHAN_RECONSTRUCT_SPEC;
 	}
 	else if (has_mat && ev->normal_map != 0u && ev->normal_map < XGPU_WORLD_RT_TEXTURES)
 	{
@@ -1842,20 +1857,24 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 		flags |= PBR_MAT_HAS_ORM_MAP;
 	}
 
-	/* 2K CAD synthesized albedo override (clean opaque hero BSP tiles; alpha-tested & burn variants keep retail) */
+	/* 2K CAD synthesized albedo override (clean opaque hero BSP tiles) > Strike 1 reconstructed albedo */
 	if (materials.pbr_synth_albedo[mid] != 0u && (flags & PBR_MAT_ALPHA_TESTED) == 0u)
 	{
 		albedo_slot = materials.pbr_synth_albedo[mid];
 		channel_flags |= PBR_CHAN_SYNTH_ALBEDO;
 	}
+	else if (!has_track4_synth && materials.pbr_reconstruct_albedo[mid] != 0u)
+	{
+		albedo_slot = materials.pbr_reconstruct_albedo[mid];
+	}
 
-	/* Alpha-test cutout map slot */
+	/* Alpha-test cutout map slot (always keeps original retail texture for exact coverage) */
 	if (has_mat && ev->alpha_map != 0u && ev->alpha_map < XGPU_WORLD_RT_TEXTURES)
 		alpha_slot = pbr_strip_default(ev->alpha_map, def_2d, 0u);
 	else if (domain == PBR_DOMAIN_SENV_ON_MODEL && (flags & PBR_MAT_ALPHA_TESTED) != 0u && has_eval)
 		alpha_slot = pbr_strip_default(ev->eval_slots[2], def_2d, 0u);
 	else if ((flags & PBR_MAT_ALPHA_TESTED) != 0u)
-		alpha_slot = albedo_slot;
+		alpha_slot = orig_albedo_slot;
 
 	/* Presence flags */
 	if (albedo_slot != 0u)
@@ -2719,6 +2738,93 @@ void xgpu_vulkan_lt2_materials_clear_synth_family(uint8_t synth_family)
 		materials.pbr_buffer_dirty = 1;
 }
 
+int xgpu_vulkan_lt2_material_reconstruct_info(uint32_t mat_id, struct xgpu_pbr_reconstruct_info *out)
+{
+	const struct xgpu_pbr_material *pm;
+	uint32_t hdr, flags, domain, fam;
+	uint32_t norm_slot, albedo_slot;
+
+	if (mat_id >= PBR_MATERIALS_MAX || !out)
+		return 0;
+	if (materials.pbr_dirty)
+		materials_sync_pbr();
+	memset(out, 0, sizeof(*out));
+	if (materials.pbr_synthetic[mat_id])
+		return 0;
+	if (materials.pbr_synth_norm[mat_id] != 0u ||
+		materials.pbr_synth_orm[mat_id] != 0u ||
+		materials.pbr_synth_albedo[mat_id] != 0u)
+		return 0;
+	pm = &materials.pbr[mat_id];
+	flags = pm->flags;
+	if ((flags & PBR_MAT_VALID) == 0u)
+		return 0;
+	/* Never override dynamic mirrors, pre-authored ORM maps, or bump-as-spec-mask.
+	 * Note: PBR_MAT_HAS_TEX_ANIM is UV-scroll / plasma animation on static bitmaps,
+	 * which stays 100% periodic and valid on reconstructed textures. */
+	if ((flags & (PBR_MAT_IS_DYNAMIC_MIRROR |
+		PBR_MAT_HAS_ORM_MAP | PBR_MAT_ORM_IS_SYNTH | PBR_MAT_BUMP_IS_SPEC_MASK)) != 0u)
+		return 0;
+	hdr = pm->header;
+	domain = (hdr >> PBR_HDR_DOMAIN_SHIFT) & PBR_HDR_DOMAIN_MASK;
+	if (domain != PBR_DOMAIN_SENV)
+		return 0;
+	fam = (hdr >> PBR_HDR_ASTRA_FAM_SHIFT) & PBR_HDR_ASTRA_FAM_MASK;
+	/* Skip outdoor terrain/cliff/rock/flora (dedicated procedural PBR evaluators) */
+	if (fam == XGPU_SCENERY_FAMILY_TERRAIN || fam == XGPU_SCENERY_FAMILY_CLIFF ||
+		fam == XGPU_SCENERY_FAMILY_ROCK || fam == XGPU_SCENERY_FAMILY_FLORA_BARK ||
+		fam == XGPU_SCENERY_FAMILY_FLORA_LEAF)
+		return 0;
+	albedo_slot = pm->slots_01 & 0xFFFFu;
+	if ((flags & PBR_MAT_HAS_ALBEDO_MAP) == 0u || albedo_slot == 0u)
+		return 0;
+	norm_slot = pm->slots_45 & 0xFFFFu;
+	out->domain = (uint8_t)domain;
+	out->astra_fam = (uint8_t)fam;
+	out->has_albedo = 1u;
+	out->has_bump = ((flags & PBR_MAT_HAS_NORMAL_MAP) != 0u && norm_slot != 0u) ? 1u : 0u;
+	out->bump_is_dx = ((flags & PBR_MAT_NORMAL_IS_DX_TANGENT) != 0u) ? 1u : 0u;
+	out->bump_uv_matches_base = (!out->has_bump ||
+		((pm->uv_scale_3[0] == 0.0f || fabsf(pm->uv_scale_3[0] - 1.0f) < 1.0e-3f) &&
+		 (pm->uv_scale_3[1] == 0.0f || fabsf(pm->uv_scale_3[1] - 1.0f) < 1.0e-3f))) ? 1u : 0u;
+	out->alpha_tested = ((flags & PBR_MAT_ALPHA_TESTED) != 0u) ? 1u : 0u;
+	out->is_arch = (fam == XGPU_SCENERY_FAMILY_ARCH) ? 1u : 0u;
+	return 1;
+}
+
+void xgpu_vulkan_lt2_materials_attach_reconstructed(uint32_t mat_id, uint16_t albedo_slot, uint16_t norm_slot)
+{
+	if (mat_id >= PBR_MATERIALS_MAX)
+		return;
+	if (materials.pbr_reconstruct_albedo[mat_id] == albedo_slot &&
+		materials.pbr_reconstruct_norm[mat_id] == norm_slot)
+		return;
+	materials.pbr_reconstruct_albedo[mat_id] = albedo_slot;
+	materials.pbr_reconstruct_norm[mat_id] = norm_slot;
+	materials_bake_canonical_pbr_one(mat_id);
+	materials.pbr_buffer_dirty = 1;
+}
+
+void xgpu_vulkan_lt2_materials_clear_reconstructed(void)
+{
+	uint32_t mat_id;
+	int changed = 0;
+
+	for (mat_id = 0u; mat_id < PBR_MATERIALS_MAX; mat_id++)
+	{
+		if (materials.pbr_reconstruct_albedo[mat_id] != 0u ||
+			materials.pbr_reconstruct_norm[mat_id] != 0u)
+		{
+			materials.pbr_reconstruct_albedo[mat_id] = 0u;
+			materials.pbr_reconstruct_norm[mat_id] = 0u;
+			materials_bake_canonical_pbr_one(mat_id);
+			changed = 1;
+		}
+	}
+	if (changed)
+		materials.pbr_buffer_dirty = 1;
+}
+
 void xgpu_vulkan_lt2_materials_set_synthetic(uint32_t mat_id, const struct xgpu_pbr_material *mat)
 {
 	struct xgpu_pbr_material patched;
@@ -2839,6 +2945,8 @@ void xgpu_vulkan_lt2_materials_reset(void)
 	memset(materials.pbr_synth_norm, 0, sizeof(materials.pbr_synth_norm));
 	memset(materials.pbr_synth_orm, 0, sizeof(materials.pbr_synth_orm));
 	memset(materials.pbr_synth_family, 0, sizeof(materials.pbr_synth_family));
+	memset(materials.pbr_reconstruct_albedo, 0, sizeof(materials.pbr_reconstruct_albedo));
+	memset(materials.pbr_reconstruct_norm, 0, sizeof(materials.pbr_reconstruct_norm));
 	memset(materials.pbr_eval, 0, sizeof(materials.pbr_eval));
 	memset(materials.pbr_eval_mask, 0, sizeof(materials.pbr_eval_mask));
 	memset(materials.default_slots, 0, sizeof(materials.default_slots));

@@ -111,6 +111,7 @@
 #define PBR_CHAN_IGNORE_MULTI_R_SPEC (1u << 2u)
 #define PBR_CHAN_HAS_COAT            (1u << 3u)
 #define PBR_CHAN_SYNTH_ALBEDO        (1u << 4u)
+#define PBR_CHAN_RECONSTRUCT_SPEC    (1u << 5u)
 
 #define PBR_CONDUCTOR_THRESHOLD      0.2
 
@@ -544,6 +545,13 @@ float pbr_roughness_of(float alpha, float variance)
 float pbr_bump_variance(vec4 bump)
 {
     float spread = min(length(2.0 * bump.rgb - 1.0), 1.0);
+    return spread > 0.0 ? (1.0 - spread) / spread : 1.0e6;
+}
+
+float pbr_bump_variance_dx(vec4 bump)
+{
+    vec3 t = (bump.rgb * 255.0 - vec3(128.0)) * (1.0 / 127.0);
+    float spread = min(length(t), 1.0);
     return spread > 0.0 ? (1.0 - spread) / spread : 1.0e6;
 }
 
@@ -1195,6 +1203,12 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             senv_bump_rgb = b_tex.rgb;
             if (is_dx_tan)
             {
+                if ((ch_flags & PBR_CHAN_RECONSTRUCT_SPEC) != 0u)
+                {
+                    bump_alpha = ((ch_flags & PBR_CHAN_IGNORE_BUMP_A_SPEC) != 0u) ? 1.0 : b_tex.a;
+                    if ((hot.flags & PBR_MAT_IS_DYNAMIC_MIRROR) == 0u)
+                        bump_var = pbr_bump_variance_dx(b_tex);
+                }
                 shaded = ctx.has_derivs
                     ? pbr_decode_dx_normal_derivs(b_tex.rgb, ctx.geo_n, ctx.dpx, ctx.dpy, ndx, ndy, ctx.tbn)
                     : pbr_decode_dx_normal_tbn(b_tex.rgb, ctx.tbn, ctx.geo_n);

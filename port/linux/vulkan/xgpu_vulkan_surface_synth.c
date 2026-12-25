@@ -24,6 +24,7 @@ Track 4 — Unified GPU PBR Surface Derivation Layer:
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #if defined(__linux__)
 #include <dlfcn.h>
 #include <unistd.h>
@@ -50,6 +51,8 @@ Track 4 — Unified GPU PBR Surface Derivation Layer:
 #define SURFACE_ARCH_RETRY_LIMIT 120u
 #define SURFACE_HERO_BSP_ACTIVE_MAX 16u
 #define SURFACE_HERO_BSP_UNSC_SLOTS (SURFACE_HERO_BSP_ACTIVE_MAX * 3u)
+#define SURFACE_RECONSTRUCT_MAX 96u
+#define SURFACE_RECONSTRUCT_VRAM_BUDGET_DEFAULT_BYTES (256ULL * 1024ULL * 1024ULL)
 #define SURFACE_UNSC_ARSENAL_RETAIL_PAIRS 5u
 #define SURFACE_QUAD_MAX_CELLS 8u
 
@@ -252,6 +255,9 @@ static struct
 	VkDescriptorSetLayout bsp_cad_set_layout;
 	VkPipelineLayout bsp_cad_pipe_layout;
 	VkPipeline bsp_cad_pipeline;
+	VkDescriptorSetLayout reconstruct_set_layout;
+	VkPipelineLayout reconstruct_pipe_layout;
+	VkPipeline reconstruct_pipeline;
 	VkDescriptorSetLayout terrain_set_layout;
 	VkPipelineLayout terrain_pipe_layout;
 	VkPipeline terrain_pipeline;
@@ -528,6 +534,25 @@ static struct
 	int unsc_bsp_logged;
 	struct surface_bsp_entry unsc_bsp_cache[XGPU_HERO_BSP_TOTAL_COUNT];
 	uint8_t unsc_bsp_attached[PBR_MATERIALS_MAX];
+
+	/* Load-time Strike 1 analytical surface reconstruction cache (lt2_surface_reconstruct.comp) */
+	int reconstruct_checked;
+	int reconstruct_enabled;
+	uint32_t reconstruct_scenery_gen;
+	uint32_t reconstruct_retry_frames;
+	uint32_t reconstruct_count;
+	int reconstruct_scan_done;
+	int reconstruct_logged;
+	struct {
+		const struct xgpu_vulkan_image *src_base;
+		const struct xgpu_vulkan_image *src_bump;
+		uint32_t flags;
+		struct xgpu_vulkan_image *albedo_map;
+		struct xgpu_vulkan_image *normal_map;
+		uint16_t albedo_slot;
+		uint16_t norm_slot;
+	} reconstruct_cache[SURFACE_RECONSTRUCT_MAX];
+	uint8_t reconstruct_attached[PBR_MATERIALS_MAX];
 
 	/* Opt-in TRELLIS.2 2K biome rock PBR + per-rock 1024px OSNM cache (PbrMaterials[4093]) */
 	uint32_t trellis_scenery_gen;
@@ -1083,6 +1108,9 @@ static int surface_synth_compute_ready(void)
 		synth.bsp_cad_set_layout = VK_NULL_HANDLE;
 		synth.bsp_cad_pipe_layout = VK_NULL_HANDLE;
 		synth.bsp_cad_pipeline = VK_NULL_HANDLE;
+		synth.reconstruct_set_layout = VK_NULL_HANDLE;
+		synth.reconstruct_pipe_layout = VK_NULL_HANDLE;
+		synth.reconstruct_pipeline = VK_NULL_HANDLE;
 		synth.terrain_set_layout = VK_NULL_HANDLE;
 		synth.terrain_pipe_layout = VK_NULL_HANDLE;
 		synth.terrain_pipeline = VK_NULL_HANDLE;
@@ -1229,6 +1257,11 @@ static int surface_synth_compute_ready(void)
 		{
 			synth_retire_push(VK_NULL_HANDLE, synth.bsp_cad_pipeline, NULL, 0u, serial);
 			synth.bsp_cad_pipeline = VK_NULL_HANDLE;
+		}
+		if (synth.reconstruct_pipeline != VK_NULL_HANDLE)
+		{
+			synth_retire_push(VK_NULL_HANDLE, synth.reconstruct_pipeline, NULL, 0u, serial);
+			synth.reconstruct_pipeline = VK_NULL_HANDLE;
 		}
 		if (synth.terrain_pipeline != VK_NULL_HANDLE)
 		{
@@ -1382,6 +1415,48 @@ static int surface_synth_compute_ready(void)
 		}
 	}
 
+	if (synth.reconstruct_set_layout == VK_NULL_HANDLE)
+	{
+		VkDescriptorSetLayoutBinding bindings[5];
+		VkDescriptorSetLayoutCreateInfo linfo;
+		VkPushConstantRange push;
+		VkPipelineLayoutCreateInfo pinfo;
+		uint32_t k;
+
+		memset(bindings, 0, sizeof(bindings));
+		for (k = 0u; k < 5u; k++)
+		{
+			bindings[k].binding = k;
+			bindings[k].descriptorType = (k < 2u) ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER :
+				VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+			bindings[k].descriptorCount = 1u;
+			bindings[k].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+		}
+		memset(&linfo, 0, sizeof(linfo));
+		linfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+		linfo.bindingCount = 5u;
+		linfo.pBindings = bindings;
+		if (synth.vkCreateDescriptorSetLayout(synth.vk_device, &linfo, NULL, &synth.reconstruct_set_layout) != VK_SUCCESS)
+		{
+			synth.compute_failed = 1;
+			return 0;
+		}
+		memset(&push, 0, sizeof(push));
+		push.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+		push.size = 24u; /* ivec2 dst + uint flags + float flatLimit + ivec2 offset */
+		memset(&pinfo, 0, sizeof(pinfo));
+		pinfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+		pinfo.setLayoutCount = 1u;
+		pinfo.pSetLayouts = &synth.reconstruct_set_layout;
+		pinfo.pushConstantRangeCount = 1u;
+		pinfo.pPushConstantRanges = &push;
+		if (synth.vkCreatePipelineLayout(synth.vk_device, &pinfo, NULL, &synth.reconstruct_pipe_layout) != VK_SUCCESS)
+		{
+			synth.compute_failed = 1;
+			return 0;
+		}
+	}
+
 	if (synth.terrain_set_layout == VK_NULL_HANDLE)
 	{
 		VkDescriptorSetLayoutBinding bindings[2];
@@ -1473,6 +1548,8 @@ static int surface_synth_compute_ready(void)
 		synth.unsc_bsp_pipeline = synth_make_compute_pipeline("lt2_surface_bake_unsc_bsp.comp", synth.human_pipe_layout);
 	if (synth.bsp_cad_pipeline == VK_NULL_HANDLE)
 		synth.bsp_cad_pipeline = synth_make_compute_pipeline("lt2_surface_bake_bsp_cad.comp", synth.bsp_cad_pipe_layout);
+	if (synth.reconstruct_pipeline == VK_NULL_HANDLE)
+		synth.reconstruct_pipeline = synth_make_compute_pipeline("lt2_surface_reconstruct.comp", synth.reconstruct_pipe_layout);
 	if (synth.terrain_pipeline == VK_NULL_HANDLE)
 		synth.terrain_pipeline = synth_make_compute_pipeline("lt2_surface_bake_terrain.comp", synth.terrain_pipe_layout);
 	if (synth.arch_pipeline == VK_NULL_HANDLE)
@@ -1505,6 +1582,7 @@ static int surface_synth_compute_ready(void)
 		synth.finale_pipeline != VK_NULL_HANDLE ||
 		synth.unsc_bsp_pipeline != VK_NULL_HANDLE ||
 		synth.bsp_cad_pipeline != VK_NULL_HANDLE ||
+		synth.reconstruct_pipeline != VK_NULL_HANDLE ||
 		synth.terrain_pipeline != VK_NULL_HANDLE ||
 		synth.arch_pipeline != VK_NULL_HANDLE);
 	if (!synth.compute_ready)
@@ -7482,6 +7560,752 @@ static void surface_synth_bake_unsc_bsp_frame(void)
 	}
 }
 
+/* ---------- Strike 1: Generic Load-Time Analytical Surface Reconstruction (lt2_surface_reconstruct.comp) ---------- */
+
+static int surface_synth_reconstruct_enabled(void)
+{
+	if (!synth.reconstruct_checked)
+	{
+		const char *env = getenv("HALO_SURFACE_RECONSTRUCT");
+
+		synth.reconstruct_enabled = (!env || !env[0] ||
+			(strcmp(env, "0") != 0 && strcmp(env, "off") != 0 && strcmp(env, "false") != 0));
+		synth.reconstruct_checked = 1;
+	}
+	return synth.reconstruct_enabled;
+}
+
+static uint64_t surface_synth_reconstruct_vram_budget(void)
+{
+	const char *env = getenv("HALO_SURFACE_RECONSTRUCT_BUDGET_MB");
+	struct xgpu_vulkan_fsr_device dev;
+	uint64_t device_vram = 0ULL;
+	uint32_t h;
+
+	if (env && env[0])
+	{
+		unsigned long mb = strtoul(env, NULL, 10);
+
+		if (mb >= 64ul && mb <= 8192ul)
+			return (uint64_t)mb * 1024ULL * 1024ULL;
+	}
+	memset(&dev, 0, sizeof(dev));
+	xgpu_vulkan_lt2_device(&dev);
+	for (h = 0u; h < dev.memory.memoryHeapCount && h < VK_MAX_MEMORY_HEAPS; h++)
+	{
+		if ((dev.memory.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0u)
+			device_vram += (uint64_t)dev.memory.memoryHeaps[h].size;
+	}
+	if (device_vram >= (12ULL * 1024ULL * 1024ULL * 1024ULL))
+		return 1024ULL * 1024ULL * 1024ULL;
+	if (device_vram >= (8ULL * 1024ULL * 1024ULL * 1024ULL))
+		return 512ULL * 1024ULL * 1024ULL;
+	return SURFACE_RECONSTRUCT_VRAM_BUDGET_DEFAULT_BYTES;
+}
+
+static uint32_t surface_synth_reconstruct_scale_override(void)
+{
+	const char *env = getenv("HALO_SURFACE_RECONSTRUCT_SCALE");
+
+	if (!env || !env[0])
+		return 0u;
+	if (strcmp(env, "2") == 0)
+		return 2u;
+	if (strcmp(env, "4") == 0)
+		return 4u;
+	return 0u;
+}
+
+static int surface_synth_format_is_bc(uint32_t fmt)
+{
+	return fmt == XGPU_VULKAN_FORMAT_DXT1 ||
+		fmt == XGPU_VULKAN_FORMAT_DXT3 ||
+		fmt == XGPU_VULKAN_FORMAT_DXT5 ||
+		fmt == XGPU_VULKAN_FORMAT_BC7 ||
+		fmt == XGPU_VULKAN_FORMAT_ASTC;
+}
+
+static double surface_synth_now_ms(void)
+{
+#if defined(CLOCK_MONOTONIC)
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+		return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1.0e-6;
+#endif
+	return 0.0;
+}
+
+struct surface_reconstruct_job
+{
+	struct xgpu_vulkan_image *src_base;
+	struct xgpu_vulkan_image *src_bump;
+	uint32_t src_w, src_h;
+	uint32_t dst_w, dst_h;
+	uint32_t flags;
+	uint32_t priority;
+	struct xgpu_vulkan_image *albedo_map;
+	struct xgpu_vulkan_image *normal_map;
+	VkImageView aview;
+	VkImageView nview;
+	uint16_t albedo_slot;
+	uint16_t norm_slot;
+};
+
+struct surface_reconstruct_push
+{
+	int32_t dst[2];
+	uint32_t flags;
+	float flat_limit;
+	int32_t offset[2];
+};
+
+static uint64_t surface_reconstruct_job_vram_bytes(const struct surface_reconstruct_job *j)
+{
+	/* 2 x RGBA8 images (8 B/px) with full mip chain (~1.333x) */
+	uint64_t mip0 = (uint64_t)j->dst_w * (uint64_t)j->dst_h * 8ULL;
+
+	return mip0 + (mip0 / 3ULL);
+}
+
+static void surface_synth_reconstruct_frame(void)
+{
+	uint32_t gen, mat_id, i, j, k;
+	struct surface_reconstruct_job jobs[SURFACE_RECONSTRUCT_MAX];
+	uint32_t job_count = 0u;
+	uint32_t scale_override;
+	int pending = 0, any_eligible = 0, bench_sync = 0;
+	uint32_t dbg_info = 0u, dbg_nobase = 0u, dbg_size = 0u, dbg_uv = 0u, dbg_cad = 0u;
+	uint32_t max_dst_w = 0u, max_dst_h = 0u;
+	uint64_t vram_budget = 0ULL;
+	uint64_t total_vram = 0ULL, total_px = 0ULL;
+	struct xgpu_vulkan_image *height_scratch = NULL;
+	VkImageView hview = VK_NULL_HANDLE;
+	VkDescriptorPool pool = VK_NULL_HANDLE;
+	VkDescriptorSet sets[SURFACE_RECONSTRUCT_MAX];
+	struct xgpu_vulkan_image *reads[SURFACE_RECONSTRUCT_MAX * 2u];
+	struct xgpu_vulkan_image *writtens[SURFACE_RECONSTRUCT_MAX * 2u + 1u];
+	uint32_t read_count = 0u, written_count = 0u, attached_mats = 0u;
+	double t0_ms, t_disp_ms, t_end_ms;
+	const char *bench_env;
+
+	if (!surface_synth_enabled() || !surface_synth_reconstruct_enabled())
+		return;
+	if (!xgpu_vulkan_rt_ready() || xgpu_vulkan_lt_mode() == XGPU_VULKAN_LT_OFF)
+		return;
+	gen = xgpu_vulkan_lt2_materials_arch_gen();
+	if (gen == 0u)
+		return;
+	if (gen != synth.reconstruct_scenery_gen)
+	{
+		synth.reconstruct_scenery_gen = gen;
+		synth.reconstruct_scan_done = 0;
+		synth.reconstruct_retry_frames = 0u;
+	}
+	if (synth.reconstruct_scan_done)
+		return;
+	if (!surface_synth_ready() || !surface_synth_compute_ready() ||
+		synth.reconstruct_pipeline == VK_NULL_HANDLE)
+	{
+		if (!synth.reconstruct_logged && synth.reconstruct_retry_frames == 10u)
+		{
+			host_logf(HOST_LOG_INFO,
+				"surface_synth: Strike 1 waiting (ready=%d compute=%d pipe=%d)",
+				surface_synth_ready(), surface_synth_compute_ready(),
+				synth.reconstruct_pipeline != VK_NULL_HANDLE);
+			synth.reconstruct_logged = 1;
+		}
+		synth.reconstruct_retry_frames++;
+		return;
+	}
+
+	vram_budget = surface_synth_reconstruct_vram_budget();
+	scale_override = surface_synth_reconstruct_scale_override();
+	memset(jobs, 0, sizeof(jobs));
+	memset(sets, 0, sizeof(sets));
+
+	/* 1. Scan all eligible senv materials and collect unique (src_base, src_bump, flags) pairs. */
+	for (mat_id = 0u; mat_id < PBR_MATERIALS_MAX; mat_id++)
+	{
+		struct xgpu_pbr_reconstruct_info info;
+		struct xgpu_vulkan_image *src_base, *src_bump = NULL;
+		const struct xgpu_vulkan_image_description *bdesc, *ndesc = NULL;
+		uint32_t flags = 0u, prio, scale, dst_w, dst_h;
+		int dup = 0;
+
+		if (synth.reconstruct_attached[mat_id])
+			continue;
+		if (!xgpu_vulkan_lt2_material_reconstruct_info(mat_id, &info))
+			continue;
+		dbg_info++;
+		/* Skip materials claimed by Hero Arch 2K CAD tiles (e.g. UNSC a10 bulkheads). */
+		if (info.is_arch && surface_synth_arch_enabled() && surface_synth_hero_bsp_unsc_enabled())
+		{
+			const char *mname = xgpu_vulkan_lt2_material_name(mat_id);
+
+			if (xgpu_vulkan_scenery_hero_bsp_profile(mname, NULL) < XGPU_HERO_BSP_TOTAL_COUNT)
+			{
+				dbg_cad++;
+				continue;
+			}
+		}
+		any_eligible = 1;
+		xgpu_vulkan_rt_textures_find_material(mat_id);
+		src_base = xgpu_vulkan_rt_material_map(mat_id, XGPU_WORLD_RT_EVAL_MAP_BASE);
+		if (!src_base)
+		{
+			dbg_nobase++;
+			pending = 1;
+			continue;
+		}
+		bdesc = xgpu_vulkan_image_description(src_base);
+		/* Retail-data guard: skip tiny lookup textures, non-2D maps, and HD replacement packs (>512^2). */
+		if (!bdesc || bdesc->type != XGPU_VULKAN_IMAGE_2D ||
+			bdesc->width < 64u || bdesc->height < 64u ||
+			bdesc->width > 1024u || bdesc->height > 1024u ||
+			(uint64_t)bdesc->width * (uint64_t)bdesc->height > (512ULL * 512ULL))
+		{
+			dbg_size++;
+			continue;
+		}
+
+		if (info.has_bump && info.bump_uv_matches_base)
+		{
+			src_bump = xgpu_vulkan_rt_material_map(mat_id, XGPU_WORLD_RT_EVAL_MAP_BUMP);
+			if (!src_bump)
+			{
+				pending = 1;
+				continue;
+			}
+			ndesc = xgpu_vulkan_image_description(src_bump);
+			if (!ndesc || ndesc->type != XGPU_VULKAN_IMAGE_2D ||
+				ndesc->width < 32u || ndesc->height < 32u ||
+				ndesc->width > 1024u || ndesc->height > 1024u ||
+				src_bump == src_base)
+			{
+				src_bump = NULL;
+				ndesc = NULL;
+			}
+		}
+		else if (info.has_bump && !info.bump_uv_matches_base)
+		{
+			/* Skip joint reconstruction when base and bump use unrelated UV transforms. */
+			dbg_uv++;
+			continue;
+		}
+
+		if (src_bump)
+			flags |= 1u; /* bit 0: bump present */
+		if (src_bump && info.bump_is_dx)
+			flags |= 2u; /* bit 1: input already DX */
+		if (surface_synth_format_is_bc(bdesc->format))
+			flags |= 4u; /* bit 2: BC base */
+		if (ndesc && surface_synth_format_is_bc(ndesc->format))
+			flags |= 8u; /* bit 3: BC bump (P8 uploads as RGBA8 so left clear) */
+		if (info.alpha_tested)
+			flags |= 16u; /* bit 4: alpha cutout protection */
+
+		/* Check if already baked in synth.reconstruct_cache[] */
+		for (i = 0u; i < synth.reconstruct_count; i++)
+		{
+			if (synth.reconstruct_cache[i].src_base == src_base &&
+				synth.reconstruct_cache[i].src_bump == src_bump &&
+				synth.reconstruct_cache[i].flags == flags)
+			{
+				dup = 1;
+				break;
+			}
+		}
+		if (dup)
+			continue;
+
+		prio = (info.is_arch ? 4u : 0u) + (src_bump ? 2u : 0u) + (info.alpha_tested ? 0u : 1u);
+
+		/* Deduplicate within current pending job list (keep highest priority) */
+		for (i = 0u; i < job_count; i++)
+		{
+			if (jobs[i].src_base == src_base &&
+				jobs[i].src_bump == src_bump &&
+				jobs[i].flags == flags)
+			{
+				if (prio > jobs[i].priority)
+					jobs[i].priority = prio;
+				dup = 1;
+				break;
+			}
+		}
+		if (dup)
+			continue;
+
+		/* Compute target upscale factor strictly in [2, 4] preserving source aspect ratio */
+		if (scale_override == 2u)
+			scale = 2u;
+		else if (scale_override == 4u && bdesc->width <= 256u && bdesc->height <= 256u)
+			scale = 4u;
+		else if (bdesc->width <= 256u && bdesc->height <= 256u)
+			scale = 4u;
+		else
+			scale = 2u;
+		dst_w = bdesc->width * scale;
+		dst_h = bdesc->height * scale;
+
+		if (synth.reconstruct_count + job_count < SURFACE_RECONSTRUCT_MAX)
+		{
+			struct surface_reconstruct_job *jb = &jobs[job_count++];
+
+			jb->src_base = src_base;
+			jb->src_bump = src_bump;
+			jb->src_w = bdesc->width;
+			jb->src_h = bdesc->height;
+			jb->dst_w = dst_w;
+			jb->dst_h = dst_h;
+			jb->flags = flags;
+			jb->priority = prio;
+		}
+		else
+		{
+			/* Replace lowest-priority job if this material is higher priority (e.g. bumped ARCH) */
+			uint32_t worst = 0u;
+
+			for (i = 1u; i < job_count; i++)
+				if (jobs[i].priority < jobs[worst].priority)
+					worst = i;
+			if (job_count > 0u && prio > jobs[worst].priority)
+			{
+				struct surface_reconstruct_job *jb = &jobs[worst];
+
+				jb->src_base = src_base;
+				jb->src_bump = src_bump;
+				jb->src_w = bdesc->width;
+				jb->src_h = bdesc->height;
+				jb->dst_w = dst_w;
+				jb->dst_h = dst_h;
+				jb->flags = flags;
+				jb->priority = prio;
+			}
+		}
+	}
+
+	if (!any_eligible)
+	{
+		if (++synth.reconstruct_retry_frames >= SURFACE_ARCH_RETRY_LIMIT)
+			synth.reconstruct_scan_done = 1;
+		return;
+	}
+
+	/* 2. Sort jobs by descending priority (bumped ARCH first) and enforce strict 256 MiB VRAM cap. */
+	for (i = 0u; i < job_count; i++)
+	{
+		for (j = i + 1u; j < job_count; j++)
+		{
+			if (jobs[j].priority > jobs[i].priority)
+			{
+				struct surface_reconstruct_job tmp = jobs[i];
+
+				jobs[i] = jobs[j];
+				jobs[j] = tmp;
+			}
+		}
+	}
+
+	/* Compute existing cache VRAM + new jobs VRAM; step 4x jobs down to 2x from lowest priority if needed. */
+	for (i = 0u; i < synth.reconstruct_count; i++)
+	{
+		const struct xgpu_vulkan_image_description *d = synth.reconstruct_cache[i].albedo_map ?
+			xgpu_vulkan_image_description(synth.reconstruct_cache[i].albedo_map) : NULL;
+
+		if (d)
+		{
+			uint64_t m0 = (uint64_t)d->width * (uint64_t)d->height * 8ULL;
+
+			total_vram += m0 + (m0 / 3ULL);
+		}
+	}
+	for (i = 0u; i < job_count; i++)
+		total_vram += surface_reconstruct_job_vram_bytes(&jobs[i]);
+
+	if (total_vram > vram_budget && scale_override != 4u)
+	{
+		for (i = job_count; i > 0u && total_vram > vram_budget; i--)
+		{
+			struct surface_reconstruct_job *jb = &jobs[i - 1u];
+
+			if (jb->dst_w == jb->src_w * 4u && jb->dst_h == jb->src_h * 4u)
+			{
+				total_vram -= surface_reconstruct_job_vram_bytes(jb);
+				jb->dst_w = jb->src_w * 2u;
+				jb->dst_h = jb->src_h * 2u;
+				total_vram += surface_reconstruct_job_vram_bytes(jb);
+			}
+		}
+	}
+	while (job_count > 0u && total_vram > vram_budget)
+	{
+		total_vram -= surface_reconstruct_job_vram_bytes(&jobs[job_count - 1u]);
+		job_count--;
+	}
+
+	/* 3. Batch-allocate outputs, single shared transient R32F height scratch, and dispatch in ONE submit. */
+	if (job_count > 0u)
+	{
+		VkDescriptorPoolSize psizes[2];
+		VkDescriptorPoolCreateInfo pinfo;
+		VkDescriptorSetLayout layouts[SURFACE_RECONSTRUCT_MAX];
+		VkDescriptorSetAllocateInfo ainfo;
+		VkCommandBuffer cmd;
+		VkImageView retire_views[SURFACE_RECONSTRUCT_MAX * 2u + 1u];
+		uint32_t retire_view_count = 0u;
+
+		t0_ms = surface_synth_now_ms();
+		bench_env = getenv("HALO_SURFACE_RECONSTRUCT_BENCH");
+		bench_sync = (bench_env && strcmp(bench_env, "1") == 0);
+
+		for (i = 0u; i < job_count; i++)
+		{
+			if (jobs[i].dst_w > max_dst_w)
+				max_dst_w = jobs[i].dst_w;
+			if (jobs[i].dst_h > max_dst_h)
+				max_dst_h = jobs[i].dst_h;
+		}
+
+		/* Single shared transient R32F height scratch (<= 8 MiB total, destroyed right after batch). */
+		{
+			struct xgpu_vulkan_image_description hdesc;
+
+			memset(&hdesc, 0, sizeof(hdesc));
+			hdesc.type = XGPU_VULKAN_IMAGE_2D;
+			hdesc.format = XGPU_VULKAN_FORMAT_R32F;
+			hdesc.usage = XGPU_VULKAN_USAGE_COMPUTE;
+			hdesc.width = max_dst_w;
+			hdesc.height = max_dst_h;
+			hdesc.depth_or_layers = 1u;
+			hdesc.levels = 1u;
+			height_scratch = xgpu_vulkan_image_create(&hdesc);
+			if (!height_scratch || !xgpu_vulkan_image_storage(height_scratch))
+				goto batch_fail;
+			hview = synth_make_mip_view(height_scratch, 0u);
+			if (hview == VK_NULL_HANDLE)
+				goto batch_fail;
+		}
+
+		for (i = 0u; i < job_count; i++)
+		{
+			struct xgpu_vulkan_image_description idesc;
+
+			memset(&idesc, 0, sizeof(idesc));
+			idesc.type = XGPU_VULKAN_IMAGE_2D;
+			idesc.format = XGPU_VULKAN_FORMAT_RGBA8;
+			idesc.usage = XGPU_VULKAN_USAGE_SAMPLED | XGPU_VULKAN_USAGE_COMPUTE;
+			idesc.width = jobs[i].dst_w;
+			idesc.height = jobs[i].dst_h;
+			idesc.depth_or_layers = 1u;
+			idesc.levels = mip_count(idesc.width, idesc.height);
+			jobs[i].albedo_map = xgpu_vulkan_image_create(&idesc);
+			jobs[i].normal_map = jobs[i].albedo_map ? xgpu_vulkan_image_create(&idesc) : NULL;
+			if (!jobs[i].albedo_map || !jobs[i].normal_map ||
+				!xgpu_vulkan_image_storage(jobs[i].albedo_map) ||
+				!xgpu_vulkan_image_storage(jobs[i].normal_map))
+				goto batch_fail;
+			jobs[i].aview = synth_make_mip_view(jobs[i].albedo_map, 0u);
+			jobs[i].nview = synth_make_mip_view(jobs[i].normal_map, 0u);
+			if (jobs[i].aview == VK_NULL_HANDLE || jobs[i].nview == VK_NULL_HANDLE)
+				goto batch_fail;
+		}
+
+		memset(psizes, 0, sizeof(psizes));
+		psizes[0].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+		psizes[0].descriptorCount = job_count * 2u;
+		psizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+		psizes[1].descriptorCount = job_count * 3u;
+		memset(&pinfo, 0, sizeof(pinfo));
+		pinfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+		pinfo.maxSets = job_count;
+		pinfo.poolSizeCount = 2u;
+		pinfo.pPoolSizes = psizes;
+		if (synth.vkCreateDescriptorPool(synth.vk_device, &pinfo, NULL, &pool) != VK_SUCCESS)
+			goto batch_fail;
+
+		for (i = 0u; i < job_count; i++)
+			layouts[i] = synth.reconstruct_set_layout;
+		memset(&ainfo, 0, sizeof(ainfo));
+		ainfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+		ainfo.descriptorPool = pool;
+		ainfo.descriptorSetCount = job_count;
+		ainfo.pSetLayouts = layouts;
+		if (synth.vkAllocateDescriptorSets(synth.vk_device, &ainfo, sets) != VK_SUCCESS)
+			goto batch_fail;
+
+		for (i = 0u; i < job_count; i++)
+		{
+			VkDescriptorImageInfo di[5];
+			VkWriteDescriptorSet writes[5];
+			struct xgpu_vulkan_image *sbump = jobs[i].src_bump ? jobs[i].src_bump : jobs[i].src_base;
+
+			memset(di, 0, sizeof(di));
+			di[0].sampler = synth.mask_sampler;
+			di[0].imageView = xgpu_vulkan_image_view(jobs[i].src_base);
+			di[0].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+			di[1].sampler = synth.mask_sampler;
+			di[1].imageView = xgpu_vulkan_image_view(sbump);
+			di[1].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+			di[2].imageView = jobs[i].aview;
+			di[2].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+			di[3].imageView = jobs[i].nview;
+			di[3].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+			di[4].imageView = hview;
+			di[4].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+			if (di[0].imageView == VK_NULL_HANDLE || di[1].imageView == VK_NULL_HANDLE)
+				goto batch_fail;
+
+			memset(writes, 0, sizeof(writes));
+			for (k = 0u; k < 5u; k++)
+			{
+				writes[k].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+				writes[k].dstSet = sets[i];
+				writes[k].dstBinding = k;
+				writes[k].descriptorCount = 1u;
+				writes[k].descriptorType = (k < 2u) ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER :
+					VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+				writes[k].pImageInfo = &di[k];
+			}
+			synth.vkUpdateDescriptorSets(synth.vk_device, 5u, writes, 0u, NULL);
+
+			reads[read_count++] = jobs[i].src_base;
+			if (jobs[i].src_bump && jobs[i].src_bump != jobs[i].src_base)
+				reads[read_count++] = jobs[i].src_bump;
+			writtens[written_count++] = jobs[i].albedo_map;
+			writtens[written_count++] = jobs[i].normal_map;
+		}
+		writtens[written_count++] = height_scratch;
+
+		xgpu_vulkan_outside_kernel("lt2_surface_reconstruct.comp");
+		cmd = xgpu_vulkan_outside_begin(reads, read_count, writtens, written_count);
+		xgpu_vulkan_outside_kernel(NULL);
+
+		synth.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, synth.reconstruct_pipeline);
+		for (i = 0u; i < job_count; i++)
+		{
+			struct surface_reconstruct_push push;
+
+			if (i > 0u)
+			{
+				/* Serialize writes to the shared transient R32F height scratch (zero WAW hazard). */
+				VkMemoryBarrier mbar;
+
+				memset(&mbar, 0, sizeof(mbar));
+				mbar.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+				mbar.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+				mbar.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+				synth.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+					VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0u, 1u, &mbar, 0u, NULL, 0u, NULL);
+			}
+			memset(&push, 0, sizeof(push));
+			push.dst[0] = (int32_t)jobs[i].dst_w;
+			push.dst[1] = (int32_t)jobs[i].dst_h;
+			push.flags = jobs[i].flags;
+			push.flat_limit = 6.5f / 127.0f;
+			push.offset[0] = 0;
+			push.offset[1] = 0;
+			synth.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+				synth.reconstruct_pipe_layout, 0u, 1u, &sets[i], 0u, NULL);
+			synth.vkCmdPushConstants(cmd, synth.reconstruct_pipe_layout,
+				VK_SHADER_STAGE_COMPUTE_BIT, 0u, (uint32_t)sizeof(push), &push);
+			synth.vkCmdDispatch(cmd, (jobs[i].dst_w + 15u) / 16u, (jobs[i].dst_h + 15u) / 16u, 1u);
+			total_px += (uint64_t)jobs[i].dst_w * (uint64_t)jobs[i].dst_h;
+		}
+		xgpu_vulkan_outside_end(cmd);
+
+		/* Retire descriptor pool, mip-0 storage views, and transient R32F height scratch cleanly. */
+		for (i = 0u; i < job_count; i++)
+		{
+			retire_views[retire_view_count++] = jobs[i].aview;
+			retire_views[retire_view_count++] = jobs[i].nview;
+			jobs[i].aview = VK_NULL_HANDLE;
+			jobs[i].nview = VK_NULL_HANDLE;
+		}
+		retire_views[retire_view_count++] = hview;
+		hview = VK_NULL_HANDLE;
+		{
+			uint64_t serial = xgpu_vulkan_serial();
+			uint32_t off = 0u;
+
+			while (off < retire_view_count)
+			{
+				uint32_t chunk = retire_view_count - off;
+
+				if (chunk > SURFACE_MAX_MIP_VIEWS)
+					chunk = SURFACE_MAX_MIP_VIEWS;
+				synth_retire_push(off == 0u ? pool : VK_NULL_HANDLE, VK_NULL_HANDLE,
+					&retire_views[off], chunk, serial);
+				off += chunk;
+			}
+			if (retire_view_count == 0u && pool != VK_NULL_HANDLE)
+				synth_retire_push(pool, VK_NULL_HANDLE, NULL, 0u, serial);
+		}
+		pool = VK_NULL_HANDLE;
+		xgpu_vulkan_image_destroy(height_scratch);
+		height_scratch = NULL;
+
+		t_disp_ms = surface_synth_now_ms();
+
+		/* Generate hardware mip chains for albedo (box) and normal+spec (unnormalized vector average ->
+		 * automatic Toksvig length shortening on distant carved slopes while keeping flat footprints 1.0). */
+		for (i = 0u; i < job_count; i++)
+		{
+			xgpu_vulkan_image_make_levels(jobs[i].albedo_map, 1);
+			xgpu_vulkan_image_make_levels(jobs[i].normal_map, 1);
+		}
+
+		if (bench_sync)
+			xgpu_vulkan_wait(xgpu_vulkan_fence());
+		t_end_ms = surface_synth_now_ms();
+
+		/* Register bindless host slots and publish into synth.reconstruct_cache[] only after mips are ready. */
+		for (i = 0u; i < job_count; i++)
+		{
+			uint16_t aslot = xgpu_vulkan_rt_register_host_image(jobs[i].albedo_map, XGPU_VULKAN_RT_HOST_TEX_COLOR);
+			uint16_t nslot = aslot ?
+				xgpu_vulkan_rt_register_host_image(jobs[i].normal_map, XGPU_VULKAN_RT_HOST_TEX_NORMAL) : 0u;
+
+			if (!aslot || !nslot)
+			{
+				if (aslot)
+					xgpu_vulkan_rt_unregister_host_image(jobs[i].albedo_map);
+				if (nslot)
+					xgpu_vulkan_rt_unregister_host_image(jobs[i].normal_map);
+				xgpu_vulkan_image_destroy(jobs[i].albedo_map);
+				xgpu_vulkan_image_destroy(jobs[i].normal_map);
+				jobs[i].albedo_map = NULL;
+				jobs[i].normal_map = NULL;
+				continue;
+			}
+			synth.reconstruct_cache[synth.reconstruct_count].src_base = jobs[i].src_base;
+			synth.reconstruct_cache[synth.reconstruct_count].src_bump = jobs[i].src_bump;
+			synth.reconstruct_cache[synth.reconstruct_count].flags = jobs[i].flags;
+			synth.reconstruct_cache[synth.reconstruct_count].albedo_map = jobs[i].albedo_map;
+			synth.reconstruct_cache[synth.reconstruct_count].normal_map = jobs[i].normal_map;
+			synth.reconstruct_cache[synth.reconstruct_count].albedo_slot = aslot;
+			synth.reconstruct_cache[synth.reconstruct_count].norm_slot = nslot;
+			synth.reconstruct_count++;
+			jobs[i].albedo_map = NULL;
+			jobs[i].normal_map = NULL;
+		}
+		goto attach_materials;
+
+batch_fail:
+		host_logf(HOST_LOG_INFO,
+			"surface_synth: Strike 1 batch_fail (jobs=%u max_dst=%ux%u scratch=%d pool=%d)",
+			job_count, max_dst_w, max_dst_h, height_scratch != NULL, pool != VK_NULL_HANDLE);
+		if (pool != VK_NULL_HANDLE)
+			synth.vkDestroyDescriptorPool(synth.vk_device, pool, NULL);
+		if (hview != VK_NULL_HANDLE)
+			synth.vkDestroyImageView(synth.vk_device, hview, NULL);
+		if (height_scratch)
+			xgpu_vulkan_image_destroy(height_scratch);
+		for (i = 0u; i < job_count; i++)
+		{
+			if (jobs[i].aview != VK_NULL_HANDLE)
+				synth.vkDestroyImageView(synth.vk_device, jobs[i].aview, NULL);
+			if (jobs[i].nview != VK_NULL_HANDLE)
+				synth.vkDestroyImageView(synth.vk_device, jobs[i].nview, NULL);
+			if (jobs[i].albedo_map)
+				xgpu_vulkan_image_destroy(jobs[i].albedo_map);
+			if (jobs[i].normal_map)
+				xgpu_vulkan_image_destroy(jobs[i].normal_map);
+		}
+		return;
+	}
+	else
+	{
+		t0_ms = t_disp_ms = t_end_ms = 0.0;
+	}
+
+attach_materials:
+	/* 4. Attach reconstructed (albedo_slot, norm_slot) to every matching eligible material. */
+	for (mat_id = 0u; mat_id < PBR_MATERIALS_MAX; mat_id++)
+	{
+		struct xgpu_pbr_reconstruct_info info;
+		struct xgpu_vulkan_image *src_base, *src_bump = NULL;
+		const struct xgpu_vulkan_image_description *bdesc, *ndesc = NULL;
+		uint32_t flags = 0u;
+
+		if (synth.reconstruct_attached[mat_id])
+			continue;
+		if (!xgpu_vulkan_lt2_material_reconstruct_info(mat_id, &info))
+			continue;
+		src_base = xgpu_vulkan_rt_material_map(mat_id, XGPU_WORLD_RT_EVAL_MAP_BASE);
+		if (!src_base)
+			continue;
+		bdesc = xgpu_vulkan_image_description(src_base);
+		if (!bdesc)
+			continue;
+		if (info.has_bump && info.bump_uv_matches_base)
+		{
+			src_bump = xgpu_vulkan_rt_material_map(mat_id, XGPU_WORLD_RT_EVAL_MAP_BUMP);
+			ndesc = src_bump ? xgpu_vulkan_image_description(src_bump) : NULL;
+			if (!ndesc || ndesc->type != XGPU_VULKAN_IMAGE_2D ||
+				ndesc->width < 32u || ndesc->height < 32u ||
+				ndesc->width > 1024u || ndesc->height > 1024u ||
+				src_bump == src_base)
+			{
+				src_bump = NULL;
+				ndesc = NULL;
+			}
+		}
+		else if (info.has_bump && !info.bump_uv_matches_base)
+			continue;
+
+		if (src_bump)
+			flags |= 1u;
+		if (src_bump && info.bump_is_dx)
+			flags |= 2u;
+		if (surface_synth_format_is_bc(bdesc->format))
+			flags |= 4u;
+		if (ndesc && surface_synth_format_is_bc(ndesc->format))
+			flags |= 8u;
+		if (info.alpha_tested)
+			flags |= 16u;
+
+		for (i = 0u; i < synth.reconstruct_count; i++)
+		{
+			if (synth.reconstruct_cache[i].src_base == src_base &&
+				synth.reconstruct_cache[i].src_bump == src_bump &&
+				synth.reconstruct_cache[i].flags == flags)
+			{
+				xgpu_vulkan_lt2_materials_attach_reconstructed(mat_id,
+					synth.reconstruct_cache[i].albedo_slot,
+					synth.reconstruct_cache[i].norm_slot);
+				synth.reconstruct_attached[mat_id] = 1u;
+				attached_mats++;
+				break;
+			}
+		}
+	}
+
+	if (job_count > 0u)
+	{
+		host_logf(HOST_LOG_INFO,
+			"surface_synth: Strike 1 reconstructed %u pairs (%u/%u cached, %u mats, %.1f MiPx, %.1f MiB, record=%.2f ms, %s=%.2f ms)",
+			job_count, synth.reconstruct_count, SURFACE_RECONSTRUCT_MAX, attached_mats,
+			(double)total_px / 1048576.0, (double)total_vram / (1024.0 * 1024.0),
+			t_disp_ms - t0_ms, bench_sync ? "gpu_wait_total" : "cpu_total", t_end_ms - t0_ms);
+		synth.reconstruct_logged = 1;
+	}
+
+	if (!pending || ++synth.reconstruct_retry_frames >= SURFACE_ARCH_RETRY_LIMIT)
+	{
+		synth.reconstruct_scan_done = 1;
+		if (synth.reconstruct_count == 0u && !synth.reconstruct_logged)
+		{
+			host_logf(HOST_LOG_INFO,
+				"surface_synth: Strike 1 scan done with 0 pairs (info=%u cad=%u nobase=%u size=%u uv=%u jobs=%u pending=%d budget=%.0f MiB)",
+				dbg_info, dbg_cad, dbg_nobase, dbg_size, dbg_uv, job_count, pending,
+				(double)vram_budget / (1024.0 * 1024.0));
+			synth.reconstruct_logged = 1;
+		}
+	}
+}
+
 /* ---------- Opt-in TRELLIS.2 2K Biome Rock PBR + Per-Rock OSNM (PbrMaterials[4093]) ---------- */
 
 static uint16_t synth_f32_to_f16(float f)
@@ -8917,6 +9741,33 @@ void xgpu_vulkan_surface_synth_reset(void)
 	synth.unsc_bsp_scan_done = 0;
 	synth.unsc_bsp_logged = 0;
 	xgpu_vulkan_lt2_materials_clear_synth_family((uint8_t)XGPU_SCENERY_FAMILY_ARCH);
+	for (p = 0u; p < synth.reconstruct_count; p++)
+	{
+		if (synth.reconstruct_cache[p].albedo_map)
+		{
+			xgpu_vulkan_rt_unregister_host_image(synth.reconstruct_cache[p].albedo_map);
+			xgpu_vulkan_image_destroy(synth.reconstruct_cache[p].albedo_map);
+			synth.reconstruct_cache[p].albedo_map = NULL;
+		}
+		if (synth.reconstruct_cache[p].normal_map)
+		{
+			xgpu_vulkan_rt_unregister_host_image(synth.reconstruct_cache[p].normal_map);
+			xgpu_vulkan_image_destroy(synth.reconstruct_cache[p].normal_map);
+			synth.reconstruct_cache[p].normal_map = NULL;
+		}
+		synth.reconstruct_cache[p].src_base = NULL;
+		synth.reconstruct_cache[p].src_bump = NULL;
+		synth.reconstruct_cache[p].flags = 0u;
+		synth.reconstruct_cache[p].albedo_slot = 0u;
+		synth.reconstruct_cache[p].norm_slot = 0u;
+	}
+	synth.reconstruct_count = 0u;
+	memset(synth.reconstruct_attached, 0, sizeof(synth.reconstruct_attached));
+	synth.reconstruct_scenery_gen = 0u;
+	synth.reconstruct_retry_frames = 0u;
+	synth.reconstruct_scan_done = 0;
+	synth.reconstruct_logged = 0;
+	xgpu_vulkan_lt2_materials_clear_reconstructed();
 	if (synth.trellis_published)
 	{
 		struct xgpu_pbr_material zero_lut;
@@ -9041,6 +9892,7 @@ void xgpu_vulkan_surface_synth_frame(uint64_t frame)
 	surface_synth_bake_terrain_frame();
 	surface_synth_bake_arch_frame();
 	surface_synth_bake_unsc_bsp_frame();
+	surface_synth_reconstruct_frame();
 	surface_synth_publish_trellis_rocks_frame();
 	surface_synth_publish_beach_scan_frame();
 }

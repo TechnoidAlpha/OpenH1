@@ -123,6 +123,24 @@ void xgpu_vulkan_lt2_materials_attach_synth_albedo(uint32_t mat_id, uint16_t alb
 /* Detach and re-bake any materials claimed by synth_family (e.g. on hot shader reload). */
 void xgpu_vulkan_lt2_materials_clear_synth_family(uint8_t synth_family);
 
+/* Strike 1 generic analytical load-time surface reconstruction (lt2_surface_reconstruct.comp):
+ * query eligibility/UV-compatibility and attach reconstructed (albedo_slot, normal+spec slot)
+ * strictly beneath dedicated Track 4 bakers while keeping original alpha_slot intact. */
+struct xgpu_pbr_reconstruct_info
+{
+	uint8_t domain;
+	uint8_t astra_fam;
+	uint8_t has_albedo;
+	uint8_t has_bump;
+	uint8_t bump_is_dx;
+	uint8_t bump_uv_matches_base;
+	uint8_t alpha_tested;
+	uint8_t is_arch;
+};
+int xgpu_vulkan_lt2_material_reconstruct_info(uint32_t mat_id, struct xgpu_pbr_reconstruct_info *out);
+void xgpu_vulkan_lt2_materials_attach_reconstructed(uint32_t mat_id, uint16_t albedo_slot, uint16_t norm_slot);
+void xgpu_vulkan_lt2_materials_clear_reconstructed(void);
+
 /* Install a pre-built synthetic canonical material (e.g. terrain clutter 4080..4083) and
  * protect it from being overwritten by materials_sync_pbr() until map unload/reset. */
 void xgpu_vulkan_lt2_materials_set_synthetic(uint32_t mat_id, const struct xgpu_pbr_material *mat);
