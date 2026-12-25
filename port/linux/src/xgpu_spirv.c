@@ -894,12 +894,12 @@ enum
 	pixel shaders that read it alone: declare_uniforms_world; and past it the
 	enhanced dynamic lights' tint, by the structure's lit by them) */
 	U_WORLD_AO = U_COUNT,
-	U_DYNAMIC_LIGHT_TINT,
+	U_DYNAMIC_LIGHT_TINT, U_DRAW_MATERIAL,
 };
 
 static void declare_uniforms_members(struct module *m, int count)
 {
-	static const unsigned long offsets[U_COUNT + 2] =
+	static const unsigned long offsets[U_COUNT + 3] =
 	{
 		offsetof(struct xgpu_spirv_uniforms, viewport_scale), offsetof(struct xgpu_spirv_uniforms, viewport_offset),
 		offsetof(struct xgpu_spirv_uniforms, point_size), offsetof(struct xgpu_spirv_uniforms, screen_offset),
@@ -916,8 +916,9 @@ static void declare_uniforms_members(struct module *m, int count)
 		offsetof(struct xgpu_spirv_uniforms, visibility_counter), offsetof(struct xgpu_spirv_uniforms, depth_bias),
 		offsetof(struct xgpu_spirv_uniforms, effect_unproject), offsetof(struct xgpu_spirv_uniforms, effect_eye),
 		offsetof(struct xgpu_spirv_uniforms, world_ao), offsetof(struct xgpu_spirv_uniforms, dynamic_light_tint),
+		offsetof(struct xgpu_spirv_uniforms, material),
 	};
-	unsigned int members[U_COUNT + 2], block;
+	unsigned int members[U_COUNT + 3], block;
 	int member;
 
 	for (member = 0; member < count; member++)
@@ -7017,6 +7018,10 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 	static const char *const texture_names[] = { "tex0", "tex1", "tex2", "tex3" };
 	struct module m;
 	struct pixel_state state;
+	BOOL projection = options->linear_target != XGPU_SPIRV_LINEAR_NONE &&
+		options->linear_target != XGPU_SPIRV_LINEAR_ENCODE &&
+		program->stages[0].mode == XGPU_TEXTURE_PROJECT2D &&
+		program->stages[1].mode == XGPU_TEXTURE_PROJECT2D;
 	BOOL environment = program->dynamic_lights == XGPU_DYNAMIC_LIGHTS_ENVIRONMENT;
 	/* (display.ambient_occlusion "world": the light the occlusion found in
 	the world multiplies, at the pixel's position: xgpu.h; none without
@@ -7092,7 +7097,9 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 	state.program = program;
 	state.options = options;
 	module_begin(&m, EXECUTION_MODEL_FRAGMENT);
-	if (world || environment || lt_forward)
+	if (projection)
+		declare_uniforms_members(&m, U_COUNT + 3);
+	else if (world || environment || lt_forward)
 		declare_uniforms_world(&m, environment);
 	else
 		declare_uniforms(&m);
@@ -7742,7 +7749,41 @@ BOOL xgpu_spirv_pixel_shader(const struct xgpu_pixel_program *program, const str
 	}
 	if (options->linear_target != XGPU_SPIRV_LINEAR_NONE && !state.refract_normal &&
 		!options->glass_layer && !options->decal_gbuffer)
+	{
 		result = linearize_result(&m, options->linear_target, result);
+		if (projection)
+		{
+			/* Stage 1 is the unscrolled body/hair UV. Only these two marked
+			 * draws get the filtered scan and data carrier. Keep blend alpha. */
+			unsigned int key = extract(&m, uniform(&m, U_DRAW_MATERIAL, -1), 2);
+			unsigned int body = compare(&m, OP_F_ORD_EQUAL, key, constant_float(&m, -4091.0f));
+			unsigned int hair = compare(&m, OP_F_ORD_EQUAL, key, constant_float(&m, -4092.0f));
+			unsigned int modulated = local(&m, &state.locals, m.t_v4), merge;
+			unsigned int uv, x, y, carrier, data, fade, weight, gain, rgb, shoulder;
+			store(&m, modulated, result);
+			selection_begin(&m, op2(&m, OP_LOGICAL_OR, m.t_bool, body, hair), &merge);
+			uv = pixel_input(&m, &state, state.in_t[1], m.t_v4);
+			x = extract(&m, uv, 0);
+			y = extract(&m, uv, 1);
+			carrier = ext1(&m, GLSL_SIN, m.t_float, fmul(&m, 1, y, constant_float(&m, 804.24772f)));
+			data = ext1(&m, GLSL_SIN, m.t_float, fadd(&m, 1,
+				fmul(&m, 1, x, constant_float(&m, 376.99112f)),
+				fmul(&m, 1, y, constant_float(&m, 182.21237f))));
+			fade = ext3(&m, GLSL_SMOOTH_STEP, m.t_float, constant_float(&m, 0.0012f),
+				constant_float(&m, 0.0037f), ext2(&m, GLSL_F_MAX, m.t_float,
+				op1(&m, OP_FWIDTH, m.t_float, x), op1(&m, OP_FWIDTH, m.t_float, y)));
+			weight = fselect(&m, hair, constant_float(&m, .054f), constant_float(&m, .087f));
+			weight = fmul(&m, 1, weight, fsub(&m, 1, constant_float(&m, 1.f), fade));
+			rgb = xyz(&m, result);
+			shoulder = fmax_scalar(&m, 1, fsub(&m, 1, brightest_of(&m, rgb), constant_float(&m, .52f)), 0.f);
+			gain = fdiv(&m, 1, fadd(&m, 1, constant_float(&m, .974f), fmul(&m, 1, weight,
+				fadd(&m, 1, carrier, fmul(&m, 1, constant_float(&m, .31f), data)))),
+				fadd(&m, 1, constant_float(&m, 1.f), fmul(&m, 1, constant_float(&m, .44f), shoulder)));
+			store(&m, modulated, vec4_of(&m, fscale(&m, 3, rgb, gain), extract(&m, result, 3)));
+			selection_end(&m, merge);
+			result = load(&m, m.t_v4, modulated);
+		}
+	}
 	if (!program->source_blend && XGPU_HDR_SHADER_BLENDS(program->hdr) && !options->glass_layer && !state.refract_normal)
 	{
 		/* (no discard between the interlock's begin and end) */

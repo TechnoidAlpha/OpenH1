@@ -781,7 +781,7 @@ void wh_cabin(vec3 p, bool has_local, mat3 l2w, vec2 s, vec3 base, vec3 normal, 
         vec3 vinyl = vec3(0.019, 0.024, 0.041) * var * (1.0 - 0.57 * channel - 0.32 * shade + 0.12 * cos(stripe * 1.25));
         col = mix(textile, vinyl, dye) * (1.0 - 0.68 * edge - 0.11 * wh_strip(d - 0.94, 0.36, 0.72));
         col += vec3(0.076, 0.071, 0.055) * stitch;
-        rough = mix(0.81, 0.53, dye) + 0.041 * grain + 0.11 * channel;
+        rough = mix(.815, .695, dye) + 0.041 * grain + 0.11 * channel;
         F = vec3(0.018 + 0.016 * dye);
         f90 = mix(vec3(0.36, 0.35, 0.32), vec3(0.46, 0.48, 0.54), dye);
 
@@ -790,7 +790,7 @@ void wh_cabin(vec3 p, bool has_local, mat3 l2w, vec2 s, vec3 base, vec3 normal, 
         col *= 1.0 - 0.23 * wh_strip(d - 0.85, 0.34, 0.92);
         col *= 1.0 - 0.50 * binding;
         col += 0.041 * wh_strip(trim - 1.22, 0.10, 0.12) * wh_strip_aa(fract((u + v) * 0.89) - 0.5, 0.28, 0.10, px_uv * 0.25);
-        rough = mix(rough, 0.56, bound);
+        rough = mix(rough, .641, bound);
         n = wh_tilt_safe(normal, fn,
             dir * (0.40 * exp(-0.55 * (d + 1.3) * (d + 1.3)) - 0.34 * wh_raised(d, 0.74))
             + T * (-0.38 * wh_raised(stripe, 0.61) * ribs - 0.27 * wh_raised(u - 71.3, 1.02))
@@ -1068,7 +1068,7 @@ void wh_frame_steel(vec3 p, bool has_local, mat3 l2w, vec3 axis_l, float margin,
     col += vec3(0.023, 0.024, 0.025) * pressed;
     F = mix(vec3(0.059, 0.064, 0.075), vec3(0.26, 0.27, 0.28), exposed) * (1.0 - 0.76 * seal);
     f90 = mix(vec3(0.76, 0.78, 0.82), vec3(0.92), exposed);
-    rough = clamp(0.461 + 0.098 * oxide + 0.055 * brush + 0.065 * satin - 0.051 * polish - 0.061 * exposed + 0.28 * seal, 0.23, 0.77);
+    rough = clamp(0.398 + 0.121 * oxide + 0.055 * brush + 0.065 * satin - 0.051 * polish - 0.061 * exposed + 0.28 * seal, 0.23, 0.77);
 
     vec4 metal = wh_aggregate(across * 995.0 + a * dot(a, p) * 36.0) * wh_nyquist(995.0, px);
     vec3 m_slope_l = 0.036 * (metal.yzw - a * dot(a, metal.yzw));
@@ -1431,7 +1431,7 @@ void wh_tires_and_rim(vec2 uv, vec3 base, vec3 fn, vec3 shaded_n, vec3 T, vec3 B
         float dust_w = clamp(groove_dust, 0.0, 0.30);
         vec3 dry_dust = vec3(0.072, 0.062, 0.044) * (0.82 + 0.24 * grit.x + 0.16 * grain_mid);
         color = mix(color, dry_dust, dust_w);
-        rough = mix(rough, 0.925, dust_w);
+        rough = clamp(.818+.31*(rough-.72)+.066*dust_w,.78,.88);
         F = mix(F, vec3(0.017, 0.016, 0.014), dust_w);
         f90 = mix(f90, vec3(0.18, 0.17, 0.15), dust_w);
         if (dust_w > 0.02)
@@ -1520,6 +1520,12 @@ void wh_tires_and_rim(vec2 uv, vec3 base, vec3 fn, vec3 shaded_n, vec3 T, vec3 B
             }
         }
 
+        // Turned alloy hub with an oxidized outer lip.
+        float hub = 1.-smoothstep(62.,97.,radius);
+        rough = mix(rough,.349+.033*grain+.021*cloud,.84*hub);
+        F = mix(F,vec3(.247,.259,.274),.67*hub);
+        f90 = mix(f90,vec3(.91),hub);
+        color *= 1.-.36*hub;
         // Ochre soil/rust patina across wheel rim
         color = mix(color, vec3(0.123, 0.059, 0.014), 0.32 * smoothstep(0.04, 0.56, patches + 0.26 * grain - 0.36 * cloud));
         color += vec3(0.021, 0.014, 0.004) * dust + vec3(0.047, 0.042, 0.018) * scuff;
@@ -1661,9 +1667,9 @@ void wh_instruments(int profile, vec2 uv, vec3 base_diff, vec3 base_em, vec3 T, 
         col += vec3(0.018, 0.025, 0.033) * button + 0.022 * rim + 0.016 * stud;
         F = vec3(0.022 + 0.012 * button + 0.018 * on);
         f90 = vec3(0.45 + 0.25 * on);
-        rough = 0.605 - 0.155 * button - 0.19 * on + 0.051 * grain;
+        rough = 0.605 - 0.155 * button - 0.234 * on + 0.051 * grain;
         glow = on * (cell.x == 2.0 ? vec3(0.025, 0.50, 0.086) : vec3(0.38, 0.017, 0.007))
-             * (0.65 + 0.18 * cos(length(q + vec2(0.0, 28.0)) * 0.53));
+             * (0.78 + 0.15 * cos(length(q + vec2(0.0, 28.0)) * 0.53));
         n = wh_tilt_safe(n, fn,
             0.44 * wh_rolled(q, vec2(13.3), 2.3, T, B) * exp(-0.29 * (d + 3.0) * (d + 3.0)) * valid
             + 0.14 * button * (T * q.x + B * q.y) / 11.0);
@@ -1757,7 +1763,7 @@ void warthog_pbr_eval_ex(
         {
             bool is_rim = (fract(uv.x) < 0.72) && (length(vec2(fract(uv.x - 0.2367 + 0.5) - 0.5, fract(uv.y - 0.7588 + 0.5) - 0.5)) < 0.118);
             albedo = is_rim ? vec3(0.088, 0.082, 0.040) : mix(vec3(0.015, 0.016, 0.018), vec3(0.095, 0.072, 0.036), smoothstep(0.01, 0.11, base.r - base.b));
-            rough = is_rim ? 0.52 : 0.74;
+            rough = is_rim ? .425 : .824;
             F = is_rim ? vec3(0.048, 0.046, 0.034) : vec3(0.023);
             f90 = is_rim ? vec3(0.72) : vec3(0.24);
         }
@@ -1840,6 +1846,11 @@ void warthog_pbr_eval_ex(
         f90 = mix(vec3(0.76, 0.78, 0.74), vec3(0.92), chip * 0.60);
         f90 = mix(f90, vec3(0.26), rubber);
 
+        // Intact lacquer and exposed rolled metal share one filtered lobe.
+        float lacquer = clamp(paint*(1.-chip)*(1.-dirt),0.,1.);
+        rough = mix(rough,.401+.022*grain,.64*lacquer);
+        F = mix(F,max(F,vec3(.044)),lacquer);
+        F = mix(F,vec3(.235,.247,.258),.43*clamp(chip,0.,1.));
         // R8 stamped olive side plates & twin recessed panels
         if (st.x > 190.0 && st.x < 282.0 && st.y > 382.0 && st.y < 421.0 && (!has_local || abs(p.y) > 0.355))
         {
@@ -1910,8 +1921,8 @@ void warthog_pbr_eval_ex(
         albedo = pow(max(base, vec3(0.001)), vec3(1.964)) * (1.0 + 0.11 * cloud + 0.11 * patches + 0.18 * grain + 0.13 * brush);
         albedo += vec3(0.007, 0.008, 0.009);
         albedo = mix(albedo, vec3(0.176, 0.166, 0.140), rubbed * 0.67);
-        rough = clamp(0.525 - 0.13 * spec_mask + 0.052 * grain + 0.06 * painted - 0.088 * rubbed, 0.29, 0.71);
-        F = vec3(0.031 + 0.037 * spec_mask + 0.065 * rubbed);
+        rough = clamp(0.464 - 0.134 * spec_mask + 0.052 * grain + 0.06 * painted - 0.088 * rubbed, 0.29, 0.71);
+        F = vec3(0.051 + 0.072 * spec_mask + 0.105 * rubbed);
         f90 = mix(vec3(0.74, 0.76, 0.74), vec3(0.90), wh_sat(spec_mask + rubbed));
         n = wh_tilt_safe(n, fn, T * (0.032 * grain) + B * (0.043 * brush));
     }

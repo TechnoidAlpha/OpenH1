@@ -27,6 +27,7 @@
 #ifndef ARCH_PBR_GLSL
 #define ARCH_PBR_GLSL
 
+#include "pt_thin_film.glsl"
 #include "pt_finish.glsl"
 
 #ifndef PT_MAT_SCENERY_FAMILY_ARCH
@@ -232,6 +233,7 @@ vec3 arch_decode_retail_normal(
 void arch_pbr_eval(
     int quality,
     uint astra_prof,
+    bool cutout,
     bool has_albedo,
     uint albedo_slot,
     bool has_normal,
@@ -242,6 +244,8 @@ void arch_pbr_eval(
     vec2 norm_dx,
     vec2 norm_dy,
     float raw_bump_var,
+    bool has_cad_relief,
+    uint cad_orm_slot,
     bool has_spec_flag,
     vec2 base_uv,
     vec2 dst_dx,
@@ -285,6 +289,7 @@ void arch_pbr_eval(
     bool is_forerunner_wall_metal = (faction == ARCH_FACTION_FORERUNNER) &&
         (archetype == ARCH_MAT_METAL_PANEL || archetype == ARCH_MAT_TRIM_STRIP ||
          archetype == ARCH_MAT_COPPER_ALLOY || archetype == ARCH_MAT_GRATE_CUTOUT);
+    bool retail_is_specular = has_spec_flag || (curated_refl >= 0.20);
 
     // Gently damp normal relief on bright emissive light strips/fixtures so light panels stay crisp.
     float em_peak = max(emission.r, max(emission.g, emission.b));
@@ -382,16 +387,106 @@ void arch_pbr_eval(
     }
 #endif
 
-    // ---------- 2. High-Pass Contrast-Gated Retail Albedo Sobel (Panel Seams Only, Zero Grime Lumps) ----------
+    // ---------- 2. High-Pass Contrast-Gated Retail Albedo Sobel (or 2K CAD POM + Cavity AO when available) ----------
     vec2 bevel_slope = vec2(0.0);
     float seam_depth = 0.0;
     float edge_ridge = 0.0;
     float relief_w   = 0.0;
     float alb_res_att = 1.0;
     float var_bevel  = 0.0;
+    float cad_ao     = 1.0;
+    float cad_pom_ao = 1.0;
+    vec3  cad_pom_n  = retail_shaded_n;
+    vec3  cad_pom_rgb = retail_bump_rgb;
 
 #ifdef HIT_TEXTURES
-    if (quality >= 2 && has_albedo && has_derivs)
+    if (has_cad_relief && cad_orm_slot > 0u && cad_orm_slot < HIT_TEXTURES)
+    {
+        vec2 cad_uv = base_uv;
+        // 5-step contravariant 2K CAD Parallax Occlusion Mapping on primary rays (gives vents,
+        // grooves, slots & column recesses real 3D depth without distorting Bungie's retail albedo!)
+        if (quality >= 2 && has_derivs && has_normal && normal_slot > 0u && normal_slot < HIT_TEXTURES && cam_dist < 14.0)
+        {
+            float dist_fade = 1.0 - smoothstep(8.0, 14.0, cam_dist);
+            float ndv = dot(geo_n, view_dir);
+            float area_sign = dot(geo_n, cross(dpx, dpy));
+            if (dist_fade > 0.01 && ndv > 0.08 && abs(area_sign) > 1.0e-18)
+            {
+                vec3 dp2perp = cross(dpy, geo_n);
+                vec3 dp1perp = cross(geo_n, dpx);
+                float inv_area = 1.0 / area_sign;
+                vec3 grad_u = (dp2perp * dst_dx.x + dp1perp * dst_dy.x) * inv_area;
+                vec3 grad_v = (dp2perp * dst_dx.y + dp1perp * dst_dy.y) * inv_area;
+
+                float depth_wu = (cutout ? 0.0020 : (retail_is_specular ? 0.0062 : 0.0042)) * dist_fade * em_damp;
+                float inv_ndv = 1.0 / max(ndv, 0.38);
+                vec2 max_shift = vec2(dot(grad_u, -view_dir), dot(grad_v, -view_dir)) * (depth_wu * inv_ndv);
+                float shift_len = length(max_shift);
+                if (shift_len > 0.035)
+                    max_shift *= 0.035 / shift_len;
+
+                if (shift_len > 1.0e-5)
+                {
+                    const int POM_STEPS = 5;
+                    float step_z = 1.0 / float(POM_STEPS);
+                    vec2 step_uv = max_shift * step_z;
+                    vec2 tex_sz = vec2(textureSize(hit_textures[nonuniformEXT(normal_slot)], 0));
+                    float fp_px = max(length(dst_dx * tex_sz), length(dst_dy * tex_sz));
+                    float pom_lod = clamp(log2(max(fp_px, 1.0)), 0.0, 2.5);
+
+                    float cur_z = 1.0;
+                    vec2 cur_uv = base_uv;
+                    float prev_h = textureLod(hit_textures[nonuniformEXT(normal_slot)], cur_uv, pom_lod).a;
+                    float prev_z = 1.0;
+                    float hit_h = prev_h;
+
+                    for (int i = 0; i < POM_STEPS; i++)
+                    {
+                        if (cur_z <= prev_h)
+                            break;
+                        prev_z = cur_z;
+                        cur_z -= step_z;
+                        cur_uv += step_uv;
+                        float cur_h = textureLod(hit_textures[nonuniformEXT(normal_slot)], cur_uv, pom_lod).a;
+                        if (cur_h >= cur_z)
+                        {
+                            float d_after  = cur_h - cur_z;
+                            float d_before = prev_z - prev_h;
+                            float w = clamp(d_after / max(d_after + d_before, 1.0e-5), 0.0, 1.0);
+                            cur_uv -= step_uv * w;
+                            hit_h = mix(cur_h, prev_h, w);
+                            break;
+                        }
+                        prev_h = cur_h;
+                        hit_h = cur_h;
+                    }
+
+                    cad_uv = cur_uv;
+                    float depth_below = clamp(0.60 - hit_h, 0.0, 0.55);
+                    cad_pom_ao = clamp(1.0 - depth_below * 0.42 * dist_fade, 0.72, 1.0);
+                    vec3 pom_rgb = textureGrad(hit_textures[nonuniformEXT(normal_slot)], cad_uv, dst_dx, dst_dy).rgb;
+                    cad_pom_rgb = pom_rgb;
+                    cad_pom_n = arch_decode_retail_normal(pom_rgb, true, geo_n, dpx, dpy, dst_dx, dst_dy, tbn);
+                }
+            }
+        }
+
+        vec4 cad_orm;
+        if (quality >= 2 && has_derivs)
+            cad_orm = textureGrad(hit_textures[nonuniformEXT(cad_orm_slot)], cad_uv, dst_dx, dst_dy);
+        else
+        {
+            float lod_bias = clamp(log2(max(cone_width * 220.0, 1.0)), 0.0, 7.0);
+            cad_orm = textureLod(hit_textures[nonuniformEXT(cad_orm_slot)], cad_uv, lod_bias);
+        }
+        cad_ao = clamp(cad_orm.r, 0.22, 1.0);
+        // Subtle crevice AO on matte weathered exteriors (never black wireframe lines!);
+        // crisp recessed louver/groove depth on specular interior Forerunner & Covenant alloy.
+        float cad_recess = clamp((0.92 - cad_ao) * 1.45, 0.0, 1.0);
+        seam_depth = cad_recess * (retail_is_specular ? 0.90 : 0.36);
+        relief_w   = em_damp;
+    }
+    else if (quality >= 2 && has_albedo && has_derivs)
     {
         float sobel_fade = 1.0 - smoothstep(14.0, 28.0, cam_dist);
         if (sobel_fade > 0.01)
@@ -474,6 +569,21 @@ void arch_pbr_eval(
         float bump_att = (archetype == ARCH_MAT_CONCRETE_STONE || archetype == ARCH_MAT_MATTE_STRUCT)
             ? 0.25 : 0.45;
 
+        if (has_cad_relief)
+        {
+            // Razor-sharp 2048px Toksvig-mipped CAD normal (with 5-step POM shift on primary):
+            // Keep matte weathered exterior monoliths subtly chiseled (0.44) and interior alloy crisp (0.78).
+            vec3 cad_tan = cad_pom_n - geo_n * dot(cad_pom_n, geo_n);
+            bump_att = (retail_is_specular ? 0.78 : 0.44) * em_damp;
+            edge_ridge = clamp(length(cad_tan) * 1.55, 0.0, 1.0) *
+                smoothstep(0.55, 0.85, cad_ao) * (retail_is_specular ? 0.72 : 0.16);
+            n_out = geo_n + cad_tan * bump_att;
+            vec3 cad_t = (cad_pom_rgb * 255.0 - vec3(128.0)) * (1.0 / 127.0);
+            // Match retail dead-zone (0.035) so flat brushed interior floor plates keep crisp grazing reflections!
+            var_bump_mip = (bump_att * bump_att) * max(1.0 - dot(cad_t, cad_t) - 0.035, 0.0);
+        }
+        else
+        {
 #ifdef HIT_TEXTURES
         if (quality >= 2 && has_derivs && normal_slot > 0u && normal_slot < HIT_TEXTURES)
         {
@@ -541,6 +651,7 @@ void arch_pbr_eval(
         // Dead-zoned sub-pixel mip Toksvig variance: strips DXT 5:6:5 mip-0 quantization noise (< 0.035)
         // while capturing true mip-1+ normal shortening at mid/far distance (primary & secondary parity).
         var_bump_mip = (bump_att * bump_att) * max(raw_bump_var - 0.035, 0.0);
+        }
     }
 
     if (quality >= 2)
@@ -612,7 +723,8 @@ void arch_pbr_eval(
     // ---------- 4. Cavity AO & Retail Albedo Preservation (NEVER Repaint Bungie!) ----------
     float retail_ao = mix(1.0, 0.68, seam_depth * relief_w);
     float lut_ao_w  = (archetype == ARCH_MAT_CONCRETE_STONE || is_biomass) ? 0.55 : 0.38;
-    float total_ao  = clamp(retail_ao * mix(1.0, lut_ao, lut_ao_w), 0.52, 1.0);
+    float total_ao  = clamp(retail_ao * mix(1.0, lut_ao, lut_ao_w) *
+        mix(1.0, cad_pom_ao, retail_is_specular ? 0.85 : 0.45), 0.45, 1.0);
 
     // Subtle micro-grain albedo breakup from LUT (stronger on flat concrete/stone roofs, delicate on metals)
     float lut_alb_w = (archetype == ARCH_MAT_CONCRETE_STONE) ? 0.38
@@ -630,7 +742,6 @@ void arch_pbr_eval(
     // Smooth linear specular mask (eliminates legacy pow(mask * bump_alpha, 2.2) double-gamma killer!).
     // Honor Bungie's retail reflection/specular intent: when a senv tag has NO specular/cubemap AND
     // is NOT curated metallic in materials.toml, never fabricate mirror-chrome metalness.
-    bool retail_is_specular = has_spec_flag || (curated_refl >= 0.20);
     float smask = has_spec_flag
         ? smoothstep(0.06, 0.88, clamp(raw_spec_mask, 0.0, 1.0))
         : (curated_refl >= 0.20 ? 0.65 : 0.15);
@@ -948,6 +1059,60 @@ void arch_pbr_eval(
         out_roughness=mix(out_roughness,target,finish_w);
     }
 
+    // Measured material response on opaque, unlit metal sheets only.
+    // Keep authored recess finishes and the shared specular AA below.
+    float arch_film = 0.;
+    if (faction <= ARCH_FACTION_COVENANT && archetype <= ARCH_MAT_COPPER_ALLOY &&
+        archetype != ARCH_MAT_CONCRETE_STONE && !cutout && em_peak <= 0. &&
+        !has_finish_recess && finish_w > 0.)
+    {
+        float y = dot(t0_rgb, vec3(.25,.625,.125));
+        float groove = clamp(seam_depth*relief_w + .58*(1.-smoothstep(.055,.24,y)),0.,1.);
+        float ridge = edge_ridge*relief_w;
+        float trim = archetype == ARCH_MAT_TRIM_STRIP ? 1. : ridge;
+        float wear = 0.;
+        if (geo_n.z > .86)
+        {
+            float runner = 1.-smoothstep(.14,.46,abs(fract(base_uv.x)-.5));
+            wear = smoothstep(.86,.96,geo_n.z)*runner*(1.-groove);
+        }
+        float finish_r, finish_m;
+        if (faction == ARCH_FACTION_FORERUNNER)
+        {
+            // Two integer-frequency passes along the rolling direction.
+            float pixel = max(abs(dst_dx.y),abs(dst_dy.y));
+            float fade = quality>=2 && has_derivs ? 1.-smoothstep(.18,.48,192.*pixel) : 0.;
+            float grain = fade*(.63*sin(1206.37158*base_uv.y)+.37*sin(760.26542*base_uv.y));
+            float copper = archetype==ARCH_MAT_COPPER_ALLOY ? 1. : 0.;
+            finish_r = .429+.027*copper+.021*grain-.082*trim-.089*wear;
+            finish_r = mix(finish_r,.705,groove);
+            finish_m = (.66+.15*trim+.06*wear)*(1.-.78*groove);
+            vec3 alloy = mix(vec3(.45,.48,.53),vec3(.565,.341,.175),copper);
+            alloy_f0 = mix(alloy_f0,alloy,.38*finish_w*(1.-groove));
+        }
+        else
+        {
+            float purple = smoothstep(.018,.122,t0_rgb.b-t0_rgb.g);
+            float silver = (1.-purple)*smoothstep(.32,.68,y);
+            float tread = max(groove,(1.-smoothstep(.095,.255,y))*(1.-purple));
+            float contour = sin(37.699112*base_uv.y+.74*cos(12.566371*base_uv.x));
+            finish_r = mix(.383-.062*purple+.021*contour-.045*wear,.257,silver);
+            finish_r = mix(finish_r,.805,tread);
+            finish_m = mix(.51+.13*purple,.86,silver)*(1.-tread);
+            vec3 tint = mix(vec3(.275,.175,.455),vec3(.57,.596,.635),silver);
+            alloy_f0 = mix(alloy_f0,tint,finish_w*(.33*purple+.62*silver));
+            arch_film = .165*finish_w*purple*(1.-tread)*(1.-silver);
+        }
+        total_ao *= 1.-.255*finish_w*groove;
+        if (retail_is_specular)
+            metal_w = mix(metal_w,finish_m,finish_w*(.55+.45*smask));
+        out_roughness = mix(out_roughness,finish_r,finish_w);
+    }
+
+    // Subtle 2K CAD bevel edge-catch micro-polish (only on machined specular edges; matte recesses stay rough)
+    if (has_cad_relief && edge_ridge > 0.01)
+        out_roughness = clamp(out_roughness - 0.055 * edge_ridge, r_floor, r_ceil);
+
     // Exact combined Kaplanyan-Hill (2016) + Toksvig normal-variance specular AA over the FINAL
     // combined normal (geometry curvature + retail bump Jacobian + dead-zoned mip variance +
     // Sobel bevel curvature + dual-scale LUT slope variance): alpha'^2 = alpha^2 + min(2 * var, cap).
@@ -978,6 +1143,9 @@ void arch_pbr_eval(
     out_f0      = clamp(mix(diel_f0, alloy_f0, eff_metal) * spec_ao, vec3(0.0), vec3(1.0));
     out_f90     = clamp(mix(diel_f90, alloy_f90, eff_metal) * graz_ao, vec3(0.0), vec3(1.0));
     out_diffuse = max(base_col * (1.0 - eff_metal * cond_diff_atten) * total_ao, vec3(0.0));
+    if (arch_film > .002 && out_roughness < .46)
+        pt_thin_film_apply(out_f0,out_f90,clamp(dot(n_out,view_dir),0.,1.),332.,1.46,
+                           arch_film*(1.-smoothstep(.33,.46,out_roughness)));
     out_normal  = n_out;
 }
 

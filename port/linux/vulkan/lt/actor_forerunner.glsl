@@ -1,5 +1,7 @@
 #ifndef ACTOR_FORERUNNER_GLSL
 #define ACTOR_FORERUNNER_GLSL
+#include "pt_thin_film.glsl"
+
 #ifndef PT_MAT_SCENERY_FAMILY_FORERUNNER
 #define PT_MAT_SCENERY_FAMILY_FORERUNNER 33u
 #endif
@@ -45,6 +47,18 @@ void fr_eval(PbrEvalContext ctx,PbrMatHot hot,PbrMatCold cold,vec2 uv,vec2 dx,ve
     uint tag=uint(round(255.*pbr_texel(hot.orm_slot,tag_uv,vec2(0),vec2(0),true).a));
     fr_finish(base,orm,tag,ctx.inst_si,cold.emission_scale,
               s.diffuse,s.f0,s.f90,s.emission,s.roughness);
+    if(hot.astra_prof==0u){
+        if((tag>>5u)==4u){
+            s.emission*=vec3(.62,.84,1.13);
+            s.roughness=.166;
+        }
+        if((tag>>5u)==0u || (tag>>5u)==3u){
+            vec2 q=fract(uv)*512.;
+            float r=min(length((q-vec2(342.,108.))/vec2(34.,35.)),length(q-vec2(427.,107.))/23.);
+            float rim=1.-smoothstep(.055,.22,abs(r-1.08));
+            if(rim>.001) pt_thin_film_apply(s.f0,s.f90,abs(dot(ctx.view_dir,ctx.geo_n)),359.,1.47,.34*rim);
+        }
+    }
     s.authored_rough=true;
     s.disable_toksvig=true;
     if(!secondary_diffuse){

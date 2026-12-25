@@ -1844,7 +1844,10 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 
 	/* 2K CAD synthesized albedo override (clean opaque hero BSP tiles; alpha-tested & burn variants keep retail) */
 	if (materials.pbr_synth_albedo[mid] != 0u && (flags & PBR_MAT_ALPHA_TESTED) == 0u)
+	{
 		albedo_slot = materials.pbr_synth_albedo[mid];
+		channel_flags |= PBR_CHAN_SYNTH_ALBEDO;
+	}
 
 	/* Alpha-test cutout map slot */
 	if (has_mat && ev->alpha_map != 0u && ev->alpha_map < XGPU_WORLD_RT_TEXTURES)
@@ -1863,7 +1866,9 @@ static void materials_bake_canonical_pbr_one(uint32_t mid)
 		flags |= PBR_MAT_HAS_DETAIL2_MAP;
 	if (micro_slot != 0u)
 		flags |= PBR_MAT_HAS_MICRO_MAP;
-	if ((flags & (PBR_MAT_HAS_CURATED_REFL | PBR_MAT_HAS_ORM_MAP)) != 0u)
+	if ((flags & PBR_MAT_HAS_CURATED_REFL) != 0u ||
+		((flags & PBR_MAT_HAS_ORM_MAP) != 0u &&
+		 !(astra_fam == XGPU_SCENERY_FAMILY_ARCH && (flags & PBR_MAT_ORM_IS_SYNTH) != 0u)))
 		flags |= PBR_MAT_HAS_SPECULAR;
 	if (emit_rad[0] > 0.0f || emit_rad[1] > 0.0f || emit_rad[2] > 0.0f)
 		flags |= PBR_MAT_HAS_RADIOSITY_EMIT;

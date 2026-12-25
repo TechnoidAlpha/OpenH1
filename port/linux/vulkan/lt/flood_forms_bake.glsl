@@ -66,10 +66,19 @@ void ff_bake(uint p,vec2 uv,vec4 b,vec3 m,vec4 l,vec4 r,vec4 u,vec4 d,
     }else if(z==4u){
         slope=.29*grad+.012*vec2(grit,fiber);rough=.413-.094*m.g+.017*grit;
     }else if(z==5u){
-        slope=.29*grad+.029*vec2(.24,1.)*fiber;rough=.528+.037*grit;
+        slope=.29*grad+.029*vec2(.24,1.)*fiber;rough=(p==3u?.338:.528)+.037*grit;
     }else if(z==6u){
-        slope=.23*grad;rough=.415+.028*grit;
+        slope=.23*grad;rough=(p==3u?.36:.415)+.022*grit;
     }else if(z==7u){slope=vec2(0);rough=.65;ao=1.;}
+    // Bake a perturbed cellular slope only into living tissue. The point
+    // tag keeps dry scrap, horn, fabric and cutout texels out of the lobe.
+    if (z>=1u && z<=4u){
+        vec2 v=q*.185+.135*sin(q.yx*.36);
+        vec2 cell=fract(v)-.5;
+        float w=1.-smoothstep(.04,.248,dot(cell,cell));
+        slope+=.17*w*cell;
+        rough=clamp(.78*rough+.024-.026*w,.24,.378);
+    }
     enc=vec4((normalize(vec3(slope*vec2(1.,-1.),1.))*127.+128.)/255.,0.);
     orm=vec4(ao,rough,0.,float(z*32u)/255.);
 }

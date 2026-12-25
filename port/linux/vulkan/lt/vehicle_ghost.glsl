@@ -1,3 +1,4 @@
+#include "pt_thin_film.glsl"
 // VEHICLE_GHOST.GLSL
 //
 // Type-32 RAV Covenant Ghost R7 physically pure procedural PBR finish
@@ -911,7 +912,10 @@ void ghost_pbr_eval(
         spec = vec3(sp * 0.965, sp, sp * 1.035);
         rough = 0.472 + 0.024 * pad_m - 0.075 * rail_m - 0.137 * steel + 0.194 * trench - 0.083 * welt
               + 0.024 * fine_g + 0.032 * mid_g + 0.029 * scrape;
-        coat = 0.043 + 0.205 * steel + 0.098 * rail_m;
+        float pad = 1.-clamp(steel+rail_m,0.,1.);
+        rough = mix(rough,.704+.03*fleck,pad);
+        spec = mix(spec,vec3(.032),pad);
+        coat = .205*steel+.098*rail_m;
     }
     else if (is_rail)
     {
@@ -1191,11 +1195,6 @@ void ghost_pbr_eval(
             n = normalize(mix(geo_n, n, 0.5));
     }
 
-    // Exact r7/finish.glsl lines 44-48: iridescent blue-violet pearl flake + clearcoat response.
-    float oblique = 1.0 - clamp(dot(view_dir, n), 0.0, 1.0);
-    F += pearl_w * mix(vec3(0.011, 0.002, 0.017), vec3(0.004, 0.048, 0.082), smoothstep(0.12, 0.94, oblique));
-    albedo *= mix(vec3(1.0), vec3(0.61, 1.09, 1.22), pearl_w * oblique * oblique);
-
     // Fold dielectric clearcoat into effective single-lobe PT GGX (preserving energy & sharp film highlight).
     float coat_amt = clamp(coat, 0.0, 1.0);
     float coat_r = clamp(0.14 + 0.30 * rough, 0.12, 0.34);
@@ -1216,6 +1215,10 @@ void ghost_pbr_eval(
     out_rough = clamp(eff_rough, 0.115, 0.96);
     out_f0 = clamp(eff_f0, vec3(0.008), vec3(0.95));
     out_f90 = eff_f90;
+    float filmCoverage = clamp(pearl_w,0.,1.)*(1.-smoothstep(.04,.18,em_mask));
+    if (filmCoverage>.005 && dot(out_emission,out_emission)<1.e-6)
+        pt_thin_film_apply(out_f0,out_f90,clamp(dot(out_n,view_dir),0.,1.),321.,1.46,
+                           0.47*min(filmCoverage,1.));
 }
 
 #endif // VEHICLE_GHOST_GLSL

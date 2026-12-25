@@ -1,3 +1,4 @@
+#include "pt_thin_film.glsl"
 // VEHICLE_BANSHEE.GLSL
 //
 // Type-26 GSA Covenant Banshee R3 physically pure procedural PBR finish
@@ -1122,6 +1123,9 @@ void banshee_pbr_eval_ex(
         {
             float cold = smoothstep(0.035, 0.14, color.b - color.r) * smoothstep(0.02, 0.145, color.g - color.r);
             float violet = smoothstep(0.04, 0.174, color.b - color.g);
+            float consoleMatte = profile==BANSHEE_PROFILE_BURNED ? 0. : 1.-max(cold,violet);
+            rough = mix(rough,.66+.03*brush,consoleMatte);
+            coatAmount *= 1.-consoleMatte;
             emission = max(emission, vec3(0.004, 0.039, 0.076) * cold * cold
                 + vec3(0.008, 0.0008, 0.026) * violet * violet);
         }
@@ -1133,7 +1137,7 @@ void banshee_pbr_eval_ex(
         float flute_i = cos(at.x * 1.15);
         albedo = vec3(0.014, 0.015, 0.020) * (1.0 + 0.26 * flute_i * detail_aa + 0.22 * field.x);
         F = mix(vec3(0.082, 0.088, 0.104), vec3(0.022), deep);
-        rough = mix(0.49 + 0.05 * brush, 0.72, deep);
+        rough = mix(.433+.047*brush,.76,deep);
         coatAmount = 0.0;
     }
     else if (profile == BANSHEE_PROFILE_THRUSTER)
@@ -1194,6 +1198,10 @@ void banshee_pbr_eval_ex(
     out_rough = clamp(eff_rough, 0.115, 0.96);
     out_f0 = clamp(eff_f0, vec3(0.008), vec3(0.95));
     out_f90 = eff_f90;
+    float filmCoverage = (profile==BANSHEE_PROFILE_HULL || profile==BANSHEE_PROFILE_CANOPY) ? painted*coat_amt*(1.-smoothstep(.03,.18,mask.g)) : 0.;
+    if (filmCoverage>.005 && dot(out_emission,out_emission)<1.e-6)
+        pt_thin_film_apply(out_f0,out_f90,clamp(dot(out_n,view_dir),0.,1.),336.,1.46,
+                           0.65*min(filmCoverage,1.));
 }
 
 // Clean unified entry point matching ghost_pbr_eval(...) 1-for-1.

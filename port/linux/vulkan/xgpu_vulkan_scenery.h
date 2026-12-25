@@ -484,9 +484,20 @@ int xgpu_vulkan_scenery_classify_arch_shader(const char *name, uint32_t eval_bit
 
 /* Hero UNSC Pillar of Autumn BSP tile profiles (10 seamless 2K normal+height / ORM+albedo_mod
  * pairs baked on-demand when present in a10/d40; evaluated with 5-step POM in arch_pbr.glsl). */
-#define XGPU_HERO_BSP_UNSC_COUNT 10u
-#define XGPU_HERO_BSP_UNSC_NONE  0xFFFFFFFFu
+/* Hero Architectural BSP 2K CAD-Tile Registry (UNSC 0..9, Forerunner 10..19, Covenant 20..27).
+ * Mapped strictly to Bungie's retail BSP shader paths; baked on-demand per map load via ONE
+ * generic metadata-driven GPU CAD baker (lt2_surface_bake_bsp_cad.comp + rt_bsp_cad_meta.h). */
+#define XGPU_HERO_BSP_UNSC_COUNT       10u
+#define XGPU_HERO_BSP_FORERUNNER_BASE  10u
+#define XGPU_HERO_BSP_FORERUNNER_COUNT 10u
+#define XGPU_HERO_BSP_COVENANT_BASE    20u
+#define XGPU_HERO_BSP_COVENANT_COUNT   8u
+#define XGPU_HERO_BSP_FORERUNNER_NARROW_EXT 28u
+#define XGPU_HERO_BSP_TOTAL_COUNT      29u
+#define XGPU_HERO_BSP_UNSC_NONE        0xFFFFFFFFu
+#define XGPU_HERO_BSP_NONE             0xFFFFFFFFu
 uint32_t xgpu_vulkan_scenery_hero_bsp_unsc_profile(const char *name, int *out_is_burn);
+uint32_t xgpu_vulkan_scenery_hero_bsp_profile(const char *name, int *out_is_burn);
 
 /* Return 1 if shader name is a walkable ground/terrain shader for rock contact. */
 int xgpu_vulkan_scenery_is_ground_shader(const char *name);

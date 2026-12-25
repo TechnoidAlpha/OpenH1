@@ -1,3 +1,4 @@
+#include "pt_thin_film.glsl"
 // VEHICLE_WRAITH.GLSL
 //
 // Type-25 Assault Gun Carriage Covenant Wraith R4 physically pure procedural PBR
@@ -1497,6 +1498,8 @@ void wraith_pbr_eval(
     vec3 eff_f0 = mix(F, max(F, vec3(0.042) + 0.64 * F), coat_amt);
     vec3 eff_f90 = mix(vec3(1.0), vec3(0.84, 0.93, 1.0), clamp(shell * 0.30, 0.0, 0.32));
 
+    if (profile==WRAITH_PROFILE_METAL && ctl_g<.04)
+        eff_rough = max(eff_rough,.435);
     // Preserve any stock engine emission floor where active.
     if (ctl_g > 0.12)
         emission = max(emission, base_em);
@@ -1507,6 +1510,10 @@ void wraith_pbr_eval(
     out_rough = clamp(eff_rough, 0.115, 0.96);
     out_f0 = clamp(eff_f0, vec3(0.008), vec3(0.95));
     out_f90 = eff_f90;
+    float filmCoverage = shell*coat_amt*(1.-abraded)*(1.-smoothstep(.03,.16,ctl_g));
+    if (filmCoverage>.005 && dot(out_emission,out_emission)<1.e-6)
+        pt_thin_film_apply(out_f0,out_f90,clamp(dot(out_n,view_dir),0.,1.),386.,1.46,
+                           0.72*min(filmCoverage,1.));
 }
 
 #endif // VEHICLE_WRAITH_GLSL

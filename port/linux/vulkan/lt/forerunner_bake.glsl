@@ -46,6 +46,22 @@ void fr_bake(uint p,vec2 uv,vec4 b,vec3 m,vec4 l,vec4 r,vec4 u,vec4 d,
         rough=(z==0u?.405:z==2u?.513:.377)-.097*m.r+.021*grain;
         metal=z==0u?.87:z==2u?.68:.76;
     }
+    if(p==0u && z<4u){
+        vec2 delta=(q-vec2(342.,108.))/vec2(34.,35.);
+        vec2 small=(q-vec2(427.,107.))/23.;
+        if(dot(small,small)<dot(delta,delta))delta=small;
+        float radial=length(delta);
+        float bezel=1.-smoothstep(.055,.22,abs(radial-1.08));
+        vec2 axis=delta/max(.01,radial);
+        slope+=.134*bezel*axis*sin((radial-1.08)*22.);
+        if(z==1u){
+            ao*=.79;
+            rough=.613-.044*m.r;
+        }else{
+            slope+=vec2(.003,.017)*grain;
+            rough=mix(rough,.279+.017*grain,bezel);
+        }
+    }
     enc=vec4((normalize(vec3(clamp(slope,-.62,.62)*vec2(1.,-1.),1.))*127.+128.)/255.,0.);
     orm=vec4(ao,rough,metal,(float(32u*z)+round(lamp*31.))/255.);
 }

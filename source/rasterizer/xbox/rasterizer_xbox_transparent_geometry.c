@@ -3972,8 +3972,27 @@ void rasterizer_transparent_geometry_group_draw(
 							continue;
 					}
 
+#ifdef HALO_VULKAN
+					/* Reuse the scoped eight-float draw override. No new stream words. */
+					if (group->shader->base.type == _shader_type_transparent_generic &&
+						!TEST_FLAG(group->geometry_flags, _rasterizer_geometry_sky_bit))
+					{
+						extern int halo_projection_sheet(void const *);
+						int sheet = halo_projection_sheet(group->shader);
+						if (sheet)
+						{
+							float params[8] = {0};
+							params[2] = -4090.0f - (float)sheet;
+							halo_sky_planet_draw(params);
+						}
+					}
+#endif
 					rasterizer_set_pixel_shader(&pixel_shader);
 					rasterizer_transparent_geometry_group_draw__internal(group, FALSE);
+#ifdef HALO_VULKAN
+					if (group->shader->base.type == _shader_type_transparent_generic)
+						halo_sky_planet_draw(NULL);
+#endif
 					if (TEST_FLAG(group->geometry_flags, _rasterizer_geometry_sky_bit))
 						halo_sky_planet_draw(NULL); /* port: (drawn) */
 					{

@@ -2040,6 +2040,96 @@ uint32_t xgpu_vulkan_scenery_hero_bsp_unsc_profile(const char *name, int *out_is
 	return prof;
 }
 
+/* Unified all-faction Hero BSP 2K CAD-tile profile classifier:
+ *   0..9   : UNSC Pillar of Autumn / Maw (a10, d40 — 10/10 complete via Wave 12A)
+ *   10..19 : Forerunner structures (b30, b40, c10, c20, c40 — 10/10 exact routing via Wave 12B)
+ *   20..27 : Covenant ship interiors (a50, c20 — reserved for Wave 12C) */
+uint32_t xgpu_vulkan_scenery_hero_bsp_profile(const char *name, int *out_is_burn)
+{
+	char folded[256];
+	uint32_t prof;
+
+	if (out_is_burn)
+		*out_is_burn = 0;
+	if (!name || !name[0])
+		return XGPU_HERO_BSP_NONE;
+
+	prof = xgpu_vulkan_scenery_hero_bsp_unsc_profile(name, out_is_burn);
+	if (prof != XGPU_HERO_BSP_UNSC_NONE)
+		return prof;
+
+	scenery_fold_copy(name, folded, sizeof(folded));
+	if (strncmp(folded, "levels/", 7) != 0)
+		return XGPU_HERO_BSP_NONE;
+
+	/* Wave 12B exact Forerunner shader path routing (profiles 10..19):
+	 * ALWAYS preserve Bungie's authentic weathered retail albedo + Halo detail_map (*out_is_burn = 1)
+	 * so ancient rain streaks, mineral staining, bronze seams, and moss stay 100% intact while
+	 * arch_pbr_eval() upgrades geometric relief, cavity AO, and bevel highlights to 2K CAD precision! */
+	if (out_is_burn)
+		*out_is_burn = 1;
+	if (strcmp(folded, "levels/b30/shaders/metal flat generic") == 0)
+		return XGPU_HERO_BSP_FORERUNNER_BASE + 0u;
+	if (strcmp(folded, "levels/b30/shaders/metal plate floor") == 0 ||
+		strcmp(folded, "levels/b30/shaders/metal plate floor ext") == 0 ||
+		strcmp(folded, "levels/b40/shaders/b40_metal plate floor ext") == 0)
+		return XGPU_HERO_BSP_FORERUNNER_BASE + 1u;
+	if (strcmp(folded, "levels/b30/shaders/metal strips wide") == 0)
+		return XGPU_HERO_BSP_FORERUNNER_BASE + 2u;
+	if (strcmp(folded, "levels/b30/shaders/metal strips narrow") == 0)
+		return XGPU_HERO_BSP_FORERUNNER_BASE + 3u;
+	if (strcmp(folded, "levels/b30/shaders/metal strips narrow ext") == 0 ||
+		strcmp(folded, "levels/b40/shaders/b40_metal strips narrow ext") == 0)
+		return XGPU_HERO_BSP_FORERUNNER_NARROW_EXT;
+	if (strcmp(folded, "levels/b30/shaders/metal panels generic ext") == 0 ||
+		strcmp(folded, "levels/b40/shaders/b40_panels generic ext") == 0)
+		return XGPU_HERO_BSP_FORERUNNER_BASE + 4u;
+	if (strcmp(folded, "levels/c20/shaders/metal flat generic-copper") == 0 ||
+		strcmp(folded, "levels/c20/shaders/metal flat generic-copper a") == 0)
+		return XGPU_HERO_BSP_FORERUNNER_BASE + 5u;
+	if (strcmp(folded, "levels/b40/shaders/b40_cliffmetal") == 0)
+		return XGPU_HERO_BSP_FORERUNNER_BASE + 6u;
+	if (strcmp(folded, "levels/b30/shaders/metal strips wide a") == 0)
+		return XGPU_HERO_BSP_FORERUNNER_BASE + 7u;
+	if (strcmp(folded, "levels/b30/shaders/metal panels generator") == 0 ||
+		strcmp(folded, "levels/b40/shaders/b40_metal panels generator") == 0 ||
+		strcmp(folded, "levels/b40/shaders/b40_generator broken") == 0)
+		return XGPU_HERO_BSP_FORERUNNER_BASE + 8u;
+	if (strcmp(folded, "levels/c20/shaders/metal panels generator-copper") == 0)
+		return XGPU_HERO_BSP_FORERUNNER_BASE + 9u;
+
+	/* Wave 12C exact Covenant ship interior shader path routing (profiles 20..27, a50 & d20):
+	 * Preserve Bungie's retail burgundy/purple micro-circuitry, glowing border lights, alpha grates
+	 * (23), and active circuit emission/percentage variants (25) via *out_is_burn = 1, layering
+	 * 2K CAD relief + POM + Wave 11A Covenant thin-film iridescence on top! */
+	if (strcmp(folded, "levels/a50/shaders/covenant metal generic") == 0 ||
+		strcmp(folded, "levels/a50/shaders/covenant plate floor") == 0)
+		return XGPU_HERO_BSP_COVENANT_BASE + 0u;
+	if (strcmp(folded, "levels/a50/shaders/covenant metal strips wide") == 0)
+		return XGPU_HERO_BSP_COVENANT_BASE + 1u;
+	if (strcmp(folded, "levels/a50/shaders/covenant metal panel") == 0)
+		return XGPU_HERO_BSP_COVENANT_BASE + 2u;
+	if (strcmp(folded, "levels/a50/shaders/covenant alpha grate") == 0)
+		return XGPU_HERO_BSP_COVENANT_BASE + 3u;
+	if (strcmp(folded, "levels/a50/shaders/covenant metal strips narrow") == 0)
+		return XGPU_HERO_BSP_COVENANT_BASE + 4u;
+	if (strcmp(folded, "levels/a50/shaders/covenant circuits") == 0 ||
+		strcmp(folded, "levels/a50/shaders/covenant circuits 0percent") == 0 ||
+		strcmp(folded, "levels/a50/shaders/covenant circuits 25percent") == 0 ||
+		strcmp(folded, "levels/a50/shaders/covenant circuits 50percent") == 0 ||
+		strcmp(folded, "levels/a50/shaders/cov circuits orng 25per") == 0 ||
+		strcmp(folded, "levels/a50/shaders/cov circuits purp 25per") == 0)
+		return XGPU_HERO_BSP_COVENANT_BASE + 5u;
+	if (strcmp(folded, "levels/a50/shaders/covenant cor floor") == 0)
+		return XGPU_HERO_BSP_COVENANT_BASE + 6u;
+	if (strcmp(folded, "levels/a50/shaders/covenant rounded caripace") == 0)
+		return XGPU_HERO_BSP_COVENANT_BASE + 7u;
+
+	if (out_is_burn)
+		*out_is_burn = 0;
+	return XGPU_HERO_BSP_NONE;
+}
+
 int xgpu_vulkan_scenery_is_ground_shader(const char *name)
 {
 	static const char *const words[] = {

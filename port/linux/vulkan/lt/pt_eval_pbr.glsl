@@ -110,6 +110,7 @@
 #define PBR_CHAN_IGNORE_BUMP_A_SPEC  (1u << 1u)
 #define PBR_CHAN_IGNORE_MULTI_R_SPEC (1u << 2u)
 #define PBR_CHAN_HAS_COAT            (1u << 3u)
+#define PBR_CHAN_SYNTH_ALBEDO        (1u << 4u)
 
 #define PBR_CONDUCTOR_THRESHOLD      0.2
 
@@ -1168,8 +1169,12 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             ((hot.flags & (PBR_MAT_HAS_ORM_MAP | PBR_MAT_ORM_IS_SYNTH)) == (PBR_MAT_HAS_ORM_MAP | PBR_MAT_ORM_IS_SYNTH)) &&
             has_normal && hot.orm_slot != 0u &&
             (hot.flags & PBR_MAT_IS_DYNAMIC_MIRROR) == 0u;
+        bool is_hero_synth_albedo = is_hero_bsp && ((ch_flags & PBR_CHAN_SYNTH_ALBEDO) != 0u);
+        bool is_hero_cad_relief   = is_hero_bsp && !is_hero_synth_albedo;
 #else
         const bool is_hero_bsp = false;
+        const bool is_hero_synth_albedo = false;
+        const bool is_hero_cad_relief = false;
 #endif
         vec3 shaded = ctx.geo_n;
         float bump_var = 0.0;
@@ -1178,7 +1183,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
         vec2 ndx = ctx.dst_dx;
         vec2 ndy = ctx.dst_dy;
         bool is_dx_tan = (hot.flags & PBR_MAT_NORMAL_IS_DX_TANGENT) != 0u;
-        if (has_normal && !secondary_diffuse && !is_hero_bsp)
+        if (has_normal && !secondary_diffuse && !is_hero_synth_albedo)
         {
             if (!is_dx_tan)
             {
@@ -1245,7 +1250,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
 
             vec3 arch_diff, arch_n, arch_f0, arch_f90;
             float arch_rough;
-            if (is_hero_bsp)
+            if (is_hero_synth_albedo)
             {
                 arch_hero_bsp_eval(
                     arch_quality, hot.astra_prof,
@@ -1261,9 +1266,10 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             else
             {
                 arch_pbr_eval(
-                    arch_quality, hot.astra_prof,
+                    arch_quality, hot.astra_prof, (hot.flags & PBR_MAT_ALPHA_TESTED) != 0u,
                     has_albedo, hot.albedo_slot,
                     has_normal, hot.normal_slot, is_dx_tan, senv_bump_rgb, nuv, ndx, ndy, bump_var,
+                    is_hero_cad_relief, is_hero_cad_relief ? hot.orm_slot : 0u,
                     has_spec_flag,
                     base_uv, ctx.dst_dx, ctx.dst_dy, ctx.has_derivs,
                     false, mat4x3(1.0),
@@ -1893,7 +1899,11 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
 
             vec3 arch_diff, arch_n, arch_f0, arch_f90;
             float arch_rough;
-            if (orm_is_synth && has_normal && hot.orm_slot != 0u)
+            bool is_hero_synth_albedo = orm_is_synth && has_normal && hot.orm_slot != 0u &&
+                ((ch_flags & PBR_CHAN_SYNTH_ALBEDO) != 0u);
+            bool is_hero_cad_relief   = orm_is_synth && has_normal && hot.orm_slot != 0u &&
+                !is_hero_synth_albedo;
+            if (is_hero_synth_albedo)
             {
                 arch_hero_bsp_eval(
                     arch_quality, hot.astra_prof,
@@ -1909,9 +1919,10 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
             else
             {
                 arch_pbr_eval(
-                    arch_quality, hot.astra_prof,
+                    arch_quality, hot.astra_prof, (hot.flags & PBR_MAT_ALPHA_TESTED) != 0u,
                     has_albedo, hot.albedo_slot,
                     has_normal, hot.normal_slot, true, norm_rgb, uv0, dux0, duy0, 0.0,
+                    is_hero_cad_relief, is_hero_cad_relief ? hot.orm_slot : 0u,
                     has_spec_flag,
                     uv0, dux0, duy0, ctx.has_derivs,
                     ctx.has_local, ctx.to_world,

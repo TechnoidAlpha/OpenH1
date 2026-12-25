@@ -7,8 +7,10 @@ layout(set=0,binding=1,rgba8) uniform writeonly image2D out_orm;
 layout(set=0,binding=2) uniform sampler2D src_base;
 layout(set=0,binding=3) uniform sampler2D src_multi;
 layout(push_constant) uniform Push { uvec4 params; } pc;
-vec4 ff_src(ivec2 at,ivec2 size){
-    return texelFetch(src_base,clamp(at,ivec2(0),size-1),0);
+vec4 read_clamped(sampler2D src, vec2 uv)
+{
+    vec2 inset=.5/vec2(textureSize(src,0));
+    return textureLod(src,clamp(uv,inset,1.-inset),0.);
 }
 void main(){
     ivec2 xy=ivec2(gl_GlobalInvocationID.xy),dim=ivec2(pc.params.xy);
@@ -21,10 +23,10 @@ void main(){
         return;
     }
     vec2 uv=(vec2(xy)+.5)/vec2(dim);
-    ivec2 sz=textureSize(src_base,0),at=ivec2(uv*vec2(sz));
+    vec2 step_uv=1./vec2(textureSize(src_base,0));
     vec4 n,o;
-    ff_bake(p,uv,ff_src(at,sz),p==3u?vec3(0.):texelFetch(src_multi,ivec2(uv*vec2(textureSize(src_multi,0))),0).rgb,ff_src(at-ivec2(1,0),sz),ff_src(at+ivec2(1,0),sz),
-            ff_src(at-ivec2(0,1),sz),ff_src(at+ivec2(0,1),sz),n,o);
+    ff_bake(p,uv,read_clamped(src_base,uv),p==3u?vec3(0.):read_clamped(src_multi,uv).rgb,read_clamped(src_base,uv-vec2(step_uv.x,0.)),read_clamped(src_base,uv+vec2(step_uv.x,0.)),
+            read_clamped(src_base,uv-vec2(0.,step_uv.y)),read_clamped(src_base,uv+vec2(0.,step_uv.y)),n,o);
     imageStore(out_normal,dst,n);
     imageStore(out_orm,dst,o);
 }

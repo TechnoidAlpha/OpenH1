@@ -91,6 +91,7 @@ all consume one clean PBR struct with zero Xbox stand-in or combiner guesswork.
 #define PBR_CHAN_IGNORE_BUMP_A_SPEC  (1u << 1u)
 #define PBR_CHAN_IGNORE_MULTI_R_SPEC (1u << 2u)
 #define PBR_CHAN_HAS_COAT            (1u << 3u)
+#define PBR_CHAN_SYNTH_ALBEDO        (1u << 4u)
 
 #ifndef __GLSL__
 #include <stdint.h>

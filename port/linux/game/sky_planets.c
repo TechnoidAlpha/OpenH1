@@ -1681,8 +1681,21 @@ static int sky_shader_already_registered(const void *shader)
 
 /* ---------- public code */
 
+/* Exact transparent projection sheets. The chip and effect volumes
+ * are separate materials. Drop these pointers on every unload. */
+static void const *projection_sheets[2];
+
+int halo_projection_sheet(void const *shader)
+{
+    if (!shader) return 0;
+    if (shader == projection_sheets[0]) return 1;
+    if (shader == projection_sheets[1]) return 2;
+    return 0;
+}
+
 void sky_planets_tags_unloaded(void)
 {
+    memset(projection_sheets, 0, sizeof(projection_sheets));
 	sky_planet_count = 0;
 	memset(sky_planet_entries, 0, sizeof(sky_planet_entries));
 	memset(sky_atmo_summaries, 0, sizeof(sky_atmo_summaries));
@@ -1704,6 +1717,18 @@ void sky_planets_tags_loaded(void)
 	sky_atmo_map_gen++;
 	if (!global_tag_instances || global_tag_count <= 0)
 		return;
+
+	for (tag_i = 0; tag_i < global_tag_count; tag_i++)
+	{
+		char path[256];
+		if (global_tag_instances[tag_i].group_tag != 'sotr')
+			continue;
+		sky_fold_path(global_tag_instances[tag_i].name, path, sizeof(path));
+		if (!strcmp(path, "characters/cortana/shaders/cortana_body"))
+			projection_sheets[0] = global_tag_instances[tag_i].base_address;
+		else if (!strcmp(path, "characters/cortana/shaders/cortana_hair"))
+			projection_sheets[1] = global_tag_instances[tag_i].base_address;
+	}
 
 	/* Find the loaded scenario tag (global_scenario is not assigned until after scenario_tags_load returns) */
 	for (tag_i = 0; tag_i < global_tag_count; tag_i++)

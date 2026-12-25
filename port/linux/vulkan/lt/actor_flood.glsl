@@ -9,17 +9,21 @@ void fl_finish(vec3 base,vec4 orm,uint tag,vec3 si,float gain,
     diffuse=pow(clamp(base,0.,1.),vec3(2.2))*orm.r;
     f90=vec3(1.); emission=vec3(0.);
     // Reconstruct the lobe from the point tag. Never mix filtered metal into tissue.
-    f0=vec3(.034);rough=clamp(orm.g,.50,.66);
+    f0=vec3(.034);rough=clamp(orm.g,.58,.76);
     if(z==1u){
-        f0=.088+.28*diffuse;diffuse*=.54;rough=clamp(orm.g,.43,.61);
+        f0=.064+.19*diffuse;diffuse*=.67;rough=clamp(orm.g,.58,.76);
     } else if(z==2u || z==4u){
-        f0=vec3(.041);rough=clamp(orm.g,.28,.395);
+        f0=vec3(.041);rough=clamp(orm.g,.24,.38);
     } else if(z==3u){
-        f0=vec3(.038);rough=clamp(orm.g,.37,.445);
+        f0=vec3(.038);rough=clamp(orm.g,.24,.38);
     } else if(z==5u){
         f0=vec3(.036);rough=clamp(orm.g,.65,.81);
     } else if(z==6u){
         f0=vec3(.039);rough=clamp(orm.g,.395,.50);
+    }
+    if (z>=2u && z<=4u){
+        f0=vec3(.043);
+        diffuse*=vec3(.988,.936,.898);
     }
 }
 #ifndef WAVE3_UNIT
@@ -37,6 +41,7 @@ void fl_eval(PbrEvalContext ctx,PbrMatHot hot,PbrMatCold cold,vec2 uv,vec2 dx,ve
     uint tag=uint(round(255.*pbr_texel(hot.orm_slot,tag_uv,vec2(0),vec2(0),true).a));
     fl_finish(base,orm,tag,ctx.inst_si,cold.emission_scale,
               s.diffuse,s.f0,s.f90,s.emission,s.roughness);
+    s.aux_weight=0.;
     uint fl_z=tag>>5u;
     if(fl_z==2u){s.aux_weight=10./14.;s.sss_profile=2u;}
     else if(fl_z==3u){s.aux_weight=14./14.;s.sss_profile=2u;}

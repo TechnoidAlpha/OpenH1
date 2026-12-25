@@ -20,15 +20,19 @@ void ff_finish(vec3 base,vec4 orm,uint tag,
     f0=vec3(.034);f90=vec3(1.);emission=vec3(0.);
     rough=clamp(orm.g,.49,.68);
     if(z==1u || z==3u){
-        f0=vec3(.041);rough=clamp(orm.g,.25,.39);
+        f0=vec3(.041);rough=clamp(orm.g,.24,.38);
     }else if(z==2u){
-        f0=vec3(.040);rough=clamp(orm.g,.31,.415);
+        f0=vec3(.040);rough=clamp(orm.g,.24,.38);
     }else if(z==4u){
-        f0=vec3(.038);rough=clamp(orm.g,.315,.46);
+        f0=vec3(.038);rough=clamp(orm.g,.24,.38);
     }else if(z==5u){
-        f0=vec3(.035);rough=clamp(orm.g,.46,.61);
+        f0=vec3(.035);rough=clamp(orm.g,.30,.61);
     }else if(z==6u){
-        f0=vec3(.045);rough=clamp(orm.g,.373,.475);
+        f0=vec3(.045);rough=clamp(orm.g,.32,.475);
+    }
+    if (z>=1u && z<=4u){
+        f0=vec3(.043);
+        diffuse*=vec3(.988,.936,.898);
     }
 }
 #ifndef WAVE5_UNIT
@@ -50,6 +54,8 @@ void ff_eval(PbrEvalContext ctx,PbrMatHot hot,PbrMatCold cold,vec2 uv,vec2 dx,ve
     uint k=ff_step(hot.astra_prof,tag);
     s.aux_weight=float(k)/14.;
     s.sss_profile=k!=0u?2u:0u;
+    if(hot.astra_prof==3u && (tag>>5u)!=7u)
+        s.roughness=clamp(s.roughness,.30,.38);
     s.authored_rough=true;
     s.disable_toksvig=true;
     if(!secondary_diffuse){
