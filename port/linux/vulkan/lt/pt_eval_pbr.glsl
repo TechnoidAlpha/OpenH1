@@ -1162,6 +1162,15 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
         }
 
         // Normal / bump map ONLY if PBR_MAT_HAS_NORMAL_MAP
+        // Skip pre-fetch for baked 2K Hero BSP tiles (arch_hero_bsp_eval fetches at pom_uv).
+#ifdef ARCH_PBR_GLSL
+        bool is_hero_bsp = (hot.astra_fam == PT_MAT_SCENERY_FAMILY_ARCH) &&
+            ((hot.flags & (PBR_MAT_HAS_ORM_MAP | PBR_MAT_ORM_IS_SYNTH)) == (PBR_MAT_HAS_ORM_MAP | PBR_MAT_ORM_IS_SYNTH)) &&
+            has_normal && hot.orm_slot != 0u &&
+            (hot.flags & PBR_MAT_IS_DYNAMIC_MIRROR) == 0u;
+#else
+        const bool is_hero_bsp = false;
+#endif
         vec3 shaded = ctx.geo_n;
         float bump_var = 0.0;
         vec3 senv_bump_rgb = vec3(0.5, 0.5, 1.0);
@@ -1169,7 +1178,7 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
         vec2 ndx = ctx.dst_dx;
         vec2 ndy = ctx.dst_dy;
         bool is_dx_tan = (hot.flags & PBR_MAT_NORMAL_IS_DX_TANGENT) != 0u;
-        if (has_normal && !secondary_diffuse)
+        if (has_normal && !secondary_diffuse && !is_hero_bsp)
         {
             if (!is_dx_tan)
             {
@@ -1236,18 +1245,34 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
 
             vec3 arch_diff, arch_n, arch_f0, arch_f90;
             float arch_rough;
-            arch_pbr_eval(
-                arch_quality, hot.astra_prof,
-                has_albedo, hot.albedo_slot,
-                has_normal, hot.normal_slot, is_dx_tan, senv_bump_rgb, nuv, ndx, ndy, bump_var,
-                has_spec_flag,
-                base_uv, ctx.dst_dx, ctx.dst_dy, ctx.has_derivs,
-                false, mat4x3(1.0),
-                ctx.world_pos, ctx.eye, ctx.view_dir, ctx.geo_n, shaded,
-                ctx.tbn, ctx.dpx, ctx.dpy, ctx.dnx, ctx.dny, max(ctx.cone_width, 1.0e-5),
-                t0.rgb, max(diffuse, vec3(0.0)), max(emission, vec3(0.0)),
-                raw_mask, hot.f0_perp, hot.base_roughness, cur_r, cur_refl, is_conductor, spec_tint, hot.finish_flags,
-                arch_diff, arch_n, arch_rough, arch_f0, arch_f90);
+            if (is_hero_bsp)
+            {
+                arch_hero_bsp_eval(
+                    arch_quality, hot.astra_prof,
+                    (hot.flags & PBR_MAT_ALPHA_TESTED) != 0u,
+                    has_albedo, hot.albedo_slot,
+                    hot.normal_slot, hot.orm_slot,
+                    base_uv, ctx.dst_dx, ctx.dst_dy, ctx.has_derivs,
+                    ctx.world_pos, ctx.eye, ctx.view_dir, ctx.geo_n,
+                    ctx.tbn, ctx.dpx, ctx.dpy, ctx.dnx, ctx.dny, max(ctx.cone_width, 1.0e-5),
+                    hot.base_tint, max(diffuse, vec3(0.0)), spec_tint,
+                    arch_diff, arch_n, arch_rough, arch_f0, arch_f90);
+            }
+            else
+            {
+                arch_pbr_eval(
+                    arch_quality, hot.astra_prof,
+                    has_albedo, hot.albedo_slot,
+                    has_normal, hot.normal_slot, is_dx_tan, senv_bump_rgb, nuv, ndx, ndy, bump_var,
+                    has_spec_flag,
+                    base_uv, ctx.dst_dx, ctx.dst_dy, ctx.has_derivs,
+                    false, mat4x3(1.0),
+                    ctx.world_pos, ctx.eye, ctx.view_dir, ctx.geo_n, shaded,
+                    ctx.tbn, ctx.dpx, ctx.dpy, ctx.dnx, ctx.dny, max(ctx.cone_width, 1.0e-5),
+                    t0.rgb, max(diffuse, vec3(0.0)), max(emission, vec3(0.0)),
+                    raw_mask, hot.f0_perp, hot.base_roughness, cur_r, cur_refl, is_conductor, spec_tint, hot.finish_flags,
+                    arch_diff, arch_n, arch_rough, arch_f0, arch_f90);
+            }
 
             if (!surf.foliage && (ch_flags & PBR_CHAN_HAS_COAT) != 0u && cold.clearcoat_or_trans > 0.001)
                 pbr_fold_coat(cold.clearcoat_or_trans, arch_diff, arch_f0, arch_rough, arch_f90);
@@ -1854,7 +1879,6 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
 #ifdef ARCH_PBR_GLSL
         if (hot.astra_fam == PT_MAT_SCENERY_FAMILY_ARCH &&
             (hot.flags & PBR_MAT_IS_DYNAMIC_MIRROR) == 0u &&
-            !orm_is_synth &&
             (ctx.is_primary || ctx.is_specular_path))
         {
             int arch_quality = ctx.is_primary ? 2 : 1;
@@ -1869,18 +1893,34 @@ PbrSurface pt_eval_canonical_pbr(PbrEvalContext ctx)
 
             vec3 arch_diff, arch_n, arch_f0, arch_f90;
             float arch_rough;
-            arch_pbr_eval(
-                arch_quality, hot.astra_prof,
-                has_albedo, hot.albedo_slot,
-                has_normal, hot.normal_slot, true, norm_rgb, uv0, dux0, duy0, 0.0,
-                has_spec_flag,
-                uv0, dux0, duy0, ctx.has_derivs,
-                ctx.has_local, ctx.to_world,
-                ctx.world_pos, ctx.eye, ctx.view_dir, ctx.geo_n, shaded,
-                ctx.tbn, ctx.dpx, ctx.dpy, ctx.dnx, ctx.dny, max(ctx.cone_width, 1.0e-5),
-                b0.rgb, max(diffuse, vec3(0.0)), max(emission, vec3(0.0)),
-                raw_mask, hot.f0_perp, hot.base_roughness, cur_r, cur_refl, is_conductor, spec_tint, hot.finish_flags,
-                arch_diff, arch_n, arch_rough, arch_f0, arch_f90);
+            if (orm_is_synth && has_normal && hot.orm_slot != 0u)
+            {
+                arch_hero_bsp_eval(
+                    arch_quality, hot.astra_prof,
+                    (hot.flags & PBR_MAT_ALPHA_TESTED) != 0u,
+                    has_albedo, hot.albedo_slot,
+                    hot.normal_slot, hot.orm_slot,
+                    uv0, dux0, duy0, ctx.has_derivs,
+                    ctx.world_pos, ctx.eye, ctx.view_dir, ctx.geo_n,
+                    ctx.tbn, ctx.dpx, ctx.dpy, ctx.dnx, ctx.dny, max(ctx.cone_width, 1.0e-5),
+                    hot.base_tint, max(diffuse, vec3(0.0)), spec_tint,
+                    arch_diff, arch_n, arch_rough, arch_f0, arch_f90);
+            }
+            else
+            {
+                arch_pbr_eval(
+                    arch_quality, hot.astra_prof,
+                    has_albedo, hot.albedo_slot,
+                    has_normal, hot.normal_slot, true, norm_rgb, uv0, dux0, duy0, 0.0,
+                    has_spec_flag,
+                    uv0, dux0, duy0, ctx.has_derivs,
+                    ctx.has_local, ctx.to_world,
+                    ctx.world_pos, ctx.eye, ctx.view_dir, ctx.geo_n, shaded,
+                    ctx.tbn, ctx.dpx, ctx.dpy, ctx.dnx, ctx.dny, max(ctx.cone_width, 1.0e-5),
+                    b0.rgb, max(diffuse, vec3(0.0)), max(emission, vec3(0.0)),
+                    raw_mask, hot.f0_perp, hot.base_roughness, cur_r, cur_refl, is_conductor, spec_tint, hot.finish_flags,
+                    arch_diff, arch_n, arch_rough, arch_f0, arch_f90);
+            }
 
             if (!surf.foliage && (ch_flags & PBR_CHAN_HAS_COAT) != 0u && cold.clearcoat_or_trans > 0.001)
                 pbr_fold_coat(cold.clearcoat_or_trans, arch_diff, arch_f0, arch_rough, arch_f90);

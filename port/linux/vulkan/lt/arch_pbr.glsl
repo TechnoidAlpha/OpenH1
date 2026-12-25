@@ -981,4 +981,211 @@ void arch_pbr_eval(
     out_normal  = n_out;
 }
 
+// ---------- Hero Baked 2K Architectural BSP Tile + 5-Step POM Evaluator ----------
+// Consumes on-demand hardware-repeated 2K pairs baked by lt2_surface_bake_unsc_bsp.comp:
+//   normal_slot (RGBA8, Toksvig mipped): .rgb = DX tangent normal, .a = normalized height h in [0,1]
+//   orm_slot    (RGBA8, Toksvig mipped): .r = micro-AO, .g = linear rough, .b = metalness,
+//                                        .a = packed micro-albedo multiplier (0.25 + 1.50 * a)
+// Primary (quality >= 2): 5-step linear + 1 linear-interpolation POM in exact physical world-unit
+// contravariant UV space (zero aspect distortion on 4:1 trim sheets, zero seams across tile wrap),
+// re-sampling retail albedo at pom_uv on opaque walls/ceilings so seams & rivets recess in 3D!
+// Secondary glossy (quality == 1): 1-tap mip-filtered textureLod for exact reflection parity.
+void arch_hero_bsp_eval(
+    int quality,
+    uint astra_prof,
+    bool is_alpha_tested,
+    bool has_albedo,
+    uint albedo_slot,
+    uint hero_norm_slot,
+    uint hero_orm_slot,
+    vec2 base_uv,
+    vec2 dst_dx,
+    vec2 dst_dy,
+    bool has_derivs,
+    vec3 world_pos,
+    vec3 eye,
+    vec3 view_dir,
+    vec3 geo_n,
+    mat3 tbn,
+    vec3 dpx,
+    vec3 dpy,
+    vec3 dnx,
+    vec3 dny,
+    float cone_width,
+    vec3 base_tint,
+    vec3 fallback_diffuse,
+    vec4 spec_tint,
+    out vec3 out_diffuse,
+    out vec3 out_normal,
+    out float out_roughness,
+    out vec3 out_f0,
+    out vec3 out_f90)
+{
+    uint faction = astra_prof >> 5u;
+    float cam_dist = length(world_pos - eye);
+
+    vec2 eval_uv = base_uv;
+    float pom_ao = 1.0;
+
+    // 1. Primary 5-step Parallax Occlusion Mapping (exact contravariant UV gradients in world units)
+    if (quality >= 2 && has_derivs && cam_dist < 14.0)
+    {
+        float dist_fade = 1.0 - smoothstep(8.0, 14.0, cam_dist);
+        float ndv = dot(geo_n, view_dir);
+        float area_sign = dot(geo_n, cross(dpx, dpy));
+        if (dist_fade > 0.01 && ndv > 0.08 && abs(area_sign) > 1.0e-18)
+        {
+            vec3 dp2perp = cross(dpy, geo_n);
+            vec3 dp1perp = cross(geo_n, dpx);
+            float inv_area = 1.0 / area_sign;
+            vec3 grad_u = (dp2perp * dst_dx.x + dp1perp * dst_dy.x) * inv_area;
+            vec3 grad_v = (dp2perp * dst_dx.y + dp1perp * dst_dy.y) * inv_area;
+
+            // Physical relief depth in Halo world units (1 wu ~= 3.048 m => 0.0085 wu ~= 2.6 cm)
+            float depth_wu = (is_alpha_tested ? 0.0025 : 0.0085) * dist_fade;
+            float inv_ndv = 1.0 / max(ndv, 0.34);
+            // Stepping into the surface along I = -view_dir shifts UV by dot(grad_uv, -view_dir) * depth / ndv
+            vec2 max_shift = vec2(dot(grad_u, -view_dir), dot(grad_v, -view_dir)) * (depth_wu * inv_ndv);
+            float shift_len = length(max_shift);
+            if (shift_len > 0.055)
+                max_shift *= 0.055 / shift_len;
+
+            if (shift_len > 1.0e-5)
+            {
+                const int POM_STEPS = 5;
+                float step_z = 1.0 / float(POM_STEPS);
+                vec2 step_uv = max_shift * step_z;
+
+                // Evaluate height at mip 0..1 smoothly based on UV footprint so distant POM never aliases
+                vec2 tex_sz = vec2(textureSize(hit_textures[nonuniformEXT(hero_norm_slot)], 0));
+                float fp_px = max(length(dst_dx * tex_sz), length(dst_dy * tex_sz));
+                float pom_lod = clamp(log2(max(fp_px, 1.0)), 0.0, 2.5);
+
+                float cur_z = 1.0;
+                vec2 cur_uv = base_uv;
+                float prev_h = textureLod(hit_textures[nonuniformEXT(hero_norm_slot)], cur_uv, pom_lod).a;
+                float prev_z = 1.0;
+                float hit_h = prev_h;
+
+                for (int i = 0; i < POM_STEPS; i++)
+                {
+                    if (cur_z <= prev_h)
+                        break;
+                    prev_z = cur_z;
+                    cur_z -= step_z;
+                    cur_uv += step_uv;
+                    float cur_h = textureLod(hit_textures[nonuniformEXT(hero_norm_slot)], cur_uv, pom_lod).a;
+                    if (cur_h >= cur_z)
+                    {
+                        // 1-step exact secant interpolation between (prev_z, prev_h) and (cur_z, cur_h)
+                        float d_after  = cur_h - cur_z;
+                        float d_before = prev_z - prev_h;
+                        float w = clamp(d_after / max(d_after + d_before, 1.0e-5), 0.0, 1.0);
+                        cur_uv -= step_uv * w;
+                        hit_h = mix(cur_h, prev_h, w);
+                        break;
+                    }
+                    prev_h = cur_h;
+                    hit_h = cur_h;
+                }
+
+                eval_uv = cur_uv;
+                // Subtle physical crevice self-occlusion inside deep POM grooves
+                float depth_below = clamp(0.60 - hit_h, 0.0, 0.55);
+                pom_ao = clamp(1.0 - depth_below * 0.42 * dist_fade, 0.72, 1.0);
+            }
+        }
+    }
+
+    // 2. Fetch 2K Toksvig Normal + ORM (hardware repeat + full anisotropy on primary; cone LOD on secondary)
+    vec4 hero_n_tex, hero_orm;
+    if (quality >= 2 && has_derivs)
+    {
+        hero_n_tex = textureGrad(hit_textures[nonuniformEXT(hero_norm_slot)], eval_uv, dst_dx, dst_dy);
+        hero_orm   = textureGrad(hit_textures[nonuniformEXT(hero_orm_slot)], eval_uv, dst_dx, dst_dy);
+    }
+    else
+    {
+        float lod_bias = clamp(log2(max(cone_width * 220.0, 1.0)), 0.0, 7.0);
+        hero_n_tex = textureLod(hit_textures[nonuniformEXT(hero_norm_slot)], eval_uv, lod_bias);
+        hero_orm   = textureLod(hit_textures[nonuniformEXT(hero_orm_slot)], eval_uv, lod_bias);
+    }
+
+    // 3. Re-sample retail albedo at pom_uv on opaque walls/ceilings so painted seams recess in 3D!
+    vec3 base_col = fallback_diffuse;
+    if (quality >= 2 && has_derivs && has_albedo && !is_alpha_tested)
+    {
+        vec3 t0_pom = textureGrad(hit_textures[nonuniformEXT(albedo_slot)], eval_uv, dst_dx, dst_dy).rgb;
+        base_col = clamp(base_tint * pow(clamp(t0_pom, 0.0, 1.0), vec3(2.2)), vec3(0.0), vec3(1.0));
+    }
+
+    // Apply 2K micro-albedo breakup (softened on deep scorch/soot so burn variants stay rich & dark)
+    float alb_mod = clamp(0.25 + 1.50 * hero_orm.a, 0.65, 1.35);
+    float base_lum = dot(base_col, vec3(0.2126, 0.7152, 0.0722));
+    float burn_soft = smoothstep(0.008, 0.045, base_lum);
+    base_col = clamp(base_col * mix(1.0, alb_mod, 0.35 + 0.65 * burn_soft), vec3(0.0), vec3(1.0));
+
+    // 4. Decode 2K DX tangent-space normal with exact handedness-safe UV tangent axes
+    vec3 t = (hero_n_tex.rgb * 255.0 - vec3(128.0)) * (1.0 / 127.0);
+    vec3 n_out;
+    if (quality >= 2 && has_derivs)
+    {
+        vec3 tu, tv;
+        arch_uv_tangent_axes(geo_n, dpx, dpy, dst_dx, dst_dy, tbn, tu, tv);
+        vec3 p = tu * t.x - tv * t.y + geo_n * max(t.z, 0.001);
+        float p2 = dot(p, p);
+        n_out = (p2 > 1.0e-8) ? (p * inversesqrt(p2)) : geo_n;
+    }
+    else
+    {
+        vec3 p = tbn[0] * t.x - tbn[1] * t.y + tbn[2] * max(t.z, 0.001);
+        float p2 = dot(p, p);
+        n_out = (p2 > 1.0e-8) ? (p * inversesqrt(p2)) : geo_n;
+    }
+
+    // Grazing-angle safety clamp so normal never flips below view horizon
+    float ndv_g = dot(geo_n, view_dir);
+    float ndv_s = dot(n_out, view_dir);
+    if (ndv_s < 0.06 && ndv_g > 0.0)
+        n_out = normalize(n_out + view_dir * (0.06 - ndv_s) + geo_n * 0.04);
+
+    // 5. Physical GGX PBR evaluation (Toksvig-mipped roughness + Kaplanyan-Hill geometry curvature AA)
+    float total_ao = clamp(hero_orm.r * pom_ao, 0.35, 1.0);
+    float rough = clamp(hero_orm.g, 0.16, 0.94);
+    if (quality >= 2 && has_derivs)
+    {
+        float var_geo = 0.5 * (dot(dnx, dnx) + dot(dny, dny));
+        if (!isnan(var_geo) && !isinf(var_geo) && var_geo > 1.0e-6)
+        {
+            float r2 = rough * rough;
+            float a2_aa = clamp(r2 * r2 + min(2.0 * var_geo, 0.24), 0.0, 1.0);
+            rough = clamp(sqrt(sqrt(a2_aa)), rough, 0.95);
+        }
+    }
+
+    // Soot/charred burn variants get slightly rougher, less metallic scorch automatically
+    float scorch_w = 1.0 - smoothstep(0.012, 0.065, base_lum);
+    float eff_metal = clamp(hero_orm.b * mix(1.0, 0.45, scorch_w), 0.0, 0.94);
+    rough = clamp(rough + 0.16 * scorch_w, 0.16, 0.95);
+
+    vec3 retail_metal_tint = clamp(pow(max(base_col, vec3(0.01)), vec3(0.45)), vec3(0.18), vec3(0.95));
+    vec3 steel_f0 = (faction == ARCH_FACTION_UNSC) ? vec3(0.55, 0.57, 0.60) : vec3(0.54, 0.56, 0.60);
+    vec3 alloy_f0 = mix(steel_f0, retail_metal_tint * 0.78, 0.44);
+    if (spec_tint.a > 0.0)
+        alloy_f0 = mix(alloy_f0, clamp(spec_tint.rgb * 0.80, vec3(0.0), vec3(0.96)), clamp(spec_tint.a, 0.0, 1.0));
+    vec3 alloy_f90 = mix(vec3(1.0), alloy_f0, 0.25);
+
+    vec3 diel_f0 = vec3(0.042);
+    vec3 diel_f90 = vec3(0.84);
+
+    float spec_ao = mix(1.0, total_ao, 0.55);
+    float graz_ao = mix(1.0, total_ao, 0.40);
+
+    out_f0        = clamp(mix(diel_f0, alloy_f0, eff_metal) * spec_ao, vec3(0.0), vec3(1.0));
+    out_f90       = clamp(mix(diel_f90, alloy_f90, eff_metal) * graz_ao, vec3(0.0), vec3(1.0));
+    out_diffuse   = max(base_col * (1.0 - eff_metal * 0.96) * total_ao, vec3(0.0));
+    out_roughness = rough;
+    out_normal    = n_out;
+}
+
 #endif // ARCH_PBR_GLSL

@@ -482,6 +482,12 @@ void xgpu_vulkan_scenery_classify_shader_ex_u8(const char *name, uint32_t map_bi
 int xgpu_vulkan_scenery_classify_arch_shader(const char *name, uint32_t eval_bits,
 	float spec_bright, int has_normal, uint32_t *out_profile);
 
+/* Hero UNSC Pillar of Autumn BSP tile profiles (10 seamless 2K normal+height / ORM+albedo_mod
+ * pairs baked on-demand when present in a10/d40; evaluated with 5-step POM in arch_pbr.glsl). */
+#define XGPU_HERO_BSP_UNSC_COUNT 10u
+#define XGPU_HERO_BSP_UNSC_NONE  0xFFFFFFFFu
+uint32_t xgpu_vulkan_scenery_hero_bsp_unsc_profile(const char *name, int *out_is_burn);
+
 /* Return 1 if shader name is a walkable ground/terrain shader for rock contact. */
 int xgpu_vulkan_scenery_is_ground_shader(const char *name);
 

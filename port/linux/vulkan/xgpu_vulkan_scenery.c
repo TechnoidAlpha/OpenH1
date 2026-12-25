@@ -1732,9 +1732,12 @@ static int scenery_is_arch_excluded(const char *folded, const char *leaf)
 		strstr(leaf, "volumetric") != NULL ||
 		scenery_has_token(leaf, "energy") || scenery_has_token(leaf, "shield"))
 		return 1;
-	/* Metallic light-fixture housings (light frame, light fixture metal/ground) get Arch metal;
-	 * glowing bulbs, lock lights, sirens, and area lights stay strictly excluded. */
-	is_light_housing = (strstr(leaf, "light frame") != NULL || strstr(leaf, "light fixture") != NULL);
+	/* Metallic light-fixture housings (light frame, light fixture metal/ground) and
+	 * light-colored steel ("steel light") get Arch metal; glowing bulbs, lock lights,
+	 * sirens, and area lights stay strictly excluded. */
+	is_light_housing = (strstr(leaf, "light frame") != NULL ||
+		strstr(leaf, "light fixture") != NULL ||
+		strcmp(leaf, "steel light") == 0);
 	if (!is_light_housing &&
 		(scenery_has_token(leaf, "light") || scenery_has_token(leaf, "lights") ||
 		 strstr(leaf, "light_") != NULL || strstr(leaf, "_light") != NULL ||
@@ -1970,6 +1973,71 @@ int xgpu_vulkan_scenery_classify_arch_shader(const char *name, uint32_t eval_bit
 	if (out_profile)
 		*out_profile = XGPU_ARCH_PACK_PROFILE(faction, archetype);
 	return 1;
+}
+
+uint32_t xgpu_vulkan_scenery_hero_bsp_unsc_profile(const char *name, int *out_is_burn)
+{
+	char folded[256];
+	int is_burn = 0;
+	uint32_t prof = XGPU_HERO_BSP_UNSC_NONE;
+
+	if (out_is_burn)
+		*out_is_burn = 0;
+	if (!name || !name[0])
+		return XGPU_HERO_BSP_UNSC_NONE;
+
+	scenery_fold_copy(name, folded, sizeof(folded));
+	if (strncmp(folded, "levels/a10/shaders/", 19) == 0)
+	{
+		const char *leaf = folded + 19;
+
+		if (strcmp(leaf, "steel light") == 0)
+			prof = 0u;
+		else if (strcmp(leaf, "steel") == 0)
+			prof = 1u;
+		else if (strcmp(leaf, "burn steel") == 0)
+			{ prof = 1u; is_burn = 1; }
+		else if (strcmp(leaf, "panel scuff") == 0)
+			prof = 2u;
+		else if (strcmp(leaf, "burn panel scuff") == 0)
+			{ prof = 2u; is_burn = 1; }
+		else if (strcmp(leaf, "panel strip") == 0 || strcmp(leaf, "pipes") == 0)
+			prof = 3u;
+		else if (strcmp(leaf, "burn panels") == 0 || strcmp(leaf, "burn pipes") == 0)
+			{ prof = 3u; is_burn = 1; }
+		else if (strcmp(leaf, "tech rack plate") == 0)
+			prof = 4u;
+		else if (strcmp(leaf, "burn tech plate") == 0)
+			{ prof = 4u; is_burn = 1; }
+		else if (strcmp(leaf, "panel generic") == 0)
+			prof = 5u;
+		else if (strcmp(leaf, "burn panel generic") == 0)
+			{ prof = 5u; is_burn = 1; }
+		else if (strcmp(leaf, "alpha test") == 0)
+			prof = 6u;
+		else if (strcmp(leaf, "burn alpha test") == 0)
+			{ prof = 6u; is_burn = 1; }
+		else if (strcmp(leaf, "panels airlock") == 0)
+			prof = 7u;
+		else if (strcmp(leaf, "burn panels airlock") == 0)
+			{ prof = 7u; is_burn = 1; }
+		else if (strcmp(leaf, "detail strips") == 0)
+			prof = 8u;
+		else if (strcmp(leaf, "burn detail strips") == 0)
+			{ prof = 8u; is_burn = 1; }
+	}
+	else if (strncmp(folded, "levels/d40/shaders/", 19) == 0)
+	{
+		const char *leaf = folded + 19;
+
+		if (strcmp(leaf, "d40_metal_grate") == 0)
+			prof = 6u;
+		else if (strcmp(leaf, "large lt steel") == 0)
+			prof = 9u;
+	}
+	if (out_is_burn)
+		*out_is_burn = is_burn;
+	return prof;
 }
 
 int xgpu_vulkan_scenery_is_ground_shader(const char *name)
