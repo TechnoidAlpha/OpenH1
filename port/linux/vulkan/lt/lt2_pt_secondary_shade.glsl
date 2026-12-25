@@ -1109,6 +1109,36 @@ PbrSurface sec_eval_model_pbr(Committed c, uint material, bool specular_path, ve
 // ============================================================================
 
 #if SEC_NEED_WF_PBR_SHADE
+#ifdef LT2_MEDIA_NO_RAYQUERY
+vec4 sec_wf_media_bounce(vec3 ro, vec3 rd, float hit_t, float jitter)
+{
+    if (hit_t < 2.0)
+        return vec4(0.0, 0.0, 0.0, 1.0);
+    PtMediaDesc md;
+    if (!pt_media_load(md))
+        return vec4(0.0, 0.0, 0.0, 1.0);
+    vec2 cov, shares;
+    float T_total, t_fog_start, t_p0, t_p1;
+    pt_media_segment_coverage(md, ro, rd, hit_t, false,
+        cov, shares, T_total, t_fog_start, t_p0, t_p1);
+    if ((1.0 - T_total) < 1.0e-4)
+        return vec4(0.0, 0.0, 0.0, 1.0);
+    vec3 base_scatter = md.atm_col * shares.x + md.pln_col * shares.y;
+    vec3 lit_ratio = md.indoor_only ? vec3(mix(1.0, 0.32, md.lit_share)) : vec3(1.0);
+    vec3 S_out = base_scatter * max(lit_ratio, vec3(0.0));
+    if (any(isnan(S_out)) || any(isinf(S_out)))
+        S_out = vec3(0.0);
+    if (isnan(T_total) || isinf(T_total))
+        T_total = 1.0;
+    return vec4(max(S_out, vec3(0.0)), clamp(T_total, 0.0, 1.0));
+}
+#else
+vec4 sec_wf_media_bounce(vec3 ro, vec3 rd, float hit_t, float jitter)
+{
+    return pt_media_eval_bounce(ro, rd, hit_t, jitter);
+}
+#endif
+
 bool sec_wf_try_sharc_early_out(PtVertex v, bool can_sharc, bool sharc_eligible, bool delta,
     vec3 ray_origin, vec3 dir, float hit_t, float wide, vec2 cone,
     uint ray_idx, uint packed_flags, bool spec_capture,
@@ -1125,7 +1155,7 @@ bool sec_wf_try_sharc_early_out(PtVertex v, bool can_sharc, bool sharc_eligible,
             vec3 cached_rad;
             if (sharc_query_min(qp, v.face, pass.camera[0].xyz, 8u, cached_rad))
             {
-                vec4 media_c = pt_media_eval_bounce(ray_origin, dir, hit_t, wf_random(h));
+                vec4 media_c = sec_wf_media_bounce(ray_origin, dir, hit_t, wf_random(h));
                 cached_rad = cached_rad * media_c.a + media_c.rgb;
                 wf_cached_result(ray_idx, vec3(weight_h) * vec3(through_h) * cached_rad,
                     spec_capture, packed_flags, weight_f);
@@ -1438,7 +1468,7 @@ void sec_wf_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_we
         }
     }
     {
-        vec4 media_b = pt_media_eval_bounce(v.p + v.v * hit_t, -v.v, hit_t, wf_random(h));
+        vec4 media_b = sec_wf_media_bounce(v.p + v.v * hit_t, -v.v, hit_t, wf_random(h));
         rad = rad * media_b.a + media_b.rgb;
         sharc_rad = sharc_rad * media_b.a + media_b.rgb;
     }

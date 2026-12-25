@@ -27,6 +27,7 @@ layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0xFFFFFFFFu;
 #define WF_SECONDARY_HAS_CHANGING ((LT2_SPEC_FLAGS & 2u) != 0u)
 #include "lt2_pt_wf_common.glsl"
 #include "lt2_ray_vis.glsl"
+#define LT2_MEDIA_NO_RAYQUERY
 #include "lt2_pt_media.glsl"
 
 vec3 unfold(vec2 e)
@@ -41,6 +42,7 @@ void cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 d
 
 #include "material.glsl"
 #define PBR_EVAL_MODEL_ONLY
+#define PBR_EVAL_NO_ARCH
 #define PBR_EVAL_NO_SCENERY
 #define PBR_EVAL_NO_RELIEF
 #include "pt_eval_pbr.glsl"
@@ -49,9 +51,9 @@ void cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 d
 #define SEC_DIFFUSE_ONLY 0
 #define SEC_STATIC_ALLOW_NON_BVH 1
 #define SEC_STATIC_REGIR_JITTER 1
-#define SEC_STATIC_OUTDOOR_FLOOR 0
-#define SEC_STATIC_VIS_MODE 0
-#define SEC_SUN_VIS_MODE 0
+#define SEC_STATIC_OUTDOOR_FLOOR 1
+#define SEC_STATIC_VIS_MODE 2
+#define SEC_SUN_VIS_MODE 2
 #define SEC_CHANGING_M_MODE 0
 #define SEC_NEED_WF_PBR_SHADE 1
 #include "lt2_pt_secondary_shade.glsl"
