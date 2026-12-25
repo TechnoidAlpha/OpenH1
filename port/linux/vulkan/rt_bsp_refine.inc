@@ -649,7 +649,7 @@ done:
 	return fixtures;
 }
 
-static int rt_bsp_refine_arch(
+static int rt_bsp_refine_arch_v1(
 	uint32_t mesh_id,
 	const float *in_pos,
 	const uint32_t *in_idx,
@@ -1371,4 +1371,570 @@ static void rt_bsp_refined_free(struct rt_bsp_refined *r)
 	free(r->attributes);
 	free(r->tri_materials);
 	memset(r, 0, sizeof(*r));
+}
+/* Additional sealed patches. Preserve each patch's outer edges verbatim, including
+ * UV splits. Classify the full input before emitting anything. Commit atomically. */
+typedef struct
+{
+    double x, y, z;
+} W14;
+static W14 w14_add(W14 a, W14 b) { return (W14){a.x + b.x, a.y + b.y, a.z + b.z}; }
+static W14 w14_mul(W14 a, double b) { return (W14){a.x * b, a.y * b, a.z * b}; }
+static W14 w14_sub(W14 a, W14 b) { return w14_add(a, w14_mul(b, -1)); }
+static double w14_dot(W14 a, W14 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static W14 w14_cross(W14 a, W14 b)
+{
+    return (W14){a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x};
+}
+static double w14_len(W14 a) { return sqrt(w14_dot(a, a)); }
+static W14 w14_unit(W14 a) { return w14_mul(a, 1 / fmax(1e-20, w14_len(a))); }
+static W14 w14_pos(const float *p, uint32_t i) { return (W14){p[3 * i], p[3 * i + 1], p[3 * i + 2]}; }
+static W14 w14_dir(uint32_t v)
+{
+    double n[3];
+    rt_bsp_unpack_oct16(v, n);
+    return (W14){n[0], n[1], n[2]};
+}
+struct w14_edge
+{
+    uint32_t a, b, t[2];
+    uint8_t k[2], count, curve;
+};
+struct w14_ctx
+{
+    const float *p;
+    const uint32_t *f;
+    const struct xgpu_world_rt_vertex *v;
+    const uint16_t *m;
+    uint32_t *w;
+    W14 *n;
+    struct w14_edge *e;
+    size_t mask;
+    uint8_t *kind, *used;
+    struct rt_bsp_dyn d;
+};
+static struct w14_edge *w14_find(struct w14_ctx *c, uint32_t t, int k, int insert)
+{
+    const uint32_t *f = c->f + 3 * t;
+    uint32_t a = c->w[f[k]], b = c->w[f[(k + 1) % 3]];
+    if (a == b)
+        return NULL;
+    if (a > b)
+    {
+        uint32_t z = a;
+        a = b;
+        b = z;
+    }
+    size_t i = rt_bsp_hash2(a, b) & c->mask;
+    while (c->e[i].count && (c->e[i].a != a || c->e[i].b != b))
+        i = (i + 1) & c->mask;
+    struct w14_edge *e = c->e + i;
+    if (insert)
+    {
+        e->a = a;
+        e->b = b;
+        if (e->count < 2)
+        {
+            e->t[e->count] = t;
+            e->k[e->count] = k;
+        }
+        if (e->count < 3)
+            e->count++;
+    }
+    return e->count ? e : NULL;
+}
+static int w14_kind(const char *name, int arch)
+{
+    char a[256];
+    unsigned i;
+    if (!name)
+        return 0;
+    for (i = 0; i + 1 < sizeof(a) && name[i]; i++)
+    {
+        char b = name[i];
+        a[i] = b == '\\' ? '/' : b >= 'A' && b <= 'Z' ? b + 32 : b;
+    }
+    a[i] = 0;
+    const char *s = strrchr(a, '/');
+    s = s ? s + 1 : a;
+    if (strstr(s, "_inv") || strstr(s, "fake") || strstr(s, " off") || strstr(s, "glow"))
+        return 0;
+    if (rt_bsp_shader_is_flat_ceiling_lamp(s))
+        return 1;
+    if (strstr(s, "covenant light ") && (strstr(s, "bright white") || strstr(s, "40 white") ||
+                                         strstr(s, "dim blue") || strstr(s, "dim white")))
+        return 3;
+    if (strstr(s, "light bright overhead") || strstr(s, "light bright white") ||
+        strstr(s, "light pin bright") || strstr(s, "light dim blue") || strstr(s, "light dim white") ||
+        strstr(s, "c20 light "))
+        return 2;
+    if (!arch || strstr(s, "floor") || strstr(s, "ground") || strstr(s, "cliff") || strstr(s, "alpha") ||
+        strstr(s, "glass") || strstr(s, "grate") || strstr(s, "water") || strstr(s, "terrain"))
+        return 0;
+    if (strstr(s, "covenant metal") || strstr(s, "covenant rounded") || strstr(s, "c_mothership"))
+        return 6;
+    if (strstr(s, "metal") || strstr(s, "panels generic ext") || strstr(s, "column") || strstr(s, "circle"))
+        return 5;
+    if (strstr(s, "steel") || strstr(s, "panel") || strstr(s, "pipes"))
+        return 4;
+    return 0;
+}
+/* Lightmap coordinates are signed SNORM16. Interpolate once before rounding. */
+static struct xgpu_world_rt_vertex w14_mix(const struct w14_ctx *c, const uint32_t f[3], double u, double v,
+                                           W14 n)
+{
+    double w[3] = {1 - u - v, u, v}, uv[2] = {0}, lm[2] = {0}, nn[3] = {n.x, n.y, n.z};
+    unsigned pick = w[0] >= w[1] ? 0 : 1;
+    if (w[2] > w[pick])
+        pick = 2;
+    struct xgpu_world_rt_vertex a = c->v[f[pick]];
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 2; j++)
+        {
+            uv[j] += w[i] * c->v[f[i]].uv[j];
+            lm[j] += w[i] * (int16_t)(c->v[f[i]].lightmap_uv >> (16 * j));
+        }
+    a.uv[0] = (float)uv[0];
+    a.uv[1] = (float)uv[1];
+    a.lightmap_uv = (uint16_t)lrint(lm[0]) | ((uint32_t)(uint16_t)lrint(lm[1]) << 16);
+    a.normal = rt_bsp_pack_oct16(nn);
+    a.tangent = rt_bsp_reorth_tan_oct16(a.tangent, nn);
+    return a;
+}
+static uint32_t w14_v(struct w14_ctx *c, W14 a, struct xgpu_world_rt_vertex v)
+{
+    double p[3] = {a.x, a.y, a.z};
+    return rt_bsp_dyn_push_v(&c->d, p, &v);
+}
+static int w14_tri(struct w14_ctx *c, uint32_t a, uint32_t b, uint32_t d, uint16_t mat, W14 ref)
+{
+    if (c->d.oom)
+        return 0;
+    W14 p = w14_pos(c->d.pos, a), q = w14_pos(c->d.pos, b), r = w14_pos(c->d.pos, d);
+    W14 cr = w14_cross(w14_sub(q, p), w14_sub(r, p));
+    if (!(w14_dot(ref, cr) > 1e-11))
+        return 0;
+    rt_bsp_dyn_push_t(&c->d, a, b, d, mat);
+    return !c->d.oom;
+}
+static W14 w14_face(const float *p, const uint32_t *f)
+{
+    W14 a = w14_pos(p, f[0]);
+    return w14_unit(w14_cross(w14_sub(w14_pos(p, f[1]), a), w14_sub(w14_pos(p, f[2]), a)));
+}
+/* Reject isolated folds. Walk across at most two planar diagonals to find
+ * another parallel hinge with the same bend sign and similar turning angle. */
+static int w14_strip(struct w14_ctx *c, const struct w14_edge *e, int side)
+{
+    uint32_t t = e->t[side];
+    W14 p = w14_pos(c->p, e->a), axis = w14_unit(w14_sub(w14_pos(c->p, e->b), p)), n = c->n[t];
+    double dp = w14_dot(n, c->n[e->t[1 - side]]);
+    const uint32_t *f = c->f + 3 * e->t[1 - side];
+    double sign = w14_dot(n, w14_sub(w14_pos(c->p, f[(e->k[1 - side] + 2) % 3]), p));
+    uint32_t list[7] = {t};
+    int end = 1;
+    for (int i = 0; i < end; i++)
+    {
+        for (int k = 0; k < 3; k++)
+        {
+            struct w14_edge *g = w14_find(c, list[i], k, 0);
+            if (!g || g == e || g->count != 2)
+                continue;
+            int s = g->t[0] == list[i];
+            uint32_t next = g->t[s];
+            if (c->m[next] != c->m[t])
+                continue;
+            double d = w14_dot(n, c->n[next]);
+            if (d > .9998 && end < 7 && i < 3 && next != t)
+            {
+                list[end++] = next;
+                continue;
+            }
+            if (!g->curve || fabs(d - dp) > .085)
+                continue;
+            W14 b = w14_unit(w14_sub(w14_pos(c->p, g->a), w14_pos(c->p, g->b)));
+            if (fabs(w14_dot(axis, b)) < .975)
+                continue;
+            W14 r = w14_pos(c->p, c->f[3 * next + (g->k[s] + 2) % 3]);
+            if (w14_dot(n, w14_sub(r, p)) * sign > 0.)
+                return 1;
+        }
+    }
+    return 0;
+}
+/* Analytic fillet in the plane perpendicular to the shared edge. A quadratic
+ * offset has zero derivative at each planar join and a common tangent at the
+ * ridge. The footprint tapers to zero at both pinned ends. */
+static int w14_arc(struct w14_ctx *c, struct w14_edge *e)
+{
+    W14 a = w14_pos(c->p, e->a), b = w14_pos(c->p, e->b), ab = w14_sub(b, a);
+    double len = w14_len(ab), alt[2], proj[2], width = .060;
+    if (len < .055)
+        return 0;
+    W14 mid = w14_unit(w14_add(c->n[e->t[0]], c->n[e->t[1]]));
+    double cs = w14_dot(mid, c->n[e->t[0]]), sn = sqrt(fmax(0., 1 - cs * cs)), sign = 0;
+    for (int side = 0; side < 2; side++)
+    {
+        uint32_t t = e->t[side], opp = c->f[3 * t + (e->k[side] + 2) % 3];
+        W14 q = w14_sub(w14_pos(c->p, opp), a);
+        alt[side] = w14_len(w14_cross(ab, q)) / len;
+        if (alt[side] < .028)
+            return 0;
+        double z = w14_dot(q, mid);
+        if (!side)
+            sign = z > 0 ? 1 : -1;
+        if (sign * z <= 0)
+            return 0;
+        proj[side] = w14_dot(q, ab) / (len * len);
+        width = fmin(width, .23 * alt[side] / fmax(1., fmax(proj[side], 1. - proj[side])));
+    }
+    width = fmin(width, .008 / sn);
+    if (width < .002)
+        return 0;
+    enum
+    {
+        U = 4,
+        V = 3
+    };
+    for (int side = 0; side < 2; side++)
+    {
+        uint32_t t = e->t[side], k = e->k[side], ids[3], row[V + 1][U + 1];
+        uint16_t m = c->m[t];
+        for (int j = 0; j < 3; j++)
+            ids[j] = c->f[3 * t + (k + j) % 3];
+        int reverse = c->w[ids[0]] != e->a;
+        W14 op = w14_pos(c->p, ids[2]), fn = c->n[t], ref = w14_face(c->p, c->f + 3 * t);
+        for (int j = 0; j <= V; j++)
+        {
+            double y = (double)j / V;
+            W14 axis = w14_mul(ab, 1 / len), perp = w14_sub(w14_sub(op, a), w14_mul(ab, proj[side]));
+            row[j][0] = ids[0];
+            row[j][U] = ids[1];
+            for (int i = 1; i < U; i++)
+            {
+                double x = (double)(reverse ? U - i : i) / U, band = width * 4 * x * (1 - x),
+                       v = band * y / alt[side];
+                W14 base = w14_add(a, w14_mul(ab, x));
+                W14 q = w14_add(w14_add(base, w14_mul(perp, v)),
+                                w14_mul(mid, sign * .5 * sn * band * (1 - y) * (1 - y)));
+                /* At fixed axial station the profile is quadratic. Its axial derivative
+                   also vanishes at the planar join. Both halves share the ridge normal. */
+                double slope = sign * .5 * sn * 4 * width * (1 - 2 * x) * (1 - y * y) / len;
+                W14 n = w14_unit(
+                    w14_sub(w14_add(w14_mul(mid, 1 - y), w14_mul(fn, y / cs)), w14_mul(axis, slope)));
+                double along = reverse ? 1. - proj[side] : proj[side];
+                double u = (double)i / U - v * along;
+                /* Preserve the authored field across the flat remainder and ease the
+                   analytic ridge correction to zero at its two pinned ends. */
+                W14 stock = w14_add(w14_mul(w14_dir(c->v[ids[0]].normal), 1 - u - v),
+                                    w14_add(w14_mul(w14_dir(c->v[ids[1]].normal), u),
+                                            w14_mul(w14_dir(c->v[ids[2]].normal), v)));
+                double amount = .18 * 4 * x * (1 - x) * (1 - y) * (1 - y);
+                if (j == 0)
+                {
+                    const uint32_t *src = c->f + 3 * e->t[0];
+                    uint32_t l = src[e->k[0]], r = src[(e->k[0] + 1) % 3];
+                    double h = c->w[l] == e->a ? x : 1 - x;
+                    stock = w14_add(w14_mul(w14_dir(c->v[l].normal), 1 - h),
+                                    w14_mul(w14_dir(c->v[r].normal), h));
+                }
+                if (w14_dot(stock, mid) < .5)
+                    return 0;
+                n = w14_unit(w14_add(w14_mul(stock, 1 - amount), w14_mul(n, amount)));
+                row[j][i] = w14_v(c, q, w14_mix(c, ids, u, v, n));
+            }
+        }
+        for (int j = 0; j < V; j++)
+            for (int i = 0; i < U; i++)
+            {
+                if (i < U - 1 && !w14_tri(c, row[j][i], row[j][i + 1], row[j + 1][i + 1], m, ref))
+                    return 0;
+                if (i > 0 && !w14_tri(c, row[j][i], row[j + 1][i + 1], row[j + 1][i], m, ref))
+                    return 0;
+            }
+        for (int i = 0; i < U; i++)
+            if (!w14_tri(c, row[V][i], row[V][i + 1], ids[2], m, ref))
+                return 0;
+    }
+    return 1;
+}
+/* Pair rectangular emitter triangles on their common diagonal. The original
+ * perimeter is never split. Separate side vertices permit hard frame normals. */
+static int w14_cove(struct w14_ctx *c, struct w14_edge *e, int type, uint16_t metal, uint32_t *lens)
+{
+    uint32_t t = e->t[0], u = e->t[1], k = e->k[0], l = e->k[1];
+    const uint32_t *f = c->f + 3 * t, *g = c->f + 3 * u;
+    uint32_t ids[4] = {f[k], g[(l + 2) % 3], f[(k + 1) % 3], f[(k + 2) % 3]};
+    W14 a[4], n = c->n[t], ref = w14_face(c->p, f);
+    if (w14_dot(n, c->n[u]) < .99999 || n.z > .54 || w14_dot(ref, w14_face(c->p, g)) < .99999)
+        return 0;
+    if (c->w[ids[0]] != c->w[g[(l + 1) % 3]])
+        return 0;
+    for (int i = 0; i < 4; i++)
+        a[i] = w14_pos(c->p, ids[i]);
+    W14 center = w14_mul(w14_add(a[0], a[2]), .5);
+    if (w14_len(w14_sub(center, w14_mul(w14_add(a[1], a[3]), .5))) > 2e-5)
+        return 0;
+    W14 x = w14_sub(a[1], a[0]), y = w14_sub(a[3], a[0]);
+    double sx = w14_len(x), sy = w14_len(y);
+    if (fmin(sx, sy) < .016 || fmax(sx, sy) > 4.0 || fabs(w14_dot(x, y)) > .12 * sx * sy)
+        return 0;
+    double depth = type == 3 ? .006 : type == 2 ? .007 : .0055;
+    double step[5] = {0, .026, .065, .089, .109}, drop[5] = {0, .09, .14, .87, 1.};
+    if (type == 3)
+    {
+        step[1] = .032;
+        step[2] = .062;
+        step[3] = .091;
+        drop[1] = .065;
+        drop[2] = .34;
+        drop[3] = .78;
+    }
+    if (type == 1)
+    {
+        step[4] = .087;
+        step[3] = .079;
+    }
+    W14 ring[5][4];
+    for (int j = 0; j < 5; j++)
+        for (int i = 0; i < 4; i++)
+            ring[j][i] = w14_sub(w14_add(a[i], w14_mul(w14_sub(center, a[i]), step[j])),
+                                 w14_mul(n, depth * drop[j]));
+    for (int i = 0; i < 4; i++)
+    {
+        int h = (i + 1) % 4;
+        for (int j = 0; j < 4; j++)
+        {
+            W14 p[4] = {ring[j][i], ring[j][h], ring[j + 1][h], ring[j + 1][i]};
+            W14 fn = w14_unit(w14_cross(w14_sub(p[1], p[0]), w14_sub(p[3], p[0])));
+            if (w14_dot(fn, ref) < .001)
+                return 0;
+            if (w14_dot(n, ref) < 0)
+                fn = w14_mul(fn, -1);
+            uint32_t v[4];
+            for (int r = 0; r < 4; r++)
+            {
+                int corner = (r == 0 || r == 3) ? i : h;
+                int z = j + (r >= 2);
+                uint32_t tri[3] = {ids[corner], ids[0], ids[2]};
+                struct xgpu_world_rt_vertex attr = w14_mix(c, tri, .5 * step[z], .5 * step[z], fn);
+                attr.uv[0] = (float)((corner == i ? 0. : 1.) * w14_len(w14_sub(a[i], a[h])) * 2.5);
+                attr.uv[1] = (float)(step[z] + drop[z] * depth);
+                v[r] = w14_v(c, p[r], attr);
+            }
+            if (!w14_tri(c, v[0], v[1], v[2], metal, ref) || !w14_tri(c, v[0], v[2], v[3], metal, ref))
+                return 0;
+        }
+    }
+    for (int s = 0; s < 2; s++)
+    {
+        const uint32_t *orig = s ? g : f;
+        int edge = s ? l : k;
+        for (int j = 0; j < 3; j++)
+        {
+            uint32_t tri[3] = {orig[j], orig[edge], orig[(edge + 1) % 3]};
+            int corner = 0;
+            while (corner < 4 && c->w[orig[j]] != c->w[ids[corner]])
+                corner++;
+            if (corner == 4)
+                return 0;
+            lens[(s ? u : t) * 3 + j] =
+                w14_v(c, ring[4][corner], w14_mix(c, tri, .5 * step[4], .5 * step[4], n));
+        }
+    }
+    return !c->d.oom;
+}
+#ifndef W14_RECORD
+#define W14_RECORD(kind, t, u, first, last, start, end) ((void)0)
+#endif
+static int w14_build(const float *pos, const uint32_t *idx, const struct xgpu_world_rt_vertex *attr,
+                     const uint16_t *mat, uint32_t nv, uint32_t nt, uint32_t opaque,
+                     const struct xgpu_world_rt_material *mats, uint32_t nm, struct rt_bsp_refined *out)
+{
+    struct w14_ctx c = {.p = pos, .v = attr, .m = mat, .f = idx};
+    uint32_t *slots = NULL, *lens = NULL;
+    uint8_t kinds[XGPU_WORLD_RT_MATERIALS] = {0}, seen[XGPU_WORLD_RT_MATERIALS] = {0};
+    uint32_t flags[XGPU_WORLD_RT_MATERIALS] = {0};
+    uint16_t frames[4] = {0, UINT16_MAX, UINT16_MAX, UINT16_MAX};
+    unsigned arcs = 0, lights = 0;
+    int ok = 0;
+    size_t wc = 64, ec = 64;
+    if (!pos || !attr || !idx || !mat || !mats || !out || !nv || !nt || nv > XGPU_WORLD_RT_VERTICES ||
+        nt > XGPU_STREAM_WORLD_AO_MESH_TRIANGLES || opaque > nt)
+        return 0;
+    while (wc < 2ull * nv)
+        wc *= 2;
+    while (ec < 5ull * nt)
+        ec *= 2;
+    c.mask = ec - 1;
+    c.e = calloc(ec, sizeof(*c.e));
+    slots = calloc(wc, sizeof(*slots));
+    c.w = malloc(nv * sizeof(*c.w));
+    c.n = calloc(nt, sizeof(*c.n));
+    c.used = calloc(nt, 1);
+    c.kind = calloc(nt, 1);
+    lens = calloc(nt * 3, sizeof(*lens));
+    if (!c.e || !slots || !c.w || !c.n || !c.used || !c.kind || !lens)
+        goto done;
+    if (!rt_bsp_dyn_grow_v(&c.d, nv))
+        goto done;
+    memcpy(c.d.pos, pos, nv * 12);
+    memcpy(c.d.attr, attr, nv * sizeof(*attr));
+    c.d.vcount = nv;
+    for (uint32_t i = 0; i < nm; i++)
+        if (mats[i].index < XGPU_WORLD_RT_MATERIALS)
+            flags[mats[i].index] = mats[i].flags;
+    for (uint32_t i = 0; i < nv; i++)
+    {
+        W14 p = w14_pos(pos, i);
+        if (!isfinite(p.x) || !isfinite(p.y) || !isfinite(p.z) || w14_len(p) > 1e7)
+            goto done;
+        size_t s =
+            rt_bsp_hash3(llround(p.x * 100000.), llround(p.y * 100000.), llround(p.z * 100000.)) & (wc - 1);
+        while (slots[s] && w14_len(w14_sub(p, w14_pos(pos, slots[s] - 1))) != 0.)
+            s = (s + 1) & (wc - 1);
+        if (!slots[s])
+            slots[s] = i + 1;
+        c.w[i] = slots[s] - 1;
+    }
+    for (uint32_t t = 0; t < nt; t++)
+    {
+        uint16_t m = mat[t];
+        const uint32_t *f = idx + 3 * t;
+        if (f[0] >= nv || f[1] >= nv || f[2] >= nv || m >= XGPU_WORLD_RT_MATERIALS)
+            goto done;
+        if (!seen[m])
+        {
+            seen[m] = 1;
+            kinds[m] =
+                w14_kind(xgpu_vulkan_lt2_material_name(m), rt_bsp_shader_is_arch_bevelable(m, flags[m]));
+        }
+        int k = kinds[m];
+        if (k >= 4 && t < opaque && frames[k - 3] == UINT16_MAX)
+            frames[k - 3] = m;
+        if (k >= 4 && t >= opaque)
+            k = 0;
+        c.kind[t] = (uint8_t)k;
+        c.n[t] = w14_face(pos, f);
+        /* Some additive wall quads carry a perpendicular placeholder normal.
+           Retail BSP indices wind clockwise. Use the geometric front there. */
+        if (w14_dot(c.n[t], w14_dir(attr[f[0]].normal)) < (k > 0 && k < 4 ? .2 : 0))
+            c.n[t] = w14_mul(c.n[t], -1);
+        for (int j = 0; j < 3; j++)
+            w14_find(&c, t, j, 1);
+    }
+    for (size_t i = 0; i < ec; i++)
+    {
+        struct w14_edge *e = c.e + i;
+        if (e->count != 2)
+            continue;
+        uint32_t t = e->t[0], u = e->t[1];
+        if (t == u || c.kind[t] < 4 || mat[t] != mat[u] || c.kind[u] != c.kind[t])
+            continue;
+        double dp = w14_dot(c.n[t], c.n[u]);
+        if (dp < .743145 || dp > .978148 || fabs(c.n[t].z) > .967 || fabs(c.n[u].z) > .967)
+            continue;
+        const uint32_t *f = idx + 3 * t, *g = idx + 3 * u;
+        uint32_t a = f[e->k[0]], b = f[(e->k[0] + 1) % 3], h = g[e->k[1]], j = g[(e->k[1] + 1) % 3];
+        if (c.w[a] != c.w[j] || c.w[b] != c.w[h])
+            continue;
+        if (w14_dot(w14_dir(attr[a].normal), w14_dir(attr[j].normal)) < .99 ||
+            w14_dot(w14_dir(attr[b].normal), w14_dir(attr[h].normal)) < .99)
+            continue;
+        e->curve = 1;
+    }
+    for (size_t i = 0; i < ec; i++)
+    {
+        struct w14_edge *e = c.e + i;
+        if (e->count != 2)
+            continue;
+        uint32_t t = e->t[0], u = e->t[1], v0 = c.d.vcount, t0 = c.d.tcount;
+        int type = c.kind[t], accepted = 0;
+        if (!type || t == u || c.used[t] || c.used[u] || mat[t] != mat[u])
+            continue;
+        if (e->curve && (w14_strip(&c, e, 0) || w14_strip(&c, e, 1)))
+        {
+            accepted = w14_arc(&c, e);
+            arcs += accepted;
+        }
+        else if (type <= 3 && frames[type] != UINT16_MAX && ((t < opaque) == (u < opaque)))
+        {
+            accepted = w14_cove(&c, e, type, frames[type], lens);
+            lights += accepted;
+        }
+        if (c.d.oom)
+            goto done;
+        if (!accepted)
+        {
+            c.d.vcount = v0;
+            c.d.tcount = t0;
+            continue;
+        }
+        c.used[t] = c.used[u] = type < 4 ? 2 : 1;
+        W14_RECORD(type, t, u, t0, c.d.tcount, v0, c.d.vcount);
+    }
+    if (!arcs && !lights)
+        goto done;
+    uint32_t op = 0;
+    for (uint32_t t = 0; t < nt; t++)
+    {
+        if (t == opaque)
+            op = c.d.tcount;
+        if (c.used[t] == 1)
+            continue;
+        const uint32_t *f = (c.used[t] == 2 ? lens : idx) + 3 * t;
+        if (!rt_bsp_dyn_grow_t(&c.d, 1))
+            goto done;
+        memcpy(c.d.idx + 3 * c.d.tcount, f, 12);
+        c.d.mat[c.d.tcount++] = mat[t];
+    }
+    if (opaque == nt)
+        op = c.d.tcount;
+    *out = (struct rt_bsp_refined){c.d.pos, c.d.idx, c.d.attr, c.d.mat, c.d.vcount, c.d.tcount, op};
+    ok = 1;
+    host_logf(HOST_LOG_INFO, "vulkan: BSP v2 %u curved hinges, %u light recesses, %u -> %u triangles", arcs,
+              lights, nt, c.d.tcount);
+done:
+    if (!ok)
+    {
+        free(c.d.pos);
+        free(c.d.idx);
+        free(c.d.attr);
+        free(c.d.mat);
+    }
+    free(c.e);
+    free(slots);
+    free(c.w);
+    free(c.n);
+    free(c.used);
+    free(c.kind);
+    free(lens);
+    return ok;
+}
+static int rt_bsp_refine_arch(uint32_t mesh_id, const float *p, const uint32_t *f,
+                              const struct xgpu_world_rt_vertex *v, const uint16_t *m, uint32_t nv,
+                              uint32_t nt, uint32_t op, const struct xgpu_world_rt_material *materials,
+                              uint32_t nm, struct rt_bsp_refined *out)
+{
+    int base = rt_bsp_refine_arch_v1(mesh_id, p, f, v, m, nv, nt, op, materials, nm, out);
+    const char *flag = getenv("HALO_BSP_REFINE_V2");
+    if (nt < 500 || !op || !rt_bsp_refine_enabled() || (flag && !strcmp(flag, "0")))
+        return base;
+    struct rt_bsp_refined r = {0};
+    if (base)
+    {
+        p = out->positions;
+        f = out->indices;
+        v = out->attributes;
+        m = out->tri_materials;
+        nv = out->vertex_count;
+        nt = out->triangle_count;
+        op = out->opaque_count;
+    }
+    if (!w14_build(p, f, v, m, nv, nt, op, materials, nm, &r))
+        return base;
+    if (base)
+        rt_bsp_refined_free(out);
+    *out = r;
+    return 1;
 }

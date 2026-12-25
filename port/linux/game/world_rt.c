@@ -2606,6 +2606,323 @@ static void world_rt_casings_add(long *count)
 	}
 }
 
+/* Additive BSP strips are separate, non-intersectable GLOW instances.
+ * Keep that routing. Append opaque rings and their rear seat only to the
+ * render BSP, and use the recessed corners for the glow upload. */
+struct w14_fixture
+{
+	long faces[2], metal;
+	struct world_rt_source_vertex v[4];
+	float n[3];
+	int cov;
+};
+static int w14_contains(char const *s, char const *word)
+{
+	char const *a, *b;
+	int c;
+	if (!s)
+		return 0;
+	for (; *s; s++)
+	{
+		for (a = s, b = word; *a && *b; a++, b++)
+		{
+			c = *a;
+			if (c >= 'A' && c <= 'Z')
+				c += 32;
+			if (c != *b)
+				break;
+		}
+		if (!*b)
+			return 1;
+	}
+	return 0;
+}
+static int w14_light_class(char const *s)
+{
+	if (!s || w14_contains(s, "_inv") || w14_contains(s, "glow") || w14_contains(s, " off") ||
+		w14_contains(s, "fake"))
+		return -1;
+	if (w14_contains(s, "covenant light "))
+		return (w14_contains(s, "bright white") || w14_contains(s, "40 white") ||
+				w14_contains(s, "dim blue") || w14_contains(s, "dim white"))
+				   ? 1
+				   : -1;
+	if (w14_contains(s, "light bright overhead") || w14_contains(s, "light bright white") ||
+		w14_contains(s, "light pin bright") || w14_contains(s, "light dim blue") ||
+		w14_contains(s, "light dim white") || w14_contains(s, "c20 light "))
+		return 0;
+	return -1;
+}
+static float w14_vdot(float const *a, float const *b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+static int w14_cross_unit(float *n, float const *a, float const *b)
+{
+	int i;
+	float len;
+	for (i = 0; i < 3; i++)
+		n[i] = a[(i + 1) % 3] * b[(i + 2) % 3] - a[(i + 2) % 3] * b[(i + 1) % 3];
+	len = sqrtf(w14_vdot(n, n));
+	if (!(len > 1e-10f))
+		return 0;
+	for (i = 0; i < 3; i++)
+		n[i] /= len;
+	return 1;
+}
+static int w14_glow_pair(struct world_rt_source_mesh const *g, long a, long b, struct w14_fixture *p)
+{
+	unsigned long const *t = g->triangles[a], *u = g->triangles[b];
+	float x[3], y[3], lx, ly;
+	int i, j, r, s, k;
+	for (i = 0; i < 3; i++)
+		for (j = 0; j < 3; j++)
+		{
+			if (t[i] != u[(j + 1) % 3] || t[(i + 1) % 3] != u[j])
+				continue;
+			p->v[0] = g->vertices[t[i]];
+			p->v[1] = g->vertices[u[(j + 2) % 3]];
+			p->v[2] = g->vertices[t[(i + 1) % 3]];
+			p->v[3] = g->vertices[t[(i + 2) % 3]];
+			for (k = 0; k < 3; k++)
+			{
+				x[k] = p->v[1].position[k] - p->v[0].position[k];
+				y[k] = p->v[3].position[k] - p->v[0].position[k];
+				if (fabsf(x[k] + y[k] - (p->v[2].position[k] - p->v[0].position[k])) > 0.00002f)
+					return 0;
+			}
+			lx = sqrtf(w14_vdot(x, x));
+			ly = sqrtf(w14_vdot(y, y));
+			if (lx < .016f || ly < .016f || lx > 4 || ly > 4 || fabsf(w14_vdot(x, y)) > .12f * lx * ly ||
+				!w14_cross_unit(p->n, x, y))
+				return 0;
+			if (w14_vdot(p->n, p->v[0].normal) < .2f)
+				for (k = 0; k < 3; k++)
+					p->n[k] = -p->n[k];
+			if (p->n[2] > .54f)
+				return 0;
+			for (r = 0; r < 4; r++)
+				for (s = 0; s < 3; s++)
+					if (!((p->v[r].position[s] >= -10000.f) && (p->v[r].position[s] <= 10000.f)))
+						return 0;
+			p->faces[0] = a;
+			p->faces[1] = b;
+			return 1;
+		}
+	return 0;
+}
+static int w14_frame(struct w14_fixture const *p, struct world_rt_source_mesh *m,
+					 struct world_rt_source_mesh *g, long base, long tri)
+{
+	static float const inset[2][5] = {{0, .026f, .065f, .089f, .109f}, {0, .032f, .062f, .091f, .109f}};
+	static float const drop[2][5] = {{0, .09f, .14f, .87f, 1}, {0, .065f, .34f, .78f, 1}};
+	struct world_rt_source_vertex ring[5][4], *v, *q;
+	float depth = p->cov ? .006f : .007f, step, side[3], in[3], n[3], t[3], b[3], len, center[3];
+	int i, j, k, h, z, idx, corner;
+	long f;
+	for (k = 0; k < 3; k++)
+		center[k] = .5f * (p->v[0].position[k] + p->v[2].position[k]);
+	for (j = 0; j < 5; j++)
+		for (i = 0; i < 4; i++)
+		{
+			v = &ring[j][i];
+			*v = p->v[i];
+			for (k = 0; k < 3; k++)
+				v->normal[k] = p->n[k];
+			step = inset[p->cov][j];
+			for (k = 0; k < 3; k++)
+				v->position[k] += step * (center[k] - v->position[k]) - p->n[k] * depth * drop[p->cov][j];
+			for (k = 0; k < 2; k++)
+			{
+				v->uv[k] += step * (.5f * (p->v[0].uv[k] + p->v[2].uv[k]) - v->uv[k]);
+				v->lightmap_uv[k] =
+					(short)(v->lightmap_uv[k] +
+							step * (.5f * (p->v[0].lightmap_uv[k] + p->v[2].lightmap_uv[k]) -
+									v->lightmap_uv[k]));
+			}
+		}
+	for (i = 0; i < 4; i++)
+		for (j = 0; j < 4; j++)
+		{
+			h = (i + 1) % 4;
+			for (k = 0; k < 3; k++)
+			{
+				side[k] = ring[j][h].position[k] - ring[j][i].position[k];
+				in[k] = ring[j + 1][i].position[k] - ring[j][i].position[k];
+			}
+			if (!w14_cross_unit(n, side, in) || fabsf(w14_vdot(n, p->n)) < .001f)
+				return 0;
+			len = sqrtf(w14_vdot(side, side));
+			for (k = 0; k < 3; k++)
+				t[k] = side[k] / len;
+			if (!w14_cross_unit(b, n, t))
+				return 0;
+			if (w14_vdot(n, p->n) < 0)
+				for (k = 0; k < 3; k++)
+					n[k] = -n[k];
+			for (z = 0; z < 4; z++)
+			{
+				corner = (z == 1 || z == 2) ? h : i;
+				idx = j + (z >= 2);
+				v = m->vertices + base + z;
+				*v = ring[idx][corner];
+				for (k = 0; k < 3; k++)
+				{
+					v->normal[k] = n[k];
+					v->tangent[k] = t[k];
+					v->binormal[k] = b[k];
+				}
+				v->uv[0] = corner == i ? 0 : len * 2.5f;
+				v->uv[1] = inset[p->cov][idx] + drop[p->cov][idx] * depth;
+			}
+			for (z = 0; z < 2; z++)
+			{
+				m->triangles[tri][0] = base;
+				m->triangles[tri][1] = base + 1 + z;
+				m->triangles[tri][2] = base + 2 + z;
+				m->triangle_materials[tri] = (unsigned short)p->metal;
+				world_rt_face_out(m->vertices, m->triangles[tri]);
+				tri++;
+			}
+			base += 4;
+		}
+	/* Close the back with the same metal. The independently evaluated light
+	   sits 0.46 mm in front, so the rear seat cannot hide its emitting side. */
+	for (i = 0; i < 4; i++)
+		m->vertices[base + i] = ring[4][i];
+	for (j = 0; j < 2; j++)
+	{
+		f = p->faces[j];
+		for (z = 0; z < 3; z++)
+		{
+			q = &g->vertices[g->triangles[f][z]];
+			for (i = 0; i < 4; i++)
+				if (q->position[0] == p->v[i].position[0] && q->position[1] == p->v[i].position[1] &&
+					q->position[2] == p->v[i].position[2])
+					break;
+			if (i == 4)
+				return 0;
+			m->triangles[tri][z] = base + i;
+			*q = ring[4][i];
+			for (k = 0; k < 3; k++)
+				q->position[k] += .00015f * p->n[k];
+		}
+		m->triangle_materials[tri] = (unsigned short)p->metal;
+		world_rt_face_out(m->vertices, m->triangles[tri]);
+		tri++;
+	}
+	return 1;
+}
+static int w14_recess_glows(struct world_rt_source_mesh *mesh, struct world_rt_source_mesh *g)
+{
+	struct world_rt_source_mesh m = {0}, dup = {0};
+	struct w14_fixture *list = NULL;
+	long metal[2] = {-1, -1}, i, j, n = 0, op = mesh->opaque_count, nt = mesh->triangle_count,
+		 nv = mesh->vertex_count, add;
+	unsigned char *used = NULL;
+	int *type = NULL, c, ok = 0;
+	char const *s;
+	struct world_rt_glow probe;
+	struct world_rt_source_map maps[4];
+	if (!g->triangle_count || g->triangle_count > WORLD_RT_MESH_TRIANGLES || mesh->part_count ||
+		g->part_count)
+		return 0;
+	for (i = 0; i < op; i++)
+	{
+		j = mesh->triangle_materials[i];
+		if (mesh->materials[j].flags & 7)
+			continue;
+		s = world_rt_source_name(mesh->materials[j].shader);
+		if (!w14_contains(s, "metal") || w14_contains(s, "floor") || w14_contains(s, "glass") ||
+			w14_contains(s, "grate"))
+			continue;
+		c = w14_contains(s, "covenant metal");
+		if (metal[c] < 0)
+			metal[c] = j;
+	}
+	type = malloc(sizeof(*type) * g->material_count);
+	used = calloc(g->triangle_count, 1);
+	list = calloc(g->triangle_count / 2, sizeof(*list));
+	if (!type || !used || !list)
+		goto done;
+	for (i = 0; i < g->material_count; i++)
+	{
+		c = w14_light_class(world_rt_source_name(g->materials[i].shader));
+		memset(&probe, 0, sizeof(probe));
+		type[i] = c >= 0 && metal[c] >= 0 &&
+						  world_rt_source_glow_still(g->materials[i].shader, NULL, &probe, maps)
+					  ? c
+					  : -1;
+	}
+	for (i = 0; i < g->triangle_count; i++)
+	{
+		c = type[g->triangle_materials[i]];
+		if (c < 0 || used[i])
+			continue;
+		for (j = i + 1; j < g->triangle_count && j < i + 128; j++)
+		{
+			if (g->triangle_materials[j] != g->triangle_materials[i] || used[j])
+				continue;
+			if (!w14_glow_pair(g, i, j, &list[n]))
+				continue;
+			used[i] = used[j] = 1;
+			list[n].metal = metal[c];
+			list[n].cov = c;
+			n++;
+			break;
+		}
+	}
+	add = 34 * n;
+	if (!n || nt + add > WORLD_RT_MESH_TRIANGLES || nv + 68 * n > WORLD_RT_MESH_TRIANGLES ||
+		!world_rt_render_fits(nt + add, 0))
+		goto done;
+	m = *mesh;
+	m.vertex_count = nv + 68 * n;
+	m.triangle_count = nt + add;
+	m.opaque_count = op + add;
+	dup = *g;
+	dup.vertex_count = g->triangle_count * 3;
+	if (!world_rt_source_mesh_make(&m))
+	{
+		memset(&dup, 0, sizeof(dup));
+		goto done;
+	}
+	if (!world_rt_source_mesh_make(&dup))
+		goto done;
+	memcpy(m.vertices, mesh->vertices, nv * sizeof(*m.vertices));
+	memcpy(m.materials, mesh->materials, m.material_count * sizeof(*m.materials));
+	memcpy(dup.materials, g->materials, g->material_count * sizeof(*g->materials));
+	memcpy(dup.triangle_materials, g->triangle_materials,
+		   g->triangle_count * sizeof(*g->triangle_materials));
+	for (i = 0; i < g->triangle_count; i++)
+		for (j = 0; j < 3; j++)
+		{
+			dup.triangles[i][j] = 3 * i + j;
+			dup.vertices[3 * i + j] = g->vertices[g->triangles[i][j]];
+		}
+	for (i = 0; i < nt; i++)
+	{
+		j = i < op ? i : i + add;
+		memcpy(m.triangles[j], mesh->triangles[i], sizeof(*m.triangles));
+		m.triangle_materials[j] = mesh->triangle_materials[i];
+	}
+	for (i = 0; i < n; i++)
+		if (!w14_frame(&list[i], &m, &dup, nv + 68 * i, op + 34 * i))
+			goto done;
+	world_rt_source_mesh_free(mesh);
+	world_rt_source_mesh_free(g);
+	*mesh = m;
+	*g = dup;
+	ok = 1;
+done:
+	if (!ok)
+	{
+		world_rt_source_mesh_free(&m);
+		world_rt_source_mesh_free(&dup);
+	}
+	free(list);
+	free(used);
+	free(type);
+	return ok;
+}
+
 /* (as drawn) a BSP's glows (world_rt_structure_glow): each additive
 material its render mesh leaves out a GLOW mesh of its own, emitters alone
 (no ray meets them), its triangles in the world, turned to face as their
@@ -2614,7 +2931,7 @@ structure draws it, still; the frame's instances carry them
 (world_rt_structure_glows_add) and lt2's bake lights them
 (xgpu_vulkan_lt2_bake.c's lt2_bake_glows). A material whose draw the
 evaluation cannot run (world_rt_source_glow) has none */
-static void world_rt_structure_glows_make(short bsp_index)
+static void world_rt_structure_glows_make(short bsp_index, struct world_rt_source_mesh *ready)
 {
 	struct world_rt_source_mesh glows, part;
 	long material, triangle, made_count = 0, triangles = 0;
@@ -2623,7 +2940,12 @@ static void world_rt_structure_glows_make(short bsp_index)
 	memset(&part, 0, sizeof(part));
 	if (bsp_index < 0 || bsp_index >= WORLD_RT_BSPS || world_rt.bsps[bsp_index].glows)
 		return;
-	if (world_rt_source_structure_glows(bsp_index, &glows) <= 0 || !world_rt_source_mesh_make(&glows) ||
+	if (ready->vertices)
+	{
+		glows = *ready;
+		memset(ready, 0, sizeof(*ready));
+	}
+	else if (world_rt_source_structure_glows(bsp_index, &glows) <= 0 || !world_rt_source_mesh_make(&glows) ||
 		world_rt_source_structure_glows(bsp_index, &glows) <= 0)
 		goto done;
 	part.vertex_count = glows.triangle_count * 3;
@@ -2742,7 +3064,8 @@ world_rt.bsps[bsp_index] without overwriting world_rt.structure or
 world_rt.bsp_index. Returns the triangle count uploaded, or 0 if skipped. */
 static int world_rt_structure_render_bsp(short bsp_index, int set_active)
 {
-	struct world_rt_source_mesh mesh;
+	struct world_rt_source_mesh mesh, ready = {0};
+	char const *global = getenv("HALO_BSP_REFINE"), *v2 = getenv("HALO_BSP_REFINE_V2");
 	unsigned char *owned = NULL;
 	long count, expected;
 	unsigned long id, size;
@@ -2764,11 +3087,24 @@ static int world_rt_structure_render_bsp(short bsp_index, int set_active)
 		return 0;
 	}
 	count = world_rt_source_structure_mesh(bsp_index, &mesh);
+	if (count == expected && (!global || (strcmp(global, "0") && strcmp(global, "off") && strcmp(global, "false"))) &&
+		(!v2 || strcmp(v2, "0")) && !world_rt.bsps[bsp_index].glows)
+	{
+		if (world_rt_source_structure_glows(bsp_index, &ready) > 0 &&
+			world_rt_source_mesh_make(&ready) && world_rt_source_structure_glows(bsp_index, &ready) > 0)
+		{
+			if (w14_recess_glows(&mesh, &ready))
+				count = expected = mesh.triangle_count;
+		}
+		else
+			world_rt_source_mesh_free(&ready);
+	}
 	size = count == expected ? world_rt_blob_build(&mesh, &owned) : 0;
 	id = size ? world_rt_id_take() : 0;
 	if (!id)
 	{
 		world_rt_mesh_discard(owned);
+		world_rt_source_mesh_free(&ready);
 		world_rt_source_mesh_free(&mesh);
 		return 0;
 	}
@@ -2783,7 +3119,8 @@ static int world_rt_structure_render_bsp(short bsp_index, int set_active)
 		halo_world_ao_mesh_release(world_rt.bsps[bsp_index].collision);
 	world_rt.bsps[bsp_index].collision = 0;
 	world_rt_panes_render(bsp_index);
-	world_rt_structure_glows_make(bsp_index);
+	world_rt_structure_glows_make(bsp_index, &ready);
+	world_rt_source_mesh_free(&ready);
 	platform_log("world ao: the ray-traced scene's structure, BSP %d, as drawn: %ld "
 		"triangles (collision %ld), %ld of them alpha-tested or transparent, %ld transparent left out; %ld vertices, %ld materials "
 		"(%ld of the map's), %ld textures; %.0f KB, read in %.2f ms", (int)bsp_index, count,
