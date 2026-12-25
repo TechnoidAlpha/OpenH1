@@ -5400,6 +5400,13 @@ def builtin_handoff_specs() -> List[Tuple[Any, ...]]:
                 ("seam-actor-fuel-rod-gun-r1", "weapons/fuel rod gun/fuel rod gun", "weapon", False, "HALO_SEAM_ACTOR_FUEL_ROD_GUN_R1", "Conforming rigid patches on fuel rod gun, keep articulation, facial animation and effects intact", 2640, 629, 0, 0, 56.0, 0.002),
                 ("seam-actor-flamethrower-r1", "weapons/flamethrower/flamethrower", "weapon", False, "HALO_SEAM_ACTOR_FLAMETHROWER_R1", "Conforming rigid patches on flamethrower, keep articulation, facial animation and effects intact", 3850, 1442, 0, 0, 47.0, 0.0013),
                 ("seam-actor-flamethrower-fp-r1", "weapons/flamethrower/fp/fp", "weapon", False, "HALO_SEAM_ACTOR_FLAMETHROWER_FP_R1", "Conforming rigid patches on flamethrower fp, keep articulation, facial animation and effects intact", 6850, 2166, 0, 0, 47.0, 0.0013),
+                # Wave 20: Final 6 campaign 3rd-person world weapons (100% campaign weapon coverage)
+                ("seam-actor-world-assault-rifle-r1", "weapons/assault rifle/assault rifle", "weapon", False, "HALO_SEAM_ACTOR_WORLD_ASSAULT_RIFLE_R1", "World assault rifle only. Preserve displays, cutouts, emission, UV charts and rigid nodes.", 3590, 748, 0, 0, 46.0, 0.0015),
+                ("seam-actor-world-shotgun-r1", "weapons/shotgun/shotgun", "weapon", False, "HALO_SEAM_ACTOR_WORLD_SHOTGUN_R1", "World shotgun only. Preserve displays, cutouts, emission, UV charts and rigid nodes.", 3780, 1086, 0, 0, 44.0, 0.0018),
+                ("seam-actor-world-rocket-launcher-r1", "weapons/rocket launcher/rocket launcher", "weapon", False, "HALO_SEAM_ACTOR_WORLD_ROCKET_LAUNCHER_R1", "World rocket launcher only. Preserve displays, cutouts, emission, UV charts and rigid nodes.", 4670, 1446, 0, 0, 44.0, 0.0013),
+                ("seam-actor-world-plasma-rifle-r1", "weapons/plasma rifle/plasma rifle", "weapon", False, "HALO_SEAM_ACTOR_WORLD_PLASMA_RIFLE_R1", "World plasma rifle only. Preserve displays, cutouts, emission, UV charts and rigid nodes.", 3300, 1010, 0, 0, 55.0, 0.0016),
+                ("seam-actor-world-plasma-pistol-r1", "weapons/plasma pistol/plasma pistol", "weapon", False, "HALO_SEAM_ACTOR_WORLD_PLASMA_PISTOL_R1", "World plasma pistol only. Preserve displays, cutouts, emission, UV charts and rigid nodes.", 2570, 770, 0, 0, 55.0, 0.0013),
+                ("seam-actor-world-needler-r1", "weapons/needler/needler", "weapon", False, "HALO_SEAM_ACTOR_WORLD_NEEDLER_R1", "World needler only. Preserve displays, cutouts, emission, UV charts and rigid nodes.", 2460, 544, 0, 0, 54.0, 0.0018),
             )
         ],
     ]

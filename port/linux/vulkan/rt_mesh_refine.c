@@ -13899,7 +13899,7 @@ struct w15_edge
 };
 struct w15_plan
 {
-	int kind;
+	int kind, w20_lip;
 	double xyz[2][3], normal[3], inset, projection, fraction;
 };
 struct w15_face
@@ -13919,6 +13919,8 @@ struct w15_work
 	unsigned char *eligible;
 	uint32_t opaque;
 	int fixture, longsword, actor;
+	int w20_model, w20_node;
+	double w20_lo[3], w20_hi[3];
 };
 static int w15_keys(const void *x, const void *y)
 {
@@ -14027,6 +14029,248 @@ static int w15_triangle(struct w15_face *f, int a, int b, int c)
 	ix[2] = c;
 	return 1;
 }
+/* Wave 20. Exact world model plus exact shader. Several shader names
+ * contain /fp/ even on the dropped weapon. No prefix matches here. */
+enum w20_model
+{
+	W20_NONE,
+	W20_AR,
+	W20_SG,
+	W20_RL,
+	W20_PR,
+	W20_PP,
+	W20_NEEDLER
+};
+
+static int w20_model_id(uint32_t tag)
+{
+#define W20_TAG(path) (tag == rt_mesh_refine_tag_hash("weapons/" path "/" path))
+	if (W20_TAG("assault rifle"))
+		return W20_AR;
+	if (W20_TAG("shotgun"))
+		return W20_SG;
+	if (W20_TAG("rocket launcher"))
+		return W20_RL;
+	if (W20_TAG("plasma rifle"))
+		return W20_PR;
+	if (W20_TAG("plasma pistol"))
+		return W20_PP;
+	if (W20_TAG("needler"))
+		return W20_NEEDLER;
+#undef W20_TAG
+	return W20_NONE;
+}
+
+static int w20_surface(const struct rt_refine_mesh *s, const uint32_t *f, int model, const char *name)
+{
+	if (!name)
+		return 0;
+	uint32_t shader = rt_mesh_refine_tag_hash(name);
+	/* Nonzero multipurpose G, enclosed in 16-texel tiles on the 512 atlas.
+	 * Conservative face boxes cover bilinear footprints and wrapped edges. */
+	double x = 512, y = 512, u = 0, v = 0;
+	for (int j = 0; j < 3; j++)
+	{
+		double a = s->uv[2 * f[j]] * 512., b = s->uv[2 * f[j] + 1] * 512.;
+		if (!(a >= 0 && a <= 512 && b >= 0 && b <= 512))
+			return 0;
+		x = fmin(x, a - 2);
+		y = fmin(y, b - 2);
+		u = fmax(u, a + 2);
+		v = fmax(v, b + 2);
+	}
+#define W20_SHADER(path) (shader == rt_mesh_refine_tag_hash("weapons/" path))
+#define W20_HIT(a, b, c, d) (x <= (c) * 16 && u >= (a) * 16 && y <= (d) * 16 && v >= (b) * 16)
+	switch (model)
+	{
+	case W20_AR:
+		return (W20_SHADER("assault rifle/fp/shaders/gun") ||
+				W20_SHADER("assault rifle/fp/shaders/grip")) &&
+			   !W20_HIT(2, 26, 4, 28);
+	case W20_SG:
+		return W20_SHADER("shotgun/shaders/shotgun gun") && !W20_HIT(0, 6, 2, 7) &&
+			   !W20_HIT(32, 6, 34, 7) && !W20_HIT(7, 11, 11, 14) && !W20_HIT(17, 26, 19, 28);
+	case W20_RL:
+		if (W20_SHADER("rocket launcher/shaders/rocket launcher ends"))
+			return 1;
+		return (W20_SHADER("rocket launcher/shaders/rocket launcher grip") ||
+				W20_SHADER("rocket launcher/shaders/rocket launcher body") ||
+				W20_SHADER("rocket launcher/shaders/rocket launcher tubes")) &&
+			   !W20_HIT(21, 29, 24, 32) && !W20_HIT(21, -3, 24, 0);
+	case W20_PR:
+		return (W20_SHADER("plasma rifle/fp/shaders/gun") || W20_SHADER("plasma rifle/fp/shaders/dull")) &&
+			   !W20_HIT(1, 4, 3, 6) && !W20_HIT(14, 9, 18, 12) && !W20_HIT(17, 13, 23, 15) &&
+			   !W20_HIT(16, 17, 20, 19) && !W20_HIT(5, 18, 8, 24) && !W20_HIT(24, 19, 32, 22) &&
+			   !W20_HIT(-8, 19, 0, 22);
+	case W20_PP:
+		return (W20_SHADER("plasma pistol/shaders/pp dull") ||
+				W20_SHADER("plasma pistol/shaders/pp shiney")) &&
+			   !W20_HIT(-3, 0, 6, 2) && !W20_HIT(29, 0, 38, 2) && !W20_HIT(-3, 32, 6, 34) &&
+			   !W20_HIT(29, 32, 38, 34) && !W20_HIT(24, 9, 26, 12) && !W20_HIT(7, 16, 9, 21) &&
+			   !W20_HIT(21, 30, 28, 32) && !W20_HIT(21, -2, 28, 0);
+	case W20_NEEDLER:
+		return (W20_SHADER("needler/shaders/needler gun") || W20_SHADER("needler/shaders/needler dull")) &&
+			   !W20_HIT(4, 2, 10, 7) && !W20_HIT(14, 2, 15, 4) && !W20_HIT(0, 7, 1, 8) &&
+			   !W20_HIT(32, 7, 33, 8) && !W20_HIT(14, 11, 15, 14) && !W20_HIT(16, 14, 17, 15) &&
+			   !W20_HIT(4, 17, 14, 29) && !W20_HIT(14, 17, 17, 31) && !W20_HIT(0, 22, 3, 28) &&
+			   !W20_HIT(32, 22, 35, 28);
+	default:
+		return 0;
+	}
+#undef W20_HIT
+#undef W20_SHADER
+}
+
+/* Fitted cross sections in rigid node space. The launcher tubes are
+ * slightly skew to local X, and the two drum sections have distinct axes.
+ * Preserve the source radius at both ends of a taper. */
+struct w20_axis
+{
+	int model, node;
+	double lo, hi, y, z, dy, dz, rmin, rmax;
+};
+static int w20_fit(struct w15_work *ctx, uint32_t l, uint32_t r, double limit)
+{
+	static const struct w20_axis axes[] = {
+		{W20_AR, 0, .171, .200, 0, .0524, 0, 0, .00346, .00354},
+		{W20_AR, 0, .159, .180, 0, .02329, 0, 0, .00665, .00675},
+		{W20_SG, 0, -.055, .178, 0, -.003187, 0, 0, .00406, .00414},
+		{W20_SG, 0, -.0244, .150, 0, .00885, 0, 0, .00795, .0094},
+		{W20_SG, 1, .055, .078, -.00004, -.00703, 0, 0, .00665, .00675},
+		{W20_RL, 3, -.257, .165, .007317, -.011271, .0001955, -.000289, .01322, .01328},
+		{W20_RL, 3, -.257, .165, -.007669, .010947, .0001955, -.000289, .01322, .01328},
+		{W20_RL, 3, -.236, -.184, -.0001456, -.0001221, 0, 0, .02750, .02905},
+		{W20_RL, 3, -.101, .001, .0000025, .0000021, 0, 0, .02750, .02905}};
+	const struct rt_refine_mesh *s = ctx->src;
+	uint32_t i = l / 3, j = r / 3;
+	if (!ctx->eligible[i] || !ctx->eligible[j] || i == j)
+		return 0;
+	uint32_t a = s->tris[l], b = s->tris[3 * i + (l + 1) % 3];
+	if (ctx->weld[a] != ctx->weld[s->tris[3 * j + (r + 1) % 3]] || ctx->weld[b] != ctx->weld[s->tris[r]])
+		return 0;
+	const float *p = s->pos + 3 * a, *q = s->pos + 3 * b;
+	for (size_t k = 0; k < sizeof(axes) / sizeof(*axes); k++)
+	{
+		const struct w20_axis *t = axes + k;
+		if (ctx->w20_model != t->model || ctx->w20_node != t->node || fmin(p[0], q[0]) < t->lo ||
+			fmax(p[0], q[0]) > t->hi)
+			continue;
+		double dp = v3_dot(ctx->normal[i], ctx->normal[j]);
+		int cap = fabs(p[0] - q[0]) < .00003 &&
+				  fmax(fabs(ctx->normal[i][0]), fabs(ctx->normal[j][0])) > .985 &&
+				  fmin(fabs(ctx->normal[i][0]), fabs(ctx->normal[j][0])) < .05;
+		if (!cap && dp < .40)
+			continue;
+		/* Leave the slanted front shoulder of the shotgun on the rim path. */
+		if (t->model == W20_SG && !cap && fmax(fabs(ctx->normal[i][0]), fabs(ctx->normal[j][0])) > .50)
+			continue;
+		double ay = p[1] - t->y - p[0] * t->dy, az = p[2] - t->z - p[0] * t->dz;
+		double by = q[1] - t->y - q[0] * t->dy, bz = q[2] - t->z - q[0] * t->dz;
+		double ra = hypot(ay, az), rb = hypot(by, bz);
+		if (t->model == W20_SG && t->node == 0 && fmax(p[2], q[2]) > .017)
+			continue;
+		if (fmin(ra, rb) < t->rmin || fmax(ra, rb) > t->rmax)
+			continue;
+		double y = .5 * (ay + by), z = .5 * (az + bz), radius = hypot(y, z);
+		if (radius < .84 * .5 * (ra + rb))
+			continue;
+		if (fabs(ctx->normal[i][0]) > .98 && fabs(ctx->normal[j][0]) > .98)
+			continue;
+		double bend = fmin(limit, .5 * (ra + rb) - radius);
+		double delta[3] = {0, bend * y / radius, bend * z / radius};
+		struct w15_plan plan = {.kind = 1};
+		for (int h = 0; h < 3; h++)
+		{
+			double pos = .5 * ((double)p[h] + q[h]) + delta[h];
+			plan.xyz[0][h] = plan.xyz[1][h] = (float)rtm_clamp(pos, ctx->w20_lo[h], ctx->w20_hi[h]);
+		}
+		/* A separate normal on each chart retains the authored end-cap break. */
+		uint32_t slots[2] = {l, r};
+		/* On a closed tube, roll the new midpoint into the barrel. The two
+		 * sides share the arc vertex. Each keeps a separate tangent support,
+		 * with UVs derived from the original chart. Do not touch open rims. */
+		if (cap && ctx->actor == 1 && bend > .00004 && (t->model != W20_RL || t->rmax < .014))
+		{
+			double span[3], width = fmin(limit * .18, .035 * radius);
+			for (int h = 0; h < 3; h++)
+				span[h] = (double)q[h] - p[h];
+			double length = v3_unit(span);
+			if (length < .0001)
+				return 0;
+			struct w15_plan side_plan[2] = {plan, plan};
+			double dirs[2][3], alt[2], proj[2];
+			for (int side = 0; side < 2; side++)
+			{
+				uint32_t slot = slots[side], opp = s->tris[3 * (slot / 3) + (slot + 2) % 3];
+				for (int h = 0; h < 3; h++)
+					dirs[side][h] = (double)s->pos[3 * opp + h] - p[h];
+				double along = v3_dot(span, dirs[side]);
+				proj[side] = side ? 1 - along / length : along / length;
+				for (int h = 0; h < 3; h++)
+					dirs[side][h] -= along * span[h];
+				alt[side] = v3_unit(dirs[side]);
+				width = fmin(width, .12 * alt[side] / (1 + fabs(proj[side] - .5)));
+			}
+			if (width > .000003)
+			{
+				for (int side = 0; side < 2; side++)
+				{
+					struct w15_plan *out = side_plan + side;
+					out->w20_lip = 1;
+					out->inset = width / alt[side];
+					out->projection = proj[side];
+					for (int h = 0; h < 3; h++)
+					{
+						double d = dirs[0][h] + dirs[1][h];
+						double base =
+							.5 * ((double)p[h] + q[h]) + delta[h] * fmin(1., (limit - width) / bend);
+						out->xyz[0][h] =
+							(float)rtm_clamp(base + .293 * width * d, ctx->w20_lo[h], ctx->w20_hi[h]);
+						out->xyz[1][h] =
+							(float)rtm_clamp(base + width * dirs[side][h], ctx->w20_lo[h], ctx->w20_hi[h]);
+						out->normal[h] = -d;
+					}
+					v3_unit(out->normal);
+				}
+				ctx->plans[l] = side_plan[0];
+				ctx->plans[r] = side_plan[1];
+				return 1;
+			}
+		}
+
+		for (int side = 0; side < 2; side++)
+		{
+			uint32_t slot = slots[side], u = s->tris[slot], v = s->tris[3 * (slot / 3) + (slot + 1) % 3];
+			struct w15_plan copy = plan;
+			for (int h = 0; h < 3; h++)
+				copy.normal[h] = (double)s->nrm[3 * u + h] + s->nrm[3 * v + h];
+			if (v3_unit(copy.normal) < .5)
+				return 0;
+			if (fabs(ctx->normal[slot / 3][0]) < .05 &&
+				fabs(y * copy.normal[1] + z * copy.normal[2]) > .80 * radius)
+			{
+				double sign = (y * copy.normal[1] + z * copy.normal[2]) > 0 ? 1. : -1.;
+				copy.normal[0] = -sign * (y * t->dy + z * t->dz) / radius;
+				copy.normal[1] = sign * y / radius;
+				copy.normal[2] = sign * z / radius;
+				v3_unit(copy.normal);
+			}
+			if (!side)
+			{
+				for (int h = 0; h < 3; h++)
+					plan.normal[h] = copy.normal[h];
+			}
+			else
+			{
+				ctx->plans[l] = plan;
+				ctx->plans[r] = copy;
+			}
+		}
+		return 1;
+	}
+	return 0;
+}
+
 static void w15_pair(struct w15_work *ctx, uint32_t l, uint32_t r, double width, double crease, int pn)
 {
 	const struct rt_refine_mesh *s = ctx->src;
@@ -14079,6 +14323,11 @@ static void w15_pair(struct w15_work *ctx, uint32_t l, uint32_t r, double width,
 			smooth = 0;
 		}
 	}
+	/* These long strips already carry a continuous highlight. Moving
+	 * the diagonal without its coincident ridge creates a sawtooth. */
+	if (smooth && ctx->w20_model == W20_PR &&
+		fmin(s->pos[3 * a + 2], s->pos[3 * b + 2]) > .043)
+		return;
 	if (smooth)
 	{
 		double na[3], nb[3];
@@ -14097,7 +14346,8 @@ static void w15_pair(struct w15_work *ctx, uint32_t l, uint32_t r, double width,
 			return;
 		double da = v3_dot(ab, na), db = v3_dot(ab, nb);
 		for (int k = 0; k < 3; k++)
-			shift[k] = (db * nb[k] - da * na[k]) * .125;
+			shift[k] = ctx->w20_model >= W20_PR ? (db - da) * n[k] * .08 :
+							 (db * nb[k] - da * na[k]) * .125;
 		double len = sqrt(v3_dot(shift, shift));
 		if (len < 1e-7)
 			return;
@@ -14234,6 +14484,15 @@ static int w15_emit(struct w15_face *f, const struct w15_plan *p)
 		if (!p->kind)
 		{
 			if (!w15_triangle(f, j, h, center))
+				return 0;
+		}
+		else if (p->kind == 1 && p->w20_lip)
+		{
+			double z = p->inset;
+			int a = w15_edge_vertex(f, j, .5, 0, p->xyz[0], p->normal);
+			int b = w15_edge_vertex(f, j, .5 - z * p->projection, z, p->xyz[1], NULL);
+			if (!w15_triangle(f, j, a, b) || !w15_triangle(f, a, h, b) ||
+				!w15_triangle(f, j, b, center) || !w15_triangle(f, b, h, center))
 				return 0;
 		}
 		else if (p->kind == 2)
@@ -14788,7 +15047,10 @@ static int w18_select(struct w15_work *ctx, struct w15_edge *edges, uint32_t ne,
 			l = r;
 			r = tmp;
 		}
-		w15_pair(ctx, l, r, lod->max_error_wu, crease, 0);
+		int fitted = ctx->w20_model && ctx->w20_model <= W20_RL && ctx->w20_node >= 0 &&
+					 w20_fit(ctx, l, r, lod->max_error_wu);
+		if (!fitted)
+			w15_pair(ctx, l, r, lod->max_error_wu, crease, 0);
 		struct w15_plan *p = ctx->plans + l;
 		if (!p->kind)
 			continue;
@@ -14820,6 +15082,12 @@ static int w18_select(struct w15_work *ctx, struct w15_edge *edges, uint32_t ne,
 			}
 			score = ctx->actor == 1 && score > 1e-12 ? sqrt(score * length2) * .018 : 0;
 		}
+		/* Spend the reserved rim budget on creases first, followed by
+		 * complete tube sections (including their axial support edges). */
+		if (ctx->w20_model && p->kind == 2 && score >= 1e-14)
+			score += 2.;
+		else if (fitted)
+			score += 1. + (ctx->w20_model == W20_RL && (s->pos[3*a] > .15f || s->pos[3*a] < -.25f) ? .5 : 0.);
 		choices[n++] = (struct w18_choice){score, l, r};
 	}
 	qsort(choices, n, sizeof(*choices), w18_priority);
@@ -14838,12 +15106,16 @@ static int w18_select(struct w15_work *ctx, struct w15_edge *edges, uint32_t ne,
 		tag == rt_mesh_refine_tag_hash("weapons/flamethrower/flamethrower") ||
 		tag == rt_mesh_refine_tag_hash("weapons/flamethrower/fp/fp"))
 		rim = room;
+	if (ctx->w20_model)
+		rim = ctx->w20_model == W20_RL && ctx->w20_node == 3 ? room / 4 :
+				ctx->w20_model <= W20_RL ? room / 2 : room / 3;
 	memset(ctx->eligible, 0, s->tcount);
 	for (uint32_t i = 0; i < n; i++)
 	{
 		uint32_t l = choices[i].l, r = choices[i].r;
 		int bevel = ctx->plans[l].kind == 2;
-		uint32_t cost = bevel ? 16 : 2;
+		/* A rolled rim adds two lip triangles to each side of a split. */
+		uint32_t cost = bevel ? 16 : (ctx->plans[l].w20_lip ? 6 : 2);
 		if (cost > room || choices[i].score < 1e-14 ||
 			(bevel && (rim < cost || ctx->eligible[l / 3] || ctx->eligible[r / 3])))
 			ctx->plans[l].kind = ctx->plans[r].kind = 0;
@@ -14870,6 +15142,15 @@ static int w18_face(struct w15_face *f, const struct w15_plan *p)
 		if (p[j].kind)
 		{
 			m[j] = w15_edge_vertex(f, j, .5, 0, p[j].xyz[0], p[j].normal);
+			if (p[j].w20_lip)
+			{
+				double z = p[j].inset;
+				int support = w15_edge_vertex(f, j, .5 - z * p[j].projection, z, p[j].xyz[1], NULL);
+				if (!w15_triangle(f, j, m[j], support) ||
+					!w15_triangle(f, m[j], (j + 1) % 3, support))
+					return 0;
+				m[j] = support;
+			}
 			n++;
 		}
 	if (!n)
@@ -14892,7 +15173,7 @@ static int w18_face(struct w15_face *f, const struct w15_plan *p)
 static void w18_index(struct rt_refine_mesh *d, const struct w15_face *f, const uint32_t *src,
 					  uint32_t *map)
 {
-	uint32_t base = d->vcount - f->part.vcount, count = base, ids[10];
+	uint32_t base = d->vcount - f->part.vcount, count = base, ids[12];
 	for (uint32_t i = 0; i < f->part.vcount; i++)
 	{
 		if (i < 3 && map[src[i]])
@@ -14934,6 +15215,19 @@ static int w15_apply(struct rt_refine_upgrade *out, const struct rt_refine_skinn
 	struct w15_edge *edges = malloc(ne * sizeof(*edges));
 	uint32_t *open = malloc(ne * sizeof(*open));
 	int ok = 0;
+	if (actor && !in->is_fp_model)
+		ctx.w20_model = w20_model_id(in->model_tag_hash);
+	ctx.w20_node = in->node_index;
+	if (ctx.w20_model && nv)
+		for (int k = 0; k < 3; k++)
+		{
+			ctx.w20_lo[k] = ctx.w20_hi[k] = s->pos[k];
+			for (uint32_t j = 1; j < nv; j++)
+			{
+				ctx.w20_lo[k] = fmin(ctx.w20_lo[k], s->pos[3 * j + k]);
+				ctx.w20_hi[k] = fmax(ctx.w20_hi[k], s->pos[3 * j + k]);
+			}
+		}
 	ctx.normal = calloc(nt, sizeof(*ctx.normal));
 	ctx.eligible = calloc(nt, 1);
 	ctx.weld = malloc(nv * sizeof(*ctx.weld));
@@ -14989,6 +15283,8 @@ static int w15_apply(struct rt_refine_upgrade *out, const struct rt_refine_skinn
 				((t < ctx.opaque && w18_surface(s, f, name)) ||
 				 ((t < ctx.opaque || tank) && w19_surface(s, f, in->model_tag_hash, shader)));
 		}
+		if (ctx.w20_model)
+			ctx.eligible[t] = rigid && t < ctx.opaque && w20_surface(s, f, ctx.w20_model, name);
 		if (fixture)
 			ctx.eligible[t] = rigid && t < ctx.opaque && w15_frame_shader(fixture, name);
 	}
