@@ -635,7 +635,8 @@ static int rock_move(
 		for (w = 0; w < wcount * 3L; w++)
 			moved[w] = points[w] + delta[w];
 
-		memset(bad_vert, 0, (size_t)wcount);
+		if (wcount > 0)
+			memset(bad_vert, 0, (size_t)wcount);
 		for (t = 0; t < tcount; t++)
 		{
 			long i0 = triangles[t * 3 + 0];

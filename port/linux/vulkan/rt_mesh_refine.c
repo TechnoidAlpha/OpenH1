@@ -10523,7 +10523,7 @@ static int rtm_trellis_probe_dir(const char *cand)
 
 static const char *rtm_trellis_rocks_dir(void)
 {
-	static char resolved[1024];
+	static char resolved[1200];
 	static int state = 0; /* 0=uninit, 1=probing, 2=ready */
 	const char *env = getenv("HALO_RT_TRELLIS_ROCKS");
 	if (env && env[0])
@@ -15362,7 +15362,7 @@ static int rtm_build_recipe_internal(
 			if (marine_r8_fallback)
 			{
 				is_degraded = 1;
-				deg_reason = (marine_r8_fallback_tris != 122u)
+				deg_reason = (marine_r8_fallback_tris != 122u && marine_r8_fallback_tris != 106u)
 					? "marine_r8_source_sig_mismatch"
 					: "marine_r8_budget_or_alloc_failed";
 			}
@@ -15373,7 +15373,7 @@ static int rtm_build_recipe_internal(
 			act_provider = "marine_armored";
 			log_source = "retail_procedural_pn_fallback";
 			is_degraded = 1;
-			deg_reason = (marine_r8_fallback_tris != 122u)
+			deg_reason = (marine_r8_fallback_tris != 122u && marine_r8_fallback_tris != 106u)
 				? "marine_r8_source_sig_mismatch"
 				: "marine_r8_budget_or_alloc_failed";
 		}

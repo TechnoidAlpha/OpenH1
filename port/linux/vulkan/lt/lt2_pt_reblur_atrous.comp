@@ -969,13 +969,20 @@ void main()
             // ramp down to 0.075 on converged foreground actors (!world && depth < 5.0, len_s >= 4..8)
             // to lock in crisp visor/armor/undersuit carbon-weave micro-relief.
             float fg_actor = (!world && depth < 5.0) ? smoothstep(5.0, 4.5, depth) : 0.0;
+            float prop_mid = (!world && depth < 12.0) ? smoothstep(12.0, 5.0, depth) : 0.0;
             // World BSP uses a wider lobe floor (0.28, inv_lobe2 ~ 32) so 10-15 deg stock Xbox
             // bump-map micro-jitter denoises cleanly without specular sparkles while 30-45 deg
-            // beveled metal floor/wall tile seams stay crisp. Foreground actors keep tight 0.14->0.075.
-            float lobe_floor = world ? 0.28 : mix(0.14, 0.075, fg_actor * smoothstep(3.0, 8.0, len_s));
+            // beveled metal floor/wall tile seams stay crisp. Foreground actors and mid-range
+            // beveled doors/fixtures tighten smoothly toward 0.075 as specular history converges.
+            float lobe_floor = world ? 0.28 : mix(0.14, 0.075, max(fg_actor, 0.75 * prop_mid) * smoothstep(3.0, 8.0, len_s));
             float lobe_a = max(float(roughness) * float(roughness), lobe_floor);
             float lobe_hist = mix(0.35, 1.0, clamp((len_s - 1.0) * 0.25, 0.0, 1.0));
             float inv_lobe2_s = ((world ? 2.5 : 8.0) * lobe_hist) / (lobe_a * lobe_a);
+            // Specular-only geometric bevel edge-stop (zero effect when same_n == true on flat
+            // bump-mapped walls/floors; preserves razor-sharp metallic edge glints across 15-45 deg
+            // 3D chamfered bezels, doors, and sculpted light fixtures once converged).
+            float inv_geom_s = mix(22.0, 68.0, clamp((len_s - 2.0) * 0.25, 0.0, 1.0)) *
+                mix(1.0, 0.30, smoothstep(0.14, 0.55, float(roughness)));
             f16vec3 shade_p = want_spec_lobe
                 ? f16vec3(lt2_unfold(unpackSnorm4x8(self_shade_pk16).xy)) : face;
             float max_depth_jump = max(0.25 * depth, 0.5);
@@ -1152,7 +1159,8 @@ void main()
                                 }
                             }
                             float dr_s = abs(float(roughness - q_rough));
-                            float log_rough = -dr_s * inv_rough_sigma_ln2 + log_lobe;
+                            float log_geom_s = same_n ? 0.0 : (-(1.0 - fdot) * inv_geom_s);
+                            float log_rough = -dr_s * inv_rough_sigma_ln2 + log_lobe + log_geom_s;
                             f16vec4 q_spec_v = s_spec[nidx];
                             float yq_s = float(s_ys[nidx]);
                             if (same_plane && dr_s <= 0.18)
@@ -1206,7 +1214,8 @@ void main()
                     {
                         spec_cand |= bit;
                         float16_t q_rough = float16_t(float((qg.y >> 27u) & 0xFu) * (1.0 / 15.0));
-                        q_lr[t] = float16_t(-abs(float(roughness - q_rough)) * inv_rough_sigma_ln2);
+                        float log_geom_s = same_n ? 0.0 : (-(1.0 - fdot) * inv_geom_s);
+                        q_lr[t] = float16_t(-abs(float(roughness - q_rough)) * inv_rough_sigma_ln2 + log_geom_s);
                     }
                 }
 

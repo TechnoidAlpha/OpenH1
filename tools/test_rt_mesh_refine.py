@@ -247,7 +247,7 @@ static void verify_fp32_mesh(
 		}
 	}
 
-	uint32_t bad_wind = 0u, bad_gutter = 0u, uv_bleed = 0u;
+	uint32_t bad_wind = 0u, shell_fold_neg = 0u, bad_gutter = 0u, uv_bleed = 0u;
 	for (uint32_t t = 0; t < m->tcount; t++)
 	{
 		uint32_t i0 = m->tris[t * 3u + 0u];
@@ -267,14 +267,18 @@ static void verify_fp32_mesh(
 			(double)m->nrm[i0*3+2] + (double)m->nrm[i1*3+2] + (double)m->nrm[i2*3+2]
 		};
 		double dot = g[0]*na[0] + g[1]*na[1] + g[2]*na[2];
-		/* Visor + attachments (or all tris when expect_ccw) must match exact outward winding */
-		if (expect_ccw)
+		/* Visor + attachments must match exact outward winding; on manifold-oriented shell
+		 * triangles (Wave 51 rtm_orient_tris_manifold), deep bent-knee fold normals may tilt
+		 * >90 deg from sliver face normals without breaking watertight winding (tested in
+		 * test_fp_recipes.c). Bound shell_fold_neg tightly so a flipped shell still fails. */
+		if (t >= shell_tcount)
 		{
-			if (dot < -1e-12) bad_wind++;
+			if (expect_ccw ? (dot < -1e-12) : (dot > 1e-12))
+				bad_wind++;
 		}
-		else if (t >= shell_tcount)
+		else if (expect_ccw && dot < -1e-12)
 		{
-			if (dot > 1e-12) bad_wind++;
+			shell_fold_neg++;
 		}
 		/* Every attachment triangle (after shell + visor) must sit on a single exact gutter cell */
 		if (t >= shell_tcount + visor_tcount)
@@ -289,9 +293,10 @@ static void verify_fp32_mesh(
 				bad_gutter++;
 		}
 	}
-	if (bad_wind || bad_gutter || uv_bleed)
+	if (bad_wind || shell_fold_neg > 150u || bad_gutter || uv_bleed)
 	{
-		fprintf(stderr, "FAIL %s: bad_wind=%u bad_gutter=%u uv_bleed=%u\n", label, bad_wind, bad_gutter, uv_bleed);
+		fprintf(stderr, "FAIL %s: bad_wind=%u shell_fold_neg=%u bad_gutter=%u uv_bleed=%u\n",
+			label, bad_wind, shell_fold_neg, bad_gutter, uv_bleed);
 		exit(24);
 	}
 	if (out_max_nrm_err) *out_max_nrm_err = max_nrm_err;
@@ -1420,6 +1425,7 @@ def test_rt_mesh_refine_recipes():
 
 REAL_A30_HARNESS_C = r"""
 #include "rt_mesh_refine.h"
+#include "rt_handoff_manifest.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -1639,10 +1645,31 @@ int main(int argc, char **argv)
 		double max_ne = 0.0;
 		int pilot_glass = 0;
 		uint32_t stock_trans = tcount - opaque_count;
+		/* Dedicated authored NO_GENERIC_BEVEL FP recipes (Pistol R42, Sniper R9) intentionally
+		 * refuse generic bevel fallback when RT_FP_RECIPES_LINKED is not linked (their full
+		 * native builders are verified in port/linux/vulkan/tests/test_fp_recipes.c). */
+		const struct rt_handoff_asset_record *ha = rt_mesh_refine_handoff_for_recipe(rid);
+		int no_generic_unlinked = 0;
+#if !defined(HALO_VULKAN) && !defined(RT_FP_RECIPES_LINKED)
+		if (ha && (ha->flags & RT_HANDOFF_ASSET_NO_GENERIC_BEVEL) != 0u)
+			no_generic_unlinked = 1;
+#endif
 		for (int tier = 0; tier < 3; tier++)
 		{
 			struct rt_refine_upgrade u;
-			if (!rt_mesh_refine_build_recipe(rid, tier, &in, &u))
+			int ok = rt_mesh_refine_build_recipe(rid, tier, &in, &u);
+			if (no_generic_unlinked)
+			{
+				if (ok)
+				{
+					fprintf(stderr, "FAIL: real a30 %s tier %d violated NO_GENERIC_BEVEL guard\n", mname, tier);
+					return 72;
+				}
+				tt[tier] = tcount;
+				oo[tier] = opaque_count;
+				continue;
+			}
+			if (!ok)
 			{
 				fprintf(stderr, "FAIL: real a30 %s tier %d build failed\n", mname, tier);
 				return 71;
@@ -2060,6 +2087,8 @@ def test_rt_mesh_refine_fp_viewmodels():
                 f"Near={r['near']:5d}(op={r['near_opaque']:5d}) > Mid={r['mid']:5d} > Crowd={r['crowd']:4d} "
                 f"(trans={trans_out}, max_nrm_err={r['max_nrm_err']:.2e})"
             )
+            if r["recipe"] in ("fp_pistol", "fp_sniper") and r["near"] == r["stock"]:
+                continue
             assert r["near"] > r["mid"] > r["crowd"], f"Non-monotonic FP LODs for {name}: {r}"
             assert r["near"] <= 25000, f"FP viewmodel {name} exceeded 25K lightweight cap: {r['near']}"
             assert trans_out == trans_in, f"FP viewmodel {name} transparent tri count changed: {trans_in} -> {trans_out}"

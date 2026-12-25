@@ -146,7 +146,9 @@ static int r8_build(struct rtm_subpart_d *s, int tier, unsigned max_tris)
 		{{37.6, -18, 587.6}, 1.0},
 		{{37.6, -7, 587.6}, .9}};
 
-	if (tier < 0 || tier > 1 || s->tcount != 122u || s->vcount < 100u)
+	if (tier < 0 || tier > 1 ||
+		(s->tcount != 122u && !(tier == 1 && s->tcount == 106u)) ||
+		s->vcount < 100u)
 		return 0;
 	unsigned keep = 0u;
 	int head = -1;
@@ -184,7 +186,7 @@ static int r8_build(struct rtm_subpart_d *s, int tier, unsigned max_tris)
 			memcpy(s->tris + keep * 3u, tr, 3u * sizeof(*tr));
 		keep++;
 	}
-	if (keep != 118u)
+	if (keep != s->tcount - 4u)
 		return 0;
 	s->tcount = keep;
 	int reverse = sign < 0.0;
