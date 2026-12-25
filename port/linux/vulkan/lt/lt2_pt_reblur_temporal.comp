@@ -73,6 +73,8 @@ shared uvec4   s_chk_surf[50];
 shared uvec2   s_chk_rad[50];
 shared uvec2   s_chk_rad_clean[50];
 shared float   s_chk_thit[50];
+shared uvec2   s_full_g[64];
+shared f16vec2 s_full_y[64];
 shared uint    s_sg_any0[4];
 
 float reblur_luminance(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
@@ -332,6 +334,24 @@ vec3 reblur_spec_env_albedo_ray(ivec2 px, uvec4 surf, vec3 ray_dir)
     // Match 4-bit quantized roughness in PT_IMG_REBLUR_GUIDE for exact demod/remod energy conservation.
     float rough4 = float(min((((surf.y >> 7u) & 0xFFu) + 8u) >> 4u, 15u)) * (1.0 / 15.0);
     return reblur_spec_env_albedo_mat(mat, ray_dir, rough4);
+}
+
+vec3 reblur_spec_env_albedo_guide_ray(ivec2 px, uint guide_key, vec3 ray_dir)
+{
+    if ((guide_key & 0x00200000u) == 0u)
+        return vec3(1.0);
+    uvec4 mat = lt2_fetch_uint(WF_IMG_PT_MAT, px);
+    float rough4 = float((guide_key >> 27u) & 0xFu) * (1.0 / 15.0);
+    return reblur_spec_env_albedo_mat(mat, ray_dir, rough4);
+}
+
+vec3 reblur_spec_env_albedo_guide(ivec2 px, uint guide_key)
+{
+    if ((guide_key & 0x00200000u) == 0u)
+        return vec3(1.0);
+    uint tag5 = (guide_key >> 22u) & 31u;
+    uint owner_r = (tag5 == 31u) ? 65535u : ((tag5 == 0u) ? 0u : 1u);
+    return reblur_spec_env_albedo_guide_ray(px, guide_key, lt2_pixel_ray(px, owner_r));
 }
 
 vec3 reblur_spec_env_albedo(ivec2 px, uvec4 surf)
@@ -1775,6 +1795,67 @@ void main()
         barrier();
     }
 
+    // Phase 1C (REBLUR_MODE_FULL): Pre-fetch each thread's diffuse + demodulated specular once and
+    // publish (depth, guide_key, yd, ys) into a 768 B 8x8 LDS tile (Occ=16 unchanged) so 87.5% of
+    // Phase 2's 4-neighbor luminance stats read 0-cycle LDS with ZERO redundant DI_SURF/FINAL/PT_MAT fetches.
+    f16vec3 full_curr_d = f16vec3(0.0hf);
+    f16vec3 full_curr_s = f16vec3(0.0hf);
+    if (REBLUR_BASE_MODE == REBLUR_MODE_FULL)
+    {
+        uint flid = gl_LocalInvocationIndex;
+        if (present)
+        {
+            const f16vec3 fluma16 = f16vec3(0.2126hf, 0.7152hf, 0.0722hf);
+            uint f_gkey;
+            bool f_has_spec;
+            uint f_owner_ray;
+            if (SPEC_PREBUILT_GUIDE)
+            {
+                f_gkey = pre_guide.y;
+                uint f_tag5 = (f_gkey >> 22u) & 31u;
+                f_owner_ray = (f_tag5 == 31u) ? 65535u : ((f_tag5 == 0u) ? 0u : 1u);
+                f_has_spec = (f_gkey & 0x80000000u) != 0u;
+            }
+            else
+            {
+                f_owner_ray = surf.w;
+                if (surf.w == 0u)
+                    f_has_spec = (surf.y & 0x60u) != 0u;
+                else
+                {
+                    uvec4 fmat = lt2_fetch_uint(WF_IMG_PT_MAT, p);
+                    f_has_spec = ((fmat.y & 0x3FFFFFFFu) != 0u) || ((fmat.z & 0x3FFFFFFFu) != 0u);
+                }
+                uint f_rough4 = min((((surf.y >> 7u) & 0xFFu) + 8u) >> 4u, 15u);
+                f_gkey = (packSnorm4x8(vec4(unpackSnorm2x16(surf.x), 0.0, 0.0)) & 0xFFFFu) |
+                    ((surf.y & 0x3Fu) << 16u) |
+                    (reblur_owner_tag5(surf.w) << 22u) |
+                    (f_rough4 << 27u) |
+                    (f_has_spec ? 0x80000000u : 0u);
+            }
+            ivec2 fgloss = ivec2(pass.size.x, 0);
+            vec3 fraw_d = max(lt2_fetch(LT2_IMAGE_FINAL, p).rgb, vec3(0.0));
+            full_curr_d = f16vec3(clamp(fraw_d, vec3(0.0), vec3(65000.0)));
+            float16_t fyd = dot(full_curr_d, fluma16);
+            float16_t fys = 0.0hf;
+            if (f_has_spec)
+            {
+                vec3 fraw_s = max(lt2_fetch(LT2_IMAGE_FINAL, p + fgloss).rgb, vec3(0.0));
+                vec3 fenv = reblur_spec_env_albedo_guide_ray(p, f_gkey, lt2_pixel_ray(p, f_owner_ray));
+                full_curr_s = f16vec3(clamp(fraw_s / fenv, vec3(0.0), vec3(65000.0)));
+                fys = dot(full_curr_s, fluma16);
+            }
+            s_full_g[flid] = uvec2(floatBitsToUint(depth), f_gkey);
+            s_full_y[flid] = f16vec2(fyd, fys);
+        }
+        else
+        {
+            s_full_g[flid] = uvec2(0u);
+            s_full_y[flid] = f16vec2(0.0hf);
+        }
+        barrier();
+    }
+
     if (!valid)
         return;
 
@@ -2468,43 +2549,96 @@ void main()
         {
             // Full-res Wavefront PT (spec_wf == 1): raw diffuse & specular in LT2_IMAGE_FINAL.
             ivec2 gloss = ivec2(pass.size.x, 0);
-            vec4 raw_d = lt2_fetch(LT2_IMAGE_FINAL, p);
-            vec4 raw_s = px_has_spec ? lt2_fetch(LT2_IMAGE_FINAL, p + gloss) : vec4(0.0);
-            curr_d = f16vec3(clamp(max(raw_d.rgb, vec3(0.0)), vec3(0.0), vec3(65000.0)));
-            if (px_has_spec)
-                curr_s = f16vec3(clamp(max(raw_s.rgb, vec3(0.0)) / reblur_spec_env_albedo_ray(p, surf, view_ray), vec3(0.0), vec3(65000.0)));
+            curr_d = full_curr_d;
+            curr_s = full_curr_s;
             recon_flags |= RECON_HAS_TAPS_D | (px_has_spec ? RECON_HAS_TAPS_S : 0u);
             if (px_has_spec && has_spec_pos)
             {
                 ivec2 sp_sz = textureSize(lt2_uint[WF_IMG_SPEC_RES_POS_CURR], 0);
                 bool sp_is_half = (sp_sz.x < pass.size.x);
                 ivec2 sp_c = sp_is_half ? clamp((p - pass.rectangle.xy) >> 1, ivec2(0), sp_sz - 1) : p;
-                curr_thit = reblur_extract_spec_res_thit_ray(sp_c, surf, view_ray, sp_is_half);
+                uvec4 sp_surf = SPEC_PREBUILT_GUIDE ? uvec4(0u, 0u, floatBitsToUint(depth), 0u) : surf;
+                curr_thit = reblur_extract_spec_res_thit_ray(sp_c, sp_surf, view_ray, sp_is_half);
             }
+            uint self_id_bits = guide_key & 0x07FF0000u;
+            uint self_oct_pk16 = guide_key & 0xFFFFu;
+            ivec2 flxy = ivec2(gl_LocalInvocationID.xy);
             for (int idx = 0; idx < 4; ++idx)
             {
                 int dx = (idx == 0) ? -1 : ((idx == 1) ? 1 : 0);
                 int dy = (idx == 2) ? -1 : ((idx == 3) ? 1 : 0);
+                ivec2 nxy = flxy + ivec2(dx, dy);
+                if (nxy.x >= 0 && nxy.x < 8 && nxy.y >= 0 && nxy.y < 8)
+                {
+                    int nslot = nxy.y * 8 + nxy.x;
+                    uvec2 qg = s_full_g[nslot];
+                    if (qg.x == 0u || (qg.y & 0x07FF0000u) != self_id_bits)
+                        continue;
+                    if (abs(uintBitsToFloat(qg.x) - depth) > max(0.08 * depth, 0.05))
+                        continue;
+                    if ((qg.y & 0xFFFFu) != self_oct_pk16 &&
+                        dot(face, f16vec3(lt2_unfold(unpackSnorm4x8(qg.y).xy))) < 0.85hf)
+                        continue;
+                    f16vec2 qy = s_full_y[nslot];
+                    float yd = float(qy.x);
+                    nbr_m1_d += yd; nbr_m2_d += yd * yd; nbr_w_d += 1.0; nbr_max1_d = max(nbr_max1_d, yd); nbr_cnt_d += 1;
+                    if (px_has_spec && ((qg.y & 0x80000000u) != 0u))
+                    {
+                        float16_t q_rough = float16_t(float((qg.y >> 27u) & 0xFu) * (1.0 / 15.0));
+                        if (abs(q_rough - roughness) <= 0.16hf)
+                        {
+                            float ys = float(qy.y);
+                            nbr_m1_s += ys; nbr_m2_s += ys * ys; nbr_w_s += 1.0; nbr_max1_s = max(nbr_max1_s, ys); nbr_cnt_s += 1;
+                        }
+                    }
+                    continue;
+                }
                 ivec2 q = p + ivec2(dx, dy);
                 if (!inside(q, pass.rectangle))
                     continue;
-                uvec4 qs = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, q);
-                if (qs.z == 0u || qs.w != surf.w || (qs.y & 0x3Fu) != mat_tag)
-                    continue;
-                if (abs(uintBitsToFloat(qs.z) - depth) > max(0.08 * depth, 0.05))
-                    continue;
-                if (qs.x != surf.x && dot(face, f16vec3(lt2_unfold(unpackSnorm2x16(qs.x)))) < 0.85hf)
-                    continue;
-                float yd = reblur_luminance(max(lt2_fetch(LT2_IMAGE_FINAL, q).rgb, vec3(0.0)));
-                nbr_m1_d += yd; nbr_m2_d += yd * yd; nbr_w_d += 1.0; nbr_max1_d = max(nbr_max1_d, yd); nbr_cnt_d += 1;
-                if (px_has_spec)
+                if (SPEC_PREBUILT_GUIDE)
                 {
-                    float16_t q_rough = float16_t(float((qs.y >> 7u) & 0xFFu) * (1.0 / 255.0));
-                    if (abs(q_rough - roughness) <= 0.16hf)
+                    uvec2 qg = lt2_fetch_uint(PT_IMG_REBLUR_GUIDE, q).xy;
+                    if (qg.x == 0u || (qg.y & 0x07FF0000u) != self_id_bits)
+                        continue;
+                    if (abs(uintBitsToFloat(qg.x) - depth) > max(0.08 * depth, 0.05))
+                        continue;
+                    if ((qg.y & 0xFFFFu) != self_oct_pk16 &&
+                        dot(face, f16vec3(lt2_unfold(unpackSnorm4x8(qg.y).xy))) < 0.85hf)
+                        continue;
+                    float yd = reblur_luminance(max(lt2_fetch(LT2_IMAGE_FINAL, q).rgb, vec3(0.0)));
+                    nbr_m1_d += yd; nbr_m2_d += yd * yd; nbr_w_d += 1.0; nbr_max1_d = max(nbr_max1_d, yd); nbr_cnt_d += 1;
+                    if (px_has_spec && ((qg.y & 0x80000000u) != 0u))
                     {
-                        vec3 sq = min(max(lt2_fetch(LT2_IMAGE_FINAL, q + gloss).rgb, vec3(0.0)) / reblur_spec_env_albedo(q, qs), vec3(65000.0));
-                        float ys = reblur_luminance(sq);
-                        nbr_m1_s += ys; nbr_m2_s += ys * ys; nbr_w_s += 1.0; nbr_max1_s = max(nbr_max1_s, ys); nbr_cnt_s += 1;
+                        float16_t q_rough = float16_t(float((qg.y >> 27u) & 0xFu) * (1.0 / 15.0));
+                        if (abs(q_rough - roughness) <= 0.16hf)
+                        {
+                            vec3 sq = min(max(lt2_fetch(LT2_IMAGE_FINAL, q + gloss).rgb, vec3(0.0)) / reblur_spec_env_albedo_guide(q, qg.y), vec3(65000.0));
+                            float ys = reblur_luminance(sq);
+                            nbr_m1_s += ys; nbr_m2_s += ys * ys; nbr_w_s += 1.0; nbr_max1_s = max(nbr_max1_s, ys); nbr_cnt_s += 1;
+                        }
+                    }
+                }
+                else
+                {
+                    uvec4 qs = lt2_fetch_uint(WF_IMG_DI_SURF_CURR, q);
+                    if (qs.z == 0u || qs.w != surf.w || (qs.y & 0x3Fu) != mat_tag)
+                        continue;
+                    if (abs(uintBitsToFloat(qs.z) - depth) > max(0.08 * depth, 0.05))
+                        continue;
+                    if (qs.x != surf.x && dot(face, f16vec3(lt2_unfold(unpackSnorm2x16(qs.x)))) < 0.85hf)
+                        continue;
+                    float yd = reblur_luminance(max(lt2_fetch(LT2_IMAGE_FINAL, q).rgb, vec3(0.0)));
+                    nbr_m1_d += yd; nbr_m2_d += yd * yd; nbr_w_d += 1.0; nbr_max1_d = max(nbr_max1_d, yd); nbr_cnt_d += 1;
+                    if (px_has_spec)
+                    {
+                        float16_t q_rough = float16_t(float((qs.y >> 7u) & 0xFFu) * (1.0 / 255.0));
+                        if (abs(q_rough - roughness) <= 0.16hf)
+                        {
+                            vec3 sq = min(max(lt2_fetch(LT2_IMAGE_FINAL, q + gloss).rgb, vec3(0.0)) / reblur_spec_env_albedo(q, qs), vec3(65000.0));
+                            float ys = reblur_luminance(sq);
+                            nbr_m1_s += ys; nbr_m2_s += ys * ys; nbr_w_s += 1.0; nbr_max1_s = max(nbr_max1_s, ys); nbr_cnt_s += 1;
+                        }
                     }
                 }
             }

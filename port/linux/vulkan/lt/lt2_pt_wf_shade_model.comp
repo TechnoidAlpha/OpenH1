@@ -55,6 +55,7 @@ void cone_footprint(vec3 d, float wide, vec3 e1, vec3 e2, vec2 uv[3], out vec2 d
 #define SEC_STATIC_VIS_MODE 2
 #define SEC_SUN_VIS_MODE 2
 #define SEC_CHANGING_M_MODE 0
+#define SEC_SINGLE_LOOP_CHANGING 1
 #define SEC_NEED_WF_PBR_SHADE 1
 #include "lt2_pt_secondary_shade.glsl"
 

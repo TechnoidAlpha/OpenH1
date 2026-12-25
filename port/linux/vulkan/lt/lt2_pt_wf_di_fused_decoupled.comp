@@ -165,23 +165,25 @@ void main()
     }
 
     // Phase 1 & 2: STRICT lexical scope BEFORE barrier() so PtVertex v dies prior to the
-    // 1.5 KB 8x8 LDS exchange (preserves 256 VGPRs/lane Wave32, 0 spills on RDNA 3.5).
+    // 1.5 KB 8x8 LDS exchange (retains only 3-VGPR mat_1a_xyz to avoid a second 16 B/px WF_IMG_PT_MAT read).
     bool saw_sky = false;
     bool saw_sun = false;
+    uvec3 mat_1a_xyz = uvec3(0u);
     {
-        uvec4 surf_1a, mat_1a_unused;
+        uvec4 surf_1a, mat_1a;
         uvec2 res_1a;
         bool present_1a = di_decode_and_temporal(pixel, swz_wg, in_stripe, checker, quad_di,
             use_grid, SPEC_RR_GUIDES, false, SPEC_REGIR, SPEC_HAS_SUN,
-            surf_1a, res_1a, mat_1a_unused);
+            surf_1a, res_1a, mat_1a);
         if (in_stripe && !present_1a)
             saw_sky = true;
+        mat_1a_xyz = mat_1a.xyz;
         s_di_surf[lid] = present_1a ? surf_1a : uvec4(0u);
         s_di_res[lid] = present_1a ? res_1a : uvec2(WF_DI_PACK_NONE, 0u);
     }
     barrier();
 
-    // Phase 3: Reload PtVertex v from LDS surf0, run 0-cycle LDS spatial reuse,
+    // Phase 3: Reload PtVertex v from LDS surf0 + cached 3-VGPR mat_1a_xyz, run 0-cycle LDS spatial reuse,
     // decoupled visibility compaction, and emit 6-bit bounce hint for Stage 2A.
     uvec4 surf0 = s_di_surf[lid];
     uvec2 res0 = s_di_res[lid];
@@ -189,7 +191,7 @@ void main()
     PtVertex v;
     uvec4 w_unused, g_unused;
     bool present = in_stripe && surf0.z != 0u &&
-        wf_primary_vertex_from_surf(pixel, surf0, v, w_unused, g_unused);
+        wf_primary_vertex_from_surf_mat(pixel, surf0, uvec4(mat_1a_xyz, 0u), v, w_unused, g_unused);
 
     if (write_half_mat && in_stripe && surf0.z != 0u && (surf0.y & WF_SURF_FLAG_HAS_MAT) != 0u)
     {

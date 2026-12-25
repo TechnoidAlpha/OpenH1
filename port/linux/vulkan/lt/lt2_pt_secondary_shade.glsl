@@ -421,13 +421,9 @@ void sec_static_lamps(PtVertex v, vec3 origin, inout uint h, int candidates, boo
     if (!(length_to > 0.0))
         return;
 #if SEC_STATIC_VIS_MODE == 1
-    vec3 lamp_vis = playable
-        ? (lt2_ray_vis_binary(origin, ray / length_to, length_to) ? vec3(1.0) : vec3(0.0))
-        : lt2_ray_vis_fused_glass(origin, ray / length_to, length_to, wf_has_glass());
+    vec3 lamp_vis = lt2_ray_vis_fused_glass(origin, ray / length_to, length_to, !playable && wf_has_glass());
 #elif SEC_STATIC_VIS_MODE == 2
-    vec3 lamp_vis = (playable && paired)
-        ? (lt2_ray_vis_binary(origin, ray / length_to, length_to) ? vec3(1.0) : vec3(0.0))
-        : lt2_ray_vis_fused_glass(origin, ray / length_to, length_to, wf_has_glass());
+    vec3 lamp_vis = lt2_ray_vis_fused_glass(origin, ray / length_to, length_to, !(playable && paired) && wf_has_glass());
 #else
     vec3 lamp_vis = lt2_ray_vis_fused_glass(origin, ray / length_to, length_to, wf_has_glass());
 #endif
@@ -549,14 +545,10 @@ void sec_direct_suns(PtVertex v, vec3 origin, bool specular_path, bool delta, in
             vec3 s_orig = front_sun ? sun_origin : back_orig;
 #if SEC_SUN_VIS_MODE == 1
             bool playable_sun = (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
-            vec3 sun_through = playable_sun
-                ? (lt2_ray_vis_binary(s_orig, l, lt2_sun_reach(sun)) ? vec3(1.0) : vec3(0.0))
-                : lt2_ray_vis_fused_glass(s_orig, l, lt2_sun_reach(sun), wf_has_glass());
+            vec3 sun_through = lt2_ray_vis_fused_glass(s_orig, l, lt2_sun_reach(sun), !playable_sun && wf_has_glass());
 #elif SEC_SUN_VIS_MODE == 2
             bool fast_sun_vis = !delta && (own.seed.w & WF_FLAG_PLAYABLE) != 0u;
-            vec3 sun_through = fast_sun_vis
-                ? (lt2_ray_vis_binary(s_orig, l, lt2_sun_reach(sun)) ? vec3(1.0) : vec3(0.0))
-                : lt2_ray_vis_fused_glass(s_orig, l, lt2_sun_reach(sun), wf_has_glass());
+            vec3 sun_through = lt2_ray_vis_fused_glass(s_orig, l, lt2_sun_reach(sun), !fast_sun_vis && wf_has_glass());
 #else
             vec3 sun_through = lt2_ray_vis_fused_glass(s_orig, l, lt2_sun_reach(sun), wf_has_glass());
 #endif
@@ -774,63 +766,93 @@ void sec_direct_suns_and_changing(PtVertex v, vec3 origin, bool specular_path, b
     uint M = 2u;
 #endif
 #if SEC_SINGLE_LOOP_CHANGING
+    // Two-phase zero-overlap changing-light RIS + single lexical sec_commit_changing_cand() site:
+    // Phase 1 runs M-tap RIS with ZERO rayQueryEXT live ranges and retains only 3 scalars
+    // (win_row, win_h, win_W) instead of a 14-VGPR SecChangingCand struct.
+    // Phase 2 commits exact_all OR (flashlight + RIS winner) through ONE rayQueryEXT traversal,
+    // cutting HAS_CHANGING code size by ~70 KB while avoiding RDNA Wave32 VGPR spills.
     uint flashlight = 0xffffffffu;
-    if (!exact_all && dot(v.p - pass.camera[0].xyz, v.p - pass.camera[0].xyz) < 324.0)
-        flashlight = lt2_changing_flashlight(range);
-    uint total_eval = exact_all ? range.y : ((flashlight != 0xffffffffu ? 1u : 0u) + M);
-    SecChangingCand win;
-    win.target = 0.0;
-    float w_sum = 0.0;
-    uint loop_end = total_eval + (exact_all ? 0u : 1u);
-    for (uint step = 0u; step < loop_end; ++step)
+    uint win_row = 0xffffffffu;
+    uint win_h = 0u;
+    float win_W = 1.0;
+    uint commit_count = range.y;
+    if (!exact_all)
     {
-        SecChangingCand commit_c;
-        float commit_w = 1.0;
-        if (step < total_eval)
+        if (dot(v.p - pass.camera[0].xyz, v.p - pass.camera[0].xyz) < 324.0)
+            flashlight = lt2_changing_flashlight(range);
+        float w_sum = 0.0;
+        float win_target = 0.0;
+        for (uint m = 0u; m < M; ++m)
         {
-            bool is_ris = !exact_all && (flashlight == 0xffffffffu || step > 0u);
-            uint row;
-            float prob = 1.0;
-            if (exact_all)
-                row = lt2_light_row(range.x + step);
-            else if (!is_ris)
-                row = flashlight;
-            else
-            {
-                row = lt2_sample_changing_fast(range_ex, wf_next(h), prob);
-                if (row == 0xffffffffu || !(prob > 0.0) || row == flashlight)
-                    continue;
-            }
+            float prob;
+            uint row = lt2_sample_changing_fast(range_ex, wf_next(h), prob);
+            if (row == 0xffffffffu || !(prob > 0.0) || row == flashlight)
+                continue;
+            uint cand_h = h;
+            SecChangingCand cand;
 #if SEC_DIFFUSE_ONLY
-            if (!sec_eval_changing_cand(v, sharc_albedo, row, t_share, h, commit_c))
+            if (!sec_eval_changing_cand(v, sharc_albedo, row, t_share, h, cand))
                 continue;
 #else
-            if (!sec_eval_changing_cand(v, row, specular_path, delta, t_share, h, commit_c))
+            if (!sec_eval_changing_cand(v, row, specular_path, delta, t_share, h, cand))
                 continue;
 #endif
-            if (is_ris)
-            {
-                float w = commit_c.target / prob;
-                if (!(w > 0.0) || isinf(w))
-                    continue;
-                w_sum += w;
-                if (wf_random(h) * w_sum < w)
-                    win = commit_c;
+            float w = cand.target / prob;
+            if (!(w > 0.0) || isinf(w))
                 continue;
+            w_sum += w;
+            if (wf_random(h) * w_sum < w)
+            {
+                win_row = row;
+                win_h = cand_h;
+                win_target = cand.target;
             }
+        }
+        if (win_row != 0xffffffffu && win_target > 0.0 && w_sum > 0.0 && !isinf(w_sum))
+            win_W = w_sum / (float(M) * win_target);
+        else
+            win_row = 0xffffffffu;
+        commit_count = (flashlight != 0xffffffffu ? 1u : 0u) + (win_row != 0xffffffffu ? 1u : 0u);
+    }
+    for (uint step = 0u; step < commit_count; ++step)
+    {
+        uint row;
+        uint eval_h;
+        float commit_w = 1.0;
+        bool use_win_h = false;
+        if (exact_all)
+        {
+            row = lt2_light_row(range.x + step);
+            eval_h = h;
+        }
+        else if (flashlight != 0xffffffffu && step == 0u)
+        {
+            row = flashlight;
+            eval_h = h;
         }
         else
         {
-            if (!(win.target > 0.0 && w_sum > 0.0 && !isinf(w_sum)))
-                break;
-            commit_c = win;
-            commit_w = w_sum / (float(M) * win.target);
+            row = win_row;
+            eval_h = win_h;
+            commit_w = win_W;
+            use_win_h = true;
         }
+        SecChangingCand commit_c;
 #if SEC_DIFFUSE_ONLY
-        sec_commit_changing_cand(v, sharc_albedo, origin, commit_c, commit_w, diffuse);
+        bool ok_c = sec_eval_changing_cand(v, sharc_albedo, row, t_share, eval_h, commit_c);
 #else
-        sec_commit_changing_cand(v, origin, commit_c, commit_w, specular_path, delta, diffuse, specular);
+        bool ok_c = sec_eval_changing_cand(v, row, specular_path, delta, t_share, eval_h, commit_c);
 #endif
+        if (!use_win_h)
+            h = eval_h;
+        if (ok_c)
+        {
+#if SEC_DIFFUSE_ONLY
+            sec_commit_changing_cand(v, sharc_albedo, origin, commit_c, commit_w, diffuse);
+#else
+            sec_commit_changing_cand(v, origin, commit_c, commit_w, specular_path, delta, diffuse, specular);
+#endif
+        }
     }
 #else
     if (exact_all)
@@ -1314,6 +1336,10 @@ void sec_wf_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_we
                     else if (glass != 0u)
                         nearest_glass = min(nearest_glass, rayQueryGetIntersectionTEXT(bq, false));
                 }
+                vec3 b2_contrib = vec3(0.0);
+                float b2_glass_t = -1.0;
+                float b2_cap_limit = 0.0;
+                bool b2_add_sharc = false;
                 if (rayQueryGetIntersectionTypeEXT(bq, true) == gl_RayQueryCommittedIntersectionNoneEXT)
                 {
                     if (need_sky_ray || (need_glossy_b2_ray && want_sky) || (need_mb_ray && lt2_sky_tag_count() > 0u))
@@ -1323,19 +1349,11 @@ void sec_wf_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_we
                             miss_sky = wf_sample_captured_sky(b_ray, term_delta, b_cone.y, miss_sky);
                         else if (want_sky)
                             miss_sky = wf_diffuse_sky(b_ray, miss_sky);
-                        vec3 through = (nearest_glass <= LT2_BAKE_REACH && wf_has_glass())
-                            ? lt2_ray_vis_transmission_cone(b_origin, b_ray, LT2_BAKE_REACH, b_cone) : vec3(1.0);
-                        vec3 sky_add = vec3(b_w_h) * miss_sky * through * dyn_sky_rr;
+                        b2_contrib = vec3(b_w_h) * miss_sky * dyn_sky_rr;
+                        b2_glass_t = LT2_BAKE_REACH;
                         if (need_glossy_b2_ray)
-                        {
-                            float sky_cap = playable ? (v.roughness < 0.15 ? 12.0 : 8.0) : 24.0;
-                            float sl = wf_luminance(sky_add);
-                            if (sl > sky_cap)
-                                sky_add *= sky_cap / sl;
-                        }
-                        rad_h = wf_to_f16_rad(vec3(rad_h) + sky_add);
-                        if (!glossy)
-                            sharc_rad_h = wf_to_f16_rad(vec3(sharc_rad_h) + sky_add);
+                            b2_cap_limit = playable ? (v.roughness < 0.15 ? 12.0 : 8.0) : 24.0;
+                        b2_add_sharc = !glossy;
                     }
                 }
                 else if (need_mb_ray || need_glossy_b2_ray)
@@ -1420,31 +1438,41 @@ void sec_wf_shade_vertex_pbr(PtVertex v, vec3 emission_if_delta, vec3 primary_we
                                         (want_sky ? lt2_sky_tag(bface) * 0.12 : vec3(0.0)));
                                     if (any(greaterThan(b2_rad, vec3(0.0))))
                                     {
-                                        vec3 through = (nearest_glass <= bt && wf_has_glass())
-                                            ? lt2_ray_vis_transmission_cone(b_origin, b_ray, bt, b_cone) : vec3(1.0);
-                                        vec3 b2_add = min(vec3(b_w_h), vec3(1.6)) * b2_rad * through;
-                                        float b2_cap = playable ? (v.roughness < 0.15 ? 12.0 : 6.0) : 24.0;
-                                        float b2_lum = wf_luminance(b2_add);
-                                        if (b2_lum > b2_cap)
-                                            b2_add *= b2_cap / b2_lum;
-                                        rad_h = wf_to_f16_rad(vec3(rad_h) + b2_add);
+                                        b2_contrib = min(vec3(b_w_h), vec3(1.6)) * b2_rad;
+                                        b2_glass_t = bt;
+                                        b2_cap_limit = playable ? (v.roughness < 0.15 ? 12.0 : 6.0) : 24.0;
                                     }
                                 }
                                 else if (need_mb_ray && have_sharc)
                                 {
-                                    vec3 through = (nearest_glass <= bt && wf_has_glass())
-                                        ? lt2_ray_vis_transmission_cone(b_origin, b_ray, bt, b_cone) : vec3(1.0);
                                     float mb_p_hit = playable
                                         ? clamp(max(sharc_albedo.r, max(sharc_albedo.g, sharc_albedo.b)), 0.20, 0.85)
                                         : 1.0;
                                     vec3 mb_w = min((sharc_albedo / mb_p_hit) * pt_diffuse_share(v, fol_transmit ? -b_ray : b_ray), vec3(0.92));
-                                    vec3 mb_add = mb_w * min(brad, vec3(8.0)) * through;
-                                    rad_h = wf_to_f16_rad(vec3(rad_h) + mb_add);
-                                    sharc_rad_h = wf_to_f16_rad(vec3(sharc_rad_h) + mb_add);
+                                    b2_contrib = mb_w * min(brad, vec3(8.0));
+                                    b2_glass_t = bt;
+                                    b2_add_sharc = true;
                                 }
                             }
                         }
                     }
+                }
+                if (any(greaterThan(b2_contrib, vec3(0.0))))
+                {
+                    if (b2_glass_t > 0.0 && nearest_glass <= b2_glass_t && wf_has_glass())
+                    {
+                        vec2 g_cone = (glossy && (term_delta || b_cone.y < 0.09)) ? b_cone : vec2(0.0);
+                        b2_contrib *= lt2_ray_vis_transmission_cone(b_origin, b_ray, b2_glass_t, g_cone);
+                    }
+                    if (b2_cap_limit > 0.0)
+                    {
+                        float cl = wf_luminance(b2_contrib);
+                        if (cl > b2_cap_limit)
+                            b2_contrib *= b2_cap_limit / cl;
+                    }
+                    rad_h = wf_to_f16_rad(vec3(rad_h) + b2_contrib);
+                    if (b2_add_sharc)
+                        sharc_rad_h = wf_to_f16_rad(vec3(sharc_rad_h) + b2_contrib);
                 }
             }
         }

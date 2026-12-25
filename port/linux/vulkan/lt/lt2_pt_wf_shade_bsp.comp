@@ -44,6 +44,7 @@ layout(constant_id = 0) const uint LT2_SPEC_FLAGS = 0xFFFFFFFFu;
 #define SEC_STATIC_VIS_MODE 2
 #define SEC_SUN_VIS_MODE 2
 #define SEC_CHANGING_M_MODE 0
+#define SEC_SINGLE_LOOP_CHANGING 1
 #define SEC_NEED_WF_PBR_SHADE 1
 #include "lt2_pt_secondary_shade.glsl"
 

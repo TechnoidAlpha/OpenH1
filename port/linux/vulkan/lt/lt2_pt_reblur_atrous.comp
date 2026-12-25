@@ -336,17 +336,17 @@ void reblur_emit_bloom_mip0(ivec2 p, int lx, int ly, bool valid, vec3 compose_rg
     }
 }
 
-// Bank-conflict-free 10x12 LDS tile used ONLY in SPEC_STEP1_LDS (step == 1):
-// 4,096 B total (4.00 KB; dead-stripped on wide passes @0/@1/@4/@5 -> 0 B LDS).
-// Stride 12 eliminates 3-way 64-bit LDS bank conflicts across Wave32 rows on RDNA 3.5.
-#define ATROUS_TILE_STRIDE 12
+// Bank-conflict-free 10x11 LDS tile used ONLY in SPEC_STEP1_LDS (step == 1):
+// 3,976 B total (<= 4.00 KB -> 16 waves/SIMD on RDNA 3.5; dead-stripped on wide passes -> 0 B LDS).
+// Odd stride 11 keeps 64-bit LDS accesses free of 4-way bank conflicts across Wave32 rows,
+// and s_ys_shade packs float16_t ys (low 16) + packed shading normal (high 16) into 1 uint.
+#define ATROUS_TILE_STRIDE 11
 #define ATROUS_TILE_ELEMS  (10 * ATROUS_TILE_STRIDE)
 shared uvec2     s_guide[ATROUS_TILE_ELEMS];
 shared f16vec4   s_diff[ATROUS_TILE_ELEMS];
 shared f16vec4   s_spec[ATROUS_TILE_ELEMS];
 shared f16vec4   s_face_yd[ATROUS_TILE_ELEMS];
-shared float16_t s_ys[ATROUS_TILE_ELEMS];
-shared uint      s_shade[ATROUS_TILE_ELEMS];
+shared uint      s_ys_shade[ATROUS_TILE_ELEMS];
 shared uint      s_sg_flags[4];
 
 bool reblur_inside(ivec2 p, ivec4 rect)
@@ -567,14 +567,12 @@ void main()
                         pre_center_spec = f16vec3(clamp(center_spec_rgb, vec3(0.0), vec3(65000.0)));
                         pre_ys = dot(pre_center_spec, luma16);
                         s_spec[self_idx] = f16vec4(pre_center_spec, float16_t(min(center_var_s, 65000.0)));
-                        s_ys[self_idx] = pre_ys;
-                        s_shade[self_idx] = center_shade_pk16;
+                        s_ys_shade[self_idx] = (packHalf2x16(vec2(float(pre_ys), 0.0)) & 0xFFFFu) | (center_shade_pk16 << 16u);
                     }
                     else
                     {
                         s_spec[self_idx] = f16vec4(0.0hf);
-                        s_ys[self_idx] = 0.0hf;
-                        s_shade[self_idx] = 0u;
+                        s_ys_shade[self_idx] = 0u;
                     }
                 }
             }
@@ -585,8 +583,7 @@ void main()
                 if (wg_spec)
                 {
                     s_spec[self_idx] = f16vec4(0.0hf);
-                    s_ys[self_idx] = 0.0hf;
-                    s_shade[self_idx] = 0u;
+                    s_ys_shade[self_idx] = 0u;
                 }
             }
 
@@ -657,14 +654,12 @@ void main()
                                 f16vec3 b_spec_h = f16vec3(clamp(bsp, vec3(0.0), vec3(65000.0)));
                                 float b_ss = reblur_unpack_var_std(bv.y);
                                 s_spec[bidx] = f16vec4(b_spec_h, float16_t(min(b_ss * b_ss, 65000.0)));
-                                s_ys[bidx] = dot(b_spec_h, luma16);
-                                s_shade[bidx] = bsh;
+                                s_ys_shade[bidx] = (packHalf2x16(vec2(float(dot(b_spec_h, luma16)), 0.0)) & 0xFFFFu) | (bsh << 16u);
                             }
                             else
                             {
                                 s_spec[bidx] = f16vec4(0.0hf);
-                                s_ys[bidx] = 0.0hf;
-                                s_shade[bidx] = 0u;
+                                s_ys_shade[bidx] = 0u;
                             }
                         }
                     }
@@ -675,8 +670,7 @@ void main()
                         if (wg_spec)
                         {
                             s_spec[bidx] = f16vec4(0.0hf);
-                            s_ys[bidx] = 0.0hf;
-                            s_shade[bidx] = 0u;
+                            s_ys_shade[bidx] = 0u;
                         }
                     }
                 }
@@ -688,8 +682,7 @@ void main()
                     if (wg_spec)
                     {
                         s_spec[bidx] = f16vec4(0.0hf);
-                        s_ys[bidx] = 0.0hf;
-                        s_shade[bidx] = 0u;
+                        s_ys_shade[bidx] = 0u;
                     }
                 }
             }
@@ -1147,10 +1140,11 @@ void main()
                         if (sg_spec && filter_spec && ((qg.y & 0x80000000u) != 0u))
                         {
                             float16_t q_rough = float16_t(float((qg.y >> 27u) & 0xFu) * (1.0 / 15.0));
+                            uint q_ys_sh = s_ys_shade[nidx];
                             float log_lobe = 0.0;
                             if (want_spec_lobe)
                             {
-                                uint q_shade_pk16 = s_shade[nidx];
+                                uint q_shade_pk16 = q_ys_sh >> 16u;
                                 if (q_shade_pk16 != self_shade_pk16)
                                 {
                                     float sdot = max(float(dot(shade_p,
@@ -1162,7 +1156,7 @@ void main()
                             float log_geom_s = same_n ? 0.0 : (-(1.0 - fdot) * inv_geom_s);
                             float log_rough = -dr_s * inv_rough_sigma_ln2 + log_lobe + log_geom_s;
                             f16vec4 q_spec_v = s_spec[nidx];
-                            float yq_s = float(s_ys[nidx]);
+                            float yq_s = unpackHalf2x16(q_ys_sh).x;
                             if (same_plane && dr_s <= 0.18)
                             {
                                 nbr_rgb_s += float16_t(kw_face) * q_spec_v.rgb;

@@ -449,11 +449,13 @@ struct xgpu_vulkan_image *pt_denoise_run(
 		temporal_mode = REBLUR_TEMPORAL_MODE_FULL;
 
 	if (frame->scale == 1 &&
-		(temporal_mode == REBLUR_TEMPORAL_MODE_QUAD || temporal_mode == REBLUR_TEMPORAL_MODE_CHECKER) &&
+		(temporal_mode == REBLUR_TEMPORAL_MODE_QUAD ||
+		 temporal_mode == REBLUR_TEMPORAL_MODE_CHECKER ||
+		 temporal_mode == REBLUR_TEMPORAL_MODE_FULL) &&
 		!xgpu_vulkan_lt2_rain_active())
 	{
 		/* Wave 63A: lt2_pbr_blood.comp patches canonical 8 B/px REBLUR_GUIDE on blood-covered
-		 * pixels, keeping reblur_temporal@7 (quad) and @6 (checker) SPEC_PREBUILT_GUIDE active. */
+		 * pixels, keeping reblur_temporal@7 (quad), @6 (checker), and @4 (full) SPEC_PREBUILT_GUIDE active. */
 		prebuilt_guide = xgpu_vulkan_lt2_primary_reblur_guide(
 			frame->width, frame->height, frame->rectangle, number);
 		if (prebuilt_guide && prebuilt_guide != reblur_geom_last)

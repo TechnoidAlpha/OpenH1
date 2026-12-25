@@ -28,6 +28,10 @@
 #define PT_MAT_SCENERY_FAMILY_COV_SCENERY 15u
 #endif
 
+#ifndef PT_DONT_UNROLL
+#define PT_DONT_UNROLL
+#endif
+
 #define COV_SCENERY_STORAGE       0
 #define COV_SCENERY_STORAGE_LARGE 1
 #define COV_SCENERY_UPLINK_CASING 2
@@ -919,8 +923,15 @@ void cov_eval_storage(
             float sx = (fuv.x > 1.0 - eps.x) ? -eps.x : eps.x;
             float sy = (fuv.y > 1.0 - eps.y) ? -eps.y : eps.y;
             float h_tot = h0 + br.w;
-            float hu = cov_storage_total_height(uv + vec2(sx, 0.0), is_uplink, fw_st);
-            float hv = cov_storage_total_height(uv + vec2(0.0, sy), is_uplink, fw_st);
+            float hu = h_tot, hv = h_tot;
+            PT_DONT_UNROLL
+            for (int fd_k = 0; fd_k < 2; ++fd_k)
+            {
+                vec2 q_uv = uv + ((fd_k == 0) ? vec2(sx, 0.0) : vec2(0.0, sy));
+                float h_s = cov_storage_total_height(q_uv, is_uplink, fw_st);
+                if (fd_k == 0) hu = h_s;
+                else hv = h_s;
+            }
             float dh_du = (hu - h_tot) / sx;
             float dh_dv = (hv - h_tot) / sy;
             // Scale atlas-unit height derivative into crisp physical machined relief
@@ -1285,10 +1296,15 @@ void cov_eval_uplink_mast(
             float sx = (fuv.x > 1.0 - eps.x) ? -eps.x : eps.x;
             float sy = (fuv.y > 1.0 - eps.y) ? -eps.y : eps.y;
             float h0 = cov_uplink_mast_height(a, disp_sdf);
-            vec2 au = fract(uv + vec2(sx, 0.0)) * 256.0;
-            vec2 av = fract(uv + vec2(0.0, sy)) * 256.0;
-            float hu = cov_uplink_mast_height(au, cov_uplink_display_sdf(au));
-            float hv = cov_uplink_mast_height(av, cov_uplink_display_sdf(av));
+            float hu = h0, hv = h0;
+            PT_DONT_UNROLL
+            for (int fd_k = 0; fd_k < 2; ++fd_k)
+            {
+                vec2 qa = fract(uv + ((fd_k == 0) ? vec2(sx, 0.0) : vec2(0.0, sy))) * 256.0;
+                float h_s = cov_uplink_mast_height(qa, cov_uplink_display_sdf(qa));
+                if (fd_k == 0) hu = h_s;
+                else hv = h_s;
+            }
             vec3 slope = (grad_u * ((hu - h0) / sx) + grad_v * ((hv - h0) / sy)) * 0.0020;
             float slen = length(slope);
             if (slen > 1.0e-6)
@@ -1555,9 +1571,16 @@ void cov_eval_field_generator(
             vec2 fuv = fract(uv);
             float sx = (fuv.x > 1.0 - eps.x) ? -eps.x : eps.x;
             float sy = (fuv.y > 1.0 - eps.y) ? -eps.y : eps.y;
-            float dc_u, da_u, dc_v, da_v;
-            float hu = cov_field_height(fract(uv + vec2(sx, 0.0)) * vec2(256.0, 128.0), dc_u, da_u);
-            float hv = cov_field_height(fract(uv + vec2(0.0, sy)) * vec2(256.0, 128.0), dc_v, da_v);
+            float hu = h0, hv = h0;
+            PT_DONT_UNROLL
+            for (int fd_k = 0; fd_k < 2; ++fd_k)
+            {
+                float dc_s, da_s;
+                vec2 q_uv = fract(uv + ((fd_k == 0) ? vec2(sx, 0.0) : vec2(0.0, sy))) * vec2(256.0, 128.0);
+                float h_s = cov_field_height(q_uv, dc_s, da_s);
+                if (fd_k == 0) hu = h_s;
+                else hv = h_s;
+            }
             vec3 slope = (grad_u * ((hu - h0) / sx) + grad_v * ((hv - h0) / sy)) * 0.0024;
             float slen = length(slope);
             if (slen > 1.0e-6)

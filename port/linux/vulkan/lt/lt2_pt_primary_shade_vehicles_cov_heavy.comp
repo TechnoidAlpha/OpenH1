@@ -9,7 +9,9 @@
 #version 460
 #extension GL_EXT_nonuniform_qualifier : require
 #extension GL_EXT_samplerless_texture_functions : require
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_GOOGLE_include_directive : require
+#define PT_DONT_UNROLL [[dont_unroll]]
 
 #define HIT_TEXTURES 1024u
 #define MATERIAL_NO_HITS

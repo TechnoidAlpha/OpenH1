@@ -9067,7 +9067,7 @@ uint16_t xgpu_vulkan_surface_synth_register_trellis_osnm(const char *timg_path)
 	return slot;
 }
 
-void xgpu_vulkan_surface_synth_reset(void)
+static void surface_synth_reset_internal(int preserve_fp_requests)
 {
 	int i;
 	uint32_t p;
@@ -9499,12 +9499,15 @@ void xgpu_vulkan_surface_synth_reset(void)
 	}
 	synth.magnum_r42_cache.norm_slot = 0u;
 	synth.magnum_r42_cache.orm_slot = 0u;
-	synth.magnum_r42_requested = 0;
 	synth.magnum_r42_failed = 0;
 	synth.magnum_r42_logged = 0;
 	synth.magnum_r42_bake_ticks = 0u;
-	synth.magnum_r42_src_mat[0] = 0u;
-	synth.magnum_r42_src_mat[1] = 0u;
+	if (!preserve_fp_requests)
+	{
+		synth.magnum_r42_requested = 0;
+		synth.magnum_r42_src_mat[0] = 0u;
+		synth.magnum_r42_src_mat[1] = 0u;
+	}
 	if (synth.sniper_r9_cache.normal_map)
 	{
 		xgpu_vulkan_rt_unregister_host_image(synth.sniper_r9_cache.normal_map);
@@ -9519,12 +9522,15 @@ void xgpu_vulkan_surface_synth_reset(void)
 	}
 	synth.sniper_r9_cache.norm_slot = 0u;
 	synth.sniper_r9_cache.orm_slot = 0u;
-	synth.sniper_r9_requested = 0;
 	synth.sniper_r9_failed = 0;
 	synth.sniper_r9_logged = 0;
 	synth.sniper_r9_bake_ticks = 0u;
-	synth.sniper_r9_src_mat[0] = 0u;
-	synth.sniper_r9_src_mat[1] = 0u;
+	if (!preserve_fp_requests)
+	{
+		synth.sniper_r9_requested = 0;
+		synth.sniper_r9_src_mat[0] = 0u;
+		synth.sniper_r9_src_mat[1] = 0u;
+	}
 	for (p = 0u; p < XGPU_ASSET_SPECIALS_BAKE_COUNT; p++)
 	{
 		if (synth.specials_cache[p].normal_map)
@@ -9862,6 +9868,11 @@ void xgpu_vulkan_surface_synth_reset(void)
 	synth.failed = 0;
 }
 
+void xgpu_vulkan_surface_synth_reset(void)
+{
+	surface_synth_reset_internal(0);
+}
+
 void xgpu_vulkan_surface_synth_frame(uint64_t frame)
 {
 	synth.frame = frame;
@@ -9906,7 +9917,10 @@ static int surface_synth_ready(void)
 	if ((synth.vertex_shader || synth.fragment_shader) &&
 		(synth.generation != gen || synth.reloads != reloads))
 	{
-		xgpu_vulkan_surface_synth_reset();
+		/* Preserve on-demand refined FP weapon chart requests across hot shader reloads
+		 * (e.g. halo_replay keep_held reload) so surface_synth_bake_fp_refined_frame()
+		 * immediately re-bakes them from the reloaded compute pipelines. */
+		surface_synth_reset_internal(synth.generation == gen);
 	}
 	if (synth.failed)
 		return 0;

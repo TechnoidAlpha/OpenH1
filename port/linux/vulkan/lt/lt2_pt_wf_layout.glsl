@@ -931,7 +931,8 @@ bool wf_primary_vertex_surf_only(ivec2 pixel, uvec4 surf, out PtVertex v, out uv
 // Decode primary camera surface vertex directly from the PT-native G-buffer:
 // Wave 30: sky (surf.z == 0) and matte static BSP ((surf.y & WF_SURF_FLAG_HAS_MAT) == 0)
 // never touch WF_IMG_PT_MAT (16 B/px read saved on ~75% of pixels across every PT pass).
-bool wf_primary_vertex_from_surf(ivec2 pixel, uvec4 surf, out PtVertex v, out uvec4 words, out uvec4 guide)
+bool wf_primary_vertex_from_surf_mat(ivec2 pixel, uvec4 surf, uvec4 cached_mat,
+    out PtVertex v, out uvec4 words, out uvec4 guide)
 {
     if (surf.z == 0u)
     {
@@ -941,7 +942,7 @@ bool wf_primary_vertex_from_surf(ivec2 pixel, uvec4 surf, out PtVertex v, out uv
     }
     if ((surf.y & WF_SURF_FLAG_HAS_MAT) == 0u)
         return wf_primary_vertex_surf_only(pixel, surf, v, words, guide);
-    uvec4 mat = lt2_fetch_uint(WF_IMG_PT_MAT, pixel);
+    uvec4 mat = ((cached_mat.y & (1u << 31u)) != 0u) ? cached_mat : lt2_fetch_uint(WF_IMG_PT_MAT, pixel);
     if ((mat.y & (1u << 31u)) == 0u)
     {
         words = uvec4(0u);
@@ -987,6 +988,11 @@ bool wf_primary_vertex_from_surf(ivec2 pixel, uvec4 surf, out PtVertex v, out uv
     v.foliage_trans = v.foliage ? wf_decode_foliage_trans(pixel) : 0.0;
     v.glint = (mat.z & (1u << 31u)) != 0u;
     return true;
+}
+
+bool wf_primary_vertex_from_surf(ivec2 pixel, uvec4 surf, out PtVertex v, out uvec4 words, out uvec4 guide)
+{
+    return wf_primary_vertex_from_surf_mat(pixel, surf, uvec4(0u), v, words, guide);
 }
 
 bool wf_primary_vertex_cached(ivec2 pixel, out PtVertex v, out uvec4 words, out uvec4 guide, out uvec4 surf)

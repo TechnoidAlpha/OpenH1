@@ -1027,6 +1027,27 @@ float wraith_height_sample(int region_mode, vec2 px, float grain, float brush, f
 //   shaded_n    : unit interpolated vertex normal (world space)
 //   view_dir    : unit vector from surface toward camera/ray origin (world space)
 //   T, B        : unit UV tangent / bitangent vectors (world space)
+#ifndef PT_DONT_UNROLL
+#define PT_DONT_UNROLL
+#endif
+
+// Compute-safe finite-difference gradient helper kept rolled when PT_DONT_UNROLL is set
+// to avoid 3x inline explosion of hero SDFs and RDNA Wave32 VGPR spills.
+vec2 wraith_height_grad(int region_mode, vec2 at, float eps, float grain, float brush, float patch_n, float wear_n)
+{
+    float h0 = 0.0, hx = 0.0, hy = 0.0;
+    PT_DONT_UNROLL
+    for (int k = 0; k < 3; ++k)
+    {
+        vec2 p = at + vec2(k == 1 ? eps : 0.0, k == 2 ? eps : 0.0);
+        float hv = wraith_height_sample(region_mode, p, grain, brush, patch_n, wear_n);
+        if (k == 0) h0 = hv;
+        else if (k == 1) hx = hv;
+        else hy = hv;
+    }
+    return clamp(vec2(-(hx - h0), -(hy - h0)) / eps, vec2(-0.85), vec2(0.85));
+}
+
 void wraith_pbr_eval(
     int quality,
     int profile,
@@ -1367,13 +1388,7 @@ void wraith_pbr_eval(
     vec3 n = shaded_n;
     vec2 base_slope = vec2(0.0);
     if (quality >= 2)
-    {
-        float eps = 0.45;
-        float h0 = wraith_height_sample(0, at, in_grain, in_brush, in_patch, in_wear);
-        float hx = wraith_height_sample(0, at + vec2(eps, 0.0), in_grain, in_brush, in_patch, in_wear);
-        float hy = wraith_height_sample(0, at + vec2(0.0, eps), in_grain, in_brush, in_patch, in_wear);
-        base_slope = clamp(vec2(-(hx - h0), -(hy - h0)) / eps, vec2(-0.85), vec2(0.85));
-    }
+        base_slope = wraith_height_grad(0, at, 0.45, in_grain, in_brush, in_patch, in_wear);
     vec3 micro_bump = (T * base_slope.x + B * base_slope.y) * 0.82
                     - (T * peel.y + B * peel.z) * 0.009
                     - (T * fleck.y + B * fleck.z) * (0.023 - 0.016 * shell);
@@ -1466,11 +1481,7 @@ void wraith_pbr_eval(
                 float fade_fd = (px_foot > 1.0e-5) ? (1.0 - wraith_step(0.55, 2.4, px_foot)) : 1.0;
                 if (fade_fd > 0.001)
                 {
-                    float eps = 0.42;
-                    float h0 = wraith_height_sample(hero_mode, at, in_grain, in_brush, in_patch, in_wear);
-                    float hx = wraith_height_sample(hero_mode, at + vec2(eps, 0.0), in_grain, in_brush, in_patch, in_wear);
-                    float hy = wraith_height_sample(hero_mode, at + vec2(0.0, eps), in_grain, in_brush, in_patch, in_wear);
-                    vec2 grad = clamp(vec2(-(hx - h0), -(hy - h0)) / eps, vec2(-0.85), vec2(0.85)) * fade_fd;
+                    vec2 grad = wraith_height_grad(hero_mode, at, 0.42, in_grain, in_brush, in_patch, in_wear) * fade_fd;
                     vec3 slope2 = T * grad.x + B * grad.y;
                     vec3 raised = normalize(shaded_n + slope2 - shaded_n * dot(slope2, shaded_n));
                     n = normalize(mix(n, raised, m_hero));
