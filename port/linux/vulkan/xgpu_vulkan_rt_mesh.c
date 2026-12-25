@@ -11,6 +11,7 @@ Render thread alone, as the core.
 #include "xgpu_vulkan_rt_internal.h"
 #include "rt_mesh_report.h"
 #include "xgpu_vulkan_surface_synth.h"
+#include "xgpu_vulkan_scenery.h"
 
 static void rt_mesh_report_record_upgrade(const struct rt_refine_upgrade *u, int declined, uint64_t blas_bytes)
 {
@@ -1038,6 +1039,8 @@ void rt_mesh_refine_apply_pending(void)
 	}
 }
 
+#include "rt_bsp_refine.inc"
+
 void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, int skinned)
 {
 	rt_mesh_refine_set_fp_refined_atlas_fn(xgpu_vulkan_surface_synth_fp_refined_atlas);
@@ -1048,18 +1051,23 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 	const uint16_t *triangle_materials;
 	const struct xgpu_world_rt_material *materials;
 	struct rt_mesh *mesh;
-	uint32_t vertex_count, triangle_count, index, record[4], corners_at, attributes_at, materials_at, node_count = 0;
+	uint32_t vertex_count, triangle_count, opaque_count, index, record[4], corners_at, attributes_at, materials_at, node_count = 0;
 	const float *inverses = NULL;
 	uint64_t base_expected, expected;
 	int has_node_from_bind = 0;
 	float node_from_bind[12];
 	const char *node_from_bind_invalid_reason = NULL;
+	struct rt_bsp_refined bsp_ref;
+	int has_bsp_ref = 0;
+
+	memset(&bsp_ref, 0, sizeof(bsp_ref));
 
 	if (!rt.ready || !id || id >= XGPU_STREAM_WORLD_AO_MESHES || rt.meshes[id] || !data || size < sizeof(*header))
 		return;
 	rt_garbage_collect();
 	vertex_count = header->vertex_count;
 	triangle_count = header->triangle_count;
+	opaque_count = header->opaque_count;
 	if (!vertex_count || vertex_count > XGPU_WORLD_RT_VERTICES || !triangle_count ||
 		triangle_count > XGPU_STREAM_WORLD_AO_MESH_TRIANGLES || header->opaque_count > triangle_count ||
 		header->material_count > XGPU_WORLD_RT_MATERIALS)
@@ -1254,9 +1262,29 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 			}
 		}
 	}
+	/* General-purpose watertight architectural BSP edge beveler + ceiling lamp louvers */
+	if (!skinned && ((header->pad[0] >> 16) != XGPU_WORLD_RT_MESH_META_MAGIC) &&
+		triangle_count >= 500u && opaque_count > 0u)
+	{
+		if (rt_bsp_refine_arch(id, positions, indices, attributes, triangle_materials,
+			vertex_count, triangle_count, opaque_count, materials, header->material_count, &bsp_ref))
+		{
+			positions = bsp_ref.positions;
+			indices = bsp_ref.indices;
+			attributes = bsp_ref.attributes;
+			triangle_materials = bsp_ref.tri_materials;
+			vertex_count = bsp_ref.vertex_count;
+			triangle_count = bsp_ref.triangle_count;
+			opaque_count = bsp_ref.opaque_count;
+			has_bsp_ref = 1;
+		}
+	}
 	mesh = calloc(1, sizeof(*mesh));
 	if (!mesh)
+	{
+		if (has_bsp_ref) rt_bsp_refined_free(&bsp_ref);
 		return;
+	}
 	/* (its positions after its triangles' materials, the mesh's own space:
 	the material evaluation's footprint, lt/material.glsl's material_hit, at
 	materials + (triangles + 1) / 2; followed by Wave 63D precomputed oct16
@@ -1267,13 +1295,14 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 	if (!corners_at)
 	{
 		free(mesh);
+		if (has_bsp_ref) rt_bsp_refined_free(&bsp_ref);
 		return;
 	}
 	rt_mesh_bounds(mesh, positions, vertex_count);
 	mesh->indexed = 1;
 	mesh->count = triangle_count;
 	mesh->vertex_count = vertex_count;
-	mesh->opaque_count = header->opaque_count;
+	mesh->opaque_count = opaque_count;
 	/* its data and record in the hit table */
 	attributes_at = corners_at + triangle_count * 3u;
 	materials_at = attributes_at + vertex_count * 6u;
@@ -1440,6 +1469,8 @@ void xgpu_vulkan_rt_mesh_indexed(uint32_t id, const void *data, uint32_t size, i
 	rt.meshes_serial++;
 	if (!mesh->skinned)
 		rt.pending++;
+	if (has_bsp_ref)
+		rt_bsp_refined_free(&bsp_ref);
 }
 
 /* the materials' evaluations (xgpu_stream.h's WORLD_AO_MESH _MATERIALS),
