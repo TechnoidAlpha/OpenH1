@@ -24,6 +24,7 @@ symbols in this file:
 #include "game/players.h"
 #include "memory/data.h"
 #include "units/units.h"
+#include "glassed_ai.h" /* port: port/linux/game/glassed_ai.c */
 
 /* ---------- constants */
 
@@ -148,11 +149,18 @@ void game_statistics_record_kill(
 				attacker_index < MAXIMUM_ATTACKERS_PER_UNIT;
 				attacker_index++, attacker++)
 			{
+				/* port: free for all's team of the attacker: their slot, but
+				10 + slot in a Glassed game with its Covenant on
+				(glassed_ai.c). One with no player (the AI's, the fire's)
+				stays none */
+				short attacker_team_index = attacker->player_index == NONE ? NONE :
+					(short)glassed_ai_free_for_all_team((short)attacker->player_index);
+
 				if (attacker->player_index == killing_player_index)
 					killer_attacker_index = (short)attacker_index;
 
 				if ((killer_attacker_index == attacker_index ||
-					(friendly_fire && game_team_is_enemy(dead_team_index, (short)attacker->player_index))) &&
+					(friendly_fire && game_team_is_enemy(dead_team_index, attacker_team_index))) &&
 					attacker->game_time_stamp > (unsigned long)recent_kill_time &&
 					attacker->damage_inflicted > best_damage)
 				{
